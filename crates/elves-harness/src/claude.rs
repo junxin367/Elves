@@ -282,10 +282,14 @@ struct SharedPreview {
 impl SharedPreview {
     fn matches(&self, turn: &Value) -> bool {
         let turn_ref = elves_protocol_types::TurnRef::new(turn);
-        matches!(
-            turn["status"].as_str(),
-            Some("inProgress" | "pending" | "unknown")
-        ) && !turn_ref.native_done()
+        let status_ok = match turn["status"].as_str() {
+            Some("inProgress" | "pending" | "unknown") => !turn_ref.native_done(),
+            // 阶段 0.6 返工（T16）：出字途中点停止后先到 `status == "interrupted"`（含 T7 已标 `_nativeDone`），
+            // 正式正文条目可能晚到；此时仍继续叠加未落盘预览，直到同编号正式条目落盘到达或下一轮/新代次开始。
+            Some("interrupted") => true,
+            _ => false,
+        };
+        status_ok
             && turn_ref.process() == Some(self.generation.as_str())
             && turn_ref.native_user_id() == Some(self.native_user_id.as_str())
     }
@@ -347,10 +351,10 @@ fn is_displayed_claude_item(item: &Value) -> bool {
 /// 供 `project_claude_displayed_turn` 与 `detail_authorized` 的 `historyFingerprint` 共用，
 /// 避免流式输出中切回会话时前后端 `incompleteItemCount` 失配触发多余 `/api/read/history` 重拉。
 fn append_unsettled_live_preview_items(turn: &mut Value, live_preview: Option<&SharedPreview>) {
-    let preview_status = if turn["status"] == "inProgress" {
-        "inProgress"
-    } else {
-        "unknown"
+    let preview_status = match turn["status"].as_str() {
+        Some("inProgress") => "inProgress",
+        Some("interrupted") => "interrupted",
+        _ => "unknown",
     };
     let preview_entries: Vec<Value> = live_preview
         .filter(|preview| preview.matches(turn))
@@ -561,15 +565,64 @@ impl Conversation {
             || (!self.native_status["needs"].is_null() && !self.native_status["needs"].is_string())
     }
 
-    /// 判断会话是否存在尚未排空的排队消息或排队编辑。
+    /// 判断会话是否存在尚未排空的排队消息、待生效引导或排队编辑。
     pub(super) fn has_queued_work(&self) -> bool {
-        !self.remote_queue.messages(&self.queued_messages).is_empty()
+        self.remote_queue.has_pending_steerings()
+            || !self.remote_queue.messages(&self.queued_messages).is_empty()
             || !crate::queue_edit::build_queued_edits_snapshot(
                 self.remote_queue.edit_refs(&self.id),
                 &self.id,
                 self.remote_queue.paused,
             )
             .is_empty()
+    }
+
+    /// 统一构造 `claude/history/updated` 的事件载荷：
+    /// 始终将尚未在原生记录生效的 `pending_steerings` 轮次作为末尾轮次拼入 `turns` 与 `turnIds`，
+    /// 并同步带出最新队列快照，确保排队行消失与待生效正文出现在同一次更新里完成（阶段 0.6 / 0.6-3 / P12）。
+    pub(super) fn build_history_update_params(
+        &self,
+        epoch: &str,
+        view_time: u64,
+        history_changed: bool,
+        changed_turn_ids: &[Value],
+        completed: bool,
+    ) -> Value {
+        let mut view = self.view_at(view_time);
+        if let Some(queue_fields) = self.queue_snapshot(epoch).as_object() {
+            for (key, value) in queue_fields {
+                if key != "ok" && key != "threadId" {
+                    view[key] = value.clone();
+                }
+            }
+        }
+        let mut params = json!({
+            "threadId": self.id,
+            "thread": view,
+            "turns": [],
+            "metadataOnly": !history_changed,
+        });
+        if history_changed {
+            let recent_start = self.turns.len().saturating_sub(20);
+            let mut turns: Vec<Value> = self.turns[recent_start..]
+                .iter()
+                .filter(|t| changed_turn_ids.contains(&t["id"]))
+                .map(|t| self.displayed_turn(t))
+                .collect();
+            let pending_turns = self
+                .remote_queue
+                .pending_steering_turns(self.turns.as_arcs());
+            let mut turn_ids: Vec<Value> = self.turns.iter().map(|t| t["id"].clone()).collect();
+            for pending in pending_turns {
+                turn_ids.push(pending["id"].clone());
+                turns.push(self.displayed_turn(&pending));
+            }
+            params["turns"] = json!(turns);
+            params["turnIds"] = json!(turn_ids);
+            params["sessionPlan"] = tools::session_plan(&self.turns);
+            params["completed"] = json!(completed);
+        }
+        params
     }
 
     /// 当会话已确认非活跃（进程断开、服务启动恢复空闲会话）且仍残留 `changes.permissionMode.state == "pending"` 时，
@@ -686,9 +739,10 @@ impl Conversation {
             "lastTurnOutcome":last_turn_outcome,
             "priority":priority,
             "editableMessage":null,"editHistoryHead":self.native_history_head,
-            // 三实例统一队列门控口径：普通/已暂停排队消息与排队草稿不阻断编辑，仅拦截发送中或送达未知（sending/unknown）消息。
+            // 三实例统一队列门控口径：普通/已暂停排队消息与排队草稿不阻断编辑，仅拦截发送中、待生效引导或送达未知（sending/unknown）消息。
             "messageEditReady":self.shared && self.native_status["tempo"]=="idle"
                 && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting"
+                && !self.remote_queue.has_pending_steerings()
                 && !crate::queue_input::has_unconfirmed_message_state(
                     self.remote_queue.messages.iter().map(|m| m.state.as_str()),
                 ),
@@ -1148,6 +1202,8 @@ pub(super) struct Claude {
     sdk_catalog_refreshing: crate::model_catalog_cache::InflightRefreshTracker,
     // 正在后台唤醒空闲队列的会话 ID 集合，防止重复 resumeQueued 引发并发唤醒风暴。
     queue_wakeups: std::sync::Mutex<std::collections::HashSet<String>>,
+    // 正在后台核实宿主状态与待生效引导的会话集合（值表示运行期间是否收到新的复核触发请求）。
+    pending_steering_verifiers: std::sync::Mutex<HashMap<String, bool>>,
     // SDK 宿主/读取器脚本在各 WSL 实例里的路径；用来判断哪些 CLI 进程属于本程序，数据目录不变，进程生命周期内只换算一次。
     sdk_scripts: Mutex<HashMap<String, sdk::Scripts>>,
     // 各 WSL 实例下宿主机目录到 Linux 路径的换算缓存 `(instance_id, normalized_host_path) -> linux_path`，消除单次新建多次启动 wslpath。
@@ -1165,6 +1221,8 @@ pub(super) struct Claude {
     // 单元测试按需覆写实例默认权限模式，避免宿主机真实 WSL 配置污染用例结果。
     #[cfg(test)]
     pub(super) test_configured_claude_mode: std::sync::Mutex<Option<String>>,
+    // 可选 SDK 宿主后端覆写（生产默认 None，供测试注入假宿主覆盖重启 reconnect() 与断线重接路径，无条件编译分叉）。
+    sdk_backend_override: std::sync::Mutex<Option<Arc<dyn sdk::Backend>>>,
     skill_metadata: Mutex<HashMap<String, (Instant, Value)>>,
     reconnect_enabled: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -1196,6 +1254,9 @@ pub(super) struct Claude {
     occupancy_cache_epoch: AtomicU64,
     // ARCH-R21（D7-A）：当两库补偿或后置 SQLite 清理失败时暂停新的写入派发并记录诊断日志，直到重启对账恢复。
     storage_failed: AtomicBool,
+    /// 阶段 0.6（2.1 / 0.6-2）：撤回或 CLI 退出后核对两遍原生记录的间隔（毫秒，默认 1000ms），
+    /// 作为普通运行时字段开放给测试注入短间隔，避免引入 `cfg(test)` 生产分叉。
+    pub(super) steering_recheck_interval_ms: AtomicU64,
 }
 
 // 用户要求缩短操作等待：来自原生快照的内容（正文、状态、用量）可由原生日志重建，不必每次快照都写盘；
@@ -1445,6 +1506,9 @@ impl Claude {
                 "消息送达结果待核对，未自动重发",
                 false,
             );
+            // 阶段 0.6 返工（T1）：Elves 重启不等于 Claude CLI 已退出（宿主在独立会话里继续跑），
+            // 只清除上次中断的 verifying_cancel 锁，绝不把未生效引导标为 released；由后续 reconnect() 经 attach_only 核实宿主状态。
+            conversation.remote_queue.reset_verifying_cancels();
             conversation.remote_queue.pause_for_version_recovery(
                 conversation.native_control["versionRecovery"]["reason"]
                     .as_str()
@@ -1512,6 +1576,7 @@ impl Claude {
             sdk_catalogs: Mutex::new(HashMap::new()),
             sdk_catalog_refreshing: crate::model_catalog_cache::InflightRefreshTracker::new(),
             queue_wakeups: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_steering_verifiers: std::sync::Mutex::new(HashMap::new()),
             sdk_scripts: Mutex::new(HashMap::new()),
             wsl_paths: Mutex::new(HashMap::new()),
             local_trust_cache: local::trust::LocalTrustCache::default(),
@@ -1523,6 +1588,7 @@ impl Claude {
             test_running_wsl: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_configured_claude_mode: std::sync::Mutex::new(None),
+            sdk_backend_override: std::sync::Mutex::new(None),
             skill_metadata: Mutex::new(HashMap::new()),
             reconnect_enabled: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -1540,6 +1606,7 @@ impl Claude {
             request_revision: AtomicU64::new(0),
             diagnostic_logger,
             storage_failed: AtomicBool::new(false),
+            steering_recheck_interval_ms: AtomicU64::new(1_000),
         });
         let weak_evict = Arc::downgrade(&service);
         turn_cache.set_eviction_hook(Arc::new(move || {
@@ -1558,6 +1625,10 @@ impl Claude {
 
     pub(crate) fn is_storage_failed(&self) -> bool {
         self.storage_failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn steering_recheck_interval(&self) -> Duration {
+        Duration::from_millis(self.steering_recheck_interval_ms.load(Ordering::Acquire))
     }
 
     pub(super) const STORAGE_FAILED_MESSAGE: &str =
@@ -1778,13 +1849,19 @@ impl Claude {
                 .saved
                 .read_snapshot()
                 .values()
-                .filter(|c| c.shared && !c.deleted && c.resumed && !c.discovered)
+                .filter(|c| {
+                    c.shared
+                        && !c.deleted
+                        && c.resumed
+                        && (!c.discovered || c.remote_queue.has_pending_steerings())
+                })
                 .cloned()
                 .collect();
             for conversation in conversations {
                 if !service.accepting() {
                     break;
                 }
+                let has_pending_steerings = conversation.remote_queue.has_pending_steerings();
                 let lock = crate::keyed_locks::keyed_lock(&service.locks, &conversation.id).await;
                 let _guard = lock.lock().await;
                 if service
@@ -1794,6 +1871,10 @@ impl Claude {
                     .get(&conversation.id)
                     .is_some_and(|process| process.channel.live.load(Ordering::Acquire))
                 {
+                    if has_pending_steerings {
+                        drop(_guard);
+                        service.spawn_verify_pending_steerings(conversation.id);
+                    }
                     continue;
                 }
                 if let Ok(process) = service.spawn(&conversation).await {
@@ -1804,11 +1885,15 @@ impl Claude {
                         .processes
                         .lock()
                         .await
-                        .insert(conversation.id, process.clone());
+                        .insert(conversation.id.clone(), process.clone());
                     // 连接登记完成后再补齐一次，避免空闲会话的首个快照早于进程登记而丢失。
                     let _ = process
                         .control(json!({"subtype":"shared_sync"}), None)
                         .await;
+                }
+                if has_pending_steerings {
+                    drop(_guard);
+                    service.spawn_verify_pending_steerings(conversation.id);
                 }
             }
         });

@@ -2101,3 +2101,221 @@ test("[LP-0559] 轮次内过程补载不锁死顶部翻页按钮，且含步骤�
   const projectorSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"), "utf8");
   assert.match(projectorSrc, /!wasOpen\s*&&\s*historyLoad\s*&&\s*renderBlocks\.length\s*===\s*0/, "LP-0559：仅空占位活动组展开时自动补载 itemCursor");
 });
+
+test("阶段 0.6-6（P8 与 Claude 待生效末轮）：无回答被引导截断的过程用下一条用户消息 sentAtMs 算用时、算不出时不显示用时，且 Claude 待生效末轮位置正确", async () => {
+  const viewProjectors = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+
+  // 1) 同轮多波次被引导截断（如 Codex）：首段与次段均无最终回答，分别用下一条用户消息的 sentAtMs 当结束时刻
+  const multiWaveTurn = {
+    id: "cdx-steer-t1",
+    status: "completed",
+    turnStartedAtMs: 10_000,
+    turnCompletedAtMs: 50_000,
+    items: [
+      { id: "u1", type: "userMessage", sentAtMs: 10_000, content: [{ type: "text", text: "【首】" }] },
+      { id: "c1", type: "commandExecution", status: "completed", command: "sleep 3", startedAtMs: 10_500 },
+      { id: "u2", type: "userMessage", sentAtMs: 25_000, content: [{ type: "text", text: "【甲】" }] },
+      { id: "c2", type: "commandExecution", status: "completed", command: "sleep 3", startedAtMs: 25_200 },
+      { id: "u3", type: "userMessage", sentAtMs: 39_000, content: [{ type: "text", text: "【乙】" }] },
+      { id: "c3", type: "commandExecution", status: "completed", command: "sleep 3", startedAtMs: 39_200 },
+      { id: "m3", type: "agentMessage", status: "completed", phase: "final_answer", sentAtMs: 50_000, text: "甲收到 乙收到" },
+    ],
+  };
+  const multiProjected = viewProjectors.projectTurnsToTranscript([multiWaveTurn], {
+    backend: "codex",
+    threadId: "cdx-p8",
+    threadRunning: false,
+  });
+  const multiActs = multiProjected.filter(it => it.role === "activity");
+  assert.equal(multiActs.length, 3);
+  assert.equal(multiActs[0].activityDurationMs, 15_000, "P8 同轮首段无回答：应用下一条用户消息 u2.sentAtMs(25000) - 10000 = 15000");
+  assert.equal(multiActs[0].activityShowSummary, true);
+  assert.equal(multiActs[1].activityDurationMs, 14_000, "P8 同轮次段无回答：应用下一条用户消息 u3.sentAtMs(39000) - 25000 = 14000");
+  assert.equal(multiActs[1].activityShowSummary, true);
+  assert.equal(multiActs[2].activityDurationMs, 11_000, "末段有回答：50000 - 39000 = 11000");
+
+  // 2) 跨轮次（T6）：前轮只用后端给出的自身结束时间（turnCompletedAtMs），跨轮一律不借用下一轮用户消息的 sentAtMs；
+  // 停止、失败或回答没带 phase 后隔 3 小时再发，上一轮绝不能显示“3小时0分”。
+  const THREE_HOURS = 3 * 3600 * 1000;
+  const crossTurnTurns = [
+    {
+      id: "cl-t1",
+      status: "completed",
+      turnCompletedAtMs: 118_000,
+      items: [
+        { id: "cl-u1", type: "userMessage", sentAtMs: 100_000, content: [{ type: "text", text: "【首】" }] },
+        { id: "cl-c1", type: "commandExecution", status: "completed", command: "sleep 3" },
+      ],
+    },
+    {
+      id: "cl-t2",
+      status: "completed",
+      items: [
+        { id: "cl-u2", type: "userMessage", sentAtMs: 118_000, content: [{ type: "text", text: "【甲】" }] },
+        { id: "cl-c2", type: "commandExecution", status: "completed", command: "sleep 3" },
+        { id: "cl-m2", type: "agentMessage", status: "completed", sentAtMs: 130_000, text: "甲收到（无 phase）" },
+      ],
+    },
+    {
+      id: "cl-t3-stopped",
+      status: "interrupted",
+      turnStartedAtMs: 200_000,
+      turnCompletedAtMs: 207_500,
+      items: [
+        { id: "cl-u3", type: "userMessage", sentAtMs: 200_000, content: [{ type: "text", text: "【停】" }] },
+        { id: "cl-c3", type: "commandExecution", status: "interrupted", command: "sleep 30" },
+      ],
+    },
+    {
+      id: "cl-t4-later",
+      status: "completed",
+      turnStartedAtMs: 200_000 + THREE_HOURS,
+      turnCompletedAtMs: 204_000 + THREE_HOURS,
+      items: [
+        { id: "cl-u4", type: "userMessage", sentAtMs: 200_000 + THREE_HOURS, content: [{ type: "text", text: "三小时后再发" }] },
+        { id: "cl-m4", type: "agentMessage", status: "completed", phase: "final_answer", sentAtMs: 204_000 + THREE_HOURS, text: "好的" },
+      ],
+    },
+  ];
+  const crossProjected = viewProjectors.projectTurnsToTranscript(crossTurnTurns, {
+    backend: "claude",
+    threadId: "cl-p8",
+    threadRunning: false,
+  });
+  const crossActs = crossProjected.filter(it => it.role === "activity");
+  assert.equal(crossActs.length, 3);
+  assert.equal(crossActs[0].activityDurationMs, 18_000, "T6 跨轮前轮应使用后端给的 turnCompletedAtMs(118000) - 100000 = 18000");
+  assert.equal(crossActs[0].activityShowSummary, true);
+  assert.equal(crossActs[1].activityDurationMs, 12_000, "T6 回答不带 phase 也应复用 finalMessageIndex 识别并用自身时间算 12s，不借用后续轮次");
+  assert.equal(crossActs[2].activityDurationMs, 7_500, "T6 停止轮隔 3 小时再发应使用自身 turnCompletedAtMs 算 7.5s，绝不显示 3 小时");
+
+  // 3) 实在算不出用时（无 durationMs/turnCompletedAtMs/completedAt 且无最终回答，即使 3 小时后有下一轮）：不显示用时，绝不显示“1秒”或“3小时”
+  const uncomputableTurn = {
+    id: "no-ts-t1",
+    status: "interrupted",
+    items: [
+      { id: "u-nt", type: "userMessage", sentAtMs: 500_000, content: [{ type: "text", text: "【停】" }] },
+      { id: "c-nt", type: "commandExecution", status: "completed", command: "sleep 3" },
+    ],
+  };
+  const laterTurn = {
+    id: "later-t2",
+    status: "completed",
+    turnStartedAtMs: 500_000 + THREE_HOURS,
+    items: [
+      { id: "u-later", type: "userMessage", sentAtMs: 500_000 + THREE_HOURS, content: [{ type: "text", text: "三小时后再发" }] },
+      { id: "m-later", type: "agentMessage", status: "completed", sentAtMs: 503_000 + THREE_HOURS, text: "收到" },
+    ],
+  };
+  const uncomputableProjected = viewProjectors.projectTurnsToTranscript([uncomputableTurn, laterTurn], {
+    backend: "codex",
+    threadId: "no-ts",
+    threadRunning: false,
+  });
+  const uncomputableAct = uncomputableProjected.find(it => it.role === "activity" && it.turnId === "no-ts-t1");
+  assert.equal(uncomputableAct?.activityDurationMs, null);
+  assert.equal(uncomputableAct?.activityShowSummary, false, "T6/P8：无自身结束时间且无最终回答时必须隐藏用时摘要，绝不借用 3 小时后下一轮或显示 1秒");
+
+  // 4) Claude 待生效引导作为最后一轮（带 pendingSteering: true）：渲染在正文最底部与“正在思考”之上，且前轮保持运行态
+  const claudePendingLastTurns = [
+    {
+      id: "cl-live-1",
+      status: "inProgress",
+      turnStartedAtMs: 200_000,
+      items: [
+        { id: "cl-live-u1", type: "userMessage", sentAtMs: 200_000, content: [{ type: "text", text: "【首】" }] },
+        { id: "cl-live-c1", type: "commandExecution", status: "inProgress", command: "sleep 3" },
+      ],
+    },
+    {
+      id: "cl-steer-msg-2",
+      status: "pending",
+      items: [
+        {
+          id: "cl-steer-msg-2",
+          type: "userMessage",
+          clientId: "cid-cl-steer-2",
+          pendingSteering: true,
+          sentAtMs: 215_000,
+          content: [{ type: "text", text: "【甲】引导" }],
+        },
+      ],
+    },
+  ];
+  const claudePendingProjected = viewProjectors.projectTurnsToTranscript(claudePendingLastTurns, {
+    backend: "claude",
+    threadId: "cl-pending-last",
+    threadRunning: true,
+    nowMs: 217_000,
+  });
+  const runningAct = claudePendingProjected.find(it => it.role === "activity" && it.turnId === "cl-live-1");
+  assert.equal(runningAct?.activityRunning, true, "Claude 待生效引导作为最后一轮时，前面正在执行的真实轮次必须保持运行态");
+  assert.equal(runningAct?.activityDeferWorkingBelow, true, "存在底部待生效引导时，上方运行轮应把“正在思考”下沉到底部待生效气泡下方");
+  const steerIdx = claudePendingProjected.findIndex(it => it.role === "user" && it.clientId === "cid-cl-steer-2");
+  const thinkingIdx = claudePendingProjected.findIndex(it => it.role === "activity" && it.activityKey?.endsWith(":pending-thinking"));
+  assert.ok(steerIdx > 0, "Claude 待生效引导气泡必须渲染在正文最底部区域");
+  assert.equal(claudePendingProjected[steerIdx].pendingSteering, true);
+  assert.equal(claudePendingProjected[steerIdx].createdAtMs, 215_000, "Claude 待生效引导气泡必须带 sentAtMs");
+  assert.ok(thinkingIdx > steerIdx, "“正在思考”占位必须渲染在 Claude 待生效引导气泡下方");
+
+  // 5) R7 防回归：多波次末波（如 Codex 同轮引导）有 finalItem.startedAtMs 且有更晚的 turn.turnCompletedAtMs 时，
+  // 必须采用 turn.turnCompletedAtMs 算完整出字用时，不得被 finalItem.startedAtMs 提前截断；
+  // 停止/失败轮次无自身结束时间但保留 T16 半截 agentMessage（带 startedAtMs）时，单波次与多波次均不显示偏小用时。
+  const multiWaveEndTurn = {
+    id: "codex-mw-end",
+    status: "completed",
+    turnStartedAtMs: 1_000_000,
+    turnCompletedAtMs: 1_045_000,
+    items: [
+      { id: "mw-u1", type: "userMessage", sentAtMs: 1_000_000, content: [{ type: "text", text: "【首】" }] },
+      { id: "mw-c1", type: "commandExecution", status: "completed", command: "sleep 5", startedAtMs: 1_000_500 },
+      { id: "mw-u2", type: "userMessage", sentAtMs: 1_015_000, content: [{ type: "text", text: "【甲】引导" }] },
+      { id: "mw-c2", type: "commandExecution", status: "completed", command: "echo hi", startedAtMs: 1_016_000 },
+      { id: "mw-a2", type: "agentMessage", status: "completed", phase: "final_answer", startedAtMs: 1_025_000, text: "完整回答" },
+    ],
+  };
+  const mwProjected = viewProjectors.projectTurnsToTranscript([multiWaveEndTurn], {
+    backend: "codex",
+    threadId: "codex-mw-end-th",
+    threadRunning: false,
+  });
+  const mwActs = mwProjected.filter(it => it.role === "activity");
+  assert.equal(mwActs.length, 2);
+  assert.equal(
+    mwActs[1].activityDurationMs,
+    30_000,
+    "R7：多波次末波必须以 turnCompletedAtMs(1045s) - 1015s = 30s 计算，不得被 finalItem.startedAtMs(1025s) 截成 10s",
+  );
+
+  const stoppedPartialSingleTurn = {
+    id: "stopped-partial-single",
+    status: "interrupted",
+    turnStartedAtMs: 2_000_000,
+    items: [
+      { id: "sp-u1", type: "userMessage", sentAtMs: 2_000_000, content: [{ type: "text", text: "【停】" }] },
+      { id: "sp-c1", type: "commandExecution", status: "completed", command: "sleep 2", startedAtMs: 2_000_500 },
+      { id: "sp-a1", type: "agentMessage", status: "interrupted", startedAtMs: 2_003_000, text: "写到一半的回答" },
+    ],
+  };
+  const stoppedSingleAct = viewProjectors
+    .projectTurnsToTranscript([stoppedPartialSingleTurn], { backend: "codex", threadId: "sp-s", threadRunning: false })
+    .find(it => it.role === "activity");
+  assert.equal(stoppedSingleAct?.activityDurationMs, null, "R7：停止轮无自身结束时间时，不得回退到 T16 半截回答的 startedAtMs 显示偏小用时");
+
+  const stoppedPartialMultiTurn = {
+    id: "stopped-partial-multi",
+    status: "interrupted",
+    turnStartedAtMs: 3_000_000,
+    items: [
+      { id: "spm-u1", type: "userMessage", sentAtMs: 3_000_000, content: [{ type: "text", text: "【首】" }] },
+      { id: "spm-c1", type: "commandExecution", status: "completed", command: "sleep 2", startedAtMs: 3_000_500 },
+      { id: "spm-u2", type: "userMessage", sentAtMs: 3_010_000, content: [{ type: "text", text: "【甲】" }] },
+      { id: "spm-c2", type: "commandExecution", status: "completed", command: "sleep 2", startedAtMs: 3_010_500 },
+      { id: "spm-a2", type: "agentMessage", status: "interrupted", startedAtMs: 3_013_000, text: "末波半截回答" },
+    ],
+  };
+  const stoppedMultiActs = viewProjectors
+    .projectTurnsToTranscript([stoppedPartialMultiTurn], { backend: "codex", threadId: "sp-m", threadRunning: false })
+    .filter(it => it.role === "activity");
+  assert.equal(stoppedMultiActs.at(-1)?.activityDurationMs, null, "R7：多波次停止轮无自身结束时间时，末波不得回退到半截回答的 startedAtMs");
+});

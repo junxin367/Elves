@@ -1203,4 +1203,31 @@ mod tests {
         merge_turn_internal_meta(&mut restored, &meta);
         assert_eq!(restored, original);
     }
+
+    #[test]
+    fn sanitize_preserves_pending_steering_public_fields() {
+        let mut frame = json!({
+            "method": "item/updated",
+            "params": {
+                "threadId": "t-1",
+                "turnId": "turn-1",
+                "item": {
+                    "id": "steer-1",
+                    "type": "userMessage",
+                    "clientId": "c-1",
+                    "turnId": "turn-1",
+                    "pendingSteering": true,
+                    "sentAtMs": 1_798_300_000_123_u64,
+                    "_namingPrompt": "secret-internal"
+                }
+            }
+        });
+        sanitize_public_frame(&mut frame);
+        let item = &frame["params"]["item"];
+        assert_eq!(item["clientId"], "c-1");
+        assert_eq!(item["turnId"], "turn-1");
+        assert_eq!(item["pendingSteering"], true);
+        assert_eq!(item["sentAtMs"], 1_798_300_000_123_u64);
+        assert!(item.get("_namingPrompt").is_none());
+    }
 }

@@ -336,6 +336,8 @@ impl Antigravity {
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
             last_turn_outcome: encode_cached_outcome(Value::Null),
+            confirmed_input_steps: BTreeMap::new(),
+            pending_steering_records: BTreeMap::new(),
             turns: SharedTurns::default(),
         }
     }
@@ -476,7 +478,7 @@ impl Antigravity {
                 "Antigravity 正在等待问题答复，请先回答或取消当前表单",
             ));
         }
-        let built = {
+        let mut built = {
             let _stage = crate::send_timing::stage("agyBuildBlocksMs");
             projection::build_prompt_for_dispatch_async(
                 self.directory.clone(),
@@ -485,17 +487,6 @@ impl Antigravity {
             )
             .await?
         };
-        let now = now_ms();
-        // 统一将运行态目标起点校准到本轮实际派发时刻 `now`（与 turnStartedAtMs 同一毫秒），
-        // 消除冷启动、切模型或 /rewind 准备期耗时导致的顶部动态读秒领先及收尾瞬间回跳。
-        let turn_goal = turn_goal.map(|mut goal| {
-            let now_secs = now / 1000;
-            goal["createdAt"] = json!(now_secs);
-            goal["updatedAt"] = json!(now_secs);
-            goal["startedAtMs"] = json!(now);
-            goal["timeUsedSeconds"] = json!(0);
-            goal
-        });
         let client_msg_id = payload["clientUserMessageId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -504,11 +495,29 @@ impl Antigravity {
         let turn_id = format!("agy-turn-{}", uuid::Uuid::new_v4());
         crate::send_timing::set_turn_id(&turn_id);
 
-        let (user_item, mut turn) =
-            Self::build_dispatch_turn_draft(payload, &built, &turn_id, &client_msg_id, now);
+        let raw_blocks = std::mem::take(&mut built.blocks);
         let prep = self
-            .prepare_dispatch_receipt_and_blocks(thread_id, runtime, built.blocks, &client_msg_id)
+            .prepare_dispatch_receipt_and_blocks(thread_id, runtime, raw_blocks, &client_msg_id)
             .await?;
+        self.maybe_spawn_backfill_legacy_input_steps(thread_id, prep.receipt_source.clone());
+        // 阶段 0.6-6（P9）：在基线探测完成后、即将交付给 CLI 前统一拍下 dispatched_at，
+        // 使 userMessage.sentAtMs、turnStartedAtMs 与回执 sentAtMs 精确对应交给 CLI 的时刻。
+        let dispatched_at = now_ms();
+        let turn_goal = turn_goal.map(|mut goal| {
+            let now_secs = dispatched_at / 1000;
+            goal["createdAt"] = json!(now_secs);
+            goal["updatedAt"] = json!(now_secs);
+            goal["startedAtMs"] = json!(dispatched_at);
+            goal["timeUsedSeconds"] = json!(0);
+            goal
+        });
+        let (user_item, mut turn) = Self::build_dispatch_turn_draft(
+            payload,
+            &built,
+            &turn_id,
+            &client_msg_id,
+            dispatched_at,
+        );
         if prep.injected_side_boundary {
             TurnMut::new(&mut turn).set_side_boundary_injected(true);
         }
@@ -520,7 +529,7 @@ impl Antigravity {
             turn_goal,
             &prep.native_at_start,
             prep.injected_side_boundary,
-            now,
+            dispatched_at,
             confirmation,
         )
         .await?;
@@ -533,7 +542,11 @@ impl Antigravity {
         }
 
         let (written, write_observed) = oneshot::channel();
-        let dispatched_at = now_ms();
+        let item_id = format!("{turn_id}-user");
+        let fallback_matcher = input_receipt::input_matcher_for_blocks(
+            &prep.dispatched_blocks,
+            prep.expected_input.as_ref(),
+        );
         self.spawn_acp_prompt_task(
             thread_id,
             &turn_id,
@@ -549,23 +562,36 @@ impl Antigravity {
         self.await_dispatch_confirmation(
             thread_id,
             &turn_id,
+            &item_id,
             runtime,
-            prep.proof,
+            prep.receipt_source,
+            prep.baseline_cursor,
+            prep.expected_input,
+            fallback_matcher,
+            prep.transcript_origin,
+            prep.claimed_steps,
             write_observed,
             dispatched_at,
             received,
         )
         .await?;
-        Ok(json!({
+        let mut response = json!({
             "ok": true,
             "threadId": thread_id,
             "turnId": turn_id,
-            "clientUserMessageId": client_msg_id,
             "confirmed": true,
             "deliveryState": "accepted",
             "item": sanitize_emitted_item(user_item),
             "backend": "antigravity",
-        }))
+        });
+        elves_protocol_types::apply_steering_receipt_fields(
+            &mut response,
+            &client_msg_id,
+            Some(&turn_id),
+            dispatched_at,
+            false,
+        );
+        Ok(response)
     }
 
     fn build_dispatch_turn_draft(
@@ -582,10 +608,8 @@ impl Antigravity {
         );
         let mut user_item = json!({
             "id": format!("{turn_id}-user"),
-            "clientId": client_msg_id,
             "type": "userMessage",
             "content": user_content,
-            "sentAtMs": now,
             "messageMetadata": {
                 "turnId": turn_id,
                 "messageId": format!("{turn_id}-user"),
@@ -593,6 +617,12 @@ impl Antigravity {
                 "editable": false,
             }
         });
+        {
+            let mut mutator = ItemMut::new(&mut user_item);
+            mutator.set_client_id(client_msg_id);
+            mutator.set_turn_id(turn_id);
+            mutator.set_sent_at_ms(now);
+        }
         let payload_ref = PayloadRef::new(payload);
         if payload_ref.is_naming_input() {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
@@ -639,6 +669,7 @@ impl Antigravity {
             native_at_start,
             dispatched_blocks,
             injected_side_boundary,
+            claimed_steps,
         ) = {
             let saved = self.saved.lock().await;
             let c = saved
@@ -679,30 +710,40 @@ impl Antigravity {
                     !c.remote_queue
                         .has_conflicting_in_flight_prompt(client_msg_id, &expected.text)
                 });
+            let claimed = c.claimed_input_steps();
             (
                 transcript_origin,
                 expected,
                 c.native_id.clone(),
                 dispatched_blocks,
                 inject_side_boundary,
+                claimed,
             )
         };
-        let proof = {
+        let receipt_source = runtime
+            .receipt_source
+            .clone()
+            .filter(|_| native_at_start == runtime.native_session_id);
+        let baseline_cursor = {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
-            match (runtime.receipt_source.clone(), expected_input) {
-                (Some(source), Some(expected)) => source
-                    .baseline(transcript_origin)
-                    .await
-                    .map(|cursor| (cursor, expected)),
+            match (&receipt_source, &expected_input) {
+                (Some(source), Some(_)) => source.clone().baseline(transcript_origin).await,
                 _ => None,
             }
         };
-        crate::send_timing::checkpoint("agy_receipt_probe_ready", json!({"ready":proof.is_some()}));
+        crate::send_timing::checkpoint(
+            "agy_receipt_probe_ready",
+            json!({"ready": receipt_source.is_some() && expected_input.is_some(), "hasBaseline": baseline_cursor.is_some()}),
+        );
         Ok(DispatchTurnPrep {
             native_at_start,
             dispatched_blocks,
             injected_side_boundary,
-            proof,
+            receipt_source,
+            baseline_cursor,
+            expected_input,
+            transcript_origin,
+            claimed_steps,
         })
     }
 
@@ -877,35 +918,60 @@ impl Antigravity {
 
     #[allow(clippy::too_many_arguments)]
     async fn await_dispatch_confirmation(
-        &self,
+        self: &Arc<Self>,
         thread_id: &str,
         turn_id: &str,
+        item_id: &str,
         runtime: &Arc<ActiveRuntime>,
-        proof: Option<(input_receipt::Cursor, input_receipt::ExpectedInput)>,
+        receipt_source: Option<input_receipt::Source>,
+        baseline_cursor: Option<input_receipt::Cursor>,
+        expected_input: Option<input_receipt::ExpectedInput>,
+        fallback_matcher: input_receipt::InputMatcher,
+        transcript_origin: input_receipt::TranscriptOrigin,
+        claimed_steps: HashSet<u64>,
         write_observed: oneshot::Receiver<()>,
         dispatched_at: u64,
         mut received: oneshot::Receiver<Result<&'static str, ApiError>>,
     ) -> anyhow::Result<()> {
-        // 遵循产品规范“等待时长本身不触发回执提示”：15 秒仅限制本地转录快速核对预算，
-        // 超预算后继续等待原 ACP 首段输出、审批/问答、完成或真正断线（由外层回执 40 秒窗口返回 pending），
-        // 不再把存活连接上的慢首包提前转为 outcome_unknown。
-        let verify = input_receipt::verify_if_runtime_alive(
-            proof,
-            Some(write_observed),
+        // 阶段 0.6-1（R4）：直接发送与引导共用唯一查找函数，取消 15 秒上限；
+        // 发出前 baseline 读取失败时（baseline_cursor == None）仍由唯一查找自动回扫补建起点，
+        // 原生记录写入后立刻确认，不再被迫干等模型首段输出。
+        let direct_target = expected_input.map(|expected| input_receipt::InputLookupTarget {
+            item_id: item_id.to_owned(),
+            matcher: input_receipt::InputMatcher::Exact(expected),
             dispatched_at,
-            false,
+        });
+        let verify = input_receipt::observe_input_if_runtime_alive(
+            input_receipt::ObserveInputRequest {
+                source: receipt_source.clone(),
+                cursor: baseline_cursor,
+                target: direct_target,
+                claimed_steps,
+                origin: transcript_origin,
+                initial_skip: None,
+                written: Some(write_observed),
+            },
             &self.runtimes,
             thread_id,
             runtime,
         );
+        let mut confirmed_by_transcript = false;
         let outcome = {
             let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
             tokio::select! {
                 biased;
                 result = &mut received => result,
                 matched = verify => {
-                    if matched {
-                        self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id), "transcript_receipt").await;
+                    if let Some(hit) = matched {
+                        confirmed_by_transcript = true;
+                        self.confirm_matching_turn_message_with_step(
+                            thread_id,
+                            turn_id,
+                            Some(&runtime.native_session_id),
+                            "transcript_receipt",
+                            Some(hit.step_index),
+                        )
+                        .await;
                     }
                     received.await
                 },
@@ -913,6 +979,20 @@ impl Antigravity {
         };
         match outcome {
             Ok(Ok(confirm_by)) => {
+                // 阶段 0.6-1：若由模型输出或 RPC 完成先确认而尚未拿到 step_index，后台静默补记。
+                if !confirmed_by_transcript && receipt_source.is_some() {
+                    self.spawn_backfill_input_step_index(
+                        thread_id.to_owned(),
+                        runtime.native_session_id.clone(),
+                        receipt_source,
+                        input_receipt::InputLookupTarget {
+                            item_id: item_id.to_owned(),
+                            matcher: fallback_matcher,
+                            dispatched_at,
+                        },
+                        transcript_origin,
+                    );
+                }
                 crate::send_timing::set_confirm_by(confirm_by);
                 crate::send_timing::checkpoint(
                     "agy_delivery_confirmed",
@@ -957,7 +1037,7 @@ impl Antigravity {
         turn_id: &str,
         confirm_by: &'static str,
     ) {
-        self.confirm_matching_turn_message(thread_id, turn_id, None, confirm_by)
+        self.confirm_matching_turn_message_with_step(thread_id, turn_id, None, confirm_by, None)
             .await;
     }
 
@@ -968,13 +1048,25 @@ impl Antigravity {
         native: Option<&str>,
         confirm_by: &'static str,
     ) {
+        self.confirm_matching_turn_message_with_step(thread_id, turn_id, native, confirm_by, None)
+            .await;
+    }
+
+    pub(super) async fn confirm_matching_turn_message_with_step(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        native: Option<&str>,
+        confirm_by: &'static str,
+        matched_step: Option<u64>,
+    ) {
         let timing = self
             .prompt_confirmations
             .lock()
             .await
             .get(turn_id)
             .and_then(|(_, timing)| timing.clone());
-        let item = {
+        let (item, side_auto_title, queue_snapshot) = {
             let lock_started = Instant::now();
             let mut saved = self.saved.lock().await;
             if let Some(timing) = &timing {
@@ -992,42 +1084,52 @@ impl Antigravity {
             {
                 return;
             }
-            let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
+            let Some(turn_idx) = c.turns.iter().position(|t| t["id"] == turn_id) else {
                 return;
             };
-            if native.is_some()
-                && (TurnRef::new(turn).pending_prompts() != 1
-                    || TurnRef::new(turn)
-                        .prompt_error()
-                        .is_some_and(Value::is_object))
-            {
-                return;
-            }
-            let Some(mut item) = TurnMut::new(turn).clear_pending_user_item() else {
+            let Some((item, injected_side_boundary)) = ({
+                let turn = &mut c.turns[turn_idx];
+                if native.is_some()
+                    && (TurnRef::new(turn).pending_prompts() != 1
+                        || TurnRef::new(turn)
+                            .prompt_error()
+                            .is_some_and(Value::is_object))
+                {
+                    return;
+                }
+                let Some(mut item) = TurnMut::new(turn).clear_pending_user_item() else {
+                    return;
+                };
+                if let Some(usage) = item
+                    .as_object_mut()
+                    .and_then(|item| item.remove("turnUsage"))
+                    && usage["turnId"] == turn["id"]
+                    && TurnRef::new(turn).pending_prompts() == 1
+                    && !TurnRef::new(turn).items().any(|i| i.is_type("userMessage"))
+                {
+                    TurnMut::new(turn).set_acp_usage(usage);
+                }
+                let injected_side_boundary = TurnMut::new(turn)
+                    .clear_side_boundary_injected()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(timing) = &timing {
+                    timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
+                }
+                if !turn["items"].is_array() {
+                    turn["items"] = json!([]);
+                }
+                if let Some(items) = turn["items"].as_array_mut() {
+                    items.insert(0, item.clone());
+                }
+                Some((item, injected_side_boundary))
+            }) else {
                 return;
             };
-            // OPT-033：收到原生接收证据才认领提前到达的快照，内部统计字段不能写入消息正文。
-            if let Some(usage) = item
-                .as_object_mut()
-                .and_then(|item| item.remove("turnUsage"))
-                && usage["turnId"] == turn["id"]
-                && TurnRef::new(turn).pending_prompts() == 1
-                && !TurnRef::new(turn).items().any(|i| i.is_type("userMessage"))
+            if let Some(step) = matched_step
+                && let Some(item_id) = item["id"].as_str()
             {
-                TurnMut::new(turn).set_acp_usage(usage);
-            }
-            let injected_side_boundary = TurnMut::new(turn)
-                .clear_side_boundary_injected()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some(timing) = &timing {
-                timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
-            }
-            if !turn["items"].is_array() {
-                turn["items"] = json!([]);
-            }
-            if let Some(items) = turn["items"].as_array_mut() {
-                items.insert(0, item.clone());
+                c.confirmed_input_steps.insert(item_id.to_owned(), step);
             }
             if injected_side_boundary && let Some(side) = c.side.as_mut() {
                 side.boundary_injected = true;
@@ -1035,8 +1137,6 @@ impl Antigravity {
             if let Some(client_id) = item["clientId"].as_str() {
                 c.remote_queue.confirm_sent(client_id);
             }
-            // 侧边会话首条有效文字消息确认后，先按前 15 个 Unicode 码点生成默认名（对齐 Codex 侧边规范），
-            // 已有自定义名或图片/空文字不覆盖。
             let mut side_auto_title: Option<String> = None;
             if let Some(side) = c.side.as_mut()
                 && !side.initial_title_applied
@@ -1055,26 +1155,29 @@ impl Antigravity {
                     side_auto_title = Some(fallback);
                 }
             }
+            let queue_snapshot = c.remote_queue.snapshot(thread_id, &self.epoch);
             let persist_started = Instant::now();
             let persisted = self
                 .persist_locked(&mut saved, Some(thread_id))
                 .await
                 .is_ok();
+            saved.publish_now();
             if let Some(timing) = &timing {
                 timing.add_stage_duration("agyConfirmationPersistMs", persist_started.elapsed());
                 timing.checkpoint("agy_confirmation_saved", json!({"ok":persisted}));
             }
-            (item, side_auto_title)
+            (item, side_auto_title, queue_snapshot)
         };
-        let (item, side_auto_title) = item;
         if let Some(title) = side_auto_title {
             self.publish(json!({
                 "method": "thread/name/updated",
                 "params": { "threadId": thread_id, "name": title, "title": title }
             }));
         }
+        // 阶段 0.6-3：先同步发送正文 item/updated 与队列移除 thread/queue/changed，再唤醒 HTTP 回执返回。
         self.publish(json!({"method":"item/updated",
             "params":{"threadId":thread_id,"turnId":turn_id,"item":sanitize_emitted_item(item.clone())}}));
+        self.publish(crate::queue_input::queue_changed_event(queue_snapshot));
         if let Some(prompt) = ItemRef::new(&item).naming_prompt()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
@@ -1086,7 +1189,6 @@ impl Antigravity {
         if let Some((sender, _)) = self.prompt_confirmations.lock().await.remove(turn_id) {
             let _ = sender.send(Ok(confirm_by));
         }
-        publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
     }
 
     pub(super) async fn finish_turn(
@@ -1125,11 +1227,27 @@ impl Antigravity {
             return false;
         };
         self.clear_turn_steering_signals(turn_id);
-        let now = now_ms();
         let ended = result.is_err()
             || result.as_ref().is_ok_and(|value| {
                 matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled"))
             });
+        // 阶段 0.6-1 / 0.6-2（R5、P5、P6）：轮次结束、停止、失败或 CLI 退出时，
+        // 在清除待生效标记与拆轮之前，先按 2.1 核对原生记录两次并落地（已生效归位，未生效退回排队区）。
+        let is_abnormal_end = ended
+            || self
+                .saved
+                .read_snapshot()
+                .conversations
+                .get(thread_id)
+                .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
+                .is_some_and(|turn| {
+                    TurnRef::new(turn).stop_requested()
+                        || !turn["error"].is_null()
+                        || turn_ended_with_acp_error_key(turn, 0).is_some()
+                });
+        self.reconcile_pending_steerings_at_turn_end(thread_id, turn_id, is_abnormal_end)
+            .await;
+        let now = now_ms();
         self.cleanup_requests_for_finished_turn(thread_id, turn_id, ended)
             .await;
         let (final_turn, token_usage_event) = match self
@@ -1465,27 +1583,26 @@ impl Antigravity {
         if goal_cleared {
             c.goal = Value::Null;
         }
-        // 方案 B（2026-12-22）：若本轮曾吸收已确认落盘（非 `pendingSteering`）的运行中引导消息，
-        // 在轮次结算时按原生 `USER_INPUT` 边界拆分为独立轮次，保证原轮与引导轮各自只有单条 `userMessage`，
-        // 均可在停止/结束后独立经官方 `/rewind` 编辑重发。
+        // 方案 B（2026-12-22）+ 阶段 0.6-7（P11）：若本轮曾吸收已确认落盘（非 `pendingSteering`）的运行中引导消息，
+        // 在轮次结算时按原生 `USER_INPUT` 边界拆分为独立轮次，并为拆出的每一轮都发送 `turn/completed` 通知，
+        // 避免前端因原轮从未收到结束通知而持续显示停止按钮（UI-039）。
         let split_parts = Conversation::split_settled_turn_at_steered_users(turn);
         let did_split = split_parts.is_some();
-        let turn_snapshot = if let Some(parts) = split_parts {
-            let final_part = parts.last().cloned().unwrap_or_else(|| turn.clone());
+        let settled_parts: Vec<Value> = if let Some(parts) = split_parts {
             let split_pos = c.turns.iter().position(|t| t["id"] == turn_id);
             if let Some(pos) = split_pos {
                 let arcs = c.turns.as_arcs();
                 let mut rebuilt: Vec<Value> = Vec::with_capacity(arcs.len() + parts.len() - 1);
                 rebuilt.extend(arcs[..pos].iter().map(|t| (**t).clone()));
-                rebuilt.extend(parts);
+                rebuilt.extend(parts.iter().cloned());
                 rebuilt.extend(arcs[pos + 1..].iter().map(|t| (**t).clone()));
                 c.turns = rebuilt.into();
             }
             c.last_turn_outcome =
                 encode_cached_outcome(crate::service_history::latest_turn_outcome(&c.turns, false));
-            final_part
+            parts
         } else {
-            turn.clone()
+            vec![turn.clone()]
         };
         let has_waiting = self
             .requests
@@ -1493,8 +1610,15 @@ impl Antigravity {
             .await
             .get(thread_id)
             .is_some_and(|m| !m.is_empty());
-        let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting && !c.is_side());
-        let final_turn_id = displayed["id"].as_str().unwrap_or(turn_id).to_owned();
+        let allow_edit = !has_waiting && !c.is_side();
+        let displayed_parts: Vec<Value> = settled_parts
+            .iter()
+            .map(|part| c.displayed_turn_with_edit(part, allow_edit))
+            .collect();
+        let final_displayed = displayed_parts
+            .last()
+            .cloned()
+            .unwrap_or_else(|| c.displayed_turn_with_edit(&settled_parts[0], allow_edit));
         let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
         // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
         saved.publish_now();
@@ -1515,15 +1639,32 @@ impl Antigravity {
                 "params": { "threadId": thread_id }
             }));
         }
-        self.publish(json!({
-            "method": "turn/completed",
-            "params": {
+        for (idx, part_displayed) in displayed_parts.iter().enumerate() {
+            let part_turn_id = part_displayed["id"].as_str().unwrap_or(turn_id);
+            let completed_at_ms = if idx + 1 == displayed_parts.len() {
+                now
+            } else {
+                part_displayed["turnCompletedAtMs"]
+                    .as_u64()
+                    .or_else(|| part_displayed["completedAt"].as_u64())
+                    .unwrap_or(now)
+            };
+            // 阶段 0.6（真机 46ms 闪失根修）：拆轮首条 turn/completed 附带完整 splitTurns，
+            // 让前端在同一次状态更新里原子落位所有拆出轮次（0 帧过程/回答闪失），同时保留逐轮 turn/completed 通知。
+            let mut params = json!({
                 "threadId": thread_id,
-                "turnId": final_turn_id,
-                "turn": displayed,
-                "completedAtMs": now,
+                "turnId": part_turn_id,
+                "turn": part_displayed,
+                "completedAtMs": completed_at_ms,
+            });
+            if did_split && idx == 0 {
+                params["splitTurns"] = json!(displayed_parts);
             }
-        }));
+            self.publish(json!({
+                "method": "turn/completed",
+                "params": params,
+            }));
+        }
         if did_split {
             // 仅在真正拆分引导轮次时触发单会话静默重同步，让订阅面板及时展示拆分后的独立轮次与编辑按钮。
             self.publish(json!({
@@ -1535,7 +1676,7 @@ impl Antigravity {
             }));
         }
         FinalizeTurnLockedOutcome::Settled {
-            final_turn: displayed,
+            final_turn: final_displayed,
             token_usage_event: usage_ev,
         }
     }
@@ -1834,16 +1975,17 @@ impl Antigravity {
         };
         let receipt_prep = if c.active_turn_id.is_some() && runtime.supports_steering {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
-            Some(
-                self.steering_receipt(c, &runtime, &steering_blocks, &msg.id)
-                    .await,
-            )
+            let prep = self
+                .steering_receipt(c, &runtime, &steering_blocks, &msg.id)
+                .await;
+            self.maybe_spawn_backfill_legacy_input_steps(id, prep.source.clone());
+            Some(prep)
         } else {
             None
         };
         crate::send_timing::checkpoint(
             "agy_receipt_probe_ready",
-            json!({"ready":receipt_prep.as_ref().is_some_and(|p| p.verify_proof.is_some())}),
+            json!({"ready": receipt_prep.as_ref().is_some_and(|p| p.source.is_some() && p.exact_expected.is_some())}),
         );
         Ok(Some(PreparedSteeringContext {
             runtime,
@@ -2058,47 +2200,55 @@ impl Antigravity {
         active_commit: ActiveSteeringCommit,
     ) -> anyhow::Result<Value> {
         let blocks = prep_ctx.built.blocks;
-        let (dispatched_steering_blocks, prep) = if prep_ctx.inject_side_boundary
-            && !active_commit.steering_boundary_valid
-        {
-            // 350ms 基线探测窗口内若已有其他轮次先一步完成边界注入，则退回不带前缀的普通引导并清除过期凭据。
-            (
-                blocks.clone(),
-                steering::SteeringReceiptPrep {
-                    verify_proof: None,
-                    promotion_cursor: None,
-                    promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
-                },
-            )
-        } else {
-            let prep = prep_ctx
-                .receipt_prep
-                .unwrap_or_else(|| steering::SteeringReceiptPrep {
-                    verify_proof: None,
-                    promotion_cursor: None,
-                    promotion_matcher: input_receipt::promotion_matcher_for_blocks(
-                        &prep_ctx.steering_blocks,
-                        None,
-                    ),
-                });
-            (prep_ctx.steering_blocks, prep)
-        };
+        let runtime_source = prep_ctx.runtime.receipt_source.clone();
+        let (dispatched_steering_blocks, prep) =
+            if prep_ctx.inject_side_boundary && !active_commit.steering_boundary_valid {
+                // 基线探测窗口内若已有其他轮次先一步完成边界注入，则退回不带前缀的普通引导并清除过期凭据。
+                (
+                    blocks.clone(),
+                    steering::SteeringReceiptPrep {
+                        source: runtime_source,
+                        cursor: None,
+                        exact_expected: None,
+                        promotion_matcher: input_receipt::input_matcher_for_blocks(&blocks, None),
+                        origin: input_receipt::TranscriptOrigin::Existing,
+                        initial_skip: None,
+                        claimed_steps: HashSet::new(),
+                    },
+                )
+            } else {
+                let prep = prep_ctx
+                    .receipt_prep
+                    .unwrap_or_else(|| steering::SteeringReceiptPrep {
+                        source: runtime_source,
+                        cursor: None,
+                        exact_expected: None,
+                        promotion_matcher: input_receipt::input_matcher_for_blocks(
+                            &prep_ctx.steering_blocks,
+                            None,
+                        ),
+                        origin: input_receipt::TranscriptOrigin::Existing,
+                        initial_skip: None,
+                        claimed_steps: HashSet::new(),
+                    });
+                (prep_ctx.steering_blocks, prep)
+            };
         let mut steering_msg = msg.clone();
         steering_msg.payload = effective_queued_payload.clone();
         let mut steered_resp = self
-            .deliver_steering(
-                id.to_owned(),
-                prep_ctx.runtime,
-                steering_msg,
-                active_commit.turn_id,
-                dispatched_steering_blocks,
-                prep_ctx.built.acp_text,
-                prep_ctx.built.inline_files,
-                prep,
-                active_commit.superseded_rx,
-                active_commit.superseded_before,
-                active_commit.steering_boundary_valid,
-            )
+            .deliver_steering(steering::DeliverSteeringRequest {
+                id: id.to_owned(),
+                runtime: prep_ctx.runtime,
+                message: steering_msg,
+                turn_id: active_commit.turn_id,
+                blocks: dispatched_steering_blocks,
+                acp_text: prep_ctx.built.acp_text,
+                inline_files: prep_ctx.built.inline_files,
+                receipt_prep: prep,
+                superseded_rx: active_commit.superseded_rx,
+                superseded_before: active_commit.superseded_before,
+                injected_side_boundary: active_commit.steering_boundary_valid,
+            })
             .await?;
         steered_resp["steered"] = json!(true);
         Ok(steered_resp)
@@ -3181,6 +3331,8 @@ impl Antigravity {
                 &inherited_turns,
                 false,
             )),
+            confirmed_input_steps: BTreeMap::new(),
+            pending_steering_records: BTreeMap::new(),
             turns: inherited_turns.into(),
         };
         BuiltForkedConversation {
@@ -3521,7 +3673,11 @@ struct DispatchTurnPrep {
     native_at_start: String,
     dispatched_blocks: Vec<Value>,
     injected_side_boundary: bool,
-    proof: Option<(input_receipt::Cursor, input_receipt::ExpectedInput)>,
+    receipt_source: Option<input_receipt::Source>,
+    baseline_cursor: Option<input_receipt::Cursor>,
+    expected_input: Option<input_receipt::ExpectedInput>,
+    transcript_origin: input_receipt::TranscriptOrigin,
+    claimed_steps: HashSet<u64>,
 }
 
 enum FinalizeTurnLockedOutcome {

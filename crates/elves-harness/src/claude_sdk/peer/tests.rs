@@ -1650,20 +1650,7 @@ async fn eager_cli_bootstraps_catalog_from_single_live_cli_and_reuses_it_for_fir
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
-    let mut upper = Upper::start_working(Arc::new(standard_cli)).await;
-    let response = upper
-        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
-        .await;
-    assert_eq!(response["response"]["permissionPending"], true);
-    assert_eq!(
-        response["response"]["nativeSettings"]["changes"]["permissionMode"]["state"],
-        "pending"
-    );
-
-    // 模拟运行中 CLI 意外退出（不经 interrupt 重启）：对端必须立即结清 pending 并推快照。
-    let _ = lock(&upper.log.cli_stop).take().unwrap().send(());
+async fn assert_bypass_permission_settled_offline(upper: &mut Upper) {
     let applied = upper
         .wait_for(|frame| {
             frame["type"] == "shared_snapshot"
@@ -1685,6 +1672,23 @@ async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
             .get("reason")
             .is_none()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
+    let mut upper = Upper::start_working(Arc::new(standard_cli)).await;
+    let response = upper
+        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
+        .await;
+    assert_eq!(response["response"]["permissionPending"], true);
+    assert_eq!(
+        response["response"]["nativeSettings"]["changes"]["permissionMode"]["state"],
+        "pending"
+    );
+
+    // 模拟运行中 CLI 意外退出（不经 interrupt 重启）：对端必须立即结清 pending 并推快照。
+    let _ = lock(&upper.log.cli_stop).take().unwrap().send(());
+    assert_bypass_permission_settled_offline(&mut upper).await;
 
     // 下次发送冷启新 CLI 必须自动带上 bypassPermissions。
     assert_eq!(
@@ -1722,30 +1726,181 @@ async fn bypass_permission_pending_settles_when_restart_ensure_cli_fails() {
     // 让权限重启阶段停止旧 CLI 后的 ensure_cli(false) 失败：旧进程已退出，不能永久停在 pending。
     *lock(&upper.log.refuse_cli_spawn) = true;
     upper.call(json!({"subtype":"interrupt"})).await;
-    let applied = upper
-        .wait_for(|frame| {
-            frame["type"] == "shared_snapshot"
-                && frame["native_status"]["sessionAlive"] == false
-                && frame["native_control"]["settings"]["changes"]["permissionMode"]["state"]
-                    == "applied"
-        })
-        .await;
-    assert_eq!(
-        applied["native_control"]["settings"]["permissionMode"],
-        "bypassPermissions"
-    );
-    assert_eq!(
-        applied["native_control"]["settings"]["changes"]["permissionMode"]["actual"],
-        "bypassPermissions"
-    );
-    assert!(
-        applied["native_control"]["settings"]["changes"]["permissionMode"]
-            .get("reason")
-            .is_none()
-    );
+    assert_bypass_permission_settled_offline(&mut upper).await;
     assert_eq!(
         lock(&upper.log.specs).len(),
         2,
         "应先尝试重启新 CLI，失败且确认进程不存活后离线转正"
+    );
+}
+
+/// 阶段 0.6（0.6-2 / 0.6-3 / 0.6-6）：
+/// - `shared_send` 返回交给 CLI 的原生 `nativeUuid` 与 `sentAtMs`；
+/// - `cancel_async_message` 经 CLI 控制协议撤回未读引导，区分 `cancelled: true` / `cancelled: false` / CLI 已退出；
+/// - `abandon_pending` 通知读取器清理已退回排队区的旧 `pending` 意图。
+#[tokio::test(start_paused = true)]
+async fn peer_send_returns_native_uuid_and_sent_at_ms_and_cancel_async_message_handles_outcomes() {
+    let cancelled_set = Arc::new(StdMutex::new(std::collections::HashSet::<String>::new()));
+    let cancelled_for_cli = cancelled_set.clone();
+    let cli: Script = Arc::new(move |frame| {
+        if frame["type"] == "control_request"
+            && frame["request"]["subtype"] == "cancel_async_message"
+        {
+            let target = frame["request"]["message_uuid"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let can_cancel = lock(&cancelled_for_cli).contains(&target);
+            if can_cancel {
+                return vec![
+                    json!({"type":"command_lifecycle","command_uuid":target,"state":"cancelled"}),
+                    success(
+                        &frame["request_id"],
+                        json!({"cancelled": true, "message_uuid": target}),
+                    ),
+                ];
+            }
+            return vec![success(
+                &frame["request_id"],
+                json!({"cancelled": false, "message_uuid": target}),
+            )];
+        }
+        standard_cli(frame)
+    });
+    let mut upper = Upper::start_working(cli).await;
+
+    let mut steer1 = send_request("steer-1", "未读引导");
+    steer1["steer"] = json!(true);
+    let sent1 = upper.call(steer1).await;
+    assert_eq!(sent1["subtype"], "success", "{sent1}");
+    let uuid1 = sent1["response"]["nativeUuid"]
+        .as_str()
+        .expect("shared_send 必须返回 nativeUuid")
+        .to_owned();
+    assert!(!uuid1.is_empty());
+    assert!(
+        sent1["response"]["sentAtMs"]
+            .as_u64()
+            .is_some_and(|ms| ms > 0),
+        "shared_send 必须返回有效 sentAtMs"
+    );
+
+    let mut steer2 = send_request("steer-2", "已被读到的引导");
+    steer2["steer"] = json!(true);
+    let sent2 = upper.call(steer2).await;
+    let uuid2 = sent2["response"]["nativeUuid"]
+        .as_str()
+        .expect("第二条引导同样返回 nativeUuid")
+        .to_owned();
+
+    // 标记 uuid1 未被消费可撤回，uuid2 已被消费不可撤回。
+    lock(&cancelled_set).insert(uuid1.clone());
+
+    let cancel1 = upper
+        .call(json!({"subtype":"cancel_async_message","message_uuid":uuid1}))
+        .await;
+    assert_eq!(cancel1["subtype"], "success", "{cancel1}");
+    assert_eq!(cancel1["response"]["cancelled"], true);
+    assert_eq!(cancel1["response"]["cliExited"], false);
+
+    let cancel2 = upper
+        .call(json!({"subtype":"cancel_async_message","message_uuid":uuid2}))
+        .await;
+    assert_eq!(cancel2["subtype"], "success", "{cancel2}");
+    assert_eq!(cancel2["response"]["cancelled"], false);
+    assert_eq!(cancel2["response"]["cliExited"], false);
+
+    // 撤回后 CLI 依然存活，再调用 abandon_pending 清理读取器里的 pending 意图。
+    let abandon = upper
+        .call(json!({"subtype":"abandon_pending","uuid":uuid1}))
+        .await;
+    assert_eq!(abandon["subtype"], "success", "{abandon}");
+    assert!(
+        upper
+            .reader_log()
+            .iter()
+            .any(|req| req["subtype"] == "sdk_abandon" && req["uuid"] == uuid1),
+        "abandon_pending 必须通知读取器执行 sdk_abandon"
+    );
+
+    // CLI 退出后再调 cancel_async_message，必须回报 cliExited: true。
+    let _ = lock(&upper.log.cli_stop).take().unwrap().send(());
+    upper
+        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["sessionAlive"] == false)
+        .await;
+    let cancel_after_exit = upper
+        .call(json!({"subtype":"cancel_async_message","message_uuid":uuid2}))
+        .await;
+    assert_eq!(
+        cancel_after_exit["subtype"], "success",
+        "{cancel_after_exit}"
+    );
+    assert_eq!(cancel_after_exit["response"]["cancelled"], false);
+    assert_eq!(cancel_after_exit["response"]["cliExited"], true);
+}
+
+/// 阶段 0.6 返工（T1，防 peer 层把未连接、通道断开或 host_error 误报为 cliExited / 停止假成功）：
+/// - `shared_attach` 只以 `attach_only` 探测宿主且绝不启动新 CLI，严格区分 alive / exited / unknown；
+/// - 未接上宿主时若通道断开（无 host_exit），`cancel_async_message` 不得报 `cliExited: true`，`interrupt` 必须报错而非假成功；
+/// - 宿主仍在但未接上时，`interrupt` 必须先 `attach_only` 接回宿主再发送 `interrupt`。
+#[tokio::test(start_paused = true)]
+async fn t1_peer_never_treats_detached_or_disconnected_as_cli_exited() {
+    // 场景 1：宿主连不上（refuse = true，通道直接断开无 host_exit）
+    let mut upper = Upper::start_with(
+        Arc::new(standard_cli),
+        false,
+        true,
+        Duration::from_secs(600),
+    );
+    upper.initialize(json!({})).await;
+    let attach_unknown = upper.call(json!({"subtype":"shared_attach"})).await;
+    assert_eq!(attach_unknown["subtype"], "success", "{attach_unknown}");
+    assert_eq!(attach_unknown["response"]["cliState"], "unknown");
+    assert_eq!(attach_unknown["response"]["attached"], false);
+    assert!(
+        lock(&upper.log.specs).iter().all(|s| s.attach_only),
+        "shared_attach 绝不能启动新的 CLI"
+    );
+
+    let cancel = upper
+        .call(json!({"subtype":"cancel_async_message","message_uuid":"u-1"}))
+        .await;
+    assert_eq!(cancel["subtype"], "success", "{cancel}");
+    assert_eq!(
+        cancel["response"]["cliExited"], false,
+        "通道直接断开（无 host_exit）不得误判为 cliExited: true"
+    );
+    assert_eq!(cancel["response"]["cliState"], "unknown");
+    let intr = upper.call(json!({"subtype":"interrupt"})).await;
+    assert_eq!(
+        intr["subtype"], "error",
+        "未接上宿主且未收到 host_exit 时，interrupt 不得直接算成功：{intr}"
+    );
+
+    // 场景 2：宿主明确已退出（host_exists = false，Fake 对 attach_only 回 host_exit）
+    let mut upper_exited = Upper::start(Arc::new(standard_cli), false, Duration::from_secs(600));
+    upper_exited.initialize(json!({})).await;
+    let attach_exited = upper_exited.call(json!({"subtype":"shared_attach"})).await;
+    assert_eq!(attach_exited["subtype"], "success", "{attach_exited}");
+    assert_eq!(attach_exited["response"]["cliState"], "exited");
+    assert_eq!(attach_exited["response"]["attached"], false);
+
+    // 场景 3：宿主仍在运行（host_exists = true），但 initialize 时没接（attach = false）；
+    // 点停止时 interrupt 必须先 attach_only 接回宿主再发 interrupt。
+    let mut upper2 = Upper::start(Arc::new(standard_cli), true, Duration::from_secs(600));
+    upper2.initialize(json!({"attach":false})).await;
+    assert!(upper2.cli_log().is_empty());
+    let intr2 = upper2.call(json!({"subtype":"interrupt"})).await;
+    assert_eq!(intr2["subtype"], "success", "{intr2}");
+    assert!(
+        upper2
+            .cli_log()
+            .iter()
+            .any(|f| f["type"] == "control_request" && f["request"]["subtype"] == "interrupt"),
+        "未接上但宿主仍在时，interrupt 必须先接回宿主再发 interrupt"
+    );
+    assert!(
+        lock(&upper2.log.specs).iter().all(|s| s.attach_only),
+        "interrupt 接回宿主必须只用 attach_only"
     );
 }

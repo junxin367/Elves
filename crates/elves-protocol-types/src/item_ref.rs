@@ -120,6 +120,18 @@ impl<'a> ItemRef<'a> {
         self.0.get("sentAtMs").and_then(Value::as_u64)
     }
 
+    pub fn client_id(self) -> Option<&'a str> {
+        self.0.get("clientId").and_then(Value::as_str)
+    }
+
+    pub fn pending_steering(self) -> bool {
+        self.0.get("pendingSteering").and_then(Value::as_bool) == Some(true)
+    }
+
+    pub fn turn_id(self) -> Option<&'a str> {
+        self.0.get("turnId").and_then(Value::as_str)
+    }
+
     /// 统一终态谓词，与三后端状态机保持一致。
     pub fn is_terminal(self) -> bool {
         matches!(
@@ -246,6 +258,8 @@ impl<'a> ItemRef<'a> {
                     "id" | "clientId"
                         | "status"
                         | "sentAtMs"
+                        | "pendingSteering"
+                        | "turnId"
                         | "backgroundStatus"
                         | "statusOnly"
                         | "ambient"
@@ -273,6 +287,30 @@ impl<'a> ItemMut<'a> {
     #[inline]
     pub fn as_ref(&self) -> ItemRef<'_> {
         ItemRef::new(self.0)
+    }
+
+    pub fn set_client_id(&mut self, client_id: impl Into<String>) {
+        set_obj_field(self.0, "clientId", json!(client_id.into()));
+    }
+
+    pub fn set_pending_steering(&mut self, pending: bool) {
+        if pending {
+            set_obj_field(self.0, "pendingSteering", json!(true));
+        } else {
+            remove_obj_field(self.0, "pendingSteering");
+        }
+    }
+
+    pub fn set_sent_at_ms(&mut self, ms: u64) {
+        set_obj_field(self.0, "sentAtMs", json!(ms));
+    }
+
+    pub fn set_turn_id(&mut self, turn_id: impl Into<String>) {
+        set_obj_field(self.0, "turnId", json!(turn_id.into()));
+    }
+
+    pub fn clear_turn_id(&mut self) -> Option<Value> {
+        remove_obj_field(self.0, "turnId")
     }
 
     pub fn set_agy_subagent_native_id(&mut self, native_id: impl Into<String>) {
@@ -370,6 +408,66 @@ impl<'a> ItemMut<'a> {
     pub fn set_quote_title_source(&mut self, source: Value) {
         set_obj_field(self.0, KEY_QUOTE_TITLE_SOURCE, source);
     }
+}
+
+/// 统一为三实例“已接收、待生效” `userMessage` 条目补齐协议字段（阶段 0.6 第 2.2 节）：
+/// `clientId`（全程不变）、`pendingSteering: true`、`turnId` 与 `sentAtMs`（交给 CLI 的时刻）。
+pub fn apply_pending_steering_item_fields(
+    item: &mut Value,
+    client_id: &str,
+    turn_id: &str,
+    sent_at_ms: u64,
+) {
+    let mut mutator = ItemMut::new(item);
+    if !client_id.is_empty() {
+        mutator.set_client_id(client_id);
+    }
+    mutator.set_pending_steering(true);
+    if !turn_id.is_empty() {
+        mutator.set_turn_id(turn_id);
+    }
+    if sent_at_ms > 0 {
+        mutator.set_sent_at_ms(sent_at_ms);
+    }
+}
+
+/// 引导生效归位时移除条目上的 `pendingSteering` 标记，返回移除前是否为待生效态。
+pub fn clear_pending_steering_item_flag(item: &mut Value) -> bool {
+    let was_pending = ItemRef::new(item).pending_steering();
+    if was_pending {
+        ItemMut::new(item).set_pending_steering(false);
+    }
+    was_pending
+}
+
+/// 统一为三实例发送/引导 HTTP 回执补齐 `clientUserMessageId`、`clientId`、`turnId`、`sentAtMs` 与 `pendingSteering` 字段。
+pub fn apply_steering_receipt_fields(
+    receipt: &mut Value,
+    client_id: &str,
+    turn_id: Option<&str>,
+    sent_at_ms: u64,
+    pending_steering: bool,
+) {
+    let Some(map) = receipt.as_object_mut() else {
+        return;
+    };
+    if !client_id.is_empty() {
+        if map
+            .get("clientUserMessageId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            map.insert("clientUserMessageId".to_owned(), json!(client_id));
+        }
+        map.insert("clientId".to_owned(), json!(client_id));
+    }
+    if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+        map.insert("turnId".to_owned(), json!(tid));
+    }
+    if sent_at_ms > 0 {
+        map.insert("sentAtMs".to_owned(), json!(sent_at_ms));
+    }
+    map.insert("pendingSteering".to_owned(), json!(pending_steering));
 }
 
 /// 已解包为 `&mut Map<String, Value>` 的条目可变视图。
@@ -2038,5 +2136,53 @@ mod tests {
             !PayloadMapRef::new(inline_bad.as_object().unwrap())
                 .has_only_allowed_draft_inline_quote_keys()
         );
+    }
+
+    #[test]
+    fn steering_protocol_fields_helpers_round_trip_and_skip_unread_diff() {
+        let mut item = json!({
+            "id": "steer-1",
+            "type": "userMessage",
+            "content": [{ "type": "text", "text": "继续检查" }]
+        });
+        apply_pending_steering_item_fields(&mut item, "client-1", "turn-1", 1_798_300_000_123);
+        let ir = ItemRef::new(&item);
+        assert_eq!(ir.client_id(), Some("client-1"));
+        assert!(ir.pending_steering());
+        assert_eq!(ir.turn_id(), Some("turn-1"));
+        assert_eq!(ir.sent_at_ms(), Some(1_798_300_000_123));
+
+        let unread_keys: Vec<_> = ir.unread_content_fields().map(|(k, _)| k).collect();
+        assert!(!unread_keys.contains(&"pendingSteering"));
+        assert!(!unread_keys.contains(&"turnId"));
+
+        assert!(clear_pending_steering_item_flag(&mut item));
+        assert!(!ItemRef::new(&item).pending_steering());
+        assert!(item.get("pendingSteering").is_none());
+        assert!(!clear_pending_steering_item_flag(&mut item));
+
+        let mut receipt = json!({ "ok": true, "deliveryState": "accepted" });
+        apply_steering_receipt_fields(
+            &mut receipt,
+            "client-1",
+            Some("turn-1"),
+            1_798_300_000_123,
+            true,
+        );
+        assert_eq!(receipt["clientUserMessageId"], "client-1");
+        assert_eq!(receipt["clientId"], "client-1");
+        assert_eq!(receipt["turnId"], "turn-1");
+        assert_eq!(receipt["sentAtMs"], 1_798_300_000_123_u64);
+        assert_eq!(receipt["pendingSteering"], true);
+
+        apply_steering_receipt_fields(
+            &mut receipt,
+            "client-1",
+            Some("turn-1"),
+            1_798_300_000_456,
+            false,
+        );
+        assert_eq!(receipt["pendingSteering"], false);
+        assert_eq!(receipt["sentAtMs"], 1_798_300_000_456_u64);
     }
 }

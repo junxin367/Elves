@@ -194,3 +194,28 @@ export function clearPendingSteeringFlag(entry?: any): any {
   delete settled.pendingSteering;
   return settled;
 }
+
+export type OffsetTextDeltaOutcome = { readonly kind: "append"; readonly text: string } | { readonly kind: "noop" } | { readonly kind: "gap" };
+
+// T16：流式文本增量按后端给出的 UTF-16 码元偏移 textOffset 与本地已有正文对齐，
+// 精确消除刷新/切回时的重复拼接与缺字跳号；未带 textOffset 的旧后端/录制沿用直接追加。
+export function applyOffsetTextDelta(curText: string, delta: string, textOffset: unknown): OffsetTextDeltaOutcome {
+  if (typeof textOffset !== "number" || !Number.isSafeInteger(textOffset) || textOffset < 0) {
+    return { kind: "append", text: `${curText}${delta}` };
+  }
+  const curLen = curText.length;
+  if (textOffset === curLen) {
+    return { kind: "append", text: `${curText}${delta}` };
+  }
+  if (textOffset < curLen) {
+    if (textOffset + delta.length <= curLen) {
+      return { kind: "noop" };
+    }
+    const overlapLen = curLen - textOffset;
+    if (curText.slice(textOffset) !== delta.slice(0, overlapLen)) {
+      return { kind: "gap" };
+    }
+    return { kind: "append", text: `${curText}${delta.slice(overlapLen)}` };
+  }
+  return { kind: "gap" };
+}

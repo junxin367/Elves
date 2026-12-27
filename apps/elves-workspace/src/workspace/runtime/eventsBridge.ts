@@ -5,7 +5,7 @@
 
 import { replaceApprovalRequests } from "../../protocol/approval-state";
 import { setPendingPassiveReadThreadId } from "../../protocol/conversation/event-sync";
-import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "../../protocol/conversation/history-state";
+import { applyOffsetTextDelta, completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "../../protocol/conversation/history-state";
 import { applyAgyAskQuestionDedupe, mergeClaudeIncomingTurnWithExisting, shouldIgnoreStaleAgentMessageUpdate } from "../../protocol/conversation/live-ingest";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
@@ -40,6 +40,7 @@ import {
   type ReceiptOwnerKey,
   type ReceiptStoreHook,
   buildReceiptTargetKey,
+  isReturnedPausedQueueMessage,
   sideReceiptOwnerKey,
   useReceiptStore,
 } from "../../stores/receiptStore";
@@ -56,6 +57,7 @@ import {
   type ThreadStatusValue,
   type ThreadTurnItem,
   type ThreadTurnRecord,
+  isThreadSliceActive,
   normalizeThreadStatusType,
   useThreadLiveStore,
 } from "../../stores/threadLiveStore";
@@ -74,6 +76,18 @@ import {
 } from "./runtimeTransport";
 
 type TouchedStoreName = "session" | "threadLive" | "receipt" | "sidebar" | "streamPacer";
+type TurnUpsertFn = (
+  turn: ThreadTurnRecord,
+  compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
+  extra?: {
+    readonly sessionPlan?: readonly unknown[] | null;
+    readonly touchTurns?: readonly string[];
+    readonly touchFields?: readonly string[];
+    readonly touchItems?: readonly string[];
+    readonly syncState?: "live" | "stale";
+    readonly removeTurnIds?: readonly string[];
+  },
+) => void;
 
 const RECONNECT_MESSAGE_RE = /^Reconnecting(?:\.{3}|…)?\s+\d+\s*\/\s*\d+$/iu;
 const ACTIVE_STATUS_SET = new Set<string>(["active", "inProgress", "running"]);
@@ -394,27 +408,39 @@ function patchSidebarSummary(
   return true;
 }
 
+type ApplyItemDeltaResult =
+  { readonly kind: "updated"; readonly turn: ThreadTurnRecord; readonly prevText: string } | { readonly kind: "gap"; readonly itemId: string } | null;
+
 function applyItemDeltaToTurns(
   existingTurns: readonly ThreadTurnRecord[],
   turnId: string,
   method: string,
   params: Record<string, unknown>,
-): ThreadTurnRecord | null {
+): ApplyItemDeltaResult {
   const itemId = asText(params.itemId);
   const delta = asString(params.delta) ?? "";
   if (!itemId || (!delta && method !== "item/reasoning/summaryPartAdded" && method !== "item/fileChange/patchUpdated")) return null;
+  const isTextDelta = !method.includes("commandExecution") && !method.includes("reasoning") && method !== "item/fileChange/patchUpdated";
   const currentTurn = getOrCreateTurn(existingTurns, turnId);
   const items = [...currentTurn.items];
   let idx = items.findIndex(entry => entry.id === itemId);
+  const prevItem = idx >= 0 ? (items[idx] as ThreadTurnItem) : null;
+  if (prevItem && (normalizeThreadStatusType(prevItem.status) === "completed" || prevItem.remoteItemCompleted === true)) return null;
+  const prevText = isTextDelta ? (asString((prevItem as Record<string, unknown> | null)?.text) ?? "") : "";
+  let alignedText: string | null = null;
+  if (isTextDelta) {
+    const aligned = applyOffsetTextDelta(prevText, delta, params.textOffset);
+    if (aligned.kind === "noop") return null;
+    if (aligned.kind === "gap") return { kind: "gap", itemId };
+    alignedText = aligned.text;
+  }
   let item: Record<string, unknown>;
   if (idx < 0) {
     item = { id: itemId, type: DELTA_ITEM_TYPES.find(([token]) => method.includes(token))?.[1] ?? "agentMessage", status: "inProgress" };
     idx = items.length;
     items.push(item as ThreadTurnItem);
   } else {
-    const prev = items[idx] as ThreadTurnItem;
-    if (normalizeThreadStatusType(prev.status) === "completed" || prev.remoteItemCompleted === true) return null;
-    item = { ...prev };
+    item = { ...(prevItem as ThreadTurnItem) };
   }
   if (method.includes("commandExecution")) {
     item.aggregatedOutput = `${asString(item.aggregatedOutput) ?? ""}${delta}`;
@@ -425,16 +451,16 @@ function applyItemDeltaToTurns(
     const parts = Array.isArray(item[field]) ? [...(item[field] as unknown[])] : item[field] ? [item[field]] : [];
     while (parts.length <= partIdx) parts.push("");
     const prevPart = parts[partIdx];
-    const prevText = asString(prevPart) ?? asString(asRecord(prevPart).text) ?? "";
-    parts[partIdx] = prevPart && typeof prevPart === "object" ? { ...asRecord(prevPart), text: prevText + delta } : prevText + delta;
+    const prevPartText = asString(prevPart) ?? asString(asRecord(prevPart).text) ?? "";
+    parts[partIdx] = prevPart && typeof prevPart === "object" ? { ...asRecord(prevPart), text: prevPartText + delta } : prevPartText + delta;
     item[field] = parts;
   } else if (method === "item/fileChange/patchUpdated") {
     item.changes = params.changes;
   } else {
-    item.text = `${asString(item.text) ?? ""}${delta}`;
+    item.text = alignedText ?? `${prevText}${delta}`;
   }
   items[idx] = item as ThreadTurnItem;
-  return { ...currentTurn, items };
+  return { kind: "updated", turn: { ...currentTurn, items }, prevText };
 }
 
 // 按 6072e9be6 恢复（LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:30-52 & 635；
@@ -489,6 +515,8 @@ function upsertTurnItem(
   const currentTurn = getOrCreateTurn(existingTurns, turnId);
   const items = [...currentTurn.items];
   const normalizedIncoming = normalizeDisplayedUserMessage(incoming) as ThreadTurnItem;
+  const incomingSentAtMs = asOptionalNumber((normalizedIncoming as Record<string, unknown>).sentAtMs);
+  const paramSentAtMs = asOptionalNumber(params.sentAtMs);
   const nextItem: ThreadTurnItem = {
     ...normalizedIncoming,
     ...compactRecord({
@@ -498,6 +526,7 @@ function upsertTurnItem(
         normalizedIncoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed") ? method === "item/completed" : undefined,
       startedAtMs: asOptionalNumber(params.startedAtMs),
       completedAtMs: asOptionalNumber(params.completedAtMs),
+      sentAtMs: incomingSentAtMs ?? (paramSentAtMs !== undefined && paramSentAtMs > 0 ? paramSentAtMs : undefined),
     }),
   };
   let idx = items.findIndex(entry => entry.id === nextItem.id);
@@ -508,11 +537,12 @@ function upsertTurnItem(
         ? (nextItem as { readonly clientMessageId: string }).clientMessageId
         : null;
   if (idx < 0 && nextItem.type === "userMessage" && nextClientId) {
-    // 按 6072e9be6 恢复（LP-0293）：旧位置 assets/harness/features/conversation/live-ingest.js & 17-history-edit-handoff.case.mjs:1871-1891；
-    // 原生 userMessage 到达时同时匹配 remotePendingInput 与 remoteConfirmedInput 占位，按 clientId 无缝去重接替。
+    // 按 6072e9be6 恢复（LP-0293）并统一阶段 0.6-3（Codex/AGY/Claude 待生效引导接替）：
+    // 原生 userMessage 到达时同时匹配 remotePendingInput、remoteConfirmedInput 与 pendingSteering 占位
+    // （Codex 占位 id 为 {turnId}-steer-{clientId}，原生条目 id 为 CLI 生成的 UUID，两者靠 clientId 关联）。
     idx = items.findIndex(
       entry =>
-        (entry.remotePendingInput === true || entry.remoteConfirmedInput === true) &&
+        (entry.remotePendingInput === true || entry.remoteConfirmedInput === true || entry.pendingSteering === true) &&
         (entry.clientId === nextClientId || (entry as { readonly clientMessageId?: unknown }).clientMessageId === nextClientId),
     );
   }
@@ -526,7 +556,25 @@ function upsertTurnItem(
       nextItem.remotePendingInput !== true &&
       nextItem.remoteConfirmedInput !== true,
   );
-  let mergedItem = (replacingConfirmedPlaceholder ? nextItem : previous ? mergeItemProjection(previous, nextItem) : nextItem) as ThreadTurnItem;
+  const promotedNativeItem =
+    previous?.pendingSteering === true &&
+    nextItem.type === "userMessage" &&
+    nextItem.pendingSteering !== true &&
+    nextItem.sentAtMs == null &&
+    typeof previous.sentAtMs === "number"
+      ? ({ ...nextItem, sentAtMs: previous.sentAtMs } as ThreadTurnItem)
+      : nextItem;
+  let mergedItem = (
+    replacingConfirmedPlaceholder ? promotedNativeItem : previous ? mergeItemProjection(previous, promotedNativeItem) : promotedNativeItem
+  ) as ThreadTurnItem;
+  // T16：刷新读历史已带回进行中的流式正文后，若迟到的 item/started 携带空或更短文本，保留已展示的更长正文防闪空。
+  if (method === "item/started" && previous && (previous.type === "agentMessage" || previous.type === "assistantMessage" || previous.type === "plan")) {
+    const prevText = asString((previous as Record<string, unknown>).text) ?? "";
+    const mergedText = asString((mergedItem as Record<string, unknown>).text) ?? "";
+    if (prevText.length > mergedText.length) {
+      mergedItem = { ...mergedItem, text: prevText } as ThreadTurnItem;
+    }
+  }
   // 双层引导状态机单调不可逆（UI-024）：同一条 userMessage 已晋升进正式时间线后，迟到事件不得将其退回 pendingSteering: true。
   if (
     previous?.type === "userMessage" &&
@@ -573,11 +621,14 @@ function upsertTurnItem(
   return { ...currentTurn, items };
 }
 
+const DELTA_GAP_RESYNC_COOLDOWN_MS = 1500;
+
 class WorkspaceEventsBridgeImpl {
   private readonly options: WorkspaceEventsBridgeOptions;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribePacer: (() => void) | null = null;
   private unsubscribePageResume: (() => void) | null = null;
+  private readonly deltaGapResyncAt = new Map<string, number>();
   private running = false;
 
   constructor(options: WorkspaceEventsBridgeOptions) {
@@ -668,6 +719,105 @@ class WorkspaceEventsBridgeImpl {
     return { method, threadId, ignored, sidebarRefreshScheduled, storesTouched: [...touched] };
   }
 
+  private syncQueuedMessagesWithIncomingUsers(threadId: string, turnId: string | null, items: readonly ThreadTurnItem[], touched: Set<TouchedStoreName>): void {
+    const queueMessages = this.threadLiveStore.getState().byThreadId[threadId]?.queue.messages;
+    if (!queueMessages?.length || items.length === 0) return;
+    const userItems = items.filter(item => item?.type === "userMessage");
+    if (userItems.length === 0) return;
+    const authEpoch = this.options.transport?.getAuthEpoch?.();
+    const owners = this.resolveOwners(threadId);
+    if (owners.length === 0) return;
+    for (const userItem of userItems) {
+      const itemIds = new Set<string>(sentMessageIdentities(userItem) as string[]);
+      if (itemIds.size === 0) continue;
+      const matchedQueue = queueMessages.find(
+        msg => msg && msg.action !== "compact" && !isReturnedPausedQueueMessage(msg) && (sentMessageIdentities(msg) as string[]).some(id => itemIds.has(id)),
+      );
+      if (!matchedQueue) continue;
+      const clientMessageId =
+        asString((userItem as Record<string, unknown>).clientId) ??
+        asString((userItem as Record<string, unknown>).clientUserMessageId) ??
+        asString(visibleQueueMessageKey(matchedQueue)) ??
+        asString(matchedQueue.id) ??
+        userItem.id;
+      if (!clientMessageId) continue;
+      const sentAtMs = asOptionalNumber((userItem as Record<string, unknown>).sentAtMs);
+      const pendingSteering = userItem.pendingSteering === true;
+      for (const ownerKey of owners) {
+        if (
+          this.receiptStore.getState().recordConfirmedMessage(
+            ownerKey,
+            {
+              clientMessageId,
+              threadId,
+              turnId: turnId ?? asString((userItem as Record<string, unknown>).turnId) ?? null,
+              messageId: asString(matchedQueue.id) ?? null,
+              status: "confirmed",
+              ...(sentAtMs !== undefined && sentAtMs > 0 ? { sentAtMs } : {}),
+              ...(pendingSteering ? { pendingSteering: true } : {}),
+              item: userItem,
+            },
+            authEpoch,
+          )
+        ) {
+          touched.add("receipt");
+        }
+      }
+    }
+  }
+
+  private clearReturnedSteeringsFromThread(threadId: string, queuedMessages: readonly ThreadQueueMessage[], touched: Set<TouchedStoreName>): void {
+    if (!queuedMessages.length) return;
+    // 阶段 0.6-4（C2）：只有版本门控通过的新权威队列快照才会进入本函数。
+    // 凡后端队列里存在的非 accepted/非 compact 项（含已暂停、正常结束退回队头的普通 queued 及 outcome-unknown），
+    // 一律清理正文中对应的 pendingSteering 占位和未转正回执（即使后端随后立刻 drain_queues 激活新轮也不漏清）。
+    const hasCandidates = queuedMessages.some(msg => msg && msg.remoteDeliveryState !== "accepted" && msg.action !== "compact");
+    if (!hasCandidates) return;
+    const returnedIdSet = new Set<string>();
+    for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
+      const ids = this.receiptStore.getState().clearReturnedPendingSteerings(ownerKey, threadId, queuedMessages, { includePlainQueued: true });
+      for (const id of ids) returnedIdSet.add(id);
+    }
+    // 跨设备/刷新场景下本地 receiptStore 可能无该条记录，需直接纳入已退回排队项的稳定身份以同步清理正文待生效占位。
+    for (const msg of queuedMessages) {
+      if (!msg || msg.remoteDeliveryState === "accepted" || msg.action === "compact") continue;
+      for (const id of sentMessageIdentities(msg) as string[]) returnedIdSet.add(id);
+    }
+    if (returnedIdSet.size === 0) return;
+    touched.add("receipt");
+    const slice = this.threadLiveStore.getState().byThreadId[threadId];
+    if (!slice || slice.turns.length === 0) return;
+    let mutated = false;
+    const nextTurns: ThreadTurnRecord[] = [];
+    for (const turn of slice.turns) {
+      if (!Array.isArray(turn.items) || turn.items.length === 0) {
+        nextTurns.push(turn);
+        continue;
+      }
+      const hadOnlyPendingSteering = turn.items.every(it => it?.type === "userMessage" && it.pendingSteering === true);
+      const filtered = turn.items.filter(it => {
+        if (it?.type !== "userMessage" || it.pendingSteering !== true) return true;
+        return !(sentMessageIdentities(it) as string[]).some(id => returnedIdSet.has(id));
+      });
+      if (filtered.length !== turn.items.length) {
+        mutated = true;
+        if (filtered.length === 0 && hadOnlyPendingSteering) continue;
+        nextTurns.push({ ...turn, items: filtered });
+      } else {
+        nextTurns.push(turn);
+      }
+    }
+    if (mutated) {
+      this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
+        mode: "replace",
+        turns: nextTurns,
+        fromLiveTail: true,
+        updatedAt: this.now(),
+      });
+      touched.add("threadLive");
+    }
+  }
+
   private ingestQueue(
     threadId: string,
     source: Record<string, unknown>,
@@ -694,6 +844,10 @@ class WorkspaceEventsBridgeImpl {
       return undefined;
     }
     touched.add("threadLive");
+    // 阶段 0.6-4：后端核实未生效引导退回排队区（标 paused，或轮次结束后退回队首）时，同步清除对应未生效的 pendingSteering 正文占位。
+    if (Array.isArray(queuedMessages) && queuedMessages.length > 0) {
+      this.clearReturnedSteeringsFromThread(threadId, queuedMessages, touched);
+    }
     // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:591-612（applySidebarThreadQueue）
     // 队列变更时同步更新主会话 hasActiveQueue 及所属父会话 sideThreadAttention.activeQueue，配合 3s 防抖实现排队保位。
     if (Array.isArray(queuedMessages)) {
@@ -1389,6 +1543,9 @@ class WorkspaceEventsBridgeImpl {
         }
       }
       if (turnsToApply.length > 0) {
+        for (const t of turnsToApply) {
+          this.syncQueuedMessagesWithIncomingUsers(threadId, t.id, asArray<ThreadTurnItem>(t.items), touched);
+        }
         this.acknowledgeOwnersNativeTurns(threadId, turnsToApply, touched, turnIds);
         if (
           this.resolvePendingIfMatched(
@@ -1601,7 +1758,19 @@ class WorkspaceEventsBridgeImpl {
       const isActiveStatus = ACTIVE_STATUS_SET.has(ctx.statusType);
       const enteringActive = isActiveStatus || Boolean(passiveActiveTurnId);
       const validSidebarStatus = VALID_SIDEBAR_STATUS_TYPES.has(ctx.statusType);
-      if (currentSlice?.thread || hasPassiveField || enteringActive || Array.isArray(params.backgroundTaskItems) || passiveSettled) {
+      // 阶段 0.6-7（AGY P11）：会话进入空闲终态时若本地仍有任意未结束轮次，标 stale 强制补拉历史收敛，防止停止按钮常亮。
+      const hasUnfinishedLocalTurnOnIdle =
+        becomingIdle &&
+        !passiveActiveTurnId &&
+        Boolean(currentSlice?.turns.some(t => !isVirtualSentTurn(t) && ACTIVE_STATUS_SET.has(normalizeThreadStatusType(t?.status))));
+      if (
+        currentSlice?.thread ||
+        hasPassiveField ||
+        enteringActive ||
+        Array.isArray(params.backgroundTaskItems) ||
+        passiveSettled ||
+        hasUnfinishedLocalTurnOnIdle
+      ) {
         const prevThreadPriority = asRecord(currentSlice?.thread?.priority);
         const { attentionState: _staleThreadAttention, ...restThreadPriority } = prevThreadPriority;
         patchMeta({
@@ -1630,6 +1799,7 @@ class WorkspaceEventsBridgeImpl {
                 ...(!isVisible ? { syncState: "stale" as const } : {}),
               }
             : {}),
+          ...(hasUnfinishedLocalTurnOnIdle ? { syncState: "stale" as const } : {}),
         });
       }
       if (enteringActive) {
@@ -1809,18 +1979,7 @@ class WorkspaceEventsBridgeImpl {
     existingTurns: readonly ThreadTurnRecord[],
     ctx: { readonly scope: string; readonly selectedId: string | null },
     touched: Set<TouchedStoreName>,
-    upsertTurn: (
-      turn: ThreadTurnRecord,
-      compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
-      extra?: {
-        readonly sessionPlan?: readonly unknown[] | null;
-        readonly touchTurns?: readonly string[];
-        readonly touchFields?: readonly string[];
-        readonly touchItems?: readonly string[];
-        readonly syncState?: "live" | "stale";
-        readonly removeTurnIds?: readonly string[];
-      },
-    ) => void,
+    upsertTurn: TurnUpsertFn,
   ): void {
     if (isTurnEvictedByEdit(targetThreadId, { ...turnObj, id: turnId })) return;
     const started = method === "turn/started";
@@ -1854,21 +2013,63 @@ class WorkspaceEventsBridgeImpl {
         ? rawTurnStatus
         : "completed";
     const nextStatus: ThreadStatusValue = started ? "inProgress" : (terminalStatus as ThreadStatusValue);
+    const rawItemsView = asString(turnObj.itemsView) ?? asString(params.itemsView) ?? "";
+    const isPartialItemsView = rawItemsView === "summary" || rawItemsView === "notLoaded";
+    const returnedQueueIds = !started
+      ? new Set<string>(
+          (this.threadLiveStore.getState().byThreadId[targetThreadId]?.queue.messages ?? [])
+            .filter(msg => msg && msg.remoteDeliveryState !== "accepted" && msg.action !== "compact")
+            .flatMap(msg => sentMessageIdentities(msg) as string[]),
+        )
+      : new Set<string>();
+    // 阶段 0.6 第 2.2 节（C1）：状态只由后端给出，前端绝不在部分/空 items 的 turn/completed 里擅自删掉 pendingSteering。
+    // 若队列快照中已有对应退回项（已暂停/退回队头/待核对），立即滤除占位；其余仍在等待后端 1 秒两遍核对的待生效项保持 pendingSteering: true，
+    // 直到后端推送无 pendingSteering 的原生条目归位，或推送 thread/queue/changed 退回清除。
+    const settleExistingCompletedItems = (sourceItems: readonly ThreadTurnItem[]): ThreadTurnItem[] =>
+      sourceItems.filter(it => !(it?.pendingSteering === true && (sentMessageIdentities(it) as string[]).some(id => returnedQueueIds.has(id))));
     let mergedItems: readonly ThreadTurnItem[];
     if (Array.isArray(turnObj.items)) {
       const incomingItems = normalizeDisplayedTurnItems(turnObj.items) as ThreadTurnItem[];
       if (incomingItems.length === 0 && existing?.items.length) {
         // UI-024：Codex turn/started 与部分 turn/completed 常携带空 items: []，严禁用空数组覆盖已收到的 userMessage / 过程条目。
-        mergedItems = started
-          ? existing.items
-          : dedupAgyAskQuestionItemsOnCompleted(
-              existing.items.map(it => {
-                if (it?.pendingSteering !== true) return it;
-                const cleared = { ...it } as Record<string, unknown>;
-                delete cleared.pendingSteering;
-                return cleared as unknown as ThreadTurnItem;
-              }),
-            );
+        // 阶段 0.6-4：轮次结束若队列快照中已有对应的已暂停退回项，严禁把未生效的 pendingSteering 误转正留在正文。
+        mergedItems = started ? existing.items : dedupAgyAskQuestionItemsOnCompleted(settleExistingCompletedItems(existing.items));
+      } else if (!started && existing?.items.length && isPartialItemsView) {
+        // 阶段 0.6-5（Codex P3）：turn/completed 的 itemsView 为 "summary" 或 "notLoaded" 时仅带部分条目，
+        // 必须原地按编号更新已有条目、新条目按原生顺序补上，绝不删除或重排已有提问、过程与引导。
+        const merged = settleExistingCompletedItems(existing.items);
+        const indexById = new Map<string, number>();
+        for (let i = 0; i < merged.length; i += 1) {
+          const id = merged[i]?.id;
+          if (id) indexById.set(id, i);
+        }
+        for (const incoming of incomingItems) {
+          if (incoming?.id && indexById.has(incoming.id)) {
+            const idx = indexById.get(incoming.id)!;
+            merged[idx] = mergeItemProjection(merged[idx], incoming, { fromTurnCompleted: true }) as ThreadTurnItem;
+            continue;
+          }
+          if (incoming?.type === "userMessage") {
+            const incomingIds = new Set<string>(sentMessageIdentities(incoming) as string[]);
+            const placeholderIdx =
+              incomingIds.size > 0
+                ? merged.findIndex(
+                    entry =>
+                      entry?.type === "userMessage" &&
+                      (entry.remotePendingInput === true || entry.remoteConfirmedInput === true || entry.pendingSteering === true) &&
+                      (sentMessageIdentities(entry) as string[]).some(id => incomingIds.has(id)),
+                  )
+                : -1;
+            if (placeholderIdx >= 0) {
+              merged[placeholderIdx] = mergeItemProjection(merged[placeholderIdx], incoming, { fromTurnCompleted: true }) as ThreadTurnItem;
+              if (incoming.id) indexById.set(incoming.id, placeholderIdx);
+              continue;
+            }
+          }
+          merged.push(incoming);
+          if (incoming?.id) indexById.set(incoming.id, merged.length - 1);
+        }
+        mergedItems = dedupAgyAskQuestionItemsOnCompleted(merged);
       } else if (!started && existing?.items.length) {
         // 按 6072e9be6 恢复（LP-0301）：旧位置 assets/harness/features/conversation/live-ingest.js:620
         // turn/completed 合并携带项时透传 { fromTurnCompleted: true }，防止父轮结束快照回退已核对终态子代理卡片。
@@ -1919,17 +2120,57 @@ class WorkspaceEventsBridgeImpl {
         ?.messageEditHistory === true;
     const needsHistoryEditMetadata =
       !started && historyEditCap && turnRecord.items.some(it => it?.type === "userMessage" && !(it as { readonly messageMetadata?: unknown }).messageMetadata);
-    const turnNativeIds = collectIncomingNativeUserIdentities([turnRecord]);
+    // 阶段 0.6（AGY 拆轮 0 帧闪烁）：当拆轮首条 turn/completed 携带完整 splitTurns 时，在同一次 ingestTurnsPatch 原子落位全部拆出轮次。
+    const atomicSplitTurns: readonly ThreadTurnRecord[] | null =
+      !started && Array.isArray(params.splitTurns) && params.splitTurns.length > 1
+        ? (params.splitTurns as readonly Record<string, unknown>[])
+            .filter(entry => entry && typeof entry === "object" && typeof entry.id === "string" && entry.id.trim())
+            .map(entry => {
+              const id = String(entry.id);
+              if (id === turnId) return turnRecord;
+              const entryItems = Array.isArray(entry.items)
+                ? dedupAgyAskQuestionItemsOnCompleted(normalizeDisplayedTurnItems(entry.items) as ThreadTurnItem[])
+                : [];
+              return {
+                ...(entry as Partial<ThreadTurnRecord>),
+                id,
+                status: (typeof entry.status === "string" && entry.status ? entry.status : nextStatus) as ThreadStatusValue,
+                items: entryItems,
+              };
+            })
+        : null;
+    const turnsToCommit = atomicSplitTurns && atomicSplitTurns.length > 1 ? atomicSplitTurns : [turnRecord];
+    const committedIds = new Set(turnsToCommit.map(t => t.id));
+    // 阶段 0.6-7（AGY P11）：收到轮次开始/结束事件时检查是否残留其他未结束轮次（如 AGY 拆轮漏发前轮结束通知），
+    // 若存在则标 stale 触发轻量重读补拉历史收敛，不让前轮残留 inProgress 卡住停止按钮。
+    const hasOtherUnfinishedTurn = existingTurns.some(
+      t => !committedIds.has(t.id) && !isVirtualSentTurn(t) && ACTIVE_STATUS_SET.has(normalizeThreadStatusType(t.status)),
+    );
+    const turnNativeIds = collectIncomingNativeUserIdentities(turnsToCommit);
     const supersededSyntheticIds =
-      turnNativeIds.size > 0 ? existingTurns.filter(t => t.id !== turnId && syntheticTurnSupersededByIdentities(t, turnNativeIds)).map(t => t.id) : [];
-    upsertTurn(turnRecord, undefined, {
-      ...(needsHistoryEditMetadata ? { syncState: "stale" as const } : {}),
-      ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
-    });
-    this.acknowledgeOwnersNativeTurns(targetThreadId, [turnRecord], touched);
+      turnNativeIds.size > 0 ? existingTurns.filter(t => !committedIds.has(t.id) && syntheticTurnSupersededByIdentities(t, turnNativeIds)).map(t => t.id) : [];
+    if (turnsToCommit.length > 1) {
+      this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
+        mode: "upsert",
+        turns: turnsToCommit,
+        ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
+        ...(needsHistoryEditMetadata || hasOtherUnfinishedTurn ? { syncState: "stale" as const } : {}),
+        fromLiveTail: true,
+        updatedAt: this.now(),
+      });
+    } else {
+      upsertTurn(turnRecord, undefined, {
+        ...(needsHistoryEditMetadata || hasOtherUnfinishedTurn ? { syncState: "stale" as const } : {}),
+        ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
+      });
+    }
+    this.acknowledgeOwnersNativeTurns(targetThreadId, turnsToCommit, touched);
     // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
     this.resolvePendingIfMatched(targetThreadId, turnRecord.items, undefined, turnId);
     if (!started) {
+      for (const key of [...this.deltaGapResyncAt.keys()]) {
+        if (key.startsWith(`${targetThreadId}:`)) this.deltaGapResyncAt.delete(key);
+      }
       if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
         addTouched(touched, "streamPacer");
       }
@@ -2023,18 +2264,7 @@ class WorkspaceEventsBridgeImpl {
     const turnId = asText(params.turnId) ?? asText(turnObj.id) ?? nativeError?.turnId ?? null;
     if (!turnId) return;
     const existingTurns = this.threadLiveStore.getState().byThreadId[targetThreadId]?.turns ?? [];
-    const upsertTurn = (
-      turn: ThreadTurnRecord,
-      compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
-      extra?: {
-        readonly sessionPlan?: readonly unknown[] | null;
-        readonly touchTurns?: readonly string[];
-        readonly touchFields?: readonly string[];
-        readonly touchItems?: readonly string[];
-        readonly syncState?: "live" | "stale";
-        readonly removeTurnIds?: readonly string[];
-      },
-    ) => {
+    const upsertTurn: TurnUpsertFn = (turn, compaction, extra) => {
       this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
         mode: "upsert",
         turns: [turn],
@@ -2147,6 +2377,7 @@ class WorkspaceEventsBridgeImpl {
       const updatedTurn = upsertTurnItem(existingTurns, turnId, method, params, incoming);
       // 按 6072e9be6 恢复（LP-0580）：条目完成时结束流式缓释，立即落定全文并释放该条目游标。
       if (method === "item/completed" && incoming.id && (incoming.type === "agentMessage" || incoming.type === "assistantMessage")) {
+        this.deltaGapResyncAt.delete(`${targetThreadId}:${incoming.id}`);
         const pacerKey = `${targetThreadId}:${incoming.id}`;
         const finalText = asString((incoming as Record<string, unknown>).text) ?? "";
         syncStreamText(pacerKey, finalText, { running: false });
@@ -2166,6 +2397,7 @@ class WorkspaceEventsBridgeImpl {
           ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
         });
         if (incoming.type === "userMessage") {
+          this.syncQueuedMessagesWithIncomingUsers(targetThreadId, turnId, [incoming], touched);
           this.acknowledgeOwnersNativeTurns(targetThreadId, [updatedTurn], touched);
         }
       }
@@ -2248,11 +2480,38 @@ class WorkspaceEventsBridgeImpl {
     // 与大驼峰 *Delta 增量事件，以及 summaryPartAdded / patchUpdated。
     if (params.itemId && (params.delta != null || method === "item/reasoning/summaryPartAdded" || method === "item/fileChange/patchUpdated")) {
       if (isTurnIdEvictedByEdit(targetThreadId, turnId)) return;
-      const updated = applyItemDeltaToTurns(existingTurns, turnId, method, params);
-      if (updated) {
+      const deltaResult = applyItemDeltaToTurns(existingTurns, turnId, method, params);
+      if (deltaResult?.kind === "gap") {
+        // T16 / R6：增量 textOffset 与本地已有长度对不上（缺字或刷新前历史未到），绝不硬拼断层片段；
+        // 标为 stale 并触发带冷却窗的补读历史，若首次补读被后台/上翻跳过或失败，过冷却窗后再次缺口会重新补读，避免永久卡死。
+        const gapKey = `${targetThreadId}:${deltaResult.itemId}`;
+        const now = this.now();
+        const lastAt = this.deltaGapResyncAt.get(gapKey) ?? -Infinity;
+        const currentSyncState = this.threadLiveStore.getState().byThreadId[targetThreadId]?.syncState;
+        if (currentSyncState !== "stale" || now - lastAt >= DELTA_GAP_RESYNC_COOLDOWN_MS) {
+          this.deltaGapResyncAt.set(gapKey, now);
+          this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
+            mode: "upsert",
+            turns: [],
+            syncState: "stale",
+            updatedAt: now,
+          });
+          touched.add("threadLive");
+          const resyncEvent: RuntimeServerEvent = {
+            method: "remote/deltaGapResync",
+            params: { threadId: targetThreadId, turnId, itemId: deltaResult.itemId },
+          };
+          this.options.onMainPaneEvent?.(targetThreadId, resyncEvent);
+          this.options.onSidePaneEvent?.(targetThreadId, resyncEvent);
+        }
+        return;
+      }
+      if (deltaResult?.kind === "updated") {
+        const { turn: updated, prevText } = deltaResult;
+        const deltaItemId = asText(params.itemId);
+        if (deltaItemId) this.deltaGapResyncAt.delete(`${targetThreadId}:${deltaItemId}`);
         // 按 6072e9be6 恢复（LP-0580）：仅当流式缓释器已绑定 rAF 投影监听时，才同步驱动 stream-pacer 缓释并发布首拍长度，
         // 避免未启动 pacer 的调用路径卡死在首拍截断字数；真实运行时可由 visibilitychange / reduced-motion 立即冲刷全部尾字。
-        const deltaItemId = asText(params.itemId);
         if (
           hasStreamPacerListeners() &&
           deltaItemId &&
@@ -2264,6 +2523,10 @@ class WorkspaceEventsBridgeImpl {
           const nextText = asString((targetItem as Record<string, unknown> | undefined)?.text) ?? "";
           if (nextText.length > 0 && (!targetItem?.type || targetItem.type === "agentMessage" || targetItem.type === "assistantMessage")) {
             const pacerKey = `${targetThreadId}:${deltaItemId}`;
+            // T16：刷新/切回后从历史快照已有前缀续接首条 delta 时，先用 seedIfNew 锚定已展示前缀，防止打字机从第 0 字倒退重播。
+            if (prevText.length > 0) {
+              syncStreamText(pacerKey, prevText, { running: true, seedIfNew: true });
+            }
             const paced = syncStreamText(pacerKey, nextText, { running: true });
             const displayedLen = paced && paced.active ? paced.text.length : -1;
             this.streamPacerStore.publishDisplayedLength(pacerKey, displayedLen, Boolean(paced?.active));
@@ -2374,6 +2637,7 @@ class WorkspaceEventsBridgeImpl {
     this.unsubscribeEvents = null;
     this.unsubscribePacer?.();
     this.unsubscribePacer = null;
+    this.deltaGapResyncAt.clear();
   };
 
   isRunning = (): boolean => this.running;

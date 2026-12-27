@@ -482,6 +482,8 @@ impl Antigravity {
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
                 last_turn_outcome: encode_cached_outcome(Value::Null),
+                confirmed_input_steps: BTreeMap::new(),
+                pending_steering_records: BTreeMap::new(),
                 turns: SharedTurns::default(),
             },
         );
@@ -2548,10 +2550,29 @@ impl Antigravity {
                             && i["remotePendingInput"] != true
                     })
                 }) {
-                    delivered_reply = Some(
-                        json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,
-                        "state":"delivered","confirmed":true,"deliveryState":"accepted","turnId":turn["id"],"messageId":item["id"]}),
+                    let mut reply = json!({
+                        "ok": true,
+                        "threadId": id,
+                        "clientUserMessageId": client_id,
+                        "state": "delivered",
+                        "confirmed": true,
+                        "deliveryState": "accepted",
+                        "turnId": turn["id"],
+                        "messageId": item["id"]
+                    });
+                    let sent_at = item["sentAtMs"]
+                        .as_u64()
+                        .or_else(|| turn["turnStartedAtMs"].as_u64())
+                        .unwrap_or(0);
+                    let pending_steering = item["pendingSteering"] == true;
+                    elves_protocol_types::apply_steering_receipt_fields(
+                        &mut reply,
+                        client_id,
+                        turn["id"].as_str(),
+                        sent_at,
+                        pending_steering,
                     );
+                    delivered_reply = Some(reply);
                     break;
                 }
                 if elves_protocol_types::TurnRef::new(turn).rejected_input_id() == Some(client_id)

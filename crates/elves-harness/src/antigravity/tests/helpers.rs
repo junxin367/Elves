@@ -55,7 +55,7 @@ pub(super) fn missing_agy_env_config(dir: &Path) -> EnvConfig {
     local_env_config(dir.join("missing-agy.exe").to_string_lossy().into_owned())
 }
 
-pub(super) fn test_conversation(
+pub(in crate::antigravity) fn test_conversation(
     id: impl Into<String>,
     native_id: impl Into<String>,
     config: EnvConfig,
@@ -104,6 +104,8 @@ pub(super) fn test_conversation(
         superseded_native_ids: Vec::new(),
         rewound_transcript_len: None,
         last_turn_outcome: Value::Null,
+        confirmed_input_steps: BTreeMap::new(),
+        pending_steering_records: BTreeMap::new(),
         turns: Vec::new().into(),
     }
 }

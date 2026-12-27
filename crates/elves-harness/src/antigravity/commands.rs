@@ -1203,6 +1203,7 @@ impl Antigravity {
         let next_permission_mode = c.permission_mode.clone();
         self.persist_rewound_conversation(id, &mut prewarmed, move |conv| {
             conv.turns.truncate(target_idx);
+            conv.retain_input_tracking_for_turns();
             conv.passive_wakeup.reset_all();
             conv.passive_wakeup.dirty_since_sync = true;
             conv.passive_wakeup.allow_unbaselined_idle_capture = true;
@@ -1265,6 +1266,8 @@ impl Antigravity {
             }
             conv.native_id.clear();
             conv.turns.clear();
+            conv.confirmed_input_steps.clear();
+            conv.pending_steering_records.clear();
             conv.passive_wakeup.reset_all();
             conv.passive_wakeup.confirmed_no_transcript_on_disk = true;
             conv.local_transcript_len = 0;

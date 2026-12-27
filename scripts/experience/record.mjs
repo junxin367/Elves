@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { computePushContract } from "./contract.mjs";
 import { sleep } from "./probe.mjs";
 import { CLAUDE_HISTORY_EVENT, LONG_ANSWER, backendOf, cleanRecording, findLeaks, loadRecording, reviewRecording, saveRecording } from "./replay.mjs";
+import { CHAIN_PROMPTS } from "./scenarios/e24.mjs";
 
 /** R4 用户要求：--delete 仅允许删除 test 项目下的录制会话，防止编号传错误删真实会话。 */
 export const ALLOWED_TEST_PROJECT_DIR = "E:\\code\\junes\\test";
@@ -276,16 +277,145 @@ async function runCli() {
     if (val("model")) await pickInMenu(val("model"));
     if (val("effort")) await pickInMenu(val("effort"));
 
-    const steps = Number(val("steps", 12));
-    const copyPrompt = `把下面两条分隔线之间的内容原样输出，一个字都不要改，也不要加别的话。\n=====\n${LONG_ANSWER}\n=====`;
-    const prompt =
-      val("kind", "plain") === "plain"
-        ? `不要调用任何工具。${copyPrompt}`
-        : `按顺序做两件事，不要做别的。\n第一件：逐条运行下面 ${steps} 个命令，一次只运行一个，不要合并；每运行完 4 个，用一句话说明进展。\n${Array.from({ length: steps }, (_, i) => `${i + 1}. echo step-${String(i + 1).padStart(2, "0")}`).join("\n")}\n第二件：${copyPrompt}`;
-
+    const kind = val("kind", "plain");
     const project = await ev(`document.querySelector("#project-select").textContent.trim()`);
     if (project !== "test") throw new Error(`当前项目是「${project}」，不是 test，已停止`);
     const modelLabel = await ev(`document.querySelector('[data-role="composer-model-effort-trigger"]').textContent.trim()`);
+
+    if (kind === "chain") {
+      // 阶段 0.6 第 4.2 节：并入 steer-chain.mjs 完整链路录制（含点击、回执、推送、引导后读历史、最终历史与队列）
+      let threadId = "";
+      const reads = [];
+      let chainData = null;
+      const submitChainText = async text => {
+        await ev(`document.querySelector('.ProseMirror').focus()`);
+        await send("Input.insertText", { text });
+        await until(`(() => { const b = document.querySelector('[data-role="composer-send-button"]'); return b && !b.disabled; })()`, 8000, "发送按钮可用");
+        await ev(`document.querySelector('[data-role="composer-send-button"]').click()`);
+      };
+      try {
+        await ev(`(() => {
+          window.__elvesChain?.es?.close?.();
+          const C = window.__elvesChain = { t0: performance.now(), net: [], events: [], clicks: [], ready: false, id: "", es: new EventSource("/api/events") };
+          const now = () => Math.round(performance.now() - C.t0);
+          C.es.onopen = () => { C.ready = true; };
+          C.es.onmessage = e => C.events.push([now(), e.data]);
+          if (!window.__elvesChainFetch) {
+            const real = window.__elvesChainFetch = window.fetch.bind(window);
+            window.fetch = async (...a) => {
+              const url = String(a[0]?.url ?? a[0]);
+              const hit = /\\/api\\/action\\/(createThread|send|steerQueued|interrupt|stop\\w*)/.exec(url);
+              const from = window.__elvesChain ? Math.round(performance.now() - window.__elvesChain.t0) : 0;
+              const r = await real(...a);
+              if (hit && window.__elvesChain) {
+                r.clone().text().then(body => window.__elvesChain.net.push([from, Math.round(performance.now() - window.__elvesChain.t0), hit[1], body]));
+              }
+              return r;
+            };
+          }
+          C.stopShown = () => [...document.querySelectorAll("button")].some(b => b.getBoundingClientRect().width > 0 && /停止/.test((b.getAttribute("aria-label") || "") + (b.title || "")));
+          C.hasText = text => [...(document.querySelector('.conversation-pane[data-thread-id="' + C.id + '"]')?.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]') ?? [])].some(e => !e.querySelector(".user-bubble") && e.innerText.includes(text));
+        })()`);
+        await until("window.__elvesChain.ready", 10000, "事件流连接");
+        const clickMark = name => ev(`window.__elvesChain.clicks.push([Math.round(performance.now() - window.__elvesChain.t0), ${JSON.stringify(name)}])`);
+        const ran = (tag, ms) =>
+          until(
+            `window.__elvesChain.events.some(x => { if (!x[1].includes(${JSON.stringify(tag)})) return false; const p = JSON.parse(x[1]).params || {}; return [p.item, ...(p.turns || []).flatMap(t => t.items || [])].some(i => i && i.type !== "userMessage" && JSON.stringify(i).includes(${JSON.stringify(tag)})); })`,
+            ms,
+            `跑到 ${tag}`,
+          );
+        const queued = () => until(`Boolean(document.querySelector('[data-role="queued-steer-btn"]:not([disabled])'))`, 15000, "队列里出现引导按钮");
+        const steer = async name => {
+          await ev(`document.querySelector('[data-role="queued-steer-btn"]').click()`);
+          await until(`!document.querySelector('[data-role="queued-steer-btn"]')`, 60000, `引导 ${name} 被接收`);
+          const read = await post("/api/read/history", { threadId });
+          const hist = read.body?.data ?? read.body ?? {};
+          reads.push([name, JSON.stringify(hist).includes(`【${name}】`), hist]);
+        };
+        const idle = (after, what) =>
+          until(
+            `(() => { const C = window.__elvesChain; const mine = C.events.filter(x => x[1].includes(C.id)); const quiet = performance.now() - C.t0 - (mine.at(-1)?.[0] ?? 0) > 2500; return quiet && !C.stopShown() && C.hasText(${JSON.stringify(after)}); })()`,
+            90000,
+            what,
+          );
+
+        await clickMark("发送 首");
+        await submitChainText(CHAIN_PROMPTS.首);
+        threadId = await until(`(location.hash.match(/#thread=([^&]+)/) || [])[1]`, 60000, "进入新会话").then(decodeURIComponent);
+        await ev(`window.__elvesChain.id = ${JSON.stringify(threadId)}`);
+        console.log("会话", threadId, "| 模型", modelLabel);
+        await ran("step-02", 60000);
+        await submitChainText(CHAIN_PROMPTS.甲);
+        await queued();
+        await clickMark("引导 甲");
+        await steer("甲");
+        await sleep(5000);
+        await clickMark("排队 乙");
+        await submitChainText(CHAIN_PROMPTS.乙);
+        await queued();
+        await sleep(8000);
+        await clickMark("引导 乙");
+        await steer("乙");
+        await sleep(1000);
+        await clickMark("排队 丙");
+        await submitChainText(CHAIN_PROMPTS.丙);
+        await idle("丙收到", "丙自动发出并答完");
+        await clickMark("发送 停");
+        await submitChainText(CHAIN_PROMPTS.停);
+        await ran("stop-01", 60000);
+        await submitChainText(CHAIN_PROMPTS.丁);
+        await queued();
+        await clickMark("引导 丁");
+        await steer("丁");
+        await sleep(1500);
+        await clickMark("停止");
+        await ev(
+          `[...document.querySelectorAll("button")].find(b => b.getBoundingClientRect().width > 0 && /停止/.test((b.getAttribute("aria-label") || "") + (b.title || ""))).click()`,
+        );
+        await sleep(8000);
+        chainData = JSON.parse(
+          await ev(
+            `JSON.stringify({ clicks: window.__elvesChain.clicks, net: window.__elvesChain.net, events: window.__elvesChain.events.filter(x => x[1].includes(window.__elvesChain.id)) })`,
+          ),
+        );
+      } finally {
+        await ev("window.__elvesChain?.es?.close?.()").catch(() => {});
+      }
+
+      const history = await post("/api/read/history", { threadId });
+      const queueEnd = await post("/api/read/queue", { threadId });
+      const out = val("out");
+      const rawEvents = (chainData.events || []).map(([t, d]) => [t, JSON.parse(d)]);
+      const record = cleanRecording({
+        name: path.basename(out).replace(/\.json(\.gz)?$/, ""),
+        model: modelLabel,
+        kind: "chain",
+        recordedAt: new Date().toISOString(),
+        commit: val("commit"),
+        cliVersion: val("cli") ?? rawEvents.map(([, d]) => d.params?.thread?.cliVersion).find(Boolean),
+        pushContract: computePushContract()[backendOf(threadId)].hash,
+        threadId,
+        clicks: chainData.clicks,
+        net: chainData.net,
+        reads,
+        events: rawEvents,
+        history: history.body,
+        queueEnd: queueEnd.body,
+      });
+      const outcome = validateAndSaveRecording({ out, record, expectedAnswer: null });
+      console.log(outcome.summary, outcome.ok ? "| 合格" : `| 不合格，未覆盖保存：${outcome.problems.join("；")}`);
+      if (outcome.saved) {
+        console.log("历史接口", history.status, "| 写入", out, `${Math.round(fs.statSync(out).size / 1024)}KB`);
+      }
+      await done(outcome.ok ? 0 : 1);
+    }
+
+    const steps = Number(val("steps", 12));
+    const copyPrompt = `把下面两条分隔线之间的内容原样输出，一个字都不要改，也不要加别的话。\n=====\n${LONG_ANSWER}\n=====`;
+    const prompt =
+      kind === "plain"
+        ? `不要调用任何工具。${copyPrompt}`
+        : `按顺序做两件事，不要做别的。\n第一件：逐条运行下面 ${steps} 个命令，一次只运行一个，不要合并；每运行完 4 个，用一句话说明进展。\n${Array.from({ length: steps }, (_, i) => `${i + 1}. echo step-${String(i + 1).padStart(2, "0")}`).join("\n")}\n第二件：${copyPrompt}`;
 
     let threadId = "";
     let over = null;

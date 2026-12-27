@@ -52,7 +52,9 @@
     "E23.switchColdBlankMs": 535,
     "E23.newDeleteFlashback": 0,
     "E23.newDeletePostBlankFrames": 0,
-    "E23.newDeleteMovePx": 1
+    "E23.newDeleteMovePx": 1,
+    "E24.problems": 0,
+    "E24.durationDiffSec": 2
   },
   "allowedFailures": {
     "E1/agy-plain/电脑": "阶段 1",

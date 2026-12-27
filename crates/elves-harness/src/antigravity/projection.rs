@@ -1619,13 +1619,8 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
     };
     if let Some(items) = turn["items"].as_array_mut() {
         for item in items.iter_mut() {
-            // 轮次收尾（完成/失败/中断）时统一清除尚未由转录观察器提前晋升的 pendingSteering 标记，
-            // 确保非活跃历史轮次中所有已确认引导均按正式用户消息展示。
-            if item["pendingSteering"] == true
-                && let Some(obj) = item.as_object_mut()
-            {
-                obj.remove("pendingSteering");
-            }
+            // 阶段 0.6-1 / 0.6-2（R5）：不得在此处不核对就盲目清除 pendingSteering 标记；
+            // 所有待生效引导由 finish_turn_checking_missing_session 在收尾前按 2.1 核对后统一归位或退回排队区。
             // 已拿到原生子智能体 ID 或工具调用已受理完成（待异步回填原生 ID）的 collabAgentToolCall
             // 生命周期独立于父轮结束/失败/中断，不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；
             // 尚未建成的调用仍照常收尾。

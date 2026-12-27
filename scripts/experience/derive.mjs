@@ -35,7 +35,12 @@ export function replaceAnswerText(events, history, { from, ids, answer }, newTex
     const q = event.params ?? {};
     if (event.method === "item/agentMessage/delta" && ids.includes(q.itemId)) {
       const next = sent + q.delta.length;
-      q.delta = cut(next).slice(cut(sent).length);
+      const prevCutLen = cut(sent).length;
+      q.delta = cut(next).slice(prevCutLen);
+      // T16：Codex 录制 delta 携带 UTF-16 textOffset，替换正文后必须同步重算偏移量，否则回放会误触缺口补读。
+      if (typeof q.textOffset === "number") {
+        q.textOffset = prevCutLen;
+      }
       sent = next;
       continue;
     }

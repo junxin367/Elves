@@ -24,6 +24,7 @@ import { runE12 } from "./scenarios/e12.mjs";
 import { runE13 } from "./scenarios/e13.mjs";
 import { runE14 } from "./scenarios/e14.mjs";
 import { runE15 } from "./scenarios/e15.mjs";
+import { runE24 } from "./scenarios/e24.mjs";
 import { runE2b } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -58,6 +59,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E15",
   "E20",
   "E23",
+  "E24",
 ]);
 
 function parseArgs(argv) {
@@ -512,6 +514,18 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         expectedItems: [{ id: "E14", target: "dividers", device, rerunCmd: "npm run experience:check -- --only E14" }],
         run: () => runE14({ device, assetRoot, limits }),
       });
+    }
+  }
+  if (want("E24")) {
+    // 阶段 0.6 第 4 节：E24 完整跑电脑与手机共 6 项，提交钩子（--staged）只跑电脑三项。
+    for (const fixtureName of ["agy-chain", "claude-chain", "codex-chain"]) {
+      for (const device of staged ? ["电脑"] : devices) {
+        tasks.push({
+          weight: 92,
+          expectedItems: [{ id: "E24", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E24" }],
+          run: () => runE24({ fixtureName, device, assetRoot, fixturesDir, limits }),
+        });
+      }
     }
   }
 

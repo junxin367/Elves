@@ -4,7 +4,7 @@
 
 import { isActiveStatusType, statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { blockingRequestState } from "../approval-state";
-import { clearPendingSteeringFlag, completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state";
+import { applyOffsetTextDelta, clearPendingSteeringFlag, completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state";
 import { getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore } from "./live-store";
 import {
   applySideIdleReleasedToThread,
@@ -235,7 +235,9 @@ function applyItemToTurn(store?: any, turn?: any, method?: any, params?: any): a
   if (!params?.item) return;
   let index: any = turn.items.findIndex((item: any) => item.id === params.item.id);
   if (index < 0 && params.item.type === "userMessage" && typeof params.item.clientId === "string")
-    index = turn.items.findIndex((item: any) => item.remotePendingInput && item.clientId === params.item.clientId);
+    index = turn.items.findIndex(
+      (item: any) => (item.remotePendingInput || item.remoteConfirmedInput || item.pendingSteering === true) && item.clientId === params.item.clientId,
+    );
   const previous: any = index >= 0 ? turn.items[index] : null;
   if (method === "item/started" && completedItem(previous)) return;
   if (method === "item/updated" && shouldIgnoreStaleAgentMessageUpdate(previous, params.item)) return;
@@ -293,8 +295,18 @@ function applyItemToTurn(store?: any, turn?: any, method?: any, params?: any): a
 function applyDeltaToTurn(store?: any, turn?: any, method?: any, params?: any): any {
   if (!params?.itemId || (params.delta == null && method !== "item/reasoning/summaryPartAdded" && method !== "item/fileChange/patchUpdated"))
     return { updatedItem: null, createdNewItem: false };
+  const isTextDelta = !method.includes("commandExecution") && !method.includes("reasoning") && method !== "item/fileChange/patchUpdated";
   let index: any = turn.items.findIndex((item: any) => item.id === params.itemId);
   let item: any = index < 0 ? null : turn.items[index];
+  if (isTextDelta) {
+    const curText = typeof item?.text === "string" ? item.text : "";
+    const aligned = applyOffsetTextDelta(curText, String(params.delta || ""), params.textOffset);
+    if (aligned.kind === "noop") return { updatedItem: null, createdNewItem: false };
+    if (aligned.kind === "gap") {
+      if (store) store.syncState = "stale";
+      return { updatedItem: null, createdNewItem: false, needsHistoryResync: true };
+    }
+  }
   const createdNewItem = !item;
   if (!item) {
     const type: any = method.includes("commandExecution")
@@ -327,7 +339,11 @@ function applyDeltaToTurn(store?: any, turn?: any, method?: any, params?: any): 
     parts[partIndex] = typeof part === "object" && part ? { ...part, text } : text;
     item[field] = parts;
   } else if (method === "item/fileChange/patchUpdated") item.changes = params.changes;
-  else item.text = (item.text || "") + (params.delta || "");
+  else {
+    const aligned = applyOffsetTextDelta(item.text || "", String(params.delta || ""), params.textOffset);
+    if (aligned.kind !== "append") return { updatedItem: null, createdNewItem: false };
+    item.text = aligned.text;
+  }
   turn.items[index] = item;
   store.touchedItems?.add(`${turn.id}:${item.id}`);
   return { updatedItem: item, createdNewItem };
@@ -752,16 +768,23 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
       }
     }
     Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
-    if (method === "turn/completed") {
-      // 轮次结束时统一清除任何残留待生效引导标记，保证历史终态轮次不再保留底部待生效态。
-      turn.items = (turn.items || []).map(clearPendingSteeringFlag);
+    const completedItemsView: any = normalizedParams.turn?.itemsView ?? normalizedParams.itemsView;
+    const isPartialCompletedView: any = method === "turn/completed" && (completedItemsView === "summary" || completedItemsView === "notLoaded");
+    const hasCompleteIncomingItems: boolean =
+      method === "turn/completed" && !isPartialCompletedView && Array.isArray(normalizedParams.turn?.items) && normalizedParams.turn.items.length > 0;
+    if (hasCompleteIncomingItems) {
+      // 阶段 0.6-4（C1/C12）：仅在后端下发完整终态 items 时清除被后端确认的待生效标记，部分视图或空 items 绝不擅自转正。
+      const incomingIds = new Set(normalizedParams.turn.items.map((it: any) => it?.id).filter(Boolean));
+      turn.items = (turn.items || []).map((it: any) => (incomingIds.has(it?.id) ? clearPendingSteeringFlag(it) : it));
     }
     if (preservedTerminalError) {
       turn.error = preservedTerminalError;
       turn.status = "failed";
     }
     if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
-    reconcileConfirmedInputOrder(turn, normalizedParams.turn?.items);
+    if (!isPartialCompletedView) {
+      reconcileConfirmedInputOrder(turn, normalizedParams.turn?.items);
+    }
     for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
     if (Number.isFinite(normalizedParams.startedAtMs)) turn.turnStartedAtMs = normalizedParams.startedAtMs;
     if (Number.isFinite(normalizedParams.completedAtMs)) turn.turnCompletedAtMs = normalizedParams.completedAtMs;
@@ -875,6 +898,7 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
     turnId,
     pureStreamDelta,
     createdNewDeltaItem: Boolean(deltaOutcome?.createdNewItem),
+    needsHistoryResync: Boolean(deltaOutcome?.needsHistoryResync),
   };
 }
 

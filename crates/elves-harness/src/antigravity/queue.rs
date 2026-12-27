@@ -10,6 +10,17 @@ use super::super::ApiError;
 const MAX_PAUSED_ERROR_KEYS: usize = 16;
 const MANUAL_PAUSED_REASON: &str = "已暂停自动发送，点击重试恢复";
 
+/// 阶段 0.6-2：未生效/认不出引导消息退回排队区时的目标位置与状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReturnedSteeringQueueMode {
+    /// 停止、失败、CLI 退出或服务重启：退回排队区原位标“已暂停”。
+    PausedAtOriginal { reason: String },
+    /// 轮次正常结束且核实未生效：退回排队区队头保持 queued 自动续发。
+    QueuedAtHead { head_offset: usize },
+    /// 认不出（存在疑似输入或无法完成两遍完整核对）：退回原位标“待核对”，绝不自动重发。
+    NeedsCheckAtOriginal { reason: String },
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AntigravityQueue {
@@ -73,40 +84,18 @@ impl QueuedMessage {
 }
 
 impl crate::queue_edit::QueuedEditMessage for QueuedMessage {
-    fn message_id(&self) -> &str {
-        &self.id
-    }
-
-    fn payload(&self) -> &Value {
-        &self.payload
-    }
-
-    fn is_compact(&self) -> bool {
-        self.compact
-    }
-
-    fn created_at(&self) -> u64 {
-        self.created_at
-    }
-
-    fn state(&self) -> &str {
-        &self.state
-    }
-
-    fn is_direct(&self) -> bool {
-        self.direct
-    }
-
-    fn apply_committed_payload(&mut self, payload: Value) {
-        self.payload = payload;
-        self.state = "queued".into();
-        self.reason.clear();
-        self.manual_paused = false;
-    }
-
-    fn render_view(&self, queue_paused: bool) -> Value {
-        self.view(queue_paused)
-    }
+    crate::impl_queued_edit_message_fields!(
+        is_direct: |s| s.direct,
+        apply_committed_payload: |s, payload| {
+            s.payload = payload;
+            s.state = "queued".into();
+            s.reason.clear();
+            s.manual_paused = false;
+        },
+        render_view: |s, queue_paused| {
+            s.view(queue_paused)
+        },
+    );
 }
 
 impl crate::queue_input::QueueMessageAccess for QueuedMessage {
@@ -378,6 +367,104 @@ impl AntigravityQueue {
             .filter(|m| !m.direct)
             .map(|m| m.id.clone())
             .collect()
+    }
+
+    /// 阶段 0.6-2：记录目标消息在当前可见队列中的前序/后继消息 ID，供未生效引导退回排队区原位。
+    pub(crate) fn visible_ids_around(&self, id: &str) -> (Vec<String>, Vec<String>) {
+        let Some(pos) = self.messages.iter().position(|m| !m.direct && m.id == id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let before = self.messages[..pos]
+            .iter()
+            .filter(|m| !m.direct && m.state != "editing")
+            .map(|m| m.id.clone())
+            .collect();
+        let after = self.messages[pos + 1..]
+            .iter()
+            .filter(|m| !m.direct && m.state != "editing")
+            .map(|m| m.id.clone())
+            .collect();
+        (before, after)
+    }
+
+    fn restore_position_for_anchors(&self, before_ids: &[String], after_ids: &[String]) -> usize {
+        for anchor in after_ids {
+            if let Some(pos) = self
+                .messages
+                .iter()
+                .position(|m| !m.direct && m.state != "editing" && m.id == *anchor)
+            {
+                return pos;
+            }
+        }
+        for anchor in before_ids.iter().rev() {
+            if let Some(pos) = self
+                .messages
+                .iter()
+                .position(|m| !m.direct && m.state != "editing" && m.id == *anchor)
+            {
+                return pos + 1;
+            }
+        }
+        self.messages
+            .iter()
+            .position(|m| !m.direct && !matches!(m.state.as_str(), "sending" | "unknown"))
+            .unwrap_or(0)
+    }
+
+    /// 阶段 0.6-2：将按 2.1 核实未生效或认不出的引导消息退回排队区（原位标已暂停 / 原位标待核对 / 队头自动续发）。
+    pub(crate) fn restore_returned_steering(
+        &mut self,
+        record: &super::PendingSteeringRecord,
+        mode: ReturnedSteeringQueueMode,
+    ) {
+        let (state, reason, pause_queue, head_offset) = match mode {
+            ReturnedSteeringQueueMode::PausedAtOriginal { reason } => {
+                ("paused", reason, true, None)
+            }
+            ReturnedSteeringQueueMode::QueuedAtHead { head_offset } => {
+                ("queued", String::new(), false, Some(head_offset))
+            }
+            ReturnedSteeringQueueMode::NeedsCheckAtOriginal { reason } => {
+                ("unknown", reason, true, None)
+            }
+        };
+        if let Some(existing) = self.messages.iter_mut().find(|m| m.id == record.message_id) {
+            existing.direct = false;
+            existing.state = state.into();
+            existing.manual_paused = false;
+            existing.reason = reason;
+        } else {
+            let msg = QueuedMessage {
+                id: record.message_id.clone(),
+                payload: record.payload.clone(),
+                compact: record.compact,
+                created_at: record.queued_created_at,
+                state: state.into(),
+                reason,
+                manual_paused: false,
+                direct: false,
+            };
+            let insert_idx = match head_offset {
+                Some(offset) => {
+                    let base = self
+                        .messages
+                        .iter()
+                        .position(|m| {
+                            !m.direct && !matches!(m.state.as_str(), "sending" | "unknown")
+                        })
+                        .unwrap_or(self.messages.len());
+                    (base + offset).min(self.messages.len())
+                }
+                None => self.restore_position_for_anchors(&record.before_ids, &record.after_ids),
+            };
+            self.messages.insert(insert_idx, msg);
+        }
+        if pause_queue {
+            self.paused = true;
+            self.freeze_pending_if_paused();
+        }
+        self.revision += 1;
     }
 
     pub(crate) fn enqueue_compact(&mut self, payload: Value, now_ms: u64) -> QueuedMessage {

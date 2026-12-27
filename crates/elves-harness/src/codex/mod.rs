@@ -26,6 +26,7 @@ mod settings;
 mod side_idle;
 mod side_settings;
 pub(crate) mod sides;
+mod steering;
 mod store;
 mod subagents;
 
@@ -50,7 +51,7 @@ pub(crate) fn is_missing_or_unloaded_thread_message(message: &str) -> bool {
     .iter()
     .any(|pattern| lower.contains(pattern))
 }
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -148,6 +149,11 @@ pub(super) struct CodexHarness {
     project_codex_home: std::path::PathBuf,
     cold_start_warming: AtomicBool,
     pub enabled: AtomicBool,
+    /// 0.6-2 终态核对两遍原生记录之间的间隔毫秒数（生产默认 1000ms，单测可注入短间隔）。
+    steering_recheck_delay_ms: AtomicU64,
+    /// 0.6-2 单会话串行复核防重入集合与合并后的待执行触发器。
+    reconciling_steerings: Mutex<HashSet<String>>,
+    steering_reconcile_triggers: Mutex<HashMap<String, steering::ReconcileTrigger>>,
 }
 
 impl Drop for CodexHarness {
@@ -278,6 +284,16 @@ impl CodexHarness {
                 initial_projection.forget_deleted_thread(id);
             }
         }
+        // 阶段 0.6：服务重启时恢复上次遗留的待生效引导记录，并在后台主动调度核对（R4）。
+        let mut startup_pending_threads = Vec::new();
+        for (id, pending_list) in &store.data.pending_steerings {
+            if !pending_list.is_empty() {
+                startup_pending_threads.push(id.clone());
+            }
+            for pending in pending_list {
+                initial_projection.record_pending_steering(id, pending.clone());
+            }
+        }
         // 上一个 Harness 交接下来的后台终端；接上同一代次的私有服务后才继续计入（见 observe_open_commands）。
         let inherited_commands = store
             .data
@@ -291,7 +307,7 @@ impl CodexHarness {
             .collect::<std::collections::BTreeMap<_, _>>();
         let projection = Arc::new(tokio::sync::RwLock::new(initial_projection));
         let store_snapshot = store.snapshot_handle();
-        Ok(Arc::new(Self {
+        let harness = Arc::new(Self {
             audit: audit.clone(),
             recent_priority,
             runtime: Arc::new(Runtime::new(events, audit.clone())),
@@ -327,7 +343,45 @@ impl CodexHarness {
             project_codex_home: directory.to_path_buf(),
             cold_start_warming: AtomicBool::new(false),
             enabled: AtomicBool::new(false),
-        }))
+            steering_recheck_delay_ms: AtomicU64::new(1_000),
+            reconciling_steerings: Mutex::new(HashSet::new()),
+            steering_reconcile_triggers: Mutex::new(HashMap::new()),
+        });
+        if !startup_pending_threads.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let service = harness.clone();
+            handle.spawn(async move {
+                service
+                    .schedule_persisted_pending_steering_reconciles()
+                    .await;
+            });
+        }
+        Ok(harness)
+    }
+
+    async fn schedule_persisted_pending_steering_reconciles(self: &Arc<Self>) {
+        let threads: Vec<String> = self
+            .projection
+            .read()
+            .await
+            .pending_steerings
+            .keys()
+            .cloned()
+            .collect();
+        for tid in threads {
+            self.schedule_steering_reconcile(&tid, steering::ReconcileTrigger::EngineDisconnected)
+                .await;
+        }
+    }
+
+    pub(super) fn steering_recheck_delay(&self) -> Duration {
+        Duration::from_millis(self.steering_recheck_delay_ms.load(Ordering::Acquire))
+    }
+
+    pub(super) fn set_steering_recheck_delay(&self, delay: Duration) {
+        self.steering_recheck_delay_ms
+            .store(delay.as_millis().max(1) as u64, Ordering::Release);
     }
 
     pub fn attach(&self, controller: Weak<HarnessController>) {
@@ -465,8 +519,14 @@ impl CodexHarness {
                         let is_compaction_end = frame["method"] == "turn/completed"
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
+                        let steering_signal = steering::SteeringEventSignal::from_frame(&frame);
                         service.catalog.observe(&frame).await;
-                        let (facts, goal_completed_fact, goal_complete_missing_turn) = {
+                        let (
+                            facts,
+                            goal_completed_fact,
+                            goal_complete_missing_turn,
+                            settled_pending,
+                        ) = {
                             let mut projection = service.projection.write().await;
                             let p = &frame["params"];
                             let key = p["turnId"]
@@ -486,6 +546,7 @@ impl CodexHarness {
                                 && frame.get("id").is_none()
                                 && generation == projection.generation;
                             projection.ingest(frame);
+                            let settled_pending = projection.take_settled_pending_steerings();
                             let compaction_fact =
                                 affected.as_deref().zip(key).and_then(|(id, (turn, item))| {
                                     if projection.sides.threads.contains_key(id)
@@ -522,8 +583,11 @@ impl CodexHarness {
                             } else {
                                 None
                             };
-                            (compaction_fact, goal_fact, missing_turn)
+                            (compaction_fact, goal_fact, missing_turn, settled_pending)
                         };
+                        service
+                            .observe_steering_after_ingest(steering_signal, settled_pending)
+                            .await;
                         if clear_persisted_manual_unread && let Some(id) = affected.as_deref() {
                             let _ = service.clear_manual_unread_if_present(id, None).await;
                         }
@@ -717,6 +781,8 @@ impl CodexHarness {
             ));
         }
         drop(worker);
+        // R4：若同步构造期间未在 Tokio 运行时内触发启动核对，此处在建立连接前补触发一次（按会话去重）。
+        self.schedule_persisted_pending_steering_reconciles().await;
         let connection = self.runtime.connection().await?;
         // start 可先于排队的连接事件完成；按单调代次登记，旧连接事件不能清掉新侧边的回收记录。
         self.side_idle
@@ -1958,6 +2024,10 @@ impl CodexHarness {
             if self.projection.read().await.compactions.contains_key(&id) {
                 continue;
             }
+            // 阶段 0.6-2：存在尚未结案核对的待生效引导时，禁止后续排队项抢先续发打乱顺序。
+            if self.projection.read().await.has_pending_steerings(&id) {
+                continue;
+            }
             let side_message = {
                 let projection = self.projection.read().await;
                 projection.sides.threads.get(&id).and_then(|side| {
@@ -2089,7 +2159,10 @@ impl CodexHarness {
         }
         {
             let projection = self.projection.read().await;
-            if projection.active.contains_key(id) || projection.compactions.contains_key(id) {
+            if projection.active.contains_key(id)
+                || projection.compactions.contains_key(id)
+                || (!manual && projection.has_pending_steerings(id))
+            {
                 return Ok(());
             }
         }

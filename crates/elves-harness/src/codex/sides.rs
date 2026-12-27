@@ -152,27 +152,7 @@ mod tests {
     use super::*;
 
     fn side() -> SideThread {
-        SideThread {
-            parent: "main".into(),
-            generation: "engine".into(),
-            metadata: json!({"id":"side","cwd":"test","name":"侧边聊天","ephemeral":true,"status":{"type":"idle"}}),
-            turns: Vec::new(),
-            naming_prompt: None,
-            default_title: true,
-            metrics: CodexSideMetrics::default(),
-            standalone_compaction_turns: VecDeque::new(),
-            closed: false,
-            expired: false,
-            closing: false,
-            incomplete: false,
-            unread: false,
-            sent: HashMap::new(),
-            queue: Data::default(),
-            queue_revision: 1,
-            permissions: json!({"approvalPolicy":"on-request","approvalsReviewer":"user",
-                "sandboxPolicy":{"type":"readOnly"}}),
-            collaboration_mode: json!({"mode":"default","settings":{"developer_instructions":null}}),
-        }
+        SideThread::for_test_delta("side")
     }
 
     #[test]
@@ -430,14 +410,14 @@ mod tests {
             json!({"method":"item/started","params":{"threadId":"side","turnId":"turn","item":{"id":"answer","type":"agentMessage","text":""}}}),
             json!({"method":"item/agentMessage/delta","params":{"threadId":"side","turnId":"turn","itemId":"answer","delta":"实时片段"}}),
         ] {
-            state.observe(&frame);
+            state.observe_frame(&frame);
         }
         let history = state.threads["side"]
             .history(&json!({"threadId":"side"}))
             .unwrap();
         assert_eq!(history["data"][0]["items"][0]["text"], "实时片段");
         state.expire();
-        state.observe(&json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"late","items":[]}}}));
+        state.observe_frame(&json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"late","items":[]}}}));
         let retained = &state.threads["side"];
         assert!(!retained.closed);
         assert_eq!(retained.view().unwrap()["sideThreadExpired"], true);
@@ -845,6 +825,46 @@ impl SideThread {
         Ok(true)
     }
 
+    fn new(
+        parent: String,
+        generation: String,
+        metadata: Value,
+        permissions: Value,
+        collaboration_mode: Value,
+    ) -> Self {
+        Self {
+            parent,
+            generation,
+            metadata,
+            turns: Vec::new(),
+            naming_prompt: None,
+            default_title: true,
+            metrics: CodexSideMetrics::default(),
+            standalone_compaction_turns: VecDeque::new(),
+            closed: false,
+            expired: false,
+            closing: false,
+            incomplete: false,
+            unread: false,
+            sent: HashMap::new(),
+            queue: Data::default(),
+            queue_revision: 1,
+            permissions,
+            collaboration_mode,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_delta(id: &str) -> Self {
+        Self::new(
+            "main".into(),
+            "engine".into(),
+            json!({"id":id,"cwd":"test","name":"侧边聊天","ephemeral":true,"status":{"type":"idle"}}),
+            json!({"approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"readOnly"}}),
+            json!({"mode":"default","settings":{"developer_instructions":null}}),
+        )
+    }
+
     pub fn expire(&mut self) {
         if self.closed {
             return;
@@ -1057,11 +1077,11 @@ impl SideThread {
             .observe(id, &usage, model, observed_at, has_model_output);
     }
 
-    fn observe(&mut self, frame: &Value) {
+    fn observe(&mut self, frame: &Value) -> Option<usize> {
         let params = &frame["params"];
         if frame["method"] == "thread/tokenUsage/updated" {
             self.observe_token_usage(frame, params);
-            return;
+            return None;
         }
         match frame["method"].as_str().unwrap_or("") {
             "thread/closed" | "thread/unloaded" => {
@@ -1135,7 +1155,9 @@ impl SideThread {
             }
             "turn/started" | "turn/completed" => {
                 let raw = &params["turn"];
-                let Some(id) = raw["id"].as_str() else { return };
+                let Some(id) = raw["id"].as_str() else {
+                    return None;
+                };
                 if !self.turns.iter().any(|turn| turn["id"] == id) {
                     self.turns.push(json!({"id":id,"items":[]}));
                 }
@@ -1228,7 +1250,7 @@ impl SideThread {
                     .iter()
                     .find(|turn| turn["id"] == params["turnId"])
                 else {
-                    return;
+                    return None;
                 };
                 let Some(mut item) = turn["items"]
                     .as_array()
@@ -1237,37 +1259,18 @@ impl SideThread {
                     .find(|item| item["id"] == params["itemId"])
                     .cloned()
                 else {
-                    return;
+                    return None;
                 };
-                let delta = params["delta"].as_str().unwrap_or("");
-                let field = match method {
-                    "item/agentMessage/delta" | "item/plan/delta" => Some("text"),
-                    "item/commandExecution/outputDelta" => Some("aggregatedOutput"),
-                    _ => None,
-                };
-                if let Some(field) = field {
-                    item[field] = json!(format!("{}{delta}", item[field].as_str().unwrap_or("")));
-                } else if method == "item/reasoning/summaryTextDelta" {
-                    let index = params["summaryIndex"].as_u64().unwrap_or(0) as usize;
-                    if index < 1024 {
-                        if !item["summary"].is_array() {
-                            item["summary"] = json!([]);
-                        }
-                        if let Some(summary) = item["summary"].as_array_mut() {
-                            while summary.len() <= index {
-                                summary.push(json!(""));
-                            }
-                            summary[index] =
-                                json!(format!("{}{delta}", summary[index].as_str().unwrap_or("")));
-                        }
-                    }
-                }
+                // 阶段 0.6 返工 T16：与主会话共用增量累加函数，返回追加前 UTF-16 偏移。
+                let text_offset = super::projection::apply_item_delta(&mut item, method, params);
                 if let Some(id) = params["turnId"].as_str() {
                     self.upsert_item(id, item);
                 }
+                return text_offset;
             }
             _ => {}
         }
+        None
     }
 
     pub fn history(&self, payload: &Value) -> anyhow::Result<Value> {
@@ -1389,29 +1392,25 @@ impl SideState {
         }
     }
 
-    pub fn observe(&mut self, frame: &Value) -> Option<(String, bool)> {
-        let id = frame["params"]["threadId"]
+    pub(super) fn observe_frame(
+        &mut self,
+        frame: &Value,
+    ) -> (Option<(String, bool)>, Option<usize>) {
+        let Some(id) = frame["params"]["threadId"]
             .as_str()
-            .or_else(|| frame["params"]["thread"]["id"].as_str())?;
-        let side = self.threads.get_mut(id)?;
-        if side.closed || side.expired {
-            return None;
-        }
-        side.observe(frame);
-        let terminal_error = frame["method"].as_str() == Some("error") && {
-            let params = &frame["params"];
-            let payload = if params["error"].is_object() {
-                &params["error"]
-            } else {
-                params
-            };
-            let will_retry = params["willRetry"] == true
-                || params["will_retry"] == true
-                || payload["willRetry"] == true
-                || payload["will_retry"] == true;
-            !will_retry && super::queue_gate::native_terminal_error(payload)
+            .or_else(|| frame["params"]["thread"]["id"].as_str())
+        else {
+            return (None, None);
         };
-        (terminal_error
+        let Some(side) = self.threads.get_mut(id) else {
+            return (None, None);
+        };
+        if side.closed || side.expired {
+            return (None, None);
+        }
+        let text_offset = side.observe(frame);
+        let terminal_error = super::steering::is_terminal_error_frame(frame);
+        let changed = (terminal_error
             || matches!(
                 frame["method"].as_str(),
                 Some(
@@ -1422,7 +1421,8 @@ impl SideState {
                         | "thread/unloaded"
                 )
             ))
-        .then(|| (side.parent.clone(), side.closed))
+        .then(|| (side.parent.clone(), side.closed));
+        (changed, text_offset)
     }
 }
 
@@ -1480,11 +1480,10 @@ impl CodexHarness {
         if side.closed {
             return Err(error(410, "侧边会话已关闭，内容已释放"));
         }
-        Ok(projection.history(
-            id,
-            side.history(payload)?,
-            payload["cursor"].is_null() && payload["turnId"].is_null(),
-        ))
+        let mut history = side.history(payload)?;
+        attach_side_sent_at_ms(side, &mut history);
+        let latest = payload["cursor"].is_null() && payload["itemCursor"].is_null();
+        Ok(projection.history(id, history, latest))
     }
 
     async fn can_short_circuit_unmaterialized_related_sides(&self, parent: &str) -> bool {
@@ -1839,26 +1838,13 @@ impl CodexHarness {
         if let Some(mode) = payload["permissionMode"].as_str() {
             metadata["permissionMode"] = json!(mode);
         }
-        let side = SideThread {
-            parent: parent.to_owned(),
-            generation: connection.generation.clone(),
+        let side = SideThread::new(
+            parent.to_owned(),
+            connection.generation.clone(),
             metadata,
-            turns: Vec::new(),
-            naming_prompt: None,
-            default_title: true,
-            metrics: CodexSideMetrics::default(),
-            standalone_compaction_turns: VecDeque::new(),
-            closed: false,
-            expired: false,
-            closing: false,
-            incomplete: false,
-            unread: false,
-            sent: HashMap::new(),
-            queue: Data::default(),
-            queue_revision: 1,
             permissions,
             collaboration_mode,
-        };
+        );
         let mut projection = self.projection.write().await;
         if projection.generation != connection.generation {
             return Err(
@@ -2010,7 +1996,15 @@ impl CodexHarness {
                         )
                     })
                 {
-                    for key in ["turnId", "nativeBridge", "executionTransport"] {
+                    for key in [
+                        "turnId",
+                        "nativeBridge",
+                        "executionTransport",
+                        "steered",
+                        "pendingSteering",
+                        "sentAtMs",
+                        "clientId",
+                    ] {
                         if let Some(value) = receipt.get(key) {
                             response[key] = value.clone();
                         }
@@ -2026,7 +2020,8 @@ impl CodexHarness {
                 // 用户主动停止只结束当前任务；尚未派发的侧边消息保持暂停，不能被迟到完成事件自动续发。
                 let permit = authorization.prepare_dispatch().await?;
                 let mut projection = self.projection.write().await;
-                permit.commit(|| {
+                let (active, has_pending_steerings) = permit.commit(|| {
+                    let (active, has_pending) = projection.mark_stop_requested_for_thread(id);
                     let side = projection
                         .sides
                         .threads
@@ -2035,10 +2030,9 @@ impl CodexHarness {
                     side.queue.pause_queue(id, "消息已暂停");
                     side.queue_revision += 1;
                     projection.side_changed(id);
-                    Ok(())
+                    Ok((active, has_pending))
                 })?;
                 drop(projection);
-                let active = self.projection.read().await.active.get(id).cloned();
                 if action == CommandAction::CloseSideThread
                     && let Some(side) = self.projection.write().await.sides.threads.get_mut(id)
                 {
@@ -2053,6 +2047,20 @@ impl CodexHarness {
                             authorization,
                         )
                         .await?;
+                }
+                if action == CommandAction::Stop
+                    && has_pending_steerings
+                    && !self.projection.read().await.active.contains_key(id)
+                {
+                    authorization
+                        .controller
+                        .engines
+                        .codex()
+                        .schedule_steering_reconcile(
+                            id,
+                            super::steering::ReconcileTrigger::TurnStoppedOrFailed,
+                        )
+                        .await;
                 }
                 if action == CommandAction::CloseSideThread {
                     let response = self
@@ -2429,8 +2437,18 @@ impl CodexHarness {
         );
         drop(projection);
         drop(permit);
-        self.deliver_side_with_policy(id, payload, authorization, active, policy, true)
-            .await
+        self.deliver_side_with_policy(
+            id,
+            payload,
+            authorization,
+            SideDeliverOptions {
+                active,
+                policy,
+                reserved_sending: true,
+                queued_origin: None,
+            },
+        )
+        .await
     }
 
     async fn deliver_side_with_policy(
@@ -2438,10 +2456,14 @@ impl CodexHarness {
         id: &str,
         payload: &Value,
         authorization: &HarnessAuthorization,
-        active: Option<String>,
-        policy: SideSteerRequestPolicy,
-        reserved_sending: bool,
+        options: SideDeliverOptions,
     ) -> anyhow::Result<Value> {
+        let SideDeliverOptions {
+            active,
+            policy,
+            reserved_sending,
+            queued_origin,
+        } = options;
         let client = required(payload, "clientUserMessageId")?;
         let fallback_on_restricted = policy == SideSteerRequestPolicy::FallbackOnRestricted;
         let enqueue_fallback = |projection: &mut super::projection::Projection,
@@ -2506,12 +2528,14 @@ impl CodexHarness {
                 method: &'static str,
                 active: Option<String>,
                 params: Value,
+                input_items: Vec<Value>,
                 applied_tier: Value,
             },
         }
         let pre = async {
             // 将 inputs 与 side_generation 纳入 pre 块内，确保任何前置失败都能触发下方 reserved_sending 占位回收。
             let input = super::commands::inputs(payload)?;
+            let input_items = input.clone();
             let generation = self.side_generation(id).await?;
             let mut params = json!({"threadId":id,"input":input,"clientUserMessageId":client});
             let mut method = if let Some(turn) = &active {
@@ -2685,19 +2709,28 @@ impl CodexHarness {
                 method,
                 active,
                 params,
+                input_items,
                 applied_tier,
             })
         }
         .await;
-        let (generation, method, active, params, applied_tier) = match pre {
+        let (generation, method, active, params, input_items, applied_tier) = match pre {
             Ok(SidePreDispatch::Fallback(response)) => return Ok(response),
             Ok(SidePreDispatch::Dispatch {
                 generation,
                 method,
                 active,
                 params,
+                input_items,
                 applied_tier,
-            }) => (generation, method, active, params, applied_tier),
+            }) => (
+                generation,
+                method,
+                active,
+                params,
+                input_items,
+                applied_tier,
+            ),
             Err(failure) => {
                 if reserved_sending {
                     let mut projection = self.projection.write().await;
@@ -2713,6 +2746,8 @@ impl CodexHarness {
                 return Err(failure);
             }
         };
+        // 阶段 0.6-6：sentAtMs 记为交给 CLI（发起 turn/steer 或 turn/start）的时刻，不是排队时刻。
+        let sent_at_ms = now_ms();
         let response = self
             .runtime
             .request_in_generation(&generation, method, params, authorization)
@@ -2753,16 +2788,30 @@ impl CodexHarness {
                 )
             })?
             .to_owned();
+        let is_steer = method == "turn/steer";
         let mut result = json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn,"clientUserMessageId":client,
             "deliveryState":"accepted","nativeBridge":"harness","executionTransport":"app-server-stdio"});
-        if method == "turn/steer" {
+        if is_steer {
             result["steered"] = json!(true);
         }
+        super::steering::apply_receipt_fields(
+            &mut result,
+            client,
+            Some(&turn),
+            sent_at_ms,
+            is_steer,
+        );
         if side.closed || side.expired || side.generation != generation {
             return Ok(result);
         }
         if let Some(sent) = side.sent.get_mut(client) {
             sent.1 = result.clone();
+        }
+        if let Some(origin) = queued_origin.as_ref()
+            && let Some(queue) = side.queue.queues.get_mut(id)
+        {
+            queue.retain(|queued| queued.id != origin.queued.id);
+            side.queue_revision += 1;
         }
         // 首条已接受的有效文字取 15 个 Unicode 码点；含引用时取纯提问（空正文回退首条引用摘要），仅在送达确认后登记。
         side.accept_naming_input(
@@ -2793,8 +2842,41 @@ impl CodexHarness {
                 snapshot["serviceTier"] = applied_tier;
             }
         }
-        projection.started(id, &turn);
+        if !is_steer {
+            projection.started(id, &turn);
+        }
+        if is_steer {
+            // 用户要求（阶段 0.6-3）：侧边引导被接收后先登记待生效记录并先推 item/updated，再发队列变更，最后返回回执。
+            let item = super::steering::build_pending_steering_item(
+                &turn,
+                client,
+                &input_items,
+                sent_at_ms,
+            );
+            let (queued, after_ids) = match queued_origin {
+                Some(origin) => (origin.queued, origin.after_ids),
+                None => (Queued::new(payload.clone(), authorization), Vec::new()),
+            };
+            let pending = super::steering::PendingSteering {
+                message_id: queued.id.clone(),
+                client_id: client.to_owned(),
+                turn_id: turn.clone(),
+                sent_at_ms,
+                item,
+                queued,
+                after_ids,
+                rollout_path: None,
+            };
+            projection.publish_pending_steering(id, pending);
+        } else {
+            projection.record_client_sent_at_ms(id, client, sent_at_ms);
+        }
         projection.side_changed(id);
+        drop(projection);
+        if is_steer {
+            self.schedule_steering_reconcile_if_turn_ended(id, &turn, authorization)
+                .await;
+        }
         Ok(result)
     }
 
@@ -2826,7 +2908,7 @@ impl CodexHarness {
                 Ok(())
             };
         }
-        if !manual && active.is_some() {
+        if !manual && (active.is_some() || projection.has_pending_steerings(id)) {
             return Ok(());
         }
         let side = projection.sides.threads.get_mut(id).unwrap();
@@ -2864,6 +2946,12 @@ impl CodexHarness {
                 Ok(())
             };
         }
+        let after_ids = side
+            .queue
+            .queues
+            .get(id)
+            .map(|queue| super::steering::collect_after_ids(queue, &message.id))
+            .unwrap_or_default();
         let queued = side
             .queue
             .queues
@@ -2875,6 +2963,9 @@ impl CodexHarness {
         {
             return Err(error(409, "消息正在发送或待核对"));
         }
+        let mut clean_queued = queued.clone();
+        clean_queued.state = "queued".into();
+        clean_queued.manual_paused = false;
         permit.commit(|| {
             queued.state = "sending".into();
             queued.manual_paused = false;
@@ -2890,9 +2981,15 @@ impl CodexHarness {
                 id,
                 &message.payload,
                 authorization,
-                active,
-                SideSteerRequestPolicy::RejectOnRestricted,
-                false,
+                SideDeliverOptions {
+                    active,
+                    policy: SideSteerRequestPolicy::RejectOnRestricted,
+                    reserved_sending: false,
+                    queued_origin: Some(SideQueuedOrigin {
+                        queued: clean_queued,
+                        after_ids,
+                    }),
+                },
             )
             .await
         };
@@ -2904,39 +3001,40 @@ impl CodexHarness {
             // 用户要求执行中的侧边首条消息排队后仍触发自动命名；入队回执只表示等待，实际送达成功时补发命名受理。
             self.accept_queued_conversation_naming(&message.payload, response, authorization);
         }
-        let mut projection = self.projection.write().await;
-        if let Some(side) = projection
-            .sides
-            .threads
-            .get_mut(id)
-            .filter(|side| !side.closed && !side.expired && side.generation == generation)
-        {
-            if result.is_ok() {
-                if let Some(queue) = side.queue.queues.get_mut(id) {
-                    queue.retain(|queued| queued.id != message.id);
-                }
-            } else {
-                let state = if crate::service_transport::is_confirmed_not_sent(
-                    result.as_ref().unwrap_err(),
-                ) {
-                    "paused"
+        if result.is_err() || message.compact {
+            let mut projection = self.projection.write().await;
+            if let Some(side) = projection
+                .sides
+                .threads
+                .get_mut(id)
+                .filter(|side| !side.closed && !side.expired && side.generation == generation)
+            {
+                if result.is_ok() {
+                    if let Some(queue) = side.queue.queues.get_mut(id) {
+                        queue.retain(|queued| queued.id != message.id);
+                    }
                 } else {
-                    "unknown"
-                };
-                if let Some(queued) = side
-                    .queue
-                    .queues
-                    .get_mut(id)
-                    .and_then(|queue| queue.iter_mut().find(|queued| queued.id == message.id))
-                {
-                    queued.state = state.into();
-                    queued.manual_paused = false;
+                    let state = if crate::service_transport::is_confirmed_not_sent(
+                        result.as_ref().unwrap_err(),
+                    ) {
+                        "paused"
+                    } else {
+                        "unknown"
+                    };
+                    if let Some(queued) =
+                        side.queue.queues.get_mut(id).and_then(|queue| {
+                            queue.iter_mut().find(|queued| queued.id == message.id)
+                        })
+                    {
+                        queued.state = state.into();
+                        queued.manual_paused = false;
+                    }
+                    side.queue
+                        .pause_queue(id, "侧边消息未确认送达，待发送消息已暂停");
                 }
-                side.queue
-                    .pause_queue(id, "侧边消息未确认送达，待发送消息已暂停");
+                side.queue_revision += 1;
+                projection.side_changed(id);
             }
-            side.queue_revision += 1;
-            projection.side_changed(id);
         }
         result.map(|_| ())
     }
@@ -2985,6 +3083,53 @@ impl CodexHarness {
             Ok(())
         })?;
         Ok(json!({"ok":true,"threadId":id}))
+    }
+}
+
+/// 临时侧边排队项派发上下文，供 `deliver_side_with_policy` 成功后原子移出队列并保留未生效退回锚点。
+struct SideQueuedOrigin {
+    queued: Queued,
+    after_ids: Vec<String>,
+}
+
+/// 阶段 0.6 返工 T14：收拢 `deliver_side_with_policy` 的派发策略与来源上下文，避免超参豁免注释。
+struct SideDeliverOptions {
+    active: Option<String>,
+    policy: SideSteerRequestPolicy,
+    reserved_sending: bool,
+    queued_origin: Option<SideQueuedOrigin>,
+}
+
+/// 阶段 0.6-6：为侧边历史中的原生 `userMessage` 写入 `side.sent` 记录的权威交给 CLI 时刻。
+fn attach_side_sent_at_ms(side: &SideThread, history: &mut Value) {
+    let apply_items = |items: &mut [Value]| {
+        for item in items {
+            if item["type"] != "userMessage" {
+                continue;
+            }
+            let Some(cid) = super::steering::item_client_id(item) else {
+                continue;
+            };
+            if let Some(ts) = side
+                .sent
+                .get(cid)
+                .and_then(|(_, receipt)| receipt["sentAtMs"].as_u64())
+                .filter(|&v| v > 0)
+            {
+                crate::item_ref::ItemMut::new(item).set_sent_at_ms(ts);
+            }
+        }
+    };
+    if history["scope"] == "items" {
+        if let Some(items) = history["data"].as_array_mut() {
+            apply_items(items);
+        }
+    } else if let Some(turns) = history["data"].as_array_mut() {
+        for turn in turns {
+            if let Some(items) = turn["items"].as_array_mut() {
+                apply_items(items);
+            }
+        }
     }
 }
 

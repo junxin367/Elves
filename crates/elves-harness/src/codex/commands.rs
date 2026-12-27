@@ -1186,7 +1186,11 @@ impl CodexHarness {
                 "当前会话未由远程服务加载，无法确认或停止其任务。",
             ));
         }
-        let turn_id = self.projection.read().await.active.get(id).cloned();
+        let (turn_id, has_pending_steerings) = self
+            .projection
+            .write()
+            .await
+            .mark_stop_requested_for_thread(id);
         if let Some(turn_id) = turn_id {
             self.runtime
                 .request(
@@ -1201,6 +1205,18 @@ impl CodexHarness {
             Ok(())
         })?;
         self.queue_changed(id).await;
+        // 若停止调用返回时当前已无活跃轮次但仍存在未核对的待生效引导，立即触发 0.6-2 停止核对。
+        if has_pending_steerings && !self.projection.read().await.active.contains_key(id) {
+            authorization
+                .controller
+                .engines
+                .codex()
+                .schedule_steering_reconcile(
+                    id,
+                    super::steering::ReconcileTrigger::TurnStoppedOrFailed,
+                )
+                .await;
+        }
         Ok(json!({"ok":true,"threadId":id}))
     }
 
@@ -1629,7 +1645,15 @@ impl CodexHarness {
             return Ok(self.queue(id).await);
         }
         let input = inputs(&message.payload)?;
-        self.store.lock().await.commit(|data| {
+        let mut clean_queued = message.clone();
+        clean_queued.state = "queued".into();
+        clean_queued.manual_paused = false;
+        let rollout_path = thread["path"]
+            .as_str()
+            .or_else(|| thread["rolloutPath"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let after_ids = self.store.lock().await.commit(|data| {
             let queue = data
                 .queues
                 .get_mut(id)
@@ -1637,17 +1661,41 @@ impl CodexHarness {
             if super::store::has_unconfirmed_message(queue) {
                 return Err(error(409, "请先核对尚未确认的消息"));
             }
+            let after_ids = super::steering::collect_after_ids(queue, message_id);
             let queued = queue
                 .iter_mut()
                 .find(|q| q.id == message_id && ["queued", "paused"].contains(&q.state.as_str()))
                 .ok_or_else(|| error(409, "队列消息已变化"))?;
             queued.state = "sending".into();
             queued.manual_paused = false;
-            Ok(())
+            Ok(after_ids)
         })?;
-        let result = self
-            .steer(id, input, &message.payload, authorization, true)
+        let steer_result = self
+            .steer_with_meta(id, input, &message.payload, authorization, true)
             .await;
+        let client_id = message.payload["clientUserMessageId"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let mut pending_to_publish = None;
+        let result: anyhow::Result<Value> = match steer_result {
+            Ok((receipt, Some(meta))) => {
+                let pending = super::steering::PendingSteering {
+                    message_id: message.id.clone(),
+                    client_id: client_id.clone(),
+                    turn_id: meta.turn_id.clone(),
+                    sent_at_ms: meta.sent_at_ms,
+                    item: meta.item.clone(),
+                    queued: clean_queued,
+                    after_ids,
+                    rollout_path,
+                };
+                pending_to_publish = Some(pending);
+                Ok(receipt)
+            }
+            Ok((receipt, None)) => Ok(receipt),
+            Err(err) => Err(err),
+        };
         self.store.lock().await.commit(|data| {
             commit_queued_dispatch_outcome(
                 data,
@@ -1656,9 +1704,28 @@ impl CodexHarness {
                 &result,
                 "队列消息引导失败或结果待核对，后续操作已暂停；请核对后手动重试",
             );
+            if let Some(pending) = pending_to_publish.as_ref() {
+                super::steering::record_pending_steering_in_store(data, id, pending);
+            }
             Ok(())
         })?;
-        self.queue_changed(id).await;
+        if let Some(pending) = pending_to_publish {
+            // 用户要求（阶段 0.6-3）：引导被接收后先推待生效 item/updated，再发队列变更移除排队项，最后返回 HTTP 回执。
+            let turn_id = pending.turn_id.clone();
+            let store_snap = self.store_read();
+            let mut projection = self.projection.write().await;
+            projection.publish_pending_steering(id, pending);
+            let snapshot = store_snap.0.queue(id, &projection.epoch, store_snap.1);
+            projection.push(crate::queue_input::queue_changed_event(snapshot));
+            drop(projection);
+            if store_snap.0.queues.get(id).is_none_or(Vec::is_empty) {
+                self.queue_recovery_after.lock().await.remove(id);
+            }
+            self.schedule_steering_reconcile_if_turn_ended(id, &turn_id, authorization)
+                .await;
+        } else {
+            self.queue_changed(id).await;
+        }
         let mut result = result?;
         let snapshot = self.queue(id).await;
         for key in [
@@ -1884,8 +1951,13 @@ impl CodexHarness {
             return self.dispatch_direct(id, &message, authorization).await;
         }
         if direct_steer {
+            let rollout_path = fresh_thread["path"]
+                .as_str()
+                .or_else(|| fresh_thread["rolloutPath"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             return self
-                .dispatch_direct_steer(id, &message, authorization)
+                .dispatch_direct_steer(id, &message, rollout_path, authorization)
                 .await;
         }
         crate::send_timing::set_delivery_state("queued");
@@ -2021,11 +2093,13 @@ impl CodexHarness {
         &self,
         id: &str,
         message: &Queued,
+        rollout_path: Option<String>,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let mut attempted = false;
         let mut fallback_reason: Option<&'static str> = None;
         let mut deferred_anchor: Option<(Option<String>, bool)> = None;
+        let mut accepted_meta: Option<super::steering::AcceptedSteeringMeta> = None;
         let result: anyhow::Result<Option<Value>> = async {
             let input = inputs(&message.payload)?;
             {
@@ -2049,16 +2123,49 @@ impl CodexHarness {
             }
             authorization.check().await?;
             attempted = true;
-            self.steer(id, input, &message.payload, authorization, false)
-                .await
-                .map(Some)
+            let (receipt, meta) = self
+                .steer_with_meta(id, input, &message.payload, authorization, false)
+                .await?;
+            accepted_meta = meta;
+            Ok(Some(receipt))
         }
         .await;
+        let pending_to_publish = accepted_meta.map(|meta| {
+            let mut clean_queued = message.clone();
+            clean_queued.state = "queued".into();
+            clean_queued.manual_paused = false;
+            super::steering::PendingSteering {
+                message_id: message.id.clone(),
+                client_id: message.payload["clientUserMessageId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                turn_id: meta.turn_id,
+                sent_at_ms: meta.sent_at_ms,
+                item: meta.item,
+                queued: clean_queued,
+                after_ids: Vec::new(),
+                rollout_path,
+            }
+        });
         let post_commit_started = std::time::Instant::now();
         self.store.lock().await.commit(|data| {
             apply_direct_dispatch_commit(data, id, message, &result, attempted, deferred_anchor);
+            if let Some(pending) = pending_to_publish.as_ref() {
+                super::steering::record_pending_steering_in_store(data, id, pending);
+            }
             Ok(())
         })?;
+        if let Some(pending) = pending_to_publish {
+            let turn_id = pending.turn_id.clone();
+            // 阶段 0.6-3：直发引导同样先推送待生效 item/updated 再返回 HTTP 回执。
+            self.projection
+                .write()
+                .await
+                .publish_pending_steering(id, pending);
+            self.schedule_steering_reconcile_if_turn_ended(id, &turn_id, authorization)
+                .await;
+        }
         crate::send_timing::record_stage("codexPostStartMs", post_commit_started.elapsed());
         if let Some(response) = result? {
             return Ok(response);
@@ -2319,6 +2426,8 @@ impl CodexHarness {
                 projection.set_target_permission_mode(id, target_mode);
             }
         }
+        // 阶段 0.6-6：sentAtMs 记为交给 CLI（发起 turn/start）的时刻，不是排队时刻。
+        let sent_at_ms = elves_core::now_ms();
         let response = {
             let _stage = crate::send_timing::stage("codexTurnStartMs");
             match self
@@ -2341,7 +2450,18 @@ impl CodexHarness {
         let post_started = std::time::Instant::now();
         self.remember_queue_wait(id, Some(turn_id.to_owned()), false)
             .await?;
-        self.projection.write().await.started(id, turn_id);
+        let client_id = if !is_retry {
+            payload["clientUserMessageId"].as_str().unwrap_or("")
+        } else {
+            ""
+        };
+        {
+            let mut projection = self.projection.write().await;
+            projection.started(id, turn_id);
+            if !client_id.is_empty() {
+                projection.record_client_sent_at_ms(id, client_id, sent_at_ms);
+            }
+        }
         let _ = self.clear_manual_unread_if_present(id, None).await;
         if is_retry {
             // 原位重试不回写空的 model/reasoningEffort，仅在本次解析出有效 serviceTier 时同步该字段。
@@ -2368,23 +2488,30 @@ impl CodexHarness {
             "deliveryState":"accepted",
             "status":response["turn"]["status"],"nativeBridge":"harness",
             "executionTransport":"app-server-stdio"});
-        if !is_retry && !payload["clientUserMessageId"].is_null() {
-            receipt["clientUserMessageId"] = payload["clientUserMessageId"].clone();
-        }
+        super::steering::apply_receipt_fields(
+            &mut receipt,
+            client_id,
+            Some(turn_id),
+            sent_at_ms,
+            false,
+        );
         Ok(receipt)
     }
 
-    async fn steer(
+    async fn steer_with_meta(
         &self,
         id: &str,
         input: Vec<Value>,
         payload: &Value,
         authorization: &HarnessAuthorization,
         from_queue: bool,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<(Value, Option<super::steering::AcceptedSteeringMeta>)> {
         let client_id = payload["clientUserMessageId"].clone();
+        let client_id_str = client_id.as_str().unwrap_or("");
         let turn_id = self.projection.read().await.active.get(id).cloned();
         if let Some(turn_id) = turn_id {
+            // 阶段 0.6-6：sentAtMs 记为交给 CLI（发起 turn/steer）的时刻，不是排队时刻。
+            let sent_at_ms = elves_core::now_ms();
             let response = self
                 .runtime
                 .request(
@@ -2395,15 +2522,95 @@ impl CodexHarness {
                 )
                 .await?;
             let _ = self.clear_manual_unread_if_present(id, None).await;
-            Ok(
-                json!({"ok":true,"threadId":id,"confirmed":true,"deliveryState":"accepted","steered":true,
-                "clientUserMessageId":client_id,"turnId":response["turnId"]}),
-            )
+            let effective_turn_id = response["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&turn_id)
+                .to_owned();
+            let item = super::steering::build_pending_steering_item(
+                &effective_turn_id,
+                client_id_str,
+                &input,
+                sent_at_ms,
+            );
+            let mut receipt = json!({
+                "ok": true,
+                "threadId": id,
+                "confirmed": true,
+                "deliveryState": "accepted",
+                "steered": true,
+            });
+            super::steering::apply_receipt_fields(
+                &mut receipt,
+                client_id_str,
+                Some(&effective_turn_id),
+                sent_at_ms,
+                true,
+            );
+            Ok((
+                receipt,
+                Some(super::steering::AcceptedSteeringMeta {
+                    turn_id: effective_turn_id,
+                    sent_at_ms,
+                    item,
+                }),
+            ))
         } else if from_queue {
-            self.start_turn_from_queue(id, payload, authorization).await
+            Ok((
+                self.start_turn_from_queue(id, payload, authorization)
+                    .await?,
+                None,
+            ))
         } else {
-            self.start_turn(id, payload, authorization).await
+            Ok((self.start_turn(id, payload, authorization).await?, None))
         }
+    }
+
+    async fn steer(
+        &self,
+        id: &str,
+        input: Vec<Value>,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+        from_queue: bool,
+    ) -> anyhow::Result<Value> {
+        let (receipt, meta) = self
+            .steer_with_meta(id, input, payload, authorization, from_queue)
+            .await?;
+        if let Some(meta) = meta {
+            let client_id = payload["clientUserMessageId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let rollout_path = self.projection.read().await.threads.get(id).and_then(|t| {
+                t["path"]
+                    .as_str()
+                    .or_else(|| t["rolloutPath"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let pending = super::steering::PendingSteering {
+                message_id: uuid::Uuid::new_v4().to_string(),
+                client_id,
+                turn_id: meta.turn_id.clone(),
+                sent_at_ms: meta.sent_at_ms,
+                item: meta.item,
+                queued: Queued::new(payload.clone(), authorization),
+                after_ids: Vec::new(),
+                rollout_path,
+            };
+            let _ = self.store.lock().await.commit(|data| {
+                super::steering::record_pending_steering_in_store(data, id, &pending);
+                Ok(())
+            });
+            self.projection
+                .write()
+                .await
+                .publish_pending_steering(id, pending);
+            self.schedule_steering_reconcile_if_turn_ended(id, &meta.turn_id, authorization)
+                .await;
+        }
+        Ok(receipt)
     }
 
     async fn create(

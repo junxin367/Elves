@@ -1001,6 +1001,10 @@ pub(crate) struct Antigravity {
     turn_steering_promoters: std::sync::Mutex<HashMap<String, steering::TurnSteeringPromoter>>,
     /// 前序 prompt 让位后引导防误判微窗时长（毫秒），默认取生产常量 `STEERING_SUPERSEDED_SETTLE_DELAY`（25ms）。
     steering_superseded_settle_delay_ms: AtomicU64,
+    /// 阶段 0.6-2：停止/失败/CLI 退出/正常结束时两次核对原生记录的间隔（毫秒），默认 1000ms，测试可注入短间隔。
+    steering_recheck_interval_ms: AtomicU64,
+    /// 阶段 0.6-1：已触发过旧版本历史 `step_index` 后台补记的会话集合，避免每进程对同一旧会话反复全量扫盘。
+    legacy_step_backfilled: std::sync::Mutex<HashSet<String>>,
     /// 后台任务复查退避序列（生产默认 `[220ms, 650ms]`，测试可注入更短间隔）。
     live_task_recheck_delays: std::sync::Mutex<&'static [Duration]>,
     /// 可选隔离 `.gemini` 根目录覆盖（生产恒为 `None`，仅供测试注入避免触碰真实用户目录）。
@@ -1088,13 +1092,26 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
     turns: &mut [T],
     native_id: &str,
 ) -> Option<(String, bool)> {
+    normalize_loaded_turns_preserving_pending(turns, native_id, None)
+}
+
+pub(super) fn normalize_loaded_turns_preserving_pending<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
+    native_id: &str,
+    keep_pending_ids: Option<&HashSet<String>>,
+) -> Option<(String, bool)> {
+    let should_clear_pending = |item: &Value| -> bool {
+        item["pendingSteering"] == true
+            && keep_pending_ids
+                .is_none_or(|keep| item["id"].as_str().is_none_or(|id| !keep.contains(id)))
+    };
     for turn_slot in turns.iter_mut() {
         let needs_cleanup = {
             let tv = turn_slot.as_value();
             elves_protocol_types::TurnRef::new(tv).session_missing()
                 || tv["items"]
                     .as_array()
-                    .is_some_and(|items| items.iter().any(|item| item["pendingSteering"] == true))
+                    .is_some_and(|items| items.iter().any(&should_clear_pending))
                 || crate::generation_metrics::needs_disconnect(tv)
                 || projection::turn_has_redundant_settled_dynamic_tool_text(tv)
         };
@@ -1105,10 +1122,8 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
         elves_protocol_types::TurnMut::new(turn).take_session_missing();
         if let Some(items) = turn["items"].as_array_mut() {
             for item in items.iter_mut() {
-                if item["pendingSteering"] == true
-                    && let Some(obj) = item.as_object_mut()
-                {
-                    obj.remove("pendingSteering");
+                if should_clear_pending(item) {
+                    let _ = elves_protocol_types::clear_pending_steering_item_flag(item);
                 }
             }
         }
@@ -1314,6 +1329,85 @@ impl Antigravity {
         (adapter.recovery_eager_ids, metadata_changed)
     }
 
+    /// 启动期对已加载轮次的单个会话执行待生效引导第 1 遍核对、中断收尾、拆轮、末轮摘要同步与缓存装槽。
+    fn recover_loaded_conversation_turns_on_startup(
+        conversation: &mut Conversation,
+        local_gemini_root: Option<&Path>,
+        turn_file: PathBuf,
+        turn_cache: &Arc<crate::turn_cache::BoundedTurnCache>,
+        session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
+        metadata_changed: &mut bool,
+        restart_pending_recheck_ids: &mut Vec<(String, bool)>,
+    ) {
+        let native_id = conversation.native_id.clone();
+        // 阶段 0.6-1 / 0.6-2（R5 / C4）：重启恢复时先按原生转录核对第 1 遍，严禁不核对直接抹掉 pendingSteering；
+        // 第 1 遍未完成（如 WSL 或读盘失败）或仍有未命中项时记录 pass1_completed，交由服务启动后异步按完整 1 秒间隔完成两遍核对。
+        let startup_root = conversation
+            .config
+            .is_local()
+            .then_some(local_gemini_root)
+            .flatten();
+        let pass1 =
+            steering::reconcile_pending_steerings_on_startup_pass1(conversation, startup_root);
+        if pass1.needs_recheck {
+            restart_pending_recheck_ids.push((conversation.id.clone(), pass1.pass1_completed));
+        }
+        let keep_pending_ids: HashSet<String> = conversation
+            .pending_steering_records
+            .keys()
+            .cloned()
+            .collect();
+        let keep_ref = (!keep_pending_ids.is_empty()).then_some(&keep_pending_ids);
+        let interrupted_outcome = normalize_loaded_turns_preserving_pending(
+            conversation.turns.untracked_arcs_mut(),
+            &native_id,
+            keep_ref,
+        );
+        let _ = Conversation::split_steered_turns_in_shared(&mut conversation.turns);
+        if let Some((pause_key, main_interrupted)) = interrupted_outcome.as_ref()
+            && !conversation.remote_queue.messages.is_empty()
+        {
+            let reason = if *main_interrupted {
+                "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试"
+            } else {
+                "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试"
+            };
+            conversation.remote_queue.pause_for_error(pause_key, reason);
+        }
+        if conversation.edit_history_head.is_empty() {
+            conversation.edit_history_head = format!("agy-head-{}", conversation.turns.len());
+        }
+        // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
+        let mut keep_unmirrored = interrupted_outcome.is_some();
+        if let Some(loaded) = conversation.turns.loaded_arc() {
+            conversation.last_turn_outcome =
+                encode_cached_outcome(crate::service_history::latest_turn_outcome(&loaded, false));
+            if interrupted_outcome.is_some() {
+                *metadata_changed = true;
+                if session_store
+                    .commit_startup_normalized_turns_blocking(
+                        conversation.mirror_session_meta(),
+                        &loaded,
+                    )
+                    .is_ok()
+                {
+                    let _ = conversation.turns.take_mirror_dirty();
+                    keep_unmirrored = false;
+                }
+            }
+        }
+        if !keep_unmirrored {
+            let _ = conversation.turns.take_mirror_dirty();
+        }
+        let id = conversation.id.clone();
+        let native_id = conversation.native_id.clone();
+        conversation
+            .turns
+            .seed_into_slot_with(&id, turn_cache, keep_unmirrored, || {
+                antigravity_turn_loader(id.clone(), turn_file, native_id, session_store)
+            });
+    }
+
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
     /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）。
@@ -1338,6 +1432,8 @@ impl Antigravity {
         );
         // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃、含排队消息或两库崩溃对账需中断收尾的极少数会话立即加载；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
+        let mut restart_pending_recheck_ids: Vec<(String, bool)> = Vec::new();
+        let local_gemini_root = directories::BaseDirs::new().map(|d| d.home_dir().join(".gemini"));
         for conversation in saved.conversations.values_mut() {
             // R25-Q2c：与 Claude 一致，启动校验会话 backend 与身份，防止损坏或跨后端记录被改写。
             anyhow::ensure!(
@@ -1356,6 +1452,7 @@ impl Antigravity {
             );
             let eager = conversation.active_turn_id.is_some()
                 || !conversation.remote_queue.messages.is_empty()
+                || !conversation.pending_steering_records.is_empty()
                 || recovery_eager_ids.contains(&conversation.id);
             let turn_file = turns_dir.join(format!("{}.json", conversation.id));
             if conversation.turns.is_empty() {
@@ -1391,54 +1488,15 @@ impl Antigravity {
                 }
             }
             if conversation.turns.is_loaded() {
-                let native_id = conversation.native_id.clone();
-                let interrupted_outcome =
-                    normalize_loaded_turns(conversation.turns.untracked_arcs_mut(), &native_id);
-                let _ = Conversation::split_steered_turns_in_shared(&mut conversation.turns);
-                if let Some((pause_key, main_interrupted)) = interrupted_outcome.as_ref()
-                    && !conversation.remote_queue.messages.is_empty()
-                {
-                    let reason = if *main_interrupted {
-                        "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试"
-                    } else {
-                        "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试"
-                    };
-                    conversation.remote_queue.pause_for_error(pause_key, reason);
-                }
-                if conversation.edit_history_head.is_empty() {
-                    conversation.edit_history_head =
-                        format!("agy-head-{}", conversation.turns.len());
-                }
-                // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
-                let mut keep_unmirrored = interrupted_outcome.is_some();
-                if let Some(loaded) = conversation.turns.loaded_arc() {
-                    conversation.last_turn_outcome = encode_cached_outcome(
-                        crate::service_history::latest_turn_outcome(&loaded, false),
-                    );
-                    if interrupted_outcome.is_some() {
-                        metadata_changed = true;
-                        if session_store
-                            .commit_startup_normalized_turns_blocking(
-                                conversation.mirror_session_meta(),
-                                &loaded,
-                            )
-                            .is_ok()
-                        {
-                            let _ = conversation.turns.take_mirror_dirty();
-                            keep_unmirrored = false;
-                        }
-                    }
-                }
-                if !keep_unmirrored {
-                    let _ = conversation.turns.take_mirror_dirty();
-                }
-                let id = conversation.id.clone();
-                let native_id = conversation.native_id.clone();
-                conversation
-                    .turns
-                    .seed_into_slot_with(&id, &turn_cache, keep_unmirrored, || {
-                        antigravity_turn_loader(id.clone(), turn_file, native_id, &session_store)
-                    });
+                Self::recover_loaded_conversation_turns_on_startup(
+                    conversation,
+                    local_gemini_root.as_deref(),
+                    turn_file,
+                    &turn_cache,
+                    &session_store,
+                    &mut metadata_changed,
+                    &mut restart_pending_recheck_ids,
+                );
             }
             if conversation.active_turn_id.take().is_some() {
                 metadata_changed = true;
@@ -1550,6 +1608,10 @@ impl Antigravity {
             steering_superseded_settle_delay_ms: AtomicU64::new(
                 steering::STEERING_SUPERSEDED_SETTLE_DELAY.as_millis() as u64,
             ),
+            steering_recheck_interval_ms: AtomicU64::new(
+                steering::STEERING_RECHECK_INTERVAL.as_millis() as u64,
+            ),
+            legacy_step_backfilled: std::sync::Mutex::new(HashSet::new()),
             live_task_recheck_delays: {
                 const DEFAULT_LIVE_TASK_RECHECK_DELAYS: &[Duration] =
                     &[Duration::from_millis(220), Duration::from_millis(650)];
@@ -1571,6 +1633,10 @@ impl Antigravity {
                 crate::turn_cache::refresh_published_after_evict(&svc.saved.published);
             }
         }));
+        if !restart_pending_recheck_ids.is_empty() && tokio::runtime::Handle::try_current().is_ok()
+        {
+            service.spawn_restart_pending_steering_recheck(restart_pending_recheck_ids);
+        }
         Ok(service)
     }
 

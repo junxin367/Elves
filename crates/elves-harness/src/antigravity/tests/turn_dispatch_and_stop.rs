@@ -788,20 +788,31 @@ async fn audit_send_state_does_not_confirm_placeholders_or_uncertain_queue() {
 
 #[tokio::test]
 async fn audit_steering_disconnect_is_unknown_and_not_retryable() {
+    // 阶段 0.6 第 2.1 节 / 返工 T12：AGY 会话进程退出（process.exit(0)）即算 CLI 不再拿着本条引导，
+    // 且新会话尚未确认过输入也没有模型输出，经两次完整原生核对确认未生效后，退回排队区原位并标“已暂停”
+    // （不再自动续发，也不残留在正文中），而非停留在 unknown。
     let (_dir, ag, auth, rt) = audit_fixture("process.exit(0);", true, true).await;
     let result = enqueue_and_steer_default(&ag, &auth).await;
     rt.client.close().await;
-    assert!(
-        result
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .outcome_unknown
-    );
+    let api_err = result.unwrap_err();
+    let api_err = api_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(api_err.status_code(), 409);
+    assert!(!api_err.outcome_unknown);
+    assert!(api_err.to_string().contains("已暂停"));
     let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
-    assert_eq!(c.remote_queue.messages[0].state, "unknown");
-    assert!(c.remote_queue.ready_by_id("queued-1").is_err());
-    assert!(c.remote_queue.next_ready().is_none());
+    assert!(c.remote_queue.paused, "未生效引导退回后队列应处于暂停态");
+    assert_eq!(c.remote_queue.messages.len(), 1);
+    assert_eq!(c.remote_queue.messages[0].id, "queued-1");
+    assert_eq!(c.remote_queue.messages[0].state, "paused");
+    assert!(c.remote_queue.messages[0].reason.contains("已暂停"));
+    assert!(
+        c.remote_queue.next_ready().is_none(),
+        "退回并标已暂停的引导不得被自动续发"
+    );
+    assert!(
+        c.turns[0]["items"].as_array().unwrap().is_empty(),
+        "核实未生效的引导不得残留在正文"
+    );
 }
 
 #[tokio::test]

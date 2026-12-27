@@ -295,7 +295,8 @@ def normalize_skill_records(messages, pending):
     for index, row in candidates:
         command = row.get("nativeSkillCommand")
         raw = row.get("message", {}).get("content")
-        intents = [intent for intent in pending if after_delivery_intent(row, index, intent)]
+        intents = [intent for intent in pending
+                   if isinstance(intent.get("_nativeText"), str) and after_delivery_intent(row, index, intent)]
         if any(intent.get("_nativeText") == raw for intent in intents):
             # 网页明确发送的是 XML 引用时保持原文，即使另有内部伴随记录也不能误当命令。
             row.pop("nativeSkillCommand", None)
@@ -2631,8 +2632,9 @@ class NativeSession:
                 cmd_key = (self.command_input_keys.get(row_uuid) if row_uuid else None) or native_command_input_key(row)
                 if cmd_key and row_uuid and row_uuid not in mapped:
                     match = next((p for p in self.pending
-                                  if after_delivery_intent(row, index, p)
-                                  and skill_input_key(p.get("_nativeText")) == cmd_key), None)
+                                  if isinstance(p.get("_nativeText"), str)
+                                  and after_delivery_intent(row, index, p)
+                                  and skill_input_key(p["_nativeText"]) == cmd_key), None)
                     if match:
                         cid = match.get("clientUserMessageId")
                         if cid:
@@ -2651,10 +2653,13 @@ class NativeSession:
                 text = "\n".join(part.get("text", "") for part in content
                                  if part.get("type") == "text")
             # 回退后当前分支的序号会变小；新增意图用原生追加偏移核对，不能因旧序号漏认新消息或认领旧同文消息。
+            # 阶段 0.6 返工（T8）：没有 `_nativeText` 的待生效引导意图只按 `_nativeUuid` 配对，不参加按文字配对。
             match = next((p for p in self.pending
-                          if after_delivery_intent(row, index, p) and (text == p["_nativeText"]
-                          or row.get("nativeSkillCommand", {}).get("accepted")
-                          and text == skill_input_key(p["_nativeText"]))), None)
+                          if isinstance(p.get("_nativeText"), str)
+                          and after_delivery_intent(row, index, p)
+                          and (text == p["_nativeText"]
+                               or row.get("nativeSkillCommand", {}).get("accepted")
+                               and text == skill_input_key(p["_nativeText"]))), None)
             if match:
                 self.clients[row["uuid"]] = match["clientUserMessageId"]
                 self.pending.remove(match)

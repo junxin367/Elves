@@ -232,6 +232,7 @@ fn queued_message(id: &str, prompt: &str, created_at: u64) -> Message {
         manual_paused: false,
         native_intent: None,
         native_edit: None,
+        restore_before_ids: Vec::new(),
     }
 }
 
@@ -994,6 +995,10 @@ async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message()
         .await
         .unwrap();
     assert_eq!(result["scope"], "single");
+    assert_eq!(result["turnId"], "C");
+    assert_eq!(result["clientId"], "C");
+    assert_eq!(result["pendingSteering"], true);
+    assert!(result["sentAtMs"].as_u64().is_some_and(|ms| ms > 0));
     let sent = calls.lock().await.clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["subtype"], "shared_send");
@@ -1017,11 +1022,25 @@ async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message()
         ["B", "D"]
     );
     assert_eq!(current.native_id, c.native_id);
-    let old_native = service.queue(&c.id).await.unwrap();
+    // 阶段 0.6（0.6-3 / P12）：已接收待生效引导进入正文末尾，不再在可见排队区重复显示。
+    let queue_after = service.queue(&c.id).await.unwrap();
+    let visible_ids: Vec<_> = queue_after["queuedMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(visible_ids, ["B", "D"]);
+    let history = service.history(&json!({"threadId": c.id})).await.unwrap();
     assert_eq!(
-        old_native["queuedMessages"][0]["remoteDeliveryState"],
-        "accepted"
+        history["turnIds"].as_array().unwrap().last(),
+        Some(&json!("C"))
     );
+    let pending_turn = &history["data"][0];
+    assert_eq!(pending_turn["id"], "C");
+    assert_eq!(pending_turn["items"][0]["clientId"], "C");
+    assert_eq!(pending_turn["items"][0]["turnId"], "C");
+    assert_eq!(pending_turn["items"][0]["pendingSteering"], true);
     assert!(
         service
             .command(
@@ -1413,7 +1432,8 @@ async fn remote_queue_unknown_survives_restart_and_never_becomes_retryable() {
     assert_eq!(calls.lock().await.len(), 1);
     mutate_conversation(&service, &c.id, |c| {
         c.native_clients.insert("native-B".into(), "B".into());
-        c.remote_queue.reconcile(&c.native_clients, &[]);
+        c.remote_queue
+            .reconcile(&mut [], &c.native_clients, &[], None);
     })
     .await;
     assert!(
@@ -2023,14 +2043,18 @@ fn unconfirmed_intent_is_not_native_acceptance_and_dispatching_restarts_as_unkno
     };
     recover_claude_queue(&mut queue);
     queue.reconcile(
+        &mut [],
         &BTreeMap::new(),
         &[json!({"clientUserMessageId":"C","deliveryConfirmed":false})],
+        None,
     );
     assert_eq!(queue.messages[0].state, "unknown");
     assert_eq!(queue.messages(&[])[0]["canSendNow"], false);
     queue.reconcile(
+        &mut [],
         &BTreeMap::new(),
         &[json!({"clientUserMessageId":"C","deliveryConfirmed":true})],
+        None,
     );
     assert!(queue.messages.is_empty());
     assert!(queue.accepted.contains_key("C"));
@@ -2392,6 +2416,10 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         .unwrap();
     assert_eq!(steered["deliveryState"], "accepted");
     assert_eq!(steered["steered"], true);
+    assert_eq!(steered["turnId"], "S1");
+    assert_eq!(steered["clientId"], "S1");
+    assert_eq!(steered["pendingSteering"], true);
+    assert!(steered["sentAtMs"].as_u64().is_some_and(|ms| ms > 0));
     let sent = calls.lock().await.clone();
     assert_eq!(
         sent.len(),
@@ -2425,12 +2453,15 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         ["Q1"],
         "直发引导成功后应仅保留原远程排队项 Q1"
     );
+    // 阶段 0.6（0.6-3 / P12）：直发引导已作为待生效轮次进入正文，不再重复出现在可见排队区。
     let queue_after = service.queue(&c.id).await.unwrap();
     let items = queue_after["queuedMessages"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["remoteDeliveryState"], "accepted");
-    assert_eq!(items[1]["id"], "Q1");
-    assert_eq!(items[1]["remoteQueueSource"], "remote");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "Q1");
+    assert_eq!(items[0]["remoteQueueSource"], "remote");
+    let history = service.history(&json!({"threadId": c.id})).await.unwrap();
+    assert_eq!(history["data"][0]["id"], "S1");
+    assert_eq!(history["data"][0]["items"][0]["pendingSteering"], true);
 
     // 3) 压缩态下带 sendMode: "steer" 静默降级入队并附 steeringFallback
     {

@@ -8,6 +8,7 @@ import {
   type QueueDisplayItem,
   type QueueExtendedFields,
   type QueueSectionProps,
+  type QueuedRowStateInput,
   QueuedRichPreviewText,
   QueuedRowControls,
   focusReorderedQueueHandle,
@@ -56,24 +57,14 @@ interface QueuedMessageRowProps {
   readonly onDeleteQueued?: (itemId: string) => void;
 }
 
-export function resolveQueuedRowPresentation(params: {
-  readonly item: QueueDisplayItem;
-  readonly index: number;
-  readonly backend: ConversationBackend;
-  readonly supportsRemoteQueue: boolean;
-  readonly supportsQueueSendNow: boolean;
-  readonly active: boolean;
-  readonly compacting: boolean;
-  readonly waitingForForm: boolean;
-  readonly readOnly: boolean;
-  readonly busy: boolean;
-  readonly connected?: boolean;
-  readonly steeringDelayed?: boolean;
-  readonly onPauseQueued?: (item: QueueDisplayItem) => void;
-  readonly onResumeQueued?: (item: QueueDisplayItem) => void;
-  readonly onEditQueued?: (item: QueueDisplayItem) => void;
-  readonly onDeleteQueued?: (itemId: string) => void;
-}) {
+export function resolveQueuedRowPresentation(
+  params: QueuedRowStateInput & {
+    readonly onPauseQueued?: (item: QueueDisplayItem) => void;
+    readonly onResumeQueued?: (item: QueueDisplayItem) => void;
+    readonly onEditQueued?: (item: QueueDisplayItem) => void;
+    readonly onDeleteQueued?: (itemId: string) => void;
+  },
+) {
   const { item } = params;
   const states = resolveQueuedRowStates(params);
   const { compact, accepted, awaitingReceipt, pendingInFlight, unavailable, alreadyPaused } = states;
@@ -137,6 +128,7 @@ export function resolveQueuedRowPresentation(params: {
     manualPaused: states.manualPaused,
     retryable: states.retryable,
     alreadyPaused: states.alreadyPaused,
+    showPausedBadge: states.showPausedBadge,
     isClaudeNativeOnly: states.isClaudeNativeOnly,
     showClaudeSendAll: states.showClaudeSendAll,
     showPerRowControls: states.showPerRowControls,
@@ -217,6 +209,7 @@ function QueuedMessageRow({
     manualPaused,
     retryable,
     alreadyPaused,
+    showPausedBadge,
     isClaudeNativeOnly,
     showClaudeSendAll,
     showPerRowControls,
@@ -360,6 +353,16 @@ function QueuedMessageRow({
       ) : null}
 
       <QueuedRichPreviewText item={item} previewText={previewText} compact={compact} />
+
+      {showPausedBadge ? (
+        <span
+          data-role="queued-paused-badge"
+          title={item.pausedReason || "已暂停自动发送"}
+          className="queued-paused-badge inline-flex shrink-0 items-center rounded-full border border-line bg-[color-mix(in_srgb,var(--text)_5%,transparent)] px-[7px] py-[1px] text-[length:var(--control-font-size-sm,12px)] leading-[1.4] whitespace-nowrap text-muted select-none"
+        >
+          已暂停
+        </span>
+      ) : null}
 
       <QueuedRowControls
         item={item}

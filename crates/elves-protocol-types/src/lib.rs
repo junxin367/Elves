@@ -27,7 +27,8 @@ pub use item_ref::{
     ContentPartMut, ContentPartRef, FrameMapMut, FrameMut, FrameRef, ItemMapMut, ItemMut, ItemRef,
     LocalIntentMut, LocalIntentRef, MetricsMapMut, MetricsMut, MetricsRef, PayloadMapMut,
     PayloadMapRef, PayloadMut, PayloadRef, ThreadMut, ThreadRef, TurnMut, TurnRef,
-    value_status_str,
+    apply_pending_steering_item_fields, apply_steering_receipt_fields,
+    clear_pending_steering_item_flag, value_status_str,
 };
 pub use public_sanitize::{
     CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS, OPAQUE_TOOL_PAYLOAD_FIELDS,

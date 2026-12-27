@@ -492,6 +492,8 @@ type SendResultPayload = QueueSnapshotFields & {
   readonly turnId?: string;
   readonly messageId?: string;
   readonly deliveryState?: string;
+  readonly pendingSteering?: boolean;
+  readonly sentAtMs?: number;
   readonly permissionMode?: string | null;
   readonly thread?: Readonly<Record<string, unknown>> | null;
   readonly queued?: boolean;
@@ -2273,34 +2275,16 @@ class ComposerControllerRuntime {
       readonly messageId?: string | null;
       readonly text?: string;
       readonly content?: readonly Record<string, unknown>[];
+      readonly sentAtMs?: number;
+      readonly pendingSteering?: boolean;
     },
   ): "queued" | "completed" {
     const store = this.deps.receiptStore.getState();
     // AGENTS.md 远程发送铁律：仅确认入队绝不插正文；仅成功直发回执录入已确认防消失池
     // 按 6072e9be6 恢复（LP-0207 / C2-0666）：同步写入完整 content（图片 dataUrl / 技能 / 文件提及），原生空正文接替不闪空。
+    // 阶段 0.6-4：删除 previousTurnId / turnIndex / itemIndex 位置推算，仅按后端给出的 turnId 与第 2.2 节两种规则落位并透传 sentAtMs / pendingSteering。
     if (!opts.isQueued && threadId) {
-      const turns = this.deps.liveStore.getState().byThreadId[threadId]?.turns ?? [];
-      const existingTurnIndex = opts.turnId ? turns.findIndex(turn => turn.id === opts.turnId) : -1;
-      let previousTurnId: string | null = null;
-      let turnIndex = turns.length;
-      let itemIndex = 0;
-      if (existingTurnIndex >= 0) {
-        const existingTurn = turns[existingTurnIndex]!;
-        previousTurnId = existingTurnIndex > 0 ? (turns[existingTurnIndex - 1]?.id ?? null) : null;
-        turnIndex = existingTurnIndex;
-        const hasFormalUserMessage = existingTurn.items.some(item => item?.type === "userMessage" && item?.pendingSteering !== true);
-        if (hasFormalUserMessage) {
-          let insertAt = existingTurn.items.length;
-          while (insertAt > 0 && existingTurn.items[insertAt - 1]?.pendingSteering === true) insertAt -= 1;
-          itemIndex = insertAt;
-        } else {
-          itemIndex = 0;
-        }
-      } else {
-        previousTurnId = turns.at(-1)?.id ?? null;
-        turnIndex = turns.length;
-        itemIndex = 0;
-      }
+      const validSentAtMs = typeof opts.sentAtMs === "number" && Number.isFinite(opts.sentAtMs) && opts.sentAtMs > 0 ? opts.sentAtMs : undefined;
       const rec = {
         clientMessageId,
         threadId,
@@ -2308,9 +2292,8 @@ class ComposerControllerRuntime {
         messageId: opts.messageId ?? null,
         status: "confirmed" as const,
         text: opts.text,
-        previousTurnId,
-        turnIndex,
-        itemIndex,
+        ...(validSentAtMs !== undefined ? { sentAtMs: validSentAtMs } : {}),
+        ...(opts.pendingSteering === true ? { pendingSteering: true } : {}),
         ...(opts.content && opts.content.length > 0 ? { content: opts.content } : {}),
       };
       store.recordConfirmedMessage(ownerKey, rec, authEpoch);
@@ -2333,11 +2316,20 @@ class ComposerControllerRuntime {
       readonly messageId?: string | null;
       readonly text?: string;
       readonly content?: readonly Record<string, unknown>[];
+      readonly sentAtMs?: number;
+      readonly pendingSteering?: boolean;
     },
   ): "queued" | "completed" {
     const canRecord = (action === "send" || (action === "create" && !isGoalSubmission)) && res?.ok !== false && res?.outcomeUnknown !== true;
     const effectiveCid = typeof res?.clientUserMessageId === "string" && res.clientUserMessageId.trim() ? res.clientUserMessageId.trim() : clientMessageId;
-    const status = this.confirmDirectOrQueued(ownerKey, authEpoch, canRecord ? threadId : null, effectiveCid, opts);
+    const resolvedSentAtMs =
+      opts.sentAtMs ?? (typeof res?.sentAtMs === "number" && Number.isFinite(res.sentAtMs) && res.sentAtMs > 0 ? res.sentAtMs : undefined);
+    const resolvedPendingSteering = opts.pendingSteering === true || res?.pendingSteering === true;
+    const status = this.confirmDirectOrQueued(ownerKey, authEpoch, canRecord ? threadId : null, effectiveCid, {
+      ...opts,
+      ...(resolvedSentAtMs !== undefined ? { sentAtMs: resolvedSentAtMs } : {}),
+      ...(resolvedPendingSteering ? { pendingSteering: true } : {}),
+    });
     if (effectiveCid !== clientMessageId) {
       this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
     }
@@ -4238,13 +4230,20 @@ class ComposerControllerRuntime {
           if (typeof queueHooks?.confirmQueuedSteerDisplay === "function") {
             queueHooks.confirmQueuedSteerDisplay(threadId, expectedMessageId, result, ownerKey);
           } else {
-            this.deps.receiptStore
-              .getState()
-              .recordConfirmedMessage(
-                ownerKey,
-                { clientMessageId, threadId, turnId: result?.turnId ?? null, messageId: expectedMessageId, status: "confirmed" },
-                authEpoch,
-              );
+            const steerSentAtMs = typeof result?.sentAtMs === "number" && Number.isFinite(result.sentAtMs) && result.sentAtMs > 0 ? result.sentAtMs : undefined;
+            this.deps.receiptStore.getState().recordConfirmedMessage(
+              ownerKey,
+              {
+                clientMessageId,
+                threadId,
+                turnId: result?.turnId ?? null,
+                messageId: expectedMessageId,
+                status: "confirmed",
+                ...(steerSentAtMs !== undefined ? { sentAtMs: steerSentAtMs } : {}),
+                ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
+              },
+              authEpoch,
+            );
           }
           this.clearThreadUnreadOnSend(threadId, this.scope());
         }
@@ -4845,6 +4844,8 @@ class ComposerControllerRuntime {
         messageId: r?.messageId,
         text: fallbackText ?? pending?.draft?.text,
         content: buildConfirmedUserContent(pending?.draft, fallbackText),
+        ...(typeof r?.sentAtMs === "number" && Number.isFinite(r.sentAtMs) && r.sentAtMs > 0 ? { sentAtMs: r.sentAtMs } : {}),
+        ...(r?.pendingSteering === true ? { pendingSteering: true } : {}),
       };
       const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
       // 先同步清空编辑区仍匹配的草稿，再执行异步恢复清理与会话重读，杜绝释放期间暴露未发送上箭头。
@@ -5195,12 +5196,17 @@ class ComposerControllerRuntime {
         return { state: "completed" as const, confirmed: true, messageId };
       }
       this.syncQueueAndReloadIfNeeded(threadId, confirmed as QueueSnapshotFields & { readonly queueSyncPending?: boolean });
+      const confirmedRec = confirmed as Record<string, unknown>;
+      const confirmedSentAtMs =
+        typeof confirmedRec.sentAtMs === "number" && Number.isFinite(confirmedRec.sentAtMs) && confirmedRec.sentAtMs > 0 ? confirmedRec.sentAtMs : undefined;
       const opts = {
         isQueued: confirmed.deliveryState === "queued",
         turnId: typeof confirmed.turnId === "string" ? confirmed.turnId : null,
         messageId,
         text: text ?? pending?.draft?.text,
         content: buildConfirmedUserContent(pending?.draft, text),
+        ...(confirmedSentAtMs !== undefined ? { sentAtMs: confirmedSentAtMs } : {}),
+        ...(confirmedRec.pendingSteering === true ? { pendingSteering: true } : {}),
       };
       const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, clientMessageId, opts);
       this.cleanupRecoveryReceipt(currentScope, receiptId);

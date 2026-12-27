@@ -334,7 +334,7 @@ pub(super) fn next_page_cursor(
     }
 }
 
-fn executing_history_turn(status: &Value) -> bool {
+pub(super) fn executing_history_turn(status: &Value) -> bool {
     matches!(
         status.as_str().or_else(|| status["type"].as_str()),
         Some("active" | "inProgress" | "running" | "pending")
@@ -374,41 +374,29 @@ fn merge_side_waiting_kinds(flags: &mut Value, summary: &Value, waiting: bool) {
         json!(flags["waitingUnknown"] == true || unknown || waiting && !approval && !reply);
 }
 
-fn find_turn_send_evidence(turn: &Value, id: &str, client: &str) -> Option<(bool, Value)> {
-    turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|item| {
-            let matches_client =
-                item["clientUserMessageId"] == client || item["clientId"] == client;
-            if !matches_client {
-                return None;
-            }
-            if item["type"] == "userMessage"
-                || (item["type"] == "steeringUserMessage" && item["status"] == "accepted")
-            {
-                Some((
-                    true,
-                    json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
-                        "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
-                ))
-            } else if item["type"] == "steeringUserMessage"
-                && matches!(
-                    item["status"].as_str(),
-                    Some("rejected" | "failed" | "cancelled")
-                )
-            {
-                // OPT-003：原生历史已明确记录引导消息为拒绝终态时核销待核对保护项（含主会话 direct-unknown / unknown 与侧边队列），防止永久锁死会话。
-                Some((
-                    false,
-                    json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
-                        "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
-                ))
-            } else {
-                None
-            }
-        })
+/// 阶段 0.6-6：从持久 `sent` 回执为原生 `userMessage` 写入权威交给 CLI 的 `sentAtMs`，
+/// 优先于 `normalize_history_turn` 按原生较晚的 `startedAtMs` 推导出的回退时间戳，保证刷新前后时间与用时一致。
+fn attach_stored_sent_at_ms(
+    thread_id: &str,
+    sent: &std::collections::BTreeMap<String, Value>,
+    items: &mut [Value],
+) {
+    for item in items {
+        if item["type"] != "userMessage" {
+            continue;
+        }
+        let Some(client_id) = super::steering::item_client_id(item) else {
+            continue;
+        };
+        let key = format!("{thread_id}:{client_id}");
+        if let Some(ts) = sent
+            .get(&key)
+            .and_then(|receipt| receipt["sentAtMs"].as_u64())
+            .filter(|&v| v > 0)
+        {
+            crate::item_ref::ItemMut::new(item).set_sent_at_ms(ts);
+        }
+    }
 }
 
 fn collect_ephemeral_sides_for_sidebar(
@@ -1110,13 +1098,20 @@ impl CodexHarness {
     async fn finish_turns_history(
         &self,
         id: &str,
-        turns: Vec<Value>,
+        mut turns: Vec<Value>,
         next_cursor: Option<&str>,
         backwards_cursor: Value,
         pagination: serde_json::Map<String, Value>,
         latest_page: bool,
         subagent: bool,
     ) -> Value {
+        let store_snap = self.store_read();
+        for turn in &mut turns {
+            if let Some(items) = turn["items"].as_array_mut() {
+                attach_stored_sent_at_ms(id, &store_snap.0.sent, items);
+            }
+        }
+        drop(store_snap);
         let history = json!({"ok":true,"scope":"turns","threadId":id,"data":turns,
             "nextCursor":next_cursor,"backwardsCursor":backwards_cursor,
             "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
@@ -1412,11 +1407,18 @@ impl CodexHarness {
             if !subagent && !side {
                 super::message_edit::decorate_items(turn_id, &mut page.items);
             }
+            let store_snap = self.store_read();
+            attach_stored_sent_at_ms(id, &store_snap.0.sent, &mut page.items);
+            drop(store_snap);
             let history = json!({"ok":true,"scope":"items","threadId":id,"turnId":turn_id,"data":page.items,
                 "itemOrder":"asc","itemDirection":"older","itemsPageComplete":true,
                 "itemsComplete":page.next_cursor.is_none(),"itemsNextCursor":page.next_cursor,
                 "newestSnapshotItemId":page.newest_snapshot_item_id,"pageLimit":HISTORY_ITEM_PAGE_LIMIT,"transcriptEvents":[]});
-            let history = self.projection.read().await.history(id, history, false);
+            let history = self
+                .projection
+                .read()
+                .await
+                .history(id, history, item_cursor.is_none());
             let history = self
                 .compaction_history_details(id, history, item_cursor.is_none())
                 .await;
@@ -1704,10 +1706,7 @@ impl CodexHarness {
         if self.known_side(id).await {
             let mut projection = self.projection.write().await;
             let side = projection.sides.threads.get_mut(id).unwrap();
-            let evidence = side
-                .turns
-                .iter()
-                .find_map(|turn| find_turn_send_evidence(turn, id, client));
+            let evidence = super::steering::lookup_send_state_evidence(&side.turns, id, client);
             if let Some((accepted, result)) = evidence {
                 let naming_message = if accepted {
                     side.queue
@@ -1799,42 +1798,43 @@ impl CodexHarness {
                 )
                 .await
             {
-                for turn in history["data"].as_array().into_iter().flatten() {
-                    if let Some((accepted, result)) = find_turn_send_evidence(turn, id, client) {
-                        let harness = self.clone();
-                        let id_owned = id.to_owned();
-                        let result_owned = result.clone();
-                        let message_owned = message.clone();
-                        // Read-Over-WS 的 rpcCancel 可能在 store.commit 移除队列项后中断外层任务；
-                        // 将落盘提交、queue_changed 广播与自动命名计数放入独立不可取消任务原子收尾。
-                        return tokio::spawn(async move {
-                            harness.store.lock().await.commit(|data| {
-                                data.record_sent_and_remove_queued(
-                                    &id_owned,
-                                    &message_owned,
-                                    result_owned.clone(),
-                                );
-                                Ok(())
-                            })?;
-                            harness.queue_changed(&id_owned).await;
-                            // 同一待核对消息补到原生接收证据后才计数；被拒终态不计入自动命名。
-                            if accepted
-                                && !message_owned.compact
-                                && let Some(controller) =
-                                    harness.controller.get().and_then(std::sync::Weak::upgrade)
-                            {
-                                controller.engines.conversation_naming().accepted(
-                                    "send",
-                                    &message_owned.payload,
-                                    &result_owned,
-                                    &message_owned.device_id,
-                                );
-                            }
-                            Ok::<Value, anyhow::Error>(result_owned)
-                        })
-                        .await
-                        .context("Codex 待核对消息确认任务异常")?;
-                    }
+                if let Some(turns) = history["data"].as_array()
+                    && let Some((accepted, result)) =
+                        super::steering::lookup_send_state_evidence(turns, id, client)
+                {
+                    let harness = self.clone();
+                    let id_owned = id.to_owned();
+                    let result_owned = result.clone();
+                    let message_owned = message.clone();
+                    // Read-Over-WS 的 rpcCancel 可能在 store.commit 移除队列项后中断外层任务；
+                    // 将落盘提交、queue_changed 广播与自动命名计数放入独立不可取消任务原子收尾。
+                    return tokio::spawn(async move {
+                        harness.store.lock().await.commit(|data| {
+                            data.record_sent_and_remove_queued(
+                                &id_owned,
+                                &message_owned,
+                                result_owned.clone(),
+                            );
+                            Ok(())
+                        })?;
+                        harness.queue_changed(&id_owned).await;
+                        // 同一待核对消息补到原生接收证据后才计数；被拒终态不计入自动命名。
+                        if accepted
+                            && !message_owned.compact
+                            && let Some(controller) =
+                                harness.controller.get().and_then(std::sync::Weak::upgrade)
+                        {
+                            controller.engines.conversation_naming().accepted(
+                                "send",
+                                &message_owned.payload,
+                                &result_owned,
+                                &message_owned.device_id,
+                            );
+                        }
+                        Ok::<Value, anyhow::Error>(result_owned)
+                    })
+                    .await
+                    .context("Codex 待核对消息确认任务异常")?;
                 }
             }
         }

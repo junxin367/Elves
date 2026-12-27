@@ -1617,22 +1617,32 @@ async fn closed_ephemeral_side_atomically_finalizes_turns_and_blocks_steering_wr
     );
 
     // 3) 迟到的 steering 确认、失败回写与审批请求必须被 can_accept_runtime_write() 真正拦截，绝不污染状态或广播事件。
+    let steer_blocks = queued_msg.payload["prompt"]
+        .as_str()
+        .map(|text| vec![json!({"type": "text", "text": text})])
+        .unwrap_or_default();
     let steer_err = ag
-        .confirm_steering_message(
-            side_id,
-            side_native,
-            "side-turn-running",
-            &queued_msg,
-            steering::SteeringConfirmMode::Direct {
+        .confirm_steering_message_with_boundary(steering::ConfirmSteeringRequest {
+            id: side_id,
+            native_id: side_native,
+            turn_id: "side-turn-running",
+            message: &queued_msg,
+            acp_text: queued_msg.payload["prompt"].as_str(),
+            inline_files: &[],
+            dispatched_blocks: &steer_blocks,
+            dispatched_at: now_ms(),
+            matched_step: None,
+            mode: steering::SteeringConfirmMode::Direct {
                 require_active: false,
                 confirm_by: "test",
             },
-        )
+            injected_side_boundary: false,
+        })
         .await
         .unwrap_err();
     assert!(
         steer_err.to_string().contains("已变化"),
-        "已关闭临时侧边必须拒绝 confirm_steering_message 回写: {steer_err}"
+        "已关闭临时侧边必须拒绝 confirm_steering_message_with_boundary 回写: {steer_err}"
     );
     // 放入一条残留队列项用于验证 steering_delivery_failed 是因 can_accept_runtime_write() 主动跳过，而非空表 no-op。
     {
@@ -2465,17 +2475,21 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
         .unwrap()
         .to_owned();
     close_all_runtimes(&ag_restarted).await;
+    let persist_err_status = |service: &Arc<Antigravity>, side_id: &str| {
+        let service = Arc::clone(service);
+        let payload = json!({ "threadId": side_id, "parentThreadId": tid });
+        let auth = auth.clone();
+        async move {
+            service
+                .command("persistSideThread", &payload, &auth)
+                .await
+                .unwrap_err()
+                .downcast_ref::<ApiError>()
+                .map(|e| e.status_code())
+        }
+    };
     assert_eq!(
-        ag_restarted
-            .command(
-                "persistSideThread",
-                &json!({ "threadId": orphan_side, "parentThreadId": tid }),
-                &auth,
-            )
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .map(|e| e.status_code()),
+        persist_err_status(&ag_restarted, &orphan_side).await,
         Some(409)
     );
     *ag_restarted.test_gemini_root.lock().unwrap() = None;
@@ -2486,16 +2500,7 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
         conv.config.user = "elves-test".into();
     }
     assert_eq!(
-        ag_restarted
-            .command(
-                "persistSideThread",
-                &json!({ "threadId": orphan_side, "parentThreadId": tid }),
-                &auth,
-            )
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .map(|e| e.status_code()),
+        persist_err_status(&ag_restarted, &orphan_side).await,
         Some(503)
     );
     close_all_runtimes(&ag_restarted).await;

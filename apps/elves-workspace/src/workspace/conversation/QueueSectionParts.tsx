@@ -191,9 +191,13 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
   // 保持不被 pendingInFlight / submissionBusy 遮盖原暂停/重试态，在途未满 1s（以及暂停/恢复/排队压缩全程）维持原按钮显示并禁用防重复提交；
   // 异常核对仍保留「待确认」，已受理待同步仍保留「已发送」。
   const manualPaused = !accepted && !awaitingReceipt && item.manualPaused === true;
-  const retryable = manualPaused || (!active && !accepted && !awaitingReceipt && typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
   const alreadyPaused =
     typeof item.paused === "boolean" ? item.paused : manualPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
+  const retryable =
+    manualPaused ||
+    (!active && !accepted && !awaitingReceipt && (alreadyPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0)));
+  // 用户要求（2026-12-26，阶段 0.6 第 2.2 节）：停止/失败/退出时核实未生效退回排队区及暂停中的排队项须清晰标出“已暂停”。
+  const showPausedBadge = !accepted && !awaitingReceipt && !showSteeringPending && alreadyPaused;
 
   const isClaudeNativeOnly = backend === "claude" && !supportsRemoteQueue;
   const showClaudeSendAll = isClaudeNativeOnly && supportsQueueSendNow && index === 0 && !readOnly;
@@ -262,6 +266,7 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
     manualPaused,
     retryable,
     alreadyPaused,
+    showPausedBadge,
     isClaudeNativeOnly,
     showClaudeSendAll,
     showPerRowControls,

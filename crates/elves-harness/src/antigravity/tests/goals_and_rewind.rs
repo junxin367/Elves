@@ -868,10 +868,31 @@ rl.on('line',line=>{
         )),
     );
 
-    // 3. 多轮原位回退（RewoundInPlace）：同时验证存在已暂停排队消息时仍可编辑，回退后保留旧暂停项不被自动续发且解除整队 paused。
+    // 3. 多轮原位回退（RewoundInPlace）：同时验证存在已暂停排队消息时仍可编辑，回退后保留旧暂停项不被自动续发且解除整队 paused，
+    //    并同步清理被截断轮次（turn-2）的 confirmed_input_steps 与 pending_steering_records，保留仍在 turns 中的记录（T3）。
     {
         let mut saved = ag.saved.lock().await;
         let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        conv.confirmed_input_steps.insert("user-1".into(), 2);
+        conv.confirmed_input_steps.insert("user-2".into(), 6);
+        conv.pending_steering_records.insert(
+            "turn-2-steer-dropped".into(),
+            PendingSteeringRecord {
+                item_id: "turn-2-steer-dropped".into(),
+                turn_id: "turn-2".into(),
+                message_id: "dropped".into(),
+                payload: json!({"prompt": "dropped"}),
+                compact: false,
+                queued_created_at: 1000,
+                dispatched_at_ms: 1000,
+                before_ids: Vec::new(),
+                after_ids: Vec::new(),
+                direct: false,
+                expected_text: Some("dropped".into()),
+                media_count: 0,
+                injected_side_boundary: false,
+            },
+        );
         conv.remote_queue.enqueue(
             json!({ "prompt": "queued-after-stop", "clientUserMessageId": "agy-paused-keep" }),
             1000,
@@ -927,6 +948,21 @@ rl.on('line',line=>{
     );
     assert_eq!(after_in_place.turns[0]["id"], "turn-1");
     assert_ne!(after_in_place.turns[1]["id"], "turn-2");
+    assert_eq!(
+        after_in_place.confirmed_input_steps.get("user-1"),
+        Some(&2),
+        "T3：原位回退必须保留仍在 turns 中的 user-1 步号"
+    );
+    assert!(
+        !after_in_place.confirmed_input_steps.contains_key("user-2"),
+        "T3：原位回退必须清理被截断轮次的 confirmed_input_steps"
+    );
+    assert!(
+        !after_in_place
+            .pending_steering_records
+            .contains_key("turn-2-steer-dropped"),
+        "T3：原位回退必须清理被截断轮次的 pending_steering_records"
+    );
     assert!(
         !after_in_place.remote_queue.paused,
         "编辑重发启动新轮次后须解除整队 paused，同时保持原暂停消息固化为 paused"
@@ -1045,6 +1081,14 @@ rl.on('line',line=>{
     let after_single = ag.conversation("antigravity-audit").await.unwrap();
     assert_eq!(after_single.id, "antigravity-audit");
     assert_eq!(after_single.native_id, "native-new-after-rewind-1");
+    assert!(
+        !after_single.confirmed_input_steps.contains_key("user-1"),
+        "T3：单轮清空重建新会话必须清空旧 confirmed_input_steps"
+    );
+    assert!(
+        after_single.pending_steering_records.is_empty(),
+        "T3：单轮清空重建新会话必须清空旧 pending_steering_records"
+    );
     assert!(
         after_single
             .superseded_native_ids

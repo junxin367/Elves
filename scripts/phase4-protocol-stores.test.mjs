@@ -14629,9 +14629,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
     });
     return { sessionStore, live, receipt, composer };
   };
-
-  // 1) 截图精确场景：自动保存旧快照（少最后一个“等”）-> 300ms 内补齐并点击发送 -> 立即切去 t-b -> 回包完成 -> t-a 磁盘与缓存均已清空
-  {
+  const makeDeferredSendFixture = () => {
     const disk = new Map();
     let resolveSend;
     const fx = makeComposerFixture({
@@ -14650,6 +14648,12 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         return { state: "completed", result: { ok: true } };
       },
     });
+    return { disk, fx, resolve: payload => resolveSend(payload), hasResolve: () => typeof resolveSend === "function" };
+  };
+
+  // 1) 截图精确场景：自动保存旧快照（少最后一个“等”）-> 300ms 内补齐并点击发送 -> 立即切去 t-b -> 回包完成 -> t-a 磁盘与缓存均已清空
+  {
+    const { fx, resolve, hasResolve } = makeDeferredSendFixture();
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "n1在扩展几个以为调整去入场的时间等" });
       const sendP = fx.composer.submitMessage({
@@ -14662,8 +14666,8 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
       });
       await new Promise(r => setTimeout(r, 10));
       fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "t-b", connected: true, deviceId: "dev-draft-fix" });
-      assert.equal(typeof resolveSend, "function", "发送请求应已发出");
-      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-1", deliveryState: "accepted" } });
+      assert.equal(hasResolve(), true, "发送请求应已发出");
+      resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-1", deliveryState: "accepted" } });
       const outcome = await sendP;
       assert.equal(outcome.status, "completed");
       assert.equal(fx.composer.peekDraftSync("t-a").record, null, "切回前内存缓存须已清空旧防抖草稿");
@@ -14675,24 +14679,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
 
   // 2) 同标签发送后新编辑须保留
   {
-    const disk = new Map();
-    let resolveSend;
-    const fx = makeComposerFixture({
-      backing: {
-        get: k => disk.get(k) ?? null,
-        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
-        set: (k, v) => disk.set(k, v),
-        remove: k => disk.delete(k),
-      },
-      callImpl: async reqPath => {
-        if (reqPath === "/api/action/send") {
-          return await new Promise(resolve => {
-            resolveSend = resolve;
-          });
-        }
-        return { state: "completed", result: { ok: true } };
-      },
-    });
+    const { fx, resolve } = makeDeferredSendFixture();
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "旧快照" });
       const sendP = fx.composer.submitMessage({
@@ -14705,7 +14692,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
       });
       await new Promise(r => setTimeout(r, 10));
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "发送后新输入草稿" });
-      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-2", deliveryState: "accepted" } });
+      resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-2", deliveryState: "accepted" } });
       await sendP;
       assert.equal((await fx.composer.loadDraft("t-a"))?.text, "发送后新输入草稿", "发送后本页新编辑的草稿不得被误删");
     } finally {
@@ -14715,24 +14702,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
 
   // 3) 他页写入的新草稿（含发送开始前已落盘的他页稿）须保留
   {
-    const disk = new Map();
-    let resolveSend;
-    const fx = makeComposerFixture({
-      backing: {
-        get: k => disk.get(k) ?? null,
-        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
-        set: (k, v) => disk.set(k, v),
-        remove: k => disk.delete(k),
-      },
-      callImpl: async reqPath => {
-        if (reqPath === "/api/action/send") {
-          return await new Promise(resolve => {
-            resolveSend = resolve;
-          });
-        }
-        return { state: "completed", result: { ok: true } };
-      },
-    });
+    const { disk, fx, resolve } = makeDeferredSendFixture();
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "本页旧快照" });
       const otherTabRecord = {
@@ -14752,7 +14722,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         draft: { ...emptyDraft, text: "本页发送文本" },
       });
       await new Promise(r => setTimeout(r, 10));
-      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-3", deliveryState: "accepted" } });
+      resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-3", deliveryState: "accepted" } });
       await sendP;
       assert.equal((await fx.composer.loadDraft("t-a"))?.text, "另一标签页的新草稿", "他页已写入的草稿绝不得被本页发送回执误删");
     } finally {
@@ -16797,5 +16767,219 @@ test("AC-R2-11：被 threadLiveStore LRU 驱逐的后台非活跃会话收到 th
     threadCacheMod.setReadScope(prevReadScope);
     threadCacheMod.threadDisplays.clear();
     coreStateMod.setSession(prevSession);
+  }
+});
+
+test("阶段 0.6-5（Codex P3）：turn/completed 的 itemsView 为 summary 或 notLoaded 时原地按编号更新并按序补新项，绝不删除或重排已有条目", () => {
+  const { live, receipt, sb, sessionStore } = createLiveStore02Fixture();
+  const threadId = "codex-p3-summary";
+  sessionStore.setState({ selectedThreadId: threadId });
+  const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sb,
+    sessionStore,
+    getSelectedThreadId: () => threadId,
+  });
+
+  live.getState().ingestTurnsPatch(threadId, {
+    mode: "replace",
+    turns: [
+      {
+        id: "turn-1",
+        status: "inProgress",
+        items: [
+          { id: "u-first", type: "userMessage", content: [{ type: "text", text: "【首】跑命令" }] },
+          { id: "cmd-1", type: "commandExecution", status: "completed", command: "sleep 3" },
+          { id: "u-jia", type: "userMessage", clientId: "cid-jia", content: [{ type: "text", text: "【甲】补充" }] },
+          { id: "cmd-2", type: "commandExecution", status: "completed", command: "sleep 3" },
+          { id: "u-yi", type: "userMessage", clientId: "cid-yi", content: [{ type: "text", text: "【乙】补充" }] },
+          { id: "msg-final", type: "agentMessage", status: "inProgress", text: "甲收到…" },
+        ],
+      },
+    ],
+    updatedAt: 1000,
+  });
+
+  // 1) Codex turn/completed 仅带 itemsView: "summary"（只有最后一条总结）
+  bridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId,
+      turnId: "turn-1",
+      turn: {
+        id: "turn-1",
+        status: "completed",
+        itemsView: "summary",
+        items: [
+          { id: "msg-final", type: "agentMessage", status: "completed", phase: "final_answer", text: "甲收到，乙收到。" },
+          { id: "msg-tail", type: "agentMessage", status: "completed", text: "补充尾注" },
+        ],
+      },
+    },
+  });
+
+  const turnAfterSummary = live.getState().byThreadId[threadId]?.turns.find(t => t.id === "turn-1");
+  assert.deepEqual(
+    turnAfterSummary?.items.map(i => i.id),
+    ["u-first", "cmd-1", "u-jia", "cmd-2", "u-yi", "msg-final", "msg-tail"],
+    "itemsView=summary 时必须保留全部已有提问/过程/引导且不重排，仅按编号更新 msg-final 并按序补上新条目 msg-tail",
+  );
+  assert.equal(turnAfterSummary?.items.find(i => i.id === "msg-final")?.text, "甲收到，乙收到。");
+  assert.equal(turnAfterSummary?.status, "completed");
+
+  // 2) itemsView: "notLoaded" 携带部分条目同样不得删除或重排已有条目
+  live.getState().ingestTurnsPatch(threadId, {
+    mode: "upsert",
+    turns: [
+      {
+        id: "turn-2",
+        status: "inProgress",
+        items: [
+          { id: "u-2", type: "userMessage", content: [{ type: "text", text: "第二轮" }] },
+          { id: "cmd-2-1", type: "commandExecution", status: "completed", command: "echo hi" },
+        ],
+      },
+    ],
+    updatedAt: 2000,
+  });
+  bridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId,
+      turnId: "turn-2",
+      turn: {
+        id: "turn-2",
+        status: "completed",
+        itemsView: "notLoaded",
+        items: [{ id: "m-2", type: "agentMessage", status: "completed", phase: "final_answer", text: "完成" }],
+      },
+    },
+  });
+  const turn2 = live.getState().byThreadId[threadId]?.turns.find(t => t.id === "turn-2");
+  assert.deepEqual(
+    turn2?.items.map(i => i.id),
+    ["u-2", "cmd-2-1", "m-2"],
+    "itemsView=notLoaded 时同样不得删除已有提问与过程，仅追加新条目",
+  );
+});
+
+test("阶段 0.6-7（AGY P11）：补读指纹与 eventsBridge 同步比对所有未结束轮次，AGY 拆轮漏发前轮结束通知后仍补读收敛停止按钮", async () => {
+  const liveStoreProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/live-store.ts");
+  const { live, receipt, sb, sessionStore } = createLiveStore02Fixture();
+  const threadId = "antigravity-p11-split";
+  sessionStore.setState({ selectedThreadId: threadId });
+
+  const makeTurn1 = status => ({ id: "turn-1", status, items: [{ id: "u-1", type: "userMessage", content: [{ type: "text", text: "首" }] }] });
+  const completedTurn2 = {
+    id: "turn-2",
+    status: "completed",
+    items: [
+      { id: "u-2", type: "userMessage", content: [{ type: "text", text: "甲" }] },
+      { id: "a-2", type: "agentMessage", status: "completed", phase: "final_answer", text: "完成" },
+    ],
+  };
+
+  // 1) liveThreadMatchesFingerprint 纯函数断言：本地 turn-1 仍 inProgress、turn-2 已 completed，服务端指纹仅描述最后一轮 turn-2 completed
+  const splitStoreView = {
+    hydrated: true,
+    syncState: "live",
+    knownTurnCount: 2,
+    thread: { id: threadId, status: { type: "idle" } },
+    turns: new Map([
+      ["turn-1", makeTurn1("inProgress")],
+      ["turn-2", completedTurn2],
+    ]),
+  };
+  const serverIdleThread = {
+    id: threadId,
+    status: { type: "idle" },
+    historyFingerprint: {
+      latestTurnId: "turn-2",
+      latestTurnStatus: "completed",
+      turnCount: 2,
+      latestItemCount: 2,
+      incompleteItemCount: 0,
+      latestItemId: "a-2",
+      latestItemStatus: "completed",
+      latestItemContentLen: 2,
+    },
+  };
+  assert.equal(
+    liveStoreProto.liveThreadMatchesFingerprint(splitStoreView, serverIdleThread),
+    false,
+    "P11：即使最后一轮 turn-2 与指纹完全一致，存在其他未结束轮次 turn-1(inProgress) 时指纹比对必须返回 false",
+  );
+
+  // 2) 端到端链路：eventsBridge 收到拆轮后的 turn/completed(turn-2)（漏发 turn-1 结束）-> 标 stale -> reloadThread(skipInitialHistoryIfFresh:true) 必拉 history 并清除停止态
+  const historyCalls = [];
+  live.getState().ingestTurnsPatch(threadId, {
+    mode: "replace",
+    turns: [makeTurn1("inProgress")],
+    syncState: "live",
+    updatedAt: 1000,
+  });
+  live.getState().ingestStatus(threadId, { status: { type: "active" }, updatedAt: 1000 });
+
+  const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sb,
+    sessionStore,
+    getSelectedThreadId: () => threadId,
+  });
+  bridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId,
+      turnId: "turn-2",
+      turn: completedTurn2,
+    },
+  });
+  assert.equal(live.getState().byThreadId[threadId]?.syncState, "stale", "P11：收到拆轮末轮 turn/completed 且仍有未结束前轮时必须标 stale");
+
+  const ctrl = convCtrlMod.createConversationController({
+    paneKind: "main",
+    initialThreadId: threadId,
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sb,
+    sessionStore,
+    transport: {
+      getAuthEpoch: () => 1,
+      getAuthScope: () => "local",
+      isReadOnly: () => false,
+      requestJson: async reqPath => {
+        if (reqPath === "/api/read/thread") return { thread: serverIdleThread };
+        if (reqPath === "/api/read/history") {
+          historyCalls.push(reqPath);
+          return {
+            threadId,
+            data: [makeTurn1("completed"), completedTurn2],
+            turnIds: ["turn-1", "turn-2"],
+            totalTurns: 2,
+          };
+        }
+        return {};
+      },
+    },
+  });
+  try {
+    await ctrl.reloadThread(threadId, { skipInitialHistoryIfFresh: true });
+    assert.equal(historyCalls.length, 1, "P11：补读必须拉取 /api/read/history 收敛残留未结束轮次");
+    assert.equal(isThreadSliceActive(live.getState().byThreadId[threadId]), false, "P11：补读完成后所有轮次终态收敛，不再显示停止按钮");
+
+    // 3) 即使本地 syncState 仍为 live（未经过 eventsBridge 标 stale），reloadThread(skipInitialHistoryIfFresh:true) 也必须因非末轮 inProgress 触发补拉
+    live.getState().ingestTurnsPatch(threadId, {
+      mode: "replace",
+      turns: [makeTurn1("inProgress"), completedTurn2],
+      syncState: "live",
+      updatedAt: 2000,
+    });
+    await ctrl.reloadThread(threadId, { skipInitialHistoryIfFresh: true });
+    assert.equal(historyCalls.length, 2, "P11：syncState=live 且存在非末轮 inProgress 时不得跳过历史补读");
+    assert.equal(isThreadSliceActive(live.getState().byThreadId[threadId]), false, "P11：二次补读收敛后必须清除停止按钮");
+  } finally {
+    ctrl.dispose();
   }
 });

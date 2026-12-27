@@ -1133,14 +1133,14 @@ export function mergeHistoryItemsWithLive(
                   (liveTextLen >= 0 && snapshotTextLen >= 0 && snapshotTextLen < liveTextLen)));
       }
       next = (keepLive ? mergeItemProjection(item, live) : mergeItemProjection(live, item)) as ThreadTurnItem;
-    } else if (keepLiveNewer) {
-      next = mergeItemProjection(item, live) as ThreadTurnItem;
     } else {
-      // 按 6072e9be6 恢复（LP-0339）：冷却期重连/resync 快照同为 inProgress 且正文/思考长度严格短于本地已展示流式内容时，绝不截断。
+      // 按 6072e9be6 恢复（LP-0339）与 T16 对齐：双方均未完成时单调保留更长正文——
+      // 若服务端补读快照正文严格更长（补齐缺口），采纳服务端快照；否则本地更新或更长时保留本地流式内容，绝不反向截断。
       const liveTextLen = measureCompletedItemTextLength(live);
       const snapshotTextLen = measureCompletedItemTextLength(item);
+      const snapshotTextGrew = liveTextLen >= 0 && snapshotTextLen >= 0 && snapshotTextLen > liveTextLen;
       const keepLongerStream = liveTextLen >= 0 && snapshotTextLen >= 0 && liveTextLen > snapshotTextLen;
-      next = (keepLongerStream ? mergeItemProjection(item, live) : mergeItemProjection(live, item)) as ThreadTurnItem;
+      next = (!snapshotTextGrew && (keepLiveNewer || keepLongerStream) ? mergeItemProjection(item, live) : mergeItemProjection(live, item)) as ThreadTurnItem;
     }
     if (next !== item) mutated = true;
     return next;
@@ -1434,6 +1434,7 @@ class ConversationControllerRuntime {
   private readonly compactions = new Map<string, CompactionRecord>();
   private readonly pendingCompactionStartTimers = new Map<string, unknown>();
   private readonly pendingRevertReloadTimers = new Map<string, unknown>();
+  private readonly pendingDeltaGapResyncThreads = new Set<string>();
   private readonly pendingRenderDirtyThreads = new Set<string>();
   private readonly activeSelections = new Map<symbol, string>();
   private readonly inFlightCompactionStops = new Map<string, Promise<{ readonly submitted: boolean; readonly ok: boolean; readonly reason?: string }>>();
@@ -2346,6 +2347,7 @@ class ConversationControllerRuntime {
       : null;
     const prevTurnsById = new Map(baseExistingTurns.map(t => [t.id, t]));
     const serverTurnIds = new Set(reconciled.turns.map(t => t.id));
+    const respThread = (resp as unknown as { readonly thread?: Record<string, unknown> }).thread;
     const mergedWithPlanAndItems = reconciled.turns.map(turn => {
       if (confirmedEditHandoffActive && confirmedEditTurn && turn.id === confirmedEditTurn.id) {
         return turn;
@@ -2361,7 +2363,6 @@ class ConversationControllerRuntime {
           if (it?.id && afterStartProbe.isItemTouchedAfter(`${turn.id}:${it.id}`)) elevatedItems.add(`${turn.id}:${it.id}`);
         }
       }
-      const respThread = (resp as unknown as { readonly thread?: Record<string, unknown> }).thread;
       let nextTurn = mergeHistoryItemsWithLive(prevTurn, turn, elevatedItems.size > 0 ? elevatedItems : undefined, {
         threadViewKind:
           (typeof currentSlice?.thread?.viewKind === "string" ? currentSlice.thread.viewKind : null) ??
@@ -2400,13 +2401,23 @@ class ConversationControllerRuntime {
       }
       const maxWindowTurnSeq = computeMaxWindowTurnSeq(mergedWithPlanAndItems);
       const authoritativeTurnIds = !hasNewerLiveClaudeOrder && Array.isArray(respOrder) ? new Set(respOrder) : null;
+      const serverThreadStatus = normalizeThreadStatusType(
+        (respThread?.status ?? currentSlice?.status ?? null) as Parameters<typeof normalizeThreadStatusType>[0],
+      );
+      const serverSettledIdle =
+        Boolean(serverThreadStatus) &&
+        !["active", "inProgress", "running"].includes(serverThreadStatus) &&
+        !(typeof respThread?.passiveActiveTurnId === "string" && respThread.passiveActiveTurnId) &&
+        !(typeof currentSlice?.thread?.passiveActiveTurnId === "string" && currentSlice.thread.passiveActiveTurnId);
       for (let idx = 0; idx < baseExistingTurns.length; idx += 1) {
         const liveTurn = baseExistingTurns[idx]!;
         if (!liveTurn?.id || serverTurnIds.has(liveTurn.id)) continue;
         if (isVirtualSentTurn(liveTurn) || isTurnEvictedByEdit(threadId, liveTurn)) continue;
         const touchedAfterStart = afterStartProbe.isTurnTouchedAfter(liveTurn.id);
         const touchedSinceDetached = sinceDetachedProbe?.isTurnTouchedAfter(liveTurn.id) ?? false;
-        const isActiveTurn = liveTurn.status === "inProgress";
+        // 阶段 0.6-7（AGY P11）：服务端已明确收敛为空闲终态且历史页已返回轮次时，未在本次读取期间被新事件触达的陈旧孤儿 inProgress 轮次不得重新追回，
+        // 防止拆轮更换轮次 ID 后残留未结束轮次复活停止按钮。
+        const isActiveTurn = liveTurn.status === "inProgress" && !(serverSettledIdle && mergedWithPlanAndItems.length > 0 && !touchedAfterStart);
         const eligible =
           (isActiveTurn || touchedAfterStart || (reconcileBaseline.wasDetached && touchedSinceDetached)) &&
           canIncludeUnpersistedTailTurn({
@@ -2690,9 +2701,7 @@ class ConversationControllerRuntime {
     }
   }
 
-  private syncSidebarExternalWriter(threadId: string, externalWriter: boolean): void {
-    // 按 6072e9be6 恢复（LP-0233）：旧位置 assets/harness/features/sidebar/list-state.js（applySidebarThreadOwnership）
-    // 仅在详情明确返回 boolean（true 确认占用 / false 确认释放）时同步侧栏全部重复行，null 未知绝不覆盖。
+  private patchSidebarItems(mapper: (item: SidebarThreadSummary) => SidebarThreadSummary): void {
     const sidebar = this.deps.sessionStore.getState().sidebar;
     if (!sidebar) return;
     let changed = false;
@@ -2700,9 +2709,10 @@ class ConversationControllerRuntime {
       if (!Array.isArray(list)) return list;
       let dirty = false;
       const next = list.map(item => {
-        if (item?.id !== threadId || item.externalWriter === externalWriter) return item;
+        const updated = mapper(item);
+        if (updated === item) return item;
         dirty = true;
-        return { ...item, externalWriter };
+        return updated;
       });
       if (dirty) changed = true;
       return dirty ? next : list;
@@ -2715,6 +2725,15 @@ class ConversationControllerRuntime {
     if (changed) {
       this.deps.sessionStore.getState().syncFromCoreState({ sidebar: { ...sidebar, threads, pinned, projects } satisfies SidebarState });
     }
+  }
+
+  private syncSidebarExternalWriter(threadId: string, externalWriter: boolean): void {
+    // 按 6072e9be6 恢复（LP-0233）：旧位置 assets/harness/features/sidebar/list-state.js（applySidebarThreadOwnership）
+    // 仅在详情明确返回 boolean（true 确认占用 / false 确认释放）时同步侧栏全部重复行，null 未知绝不覆盖。
+    this.patchSidebarItems(item => {
+      if (item?.id !== threadId || item.externalWriter === externalWriter) return item;
+      return { ...item, externalWriter };
+    });
   }
 
   private applyThreadMetadata(
@@ -2982,9 +3001,30 @@ class ConversationControllerRuntime {
       (typeof errRecord?.conversationId === "string" && errRecord.conversationId) ||
       "";
     if (!evtThreadId || evtThreadId !== threadId) return null;
-    if (this.deps.liveStore.getState().byThreadId[threadId]?.windowMode === "detached") return null;
-    if (typeof document !== "undefined" && document.hidden === true) return null;
+    const isDetachedOrHidden =
+      this.deps.liveStore.getState().byThreadId[threadId]?.windowMode === "detached" || (typeof document !== "undefined" && document.hidden === true);
+    if (isDetachedOrHidden) {
+      if (event.method === "remote/deltaGapResync") {
+        // R6：上翻历史或切到后台时先挂起缺口补读标记，切回最新尾部或前台后自动补齐，避免丢字停滞。
+        this.pendingDeltaGapResyncThreads.add(threadId);
+      }
+      return null;
+    }
 
+    if (event.method === "remote/deltaGapResync") {
+      this.pendingDeltaGapResyncThreads.delete(threadId);
+      // T16 / R6：增量 textOffset 与当前已展示长度出现缺口时，立即补读一次完整历史；失败则保留挂起标记供后续重试。
+      return this.reloadThread(threadId).catch(() => {
+        this.pendingDeltaGapResyncThreads.add(threadId);
+        return null;
+      });
+    }
+    if (this.pendingDeltaGapResyncThreads.delete(threadId)) {
+      return this.reloadThread(threadId).catch(() => {
+        this.pendingDeltaGapResyncThreads.add(threadId);
+        return null;
+      });
+    }
     if (event.method === "turn/completed") {
       return this.reloadThread(threadId, { skipInitialHistoryIfFresh: true });
     }
@@ -3030,8 +3070,19 @@ class ConversationControllerRuntime {
     }
     const sliceAtEntry = this.deps.liveStore.getState().byThreadId[threadId];
     const fetchHistory = opts.skipHistory !== true && sliceAtEntry?.windowMode !== "detached";
+    const hadPendingDeltaGapResync = fetchHistory && this.pendingDeltaGapResyncThreads.delete(threadId);
+    const entryRealTurns = sliceAtEntry ? sliceAtEntry.turns.filter(t => !isVirtualSentTurn(t)) : [];
+    const entryLatestTurnId = entryRealTurns.at(-1)?.id ?? null;
+    // 阶段 0.6-7（P11）：若本地存在非末轮的未结束轮次，不能走 skipInitialHistoryIfFresh 跳过历史补拉，必须同步全部未结束轮次状态。
+    const hasNonLatestUnfinishedTurn = entryRealTurns.some(
+      t => t.id !== entryLatestTurnId && ["active", "inProgress", "running"].includes(normalizeThreadStatusType(t.status)),
+    );
     const useLiveFreshSkip =
-      opts.skipInitialHistoryIfFresh === true && fetchHistory && Boolean(sliceAtEntry && sliceAtEntry.turns.length > 0 && sliceAtEntry.syncState === "live");
+      opts.skipInitialHistoryIfFresh === true &&
+      fetchHistory &&
+      !hadPendingDeltaGapResync &&
+      !hasNonLatestUnfinishedTurn &&
+      Boolean(sliceAtEntry && sliceAtEntry.turns.length > 0 && sliceAtEntry.syncState === "live");
     if (opts.recoveryCurrent && this.activeReads.has("thread")) return { ok: false, stale: true };
     const bindingEpochAtStart = this.paneIdentity.bindingEpoch;
     return this.withExclusiveRead("thread", threadId, opts.signal, async ({ signal, isStale }) => {

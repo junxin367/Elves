@@ -16,6 +16,7 @@ import { resetMessageEditProtocolState } from "../protocol/messages/message-edit
 import { receiptById, removeReceipt } from "../protocol/conversation/receipt-registry";
 import { session as protocolSession, setSession as setProtocolSession } from "../protocol/core/state";
 import {
+  clearReturnedSentMessageDisplays,
   confirmSendDisplay,
   queuedMessageConfirmedItem,
   sentMessageDisplays,
@@ -240,12 +241,11 @@ export interface ConfirmedMessageRecord {
   readonly content?: readonly unknown[];
   readonly item?: ThreadTurnItem;
   readonly confirmationOrder?: number;
-  readonly previousTurnId?: string | null;
-  readonly nextTurnId?: string | null;
-  readonly nextItemId?: string | null;
-  readonly turnIndex?: number;
-  readonly itemIndex?: number;
+  readonly sentAtMs?: number;
+  readonly pendingSteering?: boolean;
   readonly nativeMatched?: boolean;
+  readonly nativeTurnTerminal?: boolean;
+  readonly nativeTurnSeq?: number | null;
   readonly settled?: boolean;
 }
 
@@ -432,6 +432,13 @@ export interface ReceiptStoreState {
   readonly recordConfirmedMessage: (ownerKey: ReceiptOwnerKey, record: ConfirmedMessageRecord, authEpoch?: number) => boolean;
   /** 把队列快照中已受理的消息登记进已确认展示池；已登记且有内容的不重复提交，返回是否新增或补齐 */
   readonly recordAcceptedQueueMessages: (ownerKey: ReceiptOwnerKey, threadId: string, messages: readonly ThreadQueueMessage[], authEpoch?: number) => boolean;
+  /** 后端核实未生效引导退回排队区（标 paused，或轮次结束后退回队列等待自动发出）时，清除该条已退回的待生效正文占位，返回被清理的稳定身份列表。 */
+  readonly clearReturnedPendingSteerings: (
+    ownerKey: ReceiptOwnerKey,
+    threadId: string,
+    messages: readonly ThreadQueueMessage[],
+    opts?: { readonly includePlainQueued?: boolean },
+  ) => readonly string[];
   readonly removeConfirmedMessages: (ownerKey: ReceiptOwnerKey, ids: ReadonlyArray<string>) => number;
   readonly removeConfirmedMessagesForBranch: (
     ownerKey: ReceiptOwnerKey,
@@ -850,15 +857,36 @@ function collectConfirmedRecordIdentities(record: ConfirmedMessageRecord): strin
 }
 
 /**
+ * 判定队列消息是否属于“暂停/退回排队区或待核对”态（非 accepted 且显式 paused、manualPaused、带 pausedReason 或 outcome-unknown/awaitingReceipt）。
+ * 退回排队区的消息严禁在排队区被隐藏，同时用于触发清除未生效的 pendingSteering 正文占位。
+ */
+export function isReturnedPausedQueueMessage(message: ThreadQueueMessage | null | undefined): boolean {
+  if (!message || typeof message !== "object") return false;
+  if (message.remoteDeliveryState === "accepted") return false;
+  const rec = message as Record<string, unknown>;
+  const pausedReason = typeof rec.pausedReason === "string" ? rec.pausedReason.trim() : "";
+  const submission = rec.submission && typeof rec.submission === "object" ? (rec.submission as Record<string, unknown>) : null;
+  const isOutcomeUnknown = rec.remoteDeliveryState === "outcome-unknown" || submission?.status === "outcome-unknown" || rec.awaitingReceipt === true;
+  return rec.paused === true || rec.manualPaused === true || pausedReason.length > 0 || isOutcomeUnknown;
+}
+
+/**
  * 用户要求（2026-12-23）：Claude 引导取得受理证据（accepted）后立即从排队区移除并由正文展示，不等 CLI 真正读到。
- * 只按会话与稳定身份匹配，不比较文字；没有可展示内容的记录不算，避免排队区和正文两边都看不到。
+ * 阶段 0.6-4（P12）：同时覆盖 AGY/Codex 引导推送或回执先于队列变更到达的窗口，使排队行消失与正文出现在同一次状态更新内完成：
+ * - 压缩项、已暂停退回项及 outcome-unknown 待核对项绝不隐藏；
+ * - 其余排队项只要按稳定身份在当前会话已确认展示池中命中且有可展示内容，即在同一次状态更新中隐藏。
  */
 export function isQueueMessageInTranscript(
   records: readonly ConfirmedMessageRecord[] | null | undefined,
   threadId: string | null | undefined,
   message: ThreadQueueMessage,
 ): boolean {
-  if (!message || message.remoteDeliveryState !== "accepted" || !records?.length) return false;
+  if (!message || !records?.length) return false;
+  const rec = message as Record<string, unknown>;
+  if (rec.action === "compact") return false;
+  if (isReturnedPausedQueueMessage(message)) return false;
+  const submission = rec.submission && typeof rec.submission === "object" ? (rec.submission as Record<string, unknown>) : null;
+  if (submission?.status === "outcome-unknown" || rec.awaitingReceipt === true) return false;
   const identities: readonly string[] = sentMessageIdentities(message);
   if (identities.length === 0) return false;
   return records.some(
@@ -957,10 +985,20 @@ export function reconcileConfirmedMessages(
     const scope = privateInputScope(protocolSession);
     for (let idx = 0; idx < eligibleConfirmed.length; idx += 1) {
       const record = eligibleConfirmed[idx]!;
+      const itemSentAtMs = (record.item as { readonly sentAtMs?: unknown } | undefined)?.sentAtMs;
+      const recordSentAtMs =
+        typeof record.sentAtMs === "number" && Number.isFinite(record.sentAtMs) && record.sentAtMs > 0
+          ? record.sentAtMs
+          : typeof itemSentAtMs === "number" && Number.isFinite(itemSentAtMs) && itemSentAtMs > 0
+            ? itemSentAtMs
+            : undefined;
+      const recordPendingSteering = record.pendingSteering === true || record.item?.pendingSteering === true;
       const payload = {
         threadId: targetThreadId,
         clientUserMessageId: record.clientMessageId,
         prompt: typeof record.text === "string" ? record.text : "",
+        ...(recordSentAtMs !== undefined ? { sentAtMs: recordSentAtMs } : {}),
+        ...(recordPendingSteering ? { pendingSteering: true } : {}),
       };
       confirmSendDisplay(payload, {
         ok: true,
@@ -968,6 +1006,8 @@ export function reconcileConfirmedMessages(
         threadId: targetThreadId,
         turnId: record.turnId ?? null,
         messageId: record.messageId ?? record.nativeId ?? null,
+        ...(recordSentAtMs !== undefined ? { sentAtMs: recordSentAtMs } : {}),
+        ...(recordPendingSteering ? { pendingSteering: true } : {}),
       });
       const displayKey = JSON.stringify([targetThreadId, record.clientMessageId]);
       const entry = sentMessageDisplays.get(displayKey);
@@ -976,12 +1016,9 @@ export function reconcileConfirmedMessages(
       entry.confirmationOrder = typeof record.confirmationOrder === "number" ? record.confirmationOrder : idx + 1;
       if (record.turnId !== undefined) entry.turnId = record.turnId;
       if (record.messageId || record.nativeId) entry.messageId = record.messageId ?? record.nativeId;
-      if (record.previousTurnId !== undefined) entry.previousTurnId = record.previousTurnId;
-      if (record.nextTurnId !== undefined) entry.nextTurnId = record.nextTurnId;
-      if (record.nextItemId !== undefined) entry.nextItemId = record.nextItemId;
-      if (typeof record.turnIndex === "number" && record.turnIndex >= 0) entry.index = record.turnIndex;
-      if (typeof record.itemIndex === "number" && record.itemIndex >= 0) entry.itemIndex = record.itemIndex;
       if (record.settled === true) entry.settled = true;
+      if (record.nativeTurnTerminal === true) entry.nativeTurnTerminal = true;
+      if (typeof record.nativeTurnSeq === "number") entry.nativeTurnSeq = record.nativeTurnSeq;
       const initialNativeMarker = record.nativeMatched === true ? { id: record.nativeId || record.clientMessageId } : null;
       if (initialNativeMarker) entry.nativeItem = initialNativeMarker;
       if (record.item) {
@@ -993,6 +1030,10 @@ export function reconcileConfirmedMessages(
           clientMessageId: record.clientMessageId,
           remotePendingInput: record.item.remotePendingInput ?? true,
           remoteConfirmedInput: true,
+          ...(recordPendingSteering ? { pendingSteering: true } : {}),
+          ...(recordSentAtMs !== undefined && typeof (record.item as { readonly sentAtMs?: unknown }).sentAtMs !== "number"
+            ? { sentAtMs: recordSentAtMs }
+            : {}),
         };
       } else if (Array.isArray(record.content) && record.content.length > 0 && entry.item) {
         entry.item = { ...entry.item, content: record.content };
@@ -1015,8 +1056,9 @@ export function reconcileConfirmedMessages(
     }
 
     for (const { record, entry, initialNativeMarker } of trackedEntries) {
-      const matchedByProtocol =
-        (entry.nativeItem && entry.nativeItem !== initialNativeMarker) || Boolean(acceptedSendItem(displayedItems, record.clientMessageId));
+      const acceptedLiveItem = acceptedSendItem(displayedItems, record.clientMessageId) as ThreadTurnItem | null;
+      const matchedPendingOnly = Boolean(acceptedLiveItem && acceptedLiveItem.pendingSteering === true);
+      const matchedByProtocol = (entry.nativeItem && entry.nativeItem !== initialNativeMarker) || Boolean(acceptedLiveItem && !matchedPendingOnly);
       if (matchedByProtocol) {
         matchedClientMessageIds.push(record.clientMessageId);
         const nextTurnId =
@@ -1024,31 +1066,25 @@ export function reconcileConfirmedMessages(
         const rawNativeId =
           typeof (entry.nativeItem as { readonly id?: unknown } | null)?.id === "string" ? (entry.nativeItem as { readonly id: string }).id : null;
         const nextNativeId = rawNativeId && !rawNativeId.startsWith("remote-confirmed-input:") ? rawNativeId : (record.nativeId ?? null);
-        const nextPrevTurnId = entry.previousTurnId !== undefined ? entry.previousTurnId : record.previousTurnId;
-        const nextNextTurnId = entry.nextTurnId !== undefined ? entry.nextTurnId : record.nextTurnId;
-        const nextNextItemId = entry.nextItemId !== undefined ? entry.nextItemId : record.nextItemId;
-        const nextTurnIndex = typeof entry.index === "number" && entry.index >= 0 ? entry.index : record.turnIndex;
-        const nextItemIndex = typeof entry.itemIndex === "number" && entry.itemIndex >= 0 ? entry.itemIndex : record.itemIndex;
+        const nextTurnTerminal = entry.nativeTurnTerminal === true ? true : record.nativeTurnTerminal;
+        const nextTurnSeq = typeof entry.nativeTurnSeq === "number" ? entry.nativeTurnSeq : record.nativeTurnSeq;
+        const nextPendingSteering = entry.item?.pendingSteering === true ? true : undefined;
         if (
           record.nativeMatched !== true ||
           nextTurnId !== (record.turnId ?? null) ||
           nextNativeId !== (record.nativeId ?? null) ||
-          nextPrevTurnId !== record.previousTurnId ||
-          nextNextTurnId !== record.nextTurnId ||
-          nextNextItemId !== record.nextItemId ||
-          nextTurnIndex !== record.turnIndex ||
-          nextItemIndex !== record.itemIndex
+          nextTurnTerminal !== record.nativeTurnTerminal ||
+          nextTurnSeq !== record.nativeTurnSeq ||
+          nextPendingSteering !== record.pendingSteering
         ) {
           matchedUpdatesByClientId.set(record.clientMessageId, {
             ...record,
             nativeMatched: true,
             turnId: nextTurnId,
             nativeId: nextNativeId,
-            previousTurnId: nextPrevTurnId,
-            nextTurnId: nextNextTurnId,
-            nextItemId: nextNextItemId,
-            turnIndex: nextTurnIndex,
-            itemIndex: nextItemIndex,
+            pendingSteering: nextPendingSteering,
+            nativeTurnTerminal: nextTurnTerminal,
+            nativeTurnSeq: nextTurnSeq,
           });
         }
       } else if (entry.item && displayedItemSet.has(entry.item)) {
@@ -2745,17 +2781,55 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           if (isQueueMessageInTranscript(get().owners[ownerKey]?.confirmedMessages, threadId, message)) continue;
           const item = queuedMessageConfirmedItem(message, threadId) as ThreadTurnItem | null;
           if (!item?.clientId) continue;
+          const msgRec = message as Record<string, unknown>;
+          const sentAtMs = typeof msgRec.sentAtMs === "number" && Number.isFinite(msgRec.sentAtMs) && msgRec.sentAtMs > 0 ? msgRec.sentAtMs : undefined;
+          const turnId = typeof msgRec.turnId === "string" && msgRec.turnId.trim() ? msgRec.turnId.trim() : null;
+          const pendingSteering = msgRec.pendingSteering === true;
           const record: ConfirmedMessageRecord = {
             clientMessageId: item.clientId,
             threadId,
+            turnId,
             messageId: message.id ?? null,
             status: "confirmed",
             text: queueMessageDisplayPrompt(message),
+            ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+            ...(pendingSteering ? { pendingSteering: true } : {}),
             item,
           };
           recorded = get().recordConfirmedMessage(ownerKey, record, authEpoch) || recorded;
         }
         return recorded;
+      },
+
+      clearReturnedPendingSteerings: (rawOwnerKey, threadId, messages, opts = {}) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey || !threadId || !Array.isArray(messages) || messages.length === 0) return [];
+        const returnedIdSet = new Set<string>();
+        for (const message of messages) {
+          if (!message || message.remoteDeliveryState === "accepted" || message.action === "compact") continue;
+          if (!isReturnedPausedQueueMessage(message) && opts.includePlainQueued !== true) continue;
+          for (const id of sentMessageIdentities(message) as string[]) {
+            if (typeof id === "string" && id.trim()) returnedIdSet.add(id.trim());
+          }
+        }
+        if (returnedIdSet.size === 0) return [];
+        const returnedIds = [...returnedIdSet];
+        clearReturnedSentMessageDisplays(threadId, returnedIds);
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.confirmedMessages.length === 0) return returnedIds;
+        const remaining = existing.confirmedMessages.filter(record => {
+          if (record.threadId && record.threadId !== threadId) return true;
+          const isUnpromoted = record.pendingSteering === true || record.item?.pendingSteering === true || record.nativeMatched !== true;
+          if (!isUnpromoted) return true;
+          return !collectConfirmedRecordIdentities(record).some(id => returnedIdSet.has(id));
+        });
+        if (remaining.length !== existing.confirmedMessages.length) {
+          commitOwner(ownerKey, {
+            ...existing,
+            confirmedMessages: remaining.length > 0 ? remaining : EMPTY_CONFIRMED_MESSAGES,
+          });
+        }
+        return returnedIds;
       },
 
       removeConfirmedMessages: (rawOwnerKey, ids) => {
@@ -2789,7 +2863,6 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           if (!sameThread) return true;
           if (clearAll && record.threadId === targetThreadId) return false;
           if (record.turnId && evictedTurnSet.has(record.turnId)) return false;
-          if (record.previousTurnId && evictedTurnSet.has(record.previousTurnId)) return false;
           if (msgIdSet.size > 0 && collectConfirmedRecordIdentities(record).some(id => msgIdSet.has(id))) return false;
           return true;
         });

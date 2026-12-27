@@ -1,8 +1,15 @@
 //! 在官方 CLI 的本地会话转录中核对刚投递的用户输入。不把文件变大或管道写入当成送达。
+//!
+//! 阶段 0.6-1 统一查找规则（单一查找函数，直接发送、自动发出、运行中引导、结束/停止/重启核对全部共用）：
+//! - 发出前基线读取预算放宽到 1 秒（时限只决定点击等待，超时或读失败后后台自动回扫补建起点）；
+//! - 取消 15 秒等待上限，连续读取失败按 350ms 逐步退避到 5s，直到确认结局或会话运行时退出；
+//! - 按消息本身匹配，跳过已归属的 `step_index`、非本条用户输入、压缩摘要与系统消息；
+//! - 包含前 20 字但全文不同时标为“疑似是它”（认不出），交调用方留在排队区原位标“待核对”，绝不自动重发；
+//! - 单行超过 4 MiB 的非 `USER_INPUT` 记录通过流式跳过继续扫描，绝不中途放弃。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,22 +57,32 @@ pub(super) struct Source {
 
 // 只读末尾的一条旧记录和本次增量；巨大的工具结果或图片不应让一次发送扫描全部会话。
 const READ_LIMIT: usize = 256 * 1024;
-// 用户要求优化 Antigravity 发送确认耗时（2026-12-08）：
-// 基线仅需定位最后一条完整 JSONL 记录与 256 字节尾锚点，优先读取末尾 8 KiB 降低 WSL 9P 单次 I/O，
-// 仅当末条记录本身超过 8 KiB 时才回退读满 READ_LIMIT（256 KiB）；
-// 同时将基线预算从 100 ms 放宽至 350 ms，吸收 WSL 9P 105–150 ms 正常抖动，避免因差几十毫秒退回 8–18 秒首包等待。
+// 用户要求优化 Antigravity 发送确认耗时（2026-12-08）及阶段 0.6-1（2026-12-26）：
+// 基线优先读取末尾 8 KiB 降低 WSL 9P 单次 I/O，末条记录超长时回退 READ_LIMIT（256 KiB）；
+// 发出前读取基线超时上限从 350 ms 放宽至 1 秒（99% 在 113 ms 以内，覆盖慢盘抖动），
+// 且超时仅决定点击前同步等待时长，超时后后台仍会按消息内容自动回扫确认到底，绝不放弃。
 const BASELINE_FAST_TAIL_BYTES: usize = 8 * 1024;
-const BASELINE_TIMEOUT: Duration = Duration::from_millis(350);
-// 后台引导晋升扫描支持长慢步骤产出的大块增量，每次滚动推进游标，单次读取上限 4 MiB 防内存膨胀。
+pub(super) const BASELINE_TIMEOUT: Duration = Duration::from_secs(1);
+// 单行扫描常规缓冲上限 4 MiB；超过 4 MiB 的非 USER_INPUT 行流式丢弃至换行并继续扫描，不 OOM 也不放弃。
 const PROMOTION_SCAN_LIMIT: usize = 4 * 1024 * 1024;
+// 极端超长 USER_INPUT 行的解析上限（16 MiB）。
+const MAX_USER_INPUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const ANCHOR_BYTES: usize = 256;
+// 阶段 0.6-1：连续读取失败时轮询退避起点 350ms、上限 5s。
+pub(super) const LOOKUP_BACKOFF_INITIAL: Duration = Duration::from_millis(350);
+pub(super) const LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(5);
+// 直接发送常规可达文件轮询间隔（200ms），可读无新行时不触发退避。
+const DIRECT_OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+// 阶段 0.6-1：WSL 与 Windows 宿主机时钟可能相差数秒，回扫起点与时间窗前推 60 秒（时间只用于缩小范围，归属靠内容与 step_index）。
+const CLOCK_SKEW_TOLERANCE_SECS: u64 = 60;
+// 阶段 0.6 第 2.1 节：包含目标前 20 个字但全文不同视为“疑似是它”（认不出），绝不自动重发。
+const SUSPECTED_PREFIX_CHARS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PromotionMatcher {
-    /// 常规单段文字（可带图片/音频/视频/PDF 媒体）：复用与直认相同的严格全文 + 媒体 + 时间窗核对。
+pub(super) enum InputMatcher {
+    /// 常规单段文字（可带图片/音频/视频/PDF 媒体）：全文与媒体数量及归属严格核对。
     Exact(ExpectedInput),
-    /// 已通过 `prompt_superseded` 确认接单但无法走严格正文直认的引导（如纯媒体、斜杠命令、同文重复、长文本）：
-    /// 仅用于本轮已知待生效引导的落盘原地晋升定位，绝不用于提前确认接单。
+    /// 斜杠命令、纯媒体、多段正文或无法走严格正文直认的输入：按交付次序认领合规 `USER_INPUT`。
     Fallback {
         expected_text: Option<String>,
         media_count: usize,
@@ -73,17 +90,91 @@ pub(super) enum PromotionMatcher {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct PendingSteeringTarget {
+pub(super) struct InputLookupTarget {
     pub item_id: String,
-    pub matcher: PromotionMatcher,
+    pub matcher: InputMatcher,
     pub dispatched_at: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum PromotionScan {
-    Pending,
-    Matched(Vec<String>),
-    Stop,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MatchedInput {
+    pub item_id: String,
+    pub step_index: u64,
+    pub created_at_ms: Option<u64>,
+}
+
+/// 阶段 0.6-1 / 返工 T4 / T14：统一查找参数结构体，替代多参数传递。
+pub(super) struct LookupOptions<'a> {
+    pub claimed_steps: &'a HashSet<u64>,
+    pub origin: TranscriptOrigin,
+    pub initial_skip: Option<&'a InitialTurnInput>,
+    pub full_rescan_from_since: bool,
+    /// 阶段 0.6 返工 T4：为 `true` 时表示该会话已确认过输入或本轮已有非 `userMessage` 输出，
+    /// 原生转录文件找不到（NotFound）必须按读失败重试，不能判为“完整读完且无此条”。
+    pub expect_existing_transcript: bool,
+    pub timing: Option<&'a Collector>,
+}
+
+struct RowScanState<'a> {
+    cur: &'a mut Cursor,
+    targets: &'a [InputLookupTarget],
+    local_claimed: &'a mut HashSet<u64>,
+    matched_ids: &'a mut HashSet<String>,
+    matched_out: &'a mut Vec<MatchedInput>,
+    suspected_map: &'a mut HashMap<String, u64>,
+    full_rescan_from_since: bool,
+    timing: Option<&'a Collector>,
+}
+
+/// 阶段 0.6-1 异步观察请求结构体（直接发送与运行中引导早期直认共用，消除多参传递）。
+pub(super) struct ObserveInputRequest {
+    pub source: Option<Source>,
+    pub cursor: Option<Cursor>,
+    pub target: Option<InputLookupTarget>,
+    pub claimed_steps: HashSet<u64>,
+    pub origin: TranscriptOrigin,
+    pub initial_skip: Option<InitialTurnInput>,
+    pub written: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// 阶段 0.6-1 统一查找单次扫盘结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TranscriptLookupOutcome {
+    /// 按原生记录出现次序匹配到的目标（含原生 `step_index`）。
+    pub matched: Vec<MatchedInput>,
+    /// 未精确匹配但发现“包含前 20 字且全文不同”的疑似目标 `(item_id, step_index)`。
+    pub suspected: Vec<(String, u64)>,
+    /// 本次读取是否遇到可重试 I/O 或文件暂不可用（触发 350ms -> 5s 退避，绝不放弃确认）。
+    pub io_error: bool,
+    /// 本次是否完整读取至文件末尾且未遇到截断/损坏半行（供 2.1 两次完整复核判定“没生效”使用）。
+    pub read_complete: bool,
+}
+
+/// 原生转录步骤摘要（供 0.6-1 待生效引导归位对齐参照，复用 `turn_sync` 的按文本顺序对齐思路）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NativeAlignmentRow {
+    pub step_index: u64,
+    pub kind: NativeAlignmentKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NativeAlignmentKind {
+    UserInput { text: String },
+    AgentMessage { text: String },
+    Reasoning { text: String },
+    ToolCall { name: String },
+}
+
+/// 阶段 0.6-1：连续读取失败时的指数退避计算（350ms -> 700ms -> 1400ms -> 2800ms -> 5000ms）。
+pub(super) fn next_lookup_backoff_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return LOOKUP_BACKOFF_INITIAL;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let factor = 1u32 << shift;
+    LOOKUP_BACKOFF_INITIAL
+        .saturating_mul(factor)
+        .min(LOOKUP_BACKOFF_MAX)
 }
 
 /// 校验单个 ACP `ContentBlock` 是否属于可落盘至 `USER_INPUT.media` 的合法内联多模态块（图片 / 音频 / 视频 / PDF）。
@@ -112,40 +203,23 @@ fn is_valid_acp_media_block(block: &Value) -> bool {
     }
 }
 
-/// 为已由 `prompt_superseded` 确认接单的引导构造后台晋升匹配器：
-/// 有严格匹配凭据时沿用 `Exact`，否则按块提取可选原文与媒体数构造 `Fallback`，
-/// 防止前序纯媒体/斜杠命令/同文重复引导落盘时卡死同轮后续引导的晋升。
-pub(super) fn promotion_matcher_for_blocks(
+/// 构造统一查找匹配器：有严格匹配凭据时沿用 `Exact`，否则按块提取可选原文与媒体数构造 `Fallback`。
+pub(super) fn input_matcher_for_blocks(
     blocks: &[Value],
     exact: Option<&ExpectedInput>,
-) -> PromotionMatcher {
+) -> InputMatcher {
     if let Some(expected) = exact {
-        return PromotionMatcher::Exact(expected.clone());
+        return InputMatcher::Exact(expected.clone());
     }
-    let mut texts = Vec::new();
-    let mut media_count = 0usize;
-    for block in blocks {
-        if block["type"] == "text" {
-            if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
-                texts.push(text);
-            }
-        } else if is_valid_acp_media_block(block) {
-            media_count += 1;
-        }
-    }
-    let expected_text = if texts.len() == 1 {
-        Some(texts[0].to_owned())
-    } else {
-        None
-    };
-    PromotionMatcher::Fallback {
+    let (expected_text, media_count) = extract_blocks_text_and_media(blocks);
+    InputMatcher::Fallback {
         expected_text,
         media_count,
     }
 }
 
-/// 从已写入 `turn["items"]` 的待生效引导条目恢复兜底晋升匹配器（用于前序引导基线超时后由后续引导补全扫描目标）。
-pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatcher {
+/// 从已写入 `turn["items"]` 的用户消息条目恢复匹配器（用于前序待生效引导、重启恢复或后台补记 `step_index`）。
+pub(super) fn fallback_matcher_for_item(item: &Value) -> InputMatcher {
     let mut texts = Vec::new();
     let mut media_count = 0usize;
     if let Some(parts) = item["content"].as_array() {
@@ -171,10 +245,66 @@ pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatc
     } else {
         None
     };
-    PromotionMatcher::Fallback {
+    InputMatcher::Fallback {
         expected_text,
         media_count,
     }
+}
+
+/// 从持久化的 `PendingSteeringRecord` 构造精确/回退匹配器（供轮次结束/停止/重启按 2.1 核对使用）。
+pub(super) fn matcher_for_pending_record(
+    record: &super::PendingSteeringRecord,
+    fallback_item: Option<&Value>,
+) -> InputMatcher {
+    if let Some(text) = record.expected_text.as_deref().filter(|s| !s.is_empty()) {
+        if text.trim_start().starts_with('/') {
+            InputMatcher::Fallback {
+                expected_text: Some(text.to_owned()),
+                media_count: record.media_count,
+            }
+        } else {
+            InputMatcher::Exact(ExpectedInput {
+                text: text.to_owned(),
+                media_count: record.media_count,
+            })
+        }
+    } else if record.media_count > 0 {
+        InputMatcher::Fallback {
+            expected_text: None,
+            media_count: record.media_count,
+        }
+    } else if let Some(item) = fallback_item {
+        fallback_matcher_for_item(item)
+    } else {
+        InputMatcher::Fallback {
+            expected_text: crate::queue_input::prompt(&record.payload)
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            media_count: record.media_count,
+        }
+    }
+}
+
+/// 从 ACP blocks 提取可持久化的单段正文与媒体数量（供 `PendingSteeringRecord` 存储）。
+pub(super) fn extract_blocks_text_and_media(blocks: &[Value]) -> (Option<String>, usize) {
+    let mut texts = Vec::new();
+    let mut media_count = 0usize;
+    for block in blocks {
+        if block["type"] == "text" {
+            if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
+                texts.push(text);
+            }
+        } else if is_valid_acp_media_block(block) {
+            media_count += 1;
+        }
+    }
+    let text = if texts.len() == 1 {
+        Some(texts[0].to_owned())
+    } else {
+        None
+    };
+    (text, media_count)
 }
 
 pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
@@ -187,7 +317,7 @@ pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
     };
     // 用户要求（2026-12-08 / 2026-12-09）：支持文本+图片/音频/视频/PDF 多模态及斜杠命令的本地转录快速送达核对；
     // 实测官方 `agy acp 1.5.27` 会将 `image`/`audio`/`resource(blob)` 一并落盘至 `USER_INPUT.media`，
-    // 纯媒体无正文、多段正文及含 `<USER_REQUEST>` 包装标记的输入仍交由 ACP 事件/终态确认。
+    // 纯媒体无正文、多段正文及含 `<USER_REQUEST>` 包装标记的输入仍交由 Fallback / ACP 终态确认。
     let mut text = None;
     let mut media_count = 0usize;
     for block in blocks {
@@ -226,7 +356,7 @@ pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
     let comparable_text =
         super::sides::strip_side_boundary_prefix(prompt_body).unwrap_or(prompt_body);
     // 已完成轮次的旧输入早于基线偏移与 step_index 落盘，可安全复用快速核对；
-    // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求确认，不按文字猜归属。
+    // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求或按序 Fallback 确认。
     let ambiguous = turns.iter().any(|turn_item| {
         let turn = turn_item.borrow();
         let tr = elves_protocol_types::TurnRef::new(turn);
@@ -260,6 +390,144 @@ pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
     })
 }
 
+/// 解析 `<USER_REQUEST>\n...\n</USER_REQUEST>` 包装正文并校验闭合标签外是否干净（不含额外伪造请求块）。
+fn extract_user_request_body(raw: &str) -> Option<(&str, bool)> {
+    let (body, rest) = raw
+        .strip_prefix("<USER_REQUEST>\n")
+        .and_then(|s| s.split_once("\n</USER_REQUEST>"))?;
+    let strict_wrapper_ok = if rest.is_empty() {
+        true
+    } else if let Some(after_open) = rest.strip_prefix("\n<ADDITIONAL_METADATA>") {
+        let tail = after_open
+            .rsplit_once("</ADDITIONAL_METADATA>")
+            .map_or(after_open, |(_, after_close)| after_close);
+        !tail.contains("</USER_REQUEST>") && !tail.contains("<USER_REQUEST>")
+    } else {
+        false
+    };
+    Some((body, strict_wrapper_ok))
+}
+
+/// 阶段 0.6 第 2.1 节“疑似是它”判定：包含目标正文的前 20 个字、但全文（或媒体归属）不同。
+fn is_suspected_text_match(expected: &str, actual: &str, media_matched: bool) -> bool {
+    let expected_cmp = super::sides::strip_side_boundary_prefix(expected).unwrap_or(expected);
+    let actual_cmp = super::sides::strip_side_boundary_prefix(actual).unwrap_or(actual);
+    if expected_cmp.is_empty() || expected_cmp.trim_start().starts_with('/') {
+        return false;
+    }
+    if actual_cmp == expected_cmp && media_matched {
+        return false;
+    }
+    let prefix: String = expected_cmp.chars().take(SUSPECTED_PREFIX_CHARS).collect();
+    !prefix.is_empty() && actual_cmp.contains(&prefix)
+}
+
+fn parse_row_created_secs(row: &Value) -> Option<u64> {
+    elves_core::rfc3339_field_ms(row, "created_at").map(|ms| ms / 1000)
+}
+
+fn within_dispatch_time_window(created_secs: u64, dispatched_at_ms: u64) -> bool {
+    let since_sec = dispatched_at_ms / 1000;
+    let now_sec = elves_core::now_ms() / 1000;
+    created_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) >= since_sec
+        && created_secs <= now_sec.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+}
+
+fn make_tail_anchor(bytes: &[u8]) -> Vec<u8> {
+    bytes[bytes.len().saturating_sub(ANCHOR_BYTES)..].to_vec()
+}
+
+fn read_anchor_at(file: &mut File, end_offset: u64) -> std::io::Result<Vec<u8>> {
+    let len = end_offset.min(ANCHOR_BYTES as u64) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(end_offset - len as u64))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+enum BoundedLineRead {
+    Eof,
+    PartialTail,
+    Line(Vec<u8>),
+    /// 超过 4 MiB 的非 `USER_INPUT` 大行：已流式跳过至 `\n`，携带跳过总字节数（含 `\n`）。
+    SkippedOversize {
+        skipped_bytes: u64,
+    },
+}
+
+/// 从 `BufReader` 按行读取完整记录（以 `\n` 结尾）：
+/// - 遇 EOF 半行返回 `PartialTail` 且不推进调用方游标；
+/// - 单行超过 4 MiB 时先探测行首是否为 `USER_INPUT`：非用户输入直接调用 `elves_core::drain_until_newline` 流式跳过，
+///   杜绝大工具输出导致 OOM 或中途放弃查找（R2）。
+fn read_next_bounded_line(reader: &mut BufReader<File>) -> std::io::Result<BoundedLineRead> {
+    let mut buf = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut limit = PROMOTION_SCAN_LIMIT;
+    let mut checked_user_input = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if total_bytes == 0 {
+                BoundedLineRead::Eof
+            } else {
+                BoundedLineRead::PartialTail
+            });
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let consume = nl_pos + 1;
+            buf.extend_from_slice(&available[..nl_pos]);
+            reader.consume(consume);
+            return Ok(BoundedLineRead::Line(buf));
+        }
+        let chunk_len = available.len();
+        if buf.len() + chunk_len <= limit {
+            buf.extend_from_slice(available);
+            reader.consume(chunk_len);
+            total_bytes += chunk_len as u64;
+            continue;
+        }
+        if !checked_user_input {
+            checked_user_input = true;
+            let probe_len = buf.len().min(4096);
+            let looks_like_user_input =
+                String::from_utf8_lossy(&buf[..probe_len]).contains("\"USER_INPUT\"");
+            if looks_like_user_input {
+                limit = MAX_USER_INPUT_LINE_BYTES;
+                if buf.len() + chunk_len <= limit {
+                    buf.extend_from_slice(available);
+                    reader.consume(chunk_len);
+                    total_bytes += chunk_len as u64;
+                    continue;
+                }
+            }
+        }
+        // 非 USER_INPUT 超长行（或超过 16 MiB 极端行）：流式丢弃至换行并继续扫后续记录。
+        let mut drained = total_bytes;
+        let saw_nl = drain_until_newline_counted(reader, &mut drained)?;
+        return Ok(if saw_nl {
+            BoundedLineRead::SkippedOversize {
+                skipped_bytes: drained,
+            }
+        } else {
+            BoundedLineRead::PartialTail
+        });
+    }
+}
+
+fn drain_until_newline_counted(
+    reader: &mut BufReader<File>,
+    counted: &mut u64,
+) -> std::io::Result<bool> {
+    let start_pos = reader.stream_position()?;
+    let saw_nl = elves_core::drain_until_newline(reader, None)?;
+    let end_pos = reader.stream_position()?;
+    *counted = counted.saturating_add(end_pos.saturating_sub(start_pos));
+    Ok(saw_nl)
+}
+
 impl Source {
     pub fn new(root: PathBuf, product: &str, native: &str, new_session: bool) -> Option<Self> {
         if !root.is_absolute()
@@ -279,6 +547,13 @@ impl Source {
         })
     }
 
+    /// 根据已知 `.gemini` 根目录和 `native_id` 解析当前会话对应的 `transcript_full.jsonl` 源（供停止/重启核对使用）。
+    pub(super) fn detect_from_root(root: PathBuf, native: &str, new_session: bool) -> Option<Self> {
+        let product = super::local_store::detect_session_app_data_dir(&root, native)
+            .unwrap_or("antigravity-cli");
+        Self::new(root, product, native, new_session)
+    }
+
     fn open(&self) -> std::io::Result<File> {
         // 固定运行时实际使用的产品目录及 native ID；不跨实例寻找同名文件，不跟随目录链接读取其他文件。
         let path = self.root.join(&self.relative);
@@ -294,6 +569,97 @@ impl Source {
         File::open(path)
     }
 
+    /// 阶段 0.6-1：从转录末尾往回读到早于 `since_ms - 60s` 的最后一条完整行，重建搜索起点；
+    /// 若整份文件都晚于该时刻（或新文件无早于该时刻的带时间戳行），回退到 `offset = 0` 全量扫描（靠 `claimed_steps` 跳过旧行）。
+    pub(super) fn cursor_before(
+        &self,
+        since_ms: u64,
+        origin: TranscriptOrigin,
+        expect_existing_transcript: bool,
+    ) -> Result<Cursor, std::io::ErrorKind> {
+        let allow_empty = !expect_existing_transcript
+            && matches!(
+                origin,
+                TranscriptOrigin::FreshNew | TranscriptOrigin::ForkedFromParent
+            );
+        let allow_rewind_step_reset = origin == TranscriptOrigin::RewoundInPlace;
+        let allow_nonzero_when_empty = origin != TranscriptOrigin::FreshNew;
+        let mut file = match self.open() {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && allow_empty && self.new_session =>
+            {
+                return Ok(Cursor {
+                    offset: 0,
+                    step: None,
+                    anchor: Vec::new(),
+                    allow_rewind_step_reset,
+                    allow_nonzero_first_step: allow_nonzero_when_empty,
+                    skip_initial_user_once: None,
+                });
+            }
+            Err(e) => return Err(e.kind()),
+        };
+        let end = file.metadata().map_err(|e| e.kind())?.len();
+        if end == 0 {
+            return Ok(Cursor {
+                offset: 0,
+                step: None,
+                anchor: Vec::new(),
+                allow_rewind_step_reset,
+                allow_nonzero_first_step: allow_nonzero_when_empty,
+                skip_initial_user_once: None,
+            });
+        }
+        let cutoff_sec = since_ms.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS * 1000) / 1000;
+        let mut window = READ_LIMIT as u64;
+        loop {
+            let start = end.saturating_sub(window);
+            file.seek(SeekFrom::Start(start)).map_err(|e| e.kind())?;
+            let mut bytes = vec![0u8; (end - start) as usize];
+            file.read_exact(&mut bytes).map_err(|e| e.kind())?;
+            if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+                let mut row_end = last_nl + 1;
+                while row_end > 0 {
+                    let row_start = bytes[..row_end - 1]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |i| i + 1);
+                    if row_start == 0 && start > 0 {
+                        break;
+                    }
+                    if let Ok(row) = serde_json::from_slice::<Value>(&bytes[row_start..row_end - 1])
+                        && let Some(created) = parse_row_created_secs(&row)
+                        && created < cutoff_sec
+                    {
+                        let anchor = make_tail_anchor(&bytes[..row_end]);
+                        return Ok(Cursor {
+                            offset: start + row_end as u64,
+                            step: row["step_index"].as_u64(),
+                            anchor,
+                            allow_rewind_step_reset,
+                            allow_nonzero_first_step: true,
+                            skip_initial_user_once: None,
+                        });
+                    }
+                    row_end = row_start;
+                }
+            }
+            if start == 0 {
+                // 非空既有文件回扫到开头时（例如测试或截断起点非 0 的文件），放行首行非零步号。
+                return Ok(Cursor {
+                    offset: 0,
+                    step: None,
+                    anchor: Vec::new(),
+                    allow_rewind_step_reset,
+                    allow_nonzero_first_step: true,
+                    skip_initial_user_once: None,
+                });
+            }
+            window = window.saturating_mul(4);
+        }
+    }
+
     pub async fn baseline(self, origin: TranscriptOrigin) -> Option<Cursor> {
         let allow_empty = matches!(
             origin,
@@ -301,7 +667,14 @@ impl Source {
         );
         let allow_rewind_step_reset = origin == TranscriptOrigin::RewoundInPlace;
         let allow_nonzero_first_step = origin == TranscriptOrigin::ForkedFromParent;
-        // WSL 路径不可用时及时降级，不能为了提速反而让普通派发等待慢磁盘。
+        // 阶段 0.6-1：超时上限 1 秒，超时或读取失败时返回 None，由调用方交后台统一查找自动补建起点。
+        if BASELINE_TIMEOUT.is_zero() {
+            send_timing::checkpoint(
+                "agy_receipt_baseline",
+                json!({"reason": "budget_exhausted", "durationMs": 0}),
+            );
+            return None;
+        }
         let started = Instant::now();
         let timing = send_timing::current();
         let result = tokio::time::timeout(
@@ -322,7 +695,6 @@ impl Source {
                         if end == 0 && allow_empty && self.new_session {
                             (0, None, vec![])
                         } else {
-                            // 先读末尾 8 KiB 满足绝大多数尾部记录，末条记录超长时再扩窗至 READ_LIMIT（256 KiB）。
                             let mut read_tail =
                                 |limit: usize| -> Result<(u64, Vec<u8>), &'static str> {
                                     let start = end.saturating_sub(limit as u64);
@@ -366,11 +738,10 @@ impl Source {
                             else {
                                 return unavailable("baseline_missing_step");
                             };
-                            let anchor = bytes[bytes.len().saturating_sub(ANCHOR_BYTES)..].to_vec();
+                            let anchor = make_tail_anchor(&bytes);
                             (end, Some(step), anchor)
                         }
                     }
-                    // 只有本运行时刚创建的空会话允许没有基线；恢复的旧会话缺历史时不能误认后来回放的记录。
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound
                             && allow_empty
@@ -381,7 +752,6 @@ impl Source {
                     Err(_) => return unavailable("baseline_open_failed"),
                 };
                 Some(Cursor {
-                    source: self,
                     offset,
                     step,
                     anchor,
@@ -406,22 +776,666 @@ impl Source {
         );
         result.ok()?.ok()?
     }
+
+    fn media_matches(&self, row: &Value, expected_media: usize) -> bool {
+        let media = match row.get("media") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(_) => return false,
+        };
+        if media.len() != expected_media {
+            return false;
+        }
+        if expected_media == 0 {
+            return true;
+        }
+        // 官方 agy CLI 保存大图或媒体时可能规范化格式，校验媒体总数、合法多模态 MIME 及 `.user_uploaded/` 归属。
+        let needle = format!("/brain/{}/.user_uploaded/", self.native);
+        media.iter().all(|entry| {
+            let mime_ok = entry["mime_type"]
+                .as_str()
+                .is_some_and(super::media::is_supported_acp_media_mime);
+            let uri_ok = entry["uri"].as_str().is_some_and(|uri| {
+                let normalized = uri.replace('\\', "/");
+                !normalized.contains("/../")
+                    && !normalized.ends_with("/..")
+                    && normalized.contains(&needle)
+                    && !normalized.ends_with(&needle)
+            });
+            mime_ok && uri_ok
+        })
+    }
+
+    fn matches_initial_turn_user_row(&self, row: &Value, initial: &InitialTurnInput) -> bool {
+        if row["type"] != "USER_INPUT"
+            || row["source"] != "USER_EXPLICIT"
+            || row["status"] != "DONE"
+            || !self.media_matches(row, initial.media_count)
+        {
+            return false;
+        }
+        let raw = row["content"].as_str().unwrap_or("");
+        let extracted = extract_user_request_body(raw).map(|(body, _)| {
+            if initial.strip_side_boundary {
+                super::sides::strip_side_boundary_prefix(body).unwrap_or(body)
+            } else {
+                body
+            }
+        });
+        match initial.text.as_deref() {
+            Some(text) if text.trim_start().starts_with('/') => {
+                extracted.is_some_and(|body| body == text || !body.trim().is_empty())
+                    || !raw.trim().is_empty()
+            }
+            Some(text) => extracted.is_some_and(|body| body == text),
+            None => initial.media_count > 0 && extracted.is_none_or(|body| body.trim().is_empty()),
+        }
+    }
+
+    fn matching_user_input_created_secs(
+        &self,
+        row: &Value,
+        media_count: usize,
+        since_ms: u64,
+    ) -> Option<u64> {
+        let created = parse_row_created_secs(row)?;
+        if row["type"] != "USER_INPUT"
+            || row["source"] != "USER_EXPLICIT"
+            || row["status"] != "DONE"
+            || !within_dispatch_time_window(created, since_ms)
+            || !self.media_matches(row, media_count)
+        {
+            return None;
+        }
+        Some(created)
+    }
+
+    fn matches_exact_row(
+        &self,
+        row: &Value,
+        expected: &ExpectedInput,
+        since_ms: u64,
+    ) -> Option<u64> {
+        let created = self.matching_user_input_created_secs(row, expected.media_count, since_ms)?;
+        let raw = row["content"].as_str()?;
+        let (body, strict_ok) = extract_user_request_body(raw)?;
+        if !strict_ok {
+            return None;
+        }
+        if body == expected.text
+            || super::sides::strip_side_boundary_prefix(body) == Some(expected.text.as_str())
+        {
+            Some(created)
+        } else {
+            None
+        }
+    }
+
+    fn matches_fallback_row(
+        &self,
+        row: &Value,
+        expected_text: Option<&str>,
+        media_count: usize,
+        since_ms: u64,
+    ) -> Option<u64> {
+        let created = self.matching_user_input_created_secs(row, media_count, since_ms)?;
+        let raw = row["content"].as_str().unwrap_or("");
+        // 阶段 0.6 返工 T15：包含 `<USER_REQUEST>` 包装但闭合标签之外出现伪造 `<USER_REQUEST>` 或非法尾随时直接拒绝，
+        // 防止斜杠命令落入 Fallback 层绕过包装完整性校验。
+        let extracted = match extract_user_request_body(raw) {
+            Some((_, false)) => return None,
+            Some((body, true)) => Some(body),
+            None => None,
+        };
+        let ok = match expected_text {
+            Some(text) if text.trim_start().starts_with('/') => {
+                extracted.is_some_and(|body| !body.trim().is_empty()) || !raw.trim().is_empty()
+            }
+            Some(text) => extracted.is_some_and(|body| {
+                body == text || super::sides::strip_side_boundary_prefix(body) == Some(text)
+            }),
+            None => media_count > 0 || !raw.trim().is_empty(),
+        };
+        ok.then_some(created)
+    }
+
+    /// 阶段 0.6-1 唯一查找函数（直接发送、自动发出、引导、后台晋升、结束/停止/CLI 退出/重启核对全部共用）。
+    ///
+    /// 演进说明：原“用户要求运行中引导收到即确认（只跳过 MODEL、遇到其他用户输入停止）”按阶段 0.6 第 2.1 节更新为：
+    /// 原任务追加的 MODEL 记录以及无关的其他用户输入、压缩摘要、系统消息均跳过并继续查找，仅在命中精确或疑似输入时收敛，
+    /// 避免 R2 中单次杂音输入导致引导永远停止确认。
+    ///
+    /// - `cursor`: 可选增量游标，用于跳过已扫前缀；为 `None` 或锚点失效时自动调用 `cursor_before` 重建起点；
+    /// - `targets`: 按交付次序排列的待核对目标；
+    /// - `opts`: 查找选项（含 `claimed_steps`、`origin`、`initial_skip`、`full_rescan_from_since`、`expect_existing_transcript`、`timing`）。
+    pub(super) fn lookup_inputs(
+        &self,
+        cursor: &mut Option<Cursor>,
+        targets: &[InputLookupTarget],
+        opts: LookupOptions<'_>,
+    ) -> TranscriptLookupOutcome {
+        if targets.is_empty() {
+            return TranscriptLookupOutcome {
+                read_complete: true,
+                ..TranscriptLookupOutcome::default()
+            };
+        }
+        let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+        let mut active_cursor = match self.resolve_lookup_cursor(cursor.as_ref(), min_since, &opts)
+        {
+            ResolveCursor::Ready(cur) => cur,
+            ResolveCursor::IoError => {
+                return TranscriptLookupOutcome {
+                    io_error: true,
+                    read_complete: false,
+                    ..TranscriptLookupOutcome::default()
+                };
+            }
+        };
+        let allow_missing = !opts.expect_existing_transcript
+            && matches!(
+                opts.origin,
+                TranscriptOrigin::FreshNew | TranscriptOrigin::ForkedFromParent
+            )
+            && self.new_session;
+        let mut file = match self.open() {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && allow_missing
+                    && (opts.full_rescan_from_since || active_cursor.offset == 0) =>
+            {
+                return TranscriptLookupOutcome {
+                    read_complete: true,
+                    ..TranscriptLookupOutcome::default()
+                };
+            }
+            Err(_) => {
+                return TranscriptLookupOutcome {
+                    io_error: true,
+                    read_complete: false,
+                    ..TranscriptLookupOutcome::default()
+                };
+            }
+        };
+        let Ok(end) = file.metadata().map(|m| m.len()) else {
+            return TranscriptLookupOutcome {
+                io_error: true,
+                read_complete: false,
+                ..TranscriptLookupOutcome::default()
+            };
+        };
+        if !opts.full_rescan_from_since && end == active_cursor.offset {
+            return TranscriptLookupOutcome {
+                read_complete: true,
+                ..TranscriptLookupOutcome::default()
+            };
+        }
+        // 文件截断或锚点变化（例如外部重写/回退）：不停止查找，自动回扫重建起点继续找。
+        if !self.verify_cursor_anchor(&mut file, &active_cursor, end) {
+            match self.cursor_before(min_since, opts.origin, opts.expect_existing_transcript) {
+                Ok(mut rebuilt) => {
+                    if rebuilt.is_uninitialized_empty() {
+                        rebuilt.allow_skip_initial_turn_user_once(opts.initial_skip.cloned());
+                    }
+                    active_cursor = rebuilt;
+                }
+                Err(_) => {
+                    return TranscriptLookupOutcome {
+                        io_error: true,
+                        read_complete: false,
+                        ..TranscriptLookupOutcome::default()
+                    };
+                }
+            }
+        }
+        if end > active_cursor.offset
+            && let Some(timing) = opts.timing
+        {
+            timing.checkpoint(
+                "agy_transcript_changed",
+                json!({
+                    "deltaBytes": end.saturating_sub(active_cursor.offset),
+                    "baselineStep": active_cursor.step,
+                }),
+            );
+        }
+        if file.seek(SeekFrom::Start(active_cursor.offset)).is_err() {
+            return TranscriptLookupOutcome {
+                io_error: true,
+                read_complete: false,
+                ..TranscriptLookupOutcome::default()
+            };
+        }
+        let outcome = self.scan_lines_from_cursor(
+            file,
+            &mut active_cursor,
+            targets,
+            opts.claimed_steps,
+            opts.full_rescan_from_since,
+            opts.timing,
+        );
+        if !opts.full_rescan_from_since {
+            *cursor = Some(active_cursor);
+        }
+        outcome
+    }
+
+    fn resolve_lookup_cursor(
+        &self,
+        existing: Option<&Cursor>,
+        min_since: u64,
+        opts: &LookupOptions<'_>,
+    ) -> ResolveCursor {
+        if !opts.full_rescan_from_since
+            && let Some(cur) = existing
+        {
+            return ResolveCursor::Ready(cur.clone());
+        }
+        match self.cursor_before(min_since, opts.origin, opts.expect_existing_transcript) {
+            Ok(mut cur) => {
+                if cur.is_uninitialized_empty() {
+                    cur.allow_skip_initial_turn_user_once(opts.initial_skip.cloned());
+                }
+                ResolveCursor::Ready(cur)
+            }
+            Err(_) => ResolveCursor::IoError,
+        }
+    }
+
+    fn verify_cursor_anchor(&self, file: &mut File, cur: &Cursor, file_len: u64) -> bool {
+        if file_len < cur.offset {
+            return false;
+        }
+        if cur.anchor.is_empty() {
+            return cur.offset == 0;
+        }
+        let Some(anchor_start) = cur.offset.checked_sub(cur.anchor.len() as u64) else {
+            return false;
+        };
+        if file.seek(SeekFrom::Start(anchor_start)).is_err() {
+            return false;
+        }
+        let mut check = vec![0u8; cur.anchor.len()];
+        file.read_exact(&mut check).is_ok() && check == cur.anchor
+    }
+
+    fn scan_lines_from_cursor(
+        &self,
+        file: File,
+        cur: &mut Cursor,
+        targets: &[InputLookupTarget],
+        claimed_steps: &HashSet<u64>,
+        full_rescan_from_since: bool,
+        timing: Option<&Collector>,
+    ) -> TranscriptLookupOutcome {
+        let mut reader = BufReader::new(file);
+        let mut outcome = TranscriptLookupOutcome {
+            read_complete: true,
+            ..TranscriptLookupOutcome::default()
+        };
+        let mut local_claimed = claimed_steps.clone();
+        let mut matched_ids: HashSet<String> = HashSet::new();
+        let mut suspected_map: HashMap<String, u64> = HashMap::new();
+        loop {
+            match read_next_bounded_line(&mut reader) {
+                Ok(BoundedLineRead::Eof) => break,
+                Ok(BoundedLineRead::PartialTail) => {
+                    outcome.read_complete = false;
+                    if let Some(timing) = timing {
+                        timing.checkpoint(
+                            "agy_transcript_pending",
+                            json!({"reason": "partial_record"}),
+                        );
+                    }
+                    break;
+                }
+                Ok(BoundedLineRead::SkippedOversize { skipped_bytes }) => {
+                    cur.offset = cur.offset.saturating_add(skipped_bytes);
+                    // 超长行不含 USER_INPUT：直接流式推进偏移并重算尾锚点，绝不放弃后续行。
+                    let mut inner = reader.into_inner();
+                    cur.anchor = read_anchor_at(&mut inner, cur.offset).unwrap_or_default();
+                    let _ = inner.seek(SeekFrom::Start(cur.offset));
+                    reader = BufReader::new(inner);
+                    continue;
+                }
+                Ok(BoundedLineRead::Line(line)) => {
+                    let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                        outcome.io_error = true;
+                        outcome.read_complete = false;
+                        cur.advance_line_without_step(&line);
+                        continue;
+                    };
+                    let Some(step) = row["step_index"].as_u64() else {
+                        outcome.io_error = true;
+                        outcome.read_complete = false;
+                        cur.advance_line_without_step(&line);
+                        continue;
+                    };
+                    let mut scan_state = RowScanState {
+                        cur,
+                        targets,
+                        local_claimed: &mut local_claimed,
+                        matched_ids: &mut matched_ids,
+                        matched_out: &mut outcome.matched,
+                        suspected_map: &mut suspected_map,
+                        full_rescan_from_since,
+                        timing,
+                    };
+                    self.process_scanned_row(&row, &line, step, &mut scan_state);
+                }
+                Err(_) => {
+                    outcome.io_error = true;
+                    outcome.read_complete = false;
+                    break;
+                }
+            }
+        }
+        for target in targets {
+            if !matched_ids.contains(&target.item_id)
+                && let Some(&step) = suspected_map.get(&target.item_id)
+            {
+                outcome.suspected.push((target.item_id.clone(), step));
+            }
+        }
+        outcome
+    }
+
+    fn process_scanned_row(
+        &self,
+        row: &Value,
+        line: &[u8],
+        step: u64,
+        state: &mut RowScanState<'_>,
+    ) {
+        let is_user_input = row["type"] == "USER_INPUT";
+        let rewind_reset_allowed = state.cur.allow_rewind_step_reset && is_user_input && step > 0;
+        let first_forked_ok = state.cur.step.is_none() && state.cur.allow_nonzero_first_step;
+        let step_non_increasing = state.cur.step.is_some_and(|s| step <= s)
+            && !rewind_reset_allowed
+            && !state.full_rescan_from_since;
+        // 全新空文件基线（allow_nonzero_first_step == false）严格要求首行 step == 0；
+        // 非空既有文件回扫（cursor_before）或 full_rescan 已放行非零起始步。
+        let bad_first_step = state.cur.step.is_none()
+            && step != 0
+            && !first_forked_ok
+            && !state.full_rescan_from_since;
+        if step_non_increasing || bad_first_step {
+            state.cur.advance_line_without_step(line);
+            return;
+        }
+        if rewind_reset_allowed {
+            state.cur.allow_rewind_step_reset = false;
+        }
+        if !is_user_input {
+            state.cur.advance_line(line, step);
+            return;
+        }
+        if state.local_claimed.contains(&step) {
+            state.cur.advance_line(line, step);
+            return;
+        }
+        if let Some(initial) = state.cur.skip_initial_user_once.as_ref()
+            && self.matches_initial_turn_user_row(row, initial)
+        {
+            state.cur.skip_initial_user_once = None;
+            state.cur.advance_line(line, step);
+            return;
+        }
+        if let Some((target, created_secs)) =
+            self.find_best_matching_target(row, state.targets, state.matched_ids)
+        {
+            state.matched_ids.insert(target.item_id.clone());
+            state.local_claimed.insert(step);
+            state.suspected_map.remove(&target.item_id);
+            let created_ms = Some(created_secs * 1000);
+            state.matched_out.push(MatchedInput {
+                item_id: target.item_id.clone(),
+                step_index: step,
+                created_at_ms: created_ms,
+            });
+            if let Some(timing) = state.timing {
+                timing.checkpoint(
+                    "agy_transcript_matched",
+                    json!({
+                        "nativeStep": step,
+                        "nativeCreatedAtMs": created_ms,
+                        "nativeTimestampResolutionMs": 1000
+                    }),
+                );
+            }
+        } else {
+            self.record_suspected_matches(
+                row,
+                step,
+                state.targets,
+                state.matched_ids,
+                state.suspected_map,
+            );
+        }
+        state.cur.advance_line(line, step);
+    }
+
+    fn find_best_matching_target<'a>(
+        &self,
+        row: &Value,
+        targets: &'a [InputLookupTarget],
+        matched_ids: &HashSet<String>,
+    ) -> Option<(&'a InputLookupTarget, u64)> {
+        // 三层严格优先级匹配：
+        // 1) Exact 严格全文 + 媒体匹配；
+        // 2) 非斜杠 Fallback 精确文本 + 媒体匹配（防止被队首斜杠通配窃取）；
+        // 3) 斜杠命令 / 纯媒体 / 多段正文 Fallback 按交付次序认领。
+        for target in targets {
+            if matched_ids.contains(&target.item_id) {
+                continue;
+            }
+            if let InputMatcher::Exact(expected) = &target.matcher
+                && let Some(created) = self.matches_exact_row(row, expected, target.dispatched_at)
+            {
+                return Some((target, created));
+            }
+        }
+        for target in targets {
+            if matched_ids.contains(&target.item_id) {
+                continue;
+            }
+            if let InputMatcher::Fallback {
+                expected_text: Some(text),
+                media_count,
+            } = &target.matcher
+                && !text.trim_start().starts_with('/')
+                && let Some(created) = self.matches_fallback_row(
+                    row,
+                    Some(text.as_str()),
+                    *media_count,
+                    target.dispatched_at,
+                )
+            {
+                return Some((target, created));
+            }
+        }
+        for target in targets {
+            if matched_ids.contains(&target.item_id) {
+                continue;
+            }
+            match &target.matcher {
+                InputMatcher::Fallback {
+                    expected_text: Some(text),
+                    ..
+                } if !text.trim_start().starts_with('/') => {}
+                InputMatcher::Fallback {
+                    expected_text,
+                    media_count,
+                } => {
+                    if let Some(created) = self.matches_fallback_row(
+                        row,
+                        expected_text.as_deref(),
+                        *media_count,
+                        target.dispatched_at,
+                    ) {
+                        return Some((target, created));
+                    }
+                }
+                InputMatcher::Exact(expected) if expected.text.trim_start().starts_with('/') => {
+                    if let Some(created) = self.matches_fallback_row(
+                        row,
+                        Some(expected.text.as_str()),
+                        expected.media_count,
+                        target.dispatched_at,
+                    ) {
+                        return Some((target, created));
+                    }
+                }
+                InputMatcher::Exact(_) => {}
+            }
+        }
+        None
+    }
+
+    fn record_suspected_matches(
+        &self,
+        row: &Value,
+        step: u64,
+        targets: &[InputLookupTarget],
+        matched_ids: &HashSet<String>,
+        suspected_map: &mut HashMap<String, u64>,
+    ) {
+        if row["type"] != "USER_INPUT"
+            || row["source"] != "USER_EXPLICIT"
+            || row["status"] != "DONE"
+        {
+            return;
+        }
+        let Some(created) = parse_row_created_secs(row) else {
+            return;
+        };
+        let Some(raw) = row["content"].as_str() else {
+            return;
+        };
+        let actual_body = extract_user_request_body(raw).map_or(raw, |(b, _)| b);
+        for target in targets {
+            if matched_ids.contains(&target.item_id) || suspected_map.contains_key(&target.item_id)
+            {
+                continue;
+            }
+            if !within_dispatch_time_window(created, target.dispatched_at) {
+                continue;
+            }
+            let (expected_text, media_count) = match &target.matcher {
+                InputMatcher::Exact(exp) => (Some(exp.text.as_str()), exp.media_count),
+                InputMatcher::Fallback {
+                    expected_text,
+                    media_count,
+                } => (expected_text.as_deref(), *media_count),
+            };
+            if let Some(expected) = expected_text {
+                let media_ok = self.media_matches(row, media_count);
+                if is_suspected_text_match(expected, actual_body, media_ok) {
+                    suspected_map.insert(target.item_id.clone(), step);
+                }
+            }
+        }
+    }
+
+    /// 阶段 0.6-1：读取原生记录中自 `since_ms - 60s` 起的步骤文本/工具摘要，供待生效引导归位对齐插入位置使用。
+    pub(super) fn read_alignment_rows(&self, since_ms: u64) -> Option<Vec<NativeAlignmentRow>> {
+        let cur = self
+            .cursor_before(since_ms, TranscriptOrigin::Existing, true)
+            .ok()?;
+        let mut file = self.open().ok()?;
+        file.seek(SeekFrom::Start(cur.offset)).ok()?;
+        let mut reader = BufReader::new(file);
+        let mut rows = Vec::new();
+        loop {
+            match read_next_bounded_line(&mut reader) {
+                Ok(BoundedLineRead::Eof | BoundedLineRead::PartialTail) | Err(_) => break,
+                Ok(BoundedLineRead::SkippedOversize { .. }) => continue,
+                Ok(BoundedLineRead::Line(line)) => {
+                    let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                        continue;
+                    };
+                    let Some(step) = row["step_index"].as_u64() else {
+                        continue;
+                    };
+                    collect_alignment_entries_from_row(&row, step, &mut rows);
+                }
+            }
+        }
+        Some(rows)
+    }
+}
+
+fn collect_alignment_entries_from_row(row: &Value, step: u64, out: &mut Vec<NativeAlignmentRow>) {
+    match row["type"].as_str() {
+        Some("USER_INPUT") => {
+            if let Some(raw) = row["content"].as_str() {
+                let text = extract_user_request_body(raw)
+                    .map_or(raw, |(b, _)| b)
+                    .trim()
+                    .to_owned();
+                if !text.is_empty() {
+                    out.push(NativeAlignmentRow {
+                        step_index: step,
+                        kind: NativeAlignmentKind::UserInput { text },
+                    });
+                }
+            }
+        }
+        Some("PLANNER_RESPONSE") => {
+            if let Some(thinking) = row["thinking"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(NativeAlignmentRow {
+                    step_index: step,
+                    kind: NativeAlignmentKind::Reasoning {
+                        text: thinking.to_owned(),
+                    },
+                });
+            }
+            if let Some(content) = row["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(NativeAlignmentRow {
+                    step_index: step,
+                    kind: NativeAlignmentKind::AgentMessage {
+                        text: content.to_owned(),
+                    },
+                });
+            }
+            if let Some(calls) = row["tool_calls"].as_array() {
+                for call in calls {
+                    if let Some(name) = call["name"].as_str().filter(|s| !s.is_empty()) {
+                        out.push(NativeAlignmentRow {
+                            step_index: step,
+                            kind: NativeAlignmentKind::ToolCall {
+                                name: name.to_owned(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+enum ResolveCursor {
+    Ready(Cursor),
+    IoError,
 }
 
 #[derive(Clone)]
 pub(super) struct Cursor {
-    source: Source,
     offset: u64,
     step: Option<u64>,
     anchor: Vec<u8>,
     allow_rewind_step_reset: bool,
-    /// `session/fork` 产生的分支/侧边会话首条自有消息从父会话 `step_index` 续编（通常 `> 0`），
-    /// 仅在文件尚空（`previous.is_none()`）且为本次追加首条 `USER_INPUT` 时放行非零起始步骤号；
-    /// 全新 `session/new` 仍严格要求首条为 `step_index == 0`。
     allow_nonzero_first_step: bool,
-    /// 首轮转录尚未建盘即发起运行中引导时，后台晋升游标从 offset=0 起扫；
-    /// 仅允许按本轮初始输入的文本与图片数精确跳过 1 次本轮初始 `USER_INPUT`（避免首轮记录阻断引导晋升或被通配窃取），
-    /// 仍拒绝盲跳过未知外部输入。
     skip_initial_user_once: Option<InitialTurnInput>,
 }
 
@@ -438,183 +1452,14 @@ impl Cursor {
         }
     }
 
-    fn matches_initial_turn_user_row(&self, row: &Value, initial: &InitialTurnInput) -> bool {
-        if row["type"] != "USER_INPUT"
-            || row["source"] != "USER_EXPLICIT"
-            || row["status"] != "DONE"
-            || !self.media_matches(row, initial.media_count)
-        {
-            return false;
-        }
-        let raw = row["content"].as_str().unwrap_or("");
-        let extracted = raw
-            .strip_prefix("<USER_REQUEST>\n")
-            .and_then(|s| s.split_once("\n</USER_REQUEST>"))
-            .map(|(body, _)| {
-                if initial.strip_side_boundary {
-                    super::sides::strip_side_boundary_prefix(body).unwrap_or(body)
-                } else {
-                    body
-                }
-            });
-        match initial.text.as_deref() {
-            Some(text) if text.trim_start().starts_with('/') => {
-                extracted.is_some_and(|body| body == text || !body.trim().is_empty())
-                    || !raw.trim().is_empty()
-            }
-            Some(text) => extracted.is_some_and(|body| body == text),
-            None => {
-                // 首轮纯媒体无文本：要求媒体数量/归属匹配且无非空用户文本。
-                initial.media_count > 0 && extracted.is_none_or(|body| body.trim().is_empty())
-            }
-        }
-    }
-
-    // Some(false) 表示证据有歧义，立即退出快速路径，不再跳过可疑记录继续寻找同名输入。
-    #[cfg(test)]
-    fn inspect(&self, expected: &ExpectedInput, since: u64) -> Option<bool> {
-        self.inspect_input(expected, since, false)
-    }
-
-    fn media_matches(&self, row: &Value, expected_media: usize) -> bool {
-        let media = match row.get("media") {
-            None | Some(Value::Null) => &[][..],
-            Some(Value::Array(items)) => items.as_slice(),
-            Some(_) => return false,
-        };
-        if media.len() != expected_media {
-            return false;
-        }
-        if expected_media == 0 {
-            return true;
-        }
-        // 官方 agy CLI 保存大图或媒体时可能规范化格式（如 PNG 转为 JPEG、audio/m4a 与 audio/mp4），
-        // 因此校验媒体总数、合法多模态 MIME（image/* / audio/* / video/* / application/pdf）
-        // 及落盘路径归属本会话 `.user_uploaded/` 目录，不按原始字节或源 MIME 误拒。
-        let needle = format!("/brain/{}/.user_uploaded/", self.source.native);
-        media.iter().all(|entry| {
-            let mime_ok = entry["mime_type"]
-                .as_str()
-                .is_some_and(super::media::is_supported_acp_media_mime);
-            let uri_ok = entry["uri"].as_str().is_some_and(|uri| {
-                let normalized = uri.replace('\\', "/");
-                !normalized.contains("/../")
-                    && !normalized.ends_with("/..")
-                    && normalized.contains(&needle)
-                    && !normalized.ends_with(&needle)
-            });
-            mime_ok && uri_ok
-        })
-    }
-
-    fn matches_user_input_row(
-        &self,
-        row: &Value,
-        expected: &ExpectedInput,
-        since: u64,
-    ) -> Option<u64> {
-        let created = row["created_at"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .and_then(|t| u64::try_from(t.timestamp()).ok())?;
-        // 官方转录按整秒记时，身份依赖已核对的追加位置、用户角色、完整正文和媒体归属，不能只按时刻或子串匹配。
-        if row["type"] != "USER_INPUT"
-            || row["source"] != "USER_EXPLICIT"
-            || row["status"] != "DONE"
-            || created < since / 1000
-            || created > elves_core::now_ms() / 1000
-            || !self.media_matches(row, expected.media_count)
-            || !row["content"].as_str().is_some_and(|raw| {
-                raw.strip_prefix("<USER_REQUEST>\n")
-                    .and_then(|s| s.split_once("\n</USER_REQUEST>"))
-                    .is_some_and(|(body, rest)| {
-                        if body != expected.text {
-                            return false;
-                        }
-                        if rest.is_empty() {
-                            return true;
-                        }
-                        // `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部可能包含展开后的技能/规则文档，
-                        // 其中若出现示例性的 `<USER_REQUEST>` 字样不应误拒；仍须确保闭合标签外的尾随内容不含额外请求块。
-                        let Some(after_open) = rest.strip_prefix("\n<ADDITIONAL_METADATA>") else {
-                            return false;
-                        };
-                        let tail = after_open
-                            .rsplit_once("</ADDITIONAL_METADATA>")
-                            .map_or(after_open, |(_, after_close)| after_close);
-                        !tail.contains("</USER_REQUEST>") && !tail.contains("<USER_REQUEST>")
-                    })
-            })
-        {
-            return None;
-        }
-        Some(created)
-    }
-
-    fn matches_fallback_promotion_row(
-        &self,
-        row: &Value,
-        expected_text: Option<&str>,
-        media_count: usize,
-        dispatched_at: u64,
-    ) -> bool {
-        let Some(created) = row["created_at"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .and_then(|t| u64::try_from(t.timestamp()).ok())
-        else {
-            return false;
-        };
-        if row["type"] != "USER_INPUT"
-            || row["source"] != "USER_EXPLICIT"
-            || row["status"] != "DONE"
-            || created < dispatched_at / 1000
-            || created > elves_core::now_ms() / 1000
-            || !self.media_matches(row, media_count)
-        {
-            return false;
-        }
-        let raw = row["content"].as_str().unwrap_or("");
-        let extracted = raw
-            .strip_prefix("<USER_REQUEST>\n")
-            .and_then(|s| s.split_once("\n</USER_REQUEST>"))
-            .map(|(body, _)| body);
-        match expected_text {
-            Some(text) if text.trim_start().starts_with('/') => {
-                // 斜杠命令在个别场景下可能被官方 CLI 展开为模板提示词，要求存在非空请求正文且媒体与时间窗匹配。
-                extracted.is_some_and(|body| !body.trim().is_empty()) || !raw.trim().is_empty()
-            }
-            Some(text) => extracted.is_some_and(|body| {
-                body == text || super::sides::strip_side_boundary_prefix(body) == Some(text)
-            }),
-            None => {
-                // 纯媒体或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
-                media_count > 0 || !raw.trim().is_empty()
-            }
-        }
-    }
-
-    fn matches_promotion_target(&self, row: &Value, target: &PendingSteeringTarget) -> bool {
-        match &target.matcher {
-            PromotionMatcher::Exact(expected) => self
-                .matches_user_input_row(row, expected, target.dispatched_at)
-                .is_some(),
-            PromotionMatcher::Fallback {
-                expected_text,
-                media_count,
-            } => self.matches_fallback_promotion_row(
-                row,
-                expected_text.as_deref(),
-                *media_count,
-                target.dispatched_at,
-            ),
-        }
-    }
-
     fn advance_line(&mut self, line: &[u8], step: u64) {
+        self.step = Some(step);
+        self.advance_line_without_step(line);
+    }
+
+    fn advance_line_without_step(&mut self, line: &[u8]) {
         let line_with_nl_len = line.len() + 1;
         self.offset = self.offset.saturating_add(line_with_nl_len as u64);
-        self.step = Some(step);
         if line_with_nl_len >= ANCHOR_BYTES {
             let tail_start = line.len().saturating_sub(ANCHOR_BYTES - 1);
             let mut next = Vec::with_capacity(ANCHOR_BYTES);
@@ -631,422 +1476,117 @@ impl Cursor {
             self.anchor = next;
         }
     }
-
-    /// 供已由 `prompt_superseded` 确认接单的待生效引导使用：
-    /// 持续滚动推进游标跳过慢步骤产出的任意大小非 `USER_INPUT` 记录，直到观察到对应 `USER_INPUT` 完整落盘后触发原地晋升。
-    pub(super) fn inspect_steering_promotion(
-        &mut self,
-        targets: &[PendingSteeringTarget],
-    ) -> PromotionScan {
-        if targets.is_empty() {
-            return PromotionScan::Stop;
-        }
-        match fs::symlink_metadata(self.source.root.join(&self.source.relative)) {
-            Ok(meta) if !meta.is_file() => return PromotionScan::Stop,
-            Ok(meta) if meta.len() == self.offset => return PromotionScan::Pending,
-            Ok(meta) if meta.len() < self.offset => return PromotionScan::Stop,
-            Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => {
-                return PromotionScan::Pending;
-            }
-            Err(_) => return PromotionScan::Stop,
-            Ok(_) => {}
-        }
-        let mut file = match self.source.open() {
-            Ok(file) => file,
-            Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => {
-                return PromotionScan::Pending;
-            }
-            Err(_) => return PromotionScan::Stop,
-        };
-        let Ok(end) = file.metadata().map(|m| m.len()) else {
-            return PromotionScan::Stop;
-        };
-        if end < self.offset {
-            return PromotionScan::Stop;
-        }
-        let delta = end - self.offset;
-        if delta == 0 {
-            return PromotionScan::Pending;
-        }
-        let to_read = delta.min(PROMOTION_SCAN_LIMIT as u64) as usize;
-        if file
-            .seek(SeekFrom::Start(self.offset - self.anchor.len() as u64))
-            .is_err()
-        {
-            return PromotionScan::Stop;
-        }
-        let mut bytes = vec![0; self.anchor.len() + to_read];
-        if file.read_exact(&mut bytes).is_err() {
-            return PromotionScan::Stop;
-        }
-        let Some(appended) = bytes.strip_prefix(self.anchor.as_slice()) else {
-            return PromotionScan::Stop;
-        };
-        let Some(last_nl) = appended.iter().rposition(|&b| b == b'\n') else {
-            // 单行超过扫描上限防 OOM；未达上限仅是半行尚未写完，留待下轮重试。
-            return if delta > PROMOTION_SCAN_LIMIT as u64 {
-                PromotionScan::Stop
-            } else {
-                PromotionScan::Pending
-            };
-        };
-        let complete = &appended[..last_nl];
-        let mut matched_ids: Vec<String> = Vec::new();
-        for line in complete.split(|&b| b == b'\n') {
-            let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                return if matched_ids.is_empty() {
-                    PromotionScan::Stop
-                } else {
-                    PromotionScan::Matched(matched_ids)
-                };
-            };
-            let Some(step) = row["step_index"].as_u64() else {
-                return if matched_ids.is_empty() {
-                    PromotionScan::Stop
-                } else {
-                    PromotionScan::Matched(matched_ids)
-                };
-            };
-            let first_forked_step_ok = self.step.is_none() && self.allow_nonzero_first_step;
-            if self.step.is_some_and(|s| step <= s)
-                || (self.step.is_none() && step != 0 && !first_forked_step_ok)
-            {
-                return if matched_ids.is_empty() {
-                    PromotionScan::Stop
-                } else {
-                    PromotionScan::Matched(matched_ids)
-                };
-            }
-            if row["type"] != "USER_INPUT" {
-                self.advance_line(line, step);
-                continue;
-            }
-            // 若游标从首轮未建盘空文件（offset=0）起扫，文件首条 USER_INPUT 必属本轮初始输入：
-            // 必须在三层引导匹配之前先行精确消费，杜绝 Pass 2/3 通配（斜杠/纯图片/同文 Fallback）窃取首轮输入造成假晋升。
-            if let Some(initial) = self.skip_initial_user_once.as_ref() {
-                if self.matches_initial_turn_user_row(&row, initial) {
-                    self.skip_initial_user_once = None;
-                    self.advance_line(line, step);
-                    continue;
-                }
-                return if matched_ids.is_empty() {
-                    PromotionScan::Stop
-                } else {
-                    PromotionScan::Matched(matched_ids)
-                };
-            }
-            // 三层严格优先级匹配：
-            // 1) Exact 严格全文匹配（含原样落盘的普通文本与斜杠命令）；
-            // 2) 非斜杠 Fallback 精确文本匹配（如与前序同文而降级的普通文本引导，避免被斜杠通配窃取）；
-            // 3) 宽泛通配匹配（纯图片/多段正文 Fallback，以及被官方 CLI 展开 `<USER_REQUEST>` 的斜杠命令）。
-            let hit = targets
-                .iter()
-                .find(|target| {
-                    matches!(target.matcher, PromotionMatcher::Exact(_))
-                        && !matched_ids.iter().any(|id| id == &target.item_id)
-                        && self.matches_promotion_target(&row, target)
-                })
-                .or_else(|| {
-                    targets.iter().find(|target| {
-                        !matched_ids.iter().any(|id| id == &target.item_id)
-                            && matches!(
-                                &target.matcher,
-                                PromotionMatcher::Fallback {
-                                    expected_text: Some(text),
-                                    ..
-                                } if !text.trim_start().starts_with('/')
-                            )
-                            && self.matches_promotion_target(&row, target)
-                    })
-                })
-                .or_else(|| {
-                    targets.iter().find(|target| {
-                        if matched_ids.iter().any(|id| id == &target.item_id) {
-                            return false;
-                        }
-                        match &target.matcher {
-                            PromotionMatcher::Fallback {
-                                expected_text: Some(text),
-                                ..
-                            } if !text.trim_start().starts_with('/') => false,
-                            PromotionMatcher::Fallback { .. } => {
-                                self.matches_promotion_target(&row, target)
-                            }
-                            PromotionMatcher::Exact(expected)
-                                if expected.text.trim_start().starts_with('/') =>
-                            {
-                                self.matches_fallback_promotion_row(
-                                    &row,
-                                    Some(expected.text.as_str()),
-                                    expected.media_count,
-                                    target.dispatched_at,
-                                )
-                            }
-                            PromotionMatcher::Exact(_) => false,
-                        }
-                    })
-                });
-            if let Some(target) = hit {
-                matched_ids.push(target.item_id.clone());
-                self.advance_line(line, step);
-            } else {
-                return if matched_ids.is_empty() {
-                    PromotionScan::Stop
-                } else {
-                    PromotionScan::Matched(matched_ids)
-                };
-            }
-        }
-        if matched_ids.is_empty() {
-            PromotionScan::Pending
-        } else {
-            PromotionScan::Matched(matched_ids)
-        }
-    }
-
-    #[cfg(test)]
-    fn inspect_input(&self, expected: &ExpectedInput, since: u64, steering: bool) -> Option<bool> {
-        self.inspect_input_observed(expected, since, steering, None)
-    }
-
-    fn inspect_input_observed(
-        &self,
-        expected: &ExpectedInput,
-        since: u64,
-        steering: bool,
-        timing: Option<&Collector>,
-    ) -> Option<bool> {
-        let reject = |reason| {
-            if let Some(timing) = timing {
-                timing.checkpoint("agy_transcript_rejected", json!({"reason":reason}));
-            }
-            Some(false)
-        };
-        // 常见的“还没落盘”只读一次元数据；文件增长才打开并校验路径与原末尾，避免反复读取 WSL 文件。
-        match fs::symlink_metadata(self.source.root.join(&self.source.relative)) {
-            Ok(meta) if !meta.is_file() => return reject("not_regular_file"),
-            Ok(meta) if meta.len() == self.offset => return None,
-            Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return reject("metadata_failed"),
-            Ok(meta) => {
-                // 首次增长在元数据返回时记录，不能等路径校验/读取完成后才打点，否则慢 WSL 读取会混入原生等待。
-                if meta.len() > self.offset
-                    && let Some(timing) = timing
-                {
-                    timing.checkpoint("agy_transcript_changed", json!({
-                        "deltaBytes":meta.len().checked_sub(self.offset),"baselineStep":self.step
-                    }));
-                }
-            }
-        }
-        let mut file = match self.source.open() {
-            Ok(file) => file,
-            Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return reject("open_failed"),
-        };
-        let end = file.metadata().ok()?.len();
-        let Some(delta) = end
-            .checked_sub(self.offset)
-            .filter(|&n| n <= READ_LIMIT as u64)
-        else {
-            return reject("delta_out_of_range");
-        };
-        if delta == 0 {
-            return None;
-        }
-        file.seek(SeekFrom::Start(self.offset - self.anchor.len() as u64))
-            .ok()?;
-        let mut bytes = vec![0; self.anchor.len() + delta as usize];
-        file.read_exact(&mut bytes).ok()?;
-        let Some(appended) = bytes.strip_prefix(self.anchor.as_slice()) else {
-            return reject("history_rewritten");
-        };
-        // 同次写入可能分段。不要消费半行；多条用户输入、步骤回退、历史重写均不能按正文猜归属。
-        if !appended.ends_with(b"\n") {
-            if let Some(timing) = timing {
-                timing.checkpoint("agy_transcript_pending", json!({"reason":"partial_record"}));
-            }
-            return None;
-        }
-        let mut matched = false;
-        let mut matched_step = None;
-        let mut matched_created = None;
-        let mut previous = self.step;
-        let mut first_row = true;
-        for line in appended[..appended.len() - 1].split(|&b| b == b'\n') {
-            let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                return reject("invalid_record");
-            };
-            let Some(step) = row["step_index"].as_u64() else {
-                return reject("missing_step");
-            };
-            // 多轮原位 `/rewind` 后首次重发会复用被回退轮次的较低 step_index（step > 0）；
-            // 仅在显式标记 allow_rewind_step_reset 且为本次追加首条 USER_INPUT 时放行步骤号回落，
-            // 仍须通过锚点、时间戳、媒体与完整正文核对，且后续行恢复严格递增校验。
-            let rewind_reset_allowed = first_row
-                && !steering
-                && self.allow_rewind_step_reset
-                && row["type"] == "USER_INPUT"
-                && step > 0;
-            // `session/fork` 创建的分支/侧边会话在首条自有消息前尚无转录文件（previous=None），
-            // 官方 `agy` 落盘的首行会沿用父会话步骤号（如 step=24 而非 0）；仅在显式标记
-            // allow_nonzero_first_step 且为文件首行 USER_INPUT 时放行，后续行仍严格递增。
-            let forked_first_step_allowed = first_row
-                && !steering
-                && self.allow_nonzero_first_step
-                && previous.is_none()
-                && row["type"] == "USER_INPUT";
-            if !rewind_reset_allowed
-                && !forked_first_step_allowed
-                && (previous.is_some_and(|s| step <= s) || previous.is_none() && step != 0)
-            {
-                return reject("non_increasing_step");
-            }
-            first_row = false;
-            previous = Some(step);
-            if !matched {
-                // 用户要求运行中引导收到即确认：原任务仍可追加模型/工具记录，
-                // 只跳过明确的 MODEL 记录；其他用户输入、缺失角色或不完整输入不能冒充本条引导。
-                if steering
-                    && row["source"] == "MODEL"
-                    && row["type"]
-                        .as_str()
-                        .is_some_and(|kind| !kind.is_empty() && kind != "USER_INPUT")
-                {
-                    continue;
-                }
-                let Some(created) = self.matches_user_input_row(&row, expected, since) else {
-                    return reject("input_mismatch");
-                };
-                matched = true;
-                matched_step = Some(step);
-                matched_created = Some(created * 1000);
-            } else if row["type"] == "USER_INPUT" {
-                return reject("another_user_input");
-            }
-        }
-        if matched && let Some(timing) = timing {
-            // 原生 created_at 只有整秒精度；独立记录，禁止用它伪造毫秒级落盘/CLI 接收时刻。
-            timing.checkpoint("agy_transcript_matched", json!({
-                "deltaBytes":delta,"nativeStep":matched_step,"nativeCreatedAtMs":matched_created,
-                "nativeTimestampResolutionMs":1000
-            }));
-        }
-        if steering && !matched {
-            None
-        } else {
-            Some(matched)
-        }
-    }
-
-    pub async fn observe(self, expected: ExpectedInput, since: u64) -> bool {
-        self.observe_input(expected, since, false).await
-    }
-
-    pub async fn observe_steering(self, expected: ExpectedInput, since: u64) -> bool {
-        self.observe_input(expected, since, true).await
-    }
-
-    async fn observe_input(self, expected: ExpectedInput, since: u64, steering: bool) -> bool {
-        let mut state = (self, expected);
-        let timing = send_timing::current();
-        let mut polls = 0u64;
-        loop {
-            // 调用方限定本条消息的观察期；收到对应 RPC 终态后立即取消，不增加原生查询或重发。
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            polls += 1;
-            let probe_timing = timing.clone();
-            let Ok((back, result)) = tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let result = state.0.inspect_input_observed(
-                    &state.1,
-                    since,
-                    steering,
-                    probe_timing.as_deref(),
-                );
-                if let Some(timing) = probe_timing {
-                    timing.add_stage_duration("agyTranscriptReadMs", started.elapsed());
-                }
-                (state, result)
-            })
-            .await
-            else {
-                send_timing::checkpoint(
-                    "agy_transcript_rejected",
-                    json!({"reason":"worker_failed"}),
-                );
-                return false;
-            };
-            if let Some(confirmed) = result {
-                send_timing::checkpoint(
-                    "agy_transcript_probe_finished",
-                    json!({"ok":confirmed,"polls":polls}),
-                );
-                return confirmed;
-            }
-            state = back;
-        }
-    }
 }
 
-/// 发送与引导共用观察预算，日志仅说明证据路径，不把超时或写入管道视为送达。
-/// 当调用方已经观测到 stdin 写入完成时传入 `written = None`（供运行中引导与前序让位信号并行竞速使用）。
-pub(super) async fn verify(
-    proof: Option<(Cursor, ExpectedInput)>,
-    written: Option<tokio::sync::oneshot::Receiver<()>>,
-    since: u64,
-    steering: bool,
-) -> bool {
-    let Some((cursor, expected)) = proof else {
-        send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":"no_baseline"}));
-        return false;
-    };
-    let _stage = send_timing::stage("agyTranscriptWaitMs");
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        if let Some(written) = written
-            && written.await.is_err()
-        {
-            send_timing::checkpoint(
-                "agy_transcript_rejected",
-                json!({"reason":"write_not_observed"}),
-            );
-            return false;
-        }
-        if steering {
-            cursor.observe_steering(expected, since).await
-        } else {
-            cursor.observe(expected, since).await
-        }
-    })
-    .await;
-    let reason = match &result {
-        Ok(true) => "matched",
-        Ok(false) => "unverified",
-        Err(_) => "budget_exhausted",
-    };
-    send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":reason}));
-    result.unwrap_or(false)
-}
-
-/// 核对本地转录回执，并在命中后确认所属会话运行时仍存活且未被替换。
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn verify_if_runtime_alive(
-    proof: Option<(Cursor, ExpectedInput)>,
-    written: Option<tokio::sync::oneshot::Receiver<()>>,
-    since: u64,
-    steering: bool,
+/// 阶段 0.6-1 唯一异步观察封装（直接发送与运行中引导早期直认共用）：
+/// - 取消 15 秒上限，持续等待直到原生记录命中、连接断开或外层 `select!` 收到先到确认/终态；
+/// - 发出前基线 `cursor` 为 `None` 或读取失败时自动重建游标，连续失败按 350ms -> 5s 逐步退避。
+pub(super) async fn observe_input_if_runtime_alive(
+    req: ObserveInputRequest,
     runtimes: &tokio::sync::Mutex<HashMap<String, Arc<super::ActiveRuntime>>>,
     thread_id: &str,
     runtime: &Arc<super::ActiveRuntime>,
-) -> bool {
-    let matched = verify(proof, written, since, steering).await;
-    matched
-        && runtime.client.is_live()
-        && runtimes
-            .lock()
-            .await
-            .get(thread_id)
-            .is_some_and(|current| Arc::ptr_eq(current, runtime))
+) -> Option<MatchedInput> {
+    let ObserveInputRequest {
+        source,
+        mut cursor,
+        target,
+        claimed_steps,
+        origin,
+        initial_skip,
+        written,
+    } = req;
+    let (Some(source), Some(target)) = (source, target) else {
+        send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason": "no_target"}));
+        return None;
+    };
+    let _stage = send_timing::stage("agyTranscriptWaitMs");
+    if let Some(written) = written
+        && written.await.is_err()
+    {
+        send_timing::checkpoint(
+            "agy_transcript_rejected",
+            json!({"reason": "write_not_observed"}),
+        );
+        send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason": "unverified"}));
+        return None;
+    }
+    let timing = send_timing::current();
+    let mut polls = 0u64;
+    let mut consecutive_failures = 0u32;
+    loop {
+        if !runtime.client.is_live()
+            || !runtimes
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(current, runtime))
+        {
+            send_timing::checkpoint(
+                "agy_transcript_wait_ended",
+                json!({"reason": "runtime_stopped"}),
+            );
+            return None;
+        }
+        polls += 1;
+        let scan_source = source.clone();
+        let mut scan_cursor = cursor.take();
+        let scan_targets = vec![target.clone()];
+        let scan_claimed = claimed_steps.clone();
+        let scan_initial = initial_skip.clone();
+        let probe_timing = timing.clone();
+        let Ok((next_cursor, outcome)) = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let outcome = scan_source.lookup_inputs(
+                &mut scan_cursor,
+                &scan_targets,
+                LookupOptions {
+                    claimed_steps: &scan_claimed,
+                    origin,
+                    initial_skip: scan_initial.as_ref(),
+                    full_rescan_from_since: false,
+                    expect_existing_transcript: false,
+                    timing: probe_timing.as_deref(),
+                },
+            );
+            if let Some(timing) = probe_timing {
+                timing.add_stage_duration("agyTranscriptReadMs", started.elapsed());
+            }
+            (scan_cursor, outcome)
+        })
+        .await
+        else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            tokio::time::sleep(next_lookup_backoff_delay(consecutive_failures)).await;
+            continue;
+        };
+        cursor = next_cursor;
+        if let Some(matched) = outcome.matched.into_iter().next() {
+            let alive = runtime.client.is_live()
+                && runtimes
+                    .lock()
+                    .await
+                    .get(thread_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, runtime));
+            send_timing::checkpoint(
+                "agy_transcript_probe_finished",
+                json!({"ok": alive, "polls": polls}),
+            );
+            send_timing::checkpoint(
+                "agy_transcript_wait_ended",
+                json!({"reason": if alive { "matched" } else { "runtime_stopped" }}),
+            );
+            return alive.then_some(matched);
+        }
+        let sleep_for = if outcome.io_error {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            next_lookup_backoff_delay(consecutive_failures)
+        } else {
+            consecutive_failures = 0;
+            DIRECT_OBSERVE_POLL_INTERVAL
+        };
+        tokio::time::sleep(sleep_for).await;
+    }
 }
 
 #[cfg(test)]
@@ -1062,37 +1602,113 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn agy_steering_receipt_allows_model_interleaving_but_not_another_input() {
+    fn exact_target(
+        item_id: &str,
+        text: &str,
+        media_count: usize,
+        dispatched_at: u64,
+    ) -> InputLookupTarget {
+        InputLookupTarget {
+            item_id: item_id.into(),
+            matcher: InputMatcher::Exact(ExpectedInput {
+                text: text.into(),
+                media_count,
+            }),
+            dispatched_at,
+        }
+    }
+
+    fn lookup_single(
+        source: &Source,
+        cursor: &mut Option<Cursor>,
+        expected: &ExpectedInput,
+        since: u64,
+        origin: TranscriptOrigin,
+    ) -> TranscriptLookupOutcome {
+        let targets = vec![InputLookupTarget {
+            item_id: "item-1".into(),
+            matcher: InputMatcher::Exact(expected.clone()),
+            dispatched_at: since,
+        }];
+        source.lookup_inputs(
+            cursor,
+            &targets,
+            LookupOptions {
+                claimed_steps: &HashSet::new(),
+                origin,
+                initial_skip: None,
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            },
+        )
+    }
+
+    async fn existing_transcript_fixture() -> (tempfile::TempDir, Source, PathBuf, String, Cursor) {
         let dir = tempfile::tempdir().unwrap();
         let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
-        fs::write(&path, base).unwrap();
-        let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n".to_owned();
+        fs::write(&path, &base).unwrap();
+        let baseline = source
+            .clone()
+            .baseline(TranscriptOrigin::Existing)
+            .await
+            .unwrap();
+        (dir, source, path, base, baseline)
+    }
+
+    #[tokio::test]
+    async fn agy_unified_lookup_skips_model_and_unrelated_user_input_and_flags_suspected() {
+        let (_dir, source, path, base, baseline) = existing_transcript_fixture().await;
         let now = elves_core::now_ms();
         let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
-        let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+        let unrelated = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+            "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n另一条无关输入\n</USER_REQUEST>"});
+        let input = json!({"step_index":8,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
             "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n引导内容\n</USER_REQUEST>"});
         let expected = text_input("引导内容");
+
+        // 1) 仅有 MODEL 记录 -> 未命中、无 io_error。
         fs::write(&path, format!("{base}{model}\n")).unwrap();
-        assert_eq!(cursor.inspect_input(&expected, now, true), None);
-        fs::write(&path, format!("{base}{model}\n{input}\n")).unwrap();
-        assert_eq!(cursor.inspect_input(&expected, now, true), Some(true));
-        assert_eq!(
-            cursor.inspect(&expected, now),
-            Some(false),
-            "普通发送仍不跳过额外记录"
+        let mut c1 = Some(baseline.clone());
+        let out1 = lookup_single(&source, &mut c1, &expected, now, TranscriptOrigin::Existing);
+        assert!(out1.matched.is_empty());
+        assert!(out1.suspected.is_empty());
+
+        // 2) 混入 MODEL 与无关 USER_INPUT -> 跳过无关输入并继续命中目标。
+        fs::write(&path, format!("{base}{model}\n{unrelated}\n{input}\n")).unwrap();
+        let mut c2 = Some(baseline.clone());
+        let out2 = lookup_single(&source, &mut c2, &expected, now, TranscriptOrigin::Existing);
+        assert_eq!(out2.matched.len(), 1);
+        assert_eq!(out2.matched[0].step_index, 8);
+
+        // 3) 包含目标前 20 字但全文不同 -> 记为 suspected（认不出），绝不当精确命中。
+        let long_text = "请帮我把这里的轮询超时改成一百八十秒并检查日志";
+        let suspected_row = json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+            "created_at":chrono::Utc::now().to_rfc3339(),
+            "content": format!("<USER_REQUEST>\n{}（已被改写）\n</USER_REQUEST>", long_text.chars().take(20).collect::<String>())});
+        fs::write(&path, format!("{base}{suspected_row}\n")).unwrap();
+        let mut c3 = Some(baseline);
+        let out3 = lookup_single(
+            &source,
+            &mut c3,
+            &text_input(long_text),
+            now,
+            TranscriptOrigin::Existing,
         );
-        for other in [
-            json!({"step_index":6,"type":"GENERIC"}),
-            json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
-                "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n另一条\n</USER_REQUEST>"}),
-        ] {
-            fs::write(&path, format!("{base}{other}\n{input}\n")).unwrap();
-            assert_eq!(cursor.inspect_input(&expected, now, true), Some(false));
-        }
+        assert!(out3.matched.is_empty());
+        assert_eq!(out3.suspected, vec![("item-1".to_owned(), 6)]);
+
+        // 4) 退避计算：350ms -> 700ms -> 1400ms -> 2800ms -> 5000ms。
+        assert_eq!(next_lookup_backoff_delay(0), Duration::from_millis(350));
+        assert_eq!(next_lookup_backoff_delay(1), Duration::from_millis(350));
+        assert_eq!(next_lookup_backoff_delay(2), Duration::from_millis(700));
+        assert_eq!(next_lookup_backoff_delay(3), Duration::from_millis(1400));
+        assert_eq!(next_lookup_backoff_delay(4), Duration::from_millis(2800));
+        assert_eq!(next_lookup_backoff_delay(5), Duration::from_secs(5));
+        assert_eq!(next_lookup_backoff_delay(10), Duration::from_secs(5));
     }
 
     #[test]
@@ -1107,8 +1723,6 @@ mod tests {
                 media_count: 0
             })
         );
-        // 带图片/音频/视频/PDF 消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
-        // 纯媒体、非法媒体块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
         assert_eq!(
             matchable_input(&[text.clone(), img.clone(), img.clone()], &[] as &[Value]),
             Some(ExpectedInput {
@@ -1172,7 +1786,6 @@ mod tests {
             )
             .is_none()
         );
-        // 已彻底完成的旧轮次早于基线偏移，再次发送相同指令可安全核对；未完成/未结案轮次仍拒绝猜测。
         let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});
         assert_eq!(
             matchable_input(std::slice::from_ref(&text), &[completed]),
@@ -1193,13 +1806,7 @@ mod tests {
 
     #[tokio::test]
     async fn agy_input_receipt_verifies_media_count_type_and_session_ownership() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
-        let path = dir.path().join(&source.relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
-        fs::write(&path, base).unwrap();
-        let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let (_dir, source, path, base, cursor) = existing_transcript_fixture().await;
         let now = elves_core::now_ms();
         let row = json!({
             "source": "USER_EXPLICIT",
@@ -1218,24 +1825,45 @@ mod tests {
             text: "优化菜单".into(),
             media_count: 2,
         };
-        assert_eq!(cursor.inspect(&two_images, now), Some(true));
         assert_eq!(
-            cursor.inspect(&text_input("优化菜单"), now),
-            Some(false),
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &two_images,
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .len(),
+            1
+        );
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &text_input("优化菜单"),
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .is_empty(),
             "带图记录不能冒充纯文本发送"
         );
-        assert_eq!(
-            cursor.inspect(
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
                 &ExpectedInput {
                     text: "优化菜单".into(),
                     media_count: 1
                 },
-                now
-            ),
-            Some(false),
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .is_empty(),
             "媒体数量不一致不能确认"
         );
-        // 音频、视频与 PDF 媒体同样按数量、合法多模态 MIME 与 .user_uploaded 会话归属校验通过。
         let mut multi_media = row.clone();
         multi_media["media"] = json!([
             {"mime_type": "audio/mpeg", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/voice.mp3"},
@@ -1244,16 +1872,20 @@ mod tests {
         ]);
         fs::write(&path, format!("{base}{multi_media}\n")).unwrap();
         assert_eq!(
-            cursor.inspect(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
                 &ExpectedInput {
                     text: "优化菜单".into(),
                     media_count: 3
                 },
-                now
-            ),
-            Some(true)
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .len(),
+            1
         );
-        fs::write(&path, format!("{base}{row}\n")).unwrap();
         for bad_media in [
             json!([]),
             json!([
@@ -1272,7 +1904,17 @@ mod tests {
             let mut changed = row.clone();
             changed["media"] = bad_media;
             fs::write(&path, format!("{base}{changed}\n")).unwrap();
-            assert_eq!(cursor.inspect(&two_images, now), Some(false));
+            assert!(
+                lookup_single(
+                    &source,
+                    &mut Some(cursor.clone()),
+                    &two_images,
+                    now,
+                    TranscriptOrigin::Existing
+                )
+                .matched
+                .is_empty()
+            );
         }
     }
 
@@ -1288,7 +1930,7 @@ mod tests {
                 .baseline(TranscriptOrigin::Existing)
                 .await
                 .is_none(),
-            "旧会话缺文件不允许从零核对"
+            "旧会话缺文件不允许基线直接成功"
         );
         let fresh = source
             .clone()
@@ -1308,6 +1950,7 @@ mod tests {
             .await
             .unwrap();
         let rewind_cursor = source
+            .clone()
             .baseline(TranscriptOrigin::RewoundInPlace)
             .await
             .unwrap();
@@ -1315,32 +1958,95 @@ mod tests {
         let rewound_row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":2,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n编辑重发\n</USER_REQUEST>"});
         fs::write(&path, format!("{base}{rewound_row}\n")).unwrap();
-        assert_eq!(
-            cursor.inspect(&text_input("编辑重发"), now),
-            Some(false),
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &text_input("编辑重发"),
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .is_empty(),
             "普通发送仍拒绝步骤号回退"
         );
         assert_eq!(
-            rewind_cursor.inspect(&text_input("编辑重发"), now),
-            Some(true),
+            lookup_single(
+                &source,
+                &mut Some(rewind_cursor),
+                &text_input("编辑重发"),
+                now,
+                TranscriptOrigin::RewoundInPlace
+            )
+            .matched
+            .len(),
+            1,
             "原位 /rewind 后首次重发允许步骤号回退到 step > 0"
         );
         fs::write(&path, base).unwrap();
         let row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":6,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n完整内容\n</USER_REQUEST>"});
         let expected = text_input("完整内容");
-        assert_eq!(cursor.inspect(&expected, now), None, "基线本身不是接收证据");
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &expected,
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .is_empty(),
+            "基线本身不是接收证据"
+        );
         fs::write(&path, format!("{base}{row}")).unwrap();
-        assert_eq!(cursor.inspect(&expected, now), None, "不能读半行");
+        let partial = lookup_single(
+            &source,
+            &mut Some(cursor.clone()),
+            &expected,
+            now,
+            TranscriptOrigin::Existing,
+        );
+        assert!(
+            partial.matched.is_empty() && !partial.read_complete,
+            "不能读半行"
+        );
         fs::write(&path, format!("{base}{row}\n")).unwrap();
-        assert_eq!(cursor.inspect(&expected, now), Some(true));
-        assert_eq!(cursor.inspect(&text_input("内容"), now), Some(false));
         assert_eq!(
-            fresh.inspect(&expected, now),
-            Some(false),
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &expected,
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .len(),
+            1
+        );
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(cursor.clone()),
+                &text_input("内容"),
+                now,
+                TranscriptOrigin::Existing
+            )
+            .matched
+            .is_empty()
+        );
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(fresh.clone()),
+                &expected,
+                now,
+                TranscriptOrigin::FreshNew
+            )
+            .matched
+            .is_empty(),
             "全新 session/new 不认非零起始步骤"
         );
-        // `session/fork` 创建的分支/侧边会话首条自有消息从父会话 step_index 续编（如 step=24），允许首行非零。
         let forked_row = json!({
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
@@ -1350,28 +2056,79 @@ mod tests {
             "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n/learn is a [Slash Command]:\n<LEARN>...</LEARN>\n</ADDITIONAL_METADATA>",
         });
         fs::write(&path, format!("{forked_row}\n")).unwrap();
-        assert_eq!(
-            fresh.inspect(&text_input("/learn"), now),
-            Some(false),
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(fresh.clone()),
+                &text_input("/learn"),
+                now,
+                TranscriptOrigin::FreshNew
+            )
+            .matched
+            .is_empty(),
             "普通新会话仍拒绝 step=24"
         );
+        let mut forked_cur = Some(forked_fresh.clone());
         assert_eq!(
-            forked_fresh.inspect(&text_input("/learn"), now),
-            Some(true),
+            lookup_single(
+                &source,
+                &mut forked_cur,
+                &text_input("/learn"),
+                now,
+                TranscriptOrigin::ForkedFromParent
+            )
+            .matched
+            .len(),
+            1,
             "分支/侧边会话首条自有斜杠消息应通过 step=24 严格原文核对"
         );
-        // 后续行仍须严格递增（即使首行放行了非零起始步）。
-        let dup_step_follow = json!({
+        // 阶段 0.6 返工 T15（恢复 cf6d8987c 原有步号重复校验）：
+        // 即使首行放行了非零起始步（step=24），后续行仍须严格递增，步号重复（step=24）的后续输入必须拒绝匹配；
+        // 注：按阶段 0.6 第 2.1 节“已生效：原生记录里找到这条；其他记录和它无关跳过”，同一批中跟在已合法命中
+        // USER_INPUT(step=24) 后面的无关 MODEL 行不再回滚前一条已命中的输入，但非递增步号本身绝不放行。
+        let dup_step_follow_user = json!({
+            "step_index": 24,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n重复步号输入\n</USER_REQUEST>",
+        });
+        fs::write(&path, format!("{forked_row}\n{dup_step_follow_user}\n")).unwrap();
+        assert!(
+            lookup_single(
+                &source,
+                &mut forked_cur,
+                &text_input("重复步号输入"),
+                now,
+                TranscriptOrigin::ForkedFromParent
+            )
+            .matched
+            .is_empty(),
+            "分支首行之后非递增步骤（重复 step=24）仍必须拒绝"
+        );
+        let dup_step_model_then_user = json!({
             "step_index": 24,
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
         });
-        fs::write(&path, format!("{forked_row}\n{dup_step_follow}\n")).unwrap();
-        assert_eq!(
-            forked_fresh.inspect(&text_input("/learn"), now),
-            Some(false),
-            "分支首行之后非递增步骤仍必须拒绝"
+        fs::write(
+            &path,
+            format!("{dup_step_model_then_user}\n{dup_step_follow_user}\n"),
+        )
+        .unwrap();
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(forked_fresh),
+                &text_input("重复步号输入"),
+                now,
+                TranscriptOrigin::ForkedFromParent
+            )
+            .matched
+            .is_empty(),
+            "分支首行（step=24）之后紧跟同 step=24 的后续用户输入仍必须拒绝"
         );
         fs::write(&path, format!("{base}{row}\n")).unwrap();
         for (key, value) in [
@@ -1388,60 +2145,124 @@ mod tests {
             let mut changed = row.clone();
             changed[key] = value;
             fs::write(&path, format!("{base}{changed}\n")).unwrap();
-            assert_eq!(cursor.inspect(&expected, now), Some(false), "{key}");
+            assert!(
+                lookup_single(
+                    &source,
+                    &mut Some(cursor.clone()),
+                    &expected,
+                    now,
+                    TranscriptOrigin::Existing
+                )
+                .matched
+                .is_empty(),
+                "{key}"
+            );
         }
+        // 已归属 step_index 不会重复匹配同一行。
+        fs::write(&path, format!("{base}{row}\n")).unwrap();
+        let claimed = HashSet::from([6u64]);
+        let targets = vec![exact_target("item-1", "完整内容", 0, now)];
+        assert!(
+            source
+                .lookup_inputs(
+                    &mut Some(cursor.clone()),
+                    &targets,
+                    LookupOptions {
+                        claimed_steps: &claimed,
+                        origin: TranscriptOrigin::Existing,
+                        initial_skip: None,
+                        full_rescan_from_since: false,
+                        expect_existing_transcript: false,
+                        timing: None,
+                    },
+                )
+                .matched
+                .is_empty(),
+            "已归属的 step_index=6 必须被跳过"
+        );
+        // 阶段 0.6 第 2.1 节“怎样算同一条”：原 cf6d8987c “多条新输入不猜归属返回 Some(false)”不再适用；
+        // 新规则要求几条同文输入按交付次序一一对应，只读到一条时只算第一条。
+        let empty_steps = HashSet::new();
+        let existing_opts = || LookupOptions {
+            claimed_steps: &empty_steps,
+            origin: TranscriptOrigin::Existing,
+            initial_skip: None,
+            full_rescan_from_since: false,
+            expect_existing_transcript: false,
+            timing: None,
+        };
+        let two_same_targets = vec![
+            exact_target("same-1", "完整内容", 0, now),
+            exact_target("same-2", "完整内容", 0, now),
+        ];
+        let one_row_out = source.lookup_inputs(
+            &mut Some(cursor.clone()),
+            &two_same_targets,
+            existing_opts(),
+        );
+        assert_eq!(one_row_out.matched.len(), 1);
+        assert_eq!(one_row_out.matched[0].item_id, "same-1");
+        assert_eq!(one_row_out.matched[0].step_index, 6);
         let mut second = row.clone();
         second["step_index"] = json!(7);
         fs::write(&path, format!("{base}{row}\n{second}\n")).unwrap();
-        assert_eq!(
-            cursor.inspect(&expected, now),
-            Some(false),
-            "多条新输入不猜归属"
+        let two_rows_out = source.lookup_inputs(
+            &mut Some(cursor.clone()),
+            &two_same_targets,
+            existing_opts(),
         );
+        assert_eq!(two_rows_out.matched.len(), 2);
+        assert_eq!(two_rows_out.matched[0].item_id, "same-1");
+        assert_eq!(two_rows_out.matched[0].step_index, 6);
+        assert_eq!(two_rows_out.matched[1].item_id, "same-2");
+        assert_eq!(two_rows_out.matched[1].step_index, 7);
+        // 阶段 0.6 第 2.1 节第 4 条“按消息本身找，不依赖某一次读到的起点，起点失效时往回读到交给 CLI 时刻前 60 秒”：
+        // 原 cf6d8987c “历史锚点变化返回 Some(false)”不再适用；锚点变化后自动回扫重建起点继续按消息本身命中。
         fs::write(&path, format!("{}{row}\n", base.replace('5', "4"))).unwrap();
-        assert_eq!(
-            cursor.inspect(&expected, now),
-            Some(false),
-            "即使长度相同也不能跨历史改写"
+        let rebuilt_out = lookup_single(
+            &source,
+            &mut Some(cursor),
+            &expected,
+            now,
+            TranscriptOrigin::Existing,
         );
+        assert_eq!(rebuilt_out.matched.len(), 1);
+        assert_eq!(rebuilt_out.matched[0].step_index, 6);
         let mut first = row;
         first["step_index"] = json!(0);
         fs::write(&path, format!("{first}\n")).unwrap();
-        assert_eq!(fresh.inspect(&expected, now), Some(true));
+        assert_eq!(
+            lookup_single(
+                &source,
+                &mut Some(fresh),
+                &expected,
+                now,
+                TranscriptOrigin::FreshNew
+            )
+            .matched
+            .len(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn agy_steering_promotion_rolls_past_large_model_records_and_matches_consecutive_steers()
     {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
-        let path = dir.path().join(&source.relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
-        fs::write(&path, base).unwrap();
-        let mut cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let (_dir, source, path, base, baseline) = existing_transcript_fixture().await;
+        let mut cursor = Some(baseline);
         let now = elves_core::now_ms();
         let targets = vec![
-            PendingSteeringTarget {
-                item_id: "turn-1-steer-q1".into(),
-                matcher: PromotionMatcher::Exact(text_input("第一条引导")),
-                dispatched_at: now,
-            },
-            PendingSteeringTarget {
-                item_id: "turn-1-steer-q2".into(),
-                matcher: PromotionMatcher::Exact(text_input("第二条引导")),
-                dispatched_at: now,
-            },
+            exact_target("turn-1-steer-q1", "第一条引导", 0, now),
+            exact_target("turn-1-steer-q2", "第二条引导", 0, now),
         ];
-        // 追加超过 READ_LIMIT (256KB) 的大 MODEL 记录、CHECKPOINT 与 ERROR_MESSAGE，验证游标安全滚动而不误拒。
-        let large_text = "x".repeat(READ_LIMIT + 64 * 1024);
-        let big_model = json!({
+        // 追加超过 PROMOTION_SCAN_LIMIT (4 MiB) 的超大单行 MODEL 记录与 CHECKPOINT，验证流式跳过而不停止查找（R2）。
+        let huge_text = "x".repeat(PROMOTION_SCAN_LIMIT + 128 * 1024);
+        let huge_model = json!({
             "step_index": 6,
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
-            "content": large_text,
+            "content": huge_text,
         });
         let checkpoint = json!({
             "step_index": 7,
@@ -1450,21 +2271,23 @@ mod tests {
         });
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            writeln!(file, "{big_model}").unwrap();
+            writeln!(file, "{huge_model}").unwrap();
             writeln!(file, "{checkpoint}").unwrap();
         }
-        assert_eq!(
-            cursor.inspect_steering_promotion(&targets),
-            PromotionScan::Pending
-        );
-        // 游标已滚动越过大记录，再次无新写入直接命中元数据快速返回 Pending。
-        assert_eq!(cursor.step, Some(7));
-        assert_eq!(
-            cursor.inspect_steering_promotion(&targets),
-            PromotionScan::Pending
-        );
+        let empty_steps = HashSet::new();
+        let existing_opts = || LookupOptions {
+            claimed_steps: &empty_steps,
+            origin: TranscriptOrigin::Existing,
+            initial_skip: None,
+            full_rescan_from_since: false,
+            expect_existing_transcript: false,
+            timing: None,
+        };
+        let scan1 = source.lookup_inputs(&mut cursor, &targets, existing_opts());
+        assert!(scan1.matched.is_empty() && !scan1.io_error);
+        assert_eq!(cursor.as_ref().unwrap().step, Some(7));
 
-        // 连续落盘两条引导，应按顺序一并命中。
+        // 连续落盘两条引导，应按顺序一并命中并携带各自 step_index。
         let steer1 = json!({
             "step_index": 8,
             "source": "USER_EXPLICIT",
@@ -1486,13 +2309,14 @@ mod tests {
             writeln!(file, "{steer1}").unwrap();
             writeln!(file, "{steer2}").unwrap();
         }
-        assert_eq!(
-            cursor.inspect_steering_promotion(&targets),
-            PromotionScan::Matched(vec!["turn-1-steer-q1".into(), "turn-1-steer-q2".into()])
-        );
-        assert_eq!(cursor.step, Some(9));
+        let scan2 = source.lookup_inputs(&mut cursor, &targets, existing_opts());
+        let ids: Vec<&str> = scan2.matched.iter().map(|m| m.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["turn-1-steer-q1", "turn-1-steer-q2"]);
+        assert_eq!(scan2.matched[0].step_index, 8);
+        assert_eq!(scan2.matched[1].step_index, 9);
+        assert_eq!(cursor.as_ref().unwrap().step, Some(9));
 
-        // 遇到未知 USER_INPUT 时拒绝盲跳过并停止扫描。
+        // 阶段 0.6-1：遇到非本条的陌生 USER_INPUT 时跳过继续找，不能停止查找。
         let unknown_user = json!({
             "step_index": 10,
             "source": "USER_EXPLICIT",
@@ -1501,19 +2325,36 @@ mod tests {
             "created_at": chrono::Utc::now().to_rfc3339(),
             "content": "<USER_REQUEST>\n陌生外部输入\n</USER_REQUEST>",
         });
+        let steer3 = json!({
+            "step_index": 11,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n第三条引导\n</USER_REQUEST>",
+        });
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
             writeln!(file, "{unknown_user}").unwrap();
+            writeln!(file, "{steer3}").unwrap();
         }
-        let target3 = vec![PendingSteeringTarget {
-            item_id: "turn-1-steer-q3".into(),
-            matcher: PromotionMatcher::Exact(text_input("第三条引导")),
-            dispatched_at: now,
-        }];
-        assert_eq!(
-            cursor.inspect_steering_promotion(&target3),
-            PromotionScan::Stop
+        let target3 = vec![exact_target("turn-1-steer-q3", "第三条引导", 0, now)];
+        let scan3 = source.lookup_inputs(
+            &mut cursor,
+            &target3,
+            LookupOptions {
+                claimed_steps: &HashSet::new(),
+                origin: TranscriptOrigin::Existing,
+                initial_skip: None,
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            },
         );
+        assert_eq!(scan3.matched.len(), 1);
+        assert_eq!(scan3.matched[0].item_id, "turn-1-steer-q3");
+        assert_eq!(scan3.matched[0].step_index, 11);
+        assert_eq!(cursor.as_ref().unwrap().step, Some(11));
 
         // Exact 严格优先于 Fallback：即使队首存在一个宽泛斜杠 Fallback，精确文字引导仍命中自身而非被窃取。
         let dir2 = tempfile::tempdir().unwrap();
@@ -1521,21 +2362,23 @@ mod tests {
         let path2 = dir2.path().join(&source2.relative);
         fs::create_dir_all(path2.parent().unwrap()).unwrap();
         fs::write(&path2, base).unwrap();
-        let mut cursor2 = source2.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let mut cursor2 = Some(
+            source2
+                .clone()
+                .baseline(TranscriptOrigin::Existing)
+                .await
+                .unwrap(),
+        );
         let mixed_targets = vec![
-            PendingSteeringTarget {
+            InputLookupTarget {
                 item_id: "turn-1-steer-slash".into(),
-                matcher: PromotionMatcher::Fallback {
+                matcher: InputMatcher::Fallback {
                     expected_text: Some("/review".into()),
                     media_count: 0,
                 },
                 dispatched_at: now,
             },
-            PendingSteeringTarget {
-                item_id: "turn-1-steer-exact".into(),
-                matcher: PromotionMatcher::Exact(text_input("精确文字引导")),
-                dispatched_at: now,
-            },
+            exact_target("turn-1-steer-exact", "精确文字引导", 0, now),
         ];
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path2).unwrap();
@@ -1553,10 +2396,20 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(
-            cursor2.inspect_steering_promotion(&mixed_targets),
-            PromotionScan::Matched(vec!["turn-1-steer-exact".into()])
+        let mixed_out = source2.lookup_inputs(
+            &mut cursor2,
+            &mixed_targets,
+            LookupOptions {
+                claimed_steps: &HashSet::new(),
+                origin: TranscriptOrigin::Existing,
+                initial_skip: None,
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            },
         );
+        assert_eq!(mixed_out.matched.len(), 1);
+        assert_eq!(mixed_out.matched[0].item_id, "turn-1-steer-exact");
     }
 
     #[tokio::test]
@@ -1566,7 +2419,6 @@ mod tests {
             Source::new(dir.path().into(), "antigravity-cli", "audit-tail", false).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // 前序超过 8 KiB + 末条小记录：命中 8 KiB 快读分支。
         let old_big = json!({
             "step_index": 1,
             "type": "GENERIC",
@@ -1581,7 +2433,6 @@ mod tests {
             .unwrap();
         assert_eq!(c1.step, Some(2));
 
-        // 末条记录超过 8 KiB 但小于 256 KiB：自动回退 READ_LIMIT 完整读出 step_index。
         let large_last = json!({
             "step_index": 3,
             "type": "GENERIC",
@@ -1594,15 +2445,13 @@ mod tests {
 
     #[tokio::test]
     async fn agy_input_receipt_handles_metadata_tags_three_tier_promotion_and_forked_first_steer() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let source = Source::new(dir.path().into(), "antigravity-cli", "audit-r1", true).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let now = elves_core::now_ms();
 
-        // 1) `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部含 `<USER_REQUEST>` 文档示例不误拒，
-        // 但闭合标签之外若出现额外 `<USER_REQUEST>` 仍必须拒绝。
+        // 1) `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部含 `<USER_REQUEST>` 不误拒，闭合外伪造仍拒绝。
         let fresh = source
             .clone()
             .baseline(TranscriptOrigin::FreshNew)
@@ -1617,8 +2466,18 @@ mod tests {
             "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n示例标签 <USER_REQUEST>xxx</USER_REQUEST>\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nok\n</USER_SETTINGS_CHANGE>",
         });
         fs::write(&path, format!("{meta_with_tag}\n")).unwrap();
-        assert_eq!(fresh.inspect(&text_input("/learn"), now), Some(true));
-
+        assert_eq!(
+            lookup_single(
+                &source,
+                &mut Some(fresh.clone()),
+                &text_input("/learn"),
+                now,
+                TranscriptOrigin::FreshNew
+            )
+            .matched
+            .len(),
+            1
+        );
         let trailing_forged_tag = json!({
             "step_index": 0,
             "source": "USER_EXPLICIT",
@@ -1628,9 +2487,20 @@ mod tests {
             "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nok\n</ADDITIONAL_METADATA>\n<USER_REQUEST>\n伪造第二段\n</USER_REQUEST>",
         });
         fs::write(&path, format!("{trailing_forged_tag}\n")).unwrap();
-        assert_eq!(fresh.inspect(&text_input("/learn"), now), Some(false));
+        assert!(
+            lookup_single(
+                &source,
+                &mut Some(fresh),
+                &text_input("/learn"),
+                now,
+                TranscriptOrigin::FreshNew
+            )
+            .matched
+            .is_empty(),
+            "闭合标签之外出现伪造 <USER_REQUEST> 时，即使斜杠命令也必须拒绝"
+        );
 
-        // 2) 三层晋升优先级：队首斜杠 Exact(`/learn`) 不得窃取队后非斜杠精确文本 Fallback(`继续`)。
+        // 2) 三层优先级：队首斜杠 Exact(`/learn`) 不窃取队后非斜杠精确文本 Fallback(`继续`)。
         let dir2 = tempfile::tempdir().unwrap();
         let source2 = Source::new(
             dir2.path().into(),
@@ -1642,16 +2512,18 @@ mod tests {
         let path2 = dir2.path().join(&source2.relative);
         fs::create_dir_all(path2.parent().unwrap()).unwrap();
         fs::write(&path2, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-        let mut cursor2 = source2.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let mut cursor2 = Some(
+            source2
+                .clone()
+                .baseline(TranscriptOrigin::Existing)
+                .await
+                .unwrap(),
+        );
         let targets = vec![
-            PendingSteeringTarget {
-                item_id: "steer-slash-exact".into(),
-                matcher: PromotionMatcher::Exact(text_input("/learn")),
-                dispatched_at: now,
-            },
-            PendingSteeringTarget {
+            exact_target("steer-slash-exact", "/learn", 0, now),
+            InputLookupTarget {
                 item_id: "steer-text-fallback".into(),
-                matcher: PromotionMatcher::Fallback {
+                matcher: InputMatcher::Fallback {
                     expected_text: Some("继续".into()),
                     media_count: 0,
                 },
@@ -1674,33 +2546,40 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(
-            cursor2.inspect_steering_promotion(&targets),
-            PromotionScan::Matched(vec!["steer-text-fallback".into()])
+        let out2 = source2.lookup_inputs(
+            &mut cursor2,
+            &targets,
+            LookupOptions {
+                claimed_steps: &HashSet::new(),
+                origin: TranscriptOrigin::Existing,
+                initial_skip: None,
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            },
         );
+        assert_eq!(out2.matched.len(), 1);
+        assert_eq!(out2.matched[0].item_id, "steer-text-fallback");
 
-        // 3) 分支/侧边会话首轮转录尚未建盘时启动引导晋升：
-        // 必须先消费首轮初始 USER_INPUT（step=24）返回 Pending，杜绝斜杠目标在首行假晋升；再落盘引导后命中 step=25。
+        // 3) 分支/侧边首轮未建盘时精确跳过初始 USER_INPUT，再命中后续引导。
         let dir3 = tempfile::tempdir().unwrap();
         let source3 =
             Source::new(dir3.path().into(), "antigravity-cli", "audit-r1-fork", true).unwrap();
         let path3 = dir3.path().join(&source3.relative);
         fs::create_dir_all(path3.parent().unwrap()).unwrap();
         let mut fork_cursor = source3
+            .clone()
             .baseline(TranscriptOrigin::ForkedFromParent)
             .await
             .unwrap();
-        assert!(fork_cursor.is_uninitialized_empty());
-        fork_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
+        let initial_fork = InitialTurnInput {
             text: Some("分支首轮提问".into()),
             media_count: 0,
             strip_side_boundary: false,
-        }));
-        let fork_targets = vec![PendingSteeringTarget {
-            item_id: "steer-fork-1".into(),
-            matcher: PromotionMatcher::Exact(text_input("/learn")),
-            dispatched_at: now,
-        }];
+        };
+        fork_cursor.allow_skip_initial_turn_user_once(Some(initial_fork.clone()));
+        let mut fork_cur_opt = Some(fork_cursor);
+        let fork_targets = vec![exact_target("steer-fork-1", "/learn", 0, now)];
         let initial_row = json!({
             "step_index": 24,
             "source": "USER_EXPLICIT",
@@ -1717,257 +2596,238 @@ mod tests {
             "created_at": chrono::Utc::now().to_rfc3339(),
             "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>",
         });
-        // 仅首轮落盘时不得误晋升斜杠引导，应消费 initial_row 并推进到 step=24 后返回 Pending。
         fs::write(&path3, format!("{initial_row}\n")).unwrap();
-        assert_eq!(
-            fork_cursor.inspect_steering_promotion(&fork_targets),
-            PromotionScan::Pending
+        let empty_fork_claimed = HashSet::new();
+        let fork_opts = || LookupOptions {
+            claimed_steps: &empty_fork_claimed,
+            origin: TranscriptOrigin::ForkedFromParent,
+            initial_skip: Some(&initial_fork),
+            full_rescan_from_since: false,
+            expect_existing_transcript: false,
+            timing: None,
+        };
+        assert!(
+            source3
+                .lookup_inputs(&mut fork_cur_opt, &fork_targets, fork_opts())
+                .matched
+                .is_empty()
         );
-        assert_eq!(fork_cursor.step, Some(24));
-        // 真实引导落盘后才命中并推进到 step=25。
+        assert_eq!(fork_cur_opt.as_ref().unwrap().step, Some(24));
         {
             let mut f = fs::OpenOptions::new().append(true).open(&path3).unwrap();
             writeln!(f, "{steer_row}").unwrap();
         }
-        assert_eq!(
-            fork_cursor.inspect_steering_promotion(&fork_targets),
-            PromotionScan::Matched(vec!["steer-fork-1".into()])
-        );
-        assert_eq!(fork_cursor.step, Some(25));
+        let fork_hit = source3.lookup_inputs(&mut fork_cur_opt, &fork_targets, fork_opts());
+        assert_eq!(fork_hit.matched.len(), 1);
+        assert_eq!(fork_hit.matched[0].step_index, 25);
 
-        // 4) 首轮为纯图片无文本时同样先跳过首轮图片记录，再精确晋升后续纯图片引导。
-        let dir4 = tempfile::tempdir().unwrap();
-        let source4 =
-            Source::new(dir4.path().into(), "antigravity-cli", "audit-r2-img", true).unwrap();
-        let path4 = dir4.path().join(&source4.relative);
-        fs::create_dir_all(path4.parent().unwrap()).unwrap();
-        let mut img_cursor = source4.baseline(TranscriptOrigin::FreshNew).await.unwrap();
-        img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
-            text: None,
-            media_count: 1,
-            strip_side_boundary: false,
-        }));
-        let img_targets = vec![PendingSteeringTarget {
+        struct InitialSkipCase<'a> {
+            session_id: &'a str,
+            origin: TranscriptOrigin,
+            initial_skip: InitialTurnInput,
+            initial_row: Value,
+            expected_initial_step: u64,
+            steer_row: Value,
+            expected_steer_step: u64,
+            expected_item_id: &'a str,
+            targets: &'a [InputLookupTarget],
+        }
+        async fn assert_initial_skip_then_promote(case: InitialSkipCase<'_>) {
+            let dir = tempfile::tempdir().unwrap();
+            let source =
+                Source::new(dir.path().into(), "antigravity-cli", case.session_id, true).unwrap();
+            let path = dir.path().join(&source.relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut cursor = source.clone().baseline(case.origin).await.unwrap();
+            cursor.allow_skip_initial_turn_user_once(Some(case.initial_skip.clone()));
+            let mut cur_opt = Some(cursor);
+            let empty_claimed = HashSet::new();
+            let opts = || LookupOptions {
+                claimed_steps: &empty_claimed,
+                origin: case.origin,
+                initial_skip: Some(&case.initial_skip),
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            };
+            fs::write(&path, format!("{}\n", case.initial_row)).unwrap();
+            assert!(
+                source
+                    .lookup_inputs(&mut cur_opt, case.targets, opts())
+                    .matched
+                    .is_empty()
+            );
+            assert_eq!(
+                cur_opt.as_ref().unwrap().step,
+                Some(case.expected_initial_step)
+            );
+            {
+                let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                writeln!(f, "{}", case.steer_row).unwrap();
+            }
+            let hit = source.lookup_inputs(&mut cur_opt, case.targets, opts());
+            assert_eq!(hit.matched.len(), 1);
+            assert_eq!(hit.matched[0].item_id, case.expected_item_id);
+            assert_eq!(hit.matched[0].step_index, case.expected_steer_step);
+            assert_eq!(
+                cur_opt.as_ref().unwrap().step,
+                Some(case.expected_steer_step)
+            );
+        }
+
+        // 4) 恢复 cf6d8987c 原有用例：首轮为纯图片无文本时同样先跳过首轮图片记录，再精确晋升后续纯图片引导。
+        let img_targets = [InputLookupTarget {
             item_id: "steer-img-1".into(),
-            matcher: PromotionMatcher::Fallback {
+            matcher: InputMatcher::Fallback {
                 expected_text: None,
                 media_count: 1,
             },
             dispatched_at: now,
         }];
-        let initial_img_row = json!({
-            "step_index": 0,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "",
-            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/a.png"}],
-        });
-        let steer_img_row = json!({
-            "step_index": 1,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "",
-            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/b.png"}],
-        });
-        fs::write(&path4, format!("{initial_img_row}\n")).unwrap();
-        assert_eq!(
-            img_cursor.inspect_steering_promotion(&img_targets),
-            PromotionScan::Pending
-        );
-        assert_eq!(img_cursor.step, Some(0));
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&path4).unwrap();
-            writeln!(f, "{steer_img_row}").unwrap();
-        }
-        assert_eq!(
-            img_cursor.inspect_steering_promotion(&img_targets),
-            PromotionScan::Matched(vec!["steer-img-1".into()])
-        );
-        assert_eq!(img_cursor.step, Some(1));
-
-        // 5) AGY 侧边首轮附带 <side_conversation_boundary> 物理分界前缀时，未建盘即发起引导同样精准跳过首轮初始行。
-        let dir5 = tempfile::tempdir().unwrap();
-        let source5 =
-            Source::new(dir5.path().into(), "antigravity-cli", "audit-r3-side", true).unwrap();
-        let path5 = dir5.path().join(&source5.relative);
-        fs::create_dir_all(path5.parent().unwrap()).unwrap();
-        let mut side_cursor = source5
-            .baseline(TranscriptOrigin::ForkedFromParent)
-            .await
-            .unwrap();
-        side_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
-            text: Some("侧边首轮提问".into()),
-            media_count: 0,
-            strip_side_boundary: true,
-        }));
-        let boundary =
-            crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
-        let side_initial_row = json!({
-            "step_index": 30,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": format!("<USER_REQUEST>\n{boundary}\n\n侧边首轮提问\n</USER_REQUEST>"),
-        });
-        let side_steer_row = json!({
-            "step_index": 31,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "<USER_REQUEST>\n追加引导\n</USER_REQUEST>",
-        });
-        let side_targets = vec![PendingSteeringTarget {
-            item_id: "steer-side-1".into(),
-            matcher: PromotionMatcher::Exact(text_input("追加引导")),
-            dispatched_at: now,
-        }];
-        fs::write(&path5, format!("{side_initial_row}\n")).unwrap();
-        assert_eq!(
-            side_cursor.inspect_steering_promotion(&side_targets),
-            PromotionScan::Pending
-        );
-        assert_eq!(side_cursor.step, Some(30));
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&path5).unwrap();
-            writeln!(f, "{side_steer_row}").unwrap();
-        }
-        assert_eq!(
-            side_cursor.inspect_steering_promotion(&side_targets),
-            PromotionScan::Matched(vec!["steer-side-1".into()])
-        );
-        assert_eq!(side_cursor.step, Some(31));
-
-        // 6) AGY 侧边首轮为纯图片（仅附带 <side_conversation_boundary> 文本块）时，
-        // 未建盘即发起引导同样精准跳过首轮带边界图片行并晋升后续引导。
-        let dir6 = tempfile::tempdir().unwrap();
-        let source6 = Source::new(
-            dir6.path().into(),
-            "antigravity-cli",
-            "audit-r4-side-img",
-            true,
-        )
-        .unwrap();
-        let path6 = dir6.path().join(&source6.relative);
-        fs::create_dir_all(path6.parent().unwrap()).unwrap();
-        let mut side_img_cursor = source6
-            .baseline(TranscriptOrigin::ForkedFromParent)
-            .await
-            .unwrap();
-        side_img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
-            text: None,
-            media_count: 1,
-            strip_side_boundary: true,
-        }));
-        let side_img_initial = json!({
-            "step_index": 40,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": format!("<USER_REQUEST>\n{boundary}\n</USER_REQUEST>"),
-            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r4-side-img/.user_uploaded/p.png"}],
-        });
-        let side_img_steer = json!({
-            "step_index": 41,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "<USER_REQUEST>\n看下这张图\n</USER_REQUEST>",
-        });
-        let side_img_targets = vec![PendingSteeringTarget {
-            item_id: "steer-side-img-1".into(),
-            matcher: PromotionMatcher::Exact(text_input("看下这张图")),
-            dispatched_at: now,
-        }];
-        fs::write(&path6, format!("{side_img_initial}\n")).unwrap();
-        assert_eq!(
-            side_img_cursor.inspect_steering_promotion(&side_img_targets),
-            PromotionScan::Pending
-        );
-        assert_eq!(side_img_cursor.step, Some(40));
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&path6).unwrap();
-            writeln!(f, "{side_img_steer}").unwrap();
-        }
-        assert_eq!(
-            side_img_cursor.inspect_steering_promotion(&side_img_targets),
-            PromotionScan::Matched(vec!["steer-side-img-1".into()])
-        );
-        assert_eq!(side_img_cursor.step, Some(41));
-    }
-
-    #[tokio::test]
-    async fn verify_optional_written_and_steering_cases() {
-        let dir = tempfile::tempdir().unwrap();
-        let source =
-            Source::new(dir.path().into(), "antigravity-cli", "verify-opt", false).unwrap();
-        let path = dir.path().join(&source.relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-
-        let make_row = |step: u64, text: &str| {
-            json!({
-                "step_index": step,
+        assert_initial_skip_then_promote(InitialSkipCase {
+            session_id: "audit-r2-img",
+            origin: TranscriptOrigin::FreshNew,
+            initial_skip: InitialTurnInput {
+                text: None,
+                media_count: 1,
+                strip_side_boundary: false,
+            },
+            initial_row: json!({
+                "step_index": 0,
                 "source": "USER_EXPLICIT",
                 "type": "USER_INPUT",
                 "status": "DONE",
                 "created_at": chrono::Utc::now().to_rfc3339(),
-                "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")
-            })
-        };
+                "content": "",
+                "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/a.png"}],
+            }),
+            expected_initial_step: 0,
+            steer_row: json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": "",
+                "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/b.png"}],
+            }),
+            expected_steer_step: 1,
+            expected_item_id: "steer-img-1",
+            targets: &img_targets,
+        })
+        .await;
 
-        assert!(!verify(None, None, elves_core::now_ms(), false).await);
+        // 5) 恢复 cf6d8987c 原有用例：AGY 侧边首轮附带 <side_conversation_boundary> 物理分界前缀时，
+        // 未建盘即发起引导同样精准跳过首轮初始行并晋升后续引导。
+        let boundary =
+            crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
+        let side_text_targets = [exact_target("steer-side-1", "追加引导", 0, now)];
+        assert_initial_skip_then_promote(InitialSkipCase {
+            session_id: "audit-r3-side",
+            origin: TranscriptOrigin::ForkedFromParent,
+            initial_skip: InitialTurnInput {
+                text: Some("侧边首轮提问".into()),
+                media_count: 0,
+                strip_side_boundary: true,
+            },
+            initial_row: json!({
+                "step_index": 30,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{boundary}\n\n侧边首轮提问\n</USER_REQUEST>"),
+            }),
+            expected_initial_step: 30,
+            steer_row: json!({
+                "step_index": 31,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": "<USER_REQUEST>\n追加引导\n</USER_REQUEST>",
+            }),
+            expected_steer_step: 31,
+            expected_item_id: "steer-side-1",
+            targets: &side_text_targets,
+        })
+        .await;
 
-        let mut step = 6_u64;
-        for (written_mode, steering, text, with_model, expected) in [
-            ("drop", false, "未写入", false, false),
-            ("send", false, "普通派发", false, true),
-            ("none", true, "运行中引导", true, true),
-        ] {
-            let cursor = source
-                .clone()
-                .baseline(TranscriptOrigin::Existing)
-                .await
-                .unwrap();
-            let since = elves_core::now_ms();
-            if expected {
-                let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                if with_model {
-                    writeln!(
-                        f,
-                        "{}",
-                        json!({"step_index": step, "source": "MODEL", "type": "GENERIC", "status": "DONE"})
-                    )
-                    .unwrap();
-                    step += 1;
-                }
-                writeln!(f, "{}", make_row(step, text)).unwrap();
-                step += 1;
-            }
-            let written = match written_mode {
-                "none" => None,
-                "drop" => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    drop(tx);
-                    Some(rx)
-                }
-                _ => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(());
-                    Some(rx)
-                }
-            };
-            assert_eq!(
-                verify(Some((cursor, text_input(text))), written, since, steering).await,
-                expected
-            );
-        }
+        // 6) AGY 侧边首轮为纯图片 + 物理分界边界前缀跳过。
+        let side_targets = [exact_target("steer-side-img-1", "看下这张图", 0, now)];
+        assert_initial_skip_then_promote(InitialSkipCase {
+            session_id: "audit-r4-side-img",
+            origin: TranscriptOrigin::ForkedFromParent,
+            initial_skip: InitialTurnInput {
+                text: None,
+                media_count: 1,
+                strip_side_boundary: true,
+            },
+            initial_row: json!({
+                "step_index": 40,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{boundary}\n</USER_REQUEST>"),
+                "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r4-side-img/.user_uploaded/p.png"}],
+            }),
+            expected_initial_step: 40,
+            steer_row: json!({
+                "step_index": 41,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": "<USER_REQUEST>\n看下这张图\n</USER_REQUEST>",
+            }),
+            expected_steer_step: 41,
+            expected_item_id: "steer-side-img-1",
+            targets: &side_targets,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn full_rescan_from_none_cursor_recovers_after_baseline_failure() {
+        // 阶段 0.6-1：即使发出前没有游标（baseline 返回 None），唯一查找函数仍能回扫并找到新写入的 USER_INPUT。
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(dir.path().into(), "antigravity-cli", "recover-1", false).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = elves_core::now_ms();
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"step_index": 5, "type": "PLANNER_RESPONSE"}),
+                json!({
+                    "step_index": 6,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "content": "<USER_REQUEST>\n无基线恢复\n</USER_REQUEST>",
+                })
+            ),
+        )
+        .unwrap();
+        let mut no_cursor: Option<Cursor> = None;
+        let targets = vec![exact_target("item-recover", "无基线恢复", 0, now)];
+        let out = source.lookup_inputs(
+            &mut no_cursor,
+            &targets,
+            LookupOptions {
+                claimed_steps: &HashSet::new(),
+                origin: TranscriptOrigin::Existing,
+                initial_skip: None,
+                full_rescan_from_since: false,
+                expect_existing_transcript: false,
+                timing: None,
+            },
+        );
+        assert_eq!(out.matched.len(), 1);
+        assert_eq!(out.matched[0].step_index, 6);
+        assert!(no_cursor.is_some());
     }
 }

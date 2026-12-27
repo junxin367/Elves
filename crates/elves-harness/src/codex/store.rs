@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::super::HarnessAuthorization;
 use elves_core::now_ms;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Queued {
     pub id: String,
@@ -333,6 +333,9 @@ pub(super) struct Data {
     pub goal_completions: BTreeMap<String, Vec<Value>>,
     /// 只持久保存已观察完整的最后一轮生成计时；重连不能用未完成区间补造历史。
     pub generation_timings: BTreeMap<String, crate::generation_metrics::GenerationTiming>,
+    /// 阶段 0.6：已由 Codex CLI 接收但尚未在原生记录中确认生效的引导消息，持久化以支撑重连/重启后两遍复核。
+    #[serde(default)]
+    pub pending_steerings: BTreeMap<String, Vec<super::steering::PendingSteering>>,
 }
 
 pub(super) struct Store {
@@ -540,6 +543,7 @@ impl Data {
                 let mut view = message.view();
                 if let Some(gate) = self.queue_gates.get(thread_id)
                     && (message.state == "paused" && !message.manual_paused
+                        || message.state == "unknown"
                         || message.state == "queued" && gate.phase == "recovering")
                     && !gate.reason.is_empty()
                 {

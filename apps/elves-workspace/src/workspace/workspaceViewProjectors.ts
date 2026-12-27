@@ -2336,7 +2336,18 @@ function formatClaudeAwaitingStartLabel(nativeDialog: { readonly kind?: string; 
   return `已接收，${waiting}`;
 }
 
-// 按 v0.1.3 基线还原（UIP-0126 / activity-state.js:69-109）：按 turn.durationMs 与起止时间戳推导整轮耗时及运行态计时起点（桌面与手机共用）。
+function resolveFirstUserSentAtMs(items: readonly ThreadTurnItem[]): number | null {
+  for (const item of items) {
+    if (item?.type !== "userMessage") continue;
+    const ts = resolveProjectedMessageSentAtMs(item);
+    if (ts !== undefined) return ts;
+  }
+  return null;
+}
+
+// 按 v0.1.3 基线还原（UIP-0126 / activity-state.js:69-109）并按 T6 收口：
+// 跨轮次一律不用下一轮消息时间；有无最终回答统一复用 protocol/messages/activity-state::finalMessageIndex；
+// 停止、失败及完成轮次依次用自身的 durationMs、turnCompletedAtMs、completedAt（及最终回答时间戳），都没有则不显示用时。
 function resolveTurnActivityTiming(
   turn: ThreadTurnRecord,
   timelineItems: readonly ThreadTurnItem[],
@@ -2347,6 +2358,7 @@ function resolveTurnActivityTiming(
     readonly fallbackStartedAtMs?: number | null;
     readonly nowMs: number;
     readonly nativeDialog?: { readonly kind?: string; readonly state?: string } | null;
+    readonly isDuplicateAgyErrorMessage?: (item: ThreadTurnItem) => boolean;
   },
 ): TurnActivityTiming {
   if (claudeTurnAwaitingStart(turn)) {
@@ -2354,41 +2366,35 @@ function resolveTurnActivityTiming(
     return { live: false, durationMs: null, startedAtMs: null, summaryLabel: formatClaudeAwaitingStartLabel(dialog) };
   }
   const turnRec = turn as Record<string, unknown>;
-  const turnStatus = readTurnStatusString(turn.status);
-  let finalAnswer: ThreadTurnItem | undefined;
-  for (let i = timelineItems.length - 1; i >= 0; i -= 1) {
-    const item = timelineItems[i]!;
-    const rec = item as Record<string, unknown>;
-    if (!isAgentMessageType(item.type) || rec.phase !== "final_answer" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
-    if (visibleAgentText(item, turnRunning)) {
-      finalAnswer = item;
-      break;
-    }
-  }
+  const finalIndex = resolveFinalMessageIndex(turn, timelineItems, turnRunning, options.isDuplicateAgyErrorMessage);
+  const finalAnswer = finalIndex >= 0 ? timelineItems[finalIndex] : undefined;
+  const finalAnswerPhase =
+    typeof (finalAnswer as Record<string, unknown> | undefined)?.phase === "string" ? (finalAnswer as Record<string, unknown>).phase : undefined;
   const passiveRunning = options.passiveRunning === true;
   const started = passiveRunning
     ? resolveActivityTimestampMs(options.passiveStartedAtMs, true)
     : (resolveActivityTimestampMs(turn.turnStartedAtMs, true) ??
       resolveActivityTimestampMs(turnRec.startedAt) ??
+      resolveFirstUserSentAtMs(timelineItems) ??
       (turnRunning ? resolveActivityTimestampMs(options.fallbackStartedAtMs, true) : null));
-  const live = turnRunning && !finalAnswer;
+  const live = turnRunning && !(finalAnswer && finalAnswerPhase === "final_answer");
   let durationMs: number | null = null;
-  if (live || turnStatus !== "interrupted") {
-    if (live && started != null) {
-      durationMs = Math.max(options.nowMs - started, 0);
-    } else if (!live && typeof turnRec.durationMs === "number" && Number.isFinite(turnRec.durationMs) && turnRec.durationMs >= 0) {
-      durationMs = turnRec.durationMs;
-    } else if (!live && started != null) {
-      const finalRec = finalAnswer as Record<string, unknown> | undefined;
-      const finalMeta =
-        finalRec?.messageMetadata && typeof finalRec.messageMetadata === "object" ? (finalRec.messageMetadata as Record<string, unknown>) : null;
-      const completed =
-        resolveActivityTimestampMs(turn.turnCompletedAtMs, true) ??
+  if (live && started != null) {
+    durationMs = Math.max(options.nowMs - started, 0);
+  } else if (!live && typeof turnRec.durationMs === "number" && Number.isFinite(turnRec.durationMs) && turnRec.durationMs >= 0) {
+    durationMs = turnRec.durationMs;
+  } else if (!live && started != null) {
+    const stoppedOrFailed = turn.status === "interrupted" || turn.status === "failed";
+    const finalRec = finalAnswer as Record<string, unknown> | undefined;
+    const finalMeta = finalRec?.messageMetadata && typeof finalRec.messageMetadata === "object" ? (finalRec.messageMetadata as Record<string, unknown>) : null;
+    // T6 / R7：停止或失败轮次只按自身 durationMs / turnCompletedAtMs / completedAt 算用时，绝不回退到 T16 半截回答的 startedAtMs。
+    const completed = stoppedOrFailed
+      ? (resolveActivityTimestampMs(turn.turnCompletedAtMs, true) ?? resolveActivityTimestampMs(turnRec.completedAt))
+      : (resolveActivityTimestampMs(turn.turnCompletedAtMs, true) ??
         resolveActivityTimestampMs(turnRec.completedAt) ??
-        resolveActivityTimestampMs(finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
-      if (completed != null && completed >= started) {
-        durationMs = completed - started;
-      }
+        resolveActivityTimestampMs(finalRec?.completedAtMs ?? finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true));
+    if (completed != null && completed >= started) {
+      durationMs = completed - started;
     }
   }
   return { live, durationMs, startedAtMs: live ? started : null, summaryLabel: null };
@@ -3242,6 +3248,37 @@ function isStandaloneCompactionTurn(turn: ThreadTurnRecord | null | undefined, t
   );
 }
 
+function buildPendingThinkingActivityItem(turnId: string): ExtendedTranscriptItem {
+  // 复用 `${turn.id}:pending-thinking` 节点：待生效引导转正进入正式时间线后，
+  // 原位置无缝由上方空活动占位接手并平滑升级为下一步真实思考/工具组，零布局跳动。（LP-0051 按 6072e9be6 恢复）
+  const pendingThinkingKey = `${turnId}:pending-thinking`;
+  return {
+    id: pendingThinkingKey,
+    role: "activity",
+    text: "",
+    turnId,
+    activityKey: pendingThinkingKey,
+    activityGroupId: pendingThinkingKey,
+    activitySteps: [],
+    activityEntries: [],
+    activityRunning: true,
+    activityDurationMs: null,
+    activityStartedAtMs: null,
+    activityCollapsible: false,
+    activityShowSummary: false,
+    activitySummaryLabel: null,
+    activityWorkCount: 0,
+    activityDeferWorkingBelow: false,
+  };
+}
+
+function isStandalonePendingSteeringTurn(turn: ThreadTurnRecord | null | undefined): boolean {
+  const visibleItems = (turn?.items ?? []).filter((raw): raw is ThreadTurnItem =>
+    Boolean(raw && (raw.remotePendingInput !== true || raw.remoteConfirmedInput === true)),
+  );
+  return visibleItems.length > 0 && visibleItems.every(item => item.type === "userMessage" && item.pendingSteering === true);
+}
+
 export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): ExtendedTranscriptItem[] {
   const items: ExtendedTranscriptItem[] = [];
   const rawTurnList = turns ?? [];
@@ -3265,7 +3302,8 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   const isClaudeSession = options?.backend === "claude";
   const nowMs = options?.nowMs ?? Date.now();
   // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
-  // 用户要求（2026-12-23 / 2026-12-24）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）与纯上下文压缩独立合成轮次均不顶替真实轮次，
+  // 用户要求（2026-12-23 / 2026-12-24 / 阶段 0.6-6）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）、
+  // 纯待生效引导末轮（如 Claude 待生效引导自成一轮且带 pendingSteering: true）与纯上下文压缩独立合成轮次均不顶替真实轮次，
   // 保持上一真实轮次的 running / 重试门禁 / Claude sessionPlan 归属稳定。
   let lastRealTurnIndex = -1;
   let hasRealInProgressTurn = false;
@@ -3275,6 +3313,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       candidate &&
       candidate.pendingUserMessageAdmission !== true &&
       !isVirtualSentTurn(candidate) &&
+      !isStandalonePendingSteeringTurn(candidate) &&
       !isStandaloneCompactionTurn(candidate, options?.transcriptEvents)
     ) {
       if (lastRealTurnIndex < 0) lastRealTurnIndex = i;
@@ -3284,6 +3323,20 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     }
   }
   if (lastRealTurnIndex < 0) lastRealTurnIndex = turnList.length - 1;
+  const sessionRunningForPendingSteering = options?.threadRunning !== false && (hasRealInProgressTurn || options?.threadRunning === true);
+  const trailingPendingSteeringIndices = new Set<number>();
+  let lastTrailingPendingSteeringIndex = -1;
+  if (sessionRunningForPendingSteering) {
+    for (let i = lastRealTurnIndex + 1; i < turnList.length; i += 1) {
+      if (isStandalonePendingSteeringTurn(turnList[i])) {
+        trailingPendingSteeringIndices.add(i);
+        lastTrailingPendingSteeringIndex = i;
+      }
+    }
+  }
+  const hasTrailingStandalonePendingSteering = trailingPendingSteeringIndices.size > 0;
+  let deferredClaudePlanItem: ExtendedTranscriptItem | null = null;
+  let lastRealTurnHasActiveCompaction = false;
   const forkGateProvided = options?.forkGate !== undefined;
   const threadForkAllowedNow = forkGateProvided
     ? evaluateThreadForkGuard({
@@ -3309,6 +3362,26 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     );
     const turnStatus = readTurnStatusString(turn.status);
     const isLastRealTurn = turnIndex === lastRealTurnIndex;
+    // 阶段 0.6-6：Claude 待生效引导作为最后一轮（带 pendingSteering: true）时，直接渲染在正文最底部与“正在思考”之上，
+    // 保持前序真实运行轮持续展示进行中步骤并由底部承接单一 pending-thinking 指示器。
+    if (trailingPendingSteeringIndices.has(turnIndex)) {
+      for (const pendingItem of rawItems) {
+        items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd, options?.backend));
+      }
+      if (
+        turnIndex === lastTrailingPendingSteeringIndex &&
+        sessionRunningForPendingSteering &&
+        !suppressWorkingPlaceholder &&
+        !lastRealTurnHasActiveCompaction
+      ) {
+        items.push(buildPendingThinkingActivityItem(turn.id));
+      }
+      if (turnIndex === lastTrailingPendingSteeringIndex && deferredClaudePlanItem) {
+        items.push(deferredClaudePlanItem);
+        deferredClaudePlanItem = null;
+      }
+      continue;
+    }
     // 用户要求兼容 Antigravity 原生异步唤醒（主 session/prompt 返回后由后台任务/子代理唤醒续跑）：
     // 后端保留末轮原终态，经 Conversation::view 与 thread/status/changed 下发权威 passiveActiveTurnId / passiveStartedAtMs；
     // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。（LP-0565 按 6072e9be6 恢复）
@@ -3356,8 +3429,11 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       return rec.completed !== true && !Number.isFinite(rec.completedAtMs) && !["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
     });
     const effectiveSuppressWorkingPlaceholder = suppressWorkingPlaceholder || hasActiveCompactionInTurn;
+    if (isLastRealTurn) lastRealTurnHasActiveCompaction = hasActiveCompactionInTurn;
     const awaitingClaude = isLastRealTurn && claudeTurnAwaitingStart(turn);
     const turnEditedFiles = new Map<string, TurnEditedFileAccumulator>();
+    const effectivePendingSteeringsCount =
+      pendingSteerings.length + (isLastRealTurn && hasTrailingStandalonePendingSteering ? trailingPendingSteeringIndices.size : 0);
 
     // 统一按轮内响应波次分段投影（覆盖 Antigravity 被动唤醒、Codex turn/steer 同轮引导与多段 final_answer/async、Claude 同轮 Stop Hook 续跑）：
     // 已封口的前序波次独立保留各自的折叠「用时」分组与外部主回复（零回缩、保留复制栏），最末活跃波次独立计算运行态计时（同步修复 UI-020）。
@@ -3375,7 +3451,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       hasHistoryLoad,
       itemsNextCursor,
       historyGap,
-      pendingSteeringsCount: pendingSteerings.length,
+      pendingSteeringsCount: effectivePendingSteeringsCount,
       effectiveSuppressWorkingPlaceholder,
       deps: {
         isDuplicateAgyErrorMessage,
@@ -3407,6 +3483,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
             fallbackStartedAtMs,
             nowMs,
             nativeDialog: resolveOptionNativeDialog(options),
+            isDuplicateAgyErrorMessage,
           }),
         computeCanForkForFinalItem: finalRaw => {
           if (!forkGateProvided) return undefined;
@@ -3502,27 +3579,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd, options?.backend));
       }
       if (turnRunning && !effectiveSuppressWorkingPlaceholder) {
-        // 复用 `${turn.id}:pending-thinking` 节点：待生效引导转正进入正式时间线后，
-        // 原位置无缝由上方空活动占位接手并平滑升级为下一步真实思考/工具组，零布局跳动。（LP-0051 按 6072e9be6 恢复）
-        const pendingThinkingKey = `${turn.id}:pending-thinking`;
-        items.push({
-          id: pendingThinkingKey,
-          role: "activity",
-          text: "",
-          turnId: turn.id,
-          activityKey: pendingThinkingKey,
-          activityGroupId: pendingThinkingKey,
-          activitySteps: [],
-          activityEntries: [],
-          activityRunning: true,
-          activityDurationMs: null,
-          activityStartedAtMs: null,
-          activityCollapsible: false,
-          activityShowSummary: false,
-          activitySummaryLabel: null,
-          activityWorkCount: 0,
-          activityDeferWorkingBelow: false,
-        });
+        items.push(buildPendingThinkingActivityItem(turn.id));
       }
     }
 
@@ -3539,14 +3596,19 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       : turn.plan;
     const planSteps = normalizeTurnPlanSteps(rawPlan);
     if (planSteps.length > 0) {
-      items.push({
+      const planItem: ExtendedTranscriptItem = {
         id: `${turn.id}-turn-plan`,
         role: "turn_plan",
         turnId: turn.id,
         text: "",
         turnPlan: planSteps,
         turnPlanKey: isClaudeSession ? "claude-session" : turn.id,
-      });
+      };
+      if (isClaudeSession && isLastRealTurn && hasTrailingStandalonePendingSteering) {
+        deferredClaudePlanItem = planItem;
+      } else {
+        items.push(planItem);
+      }
     }
 
     for (const trailing of afterTurnEvents) {

@@ -1021,7 +1021,12 @@ export function mergeHistoryTurn(
     items,
     ...(newer ? { status: current.status, error: current.error } : {}),
   });
-  if (withImg.status !== "inProgress" && Array.isArray(withImg.items) && withImg.items.some((entry: any) => entry?.pendingSteering === true)) {
+  if (
+    withImg.status !== "inProgress" &&
+    withImg.status !== "pending" &&
+    Array.isArray(withImg.items) &&
+    withImg.items.some((entry: any) => entry?.pendingSteering === true)
+  ) {
     withImg.items = withImg.items.map(clearPendingSteeringFlag);
   }
   const stableItems: any = preserveUnchangedHistoryItems(originalItems, withImg.items);

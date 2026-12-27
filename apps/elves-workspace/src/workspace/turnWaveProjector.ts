@@ -206,6 +206,13 @@ function splitEntriesIntoWaves(entries: readonly IndexedTurnItem[], params: Proj
   return waves.length > 0 ? waves : [[]];
 }
 
+function resolveUserItemSentAtMs(raw: ThreadTurnItem | null | undefined): number | null {
+  if (!raw || raw.type !== "userMessage") return null;
+  const rec = raw as Record<string, unknown>;
+  const meta = rec.messageMetadata && typeof rec.messageMetadata === "object" ? (rec.messageMetadata as Record<string, unknown>) : null;
+  return normalizeTsMs(rec.sentAtMs ?? meta?.sentAtMs ?? rec.createdAtMs ?? meta?.createdAtMs, true);
+}
+
 function resolveWaveStartMs(waveEntries: readonly IndexedTurnItem[], isFirstWave: boolean, turn: ThreadTurnRecord): number | null {
   if (isFirstWave) {
     const turnRec = turn as Record<string, unknown>;
@@ -214,21 +221,32 @@ function resolveWaveStartMs(waveEntries: readonly IndexedTurnItem[], isFirstWave
   }
   for (const { raw } of waveEntries) {
     const rec = raw as Record<string, unknown>;
-    const ts = normalizeTsMs(rec.startedAtMs ?? rec.toolCallAtMs ?? rec.sentAtMs ?? rec.completedAtMs, true);
+    const meta = rec.messageMetadata && typeof rec.messageMetadata === "object" ? (rec.messageMetadata as Record<string, unknown>) : null;
+    const ts = normalizeTsMs(rec.startedAtMs ?? rec.toolCallAtMs ?? rec.sentAtMs ?? meta?.sentAtMs ?? rec.completedAtMs, true);
     if (ts != null) return ts;
   }
   return null;
 }
 
-function resolveWaveEndMs(finalItem: ThreadTurnItem | null, isLastWave: boolean, turn: ThreadTurnRecord): number | null {
+function resolveWaveEndMs(finalItem: ThreadTurnItem | null, isLastWave: boolean, turn: ThreadTurnRecord, nextUserSentAtMs: number | null): number | null {
   const finalRec = finalItem as Record<string, unknown> | null;
   const finalMeta = finalRec?.messageMetadata && typeof finalRec.messageMetadata === "object" ? (finalRec.messageMetadata as Record<string, unknown>) : null;
-  const itemTs = normalizeTsMs(finalRec?.completedAtMs ?? finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
-  if (itemTs != null) return itemTs;
   if (isLastWave) {
     const turnRec = turn as Record<string, unknown>;
-    return normalizeTsMs(turn.turnCompletedAtMs, true) ?? normalizeTsMs(turnRec.completedAt);
+    const turnStatus = readOptStr(turn.status);
+    const turnEndMs = normalizeTsMs(turn.turnCompletedAtMs, true) ?? normalizeTsMs(turnRec.completedAt);
+    // T6 / R7：停止或失败轮次只使用轮次自身结束时间，绝不回退到 T16 半截回答的 startedAtMs；
+    // 正常完成轮次优先用回答完成时刻或轮次结束时刻，避免 finalItem.startedAtMs 遮蔽 turnCompletedAtMs。
+    if (turnStatus === "interrupted" || turnStatus === "failed") {
+      return turnEndMs;
+    }
+    return normalizeTsMs(finalRec?.completedAtMs, true) ?? turnEndMs ?? normalizeTsMs(finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
   }
+  const itemTs = normalizeTsMs(finalRec?.completedAtMs ?? finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
+  if (itemTs != null) return itemTs;
+  // 同一轮内部被下一波次引导截断、没有最终回答的一段，用同轮下一条用户消息的 sentAtMs 当结束时刻；
+  // 跨轮次一律不借用下一轮用户消息的时间（T6）。
+  if (finalItem == null && nextUserSentAtMs != null) return nextUserSentAtMs;
   return null;
 }
 
@@ -237,11 +255,11 @@ function resolveMultiWaveTiming(
   waveIndex: number,
   isLastWave: boolean,
   waveRunning: boolean,
-  waveStatus: string,
   waveFinalItem: ThreadTurnItem | null,
+  nextUserSentAtMs: number | null,
   params: ProjectTurnWavesParams,
 ): WaveTimingSnapshot {
-  const { turn, passiveAgyRunning, passiveStartedAtMs, fallbackStartedAtMs, nowMs, deps } = params;
+  const { turn, passiveAgyRunning, passiveStartedAtMs, fallbackStartedAtMs, nowMs } = params;
   const finalRec = waveFinalItem as Record<string, unknown> | null;
   const explicitWaveDur = readNonNegMs(finalRec?.waveDurationMs);
 
@@ -254,37 +272,28 @@ function resolveMultiWaveTiming(
       return { live: false, durationMs: turnDur, startedAtMs: null, summaryLabel: null };
     }
     const startMs = resolveWaveStartMs(waveEntries, waveIndex === 0, turn);
-    const endMs = resolveWaveEndMs(waveFinalItem, false, turn);
+    const endMs = resolveWaveEndMs(waveFinalItem, false, turn, nextUserSentAtMs);
     const durationMs = startMs != null && endMs != null && endMs >= startMs ? endMs - startMs : null;
     return { live: false, durationMs, startedAtMs: null, summaryLabel: null };
   }
 
-  let hasWaveFinalAnswer = false;
-  for (let i = waveEntries.length - 1; i >= 0; i -= 1) {
-    const cand = waveEntries[i]!.raw;
-    const rec = cand as Record<string, unknown>;
-    if (!isAgentMsgType(cand.type) || rec.phase !== "final_answer" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
-    if (deps.visibleAgentText(cand, waveRunning)) {
-      hasWaveFinalAnswer = true;
-      break;
-    }
-  }
+  // 有无最终回答统一复用 protocol/messages/activity-state::finalMessageIndex（经 waveFinalItem 传入），不再手写第二份判断。
+  const hasFinalAnswerPhase = readOptStr(finalRec?.phase) === "final_answer";
   const started = passiveAgyRunning
     ? normalizeTsMs(passiveStartedAtMs, true)
     : (resolveWaveStartMs(waveEntries, waveIndex === 0, turn) ??
       normalizeTsMs(turn.turnStartedAtMs, true) ??
       (waveRunning ? normalizeTsMs(fallbackStartedAtMs, true) : null));
-  const live = waveRunning && !hasWaveFinalAnswer;
+  const live = waveRunning && !(waveFinalItem != null && hasFinalAnswerPhase);
   let durationMs: number | null = null;
-  if (live || waveStatus !== "interrupted") {
-    if (live && started != null) {
-      durationMs = Math.max(nowMs - started, 0);
-    } else if (!live && explicitWaveDur != null) {
-      durationMs = explicitWaveDur;
-    } else if (!live && started != null) {
-      const endMs = resolveWaveEndMs(waveFinalItem, true, turn);
-      if (endMs != null && endMs >= started) durationMs = endMs - started;
-    }
+  // 末波（含停止、失败与 Codex 同轮引导的最后一段）只用自身或本轮结束时间，绝不借用下一轮消息时间；算不出则留空。
+  if (live && started != null) {
+    durationMs = Math.max(nowMs - started, 0);
+  } else if (!live && explicitWaveDur != null) {
+    durationMs = explicitWaveDur;
+  } else if (!live && started != null) {
+    const endMs = resolveWaveEndMs(waveFinalItem, true, turn, null);
+    if (endMs != null && endMs >= started) durationMs = endMs - started;
   }
   return { live, durationMs, startedAtMs: live ? started : null, summaryLabel: null };
 }
@@ -309,6 +318,7 @@ interface SingleWaveRenderContext {
   readonly isMultiWave: boolean;
   readonly isLastWave: boolean;
   readonly historyGapTarget: number;
+  readonly nextUserSentAtMs: number | null;
   readonly params: ProjectTurnWavesParams;
   activitySeq: number;
   usedPendingThinkingKey: boolean;
@@ -360,7 +370,7 @@ function projectSingleWaveSegment(
   const finalPhase = readOptStr((finalItem as Record<string, unknown> | null)?.phase);
   const waveCollapsible = waveFinalIndex >= 0 && waveStatus !== "interrupted" && finalPhase !== "commentary" && (!waveRunning || finalPhase === "final_answer");
   const timing = isMultiWave
-    ? resolveMultiWaveTiming(waveEntries, waveIndex, isLastWave, waveRunning, waveStatus, finalItem, params)
+    ? resolveMultiWaveTiming(waveEntries, waveIndex, isLastWave, waveRunning, finalItem, ctx.nextUserSentAtMs, params)
     : deps.resolveSingleWaveTiming();
 
   const content: WaveContentPart[] = [];
@@ -479,7 +489,9 @@ function projectSingleWaveSegment(
 
   const activityParts = content.filter((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
   const pureReconnecting = deps.isPureReconnectingBeforeReply(activityParts, waveFinalIndex, hasHistoryLoad && historyGapTarget >= 0, waveAwaitingClaude);
-  const rawHeaderPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
+  // 阶段 0.6-6（P8）：被引导截断或停止、没有最终回答（不可折叠）的过程若实在算不出用时，不显示用时摘要，绝不兜底显示“1秒”。
+  const hideUncomputableDurationSummary = !timing.live && timing.durationMs == null && !timing.summaryLabel && !waveCollapsible;
+  const rawHeaderPart = pureReconnecting || hideUncomputableDurationSummary ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
   // 多波次非首波且尚无任何步骤的纯 pending-thinking 空占位保持无摘要头（与双层引导转正前同构，避免原地晋升时突然弹出整轮耗时行引起纵向跳动）。
   const headerPart = rawHeaderPart && waveIndex > 0 && rawHeaderPart.entries.length === 0 && !rawHeaderPart.historyLoad ? undefined : rawHeaderPart;
   const lastActivityPart = activityParts.at(-1);
@@ -579,12 +591,23 @@ export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): Projec
   const sharedCtx = { activitySeq: 0, usedPendingThinkingKey: false };
 
   for (let w = 0; w < waves.length; w += 1) {
+    let nextUserSentAtMs: number | null = null;
+    for (let nw = w + 1; nw < waves.length && nextUserSentAtMs == null; nw += 1) {
+      for (const entry of waves[nw]!) {
+        const ts = resolveUserItemSentAtMs(entry.raw);
+        if (ts != null) {
+          nextUserSentAtMs = ts;
+          break;
+        }
+      }
+    }
     const ctx: SingleWaveRenderContext = {
       waveEntries: waves[w]!,
       waveIndex: w,
       isMultiWave,
       isLastWave: w === waves.length - 1,
       historyGapTarget: w === gapWaveOwner ? historyGap : -1,
+      nextUserSentAtMs,
       params,
       activitySeq: sharedCtx.activitySeq,
       usedPendingThinkingKey: sharedCtx.usedPendingThinkingKey,

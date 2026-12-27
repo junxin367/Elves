@@ -112,52 +112,19 @@ fn make_test_parent_conversation(
     cwd: &Path,
     active: bool,
 ) -> Conversation {
-    Conversation {
-        backend: "antigravity".to_owned(),
-        id: parent_tid.to_owned(),
-        native_id: parent_native.to_owned(),
-        project_id: Value::Null,
-        cwd: cwd.to_string_lossy().into_owned(),
-        linux_cwd: String::new(),
-        config: EnvConfig::default(),
-        title: "AGY-014 Test Parent".to_owned(),
-        model: "gemini-4-neon".to_owned(),
-        effort: "xhigh".to_owned(),
-        permission_mode: None,
-        permission_revision: 0,
-        available_modes: Vec::new(),
-        created_at: 1_797_000_000_000,
-        updated_at: 1_797_000_001_000,
-        pinned: false,
-        unread: false,
-        deleted: false,
-        discovered: false,
-        history_loaded: true,
-        local_transcript_mtime_ms: 0,
-        local_transcript_len: 0,
-        local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
-        observed_checkpoint_step: None,
-        observed_usage_step: None,
-        context_updated_at_ms: 0,
-        edit_history_head: "agy-head-014".to_owned(),
-        token_usage: Value::Null,
-        goal: Value::Null,
-        supports_native_goal: None,
-        supports_native_fork: None,
-        supports_native_fork_history: None,
-        supports_native_side: None,
-        forked_from: None,
-        side: None,
-        remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-        active_turn_id: active.then(|| "agy-turn-live".to_owned()),
-        passive_wakeup: Default::default(),
-        compaction: json!({ "state": "idle" }),
-        compaction_model_restore: None,
-        superseded_native_ids: Vec::new(),
-        rewound_transcript_len: None,
-        last_turn_outcome: Value::Null,
-        turns: Vec::new().into(),
-    }
+    let mut conv =
+        super::super::tests::test_conversation(parent_tid, parent_native, EnvConfig::default());
+    conv.cwd = cwd.to_string_lossy().into_owned();
+    conv.title = "AGY-014 Test Parent".to_owned();
+    conv.model = "gemini-4-neon".to_owned();
+    conv.effort = "xhigh".to_owned();
+    conv.permission_mode = None;
+    conv.available_modes.clear();
+    conv.created_at = 1_797_000_000_000;
+    conv.updated_at = 1_797_000_001_000;
+    conv.edit_history_head = "agy-head-014".to_owned();
+    conv.active_turn_id = active.then(|| "agy-turn-live".to_owned());
+    conv
 }
 
 async fn open_service_with_parent(

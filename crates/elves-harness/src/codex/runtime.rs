@@ -42,6 +42,17 @@ pub(super) enum ConnectionState {
     Lost,
 }
 
+/// 阶段 0.6 返工 T2：底层 Codex CLI 进程的存活状态快照（只读，不触发重连或启动进程）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CliLiveness {
+    /// 与 CLI（私有服务 proxy 或 stdio 子进程）的连接仍然存活。
+    Connected,
+    /// 连接已断开或刚重启尚未连上，但私有 app-server 仍在后台存活，必须等重连后查 `thread/turns/list`。
+    PrivateServerAlive,
+    /// 已确认 CLI 进程不再持有任务（stdio 兜底连接断开、私有服务进程已退出，或未连过且无运行中私有服务）。
+    Exited,
+}
+
 fn matches_retryable_codex_api_error(
     failure: &anyhow::Error,
     expected_status: u16,
@@ -126,6 +137,10 @@ pub(super) struct Runtime {
     audit: Arc<execution::Audit>,
     health: Mutex<Option<(Instant, String, Result<(), String>)>>,
     connection: Mutex<Option<Arc<Connection>>>,
+    /// 最近建立连接对应的私有服务身份；重连退避期旧连接被取走后仍保留，用于确认私有服务是否存活。
+    last_private_server: Mutex<Option<crate::codex_server::PrivateServer>>,
+    /// 最近建立连接使用的 `CODEX_HOME`，供断线后只读定位本实例 manifest 与 rollout 而不拉起新引擎。
+    last_codex_home: Mutex<Option<PathBuf>>,
     events: mpsc::Sender<Value>,
     next_generation: AtomicU64,
     retry_after: Mutex<Option<Instant>>,
@@ -222,6 +237,8 @@ impl Runtime {
             audit,
             health: Mutex::new(None),
             connection: Mutex::new(None),
+            last_private_server: Mutex::new(None),
+            last_codex_home: Mutex::new(None),
             events,
             next_generation: AtomicU64::new(1),
             retry_after: Mutex::new(None),
@@ -438,6 +455,8 @@ impl Runtime {
         connection
             .write(json!({"method":"initialized","params":{}}), None)
             .await?;
+        *self.last_private_server.lock().await = connection.server.clone();
+        *self.last_codex_home.lock().await = connection.codex_home.clone();
         *current = Some(connection.clone());
         Ok(connection)
     }
@@ -666,6 +685,7 @@ impl Runtime {
         self.reads.clear().await;
         self.health.lock().await.take();
         *self.retry_after.lock().await = None;
+        *self.last_private_server.lock().await = None;
         let stop_res = tokio::task::spawn_blocking(move || stop_fn(&server))
             .await
             .context("私有 Codex 服务空闲回收任务异常退出")?;
@@ -830,6 +850,7 @@ impl Runtime {
         self.reads.clear().await;
         self.health.lock().await.take();
         *self.retry_after.lock().await = None;
+        *self.last_private_server.lock().await = None;
     }
 
     pub async fn connection_state(&self) -> ConnectionState {
@@ -934,6 +955,66 @@ impl Runtime {
             .await
             .as_ref()
             .and_then(|connection| connection.server.clone())
+    }
+
+    /// 只读获取当前或最近一次连接记录的 `CODEX_HOME`（绝不触发重连或冷启动引擎）。
+    pub(super) async fn known_codex_home(&self) -> Option<PathBuf> {
+        let from_current = self
+            .connection
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|connection| connection.codex_home.clone());
+        if from_current.is_some() {
+            return from_current;
+        }
+        self.last_codex_home.lock().await.clone()
+    }
+
+    /// 阶段 0.6 返工 T2：仅核对当前连接记录与私有服务进程状态，不触发重连或启动进程。
+    /// - 存活连接 -> `Connected`；
+    /// - 有连接记录且已断开：
+    ///   - stdio 兜底（非私有服务）-> `Exited`（它是 Elves 的子进程，随连接一起结束）；
+    ///   - 私有服务 -> `codex_server::alive(server)` 为真则 `PrivateServerAlive`，否则 `Exited`；
+    /// - 尚无连接记录（Elves 刚重启还没连过，或重连退避期旧连接已被取走）：
+    ///   - 若 `last_private_server` 仍存活 -> `PrivateServerAlive`；
+    ///   - 若支持私有服务且 `codex_server::running(<本实例 Codex Home>)` 非空 -> `PrivateServerAlive`；
+    ///   - 否则 -> `Exited`。
+    pub(super) async fn cli_liveness(&self, fallback_codex_home: &Path) -> CliLiveness {
+        let disconnected_home = {
+            let current = self.connection.lock().await;
+            if let Some(connection) = current.as_ref() {
+                if connection.alive.load(Ordering::Acquire) {
+                    return CliLiveness::Connected;
+                }
+                if !connection.transport.supports_handoff() {
+                    return CliLiveness::Exited;
+                }
+                if let Some(server) = connection.server.as_ref() {
+                    return if crate::codex_server::alive(server) {
+                        CliLiveness::PrivateServerAlive
+                    } else {
+                        CliLiveness::Exited
+                    };
+                }
+                connection.codex_home.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(server) = self.last_private_server.lock().await.clone()
+            && crate::codex_server::alive(&server)
+        {
+            return CliLiveness::PrivateServerAlive;
+        }
+        let home = disconnected_home
+            .or(self.last_codex_home.lock().await.clone())
+            .unwrap_or_else(|| fallback_codex_home.to_path_buf());
+        if crate::codex_server::supported() && crate::codex_server::running(&home).is_some() {
+            CliLiveness::PrivateServerAlive
+        } else {
+            CliLiveness::Exited
+        }
     }
 
     pub async fn check_health(&self) -> anyhow::Result<()> {

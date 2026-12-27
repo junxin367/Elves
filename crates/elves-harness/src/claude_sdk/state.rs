@@ -73,6 +73,15 @@ pub(super) struct Observed {
     pub signals: Vec<Signal>,
     /// 正文预览有新内容。
     pub preview: bool,
+    /// 点停止后 CLI 回传的错误 `result` 诊断载荷（只写诊断日志，不生成界面失败错误）。
+    pub interrupt_diagnostic: Option<Value>,
+}
+
+/// 阶段 0.6 返工（T7）：记录一次 `interrupt` 请求关联的正在执行用户消息，便于未送达时回滚。
+#[derive(Default, Debug)]
+pub(super) struct InterruptMark {
+    users: Vec<String>,
+    unknown_user: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -122,6 +131,12 @@ pub(super) struct PeerState {
     streaming_recovered: bool,
     /// 当前或刚结束轮次的 SDK 终态错误兜底（来自 `result.is_error == true`），供 JSONL 尚未落盘时同步标记失败。
     sdk_turn_error: Option<Value>,
+    /// 阶段 0.6 返工（T7）：发出 `interrupt` 时正在执行的用户消息 UUID 集合；属于这几条的错误 `result` 按中断处理。
+    interrupted_users: BTreeSet<String>,
+    /// 重启接回宿主时尚未收到 `requesting` 用户 UUID，但已发出 `interrupt` 的兜底标记。
+    interrupt_pending_unknown_user: bool,
+    /// 主动中断轮次收到错误 `result` 后的中断终态标记（不含错误对象，仅用于投影为 `interrupted` 并记结束时间）。
+    sdk_turn_interrupted: Option<Value>,
 }
 
 impl PeerState {
@@ -150,6 +165,9 @@ impl PeerState {
             api_retry: None,
             streaming_recovered: false,
             sdk_turn_error: None,
+            interrupted_users: BTreeSet::new(),
+            interrupt_pending_unknown_user: false,
+            sdk_turn_interrupted: None,
         }
     }
 
@@ -233,11 +251,76 @@ impl PeerState {
         );
         self.last_sent_user = Some(uuid.to_owned());
         self.sdk_turn_error = None;
+        self.sdk_turn_interrupted = None;
+        self.interrupted_users.remove(uuid);
+        self.interrupt_pending_unknown_user = false;
         self.streaming_recovered = false;
+    }
+
+    /// 阶段 0.6 返工（T7）：发出 `interrupt` 时记下当前正在执行的用户消息 UUID。
+    /// 属于这几条的错误 `result` 不生成 `sdk_turn_error`，该轮标 `interrupted`，诊断文字只写日志。
+    pub(super) fn mark_interrupt_requested(
+        &mut self,
+        fallback_user: Option<&str>,
+    ) -> InterruptMark {
+        let mut mark = InterruptMark::default();
+        let mut candidates: Vec<String> = if !self.turn_users.is_empty() {
+            self.turn_users.clone()
+        } else if !self.last_turn_users.is_empty() {
+            self.last_turn_users.clone()
+        } else if let Some(sent) = self.last_sent_user.clone() {
+            vec![sent]
+        } else {
+            Vec::new()
+        };
+        candidates.extend(
+            self.sent
+                .iter()
+                .filter(|(_, s)| s.phase == Phase::Started)
+                .map(|(u, _)| u.clone()),
+        );
+        let runtime_users_empty = self.turn_users.is_empty()
+            && self.last_turn_users.is_empty()
+            && self.last_sent_user.is_none();
+        for uuid in candidates {
+            if !uuid.is_empty() && self.interrupted_users.insert(uuid.clone()) {
+                mark.users.push(uuid);
+            }
+        }
+        if self.interrupted_users.is_empty()
+            && let Some(fallback) = fallback_user.filter(|u| !u.is_empty())
+            && self.interrupted_users.insert(fallback.to_owned())
+        {
+            mark.users.push(fallback.to_owned());
+        }
+        // R1：重启/冷连接接回仍在执行的宿主时，新建 PeerState 未见过本轮 requesting（运行期用户集为空），
+        // 即使补入了读取器 fallback_user，后续错误 result 的 users 仍可能为空；因此同步置位 unknown_user 标记供单次消费。
+        if (runtime_users_empty || self.interrupted_users.is_empty())
+            && !self.interrupt_pending_unknown_user
+        {
+            self.interrupt_pending_unknown_user = true;
+            mark.unknown_user = true;
+        }
+        mark
+    }
+
+    pub(super) fn unmark_interrupt_requested(&mut self, mark: &InterruptMark) {
+        for u in &mark.users {
+            self.interrupted_users.remove(u);
+        }
+        if mark.unknown_user {
+            self.interrupt_pending_unknown_user = false;
+        }
     }
 
     pub(super) fn forget_sent(&mut self, uuid: &str) {
         self.sent.remove(uuid);
+    }
+
+    pub(super) fn mark_cancelled(&mut self, uuid: &str) {
+        if let Some(sent) = self.sent.get_mut(uuid) {
+            sent.phase = Phase::Completed;
+        }
     }
 
     pub(super) fn sent_phase(&self, uuid: &str) -> Option<Phase> {
@@ -265,23 +348,19 @@ impl PeerState {
                     self.settle_after_request(&mut seen);
                 }
             }
-            Some("stream_event") => {
-                if self.api_retry.take().is_some() || self.sdk_turn_error.take().is_some() {
+            Some("stream_event") | Some("assistant") => {
+                if self.api_retry.take().is_some()
+                    || self.sdk_turn_error.take().is_some()
+                    || self.sdk_turn_interrupted.take().is_some()
+                {
                     seen.dirty = true;
                 }
                 if !self.streaming_recovered {
                     self.streaming_recovered = true;
                     seen.dirty = true;
                 }
-                self.observe_stream(frame, &mut seen);
-            }
-            Some("assistant") => {
-                if self.api_retry.take().is_some() || self.sdk_turn_error.take().is_some() {
-                    seen.dirty = true;
-                }
-                if !self.streaming_recovered {
-                    self.streaming_recovered = true;
-                    seen.dirty = true;
+                if frame["type"].as_str() == Some("stream_event") {
+                    self.observe_stream(frame, &mut seen);
                 }
                 // Claude CLI 每写完一个内容块就会发一次同 message.id 的 assistant 帧；
                 // 不在此清空 streaming，避免多块消息或 120ms 合并窗口内的尾段丢失，由新消息、result 或空闲收敛清理。
@@ -319,15 +398,41 @@ impl PeerState {
                     } else {
                         Vec::new()
                     };
-                    self.sdk_turn_error = Some(json!({
-                        "message": message,
-                        "subtype": frame["subtype"],
-                        "userUuids": users,
-                        "atMs": now,
-                    }));
-                    seen.urgent = true;
+                    let was_interrupted = if !users.is_empty() {
+                        let matched = users.iter().any(|u| self.interrupted_users.contains(u));
+                        if matched {
+                            self.interrupt_pending_unknown_user = false;
+                        }
+                        matched
+                    } else {
+                        std::mem::take(&mut self.interrupt_pending_unknown_user)
+                    };
+                    if was_interrupted {
+                        self.sdk_turn_error = None;
+                        self.sdk_turn_interrupted = Some(json!({
+                            "userUuids": users,
+                            "atMs": now,
+                        }));
+                        seen.interrupt_diagnostic = Some(json!({
+                            "subtype": frame["subtype"],
+                            "message": message,
+                            "userUuids": users,
+                        }));
+                        seen.urgent = true;
+                    } else {
+                        self.sdk_turn_interrupted = None;
+                        self.sdk_turn_error = Some(json!({
+                            "message": message,
+                            "subtype": frame["subtype"],
+                            "userUuids": users,
+                            "atMs": now,
+                        }));
+                        seen.urgent = true;
+                    }
                 } else {
                     self.sdk_turn_error = None;
+                    self.sdk_turn_interrupted = None;
+                    self.interrupt_pending_unknown_user = false;
                 }
                 if !self.session_state_seen && !self.has_active_lifecycle() {
                     self.set_tempo(Tempo::Idle, now, &mut seen);
@@ -369,6 +474,7 @@ impl PeerState {
                 };
                 if tempo == Tempo::Active {
                     self.sdk_turn_error = None;
+                    self.sdk_turn_interrupted = None;
                     self.streaming_recovered = false;
                 } else if tempo == Tempo::Idle {
                     if !self.turn_users.is_empty() {
@@ -454,6 +560,11 @@ impl PeerState {
                     self.api_retry = None;
                     self.streaming_recovered = false;
                     self.sdk_turn_error = None;
+                    self.sdk_turn_interrupted = None;
+                    self.interrupt_pending_unknown_user = false;
+                    // 新一轮用户消息进入请求时，清理上一轮残留的中断标记，防止污染未点停止的新轮次。
+                    self.interrupted_users
+                        .retain(|u| self.turn_users.iter().any(|cur| cur == u));
                     if !self.session_state_seen {
                         self.set_tempo(Tempo::Active, now, seen);
                     }
@@ -842,6 +953,9 @@ impl PeerState {
         }
         if let Some(turn_error) = &self.sdk_turn_error {
             frame["sdk_turn_error"] = turn_error.clone();
+        }
+        if let Some(turn_interrupted) = &self.sdk_turn_interrupted {
+            frame["sdk_turn_interrupted"] = turn_interrupted.clone();
         }
         frame["job_id"] = json!("");
         frame["native_status"] = self.status();
@@ -1576,5 +1690,52 @@ mod tests {
         assert_eq!(reply["updatedInput"], json!({ "command": "npm test" }));
         assert_eq!(reply["updatedPermissions"], json!([suggestion]));
         assert_eq!(reply["toolUseID"], "tu-1");
+    }
+
+    #[test]
+    fn r1_cold_attach_interrupt_with_fallback_user_marks_error_result_interrupted() {
+        // R1（只读 #1）：重启/冷连接接回仍在执行的宿主后点停止，新建 PeerState 未见过本轮 requesting，
+        // 即使传入了读取器 fallback_user，收到错误 result（users 为空）时仍须标 sdk_turn_interrupted 而不生成 sdk_turn_error；
+        // 且不能污染后续未点停止的真实错误 result。
+        let mut state = state();
+        state.mark_interrupt_requested(Some("reader-u1"));
+        let obs = state.observe_cli(
+            &json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "[ede_diagnostic] stop_reason=tool_use"
+            }),
+            100,
+        );
+        assert!(
+            state.sdk_turn_error.is_none(),
+            "冷连接停止后错误 result 不得误报 sdk_turn_error：{:?}",
+            state.sdk_turn_error
+        );
+        assert!(
+            state.sdk_turn_interrupted.is_some(),
+            "冷连接停止后错误 result 必须标为 sdk_turn_interrupted"
+        );
+        assert!(obs.interrupt_diagnostic.is_some());
+
+        // 下一轮未点停止收到错误 result，仍须照常生成 sdk_turn_error。
+        state.observe_cli(
+            &json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "API Error: 500"
+            }),
+            200,
+        );
+        assert_eq!(
+            state
+                .sdk_turn_error
+                .as_ref()
+                .and_then(|v| v["message"].as_str()),
+            Some("API Error: 500"),
+            "一次冷连接停止消费后不得屏蔽后续未停止轮次的真实错误"
+        );
     }
 }

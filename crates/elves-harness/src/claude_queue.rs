@@ -4,6 +4,26 @@ use crate::item_ref::PayloadRef;
 use crate::queue_input::publish_queue_changed;
 use std::collections::HashSet;
 
+/// 阶段 0.6 返工（T1）：判断 Claude CLI 宿主真实存活状态的唯一三态枚举。
+/// 只有经 `attach_only` 探测宿主并收到 `host_exit`（无宿主时同样回此帧）才算 `Exited`；
+/// 任何无连接、通道断开、接入超时、宿主回 `host_error` 或 `sessionAlive == false` 一律为 `Unknown`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ClaudeCliState {
+    Alive,
+    Exited,
+    Unknown,
+}
+
+/// 阶段 0.6 返工（T10）：停止前并发撤回全部待生效引导的等待总预算（超时立即发 `interrupt`，晚到回执在中断后继续核对）。
+const STOP_CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CancelAsyncOutcome {
+    Released,
+    Consumed,
+    Uncertain,
+}
+
 /// 只在一次主会话历史投影内使用。工具收到原生结果才算返回，任务转入后台不必等后台任务退出。
 #[derive(Default)]
 pub(super) struct ReplyEvidence<'a> {
@@ -107,6 +127,9 @@ pub(super) struct RemoteQueue {
     accepted: BTreeMap<String, String>,
     // 旧版按等待时长结束的记录不具有“未送达”证据，保留落盘字段但不再用于失败判定或自动重发。
     abandoned: BTreeMap<String, u64>,
+    /// 阶段 0.6（0.6-2 / 0.6-3 / 0.6-6）：已交给 CLI 接收但尚未出现在原生 JSONL 中的待生效引导列表。
+    #[serde(default)]
+    pub(super) pending_steerings: Vec<PendingSteering>,
     pub(super) revision: u64,
     pub(super) paused: bool,
     // 记录最近一次已触发自动暂停的失败轮次 ID：避免同一失败轮次在用户人工解除后反复重新暂停，
@@ -117,6 +140,225 @@ pub(super) struct RemoteQueue {
     awaiting_started: bool,
     // 压缩已交给 CLI 后等待同一命令的终态；短暂 idle 不能让后续消息越过压缩。
     awaiting_compaction: Option<String>,
+}
+
+/// 阶段 0.6 第 2.1 节：Claude 唯一的原生消息查找结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeMessageMatch {
+    /// 已在原生记录中按编号确认生效。
+    Confirmed,
+    /// 未按编号命中，但在交给 CLI 之后新增、未归属其他消息的用户记录里发现“疑似是它”（含前 20 字但全文不同）。
+    Ambiguous,
+    /// 原生记录中未找到。
+    NotFound,
+}
+
+/// 已交给 Claude CLI 但尚未出现在原生 JSONL 中的待生效引导记录（阶段 0.6：0.6-2 / 0.6-3 / 0.6-6）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingSteering {
+    /// 网页客户端消息编号（`clientUserMessageId`，Claude 中每条用户消息自成一轮，同时也是所属 `turnId`）。
+    pub(super) id: String,
+    /// 交给 Claude CLI 的原生消息编号（`user` 帧 `uuid`，用于 `cancel_async_message` 与原生记录唯一查找）。
+    #[serde(default)]
+    pub(super) native_uuid: String,
+    /// 原始入队/发送载荷，用于在退回排队区时无损恢复原消息。
+    pub(super) payload: Value,
+    /// 预先转换好的展示用 `content` 数组（文本与 data URL 图片），供推送与读历史构造待生效 `userMessage`。
+    #[serde(default)]
+    pub(super) display_content: Value,
+    /// 原始排队创建时间（若原来自排队区，退回排队区后保留原创建时间）。
+    pub(super) created_at: u64,
+    /// 交给 CLI 的时刻（0.6-6：`sentAtMs` 为交给 CLI 的时刻而非排队时刻）。
+    pub(super) sent_at_ms: u64,
+    pub(super) device_id: String,
+    pub(super) key_id: String,
+    /// 离开排队区时排在本条之后的可见项 ID 列表，退回排队区时据此插回原位。
+    #[serde(default)]
+    pub(super) restore_before_ids: Vec<String>,
+    /// 是否正处于撤回/CLI 退出后的 2 遍核对流程中，防止并发重复核对。
+    #[serde(default)]
+    pub(super) verifying_cancel: bool,
+    /// 阶段 0.6（C6/C7/M6）：CLI 是否已确认不再拿着该引导（撤回成功、CLI 退出或 Elves 重启），允许后台持续退避核对到底。
+    #[serde(default)]
+    pub(super) released: bool,
+    /// 阶段 0.6 返工（R2）：停止时曾对该条发起撤回但未得到明确结论（Uncertain/超 1 秒预算），
+    /// 需在 CLI 保持存活时由后台继续重试 `cancel_async_message` 直到拿到明确结果或原生落盘。
+    #[serde(default)]
+    pub(super) cancel_requested: bool,
+}
+
+impl PendingSteering {
+    /// 以消息编号作为 `turnId` 构造待生效轮次与 `userMessage`，统一调用 `apply_pending_steering_item_fields` 补齐协议字段。
+    pub(super) fn to_turn(&self) -> Value {
+        let content = if self
+            .display_content
+            .as_array()
+            .is_some_and(|parts| !parts.is_empty())
+        {
+            self.display_content.clone()
+        } else {
+            display_content_from_raw(&Value::Null, &self.payload)
+        };
+        let mut item = json!({
+            "id": self.id,
+            "type": "userMessage",
+            "content": content,
+        });
+        elves_protocol_types::apply_pending_steering_item_fields(
+            &mut item,
+            &self.id,
+            &self.id,
+            self.sent_at_ms,
+        );
+        let mut turn = json!({
+            "id": self.id,
+            "status": "pending",
+            "itemsView": "full",
+            "itemsComplete": true,
+            "turnStartedAtMs": self.sent_at_ms,
+            "items": [item],
+        });
+        if !self.native_uuid.is_empty() {
+            elves_protocol_types::TurnMut::new(&mut turn)
+                .set_native_user_id(json!(self.native_uuid));
+        }
+        turn
+    }
+}
+
+/// 将原始 Claude 输入内容数组转为前端展示用 `content`（base64 图片转为 `data:` URL；缺省时回退 `payload["prompt"]`）。
+pub(super) fn display_content_from_raw(raw_content: &Value, payload: &Value) -> Value {
+    if let Some(parts) = raw_content.as_array()
+        && !parts.is_empty()
+    {
+        let converted: Vec<Value> = parts
+            .iter()
+            .map(|part| {
+                projection::base64_image_part_to_data_url(part).unwrap_or_else(|| part.clone())
+            })
+            .collect();
+        return Value::Array(converted);
+    }
+    let prompt = payload["prompt"].as_str().unwrap_or("");
+    if prompt.is_empty() {
+        json!([])
+    } else {
+        json!([{"type": "text", "text": prompt}])
+    }
+}
+
+fn is_confirmed_native_user_turn(turn: &Value) -> bool {
+    turn["items"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["type"] == "userMessage"
+                && !elves_protocol_types::ItemRef::new(item).pending_steering()
+        })
+    })
+}
+
+fn extract_turn_user_text(turn: &Value) -> String {
+    turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "userMessage")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter_map(|part| {
+            (part["type"] == "text")
+                .then(|| part["text"].as_str())
+                .flatten()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 阶段 0.6 第 2.1 节：Claude 唯一的原生消息查找函数。
+/// 直接发送、自动发出、引导、原生快照核销与停止/退出复核统一调用此函数，按原生消息编号查找；
+/// 仅当提供 `expected_text` 且未按编号命中时，才在交给 CLI 之后新增、未归属其他消息的用户输入中检测“疑似是它”。
+pub(super) fn find_native_claude_message<T: std::borrow::Borrow<Value>>(
+    client_id: &str,
+    native_uuid: Option<&str>,
+    expected_text: Option<&str>,
+    sent_at_ms: u64,
+    turns: &[T],
+    native_clients: &BTreeMap<String, String>,
+    raw_messages: Option<&[Value]>,
+) -> NativeMessageMatch {
+    let clean_uuid = native_uuid.filter(|s| !s.is_empty());
+    if let Some(uuid) = clean_uuid {
+        if native_clients.contains_key(uuid) {
+            return NativeMessageMatch::Confirmed;
+        }
+        if turns.iter().any(|t| {
+            let turn = t.borrow();
+            is_confirmed_native_user_turn(turn)
+                && elves_protocol_types::TurnRef::new(turn).native_user_id() == Some(uuid)
+        }) {
+            return NativeMessageMatch::Confirmed;
+        }
+        if let Some(rows) = raw_messages
+            && rows.iter().any(|row| {
+                row["type"] == "user"
+                    && row["isMeta"] != true
+                    && row["isCompactSummary"] != true
+                    && row["isVisibleInTranscriptOnly"] != true
+                    && projection::native_interruption(row).is_none()
+                    && (row["uuid"].as_str() == Some(uuid)
+                        || row["attachment"]["source_uuid"].as_str() == Some(uuid))
+            })
+        {
+            return NativeMessageMatch::Confirmed;
+        }
+    }
+    if !client_id.is_empty() {
+        if native_clients.values().any(|id| id == client_id) {
+            return NativeMessageMatch::Confirmed;
+        }
+        if turns.iter().any(|t| {
+            let turn = t.borrow();
+            is_confirmed_native_user_turn(turn) && turn["id"].as_str() == Some(client_id)
+        }) {
+            return NativeMessageMatch::Confirmed;
+        }
+    }
+    if let Some(expected) = expected_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let expected_norm = elves_session_store::collapse_whitespace_text(expected);
+        let prefix_20: String = expected_norm.chars().take(20).collect();
+        if !prefix_20.is_empty() {
+            let earliest_ms = sent_at_ms.saturating_sub(60_000);
+            for t in turns {
+                let turn = t.borrow();
+                if !is_confirmed_native_user_turn(turn) {
+                    continue;
+                }
+                let row_native_id = elves_protocol_types::TurnRef::new(turn)
+                    .native_user_id()
+                    .unwrap_or("");
+                if !row_native_id.is_empty() && native_clients.contains_key(row_native_id) {
+                    continue;
+                }
+                if turn["id"]
+                    .as_str()
+                    .is_some_and(|tid| !tid.is_empty() && tid != row_native_id)
+                {
+                    continue;
+                }
+                let ts = turn["turnStartedAtMs"].as_u64().unwrap_or(0);
+                if sent_at_ms > 0 && ts > 0 && ts < earliest_ms {
+                    continue;
+                }
+                let candidate_norm =
+                    elves_session_store::collapse_whitespace_text(&extract_turn_user_text(turn));
+                // 阶段 0.6（C14）：未按编号命中但时间窗口内新增未归属用户记录包含前 20 字（含全文相同）一律判 Ambiguous，
+                // 绝不落入 NotFound 误退回重发。
+                if !candidate_norm.is_empty() && candidate_norm.contains(&prefix_20) {
+                    return NativeMessageMatch::Ambiguous;
+                }
+            }
+        }
+    }
+    NativeMessageMatch::NotFound
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,6 +396,9 @@ pub(super) struct Message {
     // 旧存档里没有该字段时为 0，按创建时间计。
     #[serde(default)]
     since: u64,
+    // 引导派发前捕获的后续可见队列项 ID 锚点，供退回排队区时还原原位。
+    #[serde(default)]
+    restore_before_ids: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -290,15 +535,132 @@ impl crate::queue_edit::QueuedEditStore for RemoteQueue {
 
 impl RemoteQueue {
     pub(super) fn has_messages(&self) -> bool {
-        !self.messages.is_empty()
+        !self.messages.is_empty() || !self.pending_steerings.is_empty()
+    }
+    pub(super) fn has_pending_steerings(&self) -> bool {
+        !self.pending_steerings.is_empty()
+    }
+    pub(super) fn pending_steering(&self, id: &str) -> Option<&PendingSteering> {
+        self.pending_steerings.iter().find(|ps| ps.id == id)
+    }
+    pub(super) fn pending_steering_turns<T: std::borrow::Borrow<Value>>(
+        &self,
+        native_turns: &[T],
+    ) -> Vec<Value> {
+        self.pending_steerings
+            .iter()
+            .filter(|ps| !native_turns.iter().any(|t| t.borrow()["id"] == ps.id))
+            .map(PendingSteering::to_turn)
+            .collect()
+    }
+    pub(super) fn reset_verifying_cancels(&mut self) {
+        for ps in &mut self.pending_steerings {
+            ps.verifying_cancel = false;
+        }
+    }
+    pub(super) fn upsert_pending_steering(&mut self, entry: PendingSteering) -> (bool, u64) {
+        if let Some(existing) = self
+            .pending_steerings
+            .iter_mut()
+            .find(|ps| ps.id == entry.id)
+        {
+            let mut updated = false;
+            if existing.native_uuid.is_empty() && !entry.native_uuid.is_empty() {
+                existing.native_uuid = entry.native_uuid;
+                updated = true;
+            }
+            if !existing
+                .display_content
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+                && entry
+                    .display_content
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                existing.display_content = entry.display_content;
+                updated = true;
+            }
+            if existing.restore_before_ids.is_empty() && !entry.restore_before_ids.is_empty() {
+                existing.restore_before_ids = entry.restore_before_ids;
+            }
+            if existing.sent_at_ms == 0 && entry.sent_at_ms > 0 {
+                existing.sent_at_ms = entry.sent_at_ms;
+                updated = true;
+            }
+            let sent_at_ms = existing.sent_at_ms;
+            if updated {
+                self.revision += 1;
+            }
+            return (updated, sent_at_ms);
+        }
+        let sent_at_ms = entry.sent_at_ms;
+        self.pending_steerings.push(entry);
+        self.revision += 1;
+        (true, sent_at_ms)
+    }
+    pub(super) fn return_pending_steering_to_queue(
+        &mut self,
+        id: &str,
+        ambiguous: bool,
+    ) -> Option<PendingSteering> {
+        let pos = self.pending_steerings.iter().position(|ps| ps.id == id)?;
+        let ps = self.pending_steerings.remove(pos);
+        self.accepted.remove(&ps.id);
+        if self.awaiting_turn.as_deref() == Some(ps.id.as_str()) {
+            self.awaiting_turn = None;
+            self.awaiting_started = false;
+        }
+        let insert_idx = self
+            .messages
+            .iter()
+            .position(|m| {
+                !m.direct
+                    && m.state != "editing"
+                    && ps
+                        .restore_before_ids
+                        .iter()
+                        .any(|after_id| after_id == &m.id)
+            })
+            .unwrap_or(self.messages.len());
+        let restored = Message {
+            id: ps.id.clone(),
+            payload: ps.payload.clone(),
+            compact: false,
+            created_at: ps.created_at,
+            device_id: ps.device_id.clone(),
+            key_id: ps.key_id.clone(),
+            state: if ambiguous { "unknown" } else { "paused" }.into(),
+            direct: false,
+            steer: false,
+            reason: if ambiguous {
+                "原生记录中存在疑似已消费的输入，请核对后决定是否重发"
+            } else {
+                "已暂停：未生效的引导已退回排队区"
+            }
+            .into(),
+            manual_paused: false,
+            native_intent: None,
+            native_edit: None,
+            native_command_id: None,
+            since: if ambiguous { now_ms() } else { 0 },
+            restore_before_ids: Vec::new(),
+        };
+        if !self.messages.iter().any(|m| m.id == restored.id) {
+            self.messages.insert(insert_idx, restored);
+        }
+        self.paused = true;
+        self.revision += 1;
+        Some(ps)
     }
     pub(super) fn is_awaiting_compaction(&self) -> bool {
         self.awaiting_compaction.is_some()
     }
     // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
-    // 原生队列非空或复用 recent_priority::has_active_visible_queue 判定为活跃队列时返回 true。
+    // 原生队列非空、存在待生效引导或复用 recent_priority::has_active_visible_queue 判定为活跃队列时返回 true。
     pub(super) fn has_active_queue(&self, native_queued: &[Value]) -> bool {
-        !native_queued.is_empty()
+        !self.pending_steerings.is_empty()
+            || !native_queued.is_empty()
             || crate::recent_priority::has_active_visible_queue(
                 self.paused,
                 self.messages
@@ -691,42 +1053,198 @@ impl RemoteQueue {
     }
 
     pub(super) fn native_intents(&self) -> Vec<Value> {
-        self.messages
+        let mut intents: Vec<Value> = self
+            .messages
             .iter()
             .filter_map(|m| m.native_intent.clone())
-            .collect()
+            .collect();
+        for ps in &self.pending_steerings {
+            if ps.native_uuid.is_empty()
+                || intents
+                    .iter()
+                    .any(|item| item["clientUserMessageId"] == ps.id)
+            {
+                continue;
+            }
+            let prompt = ps.payload["prompt"].as_str().unwrap_or("");
+            let mut intent = json!({
+                "id": ps.id,
+                "clientUserMessageId": ps.id,
+                "text": prompt,
+                "content": ps.display_content,
+                "deliveryConfirmed": true,
+            });
+            elves_protocol_types::LocalIntentMut::new(&mut intent)
+                .set_native_uuid(json!(ps.native_uuid));
+            intents.push(intent);
+        }
+        intents
     }
 
-    pub(super) fn reconcile(&mut self, clients: &BTreeMap<String, String>, pending: &[Value]) {
+    /// 统一按唯一查找函数 `find_native_claude_message` 核销在途消息与待生效引导；
+    /// 返回 `pending_steerings` 列表是否发生变化（新增或原生生效移除）。
+    pub(super) fn reconcile(
+        &mut self,
+        turns: &mut [Value],
+        clients: &BTreeMap<String, String>,
+        pending: &[Value],
+        raw_messages: Option<&[Value]>,
+    ) -> bool {
         let before = self.messages.len();
+        let mut promoted_steerings: Vec<PendingSteering> = Vec::new();
         self.messages.retain(|message| {
             let client = message.payload["clientUserMessageId"]
                 .as_str()
                 .unwrap_or("");
-            let received = clients.values().any(|id| id == client)
-                || pending
-                    .iter()
-                    .any(|p| p["clientUserMessageId"] == client && p["deliveryConfirmed"] != false);
+            let intent_uuid = message
+                .native_intent
+                .as_ref()
+                .and_then(|v| elves_protocol_types::LocalIntentRef::new(v).native_uuid());
+            let confirmed_native = find_native_claude_message(
+                client,
+                intent_uuid,
+                None,
+                message.since,
+                turns,
+                clients,
+                raw_messages,
+            ) == NativeMessageMatch::Confirmed;
+            let pending_entry = pending
+                .iter()
+                .find(|p| p["clientUserMessageId"] == client && p["deliveryConfirmed"] != false);
+            let received = confirmed_native || pending_entry.is_some();
             if received && matches!(message.state.as_str(), "sending" | "unknown") {
                 self.accepted
                     .insert(client.into(), fingerprint(&message.payload));
+                // 阶段 0.6（0.6-3）：引导已被 CLI 确认接收但尚未落盘原生记录时，在快照合入当帧立刻转入待生效层，
+                // 避免在 dispatch_remote 返回前闪现于可见排队区造成 P12。
+                if !confirmed_native
+                    && message.steer
+                    && !message.compact
+                    && message.native_edit.is_none()
+                {
+                    let native_uuid = pending_entry
+                        .and_then(|p| elves_protocol_types::LocalIntentRef::new(p).native_uuid())
+                        .or(intent_uuid)
+                        .unwrap_or("")
+                        .to_owned();
+                    let display_content = display_content_from_raw(
+                        pending_entry.map_or(&Value::Null, |p| &p["content"]),
+                        &message.payload,
+                    );
+                    let sent_at_ms = if message.since > 0 {
+                        message.since
+                    } else {
+                        now_ms()
+                    };
+                    promoted_steerings.push(PendingSteering {
+                        id: message.id.clone(),
+                        native_uuid,
+                        payload: message.payload.clone(),
+                        display_content,
+                        created_at: message.created_at,
+                        sent_at_ms,
+                        device_id: message.device_id.clone(),
+                        key_id: message.key_id.clone(),
+                        restore_before_ids: message.restore_before_ids.clone(),
+                        verifying_cancel: false,
+                        released: false,
+                        cancel_requested: false,
+                    });
+                }
                 false
             } else {
                 true
             }
         });
+        let mut pending_changed = false;
+        for ps in promoted_steerings {
+            let (changed, _) = self.upsert_pending_steering(ps);
+            pending_changed |= changed;
+        }
+        let pending_before = self.pending_steerings.len();
+        self.pending_steerings.retain(|ps| {
+            let matched = find_native_claude_message(
+                &ps.id,
+                (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()),
+                None,
+                ps.sent_at_ms,
+                turns,
+                clients,
+                raw_messages,
+            ) == NativeMessageMatch::Confirmed;
+            if matched {
+                // 原生记录到达接替：确保去掉任何残留 pendingSteering 并在原生缺少时间戳时保留交付时刻。
+                if let Some(turn_idx) = turns.iter().position(|t| {
+                    t["id"] == ps.id
+                        || (!ps.native_uuid.is_empty()
+                            && elves_protocol_types::TurnRef::new(t).native_user_id()
+                                == Some(ps.native_uuid.as_str()))
+                }) {
+                    let mut filled_sent_at = None;
+                    for item in turns[turn_idx]["items"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if item["type"] == "userMessage" {
+                            elves_protocol_types::clear_pending_steering_item_flag(item);
+                            if item["sentAtMs"].as_u64().is_none_or(|ms| ms == 0)
+                                && ps.sent_at_ms > 0
+                            {
+                                elves_protocol_types::ItemMut::new(item)
+                                    .set_sent_at_ms(ps.sent_at_ms);
+                                filled_sent_at = Some(ps.sent_at_ms);
+                            }
+                        }
+                    }
+                    // 阶段 0.6 返工（T6）：若该条原生行是并进当前轮次的 `queued_command` 且原生行本身缺少时间戳，
+                    // 由 `ps.sent_at_ms` 补齐最终显示的 `sentAtMs` 时，同步回填上一轮尚未设置的 `turnCompletedAtMs`。
+                    if let Some(sent_at) = filled_sent_at
+                        && turn_idx > 0
+                        && turns[turn_idx - 1]["turnCompletedAtMs"]
+                            .as_u64()
+                            .is_none_or(|ms| ms == 0)
+                    {
+                        let native_user =
+                            elves_protocol_types::TurnRef::new(&turns[turn_idx]).native_user_id();
+                        let is_merged_steer = raw_messages.is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                row["attachment"]["type"] == "queued_command"
+                                    && (native_user.is_some_and(|nu| row["uuid"] == nu)
+                                        || (!ps.native_uuid.is_empty()
+                                            && row["attachment"]["source_uuid"] == ps.native_uuid))
+                            })
+                        });
+                        if is_merged_steer {
+                            turns[turn_idx - 1]["turnCompletedAtMs"] = json!(sent_at);
+                        }
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if self.pending_steerings.len() != pending_before {
+            pending_changed = true;
+            self.revision += 1;
+        }
         if self.messages.len() != before {
             self.revision += 1;
         }
         while self.accepted.len() > 4096 {
             self.accepted.pop_first();
         }
+        pending_changed
     }
 
     pub(super) fn naming_confirmations(
         &self,
+        turns: &[Value],
         clients: &BTreeMap<String, String>,
         pending: &[Value],
+        raw_messages: Option<&[Value]>,
     ) -> Vec<(Value, String)> {
         // 只补同一待核对消息的已接收证据，不把读取到的旧历史或编辑回放计为新输入。
         self.messages
@@ -737,7 +1255,19 @@ impl RemoteQueue {
                     && matches!(m.state.as_str(), "sending" | "unknown")
             })
             .filter(|m| {
-                clients.values().any(|id| id == &m.id)
+                let intent_uuid = m
+                    .native_intent
+                    .as_ref()
+                    .and_then(|v| elves_protocol_types::LocalIntentRef::new(v).native_uuid());
+                find_native_claude_message(
+                    &m.id,
+                    intent_uuid,
+                    None,
+                    m.since,
+                    turns,
+                    clients,
+                    raw_messages,
+                ) == NativeMessageMatch::Confirmed
                     || pending.iter().any(|p| {
                         p["clientUserMessageId"] == m.id && p["deliveryConfirmed"] != false
                     })
@@ -774,10 +1304,13 @@ impl RemoteQueue {
         let mut messages: Vec<_> = native
             .iter()
             .filter(|p| {
+                let cid = p["clientUserMessageId"].as_str().unwrap_or("");
                 !self
                     .messages
                     .iter()
                     .any(|m| m.payload["clientUserMessageId"] == p["clientUserMessageId"])
+                    // 阶段 0.6（0.6-3 / P12）：已在待生效正文层显示的引导不再留在可见排队区。
+                    && !self.pending_steerings.iter().any(|ps| ps.id == cid)
             })
             .cloned()
             .map(|mut p| {
@@ -854,6 +1387,8 @@ impl Conversation {
                 Some("pending" | "running" | "unknown")
             )
             && self.queued_messages.is_empty()
+            // 阶段 0.6（F7）：仍有尚未被 CLI 消费的待生效引导时，必须等待 CLI 先执行它们，绝不越序自动续发后续排队项。
+            && self.remote_queue.pending_steerings.is_empty()
             && !self.remote_queue.paused
             && !crate::queue_input::has_unconfirmed_message_state(
                 self.remote_queue.messages.iter().map(|m| m.state.as_str()),
@@ -984,6 +1519,7 @@ impl Claude {
                 native_edit: None,
                 native_command_id: None,
                 since: 0,
+                restore_before_ids: Vec::new(),
             });
             // 新压缩不解除旧队列的暂停；停止、失败和未知回执继续按原规则处理。
             current.remote_queue.revision += 1;
@@ -1005,8 +1541,20 @@ impl Claude {
         // 用户要求只在确实未知时保留核对。空闲与等待时长不能证明未送达；
         // 已接收由原生身份确认，明确拒绝由失败回执结案，读取本身不解除未知消息保护。
         let message = c.remote_queue.messages.iter().find(|m| m.id == client);
+        let pending_steering = c.remote_queue.pending_steering(client);
+        let confirmed_native = find_native_claude_message(
+            client,
+            pending_steering
+                .and_then(|ps| (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str())),
+            None,
+            0,
+            c.turns.as_arcs(),
+            &c.native_clients,
+            None,
+        ) == NativeMessageMatch::Confirmed;
         let accepted = c.remote_queue.accepted.contains_key(client)
-            || c.native_clients.values().any(|id| id == client)
+            || pending_steering.is_some()
+            || confirmed_native
             || c.queued_messages
                 .iter()
                 .any(|m| m["clientUserMessageId"] == client);
@@ -1024,6 +1572,29 @@ impl Claude {
             "unknown"
         });
         result["messageId"] = json!(message.map(|m| m.id.as_str()).unwrap_or(client));
+        if let Some(ps) = pending_steering {
+            elves_protocol_types::apply_steering_receipt_fields(
+                &mut result,
+                &ps.id,
+                Some(&ps.id),
+                ps.sent_at_ms,
+                true,
+            );
+        } else if accepted {
+            let native_sent_at_ms = c
+                .turns
+                .iter()
+                .find(|t| t["id"] == client)
+                .and_then(|t| t["turnStartedAtMs"].as_u64())
+                .unwrap_or(0);
+            elves_protocol_types::apply_steering_receipt_fields(
+                &mut result,
+                client,
+                Some(client),
+                native_sent_at_ms,
+                false,
+            );
+        }
         Ok(result)
     }
 
@@ -1272,6 +1843,7 @@ impl Claude {
                     native_edit: native_edit.clone(),
                     native_command_id: None,
                     since: 0,
+                    restore_before_ids: Vec::new(),
                 };
                 if direct {
                     c.remote_queue.messages.push(new_message);
@@ -1398,6 +1970,8 @@ impl Claude {
                 let mut steer_rollback = c
                     .remote_queue
                     .snapshot_for_steer_rollback(message_id, restore_steer);
+                let restore_before_ids =
+                    capture_steer_restore_before_ids(&c.remote_queue.messages, message_id, steer);
                 let message = c
                     .remote_queue
                     .messages
@@ -1406,6 +1980,7 @@ impl Claude {
                     .ok_or_else(|| error(409, "队列消息已变化"))?;
                 message.state = "sending".into();
                 message.since = now_ms();
+                message.restore_before_ids = restore_before_ids;
                 message.reason.clear();
                 message.manual_paused = false;
                 // 显式重试接管该条操作的后续派发授权；原生暂缓后不能继续绑定已撤销的旧设备而永久滞留。
@@ -1459,6 +2034,8 @@ impl Claude {
             publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         let mut edit_settings = None;
+        let mut prepared_display_content = Value::Null;
+        let mut dispatched_at_ms = message.since;
         let mut result = async {
             let mut c = self.conversation(id).await?;
             if message.compact {
@@ -1488,6 +2065,7 @@ impl Claude {
             if let Some(edit) = &message.native_edit {
                 let (model, effort) = (model.to_owned(), effort.to_owned());
                 edit_settings = Some((model.clone(), effort.clone()));
+                dispatched_at_ms = now_ms();
                 return process
                     .control(
                         json!({"subtype":"shared_edit_message","client_id":message.id,
@@ -1528,6 +2106,10 @@ impl Claude {
             }
             let _send_stage = crate::send_timing::stage("claudeSharedSendMs");
             let content = input_content_async(&message.payload).await?;
+            prepared_display_content =
+                display_content_from_raw(&Value::Array(content.clone()), &message.payload);
+            // 阶段 0.6（0.6-6）：sentAtMs 必须记录真正交给 CLI 的时刻，而非入队排队时刻。
+            dispatched_at_ms = now_ms();
             process
                 .control(
                     json!({"subtype":"shared_send","client_id":message.id,
@@ -1567,151 +2149,55 @@ impl Claude {
                 Some("native_draft" | "interaction_unknown")
             )
         });
-        self.change(|saved| {
-            let c = saved
-                .conversations
-                .get_mut(id)
-                .context("Claude 会话不存在")?;
-            if message.compact {
-                c.remote_queue.observe_compaction(&c.native_control);
-                if c.remote_queue.accepted.get(&message.id) == Some(&fingerprint(&message.payload))
-                    && !c
-                        .remote_queue
-                        .messages
-                        .iter()
-                        .any(|queued| queued.id == message.id)
-                {
-                    // 原生证据可以先于控制回包到达，不能将已执行的同次压缩重新保存为未知、再让用户重试。
-                    result = Ok(json!({"nativeCommand":{"id":message.native_command_id},
-                        "compaction":c.native_control["compaction"]}));
-                }
-            }
-            if deferred {
-                if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
-                    c.remote_queue.awaiting_turn = None;
-                    c.remote_queue.awaiting_started = false;
-                }
-                if let Some(m) = c
-                    .remote_queue
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id == message.id)
-                {
-                    // 版本恢复遇到原生草稿或无法确认输入画面时转为暂停，避免旧运行时或后台轮询把
-                    // 同一条消息永久显示为 sending；执行中的版本错位仍保留 queued 以便自动等待。
-                    // 若原为直发引导（m.direct == true）降级为可见排队项，同步重置 m.steer = false，
-                    // 确保后续空闲自动续发时正常应用权限/模型且遵守 idle_only 约束。
-                    m.state = if manual_version_recovery {
-                        "paused".into()
-                    } else {
-                        "queued".into()
-                    };
-                    let mut promoted_from_direct = false;
-                    if m.direct {
-                        m.direct = false;
-                        m.steer = false;
-                        promoted_from_direct = true;
-                    }
-                    m.manual_paused = false;
-                    m.reason = match manual_version_recovery {
-                        true if result
-                            .as_ref()
-                            .is_ok_and(|r| r["versionRecovery"]["reason"] == "native_draft") =>
-                        {
-                            "Claude 终端有未发送草稿，请先处理后重试".into()
-                        }
-                        true => "无法确认 Claude 原生输入状态，请在原生终端核对后重试".into(),
-                        false => String::new(),
-                    };
-                    if promoted_from_direct {
-                        crate::queue_input::reposition_for_anchors(
-                            &mut c.remote_queue.messages,
-                            &message.id,
-                            |item| {
-                                !item.direct
-                                    && !matches!(item.state.as_str(), "sending" | "unknown")
-                            },
-                            |item| item.id.as_str(),
-                            |item| &item.payload,
-                        );
-                    }
-                }
-                if manual_version_recovery {
-                    let version_reason = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| r["versionRecovery"]["reason"].as_str())
-                        .unwrap_or("interaction_unknown");
-                    c.remote_queue.pause_for_version_recovery(version_reason);
-                    c.remote_queue.paused = true;
-                }
-            } else if result.is_ok() {
+        let (pending_history_push, receipt_sent_at_ms, is_pending_steering) = self
+            .change(|saved| {
+                let c = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
                 if message.compact {
-                    c.remote_queue.awaiting_compaction =
-                        result.as_ref().ok().and_then(|response| {
-                            response["nativeCommand"]["id"].as_str().map(str::to_owned)
-                        });
                     c.remote_queue.observe_compaction(&c.native_control);
+                    if c.remote_queue.accepted.get(&message.id)
+                        == Some(&fingerprint(&message.payload))
+                        && !c
+                            .remote_queue
+                            .messages
+                            .iter()
+                            .any(|queued| queued.id == message.id)
+                    {
+                        // 原生证据可以先于控制回包到达，不能将已执行的同次压缩重新保存为未知、再让用户重试。
+                        result = Ok(json!({"nativeCommand":{"id":message.native_command_id},
+                            "compaction":c.native_control["compaction"]}));
+                    }
                 }
-                if let Some((model, effort)) = &edit_settings {
-                    c.model = model.clone();
-                    c.effort = effort.clone();
-                }
-                if !message.compact {
-                    // 用户要求（OPT-017）：Claude 共享会话普通发送/编辑重发/队列出队/引导确认投递后清除未读。
-                    c.unread = false;
-                }
-                c.remote_queue.messages.retain(|m| m.id != message.id);
-                c.remote_queue
-                    .accepted
-                    .insert(message.id.clone(), fingerprint(&message.payload));
-                // 原生 next 引导只确认消息投递；不能把正在继续执行或已经完成的旧轮次标成“已停止”。
-            } else if not_sent && remove_if_unsent {
-                // 明确未投递的新消息回到原输入框；已有待发消息的重试失败和送达未知仍保留原有核对机制。
-                c.remote_queue.messages.retain(|m| m.id != message.id);
-                if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
-                    c.remote_queue.awaiting_turn = None;
-                }
-            } else if restricted_steer_reject {
-                // 架构收敛（OPT-003 方案 B / R3-3）：经由 RemoteQueue::rollback_restricted_steer 完整还原
-                // 目标项、兄弟项（含 reason）、编辑草稿 original 与队列门禁，绝不清空前序 awaiting_turn 或误暂停整队。
-                if let Some(rollback) = &steer_rollback {
-                    c.remote_queue.rollback_restricted_steer(rollback);
-                }
-            } else if let Some(m) = c
-                .remote_queue
-                .messages
-                .iter_mut()
-                .find(|m| m.id == message.id)
-            {
-                m.state = if not_sent { "paused" } else { "unknown" }.into();
-                m.manual_paused = false;
-                if !not_sent {
-                    m.since = now_ms();
-                }
-                m.reason = if not_sent {
-                    "投递尚未开始，请核对后重试"
-                } else {
-                    "消息送达结果待核对，未自动重发"
-                }
-                .into();
-                if not_sent {
-                    c.remote_queue.awaiting_turn = None;
-                }
-            }
-            if (message.compact || !remove_if_unsent) && result.is_err() && !restricted_steer_reject
-            {
-                // 队列消息投递失败或结果待核对时暂停整个队列，防止后续排队项跳过出错项继续发送。
-                c.remote_queue.pause();
-            }
-            c.remote_queue.revision += 1;
-            c.remote_queue.compact();
-            Ok(())
-        })
-        .await
-        .map_err(|e| {
-            dispatched_unknown(ApiError::new(503, format!("消息投递状态保存失败：{e}")))
-        })?;
+                let outcome = apply_dispatch_result_to_conversation(
+                    c,
+                    DispatchOutcomeContext {
+                        epoch: &self.epoch,
+                        message: &message,
+                        steer,
+                        remove_if_unsent,
+                        deferred,
+                        manual_version_recovery,
+                        not_sent,
+                        restricted_steer_reject,
+                        steer_rollback: steer_rollback.as_ref(),
+                        edit_settings: edit_settings.as_ref(),
+                        prepared_display_content: &prepared_display_content,
+                        dispatched_at_ms,
+                        result: &result,
+                    },
+                );
+                Ok(outcome)
+            })
+            .await
+            .map_err(|e| {
+                dispatched_unknown(ApiError::new(503, format!("消息投递状态保存失败：{e}")))
+            })?;
+        // 阶段 0.6（0.6-3 / P12）：引导被接收后先推送带待生效轮次与已移除排队项的 claude/history/updated，再推队列变更并返回 HTTP 回执。
+        if let Some(params) = pending_history_push {
+            self.publish(json!({"method": "claude/history/updated", "params": params}));
+        }
         publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         crate::send_timing::record_stage("claudeFinalizeQueueMs", finalize_started.elapsed());
         if deferred {
@@ -1731,6 +2217,15 @@ impl Claude {
             "claude-wsl-shared"
         });
         response["nativeId"] = json!(c.native_id);
+        if !message.compact && !deferred {
+            elves_protocol_types::apply_steering_receipt_fields(
+                &mut response,
+                &message.id,
+                Some(&message.id),
+                receipt_sent_at_ms,
+                is_pending_steering,
+            );
+        }
         // 用户要求队列实际接收才累计命名输入；历史编辑和压缩均不成为新的普通消息。
         if !message.compact
             && message.native_edit.is_none()
@@ -1744,6 +2239,804 @@ impl Claude {
             );
         }
         Ok(response)
+    }
+
+    /// 阶段 0.6 返工（T1）：判断 Claude CLI 是否已退出的唯一入口（调用方已持会话锁 `self.locks[id]`）。
+    /// 只有经 `attach_only` 探测宿主并明确收到 `host_exit`（无宿主时亦回此帧）才返回 `Exited`；
+    /// 没有连接对象、通道断开、接入超时、宿主回 `host_error` 或 `sessionAlive == false` 一律返回 `Unknown`。
+    pub(super) async fn check_cli_state_locked(
+        self: &Arc<Self>,
+        id: &str,
+        ensure_process: bool,
+    ) -> (ClaudeCliState, Option<Arc<Process>>) {
+        let mut process = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .cloned();
+        if process.is_none()
+            && ensure_process
+            && let Ok(c) = self.conversation(id).await
+            && c.shared
+            && !c.deleted
+            && c.resumed
+            && let Ok(spawned) = self.spawn(&c).await
+            && self.accepting()
+        {
+            self.processes
+                .lock()
+                .await
+                .insert(id.to_owned(), spawned.clone());
+            process = Some(spawned);
+        }
+        let Some(proc) = process.filter(|p| p.shared && p.channel.live.load(Ordering::Acquire))
+        else {
+            return (ClaudeCliState::Unknown, None);
+        };
+        let state = match proc
+            .control(json!({"subtype": "shared_attach"}), None)
+            .await
+        {
+            Ok(reply) => match reply["cliState"].as_str() {
+                Some("alive") => ClaudeCliState::Alive,
+                Some("exited") => ClaudeCliState::Exited,
+                _ => ClaudeCliState::Unknown,
+            },
+            Err(_) => ClaudeCliState::Unknown,
+        };
+        (state, Some(proc))
+    }
+
+    /// 阶段 0.6（0.6-2）与阶段 0.6 返工（T1）：
+    /// 点停止时若尚未接上宿主或存在待生效引导，先通过唯一 `check_cli_state_locked` 接回宿主，
+    /// 再对未生效引导发 `cancel_async_message` 撤回并发送 `interrupt`；
+    /// 仅在确认撤回成功或宿主明确回 `host_exit` 时，按 2.1 间隔两遍核对原生记录后退回排队区标“已暂停”。
+    pub(super) async fn cancel_and_reconcile_pending_steerings_on_stop(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Conversation,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<bool> {
+        let pending_list: Vec<(String, String)> = self
+            .conversation(id)
+            .await?
+            .remote_queue
+            .pending_steerings
+            .iter()
+            .filter(|ps| !ps.verifying_cancel)
+            .map(|ps| (ps.id.clone(), ps.native_uuid.clone()))
+            .collect();
+        let existing_live = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .cloned();
+        let mut released_ids: Vec<String> = Vec::new();
+        let mut uncertain_ids: Vec<String> = Vec::new();
+
+        // 非共享旧 stdio 路径沿用既有行为。
+        if !c.shared {
+            if let Some(proc) = existing_live.as_ref() {
+                let reply = proc
+                    .control(json!({"subtype": "interrupt"}), Some(authorization))
+                    .await?;
+                return Ok(reply["forced"] == true);
+            }
+            self.finish(id, None, true, None).await?;
+            return Ok(false);
+        }
+
+        // 无存活连接对象或存在待生效引导时，先经唯一 `check_cli_state_locked` 接回宿主并确认三态；
+        // 已有存活连接且无待生效引导时直接发 `interrupt`（若对端未接上宿主，`peer::interrupt` 内部亦会先 `attach_only` 接回宿主）。
+        let process = if existing_live.is_none() || !pending_list.is_empty() {
+            let (cli_state, proc) = self.check_cli_state_locked(id, true).await;
+            match cli_state {
+                ClaudeCliState::Alive => proc,
+                ClaudeCliState::Exited => {
+                    if !pending_list.is_empty() {
+                        let all_ids: Vec<String> =
+                            pending_list.iter().map(|(sid, _)| sid.clone()).collect();
+                        let settled = self
+                            .reconcile_released_pending_steerings_locked(
+                                id,
+                                &all_ids,
+                                proc.as_ref(),
+                            )
+                            .await?;
+                        if !settled {
+                            self.spawn_verify_pending_steerings(id.to_owned());
+                        }
+                    }
+                    return Ok(false);
+                }
+                ClaudeCliState::Unknown => {
+                    if !pending_list.is_empty() {
+                        self.spawn_verify_pending_steerings(id.to_owned());
+                    }
+                    return Err(error(
+                        503,
+                        "尚未接上 Claude 宿主，无法确认停止是否生效，请稍后重试",
+                    ));
+                }
+            }
+        } else {
+            existing_live
+        };
+
+        let Some(proc) = process.as_ref() else {
+            if !pending_list.is_empty() {
+                self.spawn_verify_pending_steerings(id.to_owned());
+            }
+            return Err(error(
+                503,
+                "尚未接上 Claude 宿主，无法确认停止是否生效，请稍后重试",
+            ));
+        };
+
+        // 阶段 0.6 返工（T10）：同时并发撤回全部未生效引导，最多等 1 秒即发 `interrupt`；
+        // 1 秒内没等到回执的交给后台收割任务在中断后继续核对，中断失败时也先安排好核对再返回错误。
+        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<(String, CancelAsyncOutcome)>();
+        let mut in_flight: HashSet<String> = HashSet::new();
+        for (steer_id, native_uuid) in &pending_list {
+            if native_uuid.is_empty() {
+                uncertain_ids.push(steer_id.clone());
+                continue;
+            }
+            in_flight.insert(steer_id.clone());
+            let proc_clone = proc.clone();
+            let auth_clone = authorization.clone();
+            let tx = cancel_tx.clone();
+            let sid = steer_id.clone();
+            let uuid_owned = native_uuid.clone();
+            tokio::spawn(async move {
+                let outcome = match proc_clone
+                    .control(
+                        json!({"subtype": "cancel_async_message", "message_uuid": uuid_owned}),
+                        Some(&auth_clone),
+                    )
+                    .await
+                {
+                    Ok(reply)
+                        if reply["cancelled"] == true
+                            || reply["cliState"] == "exited"
+                            || reply["cliExited"] == true =>
+                    {
+                        CancelAsyncOutcome::Released
+                    }
+                    Ok(reply) if reply["unknown"] == true || reply["refused"] == true => {
+                        CancelAsyncOutcome::Uncertain
+                    }
+                    Ok(_) => {
+                        // cancelled: false 且 CLI 仍存活说明已被 CLI 读取消费，保持待生效等待原生记录落盘，绝不退回。
+                        CancelAsyncOutcome::Consumed
+                    }
+                    Err(_) => {
+                        // 连接报错或超时均不算 CLI 已退出，先标为不确定，后续经唯一判断函数确认。
+                        CancelAsyncOutcome::Uncertain
+                    }
+                };
+                let _ = tx.send((sid, outcome));
+            });
+        }
+        drop(cancel_tx);
+        if !in_flight.is_empty() {
+            tokio::task::yield_now().await;
+            let deadline = tokio::time::Instant::now() + STOP_CANCEL_WAIT_BUDGET;
+            while !in_flight.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, cancel_rx.recv()).await {
+                    Ok(Some((sid, outcome))) => {
+                        in_flight.remove(&sid);
+                        match outcome {
+                            CancelAsyncOutcome::Released => released_ids.push(sid),
+                            CancelAsyncOutcome::Consumed => {}
+                            CancelAsyncOutcome::Uncertain => uncertain_ids.push(sid),
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        let had_in_flight = !in_flight.is_empty();
+        let mut pending_cancel_ids: Vec<String> = uncertain_ids.clone();
+        pending_cancel_ids.extend(in_flight.iter().cloned());
+        if !pending_cancel_ids.is_empty() {
+            self.update_pending_steerings_flags(id, &pending_cancel_ids, None, Some(true))
+                .await;
+        }
+        if had_in_flight {
+            self.spawn_collect_late_cancel_results(id.to_owned(), in_flight.clone(), cancel_rx);
+        }
+        self.change(|saved| {
+            if let Some(turn) = saved
+                .conversations
+                .get_mut(id)
+                .and_then(|cur| cur.turns.last_mut())
+                .filter(|t| t["status"] == "inProgress")
+            {
+                elves_protocol_types::TurnMut::new(turn).set_stop_requested(true);
+            }
+            Ok(())
+        })
+        .await?;
+        let reply = match proc
+            .control(json!({"subtype": "interrupt"}), Some(authorization))
+            .await
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                // 阶段 0.6 返工（T10）：发中断报错时，先安排好已撤回和不确定引导的核对，再返回错误。
+                self.update_pending_steerings_flags(id, &released_ids, Some(true), Some(false))
+                    .await;
+                if !released_ids.is_empty() || !uncertain_ids.is_empty() || had_in_flight {
+                    self.spawn_verify_pending_steerings(id.to_owned());
+                }
+                return Err(err);
+            }
+        };
+        // 原生 CLI 一直没有响应停止请求时，对端已强制结束它的进程（见 peer.rs 的 interrupt）；
+        // 带回给网页，让用户知道这次停止是强制的，而不是静默成功。
+        let forced = reply["forced"] == true;
+        if !uncertain_ids.is_empty() || had_in_flight {
+            let cli_exited = if forced || reply["cliState"] == "exited" {
+                ClaudeCliState::Exited
+            } else {
+                self.check_cli_state_locked(id, false).await.0
+            };
+            match cli_exited {
+                ClaudeCliState::Exited => {
+                    released_ids.extend(uncertain_ids);
+                    released_ids.extend(in_flight);
+                }
+                // R2：CLI 保持存活或状态未知时，均须交给后台核对循环重试未决定的 cancel_async_message 或继续探测宿主。
+                ClaudeCliState::Unknown | ClaudeCliState::Alive => {
+                    self.spawn_verify_pending_steerings(id.to_owned());
+                }
+            }
+        }
+        if !released_ids.is_empty() {
+            let settled = self
+                .reconcile_released_pending_steerings_locked(id, &released_ids, Some(proc))
+                .await?;
+            // 阶段 0.6（C7/M6）：前台单次原生同步失败时不放弃确认，交由后台按 350ms -> 5s 持续退避核对直到得出结局。
+            if !settled {
+                self.spawn_verify_pending_steerings(id.to_owned());
+            }
+        }
+        Ok(forced)
+    }
+
+    async fn update_pending_steerings_flags(
+        &self,
+        id: &str,
+        target_ids: &[String],
+        set_released: Option<bool>,
+        set_cancel_requested: Option<bool>,
+    ) {
+        if target_ids.is_empty() {
+            return;
+        }
+        let _ = self
+            .change(|saved| {
+                if let Some(cur) = saved.conversations.get_mut(id) {
+                    for ps in &mut cur.remote_queue.pending_steerings {
+                        if target_ids.iter().any(|tid| tid == &ps.id) {
+                            if let Some(val) = set_released {
+                                ps.released = val;
+                            }
+                            if let Some(val) = set_cancel_requested {
+                                ps.cancel_requested = val;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    /// 阶段 0.6 返工（R2）：CLI 保持存活且存在 `cancel_requested && !released` 的待生效引导时，
+    /// 先刷新一次原生记录，对仍未落盘的条目重发 `cancel_async_message` 得出明确结论（避免首撤 Uncertain 永久卡死）。
+    /// 返回 `(新确认已释放的 ID 列表, 是否仍有 Uncertain 需继续退避重试)`。
+    async fn retry_cancel_requested_while_alive(
+        self: &Arc<Self>,
+        id: &str,
+        proc: Option<&Arc<Process>>,
+    ) -> (Vec<String>, bool) {
+        let Some(proc) = proc else {
+            return (Vec::new(), true);
+        };
+        let _ = proc.control(json!({"subtype": "shared_sync"}), None).await;
+        let to_retry: Vec<(String, String)> = self
+            .saved
+            .read_snapshot()
+            .get(id)
+            .map(|cur| {
+                cur.remote_queue
+                    .pending_steerings
+                    .iter()
+                    .filter(|ps| ps.cancel_requested && !ps.released)
+                    .map(|ps| (ps.id.clone(), ps.native_uuid.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if to_retry.is_empty() {
+            return (Vec::new(), false);
+        }
+        let mut newly_released = Vec::new();
+        let mut consumed = Vec::new();
+        let mut still_uncertain = false;
+        for (sid, native_uuid) in to_retry {
+            if native_uuid.is_empty() {
+                still_uncertain = true;
+                continue;
+            }
+            let req = json!({"subtype": "cancel_async_message", "message_uuid": native_uuid});
+            match tokio::time::timeout(Duration::from_secs(2), proc.control(req, None)).await {
+                Ok(Ok(reply))
+                    if reply["cancelled"] == true
+                        || reply["cliState"] == "exited"
+                        || reply["cliExited"] == true =>
+                {
+                    newly_released.push(sid);
+                }
+                Ok(Ok(reply)) if reply["unknown"] == true || reply["refused"] == true => {
+                    still_uncertain = true;
+                }
+                Ok(Ok(_)) => {
+                    consumed.push(sid);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    still_uncertain = true;
+                }
+            }
+        }
+        self.update_pending_steerings_flags(id, &newly_released, Some(true), Some(false))
+            .await;
+        self.update_pending_steerings_flags(id, &consumed, None, Some(false))
+            .await;
+        if !consumed.is_empty() {
+            let _ = proc.control(json!({"subtype": "shared_sync"}), None).await;
+        }
+        (newly_released, still_uncertain)
+    }
+
+    /// 阶段 0.6 返工（T10）：收割停止前 1 秒预算内尚未返回的并发撤回请求回执，
+    /// 一旦收到 `Released` 立即标记 `released` 并触发统一后台核对；收到 `Uncertain` 同样触发核对。
+    fn spawn_collect_late_cancel_results(
+        self: &Arc<Self>,
+        id: String,
+        mut pending_ids: HashSet<String>,
+        mut rx: mpsc::UnboundedReceiver<(String, CancelAsyncOutcome)>,
+    ) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            while !pending_ids.is_empty() {
+                let Some((sid, outcome)) = rx.recv().await else {
+                    break;
+                };
+                pending_ids.remove(&sid);
+                match outcome {
+                    CancelAsyncOutcome::Released => {
+                        service
+                            .update_pending_steerings_flags(&id, &[sid], Some(true), Some(false))
+                            .await;
+                        service.spawn_verify_pending_steerings(id.clone());
+                    }
+                    CancelAsyncOutcome::Uncertain => {
+                        service
+                            .update_pending_steerings_flags(&id, &[sid], None, Some(true))
+                            .await;
+                        service.spawn_verify_pending_steerings(id.clone());
+                    }
+                    CancelAsyncOutcome::Consumed => {
+                        service
+                            .update_pending_steerings_flags(&id, &[sid], None, Some(false))
+                            .await;
+                    }
+                }
+            }
+            if !pending_ids.is_empty() {
+                let leftover: Vec<String> = pending_ids.into_iter().collect();
+                service
+                    .update_pending_steerings_flags(&id, &leftover, None, Some(true))
+                    .await;
+                service.spawn_verify_pending_steerings(id);
+            }
+        });
+    }
+
+    /// 阶段 0.6 返工（T1）：启动按会话去重的后台待生效引导核实循环。
+    /// 绝不把断线、重启、`sessionAlive == false` 当成 CLI 已退出：
+    /// - 宿主仍在（Alive）：保持待生效，等 CLI 自己执行（仅核对先前显式 `released` 的项）；
+    /// - 宿主明确回 `host_exit`（Exited）：完整读两遍原生记录，都没有才退回排队区；
+    /// - 无法确认（Unknown）：隔 350 毫秒～5 秒再接一次宿主，不退回、不重发。
+    /// 经由 `Pin<Box<dyn Future>>` 擦除具体异步状态机类型，避免 `apply_shared_snapshot -> spawn -> launch_io` 的递归类型环。
+    pub(super) fn spawn_verify_pending_steerings(self: &Arc<Self>, id: String) {
+        if id.is_empty() || !self.accepting() {
+            return;
+        }
+        {
+            let mut active = self
+                .pending_steering_verifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rerun) = active.get_mut(&id) {
+                *rerun = true;
+                return;
+            }
+            active.insert(id.clone(), false);
+        }
+        let service = self.clone();
+        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move {
+                struct VerifierGuard {
+                    service: Arc<Claude>,
+                    id: String,
+                }
+                impl Drop for VerifierGuard {
+                    fn drop(&mut self) {
+                        self.service
+                            .pending_steering_verifiers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.id);
+                    }
+                }
+                let _guard = VerifierGuard {
+                    service: service.clone(),
+                    id: id.clone(),
+                };
+                loop {
+                    service.verify_pending_steerings_background(&id).await;
+                    let rerun = {
+                        let mut active = service
+                            .pending_steering_verifiers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if active.get(&id).copied() == Some(true) {
+                            active.insert(id.clone(), false);
+                            true
+                        } else {
+                            active.remove(&id);
+                            false
+                        }
+                    };
+                    if !rerun || !service.accepting() {
+                        break;
+                    }
+                }
+            });
+        tokio::spawn(fut);
+    }
+
+    async fn verify_pending_steerings_background(self: &Arc<Self>, id: &str) {
+        if !self.accepting() {
+            return;
+        }
+        let mut backoff = Duration::from_millis(350);
+        let max_backoff = Duration::from_millis(5_000);
+        let retry_delay = |cur: Duration| {
+            let interval = self.steering_recheck_interval();
+            if interval < Duration::from_millis(350) {
+                interval.max(Duration::from_millis(20))
+            } else {
+                cur
+            }
+        };
+        while self.accepting() {
+            let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
+                tokio::time::sleep(retry_delay(backoff)).await;
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            };
+            let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
+            let _guard = lock.lock().await;
+            let Ok(cur) = self.conversation(id).await else {
+                return;
+            };
+            if cur.remote_queue.pending_steerings.is_empty() {
+                return;
+            }
+            let released_ids: Vec<String> = cur
+                .remote_queue
+                .pending_steerings
+                .iter()
+                .filter(|ps| ps.released)
+                .map(|ps| ps.id.clone())
+                .collect();
+            let unreleased_ids: Vec<String> = cur
+                .remote_queue
+                .pending_steerings
+                .iter()
+                .filter(|ps| !ps.released)
+                .map(|ps| ps.id.clone())
+                .collect();
+
+            let (target_ids, proc, keep_polling_unknown) = if unreleased_ids.is_empty() {
+                let proc = self
+                    .processes
+                    .lock()
+                    .await
+                    .get(id)
+                    .filter(|p| p.channel.live.load(Ordering::Acquire))
+                    .cloned();
+                (released_ids, proc, false)
+            } else {
+                let (cli_state, proc) = self.check_cli_state_locked(id, true).await;
+                match cli_state {
+                    ClaudeCliState::Alive => {
+                        // 宿主仍在运行：未要求撤回的引导保持待生效，绝不退回或重发；
+                        // 对此前停止时因 Uncertain 标记了 cancel_requested 的引导重发撤回以得出明确结论（R2）。
+                        let (newly_released, still_uncertain) = self
+                            .retry_cancel_requested_while_alive(id, proc.as_ref())
+                            .await;
+                        let mut targets = released_ids;
+                        targets.extend(newly_released);
+                        if targets.is_empty() && !still_uncertain {
+                            return;
+                        }
+                        (targets, proc, still_uncertain)
+                    }
+                    ClaudeCliState::Exited => {
+                        // 宿主经 attach_only 明确返回 host_exit：所有待生效引导执行两遍原生核对，两遍都没有才退回排队区。
+                        let mut all_ids = released_ids;
+                        all_ids.extend(unreleased_ids);
+                        (all_ids, proc, false)
+                    }
+                    ClaudeCliState::Unknown => {
+                        // 证据未拿到：仅可尝试核对先前已显式撤回（released）的项，其余保持待生效，按 350ms -> 5s 再探测宿主。
+                        (released_ids, proc, true)
+                    }
+                }
+            };
+
+            let reconciled = if target_ids.is_empty() {
+                Ok(false)
+            } else {
+                self.reconcile_released_pending_steerings_locked(id, &target_ids, proc.as_ref())
+                    .await
+            };
+            if !keep_polling_unknown && matches!(reconciled, Ok(true)) {
+                return;
+            }
+            drop(_guard);
+            drop(_lifecycle);
+            tokio::time::sleep(retry_delay(backoff)).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    }
+
+    /// 按阶段 0.6 第 2.1 节，在 CLI 已释放引导后间隔 `steering_recheck_interval`（默认 1 秒）核对两遍原生记录：
+    /// - 任一遍命中原生记录：确认生效，不退回；
+    /// - 两遍均未命中且无“疑似是它”：移出待生效与正文，退回排队区原位标“已暂停”；
+    /// - 命中“疑似是它”：退回排队区原位标“待核对”（`outcome-unknown`），绝不自动重发；
+    /// - 返回 `Ok(false)` 表示原生同步临时失败，调用方应交由后台按 350ms -> 5s 退避持续重试。
+    pub(super) async fn reconcile_released_pending_steerings_locked(
+        self: &Arc<Self>,
+        id: &str,
+        target_ids: &[String],
+        process: Option<&Arc<Process>>,
+    ) -> anyhow::Result<bool> {
+        let active_targets: Vec<String> = self
+            .change(|saved| {
+                let Some(cur) = saved.conversations.get_mut(id) else {
+                    return Ok(Vec::new());
+                };
+                let mut claimed = Vec::new();
+                for ps in &mut cur.remote_queue.pending_steerings {
+                    if target_ids.iter().any(|tid| tid == &ps.id) {
+                        ps.released = true;
+                        ps.cancel_requested = false;
+                        if !ps.verifying_cancel {
+                            ps.verifying_cancel = true;
+                            claimed.push(ps.id.clone());
+                        }
+                    }
+                }
+                Ok(claimed)
+            })
+            .await?;
+        if active_targets.is_empty() {
+            return Ok(true);
+        }
+        // 第 1 遍完整刷新原生记录。
+        if !self.sync_native_for_steering_check(id, process).await {
+            self.clear_verifying_cancel_flags(id, &active_targets).await;
+            return Ok(false);
+        }
+        let remaining = self
+            .prune_confirmed_pending_targets(id, &active_targets)
+            .await?;
+        if remaining.is_empty() {
+            return Ok(true);
+        }
+        // 按 2.1 节间隔 1 秒（单测可注入短间隔）做第 2 遍核对，捕捉晚落盘的原生记录。
+        tokio::time::sleep(self.steering_recheck_interval()).await;
+        if !self.sync_native_for_steering_check(id, process).await {
+            self.clear_verifying_cancel_flags(id, &remaining).await;
+            return Ok(false);
+        }
+        let (history_push, abandoned_uuids) = self
+            .change(|saved| {
+                let Some(cur) = saved.conversations.get_mut(id) else {
+                    return Ok((None, Vec::new()));
+                };
+                let mut changed = false;
+                let mut abandoned_uuids = Vec::new();
+                for tid in &remaining {
+                    let Some(ps) = cur.remote_queue.pending_steering(tid).cloned() else {
+                        continue;
+                    };
+                    let expected_text = ps.payload["prompt"].as_str().unwrap_or("");
+                    let verdict = find_native_claude_message(
+                        &ps.id,
+                        (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()),
+                        Some(expected_text),
+                        ps.sent_at_ms,
+                        cur.turns.as_arcs(),
+                        &cur.native_clients,
+                        None,
+                    );
+                    match verdict {
+                        NativeMessageMatch::Confirmed => {
+                            cur.remote_queue
+                                .pending_steerings
+                                .retain(|entry| entry.id != ps.id);
+                            cur.remote_queue.revision += 1;
+                            changed = true;
+                        }
+                        NativeMessageMatch::Ambiguous | NativeMessageMatch::NotFound => {
+                            let ambiguous = verdict == NativeMessageMatch::Ambiguous;
+                            if let Some(removed) = cur
+                                .remote_queue
+                                .return_pending_steering_to_queue(&ps.id, ambiguous)
+                            {
+                                cur.queued_messages
+                                    .retain(|m| m["clientUserMessageId"] != removed.id);
+                                if !removed.native_uuid.is_empty() {
+                                    abandoned_uuids.push(removed.native_uuid);
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                let push = changed.then(|| {
+                    cur.build_history_update_params(&self.epoch, now_ms(), true, &[], false)
+                });
+                Ok((push, abandoned_uuids))
+            })
+            .await?;
+        for uuid in abandoned_uuids {
+            if let Some(proc) = process.filter(|p| p.channel.live.load(Ordering::Acquire)) {
+                let _ = proc
+                    .control(json!({"subtype": "abandon_pending", "uuid": uuid}), None)
+                    .await;
+            }
+        }
+        if let Some(params) = history_push {
+            self.publish(json!({"method": "claude/history/updated", "params": params}));
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
+        }
+        Ok(true)
+    }
+
+    async fn clear_verifying_cancel_flags(&self, id: &str, targets: &[String]) {
+        let _ = self
+            .change(|saved| {
+                if let Some(cur) = saved.conversations.get_mut(id) {
+                    for ps in &mut cur.remote_queue.pending_steerings {
+                        if targets.iter().any(|tid| tid == &ps.id) {
+                            ps.verifying_cancel = false;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn prune_confirmed_pending_targets(
+        &self,
+        id: &str,
+        targets: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let (remaining, history_push) = self
+            .change(|saved| {
+                let Some(cur) = saved.conversations.get_mut(id) else {
+                    return Ok((Vec::new(), None));
+                };
+                let mut remaining = Vec::new();
+                let mut confirmed_ids = Vec::new();
+                for tid in targets {
+                    let Some(ps) = cur.remote_queue.pending_steering(tid) else {
+                        continue;
+                    };
+                    let matched = find_native_claude_message(
+                        &ps.id,
+                        (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()),
+                        None,
+                        ps.sent_at_ms,
+                        cur.turns.as_arcs(),
+                        &cur.native_clients,
+                        None,
+                    ) == NativeMessageMatch::Confirmed;
+                    if matched {
+                        confirmed_ids.push(tid.clone());
+                    } else {
+                        remaining.push(tid.clone());
+                    }
+                }
+                let push = if !confirmed_ids.is_empty() {
+                    cur.remote_queue
+                        .pending_steerings
+                        .retain(|ps| !confirmed_ids.iter().any(|cid| cid == &ps.id));
+                    cur.remote_queue.revision += 1;
+                    Some(cur.build_history_update_params(&self.epoch, now_ms(), true, &[], false))
+                } else {
+                    None
+                };
+                Ok((remaining, push))
+            })
+            .await?;
+        if let Some(params) = history_push {
+            self.publish(json!({"method": "claude/history/updated", "params": params}));
+        }
+        Ok(remaining)
+    }
+
+    async fn sync_native_for_steering_check(
+        self: &Arc<Self>,
+        id: &str,
+        process: Option<&Arc<Process>>,
+    ) -> bool {
+        if let Some(proc) = process.filter(|p| p.channel.live.load(Ordering::Acquire)) {
+            return proc
+                .control(json!({"subtype": "shared_sync"}), None)
+                .await
+                .is_ok();
+        }
+        let Ok(c) = self.conversation(id).await else {
+            return false;
+        };
+        let Ok(reader) = self.native_fast_reader(&c.config).await else {
+            return false;
+        };
+        let mut pending = c.queued_messages.clone();
+        pending.extend(c.remote_queue.native_intents());
+        let Ok(frame) = reader
+            .control(
+                json!({
+                    "subtype": "read_history",
+                    "native_id": c.native_id,
+                    "clients": c.native_clients,
+                    "pending": pending,
+                    "model": c.model,
+                    "native_control": c.native_control,
+                }),
+                None,
+            )
+            .await
+        else {
+            return false;
+        };
+        self.apply_shared_snapshot(
+            id,
+            &format!("native-history-{}", c.native_id),
+            &frame,
+            json!({}),
+            false,
+        )
+        .await
+        .is_ok()
     }
 
     pub(super) async fn drain_remote_queues(self: &Arc<Self>) {
@@ -2324,6 +3617,250 @@ impl RemoteQueue {
         response["messageId"] = json!(message_id);
         Ok((response, changed))
     }
+}
+
+fn capture_steer_restore_before_ids(
+    messages: &[Message],
+    message_id: &str,
+    steer: bool,
+) -> Vec<String> {
+    if !steer {
+        return Vec::new();
+    }
+    let Some(pos) = messages.iter().position(|m| m.id == message_id) else {
+        return Vec::new();
+    };
+    let slice = if messages[pos].direct {
+        messages
+    } else {
+        &messages[pos + 1..]
+    };
+    slice
+        .iter()
+        .filter(|m| m.id != message_id && !m.direct && m.state != "editing")
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+struct DispatchOutcomeContext<'a> {
+    epoch: &'a str,
+    message: &'a Message,
+    steer: bool,
+    remove_if_unsent: bool,
+    deferred: bool,
+    manual_version_recovery: bool,
+    not_sent: bool,
+    restricted_steer_reject: bool,
+    steer_rollback: Option<&'a SteerAdmissionRollback>,
+    edit_settings: Option<&'a (String, String)>,
+    prepared_display_content: &'a Value,
+    dispatched_at_ms: u64,
+    result: &'a anyhow::Result<Value>,
+}
+
+/// 将 `dispatch_remote_with_steer_restore` 的投递结果原子写入会话队列与待生效引导列表，
+/// 返回 `(是否需主动补推 claude/history/updated, 交付时刻 sentAtMs, 当前是否仍处待生效态)`。
+fn apply_dispatch_result_to_conversation(
+    c: &mut Conversation,
+    ctx: DispatchOutcomeContext<'_>,
+) -> (Option<Value>, u64, bool) {
+    let DispatchOutcomeContext {
+        epoch,
+        message,
+        steer,
+        remove_if_unsent,
+        deferred,
+        manual_version_recovery,
+        not_sent,
+        restricted_steer_reject,
+        steer_rollback,
+        edit_settings,
+        prepared_display_content,
+        dispatched_at_ms,
+        result,
+    } = ctx;
+    let mut pending_history_push = None;
+    let mut receipt_sent_at_ms = dispatched_at_ms;
+    let mut is_pending_steering = false;
+
+    if deferred {
+        if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
+            c.remote_queue.awaiting_turn = None;
+            c.remote_queue.awaiting_started = false;
+        }
+        if let Some(m) = c
+            .remote_queue
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message.id)
+        {
+            // 版本恢复遇到原生草稿或无法确认输入画面时转为暂停，避免旧运行时或后台轮询把
+            // 同一条消息永久显示为 sending；执行中的版本错位仍保留 queued 以便自动等待。
+            // 若原为直发引导（m.direct == true）降级为可见排队项，同步重置 m.steer = false，
+            // 确保后续空闲自动续发时正常应用权限/模型且遵守 idle_only 约束。
+            m.state = if manual_version_recovery {
+                "paused".into()
+            } else {
+                "queued".into()
+            };
+            let mut promoted_from_direct = false;
+            if m.direct {
+                m.direct = false;
+                m.steer = false;
+                promoted_from_direct = true;
+            }
+            m.manual_paused = false;
+            m.reason = match manual_version_recovery {
+                true if result
+                    .as_ref()
+                    .is_ok_and(|r| r["versionRecovery"]["reason"] == "native_draft") =>
+                {
+                    "Claude 终端有未发送草稿，请先处理后重试".into()
+                }
+                true => "无法确认 Claude 原生输入状态，请在原生终端核对后重试".into(),
+                false => String::new(),
+            };
+            if promoted_from_direct {
+                crate::queue_input::reposition_for_anchors(
+                    &mut c.remote_queue.messages,
+                    &message.id,
+                    |item| !item.direct && !matches!(item.state.as_str(), "sending" | "unknown"),
+                    |item| item.id.as_str(),
+                    |item| &item.payload,
+                );
+            }
+        }
+        if manual_version_recovery {
+            let version_reason = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r["versionRecovery"]["reason"].as_str())
+                .unwrap_or("interaction_unknown");
+            c.remote_queue.pause_for_version_recovery(version_reason);
+            c.remote_queue.paused = true;
+        }
+    } else if let Ok(send_reply) = result {
+        if message.compact {
+            c.remote_queue.awaiting_compaction = send_reply["nativeCommand"]["id"]
+                .as_str()
+                .map(str::to_owned);
+            c.remote_queue.observe_compaction(&c.native_control);
+        }
+        if let Some((model, effort)) = edit_settings {
+            c.model = model.clone();
+            c.effort = effort.clone();
+        }
+        if !message.compact {
+            // 用户要求（OPT-017）：Claude 共享会话普通发送/编辑重发/队列出队/引导确认投递后清除未读。
+            c.unread = false;
+        }
+        let stored_intent_uuid = c
+            .remote_queue
+            .messages
+            .iter()
+            .find(|m| m.id == message.id)
+            .and_then(|m| m.native_intent.as_ref())
+            .and_then(|v| elves_protocol_types::LocalIntentRef::new(v).native_uuid())
+            .map(str::to_owned);
+        c.remote_queue.messages.retain(|m| m.id != message.id);
+        c.remote_queue
+            .accepted
+            .insert(message.id.clone(), fingerprint(&message.payload));
+        let native_uuid = send_reply["nativeUuid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(stored_intent_uuid)
+            .unwrap_or_default();
+        receipt_sent_at_ms = send_reply["sentAtMs"]
+            .as_u64()
+            .filter(|&ms| ms > 0)
+            .unwrap_or(dispatched_at_ms);
+        // 阶段 0.6（0.6-3）：引导已被 CLI 接收且尚未出现在原生记录中时，记入待生效引导并准备补推历史更新。
+        if steer && !message.compact && message.native_edit.is_none() {
+            let already_native = find_native_claude_message(
+                &message.id,
+                (!native_uuid.is_empty()).then_some(native_uuid.as_str()),
+                None,
+                receipt_sent_at_ms,
+                c.turns.as_arcs(),
+                &c.native_clients,
+                None,
+            ) == NativeMessageMatch::Confirmed;
+            if !already_native {
+                let (changed, effective_sent_at_ms) =
+                    c.remote_queue.upsert_pending_steering(PendingSteering {
+                        id: message.id.clone(),
+                        native_uuid,
+                        payload: message.payload.clone(),
+                        display_content: if prepared_display_content.is_array() {
+                            prepared_display_content.clone()
+                        } else {
+                            display_content_from_raw(&Value::Null, &message.payload)
+                        },
+                        created_at: message.created_at,
+                        sent_at_ms: receipt_sent_at_ms,
+                        device_id: message.device_id.clone(),
+                        key_id: message.key_id.clone(),
+                        restore_before_ids: message.restore_before_ids.clone(),
+                        verifying_cancel: false,
+                        released: false,
+                        cancel_requested: false,
+                    });
+                receipt_sent_at_ms = effective_sent_at_ms;
+                is_pending_steering = true;
+                c.queued_messages
+                    .retain(|m| m["clientUserMessageId"] != message.id);
+                if changed {
+                    pending_history_push =
+                        Some(c.build_history_update_params(epoch, now_ms(), true, &[], false));
+                }
+            }
+        }
+    } else if not_sent && remove_if_unsent {
+        // 明确未投递的新消息回到原输入框；已有待发消息的重试失败和送达未知仍保留原有核对机制。
+        c.remote_queue.messages.retain(|m| m.id != message.id);
+        if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
+            c.remote_queue.awaiting_turn = None;
+        }
+    } else if restricted_steer_reject {
+        // 架构收敛（OPT-003 方案 B / R3-3）：经由 RemoteQueue::rollback_restricted_steer 完整还原
+        // 目标项、兄弟项（含 reason）、编辑草稿 original 与队列门禁，绝不清空前序 awaiting_turn 或误暂停整队。
+        if let Some(rollback) = steer_rollback {
+            c.remote_queue.rollback_restricted_steer(rollback);
+        }
+    } else if let Some(m) = c
+        .remote_queue
+        .messages
+        .iter_mut()
+        .find(|m| m.id == message.id)
+    {
+        m.state = if not_sent { "paused" } else { "unknown" }.into();
+        m.manual_paused = false;
+        if !not_sent {
+            m.since = now_ms();
+        }
+        m.reason = if not_sent {
+            "投递尚未开始，请核对后重试"
+        } else {
+            "消息送达结果待核对，未自动重发"
+        }
+        .into();
+        if not_sent {
+            c.remote_queue.awaiting_turn = None;
+        }
+    }
+    if (message.compact || !remove_if_unsent) && result.is_err() && !restricted_steer_reject {
+        // 队列消息投递失败或结果待核对时暂停整个队列，防止后续排队项跳过出错项继续发送。
+        c.remote_queue.pause();
+    }
+    c.remote_queue.revision += 1;
+    c.remote_queue.compact();
+    (
+        pending_history_push,
+        receipt_sent_at_ms,
+        is_pending_steering,
+    )
 }
 
 #[cfg(test)]

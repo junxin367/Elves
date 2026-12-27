@@ -999,7 +999,14 @@ function createQueueReceiptHostHooks(deps: WorkspacePendingHostDeps, getScope: (
       confirmSendDisplay(record.payload, result, { steering: true });
     }
     const rawConfirmedItem = (message ? queuedMessageConfirmedItem(message, id) : null) || record?.item || null;
-    const confirmedItem = rawConfirmedItem ? { ...rawConfirmedItem, ...(result?.pendingSteering === true ? { pendingSteering: true } : {}) } : null;
+    const steerSentAtMs = typeof result?.sentAtMs === "number" && Number.isFinite(result.sentAtMs) && result.sentAtMs > 0 ? result.sentAtMs : undefined;
+    const confirmedItem = rawConfirmedItem
+      ? {
+          ...rawConfirmedItem,
+          ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
+          ...(steerSentAtMs !== undefined ? { sentAtMs: steerSentAtMs } : {}),
+        }
+      : null;
     const receiptState = deps.stores.receipt.getState();
     const ownerKey =
       typeof explicitOwnerKey === "string" && explicitOwnerKey.trim() ? explicitOwnerKey.trim() : deps.getSelectedThreadId() === id ? "main" : `side:${id}`;
@@ -1013,6 +1020,8 @@ function createQueueReceiptHostHooks(deps: WorkspacePendingHostDeps, getScope: (
         messageId,
         status: "confirmed",
         text: prompt,
+        ...(steerSentAtMs !== undefined ? { sentAtMs: steerSentAtMs } : {}),
+        ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
         ...(confirmedItem ? { item: confirmedItem } : {}),
       },
       authEpoch,

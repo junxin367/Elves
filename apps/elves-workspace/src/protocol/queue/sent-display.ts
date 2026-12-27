@@ -8,23 +8,25 @@ import { queueMessageDisplayPrompt, queueMessageQuotes } from "./state";
 import { normalizeQuoteInput } from "../../../../../assets/harness/features/quotes/model.js";
 import { privateInputScope } from "../session/capabilities";
 
+function extractPositiveSentAtMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export const sentMessageDisplays = new Map<any, any>();
 export const retiredSendPayloads = new WeakSet<any>();
-export function rememberSendDisplay(payload?: any, paneTurns: any = null): any {
+export function rememberSendDisplay(payload?: any): any {
   // 用户要求发送和引导成功后才进入正文；这里只保存原输入，不据此展示、确认送达或重发。
+  // 阶段 0.6-4：前端不再用轮次数、index、previousTurnId 推算位置，只按后端给出的 turnId 与第 2.2 节两种规则落位。
   if (!payload?.threadId || !payload.clientUserMessageId || !session || retiredSendPayloads.has(payload)) return null;
   const key: any = JSON.stringify([payload.threadId, payload.clientUserMessageId]);
   const existing: any = sentMessageDisplays.get(key);
   if (existing?.scope === privateInputScope(session)) return existing;
-  const activeTurns: any = paneTurns || (payload.threadId === readMainSessionState().selectedId ? readMainSessionState().turns : null);
   const record: any = {
     payload,
     threadId: payload.threadId,
     clientId: payload.clientUserMessageId,
     scope: privateInputScope(session),
     confirmed: false,
-    previousTurnId: activeTurns ? [...activeTurns.keys()].at(-1) : null,
-    index: activeTurns ? activeTurns.size : Number.MAX_SAFE_INTEGER,
   };
   sentMessageDisplays.set(key, record);
   // 与会话展示缓存一样保留最近 32 个会话；同一会话已显示的成功消息不按条数淘汰。
@@ -32,6 +34,23 @@ export function rememberSendDisplay(payload?: any, paneTurns: any = null): any {
   for (const id of ids.filter((id: any) => id !== readMainSessionState().selectedId && id !== payload.threadId).slice(0, Math.max(0, ids.length - 32)))
     clearSentMessageDisplays(id);
   return record;
+}
+export function clearReturnedSentMessageDisplays(id?: any, identities?: readonly string[]): number {
+  if (!id || !Array.isArray(identities) || identities.length === 0) return 0;
+  const idSet = new Set(identities.filter((entry): entry is string => typeof entry === "string" && entry.length > 0));
+  if (idSet.size === 0) return 0;
+  let removed = 0;
+  for (const [key, record] of sentMessageDisplays) {
+    if (record.threadId !== id) continue;
+    const isUnpromoted = record.item?.pendingSteering === true || !record.nativeItem || record.nativeItem?.pendingSteering === true;
+    if (!isUnpromoted) continue;
+    const recIds = [record.clientId, record.messageId, ...sentMessageIdentities(record.item)];
+    if (recIds.some((identity: any) => typeof identity === "string" && idSet.has(identity))) {
+      sentMessageDisplays.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
 }
 export function clearSentMessageDisplays(id?: any, { retire = false, keepClientId = null }: any = {}): any {
   for (const [key, record] of sentMessageDisplays)
@@ -82,6 +101,7 @@ export function confirmedInputItem(payload?: any): any {
   const remoteVideos: any = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length ? payload.remoteVideos : null;
   const quotedReferences: any =
     Array.isArray(payload.quotes) && payload.quotes.length ? payload.quotes.map((entry: any) => normalizeQuoteInput(entry)).filter(Boolean) : null;
+  const sentAtMs = extractPositiveSentAtMs(payload.sentAtMs);
   return {
     id: `remote-confirmed-input:${payload.clientUserMessageId}`,
     type: "userMessage",
@@ -90,6 +110,8 @@ export function confirmedInputItem(payload?: any): any {
     remotePendingInput: true,
     remoteConfirmedInput: true,
     remoteDirectSend: true,
+    ...(payload.pendingSteering === true ? { pendingSteering: true } : {}),
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(quotedReferences?.length ? { quotedReferences, quotePromptText: payload.prompt || "" } : {}),
     content: [
       ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
@@ -127,6 +149,7 @@ export function queuedMessageSendPayload(message?: any, threadId?: any): any {
           return url ? { ...image, url } : null;
         })
         .filter(Boolean);
+  const sentAtMs = extractPositiveSentAtMs(message?.sentAtMs);
   return {
     threadId,
     clientUserMessageId: visibleQueueMessageKey(message) || message?.id,
@@ -136,6 +159,8 @@ export function queuedMessageSendPayload(message?: any, threadId?: any): any {
     files: message?.context?.fileAttachments?.length ? message.context.fileAttachments : message?.files || [],
     skills: message?.context?.skills?.length ? message.context.skills : message?.skills || [],
     quotes: queueMessageQuotes(message),
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+    ...(message?.pendingSteering === true ? { pendingSteering: true } : {}),
   };
 }
 // 排队消息的已确认正文条目；没有任何可展示内容时返回 null，调用方不得据此隐藏排队行。
@@ -143,7 +168,7 @@ export function queuedMessageConfirmedItem(message?: any, threadId?: any): any {
   const item: any = confirmedInputItem(queuedMessageSendPayload(message, threadId));
   return item.content.length || item.quotedReferences?.length ? item : null;
 }
-export function confirmSendDisplay(payload?: any, result?: any, { steering = false, paneTurns = null, appendTail = false }: any = {}): any {
+export function confirmSendDisplay(payload?: any, result?: any, { steering = false }: any = {}): any {
   const resultThreadId: any = result?.threadId ?? result?.conversationId;
   if (
     !payload?.threadId ||
@@ -163,37 +188,38 @@ export function confirmSendDisplay(payload?: any, result?: any, { steering = fal
       ))
   )
     return false;
-  const record: any = rememberSendDisplay(payload, paneTurns);
+  const record: any = rememberSendDisplay(payload);
   if (!record) return false;
   const changed = !record.confirmed;
   record.confirmed = true;
-  const activeTurns: any = paneTurns || (payload.threadId === readMainSessionState().selectedId ? readMainSessionState().turns : null);
   if (changed) {
     let order: any = 0;
     for (const value of sentMessageDisplays.values()) order = Math.max(order, value.confirmationOrder || 0);
     record.confirmationOrder = order + 1;
-    if (appendTail) {
-      // 编辑分页首轮且服务端暂未返回新 turnId 时，turns 暂时为空但前序仍有未加载历史；
-      // 固定记录尾部索引，确保随后 reloadThread 补回更早轮次时新编辑气泡始终位于末尾而非倒插顶部。
-      record.previousTurnId = activeTurns ? [...activeTurns.keys()].at(-1) || null : null;
-      record.index = Number.MAX_SAFE_INTEGER;
-    } else if (activeTurns) {
-      record.previousTurnId = [...activeTurns.keys()].at(-1) || null;
-      record.index = activeTurns.size;
-    }
-  } else if (!appendTail && record.previousTurnId == null && activeTurns) {
-    // 跨面板慢回执/404 恢复时若首次确认未携带目标面板 paneTurns，后续带 paneTurns 补齐位置锚点。
-    record.previousTurnId = [...activeTurns.keys()].at(-1) || null;
-    record.index = activeTurns.size;
   }
   record.turnId ||= result?.turnId || result?.result?.turnId || null;
   record.messageId ||= result?.messageId || null;
-  record.item ||= {
-    ...confirmedInputItem(payload),
-    // 若后端按双层引导模型返回待生效态（pendingSteering），临时投影同步带上该标记，
-    // 避免 HTTP 回执早于 SSE item/updated 到达时气泡先插在上方再跳到底部。
-    ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
-  };
+  const sentAtMs = extractPositiveSentAtMs(result?.sentAtMs ?? result?.result?.sentAtMs ?? payload?.sentAtMs);
+  const pendingSteering = result?.pendingSteering === true || result?.result?.pendingSteering === true || payload?.pendingSteering === true;
+  if (!record.item) {
+    record.item = {
+      ...confirmedInputItem(payload),
+      // 若后端按双层引导模型返回待生效态（pendingSteering），临时投影同步带上该标记与 sentAtMs，
+      // 避免 HTTP 回执早于 SSE item/updated 到达时气泡闪烁跳位或缺失发送时间（阶段 0.6 第 2.2 节、P10）。
+      ...(pendingSteering ? { pendingSteering: true } : {}),
+      ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+    };
+  } else {
+    const needPatchPending = pendingSteering && record.item.pendingSteering !== true;
+    const needPatchSentAt = sentAtMs !== undefined && extractPositiveSentAtMs(record.item.sentAtMs) === undefined;
+    if (needPatchPending || needPatchSentAt) {
+      record.item = {
+        ...record.item,
+        ...(needPatchPending ? { pendingSteering: true } : {}),
+        ...(needPatchSentAt ? { sentAtMs } : {}),
+      };
+    }
+  }
   return changed;
 }
 export function confirmedSendDisplayFor(message?: any, id: any = readMainSessionState().selectedId): any {
@@ -209,8 +235,11 @@ export function reconcileSentMessageDisplays(id?: any, messages?: any): any {
       changed =
         confirmSendDisplay(record.payload, {
           threadId: id,
+          turnId: message.turnId ?? null,
           messageId: message.id,
           deliveryState: "accepted",
+          ...(extractPositiveSentAtMs(message.sentAtMs) !== undefined ? { sentAtMs: message.sentAtMs } : {}),
+          ...(message.pendingSteering === true ? { pendingSteering: true } : {}),
         }) || changed;
   }
   return changed;
@@ -273,7 +302,7 @@ export function withSentMessageDisplays(
     ),
   );
   // 重进缓存时先恢复成功身份；真实消息即使在另一轮到达，也应优先接替旧成功投影。
-  for (const [index, turn] of source.entries())
+  for (const turn of source)
     for (const item of turn.items || []) {
       if (!item.remoteConfirmedInput || item.type !== "userMessage") continue;
       const record: any =
@@ -286,9 +315,8 @@ export function withSentMessageDisplays(
         record.item = item;
         record.confirmed = true;
         record.turnId = turn.id;
-        record.index = index;
         // 缓存里的原生正文副本来自此前视图，同样以本次读取的历史为准；未见原生正文的成功投影仍需桥接显示。
-        if (!item.remotePendingInput) record.settled = true;
+        if (!item.remotePendingInput && item.pendingSteering !== true) record.settled = true;
       }
     }
   const displayed: any = source.map((turn: any) => ({
@@ -300,15 +328,15 @@ export function withSentMessageDisplays(
         (item.remoteConfirmedInput && !sentMessageIdentities(item).some((identity: any) => nativeIds.has(identity))),
     ),
   }));
-  const sourceIds = new Set<any>(source.map((turn: any) => turn.id));
   const byIdentity = new Map<any, any>();
   const indexRecord = (record: any) => {
     for (const identity of [record.clientId, record.messageId, ...sentMessageIdentities(record.item)]) if (identity) byIdentity.set(identity, record);
   };
   for (const record of sentMessageDisplays.values()) if (record.threadId === targetThreadId && record.scope === privateInputScope(session)) indexRecord(record);
   const received = new Set<any>();
-  for (const [turnIndex, turn] of displayed.entries()) {
-    for (const [itemIndex, item] of turn.items.entries()) {
+  for (const turn of displayed) {
+    for (let itemIndex = 0; itemIndex < turn.items.length; itemIndex += 1) {
+      const item: any = turn.items[itemIndex];
       // 用户要求主会话和侧边会话的已发送输入只显示一次。remoteHistoryContext 是分页补回的真实消息，
       // 仅不能作为分页游标，仍须按原生身份接替成功副本；跳过会在最终回复后再次补插文字和附件。
       // 保留该标记，分页锚点继续由 history.js 的 mergeHistoryTurn 单独处理。
@@ -324,20 +352,24 @@ export function withSentMessageDisplays(
         });
       if (!record) continue;
       if (received.has(record)) {
-        turn.items = turn.items.filter((candidate: any) => candidate !== item);
+        turn.items.splice(itemIndex, 1);
+        itemIndex -= 1;
         continue;
       }
       received.add(record);
       record.confirmed = true;
-      // 原生正文接替成功投影；保留其稳定身份和位置，迟到/缺项快照不能让已显示消息消失。
+      // 原生正文接替成功投影；保留其稳定身份，迟到/缺项快照不能让已显示消息消失。
       if (!item.remotePendingInput || !record.item) {
         const previous: any = record.item;
+        const previousSentAtMs = extractPositiveSentAtMs(previous?.sentAtMs);
+        const itemSentAtMs = extractPositiveSentAtMs(item?.sentAtMs);
         record.item =
           record.nativeItem === item
             ? record.item
             : {
                 ...item,
                 remoteConfirmedInput: true,
+                ...(itemSentAtMs === undefined && previousSentAtMs !== undefined ? { sentAtMs: previousSentAtMs } : {}),
                 ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
                 ...(!item.remoteImages?.length && previous?.remoteImages?.length ? { remoteImages: previous.remoteImages } : {}),
                 ...(!item.remoteVideos?.length && previous?.remoteVideos?.length ? { remoteVideos: previous.remoteVideos } : {}),
@@ -346,18 +378,19 @@ export function withSentMessageDisplays(
                   ? { quotedReferences: previous.quotedReferences, quotePromptText: previous.quotePromptText ?? "" }
                   : {}),
               };
-        record.nativeItem = item;
+        // 仅非待生效（已真正生效）的原生 userMessage 才记录为正式 nativeItem；待生效推送仍属于未生效阶段，允许后续核实退回排队区。
+        if (item.pendingSteering !== true) {
+          record.nativeItem = item;
+          record.nativeTurnTerminal = turn.status !== "inProgress";
+          if (typeof turn.turnSeq === "number" && Number.isInteger(turn.turnSeq)) record.nativeTurnSeq = turn.turnSeq;
+        }
         turn.items[itemIndex] = record.item;
       }
       indexRecord(record);
       record.turnId = turn.id;
-      record.index = turnIndex;
-      record.itemIndex = itemIndex;
-      record.previousTurnId = displayed[turnIndex - 1]?.id || null;
-      record.nextTurnId = displayed[turnIndex + 1]?.id || null;
-      record.nextItemId = turn.items[itemIndex + 1]?.id || null;
     }
   }
+  const firstSourceSeq = typeof source[0]?.turnSeq === "number" && Number.isInteger(source[0].turnSeq) ? source[0].turnSeq : null;
   for (const record of [...sentMessageDisplays.values()].sort(
     (left?: any, right?: any) => (left.confirmationOrder ?? Infinity) - (right.confirmationOrder ?? Infinity),
   )) {
@@ -369,33 +402,40 @@ export function withSentMessageDisplays(
     if (!turn && record.settled) continue;
     // 原生正文已接替、所属轮次在权威顺序里却不在当前窗口：属于窗口退出，不是原生未同步，不补插孤立提问。
     if (!turn && record.nativeItem && windowIsKnown && knownTurnIdSet.has(record.turnId)) continue;
-    // 无全量 knownTurnIds 的分页后端（如 Codex）：当记录已被真实原生轮次接替、当前为非空局部尾窗口（hasOlder=true）
-    // 且其所属轮次与前序锚点均已滑出窗口上方时，同样属于窗口老化退出，禁止在局部窗口顶部堆叠孤立用户提问。
+    // 无全量 knownTurnIds 的分页后端（如 Codex）：当记录已被真实已完结原生轮次接替、当前为非空局部尾窗口（hasOlder=true）
+    // 且所属轮次已滑出窗口上方时，不再补回孤立提问；仍在执行中的新轮（nativeTurnTerminal !== true）保持桥接不消失。
+    const rolledOutBySeq = typeof record.nativeTurnSeq === "number" && firstSourceSeq !== null && record.nativeTurnSeq < firstSourceSeq;
     if (
       !turn &&
       record.nativeItem &&
+      record.item?.pendingSteering !== true &&
       hasOlder === true &&
       source.length > 0 &&
       typeof record.turnId === "string" &&
       record.turnId.length > 0 &&
       !record.turnId.startsWith("remote-confirmed-turn:") &&
-      (!record.previousTurnId || !sourceIds.has(record.previousTurnId))
+      (rolledOutBySeq || record.nativeTurnTerminal === true)
     ) {
       continue;
     }
     if (!turn) {
+      // 阶段 0.6 第 2.2 节：所属轮次不在列表里，一律作为新的一轮放到列表最后（不再按轮次数/index/previousTurnId/nextTurnId 推算位置）。
       turn = { id: record.turnId || `remote-confirmed-turn:${record.clientId}`, status: "completed", items: [] };
-      const next: any = displayed.findIndex((turn: any) => turn.id === record.nextTurnId);
-      const previous: any = displayed.findIndex((turn: any) => turn.id === record.previousTurnId);
-      let index: any = next >= 0 ? next : previous >= 0 ? previous + 1 : Math.min(record.index, displayed.length);
-      // 同一历史空档内连续确认的消息按实际成功顺序接续，不能反向插到前一条成功消息之前。
-      if (next < 0) while (index < displayed.length && !sourceIds.has(displayed[index].id)) index++;
-      displayed.splice(index, 0, turn);
+      displayed.push(turn);
     }
-    const next: any = turn.items.findIndex((item: any) => item.id === record.nextItemId);
-    const hasFormalUserMessage = turn.items.some((item: any) => item?.type === "userMessage" && item?.pendingSteering !== true);
-    const fallbackItemIndex = record.itemIndex ?? (!hasFormalUserMessage && record.item?.type === "userMessage" ? 0 : turn.items.length);
-    turn.items.splice(next >= 0 ? next : Math.min(fallbackItemIndex, turn.items.length), 0, record.item);
+    // 阶段 0.6 第 2.2 节：所属轮次在列表里——待生效放这一轮最底部；首条提问放这一轮最前；其余正式输入放正式条目末尾、待生效引导之前。
+    if (record.item?.pendingSteering === true) {
+      turn.items.push(record.item);
+    } else {
+      const hasFormalUserMessage = turn.items.some((item: any) => item?.type === "userMessage" && item?.pendingSteering !== true);
+      if (!hasFormalUserMessage && record.item?.type === "userMessage") {
+        turn.items.unshift(record.item);
+      } else {
+        let insertAt = turn.items.length;
+        while (insertAt > 0 && turn.items[insertAt - 1]?.pendingSteering === true) insertAt -= 1;
+        turn.items.splice(insertAt, 0, record.item);
+      }
+    }
   }
   return displayed;
 }

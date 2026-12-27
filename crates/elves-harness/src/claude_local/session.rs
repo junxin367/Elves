@@ -1986,9 +1986,80 @@ impl NativeSession {
         if offset_changed {
             self.rebuild_retired_usage();
         }
+        self.bind_exact_native_uuid_intents();
         self.reconcile_pending_intents_and_web_images();
         // 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
         self.last_clients_count = self.clients.len();
+    }
+
+    /// 优先按精确 `_nativeUuid`（含被吸收 `queued_command` 的 `attachment.source_uuid`）核销待确认意图，
+    /// 顺序与 `claude_shared.py::_bind_exact_native_uuid_intents` 对齐：先于按正文匹配，防止同文消息串领或无 `_nativeText` 意图漏绑。
+    fn bind_exact_native_uuid_intents(&mut self) {
+        let has_waiting = self
+            .pending
+            .iter()
+            .any(|intent| LocalIntentRef::new(intent).native_uuid().is_some());
+        if !has_waiting {
+            return;
+        }
+        let mut by_uuid: HashMap<String, usize> = HashMap::new();
+        for (idx, row) in self.all_messages.iter().enumerate() {
+            if let Some(u) = row.get("uuid").and_then(Value::as_str) {
+                by_uuid.insert(u.to_owned(), idx);
+            }
+        }
+        for (idx, row) in self.all_messages.iter().enumerate() {
+            if row.get("type").and_then(Value::as_str) == Some("user")
+                && row.get("uuid").and_then(Value::as_str).is_some()
+                && let Some(source) = row
+                    .get("attachment")
+                    .and_then(|a| a.get("source_uuid"))
+                    .and_then(Value::as_str)
+            {
+                by_uuid.entry(source.to_owned()).or_insert(idx);
+            }
+        }
+        let mut remaining_pending = Vec::with_capacity(self.pending.len());
+        let mut matched_updates: Vec<(String, Value)> = Vec::new();
+        for intent in self.pending.drain(..) {
+            let matched_uuid = LocalIntentRef::new(&intent)
+                .native_uuid()
+                .and_then(|nu| by_uuid.get(nu).copied())
+                .and_then(|idx| {
+                    self.all_messages[idx]
+                        .get("uuid")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            if let Some(row_uuid) = matched_uuid {
+                if let Some(cid) = intent.get("clientUserMessageId").and_then(Value::as_str) {
+                    self.clients.insert(row_uuid.clone(), cid.to_owned());
+                }
+                matched_updates.push((row_uuid, intent));
+            } else {
+                remaining_pending.push(intent);
+            }
+        }
+        self.pending = remaining_pending;
+        if !matched_updates.is_empty() {
+            let mut msgs = std::mem::take(&mut self.messages);
+            for (row_uuid, intent) in matched_updates {
+                if let Some(row) = msgs
+                    .iter_mut()
+                    .find(|r| r.get("uuid").and_then(Value::as_str) == Some(row_uuid.as_str()))
+                {
+                    self.retain_web_images(row, Some(&intent));
+                } else if let Some(mut cloned) = self
+                    .all_messages
+                    .iter()
+                    .find(|r| r.get("uuid").and_then(Value::as_str) == Some(row_uuid.as_str()))
+                    .cloned()
+                {
+                    self.retain_web_images(&mut cloned, Some(&intent));
+                }
+            }
+            self.messages = msgs;
+        }
     }
 
     /// 日志文件被替换、截断或同长覆写时清空增量状态，保留活跃压缩命令对应的前端状态映射。
@@ -2633,11 +2704,10 @@ impl NativeSession {
                         .or_else(|| native_command_input_key(row))
                 {
                     let matched_pos = self.pending.iter().position(|p| {
-                        if !after_delivery_intent(row, index, p) {
+                        let Some(nt) = LocalIntentRef::new(p).native_text() else {
                             return false;
-                        }
-                        let nt = LocalIntentRef::new(p).native_text().unwrap_or("");
-                        skill_input_key(nt) == cmd_key
+                        };
+                        after_delivery_intent(row, index, p) && skill_input_key(nt) == cmd_key
                     });
                     if let Some(pos) = matched_pos {
                         let intent = self.pending.remove(pos);
@@ -2667,11 +2737,14 @@ impl NativeSession {
                 .get("nativeSkillCommand")
                 .and_then(|s| s.get("accepted"))
                 == Some(&Value::Bool(true));
+            // 阶段 0.6 返工（T8）：没有 `_nativeText` 的待生效引导意图只按 `_nativeUuid` 配对，不参加按文字配对（绝不当成空文字错配）。
             let matched_pos = self.pending.iter().position(|p| {
+                let Some(nt) = LocalIntentRef::new(p).native_text() else {
+                    return false;
+                };
                 if !after_delivery_intent(row, index, p) {
                     return false;
                 }
-                let nt = LocalIntentRef::new(p).native_text().unwrap_or("");
                 text == nt || (skill_accepted && text == skill_input_key(nt))
             });
             if let Some(pos) = matched_pos {
@@ -2909,5 +2982,104 @@ mod tests {
             clock.observe(&json!({"type":"assistant","uuid":"noid2","timestamp":27_000,"message":{"model":"claude-opus-5-6"}})),
             Some(25_000)
         );
+    }
+
+    /// 阶段 0.6 返工（T8，防无 `_nativeText` 的待生效引导意图在终端消息会话中错配）：
+    /// 没有 `_nativeText` 的待生效引导意图（由 `claude_queue.rs::native_intents()` 合成）
+    /// 只按 `_nativeUuid` 配对，不得按空字符串错配到终端里发出的消息（含纯图片空文字消息）。
+    #[test]
+    fn t8_pending_steering_intent_without_native_text_matches_only_by_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("projects").join("-tmp");
+        std::fs::create_dir_all(&proj).unwrap();
+        let jsonl = proj.join("test-session-t8.jsonl");
+        let rows = [
+            json!({
+                "type": "user",
+                "uuid": "u-terminal-text",
+                "parentUuid": Value::Null,
+                "sessionId": "test-session-t8",
+                "cwd": "/tmp",
+                "timestamp": "2026-12-26T10:00:00.000Z",
+                "message": {"role": "user", "content": "我在终端里直接发的"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-terminal-img",
+                "parentUuid": "u-terminal-text",
+                "sessionId": "test-session-t8",
+                "cwd": "/tmp",
+                "timestamp": "2026-12-26T10:00:05.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                ]}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-elves",
+                "parentUuid": "u-terminal-img",
+                "sessionId": "test-session-t8",
+                "cwd": "/tmp",
+                "timestamp": "2026-12-26T10:01:00.000Z",
+                "message": {"role": "user", "content": "在 Elves 里发的任务"}
+            }),
+        ];
+        let content: String = rows
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        std::fs::write(&jsonl, &content).unwrap();
+
+        let mut session =
+            NativeSession::with_root("unused", "test-session-t8", dir.path().to_path_buf());
+        session.clients.insert("u-elves".into(), "cid-1".into());
+        // 与 claude_queue.rs::native_intents() 合成的待生效引导意图一致：只有 _nativeUuid，没有 _nativeText。
+        session.pending.push(json!({
+            "id": "steer-1",
+            "clientUserMessageId": "steer-1",
+            "text": "引导内容",
+            "content": [{"type": "text", "text": "引导内容"}],
+            "deliveryConfirmed": true,
+            "_nativeUuid": "native-steer-1"
+        }));
+
+        session.read_messages();
+        assert!(
+            !session.clients.contains_key("u-terminal-text")
+                && !session.clients.contains_key("u-terminal-img"),
+            "T8：没有 _nativeText 的待生效引导意图不得按空文字错配到终端消息：{:?}",
+            session.clients
+        );
+        assert_eq!(
+            session.pending.len(),
+            1,
+            "原生记录尚未出现 native-steer-1 时，待生效引导意图应保持在 pending"
+        );
+
+        // 随后原生记录写入匹配 _nativeUuid 的 queued_command 附件行 -> 精确按 _nativeUuid 绑定。
+        let absorbed = json!({
+            "type": "attachment",
+            "uuid": "att-steer-1",
+            "parentUuid": "u-elves",
+            "sessionId": "test-session-t8",
+            "cwd": "/tmp",
+            "timestamp": "2026-12-26T10:01:10.000Z",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "hostsOwnTurn": true,
+                "source_uuid": "native-steer-1",
+                "prompt": "引导内容"
+            }
+        });
+        let updated = format!("{content}{}\n", serde_json::to_string(&absorbed).unwrap());
+        std::fs::write(&jsonl, updated).unwrap();
+        session.read_messages();
+        assert_eq!(
+            session.clients.get("att-steer-1").map(String::as_str),
+            Some("steer-1"),
+            "T8：应按 _nativeUuid 精确绑定到 steer-1"
+        );
+        assert!(session.pending.is_empty());
     }
 }

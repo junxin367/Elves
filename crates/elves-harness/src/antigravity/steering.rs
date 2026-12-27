@@ -1,8 +1,20 @@
 //! 引导送达与执行完成分开确认；支持原生转录落盘直认与前序 prompt 让位秒级接单（双层状态模型），不把管道写入当成送达。
-use elves_protocol_types::{TurnMut, TurnRef};
+//!
+//! 阶段 0.6-1 / 0.6-2 / 0.6-3 / 0.6-6：
+//! - 发出前读基线失败或中途读盘失败不放弃确认，由后台唯一查找函数按 350ms -> 5s 退避持续确认到底；
+//! - 轮次结束、停止、失败、CLI 退出与服务重启前，先按 2.1 核对原生记录两次（默认间隔 1 秒），
+//!   已生效归位并记下 `step_index`，未生效按结束原因退回排队区原位标“已暂停”或退回队头自动续发，
+//!   认不出（疑似匹配）留在排队区原位标“待核对”绝不自动重发；
+//! - 推送先于 HTTP 回执发出，排队移除与正文写入零异步间隙同步广播，条目与回执统一调用协议字段辅助函数；
+//! - `sentAtMs` 统一使用交给 CLI 的时刻而非排队时刻（解决 P9）。
+
+use elves_protocol_types::{
+    ItemMut, TurnMut, TurnRef, apply_pending_steering_item_fields, apply_steering_receipt_fields,
+    clear_pending_steering_item_flag,
+};
 
 use super::*;
-use crate::queue_input::publish_queue_changed;
+use crate::queue_input::{publish_queue_changed, queue_changed_event};
 
 fn matches_writable_active_runtime(c: &Conversation, native_id: &str, turn_id: &str) -> bool {
     c.can_accept_runtime_write()
@@ -14,8 +26,8 @@ fn matches_writable_active_runtime(c: &Conversation, native_id: &str, turn_id: &
 /// 正常 `FinishSteer` 时本条引导已写入上游并阻塞等待整轮；若恰逢旧轮自然结束且本条引导被原生立即拒绝，
 /// 外层 `biased select!` 会在该窗口内优先捕获 `prompt` 错误，绝不误判为接单。
 pub(super) const STEERING_SUPERSEDED_SETTLE_DELAY: Duration = Duration::from_millis(25);
-/// 后台持续转录晋升观察器的轮询间隔（收到 `usage_update` 边界或新步骤首帧时会同步即时扫盘）。
-const STEERING_PROMOTION_POLL_INTERVAL: Duration = Duration::from_millis(350);
+/// 阶段 0.6-2：停止/失败/CLI 退出/正常结束时两次核对原生记录的默认间隔（1 秒，测试可通过原子字段注入短间隔）。
+pub(super) const STEERING_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// 流式通知前同步扫盘晋升的常规节流间隔（避免逐 token 重复 stat）；`usage_update` 后置位 `urgent_sync` 跳过节流。
 const STEERING_SYNC_PROBE_THROTTLE_MS: u64 = 50;
 /// `usage_update` 边界同步扫盘超时上限（防慢 WSL 磁盘阻塞通知泵）。
@@ -23,13 +35,113 @@ const STEERING_SYNC_USAGE_TIMEOUT: Duration = Duration::from_millis(80);
 /// 新步骤流式首帧同步扫盘超时上限。
 const STEERING_SYNC_STREAM_TIMEOUT: Duration = Duration::from_millis(40);
 
+const PAUSED_UNEFFECTIVE_REASON: &str = "已暂停：未生效的引导已退回排队区，未自动发送";
+const NEEDS_CHECK_SUSPECTED_REASON: &str = "待核对：原生记录中存在相似输入或无法核实，未自动重发";
+
+pub(super) struct DeliverSteeringRequest {
+    pub id: String,
+    pub runtime: Arc<ActiveRuntime>,
+    pub message: queue::QueuedMessage,
+    pub turn_id: String,
+    pub blocks: Vec<Value>,
+    pub acp_text: Option<String>,
+    pub inline_files: Vec<Value>,
+    pub receipt_prep: SteeringReceiptPrep,
+    pub superseded_rx: tokio::sync::watch::Receiver<u64>,
+    pub superseded_before: u64,
+    pub injected_side_boundary: bool,
+}
+
+pub(super) struct ConfirmSteeringRequest<'a> {
+    pub id: &'a str,
+    pub native_id: &'a str,
+    pub turn_id: &'a str,
+    pub message: &'a queue::QueuedMessage,
+    pub acp_text: Option<&'a str>,
+    pub inline_files: &'a [Value],
+    pub dispatched_blocks: &'a [Value],
+    pub dispatched_at: u64,
+    pub matched_step: Option<u64>,
+    pub mode: SteeringConfirmMode,
+    pub injected_side_boundary: bool,
+}
+
+struct ConfirmedSteeringCommit<'a> {
+    id: &'a str,
+    turn_id: &'a str,
+    message: &'a queue::QueuedMessage,
+    item: Value,
+    effective_sent_at: u64,
+    inserted: bool,
+    pending_steering: bool,
+    confirm_by: &'static str,
+    extra_emitted: Vec<Value>,
+    reordered_middle: bool,
+    native_snapshot: String,
+    queue_snapshot: Value,
+}
+
+struct CommitReconcileRequest<'a> {
+    thread_id: &'a str,
+    native_id: &'a str,
+    entries: &'a [(
+        String,
+        PendingSteeringRecord,
+        input_receipt::InputLookupTarget,
+    )],
+    verdicts: &'a HashMap<String, ReconcileVerdict>,
+    alignment: Option<&'a [input_receipt::NativeAlignmentRow]>,
+    is_abnormal_end: bool,
+    split_and_always_snapshot: bool,
+}
+
+struct RegisterPromotionRequest<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    runtime: &'a Arc<ActiveRuntime>,
+    cursor: Option<input_receipt::Cursor>,
+    origin: input_receipt::TranscriptOrigin,
+    initial_skip: Option<input_receipt::InitialTurnInput>,
+    target: input_receipt::InputLookupTarget,
+}
+
+struct UnacceptedSteeringContext<'a> {
+    id: &'a str,
+    runtime: &'a Arc<ActiveRuntime>,
+    turn_id: &'a str,
+    item_id: &'a str,
+    message: &'a queue::QueuedMessage,
+    acp_text: Option<&'a str>,
+    inline_files: &'a [Value],
+    blocks: &'a [Value],
+    dispatched_at: u64,
+    injected_side_boundary: bool,
+}
+
+struct UnacceptedSteeringReceipt {
+    source: Option<input_receipt::Source>,
+    cursor: Option<input_receipt::Cursor>,
+    promotion_matcher: Option<input_receipt::InputMatcher>,
+    origin: input_receipt::TranscriptOrigin,
+    initial_skip: Option<input_receipt::InitialTurnInput>,
+    claimed_steps: HashSet<u64>,
+}
+
 pub(super) struct SteeringReceiptPrep {
-    /// 严格核对凭据（仅用于 `EarlySteeringAck::Transcript` 提前直认，绝不放松校验标准）。
-    pub verify_proof: Option<(input_receipt::Cursor, input_receipt::ExpectedInput)>,
-    /// 派发前拍下的转录基线游标（即使本条消息为纯图片/斜杠命令/同文重复无法走直认，也可用于 `prompt_superseded` 后的后台晋升定位）。
-    pub promotion_cursor: Option<input_receipt::Cursor>,
-    /// `prompt_superseded` 接单后的后台落盘晋升匹配器。
-    pub promotion_matcher: input_receipt::PromotionMatcher,
+    /// 原生转录源（无论发出前基线是否成功，只要会话支持本地转录均保留，供后台自动回扫补建起点）。
+    pub source: Option<input_receipt::Source>,
+    /// 派发前拍下的转录基线游标（超 1 秒或读取失败时为 `None`，绝不阻止后台继续确认）。
+    pub cursor: Option<input_receipt::Cursor>,
+    /// 仅用于 `EarlySteeringAck::Transcript` 提前直认的严格匹配目标。
+    pub exact_expected: Option<input_receipt::ExpectedInput>,
+    /// 后台落盘晋升与终态核对的统一匹配器。
+    pub promotion_matcher: input_receipt::InputMatcher,
+    /// 当前会话基线来源（控制新会话首行步号与回退规则）。
+    pub origin: input_receipt::TranscriptOrigin,
+    /// 首轮未建盘即引导时的首条初始输入跳过凭据。
+    pub initial_skip: Option<input_receipt::InitialTurnInput>,
+    /// 当前已归属给其他消息的原生 `step_index` 集合快照。
+    pub claimed_steps: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -37,10 +149,14 @@ pub(super) struct TurnSteeringPromoter {
     thread_id: String,
     native_id: String,
     runtime: Arc<ActiveRuntime>,
+    origin: input_receipt::TranscriptOrigin,
+    initial_skip: Option<input_receipt::InitialTurnInput>,
     wake: Arc<tokio::sync::Notify>,
-    targets: Arc<std::sync::Mutex<Vec<input_receipt::PendingSteeringTarget>>>,
+    targets: Arc<std::sync::Mutex<Vec<input_receipt::InputLookupTarget>>>,
     last_sync_probe_ms: Arc<AtomicU64>,
     urgent_sync: Arc<AtomicBool>,
+    /// 当发现更早的未登记待生效目标并追加进已有 promoter 时置位，驱动唯一后台任务重置游标并按最早目标回扫。
+    reset_cursor: Arc<AtomicBool>,
     /// 单一执行者同步屏障协议：调用方递增 `scan_req_seq` 并唤醒唯一后台任务，仅等待 `scan_done_tx` 追平，
     /// 超时只结束等待而绝不取消后台扫盘、游标推进或晋升落盘，保证 100% Tokio cancel-safety。
     scan_req_seq: Arc<AtomicU64>,
@@ -50,13 +166,14 @@ pub(super) struct TurnSteeringPromoter {
 #[derive(Debug, PartialEq, Eq)]
 enum PromotionStepOutcome {
     Pending,
+    IoErrorRetry,
     MatchedContinue,
     Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SteeringConfirmMode {
-    /// 转录已观察到完整 `USER_INPUT` 落盘（或原 RPC 已结束）：直接进入正式时间线。
+    /// 转录已观察到完整 `USER_INPUT` 落盘（或原 RPC 已正常结束）：直接进入正式时间线。
     Direct {
         require_active: bool,
         confirm_by: &'static str,
@@ -65,16 +182,27 @@ pub(super) enum SteeringConfirmMode {
     /// 立即移除队列并在正文底部承接，后台持续观察转录并在慢步骤落盘后原地晋升。
     PendingSuperseded,
     /// 本条引导自身的 `session/prompt` 在早期确认前即返回 `Ok(value)`：
-    /// 持 `saved` 写锁原子核对本轮是否仍有其他在途 prompt（`_pendingPrompts > 1`，说明本条被紧随引导 `FinishSteer` 顶替返回而非轮次完结）；
-    /// 若仍活跃且未被取消/报错，原子落为 `pendingSteering: true` 并交由后台晋升器继续跟踪，避免插错位置或阻断后续引导晋升。
+    /// 持 `saved` 写锁原子核对本轮是否仍有其他在途 prompt（`_pendingPrompts > 1`）；
+    /// 若仍活跃且未被取消/报错，原子落为 `pendingSteering: true` 并交由后台晋升器继续跟踪。
     PromptComplete { allow_pending_if_superseded: bool },
+    /// 阶段 0.6 返工（R5）：早认窗口内遇 cancelled/断连且转录文件暂缺或占锁（NeedsRetry）时，
+    /// 先记入待生效层与 `pending_steering_records` 交由后台 350ms -> 5s 持续核对到底，绝不直接标 `unknown` 结束确认。
+    PendingReconcileRetry,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EarlySteeringAck {
-    Transcript,
+    Transcript(input_receipt::MatchedInput),
     Superseded,
     None,
+}
+
+/// 2.1 两次终态核对对单条待生效引导的裁决结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReconcileVerdict {
+    Effective(input_receipt::MatchedInput),
+    Ineffective,
+    Suspected,
 }
 
 async fn wait_prompt_superseded(rx: &mut tokio::sync::watch::Receiver<u64>, baseline: u64) -> bool {
@@ -128,6 +256,656 @@ where
     }
 }
 
+/// 判断内存中的轮次条目是否与原生转录对齐行匹配（复用 `turn_sync` 的按文本顺序对齐思路）。
+fn item_matches_alignment_row(item: &Value, row: &input_receipt::NativeAlignmentRow) -> bool {
+    match (&row.kind, item["type"].as_str()) {
+        (input_receipt::NativeAlignmentKind::AgentMessage { text }, Some("agentMessage")) => {
+            item["text"].as_str().map(str::trim).is_some_and(|t| {
+                !t.is_empty() && (t == text || text.starts_with(t) || t.starts_with(text))
+            })
+        }
+        (input_receipt::NativeAlignmentKind::Reasoning { text }, Some("reasoning")) => item["text"]
+            .as_str()
+            .or_else(|| {
+                item["summary"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .is_some_and(|t| {
+                !t.is_empty() && (t == text || text.starts_with(t) || t.starts_with(text))
+            }),
+        (
+            input_receipt::NativeAlignmentKind::ToolCall { name },
+            Some("dynamicToolCall" | "commandExecution" | "fileChange"),
+        ) => item["tool"].as_str() == Some(name.as_str()),
+        _ => false,
+    }
+}
+
+/// 阶段 0.6-1：计算已确认原生步号为 `target_step` 的引导消息在 `items[..timeline_end]` 中的准确归位下标。
+/// 归位时若后面已经有属于 `step > target_step` 的新内容，按原生记录对齐插入其前，避免倒序错位。
+pub(super) fn find_aligned_insert_position(
+    items: &[Value],
+    target_step: u64,
+    confirmed_steps: &BTreeMap<String, u64>,
+    alignment_rows: Option<&[input_receipt::NativeAlignmentRow]>,
+) -> usize {
+    let end = projection::timeline_end(items);
+    let mut earliest_after = end;
+    for (idx, item) in items[..end].iter().enumerate() {
+        if item["type"] == "userMessage"
+            && let Some(item_id) = item["id"].as_str()
+            && confirmed_steps
+                .get(item_id)
+                .is_some_and(|&step| step > target_step)
+        {
+            earliest_after = earliest_after.min(idx);
+            break;
+        }
+    }
+    let Some(rows) = alignment_rows else {
+        return earliest_after;
+    };
+    let after_rows: Vec<&input_receipt::NativeAlignmentRow> = rows
+        .iter()
+        .filter(|r| {
+            r.step_index > target_step
+                && !matches!(r.kind, input_receipt::NativeAlignmentKind::UserInput { .. })
+        })
+        .collect();
+    if after_rows.is_empty() {
+        return earliest_after;
+    }
+    let before_rows: Vec<&input_receipt::NativeAlignmentRow> = rows
+        .iter()
+        .filter(|r| {
+            r.step_index < target_step
+                && !matches!(r.kind, input_receipt::NativeAlignmentKind::UserInput { .. })
+        })
+        .collect();
+    let mut item_cursor = 0usize;
+    for before in &before_rows {
+        if let Some(rel) = items[item_cursor..end]
+            .iter()
+            .position(|it| item_matches_alignment_row(it, before))
+        {
+            item_cursor += rel + 1;
+        }
+    }
+    for (idx, item) in items[item_cursor..end].iter().enumerate() {
+        if after_rows
+            .iter()
+            .any(|after| item_matches_alignment_row(item, after))
+        {
+            earliest_after = earliest_after.min(item_cursor + idx);
+            break;
+        }
+    }
+    earliest_after
+}
+
+/// 在已确认列表里将一条 `pendingSteering` 项按 `step_index` 与原生记录对齐归位，返回 `(是否插到中间重排, 需推送的变更项)`。
+fn apply_promoted_item_aligned(
+    items: &mut Vec<Value>,
+    target_id: &str,
+    step_index: u64,
+    confirmed_steps: &mut BTreeMap<String, u64>,
+    alignment_rows: Option<&[input_receipt::NativeAlignmentRow]>,
+) -> Option<(bool, Vec<Value>)> {
+    let pos = items
+        .iter()
+        .position(|item| item["id"] == target_id && item["pendingSteering"] == true)?;
+    let mut promoted = items.remove(pos);
+    let _ = clear_pending_steering_item_flag(&mut promoted);
+    confirmed_steps.insert(target_id.to_owned(), step_index);
+    let timeline_end = projection::timeline_end(items);
+    let insert_at =
+        find_aligned_insert_position(items, step_index, confirmed_steps, alignment_rows);
+    let reordered_middle = insert_at < timeline_end;
+    let mut emitted = projection::close_in_progress_text_items(&mut items[..insert_at]);
+    items.insert(insert_at, promoted.clone());
+    emitted.push(promoted);
+    Some((reordered_middle, emitted))
+}
+
+/// 阶段 0.6-1 / 0.6-2（M5）：单遍原生核对遇临时读盘失败（`io_error` / `PartialTail`）时按 350ms -> 5s 退避重试，
+/// 严禁把单次读盘失败误判为“疑似相似输入”并提前结束确认。
+async fn scan_targets_pass_with_backoff(
+    source: &input_receipt::Source,
+    targets: &[input_receipt::InputLookupTarget],
+    claimed_steps: &HashSet<u64>,
+    origin: input_receipt::TranscriptOrigin,
+    expect_existing_transcript: bool,
+    max_attempts: usize,
+    backoff_cap: Duration,
+) -> Option<input_receipt::TranscriptLookupOutcome> {
+    let mut backoff = Duration::from_millis(350).min(backoff_cap);
+    for attempt in 0..max_attempts.max(1) {
+        let src = source.clone();
+        let pass_targets = targets.to_vec();
+        let pass_claimed = claimed_steps.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut no_cursor = None;
+            src.lookup_inputs(
+                &mut no_cursor,
+                &pass_targets,
+                input_receipt::LookupOptions {
+                    claimed_steps: &pass_claimed,
+                    origin,
+                    initial_skip: None,
+                    full_rescan_from_since: true,
+                    expect_existing_transcript,
+                    timing: None,
+                },
+            )
+        })
+        .await
+        .unwrap_or(input_receipt::TranscriptLookupOutcome {
+            io_error: true,
+            read_complete: false,
+            ..input_receipt::TranscriptLookupOutcome::default()
+        });
+        if !outcome.io_error && outcome.read_complete {
+            return Some(outcome);
+        }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(backoff_cap);
+        }
+    }
+    None
+}
+
+enum ReconcileOnceStatus {
+    NoPending,
+    Settled,
+    RetryLater,
+}
+
+enum VerifyTwiceOutcome {
+    Settled {
+        verdicts: HashMap<String, ReconcileVerdict>,
+        alignment: Option<Vec<input_receipt::NativeAlignmentRow>>,
+    },
+    /// 原生目录暂不可用或连续读盘失败：保留未完成目标待后台按 350ms -> 5s 退避继续确认到底，绝不谎报 Suspected。
+    NeedsRetry {
+        partial_effective: HashMap<String, ReconcileVerdict>,
+        alignment: Option<Vec<input_receipt::NativeAlignmentRow>>,
+    },
+}
+
+struct VerifyTwiceRequest {
+    source: Option<input_receipt::Source>,
+    targets: Vec<input_receipt::InputLookupTarget>,
+    claimed_steps: HashSet<u64>,
+    origin: input_receipt::TranscriptOrigin,
+    expect_existing_transcript: bool,
+    recheck_interval: Duration,
+    already_did_pass1: bool,
+    max_pass_attempts: usize,
+}
+
+/// 按 2.1 核对一组待确认目标两次（中间间隔 `recheck_interval`）：
+/// - `already_did_pass1 == true` 时（如本机重启同步期已做完第 1 遍）直接做第 2 遍核对；
+/// - 读盘失败先按 `max_pass_attempts` 退避重试，仍失败则返回 `NeedsRetry` 交由后台按 350ms -> 5s 持续确认；
+/// - 仅当两遍均完整读完（`read_complete && !io_error`）后，才按 2.1 给出 `Effective` / `Suspected` / `Ineffective`。
+async fn verify_targets_twice(req: VerifyTwiceRequest) -> VerifyTwiceOutcome {
+    let VerifyTwiceRequest {
+        source,
+        targets,
+        mut claimed_steps,
+        origin,
+        expect_existing_transcript,
+        recheck_interval,
+        already_did_pass1,
+        max_pass_attempts,
+    } = req;
+    let mut verdicts: HashMap<String, ReconcileVerdict> = HashMap::new();
+    if targets.is_empty() {
+        return VerifyTwiceOutcome::Settled {
+            verdicts,
+            alignment: None,
+        };
+    }
+    let Some(source) = source else {
+        return VerifyTwiceOutcome::NeedsRetry {
+            partial_effective: verdicts,
+            alignment: None,
+        };
+    };
+    let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+    let backoff_cap = recheck_interval.max(Duration::from_millis(5_000));
+    let mut ever_suspected: HashSet<String> = HashSet::new();
+
+    if !already_did_pass1 {
+        let Some(pass1) = scan_targets_pass_with_backoff(
+            &source,
+            &targets,
+            &claimed_steps,
+            origin,
+            expect_existing_transcript,
+            max_pass_attempts,
+            backoff_cap,
+        )
+        .await
+        else {
+            return VerifyTwiceOutcome::NeedsRetry {
+                partial_effective: verdicts,
+                alignment: None,
+            };
+        };
+        for hit in pass1.matched {
+            claimed_steps.insert(hit.step_index);
+            verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
+        }
+        for (id, _) in pass1.suspected {
+            ever_suspected.insert(id);
+        }
+    }
+
+    let remaining: Vec<input_receipt::InputLookupTarget> = targets
+        .iter()
+        .filter(|t| !verdicts.contains_key(&t.item_id))
+        .cloned()
+        .collect();
+    let mut read_failed_pass2 = false;
+    if !remaining.is_empty() {
+        if !already_did_pass1 {
+            tokio::time::sleep(recheck_interval).await;
+        }
+        match scan_targets_pass_with_backoff(
+            &source,
+            &remaining,
+            &claimed_steps,
+            origin,
+            expect_existing_transcript,
+            max_pass_attempts,
+            backoff_cap,
+        )
+        .await
+        {
+            Some(pass2) => {
+                for hit in pass2.matched {
+                    claimed_steps.insert(hit.step_index);
+                    verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
+                }
+                for (id, _) in pass2.suspected {
+                    ever_suspected.insert(id);
+                }
+                for target in remaining {
+                    if verdicts.contains_key(&target.item_id) {
+                        continue;
+                    }
+                    if ever_suspected.contains(&target.item_id) {
+                        verdicts.insert(target.item_id, ReconcileVerdict::Suspected);
+                    } else {
+                        verdicts.insert(target.item_id, ReconcileVerdict::Ineffective);
+                    }
+                }
+            }
+            None => {
+                read_failed_pass2 = true;
+            }
+        }
+    }
+
+    let has_effective = verdicts
+        .values()
+        .any(|v| matches!(v, ReconcileVerdict::Effective(_)));
+    let alignment = if has_effective {
+        let align_src = source.clone();
+        tokio::task::spawn_blocking(move || align_src.read_alignment_rows(min_since))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if read_failed_pass2 {
+        VerifyTwiceOutcome::NeedsRetry {
+            partial_effective: verdicts,
+            alignment,
+        }
+    } else {
+        VerifyTwiceOutcome::Settled {
+            verdicts,
+            alignment,
+        }
+    }
+}
+
+/// 在指定会话轮次内批量按原生对齐位置晋升 `pendingSteering` 条目并更新 `confirmed_input_steps`；
+/// 返回 `(是否插到中间重排, 需推送的变更条目)`。
+fn promote_hits_in_conv_turn(
+    c: &mut Conversation,
+    turn_id: &str,
+    hits: &[input_receipt::MatchedInput],
+    alignment: Option<&[input_receipt::NativeAlignmentRow]>,
+) -> (bool, Vec<Value>) {
+    let mut emitted = Vec::new();
+    let mut reordered_middle = false;
+    let turn_idx = c.turns.iter().position(|t| t["id"] == turn_id);
+    if let Some(turn_idx) = turn_idx {
+        let mut steps_snapshot = c.confirmed_input_steps.clone();
+        if let Some(turn) = c.turns.get_mut(turn_idx)
+            && let Some(items) = turn["items"].as_array_mut()
+        {
+            for hit in hits {
+                if let Some((mid, changed)) = apply_promoted_item_aligned(
+                    items,
+                    &hit.item_id,
+                    hit.step_index,
+                    &mut steps_snapshot,
+                    alignment,
+                ) {
+                    reordered_middle |= mid;
+                    emitted.extend(changed);
+                }
+            }
+        }
+        c.confirmed_input_steps = steps_snapshot;
+    }
+    for hit in hits {
+        c.pending_steering_records.remove(&hit.item_id);
+    }
+    (reordered_middle, emitted)
+}
+
+struct PendingReconcileSnapshot {
+    config: EnvConfig,
+    native_id: String,
+    origin: input_receipt::TranscriptOrigin,
+    expect_existing_transcript: bool,
+    claimed_steps: HashSet<u64>,
+    entries: Vec<(
+        String,
+        PendingSteeringRecord,
+        input_receipt::InputLookupTarget,
+    )>,
+}
+
+/// 收集指定会话（全部轮次或单个轮次，含其已拆分引导子轮次）内全部 `pendingSteering` 条目及核对快照，
+/// 供重启二次复核与轮次结束/停止/CLI 退出核对共用。
+fn collect_pending_reconcile_snapshot(
+    c: &Conversation,
+    turn_filter: Option<&str>,
+) -> Option<PendingReconcileSnapshot> {
+    let split_prefix = turn_filter.map(|want| format!("{want}-steer-turn-"));
+    let mut entries = Vec::new();
+    for turn in c.turns.iter() {
+        let tid = turn["id"].as_str().unwrap_or_default();
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if item["type"] == "userMessage"
+                && item["pendingSteering"] == true
+                && let Some(iid) = item["id"].as_str()
+            {
+                let turn_matches = match (turn_filter, split_prefix.as_deref()) {
+                    (None, _) => true,
+                    (Some(want), Some(prefix)) => {
+                        tid == want
+                            || tid.starts_with(prefix)
+                            || item["turnId"].as_str() == Some(want)
+                            || c.pending_steering_records
+                                .get(iid)
+                                .is_some_and(|r| r.turn_id == want)
+                    }
+                    _ => false,
+                };
+                if !turn_matches {
+                    continue;
+                }
+                let rec = c
+                    .pending_steering_records
+                    .get(iid)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_record_from_item(tid, item));
+                let matcher = input_receipt::matcher_for_pending_record(&rec, Some(item));
+                let dispatched_at = if rec.dispatched_at_ms > 0 {
+                    rec.dispatched_at_ms
+                } else {
+                    item["sentAtMs"].as_u64().unwrap_or_else(now_ms)
+                };
+                entries.push((
+                    tid.to_owned(),
+                    rec,
+                    input_receipt::InputLookupTarget {
+                        item_id: iid.to_owned(),
+                        matcher,
+                        dispatched_at,
+                    },
+                ));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(PendingReconcileSnapshot {
+        config: c.config.clone(),
+        native_id: c.native_id.clone(),
+        origin: c.transcript_origin(false, 1),
+        expect_existing_transcript: c.expect_existing_transcript_for_turn(turn_filter),
+        claimed_steps: c.claimed_input_steps(),
+        entries,
+    })
+}
+
+/// 阶段 0.6-1 / 0.6-2：将 2.1 核对裁决统一落地到 `Conversation`（归位并记下 `step_index` 或退回排队区），
+/// 供轮次结束/停止/CLI 退出核对与重启二次复核共用，消除双处重复实现。
+fn apply_reconcile_verdicts_to_conv(
+    c: &mut Conversation,
+    entries: &[(
+        String,
+        PendingSteeringRecord,
+        input_receipt::InputLookupTarget,
+    )],
+    verdicts: &HashMap<String, ReconcileVerdict>,
+    alignment: Option<&[input_receipt::NativeAlignmentRow]>,
+    is_abnormal_end: bool,
+) -> bool {
+    let mut returned_any = false;
+    let mut head_offset = 0usize;
+    for (tid, record, target) in entries {
+        let verdict = verdicts
+            .get(&target.item_id)
+            .cloned()
+            .unwrap_or(ReconcileVerdict::Suspected);
+        if let ReconcileVerdict::Effective(hit) = verdict {
+            let _ = promote_hits_in_conv_turn(c, tid, std::slice::from_ref(&hit), alignment);
+            continue;
+        }
+        if let Some(turn) = c.turns.find_mut(|t| t["id"] == *tid)
+            && let Some(items) = turn["items"].as_array_mut()
+        {
+            items.retain(|it| it["id"] != target.item_id.as_str());
+        }
+        c.pending_steering_records.remove(&target.item_id);
+        let mode = match verdict {
+            ReconcileVerdict::Ineffective if is_abnormal_end => {
+                queue::ReturnedSteeringQueueMode::PausedAtOriginal {
+                    reason: PAUSED_UNEFFECTIVE_REASON.into(),
+                }
+            }
+            ReconcileVerdict::Ineffective => {
+                let offset = head_offset;
+                head_offset += 1;
+                queue::ReturnedSteeringQueueMode::QueuedAtHead {
+                    head_offset: offset,
+                }
+            }
+            ReconcileVerdict::Suspected | ReconcileVerdict::Effective(_) => {
+                queue::ReturnedSteeringQueueMode::NeedsCheckAtOriginal {
+                    reason: NEEDS_CHECK_SUSPECTED_REASON.into(),
+                }
+            }
+        };
+        c.remote_queue.restore_returned_steering(record, mode);
+        returned_any = true;
+    }
+    returned_any
+}
+
+/// 构造重启或终态核对时用于单个会话的 `PendingSteeringRecord` 兜底（兼容旧存档中缺失 record 的残留条目）。
+fn fallback_record_from_item(turn_id: &str, item: &Value) -> PendingSteeringRecord {
+    let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+    let client_id = item["clientId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&item_id)
+        .to_owned();
+    let text = item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let dispatched_at = item["sentAtMs"].as_u64().unwrap_or_else(now_ms);
+    PendingSteeringRecord {
+        item_id,
+        turn_id: turn_id.to_owned(),
+        message_id: client_id.clone(),
+        payload: json!({
+            "clientUserMessageId": client_id,
+            "prompt": text,
+        }),
+        compact: false,
+        queued_created_at: dispatched_at,
+        dispatched_at_ms: dispatched_at,
+        before_ids: Vec::new(),
+        after_ids: Vec::new(),
+        direct: false,
+        expected_text: (!text.is_empty()).then_some(text),
+        media_count: 0,
+        injected_side_boundary: false,
+    }
+}
+
+pub(super) struct StartupPendingSteeringPass1 {
+    pub(super) needs_recheck: bool,
+    pub(super) pass1_completed: bool,
+}
+
+/// 阶段 0.6-1 / 0.6-2（R5 / C4 / M5）：启动/重启加载会话时同步执行第 1 遍原生核对。
+/// - 对所有 `turns` 中的 `pendingSteering: true` 条目（含旧存档缺少 `pending_steering_records` 的情况）先补齐记录以防被启动清理抹掉；
+/// - 本机可立即读盘且无 I/O 错误时完成第 1 遍核对；WSL 等尚未解析 root 或读盘失败时标 `pass1_completed = false`，
+///   交由后台以完整 `steering_recheck_interval()`（1 秒）间隔做两遍核对并遇错 350ms -> 5s 退避重试。
+pub(super) fn reconcile_pending_steerings_on_startup_pass1(
+    conv: &mut Conversation,
+    gemini_root: Option<&Path>,
+) -> StartupPendingSteeringPass1 {
+    let pending_items: Vec<(usize, String, String, Value)> = conv
+        .turns
+        .iter()
+        .enumerate()
+        .flat_map(|(t_idx, turn)| {
+            let tid = turn["id"].as_str().unwrap_or_default().to_owned();
+            turn["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|item| item["type"] == "userMessage" && item["pendingSteering"] == true)
+                .filter_map(move |item| {
+                    let iid = item["id"].as_str()?.to_owned();
+                    Some((t_idx, tid.clone(), iid, item))
+                })
+        })
+        .collect();
+    if pending_items.is_empty() {
+        conv.pending_steering_records.clear();
+        return StartupPendingSteeringPass1 {
+            needs_recheck: false,
+            pass1_completed: true,
+        };
+    }
+    // 无论本机还是 WSL，先为所有待生效条目补齐 pending_steering_records，防止 normalize_loaded_turns_preserving_pending 误删标记。
+    for (_, tid, iid, item) in &pending_items {
+        conv.pending_steering_records
+            .entry(iid.clone())
+            .or_insert_with(|| fallback_record_from_item(tid, item));
+    }
+    let source = gemini_root.and_then(|root| {
+        input_receipt::Source::detect_from_root(root.to_path_buf(), &conv.native_id, true)
+    });
+    let Some(source) = source else {
+        return StartupPendingSteeringPass1 {
+            needs_recheck: true,
+            pass1_completed: false,
+        };
+    };
+    let targets: Vec<input_receipt::InputLookupTarget> = pending_items
+        .iter()
+        .map(|(_, tid, iid, item)| {
+            let rec = conv
+                .pending_steering_records
+                .get(iid)
+                .cloned()
+                .unwrap_or_else(|| fallback_record_from_item(tid, item));
+            input_receipt::InputLookupTarget {
+                item_id: iid.clone(),
+                matcher: input_receipt::matcher_for_pending_record(&rec, Some(item)),
+                dispatched_at: rec.dispatched_at_ms,
+            }
+        })
+        .collect();
+    let claimed: HashSet<u64> = conv.claimed_input_steps();
+    let expect_existing = conv.expect_existing_transcript_for_turn(None);
+    let mut no_cursor = None;
+    let outcome = source.lookup_inputs(
+        &mut no_cursor,
+        &targets,
+        input_receipt::LookupOptions {
+            claimed_steps: &claimed,
+            origin: conv.transcript_origin(false, 1),
+            initial_skip: None,
+            full_rescan_from_since: true,
+            expect_existing_transcript: expect_existing,
+            timing: None,
+        },
+    );
+    if outcome.io_error || !outcome.read_complete {
+        return StartupPendingSteeringPass1 {
+            needs_recheck: true,
+            pass1_completed: false,
+        };
+    }
+    let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+    let alignment = if outcome.matched.is_empty() {
+        None
+    } else {
+        source.read_alignment_rows(min_since)
+    };
+    let matched_map: HashMap<String, u64> = outcome
+        .matched
+        .into_iter()
+        .map(|m| (m.item_id, m.step_index))
+        .collect();
+    for (t_idx, _, iid, _) in &pending_items {
+        if let Some(&step) = matched_map.get(iid) {
+            if let Some(turn) = conv.turns.get_mut(*t_idx)
+                && let Some(items) = turn["items"].as_array_mut()
+            {
+                let _ = apply_promoted_item_aligned(
+                    items,
+                    iid,
+                    step,
+                    &mut conv.confirmed_input_steps,
+                    alignment.as_deref(),
+                );
+            }
+            conv.pending_steering_records.remove(iid);
+        }
+    }
+    StartupPendingSteeringPass1 {
+        needs_recheck: pending_items.len() > matched_map.len(),
+        pass1_completed: true,
+    }
+}
+
 impl Antigravity {
     pub(super) fn steering_superseded_settle_delay(&self) -> Duration {
         Duration::from_millis(
@@ -139,6 +917,17 @@ impl Antigravity {
     pub(super) fn set_steering_superseded_settle_delay(&self, delay: Duration) {
         let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.steering_superseded_settle_delay_ms
+            .store(millis, Ordering::Release);
+    }
+
+    pub(super) fn steering_recheck_interval(&self) -> Duration {
+        Duration::from_millis(self.steering_recheck_interval_ms.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_steering_recheck_interval(&self, interval: Duration) {
+        let millis = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        self.steering_recheck_interval_ms
             .store(millis, Ordering::Release);
     }
 
@@ -194,6 +983,417 @@ impl Antigravity {
         if let Some(promoter) = removed {
             promoter.scan_done_tx.send_modify(|done| *done = u64::MAX);
             promoter.wake.notify_waiters();
+        }
+    }
+
+    /// 阶段 0.6-1：对通过模型输出确认或旧版本留下的用户消息，在后台使用唯一查找函数静默补记原生 `step_index`。
+    pub(super) fn spawn_backfill_input_step_index(
+        self: &Arc<Self>,
+        thread_id: String,
+        native_id: String,
+        source: Option<input_receipt::Source>,
+        target: input_receipt::InputLookupTarget,
+        origin: input_receipt::TranscriptOrigin,
+    ) {
+        let Some(source) = source else {
+            return;
+        };
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut cursor: Option<input_receipt::Cursor> = None;
+            let mut failures = 0u32;
+            for _ in 0..8 {
+                let already_recorded = {
+                    let saved = service.saved.read_snapshot();
+                    saved.conversations.get(&thread_id).is_none_or(|c| {
+                        c.native_id != native_id
+                            || c.confirmed_input_steps.contains_key(&target.item_id)
+                    })
+                };
+                if already_recorded {
+                    return;
+                }
+                let claimed: HashSet<u64> = service
+                    .saved
+                    .read_snapshot()
+                    .conversations
+                    .get(&thread_id)
+                    .map(Conversation::claimed_input_steps)
+                    .unwrap_or_default();
+                let src = source.clone();
+                let mut cur = cursor.take();
+                let scan_targets = vec![target.clone()];
+                let Ok((next_cur, outcome)) = tokio::task::spawn_blocking(move || {
+                    let out = src.lookup_inputs(
+                        &mut cur,
+                        &scan_targets,
+                        input_receipt::LookupOptions {
+                            claimed_steps: &claimed,
+                            origin,
+                            initial_skip: None,
+                            full_rescan_from_since: true,
+                            expect_existing_transcript: true,
+                            timing: None,
+                        },
+                    );
+                    (cur, out)
+                })
+                .await
+                else {
+                    return;
+                };
+                cursor = next_cur;
+                if let Some(hit) = outcome.matched.into_iter().next() {
+                    let mut saved = service.saved.lock().await;
+                    if let Some(c) = saved
+                        .conversations
+                        .get_mut(&thread_id)
+                        .filter(|c| c.can_accept_runtime_write() && c.native_id == native_id)
+                    {
+                        c.confirmed_input_steps
+                            .entry(hit.item_id)
+                            .or_insert(hit.step_index);
+                        let _ = service.persist_locked(&mut saved, None).await;
+                    }
+                    return;
+                }
+                failures = failures.saturating_add(1);
+                tokio::time::sleep(input_receipt::next_lookup_backoff_delay(failures)).await;
+            }
+        });
+    }
+
+    /// 阶段 0.6-1：对旧版本留下的、尚未记录原生 `step_index` 的历史用户消息，使用唯一查找函数在后台补记并落盘。
+    pub(super) fn maybe_spawn_backfill_legacy_input_steps(
+        self: &Arc<Self>,
+        thread_id: &str,
+        source: Option<input_receipt::Source>,
+    ) {
+        let Some(source) = source else {
+            return;
+        };
+        let snapshot = {
+            let saved = self.saved.read_snapshot();
+            let Some(c) = saved.conversations.get(thread_id) else {
+                return;
+            };
+            let mut targets = Vec::new();
+            for turn in c.turns.iter() {
+                for item in turn["items"].as_array().into_iter().flatten() {
+                    if item["type"] != "userMessage" || item["pendingSteering"] == true {
+                        continue;
+                    }
+                    let Some(iid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if c.confirmed_input_steps.contains_key(iid) {
+                        continue;
+                    }
+                    targets.push(input_receipt::InputLookupTarget {
+                        item_id: iid.to_owned(),
+                        matcher: input_receipt::fallback_matcher_for_item(item),
+                        dispatched_at: item["sentAtMs"]
+                            .as_u64()
+                            .or_else(|| turn["turnStartedAtMs"].as_u64())
+                            .unwrap_or(0),
+                    });
+                }
+            }
+            if targets.is_empty() {
+                return;
+            }
+            let claimed: HashSet<u64> = c.claimed_input_steps();
+            (
+                c.native_id.clone(),
+                c.transcript_origin(false, 1),
+                claimed,
+                targets,
+            )
+        };
+        let first_attempt = self
+            .legacy_step_backfilled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_id.to_owned());
+        if !first_attempt {
+            return;
+        }
+        let service = self.clone();
+        let tid = thread_id.to_owned();
+        let (native_id, origin, claimed, targets) = snapshot;
+        tokio::spawn(async move {
+            let Ok(outcome) = tokio::task::spawn_blocking(move || {
+                let mut no_cursor = None;
+                source.lookup_inputs(
+                    &mut no_cursor,
+                    &targets,
+                    input_receipt::LookupOptions {
+                        claimed_steps: &claimed,
+                        origin,
+                        initial_skip: None,
+                        full_rescan_from_since: true,
+                        expect_existing_transcript: true,
+                        timing: None,
+                    },
+                )
+            })
+            .await
+            else {
+                return;
+            };
+            if outcome.matched.is_empty() {
+                return;
+            }
+            let mut saved = service.saved.lock().await;
+            if let Some(c) = saved
+                .conversations
+                .get_mut(&tid)
+                .filter(|c| c.can_accept_runtime_write() && c.native_id == native_id)
+            {
+                let mut changed = false;
+                for hit in outcome.matched {
+                    if !c.confirmed_input_steps.contains_key(&hit.item_id) {
+                        c.confirmed_input_steps.insert(hit.item_id, hit.step_index);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = service.persist_locked(&mut saved, None).await;
+                }
+            }
+        });
+    }
+
+    /// 阶段 0.6-1 / 0.6-2（R5 / C4 / M5）：重启后对仍未命中的待生效引导在后台完成核对。
+    /// - `pass1_completed == true`（本机已完成第 1 遍）：隔 `steering_recheck_interval()` 做第 2 遍；
+    /// - `pass1_completed == false`（如 WSL 启动时尚未解析目录或读盘失败）：完整做两遍核对且严格间隔 `steering_recheck_interval()`。
+    /// 任一遍遇读盘失败均按 350ms -> 5s 退避重试直到得出 2.1 结局。
+    pub(super) fn spawn_restart_pending_steering_recheck(
+        self: &Arc<Self>,
+        items: Vec<(String, bool)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        for (thread_id, pass1_completed) in items {
+            let service = self.clone();
+            tokio::spawn(async move {
+                if pass1_completed {
+                    tokio::time::sleep(service.steering_recheck_interval()).await;
+                }
+                service
+                    .run_reconcile_until_settled(thread_id, None, true, true, pass1_completed)
+                    .await;
+            });
+        }
+    }
+
+    /// 阶段 0.6-1（M5）：后台按 350ms -> 5s 退避持续重试终态/重启两遍核对，直至所有待生效项得出 2.1 结局或会话消失。
+    async fn run_reconcile_until_settled(
+        self: &Arc<Self>,
+        thread_id: String,
+        turn_id: Option<String>,
+        is_abnormal_end: bool,
+        split_and_always_snapshot: bool,
+        mut already_did_pass1: bool,
+    ) {
+        let mut backoff = Duration::from_millis(350);
+        let max_backoff = Duration::from_millis(5_000);
+        loop {
+            match self
+                .reconcile_pending_steerings_once(
+                    &thread_id,
+                    turn_id.as_deref(),
+                    is_abnormal_end,
+                    split_and_always_snapshot,
+                    already_did_pass1,
+                    2,
+                )
+                .await
+            {
+                ReconcileOnceStatus::NoPending => break,
+                ReconcileOnceStatus::Settled => {
+                    if split_and_always_snapshot {
+                        self.publish(json!({
+                            "method": "remote/resync",
+                            "params": { "threadId": thread_id, "reason": "antigravity_restart_steering_reconciled" }
+                        }));
+                    }
+                    break;
+                }
+                ReconcileOnceStatus::RetryLater => {
+                    already_did_pass1 = false;
+                    let interval = self.steering_recheck_interval();
+                    let delay = if interval < Duration::from_millis(350) {
+                        interval.max(Duration::from_millis(20))
+                    } else {
+                        backoff
+                    };
+                    tokio::time::sleep(delay).await;
+                    backoff = (backoff * 2).min(max_backoff);
+                }
+            }
+        }
+    }
+
+    async fn reconcile_pending_steerings_once(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        is_abnormal_end: bool,
+        split_and_always_snapshot: bool,
+        already_did_pass1: bool,
+        max_pass_attempts: usize,
+    ) -> ReconcileOnceStatus {
+        let Some(PendingReconcileSnapshot {
+            config,
+            native_id,
+            origin,
+            expect_existing_transcript,
+            claimed_steps,
+            entries,
+        }) = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .and_then(|c| collect_pending_reconcile_snapshot(c, turn_id))
+        else {
+            return ReconcileOnceStatus::NoPending;
+        };
+        let runtime_source = if turn_id.is_some() {
+            self.runtimes
+                .lock()
+                .await
+                .get(thread_id)
+                .filter(|rt| rt.native_session_id == native_id)
+                .and_then(|rt| rt.receipt_source.clone())
+        } else {
+            None
+        };
+        let source = match runtime_source {
+            Some(src) => Some(src),
+            None => self
+                .resolve_gemini_root(&config)
+                .await
+                .and_then(|root| input_receipt::Source::detect_from_root(root, &native_id, true)),
+        };
+        let targets: Vec<input_receipt::InputLookupTarget> =
+            entries.iter().map(|(_, _, t)| t.clone()).collect();
+        let outcome = verify_targets_twice(VerifyTwiceRequest {
+            source,
+            targets,
+            claimed_steps,
+            origin,
+            expect_existing_transcript,
+            recheck_interval: self.steering_recheck_interval(),
+            already_did_pass1,
+            max_pass_attempts,
+        })
+        .await;
+        match outcome {
+            VerifyTwiceOutcome::Settled {
+                verdicts,
+                alignment,
+            } => {
+                let queue_snapshot = self
+                    .commit_reconcile_verdicts(CommitReconcileRequest {
+                        thread_id,
+                        native_id: &native_id,
+                        entries: &entries,
+                        verdicts: &verdicts,
+                        alignment: alignment.as_deref(),
+                        is_abnormal_end,
+                        split_and_always_snapshot,
+                    })
+                    .await;
+                if let Some(snap) = queue_snapshot {
+                    self.publish(queue_changed_event(snap));
+                }
+                ReconcileOnceStatus::Settled
+            }
+            VerifyTwiceOutcome::NeedsRetry {
+                partial_effective,
+                alignment,
+            } => {
+                if !partial_effective.is_empty() {
+                    let matched_entries: Vec<_> = entries
+                        .iter()
+                        .filter(|(_, _, t)| partial_effective.contains_key(&t.item_id))
+                        .cloned()
+                        .collect();
+                    let _ = self
+                        .commit_reconcile_verdicts(CommitReconcileRequest {
+                            thread_id,
+                            native_id: &native_id,
+                            entries: &matched_entries,
+                            verdicts: &partial_effective,
+                            alignment: alignment.as_deref(),
+                            is_abnormal_end,
+                            split_and_always_snapshot: false,
+                        })
+                        .await;
+                }
+                ReconcileOnceStatus::RetryLater
+            }
+        }
+    }
+
+    async fn commit_reconcile_verdicts(&self, req: CommitReconcileRequest<'_>) -> Option<Value> {
+        let CommitReconcileRequest {
+            thread_id,
+            native_id,
+            entries,
+            verdicts,
+            alignment,
+            is_abnormal_end,
+            split_and_always_snapshot,
+        } = req;
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(thread_id)
+            .filter(|c| c.can_accept_runtime_write() && c.native_id == native_id)?;
+        let returned_any =
+            apply_reconcile_verdicts_to_conv(c, entries, verdicts, alignment, is_abnormal_end);
+        if split_and_always_snapshot {
+            let _ = Conversation::split_steered_turns_in_shared(&mut c.turns);
+        }
+        let snap = (split_and_always_snapshot || returned_any)
+            .then(|| c.remote_queue.snapshot(thread_id, &self.epoch));
+        let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+        saved.publish_now();
+        snap
+    }
+
+    /// 阶段 0.6-1 / 0.6-2：轮次结束、停止、失败或 CLI 退出时，先按 2.1 核对两次再归位或退回排队区；
+    /// 若遇临时读盘失败无法立刻读完，保留待生效状态并交由后台按 350ms -> 5s 持续确认到底，绝不谎报疑似输入。
+    pub(super) async fn reconcile_pending_steerings_at_turn_end(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        is_abnormal_end: bool,
+    ) {
+        if matches!(
+            self.reconcile_pending_steerings_once(
+                thread_id,
+                Some(turn_id),
+                is_abnormal_end,
+                false,
+                false,
+                2,
+            )
+            .await,
+            ReconcileOnceStatus::RetryLater
+        ) && let Some(service) = self.weak.upgrade()
+        {
+            let tid = thread_id.to_owned();
+            let turn = turn_id.to_owned();
+            tokio::spawn(async move {
+                service
+                    .run_reconcile_until_settled(tid, Some(turn), is_abnormal_end, true, false)
+                    .await;
+            });
         }
     }
 
@@ -258,8 +1458,6 @@ impl Antigravity {
         })
         .await
         .is_ok();
-        // `usage_update` 即使本次扫盘仍为 Pending 也保留 urgent_sync=true，
-        // 确保紧接着抵达的新步骤首帧仍做一次无节流同步核对；首帧核对完成后再清零恢复常规节流。
         if completed && !is_usage {
             promoter.urgent_sync.store(false, Ordering::Release);
         }
@@ -272,75 +1470,72 @@ impl Antigravity {
         blocks: &[Value],
         message_id: &str,
     ) -> SteeringReceiptPrep {
-        let exact_expected = runtime
+        let source = runtime
             .receipt_source
+            .clone()
+            .filter(|_| c.native_id == runtime.native_session_id);
+        let exact_expected = source
             .as_ref()
-            .filter(|_| c.native_id == runtime.native_session_id)
             .and_then(|_| input_receipt::matchable_input(blocks, &c.turns))
             .filter(|expected| {
                 !c.remote_queue
                     .has_conflicting_in_flight_prompt(message_id, &expected.text)
             });
         let promotion_matcher =
-            input_receipt::promotion_matcher_for_blocks(blocks, exact_expected.as_ref());
-        // 由 Conversation::transcript_origin 单一真源决定转录基线来源（不判原位回退、非继承轮次 <= 1 视为首轮）：
-        // 首轮尚未建盘时允许拿 offset=0 游标供后台晋升，但空游标绝不参与直认 `verify_proof`。
+            input_receipt::input_matcher_for_blocks(blocks, exact_expected.as_ref());
         let origin = c.transcript_origin(false, 1);
-        let mut cursor = match runtime
-            .receipt_source
-            .clone()
-            .filter(|_| c.native_id == runtime.native_session_id)
-        {
-            Some(source) => source.baseline(origin).await,
+        let initial_skip = c
+            .active_turn_id
+            .as_deref()
+            .and_then(|tid| c.turns.iter().find(|t| t["id"].as_str() == Some(tid)))
+            .and_then(|turn| {
+                turn["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(TurnRef::new(turn).pending_user_item())
+                    .find(|item| item["type"] == "userMessage")
+            })
+            .and_then(|item| item["content"].as_array())
+            .map(|parts| {
+                let text = parts
+                    .iter()
+                    .find(|p| p["type"] == "text")
+                    .and_then(|p| p["text"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let media_count = parts
+                    .iter()
+                    .filter(|p| {
+                        matches!(p["type"].as_str(), Some("image" | "localImage"))
+                            || (p["type"] == "mention"
+                                && (p["acpMedia"] == true || p["externalAcpMedia"] == true))
+                    })
+                    .count();
+                input_receipt::InitialTurnInput {
+                    text,
+                    media_count,
+                    strip_side_boundary: c.is_side(),
+                }
+            });
+        let mut cursor = match source.clone() {
+            Some(src) => src.baseline(origin).await,
             None => None,
         };
         if let Some(cur) = cursor.as_mut()
             && cur.is_uninitialized_empty()
         {
-            let initial_input = c
-                .active_turn_id
-                .as_deref()
-                .and_then(|tid| c.turns.iter().find(|t| t["id"].as_str() == Some(tid)))
-                .and_then(|turn| {
-                    turn["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .chain(TurnRef::new(turn).pending_user_item())
-                        .find(|item| item["type"] == "userMessage")
-                })
-                .and_then(|item| item["content"].as_array())
-                .map(|parts| {
-                    let text = parts
-                        .iter()
-                        .find(|p| p["type"] == "text")
-                        .and_then(|p| p["text"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let media_count = parts
-                        .iter()
-                        .filter(|p| {
-                            matches!(p["type"].as_str(), Some("image" | "localImage"))
-                                || (p["type"] == "mention"
-                                    && (p["acpMedia"] == true || p["externalAcpMedia"] == true))
-                        })
-                        .count();
-                    input_receipt::InitialTurnInput {
-                        text,
-                        media_count,
-                        strip_side_boundary: c.is_side(),
-                    }
-                });
-            cur.allow_skip_initial_turn_user_once(initial_input);
+            cur.allow_skip_initial_turn_user_once(initial_skip.clone());
         }
-        let verify_proof = match (&cursor, exact_expected) {
-            (Some(c), Some(expected)) if !c.is_uninitialized_empty() => Some((c.clone(), expected)),
-            _ => None,
-        };
+        let claimed_steps = c.claimed_input_steps();
         SteeringReceiptPrep {
-            verify_proof,
-            promotion_cursor: cursor,
+            source,
+            cursor,
+            exact_expected,
             promotion_matcher,
+            origin,
+            initial_skip,
+            claimed_steps,
         }
     }
 
@@ -376,8 +1571,6 @@ impl Antigravity {
             })
     }
 
-    /// 统一采用固定锁序 `turn_steering_promoters -> current.targets` 原子判断是否清空退出，
-    /// 彻底消除后台晋升器退出与 `register_steering_promotion` 并发写入新引导之间的 TOCTOU 竞态。
     fn try_finish_promoter_if_empty(&self, turn_id: &str, wake: &Arc<tokio::sync::Notify>) -> bool {
         let mut map = self
             .turn_steering_promoters
@@ -415,11 +1608,35 @@ impl Antigravity {
         }
     }
 
+    fn prune_promoter_targets_and_snapshot(
+        &self,
+        turn_id: &str,
+        wake: &Arc<tokio::sync::Notify>,
+        keep: impl Fn(&input_receipt::InputLookupTarget) -> bool,
+    ) -> Option<Vec<input_receipt::InputLookupTarget>> {
+        let mut map = self
+            .turn_steering_promoters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = map.get(turn_id)?;
+        if !Arc::ptr_eq(&current.wake, wake) {
+            return None;
+        }
+        let mut guard = current.targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| keep(t));
+        if guard.is_empty() {
+            drop(guard);
+            map.remove(turn_id);
+            return None;
+        }
+        Some(guard.clone())
+    }
+
     async fn run_steering_promotion_step(
         &self,
         turn_id: &str,
         promoter: &TurnSteeringPromoter,
-        cursor: &mut input_receipt::Cursor,
+        cursor: &mut Option<input_receipt::Cursor>,
     ) -> PromotionStepOutcome {
         let runtime_alive = promoter.runtime.client.is_live()
             && self
@@ -432,99 +1649,105 @@ impl Antigravity {
             self.remove_promoter_if_same(turn_id, &promoter.wake);
             return PromotionStepOutcome::Done;
         }
-        // 统一在持有 turn_steering_promoters 锁内读取 published 快照并原子剪枝：
-        // confirm_steering_message 严格先于 register_steering_promotion 发布快照，
-        // 锁内读取快照可保证任何已入表的新引导必然可见于 live_pending_ids，杜绝误剪并发新注册目标。
-        let snapshot_targets = {
-            let mut map = self
-                .turn_steering_promoters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(current) = map.get(turn_id) else {
-                return PromotionStepOutcome::Done;
-            };
-            if !Arc::ptr_eq(&current.wake, &promoter.wake) {
-                return PromotionStepOutcome::Done;
-            }
-            let live_pending_ids: Option<HashSet<String>> = {
-                let saved = self.saved.read_snapshot();
-                saved
-                    .conversations
-                    .get(&promoter.thread_id)
-                    .filter(|c| matches_writable_active_runtime(c, &promoter.native_id, turn_id))
-                    .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
-                    .map(|turn| {
-                        turn["items"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|item| {
-                                item["type"] == "userMessage" && item["pendingSteering"] == true
-                            })
-                            .filter_map(|item| item["id"].as_str().map(str::to_owned))
-                            .collect()
-                    })
-            };
-            let Some(live_pending_ids) = live_pending_ids else {
-                map.remove(turn_id);
-                return PromotionStepOutcome::Done;
-            };
-            let mut guard = current.targets.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|t| live_pending_ids.contains(&t.item_id));
-            if guard.is_empty() {
-                drop(guard);
-                map.remove(turn_id);
-                return PromotionStepOutcome::Done;
-            }
-            guard.clone()
-        };
-        let mut local_cursor = cursor.clone();
-        let Ok((next_cursor, scan)) = tokio::task::spawn_blocking(move || {
-            let result = local_cursor.inspect_steering_promotion(&snapshot_targets);
-            (local_cursor, result)
-        })
-        .await
-        else {
+        let Some(source) = promoter.runtime.receipt_source.clone() else {
             self.remove_promoter_if_same(turn_id, &promoter.wake);
             return PromotionStepOutcome::Done;
         };
+        let live_state: Option<(HashSet<String>, HashSet<u64>, bool)> = {
+            let saved = self.saved.read_snapshot();
+            saved
+                .conversations
+                .get(&promoter.thread_id)
+                .filter(|c| matches_writable_active_runtime(c, &promoter.native_id, turn_id))
+                .and_then(|c| {
+                    let turn = c.turns.iter().find(|t| t["id"] == turn_id)?;
+                    let ids = turn["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| {
+                            item["type"] == "userMessage" && item["pendingSteering"] == true
+                        })
+                        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                        .collect();
+                    let claimed = c.claimed_input_steps();
+                    let expect_existing = c.expect_existing_transcript_for_turn(Some(turn_id));
+                    Some((ids, claimed, expect_existing))
+                })
+        };
+        let Some((live_pending_ids, claimed_steps, expect_existing_transcript)) = live_state else {
+            self.remove_promoter_if_same(turn_id, &promoter.wake);
+            return PromotionStepOutcome::Done;
+        };
+        let Some(snapshot_targets) =
+            self.prune_promoter_targets_and_snapshot(turn_id, &promoter.wake, |t| {
+                live_pending_ids.contains(&t.item_id)
+            })
+        else {
+            return PromotionStepOutcome::Done;
+        };
+        if promoter.reset_cursor.swap(false, Ordering::AcqRel) {
+            *cursor = None;
+        }
+        let mut local_cursor = cursor.clone();
+        let origin = promoter.origin;
+        let initial_skip = promoter.initial_skip.clone();
+        let min_since = snapshot_targets
+            .iter()
+            .map(|t| t.dispatched_at)
+            .min()
+            .unwrap_or_else(now_ms);
+        let Ok((next_cursor, outcome, alignment_rows)) = tokio::task::spawn_blocking(move || {
+            let result = source.lookup_inputs(
+                &mut local_cursor,
+                &snapshot_targets,
+                input_receipt::LookupOptions {
+                    claimed_steps: &claimed_steps,
+                    origin,
+                    initial_skip: initial_skip.as_ref(),
+                    full_rescan_from_since: false,
+                    expect_existing_transcript,
+                    timing: None,
+                },
+            );
+            let align = if result.matched.is_empty() {
+                None
+            } else {
+                source.read_alignment_rows(min_since)
+            };
+            (local_cursor, result, align)
+        })
+        .await
+        else {
+            return PromotionStepOutcome::IoErrorRetry;
+        };
         *cursor = next_cursor;
-        match scan {
-            input_receipt::PromotionScan::Matched(matched_ids) => {
-                self.promote_pending_steering_items(
-                    &promoter.thread_id,
-                    turn_id,
-                    &promoter.native_id,
-                    &matched_ids,
-                )
-                .await;
-                let mut map = self
-                    .turn_steering_promoters
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let Some(current) = map.get(turn_id) else {
-                    return PromotionStepOutcome::Done;
-                };
-                if !Arc::ptr_eq(&current.wake, &promoter.wake) {
-                    return PromotionStepOutcome::Done;
-                }
-                let empty_after = {
-                    let mut guard = current.targets.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.retain(|t| !matched_ids.iter().any(|id| id == &t.item_id));
-                    guard.is_empty()
-                };
-                if empty_after {
-                    map.remove(turn_id);
-                    PromotionStepOutcome::Done
-                } else {
-                    PromotionStepOutcome::MatchedContinue
-                }
-            }
-            input_receipt::PromotionScan::Pending => PromotionStepOutcome::Pending,
-            input_receipt::PromotionScan::Stop => {
-                self.remove_promoter_if_same(turn_id, &promoter.wake);
+        if !outcome.matched.is_empty() {
+            self.promote_pending_steering_items(
+                &promoter.thread_id,
+                turn_id,
+                &promoter.native_id,
+                &outcome.matched,
+                alignment_rows.as_deref(),
+            )
+            .await;
+            let matched_ids: HashSet<&str> =
+                outcome.matched.iter().map(|m| m.item_id.as_str()).collect();
+            if self
+                .prune_promoter_targets_and_snapshot(turn_id, &promoter.wake, |t| {
+                    !matched_ids.contains(t.item_id.as_str())
+                })
+                .is_none()
+            {
                 PromotionStepOutcome::Done
+            } else {
+                PromotionStepOutcome::MatchedContinue
             }
+        } else if outcome.io_error {
+            // 阶段 0.6-1（R2）：读取失败只推迟下次确认，绝不删除查找器。
+            PromotionStepOutcome::IoErrorRetry
+        } else {
+            PromotionStepOutcome::Pending
         }
     }
 
@@ -533,14 +1756,13 @@ impl Antigravity {
         thread_id: &str,
         turn_id: &str,
         current_item_id: &str,
-        existing_targets: &[input_receipt::PendingSteeringTarget],
-    ) -> Vec<input_receipt::PendingSteeringTarget> {
+        existing_targets: &[input_receipt::InputLookupTarget],
+    ) -> Vec<input_receipt::InputLookupTarget> {
         let saved = self.saved.read_snapshot();
-        let Some(turn) = saved
-            .conversations
-            .get(thread_id)
-            .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
-        else {
+        let Some(c) = saved.conversations.get(thread_id) else {
+            return Vec::new();
+        };
+        let Some(turn) = c.turns.iter().find(|t| t["id"] == turn_id) else {
             return Vec::new();
         };
         let Some(items) = turn["items"].as_array() else {
@@ -560,26 +1782,41 @@ impl Antigravity {
             if existing_targets.iter().any(|t| t.item_id == item_id) {
                 continue;
             }
-            let dispatched_at = item["sentAtMs"].as_u64().unwrap_or_else(now_ms);
-            earlier.push(input_receipt::PendingSteeringTarget {
+            let dispatched_at = c
+                .pending_steering_records
+                .get(item_id)
+                .map(|r| r.dispatched_at_ms)
+                .or_else(|| item["sentAtMs"].as_u64())
+                .unwrap_or_else(now_ms);
+            let matcher = c
+                .pending_steering_records
+                .get(item_id)
+                .map(|r| input_receipt::matcher_for_pending_record(r, Some(item)))
+                .unwrap_or_else(|| input_receipt::fallback_matcher_for_item(item));
+            earlier.push(input_receipt::InputLookupTarget {
                 item_id: item_id.to_owned(),
-                matcher: input_receipt::fallback_promotion_matcher_for_item(item),
+                matcher,
                 dispatched_at,
             });
         }
         earlier
     }
 
-    fn register_steering_promotion(
-        self: &Arc<Self>,
-        thread_id: &str,
-        turn_id: &str,
-        runtime: &Arc<ActiveRuntime>,
-        cursor: Option<input_receipt::Cursor>,
-        target: input_receipt::PendingSteeringTarget,
-    ) {
-        // 在持有 turn_steering_promoters 锁内结合无锁只读快照收集尚未注册的前序待生效引导，
-        // 避免无锁空窗中把刚由前序 promoter 晋升完毕的条目当作幽灵 Fallback 重新加入。
+    fn register_steering_promotion(self: &Arc<Self>, req: RegisterPromotionRequest<'_>) {
+        let RegisterPromotionRequest {
+            thread_id,
+            turn_id,
+            runtime,
+            mut cursor,
+            origin,
+            initial_skip,
+            target,
+        } = req;
+        // 阶段 0.6-1（R1）：即使发出前读取起点失败（cursor == None），只要运行时存在本地转录源，
+        // 仍必须启动后台确认任务，由唯一查找函数自动回扫重建起点，绝不放弃。
+        if runtime.receipt_source.is_none() {
+            return;
+        }
         let mut map = self
             .turn_steering_promoters
             .lock()
@@ -592,6 +1829,7 @@ impl Antigravity {
                 &target.item_id,
                 &targets,
             );
+            let added_earlier = !earlier_fallback.is_empty();
             for prior in earlier_fallback {
                 if !targets.iter().any(|t| t.item_id == prior.item_id) {
                     targets.push(prior);
@@ -600,12 +1838,12 @@ impl Antigravity {
             if !targets.iter().any(|t| t.item_id == target.item_id) {
                 targets.push(target);
             }
+            if added_earlier {
+                existing.reset_cursor.store(true, Ordering::Release);
+            }
             existing.wake.notify_waiters();
             return;
         }
-        let Some(mut cursor) = cursor else {
-            return;
-        };
         let mut initial_targets = self.collect_unregistered_earlier_pending_targets(
             thread_id,
             turn_id,
@@ -621,10 +1859,13 @@ impl Antigravity {
             thread_id: thread_id.to_owned(),
             native_id: runtime.native_session_id.clone(),
             runtime: runtime.clone(),
+            origin,
+            initial_skip,
             wake: wake.clone(),
             targets: Arc::new(std::sync::Mutex::new(initial_targets)),
             last_sync_probe_ms: Arc::new(AtomicU64::new(0)),
             urgent_sync: Arc::new(AtomicBool::new(false)),
+            reset_cursor: Arc::new(AtomicBool::new(false)),
             scan_req_seq: Arc::new(AtomicU64::new(0)),
             scan_done_tx,
         };
@@ -634,24 +1875,22 @@ impl Antigravity {
         let service = self.clone();
         let active_turn_id = turn_id.to_owned();
         tokio::spawn(async move {
+            let mut consecutive_failures = 0u32;
             loop {
-                // 在扫盘前预先注册通知句柄并记录当前同步屏障请求号，既防唤醒丢失，
-                // 又确保本轮扫盘结束后才推进 scan_done_tx 放行通知泵。
                 let notified = promoter.wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let req_at_start = promoter.scan_req_seq.load(Ordering::Acquire);
 
-                match service
+                let outcome = service
                     .run_steering_promotion_step(&active_turn_id, &promoter, &mut cursor)
-                    .await
-                {
+                    .await;
+                match outcome {
                     PromotionStepOutcome::Done => {
                         if service.try_finish_promoter_if_empty(&active_turn_id, &promoter.wake) {
                             promoter.scan_done_tx.send_modify(|done| *done = u64::MAX);
                             break;
                         }
-                        // 并发进来了新引导：先放行当前屏障号后立即进入下轮扫盘。
                         promoter.scan_done_tx.send_modify(|done| {
                             if *done < req_at_start {
                                 *done = req_at_start;
@@ -659,22 +1898,31 @@ impl Antigravity {
                         });
                     }
                     PromotionStepOutcome::MatchedContinue => {
-                        // 仍有后续待晋升的连续引导：不提前放行屏障也不 sleep，立刻继续扫完同批落盘行。
+                        consecutive_failures = 0;
                         continue;
                     }
-                    PromotionStepOutcome::Pending => {
+                    PromotionStepOutcome::Pending | PromotionStepOutcome::IoErrorRetry => {
+                        let wait_for = match outcome {
+                            PromotionStepOutcome::IoErrorRetry => {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                input_receipt::next_lookup_backoff_delay(consecutive_failures)
+                            }
+                            _ => {
+                                consecutive_failures = 0;
+                                input_receipt::LOOKUP_BACKOFF_INITIAL
+                            }
+                        };
                         promoter.scan_done_tx.send_modify(|done| {
                             if *done < req_at_start {
                                 *done = req_at_start;
                             }
                         });
-                        // 若扫盘期间又收到新的同步屏障请求，立刻再扫一轮新盘面而不进入休眠。
                         if promoter.scan_req_seq.load(Ordering::Acquire) > req_at_start {
                             continue;
                         }
                         tokio::select! {
                             _ = &mut notified => {}
-                            _ = tokio::time::sleep(STEERING_PROMOTION_POLL_INTERVAL) => {}
+                            _ = tokio::time::sleep(wait_for) => {}
                         }
                     }
                 }
@@ -687,57 +1935,33 @@ impl Antigravity {
         thread_id: &str,
         turn_id: &str,
         native_id: &str,
-        item_ids: &[String],
+        matched: &[input_receipt::MatchedInput],
+        alignment_rows: Option<&[input_receipt::NativeAlignmentRow]>,
     ) {
-        if item_ids.is_empty() || self.deletions.confirmed_thread(thread_id) {
+        if matched.is_empty() || self.deletions.confirmed_thread(thread_id) {
             return;
         }
-        let mut saved = self.saved.lock().await;
-        let Some(c) = saved
-            .conversations
-            .get_mut(thread_id)
-            .filter(|c| matches_writable_active_runtime(c, native_id, turn_id))
-        else {
-            return;
-        };
-        let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
-            return;
-        };
-        let Some(items) = turn["items"].as_array_mut() else {
-            return;
-        };
-        let has_matching_pending = item_ids.iter().any(|target_id| {
-            items
-                .iter()
-                .any(|item| item["id"] == target_id.as_str() && item["pendingSteering"] == true)
-        });
-        if !has_matching_pending {
-            return;
-        }
-        // 先收尾前序慢步骤仍在 inProgress 的正文/思考项，确保新步骤后续输出严格切分在已晋升的引导气泡下方。
-        let timeline_end = projection::timeline_end(items);
-        let mut emitted: Vec<Value> =
-            projection::close_in_progress_text_items(&mut items[..timeline_end]);
-        for target_id in item_ids {
-            let Some(pos) = items.iter().position(|item| {
-                item["id"] == target_id.as_str() && item["pendingSteering"] == true
-            }) else {
-                continue;
+        let mut sorted = matched.to_vec();
+        sorted.sort_by_key(|m| m.step_index);
+        let (emitted, reordered_middle, native_snapshot) = {
+            let mut saved = self.saved.lock().await;
+            let Some(c) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| matches_writable_active_runtime(c, native_id, turn_id))
+            else {
+                return;
             };
-            let mut promoted = items.remove(pos);
-            if let Some(obj) = promoted.as_object_mut() {
-                obj.remove("pendingSteering");
+            let (reordered_middle, emitted) =
+                promote_hits_in_conv_turn(c, turn_id, &sorted, alignment_rows);
+            if emitted.is_empty() {
+                return;
             }
-            let insert_at = projection::timeline_end(items);
-            items.insert(insert_at, promoted.clone());
-            emitted.push(promoted);
-        }
-        if emitted.is_empty() {
-            return;
-        }
-        let native_snapshot = c.native_id.clone();
-        let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
-        saved.publish_now();
+            let native_snapshot = c.native_id.clone();
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            saved.publish_now();
+            (emitted, reordered_middle, native_snapshot)
+        };
         for item in emitted {
             let clean = decorate_emitted_item(thread_id, &native_snapshot, item);
             self.publish(json!({
@@ -745,61 +1969,310 @@ impl Antigravity {
                 "params": { "threadId": thread_id, "turnId": turn_id, "item": clean }
             }));
         }
+        if reordered_middle {
+            self.publish(json!({
+                "method": "remote/resync",
+                "params": { "threadId": thread_id, "reason": "antigravity_steering_aligned" }
+            }));
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn remove_promoted_targets_from_promoter(&self, turn_id: &str, promoted_ids: &[String]) {
-        if promoted_ids.is_empty() {
-            return;
-        }
-        let mut map = self
-            .turn_steering_promoters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let should_remove = if let Some(promoter) = map.get(turn_id) {
-            let mut targets = promoter.targets.lock().unwrap_or_else(|e| e.into_inner());
-            targets.retain(|t| !promoted_ids.iter().any(|id| id == &t.item_id));
-            let empty = targets.is_empty();
-            if empty {
-                promoter.wake.notify_waiters();
-            }
-            empty
-        } else {
-            false
+    /// 当引导在尚未进入正文（仍在队列 `sending` 态）时收到 `cancelled` 或 CLI 进程退出断连，
+    /// 按 2.1 核对原生记录两次：命中则正式确认，确认未生效则退回排队区原位标“已暂停”，认不出则标“待核对”。
+    async fn handle_unaccepted_steering_interrupted_or_exited(
+        self: &Arc<Self>,
+        ctx: &UnacceptedSteeringContext<'_>,
+        receipt: UnacceptedSteeringReceipt,
+        matcher: input_receipt::InputMatcher,
+        fallback_reason: String,
+    ) -> anyhow::Result<Value> {
+        let item_id = ctx.item_id.to_owned();
+        let target = input_receipt::InputLookupTarget {
+            item_id: item_id.clone(),
+            matcher,
+            dispatched_at: ctx.dispatched_at,
         };
-        if should_remove {
-            map.remove(turn_id);
+        let expect_existing_transcript = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(ctx.id)
+            .is_some_and(|c| c.expect_existing_transcript_for_turn(Some(ctx.turn_id)));
+        let (verdicts, needs_retry) = match verify_targets_twice(VerifyTwiceRequest {
+            source: receipt.source,
+            targets: vec![target],
+            claimed_steps: receipt.claimed_steps,
+            origin: receipt.origin,
+            expect_existing_transcript,
+            recheck_interval: self.steering_recheck_interval(),
+            already_did_pass1: false,
+            max_pass_attempts: 3,
+        })
+        .await
+        {
+            VerifyTwiceOutcome::Settled { verdicts, .. } => (verdicts, false),
+            VerifyTwiceOutcome::NeedsRetry {
+                partial_effective, ..
+            } => (partial_effective, true),
+        };
+        if needs_retry && !verdicts.contains_key(&item_id) {
+            // R5：读盘失败或已有输出时文件暂缺，只能推迟下一次确认，绝不能按 Suspected 结束确认锁死队列。
+            let res = self
+                .confirm_steering_message_with_boundary(ConfirmSteeringRequest {
+                    id: ctx.id,
+                    native_id: &ctx.runtime.native_session_id,
+                    turn_id: ctx.turn_id,
+                    message: ctx.message,
+                    acp_text: ctx.acp_text,
+                    inline_files: ctx.inline_files,
+                    dispatched_blocks: ctx.blocks,
+                    dispatched_at: ctx.dispatched_at,
+                    matched_step: None,
+                    mode: SteeringConfirmMode::PendingReconcileRetry,
+                    injected_side_boundary: ctx.injected_side_boundary,
+                })
+                .await;
+            if res.is_ok() {
+                let service = self.clone();
+                let tid = ctx.id.to_owned();
+                let turn_id = ctx.turn_id.to_owned();
+                tokio::spawn(async move {
+                    service
+                        .run_reconcile_until_settled(tid, Some(turn_id), true, true, false)
+                        .await;
+                });
+                return res;
+            }
+            if let Err(failure) = &res {
+                self.steering_delivery_failed(ctx.id, &ctx.message.id, failure)
+                    .await;
+            }
+            return res;
+        }
+        match verdicts
+            .get(&item_id)
+            .cloned()
+            .unwrap_or(ReconcileVerdict::Suspected)
+        {
+            ReconcileVerdict::Effective(hit) => {
+                self.confirm_steering_message_with_boundary(ConfirmSteeringRequest {
+                    id: ctx.id,
+                    native_id: &ctx.runtime.native_session_id,
+                    turn_id: ctx.turn_id,
+                    message: ctx.message,
+                    acp_text: ctx.acp_text,
+                    inline_files: ctx.inline_files,
+                    dispatched_blocks: ctx.blocks,
+                    dispatched_at: ctx.dispatched_at,
+                    matched_step: Some(hit.step_index),
+                    mode: SteeringConfirmMode::Direct {
+                        require_active: false,
+                        confirm_by: "transcript_receipt",
+                    },
+                    injected_side_boundary: ctx.injected_side_boundary,
+                })
+                .await
+            }
+            ReconcileVerdict::Ineffective => {
+                let queue_snapshot = {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(c) = saved
+                        .conversations
+                        .get_mut(ctx.id)
+                        .filter(|c| c.can_accept_runtime_write())
+                    {
+                        let (before_ids, after_ids) =
+                            c.remote_queue.visible_ids_around(&ctx.message.id);
+                        let (expected_text, media_count) =
+                            input_receipt::extract_blocks_text_and_media(ctx.blocks);
+                        let record = PendingSteeringRecord {
+                            item_id,
+                            turn_id: ctx.turn_id.to_owned(),
+                            message_id: ctx.message.id.clone(),
+                            payload: ctx.message.payload.clone(),
+                            compact: ctx.message.compact,
+                            queued_created_at: ctx.message.created_at,
+                            dispatched_at_ms: ctx.dispatched_at,
+                            before_ids,
+                            after_ids,
+                            direct: ctx.message.direct,
+                            expected_text,
+                            media_count,
+                            injected_side_boundary: ctx.injected_side_boundary,
+                        };
+                        c.remote_queue.restore_returned_steering(
+                            &record,
+                            queue::ReturnedSteeringQueueMode::PausedAtOriginal {
+                                reason: PAUSED_UNEFFECTIVE_REASON.into(),
+                            },
+                        );
+                        for turn in &mut c.turns {
+                            if TurnRef::new(turn).side_boundary_steering_id()
+                                == Some(ctx.message.id.as_str())
+                            {
+                                TurnMut::new(turn).clear_side_boundary_steering_id();
+                            }
+                        }
+                        let snap = c.remote_queue.snapshot(ctx.id, &self.epoch);
+                        let _ = self.persist_locked(&mut saved, Some(ctx.id)).await;
+                        saved.publish_now();
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = queue_snapshot {
+                    self.publish(queue_changed_event(snap));
+                }
+                Err(error(409, PAUSED_UNEFFECTIVE_REASON))
+            }
+            ReconcileVerdict::Suspected => {
+                let mut err = ApiError::new(503, fallback_reason);
+                err.outcome_unknown = true;
+                let failure = anyhow::Error::from(err);
+                self.steering_delivery_failed(ctx.id, &ctx.message.id, &failure)
+                    .await;
+                Err(failure)
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// 阶段 0.6-2：收敛在早认窗口内尚未确认接单即返回终态的引导 RPC。
+    async fn settle_unaccepted_steering_reply(
+        self: &Arc<Self>,
+        ctx: &UnacceptedSteeringContext<'_>,
+        mut receipt: UnacceptedSteeringReceipt,
+        reply: anyhow::Result<Value>,
+    ) -> (anyhow::Result<Value>, anyhow::Result<Value>) {
+        match reply {
+            Ok(value) => {
+                let is_cancelled = value["stopReason"].as_str().is_some_and(|s| {
+                    matches!(s, "cancelled" | "canceled") || s.eq_ignore_ascii_case("cancelled")
+                });
+                if is_cancelled {
+                    let res = if let Some(matcher) = receipt.promotion_matcher.take() {
+                        self.handle_unaccepted_steering_interrupted_or_exited(
+                            ctx,
+                            receipt,
+                            matcher,
+                            "引导在停止前状态待核对，未自动重发".into(),
+                        )
+                        .await
+                    } else {
+                        Err(error(409, PAUSED_UNEFFECTIVE_REASON))
+                    };
+                    return (res, Ok(value));
+                }
+                let res = self
+                    .confirm_steering_message_with_boundary(ConfirmSteeringRequest {
+                        id: ctx.id,
+                        native_id: &ctx.runtime.native_session_id,
+                        turn_id: ctx.turn_id,
+                        message: ctx.message,
+                        acp_text: ctx.acp_text,
+                        inline_files: ctx.inline_files,
+                        dispatched_blocks: ctx.blocks,
+                        dispatched_at: ctx.dispatched_at,
+                        matched_step: None,
+                        mode: SteeringConfirmMode::PromptComplete {
+                            allow_pending_if_superseded: true,
+                        },
+                        injected_side_boundary: ctx.injected_side_boundary,
+                    })
+                    .await;
+                if let Err(failure) = &res {
+                    self.steering_delivery_failed(ctx.id, &ctx.message.id, failure)
+                        .await;
+                } else if res
+                    .as_ref()
+                    .is_ok_and(|body| body["pendingSteering"] == true)
+                    && let Some(matcher) = receipt.promotion_matcher.take()
+                {
+                    self.register_steering_promotion(RegisterPromotionRequest {
+                        thread_id: ctx.id,
+                        turn_id: ctx.turn_id,
+                        runtime: ctx.runtime,
+                        cursor: receipt.cursor,
+                        origin: receipt.origin,
+                        initial_skip: receipt.initial_skip,
+                        target: input_receipt::InputLookupTarget {
+                            item_id: ctx.item_id.to_owned(),
+                            matcher,
+                            dispatched_at: ctx.dispatched_at,
+                        },
+                    });
+                } else if let Some(matcher) = receipt.promotion_matcher.take() {
+                    self.spawn_backfill_input_step_index(
+                        ctx.id.to_owned(),
+                        ctx.runtime.native_session_id.clone(),
+                        receipt.source,
+                        input_receipt::InputLookupTarget {
+                            item_id: ctx.item_id.to_owned(),
+                            matcher,
+                            dispatched_at: ctx.dispatched_at,
+                        },
+                        receipt.origin,
+                    );
+                }
+                (res, Ok(value))
+            }
+            Err(failure) => {
+                let unknown = failure
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.outcome_unknown);
+                if unknown
+                    && !ctx.runtime.client.is_live()
+                    && let Some(matcher) = receipt.promotion_matcher.take()
+                {
+                    let res = self
+                        .handle_unaccepted_steering_interrupted_or_exited(
+                            ctx,
+                            receipt,
+                            matcher,
+                            failure.to_string(),
+                        )
+                        .await;
+                    (res, Ok(json!({})))
+                } else {
+                    self.steering_delivery_failed(ctx.id, &ctx.message.id, &failure)
+                        .await;
+                    (Err(failure), Ok(json!({})))
+                }
+            }
+        }
+    }
+
     pub(super) async fn deliver_steering(
         self: &Arc<Self>,
-        id: String,
-        runtime: Arc<ActiveRuntime>,
-        message: queue::QueuedMessage,
-        turn_id: String,
-        blocks: Vec<Value>,
-        acp_text: Option<String>,
-        inline_files: Vec<Value>,
-        receipt_prep: SteeringReceiptPrep,
-        mut superseded_rx: tokio::sync::watch::Receiver<u64>,
-        superseded_before: u64,
-        injected_side_boundary: bool,
+        req: DeliverSteeringRequest,
     ) -> anyhow::Result<Value> {
+        let DeliverSteeringRequest {
+            id,
+            runtime,
+            message,
+            turn_id,
+            blocks,
+            acp_text,
+            inline_files,
+            receipt_prep,
+            mut superseded_rx,
+            superseded_before,
+            injected_side_boundary,
+        } = req;
         let (sender, received) = oneshot::channel();
         let service = self.clone();
         let recovery_id = id.clone();
         let recovery_message = message.id.clone();
         // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
         // 独立任务持有原 RPC，调用方取消等待也不取消原请求或丢失结果；
-        // 优先凭转录落盘直认或前序 prompt 正常让位信号秒级确认，避免慢步骤阻塞 15s~10min。
-        // 此处到 spawn 之间不得加入 await；该写操作的通道也不能被后台命名的只读查询覆盖。
+        // 优先凭转录落盘直认或前序 prompt 正常让位信号秒级确认，阶段 0.6-1 取消 15s 上限并由后台持续确认至四种结局之一。
         crate::execution::transport("antigravity-acp-stdio", "steerQueued", true);
         let timing = crate::send_timing::current();
         tokio::spawn(crate::send_timing::optional_scope(timing, async move {
             let (written, write_observed) = oneshot::channel();
+            // 阶段 0.6-6（P9）：统一以交给 CLI 的时刻作为 sentAtMs 与原生查找起点，而非排队时刻。
             let dispatched_at = now_ms();
+            let blocks_for_record = blocks.clone();
             let prompt = runtime.client.session_prompt_observing_write(
                 &runtime.native_session_id,
                 blocks,
@@ -807,12 +2280,33 @@ impl Antigravity {
             );
             tokio::pin!(prompt);
             let SteeringReceiptPrep {
-                verify_proof,
-                promotion_cursor,
+                source,
+                mut cursor,
+                exact_expected,
                 promotion_matcher,
+                origin,
+                initial_skip,
+                claimed_steps,
             } = receipt_prep;
-            let mut promotion_cursor = promotion_cursor;
-            let mut promotion_matcher = Some(promotion_matcher);
+            let item_id = format!("{turn_id}-steer-{}", message.id);
+            let direct_target = exact_expected.and_then(|expected| {
+                // 首轮未建盘空游标不走早期直认，避免首轮尚未落盘时越序；仍交由 Superseded 后台晋升处理。
+                if cursor
+                    .as_ref()
+                    .is_some_and(input_receipt::Cursor::is_uninitialized_empty)
+                {
+                    return None;
+                }
+                Some(input_receipt::InputLookupTarget {
+                    item_id: item_id.clone(),
+                    matcher: input_receipt::InputMatcher::Exact(expected),
+                    dispatched_at,
+                })
+            });
+            let direct_source = source.clone();
+            let direct_cursor = cursor.clone();
+            let direct_claimed = claimed_steps.clone();
+            let direct_initial = initial_skip.clone();
             let early_ack = async {
                 if write_observed.await.is_err() {
                     crate::send_timing::checkpoint(
@@ -821,11 +2315,16 @@ impl Antigravity {
                     );
                     return EarlySteeringAck::None;
                 }
-                let verify_fut = input_receipt::verify_if_runtime_alive(
-                    verify_proof,
-                    None,
-                    dispatched_at,
-                    true,
+                let verify_fut = input_receipt::observe_input_if_runtime_alive(
+                    input_receipt::ObserveInputRequest {
+                        source: direct_source,
+                        cursor: direct_cursor,
+                        target: direct_target,
+                        claimed_steps: direct_claimed,
+                        origin,
+                        initial_skip: direct_initial,
+                        written: None,
+                    },
                     &service.runtimes,
                     &id,
                     &runtime,
@@ -846,8 +2345,8 @@ impl Antigravity {
                         biased;
                         matched = &mut verify_fut, if !verify_done => {
                             verify_done = true;
-                            if matched {
-                                return EarlySteeringAck::Transcript;
+                            if let Some(hit) = matched {
+                                return EarlySteeringAck::Transcript(hit);
                             }
                         }
                         superseded = &mut superseded_fut, if !superseded_done => {
@@ -863,26 +2362,34 @@ impl Antigravity {
             tokio::pin!(early_ack);
             let mut sender = Some(sender);
             let mut accepted = false;
+            let mut promotion_matcher = Some(promotion_matcher);
             let reply = match race_prompt_against_early_ack(&mut prompt, &mut early_ack).await {
                 SteeringSettleRace::PromptFinished(reply) => reply,
                 SteeringSettleRace::EarlyAck(ack) => {
+                    let make_confirm_req = |matched_step, mode| ConfirmSteeringRequest {
+                        id: &id,
+                        native_id: &runtime.native_session_id,
+                        turn_id: &turn_id,
+                        message: &message,
+                        acp_text: acp_text.as_deref(),
+                        inline_files: &inline_files,
+                        dispatched_blocks: &blocks_for_record,
+                        dispatched_at,
+                        matched_step,
+                        mode,
+                        injected_side_boundary,
+                    };
                     match ack {
-                        EarlySteeringAck::Transcript => {
+                        EarlySteeringAck::Transcript(hit) => {
                             accepted = true;
                             let result = service
-                                .confirm_steering_message_with_boundary(
-                                    &id,
-                                    &runtime.native_session_id,
-                                    &turn_id,
-                                    &message,
-                                    acp_text.as_deref(),
-                                    &inline_files,
+                                .confirm_steering_message_with_boundary(make_confirm_req(
+                                    Some(hit.step_index),
                                     SteeringConfirmMode::Direct {
                                         require_active: true,
                                         confirm_by: "transcript_receipt",
                                     },
-                                    injected_side_boundary,
-                                )
+                                ))
                                 .await;
                             if let Err(failure) = &result {
                                 service
@@ -894,30 +2401,27 @@ impl Antigravity {
                         EarlySteeringAck::Superseded => {
                             accepted = true;
                             let result = service
-                                .confirm_steering_message_with_boundary(
-                                    &id,
-                                    &runtime.native_session_id,
-                                    &turn_id,
-                                    &message,
-                                    acp_text.as_deref(),
-                                    &inline_files,
+                                .confirm_steering_message_with_boundary(make_confirm_req(
+                                    None,
                                     SteeringConfirmMode::PendingSuperseded,
-                                    injected_side_boundary,
-                                )
+                                ))
                                 .await;
                             match &result {
                                 Ok(_) => {
-                                    let item_id = format!("{turn_id}-steer-{}", message.id);
                                     if let Some(matcher) = promotion_matcher.take() {
                                         service.register_steering_promotion(
-                                            &id,
-                                            &turn_id,
-                                            &runtime,
-                                            promotion_cursor.take(),
-                                            input_receipt::PendingSteeringTarget {
-                                                item_id,
-                                                matcher,
-                                                dispatched_at,
+                                            RegisterPromotionRequest {
+                                                thread_id: &id,
+                                                turn_id: &turn_id,
+                                                runtime: &runtime,
+                                                cursor: cursor.take(),
+                                                origin,
+                                                initial_skip: initial_skip.clone(),
+                                                target: input_receipt::InputLookupTarget {
+                                                    item_id: item_id.clone(),
+                                                    matcher,
+                                                    dispatched_at,
+                                                },
                                             },
                                         );
                                     }
@@ -940,60 +2444,34 @@ impl Antigravity {
                 .err()
                 .is_some_and(super::acp::is_session_not_found);
             let finish = if !accepted {
-                let (result, finish) = match reply {
-                    Ok(value) => {
-                        let allow_pending_if_superseded = !value["stopReason"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
-                        let res = service
-                            .confirm_steering_message_with_boundary(
-                                &id,
-                                &runtime.native_session_id,
-                                &turn_id,
-                                &message,
-                                acp_text.as_deref(),
-                                &inline_files,
-                                SteeringConfirmMode::PromptComplete {
-                                    allow_pending_if_superseded,
-                                },
-                                injected_side_boundary,
-                            )
-                            .await;
-                        if res
-                            .as_ref()
-                            .is_ok_and(|body| body["pendingSteering"] == true)
-                            && let Some(matcher) = promotion_matcher.take()
-                        {
-                            let item_id = format!("{turn_id}-steer-{}", message.id);
-                            service.register_steering_promotion(
-                                &id,
-                                &turn_id,
-                                &runtime,
-                                promotion_cursor.take(),
-                                input_receipt::PendingSteeringTarget {
-                                    item_id,
-                                    matcher,
-                                    dispatched_at,
-                                },
-                            );
-                        }
-                        (res, Ok(value))
-                    }
-                    Err(failure) => (Err(failure), Ok(json!({}))),
+                let ctx = UnacceptedSteeringContext {
+                    id: &id,
+                    runtime: &runtime,
+                    turn_id: &turn_id,
+                    item_id: &item_id,
+                    message: &message,
+                    acp_text: acp_text.as_deref(),
+                    inline_files: &inline_files,
+                    blocks: &blocks_for_record,
+                    dispatched_at,
+                    injected_side_boundary,
                 };
-                if let Err(failure) = &result {
-                    service
-                        .steering_delivery_failed(&id, &message.id, failure)
-                        .await;
-                }
+                let receipt = UnacceptedSteeringReceipt {
+                    source,
+                    cursor: cursor.take(),
+                    promotion_matcher: promotion_matcher.take(),
+                    origin,
+                    initial_skip,
+                    claimed_steps,
+                };
+                let (result, finish) = service
+                    .settle_unaccepted_steering_reply(&ctx, receipt, reply)
+                    .await;
                 let _ = sender.take().unwrap().send(result);
                 finish
             } else {
                 reply
             };
-            // 已接收后的原生失败属于执行失败，保留已展示输入并交给原轮次汇总；
-            // 尚未接收就被拒绝时，只处理本条引导，不能把仍在执行的原任务标为失败。
-            // 若主 prompt 或本条引导任一命中 -32002 且本调用为最后一笔收尾，则在轮次空闲后摘除失效运行时。
             let should_evict = service
                 .finish_turn_checking_missing_session(
                     &id,
@@ -1026,45 +2504,171 @@ impl Antigravity {
         result
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) async fn confirm_steering_message(
+    async fn read_direct_steering_alignment(
         &self,
         id: &str,
         native_id: &str,
-        turn_id: &str,
-        message: &queue::QueuedMessage,
-        mode: SteeringConfirmMode,
+        effective_sent_at: u64,
+        matched_step: Option<u64>,
+        mode: &SteeringConfirmMode,
+    ) -> Option<Vec<input_receipt::NativeAlignmentRow>> {
+        if matched_step.is_none() || !matches!(mode, SteeringConfirmMode::Direct { .. }) {
+            return None;
+        }
+        let source = self
+            .runtimes
+            .lock()
+            .await
+            .get(id)
+            .filter(|rt| rt.native_session_id == native_id)
+            .and_then(|rt| rt.receipt_source.clone())?;
+        tokio::task::spawn_blocking(move || source.read_alignment_rows(effective_sent_at))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn resolve_steering_confirmation_mode(
+        mode: &SteeringConfirmMode,
+        turn: &Value,
+        turn_is_active: bool,
+        matched_step: Option<u64>,
+    ) -> (bool, &'static str) {
+        let has_earlier_pending = turn["items"]
+            .as_array()
+            .is_some_and(|items| projection::timeline_end(items) < items.len());
+        let pending_steering = match mode {
+            SteeringConfirmMode::Direct { .. } => {
+                // C3 + FIFO 不变量：无原生 step_index 且前序已有待生效引导时，不得倒插在更早的待生效引导之前，
+                // 也绝不能未经原生核对就把前序待生效引导强行转正；本条留在尾部待生效层等待统一原生核对。
+                matched_step.is_none() && has_earlier_pending
+            }
+            SteeringConfirmMode::PendingSuperseded | SteeringConfirmMode::PendingReconcileRetry => {
+                true
+            }
+            SteeringConfirmMode::PromptComplete {
+                allow_pending_if_superseded,
+            } => {
+                let tr = TurnRef::new(turn);
+                (matched_step.is_none() && has_earlier_pending)
+                    || (*allow_pending_if_superseded
+                        && turn_is_active
+                        && !tr.stop_requested()
+                        && !tr.prompt_error().is_some_and(Value::is_object)
+                        && tr.pending_prompts() > 1)
+            }
+        };
+        let confirm_by = match mode {
+            SteeringConfirmMode::Direct { confirm_by, .. } => confirm_by,
+            SteeringConfirmMode::PendingSuperseded => "prompt_superseded",
+            SteeringConfirmMode::PendingReconcileRetry => "pending_reconcile_retry",
+            SteeringConfirmMode::PromptComplete { .. } => {
+                if pending_steering {
+                    "prompt_superseded"
+                } else {
+                    "prompt_complete"
+                }
+            }
+        };
+        (pending_steering, confirm_by)
+    }
+
+    fn publish_confirmed_steering_events_and_receipt(
+        &self,
+        outcome: ConfirmedSteeringCommit<'_>,
+    ) -> Value {
+        let ConfirmedSteeringCommit {
+            id,
+            turn_id,
+            message,
+            item,
+            effective_sent_at,
+            inserted,
+            pending_steering,
+            confirm_by,
+            extra_emitted,
+            reordered_middle,
+            native_snapshot,
+            queue_snapshot,
+        } = outcome;
+        // 阶段 0.6-3：推送严格先于 HTTP 回执发出，且正文出现与排队行消失零 `.await` 同步连续推送。
+        for updated_item in extra_emitted {
+            let clean = decorate_emitted_item(id, &native_snapshot, updated_item);
+            self.publish(json!({
+                "method": "item/updated",
+                "params": { "threadId": id, "turnId": turn_id, "item": clean }
+            }));
+        }
+        if inserted {
+            let clean = super::turn_sync::sanitize_emitted_item(item);
+            self.publish(json!({
+                "method": "item/updated",
+                "params": { "threadId": id, "turnId": turn_id, "item": clean }
+            }));
+            if reordered_middle {
+                self.publish(json!({
+                    "method": "remote/resync",
+                    "params": { "threadId": id, "reason": "antigravity_steering_aligned" }
+                }));
+            }
+        }
+        self.publish(queue_changed_event(queue_snapshot));
+        if inserted && let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.engines.conversation_naming().accepted_existing(
+                id,
+                &message.payload,
+                &json!({
+                    "ok": true,
+                    "threadId": id,
+                    "clientUserMessageId": message.id,
+                    "confirmed": true,
+                    "deliveryState": "accepted"
+                }),
+            );
+        }
+        crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
+        let mut response = json!({
+            "ok": true,
+            "threadId": id,
+            "turnId": turn_id,
+            "steered": true,
+            "messageId": message.id,
+            "confirmed": true,
+            "deliveryState": "accepted",
+            "executionTransport": "antigravity-acp-stdio"
+        });
+        apply_steering_receipt_fields(
+            &mut response,
+            &message.id,
+            Some(turn_id),
+            effective_sent_at,
+            pending_steering,
+        );
+        response
+    }
+
+    pub(super) async fn confirm_steering_message_with_boundary(
+        &self,
+        req: ConfirmSteeringRequest<'_>,
     ) -> anyhow::Result<Value> {
-        let prompt = message.payload["prompt"].as_str();
-        self.confirm_steering_message_with_boundary(
+        let ConfirmSteeringRequest {
             id,
             native_id,
             turn_id,
             message,
-            prompt,
-            &[],
+            acp_text,
+            inline_files,
+            dispatched_blocks,
+            dispatched_at,
+            matched_step,
             mode,
-            false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn confirm_steering_message_with_boundary(
-        &self,
-        id: &str,
-        native_id: &str,
-        turn_id: &str,
-        message: &queue::QueuedMessage,
-        acp_text: Option<&str>,
-        inline_files: &[Value],
-        mode: SteeringConfirmMode,
-        injected_side_boundary: bool,
-    ) -> anyhow::Result<Value> {
+            injected_side_boundary,
+        } = req;
         let require_active = match mode {
             SteeringConfirmMode::Direct { require_active, .. } => require_active,
             SteeringConfirmMode::PendingSuperseded => true,
-            SteeringConfirmMode::PromptComplete { .. } => false,
+            SteeringConfirmMode::PromptComplete { .. }
+            | SteeringConfirmMode::PendingReconcileRetry => false,
         };
         let failure = |text: &str| {
             let mut error = ApiError::new(503, text);
@@ -1074,11 +2678,34 @@ impl Antigravity {
         let content =
             projection::build_user_message_content(acp_text, &message.payload, inline_files);
         let item_id = format!("{turn_id}-steer-{}", message.id);
-        let mut item = json!({"id":item_id,"clientId":message.id,"type":"userMessage",
-            "content":content,"sentAtMs":message.created_at,
+        // 阶段 0.6-6（P9）：sentAtMs 必须使用交给 CLI 的时刻 dispatched_at，而非排队时刻 message.created_at。
+        let effective_sent_at = if dispatched_at > 0 {
+            dispatched_at
+        } else {
+            now_ms()
+        };
+        let mut item = json!({
+            "id": item_id,
+            "type": "userMessage",
+            "content": content,
             // 引导消息不属于单条原始用户末轮，保持不可编辑（仅空闲末轮原始用户消息允许经 `/rewind` 编辑）。
-            "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":false}});
-        let (inserted, pending_steering, confirm_by, extra_emitted, promoted_ids, native_snapshot) = {
+            "messageMetadata": { "turnId": turn_id, "messageId": item_id, "editable": false }
+        });
+        {
+            let mut mutator = ItemMut::new(&mut item);
+            mutator.set_client_id(message.id.as_str());
+            mutator.set_turn_id(turn_id);
+            mutator.set_sent_at_ms(effective_sent_at);
+        }
+        let (expected_text, media_count) =
+            input_receipt::extract_blocks_text_and_media(dispatched_blocks);
+        // 阶段 0.6-1（C3）：Direct 原生直认且拿到 step_index 时，在进入写锁前读取原生对齐行，
+        // 避免新到达的模型思考/工具步骤已经追加在后方时把引导误推到最末尾造成错位。
+        let direct_alignment = self
+            .read_direct_steering_alignment(id, native_id, effective_sent_at, matched_step, &mode)
+            .await;
+
+        let commit = {
             let mut saved = {
                 let _stage = crate::send_timing::stage("agyConfirmationLockWaitMs");
                 self.saved.lock().await
@@ -1092,35 +2719,17 @@ impl Antigravity {
                 return Err(failure("引导所属轮次已变化，送达结果待核对"));
             }
             let turn_is_active = c.active_turn_id.as_deref() == Some(turn_id);
-            let turn = c
+            let turn_idx = c
                 .turns
-                .find_mut(|turn| turn["id"] == turn_id)
+                .iter()
+                .position(|turn| turn["id"] == turn_id)
                 .ok_or_else(|| failure("引导所属轮次已不存在，送达结果待核对"))?;
-            let pending_steering = match mode {
-                SteeringConfirmMode::Direct { .. } => false,
-                SteeringConfirmMode::PendingSuperseded => true,
-                SteeringConfirmMode::PromptComplete {
-                    allow_pending_if_superseded,
-                } => {
-                    let tr = TurnRef::new(turn);
-                    allow_pending_if_superseded
-                        && turn_is_active
-                        && !tr.stop_requested()
-                        && !tr.prompt_error().is_some_and(Value::is_object)
-                        && tr.pending_prompts() > 1
-                }
-            };
-            let confirm_by = match mode {
-                SteeringConfirmMode::Direct { confirm_by, .. } => confirm_by,
-                SteeringConfirmMode::PendingSuperseded => "prompt_superseded",
-                SteeringConfirmMode::PromptComplete { .. } => {
-                    if pending_steering {
-                        "prompt_superseded"
-                    } else {
-                        "prompt_complete"
-                    }
-                }
-            };
+            let (pending_steering, confirm_by) = Self::resolve_steering_confirmation_mode(
+                &mode,
+                &c.turns[turn_idx],
+                turn_is_active,
+                matched_step,
+            );
             crate::send_timing::set_confirm_by(confirm_by);
             crate::send_timing::checkpoint(
                 "agy_confirmation_evidence",
@@ -1128,58 +2737,103 @@ impl Antigravity {
             );
             if pending_steering {
                 // 用户要求（2026-12-07）：双层状态模型下，已由 agy 接单但当前慢步骤尚未结束的引导消息
-                // 以 pendingSteering: true 置于正文底部待生效层，不打断慢步骤，待原生转录落盘后原地晋升。
-                item["pendingSteering"] = json!(true);
+                // 以 pendingSteering: true 置于正文底部待生效层，不打断慢步骤，待原生转录落盘后按原生记录归位；
+                // 阶段 0.6-3 统一调用 apply_pending_steering_item_fields 写入 clientId / pendingSteering / turnId / sentAtMs。
+                apply_pending_steering_item_fields(
+                    &mut item,
+                    &message.id,
+                    turn_id,
+                    effective_sent_at,
+                );
             }
-            let items = turn["items"]
-                .as_array_mut()
-                .ok_or_else(|| failure("引导正文状态无效，送达结果待核对"))?;
-            let inserted = !items
-                .iter()
-                .any(|item| item["id"] == item_id && item["clientId"] == message.id);
+            // 移除队列前先记录该消息在可见队列中的前后锚点，供 0.6-2 退回原位使用。
+            let (before_ids, after_ids) = c.remote_queue.visible_ids_around(&message.id);
             let mut extra_emitted: Vec<Value> = Vec::new();
-            let mut promoted_ids: Vec<String> = Vec::new();
-            if inserted {
-                if pending_steering {
-                    items.push(item.clone());
-                } else {
-                    // 彻底废除派发时刻静态 `position` 下标：统一在确认时刻按实时时间线尾部落位。
-                    // 先收尾前序进行中正文/思考项，并按 FIFO 顺序将更早尚未晋升的 `pendingSteering` 条目一并转正，
-                    // 既保住 `pendingSteering` 仅存于尾部的双层时间线不变量，也杜绝后续引导倒序插在前序引导之前。
-                    let timeline_end = projection::timeline_end(items);
-                    extra_emitted.extend(projection::close_in_progress_text_items(
-                        &mut items[..timeline_end],
-                    ));
-                    for existing in &mut items[timeline_end..] {
-                        if existing["pendingSteering"] == true {
-                            if let Some(obj) = existing.as_object_mut() {
-                                obj.remove("pendingSteering");
-                            }
-                            if let Some(eid) = existing["id"].as_str() {
-                                promoted_ids.push(eid.to_owned());
-                            }
-                            extra_emitted.push(existing.clone());
-                        }
+            let mut reordered_middle = false;
+            if let Some(step) = matched_step.filter(|_| !pending_steering) {
+                c.confirmed_input_steps.insert(item_id.clone(), step);
+            }
+            let confirmed_steps_snapshot = c.confirmed_input_steps.clone();
+            let inserted = {
+                let turn = c
+                    .turns
+                    .get_mut(turn_idx)
+                    .ok_or_else(|| failure("引导所属轮次已不存在，送达结果待核对"))?;
+                let items = turn["items"]
+                    .as_array_mut()
+                    .ok_or_else(|| failure("引导正文状态无效，送达结果待核对"))?;
+                let inserted = !items
+                    .iter()
+                    .any(|it| it["id"] == item_id && it["clientId"] == message.id);
+                if inserted {
+                    if pending_steering {
+                        let timeline_end = projection::timeline_end(items);
+                        extra_emitted.extend(projection::close_in_progress_text_items(
+                            &mut items[..timeline_end],
+                        ));
+                        items.push(item.clone());
+                    } else {
+                        // 阶段 0.6-1（C3）：严禁不经原生核对就把其他前序待生效引导擅自转正；
+                        // 仅按原生对齐位置插入本条已确认引导（仍落在未确认待生效层之前），其余待生效项继续由后台 promoter/终态两遍核对负责。
+                        let timeline_end = projection::timeline_end(items);
+                        let insert_at = if let Some(step) = matched_step {
+                            find_aligned_insert_position(
+                                items,
+                                step,
+                                &confirmed_steps_snapshot,
+                                direct_alignment.as_deref(),
+                            )
+                        } else {
+                            timeline_end
+                        };
+                        reordered_middle = insert_at < timeline_end;
+                        extra_emitted.extend(projection::close_in_progress_text_items(
+                            &mut items[..insert_at],
+                        ));
+                        items.insert(insert_at, item.clone());
                     }
-                    items.push(item.clone());
                 }
-            }
-            // OPT-033：只有引导实际接收后，旧 prompt 的快照才不再覆盖整轮；等待逐调用转录合并。
-            if inserted
-                && TurnRef::new(turn)
-                    .acp_usage()
-                    .is_some_and(|u| u["source"] == "turn-usage")
-            {
-                TurnMut::new(turn).set_acp_usage(Value::Null);
-            }
-            if TurnRef::new(turn).side_boundary_steering_id() == Some(message.id.as_str()) {
-                TurnMut::new(turn).clear_side_boundary_steering_id();
+                if inserted
+                    && TurnRef::new(turn)
+                        .acp_usage()
+                        .is_some_and(|u| u["source"] == "turn-usage")
+                {
+                    TurnMut::new(turn).set_acp_usage(Value::Null);
+                }
+                if TurnRef::new(turn).side_boundary_steering_id() == Some(message.id.as_str()) {
+                    TurnMut::new(turn).clear_side_boundary_steering_id();
+                }
+                inserted
+            };
+            if pending_steering && inserted {
+                c.pending_steering_records.insert(
+                    item_id.clone(),
+                    PendingSteeringRecord {
+                        item_id: item_id.clone(),
+                        turn_id: turn_id.to_owned(),
+                        message_id: message.id.clone(),
+                        payload: message.payload.clone(),
+                        compact: message.compact,
+                        queued_created_at: message.created_at,
+                        dispatched_at_ms: effective_sent_at,
+                        before_ids,
+                        after_ids,
+                        direct: message.direct,
+                        expected_text,
+                        media_count,
+                        injected_side_boundary,
+                    },
+                );
+            } else {
+                c.pending_steering_records.remove(&item_id);
             }
             c.remote_queue.confirm_sent(&message.id);
             if injected_side_boundary && let Some(side) = c.side.as_mut() {
                 side.boundary_injected = true;
             }
             let native_snapshot = c.native_id.clone();
+            // 阶段 0.6-3（P12）：在释放锁前拍下最新队列快照，释放锁后零 `.await` 与正文 item/updated 同批连续推送。
+            let queue_snapshot = c.remote_queue.snapshot(id, &self.epoch);
             {
                 let _stage = crate::send_timing::stage("agyConfirmationPersistMs");
                 let persisted = self.persist_locked(&mut saved, Some(id)).await;
@@ -1190,47 +2844,22 @@ impl Antigravity {
                 persisted.map_err(|err| failure(&format!("引导已接收，但回执保存失败：{err}")))?;
             }
             saved.publish_now();
-            (
+            ConfirmedSteeringCommit {
+                id,
+                turn_id,
+                message,
+                item,
+                effective_sent_at,
                 inserted,
                 pending_steering,
                 confirm_by,
                 extra_emitted,
-                promoted_ids,
+                reordered_middle,
                 native_snapshot,
-            )
-        };
-        if !promoted_ids.is_empty() {
-            self.remove_promoted_targets_from_promoter(turn_id, &promoted_ids);
-        }
-        for updated_item in extra_emitted {
-            let clean = decorate_emitted_item(id, &native_snapshot, updated_item);
-            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
-        }
-        if inserted {
-            let clean = super::turn_sync::sanitize_emitted_item(item);
-            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
-            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                controller.engines.conversation_naming().accepted_existing(id, &message.payload,
-                    &json!({"ok":true,"threadId":id,"clientUserMessageId":message.id,"confirmed":true,"deliveryState":"accepted"}));
+                queue_snapshot,
             }
-        }
-        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
-        crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
-        let mut response = json!({
-            "ok": true,
-            "threadId": id,
-            "turnId": turn_id,
-            "steered": true,
-            "messageId": message.id,
-            "clientUserMessageId": message.id,
-            "confirmed": true,
-            "deliveryState": "accepted",
-            "executionTransport": "antigravity-acp-stdio"
-        });
-        if pending_steering {
-            response["pendingSteering"] = json!(true);
-        }
-        Ok(response)
+        };
+        Ok(self.publish_confirmed_steering_events_and_receipt(commit))
     }
 
     pub(super) async fn steering_delivery_failed(
@@ -1252,8 +2881,6 @@ impl Antigravity {
                 .delivery_failed(message_id, unknown, &failure.to_string());
             let mut released_boundary = false;
             if !unknown {
-                // 明确送达失败（原生未受理）：释放该引导持有的在途分界占位，允许重试或后续消息补发分界；
-                // outcome_unknown 时可能已被原生落盘，保留占位防止重发双分界。
                 for turn in &mut c.turns {
                     if TurnRef::new(turn).side_boundary_steering_id() == Some(message_id) {
                         TurnMut::new(turn).clear_side_boundary_steering_id();

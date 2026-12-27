@@ -982,15 +982,24 @@ impl Claude {
         let c = self.conversation(id).await?;
         // 本请求必生成 historyFingerprint（需读取 c.turns.last() 与 len()），
         // 提前在 c.view() 前解引用触发冷会话懒加载，零额外 I/O 且保证首次打开返回完整 lastTurnOutcome 与 active 状态。
-        let turns_len = c.turns.len();
-        let latest_projected = c.turns.last().map(|turn| {
-            let mut filtered = turn.clone();
+        let pending_turns = c.remote_queue.pending_steering_turns(c.turns.as_arcs());
+        let turns_len = c.turns.len() + pending_turns.len();
+        let latest_projected = if let Some(pending) = pending_turns.last() {
+            let mut filtered = pending.clone();
             if let Some(items) = filtered["items"].as_array_mut() {
                 items.retain(is_displayed_claude_item);
             }
-            super::append_unsettled_live_preview_items(&mut filtered, c.live_preview.as_ref());
-            filtered
-        });
+            Some(filtered)
+        } else {
+            c.turns.last().map(|turn| {
+                let mut filtered = turn.clone();
+                if let Some(items) = filtered["items"].as_array_mut() {
+                    items.retain(is_displayed_claude_item);
+                }
+                super::append_unsettled_live_preview_items(&mut filtered, c.live_preview.as_ref());
+                filtered
+            })
+        };
         let mut thread = c.view();
         for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
             if key != "ok" && key != "threadId" {
@@ -1237,6 +1246,20 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
+        // 阶段 0.6（0.6-3）：若请求单轮 items 恰好命中尚未落盘的待生效引导，直接按同一投影规范返回。
+        if let Some(turn_id) =
+            crate::session_store_bridge::parse_history_turn_items_request(payload, "Claude")?
+            && !c.turns.iter().any(|t| t["id"] == turn_id)
+            && let Some(ps) = c.remote_queue.pending_steering(turn_id)
+        {
+            let mut turn = ps.to_turn();
+            super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
+            return Ok(
+                crate::session_store_bridge::build_history_turn_items_response(
+                    id, turn_id, turn, "claude",
+                ),
+            );
+        }
         // ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
         // 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
         // `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
@@ -1252,6 +1275,15 @@ impl Claude {
         .await?
         {
             crate::session_store_bridge::HistoryStoreReadResult::Memory(mem) => {
+                if c.remote_queue.has_pending_steerings() {
+                    let pending = c.remote_queue.pending_steering_turns(&mem.turns);
+                    if !pending.is_empty() {
+                        let mut combined: Vec<Value> =
+                            mem.turns.iter().map(|t| (**t).clone()).collect();
+                        combined.extend(pending);
+                        return self.history_from_turns_slice(&c, id, &combined, payload, true);
+                    }
+                }
                 self.history_from_turns_slice(&c, id, &mem.turns, payload, true)
             }
             crate::session_store_bridge::HistoryStoreReadResult::TurnItem {
@@ -1268,7 +1300,7 @@ impl Claude {
                 )
             }
             crate::session_store_bridge::HistoryStoreReadResult::Page(page) => {
-                let turns: Vec<Value> = page
+                let mut turns: Vec<Value> = page
                     .turns_desc
                     .into_iter()
                     .map(|stored| {
@@ -1281,12 +1313,41 @@ impl Claude {
                         turn
                     })
                     .collect();
+                let mut turn_ids = page.turn_ids;
+                // 阶段 0.6（0.6-3）：读历史接口同样作为末尾轮次带出尚未在原生记录生效的引导，
+                // 刷新页面或另一台设备查看时立即可见；原生记录落盘后自动由原生轮次接替。
+                let pending_projected: Vec<Value> = c
+                    .remote_queue
+                    .pending_steerings
+                    .iter()
+                    .filter(|ps| !turn_ids.iter().any(|tid| tid == &ps.id))
+                    .map(|ps| {
+                        let mut turn = ps.to_turn();
+                        super::project_claude_displayed_turn(
+                            &mut turn,
+                            c.shared,
+                            c.live_preview.as_ref(),
+                        );
+                        turn
+                    })
+                    .collect();
+                for pt in &pending_projected {
+                    if let Some(tid) = pt["id"].as_str() {
+                        turn_ids.push(tid.to_owned());
+                    }
+                }
+                if payload["cursor"].is_null() && !pending_projected.is_empty() {
+                    let mut latest_first: Vec<Value> =
+                        pending_projected.into_iter().rev().collect();
+                    latest_first.extend(turns);
+                    turns = latest_first;
+                }
                 Ok(json!({
                     "ok": true,
                     "threadId": id,
                     "data": turns,
                     // 用户要求修复中断假消息；HTTP 分页也提供完整有效 ID，旧缓存无需等待事件流才能退役错误轮次。
-                    "turnIds": page.turn_ids,
+                    "turnIds": turn_ids,
                     "nextCursor": if page.start_index == 0 { Value::Null } else { json!(page.start_index.to_string()) },
                     "transcriptEvents": [],
                     "backend": "claude",

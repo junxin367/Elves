@@ -185,6 +185,7 @@ function createInitialState() {
     },
     threads: buildThreadsFixture(),
     historyByThread: buildHistoryFixture(),
+    queuesByThread: {},
     workspaceFiles: buildWorkspaceFilesFixture(),
     sharedSettings: buildSharedSettingsFixture(),
     apiLog: [],
@@ -206,6 +207,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
   const wsClients = new Set();
   const sseClients = new Set();
   const heldResponses = new Set();
+  let actionHandler = null;
   let state = createInitialState();
   let port = 0;
 
@@ -251,6 +253,28 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     if (state.approvalMode === "command") return [PARITY_COMMAND_APPROVAL_REQUEST];
     if (state.approvalMode === "multi") return [PARITY_QUESTION_REQUEST, PARITY_COMMAND_APPROVAL_REQUEST];
     return [PARITY_QUESTION_REQUEST];
+  };
+
+  const resolveQueueForThread = tid => {
+    const custom = state.queuesByThread?.[tid];
+    if (custom && typeof custom === "object") {
+      const queuedMessages = Array.isArray(custom.queuedMessages) ? custom.queuedMessages : [];
+      const queuedEdits = Array.isArray(custom.queuedEdits) ? custom.queuedEdits : [];
+      return {
+        queuedMessages,
+        queuedEdits,
+        queueEpoch: typeof custom.queueEpoch === "string" && custom.queueEpoch ? custom.queueEpoch : "parity-q-1",
+        queueRevision: Number.isFinite(Number(custom.queueRevision)) ? Number(custom.queueRevision) : queuedMessages.length,
+        ...(custom.queuePaused === true ? { queuePaused: true } : {}),
+      };
+    }
+    const queuedMessages = tid === "th-queued" ? PARITY_QUEUED_MESSAGES : [];
+    return {
+      queuedMessages,
+      queuedEdits: [],
+      queueEpoch: "parity-q-1",
+      queueRevision: queuedMessages.length,
+    };
   };
 
   const resolveHistoryForThread = tid => {
@@ -353,7 +377,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       }
       const threadStatus = tid === "th-stream-code" ? (state.streamPhase === "end" ? { type: "idle" } : { type: "active", activeFlags: [] }) : raw.status;
       const requests = resolveRequestsForThread(tid);
-      const queuedMessages = tid === "th-queued" ? PARITY_QUEUED_MESSAGES : [];
+      const queue = resolveQueueForThread(tid);
       return {
         status: 200,
         data: {
@@ -364,10 +388,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
             requests,
             requestsEpoch: "parity-req-1",
             requestsRevision: requests.length,
-            queuedMessages,
-            queuedEdits: [],
-            queueEpoch: "parity-q-1",
-            queueRevision: queuedMessages.length,
+            ...queue,
           },
         },
       };
@@ -377,10 +398,9 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     }
     if (pathname === "/api/read/queue") {
       const tid = String(body.threadId || "");
-      const queuedMessages = tid === "th-queued" ? PARITY_QUEUED_MESSAGES : [];
       return {
         status: 200,
-        data: { queuedMessages, queuedEdits: [], queueEpoch: "parity-q-1", queueRevision: queuedMessages.length },
+        data: resolveQueueForThread(tid),
       };
     }
     if (pathname === "/api/read/relatedThreads") {
@@ -850,6 +870,13 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
 
       if (pathname.startsWith("/api/action/")) {
         const receiptId = String(req.headers["idempotency-key"] || "parity-act-1");
+        if (typeof actionHandler === "function") {
+          const custom = await actionHandler(pathname, body, { req, receiptId });
+          if (custom) {
+            sendJson(custom.status ?? 200, custom.data ?? { ok: true });
+            return;
+          }
+        }
         if (pathname === "/api/action/deleteThread") {
           const tid = String(body.threadId || "").trim();
           if (tid) {
@@ -1004,6 +1031,9 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     getState: () => state,
     setState,
     resetState,
+    setActionHandler(fn) {
+      actionHandler = typeof fn === "function" ? fn : null;
+    },
     releasePendingLoading,
     pushEvent,
     async close() {

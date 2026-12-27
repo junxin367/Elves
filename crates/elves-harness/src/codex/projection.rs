@@ -92,6 +92,17 @@ pub(super) struct Projection {
     active_turn_permission_modes: HashMap<String, String>,
     /// AC-R2-08：记录各 Codex 会话当前已保存的目标权限模式（下轮生效），与 `SessionPermissions` 同步。
     target_permission_modes: HashMap<String, String>,
+    /// 阶段 0.6：已由 CLI 接收、尚未在原生记录中确认生效的引导条目（主会话与侧边会话统一投影真源）。
+    pub pending_steerings: HashMap<String, Vec<super::steering::PendingSteering>>,
+    /// 实时原生事件刚确认归位的 `(thread_id, client_id)`，供事件循环同步清理主会话持久化表。
+    settled_pending_steerings: Vec<(String, String)>,
+    /// 阶段 0.6-6：记录各会话消息交给 CLI 的时刻 `(thread_id, client_id) -> sent_at_ms`，供原生事件与历史对齐时间。
+    client_sent_at_ms: HashMap<(String, String), u64>,
+    /// 记录用户主动请求停止的 `(thread_id, turn_id)`，确保终态核对严格按停止退回原位标“已暂停”。
+    pub stop_requested_turns: HashSet<(String, String)>,
+    /// 阶段 0.6（真机实测）：缓存 Codex 活跃/中断轮次中已真实推过但 `app-server` 被强杀未落盘的过程项，
+    /// 正常 `completed` 轮次结束即释放；仅对 `interrupted`/`failed` 轮次在 `history()` 补齐缺失项，防止过程凭空消失。
+    interrupted_turn_items: HashMap<(String, String), Vec<Value>>,
 }
 
 impl Default for Projection {
@@ -136,6 +147,11 @@ impl Default for Projection {
             pending_file_changes: HashMap::new(),
             active_turn_permission_modes: HashMap::new(),
             target_permission_modes: HashMap::new(),
+            pending_steerings: HashMap::new(),
+            settled_pending_steerings: Vec::new(),
+            client_sent_at_ms: HashMap::new(),
+            stop_requested_turns: HashSet::new(),
+            interrupted_turn_items: HashMap::new(),
         }
     }
 }
@@ -329,6 +345,9 @@ impl Projection {
         self.active.remove(id);
         self.active_turn_permission_modes.remove(id);
         self.threads.remove(id);
+        self.pending_steerings.remove(id);
+        self.stop_requested_turns.retain(|(tid, _)| tid != id);
+        self.interrupted_turn_items.retain(|(tid, _), _| tid != id);
         self.forget_compactions(id);
         let requests: Vec<_> = self
             .requests
@@ -1055,24 +1074,432 @@ impl Projection {
     /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录（严格对齐 `history()` 补轮条件）：
     /// - 历史更早轮次的已完成压缩（`position_at_ms < latest_started_ms`）不视为未落盘，避免曾压缩会话指纹永久为 null；
     /// - 同轮压缩若原生 `latest_turn["items"]` 尚未包含该条目或尚未落盘终态，则返回 true 触发安全静默校准。
+    pub(super) fn has_pending_steerings(&self, thread_id: &str) -> bool {
+        self.pending_steerings
+            .get(thread_id)
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    pub(super) fn record_client_sent_at_ms(
+        &mut self,
+        thread_id: &str,
+        client_id: &str,
+        sent_at_ms: u64,
+    ) {
+        if thread_id.is_empty() || client_id.is_empty() || sent_at_ms == 0 {
+            return;
+        }
+        if self.client_sent_at_ms.len() >= 4096 {
+            self.client_sent_at_ms.clear();
+        }
+        self.client_sent_at_ms
+            .insert((thread_id.to_owned(), client_id.to_owned()), sent_at_ms);
+    }
+
+    pub(super) fn record_pending_steering(
+        &mut self,
+        thread_id: &str,
+        pending: super::steering::PendingSteering,
+    ) {
+        self.record_client_sent_at_ms(thread_id, &pending.client_id, pending.sent_at_ms);
+        let list = self
+            .pending_steerings
+            .entry(thread_id.to_owned())
+            .or_default();
+        if let Some(existing) = list.iter_mut().find(|p| p.client_id == pending.client_id) {
+            *existing = pending;
+        } else {
+            list.push(pending);
+        }
+    }
+
+    pub(super) fn remove_pending_steerings(&mut self, thread_id: &str, client_ids: &HashSet<&str>) {
+        if let Some(list) = self.pending_steerings.get_mut(thread_id) {
+            list.retain(|p| !client_ids.contains(p.client_id.as_str()));
+            if list.is_empty() {
+                self.pending_steerings.remove(thread_id);
+            }
+        }
+    }
+
+    pub(super) fn take_settled_pending_steerings(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.settled_pending_steerings)
+    }
+
+    pub(super) fn publish_pending_steering(
+        &mut self,
+        thread_id: &str,
+        pending: super::steering::PendingSteering,
+    ) {
+        let turn_id = pending.turn_id.clone();
+        let item = pending.item.clone();
+        self.record_pending_steering(thread_id, pending);
+        self.push(json!({
+            "method": "item/updated",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": item
+            }
+        }));
+    }
+
+    pub(super) fn mark_stop_requested(&mut self, thread_id: &str, turn_id: &str) {
+        if !thread_id.is_empty() && !turn_id.is_empty() {
+            self.stop_requested_turns
+                .insert((thread_id.to_owned(), turn_id.to_owned()));
+        }
+    }
+
+    pub(super) fn mark_stop_requested_for_thread(
+        &mut self,
+        thread_id: &str,
+    ) -> (Option<String>, bool) {
+        let active = self.active.get(thread_id).cloned();
+        if let Some(ref tid) = active {
+            self.mark_stop_requested(thread_id, tid);
+        }
+        if let Some(pending) = self.pending_steerings.get(thread_id).cloned() {
+            for entry in pending {
+                self.mark_stop_requested(thread_id, &entry.turn_id);
+            }
+        }
+        (active, self.has_pending_steerings(thread_id))
+    }
+
+    pub(super) fn is_stop_requested(&self, thread_id: &str, turn_id: &str) -> bool {
+        self.stop_requested_turns
+            .contains(&(thread_id.to_owned(), turn_id.to_owned()))
+    }
+
+    pub(super) fn is_turn_completed(&self, thread_id: &str, turn_id: &str) -> bool {
+        self.completed.contains(&format!("{thread_id}:{turn_id}"))
+    }
+
+    fn observe_live_turn_item(&mut self, method: &str, thread_id: &str, frame: &mut Value) {
+        if thread_id.is_empty() || self.sides.threads.contains_key(thread_id) {
+            return;
+        }
+        if matches!(method, "item/started" | "item/completed") {
+            let item = &frame["params"]["item"];
+            let Some(item_type) = item["type"].as_str() else {
+                return;
+            };
+            if !is_observed_live_item_type(item_type) {
+                return;
+            }
+            let Some(turn_id) = frame["params"]["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.active.get(thread_id).map(String::as_str))
+            else {
+                return;
+            };
+            let mut next_item = item.clone();
+            if next_item["status"].is_null() {
+                next_item["status"] = json!(if method == "item/started" {
+                    "inProgress"
+                } else {
+                    "completed"
+                });
+            }
+            let list = self
+                .interrupted_turn_items
+                .entry((thread_id.to_owned(), turn_id.to_owned()))
+                .or_default();
+            if let Some(item_id) = next_item["id"].as_str().filter(|s| !s.is_empty())
+                && let Some(existing) = list.iter_mut().find(|it| it["id"] == item_id)
+            {
+                preserve_live_item_fields(existing, &mut next_item);
+                *existing = next_item;
+            } else {
+                // 阶段 0.6 返工 T5：满 64 条后淘汰最早观测到的条目，确保最新未落盘条目总在缓存尾部。
+                if list.len() >= 64 {
+                    list.remove(0);
+                }
+                list.push(next_item);
+            }
+            return;
+        }
+        let Some(inferred_type) = delta_method_item_type(method) else {
+            return;
+        };
+        let Some(item_id) = frame["params"]["itemId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(turn_id) = frame["params"]["turnId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.active.get(thread_id).map(String::as_str))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let list = self
+            .interrupted_turn_items
+            .entry((thread_id.to_owned(), turn_id))
+            .or_default();
+        let idx = if let Some(pos) = list.iter().position(|it| it["id"] == item_id) {
+            pos
+        } else {
+            if list.len() >= 64 {
+                list.remove(0);
+            }
+            list.push(json!({
+                "id": item_id,
+                "type": inferred_type,
+                "status": "inProgress"
+            }));
+            list.len() - 1
+        };
+        // 阶段 0.6 返工 T16：主会话与侧边会话共用 apply_item_delta，并对正文增量写入 UTF-16 码元偏移 textOffset。
+        if let Some(text_offset) = apply_item_delta(&mut list[idx], method, &frame["params"]) {
+            frame["params"]["textOffset"] = json!(text_offset);
+        }
+    }
+
+    fn settle_interrupted_turn_items(&mut self, thread_id: &str, turn_id: &str, status: &str) {
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        if matches!(status, "interrupted" | "failed" | "cancelled" | "canceled") {
+            if let Some(list) = self.interrupted_turn_items.get_mut(&key) {
+                for item in list.iter_mut() {
+                    if item["status"] == "inProgress" || item["status"].is_null() {
+                        item["status"] = json!("interrupted");
+                    }
+                }
+            }
+            // 每会话最多保留 8 个中断轮次，控制内存上限。
+            let thread_keys: Vec<(String, String)> = self
+                .interrupted_turn_items
+                .keys()
+                .filter(|(tid, _)| tid == thread_id)
+                .cloned()
+                .collect();
+            if thread_keys.len() > 8 {
+                for old in thread_keys.into_iter().take(1) {
+                    if old != key {
+                        self.interrupted_turn_items.remove(&old);
+                    }
+                }
+            }
+        } else {
+            self.interrupted_turn_items.remove(&key);
+        }
+    }
+
+    fn overlay_live_or_interrupted_turn_items(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        turn_status: &str,
+        items: &mut Vec<Value>,
+    ) {
+        let in_progress = super::reads::executing_history_turn(&json!(turn_status));
+        let interrupted_like = matches!(
+            turn_status,
+            "interrupted" | "failed" | "cancelled" | "canceled"
+        );
+        if turn_id.is_empty() || (!in_progress && !interrupted_like) {
+            return;
+        }
+        let Some(cached) = self
+            .interrupted_turn_items
+            .get(&(thread_id.to_owned(), turn_id.to_owned()))
+        else {
+            return;
+        };
+        // 阶段 0.6 返工 T16：原生已有同 id 但正文/输出更短时，原地用实时缓存中更长的内容补齐。
+        for item in items.iter_mut() {
+            let Some(item_id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(live) = cached.iter().find(|entry| entry["id"] == item_id) {
+                merge_longer_live_item_content(item, live, in_progress);
+            }
+        }
+        // 阶段 0.6 返工 T5 & T16：仅补“原生最新页最后一条之后才观测到的”条目，避免将更早一页的命令错插到末尾；
+        // 若原生最新页中一条已观测类型的条目都没有，才全部补上；执行中若重连后原生已有早先条目，仅补进行中的活跃项。
+        let to_append: Vec<&Value> = if let Some(last_idx) = cached.iter().rposition(|entry| {
+            let entry_id = entry["id"].as_str().unwrap_or("");
+            !entry_id.is_empty() && items.iter().any(|it| it["id"] == entry_id)
+        }) {
+            cached[last_idx + 1..].iter().collect()
+        } else if items
+            .iter()
+            .any(|it| it["type"].as_str().is_some_and(is_observed_live_item_type))
+        {
+            if in_progress {
+                cached
+                    .iter()
+                    .filter(|entry| entry["status"] == "inProgress" || entry["status"].is_null())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            cached.iter().collect()
+        };
+        if to_append.is_empty() {
+            return;
+        }
+        let insert_pos = items
+            .iter()
+            .position(|it| elves_protocol_types::ItemRef::new(it).pending_steering())
+            .unwrap_or(items.len());
+        let mut offset = 0usize;
+        for entry in to_append {
+            let entry_id = entry["id"].as_str().unwrap_or("");
+            if !entry_id.is_empty() && items.iter().any(|it| it["id"] == entry_id) {
+                continue;
+            }
+            let mut cloned = entry.clone();
+            if in_progress && cloned["status"].is_null() {
+                cloned["status"] = json!("inProgress");
+            }
+            items.insert(insert_pos + offset, cloned);
+            offset += 1;
+        }
+    }
+
+    fn apply_sent_at_ms_to_items(&self, thread_id: &str, items: &mut [Value]) {
+        for item in items {
+            if item["type"] != "userMessage" {
+                continue;
+            }
+            let Some(cid) = super::steering::item_client_id(item) else {
+                continue;
+            };
+            if let Some(&sent_at_ms) = self
+                .client_sent_at_ms
+                .get(&(thread_id.to_owned(), cid.to_owned()))
+            {
+                crate::item_ref::ItemMut::new(item).set_sent_at_ms(sent_at_ms);
+            }
+        }
+    }
+
+    fn reconcile_incoming_native_user_item(
+        &mut self,
+        thread_id: &str,
+        turn_id_hint: &str,
+        item: &mut Value,
+    ) {
+        let Some(cid) = super::steering::item_client_id(item).map(str::to_owned) else {
+            return;
+        };
+        if super::steering::classify_exact_native_item(item, &cid) != Some(true) {
+            return;
+        }
+        let matched = self.pending_steerings.get_mut(thread_id).and_then(|list| {
+            let idx = list.iter().position(|p| p.client_id == cid)?;
+            Some(list.remove(idx))
+        });
+        if self
+            .pending_steerings
+            .get(thread_id)
+            .is_some_and(Vec::is_empty)
+        {
+            self.pending_steerings.remove(thread_id);
+        }
+        if let Some(pending) = matched {
+            let effective_turn = if turn_id_hint.is_empty() {
+                pending.turn_id.as_str()
+            } else {
+                turn_id_hint
+            };
+            super::steering::enrich_native_user_item(
+                item,
+                &pending.client_id,
+                effective_turn,
+                pending.sent_at_ms,
+            );
+            self.record_client_sent_at_ms(thread_id, &pending.client_id, pending.sent_at_ms);
+            self.settled_pending_steerings
+                .push((thread_id.to_owned(), pending.client_id));
+            return;
+        }
+        if let Some(&sent_at_ms) = self
+            .client_sent_at_ms
+            .get(&(thread_id.to_owned(), cid.clone()))
+        {
+            super::steering::enrich_native_user_item(item, &cid, turn_id_hint, sent_at_ms);
+        }
+    }
+
+    fn reconcile_incoming_native_user_items(&mut self, thread_id: &str, frame: &mut Value) {
+        if thread_id.is_empty() {
+            return;
+        }
+        let method = frame["method"].as_str().unwrap_or("");
+        match method {
+            "item/started" | "item/completed" => {
+                let turn_id = frame["params"]["turnId"].as_str().unwrap_or("").to_owned();
+                if let Some(item) = frame["params"].get_mut("item") {
+                    self.reconcile_incoming_native_user_item(thread_id, &turn_id, item);
+                }
+            }
+            "turn/started" | "turn/completed" => {
+                let turn_id = frame["params"]["turn"]["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(items) = frame["params"]["turn"]["items"].as_array_mut() {
+                    for item in items {
+                        self.reconcile_incoming_native_user_item(thread_id, &turn_id, item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn has_unpersisted_latest_turn(
         &self,
         id: &str,
         latest_turn: Option<&Value>,
     ) -> bool {
+        if self.has_pending_steerings(id) {
+            return true;
+        }
         let latest_turn_id = latest_turn
             .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
             .and_then(Value::as_str);
         if let Some(active_turn_id) = self.active.get(id)
-            && self
+            && (self
                 .plans
                 .contains_key(&(id.to_owned(), active_turn_id.clone()))
+                || self
+                    .interrupted_turn_items
+                    .contains_key(&(id.to_owned(), active_turn_id.clone())))
             && latest_turn_id != Some(active_turn_id.as_str())
         {
             return true;
         }
         let latest_started_ms = latest_turn.and_then(turn_started_ms);
         let latest_items = latest_turn.and_then(|turn| turn["items"].as_array());
+        if let Some(turn_id) = latest_turn_id
+            && let Some(cached) = self
+                .interrupted_turn_items
+                .get(&(id.to_owned(), turn_id.to_owned()))
+            && cached.iter().any(|live| {
+                let Some(live_id) = live["id"].as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                match latest_items.and_then(|items| items.iter().find(|it| it["id"] == live_id)) {
+                    None => true,
+                    Some(native) => {
+                        live["text"].as_str().unwrap_or("").len()
+                            > native["text"].as_str().unwrap_or("").len()
+                    }
+                }
+            })
+        {
+            return true;
+        }
         self.compaction_records
             .iter()
             .filter(|record| record.thread_id == id)
@@ -1122,12 +1549,15 @@ impl Projection {
             .unwrap_or_default();
         let item_turn = history["turnId"].as_str().map(str::to_owned);
         let mut turns = history["data"].as_array().cloned().unwrap_or_default();
-        // 原生轮次尚未进入历史页时，已收到的真实计划仍可展示；仅补当前执行轮次，
+        // 原生轮次尚未进入历史页时，已收到的真实计划或实时正文仍可展示；仅补当前执行轮次，
         // 不根据旧清单制造已完成轮次，也不改变原生分页游标。
         if latest
             && item_turn.is_none()
             && let Some(turn_id) = self.active.get(id)
-            && self.plans.contains_key(&(id.to_owned(), turn_id.clone()))
+            && (self.plans.contains_key(&(id.to_owned(), turn_id.clone()))
+                || self
+                    .interrupted_turn_items
+                    .contains_key(&(id.to_owned(), turn_id.clone())))
             && !turns.iter().any(|turn| turn["id"] == turn_id.as_str())
         {
             turns.insert(
@@ -1184,10 +1614,60 @@ impl Projection {
         }
         if item_turn.is_none() {
             for turn in &mut turns {
+                let turn_id_str = turn["id"].as_str().unwrap_or("").to_owned();
+                let turn_status_str = turn["status"].as_str().unwrap_or("").to_owned();
+                let items_complete = turn["itemsComplete"].as_bool().unwrap_or(true);
+                if let Some(items) = turn["items"].as_array_mut() {
+                    self.apply_sent_at_ms_to_items(id, items);
+                    self.overlay_live_or_interrupted_turn_items(
+                        id,
+                        &turn_id_str,
+                        &turn_status_str,
+                        items,
+                    );
+                    let has_turn_start = items_complete || has_history_context_user(items);
+                    reorder_process_items_before_later_steers(items, has_turn_start);
+                }
                 self.decorate_turn_plan(id, turn);
+            }
+            // 阶段 0.6-3：生效前读历史自动带上待生效引导条目；原生带同一 clientId 到达后即去重不再附加。
+            if let Some(pending_list) = self.pending_steerings.get(id) {
+                super::steering::overlay_pending_steerings_on_turns(
+                    &mut turns,
+                    pending_list,
+                    latest,
+                );
             }
             history["data"] = json!(turns);
         } else if let Some(turn_id) = item_turn {
+            let items_complete = history["itemsComplete"].as_bool().unwrap_or(false);
+            if let Some(items) = history["data"].as_array_mut() {
+                self.apply_sent_at_ms_to_items(id, items);
+                // 阶段 0.6 返工 T5 & T16：按条目往前翻页时只在 item_cursor 为空（最新一页，latest == true）才补齐实时/中断项。
+                if latest {
+                    let inferred_status =
+                        if self.active.get(id).map(String::as_str) == Some(turn_id.as_str()) {
+                            "inProgress"
+                        } else {
+                            "interrupted"
+                        };
+                    self.overlay_live_or_interrupted_turn_items(
+                        id,
+                        &turn_id,
+                        inferred_status,
+                        items,
+                    );
+                }
+                let has_turn_start = items_complete || has_history_context_user(items);
+                reorder_process_items_before_later_steers(items, has_turn_start);
+                if latest && let Some(pending_list) = self.pending_steerings.get(id) {
+                    super::steering::overlay_pending_steerings_on_items(
+                        &turn_id,
+                        items,
+                        pending_list,
+                    );
+                }
+            }
             let mut turn = json!({"id":turn_id});
             self.decorate_turn_plan(id, &mut turn);
             for field in ["plan", "remotePlanEpoch", "remotePlanRevision"] {
@@ -1250,6 +1730,8 @@ impl Projection {
             return;
         }
         Self::stamp_item_hover_times(&method, &mut frame);
+        self.reconcile_incoming_native_user_items(&id, &mut frame);
+        self.observe_live_turn_item(&method, &id, &mut frame);
         if method == "turn/plan/updated"
             && self.ingest_plan_update(&id, &mut frame) == IngestFlow::Stop
         {
@@ -1613,7 +2095,11 @@ impl Projection {
                 json!({"method":"remote/relatedThreadsChanged","params":{"threadId":parent}}),
             );
         }
-        if let Some((_, closed)) = self.sides.observe(frame) {
+        let (side_changed, side_text_offset) = self.sides.observe_frame(frame);
+        if let Some(text_offset) = side_text_offset {
+            frame["params"]["textOffset"] = json!(text_offset);
+        }
+        if let Some((_, closed)) = side_changed {
             if closed {
                 self.close_side(id);
             } else if self.sides.threads[id].expired {
@@ -1803,7 +2289,10 @@ impl Projection {
                 .is_some_and(|active| turn_id.is_empty() || active == turn_id);
             if matches_active {
                 // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
-                self.active.remove(id);
+                let settled_turn_id = self.active.remove(id);
+                if let Some(ref tid) = settled_turn_id {
+                    self.settle_interrupted_turn_items(id, tid, "failed");
+                }
                 self.active_turn_permission_modes.remove(id);
                 self.threads
                     .entry(id.to_owned())
@@ -1945,6 +2434,9 @@ impl Projection {
         } else {
             turn["status"].as_str().unwrap_or("completed")
         };
+        if let Some(turn_id) = turn["id"].as_str().filter(|s| !s.is_empty()) {
+            self.settle_interrupted_turn_items(id, turn_id, turn_status);
+        }
         let mut turn_for_kind = turn.clone();
         if !effective_error.is_null() {
             turn_for_kind["error"] = effective_error.clone();
@@ -2494,6 +2986,245 @@ pub(super) fn is_retryable_turn_error(error: &Value) -> bool {
     .iter()
     .any(|needle| combined.contains(needle))
 }
+
+fn is_observed_live_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "commandExecution"
+            | "mcpToolCall"
+            | "reasoning"
+            | "webSearch"
+            | "fileChange"
+            | "agentMessage"
+            | "plan"
+    )
+}
+
+fn delta_method_item_type(method: &str) -> Option<&'static str> {
+    match method {
+        "item/agentMessage/delta" => Some("agentMessage"),
+        "item/plan/delta" => Some("plan"),
+        "item/commandExecution/outputDelta" => Some("commandExecution"),
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => Some("reasoning"),
+        _ => None,
+    }
+}
+
+/// 阶段 0.6 返工 T16：主会话与侧边会话共用的流式条目增量累加函数。
+/// 覆盖 `item/agentMessage/delta`、`item/plan/delta`、`item/commandExecution/outputDelta`、
+/// `item/reasoning/summaryTextDelta`、`item/reasoning/textDelta`。
+/// 对正文增量（`agentMessage` / `plan`）返回追加本段 `delta` 之前已攒正文的 UTF-16 码元长度
+/// （与前端 JS `string.length` 严格一致），供写入事件帧 `params["textOffset"]` 与读历史对齐。
+pub(super) fn apply_item_delta(item: &mut Value, method: &str, params: &Value) -> Option<usize> {
+    let delta = params["delta"].as_str().unwrap_or("");
+    match method {
+        "item/agentMessage/delta" | "item/plan/delta" => {
+            let prev = item["text"].as_str().unwrap_or("");
+            let prev_utf16_len = prev.encode_utf16().count();
+            let mut next = String::with_capacity(prev.len() + delta.len());
+            next.push_str(prev);
+            next.push_str(delta);
+            item["text"] = Value::String(next);
+            Some(prev_utf16_len)
+        }
+        "item/commandExecution/outputDelta" => {
+            let prev = item["aggregatedOutput"].as_str().unwrap_or("");
+            let mut next = String::with_capacity(prev.len() + delta.len());
+            next.push_str(prev);
+            next.push_str(delta);
+            item["aggregatedOutput"] = Value::String(next);
+            None
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let (field, index_key) = if method == "item/reasoning/textDelta" {
+                ("content", "contentIndex")
+            } else {
+                ("summary", "summaryIndex")
+            };
+            let index = params[index_key].as_u64().unwrap_or(0) as usize;
+            if index < 1024 {
+                if !item[field].is_array() {
+                    item[field] = json!([]);
+                }
+                if let Some(parts) = item[field].as_array_mut() {
+                    while parts.len() <= index {
+                        parts.push(json!(""));
+                    }
+                    let existing = parts[index].clone();
+                    if let Some(mut obj) = existing.as_object().cloned() {
+                        let prev = obj.get("text").and_then(Value::as_str).unwrap_or("");
+                        let mut next = String::with_capacity(prev.len() + delta.len());
+                        next.push_str(prev);
+                        next.push_str(delta);
+                        obj.insert("text".to_owned(), Value::String(next));
+                        parts[index] = Value::Object(obj);
+                    } else {
+                        let prev = existing.as_str().unwrap_or("");
+                        let mut next = String::with_capacity(prev.len() + delta.len());
+                        next.push_str(prev);
+                        next.push_str(delta);
+                        parts[index] = Value::String(next);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn preserve_live_item_fields(previous: &Value, incoming: &mut Value) {
+    for key in [
+        "startedAtMs",
+        "completedAtMs",
+        "hoverObservedStartedAtMs",
+        "hoverObservedCompletedAtMs",
+    ] {
+        if incoming[key].is_null() && !previous[key].is_null() {
+            incoming[key] = previous[key].clone();
+        }
+    }
+    for field in ["text", "aggregatedOutput"] {
+        let prev_str = previous[field].as_str().unwrap_or("");
+        let next_str = incoming[field].as_str().unwrap_or("");
+        if prev_str.len() > next_str.len() {
+            incoming[field] = Value::String(prev_str.to_owned());
+        }
+    }
+}
+
+fn reasoning_parts_len(value: &Value) -> usize {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            part.as_str()
+                .or_else(|| part["text"].as_str())
+                .map_or(0, str::len)
+        })
+        .sum()
+}
+
+fn merge_longer_live_item_content(native: &mut Value, live: &Value, in_progress: bool) {
+    for field in ["text", "aggregatedOutput"] {
+        let live_str = live[field].as_str().unwrap_or("");
+        let native_str = native[field].as_str().unwrap_or("");
+        if live_str.len() > native_str.len() {
+            native[field] = Value::String(live_str.to_owned());
+        }
+    }
+    for field in ["summary", "content"] {
+        if reasoning_parts_len(&live[field]) > reasoning_parts_len(&native[field]) {
+            native[field] = live[field].clone();
+        }
+    }
+    if in_progress && native["status"].is_null() {
+        native["status"] = json!("inProgress");
+    }
+}
+
+fn is_reorderable_process_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "commandExecution"
+                | "mcpToolCall"
+                | "dynamicToolCall"
+                | "reasoning"
+                | "webSearch"
+                | "fileChange"
+                | "imageView"
+                | "imageGeneration"
+                | "collabAgentToolCall"
+                | "collabToolCall"
+                | "sleep"
+        )
+    )
+}
+
+fn has_history_context_user(items: &[Value]) -> bool {
+    items
+        .iter()
+        .any(|it| it["remoteHistoryContext"] == true && it["type"] == "userMessage")
+}
+
+fn is_steer_item_for_ordering(
+    item: &Value,
+    index: usize,
+    first_user_idx: Option<usize>,
+    has_turn_start: bool,
+) -> bool {
+    if item["remoteHistoryContext"] == true {
+        return false;
+    }
+    let item_ref = elves_protocol_types::ItemRef::new(item);
+    if item_ref.pending_steering() {
+        return false;
+    }
+    match item["type"].as_str() {
+        Some("steeringUserMessage") => true,
+        Some("userMessage") => !has_turn_start || first_user_idx != Some(index),
+        _ => false,
+    }
+}
+
+/// 阶段 0.6 返工 T9：Codex 按完成先后写原生记录，开始早于引导 `sentAtMs` 的长过程会落盘在引导下面。
+/// 整理单轮条目时，过程条目的 `startedAtMs` 早于某条前序引导的 `sentAtMs`，就稳定放到最早一条晚于它的引导上面；
+/// 同一侧保持原来的先后，没有 `startedAtMs` 的不动。
+fn reorder_process_items_before_later_steers(items: &mut Vec<Value>, has_turn_start: bool) {
+    let first_user_idx = if has_turn_start {
+        items.iter().position(|it| {
+            it["type"] == "userMessage"
+                && !elves_protocol_types::ItemRef::new(it).pending_steering()
+        })
+    } else {
+        None
+    };
+    let has_steer = items.iter().enumerate().any(|(idx, it)| {
+        is_steer_item_for_ordering(it, idx, first_user_idx, has_turn_start)
+            && elves_protocol_types::ItemRef::new(it)
+                .sent_at_ms()
+                .is_some_and(|ms| ms > 0)
+    });
+    if !has_steer {
+        return;
+    }
+    let len = items.len();
+    for idx in 0..len {
+        if !is_reorderable_process_item(&items[idx]) {
+            continue;
+        }
+        let Some(started_at_ms) = elves_protocol_types::ItemRef::new(&items[idx])
+            .started_at_ms()
+            .filter(|&v| v > 0)
+        else {
+            continue;
+        };
+        let first_u = if has_turn_start {
+            items.iter().position(|it| {
+                it["type"] == "userMessage"
+                    && !elves_protocol_types::ItemRef::new(it).pending_steering()
+            })
+        } else {
+            None
+        };
+        let target_steer_idx = items[..idx].iter().enumerate().find_map(|(pos, it)| {
+            if !is_steer_item_for_ordering(it, pos, first_u, has_turn_start) {
+                return None;
+            }
+            let sent_at = elves_protocol_types::ItemRef::new(it)
+                .sent_at_ms()
+                .filter(|&v| v > 0)?;
+            (started_at_ms < sent_at).then_some(pos)
+        });
+        if let Some(target_idx) = target_steer_idx {
+            let item = items.remove(idx);
+            items.insert(target_idx, item);
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn error_status_code_and_retryable_classification_cover_camel_and_snake_case() {
@@ -4062,5 +4793,462 @@ mod tests {
             assert!(pair[1].starts_with(&pair[0]) && pair[1].len() > pair[0].len());
         }
         assert_eq!(completed_item["text"], "第一段完整正文，结束");
+    }
+
+    #[test]
+    fn interrupted_turn_preserves_observed_process_items_in_history() {
+        let mut p = Projection::default();
+        p.ingest(json!({
+            "method": "turn/started",
+            "params": {"threadId": "th-stop", "turn": {"id": "turn-stop", "status": "inProgress"}}
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "th-stop",
+                "turnId": "turn-stop",
+                "item": {"id": "call-1", "type": "mcpToolCall", "status": "inProgress", "tool": "run"}
+            }
+        }));
+        p.ingest(json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "th-stop",
+                "turn": {"id": "turn-stop", "status": "interrupted", "itemsView": "notLoaded", "items": []}
+            }
+        }));
+        let out = p.history(
+            "th-stop",
+            json!({
+                "data": [{
+                    "id": "turn-stop",
+                    "status": "interrupted",
+                    "items": [{"id": "u-stop", "type": "userMessage", "content": [{"type": "text", "text": "【停】"}]}]
+                }]
+            }),
+            true,
+        );
+        let items = out["data"][0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "原生历史漏落盘被强杀的工具项时必须补齐");
+        assert_eq!(items[1]["id"], "call-1");
+        assert_eq!(items[1]["status"], "interrupted");
+    }
+
+    /// 防回归（阶段 0.6 返工 T5）：停止长轮次分页读取历史时，不得将更早一页的缓存命令错插到末尾；
+    /// 缓存超 64 条应淘汰最早的以保留最新未落盘项，且仅在读取该轮最新页（`latest == true`）时补齐。
+    #[test]
+    fn stopped_long_turn_keeps_native_order_when_history_is_paged() {
+        let mut p = Projection::default();
+        p.ingest(json!({"method":"turn/started","params":{"threadId":"th","turn":{"id":"t1","status":"inProgress"}}}));
+        for i in 1..=71 {
+            p.ingest(json!({"method": "item/started", "params": {"threadId":"th","turnId":"t1","item":{"id":format!("call-{i:02}"),"type":"commandExecution","status":"inProgress","command":format!("命令{i}")}}}));
+            if i <= 70 {
+                p.ingest(json!({"method": "item/completed", "params": {"threadId":"th","turnId":"t1","item":{"id":format!("call-{i:02}"),"type":"commandExecution","status":"completed","command":format!("命令{i}")}}}));
+            }
+        }
+        p.ingest(json!({"method":"turn/completed","params":{"threadId":"th","turn":{"id":"t1","status":"interrupted","itemsView":"notLoaded","items":[]}}}));
+
+        // 1) 原生最新页 40 条（call-31..call-70），漏落盘被强杀的 call-71：只能补 call-71，不能把 call-08..call-30 插到末尾
+        let mut latest_items = vec![
+            json!({"id":"u1","type":"userMessage","content":[{"type":"text","text":"长任务"}]}),
+        ];
+        latest_items.extend((31..=70).map(|i| {
+            json!({"id":format!("call-{i:02}"),"type":"commandExecution","status":"completed","command":format!("命令{i}")})
+        }));
+        let out = p.history(
+            "th",
+            json!({"data":[{"id":"t1","status":"interrupted","items":latest_items}]}),
+            true,
+        );
+        let ids: Vec<String> = out["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect();
+        let calls: Vec<&String> = ids.iter().filter(|i| i.starts_with("call")).collect();
+        assert!(
+            calls.windows(2).all(|w| w[0] < w[1]),
+            "T5：早先命令不得排到最后面，实际结尾={:?}",
+            &calls[calls.len().saturating_sub(5)..]
+        );
+        assert_eq!(calls.len(), 41, "T5：最新页 40 条 + 漏落盘的 call-71");
+        assert_eq!(calls.last().unwrap().as_str(), "call-71");
+        assert_eq!(
+            out["data"][0]["items"].as_array().unwrap().last().unwrap()["status"],
+            "interrupted"
+        );
+
+        // 2) 单轮往前翻旧页（latest == false，item_cursor 非空）：绝不能把 call-71 补进旧页
+        let older_items: Vec<Value> = (1..=30)
+            .map(|i| {
+                json!({"id":format!("call-{i:02}"),"type":"commandExecution","status":"completed","command":format!("命令{i}")})
+            })
+            .collect();
+        let older_out = p.history(
+            "th",
+            json!({"scope":"items","turnId":"t1","data":older_items}),
+            false,
+        );
+        let older_ids: Vec<&str> = older_out["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(older_ids.len(), 30, "T5：往前翻旧页不得叠加最新中断项");
+        assert!(!older_ids.contains(&"call-71"));
+
+        // 3) 翻到更早轮次列表（turns 列表，latest == false 但每轮都是该轮最新页）：仍应补上 call-71
+        let older_turn_out = p.history(
+            "th",
+            json!({"data":[{"id":"t1","status":"interrupted","items":latest_items}]}),
+            false,
+        );
+        let older_turn_ids: Vec<&str> = older_turn_out["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(older_turn_ids.last().copied(), Some("call-71"));
+    }
+
+    /// 防回归（阶段 0.6 返工 T9）：Codex 按完成先后落盘原生条目，开始早于引导 `sentAtMs` 的长命令/过程
+    /// 在历史中必须排在对应引导上面，同一侧保持原有先后，缺少 `startedAtMs` 的过程条目不动。
+    #[test]
+    fn long_command_started_before_steer_stays_above_steer_in_history() {
+        let p = Projection::default();
+        // 1) 单条引导 + 早开始长命令 + 晚开始命令 + 无 startedAtMs 过程 + 最终回复
+        let out = p.history(
+            "th-long",
+            json!({
+                "data": [{
+                    "id": "t1",
+                    "status": "completed",
+                    "items": [
+                        {"id": "u-first", "type": "userMessage", "sentAtMs": 1000, "content": [{"type": "text", "text": "【首】"}]},
+                        {"id": "r-before", "type": "reasoning", "status": "completed", "startedAtMs": 1500},
+                        {"id": "u-steer", "type": "userMessage", "sentAtMs": 5000, "content": [{"type": "text", "text": "【丁】"}]},
+                        {"id": "cmd-after", "type": "commandExecution", "status": "completed", "startedAtMs": 6000, "completedAtMs": 7000},
+                        {"id": "cmd-long-1", "type": "commandExecution", "status": "completed", "startedAtMs": 2200, "completedAtMs": 46000},
+                        {"id": "r-no-ts", "type": "reasoning", "status": "completed"},
+                        {"id": "cmd-long-2", "type": "commandExecution", "status": "completed", "startedAtMs": 3100, "completedAtMs": 47000},
+                        {"id": "a-final", "type": "agentMessage", "phase": "final_answer", "text": "完成"}
+                    ]
+                }]
+            }),
+            true,
+        );
+        let ids: Vec<&str> = out["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "u-first",
+                "r-before",
+                "cmd-long-1",
+                "cmd-long-2",
+                "u-steer",
+                "cmd-after",
+                "r-no-ts",
+                "a-final"
+            ],
+            "T9：开始时间早于引导 sentAtMs 的过程条目必须排在该引导上面且同侧保持原有先后，无 startedAtMs 与引导后开始的条目保持原位"
+        );
+
+        // 2) 多条引导：按各自 sentAtMs 落入对应引导上方
+        let multi = p.history(
+            "th-long",
+            json!({
+                "data": [{
+                    "id": "t2",
+                    "status": "completed",
+                    "items": [
+                        {"id": "u0", "type": "userMessage", "sentAtMs": 1000},
+                        {"id": "steer-1", "type": "userMessage", "sentAtMs": 4000},
+                        {"id": "steer-2", "type": "userMessage", "sentAtMs": 7000},
+                        {"id": "cmd-mid", "type": "commandExecution", "startedAtMs": 5000},
+                        {"id": "cmd-early", "type": "commandExecution", "startedAtMs": 2000},
+                        {"id": "cmd-late", "type": "commandExecution", "startedAtMs": 8000}
+                    ]
+                }]
+            }),
+            true,
+        );
+        let multi_ids: Vec<&str> = multi["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            multi_ids,
+            vec![
+                "u0",
+                "cmd-early",
+                "steer-1",
+                "cmd-mid",
+                "steer-2",
+                "cmd-late"
+            ]
+        );
+
+        // 3) 单轮分页（scope: "items"）同样生效
+        let paged = p.history(
+            "th-long",
+            json!({
+                "scope": "items",
+                "turnId": "t1",
+                "data": [
+                    {"id": "u-steer", "type": "userMessage", "sentAtMs": 5000},
+                    {"id": "cmd-long", "type": "commandExecution", "startedAtMs": 2200}
+                ]
+            }),
+            false,
+        );
+        let paged_ids: Vec<&str> = paged["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(paged_ids, vec!["cmd-long", "u-steer"]);
+    }
+
+    /// 防回归（阶段 0.6 返工 T16）：Codex 主会话与侧边会话共用增量累加并写入 UTF-16 `textOffset`，
+    /// 执行中读历史带回正在写的半截正文（含原生更短补齐），停止后留在 `interrupted_turn_items` 标 `interrupted`，正常完成后清理。
+    #[test]
+    fn streaming_text_preserved_on_history_and_stop_with_utf16_text_offset() {
+        let mut p = Projection::default();
+        p.ingest(json!({
+            "method": "turn/started",
+            "params": {"threadId": "th-t16", "turn": {"id": "t1", "status": "inProgress"}}
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "th-t16",
+                "turnId": "t1",
+                "item": {"id": "msg-1", "type": "agentMessage", "text": "", "phase": "final_answer", "status": "inProgress"}
+            }
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "th-t16",
+                "turnId": "t1",
+                "item": {"id": "plan-1", "type": "plan", "text": "", "status": "inProgress"}
+            }
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "th-t16",
+                "turnId": "t1",
+                "item": {"id": "reason-1", "type": "reasoning", "status": "inProgress"}
+            }
+        }));
+        // 混合中文与非 BMP emoji（UTF-16 码元长度分别为 2、2、3 -> 偏移应为 0、2、4）
+        for delta in ["你好", "🙂", "世界!"] {
+            p.ingest(json!({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "th-t16", "turnId": "t1", "itemId": "msg-1", "delta": delta}
+            }));
+        }
+        for delta in ["步骤A", "🚀B"] {
+            p.ingest(json!({
+                "method": "item/plan/delta",
+                "params": {"threadId": "th-t16", "turnId": "t1", "itemId": "plan-1", "delta": delta}
+            }));
+        }
+        p.ingest(json!({
+            "method": "item/reasoning/summaryTextDelta",
+            "params": {"threadId": "th-t16", "turnId": "t1", "itemId": "reason-1", "summaryIndex": 0, "delta": "摘要"}
+        }));
+        p.ingest(json!({
+            "method": "item/reasoning/textDelta",
+            "params": {"threadId": "th-t16", "turnId": "t1", "itemId": "reason-1", "contentIndex": 0, "delta": "思考正文"}
+        }));
+
+        let msg_offsets: Vec<Option<u64>> = p
+            .events
+            .iter()
+            .filter(|(_, ev)| ev["method"] == "item/agentMessage/delta")
+            .map(|(_, ev)| ev["params"]["textOffset"].as_u64())
+            .collect();
+        assert_eq!(
+            msg_offsets,
+            vec![Some(0), Some(2), Some(4)],
+            "T16：agentMessage delta 必须带追加前的 UTF-16 码元偏移 textOffset"
+        );
+        let plan_offsets: Vec<Option<u64>> = p
+            .events
+            .iter()
+            .filter(|(_, ev)| ev["method"] == "item/plan/delta")
+            .map(|(_, ev)| ev["params"]["textOffset"].as_u64())
+            .collect();
+        assert_eq!(
+            plan_offsets,
+            vec![Some(0), Some(3)],
+            "T16：plan delta 必须带追加前的 UTF-16 码元偏移 textOffset"
+        );
+
+        // 1) 执行中读历史（最新页）：原生历史不含正在写的正文，必须带上并标 inProgress
+        let live_history = p.history(
+            "th-t16",
+            json!({
+                "data": [{
+                    "id": "t1",
+                    "status": "inProgress",
+                    "items": [{"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "写一段话"}]}]
+                }]
+            }),
+            true,
+        );
+        let live_items = live_history["data"][0]["items"].as_array().unwrap();
+        let live_msg = live_items
+            .iter()
+            .find(|it| it["id"] == "msg-1")
+            .expect("T16：执行中读历史必须带上正在写的 agentMessage");
+        assert_eq!(live_msg["text"], "你好🙂世界!");
+        assert_eq!(live_msg["status"], "inProgress");
+        let live_plan = live_items
+            .iter()
+            .find(|it| it["id"] == "plan-1")
+            .expect("T16：执行中读历史必须带上正在写的 plan");
+        assert_eq!(live_plan["text"], "步骤A🚀B");
+        let live_reason = live_items
+            .iter()
+            .find(|it| it["id"] == "reason-1")
+            .expect("T16：执行中读历史应保留实时 reasoning 累加");
+        assert_eq!(live_reason["summary"][0], "摘要");
+        assert_eq!(live_reason["content"][0], "思考正文");
+
+        // 2) 执行中读历史：原生已有同 id 但正文更短，必须用更长的补齐
+        let shorter_native = p.history(
+            "th-t16",
+            json!({
+                "data": [{
+                    "id": "t1",
+                    "status": "inProgress",
+                    "items": [
+                        {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "写一段话"}]},
+                        {"id": "msg-1", "type": "agentMessage", "text": "你好", "status": "inProgress"}
+                    ]
+                }]
+            }),
+            true,
+        );
+        assert_eq!(
+            shorter_native["data"][0]["items"][1]["text"], "你好🙂世界!",
+            "T16：原生同 id 正文更短时必须用更长实时正文补齐"
+        );
+
+        // 3) 往前翻旧页（scope: "items", latest == false）：绝不把进行中半截正文错插进旧页
+        let older_page = p.history(
+            "th-t16",
+            json!({"scope": "items", "turnId": "t1", "data": [{"id": "u1", "type": "userMessage"}]}),
+            false,
+        );
+        assert_eq!(older_page["data"].as_array().unwrap().len(), 1);
+
+        // 4) 停止后：半截正文留在 interrupted_turn_items，状态变为 interrupted
+        p.ingest(json!({
+            "method": "turn/completed",
+            "params": {"threadId": "th-t16", "turn": {"id": "t1", "status": "interrupted", "items": []}}
+        }));
+        let stopped_history = p.history(
+            "th-t16",
+            json!({
+                "data": [{
+                    "id": "t1",
+                    "status": "interrupted",
+                    "items": [{"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "写一段话"}]}]
+                }]
+            }),
+            true,
+        );
+        let stopped_msg = stopped_history["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == "msg-1")
+            .expect("T16：停止后半截正文必须保留在历史中");
+        assert_eq!(stopped_msg["text"], "你好🙂世界!");
+        assert_eq!(stopped_msg["status"], "interrupted");
+
+        // 5) 正常完成后：清理缓存，不再从 interrupted_turn_items 补回
+        p.ingest(json!({
+            "method": "turn/started",
+            "params": {"threadId": "th-t16", "turn": {"id": "t2", "status": "inProgress"}}
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "th-t16",
+                "turnId": "t2",
+                "item": {"id": "msg-2", "type": "agentMessage", "text": "", "status": "inProgress"}
+            }
+        }));
+        p.ingest(json!({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "th-t16", "turnId": "t2", "itemId": "msg-2", "delta": "完整"}
+        }));
+        p.ingest(json!({
+            "method": "turn/completed",
+            "params": {"threadId": "th-t16", "turn": {"id": "t2", "status": "completed", "items": []}}
+        }));
+        assert!(
+            !p.interrupted_turn_items
+                .contains_key(&("th-t16".to_owned(), "t2".to_owned())),
+            "T16：正常完成后必须清理该轮缓存"
+        );
+
+        // 6) 侧边会话与主会话共用 apply_item_delta，转发 delta 同样带精确 UTF-16 textOffset
+        let side_id = "side-t16";
+        p.sides.threads.insert(
+            side_id.into(),
+            crate::codex::sides::SideThread::for_test_delta(side_id),
+        );
+        p.ingest(json!({
+            "method": "turn/started",
+            "params": {"threadId": side_id, "turn": {"id": "st1", "status": "inProgress", "items": []}}
+        }));
+        p.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": side_id,
+                "turnId": "st1",
+                "item": {"id": "smsg-1", "type": "agentMessage", "text": "", "status": "inProgress"}
+            }
+        }));
+        for delta in ["测", "🙂", "试"] {
+            p.ingest(json!({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": side_id, "turnId": "st1", "itemId": "smsg-1", "delta": delta}
+            }));
+        }
+        let side_offsets: Vec<Option<u64>> = p
+            .events
+            .iter()
+            .filter(|(_, ev)| {
+                ev["method"] == "item/agentMessage/delta" && ev["params"]["threadId"] == side_id
+            })
+            .map(|(_, ev)| ev["params"]["textOffset"].as_u64())
+            .collect();
+        assert_eq!(
+            side_offsets,
+            vec![Some(0), Some(1), Some(3)],
+            "T16：侧边会话 delta 也必须经共用累加写入 UTF-16 textOffset"
+        );
+        let side_hist = p.sides.threads[side_id]
+            .history(&json!({"threadId": side_id}))
+            .unwrap();
+        assert_eq!(side_hist["data"][0]["items"][0]["text"], "测🙂试");
     }
 }

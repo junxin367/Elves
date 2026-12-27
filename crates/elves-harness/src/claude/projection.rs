@@ -1094,13 +1094,22 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         }
         let native_user = row["uuid"].as_str().unwrap_or("");
         let client = self.frame["clients"][native_user].as_str();
+        let is_merged_steer = row["attachment"]["type"] == "queued_command";
         if self.verify_replies {
             // CLI 只在把执行中的引导并进当前这一轮时才写 `queued_command`；这一轮结束后才处理的引导是普通用户消息。
-            self.reply_evidence.begin_input(
-                native_user,
-                client,
-                row["attachment"]["type"] == "queued_command",
-            );
+            self.reply_evidence
+                .begin_input(native_user, client, is_merged_steer);
+        }
+        // 阶段 0.6 返工（T6）：只有被并进当前这一轮的引导（`queued_command` 附件）才截断上一轮；
+        // 上一轮尚无自己的 `turnCompletedAtMs` 时，将其设为这条引导的 `sentAtMs`（跨轮次普通用户消息绝不代填）。
+        if is_merged_steer
+            && let Some(steer_sent_at_ms) = row["timestampMs"].as_u64().filter(|&ms| ms > 0)
+            && let Some(prev_turn) = self.turns.last_mut()
+            && prev_turn["turnCompletedAtMs"]
+                .as_u64()
+                .is_none_or(|ms| ms == 0)
+        {
+            prev_turn["turnCompletedAtMs"] = json!(steer_sent_at_ms);
         }
         let client_id = client.unwrap_or(native_user);
         let mut turn = json!({"id":client_id,
@@ -1311,6 +1320,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             TurnMut::new(turn).set_metrics_version(4);
             let is_latest = Some(index) == latest;
             if is_latest {
+                apply_sdk_turn_interrupted(turn, self.frame);
                 apply_sdk_turn_error_fallback(turn, self.frame);
             }
             let recorded_retry = TurnMut::new(turn).take_claude_api_retry();
@@ -1401,6 +1411,38 @@ pub(super) fn turn_matches_sdk_user_uuids(
             || mapped_client.is_some_and(|client| u == client)
             || (!turn_id.is_empty() && u == turn_id)
     })
+}
+
+/// 阶段 0.6 返工（T7）：主动停止的轮次收到 CLI 回传的错误 `result` 时，
+/// 对端只产出 `sdk_turn_interrupted` 而不产出 `sdk_turn_error`；此处将该轮次标为 `interrupted` 并记录结束时刻。
+fn apply_sdk_turn_interrupted(turn: &mut Value, frame: &Value) {
+    if !turn["error"].is_null()
+        || !frame["sdk_turn_interrupted"].is_object()
+        || turn["status"] == "inProgress"
+    {
+        return;
+    }
+    let interrupted = &frame["sdk_turn_interrupted"];
+    let matches_user = match interrupted["userUuids"].as_array() {
+        Some(users) if !users.is_empty() => turn_matches_sdk_user_uuids(turn, frame, users, true),
+        _ => {
+            let time_ok = match (
+                interrupted["atMs"].as_u64(),
+                turn["turnStartedAtMs"].as_u64(),
+            ) {
+                (Some(at), Some(started_at)) if started_at > 0 => at >= started_at,
+                _ => true,
+            };
+            !TurnRef::new(turn).native_done() && time_ok
+        }
+    };
+    if matches_user {
+        turn["status"] = json!("interrupted");
+        TurnMut::new(turn).set_native_done(true);
+        if turn["turnCompletedAtMs"].is_null() && !interrupted["atMs"].is_null() {
+            turn["turnCompletedAtMs"] = interrupted["atMs"].clone();
+        }
+    }
 }
 
 /// 兜底投影 SDK `result.is_error == true`（JSONL 尚未写入 isApiErrorMessage 时）。

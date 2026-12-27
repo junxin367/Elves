@@ -115,6 +115,34 @@ pub(super) struct CompactionModelRestore {
     pub(super) compaction_model: String,
 }
 
+/// 阶段 0.6-1 / 0.6-2：已接收待生效引导消息的持久化恢复元数据（不向 JSON item 新增未登记 `_` 键）。
+/// 轮次结束、停止、CLI 退出或 Elves 重启时，先按 2.1 核对原生记录再决定归位、退回排队区原位标“已暂停”/“待核对”，
+/// 或正常结束退回队头自动续发。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct PendingSteeringRecord {
+    pub(crate) item_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) message_id: String,
+    pub(crate) payload: Value,
+    #[serde(default)]
+    pub(crate) compact: bool,
+    pub(crate) queued_created_at: u64,
+    pub(crate) dispatched_at_ms: u64,
+    #[serde(default)]
+    pub(crate) before_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) after_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) direct: bool,
+    #[serde(default)]
+    pub(crate) expected_text: Option<String>,
+    #[serde(default)]
+    pub(crate) media_count: usize,
+    #[serde(default)]
+    pub(crate) injected_side_boundary: bool,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Conversation {
@@ -203,6 +231,13 @@ pub(crate) struct Conversation {
     /// 持久化末轮状态摘要：正文按需懒加载后，侧栏展示直接读取该轻量字段，避免为了渲染列表而读盘唤醒全部历史会话。
     #[serde(default)]
     pub(super) last_turn_outcome: Value,
+    /// 阶段 0.6-1：已确认落盘用户输入对应的原生 `step_index` 映射（item_id -> step_index），
+    /// 用来排序并跳过已归属行；用模型输出确认或旧版本留下的条目由后台补记。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) confirmed_input_steps: BTreeMap<String, u64>,
+    /// 阶段 0.6-1 / 0.6-2：已接收但尚未确认生效（`pendingSteering: true`）引导消息的完整恢复元数据（item_id -> record）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) pending_steering_records: BTreeMap<String, PendingSteeringRecord>,
     #[serde(default, skip_serializing)]
     pub(super) turns: SharedTurns,
 }
@@ -1233,6 +1268,94 @@ impl Conversation {
         outcome
     }
 
+    /// 收集当前已加载 `turns` 中仍然存在的所有条目 ID（含 `items` 与 `_pendingUserItem`）。
+    fn collect_present_turn_item_ids(&self) -> HashSet<String> {
+        let mut present = HashSet::new();
+        for turn in self.turns.iter() {
+            for item in turn["items"].as_array().into_iter().flatten() {
+                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                    present.insert(id.to_owned());
+                }
+            }
+            if let Some(id) = TurnRef::new(turn)
+                .pending_user_item()
+                .and_then(|item| item["id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                present.insert(id.to_owned());
+            }
+        }
+        present
+    }
+
+    /// 阶段 0.6 返工 T3：截断或外部回退轮次后清理已不在 `turns` 中的 `confirmed_input_steps` 与
+    /// `pending_steering_records`，避免官方 `/rewind` 复用旧 `step_index` 时被已删消息占用的步号误跳过。
+    pub(super) fn retain_input_tracking_for_turns(&mut self) {
+        if !self.turns.is_loaded()
+            || (self.confirmed_input_steps.is_empty() && self.pending_steering_records.is_empty())
+        {
+            return;
+        }
+        let present = self.collect_present_turn_item_ids();
+        self.confirmed_input_steps
+            .retain(|item_id, _| present.contains(item_id));
+        self.pending_steering_records
+            .retain(|item_id, _| present.contains(item_id));
+    }
+
+    /// 返回当前仍归属于会话现存轮次条目的原生 `step_index` 集合：
+    /// 若 `turns` 已加载，仅计入仍在 `turns` 中的条目（防止历史存档残留的已回退步号误跳过 `/rewind` 复用的新步号）。
+    pub(super) fn claimed_input_steps(&self) -> HashSet<u64> {
+        if self.confirmed_input_steps.is_empty() {
+            return HashSet::new();
+        }
+        if !self.turns.is_loaded() {
+            return self.confirmed_input_steps.values().copied().collect();
+        }
+        let present = self.collect_present_turn_item_ids();
+        self.confirmed_input_steps
+            .iter()
+            .filter(|(item_id, _)| present.contains(*item_id))
+            .map(|(_, &step)| step)
+            .collect()
+    }
+
+    /// 阶段 0.6 返工 T4：判断指定轮次（或整个会话）是否已有原生转录应已建盘的证据：
+    /// 1) 该会话确认过任何一条用户输入（现存 `confirmed_input_steps` 非空）；或
+    /// 2) 对应轮次（含拆出的引导子轮次）的 `items` 里存在任何非 `userMessage` 条目（模型输出/思考/工具步骤）。
+    /// 任一成立时，原生记录文件暂时找不到必须视为读失败并保持待生效继续重试，不得当作“完整读完且无此条”。
+    pub(super) fn expect_existing_transcript_for_turn(&self, turn_id: Option<&str>) -> bool {
+        if !self.claimed_input_steps().is_empty() {
+            return true;
+        }
+        let split_prefix = turn_id.map(|want| format!("{want}-steer-turn-"));
+        self.turns.iter().any(|turn| {
+            let tid = turn["id"].as_str().unwrap_or_default();
+            let matches_turn = match (turn_id, split_prefix.as_deref()) {
+                (None, _) => true,
+                (Some(want), Some(prefix)) => {
+                    tid == want
+                        || tid.starts_with(prefix)
+                        || turn["items"].as_array().into_iter().flatten().any(|item| {
+                            item["turnId"].as_str() == Some(want)
+                                || item["id"].as_str().is_some_and(|iid| {
+                                    self.pending_steering_records
+                                        .get(iid)
+                                        .is_some_and(|r| r.turn_id == want)
+                                })
+                        })
+                }
+                _ => false,
+            };
+            matches_turn
+                && turn["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["type"] != "userMessage")
+        })
+    }
+
     /// AGY-008 用户要求：外部 CLI 执行官方 `/rewind` 并重新发送后，Elves 此前已展示的被回退消息必须随之消失
     /// （与 Claude 外部回退一致），不得继续留在正文里。
     /// 只有解析器从转录里亲自确认被截掉的轮次才会被移除：已保存轮次须在失效分支中按文本与时间窗口命中，
@@ -1259,7 +1382,8 @@ impl Conversation {
         if self.turns.len() == before {
             return false;
         }
-        // 外部回退后 step_index 可能倒退，重置 observed_usage_step 避免上下文环被旧高位步号永久锁死。
+        // 外部回退后 step_index 可能倒退，同步清理已移除轮次的步号与待生效引导记录，并重置 observed_usage_step 避免上下文环被旧高位步号永久锁死。
+        self.retain_input_tracking_for_turns();
         self.observed_usage_step = None;
         self.context_updated_at_ms = 0;
         self.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
@@ -1303,21 +1427,26 @@ impl Conversation {
         //   的外部发现会话，仍整段采用本地转录；
         // - 已托管或含继承历史的会话保留受保护前缀（至最后一个非 `agy-local-` 轮次），
         //   仅对前缀回填用量/后台任务/检查点，再将转录尾部严格晚于前缀的外部轮次增量同步到末尾。
+        let replace_all_from_local =
+            |conv: &mut Self, next_turns: Vec<Value>| -> SyncLocalTurnsOutcome {
+                let tail_changed = conv.turns != next_turns;
+                let latest_external_at_ms = latest_external_turns_ms(&next_turns);
+                conv.turns = next_turns.into();
+                conv.retain_input_tracking_for_turns();
+                if tail_changed {
+                    conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
+                }
+                SyncLocalTurnsOutcome {
+                    tail_changed,
+                    task_view_changed: false,
+                    latest_external_at_ms,
+                    reverted: false,
+                }
+            };
         let has_managed_turn = self.turns.iter().any(is_managed_turn);
         let has_inherited_turn = self.turns.iter().any(is_inherited_turn);
         if self.turns.is_empty() || (self.discovered && !has_managed_turn && !has_inherited_turn) {
-            let tail_changed = self.turns != turns;
-            let latest_external_at_ms = latest_external_turns_ms(&turns);
-            self.turns = turns.into();
-            if tail_changed {
-                self.edit_history_head = format!("agy-head-{}", self.turns.len());
-            }
-            return SyncLocalTurnsOutcome {
-                tail_changed,
-                task_view_changed: false,
-                latest_external_at_ms,
-                reverted: false,
-            };
+            return replace_all_from_local(self, turns);
         }
         let protected_len = self
             .turns
@@ -1328,18 +1457,7 @@ impl Conversation {
             if turns.is_empty() {
                 return SyncLocalTurnsOutcome::default();
             }
-            let tail_changed = self.turns != turns;
-            let latest_external_at_ms = latest_external_turns_ms(&turns);
-            self.turns = turns.into();
-            if tail_changed {
-                self.edit_history_head = format!("agy-head-{}", self.turns.len());
-            }
-            return SyncLocalTurnsOutcome {
-                tail_changed,
-                task_view_changed: false,
-                latest_external_at_ms,
-                reverted: false,
-            };
+            return replace_all_from_local(self, turns);
         }
         // 只对受保护前缀中属于当前会话自身（跳过 `_agyInheritedHistory` 继承历史）的轮次回填统计、
         // 后台命令终态、历史 ask_question 问答气泡、托管子智能体卡片身份与自动压缩标记；
@@ -1398,6 +1516,7 @@ impl Conversation {
         let latest_external_at_ms = latest_external_turns_ms(new_tail);
         self.turns.truncate(protected_len);
         self.turns.extend_from_slice(new_tail);
+        self.retain_input_tracking_for_turns();
         if tail_ids_changed {
             let tail_suffix = new_tail
                 .last()

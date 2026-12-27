@@ -13152,6 +13152,27 @@ test("[LP-0643] 队列写操作确认投影、6 条无障碍描述、手柄防�
     assert.equal(html.includes("引导中"), expectSpinner, `队列主按钮「引导中」状态不符合预期：${raw.id}`);
   }
 
+  // 1b) 阶段 0.6：退回排队区并标 paused 的消息必须清晰渲染“已暂停”可见标签，普通排队行不误显
+  const [returnedPausedItem, normalQueuedItem] = projectQueuedMessages([
+    { id: "ret-1", text: "【丁】补充", paused: true, pausedReason: "已停止，未生效的引导已退回排队区" },
+    { id: "norm-1", text: "普通排队消息" },
+  ]);
+  const returnedHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      items: [returnedPausedItem, normalQueuedItem],
+      threadId: "t1",
+      active: false,
+      onSteerQueued: () => {},
+      onResumeQueued: () => {},
+    }),
+  );
+  assert.ok(
+    returnedHtml.includes('data-role="queued-paused-badge"') && returnedHtml.includes(">已暂停<"),
+    "阶段 0.6：退回排队区的 paused 项必须清晰渲染“已暂停”可见标记",
+  );
+  assert.equal((returnedHtml.match(/data-role="queued-paused-badge"/g) ?? []).length, 1, "仅暂停项显示“已暂停”标记，普通排队项不误显");
+  assert.ok(returnedHtml.includes("<span>重试</span>"), "空闲态退回的 paused 项主按钮应保持“重试”");
+
   // 2) 手柄 aria-label="拖动调整排队顺序" 且整行不开启 HTML5 draggable，手柄阻止 ondragstart
   const two = projectQueuedMessages([
     { id: "m1", text: "第一条" },

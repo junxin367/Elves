@@ -15,6 +15,7 @@ import { PROBE_SOURCE, analyzeTurnReplay, expectedVisibleMarkdownChars, sleep } 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 export const DEFAULT_FIXTURES_DIR = path.join(import.meta.dirname, "fixtures");
 export const CLAUDE_HISTORY_EVENT = "claude/history/updated";
+export const ITEM_UPDATED_EVENT = "item/updated";
 
 const UNUSED_EVENT_RE = /^(hook\/|mcpServer\/startupStatus\/|warning$|remote\/notification$)/;
 const SHORT_PROMPT = "把会话滚动这块再检查一遍。";
@@ -141,7 +142,8 @@ function userItemsOf(rec) {
 }
 
 export function cleanRecording(rec) {
-  const backend = backendOf(rec.threadId);
+  const threadId = rec.threadId || rec.id || "";
+  const backend = rec.backend || backendOf(threadId);
   const fixed = {
     cwd: "C:\\work\\test",
     instanceId: `${backend}:local`,
@@ -161,23 +163,52 @@ export function cleanRecording(rec) {
     }
     if (typeof v !== "string") return v;
     return v
-      .replace(/[A-Za-z]:\\Users\\[^\\/"]+/g, "C:\\Users\\user")
+      .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"]+/g, "C:\\Users\\user")
       .replace(/\/home\/[^/\s"]+/g, "/home/user")
       .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "user@example.com");
   };
+  const parseIfJson = raw => {
+    if (typeof raw !== "string") return raw;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
+  };
+  const normalizedEvents = (rec.events || [])
+    .map(([t, rawEv]) => [t, parseIfJson(rawEv)])
+    .filter(([, e]) => e && typeof e === "object" && !UNUSED_EVENT_RE.test(e.method))
+    .map(([t, e]) => {
+      const { channelEpoch, channelSequence, ...rest } = e;
+      return [t, rest];
+    });
+  if (rec.kind === "chain") {
+    const normalizedNet = (rec.net || []).map(([from, to, action, body]) => [from, to, action, parseIfJson(body)]);
+    const normalizedHistory = Array.isArray(rec.history) ? { data: rec.history } : rec.history && typeof rec.history === "object" ? rec.history : { data: [] };
+    const normalizedReads = (rec.reads || []).map(entry =>
+      Array.isArray(entry) ? [entry[0], Boolean(entry[1]), entry.length > 2 ? parseIfJson(entry[2]) : undefined] : entry,
+    );
+    const kept = {
+      ...rec,
+      threadId,
+      backend,
+      instance: undefined,
+      events: normalizedEvents,
+      net: normalizedNet,
+      history: normalizedHistory,
+      reads: normalizedReads,
+    };
+    return swap(kept);
+  }
   const prompt = userItemsOf(rec)
     .map(i => i.text || i.content?.find(c => c.type === "text")?.text)
     .find(Boolean);
   const kept = {
     ...rec,
+    threadId,
     backend,
     instance: undefined,
-    events: rec.events
-      .filter(([, e]) => !UNUSED_EVENT_RE.test(e.method))
-      .map(([t, e]) => {
-        const { channelEpoch, channelSequence, ...rest } = e;
-        return [t, rest];
-      }),
+    events: normalizedEvents,
   };
   const text = JSON.stringify(swap(kept));
   return JSON.parse(prompt ? text.replaceAll(JSON.stringify(prompt).slice(1, -1), SHORT_PROMPT) : text);
@@ -312,6 +343,27 @@ export function prepareRecording(
 }
 
 export function reviewRecording(rec, expected = null) {
+  if (rec.kind === "chain") {
+    const clicks = Array.isArray(rec.clicks) ? rec.clicks : [];
+    const net = Array.isArray(rec.net) ? rec.net : [];
+    const events = Array.isArray(rec.events) ? rec.events : [];
+    const histData = Array.isArray(rec.history) ? rec.history : (rec.history?.data ?? []);
+    const steerCount = net.filter(entry => entry?.[2] === "steerQueued").length;
+    const stopCount = net.filter(entry => /^stop|interrupt/.test(String(entry?.[2] || ""))).length;
+    const clickNames = new Set(clicks.map(c => c?.[1]));
+    const problems = [];
+    for (const requiredClick of ["发送 首", "引导 甲", "引导 乙", "引导 丁", "停止"]) {
+      if (!clickNames.has(requiredClick)) problems.push(`缺少点击记录「${requiredClick}」`);
+    }
+    if (steerCount < 2) problems.push(`引导回执只有 ${steerCount} 条`);
+    if (stopCount < 1) problems.push("缺少停止回执");
+    if (events.length < 10) problems.push(`推送事件只有 ${events.length} 条`);
+    if (!histData.length) problems.push("没有结束后读到的历史");
+    return {
+      summary: `完整链路：点击 ${clicks.length} 次，回执 ${net.length} 条（引导 ${steerCount}），事件 ${events.length} 条，历史 ${histData.length} 轮`,
+      problems,
+    };
+  }
   const turn = { id: "x", status: "inProgress", items: [] };
   const p = prepareRecording(rec, { threadId: "x", turn, historyIds: [] });
   p.events.forEach(([, e]) => p.apply(e));
@@ -773,6 +825,7 @@ export async function openWorkspaceApp({
   cpu = 1,
   desktop = true,
   startThread,
+  allowEmptyHistory = false,
   seedTheme = "light",
   patchState = null,
   externalCdp = null,
@@ -849,7 +902,9 @@ export async function openWorkspaceApp({
     await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${startThread}`);
     await waitForPageCondition(
       cdp,
-      `(() => { const s = window.__ux?.scroller?.(); return !!s && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
+      allowEmptyHistory
+        ? `(() => { const p = document.querySelector('.conversation-pane[data-thread-id=${JSON.stringify(startThread)}]'); return Boolean(p && document.querySelector('.ProseMirror')); })()`
+        : `(() => { const s = window.__ux?.scroller?.(); return !!s && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
       { timeoutMs: 20000 },
     );
     await sleep(500);

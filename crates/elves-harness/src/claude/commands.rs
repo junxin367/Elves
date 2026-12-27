@@ -599,53 +599,7 @@ impl Claude {
                 authorization.check().await?;
                 self.warm_session(id, &c, authorization).await
             }
-            CommandAction::Stop => {
-                authorization.check().await?;
-                self.change(|saved| {
-                    saved
-                        .conversations
-                        .get_mut(id)
-                        .context("Claude 会话不存在")?
-                        .remote_queue
-                        .pause();
-                    Ok(())
-                })
-                .await?;
-                publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
-                // 远程队列空闲时只暂停待发内容；不能把已完成回复改成“已停止”，也不向空闲 CLI 发送按键。
-                if c.shared
-                    && !c.active()
-                    && c.native_status["tempo"] == "idle"
-                    && c.native_status["needs"].is_null()
-                {
-                    return self.queue(id).await;
-                }
-                let mut forced = false;
-                if let Some(process) = self.processes.lock().await.get(id).cloned() {
-                    self.change(|saved| {
-                        if let Some(turn) = saved
-                            .conversations
-                            .get_mut(id)
-                            .and_then(|c| c.turns.last_mut())
-                            .filter(|t| t["status"] == "inProgress")
-                        {
-                            elves_protocol_types::TurnMut::new(turn).set_stop_requested(true);
-                        }
-                        Ok(())
-                    })
-                    .await?;
-                    let reply = process
-                        .control(json!({"subtype":"interrupt"}), Some(authorization))
-                        .await?;
-                    // 原生 CLI 一直没有响应停止请求时，对端已强制结束它的进程（见 peer.rs 的 interrupt）；
-                    // 带回给网页，让用户知道这次停止是强制的，而不是静默成功。
-                    forced = reply["forced"] == true;
-                } else {
-                    self.finish(id, None, true, None).await?;
-                }
-                // 停止回执只确认请求已接受；等待原轮次的 result，避免迟到结果结束下一轮。
-                Ok(json!({"ok":true,"threadId":id,"forced":forced}))
-            }
+            CommandAction::Stop => self.stop_command(id, &c, authorization).await,
             // 与发送、编辑共用上面取得的会话锁，关闭期间不会有新的写入同时进行。
             CommandAction::ReleaseExternalHolders => {
                 self.release_external_holders(&c, authorization).await
@@ -677,6 +631,42 @@ impl Claude {
             | CommandAction::SetPermissions
             | CommandAction::SetFast => Err(error(409, "此功能尚未适配 Claude 会话")),
         }
+    }
+
+    /// 停止当前 Claude 会话执行：先暂停队列，再按阶段 0.6（0.6-2）对尚未生效的引导依次发送
+    /// `cancel_async_message` 撤回后发送 `interrupt`，并对撤回成功或 CLI 退出的引导核对两遍原生记录后退回排队区。
+    async fn stop_command(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Conversation,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        authorization.check().await?;
+        let has_pending_steerings = self
+            .change(|saved| {
+                let current = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
+                current.remote_queue.pause();
+                Ok(current.remote_queue.has_pending_steerings())
+            })
+            .await?;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
+        // 远程队列空闲且没有待生效引导时只暂停待发内容；不能把已完成回复改成“已停止”，也不向空闲 CLI 发送中断。
+        if c.shared
+            && !c.active()
+            && c.native_status["tempo"] == "idle"
+            && c.native_status["needs"].is_null()
+            && !has_pending_steerings
+        {
+            return self.queue(id).await;
+        }
+        let forced = self
+            .cancel_and_reconcile_pending_steerings_on_stop(id, c, authorization)
+            .await?;
+        // 停止回执只确认请求已接受；等待原轮次的 result，避免迟到结果结束下一轮。
+        Ok(json!({"ok":true,"threadId":id,"forced":forced}))
     }
 
     /// 跨后端统一会话预热：新建 Claude 会话受目录信任确认与独立目录约束，静默跳过。

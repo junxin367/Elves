@@ -179,6 +179,7 @@ interface QueueSnapshotLike extends QueueSnapshotFields {
   readonly queueSyncPending?: boolean;
   readonly turnId?: string;
   readonly pendingSteering?: boolean;
+  readonly sentAtMs?: number;
   readonly draft?: Readonly<Record<string, unknown>>;
   readonly queueInsertBeforeIds?: readonly string[] | null;
 }
@@ -2068,6 +2069,9 @@ class ApprovalControllerRuntime {
     // 按 6072e9be6 恢复（LP-0065 C2-0590）：旧位置 assets/harness/features/queue/queue.js:503
     // 排队压缩（action==="compact"）成功回执绝不伪造用户正文记录。
     if (!compact) {
+      const resolvedSentAtMs =
+        typeof snapshot?.sentAtMs === "number" && Number.isFinite(snapshot.sentAtMs) && snapshot.sentAtMs > 0 ? snapshot.sentAtMs : undefined;
+      const isPendingSteering = snapshot?.pendingSteering === true || item?.pendingSteering === true;
       let resolvedText = text;
       let resolvedItem = item ?? null;
       if (!resolvedItem) {
@@ -2079,12 +2083,22 @@ class ApprovalControllerRuntime {
         if (matchedMsg) {
           const derived = queuedMessageConfirmedItem(matchedMsg, threadId) as ThreadTurnItem | null;
           if (derived) {
-            resolvedItem = snapshot?.pendingSteering === true ? ({ ...derived, pendingSteering: true } as ThreadTurnItem) : derived;
+            resolvedItem = {
+              ...derived,
+              ...(isPendingSteering ? { pendingSteering: true } : {}),
+              ...(resolvedSentAtMs !== undefined ? { sentAtMs: resolvedSentAtMs } : {}),
+            } as ThreadTurnItem;
           }
           if (resolvedText === undefined) {
             resolvedText = queueMessageDisplayPrompt(matchedMsg) || undefined;
           }
         }
+      } else if (resolvedSentAtMs !== undefined && typeof (resolvedItem as { readonly sentAtMs?: unknown }).sentAtMs !== "number") {
+        resolvedItem = {
+          ...resolvedItem,
+          ...(isPendingSteering ? { pendingSteering: true } : {}),
+          sentAtMs: resolvedSentAtMs,
+        } as ThreadTurnItem;
       }
       store.recordConfirmedMessage(
         ownerKey,
@@ -2095,6 +2109,8 @@ class ApprovalControllerRuntime {
           messageId,
           status: "confirmed",
           text: resolvedText,
+          ...(resolvedSentAtMs !== undefined ? { sentAtMs: resolvedSentAtMs } : {}),
+          ...(isPendingSteering ? { pendingSteering: true } : {}),
           ...(resolvedItem ? { item: resolvedItem } : {}),
         },
         authEpoch,
@@ -2233,11 +2249,14 @@ class ApprovalControllerRuntime {
         const text =
           displayPrompt || (typeof targetMsg?.text === "string" ? targetMsg.text : typeof targetMsg?.prompt === "string" ? targetMsg.prompt : undefined);
         const rawConfirmedItem = !compact ? confirmedInputItem(steerPayload) : null;
+        const steerSentAtMs =
+          typeof env.result?.sentAtMs === "number" && Number.isFinite(env.result.sentAtMs) && env.result.sentAtMs > 0 ? env.result.sentAtMs : undefined;
         const confirmedItem =
           rawConfirmedItem && (rawConfirmedItem.content.length || rawConfirmedItem.quotedReferences?.length)
             ? ({
                 ...rawConfirmedItem,
                 ...(env.result?.pendingSteering === true ? { pendingSteering: true } : {}),
+                ...(steerSentAtMs !== undefined ? { sentAtMs: steerSentAtMs } : {}),
               } as ThreadTurnItem)
             : null;
         const queuedMessages = this.confirmSteerDelivery(

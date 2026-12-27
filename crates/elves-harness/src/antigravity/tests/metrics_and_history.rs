@@ -146,27 +146,80 @@ fn agy_metrics_delayed_transcript_does_not_fill_the_next_turn() {
 
 #[test]
 fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_and_wsl_clock_lag() {
-    // 1. retire_rewound_turns 回退时必须清空 observed_usage_step，避免新分支步号倒退被忽略。
+    // 1. retire_rewound_turns 回退时必须清空 observed_usage_step，并清理已移除轮次的步号与待生效引导记录（T3）。
     let mut conv = edited_discovery_store(&EnvConfig::default())
         .conversations
         .remove("antigravity-before-edit")
         .unwrap();
     conv.observed_usage_step = Some(9);
     conv.turns = vec![
-        json!({"id":"t0","turnStartedAtMs":1000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
-        json!({"id":"t1","turnStartedAtMs":2000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q1"}]}]}),
+        json!({"id":"t0","turnStartedAtMs":1000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
+        json!({"id":"t1","turnStartedAtMs":2000,"items":[{"id":"u1","type":"userMessage","content":[{"type":"text","text":"Q1"}]}]}),
     ]
     .into();
+    conv.confirmed_input_steps.insert("u0".into(), 2);
+    conv.confirmed_input_steps.insert("u1".into(), 6);
+    conv.pending_steering_records.insert(
+        "t1-steer-1".into(),
+        PendingSteeringRecord {
+            item_id: "t1-steer-1".into(),
+            turn_id: "t1".into(),
+            message_id: "s1".into(),
+            payload: json!({"prompt":"s1"}),
+            compact: false,
+            queued_created_at: 2000,
+            dispatched_at_ms: 2000,
+            before_ids: Vec::new(),
+            after_ids: Vec::new(),
+            direct: false,
+            expected_text: Some("s1".into()),
+            media_count: 0,
+            injected_side_boundary: false,
+        },
+    );
     let active = vec![
-        json!({"id":"agy-local-turn-0","turnStartedAtMs":1000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
+        json!({"id":"agy-local-turn-0","turnStartedAtMs":1000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
     ];
     let rewound = vec![
-        json!({"id":"agy-local-turn-1","turnStartedAtMs":2000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q1"}]}]}),
+        json!({"id":"agy-local-turn-1","turnStartedAtMs":2000,"items":[{"id":"u1","type":"userMessage","content":[{"type":"text","text":"Q1"}]}]}),
     ];
     assert!(conv.retire_rewound_turns(&active, &rewound));
     assert_eq!(
         conv.observed_usage_step, None,
         "原生回退清空后续轮次后必须重置 observed_usage_step"
+    );
+    assert_eq!(
+        conv.confirmed_input_steps.get("u0"),
+        Some(&2),
+        "T3：外部回退保留仍在 turns 中的 u0 步号"
+    );
+    assert!(
+        !conv.confirmed_input_steps.contains_key("u1"),
+        "T3：外部回退必须移除已删除轮次 u1 的步号"
+    );
+    assert!(
+        conv.pending_steering_records.is_empty(),
+        "T3：外部回退必须移除已删除轮次的 pending_steering_records"
+    );
+    // 1b. merge_local_turns 截断并替换外部尾部时同样清理不在 turns 中的残留步号（T3）。
+    conv.turns = vec![
+        json!({"id":"agy-turn-0","status":"completed","turnStartedAtMs":1000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
+        json!({"id":"agy-local-turn-1","status":"completed","turnStartedAtMs":2000,"items":[{"id":"u-ext-old","type":"userMessage","content":[{"type":"text","text":"Old"}]}]}),
+    ]
+    .into();
+    conv.confirmed_input_steps.insert("u-ext-old".into(), 9);
+    let _ = conv.merge_local_turns(
+        vec![
+            json!({"id":"agy-local-turn-0","status":"completed","turnStartedAtMs":1000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
+            json!({"id":"agy-local-turn-2","status":"completed","turnStartedAtMs":3000,"items":[{"id":"u-ext-new","type":"userMessage","content":[{"type":"text","text":"New"}]}]}),
+        ],
+        &[],
+        &[],
+    );
+    assert_eq!(conv.confirmed_input_steps.get("u0"), Some(&2));
+    assert!(
+        !conv.confirmed_input_steps.contains_key("u-ext-old"),
+        "T3：merge_local_turns 截断外部旧尾后必须清理已不存在的 u-ext-old 步号"
     );
 
     // 2. reconciled_session_usage：USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未落盘（空原生轮）时，
@@ -879,16 +932,23 @@ async fn agy_turn_usage_rejects_ambiguous_or_malformed_frames_and_preserves_lega
             json!({"prompt":"more","clientUserMessageId":"second"}),
             now_ms(),
         );
-    ag.confirm_steering_message(
-        AUDIT_THREAD_ID,
-        "audit",
-        "turn-1",
-        &message,
-        steering::SteeringConfirmMode::Direct {
+    let more_blocks = vec![json!({"type": "text", "text": "more"})];
+    ag.confirm_steering_message_with_boundary(steering::ConfirmSteeringRequest {
+        id: AUDIT_THREAD_ID,
+        native_id: "audit",
+        turn_id: "turn-1",
+        message: &message,
+        acp_text: Some("more"),
+        inline_files: &[],
+        dispatched_blocks: &more_blocks,
+        dispatched_at: now_ms(),
+        matched_step: None,
+        mode: steering::SteeringConfirmMode::Direct {
             require_active: true,
             confirm_by: "test",
         },
-    )
+        injected_side_boundary: false,
+    })
     .await
     .unwrap();
     ag.handle_session_update(AUDIT_THREAD_ID, &update).await;

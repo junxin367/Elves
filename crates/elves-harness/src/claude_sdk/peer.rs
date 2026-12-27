@@ -55,6 +55,9 @@ const GRACEFUL_EXIT: Duration = Duration::from_secs(40);
 /// 停止请求发出后最多等多久：CLI 通常几毫秒内回执并转为空闲；超过它既没有回执、会话也没有空闲，
 /// 就按“CLI 没有响应”处理，强制结束会话进程，让停止有确定的结果。
 const INTERRUPT_WAIT: Duration = Duration::from_secs(8);
+/// 停止前撤回未读异步引导（`cancel_async_message`）的单次控制回执等待上限；
+/// 停止入口最多并发等 1 秒即发 `interrupt`，未回执的撤回请求在中断后仍可在此窗口内收割晚到回执（阶段 0.6 返工 T10）。
+const CANCEL_ASYNC_TIMEOUT: Duration = Duration::from_secs(8);
 /// 强制结束 CLI 后等它退出的上限：宿主先 SIGTERM，再过 KILL_GRACE（5 秒）补 SIGKILL，这里多留余量。
 const FORCED_EXIT: Duration = Duration::from_secs(15);
 
@@ -121,7 +124,30 @@ type Reply = Result<Value, PeerError>;
 enum Link {
     Connecting,
     Attached,
-    Gone,
+    /// 宿主明确返回了 `host_exit`（没有宿主或 CLI 已退出）。
+    HostExited,
+    /// 宿主返回 `host_error`、通道未见 `host_exit` 即断开或接入超时（无法确认 CLI 是否退出）。
+    Disconnected,
+}
+
+/// 阶段 0.6 返工（T1）：唯一 CLI 存活判定结果。
+/// 只有通过 `attach_only` 接宿主且宿主明确回 `host_exit`（没有宿主时也是回这个）才算 `Exited`；
+/// 没有连接对象、连接断开、接入超时或宿主回 `host_error` 一律算 `Unknown`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CliAttachOutcome {
+    Alive,
+    Exited,
+    Unknown,
+}
+
+impl CliAttachOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            CliAttachOutcome::Alive => "alive",
+            CliAttachOutcome::Exited => "exited",
+            CliAttachOutcome::Unknown => "unknown",
+        }
+    }
 }
 
 struct Cli {
@@ -247,7 +273,7 @@ struct Inner {
     cli_pending: CliWaiters,
     /// 等待 `command_lifecycle: queued` 的消息，键是写入 CLI 的用户消息 UUID。
     acks: StdMutex<HashMap<String, oneshot::Sender<()>>>,
-    link: StdMutex<Link>,
+    link: StdMutex<(u64, Link)>,
     link_changed: Notify,
     reader: Mutex<Option<ReaderConn>>,
     /// 同一时间只重新启动一个读取器。
@@ -323,7 +349,7 @@ pub(super) fn start(
         cli_generation: AtomicU64::new(0),
         cli_pending: StdMutex::new(HashMap::new()),
         acks: StdMutex::new(HashMap::new()),
-        link: StdMutex::new(Link::Gone),
+        link: StdMutex::new((0, Link::Disconnected)),
         link_changed: Notify::new(),
         reader: Mutex::new(None),
         reader_restart: Mutex::new(()),
@@ -466,6 +492,7 @@ impl Inner {
         match request["subtype"].as_str().unwrap_or("") {
             "initialize" => self.initialize(request).await,
             "shared_sync" => self.sync().await,
+            "shared_attach" => self.attach_host().await,
             "get_task_output" | "stop_task" => self.shell_task_control(request).await,
             "shared_warm" => self.warm().await,
             "shared_send" => self.send(request).await,
@@ -475,6 +502,8 @@ impl Inner {
             "set_model" => self.set_model(request).await,
             "set_permission_mode" => self.set_permission_mode(request).await,
             "apply_flag_settings" => self.apply_flag_settings(request).await,
+            "cancel_async_message" => self.cancel_async_message(request).await,
+            "abandon_pending" => self.abandon_pending(request).await,
             "interrupt" => self.interrupt().await,
             "shared_edit_message" => self.edit_message(request).await,
             _ => Err(PeerError::plain("此原生 Claude 控制操作尚未适配", true)),
@@ -617,6 +646,19 @@ impl Inner {
         Ok(json!({"nativeSettings":self.settings_projection()}))
     }
 
+    /// 阶段 0.6 返工（T1）：可重复调用的只接入控制请求，仅以 `attach_only` 探测并接入已有宿主，绝不启动新 CLI。
+    async fn attach_host(self: &Arc<Self>) -> Reply {
+        let outcome = self.ensure_cli_attach_only().await;
+        if outcome == CliAttachOutcome::Alive {
+            self.emit_if_changed();
+        }
+        Ok(json!({
+            "cliState": outcome.as_str(),
+            "attached": outcome == CliAttachOutcome::Alive,
+            "nativeSettings": self.settings_projection(),
+        }))
+    }
+
     async fn initialize(self: &Arc<Self>, request: &Value) -> Reply {
         *lock(&self.initialize_request) = request.clone();
         let modes: Vec<String> = request["catalog"]["permissionModes"]
@@ -673,8 +715,8 @@ impl Inner {
         }
         let context = self.start_reader().await?;
         if request["attach"] == true {
-            // 重启前仍在执行的会话：接回已经在 WSL 内继续运行的宿主；没有就保持空闲，不启动新的 CLI。
-            let _ = self.ensure_cli(true).await;
+            // 重启前仍在执行或有待生效引导的会话：只接入已经在运行的宿主；没有宿主或暂时接不上都不启动新的 CLI。
+            let _ = self.ensure_cli_attach_only().await;
         }
         let mut catalog = request["catalog"].clone();
         catalog["contextConfiguration"] = context;
@@ -683,16 +725,41 @@ impl Inner {
 
     // ------------------------------------------------------------ CLI 连接
 
-    /// 确保与 CLI 的通道可用；返回是否已连上 CLI。`attach_only` 时只接入已有宿主。
-    async fn ensure_cli(self: &Arc<Self>, attach_only: bool) -> Result<bool, PeerError> {
-        self.ensure_cli_with_selection(attach_only, true).await
+    /// 阶段 0.6 返工（T1）：只接入已有宿主（绝不启动新 CLI），区分 Alive / Exited（仅 `host_exit`）/ Unknown。
+    async fn ensure_cli_attach_only(self: &Arc<Self>) -> CliAttachOutcome {
+        self.ensure_cli_with_selection(true, false)
+            .await
+            .unwrap_or(CliAttachOutcome::Unknown)
+    }
+
+    /// 基于当前对端内部链接状态判定 CLI 是否明确收到过 `host_exit`（用于已发出请求期间连接中断后的分类）。
+    fn current_cli_liveness(&self) -> CliAttachOutcome {
+        if self.alive() {
+            return CliAttachOutcome::Alive;
+        }
+        let current_gen = self.cli_generation.load(Ordering::Acquire);
+        let (link_gen, link) = *lock(&self.link);
+        if current_gen > 0 && link_gen == current_gen && link == Link::HostExited {
+            CliAttachOutcome::Exited
+        } else {
+            CliAttachOutcome::Unknown
+        }
+    }
+
+    /// 确保与 CLI 的通道可用；`attach_only` 时只接入已有宿主并返回三态结果。
+    async fn ensure_cli(
+        self: &Arc<Self>,
+        attach_only: bool,
+    ) -> Result<CliAttachOutcome, PeerError> {
+        self.ensure_cli_with_selection(attach_only, !attach_only)
+            .await
     }
 
     async fn ensure_cli_with_selection(
         self: &Arc<Self>,
         attach_only: bool,
         apply_selection: bool,
-    ) -> Result<bool, PeerError> {
+    ) -> Result<CliAttachOutcome, PeerError> {
         // 正在停止的 CLI 还没退净时不能去连它的宿主；等停止完成，启动期间也不让空闲回收等停止插进来。
         let _lifecycle = self.lifecycle.lock().await;
         let mut guard = self.cli.lock().await;
@@ -700,16 +767,30 @@ impl Inner {
             && self.alive()
             && !cli.writer.is_closed()
         {
-            return Ok(true);
+            return Ok(CliAttachOutcome::Alive);
         }
         guard.take();
         let mut spec = lock(&self.launch).clone();
         spec.attach_only = attach_only;
         // 用户要求继续优化冷启动：记录每次真实启动各阶段的耗时（只一行日志），下次用真实日志定位等待在哪一段。
         let started = Instant::now();
-        let io = self.backend.spawn_cli(&spec).await.map_err(|failure| {
-            PeerError::plain(format!("无法启动目标 Claude CLI：{failure}"), true)
-        })?;
+        let io = match self.backend.spawn_cli(&spec).await {
+            Ok(io) => io,
+            Err(failure) => {
+                if attach_only {
+                    diagnose(
+                        "attach_spawn_failed",
+                        &self.spec.native_id,
+                        json!({"error": failure.to_string()}),
+                    );
+                    return Ok(CliAttachOutcome::Unknown);
+                }
+                return Err(PeerError::plain(
+                    format!("无法启动目标 Claude CLI：{failure}"),
+                    true,
+                ));
+            }
+        };
         let spawned = started.elapsed();
         let generation = self.cli_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (writer, receiver) = mpsc::unbounded_channel();
@@ -720,7 +801,7 @@ impl Inner {
             guard: io.guard,
         });
         lock(&self.exit_detail).clear();
-        *lock(&self.link) = Link::Connecting;
+        *lock(&self.link) = (generation, Link::Connecting);
         if let Some(stderr) = io.stderr {
             tokio::spawn(drain_stderr(stderr));
         }
@@ -730,55 +811,97 @@ impl Inner {
             self.bump();
         }
         drop(guard);
-        // 先等到宿主的第一帧，再写任何请求：host_hello 说明接上了（或启动了）CLI；host_exit、host_error 或通道关闭说明没有。
+        // 先等到宿主的第一帧，再写任何请求：
+        // - host_hello -> Link::Attached（接上或启动了 CLI）
+        // - host_exit -> Link::HostExited（唯一可确认 CLI 已退出/无宿主的证据）
+        // - host_error / 通道断开 / 超时 -> 无法确认 CLI 是否退出（Unknown）
         // 宿主连接端在 host_hello 之前收到的内容不保证转交给 CLI（真实 WSL 联调时 initialize 因此丢过一次，白等 60 秒）。
-        let attached = tokio::time::timeout(ATTACH_TIMEOUT, async {
+        let link_result = tokio::time::timeout(ATTACH_TIMEOUT, async {
             loop {
                 let notified = self.link_changed.notified();
-                let link = *lock(&self.link);
+                let (cur_gen, link) = *lock(&self.link);
+                if cur_gen != generation {
+                    return Link::Disconnected;
+                }
                 match link {
                     Link::Connecting => notified.await,
-                    Link::Attached => return true,
-                    Link::Gone => return false,
+                    other => return other,
                 }
             }
         })
-        .await
-        .unwrap_or(false);
+        .await;
         let attached_at = started.elapsed();
-        if !attached {
-            if attach_only {
-                let _ = self.release_cli_for_generation(generation).await;
-                return Ok(false);
+        match link_result {
+            Ok(Link::Attached) => {}
+            Ok(Link::HostExited) => {
+                if attach_only {
+                    let _ = self.release_cli_for_generation(generation).await;
+                    return Ok(CliAttachOutcome::Exited);
+                }
+                let reason = self.explain_exit("Claude CLI 未能启动：宿主没有响应".into());
+                diagnose(
+                    "host_unavailable",
+                    &self.spec.native_id,
+                    json!({"reason":reason}),
+                );
+                self.on_cli_exit(generation, true).await;
+                return Err(PeerError::plain(reason, true));
             }
-            let reason = self.explain_exit("Claude CLI 未能启动：宿主没有响应".into());
-            diagnose(
-                "host_unavailable",
-                &self.spec.native_id,
-                json!({"reason":reason}),
-            );
-            self.on_cli_exit(generation).await;
-            return Err(PeerError::plain(reason, true));
+            Ok(Link::Disconnected) | Ok(Link::Connecting) | Err(_) => {
+                if attach_only {
+                    let _ = self.release_cli_for_generation(generation).await;
+                    let mut link = lock(&self.link);
+                    if link.0 == generation && link.1 == Link::Connecting {
+                        link.1 = Link::Disconnected;
+                    }
+                    return Ok(CliAttachOutcome::Unknown);
+                }
+                let reason = self.explain_exit("Claude CLI 未能启动：宿主没有响应".into());
+                diagnose(
+                    "host_unavailable",
+                    &self.spec.native_id,
+                    json!({"reason":reason}),
+                );
+                self.on_cli_exit(generation, false).await;
+                return Err(PeerError::plain(reason, true));
+            }
         }
         // 重新连接已有 CLI 时 initialize 也是安全的（实测第二次 initialize 返回同样的目录）。
-        let init_response = self
+        let init_response = match self
             .cli_control(
                 "initialize",
                 json!({"supportedDialogKinds":[],"promptSuggestions":false}),
                 CLI_CONTROL_TIMEOUT,
             )
             .await
-            .map_err(|failure| {
+        {
+            Ok(response) => response,
+            Err(failure) => {
                 diagnose(
                     "cli_init_failed",
                     &self.spec.native_id,
                     json!({"error":failure}),
                 );
-                PeerError::plain(
+                if attach_only {
+                    let outcome = {
+                        let (cur_gen, link) = *lock(&self.link);
+                        if cur_gen == generation && link == Link::HostExited {
+                            CliAttachOutcome::Exited
+                        } else {
+                            CliAttachOutcome::Unknown
+                        }
+                    };
+                    if outcome != CliAttachOutcome::Exited {
+                        self.on_cli_exit(generation, false).await;
+                    }
+                    return Ok(outcome);
+                }
+                return Err(PeerError::plain(
                     self.explain_exit(format!("Claude CLI 初始化失败：{failure}")),
                     true,
-                )
-            })?;
+                ));
+            }
+        };
         *lock(&self.cli_initialization) = Some(init_response);
         if !attach_only && let Some(ref launch_mode) = spec.permission_mode {
             self.state(|state| state.actual.permission_mode = launch_mode.clone());
@@ -798,7 +921,7 @@ impl Inner {
                     "totalMs":ms(started.elapsed()),"resumed":spec.resumed}),
             );
         }
-        Ok(true)
+        Ok(CliAttachOutcome::Alive)
     }
 
     /// CLI 重新启动后并行恢复用户在网页里选择的模型和思考深度。
@@ -1115,7 +1238,12 @@ impl Inner {
                 *lock(&self.cli_pid) = frame["pid"]
                     .as_u64()
                     .and_then(|pid| u32::try_from(pid).ok());
-                *lock(&self.link) = Link::Attached;
+                {
+                    let mut link = lock(&self.link);
+                    if link.0 == generation {
+                        link.1 = Link::Attached;
+                    }
+                }
                 self.link_changed.notify_waiters();
                 self.state(|state| state.set_alive(true, elves_core::now_ms()));
                 self.bump();
@@ -1130,7 +1258,7 @@ impl Inner {
                     &self.spec.native_id,
                     json!({"message":message}),
                 );
-                self.on_cli_exit(generation).await;
+                self.on_cli_exit(generation, false).await;
                 return;
             }
             Some("host_exit") => {
@@ -1153,7 +1281,7 @@ impl Inner {
                     );
                     *lock(&self.exit_detail) = detail;
                 }
-                self.on_cli_exit(generation).await;
+                self.on_cli_exit(generation, true).await;
                 return;
             }
             Some("control_response") => {
@@ -1230,6 +1358,9 @@ impl Inner {
     }
 
     async fn apply(self: &Arc<Self>, seen: Observed) {
+        if let Some(diag) = &seen.interrupt_diagnostic {
+            diagnose("interrupt_error_result", &self.spec.native_id, diag.clone());
+        }
         for signal in &seen.signals {
             let request = match signal {
                 Signal::Compacting(active) => json!({"subtype":"sdk_signal","compacting":active}),
@@ -1254,13 +1385,40 @@ impl Inner {
         }
     }
 
-    async fn on_cli_exit(self: &Arc<Self>, generation: u64) {
+    async fn on_cli_exit(self: &Arc<Self>, generation: u64, host_exited: bool) {
         if !self.release_cli_for_generation(generation).await {
             // 已经被更新的连接取代，旧连接的收尾不能影响新连接。
             return;
         }
+        let target_link = if host_exited {
+            Link::HostExited
+        } else {
+            Link::Disconnected
+        };
+        let first_exit = {
+            let mut link = lock(&self.link);
+            if link.0 != generation {
+                return;
+            }
+            match link.1 {
+                // 已确认收到过 host_exit：随后的通道 EOF 绝不能覆盖为 Disconnected，也不重复收尾。
+                Link::HostExited => false,
+                Link::Disconnected => {
+                    if host_exited {
+                        link.1 = Link::HostExited;
+                    }
+                    false
+                }
+                Link::Connecting | Link::Attached => {
+                    link.1 = target_link;
+                    true
+                }
+            }
+        };
+        if !first_exit {
+            return;
+        }
         *lock(&self.cli_pid) = None;
-        *lock(&self.link) = Link::Gone;
         self.link_changed.notify_waiters();
         self.state(|state| state.set_alive(false, elves_core::now_ms()));
         // 主动权限重启流程持有 `restarting` 期间由 `restart_for_permission` 在 `ensure_cli` 结束后统一结算，
@@ -1592,6 +1750,7 @@ impl Inner {
             // “引导”：当前工具调用完成后吸收这条消息；本轮已结束则作为下一轮。
             frame["priority"] = json!("next");
         }
+        let sent_at_ms = elves_core::now_ms();
         match self.deliver(&uuid, &frame).await {
             Ok(()) => {
                 lock(&self.launch).resumed = true;
@@ -1599,7 +1758,13 @@ impl Inner {
                     .reader_control(json!({"subtype":"sdk_delivered","uuid":uuid}))
                     .await;
                 self.emit_now();
-                Ok(json!({"nativeId":self.spec.native_id,"jobId":"","accepted":true}))
+                Ok(json!({
+                    "nativeId": self.spec.native_id,
+                    "jobId": "",
+                    "accepted": true,
+                    "nativeUuid": uuid,
+                    "sentAtMs": sent_at_ms,
+                }))
             }
             Err(failure) => {
                 if failure.not_sent {
@@ -1917,14 +2082,125 @@ impl Inner {
         Ok(json!({"nativeSettings":self.settings_projection()}))
     }
 
+    /// 阶段 0.6（0.6-2）与阶段 0.6 返工（T1）：停止前撤回尚未被 Claude CLI 消费的异步引导消息。
+    /// 已在真实 CLI 2.1.337 验证：未读撤回返回 `{"cancelled": true}` 并伴随 `command_lifecycle/cancelled`，
+    /// 已消费返回 `{"cancelled": false}`，撤回后发 `interrupt` CLI 保持存活且未读引导不再执行。
+    /// T1 约束：未接上宿主时绝不直接回报 `cliExited: true`，而是先经 `attach_only` 探测宿主——
+    /// 接回则真实撤回，仅收到 `host_exit` 才回报 `cliExited: true`，其余一律回报 `cliState: "unknown"`。
+    async fn cancel_async_message(self: &Arc<Self>, request: &Value) -> Reply {
+        let message_uuid = request["message_uuid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PeerError::new("EINVAL", "缺少待撤回的消息编号", true))?;
+        if !self.alive() {
+            match self.ensure_cli_attach_only().await {
+                CliAttachOutcome::Alive => {}
+                CliAttachOutcome::Exited => {
+                    return Ok(json!({
+                        "cancelled": false,
+                        "cliExited": true,
+                        "cliState": CliAttachOutcome::Exited.as_str(),
+                        "message_uuid": message_uuid,
+                    }));
+                }
+                CliAttachOutcome::Unknown => {
+                    return Ok(json!({
+                        "cancelled": false,
+                        "cliExited": false,
+                        "cliState": CliAttachOutcome::Unknown.as_str(),
+                        "unknown": true,
+                        "error": "尚未确认 Claude 宿主状态",
+                        "message_uuid": message_uuid,
+                    }));
+                }
+            }
+        }
+        match self
+            .cli_control_detailed(
+                "cancel_async_message",
+                json!({"message_uuid": message_uuid}),
+                CANCEL_ASYNC_TIMEOUT,
+            )
+            .await
+        {
+            Ok(val) => {
+                let cancelled = val["cancelled"] == true;
+                if cancelled {
+                    self.state(|state| state.mark_cancelled(message_uuid));
+                    self.bump();
+                }
+                Ok(json!({
+                    "cancelled": cancelled,
+                    "cliExited": false,
+                    "cliState": CliAttachOutcome::Alive.as_str(),
+                    "message_uuid": message_uuid,
+                }))
+            }
+            Err(CliControlError::Refused(msg)) => {
+                let liveness = self.current_cli_liveness();
+                Ok(json!({
+                    "cancelled": false,
+                    "cliExited": liveness == CliAttachOutcome::Exited,
+                    "cliState": liveness.as_str(),
+                    "refused": true,
+                    "error": msg,
+                    "message_uuid": message_uuid,
+                }))
+            }
+            Err(CliControlError::NotSent(msg) | CliControlError::Unknown(msg)) => {
+                let liveness = self.current_cli_liveness();
+                Ok(json!({
+                    "cancelled": false,
+                    "cliExited": liveness == CliAttachOutcome::Exited,
+                    "cliState": liveness.as_str(),
+                    "unknown": true,
+                    "error": msg,
+                    "message_uuid": message_uuid,
+                }))
+            }
+        }
+    }
+
+    /// 确认某条待生效引导未生效并退回排队区后，通知读取器清理其旧 `pending` 意图。
+    async fn abandon_pending(self: &Arc<Self>, request: &Value) -> Reply {
+        let uuid = request["uuid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PeerError::new("EINVAL", "缺少待清理的消息编号", true))?;
+        self.state(|state| state.forget_sent(uuid));
+        let _ = self
+            .reader_control(json!({"subtype": "sdk_abandon", "uuid": uuid}))
+            .await;
+        self.emit_if_changed();
+        Ok(json!({"abandoned": true, "uuid": uuid}))
+    }
+
     /// 停止当前执行。用户要求停止必须有确定的结果：不能再像 2026-11-25 那样等满 60 秒、
     /// 最后留下“送达状态未知”（那次 CLI 已在原生记录里写下中断标记，控制请求却一直没有回执）。
+    ///
+    /// 阶段 0.6 返工（T1）：未接上宿主时绝不能直接当作停止成功——必须先经 `attach_only` 接回宿主：
+    /// 接回则发出 `interrupt`；宿主明确回 `host_exit` 说明 CLI 确实不在；接不上则返回错误而非假成功。
     ///
     /// 发出 `interrupt` 后，CLI 回执、或会话转为空闲（CLI 自己报告，或进程已退出）任一出现就算停止成功；
     /// 等满 `INTERRUPT_WAIT` 仍两者皆无，说明 CLI 没有响应，强制结束会话进程（下次发送会用 --resume 接上）。
     async fn interrupt(self: &Arc<Self>) -> Reply {
         if !self.alive() {
-            return Ok(json!({"nativeSettings":self.settings_projection()}));
+            match self.ensure_cli_attach_only().await {
+                CliAttachOutcome::Alive => {}
+                CliAttachOutcome::Exited => {
+                    return Ok(json!({
+                        "nativeSettings": self.settings_projection(),
+                        "cliState": CliAttachOutcome::Exited.as_str(),
+                    }));
+                }
+                CliAttachOutcome::Unknown => {
+                    return Err(PeerError::new(
+                        "ESESSION",
+                        "尚未接上 Claude 宿主，无法确认停止是否生效",
+                        false,
+                    ));
+                }
+            }
         }
         if self.state(|state| state.compacting()) {
             // 压缩被中断：读取器据此在压缩结束时记为“已停止”而不是“待核对”。
@@ -1932,8 +2208,23 @@ impl Inner {
                 .reader_request(json!({"subtype":"sdk_signal","stopping":true}))
                 .await;
         }
+        // 阶段 0.6 返工（T7）：发出 `interrupt` 前记下当前正在执行的用户消息 UUID；
+        // 属于这些消息的错误 `result` 按中断处理、不生成 `sdk_turn_error`。若写入明确未送达则回滚。
+        let fallback_user = lock(&self.emitted_reader_users)
+            .last()
+            .map(|(uuid, _)| uuid.clone());
+        let interrupt_mark =
+            self.state(|state| state.mark_interrupt_requested(fallback_user.as_deref()));
         // 写入失败说明停止请求明确没有送达，原样报告；已写入才进入下面的等待。
-        let (id, receiver) = self.begin_cli_control("interrupt", json!({})).await?;
+        let (id, receiver) = match self.begin_cli_control("interrupt", json!({})).await {
+            Ok(pair) => pair,
+            Err(failure) => {
+                if failure.not_sent {
+                    self.state(|state| state.unmark_interrupt_requested(&interrupt_mark));
+                }
+                return Err(failure);
+            }
+        };
         let outcome = tokio::select! {
             response = receiver => Some(response),
             () = self.wait_idle() => None,
@@ -2263,7 +2554,7 @@ async fn read_cli(inner: Arc<Inner>, generation: u64, reader: Box<dyn AsyncRead 
             inner.on_cli_frame(generation, frame).await;
         }
     }
-    inner.on_cli_exit(generation).await;
+    inner.on_cli_exit(generation, false).await;
 }
 
 async fn read_reader(

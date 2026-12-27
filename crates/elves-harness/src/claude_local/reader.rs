@@ -3,7 +3,7 @@
 //! 通过 `tokio::io::duplex` 与 `claude_sdk::peer` 对话，使用完全相同的 NDJSON 控制帧协议，
 //! 无需启动外部 Python 进程，同时不阻塞 Tokio 异步调度线程。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -84,80 +84,6 @@ impl LocalSdkReader {
 
     pub(super) fn read_messages(&mut self) {
         self.session.read_messages();
-        let has_waiting = self
-            .session
-            .pending
-            .iter()
-            .any(|intent| LocalIntentRef::new(intent).native_uuid().is_some());
-        if !has_waiting {
-            return;
-        }
-        // 建立 uuid -> index 以及 absorbed queued_command 的 source_uuid -> index 映射。
-        let mut by_uuid: HashMap<String, usize> = HashMap::new();
-        for (idx, row) in self.session.all_messages.iter().enumerate() {
-            if let Some(u) = row.get("uuid").and_then(Value::as_str) {
-                by_uuid.insert(u.to_owned(), idx);
-            }
-        }
-        for (idx, row) in self.session.all_messages.iter().enumerate() {
-            if row.get("type").and_then(Value::as_str) == Some("user")
-                && row.get("uuid").and_then(Value::as_str).is_some()
-                && let Some(source) = row
-                    .get("attachment")
-                    .and_then(|a| a.get("source_uuid"))
-                    .and_then(Value::as_str)
-            {
-                by_uuid.entry(source.to_owned()).or_insert(idx);
-            }
-        }
-
-        let mut remaining_pending = Vec::with_capacity(self.session.pending.len());
-        let mut matched_updates: Vec<(String, Value)> = Vec::new();
-        for intent in self.session.pending.drain(..) {
-            let matched_uuid = LocalIntentRef::new(&intent)
-                .native_uuid()
-                .and_then(|nu| by_uuid.get(nu).copied())
-                .and_then(|idx| {
-                    self.session.all_messages[idx]
-                        .get("uuid")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-            if let Some(row_uuid) = matched_uuid {
-                if let Some(cid) = intent.get("clientUserMessageId").and_then(Value::as_str) {
-                    self.session
-                        .clients
-                        .insert(row_uuid.clone(), cid.to_owned());
-                }
-                matched_updates.push((row_uuid, intent));
-            } else {
-                remaining_pending.push(intent);
-            }
-        }
-        self.session.pending = remaining_pending;
-
-        if !matched_updates.is_empty() {
-            let mut msgs = std::mem::take(&mut self.session.messages);
-            for (row_uuid, intent) in matched_updates {
-                if let Some(row) = msgs
-                    .iter_mut()
-                    .find(|r| r.get("uuid").and_then(Value::as_str) == Some(row_uuid.as_str()))
-                {
-                    self.session.retain_web_images(row, Some(&intent));
-                } else if let Some(mut cloned) = self
-                    .session
-                    .all_messages
-                    .iter()
-                    .find(|r| r.get("uuid").and_then(Value::as_str) == Some(row_uuid.as_str()))
-                    .cloned()
-                {
-                    self.session.retain_web_images(&mut cloned, Some(&intent));
-                }
-            }
-            self.session.messages = msgs;
-            // 本分支已完成 clients 写入与 retain_web_images 补齐，同步刷新 last_clients_count 避免下次轮询冗余重选。
-            self.session.last_clients_count = self.session.clients.len();
-        }
     }
 
     fn expire_compaction(&mut self) {

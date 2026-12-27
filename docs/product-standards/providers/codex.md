@@ -38,4 +38,4 @@ Codex 主会话中，每个历史轮次的原始用户消息均可从原有编�
 
 ## 原生运行状态
 
-退出和升级时的执行判断见[托盘退出与安装升级](../clients/windows-workspace.md#托盘退出与安装升级)。运行中命令是否计入后台见[原生任务识别与计时](../sessions/conversation.md#原生任务识别与计时)，失败后操作见[错误提示与原位重试](../sessions/messaging.md#错误提示原位重试与暂停队列)。
+引导送达、待生效展示与退回排队遵循[一条消息的状态和位置](../sessions/messaging.md#一条消息的状态和位置)（Codex 以原生 `userMessage` 的 `clientId` 对齐待生效引导，所在轮次结束、会话空闲或 app-server 退出时按两遍完整核对决定归位或退回排队区）。退出和升级时的执行判断见[托盘退出与安装升级](../clients/windows-workspace.md#托盘退出与安装升级)。运行中命令是否计入后台见[原生任务识别与计时](../sessions/conversation.md#原生任务识别与计时)，失败后操作见[错误提示与原位重试](../sessions/messaging.md#错误提示原位重试与暂停队列)。

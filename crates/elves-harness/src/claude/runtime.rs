@@ -122,9 +122,18 @@ impl Claude {
         let catalog_key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
         // 在获取 sdk_catalog 前同步采样 catalog_epoch，避免后续异步检查期间发生 invalidate_models_cache 后旧目录复活。
         let epoch_before = self.catalog_store.epoch();
+        let test_backend_override = self
+            .sdk_backend_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let (catalog, catalog_epoch, catalog_from_cli) = {
             let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
-            let modes = crate::permissions::claude_modes(&c.config).await;
+            let modes = if test_backend_override.is_some() {
+                vec!["default".to_owned()]
+            } else {
+                crate::permissions::claude_modes(&c.config).await
+            };
             if eager_cli {
                 let fresh_cached = self
                     .sdk_catalogs
@@ -156,7 +165,9 @@ impl Claude {
         };
         // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
         // 接回自己宿主里仍在执行的 CLI 不受影响（WSL 按脚本路径识别，本机按 `--claude-host` / 当前进程识别）。
-        let backend: Arc<dyn sdk::Backend> = if c.config.is_local() {
+        let backend: Arc<dyn sdk::Backend> = if let Some(backend) = test_backend_override {
+            backend
+        } else if c.config.is_local() {
             {
                 let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
                 self.ensure_not_held_elsewhere(c).await?;
@@ -181,14 +192,15 @@ impl Claude {
             })
         };
         let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
-        // 重启前仍在执行（或有后台任务）的会话：接回 WSL 内继续运行的宿主；空闲会话不启动 CLI。
+        // 重启前仍在执行、有后台任务或存在待生效引导的会话：接回继续运行的宿主；空闲且无待生效引导的会话不启动 CLI。
         let attach = c.resumed
             && (c.active()
                 || matches!(
                     c.native_status["tempo"].as_str(),
                     Some("active" | "blocked")
                 )
-                || c.native_status["background"].is_string());
+                || c.native_status["background"].is_string()
+                || c.remote_queue.has_pending_steerings());
         let launch_permission_mode = if c.id.is_empty() {
             None
         } else {
@@ -705,9 +717,15 @@ impl Claude {
                         .finish(&id, Some(&detail), true, Some(&read_channel.generation))
                         .await;
                 }
-                // 进程读循环断开且无更新进程接替时，若会话已非活跃但仍残留待生效权限，立即离线转正并广播。
+                // 进程读循环断开且无更新进程接替时，若会话已非活跃但仍残留待生效权限，立即离线转正并广播；
+                // 若仍存在待生效引导，按阶段 0.6 返工（T1）启动后台核实（绝不把断线当 CLI 已退出，只经 attach_only 探测宿主）。
                 if !id.is_empty() && !replaced {
                     service.settle_pending_permission_on_disconnect(&id).await;
+                    if let Ok(conv) = service.conversation(&id).await
+                        && conv.remote_queue.has_pending_steerings()
+                    {
+                        service.spawn_verify_pending_steerings(id.clone());
+                    }
                 }
             }
         });
@@ -1537,20 +1555,19 @@ impl Claude {
                 // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
                 let view_time = now_ms();
                 let previous_view = c.view_at(view_time);
-                let was_perm_pending = previous_view["nativeSettings"]["changes"]["permissionMode"]
-                    ["state"]
-                    .as_str()
-                    == Some("pending");
+                let was_perm_pending =
+                    previous_view["nativeSettings"]["changes"]["permissionMode"]["state"].as_str()
+                        == Some("pending");
                 let prev_native_perm = previous_view["nativeSettings"]["permissionMode"]
                     .as_str()
                     .map(str::to_owned);
-                let prev_queued_perm_control = (c.native_control["settings"]["changes"]
-                    ["permissionMode"]["state"]
-                    .as_str()
-                    == Some("pending")
-                    && c.native_control["settings"]["changes"]["permissionMode"]["reason"].as_str()
-                        == Some("queued"))
-                .then(|| c.native_control.clone());
+                let prev_queued_perm_control =
+                    (c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+                        == Some("pending")
+                        && c.native_control["settings"]["changes"]["permissionMode"]["reason"]
+                            .as_str()
+                            == Some("queued"))
+                    .then(|| c.native_control.clone());
                 if frame["native_control"].is_object() {
                     c.native_control = frame["native_control"].clone();
                     c.apply_native_settings(&frame["native_control"]["settings"]);
@@ -1567,15 +1584,15 @@ impl Claude {
                             .unwrap_or_default(),
                     );
                 }
-                let now_perm_pending = c.native_control["settings"]["changes"]["permissionMode"]
-                    ["state"]
-                    .as_str()
-                    == Some("pending");
+                let now_perm_pending =
+                    c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+                        == Some("pending");
                 let next_native_perm = c.native_control["settings"]["permissionMode"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty());
                 let perm_settings_event = if (was_perm_pending && !now_perm_pending)
-                    || (next_native_perm.is_some() && prev_native_perm.as_deref() != next_native_perm)
+                    || (next_native_perm.is_some()
+                        && prev_native_perm.as_deref() != next_native_perm)
                 {
                     Some(json!({
                         "ok": true,
@@ -1594,16 +1611,28 @@ impl Claude {
                 let previous_queue = c.queue_snapshot(&self.epoch);
                 c.native_id = native_id.into();
                 c.native_status = frame["native_status"].clone();
-                if let Some(receipts)=frame["background_task_results"].as_array()
-                    && let Some(map)=c.native_status.as_object_mut() {
-                    map.insert("taskReceipts".into(),json!(receipts));
+                if let Some(receipts) = frame["background_task_results"].as_array()
+                    && let Some(map) = c.native_status.as_object_mut()
+                {
+                    map.insert("taskReceipts".into(), json!(receipts));
                 }
                 let usage_changed = c.token_usage != usage;
                 c.token_usage = usage.clone();
                 c.native_clients = native_clients;
                 let pending = frame["pending"].as_array().cloned().unwrap_or_default();
-                let naming_accepted = c.remote_queue.naming_confirmations(&c.native_clients, &pending);
-                c.remote_queue.reconcile(&c.native_clients, &pending);
+                let raw_messages = frame["messages"].as_array().map(Vec::as_slice);
+                let naming_accepted = c.remote_queue.naming_confirmations(
+                    &projected,
+                    &c.native_clients,
+                    &pending,
+                    raw_messages,
+                );
+                let pending_steerings_changed = c.remote_queue.reconcile(
+                    &mut projected,
+                    &c.native_clients,
+                    &pending,
+                    raw_messages,
+                );
                 let accepted: Vec<_> = pending
                     .into_iter()
                     .filter(|p| p["deliveryConfirmed"] != false)
@@ -1786,29 +1815,26 @@ impl Claude {
                     )
                     && !c.remote_queue.is_awaiting_compaction();
                 let needs_idle_permission_sync = c.has_idle_permission_sync_hint();
-                let mut view = c.view_at(view_time);
-                let changed = history_changed
+                let effective_history_changed = history_changed || pending_steerings_changed;
+                let view = c.view_at(view_time);
+                let changed = effective_history_changed
                     || previous_view != view
                     || previous_queue != c.queue_snapshot(&self.epoch);
                 // 没有变化时不整理发布内容：最近 20 轮的展示副本、全部轮次 ID 和计划都要遍历正文。
                 let update = changed.then(|| {
-                    for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
-                        if key != "ok" && key != "threadId" {
-                            view[key] = value.clone();
-                        }
-                    }
-                    // 状态或队列变化只带会话元数据；不让它们排在真正的压缩开始事件前占用手机带宽。
-                    let mut params = json!({"threadId":id,"thread":view,"turns":[],"metadataOnly":!history_changed});
-                    if history_changed {
-                        let recent_start = c.turns.len().saturating_sub(20);
-                        params["turns"] = json!(c.turns[recent_start..].iter()
-                            .filter(|t| changed_turns.contains(&t["id"])).map(|t| c.displayed_turn(t)).collect::<Vec<_>>());
-                        params["turnIds"] = json!(c.turns.iter().map(|t| &t["id"]).collect::<Vec<_>>());
-                        params["sessionPlan"] = tools::session_plan(&c.turns);
-                        params["completed"] = json!(completed);
-                    }
-                    params
+                    c.build_history_update_params(
+                        &self.epoch,
+                        view_time,
+                        effective_history_changed,
+                        &changed_turns,
+                        completed,
+                    )
                 });
+                // 阶段 0.6 返工（T1）：快照里 `sessionAlive == false` 绝不算 CLI 已退出，
+                // 仅作为触发信号交由后台经唯一 `check_cli_state`（`attach_only` 探测宿主）核实真实状态。
+                let needs_pending_steering_check = !generation.starts_with("native-history-")
+                    && c.native_status["sessionAlive"] == false
+                    && c.remote_queue.has_pending_steerings();
                 // 回退分支已消耗的用量只能在回退发生时由旧正文算出；写盘前崩溃可能让旧正文先于账本被替换，
                 // 所以账本变化时不等合并落盘（用户要求回退不能被当成消费撤销）。
                 let ledger_changed = c.spent_requests != spent_before;
@@ -1824,6 +1850,7 @@ impl Claude {
                     needs_compaction_restore,
                     needs_idle_permission_sync,
                     perm_settings_event,
+                    needs_pending_steering_check,
                 ))
             })
             .await?;
@@ -1839,6 +1866,7 @@ impl Claude {
             needs_compaction_restore,
             needs_idle_permission_sync,
             perm_settings_event,
+            needs_pending_steering_check,
         ) = update;
         if reverted || ledger_changed {
             self.flush_or_retry_later().await;
@@ -1931,6 +1959,9 @@ impl Claude {
             tokio::spawn(async move {
                 service.sync_pending_permission_background(&thread_id).await;
             });
+        }
+        if needs_pending_steering_check && let Some(service) = self.weak.upgrade() {
+            service.spawn_verify_pending_steerings(id.to_owned());
         }
         Ok(())
     }

@@ -1426,6 +1426,8 @@ impl Antigravity {
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
             last_turn_outcome: encode_cached_outcome(Value::Null),
+            confirmed_input_steps: BTreeMap::new(),
+            pending_steering_records: BTreeMap::new(),
             turns: SharedTurns::default(),
         };
 

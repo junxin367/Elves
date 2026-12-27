@@ -7400,3 +7400,2081 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
         );
     }
 }
+
+// ---- 阶段 0.6（0.6-2 / 0.6-3 / 0.6-6 / F5～F7）：Claude 发送与引导整条链路测试 ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockAttachOutcome {
+    Alive,
+    HostExit,
+    HostError,
+    Disconnect,
+}
+
+#[derive(Default)]
+struct SteeringMockState {
+    /// 发给假 CLI 的所有帧日志（含 user / control_request 等），用于验证调用顺序与次数。
+    cli_frames: Vec<Value>,
+    /// 指定哪些 native_uuid 尚未被 CLI 消费，收到 `cancel_async_message` 时返回 `cancelled: true`。
+    cancellable_uuids: std::collections::HashSet<String>,
+    /// 读取器当前持有的原生 JSONL 消息行（`messages`）。
+    native_messages: Vec<Value>,
+    /// 读取器当前的 `clients` 映射（`row_uuid -> client_id`）。
+    native_clients: serde_json::Map<String, Value>,
+    /// 读取器当前 `pending` 意图列表。
+    pending_intents: Vec<Value>,
+    /// 读取器是否处于存活连接中（供单测在 `cancel_async_message` 前主动断开 CLI）。
+    cli_exit_tx: Option<oneshot::Sender<()>>,
+    /// 假读取器主动向 peer 推送新快照的通道。
+    reader_push_tx: Option<mpsc::UnboundedSender<Value>>,
+    /// 假 CLI 主动向 peer 推送帧的通道。
+    cli_push_tx: Option<mpsc::UnboundedSender<Value>>,
+    /// `shared_sync` 第 N 次触发时自动向 `native_messages` 追加延迟落盘行（模拟记录晚 1 秒写入）。
+    delayed_on_sync: Option<(usize, Value, Option<(String, String)>)>,
+    sync_count: usize,
+    /// `attach_only` 请求依次返回的假宿主响应队列；为空时按 `host_exited` 决定回 `HostExit` 还是 `Alive`。
+    attach_script: std::collections::VecDeque<MockAttachOutcome>,
+    /// 记录收到的 `attach_only` 探测次数。
+    attach_attempts: usize,
+    /// CLI 触发 `host_exit` 后置为 true，使后续 `attach_only` 如实返回无宿主 `host_exit`。
+    host_exited: bool,
+    /// 收到 `interrupt` 时额外推一条 `result(is_error: true)` 诊断帧（供 T7 验证）。
+    interrupt_error_result: Option<String>,
+    /// 指定 `message_uuid` 收到 `cancel_async_message` 时异步延迟返回 `cancelled: true`（供 T10 并发撤回验证）。
+    delayed_cancels: HashMap<String, Duration>,
+    /// 指定 `message_uuid` 首次收到 `cancel_async_message` 时返回控制错误（模拟 Uncertain），第二次起走正常逻辑（供 R2 验证）。
+    fail_first_cancel_once: std::collections::HashSet<String>,
+    /// 撤回请求完成后立刻断开 CLI 通道（不发 `host_exit`，供 T10 中断失败场景验证）。
+    disconnect_after_cancel: bool,
+    /// 假 CLI 收到 `interrupt` 的时刻。
+    interrupt_seen_at: Option<Instant>,
+    /// 假 CLI 立即断开当前连接（不发 `host_exit`）的通道。
+    cli_drop_tx: Option<oneshot::Sender<()>>,
+}
+
+struct SteeringChainBackend {
+    native_id: String,
+    state: Arc<std::sync::Mutex<SteeringMockState>>,
+}
+
+fn build_steering_snapshot(native_id: &str, state: &SteeringMockState) -> Value {
+    json!({
+        "type": "shared_snapshot",
+        "native_id": native_id,
+        "job_id": "",
+        "native_status": { "tempo": "active" },
+        "messages": state.native_messages,
+        "history_head": format!("head-{}", state.native_messages.len()),
+        "retired_usage": [],
+        "clients": Value::Object(state.native_clients.clone()),
+        "pending": state.pending_intents,
+        "requests": {},
+        "updated_at": now_ms(),
+        "context_configuration": {},
+        "native_control": { "settings": {}, "commands": [] }
+    })
+}
+
+fn steering_duplex_io(writer: tokio::io::DuplexStream, reader: tokio::io::DuplexStream) -> sdk::Io {
+    sdk::Io {
+        writer: Box::new(writer),
+        reader: Box::new(reader),
+        stderr: None,
+        guard: Box::new(()),
+    }
+}
+
+async fn write_steering_frame(out: &mut tokio::io::DuplexStream, frame: &Value) {
+    use tokio::io::AsyncWriteExt;
+    let _ = out.write_all(format!("{frame}\n").as_bytes()).await;
+}
+
+impl SteeringChainBackend {
+    fn build_snapshot(&self, state: &SteeringMockState) -> Value {
+        build_steering_snapshot(&self.native_id, state)
+    }
+}
+
+fn mock_ctrl_ok(req_id: &Value, response: Value) -> Value {
+    json!({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":response}})
+}
+
+fn spawn_steering_io_loop<F>(
+    initial_frames: Vec<Value>,
+    mut exit_rx: Option<oneshot::Receiver<()>>,
+    mut drop_rx: Option<oneshot::Receiver<()>>,
+    mut push_rx: mpsc::UnboundedReceiver<Value>,
+    mut handler: F,
+) -> sdk::Io
+where
+    F: FnMut(Value) -> Vec<Value> + Send + 'static,
+{
+    let (writer, peer_in) = tokio::io::duplex(1 << 20);
+    let (mut peer_out, reader) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        for frame in &initial_frames {
+            write_steering_frame(&mut peer_out, frame).await;
+        }
+        let mut lines = BufReader::new(peer_in).lines();
+        loop {
+            let exit_fut = async {
+                if let Some(rx) = exit_rx.as_mut() {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let drop_fut = async {
+                if let Some(rx) = drop_rx.as_mut() {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = exit_fut => {
+                    write_steering_frame(
+                        &mut peer_out,
+                        &json!({"type":"host_exit","code":0,"error":"","stderr":""}),
+                    ).await;
+                    break;
+                }
+                _ = drop_fut => {
+                    break;
+                }
+                Some(pushed) = push_rx.recv() => {
+                    write_steering_frame(&mut peer_out, &pushed).await;
+                }
+                next = lines.next_line() => {
+                    let Ok(Some(text)) = next else { break; };
+                    let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue; };
+                    for reply in &handler(frame) {
+                        write_steering_frame(&mut peer_out, reply).await;
+                    }
+                    if drop_rx.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    steering_duplex_io(writer, reader)
+}
+
+#[async_trait::async_trait]
+impl sdk::Backend for SteeringChainBackend {
+    async fn spawn_cli(&self, spec: &sdk::CliSpec) -> anyhow::Result<sdk::Io> {
+        let state = self.state.clone();
+        if spec.attach_only {
+            let outcome = {
+                let mut st = state.lock().unwrap();
+                st.attach_attempts += 1;
+                st.attach_script.pop_front().unwrap_or(if st.host_exited {
+                    MockAttachOutcome::HostExit
+                } else {
+                    MockAttachOutcome::Alive
+                })
+            };
+            match outcome {
+                MockAttachOutcome::HostExit => {
+                    let (writer, _peer_in) = tokio::io::duplex(4096);
+                    let (mut peer_out, reader) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        write_steering_frame(
+                            &mut peer_out,
+                            &json!({"type":"host_exit","code":null,"error":"none","stderr":""}),
+                        )
+                        .await;
+                    });
+                    return Ok(steering_duplex_io(writer, reader));
+                }
+                MockAttachOutcome::HostError => {
+                    let (writer, _peer_in) = tokio::io::duplex(4096);
+                    let (mut peer_out, reader) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        write_steering_frame(
+                            &mut peer_out,
+                            &json!({"type":"host_error","code":"busy","message":"宿主暂不可接入"}),
+                        )
+                        .await;
+                    });
+                    return Ok(steering_duplex_io(writer, reader));
+                }
+                MockAttachOutcome::Disconnect => {
+                    let (writer, peer_in) = tokio::io::duplex(4096);
+                    let (peer_out, reader) = tokio::io::duplex(4096);
+                    drop((peer_in, peer_out));
+                    return Ok(steering_duplex_io(writer, reader));
+                }
+                MockAttachOutcome::Alive => {}
+            }
+        }
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let (push_tx, push_rx) = mpsc::unbounded_channel::<Value>();
+        {
+            let mut st = state.lock().unwrap();
+            st.cli_exit_tx = Some(exit_tx);
+            st.cli_drop_tx = Some(drop_tx);
+            st.cli_push_tx = Some(push_tx);
+        }
+        let state_for_exit = state.clone();
+        let (wrapped_exit_tx, wrapped_exit_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if exit_rx.await.is_ok() {
+                state_for_exit.lock().unwrap().host_exited = true;
+                let _ = wrapped_exit_tx.send(());
+            }
+        });
+        Ok(spawn_steering_io_loop(
+            vec![
+                json!({"type":"host_hello","pid":1,"state":"running"}),
+                json!({"type":"system","subtype":"session_state_changed","state":"running"}),
+            ],
+            Some(wrapped_exit_rx),
+            Some(drop_rx),
+            push_rx,
+            move |frame| {
+                let mut st = state.lock().unwrap();
+                st.cli_frames.push(frame.clone());
+                let mut replies = Vec::new();
+                match frame["type"].as_str() {
+                    Some("control_request") => {
+                        let req_id = &frame["request_id"];
+                        let req = &frame["request"];
+                        match req["subtype"].as_str().unwrap_or("") {
+                            "initialize" => replies.push(mock_ctrl_ok(
+                                req_id,
+                                json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]}],"commands":[]}),
+                            )),
+                            "cancel_async_message" => {
+                                let uuid = req["message_uuid"].as_str().unwrap_or("").to_owned();
+                                if st.fail_first_cancel_once.remove(&uuid) {
+                                    replies.push(json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "error",
+                                            "request_id": req_id,
+                                            "error": "transient_cancel_error"
+                                        }
+                                    }));
+                                } else if let Some(delay) = st.delayed_cancels.remove(&uuid) {
+                                    let cancelled = st.cancellable_uuids.remove(&uuid);
+                                    let push_tx = st.cli_push_tx.clone();
+                                    let req_id_owned = req_id.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(delay).await;
+                                        if let Some(tx) = push_tx {
+                                            if cancelled {
+                                                let _ = tx.send(json!({"type":"command_lifecycle","command_uuid":uuid,"state":"cancelled"}));
+                                            }
+                                            let _ = tx.send(mock_ctrl_ok(
+                                                &req_id_owned,
+                                                json!({"cancelled": cancelled, "message_uuid": uuid}),
+                                            ));
+                                        }
+                                    });
+                                } else {
+                                    let cancelled = st.cancellable_uuids.remove(&uuid);
+                                    if cancelled {
+                                        replies.push(json!({"type":"command_lifecycle","command_uuid":uuid,"state":"cancelled"}));
+                                    }
+                                    replies.push(mock_ctrl_ok(
+                                        req_id,
+                                        json!({"cancelled": cancelled, "message_uuid": uuid}),
+                                    ));
+                                    if st.disconnect_after_cancel {
+                                        st.disconnect_after_cancel = false;
+                                        if let Some(tx) = st.cli_drop_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                }
+                            }
+                            "interrupt" => {
+                                st.interrupt_seen_at = Some(Instant::now());
+                                replies.push(mock_ctrl_ok(req_id, json!({})));
+                                if let Some(err_msg) = st.interrupt_error_result.take() {
+                                    replies.push(json!({
+                                        "type": "result",
+                                        "subtype": "error_during_execution",
+                                        "is_error": true,
+                                        "result": err_msg
+                                    }));
+                                }
+                                replies.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+                            }
+                            _ => replies.push(mock_ctrl_ok(req_id, json!({}))),
+                        }
+                    }
+                    Some("user") => {
+                        replies.push(json!({"type":"command_lifecycle","command_uuid":frame["uuid"],"state":"queued"}));
+                    }
+                    _ => {}
+                }
+                replies
+            },
+        ))
+    }
+
+    async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<sdk::Io> {
+        let state = self.state.clone();
+        let backend_native = self.native_id.clone();
+        let (push_tx, push_rx) = mpsc::unbounded_channel::<Value>();
+        state.lock().unwrap().reader_push_tx = Some(push_tx);
+        Ok(spawn_steering_io_loop(
+            Vec::new(),
+            None,
+            None,
+            push_rx,
+            move |frame| {
+                let req_id = &frame["request_id"];
+                let req = &frame["request"];
+                let mut out = Vec::new();
+                let mut st = state.lock().unwrap();
+                match req["subtype"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        out.push(build_steering_snapshot(&backend_native, &st));
+                        out.push(mock_ctrl_ok(req_id, json!({"contextConfiguration":{}})));
+                    }
+                    "shared_sync" => {
+                        st.sync_count += 1;
+                        let trigger = st
+                            .delayed_on_sync
+                            .as_ref()
+                            .is_some_and(|(at, _, _)| st.sync_count >= *at);
+                        if trigger && let Some((_, row, client_map)) = st.delayed_on_sync.take() {
+                            st.native_messages.push(row);
+                            if let Some((row_uuid, cid)) = client_map {
+                                st.native_clients.insert(row_uuid, json!(cid));
+                                st.pending_intents
+                                    .retain(|p| p["clientUserMessageId"] != cid);
+                            }
+                        }
+                        out.push(build_steering_snapshot(&backend_native, &st));
+                        out.push(mock_ctrl_ok(req_id, json!({})));
+                    }
+                    "sdk_prepare" => {
+                        let text = req["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let intent = json!({
+                            "id": req["client_id"],
+                            "clientUserMessageId": req["client_id"],
+                            "text": text,
+                            "content": req["content"],
+                            "_nativeText": text,
+                            "_nativeUuid": req["uuid"],
+                            "deliveryConfirmed": false
+                        });
+                        st.pending_intents.push(intent.clone());
+                        out.push(json!({"type":"shared_delivery_intent","intent":intent}));
+                        out.push(mock_ctrl_ok(req_id, json!({"text":text})));
+                    }
+                    "sdk_delivered" => {
+                        let target = req["uuid"].as_str().unwrap_or("");
+                        for p in &mut st.pending_intents {
+                            if p["_nativeUuid"] == target {
+                                p["deliveryConfirmed"] = json!(true);
+                            }
+                        }
+                        out.push(build_steering_snapshot(&backend_native, &st));
+                        out.push(mock_ctrl_ok(req_id, json!({})));
+                    }
+                    "sdk_abandon" => {
+                        let target = req["uuid"].as_str().unwrap_or("");
+                        st.pending_intents.retain(|p| p["_nativeUuid"] != target);
+                        out.push(build_steering_snapshot(&backend_native, &st));
+                        out.push(mock_ctrl_ok(req_id, json!({})));
+                    }
+                    _ => out.push(mock_ctrl_ok(req_id, json!({}))),
+                }
+                out
+            },
+        ))
+    }
+}
+
+struct SteeringChainHarness {
+    _dir: tempfile::TempDir,
+    _auth_dir: tempfile::TempDir,
+    service: Arc<Claude>,
+    c: Conversation,
+    auth: HarnessAuthorization,
+    events: tokio::sync::broadcast::Receiver<Value>,
+    state: Arc<std::sync::Mutex<SteeringMockState>>,
+    backend: Arc<SteeringChainBackend>,
+}
+
+impl SteeringChainHarness {
+    async fn new() -> Self {
+        let (_dir, _auth_dir, service, mut c, auth, events) = subscribed_fixture().await;
+        // 注入短复核间隔（25ms），不改生产 1 秒默认值也不新增 cfg(test) 分叉。
+        service
+            .steering_recheck_interval_ms
+            .store(25, Ordering::Release);
+        c.shared = true;
+        c.native_status = json!({"tempo": "active", "state": "working", "sessionAlive": true});
+        c.turns.clear();
+        insert_conversation(&service, &c).await;
+
+        let state = Arc::new(std::sync::Mutex::new(SteeringMockState {
+            native_messages: vec![json!({
+                "type": "user",
+                "uuid": "native-u1",
+                "timestampMs": now_ms().saturating_sub(30_000),
+                "message": { "content": "首条正在执行的提问" }
+            })],
+            native_clients: serde_json::Map::from_iter([("native-u1".into(), json!("turn-1"))]),
+            ..SteeringMockState::default()
+        }));
+        let backend = Arc::new(SteeringChainBackend {
+            native_id: c.native_id.clone(),
+            state: state.clone(),
+        });
+        let (peer_writer, peer_reader) =
+            sdk::connect_with(backend.clone(), &c.native_id, true, Duration::from_secs(60));
+        let catalog = json!({
+            "models": [{"value": "test-model", "supportedEffortLevels": ["low"]}],
+            "commands": [],
+            "permissionModes": ["default"]
+        });
+        let process = service
+            .launch_io(
+                &c,
+                peer_writer,
+                peer_reader,
+                None,
+                None,
+                Some(catalog),
+                true,
+            )
+            .await
+            .unwrap();
+        let generation = process.channel.generation.clone();
+        service.processes.lock().await.insert(c.id.clone(), process);
+        service
+            .observed
+            .lock()
+            .await
+            .insert(c.id.clone(), generation);
+        // 等待初始快照同步完，使首轮 turn-1 已入内存且会话活跃。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(conv) = service.conversation(&c.id).await
+                    && conv.turns.iter().any(|t| t["id"] == "turn-1")
+                    && conv.native_status["tempo"] == "active"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("初始活跃轮次 turn-1 应同步就绪");
+        Self {
+            _dir,
+            _auth_dir,
+            service,
+            c,
+            auth,
+            events,
+            state,
+            backend,
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<Value> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    async fn steer_direct(&self, client_id: &str, prompt: &str) -> Value {
+        self.service
+            .command(
+                "send",
+                &json!({
+                    "threadId": self.c.id,
+                    "clientUserMessageId": client_id,
+                    "prompt": prompt,
+                    "sendMode": "steer"
+                }),
+                &self.auth,
+            )
+            .await
+            .unwrap()
+    }
+
+    fn last_cli_user_uuid_for_text(&self, text: &str) -> String {
+        let st = self.state.lock().unwrap();
+        st.cli_frames
+            .iter()
+            .rev()
+            .find(|f| {
+                f["type"] == "user" && f["message"]["content"][0]["text"].as_str() == Some(text)
+            })
+            .and_then(|f| f["uuid"].as_str())
+            .expect("CLI 应收到对应 user 帧")
+            .to_owned()
+    }
+
+    fn push_native_absorbed(
+        &self,
+        row_uuid: &str,
+        source_uuid: &str,
+        client_id: &str,
+        prompt: &str,
+    ) {
+        let snap = {
+            let mut st = self.state.lock().unwrap();
+            st.native_messages.push(json!({
+                "type": "user",
+                "uuid": row_uuid,
+                "timestampMs": now_ms(),
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "hostsOwnTurn": true,
+                    "source_uuid": source_uuid,
+                    "prompt": prompt
+                },
+                "message": { "content": prompt }
+            }));
+            st.native_clients
+                .insert(row_uuid.to_owned(), json!(client_id));
+            st.pending_intents
+                .retain(|p| p["clientUserMessageId"] != client_id);
+            self.backend.build_snapshot(&st)
+        };
+        let tx = self.state.lock().unwrap().reader_push_tx.clone().unwrap();
+        tx.send(snap).unwrap();
+    }
+
+    async fn sync_now(&self) {
+        let proc = self
+            .service
+            .processes
+            .lock()
+            .await
+            .get(&self.c.id)
+            .cloned()
+            .unwrap();
+        proc.control(json!({"subtype": "shared_sync"}), None)
+            .await
+            .unwrap();
+    }
+
+    async fn stop_and_read_queue(&self) -> Vec<Value> {
+        self.service
+            .command("stop", &json!({"threadId": self.c.id}), &self.auth)
+            .await
+            .unwrap();
+        self.service.queue(&self.c.id).await.unwrap()["queuedMessages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+
+/// 阶段 0.6（0.6-3 + 0.6-6 + P7/P10/P12）：
+/// 引导接收后、生效前，在 `claude/history/updated` 推送、HTTP 回执与读历史中均作为最后一轮带出
+/// `pendingSteering: true` 的 `userMessage`（`turnId == clientId`、`sentAtMs` 为交给 CLI 的时刻而非排队时刻），
+/// 且不再重复出现在可见排队区；原生记录到达后按原生编号对齐并去掉 `pendingSteering`。
+#[tokio::test]
+async fn claude_steering_0_6_3_push_history_receipt_and_native_promotion() {
+    let mut h = SteeringChainHarness::new().await;
+    // 先排队两条消息，并把 Q-steer 的排队创建时间回拨 2 分钟以验证 0.6-6（sentAtMs != created_at）。
+    for (id, prompt) in [("Q-steer", "先核对这段逻辑"), ("Q-keep", "继续排队")] {
+        let res = h
+            .service
+            .command(
+                "send",
+                &json!({"threadId": h.c.id, "clientUserMessageId": id, "prompt": prompt}),
+                &h.auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["deliveryState"], "queued");
+    }
+    let old_queue_created_at = now_ms().saturating_sub(120_000);
+    mutate_conversation(&h.service, &h.c.id, |conv| {
+        let mut raw = serde_json::to_value(&conv.remote_queue).unwrap();
+        for msg in raw["messages"].as_array_mut().into_iter().flatten() {
+            if msg["id"] == "Q-steer" {
+                msg["createdAt"] = json!(old_queue_created_at);
+            }
+        }
+        conv.remote_queue = serde_json::from_value(raw).unwrap();
+    })
+    .await;
+    h.drain_events();
+
+    let before_dispatch = now_ms();
+    let receipt = h
+        .service
+        .command(
+            "steerQueued",
+            &json!({"threadId": h.c.id, "messageId": "Q-steer"}),
+            &h.auth,
+        )
+        .await
+        .unwrap();
+    let events = h.drain_events();
+
+    // 1) HTTP 回执带齐 turnId / clientId / pendingSteering: true / sentAtMs（交给 CLI 时刻）。
+    assert_eq!(receipt["deliveryState"], "accepted");
+    assert_eq!(receipt["turnId"], "Q-steer");
+    assert_eq!(receipt["clientId"], "Q-steer");
+    assert_eq!(receipt["clientUserMessageId"], "Q-steer");
+    assert_eq!(receipt["pendingSteering"], true);
+    let sent_at_ms = receipt["sentAtMs"].as_u64().expect("回执必须带 sentAtMs");
+    assert!(
+        sent_at_ms >= before_dispatch && sent_at_ms > old_queue_created_at + 60_000,
+        "0.6-6：sentAtMs({sent_at_ms}) 必须是交给 CLI 的时刻而非排队时刻({old_queue_created_at})"
+    );
+
+    // 2) 推送先于回执到达：claude/history/updated 带出末尾待生效轮次且排队区已移除 Q-steer（防 P12）。
+    let history_push = events
+        .iter()
+        .rev()
+        .find(|ev| {
+            ev["method"] == "claude/history/updated"
+                && ev["params"]["metadataOnly"] == false
+                && ev["params"]["turns"]
+                    .as_array()
+                    .is_some_and(|turns| turns.iter().any(|t| t["id"] == "Q-steer"))
+        })
+        .expect("接收引导后必须在返回回执前推送带待生效轮次的 claude/history/updated");
+    assert_eq!(
+        history_push["params"]["turnIds"].as_array().unwrap().last(),
+        Some(&json!("Q-steer"))
+    );
+    let pushed_turn = history_push["params"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "Q-steer")
+        .unwrap();
+    let pushed_item = &pushed_turn["items"][0];
+    assert_eq!(pushed_item["type"], "userMessage");
+    assert_eq!(pushed_item["clientId"], "Q-steer");
+    assert_eq!(pushed_item["turnId"], "Q-steer");
+    assert_eq!(pushed_item["pendingSteering"], true);
+    assert_eq!(pushed_item["sentAtMs"], sent_at_ms);
+    let pushed_queue_ids: Vec<_> = history_push["params"]["thread"]["queuedMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(
+        pushed_queue_ids,
+        ["Q-keep"],
+        "P12：已接收引导不能留在可见排队区"
+    );
+
+    // 3) 生效前读历史接口与详情接口均带出待生效轮次。
+    let history_before = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        history_before["turnIds"].as_array().unwrap().last(),
+        Some(&json!("Q-steer"))
+    );
+    let hist_item = &history_before["data"][0]["items"][0];
+    assert_eq!(history_before["data"][0]["id"], "Q-steer");
+    assert_eq!(hist_item["clientId"], "Q-steer");
+    assert_eq!(hist_item["turnId"], "Q-steer");
+    assert_eq!(hist_item["pendingSteering"], true);
+    assert_eq!(hist_item["sentAtMs"], sent_at_ms);
+
+    // 4) 原生记录到达后按原生消息编号对齐并去掉 pendingSteering。
+    let native_uuid = h.last_cli_user_uuid_for_text("先核对这段逻辑");
+    h.push_native_absorbed("att-q-steer", &native_uuid, "Q-steer", "先核对这段逻辑");
+    h.sync_now().await;
+
+    let history_after = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    let q_turns: Vec<_> = history_after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["id"] == "Q-steer")
+        .collect();
+    assert_eq!(
+        q_turns.len(),
+        1,
+        "生效后 Q-steer 只能保留唯一原生轮次，不能重复"
+    );
+    assert!(
+        q_turns[0]["items"][0].get("pendingSteering").is_none(),
+        "生效后必须去掉 pendingSteering 标记"
+    );
+    assert_eq!(q_turns[0]["items"][0]["clientId"], "Q-steer");
+}
+
+/// 阶段 0.6（F5 + 0.6-2）：
+/// - 场景 1：停止时引导还没被 CLI 读到 -> 先发 `cancel_async_message`（返回 cancelled:true）再发 `interrupt`，
+///   间隔核对两遍原生记录确认未生效后，从待生效与正文移走并退回排队区原位标“已暂停”；
+/// - 场景 2a：停止时引导正好被 CLI 读到（`cancel_async_message` 返回 cancelled:false），原生记录晚写入 -> 保持待生效不退回，落盘后生效；
+/// - 场景 2b：停止瞬间 CLI 退出且原生记录延迟到第 2 遍核对才落盘 -> 第 2 遍核对命中后已生效，不退回排队区。
+#[tokio::test]
+async fn claude_steering_f5_stop_returns_unread_and_keeps_consumed_late_written() {
+    // 场景 1：队列 [Q1, Q2, Q3] 引导中间项 Q2，停止时未读撤回，退回原位 [Q1, Q2(已暂停), Q3]。
+    {
+        let mut h = SteeringChainHarness::new().await;
+        for (id, prompt) in [("Q1", "第一条"), ("Q2", "第二条引导"), ("Q3", "第三条")] {
+            h.service
+                .command(
+                    "send",
+                    &json!({"threadId": h.c.id, "clientUserMessageId": id, "prompt": prompt}),
+                    &h.auth,
+                )
+                .await
+                .unwrap();
+        }
+        h.service
+            .command(
+                "steerQueued",
+                &json!({"threadId": h.c.id, "messageId": "Q2"}),
+                &h.auth,
+            )
+            .await
+            .unwrap();
+        let uuid_q2 = h.last_cli_user_uuid_for_text("第二条引导");
+        h.state
+            .lock()
+            .unwrap()
+            .cancellable_uuids
+            .insert(uuid_q2.clone());
+        h.drain_events();
+
+        h.service
+            .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+            .await
+            .unwrap();
+
+        // 核对发送顺序：cancel_async_message 严格早于 interrupt。
+        assert_cancel_before_interrupt(&h.state, "停止前");
+
+        // Q2 从正文移走，退回排队区原位 [Q1, Q2, Q3] 且标“已暂停”。
+        let history = h
+            .service
+            .history(&json!({"threadId": h.c.id}))
+            .await
+            .unwrap();
+        assert!(
+            !history["turnIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Q2")),
+            "未生效的 Q2 撤回后必须从正文移走"
+        );
+        let queue = h.service.queue(&h.c.id).await.unwrap();
+        let queued = queue["queuedMessages"].as_array().unwrap();
+        let ids: Vec<_> = queued.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["Q1", "Q2", "Q3"], "Q2 必须退回排队区原位");
+        assert_eq!(queued[1]["paused"], true, "退回的 Q2 必须标为已暂停");
+        assert_eq!(queued[1]["remoteDeliveryState"], "queued");
+    }
+
+    // 场景 2a：停止时 cancel_async_message 返回 cancelled:false（CLI 已消费），原生记录稍后写入 -> 绝不退回，落盘后生效。
+    {
+        let h = SteeringChainHarness::new().await;
+        h.steer_direct("S-consumed", "已被CLI读到的引导").await;
+        let uuid_s = h.last_cli_user_uuid_for_text("已被CLI读到的引导");
+        // 不加入 cancellable_uuids，模拟 CLI 返回 cancelled: false。
+        h.service
+            .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+            .await
+            .unwrap();
+        let queue_mid = h.service.queue(&h.c.id).await.unwrap();
+        assert!(
+            queue_mid["queuedMessages"].as_array().unwrap().is_empty(),
+            "cancelled:false 说明已被 CLI 读取，绝不能退回排队区"
+        );
+        let hist_mid = h
+            .service
+            .history(&json!({"threadId": h.c.id}))
+            .await
+            .unwrap();
+        assert_eq!(hist_mid["data"][0]["id"], "S-consumed");
+        assert_eq!(hist_mid["data"][0]["items"][0]["pendingSteering"], true);
+
+        // 稍后原生记录写入，正式生效并去掉 pendingSteering。
+        h.push_native_absorbed("att-s-consumed", &uuid_s, "S-consumed", "已被CLI读到的引导");
+        h.sync_now().await;
+        let hist_done = h
+            .service
+            .history(&json!({"threadId": h.c.id}))
+            .await
+            .unwrap();
+        assert_eq!(hist_done["data"][0]["id"], "S-consumed");
+        assert!(
+            hist_done["data"][0]["items"][0]
+                .get("pendingSteering")
+                .is_none()
+        );
+    }
+
+    // 场景 2b：CLI 在停止瞬间退出（cliExited: true），原生记录晚到第 2 遍核对才落盘 -> 已生效，不退回排队区。
+    {
+        let h = SteeringChainHarness::new().await;
+        h.steer_direct("S-late", "晚落盘的引导").await;
+        let uuid_late = h.last_cli_user_uuid_for_text("晚落盘的引导");
+        // 模拟 CLI 退出，但原生 JSONL 在第 2 次 shared_sync 时才落盘写入。
+        {
+            let mut st = h.state.lock().unwrap();
+            let base_sync = st.sync_count;
+            st.delayed_on_sync = Some((
+                base_sync + 2,
+                json!({
+                    "type": "user",
+                    "uuid": "att-s-late",
+                    "timestampMs": now_ms(),
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "hostsOwnTurn": true,
+                        "source_uuid": uuid_late,
+                        "prompt": "晚落盘的引导"
+                    },
+                    "message": { "content": "晚落盘的引导" }
+                }),
+                Some(("att-s-late".into(), "S-late".into())),
+            ));
+            if let Some(tx) = st.cli_exit_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        h.service
+            .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+            .await
+            .unwrap();
+        let queue_after = h.service.queue(&h.c.id).await.unwrap();
+        assert!(
+            queue_after["queuedMessages"].as_array().unwrap().is_empty(),
+            "第 2 遍核对命中晚落盘的原生记录后，绝不能退回排队区"
+        );
+        let hist_after = h
+            .service
+            .history(&json!({"threadId": h.c.id}))
+            .await
+            .unwrap();
+        assert_eq!(hist_after["data"][0]["id"], "S-late");
+        assert!(
+            hist_after["data"][0]["items"][0]
+                .get("pendingSteering")
+                .is_none()
+        );
+    }
+}
+
+/// 阶段 0.6（F6 + 0.6-2）：连着引导两条完全相同文字的消息，CLI 只读到第一条就点停止 ->
+/// 第一条已生效保留在正文，第二条退回排队区标“已暂停”。
+#[tokio::test]
+async fn claude_steering_f6_duplicate_text_stop_keeps_consumed_first_and_returns_unread_second() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-dup-1", "完全相同的引导正文").await;
+    let uuid1 = h.last_cli_user_uuid_for_text("完全相同的引导正文");
+    h.steer_direct("S-dup-2", "完全相同的引导正文").await;
+    let uuid2 = h.last_cli_user_uuid_for_text("完全相同的引导正文");
+    assert_ne!(uuid1, uuid2);
+
+    // CLI 只读到了第一条 S-dup-1 并落盘，第二条 S-dup-2 尚未读到可撤回。
+    h.push_native_absorbed("att-dup-1", &uuid1, "S-dup-1", "完全相同的引导正文");
+    h.sync_now().await;
+    h.state.lock().unwrap().cancellable_uuids.insert(uuid2);
+
+    h.service
+        .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+        .await
+        .unwrap();
+
+    let history = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    let turn_ids = history["turnIds"].as_array().unwrap();
+    assert!(
+        turn_ids.contains(&json!("S-dup-1")),
+        "第一条已生效必须留在正文"
+    );
+    assert!(
+        !turn_ids.contains(&json!("S-dup-2")),
+        "第二条未生效必须从正文移走"
+    );
+    let dup1_turn = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "S-dup-1")
+        .unwrap();
+    assert!(dup1_turn["items"][0].get("pendingSteering").is_none());
+
+    let queue = h.service.queue(&h.c.id).await.unwrap();
+    let queued = queue["queuedMessages"].as_array().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["id"], "S-dup-2");
+    assert_eq!(queued[0]["paused"], true);
+}
+
+/// 阶段 0.6（F7 + 0.6-2）：本轮正常结束时引导还没被 CLI 读到 ->
+/// 按 2.1 规则不算 CLI 已放弃，保持待生效不退回、不重发，由 CLI 接着执行且只执行一次。
+#[tokio::test]
+async fn claude_steering_f7_normal_turn_end_keeps_unread_pending_and_runs_once() {
+    let h = SteeringChainHarness::new().await;
+    h.service
+        .command(
+            "send",
+            &json!({"threadId": h.c.id, "clientUserMessageId": "Q-after", "prompt": "后面的排队消息"}),
+            &h.auth,
+        )
+        .await
+        .unwrap();
+    h.steer_direct("S-f7", "本轮结束后由CLI接着执行的引导")
+        .await;
+    let uuid_f7 = h.last_cli_user_uuid_for_text("本轮结束后由CLI接着执行的引导");
+
+    // 模拟本轮（turn-1）正常结束：原生写入最终回答 + turn_duration，CLI 报 session_state_changed: idle（CLI 仍存活），
+    // 但 S-f7 尚未出现在原生 JSONL。
+    {
+        let snap = {
+            let mut st = h.state.lock().unwrap();
+            st.native_messages.push(json!({
+                "type": "assistant",
+                "uuid": "a-turn-1",
+                "nativeReplyTo": "native-u1",
+                "timestampMs": now_ms(),
+                "message": {
+                    "id": "msg-turn-1",
+                    "model": "test-model",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "第一轮正常回答完成"}]
+                }
+            }));
+            st.native_messages.push(json!({
+                "type": "system",
+                "uuid": "dur-turn-1",
+                "subtype": "turn_duration",
+                "timestampMs": now_ms(),
+                "durationMs": 500
+            }));
+            let mut s = h.backend.build_snapshot(&st);
+            s["native_status"] = json!({"tempo": "idle", "state": "idle", "sessionAlive": true});
+            s
+        };
+        let cli_tx = h.state.lock().unwrap().cli_push_tx.clone().unwrap();
+        cli_tx
+            .send(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+            .unwrap();
+        let reader_tx = h.state.lock().unwrap().reader_push_tx.clone().unwrap();
+        reader_tx.send(snap).unwrap();
+    }
+    h.sync_now().await;
+
+    // 反复触发队列调度，不得重发 S-f7，也不得越过 S-f7 提前发出 Q-after。
+    h.service.drain_remote_queues().await;
+    h.service.drain_remote_queues().await;
+    let user_send_count = h
+        .state
+        .lock()
+        .unwrap()
+        .cli_frames
+        .iter()
+        .filter(|f| {
+            f["type"] == "user"
+                && f["message"]["content"][0]["text"] == "本轮结束后由CLI接着执行的引导"
+        })
+        .count();
+    assert_eq!(user_send_count, 1, "F7：待生效引导绝不能被重复发给 CLI");
+    let queue_mid = h.service.queue(&h.c.id).await.unwrap();
+    let queued_ids: Vec<_> = queue_mid["queuedMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(
+        queued_ids,
+        ["Q-after"],
+        "F7：本轮正常结束不得将 S-f7 退回排队区"
+    );
+    let hist_mid = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    assert_eq!(hist_mid["data"][0]["id"], "S-f7");
+    assert_eq!(hist_mid["data"][0]["items"][0]["pendingSteering"], true);
+
+    // 随后 CLI 自己消费 S-f7 作为下一轮执行并写入原生 JSONL。
+    {
+        let snap = {
+            let mut st = h.state.lock().unwrap();
+            st.native_messages.push(json!({
+                "type": "user",
+                "uuid": uuid_f7,
+                "timestampMs": now_ms(),
+                "message": { "content": "本轮结束后由CLI接着执行的引导" }
+            }));
+            st.native_clients.insert(uuid_f7.clone(), json!("S-f7"));
+            st.pending_intents
+                .retain(|p| p["clientUserMessageId"] != "S-f7");
+            h.backend.build_snapshot(&st)
+        };
+        let reader_tx = h.state.lock().unwrap().reader_push_tx.clone().unwrap();
+        reader_tx.send(snap).unwrap();
+    }
+    h.sync_now().await;
+
+    let hist_final = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    assert_eq!(hist_final["data"][0]["id"], "S-f7");
+    assert!(
+        hist_final["data"][0]["items"][0]
+            .get("pendingSteering")
+            .is_none()
+    );
+}
+
+/// 阶段 0.6（2.1 节“疑似是它”认不出）：撤回核对时发现未归属的新增原生用户输入包含前 20 字但全文不同 ->
+/// 退回排队区原位标为“待核对”（`outcome-unknown`），不自动重发。
+#[tokio::test]
+async fn claude_steering_ambiguous_native_record_marks_unknown_without_auto_resend() {
+    let h = SteeringChainHarness::new().await;
+    let prompt = "请帮我完整核对这一段超过二十个字的引导正文并输出详细结论";
+    h.steer_direct("S-ambig", prompt).await;
+    let uuid_a = h.last_cli_user_uuid_for_text(prompt);
+    {
+        let mut st = h.state.lock().unwrap();
+        st.cancellable_uuids.insert(uuid_a);
+        // 写入一条未归属任何已知 client_id、包含前 20 字但全文不同的新增原生用户记录。
+        st.native_messages.push(json!({
+            "type": "user",
+            "uuid": "unmapped-ambig-row",
+            "timestampMs": now_ms(),
+            "message": { "content": "请帮我完整核对这一段超过二十个字的引导正文（已被改写）" }
+        }));
+    }
+    let queued = h.stop_and_read_queue().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["id"], "S-ambig");
+    assert_eq!(queued[0]["remoteDeliveryState"], "outcome-unknown");
+    assert_eq!(queued[0]["submission"]["status"], "outcome-unknown");
+    assert_eq!(queued[0]["canSendNow"], false);
+}
+
+/// 阶段 0.6 复验（C7 / M6）与阶段 0.6 返工（T1）：
+/// 1) Elves 重启加载带遗留 pending_steerings 的持久化会话时，不得在启动时标 released = true（重启不等于 CLI 退出）；
+/// 2) 对已释放（released=true）的引导，若首次原生同步失败，不放弃确认，由后台退避重试并在恢复后完成退回排队区。
+#[tokio::test]
+async fn claude_steering_c6_c7_m6_restart_and_sync_failure_retry_reconciles_to_completion() {
+    // 1) T1：持久化带待生效引导的会话，经 Claude::open_for_test 模拟重启，确认绝不提前标 released = true。
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-restart", "重启前尚未生效的引导").await;
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+    let reopened = Claude::open_for_test(&persisted_dir).unwrap();
+    let reopened_conv = reopened.conversation(&thread_id).await.unwrap();
+    let ps = reopened_conv
+        .remote_queue
+        .pending_steering("S-restart")
+        .expect("重启后待生效引导在核对完成前应保留在 pending_steerings");
+    assert!(
+        !ps.released,
+        "T1：Elves 重启不等于 CLI 已退出，不得将遗留待生效引导提前标为 released"
+    );
+
+    // 2) C7 / M6：对已撤回（released=true）的引导，先让 sync_native 失败 1 次再恢复成功，验证后台退避持续确认直到退回排队区标已暂停。
+    let h2 = SteeringChainHarness::new().await;
+    h2.steer_direct("S-retry", "同步失败后须退避重查的引导")
+        .await;
+    // 将进程通道暂时标为不存活且不提供真实 CLI 路径 -> 首次前台核对因 native_fast_reader 不可用返回 Ok(false)，
+    // 随后恢复进程存活让后台退避重查调 shared_sync 成功并退回排队区。
+    let proc = h2
+        .service
+        .processes
+        .lock()
+        .await
+        .get(&h2.c.id)
+        .cloned()
+        .unwrap();
+    proc.channel.live.store(false, Ordering::Release);
+    let settled_first = h2
+        .service
+        .reconcile_released_pending_steerings_locked(&h2.c.id, &["S-retry".to_owned()], Some(&proc))
+        .await
+        .unwrap();
+    assert!(
+        !settled_first,
+        "C7/M6：单次原生同步失败必须返回 Ok(false) 而不是静默完成"
+    );
+    h2.service.spawn_verify_pending_steerings(h2.c.id.clone());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // 恢复进程连接，后台退避重查应自动通过 shared_sync 完成两遍核对并退回排队区标已暂停
+    proc.channel.live.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let q = h2.service.queue(&h2.c.id).await.unwrap();
+            let list = q["queuedMessages"].as_array().cloned().unwrap_or_default();
+            if list
+                .iter()
+                .any(|m| m["id"] == "S-retry" && m["paused"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("C7/M6：原生同步恢复后，后台退避任务必须自动完成核对并退回排队区标已暂停");
+}
+
+/// T1 复用辅助：打开持久化目录、将待生效核对间隔缩短，并按 `attach_only = true` 接回假宿主。
+async fn reopen_and_attach_mock_host(
+    persisted_dir: &std::path::Path,
+    thread_id: &str,
+    backend: Arc<dyn sdk::Backend>,
+    trigger_sync: bool,
+) -> (Arc<Claude>, Conversation, Arc<Process>) {
+    let reopened = Claude::open_for_test(persisted_dir).unwrap();
+    reopened
+        .steering_recheck_interval_ms
+        .store(25, Ordering::Release);
+    let reopened_conv = reopened.conversation(thread_id).await.unwrap();
+    let (peer_writer, peer_reader) = sdk::connect_with(
+        backend,
+        &reopened_conv.native_id,
+        true,
+        Duration::from_secs(60),
+    );
+    let catalog = json!({
+        "models": [{"value": "test-model", "supportedEffortLevels": ["low"]}],
+        "commands": [],
+        "permissionModes": ["default"]
+    });
+    let proc = reopened
+        .launch_io(
+            &reopened_conv,
+            peer_writer,
+            peer_reader,
+            None,
+            None,
+            Some(catalog),
+            true,
+        )
+        .await
+        .unwrap();
+    reopened
+        .processes
+        .lock()
+        .await
+        .insert(thread_id.to_owned(), proc.clone());
+    if trigger_sync {
+        let _ = proc.control(json!({"subtype": "shared_sync"}), None).await;
+    }
+    (reopened, reopened_conv, proc)
+}
+
+/// 阶段 0.6 返工（T1，防退出重开误退回引导并执行两遍）：
+/// 退出再打开 Elves 时假宿主回“还在执行” -> 待生效引导绝不能被标 `released` 或退回排队区，
+/// 经 `reconnect()` 自动 `attach_only` 接回宿主后保持待生效，直至原生记录落盘。
+#[tokio::test]
+async fn t1_restart_host_alive_keeps_pending_steering_and_promotes_once() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t1-alive", "重启后宿主仍在执行的引导")
+        .await;
+    let uuid = h.last_cli_user_uuid_for_text("重启后宿主仍在执行的引导");
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+
+    let (reopened, reopened_conv, proc) =
+        reopen_and_attach_mock_host(&persisted_dir, &thread_id, h.backend.clone(), true).await;
+    let ps = reopened_conv
+        .remote_queue
+        .pending_steering("S-t1-alive")
+        .expect("重启加载后待生效引导应存在");
+    assert!(
+        !ps.released,
+        "T1：Elves 重启不等于 CLI 已退出，不得在启动时标 released"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let queue_mid = reopened.queue(&thread_id).await.unwrap();
+    assert!(
+        queue_mid["queuedMessages"].as_array().unwrap().is_empty(),
+        "T1：假宿主仍在执行时，待生效引导绝不能被退回排队区"
+    );
+    let conv_mid = reopened.conversation(&thread_id).await.unwrap();
+    assert!(
+        conv_mid
+            .remote_queue
+            .pending_steering("S-t1-alive")
+            .is_some(),
+        "T1：假宿主仍在执行时，引导必须保持待生效"
+    );
+
+    // 假 CLI 稍后消费该引导并写入原生记录，同步后正式生效。
+    assert_steering_promoted_after_sync(
+        &h,
+        &reopened,
+        &proc,
+        "att-t1-alive",
+        &uuid,
+        "S-t1-alive",
+        "重启后宿主仍在执行的引导",
+    )
+    .await;
+    assert!(
+        reopened.queue(&thread_id).await.unwrap()["queuedMessages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn assert_steering_promoted_after_sync(
+    h: &SteeringChainHarness,
+    reopened: &Arc<Claude>,
+    proc: &Arc<Process>,
+    assistant_uuid: &str,
+    user_uuid: &str,
+    item_id: &str,
+    text: &str,
+) {
+    h.push_native_absorbed(assistant_uuid, user_uuid, item_id, text);
+    let _ = proc.control(json!({"subtype": "shared_sync"}), None).await;
+    let hist = reopened
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    assert_eq!(hist["data"][0]["id"], item_id);
+    assert!(hist["data"][0]["items"][0].get("pendingSteering").is_none());
+}
+
+/// 阶段 0.6 返工（T1，防 CLI 真正退出时漏退回）：
+/// 重启后假宿主对 `attach_only` 明确回 `host_exit` -> 完整读两遍原生记录都没有才退回排队区标“已暂停”。
+#[tokio::test]
+async fn t1_restart_host_exited_verifies_twice_then_returns_paused() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t1-exit", "重启后宿主已退出的引导").await;
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+
+    // 假宿主已退出：后续 attach_only 均回 host_exit。
+    {
+        let mut st = h.state.lock().unwrap();
+        st.host_exited = true;
+        st.attach_attempts = 0;
+    }
+    let (reopened, reopened_conv, _proc) =
+        reopen_and_attach_mock_host(&persisted_dir, &thread_id, h.backend.clone(), true).await;
+    assert!(
+        !reopened_conv
+            .remote_queue
+            .pending_steering("S-t1-exit")
+            .unwrap()
+            .released,
+        "T1：启动加载本身不得把待生效引导标为 released，应由 attach_only 拿到 host_exit 判定"
+    );
+
+    wait_for_paused_queue_item(
+        &reopened,
+        &thread_id,
+        "S-t1-exit",
+        "T1：假宿主回 host_exit 后，两遍核对均未命中应退回排队区标已暂停",
+    )
+    .await;
+    assert!(
+        h.state.lock().unwrap().attach_attempts >= 1,
+        "必须实际经 attach_only 探测宿主"
+    );
+}
+
+/// 阶段 0.6 返工（T1，防临时接不上宿主误判为 CLI 退出）：
+/// 假宿主前两次接入失败（host_error、通道断开）第三次成功 -> 前两次期间保持待生效绝不退回，
+/// 后台按退避重试至第三次成功接回宿主，原生落盘后正式生效。
+#[tokio::test]
+async fn t1_restart_host_attach_fails_twice_then_succeeds_keeps_pending() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t1-retry", "前两次接不上第三次接上的引导")
+        .await;
+    let uuid = h.last_cli_user_uuid_for_text("前两次接不上第三次接上的引导");
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+
+    // 假宿主第 1 次回 host_error，第 2 次通道直接断开（无 host_exit），第 3 次成功回 host_hello + running。
+    {
+        let mut st = h.state.lock().unwrap();
+        st.host_exited = false;
+        st.attach_attempts = 0;
+        st.attach_script = std::collections::VecDeque::from([
+            MockAttachOutcome::HostError,
+            MockAttachOutcome::Disconnect,
+            MockAttachOutcome::Alive,
+        ]);
+    }
+    let (reopened, _reopened_conv, proc) =
+        reopen_and_attach_mock_host(&persisted_dir, &thread_id, h.backend.clone(), true).await;
+
+    // 等待后台自动重试直到第 3 次接入成功且会话恢复 sessionAlive == true。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let attempts = h.state.lock().unwrap().attach_attempts;
+            let conv = reopened.conversation(&thread_id).await.unwrap();
+            assert!(
+                reopened.queue(&thread_id).await.unwrap()["queuedMessages"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "T1：前两次接入失败期间绝不能退回排队区"
+            );
+            if attempts >= 3 && conv.native_status["sessionAlive"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("T1：前两次接入失败后应持续重试并在第三次成功接回宿主");
+
+    assert!(
+        reopened
+            .conversation(&thread_id)
+            .await
+            .unwrap()
+            .remote_queue
+            .pending_steering("S-t1-retry")
+            .is_some(),
+        "第三次接回宿主后引导仍应保持待生效"
+    );
+    assert_steering_promoted_after_sync(
+        &h,
+        &reopened,
+        &proc,
+        "att-t1-retry",
+        &uuid,
+        "S-t1-retry",
+        "前两次接不上第三次接上的引导",
+    )
+    .await;
+}
+
+fn assert_cancel_before_interrupt(state: &std::sync::Mutex<SteeringMockState>, ctx: &str) {
+    let subtypes: Vec<String> = state
+        .lock()
+        .unwrap()
+        .cli_frames
+        .iter()
+        .filter(|f| f["type"] == "control_request")
+        .filter_map(|f| f["request"]["subtype"].as_str().map(str::to_owned))
+        .collect();
+    let cancel_pos = subtypes
+        .iter()
+        .position(|s| s == "cancel_async_message")
+        .unwrap_or_else(|| panic!("{ctx}必须先接回宿主再发 cancel_async_message：{subtypes:?}"));
+    let interrupt_pos = subtypes
+        .iter()
+        .position(|s| s == "interrupt")
+        .unwrap_or_else(|| panic!("{ctx}必须先接回宿主再发 interrupt：{subtypes:?}"));
+    assert!(
+        cancel_pos < interrupt_pos,
+        "{ctx}撤回必须先于中断：{subtypes:?}"
+    );
+}
+
+/// 阶段 0.6 返工（T1，防点停止时未接上宿主漏发撤回与中断）：
+/// 点停止时对端尚未连上宿主，但宿主仍在运行 -> 必须先经 `attach_only` 接回宿主，
+/// 再发 `cancel_async_message` 与 `interrupt`，不得直接误判 CLI 已退出或跳过中断。
+#[tokio::test]
+async fn t1_stop_while_detached_reattaches_before_cancel_and_interrupt() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t1-stop", "断线期间仍在宿主里待生效的引导")
+        .await;
+    let uuid = h.last_cli_user_uuid_for_text("断线期间仍在宿主里待生效的引导");
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+
+    // 模拟对端刚启动时初次连接没接上（host_error），随后宿主恢复可接入且持有可撤回引导。
+    {
+        let mut st = h.state.lock().unwrap();
+        st.host_exited = false;
+        st.cli_frames.clear();
+        st.cancellable_uuids.insert(uuid.clone());
+        st.attach_script = std::collections::VecDeque::from([
+            MockAttachOutcome::HostError,
+            MockAttachOutcome::Alive,
+        ]);
+    }
+    let (reopened, _reopened_conv, _proc) =
+        reopen_and_attach_mock_host(&persisted_dir, &thread_id, h.backend.clone(), false).await;
+
+    reopened
+        .command("stop", &json!({"threadId": thread_id}), &h.auth)
+        .await
+        .unwrap();
+    assert_cancel_before_interrupt(&h.state, "T1 点停止时没接上");
+}
+
+/// 阶段 0.6 返工（T1，防 `reconnect()` / `runtime.rs:185` 漏接仅有待生效引导的会话，及无连接对象点停止）：
+/// 会话落盘快照呈 `tempo: idle` 但存在 `pending_steerings` 时，`reconnect()` 必须仍以 `attach_only = true` 接回宿主；
+/// 完全没有连接对象时点停止，也必须先经 `spawn` 接回宿主再撤回与中断。
+#[tokio::test]
+async fn t1_reconnect_and_unconnected_stop_attach_host_when_pending_steering_exists() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t1-reconn", "重启后仅凭 pending_steerings 接回宿主的引导")
+        .await;
+    let uuid = h.last_cli_user_uuid_for_text("重启后仅凭 pending_steerings 接回宿主的引导");
+    // 故意将持久化的 native_status 写成 idle 且把 turns 置为 completed，只留 pending_steerings 触发 attach。
+    mutate_conversation(&h.service, &h.c.id, |conv| {
+        conv.resumed = true;
+        conv.native_status = json!({"tempo": "idle", "state": "idle", "sessionAlive": false});
+        if let Some(t) = conv.turns.last_mut() {
+            t["status"] = json!("completed");
+        }
+    })
+    .await;
+    let persisted_dir = h._dir.path().to_path_buf();
+    let thread_id = h.c.id.clone();
+
+    let reopened = Claude::open_for_test(&persisted_dir).unwrap();
+    reopened
+        .steering_recheck_interval_ms
+        .store(25, Ordering::Release);
+    let reopened_conv = reopened.conversation(&thread_id).await.unwrap();
+    let catalog_key = format!(
+        "{}\n{}",
+        reopened_conv.config.instance_id(),
+        reopened_conv.linux_cwd
+    );
+    reopened.sdk_catalogs.lock().await.insert(
+        catalog_key,
+        (
+            Instant::now(),
+            json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]}],"commands":[]}),
+        ),
+    );
+    *reopened.sdk_backend_override.lock().unwrap() = Some(h.backend.clone());
+    *reopened.test_configured_claude_mode.lock().unwrap() = Some("default".into());
+    {
+        let mut st = h.state.lock().unwrap();
+        st.host_exited = false;
+        st.attach_attempts = 0;
+        st.cli_frames.clear();
+        st.cancellable_uuids.insert(uuid.clone());
+    }
+
+    // 1) 调用真实 reconnect()：即使持久化快照显示 idle，只要有待生效引导，必须以 attach_only 接回宿主并保持待生效。
+    reopened.reconnect();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let attempts = h.state.lock().unwrap().attach_attempts;
+            let has_proc = reopened.processes.lock().await.contains_key(&thread_id);
+            let conv = reopened.conversation(&thread_id).await.unwrap();
+            if attempts >= 1 && has_proc && conv.native_status["sessionAlive"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("T1：reconnect() 对存在待生效引导的会话必须以 attach_only 接回运行中的宿主");
+    // 等待 reconnect() 释放该会话锁，确保第 1 步彻底收尾后再进入第 2 步清空连接。
+    let _settle_lock = crate::keyed_locks::keyed_lock(&reopened.locks, &thread_id).await;
+    let _settle_guard = _settle_lock.lock().await;
+    drop(_settle_guard);
+    assert!(
+        reopened
+            .conversation(&thread_id)
+            .await
+            .unwrap()
+            .remote_queue
+            .pending_steering("S-t1-reconn")
+            .is_some(),
+        "宿主仍在执行时引导必须保持待生效"
+    );
+
+    // 2) 清空内存里的连接对象，模拟完全未连接状态下用户点停止：必须先自动 spawn 接回宿主，再撤回并中断。
+    reopened.processes.lock().await.remove(&thread_id);
+    {
+        let mut st = h.state.lock().unwrap();
+        st.cli_frames.clear();
+        st.attach_attempts = 0;
+    }
+    reopened
+        .command("stop", &json!({"threadId": thread_id}), &h.auth)
+        .await
+        .unwrap();
+    assert!(
+        h.state.lock().unwrap().attach_attempts >= 1,
+        "无连接对象时点停止必须先经 attach_only 接回宿主"
+    );
+    assert_cancel_before_interrupt(&h.state, "无连接对象时点停止");
+}
+
+/// 阶段 0.6 返工（T7，防点停止被 CLI 中断错误 result 渲染成红色失败）：
+/// 点过停止后收到错误 result（任意非特定诊断文案），不得生成 sdk_turn_error，
+/// 这一轮必须标为 interrupted 且无错误、侧栏不标红警告；随后开启的新一轮未点停止若出错仍照旧标 failed。
+#[tokio::test]
+async fn t7_error_result_after_stop_marks_interrupted_without_error() {
+    let h = SteeringChainHarness::new().await;
+    // 推送本轮正在执行的用户消息 UUID（通过 system/status: requesting 通知 state.rs）。
+    {
+        let cli_tx = h.state.lock().unwrap().cli_push_tx.clone().unwrap();
+        cli_tx
+            .send(json!({
+                "type": "system",
+                "subtype": "status",
+                "status": "requesting",
+                "user_message_uuids": ["native-u1"]
+            }))
+            .unwrap();
+        // 故意使用任意诊断文本，验证绝不靠匹配 ede_diagnostic 字样判断。
+        h.state.lock().unwrap().interrupt_error_result =
+            Some("arbitrary_interrupt_payload: stop_reason=tool_use".to_owned());
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    h.service
+        .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+        .await
+        .unwrap();
+    h.sync_now().await;
+
+    let (turn, detail) = fetch_latest_turn_and_detail(&h).await;
+    assert_eq!(
+        turn["status"], "interrupted",
+        "T7：点停止后收到的错误 result 必须标为 interrupted：{turn}"
+    );
+    assert!(
+        turn["error"].is_null(),
+        "T7：点停止后收到的错误 result 不能写入 turn.error：{turn}"
+    );
+    assert!(
+        turn["turnCompletedAtMs"].as_u64().is_some_and(|ms| ms > 0),
+        "T7/T6：停止轮次应记录结束时刻"
+    );
+    assert_eq!(
+        detail["thread"]["priority"]["error"], false,
+        "T7：点停止后侧栏不得标错误警告"
+    );
+
+    // 紧接着开始新一轮且未点停止，若收到错误 result，仍必须照旧标 failed 并展示错误，不能被上一次停止污染。
+    {
+        let mut st = h.state.lock().unwrap();
+        st.native_messages.push(json!({
+            "type": "user",
+            "uuid": "native-u2",
+            "timestampMs": now_ms(),
+            "message": {"content": "停止后的新一轮提问"}
+        }));
+        st.native_clients
+            .insert("native-u2".into(), json!("turn-2"));
+        let cli_tx = st.cli_push_tx.clone().unwrap();
+        push_mock_error_result_and_idle(&cli_tx, "native-u2", "API Error: 500 downstream failure");
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.sync_now().await;
+    let hist2 = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    assert_eq!(hist2["data"][0]["id"], "turn-2");
+    assert_eq!(hist2["data"][0]["status"], "failed");
+    assert_eq!(
+        hist2["data"][0]["error"]["message"],
+        "API Error: 500 downstream failure"
+    );
+}
+
+fn push_mock_error_result_and_idle(
+    cli_tx: &tokio::sync::mpsc::UnboundedSender<Value>,
+    user_uuid: &str,
+    error_message: &str,
+) {
+    for frame in [
+        json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "requesting",
+            "user_message_uuids": [user_uuid]
+        }),
+        json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": error_message
+        }),
+        json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+    ] {
+        cli_tx.send(frame).unwrap();
+    }
+}
+
+async fn fetch_latest_turn_and_detail(h: &SteeringChainHarness) -> (Value, Value) {
+    let hist = h
+        .service
+        .history(&json!({"threadId": h.c.id}))
+        .await
+        .unwrap();
+    let detail = h.service.detail_authorized(&h.c.id, None).await.unwrap();
+    (hist["data"][0].clone(), detail)
+}
+
+/// 阶段 0.6 返工（T7，对照验证没点停止时错误照旧显示）：
+/// 没点停止时收到错误 result 仍照旧标 failed 并展示错误，侧栏标错误警告。
+#[tokio::test]
+async fn t7_error_result_without_stop_still_marks_failed_with_error() {
+    let h = SteeringChainHarness::new().await;
+    {
+        let cli_tx = h.state.lock().unwrap().cli_push_tx.clone().unwrap();
+        push_mock_error_result_and_idle(&cli_tx, "native-u1", "API Error: 529 Overloaded");
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.sync_now().await;
+
+    let (turn, detail) = fetch_latest_turn_and_detail(&h).await;
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["error"]["message"], "API Error: 529 Overloaded");
+    assert_eq!(detail["thread"]["priority"]["error"], true);
+}
+
+/// 阶段 0.6 返工（T10，防停止时逐条串行撤回耗时过长及漏收割晚到回执）：
+/// 停止时多条引导必须同时撤回，最多等 1 秒即发 interrupt；1 秒内未等到回执的，中断以后继续核对并退回排队区。
+#[tokio::test]
+async fn t10_stop_cancels_concurrently_within_one_second_and_reconciles_late_cancel() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t10-1", "引导一").await;
+    let u1 = h.last_cli_user_uuid_for_text("引导一");
+    h.steer_direct("S-t10-2", "引导二").await;
+    let u2 = h.last_cli_user_uuid_for_text("引导二");
+    h.steer_direct("S-t10-3", "引导三").await;
+    let u3 = h.last_cli_user_uuid_for_text("引导三");
+    {
+        let mut st = h.state.lock().unwrap();
+        st.cancellable_uuids.insert(u1);
+        st.cancellable_uuids.insert(u2.clone());
+        st.cancellable_uuids.insert(u3.clone());
+        // u2、u3 各延迟 1.4 秒才返回 cancelled: true；串行要等 2.8 秒，并发 + 1 秒上限必须在 ~1 秒就发 interrupt。
+        st.delayed_cancels.insert(u2, Duration::from_millis(1_400));
+        st.delayed_cancels.insert(u3, Duration::from_millis(1_400));
+        st.interrupt_seen_at = None;
+    }
+
+    let started = Instant::now();
+    h.service
+        .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+        .await
+        .unwrap();
+    let interrupt_elapsed = h
+        .state
+        .lock()
+        .unwrap()
+        .interrupt_seen_at
+        .expect("必须发出 interrupt")
+        .saturating_duration_since(started);
+    assert!(
+        interrupt_elapsed < Duration::from_millis(1_350),
+        "T10：并发撤回最多等 1 秒就必须发 interrupt，实际等了 {interrupt_elapsed:?}"
+    );
+
+    // 迟到的 u2 / u3 撤回回执在中断后应继续核对并全部退回排队区标已暂停。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let q = h.service.queue(&h.c.id).await.unwrap();
+            let ids: Vec<String> = q["queuedMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["paused"] == true)
+                .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                .collect();
+            if ids.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("T10：1 秒内未等到回执的引导，中断后必须继续核对并退回排队区");
+}
+
+/// 阶段 0.6 返工（T10，防发中断报错时丢弃已撤回引导的核对）：
+/// 发 interrupt 报错时，已撤回的引导也必须先安排核对，再返回错误。
+#[tokio::test]
+async fn t10_stop_schedules_reconcile_even_when_interrupt_fails() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-t10-err", "撤回成功但随后中断报错的引导")
+        .await;
+    let uuid = h.last_cli_user_uuid_for_text("撤回成功但随后中断报错的引导");
+    {
+        let mut st = h.state.lock().unwrap();
+        st.cancellable_uuids.insert(uuid);
+        // 撤回返回 cancelled: true 后立刻断开连接（无 host_exit），且随后的 attach_only 回 HostError，
+        // 使紧接着的 interrupt 返回 Err。
+        st.disconnect_after_cancel = true;
+        st.attach_script = std::collections::VecDeque::from([MockAttachOutcome::HostError]);
+    }
+    let stop_res = h
+        .service
+        .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+        .await;
+    assert!(
+        stop_res.is_err(),
+        "中断在通道断开且接不上宿主时应返回错误：{stop_res:?}"
+    );
+
+    // 即便 interrupt 返回错误，已撤回的 S-t10-err 也必须已安排后台核对并退回排队区标已暂停。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let q = h.service.queue(&h.c.id).await.unwrap();
+            let list = q["queuedMessages"].as_array().cloned().unwrap_or_default();
+            if list
+                .iter()
+                .any(|m| m["id"] == "S-t10-err" && m["paused"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("T10：interrupt 报错前必须先安排好已撤回引导的核对");
+}
+
+/// 阶段 0.6 返工（T6 Claude 部分，防跨轮次误用下一条消息时间导致“用时 3小时”）：
+/// 只有并进当前轮次的 `queued_command` 引导才把上一轮的 `turnCompletedAtMs` 设成该引导的 `sentAtMs`；
+/// 上一轮已有自己的结束时间时不改；跨轮次普通用户消息绝不代填上一轮结束时间。
+#[test]
+fn t6_claude_only_merged_queued_command_sets_previous_turn_completed_at() {
+    let turns = project_shared_history(
+        &json!({
+            "native_status": {"tempo": "idle"},
+            "clients": {"u1": "c1", "u2": "c2", "u3": "c3"},
+            "messages": [
+                {"type": "user", "uuid": "u1", "timestampMs": 1_000, "message": {"content": "首轮"}},
+                {"type": "assistant", "uuid": "a1", "timestampMs": 4_000, "message": {"id": "m1",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo 1"}}]}},
+                {"type": "user", "uuid": "r1", "timestampMs": 5_000, "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "1"}]}},
+                {"type": "user", "uuid": "u2", "timestampMs": 15_000,
+                    "attachment": {"type": "queued_command", "source_uuid": "src-2"},
+                    "message": {"role": "user", "content": "并进来的引导"}},
+                {"type": "assistant", "uuid": "a2", "timestampMs": 20_000, "message": {"id": "m2",
+                    "content": [{"type": "text", "text": "完成"}]}},
+                {"type": "user", "uuid": "u3", "timestampMs": 10_820_000,
+                    "message": {"content": "三小时后的普通新消息"}}
+            ]
+        }),
+        "t6-test",
+    );
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns[0]["turnCompletedAtMs"], 15_000,
+        "T6：被 queued_command 引导截断的上一轮必须将其 turnCompletedAtMs 设为引导的 sentAtMs"
+    );
+    assert!(
+        turns[1]["turnCompletedAtMs"].is_null(),
+        "T6：跨轮次普通消息绝不能改写上一轮的 turnCompletedAtMs"
+    );
+
+    // 上一轮已有自己的 turnCompletedAtMs（turn_duration）时，不改写。
+    let with_existing = project_shared_history(
+        &json!({
+            "native_status": {"tempo": "idle"},
+            "clients": {"u1": "c1", "u2": "c2"},
+            "messages": [
+                {"type": "user", "uuid": "u1", "timestampMs": 1_000, "message": {"content": "首轮"}},
+                {"type": "system", "subtype": "turn_duration", "uuid": "d1", "timestampMs": 12_000, "durationMs": 11_000},
+                {"type": "user", "uuid": "u2", "timestampMs": 15_000,
+                    "attachment": {"type": "queued_command", "source_uuid": "src-2"},
+                    "message": {"role": "user", "content": "引导"}}
+            ]
+        }),
+        "t6-keep",
+    );
+    assert_eq!(
+        with_existing[0]["turnCompletedAtMs"], 12_000,
+        "T6：上一轮已有结束时间时不得被引导覆盖"
+    );
+}
+
+/// 阶段 0.6 返工（T16 Claude 部分，防出字途中点停止时实时正文短暂消失）：
+/// 流式出字途中点停止，先到 `status == "interrupted"`（含 T7 标了 `_nativeDone: true` 的快照）且缺正式正文条目时，
+/// 仍须完整叠加实时正文且状态标为 `interrupted`（非 `inProgress`）；正式条目到达时平滑接替不重复；
+/// 下一轮开始或新进程代次到达时清理旧预览，避免串轮。
+#[tokio::test]
+async fn t16_claude_interrupted_turn_keeps_live_preview_until_canonical_or_next_turn() {
+    let (_dir, _auth_dir, service, mut c, _auth, mut rx) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+    let proc = mock_passive_process("preview-t16");
+    service.processes.lock().await.insert(c.id.clone(), proc);
+
+    // 1) 流式出字
+    let mut frame = json!({
+        "native_id": c.native_id,
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "active", "state": "working", "sessionAlive": true},
+        "messages": [
+            {"type": "user", "uuid": "u1", "timestampMs": 1_000, "message": {"content": "请长回复"}}
+        ]
+    });
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+    service
+        .ingest_shared_preview(
+            &c.id,
+            "preview-t16",
+            &json!({
+                "native_user_id": "u1",
+                "message_id": "reply-t16",
+                "items": [{"index": 0, "text": "写到一半的流式回答"}]
+            }),
+        )
+        .await
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+
+    // 2) 停止后先到一份 interrupted 且带有 sdk_turn_interrupted（令 _nativeDone: true）但正式正文尚未落盘的快照
+    frame["native_status"] = json!({"tempo": "idle", "state": "idle", "sessionAlive": true});
+    frame["sdk_turn_interrupted"] = json!({"userUuids": ["u1"], "atMs": 1_800});
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+
+    // 确认该轮内部确实已带 _nativeDone: true，验证 SharedPreview::matches 不会因 _nativeDone 误拒叠加或误删 preview。
+    let conv_mid = service.conversation(&c.id).await.unwrap();
+    assert_eq!(conv_mid.turns.last().unwrap()["_nativeDone"], true);
+    assert!(
+        conv_mid.live_preview.is_some(),
+        "T16：interrupted 且 _nativeDone == true 时，正式条目未落盘前不得清掉 live_preview"
+    );
+
+    let hist_mid = service.history(&json!({"threadId": c.id})).await.unwrap();
+    assert_eq!(hist_mid["data"][0]["status"], "interrupted");
+    let mid_items = hist_mid["data"][0]["items"].as_array().unwrap();
+    assert_eq!(
+        mid_items.len(),
+        2,
+        "T16：停止后正式正文尚未落盘时，必须保留实时流式正文不消失：{mid_items:?}"
+    );
+    assert_eq!(mid_items[1]["id"], "reply-t16-0");
+    assert_eq!(mid_items[1]["text"], "写到一半的流式回答");
+    assert_eq!(
+        mid_items[1]["status"], "interrupted",
+        "T16：叠加到 interrupted 轮次的预览条目状态必须是 interrupted 而非 inProgress"
+    );
+
+    // 3) 0.16s 后正式条目落盘到达 -> 平滑接替不重复，live_preview 清理
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "assistant",
+        "uuid": "a1",
+        "timestampMs": 2_000,
+        "message": {"id": "reply-t16", "content": [{"type": "text", "text": "写到一半的流式回答（正式）"}]}
+    }));
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+    let hist_settled = service.history(&json!({"threadId": c.id})).await.unwrap();
+    let settled_items = hist_settled["data"][0]["items"].as_array().unwrap();
+    assert_eq!(
+        settled_items.len(),
+        2,
+        "T16：正式条目到达后不得重复出现两条正文"
+    );
+    assert_eq!(settled_items[1]["text"], "写到一半的流式回答（正式）");
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_none(),
+        "T16：同编号正式条目接替后应清理 live_preview"
+    );
+
+    // 4) 另一轮流式出字被停止且正式条目未到，随后下一轮 u3 开始 -> 必须清理旧预览不串轮
+    frame
+        .as_object_mut()
+        .unwrap()
+        .remove("sdk_turn_interrupted");
+    frame["clients"]["u2"] = json!("c2");
+    frame["native_status"] = json!({"tempo": "active", "state": "working", "sessionAlive": true});
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "user", "uuid": "u2", "timestampMs": 3_000, "message": {"content": "第二轮"}
+    }));
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+    service
+        .ingest_shared_preview(
+            &c.id,
+            "preview-t16",
+            &json!({
+                "native_user_id": "u2",
+                "message_id": "reply-t16-b",
+                "items": [{"index": 0, "text": "第二轮未落盘正文"}]
+            }),
+        )
+        .await
+        .unwrap();
+    frame["native_status"] = json!({"tempo": "idle", "state": "stopped", "sessionAlive": true});
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_some(),
+        "第二轮停止后应先保留预览"
+    );
+
+    // 开始第三轮 u3 -> 立刻清理第二轮残留预览
+    frame["clients"]["u3"] = json!("c3");
+    frame["native_status"] = json!({"tempo": "active", "state": "working", "sessionAlive": true});
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "user", "uuid": "u3", "timestampMs": 5_000, "message": {"content": "第三轮"}
+    }));
+    service
+        .ingest_shared(&c.id, "preview-t16", &frame)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_none(),
+        "T16：新轮次开始必须清理上一轮旧预览，避免串轮"
+    );
+    let hist_u3 = service.history(&json!({"threadId": c.id})).await.unwrap();
+    assert_eq!(hist_u3["data"][0]["id"], "c3");
+    assert_eq!(hist_u3["data"][0]["items"].as_array().unwrap().len(), 1);
+
+    // 5) 新 generation 接替进程并到达快照时同样清理旧预览
+    service
+        .ingest_shared_preview(
+            &c.id,
+            "preview-t16",
+            &json!({
+                "native_user_id": "u3",
+                "message_id": "reply-t16-c",
+                "items": [{"index": 0, "text": "第三轮未落盘正文"}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_some()
+    );
+    let next_proc = mock_passive_process("preview-t16-new-gen");
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), next_proc);
+    frame["native_status"] = json!({"tempo": "idle", "state": "stopped", "sessionAlive": true});
+    service
+        .ingest_shared(&c.id, "preview-t16-new-gen", &frame)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_none(),
+        "T16：新 generation 到达时必须清理旧代次预览"
+    );
+}
+
+async fn wait_for_paused_queue_item(
+    service: &Arc<Claude>,
+    thread_id: &str,
+    item_id: &str,
+    expect_msg: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let q = service.queue(thread_id).await.unwrap();
+            let list = q["queuedMessages"].as_array().cloned().unwrap_or_default();
+            if list
+                .iter()
+                .any(|m| m["id"] == item_id && m["paused"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect(expect_msg);
+}
+
+/// R2（只读 #2，防停止时 cancel_async_message 瞬错归为 Uncertain 且 CLI 保持存活后永久卡在正文）：
+/// 停止时第 1 次撤回报错归 Uncertain，随后 interrupt 成功且 CLI 保持 Alive，后台必须重试 cancel_async_message，
+/// 拿到 cancelled: true 后走两遍核对并退回排队区标“已暂停”。
+#[tokio::test]
+async fn r2_stop_uncertain_cancel_retries_while_cli_alive_and_returns_paused() {
+    let h = SteeringChainHarness::new().await;
+    h.steer_direct("S-r2", "首撤瞬错的引导").await;
+    let uuid = h.last_cli_user_uuid_for_text("首撤瞬错的引导");
+    {
+        let mut st = h.state.lock().unwrap();
+        st.fail_first_cancel_once.insert(uuid.clone());
+        st.cancellable_uuids.insert(uuid);
+    }
+    h.service
+        .command("stop", &json!({"threadId": h.c.id}), &h.auth)
+        .await
+        .unwrap();
+
+    wait_for_paused_queue_item(
+        &h.service,
+        &h.c.id,
+        "S-r2",
+        "R2：首撤 Uncertain 且 CLI 保持存活时，后台必须重试撤回并退回排队区标已暂停",
+    )
+    .await;
+    assert!(
+        h.service
+            .conversation(&h.c.id)
+            .await
+            .unwrap()
+            .remote_queue
+            .pending_steering("S-r2")
+            .is_none()
+    );
+}

@@ -570,10 +570,27 @@ export function liveThreadMatchesFingerprint(store?: any, serverThread?: any): a
     // 若本地已收到终态事件而服务端快照仍停在 inProgress，视为本地更新，无需降级重拉。
     if (!(isTerminalStatusType(localTurnStatus) && fp.latestTurnStatus === "inProgress")) return false;
   }
+  // 阶段 0.6-7（AGY P11）：前端补读不能只比对最后一轮，必须比对所有未结束轮次；
+  // 若本地仍有任一非末轮（或服务端已空闲/终态后的任一轮次）停留在未结束状态，必须触发历史补拉收敛，防止拆轮漏通知后停止按钮常亮。
+  const unfinishedLocalTurns: any = realTurns.filter((turn: any) => isActiveStatusType(statusTypeOf(turn?.status)));
+  const turnTerminal: any = isTerminalStatusType(fp.latestTurnStatus);
+  const serverStatusType: any = statusTypeOf(serverThread?.status);
+  const serverThreadIdle: any = Boolean(serverStatusType) && !isActiveStatusType(serverStatusType) && !serverThread?.passiveActiveTurnId;
+  if (unfinishedLocalTurns.length > 0) {
+    if (turnTerminal || serverThreadIdle) return false;
+    if (unfinishedLocalTurns.some((turn: any) => turn.id !== fp.latestTurnId)) return false;
+    if (Array.isArray(serverThread?.turns)) {
+      const serverTurnStatusById = new Map<any, any>(
+        serverThread.turns.filter((t: any) => t && typeof t.id === "string").map((t: any) => [t.id, statusTypeOf(t.status)]),
+      );
+      for (const unfinished of unfinishedLocalTurns) {
+        if (!isActiveStatusType(serverTurnStatusById.get(unfinished.id))) return false;
+      }
+    }
+  }
   const coreLocalItems: any = (Array.isArray(latestLocal.items) ? latestLocal.items : []).filter(
     (item: any) => !isEphemeralProjectionItem(item) && !isInlineMetaEventItem(item),
   );
-  const turnTerminal: any = isTerminalStatusType(fp.latestTurnStatus);
   const localTruncated: any = fp.truncatable === true || latestLocal.itemsComplete === false;
   if (!localTruncated && Number.isInteger(fp.latestItemCount)) {
     if (fp.latestItemCount > coreLocalItems.length) return false;
