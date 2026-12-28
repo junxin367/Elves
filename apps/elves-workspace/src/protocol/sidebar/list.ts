@@ -1,3 +1,4 @@
+import { copyText as copyClipboardTextFallback } from "@elves/ui/lib/clipboard";
 import { copySessionId as copyFormattedSessionId, formatSessionIdForCopy } from "../../../../../assets/harness/session-id-copy.js";
 import { readMainSessionState } from "../core/pane-registry";
 import { getPageLeaving, getSidebar, session, setSidebar } from "../core/state";
@@ -107,20 +108,12 @@ export interface WorkspaceSidebarListPriorityHostDeps {
   readonly markVisibleThreadRead?: (id?: string) => Promise<unknown> | unknown;
 }
 
-// 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/features/sidebar/list.js:92,666,728,826 & session-id-copy.js:127 & features/composer/drafts.js:286
+// 按 6072e9be6 恢复（LP-0017）并收口至统一剪贴板真源（UI-038）：旧位置 assets/harness/features/sidebar/list.js:92,666,728,826 & session-id-copy.js:127 & features/composer/drafts.js:286
 export function createWorkspaceSidebarListPriorityHostHooks(deps: WorkspaceSidebarListPriorityHostDeps = {}) {
-  const writeClipboard = async (text: string): Promise<boolean> => {
+  const copySidebarText = async (text: string): Promise<boolean> => {
     if (!text) return false;
     if (typeof deps.copyText === "function") return Boolean(await deps.copyText(text));
-    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    return false;
+    return copyClipboardTextFallback(text, { silent: true });
   };
   return {
     getActivePopup: () => {
@@ -135,8 +128,8 @@ export function createWorkspaceSidebarListPriorityHostHooks(deps: WorkspaceSideb
       if (typeof deps.threadHasUnsentDraft === "function") return Boolean(deps.threadHasUnsentDraft(id));
       return readStoredThreadHasUnsentDraft(id, deps.getScope?.() ?? privateInputScope(session));
     },
-    copyText: writeClipboard,
-    copySessionId: async (item?: any) => copyFormattedSessionId(item, { writeText: text => writeClipboard(text) }),
+    copyText: copySidebarText,
+    copySessionId: async (item?: any) => copyFormattedSessionId(item, { writeText: text => copySidebarText(text) }),
     applicationIcon: (target?: any) => (typeof deps.applicationIcon === "function" ? deps.applicationIcon(target) : null),
     reconcileSelectedThread: (row?: any) => deps.reconcileSelectedThread?.(row),
     markVisibleThreadRead: (id?: any) => Promise.resolve(deps.markVisibleThreadRead?.(id)),

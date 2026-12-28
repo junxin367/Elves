@@ -831,6 +831,80 @@ test("W-26 统一剪贴板模块（lib/clipboard.ts）：完整导出、降级�
   });
   assert.equal(schedClip?.plain, "", "仅选中 scheduledBadge 时纯文本须为空");
   assert.match(schedClip?.html || "", new RegExp(`data-elves-scheduled="1"[^>]*data-scheduled-at-ms="${futureMs}"`));
+
+  // S2：serializeRichSkillSelection 补齐 .inline-compact[data-elves-compact="1"] 序列化支持
+  const compactEl = makeChipEl(["inline-compact"], { "data-elves-compact": "1" }, "压缩");
+  const compactClip = clipboardLib.serializeRichSkillSelection({
+    collapsed: false,
+    cloneContents: () => ({
+      querySelector: () => compactEl,
+      childNodes: [compactEl],
+    }),
+  });
+  assert.equal(compactClip?.plain, "", "仅选中 inline-compact 时纯文本须为空");
+  assert.match(compactClip?.html || "", /data-elves-compact="1"/);
+
+  // S4：packages/elves-ui/src/index.ts 禁止通配导出或值级重导出加锁剪贴板原语
+  const uiIndexSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/index.ts"), "utf8");
+  assert.doesNotMatch(uiIndexSrc, /export\s+\*\s+from\s+["']\.\/lib\/clipboard["']/, "index.ts 禁止 export * from ./lib/clipboard 绕过加锁");
+  const uiIndexClipboardBlock = uiIndexSrc.match(/export\s*\{[\s\S]*?\}\s*from\s*["']\.\/lib\/clipboard["'];/)?.[0] ?? "";
+  assert.doesNotMatch(uiIndexClipboardBlock, /\b(?:isElvesClipboardHtml|mintClipboardHtml|writeClipboard)\b/, "index.ts 禁止值级重导出加锁函数");
+
+  // UI-038 Stage 1：验证 isElvesClipboardHtml / mintClipboardHtml / writeClipboard、silent 失败不弹默认通知与空 plain 富徽章复制
+  assert.equal(typeof clipboardLib.isElvesClipboardHtml, "function");
+  assert.equal(typeof clipboardLib.mintClipboardHtml, "function");
+  assert.equal(typeof clipboardLib.writeClipboard, "function");
+  assert.equal(clipboardLib.isElvesClipboardHtml(goalClip?.html), true);
+  assert.equal(clipboardLib.isElvesClipboardHtml(schedClip?.html), true);
+  assert.equal(clipboardLib.isElvesClipboardHtml("typescript"), false);
+  assert.equal(clipboardLib.mintClipboardHtml("<pre><code>x</code></pre>"), null);
+  assert.equal(await clipboardLib.writeClipboard({ kind: "plain", text: "" }, { silent: true }), false);
+
+  const defaultNotices = [];
+  clipboardLib.setClipboardNotifier((msg, isError) => defaultNotices.push({ msg, isError }));
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevItemDesc = Object.getOwnPropertyDescriptor(globalThis, "ClipboardItem");
+  try {
+    // 1) silent: true 且未传 notify 时复制失败不得触发默认错误通知
+    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true, writable: true });
+    const silentFail = await clipboardLib.writeClipboard({ kind: "plain", text: "fail" }, { silent: true });
+    assert.equal(silentFail, false);
+    assert.equal(defaultNotices.length, 0, "silent: true 且未传 notify 时失败分支不得弹出默认错误通知");
+
+    // 2) 富徽章空 plain（scheduledBadge）经 writeClipboard 正常写入 text/plain="" + text/html
+    const writtenItems = [];
+    class MockClipboardItem {
+      constructor(data) {
+        this.data = data;
+      }
+    }
+    Object.defineProperty(globalThis, "ClipboardItem", { value: MockClipboardItem, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        clipboard: {
+          async write(items) {
+            writtenItems.push(...items);
+          },
+          async writeText() {},
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    const mintedSched = clipboardLib.mintClipboardHtml(schedClip?.html);
+    assert.ok(mintedSched);
+    const badgeOk = await clipboardLib.writeClipboard({ kind: "elves-rich", plain: "", html: mintedSched }, { silent: true });
+    assert.equal(badgeOk, true, "空 plain 的合法富徽章必须允许 writeClipboard 写入");
+    assert.equal(writtenItems.length, 1);
+    assert.equal(await writtenItems[0].data["text/plain"].text(), "");
+    assert.equal(await writtenItems[0].data["text/html"].text(), mintedSched);
+  } finally {
+    clipboardLib.setClipboardNotifier(null);
+    if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    else delete globalThis.navigator;
+    if (prevItemDesc) Object.defineProperty(globalThis, "ClipboardItem", prevItemDesc);
+    else delete globalThis.ClipboardItem;
+  }
 });
 
 test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 规格守卫", () => {

@@ -4,6 +4,7 @@ import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "..
 import { isMissingThreadError } from "../../protocol/session/related";
 import { isThreadSliceActive, workspaceStores } from "../../stores";
 import { useThreadStructure } from "../../stores/threadStructure";
+import type { WorkspaceCopyCommands } from "../clipboard/workspaceCopyCommands";
 import { executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
 import {
   type ComposerModelCapability,
@@ -113,6 +114,7 @@ export interface SubagentSessionViewProps {
   readonly isAndroidContainer?: boolean;
   readonly transportConnected?: boolean;
   readonly onOpenIndependentWindow?: (path: string, line?: number | null) => void;
+  readonly copyCommands?: WorkspaceCopyCommands;
   readonly onCopyText?: (value: string) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   /** 按 6072e9be6 恢复（LP-0191）：旧位置 scripts/quote-references.test.mjs:2441；只读子智能体跨面板划词引用至主会话编辑区。 */
@@ -357,6 +359,7 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
     isDesktopClient = false,
     isAndroidContainer = false,
     transportConnected = true,
+    copyCommands,
     onCopyText,
     onQuoteMessage,
     inMobileFullScreen,
@@ -518,7 +521,10 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
     onOpenFile: (filePath, line) => onOpenFile?.(filePath, line ?? null),
     onOpenIndependentWindow: props.onOpenIndependentWindow,
     onQuoteFileMention: () => {},
-    onCopyText: text => onCopyText?.(text),
+    onCopyText: text => {
+      if (copyCommands) void copyCommands.copyPlainText(text);
+      else onCopyText?.(text);
+    },
     onShowNotice: (msg, isError) => props.onNotice?.(msg, isError),
   });
   const subagentScopeKey = threadId ? `${context.scopeKey}:subagent:${threadId}` : null;
@@ -594,8 +600,9 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
       inMobileFullScreen={inMobileFullScreen}
       collectedQuoteCount={collectedQuoteCount}
       onReturnToConversationFromMobileScreen={onReturnToConversationFromMobileScreen}
-      onCopyMessageText={text => onCopyText?.(text)}
-      onCopyCode={code => onCopyText?.(code)}
+      onCopySelection={copyCommands?.copySelection}
+      onCopyMessageText={copyCommands?.copyMessage}
+      onCopyCode={copyCommands?.copyCode}
       onOpenFileLink={onOpenFile ? (path, line, opts) => onOpenFile(path, line, opts?.projectId ?? undefined) : undefined}
       // P0-4 安全边界：远程网页/PWA 不传递宿主机默认浏览器回调，仅本机桌面端与 Android 容器保留该入口。
       onOpenBrowser={isDesktopClient || isAndroidContainer ? path => subagentFileMenu.openBrowser(path) : undefined}

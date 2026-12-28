@@ -136,6 +136,7 @@ export interface ReaderTabContentDispatcherProps {
   ) => void;
   readonly onDownloadFile?: (path: string) => void;
   readonly onCopyText?: (value: string) => void;
+  readonly onCopyCode?: (code: string, language?: string) => void;
   readonly onQuoteFileCode?: (quote: ReaderCodeQuotePayload) => void;
   readonly onQuoteDiffSelection?: (quote: DiffSelectionQuotePayload | null) => void;
   readonly onStopBackgroundTask?: (task: ReaderBackgroundTaskItem) => void;
@@ -183,6 +184,7 @@ export function ReaderTabContentDispatcher({
   onOpenExternalHtml,
   onDownloadFile,
   onCopyText,
+  onCopyCode,
   onQuoteFileCode,
   onQuoteDiffSelection,
   onStopBackgroundTask,
@@ -273,6 +275,7 @@ export function ReaderTabContentDispatcher({
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
           onCopyText={onCopyText}
+          onCopyCode={onCopyCode}
           onQuoteCode={onQuoteFileCode}
           onRefresh={hasFileLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
           onScrollTopChange={scrollTop => store.getState().setTabScrollTop(tab.id, scrollTop, scopeKey)}

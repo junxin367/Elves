@@ -1,4 +1,5 @@
-import { type ContextMenuItem, Icon, cn, copyRichContent, copyText } from "@elves/ui";
+import { type ContextMenuItem, Icon, cn } from "@elves/ui";
+import { copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";

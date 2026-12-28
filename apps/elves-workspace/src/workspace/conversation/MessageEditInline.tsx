@@ -1,4 +1,5 @@
 import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
+import { copyText } from "@elves/ui/lib/clipboard";
 import {
   type ChangeEvent,
   type FormEvent,
@@ -157,13 +158,7 @@ async function copyOnboardingCommandText(
   if (onCopyOnboardingCommand) {
     return Boolean(await onCopyOnboardingCommand(command));
   }
-  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-    return navigator.clipboard.writeText(command).then(
-      () => true,
-      () => false,
-    );
-  }
-  return false;
+  return copyText(command, { silent: true });
 }
 
 function useMessageEditEffects({

@@ -22,6 +22,7 @@ import {
   insertProseMirrorFileMentionAtRange,
   insertProseMirrorSkillAtSlash,
 } from "./prosemirrorPromptBridge";
+import type { PromptContextMenuHostElement } from "./prosemirrorPromptExtra";
 
 export const MAX_CODEX_SKILLS = 16;
 
@@ -91,6 +92,31 @@ export interface ApplyPastedMentionsOptions {
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onSetCompactMode?: (next: boolean) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
+}
+
+export type EditableProseMirrorPasteHost = PromptContextMenuHostElement;
+
+/**
+ * 通过 ProseMirror 宿主的 `setRangeText` 单事务插入纯文本（UI-038）：
+ * - 显式将 `captureSelectionRange()` 返回的 `{ pmFrom, pmTo }` 映射为 `{ from, to }`，避免前置 goalBadge 等原子节点旁退化偏移；
+ * - 强制携带 `syncSource: "user"` 驱动阶段 2 `composerDraftStore` 同步回写，`separateHistory: true` 支持单步 Ctrl+Z 撤回。
+ */
+export function insertPlainTextIntoProseMirrorHost(
+  pmHost: EditableProseMirrorPasteHost | null | undefined,
+  plainText: string,
+  pmRangeOverride?: { readonly from: number; readonly to: number } | null,
+): boolean {
+  const normalized = plainText.replace(/\r\n?/g, "\n");
+  if (!normalized || typeof pmHost?.setRangeText !== "function") return false;
+  const snap = pmRangeOverride === undefined ? (pmHost.captureSelectionRange?.() ?? null) : null;
+  const pmRange = pmRangeOverride !== undefined ? pmRangeOverride : snap ? { from: snap.pmFrom, to: snap.pmTo } : null;
+  pmHost.setRangeText(normalized, undefined, undefined, "end", {
+    pmRange,
+    separateHistory: true,
+    syncSource: "user",
+    inputType: "insertFromPaste",
+  });
+  return true;
 }
 
 export interface LocalPasteCoordinatorParams {
@@ -350,7 +376,7 @@ export function applyPastedInlineMentions(
   return { handled: true, notices };
 }
 
-/** 处理纯文本/HTML 粘贴：5,000 字符超长文本折叠与行内芯片还原（LP-0471 / LP-0553）。 */
+/** 处理纯文本/HTML 粘贴：5,000 字符超长文本折叠、行内芯片还原与 ProseMirror 纯文本保真兜底（LP-0471 / LP-0553 / UI-038）。 */
 export function handlePastedTextAndMentions(ctx: {
   readonly event: { readonly target?: EventTarget | null; preventDefault(): void };
   readonly plainText: string;
@@ -362,18 +388,28 @@ export function handlePastedTextAndMentions(ctx: {
   readonly consumeForcePlainPaste: () => boolean;
 }): boolean {
   const { event, plainText, html, canAttach, params, runGuarded, foldAsync, consumeForcePlainPaste } = ctx;
+  const normalizedPlain = plainText.replace(/\r\n?/g, "\n");
+  const rawTarget = event.target as (Node & { readonly closest?: (selector: string) => Element | null }) | null;
+  // 浏览器 contenteditable 粘贴事件 target 可能为 Text 节点（无 .closest），回退父元素并兜底取绑定宿主 pmHostRef，避免误落入丢引用的 fallback 分支。
+  const targetEl = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : (rawTarget as HTMLElement | null);
+  const pmHost = ((targetEl && typeof targetEl.closest === "function" ? targetEl.closest<HTMLElement>('[data-role="prosemirror-host"]') : null) ??
+    params.getPmHost?.() ??
+    null) as EditableProseMirrorPasteHost | null;
+
   const allowFiles = canAttach && (params.allowFileInputs ? params.allowFileInputs() : true);
-  if (plainText.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && params.isReading()) {
+  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && params.isReading()) {
     event.preventDefault();
     params.onAddAttachments([], "附件正在读取，请稍后再粘贴长文本");
     return true;
   }
-  if (plainText.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isDisabled() && !params.isLocked()) {
+  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isDisabled() && !params.isLocked()) {
     event.preventDefault();
     // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
     // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。（LP-0471 按 6072e9be6 恢复）
     const beforeValue = params.getText ? params.getText() : "";
     const selBefore = params.getSelection ? params.getSelection() : { start: beforeValue.length, end: beforeValue.length };
+    const pmSnapBefore = pmHost?.captureSelectionRange?.() ?? null;
+    const pmRangeBefore = pmSnapBefore ? { from: pmSnapBefore.pmFrom, to: pmSnapBefore.pmTo } : null;
     const pasteVersion = params.getVersion();
     const pasteQueuedEdit = params.getEditingQueued ? params.getEditingQueued() : undefined;
     const pasteEditingMessage = params.allowEdit?.() === true ? params.getEditingMessage?.() : null;
@@ -385,7 +421,7 @@ export function handlePastedTextAndMentions(ctx: {
         !params.isDisposed?.() &&
         !(params.getEditingQueued && params.getEditingQueued() !== pasteQueuedEdit) &&
         !(params.allowEdit?.() === true && params.getEditingMessage?.() !== pasteEditingMessage);
-      const res = await foldAsync(plainText, {
+      const res = await foldAsync(normalizedPlain, {
         allowFileInputs: allowFiles,
         existingAttachments: params.getAttachments(),
         unifiedStagedInputs: params.isUnifiedStaged?.(),
@@ -415,14 +451,23 @@ export function handlePastedTextAndMentions(ctx: {
       }
       const liveText = params.getText ? params.getText() : beforeValue;
       const sameText = liveText === beforeValue;
+      // 用户要求（UI-038）：前置 goalBadge 等原子节点旁异步折叠回退插入必须优先使用同步快照 pmRangeBefore 经 ProseMirror 精确落位，防止偏移。
+      if (sameText && pmRangeBefore && typeof pmHost?.setRangeText === "function") {
+        insertPlainTextIntoProseMirrorHost(pmHost, normalizedPlain, pmRangeBefore);
+        return;
+      }
       const liveSel = params.getSelection ? params.getSelection() : selBefore;
       const rawStart = sameText ? selBefore.start : liveSel.start;
       const rawEnd = sameText ? selBefore.end : liveSel.end;
-      params.onFallbackInsertText?.(plainText, {
-        start: Math.max(0, Math.min(rawStart, liveText.length)),
-        end: Math.max(0, Math.min(rawEnd, liveText.length)),
-        sameText,
-      });
+      if (params.onFallbackInsertText) {
+        params.onFallbackInsertText(normalizedPlain, {
+          start: Math.max(0, Math.min(rawStart, liveText.length)),
+          end: Math.max(0, Math.min(rawEnd, liveText.length)),
+          sameText,
+        });
+      } else if (typeof pmHost?.setRangeText === "function") {
+        insertPlainTextIntoProseMirrorHost(pmHost, normalizedPlain);
+      }
     });
     return true;
   }
@@ -431,13 +476,6 @@ export function handlePastedTextAndMentions(ctx: {
   const forcePlainPaste = consumeForcePlainPaste();
   if (!forcePlainPaste && !params.isDisabled() && !params.isReadOnly?.()) {
     const backend = params.getBackend ? params.getBackend() : "codex";
-    const rawTarget = event.target as (Node & { readonly closest?: (selector: string) => Element | null }) | null;
-    // 浏览器 contenteditable 粘贴事件 target 可能为 Text 节点（无 .closest），回退父元素并兜底取绑定宿主 pmHostRef，避免误落入丢引用的 fallback 分支。
-    const targetEl = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : (rawTarget as HTMLElement | null);
-    const pmHost =
-      (targetEl && typeof targetEl.closest === "function" ? targetEl.closest<HTMLElement>('[data-role="prosemirror-host"]') : null) ??
-      params.getPmHost?.() ??
-      null;
     const pasteOpts: ApplyPastedMentionsOptions = {
       pmHost,
       backend,
@@ -461,11 +499,30 @@ export function handlePastedTextAndMentions(ctx: {
       event.preventDefault();
       return true;
     }
-    const parsedSkills = parsePastedCodexSkills({ html, plain: plainText, backend });
+    const parsedSkills = parsePastedCodexSkills({ html, plain: normalizedPlain, backend });
     if (parsedSkills?.skills?.length && applyPastedCodexSkills(parsedSkills, pasteOpts).handled) {
       event.preventDefault();
       return true;
     }
+  }
+
+  // 用户要求（UI-038 + Elves Debug 实机空行闭环修复）：第 ⑤ 级 ProseMirror 纯文本保真兜底——
+  // 当剪贴板含非 Elves 芯片 HTML（脏语言名、<pre><code>、<br>、外部纯 HTML）、Ctrl/Cmd+Shift+V 强制纯文本粘贴（含空 plain 前置徽章 HTML），
+  // 或多行纯文本（normalizedPlain.includes("\n")）时，一律 preventDefault() 拦截：
+  // - 避免多行纯文本穿透进 ProseMirror 默认 clipboardTextParser（/(?:\r\n?|\n)+/）合并吞并连续空行（\n\n -> \n），对齐 6072e9be6 composer-editor-bindings.js:344-351；
+  // - 有非空纯文本时经 setRangeText（显式映射 pmRange + syncSource:"user" + separateHistory:true）单事务插入，空 plain 时直接返回 true 阻断内置 DOMParser；
+  // - 无 pmHost 或单行纯文本（无 html、非 forcePlainPaste、无换行）保持 return false 兼容 <textarea> 与协调器单测。
+  if (
+    !params.isDisabled() &&
+    !params.isReadOnly?.() &&
+    (Boolean(html) || forcePlainPaste || normalizedPlain.includes("\n")) &&
+    typeof pmHost?.setRangeText === "function"
+  ) {
+    event.preventDefault();
+    if (normalizedPlain.length > 0) {
+      return insertPlainTextIntoProseMirrorHost(pmHost, normalizedPlain);
+    }
+    return true;
   }
   return false;
 }

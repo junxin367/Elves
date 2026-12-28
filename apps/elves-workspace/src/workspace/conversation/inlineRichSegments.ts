@@ -4,6 +4,7 @@
 // 2. 供已发送用户消息全文复制（executeCopyTranscriptItem / 消息操作栏「复制」/ 右键「复制全文」）生成带 data-elves-* 元数据的
 //    text/html 剪贴板载荷，使复制后粘贴回编辑框无损恢复行内引用与标签。
 
+import { type ClipboardHtml, mintClipboardHtml } from "@elves/ui/lib/clipboard";
 import { compareInlineAtoms } from "../../protocol/composer/composer-rules";
 import {
   formatFileMentionToken,
@@ -363,7 +364,7 @@ export function hasRichChipSegment(segments: readonly InlineRichSegment[]): bool
 export function buildRichClipboardHtmlFromSegments(
   segments: readonly InlineRichSegment[],
   options: { readonly topQuotes?: readonly TopQuoteCard[] } = {},
-): string | null {
+): ClipboardHtml | null {
   if (!hasRichChipSegment(segments)) return null;
   let bodyHtml = "";
   for (const seg of segments) {
@@ -422,8 +423,8 @@ export function buildRichClipboardHtmlFromSegments(
     const topBlock = formatQuotesForCopy(serializeQuotesPayload(topQuotes));
     if (topBlock) {
       const escapedTop = escapeRichHtml(topBlock).replaceAll("\n", "<br>");
-      return bodyHtml ? `${escapedTop}<br><br>${bodyHtml}` : escapedTop;
+      return mintClipboardHtml(bodyHtml ? `${escapedTop}<br><br>${bodyHtml}` : escapedTop);
     }
   }
-  return bodyHtml;
+  return mintClipboardHtml(bodyHtml);
 }

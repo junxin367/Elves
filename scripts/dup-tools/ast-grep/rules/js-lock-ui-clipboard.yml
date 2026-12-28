@@ -1,0 +1,91 @@
+# 全站统一品牌剪贴板 HTML 校验、铸造与判别联合写入原语，唯一实现位于 packages/elves-ui/src/lib/clipboard.ts。
+id: js-lock-ui-clipboard
+language: JavaScript
+severity: error
+message: 这个函数已合并为唯一实现（packages/elves-ui/src/lib/clipboard.ts），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "assets/harness/**/*.js"
+  - "apps/elves/web/**/*.js"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/clipboard.ts"
+rule:
+  any:
+    - matches: js-function-definition
+      has:
+        field: name
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+---
+id: ts-lock-ui-clipboard
+language: TypeScript
+severity: error
+message: 这个函数已合并为唯一实现（packages/elves-ui/src/lib/clipboard.ts），不得在 TypeScript 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "apps/elves-management/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/clipboard.ts"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+---
+id: tsx-lock-ui-clipboard
+language: Tsx
+severity: error
+message: 这个函数已合并为唯一实现（packages/elves-ui/src/lib/clipboard.ts），不得在 Tsx 模块重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "apps/elves-management/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/clipboard.ts"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(isElvesClipboardHtml|mintClipboardHtml|writeClipboard)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"

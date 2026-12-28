@@ -1,5 +1,7 @@
-import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyRichContent, copyText as copyTextToClipboard } from "@elves/ui";
+import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner } from "@elves/ui";
+import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createWorkspaceCopyCommands } from "./clipboard/workspaceCopyCommands";
 import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
 import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
@@ -1043,10 +1045,10 @@ export function canSubmitMainPaneApproval(params: {
 export function dispatchMessageCopyText(
   value: string,
   handlers: {
-    readonly copyText: (text: string, richHtml?: string) => void;
+    readonly copyText: (text: string, richHtml?: ClipboardHtml) => void;
     readonly showNotice: (message: string, isError?: boolean) => void;
   },
-  richHtml?: string,
+  richHtml?: ClipboardHtml,
 ): boolean {
   if (!value || !value.trim()) {
     handlers.showNotice("这条消息没有可复制的文字");
@@ -4985,24 +4987,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     ],
   );
 
-  const copyText = useCallback(
-    (value: string, richHtml?: string) => {
-      if (!value) return;
-      const op = richHtml ? copyRichContent({ plain: value, html: richHtml }, { silent: true }) : copyTextToClipboard(value, { silent: true });
-      void op.then(
-        ok => showNotice(ok ? "已复制" : "无法复制，请手动选择内容。", !ok),
-        () => showNotice("无法复制，请手动选择内容。", true),
-      );
-    },
-    [showNotice],
-  );
-  // 按 6072e9be6 恢复（LP-0562）并保留行内引用/文件/技能富标签剪贴板 HTML：空文本消息点击复制触发明确中文提示「这条消息没有可复制的文字」。
-  const handleCopyMessageText = useCallback(
-    (value: string, _item?: unknown, richHtml?: string) => {
-      dispatchMessageCopyText(value, { copyText, showNotice }, richHtml);
-    },
-    [copyText, showNotice],
-  );
+  // 用户要求（UI-038 + 阶段 2 E11 重算门禁）：统一剪贴板命令契约仅依赖引用恒定的 showNotice，严禁捕获高频会话/草稿状态打穿子面板 memo。
+  const copyCommands = useMemo(() => createWorkspaceCopyCommands({ notify: showNotice }), [showNotice]);
 
   // 阶段 2-3 & 2-1：侧栏投影交由 ConnectedWorkspaceSidebar 独立订阅执行，根组件只维护必要回调。
   const projectSessionSidebar = useCallback(
@@ -6143,15 +6129,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
   }, [conversation, editingCapabilities.agyOnboardingTerminal, editingLocked, editingUnavailable, isDesktopClient, showNotice]);
 
-  const handleCopyEditingOnboardingCommand = useCallback(
-    async (command: string): Promise<boolean> => {
-      if (!command) return false;
-      const ok = await copyTextToClipboard(command).catch(() => false);
-      if (ok) showNotice("已复制", false);
-      return Boolean(ok);
-    },
-    [showNotice],
-  );
+  const handleCopyEditingOnboardingCommand = useCallback((command: string): Promise<boolean> => copyCommands.copyPlainText(command), [copyCommands]);
 
   const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader), [reader]);
   useEffect(() => {
@@ -6313,7 +6291,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         showNotice,
       });
     },
-    onCopyText: copyText,
+    onCopyText: text => void copyCommands.copyPlainText(text),
     onShowNotice: showNotice,
   });
 
@@ -8519,16 +8497,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 });
               }
             : undefined,
-          onCopyProjectPath: project => copyText((project.cwd ?? project.path)?.trim() || ""),
-          onCopyThreadCwd: thread => copyText(thread.cwd || ""),
+          onCopyProjectPath: project => void copyCommands.copyPlainText((project.cwd ?? project.path)?.trim() || ""),
+          onCopyThreadCwd: thread => void copyCommands.copyPlainText(thread.cwd || ""),
           // 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/session-id-copy.js:127；经统一封装按后端/WSL 格式化会话 ID 并拒绝不完整 ID。
           onCopyThreadSessionId: thread =>
             void copySessionId(thread, {
-              writeText: async text => {
-                const ok = await copyTextToClipboard(text).catch(() => false);
-                showNotice(ok ? "已复制" : "无法复制，请手动选择内容。", !ok);
-                return Boolean(ok);
-              },
+              writeText: text => copyCommands.copyPlainText(text),
             }),
           onRemoveThreadFromPriority: thread => void sidebar.clearRecentPriority([thread.id], { single: true, allowError: true }),
           onDeleteThread: thread => {
@@ -8627,7 +8601,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onDeleteQueued: withThread((tid, itemId: string) => notifyDockOutcome(approval.removeQueuedMessage(OWNER, tid, itemId), tid)),
           // 按 6072e9be6 恢复（LP-0646 / LP-0647 / LP-0648 / LP-0649）：接入待确认旧队列编辑核对、复制草稿、继续、结束与人工解锁闭环。
           onCheckQueuedEdit: withThread((tid, editId: string) => approval.checkQueuedMessageEdit(tid, editId)),
-          onCopyRecoveryDraft: draftText => void copyText(draftText),
+          onCopyRecoveryDraft: draftText => void copyCommands.copyPlainText(draftText),
           onResumeQueuedEdit: withThread((tid, editId: string) => approval.resumePendingQueuedMessageEdit(OWNER, tid, editId)),
           onDismissQueuedEdit: withThread((tid, editId: string) => approval.dismissQueuedMessageEdit(OWNER, tid, editId)),
           onManualUnlockQueuedEdit: withThread((tid, editId: string) => approval.manualUnlockQueuedMessageEdit(OWNER, tid, editId)),
@@ -9100,8 +9074,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           hasPendingReceipt: hasActivePendingReceipt,
           threadCapabilities: threadCapsRec ?? null,
           forkHistorySupported: threadCapsRec?.forkHistory !== false,
-          onCopyMessageText: handleCopyMessageText,
-          onCopyCode: copyText,
+          onCopyMessageText: copyCommands.copyMessage,
+          onCopyCode: copyCommands.copyCode,
+          onCopySelection: copyCommands.copySelection,
           onEditAndResend: item => {
             const extracted = extractEditableQuotesFromMessage(item);
             editDraftRef.current = { text: extracted.promptText, quotes: extracted.topQuotes };
@@ -9778,7 +9753,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             return `${root}${useBackslash ? "\\" : "/"}${useBackslash ? rel.replaceAll("/", "\\") : rel}`;
           },
           onRevokeHtmlPreviewLease: (leaseId, _url, reason) => void reader.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" }),
-          onCopyText: copyText,
+          onCopyText: text => void copyCommands.copyPlainText(text),
+          onCopyCode: copyCommands.copyCode,
+          onCopySelection: copyCommands.copySelection,
           onLoadOpenInApps: handleLoadOpenInApps,
           onPeekOpenInApps: handlePeekOpenInApps,
           onOpenInApp: (target, app) => {
@@ -9840,7 +9817,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                       )
                   : undefined
               }
-              onCopyText={copyText}
+              copyCommands={copyCommands}
+              onCopyText={text => void copyCommands.copyPlainText(text)}
               onNotice={showNotice}
               onSyncSideState={handleSyncSideState}
               onRegisterSidePane={handleRegisterSidePane}
@@ -9881,7 +9859,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                       )
                   : undefined
               }
-              onCopyText={copyText}
+              copyCommands={copyCommands}
+              onCopyText={text => void copyCommands.copyPlainText(text)}
               onNotice={showNotice}
               onQuoteMessage={!authState.readOnly ? aux.handleQuoteMessage : undefined}
               inMobileFullScreen={effectiveIsMobile}
@@ -9891,7 +9870,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             />
           ),
         }}
-        remoteAccessProps={{ isDesktopClient, adapter: remoteAccessAdapter, onNavigateBack: () => void handleSelectRoute("sessions") }}
+        remoteAccessProps={{
+          isDesktopClient,
+          adapter: remoteAccessAdapter,
+          onCopyText: value => copyCommands.copyPlainText(value, { silentSuccess: true, silentError: true }),
+          onNavigateBack: () => void handleSelectRoute("sessions"),
+        }}
         settingsProps={{ runtimeBridge: runtime.settingsRuntimeBridge, isMacPlatform: osPlatform === "macos", onRegisterLeaveGuard: registerLeaveGuard }}
       />
 

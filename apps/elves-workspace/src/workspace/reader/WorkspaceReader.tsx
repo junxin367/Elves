@@ -1,4 +1,5 @@
 import { type ContextMenuPoint, StateBlock, StateStage, cn, pulseEnteringAttribute } from "@elves/ui";
+import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
@@ -236,6 +237,8 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   renderSideSession?: (ctx: ReaderSessionSlotContext) => ReactNode;
   renderSubagent?: (ctx: ReaderSessionSlotContext) => ReactNode;
   onCopyText?: (value: string) => void;
+  onCopyCode?: (code: string, language?: string) => void;
+  onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void;
   onWidthChange?: (widthPx: number) => void;
   onOpenChange?: (open: boolean) => void;
   onLockScrollAnchor?: (token: number) => void;
@@ -303,6 +306,8 @@ export function WorkspaceReader({
   renderSideSession,
   renderSubagent,
   onCopyText,
+  onCopyCode,
+  onCopySelection,
   onWidthChange,
   onOpenChange,
   onLockScrollAnchor,
@@ -967,6 +972,7 @@ export function WorkspaceReader({
       onOpenExternalHtml={onOpenExternalHtml}
       onDownloadFile={onDownloadFile}
       onCopyText={onCopyText}
+      onCopyCode={onCopyCode}
       onQuoteFileCode={onQuoteFileCode}
       onQuoteDiffSelection={onQuoteDiffSelection}
       // 按 6072e9be6 恢复（LP-0283）：旧位置 assets/harness/task-views.js:760-778，停止前校验授权与会话身份。
@@ -1160,6 +1166,7 @@ export function WorkspaceReader({
           isAndroidContainer={isAndroidContainer}
           collectedQuoteCount={collectedQuoteCount}
           onQuoteSelection={onQuoteSelection}
+          onCopySelection={onCopySelection}
           onReturnToConversation={onReturnToConversation}
           onBack={requestMobileBack}
           onRefreshTab={resolveMobileTabRefresh}

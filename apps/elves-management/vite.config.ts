@@ -37,6 +37,7 @@ export default defineConfig(({ mode }) => {
       alias: [
         { find: "@", replacement: path.resolve(import.meta.dirname, "./src") },
         { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.resolve(UI_PACKAGE_SRC, "styles")}/$1` },
+        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.resolve(UI_PACKAGE_SRC, "lib")}/$1` },
         { find: /^@elves\/ui$/, replacement: path.resolve(UI_PACKAGE_SRC, "index.ts") },
       ],
     },

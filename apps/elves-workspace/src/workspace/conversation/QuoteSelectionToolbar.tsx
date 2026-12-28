@@ -1,3 +1,4 @@
+import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import { Icon, cn } from "@elves/ui";
 import { type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { handleOverlayEscape, pathContainsNode, registerOverlay } from "../../protocol/core/overlay-coordinator";
@@ -47,7 +48,7 @@ export interface QuoteSelectionToolbarProps {
   readonly collectedQuoteCount?: number;
   readonly onReturnToConversationFromMobileScreen?: () => void;
   readonly onQuoteSelection: (payload: FloatingSelectionQuotePayload) => boolean | { readonly ok?: boolean; readonly count?: number } | void;
-  readonly onCopySelection?: (text: string, richHtml?: string) => void;
+  readonly onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void;
 }
 
 const MOBILE_DEBOUNCE_MS = 220;

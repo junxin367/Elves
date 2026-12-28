@@ -1,4 +1,5 @@
-import { Button, GlobalTextContextMenu, StateBlock, StateStage, cn, copyText as copyClipboardText, showToast } from "@elves/ui";
+import { Button, GlobalTextContextMenu, StateBlock, StateStage, cn, showToast } from "@elves/ui";
+import { createWorkspaceCopyCommands } from "./clipboard/workspaceCopyCommands";
 import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeInlineImageSource } from "../engines/markdown";
 import { installThemeObserver } from "../stores";
@@ -472,6 +473,7 @@ function StandalonePreviewContent({
   isDesktopClient,
   onRetry,
   onCopyText,
+  onCopyCode,
 }: {
   readonly bootState: StandaloneBootState;
   readonly bootError: string;
@@ -485,6 +487,7 @@ function StandalonePreviewContent({
   readonly isDesktopClient: boolean;
   readonly onRetry: () => void;
   readonly onCopyText: (text: string) => void;
+  readonly onCopyCode: (code: string, language?: string) => void;
 }) {
   if (bootState === "loading") {
     return (
@@ -621,6 +624,7 @@ function StandalonePreviewContent({
         });
       }}
       onCopyText={onCopyText}
+      onCopyCode={onCopyCode}
       onRefresh={() => void controller.loadFile(identity, activeTab.id, activeTab.path)}
       onScrollTopChange={scrollTop => store.getState().setTabScrollTop(activeTab.id, scrollTop, identity.scopeKey)}
     />
@@ -784,11 +788,13 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     });
   }, [transport]);
 
-  const handleCopyText = useCallback(async (text: string) => {
-    await copyClipboardText(text, {
-      notify: (msg, isError) => showToast(msg, { variant: isError ? "error" : "success" }),
-    });
-  }, []);
+  const copyCommands = useMemo(
+    () =>
+      createWorkspaceCopyCommands({
+        notify: (msg, isError) => showToast(msg, { variant: isError ? "error" : "success" }),
+      }),
+    [],
+  );
 
   const identity = useMemo(() => (target && scopeKey ? { scopeKey, threadId: target.threadId, projectId: target.projectId } : null), [scopeKey, target]);
   const isMacOverlayWindow = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos";
@@ -827,7 +833,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         allowHtmlPreview={allowHtmlPreview}
         isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
         onRetry={() => void loadPreview()}
-        onCopyText={text => void handleCopyText(text)}
+        onCopyText={text => void copyCommands.copyPlainText(text)}
+        onCopyCode={copyCommands.copyCode}
       />
       <GlobalTextContextMenu isDesktopClient={() => isNativeDesktopClient(hostDepsRef.current)} />
     </main>

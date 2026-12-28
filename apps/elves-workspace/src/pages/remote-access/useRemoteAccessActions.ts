@@ -1,4 +1,5 @@
 import { showToast } from "@elves/ui";
+import { copyText } from "@elves/ui/lib/clipboard";
 import { useCallback } from "react";
 import {
   REMOTE_ACCESS_DESKTOP_ONLY_MESSAGE,
@@ -21,19 +22,6 @@ export interface UseRemoteAccessActionsOptions {
   adapter: RemoteAccessApiAdapter;
   state: RemoteAccessStateBundle;
   onCopyText?: (value: string) => Promise<boolean> | boolean;
-}
-
-async function writeClipboardText(value: string): Promise<boolean> {
-  if (!value) return false;
-  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    try {
-      await navigator.clipboard.writeText(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 async function performSaveZrokSetupValue(adapter: RemoteAccessApiAdapter, state: RemoteAccessStateBundle, value: string): Promise<void> {
@@ -277,7 +265,7 @@ export function useRemoteAccessActions({ adapter, state, onCopyText }: UseRemote
   const handleCopyText = useCallback(
     async (value: string, scope: "primary" | "status" = "status") => {
       if (!value) return;
-      const copied = onCopyText ? await onCopyText(value) : await writeClipboardText(value);
+      const copied = onCopyText ? await onCopyText(value) : await copyText(value, { silent: true });
       if (!refs.mountedRef.current) return;
       if (scope === "primary") {
         state.setPrimaryFeedback(copied ? { text: "已复制到剪贴板。", kind: "success" } : { text: "复制失败，请手动选择文本复制。", kind: "error" });

@@ -3105,7 +3105,7 @@ function createRuntimeAssembly(
     getScope: resolveRecoveryScope,
     copyText: async text => {
       if (!text) return false;
-      const ok = await copyTextToClipboard(text).catch(() => false);
+      const ok = await copyTextToClipboard(text, { silent: true }).catch(() => false);
       showNotice(ok ? "已复制" : "无法复制，请手动选择内容。", !ok);
       return Boolean(ok);
     },

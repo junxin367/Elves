@@ -1,4 +1,4 @@
-import { copyRichContent, serializeRichSkillSelection } from "@elves/ui";
+import { type ClipboardHtml, copyRichContent, copyText, serializeRichSkillSelection } from "@elves/ui/lib/clipboard";
 import type { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import type { describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
 import type { ScrollAnchorController } from "../../engines/virtual";
@@ -237,7 +237,7 @@ export function resolveTranscriptItemCopyText(item: ExtendedTranscriptItem): str
  * 用户要求复制粘贴时保留行内引用标签效果：对含行内短引用 / @文件提及 / Skill 的用户消息，同步生成携带 data-elves-* 元数据的 text/html，
  * 使点击消息操作栏「复制」或右键「复制全文」后粘贴回编辑框无损还原原子芯片，粘贴到外部纯文本软件仍保持干净 Markdown。
  */
-export function resolveTranscriptItemRichCopyHtml(item: ExtendedTranscriptItem): string | null {
+export function resolveTranscriptItemRichCopyHtml(item: ExtendedTranscriptItem): ClipboardHtml | null {
   if (item.role !== "user" || (item.questionReplies && item.questionReplies.length > 0)) return null;
   const hasChips = Boolean((item.inlineQuotes?.length ?? 0) > 0 || (item.fileMentions?.length ?? 0) > 0 || (item.skills?.length ?? 0) > 0);
   if (!hasChips) return null;
@@ -286,9 +286,9 @@ export function handleConversationPaneNativeCopy(
 export function executeCopyTranscriptItem(
   item: ExtendedTranscriptItem,
   handlers: {
-    readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: string) => void;
+    readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: ClipboardHtml) => void;
     readonly onNotice?: (message: string, isError?: boolean) => void;
-    readonly writeClipboard?: (text: string, richHtml?: string) => void;
+    readonly writeClipboard?: (text: string, richHtml?: ClipboardHtml) => void;
   },
 ): boolean {
   const content = resolveTranscriptItemCopyText(item);
@@ -307,8 +307,8 @@ export function executeCopyTranscriptItem(
     handlers.writeClipboard(content, richHtml);
   } else if (richHtml) {
     void copyRichContent({ plain: content, html: richHtml }, { silent: true });
-  } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-    void globalThis.navigator.clipboard.writeText(content);
+  } else {
+    void copyText(content, { silent: true });
   }
   return true;
 }

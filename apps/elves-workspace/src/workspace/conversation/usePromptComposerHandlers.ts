@@ -1,4 +1,4 @@
-import { readClipboardContent } from "@elves/ui";
+import { readClipboardContent } from "@elves/ui/lib/clipboard";
 import { type ClipboardEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStagedImageAutoInline } from "./ComposerAttachmentsBar";
 import {

@@ -1,4 +1,5 @@
-import { Badge, Button, FileIcon, Icon, Segmented, StateBlock, StateStage, cn, copyText as copyClipboardText } from "@elves/ui";
+import { Badge, Button, FileIcon, Icon, Segmented, StateBlock, StateStage, cn } from "@elves/ui";
+import { copyText as copyClipboardText } from "@elves/ui/lib/clipboard";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -106,6 +107,7 @@ export function FileDetailView({
   onOpenInDefaultApp,
   onDownloadFile,
   onCopyText,
+  onCopyCode,
   onQuoteCode,
   onRefresh,
   onScrollTopChange,
@@ -837,7 +839,7 @@ export function FileDetailView({
                     trigger: (target as { readonly trigger?: HTMLElement | null }).trigger ?? null,
                   })
                 }
-                onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
+                onCopyCode={onCopyCode ?? (code => (onCopyText ? onCopyText(code) : void copyClipboardText(code)))}
               />
             ) : (
               <div

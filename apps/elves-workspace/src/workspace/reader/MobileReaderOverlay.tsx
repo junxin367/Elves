@@ -1,4 +1,5 @@
-import { Button, Icon, MOBILE_SCREEN_EXIT_MS, MobileScreen, cn, copyText } from "@elves/ui";
+import { Button, Icon, MOBILE_SCREEN_EXIT_MS, MobileScreen, cn } from "@elves/ui";
+import { type ClipboardHtml, copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { type FloatingSelectionQuotePayload, QuoteSelectionToolbar } from "../conversation/QuoteSelectionToolbar";
 import {
@@ -56,7 +57,7 @@ function MobileReaderScreenPane({
   readonly isAndroidContainer?: boolean;
   readonly collectedQuoteCount?: number;
   readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
-  readonly onCopySelection?: (text: string) => void;
+  readonly onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void;
   readonly onReturnToConversation?: () => void;
   readonly onBack: () => void;
   readonly onRefresh?: () => void;
@@ -280,8 +281,8 @@ function MobileReaderScreenPane({
             collectedQuoteCount={collectedQuoteCount}
             onReturnToConversationFromMobileScreen={onReturnToConversation ?? onBack}
             onQuoteSelection={payload => onQuoteSelection?.(payload)}
-            // 按 6072e9be6 恢复（LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；透传统一剪贴板复制反馈。
-            onCopySelection={onCopySelection ?? (text => void copyText(text))}
+            // 按 6072e9be6 恢复（LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；透传统一剪贴板复制反馈并保留行内芯片 ClipboardHtml。
+            onCopySelection={onCopySelection ?? ((text, richHtml) => void (richHtml ? copyRichContent({ plain: text, html: richHtml }) : copyText(text)))}
           />
         ) : null}
       </div>
@@ -333,7 +334,7 @@ export function MobileReaderOverlay({
   readonly onOverlayReenter?: (matchBaseContext: (base: MobileOverlayBaseContext) => boolean) => MobileOverlayReenterOutcome;
   readonly onOverlayChange?: (active: boolean) => void;
   readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
-  readonly onCopySelection?: (text: string) => void;
+  readonly onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void;
   readonly onReturnToConversation?: () => void;
   readonly onBack: () => void;
   readonly onRefreshTab?: (tab: ReaderTab) => (() => void) | undefined;

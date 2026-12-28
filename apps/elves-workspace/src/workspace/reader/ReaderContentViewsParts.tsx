@@ -53,6 +53,7 @@ export interface FileDetailViewProps {
   onOpenInDefaultApp?: (path: string) => void;
   onDownloadFile?: (path: string) => void;
   onCopyText?: (value: string) => void;
+  onCopyCode?: (code: string, language?: string) => void;
   onQuoteCode?: (quote: ReaderCodeQuotePayload) => void;
   onRefresh?: () => void;
   onScrollTopChange: (scrollTop: number) => void;

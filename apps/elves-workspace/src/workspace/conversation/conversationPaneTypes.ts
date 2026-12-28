@@ -1,3 +1,4 @@
+import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import type { MutableRefObject, ReactNode, RefObject } from "react";
 import type { CopyImageResult, MarkdownViewProps, MermaidBlockRenderProps } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
@@ -253,7 +254,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   /** 子智能体元信息条右侧展示的执行时间文案（如 3m29s），无有效时间证据时不渲染 */
   readonly subagentDurationLabel?: string | null;
   /** 正文、行内编辑、工具水合、Diff、子智能体、Fork、错误重试与导览回调 */
-  readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: string) => void;
+  readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: ClipboardHtml) => void;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onEditAndResend?: (item: TranscriptItem) => void;
@@ -321,7 +322,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   /** 按 6072e9be6 恢复（LP-0476）：向宿主注册展开折叠输入区/审批紧凑态回调，供右侧 Reader 代码引用成功后联动展开。 */
   readonly onRegisterExpandComposerForQuote?: (fn: ((opts?: { readonly expandApproval?: boolean }) => void) | null) => void;
   /** 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；划词工具条复制回调 */
-  readonly onCopySelection?: (text: string, richHtml?: string) => void;
+  readonly onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void;
   /** 按 6072e9be6 恢复（LP-0561）：分支来源会话横幅（「继续自聊天：<原会话>」）及点击跳转回调 */
   readonly forkedFrom?: ForkSourceInfo | null;
   readonly onSelectForkSource?: (originThreadId: string) => void;

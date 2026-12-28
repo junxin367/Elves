@@ -1,4 +1,5 @@
-import { Icon, cn, copyRichContent, copyText, serializeRichSkillSelection, showToast } from "@elves/ui";
+import { Icon, cn, showToast } from "@elves/ui";
+import { type ClipboardHtml, copyRichContent, copyText, serializeRichSkillSelection } from "@elves/ui/lib/clipboard";
 import { type RefObject, type TransitionEvent, useCallback, useEffect, useRef, useState } from "react";
 import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import type { ExtractedSelectionQuoteCandidate } from "./composerFileMentions";
@@ -47,18 +48,15 @@ export function notifyQuoteAdded(options: {
 // 桌面划词浮动条点击「复制」时若当前选区包含完整行内引用/@文件/Skill 芯片，优先写入富文本剪贴板以保证粘贴回编辑框保留标签效果。
 export async function executeQuoteToolbarCopy(
   rawText: string,
-  options: { readonly onCopySelection?: (text: string, richHtml?: string) => void | Promise<unknown> } = {},
+  options: { readonly onCopySelection?: (text: string, richHtml?: ClipboardHtml) => void | Promise<unknown> } = {},
 ): Promise<boolean> {
   if (!rawText) return false;
   const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
   const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
   const rich = range && !range.collapsed ? serializeRichSkillSelection(range) : null;
   if (typeof options.onCopySelection === "function") {
-    if (rich && options.onCopySelection.length < 2) {
-      return copyRichContent(rich);
-    }
-    await options.onCopySelection(rich?.plain || rawText, rich?.html);
-    return true;
+    const result = await options.onCopySelection(rich ? rich.plain : rawText, rich?.html);
+    return result === undefined ? true : Boolean(result);
   }
   if (rich) {
     return copyRichContent(rich);

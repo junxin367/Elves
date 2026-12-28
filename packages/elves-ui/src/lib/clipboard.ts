@@ -23,9 +23,125 @@ export interface CopyImageOptions {
   resolveImageCandidates?: (source: string) => ReadonlyArray<string>;
 }
 
+declare const CLIPBOARD_HTML_BRAND: unique symbol;
+
+// 用户要求（UI-038）：通过名义品牌类型隔离受认可的行内芯片富文本 HTML，
+// 防止代码块语言名（如 "text" / "typescript"）或任意外部 HTML 串台写入系统剪贴板 text/html。
+export type ClipboardHtml = string & { readonly [CLIPBOARD_HTML_BRAND]: "ElvesClipboardHtml" };
+
+export type ClipboardWritePayload =
+  { readonly kind: "plain"; readonly text: string } | { readonly kind: "elves-rich"; readonly plain: string; readonly html: ClipboardHtml };
+
+const ELVES_CLIPBOARD_CHIP_ATTR_RE =
+  /^data-(?:elves-(?:skill|file-mention|inline-quote|goal|scheduled|compact)|skill-path|file-mention-path|inline-quote-text)$/i;
+
+/**
+ * 扫描 HTML 中的 `<span ...>` 开标签，仅当真实属性名位（前导空白且不在前序引号属性值内部）
+ * 精确命中受认可的 Elves 行内芯片 `data-*` 属性且后接 `=`、并且开标签完整闭合 `>` 时返回 true。
+ * 严禁放行纯展示 `data-skill-name`（.message-skill-reference）或被 `data-fake-data-*` / `x-data-*` / 属性值内文本绕过。
+ */
+export function isElvesClipboardHtml(value: unknown): value is ClipboardHtml {
+  if (typeof value !== "string" || value.length === 0) return false;
+  const len = value.length;
+  let i = 0;
+  while (i < len) {
+    const lt = value.indexOf("<", i);
+    if (lt < 0) return false;
+    if (
+      lt + 5 < len &&
+      (value[lt + 1] === "s" || value[lt + 1] === "S") &&
+      (value[lt + 2] === "p" || value[lt + 2] === "P") &&
+      (value[lt + 3] === "a" || value[lt + 3] === "A") &&
+      (value[lt + 4] === "n" || value[lt + 4] === "N") &&
+      /\s/.test(value[lt + 5]!)
+    ) {
+      let pos = lt + 5;
+      while (pos < len) {
+        while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+        if (pos >= len) return false;
+        const ch = value[pos]!;
+        if (ch === ">") {
+          pos += 1;
+          break;
+        }
+        if (ch === "/" && value[pos + 1] === ">") {
+          pos += 2;
+          break;
+        }
+        const nameStart = pos;
+        while (pos < len && !/[\s=/>]/.test(value[pos]!)) pos += 1;
+        const attrName = value.slice(nameStart, pos);
+        while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+        let hasEquals = false;
+        if (pos < len && value[pos] === "=") {
+          hasEquals = true;
+          pos += 1;
+          while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+          if (pos < len) {
+            const q = value[pos]!;
+            if (q === '"' || q === "'") {
+              pos += 1;
+              const closeQuote = value.indexOf(q, pos);
+              if (closeQuote < 0) return false;
+              pos = closeQuote + 1;
+            } else {
+              while (pos < len && !/[\s>]/.test(value[pos]!)) pos += 1;
+            }
+          }
+        }
+        if (hasEquals && attrName && ELVES_CLIPBOARD_CHIP_ATTR_RE.test(attrName)) {
+          let endScan = pos;
+          let inQuote: string | null = null;
+          while (endScan < len) {
+            const c = value[endScan]!;
+            if (inQuote) {
+              if (c === inQuote) inQuote = null;
+            } else if (c === '"' || c === "'") {
+              inQuote = c;
+            } else if (c === ">") {
+              return true;
+            }
+            endScan += 1;
+          }
+          return false;
+        }
+      }
+      i = pos;
+      continue;
+    }
+    // 非 `<span` 的其他开标签：跳过引号属性值直至其闭合 `>`，避免 `<div title="<span data-elves-goal=1">` 绕过。
+    if (lt + 1 < len && /[A-Za-z]/.test(value[lt + 1]!)) {
+      let skip = lt + 2;
+      let inQuote: string | null = null;
+      while (skip < len) {
+        const c = value[skip]!;
+        if (inQuote) {
+          if (c === inQuote) inQuote = null;
+        } else if (c === '"' || c === "'") {
+          inQuote = c;
+        } else if (c === ">") {
+          skip += 1;
+          break;
+        }
+        skip += 1;
+      }
+      i = skip;
+      continue;
+    }
+    i = lt + 1;
+  }
+  return false;
+}
+
+/** 将原始 HTML 铸造为受品牌保护的 ClipboardHtml；不满足 Elves 行内芯片标记规范时返回 null。 */
+export function mintClipboardHtml(rawHtml: string | null | undefined): ClipboardHtml | null {
+  return isElvesClipboardHtml(rawHtml) ? rawHtml : null;
+}
+
 export interface RichClipboardPayload {
   plain?: string;
-  html?: string;
+  // 用户要求（UI-038 Stage 2 正式收紧）：仅接受经 mintClipboardHtml / serializeRichSkillSelection 铸造的 ClipboardHtml，编译期阻断裸 string 流入 text/html。
+  html?: ClipboardHtml | null;
 }
 
 export interface ClipboardTextReadResult {
@@ -81,58 +197,160 @@ function notifyClipboardCopied(): void {
   } catch {}
 }
 
-export async function copyText(text: string, { silent = false, notify }: CopyTextOptions = {}): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-    } else if (typeof document !== "undefined" && document.body) {
-      const previous = document.activeElement as HTMLElement | null;
-      const field = document.createElement("textarea");
-      field.value = text;
-      field.readOnly = true;
-      field.style.position = "fixed";
-      field.style.opacity = "0";
-      document.body.append(field);
-      try {
-        field.select();
-        if (!document.execCommand("copy")) throw new Error("copy failed");
-      } finally {
-        field.remove();
-        previous?.focus?.({ preventScroll: true });
-      }
-    } else {
-      throw new Error("clipboard unavailable");
+function emitClipboardCopyFailure(silent: boolean, notify?: ClipboardNotifier): void {
+  // { silent: true } 且未显式传 notify 时由调用方自行提示错误，防止叠加默认错误 Toast 产生双弹窗。
+  if (silent && typeof notify !== "function") return;
+  emitClipboardNotice("无法访问剪贴板，请手动选择内容复制", true, notify);
+}
+
+// HTTP 非安全上下文双格式剪贴板降级（UI-038）：
+// 临时只读 textarea 使用 fixed + 16px 字号防 iOS 视口缩放，全部扩展 DOM 方法使用可选链兼容最小化测试假节点；
+// 存在合法 ClipboardHtml 时在 copy 事件中同步写入 text/plain 与 text/html，确保局域网 HTTP 入口下芯片复制不丢格式。
+function writeViaExecCommand(text: string, html: ClipboardHtml | null): boolean {
+  if (typeof document === "undefined" || typeof document.createElement !== "function" || !document.body || typeof document.execCommand !== "function") {
+    return false;
+  }
+  const previous = document.activeElement as HTMLElement | null;
+  const field = document.createElement("textarea");
+  // 单独复制 goalBadge / scheduledBadge / compactBadge 时 plain 为空串；仅在需派发双格式 copy 事件时填单空格保证选区非空，
+  // 且仅当 onCopy 成功写入 clipboardData 并 preventDefault() 置 richCopied=true 时才允许返回成功，杜绝占位空格污染剪贴板。
+  const fieldValue = html && !text ? " " : text;
+  field.value = fieldValue;
+  field.readOnly = true;
+  field.style.position = "fixed";
+  field.style.top = "0";
+  field.style.left = "0";
+  field.style.opacity = "0";
+  field.style.fontSize = "16px";
+  field.setAttribute?.("aria-hidden", "true");
+  let richCopied = false;
+  const onCopy = (event: ClipboardEvent) => {
+    if (!html || !event?.clipboardData) return;
+    try {
+      event.clipboardData.setData("text/plain", text);
+      event.clipboardData.setData("text/html", html);
+      event.preventDefault();
+      richCopied = true;
+    } catch {
+      // 单独复制前置徽章（text === ""）时即使 setData 抛错也必须 preventDefault()，阻止临时 textarea 占位单空格覆盖系统剪贴板。
+      if (!text) event.preventDefault();
+      richCopied = false;
     }
-    notifyClipboardCopied();
-    if (!silent) emitClipboardNotice("已复制", false, notify);
+  };
+  try {
+    if (html) {
+      field.addEventListener?.("copy", onCopy as EventListener);
+    }
+    document.body.append(field);
+    field.focus?.({ preventScroll: true });
+    field.select?.();
+    field.setSelectionRange?.(0, fieldValue.length);
+    const copied = Boolean(document.execCommand("copy"));
+    if (!copied) return false;
+    if (html && !text && !richCopied) return false;
     return true;
   } catch {
-    emitClipboardNotice("无法访问剪贴板，请手动选择内容复制", true, notify);
     return false;
+  } finally {
+    if (html) {
+      try {
+        field.removeEventListener?.("copy", onCopy as EventListener);
+      } catch {}
+    }
+    try {
+      field.remove?.();
+    } catch {}
+    if (previous?.isConnected !== false) {
+      try {
+        previous?.focus?.({ preventScroll: true });
+      } catch {}
+    }
   }
 }
 
-export async function copyRichContent(
-  { plain = "", html = "" }: RichClipboardPayload = {},
-  { silent = false, notify }: CopyTextOptions = {},
-): Promise<boolean> {
-  const text = String(plain ?? "");
-  const markup = String(html ?? "");
-  if (markup && typeof navigator !== "undefined" && typeof navigator.clipboard?.write === "function" && typeof globalThis.ClipboardItem === "function") {
+function finalizeClipboardWrite(wrote: boolean, silent: boolean, notify?: ClipboardNotifier): boolean {
+  if (!wrote) {
+    emitClipboardCopyFailure(silent, notify);
+    return false;
+  }
+  notifyClipboardCopied();
+  if (!silent) emitClipboardNotice("已复制", false, notify);
+  return true;
+}
+
+/**
+ * 全站统一剪贴板写入唯一实现（由 js/ts/tsx-lock-ui-clipboard 锁定）：
+ * - kind: "plain" 严格仅写 text/plain，空串直接返回 false；writeText 被拒时回退尝试 writeViaExecCommand；
+ * - kind: "elves-rich" 运行期二次校验 isElvesClipboardHtml，非法 HTML 自动剥离降级为纯文本，合法芯片允许 plain === ""；
+ * - 无安全上下文 Clipboard API 时走 writeViaExecCommand 双格式降级。
+ */
+export async function writeClipboard(payload: ClipboardWritePayload, { silent = false, notify }: CopyTextOptions = {}): Promise<boolean> {
+  if (!payload) return false;
+  if (payload.kind === "elves-rich") {
+    const plain = String(payload.plain ?? "");
+    const validHtml = mintClipboardHtml(payload.html);
+    if (!validHtml) {
+      return writeClipboard({ kind: "plain", text: plain }, { silent, notify });
+    }
     try {
-      const item = new globalThis.ClipboardItem({
-        "text/plain": new Blob([text], { type: "text/plain" }),
-        "text/html": new Blob([markup], { type: "text/html" }),
-      });
-      await navigator.clipboard.write([item]);
-      notifyClipboardCopied();
-      if (!silent) emitClipboardNotice("已复制", false, notify);
-      return true;
+      let wrote = false;
+      if (typeof navigator !== "undefined" && typeof navigator.clipboard?.write === "function" && typeof globalThis.ClipboardItem === "function") {
+        try {
+          const item = new globalThis.ClipboardItem({
+            "text/plain": new Blob([plain], { type: "text/plain" }),
+            "text/html": new Blob([validHtml], { type: "text/html" }),
+          });
+          await navigator.clipboard.write([item]);
+          wrote = true;
+        } catch {
+          // 浏览器策略或权限限制不支持富文本 ClipboardItem 写入时，优先尝试双格式 execCommand 降级再兜底纯文本。
+        }
+      }
+      if (!wrote && writeViaExecCommand(plain, validHtml)) {
+        wrote = true;
+      }
+      if (!wrote && plain && typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+        await navigator.clipboard.writeText(plain);
+        wrote = true;
+      }
+      return finalizeClipboardWrite(wrote, silent, notify);
     } catch {
-      // 浏览器策略或权限限制不支持富文本写入时平滑回退到纯文本复制。
+      return finalizeClipboardWrite(false, silent, notify);
     }
   }
-  return copyText(text, { silent, notify });
+
+  const text = String(payload.text ?? "");
+  if (!text) return false;
+  try {
+    let wrote = false;
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        wrote = true;
+      } catch {
+        // 安全上下文 writeText 被拒（如文档失焦或权限策略限制）时回退尝试 execCommand 降级。
+      }
+    }
+    if (!wrote && writeViaExecCommand(text, null)) {
+      wrote = true;
+    }
+    return finalizeClipboardWrite(wrote, silent, notify);
+  } catch {
+    return finalizeClipboardWrite(false, silent, notify);
+  }
+}
+
+export async function copyText(text: string, options: CopyTextOptions = {}): Promise<boolean> {
+  return writeClipboard({ kind: "plain", text: String(text ?? "") }, options);
+}
+
+export async function copyRichContent({ plain = "", html = null }: RichClipboardPayload = {}, options: CopyTextOptions = {}): Promise<boolean> {
+  const text = String(plain ?? "");
+  const validHtml = mintClipboardHtml(html);
+  if (validHtml) {
+    return writeClipboard({ kind: "elves-rich", plain: text, html: validHtml }, options);
+  }
+  return writeClipboard({ kind: "plain", text }, options);
 }
 
 const RICH_CLIPBOARD_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
@@ -211,14 +429,20 @@ interface InlineQuoteAttrs {
 // 供编辑区与历史用户气泡右键复制共用的 Skill / 工作区文件提及 / 行内短引用选区富文本序列化器：
 // 选区包含完整 .inline-skill / .message-skill、.inline-file / .message-file-mention 或 .inline-quote / .message-inline-quote 时输出可读纯文本与精简 HTML；
 // 不含完整芯片（含气泡内仅半选部分名称文字或仅擦到图标 0 字符边界）时返回 null，回退普通纯文本复制。
-export function serializeRichSkillSelection(range: Range | null | undefined): { plain: string; html: string } | null {
+export function serializeRichSkillSelection(range: Range | null | undefined): { plain: string; html: ClipboardHtml } | null {
   if (!range || range.collapsed || typeof range.cloneContents !== "function") return null;
+  const finalizeRichSelection = (plainText: string, rawHtml: string): { plain: string; html: ClipboardHtml } | null => {
+    const minted = mintClipboardHtml(rawHtml);
+    if (!minted) return null;
+    return { plain: plainText, html: minted };
+  };
   const fragment = range.cloneContents();
   const RICH_CHIP_SELECTOR =
-    '.inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text], .inline-goal[data-elves-goal="1"], .inline-scheduled[data-elves-scheduled="1"][data-scheduled-at-ms]';
+    '.inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text], .inline-goal[data-elves-goal="1"], .inline-scheduled[data-elves-scheduled="1"][data-scheduled-at-ms], .inline-compact[data-elves-compact="1"]';
   const buildGoalHtml = () => `<span class="inline-goal" data-elves-goal="1" contenteditable="false" aria-label="目标模式">目标</span>`;
   const buildScheduledHtml = (sendAtMs: number, label: string) =>
     `<span class="inline-scheduled" data-elves-scheduled="1" data-scheduled-at-ms="${sendAtMs}" contenteditable="false" role="button" aria-label="${escapeClipboardHtml(label)}">${escapeClipboardHtml(label)}</span>`;
+  const buildCompactHtml = () => `<span class="inline-compact" data-elves-compact="1" contenteditable="false" aria-label="压缩上下文">压缩</span>`;
   const buildSkillHtml = (rawName: string, rawPath: string, label: string, backend = "") => {
     const cmdBackend = rawPath.startsWith("claude-skill:")
       ? "claude"
@@ -268,13 +492,18 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (host.getAttribute?.("data-elves-goal") === "1" || host.classList?.contains?.("inline-goal")) {
       const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
       if (!selectedText) return null;
-      return { plain: "", html: buildGoalHtml() };
+      return finalizeRichSelection("", buildGoalHtml());
     }
     if (host.getAttribute?.("data-elves-scheduled") === "1" || host.classList?.contains?.("inline-scheduled")) {
       const sendAtMs = Number(host.dataset?.scheduledAtMs || host.getAttribute?.("data-scheduled-at-ms") || "");
       const label = String(host.querySelector?.(".inline-skill-name")?.textContent || host.textContent || "").trim();
       if (!Number.isSafeInteger(sendAtMs) || sendAtMs <= 0 || !label) return null;
-      return { plain: "", html: buildScheduledHtml(sendAtMs, label) };
+      return finalizeRichSelection("", buildScheduledHtml(sendAtMs, label));
+    }
+    if (host.getAttribute?.("data-elves-compact") === "1" || host.classList?.contains?.("inline-compact")) {
+      const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
+      if (!selectedText) return null;
+      return finalizeRichSelection("", buildCompactHtml());
     }
     if (host.classList?.contains?.("inline-quote") || host.classList?.contains?.("message-inline-quote")) {
       const attrs = readInlineQuoteAttrs(host);
@@ -283,7 +512,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
       if (!attrs.text || !selectedText) return null;
       const token = formatClipboardInlineQuoteToken(attrs.kind, attrs.text);
       if (fullText && selectedText !== fullText && selectedText !== attrs.text && selectedText !== token) return null;
-      return { plain: token, html: buildInlineQuoteHtml(attrs) };
+      return finalizeRichSelection(token, buildInlineQuoteHtml(attrs));
     }
     if (host.classList?.contains?.("inline-file") || host.classList?.contains?.("message-file-mention")) {
       const parsed = parseClipboardFileMentionPath(host.dataset?.fileMentionPath || host.getAttribute?.("data-file-mention-path") || "");
@@ -295,7 +524,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
       if (!parsed.path || !selectedText) return null;
       const token = formatClipboardFileMentionToken(parsed.path, isDir);
       if (fullText && selectedText !== fullText && selectedText !== parsed.path && selectedText !== token) return null;
-      return { plain: token, html: buildFileMentionHtml(parsed.path, isDir, fullText || selectedText, { projectId, unresolved }) };
+      return finalizeRichSelection(token, buildFileMentionHtml(parsed.path, isDir, fullText || selectedText, { projectId, unresolved }));
     }
     const rawName = String(host.dataset?.skillName || host.getAttribute?.("data-skill-name") || "").trim();
     const rawPath = String(host.dataset?.skillPath || host.getAttribute?.("data-skill-path") || "").trim();
@@ -308,7 +537,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (selectedText !== rawName && (!expectedDisplay || selectedText !== expectedDisplay)) return null;
     const label = attrDisplay || selectedText || rawName;
     const plainLabel = isCommandSkillPath(rawPath) ? `/${rawName}` : label;
-    return { plain: plainLabel, html: buildSkillHtml(rawName, rawPath, label, rawBackend) };
+    return finalizeRichSelection(plainLabel, buildSkillHtml(rawName, rawPath, label, rawBackend));
   }
 
   let plain = "";
@@ -346,13 +575,20 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     const el = node as HTMLElement;
     if (el.hasAttribute?.("data-prompt-tail")) return;
     const cls = el.classList;
-    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) {
-      // 用户要求（2026-12-22）：保留目标与定时发送标记到富文本剪贴板 HTML，纯文本输出仍为空以免污染正文。
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled") || cls?.contains?.("inline-compact")) {
+      // 用户要求（2026-12-22）：保留目标、定时发送与行内压缩标记到富文本剪贴板 HTML，纯文本输出仍为空以免污染正文。
       if (el.getAttribute?.("data-elves-goal") === "1" || cls?.contains?.("inline-goal")) {
         const visibleText = String(el.textContent || "").trim();
         if (visibleText) {
           hasCompleteRichChip = true;
           html += buildGoalHtml();
+          hasContent = true;
+        }
+      } else if (el.getAttribute?.("data-elves-compact") === "1" || cls?.contains?.("inline-compact")) {
+        const visibleText = String(el.textContent || "").trim();
+        if (visibleText) {
+          hasCompleteRichChip = true;
+          html += buildCompactHtml();
           hasContent = true;
         }
       } else {
@@ -441,7 +677,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
 
   for (const child of Array.from(fragment.childNodes || [])) visit(child, "", false);
   if (!hasCompleteRichChip) return null;
-  return { plain, html };
+  return finalizeRichSelection(plain, html);
 }
 
 export async function readClipboardText(): Promise<ClipboardTextReadResult> {

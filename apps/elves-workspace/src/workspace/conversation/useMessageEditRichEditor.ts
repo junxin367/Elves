@@ -34,6 +34,7 @@ import {
   syncComposerAutocompleteAria,
 } from "./prosemirrorPromptBridge";
 import { applyPastedCodexSkills, applyPastedInlineMentions, handleAutocompleteMenuKey, indexKnownSkillsByPath } from "./usePromptComposerHandlers";
+import { type EditableProseMirrorPasteHost, insertPlainTextIntoProseMirrorHost } from "./usePromptComposerInputHelpers";
 import { useComposerAutocomplete } from "./usePromptComposerKeyHandlers";
 import { useProseMirrorInlineChipClicks } from "./usePromptComposerLifecycle";
 import {
@@ -465,32 +466,44 @@ export function useMessageEditRichEditor(params: UseMessageEditRichEditorParams)
       if (cur.inputReadOnly) return false;
       const forcePlain = forcePlainPasteRef.current;
       forcePlainPasteRef.current = false;
-      if (forcePlain) return false;
       const dt = event.clipboardData;
       if (!dt) return false;
       const html = dt.getData("text/html") || "";
-      const plain = dt.getData("text/plain") || "";
-      const pasteOpts = {
-        pmHost: host,
-        backend: cur.effectiveBackend,
-        knownSkillsById: cur.knownSkillsById,
-        existingSkills: cur.docState.skills,
-        existingFileMentions: cur.docState.fileMentions,
-        existingInlineQuotes: cur.docState.inlineQuotes,
-        allowGoalBadge: false,
-        allowScheduledBadge: false,
-        allowCompactBadge: false,
-        hasTopQuotes: cur.hasTopQuotes,
-        onNotice: cur.notify,
-      };
-      const parsedInline = html ? parsePastedInlineMentionsFromHtml(html, { backend: cur.effectiveBackend, allowAbsoluteFileMentions: true }) : null;
-      if (parsedInline && applyPastedInlineMentions(parsedInline, pasteOpts).handled) {
-        event.preventDefault();
-        return true;
+      const plain = (dt.getData("text/plain") || "").replace(/\r\n?/g, "\n");
+      if (!forcePlain) {
+        const pasteOpts = {
+          pmHost: host,
+          backend: cur.effectiveBackend,
+          knownSkillsById: cur.knownSkillsById,
+          existingSkills: cur.docState.skills,
+          existingFileMentions: cur.docState.fileMentions,
+          existingInlineQuotes: cur.docState.inlineQuotes,
+          allowGoalBadge: false,
+          allowScheduledBadge: false,
+          allowCompactBadge: false,
+          hasTopQuotes: cur.hasTopQuotes,
+          onNotice: cur.notify,
+        };
+        const parsedInline = html ? parsePastedInlineMentionsFromHtml(html, { backend: cur.effectiveBackend, allowAbsoluteFileMentions: true }) : null;
+        if (parsedInline && applyPastedInlineMentions(parsedInline, pasteOpts).handled) {
+          event.preventDefault();
+          return true;
+        }
+        const parsedSkills = parsePastedCodexSkills({ html, plain, backend: cur.effectiveBackend });
+        if (parsedSkills?.skills?.length && applyPastedCodexSkills(parsedSkills, pasteOpts).handled) {
+          event.preventDefault();
+          return true;
+        }
       }
-      const parsedSkills = parsePastedCodexSkills({ html, plain, backend: cur.effectiveBackend });
-      if (parsedSkills?.skills?.length && applyPastedCodexSkills(parsedSkills, pasteOpts).handled) {
+      // 用户要求（UI-038 + Elves Debug 实机空行闭环修复）：行内编辑框同步第 ⑤ 级粘贴纯文本保真兜底——
+      // 拦截 forcePlain、非芯片 HTML（含 text/plain 为空串的前置徽章 HTML）及多行纯文本（plain.includes("\n")），
+      // 禁止穿透进 ProseMirror DOMParser 或默认 clipboardTextParser（/(?:\r\n?|\n)+/）吞并连续空行、还原芯片或插入被禁用的原子节点。
+      const editableHost = host as EditableProseMirrorPasteHost;
+      if ((Boolean(html) || forcePlain || plain.includes("\n")) && typeof editableHost.setRangeText === "function") {
         event.preventDefault();
+        if (plain.length > 0) {
+          return insertPlainTextIntoProseMirrorHost(editableHost, plain);
+        }
         return true;
       }
       return false;

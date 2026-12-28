@@ -1,4 +1,5 @@
-import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, copyText, showToast } from "@elves/ui";
+import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, showToast } from "@elves/ui";
+import { type ClipboardHtml, copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { type AnimationEvent, type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../engines/diff/diffQuoteSelection";
 import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushControllerState, createPanelMotionAnchorOrchestrator } from "../engines/panel/index";
@@ -1251,9 +1252,11 @@ export function WorkspaceApp({
     conversation.collectedQuoteCount ?? reader?.collectedQuoteCount ?? (conversation.quotes?.length ?? 0) + (conversation.inlineQuotes?.length ?? 0);
 
   const handleQuoteCopySelection = useCallback(
-    (text: string) => {
+    (text: string, richHtml?: ClipboardHtml) => {
       if (conversation.onCopySelection) {
-        conversation.onCopySelection(text);
+        conversation.onCopySelection(text, richHtml);
+      } else if (richHtml) {
+        void copyRichContent({ plain: text, html: richHtml });
       } else {
         void copyText(text);
       }
@@ -1706,6 +1709,7 @@ export function WorkspaceApp({
           <WorkspaceReader
             {...reader}
             collectedQuoteCount={reader.collectedQuoteCount ?? derivedCollectedQuoteCount}
+            onCopySelection={reader.onCopySelection ?? handleQuoteCopySelection}
             onReturnToConversation={handleReturnFromMobileQuoteScreen}
             isMobile={reader.isMobile ?? !isDesktopReaderMode}
             desktopGridManaged={isDesktopGrid && isDesktopReaderMode}

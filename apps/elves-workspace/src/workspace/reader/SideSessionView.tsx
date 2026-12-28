@@ -374,7 +374,7 @@ function useSideComposerActions(params: {
   readonly fallbackQueuedMessages: readonly QueueDisplayItem[];
 }) {
   const { props, ownerKey, meta, rawThread, runtime, sideDraftRef, queuedIds, fallbackQueuedMessages } = params;
-  const { context, composer, approval, authState, onCopyText, onNotice } = props;
+  const { context, composer, approval, authState, copyCommands, onCopyText, onNotice } = props;
   const { threadId } = context;
   const { backend, instanceId, paneOnline, isReadOnly } = meta;
   const supportsQueuedWithdrawDraft = authState.capabilities.queuedWithdrawDraft === true;
@@ -543,7 +543,10 @@ function useSideComposerActions(params: {
     onUndoQueuedEdit: () => setEditingQueued(false),
     onDeleteQueued: (itemId: string) => notifyQueueOutcome(approval.removeQueuedMessage(ownerKey, threadId, itemId)),
     onCheckQueuedEdit: (editId: string) => void approval.checkQueuedMessageEdit(threadId, editId),
-    onCopyRecoveryDraft: (draftText: string) => onCopyText?.(draftText),
+    onCopyRecoveryDraft: (draftText: string) => {
+      if (copyCommands) void copyCommands.copyPlainText(draftText);
+      else onCopyText?.(draftText);
+    },
     onResumeQueuedEdit: (editId: string) => void approval.resumePendingQueuedMessageEdit(ownerKey, threadId, editId),
     onDismissQueuedEdit: (editId: string) => void approval.dismissQueuedMessageEdit(ownerKey, threadId, editId),
     onManualUnlockQueuedEdit: (editId: string) => void approval.manualUnlockQueuedMessageEdit(ownerKey, threadId, editId),
@@ -796,7 +799,7 @@ export function SideSessionView(props: SideSessionViewProps) {
 
 function SideSessionBody({ props, shared }: { readonly props: SideSessionViewProps; readonly shared: SharedSideSlideRuntime }) {
   const { context, composer, approval, authState, models, isDesktopClient = false, isAndroidContainer = false } = props;
-  const { createPromptEditor, onCopyText, onNotice } = props;
+  const { createPromptEditor, copyCommands, onNotice } = props;
   const { threadId, tab, onOpenFile } = context;
   const { paneId } = shared;
   const ownerKey = useMemo(() => sideReceiptOwnerKey(threadId || tab.id), [tab.id, threadId]);
@@ -1029,7 +1032,7 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
       composerEditorHandleRef={editorHandleRef}
       onQuoteMessage={handleSideQuoteMessage}
       onRegisterExpandComposerForQuote={handleRegisterExpandComposerForQuote}
-      onCopySelection={onCopyText ? text => onCopyText(text) : undefined}
+      onCopySelection={copyCommands?.copySelection}
       promptOptimization={sidePromptOpt.promptOptimization}
       onTriggerPromptOptimization={sidePromptOpt.onTriggerPromptOptimization}
       onCancelPromptOptimization={sidePromptOpt.onCancelPromptOptimization}
@@ -1080,8 +1083,8 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
       onStopRun={handleStopRun}
       createPromptEditor={createPromptEditor}
       showUserMessageNavRail={false}
-      onCopyMessageText={text => onCopyText?.(text)}
-      onCopyCode={code => onCopyText?.(code)}
+      onCopyMessageText={copyCommands?.copyMessage}
+      onCopyCode={copyCommands?.copyCode}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
       className="min-h-0 min-w-0 flex-1"

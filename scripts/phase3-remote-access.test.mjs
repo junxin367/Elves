@@ -2590,7 +2590,11 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
       serializePmRangeForClipboard: (_doc, from, to) => {
         if (to <= from) return null;
         if (serializedMode === "rich") {
-          return { plain: "hello [$demo](/skills/demo/SKILL.md)", html: '<span data-skill-name="demo">demo</span>', plainOnly: false };
+          return {
+            plain: "hello [$demo](/skills/demo/SKILL.md)",
+            html: '<span data-elves-skill="1" data-skill-name="demo" data-skill-path="/skills/demo/SKILL.md">demo</span>',
+            plainOnly: false,
+          };
         }
         if (serializedMode === "badgeOnly") {
           return { plain: "", html: null, plainOnly: true };

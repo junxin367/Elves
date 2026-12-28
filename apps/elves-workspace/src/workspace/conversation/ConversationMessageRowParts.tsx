@@ -1,4 +1,5 @@
 import { Icon, cn } from "@elves/ui";
+import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import type { ReactNode } from "react";
 import type { MarkdownViewProps, MediaPreviewTarget, MermaidBlockRenderProps } from "../../engines/markdown";
 import { session as protocolSession } from "../../protocol/core/state";
@@ -74,7 +75,7 @@ export interface MessageRowProps {
   readonly collapsedRetryCount: number;
   readonly onToggleActivity: () => void;
   readonly onToggleActivityDetail?: () => void;
-  readonly onCopyMessageText?: (text: string, item: TranscriptItem) => void;
+  readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: ClipboardHtml) => void;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onEditAndResend?: (item: TranscriptItem) => void;

@@ -7476,12 +7476,14 @@ test("侧边会话划词与右键引用门控、短/长引用路由与编辑器�
     globalThis.requestAnimationFrame = prevRaf;
   }
 
-  // 3) SideSessionView 接线校验：必须透传 canQuote、onQuoteMessage、onRegisterExpandComposerForQuote 与 onCopySelection
+  // 3) SideSessionView 接线校验：必须透传 canQuote、onQuoteMessage、onRegisterExpandComposerForQuote 与 copyCommands 统一复制契约
   const sideSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
   assert.match(sideSource, /canQuote:\s*canSideQuote/);
   assert.match(sideSource, /onQuoteMessage=\{handleSideQuoteMessage\}/);
   assert.match(sideSource, /onRegisterExpandComposerForQuote=\{handleRegisterExpandComposerForQuote\}/);
-  assert.match(sideSource, /onCopySelection=\{onCopyText \? text => onCopyText\(text\) : undefined\}/);
+  assert.match(sideSource, /onCopySelection=\{copyCommands\?\.copySelection\}/);
+  assert.match(sideSource, /onCopyMessageText=\{copyCommands\?\.copyMessage\}/);
+  assert.match(sideSource, /onCopyCode=\{copyCommands\?\.copyCode\}/);
 });
 
 test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补探、定态直出零重探、跨工作区不串写及侧边 WSL 元数据回退", async () => {

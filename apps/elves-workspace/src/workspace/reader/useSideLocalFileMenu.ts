@@ -87,7 +87,10 @@ export function useSideLocalFileMenu(params: {
     onOpenFile: (path, line) => onOpenFile?.(path, line ?? null),
     onOpenIndependentWindow: props.onOpenIndependentWindow,
     onQuoteFileMention: onQuoteFileMention ?? (() => {}),
-    onCopyText: text => props.onCopyText?.(text),
+    onCopyText: text => {
+      if (props.copyCommands) void props.copyCommands.copyPlainText(text);
+      else props.onCopyText?.(text);
+    },
     onShowNotice: (msg, isError) => props.onNotice?.(msg, isError),
   });
   const sideScopeKey = threadId ? `${props.context.scopeKey}:side:${threadId}` : null;

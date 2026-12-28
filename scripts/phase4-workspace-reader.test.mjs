@@ -1260,9 +1260,9 @@ test("测试 15：Reader 域收口守卫（清理 diffMode / 单一真源导入 
   assert.doesNotMatch(extSrc, /请通过 renderSubagent 插槽挂载/, "SessionSlotView 不得展示开发态占位提示");
   assert.match(readerSrc, /data-session-keepalive-tab/, "WorkspaceReader 桌面端必须保活 side/subagent 会话面板");
 
-  // 6. 独立预览窗口：33 个外观 Token、GlobalTextContextMenu、@elves/ui copyText 与媒体白名单
+  // 6. 独立预览窗口：33 个外观 Token、GlobalTextContextMenu、createWorkspaceCopyCommands 与媒体白名单
   assert.match(standaloneSrc, /GlobalTextContextMenu/);
-  assert.match(standaloneSrc, /copyText as copyClipboardText/);
+  assert.match(standaloneSrc, /createWorkspaceCopyCommands/);
   assert.match(standaloneSrc, /closeActiveMediaPreviews/);
   assert.match(standaloneSrc, /elves-native-back/);
   assert.match(standaloneSrc, /pagehide/);

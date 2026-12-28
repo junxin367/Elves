@@ -1,8 +1,8 @@
-import { copyRichContent, copyText } from "../../../../../packages/elves-ui/src/lib/clipboard";
+import { copyRichContent, copyText, mintClipboardHtml } from "../../../../../packages/elves-ui/src/lib/clipboard";
 import { MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath } from "./composerFileMentions";
 import type { ProseMirrorEditorViewLike, ProseMirrorPromptController, ProseMirrorPromptModule } from "./prosemirrorPromptHelpers";
 
-interface PromptContextMenuHostElement extends HTMLElement {
+export interface PromptContextMenuHostElement extends HTMLElement {
   value?: string;
   selectionStart?: number;
   selectionEnd?: number;
@@ -247,7 +247,12 @@ export function attachProseMirrorContextMenuHooks(element: HTMLElement, deps: Co
       if (!serialized.plain) return { handled: true };
       await copyText(serialized.plain);
     } else {
-      await copyRichContent({ plain: serialized.plain, html: serialized.html ?? "" });
+      const mintedHtml = mintClipboardHtml(serialized.html);
+      if (mintedHtml) {
+        await copyRichContent({ plain: serialized.plain, html: mintedHtml });
+      } else if (serialized.plain) {
+        await copyText(serialized.plain);
+      }
     }
     return { handled: true };
   };
@@ -270,11 +275,12 @@ export function attachProseMirrorContextMenuHooks(element: HTMLElement, deps: Co
     const beforeStart = readPlainOffset(pmModule, beforeDoc, cutRange.from, 0);
     const beforeEnd = readPlainOffset(pmModule, beforeDoc, cutRange.to, beforeStart);
     const beforeSig = buildCutIntegritySignature(pmModule, beforeDoc);
-    const copied = serialized.plainOnly
-      ? serialized.plain
+    const mintedHtml = serialized.plainOnly ? null : mintClipboardHtml(serialized.html);
+    const copied = mintedHtml
+      ? await copyRichContent({ plain: serialized.plain, html: mintedHtml }, { silent: true })
+      : serialized.plain
         ? await copyText(serialized.plain, { silent: true })
-        : true
-      : await copyRichContent({ plain: serialized.plain, html: serialized.html ?? "" }, { silent: true });
+        : true;
     if (!copied) return { handled: true };
     if (isBlocked() || deps.getController() !== controller) return { handled: true };
     if (buildCutIntegritySignature(pmModule, controller.view.state.doc) !== beforeSig) {

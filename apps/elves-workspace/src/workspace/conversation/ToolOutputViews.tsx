@@ -1,5 +1,6 @@
 import { Button, Icon, cn } from "@elves/ui";
-import { useMemo, useRef, useState } from "react";
+import { copyText } from "@elves/ui/lib/clipboard";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { useOnDemandStreamPacedText } from "../../stores/streamPacerStore";
 import type { ToolResultPart, TranscriptMediaAsset } from "./conversationModel";
@@ -73,7 +74,20 @@ export function CommandShellBlock({
 }) {
   const [copied, setCopied] = useState(false);
   const outputRef = useRef<HTMLPreElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const isDeferred = Boolean(outputDeferred && !outputText);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const { shownChars, showMore } = usePaginatedShownChars(resetKey ? `${resetKey}:${commandText}` : commandText);
   const hydrate = useToolHydrateState({
     onHydrate,
@@ -92,15 +106,16 @@ export function CommandShellBlock({
         : (outputPreview ?? "")
       : [commandText ? `$ ${commandText}` : "", outputText || outputPreview || ""].filter(Boolean).join("\n");
     if (!content) return;
-    try {
-      if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-        await globalThis.navigator.clipboard.writeText(content);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }
-    } catch {
-      // 忽略剪贴板权限拒绝
-    }
+    // 用户要求（UI-038）：统一经 @elves/ui/lib/clipboard 的 copyText 复制，获得 HTTP execCommand 降级、elves-copy 事件与失败提示，
+    // 且仅当 ok === true 时才切换已复制勾号，卸载时清理 1500ms 定时器。
+    const ok = await copyText(content);
+    if (!ok || !mountedRef.current) return;
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    setCopied(true);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopied(false);
+    }, 1500);
   };
 
   const { visibleText: visibleOutput, hasMore: hasMoreOutput } = slicePaginatedText(outputText, shownChars);

@@ -108,7 +108,7 @@ flowchart TB
 | `components/ContextMenu.tsx`、`contextMenuUtils.ts`、`TextContextMenu.tsx` | `ContextMenu`、`CONTEXT_MENU_MIN_WIDTH`（`176px`）、`platformContextShortcuts`、`shouldYieldToNativeTouchMenu`、`installTextContextMenu`、`GlobalTextContextMenu` | PC 与桌面端正文选区及可编辑输入框的统一 HTML 方案 B 右键菜单（最小宽 `176px`、0ms 开 / 120ms 退场、快捷键提示、选区保护、二级子菜单、触屏退让原生选字气泡与 `#prompt` 自定义粘贴钩子） |
 | `primitives/Dialog.tsx` 与 `pages/settings/shared/SettingsPromptDialog.tsx` | `DialogRoot`、`ConfirmDialog`、`ContainerDialog`、`SettingsPromptDialog` | 确认对话框（危险确认禁用遮罩关闭、初始焦点落取消按钮、提交中锁定关闭）、提示词编辑弹窗与标准容器弹窗壳（固定头、滚动正文、可选右对齐底栏、完整遮罩指针序列防拖选/多点触控误关、背景滚动锁定与回焦） |
 | `primitives/Toast.tsx` | `ToastProvider`、`ToastViewport`、`showToast`、`dismissToast`、`clearToasts` | 页面顶部居中提示条（z-index 600 压过模态框、220ms 弹入 / 165ms 语义保真退场、默认 `6500ms` 自动收起、悬停/聚焦暂停计时） |
-| `lib/clipboard.ts` | `copyText`、`copyImage`、`copyRichContent`、`readClipboardText`、`readClipboardContent` | 复制文本/图片与受控剪贴板读取 |
+| `lib/clipboard.ts` | `ClipboardHtml`、`ClipboardWritePayload`、`isElvesClipboardHtml`、`mintClipboardHtml`、`writeClipboard`、`copyText`、`copyImage`、`copyRichContent`、`readClipboardText`、`readClipboardContent`、`serializeRichSkillSelection` | 全站唯一品牌剪贴板写入与受控读取实现（由 `js-lock-ui-clipboard` 三语言锁保护，纯 `.ts` 模块通过 `@elves/ui/lib/clipboard` 子路径导入）：`ClipboardHtml` 隔离行内芯片富文本 HTML、运行期剥离非法 HTML、HTTP 非安全上下文经临时 `<textarea>` 双格式 `execCommand("copy")` 降级并支持 `{ silent: true }` 静默失败不双弹 |
 | `primitives/Tooltip.tsx` | `TooltipProvider`、`Tooltip`、`MIN_TOOLTIP_DELAY_MS`、`HOVER_POPUP_DELAY_MS` | 主题化悬停工具提示：输入区与普通悬停气泡统一延迟 **`300ms`**，**设置页富文本悬停提示延迟 `350ms`**；支持指针移入浮层保持可见 |
 | `primitives/Skeleton.tsx` | `SkeletonBox`、`SkeletonLine`、`RevalidatingContainer` | 整行纯骨架与 0px 占高顶部 2px 后台刷新扫描线 |
 

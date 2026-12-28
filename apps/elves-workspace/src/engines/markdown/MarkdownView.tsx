@@ -6,6 +6,7 @@
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
+import { copyText } from "@elves/ui/lib/clipboard";
 import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeFileMentionDisplayMap } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { quoteIconName, quotePreviewText } from "../../../../../assets/harness/features/quotes/model.js";
@@ -36,6 +37,7 @@ import {
 import "../highlight/highlight.css";
 import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteImagePattern, remoteVideoPattern } from "./attachments";
 import { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler } from "./frameScheduler";
+import { bindHtmlBlockCodeCopyDelegation } from "./htmlBlockCopyDelegation";
 import { createIncrementalMarkdownEngine } from "./incrementalEngine";
 import {
   type DeferredLocalFileMenuHost,
@@ -814,8 +816,8 @@ const CodeBlockView = memo(function CodeBlockView({
     const onCopyCode = getLatestFromCallbacks?.()?.onCopyCode ?? fallbackOnCopyCode;
     if (onCopyCode) {
       onCopyCode(codeText, block.rawLanguage);
-    } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-      void globalThis.navigator.clipboard.writeText(codeText);
+    } else {
+      void copyText(codeText);
     }
   }, [block.codeText, block.rawLanguage, fallbackOnCopyCode, getLatestFromCallbacks]);
 
@@ -1829,9 +1831,11 @@ const HtmlBlockView = memo(function HtmlBlockView({
       }
     };
 
+    const unbindCodeCopy = bindHtmlBlockCodeCopyDelegation(el, () => getLatestCallbacks().onCopyCode);
     el.addEventListener("click", handleClick);
     el.addEventListener("contextmenu", handleContextMenu);
     return () => {
+      unbindCodeCopy();
       el.removeEventListener("click", handleClick);
       el.removeEventListener("contextmenu", handleContextMenu);
     };

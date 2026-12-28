@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./lib/clipboard": "./src/lib/clipboard.ts",
     "./lib/motion": "./src/lib/motion.ts",
     "./lib/position": "./src/lib/position.ts",
     "./styles/workspace.css": "./src/styles/workspace.css",

@@ -1,0 +1,53 @@
+id: js-lock-ui-clipboard
+valid:
+  - 'import { isElvesClipboardHtml, mintClipboardHtml, writeClipboard } from "./canonical";'
+  - 'const ok = writeClipboard({ kind: "plain", text: "a" });'
+  - 'const isElvesClipboardHtml = 1;'
+  - 'const api = { writeClipboard() { return true; } };'
+  - 'function writeClipboardHelper(v) { return v; }'
+invalid:
+  - 'function isElvesClipboardHtml(v) { return Boolean(v); }'
+  - 'export { isElvesClipboardHtml } from "./other.js";'
+  - 'export { alias as isElvesClipboardHtml };'
+  - 'function mintClipboardHtml(v) { return v; }'
+  - 'export { mintClipboardHtml } from "./other.js";'
+  - 'export { alias as mintClipboardHtml };'
+  - 'function writeClipboard(v) { return v; }'
+  - 'const writeClipboard = v => v;'
+  - 'export { writeClipboard } from "./other.js";'
+  - 'export { alias as writeClipboard };'
+---
+id: ts-lock-ui-clipboard
+valid:
+  - 'import { isElvesClipboardHtml, mintClipboardHtml, writeClipboard } from "@elves/ui/lib/clipboard";'
+  - 'const ok = writeClipboard({ kind: "plain", text: "a" });'
+  - 'declare function writeClipboard(v: unknown): Promise<boolean>;'
+  - 'export type { writeClipboard } from "./types";'
+  - 'export { type writeClipboard } from "./types";'
+  - 'function writeClipboardHelper(v: unknown): unknown { return v; }'
+invalid:
+  - 'export function isElvesClipboardHtml(v: unknown): boolean { return Boolean(v); }'
+  - 'const isElvesClipboardHtml = ((v: unknown) => Boolean(v)) as (x: unknown) => boolean;'
+  - 'export { isElvesClipboardHtml } from "./other";'
+  - 'export { alias as isElvesClipboardHtml };'
+  - 'export function mintClipboardHtml(v: unknown): unknown { return v; }'
+  - 'const mintClipboardHtml = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { mintClipboardHtml } from "./other";'
+  - 'export { alias as mintClipboardHtml };'
+  - 'export function writeClipboard(v: unknown): unknown { return v; }'
+  - 'const writeClipboard = ((v: unknown) => v) as (x: unknown) => unknown;'
+  - 'export { writeClipboard } from "./other";'
+  - 'export { alias as writeClipboard };'
+---
+id: tsx-lock-ui-clipboard
+valid:
+  - 'import { isElvesClipboardHtml, mintClipboardHtml, writeClipboard } from "@elves/ui/lib/clipboard";'
+  - 'export function Demo() { return <div>{String(isElvesClipboardHtml("x"))}</div>; }'
+  - 'export type { writeClipboard } from "./types";'
+invalid:
+  - 'export function writeClipboard(v: unknown) { return v; }'
+  - 'export const writeClipboard = (v: unknown) => v;'
+  - 'export { writeClipboard } from "./other";'
+  - 'export { alias as writeClipboard };'
+  - 'export function mintClipboardHtml(v: unknown) { return v; }'
+  - 'export { isElvesClipboardHtml } from "./other";'

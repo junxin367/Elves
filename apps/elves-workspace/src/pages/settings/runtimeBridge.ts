@@ -1,6 +1,7 @@
 // 设置中心运行时宿主桥接契约（SettingsRuntimeBridge）与安全默认 fallback。
 // 零 DOM、零 React 依赖；统一收口对宿主 api()、外观引擎、共享设置、平台能力与工作区动作的调用。
 
+import { copyText as copyClipboardText } from "@elves/ui/lib/clipboard";
 import {
   APPEARANCE_BOUNDS,
   BACKGROUND_PRESET_CUSTOM,
@@ -406,44 +407,9 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     invalidateModelCatalog: async () => {},
     syncInstanceCatalog: async () => null,
     renderSidebar: () => {},
-    // 按 6072e9be6 恢复（LP-0690）：旧位置 assets/harness/ui/clipboard.js:16-42；
+    // 按 6072e9be6 恢复（LP-0690）并收口至 @elves/ui/lib/clipboard 唯一实现（UI-038）：
     // 无 navigator.clipboard.writeText 时回退为只读 textarea + document.execCommand("copy")，清理节点、恢复原焦点并在成功时派发 elves-copy。
-    copyText: async text => {
-      try {
-        if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-          await navigator.clipboard.writeText(text);
-        } else if (
-          typeof document !== "undefined" &&
-          typeof document.createElement === "function" &&
-          document.body &&
-          typeof document.execCommand === "function"
-        ) {
-          const previous = document.activeElement as HTMLElement | null;
-          const field = document.createElement("textarea");
-          field.value = text;
-          field.readOnly = true;
-          field.style.position = "fixed";
-          field.style.opacity = "0";
-          document.body.append(field);
-          try {
-            field.select();
-            if (!document.execCommand("copy")) return false;
-          } finally {
-            field.remove();
-            previous?.focus?.({ preventScroll: true });
-          }
-        } else {
-          return false;
-        }
-        if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
-          const EventCtor = typeof CustomEvent === "function" ? CustomEvent : typeof Event === "function" ? Event : null;
-          if (EventCtor) document.dispatchEvent(new EventCtor("elves-copy"));
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    copyText: (text, options) => copyClipboardText(text, { silent: options?.silent ?? true }),
     openExternalHelp: url => {
       if (typeof window !== "undefined" && typeof window.open === "function") {
         window.open(url, "_blank", "noopener,noreferrer");

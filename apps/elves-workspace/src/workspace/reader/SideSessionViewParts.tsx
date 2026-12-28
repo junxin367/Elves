@@ -87,6 +87,7 @@ import {
   resolveBackendConnected,
 } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
+import type { WorkspaceCopyCommands } from "../clipboard/workspaceCopyCommands";
 import type { ReaderSideSessionData } from "./readerStore";
 import {
   INITIAL_SESSION_MISSING_STATE,
@@ -124,6 +125,7 @@ export interface SideSessionViewProps {
   readonly isAndroidContainer?: boolean;
   readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
   readonly onOpenIndependentWindow?: (path: string, line?: number | null) => void;
+  readonly copyCommands?: WorkspaceCopyCommands;
   readonly onCopyText?: (value: string) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSyncSideState?: (threadId: string, patch: Partial<ReaderSideSessionData>, source?: "pane" | "related" | "event", scopeKey?: string) => void;
