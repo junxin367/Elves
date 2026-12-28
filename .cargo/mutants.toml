@@ -1,0 +1,14 @@
+# Elves Rust 变异测试配置（cargo-mutants）。
+# 仅在隔离工作树或 git archive 干净副本内对 Stage 1-2 优排候选模块执行，禁止在主工作区 --in-place 运行。
+# Dynamic Mutant Subsumption（DMS）完整击杀矩阵模式通过 nextest 的 mutants-dms profile（fail-fast = false）运行。
+
+test_tool = "nextest"
+workspace = true
+timeout_multiplier = 5.0
+minimum_test_timeout = 30.0
+exclude_globs = [
+  "crates/**/tests.rs",
+  "crates/**/*_tests.rs",
+  "crates/**/tests/**",
+  "crates/elves-assets/build.rs",
+]

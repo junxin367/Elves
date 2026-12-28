@@ -6043,7 +6043,7 @@ test("[LP-0546] skill-catalog.ts::catalogWithinMaxAge 拒绝非法/未来时间�
 
 test("[LP-0184] C2-1112/1120/1122/1123/1125：SettingRow 非 label 容器、调度器与 Read-Over-WS 桥接、HTTP 424/401 授权区分及 trackRelease 幂等回归", async () => {
   // 对应旧用例：ref/scripts/harness-ui-state/15-streaming-scheduler-worker.case.mjs:256,1345,1570,1591,1899
-  const { transformTsxFileClassic } = await import("./fixtures/logic-parity-test-helpers.mjs");
+  const { evaluateVirtualModuleCode, transformTsxFileClassic } = await import("./fixtures/logic-parity-test-helpers.mjs");
   const scheduler = await import("../assets/harness/core/request-scheduler.js");
   const channels = await import("../assets/harness/channels.js");
   const apiMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/api.ts");
@@ -6052,14 +6052,15 @@ test("[LP-0184] C2-1112/1120/1122/1123/1125：SettingRow 非 label 容器、调�
   const connState = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/connection-state.ts");
 
   // 1) C2-1112：SettingRow 外层容器严格使用非交互 <div> 而非 <label>，避免点击标题或空白区误触开关
-  const transformedRow = await transformTsxFileClassic(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingRow.tsx");
+  const settingRowRel = "apps/elves-workspace/src/pages/settings/shared/SettingRow.tsx";
+  const transformedRow = await transformTsxFileClassic(REPO_ROOT, settingRowRel);
   const rowBody = transformedRow.code.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "").replace(/\bexport\s+(?=function|const|class)/g, "");
   const h = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
-  const settingRowExports = new Function("__h", "__Frag", "Button", "cn", `${rowBody}\nreturn { SettingRow };`)(
-    h,
-    Symbol("Fragment"),
-    Symbol("Button"),
-    (...parts) => parts.filter(Boolean).join(" "),
+  const settingRowExports = evaluateVirtualModuleCode(
+    resolve(REPO_ROOT, settingRowRel),
+    { __h: h, __Frag: Symbol("Fragment"), Button: Symbol("Button"), cn: (...parts) => parts.filter(Boolean).join(" ") },
+    rowBody,
+    "{ SettingRow }",
   );
   const collectTags = (node, acc = []) => {
     if (!node || typeof node !== "object") return acc;

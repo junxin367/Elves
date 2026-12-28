@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "description": "Elves 全仓测试入口单源真值清单（由 scripts/test-audit/reconcile.mjs 与 main-tests.yml / pr-build.yml / macos-build.yml / android-jvm-tests.yml / experience:check 强制对账）。",
+  "frontendCiTests": [
+    "scripts/workspace-root-e2e.test.mjs",
+    "scripts/transcript-layout-invariants.test.mjs",
+    "scripts/manager-behavior-dom.test.mjs",
+    "scripts/session-active-sync.test.mjs",
+    "scripts/workspace-side-session-prod-smoke.test.mjs",
+    "scripts/session-switch-60fps.test.mjs",
+    "scripts/phase0-visual-baseline.test.mjs",
+    "scripts/phase4-conversation-composer.test.mjs",
+    "scripts/phase4-shell-sidebar.test.mjs",
+    "scripts/phase4-workspace-reader.test.mjs",
+    "scripts/phase3-settings.test.mjs",
+    "scripts/phase3-remote-access.test.mjs",
+    "scripts/phase2-datetime-contextmenu.test.mjs",
+    "scripts/clipboard-pipeline-regression.test.mjs",
+    "scripts/phase1-diff-and-panel.test.mjs",
+    "scripts/phase1-incremental-markdown.test.mjs",
+    "scripts/phase1-virtualization.test.mjs",
+    "scripts/shared-image-lightbox-switch.test.mjs",
+    "scripts/opt025-offscreen-freeze-layout.test.mjs",
+    "scripts/phase5-manager-unification.test.mjs",
+    "scripts/workspace-tabs.test.mjs",
+    "scripts/conversation-pane-dom.test.mjs",
+    "scripts/conversation-pane.test.mjs",
+    "scripts/windowed-transcript.test.mjs",
+    "scripts/session-model.test.mjs",
+    "scripts/mcp-settings.test.mjs",
+    "scripts/skills-settings.test.mjs",
+    "scripts/remote-access-primary-order.test.mjs",
+    "scripts/send-preferences.test.mjs",
+    "scripts/check-arch-ratchets.test.mjs",
+    "scripts/test-audit.test.mjs",
+    "scripts/ui027-boundaries.test.mjs",
+    "scripts/harness-e2e-evidence.test.mjs",
+    "scripts/dup-tools.test.mjs",
+    "scripts/format-config.test.mjs",
+    "scripts/harness-e2e-environment.test.mjs",
+    "scripts/harness-e2e-receipt-driver.test.mjs",
+    "scripts/harness-undeclared-names.test.mjs",
+    "scripts/harness-test-infra.test.mjs",
+    "scripts/sync-harness-preloads.test.mjs",
+    "scripts/phase4-protocol-stores.test.mjs",
+    "scripts/harness-core-primitives.test.mjs",
+    "scripts/extension-settings-shared.test.mjs",
+    "scripts/file-mentions.test.mjs",
+    "scripts/quote-references.test.mjs",
+    "scripts/object-capabilities.test.mjs",
+    "scripts/network-probe.test.mjs",
+    "scripts/windows-remote-titlebar.test.mjs",
+    "scripts/windows-remote-cache.test.mjs",
+    "scripts/hidden-process.test.mjs",
+    "scripts/send-timing.test.mjs",
+    "scripts/antigravity-pending-steering.test.mjs",
+    "scripts/cross-device-recovery-audit.test.mjs",
+    "scripts/desktop-update.test.mjs",
+    "scripts/goal-completed-event.test.mjs",
+    "scripts/html-preview.test.mjs",
+    "scripts/manual-unread.test.mjs",
+    "scripts/menu-search-ime.test.mjs",
+    "scripts/priority-sort.test.mjs",
+    "scripts/selected-thread-reconcile.test.mjs",
+    "scripts/sidebar-search-auto-close.test.mjs",
+    "scripts/user-message-nav.test.mjs",
+    "scripts/experience/e15.test.mjs",
+    "scripts/experience/e24.test.mjs",
+    "scripts/experience/experience-guards.test.mjs",
+    "scripts/experience/record.test.mjs",
+    "scripts/stream-pacer.test.mjs",
+    "scripts/worker-runtime.test.mjs",
+    "scripts/state-block-inline-icon.test.mjs"
+  ],
+  "quarantinedOrphans": [
+    {
+      "file": "scripts/harness-recovery.test.mjs",
+      "reason": "长期脱离 CI 后用例 9/10 断言与当前重连读取顺序失配（/api/read/history vs /api/read/queue），待复核后修复并转正进 CI",
+      "triage": "REWRITE_OR_FIX",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "file": "scripts/workspace-tab-search.test.mjs",
+      "reason": "用例 1 行为失配、用例 5 强依赖未入库 temp/workspace-tab-search-plan-d-variants.html、用例 6 断言 workspace-app.css 0 !important 失败，待去 temp 依赖并对齐现行实现",
+      "triage": "REWRITE_OR_FIX",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "file": "scripts/worker-browser.test.mjs",
+      "reason": "构建 assets/harness/app 后无头 Chromium Worker 回归仍失败，待定位 Worker 浏览器加载契约后转正",
+      "triage": "REWRITE_OR_FIX",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "file": "scripts/turn-plan.test.mjs",
+      "reason": "纯逻辑用例 1-4 全绿，用例 5 无头 Chromium TurnPlanCard 样式验收失败，待复核后转正",
+      "triage": "REWRITE_OR_FIX",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "file": "scripts/experience/draft-replay-protection.test.mjs",
+      "reason": "61s Chromium 回放用例 1（未发送保护弹窗）当前失败，属会话体验阶段修复范围，待阶段 3.5 收口后统一复核",
+      "triage": "DEFERRED_SESSION_UX",
+      "verifiedAt": "2026-12-29"
+    }
+  ],
+  "pythonCiTests": [
+    "scripts/session-deletion.test.py",
+    "scripts/agy-discovery.test.py",
+    "scripts/claude-config-file.test.py",
+    "scripts/claude-shared-history.test.py"
+  ],
+  "androidJvmTests": [
+    "apps/elves-android/app/src/test/java/com/junxin367/elves/BrowserStateMachineTest.java",
+    "apps/elves-android/app/src/test/java/com/junxin367/elves/HeifImagePolicyTest.java",
+    "apps/elves-android/app/src/test/java/com/junxin367/elves/WebViewVersionPolicyTest.java"
+  ],
+  "rustCiMatrix": {
+    "windowsMainCommands": [
+      "cargo test --workspace --exclude elves-harness --no-fail-fast",
+      "cargo test -p elves-harness --lib"
+    ],
+    "knownFeatureGaps": [
+      {
+        "feature": "debug-edition",
+        "affectedTargets": ["apps/elves/src-tauri/src/devtools_debug.rs", "elves-debug", "elves-callback-debug"],
+        "notes": "main-tests.yml 与 pr-build.yml 未启用 --features debug-edition"
+      }
+    ],
+    "knownPlatformGaps": [
+      {
+        "cfg": "target_os = \"macos\"",
+        "coveredBy": ".github/workflows/macos-build.yml",
+        "notes": "macos-build.yml 仅跑 20 条白名单定向 cargo test，未跑全量 --workspace"
+      },
+      {
+        "cfg": "unix / not(windows)",
+        "coveredBy": "manual-or-macos-partial",
+        "notes": "antigravity/quota_tui.rs、service.rs 等非 Windows 条件单测在 windows-latest 上不编译"
+      }
+    ]
+  },
+  "rustKnownReasonlessIgnores": [
+    {
+      "file": "crates/elves-harness/src/codex/mod.rs",
+      "functions": [
+        "installed_engine_prewarm_smoke",
+        "installed_engine_performance_smoke",
+        "installed_engine_native_pins_read_only_smoke",
+        "installed_engine_read_only_smoke"
+      ],
+      "reason": "本机已安装原生 Codex CLI 冒烟测试，待补齐 #[ignore = \"...\"] 说明"
+    }
+  ]
+}

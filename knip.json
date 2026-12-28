@@ -1,0 +1,63 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "ignore": [
+    "assets/harness/vendor/**",
+    "assets/harness/app/**",
+    "assets/harness/management/**",
+    "temp/**",
+    "target/**",
+    "dist/**"
+  ],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "assets/harness/app.js!",
+        "assets/harness/pwa.js!",
+        "assets/harness/sw.js!",
+        "assets/harness/events-worker.js!",
+        "assets/harness/cache-recovery.js!",
+        "assets/harness/workspace-preview.js!",
+        "assets/harness/*-bridge.js!"
+      ],
+      "project": [
+        "assets/harness/**/*.js!",
+        "!assets/harness/vendor/**",
+        "!assets/harness/app/**",
+        "!assets/harness/management/**"
+      ]
+    },
+    "apps/elves-workspace": {
+      "entry": [
+        "src/islands/entry.ts!",
+        "src/workers/document/document.worker.ts!",
+        "src/workers/image/image.worker.ts!",
+        "src/workers/highlight/highlight.worker.ts!"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}!",
+        "!src/**/*.d.ts"
+      ]
+    },
+    "apps/elves-management": {
+      "entry": [
+        "src/main.tsx!"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}!",
+        "!src/**/*.d.ts"
+      ]
+    },
+    "packages/elves-ui": {
+      "entry": [
+        "src/index.ts!",
+        "src/lib/clipboard.ts!",
+        "src/lib/motion.ts!",
+        "src/lib/position.ts!"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}!",
+        "!src/**/*.d.ts"
+      ]
+    }
+  }
+}

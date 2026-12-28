@@ -694,6 +694,41 @@ test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台�
     assert.ok(res.violations.some(v => v.source === "crates/demo/src/lib.rs" && v.reason.includes("2026-06-30")));
     assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("2026-06-30")));
     assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("v0.1.2")));
+
+    // 同步核验纳入 Git 的机器可读注册表 scripts/test-lifecycle-registry.json 到期版本与旧路径下线连带拦截
+    await writeText(tempRoot, "scripts/legacy-coupled.test.mjs", "// coupled test\n");
+    await writeText(
+      tempRoot,
+      "scripts/test-lifecycle-registry.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [
+          {
+            id: "REG-EXPIRED-VER",
+            retireTrigger: { version: "0.1.3" },
+            coupledTests: [],
+          },
+          {
+            id: "REG-REMOVED-OLD-PATH",
+            retireTrigger: { version: "0.9.0", orWhenRemoved: ["apps/deleted-old.ts"] },
+            coupledTests: ["scripts/legacy-coupled.test.mjs"],
+          },
+        ],
+      }),
+    );
+    const resWithReg = collectRetirementDeadlines(tempRoot, {
+      today: "2026-12-12",
+      rustProductionFiles: [
+        {
+          absPath: join(tempRoot, "crates/demo/src/lib.rs"),
+          relPath: "crates/demo/src/lib.rs",
+        },
+      ],
+    });
+    assert.equal(resWithReg.registryCheckedEntries, 2);
+    assert.equal(resWithReg.count, 6);
+    assert.ok(resWithReg.violations.some(v => v.source.includes("REG-EXPIRED-VER") && v.reason.includes("v0.1.3")));
+    assert.ok(resWithReg.violations.some(v => v.source.includes("REG-REMOVED-OLD-PATH") && v.reason.includes("legacy-coupled.test.mjs")));
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

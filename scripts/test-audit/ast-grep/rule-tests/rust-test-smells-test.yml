@@ -1,0 +1,18 @@
+id: rust-smell-redundant-assert-true
+valid:
+  - 'assert!(ok);'
+  - 'assert!(items.len() > 0);'
+invalid:
+  - 'assert!(true);'
+---
+id: rust-smell-redundant-self-eq
+valid:
+  - 'assert_eq!(actual, expected);'
+invalid:
+  - 'assert_eq!(value, value);'
+---
+id: rust-smell-empty-test-body
+valid:
+  - 'fn checks_invariant() { assert_eq!(1 + 1, 2); }'
+invalid:
+  - 'fn placeholder_test() {}'

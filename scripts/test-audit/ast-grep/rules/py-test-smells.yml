@@ -1,0 +1,34 @@
+# Stage 2：Python 测试静态异味预筛规则集（恒真断言 / 恒等自比 / 空 pass 测试体）。
+id: py-smell-redundant-assert-true
+language: Python
+severity: warning
+message: 冗余恒真断言（assertTrue(True) / assert True），无故障检出价值。
+files:
+  - "scripts/**/*.test.py"
+rule:
+  any:
+    - pattern: self.assertTrue(True)
+    - pattern: assert True
+---
+id: py-smell-redundant-self-eq
+language: Python
+severity: warning
+message: 冗余恒等自比 assertEqual($X, $X)。
+files:
+  - "scripts/**/*.test.py"
+rule:
+  pattern: self.assertEqual($X, $X)
+---
+id: py-smell-empty-test
+language: Python
+severity: warning
+message: 发现仅含 pass 的空 Python 测试函数。
+files:
+  - "scripts/**/*.test.py"
+rule:
+  pattern: |
+    def $FN(self):
+        pass
+constraints:
+  FN:
+    regex: ^test_

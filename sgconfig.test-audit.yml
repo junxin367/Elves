@@ -1,0 +1,7 @@
+# Elves 静态测试异味预筛 ast-grep 项目配置（与 sgconfig.yml 重复锁定门禁正交隔离）。
+# 仅产出 warning/hint 级测试异味线索，供 Stage 2 老化排序队列消费，绝不替代变异测试做直接删除判定。
+
+ruleDirs:
+  - scripts/test-audit/ast-grep/rules
+testConfigs:
+  - testDir: scripts/test-audit/ast-grep/rule-tests

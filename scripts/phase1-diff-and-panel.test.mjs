@@ -549,6 +549,7 @@ test("测试 1：@pierre/diffs@1.7.3 对 3 份本仓库真实提交样本（约 
 });
 
 test("测试 2：OPT-011 Shadow DOM 选区引用（单行、多行、跨差异块、中文、超出视口）与旧版 extractSelectionQuote 100% 逐字一致", async () => {
+  // @elves-test-lifecycle id=RETIRE-REACT19-DIFF-BASELINE kind=migration-parity
   // 加载 6072e9be6 基线 selection.js 做真实基线对照（若本地副本存在则直接调用原模块）
   const baselineSelectionPath = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness/features/quotes/selection.js");
   const baselinePaneRegistryPath = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness/core/pane-registry.js");

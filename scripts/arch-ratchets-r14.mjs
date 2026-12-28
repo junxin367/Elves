@@ -843,11 +843,76 @@ export function collectRetirementDeadlines(repoRoot, options = {}) {
     violations.push(...res.violations);
   }
 
+  // 5) 纳入 Git 的机器可读测试与兼容代码退役注册表（补齐 CI 无 docs/待跟进/ 及未联动测试的盲区）
+  let registryCheckedEntries = 0;
+  const registryRel = "scripts/test-lifecycle-registry.json";
+  const registryAbs = join(repoRoot, registryRel);
+  if (existsSync(registryAbs)) {
+    const currentSemver = parseSemver(currentVersion);
+    let parsedReg = null;
+    try {
+      parsedReg = JSON.parse(readFileSync(registryAbs, "utf8"));
+    } catch (err) {
+      violations.push({
+        source: registryRel,
+        line: 1,
+        reason: `解析退役注册表失败：${err?.message || err}`,
+        excerpt: "",
+      });
+    }
+    for (const entry of Array.isArray(parsedReg?.entries) ? parsedReg.entries : []) {
+      registryCheckedEntries++;
+      const trig = entry?.retireTrigger || {};
+      const entryLabel = `${registryRel}#${entry?.id || "unknown"}`;
+      if (trig.version) {
+        const parsedVer = parseSemver(trig.version);
+        if (parsedVer && currentSemver && compareSemver(parsedVer, currentSemver) <= 0) {
+          violations.push({
+            source: entryLabel,
+            line: 1,
+            reason: `退役注册项版本不高于当前版本：v${trig.version} <= v${currentVersion}`,
+            excerpt: String(entry?.notes || "").slice(0, 120),
+          });
+        }
+      }
+      if (trig.orAfterDate && trig.orAfterDate <= today) {
+        violations.push({
+          source: entryLabel,
+          line: 1,
+          reason: `退役注册项日期已过期：${trig.orAfterDate} <= ${today}`,
+          excerpt: String(entry?.notes || "").slice(0, 120),
+        });
+      }
+      const removedPaths = Array.isArray(trig.orWhenRemoved) ? trig.orWhenRemoved : [];
+      const anyRemoved = removedPaths.some(p => p && !existsSync(join(repoRoot, normalizeRelPath(p))));
+      if (anyRemoved) {
+        const remainingCoupled = [...(entry?.coupledTests || []), ...(entry?.coupledGates || [])]
+          .map(s =>
+            normalizeRelPath(
+              String(s || "")
+                .split("#")[0]
+                .split("::")[0],
+            ),
+          )
+          .filter(p => p && !p.includes("*") && existsSync(join(repoRoot, p)));
+        if (remainingCoupled.length > 0) {
+          violations.push({
+            source: entryLabel,
+            line: 1,
+            reason: `关联旧路径已下线但仍残留耦合测试/门禁：${remainingCoupled.join(", ")}`,
+            excerpt: String(entry?.notes || "").slice(0, 120),
+          });
+        }
+      }
+    }
+  }
+
   return {
     today,
     currentVersion,
     checkedFiles,
     ledgerCheckedRows,
+    registryCheckedEntries,
     count: violations.length,
     violations,
   };

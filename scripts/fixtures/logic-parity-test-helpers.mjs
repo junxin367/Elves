@@ -714,6 +714,14 @@ export async function withWebScript(webRoot, relPath, globals, fn) {
   }
 }
 
+export function evaluateVirtualModuleCode(fullPath, scope, bodyCode, returnExpr) {
+  const keys = Object.keys(scope);
+  // 注入标准 file:// sourceURL 尾标，保证 Node V8 Profiler 逐用例 Dynamic Contexts 能够归因回真实生产文件，避免沦为匿名 eval 盲区。
+  const sourceUrl = `${pathToFileURL(path.resolve(fullPath)).href}?elvesVirtualTsx=1`;
+  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};\n//# sourceURL=${sourceUrl}`);
+  return factory(...keys.map(k => scope[k]));
+}
+
 export async function loadWorkspaceTsxInNode(relPath, scope, exportNames, repoRoot = path.resolve(import.meta.dirname, "../..")) {
   const { readFile } = await import("node:fs/promises");
   const { transformWithOxc } = await import("vite");
@@ -728,9 +736,7 @@ export async function loadWorkspaceTsxInNode(relPath, scope, exportNames, repoRo
     .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
   const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
-  const keys = Object.keys(scope);
-  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
-  return { src, exports: factory(...keys.map(k => scope[k])) };
+  return { src, exports: evaluateVirtualModuleCode(fullPath, scope, bodyCode, returnExpr) };
 }
 
 export function buildSampleSkillQueuedMessages() {

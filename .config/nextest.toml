@@ -1,0 +1,22 @@
+# Elves cargo-nextest 配置：为变异测试区分快速早停（mutants-fast）与 DMS 完整击杀矩阵（mutants-dms）。
+
+[profile.default]
+status-level = "pass"
+final-status-level = "flaky"
+
+# 快速变异筛查：首条测试失败即中止，用于大范围摸底存活变异。
+[profile.mutants-fast]
+fail-fast = true
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+# DMS 动态涵盖归约专用 profile：严禁早停，仅配合 -E 覆盖子集过滤器运行并输出逐用例 JUnit XML 以构造完整 K(m)。
+[profile.mutants-dms]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[profile.mutants-dms.junit]
+path = "junit-mutants-dms.xml"
+store-success-output = false
+store-failure-output = false

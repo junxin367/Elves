@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "description": "Elves 机器可读测试与向后兼容代码退役注册表（纳入 Git，联动生产代码、耦合测试、夹具与过时门禁深度清理）。",
+  "entries": [
+    {
+      "id": "RETIRE-V022-LEGACY-MIGRATION",
+      "kind": "legacy-compat",
+      "owner": "OPT-022",
+      "status": "due_awaiting_confirmation",
+      "retireTrigger": {
+        "version": "0.2.2",
+        "orAfterDate": null,
+        "orWhenRemoved": ["crates/elves-core/src/legacy_migration.rs"]
+      },
+      "productionTargets": [
+        "crates/elves-core/src/legacy_migration.rs",
+        "apps/elves/src-tauri/src/entrypoint.rs",
+        "crates/elves-harness/src/service.rs",
+        "scripts/installer/windows/Elves.nsi"
+      ],
+      "coupledTests": [
+        "crates/elves-core/src/legacy_migration.rs::tests::*"
+      ],
+      "coupledFixtures": [],
+      "coupledGates": [],
+      "deepCleanAction": "delete_all_coupled",
+      "notes": "用户指定 v0.2.2 退役旧品牌目录单向复制逻辑；涉及用户历史数据迁移，清理前需确认 D3 窗口"
+    },
+    {
+      "id": "RETIRE-V022-LEGACY-IMPORT",
+      "kind": "legacy-compat",
+      "owner": "ARCH-R02",
+      "status": "due_awaiting_confirmation",
+      "retireTrigger": {
+        "version": "0.2.2",
+        "orAfterDate": null,
+        "orWhenRemoved": ["crates/elves-session-store/src/legacy_import.rs"]
+      },
+      "productionTargets": [
+        "crates/elves-session-store/src/legacy_import.rs",
+        "crates/elves-harness/src/turn_list.rs",
+        "crates/elves-harness/src/session_store_bridge.rs",
+        "crates/elves-harness/src/claude_store.rs",
+        "crates/elves-harness/src/antigravity/mod.rs",
+        "crates/elves-harness/src/controller_dispatch/authorized_dispatch.rs"
+      ],
+      "coupledTests": [
+        "crates/elves-session-store/src/tests.rs::*legacy*",
+        "crates/elves-harness/src/tests/r02_sqlite_history_read.rs::*legacy*"
+      ],
+      "coupledFixtures": [],
+      "coupledGates": [],
+      "deepCleanAction": "delete_all_coupled",
+      "notes": "旧版 {id}.json 只读惰性导入；到期经用户确认后连带清理导入代码与对应只读迁移用例"
+    },
+    {
+      "id": "RETIRE-V022-LAYERED-COMPACTION-V1",
+      "kind": "legacy-compat",
+      "owner": "ARCH-R12",
+      "status": "due_awaiting_confirmation",
+      "retireTrigger": {
+        "version": "0.2.2",
+        "orAfterDate": null,
+        "orWhenRemoved": []
+      },
+      "productionTargets": [
+        "crates/elves-core/src/layered_compaction.rs#REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX"
+      ],
+      "coupledTests": [
+        "crates/elves-core/src/layered_compaction/tests.rs::*legacy_base64*"
+      ],
+      "coupledFixtures": [],
+      "coupledGates": [],
+      "deepCleanAction": "delete_all_coupled",
+      "notes": "v1 URL-safe Base64 历史压缩载荷解码兼容分支；到期经用户确认后连带移除分支与对应测试"
+    },
+    {
+      "id": "RETIRE-REACT19-MD-BASELINE",
+      "kind": "migration-parity",
+      "owner": "React-19-Phase1",
+      "status": "active",
+      "retireTrigger": {
+        "version": "0.3.0",
+        "orAfterDate": "2027-03-01",
+        "orWhenRemoved": []
+      },
+      "productionTargets": [
+        "apps/elves-workspace/src/engines/markdown/markdownRenderer.ts",
+        "apps/elves-workspace/src/engines/markdown/incrementalEngine.ts"
+      ],
+      "coupledTests": [
+        "scripts/phase1-incremental-markdown.test.mjs#optional-baseline-6072e9be6"
+      ],
+      "coupledFixtures": [
+        "temp/baseline-6072e9be6/assets/harness/markdown-renderer.js",
+        "temp/baseline-6072e9be6/assets/harness/markdown.js",
+        "temp/baseline-6072e9be6/assets/harness/attachments.js"
+      ],
+      "coupledGates": [],
+      "deepCleanAction": "remove_transition_branch_keep_invariants",
+      "notes": "已于 Stage 0 解耦对未入库 temp/baseline-6072e9be6 的 CI 硬依赖；v0.3.0 前移除残留的可选旧基线比对分支，保留全部增量自洽与行为回归断言"
+    },
+    {
+      "id": "RETIRE-REACT19-DIFF-BASELINE",
+      "kind": "migration-parity",
+      "owner": "React-19-Phase1",
+      "status": "active",
+      "retireTrigger": {
+        "version": "0.3.0",
+        "orAfterDate": "2027-03-01",
+        "orWhenRemoved": []
+      },
+      "productionTargets": [
+        "apps/elves-workspace/src/engines/diff/pierreDiff.ts"
+      ],
+      "coupledTests": [
+        "scripts/phase1-diff-and-panel.test.mjs#optional-baseline-6072e9be6"
+      ],
+      "coupledFixtures": [
+        "temp/baseline-6072e9be6/assets/harness/features/quotes/selection.js",
+        "temp/baseline-6072e9be6/assets/harness/core/pane-registry.js"
+      ],
+      "coupledGates": [],
+      "deepCleanAction": "remove_transition_branch_keep_invariants",
+      "notes": "React 19 选区与 Diff 迁移期可选基线对照分支，计划 v0.3.0 前移除"
+    },
+    {
+      "id": "RETIRE-PROTOCOL-DEAD-ISLANDS",
+      "kind": "dead-island-cleanup",
+      "owner": "Test-Pruning-Stage1",
+      "status": "active",
+      "retireTrigger": {
+        "version": "0.3.0",
+        "orAfterDate": "2027-03-01",
+        "orWhenRemoved": [
+          "apps/elves-workspace/src/protocol/conversation/session-reader.ts",
+          "apps/elves-workspace/src/protocol/composer/models.ts",
+          "apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts"
+        ]
+      },
+      "productionTargets": [
+        "apps/elves-workspace/src/protocol/conversation/session-reader.ts",
+        "apps/elves-workspace/src/protocol/composer/models.ts",
+        "apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts",
+        "apps/elves-workspace/src/protocol/composer/session-menu-controller.ts",
+        "apps/elves-workspace/src/protocol/sidebar/filters.ts",
+        "apps/elves-workspace/src/protocol/index.ts"
+      ],
+      "coupledTests": [
+        "scripts/session-model.test.mjs#session-reader-and-models",
+        "scripts/phase4-protocol-stores.test.mjs#LP-0056-session-reader",
+        "scripts/conversation-pane.test.mjs#user-message-nav-status",
+        "scripts/user-message-nav.test.mjs#user-message-nav-status"
+      ],
+      "coupledFixtures": [],
+      "coupledGates": [],
+      "deepCleanAction": "delete_all_coupled",
+      "notes": "Stage 1 实证生产不可达的前端协议孤岛，人工复核后按孤岛包原子移除（engines/index.ts 避让会话体验阶段 3.5 锁定路径另行处理）"
+    }
+  ]
+}

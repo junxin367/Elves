@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "description": "Elves 高危回归护栏硬豁免策略（KEEP_GUARDRAIL）：命中下列规则的测试禁止因高龄或零失败被自动淘汰，但仍可参与静态质量审计或脆弱改写。",
+  "protectedFileGlobs": [
+    { "id": "rust-command-policy", "pattern": "crates/elves-core/tests/command_policy.rs", "reason": "Windows 无窗口子进程强制门禁" },
+    { "id": "rust-callback-no-popup", "pattern": "crates/elves-callback/tests/e2e_boundaries_and_no_popup.rs", "reason": "回调程序无弹窗与边界门禁" },
+    { "id": "rust-protocol-types", "pattern": "crates/elves-protocol-types/**/*.rs", "reason": "内部字段出口清洗与统一错误枚举契约" },
+    { "id": "rust-session-deletion", "pattern": "crates/elves-harness/src/session_deletion/**/*.rs", "reason": "永久删除屏障与跨语言删除计划一致性" },
+    { "id": "rust-deletion-tests", "pattern": "crates/elves-harness/src/tests/deletion.rs", "reason": "永久删除与保护屏障回归护栏" },
+    { "id": "rust-auth-transport", "pattern": "crates/elves-harness/src/tests/auth_and_transport.rs", "reason": "远程授权、403 与只读隔离安全边界" },
+    { "id": "js-arch-ratchets", "pattern": "scripts/check-arch-ratchets.test.mjs", "reason": "全仓架构棘轮门禁自测" },
+    { "id": "js-dup-tools", "pattern": "scripts/dup-tools.test.mjs", "reason": "重复防控与本机回环向量安全边界" },
+    { "id": "js-format-config", "pattern": "scripts/format-config.test.mjs", "reason": "Biome/Rustfmt/Lefthook 格式化门禁" },
+    { "id": "js-hidden-process", "pattern": "scripts/hidden-process.test.mjs", "reason": "Node 脚本无窗口子进程启动护栏" },
+    { "id": "js-undeclared-names", "pattern": "scripts/harness-undeclared-names.test.mjs", "reason": "前端未声明标识符静态安全门禁" },
+    { "id": "js-clipboard-xss", "pattern": "scripts/clipboard-pipeline-regression.test.mjs", "reason": "剪贴板净化、品牌 HTML 与词法防死循环安全护栏" },
+    { "id": "js-experience-gate", "pattern": "scripts/experience/**/*.test.mjs", "reason": "会话体验防退化门禁自身回归" },
+    { "id": "js-experience-scenarios", "pattern": "scripts/experience/scenarios/**/*.mjs", "reason": "会话体验 E1-E27 回放守门场景" },
+    { "id": "js-test-audit", "pattern": "scripts/test-audit.test.mjs", "reason": "废弃与冗余测试识别流水线自身回归" },
+    { "id": "py-session-deletion", "pattern": "scripts/session-deletion.test.py", "reason": "WSL 永久删除与 Rust 跨语言共享夹具契约" },
+    { "id": "py-agy-discovery", "pattern": "scripts/agy-discovery.test.py", "reason": "WSL 会话发现与 Rust 跨语言共享夹具契约" }
+  ],
+  "protectedTestNamePatterns": [
+    { "id": "security-403-auth", "regex": "(?:403|forbidden|readonly|read_only|unauthori|csrf|xss|sanitize|traversal|escape|symlink|reparse)", "flags": "i" },
+    { "id": "deletion-barrier", "regex": "(?:deletion_barrier|permanent_delet|永久删除|删除屏障)", "flags": "i" },
+    { "id": "no-popup-window", "regex": "(?:no_popup|CREATE_NO_WINDOW|无窗口|闪窗)", "flags": "i" },
+    { "id": "anti-regression-invariant", "regex": "(?:invariants?|guardrail|防退化|门禁|守门|不变量)", "flags": "i" }
+  ],
+  "protectedFixturePaths": [
+    "scripts/fixtures/session-deletion/",
+    "scripts/fixtures/agy-discovery/",
+    "scripts/experience/fixtures/"
+  ],
+  "traceabilityCommentPatterns": [
+    { "id": "user-requirement", "regex": "用户(?:明确)?要求|用户指定", "flags": "" },
+    { "id": "tracked-defect-id", "regex": "\\b(?:OPT|AGY|MEM|UI|TOKEN|ARCH-R)-?\\d{2,3}\\b", "flags": "" }
+  ]
+}

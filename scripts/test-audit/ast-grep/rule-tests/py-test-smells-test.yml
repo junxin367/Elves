@@ -1,0 +1,23 @@
+id: py-smell-redundant-assert-true
+valid:
+  - 'self.assertTrue(result.ok)'
+  - 'assert len(items) == 2'
+invalid:
+  - 'self.assertTrue(True)'
+  - 'assert True'
+---
+id: py-smell-redundant-self-eq
+valid:
+  - 'self.assertEqual(actual, expected)'
+invalid:
+  - 'self.assertEqual(res, res)'
+---
+id: py-smell-empty-test
+valid:
+  - |
+    def test_valid(self):
+        self.assertEqual(1 + 1, 2)
+invalid:
+  - |
+    def test_placeholder(self):
+        pass
