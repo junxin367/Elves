@@ -26,6 +26,7 @@ import { runE14 } from "./scenarios/e14.mjs";
 import { runE15 } from "./scenarios/e15.mjs";
 import { runE16Reduced } from "./scenarios/e16.mjs";
 import { runE17 } from "./scenarios/e17.mjs";
+import { runE18Composer } from "./scenarios/e18.mjs";
 import { runE24 } from "./scenarios/e24.mjs";
 import { runE25 } from "./scenarios/e25.mjs";
 import { runE26 } from "./scenarios/e26.mjs";
@@ -64,6 +65,10 @@ const KNOWN_ONLY_IDS = new Set([
   "E15",
   "E16",
   "E17",
+  "E18",
+  "E18①",
+  "E18②",
+  "E18③",
   "E20",
   "E21",
   "E23",
@@ -125,6 +130,7 @@ function matchOnly(onlySet, id) {
   if (onlySet.has(id)) return true;
   if (id.startsWith("E2b") && onlySet.has("E2b")) return true;
   if (id.startsWith("E4") && onlySet.has("E4")) return true;
+  if (id.startsWith("E18") && onlySet.has("E18")) return true;
   return false;
 }
 
@@ -328,7 +334,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   const want = id => matchOnly(only, id);
 
   const bundledE13Keys = new Set();
-  if (["E1", "E2a", "E3", "E11", "E16", "E21", "E23"].some(want)) {
+  if (["E1", "E2a", "E3", "E11", "E16", "E18①", "E21", "E23"].some(want)) {
     for (const fixtureName of plainFixtures) {
       for (const device of devices) {
         const wantIds = new Set();
@@ -353,6 +359,11 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         if (want("E16") && device === "电脑") {
           wantIds.add("E16");
           expectedItems.push({ id: "E16", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E16" });
+        }
+        // 阶段 3 / E18①：复用电脑端 *-plain 同一次回放，不另开浏览器
+        if (want("E18①") && device === "电脑") {
+          wantIds.add("E18①");
+          expectedItems.push({ id: "E18①", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E18" });
         }
         // 阶段 1 / E21：复用 *-plain 同一次回放，不另开浏览器；提交时手机只测 AGY
         if (want("E21") && !(staged && device === "手机" && fixtureName !== "agy-plain")) {
@@ -435,7 +446,8 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         if (variant === "E2b③" && fixtureName !== "agy-steps") continue;
         const wantVariant = want(variant);
         const wantE23Steps = variant === "E2b②" && want("E23");
-        if (!wantVariant && !wantE23Steps) continue;
+        const wantE18Collapse = variant === "E2b②" && want("E18②") && fixtureName === "codex-steps" && device === "电脑";
+        if (!wantVariant && !wantE23Steps && !wantE18Collapse) continue;
         const wantIds = new Set();
         if (wantVariant) {
           wantIds.add(variant);
@@ -445,6 +457,11 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         if (wantE23Steps) {
           wantIds.add("E23");
           expectedItems.push({ id: "E23", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E23" });
+        }
+        // 阶段 3 / E18②：复用电脑端 codex-steps 的 E2b② 回放（正文原速），不另开浏览器
+        if (wantE18Collapse) {
+          wantIds.add("E18②");
+          expectedItems.push({ id: "E18②", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E18" });
         }
         entries.push({ variant, wantIds });
       }
@@ -580,6 +597,15 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         weight: 10,
         expectedItems: [{ id: "E14", target: "dividers", device, rerunCmd: "npm run experience:check -- --only E14" }],
         run: () => runE14({ device, assetRoot, limits }),
+      });
+    }
+  }
+  if (want("E18③")) {
+    for (const device of devices) {
+      tasks.push({
+        weight: 22,
+        expectedItems: [{ id: "E18③", target: "composer-8lines", device, rerunCmd: "npm run experience:check -- --only E18" }],
+        run: () => runE18Composer({ device, assetRoot, limits }),
       });
     }
   }

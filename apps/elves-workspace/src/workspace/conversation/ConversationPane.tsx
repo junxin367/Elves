@@ -488,9 +488,9 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     localScrollAnchorRef,
   });
   // 按 6072e9be6 恢复（LP-0556 / LP-0825）：旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173,883-921
+  // Carbon #4 验收修复：此处只断开跟底，不提前挂起 programmaticNavActive（避免远端补载静默中止或无滚动时残留导航锁）；具体导航锁由实际执行滚动的入口按目标起止。
   const handleBeforeScrollNavigate = useCallback(() => {
     detachAutoFollowBeforeScrollNavigate(localScrollAnchorRef.current, effectiveStageProps.onAutoFollowChange);
-    localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 });
   }, [effectiveStageProps.onAutoFollowChange]);
 
   usePaneSendTimingEffects({

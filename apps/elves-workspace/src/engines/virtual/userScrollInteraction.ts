@@ -102,16 +102,47 @@ export interface UserScrollInteractionTracker {
  * 5) 页面查找跳转（Ctrl+F / Cmd+F / Ctrl+G / Cmd+G / F3，窗口失焦不误清）；
  * 6) 键盘 Tab / Shift+Tab 切换焦点至上方元素带动浏览器滚动。
  */
+function canStartMiddleButtonAutoscroll(el: HTMLElement, event: PointerEvent): boolean {
+  if (el.clientHeight <= 0 || !isNodeContainedIn(el, event.target)) return false;
+  if (hasClosestMatch(event.target, "a[href]") || isVerticalScrollbarPointerDown(el, event) || isEditableEventTarget(event.target)) {
+    return false;
+  }
+  return el.scrollHeight > el.clientHeight + 1;
+}
+
+function isPageFindKeyDown(event: globalThis.KeyboardEvent): boolean {
+  const findKey = event.key.toLowerCase();
+  return (
+    ((event.ctrlKey || event.metaKey) && !event.altKey && ((findKey === "f" && !event.shiftKey) || findKey === "g")) ||
+    (!event.altKey && !event.ctrlKey && !event.metaKey && event.key === "F3")
+  );
+}
+
+function isExternalScrollUpKeyDown(el: HTMLElement, doc: InteractionDocumentLike | null | undefined, event: globalThis.KeyboardEvent): boolean {
+  const target = event.target;
+  const noSystemModifier = !event.altKey && !event.ctrlKey && !event.metaKey;
+  const scrollsUp = noSystemModifier && (event.key === "PageUp" || event.key === "Home" || event.key === "ArrowUp" || (event.key === " " && event.shiftKey));
+  if (!scrollsUp || isNodeContainedIn(el, target) || isEditableEventTarget(target)) return false;
+  const inOtherScrollableContainer =
+    Boolean(doc?.body) &&
+    target !== doc?.body &&
+    target !== doc?.documentElement &&
+    canNestedVerticalScrollConsume(target as ScrollableNodeLike | EventTarget | null, doc?.body ?? null, -1);
+  return !inOtherScrollableContainer && el.scrollHeight > el.clientHeight + 1 && el.scrollTop > 0.5;
+}
+
 export function createUserScrollInteractionTracker(params: {
   readonly el: HTMLElement;
   readonly getLastScrollTop: () => number | null;
   readonly onKeyboardFocusScrollUp: () => void;
   /** 左键在正文里按下后松手（含取消、窗口失焦）时调用一次，见 VirtualizedTranscript 的 holdFollowWhilePressed */
   readonly onContentPointerEnd?: () => void;
+  /** 左键按住正文期间被右键/再次按下或触控手势打断时调用一次，防止定格态与回底按钮抑制永久卡死（Carbon #3） */
+  readonly onContentPointerInterrupted?: () => void;
   readonly doc?: InteractionDocumentLike | null;
   readonly win?: InteractionWindowLike | null;
 }): UserScrollInteractionTracker {
-  const { el, getLastScrollTop, onKeyboardFocusScrollUp, onContentPointerEnd } = params;
+  const { el, getLastScrollTop, onKeyboardFocusScrollUp, onContentPointerEnd, onContentPointerInterrupted } = params;
   const doc: InteractionDocumentLike | null = params.doc !== undefined ? params.doc : typeof document !== "undefined" ? document : null;
   const win: InteractionWindowLike | null = params.win !== undefined ? params.win : typeof window !== "undefined" ? window : null;
 
@@ -223,26 +254,28 @@ export function createUserScrollInteractionTracker(params: {
 
   // 中键自动滚动和页面查找都没有“结束”事件：在页面里再次按下鼠标或按键就算结束。“回到底部”按钮在滚动区外面，所以监听整个文档。
   // 同时捕获阶段先清理上一轮拖拽残态（防原生滚动条吞掉 pointerup 后遗留 scrollbarDragging），若本次点在滚动条或正文，冒泡阶段 onPointerDown 会立即重建。
+  // 用户要求（冷打开 FSL 清理）：左键点击侧栏/按钮且无残态时零 DOM 几何读取直接返回，仅在中键点击时延迟读取 clientHeight / getBoundingClientRect / scrollHeight。
   const handleDocumentPointerDown = (rawEvent: Event) => {
     const event = rawEvent as PointerEvent;
-    if (el.clientHeight <= 0) {
-      clearAllHiddenSlotState();
+    const hasResidualState =
+      selectionDragStart !== null ||
+      scrollbarDragging ||
+      pendingScrollbarScroll ||
+      pendingKeyboardFocusScroll ||
+      lastInputWasTabKey ||
+      pageFindActive ||
+      middleButtonAutoscroll;
+    if (!hasResidualState && event.button !== 1) {
       return;
     }
-    endPointerTracking(false);
-    pendingScrollbarScroll = false;
-    pendingKeyboardFocusScroll = false;
-    lastInputWasTabKey = false;
-    pageFindActive = false;
-
+    const wasContentPress = selectionDragStart !== null;
     const wasMiddleAutoscroll = middleButtonAutoscroll;
-    clearMiddleAutoscroll();
-
-    const insideTranscript = isNodeContainedIn(el, event.target);
-    const onLink = hasClosestMatch(event.target, "a[href]");
-    const onScrollbar = isVerticalScrollbarPointerDown(el, event);
-    const canScroll = el.scrollHeight > el.clientHeight + 1;
-    if (!wasMiddleAutoscroll && event.button === 1 && insideTranscript && canScroll && !onLink && !onScrollbar && !isEditableEventTarget(event.target)) {
+    clearAllHiddenSlotState();
+    if (wasContentPress) onContentPointerInterrupted?.();
+    if (wasMiddleAutoscroll || event.button !== 1) {
+      return;
+    }
+    if (canStartMiddleButtonAutoscroll(el, event)) {
       middleButtonAutoscroll = true;
       win?.addEventListener("blur", clearMiddleAutoscroll, { once: true });
     }
@@ -261,31 +294,13 @@ export function createUserScrollInteractionTracker(params: {
     pendingScrollbarScroll = false;
     clearMiddleAutoscroll();
     // 查找框在浏览器界面里，回车跳转时页面只收到滚动事件，靠打开查找框的这次按键认出来（window blur 不能清 pageFindActive）
-    const findKey = event.key.toLowerCase();
-    pageFindActive =
-      ((event.ctrlKey || event.metaKey) && !event.altKey && ((findKey === "f" && !event.shiftKey) || findKey === "g")) ||
-      (!event.altKey && !event.ctrlKey && !event.metaKey && event.key === "F3");
+    pageFindActive = isPageFindKeyDown(event);
     if (lastInputWasTabKey) {
       pendingKeyboardFocusScroll = false;
       return;
     }
-    const target = event.target;
-    const insideTranscript = isNodeContainedIn(el, target);
-    const noSystemModifier = !event.altKey && !event.ctrlKey && !event.metaKey;
-    const scrollsUp = noSystemModifier && (event.key === "PageUp" || event.key === "Home" || event.key === "ArrowUp" || (event.key === " " && event.shiftKey));
-    const inOtherScrollableContainer =
-      Boolean(doc?.body) &&
-      target !== doc?.body &&
-      target !== doc?.documentElement &&
-      canNestedVerticalScrollConsume(target as ScrollableNodeLike | EventTarget | null, doc?.body ?? null, -1);
     // 焦点不在正文里时，浏览器仍会让上次点过的滚动区响应翻页键；正文内的按键由 onKeyDown 处理
-    pendingKeyboardFocusScroll =
-      scrollsUp &&
-      !insideTranscript &&
-      !isEditableEventTarget(target) &&
-      !inOtherScrollableContainer &&
-      el.scrollHeight > el.clientHeight + 1 &&
-      el.scrollTop > 0.5;
+    pendingKeyboardFocusScroll = isExternalScrollUpKeyDown(el, doc, event);
   };
 
   const handleFocusIn = (rawEvent: Event) => {
@@ -318,7 +333,9 @@ export function createUserScrollInteractionTracker(params: {
     pageFindActive = false;
     clearMiddleAutoscroll();
     if (options?.clearPointerDrag) {
+      const wasContentPress = selectionDragStart !== null;
       endPointerTracking(false);
+      if (wasContentPress) onContentPointerInterrupted?.();
     }
   };
 

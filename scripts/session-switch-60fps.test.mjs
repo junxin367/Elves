@@ -794,3 +794,71 @@ test("验收修复（Carbon C2）：独立待生效引导末轮变更时必须�
   const tailThinking = projected.at(-1);
   assert.equal(tailThinking?.id, "cl-steer-pending-1:pending-thinking", "独立待生效引导末轮底部必须承接 pending-thinking");
 });
+
+test("冷打开优化：两阶段 overscan 在 itemsCount=0 不提前 settle 并用 startTransition 扩回，主会话具备偏大取向 O(1) estimateSize", async () => {
+  const slotMod = await workspaceSsrServer.ssrLoadModule("/src/engines/virtual/useTranscriptKeepAliveSlot.ts");
+  const estMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/conversation/transcriptItemHeightEstimate.ts");
+
+  // 1) itemsCount === 0 挂槽瞬间不得提前 settle；0 -> 90 到达时首帧严格限流为 1；0 -> 4 短会话才触发短会话结算
+  const waitDecision = slotMod.resolveProgressiveOverscanDecision({
+    overscan: 6,
+    initialOverscan: 1,
+    active: true,
+    itemsCount: 0,
+    sessionKey: "main:th-cold",
+    settledKey: null,
+  });
+  assert.equal(waitDecision.awaitingItems, true);
+  assert.equal(waitDecision.shouldSettleShortSession, false);
+  assert.equal(waitDecision.effectiveOverscan, 1);
+
+  const arrivedLong = slotMod.resolveProgressiveOverscanDecision({
+    overscan: 6,
+    initialOverscan: 1,
+    active: true,
+    itemsCount: 90,
+    sessionKey: "main:th-cold",
+    settledKey: null,
+  });
+  assert.equal(arrivedLong.clamped, true);
+  assert.equal(arrivedLong.effectiveOverscan, 1, "历史到达后首帧必须严格按 initialOverscan=1 渲染");
+
+  const settledLong = slotMod.resolveProgressiveOverscanDecision({
+    overscan: 6,
+    initialOverscan: 1,
+    active: true,
+    itemsCount: 90,
+    sessionKey: "main:th-cold",
+    settledKey: "main:th-cold",
+  });
+  assert.equal(settledLong.clamped, false);
+  assert.equal(settledLong.effectiveOverscan, 6, "结算后须恢复完整 overscan=6");
+
+  const shortSession = slotMod.resolveProgressiveOverscanDecision({
+    overscan: 6,
+    initialOverscan: 1,
+    active: true,
+    itemsCount: 4,
+    sessionKey: "main:th-short",
+    settledKey: null,
+  });
+  assert.equal(shortSession.shouldSettleShortSession, true, "确认短会话后须立即结算，避免后续涨到 9 条时反向收窄");
+  assert.equal(shortSession.effectiveOverscan, 6);
+
+  const slotSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/useTranscriptKeepAliveSlot.ts"), "utf8");
+  assert.match(slotSrc, /startTransition\(\(\) => \{\s*setSettledKey\(decision\.targetKey\);/, "扩回 overscan=6 必须放入 startTransition");
+
+  // 2) 主会话偏大取向 O(1) 行高估算
+  const est = estMod.estimateMainTranscriptItemHeight;
+  assert.equal(est(0, { id: "a1", role: "activity", text: "" }), 64);
+  assert.ok(est(1, { id: "a2", role: "activity", text: "", activityRunning: true, activitySteps: [{}, {}, {}] }) >= 160);
+  assert.equal(est(2, { id: "c1", role: "compaction", text: "" }), 56);
+  const shortAsst = est(3, { id: "m1", role: "assistant", text: "普通回复内容".repeat(40) });
+  const longAsst = est(4, { id: "m2", role: "assistant", text: "超长回复正文内容".repeat(400) });
+  assert.ok(shortAsst >= 300 && shortAsst <= 500, `普通 240 字回复应估算偏大以防多挂屏外行，实际 ${shortAsst}`);
+  assert.equal(longAsst, 1200, "超长回复必须有合理安全上限防止单条虚高导致顶部露白");
+  assert.equal(est(5, { id: "m3", role: "assistant", text: "", estimatedHeight: 275 }), 275);
+
+  const poolSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
+  assert.match(poolSrc, /estimateSize=\{estimateMainTranscriptItemHeight\}/, "主会话保活池必须向 VirtualizedTranscript 传入主会话 O(1) 行高估算器");
+});

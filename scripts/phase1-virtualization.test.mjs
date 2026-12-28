@@ -16,13 +16,79 @@ import {
   shouldWriteScrollTop,
 } from "../apps/elves-workspace/src/engines/virtual/scrollAnchor.ts";
 import { flattenSidebarTree } from "../apps/elves-workspace/src/engines/virtual/sidebarTree.ts";
+import { Virtualizer } from "@tanstack/virtual-core";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const { captureFirstVisibleRowAnchor, computeCenteredScrollTopForElement, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } =
   await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
+const {
+  anchorVirtualizerToEstimatedBottom,
+  buildTranscriptFollowOptions,
+  createTranscriptFollowController,
+  createTranscriptVirtualizerScrollToFn,
+  resolveStartFromBottomScrollOffset,
+} = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptFollowVirtualizer.ts");
+const { createTranscriptFollowGlide } = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptFollowGlide.ts");
+const { getLastTranscriptScrollWrite, getLastWrittenTranscriptScrollTop, scrollTranscriptElementIntoView, writeTranscriptScrollTop } =
+  await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptScrollWriter.ts");
 const { createUserScrollInteractionTracker, isPointAboveVerticalScrollbarThumb, isVerticalScrollbarPointerDown, shouldClearUpwardMomentum } =
   await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/userScrollInteraction.ts");
 const { hasVisibleStreamingAnswerText } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityStreamModel.ts");
+
+function attachLibraryFollowHarness({ scrollEl, controller, anchorExecutor, getItemHeights }) {
+  let offsetCb = null;
+  let rectCb = null;
+  const buildOpts = (followActive, count = getItemHeights().length) => ({
+    count,
+    getScrollElement: () => scrollEl,
+    estimateSize: idx => getItemHeights()[idx] ?? 120,
+    getItemKey: idx => `msg-${idx}`,
+    initialOffset: scrollEl.scrollTop,
+    observeElementRect: (_inst, cb) => {
+      rectCb = cb;
+      cb({ width: scrollEl.clientWidth, height: scrollEl.clientHeight });
+      return () => {
+        rectCb = null;
+      };
+    },
+    observeElementOffset: (_inst, cb) => {
+      offsetCb = cb;
+      return () => {
+        offsetCb = null;
+      };
+    },
+    scrollToFn: createTranscriptVirtualizerScrollToFn({
+      controller,
+      anchorExecutor,
+      getScrollElement: () => scrollEl,
+    }),
+    ...buildTranscriptFollowOptions(followActive),
+  });
+  const virtualizer = new Virtualizer(buildOpts(controller.getState().autoFollow));
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  const unmount = virtualizer._didMount();
+  virtualizer._willUpdate();
+  const followCtrl = createTranscriptFollowController({
+    virtualizer,
+    controller,
+    anchorExecutor,
+    getScrollElement: () => scrollEl,
+    isActive: () => true,
+  });
+  const unsub = controller.subscribe(state => followCtrl.syncFollowOptions(state.autoFollow));
+  getItemHeights().forEach((h, i) => virtualizer.resizeItem(i, h));
+  return {
+    virtualizer,
+    followCtrl,
+    buildOpts,
+    emitRect: () => rectCb?.({ width: scrollEl.clientWidth, height: scrollEl.clientHeight }),
+    emitOffset: (offset, isScrolling = true) => offsetCb?.(offset, isScrolling),
+    dispose: () => {
+      unsub();
+      unmount();
+    },
+  };
+}
 
 test("scrollAnchor: 导出阈值常量与 Elves 产品规范真源 100% 一致", () => {
   assert.equal(MAX_SCROLL_SHRINK_BUFFER_PX, 160);
@@ -35,20 +101,30 @@ test("scrollAnchor: 导出阈值常量与 Elves 产品规范真源 100% 一致",
   assert.equal(computeShrinkBufferCapPx(0), 0);
 });
 
-test("scrollAnchor: 滚轮/触控/按键上滑立即解除跟随并清零程序抑制窗口", () => {
+test("scrollAnchor: 滚轮/触控/按键上滑立即解除跟随并清零程序滚动回声态（零时间窗口）", async () => {
+  const scrollAnchorMod = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/scrollAnchor.ts");
+  const exportedMsConstants = Object.keys(scrollAnchorMod)
+    .filter(name => name.endsWith("_MS"))
+    .sort();
+  assert.deepEqual(
+    exportedMsConstants,
+    ["BLOCKED_EXPAND_HOLD_MS", "WHEEL_CONTINUITY_WINDOW_MS"],
+    "阶段 3 第 3 条要求删除 4 个程序滚动/导航时间窗口常量，scrollAnchor 仅保留手机展开与滚轮连续性 2 个 _MS 常量",
+  );
+
   const controller = createScrollAnchorController({ initialAutoFollow: true });
+  assert.equal("programmaticScrollUntilMs" in controller.getState(), false, "状态快照不再包含程序滚动时间窗口字段");
 
-  // 武装程序滚动抑制窗口（如流式输出刚刚写入 scrollTop）
-  controller.markProgrammaticScroll(1000, 150);
+  // 武装程序滚动回声追踪（如流式输出刚刚写入 scrollTop=500）
+  controller.markProgrammaticScroll();
+  controller.syncScrollTop(500);
   assert.equal(controller.getState().autoFollow, true);
-  assert.equal(controller.getState().programmaticScrollUntilMs, 1150);
 
-  // 用户在程序窗口内向上滚动：必须秒解除 autoFollow 并立即清零程序抑制窗口
+  // 用户向上滚动：必须秒解除 autoFollow 并立即清除程序滚动回声态
   const afterIntent = controller.onUserScrollIntent("up");
   assert.equal(afterIntent.autoFollow, false);
-  assert.equal(afterIntent.programmaticScrollUntilMs, 0);
 
-  // 紧随其后（仍在原 1150ms 内）触发的浏览器真实 scroll 不得被旧窗口吞为 programmatic
+  // 紧随其后触发的浏览器真实 scroll（无论间隔多短）不得被吞为 programmatic
   const scrollResult = controller.onScroll({
     scrollTop: 480,
     scrollHeight: 1000,
@@ -111,15 +187,16 @@ test("scrollAnchor: 非程序滚动主动向下回到真实底部 <= 24px 恢复
   assert.equal(controller.getState().shrinkBufferPx, 0);
   assert.equal(controller.getState().showJumpToBottom, true);
 
-  // 若程序滚动窗口激活，即使 scrollTop 落到距底 <= 24px 也不得误恢复 autoFollow
-  controller.markProgrammaticScroll(200, 120);
-  const duringProgrammatic = controller.onScroll({ scrollTop: 1430, scrollHeight: 1940, clientHeight: 500, nowMs: 250 });
+  // 若程序滚动落点匹配（<= 1.5px），即使 scrollTop 落到距底 <= 24px 也不得误恢复 autoFollow（不依赖时间窗口）
+  controller.markProgrammaticScroll();
+  controller.syncScrollTop(1430);
+  const duringProgrammatic = controller.onScroll({ scrollTop: 1430, scrollHeight: 1940, clientHeight: 500, nowMs: 2500 });
   assert.equal(duringProgrammatic.isProgrammatic, true);
   assert.equal(duringProgrammatic.state.autoFollow, false);
 
-  // 程序窗口过期后，用户先在距底 25px（scrollTop = 1415）：不恢复
-  controller.onScroll({ scrollTop: 1400, scrollHeight: 1940, clientHeight: 500, nowMs: 400 });
-  const at25 = controller.onScroll({ scrollTop: 1415, scrollHeight: 1940, clientHeight: 500, nowMs: 420 });
+  // 真实用户滚动偏离程序目标（即使仅过 5ms）：立即作为非程序滚动结算，在距底 25px（scrollTop = 1415）时不恢复
+  controller.onScroll({ scrollTop: 1400, scrollHeight: 1940, clientHeight: 500, nowMs: 2505 });
+  const at25 = controller.onScroll({ scrollTop: 1415, scrollHeight: 1940, clientHeight: 500, nowMs: 2520 });
   assert.equal(at25.distanceFromBottom, 25);
   assert.equal(at25.scrollingDown, true);
   assert.equal(at25.state.autoFollow, false);
@@ -487,7 +564,7 @@ test("UIP-0124 / UIP-0125 / UIP-0273：切会话隔离虚拟列表防重影与�
   const restoredCtrl = createScrollAnchorController({ initialAutoFollow: false });
   const seenStates = [];
   restoredCtrl.subscribe(next => seenStates.push(next));
-  restoredCtrl.markProgrammaticScroll(1000, 120);
+  restoredCtrl.markProgrammaticScroll();
   restoredCtrl.syncScrollTop(320);
   const restoreRes = restoredCtrl.onScroll({ scrollTop: 320, scrollHeight: 8500, clientHeight: 700, nowMs: 1010 });
   assert.equal(restoreRes.isProgrammatic, true);
@@ -531,9 +608,22 @@ test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer �
   const repoRoot = pathMod.resolve(import.meta.dirname, "..");
 
   const transcriptSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const executorSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts"), "utf8");
+  const followSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/transcriptFollowVirtualizer.ts"), "utf8");
   assert.match(transcriptSource, /scrollToFn:\s*handleVirtualizerScrollTo/, "VirtualizedTranscript 必须注入自定义 scrollToFn 保护动态高度测量不破 autoFollow");
-  assert.match(transcriptSource, /controller\.markProgrammaticScroll\(\)[\s\S]*elementScroll/, "自定义 scrollToFn 必须在 elementScroll 前标记程序滚动");
-  assert.match(transcriptSource, /readRealContentHeight/, "onContentResize 与 onScroll 必须统一使用 el.scrollHeight 坐标系");
+  assert.match(
+    transcriptSource,
+    /createTranscriptVirtualizerScrollToFn\(/,
+    "自定义 scrollToFn 必须经 createTranscriptVirtualizerScrollToFn -> writeTranscriptScrollTop 写入正文 scrollTop",
+  );
+  assert.match(followSource, /anchorTo:\s*followActive\s*\?\s*"end"\s*:\s*"start"/, "阶段 3 第 1 条必须启用 @tanstack/virtual-core 内置 anchorTo");
+  assert.match(followSource, /followOnAppend:\s*followActive\s*\?\s*"auto"\s*:\s*false/, "阶段 3 第 1 条必须启用 @tanstack/virtual-core 内置 followOnAppend");
+  assert.match(followSource, /scrollEndThreshold:\s*BOTTOM_SNAP_THRESHOLD_PX/, "阶段 3 第 1 条必须配置 scrollEndThreshold");
+  assert.match(followSource, /\.isAtEnd\(/, "阶段 3 第 1 条必须使用 @tanstack/virtual-core 内置 isAtEnd()");
+  assert.doesNotMatch(transcriptSource, /\bpinScrollContainerToBottom\b/, "阶段 3 第 1 条替换后必须删除自研 pinScrollContainerToBottom");
+  assert.doesNotMatch(transcriptSource, /\belementScroll\s*\(/, "VirtualizedTranscript 不得绕过唯一写入函数直接调用 elementScroll");
+  assert.doesNotMatch(executorSource, /source:\s*"follow"/, "阶段 3 第 1 条替换后 transcriptAnchorExecutor 不得保留自研跟底写入分支");
+  assert.match(executorSource, /readRealContentHeight/, "onContentResize 与 onScroll 必须统一使用 el.scrollHeight 坐标系");
   assert.match(transcriptSource, /var\(--messages-shrink-buffer,\s*0px\)/, "ResponseSpacer 必须直接消费 --messages-shrink-buffer 消除 1 帧脱节");
   assert.doesNotMatch(transcriptSource, /isVerticalScrollbarPointerDown[\s\S]{0,120}onUserScrollIntent\("up"\)/, "点击滚动条不得无条件按上滑解锁");
 
@@ -719,37 +809,52 @@ test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preser
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 1, isStreamingOrRunning: true }),
     });
+    const followHarness = attachLibraryFollowHarness({
+      scrollEl,
+      controller,
+      anchorExecutor: executor,
+      getItemHeights: () => [scrollHeight],
+    });
 
     executor.attach();
     executor.observeRow(row1);
     // 先形成 50px 收缩缓冲（首次测量后，正在输出行真实高度同步缩减 50px）
     scrollHeight = 1950;
     roCallback([{ target: row1 }]);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     scrollHeight = 1900;
     row1Height = 150;
     roCallback([{ target: row1 }]);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     assert.equal(controller.getState().shrinkBufferPx, 50);
     const beforeExpandTop = scrollEl.scrollTop;
 
-    // 1) 第 2/3 层展开：清零缓冲 + 保持 autoFollow=true + 跳过本次贴底滚动
+    // 1) 第 2/3 层展开：清零缓冲 + 保持 autoFollow=true + 跳过本次库自带贴底滚动
     executor.markNonAbsorbingChange({ preserveScroll: true });
     scrollHeight = 2600;
     roCallback([{ target: row1 }]);
+    followHarness.virtualizer.resizeItem(0, 2600);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     assert.equal(controller.getState().shrinkBufferPx, 0, "展开第 2/3 层须立即清零收缩缓冲");
     assert.equal(controller.getState().autoFollow, true, "对齐基线：展开第 2/3 层不得改写 autoFollow");
     assert.equal(scrollEl.scrollTop, beforeExpandTop, "展开第 2/3 层不得跳转到页面最底部");
 
-    // 2) 后续流式新内容到达（未传 preserveScroll）：仍按 autoFollow 贴底
+    // 2) 后续流式新内容到达（未传 preserveScroll）：仍按库自带跟随贴底
     scrollHeight = 2720;
     roCallback([{ target: row1 }]);
+    followHarness.virtualizer.resizeItem(0, 2720);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     assert.equal(scrollEl.scrollTop, 2120, "后续流式内容到达仍须正常跟随贴底");
 
     // 3) 第 1 层 activity-group 普通 markNonAbsorbingChange()：清缓冲且照常贴底
     executor.markNonAbsorbingChange();
     scrollHeight = 2900;
     roCallback([{ target: row1 }]);
+    followHarness.virtualizer.resizeItem(0, 2900);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     assert.equal(scrollEl.scrollTop, 2300, "未传 preserveScroll 的第 1 层展开仍对齐基线贴底");
 
+    followHarness.dispose();
     executor.dispose();
   } finally {
     if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
@@ -872,6 +977,12 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 2, isStreamingOrRunning }),
     });
+    const followHarness = attachLibraryFollowHarness({
+      scrollEl,
+      controller,
+      anchorExecutor: executor,
+      getItemHeights: () => [scrollHeight],
+    });
 
     executor.attach();
     executor.observeRow(row1);
@@ -879,10 +990,11 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     assert.equal(observedSet.has(listEl), true);
     assert.equal(observedSet.has(row1), true);
 
-    // 1) 新挂载行首次测量差回缩：不吸收进收缩缓冲，但保持贴底
+    // 1) 新挂载行首次测量差回缩：不吸收进收缩缓冲，但库自带跟随保持贴底
     scrollHeight = 1940;
     row1Height = 200;
     roCallback([{ target: row1 }]);
+    followHarness.virtualizer.resizeItem(0, 1940);
     assert.equal(controller.getState().shrinkBufferPx, 0, "首次测量行回缩不得吸收进收缩缓冲");
     assert.equal(scrollEl.scrollTop, 1340, "跟随模式下必须同步贴底");
 
@@ -892,10 +1004,12 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     roCallback([{ target: row1 }]);
     assert.equal(controller.getState().shrinkBufferPx, 60, "流式态已测量行变矮应吸收 60px 收缩缓冲");
 
-    // 3) 宽度变化 >= 1px：立即清零收缩缓冲
+    // 3) 宽度变化 >= 1px：立即清零收缩缓冲并经库自带跟随贴底
     clientWidth = 720;
     scrollHeight = 2050;
     roCallback([{ target: scrollEl }]);
+    followHarness.emitRect();
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
     assert.equal(controller.getState().shrinkBufferPx, 0, "宽度变化必须立即清零收缩缓冲");
     assert.equal(scrollEl.scrollTop, 1450, "宽度变化增高后跟随模式必须同步贴底");
 
@@ -925,6 +1039,7 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     executor.onUserScrollSettled();
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-1", topOffsetPx: 120 });
 
+    followHarness.dispose();
     executor.unobserveRow(row1);
     assert.equal(observedSet.has(row1), false);
     executor.dispose();
@@ -1064,7 +1179,7 @@ test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 
     targetTopDoc = 14800;
 
     // 发起编程式跳转：滚到目标消息居中处 14480，即使 row-0 仍留在 DOM，RO 也绝不能把 scrollTop 拽回 0
-    controller.beginProgrammaticNavigation({ smooth: false, durationMs: 600 });
+    controller.beginProgrammaticNavigation({ smooth: false });
     executor.clearReadingAnchor();
     env.scroller.scrollTop = 14480;
     env.setTotalHeight(20500);
@@ -1114,23 +1229,22 @@ test("2026-12-21 回归：useTranscriptSessionEffects 显式接收 cancelPending
 });
 
 test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制仅吸收目标落点回声并放行触屏惯性、上滑脱附即刻捕获锚点、钳制边界同步刷新锚点与移动端输入栏渐进折叠", () => {
-  // 1) scrollAnchor: 120ms 窗口内精确吸收目标回声（含 maxScrollTop 收缩钳制），但立即放行偏离 >1.5px 的安卓触屏惯性滚动
+  // 1) scrollAnchor: 精确吸收目标回声（含 maxScrollTop 收缩钳制，不依赖 120ms 窗口），但立即放行偏离 >1.5px 的安卓触屏惯性滚动
   const ctrl = createScrollAnchorController({ initialAutoFollow: false });
-  ctrl.markProgrammaticScroll(1000, 120);
+  ctrl.markProgrammaticScroll();
   ctrl.syncScrollTop(4200);
 
-  const echoRes = ctrl.onScroll({ scrollTop: 4201, scrollHeight: 5000, clientHeight: 800, nowMs: 1016 });
-  assert.equal(echoRes.isProgrammatic, true, "<=1.5px 的程序写入回声必须被吸收");
+  const echoRes = ctrl.onScroll({ scrollTop: 4201, scrollHeight: 5000, clientHeight: 800, nowMs: 1500 });
+  assert.equal(echoRes.isProgrammatic, true, "<=1.5px 的程序写入回声必须被吸收（即使超过旧 120ms 窗口）");
 
   // 若真实内容回缩使 maxScrollTop（scrollHeight - clientHeight = 4170）低于原目标 4200，浏览器钳制回声仍视为程序滚动，不误判为用户上滑
-  const clampedEchoRes = ctrl.onScroll({ scrollTop: 4170, scrollHeight: 4970, clientHeight: 800, nowMs: 1024 });
+  const clampedEchoRes = ctrl.onScroll({ scrollTop: 4170, scrollHeight: 4970, clientHeight: 800, nowMs: 1524 });
   assert.equal(clampedEchoRes.isProgrammatic, true, "maxScrollTop 收缩引发的贴底钳制回声不得误判为用户滚动");
 
-  // 同一 120ms 窗口内安卓手指离开屏幕后的合成器惯性继续上滑至 4110（偏离 60px > 1.5px），必须立即解除抑制并作为真实用户上滑结算
-  const flingRes = ctrl.onScroll({ scrollTop: 4110, scrollHeight: 4970, clientHeight: 800, nowMs: 1036 });
+  // 安卓手指离开屏幕后的合成器惯性继续上滑至 4110（偏离 60px > 1.5px），必须立即解除抑制并作为真实用户上滑结算
+  const flingRes = ctrl.onScroll({ scrollTop: 4110, scrollHeight: 4970, clientHeight: 800, nowMs: 1536 });
   assert.equal(flingRes.isProgrammatic, false, "触屏惯性偏离程序目标 >1.5px 时必须立即放行以刷新阅读锚点");
   assert.equal(flingRes.scrollingUp, true);
-  assert.equal(flingRes.state.programmaticScrollUntilMs, 0);
 
   // 2) transcriptAnchorExecutor: 当目标补偿触发顶部/底部钳制（wasClamped=true）且 scrollTop 已在边界（wrote=false）时，仍须刷新 readingAnchor 清零幽灵债务
   const prevHtmlElement = globalThis.HTMLElement;
@@ -1316,10 +1430,12 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
     });
     executor.attach();
 
-    // A) 先在 follow 态触发一次贴底写入（记录 lastProgrammaticScrollTop=8200），随后用户上滑脱附（不调 executor.onUserScrollIntent）触发 onUserScrollSettled：
-    //    由于此时 readingAnchor 仍为 null，绝不能因 scrollTop===lastProgrammaticScrollTop 跳过首次锚点捕获
+    // A) 先通过推栏对齐写入记录 lastProgrammaticScrollTop=8200，随后脱附但 readingAnchor 为 null 时触发 onUserScrollSettled：
+    //    绝不能因 scrollTop===lastProgrammaticScrollTop 跳过首次锚点捕获
     scrollTop = 8100;
-    roCallback([{ target: listEl }]);
+    executor.beginLayoutMotion();
+    executor.alignLayoutMotion();
+    executor.endLayoutMotion();
     assert.equal(scrollTop, 8200);
     ctrl.onUserScrollIntent("up");
     ctrl.onScroll({ scrollTop: 4300, scrollHeight, clientHeight, nowMs: 2000 });
@@ -1558,9 +1674,9 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   // 1) 同一程序滚动窗口内连续两次程序贴底（S_wide=3800 -> S_narrow=4450）：滞后的 3800 回声仍须识别为程序滚动且绝不误脱附 autoFollow；
   //    但偏离全部程序目标 >1.5px 的真实触屏惯性（3710）仍须立即放行。
   const multiEchoCtrl = createScrollAnchorController({ initialAutoFollow: true });
-  multiEchoCtrl.markProgrammaticScroll(1000, 120);
+  multiEchoCtrl.markProgrammaticScroll();
   multiEchoCtrl.syncScrollTop(3800);
-  multiEchoCtrl.markProgrammaticScroll(1004, 120);
+  multiEchoCtrl.markProgrammaticScroll();
   multiEchoCtrl.syncScrollTop(4450);
 
   const staleWideEcho = multiEchoCtrl.onScroll({ scrollTop: 3800, scrollHeight: 5150, clientHeight: 700, nowMs: 1012 });
@@ -1628,7 +1744,8 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   assert.match(readerHooksSrc, /sessionWidthRef\.current = sessionWidth;/);
   assert.match(rootAppSrc, /useLayoutEffect\(\(\) => \{\s*if \(useReaderStore\.getState\(\)\.activeScopeKey !== activeScopeKey\)/);
   assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*if \(!active\) return;\s*anchorExecutor\.attach\(\);\s*\}, \[active, anchorExecutor, itemsLength\]\);/);
-  assert.match(vtSrc, /const autoFollow = state\.autoFollow && \(distanceFromBottom <= BOTTOM_SNAP_THRESHOLD_PX \|\| uncompensatedGrowthOnly\);/);
+  assert.match(vtSrc, /const autoFollow = state\.autoFollow && \(atEnd \|\| uncompensatedGrowthOnly\);/);
+  assert.match(vtSrc, /virtualizer\.isAtEnd\(BOTTOM_SNAP_THRESHOLD_PX \+ state\.shrinkBufferPx\)/);
   assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*latestScrollCallbacksRef\.current\.onAfterScroll\(el\);\s*\}/);
 });
 
@@ -1811,6 +1928,12 @@ test("阶段 1（1-5 / E7）：anchorExecutor.detach() 暂停后台观测并保�
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: false }),
     });
+    const followHarness = attachLibraryFollowHarness({
+      scrollEl: env.scroller,
+      controller: ctrl,
+      anchorExecutor: exec,
+      getItemHeights: () => [8875],
+    });
 
     exec.attach();
     exec.observeRow(row1);
@@ -1822,14 +1945,18 @@ test("阶段 1（1-5 / E7）：anchorExecutor.detach() 暂停后台观测并保�
     assert.equal(env.getDisconnectCount(), 1);
     assert.equal(env.observed.size, 0);
 
-    // 切回前台重新 attach：恢复观测容器和已登记行，并在模拟同帧草稿恢复后通过 W1 精确贴底
+    // 切回前台重新 attach：恢复观测容器和已登记行，并在模拟同帧草稿恢复后经库自带 scrollToEnd 精确贴底
     env.setTop(8181);
+    followHarness.emitOffset(8181, false);
     exec.attach();
     assert.equal(env.observed.has(env.scroller), true, "切回前台重新 attach 必须重新 observe scrollEl 以触发 W1");
     assert.equal(env.observed.has(row1), true, "切回前台重新 attach 必须恢复观测既有已登记行");
     env.triggerResize([{ target: env.scroller }]);
-    assert.equal(env.getTop(), 8281, "切回前台 W1 回调必须将跟底会话精确拉回 8281（离底 0px）");
+    followHarness.emitRect();
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
+    assert.equal(env.getTop(), 8281, "切回前台库自带跟随必须将跟底会话精确拉回 8281（离底 0px）");
 
+    followHarness.dispose();
     exec.dispose();
   });
 });
@@ -2197,7 +2324,7 @@ test("阶段 1 返工（F5）：流式程序化贴底 scroll 抢先到达时，�
     const { env, controller, tracker, runScrollStep } = setupLiveBottomHarness();
 
     // 流式输出写入新底部 13300（异步 scroll 尚未到达）
-    controller.markProgrammaticScroll(200, 120);
+    controller.markProgrammaticScroll();
     controller.syncScrollTop(13300);
 
     // 焦点在 body 上按下 PageUp
@@ -2238,7 +2365,7 @@ test("阶段 1 返工（F5）：流式程序化贴底 scroll 抢先到达时，�
     assert.equal(tracker.onPointerDown(trackDownEv), "scrollbar");
 
     // 武装流式程序化贴底
-    controller.markProgrammaticScroll(200, 120);
+    controller.markProgrammaticScroll();
     controller.syncScrollTop(13300);
 
     if (programScrollBeforePointerUp) {
@@ -2265,4 +2392,661 @@ test("阶段 1 返工（F5）：流式程序化贴底 scroll 抢先到达时，�
 
     tracker.dispose();
   }
+});
+
+test("阶段 3（第 4 条）：正文滚动位置唯一写入函数 writeTranscriptScrollTop 记录实际落点并同步状态机", () => {
+  assert.equal(typeof writeTranscriptScrollTop, "function");
+  assert.equal(typeof getLastWrittenTranscriptScrollTop, "function");
+  assert.equal(typeof getLastTranscriptScrollWrite, "function");
+
+  let backedTop = 100;
+  const scrollEl = {
+    scrollHeight: 2000,
+    clientHeight: 600,
+    get scrollTop() {
+      return backedTop;
+    },
+    set scrollTop(v) {
+      // 模拟浏览器按 0.5px 物理像素网格舍入并钳制到 [0, 1400]
+      backedTop = Math.round(Math.max(0, Math.min(1400, v)) * 2) / 2;
+    },
+  };
+  const controller = createScrollAnchorController({ initialAutoFollow: true });
+  const writtenCallbacks = [];
+
+  // 1) 位移 < 1px 抑制重复写入
+  const skipped = writeTranscriptScrollTop(scrollEl, 100.4, {
+    controller,
+    source: "follow",
+    onWritten: top => writtenCallbacks.push(top),
+  });
+  assert.equal(skipped.wrote, false);
+  assert.equal(backedTop, 100);
+  assert.equal(writtenCallbacks.length, 0);
+  assert.equal(getLastWrittenTranscriptScrollTop(scrollEl), null);
+
+  // 2) 写入越界值 1800.3：钳制至 1400、记录浏览器实际落点、同步状态机与回调
+  const clamped = writeTranscriptScrollTop(scrollEl, 1800.3, {
+    controller,
+    source: "follow",
+    onWritten: top => writtenCallbacks.push(top),
+  });
+  assert.equal(clamped.wrote, true);
+  assert.equal(clamped.clampedTop, 1400);
+  assert.equal(clamped.actualTop, 1400);
+  assert.equal(getLastWrittenTranscriptScrollTop(scrollEl), 1400);
+  assert.equal(getLastTranscriptScrollWrite(scrollEl)?.source, "follow");
+  assert.equal(controller.getLastScrollTop(), 1400);
+  assert.deepEqual(writtenCallbacks, [1400]);
+
+  // 3) 浏览器舍入实际落点与请求值存在亚像素差异时，记录的是真实回读值 actualTop
+  const rounded = writeTranscriptScrollTop(scrollEl, 512.37, {
+    controller,
+    source: "reading-anchor",
+  });
+  assert.equal(rounded.wrote, true);
+  assert.equal(rounded.clampedTop, 512.37);
+  assert.equal(rounded.actualTop, 512.5);
+  assert.equal(getLastWrittenTranscriptScrollTop(scrollEl), 512.5);
+  assert.equal(controller.getLastScrollTop(), 512.5);
+});
+
+test("阶段 3（第 1 条，路线 a 库自带）：@tanstack/virtual-core 3.21 anchorTo/followOnAppend/scrollEndThreshold/isAtEnd 接管跟随且仅用户操作可解除", () => {
+  let scrollTop = 400;
+  let itemHeights = [500, 500];
+  let committedScrollHeight = 1000;
+  let clientHeight = 600;
+  const scrollEl = {
+    isConnected: true,
+    clientWidth: 900,
+    get clientHeight() {
+      return clientHeight;
+    },
+    get scrollHeight() {
+      return committedScrollHeight;
+    },
+    get scrollTop() {
+      return scrollTop;
+    },
+    set scrollTop(v) {
+      const maxTop = Math.max(0, this.scrollHeight - this.clientHeight);
+      scrollTop = Math.max(0, Math.min(maxTop, v));
+    },
+  };
+
+  const controller = createScrollAnchorController({ initialAutoFollow: true });
+  const fakeExecutor = {
+    isInLayoutMotion: () => false,
+    isSkipFollowAlignActive: () => false,
+    clearReadingAnchor: () => {},
+  };
+  const harness = attachLibraryFollowHarness({
+    scrollEl,
+    controller,
+    anchorExecutor: fakeExecutor,
+    getItemHeights: () => itemHeights,
+  });
+  const { virtualizer, followCtrl } = harness;
+  assert.equal(virtualizer.isAtEnd(), true, "贴底初始态 virtualizer.isAtEnd() 必须为 true");
+
+  // 1) 流式增长（resizeItem）：库自带 anchorTo='end' 经唯一写入函数推进 scrollTop 至新底部
+  itemHeights[1] = 680;
+  committedScrollHeight = 1180;
+  virtualizer.resizeItem(1, 680);
+  assert.equal(scrollTop, 580, "流式增长 180px 后库自带 anchorTo='end' 必须同步贴底至 580");
+  assert.equal(getLastWrittenTranscriptScrollTop(scrollEl), 580);
+  assert.equal(virtualizer.isAtEnd(), true);
+
+  // 2) 追加新消息（React 真实顺序：先 render setOptions 判定变更前 isAtEnd=true，再 DOM commit 撑高 scrollHeight，最后 useLayoutEffect _willUpdate 触发 followOnAppend）
+  itemHeights = [...itemHeights, 220];
+  virtualizer.setOptions(harness.buildOpts(controller.getState().autoFollow));
+  committedScrollHeight = 1400;
+  virtualizer._willUpdate();
+  assert.equal(scrollTop, 800, "追加新消息后库自带 followOnAppend 必须跟到底部 800");
+  assert.equal(getLastWrittenTranscriptScrollTop(scrollEl), 800);
+
+  // 3) 视口变矮（如输入框从 1 行长到 8 行）：reconcileFollowToEndIfNeeded 经 scrollToEnd 贴底
+  clientHeight = 500;
+  harness.emitRect();
+  followCtrl.reconcileFollowToEndIfNeeded();
+  assert.equal(scrollTop, 900, "视口变矮 100px 后跟底会话必须贴底至 900");
+
+  // 4) 用户上滑解除跟随：同步切回 anchorTo='start' / followOnAppend=false，后续追加与流式增长绝不再拉回底部
+  controller.onUserScrollIntent("up");
+  scrollTop = 600;
+  harness.emitOffset(600, true);
+  controller.onScroll({
+    scrollTop: 600,
+    scrollHeight: scrollEl.scrollHeight,
+    clientHeight,
+    userInitiated: true,
+    isAtEnd: threshold => followCtrl.isAtEndWithBuffer(threshold),
+  });
+  assert.equal(controller.getState().autoFollow, false);
+  assert.equal(virtualizer.options.anchorTo, "start");
+  assert.equal(virtualizer.options.followOnAppend, false);
+  assert.equal(virtualizer.isAtEnd(), false);
+
+  itemHeights = [...itemHeights, 200];
+  virtualizer.setOptions(harness.buildOpts(controller.getState().autoFollow));
+  committedScrollHeight = 1600;
+  virtualizer._willUpdate();
+  itemHeights[3] = 350;
+  committedScrollHeight = 1750;
+  virtualizer.resizeItem(3, 350);
+  assert.equal(scrollTop, 600, "用户上滑解除跟随后，新消息追加与流式增长均不得拉动 scrollTop");
+
+  // 5) 用户主动下滑回到底部 <=24px：经 virtualizer.isAtEnd() 判定重附着跟随
+  const nearBottom = scrollEl.scrollHeight - clientHeight - 20;
+  scrollTop = nearBottom;
+  harness.emitOffset(nearBottom, true);
+  assert.equal(followCtrl.isAtEndWithBuffer(BOTTOM_SNAP_THRESHOLD_PX), true);
+  controller.onScroll({
+    scrollTop: nearBottom,
+    scrollHeight: scrollEl.scrollHeight,
+    clientHeight,
+    isAtEnd: threshold => followCtrl.isAtEndWithBuffer(threshold),
+  });
+  assert.equal(controller.getState().autoFollow, true, "用户主动滑回 <=24px 经 virtualizer.isAtEnd() 恢复跟随");
+  assert.equal(virtualizer.options.anchorTo, "end");
+  assert.equal(virtualizer.options.followOnAppend, "auto");
+
+  harness.dispose();
+});
+
+test("阶段 3（第 5、6 条）：createTranscriptFollowGlide 平滑上移、视口变化抑制、划词冻结释放与过程步骤收起过渡", () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevDocument = globalThis.document;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevDomMatrix = globalThis.DOMMatrixReadOnly;
+
+  class FakeElement {}
+  globalThis.HTMLElement = FakeElement;
+
+  let timelineNow = 100;
+  globalThis.document = {
+    timeline: {
+      get currentTime() {
+        return timelineNow;
+      },
+    },
+  };
+  globalThis.DOMMatrixReadOnly = class FakeDomMatrix {
+    constructor(transform) {
+      const m = /translateY\(([-0-9.]+)px\)/.exec(String(transform ?? ""));
+      this.m42 = m ? Number(m[1]) : 0;
+    }
+  };
+  globalThis.getComputedStyle = el => ({
+    transform: el.__currentTransform ?? "none",
+  });
+
+  const makeMockElement = (attrs, getBox) => {
+    const el = new FakeElement();
+    el.isConnected = true;
+    el.offsetTop = 0;
+    el.style = { transform: "" };
+    el.animations = [];
+    el.__currentTransform = "none";
+    el.hasAttribute = name => Object.prototype.hasOwnProperty.call(attrs, name);
+    el.getAttribute = name => attrs[name] ?? null;
+    el.querySelector = () => null;
+    el.getBoundingClientRect = () => getBox();
+    el.animate = (keyframes, options) => {
+      const anim = {
+        keyframes,
+        options,
+        startTime: null,
+        playState: "running",
+        onfinish: null,
+        oncancel: null,
+        pause() {
+          this.playState = "paused";
+        },
+        cancel() {
+          if (this.playState === "idle") return;
+          this.playState = "idle";
+          el.__currentTransform = "none";
+          this.oncancel?.();
+        },
+      };
+      el.__currentTransform = keyframes[0]?.transform ?? "none";
+      el.animations.push(anim);
+      return anim;
+    };
+    return el;
+  };
+
+  try {
+    let clientWidth = 900;
+    let clientHeight = 600;
+    let scrollTop = 400;
+    let listViewportTop = -400;
+    let row0Top = 0;
+    let row0Height = 120;
+    let row1Top = 120;
+    let row1Height = 320;
+    let row2Top = 440;
+    let row2Height = 120;
+
+    const scrollEl = {
+      isConnected: true,
+      get clientWidth() {
+        return clientWidth;
+      },
+      get clientHeight() {
+        return clientHeight;
+      },
+      get scrollTop() {
+        return scrollTop;
+      },
+      getBoundingClientRect: () => ({ top: 0, height: clientHeight }),
+    };
+    const listEl = makeMockElement({}, () => ({
+      top: listViewportTop,
+      height: 1000,
+    }));
+    const listVisualY = () => {
+      const m = /translateY\(([-0-9.]+)px\)/.exec(String(listEl.__currentTransform ?? ""));
+      return m ? Number(m[1]) : 0;
+    };
+    const row0 = makeMockElement({ "data-index": "0", "data-row-key": "u1", "data-row-role": "user" }, () => ({
+      top: listViewportTop + row0Top + listVisualY(),
+      height: row0Height,
+    }));
+    const row1 = makeMockElement({ "data-index": "1", "data-row-key": "a1", "data-row-role": "activity" }, () => ({
+      top: listViewportTop + row1Top + listVisualY(),
+      height: row1Height,
+    }));
+    const row2 = makeMockElement({ "data-index": "2", "data-row-key": "ans1", "data-row-role": "assistant" }, () => ({
+      top: listViewportTop + row2Top + listVisualY(),
+      height: row2Height,
+    }));
+    listEl.children = [row0, row1, row2];
+
+    const glide = createTranscriptFollowGlide();
+
+    // 1) 首帧采样基线，不触发动画
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, 0);
+
+    // 2) 内容增长 48px 并贴底（scrollTop +48，尾行顶相对视口上移 48px）→ 播放 translateY(48px -> 0)
+    timelineNow = 116;
+    scrollTop = 448;
+    listViewportTop = -448;
+    row2Height = 168;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, 1);
+    assert.equal(listEl.animations[0].keyframes[0].transform, "translateY(48px)");
+    assert.equal(listEl.animations[0].playState, "running");
+    assert.equal(
+      listEl.animations[0].startTime,
+      116,
+      "listAnimation 必须立即将 startTime 锚定到当前帧 document.timeline.currentTime，防止连续增高帧重复重置待定启动时间导致位移积压弹射",
+    );
+
+    // 3) 同一帧里二次回调且距离不变：保持同一动画不重开；若同帧再次增长，以帧起始基线累加而非翻倍
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, 1);
+
+    // 4) 划词按下暂停：同步取消 WAAPI 并以行内 style.transform 零漂移定格，期间 update 忽略；松手 releasePaused 清空行内位移并返回冻结偏移
+    listEl.__currentTransform = "translateY(32px)";
+    glide.pause(listEl);
+    assert.equal(glide.isPaused(), true);
+    assert.equal(listEl.animations[0].playState, "idle", "暂停瞬间必须同步取消 WAAPI 防止异步滑行");
+    assert.equal(listEl.style.transform, "translateY(32px)", "暂停期间必须以行内 transform 原位锁定");
+    timelineNow = 132;
+    scrollTop = 480;
+    listViewportTop = -480;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, 1, "划词暂停期间不得创建新动画");
+    const frozen = glide.releasePaused();
+    assert.equal(frozen, 32, "releasePaused 必须返回冻结瞬间的合成层偏移");
+    assert.equal(glide.isPaused(), false);
+    assert.equal(listEl.style.transform, "", "松手后必须清掉冻结的行内 transform");
+
+    // 5) 视口变矮（如输入框换行到 8 行）：立即取消过渡、当帧到位，绝不播放平滑上移
+    timelineNow = 148;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    const animCountBeforeResize = listEl.animations.length;
+    timelineNow = 164;
+    clientHeight = 480;
+    scrollTop = 600;
+    listViewportTop = -600;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, animCountBeforeResize, "正文区变矮引起的上移不得播放平滑上移");
+
+    // 6) 过程步骤自动收起：活动组 row1 高度从 320 缩至 60（-260px），上方行 row0/row1 下移 +260px，下方正文 row2 不动
+    timelineNow = 180;
+    scrollTop = 340;
+    listViewportTop = -340;
+    row0Top = 0;
+    row1Top = 120;
+    row1Height = 60;
+    row2Top = 180;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(row0.animations.length, 1, "收起活动组上方用户行应施加过渡动画");
+    assert.equal(row1.animations.length, 1, "收起活动组本身应施加过渡动画");
+    assert.equal(row2.animations.length, 0, "收起活动组下方正文行必须保持不动、不得施加过渡动画");
+    assert.equal(row1.animations[0].keyframes[0].transform, "translateY(-260px)");
+    assert.equal(row1.animations[0].startTime, null, "步骤收起为单次过渡，应保持默认待定 startTime 避免首帧抢跑");
+
+    // 7) reducedMotion 或推栏动画期间立即取消全部过渡
+    timelineNow = 196;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: true });
+    assert.equal(row0.animations[0].playState, "idle");
+    assert.equal(row1.animations[0].playState, "idle");
+
+    // 8) 非跟随态切回跟随态（例如点击「回到底部」跳转 +250px）：首帧只建立新基线，绝不播放平滑上移
+    const animCountBeforeReengage = listEl.animations.length;
+    timelineNow = 212;
+    glide.update(scrollEl, listEl, { following: false, reducedMotion: false });
+    timelineNow = 228;
+    scrollTop = 590;
+    listViewportTop = -590;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(listEl.animations.length, animCountBeforeReengage, "点击回到底部恢复跟随时不得播放平滑上移");
+
+    // 9) 验收修复（Neon P2）：正文平滑上移进行中（listEl 尚有 +60px 位移）触发活动组自动收起，不得取消 listAnimation 令正文猛跳
+    // 先把活动组设为展开态 240px（经非跟随态重置基线），再让正文增长 +60px 启动 listAnimation，随后活动组从 240px 自动收起到 60px
+    timelineNow = 236;
+    row1Height = 240;
+    row2Top = 360;
+    scrollTop = 590;
+    listViewportTop = -590;
+    glide.update(scrollEl, listEl, { following: false, reducedMotion: false });
+    timelineNow = 240;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    timelineNow = 244;
+    row2Height = 228;
+    scrollTop = 650;
+    listViewportTop = -650;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    const activeListAnim = listEl.animations.at(-1);
+    assert.equal(activeListAnim.playState, "running");
+    listEl.__currentTransform = "translateY(60px)";
+    timelineNow = 260;
+    scrollTop = 470;
+    listViewportTop = -470;
+    row1Height = 60;
+    row2Top = 180;
+    const prevRow1Anims = row1.animations.length;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    assert.equal(activeListAnim.playState, "running", "步骤收起与上移叠帧时不得取消在途 listAnimation 令下方正文瞬间猛跳");
+    assert.equal(row1.animations.length, prevRow1Anims + 1, "收起活动组仍应叠加自身平滑过渡");
+    assert.equal(row2.animations.length, 0, "下方正文行不得被施加行级过渡");
+
+    // 10) 验收修复（Carbon #5）：同帧内首调 skipCollapseTransition=true 后再由二次回调传 false，整帧锁定不得击穿误播动画
+    timelineNow = 276;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    row1Height = 220;
+    timelineNow = 292;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false });
+    const row1AnimsBeforeManual = row1.animations.length;
+    timelineNow = 308;
+    row1Height = 60;
+    scrollTop = 310;
+    listViewportTop = -310;
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false, skipCollapseTransition: true });
+    glide.update(scrollEl, listEl, { following: true, reducedMotion: false, skipCollapseTransition: false });
+    assert.equal(row1.animations.length, row1AnimsBeforeManual, "同帧手动折叠锁存 skipCollapseTransition 不得被二次回调击穿");
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevGetComputedStyle === undefined) delete globalThis.getComputedStyle;
+    else globalThis.getComputedStyle = prevGetComputedStyle;
+    if (prevDomMatrix === undefined) delete globalThis.DOMMatrixReadOnly;
+    else globalThis.DOMMatrixReadOnly = prevDomMatrix;
+  }
+});
+
+test("阶段 3 回归：follow 态下排版挤小归零不得污染程序目标并触发拉回，且流式增高写底前不闪回底按钮", () => {
+  withMockAnchorEnv({ width: 390, height: 640, initialTop: 18000, initialHeight: 18640 }, env => {
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    controller.syncScrollTop(18000);
+    let reconcileCalls = 0;
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => env.scroller,
+      getListEl: () => ({ isConnected: true, clientWidth: 390, children: [], querySelector: () => null }),
+      getRuntimeContext: () => ({ itemCount: 40, isStreamingOrRunning: true }),
+      onFollowReconcile: () => {
+        reconcileCalls += 1;
+      },
+    });
+    executor.attach();
+
+    // 1) 流式单帧增高 160px 且锚定执行器 RO 早于虚拟器写底到达：不得提前点亮「回到底部」按钮
+    env.setTotalHeight(18800);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(controller.getState().showJumpToBottom, false, "跟随态写底前瞬时距底 >100px 不得闪出回底按钮");
+    assert.equal(reconcileCalls, 0, "常规流式增高交由虚拟器自带 anchorTo 处理，不重复抢跑 reconcile");
+
+    // 2) 非用户 layoutClamp 将 scrollTop 归零后容器恢复原高：不得将 0 污染进程序目标，并立即触发 onFollowReconcile 拉回
+    env.scroller.scrollTop = 0;
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(reconcileCalls, 1, "非用户挤小归零且明显离底时必须触发 onFollowReconcile");
+    const scrollRes = controller.onScroll({
+      scrollTop: 0,
+      scrollHeight: 18800,
+      clientHeight: 640,
+      userInitiated: false,
+    });
+    assert.equal(scrollRes.isProgrammatic, false, "离底归零不得被误判为程序滚动目标而跳过回底");
+    assert.equal(scrollRes.state.autoFollow, true, "非用户挤小归零必须保持 autoFollow=true");
+
+    // 3) 跟随态程序滚动旧回声落在距底 >100px 时也不得闪出回底按钮
+    controller.markProgrammaticScroll();
+    controller.syncScrollTop(18000);
+    const echoRes = controller.onScroll({
+      scrollTop: 18000,
+      scrollHeight: 18800,
+      clientHeight: 640,
+      userInitiated: false,
+    });
+    assert.equal(echoRes.isProgrammatic, true);
+    assert.equal(echoRes.state.showJumpToBottom, false, "跟随态程序滚动回声不得闪出回底按钮");
+
+    executor.dispose();
+  });
+});
+
+test("阶段 3 回归：非跟随态下拦截 @tanstack/virtual-core 残留 _clampedAdjustment 延迟重放（无 behavior），仅放行显式导航", () => {
+  let scrollTop = 19533;
+  const scrollEl = {
+    isConnected: true,
+    scrollHeight: 20347,
+    clientHeight: 794,
+    get scrollTop() {
+      return scrollTop;
+    },
+    set scrollTop(v) {
+      scrollTop = Math.max(0, Math.min(20347 - 794, v));
+    },
+  };
+  const controller = createScrollAnchorController({ initialAutoFollow: false });
+  let clearAnchorCalls = 0;
+  let nonFollowCancelCalls = 0;
+  const scrollToFn = createTranscriptVirtualizerScrollToFn({
+    controller,
+    anchorExecutor: {
+      isInLayoutMotion: () => false,
+      isSkipFollowAlignActive: () => false,
+      clearReadingAnchor: () => {
+        clearAnchorCalls += 1;
+      },
+    },
+    getScrollElement: () => scrollEl,
+    onNonFollowScrollWritten: () => {
+      nonFollowCancelCalls += 1;
+    },
+  });
+  const fakeInstance = { scrollElement: scrollEl, scrollOffset: 19533, cancelScroll: () => {} };
+
+  // 1) 模拟 _retryClampedAdjustment 延迟重放（behavior === undefined）：不得改写 scrollTop，不得清阅读锚点或取消定格位移
+  scrollToFn(19534, { behavior: undefined, adjustments: undefined }, fakeInstance);
+  assert.equal(scrollTop, 19533, "非跟随态不得被残留 _clampedAdjustment 改写 scrollTop");
+  assert.equal(clearAnchorCalls, 0);
+  assert.equal(nonFollowCancelCalls, 0);
+
+  // 2) 模拟非跟随态内部 adjustments 回调：同样忽略
+  scrollToFn(19533, { behavior: "auto", adjustments: 20 }, fakeInstance);
+  assert.equal(scrollTop, 19533);
+  assert.equal(nonFollowCancelCalls, 0);
+
+  // 3) 显式导航（scrollToIndex / scrollToOffset，带明确 behavior 且无 adjustments）：正常执行并清锚点
+  scrollToFn(12000, { behavior: "auto", adjustments: undefined }, fakeInstance);
+  assert.equal(scrollTop, 12000, "显式导航调用必须正常写入 scrollTop");
+  assert.equal(clearAnchorCalls, 1);
+  assert.equal(nonFollowCancelCalls, 1);
+
+  // 4) 验收修复（Carbon #7）：behavior="smooth" 同步写入后不得残留 programmaticNavActive
+  scrollToFn(12000, { behavior: "smooth", adjustments: undefined }, fakeInstance);
+  assert.equal(controller.isProgrammaticNavigationActive(), false, "同步写完已在目标位的 smooth 导航不得残留 programmaticNavActive");
+});
+
+test("验收修复（Carbon #2 / #3 / #4）：右键或触控打断按住正文须触发中断清理；scrollTranscriptElementIntoView 经唯一写入并清理无滚动导航锁", () => {
+  // 1) Carbon #3：左键按住正文期间点右键或触发 clearDirectGesture({ clearPointerDrag: true })，必须触发 onContentPointerInterrupted
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const add = (map, type, fn) => {
+    if (!map.has(type)) map.set(type, new Set());
+    map.get(type).add(fn);
+  };
+  const rem = (map, type, fn) => map.get(type)?.delete(fn);
+  const el = {
+    scrollTop: 800,
+    scrollHeight: 2400,
+    clientHeight: 600,
+    clientWidth: 900,
+    contains: () => true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  let interrupted = 0;
+  let ended = 0;
+  const tracker = createUserScrollInteractionTracker({
+    el,
+    getLastScrollTop: () => 800,
+    onKeyboardFocusScrollUp: () => {},
+    onContentPointerEnd: () => {
+      ended += 1;
+    },
+    onContentPointerInterrupted: () => {
+      interrupted += 1;
+    },
+    doc: { addEventListener: (t, f) => add(docListeners, t, f), removeEventListener: (t, f) => rem(docListeners, t, f) },
+    win: { addEventListener: (t, f) => add(winListeners, t, f), removeEventListener: (t, f) => rem(winListeners, t, f) },
+  });
+
+  // 左键按下正文 → 未松手点右键（触发 document pointerdown capture）
+  assert.equal(tracker.onPointerDown({ button: 0, pointerType: "mouse", clientX: 100, clientY: 100, offsetX: 100, offsetY: 100, target: {} }), "content");
+  for (const fn of docListeners.get("pointerdown") ?? []) fn({ button: 2, target: {} });
+  assert.equal(interrupted, 1, "左键按住正文期间按下右键必须触发 onContentPointerInterrupted 清理定格态");
+  assert.equal(ended, 0);
+
+  // 再次左键按住正文 → touchstart 调 clearDirectGesture({ clearPointerDrag: true })
+  assert.equal(tracker.onPointerDown({ button: 0, pointerType: "mouse", clientX: 100, clientY: 100, offsetX: 100, offsetY: 100, target: {} }), "content");
+  tracker.clearDirectGesture({ clearPointerDrag: true });
+  assert.equal(interrupted, 2, "触控打断左键按住正文时同样必须触发 onContentPointerInterrupted");
+  tracker.dispose();
+
+  // 2) Carbon #2 & #4：scrollTranscriptElementIntoView 经唯一写入函数居中定位并在无滚动时立即清 programmaticNavActive
+  assert.equal(typeof scrollTranscriptElementIntoView, "function");
+  let scrollerTop = 400;
+  const scroller = {
+    scrollHeight: 3000,
+    clientHeight: 600,
+    get scrollTop() {
+      return scrollerTop;
+    },
+    set scrollTop(v) {
+      scrollerTop = Math.max(0, Math.min(2400, v));
+    },
+    getBoundingClientRect: () => ({ top: 0, height: 600 }),
+  };
+  const ctrl = createScrollAnchorController({ initialAutoFollow: false });
+  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 740 });
+  const targetNode = { getBoundingClientRect: () => ({ top: 600, height: 80 }) };
+  const moved = scrollTranscriptElementIntoView(scroller, targetNode, { block: "center", controller: ctrl, source: "message-nav" });
+  assert.equal(moved.wrote, true);
+  assert.equal(scrollerTop, 740, "scrollTranscriptElementIntoView 必须按居中公式经唯一写入函数写入 scrollTop");
+  assert.equal(getLastWrittenTranscriptScrollTop(scroller), 740);
+  assert.equal(ctrl.isProgrammaticNavigationActive(), false, "同步居中写入完成后必须清除 programmaticNavActive");
+
+  // 目标已在正中心（不产生滚动）：同样必须立即清除 programmaticNavActive 并保留落点
+  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 740 });
+  const alreadyCenteredNode = { getBoundingClientRect: () => ({ top: 260, height: 80 }) };
+  const stayed = scrollTranscriptElementIntoView(scroller, alreadyCenteredNode, { block: "center", controller: ctrl, source: "message-nav" });
+  assert.equal(stayed.wrote, false);
+  assert.equal(ctrl.isProgrammaticNavigationActive(), false, "目标已在中心无需滚动时不得残留 programmaticNavActive");
+});
+
+test("冷打开 startRenderingFromBottom：items 从 0 -> N 首次填充直接从估算末尾起算可见窗口，杜绝先渲染顶部再销毁重画底部", () => {
+  assert.equal(resolveStartFromBottomScrollOffset(18000, 800), 17200);
+  assert.equal(resolveStartFromBottomScrollOffset(480, 800), 0, "短会话总高不超视口时偏移必须归零");
+  assert.equal(resolveStartFromBottomScrollOffset(Number.NaN, 800), 0);
+
+  const heights = Array.from({ length: 90 }, (_, idx) => (idx % 3 === 2 ? 360 : idx % 3 === 1 ? 64 : 120));
+  const v = new Virtualizer({
+    count: 0,
+    getScrollElement: () => null,
+    estimateSize: i => heights[i] ?? 160,
+    getItemKey: i => `cold-${i}`,
+    initialOffset: 0,
+    initialRect: { width: 1200, height: 800 },
+    observeElementRect: () => () => {},
+    observeElementOffset: () => () => {},
+    overscan: 1,
+    onChange: () => {},
+  });
+  assert.deepEqual(v.getVirtualItems(), [], "空态挂槽不应产出任何行");
+
+  v.setOptions({ ...v.options, count: heights.length });
+  const anchoredOffset = anchorVirtualizerToEstimatedBottom(v);
+  assert.equal(anchoredOffset, v.getTotalSize() - 800);
+  const firstFrameItems = v.getVirtualItems();
+  assert.ok(firstFrameItems.length > 0 && firstFrameItems.length <= 8, `首帧应只挂载底部可见行+overscan=1，实际 ${firstFrameItems.length}`);
+  assert.equal(firstFrameItems[firstFrameItems.length - 1].index, 89, "首帧末行必须是最新一条消息");
+  assert.ok(firstFrameItems[0].index >= 80, `冷打开首帧严禁挂载顶部旧行，实际首行 index=${firstFrameItems[0].index}`);
+
+  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "..", "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(vtSrc, /anchorVirtualizerToEstimatedBottom\(this\.instance\)/, "TranscriptVirtualizerDriver 必须在 getVirtualItems 前锚定末尾偏移");
+
+  // FSL 清理回归：无残态下左键点击侧栏/页面外部，handleDocumentPointerDown 不得读取 clientHeight/scrollHeight/getBoundingClientRect
+  let domLayoutReads = 0;
+  const docMap = new Map();
+  const spyEl = {
+    get clientHeight() {
+      domLayoutReads += 1;
+      return 800;
+    },
+    get scrollHeight() {
+      domLayoutReads += 1;
+      return 3000;
+    },
+    getBoundingClientRect() {
+      domLayoutReads += 1;
+      return { left: 0, right: 900, top: 0, bottom: 800, width: 900, height: 800 };
+    },
+    contains: () => false,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const fslTracker = createUserScrollInteractionTracker({
+    el: spyEl,
+    doc: {
+      addEventListener: (t, fn) => {
+        if (!docMap.has(t)) docMap.set(t, new Set());
+        docMap.get(t).add(fn);
+      },
+      removeEventListener: (t, fn) => docMap.get(t)?.delete(fn),
+    },
+    win: { addEventListener() {}, removeEventListener() {} },
+  });
+  for (const fn of docMap.get("pointerdown") ?? []) fn({ button: 0, pointerType: "mouse", target: {} });
+  assert.equal(domLayoutReads, 0, "无残态左键点击页面其他区域不得触发任何 DOM 几何同步回流");
+  fslTracker.dispose();
 });

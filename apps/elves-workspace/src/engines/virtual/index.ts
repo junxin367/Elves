@@ -4,7 +4,6 @@ export {
   computeShrinkBufferCapPx,
   createScrollAnchorController,
   createWheelScrollLayerTracker,
-  DEFAULT_PROGRAMMATIC_SCROLL_SUPPRESS_MS,
   MAX_SCROLL_SHRINK_BUFFER_PX,
   MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO,
   SCROLL_BUTTON_SHOW_THRESHOLD_PX,
@@ -28,6 +27,30 @@ export {
 } from "./scrollAnchor";
 
 export {
+  buildTranscriptFollowOptions,
+  createTranscriptFollowController,
+  createTranscriptVirtualizerScrollToFn,
+  type TranscriptFollowAnchorGuard,
+  type TranscriptFollowController,
+  type TranscriptFollowVirtualizerLike,
+  type TranscriptFollowVirtualizerOptions,
+} from "./transcriptFollowVirtualizer";
+
+export {
+  getLastTranscriptScrollWrite,
+  getLastWrittenTranscriptScrollTop,
+  scrollTranscriptElementIntoView,
+  writeTranscriptScrollTop,
+  type ScrollTranscriptElementIntoViewContainer,
+  type ScrollTranscriptElementIntoViewTarget,
+  type TranscriptScrollLandingRecord,
+  type TranscriptScrollWriteSource,
+  type TranscriptScrollWriteTarget,
+  type WriteTranscriptScrollTopOptions,
+  type WriteTranscriptScrollTopResult,
+} from "./transcriptScrollWriter";
+
+export {
   captureFirstVisibleRowAnchor,
   createTranscriptAnchorExecutor,
   decideShrinkBufferPolicy,
@@ -39,6 +62,12 @@ export {
   type TranscriptAnchorMode,
   type TranscriptLayoutMotionHandle,
 } from "./transcriptAnchorExecutor";
+
+export {
+  createTranscriptFollowGlide,
+  type TranscriptFollowGlide,
+  type TranscriptFollowGlideUpdateOptions,
+} from "./transcriptFollowGlide";
 
 export {
   VirtualizedTranscript,

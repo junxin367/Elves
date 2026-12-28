@@ -1,7 +1,7 @@
 import { type ContextMenuItem, type ContextMenuPoint, showToast } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject, useCallback, useRef, useState } from "react";
 import { type RemoteVideoAssetLike, createInlineChipSvgIcon } from "../../engines/markdown";
-import type { ScrollAnchorController } from "../../engines/virtual";
+import { type ScrollAnchorController, scrollTranscriptElementIntoView } from "../../engines/virtual";
 import { useReaderStore } from "../reader/readerStore";
 import type { ConversationPaneIdentity, InlineQuoteChip, TopQuoteCard, TranscriptItem, transitionApprovalDockMode } from "./conversationModel";
 import type { MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
@@ -11,6 +11,9 @@ import { type ExtendedTranscriptItem, evaluateMessageContextMenuEvent, resolveMa
 export interface LocateQuoteDomElement {
   readonly tagName?: string;
   open?: boolean;
+  scrollTop?: number;
+  readonly scrollHeight?: number;
+  readonly clientHeight?: number;
   readonly parentElement?: LocateQuoteDomElement | null;
   readonly offsetWidth?: number;
   readonly dataset?: Record<string, string | undefined>;
@@ -21,7 +24,6 @@ export interface LocateQuoteDomElement {
   readonly contains?: (node: unknown) => boolean;
   readonly querySelector?: (selector: string) => LocateQuoteDomElement | null;
   readonly querySelectorAll?: (selector: string) => Iterable<LocateQuoteDomElement>;
-  readonly scrollIntoView?: (options?: ScrollIntoViewOptions) => void;
   readonly getBoundingClientRect?: () => { readonly top: number; readonly height: number };
 }
 
@@ -30,6 +32,7 @@ export interface LocateQuotePaneLike {
   readonly visible?: boolean;
   readonly disposed?: boolean;
   readonly container?: LocateQuoteDomElement | null;
+  readonly controller?: ScrollAnchorController | null;
   readonly isVisible?: () => boolean;
   readonly hasActivityForItem?: (messageId: string) => boolean;
   readonly revealActivityItem?: (messageId: string, existingEl?: LocateQuoteDomElement | null) => boolean;
@@ -211,7 +214,7 @@ export function beginPaneProgrammaticNavigationToMessage(
   controller: ScrollAnchorController | null,
   hostEl: HTMLElement | null,
   targetEl: LocateQuoteDomElement | null,
-  options: { readonly smooth?: boolean; readonly durationMs?: number } = {},
+  options: { readonly smooth?: boolean } = {},
 ): void {
   if (!controller) return;
   const smooth = options.smooth !== false;
@@ -229,7 +232,6 @@ export function beginPaneProgrammaticNavigationToMessage(
   controller.beginProgrammaticNavigation({
     smooth,
     targetTop,
-    durationMs: options.durationMs ?? (smooth ? 1200 : 160),
   });
 }
 
@@ -253,6 +255,7 @@ function buildDomLocatePane(
     threadId: paneEl.dataset.threadId || null,
     isVisible: () => isDomElementVisible(paneEl),
     container: container as unknown as LocateQuoteDomElement,
+    controller,
     scrollToItem: scrollToItem ?? undefined,
     // 按 6072e9be6 恢复（LP-0653）：支持折叠态活动组与命令组内命令引用自动展开定位并高亮 quote-locate-pulse。
     hasActivityForItem: itemId => findCollapsedActivityDetailsForItem(container, itemId).length > 0,
@@ -336,10 +339,22 @@ function isPaneVisibleNow(targetPane: LocateQuotePaneLike): boolean {
   return targetPane.visible !== false;
 }
 
+function resolveLocateScrollContainer(container: LocateQuoteDomElement): LocateQuoteDomElement | null {
+  const logEl = container.querySelector?.('[role="log"]') ?? null;
+  if (logEl && typeof logEl.scrollTop === "number" && typeof logEl.scrollHeight === "number" && typeof logEl.clientHeight === "number") {
+    return logEl;
+  }
+  if (typeof container.scrollTop === "number" && typeof container.scrollHeight === "number" && typeof container.clientHeight === "number") {
+    return container;
+  }
+  return null;
+}
+
 function revealAndPulseQuoteTarget(
   container: LocateQuoteDomElement,
   targetEl: LocateQuoteDomElement,
   onBeforeLocateScroll?: LocateQuotePaneLike["onBeforeLocateScroll"],
+  controller?: ScrollAnchorController | null,
 ): void {
   let ancestor = targetEl.parentElement;
   while (ancestor && (!container.contains || container.contains(ancestor))) {
@@ -348,7 +363,13 @@ function revealAndPulseQuoteTarget(
   }
   if (targetEl.tagName === "DETAILS" && !targetEl.open) targetEl.open = true;
   onBeforeLocateScroll?.({ targetEl, container });
-  targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  // 阶段 3 第 4 条（Carbon #2 / #4 验收修复）：经唯一写入函数居中定位并记录实际落点，同步清理 programmaticNavActive。
+  const scroller = resolveLocateScrollContainer(container);
+  scrollTranscriptElementIntoView(scroller as unknown as Parameters<typeof scrollTranscriptElementIntoView>[0], targetEl, {
+    block: "center",
+    controller,
+    source: "quote-locate",
+  });
   targetEl.classList?.remove?.("quote-locate-pulse");
   void targetEl.offsetWidth;
   targetEl.classList?.add?.("quote-locate-pulse");
@@ -424,7 +445,7 @@ export async function locateQuoteTarget(quote: LocateQuoteTargetInput | null | u
       }
 
       if (targetEl) {
-        revealAndPulseQuoteTarget(container, targetEl, targetPane.onBeforeLocateScroll);
+        revealAndPulseQuoteTarget(container, targetEl, targetPane.onBeforeLocateScroll, targetPane.controller);
         return true;
       }
     }

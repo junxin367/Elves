@@ -576,12 +576,13 @@ export function useTranscriptStageHistoryActions({
         turnId,
         items: visibleItems,
         scroller,
+        controller: localScrollAnchorRef.current,
         findRenderedTurnNode: tid => {
           const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(tid) : tid.replace(/["\\]/g, "\\$&");
           return scroller.querySelector<HTMLElement>(`[data-turn-id="${escaped}"]`) ?? null;
         },
         onDetachAutoFollow: () => detachAutoFollowBeforeScrollNavigate(localScrollAnchorRef.current, onAutoFollowChange),
-        onBeginProgrammaticNav: () => localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 }),
+        onBeginProgrammaticNav: () => localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false }),
       });
     },
     [localScrollAnchorRef, onAutoFollowChange, props, transcriptHostRef, visibleItems],

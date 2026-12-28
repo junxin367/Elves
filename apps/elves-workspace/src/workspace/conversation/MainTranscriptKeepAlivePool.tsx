@@ -18,6 +18,7 @@ import {
   TranscriptTurnRowWrapper,
 } from "./ConversationPaneParts";
 import { resolveLiveTurnEditFlags } from "./conversationPaneModel";
+import { estimateMainTranscriptItemHeight } from "./transcriptItemHeightEstimate";
 
 export const MAX_MAIN_TRANSCRIPT_KEEPALIVE_SLOTS = 4;
 export const OUT_OF_POOL_INITIAL_OVERSCAN = 1;
@@ -363,16 +364,19 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
   }, [effectivePaneActive, liveReadyForNewStream, preexistingItemIds, slotHistoryReady, state.visibleItems]);
 
   const slotContainerRef = useRef<HTMLDivElement | null>(null);
+  const appliedFrozenStyleRef = useRef<boolean>(false);
   useLayoutEffect(() => {
     const el = slotContainerRef.current;
     if (!el) return;
     const geom = !isActive ? getFrozenGeometry?.(slotKey) : null;
     if (geom && geom.width > 0 && geom.height > 0) {
+      appliedFrozenStyleRef.current = true;
       el.style.width = `${geom.width}px`;
       el.style.height = `${geom.height}px`;
       el.style.right = "auto";
       el.style.bottom = "auto";
-    } else {
+    } else if (appliedFrozenStyleRef.current) {
+      appliedFrozenStyleRef.current = false;
       el.style.removeProperty("width");
       el.style.removeProperty("height");
       el.style.removeProperty("right");
@@ -402,6 +406,7 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
         active={isActive}
         initialOverscan={initialOverscan}
         items={state.visibleItems}
+        estimateSize={estimateMainTranscriptItemHeight}
         sessionKey={sessionKey}
         isStreaming={isStreaming}
         isRunning={confirmedRunning}
@@ -616,8 +621,8 @@ export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activ
     }
   }, [activeSnapshot, nextPool.activeSlotKey, nextPool.slots, poolToken]);
 
-  // 仅通过 ResizeObserver 记录活跃槽尺寸，避免每次 React 提交后同步读取 clientWidth/clientHeight 触发强制回流
-  useLayoutEffect(() => {
+  // 仅通过 ResizeObserver 在绘制后异步记录活跃槽尺寸供后续切后台冻结使用，不占用首帧 useLayoutEffect 同步路径
+  useEffect(() => {
     const activeKey = nextPool.activeSlotKey;
     const hostEl = refs.transcriptHostRef.current;
     if (!activeKey || !hostEl) return;

@@ -752,6 +752,7 @@ export async function runRecordedTurnInApp({
     metrics: { ...metrics, finalVisibleAnswerChars, expectedVisibleAnswerChars, commitHookWorked: Boolean(data.commitHookWorked) },
     frames: data.frames,
     marks,
+    answerIds: prepared.ids,
     errors: data.errors,
     backend: prepared.backend,
     afterStopResult,

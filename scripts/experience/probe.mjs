@@ -687,6 +687,7 @@ export function analyzeTurnReplay({
   let typingMaxUpPx = 0;
   let endMaxDownPx = 0;
   let endMaxUpPx = 0;
+  let endSettledMaxUpPx = 0;
   let endRebuiltBlocks = 0;
   let colorDropped = 0;
   let sawThinkingRow = false;
@@ -696,6 +697,19 @@ export function analyzeTurnReplay({
   let endMatchedAnswerBlockFrames = 0;
 
   const endMarkT = marks.find(m => m[0] === "结束")?.[1] ?? 0;
+  // 阶段 3（A3-1）+ 验收修复（Neon P1 / Carbon #1）：
+  // - endMaxDownPx（向下回跳）与 endMaxUpPx（全段单帧上移，供 E2b②/③ 上限 60px）始终从 endMarkT 起全段测量，绝不漏报 turn/completed 生效瞬间跳动；
+  // - endSettledMaxUpPx 专门给 E2b①（写完等 600ms 后要求 ≤1px 静止）从 Math.max(endMarkT, lastAnswerGrowT + 400) 起算，避开可能残留的平滑上移尾巴。
+  let peakAnswerLenForE2b = 0;
+  let lastAnswerGrowT = 0;
+  for (const f of frames) {
+    const len = f.turn?.answer ?? 0;
+    if (len > peakAnswerLenForE2b) {
+      peakAnswerLenForE2b = len;
+      lastAnswerGrowT = sampleAt(f);
+    }
+  }
+  const e2bSettledStartT = Math.max(endMarkT, lastAnswerGrowT > 0 ? lastAnswerGrowT + 400 : endMarkT);
 
   let prevTurn = null;
   let prevAnswerLen = 0;
@@ -748,10 +762,13 @@ export function analyzeTurnReplay({
         if (dy > typingMaxDownPx) typingMaxDownPx = dy;
         if (-dy > typingMaxUpPx) typingMaxUpPx = -dy;
       } else if (phase === "结束") {
+        endRebuiltBlocks += swapped;
         const dy = medianOf(answerDys);
         if (dy > endMaxDownPx) endMaxDownPx = dy;
         if (-dy > endMaxUpPx) endMaxUpPx = -dy;
-        endRebuiltBlocks += swapped;
+        if (sampleT >= e2bSettledStartT && -dy > endSettledMaxUpPx) {
+          endSettledMaxUpPx = -dy;
+        }
         if (matchedAnswerBlocks > 0 && sampleT <= endMarkT + 1050) {
           endMatchedAnswerBlockFrames += 1;
         }
@@ -939,6 +956,7 @@ export function analyzeTurnReplay({
     switchTransitionMatchedBlocks,
     endMaxDownPx: round1(endMaxDownPx),
     endMaxUpPx: round1(endMaxUpPx),
+    endSettledMaxUpPx: round1(endSettledMaxUpPx),
     preEndHasAnswerBlock,
     postEnd1sHasAnswerBlock,
     endMatchedAnswerBlockFrames,

@@ -6,6 +6,7 @@
 // 3. 中线 + 对称外边线纯数学计算函数与 workspace-app.css 保持 1:1 公式同构，确保展开与收起 100% 严格可逆。
 
 import type { ScrollAnchorController } from "../virtual/scrollAnchor";
+import { writeTranscriptScrollTop } from "../virtual/transcriptScrollWriter";
 
 export const LAYOUT_MOTION_FREEZE_CLASS = "layout-motion-freeze-offscreen";
 export const LAYOUT_MOTION_VISIBLE_CLASS = "layout-motion-visible";
@@ -474,12 +475,11 @@ export function alignCenterReadingAnchor(
   if (!scrollEl || !scrollEl.isConnected || !anchor) return 0;
 
   const writeScrollTop = (nextTop: number) => {
-    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-    const clamped = clampNum(nextTop, 0, maxScroll);
-    if (Math.abs(scrollEl.scrollTop - clamped) <= 0.5) return;
-    scrollAnchorController?.markProgrammaticScroll();
-    scrollEl.scrollTop = clamped;
-    scrollAnchorController?.syncScrollTop(scrollEl.scrollTop);
+    writeTranscriptScrollTop(scrollEl, nextTop, {
+      controller: scrollAnchorController,
+      epsilonPx: 0.5,
+      source: "layout-motion",
+    });
   };
 
   if (anchor.mode === "top") {

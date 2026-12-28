@@ -16,6 +16,7 @@ import {
 } from "../replay.mjs";
 import { measureE13AfterPlayback } from "./e13.mjs";
 import { E16_SAMPLE_ANSWER_OPACITY_FN, analyzeE16FadeFrames, buildE16Result } from "./e16.mjs";
+import { buildE18PlainResult } from "./e18.mjs";
 import { E21_SAMPLE_ROW_FN_SOURCE, buildE21Result } from "./e21.mjs";
 
 async function runSinglePlayback({
@@ -320,6 +321,21 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
       { endMarkT },
     );
     out.push(buildE16Result({ fixtureName, device, normalMetrics: fadeMetrics, errors, limits }));
+  }
+
+  if (want("E18①") && device === "电脑" && fixtureName.endsWith("-plain")) {
+    out.push(
+      buildE18PlainResult({
+        fixtureName,
+        device,
+        frames,
+        marks,
+        finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
+        expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+        errors,
+        limits,
+      }),
+    );
   }
 
   if (want("E21") && fixtureName.endsWith("-plain")) {

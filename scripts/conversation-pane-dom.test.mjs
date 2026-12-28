@@ -5257,7 +5257,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await waitForPageCondition(cdp, `document.querySelectorAll('#vp-main-host [data-message-id]').length > 0`, { timeoutMs: 3000 });
       const virtualizedStats = await cdp.eval(`(() => {
         const list = document.querySelector('#vp-main-host [data-role="virtual-transcript-list"]');
-        const scroller = list.parentElement;
+        const scroller = list.closest('[role="log"]') ?? list.parentElement;
         const renderedCount = list.querySelectorAll('[data-message-id]').length;
         scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 420);
         scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
@@ -8728,7 +8728,9 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     await waitMs(250);
 
     // 1) 贴底流式态：确认 A 为窄列 600px 且紧贴底部；注入增量后同 tick 切 B，后台继续增高再切回 A（连跑 5 轮）
-    const baseWidthA = await session.cdp.eval(`document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement.clientWidth`);
+    const baseWidthA = await session.cdp.eval(
+      `document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]').clientWidth`,
+    );
     assert.ok(baseWidthA >= 580 && baseWidthA <= 600, `A 开右栏 520px 时主列应为 ~590px（扣除滚动条），实际 ${baseWidthA}`);
     for (let round = 1; round <= 5; round++) {
       const roundSnap = await session.cdp.eval(`(async () => {
@@ -8745,13 +8747,13 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
               requestAnimationFrame(check);
               return;
             }
-            const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
+            const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]');
             resolve(el ? el.clientWidth : -1);
           };
           requestAnimationFrame(check);
         });
         await new Promise(r => setTimeout(r, 220));
-        const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
+        const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]');
         const dist = el ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop) : -1;
         const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
         const jumpVisible = Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0);
@@ -8764,7 +8766,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // 2) 离底阅读态跨列宽保护：上滑离底 -> 切 B（后台 A 继续增高）-> 切回 A 不误吸底、原锚点行稳留视口且回到底部按钮显现
     const detachedSnap = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 520);
       await new Promise(r => setTimeout(r, 250));
@@ -8781,7 +8783,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
       await new Promise(r => setTimeout(r, 120));
       window.__abaRace.switchTo("A");
       await new Promise(r => setTimeout(r, 280));
-      const el2 = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      const el2 = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
       const er2 = el2.getBoundingClientRect();
       const anchorAfter = Array.from(el2.querySelectorAll("[data-index]")).find(node => node.getAttribute("data-row-key") === anchor.key);
       const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
@@ -8797,7 +8799,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // 3) 跨行划词选区 + 顶部 prepend 加载更早历史仍保活选区行键不丢失
     const pinAfterPrepend = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
       el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) * 0.65);
       await new Promise(r => setTimeout(r, 220));
       const rows = Array.from(el.querySelectorAll("[data-index]")).filter(node => node.getBoundingClientRect().height > 60 && node.getBoundingClientRect().top > el.getBoundingClientRect().top);
@@ -8830,7 +8832,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     // 4) S8 回归：离底态因内容缩矮（如 Mermaid 图表切源码）被浏览器物理钳制触底（dist=0, 按钮隐藏, autoFollow 仍为 false）后，
     //    再由非 scroll 引发内容撑高（切回图表）必须立刻重新显现回底按钮且不强拉底部
     const s8JumpSync = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       await new Promise(r => setTimeout(r, 120));
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
@@ -8881,7 +8883,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // C1a: Pin 第 5 轮（row-5）模拟进入行内编辑 -> 滚至底部离屏 -> 编辑行 DOM 仍保活 -> 取消释放 Pin -> 视口不跳变且编辑行被回收
     const c1a = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").closest('[role="log"]');
       el.scrollTop = 0;
       await new Promise(r => setTimeout(r, 150));
       window.__c1c2.setPinnedIds(["row-5"]);
@@ -8907,7 +8909,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // C1b: 模拟编辑提交回退截断后续多轮（40 -> 8），校验 scrollTop 收敛、无白屏空洞且可正常贴底
     const c1b = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").closest('[role="log"]');
       // 先离开底部模拟离底状态下回退截断
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
@@ -8930,7 +8932,7 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // C2: DETACHED 历史分离窗口（上滑至顶部 scrollTop=0, autoFollow=false）+ 后台持续增长 -> 点击悬浮 .scroll-to-bottom 触发 returnToLiveTail
     const c2 = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").closest('[role="log"]');
       window.__c1c2.appendRows(25);
       await new Promise(r => setTimeout(r, 180));
       window.__c1c2.setIsDetached(true);

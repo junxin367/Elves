@@ -8,6 +8,8 @@ import test from "node:test";
 import { isExperienceTriggerPath } from "./check.mjs";
 import { REPO_ROOT } from "./replay.mjs";
 import { analyzeE16FadeFrames } from "./scenarios/e16.mjs";
+import { analyzeTurnReplay } from "./probe.mjs";
+import { analyzeE18Collapse, analyzeE18Plain, buildE18CollapseResult, buildE18ComposerResult, buildE18PlainResult } from "./scenarios/e18.mjs";
 import { buildE21Result } from "./scenarios/e21.mjs";
 import { analyzeE25Samples } from "./scenarios/e25.mjs";
 import { isUnexpectedScrollUpJumpToTop } from "./scenarios/e5.mjs";
@@ -144,21 +146,15 @@ test("G4（R3）：旧会话翻在中间时切会话残留旧会话视口外行�
 });
 
 test("G4（H1）：列表行缺失 data-row-id 时显式暴露未采到行编号，防止静默通过", () => {
-  const sw = runSwitchAB([
+  const missingIdFrames = [
     mkFrame(80, { thread: "A", rows: [["", 10, 40]] }),
     mkFrame(120, { thread: "B", rows: [["", 10, 40]] }),
     mkFrame(150, { thread: "B", rows: [["", 10, 40]] }),
-  ]);
+  ];
+  const sw = runSwitchAB(missingIdFrames);
   assert.equal(sw.hasPreRowIds, false);
   assert.equal(sw.hasEndRowIds, false);
-  const del = runDeleteA(
-    [
-      mkFrame(80, { thread: "A", rows: [["", 10, 40]] }),
-      mkFrame(120, { thread: "B", rows: [["", 10, 40]] }),
-      mkFrame(150, { thread: "B", rows: [["", 10, 40]] }),
-    ],
-    "B",
-  );
+  const del = runDeleteA(missingIdFrames, "B");
   assert.equal(del.hasPreRowIds, false);
   assert.equal(del.hasEndRowIds, false);
 });
@@ -298,4 +294,163 @@ test("验收修复（Carbon C1 / C7 & Neon P1-P5）：E5 禁静默重试且复�
   // C7 / P3：E11 首开必须校验 commitsBeforeAppear 与 rootCommitsBeforeAppear 均大于 0
   assert.match(e11Src, /commitsBeforeAppear\.length\s*>\s*0/, "P3：E11 必须校验出现前提交非空");
   assert.match(e11Src, /rootCommitsBeforeAppear\s*>\s*0/, "C7：E11 必须校验出现前根组件重算次数 > 0");
+});
+
+test("阶段 3（E18 量具防漏报）：平滑上移与步骤收起检查对未滚动/未收起报没测到，对超限/回跳/正文随动报不通过", () => {
+  const limits = {
+    "E18.plainMaxUpPx": 40,
+    "E18.plainMaxDownPx": 1,
+    "E18.collapseMaxStepPct": 40,
+    "E18.collapseAnswerMovePx": 1,
+    "E18.collapseAnswerBottomAlignPx": 4,
+  };
+  // 1) E18①：累计上移不足 150px 必须报没测到
+  const staticFrames = Array.from({ length: 25 }, (_, i) => ({
+    t: i * 16.7,
+    now: i * 16.7,
+    turn: { answer: 100 + i * 5, blocks: [[1, 1, 200, 40, 20, "段落"]], rows: [["u", 100, 50]] },
+  }));
+  const e18Static = buildE18PlainResult({
+    fixtureName: "agy-plain",
+    device: "电脑",
+    frames: staticFrames,
+    marks: [
+      ["出字", 0],
+      ["结束", 400],
+    ],
+    finalVisibleAnswerChars: 900,
+    expectedVisibleAnswerChars: 900,
+    limits,
+  });
+  assert.equal(e18Static.status, "unmeasured", "未发生有效上移时 E18① 必须报没测到");
+
+  // 2) E18①：出现向下回跳必须判不通过
+  const bounceFrames = Array.from({ length: 25 }, (_, i) => {
+    const top = i === 12 ? 320 - i * 10 + 18 : 320 - i * 10;
+    return {
+      t: i * 16.7,
+      now: i * 16.7,
+      turn: { answer: 100 + i * 10, blocks: [[1, 1, top, 40, 20, "段落"]], rows: [["u", top - 100, 50]] },
+    };
+  });
+  const bounceMetrics = analyzeE18Plain({
+    frames: bounceFrames,
+    marks: [
+      ["出字", 0],
+      ["结束", 420],
+    ],
+  });
+  assert.equal(bounceMetrics.maxDownPx, 8, `向下回跳应准确检出 8px，实测 ${bounceMetrics.maxDownPx}px`);
+
+  // 3) E18②：步骤收起但正文跟着下移（误动画整表而非仅上方内容）必须判不通过
+  const badCollapseFrames = [];
+  badCollapseFrames.push({
+    t: 100,
+    now: 100,
+    turn: {
+      answer: 0,
+      blocks: [],
+      rows: [
+        ["u", 320, 108],
+        ["turn-1-activity-1", 428, 340],
+      ],
+    },
+  });
+  for (let i = 0; i < 16; i += 1) {
+    const frac = Math.min(1, (i + 1) / 10);
+    const dy = -232 * (1 - frac);
+    badCollapseFrames.push({
+      t: 116.7 + i * 16.7,
+      now: 116.7 + i * 16.7,
+      turn: {
+        answer: 2,
+        blocks: [],
+        rows: [
+          ["u", 552 + dy, 108],
+          ["turn-1-activity-1", 660 + dy, 57],
+          ["ans-1", 717 + dy, 50],
+        ],
+      },
+    });
+  }
+  const badCollapse = buildE18CollapseResult({
+    fixtureName: "codex-steps",
+    device: "电脑",
+    frames: badCollapseFrames,
+    marks: [["出字", 100]],
+    answerIds: ["ans-1"],
+    finalVisibleAnswerChars: 500,
+    expectedVisibleAnswerChars: 500,
+    limits,
+  });
+  assert.equal(badCollapse.status, "failed", "步骤收起时若正文随上方内容一起位移必须判不通过");
+
+  // 4) E18②：未捕获到活动组收缩必须报没测到
+  const noCollapse = analyzeE18Collapse({
+    frames: staticFrames,
+    marks: [["出字", 0]],
+    answerIds: ["ans-1"],
+  });
+  assert.equal(noCollapse.detected, false, "未收缩时 detected 必须为 false");
+});
+
+test("验收修复（Neon P1 / Carbon #1）：E2b②/③ 结束瞬间 [endMarkT, lastGrow+400] 内下跳与大上跳不得被跳过漏报", () => {
+  const mkTurnFrame = (t, answerLen, ansTop) => ({
+    t,
+    turn: {
+      answer: answerLen,
+      thinking: false,
+      colored: 0,
+      blocks: [["b-ans", 1, ansTop, 100, "p", "正文稳定块内容"]],
+    },
+  });
+  // 模拟 E2b③：endMarkT=4400，pacer 在 4450 补完尾字，4420~4520 期间发生 -87.5px 上跳与 +140px 下跳，4850 后静止
+  const frames = [
+    mkTurnFrame(4360, 480, 300),
+    mkTurnFrame(4380, 500, 300),
+    mkTurnFrame(4400, 500, 300),
+    mkTurnFrame(4420, 510, 212.5),
+    mkTurnFrame(4450, 520, 352.5),
+    mkTurnFrame(4520, 520, 352.5),
+    ...Array.from({ length: 24 }, (_, i) => mkTurnFrame(4860 + i * 30, 520, 352.5)),
+  ];
+  const m = analyzeTurnReplay({
+    frames,
+    marks: [
+      ["出字", 4000],
+      ["结束", 4400],
+    ],
+    arrivals: [],
+    bigGapWindows: [],
+    commits: [],
+    answerLength: 520,
+  });
+  assert.ok(m.endMaxUpPx >= 80, `结束瞬间 -87.5px 上跳必须被全段 endMaxUpPx 检出，实测 ${m.endMaxUpPx}`);
+  assert.ok(m.endMaxDownPx >= 100, `结束瞬间 +140px 下跳必须被全段 endMaxDownPx 检出，实测 ${m.endMaxDownPx}`);
+  assert.equal(m.endSettledMaxUpPx, 0, "E2b① 避开 400ms 平滑上移尾巴的 endSettledMaxUpPx 在 4850ms 后应为 0");
+});
+
+test("验收修复（Carbon #8）：E18③ 输入区增高纯函数防漏报（缺帧/未增高报没测到，漂移超限报不通过）", () => {
+  const lim = { "E18.composerGapDriftPx": 1.5 };
+  const unmeasured = buildE18ComposerResult({
+    device: "电脑",
+    initial: { off: 0, areaHeight: 100, lines: 0 },
+    peakLines: 8,
+    peakAreaHeight: 120,
+    clearedState: { lines: 0, areaHeight: 100 },
+    sampled: { gaps: [26, 26], skipped: 0, missing: 2, errors: [] },
+    limits: lim,
+  });
+  assert.equal(unmeasured.status, "unmeasured", "帧数不足、增高不足或缺失帧必须报没测到");
+
+  const failed = buildE18ComposerResult({
+    device: "电脑",
+    initial: { off: 0, areaHeight: 100, lines: 0 },
+    peakLines: 8,
+    peakAreaHeight: 200,
+    clearedState: { lines: 0, areaHeight: 100 },
+    sampled: { gaps: [...Array(40).fill(26), -12.9, 26], skipped: 0, missing: 0, errors: [] },
+    limits: lim,
+  });
+  assert.equal(failed.status, "failed", "输入区增高引发 38.9px 漂移必须判为不通过");
 });

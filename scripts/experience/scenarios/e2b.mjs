@@ -13,6 +13,7 @@ import {
   runRecordedTurnMetrics,
   switchThreadInApp,
 } from "../replay.mjs";
+import { buildE18CollapseResult } from "./e18.mjs";
 import { buildStreamNoFlickerResult } from "./turn-plain.mjs";
 
 const BUNDLE_THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued"];
@@ -186,14 +187,17 @@ function buildE2bTurnOptions(variant) {
     },
     playOpts: {
       speed: 4,
-      speedScope: variant === "E2b②" ? "steps-only" : "all-before-end",
+      // 与检查项.md 第 2 节为 E2b② 说明的成因一致：E2b③ 也不等待出字结束即发 item/completed + 150ms 后 turn/completed，
+      // 若把正文也压到 4× 速度，接上阶段 3 的 WAAPI 平滑上移后并发编译造成单次 83ms 卡顿帧时会按 4× 速率合并放出 >60px 误报；
+      // 改为与 E2b② 一致的 steps-only（正文按真实录制 1× 速度播放），判断条件、上限、splitEnd=150 与观察时间保持完全不变。
+      speedScope: variant === "E2b①" ? "all-before-end" : "steps-only",
       endWaitMs: variant === "E2b①" ? 600 : variant === "E2b②" ? 0 : null,
       waitAnswerSettledBeforeEnd: variant === "E2b①",
     },
   };
 }
 
-function buildE2bVariantResults({ variant, fixtureName, device, metrics, errors, limits, wantIds }) {
+function buildE2bVariantResults({ variant, fixtureName, device, metrics, frames, marks, answerIds, errors, limits, wantIds }) {
   const want = id => !wantIds || wantIds.has(id);
   const out = [];
   if (want(variant)) {
@@ -216,7 +220,9 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, errors,
     };
 
     if (variant === "E2b①") {
-      const movePx = Math.max(metrics.endMaxDownPx, metrics.endMaxUpPx);
+      // 阶段 3（A3-1）+ 验收修复（Neon P1 / Carbon #1）：E2b① 避开 400ms 平滑上移尾巴用 endSettledMaxUpPx，向下回跳仍从结束时刻全段严查。
+      const upPx = metrics.endSettledMaxUpPx ?? metrics.endMaxUpPx;
+      const movePx = Math.max(metrics.endMaxDownPx, upPx);
       const lim = limits["E2b1.movePx"];
       out.push(
         makeCheckResult({
@@ -229,7 +235,7 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, errors,
           preconditions,
           value: movePx,
           limit: lim,
-          summary: `结束位移 ↑${metrics.endMaxUpPx}px / ↓${metrics.endMaxDownPx}px，上限 ${lim}px`,
+          summary: `结束位移 ↑${upPx}px / ↓${metrics.endMaxDownPx}px，上限 ${lim}px`,
           rerunCmd: "npm run experience:check -- --only E2b",
         }),
       );
@@ -287,13 +293,29 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, errors,
     out.push(buildStreamNoFlickerResult({ fixtureName, device, metrics, errors, limits }));
   }
 
+  if (variant === "E2b②" && want("E18②") && fixtureName === "codex-steps" && device === "电脑") {
+    out.push(
+      buildE18CollapseResult({
+        fixtureName,
+        device,
+        frames,
+        marks,
+        answerIds,
+        finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
+        expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+        errors,
+        limits,
+      }),
+    );
+  }
+
   return out;
 }
 
 export async function runE2b({ variant, fixtureName, device, assetRoot, fixturesDir, limits, wantIds = null }) {
   const opts = buildE2bTurnOptions(variant);
   const requireActivity = fixtureName.endsWith("-steps");
-  const { metrics, errors, afterStopResult } = await runRecordedTurnMetrics({
+  const { metrics, frames, marks, answerIds, errors, afterStopResult } = await runRecordedTurnMetrics({
     fixtureName,
     device,
     assetRoot,
@@ -309,9 +331,21 @@ export async function runE2b({ variant, fixtureName, device, assetRoot, fixtures
             analyzeMidTurnGap(await app.cdp.eval("(() => { window.__e2bMidGapOn = false; return window.__e2bMidGap || []; })()"), { requireActivity }),
         }
       : {}),
+    postEndWaitMs: 1800,
     stallGapFrames: limits["E1.stallGapFrames"],
   });
-  return buildE2bVariantResults({ variant, fixtureName, device, metrics: { ...metrics, midGap: afterStopResult }, errors, limits, wantIds });
+  return buildE2bVariantResults({
+    variant,
+    fixtureName,
+    device,
+    metrics: { ...metrics, midGap: afterStopResult },
+    frames,
+    marks,
+    answerIds,
+    errors,
+    limits,
+    wantIds,
+  });
 }
 
 /** 验收修复（Neon P2 / 阶段 1 返工 F12）：同录制同端的 E2b 变体共用一个浏览器内不同独立会话，省去重复冷启浏览器且不减检查项。 */
@@ -354,13 +388,14 @@ export async function runE2bBundle({ fixtureName, device, entries, assetRoot, fi
       if (i > 0) await switchThreadInApp(app.cdp, tid, 200);
       const opts = buildE2bTurnOptions(variant);
       if (variant === "E2b②") await app.cdp.eval(MID_GAP_SAMPLER_START);
-      const { metrics, errors } = await runRecordedTurnInApp({
+      const { metrics, frames, marks, answerIds, errors } = await runRecordedTurnInApp({
         app,
         raw,
         threadId: tid,
         baseHistory: historyMap[tid],
         turnId: `live-e2b-${i}`,
         ...opts,
+        postEndWaitMs: 1800,
         stallGapFrames: limits["E1.stallGapFrames"],
       });
       const midGap =
@@ -369,7 +404,7 @@ export async function runE2bBundle({ fixtureName, device, entries, assetRoot, fi
               requireActivity: fixtureName.endsWith("-steps"),
             })
           : null;
-      out.push(...buildE2bVariantResults({ variant, fixtureName, device, metrics: { ...metrics, midGap }, errors, limits, wantIds }));
+      out.push(...buildE2bVariantResults({ variant, fixtureName, device, metrics: { ...metrics, midGap }, frames, marks, answerIds, errors, limits, wantIds }));
     }
     return out;
   } finally {

@@ -1,6 +1,8 @@
 import { showToast } from "@elves/ui";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import type { CopyImageResult, MediaPreviewTarget } from "../../engines/markdown";
+import type { ScrollAnchorController } from "../../engines/virtual/scrollAnchor";
+import { scrollTranscriptElementIntoView, writeTranscriptScrollTop } from "../../engines/virtual/transcriptScrollWriter";
 import {
   type ActivityStepItem,
   type ComposerAttachmentRef,
@@ -138,25 +140,38 @@ export function estimateVirtualTurnScrollTop(items: readonly TranscriptItem[], t
 export function scrollTranscriptToVirtualTurn(params: {
   readonly turnId: string;
   readonly items: readonly TranscriptItem[];
-  readonly scroller: { scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number } | null | undefined;
-  readonly findRenderedTurnNode?: (turnId: string) => { readonly scrollIntoView?: (opts?: ScrollIntoViewOptions) => void } | null;
+  readonly scroller:
+    | {
+        scrollTop: number;
+        readonly scrollHeight: number;
+        readonly clientHeight: number;
+        readonly getBoundingClientRect?: () => { readonly top: number; readonly height?: number };
+      }
+    | null
+    | undefined;
+  readonly controller?: ScrollAnchorController | null;
+  readonly findRenderedTurnNode?: (turnId: string) => { readonly getBoundingClientRect?: () => { readonly top: number; readonly height: number } } | null;
   readonly onDetachAutoFollow?: () => void;
   readonly onBeginProgrammaticNav?: () => void;
 }): boolean {
-  const { turnId, items, scroller, findRenderedTurnNode, onDetachAutoFollow, onBeginProgrammaticNav } = params;
+  const { turnId, items, scroller, controller, findRenderedTurnNode, onDetachAutoFollow, onBeginProgrammaticNav } = params;
   if (!turnId || !scroller) return false;
   const hasLocalTurn = items.some(item => item.turnId === turnId);
   if (!hasLocalTurn) return false;
   onDetachAutoFollow?.();
   onBeginProgrammaticNav?.();
   const renderedNode = findRenderedTurnNode?.(turnId) ?? null;
-  if (renderedNode && typeof renderedNode.scrollIntoView === "function") {
-    renderedNode.scrollIntoView({ block: "start", behavior: "auto" });
+  if (renderedNode) {
+    scrollTranscriptElementIntoView(scroller, renderedNode, { block: "start", controller, source: "nav-scrub" });
     return true;
   }
   const targetTop = estimateVirtualTurnScrollTop(items, turnId, scroller.scrollHeight, scroller.clientHeight);
-  if (targetTop < 0) return false;
-  scroller.scrollTop = targetTop;
+  if (targetTop < 0) {
+    controller?.clearProgrammaticNavigation();
+    return false;
+  }
+  writeTranscriptScrollTop(scroller, targetTop, { controller, force: true, recordLandingWhenUnchanged: true, source: "nav-scrub" });
+  controller?.clearProgrammaticNavigation();
   return true;
 }
 
@@ -381,9 +396,7 @@ export function useConversationPaneInteractions({
 }: {
   readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
   readonly scrollToItemRef?: RefObject<((targetId: string) => boolean) | null>;
-  readonly scrollAnchorRef?: RefObject<{
-    readonly beginProgrammaticNavigation?: (opts?: { readonly smooth?: boolean; readonly durationMs?: number }) => unknown;
-  } | null>;
+  readonly scrollAnchorRef?: RefObject<ScrollAnchorController | null>;
   readonly threadId: string | null;
   readonly bindingEpoch: number;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
@@ -434,7 +447,7 @@ export function useConversationPaneInteractions({
   );
 
   const focusMountedMessageNode = useCallback(
-    (targetEl: HTMLElement, messageId: string, behavior: ScrollBehavior, reducedMotion: boolean, shouldScroll = true) => {
+    (targetEl: HTMLElement, messageId: string, _behavior: ScrollBehavior, reducedMotion: boolean, shouldScroll = true) => {
       if (!reducedMotion) {
         const resolvedId = targetEl.getAttribute("data-message-id") || messageId;
         setHighlightedMessageId(resolvedId);
@@ -444,10 +457,20 @@ export function useConversationPaneInteractions({
         }, USER_MSG_NAV_FLASH_MS);
       }
       if (shouldScroll) {
-        targetEl.scrollIntoView({ behavior, block: "center" });
+        // 阶段 3 第 4 条（Carbon #2 / #4 验收修复）：经唯一写入函数居中定位并记录实际落点，同步清理 programmaticNavActive。
+        const host = transcriptHostRef.current;
+        const scroller =
+          host?.querySelector<HTMLElement>('[data-keepalive-active="true"] [role="log"]') ??
+          host?.querySelector<HTMLElement>('[role="log"]') ??
+          targetEl.closest<HTMLElement>('[role="log"]');
+        scrollTranscriptElementIntoView(scroller, targetEl, {
+          block: "center",
+          controller: scrollAnchorRef?.current ?? null,
+          source: "message-nav",
+        });
       }
     },
-    [],
+    [scrollAnchorRef, transcriptHostRef],
   );
 
   const handleVirtualScrollTargetMounted = useCallback(
@@ -481,7 +504,7 @@ export function useConversationPaneInteractions({
           return true;
         }
         if (fromPendingFlush) {
-          scrollAnchorRef?.current?.beginProgrammaticNavigation?.({ smooth: false, durationMs: 160 });
+          scrollAnchorRef?.current?.beginProgrammaticNavigation?.({ smooth: false });
         }
         focusMountedMessageNode(targetEl, messageId, behavior, reducedMotion);
         onJumpToMessage?.(messageId, entry);
@@ -507,6 +530,7 @@ export function useConversationPaneInteractions({
         return false;
       }
 
+      scrollAnchorRef?.current?.clearProgrammaticNavigation();
       onJumpToMessage?.(messageId, entry);
       return false;
     },

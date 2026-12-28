@@ -1197,7 +1197,10 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
       // 阶段 1 返工第 0 节（D7）& 验收修复（Neon P5）：做完手势后还在跟随底部或缺少 data-auto-follow 属性，均报“没测到”，不能报通过。
       const followAttr = await cdp.eval(`(() => {
         const pane = document.querySelector('.conversation-pane[data-thread-id=${JSON.stringify(threadId)}]');
-        const scroller = pane?.querySelector('[data-role="transcript-scroll-container"], .transcript-scroll') || pane?.querySelector('[data-role="virtual-transcript-list"]')?.parentElement;
+        const scroller =
+          pane?.querySelector('[role="log"], [data-role="transcript-scroll-container"], .transcript-scroll') ||
+          pane?.querySelector('[data-role="virtual-transcript-list"]')?.closest?.('[role="log"]') ||
+          pane?.querySelector('[data-role="virtual-transcript-list"]')?.parentElement;
         const host = scroller?.closest?.('[data-engine="virtual-transcript"]') || pane?.querySelector('[data-engine="virtual-transcript"]');
         return host?.getAttribute('data-auto-follow') ?? null;
       })()`);
@@ -1212,7 +1215,10 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
       for (let attempt = 0; attempt < 10; attempt += 1) {
         await cdp.eval(`(() => {
           const pane = document.querySelector('.conversation-pane[data-thread-id=${JSON.stringify(threadId)}]');
-          const scroller = pane?.querySelector('[data-role="transcript-scroll-container"], .transcript-scroll') || pane?.querySelector('[data-role="virtual-transcript-list"]')?.parentElement;
+          const scroller =
+            pane?.querySelector('[role="log"], [data-role="transcript-scroll-container"], .transcript-scroll') ||
+            pane?.querySelector('[data-role="virtual-transcript-list"]')?.closest?.('[role="log"]') ||
+            pane?.querySelector('[data-role="virtual-transcript-list"]')?.parentElement;
           if (scroller) scroller.scrollTop = 0;
         })()`);
         await sleep(160);

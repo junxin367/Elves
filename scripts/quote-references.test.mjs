@@ -1271,6 +1271,9 @@ function createFakeDomEl(tag, attrs = {}) {
     parentElement: null,
     open: Boolean(attrs.open),
     offsetWidth: 100,
+    scrollTop: attrs.scrollTop ?? 0,
+    scrollHeight: attrs.scrollHeight ?? 2000,
+    clientHeight: attrs.clientHeight ?? 600,
     scrollCalls: [],
     children,
     classList: {
@@ -1340,7 +1343,12 @@ function createFakeDomEl(tag, attrs = {}) {
     scrollIntoView(opts) {
       el.scrollCalls.push(opts);
     },
-    getBoundingClientRect: () => ({ top: attrs.top ?? 200, height: attrs.height ?? 60, left: 0, width: 300 }),
+    getBoundingClientRect: () => ({
+      top: attrs.top ?? (tag === "div" || tag === "section" ? 0 : 700),
+      height: attrs.height ?? (tag === "div" || tag === "section" ? 600 : 60),
+      left: 0,
+      width: 300,
+    }),
   };
   return el;
 }
@@ -1379,7 +1387,7 @@ test("[LP-0653] locateQuoteTarget 跨面板消息定位、隐藏侧边激活核�
     true,
   );
   assert.equal(detailsEl.open, true, "命中折叠 details 内消息时必须展开祖先 details");
-  assert.equal(targetMsg.scrollCalls.length, 1);
+  assert.ok(mainContainer.scrollTop > 0, "定位滚动必须经唯一写入函数将容器滚至目标消息居中位置");
   assert.equal(targetMsg.classList.contains("quote-locate-pulse"), true, "定位成功后必须挂上 quote-locate-pulse 高亮类");
   assert.equal(navCalls.length, 1, "定位滚动前必须通知开启编程式导航保护锁");
 
@@ -1729,8 +1737,8 @@ test("[LP-0306] UserMessageNavRail 64/65/1000/10000 项稳定分组、项数*12p
   assert.match(paneSrc, /onJumpToRemoteTurn=\{props\.onJumpToRemoteTurn\}/, "ConversationPane 必须向 UserMessageNavRail 透传 onJumpToRemoteTurn");
 });
 
-// LP-0825：旧用例搬自 ref/scripts/user-message-nav.test.mjs:1940-2080
-test("[LP-0825] ScrollAnchorController.beginProgrammaticNavigation 强制脱附、1200ms/160ms 保护窗、抵达80ms收敛与用户手势解除", async () => {
+// LP-0825：阶段 3 第 3 条去除 1200ms/160ms/80ms 时间窗口后，按“到达目标 <=1.5px / 回声吸收 / 用户手势解除”确定性结算
+test("[LP-0825] ScrollAnchorController.beginProgrammaticNavigation 强制脱附、到达收敛、尾帧回声防误重附着与用户手势解除（零时间窗口）", async () => {
   const scrollAnchor = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/scrollAnchor.ts");
   let now = 1000;
   const reengaged = [];
@@ -1742,47 +1750,56 @@ test("[LP-0825] ScrollAnchorController.beginProgrammaticNavigation 强制脱附�
   assert.equal(typeof ctrl.beginProgrammaticNavigation, "function", "ScrollAnchorController 必须导出 beginProgrammaticNavigation");
   assert.equal(typeof ctrl.isProgrammaticNavigationActive, "function", "ScrollAnchorController 必须导出 isProgrammaticNavigationActive");
 
-  // 1) smooth 导航至距底 10px（<=24px）：强制脱附、建立 1200ms 保护窗、多帧平滑动画逼近底部绝不误触发 reengage
+  // 1) smooth 导航至距底 10px（<=24px）：强制脱附、无时间窗口上限，多帧平滑逼近底部绝不误触发 reengage
   ctrl.syncScrollTop(520);
-  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 876, durationMs: 1200, nowMs: now });
+  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 876 });
   assert.equal(ctrl.getState().autoFollow, false, "beginProgrammaticNavigation 必须强制脱附 autoFollow=false");
-  assert.equal(ctrl.isProgrammaticNavigationActive(now), true);
+  assert.equal(ctrl.isProgrammaticNavigationActive(), true);
   for (const [stepNow, frameTop] of [
     [1050, 680],
-    [1100, 820],
-    [1150, 870],
-    [1200, 876],
+    [1600, 820],
+    [2500, 870],
   ]) {
     now = stepNow;
     const res = ctrl.onScroll({ scrollTop: frameTop, scrollHeight: 1386, clientHeight: 500, nowMs: now });
-    assert.equal(res.isProgrammatic, true, `平滑导航帧 ${frameTop} 必须被吸收`);
+    assert.equal(res.isProgrammatic, true, `平滑导航帧 ${frameTop} 必须被吸收（不受旧 1200ms 上限限制）`);
     assert.equal(ctrl.getState().autoFollow, false, "导航至距底 <=24px 绝不得误触发 reengage");
+    assert.equal(ctrl.isProgrammaticNavigationActive(), true, `未抵达目标 ${frameTop} 前导航态保持激活`);
   }
+
+  // 2) 抵达目标 <=1.5px 时立即收敛结束导航态（不再依赖 80ms 尾帧时间窗口），且紧随的亚像素尾帧回声仍被吸收不误触发 reengage
+  now = 2550;
+  const arriveRes = ctrl.onScroll({ scrollTop: 875.2, scrollHeight: 1386, clientHeight: 500, nowMs: now });
+  assert.equal(arriveRes.isProgrammatic, true);
+  assert.equal(ctrl.isProgrammaticNavigationActive(), false, "抵达目标 <=1.5px 后导航态必须立即结束，不再依赖 80ms 窗口");
+  now = 2566;
+  const tailEchoRes = ctrl.onScroll({ scrollTop: 876, scrollHeight: 1386, clientHeight: 500, nowMs: now });
+  assert.equal(tailEchoRes.isProgrammatic, true, "抵达后的 <=1.5px 尾帧回声仍须被吸收，防近底误重附着");
+  assert.equal(ctrl.getState().autoFollow, false);
   assert.equal(reengaged.length, 0);
 
-  // 2) 抵达目标 <=1.5px 后保护窗收缩至 80ms 尾帧容错：+50ms 仍在保护内，+90ms 自然过期
-  now = 1250;
-  assert.equal(ctrl.isProgrammaticNavigationActive(now), true, "抵达后 50ms 仍在 80ms 尾帧容错窗内");
-  now = 1290;
-  assert.equal(ctrl.isProgrammaticNavigationActive(now), false, "抵达后超过 80ms 保护窗必须自然收敛过期");
+  // 3) instant 导航到达目标即收敛（不再依赖 160ms 保护窗）
+  ctrl.beginProgrammaticNavigation({ smooth: false, targetTop: 870 });
+  assert.equal(ctrl.isProgrammaticNavigationActive(), true);
+  const instantRes = ctrl.onScroll({ scrollTop: 870, scrollHeight: 1386, clientHeight: 500, nowMs: 3000 });
+  assert.equal(instantRes.isProgrammatic, true);
+  assert.equal(ctrl.getState().autoFollow, false);
+  assert.equal(ctrl.isProgrammaticNavigationActive(), false, "instant 导航抵达目标后必须立即收敛，不再等待 160ms");
 
-  // 3) instant 导航默认 160ms 保护窗
-  ctrl.beginProgrammaticNavigation({ smooth: false, targetTop: 870, nowMs: 2000 });
-  assert.equal(ctrl.isProgrammaticNavigationActive(2150), true);
-  assert.equal(ctrl.isProgrammaticNavigationActive(2165), false);
-
-  // 4) 用户主动手势立即解除保护窗，下滑回底 <=24px 恢复跟随
-  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 876, durationMs: 1200, nowMs: 3000 });
+  // 4) 用户主动手势立即解除导航态，下滑回底 <=24px 恢复跟随
+  ctrl.beginProgrammaticNavigation({ smooth: true, targetTop: 876 });
   ctrl.onUserScrollIntent("down");
-  assert.equal(ctrl.isProgrammaticNavigationActive(3010), false, "用户主动手势必须立即解除编程式导航锁");
+  assert.equal(ctrl.isProgrammaticNavigationActive(), false, "用户主动手势必须立即解除编程式导航锁");
   ctrl.syncScrollTop(850);
   const userDownRes = ctrl.onScroll({ scrollTop: 876, scrollHeight: 1386, clientHeight: 500, nowMs: 3020 });
   assert.equal(userDownRes.isProgrammatic, false);
   assert.equal(ctrl.getState().autoFollow, true, "解除保护后用户主动下滑至距底 <=24px 必须恢复自动跟随");
 
-  // 5) ConversationPane 跳转入口必须调用 beginProgrammaticNavigation
-  const paneSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(paneSrc, /beginProgrammaticNavigation/, "ConversationPane 消息/引用跳转必须开启编程式导航滚动锁");
+  // 5) ConversationPane 真实跳转入口（Parts / Actions）必须开启编程式导航滚动锁（不在远端补载前提前挂锁）
+  const partsSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8");
+  const actionsSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
+  assert.match(partsSrc, /beginPaneProgrammaticNavigationToMessage/, "ConversationPaneParts 消息/引用跳转必须开启编程式导航滚动锁");
+  assert.match(actionsSrc, /beginProgrammaticNavigation/, "ConversationPaneActions 虚拟轮次拖扫必须开启编程式导航滚动锁");
 });
 
 // LP-0160：旧用例搬自 ref/scripts/windowed-transcript.test.mjs:2033
@@ -4344,7 +4361,7 @@ test("[LP-0656] 已发送静态引用胶囊 buildItem 始终为可点击 button�
       msgQuote,
     );
     assert.equal(fallbackStopped, 1, "未传外部回调时点击也必须调用 event.stopPropagation()");
-    assert.equal(aiArticle.scrollCalls.length, 1, "默认定位必须平滑滚动至原消息节点");
+    assert.ok(paneEl.scrollTop > 0, "默认定位必须经唯一写入函数滚动至原消息节点居中位置");
     assert.equal(aiArticle.classList.contains("quote-locate-pulse"), true, "默认定位必须触发 .quote-locate-pulse 脉冲高亮");
 
     // 4) 回归（LP-0656）：目标消息位于虚拟滚动窗口外时，locateQuoteTarget 须先调用 scrollToItem 滚入视口再定位脉冲高亮

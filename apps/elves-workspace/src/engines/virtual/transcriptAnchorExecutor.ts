@@ -11,6 +11,8 @@
 
 import { type CenterReadingAnchor, alignCenterReadingAnchor, captureCenterReadingAnchor } from "../panel/offscreenFreeze";
 import type { ScrollAnchorController } from "./scrollAnchor";
+import { syncControllerClampedScrollTop } from "./transcriptFollowVirtualizer";
+import { writeTranscriptScrollTop } from "./transcriptScrollWriter";
 
 export type TranscriptAnchorMode = "follow" | "reading" | "motion";
 
@@ -78,6 +80,20 @@ export interface TranscriptAnchorExecutorOptions {
    * 返回 true 表示已处理或正在收敛目标滚动位置，禁止旧 readingAnchor 将视口拉回原处。
    */
   readonly onProgrammaticNavResize?: (scrollEl: HTMLElement) => boolean;
+  /** 进入推栏运动模式时通知虚拟器暂停库自带跟随并取消在途 `scrollToEnd`，避免与 OPT-025 中心锚点冲突 */
+  readonly onEnterLayoutMotion?: () => void;
+  /** 退出或取消推栏运动模式时恢复虚拟器跟随配置 */
+  readonly onExitLayoutMotion?: () => void;
+  /** 推栏兜底退出处于跟随态时，委托给 `@tanstack/virtual-core` 的 `scrollToEnd` */
+  readonly onFollowReconcile?: () => void;
+  /** 每次 ResizeObserver 结算后触发（供跟随时平滑上移与步骤收起过渡感知排版变化） */
+  readonly onLayoutSettled?: (
+    scrollEl: HTMLElement,
+    listEl: HTMLElement | null,
+    info: { readonly isManualNonAbsorb: boolean; readonly inLayoutMotion: boolean },
+  ) => void;
+  /** 隐藏归零、detach、dispose 或用户滚动介入时立即取消/重置平滑上移过渡 */
+  readonly onCancelFollowGlide?: (reset?: boolean) => void;
 }
 
 export interface TranscriptAnchorExecutor extends TranscriptLayoutMotionHandle {
@@ -103,6 +119,10 @@ export interface TranscriptAnchorExecutor extends TranscriptLayoutMotionHandle {
   readonly getReadingAnchor: () => ReadingRowAnchor | null;
   /** 获取当前锚定模式 */
   readonly getMode: () => TranscriptAnchorMode;
+  /** 是否正处于 OPT-025 推栏运动锚定中 */
+  readonly isInLayoutMotion: () => boolean;
+  /** 本轮排版是否命中第 2/3 层明细展开 `preserveScroll`，供库自带跟随在当帧跳过贴底 */
+  readonly isSkipFollowAlignActive: () => boolean;
   /** 释放 ResizeObserver 与全部内部引用 */
   readonly dispose: () => void;
 }
@@ -187,19 +207,6 @@ function findMountedRowById(listEl: HTMLElement, rowId: string): HTMLElement | n
   return findMountedRowMatching(listEl, child => readRowAnchorKey(child) === rowId);
 }
 
-/** W1/W2 统一受控写入 scrollTop：包装程序滚动抑制窗口并同步状态机坐标 */
-function writeControlledScrollTop(scrollEl: HTMLElement, controller: ScrollAnchorController, targetScrollTop: number): boolean {
-  const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-  const clampedTarget = Math.max(0, Math.min(maxScrollTop, targetScrollTop));
-  if (!controller.shouldWriteScrollTop(scrollEl.scrollTop, clampedTarget)) {
-    return false;
-  }
-  controller.markProgrammaticScroll();
-  scrollEl.scrollTop = clampedTarget;
-  controller.syncScrollTop(scrollEl.scrollTop);
-  return true;
-}
-
 /** 根据 A5 策略结算收缩缓冲并同步容器 CSS 变量（从执行器主函数拆出，保持函数紧凑 < 300 行） */
 function settleShrinkBufferByPolicy(
   scrollEl: HTMLElement,
@@ -281,7 +288,7 @@ function reconcileReadingAnchor(
   const rawTarget = currentScrollTop + layoutDelta;
   const clampedTarget = Math.max(0, Math.min(maxScrollTop, rawTarget));
   const wasClamped = Math.abs(clampedTarget - rawTarget) > 0.5;
-  const wrote = writeControlledScrollTop(scrollEl, controller, clampedTarget);
+  const wrote = writeTranscriptScrollTop(scrollEl, clampedTarget, { controller, source: "reading-anchor" }).wrote;
   const settledScrollTop = Math.max(0, scrollEl.scrollTop);
   if (wasClamped || hasUnsettledUserScroll) {
     const captured = captureFirstVisibleRowAnchor(scrollEl, listEl);
@@ -333,12 +340,13 @@ function applyPostResizeAnchorAlignment(params: {
   readonly readingAnchor: ReadingRowAnchor | null;
   readonly readingAnchorScrollTop: number | null;
   readonly hasNewlyMeasuredRows: boolean;
+  readonly onFollowReconcile?: () => void;
 }): {
   readonly nextReadingAnchor: ReadingRowAnchor | null;
   readonly nextReadingAnchorScrollTop: number | null;
   readonly writtenScrollTop: number | null;
 } {
-  const { mode, scrollEl, listEl, controller, motionAnchor, readingAnchor, readingAnchorScrollTop, hasNewlyMeasuredRows } = params;
+  const { mode, scrollEl, listEl, controller, motionAnchor, readingAnchor, readingAnchorScrollTop, hasNewlyMeasuredRows, onFollowReconcile } = params;
   // W1：在 ResizeObserver 回调内同步修正 scrollTop（排版之后、绘制之前）
   if (mode === "motion") {
     if (motionAnchor) {
@@ -349,18 +357,20 @@ function applyPostResizeAnchorAlignment(params: {
   }
 
   if (mode === "follow") {
-    const targetTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-    if (writeControlledScrollTop(scrollEl, controller, targetTop)) {
-      return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: scrollEl.scrollTop };
-    }
-    // 容器变宽或局部收起触发浏览器底层同步向下钳位 scrollTop 时，虽无需再写 DOM，仍须同步状态机基准与虚拟器偏移，
-    // 防止紧随其后的流式增高叠加上一拍钳位异步 scroll 事件被误判为 scrollingUp 而脱附 autoFollow。
+    // 阶段 3 第 1 条（路线 a）：跟底写入由 @tanstack/virtual-core 3.21 的 anchorTo:"end"/followOnAppend/scrollToEnd 承担；
+    // 执行器仅在浏览器被动向下钳位且实际已贴底（<= 1px）时同步坐标基准；
+    // 若 scrollTop 被挤小且明显离底（如非用户 layoutClamp 归零后容器恢复高度），严禁将离底坐标记成程序滚动目标，交由 onFollowReconcile 拉回底部。
     const settledTop = Math.max(0, scrollEl.scrollTop);
+    const maxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    if (Math.abs(settledTop - maxTop) <= 1) {
+      if (syncControllerClampedScrollTop(controller, settledTop)) {
+        return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: settledTop };
+      }
+      return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: null };
+    }
     const prevTop = controller.getLastScrollTop?.() ?? null;
-    if (prevTop !== null && Math.abs(settledTop - prevTop) >= 0.5) {
-      controller.markProgrammaticScroll();
-      controller.syncScrollTop(settledTop);
-      return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: settledTop };
+    if (prevTop !== null && settledTop < prevTop - 0.5 && maxTop - settledTop >= 1) {
+      onFollowReconcile?.();
     }
     return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: null };
   }
@@ -447,7 +457,7 @@ function handleCollapsedHeightTransition(params: {
     return { handled: false, nextSnapshot: null, nextReadingAnchor: readingAnchor, writtenScrollTop: null };
   }
   if (!snapshot.autoFollow) {
-    const wrote = writeControlledScrollTop(scrollEl, controller, snapshot.scrollTop);
+    const wrote = writeTranscriptScrollTop(scrollEl, snapshot.scrollTop, { controller, source: "collapsed-restore" }).wrote;
     const nextAnchor = snapshot.readingAnchor ?? captureFirstVisibleRowAnchor(scrollEl, listEl);
     return {
       handled: true,
@@ -466,6 +476,10 @@ interface LayoutMotionCoordinatorDeps {
   readonly clearShrinkBufferImmediate: (scrollEl: HTMLElement) => void;
   readonly syncMeasuredBaselines: (scrollEl: HTMLElement, listEl: HTMLElement | null) => void;
   readonly onProgrammaticScrollWritten: (scrollTop: number) => void;
+  readonly onEnterLayoutMotion?: () => void;
+  readonly onExitLayoutMotion?: () => void;
+  readonly onFollowReconcile?: () => void;
+  readonly onCancelFollowGlide?: (reset?: boolean) => void;
   readonly refreshReadingAnchor: () => void;
   readonly markPostMotionNonAbsorb: (value: boolean) => void;
 }
@@ -479,6 +493,8 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
     const scrollEl = deps.getScrollEl();
     const listEl = deps.getListEl();
     active = true;
+    deps.onCancelFollowGlide?.(false);
+    deps.onEnterLayoutMotion?.();
     deps.markPostMotionNonAbsorb(false);
     if (scrollEl) {
       deps.clearShrinkBufferImmediate(scrollEl);
@@ -516,12 +532,11 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
         alignCenterReadingAnchor(scrollEl, snapshot, deps.controller);
         deps.onProgrammaticScrollWritten(scrollEl.scrollTop);
       } else if (deps.controller.getState().autoFollow) {
-        if (writeControlledScrollTop(scrollEl, deps.controller, Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight))) {
-          deps.onProgrammaticScrollWritten(scrollEl.scrollTop);
-        }
+        deps.onFollowReconcile?.();
       }
       deps.syncMeasuredBaselines(scrollEl, listEl);
     }
+    deps.onExitLayoutMotion?.();
     // 退出推栏模式后重新记录阅读锚点
     deps.refreshReadingAnchor();
   };
@@ -530,7 +545,9 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
     if (!active) return;
     active = false;
     anchor = null;
+    deps.onCancelFollowGlide?.(false);
     deps.markPostMotionNonAbsorb(true);
+    deps.onExitLayoutMotion?.();
     deps.refreshReadingAnchor();
   };
 
@@ -599,9 +616,9 @@ function readMountedRowHeightPx(child: HTMLElement): number {
   return 0;
 }
 
-function readMountedRowsSnapshot(listEl: HTMLElement | null): Map<string, MountedRowHeightEntry> {
+function readMountedRowsSnapshot(listEl: HTMLElement | null, isStreamingOrRunning: boolean): Map<string, MountedRowHeightEntry> {
   const snapshot = new Map<string, MountedRowHeightEntry>();
-  if (!listEl) return snapshot;
+  if (!listEl || !isStreamingOrRunning) return snapshot;
   const children = listEl.children;
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
@@ -609,9 +626,11 @@ function readMountedRowsSnapshot(listEl: HTMLElement | null): Map<string, Mounte
     if (!child.hasAttribute("data-index")) continue;
     const key = readRowAnchorKey(child) ?? child.getAttribute("data-index") ?? "";
     if (!key) continue;
+    // 仅记录允许吸收收缩缓冲的流式助手回复行，避免冷打开与静止历史首帧对全部挂载行调用 getBoundingClientRect 触发强制回流。
+    if (!isAbsorbableStreamingReplyRow(child, key)) continue;
     snapshot.set(key, {
       height: readMountedRowHeightPx(child),
-      absorbable: isAbsorbableStreamingReplyRow(child, key),
+      absorbable: true,
     });
   }
   return snapshot;
@@ -642,6 +661,7 @@ interface AnchorResizeRuntimeState {
   pendingPostMotionNonAbsorb: boolean;
   pendingNonAbsorbingLayout: boolean;
   pendingSkipFollowAlign: boolean;
+  skipFollowAlignActive: boolean;
   readingAnchor: ReadingRowAnchor | null;
   readingAnchorScrollTop: number | null;
   readingAnchorIsNavTarget: boolean;
@@ -670,6 +690,13 @@ function processTranscriptResizeEntries(params: {
   readonly onWidthChanged?: () => void;
   readonly onScrollTopWritten?: (scrollTop: number) => void;
   readonly onProgrammaticNavResize?: (scrollEl: HTMLElement) => void;
+  readonly onFollowReconcile?: () => void;
+  readonly onLayoutSettled?: (
+    scrollEl: HTMLElement,
+    listEl: HTMLElement | null,
+    info: { readonly isManualNonAbsorb: boolean; readonly inLayoutMotion: boolean },
+  ) => void;
+  readonly onCancelFollowGlide?: (reset?: boolean) => void;
   readonly applyShrinkBuffer: (scrollEl: HTMLElement, shrinkBufferPx: number) => void;
   readonly isMotionActive: () => boolean;
   readonly getMotionAnchor: () => CenterReadingAnchor | null;
@@ -686,6 +713,9 @@ function processTranscriptResizeEntries(params: {
     onWidthChanged,
     onScrollTopWritten,
     onProgrammaticNavResize,
+    onFollowReconcile,
+    onLayoutSettled,
+    onCancelFollowGlide,
     applyShrinkBuffer,
   } = params;
   const scrollEl = getScrollEl();
@@ -711,12 +741,15 @@ function processTranscriptResizeEntries(params: {
     onScrollTopWritten?.(collapseRes.writtenScrollTop);
   }
   if (collapseRes.handled) {
+    if (scrollEl.clientHeight <= 0) {
+      onCancelFollowGlide?.(true);
+    }
     if (scrollEl.clientHeight > 0) {
-      const { itemCount } = getRuntimeContext();
+      const { itemCount, isStreamingOrRunning } = getRuntimeContext();
       if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
       if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
       state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-      state.prevMountedRows = readMountedRowsSnapshot(listEl);
+      state.prevMountedRows = readMountedRowsSnapshot(listEl, isStreamingOrRunning);
     }
     return;
   }
@@ -737,7 +770,7 @@ function processTranscriptResizeEntries(params: {
   const afterHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
   state.prevRealContentHeight = afterHeight;
 
-  const curMountedRows = readMountedRowsSnapshot(listEl);
+  const curMountedRows = readMountedRowsSnapshot(listEl, isStreamingOrRunning);
   const absorbableShrink = afterHeight < beforeHeight ? computeAbsorbableStreamingShrinkPx(state.prevMountedRows, curMountedRows) : 0;
   state.prevMountedRows = curMountedRows;
   const effectiveBeforeHeight = afterHeight < beforeHeight ? afterHeight + Math.min(beforeHeight - afterHeight, absorbableShrink) : beforeHeight;
@@ -751,10 +784,14 @@ function processTranscriptResizeEntries(params: {
     hasNewlyMeasuredRows,
     isStreamingOrRunning,
   });
+  const isManualNonAbsorb = state.pendingNonAbsorbingLayout;
   state.pendingPostMotionNonAbsorb = false;
   state.pendingNonAbsorbingLayout = false;
   const skipFollowAlign = state.pendingSkipFollowAlign;
   state.pendingSkipFollowAlign = false;
+  // 本次回调若为第 2/3 层 preserveScroll 触发，保持 skipFollowAlignActive 供紧随其后的 TanStack RO 跳过跟底；
+  // 下一次常规内容/尺寸变化回调到来时自动复位为 false，恢复库自带跟底。
+  state.skipFollowAlignActive = skipFollowAlign;
 
   settleShrinkBufferByPolicy(scrollEl, controller, policy, effectiveBeforeHeight, afterHeight, applyShrinkBuffer);
 
@@ -786,6 +823,7 @@ function processTranscriptResizeEntries(params: {
     readingAnchor: state.readingAnchor,
     readingAnchorScrollTop: state.readingAnchorScrollTop,
     hasNewlyMeasuredRows,
+    onFollowReconcile,
   });
   state.readingAnchor = aligned.nextReadingAnchor;
   state.readingAnchorScrollTop = aligned.nextReadingAnchorScrollTop;
@@ -793,12 +831,30 @@ function processTranscriptResizeEntries(params: {
     state.lastProgrammaticScrollTop = aligned.writtenScrollTop;
     onScrollTopWritten?.(aligned.writtenScrollTop);
   }
-  syncJumpButtonAfterResize(scrollEl, controller);
+  // 跟随模式下锚定执行器 ResizeObserver 早于 TanStack Virtual 触发，流式增高尚未经库自带 anchorTo:"end" 写底；
+  // 严禁在写底前按瞬时距底 >100px 点亮「回到底部」按钮（preserveScroll 的 skipFollowAlign 已在上方提前同步并返回）。
+  if (mode !== "follow") {
+    syncJumpButtonAfterResize(scrollEl, controller);
+  }
   state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+  onLayoutSettled?.(scrollEl, listEl, { isManualNonAbsorb, inLayoutMotion: params.isMotionActive() });
 }
 
 export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutorOptions): TranscriptAnchorExecutor {
-  const { controller, getScrollEl, getListEl, getRuntimeContext, onWidthChanged, onScrollTopWritten, onProgrammaticNavResize } = options;
+  const {
+    controller,
+    getScrollEl,
+    getListEl,
+    getRuntimeContext,
+    onWidthChanged,
+    onScrollTopWritten,
+    onProgrammaticNavResize,
+    onEnterLayoutMotion,
+    onExitLayoutMotion,
+    onFollowReconcile,
+    onLayoutSettled,
+    onCancelFollowGlide,
+  } = options;
   const applyShrinkBuffer = options.onApplyShrinkBuffer ?? defaultApplyShrinkBufferCssVar;
 
   let observer: ResizeObserver | null = null;
@@ -816,6 +872,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     pendingPostMotionNonAbsorb: false,
     pendingNonAbsorbingLayout: false,
     pendingSkipFollowAlign: false,
+    skipFollowAlignActive: false,
     readingAnchor: null,
     readingAnchorScrollTop: null,
     readingAnchorIsNavTarget: false,
@@ -825,9 +882,9 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   };
 
   const syncMeasuredBaselines = (scrollEl: HTMLElement, listEl: HTMLElement | null) => {
-    const { itemCount } = getRuntimeContext();
+    const { itemCount, isStreamingOrRunning } = getRuntimeContext();
     state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-    state.prevMountedRows = readMountedRowsSnapshot(listEl);
+    state.prevMountedRows = readMountedRowsSnapshot(listEl, isStreamingOrRunning);
     if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
     if (scrollEl.clientHeight > 0) state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
     if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
@@ -872,6 +929,10 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
       state.lastKnownScrollTop = Math.max(0, top);
       onScrollTopWritten?.(top);
     },
+    onEnterLayoutMotion,
+    onExitLayoutMotion,
+    onFollowReconcile,
+    onCancelFollowGlide,
     refreshReadingAnchor,
     markPostMotionNonAbsorb: value => {
       state.pendingPostMotionNonAbsorb = value;
@@ -898,6 +959,9 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
         onWidthChanged,
         onScrollTopWritten,
         onProgrammaticNavResize,
+        onFollowReconcile,
+        onLayoutSettled,
+        onCancelFollowGlide,
         applyShrinkBuffer,
         isMotionActive: () => motion.isActive(),
         getMotionAnchor: () => motion.getAnchor(),
@@ -934,6 +998,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   const detach = () => {
     if (detached) return;
     detached = true;
+    onCancelFollowGlide?.(true);
     observer?.disconnect();
     observedScrollEl = null;
     observedListEl = null;
@@ -956,6 +1021,9 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   const onUserScrollIntent = () => {
     state.lastProgrammaticScrollTop = null;
     state.readingAnchorIsNavTarget = false;
+    state.pendingSkipFollowAlign = false;
+    state.skipFollowAlignActive = false;
+    onCancelFollowGlide?.(false);
   };
 
   const clearReadingAnchor = () => {
@@ -999,7 +1067,9 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
 
   const markNonAbsorbingChange = (options?: { readonly preserveScroll?: boolean }) => {
     state.pendingNonAbsorbingLayout = true;
-    state.pendingSkipFollowAlign = options?.preserveScroll === true;
+    const preserve = options?.preserveScroll === true;
+    state.pendingSkipFollowAlign = preserve;
+    state.skipFollowAlignActive = preserve;
     const scrollEl = getScrollEl();
     if (scrollEl) {
       clearShrinkBufferImmediate(scrollEl);
@@ -1008,6 +1078,8 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
 
   const syncBaseline = (preferredAnchorRowId?: string | null) => {
     state.collapsedHeightSnapshot = null;
+    state.pendingSkipFollowAlign = false;
+    state.skipFollowAlignActive = false;
     const scrollEl = getScrollEl();
     const listEl = getListEl();
     if (scrollEl) syncMeasuredBaselines(scrollEl, listEl);
@@ -1016,6 +1088,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   };
 
   const dispose = () => {
+    onCancelFollowGlide?.(true);
     if (observer) {
       observer.disconnect();
       observer = null;
@@ -1028,6 +1101,8 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     state.readingAnchor = null;
     state.readingAnchorScrollTop = null;
     state.readingAnchorIsNavTarget = false;
+    state.pendingSkipFollowAlign = false;
+    state.skipFollowAlignActive = false;
     state.collapsedHeightSnapshot = null;
     state.prevMountedRows.clear();
   };
@@ -1044,6 +1119,8 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     syncBaseline,
     getReadingAnchor: () => state.readingAnchor,
     getMode,
+    isInLayoutMotion: () => motion.isActive(),
+    isSkipFollowAlignActive: () => state.skipFollowAlignActive || state.pendingSkipFollowAlign,
     beginLayoutMotion: motion.beginLayoutMotion,
     alignLayoutMotion: motion.alignLayoutMotion,
     endLayoutMotion: motion.endLayoutMotion,

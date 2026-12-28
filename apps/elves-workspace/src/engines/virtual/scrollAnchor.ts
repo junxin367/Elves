@@ -33,17 +33,11 @@ export const SCROLL_BUTTON_SHOW_THRESHOLD_PX = 100;
 // 位移 < 1px 时不重复写入 scrollTop，避免 60fps 同行吐字覆盖浏览器合成器线程的鼠标滚轮平滑滚动动画。
 export const SCROLL_TOP_WRITE_EPSILON_PX = 1;
 
-/** 程序写入 scrollTop 后的默认异步 scroll 事件抑制窗口时长（ms） */
-export const DEFAULT_PROGRAMMATIC_SCROLL_SUPPRESS_MS = 120;
 /** 程序写入 scrollTop 目标落点回声容差（px）：仅吸收目标落点回声，放行移动端/触控板真实惯性滚动 */
 export const PROGRAMMATIC_SCROLL_ECHO_EPSILON_PX = 1.5;
 
-// 按 6072e9be6 恢复（LP-0825）：旧位置 assets/harness/ui/scroll-follow.js:472-485,734-745
-// 编程式导航保护窗口（smooth 1200ms / instant 160ms）及抵达目标 <=1.5px 后的 80ms 尾帧容错窗口。
-export const DEFAULT_PROGRAMMATIC_NAV_SMOOTH_MS = 1200;
-export const DEFAULT_PROGRAMMATIC_NAV_INSTANT_MS = 160;
+// 编程式导航抵达目标判定的落点容差（px，阶段 3 第 3 条已移除 1200ms/160ms/80ms 时间窗口，改由到达落点与用户手势确定性结算）。
 export const PROGRAMMATIC_NAV_ARRIVAL_EPSILON_PX = 1.5;
-export const PROGRAMMATIC_NAV_TAIL_SETTLE_MS = 80;
 
 // 按 6072e9be6 恢复（LP-0824）：旧位置 assets/harness/ui/scroll-follow.js:447-456,766-777
 // 输入区折叠态触底展开触发 180ms 高度过渡与 6px gap 增高时的 6px 额外容差与 220ms 跟底保护窗口。
@@ -101,8 +95,6 @@ export interface ScrollAnchorState {
   readonly showJumpToBottom: boolean;
   /** 当前底部收缩缓冲高度（px），同步至容器 CSS 变量 `--messages-shrink-buffer` */
   readonly shrinkBufferPx: number;
-  /** 程序写入 scrollTop 后的抑制窗口截止时间戳（ms，0 表示未武装） */
-  readonly programmaticScrollUntilMs: number;
 }
 
 export interface ScrollAnchorScrollInput {
@@ -112,6 +104,8 @@ export interface ScrollAnchorScrollInput {
   readonly nowMs?: number;
   /** 阶段 1（1-5）：本次 scroll 是否由明确的用户滚动交互触发（拖拽滚动条、触屏拖拽/惯性、划词拖边、键盘切焦点等） */
   readonly userInitiated?: boolean;
+  /** 阶段 3（第 1 条，路线 a）：优先由 `@tanstack/virtual-core` 的 `isAtEnd(threshold)` 裁决是否到达底边阈值内 */
+  readonly isAtEnd?: (thresholdPx: number) => boolean;
 }
 
 export interface ScrollAnchorViewportMetricsInput {
@@ -150,7 +144,6 @@ export interface ScrollAnchorContentResizeResult {
 
 export interface ScrollAnchorControllerOptions {
   readonly initialAutoFollow?: boolean;
-  readonly programmaticScrollSuppressMs?: number;
   readonly now?: () => number;
   readonly onChange?: (state: ScrollAnchorState) => void;
   /** 按 6072e9be6 恢复（LP-0824）：是否因输入区折叠或 DETACHED 模式阻止自动重吸附 */
@@ -164,8 +157,6 @@ export interface ScrollAnchorControllerOptions {
 export interface ProgrammaticNavigationOptions {
   readonly smooth?: boolean;
   readonly targetTop?: number | null;
-  readonly durationMs?: number;
-  readonly nowMs?: number;
 }
 
 export type ScrollAnchorListener = (state: ScrollAnchorState) => void;
@@ -186,14 +177,19 @@ export interface ScrollAnchorController {
   /** 同步非 scroll 事件引起的视口距底变化（如 Mermaid 切换、离底后台流式增长、过程明细展开/折叠）对回底按钮显隐的影响，不修改 autoFollow 或 lastScrollTop */
   syncJumpToBottomVisibility: (input: ScrollAnchorViewportMetricsInput) => ScrollAnchorState;
   /** 触屏在底部松手自动补完展开输入区后，若已解除 blocked 且距真实底边在阈值内，原子恢复贴底自动跟随与 220ms 展开容差保护 */
-  reengageAtBottomIfUnblocked?: (input: ScrollAnchorViewportMetricsInput & { readonly nowMs?: number }) => ScrollAnchorState;
+  reengageAtBottomIfUnblocked?: (
+    input: ScrollAnchorViewportMetricsInput & {
+      readonly nowMs?: number;
+      readonly isAtEnd?: (thresholdPx: number) => boolean;
+    },
+  ) => ScrollAnchorState;
   jumpToBottom: () => ScrollAnchorState;
   onUserSendMessage: () => ScrollAnchorState;
-  markProgrammaticScroll: (nowMs?: number, durationMs?: number) => ScrollAnchorState;
+  markProgrammaticScroll: () => ScrollAnchorState;
   clearProgrammaticScroll: () => ScrollAnchorState;
-  /** 按 6072e9be6 恢复（LP-0825）：开启编程式导航保护窗口并强制脱附，防止近底导航误触发 reengage 与已读上报 */
+  /** 编程式导航脱附并吸收抵达目标前的滚动事件，抵达目标（<= 1.5px）或用户主动操作时立即解除（无时间窗口） */
   beginProgrammaticNavigation: (options?: ProgrammaticNavigationOptions) => ScrollAnchorState;
-  isProgrammaticNavigationActive: (nowMs?: number) => boolean;
+  isProgrammaticNavigationActive: () => boolean;
   clearProgrammaticNavigation: () => void;
   /** 按 6072e9be6 恢复（LP-0824）：施加临时底部贴附额外容差（默认 220ms） */
   armExtraTolerance: (tolerancePx: number, durationMs?: number, nowMs?: number) => void;
@@ -237,10 +233,11 @@ interface ScrollAnchorRuntime {
   autoFollow: boolean;
   showJumpToBottom: boolean;
   shrinkBufferPx: number;
-  programmaticScrollUntilMs: number;
+  programmaticScrollPending: boolean;
   programmaticScrollTargetTop: number | null;
   readonly programmaticScrollTargets: number[];
-  programmaticNavUntilMs: number;
+  programmaticNavActive: boolean;
+  programmaticNavSmooth: boolean;
   programmaticNavTargetTop: number | null;
   extraTolerancePx: number;
   extraToleranceUntilMs: number;
@@ -261,9 +258,21 @@ function clearRuntimeToleranceHold(rt: ScrollAnchorRuntime): void {
 const MAX_PROGRAMMATIC_SCROLL_TARGETS = 8;
 
 function clearRuntimeProgrammaticScroll(rt: ScrollAnchorRuntime): void {
-  rt.programmaticScrollUntilMs = 0;
+  rt.programmaticScrollPending = false;
   rt.programmaticScrollTargetTop = null;
   rt.programmaticScrollTargets.length = 0;
+}
+
+function recordRuntimeProgrammaticTarget(rt: ScrollAnchorRuntime, clamped: number): void {
+  rt.programmaticScrollPending = true;
+  rt.programmaticScrollTargetTop = clamped;
+  const lastRecorded = rt.programmaticScrollTargets[rt.programmaticScrollTargets.length - 1];
+  if (lastRecorded === undefined || Math.abs(lastRecorded - clamped) > SCROLL_DIRECTION_EPSILON_PX) {
+    if (rt.programmaticScrollTargets.length >= MAX_PROGRAMMATIC_SCROLL_TARGETS) {
+      rt.programmaticScrollTargets.shift();
+    }
+    rt.programmaticScrollTargets.push(clamped);
+  }
 }
 
 function matchesAnyProgrammaticScrollTarget(rt: ScrollAnchorRuntime, clampedScrollTop: number, maxScrollTop: number): boolean {
@@ -284,18 +293,13 @@ function matchesAnyProgrammaticScrollTarget(rt: ScrollAnchorRuntime, clampedScro
 }
 
 function clearRuntimeProgrammaticNavigation(rt: ScrollAnchorRuntime): void {
-  rt.programmaticNavUntilMs = 0;
+  rt.programmaticNavActive = false;
+  rt.programmaticNavSmooth = false;
   rt.programmaticNavTargetTop = null;
 }
 
-function isRuntimeProgrammaticNavigationActive(rt: ScrollAnchorRuntime, nowMs?: number): boolean {
-  if (rt.programmaticNavUntilMs <= 0) return false;
-  const now = rt.resolveNow(nowMs);
-  if (now >= rt.programmaticNavUntilMs) {
-    clearRuntimeProgrammaticNavigation(rt);
-    return false;
-  }
-  return true;
+function isRuntimeProgrammaticNavigationActive(rt: ScrollAnchorRuntime): boolean {
+  return rt.programmaticNavActive;
 }
 
 function armRuntimeExtraTolerance(rt: ScrollAnchorRuntime, tolerancePx: number, durationMs: number = BLOCKED_EXPAND_HOLD_MS, nowMs?: number): void {
@@ -315,8 +319,7 @@ function emitRuntimeIfChanged(rt: ScrollAnchorRuntime): ScrollAnchorState {
   if (
     rt.cachedState.autoFollow === rt.autoFollow &&
     rt.cachedState.showJumpToBottom === rt.showJumpToBottom &&
-    rt.cachedState.shrinkBufferPx === rt.shrinkBufferPx &&
-    rt.cachedState.programmaticScrollUntilMs === rt.programmaticScrollUntilMs
+    rt.cachedState.shrinkBufferPx === rt.shrinkBufferPx
   ) {
     return rt.cachedState;
   }
@@ -324,7 +327,6 @@ function emitRuntimeIfChanged(rt: ScrollAnchorRuntime): ScrollAnchorState {
     autoFollow: rt.autoFollow,
     showJumpToBottom: rt.showJumpToBottom,
     shrinkBufferPx: rt.shrinkBufferPx,
-    programmaticScrollUntilMs: rt.programmaticScrollUntilMs,
   });
   for (const listener of rt.listeners) {
     listener(rt.cachedState);
@@ -366,32 +368,54 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
   // 真实内容距底距离需扣除当前底部收缩缓冲，避免垫片高度扭曲距底判定与 100px 按钮阈值。
   const distanceFromBottom = Math.max(0, safeScrollHeight - bufferBeforeTrim - safeClientHeight - clampedScrollTop);
 
-  // 按 6072e9be6 恢复（LP-0825）：旧位置 assets/harness/ui/scroll-follow.js:734-745
-  if (isRuntimeProgrammaticNavigationActive(rt, now)) {
-    rt.lastScrollTop = clampedScrollTop;
-    if (rt.programmaticNavTargetTop !== null && Math.abs(clampedScrollTop - rt.programmaticNavTargetTop) <= PROGRAMMATIC_NAV_ARRIVAL_EPSILON_PX) {
-      // 已抵达目标落点：收缩为 80ms 尾帧容错窗口吸收浏览器补发末帧 scroll，彻底杜绝近底误 reengage。
-      rt.programmaticNavUntilMs = Math.min(rt.programmaticNavUntilMs, now + PROGRAMMATIC_NAV_TAIL_SETTLE_MS);
-    }
-    rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
-    const state = emitRuntimeIfChanged(rt);
-    return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
-  }
-
-  const inProgrammaticWindow = rt.programmaticScrollUntilMs > 0 && now < rt.programmaticScrollUntilMs;
-  if (inProgrammaticWindow) {
-    if (matchesAnyProgrammaticScrollTarget(rt, clampedScrollTop, maxScrollTop)) {
-      const latestTarget = rt.programmaticScrollTargetTop === null ? clampedScrollTop : Math.min(maxScrollTop, rt.programmaticScrollTargetTop);
-      rt.lastScrollTop = rt.autoFollow ? Math.max(clampedScrollTop, latestTarget) : clampedScrollTop;
+  // 阶段 3 第 3 条：编程式导航不靠时间窗口，按“到达目标 <= 1.5px / 尾帧落点回声 / 用户介入”确定性结算。
+  if (rt.programmaticNavActive) {
+    if (input.userInitiated === true) {
+      clearRuntimeProgrammaticNavigation(rt);
+    } else if (rt.programmaticNavTargetTop !== null) {
+      const effectiveTarget = Math.min(maxScrollTop, rt.programmaticNavTargetTop);
+      const distToTarget = Math.abs(clampedScrollTop - effectiveTarget);
+      if (distToTarget <= PROGRAMMATIC_NAV_ARRIVAL_EPSILON_PX) {
+        clearRuntimeProgrammaticNavigation(rt);
+        // 抵达目标后记下落点吸收紧随的 <=1.5px 亚像素尾帧回声，杜绝近底跳转误重附着。
+        clearRuntimeProgrammaticScroll(rt);
+        recordRuntimeProgrammaticTarget(rt, effectiveTarget);
+        rt.lastScrollTop = clampedScrollTop;
+        rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+        const state = emitRuntimeIfChanged(rt);
+        return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
+      }
+      const prevDist = rt.lastScrollTop !== null ? Math.abs(rt.lastScrollTop - effectiveTarget) : null;
+      const movedAway = prevDist !== null && distToTarget > prevDist + PROGRAMMATIC_NAV_ARRIVAL_EPSILON_PX;
+      if (rt.programmaticNavSmooth && !movedAway) {
+        rt.lastScrollTop = clampedScrollTop;
+        rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+        const state = emitRuntimeIfChanged(rt);
+        return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
+      }
+      clearRuntimeProgrammaticNavigation(rt);
+    } else {
+      rt.lastScrollTop = clampedScrollTop;
       rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
       const state = emitRuntimeIfChanged(rt);
       return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
     }
-    // 移动端/触控板惯性滚动期间（touchend 后无新 touchmove/wheel）：ResizeObserver 锚点修正仅允许吸收其目标落点回声；
-    // 一旦真实 scrollTop 偏离程序写入目标超过 1.5px，说明用户合成器惯性仍在推进，立即解除抑制转入真实用户滚动结算。
-    clearRuntimeProgrammaticScroll(rt);
-  } else if (rt.programmaticScrollUntilMs > 0) {
-    // 抑制窗口已到期时主动归零，保持状态快照干净
+  }
+
+  if (rt.programmaticScrollPending) {
+    const hasRecordedTargets = rt.programmaticScrollTargetTop !== null || rt.programmaticScrollTargets.length > 0;
+    if (matchesAnyProgrammaticScrollTarget(rt, clampedScrollTop, maxScrollTop)) {
+      const latestTarget = rt.programmaticScrollTargetTop === null ? clampedScrollTop : Math.min(maxScrollTop, rt.programmaticScrollTargetTop);
+      if (!hasRecordedTargets) {
+        clearRuntimeProgrammaticScroll(rt);
+      }
+      rt.lastScrollTop = rt.autoFollow ? Math.max(clampedScrollTop, latestTarget) : clampedScrollTop;
+      rt.showJumpToBottom = rt.autoFollow ? false : distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+      const state = emitRuntimeIfChanged(rt);
+      return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
+    }
+    // 移动端/触控板惯性滚动期间（touchend 后无新 touchmove/wheel）：仅吸收记录的程序写入落点回声；
+    // 一旦真实 scrollTop 偏离程序写入目标超过 1.5px，说明用户滚动在推进，立即清除程序回声态转入真实用户滚动结算。
     clearRuntimeProgrammaticScroll(rt);
   }
 
@@ -407,6 +431,7 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
   let trimmedBufferPx = 0;
   const threshold = effectiveRuntimeBottomThreshold(rt, now);
   const blocked = rt.options.isBlockedFromReengage?.() === true;
+  const atEnd = typeof input.isAtEnd === "function" ? input.isAtEnd(threshold) : distanceFromBottom <= threshold;
 
   if (scrollingUp) {
     rt.autoFollow = false;
@@ -417,7 +442,7 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
   } else if (blocked) {
     // 按 6072e9be6 恢复（LP-0824）：旧位置 assets/harness/ui/scroll-follow.js:767-778
     // 输入区从折叠态触底展开会触发 180ms 高度过渡与 6px gap 增高；在过渡窗口内保护贴底态不被后续惯性 scroll 反推脱附。
-    if (scrollingDown && distanceFromBottom <= threshold && typeof rt.options.onBottomScrollWhileBlocked === "function") {
+    if (scrollingDown && atEnd && typeof rt.options.onBottomScrollWhileBlocked === "function") {
       rt.options.onBottomScrollWhileBlocked();
       rt.autoFollow = rt.options.isBlockedFromReengage?.() !== true;
       if (rt.autoFollow) {
@@ -435,7 +460,7 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
     if (now < rt.holdFollowUntilMs) {
       rt.autoFollow = true;
     }
-  } else if (scrollingDown && distanceFromBottom <= threshold) {
+  } else if (scrollingDown && atEnd) {
     // 用户要求：退出跟随后仅在主动向下滚回真实底部 <= 24px（含过渡容差）时恢复自动跟随并立即清零残留缓冲。
     rt.autoFollow = true;
     if (now < rt.extraToleranceUntilMs) {
@@ -492,12 +517,6 @@ function processScrollAnchorContentResize(rt: ScrollAnchorRuntime, input: Scroll
 
 export function createScrollAnchorController(options: ScrollAnchorControllerOptions = {}): ScrollAnchorController {
   const initialAutoFollow = options.initialAutoFollow !== false;
-  const defaultSuppressMs =
-    typeof options.programmaticScrollSuppressMs === "number" &&
-    Number.isFinite(options.programmaticScrollSuppressMs) &&
-    options.programmaticScrollSuppressMs > 0
-      ? options.programmaticScrollSuppressMs
-      : DEFAULT_PROGRAMMATIC_SCROLL_SUPPRESS_MS;
   const nowFn = options.now ?? defaultNowMs;
   const listeners = new Set<ScrollAnchorListener>();
   if (options.onChange) {
@@ -508,10 +527,11 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     autoFollow: initialAutoFollow,
     showJumpToBottom: false,
     shrinkBufferPx: 0,
-    programmaticScrollUntilMs: 0,
+    programmaticScrollPending: false,
     programmaticScrollTargetTop: null,
     programmaticScrollTargets: [],
-    programmaticNavUntilMs: 0,
+    programmaticNavActive: false,
+    programmaticNavSmooth: false,
     programmaticNavTargetTop: null,
     extraTolerancePx: 0,
     extraToleranceUntilMs: 0,
@@ -521,34 +541,26 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
       autoFollow: initialAutoFollow,
       showJumpToBottom: false,
       shrinkBufferPx: 0,
-      programmaticScrollUntilMs: 0,
     }),
     listeners,
     options,
     resolveNow: (nowMs?: number) => (typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : nowFn()),
   };
 
-  // 按 6072e9be6 恢复（LP-0825）：旧位置 assets/harness/ui/scroll-follow.js:472-485
-  // 导航栏（点击/拖扫/Alt+Up/Down/引用跳转/远端补载）触发瞬时或 smooth 多帧滚动时建立编程式导航保护窗口，
-  // 期间消费全部派生的异步 scroll 事件并同步 lastTop，绝不因落点距底 <= 24px 误触发自动 reengage 与已读上报；
-  // 仅当用户主动滚轮/触摸/拖动滚动条/按键滚动或点击回底按钮时立即解除保护并恢复跟底判定。
+  // 阶段 3 第 3 条：导航栏（点击/拖扫/Alt+Up/Down/引用跳转/远端补载）触发瞬时或 smooth 滚动时强制脱附并记录目标落点，
+  // 抵达目标（<= 1.5px）或用户主动滚轮/触摸/拖动滚动条/按键滚动时立即解除，不再使用固定毫秒时间窗口。
   function beginProgrammaticNavigation(navOptions: ProgrammaticNavigationOptions = {}): ScrollAnchorState {
     const smooth = Boolean(navOptions.smooth);
-    const now = rt.resolveNow(navOptions.nowMs);
-    const defaultDuration = smooth ? DEFAULT_PROGRAMMATIC_NAV_SMOOTH_MS : DEFAULT_PROGRAMMATIC_NAV_INSTANT_MS;
-    const duration =
-      typeof navOptions.durationMs === "number" && Number.isFinite(navOptions.durationMs) && navOptions.durationMs > 0
-        ? navOptions.durationMs
-        : defaultDuration;
     rt.autoFollow = false;
     clearRuntimeToleranceHold(rt);
+    rt.programmaticNavActive = true;
+    rt.programmaticNavSmooth = smooth;
     rt.programmaticNavTargetTop = typeof navOptions.targetTop === "number" && Number.isFinite(navOptions.targetTop) ? Math.max(0, navOptions.targetTop) : null;
-    rt.programmaticNavUntilMs = now + duration;
     return emitRuntimeIfChanged(rt);
   }
 
   function onUserScrollIntent(direction: UserScrollDirection): ScrollAnchorState {
-    // 无论上滑还是下滑，用户主动接管滚动后立即清零程序抑制与编程式导航保护窗口，绝不吞掉用户真实的后续 scroll 事件。
+    // 无论上滑还是下滑，用户主动接管滚动后立即清零程序回声态与编程式导航态，绝不吞掉用户真实的后续 scroll 事件。
     clearRuntimeProgrammaticScroll(rt);
     clearRuntimeProgrammaticNavigation(rt);
     if (direction === "up") {
@@ -571,13 +583,11 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     return emitRuntimeIfChanged(rt);
   }
 
-  function markProgrammaticScroll(nowMs?: number, durationMs?: number): ScrollAnchorState {
-    const now = rt.resolveNow(nowMs);
-    if (rt.programmaticScrollUntilMs <= 0 || now >= rt.programmaticScrollUntilMs) {
+  function markProgrammaticScroll(): ScrollAnchorState {
+    if (!rt.programmaticScrollPending) {
       rt.programmaticScrollTargets.length = 0;
     }
-    const duration = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0 ? durationMs : defaultSuppressMs;
-    rt.programmaticScrollUntilMs = Math.max(rt.programmaticScrollUntilMs, now + duration);
+    rt.programmaticScrollPending = true;
     rt.programmaticScrollTargetTop = null;
     return emitRuntimeIfChanged(rt);
   }
@@ -592,15 +602,8 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     if (Number.isFinite(scrollTop)) {
       const clamped = Math.max(0, scrollTop);
       rt.lastScrollTop = clamped;
-      if (rt.programmaticScrollUntilMs > 0) {
-        rt.programmaticScrollTargetTop = clamped;
-        const lastRecorded = rt.programmaticScrollTargets[rt.programmaticScrollTargets.length - 1];
-        if (lastRecorded === undefined || Math.abs(lastRecorded - clamped) > SCROLL_DIRECTION_EPSILON_PX) {
-          if (rt.programmaticScrollTargets.length >= MAX_PROGRAMMATIC_SCROLL_TARGETS) {
-            rt.programmaticScrollTargets.shift();
-          }
-          rt.programmaticScrollTargets.push(clamped);
-        }
+      if (rt.programmaticScrollPending) {
+        recordRuntimeProgrammaticTarget(rt, clamped);
       }
     }
   }
@@ -616,7 +619,9 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     return emitRuntimeIfChanged(rt);
   }
 
-  function reengageAtBottomIfUnblocked(input: ScrollAnchorViewportMetricsInput & { readonly nowMs?: number }): ScrollAnchorState {
+  function reengageAtBottomIfUnblocked(
+    input: ScrollAnchorViewportMetricsInput & { readonly nowMs?: number; readonly isAtEnd?: (thresholdPx: number) => boolean },
+  ): ScrollAnchorState {
     const safeScrollHeight = toNonNegativeFinite(input.scrollHeight);
     const safeClientHeight = toNonNegativeFinite(input.clientHeight);
     if (safeClientHeight <= 0) return rt.cachedState;
@@ -625,7 +630,8 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, toNonNegativeFinite(input.scrollTop)));
     const distanceFromBottom = Math.max(0, safeScrollHeight - rt.shrinkBufferPx - safeClientHeight - clampedScrollTop);
     const threshold = effectiveRuntimeBottomThreshold(rt, now);
-    if (rt.options.isBlockedFromReengage?.() === true || distanceFromBottom > threshold) {
+    const atEnd = typeof input.isAtEnd === "function" ? input.isAtEnd(threshold) : distanceFromBottom <= threshold;
+    if (rt.options.isBlockedFromReengage?.() === true || !atEnd) {
       return rt.cachedState;
     }
     const wasFollowing = rt.autoFollow;
@@ -673,7 +679,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     markProgrammaticScroll,
     clearProgrammaticScroll,
     beginProgrammaticNavigation,
-    isProgrammaticNavigationActive: nowMs => isRuntimeProgrammaticNavigationActive(rt, nowMs),
+    isProgrammaticNavigationActive: () => isRuntimeProgrammaticNavigationActive(rt),
     clearProgrammaticNavigation: () => clearRuntimeProgrammaticNavigation(rt),
     armExtraTolerance: (tolerancePx, durationMs, nowMs) => armRuntimeExtraTolerance(rt, tolerancePx, durationMs, nowMs),
     shouldWriteScrollTop,

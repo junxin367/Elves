@@ -666,7 +666,6 @@ export function usePaneMediaAndJumpActions({
         typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       beginPaneProgrammaticNavigationToMessage(localScrollAnchorRef.current, host, targetEl as unknown as LocateQuoteDomElement | null, {
         smooth: !isRemoteImmediate && !reducedMotion,
-        ...(targetEl ? {} : { durationMs: 320 }),
       });
       return interactions.handleJumpToMessage(messageId, entry);
     },

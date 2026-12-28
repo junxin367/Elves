@@ -478,13 +478,13 @@ export async function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) 
       ...virtualFiles,
       ...collectTsFiles(path.join(root, "apps", "elves-workspace", "src", "engines", "panel")),
       ...collectTsFiles(path.join(root, "apps", "elves-workspace", "src", "workspace", "conversation")).filter(f =>
-        /(?:ConversationPane|MainTranscript|MessageList)/.test(path.basename(f)),
+        /(?:ConversationPane|MainTranscript|MessageList|StaticUserQuotesBar)/.test(path.basename(f)),
       ),
     ];
     let transcriptScrollWrites = 0;
     for (const f of transcriptScrollFiles) {
       const cleaned = stripStringsAndComments(fs.readFileSync(f, "utf8"));
-      const writes = cleaned.match(/\.scrollTop\s*(?:[+\-*/%&|^]?=(?!=))|\.scrollTo\s*\(/g);
+      const writes = cleaned.match(/\.scrollTop\s*(?:[+\-*/%&|^]?=(?!=))|\.scrollTo\s*\(|\.scrollIntoView\s*\(/g);
       transcriptScrollWrites += writes ? writes.length : 0;
     }
     const lim = limits["E15.transcriptScrollWrites"];
