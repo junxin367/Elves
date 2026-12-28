@@ -24,8 +24,13 @@ const VISIBLE_COMMAND_ALLOWLIST: &[&str] = &[
 const CONPTY_COMMAND_BUILDER_ALLOWLIST: &[&str] =
     &["crates/elves-harness/src/antigravity/quota_tui.rs"];
 
-/// 仅允许统一桌面可见唤醒引擎直接调用 Win32 ShellExecute / CreateProcess。
-const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &["crates/elves-core/src/desktop_launch/start.rs"];
+/// 仅允许统一桌面可见唤醒引擎与核心受控进程封装文件直接调用 Win32 ShellExecute / CreateProcess。
+/// `PROCESS_TOOL_FILE` 同时受反向静态审计断言约束：出现 `CreateProcessW` 时必须具备
+/// `CREATE_NO_WINDOW` 与 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`，且不得对外暴露裸 `creation_flags: u32`。
+const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &[
+    PROCESS_TOOL_FILE,
+    "crates/elves-core/src/desktop_launch/start.rs",
+];
 
 const NODE_HIDDEN_PROCESS_HELPER: &str = "scripts/hidden-process.mjs";
 
@@ -355,6 +360,397 @@ fn check_rust_source(rel: &str, source: &str) -> Vec<String> {
     violations
 }
 
+/// 剥离 `#[cfg(test)]` 修饰的独立项（如 `#[cfg(test)] mod tests { ... }`），
+/// 防止测试模块内出现的安全常量遮盖生产代码漏配。
+fn strip_cfg_test_items(stripped: &str) -> String {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let attr_start = i;
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let attr_body: String = stripped[attr_start + 2..j.saturating_sub(1)]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            let is_test_only_cfg = attr_body == "cfg(test)"
+                || (attr_body.starts_with("cfg(all(")
+                    && contains_identifier_token(&attr_body, "test"));
+            if is_test_only_cfg {
+                // 跳过后续伴随属性（如 #[allow(...)]）与被修饰的整个声明体/块。
+                let mut k = j;
+                loop {
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        if bytes[k] == b'\n' {
+                            out.push('\n');
+                        }
+                        k += 1;
+                    }
+                    if k + 1 < len && bytes[k] == b'#' && bytes[k + 1] == b'[' {
+                        k += 2;
+                        let mut d = 1usize;
+                        while k < len && d > 0 {
+                            match bytes[k] {
+                                b'[' => d += 1,
+                                b']' => d -= 1,
+                                b'\n' => out.push('\n'),
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                while k < len {
+                    match bytes[k] {
+                        b';' => {
+                            k += 1;
+                            break;
+                        }
+                        b'{' => {
+                            k += 1;
+                            let mut brace = 1usize;
+                            while k < len && brace > 0 {
+                                match bytes[k] {
+                                    b'{' => brace += 1,
+                                    b'}' => brace -= 1,
+                                    b'\n' => out.push('\n'),
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            break;
+                        }
+                        b'\n' => {
+                            out.push('\n');
+                            k += 1;
+                        }
+                        _ => k += 1,
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn split_top_level_params(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            ',' if paren == 0 && bracket == 0 && angle == 0 => {
+                parts.push(params[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = params[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn scan_pub_fn_and_struct_decls(prod: &str) -> Vec<(usize, &'static str, String, String)> {
+    let bytes = prod.as_bytes();
+    let len = bytes.len();
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+
+    let advance = |idx: &mut usize, line: &mut usize| {
+        if bytes[*idx] == b'\n' {
+            *line += 1;
+        }
+        *idx += 1;
+    };
+
+    while i < len {
+        let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if left_ok && prod[i..].starts_with("pub") && (i + 3 == len || !is_ident_byte(bytes[i + 3]))
+        {
+            let sig_line = line_no;
+            let mut j = i + 3;
+            let mut j_line = line_no;
+            let skip_ws = |idx: &mut usize, line: &mut usize| {
+                while *idx < len && bytes[*idx].is_ascii_whitespace() {
+                    if bytes[*idx] == b'\n' {
+                        *line += 1;
+                    }
+                    *idx += 1;
+                }
+            };
+            skip_ws(&mut j, &mut j_line);
+            // 可选可见性限定 `pub(crate)` / `pub(super)` / `pub(in ...)`
+            if j < len && bytes[j] == b'(' {
+                let mut d = 1usize;
+                j += 1;
+                while j < len && d > 0 {
+                    match bytes[j] {
+                        b'(' => d += 1,
+                        b')' => d -= 1,
+                        b'\n' => j_line += 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                skip_ws(&mut j, &mut j_line);
+            }
+            // 可选修饰符：`const` / `async` / `unsafe` / `extern`
+            loop {
+                let matched = ["const", "async", "unsafe", "extern"].iter().find(|kw| {
+                    prod[j..].starts_with(**kw)
+                        && (j + kw.len() == len || !is_ident_byte(bytes[j + kw.len()]))
+                });
+                let Some(kw) = matched else {
+                    break;
+                };
+                j += kw.len();
+                skip_ws(&mut j, &mut j_line);
+            }
+            if prod[j..].starts_with("fn") && (j + 2 == len || !is_ident_byte(bytes[j + 2])) {
+                j += 2;
+                skip_ws(&mut j, &mut j_line);
+                let name_start = j;
+                while j < len && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                let fn_name = prod[name_start..j].to_string();
+                skip_ws(&mut j, &mut j_line);
+                // 跳过泛型 `<...>`（忽略函数类型中的 `->`）
+                if j < len && bytes[j] == b'<' {
+                    let mut angle = 1usize;
+                    j += 1;
+                    while j < len && angle > 0 {
+                        match bytes[j] {
+                            b'<' => angle += 1,
+                            b'>' if j == 0 || bytes[j - 1] != b'-' => angle -= 1,
+                            b'\n' => j_line += 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    skip_ws(&mut j, &mut j_line);
+                }
+                if !fn_name.is_empty() && j < len && bytes[j] == b'(' {
+                    let params_start = j + 1;
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            b'\n' => j_line += 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        let params_end = j - 1;
+                        results.push((
+                            sig_line,
+                            "pub fn",
+                            fn_name,
+                            prod[params_start..params_end].to_string(),
+                        ));
+                        i = j;
+                        line_no = j_line;
+                        continue;
+                    }
+                }
+            } else if prod[j..].starts_with("struct")
+                && (j + 6 == len || !is_ident_byte(bytes[j + 6]))
+            {
+                j += 6;
+                skip_ws(&mut j, &mut j_line);
+                let name_start = j;
+                while j < len && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                let struct_name = prod[name_start..j].to_string();
+                while j < len && bytes[j] != b'{' && bytes[j] != b';' {
+                    if bytes[j] == b'\n' {
+                        j_line += 1;
+                    }
+                    j += 1;
+                }
+                if !struct_name.is_empty() && j < len && bytes[j] == b'{' {
+                    let body_start = j + 1;
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < len && depth > 0 {
+                        match bytes[j] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            b'\n' => j_line += 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        results.push((
+                            sig_line,
+                            "pub struct",
+                            struct_name,
+                            prod[body_start..j - 1].to_string(),
+                        ));
+                        i = j;
+                        line_no = j_line;
+                        continue;
+                    }
+                }
+            }
+        }
+        advance(&mut i, &mut line_no);
+    }
+
+    results
+}
+
+/// 剥离所有 `use ...;` 导入语句，避免仅保留顶部未使用 `use ...::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;`
+/// 却删除函数体调用时造成反向静态审计假绿放行。
+fn strip_use_statements(prod: &str) -> String {
+    let bytes = prod.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if left_ok
+            && prod[i..].starts_with("use")
+            && (i + 3 < len && bytes[i + 3].is_ascii_whitespace())
+        {
+            let mut j = i + 3;
+            let mut brace = 0usize;
+            while j < len {
+                match bytes[j] {
+                    b'{' => brace += 1,
+                    b'}' => brace = brace.saturating_sub(1),
+                    b';' if brace == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    b'\n' => out.push('\n'),
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push(' ');
+            i = j;
+            continue;
+        }
+        let ch = prod[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// 对核心进程封装文件 `crates/elves-core/src/process.rs` 的反向静态审计（AGY-018）：
+/// 1. 禁止调用除受控 `CreateProcessW` 外的 `ShellExecuteW` / `ShellExecuteExW` / `CreateProcessA`；
+/// 2. 剥离 `#[cfg(test)]` / `#[cfg(all(..., test))]` 与 `use ...;` 导入后，生产代码出现 `CreateProcessW`
+///    时必须同时在非导入代码体中包含 `CREATE_NO_WINDOW`、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 与
+///    `EXTENDED_STARTUPINFO_PRESENT`，守住无窗口与句柄白名单双约束；
+/// 3. 禁止定义任何接收外部裸 `creation_flags: u32`（或 `dw_creation_flags` / `PROCESS_CREATION_FLAGS`）
+///    参数的 `pub` 函数或携带同类 `pub` 字段的 `pub struct`，杜绝业务层绕过无窗口封装。
+fn check_process_tool_create_process_invariants(rel: &str, source: &str) -> Vec<String> {
+    let stripped = strip_rust_comments_and_strings(source);
+    let prod = strip_cfg_test_items(&stripped);
+    let prod_body = strip_use_statements(&prod);
+    let mut violations = Vec::new();
+
+    for forbidden_api in ["ShellExecuteW", "ShellExecuteExW", "CreateProcessA"] {
+        if contains_identifier_token(&prod_body, forbidden_api) {
+            violations.push(format!(
+                "{rel}: 核心进程封装文件禁止直接调用 Win32 {forbidden_api}，仅允许经受控 CreateProcessW 启动"
+            ));
+        }
+    }
+
+    if contains_identifier_token(&prod_body, "CreateProcessW") {
+        if !contains_identifier_token(&prod_body, "CREATE_NO_WINDOW") {
+            violations.push(format!(
+                "{rel}: 生产代码体使用 CreateProcessW 时必须显式硬编码 CREATE_NO_WINDOW（不可仅出现在 use 导入）"
+            ));
+        }
+        if !contains_identifier_token(&prod_body, "PROC_THREAD_ATTRIBUTE_HANDLE_LIST") {
+            violations.push(format!(
+                "{rel}: 生产代码体使用 CreateProcessW 时必须启用 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 句柄白名单（不可仅出现在 use 导入）"
+            ));
+        }
+        if !contains_identifier_token(&prod_body, "EXTENDED_STARTUPINFO_PRESENT") {
+            violations.push(format!(
+                "{rel}: 生产代码体使用 CreateProcessW 时必须携带 EXTENDED_STARTUPINFO_PRESENT 使 HANDLE_LIST 生效"
+            ));
+        }
+    }
+
+    for (line_no, kind, item_name, decls) in scan_pub_fn_and_struct_decls(&prod) {
+        for decl in split_top_level_params(&decls) {
+            if kind == "pub struct" {
+                let is_pub_field = decl.starts_with("pub")
+                    && decl
+                        .as_bytes()
+                        .get(3)
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(');
+                if !is_pub_field {
+                    continue;
+                }
+            }
+            let Some((raw_pat, raw_ty)) = decl.split_once(':') else {
+                continue;
+            };
+            let pat = raw_pat.trim();
+            let ty_compact: String = raw_ty.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let bad_name = contains_identifier_token(pat, "creation_flags")
+                || contains_identifier_token(pat, "dw_creation_flags")
+                || contains_identifier_token(pat, "dwCreationFlags");
+            let bad_type = contains_identifier_token(&ty_compact, "PROCESS_CREATION_FLAGS")
+                || (contains_identifier_token(pat, "flags")
+                    && (ty_compact == "u32" || ty_compact == "Option<u32>"));
+            if bad_name || bad_type {
+                violations.push(format!(
+                    "{rel}:{line_no}: {kind} {item_name} 禁止暴露外部裸创建标志（{decl}），防止绕过无窗口与句柄白名单约束"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
 fn check_powershell_start_process(rel: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
@@ -437,6 +833,9 @@ fn workspace_rust_code_uses_unified_command_utility_without_bypass() {
         let source =
             fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
         violations.extend(check_rust_source(&rel, &source));
+        if rel == PROCESS_TOOL_FILE {
+            violations.extend(check_process_tool_create_process_invariants(&rel, &source));
+        }
     }
 
     assert!(
@@ -542,5 +941,116 @@ fn command_policy_scanner_detects_bypasses_and_ignores_comments_and_strings() {
     assert!(
         check_powershell_start_process("scripts/ok.ps1", ps_ok).is_empty(),
         "跨行续行带 -WindowStyle Hidden 的 Start-Process 应通过"
+    );
+}
+
+#[test]
+fn process_tool_create_process_reverse_audit_enforces_hidden_handle_list_invariants() {
+    let root = repo_root();
+    let process_path = root.join(PROCESS_TOOL_FILE);
+    let real_source = fs::read_to_string(&process_path)
+        .unwrap_or_else(|error| panic!("无法读取 {PROCESS_TOOL_FILE}: {error}"));
+    let real_violations =
+        check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, &real_source);
+    assert!(
+        real_violations.is_empty(),
+        "核心进程工具反向审计发现违规：\n{}",
+        real_violations.join("\n")
+    );
+
+    let ok_src = r#"
+        fn spawn_impl() {
+            let _ = CREATE_NO_WINDOW;
+            let _ = PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
+            let _ = EXTENDED_STARTUPINFO_PRESENT;
+            let _ = CreateProcessW();
+        }
+        pub fn spawn_hidden_detached(breakaway: bool) -> u32 { let _ = breakaway; 0 }
+    "#;
+    assert!(
+        check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, ok_src).is_empty(),
+        "同时满足 CREATE_NO_WINDOW、PROC_THREAD_ATTRIBUTE_HANDLE_LIST 与 EXTENDED_STARTUPINFO_PRESENT 且无裸 creation_flags 的封装应通过"
+    );
+
+    let unused_import_bypass = r#"
+        use windows::Win32::System::Threading::{
+            CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        };
+        fn spawn_impl() {
+            let _ = CREATE_NO_WINDOW;
+            let _ = CreateProcessW();
+        }
+    "#;
+    let found =
+        check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, unused_import_bypass);
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("PROC_THREAD_ATTRIBUTE_HANDLE_LIST")),
+        "仅保留顶部 use 导入却在函数体移除 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 时必须拦截: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("EXTENDED_STARTUPINFO_PRESENT")),
+        "仅保留顶部 use 导入却在函数体移除 EXTENDED_STARTUPINFO_PRESENT 时必须拦截: {found:?}"
+    );
+
+    let missing_no_window = r#"
+        fn spawn_impl() {
+            let _ = PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
+            let _ = EXTENDED_STARTUPINFO_PRESENT;
+            let _ = CreateProcessW();
+        }
+    "#;
+    let found = check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, missing_no_window);
+    assert!(
+        found.iter().any(|item| item.contains("CREATE_NO_WINDOW")),
+        "缺少 CREATE_NO_WINDOW 时必须拦截: {found:?}"
+    );
+
+    let missing_handle_list = r#"
+        fn spawn_impl() {
+            let _ = CREATE_NO_WINDOW;
+            let _ = EXTENDED_STARTUPINFO_PRESENT;
+            let _ = CreateProcessW();
+        }
+        #[cfg(all(windows, test))]
+        mod tests {
+            fn fake() { let _ = PROC_THREAD_ATTRIBUTE_HANDLE_LIST; }
+        }
+    "#;
+    let found =
+        check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, missing_handle_list);
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("PROC_THREAD_ATTRIBUTE_HANDLE_LIST")),
+        "仅在 #[cfg(all(windows, test))] 出现 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 不得放行生产代码: {found:?}"
+    );
+
+    let raw_flags_pub = r#"
+        pub struct BadOpts {
+            pub creation_flags: u32,
+        }
+        pub fn unsafe_spawn(
+            program: &str,
+            creation_flags: u32,
+        ) {
+            let _ = (program, creation_flags);
+        }
+    "#;
+    let found = check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, raw_flags_pub);
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("unsafe_spawn") && item.contains("creation_flags")),
+        "接收裸 creation_flags: u32 的 pub fn 必须拦截: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("BadOpts") && item.contains("creation_flags")),
+        "公开裸 creation_flags: u32 字段的 pub struct 必须拦截: {found:?}"
     );
 }

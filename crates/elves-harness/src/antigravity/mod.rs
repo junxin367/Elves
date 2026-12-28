@@ -597,20 +597,26 @@ impl Drop for OwnedSessionLease {
     }
 }
 
-/// 共享 `AcpPool` 宿主获取意图（类型层约束 `create_new`、`exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合）：
+/// 共享 `AcpPool` 宿主获取意图（类型层约束 `create_new`、`isolated_auxiliary_host`、
+/// `exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合）：
 /// - `NewSession`：新建原生会话，使用默认 `antigravity-cli` 数据目录，不排除任何已有宿主；
 /// - `ResumeSession`：恢复指定 `native_id`，按其盘面位置解析 `app_data_dir`，强制避开仍处于异步关闭窗口的同会话宿主，
 ///   仅在 `force_fresh == true`（如 `/rewind` 后防内存脏缓存）时排除曾加载过该会话的旧宿主；
-/// - `ForkFromSession`：从源会话分叉出全新 `new_native_id`（主会话分支或侧边会话），需匹配源会话的 `app_data_dir`，
-///   但绝不因源会话仍挂在 `Active` 宿主上而绕开复用。
-#[derive(Clone, Copy, Debug)]
+/// - `ForkFromSession { isolated }`（用户要求 AGY-018）：
+///   - `isolated == false`（源会话完全空闲且无挂起后台任务）：继续复用匹配 `HostKey` 的共享 `Active` 宿主执行 `session/fork`；
+///   - `isolated == true`（源会话处于活跃、压缩、待审批/提问或持有挂起后台任务/等待）：必须开辟独立附属分叉宿主
+///     （初始即标记为专用 `Draining`，不接纳其他普通新会话，且绝不替换或降级同 `HostKey` 下父会话正在运行的原 `Active` 宿主），
+///     规避上游 `agy` 同宿主 `fork.CancelInheritedWork` 浅拷贝原地污染父会话后台任务状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostAcquireIntent<'a> {
     NewSession,
     ResumeSession {
         native_id: &'a str,
         force_fresh: bool,
     },
-    ForkFromSession,
+    ForkFromSession {
+        isolated: bool,
+    },
 }
 
 impl<'a> HostAcquireIntent<'a> {
@@ -625,8 +631,18 @@ impl<'a> HostAcquireIntent<'a> {
         }
     }
 
+    fn for_fork(source_busy: bool) -> Self {
+        Self::ForkFromSession {
+            isolated: source_busy,
+        }
+    }
+
     fn create_new(self) -> bool {
         matches!(self, Self::NewSession)
+    }
+
+    fn isolated_auxiliary_host(self) -> bool {
+        matches!(self, Self::ForkFromSession { isolated: true })
     }
 
     fn exclude_native_dirty(self) -> Option<&'a str> {

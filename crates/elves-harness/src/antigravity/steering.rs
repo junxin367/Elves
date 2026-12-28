@@ -906,7 +906,107 @@ pub(super) fn reconcile_pending_steerings_on_startup_pass1(
     }
 }
 
+/// 构造时机 A 信箱精准清理目标：提取未生效引导的归一化正文与派发时刻。
+fn mailbox_cleanup_target_for_record(
+    record: &PendingSteeringRecord,
+    dispatched_at_ms: u64,
+) -> Option<local_store::mailbox::MailboxCleanupTarget> {
+    let raw_text = record
+        .expected_text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            crate::queue_input::prompt(&record.payload)
+                .as_str()
+                .filter(|s| !s.is_empty())
+        });
+    let normalized_text = match raw_text {
+        Some(text) => local_store::mailbox::normalize_mailbox_user_text(text),
+        None if record.media_count > 0 => String::new(),
+        None => return None,
+    };
+    Some(local_store::mailbox::MailboxCleanupTarget {
+        normalized_text,
+        dispatched_at_ms,
+    })
+}
+
 impl Antigravity {
+    /// 用户要求（AGY-017）：安全清理原生 `.system_generated/messages/` 中尚未进入有效转录的用户侧未投递消息。
+    /// - 本机实例经 `safe_descendant_path_strict` 拒绝符号链接/Junction 后原子清理；
+    /// - WSL 实例先经 `is_wsl_running` 门禁确认运行中（`Stopped` 绝不唤醒），再经 `wsl_worker::run_pooled_script`
+    ///   以 `stdin` 管道执行 `wsl_mailbox.py`。
+    pub(super) async fn cleanup_undelivered_mailbox_user_messages(
+        &self,
+        config: &EnvConfig,
+        native_id: &str,
+        mode: local_store::mailbox::MailboxCleanupMode,
+        trigger: &'static str,
+    ) -> Option<local_store::mailbox::MailboxCleanupReport> {
+        if !local_store::valid_native_id(native_id) {
+            return None;
+        }
+        let result = if config.is_local() {
+            let root = self.resolve_gemini_root(config).await?;
+            let nid = native_id.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                local_store::mailbox::cleanup_local_undelivered_user_messages(
+                    &root, None, &nid, &mode,
+                )
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => Err(format!("信箱清理任务中断：{err}")),
+            }
+        } else {
+            if !self.is_wsl_running(&config.distribution).await {
+                return None;
+            }
+            local_store::mailbox::cleanup_wsl_undelivered_user_messages(
+                &config.distribution,
+                &config.user,
+                None,
+                native_id,
+                &mode,
+            )
+            .await
+        };
+        match result {
+            Ok(report) => {
+                if !report.removed_ids.is_empty() {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.mailbox_cleanup",
+                        json!({
+                            "trigger": trigger,
+                            "instanceId": config.instance_id(),
+                            "nativeSessionId": native_id,
+                            "removedCount": report.removed_ids.len(),
+                            "removedMarkers": report.removed_markers,
+                            "removedMessages": report.removed_messages,
+                            "skippedNonUser": report.skipped_non_user,
+                            "skippedDelivered": report.skipped_delivered,
+                            "skippedUnmatched": report.skipped_unmatched,
+                        }),
+                    );
+                }
+                Some(report)
+            }
+            Err(err) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.mailbox_cleanup_error",
+                    json!({
+                        "trigger": trigger,
+                        "instanceId": config.instance_id(),
+                        "nativeSessionId": native_id,
+                        "error": err,
+                    }),
+                );
+                None
+            }
+        }
+    }
+
     pub(super) fn steering_superseded_settle_delay(&self) -> Duration {
         Duration::from_millis(
             self.steering_superseded_settle_delay_ms
@@ -1296,7 +1396,7 @@ impl Antigravity {
                 verdicts,
                 alignment,
             } => {
-                let queue_snapshot = self
+                let (committed, queue_snapshot) = self
                     .commit_reconcile_verdicts(CommitReconcileRequest {
                         thread_id,
                         native_id: &native_id,
@@ -1309,6 +1409,50 @@ impl Antigravity {
                     .await;
                 if let Some(snap) = queue_snapshot {
                     self.publish(queue_changed_event(snap));
+                }
+                if committed {
+                    // 用户要求（AGY-017 时机 A）：两遍转录核对确认引导为 `Ineffective` 退回排队区、
+                    // 且确认宿主已不再执行该请求后，按归一化正文与派发时间窗口精准清理信箱中未投递用户消息。
+                    let host_idle_for_request = self
+                        .saved
+                        .read_snapshot()
+                        .conversations
+                        .get(thread_id)
+                        .is_some_and(|c| {
+                            c.native_id == native_id
+                                && c.active_turn_id.as_deref().is_none_or(|active_tid| {
+                                    c.turns
+                                        .iter()
+                                        .find(|t| t["id"] == active_tid)
+                                        .is_none_or(|t| TurnRef::new(t).pending_prompts() == 0)
+                                })
+                        });
+                    if host_idle_for_request {
+                        let ineffective_targets: Vec<local_store::mailbox::MailboxCleanupTarget> =
+                            entries
+                                .iter()
+                                .filter(|(_, _, target)| {
+                                    matches!(
+                                        verdicts.get(&target.item_id),
+                                        Some(ReconcileVerdict::Ineffective)
+                                    )
+                                })
+                                .filter_map(|(_, record, target)| {
+                                    mailbox_cleanup_target_for_record(record, target.dispatched_at)
+                                })
+                                .collect();
+                        if !ineffective_targets.is_empty() {
+                            self.cleanup_undelivered_mailbox_user_messages(
+                                &config,
+                                &native_id,
+                                local_store::mailbox::MailboxCleanupMode::Targeted(
+                                    ineffective_targets,
+                                ),
+                                "steering_ineffective",
+                            )
+                            .await;
+                        }
+                    }
                 }
                 ReconcileOnceStatus::Settled
             }
@@ -1339,7 +1483,10 @@ impl Antigravity {
         }
     }
 
-    async fn commit_reconcile_verdicts(&self, req: CommitReconcileRequest<'_>) -> Option<Value> {
+    async fn commit_reconcile_verdicts(
+        &self,
+        req: CommitReconcileRequest<'_>,
+    ) -> (bool, Option<Value>) {
         let CommitReconcileRequest {
             thread_id,
             native_id,
@@ -1350,10 +1497,13 @@ impl Antigravity {
             split_and_always_snapshot,
         } = req;
         let mut saved = self.saved.lock().await;
-        let c = saved
+        let Some(c) = saved
             .conversations
             .get_mut(thread_id)
-            .filter(|c| c.can_accept_runtime_write() && c.native_id == native_id)?;
+            .filter(|c| c.can_accept_runtime_write() && c.native_id == native_id)
+        else {
+            return (false, None);
+        };
         let returned_any =
             apply_reconcile_verdicts_to_conv(c, entries, verdicts, alignment, is_abnormal_end);
         if split_and_always_snapshot {
@@ -1363,7 +1513,7 @@ impl Antigravity {
             .then(|| c.remote_queue.snapshot(thread_id, &self.epoch));
         let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
         saved.publish_now();
-        snap
+        (true, snap)
     }
 
     /// 阶段 0.6-1 / 0.6-2：轮次结束、停止、失败或 CLI 退出时，先按 2.1 核对两次再归位或退回排队区；
@@ -2074,7 +2224,7 @@ impl Antigravity {
                 .await
             }
             ReconcileVerdict::Ineffective => {
-                let queue_snapshot = {
+                let (queue_snapshot, cleanup_ctx) = {
                     let mut saved = self.saved.lock().await;
                     if let Some(c) = saved
                         .conversations
@@ -2114,15 +2264,26 @@ impl Antigravity {
                             }
                         }
                         let snap = c.remote_queue.snapshot(ctx.id, &self.epoch);
+                        let target = mailbox_cleanup_target_for_record(&record, ctx.dispatched_at);
+                        let cfg = c.config.clone();
                         let _ = self.persist_locked(&mut saved, Some(ctx.id)).await;
                         saved.publish_now();
-                        Some(snap)
+                        (Some(snap), target.map(|t| (cfg, t)))
                     } else {
-                        None
+                        (None, None)
                     }
                 };
                 if let Some(snap) = queue_snapshot {
                     self.publish(queue_changed_event(snap));
+                }
+                if let Some((cfg, target)) = cleanup_ctx {
+                    self.cleanup_undelivered_mailbox_user_messages(
+                        &cfg,
+                        &ctx.runtime.native_session_id,
+                        local_store::mailbox::MailboxCleanupMode::Targeted(vec![target]),
+                        "steering_unaccepted_ineffective",
+                    )
+                    .await;
                 }
                 Err(error(409, PAUSED_UNEFFECTIVE_REASON))
             }

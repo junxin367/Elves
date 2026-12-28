@@ -565,6 +565,59 @@ pub(super) fn read_live_task_log_tail(
 }
 
 impl Antigravity {
+    /// 纯只读判定 `live_task_trackers` 中是否仍存在未结算的后台任务（零磁盘 I/O、零清空副作用）。
+    ///
+    /// 用户要求（AGY-018）：供 `fork_source_requires_isolated_host` 在 `!conv.active()` 路径独立核对
+    /// 后台任务状态，避免调用 `cached_live_background_task_items` 因无活跃轮次而误清空 `active_shells`。
+    pub(super) fn has_live_tracked_background_tasks(&self, thread_id: &str) -> bool {
+        let trackers = self
+            .live_task_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        trackers.get(thread_id).is_some_and(|entry| {
+            !entry.active_shells.is_empty() || !entry.scanner.open_shells.is_empty()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_live_task_tracker_for_test(
+        &self,
+        thread_id: &str,
+        step: u64,
+        with_active_shell: bool,
+        with_open_shell: bool,
+    ) {
+        let launch = OpenShellLaunch {
+            task_id: format!("task-{step}"),
+            step,
+            command: "sleep 60".to_owned(),
+            original_command: "sleep 60".to_owned(),
+            started_at_ms: Some(1_700_000_000_000),
+        };
+        let mut trackers = self
+            .live_task_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = trackers.entry(thread_id.to_owned()).or_default();
+        if with_active_shell {
+            entry.active_shells.push(launch.clone());
+        }
+        if with_open_shell {
+            entry.scanner.open_shells.insert(step, launch);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_task_tracker_counts_for_test(&self, thread_id: &str) -> (usize, usize) {
+        let trackers = self
+            .live_task_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        trackers.get(thread_id).map_or((0, 0), |e| {
+            (e.active_shells.len(), e.scanner.open_shells.len())
+        })
+    }
+
     /// 读取内存已核实的当前运行中后台 Shell 任务快照（零磁盘 I/O，供侧栏/关联列表高频投影复用）；
     /// 若会话已无活跃轮次或无进行中命令，自动原地归零避免陈旧提示残留。
     pub(super) fn cached_live_background_task_items(

@@ -1834,34 +1834,55 @@ mod tests {
         }
 
         let executable = std::env::current_exe().unwrap();
+        // 1) 普通 hidden_tokio_command 无控制台窗口。
+        let mut plain_cmd = crate::process::hidden_tokio_command(&executable);
+        plain_cmd
+            .args(["--exact", TEST, "--nocapture"])
+            .env(STAGE, "leaf")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut plain_child = plain_cmd.spawn().expect("spawn hidden tokio child failed");
+        plain_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"async-stdin")
+            .await
+            .unwrap();
+        let plain_output = plain_child.wait_with_output().await.unwrap();
+        assert_eq!(plain_output.status.code(), Some(29));
+        assert!(
+            String::from_utf8_lossy(&plain_output.stdout)
+                .contains("hidden-tokio-stdout:async-stdin")
+        );
+        assert!(String::from_utf8_lossy(&plain_output.stderr).contains("hidden-tokio-stderr"));
+
+        // 2) 脱离作业 HANDLE_LIST 受控启动器同样强制无控制台窗口，且支持 Piped stdin/stdout/stderr。
         for breakaway in [false, true] {
             let mut command = crate::process::hidden_tokio_command(&executable);
             command
                 .args(["--exact", TEST, "--nocapture"])
-                .env(STAGE, "leaf")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            if breakaway {
-                crate::process::set_hidden_tokio_breakaway(&mut command, true);
-            }
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(error) if breakaway && error.raw_os_error() == Some(5) => {
-                    crate::process::set_hidden_tokio_breakaway(&mut command, false);
-                    command.spawn().unwrap()
-                }
-                Err(error) => panic!("spawn hidden tokio child failed: {error}"),
-            };
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"async-stdin")
+                .env(STAGE, "leaf");
+            let mut child = crate::process::spawn_hidden_detached_from_tokio(
+                &command,
+                crate::process::DetachedSpawnOptions {
+                    stdin: crate::process::IsolatedStdio::Piped,
+                    stdout: crate::process::IsolatedStdio::Piped,
+                    stderr: crate::process::IsolatedStdio::Piped,
+                    breakaway,
+                    kill_on_drop: true,
+                },
+            )
+            .expect("spawn hidden detached child failed");
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"async-stdin").unwrap();
+            drop(stdin);
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output())
                 .await
+                .unwrap()
                 .unwrap();
-            let output = child.wait_with_output().await.unwrap();
             assert_eq!(output.status.code(), Some(29));
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("hidden-tokio-stdout:async-stdin")

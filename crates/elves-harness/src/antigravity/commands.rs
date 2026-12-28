@@ -1228,6 +1228,16 @@ impl Antigravity {
             conv.permission_mode = next_permission_mode;
         })
         .await?;
+        // 用户要求（AGY-017 时机 B）：官方 `/rewind` 仅回退 steps 轨迹，不清理 `.system_generated/messages/`
+        // 中尚未投递的用户消息；在仍持有会话锁与 `discover:<inst_id>` 锁、旧宿主与回退 TUI 均已退出后、
+        // 新宿主恢复并派发新消息前，清理该 `native_id` 信箱中的残留未投递用户消息。
+        self.cleanup_undelivered_mailbox_user_messages(
+            &c.config,
+            &c.native_id,
+            local_store::mailbox::MailboxCleanupMode::AllUndeliveredUser,
+            "rewind_edit",
+        )
+        .await;
         drop(discovery_guard);
         self.publish_reverted_and_reload(id, c, &mut prewarmed)
             .await?;

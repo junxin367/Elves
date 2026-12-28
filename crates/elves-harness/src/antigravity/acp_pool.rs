@@ -102,6 +102,12 @@ struct AcpHostInner {
     warm_only: bool,
     /// 本宿主冷启动时刻捕获的 Skills + MCP 目录轻量指纹（`None` 表示未登记或测试夹具未启用指纹校验）。
     skills_mcp_fingerprint: Option<String>,
+    /// 本宿主处于 `Draining` 时，挂载其上的空闲会话下次发送前是否需要平滑迁移至新一代 `Active` 宿主：
+    /// - 常规 `Active` 宿主因配置变更、换代或断链被降级为 `Draining` 时为 `true`；
+    /// - AGY-018 独立附属分叉宿主初始即为 `Draining` 且 `migrate_on_idle = false`：不接纳其他普通新会话、
+    ///   解绑后立即优雅退出，但分叉/侧边会话在其上直接发消息时无需无故拆链迁移回父宿主；
+    ///   若后续因配置/指纹/认证变更被显式 `drain_host`，再转为 `true`。
+    migrate_on_idle: bool,
 }
 
 /// 进程池中托管的单个共享 `agy acp` 进程宿主。
@@ -123,6 +129,12 @@ impl AcpHost {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).state
     }
 
+    /// 判断挂在本宿主上的空闲会话在下次发消息前是否需要平滑迁移到新一代 `Active` 宿主。
+    pub(super) fn requires_idle_migration(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.state == HostState::Closing || (g.state == HostState::Draining && g.migrate_on_idle)
+    }
+
     pub(super) fn active_session_count(&self) -> usize {
         self.inner
             .lock()
@@ -134,6 +146,14 @@ impl AcpHost {
     pub(super) fn is_empty(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.attached.is_empty() && g.pending_slots == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_slots(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_slots
     }
 
     pub(super) fn empty_for(&self) -> Option<Duration> {
@@ -238,6 +258,7 @@ impl AcpHost {
         g.warm_only = false;
         if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
             g.state = HostState::Draining;
+            g.migrate_on_idle = true;
         }
         true
     }
@@ -261,6 +282,7 @@ impl AcpHost {
         g.warm_only = false;
         if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
             g.state = HostState::Draining;
+            g.migrate_on_idle = true;
         }
     }
 }
@@ -309,6 +331,7 @@ impl HostSlotReservation {
             if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST
             {
                 g.state = HostState::Draining;
+                g.migrate_on_idle = true;
             }
         }
         self.host.clone()
@@ -383,6 +406,9 @@ impl Drop for HostSlotReservation {
             // 直接降级 `Draining` 并在空置时立刻驱逐关闭，杜绝毒化同项目 `HostKey`。
             if unhealthy && g.state == HostState::Active {
                 g.state = HostState::Draining;
+                g.migrate_on_idle = true;
+            } else if unhealthy {
+                g.migrate_on_idle = true;
             }
             if g.attached.is_empty() && g.pending_slots == 0 {
                 if !unhealthy || g.empty_since.is_none() {
@@ -491,6 +517,23 @@ impl AcpPool {
         warm_only: bool,
         skills_mcp_fingerprint: Option<String>,
     ) -> Arc<AcpHost> {
+        self.build_host_entry_with_state(
+            bundle,
+            reserve_slot,
+            warm_only,
+            skills_mcp_fingerprint,
+            HostState::Active,
+        )
+    }
+
+    fn build_host_entry_with_state(
+        self: &Arc<Self>,
+        bundle: ReadyHostBundle,
+        reserve_slot: bool,
+        warm_only: bool,
+        skills_mcp_fingerprint: Option<String>,
+        initial_state: HostState,
+    ) -> Arc<AcpHost> {
         let host_id = self.next_host_id.fetch_add(1, Ordering::Relaxed) + 1;
         Arc::new(AcpHost {
             id: host_id,
@@ -502,7 +545,7 @@ impl AcpPool {
             account: bundle.account,
             pool: Arc::downgrade(self),
             inner: Mutex::new(AcpHostInner {
-                state: HostState::Active,
+                state: initial_state,
                 attached: HashMap::new(),
                 pending_slots: if reserve_slot { 1 } else { 0 },
                 loaded_history: HashSet::new(),
@@ -513,8 +556,39 @@ impl AcpPool {
                 },
                 warm_only: warm_only && !reserve_slot,
                 skills_mcp_fingerprint: skills_mcp_fingerprint.filter(|fp| !fp.is_empty()),
+                migrate_on_idle: false,
             }),
         })
+    }
+
+    /// 用户要求（AGY-018）：为活跃或持有挂起后台任务的源会话开辟独立附属分叉宿主：
+    /// - 绕过池复用与普通同 `HostKey` 冷启动 singleflight，直接冷启独立 `agy acp` 进程；
+    /// - 初始即标为专用 `HostState::Draining`（`migrate_on_idle = false`），不接纳其他普通新会话；
+    /// - 严禁替换或降级同 `HostKey` 下父会话正在运行的原 `Active` 宿主；
+    /// - 分叉会话解绑（`session/close` + `detach`）或预占位释放后立即优雅退出整棵进程树。
+    pub(super) async fn spawn_isolated_auxiliary_host<F, Fut>(
+        self: &Arc<Self>,
+        spawner: F,
+    ) -> anyhow::Result<(HostSlotReservation, bool)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<ReadyHostBundle>>,
+    {
+        let bundle = spawner().await?;
+        let host = self.build_host_entry_with_state(bundle, true, false, None, HostState::Draining);
+        {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts.push(host.clone());
+        }
+        self.spawn_host_exit_watcher(&host);
+        Ok((
+            HostSlotReservation {
+                host,
+                committed: false,
+            },
+            true,
+        ))
     }
 
     fn spawn_host_exit_watcher(self: &Arc<Self>, host: &Arc<AcpHost>) {
@@ -567,6 +641,7 @@ impl AcpPool {
                     let mut g = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if g.state == HostState::Active {
                         g.state = HostState::Draining;
+                        g.migrate_on_idle = true;
                         let empty = g.attached.is_empty() && g.pending_slots == 0;
                         if empty && g.empty_since.is_none() {
                             g.empty_since = Some(Instant::now());
@@ -635,6 +710,7 @@ impl AcpPool {
                 let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.state == HostState::Active {
                     g.state = HostState::Draining;
+                    g.migrate_on_idle = true;
                     if g.attached.is_empty() && g.pending_slots == 0 {
                         if g.empty_since.is_none() {
                             g.empty_since = Some(Instant::now());
@@ -655,6 +731,7 @@ impl AcpPool {
             {
                 if drain_dirty {
                     g.state = HostState::Draining;
+                    g.migrate_on_idle = true;
                     if g.attached.is_empty() && g.pending_slots == 0 {
                         to_close.push(host.clone());
                     }
@@ -671,6 +748,7 @@ impl AcpPool {
             // 已达累计历史句柄轮换阈值：降级为 Draining 并让调用方拉起新一代宿主。
             if g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
                 g.state = HostState::Draining;
+                g.migrate_on_idle = true;
                 if g.attached.is_empty() && g.pending_slots == 0 {
                     to_close.push(host.clone());
                 }
@@ -1028,6 +1106,7 @@ impl AcpPool {
             } else {
                 let was_active = g.state == HostState::Active;
                 g.state = HostState::Draining;
+                g.migrate_on_idle = true;
                 let empty = g.attached.is_empty() && g.pending_slots == 0;
                 if empty && g.empty_since.is_none() {
                     g.empty_since = Some(Instant::now());
@@ -1120,7 +1199,8 @@ impl AcpPool {
                         return false;
                     }
                     let g = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.state == HostState::Active
+                    (g.state == HostState::Active
+                        || (g.state == HostState::Draining && !g.migrate_on_idle))
                         && g.skills_mcp_fingerprint
                             .as_deref()
                             .is_some_and(|fp| !fp.is_empty() && fp != expected_fingerprint)
@@ -1141,7 +1221,7 @@ impl AcpPool {
             Self::cleanup_dead_hosts_locked(&mut hosts);
             hosts
                 .iter()
-                .filter(|h| h.state() == HostState::Active)
+                .filter(|h| !h.requires_idle_migration())
                 .cloned()
                 .collect()
         };
@@ -1318,6 +1398,7 @@ impl AcpPool {
                     let log_reason = if let Some(reason) = drain_busy_reason {
                         let was_active = g.state == HostState::Active;
                         g.state = HostState::Draining;
+                        g.migrate_on_idle = true;
                         was_active.then_some(reason)
                     } else {
                         None
@@ -2249,5 +2330,64 @@ mod tests {
         assert!(!clean_host.is_warm_only());
         assert_eq!(old_host.state(), HostState::Draining);
         assert_eq!(spawns.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn isolated_auxiliary_host_preserves_active_host_rejects_reuse_and_exits_on_detach() {
+        let pool = new_pool();
+        let host_key = key("antigravity:local", "e:\\aux-fork-proj", false);
+
+        // 1) 父会话已在同 HostKey 上挂载 Active 共享宿主。
+        let (r_parent, cold_parent) =
+            acquire_mock_for_session(&pool, &host_key, Some("nid-parent"), None).await;
+        assert!(cold_parent);
+        let h_parent = r_parent.commit_with_token("nid-parent", "t-parent", 1);
+        assert_eq!(h_parent.state(), HostState::Active);
+        assert!(!h_parent.requires_idle_migration());
+
+        // 2) 为活跃/持后台任务父会话开辟独立附属分叉宿主（真实子进程以验证解绑后退出）。
+        let k_aux = host_key.clone();
+        let (r_aux, cold_aux) = pool
+            .spawn_isolated_auxiliary_host(|| async move {
+                Ok(spawn_delayed_exit_bundle(k_aux, 60).await)
+            })
+            .await
+            .unwrap();
+        assert!(cold_aux);
+        let h_aux = r_aux.commit_with_token("nid-side", "t-side", 2);
+        assert_ne!(h_aux.id, h_parent.id);
+        assert_eq!(
+            h_aux.state(),
+            HostState::Draining,
+            "独立附属分叉宿主初始即必须为专用 Draining，不接纳普通新会话"
+        );
+        assert!(
+            !h_aux.requires_idle_migration(),
+            "新开辟的健康独立附属分叉宿主在未被显式 drain 前不应触发发消息前无故迁移"
+        );
+        assert_eq!(
+            h_parent.state(),
+            HostState::Active,
+            "注册独立附属分叉宿主绝不可替换或降级同 HostKey 下父会话的原 Active 宿主"
+        );
+
+        // 3) 同 HostKey 普通新会话仍复用原 Active 宿主，绝不落到附属宿主。
+        let (r_normal, cold_normal) = acquire_mock_for_session(&pool, &host_key, None, None).await;
+        assert!(!cold_normal);
+        assert_eq!(r_normal.host().id, h_parent.id);
+        drop(r_normal);
+
+        // 4) 分叉会话解绑后，独立附属宿主立即转 Closing 并优雅退出整树，原 Active 宿主不受影响。
+        pool.detach_session_with_token(&h_aux, "nid-side", Some(2), true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !h_aux.client.has_exited() {
+            assert!(
+                Instant::now() < deadline,
+                "分叉会话解绑后独立附属分叉宿主必须立即优雅退出"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h_parent.state(), HostState::Active);
+        assert!(h_parent.has_attached_token("nid-parent", 1));
     }
 }

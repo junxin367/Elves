@@ -271,34 +271,34 @@ async fn spawn_host_backend(session: &str, spec: &LocalHostSpec) -> anyhow::Resu
 }
 
 #[cfg(windows)]
-async fn spawn_detached_host_process(
-    exe: &Path,
-    session: &str,
+fn build_detached_host_command(exe: &Path, session: &str) -> tokio::process::Command {
+    let mut command = crate::process::hidden_tokio_command(exe);
+    crate::claude::strip_claude_parent_session_env(&mut command);
+    command.args([CLAUDE_HOST_ARG, "--session", session]);
+    command
+}
+
+#[cfg(windows)]
+async fn spawn_detached_host_command(
+    command: &tokio::process::Command,
     spec: &LocalHostSpec,
-) -> anyhow::Result<()> {
-    const ERROR_ACCESS_DENIED: i32 = 5;
+) -> anyhow::Result<u32> {
+    use std::io::Write;
 
-    let build_cmd = |breakaway: bool| {
-        let mut command = crate::process::hidden_tokio_command(exe);
-        crate::claude::strip_claude_parent_session_env(&mut command);
-        crate::process::set_hidden_tokio_breakaway(&mut command, breakaway);
-        command
-            .args([CLAUDE_HOST_ARG, "--session", session])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
-    };
-
-    let mut child = match build_cmd(true).spawn() {
-        Ok(child) => child,
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => build_cmd(false)
-            .spawn()
-            .context("无法启动本机 Claude 宿主进程（脱离作业回退后仍失败）")?,
-        Err(error) => {
-            return Err(error).context("无法启动本机 Claude 宿主进程");
-        }
-    };
+    // 用户要求（AGY-018）：通过受控 HANDLE_LIST 启动器脱离作业并仅透传 stdin 管道，
+    // 阻断父进程无关可继承管道写端泄漏；遇 ERROR_ACCESS_DENIED 由启动器自动回退非 breakaway 重试一次。
+    let mut child = crate::process::spawn_hidden_detached_from_tokio(
+        command,
+        crate::process::DetachedSpawnOptions {
+            stdin: crate::process::IsolatedStdio::Piped,
+            stdout: crate::process::IsolatedStdio::Null,
+            stderr: crate::process::IsolatedStdio::Null,
+            breakaway: true,
+            kill_on_drop: false,
+        },
+    )
+    .context("无法启动本机 Claude 宿主进程")?;
+    let pid = child.id();
 
     let mut stdin = child
         .stdin
@@ -306,17 +306,27 @@ async fn spawn_detached_host_process(
         .context("本机 Claude 宿主进程 stdin 不可用")?;
     let mut payload = serde_json::to_vec(spec).context("序列化本机 Claude 宿主参数失败")?;
     payload.push(b'\n');
-    stdin
-        .write_all(&payload)
-        .await
-        .context("写入本机 Claude 宿主参数失败")?;
-    stdin
-        .flush()
-        .await
-        .context("刷新本机 Claude 宿主参数失败")?;
-    drop(stdin);
-    // 故意不设置 kill_on_drop：宿主作为独立后台进程继续运行直到空闲或显式停止。
+    tokio::task::spawn_blocking(move || {
+        stdin.write_all(&payload)?;
+        stdin.flush()?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .context("写入本机 Claude 宿主参数任务异常")?
+    .context("写入本机 Claude 宿主参数失败")?;
+    // 故意设置 kill_on_drop = false：宿主作为独立后台进程继续运行直到空闲或显式停止。
     drop(child);
+    Ok(pid)
+}
+
+#[cfg(windows)]
+async fn spawn_detached_host_process(
+    exe: &Path,
+    session: &str,
+    spec: &LocalHostSpec,
+) -> anyhow::Result<()> {
+    let command = build_detached_host_command(exe, session);
+    let _ = spawn_detached_host_command(&command, spec).await?;
     Ok(())
 }
 
@@ -1864,5 +1874,140 @@ rl.on("close", () => process.exit(0));
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn detached_host_launcher_delivers_spec_json_without_inheriting_unrelated_pipe() {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        const STAGE_VAR: &str = "ELVES_TEST_CLAUDE_DETACHED_PIPE_STAGE";
+        const TEST_NAME: &str = "claude::sdk::local_host::tests::detached_host_launcher_delivers_spec_json_without_inheriting_unrelated_pipe";
+
+        // 独立子进程执行可继承管道测试，杜绝同进程其他并行测试调用标准库 Command::spawn 抢先继承测试 pipe_tx。
+        if std::env::var(STAGE_VAR).as_deref() != Ok("isolated") {
+            let output = crate::process::hidden_command(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(STAGE_VAR, "isolated")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("启动独立测试子进程失败");
+            assert!(
+                output.status.success(),
+                "独立子进程执行 detached_host_launcher 契约测试失败: status={:?}\nstdout={}\nstderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct PidCleanupGuard(u32, Option<(u64, PathBuf)>);
+        impl Drop for PidCleanupGuard {
+            fn drop(&mut self) {
+                if let Some((created_at, _)) = self.1 {
+                    let _ = elves_core::windows_integration::terminate_process_verified(
+                        self.0,
+                        elves_core::windows_integration::TerminateVerifiedOptions {
+                            expected_created: Some(created_at),
+                            exit_code: 1,
+                            wait_timeout: Some(Duration::from_secs(2)),
+                            check_exit_code_before_terminate: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 1) 校验真实命令构造：携带 --claude-host --session <id> 且剥离父级 CLAUDECODE 环境变量。
+        let built = build_detached_host_command(Path::new(r"C:\Elves\elves.exe"), "sess-contract");
+        let built_args: Vec<String> = built
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            built_args,
+            vec![CLAUDE_HOST_ARG, "--session", "sess-contract"]
+        );
+        assert!(
+            built
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "CLAUDECODE" && v.is_none()),
+            "必须剥离父进程 CLAUDECODE 环境变量"
+        );
+
+        // 2) 真实执行 spawn_detached_host_command：验证 HANDLE_LIST 零继承父进程无关可继承管道，
+        //    同时子进程完整读到 stdin 传入的 LocalHostSpec JSON 并在 drop(child) 后保持独立存活直至守卫回收。
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("received-spec.json");
+        let spec = LocalHostSpec {
+            argv: vec!["claude".to_owned(), "--verbose".to_owned()],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            attach_only: true,
+            env: BTreeMap::from([("ELVES_CLAUDE_HOST_CHECK".to_owned(), "ok".to_owned())]),
+            default_env: BTreeMap::new(),
+            pipe_name: Some(r"\\.\pipe\elves-claude-contract-test".to_owned()),
+            lock_dir: Some(dir.path().join("locks")),
+        };
+
+        let (mut pipe_rx, pipe_tx) = std::io::pipe().unwrap();
+        let tx_handle = HANDLE(pipe_tx.as_raw_handle());
+        unsafe { SetHandleInformation(tx_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .expect("标记可继承写端失败");
+
+        let mut cmd = crate::process::hidden_tokio_command("node");
+        cmd.args([
+            "-e",
+            "const fs=require('fs'); let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>{ fs.writeFileSync(process.argv[1], d.trim()); setTimeout(()=>{}, 15000); });",
+        ])
+        .arg(&out_file);
+
+        let pid = spawn_detached_host_command(&cmd, &spec)
+            .await
+            .expect("spawn_detached_host_command 应成功启动独立子进程");
+        let _cleanup = PidCleanupGuard(pid, elves_core::process::process_identity(pid));
+        drop(pipe_tx);
+
+        // 若脱离作业启动器泄漏了无关管道写端，此处读取将在 15s 内阻塞并触发 200ms 超时失败。
+        let eof_bytes = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0u8; 8];
+                pipe_rx.read(&mut buf)
+            }),
+        )
+        .await
+        .expect("claude_sdk/local_host 脱离作业启动后父侧 drop(pipe_tx) 必须在 200ms 内收到 EOF")
+        .unwrap()
+        .expect("读取管道 EOF 失败");
+        assert_eq!(eof_bytes, 0);
+
+        // 轮询等待独立子进程写出其从 stdin 收到的完整 LocalHostSpec JSON。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !out_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待独立子进程写出 stdin 收到的 LocalHostSpec 超时"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let received: LocalHostSpec =
+            serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap())
+                .expect("子进程应收到合法 LocalHostSpec JSON");
+        assert_eq!(received.argv, spec.argv);
+        assert_eq!(received.cwd, spec.cwd);
+        assert_eq!(received.attach_only, spec.attach_only);
+        assert_eq!(received.pipe_name, spec.pipe_name);
+        assert_eq!(
+            received
+                .env
+                .get("ELVES_CLAUDE_HOST_CHECK")
+                .map(String::as_str),
+            Some("ok")
+        );
     }
 }

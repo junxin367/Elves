@@ -1204,24 +1204,38 @@ impl Antigravity {
         // 计算分叉末轮时间戳，用于防御性过滤未来 agy 版本可能回写进分支转录的父历史步骤。
         let fork_parent_latest_turn_ms = latest_turn_timestamp_ms(parent.turns.as_arcs());
 
-        // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`（若 Skills/MCP 指纹变更，
-        // acquire_shared_host 会先温和 Draining 旧宿主并拉起最新宿主，不打断运行中的父会话）；
-        // `HostAcquireIntent::ForkFromSession` 类型层保证常规场景直接复用父会话所在的 `Active` 宿主。
-        let (reservation, effective_cwd, _) = self
-            .acquire_shared_host(&parent, HostAcquireIntent::ForkFromSession, None)
-            .await?;
-        let host = reservation.host().clone();
-        if !projection::supports_side_threads(&host.init) {
-            // 若该宿主目前无任何已绑定会话（例如仅因本次创建尝试刚冷启动的空壳宿主），
-            // 标记 Draining 以便随 reservation drop 立即退出，避免用户升级 agy CLI 后仍复用旧能力空宿主。
-            if host.active_session_count() == 0 {
-                self.acp_pool.drain_host(&host, "unsupported_side_threads");
+        // 用户要求（AGY-018）：按父会话真实忙态分流 `session/fork` 宿主：
+        // - 父会话完全空闲且无挂起后台任务时复用匹配 HostKey 的共享 Active 宿主；
+        // - 父会话活跃、压缩中、待审批或持有挂起后台任务/等待时开辟独立附属分叉宿主，
+        //   绝不在父会话所在宿主进程内直接调用 session/fork，且绝不降级原 Active 宿主。
+        let mut source_busy = self.fork_source_requires_isolated_host(&parent).await;
+        let (initial_reservation, mut effective_cwd, _) = Box::pin(self.acquire_shared_host(
+            &parent,
+            HostAcquireIntent::for_fork(source_busy),
+            None,
+        ))
+        .await?;
+        let mut reservation = Some(initial_reservation);
+        let check_side_support = |host: &Arc<acp_pool::AcpHost>| -> anyhow::Result<()> {
+            if !projection::supports_side_threads(&host.init) {
+                // 若该宿主目前无任何已绑定会话（例如仅因本次创建尝试刚冷启动的空壳宿主），
+                // 标记 Draining 以便随 reservation drop 立即退出，避免用户升级 agy CLI 后仍复用旧能力空宿主。
+                if host.active_session_count() == 0 {
+                    self.acp_pool.drain_host(host, "unsupported_side_threads");
+                }
+                return Err(error(
+                    409,
+                    "当前 Antigravity CLI 版本不支持侧边会话（需要 ACP session/fork 与 systemPrompt.append 能力），请先升级 agy CLI 后再试",
+                ));
             }
-            return Err(error(
-                409,
-                "当前 Antigravity CLI 版本不支持侧边会话（需要 ACP session/fork 与 systemPrompt.append 能力），请先升级 agy CLI 后再试",
-            ));
-        }
+            Ok(())
+        };
+        let mut host = reservation
+            .as_ref()
+            .expect("reservation present")
+            .host()
+            .clone();
+        check_side_support(&host)?;
         let side_prompt = self
             .resolve_side_system_prompt(
                 &parent.config,
@@ -1230,32 +1244,53 @@ impl Antigravity {
                 Some(parent.native_id.as_str()),
             )
             .await;
-        let client = host.client.clone();
 
         // 持本实例 `discover:<inst_id>` 互斥锁包裹 session/fork + SavedStore 落盘，
         // 防止后台发现线程抢先扫到刚落盘的原生摘要行并将其误导入普通主会话列表；
-        // 同时与 `delete_permanently` 互斥并在加锁后二次核验父会话未删/无删除屏障/未压缩，杜绝 TOCTOU 竞态。
+        // 同时与 `delete_permanently` 互斥并在加锁后二次核验父会话未删/无删除屏障/未压缩及忙态变化，杜绝 TOCTOU 竞态。
         let discovery_gate = self.lock(&format!("discover:{inst_id}")).await;
         let _discovery_guard = discovery_gate.lock().await;
         {
-            let snap = self.saved.read_snapshot();
-            let Some(latest_parent) = snap.conversations.get(parent_id).filter(|c| !c.deleted)
-            else {
-                return Err(error(404, "Antigravity 会话不存在或已删除"));
+            let latest_parent = {
+                let snap = self.saved.read_snapshot();
+                let Some(latest_parent) = snap.conversations.get(parent_id).filter(|c| !c.deleted)
+                else {
+                    return Err(error(404, "Antigravity 会话不存在或已删除"));
+                };
+                if latest_parent.native_id.is_empty() || latest_parent.native_id != parent.native_id
+                {
+                    return Err(error(409, "主会话原生状态已变化，请刷新后重试"));
+                }
+                if latest_parent.compacting() {
+                    return Err(error(
+                        409,
+                        "主会话正在压缩上下文，请在压缩完成后再创建侧边会话。",
+                    ));
+                }
+                if let Err(err) = self.deletions.barrier(&inst_id, &latest_parent.native_id) {
+                    return Err(err);
+                }
+                latest_parent.clone()
             };
-            if latest_parent.native_id.is_empty() || latest_parent.native_id != parent.native_id {
-                return Err(error(409, "主会话原生状态已变化，请刷新后重试"));
-            }
-            if latest_parent.compacting() {
-                return Err(error(
-                    409,
-                    "主会话正在压缩上下文，请在压缩完成后再创建侧边会话。",
-                ));
-            }
-            if let Err(err) = self.deletions.barrier(&inst_id, &latest_parent.native_id) {
-                return Err(err);
+            // 二次复核父会话忙态：若锁前空闲拿了共享宿主、加锁时父会话已变忙，立即释放原占位并切走独立附属分叉宿主。
+            if Box::pin(self.switch_to_isolated_fork_host_if_source_became_busy(
+                &latest_parent,
+                &mut source_busy,
+                &mut reservation,
+                &mut effective_cwd,
+            ))
+            .await?
+            {
+                host = reservation
+                    .as_ref()
+                    .expect("reservation present")
+                    .host()
+                    .clone();
+                check_side_support(&host)?;
             }
         }
+        let reservation = reservation.expect("reservation present");
+        let client = host.client.clone();
         let source_fork_lease = self.acquire_owned_session_lease(
             &inst_id,
             &parent.native_id,

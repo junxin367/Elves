@@ -1159,14 +1159,25 @@ async fn audit_model_without_thought_option_does_not_inherit_previous_effort() {
 
 #[tokio::test]
 async fn host_acquire_intent_and_idle_detach_gate_enforce_invariants() {
-    // 1) HostAcquireIntent 类型不变量：ForkFromSession 绝不得携带 exclude_native_dirty / avoid_attached_native。
-    let fork = HostAcquireIntent::ForkFromSession;
-    assert!(!fork.create_new());
-    assert_eq!(fork.exclude_native_dirty(), None);
-    assert_eq!(fork.avoid_attached_native(), None);
+    // 1) HostAcquireIntent 类型不变量：
+    //    - 空闲无后台任务源会话分叉（for_fork(false)）继续复用匹配 HostKey 的共享 Active 宿主；
+    //    - 活跃或持挂起后台任务源会话分叉（for_fork(true)）必须走独立附属分叉宿主，
+    //      绝不在父会话原宿主中执行 session/fork，且绝不降级原 Active 宿主。
+    let fork_idle = HostAcquireIntent::for_fork(false);
+    assert!(!fork_idle.create_new());
+    assert!(!fork_idle.isolated_auxiliary_host());
+    assert_eq!(fork_idle.exclude_native_dirty(), None);
+    assert_eq!(fork_idle.avoid_attached_native(), None);
+
+    let fork_busy = HostAcquireIntent::for_fork(true);
+    assert!(!fork_busy.create_new());
+    assert!(fork_busy.isolated_auxiliary_host());
+    assert_eq!(fork_busy.exclude_native_dirty(), None);
+    assert_eq!(fork_busy.avoid_attached_native(), None);
 
     let new_sess = HostAcquireIntent::NewSession;
     assert!(new_sess.create_new());
+    assert!(!new_sess.isolated_auxiliary_host());
     assert_eq!(new_sess.exclude_native_dirty(), None);
     assert_eq!(new_sess.avoid_attached_native(), None);
 
@@ -1175,6 +1186,7 @@ async fn host_acquire_intent_and_idle_detach_gate_enforce_invariants() {
         force_fresh: false,
     };
     assert!(!resume.create_new());
+    assert!(!resume.isolated_auxiliary_host());
     assert_eq!(resume.exclude_native_dirty(), None);
     assert_eq!(resume.avoid_attached_native(), Some("nid-1"));
 
@@ -1183,6 +1195,7 @@ async fn host_acquire_intent_and_idle_detach_gate_enforce_invariants() {
         force_fresh: true,
     };
     assert!(!resume_fresh.create_new());
+    assert!(!resume_fresh.isolated_auxiliary_host());
     assert_eq!(resume_fresh.exclude_native_dirty(), Some("nid-1"));
     assert_eq!(resume_fresh.avoid_attached_native(), Some("nid-1"));
 

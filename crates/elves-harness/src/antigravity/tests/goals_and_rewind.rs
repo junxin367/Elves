@@ -1994,3 +1994,215 @@ fn ui027_14_antigravity_goal_input_falls_back_to_objective() {
         "dispatch_prompt 应保留 objective 内容，实际：{dispatch_prompt}"
     );
 }
+
+/// AGY-017 时机 B：`/rewind` 原位回退完成后、启动新宿主派发新消息前，
+/// 必须清理该 `native_id` `.system_generated/messages/` 中尚未进入有效转录的用户侧未投递消息，
+/// 同时完整保留已投递用户消息、系统重启通知、子智能体与后台任务通知及无关文件。
+#[tokio::test]
+async fn antigravity_last_message_edit_cleans_undelivered_user_mailbox_before_resending() {
+    let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let old_native_id = ag.conversation(AUDIT_THREAD_ID).await.unwrap().native_id;
+    let messages_dir = fake_gemini
+        .path()
+        .join("antigravity-cli")
+        .join("brain")
+        .join(&old_native_id)
+        .join(".system_generated")
+        .join("messages");
+    let undelivered_dir = messages_dir.join("undelivered");
+    std::fs::create_dir_all(&undelivered_dir).unwrap();
+
+    // 写入有效转录（仅包含 turn1 与 turn2，不包含误发引导）
+    let logs_dir = transcript_logs_dir(fake_gemini.path(), &old_native_id);
+    write_jsonl_rows(
+        &logs_dir.join("transcript_full.jsonl"),
+        &[
+            json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-25T12:30:00Z", "content": "<USER_REQUEST>\n第一轮消息\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-25T12:30:02Z", "content": "回复1"
+            }),
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-25T12:31:24Z", "content": "<USER_REQUEST>\n增加规则\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-25T12:31:26Z", "content": "回复2"
+            }),
+        ],
+    );
+
+    // 构造 AGY-017 现场信箱：已读用户消息 + 误发未投递用户消息 + 系统重启通知 + 子智能体消息 + 无关文件
+    std::fs::write(
+        messages_dir.join("delivered-u1.json"),
+        serde_json::to_string(&json!({
+            "id": "delivered-u1", "sender": "user", "recipient": old_native_id,
+            "timestamp": "2026-12-25T12:31:24.000Z", "content": "增加规则"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        messages_dir.join("stale-steer.json"),
+        serde_json::to_string(&json!({
+            "id": "stale-steer", "sender": "user", "recipient": old_native_id,
+            "timestamp": "2026-12-25T12:32:11.931Z", "content": "另外，深度检查一下 0.2.0~0.2.1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(undelivered_dir.join("stale-steer.json"), b"").unwrap();
+    std::fs::write(
+        messages_dir.join("sys-restart.json"),
+        serde_json::to_string(&json!({
+            "id": "sys-restart", "sender": "system", "recipient": old_native_id,
+            "timestamp": "2026-12-25T12:32:33.262Z", "content": "Session restarted"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(undelivered_dir.join("sys-restart.json"), b"").unwrap();
+    std::fs::write(
+        messages_dir.join("subagent-msg.json"),
+        serde_json::to_string(&json!({
+            "id": "subagent-msg", "sender": "child-subagent-id", "recipient": old_native_id,
+            "timestamp": "2026-12-25T12:32:34.000Z", "content": "子智能体回报"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(undelivered_dir.join("subagent-msg.json"), b"").unwrap();
+    std::fs::write(messages_dir.join("read.json"), r#"{"delivered-u1":true}"#).unwrap();
+    std::fs::write(messages_dir.join("notes.txt"), "keep-me").unwrap();
+
+    // 在新宿主 `session/resume` 时即刻记录信箱中 stale-steer.json 是否已先于启动新宿主被清理。
+    let probe_out = fake_gemini.path().join("resume-mailbox-state.json");
+    let fake_exe = write_fake_node_wrapper(
+        fake_gemini.path(),
+        "fake-agy-mailbox",
+        &format!(
+            r#"const fs=require('fs'), readline=require('readline');
+const rl=readline.createInterface({{input:process.stdin,crlfDelay:Infinity}});
+rl.on('line',line=>{{
+  if(!line.trim())return;
+  const q=JSON.parse(line);
+  if(q.method==='initialize'){{
+    console.log(JSON.stringify({{jsonrpc:'2.0',id:q.id,result:{{
+      protocolVersion:1,
+      agentCapabilities:{{loadSession:true,sessionCapabilities:{{resume:{{}}}},promptCapabilities:{{image:true}}}}
+    }}}}));
+  }}else if(q.method==='session/resume'||q.method==='session/load'){{
+    fs.writeFileSync({probe}, JSON.stringify({{
+      staleBodyExists: fs.existsSync({stale_body}),
+      staleMarkerExists: fs.existsSync({stale_marker}),
+      sysExists: fs.existsSync({sys_body}),
+      subagentExists: fs.existsSync({sub_body}),
+    }}));
+    console.log(JSON.stringify({{jsonrpc:'2.0',id:q.id,result:{{sessionId:q.params.sessionId}}}}));
+  }}else if(q.method==='session/prompt'){{
+    console.log(JSON.stringify({{jsonrpc:'2.0',id:q.id,result:{{stopReason:'end_turn'}}}}));
+  }}else if(q.id!==undefined){{
+    console.log(JSON.stringify({{jsonrpc:'2.0',id:q.id,result:{{}}}}));
+  }}
+}});
+"#,
+            probe = serde_json::to_string(&probe_out.to_string_lossy().into_owned()).unwrap(),
+            stale_body = serde_json::to_string(
+                &messages_dir
+                    .join("stale-steer.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+            .unwrap(),
+            stale_marker = serde_json::to_string(
+                &undelivered_dir
+                    .join("stale-steer.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+            .unwrap(),
+            sys_body = serde_json::to_string(
+                &messages_dir
+                    .join("sys-restart.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+            .unwrap(),
+            sub_body = serde_json::to_string(
+                &messages_dir
+                    .join("subagent-msg.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+            .unwrap(),
+        ),
+    );
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+        c.config.executable = fake_exe.to_string_lossy().into_owned();
+        c.turns = vec![
+            json!({"id":"t-1","status":"completed","items":[{"id":"u-1","type":"userMessage","content":[{"type":"text","text":"第一轮消息"}]}]}),
+            json!({"id":"t-2","status":"completed","items":[{"id":"u-2","type":"userMessage","content":[{"type":"text","text":"增加规则"}]}]}),
+        ]
+        .into();
+        c.edit_history_head = "agy-head-mailbox".into();
+    }
+    *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(|_, _| {
+        Ok(rewind_tui::RewindOutcome::RewoundInPlace)
+    }));
+
+    let res = ag
+        .command(
+            "editMessage",
+            &json!({
+                "threadId": AUDIT_THREAD_ID,
+                "turnId": "t-2",
+                "messageId": "u-2",
+                "historyHead": "agy-head-mailbox",
+                "prompt": "增加规则（已改）"
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["edited"], true);
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
+
+    let observed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&probe_out).unwrap()).unwrap();
+    assert_eq!(
+        observed["staleBodyExists"], false,
+        "AGY-017：新宿主恢复前必须已清除未投递用户消息正文"
+    );
+    assert_eq!(
+        observed["staleMarkerExists"], false,
+        "AGY-017：新宿主恢复前必须已清除 undelivered 标记"
+    );
+    assert_eq!(observed["sysExists"], true, "系统重启通知必须完整保留");
+    assert_eq!(observed["subagentExists"], true, "子智能体消息必须完整保留");
+    assert!(
+        messages_dir.join("delivered-u1.json").exists(),
+        "已投递用户消息必须保留"
+    );
+    assert!(
+        undelivered_dir.join("sys-restart.json").exists(),
+        "系统通知 undelivered 标记必须保留"
+    );
+    assert!(
+        undelivered_dir.join("subagent-msg.json").exists(),
+        "子智能体 undelivered 标记必须保留"
+    );
+    assert!(messages_dir.join("notes.txt").exists(), "无关文件必须保留");
+
+    if let Some(live_rt) = ag.runtimes.lock().await.remove(AUDIT_THREAD_ID) {
+        live_rt.client.close().await;
+    }
+    rt.client.close().await;
+}

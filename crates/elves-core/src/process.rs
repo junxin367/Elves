@@ -54,22 +54,766 @@ pub fn apply_hidden_tokio_flags(command: &mut tokio::process::Command) {
     let _ = command;
 }
 
-/// 为需要脱离 Harness 作业对象存活的持久化后台服务（如私有 Codex app-server）
-/// 切换 `CREATE_BREAKAWAY_FROM_JOB`，同时无论启用或回退都始终保留 `CREATE_NO_WINDOW`。
-#[allow(clippy::disallowed_methods)]
-pub fn set_hidden_tokio_breakaway(command: &mut tokio::process::Command, breakaway: bool) {
+/// 受控隔离句柄白名单子进程的单个标准流配置。
+pub enum IsolatedStdio {
+    /// 重定向至空设备（Windows: `NUL`，非 Windows: `/dev/null`）。
+    Null,
+    /// 创建匿名管道：对 `stdin` 父进程获得写端，对 `stdout`/`stderr` 父进程获得读端。
+    Piped,
+    /// 将已有打开的本地文件作为子进程对应标准流；Windows 下经 `DuplicateHandle` 生成临时可继承副本写入 `HANDLE_LIST`。
+    File(std::fs::File),
+}
+
+/// 脱离作业/隔离句柄白名单后台子进程启动配置。
+///
+/// 用户要求（AGY-018）：Windows 下硬编码强制 `CREATE_NO_WINDOW` 并通过 `STARTUPINFOEXW` +
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 仅向子进程透传显式声明的标准流句柄，绝不继承父进程内任何其他
+/// 并发管道写端句柄，且不对外暴露裸 creation flags 参数。
+pub struct DetachedSpawnOptions {
+    pub stdin: IsolatedStdio,
+    pub stdout: IsolatedStdio,
+    pub stderr: IsolatedStdio,
+    /// 是否启用脱离当前作业对象（Windows `CREATE_BREAKAWAY_FROM_JOB`）；
+    /// 遇 `ERROR_ACCESS_DENIED (5)` 时自动去掉 breakaway 并保留 `CREATE_NO_WINDOW` 与 `HANDLE_LIST` 重试一次。
+    pub breakaway: bool,
+    /// `DetachedChild` 释放时是否终止子进程；持久化后台服务应传 `false`。
+    pub kill_on_drop: bool,
+}
+
+/// 经 [`spawn_hidden_detached`] / [`spawn_hidden_detached_from_tokio`] 启动的受控后台子进程句柄。
+pub struct DetachedChild {
+    pid: u32,
+    #[cfg(windows)]
+    process_handle: std::os::windows::io::OwnedHandle,
+    #[cfg(not(windows))]
+    inner: std::process::Child,
+    exited: Option<std::process::ExitStatus>,
+    kill_on_drop: bool,
+    breakaway_fallback_error: Option<String>,
+    pub stdin: Option<std::io::PipeWriter>,
+    pub stdout: Option<std::io::PipeReader>,
+    pub stderr: Option<std::io::PipeReader>,
+}
+
+impl DetachedChild {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// 若 `breakaway = true` 首次因 `ERROR_ACCESS_DENIED` 回退为非 breakaway 启动成功，返回首次拒绝原因。
+    pub fn breakaway_fallback_error(&self) -> Option<&str> {
+        self.breakaway_fallback_error.as_deref()
+    }
+
+    #[cfg(windows)]
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.wait_timeout(std::time::Duration::ZERO)
+    }
+
+    #[cfg(not(windows))]
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(status) = self.exited {
+            return Ok(Some(status));
+        }
+        if let Some(status) = self.inner.try_wait()? {
+            self.exited = Some(status);
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    fn wait_object_for_status(
+        &mut self,
+        timeout_ms: u32,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ExitStatusExt;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        if let Some(status) = self.exited {
+            return Ok(Some(status));
+        }
+        let handle = HANDLE(self.process_handle.as_raw_handle());
+        let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        if wait == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        if wait != WAIT_OBJECT_0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut code = 0u32;
+        unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(win32_err_to_io)?;
+        let status = std::process::ExitStatus::from_raw(code);
+        self.exited = Some(status);
+        Ok(Some(status))
+    }
+
+    #[cfg(windows)]
+    pub fn wait_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        self.wait_object_for_status(millis)
+    }
+
+    #[cfg(not(windows))]
+    pub fn wait_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(status) = self.try_wait()? {
+            return Ok(Some(status));
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        use windows::Win32::System::Threading::INFINITE;
+
+        drop(self.stdin.take());
+        self.wait_object_for_status(INFINITE)?
+            .ok_or_else(|| std::io::Error::other("无限等待子进程退出意外返回超时"))
+    }
+
+    #[cfg(not(windows))]
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        drop(self.stdin.take());
+        if let Some(status) = self.exited {
+            return Ok(status);
+        }
+        let status = self.inner.wait()?;
+        self.exited = Some(status);
+        Ok(status)
+    }
+
+    #[cfg(windows)]
+    pub fn start_kill(&mut self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::TerminateProcess;
+
+        if self.exited.is_some() {
+            return Ok(());
+        }
+        let handle = HANDLE(self.process_handle.as_raw_handle());
+        if let Err(err) = unsafe { TerminateProcess(handle, 1) } {
+            if self.try_wait()?.is_some() {
+                return Ok(());
+            }
+            return Err(win32_err_to_io(err));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_kill(&mut self) -> std::io::Result<()> {
+        if self.exited.is_some() {
+            return Ok(());
+        }
+        self.inner.kill()
+    }
+
+    /// 并发读取 `stdout` / `stderr` 并等待子进程退出（避免双管道缓冲区写满死锁）。
+    pub fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        use std::io::Read;
+
+        fn spawn_reader(
+            pipe: Option<std::io::PipeReader>,
+        ) -> Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> {
+            pipe.map(|mut reader| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf)?;
+                    Ok(buf)
+                })
+            })
+        }
+
+        fn join_reader(
+            handle: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+            label: &str,
+        ) -> std::io::Result<Vec<u8>> {
+            match handle {
+                Some(h) => h
+                    .join()
+                    .map_err(|_| std::io::Error::other(format!("{label} 读取线程异常")))?,
+                None => Ok(Vec::new()),
+            }
+        }
+
+        drop(self.stdin.take());
+        let out_thread = spawn_reader(self.stdout.take());
+        let err_thread = spawn_reader(self.stderr.take());
+        let status = self.wait()?;
+        let stdout = join_reader(out_thread, "stdout")?;
+        let stderr = join_reader(err_thread, "stderr")?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+impl Drop for DetachedChild {
+    fn drop(&mut self) {
+        if self.kill_on_drop && self.exited.is_none() {
+            let _ = self.start_kill();
+            #[cfg(not(windows))]
+            let _ = self.inner.try_wait();
+        }
+    }
+}
+
+/// 启动受控隔离句柄白名单的无窗口后台子进程（接收 `&std::process::Command` 的程序、参数、环境与工作目录）。
+///
+/// 用户要求（AGY-018）：Windows 下通过 `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` +
+/// `CreateProcessW` 强制携带 `CREATE_NO_WINDOW`，仅透传 `options` 显式指定的 `stdin`/`stdout`/`stderr`
+/// 句柄，确保父进程内任何其他并发可继承管道句柄 0 继承。
+pub fn spawn_hidden_detached(
+    command: &std::process::Command,
+    options: DetachedSpawnOptions,
+) -> std::io::Result<DetachedChild> {
     #[cfg(windows)]
     {
-        let flags = if breakaway {
-            crate::windows_create_hidden_process()
-                | crate::windows_integration::CREATE_BREAKAWAY_FROM_JOB
-        } else {
-            crate::windows_create_hidden_process()
-        };
-        command.creation_flags(flags);
+        spawn_windows_detached(command, options)
     }
     #[cfg(not(windows))]
-    let _ = (command, breakaway);
+    {
+        spawn_unix_detached(command, options)
+    }
+}
+
+/// [`spawn_hidden_detached`] 的 Tokio 命令便捷包装：直接读取 `command.as_std()` 的程序、参数、环境与工作目录。
+pub fn spawn_hidden_detached_from_tokio(
+    command: &tokio::process::Command,
+    options: DetachedSpawnOptions,
+) -> std::io::Result<DetachedChild> {
+    spawn_hidden_detached(command.as_std(), options)
+}
+
+#[cfg(windows)]
+fn win32_err_to_io(err: windows::core::Error) -> std::io::Error {
+    match windows::Win32::Foundation::WIN32_ERROR::from_error(&err) {
+        Some(win32) => std::io::Error::from_raw_os_error(win32.0 as i32),
+        None => std::io::Error::other(err),
+    }
+}
+
+#[cfg(windows)]
+fn append_windows_arg(cmd_line: &mut Vec<u16>, arg: &OsStr) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "子进程命令行参数不得包含 NUL 字符",
+        ));
+    }
+    let needs_quotes = wide.is_empty()
+        || wide
+            .iter()
+            .any(|&ch| ch == b' ' as u16 || ch == b'\t' as u16 || ch == b'"' as u16);
+    if !needs_quotes {
+        cmd_line.extend_from_slice(&wide);
+        return Ok(());
+    }
+    cmd_line.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for ch in wide {
+        if ch == b'\\' as u16 {
+            backslashes += 1;
+        } else if ch == b'"' as u16 {
+            cmd_line.resize(cmd_line.len() + backslashes * 2 + 1, b'\\' as u16);
+            cmd_line.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            if backslashes > 0 {
+                cmd_line.resize(cmd_line.len() + backslashes, b'\\' as u16);
+                backslashes = 0;
+            }
+            cmd_line.push(ch);
+        }
+    }
+    if backslashes > 0 {
+        cmd_line.resize(cmd_line.len() + backslashes * 2, b'\\' as u16);
+    }
+    cmd_line.push(b'"' as u16);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn build_windows_command_line(command: &std::process::Command) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MAX_CREATE_PROCESS_CMD_UTF16: usize = 32_767;
+    let program_wide: Vec<u16> = command.get_program().encode_wide().collect();
+    if program_wide.is_empty() || program_wide.contains(&0) || program_wide.contains(&(b'"' as u16))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "子进程可执行路径为空或包含非法字符",
+        ));
+    }
+    let mut cmd_line = Vec::with_capacity(program_wide.len() + 64);
+    cmd_line.push(b'"' as u16);
+    cmd_line.extend_from_slice(&program_wide);
+    cmd_line.push(b'"' as u16);
+    for arg in command.get_args() {
+        cmd_line.push(b' ' as u16);
+        append_windows_arg(&mut cmd_line, arg)?;
+    }
+    cmd_line.push(0);
+    if cmd_line.len() > MAX_CREATE_PROCESS_CMD_UTF16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Windows CreateProcessW 命令行超过 32767 UTF-16 字符上限（实际 {}）",
+                cmd_line.len()
+            ),
+        ));
+    }
+    Ok(cmd_line)
+}
+
+#[cfg(windows)]
+fn build_windows_env_block(command: &std::process::Command) -> std::io::Result<Option<Vec<u16>>> {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+
+    let overrides: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let upper_key = |raw: &OsStr| -> Vec<u16> {
+        raw.to_string_lossy()
+            .to_uppercase()
+            .encode_utf16()
+            .collect()
+    };
+    let mut merged: BTreeMap<Vec<u16>, (OsString, OsString)> = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        merged.insert(upper_key(&k), (k, v));
+    }
+    for (k, v) in overrides {
+        let k_wide: Vec<u16> = k.encode_wide().collect();
+        if k_wide.is_empty() || k_wide.contains(&0) || k_wide.contains(&(b'=' as u16)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "子进程环境变量名无效",
+            ));
+        }
+        let key_norm = upper_key(k);
+        match v {
+            Some(val) => {
+                if val.encode_wide().any(|ch| ch == 0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "子进程环境变量值不得包含 NUL 字符",
+                    ));
+                }
+                merged.insert(key_norm, (k.to_os_string(), val.to_os_string()));
+            }
+            None => {
+                merged.remove(&key_norm);
+            }
+        }
+    }
+    let mut block = Vec::with_capacity(4096);
+    for (_, (k, v)) in merged {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
+}
+
+#[cfg(windows)]
+fn spawn_windows_detached(
+    command: &std::process::Command,
+    options: DetachedSpawnOptions,
+) -> std::io::Result<DetachedChild> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{
+        BOOL, CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
+
+    struct OwnedWinHandle(HANDLE);
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ProcThreadAttrList {
+        _storage: Vec<usize>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.ptr);
+            }
+        }
+    }
+
+    let cmd_line_template = build_windows_command_line(command)?;
+    let env_block = build_windows_env_block(command)?;
+    let cwd_wide = match command.get_current_dir() {
+        Some(dir) => {
+            let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "子进程工作目录不得包含 NUL 字符",
+                ));
+            }
+            wide.push(0);
+            Some(wide)
+        }
+        None => None,
+    };
+
+    let mut temp_handles: Vec<OwnedWinHandle> = Vec::with_capacity(4);
+    let mut temp_pipe_readers: Vec<std::io::PipeReader> = Vec::new();
+    let mut temp_pipe_writers: Vec<std::io::PipeWriter> = Vec::new();
+    let mut shared_nul: Option<HANDLE> = None;
+
+    let open_nul = |shared_nul: &mut Option<HANDLE>,
+                    temp_handles: &mut Vec<OwnedWinHandle>|
+     -> std::io::Result<HANDLE> {
+        if let Some(h) = *shared_nul {
+            return Ok(h);
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: BOOL(1),
+        };
+        let handle = unsafe {
+            CreateFileW(
+                w!("NUL"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                Some(&sa),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(win32_err_to_io)?;
+        *shared_nul = Some(handle);
+        temp_handles.push(OwnedWinHandle(handle));
+        Ok(handle)
+    };
+
+    let duplicate_inheritable_file =
+        |file: std::fs::File, temp_handles: &mut Vec<OwnedWinHandle>| -> std::io::Result<HANDLE> {
+            let mut dup = HANDLE::default();
+            let current = unsafe { GetCurrentProcess() };
+            unsafe {
+                DuplicateHandle(
+                    current,
+                    HANDLE(file.as_raw_handle()),
+                    current,
+                    &mut dup,
+                    0,
+                    true,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .map_err(win32_err_to_io)?;
+            drop(file);
+            temp_handles.push(OwnedWinHandle(dup));
+            Ok(dup)
+        };
+
+    let mut parent_stdin: Option<std::io::PipeWriter> = None;
+    let stdin_handle = match options.stdin {
+        IsolatedStdio::Null => open_nul(&mut shared_nul, &mut temp_handles)?,
+        IsolatedStdio::Piped => {
+            let (reader, writer) = std::io::pipe()?;
+            let h = HANDLE(reader.as_raw_handle());
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                .map_err(win32_err_to_io)?;
+            temp_pipe_readers.push(reader);
+            parent_stdin = Some(writer);
+            h
+        }
+        IsolatedStdio::File(file) => duplicate_inheritable_file(file, &mut temp_handles)?,
+    };
+
+    let mut prepare_output =
+        |stdio: IsolatedStdio| -> std::io::Result<(HANDLE, Option<std::io::PipeReader>)> {
+            match stdio {
+                IsolatedStdio::Null => Ok((open_nul(&mut shared_nul, &mut temp_handles)?, None)),
+                IsolatedStdio::Piped => {
+                    let (reader, writer) = std::io::pipe()?;
+                    let h = HANDLE(writer.as_raw_handle());
+                    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                        .map_err(win32_err_to_io)?;
+                    temp_pipe_writers.push(writer);
+                    Ok((h, Some(reader)))
+                }
+                IsolatedStdio::File(file) => {
+                    Ok((duplicate_inheritable_file(file, &mut temp_handles)?, None))
+                }
+            }
+        };
+
+    let (stdout_handle, parent_stdout) = prepare_output(options.stdout)?;
+    let (stderr_handle, parent_stderr) = prepare_output(options.stderr)?;
+
+    // 按裸句柄值去重，防止同一句柄（如共用 NUL）重复出现在 HANDLE_LIST 导致 UpdateProcThreadAttribute 报错。
+    let mut unique_handles: Vec<HANDLE> = Vec::with_capacity(3);
+    for handle in [stdin_handle, stdout_handle, stderr_handle] {
+        if !unique_handles.iter().any(|existing| existing.0 == handle.0) {
+            unique_handles.push(handle);
+        }
+    }
+
+    let mut attr_size = 0usize;
+    let _ = unsafe {
+        InitializeProcThreadAttributeList(
+            LPPROC_THREAD_ATTRIBUTE_LIST::default(),
+            1,
+            0,
+            &mut attr_size,
+        )
+    };
+    if attr_size == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let words = attr_size.div_ceil(std::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    let attr_ptr = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast::<c_void>());
+    unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) }
+        .map_err(win32_err_to_io)?;
+    let attr_guard = ProcThreadAttrList {
+        _storage: storage,
+        ptr: attr_ptr,
+    };
+    unsafe {
+        UpdateProcThreadAttribute(
+            attr_guard.ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            Some(unique_handles.as_ptr().cast::<c_void>()),
+            unique_handles.len() * std::mem::size_of::<HANDLE>(),
+            None,
+            None,
+        )
+    }
+    .map_err(win32_err_to_io)?;
+
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: stdin_handle,
+            hStdOutput: stdout_handle,
+            hStdError: stderr_handle,
+            ..Default::default()
+        },
+        lpAttributeList: attr_guard.ptr,
+    };
+
+    // 硬编码强制携带 CREATE_NO_WINDOW 与 EXTENDED_STARTUPINFO_PRESENT（启用 HANDLE_LIST 白名单）。
+    let base_flags = CREATE_NO_WINDOW
+        | EXTENDED_STARTUPINFO_PRESENT
+        | if env_block.is_some() {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
+    let env_ptr = env_block.as_ref().map(|buf| buf.as_ptr().cast::<c_void>());
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+
+    let invoke_create = |flags: PROCESS_CREATION_FLAGS| -> std::io::Result<PROCESS_INFORMATION> {
+        let mut cmd_buf = cmd_line_template.clone();
+        let mut pi = PROCESS_INFORMATION::default();
+        // 使用完整 `STARTUPINFOEXW` 对象的裸指针地址转换（而非子字段借用 `&startup.StartupInfo`），
+        // 避免 Stacked/Tree Borrows 子对象 provenance 越界与 MIR SROA 裁掉 `lpAttributeList` 的 UB。
+        let startup_info_ptr = std::ptr::addr_of!(startup).cast::<STARTUPINFOW>();
+        unsafe {
+            CreateProcessW(
+                PCWSTR::null(),
+                PWSTR(cmd_buf.as_mut_ptr()),
+                None,
+                None,
+                true,
+                flags,
+                env_ptr,
+                cwd_ptr,
+                startup_info_ptr,
+                &mut pi,
+            )
+        }
+        .map_err(win32_err_to_io)?;
+        Ok(pi)
+    };
+
+    let mut breakaway_fallback_error = None;
+    let first_flags = if options.breakaway {
+        base_flags | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        base_flags
+    };
+    let pi = match invoke_create(first_flags) {
+        Ok(pi) => pi,
+        Err(err)
+            if options.breakaway && err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) =>
+        {
+            breakaway_fallback_error = Some(err.to_string());
+            // 回退重试仍强制携带 CREATE_NO_WINDOW 与 PROC_THREAD_ATTRIBUTE_HANDLE_LIST。
+            invoke_create(base_flags)?
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !pi.hThread.is_invalid() {
+        unsafe {
+            let _ = CloseHandle(pi.hThread);
+        }
+    }
+    let process_handle = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
+
+    // 子进程已创建，显式释放属性列表与全部父侧临时子端句柄，避免滞留管道写端或 NUL/文件副本。
+    drop(attr_guard);
+    drop(unique_handles);
+    drop(temp_pipe_readers);
+    drop(temp_pipe_writers);
+    drop(temp_handles);
+
+    Ok(DetachedChild {
+        pid: pi.dwProcessId,
+        process_handle,
+        exited: None,
+        kill_on_drop: options.kill_on_drop,
+        breakaway_fallback_error,
+        stdin: parent_stdin,
+        stdout: parent_stdout,
+        stderr: parent_stderr,
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_unix_detached(
+    command: &std::process::Command,
+    options: DetachedSpawnOptions,
+) -> std::io::Result<DetachedChild> {
+    let mut cmd = hidden_command(command.get_program());
+    cmd.args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in command.get_envs() {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+
+    let mut parent_stdin = None;
+    match options.stdin {
+        IsolatedStdio::Null => {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        IsolatedStdio::Piped => {
+            let (reader, writer) = std::io::pipe()?;
+            cmd.stdin(std::process::Stdio::from(reader));
+            parent_stdin = Some(writer);
+        }
+        IsolatedStdio::File(file) => {
+            cmd.stdin(std::process::Stdio::from(file));
+        }
+    }
+
+    let mut parent_stdout = None;
+    match options.stdout {
+        IsolatedStdio::Null => {
+            cmd.stdout(std::process::Stdio::null());
+        }
+        IsolatedStdio::Piped => {
+            let (reader, writer) = std::io::pipe()?;
+            cmd.stdout(std::process::Stdio::from(writer));
+            parent_stdout = Some(reader);
+        }
+        IsolatedStdio::File(file) => {
+            cmd.stdout(std::process::Stdio::from(file));
+        }
+    }
+
+    let mut parent_stderr = None;
+    match options.stderr {
+        IsolatedStdio::Null => {
+            cmd.stderr(std::process::Stdio::null());
+        }
+        IsolatedStdio::Piped => {
+            let (reader, writer) = std::io::pipe()?;
+            cmd.stderr(std::process::Stdio::from(writer));
+            parent_stderr = Some(reader);
+        }
+        IsolatedStdio::File(file) => {
+            cmd.stderr(std::process::Stdio::from(file));
+        }
+    }
+
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    Ok(DetachedChild {
+        pid,
+        inner: child,
+        exited: None,
+        kill_on_drop: options.kill_on_drop,
+        breakaway_fallback_error: None,
+        stdin: parent_stdin,
+        stdout: parent_stdout,
+        stderr: parent_stderr,
+    })
 }
 
 /// 显式可见交互命令构造器：仅用于用户主动触发的可见应用、默认浏览器、资源管理器或交互终端
@@ -936,5 +1680,408 @@ mod tests {
                 assert!(callback_pids.is_empty(), "{}", case.name);
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn make_inheritable_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        let (rx, tx) = std::io::pipe().expect("创建匿名管道失败");
+        unsafe {
+            SetHandleInformation(
+                HANDLE(tx.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAG_INHERIT,
+            )
+            .expect("设置管道写端可继承失败");
+        }
+        (rx, tx)
+    }
+
+    #[cfg(windows)]
+    fn read_pipe_eof_within(
+        mut pipe_rx: std::io::PipeReader,
+        timeout: Duration,
+    ) -> Result<std::io::Result<usize>, std::sync::mpsc::RecvTimeoutError> {
+        use std::io::Read;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let _ = tx.send(pipe_rx.read(&mut buf));
+        });
+        let received = rx.recv_timeout(timeout);
+        if received.is_ok() {
+            let _ = reader_thread.join();
+        }
+        received
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_breakaway_process_does_not_inherit_unrelated_pipe_writer() {
+        for breakaway in [true, false] {
+            // 模拟外层 `cargo test | Tee-Object` 或并发 `wsl.exe` 管道：将写端标记为可继承。
+            let (pipe_rx, pipe_tx) = make_inheritable_pipe();
+
+            let dir = tempfile::tempdir().expect("创建临时目录失败");
+            let stderr_file = std::fs::File::create(dir.path().join("child.stderr.log"))
+                .expect("创建 stderr 日志文件失败");
+
+            let mut cmd = hidden_command("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            let mut child = spawn_hidden_detached(
+                &cmd,
+                DetachedSpawnOptions {
+                    stdin: IsolatedStdio::Null,
+                    stdout: IsolatedStdio::Null,
+                    stderr: IsolatedStdio::File(stderr_file),
+                    breakaway,
+                    kill_on_drop: false,
+                },
+            )
+            .expect("启动受控脱离作业测试子进程失败");
+
+            // 父侧立即关闭管道写端；子进程因 HANDLE_LIST 白名单隔离未继承无关管道，
+            // 读端必须在 < 200ms 内立即收到 EOF（0 字节）。
+            drop(pipe_tx);
+
+            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(200));
+            // 无论断言成功与否，均先干净终止并回收测试子进程防残留。
+            let _ = child.start_kill();
+            let _ = child.wait();
+
+            let bytes = received
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "breakaway={breakaway}: 脱离作业子进程错误继承了无关可继承管道写端，父侧 drop(pipe_tx) 后 200ms 内未收到 EOF"
+                    )
+                })
+                .expect("读取匿名管道失败");
+            assert_eq!(
+                bytes, 0,
+                "breakaway={breakaway}: 父侧关闭写端后读端应立即收到 EOF (0 字节)"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_line_quoting_and_env_block_preserve_special_chars_and_overrides() {
+        let mut cmd = hidden_command(r"C:\Program Files\Elves Test\demo.exe");
+        cmd.args([
+            "plain",
+            "",
+            "with space",
+            r#"quote "inside""#,
+            r"trailing\",
+            r#"slash\"quote"#,
+        ]);
+        let wide = build_windows_command_line(&cmd).expect("应构造合法 Windows 命令行");
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert_eq!(
+            text,
+            r#""C:\Program Files\Elves Test\demo.exe" plain "" "with space" "quote \"inside\"" trailing\ "slash\\\"quote""#
+        );
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 选择父进程真实已存在的非关键环境变量（Windows 下恒存在 `COMPUTERNAME`），以小写形态调用 `env_remove`，
+        // 验证 Windows 大小写不敏感移除真正生效，而非对本就不存在的键产生假绿断言。
+        let existing_var_name = ["COMPUTERNAME", "USERNAME", "USERDOMAIN"]
+            .into_iter()
+            .find(|name| std::env::var_os(name).is_some())
+            .expect("Windows 测试环境应至少存在一个非关键系统环境变量");
+        let remove_key_lower = existing_var_name.to_ascii_lowercase();
+        let mut env_cmd = hidden_command("node");
+        env_cmd
+            .args([
+                "-e",
+                "const key = process.argv[1]; console.log(JSON.stringify({cwd:process.cwd(),keep:process.env.ELVES_TEST_DETACHED_KEEP||null,dropped:Object.prototype.hasOwnProperty.call(process.env, key)?process.env[key]:null,args:process.argv.slice(2)}));",
+                existing_var_name,
+                "plain",
+                "with space",
+                r#"quote "inside""#,
+                r"trailing\",
+                r#"slash\"quote"#,
+            ])
+            .current_dir(dir.path())
+            .env("ELVES_TEST_DETACHED_KEEP", "ok-value")
+            .env_remove(&remove_key_lower);
+        let output = spawn_hidden_detached(
+            &env_cmd,
+            DetachedSpawnOptions {
+                stdin: IsolatedStdio::Null,
+                stdout: IsolatedStdio::Piped,
+                stderr: IsolatedStdio::Piped,
+                breakaway: false,
+                kill_on_drop: true,
+            },
+        )
+        .expect("启动 node 测试子进程失败")
+        .wait_with_output()
+        .expect("等待 node 输出失败");
+        assert!(
+            output.status.success(),
+            "status={:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("解析子进程 JSON 输出失败");
+        assert_eq!(parsed["keep"], "ok-value");
+        assert!(
+            parsed["dropped"].is_null(),
+            "父进程已存在的环境变量 {existing_var_name} 经小写 env_remove({remove_key_lower}) 后不得传入子进程: {parsed:?}"
+        );
+        assert_eq!(
+            parsed["args"],
+            serde_json::json!([
+                "plain",
+                "with space",
+                r#"quote "inside""#,
+                r"trailing\",
+                r#"slash\"quote"#,
+            ])
+        );
+        let expected_dir = crate::normalized_fs_path_key(
+            &std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf()),
+        );
+        let actual_raw = PathBuf::from(parsed["cwd"].as_str().unwrap_or(""));
+        let actual_dir = crate::normalized_fs_path_key(
+            &std::fs::canonicalize(&actual_raw).unwrap_or(actual_raw),
+        );
+        assert_eq!(actual_dir, expected_dir, "子进程 current_dir 应精确匹配");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn differential_command_vs_detached_launcher_matches_argv_env_io_and_exit_code() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let work_dir = dir.path().join("中文 目录").join("子项");
+        std::fs::create_dir_all(&work_dir).expect("创建中文工作目录失败");
+        let existing_var_name = ["COMPUTERNAME", "USERNAME", "USERDOMAIN"]
+            .into_iter()
+            .find(|name| std::env::var_os(name).is_some())
+            .expect("应存在非关键系统环境变量");
+        let remove_key_lower = existing_var_name.to_ascii_lowercase();
+        let node_script = concat!(
+            "const code=Number(process.argv[1]); const key=process.argv[2]; let inp='';",
+            "process.stdin.setEncoding('utf8'); process.stdin.on('data',c=>inp+=c);",
+            "process.stdin.on('end',()=>{",
+            "process.stderr.write('stderr:中文错误:'+code+'\\n');",
+            "console.log(JSON.stringify({cwd:process.cwd(),stdin:inp,keep:process.env.ELVES_DIFF_KEEP||null,cn:process.env.ELVES_DIFF_CN||null,dropped:Object.prototype.hasOwnProperty.call(process.env,key)?process.env[key]:null,args:process.argv.slice(3)}));",
+            "process.exit(code); });",
+        );
+        let test_args = [
+            "plain",
+            "",
+            "with space",
+            r#"quote "inside""#,
+            r"trailing\",
+            r#"slash\"quote"#,
+            "中文参数 含空格",
+        ];
+        let stdin_payload = "你好 stdin \"quoted\" \\ 端到端\n第二行";
+
+        for exit_code in [0i32, 23] {
+            let std_err_path = work_dir.join(format!("中文 日志-std-{exit_code}.log"));
+            let det_err_path = work_dir.join(format!("中文 日志-det-{exit_code}.log"));
+
+            let build_cmd = || {
+                let mut c = hidden_command("node");
+                c.arg("-e")
+                    .arg(node_script)
+                    .arg(exit_code.to_string())
+                    .arg(existing_var_name)
+                    .args(test_args)
+                    .current_dir(&work_dir)
+                    .env("ELVES_DIFF_KEEP", "value-1")
+                    .env("ELVES_DIFF_CN", "中文环境变量值")
+                    .env_remove(&remove_key_lower);
+                c
+            };
+
+            // 1) 标准库 Command 基准执行
+            let std_err_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&std_err_path)
+                .unwrap();
+            let mut std_cmd = build_cmd();
+            let mut std_child = std_cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(std_err_file))
+                .spawn()
+                .expect("标准库 Command 启动失败");
+            std_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin_payload.as_bytes())
+                .unwrap();
+            let std_out = std_child.wait_with_output().unwrap();
+            let std_json: serde_json::Value = serde_json::from_slice(&std_out.stdout).unwrap();
+            let std_stderr_bytes = std::fs::read(&std_err_path).unwrap();
+
+            // 2) 新 CreateProcessW + HANDLE_LIST 启动器执行
+            let det_err_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&det_err_path)
+                .unwrap();
+            let det_cmd = build_cmd();
+            let mut det_child = spawn_hidden_detached(
+                &det_cmd,
+                DetachedSpawnOptions {
+                    stdin: IsolatedStdio::Piped,
+                    stdout: IsolatedStdio::Piped,
+                    stderr: IsolatedStdio::File(det_err_file),
+                    breakaway: true,
+                    kill_on_drop: true,
+                },
+            )
+            .expect("spawn_hidden_detached 启动失败");
+            let mut det_stdin = det_child.stdin.take().unwrap();
+            det_stdin.write_all(stdin_payload.as_bytes()).unwrap();
+            drop(det_stdin);
+            let det_out = det_child.wait_with_output().unwrap();
+            let det_json: serde_json::Value = serde_json::from_slice(&det_out.stdout).unwrap();
+            let det_stderr_bytes = std::fs::read(&det_err_path).unwrap();
+
+            assert_eq!(
+                det_out.status.code(),
+                std_out.status.code(),
+                "exit_code={exit_code} 退出码必须与标准库完全一致"
+            );
+            assert_eq!(
+                det_json, std_json,
+                "exit_code={exit_code} 命令行参数、中文 cwd、stdin、环境变量增删必须与标准库完全等价"
+            );
+            assert_eq!(
+                det_stderr_bytes, std_stderr_bytes,
+                "exit_code={exit_code} 中文路径 stderr 文件重定向内容必须与标准库逐字节等价"
+            );
+            assert_eq!(det_json["cn"], "中文环境变量值");
+            assert!(det_json["dropped"].is_null());
+            assert_eq!(det_json["stdin"], stdin_payload);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_breakaway_error_access_denied_falls_back_preserving_no_window_and_handle_list() {
+        use windows::Win32::Foundation::{CloseHandle, HWND};
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        const STAGE_VAR: &str = "ELVES_TEST_BREAKAWAY_DENIED_STAGE";
+        const TEST_NAME: &str = "process::tests::detached_breakaway_error_access_denied_falls_back_preserving_no_window_and_handle_list";
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> HWND;
+        }
+
+        let stage = std::env::var(STAGE_VAR).unwrap_or_default();
+        if stage == "leaf" {
+            assert!(
+                unsafe { GetConsoleWindow() }.is_invalid(),
+                "ERROR_ACCESS_DENIED 回退重试后子进程仍必须无控制台窗口"
+            );
+            println!("fallback-leaf-no-console-ok");
+            std::process::exit(0);
+        }
+
+        if stage == "restricted_child" {
+            // 默认 Job Object 不启用 JOB_OBJECT_LIMIT_BREAKAWAY_OK：
+            // 将本进程纳入该受限嵌套 Job 后，CreateProcessW(..., CREATE_BREAKAWAY_FROM_JOB) 必返 OS ERROR_ACCESS_DENIED (5)。
+            let job = unsafe { CreateJobObjectW(None, None) }.expect("CreateJobObjectW 失败");
+            unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) }
+                .expect("AssignProcessToJobObject 失败");
+
+            let (pipe_rx, pipe_tx) = make_inheritable_pipe();
+
+            let mut sleeper_cmd = hidden_command("ping");
+            sleeper_cmd.args(["-n", "30", "127.0.0.1"]);
+            let mut sleeper = spawn_hidden_detached(
+                &sleeper_cmd,
+                DetachedSpawnOptions {
+                    stdin: IsolatedStdio::Null,
+                    stdout: IsolatedStdio::Null,
+                    stderr: IsolatedStdio::Null,
+                    breakaway: true,
+                    kill_on_drop: true,
+                },
+            )
+            .expect("受限 Job 内 breakaway 回退重试应成功启动子进程");
+            assert!(
+                sleeper.breakaway_fallback_error().is_some(),
+                "受限 Job 内必须真实触发 ERROR_ACCESS_DENIED (5) 并记录 breakaway_fallback_error"
+            );
+            drop(pipe_tx);
+
+            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(200));
+            let _ = sleeper.start_kill();
+            let _ = sleeper.wait();
+            let n = received
+                .expect("ERROR_ACCESS_DENIED 回退重试仍必须执行 HANDLE_LIST，200ms 内收到 EOF")
+                .expect("读取管道失败");
+            assert_eq!(n, 0);
+
+            let mut leaf_cmd = hidden_command(std::env::current_exe().unwrap());
+            leaf_cmd
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(STAGE_VAR, "leaf");
+            let leaf = spawn_hidden_detached(
+                &leaf_cmd,
+                DetachedSpawnOptions {
+                    stdin: IsolatedStdio::Null,
+                    stdout: IsolatedStdio::Piped,
+                    stderr: IsolatedStdio::Piped,
+                    breakaway: true,
+                    kill_on_drop: true,
+                },
+            )
+            .expect("受限 Job 内启动 leaf 子进程失败");
+            assert!(
+                leaf.breakaway_fallback_error().is_some(),
+                "leaf 启动同样应走 ERROR_ACCESS_DENIED 回退分支"
+            );
+            let leaf_out = leaf.wait_with_output().expect("等待 leaf 输出失败");
+            assert!(
+                leaf_out.status.success(),
+                "leaf 退出异常: status={:?}, stderr={}",
+                leaf_out.status,
+                String::from_utf8_lossy(&leaf_out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&leaf_out.stdout).contains("fallback-leaf-no-console-ok")
+            );
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            std::process::exit(0);
+        }
+
+        let output = hidden_command(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(STAGE_VAR, "restricted_child")
+            .stdin(Stdio::null())
+            .output()
+            .expect("启动受限 Job 子测试进程失败");
+        assert!(
+            output.status.success(),
+            "受限 Job ERROR_ACCESS_DENIED 回退验证失败: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

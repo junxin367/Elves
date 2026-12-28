@@ -222,6 +222,21 @@ static WSL_DETECT_APP_DATA_DIR_SCRIPT: crate::wsl_python::CachedScript =
         WSL_DETECT_APP_DATA_DIR_SCRIPT_SOURCE,
     );
 
+pub(super) fn classify_wsl_script_failure(
+    distribution: &str,
+    output: &crate::wsl_python::RunOutput,
+    record_non_system: bool,
+) -> Option<String> {
+    super::wsl_lifecycle::classify_and_record_wsl_output(
+        distribution,
+        output.status,
+        &output.stdout,
+        &output.stderr,
+        record_non_system,
+        |text| (!text.is_empty()).then(|| text.to_owned()),
+    )
+}
+
 /// 在目标 WSL 发行版与用户内只读检测指定原生会话归属的产品目录（归属优先级与 `detect_session_app_data_dir` 一致）。
 /// 供 Windows UNC 因非默认 Linux 用户目录权限（如 `0700`）无法直接读取时安全回退核验。
 pub(crate) async fn detect_wsl_session_app_data_dir(
@@ -273,15 +288,8 @@ pub(crate) async fn detect_wsl_session_app_data_dir(
             }
         };
     if !output.status.success() {
-        let detail = super::wsl_lifecycle::classify_and_record_wsl_output(
-            distribution,
-            output.status,
-            &output.stdout,
-            &output.stderr,
-            true,
-            |text| (!text.is_empty()).then(|| text.to_owned()),
-        )
-        .unwrap_or_else(|| format!("WSL 会话目录探测退出码 {:?}", output.status.code()));
+        let detail = classify_wsl_script_failure(distribution, &output, true)
+            .unwrap_or_else(|| format!("WSL 会话目录探测退出码 {:?}", output.status.code()));
         anyhow::bail!("{detail}");
     }
     super::wsl_lifecycle::record_wsl_success(distribution);
@@ -1354,24 +1362,14 @@ pub(super) async fn wsl_find_summary_children(
         }
         Err(_) => return None,
     };
-    let status = output.status;
-    let out_buf = output.stdout;
-    let err_buf = output.stderr;
-    if !status.success() {
-        if let Some(detail) = super::wsl_lifecycle::classify_and_record_wsl_output(
-            distribution,
-            status,
-            &out_buf,
-            &err_buf,
-            false,
-            |text| (!text.is_empty()).then(|| text.to_owned()),
-        ) {
+    if !output.status.success() {
+        if let Some(detail) = classify_wsl_script_failure(distribution, &output, false) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "antigravity.local_store_wsl_error",
                 json!({
                     "op": "subagent_tree",
                     "distribution": distribution,
-                    "statusCode": status.code(),
+                    "statusCode": output.status.code(),
                     "error": detail,
                 }),
             );
@@ -1379,7 +1377,7 @@ pub(super) async fn wsl_find_summary_children(
         return None;
     }
     super::wsl_lifecycle::record_wsl_success(distribution);
-    parse_wsl_summary_children_output(&out_buf, max_count, max_depth)
+    parse_wsl_summary_children_output(&output.stdout, max_count, max_depth)
 }
 
 pub(super) fn valid_wsl_username(user: &str) -> bool {
@@ -2277,6 +2275,7 @@ pub(crate) fn read_subagent_local_transcript(
 
 mod extensions;
 mod input_identity;
+pub(crate) mod mailbox;
 mod main_session_filter;
 mod occupancy;
 pub(super) use occupancy::safe_descendant_path_strict;

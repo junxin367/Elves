@@ -2710,18 +2710,29 @@ mod tests {
         assert!(!is_rewind_completed_prompt(spaced_picker));
     }
 
+    fn render_rewind_page(
+        selected_idx: Option<usize>,
+        items: &[(&str, &str)],
+        pagination: Option<&str>,
+    ) -> String {
+        let mut out = String::from("Rewind Conversation\n");
+        for (idx, (text, age)) in items.iter().enumerate() {
+            let prefix = if selected_idx == Some(idx) { ">" } else { " " };
+            out.push_str(&format!("{prefix} {text} ({age})\n"));
+        }
+        let cur_prefix = if selected_idx.is_none() { ">" } else { " " };
+        out.push_str(&format!("{cur_prefix} (current)\n"));
+        if let Some(page) = pagination {
+            out.push_str(&format!("  {page}\n"));
+        }
+        out.push_str("Keyboard: ↑/↓ Navigate  enter Select  esc Cancel");
+        out
+    }
+
     #[test]
     fn page_snapshot_resolves_multi_entry_neighbors_duplicates_and_closed_loop_steps() {
         let make_page = |selected_idx: Option<usize>, items: &[(&str, &str)]| -> String {
-            let mut out = String::from("Rewind Conversation\n");
-            for (idx, (text, age)) in items.iter().enumerate() {
-                let prefix = if selected_idx == Some(idx) { ">" } else { " " };
-                out.push_str(&format!("{prefix} {text} ({age})\n"));
-            }
-            let cur_prefix = if selected_idx.is_none() { ">" } else { " " };
-            out.push_str(&format!("{cur_prefix} (current)\n"));
-            out.push_str("  [38-45 of 45 items]\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel");
-            out
+            render_rewind_page(selected_idx, items, Some("[38-45 of 45 items]"))
         };
         let seven_items = [
             ("alpha first", "7m ago"),
@@ -3457,6 +3468,231 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
             }
             let ctrl_c_count = steps.iter().filter(|&&(b, _)| b == b"\x03").count();
             assert!(ctrl_c_count >= 2, "至少发送两次独立 Ctrl+C");
+        }
+    }
+
+    #[test]
+    fn page_snapshot_rejects_offset_mismatch_without_unambiguous_newer_anchor_or_current_boundary()
+    {
+        // 1) AGY-017 现场：面板仅 2 条且目标位于末条紧邻 `> (current)`，但 spec 认为后方仍有未落盘引导（expected_offset=2, newer=Some），
+        // 偏移失配且后邻在末尾缺失锚点，绝不能仅凭前邻单侧匹配盲目放行。
+        let agy017_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[("使用 /ego-browser", "2m ago"), ("增加规则", "1m ago")],
+            None,
+        ))
+        .page
+        .unwrap();
+        let agy017_spec = TargetSpec::new(
+            "增加规则",
+            2,
+            Some("使用 /ego-browser"),
+            Some("另外，深度检查一下"),
+        );
+        assert_eq!(
+            agy017_page.resolve_target(&agy017_spec),
+            TargetResolution::Mismatch("offset_or_neighbor_mismatch"),
+            "AGY-017：末尾缺失预期后邻锚点时不得仅凭前邻单侧放行"
+        );
+
+        // 2) 目标预期为末条（expected_offset=1, newer=None，后邻应为 `> (current)`），但面板后方多出一条未同步消息：
+        // 后邻不是 `> (current)`，绝不能凭前邻单侧匹配盲目回退并误删后方新轮次。
+        let extra_newer_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[
+                ("turn 1", "3m ago"),
+                ("turn 2", "2m ago"),
+                ("unexpected turn 3", "1m ago"),
+            ],
+            None,
+        ))
+        .page
+        .unwrap();
+        let expect_last_spec = TargetSpec::new("turn 2", 1, Some("turn 1"), None);
+        assert_eq!(
+            extra_newer_page.resolve_target(&expect_last_spec),
+            TargetResolution::Mismatch("offset_or_neighbor_mismatch"),
+            "目标预期紧邻 > (current) 但实际后邻不是 > (current) 时必须拒绝"
+        );
+
+        // 3) 多条同文且末尾候选缺少预期后邻锚点：不得仅凭前邻匹配误选末条。
+        let dup_missing_newer_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[
+                ("继续", "3m ago"),
+                ("修改登录", "2m ago"),
+                ("继续", "1m ago"),
+            ],
+            None,
+        ))
+        .page
+        .unwrap();
+        let dup_missing_newer_spec = TargetSpec::new("继续", 2, Some("修改登录"), Some("误发消息"));
+        assert!(
+            !matches!(
+                dup_missing_newer_page.resolve_target(&dup_missing_newer_spec),
+                TargetResolution::Resolved(_)
+            ),
+            "同文候选在末尾缺少预期后邻时必须拒绝盲放行"
+        );
+
+        // 4) 未分页首条但预期存在前邻：缺失前邻锚点时不得偏移纠偏放行。
+        let unpaginated_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[("turn 2", "2m ago"), ("turn 3", "1m ago")],
+            None,
+        ))
+        .page
+        .unwrap();
+        let missing_older_spec = TargetSpec::new("turn 2", 3, Some("turn 1"), Some("turn 3"));
+        assert_eq!(
+            unpaginated_page.resolve_target(&missing_older_spec),
+            TargetResolution::Mismatch("offset_or_neighbor_mismatch")
+        );
+
+        // 5) 合法可解释边界漂移：未分页首条（older=None）+ 后邻匹配 -> 放行；
+        //    分页页首（前邻确实翻出页顶）+ 后邻匹配 -> 放行；真实末条紧邻 `> (current)` -> 放行。
+        let first_drift_spec = TargetSpec::new("turn 2", 3, None, Some("turn 3"));
+        assert_eq!(
+            unpaginated_page.resolve_target(&first_drift_spec),
+            TargetResolution::Resolved(0)
+        );
+        let paginated_top = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[
+                ("turn 38", "3m ago"),
+                ("turn 39", "2m ago"),
+                ("turn 40", "1m ago"),
+            ],
+            Some("[38-41 of 41 items]"),
+        ))
+        .page
+        .unwrap();
+        let top_drift_spec = TargetSpec::new("turn 38", 4, Some("turn 37"), Some("turn 39"));
+        assert_eq!(
+            paginated_top.resolve_target(&top_drift_spec),
+            TargetResolution::Resolved(0)
+        );
+        let valid_last_spec = TargetSpec::new("turn 40", 1, Some("turn 39"), None);
+        assert_eq!(
+            paginated_top.resolve_target(&valid_last_spec),
+            TargetResolution::Resolved(2)
+        );
+    }
+
+    #[test]
+    fn page_snapshot_liveness_and_metamorphic_invariants() {
+        let base_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[
+                ("turn 38", "3m ago"),
+                ("turn 39", "2m ago"),
+                ("turn 40", "1m ago"),
+            ],
+            Some("[38-41 of 41 items]"),
+        ))
+        .page
+        .unwrap();
+
+        // Liveness：存在合法前邻且核实紧邻 `> (current)` 时，即使 expected_offset 发生漂移也应放行。
+        let drifted_last_anchored = TargetSpec::new("turn 40", 2, Some("turn 39"), None);
+        assert_eq!(
+            base_page.resolve_target(&drifted_last_anchored),
+            TargetResolution::Resolved(2),
+            "合法前邻命中且后邻确为 > (current) 的偏移回退应保持放行"
+        );
+        // Safety 对照：无前邻文本锚点（仅单条/页顶翻出）且偏移漂移时不得盲目放行。
+        let single_page =
+            PageSnapshot::inspect(&render_rewind_page(None, &[("唯一消息", "1m ago")], None))
+                .page
+                .unwrap();
+        assert_eq!(
+            single_page.resolve_target(&TargetSpec::new("唯一消息", 2, None, None)),
+            TargetResolution::Mismatch("offset_or_neighbor_mismatch"),
+            "缺少任何文本邻域锚点且偏移失配时必须拒绝"
+        );
+        // Safety 对照：偏移一致但声明前邻在 ConPTY 半帧中仅渲染出前缀（has_age=false）时必须返回 Incomplete 等待下一帧。
+        let half_page = PageSnapshot {
+            entries: vec![
+                picker::PageEntry {
+                    index: 0,
+                    offset_from_current: 2,
+                    gutter: 2,
+                    label: "turn 39".into(),
+                    has_age: false,
+                },
+                picker::PageEntry {
+                    index: 1,
+                    offset_from_current: 1,
+                    gutter: 2,
+                    label: "turn 40".into(),
+                    has_age: true,
+                },
+            ],
+            focused: FocusedSlot::Current,
+            gutter: 2,
+            total: None,
+            range_start: None,
+            range_end: None,
+        };
+        assert_eq!(
+            half_page.resolve_target(&TargetSpec::new(
+                "turn 40",
+                1,
+                Some("turn 39 full prompt"),
+                None
+            )),
+            TargetResolution::Incomplete("partial_entry"),
+            "已声明前邻处于半帧渲染时必须等待下一帧而不得提前放行"
+        );
+
+        // 蜕变关系 MR-4a：在双侧锚定目标之前增删无关早期条目，不改变目标解析结果（同一条文本）。
+        let extended_page = PageSnapshot::inspect(&render_rewind_page(
+            None,
+            &[
+                ("turn 36", "5m ago"),
+                ("turn 37", "4m ago"),
+                ("turn 38", "3m ago"),
+                ("turn 39", "2m ago"),
+                ("turn 40", "1m ago"),
+            ],
+            Some("[36-41 of 41 items]"),
+        ))
+        .page
+        .unwrap();
+        // 蜕变关系 MR-4b：双侧严格锚定的中间目标对 expected_offset 做 ±1 偏移扰动仍稳定命中，
+        // 而缺失后邻的 AGY-017 场景在任意扰动下绝不误选。
+        for perturbed_offset in [1usize, 2, 3, 4] {
+            let middle_spec = TargetSpec::new(
+                "turn 39",
+                perturbed_offset,
+                Some("turn 38"),
+                Some("turn 40"),
+            );
+            let r_base = base_page.resolve_target(&middle_spec);
+            let r_ext = extended_page.resolve_target(&middle_spec);
+            let TargetResolution::Resolved(i_base) = r_base else {
+                panic!("双侧严密锚定中间项偏移 {perturbed_offset} 应稳定解析: {r_base:?}");
+            };
+            let TargetResolution::Resolved(i_ext) = r_ext else {
+                panic!("增补无关早期条目后偏移 {perturbed_offset} 仍应稳定解析: {r_ext:?}");
+            };
+            assert_eq!(base_page.entries[i_base].label, compact_text("turn 39"));
+            assert_eq!(extended_page.entries[i_ext].label, compact_text("turn 39"));
+
+            let bad_trailing_spec = TargetSpec::new(
+                "turn 40",
+                perturbed_offset,
+                Some("turn 39"),
+                Some("未落盘误发引导"),
+            );
+            assert!(
+                !matches!(
+                    base_page.resolve_target(&bad_trailing_spec),
+                    TargetResolution::Resolved(_)
+                ),
+                "AGY-017 缺失预期后邻在任意偏移扰动 {perturbed_offset} 下都不得放行"
+            );
         }
     }
 }

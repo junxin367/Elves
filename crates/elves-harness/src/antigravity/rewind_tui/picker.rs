@@ -77,33 +77,92 @@ impl PageSnapshot {
                 Evidence::Different => {}
             }
         }
-        let neighbor_check = |entry_idx: usize| -> (bool, bool) {
-            // 返回 (是否有可见邻域命中, 是否有可见邻域明确冲突)。
-            let mut any_match = false;
-            let mut any_conflict = false;
-            if let Some(ref older) = spec.older_neighbor
-                && let Some(prev_idx) = entry_idx.checked_sub(1)
-            {
-                let prev = &self.entries[prev_idx];
-                match older.compare_detailed_fields(&prev.label, prev.has_age).0 {
-                    Evidence::Matches => any_match = true,
-                    Evidence::Different => any_conflict = true,
-                    Evidence::Incomplete => {}
+        let has_older_off_page = self.range_start.is_some_and(|start| start > 1);
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum SideAnchor {
+            Matched,
+            BoundaryMatched,
+            OffPage,
+            Incomplete,
+            Conflict,
+        }
+        let check_older = |entry_idx: usize| -> SideAnchor {
+            match (&spec.older_neighbor, entry_idx.checked_sub(1)) {
+                (Some(older), Some(prev_idx)) => {
+                    let prev = &self.entries[prev_idx];
+                    match older.compare_detailed_fields(&prev.label, prev.has_age).0 {
+                        Evidence::Matches => SideAnchor::Matched,
+                        Evidence::Incomplete => SideAnchor::Incomplete,
+                        Evidence::Different => SideAnchor::Conflict,
+                    }
                 }
-            }
-            if let Some(ref newer) = spec.newer_neighbor
-                && let Some(next) = self.entries.get(entry_idx + 1)
-            {
-                match newer.compare_detailed_fields(&next.label, next.has_age).0 {
-                    Evidence::Matches => any_match = true,
-                    Evidence::Different => any_conflict = true,
-                    Evidence::Incomplete => {}
+                (Some(_), None) => {
+                    if has_older_off_page {
+                        SideAnchor::OffPage
+                    } else {
+                        SideAnchor::Conflict
+                    }
                 }
+                (None, None) if !has_older_off_page => SideAnchor::BoundaryMatched,
+                (None, _) => SideAnchor::Conflict,
             }
-            (any_match, any_conflict)
+        };
+        let check_newer = |entry_idx: usize| -> SideAnchor {
+            match (&spec.newer_neighbor, self.entries.get(entry_idx + 1)) {
+                (Some(newer), Some(next)) => {
+                    match newer.compare_detailed_fields(&next.label, next.has_age).0 {
+                        Evidence::Matches => SideAnchor::Matched,
+                        Evidence::Incomplete => SideAnchor::Incomplete,
+                        Evidence::Different => SideAnchor::Conflict,
+                    }
+                }
+                // `PageSnapshot` 恒为最后一页且末尾紧邻 `> (current)`，不存在“翻出页尾”的后邻：
+                // 预期有后邻却落在末条紧邻 `> (current)`（AGY-017），或预期为末条（后邻应为 `> (current)`）
+                // 却在面板后方存在其他条目，均属硬边界冲突；预期后邻为 `> (current)` 且实际紧邻末尾时记为边界命中。
+                (Some(_), None) => SideAnchor::Conflict,
+                (None, None) => SideAnchor::BoundaryMatched,
+                (None, _) => SideAnchor::Conflict,
+            }
         };
         let has_expected_offset = |entry_idx: usize| -> bool {
             self.entries[entry_idx].offset_from_current == spec.expected_offset
+        };
+        // 偏移一致时，若未声明某侧邻域（例如局部历史/单测仅传 `None`），不把未声明侧视为冲突，
+        // 仅校验显式声明的邻域是否冲突。
+        let has_declared_conflict = |entry_idx: usize| -> bool {
+            let older_bad =
+                spec.older_neighbor.is_some() && check_older(entry_idx) == SideAnchor::Conflict;
+            let newer_bad =
+                spec.newer_neighbor.is_some() && check_newer(entry_idx) == SideAnchor::Conflict;
+            older_bad || newer_bad
+        };
+        let has_declared_incomplete = |entry_idx: usize| -> bool {
+            let older_inc =
+                spec.older_neighbor.is_some() && check_older(entry_idx) == SideAnchor::Incomplete;
+            let newer_inc =
+                spec.newer_neighbor.is_some() && check_newer(entry_idx) == SideAnchor::Incomplete;
+            older_inc || newer_inc
+        };
+        // 用户要求（2026-12-22 & AGY-017）：当 `!has_expected_offset(idx)` 时不得仅凭单侧匹配盲目放行；
+        // 必须两端均无冲突且满足其一：
+        // 1) 后邻可见文本命中，且前邻命中/确为未分页首条/确已翻出分页页顶；
+        // 2) 目标预期为末条且已核实紧邻 `> (current)`（`BoundaryMatched`），且前邻文本明确命中（`Matched`）。
+        let drift_strict_anchors = |entry_idx: usize| -> (bool, bool) {
+            let older = check_older(entry_idx);
+            let newer = check_newer(entry_idx);
+            if older == SideAnchor::Conflict || newer == SideAnchor::Conflict {
+                return (false, false);
+            }
+            if older == SideAnchor::Incomplete || newer == SideAnchor::Incomplete {
+                return (false, true);
+            }
+            let anchored = (newer == SideAnchor::Matched
+                && matches!(
+                    older,
+                    SideAnchor::Matched | SideAnchor::BoundaryMatched | SideAnchor::OffPage
+                ))
+                || (newer == SideAnchor::BoundaryMatched && older == SideAnchor::Matched);
+            (anchored, false)
         };
 
         if matched.is_empty() {
@@ -117,29 +176,37 @@ impl PageSnapshot {
         }
         if matched.len() == 1 {
             let idx = matched[0];
-            let (any_neighbor_match, any_neighbor_conflict) = neighbor_check(idx);
             if has_expected_offset(idx) {
-                return if any_neighbor_conflict {
+                return if has_declared_conflict(idx) {
                     TargetResolution::Mismatch("neighbor_mismatch")
+                } else if has_declared_incomplete(idx) {
+                    TargetResolution::Incomplete("partial_entry")
                 } else {
                     TargetResolution::Resolved(idx)
                 };
             }
-            // 用户要求避免仅依赖固定上移 k 次：当偏移量发生偏差但正文唯一命中且至少一侧可见邻域吻合（无冲突）时，
-            // 自动纠偏到真实条目位置，避免被空步或隐藏记录误卡或误回退。
-            return if any_neighbor_match && !any_neighbor_conflict {
+            let (anchored, incomplete) = drift_strict_anchors(idx);
+            return if anchored {
                 TargetResolution::Resolved(idx)
+            } else if incomplete {
+                TargetResolution::Incomplete("partial_entry")
             } else {
                 TargetResolution::Mismatch("offset_or_neighbor_mismatch")
             };
         }
-        // 多条同文候选（如连续两条“继续”）：优先按邻域指纹消歧，其次按预期倒序位置消歧，仍不唯一时拒绝猜测。
+        // 多条同文候选（如连续两条“继续”）：偏移一致者需显式邻域无冲突且至少一侧命中，
+        // 偏移失配者必须满足与单候选同等的严格双侧边界锚定，仍不唯一时拒绝猜测。
         let neighbor_ok: Vec<usize> = matched
             .iter()
             .copied()
             .filter(|&idx| {
-                let (any_match, any_conflict) = neighbor_check(idx);
-                any_match && !any_conflict
+                if has_expected_offset(idx) {
+                    !has_declared_conflict(idx)
+                        && (check_older(idx) == SideAnchor::Matched
+                            || check_newer(idx) == SideAnchor::Matched)
+                } else {
+                    drift_strict_anchors(idx).0
+                }
             })
             .collect();
         if neighbor_ok.len() == 1 {
@@ -148,10 +215,7 @@ impl PageSnapshot {
         let offset_ok: Vec<usize> = matched
             .iter()
             .copied()
-            .filter(|&idx| {
-                let (_, any_conflict) = neighbor_check(idx);
-                has_expected_offset(idx) && !any_conflict
-            })
+            .filter(|&idx| has_expected_offset(idx) && !has_declared_conflict(idx))
             .collect();
         if offset_ok.len() == 1 {
             return TargetResolution::Resolved(offset_ok[0]);

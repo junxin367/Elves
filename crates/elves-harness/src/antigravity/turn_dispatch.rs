@@ -2883,12 +2883,19 @@ impl Antigravity {
         let target_turn_idx = check.target_turn_idx;
         let is_truncated_fork = check.is_truncated_fork;
 
-        // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`，避免为新分支重复拉起整套 MCP 进程树（约 3.3s / 1.3 GB）；
-        // `HostAcquireIntent::ForkFromSession` 类型层保证不避开父会话所在 `Active` 宿主。
-        let (reservation, effective_cwd, _) = self
-            .acquire_shared_host(&c, HostAcquireIntent::ForkFromSession, None)
-            .await?;
-        let host = reservation.host().clone();
+        // 用户要求（AGY-018）：按源会话完整忙态（含 has_pending_native_wait 与活跃后台任务）分流宿主：
+        // - 源会话完全空闲且无挂起后台任务时复用共享 Active 宿主；
+        // - 源会话存在挂起后台等待/活跃后台任务或活跃/审批态时开辟独立附属分叉宿主，不污染且不降级原 Active 宿主。
+        let mut source_busy = self.fork_source_requires_isolated_host(&c).await;
+        let (initial_reservation, mut effective_cwd, _) =
+            Box::pin(self.acquire_shared_host(&c, HostAcquireIntent::for_fork(source_busy), None))
+                .await?;
+        let mut reservation = Some(initial_reservation);
+        let mut host = reservation
+            .as_ref()
+            .expect("reservation present")
+            .host()
+            .clone();
         if !projection::supports_session_fork(&host.init) {
             // 若该宿主目前无任何活跃挂载会话（例如仅因本次 fork 尝试刚冷启动的空壳宿主），
             // 标为 Draining 以便随 reservation drop 立即退出，避免用户升级 agy CLI 后仍复用旧能力空宿主。
@@ -2900,7 +2907,8 @@ impl Antigravity {
                 "当前 Antigravity CLI 版本不支持 ACP session/fork，请先升级 agy CLI 后再试",
             ));
         }
-        let confirmed_fork_history_support = projection::supports_session_fork_at_turn(&host.init);
+        let mut confirmed_fork_history_support =
+            projection::supports_session_fork_at_turn(&host.init);
         let fork_message_id = if let Some(idx) =
             target_turn_idx.filter(|&idx| idx + 1 < c.turns.len())
         {
@@ -2931,7 +2939,6 @@ impl Antigravity {
         } else {
             None
         };
-        let client = host.client.clone();
         // 与本实例后台发现互斥（沿用 deletion.rs 的 conv_lock -> discover:<inst_id> -> saved 锁序），
         // 防止 `session/fork` 在磁盘落盘新会话后、`saved.conversations.insert` 完成前被 `discover_in_core`
         // 并发抢注为空壳会话并导致此处误报身份冲突。
@@ -2939,6 +2946,52 @@ impl Antigravity {
             .lock(&format!("discover:{}", c.config.instance_id()))
             .await;
         let _discovery_guard = discovery_gate.lock().await;
+        // 加锁后二次复核源会话忙态（如等待锁期间触发被动唤醒或新后台等待），必要时切走独立附属分叉宿主。
+        let latest_source = {
+            let snap = self.saved.read_snapshot();
+            snap.conversations
+                .get(id)
+                .filter(|conv| !conv.deleted)
+                .cloned()
+        };
+        if let Some(latest_source) = latest_source
+            && latest_source.native_id == c.native_id
+            && Box::pin(self.switch_to_isolated_fork_host_if_source_became_busy(
+                &latest_source,
+                &mut source_busy,
+                &mut reservation,
+                &mut effective_cwd,
+            ))
+            .await?
+        {
+            host = reservation
+                .as_ref()
+                .expect("reservation present")
+                .host()
+                .clone();
+            if !projection::supports_session_fork(&host.init) {
+                if host.active_session_count() == 0 {
+                    self.acp_pool.drain_host(&host, "unsupported_session_fork");
+                }
+                return Err(error(
+                    409,
+                    "当前 Antigravity CLI 版本不支持 ACP session/fork，请先升级 agy CLI 后再试",
+                ));
+            }
+            confirmed_fork_history_support = projection::supports_session_fork_at_turn(&host.init);
+            if is_truncated_fork && !confirmed_fork_history_support {
+                if host.active_session_count() == 0 {
+                    self.acp_pool
+                        .drain_host(&host, "unsupported_session_fork_history");
+                }
+                return Err(error(
+                    409,
+                    "当前 Antigravity CLI 版本仅支持从最新进度分支，从较早历史回复分支需要 agy 1.5.28 及以上",
+                ));
+            }
+        }
+        let reservation = reservation.expect("reservation present");
+        let client = host.client.clone();
         // `session/fork` 读取源会话 `.db` 复制轨迹，若源会话当前处于空闲态，短暂持源会话过渡租约避免并发探测把 Elves 自身分支读盘误判为外部占用。
         let source_fork_lease = self.acquire_owned_session_lease(
             &c.config.instance_id(),

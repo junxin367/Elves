@@ -265,29 +265,28 @@ async fn start_once(
 ) -> anyhow::Result<PrivateServer> {
     let stderr = std::fs::File::create(stderr_path(codex_home))
         .context("无法创建 Elves 私有 Codex 服务日志")?;
-    let mut command = server_command(socket);
-    // 服务要比 Harness 活得久：不随句柄释放结束，不接管道，并脱离 Harness 所在的作业对象。
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
-        .kill_on_drop(false);
-    crate::process::set_hidden_tokio_breakaway(&mut command, true);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(5) => {
-            // 所在作业不允许脱离时退回普通子进程：服务仍可用，但会随该作业一起结束。
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "remote_access.codex_server.breakaway_denied",
-                json!({"error":error.to_string()}),
-            );
-            crate::process::set_hidden_tokio_breakaway(&mut command, false);
-            command.spawn().context("启动 Elves 私有 Codex 服务失败")?
-        }
-        Err(error) => return Err(error).context("启动 Elves 私有 Codex 服务失败"),
-    };
-    let process_id = child.id().context("无法读取 Elves 私有 Codex 服务进程号")?;
+    let command = server_command(socket);
+    // 用户要求（AGY-018）：服务要比 Harness 活得久且不得继承父进程并发管道句柄；
+    // 经受控 HANDLE_LIST 启动器仅透传 NUL stdin/stdout 与显式 stderr 日志文件并脱离作业存活。
+    let mut child = crate::process::spawn_hidden_detached_from_tokio(
+        &command,
+        crate::process::DetachedSpawnOptions {
+            stdin: crate::process::IsolatedStdio::Null,
+            stdout: crate::process::IsolatedStdio::Null,
+            stderr: crate::process::IsolatedStdio::File(stderr),
+            breakaway: true,
+            kill_on_drop: false,
+        },
+    )
+    .context("启动 Elves 私有 Codex 服务失败")?;
+    if let Some(error) = child.breakaway_fallback_error() {
+        // 所在作业不允许脱离时已由受控启动器自动回退非 breakaway：服务仍可用，但会随该作业一起结束。
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_access.codex_server.breakaway_denied",
+            json!({"error":error}),
+        );
+    }
+    let process_id = child.id();
     let deadline = Instant::now() + START_TIMEOUT;
     // 启动初期前快后慢退避探活（30 -> 60 -> 120 -> 200ms），缩短 Codex 私有服务冷启动就绪后的量化空等。
     let mut poll_ms = 30u64;
@@ -325,7 +324,10 @@ async fn start_once(
         Err(error) => {
             // 还没有任何客户端使用这个进程，失败时直接回收，避免留下无人管理的服务。
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.wait_timeout(Duration::from_secs(2));
+            })
+            .await;
             return Err(error);
         }
     };
@@ -991,5 +993,183 @@ mod tests {
             proc(300, 999, "node.exe", 4),   // 其他树进程不计入
         ];
         assert_eq!(count_non_conhost_descendants(100, &with_mcp), 4);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn start_once_isolates_unrelated_pipe_handles_and_raii_guard_stops_server() {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        struct AppStateDirGuard(Option<PathBuf>);
+        impl Drop for AppStateDirGuard {
+            fn drop(&mut self) {
+                let _ = crate::paths::set_app_state_dir_for_tests(self.0.take());
+            }
+        }
+
+        // 测试内 RAII Guard：无论断言成功或 panic，Drop 一律调 codex_server::stop 回收临时常驻服务，
+        // 严禁在生产代码引入 cfg!(test) 分叉。
+        struct PrivateServerGuard(Option<PrivateServer>);
+        impl Drop for PrivateServerGuard {
+            fn drop(&mut self) {
+                if let Some(server) = self.0.take() {
+                    let _ = stop(&server);
+                }
+            }
+        }
+
+        let dir = tempfile::Builder::new().prefix("cs-").tempdir().unwrap();
+        let state_dir = dir.path().join("s");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let codex_home = dir.path().join("h");
+        std::fs::create_dir_all(&codex_home).unwrap();
+
+        // 声明顺序确保 PrivateServerGuard 先于 AppStateDirGuard Drop，stop 精确清理隔离状态目录下的 manifest。
+        let _state_guard =
+            AppStateDirGuard(crate::paths::set_app_state_dir_for_tests(Some(state_dir)));
+
+        let node_path_out = crate::process::hidden_command("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("测试环境应可运行 node");
+        assert!(node_path_out.status.success());
+        let node_exe = PathBuf::from(String::from_utf8_lossy(&node_path_out.stdout).trim());
+
+        let proxy_script = dir.path().join("proxy.js");
+        std::fs::write(
+            &proxy_script,
+            r#"
+const crypto = require('crypto');
+let buf = Buffer.alloc(0);
+let upgraded = false;
+function sendText(text) {
+  const payload = Buffer.from(text, 'utf8');
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  }
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  if (!upgraded) {
+    const idx = buf.indexOf('\r\n\r\n');
+    if (idx === -1) return;
+    const head = buf.subarray(0, idx).toString('utf8');
+    buf = buf.subarray(idx + 4);
+    const match = head.match(/sec-websocket-key:\s*([^\r\n]+)/i);
+    const key = match ? match[1].trim() : '';
+    const accept = crypto
+      .createHash('sha1')
+      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+    process.stdout.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' +
+        accept +
+        '\r\n\r\n'
+    );
+    upgraded = true;
+  }
+  while (buf.length >= 2) {
+    const masked = (buf[1] & 0x80) !== 0;
+    let len = buf[1] & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (buf.length < 4) return;
+      len = buf.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      return;
+    }
+    const need = off + (masked ? 4 : 0) + len;
+    if (buf.length < need) return;
+    const mask = masked ? buf.subarray(off, off + 4) : null;
+    if (masked) off += 4;
+    const data = Buffer.from(buf.subarray(off, off + len));
+    buf = buf.subarray(off + len);
+    if (mask) {
+      for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+    }
+    try {
+      const msg = JSON.parse(data.toString('utf8'));
+      if (msg.method === 'initialize') {
+        sendText(JSON.stringify({ id: msg.id, result: { ok: true } }));
+      } else if (msg.method === 'thread/loaded/list') {
+        sendText(JSON.stringify({ id: msg.id, result: { data: [] } }));
+      }
+    } catch {}
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        // 验证常驻服务未继承父进程外部可继承匿名管道的写端：父侧 drop 写端后对端 < 200ms 立即 EOF。
+        let (mut ext_rx, ext_tx) = std::io::pipe().unwrap();
+        let raw_tx = HANDLE(ext_tx.as_raw_handle());
+        assert!(
+            unsafe { SetHandleInformation(raw_tx, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                .is_ok()
+        );
+
+        let server_cmd = |sock: &Path| {
+            let mut cmd = crate::process::hidden_tokio_command(&node_exe);
+            cmd.args([
+                "-e",
+                "const fs=require('fs'),p=require('path');fs.mkdirSync(p.dirname(process.argv[1]),{recursive:true});fs.writeFileSync(process.argv[1],'ready');console.error('mock-server-started');setInterval(()=>{},60000);",
+            ])
+            .arg(sock);
+            cmd
+        };
+        let proxy_cmd = |_sock: &Path| {
+            let mut cmd = crate::process::hidden_tokio_command(&node_exe);
+            cmd.arg(&proxy_script);
+            cmd
+        };
+
+        let server = ensure(
+            &node_exe,
+            "0.0.0-test",
+            &codex_home,
+            &server_cmd,
+            &proxy_cmd,
+        )
+        .await
+        .expect("应成功拉起并握手隔离常驻服务");
+        let server_snapshot = server.clone();
+        let server_guard = PrivateServerGuard(Some(server));
+
+        drop(ext_tx);
+        let eof_bytes = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::task::spawn_blocking(move || {
+                let mut probe_buf = [0u8; 8];
+                ext_rx.read(&mut probe_buf)
+            }),
+        )
+        .await
+        .expect("codex_server 常驻服务错误继承了父侧管道写端，200ms 内未收到 EOF")
+        .expect("管道读取任务异常")
+        .expect("读取匿名管道失败");
+        assert_eq!(eof_bytes, 0);
+
+        assert!(alive(&server_snapshot));
+        assert_eq!(running(&codex_home), Some(server_snapshot.clone()));
+        assert!(stderr_tail(&codex_home).contains("mock-server-started"));
+
+        // RAII Guard Drop 后必须彻底回收常驻进程与 manifest。
+        drop(server_guard);
+        assert!(
+            !alive(&server_snapshot),
+            "RAII Guard Drop 后服务进程应已退出"
+        );
+        assert!(running(&codex_home).is_none(), "manifest 应已被移除");
     }
 }

@@ -143,6 +143,7 @@ async fn fixture(
     PathBuf,
 ) {
     let (dir, service, auth, runtime) = audit_fixture(SCRIPT, true, true).await;
+    *service.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
     let path = audit_transcript_full_path(dir.path());
     std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
     fixture_call(
@@ -2409,5 +2410,126 @@ async fn observe_input_returns_none_when_written_channel_drops() {
     )
     .await;
     assert!(hit.is_none(), "written 通道未写入即丢弃时必须返回 None");
+    runtime.client.close().await;
+}
+
+/// AGY-017 时机 A：停止后经两遍转录核对确认受管引导为 `Ineffective` 退回排队区时，
+/// 必须按归一化正文与派发时间窗口精准摘除 `.system_generated/messages/` 中对应的未投递用户消息及 `undelivered/` 标记，
+/// 完整保留已投递用户消息、系统/子智能体/后台任务消息、时间窗外无关消息与无关文件。
+#[tokio::test]
+async fn steering_stop_returns_uneffective_cleans_undelivered_user_mailbox_and_preserves_other_entries()
+ {
+    let (dir, service, auth, runtime, _path) = fixture(false).await;
+    service.set_steering_recheck_interval(Duration::from_millis(20));
+    push_text_chunk(&service, "agent_message_chunk", "停止前的输出").await;
+    let _ = accept_pending_steer(&service, &auth, &runtime).await;
+
+    let messages_dir = dir
+        .path()
+        .join("antigravity-cli")
+        .join("brain")
+        .join("audit")
+        .join(".system_generated")
+        .join("messages");
+    let undelivered_dir = messages_dir.join("undelivered");
+    std::fs::create_dir_all(&undelivered_dir).unwrap();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let old_rfc3339 = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    for (name, body, mark_undelivered) in [
+        (
+            "steer-pending.json",
+            json!({
+                "id": "steer-pending",
+                "sender": "user",
+                "recipient": "audit",
+                "timestamp": now_rfc3339,
+                "content": "  引导内容\n"
+            }),
+            true,
+        ),
+        (
+            "other-user-old.json",
+            json!({
+                "id": "other-user-old",
+                "sender": "user",
+                "recipient": "audit",
+                "timestamp": old_rfc3339,
+                "content": "引导内容"
+            }),
+            true,
+        ),
+        (
+            "sys-notice.json",
+            json!({
+                "id": "sys-notice",
+                "sender": "system",
+                "recipient": "audit",
+                "timestamp": now_rfc3339,
+                "content": "引导内容"
+            }),
+            true,
+        ),
+        (
+            "task-notice.json",
+            json!({
+                "id": "task-notice",
+                "sender": "audit/task-1",
+                "recipient": "audit",
+                "timestamp": now_rfc3339,
+                "content": "Task finished"
+            }),
+            true,
+        ),
+        (
+            "read-user.json",
+            json!({
+                "id": "read-user",
+                "sender": "user",
+                "recipient": "audit",
+                "timestamp": now_rfc3339,
+                "content": "历史已读消息"
+            }),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            messages_dir.join(name),
+            serde_json::to_string(&body).unwrap(),
+        )
+        .unwrap();
+        if mark_undelivered {
+            std::fs::write(undelivered_dir.join(name), b"").unwrap();
+        }
+    }
+    std::fs::write(messages_dir.join("read.json"), r#"{"read-user":true}"#).unwrap();
+
+    stop_and_cancel_turn(&service, &auth, &runtime).await;
+
+    assert!(
+        !messages_dir.join("steer-pending.json").exists(),
+        "AGY-017 时机 A：未生效引导退回排队区后必须移除对应未投递用户信箱文件"
+    );
+    assert!(
+        !undelivered_dir.join("steer-pending.json").exists(),
+        "AGY-017 时机 A：必须同步移除对应 undelivered 标记"
+    );
+    assert!(
+        messages_dir.join("other-user-old.json").exists(),
+        "超出派发时间窗口的旧未投递消息不得被时机 A 误删"
+    );
+    assert!(
+        messages_dir.join("sys-notice.json").exists()
+            && undelivered_dir.join("sys-notice.json").exists(),
+        "系统通知绝不能被误删"
+    );
+    assert!(
+        messages_dir.join("task-notice.json").exists()
+            && undelivered_dir.join("task-notice.json").exists(),
+        "后台任务通知绝不能被误删"
+    );
+    assert!(
+        messages_dir.join("read-user.json").exists(),
+        "已读历史用户消息绝不能被误删"
+    );
     runtime.client.close().await;
 }

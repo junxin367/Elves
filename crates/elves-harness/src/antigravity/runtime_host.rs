@@ -374,12 +374,14 @@ impl Antigravity {
         })
     }
 
-    /// 统一准备共享宿主分组键、前置幂等对账（本机 NTFS Junction 与受管 Hooks）与 Skills/MCP 指纹，
-    /// 若池中旧 `Active` 宿主指纹已过旧则温和标为 `Draining`。供 `acquire_shared_host` 与 `warm_host_for_conversation` 共用。
+    /// 统一准备共享宿主分组键、前置幂等对账（本机 NTFS Junction 与受管 Hooks）与 Skills/MCP 指纹；
+    /// `drain_stale_active == true` 且池中旧 `Active` 宿主指纹已过旧时温和标为 `Draining`。
+    /// 供 `acquire_shared_host` 与 `warm_host_for_conversation` 共用。
     async fn prepare_host_key_and_fingerprint(
         &self,
         c: &Conversation,
         create_new: bool,
+        drain_stale_active: bool,
     ) -> anyhow::Result<(HostLaunchSpec, String)> {
         let spec = self.resolve_host_launch_spec(c, create_new).await?;
         // OPT-015：在指纹计算与复用/冷启动前先完成本机外部 NTFS Junction 幂等对账，
@@ -392,7 +394,8 @@ impl Antigravity {
         self.reconcile_managed_hooks_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
-        // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
+        // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主；
+        // AGY-018 独立附属分叉宿主走 `drain_stale_active = false`，严禁触碰或降级同 `HostKey` 原 `Active` 宿主。
         let skills_mcp_fingerprint = if let Some(root) = spec.gemini_root.clone() {
             let trimmed_cwd = c.cwd.trim();
             let ws = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
@@ -404,7 +407,7 @@ impl Antigravity {
         } else {
             String::new()
         };
-        if !skills_mcp_fingerprint.is_empty() {
+        if drain_stale_active && !skills_mcp_fingerprint.is_empty() {
             self.acp_pool.drain_stale_fingerprint_hosts(
                 &spec.key,
                 &skills_mcp_fingerprint,
@@ -463,8 +466,9 @@ impl Antigravity {
     ) -> crate::session_warm::WarmOutcome {
         use crate::session_warm::{WarmOutcome, WarmSkipReason};
 
-        let Ok((spec, skills_mcp_fingerprint)) =
-            self.prepare_host_key_and_fingerprint(c, create_new).await
+        let Ok((spec, skills_mcp_fingerprint)) = self
+            .prepare_host_key_and_fingerprint(c, create_new, true)
+            .await
         else {
             return WarmOutcome::skipped(WarmSkipReason::Unavailable);
         };
@@ -492,7 +496,10 @@ impl Antigravity {
     /// 供 `cmd_edit_message` 在启动 `/rewind` 并行 `prewarm_acp_client` 前判定池中是否已存在（或正在启动）
     /// 匹配当前最终分组规格且未加载过目标 `native_id` 的干净共享宿主；命中时可跳过冗余进程并在回退后直接复用。
     pub(super) async fn has_clean_host_for_edit(&self, c: &Conversation, create_new: bool) -> bool {
-        let Ok((spec, _)) = self.prepare_host_key_and_fingerprint(c, create_new).await else {
+        let Ok((spec, _)) = self
+            .prepare_host_key_and_fingerprint(c, create_new, true)
+            .await
+        else {
             return false;
         };
         let dirty = (!c.native_id.is_empty()).then_some(c.native_id.as_str());
@@ -551,7 +558,7 @@ impl Antigravity {
             && existing
                 .host
                 .as_ref()
-                .is_none_or(|h| h.state() == acp_pool::HostState::Active)
+                .is_none_or(|h| !h.requires_idle_migration())
         {
             existing.touch_activity();
             return Ok(respond(WarmOutcome::already_warm()));
@@ -621,28 +628,106 @@ impl Antigravity {
         Ok(respond(outcome))
     }
 
+    /// 判断分叉源会话是否处于活跃、压缩中、待审批/提问、持未落定原生后台等待或运行中后台任务态。
+    ///
+    /// 用户要求（AGY-018）：命中任一忙态时禁止在父会话所在共享 `agy acp` 宿主进程内直接执行 `session/fork`
+    /// （规避上游 `fork.CancelInheritedWork` 浅拷贝原地改写共享步骤状态），必须切走独立附属分叉宿主。
+    pub(super) async fn fork_source_requires_isolated_host(&self, conv: &Conversation) -> bool {
+        // 先确保冷会话正文已加载，防止 `has_pending_native_wait()` 与末轮 `inProgress` 判定因懒加载空转漏检。
+        let _ = conv.turns.as_arcs();
+        if conv.active() || conv.compacting() || conv.has_pending_native_wait() {
+            return true;
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(&conv.id)
+            .is_some_and(|map| !map.is_empty())
+        {
+            return true;
+        }
+        let live_rt = self
+            .runtimes
+            .lock()
+            .await
+            .get(&conv.id)
+            .filter(|rt| rt.client.is_live() && rt.native_session_id == conv.native_id)
+            .cloned();
+        if let Some(rt) = live_rt
+            && (self.has_live_tracked_background_tasks(&conv.id)
+                || rt.has_pending_elicitation()
+                || rt.has_in_flight_requests().await)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// 供 `sides::create_side_thread` 与 `turn_dispatch::fork_thread` 在持有 `discover:<inst_id>` 锁后复用：
+    /// 若锁前判定源会话空闲而复用了共享宿主，加锁后二次复核源会话若已变忙，
+    /// 立即释放原共享宿主预占位（不降级原 `Active` 宿主）并切换为独立附属分叉宿主；返回是否发生了切换。
+    pub(super) async fn switch_to_isolated_fork_host_if_source_became_busy(
+        self: &Arc<Self>,
+        latest_source: &Conversation,
+        source_busy: &mut bool,
+        reservation: &mut Option<acp_pool::HostSlotReservation>,
+        effective_cwd: &mut String,
+    ) -> anyhow::Result<bool> {
+        if *source_busy {
+            return Ok(false);
+        }
+        if !self.fork_source_requires_isolated_host(latest_source).await {
+            return Ok(false);
+        }
+        // 先释放锁前共享宿主预占位，再开辟独立附属分叉宿主，避免误占原 Active 宿主槽位；
+        // 使用 Box::pin 避免嵌套 acquire_shared_host 放大外层 command() Future 栈帧。
+        drop(reservation.take());
+        let (isolated_res, isolated_cwd, _) = Box::pin(self.acquire_shared_host(
+            latest_source,
+            HostAcquireIntent::for_fork(true),
+            None,
+        ))
+        .await?;
+        *reservation = Some(isolated_res);
+        *effective_cwd = isolated_cwd;
+        *source_busy = true;
+        Ok(true)
+    }
+
     /// 从共享 `AcpPool` 获取或冷启动匹配的宿主并预占槽位，返回 `(reservation, effective_cwd, cold_start)`。
-    /// 通过强类型 `HostAcquireIntent` 在编译期约束 `create_new`、`exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合。
+    /// 通过强类型 `HostAcquireIntent` 在编译期约束 `create_new`、`isolated_auxiliary_host`、
+    /// `exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合。
     pub(super) async fn acquire_shared_host(
         self: &Arc<Self>,
         c: &Conversation,
         intent: HostAcquireIntent<'_>,
         prewarmed: Option<PrewarmedAcpClient>,
     ) -> anyhow::Result<(acp_pool::HostSlotReservation, String, bool)> {
+        let isolated_aux = intent.isolated_auxiliary_host();
         let (spec, skills_mcp_fingerprint) = self
-            .prepare_host_key_and_fingerprint(c, intent.create_new())
+            .prepare_host_key_and_fingerprint(c, intent.create_new(), !isolated_aux)
             .await?;
         let prewarmed_bundle = prewarmed.map(|p| p.bundle);
-        let (reservation, cold_start) = self
-            .acp_pool
-            .acquire_or_spawn_for_session(
+        let (reservation, cold_start) = if isolated_aux {
+            if let Some(bundle) = prewarmed_bundle {
+                bundle.client.close().await;
+            }
+            Box::pin(
+                self.acp_pool
+                    .spawn_isolated_auxiliary_host(|| self.spawn_host_bundle_task(c, &spec, false)),
+            )
+            .await?
+        } else {
+            Box::pin(self.acp_pool.acquire_or_spawn_for_session(
                 spec.key.clone(),
                 intent.exclude_native_dirty(),
                 intent.avoid_attached_native(),
                 prewarmed_bundle,
                 || self.spawn_host_bundle_task(c, &spec, false),
-            )
-            .await?;
+            ))
+            .await?
+        };
         if !skills_mcp_fingerprint.is_empty() {
             reservation
                 .host()
@@ -1219,7 +1304,7 @@ impl Antigravity {
                 || existing
                     .host
                     .as_ref()
-                    .is_some_and(|h| h.state() == acp_pool::HostState::Draining);
+                    .is_some_and(|h| h.requires_idle_migration());
             let need_switch_permissions = existing.dangerously_skip_permissions != want_skip;
             if (!need_switch_permissions && !host_draining) || c.active() {
                 if let Some(p) = prewarmed.take() {

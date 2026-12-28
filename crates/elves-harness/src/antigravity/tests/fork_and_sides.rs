@@ -2505,3 +2505,474 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     );
     close_all_runtimes(&ag_restarted).await;
 }
+
+#[tokio::test]
+async fn busy_parent_side_and_fork_use_isolated_auxiliary_host_without_draining_parent_or_polluting_tasks()
+ {
+    let (_dir, ag, auth, old_rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    old_rt.client.close().await;
+    ag.runtimes.lock().await.clear();
+
+    let tid = "antigravity-audit";
+    let parent_native = "11111111-2222-3333-4444-555555555555";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join("aux-calls.jsonl");
+    let counter_file = fake_gemini.path().join("aux-counter.txt");
+    let fail_fork_flag = fake_gemini.path().join("fail-fork.flag");
+    let fail_flag_js = serde_json::to_string(&fail_fork_flag.to_string_lossy().as_ref()).unwrap();
+
+    // 假 ACP 进程：记录每次调用的进程 PID，供断言 session/fork 是否发生在原 Active 宿主或独立附属宿主；
+    // 当 fail-fork.flag 存在时返回 -32000 模拟上游分叉失败，验证附属宿主自动退出与原宿主零损坏。
+    let acp_js = build_fake_acp_server_js(
+        &calls_log,
+        &counter_file,
+        None,
+        &format!("const failForkFlag = {fail_flag_js};"),
+        "({ sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } })",
+        r#"
+  if (q.method === 'session/resume' || q.method === 'session/load') {
+    reply(q.id, {
+      sessionId: q.params.sessionId,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: BASE_CONFIG_OPTIONS,
+    });
+    return;
+  }
+  if (q.method === 'session/fork') {
+    const n = nextCounter();
+    fs.appendFileSync(callsPath, JSON.stringify({ method: 'fixture/fork_pid', pid: process.pid, source: q.params.sessionId, n }) + '\n');
+    if (fs.existsSync(failForkFlag)) {
+      replyErr(q.id, -32000, 'simulated_fork_failure');
+      return;
+    }
+    reply(q.id, {
+      sessionId: 'aaaaaaaa-bbbb-cccc-dddd-00000000000' + n,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: BASE_CONFIG_OPTIONS,
+    });
+    return;
+  }
+  if (q.method === 'session/close') {
+    reply(q.id, {});
+    return;
+  }
+"#,
+    );
+    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-aux-agy", &acp_js);
+
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        configure_fork_source(c, &fake_exe);
+        c.native_id = parent_native.into();
+        c.supports_native_side = Some(true);
+        c.active_turn_id = None;
+        c.turns = vec![json!({
+            "id": "turn-1",
+            "status": "completed",
+            "items": [
+                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "背景问题" }] },
+                { "id": "a1", "type": "agentMessage", "status": "completed", "text": "已完成回复" }
+            ]
+        })]
+        .into();
+    }
+
+    // 先把父会话挂载到共享 Active 宿主 h_parent。
+    let parent_conv = ag.conversation(tid).await.unwrap();
+    let (parent_rt, _) = ag.ensure_runtime(&parent_conv, false).await.unwrap();
+    let parent_host = parent_rt.host.clone().expect("父会话应挂载在共享宿主");
+    let parent_pid = parent_rt.client.os_pid().expect("父宿主应有 OS PID");
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    // 1) 源父会话执行中且持未结算后台任务：并发侧边分叉必须走独立附属宿主，
+    //    原 Active 宿主绝不被降级，父宿主从未收到此次 session/fork，父后台任务零污染，
+    //    且侧边关闭解绑后附属宿主立即优雅退出整树（亦不拖累父宿主转 Draining）。
+    let bg_task_id = format!("{parent_native}/task-18");
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.active_turn_id = Some("turn-running".into());
+        c.turns = vec![json!({
+            "id": "turn-running",
+            "status": "inProgress",
+            "items": [
+                { "id": "u-bg", "type": "userMessage", "content": [{ "type": "text", "text": "跑长任务" }] },
+                {
+                    "id": "cmd-bg",
+                    "type": "commandExecution",
+                    "status": "inProgress",
+                    "command": "cargo test",
+                    "backgroundTaskId": bg_task_id
+                }
+            ]
+        })]
+        .into();
+    }
+    let fork_records_before = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .count();
+
+    let busy_side_id = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let busy_side_rt = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&busy_side_id)
+        .cloned()
+        .expect("活跃父会话侧边应已挂载");
+    let busy_side_host = busy_side_rt.host.clone().expect("应有附属宿主");
+    assert_ne!(
+        busy_side_host.id, parent_host.id,
+        "活跃父会话分叉严禁复用父会话原宿主"
+    );
+    assert_eq!(
+        busy_side_host.state(),
+        acp_pool::HostState::Draining,
+        "独立附属分叉宿主初始必须为专用 Draining 态"
+    );
+    assert!(
+        !busy_side_host.requires_idle_migration(),
+        "附属分叉宿主在发消息时不应无故迁移回父宿主"
+    );
+    assert_eq!(
+        parent_host.state(),
+        acp_pool::HostState::Active,
+        "注册附属分叉宿主严禁降级父会话原 Active 宿主"
+    );
+    let fork_pids: Vec<u64> = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .skip(fork_records_before)
+        .filter_map(|c| c["pid"].as_u64())
+        .collect();
+    assert_eq!(fork_pids.len(), 1);
+    assert_ne!(
+        fork_pids[0],
+        u64::from(parent_pid),
+        "session/fork 绝不可落在父会话原宿主 PID 上"
+    );
+    assert!(
+        ag.conversation(tid)
+            .await
+            .unwrap()
+            .has_pending_native_wait(),
+        "父会话后台任务状态必须保持完好零污染"
+    );
+
+    // 关闭侧边解绑后，独立附属宿主必须自动优雅退出，原 Active 宿主维持活跃。
+    let _ = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": busy_side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !busy_side_host.client.has_exited() {
+        assert!(
+            Instant::now() < deadline,
+            "侧边解绑后独立附属分叉宿主应自动优雅退出"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    // 2) 父会话主轮已结束（!active()）但仍持有未落定后台等待（has_pending_native_wait() == true）：
+    //    `forkThread` 同样必须走独立附属宿主且不降级原 Active 宿主。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.active_turn_id = None;
+        c.turns = vec![json!({
+            "id": "turn-bg-wait",
+            "status": "completed",
+            "items": [
+                { "id": "u-w", "type": "userMessage", "content": [{ "type": "text", "text": "启动守护任务" }] },
+                {
+                    "id": "cmd-w",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "command": "npm run dev",
+                    "backgroundTaskId": bg_task_id
+                }
+            ]
+        })]
+        .into();
+    }
+    let parent_wait_conv = ag.conversation(tid).await.unwrap();
+    assert!(!parent_wait_conv.active());
+    assert!(parent_wait_conv.has_pending_native_wait());
+
+    let forked_wait_id = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let forked_wait_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&forked_wait_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("含后台等待的分支应挂载在独立附属宿主");
+    assert_ne!(forked_wait_host.id, parent_host.id);
+    assert_eq!(forked_wait_host.state(), acp_pool::HostState::Draining);
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    // 2.5) 主轮已结束且无 turns 后台等待标记，但 `live_task_trackers` 仍持有未结算后台任务：
+    //      `fork_source_requires_isolated_host` 必须只读返回 true，且不得副作用清空 `active_shells`。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.active_turn_id = None;
+        c.turns = vec![json!({
+            "id": "turn-clean",
+            "status": "completed",
+            "items": [
+                { "id": "u-c", "type": "userMessage", "content": [{ "type": "text", "text": "空闲问题" }] },
+                { "id": "a-c", "type": "agentMessage", "status": "completed", "text": "空闲回复" }
+            ]
+        })]
+        .into();
+    }
+    ag.seed_live_task_tracker_for_test(tid, 1813, true, true);
+    let conv_with_tracker = ag.conversation(tid).await.unwrap();
+    assert!(!conv_with_tracker.active());
+    assert!(!conv_with_tracker.has_pending_native_wait());
+    assert!(
+        ag.fork_source_requires_isolated_host(&conv_with_tracker)
+            .await,
+        "主轮结束且无 turns 等待标记但 live_task_trackers 存在未结算后台任务时，必须判定走独立附属分叉宿主"
+    );
+    assert_eq!(
+        ag.live_task_tracker_counts_for_test(tid),
+        (1, 1),
+        "忙态判定必须纯只读，严禁副作用清空 active_shells 或 open_shells"
+    );
+    // 清理测试注入的 tracker 后恢复完全空闲，进入锁后二次复核竞态验证。
+    ag.remove_live_task_tracker(tid);
+    assert!(
+        !ag.fork_source_requires_isolated_host(&conv_with_tracker)
+            .await,
+        "清理 live_task_trackers 后完全空闲源会话应恢复允许复用共享宿主"
+    );
+
+    // 3) `sides.rs` 获取 `discover:<inst_id>` 锁后二次复核竞态：
+    //    锁前父会话完全空闲（拿了共享 Active 宿主占位），等待锁期间父会话变忙，
+    //    持锁后必须立即放弃原占位并切走独立附属分叉宿主，原宿主不降级且不收 session/fork。
+    let inst_id = ag.conversation(tid).await.unwrap().config.instance_id();
+    let discover_gate = ag.lock(&format!("discover:{inst_id}")).await;
+    let discover_guard = discover_gate.lock().await;
+
+    let fork_records_before_race = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .count();
+
+    let ag_race = ag.clone();
+    let auth_race = auth.clone();
+    let race_task = tokio::spawn(async move {
+        ag_race
+            .command("createSideThread", &json!({ "threadId": tid }), &auth_race)
+            .await
+    });
+
+    // 确定性等待 createSideThread 越过锁前空闲检查、在共享 parent_host 上预占 pending_slots 并阻塞于 discover 锁，
+    // 避免固定 sleep 在高负载下抢先置忙导致加锁二次复核分支从未真正执行。
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while parent_host.pending_slots() == 0 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "等待 createSideThread 预占共享 parent_host 槽位超时，加锁二次复核竞态前置未成立"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-became-busy".into());
+    }
+    drop(discover_guard);
+
+    let race_side_id = race_task.await.unwrap().unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let race_side_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&race_side_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("二次复核变忙后侧边应挂载在独立附属宿主");
+    assert_ne!(
+        race_side_host.id, parent_host.id,
+        "锁前空闲、加锁时父会话已变忙必须切走独立附属分叉宿主"
+    );
+    assert_eq!(race_side_host.state(), acp_pool::HostState::Draining);
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    let race_fork_pids: Vec<u64> = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .skip(fork_records_before_race)
+        .filter_map(|c| c["pid"].as_u64())
+        .collect();
+    assert_eq!(race_fork_pids.len(), 1);
+    assert_ne!(
+        race_fork_pids[0],
+        u64::from(parent_pid),
+        "加锁复核变忙后 session/fork 绝不可发往父会话原宿主 PID"
+    );
+
+    // 4) 源父会话完全空闲且无挂起后台任务：侧边分叉必须复用匹配 HostKey 的共享 Active 宿主。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = None;
+    }
+    let idle_side_id = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let idle_side_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&idle_side_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("空闲侧边应已挂载宿主");
+    assert_eq!(
+        idle_side_host.id, parent_host.id,
+        "源父会话完全空闲且无后台任务时应继续复用匹配 HostKey 的共享 Active 宿主"
+    );
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    // 5) 异常注入：忙态源会话 `session/fork` 返回上游失败时，独立附属分叉宿主必须随 reservation drop
+    //    立即退出并归还全部槽位（零进程/宿主残留），父会话 Active 宿主与存储状态零损坏。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-fail-fork".into());
+    }
+    let saved_count_before_fail = ag.saved.read_snapshot().conversations.len();
+    let hosts_before_fail = ag.acp_pool.snapshot_non_exited_hosts().len();
+    std::fs::write(&fail_fork_flag, b"1").unwrap();
+    let fork_err = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .expect_err("注入 session/fork 失败时 createSideThread 必须返回错误");
+    assert!(
+        fork_err.to_string().contains("simulated_fork_failure"),
+        "应透传真实上游分叉失败原因: {fork_err}"
+    );
+    let _ = std::fs::remove_file(&fail_fork_flag);
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while ag.acp_pool.snapshot_non_exited_hosts().len() > hosts_before_fail {
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "session/fork 失败后独立附属分叉宿主未自动退出回收，疑似进程/槽位泄漏"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+    assert_eq!(parent_host.pending_slots(), 0);
+    assert_eq!(
+        ag.saved.read_snapshot().conversations.len(),
+        saved_count_before_fail,
+        "分叉失败后 SavedStore 不得残留损坏会话记录"
+    );
+
+    // 6) `turn_dispatch::fork_thread` 加 `discover:<inst_id>` 锁后二次复核竞态：
+    //    锁前完全空闲预占共享宿主，等待锁期间向 `live_task_trackers` 注入未结算后台任务，
+    //    加锁后必须切走独立附属分叉宿主，原宿主不降级且 tracker 计数无损。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = None;
+    }
+    let fork_discover_guard = discover_gate.lock().await;
+    let fork_records_before_td_race = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .count();
+    let ag_td = ag.clone();
+    let auth_td = auth.clone();
+    let td_race_task = tokio::spawn(async move {
+        ag_td
+            .command("forkThread", &json!({ "threadId": tid }), &auth_td)
+            .await
+    });
+    let td_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while parent_host.pending_slots() == 0 {
+        assert!(
+            tokio::time::Instant::now() < td_wait_deadline,
+            "等待 forkThread 预占共享 parent_host 槽位超时"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ag.seed_live_task_tracker_for_test(tid, 2026, true, true);
+    drop(fork_discover_guard);
+
+    let td_race_id = td_race_task.await.unwrap().unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let td_race_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&td_race_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("forkThread 二次复核变忙后应挂载在独立附属宿主");
+    assert_ne!(td_race_host.id, parent_host.id);
+    assert_eq!(td_race_host.state(), acp_pool::HostState::Draining);
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+    assert_eq!(ag.live_task_tracker_counts_for_test(tid), (1, 1));
+    let td_race_pids: Vec<u64> = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .skip(fork_records_before_td_race)
+        .filter_map(|c| c["pid"].as_u64())
+        .collect();
+    assert_eq!(td_race_pids.len(), 1);
+    assert_ne!(td_race_pids[0], u64::from(parent_pid));
+
+    // 7) `turn_dispatch::fork_thread` Liveness：清理 tracker 后完全空闲源会话应复用共享 Active 宿主。
+    ag.remove_live_task_tracker(tid);
+    let idle_fork_id = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let idle_fork_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&idle_fork_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("空闲 forkThread 应已挂载宿主");
+    assert_eq!(
+        idle_fork_host.id, parent_host.id,
+        "完全空闲且无后台任务的 forkThread 应复用共享 Active 宿主"
+    );
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    close_all_runtimes(&ag).await;
+    ag.acp_pool.shutdown_all(Duration::from_secs(2)).await;
+}
