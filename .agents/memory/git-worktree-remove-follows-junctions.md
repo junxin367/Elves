@@ -15,4 +15,4 @@ metadata:
 - 删之前用 `find . -type l -printf '%p -> %l\n'` 看联接有没有指向工作树外面。
 - 给其他 AI 写带工作树的提示词时，把这两条写进去。
 
-相关：[[shared-target-dir-worktree-breaks-assets]]、[[guidance-as-executable-prompt]]、[[wsl-windows-toolchain-paths]]
+相关：[[shared-target-dir-worktree-breaks-assets]]、[Agent 工作流适配](../../docs/agent-rules/agent-workflow-profile.md)、[[wsl-windows-toolchain-paths]]

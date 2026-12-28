@@ -6,7 +6,7 @@
 
 本文件须控制在 22,000 字节以内：Antigravity（`agy`）每个规则文件只读前 24,000 字节，Codex 默认只读项目说明前 32 KiB，超出部分会被静默截掉。只在特定任务用到的长规则放进 `docs/agent-rules/`，约束力与本文件相同；本文件只保留硬性约束和“何时必须先读”的指引。
 
-诊断、规划、写提示词与验收须遵守[实证思考规则](.agents/rules/empirical-thinking.md)及 `.agents/skills/` 对应技能；若本地存在 `.agents/memory/MEMORY.md`，开工前先读该索引按需查阅历史记忆，经用户纠偏或沉淀新经验后同步更新。
+诊断、规划、写提示词与验收须遵守[实证思考规则](.agents/rules/empirical-thinking.md)及对应技能（本仓取值见[工作流适配](docs/agent-rules/agent-workflow-profile.md)）；若本地存在 `.agents/memory/MEMORY.md`，开工前先读该索引按需查阅历史记忆，经用户纠偏或沉淀新经验后同步更新。
 
 ## 核心原则
 

@@ -37,4 +37,4 @@ metadata:
 
 **布局实验做法：** `fixture.mjs` 用 vite 打包真实 `ConversationPane`，`proto.mjs` 只在打包产物上打补丁；耗时必须同页交替取中位数，分开开页面误差可达 40%；测缓冲类问题前先灌几段流式输出；跳转要点真实的消息导航刻度，直接调 `scrollIntoView` 会得出错误结论；逐帧看位置要在每帧绘制之后取样（rAF 里 postMessage，并跳过之后又改了 DOM 的样本），在 rAF 里直接读到的是尺寸回调执行前的中间状态，会误报跳动。
 
-相关：[[git-worktree-remove-follows-junctions]]、[[guidance-as-executable-prompt]]、[[agent-handoff-verify-and-pii]]
+相关：[[git-worktree-remove-follows-junctions]]、[Agent 工作流适配](../../docs/agent-rules/agent-workflow-profile.md)、[[agent-handoff-verify-and-pii]]

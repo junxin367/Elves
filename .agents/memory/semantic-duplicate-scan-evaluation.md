@@ -25,4 +25,4 @@ metadata:
 - **按价值判断而非硬行数门槛**：满足①守着跨调用方一致性规则、②多处副本经常共同修改、③可直接改用标准库或项目已有依赖之一即值得合并；行数仅作排序与汇报参考，不设“≤9 行一刀切”或“单包净行数 ≤0”硬门槛。
 - **严控测试与规则膨胀**：优先调用标准库与现有依赖（新增直接依赖须先问用户）；小簇候选交未参与执行的另一 AI 盲审后由用户确认；合并过程中的等价验证测试跑通即删、不入库，长期单测只留多分支边界，锁定规则优先追加到既有规则文件。
 
-相关：[[prefer-existing-tools-only-provide-rules]]、[[guidance-as-executable-prompt]]
+相关：[[prefer-existing-tools-only-provide-rules]]、[Agent 工作流适配](../../docs/agent-rules/agent-workflow-profile.md)

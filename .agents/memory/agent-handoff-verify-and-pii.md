@@ -6,7 +6,7 @@ metadata:
   type: reference
 ---
 
-接手其他代理改动时的四项 Git 反作弊审计（查规范删改、门禁收紧掩盖删测试、需求注释流失、PII 残留）及压缩后重读原文规则，已正式收编入 `.agents/rules/empirical-thinking.md` 第 5 节、`.agents/skills/adversarial-acceptance/SKILL.md` 及 `GEMINI.md`；验证范围遵守 `.agents/rules/dev-verification.md`（不私自扩大为全量 `cargo test`）。核查 Antigravity 会话原始记录与耗时分布时按以下路径定位：
+接手其他代理改动时的四项 Git 反作弊审计（查规范删改、门禁收紧掩盖删测试、需求注释流失、PII 残留）及压缩后重读原文规则，已正式收编入 `.agents/rules/empirical-thinking.md` 第 5 节、用户级 `adversarial-acceptance` 技能（本仓取值见 `docs/agent-rules/agent-workflow-profile.md`）及 `GEMINI.md`；验证范围遵守 `.agents/rules/dev-verification.md`（不私自扩大为全量 `cargo test`）。核查 Antigravity 会话原始记录与耗时分布时按以下路径定位：
 
 ### 1. Antigravity 桌面版与 `agy` CLI 会话记录位置
 

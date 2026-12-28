@@ -12,4 +12,4 @@ metadata:
 - **严禁读写用户日常私有 WSL 会话实例**：Claude 实机测试一律使用 `AGENTS.md` 规定的 `wsl-elves-us`（用户 `elves-test`）或模拟虚拟实例，**用户日常工作所用的私有 WSL 实例既不允许写也不允许读**。
 - **WSL 实例哈希 ID 识别与屏蔽方法**：Elves 的 WSL 实例 ID 格式为 `{backend}:wsl:<sha256(发行版小写, 用户)前 24 位>`（见 `crates/elves-harness/src/instances.rs`），ID 本身不含发行版明文，必须按实例对象的 `distribution` / `environmentId` 字段识别。在 Debug 共享设置中屏蔽非测试实例时，须先读出完整 `sessionInstances` 表、仅将目标私有实例改为 `false` 后整表写回（切勿局部覆盖导致 `codex:local` 等被一并关闭），且侧栏读取请求需显式带 `enabledInstanceIds` 过滤。
 
-相关：[[elves-ai-debug-cdp-access]]、[[guidance-as-executable-prompt]]
+相关：[[elves-ai-debug-cdp-access]]、[Agent 工作流适配](../../docs/agent-rules/agent-workflow-profile.md)

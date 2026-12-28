@@ -45,7 +45,6 @@
 
 ## 跨代理协作、提示词规范与用户偏好
 
-- [指导意见写成可执行提示词的本仓规范](guidance-as-executable-prompt.md) — 落盘 `docs/待跟进/`、给 `agy` 显式列定向测试声明已确认、运行中禁直接改正式提示词、默认等整轮跑完再盘点纠偏、`.worktrees/` 子代理禁提交、停机查真实违规写入而非 403 拦截
 - [Antigravity 会话记录位置与耗时统计](agent-handoff-verify-and-pii.md) — Windows 桌面版、Windows `agy` CLI 与 WSL `agy` CLI 的 `brain/<id>` 路径差异（长文读 `transcript_full.jsonl`）；用工具 `Created At / Completed At` 区分模型推理耗时与命令耗时
 - [按 Codex 会话 UUID 审查需求代码](review-by-codex-session-id.md) — 裸 UUIDv7 对应 `.codex/sessions/.../rollout-*.jsonl`；按 `apply_patch` 文件列表划定审查边界以排除共享工作区他人改动
 - [额度预算与跨工具模型调度偏好](spend-tokens-on-key-work.md) — Claude Code 内大批量勘探派全新上下文 `sonnet`/`haiku`（禁用 `fork`）；阶段独立复核或重度实现优先提供启动语交由 Gemini 执行
