@@ -35,14 +35,14 @@ function formatActivityDuration(durationMs: number | null | undefined, running: 
   return `${running ? "已处理" : "用时"} ${formatted || "1秒"}`;
 }
 
-/** 等待首条过程步骤到达期间的同构思考行（与 CommandGroupBlock 共享 16px 图标 + 6px 间距双列网格，实现 S2/S4 -> S5 零横纵位移）。 */
-function PendingThinkingCommandRow({ reducedMotion }: { readonly reducedMotion: boolean }) {
+/** 等待首条过程步骤或首个可见正文字符到达期间的同构思考行（与 CommandGroupBlock 共享 16px 图标 + 6px 间距双列网格，实现零横纵位移）。 */
+export function PendingThinkingCommandRow({ reducedMotion, compact = false }: { readonly reducedMotion: boolean; readonly compact?: boolean }) {
   return (
     <div
       data-running="true"
       data-thinking="true"
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      className="command-group running thinking-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]"
+      className={cn("command-group running thinking-group min-w-0 text-muted [overflow-x:clip]", compact ? "my-0" : "mt-[2px] mb-2")}
     >
       <div className="command-group-summary grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] items-center gap-1.5 rounded-[6px] px-0 py-[3px] text-left text-[1rem] leading-[1.4] text-inherit select-none [-webkit-user-select:none]">
         <span
@@ -399,6 +399,11 @@ export function ActivityGroup({
   const effectiveWorkCount = workCount ?? (entries ? entries.length : steps.length);
   const summaryAriaLabel = `${outerTitle}${effectiveWorkCount > 0 ? `，${effectiveWorkCount} 条记录` : ""}${running ? "，仍在处理" : ""}`;
   const effectiveWorking = running && !locked;
+  // 阶段 1（1-4 ③）：尚无任何过程步骤、仅显示纯“正在思考”且带摘要头时，将总高度控制在 64px（桌面）/ 70px（手机），
+  // 严格不高于替换后单行首字回复+预留操作栏高度（桌面 6+22.75+28+20=76.75px，手机 6+21.1+32+20=79.1px），避免首字出现时上方内容下移（E2a）。
+  // showSummary=false（如双层引导底部 pending-thinking，高约 52/58px）保持原有间距以维持 LP-0051 原地晋升同构不变。
+  const isCompactPureThinking =
+    showSummary && !summaryLabel && renderBlocks.length === 0 && !historyLoad && effectiveWorking && ownsLiveTail && !deferWorkingBelow;
 
   useLayoutEffect(() => {
     const wasOpen = prevOuterOpenRef.current;
@@ -479,8 +484,10 @@ export function ActivityGroup({
       aria-busy={effectiveWorking || undefined}
       // 按 v0.1.3 基线还原（UIP-0126、UIP-0127 / activity.js:405-420 & style.css:2186-2195）：
       // 区分可折叠活动组（.collapsible）与无摘要续接组（.activity-continuation），外层 margin 8px 0 16px，1rem muted（桌面与手机共用）。
+      // 纯等待首字占位态（isCompactPureThinking）收紧外边距与行距至 64px/70px，确保替换成单行首字回复时不低于替换前高度（阶段 1 1-4 ③）。
       className={cn(
-        "activity-group min-w-0 my-2 mb-4 text-[1rem] text-muted",
+        "activity-group min-w-0 text-[1rem] text-muted",
+        isCompactPureThinking ? "mt-1 mb-2" : "my-2 mb-4",
         effectiveCollapsible && "collapsible",
         !showSummary && "activity-continuation",
         className,
@@ -504,7 +511,8 @@ export function ActivityGroup({
         }}
         className={cn(
           // 用户要求（2026-12-25）：仅去除活动摘要行（如「用时 54秒 >」）下方的底边框横线，保持其余位置分隔线、宽度与留白不变。
-          "activity-summary elves-focus-ring w-full max-w-full min-h-[28px] list-none items-center gap-2 pt-1 pb-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          "activity-summary elves-focus-ring w-full max-w-full list-none items-center gap-2 text-[1rem] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          isCompactPureThinking ? "min-h-[24px] py-0 leading-[1.4]" : "min-h-[28px] pt-1 pb-2 leading-[1.5]",
           // 用户要求滑动期间绝不误触「用时 42秒 >」等整行摘要的悬停高亮，且鼠标稳定悬停满 >= 300ms 才平滑提亮文字（移出 0ms 即时复位）。
           "transition-[color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
@@ -527,13 +535,17 @@ export function ActivityGroup({
 
       {/* 按 v0.1.3 基线还原（UIP-0164、UIP-0127 / activity.js:375,428 & style.css:2193-2195）：
           始终保留块级 .activity-body 节点（收起态内容置空零渲染开销），续接组顶部零内边距（pt-0），常规组 pt-2（桌面与手机共用）。 */}
-      <div ref={bodyRef} onScrollCapture={handleBodyScrollCapture} className={cn("activity-body min-w-0", showSummary ? "pt-2" : "pt-0")}>
+      <div
+        ref={bodyRef}
+        onScrollCapture={handleBodyScrollCapture}
+        className={cn("activity-body min-w-0", !showSummary ? "pt-0" : isCompactPureThinking ? "pt-0.5" : "pt-2")}
+      >
         {outerOpen ? (
           renderBlocks.length === 0 ? (
             historyLoad ? (
               renderCommandGroup("history", [], false, historyLoad)
             ) : effectiveWorking && ownsLiveTail && !deferWorkingBelow ? (
-              <PendingThinkingCommandRow reducedMotion={reducedMotion} />
+              <PendingThinkingCommandRow reducedMotion={reducedMotion} compact={isCompactPureThinking} />
             ) : deferWorkingBelow || !ownsLiveTail ? null : (
               renderCommandGroup("empty", [], false, null)
             )

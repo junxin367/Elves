@@ -149,8 +149,9 @@ export function TranscriptEventLine({
       role={resolvedRole}
       aria-label={resolvedDescription ? `${resolvedLabel}。${resolvedDescription}` : resolvedLabel}
       className={cn(
-        // 对齐旧基线 style.css:2024：事件行字号 0.78571rem（11px @ 14px，随 --font-size 缩放）、行高 1.5、间距 7px、上下外边距 20px。
-        "transcript-event muted relative my-5 flex w-full items-center justify-center gap-[7px] text-[0.78571rem] leading-[1.5] text-muted select-none",
+        // 对齐旧基线 style.css:2024：事件行字号 0.78571rem（11px @ 14px，随 --font-size 缩放）、行高 1.5、间距 7px、上下外边距 20px；
+        // 阶段 1-11：统一 min-h 与 ⓘ 信息按钮同高（--control-inline-size 桌面 28px/手机 32px），保证有无详情按钮的同款横线垂直高度与上下留白一致。
+        "transcript-event muted relative my-5 flex min-h-[var(--control-inline-size,28px)] w-full items-center justify-center gap-[7px] text-[0.78571rem] leading-[1.5] text-muted select-none",
         resolvedVariant,
         isGoalCompleted && "text-success-text",
         className,

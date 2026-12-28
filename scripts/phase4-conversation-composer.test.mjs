@@ -20484,3 +20484,145 @@ test("Antigravity TC-01 回归：create 回包 permissionMode 透传交接快照
     ctrl.dispose();
   }
 });
+
+test("阶段 1 返工 F8：quoteOverflowObserver 宽度为 0 时不清除溢出标记，会话从 display: none 重新显示时重新量一次", async () => {
+  const quoteOverflowMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/quoteOverflowObserver.ts");
+  const { syncQuoteLabelOverflow, syncQuoteOverflowInRoot, installQuoteOverflowObserver, QUOTE_OVERFLOW_ATTR } = quoteOverflowMod;
+
+  const makeEl = ({ clientWidth = 0, scrollWidth = 0, matches = false, attrs = {}, descendants = [] } = {}) => {
+    const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    return {
+      nodeType: 1,
+      isConnected: true,
+      clientWidth,
+      scrollWidth,
+      matches: () => matches,
+      closest: () => (matches ? null : null),
+      querySelectorAll: () => descendants,
+      getAttribute: k => attrMap.get(k) ?? null,
+      hasAttribute: k => attrMap.has(k),
+      setAttribute: (k, v) => {
+        attrMap.set(k, String(v));
+      },
+      removeAttribute: k => {
+        attrMap.delete(k);
+      },
+    };
+  };
+
+  // 1) 宽度为 0（后台 display: none）时绝不清除已有 data-quote-overflow="true"，也不给未溢出隐藏节点误打标
+  const keptOverflowEl = makeEl({ clientWidth: 120, scrollWidth: 260, matches: true });
+  const freshHiddenEl = makeEl({ clientWidth: 0, scrollWidth: 260, matches: true });
+  assert.equal(syncQuoteLabelOverflow(keptOverflowEl), true);
+  assert.equal(keptOverflowEl.getAttribute(QUOTE_OVERFLOW_ATTR), "true");
+
+  keptOverflowEl.clientWidth = 0;
+  keptOverflowEl.scrollWidth = 0;
+  assert.equal(syncQuoteLabelOverflow(keptOverflowEl), true, "单节点宽度为 0 时应保持原有溢出标记不被清除");
+  assert.equal(keptOverflowEl.getAttribute(QUOTE_OVERFLOW_ATTR), "true");
+  syncQuoteOverflowInRoot({ querySelectorAll: () => [keptOverflowEl, freshHiddenEl] });
+  assert.equal(keptOverflowEl.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "批量重测遇 0 宽度不得清除已有溢出标记");
+  assert.equal(freshHiddenEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "原本未标溢出的 0 宽度节点不得误打标");
+
+  // 2) installQuoteOverflowObserver：后台缩放窗口时保留标记；从 display: none（移除 hidden / 置 data-keepalive-active=true）重新显示时重新量一次
+  const origMO = globalThis.MutationObserver;
+  const origRO = globalThis.ResizeObserver;
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+
+  let moCallback = null;
+  let moOptions = null;
+  let roCallback = null;
+  const rafQueue = [];
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      moCallback = cb;
+    }
+    observe(_target, opts) {
+      moOptions = opts;
+    }
+    disconnect() {}
+  }
+  class FakeResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  try {
+    globalThis.MutationObserver = FakeMutationObserver;
+    globalThis.ResizeObserver = FakeResizeObserver;
+    globalThis.requestAnimationFrame = cb => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+
+    const labelStaysOverflow = makeEl({ clientWidth: 120, scrollWidth: 260, matches: true });
+    const labelBecomesOverflow = makeEl({ clientWidth: 200, scrollWidth: 180, matches: true });
+    const labelBecomesFit = makeEl({ clientWidth: 120, scrollWidth: 180, matches: true });
+    const slot = makeEl({
+      attrs: { "data-main-keepalive-slot": "main:t1", "data-keepalive-active": "true" },
+      descendants: [labelStaysOverflow, labelBecomesOverflow, labelBecomesFit],
+    });
+    const root = makeEl({ descendants: [labelStaysOverflow, labelBecomesOverflow, labelBecomesFit] });
+
+    const dispose = installQuoteOverflowObserver(root);
+    try {
+      assert.equal(labelStaysOverflow.getAttribute(QUOTE_OVERFLOW_ATTR), "true");
+      assert.equal(labelBecomesOverflow.hasAttribute(QUOTE_OVERFLOW_ATTR), false);
+      assert.equal(labelBecomesFit.getAttribute(QUOTE_OVERFLOW_ATTR), "true");
+
+      // 切到后台（display: none）并缩放窗口：所有标签宽度变 0，ResizeObserver 触发全量重测
+      slot.setAttribute("hidden", "");
+      slot.setAttribute("data-keepalive-active", "false");
+      labelStaysOverflow.clientWidth = 0;
+      labelStaysOverflow.scrollWidth = 0;
+      labelBecomesOverflow.clientWidth = 0;
+      labelBecomesOverflow.scrollWidth = 0;
+      labelBecomesFit.clientWidth = 0;
+      labelBecomesFit.scrollWidth = 0;
+
+      roCallback?.();
+      while (rafQueue.length > 0) rafQueue.shift()();
+      assert.equal(labelStaysOverflow.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "后台缩放窗口不得清除既有溢出标记");
+      assert.equal(labelBecomesFit.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "后台宽度为 0 时暂不误删既有标记");
+
+      // 核对 MutationObserver 监听属性过滤：必须监听可见性属性，禁止监听高频 style/class
+      assert.equal(moOptions?.attributes, true, "MutationObserver 必须监听可见性恢复属性");
+      assert.ok(Array.isArray(moOptions?.attributeFilter) && moOptions.attributeFilter.includes("hidden"), "attributeFilter 必须包含 hidden");
+      assert.equal(moOptions.attributeFilter.includes("style"), false, "attributeFilter 禁止包含高频 style");
+      assert.equal(moOptions.attributeFilter.includes("class"), false, "attributeFilter 禁止包含高频 class");
+
+      // 从 display: none 重新显示（移除 hidden、恢复 data-keepalive-active="true"），并在新窗口尺寸下重测
+      slot.removeAttribute("hidden");
+      slot.setAttribute("data-keepalive-active", "true");
+      labelStaysOverflow.clientWidth = 100;
+      labelStaysOverflow.scrollWidth = 260;
+      labelBecomesOverflow.clientWidth = 100; // 缩窄后由不溢出变为溢出
+      labelBecomesOverflow.scrollWidth = 180;
+      labelBecomesFit.clientWidth = 240; // 拉宽后由溢出变为不溢出
+      labelBecomesFit.scrollWidth = 180;
+
+      moCallback?.([
+        { type: "attributes", attributeName: "hidden", target: slot },
+        { type: "attributes", attributeName: "data-keepalive-active", target: slot },
+      ]);
+      while (rafQueue.length > 0) rafQueue.shift()();
+
+      assert.equal(labelStaysOverflow.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "切回后仍溢出的长引用保持渐隐");
+      assert.equal(labelBecomesOverflow.getAttribute(QUOTE_OVERFLOW_ATTR), "true", "后台缩窄窗口导致新溢出的引用切回后必须补上渐隐");
+      assert.equal(labelBecomesFit.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "后台拉宽窗口后不再溢出的引用切回后必须清除渐隐");
+    } finally {
+      dispose();
+    }
+  } finally {
+    globalThis.MutationObserver = origMO;
+    globalThis.ResizeObserver = origRO;
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});

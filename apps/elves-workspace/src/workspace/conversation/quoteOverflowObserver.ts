@@ -14,13 +14,19 @@ export const QUOTE_FADE_LABEL_SELECTOR =
   ".inline-skill-name, .inline-file-name, .inline-quote-label, .quote-pill-label, .message-quote-label, .quote-preview-title, .quote-preview-path, .user-file-attachment-label, .composer-attachment-caption, .workspace-reader-tab-title";
 export const QUOTE_OVERFLOW_ATTR = "data-quote-overflow";
 const OVERFLOW_TOLERANCE_PX = 1;
+const VISIBILITY_REVEAL_ATTRS = ["hidden", "data-keepalive-active", "data-keepalive-visible"] as const;
 
 /** 同步单个引用文本节点的溢出标记，返回当前是否溢出。 */
 export function syncQuoteLabelOverflow(el: HTMLElement): boolean {
   const clientWidth = el.clientWidth;
   const scrollWidth = el.scrollWidth;
-  const overflowing = clientWidth > 0 && scrollWidth > clientWidth + OVERFLOW_TOLERANCE_PX;
   const current = el.getAttribute(QUOTE_OVERFLOW_ATTR) === "true";
+  // 用户要求（阶段 1 返工 F8）：节点位于隐藏容器（如后台会话 display: none）导致宽度为 0 时，
+  // 不清除也不改写既有溢出标记，待重新显示并拥有真实几何宽度后再重新测量。
+  if (clientWidth <= 0) {
+    return current;
+  }
+  const overflowing = scrollWidth > clientWidth + OVERFLOW_TOLERANCE_PX;
   if (overflowing && !current) {
     el.setAttribute(QUOTE_OVERFLOW_ATTR, "true");
   } else if (!overflowing && el.hasAttribute(QUOTE_OVERFLOW_ATTR)) {
@@ -29,16 +35,65 @@ export function syncQuoteLabelOverflow(el: HTMLElement): boolean {
   return overflowing;
 }
 
+/** 先集中读取所有待测节点的水平尺寸，再集中写回溢出属性，避免交替读写触发布局抖动。 */
+function syncQuoteLabelsBatch(nodes: Iterable<HTMLElement>): { readonly overflowCount: number; readonly hasZeroWidth: boolean } {
+  const pendingWrites: Array<{ readonly el: HTMLElement; readonly overflowing: boolean; readonly current: boolean; readonly hasAttr: boolean }> = [];
+  let overflowCount = 0;
+  let hasZeroWidth = false;
+  for (const el of nodes) {
+    if (!el || el.isConnected === false) continue;
+    const clientWidth = el.clientWidth;
+    const scrollWidth = el.scrollWidth;
+    // 用户要求（阶段 1 返工 F8）：隐藏态（display: none）宽度为 0 时跳过写回，不清除既有 data-quote-overflow="true"。
+    if (clientWidth <= 0) {
+      hasZeroWidth = true;
+      continue;
+    }
+    const overflowing = scrollWidth > clientWidth + OVERFLOW_TOLERANCE_PX;
+    if (overflowing) overflowCount += 1;
+    const hasAttr = el.hasAttribute(QUOTE_OVERFLOW_ATTR);
+    const current = hasAttr && el.getAttribute(QUOTE_OVERFLOW_ATTR) === "true";
+    if ((overflowing && !current) || (!overflowing && hasAttr)) {
+      pendingWrites.push({ el, overflowing, current, hasAttr });
+    }
+  }
+  for (let i = 0; i < pendingWrites.length; i += 1) {
+    const entry = pendingWrites[i]!;
+    if (entry.overflowing && !entry.current) {
+      entry.el.setAttribute(QUOTE_OVERFLOW_ATTR, "true");
+    } else if (!entry.overflowing && entry.hasAttr) {
+      entry.el.removeAttribute(QUOTE_OVERFLOW_ATTR);
+    }
+  }
+  return { overflowCount, hasZeroWidth };
+}
+
 /** 批量同步容器内全部引用文本节点的溢出状态，返回溢出节点数。 */
 export function syncQuoteOverflowInRoot(root: ParentNode | null | undefined): number {
   if (!root || typeof root.querySelectorAll !== "function") return 0;
   const nodes = root.querySelectorAll<HTMLElement>(QUOTE_FADE_LABEL_SELECTOR);
-  let overflowCount = 0;
-  for (let i = 0; i < nodes.length; i += 1) {
-    const node = nodes[i];
-    if (node && syncQuoteLabelOverflow(node)) overflowCount += 1;
+  return syncQuoteLabelsBatch(nodes).overflowCount;
+}
+
+function resolveRevealedContainer(rec: MutationRecord): HTMLElement | null {
+  if (rec.type !== "attributes" || rec.target.nodeType !== 1) return null;
+  const el = rec.target as HTMLElement;
+  const attr = rec.attributeName;
+  if (attr === "hidden") {
+    return el.hasAttribute("hidden") ? null : el;
   }
-  return overflowCount;
+  if (attr === "data-keepalive-active" || attr === "data-keepalive-visible") {
+    return el.getAttribute(attr) === "true" ? el : null;
+  }
+  return null;
+}
+
+/** 仅检查节点本身或其所属的单个引用标签，绝不对父容器向下 querySelectorAll 重扫子树。 */
+function collectDirectQuoteLabel(node: Node, bucket: Set<HTMLElement>): void {
+  const el = node.nodeType === 1 ? (node as HTMLElement) : node.nodeType === 3 ? node.parentElement : null;
+  if (!el || typeof el.closest !== "function") return;
+  const label = el.closest<HTMLElement>(QUOTE_FADE_LABEL_SELECTOR);
+  if (label) bucket.add(label);
 }
 
 function collectQuoteLabelsFromNode(node: Node, bucket: Set<HTMLElement>): void {
@@ -74,6 +129,8 @@ function collectQuoteLabelsFromNode(node: Node, bucket: Set<HTMLElement>): void 
 export function installQuoteOverflowObserver(root: HTMLElement): () => void {
   let disposed = false;
   let rafId: number | null = null;
+  let revealRafId: number | null = null;
+  const pendingRevealNodes = new Set<HTMLElement>();
 
   const scheduleFullSync = () => {
     if (disposed || rafId !== null) return;
@@ -87,6 +144,25 @@ export function installQuoteOverflowObserver(root: HTMLElement): () => void {
     }
   };
 
+  const scheduleRevealSync = (nodes: Iterable<HTMLElement>) => {
+    if (disposed) return;
+    for (const node of nodes) pendingRevealNodes.add(node);
+    if (pendingRevealNodes.size === 0 || revealRafId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      revealRafId = requestAnimationFrame(() => {
+        revealRafId = null;
+        if (disposed || pendingRevealNodes.size === 0) return;
+        const batch = Array.from(pendingRevealNodes);
+        pendingRevealNodes.clear();
+        syncQuoteLabelsBatch(batch);
+      });
+    } else {
+      const batch = Array.from(pendingRevealNodes);
+      pendingRevealNodes.clear();
+      syncQuoteLabelsBatch(batch);
+    }
+  };
+
   syncQuoteOverflowInRoot(root);
 
   let mutationObserver: MutationObserver | null = null;
@@ -94,25 +170,41 @@ export function installQuoteOverflowObserver(root: HTMLElement): () => void {
     mutationObserver = new MutationObserver(records => {
       if (disposed) return;
       const dirty = new Set<HTMLElement>();
+      const revealedLabels = new Set<HTMLElement>();
       for (let i = 0; i < records.length; i += 1) {
         const rec = records[i];
         if (!rec) continue;
         if (rec.type === "characterData") {
-          collectQuoteLabelsFromNode(rec.target, dirty);
+          collectDirectQuoteLabel(rec.target, dirty);
         } else if (rec.type === "childList") {
           for (let j = 0; j < rec.addedNodes.length; j += 1) {
             const added = rec.addedNodes[j];
             if (added) collectQuoteLabelsFromNode(added, dirty);
           }
-          collectQuoteLabelsFromNode(rec.target, dirty);
+          // 阶段 1-10：只检查新增节点及目标自身所属标签，绝不对变动父容器调用 querySelectorAll 重扫整棵子树
+          collectDirectQuoteLabel(rec.target, dirty);
+        } else if (rec.type === "attributes") {
+          // 阶段 1 返工 F8：仅在隐藏会话/保活容器从 display: none 恢复显示时，定向重测该容器子树内的引用标签
+          const revealed = resolveRevealedContainer(rec);
+          if (revealed) {
+            collectQuoteLabelsFromNode(revealed, revealedLabels);
+          }
         }
       }
+      for (const label of revealedLabels) dirty.add(label);
       if (dirty.size === 0) return;
-      for (const el of dirty) {
-        if (el.isConnected) syncQuoteLabelOverflow(el);
+      const result = syncQuoteLabelsBatch(dirty);
+      if (revealedLabels.size > 0 && result.hasZeroWidth) {
+        scheduleRevealSync(revealedLabels);
       }
     });
-    mutationObserver.observe(root, { childList: true, subtree: true, characterData: true });
+    mutationObserver.observe(root, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: [...VISIBILITY_REVEAL_ATTRS],
+    });
   }
 
   let resizeObserver: ResizeObserver | null = null;
@@ -131,6 +223,11 @@ export function installQuoteOverflowObserver(root: HTMLElement): () => void {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+    if (revealRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(revealRafId);
+      revealRafId = null;
+    }
+    pendingRevealNodes.clear();
     mutationObserver?.disconnect();
     resizeObserver?.disconnect();
   };

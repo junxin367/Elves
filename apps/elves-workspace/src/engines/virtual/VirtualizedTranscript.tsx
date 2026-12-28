@@ -1,5 +1,5 @@
 import { cn } from "@elves/ui";
-import { defaultRangeExtractor, elementScroll, useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, elementScroll, observeElementOffset, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -39,6 +39,7 @@ import {
   readRealContentHeight,
 } from "./transcriptAnchorExecutor";
 import { useKeepAliveSlotActivationEffects, useProgressiveOverscan } from "./useTranscriptKeepAliveSlot";
+import { createUserScrollInteractionTracker, isEditableEventTarget, shouldClearUpwardMomentum } from "./userScrollInteraction";
 
 export interface TranscriptRowItem {
   readonly id: string;
@@ -505,18 +506,6 @@ export function installTranscriptSelectionPinListener<T extends TranscriptRowIte
   };
 }
 
-function isEditableEventTarget(target: EventTarget | null): boolean {
-  if (typeof Element !== "function" || !(target instanceof Element)) return false;
-  return Boolean(target.closest("input, textarea, select, [contenteditable]"));
-}
-
-function isVerticalScrollbarPointerDown(el: HTMLElement, event: PointerEvent): boolean {
-  if (event.target !== el || !(el.scrollHeight > el.clientHeight + 1)) return false;
-  if (!(event.offsetY >= 0 && event.offsetY < el.clientHeight)) return false;
-  const isRtl = typeof getComputedStyle === "function" && getComputedStyle(el).direction === "rtl";
-  return isRtl ? event.offsetX < 0 : event.offsetX >= el.clientWidth;
-}
-
 function applyShrinkBufferCssVar(el: HTMLElement | null, bufferPx: number): void {
   if (!el) return;
   if (bufferPx > 0) {
@@ -675,6 +664,52 @@ function computeMomentumComposerDelta(params: {
 }
 
 /** 绑定原生滚轮/触控/滚动条/滚动事件与任务清单嵌套交接（从 VirtualizedTranscript 拆出，保持主组件紧凑可读） */
+function createTaskPlanConversationScrollHandler(params: {
+  readonly el: HTMLElement;
+  readonly controller: ScrollAnchorController;
+  readonly anchorExecutor: TranscriptAnchorExecutor;
+  readonly onDirectGesture: () => void;
+  readonly onCancelPending: () => void;
+  readonly notifyUserScrollDelta: (
+    deltaY: number,
+    meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+  ) => unknown;
+  readonly isBlocked: () => boolean;
+  readonly onBottomBlocked: () => void;
+}) {
+  const { el, controller, anchorExecutor, onDirectGesture, onCancelPending, notifyUserScrollDelta, isBlocked, onBottomBlocked } = params;
+  return (used: number, meta: { readonly atBottomDown?: boolean; readonly remaining?: number; readonly totalDelta: number }) => {
+    onDirectGesture();
+    if (used < 0) {
+      onCancelPending();
+      applyUserScrollIntentWithAnchor(controller, anchorExecutor, "up");
+      notifyUserScrollDelta(used, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        source: "taskPlan",
+      });
+      return;
+    }
+    if (used > 0 || meta.atBottomDown) {
+      onCancelPending();
+      applyUserScrollIntentWithAnchor(controller, anchorExecutor, "down");
+      const effectiveDelta = used > 0 ? used : Math.max(0, meta.remaining ?? meta.totalDelta);
+      if (effectiveDelta > 0) {
+        notifyUserScrollDelta(effectiveDelta, {
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          source: "taskPlan",
+        });
+      }
+      if (meta.atBottomDown && isBlocked()) {
+        onBottomBlocked();
+      }
+    }
+  };
+}
+
 function useTranscriptScrollListeners({
   scrollContainerRef,
   sessionKey,
@@ -714,6 +749,13 @@ function useTranscriptScrollListeners({
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
 }): void {
+  // 输出期间这两个回调每次更新都会换新引用。放进依赖会让监听每秒重建约 6 次，
+  // “正在拖滚动条 / 正在划词 / 触屏惯性方向”这些写在闭包里的状态跟着丢失，用户上翻会被拉回底部；改为经 ref 读取最新回调。
+  const latestScrollCallbacksRef = useRef({ maybeTriggerTopLoadOlder, onAfterScroll });
+  useLayoutEffect(() => {
+    latestScrollCallbacksRef.current = { maybeTriggerTopLoadOlder, onAfterScroll };
+  }, [maybeTriggerTopLoadOlder, onAfterScroll]);
+
   // 用户要求流式输出期间手动滚动（尤其鼠标滚轮上滚）立即接管阅读位置，不再被自动拉回最新内容：（LP-0554 按 6072e9be6 恢复）
   // 统一在同一手势管线内先联动移动端输入区折叠/展开并施加展开容差，再做 24px 方向感知贴底复核与 250ms 滚轮连续性分层。
   useEffect(() => {
@@ -722,10 +764,32 @@ function useTranscriptScrollListeners({
 
     const wheelLayerTracker = createWheelScrollLayerTracker();
     const touchTrack: TouchGestureTrackingState = { dir: 0, reversalAccumPx: 0 };
+    let touchMovedVertically = false;
     let momentumDir: -1 | 0 | 1 = 0;
     let lastDirectGestureAtMs = -Infinity;
     let prevScrollSnap: { clampedTop: number; clientHeight: number } | null = null;
     const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    const interactionTracker = createUserScrollInteractionTracker({
+      el,
+      getLastScrollTop: () => controller.getLastScrollTop?.() ?? null,
+      onKeyboardFocusScrollUp: () => {
+        pendingRestoreRef.current = null;
+        onUserCancelPendingJump();
+        applyUserScrollIntentWithAnchor(controller, anchorExecutor, "up");
+      },
+    });
+    // 监听状态机恢复跟随（点击“回到底部”、发送消息、切回 LIVE_TAIL 或回底重附着），
+    // 在任何后续 scroll 到达前同步清掉向上的触屏惯性方向，避免尚未收到中间 scroll 就遭遇排版收缩而被误判为用户上翻。
+    let prevAutoFollow = controller.getState().autoFollow;
+    const unsubscribeFollow = controller.subscribe(nextState => {
+      if (!prevAutoFollow && nextState.autoFollow) {
+        if (momentumDir < 0) {
+          momentumDir = 0;
+        }
+        interactionTracker.clearOnAutoFollowResumed();
+      }
+      prevAutoFollow = nextState.autoFollow;
+    });
 
     const syncPrevScrollSnap = () => {
       if (el.clientHeight <= 0) return;
@@ -756,37 +820,25 @@ function useTranscriptScrollListeners({
     // 按 6072e9be6 恢复（LP-0581）：挂载任务清单与所属会话之间的滚轮（250ms 同轮锁定）及触屏惯性交接控制器
     const taskPlanScrollHandle = mountTaskPlanScroll(el, {
       getScope: () => sessionKey ?? "",
-      onConversationScroll: (used, meta) => {
-        lastDirectGestureAtMs = nowMs();
-        momentumDir = 0;
-        if (used < 0) {
+      onConversationScroll: createTaskPlanConversationScrollHandler({
+        el,
+        controller,
+        anchorExecutor,
+        onDirectGesture: () => {
+          lastDirectGestureAtMs = nowMs();
+          momentumDir = 0;
+          interactionTracker.clearDirectGesture();
+        },
+        onCancelPending: () => {
           pendingRestoreRef.current = null;
           onUserCancelPendingJump();
-          applyUserScrollIntentWithAnchor(controller, anchorExecutor, "up");
-          notifyUserScrollDelta(used, {
-            scrollTop: el.scrollTop,
-            scrollHeight: el.scrollHeight,
-            clientHeight: el.clientHeight,
-            source: "taskPlan",
-          });
-        } else if (used > 0 || meta.atBottomDown) {
-          pendingRestoreRef.current = null;
-          onUserCancelPendingJump();
-          applyUserScrollIntentWithAnchor(controller, anchorExecutor, "down");
-          const effectiveDelta = used > 0 ? used : Math.max(0, meta.remaining ?? meta.totalDelta);
-          if (effectiveDelta > 0) {
-            notifyUserScrollDelta(effectiveDelta, {
-              scrollTop: el.scrollTop,
-              scrollHeight: el.scrollHeight,
-              clientHeight: el.clientHeight,
-              source: "taskPlan",
-            });
-          }
-          if (meta.atBottomDown && isBlockedRef.current?.()) {
-            onBottomBlockedRef.current?.();
-          }
-        }
-      },
+        },
+        notifyUserScrollDelta,
+        isBlocked: () => isBlockedRef.current?.() === true,
+        onBottomBlocked: () => {
+          onBottomBlockedRef.current?.();
+        },
+      }),
     });
 
     const handleWheel = (event: WheelEvent) => {
@@ -802,6 +854,7 @@ function useTranscriptScrollListeners({
       if (wheelLayerTracker.resolveLayer(nestedCanConsume) === "nested") return;
       lastDirectGestureAtMs = nowMs();
       momentumDir = 0;
+      interactionTracker.clearDirectGesture();
       pendingRestoreRef.current = null;
       onUserCancelPendingJump();
       applyUserScrollIntentWithAnchor(controller, anchorExecutor, event.deltaY < 0 ? "up" : "down");
@@ -820,7 +873,9 @@ function useTranscriptScrollListeners({
       isTouchActiveRef.current = Boolean(touch);
       touchTrack.dir = 0;
       touchTrack.reversalAccumPx = 0;
+      touchMovedVertically = false;
       momentumDir = 0;
+      interactionTracker.clearDirectGesture({ clearPointerDrag: true });
       syncPrevScrollSnap();
     };
 
@@ -836,6 +891,7 @@ function useTranscriptScrollListeners({
       const rawScrollDelta = -dy;
       if (el.scrollHeight <= el.clientHeight + 1 && !(rawScrollDelta > 0 && isBlockedRef.current?.())) return;
       if (canNestedVerticalScrollConsume(event.target, el, rawScrollDelta)) return;
+      touchMovedVertically = true;
       const scrollDelta = filterTouchReversalDelta(touchTrack, rawScrollDelta);
       if (scrollDelta === 0) return;
       momentumDir = scrollDelta < 0 ? -1 : 1;
@@ -877,6 +933,7 @@ function useTranscriptScrollListeners({
       isTouchActiveRef.current = false;
       touchTrack.dir = 0;
       touchTrack.reversalAccumPx = 0;
+      touchMovedVertically = false;
       // 手指在会话底部（<= 24px）停止并松开时，若编辑框尚未展满且本轮手势非向上离底，从当前真实高度平滑补完展开并恢复贴底跟随。
       if (endedDir >= 0 && el.clientHeight > 0 && isBlockedRef.current?.()) {
         const shrinkBuf = controller.getState().shrinkBufferPx;
@@ -894,8 +951,10 @@ function useTranscriptScrollListeners({
     };
 
     const handlePointerDown = (event: PointerEvent) => {
-      // 点击或拖拽滚动条时仅解除程序滚动抑制，交由紧随其后的真实 scroll 方向判定上滑解除或下滑贴底，不再无条件强制按上滑解锁
-      if (isVerticalScrollbarPointerDown(el, event)) {
+      // 点击或拖拽滚动条时记录滚动条交互并解除程序滚动抑制，交由紧随其后的真实 scroll 方向判定上滑解除或下滑贴底，不再无条件强制按上滑解锁；
+      // 正文主按键按下时同步追踪划词拖边滚动（阶段 1 1-5）。
+      const kind = interactionTracker.onPointerDown(event);
+      if (kind === "scrollbar") {
         pendingRestoreRef.current = null;
         onUserCancelPendingJump();
         controller.clearProgrammaticScroll();
@@ -911,19 +970,40 @@ function useTranscriptScrollListeners({
       const clampedTopBefore = Math.max(0, Math.min(maxTopBefore, el.scrollTop));
       const prevSnap = prevScrollSnap;
       syncPrevScrollSnap();
+      const userInitiated = interactionTracker.isUserInitiatedOnScroll({
+        isTouchActive: isTouchActiveRef.current,
+        touchMovedVertically,
+        momentumDir,
+      });
 
       const result = controller.onScroll({
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
         clientHeight: el.clientHeight,
+        userInitiated,
       });
+      interactionTracker.settleScrollEvent(result);
+      // 已经恢复跟随（点了“回到底部”、发了消息）就说明上一次惯性结束了；不清掉的话，之后排版把位置挤小会被当成用户上翻。
+      if (
+        shouldClearUpwardMomentum({
+          isTouchActive: isTouchActiveRef.current,
+          momentumDir,
+          clampedTop: clampedTopBefore,
+          scrollingDown: result.scrollingDown,
+          autoFollow: result.state.autoFollow,
+        })
+      ) {
+        momentumDir = 0;
+      }
       if (result.trimmedBufferPx > 0) {
         applyShrinkBufferCssVar(el, result.state.shrinkBufferPx);
       }
       if (!result.isProgrammatic) {
         pendingRestoreRef.current = null;
         anchorExecutor.onUserScrollSettled();
-        onUserScrollRef.current?.();
+        if (userInitiated || !result.state.autoFollow) {
+          onUserScrollRef.current?.();
+        }
         // 松手后的合成器惯性滚动（Momentum Scroll）：按松手前单向意图继续平滑推进编辑框收起/展开，消除轻拨松手后编辑框卡在半截的问题。
         if (!isTouchActiveRef.current && prevSnap !== null && nowMs() - lastDirectGestureAtMs > DIRECT_GESTURE_MOMENTUM_GUARD_MS) {
           const inertiaDelta = computeMomentumComposerDelta({
@@ -948,9 +1028,9 @@ function useTranscriptScrollListeners({
       }
       const transientProgrammaticFollowGap = result.isProgrammatic && result.state.autoFollow && result.distanceFromBottom > BOTTOM_SNAP_THRESHOLD_PX;
       if (!transientProgrammaticFollowGap) {
-        onAfterScroll(el);
+        latestScrollCallbacksRef.current.onAfterScroll(el);
       }
-      maybeTriggerTopLoadOlder(el, result.isProgrammatic, result.scrollingUp);
+      latestScrollCallbacksRef.current.maybeTriggerTopLoadOlder(el, result.isProgrammatic, result.scrollingUp);
     };
 
     el.addEventListener("wheel", handleWheel, { passive: true });
@@ -962,6 +1042,8 @@ function useTranscriptScrollListeners({
     el.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
+      unsubscribeFollow();
+      interactionTracker.dispose();
       taskPlanScrollHandle.dispose();
       el.removeEventListener("wheel", handleWheel);
       el.removeEventListener("touchstart", handleTouchStart);
@@ -976,8 +1058,6 @@ function useTranscriptScrollListeners({
     controller,
     isBlockedRef,
     isTouchActiveRef,
-    maybeTriggerTopLoadOlder,
-    onAfterScroll,
     onBottomBlockedRef,
     onUserCancelPendingJump,
     onUserScrollDeltaRef,
@@ -1019,6 +1099,7 @@ function recordBoundedMapSize(map: Map<string, number>, key: string, size: numbe
 
 /** 创建并配置会话正文虚拟列表实例（A2：关闭 TanStack 滚动补偿，并在阅读态保活锚点行连续区间） */
 function useTranscriptVirtualizer<T extends TranscriptRowItem>({
+  activeRef,
   items,
   sessionKey,
   estimateSize,
@@ -1035,6 +1116,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   controller,
   anchorExecutor,
 }: {
+  readonly activeRef: RefObject<boolean>;
   readonly items: readonly T[];
   readonly sessionKey: string | null;
   readonly estimateSize?: (index: number, item: T) => number;
@@ -1186,6 +1268,19 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     rangeExtractor,
     initialOffset: initialFollowOffset,
     scrollToFn: handleVirtualizerScrollTo,
+    // 阶段 1（1-7 ⑤ 跨组联动）：后台保活槽改为 display: none 后，浏览器会上报 0×0 尺寸并归零 scrollTop；
+    // 隐藏态忽略 0×0 尺寸与偏移回调，保持隐藏前 scrollRect 与已挂载 DOM 行，消除切回首帧闪白与 E10 切回塌缩。
+    observeElementRect: (instance, cb) =>
+      observeElementRect(instance, rect => {
+        if (!activeRef.current || rect.width <= 0 || rect.height <= 0) return;
+        cb(rect);
+      }),
+    observeElementOffset: (instance, cb) =>
+      observeElementOffset(instance, (offset, isScrolling) => {
+        const el = instance.scrollElement;
+        if (!activeRef.current || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+        cb(offset, isScrolling);
+      }),
     // 用户要求（OPT-025 / 2026-12-18 补充 Bug 3）：
     // 离屏冻结项启用 content-visibility: hidden 时沿用冻结前实测尺寸，严禁回写 0px 引发 totalSize 与 scrollTop 塌缩闪烁。
     measureElement: (element, entry, instance) => {
@@ -1704,6 +1799,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   });
 
   const { scopedItemKeys, virtualizer, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes } = useTranscriptVirtualizer({
+    activeRef,
     items,
     sessionKey,
     estimateSize,
@@ -1861,6 +1957,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
 
   const handleAfterScroll = useCallback(
     (el: HTMLElement) => {
+      if (!activeRef.current) return;
       persistCurrentSnapshot(latestSnapshotCtxRef.current.sessionKey, el);
     },
     [persistCurrentSnapshot],
@@ -2072,6 +2169,8 @@ function TranscriptRowsList<T extends TranscriptRowItem>({
         data-index={virtualRow.index}
         data-row-id={item.id}
         data-row-key={String(virtualRow.key)}
+        data-row-role={itemMeta.role ?? undefined}
+        data-row-streaming={itemMeta.streaming === true ? "true" : undefined}
         data-turn-id={itemMeta.turnId ?? undefined}
         data-pinned={isPinned ? "true" : undefined}
         ref={handleMeasureVirtualRow}
@@ -2230,17 +2329,21 @@ function useTranscriptSessionEffects({
   ]);
 
   // 外部通知用户发送新消息：立即恢复贴底自动跟随、清零缓冲并滚动到底部（W3）
-  useLayoutEffect(() => {
-    if (userSendSignal === undefined || prevUserSendSignalRef.current === userSendSignal) return;
-    prevUserSendSignalRef.current = userSendSignal;
+  const commitPinToBottomIntent = (action: () => void) => {
     pendingRestoreRef.current = null;
     cancelPendingJumpRef.current?.();
-    controller.onUserSendMessage();
+    action();
     const el = scrollContainerRef.current;
     applyShrinkBufferCssVar(el, 0);
     pinContainerToBottom(el, { force: true });
     anchorExecutor.syncBaseline();
     persistCurrentSnapshot(sessionKey, el);
+  };
+
+  useLayoutEffect(() => {
+    if (userSendSignal === undefined || prevUserSendSignalRef.current === userSendSignal) return;
+    prevUserSendSignalRef.current = userSendSignal;
+    commitPinToBottomIntent(() => controller.onUserSendMessage());
   }, [
     anchorExecutor,
     cancelPendingJumpRef,
@@ -2260,14 +2363,7 @@ function useTranscriptSessionEffects({
     const wasDetached = prevIsDetachedRef.current;
     prevIsDetachedRef.current = isDetached;
     if (!wasDetached || isDetached) return;
-    pendingRestoreRef.current = null;
-    cancelPendingJumpRef.current?.();
-    controller.jumpToBottom();
-    const el = scrollContainerRef.current;
-    applyShrinkBufferCssVar(el, 0);
-    pinContainerToBottom(el, { force: true });
-    anchorExecutor.syncBaseline();
-    persistCurrentSnapshot(sessionKey, el);
+    commitPinToBottomIntent(() => controller.jumpToBottom());
   }, [
     anchorExecutor,
     cancelPendingJumpRef,

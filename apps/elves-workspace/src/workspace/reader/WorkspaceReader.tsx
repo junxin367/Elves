@@ -1,5 +1,6 @@
-import { type ContextMenuPoint, cn, pulseEnteringAttribute } from "@elves/ui";
+import { type ContextMenuPoint, StateBlock, StateStage, cn, pulseEnteringAttribute } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
 import type { PanelPushController } from "../../engines/panel";
 import { handleOverlayEscape } from "../../protocol/core/overlay-coordinator";
@@ -55,6 +56,126 @@ export { DEFAULT_DISPOSE_ON_PAGE_HIDE, handleWorkspaceReaderPageHide };
 
 /** 标签页切换视图淡入的兜底超时（6072e9be6 reader-tabs.js:151：140ms 动画 + 40ms）。 */
 const READER_VIEW_ENTER_FALLBACK_MS = 180;
+/** 滑到位后分帧挂载的内容规模门槛：超大文本/差异按 16 KiB、文件/变更列表按 60 项切分首帧外壳与次帧全量内容，避免填内容时主线程长停顿。 */
+const STAGED_MOUNT_TEXT_THRESHOLD = 16 * 1024;
+const STAGED_MOUNT_LIST_THRESHOLD = 60;
+const STAGED_MOUNT_INITIAL_LIST_COUNT = 40;
+
+function resolveSlideLoadingTitle(tab: ReaderTab | null): string {
+  if (!tab) return "正在加载…";
+  if (tab.kind === "file") return "正在读取文件内容…";
+  if (tab.kind === "diff") return "正在加载文件差异…";
+  if (tab.kind === "files") return "正在加载文件列表…";
+  if (tab.kind === "changes") return "正在加载变更列表…";
+  if (tab.kind === "side") return "正在加载侧边会话…";
+  if (tab.kind === "subagent") return "正在读取子智能体…";
+  if (tab.kind === "subagents") return "正在加载子智能体…";
+  if (tab.kind === "records" || tab.kind === "task") return "正在加载后台任务…";
+  return "正在加载…";
+}
+
+function needsStagedContentMount(tab: ReaderTab): boolean {
+  if (tab.kind === "file") return (tab.fileData?.text?.length ?? 0) >= STAGED_MOUNT_TEXT_THRESHOLD;
+  if (tab.kind === "diff") return (tab.diffData?.diffText?.length ?? 0) >= STAGED_MOUNT_TEXT_THRESHOLD;
+  if (tab.kind === "files") return (tab.filesData?.length ?? 0) >= STAGED_MOUNT_LIST_THRESHOLD;
+  if (tab.kind === "changes") return (tab.changesData?.length ?? 0) >= STAGED_MOUNT_LIST_THRESHOLD;
+  return false;
+}
+
+function buildStagedMountTab(tab: ReaderTab): ReaderTab {
+  if (tab.kind === "file") return { ...tab, fileData: null, loadState: "loading" };
+  if (tab.kind === "diff") return { ...tab, diffData: null, loadState: "loading" };
+  if (tab.kind === "files" && tab.filesData && tab.filesData.length > STAGED_MOUNT_INITIAL_LIST_COUNT) {
+    return { ...tab, filesData: tab.filesData.slice(0, STAGED_MOUNT_INITIAL_LIST_COUNT) };
+  }
+  if (tab.kind === "changes" && tab.changesData && tab.changesData.length > STAGED_MOUNT_INITIAL_LIST_COUNT) {
+    return { ...tab, changesData: tab.changesData.slice(0, STAGED_MOUNT_INITIAL_LIST_COUNT) };
+  }
+  return tab;
+}
+
+function readerEntryIdentityKey<T extends { readonly scopeKey: string; readonly tab: ReaderTab }>(entry: T): string {
+  return `${entry.scopeKey}::${entry.tab.id}`;
+}
+
+/**
+ * 用户要求（阶段 1 返工 F9）：关闭当前会话最后一个标签滑出期间，按关闭前的全量顺序将保留的快照条目放回原位，
+ * 禁止追加到数组末尾，避免 React 移动兄弟 DOM 节点导致右侧正文滚动位置在滑出期间从 3600 跳到 0。
+ */
+export function mergeClosingSnapshotEntries<T extends { readonly scopeKey: string; readonly tab: ReaderTab }>(
+  current: readonly T[],
+  snapshotEntries: readonly T[] | undefined,
+  active: boolean,
+  previousOrderKeys?: readonly string[],
+): readonly T[] {
+  if (!active || !snapshotEntries || snapshotEntries.length === 0) return current;
+  const currentIndexByKey = new Map<string, number>();
+  for (let i = 0; i < current.length; i += 1) {
+    currentIndexByKey.set(readerEntryIdentityKey(current[i]!), i);
+  }
+  const retainedByKey = new Map<string, T>();
+  for (const entry of snapshotEntries) {
+    const key = readerEntryIdentityKey(entry);
+    if (!currentIndexByKey.has(key)) retainedByKey.set(key, entry);
+  }
+  if (retainedByKey.size === 0) return current;
+  if (!previousOrderKeys || previousOrderKeys.length === 0) {
+    return [...current, ...retainedByKey.values()];
+  }
+
+  const merged: T[] = [];
+  const emittedCurrent = new Set<string>();
+  const emittedRetained = new Set<string>();
+  let currentCursor = 0;
+  const emitCurrentUntil = (endIndex: number) => {
+    while (currentCursor <= endIndex && currentCursor < current.length) {
+      const cur = current[currentCursor]!;
+      const curKey = readerEntryIdentityKey(cur);
+      if (!emittedCurrent.has(curKey)) {
+        merged.push(cur);
+        emittedCurrent.add(curKey);
+      }
+      currentCursor += 1;
+    }
+  };
+
+  for (const key of previousOrderKeys) {
+    const retained = retainedByKey.get(key);
+    if (retained) {
+      merged.push(retained);
+      emittedRetained.add(key);
+      continue;
+    }
+    const targetIdx = currentIndexByKey.get(key);
+    if (targetIdx === undefined || emittedCurrent.has(key)) continue;
+    emitCurrentUntil(targetIdx);
+  }
+  emitCurrentUntil(current.length - 1);
+  for (const [key, retained] of retainedByKey) {
+    if (!emittedRetained.has(key)) merged.push(retained);
+  }
+  return merged;
+}
+
+function pruneMountedKeySet(mounted: Set<string>, liveKeys: ReadonlySet<string>): void {
+  for (const key of mounted) {
+    if (!liveKeys.has(key)) mounted.delete(key);
+  }
+}
+
+interface ClosingLastTabSnapshot {
+  readonly scopeKey: string;
+  readonly authEpoch: number;
+  readonly tabs: ReadonlyArray<ReaderTab>;
+  readonly activeTabId: string | null;
+  readonly activeTab: ReaderTab | null;
+  readonly contentTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly contentOrderKeys: ReadonlyArray<string>;
+  readonly sessionTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly sessionOrderKeys: ReadonlyArray<string>;
+  readonly htmlTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly htmlOrderKeys: ReadonlyArray<string>;
+}
 
 export interface WorkspaceReaderProps extends ReaderTabLoaders {
   store?: ReaderStoreHook;
@@ -599,6 +720,177 @@ export function WorkspaceReader({
   // 同会话收起首帧在 useLayoutEffect 写入过渡前 panelSnapshot.open 仍为 true，保持可见避免 1 帧归零跳变；切会话首帧直接按目标会话显隐瞬收
   const isDesktopVisible = !effectiveIsMobile && (isScopeSwitching ? sessionOpen : sessionOpen || panelSnapshot.open || panelSnapshot.isTransitioning);
   const lockedInnerWidth = panelSnapshot.lockedInnerWidthPx ?? sessionWidth;
+
+  // 用户要求（阶段 1-8）：PC 展开推栏期间只显示标签栏和现有加载占位，数据请求照常在点击时发出，滑到位后再挂载正文，
+  // 内容多时分两帧挂载（首帧挂外壳/首批，次帧挂全量）；关闭最后一个标签时保留原画面滑完再卸载；减少动态效果或独立无网格挂载（无滑入动画）时直接挂载。
+  const reducedMotion = prefersReducedMotion();
+  const isDesktopOpeningSlide =
+    desktopGridManaged && !effectiveIsMobile && !reducedMotion && !isScopeSwitching && sessionOpen && panelSnapshot.phase !== "idle-open";
+
+  const mountedContentKeysRef = useRef<Set<string>>(new Set());
+  const mountedSessionKeysRef = useRef<Set<string>>(new Set());
+  const mountedHtmlKeysRef = useRef<Set<string>>(new Set());
+  const lastTrackedAuthEpochRef = useRef<number>(storeAuthEpoch);
+  const closingSnapshotRef = useRef<ClosingLastTabSnapshot | null>(null);
+  const [stagedMountedKeys, setStagedMountedKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  if (lastTrackedAuthEpochRef.current !== storeAuthEpoch) {
+    lastTrackedAuthEpochRef.current = storeAuthEpoch;
+    mountedContentKeysRef.current.clear();
+    mountedSessionKeysRef.current.clear();
+    mountedHtmlKeysRef.current.clear();
+    closingSnapshotRef.current = null;
+  }
+
+  if (effectiveIsMobile || isScopeSwitching || !isDesktopVisible) {
+    closingSnapshotRef.current = null;
+  } else if (sessionOpen && activeScopeKey && sessionTabs.length > 0) {
+    closingSnapshotRef.current = {
+      scopeKey: activeScopeKey,
+      authEpoch: storeAuthEpoch,
+      tabs: sessionTabs,
+      activeTabId,
+      activeTab,
+      contentTabs: keptAliveContentTabs.filter(entry => entry.scopeKey === activeScopeKey),
+      contentOrderKeys: keptAliveContentTabs.map(readerEntryIdentityKey),
+      sessionTabs: keptAliveSessionTabs.filter(entry => entry.scopeKey === activeScopeKey),
+      sessionOrderKeys: keptAliveSessionTabs.map(readerEntryIdentityKey),
+      htmlTabs: allHtmlPreviewTabs.filter(entry => entry.scopeKey === activeScopeKey),
+      htmlOrderKeys: allHtmlPreviewTabs.map(readerEntryIdentityKey),
+    };
+  }
+
+  const closingSnapshot = closingSnapshotRef.current;
+  const isClosingLastTab = Boolean(
+    !effectiveIsMobile &&
+      !reducedMotion &&
+      !isScopeSwitching &&
+      !sessionOpen &&
+      isDesktopVisible &&
+      sessionTabs.length === 0 &&
+      activeScopeKey &&
+      closingSnapshot &&
+      closingSnapshot.scopeKey === activeScopeKey &&
+      closingSnapshot.authEpoch === storeAuthEpoch &&
+      closingSnapshot.tabs.length > 0,
+  );
+
+  const renderedTabBarTabs = isClosingLastTab && closingSnapshot ? closingSnapshot.tabs : sessionTabs;
+  const renderedActiveTabId = isClosingLastTab && closingSnapshot ? closingSnapshot.activeTabId : activeTabId;
+  const renderedActiveTab = isClosingLastTab && closingSnapshot ? closingSnapshot.activeTab : activeTab;
+
+  const renderedContentTabs = useMemo(
+    () => mergeClosingSnapshotEntries(keptAliveContentTabs, closingSnapshot?.contentTabs, isClosingLastTab, closingSnapshot?.contentOrderKeys),
+    [closingSnapshot, isClosingLastTab, keptAliveContentTabs],
+  );
+  const renderedSessionTabs = useMemo(
+    () => mergeClosingSnapshotEntries(keptAliveSessionTabs, closingSnapshot?.sessionTabs, isClosingLastTab, closingSnapshot?.sessionOrderKeys),
+    [closingSnapshot, isClosingLastTab, keptAliveSessionTabs],
+  );
+  const renderedHtmlPreviewTabs = useMemo(
+    () => mergeClosingSnapshotEntries(allHtmlPreviewTabs, closingSnapshot?.htmlTabs, isClosingLastTab, closingSnapshot?.htmlOrderKeys),
+    [allHtmlPreviewTabs, closingSnapshot, isClosingLastTab],
+  );
+
+  // 清理已彻底卸载（含滑出完毕后）的标签记录，防止键集合累积
+  const liveContentKeySet = useMemo(() => new Set(renderedContentTabs.map(entry => `${entry.scopeKey}::${entry.tab.id}`)), [renderedContentTabs]);
+  pruneMountedKeySet(mountedContentKeysRef.current, liveContentKeySet);
+  const liveSessionKeySet = useMemo(() => new Set(renderedSessionTabs.map(entry => `${entry.scopeKey}::${entry.tab.id}`)), [renderedSessionTabs]);
+  pruneMountedKeySet(mountedSessionKeysRef.current, liveSessionKeySet);
+  const liveHtmlKeySet = useMemo(() => new Set(renderedHtmlPreviewTabs.map(entry => `${entry.scopeKey}::${entry.tab.id}`)), [renderedHtmlPreviewTabs]);
+  pruneMountedKeySet(mountedHtmlKeysRef.current, liveHtmlKeySet);
+
+  const pendingStageKeys: string[] = [];
+  let showSlideLoadingPlaceholder = false;
+  const desktopContentEntries: Array<{ readonly scopeKey: string; readonly tab: ReaderTab; readonly entryKey: string }> = [];
+  for (const entry of renderedContentTabs) {
+    const entryKey = `${entry.scopeKey}::${entry.tab.id}`;
+    const alreadyMounted = mountedContentKeysRef.current.has(entryKey);
+    const isCurrentTab = entry.scopeKey === activeScopeKey && entry.tab.id === renderedActiveTabId;
+    if (!alreadyMounted && isDesktopOpeningSlide) {
+      if (isCurrentTab) showSlideLoadingPlaceholder = true;
+      continue;
+    }
+    const shouldStage =
+      !alreadyMounted &&
+      !reducedMotion &&
+      typeof requestAnimationFrame === "function" &&
+      !stagedMountedKeys.has(entryKey) &&
+      needsStagedContentMount(entry.tab);
+    if (shouldStage) {
+      pendingStageKeys.push(entryKey);
+      desktopContentEntries.push({ scopeKey: entry.scopeKey, tab: buildStagedMountTab(entry.tab), entryKey });
+    } else {
+      mountedContentKeysRef.current.add(entryKey);
+      desktopContentEntries.push({ scopeKey: entry.scopeKey, tab: entry.tab, entryKey });
+    }
+  }
+
+  const desktopSessionEntries: Array<{ readonly scopeKey: string; readonly tab: ReaderTab; readonly deferContentMount?: boolean }> = [];
+  for (const entry of renderedSessionTabs) {
+    const entryKey = readerEntryIdentityKey(entry);
+    const alreadyMounted = mountedSessionKeysRef.current.has(entryKey);
+    const isCurrentTab = entry.scopeKey === activeScopeKey && entry.tab.id === renderedActiveTabId;
+    if (!alreadyMounted && isDesktopOpeningSlide) {
+      if (isCurrentTab) {
+        showSlideLoadingPlaceholder = true;
+        // 用户要求（阶段 1 返工 F10）：侧边会话与子智能体会话点击时即挂载轻量控制器发起读历史请求，
+        // 滑动期间经 deferContentMount 延迟正文挂载，保持滑到位前新增元素 <= 60（E10），滑到位后首帧直出正文。
+        if (entry.tab.kind === "side" || entry.tab.kind === "subagent") {
+          desktopSessionEntries.push({ ...entry, deferContentMount: true });
+        }
+      }
+      continue;
+    }
+    mountedSessionKeysRef.current.add(entryKey);
+    desktopSessionEntries.push(entry);
+  }
+
+  const desktopHtmlEntries: Array<{ readonly scopeKey: string; readonly tab: ReaderTab }> = [];
+  for (const entry of renderedHtmlPreviewTabs) {
+    const entryKey = `${entry.scopeKey}::${entry.tab.id}`;
+    const alreadyMounted = mountedHtmlKeysRef.current.has(entryKey);
+    const isCurrentTab = entry.scopeKey === activeScopeKey && entry.tab.id === renderedActiveTabId;
+    if (!alreadyMounted && isDesktopOpeningSlide) {
+      if (isCurrentTab) showSlideLoadingPlaceholder = true;
+      continue;
+    }
+    mountedHtmlKeysRef.current.add(entryKey);
+    desktopHtmlEntries.push(entry);
+  }
+
+  const pendingStageSignature = pendingStageKeys.join("\u0000");
+  useEffect(() => {
+    if (!pendingStageSignature || typeof requestAnimationFrame !== "function") return;
+    const keysToCommit = pendingStageSignature.split("\u0000");
+    const rafId = requestAnimationFrame(() => {
+      setStagedMountedKeys(prev => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const key of keysToCommit) {
+          if (!next.has(key)) {
+            next.add(key);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [pendingStageSignature]);
+
+  useEffect(() => {
+    setStagedMountedKeys(prev => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const key of prev) {
+        if (liveContentKeySet.has(key)) next.add(key);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [liveContentKeySet, storeAuthEpoch]);
   // OPT-025（2026-12-16）：桌面三列 Grid 模式下右侧阅读器全程留在第 3 列文档流中，
   // 由外层 @property --workspace-reader-track 驱动真实列宽过渡（220ms 弹入 / 165ms 弹出，拖拽 0ms 跟手），
   // 1px 左分隔线紧贴主会话原生垂直滚动条 0px，工具栏与内容区 1:1 保留 v0.1.3 淡入淡出与微缩放质感（样式见 workspace-app.css）。
@@ -769,8 +1061,8 @@ export function WorkspaceReader({
             {activeScopeKey ? (
               <ReaderTabBar
                 scopeKey={activeScopeKey}
-                tabs={sessionTabs}
-                activeTabId={activeTabId}
+                tabs={renderedTabBarTabs}
+                activeTabId={renderedActiveTabId}
                 tabBarScrollLeft={activeSession?.tabBarScrollLeft ?? 0}
                 isDesktopClient={isDesktopClient}
                 isAndroidContainer={isAndroidContainer}
@@ -795,20 +1087,20 @@ export function WorkspaceReader({
             ) : null}
 
             <div ref={readerStageRef} className="workspace-reader-view relative flex min-h-0 flex-1 flex-col overflow-hidden">
+              {showSlideLoadingPlaceholder && isDesktopVisible ? (
+                <StateStage data-role="reader-slide-loading-placeholder" className="px-4">
+                  <StateBlock kind="loading" title={resolveSlideLoadingTitle(renderedActiveTab)} />
+                </StateStage>
+              ) : null}
+
               {/* 隐藏保活普通内容标签层（LP-0281 按 6072e9be6 恢复）：文件/变更/详情切换、折叠或切换会话时仅隐藏不卸载，关闭/换授权/卸载时释放 */}
-              {keptAliveContentTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-                const isCurrentContentVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
-                const isCurrentContentActive = sessionOpen && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+              {desktopContentEntries.map(({ scopeKey: ownerScopeKey, tab, entryKey }) => {
+                const isCurrentContentVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === renderedActiveTabId;
+                const isCurrentContentActive = (sessionOpen || isClosingLastTab) && ownerScopeKey === activeScopeKey && tab.id === renderedActiveTabId;
                 return (
-                  <KeepAliveContentTabSlot
-                    key={`${ownerScopeKey}::${tab.id}`}
-                    scopeKey={ownerScopeKey}
-                    tabId={tab.id}
-                    scrollTop={tab.scrollTop}
-                    visible={isCurrentContentVisible}
-                  >
+                  <KeepAliveContentTabSlot key={entryKey} scopeKey={ownerScopeKey} tabId={tab.id} scrollTop={tab.scrollTop} visible={isCurrentContentVisible}>
                     <WorkspaceErrorBoundary
-                      resetKey={`${ownerScopeKey}::${tab.id}`}
+                      resetKey={entryKey}
                       scopeLabel={`reader-content:${tab.kind}`}
                       title="标签页渲染异常"
                       description="当前标签页遇到未预期的渲染错误，主会话与其他标签未受影响。可点击重新加载恢复。"
@@ -822,17 +1114,17 @@ export function WorkspaceReader({
               })}
 
               {/* 用户要求打开空标签面板时默认展示“新建标签”功能入口，不再显示“暂无打开的标签页”空占位；（LP-0772 按 6072e9be6 恢复） */}
-              {!activeTab && isDesktopVisible && activeScopeKey ? (
+              {!renderedActiveTab && isDesktopVisible && activeScopeKey ? (
                 <LauncherTabView capabilities={launcherCapabilities} onChooseAction={action => handleLauncherAction(activeScopeKey, null, action)} />
               ) : null}
 
               {/* 隐藏保活同文档侧边会话与子智能体层：桌面 165ms 收起过渡期间（isDesktopVisible）保持当前标签可见不首帧瞬隐，切标签或彻底收起后再隐藏保活不卸载 */}
               <KeepAliveSessionTabLayer
-                tabs={keptAliveSessionTabs}
+                tabs={desktopSessionEntries}
                 isDesktopVisible={isDesktopVisible}
-                sessionOpen={sessionOpen}
+                sessionOpen={sessionOpen || isClosingLastTab}
                 activeScopeKey={activeScopeKey}
-                activeTabId={activeTabId}
+                activeTabId={renderedActiveTabId}
                 storeAuthEpoch={storeAuthEpoch}
                 onOpenFileFromSlot={openFileFromSessionSlot}
                 renderSideSession={renderSideSession}
@@ -840,13 +1132,13 @@ export function WorkspaceReader({
                 onCloseTab={(scopeKey, tabId) => runTabBarClose(scopeKey, () => store.getState().closeTab(tabId, scopeKey))}
               />
 
-              {/* 隐藏保活 HTML 安全沙盒层（同标签原地切换预览/源码，按 3 槽 LRU 保活） */}
+              {/* 隐藏保活 HTML 安全沙盒层（同标签原地切换预览/源码，按 3 槽 LRU 保活；已挂载 iframe 展开时绝不卸载重载） */}
               <HtmlPreviewKeepAliveLayer
-                allHtmlPreviewTabs={allHtmlPreviewTabs}
+                allHtmlPreviewTabs={desktopHtmlEntries}
                 keptAliveHtmlKeys={keptAliveHtmlKeys}
                 isDesktopVisible={isDesktopVisible}
                 activeScopeKey={activeScopeKey}
-                activeTabId={activeTabId}
+                activeTabId={renderedActiveTabId}
                 onSwitchToSource={switchHtmlTabToSource}
                 onOpenExternalHtml={onOpenExternalHtml}
                 onReloadTab={onLoadHtmlPreview ? (ownerScopeKey, tab) => void loadTabData(ownerScopeKey, tab, { force: true }) : undefined}

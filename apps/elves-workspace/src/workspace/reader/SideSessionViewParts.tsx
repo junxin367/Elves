@@ -1,4 +1,4 @@
-import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionAttentionState, sessionStatusPresentation } from "../../../../../assets/harness/session-status.js";
 import { isMissingThreadErrorForSession } from "../../protocol/conversation/session-model";
 import { session as coreSession } from "../../protocol/core/state";
@@ -35,6 +35,24 @@ import { applyScheduledPromptSpacing, blurPromptEditorIfFocused } from "../conve
 import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
+
+/** 构造右侧侧边/子智能体 ConversationController 共用请求适配层。 */
+export function createReaderControllerTransport(
+  transport: RuntimeTransport,
+  opts: { readonly isReadOnly: () => boolean; readonly getAuthScope?: () => string },
+) {
+  return {
+    requestJson: <T = unknown>(path: string, body?: unknown, reqOpts?: { readonly signal?: AbortSignal; readonly idempotencyKey?: string }) =>
+      transport.request<T>(path, {
+        method: body === undefined ? "GET" : "POST",
+        body,
+        signal: reqOpts?.signal,
+        idempotencyKey: reqOpts?.idempotencyKey,
+      }),
+    isReadOnly: opts.isReadOnly,
+    ...(opts.getAuthScope ? { getAuthScope: opts.getAuthScope } : {}),
+  };
+}
 import {
   type ComposerController,
   type ComposerDraftPayload,
@@ -70,6 +88,12 @@ import {
 } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
 import type { ReaderSideSessionData } from "./readerStore";
+import {
+  INITIAL_SESSION_MISSING_STATE,
+  type SessionSlidePreloadHandle,
+  createSessionSlidePreloadHandle,
+  useSessionSlidePreloadSnapshot,
+} from "./sessionSlidePreload";
 import type { SidePaneRuntimeHandle } from "./SideSessionView";
 
 export interface SideSessionViewProps {
@@ -104,6 +128,7 @@ export interface SideSessionViewProps {
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSyncSideState?: (threadId: string, patch: Partial<ReaderSideSessionData>, source?: "pane" | "related" | "event", scopeKey?: string) => void;
   readonly onRegisterSidePane?: (threadId: string, handle: SidePaneRuntimeHandle) => () => void;
+  readonly onHistoryCommitted?: (threadId: string) => boolean;
 }
 
 export const INITIAL_MISSING_STATE: MissingThreadState = { missing: false, checking: false, reason: "" };
@@ -618,6 +643,113 @@ export function useSideSessionDraft(composer: ComposerController, threadId: stri
   return { draft, draftDirtyRef, updateDraft, clearDraft, flushDraftNow, setDraftComposing };
 }
 
+async function runSideSlideLoad(params: {
+  readonly threadId: string;
+  readonly force: boolean;
+  readonly getAuthScope: () => string | undefined;
+  readonly getSideSessionEphemeral: () => boolean | undefined;
+  readonly sideController: {
+    readonly reloadThread: (threadId: string, opts?: { readonly allowMissingCheck?: boolean }) => Promise<unknown>;
+  };
+  readonly preloadHandle: SessionSlidePreloadHandle;
+}): Promise<void> {
+  const { threadId, force, getAuthScope, getSideSessionEphemeral, sideController, preloadHandle } = params;
+  if (!threadId) return;
+  const liveSlice = workspaceStores.threadLive.getState().byThreadId[threadId];
+  const hasTurns = Boolean(liveSlice?.turns && liveSlice.turns.length > 0);
+  const seq = preloadHandle.beginLoad(threadId, { force, hasTurns });
+  if (!seq) return;
+  try {
+    const result = await sideController.reloadThread(threadId);
+    if (result && typeof result === "object" && (result as { readonly reason?: unknown }).reason === "session_store_syncing") {
+      const syncRes = result as { readonly message?: string; readonly errorCode?: string };
+      preloadHandle.markLoaded(seq, threadId, {
+        missingState: INITIAL_SESSION_MISSING_STATE,
+        errorMessage: syncRes.message || "会话记录正在后台同步",
+        errorCode: syncRes.errorCode || SESSION_STORE_SYNCING_ERROR_CODE,
+      });
+    } else {
+      preloadHandle.markLoaded(seq, threadId, { missingState: INITIAL_SESSION_MISSING_STATE });
+    }
+  } catch (err) {
+    // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/session-reader.js:1860,1992
+    // 侧边缺失判定统一对齐 isMissingThreadErrorForSession（支持 scope/ephemeral 与未加载 404）。
+    const rawThread = workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined;
+    const isEphemeral = rawThread?.ephemeral !== false && getSideSessionEphemeral() !== false;
+    const effectiveThread = rawThread
+      ? rawThread.ephemeral !== isEphemeral
+        ? { ...rawThread, ephemeral: isEphemeral }
+        : rawThread
+      : { ephemeral: isEphemeral };
+    const expectedScope = privateInputScope(coreSession) ?? (getAuthScope() || null);
+    if (isMissingThreadErrorForSession(err, threadId, "side", effectiveThread, expectedScope)) {
+      preloadHandle.markMissing(seq, threadId, err instanceof Error ? err.message : "", { markLoaded: true });
+    } else {
+      preloadHandle.markError(
+        seq,
+        threadId,
+        err instanceof Error ? err.message : "读取侧边会话失败",
+        isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null,
+      );
+    }
+  } finally {
+    preloadHandle.finishLoad(seq);
+  }
+}
+
+/**
+ * 用户要求（阶段 1 返工 F10）：侧边会话滑开期外层预取 Hook。
+ * - PC 右侧面板首次滑开期间（deferContentMount=true）即发起 reloadThread 读历史请求，
+ *   结果写入共享 preloadHandle（滑动期间无订阅者，零组件重算），滑到位挂载正文后零二次请求、首帧直出历史；
+ * - 完整保留 session_store_syncing、isMissingThreadErrorForSession 与 useMainFirstGateDeferred 语义。
+ */
+export function useSideSlideInitialPreload(params: {
+  readonly threadId: string;
+  readonly visible: boolean;
+  readonly authScope?: string;
+  readonly sideSessionEphemeral?: boolean;
+  readonly sideController: {
+    readonly reloadThread: (threadId: string, opts?: { readonly allowMissingCheck?: boolean }) => Promise<unknown>;
+  };
+  readonly preloadHandle: SessionSlidePreloadHandle;
+}): (force?: boolean) => Promise<void> {
+  const { threadId, visible, authScope, sideSessionEphemeral, sideController, preloadHandle } = params;
+  const authScopeRef = useRef(authScope);
+  const sideSessionEphemeralRef = useRef(sideSessionEphemeral);
+
+  useLayoutEffect(() => {
+    authScopeRef.current = authScope;
+    sideSessionEphemeralRef.current = sideSessionEphemeral;
+  }, [authScope, sideSessionEphemeral]);
+
+  const loadSideThread = useCallback(
+    (force = false) =>
+      runSideSlideLoad({
+        threadId,
+        force,
+        getAuthScope: () => authScopeRef.current,
+        getSideSessionEphemeral: () => sideSessionEphemeralRef.current,
+        sideController,
+        preloadHandle,
+      }),
+    [preloadHandle, sideController, threadId],
+  );
+
+  const deferColdInitialLoad = useMainFirstGateDeferred(undefined);
+
+  useEffect(() => {
+    preloadHandle.syncThreadId(threadId);
+    if (!visible || !threadId) return;
+    const snap = preloadHandle.getSnapshot();
+    if (snap.loadedThreadId === threadId || snap.inFlightThreadId === threadId) return;
+    const hasTurns = Boolean(workspaceStores.threadLive.getState().byThreadId[threadId]?.turns?.length);
+    if (!hasTurns && deferColdInitialLoad) return;
+    void loadSideThread(false);
+  }, [deferColdInitialLoad, loadSideThread, preloadHandle, threadId, visible]);
+
+  return loadSideThread;
+}
+
 /** 侧边会话历史加载、缺失态与重新检查 Hook。 */
 export function useSideThreadLoader(params: {
   readonly threadId: string;
@@ -630,72 +762,22 @@ export function useSideThreadLoader(params: {
   readonly sideController: {
     readonly reloadThread: (threadId: string, opts?: { readonly allowMissingCheck?: boolean }) => Promise<unknown>;
   };
+  readonly preloadHandle?: SessionSlidePreloadHandle;
+  readonly loadSideThread?: (force?: boolean) => Promise<void>;
 }) {
-  const { threadId, visible, hasTurns, isEphemeral, rawThread, authScope, paneOnlineRef, sideController } = params;
-  const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [errorCode, setErrorCode] = useState<string | null>(null);
-  const [missingState, setMissingState] = useState<MissingThreadState>(INITIAL_MISSING_STATE);
-  const loadedThreadRef = useRef("");
-  const rawThreadRef = useRef(rawThread);
-  rawThreadRef.current = rawThread;
-  const isEphemeralRef = useRef(isEphemeral);
-  isEphemeralRef.current = isEphemeral;
-  const authScopeRef = useRef(authScope);
-  authScopeRef.current = authScope;
-
-  useEffect(() => {
-    setMissingState(INITIAL_MISSING_STATE);
-    setErrorMessage(null);
-    setErrorCode(null);
-  }, [threadId]);
-
-  const loadSideThread = useCallback(
-    async (force = false) => {
-      if (!threadId) return;
-      if (!force && loadedThreadRef.current === threadId && hasTurns) return;
-      setLoading(true);
-      setErrorMessage(null);
-      setErrorCode(null);
-      try {
-        const result = await sideController.reloadThread(threadId);
-        loadedThreadRef.current = threadId;
-        if (result && typeof result === "object" && (result as { readonly reason?: unknown }).reason === "session_store_syncing") {
-          const syncRes = result as { readonly message?: string; readonly errorCode?: string };
-          setMissingState(INITIAL_MISSING_STATE);
-          setErrorMessage(syncRes.message || "会话记录正在后台同步");
-          setErrorCode(syncRes.errorCode || SESSION_STORE_SYNCING_ERROR_CODE);
-        } else {
-          setMissingState(INITIAL_MISSING_STATE);
-        }
-      } catch (err) {
-        // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/session-reader.js:1860,1992
-        // 侧边缺失判定统一对齐 isMissingThreadErrorForSession（支持 scope/ephemeral 与未加载 404）。
-        const effectiveThread = rawThreadRef.current
-          ? typeof isEphemeralRef.current === "boolean" && rawThreadRef.current.ephemeral !== isEphemeralRef.current
-            ? { ...rawThreadRef.current, ephemeral: isEphemeralRef.current }
-            : rawThreadRef.current
-          : typeof isEphemeralRef.current === "boolean"
-            ? { ephemeral: isEphemeralRef.current }
-            : null;
-        const expectedScope = privateInputScope(coreSession) ?? (authScopeRef.current || null);
-        if (isMissingThreadErrorForSession(err, threadId, "side", effectiveThread, expectedScope)) {
-          loadedThreadRef.current = threadId;
-          setMissingState({
-            missing: true,
-            checking: false,
-            reason: err instanceof Error ? err.message : "",
-          });
-        } else {
-          setErrorMessage(err instanceof Error ? err.message : "读取侧边会话失败");
-          setErrorCode(isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null);
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [hasTurns, sideController, threadId],
-  );
+  const { threadId, visible, isEphemeral, authScope, paneOnlineRef, sideController } = params;
+  const [fallbackHandle] = useState(createSessionSlidePreloadHandle);
+  const preloadHandle = params.preloadHandle ?? fallbackHandle;
+  const fallbackLoadSideThread = useSideSlideInitialPreload({
+    threadId,
+    visible: params.loadSideThread ? false : visible,
+    authScope,
+    sideSessionEphemeral: isEphemeral,
+    sideController,
+    preloadHandle,
+  });
+  const loadSideThread = params.loadSideThread ?? fallbackLoadSideThread;
+  const { loading, errorMessage, errorCode, missingState } = useSessionSlidePreloadSnapshot(preloadHandle);
 
   const handleRecheckMissing = useCallback(async () => {
     if (!threadId) return;
@@ -707,19 +789,11 @@ export function useSideThreadLoader(params: {
         // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/conversation-pane.js:1352
         // 缺失态点击「重新检查」透传 allowMissingCheck: true，串行先查 /api/read/thread 防 500 破坏占位。
         await sideController.reloadThread(threadId, { allowMissingCheck: true });
-        loadedThreadRef.current = threadId;
+        preloadHandle.markPolledLoaded(threadId);
       },
-      onStateChange: setMissingState,
+      onStateChange: next => preloadHandle.setMissingState(threadId, next),
     });
-  }, [missingState.checking, missingState.reason, paneOnlineRef, sideController, threadId]);
-
-  const deferColdInitialLoad = useMainFirstGateDeferred(undefined);
-
-  useEffect(() => {
-    if (!visible || !threadId || loadedThreadRef.current === threadId) return;
-    if (!hasTurns && deferColdInitialLoad) return;
-    void loadSideThread(false);
-  }, [deferColdInitialLoad, hasTurns, loadSideThread, threadId, visible]);
+  }, [missingState.checking, missingState.reason, paneOnlineRef, preloadHandle, sideController, threadId]);
 
   return { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing };
 }

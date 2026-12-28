@@ -524,13 +524,14 @@ export interface FileCodeHighlightDriver {
   readonly dispose: () => void;
 }
 
-const FILE_HIGHLIGHT_INITIAL_LINES = 300;
+const FILE_HIGHLIGHT_INITIAL_LINES = 120;
 const FILE_HIGHLIGHT_LOOKAHEAD_LINES = 120;
-const FILE_HIGHLIGHT_STEP_LINES = 200;
+const FILE_HIGHLIGHT_STEP_LINES = 120;
 const FILE_HIGHLIGHT_MAX_LINES = 20_000;
 const FILE_HIGHLIGHT_MAX_LINE_LENGTH = 8_192;
-const FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS = 48;
-const FILE_HIGHLIGHT_FRAME_BUDGET_MS = 10;
+// 阶段 1（A1-2）：单块高亮预算控制在 8ms 内，防止与首次挂载/布局叠加形成 >50ms 长任务。
+const FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS = 8;
+const FILE_HIGHLIGHT_FRAME_BUDGET_MS = 8;
 
 export function buildFileCodeHighlightKey(enabled: boolean, tabId: string, filePath: string, explicitLanguage: string | undefined, sourceText: string): string {
   if (!enabled) return "";
@@ -657,17 +658,28 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
       }
 
       ensureHighlightAdoptedStyleSheet();
-      if (isShikiLanguageLoaded(lang)) {
+      const scheduleStart = (targetLang: string) => {
         cancelScheduledFrame();
-        runChunk(sourceKey, lang, chunkSeq);
+        const expectedSeq = chunkSeq;
+        if (typeof requestAnimationFrame === "function") {
+          // 阶段 1（A1-2）：将首块高亮错开至挂载后的下一帧执行，避免与文件视图首次挂载和虚拟列表测量挤在同一帧产生 >50ms 停顿。
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            runChunk(sourceKey, targetLang, expectedSeq);
+          });
+        } else {
+          runChunk(sourceKey, targetLang, expectedSeq);
+        }
+      };
+      if (isShikiLanguageLoaded(lang)) {
+        scheduleStart(lang);
         return;
       }
 
       const token = ++loadSeq;
       void ensureShikiLanguageLoaded(lang).then(loaded => {
         if (disposed || !listener || token !== loadSeq || !loaded || activeSourceKey !== sourceKey) return;
-        cancelScheduledFrame();
-        runChunk(sourceKey, loaded, chunkSeq);
+        scheduleStart(loaded);
       });
     },
     dispose: () => {

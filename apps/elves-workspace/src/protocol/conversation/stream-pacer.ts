@@ -8,11 +8,15 @@
 import { nowMs, prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 
 const MAX_DRAIN_FRAMES = 8;
-const INITIAL_EWMA_CHARS_PER_MS = 0.24;
-const MIN_CHARS_PER_MS = 0.12;
-const MAX_CHARS_PER_MS = 0.95;
-const BACKLOG_CATCHUP_THRESHOLD = 36;
-const BACKLOG_CATCHUP_FACTOR = 0.12;
+// 用户要求（阶段 1 第 2 节）：文字是一批一批到的（AGY 约 0.16 秒一批，gpt 6.1 sol 的 Claude 约 0.33 秒一批）；
+// 按最近到达间隔匀速摊开，不设每秒最低字数且不向上取整，每帧上限随模型到达速度放宽，结束后仍在 8 帧内补完尾字。
+const INITIAL_ARRIVAL_GAP_MS = 160; // 还没有第二批时用的初值
+const ARRIVAL_GAP_STRETCH = 1.4; // 比估计的间隔多摊一点，下一批晚到也接得上
+const MAX_SPREAD_MS = 500; // 一批最多摊这么久
+const BASE_MAX_CHARS_PER_MS = 0.6; // 平时每帧最多约 10 字
+const FAST_ARRIVAL_FACTOR = 1.5; // 模型本身更快时（实测有每秒 700 字的），上限放宽到平均到达速度的 1.5 倍，不越积越多
+const ARRIVAL_RATE_WINDOW_MS = 1000; // 平均到达速度大约看最近 1 秒，不被开头的一大批带偏
+const MAX_LAG_MS = 650; // 保底：积压不超过这个时长能放完的量
 const FIRST_FRAME_STEP_MS = 16.67;
 
 const entries = new Map<any, any>();
@@ -22,6 +26,19 @@ let tickCallback: any = null;
 let frameId: any = null;
 let lastFrameAt: any = 0;
 let listenersInstalled: any = false;
+// 更新一次画面的耗时随设备和正文长短变化：电脑 2～4 毫秒，手机级 30～70 毫秒。更新后看下一帧隔了多久，
+// 超过一帧就按这个间隔的 4 倍拉开更新，把更新占用控制在四分之一以内；中间由 350 毫秒渐显衔接。
+const SLOW_UPDATE_MS = 24;
+const UPDATE_SPACING_FACTOR = 4;
+const MAX_UPDATE_SPACING_MS = 160;
+// 单帧测量截断在 80ms：完整保留慢设备真实 33~75ms 帧耗时以维持 4 倍隔开保护，同时拦截页面重载/GC 的 150~200ms 离群尖峰，避免锁死 160ms 间隔。
+const MAX_MEASURED_UPDATE_GAP_MS = 80;
+// 非对称 EWMA 滞回权重：上升 0.3（从 16.67ms 基线起步，单次偶发 <=40ms 抖动平滑 <=24ms，电脑与并发冷启动不误触）；
+// 下降 0.09（兼顾慢设备保护稳态不震荡与偶发重载尖峰快速退回 60fps）。
+const UPDATE_GAP_ATTACK_ALPHA = 0.3;
+const UPDATE_GAP_DECAY_ALPHA = 0.09;
+let updateGapMs = 0;
+let measureNextFrame = false;
 
 const PANE_KEY_PREFIX = "pane:";
 
@@ -70,8 +87,60 @@ function bypassPacing(): any {
   return prefersReducedMotion() || pageHidden();
 }
 
-function safeAdvanceLength(text?: any, current?: any, step?: any): any {
-  let next: any = Math.min(text.length, current + Math.max(1, step));
+const TABLE_LINE_RE = /^ *\|/u;
+const TABLE_DELIMITER_LINE_RE = /^ *\|[\s:|-]*-[\s:|-]*$/u;
+const HEADING_LINE_RE = /^ *#{1,6}\s/u;
+
+/**
+ * 阶段 1-13（第 2.1 节第 4 条）：表格的分隔行（| --- | --- |）写出来时画面没有变化，
+ * 已经到达的部分一次放出，不占出字时间，否则表头后面会停顿约 0.35 秒。
+ */
+function skipTableDelimiterLine(text: string, next: number): number {
+  const lineStart = text.lastIndexOf("\n", next - 1) + 1;
+  const lineEnd = text.indexOf("\n", next);
+  const line = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+  if (!lineStart || !TABLE_DELIMITER_LINE_RE.test(line)) return next;
+  return lineEnd < 0 ? text.length : lineEnd + 1;
+}
+
+/**
+ * 防止单帧推进同时跨越“前一行正文/列表 → 标题（~28px + 52px = 80px）”、“表前正文/标题 → 表头”（~72px）、
+ * “表头 → 表体行 / 多行表体”（~70~87px），或“表格最后一行 → 表后新段落”（~35px + ~45px = 80px）：
+ * 若本帧在跨入标题行、非分隔表格行或刚离开表格进入非空新段落前已输出前一行内容，则截断在新行行首留给下一帧；
+ * 收尾第 8 帧（allowTableSplit=false）不做截断，确保严格在 8 帧内补完尾字。
+ */
+function clampTableLineBoundary(text: string, current: number, rawNext: number): number {
+  let searchFrom = current;
+  let sawTableBefore = false;
+  const curLineStart = text.lastIndexOf("\n", Math.max(0, current - 1)) + 1;
+  const curLineEnd = text.indexOf("\n", curLineStart);
+  const curLine = text.slice(curLineStart, curLineEnd < 0 ? text.length : curLineEnd);
+  if (TABLE_LINE_RE.test(curLine)) sawTableBefore = true;
+  while (searchFrom < rawNext) {
+    const nlIdx = text.indexOf("\n", searchFrom);
+    if (nlIdx < 0 || nlIdx + 1 >= rawNext) break;
+    const nextLineStart = nlIdx + 1;
+    const nextLineEnd = text.indexOf("\n", nextLineStart);
+    const nextLine = text.slice(nextLineStart, nextLineEnd < 0 ? text.length : nextLineEnd);
+    const isTableLine = TABLE_LINE_RE.test(nextLine);
+    const isTableContent = isTableLine && !TABLE_DELIMITER_LINE_RE.test(nextLine);
+    const isHeadingLine = HEADING_LINE_RE.test(nextLine);
+    const isPostTableBlock = sawTableBefore && !isTableLine && nextLine.trim().length > 0;
+    if (isTableContent || isHeadingLine || isPostTableBlock) {
+      if (text.slice(current, nextLineStart).trim().length > 0) {
+        return nextLineStart;
+      }
+    }
+    if (isTableLine) sawTableBefore = true;
+    searchFrom = nextLineStart;
+  }
+  return rawNext;
+}
+
+function safeAdvanceLength(text?: any, current?: any, step?: any, { allowTableSplit = true }: any = {}): any {
+  const rawNext = Math.min(text.length, current + Math.max(1, step));
+  const boundedNext = allowTableSplit ? clampTableLineBoundary(text, current, rawNext) : rawNext;
+  let next: any = skipTableDelimiterLine(text, boundedNext);
   // 绝不在 UTF-16 代理对（Emoji 等增补平面字符）中间切分，避免单帧闪现乱码替换符。
   if (next < text.length && next > 0) {
     const code: any = text.charCodeAt(next - 1);
@@ -80,17 +149,68 @@ function safeAdvanceLength(text?: any, current?: any, step?: any): any {
   return Math.min(text.length, next);
 }
 
+function spreadRate(backlog: number, gapMs: number = INITIAL_ARRIVAL_GAP_MS, arrivalCharsPerMs: number = 0): number {
+  const limit = Math.max(BASE_MAX_CHARS_PER_MS, arrivalCharsPerMs * FAST_ARRIVAL_FACTOR);
+  return Math.min(limit, backlog / Math.min(MAX_SPREAD_MS, gapMs * ARRIVAL_GAP_STRETCH));
+}
+
+/** 统计 text[current..] 中首个大块行（标题或非分隔表格行）位置及剩余大块行（含表后非空段落）的逐帧预算。 */
+function inspectRemainingBlockStarts(text: string, current: number): { firstBlockStart: number; count: number } {
+  let firstBlockStart = -1;
+  let lastTableEnd = -1;
+  let count = 0;
+  let pos = current;
+  const lineStart0 = text.lastIndexOf("\n", Math.max(0, current - 1)) + 1;
+  if (current === lineStart0) pos = current;
+  else {
+    const nl = text.indexOf("\n", current);
+    pos = nl < 0 ? text.length : nl + 1;
+  }
+  while (pos < text.length) {
+    const end = text.indexOf("\n", pos);
+    const line = text.slice(pos, end < 0 ? text.length : end);
+    const isTableContent = TABLE_LINE_RE.test(line) && !TABLE_DELIMITER_LINE_RE.test(line);
+    const isHeading = HEADING_LINE_RE.test(line);
+    if (isTableContent || isHeading) {
+      if (firstBlockStart < 0) firstBlockStart = pos;
+      if (isTableContent) lastTableEnd = end < 0 ? text.length : end + 1;
+      count += 1;
+    }
+    if (end < 0) break;
+    pos = end + 1;
+  }
+  if (lastTableEnd > 0 && text.slice(lastTableEnd).trim().length > 0) {
+    count += 1;
+  }
+  return { firstBlockStart, count };
+}
+
 function computeStep(entry?: any, dtMs?: any): any {
   const backlog = entry.targetText.length - entry.displayedLength;
   if (backlog <= 0) return 0;
   if (entry.draining) {
     const frames: any = Math.max(1, entry.drainFramesLeft);
     entry.drainFramesLeft = Math.max(0, entry.drainFramesLeft - 1);
+    if (frames > 1) {
+      const { firstBlockStart, count } = inspectRemainingBlockStarts(entry.targetText, entry.displayedLength);
+      if (count > 0 && firstBlockStart > entry.displayedLength) {
+        // 标题/表格前正文先在前 (frames - count) 帧吐完，为后续每个标题与表格行预留独立渲染帧，防止同帧叠加 >60px
+        const reserveFrames = Math.min(count, frames - 1);
+        const prefixFrames = Math.max(1, frames - reserveFrames);
+        return Math.ceil((firstBlockStart - entry.displayedLength) / prefixFrames);
+      }
+    }
     return Math.ceil(backlog / frames);
   }
-  const rate: any = Math.max(MIN_CHARS_PER_MS, Math.min(MAX_CHARS_PER_MS, entry.ewmaCharsPerMs));
-  const catchup: any = backlog > BACKLOG_CATCHUP_THRESHOLD ? (backlog - BACKLOG_CATCHUP_THRESHOLD) * BACKLOG_CATCHUP_FACTOR : 0;
-  return Math.max(1, Math.min(backlog, Math.ceil(rate * dtMs + catchup)));
+  // 小数部分留到下一帧。慢速时这一帧可以是 0 字，不能向上取整，否则又变成放得太快、放完就停。
+  entry.carry = (entry.carry ?? 0) + Math.max(entry.charsPerMs, backlog / MAX_LAG_MS) * dtMs;
+  const rawStep = Math.min(backlog, Math.floor(entry.carry));
+  // 2 秒网络延迟/刷新重同步一次性回放数百字积压并恰逢隔开更新（dtMs > 32ms）时，
+  // 按条目自身真实到达速度限制单拍追赶上限（保底 36 字），避免慢速流单拍跳出 >40 字，同时绝不限制高速模型（agy-plain / 60 项列表）。
+  const maxSpacedStep = dtMs > 32 ? Math.max(36, Math.ceil((entry.arrivalCharsPerMs ?? 0) * FAST_ARRIVAL_FACTOR * dtMs)) : rawStep;
+  const step = Math.min(rawStep, maxSpacedStep);
+  entry.carry = step < rawStep ? 0 : entry.carry - step;
+  return step;
 }
 
 function cancelLoop(): any {
@@ -99,12 +219,19 @@ function cancelLoop(): any {
   }
   frameId = null;
   lastFrameAt = 0;
+  measureNextFrame = false;
+  // 仅当全部流式条目均已结束移除时重置慢设备耗时统计；单批吐完暂待下一批时 entries 仍有运行中条目，绝不清零
+  if (!entries.size) {
+    updateGapMs = 0;
+  }
 }
 
 function stepFrame(timestamp?: any): any {
   frameId = null;
   if (!entries.size) {
     lastFrameAt = 0;
+    updateGapMs = 0;
+    measureNextFrame = false;
     return;
   }
   if (bypassPacing()) {
@@ -112,7 +239,24 @@ function stepFrame(timestamp?: any): any {
     return;
   }
   const now: any = Number.isFinite(timestamp) ? timestamp : nowMs();
-  const dt: any = lastFrameAt ? Math.max(8, Math.min(80, now - lastFrameAt)) : FIRST_FRAME_STEP_MS;
+  if (measureNextFrame && lastFrameAt) {
+    const gap = Math.max(0, Math.min(MAX_MEASURED_UPDATE_GAP_MS, now - lastFrameAt));
+    // 阶段 1 返工 F1-3：以 16.67ms 正常帧间隔为初值做非对称滞回 EWMA：
+    // 1) 单帧测量截断在 80ms，保留慢设备真实 33~75ms 耗时，同时防止重载 200ms 离群尖峰锁死 160ms 间隔；
+    // 2) 手机慢设备反复跨过 24ms 后以 0.09 慢衰减稳态保持 4 倍隔开更新，避免保护生效后单帧回落 16.7ms 立刻关闭震荡。
+    const base = updateGapMs || FIRST_FRAME_STEP_MS;
+    const alpha = gap > SLOW_UPDATE_MS ? UPDATE_GAP_ATTACK_ALPHA : UPDATE_GAP_DECAY_ALPHA;
+    updateGapMs = base * (1 - alpha) + gap * alpha;
+  }
+  measureNextFrame = false;
+  // 收尾不隔开：最后一截要分 8 帧补完，隔开就成了一次补完，页面会猛地上移。
+  const draining = [...entries.values()].some(entry => entry.draining);
+  const spacing = !draining && updateGapMs > SLOW_UPDATE_MS ? Math.min(MAX_UPDATE_SPACING_MS, updateGapMs * UPDATE_SPACING_FACTOR) : 0;
+  if (lastFrameAt && now - lastFrameAt < spacing - 4) {
+    scheduleLoop();
+    return;
+  }
+  const dt: any = lastFrameAt ? Math.max(8, Math.min(MAX_UPDATE_SPACING_MS + 40, now - lastFrameAt)) : FIRST_FRAME_STEP_MS;
   lastFrameAt = now;
 
   const dirtyKeys: any = [];
@@ -122,7 +266,8 @@ function stepFrame(timestamp?: any): any {
     const backlog = entry.targetText.length - entry.displayedLength;
     if (backlog > 0) {
       const step: any = computeStep(entry, dt);
-      const next: any = safeAdvanceLength(entry.targetText, entry.displayedLength, step);
+      const allowTableSplit = !entry.draining || entry.drainFramesLeft > 0;
+      const next: any = step > 0 ? safeAdvanceLength(entry.targetText, entry.displayedLength, step, { allowTableSplit }) : entry.displayedLength;
       if (next !== entry.displayedLength) {
         entry.displayedLength = next;
         keyDirty = true;
@@ -138,9 +283,20 @@ function stepFrame(timestamp?: any): any {
     }
     if (keyDirty) dirtyKeys.push(key);
   }
-  if (dirtyKeys.length) notifyTickListeners(dirtyKeys);
+  if (dirtyKeys.length) {
+    measureNextFrame = true;
+    notifyTickListeners(dirtyKeys);
+  }
   if (hasPending) scheduleLoop();
-  else lastFrameAt = 0;
+  else {
+    lastFrameAt = 0;
+    measureNextFrame = false;
+    // 仅在全部条目均已排空移除（整轮结束）时重置慢设备间隔统计；
+    // AGY / Claude 流式中途单批吐完等待下一批到达时 entries 仍有 running 条目，必须保留 updateGapMs 以免每批重热掉帧。
+    if (!entries.size) {
+      updateGapMs = 0;
+    }
+  }
 }
 
 function scheduleLoop(): any {
@@ -242,7 +398,7 @@ export function seedStreamPacerFromTurns(turnsCollection?: any, keyPrefix: any =
       entries.set(key, {
         targetText: text,
         displayedLength: text.length,
-        ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+        charsPerMs: 0,
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
@@ -254,12 +410,14 @@ export function seedStreamPacerFromTurns(turnsCollection?: any, keyPrefix: any =
 
 export function updateStreamArrivalEwma(entry?: any, source?: any, now?: any): any {
   if (source.length > entry.targetText.length) {
-    const deltaLen = source.length - entry.targetText.length;
-    const dt: any = Math.max(20, Math.min(1500, now - entry.lastArrivalAt));
-    const instantRate = deltaLen / dt;
-    entry.ewmaCharsPerMs = 0.15 * instantRate + 0.85 * entry.ewmaCharsPerMs;
+    const elapsed: any = Math.max(16, now - entry.lastArrivalAt);
+    const gap: any = Math.min(1000, elapsed);
+    const weight = 1 - Math.exp(-gap / ARRIVAL_RATE_WINDOW_MS);
+    entry.arrivalCharsPerMs = (1 - weight) * (entry.arrivalCharsPerMs ?? 0) + weight * ((source.length - entry.targetText.length) / elapsed);
+    entry.gapMs = 0.3 * gap + 0.7 * (entry.gapMs ?? INITIAL_ARRIVAL_GAP_MS);
     entry.lastArrivalAt = now;
     entry.targetText = source;
+    entry.charsPerMs = spreadRate(source.length - entry.displayedLength, entry.gapMs, entry.arrivalCharsPerMs);
   } else if (source !== entry.targetText) {
     entry.targetText = source;
     entry.displayedLength = Math.min(entry.displayedLength, source.length);
@@ -277,7 +435,8 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
       entries.set(key, {
         targetText: source,
         displayedLength: source.length,
-        ewmaCharsPerMs: entries.get(key)?.ewmaCharsPerMs ?? INITIAL_EWMA_CHARS_PER_MS,
+        gapMs: entries.get(key)?.gapMs,
+        charsPerMs: 0,
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
@@ -296,7 +455,7 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
       entries.set(key, {
         targetText: source,
         displayedLength: source.length,
-        ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+        charsPerMs: 0,
         lastArrivalAt: now,
         draining: false,
         drainFramesLeft: MAX_DRAIN_FRAMES,
@@ -307,7 +466,7 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
     entry = {
       targetText: source,
       displayedLength: 0,
-      ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+      charsPerMs: spreadRate(source.length),
       lastArrivalAt: now,
       draining: false,
       drainFramesLeft: MAX_DRAIN_FRAMES,
@@ -387,46 +546,38 @@ export function feedStreamText(key?: any, fullText?: any): any {
   return true;
 }
 
+function flushEntryToTarget(entryKey: any, entry: any, flushedKeys: any[]): boolean {
+  let didFlush = false;
+  if (entry.displayedLength < entry.targetText.length || entry.draining) {
+    entry.displayedLength = entry.targetText.length;
+    entry.draining = false;
+    didFlush = true;
+    flushedKeys.push(entryKey);
+  }
+  if (!entry.running) entries.delete(entryKey);
+  return didFlush;
+}
+
 export function flushStreamPacer(key: any = null): any {
   let flushed: any = false;
-  let flushedKeys: any = null;
+  const flushedKeys: any[] = [];
   if (key != null && key !== "" && !String(key).endsWith(":")) {
     const entry: any = entries.get(key);
     if (!entry) return false;
-    if (entry.displayedLength < entry.targetText.length || entry.draining) {
-      entry.displayedLength = entry.targetText.length;
-      entry.draining = false;
-      flushed = true;
-      flushedKeys = [key];
-    }
-    if (!entry.running) entries.delete(key);
+    flushed = flushEntryToTarget(key, entry, flushedKeys);
   } else if (typeof key === "string" && key.endsWith(":")) {
-    flushedKeys = [];
     for (const [entryKey, entry] of entries) {
       if (!entryKey.startsWith(key)) continue;
-      if (entry.displayedLength < entry.targetText.length || entry.draining) {
-        entry.displayedLength = entry.targetText.length;
-        entry.draining = false;
-        flushed = true;
-        flushedKeys.push(entryKey);
-      }
-      if (!entry.running) entries.delete(entryKey);
+      if (flushEntryToTarget(entryKey, entry, flushedKeys)) flushed = true;
     }
   } else {
-    flushedKeys = [];
     for (const [entryKey, entry] of entries) {
-      if (entry.displayedLength < entry.targetText.length || entry.draining) {
-        entry.displayedLength = entry.targetText.length;
-        entry.draining = false;
-        flushed = true;
-        flushedKeys.push(entryKey);
-      }
-      if (!entry.running) entries.delete(entryKey);
+      if (flushEntryToTarget(entryKey, entry, flushedKeys)) flushed = true;
     }
     cancelLoop();
   }
   if (!hasAnyPendingEntry()) cancelLoop();
-  if (flushed) notifyTickListeners(flushedKeys?.length ? flushedKeys : undefined);
+  if (flushed) notifyTickListeners(flushedKeys.length ? flushedKeys : undefined);
   return flushed;
 }
 
@@ -434,16 +585,10 @@ export function flushStreamPacer(key: any = null): any {
 // 避免打断正在独立平滑输出的侧边面板吐字节奏。
 export function flushMainStreamPacer(): any {
   let flushed: any = false;
-  const flushedKeys: any = [];
+  const flushedKeys: any[] = [];
   for (const [entryKey, entry] of entries) {
     if (String(entryKey).startsWith(PANE_KEY_PREFIX)) continue;
-    if (entry.displayedLength < entry.targetText.length || entry.draining) {
-      entry.displayedLength = entry.targetText.length;
-      entry.draining = false;
-      flushed = true;
-      flushedKeys.push(entryKey);
-    }
-    if (!entry.running) entries.delete(entryKey);
+    if (flushEntryToTarget(entryKey, entry, flushedKeys)) flushed = true;
   }
   if (!hasAnyPendingEntry()) cancelLoop();
   if (flushed) notifyTickListeners(flushedKeys);
@@ -459,6 +604,8 @@ export function clearStreamPacer(keyPrefix: any = null): any {
     }
   } else if (resolvedPrefix === "*") {
     entries.clear();
+    updateGapMs = 0;
+    measureNextFrame = false;
   } else if (typeof resolvedPrefix === "string") {
     for (const key of [...entries.keys()]) {
       if (keyBelongsToScope(key, resolvedPrefix)) entries.delete(key);

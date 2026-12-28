@@ -1196,6 +1196,11 @@ impl Projection {
                 return;
             };
             let mut next_item = item.clone();
+            if item_type == "commandExecution" {
+                // Codex app-server 的 item/completed 可能携带 ~1 MB aggregatedOutput（落盘 rollout 本身只留最后 64 KB）；
+                // 内存实时投影同样按 64 KB 字符边界截断，避免轮次结束前 /api/read/history 飙升至 1 MB（A1-0 big-output）。
+                cap_command_output(&mut next_item["aggregatedOutput"]);
+            }
             if next_item["status"].is_null() {
                 next_item["status"] = json!(if method == "item/started" {
                     "inProgress"
@@ -3019,20 +3024,15 @@ pub(super) fn apply_item_delta(item: &mut Value, method: &str, params: &Value) -
     let delta = params["delta"].as_str().unwrap_or("");
     match method {
         "item/agentMessage/delta" | "item/plan/delta" => {
-            let prev = item["text"].as_str().unwrap_or("");
-            let prev_utf16_len = prev.encode_utf16().count();
-            let mut next = String::with_capacity(prev.len() + delta.len());
-            next.push_str(prev);
-            next.push_str(delta);
-            item["text"] = Value::String(next);
-            Some(prev_utf16_len)
+            let offset = item["text"]
+                .as_str()
+                .map_or(0, |text| text.encode_utf16().count());
+            push_delta(&mut item["text"], delta);
+            Some(offset)
         }
         "item/commandExecution/outputDelta" => {
-            let prev = item["aggregatedOutput"].as_str().unwrap_or("");
-            let mut next = String::with_capacity(prev.len() + delta.len());
-            next.push_str(prev);
-            next.push_str(delta);
-            item["aggregatedOutput"] = Value::String(next);
+            push_delta(&mut item["aggregatedOutput"], delta);
+            cap_command_output(&mut item["aggregatedOutput"]);
             None
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -3050,26 +3050,39 @@ pub(super) fn apply_item_delta(item: &mut Value, method: &str, params: &Value) -
                     while parts.len() <= index {
                         parts.push(json!(""));
                     }
-                    let existing = parts[index].clone();
-                    if let Some(mut obj) = existing.as_object().cloned() {
-                        let prev = obj.get("text").and_then(Value::as_str).unwrap_or("");
-                        let mut next = String::with_capacity(prev.len() + delta.len());
-                        next.push_str(prev);
-                        next.push_str(delta);
-                        obj.insert("text".to_owned(), Value::String(next));
-                        parts[index] = Value::Object(obj);
+                    if parts[index].is_object() {
+                        push_delta(&mut parts[index]["text"], delta);
                     } else {
-                        let prev = existing.as_str().unwrap_or("");
-                        let mut next = String::with_capacity(prev.len() + delta.len());
-                        next.push_str(prev);
-                        next.push_str(delta);
-                        parts[index] = Value::String(next);
+                        push_delta(&mut parts[index], delta);
                     }
                 }
             }
             None
         }
         _ => None,
+    }
+}
+
+/// 正在执行的命令与轮次内存实时投影最多留最后这么多字节的输出（与 Codex 自身落盘历史一致）。
+const LIVE_COMMAND_OUTPUT_MAX: usize = 64 * 1024;
+
+fn cap_command_output(slot: &mut Value) {
+    if let Value::String(output) = slot
+        && output.len() > LIVE_COMMAND_OUTPUT_MAX
+    {
+        let mut cut = output.len() - LIVE_COMMAND_OUTPUT_MAX;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output.drain(..cut);
+    }
+}
+
+/// 原地追加。每来一段就复制整段，命令输出很多时，会一直占着投影锁，读会话、推送都要排队。
+fn push_delta(slot: &mut Value, delta: &str) {
+    match slot {
+        Value::String(text) => text.push_str(delta),
+        other => *other = Value::String(delta.to_owned()),
     }
 }
 
@@ -5250,5 +5263,128 @@ mod tests {
             .history(&json!({"threadId": side_id}))
             .unwrap();
         assert_eq!(side_hist["data"][0]["items"][0]["text"], "测🙂试");
+    }
+
+    #[test]
+    fn apply_item_delta_caps_large_utf8_command_output_without_truncating_answer() {
+        let mut cmd_item = json!({
+            "id": "cmd-large",
+            "type": "commandExecution",
+            "status": "inProgress",
+            "aggregatedOutput": ""
+        });
+        let mut answer_item = json!({
+            "id": "ans-large",
+            "type": "agentMessage",
+            "status": "inProgress",
+            "text": ""
+        });
+
+        let mut full_cmd = String::new();
+        let mut full_answer = String::new();
+        // 推送超过 200 KB 含中文多字节 UTF-8 的命令输出（故意让总字节数不整除 3，测试截断落在多字节字符内部时按字符边界前移），
+        // 同时交替推送正文，验证命令输出只留最后 <=64 KB 且无半个字，正文则一字不少。
+        for i in 0..240usize {
+            let cmd_chunk = format!(
+                "行{i:04}-日志输出内容验证中文多字节字符边界截断测试-{}",
+                "甲乙丙丁戊己庚辛壬癸".repeat(28)
+            );
+            full_cmd.push_str(&cmd_chunk);
+            assert_eq!(
+                apply_item_delta(
+                    &mut cmd_item,
+                    "item/commandExecution/outputDelta",
+                    &json!({"delta": cmd_chunk}),
+                ),
+                None
+            );
+
+            let ans_chunk = format!("第{i}段正文🙂");
+            let expected_offset = full_answer.encode_utf16().count();
+            full_answer.push_str(&ans_chunk);
+            assert_eq!(
+                apply_item_delta(
+                    &mut answer_item,
+                    "item/agentMessage/delta",
+                    &json!({"delta": ans_chunk}),
+                ),
+                Some(expected_offset)
+            );
+        }
+
+        assert!(
+            full_cmd.len() > 200 * 1024,
+            "测试输入总字节数必须超过 200 KB，实际 {}",
+            full_cmd.len()
+        );
+        let kept = cmd_item["aggregatedOutput"]
+            .as_str()
+            .expect("aggregatedOutput 应为合法 UTF-8 字符串");
+        assert!(
+            kept.len() <= 64 * 1024,
+            "执行中命令输出必须限制在 64 KB 以内，实际 {} 字节",
+            kept.len()
+        );
+        assert!(
+            kept.len() > 64 * 1024 - 8,
+            "截断后应紧贴 64 KB 字符边界保留最后部分，实际 {} 字节",
+            kept.len()
+        );
+        assert!(
+            full_cmd.ends_with(kept),
+            "保留的命令输出必须是完整输出的精确尾部"
+        );
+        assert!(
+            !kept.contains('\u{FFFD}'),
+            "按 UTF-8 字符边界截断后绝不能出现替换字符或半个字"
+        );
+        assert_eq!(
+            answer_item["text"].as_str(),
+            Some(full_answer.as_str()),
+            "同时推送的正文必须一字不少"
+        );
+    }
+
+    #[test]
+    fn observe_live_turn_item_caps_completed_command_output_to_live_limit() {
+        let mut p = Projection::default();
+        p.ingest(json!({
+            "method": "turn/started",
+            "params": { "threadId": "th-big", "turn": { "id": "t-big", "status": "inProgress" } }
+        }));
+        let huge_output = format!("前缀-{}", "中文输出行0123456789\n".repeat(40_000));
+        assert!(huge_output.len() > 1_000_000);
+        p.ingest(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "th-big",
+                "turnId": "t-big",
+                "item": {
+                    "id": "call-big",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "command": "node -e ...",
+                    "aggregatedOutput": huge_output
+                }
+            }
+        }));
+        let hist = p.history(
+            "th-big",
+            json!({ "data": [{ "id": "t-big", "status": "inProgress", "items": [] }] }),
+            true,
+        );
+        let kept = hist["data"][0]["items"][0]["aggregatedOutput"]
+            .as_str()
+            .expect("历史应返回实时投影的命令输出");
+        assert!(
+            kept.len() <= LIVE_COMMAND_OUTPUT_MAX,
+            "item/completed 存入实时投影时命令输出必须截断至 <= 64 KB，实际 {} 字节",
+            kept.len()
+        );
+        assert!(huge_output.ends_with(kept), "应保留完整输出的精确尾部");
+        assert!(
+            !kept.contains('\u{FFFD}'),
+            "按 UTF-8 字符边界截断不得出现半个字"
+        );
     }
 }

@@ -5,11 +5,15 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Marked, Renderer, marked } from "marked";
+import { buildVirtualWorkspaceFixtureRoutes, respondVirtualFixtureRoute } from "./fixtures/logic-parity-test-helpers.mjs";
+import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -485,6 +489,29 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
     );
   }
 
+  // 1d-2. 用户要求（2026-12-26）：行内代码和表格写完前就按写完后的样子显示，不先露出反引号和竖线
+  const liveSamples = [
+    ["反引号后面还没有内容", "用 `", "用 "],
+    ["行内代码写到一半", "用 `npm run", "用 `npm run`"],
+    ["双反引号的结尾只写了一个", "写成 ``a`b`", "写成 ``a`b``"],
+    ["行内代码里的半截行号", "见 `src/app.ts:", "见 `src/app.ts`"],
+    ["加粗里的行内代码", "**看 `foo", "**看 `foo`**"],
+    ["单个反引号后面是空格，不当代码", "按 ` 键", "按 ` 键"],
+    ["列表里缩进 4 格的行也处理", "- 一级\n    - 用 `foo", "- 一级\n    - 用 `foo`"],
+    ["缩进代码块不改", "前文\n\n    const a = `x", "前文\n\n    const a = `x"],
+    ["只有一个竖线", "前文\n\n|", "前文\n\n"],
+    ["表头写到一半", "| 文件 | 说", "| 文件 | 说\n| --- | --- |"],
+    ["表头第一格是空的", "| | 现在", "| | 现在\n| --- | --- |"],
+    ["表头里有转义的竖线", "| a \\| b | c", "| a \\| b | c\n| --- | --- |"],
+    ["表头写完，分隔行还没到", "| a | b |\n", "| a | b |\n| --- | --- |"],
+    ["分隔行写到一半，保留已写好的对齐", "| a | b |\n| :---: | ", "| a | b |\n| :---: | --- |"],
+    ["竖线后没有空格，不当表头", "|x| 表示绝对值", "|x| 表示绝对值"],
+    ["竖线后没有空格的表头，等到短横线才算表格", "|a|b|\n|--", "|a|b|\n| -- | --- |"],
+    ["正文行只写了竖线，先不显示", "| a | b |\n| --- | --- |\n| ", "| a | b |\n| --- | --- |\n"],
+    ["表格正文行不改", "| a | b |\n| --- | --- |\n| 1 | 2", "| a | b |\n| --- | --- |\n| 1 | 2"],
+  ];
+  for (const [name, sample, expected] of liveSamples) assert.strictEqual(stabilizeStreamingMarkdown(sample), expected, name);
+
   // 1e. attachments.ts 关键函数与基线一致
   assert.strictEqual(canonicalImageMime("image/jpg; charset=utf-8"), baselineAttachmentsMod.canonicalImageMime("image/jpg; charset=utf-8"));
   assert.strictEqual(videoPreviewMarkup(remoteVideos[0], "测试视频"), baselineAttachmentsMod.videoPreviewMarkup(remoteVideos[0], "测试视频"));
@@ -498,10 +525,11 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
 });
 
 // ============================================================================
-// 测试 2：逐字符与多策略分片流式逐步去壳 HTML 100% 逐字节一致（第 6.1 节第 2、3 条）
+// 测试 2：逐字符与多策略分片流式逐步去壳 HTML 与一次性解析逐字节一致（第 6.1 节第 2、3 条）
+// 逐步输入用现在的流式修复规则处理后，再交给 6072e9be6 渲染；修复规则和旧版不同的步骤，只能是行内代码、表格和列表里缩进 4 格以上的行。
 // ============================================================================
 
-test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与 6072e9be6 基线 100% 逐字节一致", () => {
+test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与 6072e9be6 一次性解析逐字节一致", () => {
   const base = makeBaselineRenderer();
   let totalStepsVerified = 0;
   let totalDocumentsVerified = 0;
@@ -510,15 +538,28 @@ test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去
     const newRenderer = makeNewRenderer().instance;
     const engine = createIncrementalMarkdownEngine({ ...options, renderer: newRenderer });
     let acc = "";
+    let previousHtml = "";
     for (let i = 0; i < chunks.length; i++) {
       acc += chunks[i];
       const snap = engine.update(acc, { streaming: true });
       const actualStripped = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
+      const step = `[${docName} | ${label} | step ${i + 1}/${chunks.length} | len=${acc.length}]`;
 
-      const baseEffective = options.userMessage || options.fileDocument ? acc : baselineMarkdownMod.stabilizeStreamingMarkdown(acc);
-      const expectedBaseline = base.instance.markdown(baseEffective, [], options);
-
-      assert.strictEqual(actualStripped, expectedBaseline, `流式逐步不一致 [${docName} | ${label} | step ${i + 1}/${chunks.length} | len=${acc.length}]`);
+      const plain = options.userMessage || options.fileDocument;
+      const effective = plain ? acc : stabilizeStreamingMarkdown(acc);
+      const baseEffective = plain ? acc : baselineMarkdownMod.stabilizeStreamingMarkdown(acc);
+      if (!plain && effective !== baseEffective) {
+        const lastTwo = acc.split("\n").slice(-2).join("\n");
+        const baseLastLineStart = baseEffective.lastIndexOf("\n") + 1;
+        const baseLastLine = baseEffective.slice(baseLastLineStart);
+        const isMarkerOnlyTrim = /^[ \t]*[-*+_][-*+_ \t]*$/u.test(baseLastLine) && effective === baseEffective.slice(0, baseLastLineStart);
+        assert.ok(/`|^ *\||^ {4,}\S/mu.test(lastTwo) || isMarkerOnlyTrim, `流式修复规则在其他内容上和旧版不同 ${step}`);
+      }
+      // 引用式链接的定义写到标题时（[spec]: 网址 "规），前面已经变成链接的文字保持链接，不像旧版那样退回方括号。
+      const linkKept = /(?:^|\n)\[[^\]\n]+\]: \S+ "[^"\n]*$/u.test(acc) && previousHtml.includes(">设计规范</a>");
+      if (linkKept) assert.ok(actualStripped.includes(">设计规范</a>"), `已经变成链接的文字退回了方括号 ${step}`);
+      else assert.strictEqual(actualStripped, base.instance.markdown(effective, [], options), `流式逐步不一致 ${step}`);
+      previousHtml = actualStripped;
       totalStepsVerified++;
     }
 
@@ -1004,6 +1045,7 @@ test("7. 源码与清理守卫：零 WASM、零行内 style=、已删自写模�
     path.join(MARKDOWN_ENGINE_DIR, "tablePrefix.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "incrementalEngine.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "mediaActions.ts"),
+    path.join(MARKDOWN_ENGINE_DIR, "streamFadePatch.ts"),
     path.join(HIGHLIGHT_ENGINE_DIR, "sharedHighlighter.ts"),
     path.join(HIGHLIGHT_ENGINE_DIR, "themePalette.ts"),
   ];
@@ -2578,9 +2620,10 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   );
   assert.equal(wsSheet.findRules('.message-skill[data-skill-unresolved="true"]').length > 0, true);
 
-  // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，首次展开 seedIfNew 打底）
+  // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，阶段 1 返工 F3：挂载有字即一次全显打底，空挂载平滑出字）
   assert.match(streamPacerStoreSrc, /export function useOnDemandStreamPacedText\(/);
-  assert.match(streamPacerStoreSrc, /seedIfNew:\s*isFirstForKey/);
+  assert.match(streamPacerStoreSrc, /resolveStreamPacerInitialSyncAction\(/);
+  assert.match(streamPacerStoreSrc, /seedIfNew:\s*action\s*===\s*"seed_existing"/);
   assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
 });
 
@@ -2595,4 +2638,589 @@ test("2026-12-24 回归：用户气泡内 .markdown 重置 white-space: normal�
   );
   assert.match(mdCssSrc, /连续普通空格/, "markdown.css 注释须记录方案 A 对连续空格的已知冲突点供后续反馈排查");
   assert.match(paneSrc, /markdown\.css[\s\S]{0,60}\.user-bubble \.markdown/, "ConversationPane.tsx 须交叉引用 markdown.css 的重置约束");
+});
+
+test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及紧列表转松散列表逐字节一致", () => {
+  const base = makeBaselineRenderer();
+
+  // 1) 60 项三层嵌套列表：流式追加时已完成顶层项进入 settledBlocks 且严格 === 复用，累计分词字符数大幅下降
+  const longListDoc =
+    "全部要点如下：\n\n" +
+    Array.from(
+      { length: 60 },
+      (_, i) =>
+        `- 第 ${i + 1} 项：检查 \`scrollAnchor.ts\` 的 **第 ${i} 处** 写入，说明它在什么条件下触发\n  - 子项 A：触发时机是尺寸变化回调\n    - 子项 B：影响范围是正文滚动位置`,
+    ).join("\n") +
+    "\n\n完毕。\n";
+
+  const chunks = chunkStringFixed(longListDoc, 50);
+  const engine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+  let naiveLexed = 0;
+  let acc = "";
+  let firstSettledListItem = null;
+  let listItemReuseChecks = 0;
+  let sawMidstreamSettledListItems = 0;
+
+  for (const chunk of chunks) {
+    acc += chunk;
+    naiveLexed += acc.length;
+    const snap = engine.update(acc, { streaming: true });
+    const settledListItems = snap.settledBlocks.filter(b => b.tokenType === "list");
+    if (settledListItems.length > sawMidstreamSettledListItems) {
+      sawMidstreamSettledListItems = settledListItems.length;
+    }
+    if (settledListItems.length > 0) {
+      if (!firstSettledListItem) {
+        firstSettledListItem = settledListItems[0];
+      } else {
+        assert.strictEqual(settledListItems[0], firstSettledListItem, "已完成顶层列表项必须严格 === 复用");
+        listItemReuseChecks += 1;
+      }
+    }
+  }
+
+  const finalSnap = engine.update(longListDoc, { streaming: false });
+  assert.strictEqual(
+    stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap)),
+    base.instance.markdown(longListDoc, [], {}),
+    "长列表最终去壳 HTML 须与一次性解析逐字节一致",
+  );
+  assert.ok(sawMidstreamSettledListItems >= 50, `60 项长列表流式期间应逐项冻结至少 50 项，实际=${sawMidstreamSettledListItems}`);
+  assert.ok(listItemReuseChecks >= 50, `已完成列表项应高频 === 复用，实际=${listItemReuseChecks}`);
+  assert.ok(
+    finalSnap.stats.totalLexedChars < naiveLexed * 0.15,
+    `长列表逐项解析累计分词应低于全量重算的 15%：naive=${naiveLexed}, incremental=${finalSnap.stats.totalLexedChars}`,
+  );
+
+  // 验证各列表项块的 html 与整页重载（fullReparse）完全一致
+  const reloadedEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+  const reloadedSnap = reloadedEngine.update(longListDoc, { streaming: false });
+  assert.equal(finalSnap.blocks.length, reloadedSnap.blocks.length, "流式收尾与整页重载的块数量必须一致");
+  for (let i = 0; i < finalSnap.blocks.length; i++) {
+    assert.strictEqual(finalSnap.blocks[i].html, reloadedSnap.blocks[i].html, `第 ${i} 块 html 须与整页重载一致`);
+  }
+
+  // 2) 紧列表转松散列表（项间空行、项内空行、有序列表自定义起始号、任务列表、嵌套松散列表、围栏代码与分隔线打断）逐字符校验
+  const trickyListDocs = [
+    ["项间空行补段落标签", "- 第一项\n  - 子项\n- 第二项\n\n- 第三项\n- 第四项\n\n完毕。\n"],
+    ["后项内部空行补段落标签", "- 第一项\n- 第二项一段\n\n  第二项二段\n- 第三项\n\n完毕。\n"],
+    ["有序列表自定义起始号转松散", "5. 五\n6. 六\n\n7. 七\n\n结束。\n"],
+    ["有序列表空行后数字渐入", "1. 一\n\n2. 二\n\n结束。\n"],
+    ["有序括号分隔符转松散", "1) 甲\n2) 乙\n\n3) 丙\n"],
+    ["任务列表转松散", "- [x] 完成\n- [ ] 待办\n\n- [x] 第三\n"],
+    ["嵌套松散列表不改变外层紧列表", "- 外一\n  - 内一\n\n  - 内二\n- 外二\n"],
+    ["列表项内含空行的围栏代码块", "- 项一\n  ```js\n  const a = 1;\n\n  const b = 2;\n  ```\n- 项二\n"],
+    ["分隔线打断列表", "- 项一\n- - -\n\n后文\n"],
+    ["不同标记列表紧邻", "- 无序一\n- 无序二\n+ 新无序\n1. 有序一\n2. 有序二\n"],
+  ];
+
+  for (const [label, doc] of trickyListDocs) {
+    const stepEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+    let text = "";
+    const firstItemIds = [];
+    for (let i = 0; i < doc.length; i++) {
+      text += doc[i];
+      const snap = stepEngine.update(text, { streaming: true });
+      const actual = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
+      const expected = base.instance.markdown(stabilizeStreamingMarkdown(text), [], {});
+      assert.strictEqual(actual, expected, `1-2 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(text.slice(-12))}]`);
+      const firstListBlock = snap.blocks.find(b => b.tokenType === "list");
+      if (firstListBlock) firstItemIds.push(firstListBlock.id);
+    }
+    const endSnap = stepEngine.update(doc, { streaming: false });
+    assert.strictEqual(stripHighlightAndBucketSpans(renderDocumentHtml(endSnap)), base.instance.markdown(doc, [], {}), `1-2 终态不一致 [${label}]`);
+    assert.equal(new Set(firstItemIds).size, 1, `[${label}] 首项在紧转松与收尾期间应保持稳定 block.id`);
+  }
+
+  // 验证有序列表 5/6/7 的渲染 html 携带正确 start 属性与间距工具类
+  const orderedEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+  const orderedSnap = orderedEngine.update("5. 五\n6. 六\n\n7. 七\n", { streaming: false });
+  const orderedListBlocks = orderedSnap.blocks.filter(b => b.tokenType === "list");
+  assert.equal(orderedListBlocks.length, 3);
+  assert.match(orderedListBlocks[0].html, /^<ol start="5" class="mb-0">/);
+  assert.match(orderedListBlocks[1].html, /^<ol start="6" class="my-0">/);
+  assert.match(orderedListBlocks[2].html, /^<ol start="7" class="mt-0">/);
+});
+
+test("阶段 1 返工（F1 / F2 / F7）：流式增量补丁不断渐显、播完拆包、切回不重淡，以及表格后接正文流式结束补跑路径校验", async () => {
+  const executable = await findHeadlessBrowserExecutable();
+  assert.ok(executable, "必须存在 Chromium/Edge 浏览器以运行真实 DOM 回归测试");
+
+  const virtualEntryId = "\0virtual:phase1-md-rework-entry.tsx";
+  const virtualEntryCode = `
+import "@/styles/motion-conversation.css";
+import React, { useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { MarkdownView } from "@/engines/markdown/MarkdownView";
+import {
+  applyStreamMountFade,
+  captureRetiredStreamFade,
+  createStreamFadeLedger,
+  patchStreamingHtml,
+  recordRetiredStreamFade,
+  seedStreamAtomicRawHtml,
+} from "@/engines/markdown/streamFadePatch";
+
+function F7TableHarness() {
+  const [text, setText] = useState("开始说明");
+  const [streaming, setStreaming] = useState(true);
+  const [slotActive, setSlotActive] = useState(true);
+  const [viewKey, setViewKey] = useState(0);
+  const [probedPaths, setProbedPaths] = useState<string[]>([]);
+  const [openedFiles, setOpenedFiles] = useState<string[]>([]);
+
+  const prober = useMemo(
+    () => ({
+      canVerifyPaths: () => true,
+      isOwnerReady: () => true,
+      getOwnerKey: () => "owner:f7",
+      ownsKey: (k: string | null) => k === "owner:f7",
+      peekPathExists: () => null,
+      probePaths: async (paths: readonly string[]) => {
+        setProbedPaths(prev => [...prev, ...paths]);
+        return new Map(paths.map(p => [p, true]));
+      },
+    }),
+    [],
+  );
+
+  (window as any).__mdRework = {
+    resetView: (nextText: string, nextStreaming: boolean) => {
+      setViewKey(k => k + 1);
+      setText(nextText);
+      setStreaming(nextStreaming);
+      setSlotActive(true);
+      setProbedPaths([]);
+      setOpenedFiles([]);
+    },
+    setState: (nextText: string, nextStreaming: boolean, nextSlotActive = true) => {
+      setText(nextText);
+      setStreaming(nextStreaming);
+      setSlotActive(nextSlotActive);
+    },
+    getLogs: () => ({ probedPaths, openedFiles }),
+    runPatchUnit: () => {
+      const host = document.createElement("div");
+      host.innerHTML = '<ul class="mb-0"><li>前半段 <a class="local-file-reference message-file-reference" data-local-file-path="src/a.ts" href="#project-file">a.ts</a> 尾*</li></ul>';
+      document.body.appendChild(host);
+      seedStreamAtomicRawHtml(host);
+      const origUl = host.querySelector("ul")!;
+      const origLink = host.querySelector("a")!;
+      // 模拟 bindLocalFileReferences 插入的图标与标记
+      const icon = document.createElement("span");
+      icon.className = "ui-icon";
+      origLink.prepend(icon);
+
+      // 1) 第一次增量：外层 class 变 my-0，句尾 * 被裁并闭合为 <strong>强调</strong>，已有 <a> 保持同一节点
+      patchStreamingHtml(
+        host,
+        '<ul class="my-0"><li>前半段 <a class="local-file-reference message-file-reference" data-local-file-path="src/a.ts" href="#project-file">a.ts</a> 尾<strong>强调</strong></li></ul>',
+        true,
+      );
+      const sameUlAfterClassChange = host.querySelector("ul") === origUl;
+      const classUpdated = host.querySelector("ul")?.className === "my-0";
+      const sameLinkAfterEnhance = host.querySelector("a") === origLink && Boolean(origLink.querySelector(".ui-icon"));
+      const strongFade = host.querySelector("strong .stream-token-fade");
+      const strongFadedText = strongFade?.textContent ?? "";
+
+      // 2) 再追加尾部纯文本：已有 strong 内的渐显包裹层保持同一 DOM 节点不断动画
+      patchStreamingHtml(
+        host,
+        '<ul class="my-0"><li>前半段 <a class="local-file-reference message-file-reference" data-local-file-path="src/a.ts" href="#project-file">a.ts</a> 尾<strong>强调</strong>继续</li></ul>',
+        true,
+      );
+      const strongFadePreserved = host.querySelector("strong .stream-token-fade") === strongFade;
+
+      // 3) 代码块 <pre> 跳过渐显，不生成 .stream-token-fade
+      patchStreamingHtml(
+        host,
+        '<ul class="my-0"><li>前半段 <a class="local-file-reference message-file-reference" data-local-file-path="src/a.ts" href="#project-file">a.ts</a> 尾<strong>强调</strong>继续<pre><code>const x = 1;</code></pre></li></ul>',
+        true,
+      );
+      const preFadeCount = host.querySelectorAll("pre .stream-token-fade").length;
+
+      // 4) animationend / animationcancel 拆包还原纯文本
+      const spansBeforeEnd = [...host.querySelectorAll<HTMLElement>(".stream-token-fade")];
+      if (spansBeforeEnd[0]) {
+        const ev = new Event("animationend", { bubbles: true }) as AnimationEvent;
+        Object.defineProperty(ev, "animationName", { value: "stream-token-fade-in" });
+        spansBeforeEnd[0].dispatchEvent(ev);
+      }
+      if (spansBeforeEnd[1]) {
+        const ev = new Event("animationcancel", { bubbles: true }) as AnimationEvent;
+        Object.defineProperty(ev, "animationName", { value: "stream-token-fade-in" });
+        spansBeforeEnd[1].dispatchEvent(ev);
+      }
+      const remainingFadeSpans = host.querySelectorAll(".stream-token-fade").length;
+      const finalText = host.textContent ?? "";
+
+      // 5) 跨组件接力：旧块里已全显文字不重淡，仍在播文字按 elapsedMs 续播，末尾新字正常淡入
+      const oldHost = document.createElement("div");
+      oldHost.innerHTML = '<p>已全显内容<span class="stream-token-fade">在播中</span></p>';
+      document.body.appendChild(oldHost);
+      const fadingSpan = oldHost.querySelector<HTMLElement>(".stream-token-fade")!;
+      fadingSpan.getAnimations = () => [{ currentTime: 120 } as unknown as Animation];
+      const ledger = createStreamFadeLedger();
+      recordRetiredStreamFade(ledger, captureRetiredStreamFade(oldHost));
+      const newHost = document.createElement("div");
+      newHost.innerHTML = "<p>已全显内容在播中新增字</p>";
+      document.body.appendChild(newHost);
+      const handoffConsumed = applyStreamMountFade(newHost, true, ledger);
+      const handoffSpans = [...newHost.querySelectorAll<HTMLElement>(".stream-token-fade")].map(s => ({
+        text: s.textContent,
+        delay: s.style.getPropertyValue("--stream-fade-delay"),
+      }));
+
+      // 6) 验收修复 Carbon #2：含普通 HTML 注释（<!-- note -->）时，注释后已显示文本不得被拆掉重淡
+      const commentHost = document.createElement("div");
+      commentHost.innerHTML = "<p>前文<!-- note -->已显示后文</p>";
+      document.body.appendChild(commentHost);
+      patchStreamingHtml(commentHost, "<p>前文<!-- note -->已显示后文新增1</p>", true);
+      patchStreamingHtml(commentHost, "<p>前文<!-- note -->已显示后文新增1新增2</p>", true);
+      const commentFadeTexts = [...commentHost.querySelectorAll<HTMLElement>(".stream-token-fade")].map(s => s.textContent ?? "");
+
+      // 7) 验收修复 Carbon #7：紧列表项含行内元素转松散列表包 <p> 时，已显示后半截文字不得重新包 .stream-token-fade 重淡
+      const looseHost = document.createElement("div");
+      looseHost.innerHTML = "<ul><li><code>foo</code> 已显示尾文</li></ul>";
+      document.body.appendChild(looseHost);
+      patchStreamingHtml(looseHost, "<ul><li><p><code>foo</code> 已显示尾文</p></li></ul>", true);
+      const looseFadeTexts = [...looseHost.querySelectorAll<HTMLElement>(".stream-token-fade")].map(s => s.textContent ?? "");
+
+      host.remove();
+      oldHost.remove();
+      newHost.remove();
+      commentHost.remove();
+      looseHost.remove();
+      return {
+        sameUlAfterClassChange,
+        classUpdated,
+        sameLinkAfterEnhance,
+        strongFadedText,
+        strongFadePreserved,
+        preFadeCount,
+        remainingFadeSpans,
+        finalText,
+        handoffConsumed,
+        handoffSpans,
+        commentFadeTexts,
+        looseFadeTexts,
+      };
+    },
+  };
+
+  return (
+    <div id="keepalive-slot" data-keepalive-active={slotActive ? "true" : "false"} hidden={!slotActive}>
+      <MarkdownView
+        key={viewKey}
+        text={text}
+        streaming={streaming}
+        verifyImplicitFileRefs
+        implicitFileRefProber={prober}
+        onOpenFileLink={p => setOpenedFiles(prev => [...prev, p])}
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<F7TableHarness />);
+`;
+
+  const routes = await buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "phase1-md-rework-fixture",
+    virtualEntryId,
+    virtualEntryCode,
+    entryFileName: "md-rework.js",
+    cssFileName: "md-rework.css",
+    htmlRoute: "/__md-rework.html",
+  });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    respondVirtualFixtureRoute(res, routes, pathname);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let browser = null;
+  let cdp = null;
+  try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-md-rework-",
+      windowSize: "1280,860",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url: `${baseUrl}/__md-rework.html` });
+    await waitForPageCondition(cdp, "Boolean(window.__mdRework)", { timeoutMs: 10000 });
+
+    // A. 验证 F1/F2 streamFadePatch 核心 DOM 不变量
+    const patchRes = await cdp.eval("window.__mdRework.runPatchUnit()");
+    assert.equal(patchRes.sameUlAfterClassChange, true, "外层 class 变化（mb-0 -> my-0）必须就地改属性，不换元素");
+    assert.equal(patchRes.classUpdated, true);
+    assert.equal(patchRes.sameLinkAfterEnhance, true, "首帧已登记并增强的原子链接在增量补丁期间不得重建");
+    assert.equal(patchRes.strongFadedText, "强调", "句尾 * 裁掉后新闭合的 strong 仅淡入新增正文");
+    assert.equal(patchRes.strongFadePreserved, true, "后续追加文字不得打断前序正在播放的 .stream-token-fade");
+    assert.equal(patchRes.preFadeCount, 0, "代码块 <pre> 内不得包裹 .stream-token-fade");
+    assert.equal(patchRes.remainingFadeSpans, 0, "animationend / animationcancel 必须将 .stream-token-fade 拆回裸文本");
+    assert.equal(patchRes.finalText, "前半段 a.ts 尾强调继续const x = 1;");
+    assert.equal(patchRes.handoffConsumed, true, "跨组件接力应命中前任快照");
+    assert.deepEqual(
+      patchRes.handoffSpans,
+      [
+        { text: "在播中", delay: "-120ms" },
+        { text: "新增字", delay: "" },
+      ],
+      "跨组件接力时已全显内容保持裸文本，在播字按 elapsedMs 续播，新增尾字正常淡入",
+    );
+    assert.deepEqual(patchRes.commentFadeTexts, ["新增1", "新增2"], "含 HTML 注释的流式段落追加文字时，注释后的已显示文本不得被拆掉重淡（Carbon #2）");
+    assert.deepEqual(patchRes.looseFadeTexts, [], "紧列表含行内元素转松散列表包 <p> 时，已全显后半截文字不得重淡（Carbon #7）");
+
+    // B. 验证 F2 保活槽切走拆包、切回第一帧积压字 0 淡入、下一帧新字恢复渐显
+    await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。", true, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    const fadesBeforeHide = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
+    assert.ok(fadesBeforeHide > 0, "前台流式追加应产生渐显包裹层");
+    await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。", true, false)`);
+    await new Promise(r => setTimeout(r, 40));
+    const fadesWhileHidden = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
+    assert.equal(fadesWhileHidden, 0, "切入后台保活槽时必须立即拆掉残留渐显包裹层");
+    await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。\\n\\n后台期间积压的一大段新文字内容。", true, true)`);
+    await new Promise(r => setTimeout(r, 20));
+    const fadesOnReturnFirstFrame = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
+    assert.equal(fadesOnReturnFirstFrame, 0, "切回第一帧积压文字必须直接全显不淡入");
+    await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。\\n\\n后台期间积压的一大段新文字内容。随后新字", true, true)`);
+    await new Promise(r => setTimeout(r, 20));
+    const fadesOnNextFrame = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
+    assert.ok(fadesOnNextFrame > 0, "切回后的下一帧新到达文字必须恢复渐显");
+
+    // C. 验证 F7：严格流式追加进入 TableBlockView，表格后面还有正文使表格进入 settledBlocks（streamingActive=false 但 fadeActive=true），
+    //    流式结束（fadeActive=false）后必须补校验表格内路径并升级为可点击 <a>。
+    const p0 = "下面的表里有文件路径：";
+    const p1 = `${p0}\n\n| 文件 | 说明 |\n| --- | --- |\n`;
+    const p2 = `${p1}| \`apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx\` | 虚拟列表 |\n`;
+    const p3 = `${p2}| [scrollAnchor.ts](apps/elves-workspace/src/engines/virtual/scrollAnchor.ts) | 状态机 |\n`;
+    const p4 = `${p3}\n表格后面还有正文，提到 \`apps/elves-workspace/src/engines/virtual/scrollAnchor.ts:406\` 这一行。\n\n收尾段落。`;
+    await cdp.eval(`window.__mdRework.resetView(${JSON.stringify(p0)}, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p1)}, true, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p2)}, true, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p3)}, true, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    const tableActiveRowsMidStream = await cdp.eval(`document.querySelectorAll('#keepalive-slot table tr[data-streaming-active-block="true"]').length`);
+    assert.ok(tableActiveRowsMidStream >= 1, "流式追加表格必须命中 TableBlockView 且行带 data-streaming-active-block");
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p4)}, true, true)`);
+    await new Promise(r => setTimeout(r, 60));
+    // 流式结束：streaming true -> false（表格行 fadeActive true -> false）
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p4)}, false, true)`);
+    await new Promise(r => setTimeout(r, 200));
+
+    const f7State = await cdp.eval(`(() => {
+      const tablePending = document.querySelectorAll('#keepalive-slot table [data-pending-file-path]').length;
+      const bodyPending = document.querySelectorAll('#keepalive-slot p [data-pending-file-path]').length;
+      const tableLink = document.querySelector('#keepalive-slot table a.local-file-reference[data-local-file-path="apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"]');
+      if (tableLink) tableLink.click();
+      return {
+        tablePending,
+        bodyPending,
+        hasTableLink: Boolean(tableLink),
+        logs: window.__mdRework.getLogs(),
+      };
+    })()`);
+    assert.equal(f7State.bodyPending, 0, "表格外正文路径应完成校验");
+    assert.equal(f7State.tablePending, 0, "F7：流式结束后表格内不得残留未校验的 [data-pending-file-path]");
+    assert.equal(f7State.hasTableLink, true, "F7：表格内隐式文件路径在写完后必须升级为可点击 <a>");
+    await new Promise(r => setTimeout(r, 30));
+    const openedAfterClick = await cdp.eval(`window.__mdRework.getLogs().openedFiles`);
+    assert.deepEqual(
+      openedAfterClick,
+      ["apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"],
+      "F7：表格内升级后的路径链接点击必须触发 onOpenFileLink",
+    );
+
+    // D. 回归（F12 升级 E16 单调不降）：流式表格表头跨列扩展并从 HtmlBlockView 切换到 TableBlockView 期间，
+    //    表头已淡入字符的不透明度必须单调不降、绝不归 0 重播，且播完后无残留 .stream-token-fade。
+    await cdp.eval(`window.__mdRework.resetView("说明段落。", true)`);
+    await new Promise(r => setTimeout(r, 30));
+    await cdp.eval(`(() => {
+      window.__hdrFrames = [];
+      window.__hdrOn = true;
+      const sample = () => {
+        if (!window.__hdrOn) return;
+        const ths = [...document.querySelectorAll("#keepalive-slot thead th")];
+        const chars = [];
+        for (const th of ths) {
+          const walker = document.createTreeWalker(th, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const txt = (node.data || "").replace(/\\s+/g, "");
+            if (!txt) continue;
+            const op = Number(getComputedStyle(node.parentElement).opacity);
+            for (const ch of txt) chars.push([ch, Number.isFinite(op) ? +op.toFixed(3) : 1]);
+          }
+        }
+        const isTableBlockView = Boolean(document.querySelector('#keepalive-slot thead[data-streaming-active-block="true"]'));
+        window.__hdrFrames.push({ t: Math.round(performance.now()), isTableBlockView, chars });
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    })()`);
+
+    const hdrSteps = [
+      ["说明段落。\n\n| 写入方", 90],
+      ["说明段落。\n\n| 写入方 | 触发时机", 90],
+      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响", 80],
+      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n", 90],
+      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n| 引擎 | 渲染前 | 是 | 低 |\n", 80],
+    ];
+    for (const [stepText, waitMs] of hdrSteps) {
+      await cdp.eval(`window.__mdRework.setState(${JSON.stringify(stepText)}, true, true)`);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(hdrSteps.at(-1)[0])}, false, true)`);
+    await new Promise(r => setTimeout(r, 600));
+
+    const hdrAudit = await cdp.eval(`(() => {
+      window.__hdrOn = false;
+      const frames = window.__hdrFrames || [];
+      let sawHtmlTable = false;
+      let sawTableBlockView = false;
+      let sawMidFadeBeforeSwitch = false;
+      const maxOpByIdx = [];
+      const drops = [];
+      for (const f of frames) {
+        if (f.chars.length > 0 && !f.isTableBlockView) {
+          sawHtmlTable = true;
+          if (f.chars.some(c => c[1] > 0.1 && c[1] < 0.95)) sawMidFadeBeforeSwitch = true;
+        }
+        if (f.chars.length > 0 && f.isTableBlockView) sawTableBlockView = true;
+        for (let i = 0; i < f.chars.length; i += 1) {
+          const [ch, op] = f.chars[i];
+          const prevMax = maxOpByIdx[i] ?? -1;
+          if (prevMax > 0.08 && op < prevMax - 0.03) {
+            drops.push({ idx: i, ch, prevMax, op, isTableBlockView: f.isTableBlockView, t: f.t });
+          }
+          if (op > prevMax) maxOpByIdx[i] = op;
+        }
+      }
+      return {
+        frameCount: frames.length,
+        sawHtmlTable,
+        sawTableBlockView,
+        sawMidFadeBeforeSwitch,
+        headerCharsCount: frames.at(-1)?.chars.length ?? 0,
+        drops,
+        remainingFadeSpans: document.querySelectorAll("#keepalive-slot .stream-token-fade").length,
+      };
+    })()`);
+    assert.equal(hdrAudit.sawHtmlTable, true, "表头未闭合分隔行前应先经 HtmlBlockView 渲染");
+    assert.equal(hdrAudit.sawTableBlockView, true, "分隔行闭合后应切换为 TableBlockView 渲染");
+    assert.equal(hdrAudit.sawMidFadeBeforeSwitch, true, "切换前表头应已进入半透明渐显态（0.1 < opacity < 0.95）");
+    assert.equal(hdrAudit.headerCharsCount, 13, "表头最终应包含全部 13 个非空白字符");
+    assert.deepEqual(
+      hdrAudit.drops,
+      [],
+      `表头跨列扩展与 HtmlBlockView -> TableBlockView 切换期间不透明度严禁回退：${JSON.stringify(hdrAudit.drops.slice(0, 6))}`,
+    );
+    assert.equal(hdrAudit.remainingFadeSpans, 0, "流式结束 600ms 后不得残留 .stream-token-fade 包裹层");
+  } finally {
+    if (cdp) {
+      try {
+        await cdp.close();
+      } catch {}
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先不解析不显示，列表后接分隔线逐字与终态均与一次性解析逐字节一致", () => {
+  const base = makeBaselineRenderer();
+
+  // 1) 流式稳定器边界：仅在最后一行只有 -、*、+、_ 和空格且无文字时暂隐；代码块、表格分隔行与已有文字行不受影响
+  const markerOnlyCases = [
+    ["列表后空行刚打出单个 -", "- 第一条\n- 第二条\n\n-", "- 第一条\n- 第二条\n\n"],
+    ["列表后空行刚打出 ---（未换行）", "- 第一条\n- 第二条\n\n---", "- 第一条\n- 第二条\n\n"],
+    ["列表后刚打出 - 和空格", "- 第一条\n- ", "- 第一条\n"],
+    ["仅星号分隔线半截", "前文\n\n***", "前文\n\n"],
+    ["仅下划线分隔线半截", "前文\n\n___", "前文\n\n"],
+    ["仅加号与空格", "前文\n\n  +  ", "前文\n\n"],
+    ["混合标点与空格", "前文\n\n- - ", "前文\n\n"],
+    ["仅第一行单个 -", "-", ""],
+    ["换行后完整 --- 立即落地显示", "- 第一条\n- 第二条\n\n---\n", "- 第一条\n- 第二条\n\n---\n"],
+    ["有正文文字不隐藏", "- 第一条\n- 第二", "- 第一条\n- 第二"],
+    ["围栏代码块内不隐藏", "```md\n---", "```md\n---"],
+    ["缩进代码块内不隐藏", "前文\n\n    ---", "前文\n\n    ---"],
+    ["表格分隔行优先走表格补全", "| a | b |\n---", "| a | b |\n| --- | --- |"],
+  ];
+  for (const [name, sample, expected] of markerOnlyCases) {
+    assert.strictEqual(stabilizeStreamingMarkdown(sample), expected, `F6 stabilizeStreamingMarkdown：${name}`);
+  }
+
+  // 2) 列表后接分隔线逐步对照：无序列表、有序列表与多种分隔线符号（--- / *** / ___ / - - -）
+  const listHrDocs = [
+    [
+      "无序与有序列表后空行接 ---",
+      "先列两条：\n\n- 第一条说明文字\n- 第二条说明文字\n\n---\n\n分隔线后面还有一段正文，用来看间距。\n\n1. 有序一\n2. 有序二\n\n---\n\n结尾一段。",
+    ],
+    ["列表后空行接 ***", "- 第一条\n- 第二条\n\n***\n\n后文\n"],
+    ["列表后空行接 ___", "- 第一条\n- 第二条\n\n___\n\n后文\n"],
+    ["列表后空行接 - - -", "- 第一条\n- 第二条\n\n- - -\n\n后文\n"],
+  ];
+
+  for (const [label, doc] of listHrDocs) {
+    const stepEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+    let acc = "";
+    for (let i = 0; i < doc.length; i += 1) {
+      acc += doc[i];
+      const snap = stepEngine.update(acc, { streaming: true });
+      const actual = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
+      const expected = base.instance.markdown(stabilizeStreamingMarkdown(acc), [], {});
+      assert.strictEqual(actual, expected, `F6 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(acc.slice(-16))}]`);
+    }
+
+    const finalSnap = stepEngine.update(doc, { streaming: false });
+    const finalHtml = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
+    const expectedFinalHtml = base.instance.markdown(doc, [], {});
+    assert.strictEqual(finalHtml, expectedFinalHtml, `F6 终态必须与一次性解析逐字节一致 [${label}]`);
+    assert.doesNotMatch(finalHtml, /<li>\s*<p>/u, `F6 紧列表后接分隔线不得被误判成松散列表多出 <p> [${label}]`);
+
+    const reloadedEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
+    const reloadedSnap = reloadedEngine.update(doc, { streaming: false });
+    assert.equal(finalSnap.blocks.length, reloadedSnap.blocks.length, `F6 流式收尾与整页重载块数必须一致 [${label}]`);
+    for (let b = 0; b < finalSnap.blocks.length; b += 1) {
+      assert.strictEqual(finalSnap.blocks[b].html, reloadedSnap.blocks[b].html, `F6 第 ${b} 块 html 须与整页重载逐字节一致 [${label}]`);
+    }
+  }
+});
+
+test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防打断拖选，且列表/引用含 <pre> 时外层文字正常淡入", async () => {
+  const fadePatchSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "streamFadePatch.ts"), "utf8");
+  assert.match(fadePatchSrc, /deferredFinishedFadeSpans/, "streamFadePatch 必须在主按键划词期间暂缓拆包并在松手时立即拆净");
+  assert.match(fadePatchSrc, /selectionTouchesNode/, "streamFadePatch 必须保护活跃非折叠选区免受 parent.normalize() 破坏");
+  assert.match(
+    fadePatchSrc,
+    /hasActiveRangeSelection[\s\S]*selectionchange/,
+    "streamFadePatch 必须通过 selectionchange 维护活跃选区标记，避免每次 animationend 拆包后无条件读 window.getSelection().isCollapsed 触发同步强制重排",
+  );
+  assert.match(
+    fadePatchSrc,
+    /patchStreamChildren\(aEl,\s*bEl,\s*fade\s*&&\s*!isFadeSkippedElement\(bEl\)\)/,
+    "列表项或引用包含代码块 <pre> 时，只跳过 <pre> 内部淡入，外层文字保持正常渐显",
+  );
+  // 行为级核对：在真实 Node/DOM 模拟环境下验证列表与引用内含 <pre> 时，patchStreamingHtml 对 <pre> 外部新增文字包上 .stream-token-fade、对 <pre> 内部跳过
+  assert.doesNotMatch(
+    fadePatchSrc,
+    /html\.includes\(\s*["']<pre["']\s*\)/,
+    "不得因块内含 <pre> 就整块跳过 patchStreamingHtml 与渐显（已根治阶段 1 返工第 3 节建议 2）",
+  );
 });

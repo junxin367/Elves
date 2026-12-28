@@ -21,7 +21,7 @@ const {
   resolveStreamPacedText,
   sliceStreamTextSafely,
   streamPacerExternalStore,
-  useStreamPacedText,
+  useOnDemandStreamPacedText,
 } = streamPacerMod;
 
 const {
@@ -148,7 +148,7 @@ test("streamPacerExternalStore：clearThreadPacerEntries 精确按会话边界�
   assert.deepEqual(store.getDisplayedLengthSnapshot(keyT10), { displayedLength: 20, isStreaming: true });
 });
 
-test("useStreamPacedText & sliceStreamTextSafely：非流式/后台条目零订阅零截断，且不拆断 UTF-16 代理对", () => {
+test("useOnDemandStreamPacedText & sliceStreamTextSafely：非流式/后台条目零订阅零截断，且不拆断 UTF-16 代理对", () => {
   const store = createStreamPacerExternalStore();
   const fullText = "Hello 🚀 World";
   // "Hello " 占 6 个码元，🚀 是 UTF-16 代理对（索引 6、7），传 7 时必须自动补齐至 8 防止孤立高代理乱码
@@ -160,7 +160,7 @@ test("useStreamPacedText & sliceStreamTextSafely：非流式/后台条目零订�
   store.publishDisplayedLength(key, 5, true);
 
   function Probe({ enabled }) {
-    const visible = useStreamPacedText(key, fullText, enabled, store);
+    const visible = useOnDemandStreamPacedText(key, fullText, enabled, { store, active: enabled });
     return React.createElement("span", null, visible);
   }
 

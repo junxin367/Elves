@@ -404,17 +404,24 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       };
     }
     if (pathname === "/api/read/relatedThreads") {
+      const tid = String(body.threadId || "th-conv-rich");
+      const custom = state.relatedThreadsByThread?.[tid];
       return {
         status: 200,
         data: {
           ok: true,
-          threadId: String(body.threadId || "th-conv-rich"),
-          subagents: [],
-          completedSubagents: [],
-          completedSubagentCount: 0,
-          sideThreads: [],
-          subagentsComplete: true,
-          sideThreadsComplete: true,
+          threadId: tid,
+          subagents: Array.isArray(custom?.subagents) ? custom.subagents : [],
+          completedSubagents: Array.isArray(custom?.completedSubagents) ? custom.completedSubagents : [],
+          completedSubagentCount:
+            typeof custom?.completedSubagentCount === "number"
+              ? custom.completedSubagentCount
+              : Array.isArray(custom?.completedSubagents)
+                ? custom.completedSubagents.length
+                : 0,
+          sideThreads: Array.isArray(custom?.sideThreads) ? custom.sideThreads : [],
+          subagentsComplete: custom?.subagentsComplete ?? true,
+          sideThreadsComplete: custom?.sideThreadsComplete ?? true,
         },
       };
     }
@@ -632,7 +639,9 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     }
     if (pathname === "/api/workspace/paths-exist") {
       const paths = Array.isArray(body.paths) ? body.paths : [];
-      const results = Object.fromEntries(paths.map(p => [String(p), { exists: true, kind: "file", workspaceRelativePath: String(p) }]));
+      const results = Object.fromEntries(
+        paths.map(p => [String(p), state.workspacePathsExist ? true : { exists: true, kind: "file", workspaceRelativePath: String(p) }]),
+      );
       return { status: 200, data: { ok: true, results } };
     }
     if (pathname === "/api/workspace/file-capabilities") {
@@ -791,6 +800,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
             promptOptimization: true,
             promptOptimizationSettings: true,
             fastMode: true,
+            workspacePathsExist: state.workspacePathsExist === true,
             serviceFastMode: true,
             sessionPermissions: true,
             instancePermissions: true,

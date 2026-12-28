@@ -812,28 +812,27 @@ test("阶段 0.6 返工 T16：增量按 UTF-16 textOffset 精确衔接与去重�
     },
   });
 
-  // 1) 刷新刚打开尚无历史（curLen=0），若先收到 textOffset > 0 的 delta，绝不硬拼残缺后半段，应标 stale 并触发补读历史
+  // 1) 刷新刚打开尚无历史（curLen=0），若先收到 textOffset > 0 的 delta，绝不硬拼残缺后半段，
+  // 应标 stale、暂存增量，并每次向会话控制器派发 remote/deltaGapResync（合并与 1.5s 冷却由 conversationController 负责）。
   bridge.receive({
     method: "item/agentMessage/delta",
     params: { threadId, turnId: "t1", itemId: "a1", delta: "乙013：后续段落", textOffset: 24 },
   });
   assert.equal(live.getState().byThreadId[threadId]?.turns?.length ?? 0, 0, "缺口 delta 不得凭空建出缺少前缀的残缺正文");
   assert.equal(live.getState().byThreadId[threadId]?.syncState, "stale", "缺口触发后必须标 stale");
-  assert.equal(resyncEvents.length, 1, "首次缺口必须触发一次 remote/deltaGapResync 补读历史");
-  // 同条目短时间内连续缺口 delta 去重不轰炸
+  assert.equal(resyncEvents.length, 1, "首次缺口必须派发 remote/deltaGapResync");
   fakeNow += 200;
   bridge.receive({
     method: "item/agentMessage/delta",
     params: { threadId, turnId: "t1", itemId: "a1", delta: "乙014：再续", textOffset: 33 },
   });
-  assert.equal(resyncEvents.length, 1, "补读冷却窗内同条目缺口必须去重");
-  // R6 防回归：若当次补读因后台/翻阅跳过或请求失败而未恢复，过冷却窗后再次遇到缺口必须重发 remote/deltaGapResync，绝不能永久丢弃后续增量
+  assert.equal(resyncEvents.length, 2, "1-A：事件桥每次缺口都应派发 remote/deltaGapResync，由会话控制器合并");
   fakeNow += 2_000;
   bridge.receive({
     method: "item/agentMessage/delta",
     params: { threadId, turnId: "t1", itemId: "a1", delta: "乙015：冷却后再续", textOffset: 40 },
   });
-  assert.equal(resyncEvents.length, 2, "R6：首次补读未落地时，冷却后必须重新触发 remote/deltaGapResync 而非永久丢弃增量");
+  assert.equal(resyncEvents.length, 3, "1-A：后续缺口继续派发 remote/deltaGapResync 供控制器裁决补读");
 
   // 2) 历史快照回来（含 emoji 测试 UTF-16 长度），syncState 恢复 live；迟到空 item/started 不得清空正文
   const seedText = "乙001：你好🎉\n乙002：继续";
@@ -891,5 +890,596 @@ test("阶段 0.6 返工 T16：增量按 UTF-16 textOffset 精确衔接与去重�
   } finally {
     unregisterStreamPacerListener("t16-offset-test");
     clearStreamPacer(`${threadId}:`);
+  }
+});
+
+async function createStage1AHarness({ threadId, tag, getNow, requestJson, setTimer, clearTimer }) {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { createStreamPacerExternalStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  const live = createThreadLiveStore();
+  const receipt = createReceiptStore();
+  const sidebar = createSidebarStore();
+  const pacerStore = createStreamPacerExternalStore();
+  let controller = null;
+  const bridge = createWorkspaceEventsBridge({
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sidebar,
+    streamPacerStore: pacerStore,
+    now: getNow,
+    getSelectedThreadId: () => threadId,
+    onMainPaneEvent: (_tid, ev) => {
+      void controller?.handlePaneEvent(ev);
+    },
+  });
+  controller = createConversationController({
+    transport: { requestJson, getAuthScope: () => `scope-${tag}`, randomId: () => `req-${tag}`, now: getNow },
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sidebar,
+    sessionStore: useSessionStore,
+    paneKind: "main",
+    paneId: `main-${tag}`,
+    initialThreadId: threadId,
+    ...(setTimer ? { setTimer, clearTimer } : {}),
+    onHistoryCommitted: tid => bridge.replayHeldDeltas(tid),
+  });
+  return {
+    live,
+    bridge,
+    controller,
+    dispose() {
+      controller.dispose();
+      bridge.stop();
+    },
+  };
+}
+
+async function createStage1CFrameEnv({ threadId, onMainPaneEvent }) {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { createStreamPacerExternalStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevDoc = globalThis.document;
+  let timerCalls = 0;
+  const pendingTimers = new Map();
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.setTimeout = (cb, ms) => {
+    timerCalls += 1;
+    const id = timerCalls;
+    pendingTimers.set(id, { cb, ms });
+    return id;
+  };
+  globalThis.clearTimeout = id => {
+    pendingTimers.delete(id);
+  };
+  const docListeners = new Map();
+  const fakeDoc = {
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchVisibility() {
+      for (const fn of [...(docListeners.get("visibilitychange") ?? [])]) fn({ type: "visibilitychange" });
+    },
+  };
+  globalThis.document = fakeDoc;
+
+  const live = createThreadLiveStore();
+  const bridge = createWorkspaceEventsBridge({
+    threadLiveStore: live,
+    receiptStore: createReceiptStore(),
+    sidebarStore: createSidebarStore(),
+    streamPacerStore: createStreamPacerExternalStore(),
+    getSelectedThreadId: () => threadId,
+    ...(onMainPaneEvent ? { onMainPaneEvent } : {}),
+  });
+  return {
+    live,
+    bridge,
+    fakeDoc,
+    pendingTimers,
+    getTimerCalls: () => timerCalls,
+    flushPendingTimers() {
+      for (const [id, entry] of [...pendingTimers.entries()]) {
+        pendingTimers.delete(id);
+        entry.cb();
+      }
+    },
+    dispose() {
+      bridge.stop();
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+      globalThis.document = prevDoc;
+    },
+  };
+}
+
+test("阶段 1-A ①：接不上的增量先存着，历史写进来以后按 textOffset 精确接上一字不差", async () => {
+  const threadId = "codex-1a-hold-replay";
+  let historyCalls = 0;
+  const env = await createStage1AHarness({
+    threadId,
+    tag: "1a-1",
+    getNow: () => 20_000,
+    requestJson: async reqPath => {
+      if (reqPath === "/api/read/thread") return { thread: { id: threadId, backend: "codex", status: { type: "active" } } };
+      if (reqPath === "/api/read/history") {
+        historyCalls += 1;
+        return {
+          data: [{ id: "t1", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text: "0123456789第二" }] }],
+          totalTurns: 1,
+          olderCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+  try {
+    // 历史未到前先收到 4 条增量：覆盖旧段、部分重叠、连续衔接
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "89", textOffset: 8 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第二段，", textOffset: 10 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第三段，", textOffset: 14 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第四段。", textOffset: 18 } });
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const finalText = env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text ?? "";
+    assert.equal(finalText, "0123456789第二段，第三段，第四段。", "历史写入后必须把暂存增量按 textOffset 逐条接上一字不差");
+    assert.equal(historyCalls, 1, "单次历史补读后已完整衔接，不得多余补读");
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1-A ②：首次历史仍不够长时保留剩余增量，1.5 秒后再读一次补齐", async () => {
+  const threadId = "codex-1a-still-short";
+  let fakeNow = 30_000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const setTimer = (cb, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { cb, at: fakeNow + Math.max(0, ms || 0) });
+    return id;
+  };
+  const clearTimer = id => {
+    timers.delete(id);
+  };
+  const flushTimers = async advanceMs => {
+    fakeNow += advanceMs;
+    while (true) {
+      const due = [...timers.entries()].filter(([, t]) => t.at <= fakeNow).sort((a, b) => a[1].at - b[1].at);
+      if (!due.length) break;
+      const [id, entry] = due[0];
+      timers.delete(id);
+      entry.cb();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+  };
+  const historyCallTimes = [];
+  const env = await createStage1AHarness({
+    threadId,
+    tag: "1a-2",
+    getNow: () => fakeNow,
+    setTimer,
+    clearTimer,
+    requestJson: async reqPath => {
+      if (reqPath === "/api/read/thread") return { thread: { id: threadId, backend: "codex", status: { type: "active" } } };
+      if (reqPath === "/api/read/history") {
+        historyCallTimes.push(fakeNow);
+        const text = historyCallTimes.length === 1 ? "0123456789" : "0123456789abcdefghij";
+        return {
+          data: [{ id: "t1", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text }] }],
+          totalTurns: 1,
+          olderCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+  try {
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "后续补齐", textOffset: 20 } });
+    // 等第 1 次读历史完成并执行 0ms 复查定时器
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushTimers(0);
+    assert.equal(historyCallTimes.length, 1, "首次读历史完成后，1.5 秒冷却内不得立刻发起第二次缺口补读");
+    assert.equal(env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text, "0123456789");
+
+    // 推进 1.5 秒触发冷却到期后的第二次补读
+    await flushTimers(1500);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushTimers(0);
+    assert.equal(historyCallTimes.length, 2, "历史仍不够长时必须在冷却后自动再读一次");
+    assert.ok(historyCallTimes[1] - historyCallTimes[0] >= 1500, "两次缺口补读间隔必须至少 1.5 秒");
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text,
+      "0123456789abcdefghij后续补齐",
+      "第二次读历史补齐前缀后，暂存增量必须完整接上",
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1-A ③：正在读历史时来了 3 个缺口，只读一次且绝不打断在途请求", async () => {
+  const threadId = "codex-1a-inflight-coalesce";
+  let historyCalls = 0;
+  let firstHistorySignal = null;
+  let releaseHistory = null;
+  const historyGate = new Promise(resolve => {
+    releaseHistory = resolve;
+  });
+  const env = await createStage1AHarness({
+    threadId,
+    tag: "1a-3",
+    getNow: () => 40_000,
+    requestJson: async (reqPath, _body, opts) => {
+      if (reqPath === "/api/read/thread") return { thread: { id: threadId, backend: "codex", status: { type: "active" } } };
+      if (reqPath === "/api/read/history") {
+        historyCalls += 1;
+        if (historyCalls === 1) firstHistorySignal = opts?.signal ?? null;
+        await historyGate;
+        return {
+          data: [{ id: "t1", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text: "0123456789" }] }],
+          totalTurns: 1,
+          olderCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+  try {
+    // 启动一次在途读历史（模拟刷新首屏读取慢返回）
+    const inflight = env.controller.reloadThread(threadId);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(historyCalls, 1, "初始 reloadThread 必须发出第 1 次读历史");
+    assert.equal(firstHistorySignal?.aborted, false, "第 1 次读历史尚未被打断");
+
+    // 读历史在途期间连续到达 3 条缺口增量
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "甲乙", textOffset: 10 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "丙丁", textOffset: 12 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "戊己", textOffset: 14 } });
+
+    assert.equal(historyCalls, 1, "正在读历史时来了 3 个缺口，绝不得另发新请求");
+    assert.equal(firstHistorySignal?.aborted, false, "正在读历史时来了 3 个缺口，绝不得打断在途请求");
+
+    releaseHistory();
+    await inflight;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(historyCalls, 1, "在途读历史落地并接上全部 3 条增量后，总读取次数仍为 1");
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text,
+      "0123456789甲乙丙丁戊己",
+      "在途期间暂存的 3 条缺口增量必须一字不差接上",
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1-C ①（F1-4 更新）：100ms 窗内 3 条正文增量夹 1 条别的事件，按 100ms 合并且最后正文一字不差、先后不变", async () => {
+  const threadId = "codex-1c-frame-merge";
+  const dispatchedOrder = [];
+  const env = await createStage1CFrameEnv({
+    threadId,
+    onMainPaneEvent: (_tid, ev) => {
+      if (ev?.method === "item/agentMessage/delta") dispatchedOrder.push(`delta:${ev.params?.delta}`);
+      else if (ev?.method === "item/started") dispatchedOrder.push(`started:${ev.params?.item?.id}`);
+    },
+  });
+  try {
+    env.bridge.receive({
+      method: "item/started",
+      params: { threadId, turnId: "t1", item: { id: "a1", type: "agentMessage", status: "inProgress", text: "" } },
+    });
+    // 100ms 窗内先到 2 条正文增量：应合并缓存，等待 100ms 定时器
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第一段，", textOffset: 0 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第二段，", textOffset: 4 } });
+    assert.equal(env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text, "", "100ms 合并窗到期前增量应先合并暂存，不得逐条立即写入状态");
+    assert.equal(env.pendingTimers.size, 1, "合并窗内多条增量只需调度一次 100ms 定时器");
+    assert.equal([...env.pendingTimers.values()][0]?.ms, 100, "增量合并提交间隔必须为 100ms");
+
+    // 中间插入 1 条别的事件：必须先把已合并的增量写入，再处理该事件，保持先后次序
+    env.bridge.receive({
+      method: "item/started",
+      params: { threadId, turnId: "t1", item: { id: "c1", type: "commandExecution", status: "inProgress", command: "echo ok" } },
+    });
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.find(i => i.id === "a1")?.text,
+      "第一段，第二段，",
+      "别的事件到达时必须先将前两条已合并增量写进状态",
+    );
+    assert.deepEqual(dispatchedOrder, ["started:a1", "delta:第一段，第二段，", "started:c1"], "别的事件到达时前两条增量应合并为一条且严格排在别的事件之前");
+
+    // 再来第 3 条正文增量，由 100ms 定时器冲刷写入
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "第三段。", textOffset: 8 } });
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.find(i => i.id === "a1")?.text,
+      "第一段，第二段，",
+      "第 3 条增量应在 100ms 定时器触发前暂存",
+    );
+    assert.equal(env.pendingTimers.size, 1, "第 3 条增量应重新排入一次 100ms 定时器");
+    env.flushPendingTimers();
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.find(i => i.id === "a1")?.text,
+      "第一段，第二段，第三段。",
+      "100ms 定时器冲刷后正文必须一字不差",
+    );
+    assert.deepEqual(dispatchedOrder, ["started:a1", "delta:第一段，第二段，", "started:c1", "delta:第三段。"], "全部事件先后顺序严格不变");
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1-C ②（F1-4 更新）：切到后台那一刻立即冲刷暂存增量，且后台期间来一条立即写入一条", async () => {
+  const threadId = "codex-1c-hidden-flush";
+  const env = await createStage1CFrameEnv({ threadId });
+  try {
+    env.bridge.receive({
+      method: "item/started",
+      params: { threadId, turnId: "t1", item: { id: "a1", type: "agentMessage", status: "inProgress", text: "" } },
+    });
+    // 前台收到两条增量：暂存等待 100ms 定时器
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "前台甲", textOffset: 0 } });
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "前台乙", textOffset: 3 } });
+    assert.equal(env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text, "", "前台 100ms 定时器触发前增量应暂存");
+    assert.equal(env.pendingTimers.size, 1, "前台收到增量后应有 1 个挂起定时器");
+
+    // 切到后台那一刻：必须立即将暂存增量写入状态，并取消挂起的定时器
+    env.fakeDoc.hidden = true;
+    env.fakeDoc.dispatchVisibility();
+    assert.equal(env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text, "前台甲前台乙", "切到后台那一刻必须立即冲刷暂存增量");
+    assert.equal(env.pendingTimers.size, 0, "切到后台冲刷后应取消挂起的 100ms 定时器");
+
+    // 后台状态下新到增量：不合并、不调度定时器，立即写入
+    const timerCallsBeforeHiddenDelta = env.getTimerCalls();
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "后台丙", textOffset: 6 } });
+    assert.equal(env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text, "前台甲前台乙后台丙", "页面在后台时新增量必须立即写入");
+    assert.equal(env.getTimerCalls(), timerCallsBeforeHiddenDelta, "页面在后台时不得再调度合并定时器");
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1 返工 F1-4：历史写进正文之前必须先放出攒着的增量，命令输出与思考绝不重复一段", async () => {
+  const threadId = "codex-f1-history-flush-before-commit";
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevDoc = globalThis.document;
+  const pendingTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.setTimeout = (cb, ms) => {
+    const id = nextTimerId++;
+    pendingTimers.set(id, { cb, ms });
+    return id;
+  };
+  globalThis.clearTimeout = id => {
+    pendingTimers.delete(id);
+  };
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let env = null;
+  try {
+    env = await createStage1AHarness({
+      threadId,
+      tag: "f1-4-before-history",
+      getNow: () => 50_000,
+      requestJson: async reqPath => {
+        if (reqPath === "/api/read/thread") return { thread: { id: threadId, backend: "codex", status: { type: "active" } } };
+        if (reqPath === "/api/read/history") {
+          // 服务端历史快照已包含刚才刚推到前端、但尚在 100ms 合并窗里未提交的那段命令输出与思考
+          return {
+            data: [
+              {
+                id: "t1",
+                status: "inProgress",
+                items: [
+                  { id: "cmd1", type: "commandExecution", status: "inProgress", command: "npm test", aggregatedOutput: "line1\nline2\n" },
+                  { id: "r1", type: "reasoning", status: "inProgress", content: ["思考一思考二"], summary: ["摘要甲摘要乙"] },
+                ],
+              },
+            ],
+            totalTurns: 1,
+            olderCursor: null,
+          };
+        }
+        return {};
+      },
+    });
+
+    // 初始已有第一段输出与思考
+    env.bridge.receive({
+      method: "item/started",
+      params: {
+        threadId,
+        turnId: "t1",
+        item: { id: "cmd1", type: "commandExecution", status: "inProgress", command: "npm test", aggregatedOutput: "line1\n" },
+      },
+    });
+    env.bridge.receive({
+      method: "item/started",
+      params: { threadId, turnId: "t1", item: { id: "r1", type: "reasoning", status: "inProgress", content: ["思考一"], summary: ["摘要甲"] } },
+    });
+
+    // 收到无 textOffset 的第二段命令输出与思考增量：落入 100ms 合并窗暂存
+    env.bridge.receive({ method: "item/commandExecution/outputDelta", params: { threadId, turnId: "t1", itemId: "cmd1", delta: "line2\n" } });
+    env.bridge.receive({ method: "item/reasoning/textDelta", params: { threadId, turnId: "t1", itemId: "r1", delta: "思考二", contentIndex: 0 } });
+    env.bridge.receive({ method: "item/reasoning/summaryTextDelta", params: { threadId, turnId: "t1", itemId: "r1", delta: "摘要乙", summaryIndex: 0 } });
+    assert.equal(pendingTimers.size, 1, "历史写入前应有 1 个 100ms 合并定时器处于挂起态");
+
+    // 此时历史读取落地并写入正文：必须先放出攒着的增量，再写历史
+    await env.controller.reloadThread(threadId);
+    assert.equal(pendingTimers.size, 0, "历史写进正文前放出攒着的增量后，不应残留挂起的 100ms 合并定时器");
+
+    // 若还有残留定时器则全部触发，校验绝不重复追加一段
+    for (const [id, entry] of [...pendingTimers.entries()]) {
+      pendingTimers.delete(id);
+      entry.cb();
+    }
+
+    const items = env.live.getState().byThreadId[threadId]?.turns?.[0]?.items ?? [];
+    const cmdItem = items.find(i => i.id === "cmd1");
+    const reasoningItem = items.find(i => i.id === "r1");
+    assert.equal(cmdItem?.aggregatedOutput, "line1\nline2\n", "命令输出没有 textOffset，历史写入前必须先放出暂存增量，绝不能重复成 line1\\nline2\\nline2\\n");
+    assert.deepEqual(reasoningItem?.content, ["思考一思考二"], "思考正文没有 textOffset，历史写入前必须先放出暂存增量，绝不能重复一段");
+    assert.deepEqual(reasoningItem?.summary, ["摘要甲摘要乙"], "思考摘要没有 textOffset，历史写入前必须先放出暂存增量，绝不能重复一段");
+
+    // 历史写入后新到的增量仍能正常合并并追加
+    env.bridge.receive({ method: "item/commandExecution/outputDelta", params: { threadId, turnId: "t1", itemId: "cmd1", delta: "line3\n" } });
+    for (const [id, entry] of [...pendingTimers.entries()]) {
+      pendingTimers.delete(id);
+      entry.cb();
+    }
+    const cmdAfter = env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.find(i => i.id === "cmd1");
+    assert.equal(cmdAfter?.aggregatedOutput, "line1\nline2\nline3\n", "历史写入后新到的命令输出增量必须正常追加");
+  } finally {
+    env?.dispose();
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.document = prevDoc;
+  }
+});
+
+test("阶段 1 返工 E26 单测：大量命令输出增量经多轮 100ms 合并提交后，最终内容一字不差", async () => {
+  const threadId = "codex-e26-batch-merge-exact";
+  const env = await createStage1CFrameEnv({ threadId });
+  try {
+    env.bridge.receive({
+      method: "item/started",
+      params: {
+        threadId,
+        turnId: "t1",
+        item: { id: "cmd-e26", type: "commandExecution", status: "inProgress", command: "npm run build", aggregatedOutput: "" },
+      },
+    });
+    const expectedParts = [];
+    for (let batch = 0; batch < 5; batch += 1) {
+      for (let i = 0; i < 40; i += 1) {
+        const idx = batch * 40 + i;
+        const line = `${idx} 合并校验行_${"x".repeat(48)}\n`;
+        expectedParts.push(line);
+        env.bridge.receive({
+          method: "item/commandExecution/outputDelta",
+          params: { threadId, turnId: "t1", itemId: "cmd-e26", delta: line },
+        });
+      }
+      assert.equal(env.pendingTimers.size, 1, `第 ${batch + 1} 批 40 条命令输出应合并到单个 100ms 定时器`);
+      env.flushPendingTimers();
+    }
+    const finalOutput = env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.find(i => i.id === "cmd-e26")?.aggregatedOutput ?? "";
+    const expected = expectedParts.join("");
+    assert.equal(finalOutput.length, expected.length, "200 条高频命令输出经 5 轮 100ms 合并后长度必须一致");
+    assert.equal(finalOutput, expected, "200 条高频命令输出经 100ms 合并后内容必须一字不差");
+  } finally {
+    env.dispose();
+  }
+});
+
+test("阶段 1 返工建议 1：因缺字发起的读历史失败后，缺字标记必须放回并在冷却后重试补齐", async () => {
+  const threadId = "codex-gap-resync-retry-after-error";
+  let fakeNow = 60_000;
+  let historyCalls = 0;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const env = await createStage1AHarness({
+    threadId,
+    tag: "gap-retry-on-fail",
+    getNow: () => fakeNow,
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, at: fakeNow + Math.max(0, ms || 0) });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+    requestJson: async reqPath => {
+      if (reqPath === "/api/read/thread") return { thread: { id: threadId, backend: "codex", status: { type: "active" } } };
+      if (reqPath === "/api/read/history") {
+        historyCalls += 1;
+        if (historyCalls === 1) {
+          throw new Error("模拟瞬时读历史失败");
+        }
+        return {
+          data: [{ id: "t1", status: "inProgress", items: [{ id: "a1", type: "agentMessage", status: "inProgress", text: "0123456789" }] }],
+          totalTurns: 1,
+          olderCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+  try {
+    // 缺口增量触发首次读历史，但首次读历史抛错失败
+    env.bridge.receive({ method: "item/agentMessage/delta", params: { threadId, turnId: "t1", itemId: "a1", delta: "后续文字", textOffset: 10 } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(historyCalls, 1, "首次缺口应发起第 1 次读历史");
+
+    // 1.5 秒冷却后再次收到任意会话事件（非新缺口），因缺字标记已放回，必须重试读历史并接齐暂存增量
+    fakeNow += 1600;
+    await env.controller.handlePaneEvent({ method: "thread/status/changed", params: { threadId, status: { type: "active" } } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(historyCalls, 2, "读历史失败后缺字标记必须放回，后续事件在冷却后应触发第 2 次补读");
+    assert.equal(
+      env.live.getState().byThreadId[threadId]?.turns?.[0]?.items?.[0]?.text,
+      "0123456789后续文字",
+      "重试读历史成功后暂存的缺口增量必须一字不差接上",
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test("验收修复（Carbon #3）：plan 条目 item/completed 必须清理 heldDeltas，避免旧历史回放触发循环补读", async () => {
+  const threadId = "codex-plan-complete-held-clear";
+  const env = await createStage1CFrameEnv({ threadId });
+  try {
+    env.bridge.receive({ method: "turn/started", params: { threadId, turn: { id: "t1", status: "inProgress", items: [] } } });
+    env.bridge.receive({ method: "item/started", params: { threadId, turnId: "t1", item: { id: "p1", type: "plan", status: "inProgress", text: "A" } } });
+    env.bridge.receive({ method: "item/plan/delta", params: { threadId, turnId: "t1", itemId: "p1", delta: "Z", textOffset: 10 } });
+    env.flushPendingTimers();
+    env.bridge.receive({
+      method: "item/completed",
+      params: { threadId, turnId: "t1", item: { id: "p1", type: "plan", status: "completed", text: "A完整计划Z" } },
+    });
+    // 模拟在途旧历史快照（尚未包含 completed 状态）落盘后调用 replayHeldDeltas：若 item/completed 未清 heldDeltas，此处必返回 true 触发 1.5s 循环补读
+    env.live.getState().ingestTurnsPatch(threadId, {
+      mode: "replace",
+      turns: [{ id: "t1", status: "inProgress", items: [{ id: "p1", type: "plan", status: "inProgress", text: "A" }] }],
+      updatedAt: Date.now(),
+    });
+    const unresolved = env.bridge.replayHeldDeltas(threadId);
+    assert.equal(unresolved, false, "plan 条目收到 item/completed 后必须清掉 heldDeltas，避免每 1.5s 循环重读历史");
+  } finally {
+    env.dispose();
   }
 });

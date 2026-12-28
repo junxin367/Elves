@@ -3,9 +3,21 @@
 // E23（new-delete）：接在 E8 后面执行“点新建会话 → 点回原会话 → 删除当前会话”，校验不闪回、稳定与彻底移除。
 
 import { makeCheckResult, round1, sleep } from "../probe.mjs";
-import { buildHistory, clickElement, openWorkspaceApp, readActiveThreadId } from "../replay.mjs";
+import {
+  DEFAULT_FIXTURES_DIR,
+  buildHistory,
+  clickElement,
+  loadRecording,
+  openWorkspaceApp,
+  playPreparedRecording,
+  prepareRecording,
+  readActiveThreadId,
+  resolveFixturePath,
+} from "../replay.mjs";
+import { finishE27AfterFinishedSwitch } from "./e27.mjs";
 
 const THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued", "th-approvals"];
+const E27_EXTRA_THREADS = ["th-error", "th-stream-code"];
 const OBSERVE_MS = 900;
 
 function medianAbsRowMove(prevRows, curRows) {
@@ -106,6 +118,7 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
   let sawNew = false;
   let firstBlankBeforeNewT = null;
   let maxMoveAfterNewPx = 0;
+  let maxDimFadeChars = 0;
   let prevNewRows = null;
 
   for (let i = 0; i < segFrames.length; i += 1) {
@@ -113,6 +126,8 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
     const t = segFrames[i].now ?? segFrames[i].t;
     if (st !== "old") leftOld = true;
     if (st === "new") {
+      const dimFade = Number(segFrames[i].view?.dimFadeChars ?? 0);
+      if (dimFade > maxDimFadeChars) maxDimFadeChars = dimFade;
       if (prevNewRows) {
         const mv = medianAbsRowMove(prevNewRows, segFrames[i].view.rows);
         if (mv > maxMoveAfterNewPx) maxMoveAfterNewPx = mv;
@@ -163,6 +178,7 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
     postNewBlankFrames,
     coldBlankMs,
     flashbackCount,
+    maxDimFadeChars,
     maxMoveAfterNewPx: round1(maxMoveAfterNewPx),
   };
 }
@@ -337,15 +353,17 @@ export function evaluateNewDeleteSteps({ steps, stepDelete, deletedThreadId, del
   };
 }
 
-export async function runE8({ assetRoot, limits, wantIds = null }) {
+export async function runE8({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, limits, wantIds = null }) {
   const want = id => !wantIds || wantIds.has(id);
   const collectE23 = want("E23");
+  const collectE27 = want("E27");
   const [A, B, C, D] = THREAD_IDS;
   const histories = {
     [A]: buildHistory(30),
     [B]: buildHistory(12, { prefix: "b" }),
     [C]: buildHistory(12, { prefix: "c" }),
     [D]: buildHistory(12, { prefix: "d" }),
+    ...(collectE27 ? Object.fromEntries(E27_EXTRA_THREADS.map((id, idx) => [id, buildHistory(8, { prefix: `e27-${idx}` })])) : {}),
   };
   const threadRowSpecs = Object.fromEntries(Object.entries(histories).map(([id, turns]) => [id, collectHistoryRowSpec(turns)]));
   const app = await openWorkspaceApp({
@@ -354,18 +372,55 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
     startThread: A,
     width: 1440,
     height: 1000,
-    // 屏蔽 th-approvals 默认挂载的待审批提问卡片（Dock 高度过渡动画会移动贴底正文），聚焦测试 4 个普通会话切换
-    patchState: () => ({ approvalMode: "none" }),
+    // 屏蔽 th-approvals 默认挂载的待审批提问卡片（Dock 高度过渡动画会移动贴底正文），聚焦测试 4 个普通会话切换；
+    // 同时把 A（及合并 E27 时的相关会话）设为 antigravity 以便切走前先播放一份刚写完的回答（阶段 1 返工 F12，拦截 F2 切回重播渐显）。
+    patchState: base => {
+      const threads = { ...base.threads };
+      const agyIds = collectE27 ? [...THREAD_IDS, ...E27_EXTRA_THREADS] : [A];
+      for (const tid of agyIds) {
+        if (threads[tid]) {
+          threads[tid] = { ...threads[tid], backend: "antigravity", instanceId: "antigravity:local" };
+        }
+      }
+      return { threads, approvalMode: "none" };
+    },
   });
 
+  const activeStreams = [];
   try {
-    const { cdp } = app;
+    const { cdp, mock } = app;
+    if (collectE23 || collectE27) {
+      const liveTurn = { id: "live-e23-finished", status: "inProgress", items: [] };
+      const rec = loadRecording(resolveFixturePath(fixturesDir, "agy-plain"));
+      const prepared = prepareRecording(rec, {
+        threadId: A,
+        turn: liveTurn,
+        historyIds: histories[A].map(t => t.id),
+      });
+      await playPreparedRecording({
+        prepared,
+        mock,
+        cdp,
+        threadId: A,
+        turn: liveTurn,
+        baseHistory: histories[A],
+        speed: 1,
+        speedScope: "all-before-end",
+      });
+      await sleep(1200);
+      threadRowSpecs[A].rowIds.add(liveTurn.id);
+      threadRowSpecs[A].turnPrefixes.push(`${liveTurn.id}-`);
+      for (const id of prepared.ids) threadRowSpecs[A].rowIds.add(id);
+      for (const it of liveTurn.items || []) {
+        if (typeof it?.id === "string" && it.id) threadRowSpecs[A].rowIds.add(it.id);
+      }
+    }
     const switchRecords = [];
     let curThread = A;
 
     const go = async (toId, isColdOpen) => {
       const fromId = curThread;
-      if (!collectE23) {
+      if (!collectE23 && !collectE27) {
         await clickElement(cdp, [`#sidebar-content [data-thread-id="${toId}"]`, `[data-thread-id="${toId}"]`]);
         await sleep(OBSERVE_MS);
         curThread = toId;
@@ -491,6 +546,30 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
       );
     }
 
+    const runBundledE27 = async () => {
+      const doneReturn = switchRecords.find(r => r.toId === A && !r.isColdOpen);
+      const doneSawChars = Boolean(doneReturn?.endVisible);
+      const doneMaxDim = doneSawChars ? Number(doneReturn?.maxDimFadeChars ?? 0) : 0;
+      const [e1, e2] = E27_EXTRA_THREADS;
+      out.push(
+        await finishE27AfterFinishedSwitch({
+          cdp,
+          mock,
+          historyMap: histories,
+          activeStreams,
+          doneSawChars,
+          doneMaxDim,
+          switch1Thread: B,
+          switch5Thread: C,
+          bgThread: e1,
+          awayFor1: [A],
+          awayFor5: [A, B, D, e1, e2],
+          fixturesDir,
+          limits,
+        }),
+      );
+    };
+
     if (collectE23) {
       // E23 switch：汇总 3 次首次打开 + 3 次切回已打开
       const switchReasons = [];
@@ -511,11 +590,13 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
       const maxColdBlankMs = coldRecs.length ? Math.max(...coldRecs.map(r => r.coldBlankMs)) : 0;
       const flashbackCount = switchRecords.reduce((sum, r) => sum + r.flashbackCount, 0);
       const maxMovePx = round1(Math.max(0, ...switchRecords.map(r => r.maxMoveAfterNewPx)));
+      const switchRefadeChars = returnRecs.length ? Math.max(...returnRecs.map(r => r.maxDimFadeChars ?? 0)) : 0;
 
       const limReturnBlank = limits["E23.switchReturnBlankFrames"];
       const limFlashback = limits["E23.switchFlashback"];
       const limMove = limits["E23.switchMovePx"];
       const limColdBlank = limits["E23.switchColdBlankMs"];
+      const limRefade = limits["E23.switchRefadeChars"] ?? 0;
       if (typeof limColdBlank !== "number" || !Number.isFinite(limColdBlank)) {
         switchReasons.push("缺少有效的上限配置 E23.switchColdBlankMs");
       }
@@ -524,6 +605,7 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
         coldPostBlankFrames === 0 &&
         flashbackCount <= limFlashback &&
         maxMovePx <= limMove &&
+        switchRefadeChars <= limRefade &&
         typeof limColdBlank === "number" &&
         maxColdBlankMs <= limColdBlank;
 
@@ -549,6 +631,7 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
             coldPostBlankFrames,
             maxColdBlankMs,
             flashbackCount,
+            switchRefadeChars,
             maxMovePx,
             segments: switchRecords,
           },
@@ -557,12 +640,20 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
             coldPostBlankFrames: 0,
             coldBlankMs: limColdBlank,
             flashback: limFlashback,
+            switchRefadeChars: limRefade,
             movePx: limMove,
           },
-          summary: `切回空白 ${returnBlankFrames} 帧（上限 ${limReturnBlank}）、首开空白 ${maxColdBlankMs}ms（上限 ${limColdBlank ?? "未定"}ms，出现后再空白 ${coldPostBlankFrames} 帧）、闪回 ${flashbackCount} 次、新内容移动 ${maxMovePx}px（上限 ${limMove}px）`,
+          summary: `切回空白 ${returnBlankFrames} 帧（上限 ${limReturnBlank}）、首开空白 ${maxColdBlankMs}ms（上限 ${limColdBlank ?? "未定"}ms，出现后再空白 ${coldPostBlankFrames} 帧）、闪回 ${flashbackCount} 次、切回再淡 ${switchRefadeChars} 字（上限 ${limRefade}）、新内容移动 ${maxMovePx}px（上限 ${limMove}px）`,
           rerunCmd: "npm run experience:check -- --only E23",
         }),
       );
+
+      if (collectE27) {
+        await runBundledE27();
+        // 切回 A，为紧随其后的 E23 new-delete 准备起点会话 A
+        await clickElement(cdp, [`#sidebar-content [data-thread-id="${A}"]`, `[data-thread-id="${A}"]`]);
+        await sleep(500);
+      }
 
       // E23 new-delete：接在 E8 后面，依次执行 ① 点新建会话 ② 点回原来的会话 A ③ 删除当前会话 A
       // 步骤 1：点新建会话
@@ -709,8 +800,13 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
       );
     }
 
+    if (collectE27 && !collectE23) {
+      await runBundledE27();
+    }
+
     return out;
   } finally {
+    for (const st of activeStreams) st.stop();
     await app.close();
   }
 }

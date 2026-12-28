@@ -818,7 +818,9 @@ test("[LP-0580] 切后台与动态开启 prefers-reduced-motion: reduce 时立�
   }
   assert.equal(legacyHandler, null, "卸载时应调用 removeListener 清理旧版监听");
 
-  // 2) 生产链路校验：eventsBridge 收到超长 item/agentMessage/delta 时同步驱动 streamPacer（首帧缓释未吐完尾字），切后台立即落定全文；且 ConversationPane 接入 useStreamPacedText
+  // 2) 阶段 1-1 生产链路校验：平滑出字统一收口至显示环节（streamPacerStore.useOnDemandStreamPacedText），
+  // eventsBridge 不再直接驱动 syncStreamText（仅停止/报错终态清空游标）；长流式正文进入缓释后，切后台与 reduce 立即落定全文。
+  const pacerProtoMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/stream-pacer.ts");
   const eventsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
   const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
   const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
@@ -833,35 +835,48 @@ test("[LP-0580] 切后台与动态开启 prefers-reduced-motion: reduce 时立�
   globalThis.matchMedia = () => fakeMm2;
   const stopPacer = pacerStoreMod.installWorkspaceStreamPacer({ store: pacerStore, document: fakeDoc2, matchMedia: () => fakeMm2 });
   try {
-    const live = liveMod.createThreadLiveStore();
+    const tid = "lp-0580-tid";
+    const itemId = "lp-0580-item-1";
+    const pacerKey = `${tid}:${itemId}`;
+    const fullText = `LP0580_HEAD_${"流式缓释测试正文片段。".repeat(200)}END_TAIL_999`;
+    pacerProtoMod.clearStreamPacer("*");
+    const paced = pacerProtoMod.syncStreamText(pacerKey, fullText, { running: true });
+    pacerStore.publishDisplayedLength(pacerKey, paced.active ? paced.text.length : -1, Boolean(paced.active));
+    const snapBefore = pacerStore.getDisplayedLengthSnapshot(pacerKey);
+    assert.ok(
+      snapBefore.displayedLength > 0 && snapBefore.displayedLength < fullText.length,
+      "长流式正文首帧须进入流式缓释（0 < displayedLength < fullLength）",
+    );
+    fakeDoc2.hidden = true;
+    fakeDoc2.dispatchEvent("visibilitychange");
+    const snapAfter = pacerStore.getDisplayedLengthSnapshot(pacerKey);
+    assert.equal(snapAfter.displayedLength, -1, "切后台 visibilitychange 后须立即冲刷落定全文");
+
+    // 停止/报错终态由 eventsBridge 立即清空游标直出当前全文；正常 completed 不抢清，交由显示层 8 帧收尾。
+    fakeDoc2.hidden = false;
     const bridge = eventsMod.createWorkspaceEventsBridge({
-      threadLiveStore: live,
+      threadLiveStore: liveMod.createThreadLiveStore(),
       receiptStore: receiptMod.createReceiptStore(),
       sidebarStore: sidebarMod.createSidebarStore(),
       sessionStore: sessionMod.useSessionStore,
       streamPacerStore: pacerStore,
     });
-    const tid = "lp-0580-tid";
-    const itemId = "lp-0580-item-1";
-    const fullText = `LP0580_HEAD_${"流式缓释测试正文片段。".repeat(200)}END_TAIL_999`;
-    bridge.receive({ method: "item/started", params: { threadId: tid, turnId: "t-1", item: { id: itemId, type: "agentMessage", text: "" } } });
-    bridge.receive({ method: "item/agentMessage/delta", params: { threadId: tid, turnId: "t-1", itemId, delta: fullText } });
-    const snapBefore = pacerStore.getDisplayedLengthSnapshot(`${tid}:${itemId}`);
-    assert.ok(
-      snapBefore.displayedLength > 0 && snapBefore.displayedLength < fullText.length,
-      "长流式 delta 首帧须进入流式缓释（0 < displayedLength < fullLength）",
-    );
-    fakeDoc2.hidden = true;
-    fakeDoc2.dispatchEvent("visibilitychange");
-    const snapAfter = pacerStore.getDisplayedLengthSnapshot(`${tid}:${itemId}`);
-    assert.equal(snapAfter.displayedLength, -1, "切后台 visibilitychange 后须立即冲刷落定全文");
+    const paced2 = pacerProtoMod.syncStreamText(pacerKey, fullText, { running: true });
+    pacerStore.publishDisplayedLength(pacerKey, paced2.text.length, true);
+    bridge.receive({ method: "turn/completed", params: { threadId: tid, turnId: "t-1", turn: { id: "t-1", status: "completed", items: [] } } });
+    assert.ok(pacerStore.getDisplayedLengthSnapshot(pacerKey).displayedLength > 0, "正常完成时 eventsBridge 不得抢清游标，须由显示层 8 帧补完");
+    bridge.receive({ method: "turn/completed", params: { threadId: tid, turnId: "t-1", turn: { id: "t-1", status: "interrupted", items: [] } } });
+    assert.equal(pacerStore.getDisplayedLengthSnapshot(pacerKey).displayedLength, -1, "停止终态必须立即清空游标直出当前全部文字");
   } finally {
     stopPacer();
+    pacerProtoMod.clearStreamPacer("*");
     globalThis.document = prevDoc;
     globalThis.matchMedia = prevMm;
   }
   const paneSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(paneSrc, /useStreamPacedText\(/, "ConversationPane 渲染流式正文必须接入 useStreamPacedText");
+  assert.match(paneSrc, /useOnDemandStreamPacedText\(/, "ConversationPane 渲染流式正文必须统一接入 useOnDemandStreamPacedText");
+  const bridgeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/eventsBridge.ts"), "utf8");
+  assert.doesNotMatch(bridgeSrc, /syncStreamText\(/, "eventsBridge 不得再按后端或增量单独调用 syncStreamText");
 });
 
 // 对应旧实现：assets/harness/features/session/page-lifecycle.js:521-525 & lifecycle.js:rememberPageInputs

@@ -1,6 +1,6 @@
 // E14：“上下文已压缩”“模型已更改”“目标已完成”三种横线，与上下相邻内容的可见间距相同，差 ≤ 1px。
 
-import { makeCheckResult, round1 } from "../probe.mjs";
+import { makeCheckResult, round1, sleep } from "../probe.mjs";
 import { openWorkspaceApp } from "../replay.mjs";
 
 const THREAD_ID = "th-conv-rich";
@@ -90,6 +90,9 @@ export async function runE14({ device, assetRoot, limits }) {
       }
       return out;
     })()`);
+    // 确保页面首开后经历完整延迟稳定窗口再读取未捕获异常，避免极短静态页在延迟报错触发前提前关闭浏览器
+    const elapsedMs = await cdp.eval("performance.now()");
+    if (elapsedMs < 1700) await sleep(Math.ceil(1700 - elapsedMs));
     const errors = await cdp.eval("window.__ux.errors");
 
     const targets = [

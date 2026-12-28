@@ -1,4 +1,4 @@
-import { type ComponentType, type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ScrollAnchorController } from "../../engines/virtual/index";
 import { type ReceiptTargetViewSlice, buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../../stores/threadLiveStore";
@@ -18,22 +18,26 @@ import {
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
 import type { ComposerDraftPayload } from "../runtime/composerController";
-import { createConversationController } from "../runtime/conversationController";
+import { type ConversationController, createConversationController } from "../runtime/conversationController";
 import type { RuntimeServerEvent } from "../runtime/runtimeTransport";
 import { executeQueuedMessageWithdrawToDraft } from "../useWorkspaceRootAux";
 import {
   EMPTY_COMPOSER_DRAFT,
+  inferConversationBackend,
   projectDockEntries,
   projectPendingReceipts,
   projectQueuedMessages,
   projectSideTranscriptItems,
+  readNonEmptyString,
   resolveApprovalsAllowed,
 } from "../workspaceViewProjectors";
+import { type SessionSlidePreloadHandle, createSessionSlidePreloadHandle } from "./sessionSlidePreload";
 import {
   type SideSessionViewProps,
   buildSidePromptOptContext,
   buildSideTabStateSyncPayload,
   clearTopQuotesOnlyFromDraft,
+  createReaderControllerTransport,
   createSideCompactionHandlers,
   createSideDockActionHandlers,
   createSideDraftAndFileHandlers,
@@ -55,6 +59,7 @@ import {
   useSideSendingState,
   useSideSessionDraft,
   useSideSessionMeta,
+  useSideSlideInitialPreload,
   useSideSubmittedDraftClear,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
@@ -91,10 +96,114 @@ type SideThreadSlice = ReturnType<typeof workspaceStores.threadLive.getState>["b
 type SideReceiptOwner = ReceiptTargetViewSlice | undefined;
 type SideSessionMeta = ReturnType<typeof useSideSessionMeta>;
 
+interface SideControllerBridge {
+  readonly getPaneOnline: () => boolean;
+  readonly getIsReadOnly: () => boolean;
+  readonly getAuthScope: () => string;
+  readonly getScopeKey: () => string;
+  readonly syncRuntimeFlags: (paneOnline: boolean, isReadOnly: boolean) => void;
+  readonly syncOuterProps: (next: {
+    readonly authScope: string;
+    readonly scopeKey: string;
+    readonly onSyncSideState?: SideSessionViewProps["onSyncSideState"];
+    readonly onHistoryCommitted?: SideSessionViewProps["onHistoryCommitted"];
+    readonly deferContentMount: boolean;
+    readonly transportConnected: boolean;
+    readonly authReadOnly: boolean;
+  }) => void;
+  readonly emitThreadRead: (threadId: string) => void;
+  readonly emitHistoryCommitted: (threadId: string) => boolean;
+}
+
+function createSideControllerBridge(initial: {
+  readonly paneOnline: boolean;
+  readonly isReadOnly: boolean;
+  readonly authScope: string;
+  readonly scopeKey: string;
+  readonly onSyncSideState?: SideSessionViewProps["onSyncSideState"];
+  readonly onHistoryCommitted?: SideSessionViewProps["onHistoryCommitted"];
+}): SideControllerBridge {
+  let paneOnline = initial.paneOnline;
+  let isReadOnly = initial.isReadOnly;
+  let authScope = initial.authScope;
+  let scopeKey = initial.scopeKey;
+  let onSyncSideState = initial.onSyncSideState;
+  let onHistoryCommitted = initial.onHistoryCommitted;
+  return {
+    getPaneOnline: () => paneOnline,
+    getIsReadOnly: () => isReadOnly,
+    getAuthScope: () => authScope,
+    getScopeKey: () => scopeKey,
+    syncRuntimeFlags: (nextOnline, nextReadOnly) => {
+      paneOnline = nextOnline;
+      isReadOnly = nextReadOnly;
+    },
+    syncOuterProps: next => {
+      authScope = next.authScope;
+      scopeKey = next.scopeKey;
+      onSyncSideState = next.onSyncSideState;
+      onHistoryCommitted = next.onHistoryCommitted;
+      if (next.deferContentMount) {
+        paneOnline = next.transportConnected;
+        isReadOnly = next.authReadOnly;
+      }
+    },
+    emitThreadRead: tid => {
+      onSyncSideState?.(tid, { unread: false, hasUnreadTurn: false }, "pane", scopeKey);
+    },
+    emitHistoryCommitted: tid => onHistoryCommitted?.(tid) ?? false,
+  };
+}
+
+function createSideSlideController(params: {
+  readonly transport: SideSessionViewProps["transport"];
+  readonly paneId: string;
+  readonly threadId: string;
+  readonly authReadOnly: boolean;
+  readonly fallbackBackend: SideSessionViewProps["fallbackBackend"];
+  readonly fallbackInstanceId: string;
+  readonly sideEphemeral?: boolean;
+  readonly bridge: SideControllerBridge;
+}): ConversationController {
+  const { transport, paneId, threadId, authReadOnly, fallbackBackend, fallbackInstanceId, sideEphemeral, bridge } = params;
+  const initialRaw = threadId ? (workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined) : undefined;
+  const rawKind = readNonEmptyString(initialRaw?.backend) ?? readNonEmptyString(initialRaw?.sessionType);
+  const initialBackend = rawKind ? inferConversationBackend(rawKind, threadId) : fallbackBackend;
+  const initialInstanceId = readNonEmptyString(initialRaw?.instanceId) ?? fallbackInstanceId;
+  const isEphemeral = initialRaw?.ephemeral !== false && sideEphemeral !== false;
+  return createConversationController({
+    transport: createReaderControllerTransport(transport, {
+      isReadOnly: bridge.getIsReadOnly,
+      getAuthScope: bridge.getAuthScope,
+    }),
+    paneKind: "side",
+    paneId,
+    initialThreadId: threadId || null,
+    backend: initialBackend,
+    instanceId: initialInstanceId,
+    // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
+    ephemeral: isEphemeral,
+    capabilityOverrides: { readOnly: authReadOnly },
+    // 按 6072e9be6 恢复（LP-0028）：旧位置 assets/harness/features/messages/user-content.js:363,407；
+    // 侧边控制器内部已读上报按当前侧边面板所属后端独立判活，且成功后同步清除侧边标签未读状态。
+    isBackendOnline: bridge.getPaneOnline,
+    onThreadRead: bridge.emitThreadRead,
+    onHistoryCommitted: bridge.emitHistoryCommitted,
+  });
+}
+
+interface SharedSideSlideRuntime {
+  readonly paneId: string;
+  readonly sideController: ConversationController;
+  readonly preloadHandle: SessionSlidePreloadHandle;
+  readonly loadSideThread: (force?: boolean) => Promise<void>;
+  readonly bridge: SideControllerBridge;
+}
+
 /** 侧边会话控制器、独立草稿、在线租约、自动已读与状态同步生命周期 Hook。 */
 function useSideSessionRuntime(params: {
   readonly props: SideSessionViewProps;
-  readonly paneId: string;
+  readonly shared: SharedSideSlideRuntime;
   readonly meta: SideSessionMeta;
   readonly threadSlice: SideThreadSlice;
   readonly rawThread: Readonly<Record<string, unknown>> | undefined;
@@ -102,8 +211,9 @@ function useSideSessionRuntime(params: {
   readonly scrollAnchorRef: MutableRefObject<ScrollAnchorController | null>;
   readonly editorHandleRef: MutableRefObject<PromptEditorHandle | null>;
 }) {
-  const { props, paneId, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef } = params;
-  const { context, transport, composer, sidePresence, authState, onSyncSideState, onRegisterSidePane } = props;
+  const { props, shared, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef } = params;
+  const { paneId, sideController, preloadHandle, loadSideThread: sharedLoadSideThread, bridge } = shared;
+  const { context, composer, sidePresence, authState, onSyncSideState, onRegisterSidePane } = props;
   const { scopeKey, threadId, visible, tab } = context;
   const { isEphemeral, isReadOnly, paneOnline, hasUnread } = meta;
   const hasTurns = Boolean(threadSlice?.turns && threadSlice.turns.length > 0);
@@ -113,6 +223,7 @@ function useSideSessionRuntime(params: {
   visibleRef.current = visible;
   const paneOnlineRef = useRef(paneOnline);
   paneOnlineRef.current = paneOnline;
+  bridge.syncRuntimeFlags(paneOnline, isReadOnly);
   // 按 6072e9be6 恢复（LP-0023 / LP-0684）：经 ref 持有外部回调并按签名去重，彻底阻断回调引用变化触发 React #185 死循环。
   const onSyncSideStateRef = useRef(onSyncSideState);
   onSyncSideStateRef.current = onSyncSideState;
@@ -120,50 +231,15 @@ function useSideSessionRuntime(params: {
   onRegisterSidePaneRef.current = onRegisterSidePane;
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
-  const authScopeRef = useRef(authState.authScope ?? "");
-  authScopeRef.current = authState.authScope ?? "";
   const lastTabStateSignatureRef = useRef("");
 
   useEffect(() => {
     lastTabStateSignatureRef.current = "";
   }, [threadId]);
 
-  const sideController = useMemo(
-    () =>
-      createConversationController({
-        transport: {
-          requestJson: (path, body, opts) =>
-            transport.request(path, {
-              method: body === undefined ? "GET" : "POST",
-              body,
-              signal: opts?.signal,
-              idempotencyKey: opts?.idempotencyKey,
-            }),
-          isReadOnly: () => authState.readOnly,
-          getAuthScope: () => authScopeRef.current,
-        },
-        paneKind: "side",
-        paneId,
-        initialThreadId: threadId || null,
-        backend: meta.backend,
-        instanceId: meta.instanceId,
-        // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
-        ephemeral: isEphemeral,
-        capabilityOverrides: { readOnly: isReadOnly },
-        // 按 6072e9be6 恢复（LP-0028）：旧位置 assets/harness/features/messages/user-content.js:363,407；
-        // 侧边控制器内部已读上报按当前侧边面板所属后端独立判活，且成功后同步清除侧边标签未读状态。
-        isBackendOnline: () => paneOnlineRef.current,
-        onThreadRead: tid => onSyncSideStateRef.current?.(tid, { unread: false, hasUnreadTurn: false }, "pane", scopeKeyRef.current),
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- backend/instanceId 异步更新由下方 syncPaneBackend 无损同步，避免重建控制器中断在途请求
-    [authState.readOnly, isReadOnly, paneId, threadId, transport],
-  );
-
   useEffect(() => {
     sideController.syncPaneBackend(meta.backend, meta.instanceId, isEphemeral);
   }, [isEphemeral, meta.backend, meta.instanceId, sideController]);
-
-  useEffect(() => () => sideController.dispose(), [sideController]);
 
   const { draft, draftDirtyRef, updateDraft, clearDraft, flushDraftNow, setDraftComposing } = useSideSessionDraft(composer, threadId);
   const { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing } = useSideThreadLoader({
@@ -175,6 +251,8 @@ function useSideSessionRuntime(params: {
     authScope: authState.authScope,
     paneOnlineRef,
     sideController,
+    preloadHandle,
+    loadSideThread: sharedLoadSideThread,
   });
   const missingRef = useRef(missingState.missing);
   missingRef.current = missingState.missing;
@@ -603,7 +681,7 @@ const SideConversationPane = ConversationPane as ComponentType<ConversationPaneP
  */
 function useSideSessionCoreState({
   props,
-  paneId,
+  shared,
   threadId,
   rawThread,
   threadSlice,
@@ -612,7 +690,7 @@ function useSideSessionCoreState({
   editorHandleRef,
 }: {
   readonly props: SideSessionViewProps;
-  readonly paneId: string;
+  readonly shared: SharedSideSlideRuntime;
   readonly threadId: string;
   readonly rawThread: Record<string, unknown> | undefined;
   readonly threadSlice: ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
@@ -635,7 +713,7 @@ function useSideSessionCoreState({
     fallbackReasoningEffort: props.fallbackReasoningEffort,
   });
   const isRunning = isThreadSliceActive(threadSlice);
-  const runtime = useSideSessionRuntime({ props, paneId, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef });
+  const runtime = useSideSessionRuntime({ props, shared, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef });
   const { sideOwnership, composerMetrics } = useSideAuxiliaryControllers({
     props,
     meta,
@@ -650,10 +728,76 @@ function useSideSessionCoreState({
 }
 
 export function SideSessionView(props: SideSessionViewProps) {
-  const { context, composer, approval, authState, transportConnected, models, isDesktopClient = false, isAndroidContainer = false } = props;
+  const { context, transport, authState, transportConnected, fallbackBackend, fallbackInstanceId, onSyncSideState, onHistoryCommitted } = props;
+  const { scopeKey, threadId, visible, tab, deferContentMount = false } = context;
+  const paneId = `side-pane-${threadId || tab.id}`;
+  const [preloadHandle] = useState(createSessionSlidePreloadHandle);
+  const [initialDefaults] = useState(() => ({
+    backend: fallbackBackend,
+    instanceId: fallbackInstanceId,
+    ephemeral: tab.sideSessionData?.ephemeral,
+  }));
+  const [bridge] = useState(() =>
+    createSideControllerBridge({
+      paneOnline: transportConnected,
+      isReadOnly: authState.readOnly,
+      authScope: authState.authScope ?? "",
+      scopeKey,
+      onSyncSideState,
+      onHistoryCommitted,
+    }),
+  );
+
+  useLayoutEffect(() => {
+    bridge.syncOuterProps({
+      authScope: authState.authScope ?? "",
+      scopeKey,
+      onSyncSideState,
+      onHistoryCommitted,
+      deferContentMount,
+      transportConnected,
+      authReadOnly: authState.readOnly,
+    });
+  }, [authState.authScope, authState.readOnly, bridge, deferContentMount, onHistoryCommitted, onSyncSideState, scopeKey, transportConnected]);
+
+  const sideController = useMemo(
+    () =>
+      createSideSlideController({
+        transport,
+        paneId,
+        threadId,
+        authReadOnly: authState.readOnly,
+        fallbackBackend: initialDefaults.backend,
+        fallbackInstanceId: initialDefaults.instanceId,
+        sideEphemeral: initialDefaults.ephemeral,
+        bridge,
+      }),
+    [authState.readOnly, bridge, initialDefaults, paneId, threadId, transport],
+  );
+
+  useEffect(() => () => sideController.dispose(), [sideController]);
+
+  const loadSideThread = useSideSlideInitialPreload({
+    threadId,
+    visible,
+    authScope: authState.authScope,
+    sideSessionEphemeral: tab.sideSessionData?.ephemeral,
+    sideController,
+    preloadHandle,
+  });
+
+  if (deferContentMount) {
+    return null;
+  }
+
+  return <SideSessionBody props={props} shared={{ paneId, sideController, preloadHandle, loadSideThread, bridge }} />;
+}
+
+function SideSessionBody({ props, shared }: { readonly props: SideSessionViewProps; readonly shared: SharedSideSlideRuntime }) {
+  const { context, composer, approval, authState, models, isDesktopClient = false, isAndroidContainer = false } = props;
   const { createPromptEditor, onCopyText, onNotice } = props;
   const { threadId, tab, onOpenFile } = context;
-  const paneId = `side-pane-${threadId || tab.id}`;
+  const { paneId } = shared;
   const ownerKey = useMemo(() => sideReceiptOwnerKey(threadId || tab.id), [tab.id, threadId]);
 
   // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
@@ -674,7 +818,7 @@ export function SideSessionView(props: SideSessionViewProps) {
   const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
   const { meta, isRunning, runtime, sideOwnership, composerMetrics } = useSideSessionCoreState({
     props,
-    paneId,
+    shared,
     threadId,
     rawThread,
     threadSlice,

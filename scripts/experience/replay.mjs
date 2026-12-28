@@ -668,15 +668,105 @@ export function patchThreadBackend(threadId, backend) {
   });
 }
 
+export async function switchThreadInApp(cdp, threadId, waitMs = 250) {
+  await cdp.eval(`location.hash = "#thread=${threadId}"; 1`);
+  await waitForPageCondition(
+    cdp,
+    `(() => { const s = window.__ux?.scroller?.(); const p = s?.closest?.(".conversation-pane"); return !!s && p?.getAttribute("data-thread-id") === ${JSON.stringify(threadId)} && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
+    { timeoutMs: 15000 },
+  );
+  if (waitMs > 0) await sleep(waitMs);
+}
+
+export async function runRecordedTurnInApp({
+  app,
+  raw,
+  threadId = "th-conv-rich",
+  baseHistory,
+  turnId = "live-1",
+  afterStop = null,
+  prepareOpts = {},
+  playOpts = {},
+  trackCodeColor = false,
+  rawSymbolsSamplerSource = null,
+  fadeSamplerSource = null,
+  postEndWaitMs = 1600,
+  stallGapFrames = 6,
+  plainMode = false,
+}) {
+  const turn = { id: turnId, status: "inProgress", items: [] };
+  const prepared = prepareRecording(raw, {
+    threadId,
+    turn,
+    historyIds: baseHistory.map(t => t.id),
+    ...prepareOpts,
+  });
+  const { mock, cdp } = app;
+  const marks = [];
+  const mark = async label => marks.push([label, await cdp.eval("performance.now()")]);
+  if (rawSymbolsSamplerSource) {
+    await cdp.eval(`window.__ux.rawSymbolsSampler = ${rawSymbolsSamplerSource}; 1`);
+  } else {
+    await cdp.eval(`window.__ux.rawSymbolsSampler = null; 1`);
+  }
+  if (fadeSamplerSource) {
+    await cdp.eval(`window.__ux.fadeSampler = ${fadeSamplerSource}; 1`);
+  } else {
+    await cdp.eval(`window.__ux.fadeSampler = null; 1`);
+  }
+  await cdp.eval(`window.__ux.start(${JSON.stringify({ light: false, answerIds: prepared.ids, trackCodeColor })}); 1`);
+  await sleep(200);
+  await mark("过程");
+  const play = await playPreparedRecording({
+    prepared,
+    mock,
+    cdp,
+    threadId,
+    turn,
+    baseHistory,
+    onMark: mark,
+    ...playOpts,
+  });
+  await sleep(postEndWaitMs);
+  const finalVisibleAnswerChars = await cdp.eval(`window.__ux.finalVisibleAnswerChars(${JSON.stringify(prepared.ids)})`);
+  const data = await cdp.eval("window.__ux.stop()");
+  const metrics = analyzeTurnReplay({
+    frames: data.frames,
+    commits: data.commits,
+    marks,
+    arrivals: play.arrivals,
+    pageOffset: play.pageOffset,
+    answerLength: prepared.answer.length,
+    arrivalSpanMs: play.arrivalSpanMs,
+    bigGapWindows: play.bigGapWindows,
+    stallGapFrames,
+    plainMode,
+  });
+  const expectedVisibleAnswerChars = plainMode ? prepared.answer.length : expectedVisibleMarkdownChars(prepared.answer);
+  const afterStopResult = typeof afterStop === "function" ? await afterStop({ app, prepared, baseHistory, threadId }) : null;
+  return {
+    metrics: { ...metrics, finalVisibleAnswerChars, expectedVisibleAnswerChars, commitHookWorked: Boolean(data.commitHookWorked) },
+    frames: data.frames,
+    marks,
+    errors: data.errors,
+    backend: prepared.backend,
+    afterStopResult,
+  };
+}
+
 export async function runRecordedTurnMetrics({
   fixtureName,
   device,
   assetRoot,
   fixturesDir,
   threadId = "th-conv-rich",
+  extraHistory = null,
+  afterStop = null,
   prepareOpts = {},
   playOpts = {},
   trackCodeColor = false,
+  rawSymbolsSamplerSource = null,
+  fadeSamplerSource = null,
   postEndWaitMs = 1600,
   stallGapFrames = 6,
   plainMode = false,
@@ -684,64 +774,36 @@ export async function runRecordedTurnMetrics({
   const mobile = device === "手机";
   const raw = loadRecording(resolveFixturePath(fixturesDir, fixtureName));
   const baseHistory = buildHistory(12);
-  const turn = { id: "live-1", status: "inProgress", items: [] };
-  const prepared = prepareRecording(raw, {
-    threadId,
-    turn,
-    historyIds: baseHistory.map(t => t.id),
-    ...prepareOpts,
-  });
+  const backend = backendOf(raw.threadId);
 
   const app = await openWorkspaceApp({
     assetRoot,
-    history: { [threadId]: baseHistory },
+    history: { [threadId]: baseHistory, ...(extraHistory || {}) },
     startThread: threadId,
     mobile,
     desktop: !mobile,
     width: mobile ? 390 : 1440,
     height: mobile ? 844 : 1000,
     cpu: 1,
-    patchState: patchThreadBackend(threadId, prepared.backend),
+    patchState: patchThreadBackend(threadId, backend),
   });
 
   try {
-    const { mock, cdp } = app;
-    const marks = [];
-    const mark = async label => marks.push([label, await cdp.eval("performance.now()")]);
-    await cdp.eval(`window.__ux.start(${JSON.stringify({ light: false, answerIds: prepared.ids, trackCodeColor })}); 1`);
-    await sleep(200);
-    await mark("过程");
-    const play = await playPreparedRecording({
-      prepared,
-      mock,
-      cdp,
+    return await runRecordedTurnInApp({
+      app,
+      raw,
       threadId,
-      turn,
       baseHistory,
-      onMark: mark,
-      ...playOpts,
-    });
-    await sleep(postEndWaitMs);
-    const finalVisibleAnswerChars = await cdp.eval(`window.__ux.finalVisibleAnswerChars(${JSON.stringify(prepared.ids)})`);
-    const data = await cdp.eval("window.__ux.stop()");
-    const metrics = analyzeTurnReplay({
-      frames: data.frames,
-      commits: data.commits,
-      marks,
-      arrivals: play.arrivals,
-      pageOffset: play.pageOffset,
-      answerLength: prepared.answer.length,
-      arrivalSpanMs: play.arrivalSpanMs,
-      bigGapWindows: play.bigGapWindows,
+      afterStop,
+      prepareOpts,
+      playOpts,
+      trackCodeColor,
+      rawSymbolsSamplerSource,
+      fadeSamplerSource,
+      postEndWaitMs,
       stallGapFrames,
       plainMode,
     });
-    const expectedVisibleAnswerChars = plainMode ? prepared.answer.length : expectedVisibleMarkdownChars(prepared.answer);
-    return {
-      metrics: { ...metrics, finalVisibleAnswerChars, expectedVisibleAnswerChars, commitHookWorked: Boolean(data.commitHookWorked) },
-      errors: data.errors,
-      backend: prepared.backend,
-    };
   } finally {
     await app.close();
   }
@@ -783,13 +845,7 @@ export async function openFourThreadToggleSetup({
   try {
     const { cdp, mock } = app;
     for (const id of [...threadIds.slice(1), tid]) {
-      await cdp.eval(`location.hash = "#thread=${id}"; 1`);
-      await waitForPageCondition(
-        cdp,
-        `(() => { const s = window.__ux?.scroller?.(); const p = s?.closest?.(".conversation-pane"); return !!s && p?.getAttribute("data-thread-id") === ${JSON.stringify(id)} && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
-        { timeoutMs: 15000 },
-      );
-      await sleep(Math.min(250, switchWaitMs));
+      await switchThreadInApp(cdp, id, Math.min(250, switchWaitMs));
     }
     if (streaming) {
       stream = startRecordedAgyStream({ fixturesDir, mock, threadId: tid, baseHistory: historyMap[tid], repeats: 4 });
@@ -893,12 +949,19 @@ export async function openWorkspaceApp({
     if (mobile && !externalCdp) {
       await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
     }
+    // 验收修复（Neon P2）：全新隔离无头浏览器（!externalCdp）在首文档执行前一次性写入 localStorage 种子（sessionStorage 守卫防止 Page.reload 覆写），
+    // 省去每次启动多跑一遍 /parity-seed.html 整页导航与空 IndexedDB 往返；复用持久配置的 externalCdp（Elves Debug）仍走原清理路径。
+    const inlineSeedScript = externalCdp
+      ? ""
+      : `(() => { try { if (sessionStorage.getItem("__ux_seeded")) return; ${buildStorageSeedScript({ theme: seedTheme, skipIndexedDb: true })}; sessionStorage.setItem("__ux_seeded", "1"); } catch {} })();\n`;
     scriptRes = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `${desktop && !externalCdp ? DESKTOP_BRIDGE : ""}${PROBE_SOURCE}`,
+      source: `${inlineSeedScript}${desktop && !externalCdp ? DESKTOP_BRIDGE : ""}${PROBE_SOURCE}`,
     });
     await cdp.send("Performance.enable");
-    await cdp.navigateAndWaitLoad(`${mock.baseUrl}/parity-seed.html`);
-    await cdp.eval(buildStorageSeedScript({ theme: seedTheme }));
+    if (externalCdp) {
+      await cdp.navigateAndWaitLoad(`${mock.baseUrl}/parity-seed.html`);
+      await cdp.eval(buildStorageSeedScript({ theme: seedTheme }));
+    }
     await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${startThread}`);
     await waitForPageCondition(
       cdp,
@@ -921,4 +984,48 @@ export async function openWorkspaceApp({
     cdp,
     close: closeResources,
   };
+}
+
+/** 打开 Codex 远程传输模式测试工作区（E25、E26 共用）。 */
+export async function openCodexRemoteApp({ assetRoot, threadId = "th-conv-rich", baseHistory }) {
+  return openWorkspaceApp({
+    assetRoot,
+    history: { [threadId]: baseHistory },
+    startThread: threadId,
+    mobile: false,
+    desktop: false,
+    width: 1440,
+    height: 900,
+    cpu: 1,
+    patchState: base => ({
+      transportMode: "remote",
+      threads: { ...base.threads, [threadId]: { ...base.threads[threadId], backend: "codex", instanceId: "codex:local" } },
+    }),
+  });
+}
+
+/** 解析单检查脚本通用 CLI 参数并执行输出/退出（E16、E25、E26 共用）。 */
+export function runSingleCheckScenarioCli(runFn, argv = process.argv.slice(2)) {
+  const get = name => {
+    const idx = argv.indexOf(`--${name}`);
+    return idx >= 0 ? argv[idx + 1] : null;
+  };
+  const parsed = {
+    get,
+    assets: get("assets") ? path.resolve(get("assets")) : path.join(REPO_ROOT, "assets", "harness"),
+    fixtures: get("fixtures") ? path.resolve(get("fixtures")) : DEFAULT_FIXTURES_DIR,
+  };
+  runFn(parsed)
+    .then(async results => {
+      const r = results[0];
+      const statusText = r.status === "passed" ? "通过" : r.status === "unmeasured" ? "没测到" : "不通过";
+      console.log(`${r.id.padEnd(6)} ${r.target.padEnd(24)} ${r.device.padEnd(4)} ${statusText}  ${r.summary}`);
+      await flushPendingBrowserUserDataDirs({ waitRetry: true });
+      process.exit(r.status === "passed" ? 0 : r.status === "unmeasured" ? 2 : 1);
+    })
+    .catch(async err => {
+      console.error(err?.stack || err);
+      await flushPendingBrowserUserDataDirs({ waitRetry: true });
+      process.exit(2);
+    });
 }

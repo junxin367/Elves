@@ -34,7 +34,7 @@
 @property --focus-ring { syntax: "<color>"; inherits: true; initial-value: #171717; }
 @property --selection-bg { syntax: "<color>"; inherits: true; initial-value: #e0e0e0; }
 @property --working-shimmer-progress { syntax: "<number>"; inherits: false; initial-value: 0; }
-@property --workspace-reader-track { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --workspace-reader-track { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --sidebar-layout-width { syntax: "<length>"; inherits: true; initial-value: 280px; }
 @property --selection-text { syntax: "<color>"; inherits: true; initial-value: #1f1f1f; }
 @property --primary-bg { syntax: "<color>"; inherits: true; initial-value: #1f1f1f; }

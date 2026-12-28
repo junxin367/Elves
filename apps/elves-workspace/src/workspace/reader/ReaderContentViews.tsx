@@ -341,12 +341,26 @@ export function FileDetailView({
   const lineHeight = useFileLineHeight();
   const estimatedRawHeight = (!isTextLike || showMarkdownPreview ? 0 : lines.length) * lineHeight;
   const isHeightCapped = isVirtualSourceHeightCapped(estimatedRawHeight, 16);
+  // 阶段 1（A1-2）：首次打开大代码文件时首帧先按最小 overscan 渲染视口行，下一帧再扩至 20，避免首次挂载与行测量形成 >50ms 停顿。
+  const [codeOverscanExpanded, setCodeOverscanExpanded] = useState(false);
+  useEffect(() => {
+    if (!visible || !isTextLike || showMarkdownPreview || lines.pending || lines.length <= 0) {
+      setCodeOverscanExpanded(false);
+      return;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      setCodeOverscanExpanded(true);
+      return;
+    }
+    const raf = requestAnimationFrame(() => setCodeOverscanExpanded(true));
+    return () => cancelAnimationFrame(raf);
+  }, [isTextLike, lines.length, lines.pending, showMarkdownPreview, tab.id, visible]);
   const codeLineVirtualizer = useVirtualizer<HTMLDivElement, Element>({
     count: !isTextLike || showMarkdownPreview ? 0 : lines.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => lineHeight,
     getItemKey: idx => `${tab.id}:L${idx + 1}`,
-    overscan: 20,
+    overscan: codeOverscanExpanded ? 20 : 2,
     ...(isHeightCapped
       ? {
           observeElementOffset: (instance, cb) => {

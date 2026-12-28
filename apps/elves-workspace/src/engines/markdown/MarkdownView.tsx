@@ -6,7 +6,7 @@
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
-import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeFileMentionDisplayMap } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { quoteIconName, quotePreviewText } from "../../../../../assets/harness/features/quotes/model.js";
 import {
@@ -21,12 +21,17 @@ import { WorkerDocument } from "../../workers/document/WorkerDocument";
 import { type ComputeTarget, workerRuntime } from "../../workers/runtime/workerRuntime";
 import { SharedImageLightbox, SharedVideoLightbox, useImageContextMenu } from "../../workspace/media";
 import {
+  ELVES_SHIKI_THEMES,
+  type ShikiClassToken,
   type ShikiCodeHighlightState,
   type ShikiTokenizedLine,
   advanceIncrementalShikiHighlight,
   ensureHighlightAdoptedStyleSheet,
   ensureShikiLanguageLoaded,
+  getSharedShikiHighlighterIfReady,
+  isShikiLanguageLoaded,
   normalizeShikiLanguage,
+  shikiTokenToClassName,
 } from "../highlight/index";
 import "../highlight/highlight.css";
 import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteImagePattern, remoteVideoPattern } from "./attachments";
@@ -62,6 +67,21 @@ import {
   resolveImagePreviewTarget,
 } from "./mediaActions";
 import { buildSettledMarkdownCacheKey, peekSettledMarkdownSnapshot, storeSettledMarkdownSnapshot } from "./settledSnapshotCache";
+import {
+  type StreamFadeLedger,
+  applyStreamMountFade,
+  bindStreamFadeHostVisibility,
+  canAnimateStreamFade,
+  captureRetiredStreamFade,
+  createStreamFadeLedger,
+  fadeNewElementText,
+  isStreamFadeSuppressed,
+  patchStreamingHtml,
+  recordRetiredStreamFade,
+  seedStreamAtomicRawHtml,
+  syncStreamFadeCommitState,
+  unwrapStreamFadeSpans,
+} from "./streamFadePatch";
 import type {
   CodeLineBucket,
   CodeMarkdownBlock,
@@ -76,6 +96,8 @@ import type {
 const LONG_FILE_PARSE_THRESHOLD_CHARS = 32 * 1024;
 const VIEWPORT_EAGER_BLOCKS = 30;
 const VIEWPORT_OBSERVER_ROOT_MARGIN = "600px 0px";
+const EMPTY_BLOCK_ID_SET: ReadonlySet<string> = new Set();
+
 // 对齐 6072e9be6 media.js:899-906 同步 bindMarkdownSubtree 时序：浏览器环境下在绘制前同步完成图标前置与链接增强，SSR 环境安全回退 useEffect。
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -104,6 +126,8 @@ export interface MarkdownLocalFileContextTarget {
 export interface MarkdownViewProps {
   readonly text: string;
   readonly streaming?: boolean;
+  /** 阶段 1 返工（E16/F2/F3）：会话前台就绪后新诞生的流式回复首次挂载时允许首块走 0.35s 渐显；切回/重挂已有条目默认 false 直接全显。 */
+  readonly fadeInitialBlocksOnMount?: boolean;
   readonly disableSetextHeading?: boolean;
   readonly className?: string;
   readonly onCopyCode?: (code: string, language: string) => void;
@@ -338,6 +362,58 @@ function createLocalFileBindOptions(callbacks: MarkdownInteractionCallbacks): Lo
   };
 }
 
+const PARTIAL_LINE_HIGHLIGHT_MAX_CHARS = 4096;
+
+/**
+ * 阶段 1-3（用户要求：正在写的那一行代码即时上色，不等换行）：
+ * 仅对当前末尾未换行半行执行单行 Shiki 分词，复用前一完整行的 GrammarState 而不污染持久化语法状态。
+ */
+function tokenizePartialCodeLine(
+  partialTailLine: string,
+  shikiLang: string | null,
+  prevGrammarState: ShikiTokenizedLine["stateOut"],
+): readonly ShikiClassToken[] | null {
+  if (!shikiLang || !partialTailLine || partialTailLine.length > PARTIAL_LINE_HIGHLIGHT_MAX_CHARS) return null;
+  const highlighter = getSharedShikiHighlighterIfReady();
+  if (!highlighter || !isShikiLanguageLoaded(shikiLang)) return null;
+  try {
+    const result = highlighter.codeToTokens(partialTailLine, {
+      lang: shikiLang,
+      themes: ELVES_SHIKI_THEMES,
+      grammarState: prevGrammarState,
+    });
+    const lineTokens = result.tokens[0];
+    if (!lineTokens || lineTokens.length === 0) return null;
+    const out: ShikiClassToken[] = new Array(lineTokens.length);
+    for (let i = 0; i < lineTokens.length; i += 1) {
+      const tok = lineTokens[i]!;
+      out[i] = { text: tok.content, className: shikiTokenToClassName(tok) };
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function appendTokenizedLineToFragment(fragment: DocumentFragment, rawLine: string, tokens: readonly ShikiClassToken[] | null | undefined): void {
+  if (tokens && tokens.length > 0) {
+    for (let t = 0; t < tokens.length; t += 1) {
+      const tok = tokens[t]!;
+      if (!tok.text) continue;
+      if (!tok.className) {
+        fragment.appendChild(document.createTextNode(tok.text));
+      } else {
+        const span = document.createElement("span");
+        span.className = tok.className;
+        span.textContent = tok.text;
+        fragment.appendChild(span);
+      }
+    }
+  } else if (rawLine) {
+    fragment.appendChild(document.createTextNode(rawLine));
+  }
+}
+
 /**
  * 使用纯 DOM API（createElement("span") + className + textContent）向代码分桶 <span> 写入词法着色或纯文本行。
  * 绝不使用 innerHTML 或行内 style 属性。
@@ -349,6 +425,7 @@ function renderLinesRangeIntoBucketSpan(
   lineStartOffset: number,
   needLeadingNewline: boolean,
   partialTailLine: string | null = null,
+  partialTailTokens: readonly ShikiClassToken[] | null = null,
 ): void {
   const fragment = document.createDocumentFragment();
   let wroteAny = false;
@@ -360,32 +437,17 @@ function renderLinesRangeIntoBucketSpan(
     const rawLine = lines[i] ?? "";
     const globalLineIdx = lineStartOffset + i;
     const hlLine = highlightedLines && globalLineIdx < highlightedLines.length ? highlightedLines[globalLineIdx] : undefined;
-    if (hlLine && hlLine.raw === rawLine && hlLine.tokens.length > 0) {
-      for (let t = 0; t < hlLine.tokens.length; t++) {
-        const tok = hlLine.tokens[t]!;
-        if (!tok.text) continue;
-        if (!tok.className) {
-          fragment.appendChild(document.createTextNode(tok.text));
-        } else {
-          const span = document.createElement("span");
-          span.className = tok.className;
-          span.textContent = tok.text;
-          fragment.appendChild(span);
-        }
-      }
-    } else if (rawLine) {
-      fragment.appendChild(document.createTextNode(rawLine));
-    }
+    appendTokenizedLineToFragment(fragment, rawLine, hlLine && hlLine.raw === rawLine ? hlLine.tokens : null);
     wroteAny = true;
   }
 
-  // 末尾尚未收到换行的半行直接以纯文本追加，不送入 Shiki，避免中途拆词造成闪烁。
+  // 正在写的末尾未换行半行：Shiki 就绪时单行即时上色，否则安全回退纯文本。
   if (partialTailLine !== null) {
     if (wroteAny || needLeadingNewline) {
       fragment.appendChild(document.createTextNode("\n"));
     }
     if (partialTailLine) {
-      fragment.appendChild(document.createTextNode(partialTailLine));
+      appendTokenizedLineToFragment(fragment, partialTailLine, partialTailTokens);
     }
   }
 
@@ -461,13 +523,15 @@ let highlightSequence = 0;
 const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudgetMs }: { readonly block: CodeMarkdownBlock; readonly frameBudgetMs: number }) {
   const shikiLang = useMemo(() => normalizeShikiLanguage(block.rawLanguage), [block.rawLanguage]);
   const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(null);
-  const [langReady, setLangReady] = useState(false);
+  const [langReady, setLangReady] = useState<boolean>(() => Boolean(shikiLang && isShikiLanguageLoaded(block.rawLanguage)));
   // 至少一个完整的 256 行大桶才值得冷启动；流式已有语法状态时继续增量，不重做前缀。
   const workerLines = block.closed && block.codeParts.majorBuckets.length && typeof Worker === "function" ? block.committedLines : null;
 
+  const codeElRef = useRef<HTMLElement | null>(null);
   const majorSpanRef = useRef<HTMLSpanElement | null>(null);
   const minorSpanRef = useRef<HTMLSpanElement | null>(null);
   const tailSpanRef = useRef<HTMLSpanElement | null>(null);
+  const partialSpanRef = useRef<HTMLSpanElement | null>(null);
 
   const hlStateRef = useRef<ShikiCodeHighlightState | null>(null);
   const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
@@ -479,14 +543,21 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
   });
   const tailRenderKeyRef = useRef<{
     tailLines: readonly string[] | null;
-    partial: string | null;
     hasPrev: boolean;
     hlCovered: number;
   }>({
     tailLines: null,
-    partial: null,
     hasPrev: false,
     hlCovered: -1,
+  });
+  const partialRenderKeyRef = useRef<{
+    partial: string | null;
+    colored: boolean;
+    hasPrev: boolean;
+  }>({
+    partial: null,
+    colored: false,
+    hasPrev: false,
   });
 
   // 语言按需动态 import()：仅对写了语言且 Shiki 支持的代码块触发，无代码块或不支持语言时零下载。
@@ -500,18 +571,26 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     }
     ensureHighlightAdoptedStyleSheet();
     const controller = new AbortController();
-    const loadLocal = () =>
+    const loadLocal = () => {
+      if (isShikiLanguageLoaded(block.rawLanguage)) {
+        setLangReady(true);
+        return;
+      }
       void ensureShikiLanguageLoaded(block.rawLanguage).then(loaded => {
         if (!active) return;
         setLangReady(Boolean(loaded));
       });
+    };
     if (workerLines && !hlStateRef.current) {
       const target = { authEpoch: workerRuntime.authEpoch, scopeKey: "code", targetId: String(++highlightSequence), revision: block.id };
       setLangReady(false);
       setHighlightState(null);
       void workerRuntime.run<ShikiCodeHighlightState>("highlight", target, 1, { lines: workerLines, language: shikiLang }, controller.signal).then(
         result => {
-          if (active) setHighlightState(result);
+          if (active) {
+            hlStateRef.current = result;
+            setHighlightState(result);
+          }
         },
         error => {
           if (active && error.name !== "AbortError") loadLocal();
@@ -524,7 +603,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     };
   }, [block.rawLanguage, shikiLang, workerLines, block.id]);
 
-  // 增量 Shiki 分词（仅处理已收换行的 committedLines，单帧超 2ms 让出并经 rAF 续跑）
+  // 增量 Shiki 分词（单帧同步推进超预算时经 rAF 续跑补完大代码块）
   useEffect(() => {
     if (!shikiLang || !langReady) return;
     const scheduler = schedulerRef.current;
@@ -561,15 +640,53 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     };
   }, [block.committedLines, block.id, block.rawLanguage, frameBudgetMs, langReady, shikiLang]);
 
-  // 将 256 行 / 16 行 / 尾部余行在绘制前增量写入三个分桶 <span>（纯 DOM API，仅触碰变更段，避免代码块首挂载空帧闪烁）
+  // 将 256 行 / 16 行 / 尾部余行 / 正在写的末尾半行在绘制前增量写入独立分桶 <span>（纯 DOM API，仅触碰变更段，避免代码块首挂载空帧闪烁与每字重建前 15 行）
   useIsomorphicLayoutEffect(() => {
     const majorSpan = majorSpanRef.current;
     const minorSpan = minorSpanRef.current;
     const tailSpan = tailSpanRef.current;
-    if (!majorSpan || !minorSpan || !tailSpan) return;
+    const partialSpan = partialSpanRef.current;
+    if (!majorSpan || !minorSpan || !tailSpan || !partialSpan) return;
+
+    // 阶段 1-3：语言已同步就绪时，绘制前直接同步推进新增完整行的 Shiki 高亮，实现 0 帧延迟上色；
+    // 流式新增少量行（<= 16 行）不受 2ms 预算截断，避免刚从 partialTailLine 换行固化的行短暂退回无色。
+    if (shikiLang && !workerLines && isShikiLanguageLoaded(block.rawLanguage)) {
+      ensureHighlightAdoptedStyleSheet();
+      const cur = hlStateRef.current;
+      const alreadySynced =
+        cur !== null &&
+        cur.lang === shikiLang &&
+        cur.complete &&
+        cur.lines.length === block.committedLines.length &&
+        (block.committedLines.length === 0 || cur.lines[block.committedLines.length - 1]?.raw === block.committedLines[block.committedLines.length - 1]);
+      if (!alreadySynced) {
+        const pendingNewLines = cur && cur.lang === shikiLang ? Math.max(0, block.committedLines.length - cur.lines.length) : block.committedLines.length;
+        const next = advanceIncrementalShikiHighlight(block.committedLines, block.rawLanguage, cur, {
+          budgetMs: pendingNewLines <= 16 ? Number.POSITIVE_INFINITY : frameBudgetMs,
+        });
+        if (next) hlStateRef.current = next;
+      }
+    }
+
+    const effectiveHl =
+      hlStateRef.current && hlStateRef.current.lang === shikiLang
+        ? hlStateRef.current
+        : highlightState && highlightState.lang === shikiLang
+          ? highlightState
+          : null;
+    if (codeElRef.current) {
+      if (shikiLang) {
+        const desiredComplete = effectiveHl?.complete ? "true" : "false";
+        if (codeElRef.current.dataset.highlightComplete !== desiredComplete) {
+          codeElRef.current.dataset.highlightComplete = desiredComplete;
+        }
+      } else if ("highlightComplete" in codeElRef.current.dataset) {
+        delete codeElRef.current.dataset.highlightComplete;
+      }
+    }
 
     const { majorBuckets, minorBuckets, tailLines } = block.codeParts;
-    const hlLines = highlightState && highlightState.lang === shikiLang ? highlightState.lines : null;
+    const hlLines = effectiveHl ? effectiveHl.lines : null;
     const hlCount = hlLines ? hlLines.length : 0;
 
     const majorLineCount = majorBuckets.reduce((sum, bucket) => sum + bucket.lines.length, 0);
@@ -606,30 +723,63 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     const tailHlCovered = Math.max(0, Math.min(hlCount - tailStartLine, tailLines.length));
     if (
       tailRenderKeyRef.current.tailLines !== tailLines ||
-      tailRenderKeyRef.current.partial !== block.partialTailLine ||
       tailRenderKeyRef.current.hasPrev !== hasPrev ||
       tailRenderKeyRef.current.hlCovered !== tailHlCovered
     ) {
-      if (tailLines.length === 0 && block.partialTailLine === null) {
+      if (tailLines.length === 0) {
         tailSpan.replaceChildren();
       } else {
-        renderLinesRangeIntoBucketSpan(tailSpan, tailLines, hlLines, tailStartLine, hasPrev, block.partialTailLine);
+        renderLinesRangeIntoBucketSpan(tailSpan, tailLines, hlLines, tailStartLine, hasPrev, null);
       }
       tailRenderKeyRef.current = {
         tailLines,
-        partial: block.partialTailLine,
         hasPrev,
         hlCovered: tailHlCovered,
       };
     }
-  }, [block.codeParts, block.partialTailLine, highlightState, shikiLang]);
+
+    const hasPrevForPartial = hasPrev || tailLines.length > 0;
+    const canColorPartial =
+      block.partialTailLine !== null &&
+      block.partialTailLine.length > 0 &&
+      Boolean(shikiLang) &&
+      isShikiLanguageLoaded(block.rawLanguage) &&
+      (block.committedLines.length === 0 || hlCount >= block.committedLines.length);
+    const partialPrevGrammarState =
+      canColorPartial && block.committedLines.length > 0 && hlLines ? hlLines[block.committedLines.length - 1]?.stateOut : undefined;
+    const partialTokens = canColorPartial ? tokenizePartialCodeLine(block.partialTailLine!, shikiLang, partialPrevGrammarState) : null;
+    const partialColored = Boolean(partialTokens && partialTokens.length > 0);
+    if (
+      partialRenderKeyRef.current.partial !== block.partialTailLine ||
+      partialRenderKeyRef.current.colored !== partialColored ||
+      partialRenderKeyRef.current.hasPrev !== hasPrevForPartial
+    ) {
+      if (block.partialTailLine === null) {
+        partialSpan.replaceChildren();
+      } else {
+        const fragment = document.createDocumentFragment();
+        if (hasPrevForPartial) fragment.appendChild(document.createTextNode("\n"));
+        if (block.partialTailLine) {
+          appendTokenizedLineToFragment(fragment, block.partialTailLine, partialTokens);
+        }
+        partialSpan.replaceChildren(fragment);
+      }
+      partialRenderKeyRef.current = {
+        partial: block.partialTailLine,
+        colored: partialColored,
+        hasPrev: hasPrevForPartial,
+      };
+    }
+  }, [block.codeParts, block.committedLines, block.partialTailLine, block.rawLanguage, frameBudgetMs, highlightState, langReady, shikiLang, workerLines]);
 
   return (
     <pre>
-      <code data-highlight-lang={shikiLang || undefined} data-highlight-complete={shikiLang ? (highlightState?.complete ? "true" : "false") : undefined}>
+      {/* data-highlight-complete 统一由上方 layoutEffect 单源写入，避免流式重渲染期间 JSX 与 ref 状态来回覆写触发整棵 <code> 子树样式重算 */}
+      <code ref={codeElRef} data-highlight-lang={shikiLang || undefined}>
         <span ref={majorSpanRef} data-code-bucket="major" />
         <span ref={minorSpanRef} data-code-bucket="minor" />
         <span ref={tailSpanRef} data-code-bucket="tail" />
+        <span ref={partialSpanRef} data-code-bucket="partial" />
       </code>
     </pre>
   );
@@ -650,12 +800,13 @@ const CodeBlockView = memo(function CodeBlockView({
 
   const handleCopy = useCallback(() => {
     const codeText = block.codeText;
-    if (callbacks.onCopyCode) {
-      callbacks.onCopyCode(codeText, block.rawLanguage);
+    const latest = latestCallbacksRef.current.latestRef?.current ?? latestCallbacksRef.current;
+    if (latest.onCopyCode) {
+      latest.onCopyCode(codeText, block.rawLanguage);
     } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
       void globalThis.navigator.clipboard.writeText(codeText);
     }
-  }, [block.codeText, block.rawLanguage, callbacks]);
+  }, [block.codeText, block.rawLanguage]);
 
   // 按 6072e9be6 恢复（LP-0342）：闭合的 Mermaid 块按各自滚动容器（消息区/文件预览区）独立复用 IntersectionObserver，
   // 监听 data-theme / prefers-color-scheme 自动重绘，文件预览使用自身滚动区布局事务（withStableMessageLayout）。
@@ -823,24 +974,120 @@ const CodeBlockView = memo(function CodeBlockView({
 /**
  * 表格已完成行单元（仅渲染 DOMPurify 净化后的 <tr> 内部单元格 HTML；引用 === 不变时 memo 跳过重渲染）。
  */
-const TableRowView = memo(function TableRowView({ row, streamingActive = false }: { readonly row: TableRowBlock; readonly streamingActive?: boolean }) {
+const TableRowView = memo(function TableRowView({
+  row,
+  streamingActive = false,
+  fadeOnMount = false,
+  fadeLedger,
+}: {
+  readonly row: TableRowBlock;
+  readonly streamingActive?: boolean;
+  readonly fadeOnMount?: boolean;
+  readonly fadeLedger?: StreamFadeLedger;
+}) {
+  const rowRef = useRef<HTMLTableRowElement | null>(null);
+  // React 只写第一次的内容，之后都由 patchStreamingHtml 就地改。用 useState 存，渲染时不读 ref，否则 React Compiler 会放弃优化这个组件。
+  const [firstHtml] = useState(row.trInnerHtml);
+  const appliedHtmlRef = useRef<string | null>(null);
+  const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
+  const fadeLedgerRef = useRef<StreamFadeLedger | undefined>(fadeLedger);
+
+  useIsomorphicLayoutEffect(() => {
+    fadeLedgerRef.current = fadeLedger;
+  });
+
+  useIsomorphicLayoutEffect(() => {
+    const el = rowRef.current;
+    if (!el) return;
+    const suppressed = isStreamFadeSuppressed(el, fadeLedgerRef.current);
+    if (appliedHtmlRef.current === null) {
+      appliedHtmlRef.current = firstHtml;
+      if (streamingActive || initialFadeOnMountRef.current) {
+        seedStreamAtomicRawHtml(el);
+        if (initialFadeOnMountRef.current && streamingActive && !suppressed && canAnimateStreamFade()) {
+          fadeNewElementText(el, 0, true);
+        }
+      }
+    }
+    if (appliedHtmlRef.current !== row.trInnerHtml) {
+      patchStreamingHtml(el, row.trInnerHtml, streamingActive && !suppressed);
+      appliedHtmlRef.current = row.trInnerHtml;
+    } else if (!canAnimateStreamFade() || suppressed) {
+      unwrapStreamFadeSpans(el);
+    }
+  }, [firstHtml, row.trInnerHtml, streamingActive]);
+
   // 仅允许来自 markdownRenderer.ts DOMPurify 净化后的单元格 HTML
-  return <tr data-streaming-active-block={streamingActive ? "true" : undefined} dangerouslySetInnerHTML={{ __html: row.trInnerHtml }} />;
+  return <tr ref={rowRef} data-streaming-active-block={streamingActive ? "true" : undefined} dangerouslySetInnerHTML={{ __html: firstHtml }} />;
 });
 
 const TableBlockView = memo(function TableBlockView({
   block,
   callbacks,
   streamingActive = false,
+  fadeActive = streamingActive,
+  fadeOnMount = false,
+  fadeLedger,
 }: {
   readonly block: TableMarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
   readonly streamingActive?: boolean;
+  readonly fadeActive?: boolean;
+  readonly fadeOnMount?: boolean;
+  readonly fadeLedger?: StreamFadeLedger;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const theadRef = useRef<HTMLTableSectionElement | null>(null);
+  const [firstTheadHtml] = useState(block.theadInnerHtml);
+  const appliedTheadHtmlRef = useRef<string | null>(null);
+  const hadTableFadeRef = useRef<boolean>(fadeActive || fadeOnMount);
+  const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
+  const fadeLedgerRef = useRef<StreamFadeLedger | undefined>(fadeLedger);
+  fadeLedgerRef.current = fadeLedger;
+  // 首次挂载时已有的表格行交由表级 applyStreamMountFade 统一处理（覆盖切回/刷新零淡入与换组件接力）；挂载后流式新增的行由 TableRowView 自行渐显。
+  const [initialRowIds] = useState<ReadonlySet<string>>(() => {
+    const ids = block.committedRows.map(row => row.id);
+    if (block.activeRow) ids.push(block.activeRow.id);
+    return new Set(ids);
+  });
+  const [initialCommittedRowIds] = useState<ReadonlySet<string>>(() => new Set(fadeOnMount ? [] : block.committedRows.map(row => row.id)));
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
   latestCallbacksRef.current = callbacks;
   const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
+
+  useIsomorphicLayoutEffect(() => {
+    if (fadeActive) hadTableFadeRef.current = true;
+    const thead = theadRef.current;
+    if (!thead) return;
+    const suppressed = isStreamFadeSuppressed(thead, fadeLedgerRef.current);
+    if (appliedTheadHtmlRef.current === null) {
+      appliedTheadHtmlRef.current = firstTheadHtml;
+      if (hadTableFadeRef.current) seedStreamAtomicRawHtml(thead);
+    }
+    if (appliedTheadHtmlRef.current !== block.theadInnerHtml) {
+      patchStreamingHtml(thead, block.theadInnerHtml, fadeActive && !suppressed);
+      appliedTheadHtmlRef.current = block.theadInnerHtml;
+    } else if (!canAnimateStreamFade() || suppressed) {
+      unwrapStreamFadeSpans(thead);
+    }
+  }, [block.theadInnerHtml, fadeActive, firstTheadHtml]);
+
+  // 表格首次挂载（含新诞生表格与换组件接力）统一处理表头与首帧行的渐显；卸载切换为 HtmlBlockView 时交出仍在播的渐显区间，防止已全显表格字重新变淡。
+  useIsomorphicLayoutEffect(() => {
+    const el = rootRef.current;
+    if (el && initialFadeOnMountRef.current && fadeActive) {
+      applyStreamMountFade(el, true, fadeLedgerRef.current);
+    }
+    return () => {
+      if (el && hadTableFadeRef.current) {
+        recordRetiredStreamFade(fadeLedgerRef.current, captureRetiredStreamFade(el));
+      }
+    };
+  }, []);
+
+  // F7：表格行上的 data-streaming-active-block 与路径校验副作用统一使用同一条件（fadeActive），
+  // 防止表格先于正文进入 settledBlocks（streamingActive 先变 false 但 fadeActive 仍为 true）后，渐显结束时漏补路径校验。
+  const tableStreamingGuardActive = fadeActive;
 
   useIsomorphicLayoutEffect(() => {
     const el = rootRef.current;
@@ -871,22 +1118,33 @@ const TableBlockView = memo(function TableBlockView({
     callbacks.implicitFileRefOwnerKey,
     callbacks.verifyImplicitFileRefs,
     hasCustomProber,
-    streamingActive,
+    tableStreamingGuardActive,
   ]);
 
-  const hasBody = block.committedRows.length > 0 || block.activeRow !== null;
+  const allRows = block.activeRow ? [...block.committedRows, block.activeRow] : block.committedRows;
+  const hasBody = allRows.length > 0;
 
   return (
     <div ref={rootRef} className="table-scroll">
       <table>
         {/* 仅允许来自 markdownRenderer.ts DOMPurify 净化后的表头 HTML */}
-        <thead dangerouslySetInnerHTML={{ __html: block.theadInnerHtml }} />
+        <thead
+          ref={theadRef}
+          data-streaming-active-block={tableStreamingGuardActive ? "true" : undefined}
+          dangerouslySetInnerHTML={{ __html: firstTheadHtml }}
+        />
         {hasBody ? (
           <tbody>
-            {block.committedRows.map(row => (
-              <TableRowView key={row.id} row={row} />
+            {/* 将 committedRows 与 activeRow 合并在同一子数组渲染，确保行提交时沿用相同 row.id 原位复用 <tr> 与增量补丁，绝不卸载重挂闪暗。 */}
+            {allRows.map(row => (
+              <TableRowView
+                key={row.id}
+                row={row}
+                streamingActive={tableStreamingGuardActive && !initialCommittedRowIds.has(row.id)}
+                fadeOnMount={!initialRowIds.has(row.id)}
+                fadeLedger={fadeLedger}
+              />
             ))}
-            {block.activeRow ? <TableRowView key={block.activeRow.id} row={block.activeRow} streamingActive={streamingActive} /> : null}
           </tbody>
         ) : null}
       </table>
@@ -1424,87 +1682,71 @@ const HtmlBlockView = memo(function HtmlBlockView({
   block,
   callbacks,
   streamingActive = false,
+  fadeActive = streamingActive,
+  fadeOnMount = false,
+  fadeLedger,
 }: {
   readonly block: HtmlMarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
   readonly streamingActive?: boolean;
+  readonly fadeActive?: boolean;
+  readonly fadeOnMount?: boolean;
+  readonly fadeLedger?: StreamFadeLedger;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fadeLedgerRef = useRef<StreamFadeLedger | undefined>(fadeLedger);
+  fadeLedgerRef.current = fadeLedger;
+  const fadeActiveRef = useRef<boolean>(fadeActive);
+  const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
   latestCallbacksRef.current = callbacks;
   const mediaCleanupsRef = useRef<Map<Element, () => void>>(new Map());
   const appliedHtmlRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
-  const [lockedMediaHtml, setLockedMediaHtml] = useState<string | null>(() => (blockHtmlContainsPreservableMedia(block.html) ? block.html : null));
 
   const nextHasMedia = blockHtmlContainsPreservableMedia(block.html);
-  if (nextHasMedia && lockedMediaHtml === null) {
-    setLockedMediaHtml(block.html);
-  } else if (!nextHasMedia && lockedMediaHtml !== null) {
-    setLockedMediaHtml(null);
+  // 媒体块与流式块锁定传给 React 的初始 HTML，后续更新由 reconcileHtmlBlockPreservingMedia / patchStreamingHtml 就地修改，
+  // 防止流式追加或结束时 React 整块重写 innerHTML 打断渐显、重建链接图标或重载媒体。
+  const [lockedState, setLockedState] = useState<{ readonly html: string; readonly streamed: boolean } | null>(() =>
+    fadeActive || fadeOnMount ? { html: block.html, streamed: true } : nextHasMedia ? { html: block.html, streamed: false } : null,
+  );
+  if ((fadeActive || fadeOnMount) && !lockedState?.streamed) {
+    setLockedState({ html: lockedState?.html ?? block.html, streamed: true });
+  } else if (nextHasMedia && lockedState === null) {
+    setLockedState({ html: block.html, streamed: false });
+  } else if (!nextHasMedia && lockedState !== null && !lockedState.streamed) {
+    setLockedState(null);
   }
-  const renderedHtmlProp = nextHasMedia ? (lockedMediaHtml ?? block.html) : block.html;
+  const isStreamManaged = Boolean(lockedState?.streamed);
+  const isStreamManagedRef = useRef<boolean>(isStreamManaged);
+  const renderedHtmlProp = lockedState ? lockedState.html : block.html;
 
   useIsomorphicLayoutEffect(() => {
+    fadeActiveRef.current = fadeActive;
+    if (isStreamManaged) isStreamManagedRef.current = true;
+    const el = containerRef.current;
+    if (el && (!canAnimateStreamFade() || isStreamFadeSuppressed(el, fadeLedgerRef.current))) {
+      unwrapStreamFadeSpans(el);
+    }
+  }, [fadeActive, isStreamManaged]);
+
+  useIsomorphicLayoutEffect(() => {
+    const el = containerRef.current;
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (el && isStreamManagedRef.current) {
+        recordRetiredStreamFade(fadeLedgerRef.current, captureRetiredStreamFade(el));
+      }
       for (const dispose of mediaCleanupsRef.current.values()) dispose();
       mediaCleanupsRef.current.clear();
     };
   }, []);
 
-  useIsomorphicLayoutEffect(() => {
+  useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const getLatestCallbacks = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
-    const initialCallbacks = getLatestCallbacks();
-
-    if (appliedHtmlRef.current !== null && appliedHtmlRef.current !== block.html && nextHasMedia) {
-      if (el.querySelector(BLOCK_MEDIA_PRESERVE_SELECTOR)) {
-        const fresh = document.createElement("div");
-        fresh.innerHTML = block.html;
-        reconcileHtmlBlockPreservingMedia(el, fresh, initialCallbacks.mediaReadVersion ?? 0);
-      } else {
-        el.innerHTML = block.html;
-      }
-    }
-    appliedHtmlRef.current = block.html;
-
-    for (const [mediaEl, dispose] of [...mediaCleanupsRef.current.entries()]) {
-      if (!el.contains(mediaEl)) {
-        dispose();
-        mediaCleanupsRef.current.delete(mediaEl);
-      }
-    }
-
-    const bindOptions = createLocalFileBindOptions(initialCallbacks);
-    bindLocalFileReferences(el, bindOptions);
-
-    const cleanups: Array<() => void> = [];
-    const hasSkillOpener = Boolean(initialCallbacks.onOpenSkillFile || initialCallbacks.onOpenFileLink);
-    const skillOpener = hasSkillOpener
-      ? (path: string) => {
-          const cb = getLatestCallbacks();
-          if (cb.onOpenSkillFile) return cb.onOpenSkillFile(path);
-          cb.onOpenFileLink?.(path);
-        }
-      : undefined;
-    const dynamicNotice = (message: string, isError?: boolean) => {
-      const cb = getLatestCallbacks();
-      if (cb.onNotice) cb.onNotice(message, isError);
-      else protocolNotice(message, isError);
-    };
-    const dynamicQuoteActivator = initialCallbacks.onActivateInlineQuote
-      ? (quote: InlineQuoteInputLike) => getLatestCallbacks().onActivateInlineQuote?.(quote)
-      : undefined;
-    cleanups.push(...enhanceMessageSkillReferences(el, skillOpener));
-    cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
-    cleanups.push(...enhanceMessageInlineQuotes(el, initialCallbacks.inlineQuotes, dynamicQuoteActivator));
-
-    bindHtmlBlockMessageImages(el, mediaCleanupsRef.current, getLatestCallbacks, () => unmountedRef.current);
-    bindHtmlBlockVideoPreviews(el, mediaCleanupsRef.current);
-
     const handleClick = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
       const unresolvedMention = targetEl?.closest<HTMLElement>('span.message-file-mention[data-file-mention-unresolved="true"]');
@@ -1573,6 +1815,88 @@ const HtmlBlockView = memo(function HtmlBlockView({
     return () => {
       el.removeEventListener("click", handleClick);
       el.removeEventListener("contextmenu", handleContextMenu);
+    };
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const getLatestCallbacks = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
+    const initialCallbacks = getLatestCallbacks();
+    const isFirstMount = appliedHtmlRef.current === null;
+    const html = block.html;
+
+    if (isFirstMount) {
+      if (isStreamManagedRef.current && (html.includes("<a") || html.includes("<button") || html.includes("message-") || html.includes("local-file"))) {
+        seedStreamAtomicRawHtml(el);
+      }
+    } else if (appliedHtmlRef.current !== html) {
+      if (nextHasMedia) {
+        if (el.querySelector(BLOCK_MEDIA_PRESERVE_SELECTOR)) {
+          const fresh = document.createElement("div");
+          fresh.innerHTML = html;
+          reconcileHtmlBlockPreservingMedia(el, fresh, initialCallbacks.mediaReadVersion ?? 0);
+        } else {
+          el.innerHTML = html;
+        }
+      } else if (isStreamManagedRef.current) {
+        const suppressed = isStreamFadeSuppressed(el, fadeLedgerRef.current);
+        patchStreamingHtml(el, html, fadeActiveRef.current && !suppressed);
+      }
+    }
+    appliedHtmlRef.current = html;
+
+    if (mediaCleanupsRef.current.size > 0) {
+      for (const [mediaEl, dispose] of [...mediaCleanupsRef.current.entries()]) {
+        if (!el.contains(mediaEl)) {
+          dispose();
+          mediaCleanupsRef.current.delete(mediaEl);
+        }
+      }
+    }
+
+    if (html.includes("data-local-file-path")) {
+      bindLocalFileReferences(el, createLocalFileBindOptions(initialCallbacks));
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (html.includes("message-skill-reference")) {
+      const hasSkillOpener = Boolean(initialCallbacks.onOpenSkillFile || initialCallbacks.onOpenFileLink);
+      const skillOpener = hasSkillOpener
+        ? (path: string) => {
+            const cb = getLatestCallbacks();
+            if (cb.onOpenSkillFile) return cb.onOpenSkillFile(path);
+            cb.onOpenFileLink?.(path);
+          }
+        : undefined;
+      cleanups.push(...enhanceMessageSkillReferences(el, skillOpener));
+    }
+    if (html.includes("message-file-mention")) {
+      const dynamicNotice = (message: string, isError?: boolean) => {
+        const cb = getLatestCallbacks();
+        if (cb.onNotice) cb.onNotice(message, isError);
+        else protocolNotice(message, isError);
+      };
+      cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
+    }
+    if (html.includes("message-inline-quote")) {
+      const dynamicQuoteActivator = initialCallbacks.onActivateInlineQuote
+        ? (quote: InlineQuoteInputLike) => getLatestCallbacks().onActivateInlineQuote?.(quote)
+        : undefined;
+      cleanups.push(...enhanceMessageInlineQuotes(el, initialCallbacks.inlineQuotes, dynamicQuoteActivator));
+    }
+
+    if (nextHasMedia) {
+      bindHtmlBlockMessageImages(el, mediaCleanupsRef.current, getLatestCallbacks, () => unmountedRef.current);
+      bindHtmlBlockVideoPreviews(el, mediaCleanupsRef.current);
+    }
+
+    if (isFirstMount && isStreamManagedRef.current && !nextHasMedia) {
+      applyStreamMountFade(el, initialFadeOnMountRef.current && fadeActiveRef.current, fadeLedgerRef.current);
+    }
+
+    if (cleanups.length === 0) return;
+    return () => {
       for (const cleanup of cleanups) cleanup();
     };
   }, [block.html, nextHasMedia]);
@@ -1633,18 +1957,42 @@ const MarkdownBlockView = memo(function MarkdownBlockView({
   block,
   callbacks,
   streamingActive = false,
+  fadeActive = streamingActive,
+  fadeOnMount = false,
+  fadeLedger,
 }: {
   readonly block: MarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
   readonly streamingActive?: boolean;
+  readonly fadeActive?: boolean;
+  readonly fadeOnMount?: boolean;
+  readonly fadeLedger?: StreamFadeLedger;
 }) {
   switch (block.kind) {
     case "code":
       return <CodeBlockView block={block} callbacks={callbacks} />;
     case "table":
-      return <TableBlockView block={block} callbacks={callbacks} streamingActive={streamingActive} />;
+      return (
+        <TableBlockView
+          block={block}
+          callbacks={callbacks}
+          streamingActive={streamingActive}
+          fadeActive={fadeActive}
+          fadeOnMount={fadeOnMount}
+          fadeLedger={fadeLedger}
+        />
+      );
     case "html":
-      return <HtmlBlockView block={block} callbacks={callbacks} streamingActive={streamingActive} />;
+      return (
+        <HtmlBlockView
+          block={block}
+          callbacks={callbacks}
+          streamingActive={streamingActive}
+          fadeActive={fadeActive}
+          fadeOnMount={fadeOnMount}
+          fadeLedger={fadeLedger}
+        />
+      );
   }
 });
 
@@ -1894,10 +2242,14 @@ function useMarkdownContent({
   }>(() => {
     if (!useDocumentWorker) {
       const cached = peekSettledMarkdownSnapshot(settledCacheKey);
-      if (cached) return { signature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached, longPending: false };
+      if (cached) {
+        return { signature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached, longPending: false };
+      }
     }
     const engine = createEngine();
-    if (useDocumentWorker) return { signature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot(), longPending: false };
+    if (useDocumentWorker) {
+      return { signature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot(), longPending: false };
+    }
     if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
       const progress = engine.beginLongParse(text);
       return { signature: configSignature, cacheKey: null, engine, snapshot: progress.snapshot, longPending: !progress.done };
@@ -1907,6 +2259,7 @@ function useMarkdownContent({
     return { signature: configSignature, cacheKey: settledCacheKey, engine, snapshot: firstSnapshot, longPending: false };
   });
 
+  const isLongFile = !useDocumentWorker && fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
   const engineRef = useRef<IncrementalMarkdownEngine | null>(initialBoot.engine);
   const fileEngine = useMemo(
     () => (useDocumentWorker ? (initialBoot.signature === configSignature && initialBoot.engine ? initialBoot.engine : createEngine()) : null),
@@ -1914,40 +2267,56 @@ function useMarkdownContent({
   );
   const engineSignatureRef = useRef<string>(initialBoot.signature);
   const snapshotCacheKeyRef = useRef<string | null>(initialBoot.cacheKey);
-  const [snapshot, setSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
+  const [longSnapshot, setLongSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
   const snapshotRef = useRef<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
-  snapshotRef.current = snapshot;
+
+  // 阶段 1（E11）：聊天与流式正文在渲染阶段同步推进增量引擎，消除每次流式出字先画旧快照再经 layoutEffect setSnapshot 引发的二次提交；
+  // 同时沿用同配置活引擎与既有分块编号（1-3），防止正文重建与代码块掉色。
+  let activeSnapshot = isLongFile ? longSnapshot : snapshotRef.current;
+  if (!useDocumentWorker && !isLongFile) {
+    const sameConfig = engineSignatureRef.current === configSignature;
+    const sameCacheKey = snapshotCacheKeyRef.current === settledCacheKey;
+    if (!sameConfig || !sameCacheKey || snapshotRef.current.source !== text || snapshotRef.current.streaming !== streaming) {
+      let engine = engineRef.current;
+      let resolved: IncrementalMarkdownSnapshot | null = null;
+      if (!engine || !sameConfig) {
+        const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+        if (cached) {
+          engineRef.current = null;
+          engineSignatureRef.current = configSignature;
+          snapshotCacheKeyRef.current = settledCacheKey;
+          resolved = cached;
+        }
+      }
+      if (!resolved) {
+        if (!engine || !sameConfig) {
+          engine = createEngine();
+          engineRef.current = engine;
+          engineSignatureRef.current = configSignature;
+          snapshotCacheKeyRef.current = null;
+        }
+        const current = engine.getSnapshot();
+        resolved = current.source === text && current.streaming === streaming ? current : engine.update(text, { streaming });
+        snapshotCacheKeyRef.current = settledCacheKey;
+      }
+      snapshotRef.current = resolved;
+      activeSnapshot = resolved;
+    }
+  } else if (isLongFile) {
+    snapshotRef.current = longSnapshot;
+  }
 
   useIsomorphicLayoutEffect(() => {
     if (useDocumentWorker) return;
-    let active = true;
-    const isLongFile = fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
-    const sameCacheScope = snapshotCacheKeyRef.current === settledCacheKey;
-
-    if (
-      !isLongFile &&
-      engineSignatureRef.current === configSignature &&
-      sameCacheScope &&
-      snapshotRef.current.source === text &&
-      snapshotRef.current.streaming === streaming
-    ) {
+    if (!isLongFile) {
       storeSettledMarkdownSnapshot(settledCacheKey, snapshotRef.current);
       return;
     }
 
-    if (!isLongFile) {
-      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
-      if (cached) {
-        engineSignatureRef.current = configSignature;
-        snapshotCacheKeyRef.current = settledCacheKey;
-        snapshotRef.current = cached;
-        setSnapshot(prev => (prev === cached ? prev : cached));
-        return;
-      }
-    }
-
+    let active = true;
+    const sameConfig = engineSignatureRef.current === configSignature;
     let engine = engineRef.current;
-    if (!engine || engineSignatureRef.current !== configSignature || (!isLongFile && !sameCacheScope)) {
+    if (!engine || !sameConfig) {
       engine = createEngine();
       engineRef.current = engine;
       engineSignatureRef.current = configSignature;
@@ -1955,52 +2324,33 @@ function useMarkdownContent({
     }
 
     // 大 Markdown 文件预览（OPT-029）：按安全空行分片，每帧在预算内步进解析，避免长文首屏卡主线程。
-    if (isLongFile) {
-      let rafId: number | null = null;
-      const startProgress = engine.beginLongParse(text);
-      snapshotCacheKeyRef.current = null;
-      snapshotRef.current = startProgress.snapshot;
-      setSnapshot(startProgress.snapshot);
-      if (!startProgress.done) {
-        const pump = () => {
-          if (!active) return;
-          const step = engine!.stepLongParse(frameBudgetMs);
-          snapshotRef.current = step.snapshot;
-          setSnapshot(step.snapshot);
-          if (!step.done) {
-            rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
-          }
-        };
-        rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
-      }
-      return () => {
-        active = false;
-        if (rafId !== null) {
-          if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
-          else clearTimeout(rafId);
+    let rafId: number | null = null;
+    const startProgress = engine.beginLongParse(text);
+    snapshotCacheKeyRef.current = null;
+    snapshotRef.current = startProgress.snapshot;
+    setLongSnapshot(startProgress.snapshot);
+    if (!startProgress.done) {
+      const pump = () => {
+        if (!active) return;
+        const step = engine!.stepLongParse(frameBudgetMs);
+        snapshotRef.current = step.snapshot;
+        setLongSnapshot(step.snapshot);
+        if (!step.done) {
+          rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
         }
       };
+      rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
     }
-
-    const current = engine.getSnapshot();
-    if (current.source === text && current.streaming === streaming && snapshotCacheKeyRef.current === settledCacheKey) {
-      snapshotRef.current = current;
-      storeSettledMarkdownSnapshot(settledCacheKey, current);
-      setSnapshot(prev => (prev === current ? prev : current));
-      return;
-    }
-
-    const next = engine.update(text, { streaming });
-    snapshotCacheKeyRef.current = settledCacheKey;
-    snapshotRef.current = next;
-    storeSettledMarkdownSnapshot(settledCacheKey, next);
-    setSnapshot(prev => (prev === next ? prev : next));
     return () => {
       active = false;
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        else clearTimeout(rafId);
+      }
     };
-  }, [configSignature, createEngine, fileDocument, frameBudgetMs, settledCacheKey, streaming, text, useDocumentWorker]);
+  }, [configSignature, createEngine, frameBudgetMs, isLongFile, settledCacheKey, text, useDocumentWorker]);
 
-  return { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument };
+  return { fileEngine, snapshot: activeSnapshot, failDocument, frameBudgetMs, fileDocument };
 }
 
 /** Elves 增量 Markdown 视图：保留交互、DOM 与安全净化的主线程边界。 */
@@ -2009,6 +2359,7 @@ export function MarkdownView(props: MarkdownViewProps) {
   const {
     text,
     streaming = false,
+    fadeInitialBlocksOnMount = false,
     className,
     onCopyCode,
     onOpenFileLink,
@@ -2140,39 +2491,57 @@ export function MarkdownView(props: MarkdownViewProps) {
   const documentVisibleRef = useRef(documentVisible);
   documentVisibleRef.current = documentVisible;
   const callbacksRef = useRef<MarkdownInteractionCallbacks | null>(null);
+  const latestCallbacks: MarkdownInteractionCallbacks = {
+    fileDocument,
+    documentVisible,
+    documentVisibleRef,
+    frameBudgetMs,
+    onCopyCode,
+    onOpenFileLink,
+    onOpenSkillFile,
+    onActivateInlineQuote,
+    onNotice,
+    inlineQuotes,
+    onOpenBrowser,
+    getFileMenuOptions,
+    openFileContextMenu,
+    onLocalFileContextMenu,
+    prefetchFileContextMenu,
+    verifyImplicitFileRefs,
+    resolveImplicitFileRef,
+    probeImplicitFileRefs,
+    implicitFileRefOwnerKey,
+    isImplicitFileRefOwnerReady,
+    ownsImplicitFileRefOwner,
+    renderMermaidBlock,
+    onMermaidModeToggle,
+    openManagedContextMenu,
+    deferredFileMenuHost,
+    openMediaPreview,
+    openVideoPreview,
+    openImageContextMenu: imageContextMenu.openForImage,
+    implicitFileRefProber,
+    onRetryMedia,
+    retryOwnerKey,
+    mediaReadVersion,
+    latestRef: callbacksRef,
+  };
+  callbacksRef.current = latestCallbacks;
 
+  // 阶段 1（E11）：各块视图的交互回调均通过 latestRef.current 读取最新闭包函数，
+  // 仅在真正影响渲染或 DOM 副作用的配置键变化时更新 callbacks 引用，使静态/历史块在打字与流式期间命中 memo 跳过重算。
+  const hasImplicitFileRefProber = Boolean(implicitFileRefProber);
   const callbacks = useMemo<MarkdownInteractionCallbacks>(
     () => ({
+      ...(callbacksRef.current ?? latestCallbacks),
       fileDocument,
       documentVisible,
       documentVisibleRef,
       frameBudgetMs,
-      onCopyCode,
-      onOpenFileLink,
-      onOpenSkillFile,
-      onActivateInlineQuote,
-      onNotice,
-      inlineQuotes,
-      onOpenBrowser,
-      getFileMenuOptions,
-      openFileContextMenu,
-      onLocalFileContextMenu,
-      prefetchFileContextMenu,
       verifyImplicitFileRefs,
-      resolveImplicitFileRef,
-      probeImplicitFileRefs,
       implicitFileRefOwnerKey,
-      isImplicitFileRefOwnerReady,
-      ownsImplicitFileRefOwner,
       renderMermaidBlock,
-      onMermaidModeToggle,
-      openManagedContextMenu,
-      deferredFileMenuHost,
-      openMediaPreview,
-      openVideoPreview,
-      openImageContextMenu: imageContextMenu.openForImage,
-      implicitFileRefProber,
-      onRetryMedia,
+      implicitFileRefProber: hasImplicitFileRefProber ? callbacksRef.current?.implicitFileRefProber : undefined,
       retryOwnerKey,
       mediaReadVersion,
       latestRef: callbacksRef,
@@ -2181,43 +2550,35 @@ export function MarkdownView(props: MarkdownViewProps) {
       fileDocument,
       documentVisible,
       frameBudgetMs,
-      onCopyCode,
-      onOpenFileLink,
-      onOpenSkillFile,
-      onActivateInlineQuote,
-      onNotice,
-      inlineQuotes,
-      onOpenBrowser,
-      getFileMenuOptions,
-      openFileContextMenu,
-      onLocalFileContextMenu,
-      prefetchFileContextMenu,
       verifyImplicitFileRefs,
-      resolveImplicitFileRef,
-      probeImplicitFileRefs,
       implicitFileRefOwnerKey,
-      isImplicitFileRefOwnerReady,
-      ownsImplicitFileRefOwner,
       renderMermaidBlock,
-      onMermaidModeToggle,
-      openManagedContextMenu,
-      deferredFileMenuHost,
-      openMediaPreview,
-      openVideoPreview,
-      imageContextMenu.openForImage,
-      implicitFileRefProber,
-      onRetryMedia,
+      hasImplicitFileRefProber,
       retryOwnerKey,
       mediaReadVersion,
     ],
   );
-  callbacksRef.current = callbacks;
+
+  // 阶段 1-9 & 阶段 1 返工（F2/F3）：
+  // 1. 组件挂载时已经存在的全部块（含 settledBlocks 与初始 tailBlocks）直接全显不淡入，只有挂载后新追加的字与新诞生的块执行 0.35s 渐显；
+  // 2. 会话切入后台保活槽（data-keepalive-active="false"）或页面切后台时立即拆掉残留渐显包裹层，且切回第一帧积压文字直接全显不淡入。
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [fadeLedger] = useState<StreamFadeLedger>(() => createStreamFadeLedger());
+  const [initialMountedBlockIds] = useState<ReadonlySet<string>>(() =>
+    !streaming || fadeInitialBlocksOnMount ? EMPTY_BLOCK_ID_SET : new Set(snapshot.blocks.map(b => b.id)),
+  );
+  const [everStreamed, setEverStreamed] = useState<boolean>(streaming);
+  if (streaming && !everStreamed) setEverStreamed(true);
+  useIsomorphicLayoutEffect(() => (everStreamed ? bindStreamFadeHostVisibility(rootRef.current, fadeLedger) : undefined), [everStreamed, fadeLedger]);
+  useIsomorphicLayoutEffect(() => {
+    if (everStreamed) syncStreamFadeCommitState(rootRef.current, fadeLedger, text.length);
+  }, [everStreamed, fadeLedger, streaming, text]);
 
   const useViewportMounting = viewportMount ?? (fileDocument && snapshot.blocks.length > VIEWPORT_EAGER_BLOCKS);
   const rootClassName = className ? `markdown ${className}` : fileDocument ? "markdown session-files-markdown" : "markdown";
 
   return (
-    <div className={rootClassName} data-streaming={streaming ? "true" : undefined} data-file-document={fileDocument ? "true" : undefined}>
+    <div ref={rootRef} className={rootClassName} data-streaming={streaming ? "true" : undefined} data-file-document={fileDocument ? "true" : undefined}>
       {fileEngine ? (
         <WorkerDocument
           text={text}
@@ -2231,13 +2592,22 @@ export function MarkdownView(props: MarkdownViewProps) {
           renderBlock={block => <ViewportMountedBlock key={block.id} block={block} eager callbacks={callbacks} />}
         />
       ) : (
-        snapshot.blocks.map((block, index) =>
-          useViewportMounting ? (
+        snapshot.blocks.map((block, index) => {
+          const isInitialBlock = initialMountedBlockIds.has(block.id);
+          return useViewportMounting ? (
             <ViewportMountedBlock key={block.id} block={block} eager={index < VIEWPORT_EAGER_BLOCKS} callbacks={callbacks} />
           ) : (
-            <MarkdownBlockView key={block.id} block={block} callbacks={callbacks} streamingActive={streaming && index >= snapshot.settledBlocks.length} />
-          ),
-        )
+            <MarkdownBlockView
+              key={block.id}
+              block={block}
+              callbacks={callbacks}
+              streamingActive={streaming && index >= snapshot.settledBlocks.length}
+              fadeActive={streaming && (index >= snapshot.settledBlocks.length || !isInitialBlock)}
+              fadeOnMount={streaming && !isInitialBlock}
+              fadeLedger={fadeLedger}
+            />
+          );
+        })
       )}
 
       {contextMenuState ? (

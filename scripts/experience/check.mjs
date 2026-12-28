@@ -4,7 +4,7 @@
 //   --staged             导出暂存区至 temp/experience-staged-<pid>/，构建并测暂存区产物；同内容指纹命中则直接放行
 //   --assets <目录>      不构建，直接测指定 assets/harness
 //   --only <编号,编号>   只跑这几项（如 E1,E2b,E6,E20）
-//   --jobs <N>           同时最多开几个浏览器，默认 8
+//   --jobs <N>           同时最多开几个浏览器，默认 6
 //   --fps [--debug]      只测帧率（单场景串行 3 轮取中位；--debug 在 Elves Debug 窗口里量）
 //   --limits-base <文件> 指定和哪份 limits.json 比较，默认 HEAD 里的 limits.json
 //   --fixtures <目录>    指定录制文件目录，默认 scripts/experience/fixtures
@@ -19,22 +19,27 @@ import { runPushContractCheck } from "./contract.mjs";
 import { makeCheckResult } from "./probe.mjs";
 import { REPO_ROOT } from "./replay.mjs";
 import { runE10 } from "./scenarios/e10.mjs";
-import { runE11ColdOpen, runE11Typing } from "./scenarios/e11-extra.mjs";
+import { runE11DesktopBundle } from "./scenarios/e11-extra.mjs";
 import { runE12 } from "./scenarios/e12.mjs";
 import { runE13 } from "./scenarios/e13.mjs";
 import { runE14 } from "./scenarios/e14.mjs";
 import { runE15 } from "./scenarios/e15.mjs";
+import { runE16Reduced } from "./scenarios/e16.mjs";
+import { runE17 } from "./scenarios/e17.mjs";
 import { runE24 } from "./scenarios/e24.mjs";
-import { runE2b } from "./scenarios/e2b.mjs";
+import { runE25 } from "./scenarios/e25.mjs";
+import { runE26 } from "./scenarios/e26.mjs";
+import { runE27 } from "./scenarios/e27.mjs";
+import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
 import { runE6 } from "./scenarios/e6.mjs";
 import { runE7 } from "./scenarios/e7.mjs";
 import { runE8 } from "./scenarios/e8.mjs";
 import { runE9 } from "./scenarios/e9.mjs";
-import { evaluateE1, runAgyNoThoughtE2a, runPlainBundle, runPlainLagE1 } from "./scenarios/turn-plain.mjs";
+import { evaluateE1, runAgyNoThoughtE2a, runPlainBundle, runPlainLagBundle, runPlainLagE1 } from "./scenarios/turn-plain.mjs";
 
-const DEFAULT_JOBS = 8;
+const DEFAULT_JOBS = 6;
 const KNOWN_ONLY_IDS = new Set([
   "E1",
   "E2a",
@@ -57,9 +62,15 @@ const KNOWN_ONLY_IDS = new Set([
   "E13",
   "E14",
   "E15",
+  "E16",
+  "E17",
   "E20",
+  "E21",
   "E23",
   "E24",
+  "E25",
+  "E26",
+  "E27",
 ]);
 
 function parseArgs(argv) {
@@ -316,7 +327,8 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
 
   const want = id => matchOnly(only, id);
 
-  if (["E1", "E2a", "E3", "E11", "E23"].some(want)) {
+  const bundledE13Keys = new Set();
+  if (["E1", "E2a", "E3", "E11", "E16", "E21", "E23"].some(want)) {
     for (const fixtureName of plainFixtures) {
       for (const device of devices) {
         const wantIds = new Set();
@@ -337,34 +349,68 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
           wantIds.add("E11");
           expectedItems.push({ id: "E11", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E11" });
         }
+        // 阶段 1 / E16：正常模式复用电脑端 *-plain 同一次回放，不另开浏览器
+        if (want("E16") && device === "电脑") {
+          wantIds.add("E16");
+          expectedItems.push({ id: "E16", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E16" });
+        }
+        // 阶段 1 / E21：复用 *-plain 同一次回放，不另开浏览器；提交时手机只测 AGY
+        if (want("E21") && !(staged && device === "手机" && fixtureName !== "agy-plain")) {
+          wantIds.add("E21");
+          expectedItems.push({ id: "E21", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E21" });
+        }
         // T2 / E23：复用 *-plain 回放，不另开浏览器；提交时手机只测 AGY
         if (want("E23") && !(staged && device === "手机" && fixtureName !== "agy-plain")) {
           wantIds.add("E23");
           expectedItems.push({ id: "E23", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E23" });
         }
         if (wantIds.size === 0) continue;
+        // 验收修复（Neon P2）：同一次 *-plain 回放结束后顺手测 E13（切走切回与重载），省掉 6 个重复播放浏览器，不减任何检查项
+        if (want("E13") && !(staged && device === "手机")) {
+          wantIds.add("E13");
+          expectedItems.push({ id: "E13", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E13" });
+          bundledE13Keys.add(`${fixtureName}|${device}`);
+        }
         tasks.push({
-          weight: 95,
+          // LPT 第 3 梯队（~22s）：plainBundle 排在重负载（E5/E8+E27/E12/E2b/E24）之后，避免 CPU 争抢导致 E1 重跑
+          weight: 76,
           expectedItems,
           run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }),
         });
       }
     }
+    if (want("E16")) {
+      tasks.push({
+        weight: 40,
+        expectedItems: [{ id: "E16", target: "agy-plain-reduced", device: "电脑", rerunCmd: "npm run experience:check -- --only E16" }],
+        run: () => runE16Reduced({ fixtureName: "agy-plain", device: "电脑", assetRoot, fixturesDir, limits }),
+      });
+    }
     if (want("E1")) {
-      for (const fixtureName of [...plainFixtures, "agy-steps"]) {
-        for (const device of devices) {
-          if (staged && device === "手机" && !fixtureName.startsWith("agy-")) continue;
-          if (fixtureName === "agy-steps") {
-            tasks.push({
-              weight: 98,
-              expectedItems: [{ id: "E1_PACE", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E1" }],
-              run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds: new Set(["E1"]) }),
-            });
-          }
+      for (const device of devices) {
+        tasks.push({
+          weight: 68,
+          expectedItems: [{ id: "E1_PACE", target: "agy-steps", device, rerunCmd: "npm run experience:check -- --only E1" }],
+          run: () => runPlainBundle({ fixtureName: "agy-steps", device, assetRoot, fixturesDir, limits, wantIds: new Set(["E1"]) }),
+        });
+        const lagPairs =
+          staged && device === "手机"
+            ? [["agy-plain", "agy-steps"]]
+            : [
+                ["agy-plain", "agy-steps"],
+                ["claude-plain", "codex-plain"],
+              ];
+        for (const fixtures of lagPairs) {
           tasks.push({
-            weight: 90,
-            expectedItems: [{ id: "E1_LAG", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E1" }],
-            run: () => runPlainLagE1({ fixtureName, device, assetRoot, fixturesDir, limits }),
+            // LPT 第 3 梯队（~26~34s）：合并后的 E1_LAG 在重任务之后且早于轻任务，既不抢 CPU 也不拖出长尾
+            weight: 80,
+            expectedItems: fixtures.map(fixtureName => ({
+              id: "E1_LAG",
+              target: fixtureName,
+              device,
+              rerunCmd: "npm run experience:check -- --only E1",
+            })),
+            run: () => runPlainLagBundle({ fixtures, device, assetRoot, fixturesDir, limits }),
           });
         }
       }
@@ -372,7 +418,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
     if (want("E2a")) {
       for (const device of staged ? ["电脑"] : devices) {
         tasks.push({
-          weight: 65,
+          weight: 48,
           expectedItems: [{ id: "E2a", target: "agy-plain-no-thought", device, rerunCmd: "npm run experience:check -- --only E2a" }],
           run: () => runAgyNoThoughtE2a({ device, assetRoot, fixturesDir, limits }),
         });
@@ -380,16 +426,17 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
     }
   }
 
-  for (const variant of ["E2b①", "E2b②", "E2b③"]) {
-    const wantVariant = want(variant);
-    const wantE23Steps = variant === "E2b②" && want("E23");
-    if (!wantVariant && !wantE23Steps) continue;
-    const fixtures = variant === "E2b③" ? ["agy-steps"] : stepsFixtures;
-    for (const fixtureName of fixtures) {
-      for (const device of devices) {
-        if (staged && device === "手机" && fixtureName !== "agy-steps") continue;
+  for (const fixtureName of stepsFixtures) {
+    for (const device of devices) {
+      if (staged && device === "手机" && fixtureName !== "agy-steps") continue;
+      const entries = [];
+      const expectedItems = [];
+      for (const variant of ["E2b①", "E2b②", "E2b③"]) {
+        if (variant === "E2b③" && fixtureName !== "agy-steps") continue;
+        const wantVariant = want(variant);
+        const wantE23Steps = variant === "E2b②" && want("E23");
+        if (!wantVariant && !wantE23Steps) continue;
         const wantIds = new Set();
-        const expectedItems = [];
         if (wantVariant) {
           wantIds.add(variant);
           expectedItems.push({ id: variant, target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E2b" });
@@ -399,25 +446,27 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
           wantIds.add("E23");
           expectedItems.push({ id: "E23", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E23" });
         }
-        tasks.push({
-          weight: variant === "E2b②" ? 88 : 75,
-          expectedItems,
-          run: () => runE2b({ variant, fixtureName, device, assetRoot, fixturesDir, limits, wantIds }),
-        });
+        entries.push({ variant, wantIds });
       }
+      if (entries.length === 0) continue;
+      tasks.push({
+        weight: fixtureName === "agy-steps" ? 104 : 92,
+        expectedItems,
+        run: () => runE2bBundle({ fixtureName, device, entries, assetRoot, fixturesDir, limits }),
+      });
     }
   }
 
   if (want("E4a")) {
     tasks.push({
-      weight: 68,
+      weight: 38,
       expectedItems: [{ id: "E4a", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E4a" }],
       run: () => runE4a({ assetRoot, fixturesDir, limits }),
     });
   }
   if (want("E4b")) {
     tasks.push({
-      weight: 82,
+      weight: 52,
       expectedItems: [{ id: "E4b", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E4b" }],
       run: () => runE4b({ assetRoot, fixturesDir, limits }),
     });
@@ -425,7 +474,8 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   if (want("E5")) {
     for (const device of devices) {
       tasks.push({
-        weight: 78,
+        // LPT 第 1 梯队：E5 电脑（35s）与 E5 手机（30s）最先启动
+        weight: device === "电脑" ? 112 : 108,
         expectedItems: [{ id: "E5", target: "antigravity", device, rerunCmd: "npm run experience:check -- --only E5" }],
         run: () => runE5({ device, assetRoot, fixturesDir, limits }),
       });
@@ -433,18 +483,40 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   }
   if (want("E6")) {
     tasks.push({
-      weight: 60,
+      weight: 34,
       expectedItems: [{ id: "E6", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E6" }],
       run: () => runE6({ assetRoot, fixturesDir, limits }),
     });
   }
-  if (want("E7")) {
+  const wantStaticBundle = want("E17") || want("E11") || want("E7");
+  if (wantStaticBundle) {
+    const staticWantIds = new Set();
+    const expectedItems = [];
+    if (want("E17")) {
+      staticWantIds.add("E17");
+      expectedItems.push({ id: "E17", target: "idle-1s", device: "电脑", rerunCmd: "npm run experience:check -- --only E17" });
+    }
+    if (want("E11")) {
+      staticWantIds.add("E11");
+      expectedItems.push({ id: "E11", target: "cold-open", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" });
+      expectedItems.push({ id: "E11", target: "typing-20", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" });
+    }
+    if (want("E7")) {
+      staticWantIds.add("E7");
+      expectedItems.push({ id: "E7", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E7" });
+    }
     tasks.push({
-      weight: 62,
-      expectedItems: [{ id: "E7", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E7" }],
-      run: () => runE7({ assetRoot, limits }),
+      weight: staticWantIds.size > 1 ? 58 : 26,
+      expectedItems,
+      run: () =>
+        staticWantIds.size === 1 && staticWantIds.has("E7")
+          ? runE7({ assetRoot, limits })
+          : staticWantIds.size === 1 && staticWantIds.has("E17")
+            ? runE17({ assetRoot, limits })
+            : runE11DesktopBundle({ assetRoot, limits, wantIds: staticWantIds }),
     });
   }
+  const bundledE27InE8 = (want("E8") || want("E23")) && want("E27");
   if (want("E8") || want("E23")) {
     const wantIds = new Set();
     const expectedItems = [];
@@ -457,41 +529,35 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       expectedItems.push({ id: "E23", target: "switch", device: "电脑", rerunCmd: "npm run experience:check -- --only E23" });
       expectedItems.push({ id: "E23", target: "new-delete", device: "电脑", rerunCmd: "npm run experience:check -- --only E23" });
     }
+    if (bundledE27InE8) {
+      wantIds.add("E27");
+      expectedItems.push({ id: "E27", target: "switch-and-bg", device: "电脑", rerunCmd: "npm run experience:check -- --only E27" });
+    }
     tasks.push({
-      weight: 74,
+      // 合并 E8+E23+E27（约 40s，复用同一遍 15s agy-plain 写完切回），排第 1 梯队最先启动
+      weight: bundledE27InE8 ? 116 : 104,
       expectedItems,
-      run: () => runE8({ assetRoot, limits, wantIds }),
+      run: () => runE8({ assetRoot, fixturesDir, limits, wantIds }),
     });
   }
   if (want("E9")) {
     tasks.push({
-      weight: 58,
+      weight: 24,
       expectedItems: [{ id: "E9", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E9" }],
       run: () => runE9({ assetRoot, limits }),
     });
   }
   if (want("E10")) {
     tasks.push({
-      weight: 72,
+      // LPT 池尾收官（11s）：排在倒数第 3，后接 2 个 3s 极轻静态任务 E14；待 E10 第 8s 测 F10（<=500ms）时其余槽位均已空，单浏览器低载稳过且不拖长尾
+      weight: 16,
       expectedItems: [{ id: "E10", target: "open-file-2000", device: "电脑", rerunCmd: "npm run experience:check -- --only E10" }],
       run: () => runE10({ assetRoot, limits }),
     });
   }
-  if (want("E11")) {
-    tasks.push({
-      weight: 52,
-      expectedItems: [{ id: "E11", target: "typing-20", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" }],
-      run: () => runE11Typing({ assetRoot, limits }),
-    });
-    tasks.push({
-      weight: 50,
-      expectedItems: [{ id: "E11", target: "cold-open", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" }],
-      run: () => runE11ColdOpen({ assetRoot, limits }),
-    });
-  }
   if (want("E12")) {
     tasks.push({
-      weight: 86,
+      weight: 106,
       expectedItems: [{ id: "E12", target: "agy-list-60", device: "电脑", rerunCmd: "npm run experience:check -- --only E12" }],
       run: () => runE12({ assetRoot, fixturesDir, limits }),
     });
@@ -499,6 +565,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   if (want("E13")) {
     for (const fixtureName of plainFixtures) {
       for (const device of staged ? ["电脑"] : devices) {
+        if (bundledE13Keys.has(`${fixtureName}|${device}`)) continue;
         tasks.push({
           weight: 70,
           expectedItems: [{ id: "E13", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E13" }],
@@ -510,7 +577,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   if (want("E14")) {
     for (const device of staged ? ["电脑"] : devices) {
       tasks.push({
-        weight: 40,
+        weight: 10,
         expectedItems: [{ id: "E14", target: "dividers", device, rerunCmd: "npm run experience:check -- --only E14" }],
         run: () => runE14({ device, assetRoot, limits }),
       });
@@ -521,12 +588,27 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
     for (const fixtureName of ["agy-chain", "claude-chain", "codex-chain"]) {
       for (const device of staged ? ["电脑"] : devices) {
         tasks.push({
-          weight: 92,
+          weight: 96,
           expectedItems: [{ id: "E24", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E24" }],
           run: () => runE24({ fixtureName, device, assetRoot, fixturesDir, limits }),
         });
       }
     }
+  }
+  if (want("E25")) {
+    tasks.push({
+      // LPT 第 4 梯队（21s）：重任务均已结束、仅伴随轻量静态任务，既稳过首见/间隔上限又不拖出 21s 队尾长尾
+      weight: 60,
+      expectedItems: [{ id: "E25", target: "codex-plain", device: "电脑", rerunCmd: "npm run experience:check -- --only E25" }],
+      run: () => runE25({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E27") && !bundledE27InE8) {
+    tasks.push({
+      weight: 110,
+      expectedItems: [{ id: "E27", target: "switch-and-bg", device: "电脑", rerunCmd: "npm run experience:check -- --only E27" }],
+      run: () => runE27({ assetRoot, fixturesDir, limits }),
+    });
   }
 
   tasks.sort((a, b) => b.weight - a.weight);
@@ -702,9 +784,10 @@ async function main() {
     staged: isStagedChild,
   });
 
-  const needBuild = !args.assets && browserTasks.length > 0;
   const needE15 = matchOnly(args.only, "E15");
   const needE20 = matchOnly(args.only, "E20");
+  const needE26 = matchOnly(args.only, "E26");
+  const needBuild = !args.assets && (browserTasks.length > 0 || needE26);
 
   const allResults = [];
 
@@ -742,12 +825,21 @@ async function main() {
   allResults.push(...e15Results);
 
   const allowed = limitsConfig.allowedFailures || {};
-  if (browserTasks.length > 0) {
+  if (browserTasks.length > 0 || needE26) {
     if (!fs.existsSync(path.join(assetRoot, "app", "workspace-islands.js"))) {
       console.error(`[环境错误] 找不到构建产物：${path.join(assetRoot, "app", "workspace-islands.js")}`);
       process.exit(2);
     }
-    const rawResults = await runPool(browserTasks, args.jobs);
+    const rawResults = browserTasks.length > 0 ? await runPool(browserTasks, args.jobs) : [];
+    // 阶段 1-C / E26 校验 1MB 命令高频输出无 >50ms 帧，放在并发浏览器池结束后单独执行（约 3 秒），避免多浏览器争抢 CPU 引发假掉帧。
+    if (needE26) {
+      const e26Expected = [{ id: "E26", target: "codex-output-1mb", device: "电脑", rerunCmd: "npm run experience:check -- --only E26" }];
+      try {
+        rawResults.push(...reconcileExpectedResults(await runE26({ assetRoot, limits: limitsConfig.limits }), e26Expected));
+      } catch (err) {
+        rawResults.push(...exceptionToUnmeasured(e26Expected, err));
+      }
+    }
     const paceMap = new Map();
     const lagMap = new Map();
     const mergedResults = [];
@@ -761,46 +853,67 @@ async function main() {
       mergedResults.push(mergeE1Pair(paceMap.get(k) ?? null, lagMap.get(k) ?? null, limitsConfig.limits));
     }
 
+    const retryTasks = [];
     for (const r of mergedResults) {
       const key = `${r.id}/${r.target}/${r.device}`;
       // 仅对无页面报错、正常测到但未通过的可重跑项（E1 / E3 上色延迟）允许首轮失败后重跑一次；“没测到”或有页面报错不重跑
       if (r.status === "failed" && !r.hasPageErrors && r.retryable && !allowed[key] && (r.id === "E1" || r.id === "E3")) {
         if (r.id === "E1") {
-          try {
-            const [pOut, lOut] = await Promise.all([
-              runPlainBundle({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits, wantIds: new Set(["E1"]) }),
-              runPlainLagE1({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits }),
-            ]);
-            const retried = mergeE1Pair(pOut[0] ?? null, lOut[0] ?? null, limitsConfig.limits);
-            retried.retried = true;
-            allResults.push(retried);
-          } catch (err) {
-            allResults.push(...exceptionToUnmeasured([{ id: "E1", target: r.target, device: r.device, rerunCmd: r.rerunCmd }], err));
-          }
-          continue;
-        }
-        try {
-          const retryOut = await runPlainBundle({
-            fixtureName: r.target,
-            device: r.device,
-            assetRoot,
-            fixturesDir,
-            limits: limitsConfig.limits,
-            wantIds: new Set(["E3"]),
+          const origKey = `${r.target}|${r.device}`;
+          const origPace = paceMap.get(origKey) ?? null;
+          const origLag = lagMap.get(origKey) ?? null;
+          const paceOk = Boolean(origPace?.passed);
+          const lagOk = Boolean(
+            origLag?.metrics &&
+              origLag.metrics.lagMedianMs <= limitsConfig.limits["E1.lagMedianMs"] &&
+              origLag.metrics.lagP95Ms <= limitsConfig.limits["E1.lagP95Ms"],
+          );
+          const rerunPace = !paceOk || (paceOk && lagOk);
+          const rerunLag = !lagOk || (paceOk && lagOk);
+          retryTasks.push({
+            expectedItems: [{ id: "E1", target: r.target, device: r.device, rerunCmd: r.rerunCmd }],
+            run: async () => {
+              const [pOut, lOut] = await Promise.all([
+                rerunPace
+                  ? runPlainBundle({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits, wantIds: new Set(["E1"]) })
+                  : Promise.resolve([origPace]),
+                rerunLag
+                  ? runPlainLagE1({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits })
+                  : Promise.resolve([origLag]),
+              ]);
+              const retried = mergeE1Pair(pOut[0] ?? null, lOut[0] ?? null, limitsConfig.limits);
+              retried.retried = true;
+              return [retried];
+            },
           });
-          const reconciled = reconcileExpectedResults(retryOut, [{ id: "E3", target: r.target, device: r.device, rerunCmd: r.rerunCmd }]);
-          const retryItem = reconciled.find(x => x.id === "E3");
-          if (retryItem) {
-            retryItem.retried = true;
-            allResults.push(retryItem);
-          }
-          continue;
-        } catch (err) {
-          allResults.push(...exceptionToUnmeasured([{ id: "E3", target: r.target, device: r.device, rerunCmd: r.rerunCmd }], err));
           continue;
         }
+        retryTasks.push({
+          expectedItems: [{ id: "E3", target: r.target, device: r.device, rerunCmd: r.rerunCmd }],
+          run: async () => {
+            const retryOut = await runPlainBundle({
+              fixtureName: r.target,
+              device: r.device,
+              assetRoot,
+              fixturesDir,
+              limits: limitsConfig.limits,
+              wantIds: new Set(["E3"]),
+            });
+            const reconciled = reconcileExpectedResults(retryOut, [{ id: "E3", target: r.target, device: r.device, rerunCmd: r.rerunCmd }]);
+            const retryItem = reconciled.find(x => x.id === "E3");
+            if (retryItem) {
+              retryItem.retried = true;
+              return [retryItem];
+            }
+            return [];
+          },
+        });
+        continue;
       }
       allResults.push(r);
+    }
+    if (retryTasks.length > 0) {
+      allResults.push(...(await runPool(retryTasks, Math.min(2, args.jobs))));
     }
   }
 

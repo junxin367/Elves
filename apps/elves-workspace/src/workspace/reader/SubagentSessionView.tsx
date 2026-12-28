@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
 import { isMissingThreadError } from "../../protocol/session/related";
 import { isThreadSliceActive, workspaceStores } from "../../stores";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
-import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
+import { executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
 import {
   type ComposerModelCapability,
   type ConversationBackend,
@@ -13,13 +13,15 @@ import {
   createConversationPaneIdentity,
 } from "../conversation/index";
 import { useLocalFileContextMenu } from "../localFileMenuController";
-import { createConversationController } from "../runtime/conversationController";
+import { type ConversationController, createConversationController } from "../runtime/conversationController";
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import { inferConversationBackend, projectTurnsToTranscript, readNonEmptyString } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
 import { formatDurationCompact } from "./readerModels";
 import type { ReaderSubagentData } from "./readerTypes";
+import { type SessionSlidePreloadHandle, createSessionSlidePreloadHandle, useSessionSlidePreloadSnapshot } from "./sessionSlidePreload";
+import { createReaderControllerTransport } from "./SideSessionViewParts";
 
 const UNIX_SECONDS_UPPER_LIMIT = 1e11;
 
@@ -118,9 +120,8 @@ export interface SubagentSessionViewProps {
   readonly inMobileFullScreen?: boolean;
   readonly collectedQuoteCount?: number;
   readonly onReturnToConversationFromMobileScreen?: () => void;
+  readonly onHistoryCommitted?: (threadId: string) => boolean;
 }
-
-const INITIAL_SUBAGENT_MISSING: MissingThreadState = { missing: false, checking: false, reason: "" };
 
 // 用户要求 Codex 仅保留服务模式；关联会话统一每 2 秒只读补齐，隐藏或离页时停止，不恢复执行。（LP-0167 按 6072e9be6 恢复）
 export const SUBAGENT_POLL_INTERVAL_MS = 2000;
@@ -223,13 +224,127 @@ export function createSubagentReadPollController(options: SubagentReadPollContro
   return { sync, handleVisibilityChange, dispose };
 }
 
+function createSubagentSlideController(params: {
+  readonly transport: RuntimeTransport;
+  readonly tabId: string;
+  readonly threadId: string;
+  readonly fallbackBackend: ConversationBackend;
+  readonly fallbackInstanceId: string;
+  readonly getOnHistoryCommitted: () => ((threadId: string) => boolean) | undefined;
+}): ConversationController {
+  const { transport, tabId, threadId, fallbackBackend, fallbackInstanceId, getOnHistoryCommitted } = params;
+  const initialRaw = threadId ? (workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined) : undefined;
+  const rawKind = readNonEmptyString(initialRaw?.backend) ?? readNonEmptyString(initialRaw?.sessionType);
+  const initialBackend = rawKind ? inferConversationBackend(rawKind) : fallbackBackend;
+  const initialInstanceId = readNonEmptyString(initialRaw?.instanceId) ?? fallbackInstanceId;
+  return createConversationController({
+    transport: createReaderControllerTransport(transport, { isReadOnly: () => true }),
+    paneKind: "subagent",
+    paneId: `subagent-pane-${threadId || tabId}`,
+    initialThreadId: threadId || null,
+    backend: initialBackend,
+    instanceId: initialInstanceId,
+    onHistoryCommitted: tid => getOnHistoryCommitted()?.(tid) ?? false,
+  });
+}
+
+async function runSubagentSlideLoad(params: {
+  readonly threadId: string;
+  readonly force: boolean;
+  readonly preloadHandle: SessionSlidePreloadHandle;
+  readonly subagentController: ConversationController;
+}): Promise<void> {
+  const { threadId, force, preloadHandle, subagentController } = params;
+  if (!threadId) return;
+  const hasTurns = Boolean(workspaceStores.threadLive.getState().byThreadId[threadId]?.turns?.length);
+  const seq = preloadHandle.beginLoad(threadId, { force, hasTurns });
+  if (!seq) return;
+  try {
+    await subagentController.reloadThread(threadId);
+    preloadHandle.markLoaded(seq, threadId);
+  } catch (err) {
+    if (isMissingThreadError(err, threadId)) {
+      preloadHandle.markMissing(seq, threadId, err instanceof Error ? err.message : "");
+    } else {
+      preloadHandle.markError(
+        seq,
+        threadId,
+        err instanceof Error ? err.message : "读取子智能体会话失败",
+        isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null,
+      );
+    }
+  } finally {
+    preloadHandle.finishLoad(seq);
+  }
+}
+
 /**
  * 右侧多标签面板与手机整页共用的只读子智能体详情视图（同文档 ConversationPane 内核）：
  * - 独立通过 conversation.reloadThread(threadId) 拉取子智能体历史并订阅共享 liveStore，不切换主会话选中态或改写主草稿；
+ * - 用户要求（阶段 1 返工 F10）：桌面右侧面板首次滑开期间（deferContentMount=true）立即由外层控制器发起读历史请求，
+ *   但延迟到滑到位后再挂载正文 ConversationPane，既保持滑到位前新增元素 <= 60，又避免晚 0.3 秒才发请求；
  * - 强制以 paneKind="subagent" + readOnly=true 实例化 ConversationPane，自动展示 36px SubagentMetaHeader 与只读正文，隐藏输入框、编辑与 Fork；
  * - 兼容 PC 右侧标签页与手机独立整页，点击文件引用交由所属子智能体上下文打开。
  */
 export function SubagentSessionView(props: SubagentSessionViewProps) {
+  const { context, transport, fallbackBackend, fallbackInstanceId, onHistoryCommitted } = props;
+  const { threadId, visible, tab, deferContentMount = false } = context;
+  const [preloadHandle] = useState(createSessionSlidePreloadHandle);
+  const [initialDefaults] = useState(() => ({ backend: fallbackBackend, instanceId: fallbackInstanceId }));
+  const onHistoryCommittedRef = useRef(onHistoryCommitted);
+
+  useLayoutEffect(() => {
+    onHistoryCommittedRef.current = onHistoryCommitted;
+  }, [onHistoryCommitted]);
+
+  // 为当前只读子智能体标签实例化独立 paneKind="subagent" 的 ConversationController：
+  // 独立维护 bindingEpoch / activeReads，绝不与主会话抢占读槽位、不触发主会话 stale 丢弃，也不改动主会话选中态。
+  const subagentController = useMemo(
+    () =>
+      createSubagentSlideController({
+        transport,
+        tabId: tab.id,
+        threadId,
+        fallbackBackend: initialDefaults.backend,
+        fallbackInstanceId: initialDefaults.instanceId,
+        getOnHistoryCommitted: () => onHistoryCommittedRef.current,
+      }),
+    [initialDefaults, tab.id, threadId, transport],
+  );
+
+  useEffect(() => {
+    return () => {
+      subagentController.dispose();
+    };
+  }, [subagentController]);
+
+  const loadSubagentThread = useCallback(
+    (force = false) => runSubagentSlideLoad({ threadId, force, preloadHandle, subagentController }),
+    [preloadHandle, subagentController, threadId],
+  );
+
+  useEffect(() => {
+    preloadHandle.syncThreadId(threadId);
+    if (!visible || !threadId) return;
+    const snap = preloadHandle.getSnapshot();
+    if (snap.loadedThreadId === threadId || snap.inFlightThreadId === threadId) return;
+    void loadSubagentThread(false);
+  }, [loadSubagentThread, preloadHandle, threadId, visible]);
+
+  if (deferContentMount) {
+    return null;
+  }
+
+  return <SubagentSessionBody {...props} subagentController={subagentController} preloadHandle={preloadHandle} loadSubagentThread={loadSubagentThread} />;
+}
+
+interface SubagentSessionBodyProps extends SubagentSessionViewProps {
+  readonly subagentController: ConversationController;
+  readonly preloadHandle: SessionSlidePreloadHandle;
+  readonly loadSubagentThread: (force?: boolean) => Promise<void>;
+}
+
+function SubagentSessionBody(props: SubagentSessionBodyProps) {
   const {
     context,
     transport,
@@ -247,23 +362,18 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
     inMobileFullScreen,
     collectedQuoteCount,
     onReturnToConversationFromMobileScreen,
+    subagentController,
+    preloadHandle,
+    loadSubagentThread,
   } = props;
   const { threadId, visible, tab, onOpenFile } = context;
   // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
   const threadSlice = useThreadLiveStore(state => (threadId ? state.byThreadId[threadId] : undefined));
-  const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [errorCode, setErrorCode] = useState<string | null>(null);
-  const [missingState, setMissingState] = useState<MissingThreadState>(INITIAL_SUBAGENT_MISSING);
-  const loadedThreadRef = useRef<string>("");
+  const { loading, errorMessage, errorCode, missingState } = useSessionSlidePreloadSnapshot(preloadHandle);
   const transportConnectedRef = useRef(transportConnected);
-  transportConnectedRef.current = transportConnected;
-
-  useEffect(() => {
-    setMissingState(INITIAL_SUBAGENT_MISSING);
-    setErrorMessage(null);
-    setErrorCode(null);
-  }, [threadId]);
+  useLayoutEffect(() => {
+    transportConnectedRef.current = transportConnected;
+  }, [transportConnected]);
 
   const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
   const backend = useMemo<ConversationBackend>(() => {
@@ -272,69 +382,9 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
   }, [fallbackBackend, rawThread?.backend, rawThread?.sessionType]);
   const instanceId = readNonEmptyString(rawThread?.instanceId) ?? fallbackInstanceId;
 
-  // 为当前只读子智能体标签实例化独立 paneKind="subagent" 的 ConversationController：
-  // 独立维护 bindingEpoch / activeReads，绝不与主会话抢占读槽位、不触发主会话 stale 丢弃，也不改动主会话选中态。
-  const subagentController = useMemo(
-    () =>
-      createConversationController({
-        transport: {
-          requestJson: (path, body, opts) =>
-            transport.request(path, {
-              method: body === undefined ? "GET" : "POST",
-              body,
-              signal: opts?.signal,
-              idempotencyKey: opts?.idempotencyKey,
-            }),
-          isReadOnly: () => true,
-        },
-        paneKind: "subagent",
-        paneId: `subagent-pane-${threadId || tab.id}`,
-        initialThreadId: threadId || null,
-        backend,
-        instanceId,
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- backend/instanceId 变更经 syncPaneBackend 原地同步
-    [tab.id, threadId, transport],
-  );
-
   useEffect(() => {
     subagentController.syncPaneBackend(backend, instanceId);
   }, [backend, instanceId, subagentController]);
-
-  useEffect(() => {
-    return () => {
-      subagentController.dispose();
-    };
-  }, [subagentController]);
-
-  const loadSubagentThread = useCallback(
-    async (force = false) => {
-      if (!threadId) return;
-      if (!force && loadedThreadRef.current === threadId && threadSlice?.turns && threadSlice.turns.length > 0) return;
-      setLoading(true);
-      setErrorMessage(null);
-      setErrorCode(null);
-      try {
-        await subagentController.reloadThread(threadId);
-        loadedThreadRef.current = threadId;
-        setMissingState(INITIAL_SUBAGENT_MISSING);
-      } catch (err) {
-        if (isMissingThreadError(err, threadId)) {
-          setMissingState({
-            missing: true,
-            checking: false,
-            reason: err instanceof Error ? err.message : "",
-          });
-        } else {
-          setErrorMessage(err instanceof Error ? err.message : "读取子智能体会话失败");
-          setErrorCode(isSessionStoreSyncingError(err) ? SESSION_STORE_SYNCING_ERROR_CODE : null);
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [subagentController, threadId, threadSlice?.turns],
-  );
 
   const handleRecheckMissing = useCallback(async () => {
     if (!threadId) return;
@@ -344,17 +394,11 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
       currentReason: missingState.reason,
       reloadThread: async () => {
         await subagentController.reloadThread(threadId);
-        loadedThreadRef.current = threadId;
+        preloadHandle.markPolledLoaded(threadId);
       },
-      onStateChange: setMissingState,
+      onStateChange: next => preloadHandle.setMissingState(threadId, next),
     });
-  }, [missingState.checking, missingState.reason, subagentController, threadId]);
-
-  useEffect(() => {
-    if (!visible || !threadId) return;
-    if (loadedThreadRef.current === threadId) return;
-    void loadSubagentThread(false);
-  }, [loadSubagentThread, threadId, visible]);
+  }, [missingState.checking, missingState.reason, preloadHandle, subagentController, threadId]);
 
   // 按 6072e9be6 恢复（LP-0167）：旧位置 assets/harness/features/session/related.js:440-470；
   // 可见只读子智能体页每 2000ms 只读补读，离开页面、切回主会话、断线或 document.hidden=true 时立即停表。
@@ -364,11 +408,11 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
       intervalMs: SUBAGENT_POLL_INTERVAL_MS,
       readThread: async id => {
         await subagentController.reloadThread(id);
-        loadedThreadRef.current = id;
+        preloadHandle.markPolledLoaded(id);
       },
       onReadError: (err, id) => {
         if (isMissingThreadError(err, id)) {
-          setMissingState({
+          preloadHandle.setMissingState(id, {
             missing: true,
             checking: false,
             reason: err instanceof Error ? err.message : "",
@@ -390,7 +434,7 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
         pollControllerRef.current = null;
       }
     };
-  }, [subagentController]);
+  }, [preloadHandle, subagentController]);
 
   useEffect(() => {
     pollControllerRef.current?.sync({

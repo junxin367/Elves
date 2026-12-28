@@ -74,6 +74,7 @@ import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-h
 import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
 import { type ReceiptTargetViewSlice, buildReceiptTargetKey, buildReceiptTargetViewSlice, isReceiptSending, useReceiptStore } from "../stores/receiptStore";
 import { useSessionStore } from "../stores/sessionStore";
+import { resolveMainPaneHistoryInitialized } from "../stores/streamPacerStore";
 import { useSidebarStore } from "../stores/sidebarStore";
 import { type ThreadTurnRecord, useThreadLiveStore } from "../stores/threadLiveStore";
 import type { ApprovalDecisionExtra } from "./conversation/ApprovalDock";
@@ -9247,6 +9248,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             Boolean(selectedThreadId) &&
             transcriptItems.length === 0 &&
             (loadingThreadId === selectedThreadId || threadSlice?.transcriptChecking === true),
+          historyInitialized: resolveMainPaneHistoryInitialized({
+            creating,
+            selectedThreadId,
+            hasCreatedHandover: Boolean(currentCreatedHandover),
+            loadingThreadId,
+            threadIdInSlice: threadSlice?.thread?.id,
+            syncState: threadSlice?.syncState,
+            turnsRev: threadSlice?.turnsRev,
+            transcriptChecking: threadSlice?.transcriptChecking,
+            hasHistoryError: Boolean(activeMainHistoryError),
+          }),
           // 按 6072e9be6 恢复（LP-0561）：已有消息时同样透传 historyError 与 historyErrorCode，供正文顶部渲染重试条并区分同步中状态。
           historyError:
             !creating && selectedThreadId
@@ -9662,6 +9674,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               onNotice={showNotice}
               onSyncSideState={handleSyncSideState}
               onRegisterSidePane={handleRegisterSidePane}
+              onHistoryCommitted={controllers.eventsBridge.replayHeldDeltas}
             />
           ),
           renderSubagent: ctx => (
@@ -9704,6 +9717,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               inMobileFullScreen={effectiveIsMobile}
               collectedQuoteCount={draft.quotes.length + draft.inlineQuotes.length}
               onReturnToConversationFromMobileScreen={handleReturnFromMobileSubagent}
+              onHistoryCommitted={controllers.eventsBridge.replayHeldDeltas}
             />
           ),
         }}

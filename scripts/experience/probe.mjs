@@ -171,6 +171,8 @@ export const PROBE_SOURCE = `(() => {
     answerIds: [],
     trackCodeColor: false,
     trackView: false,
+    rawSymbolsSampler: null,
+    fadeSampler: null,
     commitHookWorked: false,
     watch: null,
     frames: [],
@@ -393,13 +395,17 @@ export const PROBE_SOURCE = `(() => {
     const out = [];
     let acc = "";
     let col = 0;
+    // 这一行第一个有颜色的词写到第几个字结束。函数名要等后面的 "(" 写出来才有颜色，写完之前没有颜色是正常的
+    let firstEnd = 0;
     const walk = (node, colored) => {
       if (node.nodeType === 3) {
+        if (colored && !firstEnd && node.data.trim()) firstEnd = (acc + node.data.split("\\n")[0]).trim().length;
         for (const ch of node.data) {
           if (ch === "\\n") {
-            out.push([acc.trim().length, col]);
+            out.push([acc.trim().length, col, firstEnd]);
             acc = "";
             col = 0;
+            firstEnd = 0;
           } else {
             acc += ch;
             if (colored && ch.trim()) col += 1;
@@ -415,7 +421,7 @@ export const PROBE_SOURCE = `(() => {
       for (const child of node.childNodes) walk(child, nextColored);
     };
     walk(code, false);
-    if (acc) out.push([acc.trim().length, col]);
+    if (acc) out.push([acc.trim().length, col, firstEnd]);
     return out;
   };
 
@@ -432,6 +438,7 @@ export const PROBE_SOURCE = `(() => {
     let visibleAnswer = 0;
     let colored = 0;
     let codeLines = null;
+    let rawSymbols = null;
     if (listShown) {
       for (const row of rowNodes) {
         const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
@@ -451,6 +458,7 @@ export const PROBE_SOURCE = `(() => {
             visibleAnswer += P.visibleTextNoWs(md || row, row);
             colored += row.querySelectorAll('span[class*="elves-hl-"]').length;
             if (P.trackCodeColor && !codeLines) codeLines = sampleCodeLines(row);
+            if (P.rawSymbolsSampler && !rawSymbols) rawSymbols = P.rawSymbolsSampler(row, visible);
           }
         }
         for (const b of row.querySelectorAll(list ? ".md-block, .code-block, .markdown > .table-scroll, .command-group" : "p, li, h1, h2, h3, table, pre")) {
@@ -471,6 +479,7 @@ export const PROBE_SOURCE = `(() => {
       visibleAnswer,
       colored,
       codeLines,
+      rawSymbols,
       thinking: listShown && P.hasThinkingRow(s),
       off: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2),
       blankPx,
@@ -499,6 +508,7 @@ export const PROBE_SOURCE = `(() => {
     const rowNodes = sShown && listShown ? (list ? list.querySelectorAll(":scope > [data-index]") : s.querySelectorAll(".message[data-item-id]")) : [];
     const sBox = sShown ? s.getBoundingClientRect() : paneRect;
     const rows = [];
+    let dimFadeChars = 0;
     for (const row of rowNodes) {
       if (!visible(row, rowBoundary)) continue;
       const r = row.getBoundingClientRect();
@@ -506,6 +516,10 @@ export const PROBE_SOURCE = `(() => {
       const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
       if (P.hasVisibleText(row, rowBoundary)) {
         rows.push([id, +(r.top - sBox.top).toFixed(1), +r.height.toFixed(1)]);
+      }
+      for (const sp of row.querySelectorAll(".stream-token-fade")) {
+        const op = Number(getComputedStyle(sp).opacity);
+        if (Number.isFinite(op) && op < 0.95) dimFadeChars += (sp.textContent || "").replace(/\s+/g, "").length;
       }
     }
     if (thread) {
@@ -517,6 +531,7 @@ export const PROBE_SOURCE = `(() => {
         hasContent,
         visibleRows: rows.length,
         rows,
+        dimFadeChars,
         anchorTop: rows[0]?.[1] ?? null,
       };
     }
@@ -560,6 +575,7 @@ export const PROBE_SOURCE = `(() => {
       f.n = list ? list.querySelectorAll(":scope > [data-index]").length : s.querySelectorAll(".message[data-item-id]").length;
       if (P.answerIds.length > 0) {
         f.turn = sampleTurn(s);
+        if (P.fadeSampler) f.fade = P.fadeSampler(P.answerIds);
       }
     }
     if (P.trackView) f.view = sampleView();
@@ -795,20 +811,22 @@ export function analyzeTurnReplay({
     }
   }
 
-  // E3：代码行首次出现与首次上色延迟（按时间折算帧数）及已上色又掉色次数
+  // E3：代码行首次出现与首次上色延迟（数真实的采样帧，不按毫秒折算：机器忙时一帧会变长）及已上色又掉色次数
   // T7 ③ 用户要求：一行的已上色字数比上一帧少一半以上（含掉到 0），算 1 次掉色
   const lineFirstAt = new Map();
   const lineColoredAt = new Map();
   let codeRevertedCount = 0;
   let prevLines = null;
-  for (const f of frames) {
+  const finalLines = frames.findLast(f => f.turn?.codeLines)?.turn.codeLines ?? [];
+  for (const [n, f] of frames.entries()) {
     const lines = f.turn?.codeLines;
     if (!lines) continue;
     lines.forEach(([len, col], idx) => {
       if (len < 12) return;
-      if (!lineFirstAt.has(idx)) lineFirstAt.set(idx, f.t);
+      const due = Math.min(finalLines[idx]?.[0] ?? 0, (finalLines[idx]?.[2] ?? 0) + 1);
+      if (!lineFirstAt.has(idx) && len >= due) lineFirstAt.set(idx, n);
       if (col > 0 && !lineColoredAt.has(idx)) {
-        lineColoredAt.set(idx, f.t);
+        lineColoredAt.set(idx, n);
       }
       const prevCol = prevLines?.[idx]?.[1] ?? 0;
       if (prevCol > 0 && (col === 0 || col <= prevCol * 0.5)) {
@@ -821,7 +839,7 @@ export function analyzeTurnReplay({
   for (const [idx, firstT] of lineFirstAt.entries()) {
     const coloredT = lineColoredAt.get(idx);
     if (coloredT !== undefined) {
-      codeLagFrames.push(Math.max(0, (coloredT - firstT) / 16.7));
+      codeLagFrames.push(Math.max(0, coloredT - firstT));
     } else {
       codeLagFrames.push(999);
     }

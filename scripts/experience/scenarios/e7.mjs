@@ -20,6 +20,75 @@ async function readDraftState(cdp) {
   })()`);
 }
 
+export async function measureE7InApp(cdp, limits, { threadA = THREAD_A, threadB = THREAD_B } = {}) {
+  const go = id => clickElement(cdp, [`#sidebar-content [data-thread-id="${id}"]`, `[data-thread-id="${id}"]`]);
+  const readOff = () =>
+    cdp.eval(`(() => { const s = window.__ux.scroller(); return s ? +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1) : 999; })()`);
+
+  const cur = await readActiveThreadId(cdp);
+  if (cur !== threadA) {
+    await go(threadA);
+    await sleep(600);
+  }
+  await clickElement(cdp, [".ProseMirror", ".prompt-editor"]);
+  await sleep(150);
+  for (let i = 0; i < 8; i += 1) {
+    await cdp.send("Input.insertText", { text: `第 ${i + 1} 行草稿：检查滚动位置` });
+    if (i < 7) {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
+    }
+  }
+  await sleep(700);
+  const draftBefore = await readDraftState(cdp);
+
+  await go(threadB);
+  await sleep(1400);
+  const threadAfterB = await readActiveThreadId(cdp);
+  // T10 ② 用户要求：切到会话 B 后必须核对 B 的编辑框为空，否则记“没测到”
+  const draftAtB = await readDraftState(cdp);
+  const offB = round1(await readOff());
+
+  await go(threadA);
+  await sleep(1400);
+  const threadAfterA = await readActiveThreadId(cdp);
+  const draftAfter = await readDraftState(cdp);
+  const offA = round1(await readOff());
+  const errors = await cdp.eval("window.__ux.errors");
+
+  const reasons = [];
+  if (draftBefore.lines !== 8) reasons.push(`切换前 A 草稿仅 ${draftBefore.lines} 行（要求 8 行）`);
+  if (threadAfterB !== threadB) reasons.push(`切到 B 后当前会话是 ${threadAfterB ?? "空"}（应为 ${threadB}）`);
+  if (draftAtB.lines !== 0 || draftAtB.chars !== 0) {
+    reasons.push(`切到 B 后编辑框不为空（实测 ${draftAtB.lines} 行 / ${draftAtB.chars} 字，要求为空）`);
+  }
+  if (threadAfterA !== threadA) reasons.push(`切回 A 后当前会话是 ${threadAfterA ?? "空"}（应为 ${threadA}）`);
+  if (draftAfter.lines !== 8) reasons.push(`切回 A 后草稿仅剩 ${draftAfter.lines} 行（要求 8 行仍在）`);
+
+  const maxOff = Math.max(offA, offB);
+  const lim = limits["E7.offPx"];
+  return makeCheckResult({
+    id: "E7",
+    target: "desktop",
+    device: "电脑",
+    passed: maxOff <= lim,
+    errors,
+    unmeasuredReasons: reasons,
+    preconditions: {
+      draftLinesBefore: draftBefore.lines,
+      threadAfterB,
+      draftLinesAtB: draftAtB.lines,
+      draftCharsAtB: draftAtB.chars,
+      threadAfterA,
+      draftLinesAfter: draftAfter.lines,
+    },
+    value: { offB, offA },
+    limit: lim,
+    summary: `切到 B 离底 ${offB}px、切回 A 离底 ${offA}px，上限 ${lim}px`,
+    rerunCmd: "npm run experience:check -- --only E7",
+  });
+}
+
 export async function runE7({ assetRoot, limits }) {
   const app = await openWorkspaceApp({
     assetRoot,
@@ -30,70 +99,7 @@ export async function runE7({ assetRoot, limits }) {
   });
 
   try {
-    const { cdp } = app;
-    const go = id => clickElement(cdp, [`#sidebar-content [data-thread-id="${id}"]`, `[data-thread-id="${id}"]`]);
-    const readOff = () =>
-      cdp.eval(`(() => { const s = window.__ux.scroller(); return s ? +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1) : 999; })()`);
-
-    await clickElement(cdp, [".ProseMirror", ".prompt-editor"]);
-    await sleep(150);
-    for (let i = 0; i < 8; i += 1) {
-      await cdp.send("Input.insertText", { text: `第 ${i + 1} 行草稿：检查滚动位置` });
-      if (i < 7) {
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
-      }
-    }
-    await sleep(700);
-    const draftBefore = await readDraftState(cdp);
-
-    await go(THREAD_B);
-    await sleep(1400);
-    const threadAfterB = await readActiveThreadId(cdp);
-    // T10 ② 用户要求：切到会话 B 后必须核对 B 的编辑框为空，否则记“没测到”
-    const draftAtB = await readDraftState(cdp);
-    const offB = round1(await readOff());
-
-    await go(THREAD_A);
-    await sleep(1400);
-    const threadAfterA = await readActiveThreadId(cdp);
-    const draftAfter = await readDraftState(cdp);
-    const offA = round1(await readOff());
-    const errors = await cdp.eval("window.__ux.errors");
-
-    const reasons = [];
-    if (draftBefore.lines !== 8) reasons.push(`切换前 A 草稿仅 ${draftBefore.lines} 行（要求 8 行）`);
-    if (threadAfterB !== THREAD_B) reasons.push(`切到 B 后当前会话是 ${threadAfterB ?? "空"}（应为 ${THREAD_B}）`);
-    if (draftAtB.lines !== 0 || draftAtB.chars !== 0) {
-      reasons.push(`切到 B 后编辑框不为空（实测 ${draftAtB.lines} 行 / ${draftAtB.chars} 字，要求为空）`);
-    }
-    if (threadAfterA !== THREAD_A) reasons.push(`切回 A 后当前会话是 ${threadAfterA ?? "空"}（应为 ${THREAD_A}）`);
-    if (draftAfter.lines !== 8) reasons.push(`切回 A 后草稿仅剩 ${draftAfter.lines} 行（要求 8 行仍在）`);
-
-    const maxOff = Math.max(offA, offB);
-    const lim = limits["E7.offPx"];
-    return [
-      makeCheckResult({
-        id: "E7",
-        target: "desktop",
-        device: "电脑",
-        passed: maxOff <= lim,
-        errors,
-        unmeasuredReasons: reasons,
-        preconditions: {
-          draftLinesBefore: draftBefore.lines,
-          threadAfterB,
-          draftLinesAtB: draftAtB.lines,
-          draftCharsAtB: draftAtB.chars,
-          threadAfterA,
-          draftLinesAfter: draftAfter.lines,
-        },
-        value: { offB, offA },
-        limit: lim,
-        summary: `切到 B 离底 ${offB}px、切回 A 离底 ${offA}px，上限 ${lim}px`,
-        rerunCmd: "npm run experience:check -- --only E7",
-      }),
-    ];
+    return [await measureE7InApp(app.cdp, limits)];
   } finally {
     await app.close();
   }

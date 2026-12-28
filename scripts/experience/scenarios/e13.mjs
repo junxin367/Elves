@@ -44,6 +44,145 @@ function compareSnapshots(a, b) {
   return { maxDiffPx: round1(maxDiffPx), missingOrExtra, notes: notes.slice(0, 5) };
 }
 
+/** 在已放完回答的同一浏览器实例上测量 E13（结束后、切走再切回、整页重载三种状态排版差 ≤ 1px），供独立 runE13 与 turn-plain 复用。 */
+export async function measureE13AfterPlayback({
+  app,
+  prepared,
+  baseHistory,
+  threadId = THREAD_A,
+  otherThreadId = THREAD_B,
+  fixtureName,
+  device,
+  limits,
+  expandViewportTo3000 = false,
+}) {
+  const { mock, cdp } = app;
+  const mobile = device === "手机";
+  if (expandViewportTo3000) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: mobile ? 390 : 1440,
+      height: 3000,
+      deviceScaleFactor: 1,
+      mobile,
+    });
+    await sleep(350);
+  }
+  // R7 + T8 ① 用户要求：包含 .markdown > .table-scroll、仅统计可见行块，并记录与上一轮的距离、左边、宽度
+  const snap = () =>
+    cdp.eval(`(() => {
+      const s = window.__ux.scroller();
+      const list = s?.querySelector('[data-role="virtual-transcript-list"]');
+      if (!list) return null;
+      const sLeft = s.getBoundingClientRect().left;
+      const all = [...list.children].filter(r => r.hasAttribute("data-index") && window.__ux.visible(r));
+      let uIdx = -1;
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        if (all[i].querySelector(".user-bubble")) {
+          uIdx = i;
+          break;
+        }
+      }
+      if (uIdx < 0) return null;
+      const u = all[uIdx];
+      const uRect = u.getBoundingClientRect();
+      const base = uRect.top;
+      const prevRow = uIdx > 0 ? all[uIdx - 1] : null;
+      const prevTurnGap = prevRow ? +(base - prevRow.getBoundingClientRect().bottom).toFixed(1) : null;
+      const answerIds = ${JSON.stringify(prepared.ids)};
+      const items = [];
+      if (prevTurnGap !== null) {
+        items.push(["prev-turn-gap", "距上一轮", prevTurnGap, 0, 0, 0]);
+      }
+      let answerBlocks = 0;
+      for (const row of all) {
+        const r = row.getBoundingClientRect();
+        if (r.top < base - 1) continue;
+        const isAnswer = answerIds.includes(row.getAttribute("data-row-id"));
+        const id = row === u ? "u" : isAnswer ? "a" : row.getAttribute("data-row-id");
+        items.push([id, "行", +(r.top - base).toFixed(1), +r.height.toFixed(1), +(r.left - sLeft).toFixed(1), +r.width.toFixed(1)]);
+        if (isAnswer) {
+          const blocks = [...row.querySelectorAll(".md-block, .code-block, .markdown > .table-scroll")].filter(window.__ux.visible);
+          blocks.forEach((b, i) => {
+            const br = b.getBoundingClientRect();
+            items.push([
+              id + "#" + i,
+              (b.textContent || "").slice(0, 10),
+              +(br.top - base).toFixed(1),
+              +br.height.toFixed(1),
+              +(br.left - sLeft).toFixed(1),
+              +br.width.toFixed(1),
+            ]);
+          });
+          answerBlocks += blocks.length;
+        }
+      }
+      return { items, answerBlocks, prevTurnGap };
+    })()`);
+
+  const doneSnap = await snap();
+
+  // T8 ① 用户要求：原样返回录制历史里的轮次，不改写 status
+  if (prepared.history.length > 0) {
+    const settledTurn = structuredClone(prepared.history.at(-1));
+    syncMockTurn(mock, threadId, settledTurn, baseHistory);
+  }
+
+  await cdp.eval(`location.hash = "#thread=${otherThreadId}"; 1`);
+  await sleep(900);
+  await cdp.eval(`location.hash = "#thread=${threadId}"; 1`);
+  await sleep(1000);
+  const backSnap = await snap();
+  const errorsBeforeReload = await cdp.eval("window.__ux.errors");
+
+  await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${threadId}`);
+  await sleep(150);
+  await cdp.send("Page.reload");
+  await sleep(2400);
+  const reloadSnap = await snap();
+  const errorsAfterReload = await cdp.eval("window.__ux.errors");
+  const errors = [...(Array.isArray(errorsBeforeReload) ? errorsBeforeReload : []), ...(Array.isArray(errorsAfterReload) ? errorsAfterReload : [])];
+
+  const doneBlocks = doneSnap?.answerBlocks ?? 0;
+  const backBlocks = backSnap?.answerBlocks ?? 0;
+  const reloadBlocks = reloadSnap?.answerBlocks ?? 0;
+  const reasons = [];
+  if (!doneSnap || !backSnap || !reloadSnap) {
+    reasons.push(`缺少状态快照（结束=${Boolean(doneSnap)}，切回=${Boolean(backSnap)}，重载=${Boolean(reloadSnap)}）`);
+  } else if (doneBlocks < 10 || backBlocks < 10 || reloadBlocks < 10) {
+    reasons.push(`正文可见块数不足 10 个（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
+  } else if (doneBlocks !== backBlocks || doneBlocks !== reloadBlocks) {
+    reasons.push(`三种状态正文块数不同（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
+  } else if (doneSnap.prevTurnGap === null || backSnap.prevTurnGap === null || reloadSnap.prevTurnGap === null) {
+    reasons.push("未测到与上一轮的距离");
+  }
+
+  const diffBack = compareSnapshots(doneSnap?.items ?? null, backSnap?.items ?? null);
+  const diffReload = compareSnapshots(doneSnap?.items ?? null, reloadSnap?.items ?? null);
+  const maxDiffPx = Math.max(diffBack.maxDiffPx, diffReload.maxDiffPx);
+  const missingOrExtra = diffBack.missingOrExtra + diffReload.missingOrExtra;
+  const lim = limits["E13.diffPx"];
+  const passed = maxDiffPx <= lim && missingOrExtra === 0;
+  const detail = [...diffBack.notes.map(n => `切回:${n}`), ...diffReload.notes.map(n => `重载:${n}`)].join("；");
+  return makeCheckResult({
+    id: "E13",
+    target: fixtureName,
+    device,
+    passed,
+    errors,
+    unmeasuredReasons: reasons,
+    preconditions: {
+      doneBlocks,
+      backBlocks,
+      reloadBlocks,
+      prevTurnGap: { done: doneSnap?.prevTurnGap ?? null, back: backSnap?.prevTurnGap ?? null, reload: reloadSnap?.prevTurnGap ?? null },
+    },
+    value: { maxDiffPx, missingOrExtra },
+    limit: { maxDiffPx: lim, missingOrExtra: 0 },
+    summary: `最大偏差 ${maxDiffPx}px（切回 ${diffBack.maxDiffPx}px / 重载 ${diffReload.maxDiffPx}px），增减块 ${missingOrExtra}，上限 ${lim}px${detail ? ` [${detail}]` : ""}`,
+    rerunCmd: "npm run experience:check -- --only E13",
+  });
+}
+
 export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limits }) {
   const mobile = device === "手机";
   const raw = loadRecording(resolveFixturePath(fixturesDir, fixtureName));
@@ -69,59 +208,7 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
   });
 
   try {
-    const { mock, cdp } = app;
-    // R7 + T8 ① 用户要求：包含 .markdown > .table-scroll、仅统计可见行块，并记录与上一轮的距离、左边、宽度
-    const snap = () =>
-      cdp.eval(`(() => {
-        const s = window.__ux.scroller();
-        const list = s?.querySelector('[data-role="virtual-transcript-list"]');
-        if (!list) return null;
-        const sLeft = s.getBoundingClientRect().left;
-        const all = [...list.children].filter(r => r.hasAttribute("data-index") && window.__ux.visible(r));
-        let uIdx = -1;
-        for (let i = all.length - 1; i >= 0; i -= 1) {
-          if (all[i].querySelector(".user-bubble")) {
-            uIdx = i;
-            break;
-          }
-        }
-        if (uIdx < 0) return null;
-        const u = all[uIdx];
-        const uRect = u.getBoundingClientRect();
-        const base = uRect.top;
-        const prevRow = uIdx > 0 ? all[uIdx - 1] : null;
-        const prevTurnGap = prevRow ? +(base - prevRow.getBoundingClientRect().bottom).toFixed(1) : null;
-        const answerIds = ${JSON.stringify(prepared.ids)};
-        const items = [];
-        if (prevTurnGap !== null) {
-          items.push(["prev-turn-gap", "距上一轮", prevTurnGap, 0, 0, 0]);
-        }
-        let answerBlocks = 0;
-        for (const row of all) {
-          const r = row.getBoundingClientRect();
-          if (r.top < base - 1) continue;
-          const isAnswer = answerIds.includes(row.getAttribute("data-row-id"));
-          const id = row === u ? "u" : isAnswer ? "a" : row.getAttribute("data-row-id");
-          items.push([id, "行", +(r.top - base).toFixed(1), +r.height.toFixed(1), +(r.left - sLeft).toFixed(1), +r.width.toFixed(1)]);
-          if (isAnswer) {
-            const blocks = [...row.querySelectorAll(".md-block, .code-block, .markdown > .table-scroll")].filter(window.__ux.visible);
-            blocks.forEach((b, i) => {
-              const br = b.getBoundingClientRect();
-              items.push([
-                id + "#" + i,
-                (b.textContent || "").slice(0, 10),
-                +(br.top - base).toFixed(1),
-                +br.height.toFixed(1),
-                +(br.left - sLeft).toFixed(1),
-                +br.width.toFixed(1),
-              ]);
-            });
-            answerBlocks += blocks.length;
-          }
-        }
-        return { items, answerBlocks, prevTurnGap };
-      })()`);
-
+    const { mock } = app;
     for (let i = 0; i < prepared.events.length; i += 1) {
       prepared.apply(prepared.events[i][1]);
       syncMockTurn(mock, THREAD_A, turn, baseA);
@@ -129,68 +216,16 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
       await sleep(i ? Math.min(25, prepared.events[i][0] - prepared.events[i - 1][0]) : 0);
     }
     await sleep(1600);
-    const doneSnap = await snap();
-
-    // T8 ① 用户要求：原样返回录制历史里的轮次，不改写 status
-    if (prepared.history.length > 0) {
-      const settledTurn = structuredClone(prepared.history.at(-1));
-      syncMockTurn(mock, THREAD_A, settledTurn, baseA);
-    }
-
-    await cdp.eval(`location.hash = "#thread=${THREAD_B}"; 1`);
-    await sleep(900);
-    await cdp.eval(`location.hash = "#thread=${THREAD_A}"; 1`);
-    await sleep(1000);
-    const backSnap = await snap();
-    const errorsBeforeReload = await cdp.eval("window.__ux.errors");
-
-    await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${THREAD_A}`);
-    await sleep(150);
-    await cdp.send("Page.reload");
-    await sleep(2400);
-    const reloadSnap = await snap();
-    const errorsAfterReload = await cdp.eval("window.__ux.errors");
-    const errors = [...(Array.isArray(errorsBeforeReload) ? errorsBeforeReload : []), ...(Array.isArray(errorsAfterReload) ? errorsAfterReload : [])];
-
-    const doneBlocks = doneSnap?.answerBlocks ?? 0;
-    const backBlocks = backSnap?.answerBlocks ?? 0;
-    const reloadBlocks = reloadSnap?.answerBlocks ?? 0;
-    const reasons = [];
-    if (!doneSnap || !backSnap || !reloadSnap) {
-      reasons.push(`缺少状态快照（结束=${Boolean(doneSnap)}，切回=${Boolean(backSnap)}，重载=${Boolean(reloadSnap)}）`);
-    } else if (doneBlocks < 10 || backBlocks < 10 || reloadBlocks < 10) {
-      reasons.push(`正文可见块数不足 10 个（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
-    } else if (doneBlocks !== backBlocks || doneBlocks !== reloadBlocks) {
-      reasons.push(`三种状态正文块数不同（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
-    } else if (doneSnap.prevTurnGap === null || backSnap.prevTurnGap === null || reloadSnap.prevTurnGap === null) {
-      reasons.push("未测到与上一轮的距离");
-    }
-
-    const diffBack = compareSnapshots(doneSnap?.items ?? null, backSnap?.items ?? null);
-    const diffReload = compareSnapshots(doneSnap?.items ?? null, reloadSnap?.items ?? null);
-    const maxDiffPx = Math.max(diffBack.maxDiffPx, diffReload.maxDiffPx);
-    const missingOrExtra = diffBack.missingOrExtra + diffReload.missingOrExtra;
-    const lim = limits["E13.diffPx"];
-    const passed = maxDiffPx <= lim && missingOrExtra === 0;
-    const detail = [...diffBack.notes.map(n => `切回:${n}`), ...diffReload.notes.map(n => `重载:${n}`)].join("；");
     return [
-      makeCheckResult({
-        id: "E13",
-        target: fixtureName,
+      await measureE13AfterPlayback({
+        app,
+        prepared,
+        baseHistory: baseA,
+        threadId: THREAD_A,
+        otherThreadId: THREAD_B,
+        fixtureName,
         device,
-        passed,
-        errors,
-        unmeasuredReasons: reasons,
-        preconditions: {
-          doneBlocks,
-          backBlocks,
-          reloadBlocks,
-          prevTurnGap: { done: doneSnap?.prevTurnGap ?? null, back: backSnap?.prevTurnGap ?? null, reload: reloadSnap?.prevTurnGap ?? null },
-        },
-        value: { maxDiffPx, missingOrExtra },
-        limit: { maxDiffPx: lim, missingOrExtra: 0 },
-        summary: `最大偏差 ${maxDiffPx}px（切回 ${diffBack.maxDiffPx}px / 重载 ${diffReload.maxDiffPx}px），增减块 ${missingOrExtra}，上限 ${lim}px${detail ? ` [${detail}]` : ""}`,
-        rerunCmd: "npm run experience:check -- --only E13",
+        limits,
       }),
     ];
   } finally {

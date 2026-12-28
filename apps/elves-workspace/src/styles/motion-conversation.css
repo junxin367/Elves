@@ -605,7 +605,7 @@
 
   .stream-token-fade {
     display: inline;
-    animation: stream-token-fade-in var(--duration-stream-fade, 350ms) cubic-bezier(0.37, 0.55, 0.86, 0.88) both;
+    animation: stream-token-fade-in var(--duration-stream-fade, 350ms) cubic-bezier(0.37, 0.55, 0.86, 0.88) var(--stream-fade-delay, 0ms) both;
   }
 
   @keyframes stream-token-fade-in {

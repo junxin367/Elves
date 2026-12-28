@@ -496,6 +496,10 @@
     width: 35%;
     transform: translateX(-100%);
     background: linear-gradient(90deg, transparent, var(--accent-solid, var(--primary-bg)), transparent);
+  }
+
+  /* 阶段 1-10：仅在后台刷新激活态（data-active="true"）播放扫描线无限循环动画，隐藏态停止动画避免页面静止时持续重绘。 */
+  .elves-revalidating-bar[data-active="true"]::after {
     animation: elves-scanbar 1.1s ease-in-out infinite;
   }
 
@@ -655,7 +659,8 @@
   .elves-spinner-rotor,
   .elves-spinner-halo,
   .elves-skeleton-shimmer,
-  .elves-revalidating-bar::after {
+  .elves-revalidating-bar::after,
+  .elves-revalidating-bar[data-active="true"]::after {
     animation: none;
   }
 }

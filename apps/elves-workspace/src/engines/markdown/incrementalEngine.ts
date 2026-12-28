@@ -5,7 +5,8 @@
 // ① IncrementalPrefix：安全前沿边界切分（5 条不变量 + mayDefine 窄范围定义嗅探，边界前块按 === 引用复用）；
 // ② CodePrefix（NSH PR #4216）：顶层围栏代码行级检查点（只固化已收到换行的完整行，Tab/BOM/闭合后非空块保守回退）；
 // ③ TablePrefix：顶层 GFM 管道表行级增量（复用表头与已完成行 === 引用，懒惰行/空行/表后新块退回通用解析）；
-// ④ StreamingRepair：仅对尾部活跃块执行，无未闭合标记零拷贝直通，修复规则 100% 沿用旧 markdown.js；
+// ③-B ListPrefix（阶段 1 / 1-2）：顶层长列表逐项增量（已完成顶层项冻结进 settledBlocks 按 === 复用，只重算最后一项；项间出现空行转松散列表时为前置项补段落标签，与一次性解析逐字节一致）；
+// ④ StreamingRepair：仅对尾部活跃块执行，无未闭合标记零拷贝直通；规则沿用旧 markdown.js，行内代码和表格的补全是 2026-12-26 新增；
 // ⑤ CodeParts + parseLong：256/16/tail 代码行分桶 + 大 Markdown 文件（OPT-029 fileDocument:true）分段前缀解析。
 
 import type { Token, Tokens } from "marked";
@@ -33,8 +34,158 @@ import type {
 const EMPTY_BLOCKS: readonly MarkdownBlock[] = Object.freeze([]);
 const LINK_DEF_LINE_RE = /^ {0,3}\[(?!\s*\])(?:\\[\[\]]|[^\[\]\n]){1,999}\]:/u;
 const LIST_OR_INDENT_START_RE = /^(?:[ \t]| {0,3}(?:[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)))/u;
+const THEMATIC_BREAK_LINE_RE = /^ {0,3}(?:([-*_])(?:[ \t]*\1){2,})[ \t]*$/u;
+const COL0_UNORDERED_LIST_START_RE = /^([-+*]) /u;
+const COL0_ORDERED_LIST_START_RE = /^(\d{1,9})([.)]) /u;
+const COL0_ORDERED_MARKER_RE = /^(\d{1,9})([.)])(?:[ \t]|$)/u;
 const UNCLOSED_MULTILINE_HTML_OPEN_RE = /<(pre|script|style|textarea|details)(?:\s|>|$)|<!--|<\?|<!\[CDATA\[/giu;
 const DEFAULT_LONG_CHUNK_CHARS = 24 * 1024;
+
+type ListItemPosition = "only" | "first" | "middle" | "last";
+
+interface ListCommittedItem {
+  readonly id: string;
+  readonly raw: string;
+  readonly block: HtmlMarkdownBlock;
+}
+
+interface ListPrefixCheckpoint {
+  readonly entryBoundary: number;
+  readonly startOffset: number;
+  readonly settledStartIndex: number;
+  readonly ordered: boolean;
+  readonly startNum: number;
+  /** 无序列表为 "-" | "+" | "*"，有序列表为 "." | ")" */
+  readonly marker: string;
+  readonly loose: boolean;
+  readonly activeItemStartOffset: number;
+  readonly committedItems: readonly ListCommittedItem[];
+}
+
+function listPositionForIndex(itemIndex: number, totalItems: number): ListItemPosition {
+  if (totalItems <= 1) return "only";
+  if (itemIndex === 0) return "first";
+  if (itemIndex === totalItems - 1) return "last";
+  return "middle";
+}
+
+function extractSingleListItemLiHtml(singleListHtml: string, ordered: boolean): string | null {
+  const openRe = ordered ? /^<ol(?: start="\d+")?>\n/u : /^<ul>\n/u;
+  const closeSuffix = ordered ? "</ol>\n" : "</ul>\n";
+  const openMatch = openRe.exec(singleListHtml);
+  if (!openMatch || !singleListHtml.endsWith(closeSuffix)) return null;
+  return singleListHtml.slice(openMatch[0].length, singleListHtml.length - closeSuffix.length);
+}
+
+/**
+ * 构造顶层列表单项块（阶段 1 / 1-2）：
+ * - rawHtml 按项在列表中的位置拼接出与 marked 一次性解析逐字节一致的完整 <ul>/<ol> HTML；
+ * - html 使用独立列表容器配合 Tailwind 间距工具类（mb-0 / my-0 / mt-0）消除相邻块间额外纵距，
+ *   让每项可独立进入 settledBlocks 按 === 复用，同时视觉排版与单列表完全一致。
+ */
+function buildListItemHtmlBlock(
+  id: string,
+  raw: string,
+  liHtml: string,
+  ordered: boolean,
+  startNum: number,
+  itemIndex: number,
+  position: ListItemPosition,
+): HtmlMarkdownBlock {
+  const tag = ordered ? "ol" : "ul";
+  const closeTag = ordered ? "</ol>" : "</ul>";
+  const listOpenTag = ordered && startNum !== 1 ? `<ol start="${startNum}">` : `<${tag}>`;
+  const rawHtml =
+    position === "only"
+      ? `${listOpenTag}\n${liHtml}${closeTag}\n`
+      : position === "first"
+        ? `${listOpenTag}\n${liHtml}`
+        : position === "middle"
+          ? liHtml
+          : `${liHtml}${closeTag}\n`;
+  const itemNum = ordered ? startNum + itemIndex : 1;
+  const startAttr = ordered && itemNum !== 1 ? ` start="${itemNum}"` : "";
+  const classAttr = position === "only" ? "" : position === "first" ? ' class="mb-0"' : position === "middle" ? ' class="my-0"' : ' class="mt-0"';
+  const html = `<${tag}${startAttr}${classAttr}>\n${liHtml}${closeTag}`;
+  return Object.freeze({
+    id,
+    kind: "html",
+    tokenType: "list",
+    raw,
+    rawHtml,
+    html,
+  });
+}
+
+function isUnambiguousNextListItemRaw(raw: string, ordered: boolean, marker: string): boolean {
+  if (ordered) {
+    const match = COL0_ORDERED_LIST_START_RE.exec(raw);
+    return Boolean(match && match[2] === marker);
+  }
+  if (!raw.startsWith(`${marker} `)) return false;
+  const nl = raw.indexOf("\n");
+  const firstLine = nl >= 0 ? raw.slice(0, nl) : raw;
+  if (THEMATIC_BREAK_LINE_RE.test(firstLine)) return false;
+  if (nl >= 0) return true;
+  // 尚未换行时，若标记后仅有同类标点与空白（如 "- "、"- -"），后续追加仍可能构成水平分隔线 "- - -"。
+  for (let i = 2; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch !== marker && ch !== " " && ch !== "\t") return true;
+  }
+  return false;
+}
+
+function isSafeBarrierAfterList(nextTok: Token): boolean {
+  return (
+    nextTok.type === "heading" ||
+    nextTok.type === "hr" ||
+    nextTok.type === "blockquote" ||
+    nextTok.type === "table" ||
+    nextTok.type === "list" ||
+    (nextTok.type === "code" && (nextTok as Tokens.Code).codeBlockStyle !== "indented") ||
+    (nextTok.type === "paragraph" && nextTok.raw.includes("\n") && !LIST_OR_INDENT_START_RE.test(nextTok.raw))
+  );
+}
+
+function detectCol0ListSeed(
+  sourceText: string,
+  boundaryOffset: number,
+): { readonly startOffset: number; readonly ordered: boolean; readonly startNum: number; readonly marker: string } | null {
+  let pos = boundaryOffset;
+  if (pos < sourceText.length && sourceText.charCodeAt(pos) === 0xfeff) return null;
+  while (pos < sourceText.length) {
+    const nl = sourceText.indexOf("\n", pos);
+    const lineEnd = nl >= 0 ? nl : sourceText.length;
+    const line = sourceText.slice(pos, lineEnd);
+    if (line.includes("\t")) return null;
+    if (line.trim() === "" && nl >= 0) {
+      pos = nl + 1;
+      continue;
+    }
+    break;
+  }
+  if (pos >= sourceText.length) return null;
+  const nl = sourceText.indexOf("\n", pos);
+  const firstLine = nl >= 0 ? sourceText.slice(pos, nl) : sourceText.slice(pos);
+  if (THEMATIC_BREAK_LINE_RE.test(firstLine) || firstLine.includes("<!") || firstLine.includes("\uE200")) return null;
+
+  const unordered = COL0_UNORDERED_LIST_START_RE.exec(firstLine);
+  if (unordered) {
+    const marker = unordered[1]!;
+    const sample = nl >= 0 ? `${firstLine}\n` : firstLine;
+    if (!isUnambiguousNextListItemRaw(sample, false, marker)) return null;
+    return { startOffset: pos, ordered: false, startNum: 1, marker };
+  }
+  const ordered = COL0_ORDERED_LIST_START_RE.exec(firstLine);
+  if (ordered) {
+    return { startOffset: pos, ordered: true, startNum: Number(ordered[1]!), marker: ordered[2]! };
+  }
+  return null;
+}
+
+function listDummyLoosePrefix(ordered: boolean, marker: string): string {
+  return ordered ? `1${marker} x\n\n` : `${marker} x\n\n`;
+}
 
 function defaultNow(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
@@ -84,20 +235,31 @@ export function mayDefineLinkReference(segment: string): boolean {
   return false;
 }
 
+const STREAM_TRAILING_MARKER_ONLY_TAIL_RE = /(?:^|\n)[ \t]*[-*+_][-*+_ \t]*$/u;
+
 /**
  * Algorithm ④ 零拷贝直通判定：
  * 当尾部不含任何可能触发 markdown.js 流式修复或 Goal 哨兵的标记字符时，零拷贝直通，不扫描整段文本。
  */
 function tailNeedsStreamingRepair(tail: string): boolean {
   if (!tail) return false;
-  return (
+  if (
     tail.includes("<!") ||
     tail.includes("\uE200") ||
     tail.includes("[") ||
     tail.includes("**") ||
     tail.includes("~~") ||
+    tail.includes("`") ||
+    tail.includes("|") ||
     tail.includes(":") ||
     tail.includes("#")
+  ) {
+    return true;
+  }
+  const lastCh = tail[tail.length - 1];
+  return (
+    (lastCh === "-" || lastCh === "*" || lastCh === "+" || lastCh === "_" || lastCh === " " || lastCh === "\t") &&
+    STREAM_TRAILING_MARKER_ONLY_TAIL_RE.test(tail)
   );
 }
 
@@ -351,6 +513,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   let hasDefinitions = false;
   let codePrefixCheckpoint: CodePrefixCheckpoint | null = null;
   let tablePrefixCheckpoint: TablePrefixCheckpoint | null = null;
+  let listPrefixCheckpoint: ListPrefixCheckpoint | null = null;
   let blockSeq = 0;
 
   // 统计指标
@@ -418,17 +581,63 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     return stripGoalSentinelForDisplay(rawTail, { streaming: false });
   }
 
+  const allowListItemSplit = !userMessage && !fileDocument;
+
+  function renderSingleListItemLiHtml(
+    listTok: Tokens.List,
+    item: Tokens.ListItem,
+    links: Record<string, { href: string | null; title: string | null }>,
+    inlineQuoteSlots: InlineQuoteSlotTable | null,
+  ): string | null {
+    const singleToken: Tokens.List = { ...listTok, items: [item] };
+    const html = renderer.renderTokenListRawHtml([singleToken], links, remoteImages, renderOptions, inlineQuoteSlots);
+    return extractSingleListItemLiHtml(html, Boolean(listTok.ordered));
+  }
+
   function buildOrReuseTokenBlocks(
     tokens: readonly Token[],
     prevPool: readonly MarkdownBlock[],
     allowObjectReuse: boolean,
     links: Record<string, { href: string | null; title: string | null }>,
     inlineQuoteSlots: InlineQuoteSlotTable | null,
-  ): MarkdownBlock[] {
+  ): { readonly blocks: MarkdownBlock[]; readonly tokenBlockCounts: readonly number[] } {
     const built: MarkdownBlock[] = [];
+    const tokenBlockCounts: number[] = new Array(tokens.length).fill(0);
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
       if (tok.type === "space" || tok.type === "def") continue;
+      if (allowListItemSplit && tok.type === "list") {
+        const listTok = tok as Tokens.List;
+        if (Array.isArray(listTok.items) && listTok.items.length > 0) {
+          const ordered = Boolean(listTok.ordered);
+          const startNum = ordered && typeof listTok.start === "number" ? listTok.start : 1;
+          const totalItems = listTok.items.length;
+          const expanded: HtmlMarkdownBlock[] = [];
+          let failed = false;
+          for (let itemIdx = 0; itemIdx < totalItems; itemIdx++) {
+            const item = listTok.items[itemIdx]!;
+            const liHtml = renderSingleListItemLiHtml(listTok, item, links, inlineQuoteSlots);
+            if (liHtml === null) {
+              failed = true;
+              break;
+            }
+            const prev = prevPool[built.length + itemIdx];
+            const sameSlot = Boolean(prev && prev.kind === "html" && prev.tokenType === "list");
+            const blockId = sameSlot ? prev!.id : nextBlockId("list");
+            const nextBlock = buildListItemHtmlBlock(blockId, item.raw, liHtml, ordered, startNum, itemIdx, listPositionForIndex(itemIdx, totalItems));
+            if (allowObjectReuse && sameSlot && prev!.raw === nextBlock.raw && prev!.rawHtml === nextBlock.rawHtml && prev!.html === nextBlock.html) {
+              expanded.push(prev as HtmlMarkdownBlock);
+            } else {
+              expanded.push(nextBlock);
+            }
+          }
+          if (!failed) {
+            for (let k = 0; k < expanded.length; k++) built.push(expanded[k]!);
+            tokenBlockCounts[i] = expanded.length;
+            continue;
+          }
+        }
+      }
       // 同索引旧块 raw 完全未变时复用对象引用；流式追加改写时复用稳定 block.id 避免每帧卸载重建 DOM 容器
       const prev = prevPool[built.length];
       const targetKind = tok.type === "code" ? "code" : "html";
@@ -439,8 +648,9 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
         const blockId = sameSlot ? prev!.id : nextBlockId(tok.type);
         built.push(buildBlockFromMarkedToken(blockId, tok, links, renderer, remoteImages, renderOptions, inlineQuoteSlots));
       }
+      tokenBlockCounts[i] = 1;
     }
-    return built;
+    return { blocks: built, tokenBlockCounts };
   }
 
   function fullReparse(rawText: string, streaming: boolean): IncrementalMarkdownSnapshot {
@@ -450,6 +660,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     settledBlocks = EMPTY_BLOCKS;
     codePrefixCheckpoint = null;
     tablePrefixCheckpoint = null;
+    listPrefixCheckpoint = null;
 
     const effective = computeEffectiveTail(rawText, streaming);
     const prepared = renderer.prepareInput(effective, renderOptions);
@@ -460,11 +671,11 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     const links = (tokens.links || {}) as Record<string, { href: string | null; title: string | null }>;
     hasDefinitions = Object.keys(links).length > 0;
     const allowObjectReuse = !hasDefinitions && !hasInlineQuotes && !rawText.includes("\uE200");
-    const built = buildOrReuseTokenBlocks(tokens, prevBlocks, allowObjectReuse, links, prepared.inlineQuoteSlots);
+    const { blocks: built, tokenBlockCounts } = buildOrReuseTokenBlocks(tokens, prevBlocks, allowObjectReuse, links, prepared.inlineQuoteSlots);
 
     // 若本次不含链接定义、无 \r 且无行内短引用，则尝试推进安全前沿边界供后续增量复用
     if (!hasDefinitions && !hasInlineQuotes && !rawText.includes("\r") && !rawText.includes("\uE200")) {
-      tryAdvanceBoundaryFromTokens(rawText, effective, tokens, built);
+      tryAdvanceBoundaryFromTokens(rawText, effective, tokens, built, tokenBlockCounts);
     } else {
       tailBlocks = Object.freeze(built);
     }
@@ -490,22 +701,23 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   /**
    * NSH Algorithm ①: 在满足 5 条严格不变量的最后安全切分点推进 boundary，将前置块冻结进 settledBlocks。
    */
-  function tryAdvanceBoundaryFromTokens(rawTail: string, effectiveTail: string, tokens: Token[], builtBlocks: MarkdownBlock[]): void {
-    // 计算每个 token 在 tail 中的起止偏移，同时映射非 space/def 块索引
+  function tryAdvanceBoundaryFromTokens(
+    rawTail: string,
+    effectiveTail: string,
+    tokens: Token[],
+    builtBlocks: MarkdownBlock[],
+    tokenBlockCounts: readonly number[],
+  ): void {
+    // 计算每个 token 在 tail 中的起止偏移，同时记录最后一个非 space/def 块索引
     const tokenEnds: number[] = new Array(tokens.length);
-    const tokenBlockIdx: number[] = new Array(tokens.length);
     let offset = 0;
-    let blockIdx = 0;
     let lastNonSpaceTokenIdx = -1;
 
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
       offset += tok.raw.length;
       tokenEnds[i] = offset;
-      if (tok.type === "space" || tok.type === "def") {
-        tokenBlockIdx[i] = -1;
-      } else {
-        tokenBlockIdx[i] = blockIdx++;
+      if (tok.type !== "space" && tok.type !== "def") {
         lastNonSpaceTokenIdx = i;
       }
     }
@@ -527,7 +739,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       const tok = tokens[i]!;
       if (tok.type !== "space" && tok.type !== "def") {
         lastContentTok = tok;
-        blocksSeenSoFar++;
+        blocksSeenSoFar += tokenBlockCounts[i] ?? 1;
       }
 
       const nextTok = tokens[i + 1];
@@ -640,6 +852,267 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     return { snapshot: null, res };
   }
 
+  function upgradeCommittedListItemsToLoose(
+    checkpoint: ListPrefixCheckpoint,
+  ): { readonly committedItems: readonly ListCommittedItem[]; readonly settled: readonly MarkdownBlock[] } | null {
+    if (checkpoint.committedItems.length === 0) {
+      return { committedItems: checkpoint.committedItems, settled: settledBlocks };
+    }
+    const dummyPrefix = listDummyLoosePrefix(checkpoint.ordered, checkpoint.marker);
+    const upgradedItems: ListCommittedItem[] = new Array(checkpoint.committedItems.length);
+    const nextSettled = settledBlocks.slice();
+
+    for (let i = 0; i < checkpoint.committedItems.length; i++) {
+      const ci = checkpoint.committedItems[i]!;
+      const snippet = `${dummyPrefix}${ci.raw}`;
+      const tokens = renderer.lexTokens(snippet, renderOptions, null);
+      totalLexedChars += snippet.length;
+      lastUpdateLexedChars += snippet.length;
+      if (tokens.links && Object.keys(tokens.links).length > 0) return null;
+      const listTok = tokens[0];
+      if (!listTok || listTok.type !== "list") return null;
+      const typedList = listTok as Tokens.List;
+      if (!Array.isArray(typedList.items) || typedList.items.length < 2 || typedList.items[0]?.raw !== dummyPrefix) return null;
+      const liHtml = renderSingleListItemLiHtml(typedList, typedList.items[1]!, {}, null);
+      if (liHtml === null) return null;
+      const position: ListItemPosition = i === 0 ? "first" : "middle";
+      const nextBlock = buildListItemHtmlBlock(ci.id, ci.raw, liHtml, checkpoint.ordered, checkpoint.startNum, i, position);
+      upgradedItems[i] = Object.freeze({ id: ci.id, raw: ci.raw, block: nextBlock });
+      nextSettled[checkpoint.settledStartIndex + i] = nextBlock;
+    }
+
+    return {
+      committedItems: Object.freeze(upgradedItems),
+      settled: Object.freeze(nextSettled),
+    };
+  }
+
+  function rollbackListCheckpoint(checkpoint: ListPrefixCheckpoint): void {
+    const rolledBack = checkpoint.settledStartIndex < settledBlocks.length ? settledBlocks.slice(checkpoint.settledStartIndex) : [];
+    settledBlocks = checkpoint.settledStartIndex === 0 ? EMPTY_BLOCKS : Object.freeze(settledBlocks.slice(0, checkpoint.settledStartIndex));
+    boundary = checkpoint.entryBoundary;
+    if (rolledBack.length > 0) {
+      tailBlocks = Object.freeze([...rolledBack, ...tailBlocks]);
+    }
+    listPrefixCheckpoint = null;
+  }
+
+  function tryAdvanceListCheckpoint(
+    nextText: string,
+    checkpoint: ListPrefixCheckpoint,
+    streaming: boolean,
+  ): { readonly kind: "matched" | "closed" | "fallback" | "fullReparse"; readonly snapshot?: IncrementalMarkdownSnapshot } {
+    const rawActive = nextText.slice(checkpoint.activeItemStartOffset);
+    if (!rawActive) return { kind: "fallback" };
+    const effectiveActive = computeEffectiveTail(rawActive, streaming);
+    if (!effectiveActive) return { kind: "fallback" };
+
+    const dummyPrefix = checkpoint.loose ? listDummyLoosePrefix(checkpoint.ordered, checkpoint.marker) : "";
+    const lexInput = dummyPrefix ? `${dummyPrefix}${effectiveActive}` : effectiveActive;
+    const prepared = renderer.prepareInput(lexInput, renderOptions);
+    const tokens = renderer.lexTokens(prepared.cleaned, renderOptions, prepared.inlineQuoteSlots);
+    totalLexedChars += prepared.cleaned.length;
+    lastUpdateLexedChars += prepared.cleaned.length;
+
+    const links = (tokens.links || {}) as Record<string, { href: string | null; title: string | null }>;
+    if (Object.keys(links).length > 0) return { kind: "fullReparse" };
+
+    let listTokIdx = -1;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]!.type !== "space" && tokens[i]!.type !== "def") {
+        listTokIdx = i;
+        break;
+      }
+    }
+    if (listTokIdx < 0 || tokens[listTokIdx]!.type !== "list") return { kind: "fallback" };
+    const listTok = tokens[listTokIdx] as Tokens.List;
+    if (Boolean(listTok.ordered) !== checkpoint.ordered || !Array.isArray(listTok.items)) return { kind: "fallback" };
+
+    let activeItems: readonly Tokens.ListItem[];
+    if (checkpoint.loose) {
+      if (listTok.items.length < 2 || listTok.items[0]?.raw !== dummyPrefix) return { kind: "fallback" };
+      activeItems = listTok.items.slice(1);
+    } else {
+      if (listTok.items.length < 1) return { kind: "fallback" };
+      activeItems = listTok.items;
+    }
+
+    // 校验首个活跃项仍属于当前列表（未因异常改写变成不同标记）
+    const firstActiveRaw = activeItems[0]?.raw ?? "";
+    const firstMatchesMarker = checkpoint.ordered
+      ? COL0_ORDERED_MARKER_RE.exec(firstActiveRaw)?.[2] === checkpoint.marker
+      : firstActiveRaw.startsWith(checkpoint.marker);
+    if (!firstMatchesMarker) return { kind: "fallback" };
+
+    let nextLoose = checkpoint.loose;
+    let nextCommitted = checkpoint.committedItems;
+    let nextSettled = settledBlocks;
+    if (!checkpoint.loose && listTok.loose) {
+      const upgraded = upgradeCommittedListItemsToLoose(checkpoint);
+      if (!upgraded) return { kind: "fallback" };
+      nextLoose = true;
+      nextCommitted = upgraded.committedItems;
+      nextSettled = upgraded.settled;
+    }
+
+    // 查找列表之后的首个非空块（判断列表是否已结束）
+    let nextNonSpaceIdx = -1;
+    for (let i = listTokIdx + 1; i < tokens.length; i++) {
+      if (tokens[i]!.type !== "space" && tokens[i]!.type !== "def") {
+        nextNonSpaceIdx = i;
+        break;
+      }
+    }
+
+    const totalListItems = nextCommitted.length + activeItems.length;
+    const renderActiveBlock = (item: Tokens.ListItem, localIdx: number, globalIdx: number, total: number): HtmlMarkdownBlock | null => {
+      const liHtml = renderSingleListItemLiHtml(listTok, item, {}, prepared.inlineQuoteSlots);
+      if (liHtml === null) return null;
+      const prev = tailBlocks[localIdx];
+      const sameSlot = Boolean(prev && prev.kind === "html" && prev.tokenType === "list");
+      const blockId = sameSlot ? prev!.id : nextBlockId("list");
+      const built = buildListItemHtmlBlock(
+        blockId,
+        item.raw,
+        liHtml,
+        checkpoint.ordered,
+        checkpoint.startNum,
+        globalIdx,
+        listPositionForIndex(globalIdx, total),
+      );
+      if (sameSlot && prev!.raw === built.raw && prev!.rawHtml === built.rawHtml && prev!.html === built.html) {
+        return prev as HtmlMarkdownBlock;
+      }
+      return built;
+    };
+
+    const commitListPrefixSnapshot = (
+      nextSettledBlocks: readonly MarkdownBlock[],
+      nextTailBlocks: readonly MarkdownBlock[],
+      nextCheckpoint: ListPrefixCheckpoint,
+    ): { readonly kind: "matched"; readonly snapshot: IncrementalMarkdownSnapshot } => {
+      settledBlocks = nextSettledBlocks;
+      tailBlocks = nextTailBlocks;
+      listPrefixCheckpoint = nextCheckpoint;
+      prevSource = nextText;
+      prevStreaming = streaming;
+      const allBlocks = settledBlocks.length === 0 ? tailBlocks : Object.freeze([...settledBlocks, ...tailBlocks]);
+      currentSnapshot = Object.freeze({
+        settledBlocks,
+        tailBlocks,
+        blocks: allBlocks,
+        boundary,
+        hasDefinitions: false,
+        source: nextText,
+        effectiveText: `${nextText.slice(0, checkpoint.activeItemStartOffset)}${effectiveActive}`,
+        streaming,
+        stats: makeStats(),
+      });
+      return { kind: "matched", snapshot: currentSnapshot };
+    };
+
+    if (nextNonSpaceIdx >= 0) {
+      const nextTok = tokens[nextNonSpaceIdx]!;
+      let consumedLen = 0;
+      for (let i = 0; i < nextNonSpaceIdx; i++) consumedLen += tokens[i]!.raw.length;
+      const realConsumedLen = consumedLen - dummyPrefix.length;
+      const consumedRaw = realConsumedLen > 0 ? rawActive.slice(0, realConsumedLen) : "";
+      const canCloseList =
+        realConsumedLen > 0 &&
+        isSafeBarrierAfterList(nextTok) &&
+        consumedRaw.endsWith("\n") &&
+        consumedRaw === effectiveActive.slice(0, realConsumedLen) &&
+        !consumedRaw.includes("<!") &&
+        !consumedRaw.includes("\uE200") &&
+        !mayDefineLinkReference(consumedRaw) &&
+        isPrefixCodeAndHtmlClosed(consumedRaw);
+
+      const finalActiveBlocks: HtmlMarkdownBlock[] = [];
+      for (let i = 0; i < activeItems.length; i++) {
+        const blk = renderActiveBlock(activeItems[i]!, i, nextCommitted.length + i, totalListItems);
+        if (!blk) return { kind: "fallback" };
+        finalActiveBlocks.push(blk);
+      }
+
+      if (canCloseList) {
+        settledBlocks = nextSettled.length === 0 ? Object.freeze(finalActiveBlocks) : Object.freeze([...nextSettled, ...finalActiveBlocks]);
+        boundary = checkpoint.activeItemStartOffset + realConsumedLen;
+        tailBlocks = EMPTY_BLOCKS;
+        listPrefixCheckpoint = null;
+        return { kind: "closed" };
+      }
+
+      // 列表后的块尚未构成安全屏障（如 "1. a\n\n2" 后续可能补 ". " 合并回列表）：保留检查点与已冻结项，尾部连同后续块一起渲染
+      const trailingTokens = tokens.slice(nextNonSpaceIdx);
+      const prevTrailing = tailBlocks.slice(activeItems.length);
+      const { blocks: trailingBlocks } = buildOrReuseTokenBlocks(trailingTokens, prevTrailing, true, {}, prepared.inlineQuoteSlots);
+      return commitListPrefixSnapshot(
+        nextSettled,
+        Object.freeze([...finalActiveBlocks, ...trailingBlocks]),
+        Object.freeze({ ...checkpoint, loose: nextLoose, committedItems: nextCommitted }),
+      );
+    }
+
+    // 仍在列表内部：计算可安全冻结的前置已完成项数（后续项标记必须明确，且本项闭合、未被流式修复改写）
+    let commitCount = 0;
+    let relOffset = 0;
+    for (let k = 0; k < activeItems.length - 1; k++) {
+      const itemRaw = activeItems[k]!.raw;
+      const nextItemRaw = activeItems[k + 1]!.raw;
+      if (
+        !itemRaw.endsWith("\n") ||
+        !isUnambiguousNextListItemRaw(nextItemRaw, checkpoint.ordered, checkpoint.marker) ||
+        !rawActive.startsWith(itemRaw, relOffset) ||
+        !effectiveActive.startsWith(itemRaw, relOffset) ||
+        itemRaw.includes("<!") ||
+        itemRaw.includes("\uE200") ||
+        mayDefineLinkReference(itemRaw) ||
+        !isPrefixCodeAndHtmlClosed(itemRaw)
+      ) {
+        break;
+      }
+      relOffset += itemRaw.length;
+      commitCount++;
+    }
+
+    const newlyCommittedItems: ListCommittedItem[] = [];
+    const newlySettledBlocks: HtmlMarkdownBlock[] = [];
+    for (let c = 0; c < commitCount; c++) {
+      const globalIdx = nextCommitted.length + c;
+      const blk = renderActiveBlock(activeItems[c]!, c, globalIdx, totalListItems);
+      if (!blk) return { kind: "fallback" };
+      newlyCommittedItems.push(Object.freeze({ id: blk.id, raw: activeItems[c]!.raw, block: blk }));
+      newlySettledBlocks.push(blk);
+    }
+
+    const nextActiveBlocks: HtmlMarkdownBlock[] = [];
+    for (let r = commitCount; r < activeItems.length; r++) {
+      const globalIdx = nextCommitted.length + r;
+      const blk = renderActiveBlock(activeItems[r]!, r, globalIdx, totalListItems);
+      if (!blk) return { kind: "fallback" };
+      nextActiveBlocks.push(blk);
+    }
+
+    const mergedCommitted = newlyCommittedItems.length === 0 ? nextCommitted : Object.freeze([...nextCommitted, ...newlyCommittedItems]);
+    const mergedSettled =
+      newlySettledBlocks.length === 0
+        ? nextSettled
+        : nextSettled.length === 0
+          ? Object.freeze(newlySettledBlocks)
+          : Object.freeze([...nextSettled, ...newlySettledBlocks]);
+
+    return commitListPrefixSnapshot(
+      mergedSettled,
+      Object.freeze(nextActiveBlocks),
+      Object.freeze({
+        ...checkpoint,
+        loose: nextLoose,
+        activeItemStartOffset: checkpoint.activeItemStartOffset + relOffset,
+        committedItems: mergedCommitted,
+      }),
+    );
+  }
+
   function update(nextTextInput: string, updateOptions: IncrementalUpdateOptions = {}): IncrementalMarkdownSnapshot {
     const nextText = String(nextTextInput ?? "");
     const streaming = Boolean(updateOptions.streaming);
@@ -699,13 +1172,26 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     }
 
     // ------------------------------------------------------------------------
-    // C. 尝试在当前 boundary 处新启动 CodePrefix 或 TablePrefix 快路径
+    // B-2. Algorithm ③-B: ListPrefix（顶层长列表逐项增量，阶段 1 / 1-2）
+    // ------------------------------------------------------------------------
+    if (listPrefixCheckpoint) {
+      const res = tryAdvanceListCheckpoint(nextText, listPrefixCheckpoint, streaming);
+      if (res.kind === "matched" && res.snapshot) return res.snapshot;
+      if (res.kind === "fullReparse") return fullReparse(nextText, streaming);
+      if (res.kind === "fallback") {
+        rollbackListCheckpoint(listPrefixCheckpoint);
+      }
+      // kind === "closed" 时 boundary 已推进到后续块起点，继续落入 C / D 处理后续块
+    }
+
+    // ------------------------------------------------------------------------
+    // C. 尝试在当前 boundary 处新启动 CodePrefix、TablePrefix 或 ListPrefix 快路径
     // ------------------------------------------------------------------------
     const rawTail = nextText.slice(boundary);
     const effectiveTail = computeEffectiveTail(rawTail, streaming);
 
     // 1) 尝试进入 CodePrefix（仅当尾部从顶层围栏开头且不含目标哨兵）
-    if (!codePrefixCheckpoint && !tablePrefixCheckpoint) {
+    if (!codePrefixCheckpoint && !tablePrefixCheckpoint && !listPrefixCheckpoint) {
       const codeSeed = tryCreateCodePrefixCheckpoint(nextText, boundary, resolveAuthoritativeFenceLang);
       if (codeSeed) {
         const { snapshot } = tryAdvanceCodeCheckpoint(nextText, codeSeed, streaming);
@@ -714,7 +1200,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     }
 
     // 2) 尝试进入 TablePrefix（仅当尾部从无缩进 `|` 表头 + 分隔行开头）
-    if (!codePrefixCheckpoint && !tablePrefixCheckpoint && effectiveTail.trimStart().startsWith("|")) {
+    if (!codePrefixCheckpoint && !tablePrefixCheckpoint && !listPrefixCheckpoint && effectiveTail.trimStart().startsWith("|")) {
       const effectiveForTable = `${nextText.slice(0, boundary)}${effectiveTail}`;
       const seeded = tryCreateTablePrefixCheckpoint(effectiveForTable, boundary, renderer, remoteImages, renderOptions, null);
       totalLexedChars += seeded.lexedChars;
@@ -722,6 +1208,34 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       if (seeded.checkpoint) {
         const { snapshot } = tryAdvanceTableCheckpoint(effectiveForTable, nextText, seeded.checkpoint, streaming);
         if (snapshot) return snapshot;
+      }
+    }
+
+    // 3) 尝试进入 ListPrefix（仅当非用户消息/非文件预览且尾部从顶层 0 缩进列表项开头）
+    if (allowListItemSplit && !codePrefixCheckpoint && !tablePrefixCheckpoint && !listPrefixCheckpoint) {
+      const listSeed = detectCol0ListSeed(nextText, boundary);
+      if (listSeed) {
+        const seedCheckpoint: ListPrefixCheckpoint = Object.freeze({
+          entryBoundary: boundary,
+          startOffset: listSeed.startOffset,
+          settledStartIndex: settledBlocks.length,
+          ordered: listSeed.ordered,
+          startNum: listSeed.startNum,
+          marker: listSeed.marker,
+          loose: false,
+          activeItemStartOffset: listSeed.startOffset,
+          committedItems: Object.freeze([]),
+        });
+        const res = tryAdvanceListCheckpoint(nextText, seedCheckpoint, streaming);
+        if (res.kind === "matched" && res.snapshot) return res.snapshot;
+        if (res.kind === "fullReparse") return fullReparse(nextText, streaming);
+        if (res.kind === "fallback") {
+          rollbackListCheckpoint(seedCheckpoint);
+        }
+        // kind === "closed" 时列表已完整冻结并推进 boundary，需重新切分 rawTail / effectiveTail 处理后续块
+        if (res.kind === "closed") {
+          return update(nextText, updateOptions);
+        }
       }
     }
 
@@ -740,9 +1254,15 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       return fullReparse(nextText, streaming);
     }
 
-    const builtTail = buildOrReuseTokenBlocks(tailTokens, tailBlocks, true, tailLinks, preparedTail.inlineQuoteSlots);
+    const { blocks: builtTail, tokenBlockCounts: tailBlockCounts } = buildOrReuseTokenBlocks(
+      tailTokens,
+      tailBlocks,
+      true,
+      tailLinks,
+      preparedTail.inlineQuoteSlots,
+    );
 
-    tryAdvanceBoundaryFromTokens(rawTail, effectiveTail, tailTokens, builtTail);
+    tryAdvanceBoundaryFromTokens(rawTail, effectiveTail, tailTokens, builtTail, tailBlockCounts);
 
     prevSource = nextText;
     prevStreaming = streaming;
@@ -839,6 +1359,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     hasDefinitions = false;
     codePrefixCheckpoint = null;
     tablePrefixCheckpoint = null;
+    listPrefixCheckpoint = null;
     totalLexedChars = 0;
     lastUpdateLexedChars = 0;
     fullReparseCount = 0;

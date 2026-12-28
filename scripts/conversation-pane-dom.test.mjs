@@ -633,12 +633,34 @@ function SceneAgySteeringEdit() {
     }
     base.push({
       id: "u-steer",
-      turnId: "t-0",
+      turnId: phase === "promoted" || phase === "after-reply" ? "t-1" : "t-0",
       role: "user",
       text: "顺便只关注 workspace 包的打包时间",
       pendingSteering: phase === "steering" || phase === "late-slow-step",
       createdAtMs: BASE_TS + 3000,
     });
+    // 阶段 1 返工 F11：引导原地转正后由新一轮进行中思考占位（同 workspaceViewProjectors buildPendingThinkingActivityItem）无缝接替
+    if (phase === "promoted") {
+      base.push({
+        id: "t-1:pending-thinking",
+        role: "activity",
+        text: "",
+        turnId: "t-1",
+        activityKey: "t-1:pending-thinking",
+        activityGroupId: "t-1:pending-thinking",
+        activitySteps: [],
+        activityEntries: [],
+        activityRunning: true,
+        activityDurationMs: null,
+        activityStartedAtMs: null,
+        activityCollapsible: false,
+        activityShowSummary: false,
+        activitySummaryLabel: null,
+        activityWorkCount: 0,
+        activityDeferWorkingBelow: false,
+        createdAtMs: BASE_TS + 3500,
+      });
+    }
     if (phase === "after-reply") {
       base.push({
         id: "a-steer-reply",
@@ -4418,13 +4440,17 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       });
       await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const afterPromote = await cdp.eval(`(() => {
+        const sc = document.querySelector('#steer-pane-host [role="log"]');
         const steer = document.querySelector('[data-message-id="u-steer"]');
+        const shrinkBuf = parseFloat(sc?.style.getPropertyValue('--messages-shrink-buffer') || '0') || 0;
         return {
           top: steer.getBoundingClientRect().top,
+          shrinkBuf,
           indicatorCount: document.querySelectorAll('[data-role="pending-steering-indicator"]').length,
         };
       })()`);
       assert.equal(afterPromote.indicatorCount, 0, "转正后必须移除底部待引导承接指示条");
+      assert.equal(afterPromote.shrinkBuf, 0, "思考提示移除后不得吸收进底部收缩缓冲");
       assert.ok(Math.abs(afterPromote.top - beforePromote.top) <= 4, `原地晋升纵向位移应 <= 4px，实测 ${Math.abs(afterPromote.top - beforePromote.top)}px`);
 
       await cdp.eval(`window.__sceneSteering.setPhase("after-reply")`);

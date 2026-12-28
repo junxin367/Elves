@@ -9,7 +9,7 @@ import { revealPathInFilesTab } from "./ReaderListViewsParts";
 import type { OpenInAppTarget, ReaderChangeEntry, ReaderFileContextTarget, ReaderStoreHook, ReaderTab } from "./readerStore";
 
 export function KeepAliveSessionTabLayer(props: {
-  readonly tabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly tabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab; readonly deferContentMount?: boolean }>;
   readonly isDesktopVisible: boolean;
   readonly sessionOpen: boolean;
   readonly activeScopeKey: string | null;
@@ -30,8 +30,8 @@ export function KeepAliveSessionTabLayer(props: {
 }) {
   return (
     <>
-      {props.tabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-        const isCurrentPaneVisible = props.isDesktopVisible && ownerScopeKey === props.activeScopeKey && tab.id === props.activeTabId;
+      {props.tabs.map(({ scopeKey: ownerScopeKey, tab, deferContentMount = false }) => {
+        const isCurrentPaneVisible = !deferContentMount && props.isDesktopVisible && ownerScopeKey === props.activeScopeKey && tab.id === props.activeTabId;
         const isCurrentPaneActive = props.sessionOpen && ownerScopeKey === props.activeScopeKey && tab.id === props.activeTabId;
         return (
           <div
@@ -58,6 +58,7 @@ export function KeepAliveSessionTabLayer(props: {
                 tab={tab}
                 scopeKey={ownerScopeKey}
                 visible={isCurrentPaneActive}
+                deferContentMount={deferContentMount}
                 onOpenFile={(filePath, line, sourceProjectId) =>
                   props.onOpenFileFromSlot(ownerScopeKey, tab, props.storeAuthEpoch, isCurrentPaneActive, filePath, line, sourceProjectId)
                 }

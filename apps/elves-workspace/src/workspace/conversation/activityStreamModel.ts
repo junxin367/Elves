@@ -675,6 +675,26 @@ export interface ExitingTitleGhost {
 
 export const nowTimestampMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 
+/**
+ * 判断流式助手正文是否已经包含可画出可见字符的内容（阶段 1 1-4 ③）：
+ * 剥离仅有前导/孤立 Markdown 语法符（如 Codex 首个 delta 仅到 "##" / "## " / "**" / 围栏头 / 表格分隔线 / 孤立 "|"），
+ * 防止第一个可见字画出来之前提前撤掉“正在思考”行引发高度塌陷与上方内容下跳。
+ */
+export function hasVisibleStreamingAnswerText(text: string): boolean {
+  if (!text) return false;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^`{3,}[^`]*$/u.test(trimmed) || /^~{3,}[^~]*$/u.test(trimmed)) continue;
+    if (/^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*\|?$/u.test(trimmed)) continue;
+    const withoutPrefix = trimmed.replace(/^(?:#{1,6}(?:\s+|$)|>\s*|[-*+](?:\s+|$)|\d+\.(?:\s+|$))/u, "");
+    const visible = withoutPrefix.replace(/[*_~`|]/gu, "").trim();
+    if (visible.length > 0) return true;
+  }
+  return false;
+}
+
 export interface ActivitySmoothedDisplayOptions {
   readonly groupId: string;
   readonly blockId: string;

@@ -10,6 +10,7 @@ import {
   type TranscriptMediaAsset,
   type TranscriptWindowMode,
   USER_MSG_NAV_FLASH_MS,
+  USER_MSG_NAV_MIN_GUTTER_PX,
   type UserMessageNavEntry,
   shouldSuppressReadReport,
 } from "./conversationModel";
@@ -414,7 +415,9 @@ export function useConversationPaneInteractions({
     if (!host || typeof ResizeObserver === "undefined") return;
     const updateGutter = () => {
       const width = host.clientWidth;
-      setLeftGutterPx(Math.max(0, (width - Math.min(width, 950)) / 2));
+      const next = Math.max(0, (width - Math.min(width, 950)) / 2);
+      // 左侧留白宽度仅用于判断是否达到用户消息导航条显示门槛（USER_MSG_NAV_MIN_GUTTER_PX），只在跨过门槛时更新状态，避免推栏动画期间每帧触发整栏重算
+      setLeftGutterPx(prev => (prev >= USER_MSG_NAV_MIN_GUTTER_PX === next >= USER_MSG_NAV_MIN_GUTTER_PX ? prev : next));
     };
     updateGutter();
     const observer = new ResizeObserver(updateGutter);

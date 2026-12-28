@@ -105,8 +105,8 @@ export interface SideMenuPositionMetrics {
 
 export interface SideMenuPositionTrackerOptions {
   readonly doc?: SideMenuPositionTrackerDocLike | null;
-  readonly requestFrame: (callback: () => void) => number;
-  readonly cancelFrame: (id: number) => void;
+  readonly requestFrame?: (callback: () => void) => number;
+  readonly cancelFrame?: (id: number) => void;
   readonly readMetrics: () => SideMenuPositionMetrics | null;
   readonly onApply: (layout: SideMenuLayoutBounds, metrics: SideMenuPositionMetrics) => void;
 }
@@ -119,11 +119,10 @@ export interface SideMenuPositionTracker {
   dispose: () => void;
 }
 
-// 按 6072e9be6 恢复（LP-0336）：旧位置 assets/harness/session-menu.js:978-1035,1649-1657。
-// 用户要求主会话区域变化后仍保持 12px 间距；分栏、标题换行及动画不一定产生窗口 resize，
-// 因此可见时同时跟踪按钮、主会话和标题栏边界；静止不写样式，关闭、挂起及后台时取消跟踪。（LP-0336 按 6072e9be6 恢复）
+// 按 6072e9be6 恢复（LP-0336）并优化（阶段 1-7）：
+// 用户要求主会话区域变化后仍保持 12px 间距；改由 ResizeObserver、窗口/visualViewport 事件与可见性恢复驱动 syncNow 按需重对齐，
+// 不再每帧 requestAnimationFrame 轮询测量，消除静止重绘与推栏动画期间的额外强制排版。
 export function createSideMenuPositionTracker(options: SideMenuPositionTrackerOptions): SideMenuPositionTracker {
-  let frameId: number | null = null;
   let lastSignature = "";
   let active = false;
   let suspended = false;
@@ -153,11 +152,7 @@ export function createSideMenuPositionTracker(options: SideMenuPositionTrackerOp
     ].join(",");
   };
 
-  const stopFrames = () => {
-    if (frameId !== null) {
-      options.cancelFrame(frameId);
-      frameId = null;
-    }
+  const resetSignature = () => {
     lastSignature = "";
   };
 
@@ -172,25 +167,12 @@ export function createSideMenuPositionTracker(options: SideMenuPositionTrackerOp
     options.onApply(layout, metrics);
   };
 
-  const scheduleNextFrame = () => {
-    if (frameId !== null || disposed || !active || suspended || isDocHidden()) return;
-    frameId = options.requestFrame(() => {
-      frameId = null;
-      if (disposed || !active || suspended || isDocHidden()) return;
-      syncNow();
-      if (!disposed && active && !suspended && !isDocHidden()) {
-        scheduleNextFrame();
-      }
-    });
-  };
-
   const handleVisibilityChange = () => {
     if (disposed || !active) return;
     if (isDocHidden()) {
-      stopFrames();
+      resetSignature();
     } else if (!suspended) {
       syncNow();
-      scheduleNextFrame();
     }
   };
 
@@ -202,11 +184,10 @@ export function createSideMenuPositionTracker(options: SideMenuPositionTrackerOp
       active = true;
       if (suspended || isDocHidden()) return;
       syncNow();
-      scheduleNextFrame();
     },
     stop() {
       active = false;
-      stopFrames();
+      resetSignature();
     },
     syncNow,
     setSuspended(nextSuspended: boolean) {
@@ -214,17 +195,16 @@ export function createSideMenuPositionTracker(options: SideMenuPositionTrackerOp
       if (suspended === flag) return;
       suspended = flag;
       if (suspended) {
-        stopFrames();
+        resetSignature();
       } else if (active && !isDocHidden()) {
         syncNow();
-        scheduleNextFrame();
       }
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       active = false;
-      stopFrames();
+      resetSignature();
       options.doc?.removeEventListener("visibilitychange", handleVisibilityChange);
     },
   };
@@ -450,8 +430,9 @@ export interface UseSideMenuBoundsOptions {
 }
 
 /**
- * 用户要求主会话区域变化后仍保持 12px 间距；分栏、标题换行及动画不一定产生窗口 resize，
- * 因此可见时同时跟踪按钮、主会话和标题栏边界；静止不写样式，关闭、挂起及后台时取消跟踪。
+ * 用户要求主会话区域变化后仍保持 12px 间距；
+ * 由 ResizeObserver 与窗口/visualViewport 事件按需触发重定位，不再每帧轮询测量；
+ * 仅在菜单宽度变化时通知 React 更新状态，宽度不变而横向/纵向位置变化时直接同步合成层 transform，消除推栏动画期间每帧整菜单重算。
  */
 export function useSideMenuBoundsPosition({
   isOpen,
@@ -467,10 +448,9 @@ export function useSideMenuBoundsPosition({
     if (!isOpen || covered || typeof window === "undefined") return;
     let lastAnchorKey = "";
     let lastMaxHeight = Number.NaN;
+    let lastReportedWidth = Number.NaN;
     const tracker = createSideMenuPositionTracker({
       doc: typeof document !== "undefined" ? document : null,
-      requestFrame: cb => window.requestAnimationFrame(cb),
-      cancelFrame: id => window.cancelAnimationFrame(id),
       readMetrics: () => {
         const triggerEl = triggerRef.current;
         const mainEl = triggerEl?.closest?.(".conversation, main") as HTMLElement | null;
@@ -500,11 +480,27 @@ export function useSideMenuBoundsPosition({
             getBoundingClientRect: () => new DOMRect(layout.left, anchorTop, layout.width, 0),
           };
         }
-        onBoundsChange(layout);
+        // 仅在菜单宽度实际变化时通过 React 状态更新 width，避免推栏动画期间仅坐标平移却每帧重算整棵菜单树
+        if (layout.width !== lastReportedWidth) {
+          lastReportedWidth = layout.width;
+          onBoundsChange(layout);
+        }
         const panel = scrollContainerRef.current?.closest?.("[data-side-session-menu-panel]") as HTMLElement | null;
-        if (panel && layout.maxHeight !== lastMaxHeight) {
-          lastMaxHeight = layout.maxHeight;
-          panel.style.setProperty("--side-menu-max-height", `${layout.maxHeight}px`);
+        if (panel) {
+          if (layout.maxHeight !== lastMaxHeight) {
+            lastMaxHeight = layout.maxHeight;
+            panel.style.setProperty("--side-menu-max-height", `${layout.maxHeight}px`);
+          }
+          const positioner = panel.closest?.(".session-related-menu-positioner") as HTMLElement | null;
+          if (positioner && positioner.style.transform) {
+            const isFixed = positioner.style.position === "fixed";
+            const targetX = Math.round(layout.left + (isFixed ? 0 : window.scrollX || 0));
+            const targetY = Math.round(anchorTop + SIDE_MENU_EDGE_GAP_PX + (isFixed ? 0 : window.scrollY || 0));
+            const nextTransform = `translate3d(${targetX}px, ${targetY}px, 0px)`;
+            if (positioner.style.transform !== nextTransform) {
+              positioner.style.transform = nextTransform;
+            }
+          }
         }
       },
     });

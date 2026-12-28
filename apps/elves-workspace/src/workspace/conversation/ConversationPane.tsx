@@ -1,10 +1,10 @@
 import { type ContextMenuItem, Icon, cn, copyRichContent, copyText } from "@elves/ui";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
 import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
-import { useStreamPacedText } from "../../stores/streamPacerStore";
+import { useOnDemandStreamPacedText } from "../../stores/streamPacerStore";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
 import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, renderSpecialRoleRow } from "./ConversationMessageRow";
@@ -112,10 +112,22 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
     [item, remoteImages, rowProps.onRetryMedia],
   );
 
-  // 按 6072e9be6 恢复（LP-0580）：非用户流式正文经 useStreamPacedText 订阅该条目独立分桶，非流式条目走常量空订阅零开销。
+  // 阶段 1-1 & 返工 F3：三种后端正文统一在显示环节经 useOnDemandStreamPacedText 平滑出字；
+  // 挂载时已经有的字一次全显不重打，只有挂载以后新到的才平滑出；正常完成继续在 8 帧内补完尾字，停止/报错/切走会话立即落定当前全文。
+  const isActivePane = rowProps.paneActive !== false;
+  const isImmediateFinish = rowProps.isImmediateFinish === true;
   const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.id}` : null;
-  const pacedAssistantText = useStreamPacedText(streamPacerKey, item.text || "", !isUser && item.streaming === true);
-  const renderedMarkdownText = !isUser && item.streaming === true ? pacedAssistantText : item.text;
+  const assistantFullText = item.text || "";
+  // 阶段 1 返工（E16/F2/F3）：仅本次挂载在会话前台就绪后新诞生的新流式回复才从 0 平滑吐字并渐显首批块；
+  // 挂载/重挂或保活切回时已存在的条目按默认 seedIfNew=true 直接全显且 0 淡入。
+  const [mountAllowsInitialFade] = useState<boolean>(() => !isUser && rowProps.allowInitialStreamFade === true);
+  const pacedAssistantText = useOnDemandStreamPacedText(streamPacerKey, assistantFullText, !isUser && item.streaming === true, {
+    active: isActivePane,
+    seedIfNew: !isUser && rowProps.allowInitialStreamFade === true ? false : undefined,
+    immediateFinish: isImmediateFinish,
+  });
+  const isAssistantStreaming = !isUser && (item.streaming === true || pacedAssistantText.length < assistantFullText.length);
+  const renderedMarkdownText = isUser ? item.text : pacedAssistantText;
 
   // 用户拍板 OPT-011（items.js:126,144）：空正文仅引用或仅附件时不产生空 .user-bubble 外框
   if (isUser && !hasVisibleBody) return null;
@@ -157,7 +169,8 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
       ) : renderedMarkdownText ? (
         <MarkdownView
           text={renderedMarkdownText}
-          streaming={item.streaming === true}
+          streaming={isUser ? item.streaming === true : isAssistantStreaming}
+          fadeInitialBlocksOnMount={!isUser && mountAllowsInitialFade}
           userMessage={isUser}
           skills={isUser ? userSkillOpts.skills : undefined}
           slashSkills={isUser ? userSkillOpts.slashSkills : undefined}

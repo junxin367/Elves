@@ -252,7 +252,11 @@ export function MessageActionBar({
   const effectiveForkDisabled = forkDisabled !== undefined ? forkDisabled : contextCaps ? contextCaps.forkDisabled : false;
   const effectiveForkDisabledReason = forkDisabledReason ?? contextCaps?.forkDisabledReason ?? "";
 
-  if (!effectiveCanCopy && !effectiveCanEdit && !effectiveForkVisible && !timestamp) return null;
+  const hasVisibleActionContent = effectiveCanCopy || effectiveCanEdit || effectiveForkVisible || Boolean(timestamp);
+  // 阶段 1（1-4 ②）：助手回复流式输出期间预先保留操作栏高度（桌面 28px / 触屏与 <=760px 32px，跟随 --control-inline-size），
+  // 输出结束时只做纯 opacity 淡入，消除回答结束瞬间整页上移 28~32px。
+  const reserveStreamingSpace = !isUser && item.streaming === true && !hasVisibleActionContent;
+  if (!hasVisibleActionContent && !reserveStreamingSpace) return null;
 
   const hasButtons = effectiveCanCopy || effectiveCanEdit || effectiveForkVisible;
   // 按 6072e9be6 恢复（LP-0413、LP-0625）：旧位置 assets/harness/core/object-capabilities.js:1366-1377 & features/messages/message-actions.js:124-130；
@@ -318,13 +322,14 @@ export function MessageActionBar({
       <div
         data-role="message-actions"
         data-menu-open={menuOpen ? "true" : "false"}
-        aria-label="消息操作"
+        data-streaming-placeholder={reserveStreamingSpace ? "true" : undefined}
+        aria-label={reserveStreamingSpace ? undefined : "消息操作"}
+        aria-hidden={reserveStreamingSpace ? "true" : undefined}
         className={cn(
-          // 按 v0.1.3 基线还原（UIP-0143、UIP-0145、UIP-0146、UIP-0165）：
-          // .message-actions 恢复块级 display: flex（宽占满整行、min-width: 0px）；仅用户操作栏带 opacity 150ms ease，
-          // 助手操作栏保持无 transition（all 0s ease）并继承助手消息 1.625 行高（17.8749px，桌面与手机共用）
+          // 阶段 1（1-4 ②）：.message-actions 保持块级整行占位（桌面 28px / 触屏 32px）；
+          // 助手消息流式占位态 opacity-0 禁交互，结束时在同节点纯 opacity 150ms ease 淡入（prefers-reduced-motion 下归零）并继承 1.625 行高。
           "message-actions flex w-full min-w-0 min-h-[var(--control-inline-size,28px)] items-center gap-0 text-[0.78571rem] text-muted select-none [-webkit-user-select:none]",
-          !isUser && "leading-[1.625]",
+          !isUser && cn("leading-[1.625]", opacityTransitionClass, reserveStreamingSpace ? "pointer-events-none opacity-0" : "opacity-100"),
           isUser &&
             cn(
               "user-message-action justify-end",

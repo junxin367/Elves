@@ -142,6 +142,10 @@ export function markdownBlocks(
 // 2. 未闭合的 [标签](URL... 与 ![alt](... 在 ) 到达前暂隐，消除 GFM 半截蓝链暴涨、renderPaths 重影与长路径坍缩；
 // 3. 裸本地文件路径尾部不完整的 : / # / #L 在数字到达前暂隐，消除行号微闪；
 // 4. 最后一行未闭合的 ** / ~~ 在已有非空白正文时临时补全，避免流式期间裸露星号。
+// 5. 用户要求（2026-12-26）：行内代码和表格写完前就按写完后的样子显示，不先露出反引号和竖线；
+//    最后一行未闭合的行内代码补上结尾，写到一半的表头和分隔行补成完整的分隔行；
+// 6. 阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格且还没有字时先不解析不显示，
+//    防止列表后空一行写 --- 时先露出单个 - 被误判成空列表项而把紧列表错转成松散列表。
 const STREAM_TRAILING_IMAGE_RE = /(^|\n)[^\S\n]*!\[[^\]\n]*(?:\](?:\([^)\n]*)?)?\s*$/u;
 const STREAM_INCOMPLETE_CITATION_RE = /\uE200[^\uE201]*$/u;
 const STREAM_TRAIL_LINE_SUFFIX_RE = /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
@@ -182,10 +186,14 @@ function advanceInlineCode(line: string, start: number, openLength: number | nul
 function scanCodeState(text: string): {
   openFence: OpenFenceMarker | null;
   inlineLength: number | null;
+  /** 未闭合的行内代码从全文第几个字符开始；没有时为 -1 */
+  inlineOpenAt: number;
   lastLineInitialInlineLength: number | null;
 } {
   let openFence: OpenFenceMarker | null = null;
   let inlineLength: number | null = null;
+  let inlineOpenAt = -1;
+  let lineStart = 0;
   let lastLineInitialInlineLength: number | null = null;
   const lines = text.split("\n");
   for (let idx = 0; idx < lines.length; idx++) {
@@ -204,19 +212,41 @@ function scanCodeState(text: string): {
           i = rawLine.indexOf("`", i + 1);
           continue;
         }
+        if (inlineLength == null) inlineOpenAt = lineStart + i;
         const next = advanceInlineCode(rawLine, i, inlineLength);
         inlineLength = next.openLength;
         i = rawLine.indexOf("`", next.end);
       }
     }
+    lineStart += rawLine.length + 1;
   }
-  return { openFence, inlineLength, lastLineInitialInlineLength };
+  return { openFence, inlineLength, inlineOpenAt: inlineLength == null ? -1 : inlineOpenAt, lastLineInitialInlineLength };
 }
 
 function isEscapedAt(str: string, index: number): boolean {
   let slashes = 0;
   for (let i = index - 1; i >= 0 && str[i] === "\\"; i--) slashes++;
   return slashes % 2 === 1;
+}
+
+/** lineStart 是某一行的开头；返回它上面那一行，没有时内容为空。 */
+function lineAbove(text: string, lineStart: number): { readonly start: number; readonly line: string } {
+  if (!lineStart) return { start: 0, line: "" };
+  const start = lineStart > 1 ? text.lastIndexOf("\n", lineStart - 2) + 1 : 0;
+  return { start, line: text.slice(start, lineStart - 1) };
+}
+
+/** 最后一行是不是缩进代码块。缩进 4 格以上的行，往上先遇到列表项就是列表的下级内容，先遇到顶格的普通文字才是代码块。 */
+function isIndentedCodeTail(text: string): boolean {
+  let start = text.lastIndexOf("\n") + 1;
+  if (!/^(?: {4}|\t)/u.test(text.slice(start))) return false;
+  while (start > 0) {
+    const above = lineAbove(text, start);
+    if (/^\s*(?:[-+*]|\d{1,9}[.)])\s/u.test(above.line)) return false;
+    if (/^\S/u.test(above.line)) return true;
+    start = above.start;
+  }
+  return true;
 }
 
 function findMatchingDelim(str: string, start: number, openCh: string, closeCh: string): number {
@@ -253,7 +283,7 @@ function findMatchingDelim(str: string, start: number, openCh: string, closeCh: 
 function trimUnclosedLinkTail(text: string, initialInlineLength: number | null = null): string {
   const lineStart = text.lastIndexOf("\n") + 1;
   const line = text.slice(lineStart);
-  if (!line.includes("[") || /^(?: {4}|\t)/u.test(line)) return text;
+  if (!line.includes("[")) return text;
   const taskPrefix = line.match(/^\s*(?:[-+*]|\d+[.)])\s+/u)?.[0] || null;
   let inlineLength = initialInlineLength;
   let tickPos = line.indexOf("`");
@@ -397,7 +427,7 @@ function countStandaloneSingleStars(segment: string): number {
 function autoCloseLineDelimiter(text: string, delim: string, initialInlineLength: number | null = null): string {
   const lineStart = text.lastIndexOf("\n") + 1;
   const line = text.slice(lineStart);
-  if (!line.includes(delim) || /^(?: {4}|\t)/u.test(line)) return text;
+  if (!line.includes(delim)) return text;
   const ch0 = delim[0]!;
   let inlineLength = initialInlineLength;
   let openAt = -1;
@@ -487,6 +517,61 @@ function autoCloseLineDelimiter(text: string, delim: string, initialInlineLength
   return `${trimmed}${suffix}${text.slice(trimmed.length)}`;
 }
 
+/**
+ * 最后一行写到一半的行内代码：反引号后面还没有内容时先不显示，有内容后补上结尾的反引号，写完前后一个样子。
+ * 单个反引号后面紧跟空格，多半不是代码（“按 ` 键”），原样显示。
+ */
+function closeStreamingInlineCode(text: string, openAt: number, openLength: number): string {
+  const body = text.slice(openAt + openLength);
+  if (!body.trim()) return text.slice(0, openAt);
+  if (openLength === 1 && /^\s/u.test(body)) return text;
+  const closing = body.length - body.replace(/`+$/u, "").length;
+  // 结尾的反引号只到了一部分时补齐剩下的；比开头多就闭合不了，原样显示。
+  return closing > openLength ? text : text + "`".repeat(openLength - closing);
+}
+
+const STREAM_TABLE_ROW_RE = /^ *\|/u;
+const STREAM_TABLE_HEADER_RE = /^ *\|(?:\s|$)/u;
+const STREAM_TABLE_DELIMITER_PART_RE = /^ *\|?[\s:|-]*$/u;
+
+/** 和 marked 的 splitCells 数法相同：转义的竖线不分格，首尾的空格子不算。 */
+function splitStreamingTableCells(line: string): string[] {
+  const cells: string[] = [];
+  let start = 0;
+  for (let i = line.indexOf("|"); i >= 0; i = line.indexOf("|", i + 1)) {
+    if (isEscapedAt(line, i)) continue;
+    cells.push(line.slice(start, i).trim());
+    start = i + 1;
+  }
+  cells.push(line.slice(start).trim());
+  if (!cells[0]) cells.shift();
+  if (cells.length && !cells[cells.length - 1]) cells.pop();
+  return cells;
+}
+
+/**
+ * 表头或分隔行写到一半时，补一行列数相同的分隔行，从第一个字起就按表格显示；还没有字的一行先不显示，免得先出现一条扁的空行。
+ * 只处理以竖线开头的行；竖线后面没有空格的（“|x| 表示…”）要等第二行出现短横线才算表格。
+ */
+function completeStreamingTableHead(text: string): string {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  const above = lineAbove(text, lineStart);
+  if (!STREAM_TABLE_ROW_RE.test(above.line)) {
+    if (!STREAM_TABLE_HEADER_RE.test(line)) return text;
+    const columns = splitStreamingTableCells(line).length;
+    return columns ? `${text}\n${line.match(/^ */u)![0]}|${" --- |".repeat(columns)}` : text.slice(0, lineStart);
+  }
+  if (STREAM_TABLE_ROW_RE.test(lineAbove(text, above.start).line)) return /^ *\|\s*$/u.test(line) ? text.slice(0, lineStart) : text;
+  if (!STREAM_TABLE_DELIMITER_PART_RE.test(line)) return text;
+  if (!STREAM_TABLE_HEADER_RE.test(above.line) && !line.includes("-")) return text;
+  const columns = splitStreamingTableCells(above.line).length;
+  const typed = splitStreamingTableCells(line);
+  if (!columns || typed.length > columns) return text;
+  const cells = Array.from({ length: columns }, (_, i) => (/^:?-+:?$/u.test(typed[i] ?? "") ? typed[i] : "---"));
+  return `${text.slice(0, lineStart)}${above.line.match(/^ */u)![0]}| ${cells.join(" | ")} |`;
+}
+
 const GOAL_SENTINEL_RE = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g;
 const GOAL_SENTINEL_WORDS = ["GOAL_COMPLETE", "GOAL_CANCELLED"];
 
@@ -574,22 +659,36 @@ export function stripGoalSentinelForDisplay(text: unknown, { streaming = false }
   return out.join("\n").replace(/\n+$/u, "");
 }
 
+const STREAM_TRAILING_MARKER_ONLY_LINE_RE = /^[ \t]*[-*+_][-*+_ \t]*$/u;
+
+/**
+ * 最后一行只有 -、*、+、_ 和空格且还没有文字时先不解析不显示（阶段 1 返工 F6，与 1-13 同源）：
+ * 既避免列表项或强调符号刚露头时闪现空圆点/裸标点，也防止列表后空一行写 --- 时单个 - 被误判成空列表项导致紧列表错转松散。
+ */
+function trimTrailingMarkerOnlyLine(text: string): string {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  return STREAM_TRAILING_MARKER_ONLY_LINE_RE.test(line) ? text.slice(0, lineStart) : text;
+}
+
 export function stabilizeStreamingMarkdown(text: unknown): string {
   const source = stripGoalSentinelForDisplay(text, { streaming: true });
   if (!source) return "";
   let out = source.replace(STREAM_INCOMPLETE_CITATION_RE, "");
   if (!out) return "";
   const state = scanCodeState(out);
-  // 围栏代码块、跨行未闭合行内代码或 4 空格/Tab 缩进代码块内原样透传，绝不篡改代码内容。
-  if (state.openFence != null || state.inlineLength != null) return out;
-  const lastLine = out.slice(out.lastIndexOf("\n") + 1);
-  if (/^(?: {4}|\t)/u.test(lastLine)) return out;
+  // 围栏代码块、跨行未闭合行内代码或缩进代码块内原样透传，绝不篡改代码内容。
+  if (state.openFence != null || (state.inlineLength != null && state.lastLineInitialInlineLength != null)) return out;
+  if (isIndentedCodeTail(out)) return out;
+  // 先去掉写到一半的行号（`src/app.ts:`）再补反引号，否则已经变成文件链接的路径会退回普通代码再变回来。
+  if (state.inlineLength != null) out = closeStreamingInlineCode(trimTrailingIncompletePathLineSuffix(out), state.inlineOpenAt, state.inlineLength);
   if (out.includes("![")) out = out.replace(STREAM_TRAILING_IMAGE_RE, (_m, lead: string) => lead);
   out = trimUnclosedLinkTail(out, state.lastLineInitialInlineLength);
   out = trimTrailingIncompletePathLineSuffix(out);
   out = autoCloseLineDelimiter(out, "**", state.lastLineInitialInlineLength);
   out = autoCloseLineDelimiter(out, "~~", state.lastLineInitialInlineLength);
-  return out;
+  out = completeStreamingTableHead(out);
+  return trimTrailingMarkerOnlyLine(out);
 }
 
 export function renderMermaidBlocks(

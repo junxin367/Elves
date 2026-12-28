@@ -1175,8 +1175,40 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
     const recorderData = await cdp.eval(
       `(() => { window.__e24.active = false; return { views: window.__e24.views, frames: window.__e24.frames, errors: window.__ux?.errors || [] }; })()`,
     );
-    const captureTopIfNeeded = async snapRows => {
+    const topCaptureUnmeasuredReasons = [];
+    const captureTopIfNeeded = async (snapRows, stageLabel) => {
       if (snapRows.some(x => x?.u && nameOfChainText(x.text) === "首")) return snapRows;
+      // 先像用户那样往上翻一下，退出跟随，再滚到顶。页面规则是“只有用户操作才取消跟随”，脚本直接改 scrollTop 会被拉回底部
+      const at = await cdp.eval(
+        `(() => { const r = window.__ux.scroller().getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`,
+      );
+      if (mobile) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: at.x, y: at.y - 60 }] });
+        for (let k = 1; k <= 6; k += 1) {
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: at.x, y: at.y - 60 + k * 20 }] });
+          await sleep(12);
+        }
+        await sleep(40);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: 0, deltaY: -240 });
+      }
+      await sleep(120);
+      // 阶段 1 返工第 0 节（D7）& 验收修复（Neon P5）：做完手势后还在跟随底部或缺少 data-auto-follow 属性，均报“没测到”，不能报通过。
+      const followAttr = await cdp.eval(`(() => {
+        const pane = document.querySelector('.conversation-pane[data-thread-id=${JSON.stringify(threadId)}]');
+        const scroller = pane?.querySelector('[data-role="transcript-scroll-container"], .transcript-scroll') || pane?.querySelector('[data-role="virtual-transcript-list"]')?.parentElement;
+        const host = scroller?.closest?.('[data-engine="virtual-transcript"]') || pane?.querySelector('[data-engine="virtual-transcript"]');
+        return host?.getAttribute('data-auto-follow') ?? null;
+      })()`);
+      if (followAttr !== "false") {
+        topCaptureUnmeasuredReasons.push(
+          followAttr === "true"
+            ? `${stageLabel}顶部补采做完用户上翻手势后仍在跟随底部`
+            : `${stageLabel}顶部补采未读到有效的 data-auto-follow 状态（实际=${String(followAttr)}）`,
+        );
+        return snapRows;
+      }
       for (let attempt = 0; attempt < 10; attempt += 1) {
         await cdp.eval(`(() => {
           const pane = document.querySelector('.conversation-pane[data-thread-id=${JSON.stringify(threadId)}]');
@@ -1190,7 +1222,7 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
       const fallbackSnap = await cdp.eval(SNAPSHOT_ROWS_SCRIPT(threadId));
       return fallbackSnap.rows;
     };
-    const liveTopRows = await captureTopIfNeeded(liveSnap.rows);
+    const liveTopRows = await captureTopIfNeeded(liveSnap.rows, "实时画面");
 
     // 4. 模拟重新打开（真实 Page.reload），模拟后端返回录制里的完整历史与最终队列
     const finalHistoryChronological = remap([...recordedHistDesc].reverse());
@@ -1212,7 +1244,7 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
     );
     await sleep(700);
     const reloadSnap = await cdp.eval(SNAPSHOT_ROWS_SCRIPT(threadId));
-    const reloadTopRows = await captureTopIfNeeded(reloadSnap.rows);
+    const reloadTopRows = await captureTopIfNeeded(reloadSnap.rows, "刷新后");
     const reloadErrors = await cdp.eval("window.__ux?.errors || []");
 
     const allErrors = [...(recorderData.errors || []), ...(reloadErrors || [])];
@@ -1261,8 +1293,9 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
       limits,
     );
 
+    const allUnmeasuredReasons = [...topCaptureUnmeasuredReasons, ...judged.unmeasuredReasons];
     const problemLimit = Number.isFinite(Number(limits?.["E24.problems"])) ? Number(limits["E24.problems"]) : 0;
-    const passed = judged.unmeasuredReasons.length === 0 && judged.problems.length <= problemLimit;
+    const passed = allUnmeasuredReasons.length === 0 && judged.problems.length <= problemLimit;
     return [
       makeCheckResult({
         id: "E24",
@@ -1270,7 +1303,7 @@ export async function runE24({ fixtureName, device, assetRoot, fixturesDir, limi
         device,
         passed,
         errors: allErrors,
-        unmeasuredReasons: judged.unmeasuredReasons,
+        unmeasuredReasons: allUnmeasuredReasons,
         preconditions: judged.preconditions,
         value: judged.problems.length,
         limit: problemLimit,

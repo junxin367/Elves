@@ -1,11 +1,18 @@
 import { Spinner, cn } from "@elves/ui";
-import { type ReactNode, useContext } from "react";
+import { type ReactNode, useContext, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
 import { session as protocolSession } from "../../protocol/core/state";
-import { useStreamPacedText } from "../../stores/streamPacerStore";
+import {
+  hasStreamPacerVisibleContent,
+  shouldHideStreamingAssistantBubble,
+  useOnDemandStreamPacedText,
+  useStreamPacerHasVisibleContent,
+} from "../../stores/streamPacerStore";
+import { useThemeStore } from "../../stores/themeStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { type ActivityExtraBodyEntry, parseReconnectingStatusItem } from "../workspaceViewProjectors";
-import { ActivityGroup } from "./ActivityGroup";
+import { ActivityGroup, PendingThinkingCommandRow } from "./ActivityGroup";
+import { hasVisibleStreamingAnswerText } from "./activityStreamModel";
 import {
   type MessageRowProps,
   MessageVersionPager,
@@ -50,9 +57,14 @@ function CommentaryMarkdownEntry({
   readonly entry: Extract<ActivityExtraBodyEntry, { readonly kind: "commentary" }>;
   readonly props: MessageRowProps;
 }) {
+  const isActivePane = props.paneActive !== false;
   const pacerKey = props.pane.threadId && entry.id ? `${props.pane.threadId}:${entry.id}` : null;
-  const pacedText = useStreamPacedText(pacerKey, entry.text || "", entry.streaming === true);
-  const renderedText = entry.streaming === true ? pacedText : entry.text;
+  const fullText = entry.text || "";
+  // 阶段 1 返工 F3：过程说明收起再展开重新挂载时，挂载时已有字一次全显不重打，只有展开以后新到的才平滑出。
+  const pacedText = useOnDemandStreamPacedText(pacerKey, fullText, entry.streaming === true, {
+    active: isActivePane,
+  });
+  const isStreamingEntry = entry.streaming === true || pacedText.length < fullText.length;
   return (
     <article
       data-message-id={entry.id}
@@ -65,8 +77,8 @@ function CommentaryMarkdownEntry({
     >
       <div className="markdown min-w-0 w-full [overflow-wrap:anywhere] leading-[1.625] select-text">
         <MarkdownView
-          text={renderedText}
-          streaming={entry.streaming === true}
+          text={pacedText}
+          streaming={isStreamingEntry}
           remoteImages={entry.remoteImages as readonly RemoteImageAssetLike[] | undefined}
           remoteVideos={entry.remoteVideos as readonly RemoteVideoAssetLike[] | undefined}
           onPreviewMedia={props.onPreviewMarkdownMedia}
@@ -372,6 +384,26 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
   );
 }
 
+/** 检查流式助手正文 DOM 内是否已真正画出首个可见字符或媒体元素（排除代码块工具栏按钮，避免误判）。 */
+function hasPaintedVisibleAssistantContent(root: HTMLElement | null): boolean {
+  if (!root) return false;
+  const walk = (node: Node): boolean => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 3) {
+        if (child.textContent && /\S/u.test(child.textContent)) return true;
+      } else if (child.nodeType === 1) {
+        const el = child as HTMLElement;
+        const tag = el.tagName;
+        if (tag === "BUTTON" || el.classList.contains("code-block-header") || el.classList.contains("code-block-toolbar")) continue;
+        if (tag === "IMG" || tag === "VIDEO" || tag === "SVG" || tag === "HR") return true;
+        if (walk(el)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(root);
+}
+
 /**
  * 渲染单条消息内的活动组、用户四层结构（1 媒体 → 2 文件 → 3 引用槽位 → 4 编辑框/正文槽位）、引导指示器、操作栏与整轮末尾编辑文件汇总卡。
  * 用户要求已发送用户消息采用「图片 → 文件 → 引用 → 会话」四层结构：（LP-0621 按 6072e9be6 恢复）
@@ -399,7 +431,72 @@ export function MessageRowContentLayers({
   readonly onForkAction: () => void;
 }) {
   const { item, isLastItem, pane, isRunning, isDesktopClient, isAndroidContainer, isEditing } = props;
+  const reducedMotion = useThemeStore(state => state.reducedMotion);
   const contextCaps = useContext(MessageActionCapabilitiesContext);
+  const assistantBubbleHostRef = useRef<HTMLDivElement | null>(null);
+  const [domEmptyStreamingItemId, setDomEmptyStreamingItemId] = useState<string | null>(null);
+  // 阶段 1 返工 F4：按条目 ID 记录“已出现过可见内容”的单调锁（用 state 不在渲染期读 ref，避免 React Compiler 退化 E15）。
+  const [revealedStreamingItemId, setRevealedStreamingItemId] = useState<string | null>(null);
+  const hasInlineActivity = Boolean((item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0));
+  const isStreamingAssistant = !isUser && item.streaming === true && item.isCommentary !== true && !hasInlineActivity;
+  const pacerKey = isStreamingAssistant && pane.threadId && item.id ? `${pane.threadId}:${item.id}` : "";
+  const hasPacedVisibleText = useStreamPacerHasVisibleContent(pacerKey, item.text || "", isStreamingAssistant, hasVisibleStreamingAnswerText);
+  const hasSourceVisibleContent =
+    hasPacedVisibleText || (item.questionReplies?.length ?? 0) > 0 || (item.remoteImages?.length ?? 0) > 0 || (item.remoteVideos?.length ?? 0) > 0;
+  const hasRevealedCurrentItem = Boolean(item.id && revealedStreamingItemId === item.id);
+  // 阶段 1（1-4 ③）与返工 F4：第一个可见字真正画进正文 DOM 之前，保持“正在思考”行不撤（覆盖 Codex 空消息/仅有 "## " 等孤立标记以及平滑出字首帧尚未吐字），
+  // 并维持与纯等待思考行（桌面 64px / 手机 70px）等高；已有可见正文的消息任何情况都不能再收成 h-0（保 I-streaming-20 与切后台不消失）。
+  const waitingFirstPaintedChar = shouldHideStreamingAssistantBubble({
+    isStreamingAssistant,
+    hasSourceVisibleContent,
+    hasRevealedCurrentItem,
+    domEmptyForCurrentItem: domEmptyStreamingItemId === item.id,
+  });
+
+  useLayoutEffect(() => {
+    if (!isStreamingAssistant || hasRevealedCurrentItem) return;
+    const host = assistantBubbleHostRef.current;
+    if (!host) return;
+    // 子组件 useOnDemandStreamPacedText 的 useLayoutEffect 先于父组件执行，可能把首帧游标收窄到尚无可见字的前缀（如 "##"）；
+    // 在子组件重绘 DOM 之前，必须同步核对外部 Store 的最新可见性，避免误把未截断的临时 DOM 锁死为“已画出”导致首字下移 10~12px（E2a）。
+    const hasLiveSourceVisible = () =>
+      hasStreamPacerVisibleContent(pacerKey, item.text || "", hasVisibleStreamingAnswerText) ||
+      (item.questionReplies?.length ?? 0) > 0 ||
+      (item.remoteImages?.length ?? 0) > 0 ||
+      (item.remoteVideos?.length ?? 0) > 0;
+    const painted = hasLiveSourceVisible() && hasPaintedVisibleAssistantContent(host);
+    if (painted) {
+      if (item.id) setRevealedStreamingItemId(item.id);
+      if (domEmptyStreamingItemId === item.id) {
+        setDomEmptyStreamingItemId(null);
+      }
+      return;
+    }
+    if (domEmptyStreamingItemId !== item.id) {
+      setDomEmptyStreamingItemId(item.id);
+    }
+    if (typeof MutationObserver !== "function") return;
+    const observer = new MutationObserver(() => {
+      if (hasLiveSourceVisible() && hasPaintedVisibleAssistantContent(host)) {
+        observer.disconnect();
+        if (item.id) setRevealedStreamingItemId(item.id);
+        setDomEmptyStreamingItemId(null);
+      }
+    });
+    observer.observe(host, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, [
+    domEmptyStreamingItemId,
+    hasPacedVisibleText,
+    hasRevealedCurrentItem,
+    isStreamingAssistant,
+    item.id,
+    item.questionReplies?.length,
+    item.remoteImages?.length,
+    item.remoteVideos?.length,
+    item.text,
+    pacerKey,
+  ]);
   // 按 6072e9be6 恢复（LP-0412）：旧位置 assets/harness/core/object-capabilities.js:1058-1205；
   // 消除视图层手写 canCopy/canEdit/canFork 双份实现，无外层 Context 时直接委托 resolveConversationMessageActions（describeMessageObject 单一真源）。
   const effectiveActionCaps =
@@ -470,9 +567,7 @@ export function MessageRowContentLayers({
 
   return (
     <>
-      {(item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0)
-        ? renderRowActivityGroup(props, `${item.id}:activity`)
-        : null}
+      {hasInlineActivity ? renderRowActivityGroup(props, `${item.id}:activity`) : null}
 
       {highlightAttachmentFallback ? (
         <div data-role="user-attachment-highlight-box" className="user-msg-nav-flash flex w-fit max-w-full flex-col items-end gap-2 rounded-[12px]">
@@ -482,16 +577,39 @@ export function MessageRowContentLayers({
         upperAttachmentLayers
       )}
 
-      {/* 第 4 层：正文气泡或原地行内编辑器 */}
-      {isInlineEditingUser ? <InlineMessageEditorSlot props={props} /> : textBubbleSlot}
+      {/* 阶段 1（1-4 ③）：首个可见字尚未画进 DOM 时原地承接“正在思考”行（与外层 pt-[6px] pb-[20px] 合计桌面 64px / 手机 70px，与纯思考占位行严格等高）。 */}
+      {waitingFirstPaintedChar ? (
+        <div
+          data-role="streaming-first-paint-thinking"
+          className="flex min-h-[38px] w-full items-center max-[760px]:min-h-[44px] [@media(hover:none)]:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px]"
+        >
+          <PendingThinkingCommandRow reducedMotion={reducedMotion} compact />
+        </div>
+      ) : null}
+
+      {/* 第 4 层：正文气泡或原地行内编辑器；非用户正文始终经稳定外层容器挂载，避免流式切换或结束时卸载重挂 MarkdownView（保 E3 零重建）。 */}
+      {isInlineEditingUser ? (
+        <InlineMessageEditorSlot props={props} />
+      ) : isUser ? (
+        textBubbleSlot
+      ) : (
+        <div
+          ref={assistantBubbleHostRef}
+          className={waitingFirstPaintedChar ? "pointer-events-none invisible h-0 w-full min-w-0 overflow-hidden" : "w-full min-w-0"}
+        >
+          {textBubbleSlot}
+        </div>
+      )}
 
       {/* 用户要求（history-view.js:586,938-949）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），
-          进行中指示器移至气泡下方承接，压缩锁定或审批/提问等待时抑制渲染。（LP-0051 按 6072e9be6 恢复） */}
+          进行中指示器移至气泡下方承接，压缩锁定或审批/提问等待时抑制渲染。（LP-0051 按 6072e9be6 恢复）
+          阶段 1 返工 F11：独立渲染兜底指示条（mt-1 4px + min-h 40px 桌面 / 46px 触屏）与转正后独立 pending-thinking 行净增高度对齐
+          （抵消 u-steer 自身底部轮次边界留白切换差值），确保引导气泡原地转正并由新一轮 pending-thinking 接替时屏幕位移 <= 4px。 */}
       {isPendingSteering && isLastItem && isRunning && !props.pausedForApproval && !props.compacting ? (
         <div
           data-role="pending-steering-indicator"
           role="status"
-          className="mt-1 flex w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none"
+          className="mt-1 flex min-h-[40px] w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none max-[760px]:min-h-[46px] [@media(hover:none)]:min-h-[46px] [@media(pointer:coarse)]:min-h-[46px]"
         >
           <Spinner size={13} data-icon="sessionActive" />
           <span>正在思考…</span>
@@ -501,6 +619,7 @@ export function MessageRowContentLayers({
       {/* 按 v0.1.3 基线还原（UIP-0128 / message-actions.js:49）与 6072e9be6 恢复（LP-0632 / history-view.js:663）：
           活动组内中间过程说明（commentary）与 Claude/Antigravity dynamicToolCall 提问回答气泡不渲染底部操作栏（桌面与手机共用）。 */}
       {!isEditing &&
+      !waitingFirstPaintedChar &&
       !(!isUser && item.isCommentary === true) &&
       !(isUser && (item.questionReplySource === "claude" || item.questionReplySource === "antigravity")) ? (
         <MessageActionBar

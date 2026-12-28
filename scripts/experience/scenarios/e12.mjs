@@ -41,7 +41,11 @@ export async function runE12({ assetRoot, fixturesDir, limits }) {
     await cdp.eval(`(() => {
       window.__e12Added = 0;
       const ids = ${JSON.stringify(answerIds)};
-      const count = n => 1 + (n.querySelectorAll ? n.querySelectorAll("*").length : 0);
+      // 验收修复（Neon P4 / 阶段 1 返工 F1 & F12）：
+      // 仅从分母（最终节点数）剔除 .stream-token-fade，防止未拆包裹层撑大分母误判通过；
+      // 分子（新增节点数）计入全部新建元素（含 .stream-token-fade），从而拦截每帧/每词滥建数万个包裹层的回归
+      // （返工前约 62 倍精准报错、返工后一批一层约 3~4 倍符合 3~5 倍预期）。
+      const count = n => (n.nodeType === 1 ? 1 + (n.querySelectorAll ? n.querySelectorAll("*").length : 0) : 0);
       const isAnswerNode = n => {
         const row = n.closest?.("[data-row-id]");
         return Boolean(row && ids.includes(row.getAttribute("data-row-id")));
@@ -76,7 +80,8 @@ export async function runE12({ assetRoot, fixturesDir, limits }) {
       for (const id of ids) {
         const row = document.querySelector('[data-row-id="' + id + '"]');
         if (!row || !window.__ux.visible(row)) continue;
-        finalNodes = Math.max(finalNodes, row.querySelectorAll("*").length);
+        const nonFadeNodes = [...row.querySelectorAll("*")].filter(el => !el.classList.contains("stream-token-fade")).length;
+        finalNodes = Math.max(finalNodes, nonFadeNodes);
         const topLists = [...row.querySelectorAll("ul, ol")].filter(u => !u.parentElement?.closest("li"));
         let rowTopItems = 0;
         for (const list of topLists) {

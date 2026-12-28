@@ -10,7 +10,6 @@ import { applyAgyAskQuestionDedupe, mergeClaudeIncomingTurnWithExisting, shouldI
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
 import { mergeItemProjection } from "../../protocol/conversation/transcript-events";
-import { hasStreamPacerListeners, syncStreamText } from "../../protocol/conversation/stream-pacer";
 import { isVirtualSentTurn } from "../../protocol/conversation/live-store";
 import {
   clearCompletedLocalEditReverts,
@@ -31,7 +30,7 @@ import { stream as protocolStream } from "../../protocol/session/connection-stat
 import { subscribePageLifecycleResume } from "../../protocol/session/page-lifecycle";
 import { currentThreadDisplay, threadDisplayKey, threadDisplays } from "../../protocol/session/thread-cache";
 import { rememberBackgroundThreadDisplay, rememberThreadDisplay, syncThreadSettingsDisplayCache } from "../../protocol/session/thread-display";
-import { notifyThreadDisplayCacheRevision } from "./conversationController";
+import { notifyThreadDisplayCacheRevision, registerBeforeHistoryCommitFlusher } from "./conversationController";
 import { normalizeTurnOutcome } from "../../protocol/sidebar/list-state";
 import {
   MAIN_RECEIPT_OWNER_KEY,
@@ -621,18 +620,37 @@ function upsertTurnItem(
   return { ...currentTurn, items };
 }
 
-const DELTA_GAP_RESYNC_COOLDOWN_MS = 1500;
+const FRAME_MERGED_DELTAS = new Set([
+  "item/agentMessage/delta",
+  "item/plan/delta",
+  "item/commandExecution/outputDelta",
+  "item/reasoning/textDelta",
+  "item/reasoning/summaryTextDelta",
+]);
+/** 阶段 1 返工 F1-4：流式增量每 100ms 合并提交一次，出字均匀度交由显示环节 stream-pacer 负责。 */
+const DELTA_MERGE_WINDOW_MS = 100;
+
+/** 单个条目最多先存这么多条接不上的增量；超过就全部丢掉，等下一次读历史。 */
+const HELD_DELTAS_MAX = 4000;
+interface HeldDelta {
+  readonly turnId: string;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+}
 
 class WorkspaceEventsBridgeImpl {
   private readonly options: WorkspaceEventsBridgeOptions;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribePacer: (() => void) | null = null;
   private unsubscribePageResume: (() => void) | null = null;
-  private readonly deltaGapResyncAt = new Map<string, number>();
+  private unsubscribeBeforeHistoryCommit: (() => void) | null = null;
+  /** 接不上的正文增量先按到达次序存着，键是“会话:条目”；历史写进正文以后再接上。 */
+  private readonly heldDeltas = new Map<string, HeldDelta[]>();
   private running = false;
 
   constructor(options: WorkspaceEventsBridgeOptions) {
     this.options = options;
+    this.ensureBeforeHistoryCommitFlusher();
   }
 
   private get sessionStore(): typeof useSessionStore {
@@ -2168,10 +2186,18 @@ class WorkspaceEventsBridgeImpl {
     // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
     this.resolvePendingIfMatched(targetThreadId, turnRecord.items, undefined, turnId);
     if (!started) {
-      for (const key of [...this.deltaGapResyncAt.keys()]) {
-        if (key.startsWith(`${targetThreadId}:`)) this.deltaGapResyncAt.delete(key);
+      for (const key of [...this.heldDeltas.keys()]) {
+        if (key.startsWith(`${targetThreadId}:`)) this.heldDeltas.delete(key);
       }
-      if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
+      // 阶段 1-1：正常完成交由显示环节在 8 帧内平滑补完尾字；仅停止/报错终态立即清空游标直出当前全文。
+      const completedStatusType = normalizeThreadStatusType(nextStatus);
+      if (
+        (completedStatusType === "failed" ||
+          completedStatusType === "interrupted" ||
+          completedStatusType === "cancelled" ||
+          completedStatusType === "canceled") &&
+        clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0
+      ) {
         addTouched(touched, "streamPacer");
       }
       this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
@@ -2375,14 +2401,9 @@ class WorkspaceEventsBridgeImpl {
           ? { active: method === "item/started", completed: method === "item/completed", turnId, itemId: incoming.id, updatedAt: this.now() }
           : undefined;
       const updatedTurn = upsertTurnItem(existingTurns, turnId, method, params, incoming);
-      // 按 6072e9be6 恢复（LP-0580）：条目完成时结束流式缓释，立即落定全文并释放该条目游标。
-      if (method === "item/completed" && incoming.id && (incoming.type === "agentMessage" || incoming.type === "assistantMessage")) {
-        this.deltaGapResyncAt.delete(`${targetThreadId}:${incoming.id}`);
-        const pacerKey = `${targetThreadId}:${incoming.id}`;
-        const finalText = asString((incoming as Record<string, unknown>).text) ?? "";
-        syncStreamText(pacerKey, finalText, { running: false });
-        this.streamPacerStore.publishDisplayedLength(pacerKey, -1, false);
-        addTouched(touched, "streamPacer");
+      // 阶段 1-1 & 阶段 1-A（Carbon #3）：平滑出字统一收口至显示环节；任意条目完成时清理该条目暂存的缺口增量（含 agentMessage 与 plan）。
+      if (method === "item/completed" && incoming.id) {
+        this.heldDeltas.delete(`${targetThreadId}:${incoming.id}`);
       }
       // 按 6072e9be6 恢复（LP-0098）：单条目事件（如 contextCompaction）只推进 item touch，不推高整轮 turn touch，
       // 防止先发起的 Claude HTTP 完整历史读取被整轮旧正文挡掉。
@@ -2482,63 +2503,165 @@ class WorkspaceEventsBridgeImpl {
       if (isTurnIdEvictedByEdit(targetThreadId, turnId)) return;
       const deltaResult = applyItemDeltaToTurns(existingTurns, turnId, method, params);
       if (deltaResult?.kind === "gap") {
-        // T16 / R6：增量 textOffset 与本地已有长度对不上（缺字或刷新前历史未到），绝不硬拼断层片段；
-        // 标为 stale 并触发带冷却窗的补读历史，若首次补读被后台/上翻跳过或失败，过冷却窗后再次缺口会重新补读，避免永久卡死。
+        // 1-A（T16 / R6）：增量 textOffset 与本地已有长度对不上（缺字或刷新前历史未到），绝不硬拼断层片段；
+        // 按到达次序先暂存，单条目最多存 4,000 条（超限清空重来），标 stale 并通知会话控制器统一合并补读历史。
         const gapKey = `${targetThreadId}:${deltaResult.itemId}`;
-        const now = this.now();
-        const lastAt = this.deltaGapResyncAt.get(gapKey) ?? -Infinity;
-        const currentSyncState = this.threadLiveStore.getState().byThreadId[targetThreadId]?.syncState;
-        if (currentSyncState !== "stale" || now - lastAt >= DELTA_GAP_RESYNC_COOLDOWN_MS) {
-          this.deltaGapResyncAt.set(gapKey, now);
-          this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
-            mode: "upsert",
-            turns: [],
-            syncState: "stale",
-            updatedAt: now,
-          });
+        const held = this.heldDeltas.get(gapKey) ?? [];
+        if (held.length >= HELD_DELTAS_MAX) held.length = 0;
+        held.push({ turnId, method, params });
+        this.heldDeltas.set(gapKey, held);
+        if (this.threadLiveStore.getState().byThreadId[targetThreadId]?.syncState !== "stale") {
+          this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, { mode: "upsert", turns: [], syncState: "stale", updatedAt: this.now() });
           touched.add("threadLive");
-          const resyncEvent: RuntimeServerEvent = {
-            method: "remote/deltaGapResync",
-            params: { threadId: targetThreadId, turnId, itemId: deltaResult.itemId },
-          };
-          this.options.onMainPaneEvent?.(targetThreadId, resyncEvent);
-          this.options.onSidePaneEvent?.(targetThreadId, resyncEvent);
         }
+        const resyncEvent: RuntimeServerEvent = {
+          method: "remote/deltaGapResync",
+          params: { threadId: targetThreadId, turnId, itemId: deltaResult.itemId },
+        };
+        this.options.onMainPaneEvent?.(targetThreadId, resyncEvent);
+        this.options.onSidePaneEvent?.(targetThreadId, resyncEvent);
         return;
       }
       if (deltaResult?.kind === "updated") {
-        const { turn: updated, prevText } = deltaResult;
-        const deltaItemId = asText(params.itemId);
-        if (deltaItemId) this.deltaGapResyncAt.delete(`${targetThreadId}:${deltaItemId}`);
-        // 按 6072e9be6 恢复（LP-0580）：仅当流式缓释器已绑定 rAF 投影监听时，才同步驱动 stream-pacer 缓释并发布首拍长度，
-        // 避免未启动 pacer 的调用路径卡死在首拍截断字数；真实运行时可由 visibilitychange / reduced-motion 立即冲刷全部尾字。
-        if (
-          hasStreamPacerListeners() &&
-          deltaItemId &&
-          !method.includes("commandExecution") &&
-          !method.includes("reasoning") &&
-          method !== "item/fileChange/patchUpdated"
-        ) {
-          const targetItem = updated.items.find(entry => entry.id === deltaItemId);
-          const nextText = asString((targetItem as Record<string, unknown> | undefined)?.text) ?? "";
-          if (nextText.length > 0 && (!targetItem?.type || targetItem.type === "agentMessage" || targetItem.type === "assistantMessage")) {
-            const pacerKey = `${targetThreadId}:${deltaItemId}`;
-            // T16：刷新/切回后从历史快照已有前缀续接首条 delta 时，先用 seedIfNew 锚定已展示前缀，防止打字机从第 0 字倒退重播。
-            if (prevText.length > 0) {
-              syncStreamText(pacerKey, prevText, { running: true, seedIfNew: true });
-            }
-            const paced = syncStreamText(pacerKey, nextText, { running: true });
-            const displayedLen = paced && paced.active ? paced.text.length : -1;
-            this.streamPacerStore.publishDisplayedLength(pacerKey, displayedLen, Boolean(paced?.active));
-            addTouched(touched, "streamPacer");
-          }
-        }
-        upsertTurn(updated);
+        upsertTurn(deltaResult.turn);
       }
     }
   }
 
+  /** 历史写进正文以后调用：把先存着的增量按偏移接上。返回 true 表示还有接不上的，需要再读一次。 */
+  replayHeldDeltas = (threadId: string): boolean => {
+    let unresolved = false;
+    for (const [key, held] of [...this.heldDeltas]) {
+      if (!key.startsWith(`${threadId}:`)) continue;
+      const itemId = key.slice(threadId.length + 1);
+      let turns: readonly ThreadTurnRecord[] = this.threadLiveStore.getState().byThreadId[threadId]?.turns ?? [];
+      let done = 0;
+      let changed: ThreadTurnRecord | null = null;
+      for (; done < held.length; done += 1) {
+        const one = held[done]!;
+        const result = applyItemDeltaToTurns(turns, one.turnId, one.method, one.params);
+        if (result?.kind === "gap") break;
+        if (result?.kind === "updated") {
+          const next = result.turn;
+          changed = next;
+          turns = turns.some(t => t.id === next.id) ? turns.map(t => (t.id === next.id ? next : t)) : [...turns, next];
+        }
+      }
+      if (changed) {
+        this.threadLiveStore
+          .getState()
+          .ingestTurnsPatch(threadId, { mode: "upsert", turns: [changed], touchItems: [`${changed.id}:${itemId}`], updatedAt: this.now() });
+      }
+      if (done >= held.length) this.heldDeltas.delete(key);
+      else {
+        this.heldDeltas.set(key, held.slice(done));
+        unresolved = true;
+      }
+    }
+    return unresolved;
+  };
+
+  /** 100ms 合并窗内到的 5 类增量先按会话/轮次/条目/种类拼成一条，到期或遇非合并事件/后台/写历史前一起写进状态。 */
+  private readonly frameDeltas = new Map<string, RuntimeServerEvent>();
+  private frameHandle: ReturnType<typeof setTimeout> | null = null;
+  private unsubscribeFrameVisibility: (() => void) | null = null;
+
+  private ensureBeforeHistoryCommitFlusher = (): void => {
+    if (this.unsubscribeBeforeHistoryCommit) return;
+    this.unsubscribeBeforeHistoryCommit = registerBeforeHistoryCommitFlusher(this.threadLiveStore, threadId => {
+      if (this.frameDeltas.size > 0) this.flushFrameDeltas(threadId);
+    });
+  };
+
+  private detachBeforeHistoryCommitFlusher = (): void => {
+    this.unsubscribeBeforeHistoryCommit?.();
+    this.unsubscribeBeforeHistoryCommit = null;
+  };
+
+  private ensureFrameVisibilityListener = (): void => {
+    if (this.unsubscribeFrameVisibility) return;
+    const doc = globalThis.document;
+    if (!doc || typeof doc.addEventListener !== "function") return;
+    const onVisibilityChange = () => {
+      if (doc.hidden && this.frameDeltas.size > 0) this.flushFrameDeltas();
+    };
+    doc.addEventListener("visibilitychange", onVisibilityChange);
+    this.unsubscribeFrameVisibility = () => {
+      doc.removeEventListener?.("visibilitychange", onVisibilityChange);
+    };
+  };
+
+  private detachFrameVisibilityListener = (): void => {
+    this.unsubscribeFrameVisibility?.();
+    this.unsubscribeFrameVisibility = null;
+  };
+
+  flushFrameDeltas = (threadId?: string): void => {
+    if (!this.frameDeltas.size) {
+      if (this.frameHandle != null) {
+        clearTimeout(this.frameHandle);
+        this.frameHandle = null;
+      }
+      return;
+    }
+    const target = typeof threadId === "string" ? threadId.trim() : "";
+    let events: RuntimeServerEvent[];
+    if (target) {
+      events = [];
+      for (const [key, event] of [...this.frameDeltas.entries()]) {
+        if (extractThreadId(asRecord(event.params)) !== target) continue;
+        this.frameDeltas.delete(key);
+        events.push(event);
+      }
+    } else {
+      events = [...this.frameDeltas.values()];
+      this.frameDeltas.clear();
+    }
+    if (this.frameDeltas.size === 0) {
+      if (this.frameHandle != null) {
+        clearTimeout(this.frameHandle);
+        this.frameHandle = null;
+      }
+      if (!this.running) this.detachFrameVisibilityListener();
+    }
+    for (const event of events) this.receiveNow(event);
+  };
+
   receive = (event: RuntimeServerEvent | null | undefined): EventsBridgeDispatchResult => {
+    const params = asRecord(event?.params);
+    if (
+      event &&
+      FRAME_MERGED_DELTAS.has(event.method) &&
+      typeof params.delta === "string" &&
+      typeof requestAnimationFrame === "function" &&
+      !globalThis.document?.hidden
+    ) {
+      const key = [params.threadId, params.turnId, params.itemId, event.method, params.contentIndex ?? params.summaryIndex ?? ""].join("|");
+      const prev = this.frameDeltas.get(key);
+      if (prev) {
+        const prevParams = asRecord(prev.params);
+        const prevDelta = String(prevParams.delta);
+        const prevOffset = typeof prevParams.textOffset === "number" ? prevParams.textOffset : null;
+        const nextOffset = typeof params.textOffset === "number" ? params.textOffset : null;
+        if (prevOffset !== null && nextOffset !== null && prevOffset + prevDelta.length !== nextOffset) {
+          this.flushFrameDeltas();
+          this.frameDeltas.set(key, event);
+        } else {
+          this.frameDeltas.set(key, { ...prev, params: { ...prevParams, delta: prevDelta + params.delta } });
+        }
+      } else {
+        this.frameDeltas.set(key, event);
+      }
+      this.ensureBeforeHistoryCommitFlusher();
+      this.ensureFrameVisibilityListener();
+      if (this.frameHandle == null) this.frameHandle = setTimeout(() => this.flushFrameDeltas(), DELTA_MERGE_WINDOW_MS);
+      return this.result(event.method, extractThreadId(params), new Set<TouchedStoreName>(), true, false);
+    }
+    if (this.frameDeltas.size) this.flushFrameDeltas();
+    return this.receiveNow(event);
+  };
+
+  private receiveNow = (event: RuntimeServerEvent | null | undefined): EventsBridgeDispatchResult => {
     const touched = new Set<TouchedStoreName>();
     if (!event || typeof event.method !== "string" || !event.method) return this.result("", null, touched, false, true);
     const method = event.method;
@@ -2609,6 +2732,8 @@ class WorkspaceEventsBridgeImpl {
   start = (): void => {
     if (this.running) return;
     this.running = true;
+    this.ensureBeforeHistoryCommitFlusher();
+    this.ensureFrameVisibilityListener();
     this.unsubscribeEvents = this.options.transport?.subscribeEvents?.(event => this.receive(event)) ?? null;
     // 按 6072e9be6 恢复（LP-0684）：旧位置 assets/harness/features/session/page-lifecycle.js:186；
     // pagehide 经 suspendPage 关闭宿主真实事件流后，pageshow 恢复前台时同步重建 transport.subscribeEvents，
@@ -2629,6 +2754,11 @@ class WorkspaceEventsBridgeImpl {
   };
 
   stop = (): void => {
+    this.detachBeforeHistoryCommitFlusher();
+    this.detachFrameVisibilityListener();
+    if (this.frameHandle != null) clearTimeout(this.frameHandle);
+    this.frameHandle = null;
+    this.frameDeltas.clear();
     if (!this.running) return;
     this.running = false;
     this.unsubscribePageResume?.();
@@ -2637,7 +2767,7 @@ class WorkspaceEventsBridgeImpl {
     this.unsubscribeEvents = null;
     this.unsubscribePacer?.();
     this.unsubscribePacer = null;
-    this.deltaGapResyncAt.clear();
+    this.heldDeltas.clear();
   };
 
   isRunning = (): boolean => this.running;

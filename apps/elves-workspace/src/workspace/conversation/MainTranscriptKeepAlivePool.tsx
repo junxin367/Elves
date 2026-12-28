@@ -1,6 +1,8 @@
 import { cn } from "@elves/ui";
-import { type CSSProperties, type ReactNode, memo, useLayoutEffect, useRef } from "react";
+import { type CSSProperties, type ReactNode, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { VirtualizedTranscript } from "../../engines/virtual";
+import { useSessionStore } from "../../stores/sessionStore";
+import { isSlotHistoryReadyForNewStream } from "../../stores/streamPacerStore";
 import { buildMessageRowProps } from "./ConversationMessageRow";
 import type { CompactionEdgePadKind } from "./ConversationMessageRowParts";
 import type { TranscriptItem } from "./conversationModel";
@@ -99,10 +101,11 @@ function resolveCompactionSidePad(
 }
 
 /**
- * 用户要求（2026-12-24 · 方案二）：统一上下文压缩行在不同场景下的外围留白，且不改动会话内容、turnId 与非压缩轮次间距：
- * - 跳过紧邻压缩行处（上一行末尾与压缩行自身末尾）的双倍 pb-6；存在断层加载按钮（showTurnGapButton / nextShowTurnGapButton）时保留上一行间距并改用 load-button(8px) 配合按钮 my-2(8px) 得 16px；
- * - 对非压缩邻居仅在面向压缩行的一侧输出 data-compaction-edge（不依赖 :has() 以兼容旧版 Android WebView）；
- * - 压缩行自身按对手类型单源分配 padding-block（普通/卡片/已停止/活动组/行内编辑/内联 editedFiles 均为 16px，有底栏抵消为桌面 12px/手机 8px，加载按钮旁 8px，报错略放宽 20px，连续事件或无按钮首尾行 0px）。
+ * 用户要求（2026-12-24 · 方案二；阶段 1-11 扩大到所有同款横线）：
+ * 统一上下文压缩行、模型变更行、目标已完成行及同类系统事件横线在不同场景下的外围留白，且不改动会话内容、turnId 与非事件轮次间距：
+ * - 跳过紧邻事件横线处（上一行末尾与事件横线自身末尾）的双倍 pb-6；存在断层加载按钮（showTurnGapButton / nextShowTurnGapButton）时保留上一行间距并改用 load-button(8px) 配合按钮 my-2(8px) 得 16px；
+ * - 对非事件邻居仅在面向事件横线的一侧输出 data-compaction-edge（不依赖 :has() 以兼容旧版 Android WebView）；
+ * - 事件横线自身按对手类型单源分配 padding-block（普通/卡片/已停止/活动组/行内编辑/内联 editedFiles 均为 16px，有底栏按 16 - (controlInlineSize - 16)/2 抵消为桌面 10px/手机 8px，加载按钮旁 8px，报错略放宽 20px，连续事件或无按钮首尾行 0px）。
  */
 export function resolveCompactionRowSpacing(params: {
   readonly prevItem?: TranscriptItem;
@@ -115,7 +118,7 @@ export function resolveCompactionRowSpacing(params: {
 }): CompactionRowSpacingMeta {
   const { prevItem, item, nextItem, showTurnGapButton = false, nextShowTurnGapButton = false, prevIsEditing = false, hasTopLoadButton = false } = params;
   const rawTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
-  if (item.role === "compaction") {
+  if (isTranscriptEventSibling(item)) {
     const compactionPadTop: CompactionEdgePadKind = showTurnGapButton
       ? "load-button"
       : !prevItem
@@ -135,11 +138,11 @@ export function resolveCompactionRowSpacing(params: {
       compactionPadBottom,
     };
   }
-  const hasCompactionAbove = prevItem?.role === "compaction" && !showTurnGapButton;
-  const hasCompactionBelow = nextItem?.role === "compaction" && !nextShowTurnGapButton;
-  const compactionAdjacentEdge = hasCompactionAbove && hasCompactionBelow ? "both" : hasCompactionAbove ? "above" : hasCompactionBelow ? "below" : null;
+  const hasEventAbove = isTranscriptEventSibling(prevItem) && !showTurnGapButton;
+  const hasEventBelow = isTranscriptEventSibling(nextItem) && !nextShowTurnGapButton;
+  const compactionAdjacentEdge = hasEventAbove && hasEventBelow ? "both" : hasEventAbove ? "above" : hasEventBelow ? "below" : null;
   return {
-    isTurnBoundary: rawTurnBoundary && !hasCompactionBelow,
+    isTurnBoundary: rawTurnBoundary && !hasEventBelow,
     compactionAdjacentEdge,
     compactionPadTop: null,
     compactionPadBottom: null,
@@ -296,6 +299,59 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
   const isRunning = isActive && snapshot.isRunning;
   const { state, refs, handlers, history } = snapshot;
 
+  // 阶段 1 返工（F2/F3/E16 + 建议 3）：
+  // 1. 面板级单次订阅前台激活态与 O(1) 终态轮次表，替代每条历史消息各自的全局 Store 订阅与线性 .find()；
+  // 2. 区分“会话面板挂载/切回前已存在的条目”与“前台就绪后新到达的流式回复”，并在绘制后 useEffect 登记已有条目，避免首次打开首帧多触发一次同步重渲。
+  const isSelectedMain = useSessionStore(s => !isMainPane || !s.selectedThreadId || s.selectedThreadId === pane.threadId);
+  const effectivePaneActive = isActive && isSelectedMain;
+  const immediateFinishTurnIds = useMemo(() => {
+    const turns = history.liveSlice?.turns;
+    if (!turns || turns.length === 0) return null;
+    let set: Set<string> | null = null;
+    for (const turn of turns) {
+      const rawStatus = turn?.status;
+      const statusType =
+        typeof rawStatus === "string"
+          ? rawStatus.toLowerCase()
+          : rawStatus && typeof rawStatus === "object" && typeof rawStatus.type === "string"
+            ? rawStatus.type.toLowerCase()
+            : "";
+      if (statusType === "failed" || statusType === "interrupted" || statusType === "cancelled" || statusType === "canceled" || statusType === "error") {
+        if (!set) set = new Set<string>();
+        set.add(turn.id);
+      }
+    }
+    return set;
+  }, [history.liveSlice?.turns]);
+  const slotHistoryReady = isSlotHistoryReadyForNewStream(effectiveProps.historyInitialized, effectiveProps.historyLoading);
+  const [preexistingItemIds, setPreexistingItemIds] = useState<ReadonlySet<string>>(() => new Set(state.visibleItems.map(entry => entry.id)));
+  const [liveReadyForNewStream, setLiveReadyForNewStream] = useState<boolean>(() => effectivePaneActive && slotHistoryReady);
+  if ((!effectivePaneActive || !slotHistoryReady) && liveReadyForNewStream) {
+    setLiveReadyForNewStream(false);
+  }
+  useEffect(() => {
+    if (!effectivePaneActive || !slotHistoryReady) return;
+    if (!liveReadyForNewStream) {
+      setPreexistingItemIds(new Set(state.visibleItems.map(entry => entry.id)));
+      setLiveReadyForNewStream(true);
+      return;
+    }
+    if (state.visibleItems.length === 0) return;
+    let hasNew = false;
+    for (const entry of state.visibleItems) {
+      if (!preexistingItemIds.has(entry.id)) {
+        hasNew = true;
+        break;
+      }
+    }
+    if (!hasNew) return;
+    setPreexistingItemIds(prev => {
+      const next = new Set(prev);
+      for (const entry of state.visibleItems) next.add(entry.id);
+      return next;
+    });
+  }, [effectivePaneActive, liveReadyForNewStream, preexistingItemIds, slotHistoryReady, state.visibleItems]);
+
   const frozenStyle: CSSProperties | undefined =
     !isActive && frozenGeometry && frozenGeometry.width > 0 && frozenGeometry.height > 0
       ? {
@@ -321,7 +377,8 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
       aria-hidden={!isActive ? "true" : undefined}
       inert={!isActive}
       style={frozenStyle}
-      className={cn("min-h-0 min-w-0 flex-1 flex-col", isActive ? "relative flex" : "pointer-events-none invisible absolute inset-0 -z-10 flex contain-layout")}
+      // 后台保活槽使用 display: none（hidden）彻底退出排版，避免推栏动画期间隐藏会话参与每帧重排；切回激活时先恢复显示再由保活激活钩子同步恢复阅读位置
+      className={cn("min-h-0 min-w-0 flex-1 flex-col", isActive ? "relative flex" : "pointer-events-none absolute inset-0 -z-10 hidden contain-layout")}
     >
       <VirtualizedTranscript
         active={isActive}
@@ -401,6 +458,41 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
             hasTopLoadButton,
           });
           const liveFlags = resolveLiveTurnEditFlags(history.liveSlice, item);
+          const allowInitialStreamFade =
+            effectivePaneActive && liveReadyForNewStream && item.role === "assistant" && item.streaming === true && !preexistingItemIds.has(item.id);
+          const isImmediateFinish = Boolean(item.role !== "user" && item.streaming !== true && item.turnId && immediateFinishTurnIds?.has(item.turnId));
+          const renderedRow = snapshot.renderMessageRow({
+            ...buildMessageRowProps({
+              props: effectiveProps,
+              item,
+              isLastItem: idx === state.visibleItems.length - 1,
+              isLastUserMessage: item.role === "user" && item.id === history.lastUserMessageId,
+              isLastVisibleTurn: Boolean(item.turnId && item.turnId === history.lastVisibleTurnId),
+              isRunning,
+              hasActiveDock: state.hasActiveDock,
+              collapsedRetryCount: state.retryChainSummary.latestErrorItemId === item.id ? state.retryChainSummary.collapsedCount : 0,
+              interactions: snapshot.effectiveInteractions,
+              onToggleActivity: handlers.onToggleActivity,
+              onToggleActivityDetail: handlers.onToggleActivityDetail,
+              onLoadOlderTurnItems: history.handleLoadTurnOlderItems,
+            }),
+            allowInitialStreamFade,
+            paneActive: effectivePaneActive,
+            isImmediateFinish,
+            anyHistoryLoading: isActive ? history.anyHistoryLoading : false,
+            isLoadingOlder: isActive ? history.effectiveLoadingOlder : false,
+            loadingTurnId: isActive ? history.loadingTurnId : "",
+            connected: effectiveProps.connected !== false,
+            compacting: isActive && snapshot.isCompacting,
+            compactionPadTop: spacingMeta.compactionPadTop,
+            compactionPadBottom: spacingMeta.compactionPadBottom,
+            messageEditReady: liveFlags.messageEditReady,
+            editableMessage: liveFlags.editableMessage,
+            itemEditable: liveFlags.itemEditable,
+            threadRequestsCount: liveFlags.threadRequestsCount,
+          });
+          // 阶段 1-11：将方案二单源间距规则扩大到除 compaction 外的所有同款横线（模型变更、目标已完成等 system 事件行）
+          const isNonCompactionEventLine = isTranscriptEventSibling(item) && item.role !== "compaction";
           return (
             <TranscriptTurnRowWrapper
               showTurnGapButton={showTurnGapButton}
@@ -412,33 +504,18 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
               isTurnBoundary={spacingMeta.isTurnBoundary}
               compactionAdjacentEdge={spacingMeta.compactionAdjacentEdge}
             >
-              {snapshot.renderMessageRow({
-                ...buildMessageRowProps({
-                  props: effectiveProps,
-                  item,
-                  isLastItem: idx === state.visibleItems.length - 1,
-                  isLastUserMessage: item.role === "user" && item.id === history.lastUserMessageId,
-                  isLastVisibleTurn: Boolean(item.turnId && item.turnId === history.lastVisibleTurnId),
-                  isRunning,
-                  hasActiveDock: state.hasActiveDock,
-                  collapsedRetryCount: state.retryChainSummary.latestErrorItemId === item.id ? state.retryChainSummary.collapsedCount : 0,
-                  interactions: snapshot.effectiveInteractions,
-                  onToggleActivity: handlers.onToggleActivity,
-                  onToggleActivityDetail: handlers.onToggleActivityDetail,
-                  onLoadOlderTurnItems: history.handleLoadTurnOlderItems,
-                }),
-                anyHistoryLoading: isActive ? history.anyHistoryLoading : false,
-                isLoadingOlder: isActive ? history.effectiveLoadingOlder : false,
-                loadingTurnId: isActive ? history.loadingTurnId : "",
-                connected: effectiveProps.connected !== false,
-                compacting: isActive && snapshot.isCompacting,
-                compactionPadTop: spacingMeta.compactionPadTop,
-                compactionPadBottom: spacingMeta.compactionPadBottom,
-                messageEditReady: liveFlags.messageEditReady,
-                editableMessage: liveFlags.editableMessage,
-                itemEditable: liveFlags.itemEditable,
-                threadRequestsCount: liveFlags.threadRequestsCount,
-              })}
+              {isNonCompactionEventLine ? (
+                <div
+                  data-role="transcript-event-row"
+                  data-compaction-pad-top={spacingMeta.compactionPadTop ?? "regular"}
+                  data-compaction-pad-bottom={spacingMeta.compactionPadBottom ?? "regular"}
+                  className="w-full"
+                >
+                  {renderedRow}
+                </div>
+              ) : (
+                renderedRow
+              )}
             </TranscriptTurnRowWrapper>
           );
         }}
@@ -489,16 +566,31 @@ export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activ
     snapshotsBySlotKeyRef.current.set(nextPool.activeSlotKey, activeSnapshot);
   }
 
+  // 仅通过 ResizeObserver 记录活跃槽尺寸，避免每次 React 提交后同步读取 clientWidth/clientHeight 触发强制回流
   useLayoutEffect(() => {
     const activeKey = nextPool.activeSlotKey;
     const hostEl = refs.transcriptHostRef.current;
     if (!activeKey || !hostEl) return;
-    const width = hostEl.clientWidth;
-    const height = hostEl.clientHeight;
-    if (width > 0 && height > 0) {
-      geometryBySlotKeyRef.current.set(activeKey, { width, height });
+    if (typeof ResizeObserver === "undefined") {
+      const width = hostEl.clientWidth;
+      const height = hostEl.clientHeight;
+      if (width > 0 && height > 0) {
+        geometryBySlotKeyRef.current.set(activeKey, { width, height });
+      }
+      return;
     }
-  });
+    const observer = new ResizeObserver(entries => {
+      const box = entries[entries.length - 1]?.contentRect;
+      if (!box) return;
+      const width = Math.round(box.width);
+      const height = Math.round(box.height);
+      if (width > 0 && height > 0) {
+        geometryBySlotKeyRef.current.set(activeKey, { width, height });
+      }
+    });
+    observer.observe(hostEl);
+    return () => observer.disconnect();
+  }, [nextPool.activeSlotKey, refs.transcriptHostRef]);
 
   if (!isMainPane) {
     return <TranscriptSlotStage slotKey={state.sessionKey} sessionKey={state.sessionKey} isMainPane={false} isActive={true} snapshot={activeSnapshot} />;

@@ -1965,19 +1965,7 @@ test("UIP-0296 / UIP-0297：全屏视频灯箱居中布局与 760px 手机收紧
   assert.match(previewerSrc, /wasPlaying \|\| currentPos === 0/, "文件预览从 0:00 打开全屏视频灯箱须默认 autoplay=true（UIP-0297）");
 });
 
-test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 flex 共存、就绪态切回 flex 且源切换无重置竞态", async () => {
-  const { transformWithOxc } = await import("vite");
-  const mediaPath = path.join(READER_DIR, "MediaAndImagePreviewers.tsx");
-  const mediaSrc = readFileSync(mediaPath, "utf8");
-  const transformed = await transformWithOxc(mediaSrc, mediaPath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
-  });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
-    .replace(/\bexport\s+(?=function|const)\b/g, "");
-
+function createMiniHooksRuntime() {
   const states = [];
   const refs = [];
   const memos = [];
@@ -1988,6 +1976,13 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
   let memoIdx = 0;
   let effectIdx = 0;
   let dirtyState = false;
+  const memoize = (fn, deps, invoke) => {
+    const i = memoIdx++;
+    const prev = memos[i];
+    const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+    if (changed) memos[i] = { deps: deps ? [...deps] : [], value: invoke ? fn() : fn };
+    return memos[i].value;
+  };
   const hooks = {
     useState(initial) {
       const i = stateIdx++;
@@ -2006,20 +2001,8 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
     },
-    useMemo(fn, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
-      return memos[i].value;
-    },
-    useCallback(fn, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn };
-      return memos[i].value;
-    },
+    useMemo: (fn, deps) => memoize(fn, deps, true),
+    useCallback: (fn, deps) => memoize(fn, deps, false),
     useEffect(fn, deps) {
       const i = effectIdx++;
       const prev = effects[i];
@@ -2030,14 +2013,62 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
       }
     },
   };
-  const flushEffects = () => {
-    while (pendingEffects.length > 0) {
-      const { idx, fn } = pendingEffects.shift();
-      effects[idx].cleanup?.();
-      const cleanup = fn();
-      effects[idx].cleanup = typeof cleanup === "function" ? cleanup : null;
-    }
+  return {
+    hooks,
+    resetIndices() {
+      stateIdx = 0;
+      refIdx = 0;
+      memoIdx = 0;
+      effectIdx = 0;
+      dirtyState = false;
+    },
+    isDirty: () => dirtyState,
+    flushEffects() {
+      while (pendingEffects.length > 0) {
+        const { idx, fn } = pendingEffects.shift();
+        effects[idx].cleanup?.();
+        const cleanup = fn();
+        effects[idx].cleanup = typeof cleanup === "function" ? cleanup : null;
+      }
+    },
+    unmount() {
+      for (const eff of effects) eff?.cleanup?.();
+    },
   };
+}
+
+function createMiniEventTarget(extra = {}) {
+  const listeners = new Map();
+  return {
+    ...extra,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+    },
+  };
+}
+
+test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 flex 共存、就绪态切回 flex 且源切换无重置竞态", async () => {
+  const { transformWithOxc } = await import("vite");
+  const mediaPath = path.join(READER_DIR, "MediaAndImagePreviewers.tsx");
+  const mediaSrc = readFileSync(mediaPath, "utf8");
+  const transformed = await transformWithOxc(mediaSrc, mediaPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
+  });
+  const bodyCode = transformed.code
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/\bexport\s+(?=function|const)\b/g, "");
+
+  const runtime = createMiniHooksRuntime();
+  const { hooks, flushEffects } = runtime;
 
   const Frag = Symbol("Fragment");
   const stub = name => Symbol(name);
@@ -2103,11 +2134,7 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
   );
 
   const renderOnce = props => {
-    stateIdx = 0;
-    refIdx = 0;
-    memoIdx = 0;
-    effectIdx = 0;
-    dirtyState = false;
+    runtime.resetIndices();
     return ImageFilePreviewer(props);
   };
   const findNode = (node, predicate) => {
@@ -2151,7 +2178,7 @@ test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 f
   const readyViewport = findNode(readyTree, n => classTokens(n).includes("file-image-viewport"));
   const readyTrigger = findNode(readyTree, n => classTokens(n).includes("file-image-trigger"));
   const readyImg = findNode(readyTree, n => n.type === "img");
-  assert.equal(dirtyState, false, "就绪态重渲染不得产生多余状态回退");
+  assert.equal(runtime.isDirty(), false, "就绪态重渲染不得产生多余状态回退");
   assert.equal(
     findNode(readyTree, n => n.type === "p" && n.props?.role === "status"),
     null,
@@ -3039,14 +3066,14 @@ test("[LP-0336] 会话菜单 12px 定位、PC 短窗口 300px / 手机 65% / 偏
 
   tracker.start();
   tracker.start();
-  assert.equal(frames.size, 1, "重复启动不能累积跟踪任务");
+  assert.equal(frames.size, 0, "阶段 1-7：会话菜单不再每帧 rAF 轮询测量");
   assert.equal(writes.at(-1).left, 888);
   assert.equal(writes.at(-1).top, 76);
   const initialWrites = writes.length;
-  stepFrame();
-  assert.equal(writes.length, initialWrites, "布局不变时只读锚点，不反复写样式");
+  tracker.syncNow();
+  assert.equal(writes.length, initialWrites, "布局不变时调用 syncNow 不反复写样式");
 
-  // 分栏边界变化无 resize 也跟随
+  // 分栏边界变化由 ResizeObserver / 事件触发 syncNow 时精准跟随
   for (const [left, width, expectedLeft] of [
     [280, 440, 408],
     [0, 720, 408],
@@ -3054,39 +3081,146 @@ test("[LP-0336] 会话菜单 12px 定位、PC 短窗口 300px / 手机 65% / 偏
     [0, 1200, 888],
   ]) {
     mainRect = { left, right: left + width, bottom: 800 };
-    stepFrame();
-    assert.equal(writes.at(-1).left, expectedLeft, "只改变主会话边界、按钮不动时也必须跟随");
+    tracker.syncNow();
+    assert.equal(writes.at(-1).left, expectedLeft, "只改变主会话边界、按钮不动时经 syncNow 也必须跟随");
     assert.equal(writes.at(-1).top, 76);
   }
   headerRect = { top: 0, bottom: 80 };
-  stepFrame();
+  tracker.syncNow();
   assert.equal(writes.at(-1).top, 92);
   headerRect = { top: 10, bottom: 90 };
-  stepFrame();
+  tracker.syncNow();
   assert.equal(writes.at(-1).top, 102, "标题栏移动与高度变化均保持底部 12px");
 
-  // 挂起停帧，恢复后按新布局重对齐
+  // 挂起期间不写入，恢复后立即按新布局重对齐
+  const beforeSuspendWrites = writes.length;
   tracker.setSuspended(true);
-  assert.equal(frames.size, 0, "挂起时必须取消跟踪帧");
   mainRect = { left: 0, right: 700, bottom: 800 };
+  tracker.syncNow();
+  assert.equal(writes.length, beforeSuspendWrites, "挂起期间 syncNow 不应写样式");
   tracker.setSuspended(false);
-  stepFrame();
-  assert.equal(writes.at(-1).left, 388);
-  assert.equal(frames.size, 1);
+  assert.equal(writes.at(-1).left, 388, "恢复挂起后必须立即按新布局重对齐");
+  assert.equal(frames.size, 0, "恢复挂起后也不应开启每帧 rAF 轮询");
 
-  // 切后台（visibilitychange -> hidden）停帧，切回可见立即重对齐
+  // 切后台（visibilitychange -> hidden）跳过写入，切回可见立即重对齐
+  const beforeHiddenWrites = writes.length;
   hidden = true;
   docListeners.get("visibilitychange")?.();
-  assert.equal(frames.size, 0, "页面切后台时必须取消跟踪帧");
   mainRect = { left: 0, right: 600, bottom: 800 };
+  tracker.syncNow();
+  assert.equal(writes.length, beforeHiddenWrites, "页面切后台时不应写样式");
   hidden = false;
   docListeners.get("visibilitychange")?.();
   assert.equal(writes.at(-1).left, 288, "页面恢复可见后必须立即重新对齐");
-  assert.equal(frames.size, 1, "页面恢复可见后必须重新启动跟踪帧");
+  assert.equal(frames.size, 0, "页面恢复可见后也不应开启每帧 rAF 轮询");
 
   tracker.dispose();
-  assert.equal(frames.size, 0, "强制关闭后必须清空跟踪帧");
+  const afterDisposeWrites = writes.length;
+  mainRect = { left: 0, right: 500, bottom: 800 };
+  tracker.syncNow();
+  assert.equal(writes.length, afterDisposeWrites, "关闭后不应再响应 syncNow");
   assert.match(hooksSrc, /visibilitychange/, "useSideMenuBoundsPosition 必须监听 document.visibilitychange");
+
+  // 阶段 1 返工 F11：验证 useSideMenuBoundsPosition 挂载后由 ResizeObserver 自动触发跟位，不依赖手动调用 syncNow()
+  const roInstances = [];
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      roInstances.push(this);
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      this.cb([], this);
+    }
+  }
+  let roMainRect = { left: 0, right: 1200, bottom: 800 };
+  let roHeaderRect = { top: 0, bottom: 64 };
+  const roTriggerRect = { left: 1100, top: 20, right: 1132, bottom: 52, width: 32, height: 32 };
+  const fakeMainEl = { getBoundingClientRect: () => roMainRect };
+  const fakeHeaderEl = { getBoundingClientRect: () => roHeaderRect };
+  const fakeTriggerEl = {
+    getBoundingClientRect: () => roTriggerRect,
+    closest(sel) {
+      if (sel.includes(".conversation")) return fakeMainEl;
+      if (sel.includes("header")) return fakeHeaderEl;
+      return null;
+    },
+  };
+  const fakePositioner = { style: { position: "fixed", transform: "translate3d(0px, 0px, 0px)" } };
+  const fakePanelProps = new Map();
+  const fakePanel = {
+    style: { setProperty: (k, v) => fakePanelProps.set(k, v) },
+    closest: sel => (sel.includes(".session-related-menu-positioner") ? fakePositioner : null),
+  };
+  const fakeScrollEl = { closest: sel => (sel.includes("[data-side-session-menu-panel]") ? fakePanel : null) };
+  const boundsCalls = [];
+  const virtualAnchorRef = { current: null };
+  const roWindow = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    visualViewport: { offsetLeft: 0, offsetTop: 0, width: 1200, height: 800, addEventListener() {}, removeEventListener() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const roHarness = await createTsxHarness("sideSessionMenuHooks.ts", ["useSideMenuBoundsPosition"], {
+    window: roWindow,
+    ResizeObserver: FakeResizeObserver,
+    DOMRect: class FakeDOMRect {
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.left = x;
+        this.top = y;
+        this.width = width;
+        this.height = height;
+      }
+    },
+    computeLiveElapsedMs: () => null,
+    READER_MOBILE_BREAKPOINT_PX: 760,
+    formatDurationCompact: () => "",
+  });
+  roHarness.render("useSideMenuBoundsPosition", {
+    isOpen: true,
+    covered: false,
+    isDesktopClient: false,
+    isNarrowViewport: false,
+    triggerRef: { current: fakeTriggerEl },
+    scrollContainerRef: { current: fakeScrollEl },
+    virtualAnchorRef,
+    onBoundsChange: b => boundsCalls.push(b),
+  });
+  roHarness.flushEffects();
+  assert.equal(roInstances.length, 1, "useSideMenuBoundsPosition 必须注册 1 个 ResizeObserver");
+  assert.deepEqual(roInstances[0].observed, [fakeMainEl, fakeHeaderEl], "ResizeObserver 必须同时观察主会话容器与标题栏");
+  assert.equal(boundsCalls.at(-1)?.left, 888, "首次打开应立即对齐到主会话右缘 12px");
+  assert.equal(fakePositioner.style.transform, "translate3d(888px, 76px, 0px)");
+
+  roMainRect = { left: 280, right: 720, bottom: 800 };
+  roInstances[0].trigger();
+  assert.equal(virtualAnchorRef.current.getBoundingClientRect().left, 408, "触发 ResizeObserver 后 virtualAnchorRef 必须自动跟到 408");
+  assert.equal(fakePositioner.style.transform, "translate3d(408px, 76px, 0px)", "触发 ResizeObserver 后浮层 transform 必须自动跟过去");
+
+  roHeaderRect = { top: 0, bottom: 84 };
+  roInstances[0].trigger();
+  assert.equal(virtualAnchorRef.current.getBoundingClientRect().top, 84, "标题栏变化触发 ResizeObserver 后纵向锚点必须自动跟随");
+  assert.equal(fakePositioner.style.transform, "translate3d(408px, 96px, 0px)", "标题栏变化触发 ResizeObserver 后浮层 top 必须自动跟到 96px");
+
+  roMainRect = { left: 280, right: 520, bottom: 800 };
+  roInstances[0].trigger();
+  assert.equal(boundsCalls.at(-1)?.width, 216, "宽度缩小触发 ResizeObserver 后必须通知 onBoundsChange 更新菜单宽度");
+  assert.equal(fakePositioner.style.transform, "translate3d(292px, 96px, 0px)");
+
+  roHarness.unmount();
+  assert.equal(roInstances[0].disconnected, true, "卸载时必须断开 ResizeObserver");
 });
 
 test("[LP-0769] 会话菜单后台任务图标与耗时提示、子智能体按会话记忆折叠与回焦、sideThreadView 禁用完成项及当前授权不可用", async () => {
@@ -3608,60 +3742,8 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
     .replace(/\bexport\s+(?=async\s+function|function|const)\b/g, "");
 
-  const states = [];
-  const refs = [];
-  const memos = [];
-  const effects = [];
-  const pendingEffects = [];
-  let stateIdx = 0;
-  let refIdx = 0;
-  let memoIdx = 0;
-  let effectIdx = 0;
-  const hooks = {
-    useState(initial) {
-      const i = stateIdx++;
-      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
-      const setState = next => {
-        states[i] = typeof next === "function" ? next(states[i]) : next;
-      };
-      return [states[i], setState];
-    },
-    useRef(initial) {
-      const i = refIdx++;
-      if (!(i in refs)) refs[i] = { current: initial };
-      return refs[i];
-    },
-    useMemo(fn, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
-      return memos[i].value;
-    },
-    useCallback(fn, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn };
-      return memos[i].value;
-    },
-    useMemo(fn, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) memos[i] = { deps: deps ? [...deps] : [], value: fn() };
-      return memos[i].value;
-    },
-    useEffect(fn, deps) {
-      const i = effectIdx++;
-      const prev = effects[i];
-      const changed = !prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
-      if (changed) {
-        effects[i] = { deps: deps ? [...deps] : [], cleanup: prev?.cleanup ?? null };
-        pendingEffects.push({ idx: i, fn });
-      }
-    },
-  };
+  const runtime = createMiniHooksRuntime();
+  const { hooks, flushEffects, unmount } = runtime;
   const Frag = Symbol("Fragment");
   const stub = name => {
     const fn = props => ({ type: name, props });
@@ -3669,36 +3751,13 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     return fn;
   };
   const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
-  const winListeners = new Map();
-  const docListeners = new Map();
-  const fakeWindow = {
-    addEventListener(type, fn) {
-      if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      winListeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(ev) {
-      for (const fn of winListeners.get(ev.type) ?? []) fn(ev);
-    },
-  };
-  const fakeDocument = {
+  const fakeWindow = createMiniEventTarget();
+  const fakeDocument = createMiniEventTarget({
     hidden: false,
     fullscreenElement: null,
     activeElement: null,
     exitFullscreen: () => Promise.resolve(),
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(ev) {
-      for (const fn of docListeners.get(ev.type) ?? []) fn(ev);
-    },
-  };
+  });
   const { formatChangeByteSize } = readerStoreMod;
   const formatMod = await importWorkspaceModule("assets/harness/format.js");
   let sharedMediaDialogs = null;
@@ -3795,22 +3854,8 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     return node;
   };
   const render = (name, props) => {
-    stateIdx = 0;
-    refIdx = 0;
-    memoIdx = 0;
-    effectIdx = 0;
+    runtime.resetIndices();
     return expand(loaded[name](props));
-  };
-  const flushEffects = () => {
-    while (pendingEffects.length > 0) {
-      const { idx, fn } = pendingEffects.shift();
-      effects[idx].cleanup?.();
-      const cleanup = fn();
-      effects[idx].cleanup = typeof cleanup === "function" ? cleanup : null;
-    }
-  };
-  const unmount = () => {
-    for (const eff of effects) eff?.cleanup?.();
   };
   return { exports: loaded, render, flushEffects, unmount, find, findAll, textOf };
 }
@@ -8314,4 +8359,120 @@ test("侧边会话 hover 高亮零闪烁守卫：移除菜单条目与状态徽�
   // 3) 虚拟定位锚点首帧同步采用 computeSideMenuLayout 且相同坐标幂等保持同一引用，避免触发器微移造成 Positioner 反复重绑
   assert.match(sideMenuSrc, /computeSideMenuLayout\(\{/, "SideSessionMenu 首帧虚拟锚点须同步使用 computeSideMenuLayout 计算坐标");
   assert.match(sideMenuHooksSrc, /if\s*\(nextAnchorKey\s*!==\s*lastAnchorKey\)/, "useSideMenuBoundsPosition 须仅在锚点坐标变化时更新 virtualAnchorRef 引用");
+});
+
+test("阶段 1 返工 F9：关闭最后一个标签滑出期间 mergeClosingSnapshotEntries 按关闭前原顺序放回原位，禁止追加到末尾重排节点", async () => {
+  const h = await createTsxHarness("WorkspaceReader.tsx", ["mergeClosingSnapshotEntries"]);
+  const { mergeClosingSnapshotEntries } = h.exports;
+  assert.equal(typeof mergeClosingSnapshotEntries, "function", "须能提取 WorkspaceReader.tsx 的 mergeClosingSnapshotEntries");
+
+  const mk = (scopeKey, id, extra = {}) => ({ scopeKey, tab: { id, kind: "file", ...extra } });
+  const keyOf = list => list.map(entry => `${entry.scopeKey}::${entry.tab.id}`);
+
+  // 1) F9 核心场景：会话 A 在前、会话 B 在后，关闭 A 的最后一个标签后，A 必须留在索引 0，绝不能排到 B 后面
+  const a1 = mk("thread:a", "file-a");
+  const b1 = mk("thread:b", "file-b");
+  const b1Fresh = mk("thread:b", "file-b", { title: "updated" });
+  const mergedFirst = mergeClosingSnapshotEntries([b1Fresh], [a1], true, ["thread:a::file-a", "thread:b::file-b"]);
+  assert.deepEqual(keyOf(mergedFirst), ["thread:a::file-a", "thread:b::file-b"], "关闭排在前面的会话标签时必须放回索引 0，不得追加到末尾");
+  assert.strictEqual(mergedFirst[1], b1Fresh, "仍在活跃态的其他会话条目必须保留最新对象引用");
+
+  // 2) 中间位置：B、A、C 顺序下关闭 A，A 放回索引 1
+  const c1 = mk("thread:c", "file-c");
+  const mergedMid = mergeClosingSnapshotEntries([b1, c1], [a1], true, ["thread:b::file-b", "thread:a::file-a", "thread:c::file-c"]);
+  assert.deepEqual(keyOf(mergedMid), ["thread:b::file-b", "thread:a::file-a", "thread:c::file-c"], "中间会话关闭标签须保持在原位");
+
+  // 3) 交错顺序（模拟 htmlTabs 按 createdAt 交错）：一次性关闭 A 全部标签，两个快照各自回到原位
+  const a2 = mk("thread:a", "html-a2");
+  const mergedInterleaved = mergeClosingSnapshotEntries([b1, c1], [a1, a2], true, [
+    "thread:a::file-a",
+    "thread:b::file-b",
+    "thread:a::html-a2",
+    "thread:c::file-c",
+  ]);
+  assert.deepEqual(
+    keyOf(mergedInterleaved),
+    ["thread:a::file-a", "thread:b::file-b", "thread:a::html-a2", "thread:c::file-c"],
+    "交错顺序的多个关闭快照条目须各自回到关闭前原位",
+  );
+
+  // 4) 关闭期间其他会话新增条目时，不丢失新条目且不移动关闭快照原位
+  const b2 = mk("thread:b", "file-b2");
+  const mergedWithNew = mergeClosingSnapshotEntries([b1, b2, c1], [a1], true, ["thread:a::file-a", "thread:b::file-b", "thread:c::file-c"]);
+  assert.deepEqual(keyOf(mergedWithNew), ["thread:a::file-a", "thread:b::file-b", "thread:b::file-b2", "thread:c::file-c"]);
+
+  // 5) 非关闭态直接原样返回 current 引用
+  const currentOnly = [b1];
+  assert.strictEqual(mergeClosingSnapshotEntries(currentOnly, [a1], false, ["thread:a::file-a", "thread:b::file-b"]), currentOnly);
+
+  // 6) 三类保活列表（contentTabs / sessionTabs / htmlTabs）调用点均须传入关闭前顺序键
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  assert.match(
+    readerSrc,
+    /mergeClosingSnapshotEntries\(keptAliveContentTabs,\s*closingSnapshot\?\.contentTabs,\s*isClosingLastTab,\s*closingSnapshot\?\.contentOrderKeys\)/,
+  );
+  assert.match(
+    readerSrc,
+    /mergeClosingSnapshotEntries\(keptAliveSessionTabs,\s*closingSnapshot\?\.sessionTabs,\s*isClosingLastTab,\s*closingSnapshot\?\.sessionOrderKeys\)/,
+  );
+  assert.match(
+    readerSrc,
+    /mergeClosingSnapshotEntries\(allHtmlPreviewTabs,\s*closingSnapshot\?\.htmlTabs,\s*isClosingLastTab,\s*closingSnapshot\?\.htmlOrderKeys\)/,
+  );
+});
+
+test("阶段 1 返工 F10：侧边会话与子智能体滑开期间即发起读历史预取、正文延后挂载，滑到位后零二次请求直出", async () => {
+  const preloadMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/sessionSlidePreload.ts");
+  const { createSessionSlidePreloadHandle } = preloadMod;
+
+  // 1) 滑开期无订阅者时完成预取，滑到位后订阅瞬间读到已加载态，且不重复发起请求
+  const handle = createSessionSlidePreloadHandle();
+  let notifications = 0;
+  handle.syncThreadId("side-1");
+  const seq1 = handle.beginLoad("side-1", { force: false, hasTurns: false });
+  assert.ok(seq1 > 0, "首次进入必须允许发起预取请求");
+  assert.equal(handle.beginLoad("side-1", { force: false, hasTurns: false }), 0, "在途期间必须拦截重复读历史请求");
+  handle.markLoaded(seq1, "side-1");
+  handle.finishLoad(seq1);
+
+  const unsub = handle.subscribe(() => {
+    notifications += 1;
+  });
+  const snapAfterSlide = handle.getSnapshot();
+  assert.equal(snapAfterSlide.loading, false);
+  assert.equal(snapAfterSlide.loadedThreadId, "side-1");
+  assert.equal(snapAfterSlide.inFlightThreadId, "");
+  assert.equal(handle.beginLoad("side-1", { force: false, hasTurns: true }), 0, "已有轮次且预取完成后不得二次发请求");
+
+  // 2) 切换线程后旧请求的延迟返回必须按代次丢弃，不得污染新线程状态
+  const seq2 = handle.beginLoad("sub-2", { force: false, hasTurns: false });
+  assert.ok(seq2 > seq1);
+  handle.syncThreadId("sub-3");
+  handle.markError(seq2, "sub-2", "旧请求失败", null);
+  handle.finishLoad(seq2);
+  assert.equal(handle.getSnapshot().threadId, "sub-3");
+  assert.equal(handle.getSnapshot().errorMessage, null, "旧线程过期报错不得污染新线程快照");
+
+  // 3) 滑开期缺失/报错结果必须完整同步给随后挂载的正文
+  const seq3 = handle.beginLoad("sub-3", { force: false, hasTurns: false });
+  handle.markMissing(seq3, "sub-3", "会话不存在", { markLoaded: true });
+  handle.finishLoad(seq3);
+  assert.equal(handle.getSnapshot().missingState.missing, true);
+  assert.equal(handle.getSnapshot().missingState.reason, "会话不存在");
+  assert.equal(handle.getSnapshot().loadedThreadId, "sub-3");
+  assert.ok(notifications > 0, "已订阅正文后状态变化须触发通知");
+  unsub();
+
+  // 4) 核对 WorkspaceReader / KeepAliveSessionTabLayer / SessionSlotView / SideSessionView / SubagentSessionView 接线契约
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  const fileMenuSrc = readFileSync(path.join(READER_DIR, "WorkspaceReaderFileMenu.tsx"), "utf8");
+  const extSrc = readFileSync(path.join(READER_DIR, "ReaderExtensionViews.tsx"), "utf8");
+  const sideSrc = readFileSync(path.join(READER_DIR, "SideSessionView.tsx"), "utf8");
+  const subSrc = readFileSync(path.join(READER_DIR, "SubagentSessionView.tsx"), "utf8");
+
+  assert.match(readerSrc, /deferContentMount:\s*true/, "WorkspaceReader 滑开期间须对首次打开的会话标签标记 deferContentMount: true");
+  assert.match(fileMenuSrc, /!deferContentMount\s*&&\s*props\.isDesktopVisible/, "KeepAliveSessionTabLayer 滑开预取期须隐藏外层槽位，只露加载占位");
+  assert.match(extSrc, /deferContentMount\??\s*:\s*boolean/, "SessionSlotView 与 ReaderSessionSlotContext 须透传 deferContentMount");
+  assert.match(sideSrc, /if\s*\(deferContentMount\)\s*\{\s*return null;/, "SideSessionView 滑开预取期发起请求后须跳过正文挂载");
+  assert.match(subSrc, /if\s*\(deferContentMount\)\s*\{\s*return null;/, "SubagentSessionView 滑开预取期发起请求后须跳过正文挂载");
 });

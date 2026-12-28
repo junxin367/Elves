@@ -7,6 +7,11 @@ import path from "node:path";
 import test from "node:test";
 import { isExperienceTriggerPath } from "./check.mjs";
 import { REPO_ROOT } from "./replay.mjs";
+import { analyzeE16FadeFrames } from "./scenarios/e16.mjs";
+import { buildE21Result } from "./scenarios/e21.mjs";
+import { analyzeE25Samples } from "./scenarios/e25.mjs";
+import { isUnexpectedScrollUpJumpToTop } from "./scenarios/e5.mjs";
+import { buildStorageSeedScript } from "../parity/page-determinism.mjs";
 import { analyzeNewDeleteStep, analyzeSwitchSegment, evaluateNewDeleteSteps } from "./scenarios/e8.mjs";
 
 const mkFrame = (t, { paneVisible = true, thread = "", viewKind = "conversation", hasContent = true, rows = [["r1", 10, 40]], anchorTop = 100 } = {}) => ({
@@ -156,4 +161,87 @@ test("G4（H1）：列表行缺失 data-row-id 时显式暴露未采到行编号
   );
   assert.equal(del.hasPreRowIds, false);
   assert.equal(del.hasEndRowIds, false);
+});
+
+test("验收修复（Carbon #4）：E16 首帧一次性直出 >300 个不透明字不得被跳过豁免", () => {
+  const firstBatch = "首".repeat(360);
+  const secondBatch = `${firstBatch}${"新".repeat(60)}`;
+  const frames = [
+    { t: 0, fade: { total: firstBatch.length, text: firstBatch, runs: [[0, firstBatch.length, 1]], dimChars: 0, fadeSpans: 0 } },
+    {
+      t: 100,
+      fade: {
+        total: secondBatch.length,
+        text: secondBatch,
+        runs: [
+          [0, firstBatch.length, 1],
+          [firstBatch.length, secondBatch.length, 0.25],
+        ],
+        dimChars: 60,
+        fadeSpans: 1,
+      },
+    },
+    {
+      t: 200,
+      fade: {
+        total: secondBatch.length,
+        text: secondBatch,
+        runs: [
+          [0, firstBatch.length, 1],
+          [firstBatch.length, secondBatch.length, 0.55],
+        ],
+        dimChars: 60,
+        fadeSpans: 1,
+      },
+    },
+    { t: 500, fade: { total: secondBatch.length, text: secondBatch, runs: [[0, secondBatch.length, 1]], dimChars: 0, fadeSpans: 0 } },
+    { t: 1600, fade: { total: secondBatch.length, text: secondBatch, runs: [[0, secondBatch.length, 1]], dimChars: 0, fadeSpans: 0 } },
+  ];
+  const res = analyzeE16FadeFrames(frames, { endMarkT: 500 });
+  assert.ok(res.notFadingAt100msPct > 50, `首帧直出 360 个 opacity=1 字符必须计入 100ms 已全显比例，实际 ${res.notFadingAt100msPct}%`);
+});
+
+test("验收修复（Carbon #5）：E25 后半程在 endPerf 前卡死超 1 秒、靠等待期补齐时，gapMaxMs 必须如实计入尾部停顿", () => {
+  const log = [];
+  for (let i = 1; i <= 12; i += 1) log.push([400 + i * 50, i * 10]);
+  // 最后一次增长在 1000ms（120 字），随后直到 endPerf=3500ms 停了 2500ms，直至 endPerf 后等待期才在 4200ms 补齐至 300 字（endPerf 前截断无恢复帧）
+  const res = analyzeE25Samples({
+    log,
+    endPerf: 3500,
+    reads: [1000],
+    refreshAtEpochMs: 900,
+    feedEndedAtEpochMs: 4000,
+    shownText: "字".repeat(300),
+    fullText: "字".repeat(300),
+    expectedVisibleChars: 300,
+  });
+  assert.ok(res.gapMaxMs >= 2500, `后半程在 endPerf 前停顿 2.5s 必须计入 gapMaxMs，实际 ${res.gapMaxMs}ms`);
+});
+
+test("验收修复（Neon P3）：E21 文本扫描器失灵扫到 0 个非代码字符时必须报没测到，不得假通过", () => {
+  const frames = Array.from({ length: 25 }, (_, i) => ({
+    t: i * 16.7,
+    rawSymbols: {
+      hits: [],
+      scannedTextChars: 0,
+      table: [100, 120, 0, 3],
+      inlineCodeCount: 4,
+    },
+  }));
+  const res = buildE21Result({
+    fixtureName: "agy-plain",
+    device: "电脑",
+    frames,
+    finalVisibleAnswerChars: 900,
+    expectedVisibleAnswerChars: 900,
+  });
+  assert.equal(res.status, "unmeasured", "E21 文本扫描器扫到 0 字必须报没测到而非通过");
+});
+
+test("验收修复（Neon R1 / R2）：E5 单次上翻直接跳顶必须识别为异常跳顶，且 isManager + skipIndexedDb 种子脚本不报错", () => {
+  assert.equal(isUnexpectedScrollUpJumpToTop(16341, 0), true, "单次 -320 上翻 scrollTop 直接跌至 0 必须判为异常跳顶");
+  assert.equal(isUnexpectedScrollUpJumpToTop(16341, 16020), false, "正常上翻约 320px 不得误判为异常跳顶");
+  const mgrScript = buildStorageSeedScript({ theme: "dark", isManager: true, skipIndexedDb: true });
+  assert.match(mgrScript, /elves-manager-theme/, "isManager 种子脚本应写入管理器主题键");
+  assert.doesNotMatch(mgrScript, /elves-web-appearance/, "isManager 分支不得误写工作区外观键");
 });

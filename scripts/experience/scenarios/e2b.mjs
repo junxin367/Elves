@@ -2,16 +2,23 @@
 // E2b② 同步复用同一次回放产出 E23（*-steps 流式不闪）。
 
 import { makeCheckResult } from "../probe.mjs";
-import { SHORT_ANSWER, runRecordedTurnMetrics } from "../replay.mjs";
+import {
+  SHORT_ANSWER,
+  backendOf,
+  buildHistory,
+  loadRecording,
+  openWorkspaceApp,
+  resolveFixturePath,
+  runRecordedTurnInApp,
+  runRecordedTurnMetrics,
+  switchThreadInApp,
+} from "../replay.mjs";
 import { buildStreamNoFlickerResult } from "./turn-plain.mjs";
 
-export async function runE2b({ variant, fixtureName, device, assetRoot, fixturesDir, limits, wantIds = null }) {
-  const want = id => !wantIds || wantIds.has(id);
-  const { metrics, errors } = await runRecordedTurnMetrics({
-    fixtureName,
-    device,
-    assetRoot,
-    fixturesDir,
+const BUNDLE_THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued"];
+
+function buildE2bTurnOptions(variant) {
+  return {
     prepareOpts: {
       text: SHORT_ANSWER,
       splitEnd: variant === "E2b③" ? 150 : null,
@@ -22,9 +29,11 @@ export async function runE2b({ variant, fixtureName, device, assetRoot, fixtures
       endWaitMs: variant === "E2b①" ? 600 : variant === "E2b②" ? 0 : null,
       waitAnswerSettledBeforeEnd: variant === "E2b①",
     },
-    stallGapFrames: limits["E1.stallGapFrames"],
-  });
+  };
+}
 
+function buildE2bVariantResults({ variant, fixtureName, device, metrics, errors, limits, wantIds }) {
+  const want = id => !wantIds || wantIds.has(id);
   const out = [];
   if (want(variant)) {
     const minChars = Math.ceil((metrics.expectedVisibleAnswerChars || 0) * 0.95);
@@ -92,4 +101,73 @@ export async function runE2b({ variant, fixtureName, device, assetRoot, fixtures
   }
 
   return out;
+}
+
+export async function runE2b({ variant, fixtureName, device, assetRoot, fixturesDir, limits, wantIds = null }) {
+  const opts = buildE2bTurnOptions(variant);
+  const { metrics, errors } = await runRecordedTurnMetrics({
+    fixtureName,
+    device,
+    assetRoot,
+    fixturesDir,
+    ...opts,
+    stallGapFrames: limits["E1.stallGapFrames"],
+  });
+  return buildE2bVariantResults({ variant, fixtureName, device, metrics, errors, limits, wantIds });
+}
+
+/** 验收修复（Neon P2 / 阶段 1 返工 F12）：同录制同端的 E2b 变体共用一个浏览器内不同独立会话，省去重复冷启浏览器且不减检查项。 */
+export async function runE2bBundle({ fixtureName, device, entries, assetRoot, fixturesDir, limits }) {
+  if (!entries.length) return [];
+  if (entries.length === 1) {
+    return runE2b({ variant: entries[0].variant, fixtureName, device, assetRoot, fixturesDir, limits, wantIds: entries[0].wantIds });
+  }
+  const mobile = device === "手机";
+  const raw = loadRecording(resolveFixturePath(fixturesDir, fixtureName));
+  const backend = backendOf(raw.threadId);
+  const historyMap = {};
+  const threadIds = entries.map((_, idx) => BUNDLE_THREAD_IDS[idx]);
+  for (let i = 0; i < threadIds.length; i += 1) {
+    historyMap[threadIds[i]] = buildHistory(12, { prefix: `e2b${i}` });
+  }
+  const app = await openWorkspaceApp({
+    assetRoot,
+    history: historyMap,
+    startThread: threadIds[0],
+    mobile,
+    desktop: !mobile,
+    width: mobile ? 390 : 1440,
+    height: mobile ? 844 : 1000,
+    cpu: 1,
+    patchState: base => {
+      const threads = { ...base.threads };
+      for (const tid of threadIds) {
+        if (threads[tid]) threads[tid] = { ...threads[tid], backend, instanceId: `${backend}:local` };
+      }
+      return { threads };
+    },
+  });
+
+  try {
+    const out = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const { variant, wantIds } = entries[i];
+      const tid = threadIds[i];
+      if (i > 0) await switchThreadInApp(app.cdp, tid, 200);
+      const opts = buildE2bTurnOptions(variant);
+      const { metrics, errors } = await runRecordedTurnInApp({
+        app,
+        raw,
+        threadId: tid,
+        baseHistory: historyMap[tid],
+        turnId: `live-e2b-${i}`,
+        ...opts,
+        stallGapFrames: limits["E1.stallGapFrames"],
+      });
+      out.push(...buildE2bVariantResults({ variant, fixtureName, device, metrics, errors, limits, wantIds }));
+    }
+    return out;
+  } finally {
+    await app.close();
+  }
 }

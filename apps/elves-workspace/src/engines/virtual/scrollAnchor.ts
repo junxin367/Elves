@@ -110,6 +110,8 @@ export interface ScrollAnchorScrollInput {
   readonly scrollHeight: number;
   readonly clientHeight: number;
   readonly nowMs?: number;
+  /** 阶段 1（1-5）：本次 scroll 是否由明确的用户滚动交互触发（拖拽滚动条、触屏拖拽/惯性、划词拖边、键盘切焦点等） */
+  readonly userInitiated?: boolean;
 }
 
 export interface ScrollAnchorViewportMetricsInput {
@@ -395,7 +397,10 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
 
   const wasFollowing = rt.autoFollow;
   const prevClamped = rt.lastScrollTop === null ? clampedScrollTop : Math.max(0, Math.min(maxScrollTop, rt.lastScrollTop));
-  const scrollingUp = rt.lastScrollTop !== null && clampedScrollTop < prevClamped - SCROLL_DIRECTION_EPSILON_PX;
+  const rawScrollingUp = rt.lastScrollTop !== null && clampedScrollTop < prevClamped - SCROLL_DIRECTION_EPSILON_PX;
+  // 阶段 1（1-5）：处于跟随态时，滚动位置变小但并非用户操作（如标签页推栏/宽度变化/换行/草稿增高导致浏览器钳低 scrollTop）须继续跟随；
+  // 滚轮、触摸、方向键/翻页键与消息导航通过专用入口提前解除跟随，滚动条拖拽/触屏惯性/划词拖边/键盘切焦点通过 userInitiated=true 解除。
+  const scrollingUp = rawScrollingUp && (!wasFollowing || input.userInitiated === true);
   const scrollingDown = rt.lastScrollTop !== null && clampedScrollTop > prevClamped + SCROLL_DIRECTION_EPSILON_PX;
   rt.lastScrollTop = clampedScrollTop;
 

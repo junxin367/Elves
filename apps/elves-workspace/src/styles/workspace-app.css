@@ -9,10 +9,12 @@
 @import "./motion-conversation.css";
 @source "..";
 
-/* OPT-025：注册可逐帧插值的左右真实网格轨道长度变量，确保独立构建与内嵌加载均支持 @property 平滑过渡。 */
+/* OPT-025：注册可逐帧插值的左右真实网格轨道长度变量，确保独立构建与内嵌加载均支持 @property 平滑过渡。
+ * --workspace-reader-track 仅用于 .workspace 自身网格轨道且无子元素依赖继承，设 inherits: false 避免推栏每帧向下级联重算千余子元素样式；
+ * --sidebar-layout-width 由子元素 .workspace .conversation 中线公式依赖，须保持 inherits: true。 */
 @property --workspace-reader-track {
   syntax: "<length>";
-  inherits: true;
+  inherits: false;
   initial-value: 0px;
 }
 
@@ -313,52 +315,66 @@
   margin-block: 0;
 }
 
-/* 用户要求（2026-12-24 · 方案二）：统一上下文压缩行在不同场景下的外围间距，且不影响会话内容、非压缩事件行与普通轮次留白。
+/* 用户要求（2026-12-24 · 方案二；阶段 1-11 扩大到所有同款横线）：统一上下文压缩行、模型变更行、目标已完成行及同类系统横线的外围间距，且不影响普通轮次留白。
  * - 放在未分层区域以压过 Tailwind utilities 且严格零 !important、零负外边距、零 :has()（兼容旧版 Android WebView）；
- * - 紧邻压缩行的一侧由 data-compaction-edge 归零邻居外围留白，最终间距由 [data-role="compaction-row"] 单源承载：
- *   regular=16px（视觉净距约 22~24px），action-bar=桌面 12px / 手机或触屏 8px（同步 --control-inline-size 28↔32px，抵消底栏 6/8px 透明留白得 23.75px），
+ * - 紧邻事件横线的一侧由 data-compaction-edge 归零邻居外围留白，最终间距由 [data-role="compaction-row"] / [data-role="transcript-event-row"] 单源承载：
+ *   regular=16px（桌面可见净距 22px / 手机 24px），action-bar=桌面 10px / 手机或触屏 8px（按 16 - (--control-inline-size - 16)/2 同步 28↔32px，抵消底栏 6/8px 透明留白使上下可见净距一致 ≤1px），
  *   load-button=8px（配合顶部/断层加载按钮 my-2 8px 得 16px），error=20px（无框报错文字多留 4px 喘息），none=0px（连续事件或无按钮的会话首尾）；
  *   ActivityGroup 收起态 .activity-body 不渲染，展开态由下方规则清零末项底边距，确保收起/展开均为 16px。
- * - 同步核对：MainTranscriptKeepAlivePool.tsx（resolveCompactionRowSpacing）、ConversationMessageRow.tsx、ConversationPaneParts.tsx、tokens.css。 */
-[data-role="compaction-row"] {
+ * - 同步核对：MainTranscriptKeepAlivePool.tsx（resolveCompactionRowSpacing）、TranscriptEventLine.tsx、ConversationMessageRow.tsx、ConversationPaneParts.tsx、tokens.css。 */
+[data-role="compaction-row"],
+[data-role="transcript-event-row"] {
   padding-top: 16px;
   padding-bottom: 16px;
 }
 
-[data-role="compaction-row"] > .transcript-event {
+[data-role="compaction-row"] > .transcript-event,
+[data-role="transcript-event-row"] .transcript-event {
   margin-block: 0;
 }
 
-[data-role="compaction-row"][data-compaction-pad-top="none"] {
+[data-role="transcript-event-row"] > div {
+  padding-block: 0;
+}
+
+[data-role="compaction-row"][data-compaction-pad-top="none"],
+[data-role="transcript-event-row"][data-compaction-pad-top="none"] {
   padding-top: 0;
 }
 
-[data-role="compaction-row"][data-compaction-pad-top="action-bar"] {
-  padding-top: 12px;
+[data-role="compaction-row"][data-compaction-pad-top="action-bar"],
+[data-role="transcript-event-row"][data-compaction-pad-top="action-bar"] {
+  padding-top: 10px;
 }
 
-[data-role="compaction-row"][data-compaction-pad-top="load-button"] {
+[data-role="compaction-row"][data-compaction-pad-top="load-button"],
+[data-role="transcript-event-row"][data-compaction-pad-top="load-button"] {
   padding-top: 8px;
 }
 
-[data-role="compaction-row"][data-compaction-pad-top="error"] {
+[data-role="compaction-row"][data-compaction-pad-top="error"],
+[data-role="transcript-event-row"][data-compaction-pad-top="error"] {
   padding-top: 20px;
 }
 
-[data-role="compaction-row"][data-compaction-pad-bottom="none"] {
+[data-role="compaction-row"][data-compaction-pad-bottom="none"],
+[data-role="transcript-event-row"][data-compaction-pad-bottom="none"] {
   padding-bottom: 0;
 }
 
-[data-role="compaction-row"][data-compaction-pad-bottom="load-button"] {
+[data-role="compaction-row"][data-compaction-pad-bottom="load-button"],
+[data-role="transcript-event-row"][data-compaction-pad-bottom="load-button"] {
   padding-bottom: 8px;
 }
 
-[data-role="compaction-row"][data-compaction-pad-bottom="error"] {
+[data-role="compaction-row"][data-compaction-pad-bottom="error"],
+[data-role="transcript-event-row"][data-compaction-pad-bottom="error"] {
   padding-bottom: 20px;
 }
 
 @media (hover: none), (pointer: coarse), (max-width: 760px) {
-  [data-role="compaction-row"][data-compaction-pad-top="action-bar"] {
+  [data-role="compaction-row"][data-compaction-pad-top="action-bar"],
+  [data-role="transcript-event-row"][data-compaction-pad-top="action-bar"] {
     padding-top: 8px;
   }
 }

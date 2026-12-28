@@ -258,10 +258,10 @@ export const PARITY_CUSTOM_THEME_PALETTES = Object.freeze({
   }),
 });
 
-export function buildStorageSeedScript({ theme = "light", customBackgroundDataUrl = "", isManager = false } = {}) {
+export function buildStorageSeedScript({ theme = "light", customBackgroundDataUrl = "", isManager = false, skipIndexedDb = false } = {}) {
   if (isManager) {
     const mgrTheme = theme === "dark" || theme === "custom-theme-dark" ? "dark" : "light";
-    return `(async () => {
+    return `(${skipIndexedDb ? "" : "async "}() => {
       localStorage.clear();
       localStorage.setItem("elves-manager-theme", ${JSON.stringify(mgrTheme)});
       return true;
@@ -309,6 +309,15 @@ export function buildStorageSeedScript({ theme = "light", customBackgroundDataUr
     },
     sessionFilter: "all",
   };
+  if (skipIndexedDb) {
+    return `(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    localStorage.setItem("elves-web-appearance", ${JSON.stringify(JSON.stringify(appearanceRecord))});
+    localStorage.setItem("elves-has-remote-background-v1", ${JSON.stringify(isCustomBg ? "1" : "0")});
+    return true;
+  })()`;
+  }
   return `(async () => {
     localStorage.clear();
     sessionStorage.clear();

@@ -20,6 +20,9 @@ import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const { captureFirstVisibleRowAnchor, computeCenteredScrollTopForElement, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } =
   await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
+const { createUserScrollInteractionTracker, isPointAboveVerticalScrollbarThumb, isVerticalScrollbarPointerDown, shouldClearUpwardMomentum } =
+  await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/userScrollInteraction.ts");
+const { hasVisibleStreamingAnswerText } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityStreamModel.ts");
 
 test("scrollAnchor: 导出阈值常量与 Elves 产品规范真源 100% 一致", () => {
   assert.equal(MAX_SCROLL_SHRINK_BUFFER_PX, 160);
@@ -173,7 +176,8 @@ test("scrollAnchor: ResponseSpacer 收缩吸收上限 min(floor(35%), 160px)、�
 
   // 贴底时 scrollHeight = 1120 + 80 = 1200, scrollTop = 700
   trimCtrl.onScroll({ scrollTop: 700, scrollHeight: 1200, clientHeight: 500, nowMs: 10 });
-  // 上滑 30.7px 到 scrollTop = 669.3 => belowViewport = 30.7 => 向下取整裁减 30px，剩余 50px
+  // 先模拟用户滚轮/触摸上滑意图，再改滚动位置：上滑 30.7px 到 scrollTop = 669.3 => belowViewport = 30.7 => 向下取整裁减 30px，剩余 50px
+  trimCtrl.onUserScrollIntent("up");
   const trimRes = trimCtrl.onScroll({ scrollTop: 669.3, scrollHeight: 1200, clientHeight: 500, nowMs: 20 });
   assert.equal(trimRes.scrollingUp, true);
   assert.equal(trimRes.trimmedBufferPx, 30);
@@ -532,7 +536,6 @@ test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer �
   assert.match(transcriptSource, /readRealContentHeight/, "onContentResize 与 onScroll 必须统一使用 el.scrollHeight 坐标系");
   assert.match(transcriptSource, /var\(--messages-shrink-buffer,\s*0px\)/, "ResponseSpacer 必须直接消费 --messages-shrink-buffer 消除 1 帧脱节");
   assert.doesNotMatch(transcriptSource, /isVerticalScrollbarPointerDown[\s\S]{0,120}onUserScrollIntent\("up"\)/, "点击滚动条不得无条件按上滑解锁");
-  assert.match(transcriptSource, /isVerticalScrollbarPointerDown[\s\S]{0,120}clearProgrammaticScroll\(\)/, "点击滚动条应解除程序抑制交由真实 scroll 方向判定");
 
   const sidebarListSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedSidebarList.tsx"), "utf8");
   assert.doesNotMatch(sidebarListSource, /<button[\s\S]{0,220}role="option"/, "侧栏行容器不得使用 <button role=option> 引发嵌套交互控件违规");
@@ -686,6 +689,7 @@ test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preser
 
   try {
     let scrollHeight = 2000;
+    let row1Height = 200;
     const scrollEl = {
       isConnected: true,
       scrollTop: 1400,
@@ -699,9 +703,13 @@ test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preser
     };
     const row1 = {
       isConnected: true,
+      get offsetHeight() {
+        return row1Height;
+      },
       hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : null),
-      getBoundingClientRect: () => ({ top: 100, bottom: 300, left: 0, right: 900, width: 900, height: 200 }),
+      getAttribute: name =>
+        name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : name === "data-row-role" ? "assistant" : name === "data-row-streaming" ? "true" : null,
+      getBoundingClientRect: () => ({ top: 100, bottom: 100 + row1Height, left: 0, right: 900, width: 900, height: row1Height }),
     };
     const listEl = { isConnected: true, clientWidth: 900, children: [row1], querySelector: () => null };
     const controller = createScrollAnchorController({ initialAutoFollow: true });
@@ -714,10 +722,11 @@ test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preser
 
     executor.attach();
     executor.observeRow(row1);
-    // 先形成 50px 收缩缓冲
+    // 先形成 50px 收缩缓冲（首次测量后，正在输出行真实高度同步缩减 50px）
     scrollHeight = 1950;
     roCallback([{ target: row1 }]);
     scrollHeight = 1900;
+    row1Height = 150;
     roCallback([{ target: row1 }]);
     assert.equal(controller.getState().shrinkBufferPx, 50);
     const beforeExpandTop = scrollEl.scrollTop;
@@ -809,6 +818,7 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     let scrollHeight = 2000;
     let clientWidth = 900;
     let rowTopDoc = 500;
+    let row1Height = 200;
     const appliedBuffers = [];
     const scrollEl = {
       isConnected: true,
@@ -834,11 +844,15 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
     };
     const row1 = {
       isConnected: true,
+      get offsetHeight() {
+        return row1Height;
+      },
       hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : null),
+      getAttribute: name =>
+        name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : name === "data-row-role" ? "assistant" : name === "data-row-streaming" ? "true" : null,
       getBoundingClientRect() {
         const top = rowTopDoc - scrollEl.scrollTop;
-        return { top, bottom: top + 200, left: 0, right: clientWidth, width: clientWidth, height: 200 };
+        return { top, bottom: top + row1Height, left: 0, right: clientWidth, width: clientWidth, height: row1Height };
       },
     };
     const listEl = {
@@ -867,12 +881,14 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
 
     // 1) 新挂载行首次测量差回缩：不吸收进收缩缓冲，但保持贴底
     scrollHeight = 1940;
+    row1Height = 200;
     roCallback([{ target: row1 }]);
     assert.equal(controller.getState().shrinkBufferPx, 0, "首次测量行回缩不得吸收进收缩缓冲");
     assert.equal(scrollEl.scrollTop, 1340, "跟随模式下必须同步贴底");
 
-    // 2) 已测量行在流式输出中再次变矮：按规则吸收进收缩缓冲
+    // 2) 已测量行在流式输出中再次变矮（行真实高度同步缩减 60px）：按规则吸收进收缩缓冲
     scrollHeight = 1880;
+    row1Height = 140;
     roCallback([{ target: row1 }]);
     assert.equal(controller.getState().shrinkBufferPx, 60, "流式态已测量行变矮应吸收 60px 收缩缓冲");
 
@@ -1015,80 +1031,18 @@ test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高
 });
 
 test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 拉回，并支持 syncBaseline 指定目标行锚定", () => {
-  const prevHtmlElement = globalThis.HTMLElement;
-  const prevResizeObserver = globalThis.ResizeObserver;
-  let roCallback = null;
-  globalThis.HTMLElement = Object;
-  globalThis.ResizeObserver = class {
-    constructor(cb) {
-      roCallback = cb;
-    }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-
-  try {
-    let scrollHeight = 20000;
-    const clientHeight = 800;
-    let scrollTop = 0;
+  withMockAnchorEnv({ width: 900, height: 800, initialTop: 0, initialHeight: 20000 }, env => {
     let row0TopDoc = 72;
     let targetTopDoc = 14800;
-    const targetHeight = 160;
-    const scrollEl = {
-      isConnected: true,
-      clientWidth: 900,
-      clientHeight,
-      get scrollHeight() {
-        return scrollHeight;
-      },
-      get scrollTop() {
-        return scrollTop;
-      },
-      set scrollTop(v) {
-        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
-      },
-      style: { setProperty() {}, removeProperty() {} },
-      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 900, width: 900, height: clientHeight }),
-    };
-    const row0 = {
-      isConnected: true,
-      hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? "0" : name === "data-row-id" ? "row-0" : null),
-      getBoundingClientRect: () => ({
-        top: row0TopDoc - scrollTop,
-        bottom: row0TopDoc + 120 - scrollTop,
-        left: 0,
-        right: 900,
-        width: 900,
-        height: 120,
-      }),
-    };
-    const targetRow = {
-      isConnected: true,
-      hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? "81" : name === "data-row-id" ? "row-target" : null),
-      getBoundingClientRect: () => ({
-        top: targetTopDoc - scrollTop,
-        bottom: targetTopDoc + targetHeight - scrollTop,
-        left: 0,
-        right: 900,
-        width: 900,
-        height: targetHeight,
-      }),
-    };
-    const listEl = {
-      isConnected: true,
-      clientWidth: 900,
-      children: [row0, targetRow],
-      querySelector: () => null,
-    };
+    const row0 = env.buildNode(0, "row-0", () => row0TopDoc, 120);
+    const targetRow = env.buildNode(81, "row-target", () => targetTopDoc, 160);
+    const listEl = { isConnected: true, clientWidth: 900, children: [row0, targetRow], querySelector: () => null };
 
     const controller = createScrollAnchorController({ initialAutoFollow: false });
     let resizeHookCalls = 0;
     const executor = createTranscriptAnchorExecutor({
       controller,
-      getScrollEl: () => scrollEl,
+      getScrollEl: () => env.scroller,
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 90, isStreamingOrRunning: false }),
       onProgrammaticNavResize: () => {
@@ -1102,21 +1056,21 @@ test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-0", topOffsetPx: 72 });
 
     // 验证居中公式与贴顶/贴底钳位
-    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 14480);
+    assert.equal(computeCenteredScrollTopForElement(env.scroller, targetRow), 14480);
     targetTopDoc = 40;
-    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 0);
+    assert.equal(computeCenteredScrollTopForElement(env.scroller, targetRow), 0);
     targetTopDoc = 19950;
-    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 19200);
+    assert.equal(computeCenteredScrollTopForElement(env.scroller, targetRow), 19200);
     targetTopDoc = 14800;
 
     // 发起编程式跳转：滚到目标消息居中处 14480，即使 row-0 仍留在 DOM，RO 也绝不能把 scrollTop 拽回 0
     controller.beginProgrammaticNavigation({ smooth: false, durationMs: 600 });
     executor.clearReadingAnchor();
-    scrollEl.scrollTop = 14480;
-    scrollHeight = 20500;
-    roCallback([{ target: listEl }]);
+    env.scroller.scrollTop = 14480;
+    env.setTotalHeight(20500);
+    env.triggerResize([{ target: listEl }]);
     assert.equal(resizeHookCalls, 1, "编程式跳转期间 RO 应调用 onProgrammaticNavResize 推进目标收敛");
-    assert.equal(scrollEl.scrollTop, 14480, "编程式跳转期间绝不能被陈旧 readingAnchor 拉回原位置 0");
+    assert.equal(env.scroller.scrollTop, 14480, "编程式跳转期间绝不能被陈旧 readingAnchor 拉回原位置 0");
     assert.equal(executor.getReadingAnchor(), null, "未显式 syncBaseline 前不得误抓过渡态第 0 行");
 
     // 居中完成后锁定目标行本身作为 readingAnchor（即使仍在 160ms 保护期内，RO 也不得清空该目标锚点）；
@@ -1125,22 +1079,17 @@ test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-target", topOffsetPx: 320 });
     row0TopDoc = 72;
     targetTopDoc = 15300;
-    scrollHeight = 21000;
-    roCallback([{ target: listEl }]);
-    assert.equal(scrollEl.scrollTop, 14980, "编程式跳转保护期内上方未测量行变高后须继续维持刚居中的目标行纹丝不动");
+    env.setTotalHeight(21000);
+    env.triggerResize([{ target: listEl }]);
+    assert.equal(env.scroller.scrollTop, 14980, "编程式跳转保护期内上方未测量行变高后须继续维持刚居中的目标行纹丝不动");
     controller.clearProgrammaticNavigation();
     targetTopDoc = 15700;
-    scrollHeight = 21400;
-    roCallback([{ target: listEl }]);
-    assert.equal(scrollEl.scrollTop, 15380, "保护期结束后上方行变高仍须维持刚居中的目标行纹丝不动");
+    env.setTotalHeight(21400);
+    env.triggerResize([{ target: listEl }]);
+    assert.equal(env.scroller.scrollTop, 15380, "保护期结束后上方行变高仍须维持刚居中的目标行纹丝不动");
 
     executor.dispose();
-  } finally {
-    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
-    else globalThis.HTMLElement = prevHtmlElement;
-    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
-    else globalThis.ResizeObserver = prevResizeObserver;
-  }
+  });
 });
 
 test("2026-12-21 回归：useTranscriptSessionEffects 显式接收 cancelPendingJumpRef，杜绝发送消息 userSendSignal 递增抛出 ReferenceError 卸载 #root", () => {
@@ -1367,11 +1316,12 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
     });
     executor.attach();
 
-    // A) 先在 follow 态触发一次贴底写入（记录 lastProgrammaticScrollTop=8200），随后未调 onUserScrollIntent 直接脱附触发 onUserScrollSettled：
+    // A) 先在 follow 态触发一次贴底写入（记录 lastProgrammaticScrollTop=8200），随后用户上滑脱附（不调 executor.onUserScrollIntent）触发 onUserScrollSettled：
     //    由于此时 readingAnchor 仍为 null，绝不能因 scrollTop===lastProgrammaticScrollTop 跳过首次锚点捕获
     scrollTop = 8100;
     roCallback([{ target: listEl }]);
     assert.equal(scrollTop, 8200);
+    ctrl.onUserScrollIntent("up");
     ctrl.onScroll({ scrollTop: 4300, scrollHeight, clientHeight, nowMs: 2000 });
     scrollTop = 8200;
     r19DocTop = 7950;
@@ -1442,14 +1392,23 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
   let triggerRo = null;
   let topPx = initialTop;
   let totalH = initialHeight;
+  const observed = new Set();
+  let disconnectCount = 0;
   globalThis.HTMLElement = Object;
   globalThis.ResizeObserver = class {
     constructor(cb) {
       triggerRo = cb;
     }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
+    observe(target) {
+      observed.add(target);
+    }
+    unobserve(target) {
+      observed.delete(target);
+    }
+    disconnect() {
+      disconnectCount += 1;
+      observed.clear();
+    }
   };
   const scroller = {
     isConnected: true,
@@ -1480,6 +1439,8 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
     fn({
       scroller,
       buildNode,
+      observed,
+      getDisconnectCount: () => disconnectCount,
       getTop: () => topPx,
       setTop: next => {
         topPx = next;
@@ -1615,8 +1576,9 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   assert.equal(settledNarrowEcho.state.autoFollow, true);
   assert.equal(settledNarrowEcho.state.showJumpToBottom, false);
 
+  multiEchoCtrl.onUserScrollIntent("up");
   const realUserMomentum = multiEchoCtrl.onScroll({ scrollTop: 3710, scrollHeight: 5150, clientHeight: 700, nowMs: 1035 });
-  assert.equal(realUserMomentum.isProgrammatic, false, "偏离全部程序目标 >1.5px 的真实上滑惯性必须立即放行");
+  assert.equal(realUserMomentum.isProgrammatic, false, "用户滚轮/触摸上滑后必须立即放行并脱附");
   assert.equal(realUserMomentum.scrollingUp, true);
   assert.equal(realUserMomentum.state.autoFollow, false);
 
@@ -1670,7 +1632,7 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   assert.match(rootAppSrc, /useLayoutEffect\(\(\) => \{\s*if \(useReaderStore\.getState\(\)\.activeScopeKey !== activeScopeKey\)/);
   assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*if \(!active\) return;\s*anchorExecutor\.attach\(\);\s*\}, \[active, anchorExecutor, itemsLength\]\);/);
   assert.match(vtSrc, /const autoFollow = state\.autoFollow && \(distanceFromBottom <= BOTTOM_SNAP_THRESHOLD_PX \|\| uncompensatedGrowthOnly\);/);
-  assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*onAfterScroll\(el\);\s*\}/);
+  assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*latestScrollCallbacksRef\.current\.onAfterScroll\(el\);\s*\}/);
 });
 
 test("2026-12-22 S5 回归：跨行划词选区按稳定行键（startKey/endKey）追踪，顶部 prepend 加载更早历史后仍保活原选区行不丢失", () => {
@@ -1719,4 +1681,591 @@ test("2026-12-22 S8 回归：非 scroll 高度变化（如 Mermaid 源码切回�
     assert.equal(env.scroller.scrollTop, 3490);
     exec.dispose();
   });
+});
+
+test("阶段 1（1-5）：处于跟随态时没有用户操作导致 scrollTop 变小仍继续跟随；用户滚动条拖拽向上才解除跟随", () => {
+  const ctrl = createScrollAnchorController({ initialAutoFollow: true });
+  ctrl.onScroll({ scrollTop: 1400, scrollHeight: 2000, clientHeight: 600, nowMs: 100 });
+  assert.equal(ctrl.getState().autoFollow, true);
+
+  // 非用户操作（如宽度变化/换行/输入框增高导致 scrollTop 相对上一次变小，例如 1400 -> 1250）：继续跟随，不误脱附
+  const layoutClamp = ctrl.onScroll({ scrollTop: 1250, scrollHeight: 2000, clientHeight: 600, nowMs: 500 });
+  assert.equal(layoutClamp.state.autoFollow, true, "没有用户操作时 scrollTop 变小必须继续保持跟随");
+  assert.equal(layoutClamp.scrollingUp, false, "非用户滚动位置变小不应视为用户上滑");
+  assert.equal(ctrl.getLastScrollTop(), 1250);
+
+  // 用户点击/拖拽滚动条未上滑（或向下）：保持跟随
+  const scrollbarDown = ctrl.onScroll({ scrollTop: 1250, scrollHeight: 2000, clientHeight: 600, nowMs: 520, userInitiated: true });
+  assert.equal(scrollbarDown.state.autoFollow, true, "用户点击滚动条未向上移动时应继续保持跟随");
+
+  // 用户拖拽滚动条向上（userInitiated: true 且 scrollTop 变小）：立即解除跟随
+  const scrollbarUp = ctrl.onScroll({ scrollTop: 1080, scrollHeight: 2000, clientHeight: 600, nowMs: 540, userInitiated: true });
+  assert.equal(scrollbarUp.scrollingUp, true, "用户拖拽滚动条向上必须识别为上滑");
+  assert.equal(scrollbarUp.state.autoFollow, false, "用户拖拽滚动条向上必须立即解除跟随");
+});
+
+test("阶段 1（1-4/1-6）：过程步骤/思考提示/文件改动卡收起消失及屏外估算变化不吸收缓冲，仅正在输出回复自身变矮才吸收", () => {
+  withMockAnchorEnv({ width: 900, height: 600, initialTop: 1400, initialHeight: 2000 }, env => {
+    let activityHeight = 260;
+    let editedHeight = 140;
+    let answerHeight = 240;
+    const makeTypedRow = (idx, id, role, getHeight, streaming = false) => ({
+      isConnected: true,
+      get offsetHeight() {
+        return getHeight();
+      },
+      hasAttribute: attr => attr === "data-index",
+      getAttribute: attr =>
+        attr === "data-index"
+          ? String(idx)
+          : attr === "data-row-id"
+            ? id
+            : attr === "data-row-role"
+              ? role
+              : attr === "data-row-streaming"
+                ? streaming
+                  ? "true"
+                  : null
+                : null,
+      getBoundingClientRect: () => ({ top: 100, bottom: 100 + getHeight(), left: 0, right: 900, width: 900, height: getHeight() }),
+    });
+
+    const activityRow = makeTypedRow(0, "t1-activity-1", "activity", () => activityHeight);
+    const thinkingRow = makeTypedRow(1, "t1:pending-thinking", "activity", () => 90);
+    const editedRow = makeTypedRow(2, "t1-edited-files", "edited_files", () => editedHeight);
+    const answerRow = makeTypedRow(3, "t1-ans-1", "assistant", () => answerHeight, true);
+    const list = { isConnected: true, clientWidth: 900, children: [activityRow, thinkingRow, editedRow, answerRow], querySelector: () => null };
+
+    const ctrl = createScrollAnchorController({ initialAutoFollow: true });
+    const exec = createTranscriptAnchorExecutor({
+      controller: ctrl,
+      getScrollEl: () => env.scroller,
+      getListEl: () => list,
+      getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: true }),
+    });
+    exec.attach();
+    for (const r of list.children) exec.observeRow(r);
+    // 首次测量完成，建立所有已挂载行高度基线
+    env.triggerResize(list.children.map(target => ({ target })));
+    assert.equal(ctrl.getState().shrinkBufferPx, 0);
+
+    // 1) 过程步骤自动折叠收起（-220px）：严禁吸收进收缩缓冲
+    activityHeight = 40;
+    env.setTotalHeight(1780);
+    env.triggerResize([{ target: activityRow }]);
+    assert.equal(ctrl.getState().shrinkBufferPx, 0, "过程步骤收起不得吸收进底部收缩缓冲");
+
+    // 2) 思考提示行消失（-90px）：严禁吸收进收缩缓冲
+    list.children = [activityRow, editedRow, answerRow];
+    env.setTotalHeight(1690);
+    env.triggerResize([{ target: list }]);
+    assert.equal(ctrl.getState().shrinkBufferPx, 0, "思考提示消失不得吸收进底部收缩缓冲");
+
+    // 3) 文件改动卡收起（-100px）：严禁吸收进收缩缓冲
+    editedHeight = 40;
+    env.setTotalHeight(1590);
+    env.triggerResize([{ target: editedRow }]);
+    assert.equal(ctrl.getState().shrinkBufferPx, 0, "文件改动卡收起不得吸收进底部收缩缓冲");
+
+    // 4) 屏幕外估算高度变化（scrollHeight 减少 180px，但屏幕上已挂载行高度都没变）：严禁吸收进收缩缓冲（E6）
+    env.setTotalHeight(1410);
+    env.triggerResize([{ target: list }]);
+    assert.equal(ctrl.getState().shrinkBufferPx, 0, "屏幕外消息的估算高度变化不得算作正文变矮");
+
+    // 5) 正在输出的助手回复行自身变矮 60px，同时伴随屏外估算减少 40px（总减 100px）：只吸收回复行自身的 60px
+    answerHeight = 180;
+    env.setTotalHeight(1310);
+    env.triggerResize([{ target: answerRow }]);
+    assert.equal(ctrl.getState().shrinkBufferPx, 60, "只计算正在输出回复行自己变矮的 60px，不把屏外 40px 算入");
+
+    exec.dispose();
+  });
+});
+
+test("阶段 1（1-4 ③）：hasVisibleStreamingAnswerText 过滤孤立 Markdown 标记，直到真正有可见字符才允许撤“正在思考”", () => {
+  assert.equal(hasVisibleStreamingAnswerText(""), false);
+  assert.equal(hasVisibleStreamingAnswerText("   \n\t "), false);
+  assert.equal(hasVisibleStreamingAnswerText("#"), false);
+  assert.equal(hasVisibleStreamingAnswerText("##"), false);
+  assert.equal(hasVisibleStreamingAnswerText("## "), false);
+  assert.equal(hasVisibleStreamingAnswerText("## \n"), false);
+  assert.equal(hasVisibleStreamingAnswerText("**"), false);
+  assert.equal(hasVisibleStreamingAnswerText("```ts"), false);
+  assert.equal(hasVisibleStreamingAnswerText("| "), false);
+  assert.equal(hasVisibleStreamingAnswerText("| --- | --- |"), false);
+  assert.equal(hasVisibleStreamingAnswerText("- "), false);
+  assert.equal(hasVisibleStreamingAnswerText("1. "), false);
+
+  assert.equal(hasVisibleStreamingAnswerText("## 结"), true);
+  assert.equal(hasVisibleStreamingAnswerText("#tag"), true);
+  assert.equal(hasVisibleStreamingAnswerText("- a"), true);
+  assert.equal(hasVisibleStreamingAnswerText("```ts\nconst x = 1"), true);
+  assert.equal(hasVisibleStreamingAnswerText("好"), true);
+});
+
+test("阶段 1（1-5 / E7）：anchorExecutor.detach() 暂停后台观测并保留锚点与行集合，切回 attach() 重新观测并在 W1 贴底", () => {
+  withMockAnchorEnv({ width: 1108, height: 594, initialTop: 8281, initialHeight: 8875 }, env => {
+    const row1 = env.buildNode(1, "r1", () => env.getTop() + 100, 200);
+    const listEl = { isConnected: true, clientWidth: 1108, children: [row1], querySelector: () => null };
+    const ctrl = createScrollAnchorController({ initialAutoFollow: true });
+    const exec = createTranscriptAnchorExecutor({
+      controller: ctrl,
+      getScrollEl: () => env.scroller,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: false }),
+    });
+
+    exec.attach();
+    exec.observeRow(row1);
+    assert.equal(env.observed.has(env.scroller), true);
+    assert.equal(env.observed.has(row1), true);
+
+    // 切入后台：断开 ResizeObserver 观测
+    exec.detach();
+    assert.equal(env.getDisconnectCount(), 1);
+    assert.equal(env.observed.size, 0);
+
+    // 切回前台重新 attach：恢复观测容器和已登记行，并在模拟同帧草稿恢复后通过 W1 精确贴底
+    env.setTop(8181);
+    exec.attach();
+    assert.equal(env.observed.has(env.scroller), true, "切回前台重新 attach 必须重新 observe scrollEl 以触发 W1");
+    assert.equal(env.observed.has(row1), true, "切回前台重新 attach 必须恢复观测既有已登记行");
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(env.getTop(), 8281, "切回前台 W1 回调必须将跟底会话精确拉回 8281（离底 0px）");
+
+    exec.dispose();
+  });
+});
+
+function createMockEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn, opts) {
+      const once = typeof opts === "object" && opts !== null && Boolean(opts.once);
+      let list = listeners.get(type);
+      if (!list) {
+        list = [];
+        listeners.set(type, list);
+      }
+      list.push({ fn, once });
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      listeners.set(
+        type,
+        list.filter(item => item.fn !== fn),
+      );
+    },
+    dispatch(type, event) {
+      const list = [...(listeners.get(type) ?? [])];
+      for (const item of list) {
+        if (item.once) this.removeEventListener(type, item.fn);
+        item.fn(event);
+      }
+    },
+    count(type) {
+      return (listeners.get(type) ?? []).length;
+    },
+  };
+}
+
+function createMockInteractionEnv({ clientHeight = 750, clientWidth = 900, scrollHeight = 14000, scrollTop = 13250 } = {}) {
+  const doc = createMockEventTarget();
+  const win = createMockEventTarget();
+  const elBus = createMockEventTarget();
+  const body = { tagName: "BODY", scrollHeight: 900, clientHeight: 900, scrollTop: 0, parentElement: null };
+  const documentElement = { tagName: "HTML", scrollHeight: 900, clientHeight: 900, scrollTop: 0, parentElement: null };
+  doc.body = body;
+  doc.documentElement = documentElement;
+
+  const containedNodes = new Set();
+  const el = {
+    scrollTop,
+    scrollHeight,
+    clientHeight,
+    clientWidth,
+    contains: node => node === el || containedNodes.has(node),
+    addEventListener: (type, fn, opts) => elBus.addEventListener(type, fn, opts),
+    removeEventListener: (type, fn) => elBus.removeEventListener(type, fn),
+    getBoundingClientRect: () => ({ top: 0, bottom: el.clientHeight, left: 0, right: el.clientWidth, width: el.clientWidth, height: el.clientHeight }),
+  };
+
+  const makeNode = (extra = {}) => {
+    const node = { closest: () => null, parentElement: body, ...extra };
+    return node;
+  };
+  const insideText = makeNode({ parentElement: el });
+  const insideLink = makeNode({ parentElement: el, closest: sel => (sel.includes("a[href]") ? {} : null) });
+  const insideInput = makeNode({ parentElement: el, closest: sel => (sel.includes("textarea") ? {} : null) });
+  const outsideInput = makeNode({ parentElement: body, closest: sel => (sel.includes("input") ? {} : null) });
+  const outsideButton = makeNode({ parentElement: body });
+  const sidebarScroller = {
+    tagName: "DIV",
+    scrollHeight: 2000,
+    clientHeight: 600,
+    scrollTop: 500,
+    parentElement: body,
+    dataset: { scrollBoundary: "true" },
+  };
+  const sidebarItem = makeNode({ parentElement: sidebarScroller });
+  containedNodes.add(insideText);
+  containedNodes.add(insideLink);
+  containedNodes.add(insideInput);
+
+  return { doc, win, el, elBus, body, insideText, insideLink, insideInput, outsideInput, outsideButton, sidebarItem };
+}
+
+test("阶段 1 返工（F5）：useTranscriptScrollListeners 经 ref 读取易变回调，回调引用变化时不重建监听并在恢复跟随时同步清惯性", () => {
+  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const fnStart = vtSrc.indexOf("function useTranscriptScrollListeners(");
+  assert.ok(fnStart > 0, "须能定位 useTranscriptScrollListeners 定义");
+  const fnEnd = vtSrc.indexOf("\nconst MAX_LIVE_MEASURED_SIZES", fnStart);
+  assert.ok(fnEnd > fnStart, "须能定位 useTranscriptScrollListeners 结束位置");
+  const hookBody = vtSrc.slice(fnStart, fnEnd);
+
+  assert.match(
+    hookBody,
+    /const latestScrollCallbacksRef = useRef\(\{\s*maybeTriggerTopLoadOlder,\s*onAfterScroll\s*\}\);\s*useLayoutEffect\(\(\) => \{\s*latestScrollCallbacksRef\.current = \{\s*maybeTriggerTopLoadOlder,\s*onAfterScroll\s*\};\s*\},\s*\[maybeTriggerTopLoadOlder,\s*onAfterScroll\]\);/,
+    "maybeTriggerTopLoadOlder 与 onAfterScroll 必须经 useLayoutEffect 同步到 latestScrollCallbacksRef（避免 render 写 ref 触发 React Compiler bailout）",
+  );
+  assert.match(hookBody, /latestScrollCallbacksRef\.current\.onAfterScroll\(el\);/, "handleScroll 须通过 ref 调用最新 onAfterScroll");
+  assert.match(
+    hookBody,
+    /latestScrollCallbacksRef\.current\.maybeTriggerTopLoadOlder\(el,\s*result\.isProgrammatic,\s*result\.scrollingUp\);/,
+    "handleScroll 须通过 ref 调用最新 maybeTriggerTopLoadOlder",
+  );
+
+  // 提取主 useEffect 的依赖数组，严格验证易变回调不在依赖中，防流式输出时监听每秒重建丢失滚动条/划词/惯性状态
+  const effectStart = hookBody.indexOf("useEffect(() => {");
+  assert.ok(effectStart > 0, "须能定位主监听 useEffect");
+  const effectBody = hookBody.slice(effectStart);
+  const depsMatch = effectBody.match(/\}\s*,\s*\[([^[\]]*)\]\s*\);\s*\}\s*$/);
+  assert.ok(depsMatch, "须匹配到 useTranscriptScrollListeners 末尾 useEffect 依赖数组");
+  const deps = depsMatch[1]
+    .split(",")
+    .map(s => s.trim())
+    .filter(Boolean);
+  assert.ok(deps.includes("controller"), "主监听 useEffect 依赖数组应包含 controller");
+  assert.equal(deps.includes("maybeTriggerTopLoadOlder"), false, "maybeTriggerTopLoadOlder 不得进入监听 useEffect 依赖数组");
+  assert.equal(deps.includes("onAfterScroll"), false, "onAfterScroll 不得进入监听 useEffect 依赖数组");
+  assert.match(hookBody, /const unsubscribeFollow = controller\.subscribe\(/, "须在监听内订阅 controller 状态恢复跟随同步清惯性");
+  assert.match(hookBody, /interactionTracker\.isUserInitiatedOnScroll\(/, "handleScroll 须先只读查询用户滚动意图");
+  assert.match(hookBody, /interactionTracker\.settleScrollEvent\(result\);/, "handleScroll 须在 controller.onScroll 结算后再清理一次性标记");
+  assert.match(hookBody, /shouldClearUpwardMomentum\(/, "handleScroll 须经 shouldClearUpwardMomentum 清理结束的触屏向上惯性");
+});
+
+test("阶段 1 返工（F5）：中键自动滚动、划词拖动、焦点不在正文时翻页键、页面查找（Ctrl+F/Ctrl+G/F3）与后台槽位隔离", () => {
+  const env = createMockInteractionEnv();
+  const tracker = createUserScrollInteractionTracker({
+    el: env.el,
+    getLastScrollTop: () => env.el.scrollTop,
+    onKeyboardFocusScrollUp: () => {},
+    doc: env.doc,
+    win: env.win,
+  });
+  const idleTouch = { isTouchActive: false, touchMovedVertically: false, momentumDir: 0 };
+
+  // 1) 中键自动滚动：正文内中键点击启动 -> 多次 scroll 保持 userInitiated -> 点击左键或按键或再次中键或 window blur 结束
+  env.doc.dispatch("pointerdown", { button: 1, target: env.insideText, offsetX: 100, offsetY: 100 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, "正文内中键自动滚动期间应标记 userInitiated=true");
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, "中键自动滚动持续多帧应继续保持 userInitiated=true");
+  env.doc.dispatch("pointerdown", { button: 0, target: env.outsideButton, offsetX: 10, offsetY: 10 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "文档任意左键点击后中键自动滚动结束");
+
+  // 再次中键切换关闭与链接排除、window blur 清理
+  env.doc.dispatch("pointerdown", { button: 1, target: env.insideLink, offsetX: 100, offsetY: 100 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "中键点击链接打开标签不应误判为自动滚动");
+  env.doc.dispatch("pointerdown", { button: 1, target: env.insideText, offsetX: 100, offsetY: 100 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true);
+  env.doc.dispatch("pointerdown", { button: 1, target: env.insideText, offsetX: 100, offsetY: 100 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "再次中键点击应关闭自动滚动");
+  env.doc.dispatch("pointerdown", { button: 1, target: env.insideText, offsetX: 100, offsetY: 100 });
+  env.win.dispatch("blur", {});
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "窗口失焦应结束中键自动滚动");
+
+  // 2) 划词拖到上边缘：左键鼠标按下正文移动 >= 3px 进入 selectionDragging，松手后清理；触屏 pointerType="touch" 不误进划词态
+  const touchDown = { button: 0, pointerType: "touch", target: env.insideText, offsetX: 120, offsetY: 200, clientX: 120, clientY: 200 };
+  env.doc.dispatch("pointerdown", touchDown);
+  assert.equal(tracker.onPointerDown(touchDown), "other", "触屏 pointerdown 不应误走桌面左键划词追踪");
+  env.win.dispatch("pointermove", { clientX: 120, clientY: 160 });
+  assert.equal(
+    tracker.isUserInitiatedOnScroll({ isTouchActive: true, touchMovedVertically: true, momentumDir: 1 }),
+    false,
+    "触屏明确向下滑回底（momentumDir=1）时不得误判为上翻用户操作",
+  );
+  assert.equal(
+    tracker.isUserInitiatedOnScroll({ isTouchActive: true, touchMovedVertically: true, momentumDir: -1 }),
+    true,
+    "触屏向上拖动（momentumDir=-1）应标记 userInitiated=true",
+  );
+
+  const selectDown = { button: 0, pointerType: "mouse", target: env.insideText, offsetX: 120, offsetY: 200, clientX: 120, clientY: 200 };
+  env.doc.dispatch("pointerdown", selectDown);
+  assert.equal(tracker.onPointerDown(selectDown), "content");
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "未拖动且无选区时不误触发");
+  env.win.dispatch("pointermove", { clientX: 120, clientY: 194 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, "左键划词拖动 >= 3px 后应标记 userInitiated=true");
+  env.win.dispatch("pointerup", {});
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "划词松手后应清掉 selectionDragging");
+
+  // 3) 焦点不在正文时按翻页键（PageUp / Home / ArrowUp / Shift+Space）：真实上翻消费后清零；排除输入框、正文内与独立可滚子容器
+  for (const keyEvent of [
+    { key: "PageUp", target: env.body },
+    { key: "Home", target: env.body },
+    { key: "ArrowUp", target: env.outsideButton },
+    { key: " ", shiftKey: true, target: env.body },
+  ]) {
+    env.doc.dispatch("keydown", keyEvent);
+    assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, `失焦按 ${keyEvent.key} 应识别为 userInitiated=true`);
+    tracker.settleScrollEvent({ isProgrammatic: false, scrollingUp: true });
+    assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, `失焦按 ${keyEvent.key} 被真实上翻消费一次后必须清零`);
+  }
+  env.doc.dispatch("keydown", { key: "PageUp", target: env.outsideInput });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "焦点在输入框按 PageUp 不得标记正文上翻");
+  env.doc.dispatch("keydown", { key: "PageUp", target: env.insideText });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "正文内按键交由 onKeyDown，不经 document 重复置位");
+  env.doc.dispatch("keydown", { key: "PageUp", target: env.sidebarItem });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "焦点在独立可向上滚动的侧栏容器按 PageUp 不得污染正文");
+  env.doc.dispatch("keydown", { key: "ArrowUp", altKey: true, target: env.body });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "Alt+ArrowUp 快捷键不应误走失焦翻页");
+
+  // 4) 页面查找（Ctrl+F / Cmd+F / Ctrl+G / Cmd+G / F3 / Shift+F3）：多帧跳转保持 true，纯修饰键与 window blur 不误清，点页面或按普通键清零
+  for (const findEvent of [
+    { key: "f", ctrlKey: true, target: env.insideText },
+    { key: "F", metaKey: true, target: env.body },
+    { key: "g", ctrlKey: true, target: env.body },
+    { key: "G", metaKey: true, shiftKey: true, target: env.body },
+    { key: "F3", target: env.body },
+    { key: "F3", shiftKey: true, target: env.body },
+  ]) {
+    env.doc.dispatch("keydown", findEvent);
+    assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, `页面查找快捷键 ${findEvent.key} 后首次跳转应为 userInitiated=true`);
+    env.doc.dispatch("keydown", { key: "Shift", shiftKey: true, target: env.body });
+    env.win.dispatch("blur", {});
+    assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, "纯修饰键与查找框夺焦触发 window blur 不得清掉页面查找态");
+    env.doc.dispatch("pointerdown", { button: 0, target: env.outsideButton, offsetX: 10, offsetY: 10 });
+    assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "页面点击（如点回到底部）后应退出页面查找态");
+  }
+  env.doc.dispatch("keydown", { key: "f", ctrlKey: true, shiftKey: true, target: env.body });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "Ctrl+Shift+F 不应误判为浏览器页面查找");
+
+  // 5) 后台保活隐藏槽位（clientHeight === 0）：文档按键与点击不得污染后台会话状态
+  env.doc.dispatch("keydown", { key: "f", ctrlKey: true, target: env.body });
+  env.el.clientHeight = 0;
+  env.doc.dispatch("keydown", { key: "f", ctrlKey: true, target: env.body });
+  env.el.clientHeight = 750;
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "后台隐藏槽位期间收到的文档事件必须清零状态防跨会话污染");
+
+  tracker.dispose();
+  assert.equal(env.doc.count("keydown"), 0, "dispose 必须移除 document keydown 监听");
+  assert.equal(env.doc.count("pointerdown"), 0, "dispose 必须移除 document pointerdown 监听");
+  assert.equal(env.elBus.count("focusin"), 0, "dispose 必须移除 focusin 监听");
+});
+
+test("阶段 1 返工（F5）：点滚动条空白处先 pointerup 后 scroll 竞态不丢失，点底部滑块不动松手不误伤排版缩小", () => {
+  const env = createMockInteractionEnv({ clientHeight: 750, clientWidth: 900, scrollHeight: 14000, scrollTop: 13250 });
+  const tracker = createUserScrollInteractionTracker({
+    el: env.el,
+    getLastScrollTop: () => env.el.scrollTop,
+    onKeyboardFocusScrollUp: () => {},
+    doc: env.doc,
+    win: env.win,
+  });
+  const idleTouch = { isTouchActive: false, touchMovedVertically: false, momentumDir: 0 };
+
+  assert.equal(isVerticalScrollbarPointerDown(env.el, { target: env.el, button: 0, offsetX: 905, offsetY: 60 }), true);
+  assert.equal(isVerticalScrollbarPointerDown(env.el, { target: env.el, button: 2, offsetX: 905, offsetY: 60 }), false, "右键点滚动条不得视为拖拽");
+  assert.equal(isPointAboveVerticalScrollbarThumb(env.el, 60), true, "贴底时点 y=60 属于滑块上方空白轨道");
+  assert.equal(isPointAboveVerticalScrollbarThumb(env.el, 736), false, "贴底时点 y=736 属于底部滑块本身");
+
+  // 1) 点滚动条空白处：按下 -> 立即松手（pointerup 早于异步 scroll）-> 下一帧 scroll 到达仍识别为 userInitiated=true
+  const trackDownEv = { target: env.el, button: 0, offsetX: 905, offsetY: 60, clientX: 905, clientY: 60 };
+  env.doc.dispatch("pointerdown", trackDownEv);
+  assert.equal(tracker.onPointerDown(trackDownEv), "scrollbar");
+  env.win.dispatch("pointerup", {});
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true, "点滚动条空白处即使 pointerup 先于 scroll 到达也必须标记 userInitiated=true");
+  tracker.settleScrollEvent({ isProgrammatic: false, scrollingUp: true });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "一次性滚动条空白点击被真实上翻消费后应清零");
+
+  // 2) 点底部滑块原地不动松手：没有产生滚动且不在滑块上方 -> 随后排版挤小触发 scroll 必须为 userInitiated=false
+  const thumbDownEv = { target: env.el, button: 0, offsetX: 905, offsetY: 736, clientX: 905, clientY: 736 };
+  env.doc.dispatch("pointerdown", thumbDownEv);
+  assert.equal(tracker.onPointerDown(thumbDownEv), "scrollbar");
+  env.win.dispatch("pointerup", {});
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "仅点底部滑块未滚动松手后，后续非用户排版收缩不得误判为用户上翻");
+
+  // 3) 原生滚动条吞掉 pointerup 后，用户点回到底部按钮（document pointerdown）：必须清掉陈旧 scrollbarDragging
+  env.doc.dispatch("pointerdown", trackDownEv);
+  assert.equal(tracker.onPointerDown(trackDownEv), "scrollbar");
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), true);
+  // 模拟未派发 pointerup，用户直接点击容器外按钮
+  env.doc.dispatch("pointerdown", { target: env.outsideButton, button: 0, offsetX: 10, offsetY: 10 });
+  assert.equal(tracker.isUserInitiatedOnScroll(idleTouch), false, "文档新按下必须清理滚动条吞 pointerup 留下的陈旧拖拽态");
+
+  tracker.dispose();
+});
+
+test("阶段 1 返工（F5）：手机上翻恢复跟随（点回到底部或发消息）时清掉向上触屏惯性，后续排版把位置挤小继续跟随", () => {
+  assert.equal(
+    shouldClearUpwardMomentum({ isTouchActive: false, momentumDir: -1, clampedTop: 800, scrollingDown: false, autoFollow: true }),
+    true,
+    "恢复 autoFollow=true 后必须清掉残留的向上触屏惯性",
+  );
+  assert.equal(
+    shouldClearUpwardMomentum({ isTouchActive: false, momentumDir: -1, clampedTop: 800, scrollingDown: false, autoFollow: false }),
+    false,
+    "仍在离底阅读态惯性滑行期间必须保留向上惯性方向",
+  );
+  assert.equal(
+    shouldClearUpwardMomentum({ isTouchActive: true, momentumDir: -1, clampedTop: 800, scrollingDown: false, autoFollow: true }),
+    false,
+    "手指仍按在屏幕上拖动时不按松手惯性清理",
+  );
+  assert.equal(
+    shouldClearUpwardMomentum({ isTouchActive: false, momentumDir: -1, clampedTop: 0, scrollingDown: false, autoFollow: false }),
+    true,
+    "惯性滑到顶（scrollTop=0）时清零向上惯性",
+  );
+
+  // 端到端串联状态机与追踪器：模拟手机上甩脱附 -> 点回到底部 / 发消息恢复跟随（即使没有中间 scroll）-> 排版把位置挤小仍继续跟随
+  for (const resumeAction of ["jumpToBottom", "onUserSendMessage"]) {
+    const env = createMockInteractionEnv({ clientHeight: 750, clientWidth: 390, scrollHeight: 14000, scrollTop: 13250 });
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    controller.onScroll({ scrollTop: 13250, scrollHeight: 14000, clientHeight: 750, nowMs: 100 });
+    const tracker = createUserScrollInteractionTracker({
+      el: env.el,
+      getLastScrollTop: () => controller.getLastScrollTop(),
+      onKeyboardFocusScrollUp: () => {},
+      doc: env.doc,
+      win: env.win,
+    });
+
+    let momentumDir = -1;
+    let prevFollow = controller.getState().autoFollow;
+    const unsub = controller.subscribe(next => {
+      if (!prevFollow && next.autoFollow) {
+        if (momentumDir < 0) momentumDir = 0;
+        tracker.clearOnAutoFollowResumed();
+      }
+      prevFollow = next.autoFollow;
+    });
+
+    // 手机向上快速一甩，脱附进入阅读态，松手后 momentumDir 仍为 -1
+    controller.onUserScrollIntent("up");
+    controller.onScroll({ scrollTop: 12900, scrollHeight: 14000, clientHeight: 750, nowMs: 200, userInitiated: true });
+    assert.equal(controller.getState().autoFollow, false);
+    assert.equal(momentumDir, -1);
+
+    // 点“回到底部”或发一条消息恢复跟随，紧接着无中间 scroll 直接发生排版挤小（scrollTop 13250 -> 12600）
+    controller[resumeAction]();
+    controller.syncScrollTop(13250);
+    assert.equal(momentumDir, 0, `${resumeAction} 恢复跟随时必须同步清零向上触屏惯性`);
+
+    const userInitiated = tracker.isUserInitiatedOnScroll({ isTouchActive: false, touchMovedVertically: false, momentumDir });
+    assert.equal(userInitiated, false, `${resumeAction} 后非用户排版收缩不得被误判为用户上翻`);
+    const clampedRes = controller.onScroll({ scrollTop: 12600, scrollHeight: 14000, clientHeight: 750, nowMs: 500, userInitiated });
+    tracker.settleScrollEvent(clampedRes);
+    assert.equal(clampedRes.state.autoFollow, true, `${resumeAction} 后排版把位置挤小必须继续保持跟随`);
+
+    unsub();
+    tracker.dispose();
+  }
+});
+
+test("阶段 1 返工（F5）：流式程序化贴底 scroll 抢先到达时，不得提前清掉失焦 PageUp 或点滚动条空白处的一次性标记", () => {
+  const idleTouch = { isTouchActive: false, touchMovedVertically: false, momentumDir: 0 };
+  const setupLiveBottomHarness = () => {
+    const env = createMockInteractionEnv({ clientHeight: 750, clientWidth: 900, scrollHeight: 14000, scrollTop: 13250 });
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    controller.onScroll({ scrollTop: 13250, scrollHeight: 14000, clientHeight: 750, nowMs: 100 });
+    const tracker = createUserScrollInteractionTracker({
+      el: env.el,
+      getLastScrollTop: () => controller.getLastScrollTop(),
+      onKeyboardFocusScrollUp: () => {},
+      doc: env.doc,
+      win: env.win,
+    });
+    const runScrollStep = input => {
+      const userInitiated = tracker.isUserInitiatedOnScroll(idleTouch);
+      const result = controller.onScroll({ ...input, userInitiated });
+      tracker.settleScrollEvent(result);
+      return { userInitiated, result };
+    };
+    return { env, controller, tracker, runScrollStep };
+  };
+
+  // 1) 失焦按 PageUp 后，流式 ResizeObserver 程序化贴底 scroll 与非上翻 scroll 抢先到达，再到达真实 PageUp 向上 scroll
+  {
+    const { env, controller, tracker, runScrollStep } = setupLiveBottomHarness();
+
+    // 流式输出写入新底部 13300（异步 scroll 尚未到达）
+    controller.markProgrammaticScroll(200, 120);
+    controller.syncScrollTop(13300);
+
+    // 焦点在 body 上按下 PageUp
+    env.doc.dispatch("keydown", { key: "PageUp", target: env.body });
+
+    // 先到达的是流式程序化贴底 scroll（13300）：绝不能提前吃掉 pendingKeyboardFocusScroll
+    const progStep = runScrollStep({ scrollTop: 13300, scrollHeight: 14050, clientHeight: 750, nowMs: 210 });
+    assert.equal(progStep.result.isProgrammatic, true);
+    assert.equal(progStep.result.state.autoFollow, true);
+
+    // 即使再夹一条非程序但未上翻的 scroll（如流式增长 13300 -> 13320）：也不得吃掉 pendingKeyboardFocusScroll
+    const nonUpStep = runScrollStep({ scrollTop: 13320, scrollHeight: 14070, clientHeight: 750, nowMs: 360 });
+    assert.equal(nonUpStep.result.isProgrammatic, false);
+    assert.equal(nonUpStep.result.scrollingUp, false);
+
+    // 紧随其后到达真正的 PageUp 向上 scroll（12760）：必须仍能识别 userInitiated=true 并解除 autoFollow
+    const upStep = runScrollStep({ scrollTop: 12760, scrollHeight: 14070, clientHeight: 750, nowMs: 376 });
+    assert.equal(upStep.userInitiated, true, "流式程序化贴底 scroll 之后到达的失焦 PageUp 上翻仍须识别为 userInitiated=true");
+    assert.equal(upStep.result.scrollingUp, true);
+    assert.equal(upStep.result.state.autoFollow, false, "失焦 PageUp 上翻必须解除自动跟随，不得被拉回底部");
+
+    // 已被真实上翻消费后，一次性标记必须清零（恢复跟随后排版把位置挤小不得误脱附）
+    controller.jumpToBottom();
+    controller.syncScrollTop(13320);
+    const afterClamp = runScrollStep({ scrollTop: 13100, scrollHeight: 14070, clientHeight: 750, nowMs: 500 });
+    assert.equal(afterClamp.userInitiated, false);
+    assert.equal(afterClamp.result.state.autoFollow, true);
+
+    tracker.dispose();
+  }
+
+  // 2) 点滚动条上方空白处后：按住期间或松手后有流式程序化贴底 scroll 抢先到达，再到达真实轨道翻页向上 scroll
+  for (const programScrollBeforePointerUp of [false, true]) {
+    const { env, controller, tracker, runScrollStep } = setupLiveBottomHarness();
+
+    const trackDownEv = { target: env.el, button: 0, offsetX: 905, offsetY: 60, clientX: 905, clientY: 60 };
+    env.doc.dispatch("pointerdown", trackDownEv);
+    assert.equal(tracker.onPointerDown(trackDownEv), "scrollbar");
+
+    // 武装流式程序化贴底
+    controller.markProgrammaticScroll(200, 120);
+    controller.syncScrollTop(13300);
+
+    if (programScrollBeforePointerUp) {
+      // 按下与松手之间收到流式程序化 scroll：不得误标记 scrollbarScrolledDuringDrag=true
+      const progDuringHold = runScrollStep({ scrollTop: 13300, scrollHeight: 14050, clientHeight: 750, nowMs: 205 });
+      assert.equal(progDuringHold.result.isProgrammatic, true);
+      env.win.dispatch("pointerup", {});
+    } else {
+      env.win.dispatch("pointerup", {});
+      // 松手后、真实翻页前收到流式程序化 scroll：不得提前吃掉 pendingScrollbarScroll
+      const progAfterUp = runScrollStep({ scrollTop: 13300, scrollHeight: 14050, clientHeight: 750, nowMs: 210 });
+      assert.equal(progAfterUp.result.isProgrammatic, true);
+    }
+
+    // 紧随其后到达真正的滚动条空白处向上翻页 scroll（12640）
+    const upStep = runScrollStep({ scrollTop: 12640, scrollHeight: 14050, clientHeight: 750, nowMs: 226 });
+    assert.equal(
+      upStep.userInitiated,
+      true,
+      `滚动条空白处点击（programScrollBeforePointerUp=${programScrollBeforePointerUp}）后真实向上 scroll 必须识别为 userInitiated=true`,
+    );
+    assert.equal(upStep.result.scrollingUp, true);
+    assert.equal(upStep.result.state.autoFollow, false, "点滚动条空白处上翻必须解除自动跟随");
+
+    tracker.dispose();
+  }
 });

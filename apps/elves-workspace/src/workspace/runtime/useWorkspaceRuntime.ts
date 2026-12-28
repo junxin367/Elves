@@ -1929,6 +1929,7 @@ function createRuntimeAssembly(
     conversation: {
       paneId: "main-pane",
       paneKind: "main",
+      onHistoryCommitted: (threadId: string) => late.events?.replayHeldDeltas(threadId) ?? false,
       initialThreadId: initialThreadId ?? null,
       onFailedRecoverySaved: notifyFailedRecoveryListeners,
       onNotice: showNotice,
@@ -2346,6 +2347,7 @@ function createRuntimeAssembly(
       const pane = main
         ? bundle.conversation
         : createConversationController({
+            onHistoryCommitted: (threadId: string) => late.events?.replayHeldDeltas(threadId) ?? false,
             transport: conversationTransport,
             paneKind: "side",
             initialThreadId: id,
@@ -2783,6 +2785,7 @@ function createRuntimeAssembly(
     if (sideHandle?.reloadThread) return sideHandle.reloadThread();
     if (targets().includes(safeId)) {
       const sidePane = createConversationController({
+        onHistoryCommitted: (threadId: string) => late.events?.replayHeldDeltas(threadId) ?? false,
         transport: conversationTransport,
         paneKind: "side",
         initialThreadId: safeId,

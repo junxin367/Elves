@@ -103,6 +103,9 @@ export function useKeepAliveSlotActivationEffects(params: {
 
     if (wasActive && !active) {
       persistCurrentSnapshot(sessionKey, el);
+      // 阶段 1（1-5 / E7）：切入后台时断开 ResizeObserver 观测，切回前台重新 attach 时确保浏览器对同帧“先解冻再恢复多行草稿”
+      // 导致的 clientHeight 往返变化（如 594→694→594）派发一次 W1 回调完成精确贴底。
+      anchorExecutor.detach();
       needsReactivatedBottomPinRef.current = false;
       return;
     }

@@ -83,6 +83,8 @@ export interface TranscriptAnchorExecutorOptions {
 export interface TranscriptAnchorExecutor extends TranscriptLayoutMotionHandle {
   /** 绑定滚动容器与列表容器并启动 ResizeObserver（卸载时调用 dispose） */
   readonly attach: () => void;
+  /** 保活槽位切入后台时暂停 ResizeObserver 观测（保留阅读锚点与已登记行集合），切回前台重新 attach 时由浏览器保证派发首帧 W1 校验 */
+  readonly detach: () => void;
   /** 动态观测单个已挂载消息行（挂载时调用） */
   readonly observeRow: (rowEl: HTMLElement) => void;
   /** 取消观测单个已卸载消息行（卸载时调用） */
@@ -122,15 +124,18 @@ function readRowAnchorKey(child: Element): string | null {
   return child.getAttribute("data-row-key") || child.getAttribute("data-row-id");
 }
 
-function findMountedRowByRawId(listEl: HTMLElement, rowId: string): HTMLElement | null {
+function findMountedRowMatching(listEl: HTMLElement, predicate: (child: HTMLElement) => boolean): HTMLElement | null {
   const children = listEl.children;
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
-    if (!(child instanceof HTMLElement)) continue;
-    if (!child.hasAttribute("data-index")) continue;
-    if (child.getAttribute("data-row-id") === rowId) return child;
+    if (!(child instanceof HTMLElement) || !child.hasAttribute("data-index")) continue;
+    if (predicate(child)) return child;
   }
   return null;
+}
+
+function findMountedRowByRawId(listEl: HTMLElement, rowId: string): HTMLElement | null {
+  return findMountedRowMatching(listEl, child => child.getAttribute("data-row-id") === rowId);
 }
 
 function capturePreferredRowAnchor(
@@ -179,14 +184,7 @@ export function captureFirstVisibleRowAnchor(scrollEl: HTMLElement | null, listE
 }
 
 function findMountedRowById(listEl: HTMLElement, rowId: string): HTMLElement | null {
-  const children = listEl.children;
-  for (let i = 0; i < children.length; i += 1) {
-    const child = children[i];
-    if (!(child instanceof HTMLElement)) continue;
-    if (!child.hasAttribute("data-index")) continue;
-    if (readRowAnchorKey(child) === rowId) return child;
-  }
-  return null;
+  return findMountedRowMatching(listEl, child => readRowAnchorKey(child) === rowId);
 }
 
 /** W1/W2 统一受控写入 scrollTop：包装程序滚动抑制窗口并同步状态机坐标 */
@@ -564,10 +562,83 @@ export function computeCenteredScrollTopForElement(scrollEl: HTMLElement, target
   return Math.max(0, Math.min(maxScrollTop, scrollEl.scrollTop + centerDelta));
 }
 
+interface MountedRowHeightEntry {
+  readonly height: number;
+  readonly absorbable: boolean;
+}
+
+const NON_ABSORBABLE_ROW_KEY_RE = /(?::|-)(?:activity|pending-thinking|edited-files|turn-plan)(?:$|-|:)/;
+const NON_ABSORBABLE_ROW_DOM_SELECTOR = '.activity-group, .command-group, .thinking-group, [data-role="edited-files-summary-card"], [data-role="turn-plan"]';
+
+/**
+ * 阶段 1（1-4 ① / 1-6）：判定已挂载行是否允许将自身高度回缩吸收进底部收缩缓冲。
+ * 底部留白只计算正在输出的那条助手回复自己变矮的部分；过程步骤、思考提示、文件改动卡、任务清单、用户消息及非流式行均不计入。
+ */
+function isAbsorbableStreamingReplyRow(child: HTMLElement, key: string): boolean {
+  const role = child.getAttribute("data-row-role");
+  const streaming = child.getAttribute("data-row-streaming");
+  if (role) {
+    return role === "assistant" && streaming === "true";
+  }
+  if (streaming === "false") return false;
+  if (NON_ABSORBABLE_ROW_KEY_RE.test(key)) return false;
+  if (typeof child.querySelector === "function" && child.querySelector(NON_ABSORBABLE_ROW_DOM_SELECTOR)) {
+    return false;
+  }
+  return true;
+}
+
+function readMountedRowHeightPx(child: HTMLElement): number {
+  if (typeof child.getBoundingClientRect === "function") {
+    const rectH = child.getBoundingClientRect().height;
+    if (Number.isFinite(rectH) && rectH > 0) return rectH;
+  }
+  if (typeof child.offsetHeight === "number" && Number.isFinite(child.offsetHeight) && child.offsetHeight > 0) {
+    return child.offsetHeight;
+  }
+  return 0;
+}
+
+function readMountedRowsSnapshot(listEl: HTMLElement | null): Map<string, MountedRowHeightEntry> {
+  const snapshot = new Map<string, MountedRowHeightEntry>();
+  if (!listEl) return snapshot;
+  const children = listEl.children;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!(child instanceof HTMLElement)) continue;
+    if (!child.hasAttribute("data-index")) continue;
+    const key = readRowAnchorKey(child) ?? child.getAttribute("data-index") ?? "";
+    if (!key) continue;
+    snapshot.set(key, {
+      height: readMountedRowHeightPx(child),
+      absorbable: isAbsorbableStreamingReplyRow(child, key),
+    });
+  }
+  return snapshot;
+}
+
+/**
+ * 计算本次排版变矮中允许吸收进底部留白的高度差（阶段 1 1-4 ① / 1-6）：
+ * 只统计前后均挂载在 DOM 中且正在输出的助手回复行自身真实变矮之和，
+ * 彻底排除过程步骤/思考提示/文件改动卡收起或消失，以及屏幕外虚拟占位估算高度变化。
+ */
+function computeAbsorbableStreamingShrinkPx(prevRows: ReadonlyMap<string, MountedRowHeightEntry>, curRows: ReadonlyMap<string, MountedRowHeightEntry>): number {
+  let shrinkPx = 0;
+  for (const [key, prev] of prevRows) {
+    if (!prev.absorbable) continue;
+    const current = curRows.get(key);
+    if (!current || !current.absorbable) continue;
+    const diff = prev.height - current.height;
+    if (diff > 0) shrinkPx += diff;
+  }
+  return shrinkPx;
+}
+
 interface AnchorResizeRuntimeState {
   prevContainerWidth: number;
   prevListWidth: number;
   prevRealContentHeight: number;
+  prevMountedRows: Map<string, MountedRowHeightEntry>;
   pendingPostMotionNonAbsorb: boolean;
   pendingNonAbsorbingLayout: boolean;
   pendingSkipFollowAlign: boolean;
@@ -645,6 +716,7 @@ function processTranscriptResizeEntries(params: {
       if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
       if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
       state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
+      state.prevMountedRows = readMountedRowsSnapshot(listEl);
     }
     return;
   }
@@ -665,6 +737,11 @@ function processTranscriptResizeEntries(params: {
   const afterHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
   state.prevRealContentHeight = afterHeight;
 
+  const curMountedRows = readMountedRowsSnapshot(listEl);
+  const absorbableShrink = afterHeight < beforeHeight ? computeAbsorbableStreamingShrinkPx(state.prevMountedRows, curMountedRows) : 0;
+  state.prevMountedRows = curMountedRows;
+  const effectiveBeforeHeight = afterHeight < beforeHeight ? afterHeight + Math.min(beforeHeight - afterHeight, absorbableShrink) : beforeHeight;
+
   const policy = decideShrinkBufferPolicy({
     hasItems: itemCount > 0,
     widthChanged,
@@ -679,7 +756,7 @@ function processTranscriptResizeEntries(params: {
   const skipFollowAlign = state.pendingSkipFollowAlign;
   state.pendingSkipFollowAlign = false;
 
-  settleShrinkBufferByPolicy(scrollEl, controller, policy, beforeHeight, afterHeight, applyShrinkBuffer);
+  settleShrinkBufferByPolicy(scrollEl, controller, policy, effectiveBeforeHeight, afterHeight, applyShrinkBuffer);
 
   // 编程式跳转保护期内（如用户消息导航 / 引用跳转 / 远端 turnsAround 窗口替换后）：
   // - 若尚未锁定目标锚点（readingAnchorIsNavTarget === false），清除跳转前陈旧 readingAnchor 并交由 onProgrammaticNavResize 推进收敛；
@@ -725,6 +802,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   const applyShrinkBuffer = options.onApplyShrinkBuffer ?? defaultApplyShrinkBufferCssVar;
 
   let observer: ResizeObserver | null = null;
+  let detached = false;
   let observedScrollEl: HTMLElement | null = null;
   let observedListEl: HTMLElement | null = null;
   let observedTopSpacerEl: HTMLElement | null = null;
@@ -734,6 +812,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     prevContainerWidth: 0,
     prevListWidth: 0,
     prevRealContentHeight: 0,
+    prevMountedRows: new Map(),
     pendingPostMotionNonAbsorb: false,
     pendingNonAbsorbingLayout: false,
     pendingSkipFollowAlign: false,
@@ -748,6 +827,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   const syncMeasuredBaselines = (scrollEl: HTMLElement, listEl: HTMLElement | null) => {
     const { itemCount } = getRuntimeContext();
     state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
+    state.prevMountedRows = readMountedRowsSnapshot(listEl);
     if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
     if (scrollEl.clientHeight > 0) state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
     if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
@@ -831,6 +911,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   ensureObserver();
 
   const attach = () => {
+    detached = false;
     const ro = ensureObserver();
     const scrollEl = getScrollEl();
     const listEl = getListEl();
@@ -850,9 +931,19 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     observedTopSpacerEl = bound.observedTopSpacerEl;
   };
 
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    observer?.disconnect();
+    observedScrollEl = null;
+    observedListEl = null;
+    observedTopSpacerEl = null;
+  };
+
   const observeRow = (rowEl: HTMLElement) => {
     if (observedRows.has(rowEl)) return;
     observedRows.add(rowEl);
+    if (detached) return;
     const ro = ensureObserver();
     ro?.observe(rowEl);
   };
@@ -938,10 +1029,12 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     state.readingAnchorScrollTop = null;
     state.readingAnchorIsNavTarget = false;
     state.collapsedHeightSnapshot = null;
+    state.prevMountedRows.clear();
   };
 
   return {
     attach,
+    detach,
     observeRow,
     unobserveRow,
     onUserScrollSettled,

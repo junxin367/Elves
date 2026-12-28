@@ -515,6 +515,10 @@ export interface ConversationControllerOptions extends BaseRuntimeControllerOpti
   // 按 6072e9be6 恢复（LP-0039 C2-0722）：隐藏态侧边标签即使请求打开确认也不标记已读，显示后再按原确认流程提交已读。
   readonly isPaneVisible?: () => boolean;
   readonly onThreadRead?: (threadId: string) => void;
+  /** 历史写进正文之前调用：用于先放出事件桥里攒着的增量（如无 textOffset 的命令输出与思考），防止先写历史再放导致重复一段。 */
+  readonly onBeforeHistoryCommit?: (threadId: string) => void;
+  /** 历史写进正文以后调用；返回 true 表示还有增量接不上，需要再读一次。 */
+  readonly onHistoryCommitted?: (threadId: string) => boolean;
   // 按 6072e9be6 恢复（LP-0638）：旧位置 assets/harness/features/messages/user-content.js:374,383-404；读取当前滚底跟随状态与 5 秒延迟补拉回调。
   readonly getFollowMessages?: () => boolean;
   readonly onDeferredSidebarReload?: () => void;
@@ -1334,6 +1338,32 @@ export function notifyThreadDisplayCacheRevision(): void {
   }
 }
 
+const beforeHistoryCommitFlushersByStore = new WeakMap<object, Set<(threadId: string) => void>>();
+
+/** 阶段 1 返工 F1-4：按 threadLiveStore 实例关联事件桥的待提交增量冲刷器，历史写进正文之前自动先放出攒着的增量。 */
+export function registerBeforeHistoryCommitFlusher(liveStore: object, flusher: (threadId: string) => void): () => void {
+  let bucket = beforeHistoryCommitFlushersByStore.get(liveStore);
+  if (!bucket) {
+    bucket = new Set<(threadId: string) => void>();
+    beforeHistoryCommitFlushersByStore.set(liveStore, bucket);
+  }
+  bucket.add(flusher);
+  return () => {
+    const cur = beforeHistoryCommitFlushersByStore.get(liveStore);
+    if (!cur) return;
+    cur.delete(flusher);
+    if (cur.size === 0) beforeHistoryCommitFlushersByStore.delete(liveStore);
+  };
+}
+
+function flushBeforeHistoryCommitForStore(liveStore: object, threadId: string): void {
+  const bucket = beforeHistoryCommitFlushersByStore.get(liveStore);
+  if (!bucket || bucket.size === 0) return;
+  for (const flusher of [...bucket]) {
+    flusher(threadId);
+  }
+}
+
 function extractAttachmentsFromTurnItem(turn: ThreadTurnRecord | undefined, messageId: string | null): MessageEditOriginalAttachments | null {
   if (!turn || !Array.isArray(turn.items)) return null;
   const target =
@@ -1417,6 +1447,8 @@ class ConversationControllerRuntime {
   private readonly isBackendOnlineFn: ((threadId: string) => boolean) | null;
   private readonly isPaneVisibleFn: (() => boolean) | null;
   private readonly onThreadReadFn: ((threadId: string) => void) | null;
+  private readonly onBeforeHistoryCommitFn: ((threadId: string) => void) | null;
+  private readonly onHistoryCommittedFn: ((threadId: string) => boolean) | null;
   private readonly getFollowMessagesFn: (() => boolean) | null;
   private readonly onDeferredSidebarReloadFn: (() => void) | null;
   private readonly confirmActionFn: ((title: string, body: string, confirmLabel?: string, danger?: boolean, kind?: string) => Promise<boolean>) | null;
@@ -1435,6 +1467,8 @@ class ConversationControllerRuntime {
   private readonly pendingCompactionStartTimers = new Map<string, unknown>();
   private readonly pendingRevertReloadTimers = new Map<string, unknown>();
   private readonly pendingDeltaGapResyncThreads = new Set<string>();
+  private readonly gapResyncAt = new Map<string, number>();
+  private readonly gapResyncTimers = new Map<string, unknown>();
   private readonly pendingRenderDirtyThreads = new Set<string>();
   private readonly activeSelections = new Map<symbol, string>();
   private readonly inFlightCompactionStops = new Map<string, Promise<{ readonly submitted: boolean; readonly ok: boolean; readonly reason?: string }>>();
@@ -1478,6 +1512,8 @@ class ConversationControllerRuntime {
     this.isBackendOnlineFn = options.isBackendOnline ?? null;
     this.isPaneVisibleFn = options.isPaneVisible ?? null;
     this.onThreadReadFn = options.onThreadRead ?? null;
+    this.onBeforeHistoryCommitFn = options.onBeforeHistoryCommit ?? null;
+    this.onHistoryCommittedFn = options.onHistoryCommitted ?? null;
     this.getFollowMessagesFn = options.getFollowMessages ?? null;
     this.onDeferredSidebarReloadFn = options.onDeferredSidebarReload ?? null;
     this.confirmActionFn = options.confirmAction ?? null;
@@ -1874,6 +1910,12 @@ class ConversationControllerRuntime {
       this.clearTimerFn(timer);
     }
     this.pendingRevertReloadTimers.clear();
+    for (const timer of this.gapResyncTimers.values()) {
+      this.clearTimerFn(timer);
+    }
+    this.gapResyncTimers.clear();
+    this.gapResyncAt.clear();
+    this.pendingDeltaGapResyncThreads.clear();
     this.pendingRenderDirtyThreads.clear();
     this.inFlightCompactionStops.clear();
     // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/transcript.js:57
@@ -2229,6 +2271,11 @@ class ConversationControllerRuntime {
     });
   }
 
+  private flushPendingDeltasBeforeHistoryCommit(threadId: string): void {
+    this.onBeforeHistoryCommitFn?.(threadId);
+    flushBeforeHistoryCommitForStore(this.deps.liveStore, threadId);
+  }
+
   private commitLiveTailHistory(
     threadId: string,
     resp: HistoryReadResponse,
@@ -2241,6 +2288,8 @@ class ConversationControllerRuntime {
       readonly editCutRevAtStart?: number;
     },
   ): void {
+    // 阶段 1 返工 F1-4：历史写进正文之前，先放出事件桥 100ms 合并窗里攒着的增量，防止无 textOffset 的命令输出与思考重复一段。
+    this.flushPendingDeltasBeforeHistoryCommit(threadId);
     // 对齐真实 Harness 后端（session_store::query_history_page ORDER BY turn_seq DESC）与基线 history.js:223：
     // /api/read/history 返回倒序分页数组（最新轮次在前），客户端须 reverse 还原为时间正序。
     const rawTurnsData = Array.isArray(resp.data) ? [...resp.data].reverse() : [];
@@ -2492,6 +2541,7 @@ class ConversationControllerRuntime {
       ...sessionPlanPatch,
       ...shared,
     });
+    this.finalizeLiveTailGapResync(threadId);
     this.advanceMediaReadVersion(threadId);
     this.scheduleDeferredFileChangeHydration(threadId, mergedTurns);
     // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/history.js:491-493 & history-view.js:1015-1035
@@ -2507,6 +2557,26 @@ class ConversationControllerRuntime {
         // 按 6072e9be6 恢复（LP-0564）：旧位置 assets/harness/features/conversation/history-view.js:1032 精确原因文案。
         void this.onAbortIdleMessageEditFn?.(threadId, { reason: "正在编辑的历史消息已不在当前记录中" });
       }
+    }
+  }
+
+  /**
+   * 阶段 1-A & 返工 F3：历史快照落地后回放暂存增量；
+   * 若仍存在缺口，安排下一宏任务触发受 1.5 秒冷却保护的补读。
+   * 流式出字打底已统一按组件“挂载时有没有字”在显示层裁决，不再依赖历史写完标记。
+   */
+  private finalizeLiveTailGapResync(threadId: string): void {
+    if (this.onHistoryCommittedFn?.(threadId) === true) {
+      this.pendingDeltaGapResyncThreads.add(threadId);
+      this.setTimerFn(() => {
+        const detachedOrHidden =
+          this.deps.liveStore.getState().byThreadId[threadId]?.windowMode === "detached" || (typeof document !== "undefined" && document.hidden === true);
+        if (!this.disposed && !detachedOrHidden && this.paneIdentity.threadId === threadId && this.pendingDeltaGapResyncThreads.has(threadId)) {
+          void this.requestGapResync(threadId);
+        }
+      }, 0);
+    } else {
+      this.pendingDeltaGapResyncThreads.delete(threadId);
     }
   }
 
@@ -2662,43 +2732,23 @@ class ConversationControllerRuntime {
     // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:591-612（applySidebarThreadQueue）
     if (!Array.isArray(snapshot.queuedMessages)) return;
     const { hasActiveQueue, parentThreadId, parentHasActiveQueue } = this.sidebarStore.getState().syncSideActiveQueue(threadId, snapshot);
-    const sidebar = this.deps.sessionStore.getState().sidebar;
-    if (!sidebar) return;
-    let changed = false;
-    const mapList = (list?: readonly SidebarThreadSummary[]) => {
-      if (!Array.isArray(list)) return list;
-      let dirty = false;
-      const next = list.map(item => {
-        if (!item) return item;
-        if (item.id === threadId) {
-          const prev = (item as SidebarThreadSummary & { readonly hasActiveQueue?: boolean }).hasActiveQueue === true;
-          if (prev === hasActiveQueue) return item;
-          dirty = true;
-          return { ...item, hasActiveQueue } as SidebarThreadSummary;
-        }
-        if (parentThreadId && item.id === parentThreadId) {
-          const extended = item as SidebarThreadSummary & { readonly sideThreadAttention?: Readonly<Record<string, unknown>> | null };
-          const prev = extended.sideThreadAttention?.activeQueue === true;
-          if (prev === parentHasActiveQueue) return item;
-          dirty = true;
-          return {
-            ...item,
-            sideThreadAttention: { ...(extended.sideThreadAttention ?? {}), activeQueue: parentHasActiveQueue },
-          } as SidebarThreadSummary;
-        }
-        return item;
-      });
-      if (dirty) changed = true;
-      return dirty ? next : list;
-    };
-    const threads = mapList(sidebar.threads);
-    const pinned = mapList(sidebar.pinned);
-    const projects: readonly SidebarProjectGroup[] | undefined = Array.isArray(sidebar.projects)
-      ? sidebar.projects.map(project => ({ ...project, threads: mapList(project.threads) }))
-      : sidebar.projects;
-    if (changed) {
-      this.deps.sessionStore.getState().syncFromCoreState({ sidebar: { ...sidebar, threads, pinned, projects } satisfies SidebarState });
-    }
+    this.patchSidebarItems(item => {
+      if (!item) return item;
+      if (item.id === threadId) {
+        const prev = (item as SidebarThreadSummary & { readonly hasActiveQueue?: boolean }).hasActiveQueue === true;
+        return prev === hasActiveQueue ? item : ({ ...item, hasActiveQueue } as SidebarThreadSummary);
+      }
+      if (parentThreadId && item.id === parentThreadId) {
+        const extended = item as SidebarThreadSummary & { readonly sideThreadAttention?: Readonly<Record<string, unknown>> | null };
+        const prev = extended.sideThreadAttention?.activeQueue === true;
+        if (prev === parentHasActiveQueue) return item;
+        return {
+          ...item,
+          sideThreadAttention: { ...(extended.sideThreadAttention ?? {}), activeQueue: parentHasActiveQueue },
+        } as SidebarThreadSummary;
+      }
+      return item;
+    });
   }
 
   private patchSidebarItems(mapper: (item: SidebarThreadSummary) => SidebarThreadSummary): void {
@@ -2828,6 +2878,9 @@ class ConversationControllerRuntime {
     const prevId = this.paneIdentity.threadId;
     if (this.paneKind === "main" && prevId && prevId !== id) {
       // 按 6072e9be6 恢复（LP-0582 / LP-0557）：切离原会话前写入终态轮次展示缓存，并以「会话绑定代次变更」中止旧会话在途读请求。
+      // 阶段 1-1：切走会话时立即清理原会话与目标会话的流式缓释游标，切回时直接显示当前已有全文。
+      clearProtocolStreamPacerForThread(prevId);
+      clearProtocolStreamPacerForThread(id);
       this.rememberTranscriptSnapshot(prevId, { deferPersist: true });
       this.abortDisplayReads("会话绑定代次变更");
     }
@@ -2963,6 +3016,7 @@ class ConversationControllerRuntime {
             hasOlder: Boolean(snapshot.olderCursor),
           });
         }
+        this.flushPendingDeltasBeforeHistoryCommit(id);
         this.deps.liveStore.getState().ingestTurnsPatch(id, {
           mode: "replace",
           turns: cachedTurns,
@@ -3011,19 +3065,9 @@ class ConversationControllerRuntime {
       return null;
     }
 
-    if (event.method === "remote/deltaGapResync") {
-      this.pendingDeltaGapResyncThreads.delete(threadId);
-      // T16 / R6：增量 textOffset 与当前已展示长度出现缺口时，立即补读一次完整历史；失败则保留挂起标记供后续重试。
-      return this.reloadThread(threadId).catch(() => {
-        this.pendingDeltaGapResyncThreads.add(threadId);
-        return null;
-      });
-    }
-    if (this.pendingDeltaGapResyncThreads.delete(threadId)) {
-      return this.reloadThread(threadId).catch(() => {
-        this.pendingDeltaGapResyncThreads.add(threadId);
-        return null;
-      });
+    if (event.method === "remote/deltaGapResync" || this.pendingDeltaGapResyncThreads.has(threadId)) {
+      const pending = this.requestGapResync(threadId);
+      if (event.method === "remote/deltaGapResync" || pending) return pending;
     }
     if (event.method === "turn/completed") {
       return this.reloadThread(threadId, { skipInitialHistoryIfFresh: true });
@@ -3046,6 +3090,34 @@ class ConversationControllerRuntime {
     }
     return null;
   };
+
+  /**
+   * 正文增量接不上时补读历史。同一会话同时只有一次读历史：已有一次在途就不打断、不另发，等它写进正文后再看还缺不缺；
+   * 因缺字发起的读取，两次之间至少隔 1.5 秒。
+   */
+  private requestGapResync(threadId: string): Promise<unknown> | null {
+    this.pendingDeltaGapResyncThreads.add(threadId);
+    if (this.activeReadThreads.get("thread") === threadId || this.activeReadThreads.get("history-latest") === threadId || this.gapResyncTimers.has(threadId)) {
+      return null;
+    }
+    const wait = (this.gapResyncAt.get(threadId) ?? -Infinity) + 1500 - this.deps.now();
+    if (wait > 0) {
+      this.gapResyncTimers.set(
+        threadId,
+        this.setTimerFn(() => {
+          this.gapResyncTimers.delete(threadId);
+          const detachedOrHidden =
+            this.deps.liveStore.getState().byThreadId[threadId]?.windowMode === "detached" || (typeof document !== "undefined" && document.hidden === true);
+          if (!this.disposed && !detachedOrHidden && this.paneIdentity.threadId === threadId && this.pendingDeltaGapResyncThreads.has(threadId)) {
+            void this.requestGapResync(threadId);
+          }
+        }, wait),
+      );
+      return null;
+    }
+    this.gapResyncAt.set(threadId, this.deps.now());
+    return this.reloadThread(threadId).catch(() => null);
+  }
 
   reloadThread = async (
     rawThreadId?: string | null,
@@ -3085,6 +3157,7 @@ class ConversationControllerRuntime {
       Boolean(sliceAtEntry && sliceAtEntry.turns.length > 0 && sliceAtEntry.syncState === "live");
     if (opts.recoveryCurrent && this.activeReads.has("thread")) return { ok: false, stale: true };
     const bindingEpochAtStart = this.paneIdentity.bindingEpoch;
+    let gapResyncHistoryCommitted = false;
     return this.withExclusiveRead("thread", threadId, opts.signal, async ({ signal, isStale }) => {
       try {
         const before = this.deps.liveStore.getState().byThreadId[threadId];
@@ -3177,6 +3250,7 @@ class ConversationControllerRuntime {
                 detachedRev: historyReadSliceAtStart?.detachedTouchRevision ?? historyReadSliceAtStart?.touchRevision ?? 0,
                 editCutRevAtStart,
               });
+              gapResyncHistoryCommitted = true;
             } else {
               const curSlice = this.deps.liveStore.getState().byThreadId[threadId];
               if (!opts.recoveryCurrent && (curSlice?.turns?.length ?? 0) === 0) {
@@ -3380,6 +3454,7 @@ class ConversationControllerRuntime {
             detachedRev: historyReadSliceAtStart?.detachedTouchRevision ?? historyReadSliceAtStart?.touchRevision ?? 0,
             editCutRevAtStart,
           });
+          gapResyncHistoryCommitted = true;
         } else {
           this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
         }
@@ -3425,6 +3500,18 @@ class ConversationControllerRuntime {
           }
         }
         throw error;
+      } finally {
+        // 阶段 1 返工建议 1：因缺字发起的读历史若失败或未提交历史，放回缺字标记，确保冷却后可再次重试补齐。
+        if (
+          hadPendingDeltaGapResync &&
+          !gapResyncHistoryCommitted &&
+          !this.disposed &&
+          !this.sidebarStore.getState().isThreadDeleted(threadId) &&
+          this.paneIdentity.threadId === threadId &&
+          this.lifecycleState.availability !== "missing"
+        ) {
+          this.pendingDeltaGapResyncThreads.add(threadId);
+        }
       }
     });
   };
@@ -3569,6 +3656,7 @@ class ConversationControllerRuntime {
     const editCutRevAtStart = getEditCutRevision();
     return this.withExclusiveRead("history-older", id, opts.signal, async ({ signal, isStale }) => {
       const resp = await this.deps.callJson<HistoryReadResponse>("/api/read/history", { threadId: id, cursor }, { signal });
+      this.flushPendingDeltasBeforeHistoryCommit(id);
       const live = this.deps.liveStore.getState();
       const sliceNow = live.byThreadId[id];
       if (isStale() || !sliceNow || sliceNow.windowMode !== windowModeAtStart || sliceNow.transcriptChecking === true) {
@@ -3604,6 +3692,7 @@ class ConversationControllerRuntime {
     const resp = await this.deps.callJson<HistoryReadResponse>("/api/read/history", { threadId: id, turnId, itemCursor, ...meta });
     if (this.isStaleRead(id, epoch, authEpoch)) return { ok: false };
     if (resp?.scope !== "items" || resp.turnId !== turnId || !Array.isArray(resp.data)) throw new Error("会话消息分页归属无效");
+    this.flushPendingDeltasBeforeHistoryCommit(id);
     const live = this.deps.liveStore.getState();
     const existing = live.byThreadId[id]?.turns.find(t => t.id === turnId);
     const incoming = resp.data.find(t => t.id === turnId) ?? resp.data[0];
@@ -3729,6 +3818,7 @@ class ConversationControllerRuntime {
       const nextMode: "detached" | "live_tail" = canEnterLiveTail ? "live_tail" : "detached";
       const nextOlderCursor = canEnterLiveTail ? alignedOlderCursor : u.hasOlder ? explicitOlderCursor : null;
 
+      this.flushPendingDeltasBeforeHistoryCommit(id);
       const live = this.deps.liveStore.getState();
       const sliceAfterJump = live.byThreadId[id];
       const meta = {
@@ -5361,6 +5451,12 @@ class ConversationControllerRuntime {
       this.clearTimerFn(timer);
     }
     this.pendingRevertReloadTimers.clear();
+    for (const timer of this.gapResyncTimers.values()) {
+      this.clearTimerFn(timer);
+    }
+    this.gapResyncTimers.clear();
+    this.gapResyncAt.clear();
+    this.pendingDeltaGapResyncThreads.clear();
     this.pendingRenderDirtyThreads.clear();
     this.inFlightCompactionStops.clear();
   };

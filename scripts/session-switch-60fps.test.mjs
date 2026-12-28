@@ -496,7 +496,7 @@ test("resolveCompactionRowSpacing: 方案二全场景压缩行留白统一且不
   assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"]', "padding-bottom"), "16px");
   assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"] > .transcript-event', "margin-block"), "0");
   assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="none"]', "padding-top"), "0");
-  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="action-bar"]', "padding-top", { media: null }), "12px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="action-bar"]', "padding-top", { media: null }), "10px");
   assert.equal(
     sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="action-bar"]', "padding-top", {
       media: "(hover: none), (pointer: coarse), (max-width: 760px)",

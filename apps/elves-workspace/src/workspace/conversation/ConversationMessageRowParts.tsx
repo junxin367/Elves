@@ -27,6 +27,12 @@ export type CompactionEdgePadKind = "none" | "action-bar" | "load-button" | "reg
 export interface MessageRowProps {
   readonly item: ExtendedTranscriptItem;
   readonly isLastItem: boolean;
+  /** 阶段 1 返工（E16/F2/F3）：该条目在会话前台就绪后新到达时为 true，允许首批字平滑出字与 0.35s 渐显；挂载/切回时已存在的旧条目为 false。 */
+  readonly allowInitialStreamFade?: boolean;
+  /** 所属会话槽位是否处于前台可见（由 TranscriptSlotStage 统一透传，避免每条历史消息各自订阅全局 sessionStore）。 */
+  readonly paneActive?: boolean;
+  /** 所属轮次是否为失败/中断/取消终态（由 TranscriptSlotStage 从 liveSlice O(1) 透传，避免每条消息各自订阅 threadLiveStore）。 */
+  readonly isImmediateFinish?: boolean;
   readonly pane: ConversationPaneIdentity;
   readonly isRunning: boolean;
   readonly busy?: boolean;

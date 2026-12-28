@@ -1,9 +1,22 @@
 // E1（出字节奏、不停顿、不拖延）、E2a（首字不下移）、E3（代码即时稳定上色、结束不重建）、
-// E11（单段回答重算组件总数）、E23（流式正文不闪）。
+// E11（单段回答重算组件总数）、E21（表格和行内代码不露原始符号）、E23（流式正文不闪）。
 // 一次回放同时产出多个检查项，减少浏览器启动开销。
 
 import { makeCheckResult } from "../probe.mjs";
-import { PLAIN_ANSWER, runRecordedTurnMetrics } from "../replay.mjs";
+import {
+  PLAIN_ANSWER,
+  backendOf,
+  buildHistory,
+  loadRecording,
+  openWorkspaceApp,
+  resolveFixturePath,
+  runRecordedTurnInApp,
+  runRecordedTurnMetrics,
+  switchThreadInApp,
+} from "../replay.mjs";
+import { measureE13AfterPlayback } from "./e13.mjs";
+import { E16_SAMPLE_ANSWER_OPACITY_FN, analyzeE16FadeFrames, buildE16Result } from "./e16.mjs";
+import { E21_SAMPLE_ROW_FN_SOURCE, buildE21Result } from "./e21.mjs";
 
 async function runSinglePlayback({
   fixtureName,
@@ -13,6 +26,10 @@ async function runSinglePlayback({
   noThought = false,
   plainText = false,
   trackCodeColor = false,
+  trackRawSymbols = false,
+  trackFade = false,
+  extraHistory = null,
+  afterStop = null,
   speed = 1,
   speedScope = "all-before-end",
   stallGapFrames = 6,
@@ -22,9 +39,13 @@ async function runSinglePlayback({
     device,
     assetRoot,
     fixturesDir,
+    extraHistory,
+    afterStop,
     prepareOpts: { noThought, text: plainText ? PLAIN_ANSWER : null },
     playOpts: { speed, speedScope, stopAtEnd: plainText },
     trackCodeColor,
+    rawSymbolsSamplerSource: trackRawSymbols ? E21_SAMPLE_ROW_FN_SOURCE : null,
+    fadeSamplerSource: trackFade ? E16_SAMPLE_ANSWER_OPACITY_FN : null,
     postEndWaitMs: plainText ? 200 : 1600,
     stallGapFrames,
     plainMode: plainText,
@@ -178,12 +199,32 @@ export function evaluateE1(metrics, lagMetrics, limits) {
 export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }) {
   const want = id => !wantIds || wantIds.has(id);
   const trackCodeColor = want("E3");
-  const { metrics, errors } = await runSinglePlayback({
+  const trackRawSymbols = want("E21") && fixtureName.endsWith("-plain");
+  const trackFade = want("E16") && device === "电脑" && fixtureName.endsWith("-plain");
+  const wantE13 = want("E13") && fixtureName.endsWith("-plain");
+  const { metrics, frames, marks, errors, afterStopResult } = await runSinglePlayback({
     fixtureName,
     device,
     assetRoot,
     fixturesDir,
     trackCodeColor,
+    trackRawSymbols,
+    trackFade,
+    extraHistory: wantE13 ? { "th-tools": buildHistory(3, { prefix: "b" }) } : null,
+    afterStop: wantE13
+      ? ({ app, prepared, baseHistory, threadId }) =>
+          measureE13AfterPlayback({
+            app,
+            prepared,
+            baseHistory,
+            threadId,
+            otherThreadId: "th-tools",
+            fixtureName,
+            device,
+            limits,
+            expandViewportTo3000: true,
+          })
+      : null,
     stallGapFrames: limits["E1.stallGapFrames"],
   });
 
@@ -272,8 +313,35 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
     );
   }
 
+  if (want("E16") && device === "电脑" && fixtureName.endsWith("-plain")) {
+    const endMarkT = marks?.find(m => m[0] === "结束")?.[1] ?? null;
+    const fadeMetrics = analyzeE16FadeFrames(
+      frames.map(f => ({ t: f.now ?? f.t, fade: f.fade ?? null })),
+      { endMarkT },
+    );
+    out.push(buildE16Result({ fixtureName, device, normalMetrics: fadeMetrics, errors, limits }));
+  }
+
+  if (want("E21") && fixtureName.endsWith("-plain")) {
+    out.push(
+      buildE21Result({
+        fixtureName,
+        device,
+        frames,
+        finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
+        expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+        errors,
+        limits,
+      }),
+    );
+  }
+
   if (want("E23") && fixtureName.endsWith("-plain")) {
     out.push(buildStreamNoFlickerResult({ fixtureName, device, metrics, errors, limits }));
+  }
+
+  if (wantE13 && afterStopResult) {
+    out.push(afterStopResult);
   }
 
   return out;
@@ -299,6 +367,65 @@ export async function runPlainLagE1({ fixtureName, device, assetRoot, fixturesDi
       errors,
     },
   ];
+}
+
+/** 验收修复（Neon P2 / 阶段 1 返工 F12）：同端多份 E1③ 纯文字延迟回放共用同一浏览器内不同独立会话，省去重复冷启浏览器。 */
+export async function runPlainLagBundle({ fixtures, device, assetRoot, fixturesDir, limits }) {
+  if (!fixtures.length) return [];
+  if (fixtures.length === 1) {
+    return runPlainLagE1({ fixtureName: fixtures[0], device, assetRoot, fixturesDir, limits });
+  }
+  const mobile = device === "手机";
+  const threadIds = ["th-conv-rich", "th-tools", "th-queued", "th-approvals"].slice(0, fixtures.length);
+  const rawList = fixtures.map(name => loadRecording(resolveFixturePath(fixturesDir, name)));
+  const historyMap = {};
+  for (let i = 0; i < threadIds.length; i += 1) {
+    historyMap[threadIds[i]] = buildHistory(12, { prefix: `lag${i}` });
+  }
+  const app = await openWorkspaceApp({
+    assetRoot,
+    history: historyMap,
+    startThread: threadIds[0],
+    mobile,
+    desktop: !mobile,
+    width: mobile ? 390 : 1440,
+    height: mobile ? 844 : 1000,
+    cpu: 1,
+    patchState: base => {
+      const threads = { ...base.threads };
+      for (let i = 0; i < threadIds.length; i += 1) {
+        const tid = threadIds[i];
+        const backend = backendOf(rawList[i].threadId);
+        if (threads[tid]) threads[tid] = { ...threads[tid], backend, instanceId: `${backend}:local` };
+      }
+      return { threads };
+    },
+  });
+
+  try {
+    const out = [];
+    for (let i = 0; i < fixtures.length; i += 1) {
+      const fixtureName = fixtures[i];
+      const tid = threadIds[i];
+      if (i > 0) await switchThreadInApp(app.cdp, tid, 200);
+      const { metrics, errors } = await runRecordedTurnInApp({
+        app,
+        raw: rawList[i],
+        threadId: tid,
+        baseHistory: historyMap[tid],
+        turnId: `live-lag-${i}`,
+        prepareOpts: { text: PLAIN_ANSWER },
+        playOpts: { speed: fixtureName.endsWith("-steps") ? 4 : 1, speedScope: "steps-only", stopAtEnd: true },
+        postEndWaitMs: 200,
+        stallGapFrames: limits["E1.stallGapFrames"],
+        plainMode: true,
+      });
+      out.push({ id: "E1_LAG", target: fixtureName, device, metrics, errors });
+    }
+    return out;
+  } finally {
+    await app.close();
+  }
 }
 
 export async function runAgyNoThoughtE2a({ device, assetRoot, fixturesDir, limits }) {

@@ -113,7 +113,6 @@ import {
   streamPacerExternalStore,
   subscribeItemPacer,
   useOnDemandStreamPacedText,
-  useStreamPacedText,
 } from "./streamPacerStore";
 import {
   type InputModality,
@@ -222,7 +221,6 @@ export {
   useSessionStore,
   useSidebarStore,
   useOnDemandStreamPacedText,
-  useStreamPacedText,
   useThemeStore,
   useThreadLiveStore,
   type BindHostStreamPacerOptions,

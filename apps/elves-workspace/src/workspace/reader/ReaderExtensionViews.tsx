@@ -991,6 +991,11 @@ export interface ReaderSessionSlotContext {
   readonly scopeKey: string;
   readonly threadId: string;
   readonly visible: boolean;
+  /**
+   * 用户要求（阶段 1 返工 F10）：PC 右侧面板滑开动画期间为 true，
+   * 侧边会话与子智能体会话须立即发起读历史请求，但延迟到滑动到位后再挂载正文，保持 E10 滑到位前新增元素 <= 60。
+   */
+  readonly deferContentMount?: boolean;
   readonly onOpenFile?: (path: string, line?: number | null, sourceProjectId?: string) => void;
 }
 
@@ -998,12 +1003,21 @@ export interface SessionSlotViewProps {
   readonly tab: ReaderTab;
   readonly scopeKey: string;
   readonly visible?: boolean;
+  readonly deferContentMount?: boolean;
   readonly onOpenFile?: (path: string, line?: number | null, sourceProjectId?: string) => void;
   readonly renderSideSession?: (ctx: ReaderSessionSlotContext) => ReactNode;
   readonly renderSubagent?: (ctx: ReaderSessionSlotContext) => ReactNode;
 }
 
-export function SessionSlotView({ tab, scopeKey, visible = true, onOpenFile, renderSideSession, renderSubagent }: SessionSlotViewProps) {
+export function SessionSlotView({
+  tab,
+  scopeKey,
+  visible = true,
+  deferContentMount = false,
+  onOpenFile,
+  renderSideSession,
+  renderSubagent,
+}: SessionSlotViewProps) {
   // 每个标签保留自己的阅读 DOM、滚动和请求；详情不重复写变更列表的持久缓存。
   // 用户要求统一同文档多实例架构：PC 右侧子智能体与可写侧边会话统一挂载同文档 ConversationPane（零 iframe 冷启动、共享 WS 与 live-store）。
   const threadId = tab.threadId ?? tab.sideSessionData?.threadId ?? tab.subagentData?.threadId ?? "";
@@ -1019,7 +1033,7 @@ export function SessionSlotView({ tab, scopeKey, visible = true, onOpenFile, ren
         data-thread-id={threadId}
         data-pane-visible={visible ? "true" : "false"}
       >
-        {slotRenderer({ tab, scopeKey, threadId, visible, onOpenFile })}
+        {slotRenderer({ tab, scopeKey, threadId, visible, deferContentMount, onOpenFile })}
       </div>
     );
   }
