@@ -30,6 +30,7 @@ Do not escalate from Light to Heavy unless you identify a specific unverified as
 ## Phase 1: Traffic-Weighted & Four-Layer Diagnosis
 
 1. **Parallelize cross-module discovery to protect main-session context:** When diagnosis spans more than 3 modules or multiple backends/layers, do not read dozens of files serially in the main session—serial full-file reading bloats context, triggers compaction, and forces re-reads. Dispatch 2–3 parallel read-only subagents (`research` via `invoke_subagent` or equivalent read-only task tool), one per independent backend, layer, or subsystem:
+   - **Model Tier (Explicit Default):** Override default `inherit` by explicitly selecting a lightweight tier (`flash` for code/call-chain tracing; `flash_lite` for high-volume file/pattern sweeps) so discovery does not burn heavy main-session models on mechanical file reading. Escalate a single worker to `inherit` or `pro` only when a lightweight pass misses evidence in a complex async/state-machine subsystem.
    - **Scope & Context:** Bound each subagent to its assigned modules/layer, the concrete symptom, and the exact verification questions; provide all needed facts directly rather than relying on parent history.
    - **Constraints:** Read-only; no edits; no speculation; report only observed evidence.
    - **Output Contract:** Concise `file:line` findings, verified facts vs gaps, and minimal code snippets (bounded to decision-relevant lines).
@@ -81,6 +82,7 @@ When writing prompts for another agent, CLI, or parallel session to execute:
 4. **Optimize parallel execution around real bottlenecks:** Pre-build verification probes so parallel worktree workers run acceptance checks and architectural ratchets *before* handoff to the coordinator; instruct the executor to ask blocking codebase questions right after initial code audit rather than after full-stage test runs; check Windows directory junctions before removing worktrees.
 5. **Run a novice-implementer review before delivery:** When prompt complexity is high, dispatch an isolated read-only subagent:
    - **Tool & Role:** Read-only subagent (`research` / `general-purpose`), acting as a first-time implementer without parent conversation history.
+   - **Model Tier (Explicit Default):** Use a lightweight tier (`flash`) for single-stage or straightforward prompts; reserve heavy reasoning tiers (`inherit` / `pro`) for multi-stage, parallel-worktree, or race-sensitive state-machine execution prompts.
    - **Scope & Context:** Only the newly drafted prompt files, referenced code entry points, and baseline commit SHA.
    - **Constraints:** Follow the prompt text literally without inferring unstated intent; do not edit files; report ambiguous instructions, missing preconditions, conflicting file ownership across parallel groups, or state-machine replay hazards (e.g., re-queuing an already-executed action).
    - **Output Contract:** Numbered findings with `Document:Section`, exact failure scenario, and concrete fix.
@@ -105,7 +107,7 @@ A completed planning deliverable MUST define:
 ## Red Flags & Rationalization Counters
 
 - "The UI stutters, so it must be a frontend rendering bug" — Stop; check usage weights and reconcile the four data layers first.
-- "I'll read dozens of files across backends inline instead of delegating" — Stop; when diagnosis crosses > 3 modules or multiple backends/layers, dispatch parallel read-only subagents so main-session context does not bloat into compaction.
+- "I'll read dozens of files across backends inline instead of delegating" — Stop; when diagnosis crosses > 3 modules or multiple backends/layers, dispatch parallel lightweight read-only subagents (`flash` / `flash_lite`) so main-session context does not bloat into compaction or waste heavy models on file scanning.
 - "Let me build a full prototype, peripheral tooling, and full regression checks while planning so execution is easier" — Stop; follow the Planning Depth Gate—Light Planning runs zero builds/prototypes, and Heavy Planning caps at the minimal core mechanism and 1 primary red/green probe.
 - "The prototype triggered a secondary regression; let me fix it, rebuild, and re-run the whole suite before writing the plan" — Stop; honor the single-round build breaker—document the pitfall and acceptance gate for the execution stage instead of iterating production fixes inside planning.
 - "3 out of 5 test runs failed, so this change broke it" — Stop; run ≥18 interleaved baseline-vs-candidate rounds before judging noisy tests.
