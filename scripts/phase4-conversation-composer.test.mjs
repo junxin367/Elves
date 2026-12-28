@@ -2899,15 +2899,14 @@ test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具
 
 test("[LP-0012] 行内编辑引用预览 Popover 复用与未接通空壳钩子清理", async () => {
   const protocolEditSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/messages/message-edit.ts"), "utf8");
-  const protocolIndexSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/index.ts"), "utf8");
   const chipsBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");
   const editInlineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx"), "utf8");
   const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
 
-  // 1) 清理 protocol/messages/message-edit.ts 与 protocol/index.ts 中生产代码从未调用的空壳注册钩子
+  // 1) 清理 protocol/messages/message-edit.ts 空壳注册钩子，且已删除的生产不可达 protocol/index.ts 不得回流
   assert.equal(protocolEditSrc.includes("registerMessageEditUiHooks"), false, "LP-0012：不得残留未接通空壳 registerMessageEditUiHooks");
   assert.equal(protocolEditSrc.includes("closeQuotePreviewPopoverHook"), false, "LP-0012：不得残留空函数 closeQuotePreviewPopoverHook");
-  assert.equal(protocolIndexSrc.includes("registerMessageEditUiHooks"), false, "LP-0012：protocol/index.ts 不得继续导出已移除的空壳钩子");
+  assert.equal(existsSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/index.ts")), false, "LP-0012：废弃出口 protocol/index.ts 不得回流");
 
   // 2) ComposerChipsBar 导出 ComposerQuotesStrip 供 MessageEditInline 复用，且保留 >=32x32px 触屏热区与 quote-preview-popover
   assert.match(chipsBarSrc, /export function ComposerQuotesStrip\b/, "LP-0012：ComposerChipsBar 必须导出 ComposerQuotesStrip");

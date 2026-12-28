@@ -123,39 +123,6 @@
       "coupledGates": [],
       "deepCleanAction": "remove_transition_branch_keep_invariants",
       "notes": "React 19 选区与 Diff 迁移期可选基线对照分支，计划 v0.3.0 前移除"
-    },
-    {
-      "id": "RETIRE-PROTOCOL-DEAD-ISLANDS",
-      "kind": "dead-island-cleanup",
-      "owner": "Test-Pruning-Stage1",
-      "status": "active",
-      "retireTrigger": {
-        "version": "0.3.0",
-        "orAfterDate": "2027-03-01",
-        "orWhenRemoved": [
-          "apps/elves-workspace/src/protocol/conversation/session-reader.ts",
-          "apps/elves-workspace/src/protocol/composer/models.ts",
-          "apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts"
-        ]
-      },
-      "productionTargets": [
-        "apps/elves-workspace/src/protocol/conversation/session-reader.ts",
-        "apps/elves-workspace/src/protocol/composer/models.ts",
-        "apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts",
-        "apps/elves-workspace/src/protocol/composer/session-menu-controller.ts",
-        "apps/elves-workspace/src/protocol/sidebar/filters.ts",
-        "apps/elves-workspace/src/protocol/index.ts"
-      ],
-      "coupledTests": [
-        "scripts/session-model.test.mjs#session-reader-and-models",
-        "scripts/phase4-protocol-stores.test.mjs#LP-0056-session-reader",
-        "scripts/conversation-pane.test.mjs#user-message-nav-status",
-        "scripts/user-message-nav.test.mjs#user-message-nav-status"
-      ],
-      "coupledFixtures": [],
-      "coupledGates": [],
-      "deepCleanAction": "delete_all_coupled",
-      "notes": "Stage 1 实证生产不可达的前端协议孤岛，人工复核后按孤岛包原子移除（engines/index.ts 避让会话体验阶段 3.5 锁定路径另行处理）"
     }
   ]
 }

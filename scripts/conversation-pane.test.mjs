@@ -32,7 +32,6 @@ const streamPacer = await importWorkspaceModule("apps/elves-workspace/src/protoc
 const activityState = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/activity-state.ts");
 const sentDisplay = await importWorkspaceModule("apps/elves-workspace/src/protocol/queue/sent-display.ts");
 const navProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav.ts");
-const navStatusProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts");
 const goalState = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/state.ts");
 const windowedProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts");
 const sessionModelProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/session-model.ts");
@@ -702,14 +701,6 @@ test("OPT-012 导览门槛/64 项分组/波浪梯度、书签存储容量上限�
   const reloaded = navProto.createBookmarkStore({ storage, maxPerThread: 2, maxBuckets: 2 });
   assert.equal(reloaded.list("scope-a", "t-1").length, 0, "超出 maxBuckets 应淘汰最久未用会话桶");
   assert.equal(reloaded.list("scope-a", "t-3").length, 1);
-
-  // ARCH-R02 / ARCH-R22 错误转译：绝不暴露 not_found_or_unavailable，网络异常转中文，带数字 code 服务端中文原样保留
-  const notFoundMsg = navStatusProto.formatNavJumpFailureMessage({ ok: false, reason: "not_found_or_unavailable" });
-  assert.equal(notFoundMsg.includes("not_found_or_unavailable"), false);
-  const netMsg = navStatusProto.formatNavJumpFailureMessage(new TypeError("Failed to fetch"));
-  assert.equal(netMsg, "无法连接电脑端服务，请重试。");
-  const syncingMsg = navStatusProto.formatNavJumpFailureMessage({ code: 503, errorCode: "sessionStoreSyncing", message: "会话存储正在同步，请稍后重试" });
-  assert.equal(syncingMsg, "会话存储正在同步，请稍后重试");
 });
 
 /* ==================== 9. 目标协议计时与 AGY/Codex/Claude 差异 ==================== */

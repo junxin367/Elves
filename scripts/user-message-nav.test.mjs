@@ -1,6 +1,6 @@
 // 右侧消息定位导航栏纯协议与算法单元测试（原样恢复自 6072e9be6，仅调整 TS 模块路径与加载器）。
-// 覆盖：buildMergedNavigationEntries、createTurnIndexCache、createBookmarkStore、computeProximityLevels、
-// formatNavJumpFailureMessage（由 user-message-nav-status.ts 独占导出）与 channels.js::isNetworkFailure。
+// 覆盖：buildMergedNavigationEntries、createTurnIndexCache、createBookmarkStore、computeProximityLevels
+// 与 channels.js::isNetworkFailure（废弃孤岛 user-message-nav-status.ts 已随生产模式清理移除）。
 // 注：原基线中依赖已删除旧 Vanilla DOM 控制器 createUserMessageNav 与旧 features.css 的视图用例已记录于 temp/protocol-migration-report.md。
 
 import assert from "node:assert/strict";
@@ -14,7 +14,6 @@ import * as channelsMod from "../assets/harness/channels.js";
 ensureWorkspaceTsHooks();
 
 const mod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav.ts");
-const statusMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts");
 
 function createMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -205,65 +204,14 @@ test("user-message-nav: BookmarkStore 容量上限裁剪与损坏 JSON 容错", 
   assert.deepEqual(store.list("s", "t3"), ["b1"]);
 });
 
-test("ARCH-R22: formatNavJumpFailureMessage 对内部原因码/网络失败/非服务端异常返回中文提示，服务端带数字 HTTP code 错误原样展示", () => {
+test("ARCH-R22: channels.js::isNetworkFailure 准确区分网络异常与普通/中止错误，user-message-nav 不再导出废弃格式化器", () => {
   assert.equal("formatNavJumpFailureMessage" in mod, false, "user-message-nav.ts 不得再重新导出 formatNavJumpFailureMessage");
-  for (const rawCode of ["not_found_or_unavailable", "aborted_or_stale", "disposed_or_unbound", "read_failed"]) {
-    const text = statusMod.formatNavJumpFailureMessage({ ok: false, reason: rawCode });
-    assert.ok(!text.includes(rawCode), `formatNavJumpFailureMessage 不得原样输出 ${rawCode}，实得：${text}`);
-    assert.ok(/[\u4e00-\u9fff]/.test(text), `formatNavJumpFailureMessage 应输出中文，实得：${text}`);
-  }
-
   assert.equal(typeof channelsMod.isNetworkFailure, "function", "channels.js 必须导出 isNetworkFailure");
   assert.equal(channelsMod.isNetworkFailure(new TypeError("Failed to fetch")), true);
   assert.equal(channelsMod.isNetworkFailure(new Error("普通错误")), false);
   assert.equal(channelsMod.isNetworkFailure(new DOMException("The operation was aborted", "AbortError")), false);
   assert.equal(channelsMod.isNetworkFailure(null), false);
   assert.equal(channelsMod.isNetworkFailure({}), false);
-
-  // 1) new TypeError("Failed to fetch")（直接传入及嵌套在 result.error 中）均返回中文提示，绝不含 Failed / fetch
-  for (const input of [
-    new TypeError("Failed to fetch"),
-    { ok: false, reason: "read_failed", error: new TypeError("Failed to fetch") },
-    { ok: false, reason: "not_found_or_unavailable", error: new TypeError("Load failed") },
-    { error: new TypeError("Failed to fetch") },
-  ]) {
-    const msg = statusMod.formatNavJumpFailureMessage(input, "定位目标历史消息失败");
-    assert.equal(msg, "无法连接电脑端服务，请重试。", `网络失败提示应统一为中文，实得：${msg}`);
-    assert.ok(!/failed|fetch|load/i.test(msg), `网络失败提示不得包含英文技术信息，实得：${msg}`);
-  }
-
-  // 2) 非服务端异常（AbortError、无 code 的脚本错误、裸英文字符串）走中文兜底，绝不拼接 error.message
-  const abortErr = new DOMException("The operation was aborted.", "AbortError");
-  const abortMsg = statusMod.formatNavJumpFailureMessage({ ok: false, reason: "read_failed", error: abortErr }, "定位目标历史消息失败");
-  assert.equal(abortMsg, "加载目标消息失败，请稍后重试");
-  assert.ok(!/abort|operation/i.test(abortMsg));
-
-  const scriptErrMsg = statusMod.formatNavJumpFailureMessage(
-    { error: new Error("Cannot read properties of undefined (reading 'turns')") },
-    "定位目标历史消息失败",
-  );
-  assert.equal(scriptErrMsg, "定位目标历史消息失败");
-  assert.ok(!/cannot|undefined|reading/i.test(scriptErrMsg));
-
-  const rawStringErrMsg = statusMod.formatNavJumpFailureMessage(
-    { ok: false, error: "NetworkError when attempting to fetch resource." },
-    "目标消息已不存在或加载失败",
-  );
-  assert.equal(rawStringErrMsg, "目标消息已不存在或加载失败");
-  assert.ok(!/networkerror|fetch/i.test(rawStringErrMsg));
-
-  // 3) 服务端返回带数字 HTTP 状态码 code 的中文错误原样展示
-  const serverErr503 = Object.assign(new Error("目标会话暂时繁忙，请稍后重试"), { code: 503 });
-  assert.equal(statusMod.formatNavJumpFailureMessage(serverErr503), "目标会话暂时繁忙，请稍后重试");
-  assert.equal(
-    statusMod.formatNavJumpFailureMessage({
-      ok: false,
-      reason: "not_found_or_unavailable",
-      error: Object.assign(new Error("目标轮次已被归档清理"), { code: 404 }),
-    }),
-    "目标轮次已被归档清理",
-  );
-  assert.equal(statusMod.formatNavJumpFailureMessage({ ok: false, code: 500, message: "会话存储读取失败，请重试" }), "会话存储读取失败，请重试");
 });
 
 // ---------------------------------------------------------------------------

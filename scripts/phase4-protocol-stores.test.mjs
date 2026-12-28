@@ -10674,12 +10674,11 @@ test("LP-0089：[M4-10C] send_404_confirmed 主/侧一致：send 回执 404 经 
  * LPK-composer-send-p0-02（LP-0056 / LP-0290 / LP-0664）
  * ========================================================================== */
 
-test("LP-0056：回执结算与 404 sendState 遇跨 epoch needsReload/queueSyncPending 触发 reloadQueue，并保留 B3、QA-R1/R2、session-reader 守卫与 applyPaneQueueSnapshotOrReload（搬自 conversation-pane.test.mjs:1243,1769,1926,2867,2990）", async () => {
-  const [liveIngestMod, liveStoreProtoMod, sessionModelMod, readerMod, teMod, viewProjMod] = await Promise.all([
+test("LP-0056：回执结算与 404 sendState 遇跨 epoch needsReload/queueSyncPending 触发 reloadQueue，并保留 B3、QA-R1/R2 与 applyPaneQueueSnapshotOrReload（搬自 conversation-pane.test.mjs:1243,1769,1926,2867,2990）", async () => {
+  const [liveIngestMod, liveStoreProtoMod, sessionModelMod, teMod, viewProjMod] = await Promise.all([
     importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/live-ingest.ts"),
     importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/live-store.ts"),
     importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/session-model.ts"),
-    importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/session-reader.ts"),
     importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/transcript-events.ts"),
     importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"),
   ]);
@@ -10918,142 +10917,6 @@ test("LP-0056：回执结算与 404 sendState 遇跨 epoch needsReload/queueSync
     assert.equal(appliedCalls.length > 0, expectApplied, name);
     assert.equal(needsReload, expectReload, name);
     assert.equal(reloadCalls > 0, expectReload, name);
-  }
-
-  // 6) C2-0085：session-reader 前台读有效性守卫 reloadQueue(!isDisposed) 与 reloadThread(isVisible/blockedByEnded) 差异
-  const prevFetch = globalThis.fetch;
-  const prevDoc = globalThis.document;
-  const prevLoc = globalThis.location;
-  const prevSessStorage = globalThis.sessionStorage;
-  const prevSessionGuard = coreStateMod.session;
-  const prevConn = coreStateMod.getConnected();
-  globalThis.location = { origin: "http://127.0.0.1:45222", href: "http://127.0.0.1:45222/" };
-  globalThis.sessionStorage = createMemoryStorageLike();
-  globalThis.document = { hidden: false, querySelector: () => null, querySelectorAll: () => [] };
-  try {
-    coreStateMod.setSession({ device: { id: "r45-lp56-guard", createdAtMs: 1 }, capabilities: {} });
-    coreStateMod.setConnected(true);
-    for (const [name, kind, mutateInFlight, expectApplied] of [
-      [
-        "reloadQueue 隐藏但未销毁仍提交",
-        "queue",
-        c => {
-          c.visible = false;
-        },
-        true,
-      ],
-      [
-        "reloadQueue 在途销毁丢弃",
-        "queue",
-        c => {
-          c.disposed = true;
-        },
-        false,
-      ],
-      [
-        "reloadThread 在途隐藏丢弃",
-        "thread",
-        c => {
-          c.visible = false;
-        },
-        false,
-      ],
-      [
-        "reloadThread 在途切入 ended 丢弃",
-        "thread",
-        c => {
-          c.paneState.lifecycle = sessionModelMod.reduceSessionLifecycle(c.paneState.lifecycle, { type: "SIDE_CLOSED" }).state;
-        },
-        false,
-      ],
-    ]) {
-      let releaseFetch = null;
-      globalThis.fetch = async input => {
-        const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
-        const okJson = data => ({
-          ok: true,
-          status: 200,
-          headers: new Headers({ "content-type": "application/json" }),
-          json: async () => data,
-          text: async () => JSON.stringify(data),
-        });
-        if (pathname === "/api/read/history") return okJson({ data: [], nextCursor: null });
-        await new Promise(resolve => {
-          releaseFetch = resolve;
-        });
-        if (pathname === "/api/read/queue") {
-          return okJson({ queuedMessages: [{ id: "q-guard-1", text: "ok" }], queueEpoch: "ep-1", queueRevision: 1 });
-        }
-        return okJson({ thread: { id: "t-guard", title: "after", status: "idle" } });
-      };
-      const ctx = {
-        disposed: false,
-        visible: true,
-        paneState: {
-          threadId: "t-guard",
-          bindingEpoch: 1,
-          thread: { id: "t-guard", title: "before", status: "idle" },
-          turns: new Map(),
-          queuedMessages: [],
-          queuedEdits: [],
-          queueVersion: 0,
-          queueSnapshotVersion: null,
-          retiredQueueEpochs: new Set(),
-          threadReadVersion: 0,
-          tokenUsageVersion: 0,
-          statusVersion: 0,
-          goalVersion: 0,
-          questionVersion: 0,
-          fastModeVersion: 0,
-          readMarkVersion: 0,
-          messageVersion: 0,
-          historyInitialized: true,
-          transcriptChecking: false,
-          historyError: "",
-          lifecycle: sessionModelMod.createSessionLifecycleState({ availability: "active" }),
-        },
-      };
-      const ctrl = readerMod.createSessionDataController({
-        paneId: `lp56-guard-${name}`,
-        paneMode: "side",
-        fixedThreadId: "t-guard",
-        ownerScope: JSON.stringify(["r45-lp56-guard", 1]),
-        state: ctx.paneState,
-        windowController: { olderCursor: null, setOlderCursor() {}, reset() {} },
-        getMessagesEl: () => null,
-        isDisposed: () => ctx.disposed,
-        isVisible: () => ctx.visible,
-        isScopeValid: () => true,
-        isActiveThread: () => false,
-        isPaneOnline: () => true,
-        scheduleMessages: () => {},
-        renderQueue: () => {},
-        renderGoalStatus: () => {},
-        updateComposer: () => {},
-        onStatusChanged: () => {},
-        onAfterHistoryLoaded: () => {},
-        onNotice: () => {},
-      });
-      try {
-        const pendingRead = kind === "queue" ? ctrl.reloadQueue() : ctrl.reloadThread();
-        for (let i = 0; i < 6; i += 1) await Promise.resolve();
-        mutateInFlight(ctx);
-        releaseFetch?.();
-        await pendingRead;
-        if (kind === "queue") assert.equal((ctx.paneState.thread.queuedMessages?.length || 0) === 1, expectApplied, name);
-        else assert.equal(ctx.paneState.thread.title === "after", expectApplied, name);
-      } finally {
-        ctrl.dispose();
-      }
-    }
-  } finally {
-    globalThis.fetch = prevFetch;
-    globalThis.document = prevDoc;
-    globalThis.location = prevLoc;
-    globalThis.sessionStorage = prevSessStorage;
-    coreStateMod.setConnected(prevConn);
-    coreStateMod.setSession(prevSessionGuard);
-    liveStoreProtoMod.clearLiveThreadStores(JSON.stringify(["r45-lp56-guard", 1]));
   }
 });
 

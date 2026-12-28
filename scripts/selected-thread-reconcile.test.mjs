@@ -1404,7 +1404,6 @@ test("LP-0266：图片重读期间切换会话、重新进入或授权变化后�
 
 test("LP-0417：503 sessionStoreSyncing 经 protocol/core/store 统一识别，4 类只读接口与 UI 均保留现场并提供重试", async () => {
   const storeMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/store.ts");
-  const navStatusMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/user-message-nav-status.ts");
   const toolModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/toolPresentationModel.ts");
   const server = await getQueueSsrServer();
   const paneHelpers = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
@@ -1431,7 +1430,6 @@ test("LP-0417：503 sessionStoreSyncing 经 protocol/core/store 统一识别，4
   const hydrateFail = toolModelMod.resolveToolHydrateFailure(syncErr);
   assert.equal(hydrateFail.buttonLabel, "重试加载完整输出");
   assert.equal(hydrateFail.errorText, "会话存储正在后台对账，请稍后重试");
-  assert.equal(navStatusMod.formatNavJumpFailureMessage(syncErr), "会话存储正在后台对账，请稍后重试");
 
   // 3) conversationController 覆盖 /api/read/history、/api/read/turnsAround、/api/read/hydrateOutput 返回 503 保留既有画面
   const liveStore = createThreadLiveStore();

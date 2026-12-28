@@ -97,8 +97,8 @@ test("Stage 1B：生产模式增强依赖图按 workspace 隔离 @/ 别名防误
     0,
     "目录 barrel 导入（./media -> media/index.ts）必须正确解析为可达生产文件，不得误报死文件",
   );
-  assert.equal(liveGraph.summary.unreachableProdFrontend, 11, "真实仓库应精确识别 11 个生产不可达前端文件");
-  assert.ok(allUnreachable.includes("apps/elves-workspace/src/protocol/conversation/session-reader.ts"), "应命中实证 3,011 行死协议孤岛");
+  assert.equal(liveGraph.summary.unreachableProdFrontend, 1, "除避让锁定的 engines/index.ts 外，非锁定前端死孤岛应已全部清零");
+  assert.deepEqual(allUnreachable, ["apps/elves-workspace/src/engines/index.ts"], "仅剩避让会话体验阶段 3.5 锁定的 engines/index.ts");
   const enginesIsland = liveGraph.islands.find(isl => isl.deadProdFiles.includes("apps/elves-workspace/src/engines/index.ts"));
   assert.equal(enginesIsland?.deferredBySessionUxLock, true, "engines/index.ts 必须标记避让 AGENTS.md 会话体验锁定路径");
 
@@ -385,8 +385,8 @@ test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向�
     },
   });
   assert.ok(
-    triage.quadrants.Q1_TEST_STALE.some(item => item.file === "scripts/session-model.test.mjs"),
-    "包含死孤岛引用的 session-model.test.mjs 应命中 Q1_TEST_STALE",
+    triage.quadrants.Q1_TEST_STALE.some(item => item.file === "scripts/phase1-incremental-markdown.test.mjs"),
+    "仍带迁移基线比对分支的 phase1-incremental-markdown.test.mjs 应命中 Q1_TEST_STALE",
   );
   assert.ok(
     triage.quadrants.Q2_BRITTLE_REWRITE.some(item => item.file === "scripts/network-probe.test.mjs"),
