@@ -1,6 +1,9 @@
-import type { ThreadTurnRecord } from "../stores/threadLiveStore";
+import { isVirtualSentTurn } from "../protocol/conversation/live-store";
+import { sentMessageIdentities } from "../protocol/queue/sent-display";
+import type { ThreadTurnItem, ThreadTurnRecord } from "../stores/threadLiveStore";
+import { shouldShowOptimisticMessageInTranscript } from "./conversation/conversationCoreModelHelpers";
 import type { ExtendedTranscriptItem } from "./conversation/UserMessageLayers";
-import { type ProjectTurnsOptions, projectTurnsToTranscript } from "./workspaceViewProjectors";
+import { type ProjectTurnsOptions, isStandaloneCompactionTurn, isStandalonePendingSteeringTurn, projectTurnsToTranscript } from "./workspaceViewProjectors";
 
 export const DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY = 24;
 
@@ -15,6 +18,14 @@ export interface CachedTranscriptProjectionInput {
   readonly inlineError: (Readonly<Record<string, unknown>> & { readonly message?: unknown }) | null;
 }
 
+interface IncrementalPrefixSummary {
+  readonly prefixLength: number;
+  readonly nativeUserIds: ReadonlySet<string>;
+  readonly turnIds: ReadonlySet<string>;
+  readonly firstTurnSeq: number | null;
+  readonly hasPendingInput: boolean;
+}
+
 interface ProjectionCacheEntry {
   readonly authEpoch: number;
   readonly turns: readonly ThreadTurnRecord[] | undefined;
@@ -22,9 +33,12 @@ interface ProjectionCacheEntry {
   readonly sessionPlan: ProjectTurnsOptions["sessionPlan"];
   readonly knownTurnIds: ProjectTurnsOptions["knownTurnIds"];
   readonly models: ProjectTurnsOptions["models"];
+  readonly explicitRemovalIds: ProjectTurnsOptions["explicitRemovalIds"];
+  readonly transcriptEvents: ProjectTurnsOptions["transcriptEvents"];
   readonly forkThreadRef: unknown;
   readonly scopedConfirmed: readonly ConfirmedMessageRecord[];
   readonly scalarSignature: string;
+  readonly prefixSummary: IncrementalPrefixSummary | null;
   readonly baseItems: ExtendedTranscriptItem[];
   readonly inlineErrRef: unknown;
   readonly inlineErrMsg: string;
@@ -130,9 +144,275 @@ function appendInlineErrorItem(
   return { items: [...baseItems, inlineItem], msg: inlineMsg };
 }
 
+function isConfirmedRecordEligible(record: ConfirmedMessageRecord): boolean {
+  if (!record || typeof record.clientMessageId !== "string" || !record.clientMessageId.trim()) return false;
+  if (record.status !== undefined) {
+    return shouldShowOptimisticMessageInTranscript(record.status);
+  }
+  return record.confirmed !== false;
+}
+
+function appendUserMessageIdentities(item: ThreadTurnItem, target: Set<string>): void {
+  for (const id of sentMessageIdentities(item) as string[]) {
+    if (id) target.add(id);
+  }
+  const extra = [item.clientMessageId, item.serverUserMessageId, item.nativeId];
+  for (const value of extra) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed) target.add(trimmed);
+    }
+  }
+}
+
+function collectConfirmedRecordIdList(record: ConfirmedMessageRecord): string[] {
+  const ids = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed) ids.add(trimmed);
+    }
+  };
+  add(record.clientMessageId);
+  add(record.messageId);
+  add(record.nativeId);
+  if (record.item) appendUserMessageIdentities(record.item, ids);
+  return [...ids];
+}
+
+function isNativeFormalUserMessage(item: ThreadTurnItem | null | undefined): boolean {
+  return Boolean(item && item.type === "userMessage" && !item.remotePendingInput && item.pendingSteering !== true);
+}
+
+function collectTurnUserMessageIds(turn: ThreadTurnRecord, options: { readonly includePending?: boolean } = {}): Set<string> {
+  const ids = new Set<string>();
+  for (const item of turn.items ?? []) {
+    if (!item || item.type !== "userMessage") continue;
+    if (!options.includePending && !isNativeFormalUserMessage(item)) continue;
+    appendUserMessageIdentities(item, ids);
+  }
+  return ids;
+}
+
+function buildIncrementalPrefixSummary(turns: readonly ThreadTurnRecord[], prefixLength: number): IncrementalPrefixSummary {
+  const nativeUserIds = new Set<string>();
+  const turnIds = new Set<string>();
+  let hasPendingInput = false;
+  for (let i = 0; i < prefixLength; i += 1) {
+    const turn = turns[i];
+    if (!turn) continue;
+    if (typeof turn.id === "string" && turn.id) turnIds.add(turn.id);
+    for (const item of turn.items ?? []) {
+      if (!item || item.type !== "userMessage") continue;
+      if (item.remotePendingInput && !item.remoteCompactionInput) {
+        hasPendingInput = true;
+      }
+      if (isNativeFormalUserMessage(item)) {
+        appendUserMessageIdentities(item, nativeUserIds);
+      }
+    }
+  }
+  const rawFirstSeq = (turns[0] as { readonly turnSeq?: unknown } | undefined)?.turnSeq;
+  const firstTurnSeq = typeof rawFirstSeq === "number" && Number.isInteger(rawFirstSeq) ? rawFirstSeq : null;
+  return { prefixLength, nativeUserIds, turnIds, firstTurnSeq, hasPendingInput };
+}
+
+function isRolledOutNativeConfirmedRecord(
+  record: ConfirmedMessageRecord,
+  prefixSummary: IncrementalPrefixSummary,
+  tailId: string,
+  knownTurnIdSet: ReadonlySet<string> | null,
+  windowIsKnown: boolean,
+  hasOlder: boolean,
+): boolean {
+  const recordTurnId = typeof record.turnId === "string" ? record.turnId.trim() : "";
+  const turnPresentInWindow = Boolean(recordTurnId && (recordTurnId === tailId || prefixSummary.turnIds.has(recordTurnId)));
+  if (turnPresentInWindow) return false;
+  if (record.settled === true) return true;
+  if (record.nativeMatched !== true) return false;
+  if (windowIsKnown && knownTurnIdSet && recordTurnId && knownTurnIdSet.has(recordTurnId)) return true;
+  if (record.pendingSteering === true || record.item?.pendingSteering === true) return false;
+  if (!hasOlder || !recordTurnId || recordTurnId.startsWith("remote-confirmed-turn:")) return false;
+  const rolledOutBySeq = typeof record.nativeTurnSeq === "number" && prefixSummary.firstTurnSeq !== null && record.nativeTurnSeq < prefixSummary.firstTurnSeq;
+  return rolledOutBySeq || record.nativeTurnTerminal === true;
+}
+
+/**
+ * 阶段 2-4：按已接替归属拆分 `scopedConfirmed`：
+ * - 已被前 `N-1` 轮原生正式 `userMessage` 接替、且未在末轮发生跨轮身份碰撞的记录，不传给末轮单轮投影；
+ * - 已在上一帧和本帧末轮均被原生正式 `userMessage` 接替的记录，仅保留到 `tailConfirmed` 对单轮合并元数据（O(1)）；
+ * - 已接替且已滑出分页窗口的记录按 `withSentMessageDisplays` 规则忽略；
+ * - 只要存在尚未被原生接替（或本帧刚从虚拟轮切入原生轮）的记录、前缀存在待过滤 `remotePendingInput` 或跨轮身份碰撞，回退全量投影。
+ */
+function partitionConfirmedForIncrementalTail(
+  scopedConfirmed: readonly ConfirmedMessageRecord[],
+  prefixSummary: IncrementalPrefixSummary,
+  prevTailTurn: ThreadTurnRecord,
+  tailTurn: ThreadTurnRecord,
+  tailId: string,
+  scopedOptions: ProjectTurnsOptions,
+): readonly ConfirmedMessageRecord[] | null {
+  if (scopedConfirmed.length === 0) return EMPTY_CONFIRMED;
+  if (prefixSummary.hasPendingInput) return null;
+
+  const tailNativeUserIds = collectTurnUserMessageIds(tailTurn);
+  const tailAllUserIds = collectTurnUserMessageIds(tailTurn, { includePending: true });
+  const prevTailNativeUserIds = collectTurnUserMessageIds(prevTailTurn);
+  const knownTurnIds = scopedOptions.knownTurnIds;
+  let knownTurnIdSet: Set<string> | null = null;
+  let windowIsKnown = false;
+  if (knownTurnIds && knownTurnIds.length > 0) {
+    knownTurnIdSet = new Set(knownTurnIds);
+    windowIsKnown = knownTurnIdSet.has(tailId);
+    if (!windowIsKnown) {
+      for (const tid of prefixSummary.turnIds) {
+        if (knownTurnIdSet.has(tid)) {
+          windowIsKnown = true;
+          break;
+        }
+      }
+    }
+  }
+  const hasOlder = scopedOptions.hasOlder === true;
+  let tailConfirmed: ConfirmedMessageRecord[] | null = null;
+
+  for (let i = 0; i < scopedConfirmed.length; i += 1) {
+    const record = scopedConfirmed[i]!;
+    if (!isConfirmedRecordEligible(record)) continue;
+    const ids = collectConfirmedRecordIdList(record);
+    const matchedPrefix = ids.some(id => prefixSummary.nativeUserIds.has(id));
+    if (matchedPrefix) {
+      if (ids.some(id => tailAllUserIds.has(id))) return null;
+      continue;
+    }
+    const matchedTailNow = ids.some(id => tailNativeUserIds.has(id));
+    if (matchedTailNow) {
+      if (!ids.some(id => prevTailNativeUserIds.has(id))) return null;
+      if (!tailConfirmed) tailConfirmed = [];
+      tailConfirmed.push(record);
+      continue;
+    }
+    if (isRolledOutNativeConfirmedRecord(record, prefixSummary, tailId, knownTurnIdSet, windowIsKnown, hasOlder)) {
+      continue;
+    }
+    return null;
+  }
+
+  return tailConfirmed ?? EMPTY_CONFIRMED;
+}
+
+function extractPositiveSentAtMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function mergeConfirmedFieldsIntoNativeUserMessage(nativeItem: ThreadTurnItem, record: ConfirmedMessageRecord): ThreadTurnItem {
+  const prevItem = record.item;
+  const itemSentAtMs = extractPositiveSentAtMs((nativeItem as { readonly sentAtMs?: unknown }).sentAtMs);
+  const recordSentAtMs =
+    extractPositiveSentAtMs(record.sentAtMs) ?? extractPositiveSentAtMs((prevItem as { readonly sentAtMs?: unknown } | undefined)?.sentAtMs);
+  const needsSentAt = itemSentAtMs === undefined && recordSentAtMs !== undefined;
+  const fallbackContent =
+    Array.isArray(prevItem?.content) && prevItem.content.length > 0
+      ? prevItem.content
+      : Array.isArray(record.content) && record.content.length > 0
+        ? record.content
+        : typeof record.text === "string" && record.text.length > 0
+          ? [{ type: "text", text: record.text }]
+          : null;
+  const nativeContent = (nativeItem as { readonly content?: readonly unknown[] }).content;
+  const needsContent = Boolean(fallbackContent?.length && !(Array.isArray(nativeContent) && nativeContent.length > 0));
+  const nativeRec = nativeItem as Record<string, unknown>;
+  const prevRec = prevItem as Record<string, unknown> | undefined;
+  const prevRemoteImages = Array.isArray(prevRec?.remoteImages) && prevRec.remoteImages.length > 0 ? prevRec.remoteImages : null;
+  const needsRemoteImages = Boolean(prevRemoteImages && !(Array.isArray(nativeRec.remoteImages) && nativeRec.remoteImages.length > 0));
+  const prevRemoteVideos = Array.isArray(prevRec?.remoteVideos) && prevRec.remoteVideos.length > 0 ? prevRec.remoteVideos : null;
+  const needsRemoteVideos = Boolean(prevRemoteVideos && !(Array.isArray(nativeRec.remoteVideos) && nativeRec.remoteVideos.length > 0));
+  const prevFileAttachments = Array.isArray(prevRec?.fileAttachments) && prevRec.fileAttachments.length > 0 ? prevRec.fileAttachments : null;
+  const needsFileAttachments = Boolean(prevFileAttachments && !Object.hasOwn(nativeRec, "fileAttachments"));
+  const prevQuotedRefs = Array.isArray(prevRec?.quotedReferences) && prevRec.quotedReferences.length > 0 ? prevRec.quotedReferences : null;
+  const needsQuotedRefs = Boolean(prevQuotedRefs && !(Array.isArray(nativeRec.quotedReferences) && nativeRec.quotedReferences.length > 0));
+  const needsClientId = !nativeItem.clientId && typeof nativeItem.clientMessageId === "string" && nativeItem.clientMessageId.trim().length > 0;
+  const needsConfirmedFlag = nativeItem.remoteConfirmedInput !== true;
+  const needsPendingFalse = !nativeItem.remotePendingInput && nativeItem.remotePendingInput !== false;
+  if (
+    !needsSentAt &&
+    !needsContent &&
+    !needsRemoteImages &&
+    !needsRemoteVideos &&
+    !needsFileAttachments &&
+    !needsQuotedRefs &&
+    !needsClientId &&
+    !needsConfirmedFlag &&
+    !needsPendingFalse
+  ) {
+    return nativeItem;
+  }
+  return {
+    ...nativeItem,
+    ...(needsConfirmedFlag ? { remoteConfirmedInput: true } : {}),
+    ...(needsPendingFalse ? { remotePendingInput: false } : {}),
+    ...(needsClientId ? { clientId: nativeItem.clientMessageId!.trim() } : {}),
+    ...(needsSentAt ? { sentAtMs: recordSentAtMs } : {}),
+    ...(needsContent ? { content: fallbackContent! } : {}),
+    ...(needsRemoteImages ? { remoteImages: prevRemoteImages! } : {}),
+    ...(needsRemoteVideos ? { remoteVideos: prevRemoteVideos! } : {}),
+    ...(needsFileAttachments ? { fileAttachments: prevFileAttachments! } : {}),
+    ...(needsQuotedRefs ? { quotedReferences: prevQuotedRefs!, quotePromptText: prevRec?.quotePromptText ?? "" } : {}),
+  } as ThreadTurnItem;
+}
+
+/**
+ * 若末轮不存在待过滤的 `remotePendingInput` 且每条 `tailConfirmed` 均唯一命中末轮中的原生正式 `userMessage`，
+ * 直接原地浅补合缺失元数据（sentAtMs / 附件 / 引用等）并跳过重型 `reconcileConfirmedMessages` 隔离区，
+ * 使发过消息后的流式尾轮投影开销与未发消息场景完全持平。
+ */
+function tryPatchTailTurnForNativeConfirmed(tailTurn: ThreadTurnRecord, tailConfirmed: readonly ConfirmedMessageRecord[]): ThreadTurnRecord | null {
+  if (tailConfirmed.length === 0) return tailTurn;
+  const rawItems = tailTurn.items ?? [];
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const item = rawItems[i];
+    if (item && item.remotePendingInput && !item.remoteCompactionInput) return null;
+  }
+  const matchedByRecord = new Map<number, ConfirmedMessageRecord>();
+  for (let r = 0; r < tailConfirmed.length; r += 1) {
+    const record = tailConfirmed[r]!;
+    const recIds = new Set(collectConfirmedRecordIdList(record));
+    let matchedIdx = -1;
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const item = rawItems[i];
+      if (!isNativeFormalUserMessage(item)) continue;
+      const itemIds = new Set<string>();
+      appendUserMessageIdentities(item!, itemIds);
+      let hits = false;
+      for (const id of itemIds) {
+        if (recIds.has(id)) {
+          hits = true;
+          break;
+        }
+      }
+      if (!hits) continue;
+      if (matchedIdx >= 0 || matchedByRecord.has(i)) return null;
+      matchedIdx = i;
+    }
+    if (matchedIdx < 0) return null;
+    matchedByRecord.set(matchedIdx, record);
+  }
+  let patchedItems: ThreadTurnItem[] | null = null;
+  for (const [idx, record] of matchedByRecord) {
+    const orig = rawItems[idx]!;
+    const merged = mergeConfirmedFieldsIntoNativeUserMessage(orig, record);
+    if (merged !== orig) {
+      if (!patchedItems) patchedItems = [...rawItems];
+      patchedItems[idx] = merged;
+    }
+  }
+  return patchedItems ? { ...tailTurn, items: patchedItems } : tailTurn;
+}
+
 /**
  * 尝试对长会话流式吐字执行定稿轮次前缀切片增量复用：
- * 仅当前 `N-1` 个轮次对象引用完全未变、无待对账 confirmedMessages、非 Claude 全局 sessionPlan 跨轮挂尾模式且末轮具有唯一非空 turn.id 时，
+ * 当前 `N-1` 个轮次对象引用完全未变、非 Claude 全局 sessionPlan 跨轮挂尾模式、无显式删除过滤且末轮具有唯一非空 turn.id，
+ * 且全部 `confirmedMessages` 均已被原生正式消息接替（或已接替滑出窗口）时，
  * 直接复用前 `N-1` 轮已产出的条目切片，只对最后 1 个活跃轮次执行投影。
  */
 function tryProjectIncrementalTail(
@@ -141,9 +421,12 @@ function tryProjectIncrementalTail(
   scopedOptions: ProjectTurnsOptions,
   scopedConfirmed: readonly ConfirmedMessageRecord[],
   scalarSignature: string,
-): ExtendedTranscriptItem[] | null {
+): { readonly items: ExtendedTranscriptItem[]; readonly prefixSummary: IncrementalPrefixSummary | null } | null {
   if (!turns || !prev.turns || turns.length < 2 || turns.length !== prev.turns.length) return null;
-  if (scopedConfirmed.length > 0 || prev.scopedConfirmed.length > 0) return null;
+  if (!areRefArraysShallowEqual(prev.scopedConfirmed, scopedConfirmed)) return null;
+  if (scopedOptions.explicitRemovalIds?.length || prev.explicitRemovalIds?.length) return null;
+  if (!Object.is(prev.transcriptEvents, scopedOptions.transcriptEvents)) return null;
+  if (!Object.is(prev.knownTurnIds, scopedOptions.knownTurnIds)) return null;
   if (scopedOptions.createdHandoverTurn || prev.createdHandoverTurn) return null;
   if (scopedOptions.backend === "claude" && (scopedOptions.sessionPlan || prev.sessionPlan)) return null;
   if (prev.scalarSignature !== scalarSignature) return null;
@@ -153,7 +436,17 @@ function tryProjectIncrementalTail(
   const lastIdx = turns.length - 1;
   const tailTurn = turns[lastIdx];
   const prevTailTurn = prev.turns[lastIdx];
-  if (!tailTurn || !prevTailTurn || tailTurn.pendingUserMessageAdmission === true || prevTailTurn.pendingUserMessageAdmission === true) {
+  if (!tailTurn || !prevTailTurn) {
+    return null;
+  }
+  // 验收修复（Carbon C2）：独立待生效引导末轮、虚拟已发送末轮与纯压缩合成末轮均依赖前序真实轮次上下文（lastRealTurnIndex / trailingPendingSteeringIndices），
+  // 不可截断为单元素数组做尾轮增量投影，必须回退全量投影。
+  const isContextDependentTail = (turn: ThreadTurnRecord) =>
+    turn.pendingUserMessageAdmission === true ||
+    isVirtualSentTurn(turn) ||
+    isStandalonePendingSteeringTurn(turn) ||
+    isStandaloneCompactionTurn(turn, scopedOptions.transcriptEvents);
+  if (isContextDependentTail(tailTurn) || isContextDependentTail(prevTailTurn)) {
     return null;
   }
   const tailId = typeof tailTurn.id === "string" ? tailTurn.id.trim() : "";
@@ -172,14 +465,42 @@ function tryProjectIncrementalTail(
   for (let i = cutIndex; i < prev.baseItems.length; i += 1) {
     if (prev.baseItems[i]?.turnId !== tailId) return null;
   }
-  const tailItems = projectTurnsToTranscript([tailTurn], scopedOptions);
-  return cutIndex === 0 ? tailItems : [...prev.baseItems.slice(0, cutIndex), ...tailItems];
+
+  let prefixSummary: IncrementalPrefixSummary | null = prev.prefixSummary && prev.prefixSummary.prefixLength === lastIdx ? prev.prefixSummary : null;
+  let effectiveTailTurn = tailTurn;
+  let tailOptions = scopedOptions;
+  if (scopedConfirmed.length > 0) {
+    if (!prefixSummary) {
+      prefixSummary = buildIncrementalPrefixSummary(turns, lastIdx);
+    }
+    const tailConfirmed = partitionConfirmedForIncrementalTail(scopedConfirmed, prefixSummary, prevTailTurn, tailTurn, tailId, scopedOptions);
+    if (tailConfirmed === null) return null;
+    const patchedTail = tryPatchTailTurnForNativeConfirmed(tailTurn, tailConfirmed);
+    if (patchedTail !== null) {
+      effectiveTailTurn = patchedTail;
+      tailOptions = { ...scopedOptions, confirmedMessages: undefined };
+    } else {
+      tailOptions =
+        tailConfirmed === scopedOptions.confirmedMessages
+          ? scopedOptions
+          : {
+              ...scopedOptions,
+              confirmedMessages: tailConfirmed.length > 0 ? tailConfirmed : undefined,
+            };
+    }
+  }
+
+  const tailItems = projectTurnsToTranscript([effectiveTailTurn], tailOptions);
+  return {
+    items: cutIndex === 0 ? tailItems : [...prev.baseItems.slice(0, cutIndex), ...tailItems],
+    prefixSummary,
+  };
 }
 
 /**
  * 创建按 `threadId` 隔离的 LRU 双层线程投影缓存（默认容量 24 个会话）：
  * 1. 会话级 `Object.is` 引用元组直出：在活跃会话间来回切换时 O(1) 返回原 `ExtendedTranscriptItem[]` 引用，消除全量轮次重跑与下游无效 VDOM Diff；
- * 2. 轮次级前缀增量复用：长会话流式吐字期间仅重投影末尾变化轮次；
+ * 2. 轮次级前缀增量复用：长会话流式吐字期间仅重投影末尾变化轮次（含已被原生接替的已确认发送记录）；
  * 3. `authEpoch` 推进时自动整池清空，杜绝跨授权残留。
  */
 export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY): TranscriptProjectionCache {
@@ -220,6 +541,8 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
           Object.is(hit.sessionPlan, scopedOptions.sessionPlan) &&
           Object.is(hit.knownTurnIds, scopedOptions.knownTurnIds) &&
           Object.is(hit.models, scopedOptions.models) &&
+          Object.is(hit.explicitRemovalIds, scopedOptions.explicitRemovalIds) &&
+          Object.is(hit.transcriptEvents, scopedOptions.transcriptEvents) &&
           Object.is(hit.forkThreadRef, forkThreadRef) &&
           hit.scalarSignature === scalarSignature &&
           areRefArraysShallowEqual(hit.scopedConfirmed, scopedConfirmed);
@@ -247,9 +570,9 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
         }
       }
 
-      const baseItems =
-        (hit && hit.authEpoch === input.authEpoch ? tryProjectIncrementalTail(hit, input.turns, scopedOptions, scopedConfirmed, scalarSignature) : null) ??
-        projectTurnsToTranscript(input.turns, scopedOptions);
+      const incremental =
+        hit && hit.authEpoch === input.authEpoch ? tryProjectIncrementalTail(hit, input.turns, scopedOptions, scopedConfirmed, scalarSignature) : null;
+      const baseItems = incremental ? incremental.items : projectTurnsToTranscript(input.turns, scopedOptions);
       const withErr = appendInlineErrorItem(baseItems, input.inlineError);
       const nextEntry: ProjectionCacheEntry = {
         authEpoch: input.authEpoch,
@@ -258,9 +581,12 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
         sessionPlan: scopedOptions.sessionPlan,
         knownTurnIds: scopedOptions.knownTurnIds,
         models: scopedOptions.models,
+        explicitRemovalIds: scopedOptions.explicitRemovalIds,
+        transcriptEvents: scopedOptions.transcriptEvents,
         forkThreadRef,
         scopedConfirmed,
         scalarSignature,
+        prefixSummary: incremental ? incremental.prefixSummary : null,
         baseItems,
         inlineErrRef: input.inlineError,
         inlineErrMsg: withErr.msg,

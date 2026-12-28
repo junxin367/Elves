@@ -943,3 +943,76 @@ test("阶段 1 返工 F3 刷新首显回归：冷打开/整页刷新历史加载
     "新建会话刚切入时首条用户消息已就位，应允许首轮助手回复平滑出字与渐显",
   );
 });
+
+test("验收修复（Neon P6 / G2）：停止后外部清进度或 immediateFinish 复位后再收到迟到 inProgress 快照，均须从已有全文续接不重打", async () => {
+  const pacerProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/stream-pacer.ts");
+  const pacerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+
+  await withVirtualClock(async clock => {
+    pacerProto.clearStreamPacer("*");
+    const store = pacerStoreMod.createStreamPacerExternalStore();
+    const dispose = pacerStoreMod.bindHostStreamPacer(pacerProto.registerMainStreamPacerListener, { store });
+    try {
+      const key = "th-g2:item-1";
+      const textBeforeStop = "用户点停止前已经平滑展示出来的完整回答段落。".repeat(20);
+      assert.ok(textBeforeStop.length > 300);
+
+      // 1) 路径 A：流式输出中（tracked=true）外部 flushStreamPacerForThread 清空进度（displayedLength=-1），随后补读到 inProgress
+      assert.equal(
+        pacerStoreMod.shouldSeedStreamPacerOnSync({
+          action: "pace_normal",
+          tracked: true,
+          everDisplayedForKey: true,
+          currentDisplayedLength: -1,
+        }),
+        true,
+        "G2 路径 A：进度被清空后 tracked 仍为 true 时必须以 seedIfNew=true 从已有全文续接",
+      );
+
+      // 2) 路径 B（Neon 存疑实证）：先收到 interrupted (streaming:false, immediateFinish:true) 复位 tracked=false / seededKey=""，
+      // 约 0.1s 后补读迟到快照把 streaming 翻回 true 且仍处于 allowInitialStreamFade (seedIfNewOverride=false)
+      assert.equal(
+        pacerStoreMod.shouldSeedStreamPacerOnSync({
+          action: "pace_normal",
+          tracked: false,
+          everDisplayedForKey: true,
+          currentDisplayedLength: -1,
+        }),
+        true,
+        "G2 路径 B：immediateFinish 复位追踪后，同一条目已展示过非空正文再收迟到 inProgress 仍须 seedIfNew=true，禁止回退第 0 字重打",
+      );
+
+      // 3) 对照：全新未展示过的条目首帧到达（everDisplayedForKey=false, tracked=false, seedIfNewOverride=false）必须保持从 0 平滑吐字
+      assert.equal(
+        pacerStoreMod.shouldSeedStreamPacerOnSync({
+          action: "pace_normal",
+          tracked: false,
+          everDisplayedForKey: false,
+          currentDisplayedLength: -1,
+        }),
+        false,
+        "全新流式回答首次到达仍应从 0 平滑吐字，不得误打底",
+      );
+
+      // 4) 端到端 pacer 验证：seedIfNew=true 续接后 0 掉字，随后新到达内容继续平滑推进
+      pacerProto.syncStreamText(key, textBeforeStop, { running: true, seedIfNew: true });
+      pacerStoreMod.clearProtocolStreamPacerForThread("th-g2", store);
+      assert.equal(store.getDisplayedLengthSnapshot(key).displayedLength, -1, "停止清进度后 Store 进度应重置为 -1");
+      const lateSeed = pacerStoreMod.shouldSeedStreamPacerOnSync({
+        action: "pace_normal",
+        tracked: false,
+        everDisplayedForKey: true,
+        currentDisplayedLength: store.getDisplayedLengthSnapshot(key).displayedLength,
+      });
+      const resumed = pacerProto.syncStreamText(key, textBeforeStop, { running: true, seedIfNew: lateSeed });
+      assert.equal(resumed.text.length, textBeforeStop.length, "迟到 inProgress 续接首帧不得掉回几十字重打");
+      clock.setNow(clock.now() + 100);
+      const afterMore = pacerProto.syncStreamText(key, `${textBeforeStop}后续增量文字继续平滑放出。`, { running: true, seedIfNew: false });
+      assert.equal(afterMore.text.length, textBeforeStop.length, "续接后已有全文不回退");
+      assert.equal(afterMore.active, true, "续接后的新增文字应进入平滑出字队列");
+    } finally {
+      dispose();
+      pacerProto.clearStreamPacer("*");
+    }
+  });
+});

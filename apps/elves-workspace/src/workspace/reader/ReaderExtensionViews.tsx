@@ -991,6 +991,8 @@ export interface ReaderSessionSlotContext {
   readonly scopeKey: string;
   readonly threadId: string;
   readonly visible: boolean;
+  /** 正文此刻看得见：面板收起的滑出过程里仍为 true，切到别的标签或收完后才是 false。正文据此停掉逐字和渐显；不要用 visible，它在开始收起时就变 false。 */
+  readonly contentVisible?: boolean;
   /**
    * 用户要求（阶段 1 返工 F10）：PC 右侧面板滑开动画期间为 true，
    * 侧边会话与子智能体会话须立即发起读历史请求，但延迟到滑动到位后再挂载正文，保持 E10 滑到位前新增元素 <= 60。
@@ -1003,6 +1005,7 @@ export interface SessionSlotViewProps {
   readonly tab: ReaderTab;
   readonly scopeKey: string;
   readonly visible?: boolean;
+  readonly contentVisible?: boolean;
   readonly deferContentMount?: boolean;
   readonly onOpenFile?: (path: string, line?: number | null, sourceProjectId?: string) => void;
   readonly renderSideSession?: (ctx: ReaderSessionSlotContext) => ReactNode;
@@ -1013,6 +1016,7 @@ export function SessionSlotView({
   tab,
   scopeKey,
   visible = true,
+  contentVisible = true,
   deferContentMount = false,
   onOpenFile,
   renderSideSession,
@@ -1033,7 +1037,7 @@ export function SessionSlotView({
         data-thread-id={threadId}
         data-pane-visible={visible ? "true" : "false"}
       >
-        {slotRenderer({ tab, scopeKey, threadId, visible, deferContentMount, onOpenFile })}
+        {slotRenderer({ tab, scopeKey, threadId, visible, contentVisible, deferContentMount, onOpenFile })}
       </div>
     );
   }

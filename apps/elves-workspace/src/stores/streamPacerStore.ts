@@ -336,6 +336,27 @@ export function resolveStreamPacerInitialSyncAction({
 }
 
 /**
+ * 阶段 1 补修 G2 + 验收修复（Neon P6）：
+ * 停止、报错、重载历史会清掉该会话的出字进度（displayedLength < 0），`immediateFinish` 也会在收到 interrupted 后先复位追踪态。
+ * 只要该条目仍在跟踪或此前已向界面展示过非空正文（everDisplayedForKey=true），后续 0.1s 迟到补读若仍返回 inProgress，
+ * 必须以 seedIfNew=true 从已有全文续接，严禁退回第 0 字清空重打。
+ */
+export function shouldSeedStreamPacerOnSync({
+  action,
+  tracked,
+  everDisplayedForKey,
+  currentDisplayedLength,
+}: {
+  readonly action: ReturnType<typeof resolveStreamPacerInitialSyncAction>;
+  readonly tracked: boolean;
+  readonly everDisplayedForKey: boolean;
+  readonly currentDisplayedLength: number;
+}): boolean {
+  if (action === "seed_existing") return true;
+  return (tracked || everDisplayedForKey) && currentDisplayedLength < 0;
+}
+
+/**
  * 阶段 1 返工 F4：判定流式助手正文气泡是否应暂藏以原地维持“正在思考”行：
  * - 仅条目刚出现且尚未画出任何可见文字时允许暂藏；
  * - 已有可见文字的气泡（hasRevealedCurrentItem=true）任何情况都不能再收成 0 高度。
@@ -430,8 +451,10 @@ export function useOnDemandStreamPacedText(
   const immediateFinish = opts.immediateFinish === true;
   const activeKey = typeof itemKey === "string" && itemKey.length > 0 ? itemKey : "";
   const [tracking, setTracking] = useState<boolean>(false);
+  const [everDisplayedKey, setEverDisplayedKey] = useState<string>("");
   const seededKeyRef = useRef<string>("");
   const trackedRef = useRef<boolean>(false);
+  const everDisplayedKeyRef = useRef<string>("");
 
   const shouldSubscribe = Boolean(activeKey) && active && !immediateFinish && (streaming || tracking);
   const snapshot = useSyncExternalStore(
@@ -450,6 +473,9 @@ export function useOnDemandStreamPacedText(
     return () => {
       if (seededKeyRef.current === activeKey) {
         seededKeyRef.current = "";
+      }
+      if (everDisplayedKeyRef.current === activeKey) {
+        everDisplayedKeyRef.current = "";
       }
       trackedRef.current = false;
       if (activeKey) {
@@ -478,6 +504,11 @@ export function useOnDemandStreamPacedText(
       }
     };
 
+    if (fullText.length > 0 && (trackedRef.current || !streaming || !active || immediateFinish)) {
+      everDisplayedKeyRef.current = activeKey;
+      setEverDisplayedKey(prev => (prev === activeKey ? prev : activeKey));
+    }
+
     if (!active || (!streaming && (immediateFinish || !trackedRef.current))) {
       resetActiveKeyTracking();
       return;
@@ -505,6 +536,9 @@ export function useOnDemandStreamPacedText(
       return;
     }
 
+    // 停止、报错、重新载入历史都会把这个会话的出字进度整个清掉；先收到 interrupted + immediateFinish 复位后再到迟到 inProgress 快照亦然。
+    // 只要这一行原来在跟踪或此前已展示过非空正文、现在进度没了，说明字早已显示过：从已显示的全文接着写，不能重建成从第 0 字开始。
+    const currentDisplayedLength = store.getDisplayedLengthSnapshot(activeKey).displayedLength;
     const action = resolveStreamPacerInitialSyncAction({
       isFirstForKey,
       fullTextLength: fullText.length,
@@ -517,7 +551,17 @@ export function useOnDemandStreamPacedText(
       return;
     }
 
-    const paced = syncStreamText(activeKey, fullText, { running: streaming, seedIfNew: action === "seed_existing" });
+    const seedIfNew = shouldSeedStreamPacerOnSync({
+      action,
+      tracked: trackedRef.current,
+      everDisplayedForKey: everDisplayedKeyRef.current === activeKey,
+      currentDisplayedLength,
+    });
+    const paced = syncStreamText(activeKey, fullText, { running: streaming, seedIfNew });
+    if (fullText.length > 0) {
+      everDisplayedKeyRef.current = activeKey;
+      setEverDisplayedKey(prev => (prev === activeKey ? prev : activeKey));
+    }
     const keepPinnedLength = streaming || Boolean(paced?.active);
     const nextLength = keepPinnedLength ? (typeof paced?.text === "string" ? paced.text.length : fullText.length) : -1;
     store.publishDisplayedLength(activeKey, nextLength, Boolean(paced?.active));
@@ -547,7 +591,13 @@ export function useOnDemandStreamPacedText(
   // 若宿主 pacer 已注册，首渲暂返回空串等待紧接着同步执行的 useLayoutEffect 吐出首帧步长，
   // 避免未分步的首批字整批直出 DOM 而跳过平滑出字与 0.35s 渐显（绘制前同步完成，无闪空）。
   const awaitInitialPacedCommit =
-    shouldSubscribe && seedIfNewOverride === false && !tracking && snapshot.displayedLength < 0 && fullText.length > 0 && hasStreamPacerListeners();
+    shouldSubscribe &&
+    seedIfNewOverride === false &&
+    everDisplayedKey !== activeKey &&
+    !tracking &&
+    snapshot.displayedLength < 0 &&
+    fullText.length > 0 &&
+    hasStreamPacerListeners();
   return awaitInitialPacedCommit ? "" : resolveStreamPacedText(fullText, snapshot, shouldSubscribe);
 }
 

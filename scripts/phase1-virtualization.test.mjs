@@ -515,7 +515,7 @@ test("UIP-0124 / UIP-0125 / UIP-0273：切会话隔离虚拟列表防重影与�
   assert.match(vtlSrc, /virtualizer\.measure\(\)/, "就地切换 sessionKey 时须清空虚拟列表测量缓存（UIP-0125）");
   assert.match(
     vtlSrc,
-    /const initialFollowOffset = useMemo\(\(\) => \{\s*if \(hasInitialDetachedRestore\) return Math\.max\(0,\s*resolvedInitialSnapshot\?\.scrollTop \?\? 0\);[\s\S]*?initialOffset:\s*initialFollowOffset/,
+    /const \[initialFollowOffset\] = useState\(\(\) => \{\s*if \(hasInitialDetachedRestore\) return Math\.max\(0,\s*resolvedInitialSnapshot\?\.scrollTop \?\? 0\);[\s\S]*?initialOffset:\s*initialFollowOffset/,
     "切回离底会话须以保存的 scrollTop 初始化虚拟列表偏移（UIP-0273）",
   );
   const subIdx = vtlSrc.indexOf("controller.subscribe(syncState)");
@@ -1467,8 +1467,9 @@ test("2026-12-22 侧边会话单格上滑与划词跳变回归：flushSync 未�
   const convCtrlSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/runtime/conversationController.ts"), "utf8");
   const orchestratorSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/panel/panelMotionAnchorOrchestrator.ts"), "utf8");
 
-  // 1) 侧边/子智能体保活槽位禁止回退为 display:none，控制器绑定 backend 且轻量分页支持连字符线程 ID
-  assert.match(readerKeepAliveSrc, /pointer-events-none invisible absolute inset-0 -z-10 flex/);
+  // 1) 阶段 1（1-7⑤ + M1）：侧边/子智能体保活槽位切到后台标签或面板收起完成后改为 display:none（hidden）退出排版，并向面板透传 contentVisible
+  assert.match(readerKeepAliveSrc, /pointer-events-none absolute inset-0 -z-10 hidden contain-layout/);
+  assert.match(readerKeepAliveSrc, /contentVisible=\{isCurrentPaneVisible\}/);
   assert.match(sideViewSrc, /sideController\.syncPaneBackend\(/);
   assert.match(subagentViewSrc, /subagentController\.syncPaneBackend\(/);
   assert.match(convCtrlSrc, /\/\^\(\?:claude\|antigravity\|agy\)\[:_-\]\/i\.test\(threadId\)/);
@@ -1550,11 +1551,7 @@ test("2026-12-22 回归：多轮复用同名 data-row-id（如 agy-msg-5）时�
   const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
   assert.match(vtSrc, /data-row-key=\{String\(virtualRow\.key\)\}/, "虚拟行 DOM 必须输出唯一稳定的 data-row-key 供锚定执行器查询");
   assert.match(vtSrc, /const rawKey = turnId \? `\$\{turnId\}\\u0000\$\{rawIdOrKey\}` : rawIdOrKey;/, "buildScopedTranscriptItemKeys 必须并入 turnId 作用域");
-  assert.match(
-    vtSrc,
-    /findRowIndexByAnchorKey\(currentItems, scopedItemKeysRef\.current, anchor\.rowId\)/,
-    "rangeExtractor 保活锚点须优先匹配唯一 scopedItemKeys",
-  );
+  assert.match(vtSrc, /findRowIndexByAnchorKey\(items, scopedItemKeys, anchor\.rowId\)/, "rangeExtractor 保活锚点须优先匹配唯一 scopedItemKeys");
 });
 
 test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧轨零滞后同步、程序化多目标回声防误脱附、布局钳位同步基准与切离未补偿增高快照保护", () => {
@@ -1638,7 +1635,7 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
 test("2026-12-22 S5 回归：跨行划词选区按稳定行键（startKey/endKey）追踪，顶部 prepend 加载更早历史后仍保活原选区行不丢失", () => {
   const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
   assert.match(vtSrc, /export function resolveSelectionPinnedIndexRange\(/);
-  assert.match(vtSrc, /resolveSelectionPinnedIndexRange\(selectionPinnedRangeRef\.current, scopedItemKeysRef\.current\)/);
+  assert.match(vtSrc, /resolveSelectionPinnedIndexRange\(selectionPinnedRange, scopedItemKeys\)/);
   assert.match(vtSrc, /\(\) => scopedItemKeysRef\.current,\s*\);\s*\},/);
   assert.match(vtSrc, /readonly startKey\?: string;\s*readonly endKey\?: string;/);
 });

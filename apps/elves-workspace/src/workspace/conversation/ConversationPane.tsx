@@ -5,6 +5,7 @@ import { MarkdownView } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
 import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
 import { useOnDemandStreamPacedText } from "../../stores/streamPacerStore";
+import { getLiveItemDisplayText, useLiveItemText } from "../../stores/threadStructure";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
 import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, renderSpecialRoleRow } from "./ConversationMessageRow";
@@ -71,7 +72,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
   const { item } = rowProps;
   const {
     bubbleRef,
-    threadRecord,
+    threadInstanceId,
     questionReplies,
     hasVisibleBody,
     remoteImages,
@@ -84,18 +85,17 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
   // 订阅共享 protocolSkillCatalogs 版本号并经 catalogRevision 显式传入解析函数（防止 React Compiler 裁剪未使用变量导致目录加载后仍命中空缓存），
   // 确保异步读取 Claude / Antigravity / Codex Skill 目录完成后立即重算用户消息行内 Skill 标签。
   const skillCatalogRev = useSyncExternalStore(subscribeProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision);
-  const effectiveSkillInstanceId =
-    typeof threadRecord?.instanceId === "string" && threadRecord.instanceId.trim() ? threadRecord.instanceId : rowProps.pane.instanceId || undefined;
+  const effectiveSkillInstanceId = threadInstanceId || rowProps.pane.instanceId || undefined;
   const userSkillOpts = useMemo(() => {
     return isUser && item.text && questionReplies.length === 0
       ? resolveUserMessageSkillOptions(item, rowProps.pane.threadId, {
           backend: rowProps.pane.backend,
-          thread: (threadRecord as Readonly<Record<string, unknown>> | null) ?? null,
+          thread: threadInstanceId ? { instanceId: threadInstanceId } : null,
           instanceId: effectiveSkillInstanceId,
           catalogRevision: skillCatalogRev,
         })
       : {};
-  }, [effectiveSkillInstanceId, isUser, item, questionReplies.length, rowProps.pane.backend, rowProps.pane.threadId, skillCatalogRev, threadRecord]);
+  }, [effectiveSkillInstanceId, isUser, item, questionReplies.length, rowProps.pane.backend, rowProps.pane.threadId, skillCatalogRev, threadInstanceId]);
   const stripSkillItem = useMemo(() => {
     if (!isUser || !item.skills?.length || !item.text || (!userSkillOpts.skills?.length && !userSkillOpts.slashSkills?.length)) return item;
     const inlineNames = new Set((userSkillOpts.skills ?? []).map(s => s.name));
@@ -117,7 +117,8 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
   const isActivePane = rowProps.paneActive !== false;
   const isImmediateFinish = rowProps.isImmediateFinish === true;
   const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.id}` : null;
-  const assistantFullText = item.text || "";
+  // 阶段 2-1 + 阶段 1 补修（防穿透保活槽 memo）：仅当前面板可见且正在流式输出时独立订阅自身文本，后台隐藏槽停订，切回前台首帧同步读出最新全文。
+  const assistantFullText = useLiveItemText(rowProps.pane.threadId, item.id, item.text || "", isActivePane && !isUser && item.streaming === true);
   // 阶段 1 返工（E16/F2/F3）：仅本次挂载在会话前台就绪后新诞生的新流式回复才从 0 平滑吐字并渐显首批块；
   // 挂载/重挂或保活切回时已存在的条目按默认 seedIfNew=true 直接全显且 0 淡入。
   const [mountAllowsInitialFade] = useState<boolean>(() => !isUser && rowProps.allowInitialStreamFade === true);
@@ -211,8 +212,12 @@ export function MessageRow(props: PaneMessageRowProps) {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const capturedSelectionRef = useRef("");
   const handleCopyFullText = useCallback(() => {
-    executeCopyTranscriptItem(item, { onCopyMessageText: props.onCopyMessageText, onNotice: props.onNotice });
-  }, [item, props.onCopyMessageText, props.onNotice]);
+    const copyItem =
+      item.role !== "user" && item.streaming === true && pane.threadId && item.id
+        ? { ...item, text: getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true) }
+        : item;
+    executeCopyTranscriptItem(copyItem, { onCopyMessageText: props.onCopyMessageText, onNotice: props.onNotice });
+  }, [item, pane.threadId, props.onCopyMessageText, props.onNotice]);
 
   const isUser = item.role === "user";
   const isPendingSteering = isUser && item.pendingSteering === true;
@@ -228,43 +233,55 @@ export function MessageRow(props: PaneMessageRowProps) {
     props.onForkTurn?.(item.turnId, item);
   }, [actionCaps.canFork, item, props]);
 
-  const messageMenuItems = useMemo<ContextMenuItem[]>(() => {
-    const entries: ContextMenuItem[] = [
+  const handleQuoteSelection = useCallback(() => {
+    const fallbackText =
+      item.role !== "user" && item.streaming === true && pane.threadId && item.id
+        ? getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true)
+        : item.text || "";
+    const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || fallbackText;
+    if (selected.trim()) props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });
+  }, [item, pane.threadId, props]);
+
+  const messageMenuItems = useMemo<ContextMenuItem[]>(
+    () => [
       { id: "copy-full", label: "复制全文", icon: <Icon name="copy" size={14} />, disabled: !actionCaps.canCopy, onSelect: handleCopyFullText },
-    ];
-    if (pane.capabilities.canQuote && props.onQuoteMessage) {
-      entries.push({
-        id: "quote-selection",
-        label: "引用所选内容",
-        icon: <Icon name="info" size={14} />,
-        disabled: !item.text,
-        onSelect: () => {
-          const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || item.text || "";
-          if (selected.trim()) props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });
-        },
-      });
-    }
-    if (actionCaps.canEdit && props.onEditAndResend) {
-      entries.push({
-        id: "edit-resend",
-        label: "编辑并从此处重发",
-        icon: <Icon name="edit" size={14} />,
-        separatorBefore: true,
-        onSelect: () => props.onEditAndResend?.(item),
-      });
-    }
-    if (actionCaps.forkVisible && item.turnId) {
-      entries.push({
-        id: "fork-turn",
-        label: "分支到新聊天",
-        icon: <Icon name="gitBranch" size={14} />,
-        disabled: actionCaps.forkDisabled,
-        separatorBefore: !(actionCaps.canEdit && props.onEditAndResend),
-        onSelect: handleForkAction,
-      });
-    }
-    return entries;
-  }, [actionCaps, handleCopyFullText, handleForkAction, item, pane.capabilities.canQuote, props]);
+      ...(pane.capabilities.canQuote && props.onQuoteMessage
+        ? [
+            {
+              id: "quote-selection",
+              label: "引用所选内容",
+              icon: <Icon name="info" size={14} />,
+              disabled: !item.text,
+              onSelect: handleQuoteSelection,
+            },
+          ]
+        : []),
+      ...(actionCaps.canEdit && props.onEditAndResend
+        ? [
+            {
+              id: "edit-resend",
+              label: "编辑并从此处重发",
+              icon: <Icon name="edit" size={14} />,
+              separatorBefore: true,
+              onSelect: () => props.onEditAndResend?.(item),
+            },
+          ]
+        : []),
+      ...(actionCaps.forkVisible && item.turnId
+        ? [
+            {
+              id: "fork-turn",
+              label: "分支到新聊天",
+              icon: <Icon name="gitBranch" size={14} />,
+              disabled: actionCaps.forkDisabled,
+              separatorBefore: !(actionCaps.canEdit && props.onEditAndResend),
+              onSelect: handleForkAction,
+            },
+          ]
+        : []),
+    ],
+    [actionCaps, handleCopyFullText, handleForkAction, handleQuoteSelection, item, pane.capabilities.canQuote, props],
+  );
 
   const specialRow = renderSpecialRoleRow(props);
   if (specialRow) return specialRow;
@@ -292,13 +309,20 @@ const renderConversationMessageRow = (rowProps: PaneMessageRowProps) => <Message
 
 function ConversationTranscriptStage({
   props,
-  refs,
+  transcriptHostRef,
+  localScrollAnchorRef,
+  handleScrollAnchorRef,
+  handleRegisterScrollToItem,
   state,
   handlers,
   history,
   isRunning,
   isCompacting,
-}: ConversationTranscriptStageProps & {
+}: Omit<ConversationTranscriptStageProps, "refs"> & {
+  readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
+  readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
+  readonly handleScrollAnchorRef: (controller: ScrollAnchorController | null) => void;
+  readonly handleRegisterScrollToItem: (fn: ((itemId: string) => boolean) | null) => void;
   readonly history: ReturnType<typeof useTranscriptStageHistoryActions>;
   readonly isRunning: boolean;
   readonly isCompacting: boolean;
@@ -317,10 +341,10 @@ function ConversationTranscriptStage({
   }, [props, windowMode]);
 
   return (
-    <div ref={refs.transcriptHostRef} className="messages relative flex min-h-0 flex-1 flex-col" onClick={handlers.onTranscriptAreaClick}>
+    <div ref={transcriptHostRef} className="messages relative flex min-h-0 flex-1 flex-col" onClick={handlers.onTranscriptAreaClick}>
       {pane.capabilities.canQuote && props.onQuoteMessage ? (
         <QuoteSelectionToolbar
-          containerRef={refs.transcriptHostRef}
+          containerRef={transcriptHostRef}
           sessionKey={state.sessionKey}
           enabled={pane.capabilities.canQuote}
           isAndroidContainer={isAndroidContainer}
@@ -348,7 +372,7 @@ function ConversationTranscriptStage({
         activeSnapshot={{
           props,
           state,
-          refs,
+          refs: { transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef, handleRegisterScrollToItem },
           handlers,
           history,
           effectiveInteractions,
@@ -383,10 +407,9 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   const { pane, windowMode = "live_tail", models = [], selectedModelId = "", reasoningEffort = "", activeGoal = null, className } = props;
   const isDesktopClient = props.isDesktopClient === true;
   const isAndroidContainer = props.isAndroidContainer === true;
-  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
+  const [lightboxTriggerEl, setLightboxTriggerEl] = useState<HTMLElement | null>(null);
   const paneRootRef = useRef<HTMLElement | null>(null);
   const latestPaneRef = useRef(pane);
-  latestPaneRef.current = pane;
   const transcriptHostRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const localScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
@@ -412,7 +435,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     transcriptHostRef,
     localScrollAnchorRef,
     scrollToItemRef,
-    lightboxTriggerRef,
+    onCaptureLightboxTrigger: setLightboxTriggerEl,
   });
   const goalCtrl = usePaneGoalController(props);
   // 透传 autoFollow 变更守卫与 dock 生命周期（LP-0840 / LP-0554）
@@ -480,9 +503,12 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   // 按 6072e9be6 恢复（LP-0476）：向宿主注册展开输入区与审批紧凑态回调，供右侧 Reader 代码/Diff/文件引用成功后联动展开。
   const { onRegisterExpandComposerForQuote } = props;
   const dockRef = useRef(dock);
-  dockRef.current = dock;
   const expandForQuoteRef = useRef(scrollCtrl.handleExpandComposerForQuote);
-  expandForQuoteRef.current = scrollCtrl.handleExpandComposerForQuote;
+  useLayoutEffect(() => {
+    latestPaneRef.current = pane;
+    dockRef.current = dock;
+    expandForQuoteRef.current = scrollCtrl.handleExpandComposerForQuote;
+  });
   useEffect(() => {
     if (!onRegisterExpandComposerForQuote) return;
     onRegisterExpandComposerForQuote(opts => {
@@ -584,7 +610,10 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         history={stageHistory}
         isRunning={stageIsRunning}
         isCompacting={stageIsCompacting}
-        refs={{ transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef: lifecycle.handleScrollAnchorRef, handleRegisterScrollToItem }}
+        transcriptHostRef={transcriptHostRef}
+        localScrollAnchorRef={localScrollAnchorRef}
+        handleScrollAnchorRef={lifecycle.handleScrollAnchorRef}
+        handleRegisterScrollToItem={handleRegisterScrollToItem}
         state={{
           visibleItems: lifecycle.visibleItems,
           retryChainSummary: lifecycle.retryChainSummary,
@@ -643,7 +672,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       <MediaLightbox
         open={interactions.lightboxState.open}
         onOpenChange={open => {
-          if (!open) lightboxTriggerRef.current = null;
+          if (!open) setLightboxTriggerEl(null);
           interactions.setLightboxState(prev => ({ ...prev, open }));
         }}
         src={interactions.lightboxState.src}
@@ -655,7 +684,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         allowSvg={interactions.lightboxState.allowSvg}
         isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
-        returnFocusTo={lightboxTriggerRef.current}
+        returnFocusTo={lightboxTriggerEl}
       />
 
       <VideoLightbox

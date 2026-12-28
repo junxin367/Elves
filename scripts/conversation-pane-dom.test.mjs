@@ -6809,11 +6809,7 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
 
       // 3) WorkspaceRootApp 必须向 WorkspaceReader 透传手机留页连续收集 props，且 onOpenExternalHtml 空 previewUrl 回落 localFileMenu.openBrowser(path)
       const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
-      assert.match(
-        rootSrc,
-        /collectedQuoteCount:\s*draft\.quotes\.length\s*\+\s*draft\.inlineQuotes\.length/,
-        "WorkspaceRootApp 须向 WorkspaceReader 透传 collectedQuoteCount",
-      );
+      assert.match(rootSrc, /collectedQuoteCount:\s*mainCollectedQuoteCount/, "WorkspaceRootApp 须向 WorkspaceReader 透传 collectedQuoteCount");
       assert.match(rootSrc, /onReturnToConversation:/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onReturnToConversation");
       assert.match(
         rootSrc,

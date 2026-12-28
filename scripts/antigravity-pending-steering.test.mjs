@@ -1483,3 +1483,46 @@ test("验收修复（Carbon #3）：plan 条目 item/completed 必须清理 held
     env.dispose();
   }
 });
+
+// 编辑消息会把旧轮次换掉；旧轮次先前接不上、暂存着的增量不能再回放：偏移大于 0 时会一直接不上、每 1.5 秒重读一次历史，偏移为 0 时会把删掉的旧轮次重新建出来。
+test("编辑消息换掉的旧轮次，暂存的增量不再回放", async () => {
+  const messageEdit = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+  for (const [textOffset, bad] of [
+    [20, "一直接不上，会循环重读历史"],
+    [0, "把删掉的旧轮次重新建出来"],
+  ]) {
+    const threadId = `codex-edit-evicted-held-${textOffset}`;
+    const env = await createStage1CFrameEnv({ threadId });
+    try {
+      env.live.getState().ingestTurnsPatch(threadId, {
+        mode: "replace",
+        turns: [{ id: "turn-old", status: "inProgress", items: [{ id: "a1", type: "agentMessage", text: "旧回答已经写了一段" }] }],
+        updatedAt: Date.now(),
+      });
+      env.bridge.receive({
+        method: "item/agentMessage/delta",
+        params: { threadId, turnId: "turn-old", itemId: "a1", delta: "接不上的一段", textOffset: textOffset || 200 },
+      });
+      env.flushPendingTimers();
+      // 偏移为 0 的那种：历史里的旧回答和推送对不上，第一条就从头开始
+      if (textOffset === 0) for (const held of env.bridge.heldDeltas.values()) for (const one of held) one.params = { ...one.params, textOffset: 0 };
+      assert.ok(env.bridge.heldDeltas.size > 0, "前提：增量已经暂存");
+      messageEdit.recordEvictedEditTurns(threadId, ["turn-old"], "turn-new");
+      env.live.getState().ingestTurnsPatch(threadId, {
+        mode: "replace",
+        turns: [{ id: "turn-new", status: "inProgress", items: [] }],
+        updatedAt: Date.now(),
+      });
+      const unresolved = env.bridge.replayHeldDeltas(threadId);
+      assert.equal(unresolved, false, `被换掉的旧轮次${bad}`);
+      assert.deepEqual(
+        env.live.getState().byThreadId[threadId].turns.map(turn => turn.id),
+        ["turn-new"],
+        `被换掉的旧轮次${bad}`,
+      );
+    } finally {
+      messageEdit.clearEvictedEditTurns(threadId);
+      env.dispose();
+    }
+  }
+});

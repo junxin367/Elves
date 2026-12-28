@@ -1532,15 +1532,17 @@ test("生产接入联动 3b：workspaceViewProjectors + protocol/messages/messag
     ],
   };
 
-  // 1) 投影轮次到 TranscriptItem
+  // 1) 投影轮次到 TranscriptItem（阶段 1 补修 G3：首波可算用时但无步骤时保留 summaryOnly 摘要行，保持上下间距统一）
   const transcript = projectTurnsToTranscript([turn]);
-  assert.equal(transcript.length, 2);
+  assert.equal(transcript.length, 3);
   assert.equal(transcript[0].role, "user");
   assert.equal(transcript[0].turnId, "turn-hv-1");
   assert.equal(transcript[0].canForkTurn, true);
-  assert.equal(transcript[1].role, "assistant");
-  assert.equal(transcript[1].turnId, "turn-hv-1");
-  assert.equal(transcript[1].streaming, false);
+  assert.equal(transcript[1].role, "activity");
+  assert.equal(transcript[1].activitySummaryOnly, true);
+  assert.equal(transcript[2].role, "assistant");
+  assert.equal(transcript[2].turnId, "turn-hv-1");
+  assert.equal(transcript[2].streaming, false);
 
   // 2) 每条消息均经 messageActionState -> describeMessageObject 解析，并生成精确中文操作栏
   const observedInjections = [];

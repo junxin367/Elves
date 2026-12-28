@@ -36,13 +36,13 @@ function formatActivityDuration(durationMs: number | null | undefined, running: 
 }
 
 /** 等待首条过程步骤或首个可见正文字符到达期间的同构思考行（与 CommandGroupBlock 共享 16px 图标 + 6px 间距双列网格，实现零横纵位移）。 */
-export function PendingThinkingCommandRow({ reducedMotion, compact = false }: { readonly reducedMotion: boolean; readonly compact?: boolean }) {
+export function PendingThinkingCommandRow({ reducedMotion }: { readonly reducedMotion: boolean }) {
   return (
     <div
       data-running="true"
       data-thinking="true"
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      className={cn("command-group running thinking-group min-w-0 text-muted [overflow-x:clip]", compact ? "my-0" : "mt-[2px] mb-2")}
+      className="command-group running thinking-group mt-[2px] mb-2 min-w-0 text-muted [overflow-x:clip]"
     >
       <div className="command-group-summary grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] items-center gap-1.5 rounded-[6px] px-0 py-[3px] text-left text-[1rem] leading-[1.4] text-inherit select-none [-webkit-user-select:none]">
         <span
@@ -344,6 +344,8 @@ export function ActivityGroup({
   compacting = false,
   deferWorkingBelow = false,
   reserveTrailingWorkSlot = false,
+  summaryOnly = false,
+  paneActive = true,
   historyLoad = null,
   anyHistoryLoading = false,
   isLoadingOlder = false,
@@ -365,32 +367,35 @@ export function ActivityGroup({
   const outerOpen = effectiveCollapsible ? manualOpen : true;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const prevOuterOpenRef = useRef(outerOpen);
-  const fallbackStartedAtRef = useRef<number | null>(null);
-  if (showSummary && running) {
-    if (typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0) {
-      fallbackStartedAtRef.current = startedAtMs;
-    } else if (fallbackStartedAtRef.current === null) {
-      fallbackStartedAtRef.current = Date.now();
-    }
-  } else if (!running) {
-    fallbackStartedAtRef.current = null;
-  }
-  const resolvedStartedAtMs =
-    typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0 ? startedAtMs : running ? fallbackStartedAtRef.current : null;
-  const shouldTick = showSummary && running && typeof resolvedStartedAtMs === "number" && Number.isFinite(resolvedStartedAtMs) && resolvedStartedAtMs > 0;
-  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const validStartedAtMs = typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0 ? startedAtMs : null;
+  const shouldTick = showSummary && running;
+  const [tickState, setTickState] = useState<{ readonly fallbackStartedAtMs: number | null; readonly nowMs: number }>(() => {
+    const now = Date.now();
+    return {
+      fallbackStartedAtMs: shouldTick ? (validStartedAtMs ?? now) : null,
+      nowMs: now,
+    };
+  });
   useEffect(() => {
-    if (!shouldTick) return undefined;
-    setLiveNowMs(Date.now());
+    if (!shouldTick) {
+      setTickState(prev => (prev.fallbackStartedAtMs === null ? prev : { ...prev, fallbackStartedAtMs: null }));
+      return undefined;
+    }
+    const now = Date.now();
+    setTickState(prev => ({
+      fallbackStartedAtMs: validStartedAtMs ?? prev.fallbackStartedAtMs ?? now,
+      nowMs: now,
+    }));
     const timer = setInterval(() => {
       if (typeof document === "undefined" || document.hidden !== true) {
-        setLiveNowMs(Date.now());
+        setTickState(prev => ({ ...prev, nowMs: Date.now() }));
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [resolvedStartedAtMs, shouldTick]);
+  }, [shouldTick, validStartedAtMs]);
 
-  const effectiveDurationMs = shouldTick && resolvedStartedAtMs !== null ? Math.max(liveNowMs - resolvedStartedAtMs, 0) : durationMs;
+  const resolvedStartedAtMs = validStartedAtMs ?? (shouldTick ? tickState.fallbackStartedAtMs : null);
+  const effectiveDurationMs = shouldTick && resolvedStartedAtMs !== null ? Math.max(tickState.nowMs - resolvedStartedAtMs, 0) : durationMs;
   const renderBlocks = useMemo(() => splitMixedActivityBlocks(entries, steps), [entries, steps]);
   const locked = pausedForApproval || compacting;
   const durationLabel = formatActivityDuration(effectiveDurationMs, running);
@@ -399,11 +404,12 @@ export function ActivityGroup({
   const effectiveWorkCount = workCount ?? (entries ? entries.length : steps.length);
   const summaryAriaLabel = `${outerTitle}${effectiveWorkCount > 0 ? `，${effectiveWorkCount} 条记录` : ""}${running ? "，仍在处理" : ""}`;
   const effectiveWorking = running && !locked;
-  // 阶段 1（1-4 ③）：尚无任何过程步骤、仅显示纯“正在思考”且带摘要头时，将总高度控制在 64px（桌面）/ 70px（手机），
-  // 严格不高于替换后单行首字回复+预留操作栏高度（桌面 6+22.75+28+20=76.75px，手机 6+21.1+32+20=79.1px），避免首字出现时上方内容下移（E2a）。
-  // showSummary=false（如双层引导底部 pending-thinking，高约 52/58px）保持原有间距以维持 LP-0051 原地晋升同构不变。
-  const isCompactPureThinking =
-    showSummary && !summaryLabel && renderBlocks.length === 0 && !historyLoad && effectiveWorking && ownsLiveTail && !deferWorkingBelow;
+  // 会话正文的上下间距只由相邻两块内容的种类决定，和在活动组里还是外面、是否在执行都无关（用户 12-27 要求）：
+  //   摘要行→正文 30px，摘要行→步骤行 18px，步骤行→正文 14px，正文→步骤行 14px，步骤行→步骤行 8px。
+  // 做法是留白只写在内容块自己身上（步骤行下 8px，正文上 6px、下 12px），展开着的活动组不再另加；收起或只有摘要行时，由摘要行负责下面的 16px。
+  const firstBlock = renderBlocks[0];
+  const startsWithText = firstBlock?.kind === "extra" && firstBlock.entry.kind === "commentary";
+  const endsWithSummary = summaryOnly || !outerOpen;
 
   useLayoutEffect(() => {
     const wasOpen = prevOuterOpenRef.current;
@@ -430,8 +436,15 @@ export function ActivityGroup({
   };
 
   const detailToggleHandler = onToggleDetailOpen ?? onToggleOpen;
-  const stepHandlers: ActivityStepHandlers = { onOpenFileLink, onCopyCode, onHydrateToolOutput, onOpenMediaImage, onToggleStep: detailToggleHandler };
-  let pendingHistoryLoad: ActivityHistoryLoadMeta | null = historyLoad;
+  const stepHandlers: ActivityStepHandlers = {
+    onOpenFileLink,
+    onCopyCode,
+    onHydrateToolOutput,
+    onOpenMediaImage,
+    paneActive,
+    onToggleStep: detailToggleHandler,
+  };
+  const firstCommandGroupIdx = renderBlocks.findIndex(block => block.kind === "command-group");
   const renderCommandGroup = (
     blockId: string,
     blockSteps: readonly ActivityStepItem[],
@@ -484,10 +497,10 @@ export function ActivityGroup({
       aria-busy={effectiveWorking || undefined}
       // 按 v0.1.3 基线还原（UIP-0126、UIP-0127 / activity.js:405-420 & style.css:2186-2195）：
       // 区分可折叠活动组（.collapsible）与无摘要续接组（.activity-continuation），外层 margin 8px 0 16px，1rem muted（桌面与手机共用）。
-      // 纯等待首字占位态（isCompactPureThinking）收紧外边距与行距至 64px/70px，确保替换成单行首字回复时不低于替换前高度（阶段 1 1-4 ③）。
       className={cn(
         "activity-group min-w-0 text-[1rem] text-muted",
-        isCompactPureThinking ? "mt-1 mb-2" : "my-2 mb-4",
+        !showSummary && startsWithText ? "mt-0" : "mt-2",
+        endsWithSummary ? "mb-4" : "mb-0",
         effectiveCollapsible && "collapsible",
         !showSummary && "activity-continuation",
         className,
@@ -500,19 +513,17 @@ export function ActivityGroup({
         onClick={event => {
           event.preventDefault();
           if (!effectiveCollapsible) return;
-          setManualOpen(prev => {
-            const next = !prev;
-            if (!next) {
-              captureTrackedToolScrollers(bodyRef.current, groupId, true);
-            }
-            onToggleOpen?.(next);
-            return next;
-          });
+          const next = !manualOpen;
+          if (!next) {
+            captureTrackedToolScrollers(bodyRef.current, groupId, true);
+          }
+          setManualOpen(next);
+          onToggleOpen?.(next);
         }}
         className={cn(
           // 用户要求（2026-12-25）：仅去除活动摘要行（如「用时 54秒 >」）下方的底边框横线，保持其余位置分隔线、宽度与留白不变。
           "activity-summary elves-focus-ring w-full max-w-full list-none items-center gap-2 text-[1rem] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
-          isCompactPureThinking ? "min-h-[24px] py-0 leading-[1.4]" : "min-h-[28px] pt-1 pb-2 leading-[1.5]",
+          "min-h-[28px] pt-1 pb-2 leading-[1.5]",
           // 用户要求滑动期间绝不误触「用时 42秒 >」等整行摘要的悬停高亮，且鼠标稳定悬停满 >= 300ms 才平滑提亮文字（移出 0ms 即时复位）。
           "transition-[color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
@@ -538,14 +549,14 @@ export function ActivityGroup({
       <div
         ref={bodyRef}
         onScrollCapture={handleBodyScrollCapture}
-        className={cn("activity-body min-w-0", !showSummary ? "pt-0" : isCompactPureThinking ? "pt-0.5" : "pt-2")}
+        className={cn("activity-body min-w-0", !showSummary || summaryOnly ? "pt-0" : startsWithText ? "pt-4" : "pt-2")}
       >
         {outerOpen ? (
           renderBlocks.length === 0 ? (
-            historyLoad ? (
+            summaryOnly ? null : historyLoad ? (
               renderCommandGroup("history", [], false, historyLoad)
             ) : effectiveWorking && ownsLiveTail && !deferWorkingBelow ? (
-              <PendingThinkingCommandRow reducedMotion={reducedMotion} compact={isCompactPureThinking} />
+              <PendingThinkingCommandRow reducedMotion={reducedMotion} />
             ) : deferWorkingBelow || !ownsLiveTail ? null : (
               renderCommandGroup("empty", [], false, null)
             )
@@ -569,12 +580,11 @@ export function ActivityGroup({
                   deferWorkingBelow,
                   ownsLiveTail && idx === renderBlocks.length - 1,
                 );
-                const attachedHistory = pendingHistoryLoad;
-                pendingHistoryLoad = null;
+                const attachedHistory = idx === firstCommandGroupIdx ? historyLoad : null;
                 return renderCommandGroup(block.id, block.steps, blockRunning, attachedHistory, deferWorkingBelow);
               });
-              if (pendingHistoryLoad) {
-                renderedBlocks.unshift(renderCommandGroup("history", [], false, pendingHistoryLoad));
+              if (historyLoad && firstCommandGroupIdx < 0) {
+                renderedBlocks.unshift(renderCommandGroup("history", [], false, historyLoad));
               }
               const lastBlock = renderBlocks.at(-1);
               if (effectiveWorking && ownsLiveTail && !deferWorkingBelow && reserveTrailingWorkSlot && lastBlock && lastBlock.kind !== "command-group") {

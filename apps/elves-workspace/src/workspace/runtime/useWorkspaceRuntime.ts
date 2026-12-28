@@ -75,6 +75,7 @@ import {
   validRelatedThreadId,
 } from "../../protocol/session/capabilities";
 import { computeInstanceDisplayed, extractInstanceDisplayPreferences, normalizeEnvironmentInstances } from "../../pages/settings/adapter/instanceAdapter";
+import { useWorkspaceAuxStore } from "../../stores/workspaceAuxStore";
 import { arbitrateBubbleEscape, arbitrateCaptureEscape, arbitrateNativeBack, syncFocusedPaneAndDismissOutsideOverlays } from "../../protocol/global-input";
 import {
   beginConnectionGrace,
@@ -3318,7 +3319,7 @@ function useWorkspaceRuntimeSubscriptions(
   controllers: WorkspaceRuntimeControllers,
   hostDepsRef: MutableRefObject<WorkspaceHostDeps>,
   setAuthState: Dispatch<SetStateAction<AuthControllerState>>,
-  setIndicatorSnapshot: Dispatch<SetStateAction<ConnectionIndicatorSnapshot>>,
+  setIndicatorSnapshot: (next: ConnectionIndicatorSnapshot) => void,
 ) {
   useEffect(() => {
     const unsubAuth = controllers.auth.subscribe(setAuthState);
@@ -3647,7 +3648,17 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     );
   const controllers = controllersRef.current;
   const [authState, setAuthState] = useState<AuthControllerState>(() => controllers.auth.getState());
-  const [indicatorSnapshot, setIndicatorSnapshot] = useState<ConnectionIndicatorSnapshot>(() => readConnectionIndicatorSnapshot());
+  // 阶段 2-3：网络延迟与探测状态写入独立 useWorkspaceAuxStore，仅顶栏 ConnectionStateButton 订阅，避免每次 RTT 测量引发整页 WorkspaceRootApp 重算。
+  const syncIndicatorSnapshot = useCallback((next: ConnectionIndicatorSnapshot) => {
+    useWorkspaceAuxStore.getState().setConnectionIndicator({
+      connected: next.connected,
+      connecting: next.connecting,
+      reconnecting: next.reconnecting,
+      rttMs: next.rttMs,
+      probing: next.probing,
+      ...(next.channels ? { channels: next.channels } : {}),
+    });
+  }, []);
   // 按 6072e9be6 恢复（LP-0015）：统一经 resolveWorkspaceIsSessionWindow 单源解析独立会话窗口状态。
   const isSessionWindow = resolveWorkspaceIsSessionWindow(
     (authState.sessionSnapshot as { readonly transport?: unknown } | null | undefined)?.transport,
@@ -3655,7 +3666,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   );
   const env = { platform, osPlatform, isDesktopClient, isAndroidContainer, isSessionWindow };
 
-  useWorkspaceRuntimeSubscriptions(controllers, hostDepsRef, setAuthState, setIndicatorSnapshot);
+  useWorkspaceRuntimeSubscriptions(controllers, hostDepsRef, setAuthState, syncIndicatorSnapshot);
   useDesktopUpdateAndNativeProjectBridge({
     controllers,
     isDesktopClient,
@@ -3674,18 +3685,18 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     resolve?.();
   }, []);
   const refreshConnection = useCallback(() => Promise.resolve(refreshConnectionFromIndicator()).then(() => undefined), []);
-  const connectionIndicator = useMemo<WorkspaceConnectionIndicatorState>(
-    () => ({
-      connected: indicatorSnapshot.connected,
-      connecting: indicatorSnapshot.connecting,
-      reconnecting: indicatorSnapshot.reconnecting,
-      rttMs: indicatorSnapshot.rttMs,
-      probing: indicatorSnapshot.probing,
-      ...(indicatorSnapshot.channels ? { channels: indicatorSnapshot.channels } : {}),
+  const connectionIndicator = useMemo<WorkspaceConnectionIndicatorState>(() => {
+    const initial = readConnectionIndicatorSnapshot();
+    return {
+      connected: initial.connected,
+      connecting: initial.connecting,
+      reconnecting: initial.reconnecting,
+      rttMs: initial.rttMs,
+      probing: initial.probing,
+      ...(initial.channels ? { channels: initial.channels } : {}),
       onProbe: refreshConnection,
-    }),
-    [indicatorSnapshot, refreshConnection],
-  );
+    };
+  }, [refreshConnection]);
 
   const nativeActions = useMemo(
     () => createWorkspaceNativeActions({ isDesktopClient, showNotice, setDesktopUpdate, desktopUpdateControllerRef }),

@@ -106,10 +106,12 @@ export function createUserScrollInteractionTracker(params: {
   readonly el: HTMLElement;
   readonly getLastScrollTop: () => number | null;
   readonly onKeyboardFocusScrollUp: () => void;
+  /** 左键在正文里按下后松手（含取消、窗口失焦）时调用一次，见 VirtualizedTranscript 的 holdFollowWhilePressed */
+  readonly onContentPointerEnd?: () => void;
   readonly doc?: InteractionDocumentLike | null;
   readonly win?: InteractionWindowLike | null;
 }): UserScrollInteractionTracker {
-  const { el, getLastScrollTop, onKeyboardFocusScrollUp } = params;
+  const { el, getLastScrollTop, onKeyboardFocusScrollUp, onContentPointerEnd } = params;
   const doc: InteractionDocumentLike | null = params.doc !== undefined ? params.doc : typeof document !== "undefined" ? document : null;
   const win: InteractionWindowLike | null = params.win !== undefined ? params.win : typeof window !== "undefined" ? window : null;
 
@@ -160,11 +162,15 @@ export function createUserScrollInteractionTracker(params: {
   };
 
   const handleWindowPointerEnd = () => {
+    const wasContentPress = selectionDragStart !== null;
     endPointerTracking(true);
+    if (wasContentPress) onContentPointerEnd?.();
   };
 
   const handleWindowPointerBlur = () => {
+    const wasContentPress = selectionDragStart !== null;
     endPointerTracking(false);
+    if (wasContentPress) onContentPointerEnd?.();
   };
 
   const armWindowPointerCleanup = (trackMove: boolean) => {

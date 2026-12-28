@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { runAfterMainFirstReveal } from "../sessionSwitchCoordinator";
 import { createTurnIndexCache } from "../../protocol/conversation/user-message-nav";
 import type { TurnIndexResponse } from "../runtime/conversationController";
 import type { NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry } from "./UserMessageNavPreview";
@@ -235,12 +236,19 @@ export function useUserMessageNavRemote({ enabled, scope, threadId, revisionKey,
   if (!controllerRef.current) {
     controllerRef.current = createTurnIndexRemoteController({
       readTurnIndex: (tid, signal) => depsRef.current.readTurnIndex(tid, signal),
-      onStateChange: next => setNavState(next),
+      // 阶段 2-3：仅当 remoteEntries 真正变化时触发宿主重算，忽略内部 syncLoading 状态抖动。
+      onStateChange: next => setNavState(prev => (prev.remoteEntries === next.remoteEntries ? prev : next)),
     });
   }
 
   useEffect(() => {
-    controllerRef.current?.sync({ enabled, scope, threadId, revisionKey, turnCount });
+    if (!enabled || !threadId) {
+      controllerRef.current?.sync({ enabled, scope, threadId, revisionKey, turnCount });
+      return;
+    }
+    return runAfterMainFirstReveal(threadId, () => {
+      controllerRef.current?.sync({ enabled, scope, threadId, revisionKey, turnCount });
+    });
   }, [enabled, revisionKey, scope, threadId, turnCount]);
 
   useEffect(

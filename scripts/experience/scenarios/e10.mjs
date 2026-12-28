@@ -378,6 +378,7 @@ export async function runE10({ assetRoot, limits }) {
     const fromW = ws[0]?.[2] ?? 0;
     const toW = ws.at(-1)?.[2] ?? 0;
     const ms = tl.filter(x => x[1] === "m");
+    const totalAddedNodes = ms.reduce((sum, x) => sum + x[2], 0);
     let preSlideNodes = 9999;
     let midFrames = 0;
     if (toW > fromW) {
@@ -394,6 +395,12 @@ export async function runE10({ assetRoot, limits }) {
     }
     if (!(contentCheck.visibleChars >= 100 && contentCheck.matchedSnippet)) {
       reasons.push(`文件内容最后未显示出来（可见字符 ${contentCheck.visibleChars}，匹配文件内容=${contentCheck.matchedSnippet}）`);
+    }
+    if (totalAddedNodes < 50) {
+      reasons.push(`打开 2,000 行文件全程仅捕获到 ${totalAddedNodes} 个新增节点（MutationObserver 选择器可能已失效）`);
+    }
+    if (midFrames === 0) {
+      reasons.push(`面板滑开未采到过渡中间帧（midFrames=0，宽 ${fromW}→${toW}）`);
     }
     if (closeBeforeTop <= 0 || closeSlideFrames === 0) {
       reasons.push(`关闭最后标签滑出检查未采到有效帧（关前滚动 ${closeBeforeTop}，滑出帧 ${closeSlideFrames}）`);

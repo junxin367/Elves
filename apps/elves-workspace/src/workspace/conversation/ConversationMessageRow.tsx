@@ -9,7 +9,8 @@ import {
   useStreamPacerHasVisibleContent,
 } from "../../stores/streamPacerStore";
 import { useThemeStore } from "../../stores/themeStore";
-import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { getLiveItemDisplayText, useLiveItemText, useThreadEditMeta } from "../../stores/threadStructure";
+import { useMainSkillsState } from "../../stores/workspaceAuxStore";
 import { type ActivityExtraBodyEntry, parseReconnectingStatusItem } from "../workspaceViewProjectors";
 import { ActivityGroup, PendingThinkingCommandRow } from "./ActivityGroup";
 import { hasVisibleStreamingAnswerText } from "./activityStreamModel";
@@ -59,7 +60,7 @@ function CommentaryMarkdownEntry({
 }) {
   const isActivePane = props.paneActive !== false;
   const pacerKey = props.pane.threadId && entry.id ? `${props.pane.threadId}:${entry.id}` : null;
-  const fullText = entry.text || "";
+  const fullText = useLiveItemText(props.pane.threadId, entry.id, entry.text || "", isActivePane && entry.streaming === true);
   // 阶段 1 返工 F3：过程说明收起再展开重新挂载时，挂载时已有字一次全显不重打，只有展开以后新到的才平滑出。
   const pacedText = useOnDemandStreamPacedText(pacerKey, fullText, entry.streaming === true, {
     active: isActivePane,
@@ -72,8 +73,9 @@ function CommentaryMarkdownEntry({
       data-message-role="assistant"
       data-in-activity="true"
       // 按 v0.1.3 基线还原（UIP-0127、UIP-0128 / items.js:144, message-actions.js:49 & style.css:2195）：
-      // 活动组内过程说明紧凑排布（padding 4px 0 12px、1rem、1.625 行高、var(--text)）且不挂载底部操作栏（桌面与手机共用）。
-      className="message agent-message commentary min-w-0 w-full pt-1 pb-3 text-[1rem] leading-[1.625] text-fg [overflow-wrap:anywhere] select-text"
+      // 活动组内过程说明不挂载底部操作栏。上边距、字号、行高必须和最终回答（ConversationPaneParts.tsx 的消息行、ConversationPane.tsx 的正文）完全一样：
+      // Claude、Antigravity 的正文先按最终回答显示，后面一来工具调用就收进这里，不一样就会移位、折行（用户 12-27 要求间距统一）。
+      className="message agent-message commentary min-w-0 w-full pt-[6px] pb-3 text-[1rem] max-[760px]:text-[0.92857rem] leading-[1.625] text-fg [overflow-wrap:anywhere] select-text"
     >
       <div className="markdown min-w-0 w-full [overflow-wrap:anywhere] leading-[1.625] select-text">
         <MarkdownView
@@ -170,6 +172,8 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         compacting={props.compacting === true}
         deferWorkingBelow={item.activityDeferWorkingBelow === true}
         reserveTrailingWorkSlot={item.activityReserveTrailingWorkSlot === true}
+        summaryOnly={item.activitySummaryOnly === true}
+        paneActive={props.paneActive !== false}
         historyLoad={item.activityHistoryLoad ?? null}
         anyHistoryLoading={props.anyHistoryLoading === true}
         isLoadingOlder={props.isLoadingOlder === true}
@@ -319,20 +323,28 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
 // 按 6072e9be6 恢复（LP-0012、LP-0627、LP-0629）：行内编辑器按需读取单源线程与会话能力，同时允许外部 props 显式覆盖。
 function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps }) {
   const { item, pane, isDesktopClient, isAndroidContainer, editingSubmitting } = props;
-  const threadRecord = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId]?.thread ?? null) : null));
-  const threadCaps = threadRecord?.capabilities;
+  const editMeta = useThreadEditMeta(pane.threadId);
+  const mainSkills = useMainSkillsState(pane.paneKind === "main" && props.slashItems === undefined);
+  const effectiveSlashItems = props.slashItems ?? (pane.paneKind === "main" ? mainSkills.items : undefined);
   const sessionCaps = protocolSession?.capabilities as Record<string, boolean | undefined> | undefined;
 
-  const supportsHistoryEdit = props.editingCapabilities?.messageEditHistory ?? threadCaps?.messageEditHistory === true;
-  const revertsFiles = props.editingCapabilities?.messageEditRevertsFiles ?? threadCaps?.messageEditRevertsFiles ?? pane.backend === "antigravity";
+  const supportsHistoryEdit = props.editingCapabilities?.messageEditHistory ?? editMeta.supportsHistoryEdit;
+  const revertsFiles = props.editingCapabilities?.messageEditRevertsFiles ?? editMeta.revertsFiles ?? pane.backend === "antigravity";
   const supportsMessageEditModelSettings =
-    props.editingCapabilities?.messageEditModelSettings ?? (threadCaps?.messageEditModelSettings === true || sessionCaps?.messageEditModelSettings === true);
+    props.editingCapabilities?.messageEditModelSettings ?? (editMeta.supportsMessageEditModelSettings || sessionCaps?.messageEditModelSettings === true);
   const supportsAgyOnboardingTerminal = props.editingCapabilities?.agyOnboardingTerminal ?? sessionCaps?.agyOnboardingTerminal === true;
-  const threadModel = props.threadModelId !== undefined ? props.threadModelId : (threadRecord?.model ?? undefined);
-  const threadReasoningEffort = props.threadReasoningEffort !== undefined ? props.threadReasoningEffort : (threadRecord?.reasoningEffort ?? undefined);
-  const threadCwd = typeof threadRecord?.cwd === "string" ? threadRecord.cwd : "";
-  const effectiveInstanceId =
-    typeof threadRecord?.instanceId === "string" && threadRecord.instanceId.trim() ? threadRecord.instanceId : pane.instanceId || null;
+  const threadModel = props.threadModelId !== undefined ? props.threadModelId : editMeta.model;
+  const threadReasoningEffort = props.threadReasoningEffort !== undefined ? props.threadReasoningEffort : editMeta.reasoningEffort;
+  const threadCwd = editMeta.cwd;
+  const effectiveInstanceId = editMeta.instanceId || pane.instanceId || null;
+  const threadRecord: Readonly<Record<string, unknown>> | null = editMeta.id
+    ? {
+        id: editMeta.id,
+        ...(editMeta.backend ? { backend: editMeta.backend } : {}),
+        ...(editMeta.instanceId ? { instanceId: editMeta.instanceId } : {}),
+        ...(editMeta.cwd ? { cwd: editMeta.cwd } : {}),
+      }
+    : null;
 
   return (
     /* 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线对齐：行内编辑框占满消息列 100% 宽度，不再限宽 85%。 */
@@ -345,7 +357,7 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
         instanceId={effectiveInstanceId}
         threadRecord={(threadRecord as Readonly<Record<string, unknown>> | null) ?? null}
         createPromptEditor={props.createPromptEditor}
-        slashItems={props.slashItems}
+        slashItems={effectiveSlashItems}
         workspaceFiles={props.workspaceFiles}
         loadingWorkspaceFiles={props.loadingWorkspaceFiles}
         onSearchWorkspaceFiles={props.onSearchWorkspaceFiles}
@@ -439,11 +451,23 @@ export function MessageRowContentLayers({
   const [revealedStreamingItemId, setRevealedStreamingItemId] = useState<string | null>(null);
   const hasInlineActivity = Boolean((item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0));
   const isStreamingAssistant = !isUser && item.streaming === true && item.isCommentary !== true && !hasInlineActivity;
+  const hasRevealedCurrentItem = Boolean(item.id && revealedStreamingItemId === item.id);
   const pacerKey = isStreamingAssistant && pane.threadId && item.id ? `${pane.threadId}:${item.id}` : "";
-  const hasPacedVisibleText = useStreamPacerHasVisibleContent(pacerKey, item.text || "", isStreamingAssistant, hasVisibleStreamingAnswerText);
+  // 阶段 2-1 + 阶段 1 补修（防穿透保活槽 memo）：仅面板可见且首字尚未画出前订阅实时正文，后台隐藏槽或首字出现锁定后即退订。
+  const liveAssistantText = useLiveItemText(
+    pane.threadId,
+    item.id,
+    item.text || "",
+    props.paneActive !== false && isStreamingAssistant && !hasRevealedCurrentItem,
+  );
+  const hasPacedVisibleText = useStreamPacerHasVisibleContent(
+    pacerKey,
+    liveAssistantText,
+    props.paneActive !== false && isStreamingAssistant && !hasRevealedCurrentItem,
+    hasVisibleStreamingAnswerText,
+  );
   const hasSourceVisibleContent =
     hasPacedVisibleText || (item.questionReplies?.length ?? 0) > 0 || (item.remoteImages?.length ?? 0) > 0 || (item.remoteVideos?.length ?? 0) > 0;
-  const hasRevealedCurrentItem = Boolean(item.id && revealedStreamingItemId === item.id);
   // 阶段 1（1-4 ③）与返工 F4：第一个可见字真正画进正文 DOM 之前，保持“正在思考”行不撤（覆盖 Codex 空消息/仅有 "## " 等孤立标记以及平滑出字首帧尚未吐字），
   // 并维持与纯等待思考行（桌面 64px / 手机 70px）等高；已有可见正文的消息任何情况都不能再收成 h-0（保 I-streaming-20 与切后台不消失）。
   const waitingFirstPaintedChar = shouldHideStreamingAssistantBubble({
@@ -460,7 +484,7 @@ export function MessageRowContentLayers({
     // 子组件 useOnDemandStreamPacedText 的 useLayoutEffect 先于父组件执行，可能把首帧游标收窄到尚无可见字的前缀（如 "##"）；
     // 在子组件重绘 DOM 之前，必须同步核对外部 Store 的最新可见性，避免误把未截断的临时 DOM 锁死为“已画出”导致首字下移 10~12px（E2a）。
     const hasLiveSourceVisible = () =>
-      hasStreamPacerVisibleContent(pacerKey, item.text || "", hasVisibleStreamingAnswerText) ||
+      hasStreamPacerVisibleContent(pacerKey, getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true), hasVisibleStreamingAnswerText) ||
       (item.questionReplies?.length ?? 0) > 0 ||
       (item.remoteImages?.length ?? 0) > 0 ||
       (item.remoteVideos?.length ?? 0) > 0;
@@ -495,7 +519,9 @@ export function MessageRowContentLayers({
     item.remoteImages?.length,
     item.remoteVideos?.length,
     item.text,
+    liveAssistantText,
     pacerKey,
+    pane.threadId,
   ]);
   // 按 6072e9be6 恢复（LP-0412）：旧位置 assets/harness/core/object-capabilities.js:1058-1205；
   // 消除视图层手写 canCopy/canEdit/canFork 双份实现，无外层 Context 时直接委托 resolveConversationMessageActions（describeMessageObject 单一真源）。
@@ -577,13 +603,11 @@ export function MessageRowContentLayers({
         upperAttachmentLayers
       )}
 
-      {/* 阶段 1（1-4 ③）：首个可见字尚未画进 DOM 时原地承接“正在思考”行（与外层 pt-[6px] pb-[20px] 合计桌面 64px / 手机 70px，与纯思考占位行严格等高）。 */}
-      {waitingFirstPaintedChar ? (
-        <div
-          data-role="streaming-first-paint-thinking"
-          className="flex min-h-[38px] w-full items-center max-[760px]:min-h-[44px] [@media(hover:none)]:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px]"
-        >
-          <PendingThinkingCommandRow reducedMotion={reducedMotion} compact />
+      {/* 首个可见字还没画出来时，“正在思考”留在原来的位置：摘要行到这里是 16px + 6px，到活动组里那一行只有 8px + 2px，所以上移 14px 和它重合。
+          上面已经有步骤行时由那一行显示，这里不放，否则会多闪一行。 */}
+      {waitingFirstPaintedChar && item.thinkingLine ? (
+        <div data-role="streaming-first-paint-thinking" className={cn("w-full", item.thinkingLine === "after-summary" && "-mt-[14px]")}>
+          <PendingThinkingCommandRow reducedMotion={reducedMotion} />
         </div>
       ) : null}
 
@@ -603,13 +627,13 @@ export function MessageRowContentLayers({
 
       {/* 用户要求（history-view.js:586,938-949）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），
           进行中指示器移至气泡下方承接，压缩锁定或审批/提问等待时抑制渲染。（LP-0051 按 6072e9be6 恢复）
-          阶段 1 返工 F11：独立渲染兜底指示条（mt-1 4px + min-h 40px 桌面 / 46px 触屏）与转正后独立 pending-thinking 行净增高度对齐
+          阶段 1 返工 F11 & 12-28 间距统一补修：独立渲染兜底指示条（mt-1 4px + min-h 32px 桌面 / 38px 触屏）与转正后展开态 mb-0 的独立 pending-thinking 行净增高度对齐
           （抵消 u-steer 自身底部轮次边界留白切换差值），确保引导气泡原地转正并由新一轮 pending-thinking 接替时屏幕位移 <= 4px。 */}
       {isPendingSteering && isLastItem && isRunning && !props.pausedForApproval && !props.compacting ? (
         <div
           data-role="pending-steering-indicator"
           role="status"
-          className="mt-1 flex min-h-[40px] w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none max-[760px]:min-h-[46px] [@media(hover:none)]:min-h-[46px] [@media(pointer:coarse)]:min-h-[46px]"
+          className="mt-1 flex min-h-[32px] w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none max-[760px]:min-h-[38px] [@media(hover:none)]:min-h-[38px] [@media(pointer:coarse)]:min-h-[38px]"
         >
           <Spinner size={13} data-icon="sessionActive" />
           <span>正在思考…</span>

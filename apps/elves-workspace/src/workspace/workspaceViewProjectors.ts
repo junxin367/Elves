@@ -185,6 +185,10 @@ declare module "./conversation/conversationCoreModel" {
     readonly activityDeferWorkingBelow?: boolean;
     /** 运行中轮次的末段活动组（且尚无最终正文）预留底部工作行高度，避免下一段思考流光把过程说明往上顶（UI-018） */
     readonly activityReserveTrailingWorkSlot?: boolean;
+    /** 第一个字画出来之前要不要在正文行里放“正在思考”，以及它上面是用户消息还是摘要行（位置要和活动组里那一行重合） */
+    readonly thinkingLine?: "after-user" | "after-summary";
+    /** 这一轮还没有任何步骤，只显示“已处理 / 用时”这一行 */
+    readonly activitySummaryOnly?: boolean;
     /** 绑定至该活动组的轮次较早过程记录分页参数（LP-0617 / LP-0051） */
     readonly activityHistoryLoad?: { readonly turnId: string; readonly cursor: string };
     /** 轮次终态提示（Claude 原生未回复/撤回提示与轮次中断“已停止”，LP-0563） */
@@ -3224,7 +3228,7 @@ export function projectSideTranscriptItems(
 // 用户要求（2026-12-24 统一压缩位置规则）：纯上下文压缩独立合成轮次（无 userMessage、无正文/工具、无轮次错误与自身计划）
 // 不顶替上一真实用户轮次的 lastRealTurnIndex 身份，确保压缩完成后保留上一轮 Codex 429 报错的「重试」按钮资格，
 // 且 Claude 唯一会话级任务清单（sessionPlan）在轮间压缩期间稳定挂载在上一真实轮底部（压缩行正上方），待新用户轮启动后再迁移。
-function isStandaloneCompactionTurn(turn: ThreadTurnRecord | null | undefined, transcriptEvents?: ReadonlyMap<string, unknown> | null): boolean {
+export function isStandaloneCompactionTurn(turn: ThreadTurnRecord | null | undefined, transcriptEvents?: ReadonlyMap<string, unknown> | null): boolean {
   if (!turn || turn.error) return false;
   if (Array.isArray(turn.plan) && turn.plan.length > 0) return false;
   const turnRec = turn as Record<string, unknown>;
@@ -3272,7 +3276,7 @@ function buildPendingThinkingActivityItem(turnId: string): ExtendedTranscriptIte
   };
 }
 
-function isStandalonePendingSteeringTurn(turn: ThreadTurnRecord | null | undefined): boolean {
+export function isStandalonePendingSteeringTurn(turn: ThreadTurnRecord | null | undefined): boolean {
   const visibleItems = (turn?.items ?? []).filter((raw): raw is ThreadTurnItem =>
     Boolean(raw && (raw.remotePendingInput !== true || raw.remoteConfirmedInput === true)),
   );

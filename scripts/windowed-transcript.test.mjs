@@ -2183,11 +2183,13 @@ test("阶段 0.6-6（P8 与 Claude 待生效末轮）：无回答被引导截断
     threadRunning: false,
   });
   const crossActs = crossProjected.filter(it => it.role === "activity");
-  assert.equal(crossActs.length, 3);
+  assert.equal(crossActs.length, 4);
   assert.equal(crossActs[0].activityDurationMs, 18_000, "T6 跨轮前轮应使用后端给的 turnCompletedAtMs(118000) - 100000 = 18000");
   assert.equal(crossActs[0].activityShowSummary, true);
   assert.equal(crossActs[1].activityDurationMs, 12_000, "T6 回答不带 phase 也应复用 finalMessageIndex 识别并用自身时间算 12s，不借用后续轮次");
   assert.equal(crossActs[2].activityDurationMs, 7_500, "T6 停止轮隔 3 小时再发应使用自身 turnCompletedAtMs 算 7.5s，绝不显示 3 小时");
+  assert.equal(crossActs[3].activitySummaryOnly, true, "阶段 1 补修 G3：无步骤但有明确用时的末轮保留 summaryOnly 摘要行");
+  assert.equal(crossActs[3].activityDurationMs, 4_000, "末轮使用自身 turnCompletedAtMs 算 4s");
 
   // 3) 实在算不出用时（无 durationMs/turnCompletedAtMs/completedAt 且无最终回答，即使 3 小时后有下一轮）：不显示用时，绝不显示“1秒”或“3小时”
   const uncomputableTurn = {

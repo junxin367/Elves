@@ -102,12 +102,19 @@ async function measureE11ColdOpenInApp(cdp, limits) {
   })()`);
   const data = await cdp.eval("window.__ux.stop()");
   // T7 ① 用户要求：首次打开的统计时间和“内容出现了”使用同一个 1200ms 窗口
-  const firstFrame = data.frames.find(f => (f.now ?? f.t) >= t0 && (f.now ?? f.t) <= t0 + COLD_OPEN_WINDOW_MS && f.thread === THREAD_B && f.n > 0);
+  const firstFrame = data.frames.find(
+    f => (f.now ?? f.t) >= t0 && (f.now ?? f.t) <= t0 + COLD_OPEN_WINDOW_MS && f.thread === THREAD_B && f.contentShown !== false && f.n > 0,
+  );
   const commits = data.commits.filter(c => c[0] >= t0 && c[0] <= t0 + COLD_OPEN_WINDOW_MS);
   const total = commits.reduce((sum, c) => sum + (c[1] || 0), 0);
   const rootCommits = commits.filter(c => Boolean(c[4])).length;
+  // 阶段 2 第 3 节要求：新增“从点击到内容出现那一帧为止，根组件重算次数”，同时保留 1.2s 内总次数
+  const appearAt = firstFrame ? (firstFrame.now ?? firstFrame.t) : null;
+  const commitsBeforeAppear = appearAt === null ? [] : commits.filter(c => c[0] <= appearAt);
+  const rootCommitsBeforeAppear = commitsBeforeAppear.filter(c => Boolean(c[4])).length;
   const limTotal = limits["E11.coldOpen.total"];
   const limRoot = limits["E11.coldOpen.rootCommits"];
+  const limRootBeforeAppear = limits["E11.coldOpen.rootCommitsBeforeAppear"];
 
   const reasons = [];
   if (!data.commitHookWorked) {
@@ -115,6 +122,18 @@ async function measureE11ColdOpenInApp(cdp, limits) {
   }
   if (!(total > 0)) {
     reasons.push(`首次打开统计到重算组件总数为 ${total}（要求 > 0）`);
+  }
+  if (!(rootCommits > 0)) {
+    reasons.push(`首次打开统计到根组件重算次数为 ${rootCommits}（要求 > 0）`);
+  }
+  if (firstFrame && !(commitsBeforeAppear.length > 0)) {
+    reasons.push("首次打开内容出现前未采集到任何提交记录（时钟基准可能错位）");
+  }
+  if (firstFrame && !(rootCommitsBeforeAppear > 0)) {
+    reasons.push(`首次打开内容出现前统计到根组件重算次数为 ${rootCommitsBeforeAppear}（要求 > 0）`);
+  }
+  if (typeof limRootBeforeAppear !== "number" || !Number.isFinite(limRootBeforeAppear)) {
+    reasons.push("缺少有效的上限配置 E11.coldOpen.rootCommitsBeforeAppear");
   }
   if (!firstFrame || activeThread !== THREAD_B || visibleContent.visibleRows <= 0 || visibleContent.visibleChars < 50) {
     reasons.push(
@@ -126,20 +145,30 @@ async function measureE11ColdOpenInApp(cdp, limits) {
     id: "E11",
     target: "cold-open",
     device: "电脑",
-    passed: total <= limTotal && rootCommits <= limRoot,
+    passed: total <= limTotal && rootCommits <= limRoot && typeof limRootBeforeAppear === "number" && rootCommitsBeforeAppear <= limRootBeforeAppear,
     errors: data.errors,
     unmeasuredReasons: reasons,
     preconditions: {
       commitHookWorked: data.commitHookWorked,
       totalPositive: total > 0,
+      rootCommitsPositive: rootCommits > 0,
+      commitsBeforeAppearPositive: commitsBeforeAppear.length > 0,
+      rootCommitsBeforeAppearPositive: rootCommitsBeforeAppear > 0,
       activeThread,
       hasFirstFrame: Boolean(firstFrame),
       visibleRows: visibleContent.visibleRows,
       visibleChars: visibleContent.visibleChars,
     },
-    value: { total, rootCommits, commits: commits.length, appearMs: firstFrame ? Math.round((firstFrame.now ?? firstFrame.t) - t0) : -1 },
-    limit: { total: limTotal, rootCommits: limRoot },
-    summary: `首开重算 ${total} 个组件（上限 ${limTotal}），根组件重算 ${rootCommits} 次（上限 ${limRoot}），耗时 ${firstFrame ? Math.round((firstFrame.now ?? firstFrame.t) - t0) : -1}ms`,
+    value: {
+      total,
+      rootCommits,
+      rootCommitsBeforeAppear,
+      commits: commits.length,
+      commitsBeforeAppear: commitsBeforeAppear.length,
+      appearMs: firstFrame ? Math.round((firstFrame.now ?? firstFrame.t) - t0) : -1,
+    },
+    limit: { total: limTotal, rootCommits: limRoot, rootCommitsBeforeAppear: limRootBeforeAppear },
+    summary: `首开重算 ${total} 个组件（上限 ${limTotal}），出现前根组件重算 ${rootCommitsBeforeAppear} 次（上限 ${limRootBeforeAppear ?? "未定"}），1.2s 内根组件重算 ${rootCommits} 次（上限 ${limRoot}），耗时 ${firstFrame ? Math.round((firstFrame.now ?? firstFrame.t) - t0) : -1}ms`,
     rerunCmd: "npm run experience:check -- --only E11",
   });
 }

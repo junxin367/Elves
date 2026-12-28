@@ -245,3 +245,57 @@ test("验收修复（Neon R1 / R2）：E5 单次上翻直接跳顶必须识别�
   assert.match(mgrScript, /elves-manager-theme/, "isManager 种子脚本应写入管理器主题键");
   assert.doesNotMatch(mgrScript, /elves-web-appearance/, "isManager 分支不得误写工作区外观键");
 });
+
+test("验收修复（Carbon C1 / C7 & Neon P1-P5）：E5 禁静默重试且复用 JUMP_BTN、E2b 中途采样前置与阈值受控、E11 出现前提交非空", async () => {
+  const e2bMod = await import("./scenarios/e2b.mjs");
+  const e5Src = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e5.mjs"), "utf8");
+  const e2bSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e2b.mjs"), "utf8");
+  const e11Src = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e11-extra.mjs"), "utf8");
+  const limitsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/limits.json"), "utf8"));
+
+  // C1：E5 自定义手势检查不得对“不符合”静默重试
+  const customIdx = e5Src.indexOf("if (item.custom)");
+  const beforeIdx = e5Src.indexOf("const before = await readScrollState(cdp);", customIdx);
+  assert.ok(customIdx > 0 && beforeIdx > customIdx, "应能定位 E5 的 item.custom 分支");
+  const customCodeOnly = e5Src.slice(customIdx, beforeIdx).replace(/\/\/[^\n]*/g, "");
+  assert.doesNotMatch(customCodeOnly, /\bcontinue\b/, "C1：item.custom 检出不符合时禁止静默重试第 2 轮");
+
+  // P4：E5 单击恢复跟随检测必须复用顶部 JUMP_BTN 常量
+  assert.doesNotMatch(e5Src.slice(e5Src.indexOf("DESKTOP_GESTURES")), /button\[aria-label\*="最新消息"\]/, "P4：不应硬编码按钮选择器，必须复用 JUMP_BTN");
+
+  // P1：E2b 单变体入口不得把 MID_GAP_SAMPLER_START 延迟挂在 rawSymbolsSamplerSource 里
+  assert.doesNotMatch(e2bSrc, /rawSymbolsSamplerSource[\s\S]{0,120}MID_GAP_SAMPLER_START/, "P1：单变体 E2b② 必须在推送前启动中途间距采样");
+
+  // P2：analyzeMidTurnGap 在 *-steps 缺少摘要行/步骤行或未执行任何相邻比较时必须判为没测到
+  assert.equal(typeof e2bMod.analyzeMidTurnGap, "function", "e2b.mjs 应导出 analyzeMidTurnGap 供单测校验");
+  const makeMidGapFrames = (middleRows = []) => [
+    [0, [{ key: "用户old", kind: "用户消息", top: 10, bottom: 30, label: "旧", len: 0, style: "" }]],
+    ...Array.from({ length: 35 }, (_, idx) => [
+      (idx + 1) * 16,
+      [
+        { key: "用户new", kind: "用户消息", top: 10, bottom: 30, label: "新", len: 0, style: "" },
+        ...middleRows,
+        { key: "msg-1", kind: "正文", top: 100, bottom: 140, label: "正文", len: 20 + idx, style: "700.0/14px/22.75px" },
+      ],
+    ]),
+  ];
+  const missingActivityRes = e2bMod.analyzeMidTurnGap(makeMidGapFrames(), { requireActivity: true });
+  assert.ok(missingActivityRes.unmeasured, "P2：*-steps 采样缺失摘要行/步骤行（如选择器失效）必须报没测到而非静默通过");
+
+  const zeroComparedRes = e2bMod.analyzeMidTurnGap(
+    makeMidGapFrames([
+      { key: "用户new|摘要行0", kind: "摘要行", top: 40, bottom: 60, label: "用时 1 秒", len: 0, style: "" },
+      { key: "用户new|步骤行0", kind: "步骤行", top: 70, bottom: 90, label: "命令", len: 0, style: "" },
+    ]),
+    { requireActivity: true },
+  );
+  assert.ok(zeroComparedRes.unmeasured, "P2：t < doneAt 有效比较次数为 0 时必须报没测到");
+
+  // P5：E2b② 中途位移与样式变化上限受 limits.json 管控
+  assert.equal(limitsJson.limits["E2b2.midShiftPx"], 1, "P5：limits.json 应管控 E2b2.midShiftPx");
+  assert.equal(limitsJson.limits["E2b2.midStyleChanges"], 0, "P5：limits.json 应管控 E2b2.midStyleChanges");
+
+  // C7 / P3：E11 首开必须校验 commitsBeforeAppear 与 rootCommitsBeforeAppear 均大于 0
+  assert.match(e11Src, /commitsBeforeAppear\.length\s*>\s*0/, "P3：E11 必须校验出现前提交非空");
+  assert.match(e11Src, /rootCommitsBeforeAppear\s*>\s*0/, "C7：E11 必须校验出现前根组件重算次数 > 0");
+});

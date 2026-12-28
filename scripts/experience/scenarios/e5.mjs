@@ -267,6 +267,97 @@ const DESKTOP_GESTURES = [
       ),
   },
   { name: "非用户：排版把位置挤小", up: false, run: c => layoutClamp(c.cdp) },
+  {
+    name: "输出时真人手速划词选中",
+    custom: true,
+    run: async c => {
+      const hits = [];
+      for (let i = 0; i < 6; i += 1) {
+        const ok = await returnToBottomFollow(c.cdp, c.box, false);
+        if (!ok) return { verdict: "没测到", detail: "输出时真人手速划词选中：动作前未能恢复贴底跟随" };
+        const pt = await c.cdp.eval(`(() => {
+          const s = window.__ux.scroller();
+          const b = s.getBoundingClientRect();
+          const w = document.createTreeWalker(s, 4);
+          const list = [];
+          while (w.nextNode()) {
+            const t = w.currentNode;
+            if (t.data.trim().length < 8 || !t.parentElement.closest(".markdown p, .markdown li") || t.parentElement.closest("a, button, summary, code, pre") || !t.parentElement.checkVisibility({ visibilityProperty: true })) continue;
+            const g = document.createRange();
+            g.setStart(t, 2);
+            g.setEnd(t, 6);
+            const r = g.getBoundingClientRect();
+            if (r.height > 0 && r.top > b.top + 40 && r.bottom < b.bottom - 40) {
+              list.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+            }
+          }
+          return list.length ? list[Math.floor((list.length * ${(i % 4) / 4}))] : null;
+        })()`);
+        if (!pt) {
+          await sleep(160);
+          continue;
+        }
+        await sendMouse(c.cdp, "mouseMoved", pt.x, pt.y, { buttons: 0 });
+        await sendMouse(c.cdp, "mousePressed", pt.x, pt.y, { buttons: 1 });
+        await sleep(90);
+        for (let k = 1; k <= 12; k += 1) {
+          await sendMouse(c.cdp, "mouseMoved", pt.x + k * 6, pt.y - k * 5);
+          await sleep(16);
+        }
+        const during = await c.cdp.eval("window.getSelection()?.toString()?.length ?? 0");
+        await sendMouse(c.cdp, "mouseReleased", pt.x + 72, pt.y - 60, { buttons: 0 });
+        await sleep(600);
+        const after = await c.cdp.eval("window.getSelection()?.toString()?.length ?? 0");
+        hits.push({ during, after });
+        await c.cdp.eval("window.getSelection?.()?.removeAllRanges?.(); 1");
+      }
+      if (hits.length < 3) return { verdict: "没测到", detail: `输出时真人手速划词选中：仅找到 ${hits.length} 次可拖选文字` };
+      const miss = hits.filter(h => h.during < 2).length;
+      const lost = hits.filter(h => h.during >= 2 && h.after < 2).length;
+      return miss + lost === 0
+        ? { verdict: "符合" }
+        : { verdict: "不符合", detail: `输出时真人手速划词选中：拖选 ${hits.length} 次，未选中 ${miss} 次，松手后丢失 ${lost} 次` };
+    },
+  },
+  {
+    name: "输出时单击松手恢复跟随且不闪按钮",
+    custom: true,
+    run: async c => {
+      let checked = 0;
+      let badGap = 0;
+      let flashFrames = 0;
+      for (let i = 0; i < 4; i += 1) {
+        const ok = await returnToBottomFollow(c.cdp, c.box, false);
+        if (!ok) return { verdict: "没测到", detail: "输出时单击松手恢复跟随：动作前未能恢复贴底跟随" };
+        const { textPoint } = await readBoxes(c.cdp);
+        const shortPress = i % 2 === 0;
+        await c.cdp.eval(`(() => {
+          const w = (window.__e5JumpWatch = { on: true, frames: 0 });
+          const tick = () => {
+            if (!w.on) return;
+            const b = document.querySelector(${JSON.stringify(JUMP_BTN)});
+            if (b && b.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && Number(getComputedStyle(b).opacity) > 0.05) w.frames += 1;
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+          return 1;
+        })()`);
+        await sendMouse(c.cdp, "mousePressed", textPoint.x, textPoint.y, { buttons: 1 });
+        await sleep(shortPress ? 80 : 450);
+        await sendMouse(c.cdp, "mouseReleased", textPoint.x, textPoint.y, { buttons: 0 });
+        await sleep(450);
+        const frames = await c.cdp.eval("(window.__e5JumpWatch.on = false, window.__e5JumpWatch.frames)");
+        const st = await readScrollState(c.cdp);
+        checked += 1;
+        if (st.follow !== "true" || st.off > 30) badGap += 1;
+        if (shortPress && frames > 0) flashFrames += frames;
+      }
+      if (checked < 4) return { verdict: "没测到", detail: `输出时单击松手恢复跟随：仅测到 ${checked} 次` };
+      return badGap + flashFrames === 0
+        ? { verdict: "符合" }
+        : { verdict: "不符合", detail: `输出时单击松手恢复跟随：未恢复贴底 ${badGap} 次，短按闪出回到底部按钮 ${flashFrames} 帧` };
+    },
+  },
 ];
 
 const MOBILE_GESTURES = [
@@ -330,6 +421,11 @@ async function runGestureSuite({ cdp, mobile, stream }) {
       }
       // 回到贴底跟随后重新采样当前视口内的正文坐标，避免沿用上一项上翻时的旧 textPoint 落在空白区无法起选。
       const { box, textPoint } = await readBoxes(cdp);
+      if (item.custom) {
+        // 验收修复（Carbon C1）：按检查项.md 第 3 节，仅 E1 与 E3 上色快慢允许首轮失败重跑；自定义手势失败即失败，禁止静默 continue 重试掩盖偶发漏选或按钮闪烁。
+        attemptResult = await item.run({ cdp, box, textPoint });
+        break;
+      }
       const before = await readScrollState(cdp);
       const ctx = { cdp, box, textPoint, beforeClamp: null };
       const info = await item.run(ctx);
@@ -388,7 +484,7 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
     cpu: 1,
     patchState: patchThreadBackend(THREAD_ID, "antigravity"),
   });
-  const stream = startRecordedAgyStream({ fixturesDir, mock: app.mock, threadId: THREAD_ID, baseHistory, repeats: 8 });
+  const stream = startRecordedAgyStream({ fixturesDir, mock: app.mock, threadId: THREAD_ID, baseHistory, repeats: 12 });
   try {
     const { cdp } = app;
     await stream.textStarted;

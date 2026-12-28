@@ -42,8 +42,12 @@ export function KeepAliveSessionTabLayer(props: {
             hidden={!isCurrentPaneVisible}
             aria-hidden={!isCurrentPaneVisible ? "true" : undefined}
             inert={!isCurrentPaneVisible}
-            // 对齐 KeepAliveContentTabSlot：保持隐藏保活会话面板几何尺寸不被 display:none 归零，避免虚拟列表 ResizeObserver 误测 0px 清空窗口与丢失 scrollTop。
-            className={cn("min-h-0 flex-1 flex-col", isCurrentPaneVisible ? "relative flex" : "pointer-events-none invisible absolute inset-0 -z-10 flex")}
+            // 切到别的标签或面板收起动画结束后（!isCurrentPaneVisible）使用 display: none（hidden）彻底退出排版，避免推栏期间隐藏侧边会话参与重排；
+            // 收起滑出动画期间 isCurrentPaneVisible 仍为 true 保留原画面，切回激活时先恢复显示再由保活槽同步恢复阅读位置。
+            className={cn(
+              "min-h-0 flex-1 flex-col",
+              isCurrentPaneVisible ? "relative flex" : "pointer-events-none absolute inset-0 -z-10 hidden contain-layout",
+            )}
           >
             {/* 单标签错误边界：隔离侧边会话/子智能体渲染异常，防止击穿整页导致主会话白屏 */}
             <WorkspaceErrorBoundary
@@ -58,6 +62,7 @@ export function KeepAliveSessionTabLayer(props: {
                 tab={tab}
                 scopeKey={ownerScopeKey}
                 visible={isCurrentPaneActive}
+                contentVisible={isCurrentPaneVisible}
                 deferContentMount={deferContentMount}
                 onOpenFile={(filePath, line, sourceProjectId) =>
                   props.onOpenFileFromSlot(ownerScopeKey, tab, props.storeAuthEpoch, isCurrentPaneActive, filePath, line, sourceProjectId)

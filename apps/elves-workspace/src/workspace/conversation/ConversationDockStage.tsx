@@ -1,13 +1,17 @@
 import { Button, cn } from "@elves/ui";
-import { type ComponentProps, type ReactNode, useEffect, useRef } from "react";
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { buildComposerGuardSnapshot, evaluateComposerGuards } from "../../../../../assets/harness/core/action-guards.js";
 import { fitFloatingApprovalArea } from "../../protocol/composer/composer-rules";
+import { enrichComposerMetricsWithTurnTimings } from "../../protocol/composer/metrics";
+import { useThreadStructure } from "../../stores/threadStructure";
+import { useMainComposerMetrics, useMainQuotaSummary, useMainSideMenuState, useMainSkillsState } from "../../stores/workspaceAuxStore";
 import type { RelatedOperationBannerItem, RelatedOperationRecord } from "../runtime/relatedOperationController";
 import { ApprovalDock } from "./ApprovalDock";
 import { GoalComposerRecoveryBanner } from "./ComposerAuxBars";
 import { ClaudeGoalNoticeBanner } from "./ComposerBanners";
-import { type ExternalQuotaSummary, resolveComposerFooterVisibility } from "./ComposerFooterBar";
+import { type ComposerMetricsSnapshot, type ExternalQuotaSummary, resolveComposerFooterVisibility } from "./ComposerFooterBar";
 import type { SlashAutocompleteItem } from "./composerAutocompleteModel";
+import { resolveActiveTurnDurationInfo, resolveComposerHasBackgroundTasks } from "./conversationCoreModelHelpers";
 import {
   APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
   type ConversationDockStageOptionalExtras,
@@ -61,6 +65,134 @@ export type { ConversationDockStageOptionalExtras, QuestionOptionDisplay };
 export interface ApprovalAreaViewportFitOptions {
   readonly containerTop?: number;
   readonly clearWhenEmpty?: boolean;
+}
+
+const EMPTY_SCHEDULED_ITEMS: NonNullable<ConversationPaneProps["scheduledMessages"]> = Object.freeze([]);
+const NOOP_UNSUBSCRIBE = () => {};
+const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
+
+function sameScheduledItemsList(
+  prev: NonNullable<ConversationPaneProps["scheduledMessages"]>,
+  next: NonNullable<ConversationPaneProps["scheduledMessages"]>,
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
+/** 阶段 2-3：主面板停靠区独立订阅当前会话的定时消息，不再由根组件持有 scheduledMsgState 导致每次接口返回整页重算。 */
+function useDockScheduledMessages(
+  explicitItems: ConversationPaneProps["scheduledMessages"],
+  controller: ConversationPaneProps["scheduledMessagesController"],
+  threadId: string | null | undefined,
+  creating: boolean,
+): NonNullable<ConversationPaneProps["scheduledMessages"]> {
+  const activeCtrl = !creating && controller ? controller : null;
+  const cachedRef = useRef<NonNullable<ConversationPaneProps["scheduledMessages"]>>(EMPTY_SCHEDULED_ITEMS);
+  const subscribe = useCallback((listener: () => void) => (activeCtrl ? activeCtrl.subscribe(listener) : NOOP_UNSUBSCRIBE), [activeCtrl]);
+  const getSnapshot = useCallback(() => {
+    if (!activeCtrl) return EMPTY_SCHEDULED_ITEMS;
+    const raw = activeCtrl.getItemsForThread(threadId ?? null);
+    const next = raw.length === 0 ? EMPTY_SCHEDULED_ITEMS : raw;
+    if (sameScheduledItemsList(cachedRef.current, next)) return cachedRef.current;
+    cachedRef.current = next;
+    return next;
+  }, [activeCtrl, threadId]);
+  const subscribed = useSyncExternalStore(activeCtrl ? subscribe : NOOP_SUBSCRIBE, getSnapshot, () => EMPTY_SCHEDULED_ITEMS);
+  return activeCtrl ? subscribed : (explicitItems ?? EMPTY_SCHEDULED_ITEMS);
+}
+
+/** 阶段 2-3：主面板停靠区独立消费技能列表、Token 指标与每秒跳秒、外部额度与后台任务指示，彻底隔绝根组件整页重算。 */
+function useDockMainAuxProps(props: ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>) {
+  const useMainAux = props.useMainAuxStore === true && props.pane.paneKind === "main";
+  const skillsState = useMainSkillsState(useMainAux);
+  const rawMainMetrics = useMainComposerMetrics(props.creating ? null : props.pane.threadId, useMainAux);
+  const mainQuotaSummary = useMainQuotaSummary(useMainAux);
+  const mainSideMenu = useMainSideMenuState(useMainAux);
+  const threadStructure = useThreadStructure(useMainAux && !props.creating ? props.pane.threadId : null);
+  const isRunning = props.confirmedRunning === true || props.isStreaming === true;
+  const threadCompactionLocked = Boolean(threadStructure?.compaction?.active && !threadStructure.compaction.completed);
+  const mainComposerMetrics = useMemo<ComposerMetricsSnapshot | null>(() => {
+    if (!useMainAux) return null;
+    const turns = props.creating ? undefined : (threadStructure?.turns as readonly Readonly<Record<string, unknown>>[] | undefined);
+    return enrichComposerMetricsWithTurnTimings(rawMainMetrics as Record<string, unknown> | null, turns, {
+      isRunning,
+      thread: (threadStructure?.thread as Record<string, unknown> | undefined) ?? null,
+      compactionLocked: threadCompactionLocked,
+    }) as ComposerMetricsSnapshot | null;
+  }, [isRunning, props.creating, rawMainMetrics, threadCompactionLocked, threadStructure?.thread, threadStructure?.turns, useMainAux]);
+
+  const [activeTurnDurationNowMs, setActiveTurnDurationNowMs] = useState(() => Date.now());
+  const activeTurnDurationInfo = useMemo(() => {
+    if (!useMainAux || !mainComposerMetrics) return null;
+    const turns = props.creating ? undefined : (threadStructure?.turns as readonly Readonly<Record<string, unknown>>[] | undefined);
+    return resolveActiveTurnDurationInfo(mainComposerMetrics as Readonly<Record<string, unknown>>, turns, isRunning, {
+      thread: (threadStructure?.thread as Record<string, unknown> | undefined) ?? null,
+      compactionLocked: threadCompactionLocked,
+      now: activeTurnDurationNowMs,
+    });
+  }, [
+    activeTurnDurationNowMs,
+    isRunning,
+    mainComposerMetrics,
+    props.creating,
+    threadCompactionLocked,
+    threadStructure?.thread,
+    threadStructure?.turns,
+    useMainAux,
+  ]);
+
+  useEffect(() => {
+    if (!useMainAux || !activeTurnDurationInfo?.live || props.connected === false) return;
+    setActiveTurnDurationNowMs(Date.now());
+    const timer = globalThis.setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        setActiveTurnDurationNowMs(Date.now());
+      }
+    }, 1000);
+    return () => globalThis.clearInterval(timer);
+  }, [activeTurnDurationInfo?.live, props.connected, useMainAux]);
+
+  const effectiveHasBackgroundTasks = useMemo(() => {
+    if (!useMainAux || !props.mainBackgroundTasksContext) return undefined;
+    const ctx = props.mainBackgroundTasksContext;
+    if (!ctx.enabled) return false;
+    const ownerId = ctx.sideMenuOwnerThreadId;
+    const matchedSnap = ownerId && mainSideMenu.snapshot?.threadId === ownerId ? mainSideMenu.snapshot : null;
+    const matchedSynced = ownerId && mainSideMenu.ownerThreadId === ownerId ? mainSideMenu.syncedBackgroundTasks : null;
+    return resolveComposerHasBackgroundTasks({
+      creating: props.creating === true,
+      connected: props.connected !== false,
+      selectedThreadId: props.pane.threadId ?? null,
+      thread: ctx.thread,
+      sessionCapabilities: ctx.sessionCapabilities,
+      sideMenuBackgroundTasks: matchedSynced ?? matchedSnap?.backgroundTasks ?? null,
+      sideMenuThreadId: matchedSnap?.threadId ?? (matchedSynced !== null ? ownerId : null),
+    });
+  }, [
+    mainSideMenu.ownerThreadId,
+    mainSideMenu.snapshot,
+    mainSideMenu.syncedBackgroundTasks,
+    props.connected,
+    props.creating,
+    props.mainBackgroundTasksContext,
+    props.pane.threadId,
+    useMainAux,
+  ]);
+
+  return {
+    useMainAux,
+    slashItems: useMainAux ? skillsState.items : props.slashItems,
+    loadingSkills: useMainAux ? skillsState.loading : props.loadingSkills,
+    slashErrorMessage: useMainAux ? skillsState.errorMessage : props.slashErrorMessage,
+    composerMetrics: useMainAux ? mainComposerMetrics : props.composerMetrics,
+    activeTurnDurationMs: useMainAux ? (activeTurnDurationInfo?.durationMs ?? null) : props.activeTurnDurationMs,
+    quotaSummary: useMainAux ? (props.mainBackgroundTasksContext?.hideQuotaSummary ? null : mainQuotaSummary) : props.quotaSummary,
+    hasBackgroundTasks: useMainAux && effectiveHasBackgroundTasks !== undefined ? effectiveHasBackgroundTasks : props.hasBackgroundTasks,
+  };
 }
 
 // 按 6072e9be6 恢复（LP-0235 / LP-0077）：旧位置 assets/harness/features/composer/composer-rules.js:1382-1410 & 08-reconnect-side-drafts.case.mjs:5236
@@ -459,7 +591,7 @@ export interface ConversationDockStageProps {
  * - 问答态启用 `.composer-dock-stage.is-qa-overlap`（收起态附加 `.is-approval-collapsed`），与 `workspace-app.css` Grid `1 / 1` 叠压规则精确联动。
  */
 export function ConversationDockStage({
-  props,
+  props: rawProps,
   currentDockMode,
   updateDockMode,
   dispatchDockEvent,
@@ -474,10 +606,30 @@ export function ConversationDockStage({
   onJumpToQuoteSource,
   goalBannerSlot,
 }: ConversationDockStageProps) {
-  const { pane } = props;
+  const { pane } = rawProps;
   const isSidePane = pane.paneKind === "side";
-  const queuedItems = (props.queuedMessages ?? []) as readonly QueueDisplayItem[];
-  const scheduledItems = props.scheduledMessages ?? [];
+  const queuedItems = (rawProps.queuedMessages ?? []) as readonly QueueDisplayItem[];
+  const scheduledItems = useDockScheduledMessages(rawProps.scheduledMessages, rawProps.scheduledMessagesController, pane.threadId, rawProps.creating === true);
+  // 主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）：
+  // 阶段 2-3 将主面板实时本轮耗时、指标、技能、额度与后台任务汇总在停靠区独立订阅，避免触发根组件整页重算。
+  const mainAux = useDockMainAuxProps(rawProps);
+  const props = useMemo(
+    () =>
+      mainAux.useMainAux || rawProps.scheduledMessagesController
+        ? {
+            ...rawProps,
+            scheduledMessages: scheduledItems,
+            slashItems: mainAux.slashItems,
+            loadingSkills: mainAux.loadingSkills,
+            slashErrorMessage: mainAux.slashErrorMessage,
+            composerMetrics: mainAux.composerMetrics,
+            activeTurnDurationMs: mainAux.activeTurnDurationMs,
+            quotaSummary: mainAux.quotaSummary,
+            hasBackgroundTasks: mainAux.hasBackgroundTasks,
+          }
+        : rawProps,
+    [mainAux, rawProps, scheduledItems],
+  );
   // 按 6072e9be6 恢复（LP-0647）：旧位置 assets/harness/features/queue/queued-edit-recovery.js:231-232
   // editState 为 committed 或 canceled 时不隐藏恢复横幅，继续展示已完成编辑核对提醒。
   const showRecovery = Boolean(props.queuedEditRecovery);

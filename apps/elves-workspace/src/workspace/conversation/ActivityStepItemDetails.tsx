@@ -9,7 +9,7 @@ import { ActivityFoldChevron, ActivityStepStateGlyph } from "./MessageItemViews"
 import { CommandShellBlock, GenericToolOutputBody, PaginatedMarkdownOutputBody, ReasoningOutputBody } from "./ToolOutputViews";
 import { resolveBackendTruncatedNote, TOOL_OUTPUT_PAGE_CHARS } from "./toolPresentationModel";
 
-export type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage"> & {
+export type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage" | "paneActive"> & {
   readonly onToggleStep?: (open: boolean) => void;
 };
 
@@ -137,6 +137,7 @@ export function ActivityStepItemDetails({
             streaming={meta.isRunning}
             resetKey={step.id}
             pacerKey={`reasoning:${groupId}:${step.id}`}
+            paneActive={handlers.paneActive}
             onOpenFileLink={handlers.onOpenFileLink}
             onCopyCode={handlers.onCopyCode}
           />

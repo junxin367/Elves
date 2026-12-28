@@ -684,6 +684,7 @@ export async function runRecordedTurnInApp({
   threadId = "th-conv-rich",
   baseHistory,
   turnId = "live-1",
+  beforePlay = null,
   afterStop = null,
   prepareOpts = {},
   playOpts = {},
@@ -715,6 +716,9 @@ export async function runRecordedTurnInApp({
     await cdp.eval(`window.__ux.fadeSampler = null; 1`);
   }
   await cdp.eval(`window.__ux.start(${JSON.stringify({ light: false, answerIds: prepared.ids, trackCodeColor })}); 1`);
+  if (typeof beforePlay === "function") {
+    await beforePlay({ app, prepared, baseHistory, threadId });
+  }
   await sleep(200);
   await mark("过程");
   const play = await playPreparedRecording({
@@ -761,6 +765,7 @@ export async function runRecordedTurnMetrics({
   fixturesDir,
   threadId = "th-conv-rich",
   extraHistory = null,
+  beforePlay = null,
   afterStop = null,
   prepareOpts = {},
   playOpts = {},
@@ -794,6 +799,7 @@ export async function runRecordedTurnMetrics({
       raw,
       threadId,
       baseHistory,
+      beforePlay,
       afterStop,
       prepareOpts,
       playOpts,

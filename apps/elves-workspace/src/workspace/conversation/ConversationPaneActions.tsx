@@ -7,7 +7,7 @@ import { getMainConversationPane } from "../../protocol/core/pane-registry";
 import { scheduleReadingPosition } from "../../protocol/session/thread-cache";
 import { messageActionState } from "../../protocol/messages/message-actions";
 import { buildReceiptTargetKey, useReceiptStore } from "../../stores/receiptStore";
-import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { useThreadStructure } from "../../stores/threadStructure";
 import { focusPromptEditorWithGuard, resizePromptEditorInput } from "./ConversationDockStage";
 import {
   canTriggerPaneReachedBottomRead,
@@ -479,7 +479,7 @@ export function useTranscriptStageHistoryActions({
   const [retryingTopHistory, setRetryingTopHistory] = useState<boolean>(false);
   const [localLoadingOlder, setLocalLoadingOlder] = useState<boolean>(false);
 
-  const liveSlice = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId] ?? null) : null));
+  const liveSlice = useThreadStructure(pane.threadId) ?? null;
   // UI-026：按当前面板 threadId 目标键隔离读取 activeTurnId，避免跨会话残留轮次 ID 污染虚拟列表保活集合。
   const receiptActiveTurnId = useReceiptStore(state => {
     if (!pane.threadId) return null;

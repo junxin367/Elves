@@ -1,5 +1,13 @@
 import { cn } from "@elves/ui";
-import { defaultRangeExtractor, elementScroll, observeElementOffset, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import {
+  Virtualizer,
+  type VirtualItem,
+  type VirtualizerOptions,
+  defaultRangeExtractor,
+  elementScroll,
+  observeElementOffset,
+  observeElementRect,
+} from "@tanstack/react-virtual";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -9,9 +17,11 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   LAYOUT_MOTION_FREEZE_CLASS,
   LAYOUT_MOTION_FROZEN_ATTR,
@@ -726,6 +736,7 @@ function useTranscriptScrollListeners({
   onUserCancelPendingJump,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
+  onHoldingFollowPressChange,
 }: {
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly sessionKey: string | null;
@@ -748,6 +759,7 @@ function useTranscriptScrollListeners({
   readonly onUserCancelPendingJump: () => void;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
+  readonly onHoldingFollowPressChange: (holding: boolean) => void;
 }): void {
   // 输出期间这两个回调每次更新都会换新引用。放进依赖会让监听每秒重建约 6 次，
   // “正在拖滚动条 / 正在划词 / 触屏惯性方向”这些写在闭包里的状态跟着丢失，用户上翻会被拉回底部；改为经 ref 读取最新回调。
@@ -769,8 +781,29 @@ function useTranscriptScrollListeners({
     let lastDirectGestureAtMs = -Infinity;
     let prevScrollSnap: { clampedTop: number; clientHeight: number } | null = null;
     const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    // 左键在正文里按住时先停在原处，不跟着新内容往下滚：浏览器在“按下”到“第一次移动”之间只要页面滚动过，
+    // 这次拖选就整个作废（之后每移动一下选区都归零）。平滑出字时页面几乎一直在滚，按真人手速拖选有六成选不中。
+    // 松手时没有选中文字、也没有往上翻，就立刻接着贴底；选中了就停在原处，方便复制，要继续看点“回到底部”。
+    let pressedScrollTop: number | null = null;
+    const holdFollowWhilePressed = () => {
+      if (!controller.getState().autoFollow) return;
+      pressedScrollTop = el.scrollTop;
+      onHoldingFollowPressChange(true);
+      applyUserScrollIntentWithAnchor(controller, anchorExecutor, "up");
+    };
+    const resumeFollowAfterPress = () => {
+      const heldAt = pressedScrollTop;
+      pressedScrollTop = null;
+      onHoldingFollowPressChange(false);
+      if (heldAt === null || controller.getState().autoFollow || el.clientHeight <= 0 || el.scrollTop < heldAt - 1) return;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && (el.contains(selection.anchorNode) || el.contains(selection.focusNode))) return;
+      controller.jumpToBottom();
+      pinScrollContainerToBottom(el, controller, { onScrollTopWritten: scrollTop => syncVirtualizerOffsetRef.current(scrollTop) });
+    };
     const interactionTracker = createUserScrollInteractionTracker({
       el,
+      onContentPointerEnd: resumeFollowAfterPress,
       getLastScrollTop: () => controller.getLastScrollTop?.() ?? null,
       onKeyboardFocusScrollUp: () => {
         pendingRestoreRef.current = null;
@@ -960,12 +993,17 @@ function useTranscriptScrollListeners({
         controller.clearProgrammaticScroll();
         momentumDir = 0;
         anchorExecutor.onUserScrollIntent();
+      } else if (kind === "content") {
+        holdFollowWhilePressed();
       }
     };
 
     const handleScroll = () => {
       // 按 LP-0149：非切页容器高度缩至 0 时浏览器可能把 scrollTop 归零并触发 scroll，忽略零高度事件防误切 autoFollow 或清零 lastScrollTop。
       if (el.clientHeight <= 0) return;
+      if (pressedScrollTop !== null && el.scrollTop < pressedScrollTop - 1) {
+        onHoldingFollowPressChange(false);
+      }
       const maxTopBefore = Math.max(0, el.scrollHeight - el.clientHeight);
       const clampedTopBefore = Math.max(0, Math.min(maxTopBefore, el.scrollTop));
       const prevSnap = prevScrollSnap;
@@ -1042,6 +1080,7 @@ function useTranscriptScrollListeners({
     el.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
+      onHoldingFollowPressChange(false);
       unsubscribeFollow();
       interactionTracker.dispose();
       taskPlanScrollHandle.dispose();
@@ -1059,6 +1098,7 @@ function useTranscriptScrollListeners({
     isBlockedRef,
     isTouchActiveRef,
     onBottomBlockedRef,
+    onHoldingFollowPressChange,
     onUserCancelPendingJump,
     onUserScrollDeltaRef,
     onUserScrollRef,
@@ -1097,9 +1137,158 @@ function recordBoundedMapSize(map: Map<string, number>, key: string, size: numbe
   }
 }
 
+interface TranscriptVirtualizerSnapshot {
+  readonly virtualItems: readonly VirtualItem[];
+  readonly totalSize: number;
+  readonly virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
+}
+
+class TranscriptVirtualizerDriver {
+  readonly instance: Virtualizer<HTMLDivElement, HTMLDivElement>;
+  private measuringFromRef = false;
+  private liveMeasuredSessionKey: string | null;
+  readonly liveMeasuredById = new Map<string, number>();
+  readonly liveMeasuredBySlot = new Map<string, number>();
+  savedItemSizes: ReadonlyMap<string, number> | null;
+  scrollElement: HTMLDivElement | null = null;
+  active = true;
+
+  constructor(
+    initialSessionKey: string | null,
+    initialSavedItemSizes: ReadonlyMap<string, number> | null,
+    initialOptions: Omit<VirtualizerOptions<HTMLDivElement, HTMLDivElement>, "getScrollElement" | "observeElementRect" | "observeElementOffset">,
+    rerender: () => void,
+  ) {
+    this.liveMeasuredSessionKey = initialSessionKey;
+    this.savedItemSizes = initialSavedItemSizes;
+    const v = new Virtualizer<HTMLDivElement, HTMLDivElement>(this.buildResolvedOptions(initialOptions, rerender));
+    // A2：关闭 TanStack 内置的尺寸变化滚动补偿，全部排版相关 scrollTop 修正统一由锚定执行器（W1/W2）接管
+    v.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    const baseMeasureElement = v.measureElement;
+    v.measureElement = (node: HTMLDivElement | null) => {
+      this.measuringFromRef = true;
+      try {
+        baseMeasureElement(node);
+      } finally {
+        this.measuringFromRef = false;
+      }
+    };
+    this.instance = v;
+  }
+
+  private buildResolvedOptions(
+    options: Omit<VirtualizerOptions<HTMLDivElement, HTMLDivElement>, "getScrollElement" | "observeElementRect" | "observeElementOffset">,
+    rerender: () => void,
+  ): VirtualizerOptions<HTMLDivElement, HTMLDivElement> {
+    return {
+      ...options,
+      getScrollElement: () => this.scrollElement,
+      // 阶段 1（1-7 ⑤ 跨组联动）：后台保活槽改为 display: none 后，浏览器会上报 0×0 尺寸并归零 scrollTop；
+      // 隐藏态忽略 0×0 尺寸与偏移回调，保持隐藏前 scrollRect 与已挂载 DOM 行，消除切回首帧闪白与 E10 切回塌缩。
+      observeElementRect: (instance, cb) =>
+        observeElementRect(instance, rect => {
+          if (!this.active || rect.width <= 0 || rect.height <= 0) return;
+          cb(rect);
+        }),
+      observeElementOffset: (instance, cb) =>
+        observeElementOffset(instance, (offset, isScrolling) => {
+          const el = instance.scrollElement;
+          if (!this.active || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+          cb(offset, isScrolling);
+        }),
+      onChange: (inst, sync) => {
+        if (sync && !this.measuringFromRef) {
+          flushSync(rerender);
+        } else {
+          rerender();
+        }
+        options.onChange?.(inst, sync);
+      },
+    };
+  }
+
+  syncOptionsAndSnapshot(
+    sessionKey: string | null,
+    nextOptions: Omit<VirtualizerOptions<HTMLDivElement, HTMLDivElement>, "getScrollElement" | "observeElementRect" | "observeElementOffset">,
+    rerender: () => void,
+  ): TranscriptVirtualizerSnapshot {
+    if (this.liveMeasuredSessionKey !== sessionKey) {
+      this.liveMeasuredSessionKey = sessionKey;
+      this.liveMeasuredById.clear();
+      this.liveMeasuredBySlot.clear();
+    }
+    this.instance.setOptions(this.buildResolvedOptions(nextOptions, rerender));
+    return {
+      virtualItems: this.instance.getVirtualItems(),
+      totalSize: this.instance.getTotalSize(),
+      virtualizer: this.instance,
+    };
+  }
+
+  pruneOffscreenMeasuredSizes<T extends TranscriptRowItem>(curItems: readonly T[], getItemKey: (index: number) => string | number): void {
+    this.liveMeasuredBySlot.clear();
+    const mountedKeys = new Set<string>();
+    for (let i = 0; i < curItems.length; i += 1) {
+      const key = getItemKey(i);
+      if (this.instance.elementsCache.has(key)) {
+        mountedKeys.add(String(key));
+      } else {
+        this.instance.itemSizeCache.delete(key);
+      }
+    }
+    for (const key of [...this.liveMeasuredById.keys()]) {
+      if (!mountedKeys.has(key)) {
+        this.liveMeasuredById.delete(key);
+      }
+    }
+  }
+}
+
+const VIRTUALIZER_DRIVERS_BY_TOKEN = new WeakMap<object, TranscriptVirtualizerDriver>();
+
+function lookupVirtualizerMeasuredSize(driverToken: object, scopedKey: string, slotKey: string | null): number | null {
+  const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+  if (!driver) return null;
+  const liveSize = driver.liveMeasuredById.get(scopedKey);
+  if (typeof liveSize === "number" && Number.isFinite(liveSize) && liveSize > 0) return liveSize;
+  const savedSize = driver.savedItemSizes?.get(scopedKey);
+  if (typeof savedSize === "number" && Number.isFinite(savedSize) && savedSize > 0) return savedSize;
+  const slotSize = slotKey ? driver.liveMeasuredBySlot.get(slotKey) : undefined;
+  if (typeof slotSize === "number" && Number.isFinite(slotSize) && slotSize > 0) return slotSize;
+  return null;
+}
+
+function recordVirtualizerMeasuredSize(driverToken: object, scopedKey: string | undefined, slotKey: string | null, measured: number): void {
+  const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+  if (!driver) return;
+  if (scopedKey) recordBoundedMapSize(driver.liveMeasuredById, scopedKey, measured);
+  if (slotKey) recordBoundedMapSize(driver.liveMeasuredBySlot, slotKey, measured);
+}
+
+function syncVirtualizerDriverSnapshot(
+  driverToken: object,
+  _renderVersion: number,
+  sessionKey: string | null,
+  initialSavedItemSizes: ReadonlyMap<string, number> | null,
+  options: Omit<VirtualizerOptions<HTMLDivElement, HTMLDivElement>, "getScrollElement" | "observeElementRect" | "observeElementOffset">,
+  rerender: () => void,
+): TranscriptVirtualizerSnapshot {
+  let driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+  if (!driver) {
+    driver = new TranscriptVirtualizerDriver(sessionKey, initialSavedItemSizes, options, rerender);
+    VIRTUALIZER_DRIVERS_BY_TOKEN.set(driverToken, driver);
+    return {
+      virtualItems: driver.instance.getVirtualItems(),
+      totalSize: driver.instance.getTotalSize(),
+      virtualizer: driver.instance,
+    };
+  }
+  return driver.syncOptionsAndSnapshot(sessionKey, options, rerender);
+}
+
 /** 创建并配置会话正文虚拟列表实例（A2：关闭 TanStack 滚动补偿，并在阅读态保活锚点行连续区间） */
 function useTranscriptVirtualizer<T extends TranscriptRowItem>({
-  activeRef,
+  active,
   items,
   sessionKey,
   estimateSize,
@@ -1110,13 +1299,12 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   scrollContainerRef,
   runtimeItemsRef,
   pinnedItemIdSet,
-  pinnedItemIdsRef,
-  selectionPinnedRangeRef,
+  selectionPinnedRange,
   selectionPinTick,
   controller,
   anchorExecutor,
 }: {
-  readonly activeRef: RefObject<boolean>;
+  readonly active: boolean;
   readonly items: readonly T[];
   readonly sessionKey: string | null;
   readonly estimateSize?: (index: number, item: T) => number;
@@ -1127,50 +1315,28 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly runtimeItemsRef: RefObject<readonly T[]>;
   readonly pinnedItemIdSet: ReadonlySet<string>;
-  readonly pinnedItemIdsRef: RefObject<ReadonlySet<string>>;
-  readonly selectionPinnedRangeRef: RefObject<SelectionPinnedIndexRange | null>;
+  readonly selectionPinnedRange: SelectionPinnedIndexRange | null;
   readonly selectionPinTick: number;
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
 }) {
-  const liveMeasuredRef = useRef<{
-    sessionKey: string | null;
-    byId: Map<string, number>;
-    bySlot: Map<string, number>;
-  }>({
-    sessionKey,
-    byId: new Map(),
-    bySlot: new Map(),
-  });
-  if (liveMeasuredRef.current.sessionKey !== sessionKey) {
-    liveMeasuredRef.current = {
-      sessionKey,
-      byId: new Map(),
-      bySlot: new Map(),
-    };
-  }
+  const [driverToken] = useState<object>(() => ({}));
+  const [renderVersion, bumpRenderVersion] = useReducer((v: number) => v + 1, 0);
+  const initialSavedItemSizes = resolvedInitialSnapshot?.itemSizes ?? null;
 
   const scopedItemKeys = useMemo(() => buildScopedTranscriptItemKeys(items, sessionKey), [items, sessionKey]);
-  const scopedItemKeysRef = useRef(scopedItemKeys);
-  scopedItemKeysRef.current = scopedItemKeys;
 
   const estimateItemSize = useCallback(
     (index: number) => {
       const item = items[index];
       if (!item) return DEFAULT_ESTIMATED_ITEM_HEIGHT_PX;
       const scopedKey = scopedItemKeys[index] ?? String(index);
-      const liveSize = liveMeasuredRef.current.byId.get(scopedKey);
-      if (typeof liveSize === "number" && Number.isFinite(liveSize) && liveSize > 0) {
-        return liveSize;
-      }
-      const savedSize = savedItemSizesRef.current?.get(scopedKey);
-      if (typeof savedSize === "number" && Number.isFinite(savedSize) && savedSize > 0) {
-        return savedSize;
-      }
       const slotKey = resolveTranscriptHeightSlotKey(item);
-      const slotSize = slotKey ? liveMeasuredRef.current.bySlot.get(slotKey) : undefined;
-      if (typeof slotSize === "number" && Number.isFinite(slotSize) && slotSize > 0) {
-        return slotSize;
+      const cached = lookupVirtualizerMeasuredSize(driverToken, scopedKey, slotKey);
+      if (cached !== null) return cached;
+      const initialSaved = initialSavedItemSizes?.get(scopedKey);
+      if (typeof initialSaved === "number" && Number.isFinite(initialSaved) && initialSaved > 0) {
+        return initialSaved;
       }
       if (estimateSize) {
         const estimated = estimateSize(index, item);
@@ -1181,7 +1347,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
       }
       return DEFAULT_ESTIMATED_ITEM_HEIGHT_PX;
     },
-    [estimateSize, items, savedItemSizesRef, scopedItemKeys],
+    [driverToken, estimateSize, initialSavedItemSizes, items, scopedItemKeys],
   );
 
   const getItemKey = useCallback((index: number) => scopedItemKeys[index] ?? index, [scopedItemKeys]);
@@ -1189,7 +1355,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   // W3：显式滚动命令经自定义 scrollToFn 包裹程序滚动抑制窗口并清除陈旧阅读锚点，防止被 onScroll 误判为用户上滑或被 ResizeObserver 拉回原处
   const handleVirtualizerScrollTo = useCallback<typeof elementScroll>(
     (offset, options, instance) => {
-      const el = scrollContainerRef.current;
+      const el = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken)?.scrollElement ?? null;
       anchorExecutor.clearReadingAnchor();
       const isSmooth = options?.behavior === "smooth";
       if (isSmooth) {
@@ -1201,7 +1367,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
         controller.syncScrollTop(el.scrollTop);
       }
     },
-    [anchorExecutor, controller, scrollContainerRef],
+    [anchorExecutor, controller, driverToken],
   );
 
   const activePinSignature = useMemo(() => {
@@ -1217,39 +1383,37 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   }, [items, pinnedItemIdSet]);
 
   // 按 6072e9be6 恢复（LP-0592 / LP-0160）：保活当前阅读锚点、正在行内编辑、流式活跃、跳转锚点与跨轮划词选区行；
-  // 依赖 selectionPinTick 与 activePinSignature 更新 rangeExtractor 引用，确保流式结束、编辑退出或选区释放后当帧立即回收离屏轮次。
+  // 依赖 selectionPinTick、selectionPinnedRange 与 activePinSignature 更新 rangeExtractor 引用，确保流式结束、编辑退出或选区释放后当帧立即回收离屏轮次。
   const rangeExtractor = useCallback(
     (range: Parameters<typeof defaultRangeExtractor>[0]) => {
       void selectionPinTick;
       void activePinSignature;
       const indices = clampTranscriptVisibleIndices(defaultRangeExtractor(range), DEFAULT_MAX_RENDER_TURNS);
-      const currentItems = runtimeItemsRef.current;
       const pinnedIndices: number[] = [];
       if (indices.length > 0 && !controller.getState().autoFollow) {
         const anchor = anchorExecutor.getReadingAnchor();
         if (anchor) {
-          const anchorIdx = findRowIndexByAnchorKey(currentItems, scopedItemKeysRef.current, anchor.rowId);
+          const anchorIdx = findRowIndexByAnchorKey(items, scopedItemKeys, anchor.rowId);
           if (anchorIdx >= 0) pinnedIndices.push(anchorIdx);
         }
       }
-      const externalPins = pinnedItemIdsRef.current;
-      for (let i = 0; i < currentItems.length; i += 1) {
-        const item = currentItems[i] as (T & { readonly streaming?: boolean }) | undefined;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i] as (T & { readonly streaming?: boolean }) | undefined;
         if (!item) continue;
-        if (externalPins.has(item.id) || item.streaming === true) {
+        if (pinnedItemIdSet.has(item.id) || item.streaming === true) {
           pinnedIndices.push(i);
         }
       }
       return mergePinnedTranscriptIndices(indices, {
         pinnedIndices,
-        selectionRange: resolveSelectionPinnedIndexRange(selectionPinnedRangeRef.current, scopedItemKeysRef.current),
-        totalCount: currentItems.length,
+        selectionRange: resolveSelectionPinnedIndexRange(selectionPinnedRange, scopedItemKeys),
+        totalCount: items.length,
       });
     },
-    [activePinSignature, anchorExecutor, controller, pinnedItemIdsRef, runtimeItemsRef, selectionPinTick, selectionPinnedRangeRef],
+    [activePinSignature, anchorExecutor, controller, items, pinnedItemIdSet, scopedItemKeys, selectionPinnedRange, selectionPinTick],
   );
 
-  const initialFollowOffset = useMemo(() => {
+  const [initialFollowOffset] = useState(() => {
     if (hasInitialDetachedRestore) return Math.max(0, resolvedInitialSnapshot?.scrollTop ?? 0);
     if (items.length <= overscan * 2) return 0;
     let total = 0;
@@ -1257,81 +1421,70 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
       total += estimateItemSize(i);
     }
     return Math.max(0, total);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅首开挂载计算初始偏移
-  }, []);
-
-  const virtualizer = useVirtualizer({
-    count: items.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: estimateItemSize,
-    getItemKey,
-    rangeExtractor,
-    initialOffset: initialFollowOffset,
-    scrollToFn: handleVirtualizerScrollTo,
-    // 阶段 1（1-7 ⑤ 跨组联动）：后台保活槽改为 display: none 后，浏览器会上报 0×0 尺寸并归零 scrollTop；
-    // 隐藏态忽略 0×0 尺寸与偏移回调，保持隐藏前 scrollRect 与已挂载 DOM 行，消除切回首帧闪白与 E10 切回塌缩。
-    observeElementRect: (instance, cb) =>
-      observeElementRect(instance, rect => {
-        if (!activeRef.current || rect.width <= 0 || rect.height <= 0) return;
-        cb(rect);
-      }),
-    observeElementOffset: (instance, cb) =>
-      observeElementOffset(instance, (offset, isScrolling) => {
-        const el = instance.scrollElement;
-        if (!activeRef.current || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
-        cb(offset, isScrolling);
-      }),
-    // 用户要求（OPT-025 / 2026-12-18 补充 Bug 3）：
-    // 离屏冻结项启用 content-visibility: hidden 时沿用冻结前实测尺寸，严禁回写 0px 引发 totalSize 与 scrollTop 塌缩闪烁。
-    measureElement: (element, entry, instance) => {
-      const indexAttr = element.getAttribute("data-index");
-      const idx = indexAttr !== null ? Number(indexAttr) : NaN;
-      const cachedSize = Number.isInteger(idx) ? instance.measurementsCache[idx]?.size : undefined;
-      if (isElementOffscreenFrozen(element) && typeof cachedSize === "number" && cachedSize > 0) {
-        return cachedSize;
-      }
-      const measured =
-        entry?.borderBoxSize?.[0]?.blockSize ?? (typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect().height : 0);
-      if (measured <= 0 && typeof cachedSize === "number" && cachedSize > 0) {
-        return cachedSize;
-      }
-      if (measured > 0 && Number.isInteger(idx)) {
-        const currentItem = runtimeItemsRef.current[idx];
-        const scopedKey = scopedItemKeysRef.current[idx];
-        if (scopedKey) {
-          recordBoundedMapSize(liveMeasuredRef.current.byId, scopedKey, measured);
-        }
-        if (currentItem?.id) {
-          const slotKey = resolveTranscriptHeightSlotKey(currentItem);
-          if (slotKey) recordBoundedMapSize(liveMeasuredRef.current.bySlot, slotKey, measured);
-        }
-      }
-      return measured;
-    },
-    overscan,
   });
 
-  // A2：关闭 TanStack 内置的尺寸变化滚动补偿，全部排版相关 scrollTop 修正统一由锚定执行器（W1/W2）接管
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  const { virtualItems, totalSize, virtualizer } = syncVirtualizerDriverSnapshot(
+    driverToken,
+    renderVersion,
+    sessionKey,
+    initialSavedItemSizes,
+    {
+      count: items.length,
+      estimateSize: estimateItemSize,
+      getItemKey,
+      rangeExtractor,
+      initialOffset: initialFollowOffset,
+      scrollToFn: handleVirtualizerScrollTo,
+      // 用户要求（OPT-025 / 2026-12-18 补充 Bug 3）：
+      // 离屏冻结项启用 content-visibility: hidden 时沿用冻结前实测尺寸，严禁回写 0px 引发 totalSize 与 scrollTop 塌缩闪烁。
+      measureElement: (element, entry, instance) => {
+        const indexAttr = element.getAttribute("data-index");
+        const idx = indexAttr !== null ? Number(indexAttr) : NaN;
+        const cachedSize = Number.isInteger(idx) ? instance.measurementsCache[idx]?.size : undefined;
+        if (isElementOffscreenFrozen(element) && typeof cachedSize === "number" && cachedSize > 0) {
+          return cachedSize;
+        }
+        const measured =
+          entry?.borderBoxSize?.[0]?.blockSize ?? (typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect().height : 0);
+        if (measured <= 0 && typeof cachedSize === "number" && cachedSize > 0) {
+          return cachedSize;
+        }
+        if (measured > 0 && Number.isInteger(idx)) {
+          const currentItem = items[idx];
+          const scopedKey = scopedItemKeys[idx];
+          const slotKey = currentItem?.id ? resolveTranscriptHeightSlotKey(currentItem) : null;
+          recordVirtualizerMeasuredSize(driverToken, scopedKey, slotKey, measured);
+        }
+        return measured;
+      },
+      overscan,
+    },
+    bumpRenderVersion,
+  );
+
+  useLayoutEffect(() => {
+    const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+    if (!driver) return undefined;
+    driver.scrollElement = scrollContainerRef.current;
+    driver.active = active;
+    return driver.instance._didMount();
+  }, [driverToken, scrollContainerRef]);
+
+  useLayoutEffect(() => {
+    const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+    if (!driver) return;
+    driver.scrollElement = scrollContainerRef.current;
+    driver.active = active;
+    driver.savedItemSizes = savedItemSizesRef.current;
+    driver.instance._willUpdate();
+  });
 
   const pruneOffscreenMeasuredSizes = useCallback(() => {
-    liveMeasuredRef.current.bySlot.clear();
-    const mountedKeys = new Set<string>();
-    const curItems = runtimeItemsRef.current;
-    for (let i = 0; i < curItems.length; i += 1) {
-      const key = getItemKey(i);
-      if (virtualizer.elementsCache.has(key)) {
-        mountedKeys.add(String(key));
-      } else {
-        virtualizer.itemSizeCache.delete(key);
-      }
-    }
-    for (const key of [...liveMeasuredRef.current.byId.keys()]) {
-      if (!mountedKeys.has(key)) {
-        liveMeasuredRef.current.byId.delete(key);
-      }
-    }
-  }, [getItemKey, runtimeItemsRef, virtualizer]);
+    const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+    if (!driver) return;
+    driver.savedItemSizes = null;
+    driver.pruneOffscreenMeasuredSizes(runtimeItemsRef.current, getItemKey);
+  }, [driverToken, getItemKey, runtimeItemsRef]);
 
   const handleMeasureVirtualRow = useCallback(
     (node: HTMLDivElement | null) => {
@@ -1351,33 +1504,31 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     [anchorExecutor, virtualizer],
   );
 
-  return { scopedItemKeys, virtualizer, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes };
+  return { scopedItemKeys, virtualizer, virtualItems, totalSize, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes };
 }
 
 /** 键盘方向键/翻页键意图识别（尊重内部可滚动容器与表单输入框） */
-function createTranscriptKeyDownHandler(
-  scrollContainerRef: RefObject<HTMLDivElement | null>,
-  pendingRestoreRef: RefObject<TranscriptScrollSnapshot | null>,
+function handleTranscriptKeyDownEvent(
+  event: KeyboardEvent<HTMLDivElement>,
+  el: HTMLDivElement | null,
+  pendingRestoreRef: { current: TranscriptScrollSnapshot | null },
   controller: ScrollAnchorController,
   anchorExecutor: TranscriptAnchorExecutor,
   onUserCancelPendingJump: () => void,
-) {
-  return (event: KeyboardEvent<HTMLDivElement>) => {
-    const el = scrollContainerRef.current;
-    if (!el || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (isEditableEventTarget(event.target)) return;
-    if (el.scrollHeight <= el.clientHeight + 1) return;
+): void {
+  if (!el || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (isEditableEventTarget(event.target)) return;
+  if (el.scrollHeight <= el.clientHeight + 1) return;
 
-    const isUpKey = event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey);
-    const isDownKey = event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End" || (event.key === " " && !event.shiftKey);
-    if (!isUpKey && !isDownKey) return;
+  const isUpKey = event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey);
+  const isDownKey = event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End" || (event.key === " " && !event.shiftKey);
+  if (!isUpKey && !isDownKey) return;
 
-    const deltaY = isUpKey ? -1 : 1;
-    if (canNestedVerticalScrollConsume(event.target, el, deltaY)) return;
-    pendingRestoreRef.current = null;
-    onUserCancelPendingJump();
-    applyUserScrollIntentWithAnchor(controller, anchorExecutor, isUpKey ? "up" : "down");
-  };
+  const deltaY = isUpKey ? -1 : 1;
+  if (canNestedVerticalScrollConsume(event.target, el, deltaY)) return;
+  pendingRestoreRef.current = null;
+  onUserCancelPendingJump();
+  applyUserScrollIntentWithAnchor(controller, anchorExecutor, isUpKey ? "up" : "down");
 }
 
 function JumpToBottomButton({
@@ -1607,6 +1758,82 @@ function reconcilePendingVirtualScrollTarget<T extends TranscriptRowItem>(params
  * - 顶部加载更早历史时由锚定执行器通过阅读锚点在 ResizeObserver 回调中保持视口位置纹丝不动；
  * - 底部提供 Elves 同款 1.5px 外边框圆形「回到底部」按钮（执行中显示三个 3.5px 流体波浪圆点，严格遵守 `prefers-reduced-motion`）。
  */
+interface TranscriptCoreRuntimeBridge {
+  isBlocked?: () => boolean;
+  onBottomBlocked?: () => void;
+  isTouchActive: () => boolean;
+  getScrollEl: () => HTMLDivElement | null;
+  getListEl: () => HTMLDivElement | null;
+  itemCount: number;
+  isStreamingOrRunning: boolean;
+  onWidthChanged: () => void;
+  onScrollTopWritten: (scrollTop: number) => void;
+  onProgrammaticNavResize: (scrollEl: HTMLElement) => boolean;
+}
+
+const TRANSCRIPT_CORE_BRIDGES = new WeakMap<object, TranscriptCoreRuntimeBridge>();
+
+function createTranscriptCoreEngines(
+  bridgeToken: object,
+  initialAutoFollow: boolean,
+  initialItemCount: number,
+  initialStreamingOrRunning: boolean,
+): { readonly controller: ScrollAnchorController; readonly anchorExecutor: TranscriptAnchorExecutor } {
+  const bridge: TranscriptCoreRuntimeBridge = {
+    isTouchActive: () => false,
+    getScrollEl: () => null,
+    getListEl: () => null,
+    itemCount: initialItemCount,
+    isStreamingOrRunning: initialStreamingOrRunning,
+    onWidthChanged: () => {},
+    onScrollTopWritten: () => {},
+    onProgrammaticNavResize: () => false,
+  };
+  TRANSCRIPT_CORE_BRIDGES.set(bridgeToken, bridge);
+  const controller = createScrollAnchorController({
+    initialAutoFollow,
+    isBlockedFromReengage: () => bridge.isBlocked?.() === true,
+    onBottomScrollWhileBlocked: () => {
+      // 手指仍按在屏幕上拖动时严禁越过手指跟手插值抢跑弹开编辑框，待松手（touchend）或松手后惯性滑到底部时再平滑补完。
+      if (bridge.isTouchActive()) return;
+      bridge.onBottomBlocked?.();
+    },
+  });
+  const anchorExecutor = createTranscriptAnchorExecutor({
+    controller,
+    getScrollEl: () => bridge.getScrollEl(),
+    getListEl: () => bridge.getListEl(),
+    getRuntimeContext: () => ({
+      itemCount: bridge.itemCount,
+      isStreamingOrRunning: bridge.isStreamingOrRunning,
+    }),
+    onWidthChanged: () => bridge.onWidthChanged(),
+    onScrollTopWritten: scrollTop => bridge.onScrollTopWritten(scrollTop),
+    onApplyShrinkBuffer: (el, bufferPx) => applyShrinkBufferCssVar(el, bufferPx),
+    onProgrammaticNavResize: scrollEl => bridge.onProgrammaticNavResize(scrollEl),
+  });
+  // 将推栏运动执行器桥接挂到 controller 上，供推栏协调器通过既有 scrollAnchorRef 或 DOM WeakMap 同步调用（无自定义事件、无 rAF 循环）
+  controller.layoutMotion = anchorExecutor;
+  return { controller, anchorExecutor };
+}
+
+function bindScrollAnchorRefHandle(
+  scrollAnchorRef: RefObject<ScrollAnchorController | null> | ((controller: ScrollAnchorController | null) => void),
+  controller: ScrollAnchorController,
+): () => void {
+  if (typeof scrollAnchorRef === "function") {
+    scrollAnchorRef(controller);
+    return () => scrollAnchorRef(null);
+  }
+  const target = scrollAnchorRef as { current: ScrollAnchorController | null };
+  target.current = controller;
+  return () => {
+    if (target.current === controller) {
+      target.current = null;
+    }
+  };
+}
+
 function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowItem>({
   items,
   renderItem,
@@ -1661,43 +1888,25 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const resolvedInitialSnapshot = initialScrollSnapshot ?? (snapshotStorageKey ? scrollSnapshotStore.get(snapshotStorageKey) : null);
   const hasInitialDetachedRestore = Boolean(resolvedInitialSnapshot && !resolvedInitialSnapshot.autoFollow);
   const isBlockedRef = useRef(isBlockedFromReengage);
-  isBlockedRef.current = isBlockedFromReengage;
   const onBottomBlockedRef = useRef(onBottomScrollWhileBlocked);
-  onBottomBlockedRef.current = onBottomScrollWhileBlocked;
   const onUserScrollDeltaRef = useRef(onUserScrollDelta);
-  onUserScrollDeltaRef.current = onUserScrollDelta;
   const onUserScrollRef = useRef(onUserScroll);
-  onUserScrollRef.current = onUserScroll;
   const onBeforeJumpToBottomRef = useRef(onBeforeJumpToBottom);
-  onBeforeJumpToBottomRef.current = onBeforeJumpToBottom;
   const isDetachedRef = useRef(isDetached);
-  isDetachedRef.current = isDetached;
   const onReturnToLatestRef = useRef(onReturnToLatest);
-  onReturnToLatestRef.current = onReturnToLatest;
   const onReachedBottomReadRef = useRef(onReachedBottomRead);
-  onReachedBottomReadRef.current = onReachedBottomRead;
   const onVirtualScrollTargetMountedRef = useRef(onVirtualScrollTargetMounted);
-  onVirtualScrollTargetMountedRef.current = onVirtualScrollTargetMounted;
   const pendingScrollTargetRef = useRef<PendingVirtualScrollTarget | null>(null);
-  const programmaticNavResizeRef = useRef<((scrollEl: HTMLElement) => boolean) | null>(null);
   const cancelPendingJumpRef = useRef<(() => void) | null>(null);
   const pinnedItemIdSet = useMemo(() => new Set<string>(pinnedItemIds ?? []), [pinnedItemIds]);
-  const pinnedItemIdsRef = useRef<ReadonlySet<string>>(pinnedItemIdSet);
-  pinnedItemIdsRef.current = pinnedItemIdSet;
   const [localLoadingOlder, setLocalLoadingOlder] = useState(false);
-  const [controller] = useState<ScrollAnchorController>(() =>
-    createScrollAnchorController({
-      initialAutoFollow: !hasInitialDetachedRestore,
-      isBlockedFromReengage: () => isBlockedRef.current?.() === true,
-      onBottomScrollWhileBlocked: () => {
-        // 手指仍按在屏幕上拖动时严禁越过手指跟手插值抢跑弹开编辑框，待松手（touchend）或松手后惯性滑到底部时再平滑补完。
-        if (isTouchActiveRef.current) return;
-        onBottomBlockedRef.current?.();
-      },
-    }),
+  const [bridgeToken] = useState<object>(() => ({}));
+  const [{ controller, anchorExecutor }] = useState(() =>
+    createTranscriptCoreEngines(bridgeToken, !hasInitialDetachedRestore, items.length, isStreaming || isRunning),
   );
   const [anchorState, setAnchorState] = useState<ScrollAnchorState>(() => controller.getState());
   const selectionPinnedRangeRef = useRef<SelectionPinnedIndexRange | null>(null);
+  const [selectionPinnedRange, setSelectionPinnedRange] = useState<SelectionPinnedIndexRange | null>(null);
   const latestScopedItemKeysRef = useRef<readonly string[]>([]);
   const [selectionPinTick, setSelectionPinTick] = useState(0);
 
@@ -1714,40 +1923,117 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const savedItemSizesRef = useRef<ReadonlyMap<string, number> | null>(resolvedInitialSnapshot?.itemSizes ?? null);
   const didInitialPositionRef = useRef<boolean>(false);
   const onScrollSnapshotChangeRef = useRef(onScrollSnapshotChange);
-  onScrollSnapshotChangeRef.current = onScrollSnapshotChange;
   const runtimeItemsRef = useRef<readonly T[]>(items);
-  runtimeItemsRef.current = items;
-  const runtimeContextRef = useRef({ itemCount: items.length, isStreamingOrRunning: isStreaming || isRunning });
-  runtimeContextRef.current = { itemCount: items.length, isStreamingOrRunning: isStreaming || isRunning };
-
   const syncVirtualizerOffsetRef = useRef<(scrollTop: number) => void>(() => {});
-  const pruneOffscreenSizesRef = useRef<() => void>(() => {});
   const mountedRowIndicesRef = useRef<ReadonlySet<number>>(new Set());
+  const activeRef = useRef(active);
+  const onAutoFollowChangeRef = useRef(onAutoFollowChange);
 
-  const [anchorExecutor] = useState<TranscriptAnchorExecutor>(() =>
-    createTranscriptAnchorExecutor({
-      controller,
-      getScrollEl: () => scrollContainerRef.current,
-      getListEl: () => listContainerRef.current,
-      getRuntimeContext: () => ({
-        itemCount: runtimeContextRef.current.itemCount,
-        isStreamingOrRunning: runtimeContextRef.current.isStreamingOrRunning,
+  const effectiveOverscan = useProgressiveOverscan({
+    overscan,
+    initialOverscan,
+    active,
+    itemsCount: items.length,
+    sessionKey,
+    didInitialPositionRef,
+    pendingRestoreRef,
+    anchorExecutor,
+  });
+
+  const { scopedItemKeys, virtualizer, virtualItems, totalSize, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes } = useTranscriptVirtualizer({
+    active,
+    items,
+    sessionKey,
+    estimateSize,
+    overscan: effectiveOverscan,
+    hasInitialDetachedRestore,
+    resolvedInitialSnapshot,
+    savedItemSizesRef,
+    scrollContainerRef,
+    runtimeItemsRef,
+    pinnedItemIdSet,
+    selectionPinnedRange,
+    selectionPinTick,
+    controller,
+    anchorExecutor,
+  });
+
+  const mountedRowIndices = useMemo(() => new Set(virtualItems.map(row => row.index)), [virtualItems]);
+  const topSpacerPx = virtualItems[0]?.start ?? 0;
+  const bottomSpacerPx = Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0));
+
+  const latestSnapshotCtxRef = useRef({ sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore });
+
+  const reconcilePendingJump = useCallback(
+    (scrollEl: HTMLElement | null) =>
+      reconcilePendingVirtualScrollTarget({
+        scrollEl,
+        listEl: listContainerRef.current,
+        items: latestSnapshotCtxRef.current.items,
+        scopedItemKeys: latestSnapshotCtxRef.current.scopedItemKeys,
+        pendingRef: pendingScrollTargetRef,
+        controller,
+        anchorExecutor,
+        virtualizer: latestSnapshotCtxRef.current.virtualizer,
+        onTargetMounted: (itemId, el) => onVirtualScrollTargetMountedRef.current?.(itemId, el),
       }),
-      onWidthChanged: () => {
-        savedItemSizesRef.current = null;
-        pruneOffscreenSizesRef.current();
-      },
-      onScrollTopWritten: scrollTop => syncVirtualizerOffsetRef.current(scrollTop),
-      onApplyShrinkBuffer: (el, bufferPx) => applyShrinkBufferCssVar(el, bufferPx),
-      onProgrammaticNavResize: scrollEl => programmaticNavResizeRef.current?.(scrollEl) ?? false,
-    }),
+    [anchorExecutor, controller],
   );
 
-  // 将推栏运动执行器桥接挂到 controller 上，供推栏协调器通过既有 scrollAnchorRef 或 DOM WeakMap 同步调用（无自定义事件、无 rAF 循环）
-  controller.layoutMotion = anchorExecutor;
+  const handleUserCancelPendingJump = useCallback(() => {
+    if (pendingScrollTargetRef.current) {
+      pendingScrollTargetRef.current = null;
+      latestSnapshotCtxRef.current.virtualizer.cancelScroll?.();
+    }
+  }, []);
 
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  const handleSelectionPinChange = useCallback((next: SelectionPinnedIndexRange | null) => {
+    const prev = selectionPinnedRangeRef.current;
+    selectionPinnedRangeRef.current = next;
+    setSelectionPinnedRange(next);
+    const releasingOrShrinking = prev !== null && (next === null || next.start > prev.start || next.end < prev.end);
+    if (releasingOrShrinking || !isSelectionRangeFullyMounted(next, mountedRowIndicesRef.current)) {
+      setSelectionPinTick(tick => tick + 1);
+    }
+  }, []);
+
+  // 绘制前集中同步运行期回调/上下文 ref 与核心引擎桥接（早于所有业务 useLayoutEffect，避免 render 期读写 ref）
+  useLayoutEffect(() => {
+    isBlockedRef.current = isBlockedFromReengage;
+    onBottomBlockedRef.current = onBottomScrollWhileBlocked;
+    onUserScrollDeltaRef.current = onUserScrollDelta;
+    onUserScrollRef.current = onUserScroll;
+    onBeforeJumpToBottomRef.current = onBeforeJumpToBottom;
+    isDetachedRef.current = isDetached;
+    onReturnToLatestRef.current = onReturnToLatest;
+    onReachedBottomReadRef.current = onReachedBottomRead;
+    onVirtualScrollTargetMountedRef.current = onVirtualScrollTargetMounted;
+    onScrollSnapshotChangeRef.current = onScrollSnapshotChange;
+    runtimeItemsRef.current = items;
+    activeRef.current = active;
+    onAutoFollowChangeRef.current = onAutoFollowChange;
+    latestScopedItemKeysRef.current = scopedItemKeys;
+    syncVirtualizerOffsetRef.current = scrollTop => syncVirtualizerScrollOffset(virtualizer, scrollTop);
+    mountedRowIndicesRef.current = mountedRowIndices;
+    latestSnapshotCtxRef.current = { sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore };
+    cancelPendingJumpRef.current = handleUserCancelPendingJump;
+    const bridge = TRANSCRIPT_CORE_BRIDGES.get(bridgeToken);
+    if (bridge) {
+      bridge.isBlocked = isBlockedFromReengage;
+      bridge.onBottomBlocked = onBottomScrollWhileBlocked;
+      bridge.isTouchActive = () => isTouchActiveRef.current;
+      bridge.getScrollEl = () => scrollContainerRef.current;
+      bridge.getListEl = () => listContainerRef.current;
+      bridge.itemCount = items.length;
+      bridge.isStreamingOrRunning = isStreaming || isRunning;
+      bridge.onWidthChanged = () => {
+        savedItemSizesRef.current = null;
+        pruneOffscreenMeasuredSizes();
+      };
+      bridge.onScrollTopWritten = scrollTop => syncVirtualizerOffsetRef.current(scrollTop);
+      bridge.onProgrammaticNavResize = scrollEl => reconcilePendingJump(scrollEl);
+    }
+  });
 
   useTranscriptAnchorRefAndObserverEffects({
     active,
@@ -1758,13 +2044,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     itemsLength: items.length,
     runtimeItemsRef,
     scopedItemKeysRef: latestScopedItemKeysRef,
-    mountedRowIndicesRef,
-    selectionPinnedRangeRef,
-    setSelectionPinTick,
+    onSelectionPinChange: handleSelectionPinChange,
   });
-
-  const onAutoFollowChangeRef = useRef(onAutoFollowChange);
-  onAutoFollowChangeRef.current = onAutoFollowChange;
 
   // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
   useLayoutEffect(() => {
@@ -1786,73 +2067,6 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     syncState(controller.getState());
     return unsubscribe;
   }, [controller]);
-
-  const effectiveOverscan = useProgressiveOverscan({
-    overscan,
-    initialOverscan,
-    active,
-    itemsCount: items.length,
-    sessionKey,
-    didInitialPositionRef,
-    pendingRestoreRef,
-    anchorExecutor,
-  });
-
-  const { scopedItemKeys, virtualizer, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes } = useTranscriptVirtualizer({
-    activeRef,
-    items,
-    sessionKey,
-    estimateSize,
-    overscan: effectiveOverscan,
-    hasInitialDetachedRestore,
-    resolvedInitialSnapshot,
-    savedItemSizesRef,
-    scrollContainerRef,
-    runtimeItemsRef,
-    pinnedItemIdSet,
-    pinnedItemIdsRef,
-    selectionPinnedRangeRef,
-    selectionPinTick,
-    controller,
-    anchorExecutor,
-  });
-  pruneOffscreenSizesRef.current = pruneOffscreenMeasuredSizes;
-  latestScopedItemKeysRef.current = scopedItemKeys;
-  syncVirtualizerOffsetRef.current = scrollTop => syncVirtualizerScrollOffset(virtualizer, scrollTop);
-
-  const virtualItems = virtualizer.getVirtualItems();
-  mountedRowIndicesRef.current = useMemo(() => new Set(virtualItems.map(row => row.index)), [virtualItems]);
-  const totalSize = virtualizer.getTotalSize();
-  const topSpacerPx = virtualItems[0]?.start ?? 0;
-  const bottomSpacerPx = Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0));
-
-  const latestSnapshotCtxRef = useRef({ sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore });
-  latestSnapshotCtxRef.current = { sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore };
-
-  const reconcilePendingJump = useCallback(
-    (scrollEl: HTMLElement | null) =>
-      reconcilePendingVirtualScrollTarget({
-        scrollEl,
-        listEl: listContainerRef.current,
-        items: latestSnapshotCtxRef.current.items,
-        scopedItemKeys: latestSnapshotCtxRef.current.scopedItemKeys,
-        pendingRef: pendingScrollTargetRef,
-        controller,
-        anchorExecutor,
-        virtualizer: latestSnapshotCtxRef.current.virtualizer,
-        onTargetMounted: (itemId, el) => onVirtualScrollTargetMountedRef.current?.(itemId, el),
-      }),
-    [anchorExecutor, controller],
-  );
-  programmaticNavResizeRef.current = scrollEl => reconcilePendingJump(scrollEl);
-
-  const handleUserCancelPendingJump = useCallback(() => {
-    if (pendingScrollTargetRef.current) {
-      pendingScrollTargetRef.current = null;
-      latestSnapshotCtxRef.current.virtualizer.cancelScroll?.();
-    }
-  }, []);
-  cancelPendingJumpRef.current = handleUserCancelPendingJump;
 
   useTranscriptScrollTargetEffects({
     active,
@@ -1963,6 +2177,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     [persistCurrentSnapshot],
   );
 
+  const [holdingFollowPress, setHoldingFollowPress] = useState(false);
+
   useTranscriptScrollListeners({
     scrollContainerRef,
     sessionKey,
@@ -1979,10 +2195,13 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     onUserCancelPendingJump: handleUserCancelPendingJump,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
+    onHoldingFollowPressChange: setHoldingFollowPress,
   });
 
-  const handleKeyDown = useMemo(
-    () => createTranscriptKeyDownHandler(scrollContainerRef, pendingRestoreRef, controller, anchorExecutor, handleUserCancelPendingJump),
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      handleTranscriptKeyDownEvent(event, scrollContainerRef.current, pendingRestoreRef, controller, anchorExecutor, handleUserCancelPendingJump);
+    },
     [anchorExecutor, controller, handleUserCancelPendingJump],
   );
 
@@ -2027,7 +2246,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     height: "var(--messages-shrink-buffer, 0px)",
   };
 
-  const showButton = shouldShowJumpToBottomButton({ isDetached, showJumpToBottom: anchorState.showJumpToBottom, itemsLength: items.length });
+  const showButton = shouldShowJumpToBottomButton({
+    isDetached,
+    showJumpToBottom: anchorState.showJumpToBottom && !holdingFollowPress,
+    itemsLength: items.length,
+  });
   const buttonLabel = isRunning ? runningJumpToBottomLabel : jumpToBottomLabel;
   const buttonTitle = isRunning ? "会话正在执行，回到最新消息" : "回到最新消息";
 
@@ -2406,39 +2629,17 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
   readonly itemsLength: number;
   readonly runtimeItemsRef: RefObject<readonly T[]>;
   readonly scopedItemKeysRef: RefObject<readonly string[]>;
-  readonly mountedRowIndicesRef: RefObject<ReadonlySet<number>>;
-  readonly selectionPinnedRangeRef: { current: SelectionPinnedIndexRange | null };
-  readonly setSelectionPinTick: (updater: (tick: number) => number) => void;
+  readonly onSelectionPinChange: (next: SelectionPinnedIndexRange | null) => void;
 }): void {
-  const {
-    active,
-    scrollContainerRef,
-    scrollAnchorRef,
-    controller,
-    anchorExecutor,
-    itemsLength,
-    runtimeItemsRef,
-    scopedItemKeysRef,
-    mountedRowIndicesRef,
-    selectionPinnedRangeRef,
-    setSelectionPinTick,
-  } = params;
+  const { active, scrollContainerRef, scrollAnchorRef, controller, anchorExecutor, itemsLength, runtimeItemsRef, scopedItemKeysRef, onSelectionPinChange } =
+    params;
 
   useLayoutEffect(() => registerTranscriptScrollAnchorController(scrollContainerRef.current, controller), [controller, scrollContainerRef]);
 
   // 保活池槽位切换时必须在绘制前（useLayoutEffect）原子移交前台 scrollAnchorRef，确保推栏运动协调器与滚底锁当帧命中新激活槽位。
   useLayoutEffect(() => {
     if (!active || !scrollAnchorRef) return;
-    if (typeof scrollAnchorRef === "function") {
-      scrollAnchorRef(controller);
-      return () => scrollAnchorRef(null);
-    }
-    scrollAnchorRef.current = controller;
-    return () => {
-      if (scrollAnchorRef.current === controller) {
-        scrollAnchorRef.current = null;
-      }
-    };
+    return bindScrollAnchorRefHandle(scrollAnchorRef, controller);
   }, [active, controller, scrollAnchorRef]);
 
   useLayoutEffect(() => {
@@ -2455,17 +2656,10 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
       document,
       () => scrollContainerRef.current,
       () => runtimeItemsRef.current,
-      next => {
-        const prev = selectionPinnedRangeRef.current;
-        selectionPinnedRangeRef.current = next;
-        const releasingOrShrinking = prev !== null && (next === null || next.start > prev.start || next.end < prev.end);
-        if (releasingOrShrinking || !isSelectionRangeFullyMounted(next, mountedRowIndicesRef.current)) {
-          setSelectionPinTick(tick => tick + 1);
-        }
-      },
+      onSelectionPinChange,
       () => scopedItemKeysRef.current,
     );
-  }, [active, mountedRowIndicesRef, runtimeItemsRef, scopedItemKeysRef, scrollContainerRef, selectionPinnedRangeRef, setSelectionPinTick]);
+  }, [active, onSelectionPinChange, runtimeItemsRef, scopedItemKeysRef, scrollContainerRef]);
 }
 
 function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {

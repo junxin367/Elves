@@ -8963,10 +8963,12 @@ test("[LP-0170] 手机整页查看侧边会话时主面板透传 sessionPermissi
     /canSwitchPermissionMode:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
     "LP-0170：手机端整页侧边会话能力投影必须同步关闭 canSwitchPermissionMode",
   );
+  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  assert.match(rootSrc, /hideQuotaSummary:\s*isViewingSideThread/, "手机端整页查看侧边会话时必须向主面板停靠区透传 hideQuotaSummary: isViewingSideThread");
   assert.match(
-    rootSrc,
-    /quotaSummary:\s*isViewingSideThread\s*\?\s*null\s*:\s*aux\.quotaSummary/,
-    "手机端整页查看侧边会话时必须屏蔽主面板 quotaSummary，返回主会话自动恢复",
+    dockSrc,
+    /quotaSummary:\s*useMainAux\s*\?\s*\(props\.mainBackgroundTasksContext\?\.hideQuotaSummary\s*\?\s*null\s*:\s*mainQuotaSummary\)\s*:\s*props\.quotaSummary/,
+    "手机端整页查看侧边会话时主面板停靠区必须屏蔽 quotaSummary，返回主会话自动恢复",
   );
   assert.match(
     rootSrc,

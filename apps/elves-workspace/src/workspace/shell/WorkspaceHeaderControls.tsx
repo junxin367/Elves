@@ -1,6 +1,7 @@
 import { Button, ConfirmDialog, Icon, PopoverMenu, Tooltip, cn, type PopoverMenuItem } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connectionRttDescription } from "../../protocol/session/connection-state";
+import { runAfterMainFirstReveal } from "../sessionSwitchCoordinator";
 import { InstanceBackendIcon } from "./ShellIcons";
 import {
   OPEN_IN_INSTANCE_CLI_IDS,
@@ -553,11 +554,17 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
       return;
     }
     const controller = new AbortController();
-    void loadTargetsNowRef.current(controller.signal);
+    // 阶段 2-3：冷切主会话首屏期间延后预拉打开目标，待正文落位后再发请求。
+    const cancelDeferred = runAfterMainFirstReveal(effectiveThread?.id, () => {
+      if (!controller.signal.aborted) {
+        void loadTargetsNowRef.current(controller.signal);
+      }
+    });
     return () => {
+      cancelDeferred();
       controller.abort();
     };
-  }, [state.targets, threadContextKey, visible]);
+  }, [effectiveThread?.id, state.targets, threadContextKey, visible]);
 
   const rawTargets = fetchedResult?.targets ?? state.targets ?? [];
   const filteredTargets = useMemo(

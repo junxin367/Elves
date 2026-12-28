@@ -3,7 +3,7 @@ import { statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
 import { isMissingThreadError } from "../../protocol/session/related";
 import { isThreadSliceActive, workspaceStores } from "../../stores";
-import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { useThreadStructure } from "../../stores/threadStructure";
 import { executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
 import {
   type ComposerModelCapability,
@@ -367,8 +367,8 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
     loadSubagentThread,
   } = props;
   const { threadId, visible, tab, onOpenFile } = context;
-  // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
-  const threadSlice = useThreadLiveStore(state => (threadId ? state.byThreadId[threadId] : undefined));
+  // 阶段 2-1：子智能体会话订阅结构切片，流式输出的正文文字由 MessageTextBubble 独立订阅。
+  const threadSlice = useThreadStructure(threadId);
   const { loading, errorMessage, errorCode, missingState } = useSessionSlidePreloadSnapshot(preloadHandle);
   const transportConnectedRef = useRef(transportConnected);
   useLayoutEffect(() => {
@@ -568,6 +568,7 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
   return (
     <ConversationPane
       pane={pane}
+      contentVisible={context.contentVisible !== false}
       items={items}
       windowMode={threadSlice?.windowMode ?? "live_tail"}
       onReturnToLatest={() => void subagentController.returnToLiveTail(threadId)}

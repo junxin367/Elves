@@ -13385,10 +13385,10 @@ test("[LP-0318] Claude Skill 读取迟到时不覆盖另一实例，授权切换
     // 4) 核对生产 useWorkspaceRootAux.ts 的 cancelled 守卫与依赖数组包含 activeInstanceId 和 authScope
     const auxSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
     const skillsEffectMatch = auxSrc.match(
-      /let cancelled = false;[\s\S]*?composer\s*\.loadSkills\(target\)[\s\S]*?return \(\) => \{\s*cancelled = true;\s*\};\s*\}, \[([\s\S]*?)\]\);/,
+      /let cancelled = false;[\s\S]*?composer\s*\.loadSkills\(target\)[\s\S]*?return \(\) => \{\s*cancelled = true;[\s\S]*?\};\s*\}, \[([\s\S]*?)\]\);/,
     );
     assert.ok(skillsEffectMatch, "useWorkspaceRootAux.ts 必须以 cancelled 标志隔离异步 loadSkills 回写");
-    assert.match(skillsEffectMatch[0], /if \(cancelled\) return;/, "loadSkills.then 必须先检查 cancelled 再写入 setSlashItems");
+    assert.match(skillsEffectMatch[0], /if \(cancelled\) return;/, "loadSkills.then 必须先检查 cancelled 再写入 skills store");
     assert.match(skillsEffectMatch[1], /\bactiveInstanceId\b/, "loadSkills effect 依赖数组必须包含 activeInstanceId");
     assert.match(skillsEffectMatch[1], /\bauthScope\b/, "loadSkills effect 依赖数组必须包含 authScope");
   } finally {
@@ -16982,4 +16982,274 @@ test("阶段 0.6-7（AGY P11）：补读指纹与 eventsBridge 同步比对所�
   } finally {
     ctrl.dispose();
   }
+});
+
+test("阶段 2-2：composerDraftStore 独立托管主会话草稿、rebindSeq、handleRef 身份绑定与细粒度选择器", async () => {
+  const draftStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/composerDraftStore.ts");
+  const store = draftStoreMod.createComposerDraftStore();
+
+  let notifications = 0;
+  const unsub = store.subscribe(() => {
+    notifications += 1;
+  });
+
+  // 1) 普通打字仅变更 draft.text，细粒度低频选择器保持严格相等，避免触发根组件重算
+  const initialState = store.getState();
+  assert.equal(draftStoreMod.selectMainComposerQuoteCount(initialState), 0);
+  assert.equal(draftStoreMod.selectMainComposerGoalMode(initialState), false);
+  assert.equal(draftStoreMod.selectMainComposerScheduledAtMs(initialState), null);
+  assert.equal(draftStoreMod.selectMainComposerCompactMode(initialState), false);
+
+  store.getState().updateDraft(prev => ({ ...prev, text: "hello" }));
+  assert.equal(notifications, 1);
+  assert.equal(store.getState().draft.text, "hello");
+  assert.equal(draftStoreMod.selectMainComposerQuoteCount(store.getState()), 0);
+  assert.equal(draftStoreMod.selectMainComposerGoalMode(store.getState()), false);
+  assert.equal(draftStoreMod.selectMainComposerScheduledAtMs(store.getState()), null);
+  assert.equal(draftStoreMod.selectMainComposerCompactMode(store.getState()), false);
+
+  // 2) 内容语义等价的 updateDraft 不得重复推送订阅者
+  store.getState().updateDraft(prev => ({ ...prev, text: "hello" }));
+  assert.equal(notifications, 1, "语义等价的 updateDraft 不得触发多余通知");
+
+  // 3) 切会话重绑时 bumpRebindSeq 推进 rebindSeq，即使目标草稿同样为空也通知监听方（如提示词优化 syncView）
+  store.getState().setDraft(draftStoreMod.createEmptyComposerDraft(), { bumpRebindSeq: true });
+  assert.equal(store.getState().rebindSeq, 1);
+  assert.equal(notifications, 2);
+
+  // 4) 引用、目标、定时与权限低频选择器随对应字段精准变化
+  store.getState().updateDraft(prev => ({
+    ...prev,
+    quotes: [{ id: "q-1", kind: "message", text: "引用" }],
+    inlineQuotes: [{ id: "iq-1", kind: "message", text: "短引用", _offset: 0, _order: 0 }],
+    goalMode: true,
+    scheduledAtMs: 1800000000000,
+    compactMode: true,
+    permissionMode: "plan",
+    permissionBackend: "claude",
+  }));
+  const richState = store.getState();
+  assert.equal(draftStoreMod.selectMainComposerQuoteCount(richState), 2);
+  assert.equal(draftStoreMod.selectMainComposerGoalMode(richState), true);
+  assert.equal(draftStoreMod.selectMainComposerScheduledAtMs(richState), 1800000000000);
+  assert.equal(draftStoreMod.selectMainComposerCompactMode(richState), true);
+  assert.equal(draftStoreMod.selectMainComposerPermissionMode(richState), "plan");
+  assert.equal(draftStoreMod.selectMainComposerPermissionBackend(richState), "claude");
+
+  // 5) resetDraft 彻底清空草稿且可按需推进 rebindSeq
+  store.getState().resetDraft({ bumpRebindSeq: true });
+  assert.equal(store.getState().draft.text, "");
+  assert.equal(store.getState().draft.quotes.length, 0);
+  assert.equal(store.getState().rebindSeq, 2);
+
+  // 6) handleRef 绑定仅识别显式登记的主面板 ref，侧边面板与独立测试 ref 不受影响
+  const mainRef = { current: null };
+  const sideRef = { current: null };
+  assert.equal(draftStoreMod.isMainComposerDraftHandleRef(mainRef), false);
+  draftStoreMod.bindMainComposerDraftHandleRef(mainRef);
+  assert.equal(draftStoreMod.isMainComposerDraftHandleRef(mainRef), true);
+  assert.equal(draftStoreMod.isMainComposerDraftHandleRef(sideRef), false);
+  assert.equal(draftStoreMod.isMainComposerDraftHandleRef(null), false);
+
+  unsub();
+});
+
+test("阶段 2-1：threadLiveStore 拆分结构切片与流式正文文本订阅，纯文本增量不触发结构引用变更", async () => {
+  const { readLiveTurnItemDisplayText } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadStructureModel.ts");
+  let clock = 1000;
+  const store = createThreadLiveStore({ now: () => (clock += 10) });
+  const tid = "t-stream-split";
+
+  let targetNotifies = 0;
+  let otherNotifies = 0;
+  const unsubTarget = store.getState().subscribeLiveItemText(tid, "msg-1", () => {
+    targetNotifies += 1;
+  });
+  const unsubOther = store.getState().subscribeLiveItemText(tid, "msg-other", () => {
+    otherNotifies += 1;
+  });
+
+  // 1) 首包空正文 -> 结构更新
+  store.getState().ingestTurnsPatch(tid, {
+    mode: "upsert",
+    fromLiveTail: true,
+    turns: [{ id: "turn-1", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "" }] }],
+  });
+  const structEmpty = store.getState().structureByThreadId[tid];
+  assert.ok(structEmpty);
+
+  // 2) 空正文变为首个可见字 -> 结构必须更新（驱动首次挂载正文与撤除思考占位）
+  store.getState().ingestTurnsPatch(tid, {
+    mode: "upsert",
+    fromLiveTail: true,
+    turns: [{ id: "turn-1", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "你好" }] }],
+  });
+  const structFirst = store.getState().structureByThreadId[tid];
+  assert.notEqual(structFirst, structEmpty, "空正文到首个可见字必须更新结构切片");
+
+  // 3) 后续流式纯文本增量 -> byThreadId 更新，structureByThreadId 保持原引用不变，且仅精准通知 msg-1
+  const prevTargetNotifies = targetNotifies;
+  const prevOtherNotifies = otherNotifies;
+  const prevStructureMap = store.getState().structureByThreadId;
+  store.getState().ingestTurnsPatch(tid, {
+    mode: "upsert",
+    fromLiveTail: true,
+    turns: [{ id: "turn-1", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "你好，世界" }] }],
+  });
+  assert.equal(store.getState().structureByThreadId, prevStructureMap, "纯流式文本增量不得更换 structureByThreadId 引用");
+  assert.equal(store.getState().structureByThreadId[tid], structFirst, "纯流式文本增量不得更换当前会话结构引用");
+  assert.equal(targetNotifies, prevTargetNotifies + 1, "必须通知正在输出条目自身订阅者");
+  assert.equal(otherNotifies, prevOtherNotifies, "不得误通知其他条目订阅者");
+  assert.equal(readLiveTurnItemDisplayText(store.getState().byThreadId[tid], "msg-1", "", true), "你好，世界");
+
+  // 4) 条目完成（status=completed）与历史 replace -> 必须同步刷新结构切片至最终全文
+  store.getState().ingestTurnsPatch(tid, {
+    mode: "upsert",
+    fromLiveTail: true,
+    turns: [
+      {
+        id: "turn-1",
+        status: "completed",
+        items: [{ id: "msg-1", type: "agentMessage", status: "completed", remoteItemCompleted: true, text: "你好，世界！" }],
+      },
+    ],
+  });
+  assert.notEqual(store.getState().structureByThreadId[tid], structFirst, "条目完成时必须更新结构切片");
+  assert.equal(store.getState().structureByThreadId[tid]?.turns[0]?.items[0]?.text, "你好，世界！");
+
+  store.getState().ingestTurnsPatch(tid, {
+    mode: "replace",
+    turns: [
+      {
+        id: "turn-1",
+        status: "completed",
+        items: [{ id: "msg-1", type: "agentMessage", status: "completed", text: "历史补全正文" }],
+      },
+    ],
+  });
+  assert.equal(store.getState().structureByThreadId[tid]?.turns[0]?.items[0]?.text, "历史补全正文", "replace 历史重载必须更新结构切片");
+
+  unsubTarget();
+  unsubOther();
+});
+
+test("阶段 2-3：useWorkspaceAuxStore 独立切片更新、runAfterMainFirstReveal 首屏放行与空 backgroundTaskItems 幂等", async () => {
+  const auxStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/workspaceAuxStore.ts");
+  const coordMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/sessionSwitchCoordinator.ts");
+
+  // 1) useWorkspaceAuxStore 独立切片短路去重
+  const aux = auxStoreMod.useWorkspaceAuxStore;
+  aux.getState().reset();
+  let notifications = 0;
+  const unsubAux = aux.subscribe(() => {
+    notifications += 1;
+  });
+  aux.getState().setSkills({ loading: false, errorMessage: "", items: [] });
+  assert.equal(notifications, 0, "空技能初始值写入不得产生多余通知");
+  aux.getState().setSkills({ loading: true });
+  assert.equal(notifications, 1);
+  aux.getState().setConnectionIndicator({ connected: true, rttMs: 12, probing: false });
+  assert.equal(notifications, 2);
+  aux.getState().setConnectionIndicator({ connected: true, rttMs: 12, probing: false });
+  assert.equal(notifications, 2, "相同网络延迟快照不得重复通知");
+  unsubAux();
+  aux.getState().reset();
+
+  // 2) runAfterMainFirstReveal：冷切等待中暂缓执行，主会话落位后立即触发且只触发一次
+  const gate = coordMod.createMainSessionRevealGate({ timeoutMs: 5000 });
+  gate.beginSwitch("th-cold", { alreadyWarm: false });
+  let ran = 0;
+  const cancel = coordMod.runAfterMainFirstReveal(
+    "th-cold",
+    () => {
+      ran += 1;
+    },
+    gate,
+  );
+  assert.equal(ran, 0, "冷切首屏落位前附属任务必须延后");
+  gate.markMainThreadSettled("th-cold");
+  assert.equal(ran, 1, "主会话首屏落位后附属任务必须立即放行");
+  gate.markMainThreadSettled("th-cold");
+  assert.equal(ran, 1, "重复落位通知不得重复触发附属任务");
+  cancel();
+
+  // 3) threadLiveStore.ingestThreadMeta：首次写入空 backgroundTaskItems/backgroundTasks 不应引起 thread 对象引用变化
+  const live = createThreadLiveStore();
+  live.getState().ingestThreadMeta("th-bg", { id: "th-bg", title: "测试" });
+  const threadRefBefore = live.getState().byThreadId["th-bg"]?.thread;
+  const changed = live.getState().ingestThreadMeta("th-bg", { backgroundTaskItems: [], backgroundTasks: null });
+  assert.equal(changed, false, "缺省与空后台任务列表语义等价，不得触发整页 thread 引用抖动");
+  assert.equal(live.getState().byThreadId["th-bg"]?.thread, threadRefBefore);
+});
+
+test("验收修复（Carbon C3 / C4）：sidebar 项目选择器不得吞掉 cwd/roots 变更，extractRawLiveItemText 空串时应回退 content/message", async () => {
+  const sidebarSel = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceSidebarSelectors.ts");
+  const structModel = await importWorkspaceModule("apps/elves-workspace/src/stores/threadStructureModel.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  // 1) C3：项目 cwd 或多根目录 roots 变化时必须返回最新投影列表，普通会话 updatedAt 变化仍保持同引用
+  const prevState = useSessionStore.getState();
+  try {
+    useSessionStore.setState({
+      sidebar: {
+        projects: [{ id: "p1", name: "App", path: "/repo/a", cwd: "/repo/a", roots: ["/repo/a"], threads: [{ id: "t1", title: "会话1", updatedAt: 1 }] }],
+        threads: [],
+        pinned: [],
+      },
+    });
+    const first = sidebarSel.selectSidebarProjectsList(useSessionStore.getState());
+    assert.deepEqual(first[0]?.roots, ["/repo/a"]);
+    assert.equal(first[0]?.cwd, "/repo/a");
+
+    // 仅会话 updatedAt 抖动：必须复用同一数组引用
+    useSessionStore.setState({
+      sidebar: {
+        projects: [{ id: "p1", name: "App", path: "/repo/a", cwd: "/repo/a", roots: ["/repo/a"], threads: [{ id: "t1", title: "会话1", updatedAt: 2 }] }],
+        threads: [],
+        pinned: [],
+      },
+    });
+    const sameAfterThreadTick = sidebarSel.selectSidebarProjectsList(useSessionStore.getState());
+    assert.equal(Object.is(sameAfterThreadTick, first), true, "普通会话 updatedAt 变化不应触发项目列表引用重建");
+
+    // roots 新增多根目录：必须更新
+    useSessionStore.setState({
+      sidebar: {
+        projects: [
+          { id: "p1", name: "App", path: "/repo/a", cwd: "/repo/a", roots: ["/repo/a", "/repo/b"], threads: [{ id: "t1", title: "会话1", updatedAt: 3 }] },
+        ],
+        threads: [],
+        pinned: [],
+      },
+    });
+    const afterRoots = sidebarSel.selectSidebarProjectsList(useSessionStore.getState());
+    assert.deepEqual(afterRoots[0]?.roots, ["/repo/a", "/repo/b"], "多根目录 roots 更新不得被缓存吞掉");
+
+    // cwd 变更：必须更新
+    useSessionStore.setState({
+      sidebar: {
+        projects: [
+          { id: "p1", name: "App", path: "/repo/a", cwd: "/repo/c", roots: ["/repo/a", "/repo/b"], threads: [{ id: "t1", title: "会话1", updatedAt: 4 }] },
+        ],
+        threads: [],
+        pinned: [],
+      },
+    });
+    const afterCwd = sidebarSel.selectSidebarProjectsList(useSessionStore.getState());
+    assert.equal(afterCwd[0]?.cwd, "/repo/c", "工作目录 cwd 更新不得被缓存吞掉");
+  } finally {
+    useSessionStore.setState(prevState);
+  }
+
+  // 2) C4：item.text === "" 时必须回退读取 content 数组或 message，与 readItemText 一致
+  assert.equal(
+    structModel.extractRawLiveItemText({ id: "m1", type: "agentMessage", text: "", content: [{ type: "text", text: "来自 content 的正文" }] }),
+    "来自 content 的正文",
+    "text 为空串时应回退读取 content",
+  );
+  assert.equal(
+    structModel.extractRawLiveItemText({ id: "m2", type: "agentMessage", text: "", message: "来自 message 的正文" }),
+    "来自 message 的正文",
+    "text 为空串且无 content 时应回退读取 message",
+  );
 });

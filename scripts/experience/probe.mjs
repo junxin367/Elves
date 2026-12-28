@@ -509,6 +509,25 @@ export const PROBE_SOURCE = `(() => {
     const sBox = sShown ? s.getBoundingClientRect() : paneRect;
     const rows = [];
     let dimFadeChars = 0;
+    const opacityCache = new WeakMap();
+    const effectiveOpacity = (el, stopAt) => {
+      if (!el || el === stopAt || el === document.body) return 1;
+      if (opacityCache.has(el)) return opacityCache.get(el);
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden") {
+        opacityCache.set(el, null);
+        return null;
+      }
+      const parentOp = effectiveOpacity(el.parentElement, stopAt);
+      if (parentOp === null) {
+        opacityCache.set(el, null);
+        return null;
+      }
+      const own = Number(st.opacity);
+      const val = Math.max(0, Math.min(1, Number.isFinite(own) ? own : 1)) * parentOp;
+      opacityCache.set(el, val);
+      return val;
+    };
     for (const row of rowNodes) {
       if (!visible(row, rowBoundary)) continue;
       const r = row.getBoundingClientRect();
@@ -517,9 +536,13 @@ export const PROBE_SOURCE = `(() => {
       if (P.hasVisibleText(row, rowBoundary)) {
         rows.push([id, +(r.top - sBox.top).toFixed(1), +r.height.toFixed(1)]);
       }
-      for (const sp of row.querySelectorAll(".stream-token-fade")) {
-        const op = Number(getComputedStyle(sp).opacity);
-        if (Number.isFinite(op) && op < 0.95) dimFadeChars += (sp.textContent || "").replace(/\s+/g, "").length;
+      const md = row.querySelector(".markdown") || row;
+      const walker = document.createTreeWalker(md, 4);
+      while (walker.nextNode()) {
+        const len = (walker.currentNode.data || "").replace(/\s+/g, "").length;
+        if (!len) continue;
+        const op = effectiveOpacity(walker.currentNode.parentElement, rowBoundary);
+        if (op !== null && op < 0.95) dimFadeChars += len;
       }
     }
     if (thread) {

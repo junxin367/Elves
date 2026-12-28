@@ -256,6 +256,200 @@ test("createTranscriptProjectionCache: A->B->A 切回 O(1) 引用复用、流式
   assert.equal(cache.size(), 1);
 });
 
+test("createTranscriptProjectionCache: 已被原生接替的发送记录不令增量尾轮缓存失效，未接替与跨轮碰撞仍回退全量投影", () => {
+  const origDateNow = Date.now;
+  Date.now = () => 1700000010000;
+  try {
+    const cache = projectionCacheMod.createTranscriptProjectionCache(4);
+    const turn1 = {
+      id: "turn-1",
+      turnSeq: 1,
+      status: "completed",
+      items: [
+        { id: "u1", type: "userMessage", clientId: "cid-1", content: [{ type: "text", text: "第一轮提问" }] },
+        { id: "a1", type: "agentMessage", text: "第一轮回答" },
+      ],
+    };
+    const turn2Base = {
+      id: "turn-2",
+      turnSeq: 2,
+      status: "inProgress",
+      items: [
+        { id: "u2", type: "userMessage", clientId: "cid-2", content: [{ type: "text", text: "第二轮提问" }] },
+        { id: "a2", type: "agentMessage", text: "流式第1段" },
+      ],
+    };
+    const confirmedBoth = [
+      {
+        clientMessageId: "cid-1",
+        threadId: "thread-sent",
+        turnId: "turn-1",
+        messageId: "u1",
+        text: "第一轮提问",
+        sentAtMs: 1700000001000,
+      },
+      {
+        clientMessageId: "cid-2",
+        threadId: "thread-sent",
+        turnId: "turn-2",
+        messageId: "u2",
+        text: "第二轮提问",
+        sentAtMs: 1700000002000,
+        item: {
+          id: "remote-confirmed-input:cid-2",
+          type: "userMessage",
+          clientId: "cid-2",
+          sentAtMs: 1700000002000,
+          remoteImages: [{ source: "img-1", url: "/api/images/demo", name: "demo.png" }],
+          fileAttachments: [{ kind: "file", name: "a.ts", path: "src/a.ts" }],
+          quotedReferences: [{ kind: "message", role: "assistant", text: "前文引用", sourceMessageId: "a1" }],
+          quotePromptText: "第二轮提问",
+        },
+      },
+    ];
+    const opts = {
+      backend: "codex",
+      threadId: "thread-sent",
+      cwd: "E:/repo",
+      threadRunning: true,
+      models: [],
+      confirmedMessages: confirmedBoth,
+    };
+
+    // 1) 前序轮与末轮均有已被原生非 pending userMessage 接替的发送记录：末轮流式推进应命中增量复用，且与全量投影深度一致
+    const first = cache.project({ authEpoch: 1, threadId: "thread-sent", creating: false, turns: [turn1, turn2Base], projectOptions: opts, inlineError: null });
+    const turn2Next = {
+      ...turn2Base,
+      items: [turn2Base.items[0], { id: "a2", type: "agentMessage", text: "流式第1段+第2段" }],
+    };
+    const streamed = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2Next],
+      projectOptions: opts,
+      inlineError: null,
+    });
+    const expectedStreamed = viewProjectorsMod.projectTurnsToTranscript([turn1, turn2Next], opts);
+    assert.deepEqual(streamed, expectedStreamed, "增量尾轮投影必须与全量投影逐字段一致（含 sentAtMs 等合并元数据）");
+    assert.equal(Object.is(streamed[0], first[0]), true, "已接替发送记录存在时，前序定稿轮次条目引用必须继续复用");
+    assert.equal(Object.is(streamed[1], first[1]), true, "前序轮次助手条目引用必须继续复用");
+
+    // 2) 含已接替且滑出分页窗口的记录（settled / knownTurnIds / hasOlder+nativeTurnTerminal）：不补插孤立提问且保持增量复用
+    const confirmedWithRolledOut = [
+      ...confirmedBoth,
+      {
+        clientMessageId: "cid-old-settled",
+        threadId: "thread-sent",
+        turnId: "turn-0",
+        messageId: "u0",
+        text: "已滑出窗口的旧提问",
+        nativeMatched: true,
+        settled: true,
+        nativeTurnTerminal: true,
+        nativeTurnSeq: 0,
+      },
+    ];
+    const optsRolledOut = { ...opts, confirmedMessages: confirmedWithRolledOut, hasOlder: true };
+    const rolledFirst = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2Next],
+      projectOptions: optsRolledOut,
+      inlineError: null,
+    });
+    const turn2Third = {
+      ...turn2Next,
+      items: [turn2Next.items[0], { id: "a2", type: "agentMessage", text: "流式第1段+第2段+第3段" }],
+    };
+    const rolledStreamed = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2Third],
+      projectOptions: optsRolledOut,
+      inlineError: null,
+    });
+    assert.deepEqual(rolledStreamed, viewProjectorsMod.projectTurnsToTranscript([turn1, turn2Third], optsRolledOut));
+    assert.equal(Object.is(rolledStreamed[0], rolledFirst[0]), true, "已接替且滑出窗口的旧发送记录不得令增量缓存失效");
+
+    // 3) 未被原生接替的发送记录（虚拟气泡 -> 原生接替首帧 -> 次帧流式）：不丢不重，原生接替次帧起恢复增量复用
+    const unpromotedConfirmed = [
+      ...confirmedBoth,
+      {
+        clientMessageId: "cid-steer",
+        threadId: "thread-sent",
+        turnId: null,
+        text: "等待落盘的引导",
+        sentAtMs: 1700000003000,
+      },
+    ];
+    const optsUnpromoted = { ...opts, confirmedMessages: unpromotedConfirmed };
+    const turn2BeforeSteer = { ...turn2Third };
+    const unpromotedProj = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2BeforeSteer],
+      projectOptions: optsUnpromoted,
+      inlineError: null,
+    });
+    assert.deepEqual(unpromotedProj, viewProjectorsMod.projectTurnsToTranscript([turn1, turn2BeforeSteer], optsUnpromoted));
+    // 原生引导刚落入末轮（首帧）：必须走全量消除前帧虚拟轮次，绝不出现重复用户气泡
+    const turn2SteerArrived = {
+      ...turn2BeforeSteer,
+      items: [
+        ...turn2BeforeSteer.items,
+        { id: "u-steer", type: "userMessage", clientId: "cid-steer", content: [{ type: "text", text: "等待落盘的引导" }] },
+        { id: "a3", type: "agentMessage", text: "收到引导" },
+      ],
+    };
+    const arrivedProj = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2SteerArrived],
+      projectOptions: optsUnpromoted,
+      inlineError: null,
+    });
+    const expectedArrived = viewProjectorsMod.projectTurnsToTranscript([turn1, turn2SteerArrived], optsUnpromoted);
+    assert.deepEqual(arrivedProj, expectedArrived, "原生接替首帧必须消除旧虚拟轮次且不残留重复气泡");
+    // 原生接替次帧：立即恢复增量复用
+    const turn2SteerStreamed = {
+      ...turn2SteerArrived,
+      items: [...turn2SteerArrived.items.slice(0, -1), { id: "a3", type: "agentMessage", text: "收到引导，继续输出" }],
+    };
+    const afterArrivedStreamed = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2SteerStreamed],
+      projectOptions: optsUnpromoted,
+      inlineError: null,
+    });
+    assert.deepEqual(afterArrivedStreamed, viewProjectorsMod.projectTurnsToTranscript([turn1, turn2SteerStreamed], optsUnpromoted));
+    assert.equal(Object.is(afterArrivedStreamed[0], arrivedProj[0]), true, "原生接替后的下一帧流式更新应立即恢复增量复用");
+
+    // 4) 前序已接替记录的 identity 意外在末轮重复出现：回退全量投影去重，不出现重复气泡
+    const turn2DupPrefixId = {
+      ...turn2SteerStreamed,
+      items: [...turn2SteerStreamed.items, { id: "u1-dup", type: "userMessage", clientId: "cid-1", content: [{ type: "text", text: "第一轮提问" }] }],
+    };
+    const dupProj = cache.project({
+      authEpoch: 1,
+      threadId: "thread-sent",
+      creating: false,
+      turns: [turn1, turn2DupPrefixId],
+      projectOptions: optsUnpromoted,
+      inlineError: null,
+    });
+    assert.deepEqual(dupProj, viewProjectorsMod.projectTurnsToTranscript([turn1, turn2DupPrefixId], optsUnpromoted));
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
 test("MainTranscriptKeepAlivePool: K=4 LRU 几何保活、bindingEpoch 跨代稳定复用、新建页后台保留与第 5 会话淘汰", () => {
   let state = keepAlivePoolMod.createInitialMainKeepAlivePoolState();
 
@@ -321,19 +515,21 @@ test("MainTranscriptKeepAlivePool: K=4 LRU 几何保活、bindingEpoch 跨代稳
     ["main:t1", "main:t3", "main:t4", "main:t5"],
   );
 
-  // 删除会话 t3：立即从保活池摘除
-  state = keepAlivePoolMod.reconcileMainKeepAlivePool(state, {
+  // 删除会话 t3：立即从保活池摘除，且同参数重复调用必须幂等返回原引用（防止渲染期 setPool 触发 React #301 无限重渲染）
+  const deleteInput = {
     ownerScope: "scope-main",
     paneKind: "main",
     paneId: "main",
     threadId: "t3",
     creating: false,
     deleting: true,
-  });
+  };
+  state = keepAlivePoolMod.reconcileMainKeepAlivePool(state, deleteInput);
   assert.deepEqual(
     state.slots.map(s => s.slotKey),
     ["main:t1", "main:t4", "main:t5"],
   );
+  assert.equal(keepAlivePoolMod.reconcileMainKeepAlivePool(state, deleteInput), state, "deleting=true 重复 reconcile 必须幂等返回原 state 引用");
 
   // 切换授权作用域：清空旧账号全部保活槽位
   state = keepAlivePoolMod.reconcileMainKeepAlivePool(state, {
@@ -552,4 +748,49 @@ test("resolveCompactionRowSpacing: 方案二全场景压缩行留白统一且不
     assert.equal(el?.props?.["data-compaction-edge"], st.compactionAdjacentEdge ?? undefined);
     assert.equal(Boolean(el?.props?.className?.includes("pb-6")), st.isTurnBoundary);
   }
+});
+
+test("验收修复（Carbon C2）：独立待生效引导末轮变更时必须回退全量投影，保持 pendingSteering 与底部 pending-thinking", () => {
+  const cache = projectionCacheMod.createTranscriptProjectionCache(4);
+  const turn0 = {
+    id: "cl-real-1",
+    turnSeq: 1,
+    status: "inProgress",
+    items: [
+      { id: "u0", type: "userMessage", content: [{ type: "text", text: "首轮问题" }] },
+      { id: "c0", type: "commandExecution", status: "inProgress", command: "sleep 10" },
+    ],
+  };
+  const turn1Base = {
+    id: "cl-steer-pending-1",
+    turnSeq: 2,
+    status: "unknown",
+    items: [{ id: "u-steer-1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "第一版待生效引导" }] }],
+  };
+  const turn1Next = {
+    ...turn1Base,
+    items: [{ id: "u-steer-1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "更新后待生效引导" }] }],
+  };
+  const opts = {
+    backend: "claude",
+    threadId: "th-claude-steer",
+    models: [],
+  };
+
+  cache.project({ authEpoch: 1, threadId: "th-claude-steer", creating: false, turns: [turn0, turn1Base], projectOptions: opts, inlineError: null });
+  const projected = cache.project({
+    authEpoch: 1,
+    threadId: "th-claude-steer",
+    creating: false,
+    turns: [turn0, turn1Next],
+    projectOptions: opts,
+    inlineError: null,
+  });
+  const expected = viewProjectorsMod.projectTurnsToTranscript([turn0, turn1Next], opts);
+
+  assert.deepEqual(projected, expected, "独立待生效引导末轮变更时缓存输出必须与全量投影完全一致");
+  const steerBubble = projected.find(it => it.id === "u-steer-1");
+  assert.equal(steerBubble?.pendingSteering, true, "独立待生效引导末轮不得退化为普通用户气泡");
+  const tailThinking = projected.at(-1);
+  assert.equal(tailThinking?.id, "cl-steer-pending-1:pending-thinking", "独立待生效引导末轮底部必须承接 pending-thinking");
 });

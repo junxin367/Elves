@@ -32,6 +32,36 @@ const buildSampler = (threadId, ids) => `(() => {
   const t0 = performance.now();
   const targetTid = ${JSON.stringify(threadId)};
   const answerIds = ${JSON.stringify(ids)};
+  const countDim = (root, stopAt) => {
+    const cache = new WeakMap();
+    const eff = el => {
+      if (!el || el === stopAt || el === document.body) return 1;
+      if (cache.has(el)) return cache.get(el);
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden") {
+        cache.set(el, null);
+        return null;
+      }
+      const p = eff(el.parentElement);
+      if (p === null) {
+        cache.set(el, null);
+        return null;
+      }
+      const own = Number(st.opacity);
+      const v = Math.max(0, Math.min(1, Number.isFinite(own) ? own : 1)) * p;
+      cache.set(el, v);
+      return v;
+    };
+    let d = 0;
+    const w = document.createTreeWalker(root, 4);
+    while (w.nextNode()) {
+      const len = (w.currentNode.data || "").replace(/\\s+/g, "").length;
+      if (!len) continue;
+      const op = eff(w.currentNode.parentElement);
+      if (op !== null && op < 0.95) d += len;
+    }
+    return d;
+  };
   const tick = () => {
     if (!window.__e27On) return;
     const s = window.__ux.scroller();
@@ -47,9 +77,7 @@ const buildSampler = (threadId, ids) => `(() => {
         const md = row.querySelector(".markdown") ?? row;
         if (md.checkVisibility({ visibilityProperty: true }) && md.getBoundingClientRect().height > 1) {
           chars += (md.textContent || "").replace(/\\s+/g, "").length;
-        }
-        for (const sp of row.querySelectorAll(".stream-token-fade")) {
-          if (Number(getComputedStyle(sp).opacity) < 0.95) dim += (sp.textContent || "").replace(/\\s+/g, "").length;
+          dim += countDim(md, s);
         }
       }
     }

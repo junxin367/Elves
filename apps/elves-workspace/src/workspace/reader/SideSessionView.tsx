@@ -2,6 +2,7 @@ import { type ComponentType, type MutableRefObject, useCallback, useEffect, useL
 import type { ScrollAnchorController } from "../../engines/virtual/index";
 import { type ReceiptTargetViewSlice, buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../../stores/threadLiveStore";
+import { useThreadStructure } from "../../stores/threadStructure";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import { applyScheduledPromptSpacing } from "../conversation/prosemirrorPromptBridge";
@@ -800,8 +801,8 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
   const { paneId } = shared;
   const ownerKey = useMemo(() => sideReceiptOwnerKey(threadId || tab.id), [tab.id, threadId]);
 
-  // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
-  const threadSlice = useThreadLiveStore(state => (threadId ? state.byThreadId[threadId] : undefined));
+  // 阶段 2-1：侧边会话订阅结构切片，流式输出的正文文字由 MessageTextBubble 独立订阅。
+  const threadSlice = useThreadStructure(threadId);
   const tokenUsageVersion = useThreadLiveStore(selectThreadTokenUsageVersion(threadId || null));
   const { sideTargetKey, receiptOwner } = useSideReceiptOwner(ownerKey, threadId, tab.id);
   useSyncAcceptedQueueMessages(ownerKey, threadId, threadSlice?.queue.messages, authState.authEpoch);
@@ -970,6 +971,7 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
   return (
     <SideConversationPane
       pane={pane}
+      contentVisible={context.contentVisible !== false}
       items={items}
       hasBackgroundTasks={sideHasBackgroundTasks}
       activeGoal={sideActiveGoal}

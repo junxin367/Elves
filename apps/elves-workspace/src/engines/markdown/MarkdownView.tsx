@@ -232,9 +232,10 @@ type MarkdownSharedCallbackProps = Pick<
 interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly fileDocument: boolean;
   readonly documentVisible: boolean;
-  readonly documentVisibleRef: React.RefObject<boolean>;
+  readonly isDocumentVisible: () => boolean;
   readonly frameBudgetMs: number;
   readonly verifyImplicitFileRefs: boolean;
+  readonly hasImplicitFileRefProber?: boolean;
   readonly openManagedContextMenu: (
     anchor: ContextMenuPoint,
     items: readonly ContextMenuItem[],
@@ -247,7 +248,7 @@ interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly openMediaPreview: (target: MediaPreviewTargetWithTrigger) => void;
   readonly openVideoPreview: (target: MarkdownVideoPreviewTarget) => void;
   readonly openImageContextMenu: (event: MouseEvent, targetOrGetter: HTMLImageElement | (() => HTMLImageElement | null), fallbackEl?: Element | null) => void;
-  readonly latestRef?: React.RefObject<MarkdownInteractionCallbacks | null>;
+  readonly getLatestCallbacks?: () => MarkdownInteractionCallbacks | null;
 }
 
 /**
@@ -333,7 +334,7 @@ function resolveAnchorPointFromElement(element: Element | null, position: { x: n
 // 按 6072e9be6 恢复（LP-0152 / LP-0754）：旧位置 assets/harness/markdown.js:1131-1166；
 // 通过动态回调引用确保首次缓存绑定后补齐会话上下文、浏览器回调或异步能力驱动时，已绑定链接始终执行最新菜单回调。
 function createLocalFileBindOptions(callbacks: MarkdownInteractionCallbacks): LocalFileReferenceBindOptions {
-  const current = () => callbacks.latestRef?.current ?? callbacks;
+  const current = () => resolveLatestMarkdownCallbacks(callbacks);
   const resolveDeferredDriver = () => {
     const cur = current();
     return !cur.openFileContextMenu ? getDeferredLocalFileMenuDriver(cur.getFileMenuOptions) : null;
@@ -520,6 +521,11 @@ function resolveImplicitFileRefsInElement(
 
 let highlightSequence = 0;
 
+function nextHighlightSequence(): string {
+  highlightSequence += 1;
+  return String(highlightSequence);
+}
+
 const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudgetMs }: { readonly block: CodeMarkdownBlock; readonly frameBudgetMs: number }) {
   const shikiLang = useMemo(() => normalizeShikiLanguage(block.rawLanguage), [block.rawLanguage]);
   const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(null);
@@ -582,7 +588,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       });
     };
     if (workerLines && !hlStateRef.current) {
-      const target = { authEpoch: workerRuntime.authEpoch, scopeKey: "code", targetId: String(++highlightSequence), revision: block.id };
+      const target = { authEpoch: workerRuntime.authEpoch, scopeKey: "code", targetId: nextHighlightSequence(), revision: block.id };
       setLangReady(false);
       setHighlightState(null);
       void workerRuntime.run<ShikiCodeHighlightState>("highlight", target, 1, { lines: workerLines, language: shikiLang }, controller.signal).then(
@@ -794,19 +800,24 @@ const CodeBlockView = memo(function CodeBlockView({
 }) {
   const blockRef = useRef<HTMLDivElement | null>(null);
   const latestCallbacksRef = useRef(callbacks);
-  latestCallbacksRef.current = callbacks;
-  const hasCustomMermaidRenderer = Boolean(callbacks.renderMermaidBlock);
+  useIsomorphicLayoutEffect(() => {
+    latestCallbacksRef.current = callbacks;
+  });
+  const renderMermaidBlock = callbacks.renderMermaidBlock;
+  const hasCustomMermaidRenderer = Boolean(renderMermaidBlock);
   const fileDocument = callbacks.fileDocument;
+  const getLatestFromCallbacks = callbacks.getLatestCallbacks;
+  const fallbackOnCopyCode = callbacks.onCopyCode;
 
   const handleCopy = useCallback(() => {
     const codeText = block.codeText;
-    const latest = latestCallbacksRef.current.latestRef?.current ?? latestCallbacksRef.current;
-    if (latest.onCopyCode) {
-      latest.onCopyCode(codeText, block.rawLanguage);
+    const onCopyCode = getLatestFromCallbacks?.()?.onCopyCode ?? fallbackOnCopyCode;
+    if (onCopyCode) {
+      onCopyCode(codeText, block.rawLanguage);
     } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
       void globalThis.navigator.clipboard.writeText(codeText);
     }
-  }, [block.codeText, block.rawLanguage]);
+  }, [block.codeText, block.rawLanguage, fallbackOnCopyCode, getLatestFromCallbacks]);
 
   // 按 6072e9be6 恢复（LP-0342）：闭合的 Mermaid 块按各自滚动容器（消息区/文件预览区）独立复用 IntersectionObserver，
   // 监听 data-theme / prefers-color-scheme 自动重绘，文件预览使用自身滚动区布局事务（withStableMessageLayout）。
@@ -816,7 +827,7 @@ const CodeBlockView = memo(function CodeBlockView({
     const el = blockRef.current;
     if (!el || !block.isMermaid || hasCustomMermaidRenderer) return;
 
-    const getLatestCallbacks = () => latestCallbacksRef.current.latestRef?.current ?? latestCallbacksRef.current;
+    const getLatestCallbacks = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
 
     // 按 6072e9be6 恢复（LP-0753）：旧位置 assets/harness/markdown-renderer.js:1271-1294
     // 用户要求会话中的 flowchart 渲染图支持点击放大查看，并与图片、视频查看共用同一个媒体预览容器（#image-preview-dialog）；
@@ -912,7 +923,7 @@ const CodeBlockView = memo(function CodeBlockView({
     const unmountMermaid = mountMermaidBlockWithRoot({
       blockEl: el,
       fileDocument,
-      isVisible: () => getLatestCallbacks().documentVisibleRef.current,
+      isVisible: () => getLatestCallbacks().isDocumentVisible(),
       renderMermaidBlocks: (node, onRender, withLayout, onPreview) =>
         renderMermaidBlocks(node, onRender, (change, options) => handleMermaidLayout(withLayout, change, options), onPreview),
       releaseMermaidBlocks,
@@ -934,10 +945,10 @@ const CodeBlockView = memo(function CodeBlockView({
 
   const langAttr = block.safeDataCodeLang || undefined;
 
-  if (block.isMermaid && callbacks.renderMermaidBlock) {
+  if (block.isMermaid && renderMermaidBlock) {
     return (
       <div className="code-block mermaid-block" data-code-lang={langAttr}>
-        {callbacks.renderMermaidBlock({ source: block.codeText, block, onCopy: handleCopy })}
+        {renderMermaidBlock({ source: block.codeText, block, onCopy: handleCopy })}
       </div>
     );
   }
@@ -1043,7 +1054,6 @@ const TableBlockView = memo(function TableBlockView({
   const hadTableFadeRef = useRef<boolean>(fadeActive || fadeOnMount);
   const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
   const fadeLedgerRef = useRef<StreamFadeLedger | undefined>(fadeLedger);
-  fadeLedgerRef.current = fadeLedger;
   // 首次挂载时已有的表格行交由表级 applyStreamMountFade 统一处理（覆盖切回/刷新零淡入与换组件接力）；挂载后流式新增的行由 TableRowView 自行渐显。
   const [initialRowIds] = useState<ReadonlySet<string>>(() => {
     const ids = block.committedRows.map(row => row.id);
@@ -1052,8 +1062,12 @@ const TableBlockView = memo(function TableBlockView({
   });
   const [initialCommittedRowIds] = useState<ReadonlySet<string>>(() => new Set(fadeOnMount ? [] : block.committedRows.map(row => row.id)));
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
-  latestCallbacksRef.current = callbacks;
-  const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
+  const hasCustomProber = Boolean(callbacks.hasImplicitFileRefProber ?? callbacks.implicitFileRefProber);
+
+  useIsomorphicLayoutEffect(() => {
+    fadeLedgerRef.current = fadeLedger;
+    latestCallbacksRef.current = callbacks;
+  });
 
   useIsomorphicLayoutEffect(() => {
     if (fadeActive) hadTableFadeRef.current = true;
@@ -1448,8 +1462,10 @@ export function enhanceMessageSkillReferences(
 }
 
 /** 读取最新的 Markdown 交互回调对象，避免 HtmlBlockView 因父组件重渲染触发 DOM 增强 effect teardown（LP-0622 / LP-0623）。 */
-export function resolveLatestMarkdownCallbacks<T extends { readonly latestRef?: { readonly current: T | null } }>(callbacks: T): T {
-  return callbacks.latestRef?.current ?? callbacks;
+export function resolveLatestMarkdownCallbacks<T extends { readonly latestRef?: { readonly current: T | null }; readonly getLatestCallbacks?: () => T | null }>(
+  callbacks: T,
+): T {
+  return callbacks.getLatestCallbacks?.() ?? callbacks.latestRef?.current ?? callbacks;
 }
 
 const BLOCK_MEDIA_PRESERVE_SELECTOR = ".message-image, .image-load-retry, .message-video-preview";
@@ -1695,14 +1711,17 @@ const HtmlBlockView = memo(function HtmlBlockView({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fadeLedgerRef = useRef<StreamFadeLedger | undefined>(fadeLedger);
-  fadeLedgerRef.current = fadeLedger;
   const fadeActiveRef = useRef<boolean>(fadeActive);
   const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
-  latestCallbacksRef.current = callbacks;
   const mediaCleanupsRef = useRef<Map<Element, () => void>>(new Map());
   const appliedHtmlRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
+
+  useIsomorphicLayoutEffect(() => {
+    fadeLedgerRef.current = fadeLedger;
+    latestCallbacksRef.current = callbacks;
+  });
 
   const nextHasMedia = blockHtmlContainsPreservableMedia(block.html);
   // 媒体块与流式块锁定传给 React 的初始 HTML，后续更新由 reconcileHtmlBlockPreservingMedia / patchStreamingHtml 就地修改，
@@ -1917,7 +1936,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
   // 按 6072e9be6 恢复（LP-0303 / LP-0610）并修复流式定态漏探盲区：
   // 统一在此单点监听块内容、隐式路径归属键、验证开关与流式尾块结束（streamingActive: true -> false，即便 block.html 引用复用未变），
   // 流式活跃尾块跳过半截路径探活，定态后立即执行同步缓存直定与异步双桶补探（不卸载已有 .message-skill / .image-load-retry 监听）。
-  const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
+  const hasCustomProber = Boolean(callbacks.hasImplicitFileRefProber ?? callbacks.implicitFileRefProber);
   useIsomorphicLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || streamingActive) return;
@@ -2124,6 +2143,119 @@ function mergeRemoteImages(
   return base;
 }
 
+interface MarkdownIncrementalSession {
+  engineSignature: string;
+  cacheKey: string | null;
+  engine: IncrementalMarkdownEngine | null;
+  snapshot: IncrementalMarkdownSnapshot;
+}
+
+// 按组件令牌持有同配置单引擎增量会话：命中已定态 LRU 缓存时零引擎构造，流式推进时复用同一活引擎保持块 ID 不变（防 E3 重建/掉色）。
+const MARKDOWN_SESSIONS_BY_TOKEN = new WeakMap<object, MarkdownIncrementalSession>();
+
+function getOrCreateMarkdownSession(
+  token: object,
+  configSignature: string,
+  settledCacheKey: string | null,
+  createEngine: () => IncrementalMarkdownEngine,
+  text: string,
+  streaming: boolean,
+  fileDocument: boolean,
+  useDocumentWorker: boolean,
+): MarkdownIncrementalSession {
+  const existing = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
+  if (existing) return existing;
+  if (!useDocumentWorker) {
+    const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+    if (cached) {
+      const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached };
+      MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
+      return created;
+    }
+  }
+  const engine = createEngine();
+  if (useDocumentWorker) {
+    const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot() };
+    MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
+    return created;
+  }
+  if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
+    const progress = engine.beginLongParse(text);
+    const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: null, engine, snapshot: progress.snapshot };
+    MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
+    return created;
+  }
+  const firstSnapshot = engine.update(text, { streaming });
+  storeSettledMarkdownSnapshot(settledCacheKey, firstSnapshot);
+  const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: settledCacheKey, engine, snapshot: firstSnapshot };
+  MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
+  return created;
+}
+
+function resolveMarkdownSyncSnapshot(
+  token: object,
+  configSignature: string,
+  settledCacheKey: string | null,
+  createEngine: () => IncrementalMarkdownEngine,
+  text: string,
+  streaming: boolean,
+  fileDocument: boolean,
+  useDocumentWorker: boolean,
+  isLongFile: boolean,
+  longSnapshot: IncrementalMarkdownSnapshot,
+): IncrementalMarkdownSnapshot {
+  const session = getOrCreateMarkdownSession(token, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker);
+  if (isLongFile) {
+    session.snapshot = longSnapshot;
+    return longSnapshot;
+  }
+  if (useDocumentWorker) {
+    return session.snapshot;
+  }
+  const sameConfig = session.engineSignature === configSignature;
+  const sameCacheKey = session.cacheKey === settledCacheKey;
+  if (!sameConfig || !sameCacheKey || session.snapshot.source !== text || session.snapshot.streaming !== streaming) {
+    let engine = session.engine;
+    let resolved: IncrementalMarkdownSnapshot | null = null;
+    if (!engine || !sameConfig) {
+      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+      if (cached) {
+        session.engine = null;
+        session.engineSignature = configSignature;
+        session.cacheKey = settledCacheKey;
+        resolved = cached;
+      }
+    }
+    if (!resolved) {
+      if (!engine || !sameConfig) {
+        engine = createEngine();
+        session.engine = engine;
+        session.engineSignature = configSignature;
+        session.cacheKey = null;
+      }
+      const current = engine.getSnapshot();
+      resolved = current.source === text && current.streaming === streaming ? current : engine.update(text, { streaming });
+      session.cacheKey = settledCacheKey;
+    }
+    session.snapshot = resolved;
+  }
+  return session.snapshot;
+}
+
+function resolveMarkdownWorkerEngine(token: object, configSignature: string, createEngine: () => IncrementalMarkdownEngine): IncrementalMarkdownEngine {
+  const session = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
+  if (session && session.engineSignature === configSignature && session.engine) {
+    return session.engine;
+  }
+  const engine = createEngine();
+  if (session) {
+    session.engine = engine;
+    session.engineSignature = configSignature;
+    session.cacheKey = null;
+  }
+  return engine;
+}
+
 function useMarkdownContent({
   text,
   streaming = false,
@@ -2232,108 +2364,62 @@ function useMarkdownContent({
     text.length > LONG_FILE_PARSE_THRESHOLD_CHARS &&
     !workerFailed &&
     typeof Worker === "function";
-  // 单一惰性初始化：命中已定态快照 LRU 缓存时零引擎构造、零 marked/DOMPurify 重算；未命中时创建引擎产出首帧快照并按定态条件入池。
-  const [initialBoot] = useState<{
-    readonly signature: string;
-    readonly cacheKey: string | null;
-    readonly engine: IncrementalMarkdownEngine | null;
-    readonly snapshot: IncrementalMarkdownSnapshot;
-    readonly longPending: boolean;
-  }>(() => {
-    if (!useDocumentWorker) {
-      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
-      if (cached) {
-        return { signature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached, longPending: false };
-      }
-    }
-    const engine = createEngine();
-    if (useDocumentWorker) {
-      return { signature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot(), longPending: false };
-    }
-    if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
-      const progress = engine.beginLongParse(text);
-      return { signature: configSignature, cacheKey: null, engine, snapshot: progress.snapshot, longPending: !progress.done };
-    }
-    const firstSnapshot = engine.update(text, { streaming });
-    storeSettledMarkdownSnapshot(settledCacheKey, firstSnapshot);
-    return { signature: configSignature, cacheKey: settledCacheKey, engine, snapshot: firstSnapshot, longPending: false };
-  });
+
+  const [sessionToken] = useState<object>(() => ({}));
+  const [longSnapshot, setLongSnapshot] = useState<IncrementalMarkdownSnapshot>(
+    () => getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker).snapshot,
+  );
 
   const isLongFile = !useDocumentWorker && fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
-  const engineRef = useRef<IncrementalMarkdownEngine | null>(initialBoot.engine);
   const fileEngine = useMemo(
-    () => (useDocumentWorker ? (initialBoot.signature === configSignature && initialBoot.engine ? initialBoot.engine : createEngine()) : null),
-    [configSignature, createEngine, initialBoot, useDocumentWorker],
+    () => (useDocumentWorker ? resolveMarkdownWorkerEngine(sessionToken, configSignature, createEngine) : null),
+    [configSignature, createEngine, sessionToken, useDocumentWorker],
   );
-  const engineSignatureRef = useRef<string>(initialBoot.signature);
-  const snapshotCacheKeyRef = useRef<string | null>(initialBoot.cacheKey);
-  const [longSnapshot, setLongSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
-  const snapshotRef = useRef<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
 
   // 阶段 1（E11）：聊天与流式正文在渲染阶段同步推进增量引擎，消除每次流式出字先画旧快照再经 layoutEffect setSnapshot 引发的二次提交；
   // 同时沿用同配置活引擎与既有分块编号（1-3），防止正文重建与代码块掉色。
-  let activeSnapshot = isLongFile ? longSnapshot : snapshotRef.current;
-  if (!useDocumentWorker && !isLongFile) {
-    const sameConfig = engineSignatureRef.current === configSignature;
-    const sameCacheKey = snapshotCacheKeyRef.current === settledCacheKey;
-    if (!sameConfig || !sameCacheKey || snapshotRef.current.source !== text || snapshotRef.current.streaming !== streaming) {
-      let engine = engineRef.current;
-      let resolved: IncrementalMarkdownSnapshot | null = null;
-      if (!engine || !sameConfig) {
-        const cached = peekSettledMarkdownSnapshot(settledCacheKey);
-        if (cached) {
-          engineRef.current = null;
-          engineSignatureRef.current = configSignature;
-          snapshotCacheKeyRef.current = settledCacheKey;
-          resolved = cached;
-        }
-      }
-      if (!resolved) {
-        if (!engine || !sameConfig) {
-          engine = createEngine();
-          engineRef.current = engine;
-          engineSignatureRef.current = configSignature;
-          snapshotCacheKeyRef.current = null;
-        }
-        const current = engine.getSnapshot();
-        resolved = current.source === text && current.streaming === streaming ? current : engine.update(text, { streaming });
-        snapshotCacheKeyRef.current = settledCacheKey;
-      }
-      snapshotRef.current = resolved;
-      activeSnapshot = resolved;
-    }
-  } else if (isLongFile) {
-    snapshotRef.current = longSnapshot;
-  }
+  const activeSnapshot = resolveMarkdownSyncSnapshot(
+    sessionToken,
+    configSignature,
+    settledCacheKey,
+    createEngine,
+    text,
+    streaming,
+    fileDocument,
+    useDocumentWorker,
+    isLongFile,
+    longSnapshot,
+  );
 
   useIsomorphicLayoutEffect(() => {
     if (useDocumentWorker) return;
     if (!isLongFile) {
-      storeSettledMarkdownSnapshot(settledCacheKey, snapshotRef.current);
+      storeSettledMarkdownSnapshot(settledCacheKey, activeSnapshot);
       return;
     }
 
     let active = true;
-    const sameConfig = engineSignatureRef.current === configSignature;
-    let engine = engineRef.current;
+    const session = getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker);
+    const sameConfig = session.engineSignature === configSignature;
+    let engine = session.engine;
     if (!engine || !sameConfig) {
       engine = createEngine();
-      engineRef.current = engine;
-      engineSignatureRef.current = configSignature;
-      snapshotCacheKeyRef.current = null;
+      session.engine = engine;
+      session.engineSignature = configSignature;
+      session.cacheKey = null;
     }
 
     // 大 Markdown 文件预览（OPT-029）：按安全空行分片，每帧在预算内步进解析，避免长文首屏卡主线程。
     let rafId: number | null = null;
     const startProgress = engine.beginLongParse(text);
-    snapshotCacheKeyRef.current = null;
-    snapshotRef.current = startProgress.snapshot;
+    session.cacheKey = null;
+    session.snapshot = startProgress.snapshot;
     setLongSnapshot(startProgress.snapshot);
     if (!startProgress.done) {
       const pump = () => {
         if (!active) return;
         const step = engine!.stepLongParse(frameBudgetMs);
-        snapshotRef.current = step.snapshot;
+        session.snapshot = step.snapshot;
         setLongSnapshot(step.snapshot);
         if (!step.done) {
           rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
@@ -2348,9 +2434,248 @@ function useMarkdownContent({
         else clearTimeout(rafId);
       }
     };
-  }, [configSignature, createEngine, frameBudgetMs, isLongFile, settledCacheKey, text, useDocumentWorker]);
+  }, [
+    activeSnapshot,
+    configSignature,
+    createEngine,
+    fileDocument,
+    frameBudgetMs,
+    isLongFile,
+    sessionToken,
+    settledCacheKey,
+    streaming,
+    text,
+    useDocumentWorker,
+  ]);
 
   return { fileEngine, snapshot: activeSnapshot, failDocument, frameBudgetMs, fileDocument };
+}
+
+interface MarkdownLatestBridge {
+  contextMenuState: ActiveContextMenuState | null;
+  documentVisible: boolean;
+  latestCallbacks: MarkdownInteractionCallbacks;
+}
+
+let contextMenuSessionSeq = 0;
+
+function nextContextMenuSessionId(): number {
+  contextMenuSessionSeq += 1;
+  return contextMenuSessionSeq;
+}
+
+const MARKDOWN_LATEST_BRIDGES = new WeakMap<object, MarkdownLatestBridge>();
+
+function writeMarkdownLatestBridge(
+  bridgeToken: object,
+  contextMenuState: ActiveContextMenuState | null,
+  documentVisible: boolean,
+  latestCallbacks: MarkdownInteractionCallbacks,
+): void {
+  const existing = MARKDOWN_LATEST_BRIDGES.get(bridgeToken);
+  if (existing) {
+    existing.contextMenuState = contextMenuState;
+    existing.documentVisible = documentVisible;
+    existing.latestCallbacks = latestCallbacks;
+  } else {
+    MARKDOWN_LATEST_BRIDGES.set(bridgeToken, { contextMenuState, documentVisible, latestCallbacks });
+  }
+}
+
+function MarkdownViewOverlays({
+  contextMenuState,
+  onCloseContextMenu,
+  imageContextMenuNode,
+  previewTarget,
+  onClosePreview,
+  videoPreviewTarget,
+  onCloseVideoPreview,
+}: {
+  readonly contextMenuState: ActiveContextMenuState | null;
+  readonly onCloseContextMenu: () => void;
+  readonly imageContextMenuNode: ReactNode;
+  readonly previewTarget: MediaPreviewTargetWithTrigger | null;
+  readonly onClosePreview: () => void;
+  readonly videoPreviewTarget: MarkdownVideoPreviewTarget | null;
+  readonly onCloseVideoPreview: () => void;
+}) {
+  return (
+    <>
+      {contextMenuState ? (
+        <ContextMenu
+          open={contextMenuState.open}
+          anchorPoint={contextMenuState.anchorPoint}
+          items={contextMenuState.items}
+          ariaLabel={contextMenuState.ariaLabel}
+          minWidth={contextMenuState.minWidth}
+          restoreFocusOnClose={contextMenuState.keyboardTriggered}
+          restoreFocusTarget={contextMenuState.keyboardTriggered ? contextMenuState.trigger : null}
+          onOpenChange={open => {
+            if (!open) onCloseContextMenu();
+          }}
+        />
+      ) : null}
+
+      {imageContextMenuNode}
+
+      {/* 消灭第三套白框兜底弹窗（I-01 / V-04）：未传外部回调时直接复用全站唯一共享透明图片/视频灯箱；按 6072e9be6 恢复（LP-0753）透传 returnFocusTo 归还触发器焦点 */}
+      {previewTarget ? (
+        <SharedImageLightbox
+          open
+          onOpenChange={open => {
+            if (!open) onClosePreview();
+          }}
+          src={previewTarget.src}
+          originalSrc={previewTarget.src}
+          alt={previewTarget.alt}
+          isDiagram={previewTarget.kind === "mermaid"}
+          allowSvg={previewTarget.kind === "mermaid"}
+          returnFocusTo={previewTarget.trigger ?? null}
+        />
+      ) : null}
+
+      {videoPreviewTarget ? (
+        <SharedVideoLightbox
+          open
+          src={videoPreviewTarget.src}
+          poster={videoPreviewTarget.poster}
+          title={videoPreviewTarget.title}
+          onClose={onCloseVideoPreview}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function useMarkdownInteractiveOverlays({
+  bridgeToken,
+  onPreviewMedia,
+  onPreviewVideo,
+  onCopyImageStatus,
+}: {
+  readonly bridgeToken: object;
+  readonly onPreviewMedia: MarkdownViewProps["onPreviewMedia"];
+  readonly onPreviewVideo: MarkdownViewProps["onPreviewVideo"];
+  readonly onCopyImageStatus: MarkdownViewProps["onCopyImageStatus"];
+}) {
+  const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTargetWithTrigger | null>(null);
+  const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
+
+  const openManagedContextMenu = useCallback(
+    (
+      anchor: ContextMenuPoint,
+      items: readonly ContextMenuItem[],
+      ariaLabel: string,
+      minWidth = COMPACT_MEDIA_MENU_MIN_WIDTH,
+      trigger: HTMLElement | null = null,
+      keyboardTriggered = false,
+    ) => {
+      const sessionId = nextContextMenuSessionId();
+      const next: ActiveContextMenuState = {
+        sessionId,
+        trigger,
+        open: true,
+        anchorPoint: anchor,
+        items,
+        ariaLabel,
+        minWidth,
+        keyboardTriggered,
+      };
+      const bridge = MARKDOWN_LATEST_BRIDGES.get(bridgeToken);
+      if (bridge) bridge.contextMenuState = next;
+      setContextMenuState(next);
+      return () => {
+        setContextMenuState(prev => (prev && prev.sessionId === sessionId ? { ...prev, open: false } : prev));
+      };
+    },
+    [bridgeToken],
+  );
+
+  const deferredFileMenuHost = useMemo<DeferredLocalFileMenuHost>(
+    () => ({
+      isActive: () => Boolean(MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.contextMenuState?.open),
+      getActiveTrigger: () => {
+        const cur = MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.contextMenuState;
+        return cur?.open ? cur.trigger : null;
+      },
+      isSubmenuOpen: () => typeof document !== "undefined" && Boolean(document.querySelector(".elves-context-submenu, [data-elves-context-submenu='open']")),
+      open: (trigger, options, position) => {
+        const point = resolveAnchorPointFromElement(trigger, position);
+        const items = options.map(mapLocalFileOptionToContextItem);
+        openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH, trigger, position === null);
+        return true;
+      },
+      update: (trigger, options) => {
+        const bridge = MARKDOWN_LATEST_BRIDGES.get(bridgeToken);
+        const cur = bridge?.contextMenuState;
+        if (!cur?.open || cur.trigger !== trigger) return false;
+        const items = options.map(mapLocalFileOptionToContextItem);
+        const next: ActiveContextMenuState = { ...cur, items };
+        if (bridge) bridge.contextMenuState = next;
+        setContextMenuState(prev => (prev && prev.sessionId === cur.sessionId && prev.open ? { ...prev, items } : prev));
+        return true;
+      },
+      close: () => {
+        const bridge = MARKDOWN_LATEST_BRIDGES.get(bridgeToken);
+        const cur = bridge?.contextMenuState;
+        if (cur?.open) {
+          if (bridge) bridge.contextMenuState = { ...cur, open: false };
+          setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
+        }
+      },
+    }),
+    [bridgeToken, openManagedContextMenu],
+  );
+
+  const openMediaPreview = useCallback(
+    (target: MediaPreviewTargetWithTrigger) => {
+      if (onPreviewMedia) {
+        onPreviewMedia(target);
+      } else {
+        setPreviewTarget(target);
+      }
+    },
+    [onPreviewMedia],
+  );
+
+  const openVideoPreview = useCallback(
+    (target: MarkdownVideoPreviewTarget) => {
+      if (onPreviewVideo) {
+        onPreviewVideo(target);
+      } else {
+        setVideoPreviewTarget(target);
+      }
+    },
+    [onPreviewVideo],
+  );
+
+  // 按 6072e9be6 恢复（LP-0814 / LP-0117 / LP-0362）：旧位置 assets/harness/ui/media-menu.js:7-32 & ui/clipboard.js:431
+  // 正文图片与 Mermaid 图表统一复用 useImageContextMenu（112px 紧凑菜单、键盘触发首项聚焦/回焦、多通道原图复制）。
+  const imageContextMenu = useImageContextMenu({
+    ariaLabel: "图片操作",
+    onCopyStatus: onCopyImageStatus,
+  });
+
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
+  }, []);
+  const handleClosePreview = useCallback(() => setPreviewTarget(null), []);
+  const handleCloseVideoPreview = useCallback(() => setVideoPreviewTarget(null), []);
+
+  return {
+    contextMenuState,
+    previewTarget,
+    videoPreviewTarget,
+    openManagedContextMenu,
+    deferredFileMenuHost,
+    openMediaPreview,
+    openVideoPreview,
+    imageContextMenu,
+    handleCloseContextMenu,
+    handleClosePreview,
+    handleCloseVideoPreview,
+  };
 }
 
 /** Elves 增量 Markdown 视图：保留交互、DOM 与安全净化的主线程边界。 */
@@ -2392,109 +2717,29 @@ export function MarkdownView(props: MarkdownViewProps) {
     onDocumentReady,
     viewportMount,
   } = props;
-  const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
-  const contextMenuStateRef = useRef<ActiveContextMenuState | null>(null);
-  contextMenuStateRef.current = contextMenuState;
-  const contextMenuSessionIdRef = useRef(0);
-  const [previewTarget, setPreviewTarget] = useState<MediaPreviewTargetWithTrigger | null>(null);
-  const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
+  const [bridgeToken] = useState<object>(() => ({}));
+  const {
+    contextMenuState,
+    previewTarget,
+    videoPreviewTarget,
+    openManagedContextMenu,
+    deferredFileMenuHost,
+    openMediaPreview,
+    openVideoPreview,
+    imageContextMenu,
+    handleCloseContextMenu,
+    handleClosePreview,
+    handleCloseVideoPreview,
+  } = useMarkdownInteractiveOverlays({ bridgeToken, onPreviewMedia, onPreviewVideo, onCopyImageStatus });
 
-  const openManagedContextMenu = useCallback(
-    (
-      anchor: ContextMenuPoint,
-      items: readonly ContextMenuItem[],
-      ariaLabel: string,
-      minWidth = COMPACT_MEDIA_MENU_MIN_WIDTH,
-      trigger: HTMLElement | null = null,
-      keyboardTriggered = false,
-    ) => {
-      const sessionId = ++contextMenuSessionIdRef.current;
-      const next: ActiveContextMenuState = {
-        sessionId,
-        trigger,
-        open: true,
-        anchorPoint: anchor,
-        items,
-        ariaLabel,
-        minWidth,
-        keyboardTriggered,
-      };
-      contextMenuStateRef.current = next;
-      setContextMenuState(next);
-      return () => {
-        setContextMenuState(prev => (prev && prev.sessionId === sessionId ? { ...prev, open: false } : prev));
-      };
-    },
-    [],
-  );
+  const isDocumentVisible = useCallback(() => MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.documentVisible ?? true, [bridgeToken]);
+  const getLatestCallbacks = useCallback(() => MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.latestCallbacks ?? null, [bridgeToken]);
+  const hasImplicitFileRefProber = Boolean(implicitFileRefProber);
 
-  const deferredFileMenuHost = useMemo<DeferredLocalFileMenuHost>(
-    () => ({
-      isActive: () => Boolean(contextMenuStateRef.current?.open),
-      getActiveTrigger: () => (contextMenuStateRef.current?.open ? contextMenuStateRef.current.trigger : null),
-      isSubmenuOpen: () => typeof document !== "undefined" && Boolean(document.querySelector(".elves-context-submenu, [data-elves-context-submenu='open']")),
-      open: (trigger, options, position) => {
-        const point = resolveAnchorPointFromElement(trigger, position);
-        const items = options.map(mapLocalFileOptionToContextItem);
-        openManagedContextMenu(point, items, "文件引用操作", COMPACT_MEDIA_MENU_MIN_WIDTH, trigger, position === null);
-        return true;
-      },
-      update: (trigger, options) => {
-        const cur = contextMenuStateRef.current;
-        if (!cur?.open || cur.trigger !== trigger) return false;
-        const items = options.map(mapLocalFileOptionToContextItem);
-        const next: ActiveContextMenuState = { ...cur, items };
-        contextMenuStateRef.current = next;
-        setContextMenuState(prev => (prev && prev.sessionId === cur.sessionId && prev.open ? { ...prev, items } : prev));
-        return true;
-      },
-      close: () => {
-        const cur = contextMenuStateRef.current;
-        if (cur?.open) {
-          contextMenuStateRef.current = { ...cur, open: false };
-          setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
-        }
-      },
-    }),
-    [openManagedContextMenu],
-  );
-
-  const openMediaPreview = useCallback(
-    (target: MediaPreviewTargetWithTrigger) => {
-      if (onPreviewMedia) {
-        onPreviewMedia(target);
-      } else {
-        setPreviewTarget(target);
-      }
-    },
-    [onPreviewMedia],
-  );
-
-  const openVideoPreview = useCallback(
-    (target: MarkdownVideoPreviewTarget) => {
-      if (onPreviewVideo) {
-        onPreviewVideo(target);
-      } else {
-        setVideoPreviewTarget(target);
-      }
-    },
-    [onPreviewVideo],
-  );
-
-  // 按 6072e9be6 恢复（LP-0814 / LP-0117 / LP-0362）：旧位置 assets/harness/ui/media-menu.js:7-32 & ui/clipboard.js:431
-  // 正文图片与 Mermaid 图表统一复用 useImageContextMenu（112px 紧凑菜单、键盘触发首项聚焦/回焦、多通道原图复制）。
-  const imageContextMenu = useImageContextMenu({
-    ariaLabel: "图片操作",
-    onCopyStatus: onCopyImageStatus,
-  });
-
-  const documentVisibleRef = useRef(documentVisible);
-  documentVisibleRef.current = documentVisible;
-  const callbacksRef = useRef<MarkdownInteractionCallbacks | null>(null);
   const latestCallbacks: MarkdownInteractionCallbacks = {
     fileDocument,
     documentVisible,
-    documentVisibleRef,
+    isDocumentVisible,
     frameBudgetMs,
     onCopyCode,
     onOpenFileLink,
@@ -2515,6 +2760,7 @@ export function MarkdownView(props: MarkdownViewProps) {
     ownsImplicitFileRefOwner,
     renderMermaidBlock,
     onMermaidModeToggle,
+    hasImplicitFileRefProber,
     openManagedContextMenu,
     deferredFileMenuHost,
     openMediaPreview,
@@ -2524,40 +2770,60 @@ export function MarkdownView(props: MarkdownViewProps) {
     onRetryMedia,
     retryOwnerKey,
     mediaReadVersion,
-    latestRef: callbacksRef,
+    getLatestCallbacks,
   };
-  callbacksRef.current = latestCallbacks;
 
-  // 阶段 1（E11）：各块视图的交互回调均通过 latestRef.current 读取最新闭包函数，
+  // 阶段 1（E11）：各块视图的交互回调均通过 getLatestCallbacks() 读取最新闭包函数，
   // 仅在真正影响渲染或 DOM 副作用的配置键变化时更新 callbacks 引用，使静态/历史块在打字与流式期间命中 memo 跳过重算。
-  const hasImplicitFileRefProber = Boolean(implicitFileRefProber);
   const callbacks = useMemo<MarkdownInteractionCallbacks>(
     () => ({
-      ...(callbacksRef.current ?? latestCallbacks),
       fileDocument,
       documentVisible,
-      documentVisibleRef,
+      isDocumentVisible,
       frameBudgetMs,
-      verifyImplicitFileRefs,
-      implicitFileRefOwnerKey,
-      renderMermaidBlock,
-      implicitFileRefProber: hasImplicitFileRefProber ? callbacksRef.current?.implicitFileRefProber : undefined,
-      retryOwnerKey,
-      mediaReadVersion,
-      latestRef: callbacksRef,
-    }),
-    [
-      fileDocument,
-      documentVisible,
-      frameBudgetMs,
+      inlineQuotes,
       verifyImplicitFileRefs,
       implicitFileRefOwnerKey,
       renderMermaidBlock,
       hasImplicitFileRefProber,
       retryOwnerKey,
       mediaReadVersion,
+      openManagedContextMenu,
+      deferredFileMenuHost,
+      openMediaPreview,
+      openVideoPreview,
+      openImageContextMenu: imageContextMenu.openForImage,
+      getLatestCallbacks,
+    }),
+    [
+      deferredFileMenuHost,
+      documentVisible,
+      fileDocument,
+      frameBudgetMs,
+      getLatestCallbacks,
+      hasImplicitFileRefProber,
+      imageContextMenu.openForImage,
+      implicitFileRefOwnerKey,
+      inlineQuotes,
+      isDocumentVisible,
+      mediaReadVersion,
+      openManagedContextMenu,
+      openMediaPreview,
+      openVideoPreview,
+      renderMermaidBlock,
+      retryOwnerKey,
+      verifyImplicitFileRefs,
     ],
   );
+
+  // 首次挂载立即 seed 初始桥接，后续更新在 layoutEffect 同步刷新（零多余子组件 Fiber 开销）
+  useState(() => {
+    writeMarkdownLatestBridge(bridgeToken, contextMenuState, documentVisible, latestCallbacks);
+    return true;
+  });
+  useIsomorphicLayoutEffect(() => {
+    writeMarkdownLatestBridge(bridgeToken, contextMenuState, documentVisible, latestCallbacks);
+  });
 
   // 阶段 1-9 & 阶段 1 返工（F2/F3）：
   // 1. 组件挂载时已经存在的全部块（含 settledBlocks 与初始 tailBlocks）直接全显不淡入，只有挂载后新追加的字与新诞生的块执行 0.35s 渐显；
@@ -2610,48 +2876,15 @@ export function MarkdownView(props: MarkdownViewProps) {
         })
       )}
 
-      {contextMenuState ? (
-        <ContextMenu
-          open={contextMenuState.open}
-          anchorPoint={contextMenuState.anchorPoint}
-          items={contextMenuState.items}
-          ariaLabel={contextMenuState.ariaLabel}
-          minWidth={contextMenuState.minWidth}
-          restoreFocusOnClose={contextMenuState.keyboardTriggered}
-          restoreFocusTarget={contextMenuState.keyboardTriggered ? contextMenuState.trigger : null}
-          onOpenChange={open => {
-            if (!open) setContextMenuState(prev => (prev ? { ...prev, open: false } : null));
-          }}
-        />
-      ) : null}
-
-      {imageContextMenu.contextMenuNode}
-
-      {/* 消灭第三套白框兜底弹窗（I-01 / V-04）：未传外部回调时直接复用全站唯一共享透明图片/视频灯箱；按 6072e9be6 恢复（LP-0753）透传 returnFocusTo 归还触发器焦点 */}
-      {previewTarget ? (
-        <SharedImageLightbox
-          open
-          onOpenChange={open => {
-            if (!open) setPreviewTarget(null);
-          }}
-          src={previewTarget.src}
-          originalSrc={previewTarget.src}
-          alt={previewTarget.alt}
-          isDiagram={previewTarget.kind === "mermaid"}
-          allowSvg={previewTarget.kind === "mermaid"}
-          returnFocusTo={previewTarget.trigger ?? null}
-        />
-      ) : null}
-
-      {videoPreviewTarget ? (
-        <SharedVideoLightbox
-          open
-          src={videoPreviewTarget.src}
-          poster={videoPreviewTarget.poster}
-          title={videoPreviewTarget.title}
-          onClose={() => setVideoPreviewTarget(null)}
-        />
-      ) : null}
+      <MarkdownViewOverlays
+        contextMenuState={contextMenuState}
+        onCloseContextMenu={handleCloseContextMenu}
+        imageContextMenuNode={imageContextMenu.contextMenuNode}
+        previewTarget={previewTarget}
+        onClosePreview={handleClosePreview}
+        videoPreviewTarget={videoPreviewTarget}
+        onCloseVideoPreview={handleCloseVideoPreview}
+      />
     </div>
   );
 }

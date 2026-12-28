@@ -1,18 +1,19 @@
 import { cn, showToast } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ChangeEvent, type PointerEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { readModelCatalogForInstance } from "../../protocol/composer/model-catalog";
 import { reportComposerSendEventBlocked } from "../../protocol/composer/send-timing";
+import { isMainComposerDraftHandleRef, useComposerDraftStore } from "../../stores/composerDraftStore";
 import { resolvePromptComposerModelsLoading } from "./composerViewModelHelpers";
-import { ComposerAttachmentNote, ComposerAttachmentsBar } from "./ComposerAttachmentsBar";
+import { ComposerAttachmentNote as ComposerAttachmentNoteBase, ComposerAttachmentsBar as ComposerAttachmentsBarBase } from "./ComposerAttachmentsBar";
 import { ComposerAutocompleteMenu } from "./ComposerAutocompleteMenu";
 import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
 import { ComposerBlockedFallback, ComposerEditorSurface, ComposerTopBanners } from "./ComposerBodyParts";
-import { ComposerChipsBar } from "./ComposerChipsBar";
-import { ComposerFooterBar } from "./ComposerFooterBar";
+import { ComposerChipsBar as ComposerChipsBarBase } from "./ComposerChipsBar";
+import { ComposerFooterBar as ComposerFooterBarBase } from "./ComposerFooterBar";
 import {
-  ComposerHiddenFileInput,
-  ComposerToolbarRow,
-  PromptComposerOverlays,
+  MemoComposerHiddenFileInput,
+  MemoComposerToolbarRow,
+  MemoPromptComposerOverlays,
   buildComposerFormSurfaceProps,
   buildComposerToolbarRowProps,
 } from "./PromptComposerControls";
@@ -98,6 +99,7 @@ export type {
 /** 绑定 ProseMirror 宿主上下文、粘贴拦截、行内芯片点击、ARIA 同步、placeholder 就地更新与新建项目刷新事件 */
 function usePromptComposerHostEffects(params: {
   readonly props: PromptComposerExtendedProps;
+  readonly outerProps: PromptComposerExtendedProps;
   readonly placeholder: string;
   readonly selectedThreadId: string | null;
   readonly projectNameById: ReadonlyMap<string, string>;
@@ -116,6 +118,7 @@ function usePromptComposerHostEffects(params: {
 }) {
   const {
     props,
+    outerProps,
     placeholder,
     selectedThreadId,
     projectNameById,
@@ -236,8 +239,8 @@ function usePromptComposerHostEffects(params: {
   }, [pmHandleRef, pmHostRef, pmMounted, props.creating, props.selectedProjectId]);
 
   const handleWrappedProjectChange = useCallback(
-    (nextProjectId: string | null) => createWrappedProjectChangeHandler(props, closeInlineQuotePreview)(nextProjectId),
-    [closeInlineQuotePreview, props],
+    (nextProjectId: string | null) => createWrappedProjectChangeHandler(outerProps, closeInlineQuotePreview)(nextProjectId),
+    [closeInlineQuotePreview, outerProps],
   );
 
   const handleSendButtonPointerDown = useCallback(
@@ -309,7 +312,58 @@ export function resolveEffectiveComposerAttachmentNote(params: {
 
 export { resolvePromptComposerModelsLoading };
 
-export function PromptComposer(props: PromptComposerExtendedProps) {
+const MemoComposerTopBanners = memo(ComposerTopBanners);
+const ComposerAttachmentsBar = memo(ComposerAttachmentsBarBase);
+const ComposerChipsBar = memo(ComposerChipsBarBase);
+const ComposerAttachmentNote = memo(ComposerAttachmentNoteBase);
+const ComposerFooterBar = memo(ComposerFooterBarBase);
+const MemoComposerAutocompleteMenu = memo(ComposerAutocompleteMenu, (prev, next) => {
+  if (!prev.activeQuery && !next.activeQuery) return true;
+  return (
+    prev.menuId === next.menuId &&
+    prev.activeQuery === next.activeQuery &&
+    prev.slashItems === next.slashItems &&
+    prev.selectedSkills === next.selectedSkills &&
+    prev.workspaceFiles === next.workspaceFiles &&
+    prev.activeIndex === next.activeIndex &&
+    prev.onActiveIndexChange === next.onActiveIndexChange &&
+    prev.onSelectSlashItem === next.onSelectSlashItem &&
+    prev.onSelectFileMention === next.onSelectFileMention &&
+    prev.loadingFiles === next.loadingFiles &&
+    prev.loadingSkills === next.loadingSkills &&
+    prev.slashErrorMessage === next.slashErrorMessage &&
+    prev.hasProject === next.hasProject
+  );
+});
+
+export function PromptComposer(outerProps: PromptComposerExtendedProps) {
+  const isMainDraftStoreBacked = isMainComposerDraftHandleRef(outerProps.editorHandleRef);
+  const storeDraft = useComposerDraftStore(state => (isMainDraftStoreBacked ? state.draft : null));
+  const props = useMemo<PromptComposerExtendedProps>(() => {
+    if (!storeDraft) return outerProps;
+    return {
+      ...outerProps,
+      text: storeDraft.text,
+      fileMentions: storeDraft.fileMentions,
+      skills: storeDraft.skills,
+      inlineQuotes: storeDraft.inlineQuotes,
+      quotes: storeDraft.quotes,
+      attachments: storeDraft.attachments,
+      goalMode: Boolean(storeDraft.goalMode),
+      scheduledAtMs: storeDraft.scheduledAtMs,
+      compactMode: Boolean(storeDraft.scheduledAtMs && storeDraft.compactMode),
+    };
+  }, [outerProps, storeDraft]);
+  const toolbarContextProps = useMemo<PromptComposerExtendedProps>(() => {
+    if (!isMainDraftStoreBacked) return outerProps;
+    return {
+      ...outerProps,
+      goalMode: Boolean(props.goalMode),
+      scheduledAtMs: props.scheduledAtMs ?? null,
+      compactMode: Boolean(props.scheduledAtMs && props.compactMode),
+    };
+  }, [isMainDraftStoreBacked, outerProps, props.compactMode, props.goalMode, props.scheduledAtMs]);
+
   const {
     paneId,
     backend,
@@ -488,7 +542,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
 
   // 对齐基线 6072e9be6（scheduled-message.js:242-254 & session-aux-controller.js:194-209）：
   // 确认定时时间时同步按前导空格规则后移保存的选区偏移，并标记关闭后走 user-edit 主动回焦。
-  const handleConfirmScheduledAt = useCallback(
+  const confirmScheduledAtRaw = useCallback(
     (nextMs: number) => {
       const liveSnap = runtime.pmHandleRef.current?.getSnapshot?.();
       const shift = computeScheduledPromptSpaceShift(
@@ -513,7 +567,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
 
   // 对齐基线 6072e9be6（scheduled-message.js:255-279 & session-aux-controller.js:210-219）：
   // 确认保存返回 false 并按 user-edit 展开审批紧凑态、同步还原光标与 DOM 选区；取消关闭仅在非紧凑态回焦原触发源。
-  const handleScheduledDialogFinalFocus = useCallback((): boolean | HTMLElement | null => {
+  const scheduledDialogFinalFocusRaw = useCallback((): boolean | HTMLElement | null => {
     const saved = scheduleDialogSelectionRef.current;
     const trigger = scheduleDialogTriggerRef.current;
     scheduleDialogSelectionRef.current = null;
@@ -565,6 +619,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
 
   const { inlineQuotePreview, closeInlineQuotePreview, handleWrappedProjectChange, handleSendButtonPointerDown } = usePromptComposerHostEffects({
     props,
+    outerProps,
     placeholder,
     selectedThreadId: viewState.selectedThreadId,
     projectNameById,
@@ -582,9 +637,68 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     onOpenScheduleDialog: handleOpenScheduleDialog,
   });
 
+  const latestActionsRef = useRef({
+    handleTriggerAttach: handlers.handleTriggerAttach,
+    handleFileInputChange: handlers.handleFileInputChange,
+    handleOpenScheduleDialog,
+    confirmScheduledAtRaw,
+    scheduledDialogFinalFocusRaw,
+    handleSubmitCurrentPrompt,
+    handleSendButtonPointerDown,
+    restoreEditorFocus: runtime.restoreEditorFocus,
+    closeAutocompleteMenus: runtime.closeAutocompleteMenus,
+    resetSlashSuppression: handlers.resetSlashSuppression,
+    onUndoPromptOptimization: outerProps.onUndoPromptOptimization,
+  });
+  useLayoutEffect(() => {
+    latestActionsRef.current = {
+      handleTriggerAttach: handlers.handleTriggerAttach,
+      handleFileInputChange: handlers.handleFileInputChange,
+      handleOpenScheduleDialog,
+      confirmScheduledAtRaw,
+      scheduledDialogFinalFocusRaw,
+      handleSubmitCurrentPrompt,
+      handleSendButtonPointerDown,
+      restoreEditorFocus: runtime.restoreEditorFocus,
+      closeAutocompleteMenus: runtime.closeAutocompleteMenus,
+      resetSlashSuppression: handlers.resetSlashSuppression,
+      onUndoPromptOptimization: outerProps.onUndoPromptOptimization,
+    };
+  });
+  const stableTriggerAttach = useCallback(() => {
+    void latestActionsRef.current.handleTriggerAttach();
+  }, []);
+  const stableFileInputChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    latestActionsRef.current.handleFileInputChange(event);
+  }, []);
+  const stableOpenScheduleDialog = useCallback(() => {
+    latestActionsRef.current.handleOpenScheduleDialog();
+  }, []);
+  const handleConfirmScheduledAt = useCallback((nextMs: number) => {
+    latestActionsRef.current.confirmScheduledAtRaw(nextMs);
+  }, []);
+  const handleScheduledDialogFinalFocus = useCallback(() => latestActionsRef.current.scheduledDialogFinalFocusRaw(), []);
+  const stableSubmitCurrentPrompt = useCallback((options?: { readonly sendModeOverride?: "steer" }) => {
+    latestActionsRef.current.handleSubmitCurrentPrompt(options);
+  }, []);
+  const stableSendButtonPointerDown = useCallback((event: PointerEvent<HTMLButtonElement>) => {
+    latestActionsRef.current.handleSendButtonPointerDown(event);
+  }, []);
+  const stableRestoreEditorFocus = useCallback(() => {
+    latestActionsRef.current.restoreEditorFocus();
+  }, []);
+  const stableCloseAutocompleteMenus = useCallback(() => {
+    latestActionsRef.current.closeAutocompleteMenus();
+  }, []);
+  const stableUndoPromptOptimization = useCallback(() => {
+    latestActionsRef.current.resetSlashSuppression();
+    latestActionsRef.current.onUndoPromptOptimization?.();
+  }, []);
+  const resolveProjectName = useCallback((id: string) => projectNameById.get(id) ?? "", [projectNameById]);
+
   const topBannerProps = useMemo(
-    () => (props.onProjectChange ? { ...props, onProjectChange: handleWrappedProjectChange } : props),
-    [handleWrappedProjectChange, props],
+    () => (outerProps.onProjectChange ? { ...outerProps, onProjectChange: handleWrappedProjectChange } : outerProps),
+    [handleWrappedProjectChange, outerProps],
   );
   const surfaceProps = buildComposerFormSurfaceProps({
     props,
@@ -601,7 +715,8 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     lineCount,
   });
   const toolbarRowProps = buildComposerToolbarRowProps({
-    props,
+    props: toolbarContextProps,
+    hasPromptText: text.trim().length > 0,
     viewState,
     sendControls,
     modelsLoading,
@@ -612,11 +727,11 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     compactForDock,
     mobileScrollCollapsed,
     handlers,
-    onOpenScheduleDialog: handleOpenScheduleDialog,
-    onSubmitCurrent: handleSubmitCurrentPrompt,
-    onSendButtonPointerDown: handleSendButtonPointerDown,
-    onRestoreEditorFocus: runtime.restoreEditorFocus,
-    onCloseAutocompleteMenus: runtime.closeAutocompleteMenus,
+    onOpenScheduleDialog: stableOpenScheduleDialog,
+    onSubmitCurrent: stableSubmitCurrentPrompt,
+    onSendButtonPointerDown: stableSendButtonPointerDown,
+    onRestoreEditorFocus: stableRestoreEditorFocus,
+    onCloseAutocompleteMenus: stableCloseAutocompleteMenus,
     permissionsSaving: effectivePermissionsSaving,
     fastSaving: effectiveFastSaving,
   });
@@ -628,7 +743,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
 
   return (
     <div className="composer-anchor relative flex w-full min-w-0 flex-col">
-      <ComposerTopBanners props={topBannerProps} isDisabled={isDisabled} />
+      <MemoComposerTopBanners props={topBannerProps} isDisabled={isDisabled} />
 
       <form
         ref={composerContainerRef}
@@ -669,10 +784,10 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
           props.className,
         )}
       >
-        <ComposerAutocompleteMenu {...surfaceProps.autocomplete} />
+        <MemoComposerAutocompleteMenu {...surfaceProps.autocomplete} />
         {/* 用户拍板（2026-12-08，方案 B）：图片/文件附件固定排在引用胶囊上方，提示行紧贴引用栏下方与正文上方。（LP-0120 按 6072e9be6 恢复） */}
         <ComposerAttachmentsBar {...surfaceProps.attachments} />
-        <ComposerChipsBar {...surfaceProps.chips} />
+        <ComposerChipsBar {...surfaceProps.chips} resolveProjectName={resolveProjectName} />
         <ComposerAttachmentNote
           note={resolveEffectiveComposerAttachmentNote({
             unsupportedFiles: viewState.viewModel.unsupportedFiles,
@@ -683,29 +798,34 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
           })}
         />
         <ComposerEditorSurface {...surfaceProps.editor} createPromptEditor={props.createPromptEditor} />
-        <ComposerHiddenFileInput
+        <MemoComposerHiddenFileInput
           fileInputRef={fileInputRef}
           disabled={isDisabled || isAttachmentLocked || handlers.isReadingAttachments}
-          onChange={handlers.handleFileInputChange}
+          onChange={stableFileInputChange}
         />
-        <ComposerToolbarRow {...toolbarRowProps} localFilesDisabled={viewState.localFilesDisabled} />
+        <MemoComposerToolbarRow
+          {...toolbarRowProps}
+          onTriggerAttach={stableTriggerAttach}
+          onUndoPromptOptimization={outerProps.onUndoPromptOptimization ? stableUndoPromptOptimization : undefined}
+          localFilesDisabled={viewState.localFilesDisabled}
+        />
       </form>
 
       {/* C-15：输入框卡片外侧下方底栏（绝对定位 top-full h-[20px]，占 .composer-area 底边距不撑高）；按 v0.1.3 基线还原（UIP-0186）透传当前模型以对齐 AGY 默认额度分组；按 6072e9be6 恢复（LP-0352）透传 connected 与 sessionKey */}
       <ComposerFooterBar
-        metrics={props.composerMetrics}
-        tokenUsage={props.tokenUsage}
-        activeTurnDurationMs={props.activeTurnDurationMs}
-        quota={props.quotaSummary}
-        selectedModelId={props.selectedModelId}
-        onQuotaRefresh={props.onQuotaRefresh}
-        isSidePane={props.isSidePane}
+        metrics={outerProps.composerMetrics}
+        tokenUsage={outerProps.tokenUsage}
+        activeTurnDurationMs={outerProps.activeTurnDurationMs}
+        quota={outerProps.quotaSummary}
+        selectedModelId={outerProps.selectedModelId}
+        onQuotaRefresh={outerProps.onQuotaRefresh}
+        isSidePane={outerProps.isSidePane}
         connected={props.connected}
-        sessionKey={props.isSidePane ? (props.paneId ?? "") : props.creating ? "$new" : (viewState.selectedThreadId ?? "")}
+        sessionKey={outerProps.isSidePane ? (outerProps.paneId ?? "") : outerProps.creating ? "$new" : (viewState.selectedThreadId ?? "")}
       />
 
-      <PromptComposerOverlays
-        props={props}
+      <MemoPromptComposerOverlays
+        props={outerProps}
         isDisabled={isDisabled}
         scheduledAtMs={scheduledAtMs}
         scheduleDialogOpen={scheduleDialogOpen}

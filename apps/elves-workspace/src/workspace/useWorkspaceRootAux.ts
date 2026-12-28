@@ -29,9 +29,13 @@ import { getMainConversationPane, isWorkspaceVisible } from "../protocol/core/pa
 import { threadReadOnly as isProtocolThreadReadOnly } from "../protocol/session/capabilities";
 import { getNativeConnectionVersion as getProtocolNativeConnectionVersion } from "../protocol/core/state";
 import { recoveryStore } from "../protocol/core/stores";
+import { selectMainComposerPermissionBackend, selectMainComposerPermissionMode, useComposerDraftStore } from "../stores/composerDraftStore";
 import { buildReceiptTargetKey, useReceiptStore } from "../stores/receiptStore";
 import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../stores/threadLiveStore";
+import { useWorkspaceAuxStore } from "../stores/workspaceAuxStore";
 import type { ComposerMetricsSnapshot } from "./conversation/ComposerFooterBar";
+import { resolveActiveTurnDurationInfo } from "./conversation/conversationCoreModelHelpers";
+import { runAfterMainFirstReveal } from "./sessionSwitchCoordinator";
 import {
   type RawSelectionQuoteInput,
   type RoutedComposerQuoteResult,
@@ -226,7 +230,7 @@ export interface WorkspaceRootAuxParams {
   readonly codexCreationDefaults?: CodexCreationDefaultsSnapshot | null;
   readonly onRememberNewChat?: (patch: RememberedNewChatChoice) => void;
   readonly capabilities: Readonly<Record<string, unknown>>;
-  readonly draft: ComposerDraftPayload;
+  readonly draft?: ComposerDraftPayload;
   readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
   readonly composer: ComposerController;
   readonly approval: ApprovalController;
@@ -2949,7 +2953,6 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
     transport,
     isRunning,
   } = params;
-  const [metrics, setMetrics] = useState<ComposerMetricsSnapshot | null>(null);
   const tokenUsageVersion = useThreadLiveStore(selectThreadTokenUsageVersion(selectedThreadId));
   const transportRef = useRef(transport);
   transportRef.current = transport;
@@ -2988,11 +2991,12 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
           return cachedByScopeThreadRef.current.get(`${scope}:${threadId}`) ?? latestInputRef.current?.threadMeta?.sessionMetrics ?? null;
         },
         onSnapshot: (value, meta) => {
-          setMetrics(value);
+          const targetId = meta?.threadId ?? latestInputRef.current?.selectedThreadId ?? null;
+          // 阶段 2-3：指标直接写入独立 useWorkspaceAuxStore，不再更新根组件 state 或回写 liveStore.thread 触发整页重算。
+          useWorkspaceAuxStore.getState().setComposerMetrics(targetId, value);
           if (value && meta?.threadId) {
             const scope = latestInputRef.current?.authScope || "local";
             cachedByScopeThreadRef.current.set(`${scope}:${meta.threadId}`, value);
-            useThreadLiveStore.getState().ingestThreadMeta(meta.threadId, { sessionMetrics: value });
           }
         },
       });
@@ -3001,7 +3005,9 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
   };
 
   useEffect(() => {
-    ensureController().sync(syncInput);
+    return runAfterMainFirstReveal(creating ? null : selectedThreadId, () => {
+      ensureController().sync(syncInput);
+    });
   }, [
     authenticated,
     connected,
@@ -3030,7 +3036,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
     };
   }, []);
 
-  return metrics;
+  return null;
 }
 
 const QUOTA_REFRESH_MS = 60_000;
@@ -3736,7 +3742,6 @@ function useInstanceQuotaSummary(params: WorkspaceRootAuxParams) {
     threadMeta,
     transport,
   } = params;
-  const [quotaSummary, setQuotaSummary] = useState<ExternalQuotaSummary | null>(null);
   const transportRef = useRef(transport);
   transportRef.current = transport;
   const latestInputRef = useRef<InstanceQuotaSyncInput | null>(null);
@@ -3771,7 +3776,8 @@ function useInstanceQuotaSummary(params: WorkspaceRootAuxParams) {
             signal,
             resourcePriority: "background",
           }),
-        onChange: summary => setQuotaSummary(summary),
+        // 阶段 2-3：外部额度写入独立 useWorkspaceAuxStore，仅更新底部统计栏自身。
+        onChange: summary => useWorkspaceAuxStore.getState().setQuotaSummary(summary),
       });
     }
     return controllerRef.current;
@@ -3785,7 +3791,9 @@ function useInstanceQuotaSummary(params: WorkspaceRootAuxParams) {
   );
 
   useEffect(() => {
-    ensureController().sync(syncInput);
+    return runAfterMainFirstReveal(creating ? null : selectedThreadId, () => {
+      ensureController().sync(syncInput);
+    });
   }, [
     activeBackend,
     activeInstanceId,
@@ -3825,7 +3833,7 @@ function useInstanceQuotaSummary(params: WorkspaceRootAuxParams) {
     };
   }, [ensureController]);
 
-  return { quotaSummary, loadQuota };
+  return { quotaSummary: null as ExternalQuotaSummary | null, loadQuota };
 }
 
 // 按 6072e9be6 恢复（LP-0061 C2-0400）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:4160；
@@ -3869,7 +3877,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     codexCreationDefaults = null,
     onRememberNewChat,
     capabilities,
-    draft,
+    draft: explicitDraft,
     updateDraft,
     composer,
     approval,
@@ -3896,9 +3904,6 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   } = params;
 
   const [gitBranch, setGitBranch] = useState<string | null>(null);
-  const [slashItems, setSlashItems] = useState<readonly SlashAutocompleteItem[]>([]);
-  const [loadingSkills, setLoadingSkills] = useState(false);
-  const [slashErrorMessage, setSlashErrorMessage] = useState("");
   const [draftFastEnabled, setDraftFastEnabled] = useState(false);
   const [threadFastOverride, setThreadFastOverride] = useState<ScopedThreadFastOverride | null>(null);
   const [fastWriteTick, setFastWriteTick] = useState(0);
@@ -3910,46 +3915,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     readonly defaults: PromptOptimizationDefaultsSnapshot;
   } | null>(null);
   const promptOptDefaultsInflightRef = useRef<{ scope: string; promise: Promise<PromptOptimizationDefaultsSnapshot> } | null>(null);
-  const rawComposerMetrics = useCurrentSessionMetrics(params);
-  const threadCompactionLocked = useThreadLiveStore(state =>
-    selectedThreadId ? Boolean(state.byThreadId[selectedThreadId]?.compaction?.active && !state.byThreadId[selectedThreadId]?.compaction?.completed) : false,
-  );
   // 按 v0.1.3 基线还原（UIP-0167 / baseline-src metrics.js:653-690）与 6072e9be6 恢复（LP-0320 / LP-0497）：
   // 主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）：
   // 按 turnId 从当前会话轮次记录推导工具/压缩耗时及本轮墙钟上下文，供底栏与 Token 弹窗共用。（LP-0497 按 6072e9be6 恢复）
-  const composerMetrics = useMemo<ComposerMetricsSnapshot | null>(
-    () =>
-      enrichComposerMetricsWithTurnTimings(rawComposerMetrics as Record<string, unknown> | null, threadTurns, {
-        isRunning,
-        thread: threadMeta,
-        compactionLocked: threadCompactionLocked,
-      }) as ComposerMetricsSnapshot | null,
-    [isRunning, rawComposerMetrics, threadCompactionLocked, threadMeta, threadTurns],
-  );
-  // 按 6072e9be6 恢复（LP-0497）：旧位置 assets/harness/features/composer/metrics.js:631-637；
-  // 轮次执行期间按活跃轮次实时驱动 activeTurnDurationMs，确保底栏 Token 弹窗打开期间「本轮耗时」持续跳秒更新。
-  const [activeTurnDurationNowMs, setActiveTurnDurationNowMs] = useState(() => Date.now());
-  const activeTurnDurationInfo = useMemo(
-    () =>
-      resolveActiveTurnDurationInfo(composerMetrics as Readonly<Record<string, unknown>> | null, threadTurns, isRunning, {
-        thread: threadMeta,
-        compactionLocked: threadCompactionLocked,
-        now: activeTurnDurationNowMs,
-      }),
-    [activeTurnDurationNowMs, composerMetrics, isRunning, threadCompactionLocked, threadMeta, threadTurns],
-  );
-  useEffect(() => {
-    if (!activeTurnDurationInfo?.live || !connected) return;
-    setActiveTurnDurationNowMs(Date.now());
-    const timer = globalThis.setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) {
-        setActiveTurnDurationNowMs(Date.now());
-      }
-    }, 1000);
-    return () => globalThis.clearInterval(timer);
-  }, [activeTurnDurationInfo?.live, connected]);
-  const activeTurnDurationMs = activeTurnDurationInfo?.durationMs ?? null;
-  const { quotaSummary, loadQuota } = useInstanceQuotaSummary(params);
+  // 阶段 2-3：会话指标、实时本轮耗时与额度已下沉至独立 useWorkspaceAuxStore 与 ConversationDockStage，零根组件重算。
+  useCurrentSessionMetrics(params);
+  const { loadQuota } = useInstanceQuotaSummary(params);
   const [editingQueued, setEditingQueued] = useState(false);
   const [withdrawingQueued, setWithdrawingQueued] = useState(false);
   const withdrawingQueuedRef = useRef(false);
@@ -3974,8 +3945,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     }).catch(() => {});
   }, [authScope, authenticated]);
   const [queueInsertBeforeIds, setQueueInsertBeforeIds] = useState<readonly string[]>([]);
-  const draftRef = useRef(params.draft);
-  draftRef.current = params.draft;
+  const getLiveDraft = useCallback((): ComposerDraftPayload => explicitDraft ?? useComposerDraftStore.getState().draft, [explicitDraft]);
+  const draftRef = useRef<ComposerDraftPayload>(getLiveDraft());
+  draftRef.current = getLiveDraft();
   const queueInsertBeforeIdsRef = useRef(queueInsertBeforeIds);
   queueInsertBeforeIdsRef.current = queueInsertBeforeIds;
   const [permissionCatalogs, setPermissionCatalogs] = useState<Readonly<Record<string, PermissionCatalogEntry>>>({});
@@ -4210,8 +4182,15 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   ]);
 
   // 按 6072e9be6 恢复（LP-0177）：向主提交链路显式区分草稿显式/旧草稿权限与界面展示默认权限，避免将 Claude 实例默认展示值误传为覆盖。
+  const storeDraftPermissionMode = useComposerDraftStore(state => (creating && !explicitDraft ? selectMainComposerPermissionMode(state) : undefined));
+  const storeDraftPermissionBackend = useComposerDraftStore(state => (creating && !explicitDraft ? selectMainComposerPermissionBackend(state) : undefined));
+  const effectiveDraftPermissionMode = explicitDraft ? explicitDraft.permissionMode : storeDraftPermissionMode;
+  const effectiveDraftPermissionBackend = explicitDraft ? explicitDraft.permissionBackend : storeDraftPermissionBackend;
   const explicitDraftPermissionMode = creating
-    ? (activeDraftPermission ?? (draft.permissionMode && (!draft.permissionBackend || draft.permissionBackend === activeBackend) ? draft.permissionMode : null))
+    ? (activeDraftPermission ??
+      (effectiveDraftPermissionMode && (!effectiveDraftPermissionBackend || effectiveDraftPermissionBackend === activeBackend)
+        ? effectiveDraftPermissionMode
+        : null))
     : null;
   const hasExplicitNewChatPermissionChoice =
     Boolean(explicitDraftPermissionMode) ||
@@ -4226,7 +4205,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     currentMode: permissionMode,
     threadPermissionRevision: rawThreadPermRev,
     hasExplicitNewChatChoice: hasExplicitNewChatPermissionChoice,
-    draft,
+    getDraft: getLiveDraft,
     updateDraft,
     composer,
     onRememberNewChat,
@@ -4241,7 +4220,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     currentMode: permissionMode,
     threadPermissionRevision: rawThreadPermRev,
     hasExplicitNewChatChoice: hasExplicitNewChatPermissionChoice,
-    draft,
+    getDraft: getLiveDraft,
     updateDraft,
     composer,
     onRememberNewChat,
@@ -4264,7 +4243,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         const choiceKey = resolveDraftPermissionChoiceKey({ scope: cur.authScope, backend: cur.backend, instanceId: cur.instanceId });
         setDraftPermissionChoices(prev => ({ ...prev, [choiceKey]: patch.permissionMode }));
         cur.updateDraft(prev => ({ ...prev, permissionMode: patch.permissionMode, permissionBackend: patch.permissionBackend }));
-        void cur.composer.saveDraft(null, { ...cur.draft, permissionMode: patch.permissionMode, permissionBackend: patch.permissionBackend }).catch(() => {});
+        void cur.composer
+          .saveDraft(null, { ...cur.getDraft(), permissionMode: patch.permissionMode, permissionBackend: patch.permissionBackend })
+          .catch(() => {});
       },
       rememberNewChat: patch => permissionContextRef.current.onRememberNewChat?.(patch),
       setThreadPermissionMode: (threadId, instanceId, mode) => permissionContextRef.current.composer.setThreadPermissionMode(threadId, instanceId, mode),
@@ -4415,14 +4396,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         : null,
     });
     if (!baseTarget) {
-      setLoadingSkills(false);
-      setSlashErrorMessage("");
       const isCodexProjectlessCreate = authenticated && creating && !readNonEmptyString(selectedProjectId) && activeBackend === "codex";
-      if (isCodexProjectlessCreate && codexGlobalSkillsRef.current.scope === authScope) {
-        setSlashItems(codexGlobalSkillsRef.current.items);
-      } else {
-        setSlashItems([]);
-      }
+      const nextItems = isCodexProjectlessCreate && codexGlobalSkillsRef.current.scope === authScope ? codexGlobalSkillsRef.current.items : [];
+      useWorkspaceAuxStore.getState().setSkills({ loading: false, errorMessage: "", items: nextItems });
       return;
     }
     const forceFromInvalidation = skillInvalidationRev !== lastLoadedInvalidationRevRef.current;
@@ -4433,31 +4409,36 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       ...(forceFromInvalidation ? { forceReload: true, background: false } : {}),
     };
     let cancelled = false;
-    setLoadingSkills(true);
-    setSlashErrorMessage("");
-    void composer
-      .loadSkills(target)
-      .then(snap => {
-        if (cancelled) return;
-        const rawSkills = snap.skills ?? [];
-        if (target.backend === "codex") {
-          codexGlobalSkillsRef.current = { scope: authScope, items: mapSkillCatalogToSlashItems(extractCodexGlobalSkills(rawSkills), "codex") };
-        }
-        setSlashItems(mapSkillCatalogToSlashItems(rawSkills, target.backend));
-        setSlashErrorMessage("");
-      })
-      .catch(error => {
-        if (!cancelled) {
-          // 按 6072e9be6 恢复（LP-0210）：旧位置 session-menu-controller.js:1839，Skill 读取失败时保留错误文案供斜杠菜单顶部提示，不隐藏底部内置命令。
-          setSlashItems([]);
-          setSlashErrorMessage(error instanceof Error && error.message ? error.message : "读取 Skill 列表失败");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSkills(false);
-      });
+    // 阶段 2-3：技能列表写入独立 useWorkspaceAuxStore，冷切首屏期间待正文落位后再拉取，彻底消除技能加载引起的根组件重算。
+    const cancelDeferred = runAfterMainFirstReveal(creating ? null : selectedThreadId, () => {
+      if (cancelled) return;
+      useWorkspaceAuxStore.getState().setSkills({ loading: true, errorMessage: "" });
+      void composer
+        .loadSkills(target)
+        .then(snap => {
+          if (cancelled) return;
+          const rawSkills = snap.skills ?? [];
+          if (target.backend === "codex") {
+            codexGlobalSkillsRef.current = { scope: authScope, items: mapSkillCatalogToSlashItems(extractCodexGlobalSkills(rawSkills), "codex") };
+          }
+          useWorkspaceAuxStore.getState().setSkills({ items: mapSkillCatalogToSlashItems(rawSkills, target.backend), errorMessage: "" });
+        })
+        .catch(error => {
+          if (!cancelled) {
+            // 按 6072e9be6 恢复（LP-0210）：旧位置 session-menu-controller.js:1839，Skill 读取失败时保留错误文案供斜杠菜单顶部提示，不隐藏底部内置命令。
+            useWorkspaceAuxStore.getState().setSkills({
+              items: [],
+              errorMessage: error instanceof Error && error.message ? error.message : "读取 Skill 列表失败",
+            });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) useWorkspaceAuxStore.getState().setSkills({ loading: false });
+        });
+    });
     return () => {
       cancelled = true;
+      cancelDeferred();
     };
   }, [
     activeBackend,
@@ -4506,7 +4487,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     nativeConnectionVersion,
     busySending: fastBusySending,
     hasPendingReceipt: fastHasPendingReceipt,
-    draft,
+    getDraft: getLiveDraft,
     updateDraft,
     composer,
     onReloadThread,
@@ -4523,7 +4504,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     nativeConnectionVersion,
     busySending: fastBusySending,
     hasPendingReceipt: fastHasPendingReceipt,
-    draft,
+    getDraft: getLiveDraft,
     updateDraft,
     composer,
     onReloadThread,
@@ -4548,7 +4529,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         const cur = fastContextRef.current;
         setDraftFastEnabled(enabled);
         cur.updateDraft(prev => ({ ...prev, draftFastMode: enabled }));
-        void cur.composer.saveDraft(null, { ...cur.draft, draftFastMode: enabled }).catch(() => {});
+        void cur.composer.saveDraft(null, { ...cur.getDraft(), draftFastMode: enabled }).catch(() => {});
       },
       onApplyThreadFast: (threadId, enabled) => setThreadFastOverride({ scope: fastContextRef.current.authScope, threadId, enabled }),
       onReloadModels: async forceReload => {
@@ -4628,6 +4609,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   );
 
   const [editingQueuedId, setEditingQueuedId] = useState<string | null>(null);
+  const applyingPromptOptDraftRef = useRef(false);
   const promptOptContextRef = useRef({
     authScope,
     authenticated,
@@ -4636,7 +4618,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     creating,
     selectedThreadId,
     editingQueuedId,
-    draft,
+    draft: getLiveDraft(),
     updateDraft,
     composer,
     readOnly,
@@ -4659,7 +4641,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     creating,
     selectedThreadId,
     editingQueuedId,
-    draft,
+    draft: getLiveDraft(),
     updateDraft,
     composer,
     readOnly,
@@ -4774,13 +4756,18 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           ...promptOptContextRef.current,
           draft: mergedDraft,
         };
-        promptOptContextRef.current.updateDraft(prev => ({
-          ...prev,
-          text: next.text,
-          skills: next.skills,
-          fileMentions: next.fileMentions,
-          inlineQuotes: next.inlineQuotes,
-        }));
+        applyingPromptOptDraftRef.current = true;
+        try {
+          promptOptContextRef.current.updateDraft(prev => ({
+            ...prev,
+            text: next.text,
+            skills: next.skills,
+            fileMentions: next.fileMentions,
+            inlineQuotes: next.inlineQuotes,
+          }));
+        } finally {
+          applyingPromptOptDraftRef.current = false;
+        }
       },
       loadBackgroundDraft: async draftKey => {
         const targetId = draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey;
@@ -4844,16 +4831,37 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   // 按 6072e9be6 恢复（LP-0537 / LP-0246）：旧位置 session-send-controller.js:879-885；
   // 统一委托 runner.syncView 基于按作用域隔离的 record.syncedHosts 与 baseSignature 检测用户改稿并取消在途优化，支持多会话并发切回。
   useEffect(() => {
+    if (explicitDraft) return;
+    return useComposerDraftStore.subscribe((state, prevState) => {
+      draftRef.current = state.draft;
+      promptOptContextRef.current = {
+        ...promptOptContextRef.current,
+        draft: state.draft,
+      };
+      if (applyingPromptOptDraftRef.current) return;
+      if (
+        state.rebindSeq !== prevState.rebindSeq ||
+        state.draft.text !== prevState.draft.text ||
+        state.draft.skills !== prevState.draft.skills ||
+        state.draft.fileMentions !== prevState.draft.fileMentions ||
+        state.draft.inlineQuotes !== prevState.draft.inlineQuotes
+      ) {
+        promptOptRunnerRef.current?.syncView();
+      }
+    });
+  }, [explicitDraft]);
+
+  useEffect(() => {
     promptOptRunnerRef.current?.syncView();
   }, [
     authScope,
     capabilities.promptOptimization,
     creating,
-    draft.fileMentions,
-    draft.inlineQuotes,
-    draft.skills,
-    draft.text,
     editingQueuedId,
+    explicitDraft?.fileMentions,
+    explicitDraft?.inlineQuotes,
+    explicitDraft?.skills,
+    explicitDraft?.text,
     params.draftRebindSeq,
     readOnly,
     selectedThreadId,
@@ -5114,14 +5122,15 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       const editorHandle = composerEditorHandleRef?.current;
       const liveSnapshot = editorHandle?.getSnapshot?.();
       const insertInline = editorHandle?.insertInlineQuote;
+      const currentDraft = getLiveDraft();
       applyComposerQuoteAction(raw, {
         canAdd: canAddQuoteNow,
         readOnly,
         creating,
         selectedProjectId,
         selectedThreadId,
-        existingTopQuotes: draft.quotes,
-        existingInlineQuotes: liveSnapshot ? liveSnapshot.inlineQuotes : draft.inlineQuotes,
+        existingTopQuotes: currentDraft.quotes,
+        existingInlineQuotes: liveSnapshot ? liveSnapshot.inlineQuotes : currentDraft.inlineQuotes,
         updateDraft,
         insertInlineQuote: insertInline ? quote => insertInline(quote) : undefined,
         expandComposer: () => params.onExpandComposerForQuote?.({ expandApproval: true }),
@@ -5137,19 +5146,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         showNotice,
       });
     },
-    [
-      canAddQuoteNow,
-      composerEditorHandleRef,
-      creating,
-      draft.inlineQuotes,
-      draft.quotes,
-      params,
-      readOnly,
-      selectedProjectId,
-      selectedThreadId,
-      showNotice,
-      updateDraft,
-    ],
+    [canAddQuoteNow, composerEditorHandleRef, creating, getLiveDraft, params, readOnly, selectedProjectId, selectedThreadId, showNotice, updateDraft],
   );
 
   const handleQuoteMessage = useCallback(
@@ -5262,9 +5259,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
   return {
     gitBranch,
-    slashItems,
-    loadingSkills,
-    slashErrorMessage,
+    slashItems: useWorkspaceAuxStore.getState().skills.items,
+    loadingSkills: false,
+    slashErrorMessage: "",
     fastMode,
     onToggleFastMode,
     promptOptimization,
@@ -5273,9 +5270,9 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     onCancelPromptOptimization,
     onUndoPromptOptimization,
     onSavePromptOptimizationSettings,
-    composerMetrics,
-    activeTurnDurationMs,
-    quotaSummary,
+    composerMetrics: null,
+    activeTurnDurationMs: null,
+    quotaSummary: null,
     onQuotaRefresh: loadQuota,
     editingQueued,
     queuedEditState: withdrawingQueued ? "starting" : editingQueued ? "editing" : "",
@@ -6620,45 +6617,6 @@ export function canSelectRelatedView(view: RelatedViewSelectionTarget | null | u
     return isClaudeTarget ? caps.claudeSessions === true : caps.antigravitySessions === true;
   }
   return caps.serviceSubagents === true;
-}
-
-function resolveActiveTurnDurationInfo(
-  composerMetrics: Readonly<Record<string, unknown>> | null | undefined,
-  threadTurns: readonly Readonly<Record<string, unknown>>[] | null | undefined,
-  isRunning: boolean,
-  opts: {
-    readonly thread?: Readonly<Record<string, unknown>> | null;
-    readonly compactionLocked?: boolean;
-    readonly now?: number;
-  } = {},
-): { readonly durationMs: number; readonly live: boolean } | null {
-  if (!composerMetrics) return null;
-  const enriched =
-    "turnDurationContext" in composerMetrics && composerMetrics.turnDurationContext
-      ? composerMetrics
-      : (enrichComposerMetricsWithTurnTimings(composerMetrics as Record<string, unknown>, threadTurns, {
-          isRunning,
-          thread: opts.thread ?? null,
-          compactionLocked: opts.compactionLocked === true,
-        }) as Readonly<Record<string, unknown>> | null);
-  const durationCtx = (enriched?.turnDurationContext ?? null) as {
-    readonly sameTurn: boolean;
-    readonly matchedTurn: Readonly<Record<string, unknown>> | null;
-    readonly running: boolean;
-    readonly passiveActive: boolean;
-    readonly passiveStartedAtMs: number | null;
-  } | null;
-  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
-  const computed = durationCtx
-    ? composerMetricsTurnDuration(durationCtx.matchedTurn, enriched, {
-        running: durationCtx.sameTurn && durationCtx.running,
-        passiveActive: durationCtx.passiveActive,
-        passiveStartedAtMs: durationCtx.passiveStartedAtMs,
-        now,
-      })
-    : composerMetricsTurnDuration(null, enriched ?? composerMetrics, { now });
-  if (!computed || !isValidNonNegativeNumber(computed.durationMs)) return null;
-  return { durationMs: computed.durationMs, live: Boolean(computed.live) };
 }
 
 /**

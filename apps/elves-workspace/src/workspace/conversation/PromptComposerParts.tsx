@@ -1,5 +1,5 @@
 import { showToast } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { session as coreSession } from "../../protocol/core/state";
 import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import { useSessionStore } from "../../stores/sessionStore";
@@ -604,6 +604,42 @@ export function usePromptComposerEditorRuntime(params: {
 
   usePromptOptimizationSlashReset(props.promptOptimization, text.length, handlers.resetSlashSuppression, handlers.setCaretPos);
 
+  // ProseMirror 在同一按键下会先随 onDocChanged 同步上报选区，随后浏览器 selectionchange 再以完全相同的选区回调一次；
+  // 去重同值选区回调，避免每次按键白白触发第二次 PromptComposer 重渲染。
+  const lastSelectionStateRef = useRef<{
+    readonly caretOffset: number;
+    readonly selectionEnd: number;
+    readonly empty: boolean;
+    readonly minStart: number | null;
+    readonly tokenOffsetsKey: string;
+  } | null>(null);
+  const lastSelectionHandlerRef = useRef(handlers.handleSelectionChanged);
+  useLayoutEffect(() => {
+    lastSelectionHandlerRef.current = handlers.handleSelectionChanged;
+    if (lastSelectionStateRef.current && lastSelectionStateRef.current.caretOffset !== handlers.caretPos) {
+      lastSelectionStateRef.current = null;
+    }
+  });
+  const handleDeduplicatedSelectionChanged = useCallback((info: Parameters<typeof handlers.handleSelectionChanged>[0]) => {
+    const selectionEnd = typeof info.selectionEnd === "number" ? info.selectionEnd : info.caretOffset;
+    const empty = info.empty !== false;
+    const minStart = typeof info.minStart === "number" && Number.isFinite(info.minStart) ? info.minStart : null;
+    const tokenOffsetsKey = info.tokenOffsets && info.tokenOffsets.size > 0 ? Array.from(info.tokenOffsets).join(",") : "";
+    const prev = lastSelectionStateRef.current;
+    if (
+      prev &&
+      prev.caretOffset === info.caretOffset &&
+      prev.selectionEnd === selectionEnd &&
+      prev.empty === empty &&
+      prev.minStart === minStart &&
+      prev.tokenOffsetsKey === tokenOffsetsKey
+    ) {
+      return;
+    }
+    lastSelectionStateRef.current = { caretOffset: info.caretOffset, selectionEnd, empty, minStart, tokenOffsetsKey };
+    lastSelectionHandlerRef.current(info);
+  }, []);
+
   // 按 6072e9be6 恢复（LP-0188 / LP-0064）：ProseMirror 生命周期受业务禁用态及队列取回 starting 约束，硬离线与压缩中队列编辑保持可编辑不踢焦。
   const { pmMounted, pmHandleRef } = useProseMirrorLifecycle({
     pmHostRef,
@@ -620,7 +656,7 @@ export function usePromptComposerEditorRuntime(params: {
     getCurrentProjectId: () => props.selectedProjectId ?? "",
     onTextChange,
     onEditorSnapshotSync: props.onEditorSnapshotSync,
-    onSelectionChanged: handlers.handleSelectionChanged,
+    onSelectionChanged: handleDeduplicatedSelectionChanged,
     onKeydown: handlers.handleProseMirrorKeyDown,
     onCompositionStart: () => {
       handlers.handleCompositionStart();

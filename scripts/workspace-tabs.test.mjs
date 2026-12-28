@@ -6901,10 +6901,14 @@ describe("LPK-reader-p1-07: 任务身份守卫、标签右键菜单、并发无�
     assert.equal(p1.orderedTimings.find(([k]) => k === "本轮耗时")?.[1], "4s");
     assert.equal(p2.orderedTimings.find(([k]) => k === "本轮耗时")?.[1], "9s");
 
-    // 校验 WorkspaceRootApp 透传 activeTurnDurationMs 与旧需求注释恢复
-    const rootSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    // 校验 ConversationDockStage 实时驱动 activeTurnDurationMs 与旧需求注释恢复（阶段 2-3 已下沉出 WorkspaceRootApp）
+    const dockSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
     const auxSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
-    assert.match(rootSrc, /activeTurnDurationMs:\s*aux\.activeTurnDurationMs/, "WorkspaceRootApp 必须透传 aux.activeTurnDurationMs");
+    assert.match(
+      dockSrc,
+      /activeTurnDurationMs:\s*useMainAux\s*\?\s*\(activeTurnDurationInfo\?\.durationMs\s*\?\?\s*null\)\s*:\s*props\.activeTurnDurationMs/,
+      "ConversationDockStage 必须实时驱动并透传 activeTurnDurationMs",
+    );
     assert.match(auxSrc, /主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）/, "必须恢复 C3-0080 用户要求注释");
   });
 

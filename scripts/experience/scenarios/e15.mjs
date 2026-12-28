@@ -93,48 +93,62 @@ if (!isMainThread && workerData?.kind === "e15-compiler-worker") {
   parentPort.postMessage(scanCompilerBailoutsChunk(workerData.files, workerData.root, babel, plugin));
 }
 
+// 阶段 2（2-5 / A2-1）要求：以下 5 个核心渲染文件 React Compiler 未优化函数数必须清零且永不回退。
+const STAGE2_ZERO_BAILOUT_FILES = [
+  "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx",
+  "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx",
+  "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx",
+  "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx",
+  "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx",
+];
+
 async function countCompilerBailouts(root, gitRoot = REPO_ROOT) {
   const pkgPath = resolveBabelPkgPath(root, gitRoot);
   const files = [...collectTsFiles(path.join(root, "apps", "elves-workspace", "src")), ...collectTsFiles(path.join(root, "packages", "elves-ui", "src"))];
+  const relSet = new Set(files.map(f => path.relative(root, f).replaceAll("\\", "/")));
+  const missingCoreFiles = STAGE2_ZERO_BAILOUT_FILES.filter(rel => !relSet.has(rel));
   const workerCount = Math.min(8, Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length), files.length);
+  let rawFailed;
   if (workerCount <= 1) {
     const req = createRequire(pkgPath);
-    const failed = new Set(scanCompilerBailoutsChunk(files, root, req("@babel/core"), req("babel-plugin-react-compiler")));
-    return { bailouts: failed.size, fileCount: files.length };
+    rawFailed = scanCompilerBailoutsChunk(files, root, req("@babel/core"), req("babel-plugin-react-compiler"));
+  } else {
+    const chunks = Array.from({ length: workerCount }, () => []);
+    files.forEach((f, idx) => chunks[idx % workerCount].push(f));
+    const parts = await Promise.all(
+      chunks.map(
+        chunk =>
+          new Promise((resolve, reject) => {
+            const w = new Worker(new URL(import.meta.url), {
+              execArgv: [],
+              workerData: { kind: "e15-compiler-worker", files: chunk, root, pkgPath },
+            });
+            let settled = false;
+            w.once("message", msg => {
+              settled = true;
+              resolve(msg);
+            });
+            w.once("error", err => {
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+            });
+            w.once("exit", code => {
+              if (!settled) {
+                settled = true;
+                if (code === 0) resolve([]);
+                else reject(new Error(`E15 compiler worker 退出异常（code=${code}）`));
+              }
+            });
+          }),
+      ),
+    );
+    rawFailed = parts.flat();
   }
-  const chunks = Array.from({ length: workerCount }, () => []);
-  files.forEach((f, idx) => chunks[idx % workerCount].push(f));
-  const parts = await Promise.all(
-    chunks.map(
-      chunk =>
-        new Promise((resolve, reject) => {
-          const w = new Worker(new URL(import.meta.url), {
-            execArgv: [],
-            workerData: { kind: "e15-compiler-worker", files: chunk, root, pkgPath },
-          });
-          let settled = false;
-          w.once("message", msg => {
-            settled = true;
-            resolve(msg);
-          });
-          w.once("error", err => {
-            if (!settled) {
-              settled = true;
-              reject(err);
-            }
-          });
-          w.once("exit", code => {
-            if (!settled) {
-              settled = true;
-              if (code === 0) resolve([]);
-              else reject(new Error(`E15 compiler worker 退出异常（code=${code}）`));
-            }
-          });
-        }),
-    ),
-  );
-  const failed = new Set(parts.flat());
-  return { bailouts: failed.size, fileCount: files.length };
+  const failed = new Set(rawFailed);
+  const coreBailoutList = [...failed].filter(loc => STAGE2_ZERO_BAILOUT_FILES.some(f => loc.startsWith(`${f}:`))).sort();
+  return { bailouts: failed.size, fileCount: files.length, coreBailoutList, missingCoreFiles };
 }
 
 function stripStringsAndComments(source) {
@@ -382,19 +396,25 @@ export async function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) 
       }),
     );
   } else {
-    const { bailouts, fileCount } = await countCompilerBailouts(root, gitRoot);
+    const { bailouts, fileCount, coreBailoutList, missingCoreFiles } = await countCompilerBailouts(root, gitRoot);
     const lim = limits["E15.compilerBailouts"];
+    const limCore = limits["E15.coreFileBailouts"];
+    const unmeasuredReasons = [];
+    if (fileCount === 0) unmeasuredReasons.push("扫描目录中未找到 TS/TSX 文件");
+    if (missingCoreFiles.length > 0) unmeasuredReasons.push(`缺少核心编译优化受控文件：${missingCoreFiles.join("、")}`);
+    if (typeof limCore !== "number" || !Number.isFinite(limCore)) unmeasuredReasons.push("缺少有效的上限配置 E15.coreFileBailouts");
     results.push(
       makeCheckResult({
         id: "E15",
         target: "compiler-bailouts",
         device: "静态",
-        passed: bailouts <= lim,
-        unmeasuredReasons: fileCount === 0 ? ["扫描目录中未找到 TS/TSX 文件"] : [],
-        preconditions: { scannedDirs: compilerDirs, fileCount },
-        value: bailouts,
-        limit: lim,
-        summary: `未优化函数 ${bailouts}（上限 ${lim}）`,
+        passed: bailouts <= lim && typeof limCore === "number" && coreBailoutList.length <= limCore,
+        unmeasuredReasons,
+        preconditions: { scannedDirs: compilerDirs, fileCount, checkedCoreFiles: STAGE2_ZERO_BAILOUT_FILES.length },
+        value: { total: bailouts, coreFiles: coreBailoutList.length },
+        limit: { total: lim, coreFiles: limCore },
+        details: coreBailoutList,
+        summary: `未优化函数 ${bailouts}（上限 ${lim}），5 个核心文件未优化 ${coreBailoutList.length}（上限 ${limCore ?? "未定"}）`,
         rerunCmd: "npm run experience:check -- --only E15",
       }),
     );

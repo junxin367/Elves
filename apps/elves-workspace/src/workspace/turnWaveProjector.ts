@@ -23,6 +23,8 @@ type WaveContentPart =
       readonly steps: readonly ActivityStepItem[];
       readonly entries: readonly ActivityBodyEntry[];
       readonly collapsible: boolean;
+      /** 这一轮还没有步骤，只显示“已处理 / 用时”这一行 */
+      readonly summaryOnly?: boolean;
       historyLoad?: { readonly turnId: string; readonly cursor: string };
     }
   | { readonly kind: "historyGap" };
@@ -487,10 +489,17 @@ function projectSingleWaveSegment(
     }
   }
 
+  // 用户 12-27 要求：同一段正文在执行过程中不能上下移动。“已处理 / 用时”这一行从“正在思考”开始到回合结束一直都在，没有步骤时也留着；
+  // 否则先说话、再调用命令的回合会突然插进这一行，把正文压低 47px。Claude 写完到确认结束之间约 0.1 秒，回答状态是 unknown、还算不出用时，这时也不能消失再出现。
+  const answerUnsettled = finalItem?.status === "unknown";
+  if (finalItem && waveIndex === 0 && (timing.live || timing.durationMs != null || answerUnsettled) && !content.some(part => part.kind === "activity")) {
+    content.push({ kind: "activity", steps: [], entries: [], collapsible: false, summaryOnly: true });
+  }
+
   const activityParts = content.filter((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
   const pureReconnecting = deps.isPureReconnectingBeforeReply(activityParts, waveFinalIndex, hasHistoryLoad && historyGapTarget >= 0, waveAwaitingClaude);
   // 阶段 0.6-6（P8）：被引导截断或停止、没有最终回答（不可折叠）的过程若实在算不出用时，不显示用时摘要，绝不兜底显示“1秒”。
-  const hideUncomputableDurationSummary = !timing.live && timing.durationMs == null && !timing.summaryLabel && !waveCollapsible;
+  const hideUncomputableDurationSummary = !timing.live && timing.durationMs == null && !timing.summaryLabel && !waveCollapsible && !answerUnsettled;
   const rawHeaderPart = pureReconnecting || hideUncomputableDurationSummary ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
   // 多波次非首波且尚无任何步骤的纯 pending-thinking 空占位保持无摘要头（与双层引导转正前同构，避免原地晋升时突然弹出整轮耗时行引起纵向跳动）。
   const headerPart = rawHeaderPart && waveIndex > 0 && rawHeaderPart.entries.length === 0 && !rawHeaderPart.historyLoad ? undefined : rawHeaderPart;
@@ -538,13 +547,24 @@ function projectSingleWaveSegment(
       activityOwnsLiveTail: ownsLiveTail,
       ...(deferWorkingBelow ? { activityDeferWorkingBelow: true } : {}),
       ...(reserveTrailingWorkSlot ? { activityReserveTrailingWorkSlot: true } : {}),
+      ...(part.summaryOnly ? { activitySummaryOnly: true } : {}),
       ...(part.historyLoad ? { activityHistoryLoad: part.historyLoad } : {}),
     });
   }
 
   if (finalItem) {
     const canForkTurn = isLastWave ? deps.computeCanForkForFinalItem(finalItem) : undefined;
-    outItems.push(deps.projectAssistantMessageItem(finalItem, waveRunning, canForkTurn));
+    const answer = deps.projectAssistantMessageItem(finalItem, waveRunning, canForkTurn);
+    // 第一个字画出来之前，“正在思考”留在原位；上面已经有步骤行时那一行自己会写“正在思考”，这里不能再多出一行（会闪 2 帧）
+    const above = content.at(-1);
+    const thinkingLine = !waveRunning
+      ? null
+      : !above || above.kind === "item"
+        ? "after-user"
+        : above.kind === "activity" && above.summaryOnly
+          ? "after-summary"
+          : null;
+    outItems.push(thinkingLine ? { ...answer, thinkingLine } : answer);
     for (const trailing of afterFinalEvents) {
       if (trailing.type === "error") outItems.push(deps.projectInlineErrorItem(trailing));
       else {

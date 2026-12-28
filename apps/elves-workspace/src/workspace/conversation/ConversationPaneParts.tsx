@@ -16,7 +16,7 @@ import {
   subscribeGoalStatusChanged,
 } from "../../protocol/goal/status";
 import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
-import { useThreadLiveStore } from "../../stores/threadLiveStore";
+import { useThreadSkillInstanceId } from "../../stores/threadStructure";
 import { MessageRowContentLayers, type MessageRowProps, hasVisibleUserMessageBody } from "./ConversationMessageRow";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import { findTranscriptMessageNode } from "./ConversationPaneScrollHelpers";
@@ -120,7 +120,7 @@ export function buildRetryMarkdownMediaAsset(
 export function useMessageBubbleBindings(rowProps: MessageRowProps, isUser: boolean) {
   const { item } = rowProps;
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-  const threadRecord = useThreadLiveStore(state => (rowProps.pane.threadId ? (state.byThreadId[rowProps.pane.threadId]?.thread ?? null) : null));
+  const threadInstanceId = useThreadSkillInstanceId(rowProps.pane.threadId, isUser);
   const questionReplies = item.questionReplies ?? [];
   const hasVisibleBody = isUser ? hasVisibleUserMessageBody(item) : item.text.trim().length > 0 || questionReplies.length > 0;
   const remoteImages = item.remoteImages as readonly RemoteImageAssetLike[] | undefined;
@@ -157,7 +157,7 @@ export function useMessageBubbleBindings(rowProps: MessageRowProps, isUser: bool
   );
   return {
     bubbleRef,
-    threadRecord,
+    threadInstanceId,
     questionReplies,
     hasVisibleBody,
     remoteImages,
@@ -579,13 +579,15 @@ export function usePaneMediaAndJumpActions({
   localScrollAnchorRef,
   scrollToItemRef,
   lightboxTriggerRef,
+  onCaptureLightboxTrigger,
 }: {
   readonly props: ConversationPaneProps;
   readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
   readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
   readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
   readonly scrollToItemRef: React.RefObject<((itemId: string) => boolean) | null>;
-  readonly lightboxTriggerRef: React.RefObject<HTMLElement | null>;
+  readonly lightboxTriggerRef?: React.RefObject<HTMLElement | null>;
+  readonly onCaptureLightboxTrigger?: (el: HTMLElement | null) => void;
 }) {
   // 按 6072e9be6 恢复（LP-0753）：旧位置 assets/harness/markdown-renderer.js:1285 & workspace-preview.js:299-301
   // 打开共享图片/Mermaid 灯箱前捕获触发元素（优先显式 trigger，如 .mermaid-diagram-trigger），供关闭后归还焦点。
@@ -599,19 +601,22 @@ export function usePaneMediaAndJumpActions({
         typeof document !== "undefined" && document.activeElement instanceof HTMLElement && document.activeElement !== document.body
           ? document.activeElement
           : null;
-      lightboxTriggerRef.current = explicitTrigger ?? activeTrigger;
+      const captured = explicitTrigger ?? activeTrigger;
+      if (lightboxTriggerRef) lightboxTriggerRef.current = captured;
+      onCaptureLightboxTrigger?.(captured);
       basePreviewMarkdownMedia(target);
     },
-    [basePreviewMarkdownMedia, lightboxTriggerRef],
+    [basePreviewMarkdownMedia, lightboxTriggerRef, onCaptureLightboxTrigger],
   );
   const handleOpenMediaImageWithTrigger = useCallback(
     (asset: Parameters<typeof baseOpenMediaImage>[0], allMedia: Parameters<typeof baseOpenMediaImage>[1]) => {
       if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
-        lightboxTriggerRef.current = document.activeElement;
+        if (lightboxTriggerRef) lightboxTriggerRef.current = document.activeElement;
+        onCaptureLightboxTrigger?.(document.activeElement);
       }
       baseOpenMediaImage(asset, allMedia);
     },
-    [baseOpenMediaImage, lightboxTriggerRef],
+    [baseOpenMediaImage, lightboxTriggerRef, onCaptureLightboxTrigger],
   );
   // 按 6072e9be6 恢复（LP-0653、LP-0656）：统一引用定位与 10 项降级反馈引擎（覆盖已发送顶部胶囊、气泡内行内短引用与编辑区预览定位）
   const {

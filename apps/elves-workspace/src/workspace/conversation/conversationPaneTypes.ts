@@ -71,6 +71,8 @@ export interface ForkSourceInfo {
 export interface ConversationPaneProps extends Partial<ConversationDockStageOptionalExtras> {
   /** 多实例会话面板权威身份（main / side / subagent + bindingEpoch + capabilities） */
   readonly pane: ConversationPaneIdentity;
+  /** 侧边、子智能体会话的正文此刻看得见（主会话由保活池判断，不用传）。false 时正文停在原样，不逐字、不渐显，切回时直接显示全部内容 */
+  readonly contentVisible?: boolean;
   /** 已对账的会话正文消息列表 */
   readonly items: readonly TranscriptItem[];
   /** 窗口化历史双模式（LIVE_TAIL / DETACHED），DETACHED 下显式抑制自动已读并展示「返回最新消息」浮条 */
@@ -209,6 +211,21 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
   readonly scheduledMessages?: readonly ScheduledMessageItem[];
+  /** 阶段 2-3：主面板直接传入定时消息控制器，由停靠区自行订阅当前会话的定时消息，不再牵动根组件重算。 */
+  readonly scheduledMessagesController?: {
+    readonly getItemsForThread: (threadId: string | null) => readonly ScheduledMessageItem[];
+    readonly subscribe: (listener: () => void) => () => void;
+  } | null;
+  /** 阶段 2-3：主面板启用独立附属状态订阅（技能列表、指标、额度、后台任务），避免附属信息更新触发根组件整页重算。 */
+  readonly useMainAuxStore?: boolean;
+  /** 阶段 2-3：主面板停靠区独立计算后台任务指示态所需的最小上下文。 */
+  readonly mainBackgroundTasksContext?: {
+    readonly enabled: boolean;
+    readonly thread: Readonly<Record<string, unknown>> | null;
+    readonly sessionCapabilities: Readonly<Record<string, unknown>> | null;
+    readonly sideMenuOwnerThreadId: string | null;
+    readonly hideQuotaSummary?: boolean;
+  } | null;
   readonly supportsScheduled?: boolean;
   readonly hasPendingRequests?: boolean;
   readonly onEditScheduledMessage?: (item: ScheduledMessageItem) => void;
@@ -336,6 +353,9 @@ export interface ActivityGroupProps {
   readonly compacting?: boolean;
   readonly deferWorkingBelow?: boolean;
   readonly reserveTrailingWorkSlot?: boolean;
+  readonly summaryOnly?: boolean;
+  /** 所属会话面板当前是否前台可见；供展开态流式思考透传给平滑出字，后台隐藏槽自动停跑 */
+  readonly paneActive?: boolean;
   readonly historyLoad?: ActivityHistoryLoadMeta | null;
   readonly anyHistoryLoading?: boolean;
   readonly isLoadingOlder?: boolean;

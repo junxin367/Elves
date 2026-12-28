@@ -136,3 +136,28 @@ export function useMainFirstGateDeferred(parentThreadId: string | null | undefin
   const normalizedParent = typeof parentThreadId === "string" ? parentThreadId.trim() : "";
   return !normalizedParent || normalizedParent === snap.pendingThreadId;
 }
+
+/**
+ * 阶段 2-3：在非渲染期等待主会话首屏落位（或 200ms 超时兜底）后再执行附属加载任务；
+ * 若当前未处于冷切首屏等待窗口则立即同步执行。返回取消函数，零根组件重渲染。
+ */
+export function runAfterMainFirstReveal(
+  parentThreadId: string | null | undefined,
+  task: () => void,
+  gate: MainSessionRevealGate = mainSessionRevealGate,
+): () => void {
+  if (!gate.isDeferringSecondaryFor(parentThreadId)) {
+    task();
+    return () => {};
+  }
+  let cancelled = false;
+  const unsubscribe = gate.subscribe(() => {
+    if (cancelled || gate.isDeferringSecondaryFor(parentThreadId)) return;
+    unsubscribe();
+    task();
+  });
+  return () => {
+    cancelled = true;
+    unsubscribe();
+  };
+}

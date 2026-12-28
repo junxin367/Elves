@@ -2531,8 +2531,10 @@ class WorkspaceEventsBridgeImpl {
   /** 历史写进正文以后调用：把先存着的增量按偏移接上。返回 true 表示还有接不上的，需要再读一次。 */
   replayHeldDeltas = (threadId: string): boolean => {
     let unresolved = false;
-    for (const [key, held] of [...this.heldDeltas]) {
+    for (const [key, allHeld] of [...this.heldDeltas]) {
       if (!key.startsWith(`${threadId}:`)) continue;
+      // 编辑消息后被换掉的旧轮次不再接增量：继续回放会把它重新建出来，或者一直接不上、每 1.5 秒重读一次历史。
+      const held = allHeld.filter(one => !isTurnIdEvictedByEdit(threadId, one.turnId));
       const itemId = key.slice(threadId.length + 1);
       let turns: readonly ThreadTurnRecord[] = this.threadLiveStore.getState().byThreadId[threadId]?.turns ?? [];
       let done = 0;

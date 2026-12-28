@@ -1062,7 +1062,7 @@ test("7. 源码与清理守卫：零 WASM、零行内 style=、已删自写模�
   // 7d. MarkdownView.tsx 源码守卫：仅 DOMPurify 输出用 dangerouslySetInnerHTML；代码块用纯 DOM createElement + textContent；无静态 mermaid；单一惰性初始化
   const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
   assert.match(mdViewSrc, /computeMarkdownEngineConfigSignature/, "MarkdownView 必须基于语义配置签名防误重建");
-  assert.match(mdViewSrc, /engineSignatureRef/, "MarkdownView 必须复用首挂载引擎消除双实例化");
+  assert.match(mdViewSrc, /MARKDOWN_SESSIONS_BY_TOKEN[\s\S]*?engineSignature/, "MarkdownView 必须复用首挂载引擎消除双实例化");
   assert.match(mdViewSrc, /document\.createElement\("span"\)/, "代码块高亮必须使用纯 DOM API 创建 span");
   assert.match(mdViewSrc, /span\.textContent\s*=/, "代码块高亮必须仅用 textContent 写入文本");
   assert.doesNotMatch(mdViewSrc, /^\s*import\s+.*mermaid/im, "MarkdownView 严禁静态导入 mermaid");
@@ -2623,7 +2623,8 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，阶段 1 返工 F3：挂载有字即一次全显打底，空挂载平滑出字）
   assert.match(streamPacerStoreSrc, /export function useOnDemandStreamPacedText\(/);
   assert.match(streamPacerStoreSrc, /resolveStreamPacerInitialSyncAction\(/);
-  assert.match(streamPacerStoreSrc, /seedIfNew:\s*action\s*===\s*"seed_existing"/);
+  assert.match(streamPacerStoreSrc, /shouldSeedStreamPacerOnSync\(/);
+  assert.match(streamPacerStoreSrc, /if\s*\(\s*action\s*===\s*"seed_existing"\s*\)\s*return\s*true;/);
   assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
 });
 

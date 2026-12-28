@@ -1,6 +1,8 @@
 // Elves 工作区核心会话停靠态复位、相关能力与业务只读纯 TS 辅助模块。
 // 零 DOM、零 React 依赖，由 conversationCoreModel.ts 全量 re-export 保持向后兼容。
 
+import { isValidNonNegativeNumber } from "../../../../../assets/harness/format.js";
+import { composerMetricsTurnDuration, enrichComposerMetricsWithTurnTimings } from "../../protocol/composer/metrics";
 import type { ConversationBackend } from "./conversationCoreModel";
 
 export type MessageSendStatus = "idle" | "sending" | "guiding" | "queued" | "unknown" | "failed" | "confirmed" | "native_received";
@@ -188,4 +190,47 @@ export function evaluateComposerBusinessReadOnly({
     t?.readOnly === true ||
     isThreadReadOnly(id)
   );
+}
+
+/**
+ * 阶段 2-3 共用纯函数：按当前活跃轮次与运行态计算实时本轮耗时及是否处于跳秒活跃态，
+ * 供 `useWorkspaceRootAux` 与 `ConversationDockStage` 共用，避免重复实现并把每秒跳秒下沉出根组件。
+ */
+export function resolveActiveTurnDurationInfo(
+  composerMetrics: Readonly<Record<string, unknown>> | null | undefined,
+  threadTurns: readonly Readonly<Record<string, unknown>>[] | null | undefined,
+  isRunning: boolean,
+  opts: {
+    readonly thread?: Readonly<Record<string, unknown>> | null;
+    readonly compactionLocked?: boolean;
+    readonly now?: number;
+  } = {},
+): { readonly durationMs: number; readonly live: boolean } | null {
+  if (!composerMetrics) return null;
+  const enriched =
+    "turnDurationContext" in composerMetrics && composerMetrics.turnDurationContext
+      ? composerMetrics
+      : (enrichComposerMetricsWithTurnTimings(composerMetrics as Record<string, unknown>, threadTurns, {
+          isRunning,
+          thread: opts.thread ?? null,
+          compactionLocked: opts.compactionLocked === true,
+        }) as Readonly<Record<string, unknown>> | null);
+  const durationCtx = (enriched?.turnDurationContext ?? null) as {
+    readonly sameTurn: boolean;
+    readonly matchedTurn: Readonly<Record<string, unknown>> | null;
+    readonly running: boolean;
+    readonly passiveActive: boolean;
+    readonly passiveStartedAtMs: number | null;
+  } | null;
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
+  const computed = durationCtx
+    ? composerMetricsTurnDuration(durationCtx.matchedTurn, enriched, {
+        running: durationCtx.sameTurn && durationCtx.running,
+        passiveActive: durationCtx.passiveActive,
+        passiveStartedAtMs: durationCtx.passiveStartedAtMs,
+        now,
+      })
+    : composerMetricsTurnDuration(null, enriched ?? composerMetrics, { now });
+  if (!computed || !isValidNonNegativeNumber(computed.durationMs)) return null;
+  return { durationMs: computed.durationMs, live: Boolean(computed.live) };
 }

@@ -7,6 +7,8 @@ import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { SettingsPageProps } from "../pages/settings/index";
 import { setActiveRoute as setCoreActiveRoute } from "../protocol/core/state";
+import { type SidebarState, useSessionStore } from "../stores/sessionStore";
+import { useMainConnectionIndicator, useMainSideMenuState } from "../stores/workspaceAuxStore";
 import { resolveContextMenuQuoteAction } from "./conversation/composerFileMentions";
 import type { TranscriptItem } from "./conversation/conversationModel";
 import type { MessageQuoteSelectionPayload } from "./conversation/conversationPaneTypes";
@@ -403,7 +405,15 @@ export interface WorkspaceAppProps {
   readonly activeRoute?: MainNavRouteId;
   readonly onSelectRoute?: (routeId: MainNavRouteId) => void;
   /** 侧栏属性 */
-  readonly sidebar: Omit<WorkspaceSidebarProps, "platform" | "activeRoute" | "panelPushController">;
+  readonly sidebar: Omit<WorkspaceSidebarProps, "platform" | "activeRoute" | "panelPushController"> & {
+    /** 阶段 2-3：由侧栏直接订阅 useSessionStore(s => s.sidebar)，避免侧栏变化触发根组件与正文整页重算。 */
+    readonly subscribeSessionSidebar?: boolean;
+    readonly projectSessionSidebar?: (raw: SidebarState | null) => {
+      readonly groups: WorkspaceSidebarProps["groups"];
+      readonly recentThreads: WorkspaceSidebarProps["recentThreads"];
+      readonly pinnedThreads: WorkspaceSidebarProps["pinnedThreads"];
+    };
+  };
   /** 主对话面板属性 */
   readonly conversation: ConversationPaneProps;
   /** 右侧多标签工作区阅读器属性（可选） */
@@ -426,13 +436,19 @@ export interface WorkspaceAppProps {
   /** 新建会话发送已受理刚切入时的会话 ID（驱动顶栏图标、过渡标题与路径 260ms 纯原地透明度淡入） */
   readonly handoverEnteringThreadId?: string | null;
   /** 顶栏网络延迟探测指示器状态（#connection-state） */
-  readonly connectionIndicator?: WorkspaceConnectionIndicatorState;
+  readonly connectionIndicator?: WorkspaceConnectionIndicatorState & {
+    /** 阶段 2-3：顶栏延迟按钮直连 useWorkspaceAuxStore，RTT/probing 变更不再触发根组件重算。 */
+    readonly subscribeMainAuxStore?: boolean;
+  };
   /** 顶栏 Open in 拆分按钮组状态（位于会话菜单左侧，仅本机桌面非只读且外部占用不隐藏） */
   readonly openIn?: WorkspaceOpenInState;
   /** 顶栏会话菜单状态（#open-session-tools） */
   readonly sessionTools?: WorkspaceSessionToolsState;
   /** 顶栏完整会话主菜单（SideSessionMenu，对齐 6072e9be6 session-menu.js） */
-  readonly sideSessionMenu?: SideSessionMenuProps;
+  readonly sideSessionMenu?: SideSessionMenuProps & {
+    /** 阶段 2-3：会话菜单直接订阅 useWorkspaceAuxStore 关联会话快照，避免关联会话/后台任务返回触发根组件重算。 */
+    readonly subscribeMainAuxStore?: boolean;
+  };
   /** 关联会话整页顶栏附加项（思考深度 UI-004 / 只读子智能体徽章 / 返回） */
   readonly relatedHeader?: RelatedSessionHeaderState | null;
   /** 关联整页由全屏侧边创建等待页原地接替时标记 prepared，抑制二次重复滑入（对齐 6072e9be6 layout.css:68） */
@@ -453,6 +469,60 @@ export interface WorkspaceSideMenuRenderState {
   readonly mountSideSessionMenu: boolean;
   readonly covered: boolean;
   readonly hideTriggerButton: boolean;
+}
+
+/** 阶段 2-3：侧栏直连 useSessionStore(s => s.sidebar)，流式/后台 remote/sidebarChanged 仅更新侧栏自身。 */
+function ConnectedWorkspaceSidebar(
+  props: WorkspaceSidebarProps & {
+    readonly subscribeSessionSidebar?: boolean;
+    readonly projectSessionSidebar?: (raw: SidebarState | null) => {
+      readonly groups: WorkspaceSidebarProps["groups"];
+      readonly recentThreads: WorkspaceSidebarProps["recentThreads"];
+      readonly pinnedThreads: WorkspaceSidebarProps["pinnedThreads"];
+    };
+  },
+) {
+  const { subscribeSessionSidebar, projectSessionSidebar, ...rest } = props;
+  const useLiveSidebar = subscribeSessionSidebar === true && typeof projectSessionSidebar === "function";
+  const rawSidebar = useSessionStore(state => (useLiveSidebar ? state.sidebar : null));
+  const projected = useMemo(() => (useLiveSidebar ? projectSessionSidebar(rawSidebar) : null), [projectSessionSidebar, rawSidebar, useLiveSidebar]);
+  if (projected) {
+    return <WorkspaceSidebar {...rest} groups={projected.groups} recentThreads={projected.recentThreads} pinnedThreads={projected.pinnedThreads} />;
+  }
+  return <WorkspaceSidebar {...rest} />;
+}
+
+/** 阶段 2-3：顶栏会话菜单直连 useWorkspaceAuxStore，关联会话与后台任务更新不再触发根组件整页重算。 */
+function ConnectedSideSessionMenu(props: SideSessionMenuProps & { readonly subscribeMainAuxStore?: boolean }) {
+  const { subscribeMainAuxStore, ...rest } = props;
+  const useAux = subscribeMainAuxStore === true;
+  const auxMenu = useMainSideMenuState(useAux);
+  if (!useAux) return <SideSessionMenu {...rest} />;
+  const ownerId = rest.ownerThreadId ?? null;
+  const matchedSnapshot = ownerId && auxMenu.snapshot?.threadId === ownerId ? auxMenu.snapshot : (rest.snapshot ?? null);
+  const matchedPrevSnapshot = ownerId && auxMenu.prevSnapshot?.threadId === ownerId ? auxMenu.prevSnapshot : (matchedSnapshot ?? rest.previousSnapshot ?? null);
+  const matchedError = ownerId && auxMenu.ownerThreadId === ownerId ? auxMenu.backgroundListError : (rest.backgroundListError ?? "");
+  return <SideSessionMenu {...rest} snapshot={matchedSnapshot} previousSnapshot={matchedPrevSnapshot} backgroundListError={matchedError} />;
+}
+
+/** 阶段 2-3：顶栏网络延迟按钮直连 useWorkspaceAuxStore，避免每次请求 RTT 探测引发根组件整页重算。 */
+function ConnectedConnectionStateButton({ state }: { readonly state: WorkspaceConnectionIndicatorState & { readonly subscribeMainAuxStore?: boolean } }) {
+  const useAux = state.subscribeMainAuxStore === true;
+  const live = useMainConnectionIndicator(useAux);
+  if (!useAux || !live) return <ConnectionStateButton state={state} />;
+  return (
+    <ConnectionStateButton
+      state={{
+        ...state,
+        connected: live.connected,
+        connecting: live.connecting,
+        reconnecting: live.reconnecting,
+        rttMs: live.rttMs,
+        probing: live.probing,
+        ...(live.channels ? { channels: live.channels } : {}),
+      }}
+    />
+  );
 }
 
 /**
@@ -1463,15 +1533,20 @@ export function WorkspaceApp({
                 className={useMobileBottomNav ? "inset-y-0 left-0 right-auto w-[100vw] max-w-none" : "inset-y-0 left-[-52px] right-auto w-[100vw] max-w-none"}
               />
             ) : null}
-            <WorkspaceSidebar
-              {...wrappedSidebarProps}
-              mobileSettingsButtonRef={mobileSettingsButtonRef}
-              activeRoute={safeRoute}
-              platform={navigation.platform}
-              sidebarOpen={effectiveSidebarOpen}
-              sidebarVisible={effectiveSidebarVisible}
-              panelPushController={useMobileBottomNav ? undefined : panelPushController}
-            />
+            {(() => {
+              const SidebarComponent = wrappedSidebarProps.subscribeSessionSidebar ? ConnectedWorkspaceSidebar : WorkspaceSidebar;
+              return (
+                <SidebarComponent
+                  {...wrappedSidebarProps}
+                  mobileSettingsButtonRef={mobileSettingsButtonRef}
+                  activeRoute={safeRoute}
+                  platform={navigation.platform}
+                  sidebarOpen={effectiveSidebarOpen}
+                  sidebarVisible={effectiveSidebarVisible}
+                  panelPushController={useMobileBottomNav ? undefined : panelPushController}
+                />
+              );
+            })()}
           </div>
         ) : null}
 
@@ -1573,25 +1648,36 @@ export function WorkspaceApp({
               {/* 顶栏右侧完整基线排列：关联会话附加项 -> 网络延迟探测指示 -> Open in 拆分按钮组 -> 会话菜单 -> 右上角唯一阅读器开关 */}
               <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-right">
                 {effectiveRelatedHeader ? <RelatedSessionHeaderExtras state={effectiveRelatedHeader} /> : null}
-                {connectionIndicator && !relatedHeader ? <ConnectionStateButton state={connectionIndicator} /> : null}
-                {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
-                {sideMenuRender.mountSideSessionMenu && sideSessionMenu ? (
-                  <SideSessionMenu
-                    {...sideSessionMenu}
-                    // 按 6072e9be6 恢复（LP-0168）：旧位置 session-menu.js:1102；关联整页覆盖时保持挂载并透传 covered=true，不销毁父菜单与滚动位置。
-                    covered={sideMenuRender.covered}
-                    // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图（设置页/远程会话）时同步关闭菜单，避免隐藏锚点后 Portal 错位残留左上角（含手机设置页滑入）。
-                    workspaceVisible={isSessionsActive}
-                    isMobileLayout={useMobileBottomNav || useSidebarDrawer}
-                    triggerClassName={cn(sideSessionMenu.triggerClassName, sideMenuRender.hideTriggerButton && "hidden")}
-                    onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
-                    onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}
-                    onOpenChange={next => {
-                      if (next && useSidebarDrawer && mobileDrawerOpen) closeMobileDrawer({ focus: false });
-                      sideSessionMenu.onOpenChange?.(next);
-                    }}
-                  />
+                {connectionIndicator && !relatedHeader ? (
+                  connectionIndicator.subscribeMainAuxStore ? (
+                    <ConnectedConnectionStateButton state={connectionIndicator} />
+                  ) : (
+                    <ConnectionStateButton state={connectionIndicator} />
+                  )
                 ) : null}
+                {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
+                {sideMenuRender.mountSideSessionMenu && sideSessionMenu
+                  ? (() => {
+                      const SideMenuComponent = sideSessionMenu.subscribeMainAuxStore ? ConnectedSideSessionMenu : SideSessionMenu;
+                      return (
+                        <SideMenuComponent
+                          {...sideSessionMenu}
+                          // 按 6072e9be6 恢复（LP-0168）：旧位置 session-menu.js:1102；关联整页覆盖时保持挂载并透传 covered=true，不销毁父菜单与滚动位置。
+                          covered={sideMenuRender.covered}
+                          // 按 v0.1.3 基线还原（UIP-0274 / dialog.js:360）：切离会话视图（设置页/远程会话）时同步关闭菜单，避免隐藏锚点后 Portal 错位残留左上角（含手机设置页滑入）。
+                          workspaceVisible={isSessionsActive}
+                          isMobileLayout={useMobileBottomNav || useSidebarDrawer}
+                          triggerClassName={cn(sideSessionMenu.triggerClassName, sideMenuRender.hideTriggerButton && "hidden")}
+                          onOpenFiles={sideSessionMenu.onOpenFiles ?? (reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined)}
+                          onOpenChanges={sideSessionMenu.onOpenChanges ?? (reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined)}
+                          onOpenChange={next => {
+                            if (next && useSidebarDrawer && mobileDrawerOpen) closeMobileDrawer({ focus: false });
+                            sideSessionMenu.onOpenChange?.(next);
+                          }}
+                        />
+                      );
+                    })()
+                  : null}
                 <WorkspaceSessionToolsTrigger
                   state={sideMenuRender.mountSideSessionMenu ? { ...effectiveSessionTools, hidden: true } : effectiveSessionTools}
                   onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}

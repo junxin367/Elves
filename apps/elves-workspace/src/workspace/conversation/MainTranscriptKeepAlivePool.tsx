@@ -1,5 +1,5 @@
 import { cn } from "@elves/ui";
-import { type CSSProperties, type ReactNode, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { VirtualizedTranscript } from "../../engines/virtual";
 import { useSessionStore } from "../../stores/sessionStore";
 import { isSlotHistoryReadyForNewStream } from "../../stores/streamPacerStore";
@@ -117,7 +117,8 @@ export function resolveCompactionRowSpacing(params: {
   readonly hasTopLoadButton?: boolean;
 }): CompactionRowSpacingMeta {
   const { prevItem, item, nextItem, showTurnGapButton = false, nextShowTurnGapButton = false, prevIsEditing = false, hasTopLoadButton = false } = params;
-  const rawTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
+  // 用户消息上方统一留 24px，不看回合编号：引导消息先算在当前回合里，结束后才拆成新回合，只按编号判断时气泡会在那一刻移动 24px（用户 12-27 要求间距统一）。
+  const rawTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId || nextItem.role === "user");
   if (isTranscriptEventSibling(item)) {
     const compactionPadTop: CompactionEdgePadKind = showTurnGapButton
       ? "load-button"
@@ -176,12 +177,21 @@ export function reconcileMainKeepAlivePool(prev: MainKeepAlivePoolState, input: 
   const candidateSlotKey = buildMainKeepAliveSlotKey(input.paneId, input.threadId);
 
   if (input.deleting && candidateSlotKey) {
+    const deletingToken = `${input.ownerScope}::$deleting:${candidateSlotKey}`;
+    if (
+      !scopeChanged &&
+      prev.lastTargetToken === deletingToken &&
+      prev.activeSlotKey === null &&
+      !baseSlots.some(entry => entry.slotKey === candidateSlotKey)
+    ) {
+      return prev;
+    }
     const remaining = baseSlots.filter(entry => entry.slotKey !== candidateSlotKey);
     const evicted = remaining.length < baseSlots.length ? [...baseEvicted, candidateSlotKey] : baseEvicted;
     return {
       ownerScope: input.ownerScope,
       seq: prev.seq + 1,
-      lastTargetToken: `${input.ownerScope}::$deleting:${candidateSlotKey}`,
+      lastTargetToken: deletingToken,
       activeSlotKey: null,
       newlyMountedSlotKey: null,
       evictedSlotKeys: evicted,
@@ -279,11 +289,11 @@ interface KeepAliveTranscriptSlotViewProps {
   readonly isMainPane: boolean;
   readonly isActive: boolean;
   readonly initialOverscan?: number;
-  readonly frozenGeometry?: FrozenSlotGeometry | null;
+  readonly getFrozenGeometry?: (slotKey: string) => FrozenSlotGeometry | null;
   readonly snapshot: MainKeepAliveSlotSnapshot;
 }
 
-function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initialOverscan, frozenGeometry, snapshot }: KeepAliveTranscriptSlotViewProps) {
+function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initialOverscan, getFrozenGeometry, snapshot }: KeepAliveTranscriptSlotViewProps) {
   const rawProps = snapshot.props;
   const effectiveProps: ConversationPaneProps = isActive
     ? rawProps
@@ -352,15 +362,23 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
     });
   }, [effectivePaneActive, liveReadyForNewStream, preexistingItemIds, slotHistoryReady, state.visibleItems]);
 
-  const frozenStyle: CSSProperties | undefined =
-    !isActive && frozenGeometry && frozenGeometry.width > 0 && frozenGeometry.height > 0
-      ? {
-          width: `${frozenGeometry.width}px`,
-          height: `${frozenGeometry.height}px`,
-          right: "auto",
-          bottom: "auto",
-        }
-      : undefined;
+  const slotContainerRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = slotContainerRef.current;
+    if (!el) return;
+    const geom = !isActive ? getFrozenGeometry?.(slotKey) : null;
+    if (geom && geom.width > 0 && geom.height > 0) {
+      el.style.width = `${geom.width}px`;
+      el.style.height = `${geom.height}px`;
+      el.style.right = "auto";
+      el.style.bottom = "auto";
+    } else {
+      el.style.removeProperty("width");
+      el.style.removeProperty("height");
+      el.style.removeProperty("right");
+      el.style.removeProperty("bottom");
+    }
+  }, [getFrozenGeometry, isActive, slotKey]);
 
   const scrollContainerClassName = isMainPane
     ? isActive
@@ -370,13 +388,13 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
 
   return (
     <div
+      ref={slotContainerRef}
       id={isMainPane && isActive ? "messages" : undefined}
       data-main-keepalive-slot={slotKey}
       data-keepalive-active={isActive ? "true" : "false"}
       hidden={!isActive}
       aria-hidden={!isActive ? "true" : undefined}
       inert={!isActive}
-      style={frozenStyle}
       // 后台保活槽使用 display: none（hidden）彻底退出排版，避免推栏动画期间隐藏会话参与每帧重排；切回激活时先恢复显示再由保活激活钩子同步恢复阅读位置
       className={cn("min-h-0 min-w-0 flex-1 flex-col", isActive ? "relative flex" : "pointer-events-none absolute inset-0 -z-10 hidden contain-layout")}
     >
@@ -531,17 +549,34 @@ const KeepAliveTranscriptSlot = memo(TranscriptSlotStage, (prev, next) => {
   return false;
 });
 
+// 按保活池实例令牌隔离后台槽位最近一次提交快照：流式吐字期间在 useLayoutEffect 写入（0 次 setState 重试），切走槽位当帧按 slotKey 读取。
+const FROZEN_SLOT_SNAPSHOTS_BY_POOL = new WeakMap<object, Map<string, MainKeepAliveSlotSnapshot>>();
+
+function getOrCreateFrozenSnapshotMap(poolToken: object): Map<string, MainKeepAliveSlotSnapshot> {
+  let map = FROZEN_SLOT_SNAPSHOTS_BY_POOL.get(poolToken);
+  if (!map) {
+    map = new Map();
+    FROZEN_SLOT_SNAPSHOTS_BY_POOL.set(poolToken, map);
+  }
+  return map;
+}
+
+function readFrozenSlotSnapshot(
+  poolToken: object,
+  slotKey: string,
+  _activeSlotKey: string | null,
+  fallback: MainKeepAliveSlotSnapshot,
+): MainKeepAliveSlotSnapshot {
+  return FROZEN_SLOT_SNAPSHOTS_BY_POOL.get(poolToken)?.get(slotKey) ?? fallback;
+}
+
 export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activeSnapshot: MainKeepAliveSlotSnapshot }) {
   const { props, state, refs } = activeSnapshot;
   const { pane, creating = false, deleting = false } = props;
   const isMainPane = pane.paneKind === "main";
   const ownerScope = props.navOwnerScope || pane.paneId;
 
-  const poolRef = useRef<MainKeepAlivePoolState>(createInitialMainKeepAlivePoolState());
-  const snapshotsBySlotKeyRef = useRef<Map<string, MainKeepAliveSlotSnapshot>>(new Map());
-  const geometryBySlotKeyRef = useRef<Map<string, FrozenSlotGeometry>>(new Map());
-
-  const nextPool = reconcileMainKeepAlivePool(poolRef.current, {
+  const reconcileInput: MainKeepAliveReconcileInput = {
     ownerScope,
     paneKind: pane.paneKind,
     paneId: pane.paneId,
@@ -549,22 +584,37 @@ export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activ
     creating,
     deleting,
     maxSlots: MAX_MAIN_TRANSCRIPT_KEEPALIVE_SLOTS,
-  });
-  poolRef.current = nextPool;
+  };
+  const [poolToken] = useState<object>(() => ({}));
+  const [pool, setPool] = useState<MainKeepAlivePoolState>(() => reconcileMainKeepAlivePool(createInitialMainKeepAlivePoolState(), reconcileInput));
+  const nextPool = reconcileMainKeepAlivePool(pool, reconcileInput);
+  if (nextPool !== pool) {
+    setPool(nextPool);
+  }
 
-  if (nextPool.evictedSlotKeys.length > 0) {
-    for (const evictedKey of nextPool.evictedSlotKeys) {
-      snapshotsBySlotKeyRef.current.delete(evictedKey);
-      geometryBySlotKeyRef.current.delete(evictedKey);
+  const geometryBySlotKeyRef = useRef<Map<string, FrozenSlotGeometry>>(new Map());
+  const getFrozenGeometry = useCallback((slotKey: string) => geometryBySlotKeyRef.current.get(slotKey) ?? null, []);
+
+  // 绘制前记录活跃槽最新提交快照并同步清理已淘汰槽位，流式输出期间零额外 setState
+  useLayoutEffect(() => {
+    const snapMap = getOrCreateFrozenSnapshotMap(poolToken);
+    const geomMap = geometryBySlotKeyRef.current;
+    if (nextPool.slots.length === 0) {
+      if (snapMap.size > 0) snapMap.clear();
+      if (geomMap.size > 0) geomMap.clear();
+      return;
     }
-  }
-  if (nextPool.slots.length === 0 && snapshotsBySlotKeyRef.current.size > 0) {
-    snapshotsBySlotKeyRef.current.clear();
-    geometryBySlotKeyRef.current.clear();
-  }
-  if (nextPool.activeSlotKey) {
-    snapshotsBySlotKeyRef.current.set(nextPool.activeSlotKey, activeSnapshot);
-  }
+    const liveKeys = new Set(nextPool.slots.map(slot => slot.slotKey));
+    for (const key of snapMap.keys()) {
+      if (!liveKeys.has(key)) snapMap.delete(key);
+    }
+    for (const key of geomMap.keys()) {
+      if (!liveKeys.has(key)) geomMap.delete(key);
+    }
+    if (nextPool.activeSlotKey) {
+      snapMap.set(nextPool.activeSlotKey, activeSnapshot);
+    }
+  }, [activeSnapshot, nextPool.activeSlotKey, nextPool.slots, poolToken]);
 
   // 仅通过 ResizeObserver 记录活跃槽尺寸，避免每次 React 提交后同步读取 clientWidth/clientHeight 触发强制回流
   useLayoutEffect(() => {
@@ -593,14 +643,23 @@ export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activ
   }, [nextPool.activeSlotKey, refs.transcriptHostRef]);
 
   if (!isMainPane) {
-    return <TranscriptSlotStage slotKey={state.sessionKey} sessionKey={state.sessionKey} isMainPane={false} isActive={true} snapshot={activeSnapshot} />;
+    // 侧边、子智能体会话切到别的标签后和主会话的后台会话一样停下来：不逐字、不渐显、不重排，切回第一帧就是全文。
+    return (
+      <KeepAliveTranscriptSlot
+        slotKey={state.sessionKey}
+        sessionKey={state.sessionKey}
+        isMainPane={false}
+        isActive={props.contentVisible !== false}
+        snapshot={activeSnapshot}
+      />
+    );
   }
 
   return (
     <>
       {nextPool.slots.map(slot => {
         const isSlotActive = slot.slotKey === nextPool.activeSlotKey;
-        const slotSnapshot = isSlotActive ? activeSnapshot : (snapshotsBySlotKeyRef.current.get(slot.slotKey) ?? activeSnapshot);
+        const slotSnapshot = isSlotActive ? activeSnapshot : readFrozenSlotSnapshot(poolToken, slot.slotKey, nextPool.activeSlotKey, activeSnapshot);
         const initialOverscan = isSlotActive && nextPool.newlyMountedSlotKey === slot.slotKey ? OUT_OF_POOL_INITIAL_OVERSCAN : undefined;
         return (
           <KeepAliveTranscriptSlot
@@ -610,7 +669,7 @@ export function MainTranscriptKeepAlivePool({ activeSnapshot }: { readonly activ
             isMainPane={true}
             isActive={isSlotActive}
             initialOverscan={initialOverscan}
-            frozenGeometry={isSlotActive ? null : (geometryBySlotKeyRef.current.get(slot.slotKey) ?? null)}
+            getFrozenGeometry={getFrozenGeometry}
             snapshot={slotSnapshot}
           />
         );

@@ -2858,7 +2858,13 @@ class ConversationControllerRuntime {
 
   selectAndLoadThread = async (
     threadId: string,
-    opts: { readonly backend?: ConversationBackend; readonly instanceId?: string; readonly signal?: AbortSignal; readonly replaceHistory?: boolean } = {},
+    opts: {
+      readonly backend?: ConversationBackend;
+      readonly instanceId?: string;
+      readonly signal?: AbortSignal;
+      readonly replaceHistory?: boolean;
+      readonly onSettled?: () => void;
+    } = {},
   ) => {
     const id = threadId.trim();
     if (!id) return { ok: false, stale: true };
@@ -2873,7 +2879,13 @@ class ConversationControllerRuntime {
 
   private runSelectAndLoadThread = async (
     id: string,
-    opts: { readonly backend?: ConversationBackend; readonly instanceId?: string; readonly signal?: AbortSignal; readonly replaceHistory?: boolean } = {},
+    opts: {
+      readonly backend?: ConversationBackend;
+      readonly instanceId?: string;
+      readonly signal?: AbortSignal;
+      readonly replaceHistory?: boolean;
+      readonly onSettled?: () => void;
+    } = {},
   ) => {
     const prevId = this.paneIdentity.threadId;
     if (this.paneKind === "main" && prevId && prevId !== id) {
@@ -2953,10 +2965,10 @@ class ConversationControllerRuntime {
     // 3) 冷切未命中状态池：仅明确离线或断连退避时回退 IndexedDB 快照；首次冷启动 SSE CONNECTING 正常握手视作在线态，绝不闪旧快照。
     if (hasLiveTurns) {
       if (existingSlice!.syncState === "live") {
-        return this.reloadThread(id, { signal: opts.signal, skipInitialHistoryIfFresh: true });
+        return this.reloadThread(id, { signal: opts.signal, skipInitialHistoryIfFresh: true, onSettled: opts.onSettled });
       }
       this.deps.liveStore.getState().setTranscriptChecking(id, true);
-      return this.reloadThread(id, { signal: opts.signal });
+      return this.reloadThread(id, { signal: opts.signal, onSettled: opts.onSettled });
     }
     const streamInfo = this.getStreamStateFn?.() ?? null;
     // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
@@ -3030,10 +3042,11 @@ class ConversationControllerRuntime {
           transcriptChecking: false,
           updatedAt: this.deps.now(),
         });
+        opts.onSettled?.();
         return { ok: true, fromCache: true };
       }
     }
-    return this.reloadThread(id, { signal: opts.signal });
+    return this.reloadThread(id, { signal: opts.signal, onSettled: opts.onSettled });
   };
 
   // 按 6072e9be6 恢复（LP-0091 / AGY-003）：旧位置 assets/harness/features/conversation/history.js:1349-1350,1373-1380 & session-reader.js:2418-2428
@@ -3127,6 +3140,7 @@ class ConversationControllerRuntime {
       readonly allowMissingCheck?: boolean;
       readonly signal?: AbortSignal;
       readonly recoveryCurrent?: () => boolean;
+      readonly onSettled?: () => void;
     } = {},
   ) => {
     const threadId = (rawThreadId ?? this.paneIdentity.threadId ?? "").trim();
@@ -3436,6 +3450,7 @@ class ConversationControllerRuntime {
             transcriptChecking: false,
             updatedAt: this.deps.now(),
           });
+          opts.onSettled?.();
           return {
             ok: false,
             reason: "session_store_syncing" as const,
@@ -3458,6 +3473,8 @@ class ConversationControllerRuntime {
         } else {
           this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
         }
+        // 阶段 2-3：在历史与会话元数据同步落位后的同一批处理内立即解除 loadingThreadId 与主次揭示门控，把历史返回时的连续 2 次整页重算合并为 1 次。
+        opts.onSettled?.();
         const sliceAfter = this.deps.liveStore.getState().byThreadId[threadId];
         // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/history.js:969-976
         // 消费冷切读取登记的 pendingOpenReadVersion 并按原契约补交 opened: true 已读；同时处理待消费的 pendingPassiveReadThreadId。

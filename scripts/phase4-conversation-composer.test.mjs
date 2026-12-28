@@ -20626,3 +20626,27 @@ test("阶段 1 返工 F8：quoteOverflowObserver 宽度为 0 时不清除溢出�
     globalThis.cancelAnimationFrame = origCAF;
   }
 });
+
+test("阶段 2-2：主会话草稿移出根组件、新建页刷新恢复 $new 草稿与输入区按键局部重算接线回归", () => {
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  const composerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const partsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerParts.tsx"), "utf8");
+
+  assert.doesNotMatch(
+    rootSrc,
+    /const \[draft,\s*setDraft\]\s*=\s*useState<ComposerDraftPayload>/,
+    "WorkspaceRootApp 不得再以根组件 useState 持有高频变更的 draft",
+  );
+  assert.doesNotMatch(rootSrc, /composerText:\s*draft\.text/, "WorkspaceRootApp 不得通过根组件 props 向下传递高频变更的 composerText");
+  assert.match(rootSrc, /useMainComposerDraftHandleRef/, "WorkspaceRootApp 须经 useMainComposerDraftHandleRef 绑定主面板草稿 Store");
+  assert.match(
+    rootSrc,
+    /const isNewChatTarget = creating && !selectedThreadId;[\s\S]{0,600}isNewChatTarget \? composer\.loadDraft\(null\) : composer\.loadDraft\(selectedThreadId\)/,
+    "冷加载与刷新恢复草稿副作用必须同时覆盖已有会话与新建会话页（$new）",
+  );
+  assert.match(auxSrc, /useComposerDraftStore\.subscribe\(/, "useWorkspaceRootAux 须以命令式订阅同步提示词优化草稿视图，不随按键重算根组件");
+  assert.match(composerSrc, /isMainComposerDraftHandleRef\(outerProps\.editorHandleRef\)/, "PromptComposer 须按主面板 handleRef 直接订阅草稿 Store");
+  assert.match(composerSrc, /MemoComposerToolbarRow/, "PromptComposer 须缓存工具栏，避免普通打字触发整个工具栏子树重算");
+  assert.match(partsSrc, /handleDeduplicatedSelectionChanged/, "PromptComposerParts 须对同值选区回调去重，消除单次按键双提交");
+});

@@ -7616,7 +7616,7 @@ test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补
   }
 
   // 3) 关键源码契约核验：MarkdownView 同 citation 切换作用域防串写、TableBlockView 缓存直出图标增强、流式尾块依赖、侧边 WSL 回退与透传
-  assert.match(mdViewSrc, /snapshotCacheKeyRef\.current\s*===\s*settledCacheKey/, "useMarkdownContent 必须核对 snapshotCacheKeyRef 防止跨工作区串写缓存");
+  assert.match(mdViewSrc, /session\.cacheKey\s*===\s*settledCacheKey/, "useMarkdownContent 必须核对 settledCacheKey 防止跨工作区串写缓存");
   assert.match(mdViewSrc, /streamingActive=\{streaming\s*&&\s*index\s*>=\s*snapshot\.settledBlocks\.length\}/, "MarkdownView 必须标记流式尾块");
   assert.match(
     mdViewSrc,

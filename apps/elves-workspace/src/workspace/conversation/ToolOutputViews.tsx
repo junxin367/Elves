@@ -393,6 +393,7 @@ export function ReasoningOutputBody({
   streaming,
   resetKey,
   pacerKey,
+  paneActive = true,
   onOpenFileLink,
   onCopyCode,
 }: {
@@ -400,11 +401,12 @@ export function ReasoningOutputBody({
   readonly streaming: boolean;
   readonly resetKey: string;
   readonly pacerKey?: string | null;
+  readonly paneActive?: boolean;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
 }) {
   const outputRef = useRef<HTMLDivElement | null>(null);
-  const pacedText = useOnDemandStreamPacedText(pacerKey ?? `reasoning:${resetKey}`, text, streaming);
+  const pacedText = useOnDemandStreamPacedText(pacerKey ?? `reasoning:${resetKey}`, text, streaming, { active: paneActive !== false });
   const effectiveStreaming = streaming || pacedText.length < text.length;
   const { shownChars, showMore } = usePaginatedShownChars(resetKey);
   const { visibleText, hasMore } = slicePaginatedText(pacedText, shownChars);

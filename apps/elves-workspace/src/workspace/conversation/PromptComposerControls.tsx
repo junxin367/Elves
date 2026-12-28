@@ -1,5 +1,5 @@
 import { Icon, Spinner, cn } from "@elves/ui";
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { formatScheduledTime } from "../../../../../assets/harness/format.js";
 import { reportComposerSendEventBlocked } from "../../protocol/composer/send-timing";
 import { FastModeToggle, PromptOptimizationControls, ScheduledSendDialog } from "./ComposerAuxBars";
@@ -38,6 +38,7 @@ export function usePromptOptimizationSlashReset(
 
 export interface ComposerToolbarRowProps {
   readonly props: PromptComposerExtendedProps;
+  readonly hasPromptText?: boolean;
   readonly viewModel: DerivedComposerSnapshot;
   readonly sendControls: PromptComposerSendControls;
   readonly modelBtnDisabled: boolean;
@@ -69,6 +70,7 @@ export interface ComposerToolbarRowProps {
 
 export function buildComposerToolbarRowProps(input: {
   readonly props: PromptComposerExtendedProps;
+  readonly hasPromptText?: boolean;
   readonly viewState: {
     readonly viewModel: DerivedComposerSnapshot;
     readonly modelBtnDisabled: boolean;
@@ -383,10 +385,12 @@ export function ComposerToolbarLeadingControls({
 export function ComposerToolbarOptimizationControl({
   props,
   isDisabled,
+  hasPromptText,
   onUndoPromptOptimization,
 }: {
   readonly props: PromptComposerExtendedProps;
   readonly isDisabled: boolean;
+  readonly hasPromptText?: boolean;
   readonly onUndoPromptOptimization?: () => void;
 }) {
   if (!props.promptOptimization) return null;
@@ -395,7 +399,7 @@ export function ComposerToolbarOptimizationControl({
     <PromptOptimizationControls
       state={props.promptOptimization}
       disabled={isDisabled}
-      hasPromptText={props.text.trim().length > 0}
+      hasPromptText={hasPromptText ?? props.text.trim().length > 0}
       instances={props.promptOptimizationInstances ?? props.instances}
       models={props.promptOptimizationModels ?? models}
       defaultSystemPrompt={props.promptOptimizationDefaultSystemPrompt}
@@ -610,7 +614,12 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
 
         <div className="min-w-0 flex-1" aria-hidden="true" />
 
-        <ComposerToolbarOptimizationControl props={props} isDisabled={isDisabled} onUndoPromptOptimization={onUndoPromptOptimization} />
+        <ComposerToolbarOptimizationControl
+          props={props}
+          isDisabled={isDisabled}
+          hasPromptText={toolbar.hasPromptText}
+          onUndoPromptOptimization={onUndoPromptOptimization}
+        />
         <ContextUsageRingButton contextWindowInfo={contextWindowInfo} tokenUsage={tokenUsage} />
         <ComposerToolbarFastToggle props={props} isDisabled={isDisabled} />
 
@@ -674,3 +683,50 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
     </div>
   );
 }
+
+function areComposerToolbarRowPropsEqual(prev: ComposerToolbarRowProps, next: ComposerToolbarRowProps): boolean {
+  return (
+    prev.props === next.props &&
+    prev.hasPromptText === next.hasPromptText &&
+    prev.modelBtnDisabled === next.modelBtnDisabled &&
+    prev.modelsLoading === next.modelsLoading &&
+    prev.modelLoadError === next.modelLoadError &&
+    prev.goalSupported === next.goalSupported &&
+    prev.localFilesSupported === next.localFilesSupported &&
+    prev.localFilesDisabled === next.localFilesDisabled &&
+    prev.imagesDisabled === next.imagesDisabled &&
+    prev.isDisabled === next.isDisabled &&
+    prev.sending === next.sending &&
+    prev.showStopButton === next.showStopButton &&
+    prev.hasSubmittableContent === next.hasSubmittableContent &&
+    prev.sendDisposition === next.sendDisposition &&
+    prev.compactForDock === next.compactForDock &&
+    prev.mobileScrollCollapsed === next.mobileScrollCollapsed &&
+    prev.selectedThreadId === next.selectedThreadId &&
+    prev.threadMeta === next.threadMeta &&
+    prev.permissionsSaving === next.permissionsSaving &&
+    prev.fastSaving === next.fastSaving &&
+    prev.onTriggerAttach === next.onTriggerAttach &&
+    prev.onOpenScheduleDialog === next.onOpenScheduleDialog &&
+    prev.onSubmitCurrent === next.onSubmitCurrent &&
+    prev.onSendButtonPointerDown === next.onSendButtonPointerDown &&
+    prev.onRestoreEditorFocus === next.onRestoreEditorFocus &&
+    prev.onCloseAutocompleteMenus === next.onCloseAutocompleteMenus &&
+    prev.onUndoPromptOptimization === next.onUndoPromptOptimization &&
+    prev.viewModel.sendIconKind === next.viewModel.sendIconKind &&
+    prev.viewModel.sendAriaLabel === next.viewModel.sendAriaLabel &&
+    prev.viewModel.sendTitle === next.viewModel.sendTitle &&
+    prev.viewModel.model.nativeChangeState === next.viewModel.model.nativeChangeState &&
+    prev.sendControls.primaryButtonAction === next.sendControls.primaryButtonAction &&
+    prev.sendControls.queuedEditState === next.sendControls.queuedEditState &&
+    prev.sendControls.sendDisabled === next.sendControls.sendDisabled &&
+    prev.sendControls.showSendingSpinner === next.sendControls.showSendingSpinner &&
+    prev.sendControls.blockedBy === next.sendControls.blockedBy &&
+    prev.sendControls.sendTitleOverride === next.sendControls.sendTitleOverride &&
+    prev.sendControls.effectiveSendStatusText === next.sendControls.effectiveSendStatusText
+  );
+}
+
+export const MemoComposerToolbarRow = memo(ComposerToolbarRow, areComposerToolbarRowPropsEqual);
+export const MemoComposerHiddenFileInput = memo(ComposerHiddenFileInput);
+export const MemoPromptComposerOverlays = memo(PromptComposerOverlays);
