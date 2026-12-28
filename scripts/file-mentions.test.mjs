@@ -2385,6 +2385,92 @@ test("LP-0317：编辑框后台焦点快照恢复、11 种失效条件防抢焦�
     h.dispose();
   }
 
+  // 2.5) 手机端息屏亮屏防误抢焦回归：
+  // ① 点击页面不可聚焦空白区时真实浏览器先触发外部 pointerdown 再触发 focusout(relatedTarget=null)，不得重新写回快照；
+  // ② Android 容器（ElvesAndroid）或纯触屏粗指针环境禁用后台被动回焦，防止锁屏再亮屏在空编辑框上诱发原生浮层。
+  {
+    const h = makeFocusHarness();
+    h.docListeners.get("pointerdown")({ target: { nodeName: "HEADER" } });
+    h.document.activeElement = h.document.body;
+    h.docListeners.get("focusout")({ target: h.prompt, relatedTarget: null });
+    h.winListeners.get("blur")();
+    h.document.hidden = true;
+    h.docListeners.get("visibilitychange")();
+    h.document.hidden = false;
+    h.docListeners.get("visibilitychange")();
+    h.restorePromptFocus();
+    assert.equal(h.prompt.focusCalls, 0, "外部空白处 pointerdown 先于 focusout(relatedTarget=null) 时不得写回后台焦点快照");
+    assert.equal(h.restores.length, 0);
+    h.dispose();
+  }
+  for (const mobileEnv of [
+    {
+      label: "Android 容器",
+      patch: win => {
+        win.ElvesAndroid = { postMessage() {} };
+      },
+    },
+    {
+      label: "触屏移动网页",
+      patch: win => {
+        win.matchMedia = q => ({ matches: String(q).includes("pointer: coarse") });
+      },
+    },
+  ]) {
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const body = { nodeName: "BODY" };
+    const prompt = {
+      isConnected: true,
+      disabled: false,
+      focusCalls: 0,
+      contains: target => target === prompt,
+      closest: () => null,
+      focus() {
+        this.focusCalls += 1;
+        docMock.activeElement = this;
+      },
+    };
+    const docMock = {
+      hidden: false,
+      body,
+      documentElement: { nodeName: "HTML" },
+      activeElement: prompt,
+      hasFocus: () => true,
+      querySelector: () => null,
+      addEventListener: (t, fn) => docListeners.set(t, fn),
+      removeEventListener: t => docListeners.delete(t),
+    };
+    const winMock = {
+      addEventListener: (t, fn) => winListeners.set(t, fn),
+      removeEventListener: t => winListeners.delete(t),
+    };
+    mobileEnv.patch(winMock);
+    const ctrl = composerMod.createPromptFocusSnapshotController({
+      doc: docMock,
+      win: winMock,
+      isAuthenticated: () => true,
+      getPromptElement: () => prompt,
+      getContextKey: () => ({ threadId: "t-mob", selectionToken: "t-mob", scope: "dev-m" }),
+      readSelection: () => ({ start: 0, end: 0 }),
+      focusEditor: el => {
+        el.focus({ preventScroll: true });
+        return true;
+      },
+    });
+    docMock.activeElement = body;
+    docListeners.get("focusout")({ target: prompt, relatedTarget: null });
+    winListeners.get("blur")();
+    docMock.hidden = true;
+    docListeners.get("visibilitychange")();
+    docMock.hidden = false;
+    docListeners.get("visibilitychange")();
+    winListeners.get("focus")();
+    assert.equal(prompt.focusCalls, 0, `${mobileEnv.label}锁屏再亮屏不得被动抢回编辑框焦点`);
+    assert.equal(ctrl.hasSnapshot(), false, `${mobileEnv.label}不得保存后台焦点快照`);
+    ctrl.dispose();
+  }
+
   // 3) C2-0883：AGY 执行期 2000ms 轮询、结束后 15000ms 降频、重开会话在 turns 就绪前先从缓存恢复
   const auxMod = await loadLpSsrModule("/src/workspace/useWorkspaceRootAux.ts");
   let nowMs = 1_760_000_000_000;

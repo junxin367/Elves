@@ -115,6 +115,62 @@ function notifyPageLifecycleResumed(detail: PageLifecycleResumeDetail): void {
 }
 
 let promptFocusSnapshot: any = null;
+let suppressNextFocusOutSnapshot = false;
+
+/**
+ * 判定当前是否属于禁止“锁屏/切后台回来被动抢回编辑框焦点”的移动端环境（Android App 容器或纯触屏粗指针网页）。
+ * 用户反馈（2026-12-28）：手机端焦点不在编辑框时锁屏再亮屏会弹出系统「复制 / 分享 / 全选」浮层（粘贴为空）。
+ * 后台焦点快照恢复仅服务 PC 桌面端（Windows 独立客户端 Alt+Tab 续写，见 docs/product-standards/clients/windows-workspace.md）；
+ * Android App 与纯触屏移动网页禁止被动回焦空编辑框，避免非手势 focus() 与 ProseMirror 选区同步在系统层诱发异常浮层。
+ */
+export function isTouchOrAndroidNoPassiveFocusRestoreEnv(win: any = typeof window !== "undefined" ? window : undefined): boolean {
+  const targetWin = win;
+  if (!targetWin) return false;
+  if (typeof targetWin.__ELVES_CLIENT__?.open === "function") return false;
+  if (targetWin.ElvesAndroid && typeof targetWin.ElvesAndroid.postMessage === "function") return true;
+  if (typeof targetWin.matchMedia === "function") {
+    try {
+      if (targetWin.matchMedia("(hover: none) and (pointer: coarse)")?.matches === true) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function isEditableActiveElement(el: any): boolean {
+  if (!el || typeof el !== "object") return false;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  const contentEditableAttr = el.getAttribute?.("contenteditable");
+  if (el.isContentEditable === true || (contentEditableAttr !== null && contentEditableAttr !== undefined && contentEditableAttr !== "false")) {
+    return true;
+  }
+  return Boolean(el.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
+}
+
+/**
+ * 移动端息屏/切后台（document.hidden === true）且焦点不在任何可编辑控件时，
+ * 清理折叠态或纯空白悬空 DOM Selection，防止 Android WebView 亮屏重获窗口焦点时误弹系统「复制 / 分享 / 全选」浮层；
+ * 若用户确实长按选中了可见非空文本，保持原选区不误删。
+ */
+export function clearDanglingSelectionOnMobileHide(
+  doc: any = typeof document !== "undefined" ? document : undefined,
+  win: any = typeof window !== "undefined" ? window : undefined,
+): boolean {
+  if (!doc || !win || !isTouchOrAndroidNoPassiveFocusRestoreEnv(win)) return false;
+  if (isEditableActiveElement(doc.activeElement)) return false;
+  const sel = typeof win.getSelection === "function" ? win.getSelection() : null;
+  if (!sel || !(sel.rangeCount > 0)) return false;
+  const text = String(sel.toString?.() ?? "")
+    .replace(/\u200b/g, "")
+    .trim();
+  if (!sel.isCollapsed && text.length > 0) return false;
+  if (typeof sel.removeAllRanges === "function") {
+    sel.removeAllRanges();
+    return true;
+  }
+  return false;
+}
+
 function isPromptDomNode(candidate: any): boolean {
   return Boolean(
     candidate &&
@@ -145,7 +201,7 @@ function isTargetInsidePrompt(promptNode: any, target: any): boolean {
   return Boolean(promptNode.contains(target));
 }
 function rememberPromptFocus(target: any = document.activeElement): any {
-  if (!session) {
+  if (!session || isTouchOrAndroidNoPassiveFocusRestoreEnv()) {
     promptFocusSnapshot = null;
     return;
   }
@@ -167,6 +223,10 @@ function rememberPromptFocus(target: any = document.activeElement): any {
     };
 }
 function restorePromptFocus(): any {
+  if (isTouchOrAndroidNoPassiveFocusRestoreEnv()) {
+    promptFocusSnapshot = null;
+    return;
+  }
   const snapshot: any = promptFocusSnapshot;
   if (!snapshot || document.hidden || document.hasFocus?.() === false) return;
   const prompt: any = resolveMainPromptElement();
@@ -201,12 +261,19 @@ function restorePromptFocus(): any {
   promptFocusSnapshot = null;
 }
 function installPromptFocusTracking(): any {
-  // 用户反馈 Alt+Tab、系统复制后无法续写：编辑框 focusout 可能早于 window.blur，须在目标丢失前保存选区。
+  suppressNextFocusOutSnapshot = false;
+  // 用户反馈 Alt+Tab、系统复制后无法续写：编辑框 focusout 可能早于 window.blur，须在目标丢失前保存选区；
+  // 但若紧邻前一步用户刚在编辑框外空白区触发 pointerdown 主动失焦（relatedTarget 为 null），不得把已失焦编辑框重新写回快照。
   bindLifecycleListener(
     document,
     "focusout",
     (event: any) => {
       if (!isTargetInsidePrompt(resolveMainPromptElement(), event.target)) return;
+      if (suppressNextFocusOutSnapshot) {
+        suppressNextFocusOutSnapshot = false;
+        promptFocusSnapshot = null;
+        return;
+      }
       if (event.relatedTarget) promptFocusSnapshot = null;
       else rememberPromptFocus(event.target);
     },
@@ -216,6 +283,7 @@ function installPromptFocusTracking(): any {
     document,
     "focusin",
     (event: any) => {
+      suppressNextFocusOutSnapshot = false;
       const prompt: any = resolveMainPromptElement();
       if (!isTargetInsidePrompt(prompt, event.target) && event.target !== document.body && event.target !== document.documentElement) {
         promptFocusSnapshot = null;
@@ -228,10 +296,23 @@ function installPromptFocusTracking(): any {
     document,
     "pointerdown",
     (event: any) => {
-      if (!isTargetInsidePrompt(resolveMainPromptElement(), event?.target)) promptFocusSnapshot = null;
+      const prompt: any = resolveMainPromptElement();
+      if (!isTargetInsidePrompt(prompt, event?.target)) {
+        promptFocusSnapshot = null;
+        suppressNextFocusOutSnapshot = isTargetInsidePrompt(prompt, document.activeElement);
+      } else {
+        suppressNextFocusOutSnapshot = false;
+      }
     },
     true,
   );
+  // 若外部 pointerdown 未引发失焦（如发送按钮 preventDefault 保焦），在指针结束或按键时复位抑制标记，不影响后续桌面 Alt+Tab。
+  const resetSuppress = () => {
+    suppressNextFocusOutSnapshot = false;
+  };
+  bindLifecycleListener(document, "pointerup", resetSuppress, true);
+  bindLifecycleListener(document, "pointercancel", resetSuppress, true);
+  bindLifecycleListener(document, "keydown", resetSuppress, true);
 }
 let resumedFromLeaveVisible: any = false;
 function resumePage({ fromVisibility = false }: any = {}): any {
@@ -540,8 +621,10 @@ export function installPageLifecycle(): () => void {
     syncPageHiddenAttribute();
     if (document.hidden) {
       resumedFromLeaveVisible = false;
+      suppressNextFocusOutSnapshot = false;
       stopCatalogRefresh();
       rememberPromptFocus();
+      clearDanglingSelectionOnMobileHide(document, window);
       resetClaudeUsage();
       resetComposerMetrics();
       if (session) {
@@ -614,6 +697,7 @@ export function installPageLifecycle(): () => void {
     suspendPage();
   });
   bindLifecycleListener(window, "blur", () => {
+    suppressNextFocusOutSnapshot = false;
     rememberPromptFocus();
     finishQueueDrag();
   });

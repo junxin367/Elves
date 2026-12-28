@@ -4,6 +4,7 @@ import {
   canSendMessage,
   resolveComposerBlockedState,
 } from "../../../../../assets/harness/core/action-guards.js";
+import { isTouchOrAndroidNoPassiveFocusRestoreEnv } from "../../protocol/session/page-lifecycle";
 import { validateAntigravityGoalDraft } from "../runtime/composerController";
 import type { SendDisposition } from "./conversationModel";
 import type { PromptComposerProps } from "./promptComposerTypes";
@@ -73,9 +74,13 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
   const clearSnapshot = () => {
     snapshot = null;
   };
+  let suppressNextFocusOutSnapshot = false;
+
+  const isInsidePrompt = (prompt: PromptFocusSnapshotElement | null, target: unknown): boolean =>
+    Boolean(prompt && target && (target === prompt || (typeof prompt.contains === "function" && prompt.contains(target))));
 
   const rememberPromptFocus = (target: unknown = doc.activeElement) => {
-    if (!isAuthenticated()) {
+    if (!isAuthenticated() || isTouchOrAndroidNoPassiveFocusRestoreEnv(win)) {
       snapshot = null;
       return;
     }
@@ -86,7 +91,7 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
       snapshot = null;
       return;
     }
-    if (target === prompt || (typeof prompt.contains === "function" && target && prompt.contains(target))) {
+    if (isInsidePrompt(prompt, target)) {
       const ctx = getContextKey();
       snapshot = {
         prompt,
@@ -99,6 +104,10 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
   };
 
   const restorePromptFocus = () => {
+    if (isTouchOrAndroidNoPassiveFocusRestoreEnv(win)) {
+      snapshot = null;
+      return;
+    }
     const current = snapshot;
     if (!current || doc.hidden || doc.hasFocus?.() === false) return;
     const prompt = getPromptElement();
@@ -137,26 +146,42 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
   const onFocusOut = (event: { readonly target?: unknown; readonly relatedTarget?: unknown }) => {
     const prompt = getPromptElement();
     if (!prompt) return;
-    const isPromptTarget = event?.target === prompt || (typeof prompt.contains === "function" && event?.target && prompt.contains(event.target));
-    if (!isPromptTarget) return;
+    if (!isInsidePrompt(prompt, event?.target)) return;
+    if (suppressNextFocusOutSnapshot) {
+      suppressNextFocusOutSnapshot = false;
+      snapshot = null;
+      return;
+    }
     if (event?.relatedTarget) snapshot = null;
     else rememberPromptFocus(prompt);
   };
 
   const onFocusIn = (event: { readonly target?: unknown }) => {
+    suppressNextFocusOutSnapshot = false;
     const prompt = getPromptElement();
     const target = event?.target;
-    const insidePrompt = target === prompt || (Boolean(target) && typeof prompt?.contains === "function" && prompt.contains(target));
+    const insidePrompt = isInsidePrompt(prompt, target);
     if (!insidePrompt && target !== doc.body && target !== doc.documentElement) snapshot = null;
   };
 
-  // 主动点击页面其他位置属于新的焦点意图，不能让旧的后台快照在稍后重新抢回编辑框。
+  // 主动点击页面其他位置属于新的焦点意图，不能让旧的后台快照在稍后重新抢回编辑框；
+  // 同时记录外部点击标记，拦截紧随其后到达的 focusout(relatedTarget=null) 反向写回快照。
   const onPointerDown = (event: { readonly target?: unknown }) => {
     const prompt = getPromptElement();
-    if (!prompt?.contains?.(event?.target)) snapshot = null;
+    if (!isInsidePrompt(prompt, event?.target)) {
+      snapshot = null;
+      suppressNextFocusOutSnapshot = isInsidePrompt(prompt, doc.activeElement);
+    } else {
+      suppressNextFocusOutSnapshot = false;
+    }
+  };
+
+  const resetSuppress = () => {
+    suppressNextFocusOutSnapshot = false;
   };
 
   const onWindowBlur = () => {
+    suppressNextFocusOutSnapshot = false;
     rememberPromptFocus(doc.activeElement);
   };
 
@@ -167,13 +192,20 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
   // 按 6072e9be6 恢复（LP-0254）：旧位置 assets/harness/features/session/page-lifecycle.js:448,477；
   // 页面切入后台（visibilitychange hidden=true）时保存选区，回前台（hidden=false）时尝试恢复，WebView 未获焦时保留快照等待后续 window.focus。
   const onVisibilityChange = () => {
-    if (doc.hidden) rememberPromptFocus(doc.activeElement);
-    else restorePromptFocus();
+    if (doc.hidden) {
+      suppressNextFocusOutSnapshot = false;
+      rememberPromptFocus(doc.activeElement);
+    } else {
+      restorePromptFocus();
+    }
   };
 
   doc.addEventListener("focusout", onFocusOut, true);
   doc.addEventListener("focusin", onFocusIn, true);
   doc.addEventListener("pointerdown", onPointerDown, true);
+  doc.addEventListener("pointerup", resetSuppress, true);
+  doc.addEventListener("pointercancel", resetSuppress, true);
+  doc.addEventListener("keydown", resetSuppress, true);
   doc.addEventListener("visibilitychange", onVisibilityChange);
   win.addEventListener("blur", onWindowBlur);
   win.addEventListener("focus", onWindowFocus);
@@ -185,9 +217,13 @@ export function createPromptFocusSnapshotController(options: PromptFocusSnapshot
     hasSnapshot: () => snapshot !== null,
     dispose: () => {
       snapshot = null;
+      suppressNextFocusOutSnapshot = false;
       doc.removeEventListener("focusout", onFocusOut, true);
       doc.removeEventListener("focusin", onFocusIn, true);
       doc.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("pointerup", resetSuppress, true);
+      doc.removeEventListener("pointercancel", resetSuppress, true);
+      doc.removeEventListener("keydown", resetSuppress, true);
       doc.removeEventListener("visibilitychange", onVisibilityChange);
       win.removeEventListener("blur", onWindowBlur);
       win.removeEventListener("focus", onWindowFocus);

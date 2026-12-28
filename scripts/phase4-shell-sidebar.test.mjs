@@ -9113,6 +9113,7 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
   await withShellBodySsrServer(async server => {
     const paneRegistry = await server.ssrLoadModule("/src/protocol/core/pane-registry.ts");
     const pageLifecycle = await server.ssrLoadModule("/src/protocol/session/page-lifecycle.ts");
+    const sessionLifecycle = await server.ssrLoadModule("/src/protocol/session/lifecycle.ts");
     const lifecycleHooks = await server.ssrLoadModule("/src/protocol/session/session-lifecycle-hooks.ts");
     const ssrCoreState = await server.ssrLoadModule("/src/protocol/core/state.ts");
     const bodyParts = await server.ssrLoadModule("/src/workspace/conversation/ComposerBodyParts.tsx");
@@ -9121,6 +9122,7 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
     const origWin = globalThis.window;
     const origNav = globalThis.navigator;
     const origGetComputedStyle = globalThis.getComputedStyle;
+    const origEventSource = globalThis.EventSource;
     const prevSession = ssrCoreState.session;
 
     const docListeners = new Map();
@@ -9188,6 +9190,9 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
     try {
       globalThis.document = documentMock;
       globalThis.window = windowMock;
+      if (typeof globalThis.EventSource === "undefined") {
+        globalThis.EventSource = { CONNECTING: 0, OPEN: 1, CLOSED: 2 };
+      }
       Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
       ssrCoreState.setSession({ device: { id: "dev-1", createdAtMs: 1 } });
       paneRegistry.notifyAllPanesWorkspaceVisibility(true);
@@ -9279,6 +9284,73 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       emit(winListeners, "focus");
       assert.equal(domFallbackNode.focusCalls, 1, "refs.prompt 为空时须经 DOM 回退节点恢复焦点");
 
+      // 4.5) 手机端锁屏再亮屏防误抢焦与空悬空选区清理回归（page-lifecycle 真实入口）：
+      // ① 真实浏览器点击非聚焦空白区时 pointerdown 先于 focusout(relatedTarget=null) 到达，不得写回快照并在切回时抢焦；
+      mainPaneAdapter.refs.prompt = prompt;
+      prompt.focusCalls = 0;
+      documentMock.activeElement = prompt;
+      emit(docListeners, "pointerdown", { target: { nodeName: "HEADER" } });
+      documentMock.activeElement = body;
+      emit(docListeners, "focusout", { target: prompt, relatedTarget: null });
+      emit(winListeners, "blur");
+      documentMock.hidden = true;
+      emit(docListeners, "visibilitychange");
+      documentMock.hidden = false;
+      emit(docListeners, "visibilitychange");
+      emit(winListeners, "focus");
+      assert.equal(prompt.focusCalls, 0, "外部空白处 pointerdown 先于 focusout(relatedTarget=null) 时，回前台不得误抢编辑框焦点");
+
+      // ② Android 容器与触屏移动网页下，即使收起键盘触发 focusout(relatedTarget=null)，锁屏再亮屏亦不得抢回编辑框焦点，
+      //    且焦点不在编辑框时切后台（hidden=true）必须清空折叠/纯空白悬空选区、保留真实非空划词选区。
+      let mockSelState = { rangeCount: 1, isCollapsed: true, text: "", removeCalls: 0 };
+      windowMock.getSelection = () => ({
+        get rangeCount() {
+          return mockSelState.rangeCount;
+        },
+        get isCollapsed() {
+          return mockSelState.isCollapsed;
+        },
+        toString: () => mockSelState.text,
+        removeAllRanges() {
+          mockSelState.removeCalls += 1;
+          mockSelState.rangeCount = 0;
+          mockSelState.isCollapsed = true;
+          mockSelState.text = "";
+        },
+      });
+      for (const mode of ["android", "touch-web"]) {
+        delete windowMock.ElvesAndroid;
+        delete windowMock.matchMedia;
+        if (mode === "android") {
+          windowMock.ElvesAndroid = { postMessage() {} };
+        } else {
+          windowMock.matchMedia = q => ({ matches: String(q).includes("pointer: coarse") });
+        }
+        prompt.focusCalls = 0;
+        mockSelState = { rangeCount: 1, isCollapsed: true, text: "", removeCalls: 0 };
+        documentMock.activeElement = body;
+        emit(docListeners, "focusout", { target: prompt, relatedTarget: null });
+        emit(winListeners, "blur");
+        documentMock.hidden = true;
+        emit(docListeners, "visibilitychange");
+        assert.equal(mockSelState.rangeCount, 0, `${mode} 焦点不在编辑框切后台时必须清空折叠悬空选区`);
+        assert.equal(mockSelState.removeCalls, 1);
+
+        // 真实非空划词选区不得被误清
+        mockSelState = { rangeCount: 1, isCollapsed: false, text: "已选文字", removeCalls: 0 };
+        emit(docListeners, "visibilitychange");
+        assert.equal(mockSelState.rangeCount, 1, `${mode} 切后台不得误删用户真实非空划词选区`);
+        assert.equal(mockSelState.removeCalls, 0);
+
+        documentMock.hidden = false;
+        emit(docListeners, "visibilitychange");
+        emit(winListeners, "focus");
+        assert.equal(prompt.focusCalls, 0, `${mode} 锁屏再亮屏不得被动抢回编辑框焦点`);
+      }
+      delete windowMock.ElvesAndroid;
+      delete windowMock.matchMedia;
+      delete windowMock.getSelection;
+
       // 5) 搬运 C2-0901（10-workspace-metrics-prosemirror.case.mjs:3799）：编辑器被动刷新保留手动滚动位置，仅实际末尾输入跟随底部
       const input = {
         isConnected: true,
@@ -9348,12 +9420,15 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       assert.equal(input.style.height, "64px", "断连编辑器节点不得写样式");
     } finally {
       stopLifecycle();
+      sessionLifecycle.stopConnectionPoll();
       paneRegistry.unregisterMainConversationPane(mainPaneAdapter);
       ssrCoreState.setSession(prevSession);
       globalThis.document = origDoc;
       globalThis.window = origWin;
       if (origNav !== undefined) Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
       globalThis.getComputedStyle = origGetComputedStyle;
+      if (origEventSource === undefined) delete globalThis.EventSource;
+      else globalThis.EventSource = origEventSource;
     }
   });
 });
