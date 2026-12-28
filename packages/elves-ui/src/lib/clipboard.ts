@@ -35,10 +35,104 @@ export type ClipboardWritePayload =
 const ELVES_CLIPBOARD_CHIP_ATTR_RE =
   /^data-(?:elves-(?:skill|file-mention|inline-quote|goal|scheduled|compact)|skill-path|file-mention-path|inline-quote-text)$/i;
 
+const RAW_TEXT_HTML_ELEMENTS = new Set(["script", "style", "textarea", "title"]);
+
+/** 跳过标签/声明内剩余部分（忽略单/双引号包裹的属性值）直至闭合 `>` 后一位；未闭合返回 -1。 */
+function skipHtmlTagToClose(value: string, startPos: number): number {
+  const len = value.length;
+  let skip = startPos;
+  let inQuote: string | null = null;
+  while (skip < len) {
+    const c = value[skip]!;
+    if (inQuote) {
+      if (c === inQuote) inQuote = null;
+    } else if (c === '"' || c === "'") {
+      inQuote = c;
+    } else if (c === ">") {
+      return skip + 1;
+    }
+    skip += 1;
+  }
+  return -1;
+}
+
+/** 跳过原始文本元素（script/style/textarea/title）正文直至对应闭合标签 `</tagName...>` 结束位置；未闭合返回 -1。 */
+function findRawTextCloseEnd(value: string, startPos: number, tagName: string): number {
+  const len = value.length;
+  const tagLen = tagName.length;
+  let search = startPos;
+  while (search < len) {
+    const closeLt = value.indexOf("</", search);
+    if (closeLt < 0) return -1;
+    const nameStart = closeLt + 2;
+    const nameEnd = nameStart + tagLen;
+    if (nameEnd < len && value.slice(nameStart, nameEnd).toLowerCase() === tagName && /[\s/>]/.test(value[nameEnd]!)) {
+      return skipHtmlTagToClose(value, nameEnd);
+    }
+    search = closeLt + 2;
+  }
+  return -1;
+}
+
+/** 扫描 `<span ...>` 开标签真实属性列表；处理孤立 `/` 并保证每轮 `pos` 严格单调递增，杜绝死循环。 */
+function scanSpanStartTagForChipAttr(value: string, startPos: number): { matched: boolean; nextPos: number } {
+  const len = value.length;
+  let pos = startPos;
+  while (pos < len) {
+    const iterStart = pos;
+    while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+    if (pos >= len) return { matched: false, nextPos: -1 };
+    const ch = value[pos]!;
+    if (ch === ">") {
+      return { matched: false, nextPos: pos + 1 };
+    }
+    if (ch === "/") {
+      if (value[pos + 1] === ">") {
+        return { matched: false, nextPos: pos + 2 };
+      }
+      // 用户要求（UI-038 B-1）：开标签属性位遇到孤立 "/"（非 "/>"）必须正常推进 1 字节继续解析，防止 0 字节推进死循环。
+      pos += 1;
+      continue;
+    }
+    const nameStart = pos;
+    while (pos < len && !/[\s=/>]/.test(value[pos]!)) pos += 1;
+    const attrName = value.slice(nameStart, pos);
+    while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+    let hasEquals = false;
+    if (pos < len && value[pos] === "=") {
+      hasEquals = true;
+      pos += 1;
+      while (pos < len && /\s/.test(value[pos]!)) pos += 1;
+      if (pos < len) {
+        const q = value[pos]!;
+        if (q === '"' || q === "'") {
+          pos += 1;
+          const closeQuote = value.indexOf(q, pos);
+          if (closeQuote < 0) return { matched: false, nextPos: -1 };
+          pos = closeQuote + 1;
+        } else {
+          while (pos < len && !/[\s>]/.test(value[pos]!)) pos += 1;
+        }
+      }
+    }
+    if (hasEquals && attrName && ELVES_CLIPBOARD_CHIP_ATTR_RE.test(attrName)) {
+      const tagCloseEnd = skipHtmlTagToClose(value, pos);
+      return { matched: tagCloseEnd >= 0, nextPos: tagCloseEnd };
+    }
+    // 硬不变量保底推进：确保任意畸形输入下每轮循环 pos 严格递增，保证 O(N) 线性结束。
+    if (pos <= iterStart) {
+      pos = iterStart + 1;
+    }
+  }
+  return { matched: false, nextPos: -1 };
+}
+
 /**
  * 扫描 HTML 中的 `<span ...>` 开标签，仅当真实属性名位（前导空白且不在前序引号属性值内部）
  * 精确命中受认可的 Elves 行内芯片 `data-*` 属性且后接 `=`、并且开标签完整闭合 `>` 时返回 true。
- * 严禁放行纯展示 `data-skill-name`（.message-skill-reference）或被 `data-fake-data-*` / `x-data-*` / 属性值内文本绕过。
+ * 外层完整跳过注释 `<!--...-->`、`<![CDATA[...]]>`、`<!DOCTYPE...>`、`<?...?>`、闭标签及
+ * `<script>`/`<style>`/`<textarea>`/`<title>` 原始文本体（未闭合直接返回 false），
+ * 严禁放行纯展示 `data-skill-name` 或注释/脚本/属性值内的伪造 `<span data-elves-*>`。
  */
 export function isElvesClipboardHtml(value: unknown): value is ClipboardHtml {
   if (typeof value !== "string" || value.length === 0) return false;
@@ -47,85 +141,61 @@ export function isElvesClipboardHtml(value: unknown): value is ClipboardHtml {
   while (i < len) {
     const lt = value.indexOf("<", i);
     if (lt < 0) return false;
-    if (
-      lt + 5 < len &&
-      (value[lt + 1] === "s" || value[lt + 1] === "S") &&
-      (value[lt + 2] === "p" || value[lt + 2] === "P") &&
-      (value[lt + 3] === "a" || value[lt + 3] === "A") &&
-      (value[lt + 4] === "n" || value[lt + 4] === "N") &&
-      /\s/.test(value[lt + 5]!)
-    ) {
-      let pos = lt + 5;
-      while (pos < len) {
-        while (pos < len && /\s/.test(value[pos]!)) pos += 1;
-        if (pos >= len) return false;
-        const ch = value[pos]!;
-        if (ch === ">") {
-          pos += 1;
-          break;
-        }
-        if (ch === "/" && value[pos + 1] === ">") {
-          pos += 2;
-          break;
-        }
-        const nameStart = pos;
-        while (pos < len && !/[\s=/>]/.test(value[pos]!)) pos += 1;
-        const attrName = value.slice(nameStart, pos);
-        while (pos < len && /\s/.test(value[pos]!)) pos += 1;
-        let hasEquals = false;
-        if (pos < len && value[pos] === "=") {
-          hasEquals = true;
-          pos += 1;
-          while (pos < len && /\s/.test(value[pos]!)) pos += 1;
-          if (pos < len) {
-            const q = value[pos]!;
-            if (q === '"' || q === "'") {
-              pos += 1;
-              const closeQuote = value.indexOf(q, pos);
-              if (closeQuote < 0) return false;
-              pos = closeQuote + 1;
-            } else {
-              while (pos < len && !/[\s>]/.test(value[pos]!)) pos += 1;
-            }
-          }
-        }
-        if (hasEquals && attrName && ELVES_CLIPBOARD_CHIP_ATTR_RE.test(attrName)) {
-          let endScan = pos;
-          let inQuote: string | null = null;
-          while (endScan < len) {
-            const c = value[endScan]!;
-            if (inQuote) {
-              if (c === inQuote) inQuote = null;
-            } else if (c === '"' || c === "'") {
-              inQuote = c;
-            } else if (c === ">") {
-              return true;
-            }
-            endScan += 1;
-          }
-          return false;
-        }
+    const nextCh = value[lt + 1];
+    if (nextCh === "!") {
+      if (value.startsWith("<!--", lt)) {
+        const commentEnd = value.indexOf("-->", lt + 4);
+        if (commentEnd < 0) return false;
+        i = commentEnd + 3;
+        continue;
       }
-      i = pos;
+      if (value.slice(lt, lt + 9).toUpperCase() === "<![CDATA[") {
+        const cdataEnd = value.indexOf("]]>", lt + 9);
+        if (cdataEnd < 0) return false;
+        i = cdataEnd + 3;
+        continue;
+      }
+      const declEnd = skipHtmlTagToClose(value, lt + 2);
+      if (declEnd < 0) return false;
+      i = declEnd;
       continue;
     }
-    // 非 `<span` 的其他开标签：跳过引号属性值直至其闭合 `>`，避免 `<div title="<span data-elves-goal=1">` 绕过。
-    if (lt + 1 < len && /[A-Za-z]/.test(value[lt + 1]!)) {
-      let skip = lt + 2;
-      let inQuote: string | null = null;
-      while (skip < len) {
-        const c = value[skip]!;
-        if (inQuote) {
-          if (c === inQuote) inQuote = null;
-        } else if (c === '"' || c === "'") {
-          inQuote = c;
-        } else if (c === ">") {
-          skip += 1;
-          break;
-        }
-        skip += 1;
+    if (nextCh === "?") {
+      const piEnd = value.indexOf("?>", lt + 2);
+      if (piEnd < 0) return false;
+      i = piEnd + 2;
+      continue;
+    }
+    if (nextCh === "/") {
+      if (lt + 2 < len && /[A-Za-z]/.test(value[lt + 2]!)) {
+        const closeTagEnd = skipHtmlTagToClose(value, lt + 2);
+        if (closeTagEnd < 0) return false;
+        i = closeTagEnd;
+        continue;
       }
-      i = skip;
+      i = lt + 1;
+      continue;
+    }
+    if (nextCh && /[A-Za-z]/.test(nextCh)) {
+      let tagEnd = lt + 2;
+      while (tagEnd < len && !/[\s/>]/.test(value[tagEnd]!)) tagEnd += 1;
+      const tagName = value.slice(lt + 1, tagEnd).toLowerCase();
+      if (tagName === "span" && tagEnd < len && /\s/.test(value[tagEnd]!)) {
+        const spanScan = scanSpanStartTagForChipAttr(value, tagEnd);
+        if (spanScan.matched) return true;
+        if (spanScan.nextPos < 0) return false;
+        i = spanScan.nextPos;
+        continue;
+      }
+      const openTagEnd = skipHtmlTagToClose(value, tagEnd);
+      if (openTagEnd < 0) return false;
+      if (RAW_TEXT_HTML_ELEMENTS.has(tagName)) {
+        const rawEnd = findRawTextCloseEnd(value, openTagEnd, tagName);
+        if (rawEnd < 0) return false;
+        i = rawEnd;
+        continue;
+      }
+      i = openTagEnd;
       continue;
     }
     i = lt + 1;

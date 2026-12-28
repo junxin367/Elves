@@ -583,13 +583,57 @@ test("[Stage1] T1-A 统一剪贴板判别联合与运行期非法 HTML 剥离", 
     '<span data-file-mention-path="README.md">README.md</span>',
     '<span data-inline-quote-text="片段">片段</span>',
     '<span title="a>b" data-elves-goal="1">目标</span>',
+    '<!--StartFragment--><span class="inline-skill" data-elves-skill="1" data-skill-path="p">Review</span><!--EndFragment-->',
+    '<![CDATA[meta]]><span data-elves-goal="1">目标</span>',
+    '<!DOCTYPE html><span data-elves-goal="1">目标</span>',
+    '<?xml version="1.0"?><span data-elves-goal="1">目标</span>',
+    '<script>const a = 1;</script><span data-elves-goal="1">目标</span>',
+    '<style>body{}</style><span data-elves-goal="1">目标</span>',
+    '<textarea>plain</textarea><span data-elves-goal="1">目标</span>',
+    '<title>doc</title><span data-elves-goal="1">目标</span>',
   ];
   for (const sample of validChips) {
     assert.equal(clipboardLib.isElvesClipboardHtml(sample), true, `合法芯片 HTML 必须放行：${sample}`);
     assert.equal(clipboardLib.mintClipboardHtml(sample), sample, `mintClipboardHtml 必须保留合法芯片 HTML：${sample}`);
   }
 
-  // M1 精确负例：纯展示 data-skill-name、前缀拼接伪造属性、属性值内部文本与非 <span> 标签一律拒绝
+  // B-1 子进程超时保护：畸形孤立 "/" 必须在 O(N) 内结束，严禁死循环挂死主线程
+  const b1SlashCases = [
+    { input: "<span / >", expected: false },
+    { input: "<span /a>", expected: false },
+    { input: "<span a/b>", expected: false },
+    { input: '<span class="x" / data-elves-goal="1">', expected: true },
+    { input: `<span ${"/".repeat(20000)}>`, expected: false },
+    { input: '<span class="x" /> data-elves-goal="1">', expected: false },
+    { input: '<span / data-elves-goal="1"', expected: false },
+    { input: '<span ///="///">', expected: false },
+  ];
+  const b1ProbeScript =
+    'import { readFileSync } from "node:fs";' +
+    'import { importWorkspaceModule } from "./scripts/workspace-ts-test-loader.mjs";' +
+    'const { isElvesClipboardHtml } = await importWorkspaceModule("packages/elves-ui/src/lib/clipboard.ts");' +
+    'const cases = JSON.parse(readFileSync(0, "utf8"));' +
+    "process.stdout.write(JSON.stringify(cases.map(c => ({ preview: c.input.slice(0, 64), expected: c.expected, actual: isElvesClipboardHtml(c.input) }))));";
+  const b1Res = spawnHiddenSync(process.execPath, ["--input-type=module", "-e", b1ProbeScript], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    input: JSON.stringify(b1SlashCases),
+    timeout: 4000,
+    killSignal: "SIGKILL",
+  });
+  if (b1Res.error?.code === "ETIMEDOUT" || b1Res.signal === "SIGKILL") {
+    assert.fail("B-1 复现失败：isElvesClipboardHtml 遇到 <span ...> 内孤立 '/' 发生死循环超时（>4000ms）");
+  }
+  if (b1Res.status !== 0) {
+    assert.fail(`UNMEASURED: B-1 子进程探针异常退出（status=${b1Res.status}）：${b1Res.stderr || b1Res.stdout}`);
+  }
+  const b1Results = JSON.parse(b1Res.stdout || "[]");
+  assert.equal(b1Results.length, b1SlashCases.length, "UNMEASURED: B-1 子进程返回条数不完整");
+  for (const item of b1Results) {
+    assert.equal(item.actual, item.expected, `B-1 孤立 '/' 用例结果不符：${item.preview}`);
+  }
+
+  // M1 + B-2 精确负例：纯展示 data-skill-name、伪造属性、属性值文本、注释/CDATA/DOCTYPE/PI 与原始文本元素内假芯片一律拒绝
   const invalidMarkups = [
     "text",
     "typescript",
@@ -602,7 +646,27 @@ test("[Stage1] T1-A 统一剪贴板判别联合与运行期非法 HTML 剥离", 
     '<span title="a data-elves-goal=1">x</span>',
     '<span title="a>b data-elves-goal=1">x</span>',
     '<div title="<span data-elves-goal=1"></div>',
+    '</div title="<span data-elves-goal=1>">',
     '<span data-elves-goal="1"',
+    '<!-- <span data-elves-goal="1">目标</span> -->',
+    '<!-- <span data-elves-goal="1">目标</span>',
+    '<![CDATA[<span data-elves-goal="1">目标</span>]]>',
+    '<![CDATA[<span data-elves-goal="1">目标</span>',
+    "<!DOCTYPE html \"<span data-elves-goal='1'>\">",
+    '<!DOCTYPE <span data-elves-goal="1">>',
+    '<?xml version="1.0" <span data-elves-goal="1"> ?>',
+    '<?pi > <span data-elves-goal="1"> ?>',
+    '<?pi <span data-elves-goal="1">',
+    '<script>const s = "<span data-elves-goal=\\"1\\">目标</span>";</script>',
+    '<SCRIPT type="text/javascript"><span data-elves-goal="1"></SCRIPT >',
+    '<script>const s = "</scripting><span data-elves-goal=\\"1\\">";</script>',
+    '<script><span data-elves-goal="1">',
+    '<style>.a::after { content: "<span data-elves-goal=\\"1\\">"; }</style>',
+    '<style><span data-elves-goal="1">',
+    '<textarea><span data-elves-goal="1">目标</span></textarea>',
+    '<textarea><span data-elves-goal="1">',
+    '<title><span data-elves-goal="1">目标</span></title>',
+    '<title><span data-elves-goal="1">',
     "",
     null,
     undefined,
@@ -1908,6 +1972,10 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
 
     let forcePlainFlag = false;
     let canAttachFlag = false;
+    let readOnlyFlag = false;
+    let foldCallCount = 0;
+    let lastPasteHandled = null;
+    let lastPastePreventedByHandler = null;
     let foldResolve = null;
     let currentSnap = { text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null, hasCompact: false };
     const pmBridge = createProseMirrorPromptBridge(pmModule, {
@@ -1915,7 +1983,7 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
         const dt = event.clipboardData;
         const plainText = dt?.getData("text/plain") ?? "";
         const html = dt?.getData("text/html") ?? "";
-        return handlePastedTextAndMentions({
+        lastPasteHandled = handlePastedTextAndMentions({
           event,
           plainText,
           html,
@@ -1925,6 +1993,7 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
             getAttachments: () => [],
             isDisabled: () => false,
             isLocked: () => false,
+            isReadOnly: () => readOnlyFlag,
             isReading: () => false,
             setReading() {},
             getVersion: () => 1,
@@ -1935,13 +2004,18 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
             getSelection: () => ({ start: host.selectionStart ?? 0, end: host.selectionEnd ?? 0 }),
           },
           runGuarded: async task => task(() => true),
-          foldAsync: () => new Promise(resolve => { foldResolve = resolve; }),
+          foldAsync: () => {
+            foldCallCount += 1;
+            return new Promise(resolve => { foldResolve = resolve; });
+          },
           consumeForcePlainPaste: () => {
             const v = forcePlainFlag;
             forcePlainFlag = false;
             return v;
           },
         });
+        lastPastePreventedByHandler = event.defaultPrevented;
+        return lastPasteHandled;
       },
     });
 
@@ -1973,7 +2047,7 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
       const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
       const shiftKeyType = typeof ev.shiftKey;
       targetDom.dispatchEvent(ev);
-      return { shiftKeyType };
+      return { shiftKeyType, defaultPrevented: ev.defaultPrevented };
     };
 
     try {
@@ -2167,6 +2241,20 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
       dispatchPaste(pmDom, { plain: "", html: "<div><b>external-only-html</b></div>", forcePlain: false });
       const s8ExternalOnlyText = handle.getSnapshot().text;
 
+      // 场景 ⑩（B-3 只读门控一致性）：isReadOnly() === true 时粘贴 >=5000 字不得触发第 ③ 级 foldAsync 折叠或由粘贴处理器 preventDefault()
+      handle.setDoc({ text: "readonly-keep", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null, hasCompact: false });
+      handle.focus();
+      readOnlyFlag = true;
+      foldCallCount = 0;
+      foldResolve = null;
+      lastPasteHandled = null;
+      lastPastePreventedByHandler = null;
+      dispatchPaste(pmDom, { plain: "R".repeat(5005), html: "", canAttach: true });
+      readOnlyFlag = false;
+      const s10ReadOnlyFoldCalls = foldCallCount;
+      const s10ReadOnlyHandled = lastPasteHandled;
+      const s10ReadOnlyPrevented = lastPastePreventedByHandler;
+
       return {
         unmeasured: null,
         s1Text,
@@ -2195,6 +2283,9 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
         s9ComposerBlankLinesAfterUndo,
         s8GoalShiftHasGoal,
         s8ExternalOnlyText,
+        s10ReadOnlyFoldCalls,
+        s10ReadOnlyHandled,
+        s10ReadOnlyPrevented,
       };
     } finally {
       handle.destroy();
@@ -2239,4 +2330,7 @@ test("[Stage3] T5 真实 ProseMirror 五级粘贴优先级与 Ctrl+Shift+V", asy
     `场景 ⑨b MessageEditInline 纯文本（html=""）粘贴含连续空行与缩进必须逐字符保真，实际：${JSON.stringify(report.editBlankLinesText)}`,
   );
   assert.equal(report.editBlankLinesAfterUndo, "", "场景 ⑨b MessageEditInline 纯文本连续空行粘贴必须支持单步 Ctrl+Z 撤回");
+  assert.equal(report.s10ReadOnlyFoldCalls, 0, "场景 ⑩ 只读态粘贴 >=5000 字不得触发第 ③ 级 foldAsync 折叠");
+  assert.equal(report.s10ReadOnlyHandled, false, "场景 ⑩ 只读态粘贴 >=5000 字 handlePastedTextAndMentions 必须返回 false");
+  assert.equal(report.s10ReadOnlyPrevented, false, "场景 ⑩ 只读态粘贴 >=5000 字不得调用 preventDefault() 拦截");
 });

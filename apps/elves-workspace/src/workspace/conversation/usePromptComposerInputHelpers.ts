@@ -397,12 +397,12 @@ export function handlePastedTextAndMentions(ctx: {
     null) as EditableProseMirrorPasteHost | null;
 
   const allowFiles = canAttach && (params.allowFileInputs ? params.allowFileInputs() : true);
-  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && params.isReading()) {
+  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isReadOnly?.() && params.isReading()) {
     event.preventDefault();
     params.onAddAttachments([], "附件正在读取，请稍后再粘贴长文本");
     return true;
   }
-  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isDisabled() && !params.isLocked()) {
+  if (normalizedPlain.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isDisabled() && !params.isLocked() && !params.isReadOnly?.()) {
     event.preventDefault();
     // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
     // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。（LP-0471 按 6072e9be6 恢复）
