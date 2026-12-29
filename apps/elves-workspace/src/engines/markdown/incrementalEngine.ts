@@ -352,8 +352,8 @@ function buildCodeBlockFromFenceState(id: string, state: CodeFenceState): CodeMa
   });
 }
 
-function buildTableBlockFromPrefixState(id: string, state: TablePrefixState, closed: boolean): TableMarkdownBlock {
-  const rawHtml = buildTableRawHtml(state.theadHtml, state.committedRows, state.activeRow);
+function buildTableBlockFromPrefixState(id: string, state: TablePrefixState, closed: boolean, compactBlockNewlines = false): TableMarkdownBlock {
+  const rawHtml = buildTableRawHtml(state.theadHtml, state.committedRows, state.activeRow, compactBlockNewlines);
   return Object.freeze({
     id,
     kind: "table",
@@ -846,7 +846,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     if (res.kind === "matched" && res.checkpoint && res.state) {
       tablePrefixCheckpoint = res.checkpoint;
       tablePrefixHits++;
-      const nextBlock = buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, !streaming);
+      const nextBlock = buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, !streaming, userMessage);
       return { snapshot: commitSingleTailBlockSnapshot(nextBlock, nextText, effectiveForTable, streaming), res };
     }
     return { snapshot: null, res };
@@ -1161,7 +1161,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
         const { snapshot, res } = tryAdvanceTableCheckpoint(effectiveForTable, nextText, tablePrefixCheckpoint, streaming);
         if (snapshot) return snapshot;
         if (res.hasTrailingBlankLineAfterClose && res.state && typeof res.nextNonBlankOffset === "number") {
-          freezeSettledSingleBlock(buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, true), res.nextNonBlankOffset);
+          freezeSettledSingleBlock(buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, true, userMessage), res.nextNonBlankOffset);
           tablePrefixCheckpoint = null;
         } else {
           tablePrefixCheckpoint = null;

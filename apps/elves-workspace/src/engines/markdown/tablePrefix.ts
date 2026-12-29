@@ -196,10 +196,16 @@ function parseRowsViaMarked(
   return { rows: built, lexedChars };
 }
 
-export function buildTableRawHtml(theadHtml: string, committedRows: readonly TableRowBlock[], activeRow: TableRowBlock | null): string {
+export function buildTableRawHtml(
+  theadHtml: string,
+  committedRows: readonly TableRowBlock[],
+  activeRow: TableRowBlock | null,
+  compactBlockNewlines = false,
+): string {
+  const nl = compactBlockNewlines ? "" : "\n";
   const hasBody = committedRows.length > 0 || activeRow !== null;
   if (!hasBody) {
-    return `<div class="table-scroll"><table>\n${theadHtml}</table>\n</div>\n`;
+    return `<div class="table-scroll"><table>${nl}${theadHtml}</table>${nl}</div>${nl}`;
   }
   let bodyHtml = "";
   for (let i = 0; i < committedRows.length; i++) {
@@ -208,7 +214,7 @@ export function buildTableRawHtml(theadHtml: string, committedRows: readonly Tab
   if (activeRow) {
     bodyHtml += activeRow.trHtml;
   }
-  return `<div class="table-scroll"><table>\n${theadHtml}<tbody>${bodyHtml}</tbody></table>\n</div>\n`;
+  return `<div class="table-scroll"><table>${nl}${theadHtml}<tbody>${bodyHtml}</tbody></table>${nl}</div>${nl}`;
 }
 
 /**

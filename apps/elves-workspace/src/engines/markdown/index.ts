@@ -76,6 +76,7 @@ export {
 } from "./markdown";
 export {
   createMarkdownRenderer,
+  stripUserMessageInterBlockNewlines,
   type CreateDOMPurifyFn,
   type CreateMarkdownRendererDeps,
   type ImplicitFileVerdict,

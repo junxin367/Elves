@@ -88,7 +88,7 @@ const [markdownRendererMod, markdownMod, attachmentsMod, codeFenceMod, frameSche
   import(`${highlightDirUrl}/index.ts`),
 ]);
 
-const { createMarkdownRenderer } = markdownRendererMod;
+const { createMarkdownRenderer, stripUserMessageInterBlockNewlines } = markdownRendererMod;
 const { stabilizeStreamingMarkdown, stripGoalSentinelForDisplay } = markdownMod;
 const { attachmentsFromRemoteImages, canonicalImageMime, safeInlineImageSource, videoPreviewMarkup } = attachmentsMod;
 const { appendCodeLines, bucketCodeLines, CODE_MAJOR_BUCKET_SIZE, CODE_MINOR_BUCKET_SIZE } = codeFenceMod;
@@ -372,9 +372,11 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   const base = makeBaselineRenderer();
   const next = makeNewRenderer();
 
-  // 1a. 全部语料 + 全部渲染模式与基线逐字节一致
+  const normalizeExpectedForMode = (html, options = {}) => (options.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(html) : html);
+
+  // 1a. 全部语料 + 全部渲染模式与基线逐字节一致（2026-12-29：userMessage 额外剔除块级标签间排版 `\n` 以安全恢复 pre-wrap）
   for (const item of PARITY_CORPUS) {
-    const baseHtml = base.instance.markdown(item.text, [], item.options);
+    const baseHtml = normalizeExpectedForMode(base.instance.markdown(item.text, [], item.options), item.options);
     const nextHtml = next.instance.markdown(item.text, [], item.options);
     assert.strictEqual(nextHtml, baseHtml, `渲染器迁移输出不一致：${item.name}`);
   }
@@ -396,8 +398,8 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   };
   assert.strictEqual(
     next.instance.markdown(inlineQuoteText, [], quoteOpts),
-    base.instance.markdown(inlineQuoteText, [], quoteOpts),
-    "用户消息行内短引用渲染必须与基线逐字节一致",
+    normalizeExpectedForMode(base.instance.markdown(inlineQuoteText, [], quoteOpts), quoteOpts),
+    "用户消息行内短引用渲染必须与基线（剔除块间排版换行后）逐字节一致",
   );
 
   const verifyOpts = {
@@ -557,8 +559,12 @@ test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去
       }
       // 引用式链接的定义写到标题时（[spec]: 网址 "规），前面已经变成链接的文字保持链接，不像旧版那样退回方括号。
       const linkKept = /(?:^|\n)\[[^\]\n]+\]: \S+ "[^"\n]*$/u.test(acc) && previousHtml.includes(">设计规范</a>");
+      const expectedStepHtml =
+        options.userMessage && !options.fileDocument
+          ? stripUserMessageInterBlockNewlines(base.instance.markdown(effective, [], options))
+          : base.instance.markdown(effective, [], options);
       if (linkKept) assert.ok(actualStripped.includes(">设计规范</a>"), `已经变成链接的文字退回了方括号 ${step}`);
-      else assert.strictEqual(actualStripped, base.instance.markdown(effective, [], options), `流式逐步不一致 ${step}`);
+      else assert.strictEqual(actualStripped, expectedStepHtml, `流式逐步不一致 ${step}`);
       previousHtml = actualStripped;
       totalStepsVerified++;
     }
@@ -568,7 +574,8 @@ test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去
     const finalActual = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
     const baseFinalText =
       options.userMessage || options.fileDocument ? fullText : baselineMarkdownMod.stripGoalSentinelForDisplay(fullText, { streaming: false });
-    const expectedFinal = base.instance.markdown(baseFinalText, [], options);
+    const expectedFinalRaw = base.instance.markdown(baseFinalText, [], options);
+    const expectedFinal = options.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(expectedFinalRaw) : expectedFinalRaw;
     assert.strictEqual(finalActual, expectedFinal, `流式最终态不一致 [${docName} | ${label}]`);
     totalStepsVerified++;
     totalDocumentsVerified++;
@@ -2628,17 +2635,113 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
 });
 
-test("2026-12-24 回归：用户气泡内 .markdown 重置 white-space: normal，避免 marked 块标签间换行撑出多余空行", () => {
+test("2026-12-29 回归：用户气泡 .markdown 恢复 white-space: pre-wrap 并精确剔除块级标签间排版换行，保留连续空格且不复发多余空行", () => {
   const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
   const paneSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ConversationPane.tsx"), "utf8");
 
   assert.match(
     mdCssSrc,
-    /\.user-bubble\s+\.markdown\s*\{\s*white-space:\s*normal;\s*\}/,
-    "markdown.css 须声明 .user-bubble .markdown { white-space: normal; } 以隔离外层 .user-bubble 的 pre-wrap 继承",
+    /\.user-bubble\s+\.markdown\s*\{\s*white-space:\s*pre-wrap;\s*\}/,
+    "markdown.css 须声明 .user-bubble .markdown { white-space: pre-wrap; } 以保留用户输入的连续普通空格",
   );
-  assert.match(mdCssSrc, /连续普通空格/, "markdown.css 注释须记录方案 A 对连续空格的已知冲突点供后续反馈排查");
-  assert.match(paneSrc, /markdown\.css[\s\S]{0,60}\.user-bubble \.markdown/, "ConversationPane.tsx 须交叉引用 markdown.css 的重置约束");
+  assert.match(mdCssSrc, /stripUserMessageInterBlockNewlines/, "markdown.css 注释须交叉引用块间换行剔除约束");
+  assert.match(paneSrc, /stripUserMessageInterBlockNewlines/, "ConversationPane.tsx 须交叉引用块间换行剔除约束");
+
+  // 1) 边界工具单测：仅剔除 <pre>/<code> 外紧邻块级标签的纯换行段，保留空格、属性内 `>` 与代码内换行
+  assert.equal(
+    stripUserMessageInterBlockNewlines("<p>a    b</p>\r\n<ul>\n<li>c  <ul>\n<li>d</li>\n</ul>\n</li>\n</ul>\n"),
+    "<p>a    b</p><ul><li>c  <ul><li>d</li></ul></li></ul>",
+  );
+  assert.equal(
+    stripUserMessageInterBlockNewlines("<div><pre><code>line1\n\nline2    end\n</code></pre></div>\n<p>after</p>\n"),
+    "<div><pre><code>line1\n\nline2    end\n</code></pre></div><p>after</p>",
+  );
+  assert.equal(stripUserMessageInterBlockNewlines("<p>x    <code>a\nb\n</code>    y</p>\n"), "<p>x    <code>a\nb\n</code>    y</p>");
+  assert.equal(
+    stripUserMessageInterBlockNewlines('<p><a href="https://example.com" title="a>b">link</a></p>\n<p>next</p>\n'),
+    '<p><a href="https://example.com" title="a>b">link</a></p><p>next</p>',
+  );
+  assert.equal(stripUserMessageInterBlockNewlines("<p>a    \n    b</p>\n"), "<p>a    \n    b</p>");
+  assert.equal(stripUserMessageInterBlockNewlines("<span>x</span>\n<span>y</span>"), "<span>x</span>\n<span>y</span>");
+
+  // 2) 用户消息全量与增量渲染：连续 0x20 空格与单回车 <br> 完整保留，块标签间排版 `\n` 全部剔除，无 NBSP 替换
+  const { createDOMPurify } = createCapturingDOMPurify();
+  const renderer = createMarkdownRenderer({ Marked, Renderer, marked, createDOMPurify });
+  const userSample = [
+    "ScAiEditAgentUtil 字段后面的注释对齐显示 如",
+    "xxx       // xxx",
+    "xx         // xx",
+    "",
+    "- 顶层    项",
+    "  - 子项    一",
+    "    - 孙项    二",
+    "- [x] 完成    任务",
+    "",
+    "> 引用    行一",
+    "> 引用    行二",
+    ">",
+    "> - 引用列表    项",
+    "",
+    "| 列一 | 列二 |",
+    "| --- | --- |",
+    "| a    b | c    d |",
+    "",
+    "# 标题    一",
+    "",
+    "---",
+    "",
+    "行内 `foo    bar` 保留",
+    "",
+    "```js",
+    "const a    = 1;",
+    "",
+    "const b      = 2;",
+    "```",
+  ].join("\n");
+
+  const userHtml = renderer.markdown(userSample, [], { userMessage: true });
+  assert.equal(userHtml.includes("\u00a0"), false, "不得将普通空格替换为 NBSP");
+  assert.match(userHtml, /xxx       \/\/ xxx<br>xx         \/\/ xx/, "截图原句 7/9 个连续空格与单回车 <br> 必须原样保留");
+  assert.match(userHtml, /<li>顶层    项<ul><li>子项    一<ul><li>孙项    二<\/li><\/ul><\/li><\/ul><\/li>/, "嵌套列表须保留连续空格且剔除标签间换行");
+  assert.match(userHtml, /完成    任务<\/li>/, "任务列表须保留连续空格");
+  assert.match(userHtml, /<blockquote><p>引用    行一<br>引用    行二<\/p><ul><li>引用列表    项<\/li><\/ul><\/blockquote>/, "引用及内部列表须剔除块间换行");
+  assert.match(
+    userHtml,
+    /<div class="table-scroll"><table><thead><tr><th>列一<\/th><th>列二<\/th><\/tr><\/thead><tbody><tr><td>a    b<\/td><td>c    d<\/td><\/tr><\/tbody><\/table><\/div>/,
+    "表格须保留单元格连续空格且无块间换行",
+  );
+  assert.match(userHtml, /<code>foo    bar<\/code>/, "行内代码须保留连续空格");
+  assert.match(userHtml, /<pre><code>const a    = 1;\n\nconst b      = 2;\n<\/code><\/pre><\/div>/, "围栏代码块内部空行与缩进空格必须原样保留");
+
+  // 除去 <pre>...</pre> 后不应残留任何纯块间换行
+  const userWithoutPre = userHtml.replace(/<pre>[\s\S]*?<\/pre>/gu, "");
+  assert.equal(userWithoutPre.includes("\n"), false, "userMessage 输出在 <pre> 之外不应残留任何排版换行符");
+
+  // 3) 增量引擎 userMessage 输出（含 TablePrefix 紧凑模式与 markdownBlocks）与全量 markdown() 一致
+  const userTable = "| 列一 | 列二 |\n| --- | --- |\n| a    b | c    d |\n| e      f | g |";
+  const fullTableHtml = renderer.markdown(userTable, [], { userMessage: true });
+  const incTableEngine = createIncrementalMarkdownEngine({ renderer, userMessage: true });
+  const incTableSnap = incTableEngine.update(userTable, { streaming: false });
+  assert.equal(incTableSnap.blocks.length, 1);
+  assert.equal(incTableSnap.blocks[0].rawHtml, fullTableHtml, "TablePrefix 紧凑模式在 userMessage 下须与全量渲染逐字节一致");
+  assert.equal(incTableSnap.blocks[0].rawHtml.includes("\n"), false, "TablePrefix userMessage 输出不得含排版换行");
+  const blocksPlan = renderer.markdownBlocks(userSample, [], { userMessage: true });
+  assert.equal(blocksPlan.blocks.map(b => b.renderHtml()).join(""), userHtml, "markdownBlocks(userMessage: true) 须与 markdown() 逐字节一致");
+
+  // 4) 转义后的原始 HTML 多行文本（含用户粘贴）仍保留换行和连续空格
+  const rawHtmlText = "<div>\nfoo    bar\n</div>";
+  const escapedUserHtml = renderer.markdown(rawHtmlText, [], { userMessage: true });
+  assert.match(escapedUserHtml, /&lt;div&gt;\nfoo    bar\n&lt;\/div&gt;/, "用户粘贴的原始 HTML 文本换行与连续空格应保留");
+
+  // 5) 非 userMessage（助手正文 / 文件预览）不受影响，继续保留 marked 原生块间换行
+  const assistantHtml = renderer.markdown("- a\n- b\n\n| x | y |\n| - | - |\n| 1 | 2 |", [], { userMessage: false });
+  assert.match(assistantHtml, /<ul>\n<li>a<\/li>\n<li>b<\/li>\n<\/ul>\n/, "助手正文列表应保持既有输出不变");
+  assert.match(assistantHtml, /<table>\n<thead>\n/, "助手正文表格应保持既有输出不变");
+  const assistantIncEngine = createIncrementalMarkdownEngine({ renderer, userMessage: false });
+  const assistantIncTable = assistantIncEngine.update(userTable, { streaming: false });
+  assert.match(assistantIncTable.blocks[0].rawHtml, /<table>\n<thead>\n/, "TablePrefix 在助手消息下应保持既有换行不变");
+  const fileDocHtml = renderer.markdown("- a\n- b", [], { userMessage: true, fileDocument: true });
+  assert.match(fileDocHtml, /<ul>\n<li>a<\/li>\n<li>b<\/li>\n<\/ul>\n/, "fileDocument 模式不得触发 userMessage 换行剔除");
 });
 
 test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及紧列表转松散列表逐字节一致", () => {
