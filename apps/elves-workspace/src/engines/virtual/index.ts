@@ -1,4 +1,15 @@
 export {
+  COMPOSER_DOCK_RESERVE_CSS_VAR,
+  type DockReserveStyleTarget,
+  readDockReservePx,
+  reconcileTranscriptDockChange,
+  registerDockReserveSync,
+  registerTranscriptDockReconciler,
+  syncDockReserveForScrollElement,
+  writeDockReservePx,
+} from "./dockReserve";
+
+export {
   BOTTOM_SNAP_THRESHOLD_PX,
   canNestedVerticalScrollConsume,
   computeShrinkBufferCapPx,
@@ -39,8 +50,10 @@ export {
 export {
   getLastTranscriptScrollWrite,
   getLastWrittenTranscriptScrollTop,
+  measureUserScrollDelta,
   scrollTranscriptElementIntoView,
   writeTranscriptScrollTop,
+  type MeasureUserScrollDeltaInput,
   type ScrollTranscriptElementIntoViewContainer,
   type ScrollTranscriptElementIntoViewTarget,
   type TranscriptScrollLandingRecord,

@@ -96,9 +96,11 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
     const measured = await cdp.eval(`(() => {
       const s = window.__ux.scroller();
       const b = s.getBoundingClientRect();
+      const composerArea = s.closest('.conversation-pane')?.querySelector('[data-role="composer-area"]');
+      const bottomRef = composerArea && window.__ux.visible(composerArea) ? composerArea.getBoundingClientRect().top : b.bottom;
       const visibleRows = [...s.querySelectorAll("[data-index]")].filter(window.__ux.visible);
       const last = visibleRows.at(-1);
-      const blankPx = last ? +(b.bottom - last.getBoundingClientRect().bottom).toFixed(1) : 999;
+      const blankPx = last ? +(bottomRef - last.getBoundingClientRect().bottom).toFixed(1) : 999;
       const buf = parseFloat(getComputedStyle(s).getPropertyValue("--messages-shrink-buffer")) || 0;
       const readerWidth = window.__ux.readerWidth();
       const visibleTabs = [...document.querySelectorAll(".workspace-reader [role='tab']")].filter(window.__ux.visible).length;
@@ -130,12 +132,14 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
 
     const lim = limits["E6.blankPx"];
     const blankPx = round1(measured.blankPx);
+    // 验收加固（Neon #2）：换参照为 [data-role="composer-area"] 顶边后，blankPx < 0 表示末行被输入区遮挡（叠层留白失效），必须拦截不得放过。
+    const passed = blankPx >= 0 && blankPx <= lim;
     return [
       makeCheckResult({
         id: "E6",
         target: "antigravity",
         device: "电脑",
-        passed: blankPx <= lim,
+        passed,
         errors: measured.errors,
         unmeasuredReasons: reasons,
         preconditions: {
@@ -146,7 +150,10 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
         },
         value: blankPx,
         limit: lim,
-        summary: `末行到输入区空白 ${blankPx}px（缓冲 ${measured.buf}px），上限 ${lim}px`,
+        summary:
+          blankPx < 0
+            ? `末行被输入区遮挡 ${round1(-blankPx)}px（blankPx=${blankPx}px < 0，缓冲 ${measured.buf}px），上限 [0, ${lim}]px`
+            : `末行到输入区空白 ${blankPx}px（缓冲 ${measured.buf}px），上限 ${lim}px`,
         rerunCmd: "npm run experience:check -- --only E6",
       }),
     ];

@@ -53,17 +53,17 @@ export function isPointAboveVerticalScrollbarThumb(el: Pick<HTMLElement, "scroll
 }
 
 /**
- * 判定触屏松手后的向上惯性方向（momentumDir < 0）是否应当清零：
- * 滑到顶部、反向向下滚或已经恢复自动跟随时，上一次向上惯性已结束，必须清零防后续非用户排版收缩被误当用户上翻。
+ * 判定触屏松手后的向上手势方向（touchDir < 0）是否应当清零：
+ * 滑到顶部、反向向下滚或已经恢复自动跟随时，上一次向上手势已结束，必须清零防后续非用户排版收缩被误当用户上翻。
  */
 export function shouldClearUpwardMomentum(params: {
   readonly isTouchActive: boolean;
-  readonly momentumDir: -1 | 0 | 1;
+  readonly touchDir: -1 | 0 | 1;
   readonly clampedTop: number;
   readonly scrollingDown: boolean;
   readonly autoFollow: boolean;
 }): boolean {
-  return !params.isTouchActive && params.momentumDir < 0 && (params.clampedTop <= 0.5 || params.scrollingDown || params.autoFollow);
+  return !params.isTouchActive && params.touchDir < 0 && (params.clampedTop <= 0.5 || params.scrollingDown || params.autoFollow);
 }
 
 interface InteractionDocumentLike {
@@ -86,7 +86,7 @@ export interface UserScrollInteractionTracker {
   readonly isUserInitiatedOnScroll: (touchState: {
     readonly isTouchActive: boolean;
     readonly touchMovedVertically: boolean;
-    readonly momentumDir: -1 | 0 | 1;
+    readonly touchDir: -1 | 0 | 1;
   }) => boolean;
   readonly settleScrollEvent: (result: { readonly isProgrammatic: boolean; readonly scrollingUp: boolean }) => void;
   readonly dispose: () => void;
@@ -350,7 +350,7 @@ export function createUserScrollInteractionTracker(params: {
   const isUserInitiatedOnScroll = (touchState: {
     readonly isTouchActive: boolean;
     readonly touchMovedVertically: boolean;
-    readonly momentumDir: -1 | 0 | 1;
+    readonly touchDir: -1 | 0 | 1;
   }): boolean => {
     let activeSelectionInEl = false;
     if (selectionDragStart && win && typeof win.getSelection === "function") {
@@ -364,9 +364,9 @@ export function createUserScrollInteractionTracker(params: {
       pendingScrollbarScroll ||
       middleButtonAutoscroll ||
       pageFindActive ||
-      // 触屏明确向下滑（momentumDir > 0）时不视为上翻用户操作，避免滑到底部期间偶发排版微缩误解除跟随。
-      (touchState.isTouchActive && touchState.touchMovedVertically && touchState.momentumDir <= 0) ||
-      (!touchState.isTouchActive && touchState.momentumDir < 0) ||
+      // 触屏明确向下滑（touchDir > 0）时不视为上翻用户操作，避免滑到底部期间偶发排版微缩误解除跟随。
+      (touchState.isTouchActive && touchState.touchMovedVertically && touchState.touchDir <= 0) ||
+      (!touchState.isTouchActive && touchState.touchDir < 0) ||
       selectionDragging ||
       activeSelectionInEl ||
       pendingKeyboardFocusScroll

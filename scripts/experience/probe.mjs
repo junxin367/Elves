@@ -479,7 +479,9 @@ export const PROBE_SOURCE = `(() => {
       }
     }
     const lastRow = listShown ? [...rowNodes].filter(el => visible(el, rowBoundary)).at(-1) : null;
-    const blankPx = lastRow ? +(box.bottom - lastRow.getBoundingClientRect().bottom).toFixed(1) : 0;
+    const composerArea = s.closest('.conversation-pane')?.querySelector('[data-role="composer-area"]');
+    const bottomRef = composerArea && visible(composerArea) ? composerArea.getBoundingClientRect().top : box.bottom;
+    const blankPx = lastRow ? +(bottomRef - lastRow.getBoundingClientRect().bottom).toFixed(1) : 0;
     const shrinkBuf = parseFloat(getComputedStyle(s).getPropertyValue("--messages-shrink-buffer")) || 0;
     return {
       blocks,
@@ -901,7 +903,8 @@ export function analyzeTurnReplay({
   const settledFinalTurn = settledFrames.at(-1)?.turn ?? null;
   const postEnd1sHasAnswerBlock = Boolean(settledFinalTurn?.blocks?.some(b => b[1] === 1));
   const finalTurn = settledFinalTurn ?? ending.at(-1)?.turn ?? prevTurn;
-  const endSettledBlankPx = finalTurn ? Math.max(0, finalTurn.blankPx) : 0;
+  // 验收修复（Neon #2 复验）：保留负 blankPx 不钳零，避免叠层留白同步失效时末行被输入框遮挡（blankPx < 0）在 E2b 漏报通过。
+  const endSettledBlankPx = finalTurn ? finalTurn.blankPx : 0;
   const endSettledOffPx = finalTurn ? Math.max(0, finalTurn.off) : 0;
   const endSettledBufPx = finalTurn ? Math.max(0, finalTurn.shrinkBuf) : 0;
 

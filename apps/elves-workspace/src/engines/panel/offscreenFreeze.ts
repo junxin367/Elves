@@ -5,6 +5,7 @@
 //    并兜底到最小子块纵比，由锚定执行器在 ResizeObserver 回调与推栏起止同步回写 scrollTop；
 // 3. 中线 + 对称外边线纯数学计算函数与 workspace-app.css 保持 1:1 公式同构，确保展开与收起 100% 严格可逆。
 
+import { readDockReservePx } from "../virtual/dockReserve";
 import type { ScrollAnchorController } from "../virtual/scrollAnchor";
 import { writeTranscriptScrollTop } from "../virtual/transcriptScrollWriter";
 
@@ -400,23 +401,25 @@ export function captureCenterReadingAnchor(
 
   const viewportRect = scrollEl.getBoundingClientRect();
   const listRect = listEl.getBoundingClientRect();
-  if (!(viewportRect.height > 0 && listRect.width > 0)) {
+  const visibleHeight = Math.max(0, viewportRect.height - readDockReservePx(scrollEl));
+  if (!(visibleHeight > 0 && listRect.width > 0)) {
     return { mode: "top", msgEl: null };
   }
-  const centerY = viewportRect.top + viewportRect.height / 2;
+  const visibleBottom = viewportRect.top + visibleHeight;
+  const centerY = viewportRect.top + visibleHeight / 2;
 
-  // 1. 字符级精准命中视口正中心 (50% X, 50% Y) 及其周围细密探针网格
+  // 1. 字符级精准命中视口正中心 (50% X, 50% Y) 及其周围细密探针网格（扣减叠层留白，避免锚定到停靠区后方）
   const yProbes = [0, -10, 10, -24, 24, -44, 44];
   const xProbes = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1];
   for (const dy of yProbes) {
-    const y = clampNum(centerY + dy, viewportRect.top + 4, viewportRect.bottom - 4);
+    const y = clampNum(centerY + dy, viewportRect.top + 4, Math.max(viewportRect.top + 4, visibleBottom - 4));
     for (const xr of xProbes) {
       const x = listRect.left + listRect.width * xr;
       const hit = probeCaretAtPoint(x, y);
       if (hit && hit.node.nodeType === 3 && listEl.contains(hit.node) && hit.node.textContent?.trim()) {
         const textNode = hit.node as Text;
         const rect = getCharRect(textNode, hit.offset);
-        if (rect && rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
+        if (rect && rect.bottom > viewportRect.top && rect.top < visibleBottom) {
           const charMidY = (rect.top + rect.bottom) / 2;
           return {
             mode: "char",
@@ -493,8 +496,9 @@ export function alignCenterReadingAnchor(
   }
 
   const viewportRect = scrollEl.getBoundingClientRect();
-  if (!(viewportRect.height > 0)) return 0;
-  const centerY = viewportRect.top + viewportRect.height / 2;
+  const visibleHeight = Math.max(0, viewportRect.height - readDockReservePx(scrollEl));
+  if (!(visibleHeight > 0)) return 0;
+  const centerY = viewportRect.top + visibleHeight / 2;
   let lastDelta = 0;
 
   for (let pass = 0; pass < 2; pass += 1) {

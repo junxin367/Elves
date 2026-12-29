@@ -1,6 +1,7 @@
 import { type ContextMenuItem, Icon, cn } from "@elves/ui";
 import { copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
@@ -13,6 +14,7 @@ import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, User
 import { usePaneComposerScroll, usePaneMessageActionCaps, usePaneReadAndDockLifecycle, useTranscriptStageHistoryActions } from "./ConversationPaneActions";
 import { SubagentMetaHeader, notifyCopyImageStatus, useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import {
+  ConversationPaneGoalBanner,
   type ConversationPaneProps,
   type ConversationTranscriptStageProps,
   DetachedReturnLatestBar,
@@ -33,9 +35,9 @@ import {
   isPaneAllowForkEnabled,
   resolvePaneCollectedQuoteCount,
 } from "./conversationPaneModel";
-import { GoalBannerCard } from "./GoalBannerCard";
 import { MainTranscriptKeepAlivePool } from "./MainTranscriptKeepAlivePool";
 import { MediaLightbox, VideoLightbox } from "./MediaLightbox";
+import { usePaneCollapseReset, usePaneDockLayout, usePaneDockOverlaySync } from "./paneDockLayout";
 import { QuoteSelectionToolbar } from "./QuoteSelectionToolbar";
 import { StaticUserQuotesBar, dispatchQuoteSelectionInPane } from "./StaticUserQuotesBar";
 import { readSelectionWithinNode } from "./UserMessageLayers";
@@ -320,6 +322,8 @@ function ConversationTranscriptStage({
   history,
   isRunning,
   isCompacting,
+  dockStageEl,
+  onSyncDockReserve,
 }: Omit<ConversationTranscriptStageProps, "refs"> & {
   readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
   readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
@@ -328,6 +332,8 @@ function ConversationTranscriptStage({
   readonly history: ReturnType<typeof useTranscriptStageHistoryActions>;
   readonly isRunning: boolean;
   readonly isCompacting: boolean;
+  readonly dockStageEl: HTMLDivElement | null;
+  readonly onSyncDockReserve: (scrollEl: HTMLElement | null) => void;
 }) {
   const { pane, windowMode = "live_tail" } = props;
   const { isAndroidContainer = false } = props;
@@ -382,11 +388,20 @@ function ConversationTranscriptStage({
           isCompacting,
           isBlockedFromReengage,
           handleBottomScrollWhileBlocked,
+          dockStageEl,
+          onSyncDockReserve,
           renderMessageRow: renderConversationMessageRow,
         }}
       />
 
-      {windowMode === "detached" ? <DetachedReturnLatestBar onReturnToLatest={props.onReturnToLatest} /> : null}
+      {/* OPT-042 5.7：返回最新消息按钮随停靠区上移，挂到当前面板的 [data-role="composer-dock-stage"]；子智能体无停靠区留在原处。 */}
+      {windowMode === "detached" ? (
+        dockStageEl ? (
+          createPortal(<DetachedReturnLatestBar onReturnToLatest={props.onReturnToLatest} />, dockStageEl)
+        ) : (
+          <DetachedReturnLatestBar onReturnToLatest={props.onReturnToLatest} />
+        )
+      ) : null}
     </div>
   );
 }
@@ -414,6 +429,11 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   const latestPaneRef = useRef(pane);
   const transcriptHostRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
+  const [dockStageEl, setDockStageEl] = useState<HTMLDivElement | null>(null);
+  const handleComposerDockRef = useCallback((node: HTMLDivElement | null) => {
+    composerDockRef.current = node;
+    setDockStageEl(node);
+  }, []);
   const localScrollAnchorRef = useRef<ScrollAnchorController | null>(null);
   const scrollToItemRef = useRef<((itemId: string) => boolean) | null>(null);
   const handleRegisterScrollToItem = useCallback((fn: ((itemId: string) => boolean) | null) => {
@@ -452,10 +472,29 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
 
   const selectedModel = useMemo(() => models.find(m => m.id === selectedModelId) ?? null, [models, selectedModelId]);
   const sessionKey = `${pane.paneId}:${pane.threadId ?? "$new"}:${pane.bindingEpoch}`;
+  const showGoalBanner = Boolean(
+    activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible),
+  );
+  const { resolvedScheduledMessages, dockContentFlags, dockLayout } = usePaneDockLayout({
+    props,
+    hasActiveDock: dock.hasActiveDock,
+    hasGoalBannerSlot: showGoalBanner && !goalCtrl.isCompactGoalPane,
+    isDesktopClient,
+    isAndroidContainer,
+  });
+  const dockOverlaySync = usePaneDockOverlaySync({
+    paneRootRef,
+    transcriptHostRef,
+    composerDockRef,
+    localScrollAnchorRef,
+    overlay: dockLayout.overlay,
+    dockStageEl,
+  });
+
   const scrollCtrl = usePaneComposerScroll({
     props,
     sessionKey,
-    hasActiveDock: dock.hasActiveDock,
+    scrollCollapseEnabled: dockLayout.collapse,
     compactComposerForDock: dock.compactComposerForDock,
     transcriptHostRef,
     composerDockRef,
@@ -463,19 +502,16 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     jumpingToBottomRef,
   });
   const { composerScrollController } = scrollCtrl;
+  usePaneCollapseReset({ sessionKey, collapseEnabled: dockLayout.collapse, expand: composerScrollController.expand });
 
-  const isComposerScrollCollapsed = useCallback(
-    () => (props.mobileScrollCollapsed !== undefined ? props.mobileScrollCollapsed === true : composerScrollController.isCollapsed()),
-    [composerScrollController, props.mobileScrollCollapsed],
-  );
+  const isComposerScrollCollapsed = useCallback(() => composerScrollController.isCollapsed(), [composerScrollController]);
   const effectiveStageProps = useMemo<ConversationPaneProps & { readonly mediaReadVersion?: number }>(
     () => ({
       ...props,
-      mobileScrollCollapsed: props.mobileScrollCollapsed ?? scrollCtrl.internalMobileScrollCollapsed,
       onAutoFollowChange: lifecycle.handlePaneAutoFollowChange,
       onExpandComposerAtBottom: scrollCtrl.handleExpandComposerAtBottom,
     }),
-    [lifecycle.handlePaneAutoFollowChange, props, scrollCtrl.handleExpandComposerAtBottom, scrollCtrl.internalMobileScrollCollapsed],
+    [lifecycle.handlePaneAutoFollowChange, props, scrollCtrl.handleExpandComposerAtBottom],
   );
   const stageIsRunning = effectiveStageProps.confirmedRunning === true || effectiveStageProps.isStreaming === true;
   const stageIsCompacting =
@@ -529,33 +565,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     return () => binding.dispose();
   }, [pane.paneId, pane.paneKind]);
 
-  const showGoalBanner = Boolean(
-    activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible),
-  );
-  const goalBannerNode = showGoalBanner ? (
-    <GoalBannerCard
-      paneId={pane.paneId}
-      goal={activeGoal}
-      backend={pane.backend}
-      compact={goalCtrl.isCompactGoalPane}
-      threadCapabilities={props.threadCapabilities ?? null}
-      editing={goalCtrl.isCompactGoalPane ? false : goalCtrl.mainGoalEditing}
-      stopping={goalCtrl.isCompactGoalPane ? goalCtrl.compactGoalStopping : false}
-      pendingRecord={goalCtrl.isCompactGoalPane ? goalCtrl.compactPendingRecord : goalCtrl.mainGoalPendingRecord}
-      currentDeviceId={goalCtrl.compactCurrentDeviceId}
-      hasReceiptRequest={goalCtrl.isCompactGoalPane ? goalCtrl.compactHasReceiptRequest : false}
-      online={props.connected !== false}
-      readOnly={pane.capabilities.readOnly}
-      recovery={props.goalRecovery ?? null}
-      onPause={props.onPauseGoal}
-      onResume={props.onResumeGoal}
-      onEdit={props.onEditGoal}
-      onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
-      onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
-      onReload={props.onReloadGoal}
-      onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
-    />
-  ) : null;
+  const goalBannerNode = showGoalBanner ? <ConversationPaneGoalBanner props={props} goalCtrl={goalCtrl} /> : null;
 
   return (
     <section
@@ -567,6 +577,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       data-thread-id={pane.threadId ?? ""}
       data-binding-epoch={pane.bindingEpoch}
       data-window-mode={windowMode}
+      data-dock-overlay={dockLayout.dockOverlayAttr}
+      data-scroll-collapse={dockLayout.scrollCollapseAttr}
       data-readonly={pane.capabilities.readOnly ? "true" : "false"}
       onCopy={event => {
         handleConversationPaneNativeCopy(event.nativeEvent, paneRootRef.current);
@@ -612,6 +624,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         history={stageHistory}
         isRunning={stageIsRunning}
         isCompacting={stageIsCompacting}
+        dockStageEl={pane.paneKind !== "subagent" ? dockStageEl : null}
+        onSyncDockReserve={dockOverlaySync.syncForScrollElement}
         transcriptHostRef={transcriptHostRef}
         localScrollAnchorRef={localScrollAnchorRef}
         handleScrollAnchorRef={lifecycle.handleScrollAnchorRef}
@@ -645,7 +659,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       {/* 按 6072e9be6 恢复（LP-0085 / LP-0508 / LP-0509 / LP-0606）：非 subagent 面板（含只读、过期与外部占用）保持挂载 ConversationDockStage，承载主目标卡、替代横幅及只读态提示词优化入口/弹窗不卸载。 */}
       {pane.paneKind !== "subagent" ? (
         <div
-          ref={composerDockRef}
+          ref={handleComposerDockRef}
           data-role="composer-dock-stage"
           className="w-full shrink-0"
           onFocus={() => composerScrollController.expand({ animated: true })}
@@ -653,6 +667,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         >
           <ConversationDockStage
             props={effectiveStageProps}
+            resolvedScheduledMessages={resolvedScheduledMessages}
+            resolvedHasComposerContextContent={dockContentFlags.hasComposerContextContent}
             currentDockMode={dock.currentDockMode}
             updateDockMode={dock.updateDockMode}
             dispatchDockEvent={dock.dispatchDockEvent}

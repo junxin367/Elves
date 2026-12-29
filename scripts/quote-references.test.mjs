@@ -2234,7 +2234,8 @@ test("[LP-0160] VirtualizedTranscript 跨多轮划词选区经 selectionchange �
 });
 
 // LP-0824：旧用例搬自 ref/scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:405-478
-test("[LP-0824] ScrollAnchorController 折叠态触底解锁 onBottomScrollWhileBlocked 与 220ms/6px 过渡保护窗口", async () => {
+// OPT-042 5.8：叠层后展开输入框不再改变正文区高度，删除 6px 额外容差与 220ms 保护窗口，保留折叠态触底解锁与标准 24px 阈值。
+test("[LP-0824] ScrollAnchorController 折叠态触底解锁 onBottomScrollWhileBlocked 与标准 24px 阈值（无额外容差窗口）", async () => {
   const scrollAnchor = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/scrollAnchor.ts");
   let now = 5000;
   let composerCollapsed = true;
@@ -2248,25 +2249,40 @@ test("[LP-0824] ScrollAnchorController 折叠态触底解锁 onBottomScrollWhile
       composerCollapsed = false;
     },
   });
-  assert.equal(typeof ctrl.armExtraTolerance, "function", "ScrollAnchorController 必须导出 armExtraTolerance");
 
-  // 1) 折叠态触底下滑：调用 onBottomScrollWhileBlocked 展开输入区，恢复 autoFollow 并施加 6px / 220ms 保护
+  // 1) OPT-042 5.8：不再导出展开过渡容差方法或展开保护 _MS 常量
+  assert.equal(
+    Object.keys(ctrl).some(name => /Tolerance/i.test(name)),
+    false,
+    "叠层后 ScrollAnchorController 不得再导出临时展开容差方法",
+  );
+  assert.deepEqual(
+    Object.keys(scrollAnchor)
+      .filter(name => name.endsWith("_MS"))
+      .sort(),
+    ["WHEEL_CONTINUITY_WINDOW_MS"],
+    "叠层后 scrollAnchor 仅保留 WHEEL_CONTINUITY_WINDOW_MS",
+  );
+
+  // 2) 折叠态触底下滑：调用 onBottomScrollWhileBlocked 展开输入区并恢复 autoFollow
   ctrl.syncScrollTop(550);
   const res1 = ctrl.onScroll({ scrollTop: 590, scrollHeight: 1000, clientHeight: 400, nowMs: now });
   assert.equal(expandCalls, 1, "折叠态用户主动下滑触底必须回调 onBottomScrollWhileBlocked");
   assert.equal(composerCollapsed, false);
   assert.equal(res1.state.autoFollow, true, "解除折叠阻断后必须恢复贴底跟随");
 
-  // 2) 220ms 过渡窗口内因输入区展开增加 6px gap 导致距底变为 28px（<= 24+6），仍保持贴底不反推脱附
-  now = 5100;
-  const res2 = ctrl.onScroll({ scrollTop: 590, scrollHeight: 1000, clientHeight: 382, nowMs: now });
-  assert.equal(res2.state.autoFollow, true, "220ms 过渡保护窗口内不得被 6px 高度变化反推脱附");
-
-  // 3) 220ms 窗口过期后恢复标准 24px 阈值；用户主动上滑立即清零过渡保护
+  // 3) 展开后用户上滑立即脱附，且始终遵循标准 24px 重吸附阈值（距底 28px 不重吸附，距底 24px 重吸附）
   ctrl.onUserScrollIntent("up");
   assert.equal(ctrl.getState().autoFollow, false);
+  now = 5050;
+  ctrl.syncScrollTop(550);
+  const resAt28 = ctrl.onScroll({ scrollTop: 572, scrollHeight: 1000, clientHeight: 400, nowMs: now });
+  assert.equal(resAt28.state.autoFollow, false, "无额外 6px 容差时距底 28px 不得重吸附");
+  const resAt24 = ctrl.onScroll({ scrollTop: 576, scrollHeight: 1000, clientHeight: 400, nowMs: now + 20 });
+  assert.equal(resAt24.state.autoFollow, true, "下滑至标准阈值距底 24px 应立即重吸附");
+
+  // 4) 持续处于 blocked 状态且无解锁回调时不得恢复贴底
   now = 5400;
-  composerCollapsed = true;
   const blockedCtrl = scrollAnchor.createScrollAnchorController({
     initialAutoFollow: false,
     now: () => now,
@@ -2275,13 +2291,6 @@ test("[LP-0824] ScrollAnchorController 折叠态触底解锁 onBottomScrollWhile
   blockedCtrl.syncScrollTop(550);
   blockedCtrl.onScroll({ scrollTop: 595, scrollHeight: 1000, clientHeight: 400, nowMs: now });
   assert.equal(blockedCtrl.getState().autoFollow, false, "持续处于 blocked 状态且无解锁回调时不得恢复贴底");
-
-  // 4) 手势周期内显式 armExtraTolerance(6, 220) 允许距底 28px（<= 24+6）重吸附
-  composerCollapsed = false;
-  ctrl.armExtraTolerance(6, 220, now);
-  ctrl.syncScrollTop(550);
-  ctrl.onScroll({ scrollTop: 600, scrollHeight: 1000, clientHeight: 372, nowMs: now });
-  assert.equal(ctrl.getState().autoFollow, true, "armExtraTolerance(6, 220) 须允许距底 28px 立即重吸附");
 });
 
 // LP-0390：ConversationPane -> MediaLightbox 透传 allowSvg

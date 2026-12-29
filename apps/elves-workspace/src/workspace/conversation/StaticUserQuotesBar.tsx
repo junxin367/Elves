@@ -2,7 +2,7 @@ import { type ContextMenuItem, type ContextMenuPoint, showToast } from "@elves/u
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject, useCallback, useRef, useState } from "react";
 import { type RemoteVideoAssetLike, createInlineChipSvgIcon } from "../../engines/markdown";
 import { getTranscriptScrollAnchorController } from "../../engines/panel/offscreenFreeze";
-import { type ScrollAnchorController, scrollTranscriptElementIntoView } from "../../engines/virtual";
+import { type ScrollAnchorController, readDockReservePx, scrollTranscriptElementIntoView } from "../../engines/virtual";
 import { useReaderStore } from "../reader/readerStore";
 import type { ConversationPaneIdentity, InlineQuoteChip, TopQuoteCard, TranscriptItem, transitionApprovalDockMode } from "./conversationModel";
 import type { MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
@@ -226,7 +226,8 @@ export function beginPaneProgrammaticNavigationToMessage(
     const boxRect = scrollEl.getBoundingClientRect();
     const maxTop = Math.max(0, (scrollEl.scrollHeight || 0) - (scrollEl.clientHeight || 0));
     if (Number.isFinite(nodeRect.top) && Number.isFinite(boxRect.top)) {
-      const rawTop = scrollEl.scrollTop + (nodeRect.top - boxRect.top) - Math.max(0, ((scrollEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
+      const visibleHeight = Math.max(0, (scrollEl.clientHeight || 0) - readDockReservePx(scrollEl));
+      const rawTop = scrollEl.scrollTop + (nodeRect.top - boxRect.top) - Math.max(0, (visibleHeight - (nodeRect.height || 0)) / 2);
       targetTop = Math.max(0, Math.min(maxTop, rawTop));
     }
   }

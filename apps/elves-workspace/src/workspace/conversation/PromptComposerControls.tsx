@@ -54,7 +54,6 @@ export interface ComposerToolbarRowProps {
   readonly hasSubmittableContent: boolean;
   readonly sendDisposition: SendDisposition;
   readonly compactForDock: boolean;
-  readonly mobileScrollCollapsed: boolean;
   readonly onTriggerAttach: () => void;
   readonly onOpenScheduleDialog: () => void;
   readonly onSubmitCurrent: (options?: { readonly sendModeOverride?: "steer" }) => void;
@@ -88,7 +87,6 @@ export function buildComposerToolbarRowProps(input: {
   readonly hasSubmittableContent: boolean;
   readonly sendDisposition: SendDisposition;
   readonly compactForDock: boolean;
-  readonly mobileScrollCollapsed: boolean;
   readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
   readonly onOpenScheduleDialog: () => void;
   readonly onSubmitCurrent: (options?: { readonly sendModeOverride?: "steer" }) => void;
@@ -205,7 +203,6 @@ export function buildComposerFormSurfaceProps(params: {
   readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
   readonly placeholder: string;
   readonly compactForDock: boolean;
-  readonly mobileScrollCollapsed: boolean;
   readonly lineCount: number;
 }) {
   const {
@@ -219,7 +216,6 @@ export function buildComposerFormSurfaceProps(params: {
     pmHostRef,
     placeholder,
     compactForDock,
-    mobileScrollCollapsed,
     lineCount,
   } = params;
   const {
@@ -298,7 +294,6 @@ export function buildComposerFormSurfaceProps(params: {
       // 用户要求：定时发送并使用「压缩」标签后（非禁用/断连提示态），去除编辑区后方的占位描述信息。
       suppressPlaceholder: hasScheduledCompact && !isDisabled,
       compactForDock,
-      mobileScrollCollapsed,
       text,
       isDisabled: isPromptDisabled,
       lineCount,
@@ -595,9 +590,8 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
     <div
       className={cn(
         "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
-        compactForDock
-          ? "mt-[4px]"
-          : "mt-[6px] max-[760px]:mt-[var(--composer-toolbar-gap,6px)] [[data-composer-animating=true]_&]:max-[760px]:transition-[margin-top] [[data-composer-animating=true]_&]:max-[760px]:duration-[180ms] [[data-composer-animating=true]_&]:max-[760px]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        // OPT-042 5.4：非紧凑态默认 mt-[6px]；仅在 workspace-app.css `.conversation-pane[data-scroll-collapse="enabled"]` 下读取 --composer-toolbar-gap。
+        compactForDock ? "mt-[4px]" : "mt-[6px]",
       )}
     >
       <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">
@@ -701,7 +695,6 @@ function areComposerToolbarRowPropsEqual(prev: ComposerToolbarRowProps, next: Co
     prev.hasSubmittableContent === next.hasSubmittableContent &&
     prev.sendDisposition === next.sendDisposition &&
     prev.compactForDock === next.compactForDock &&
-    prev.mobileScrollCollapsed === next.mobileScrollCollapsed &&
     prev.selectedThreadId === next.selectedThreadId &&
     prev.threadMeta === next.threadMeta &&
     prev.permissionsSaving === next.permissionsSaving &&

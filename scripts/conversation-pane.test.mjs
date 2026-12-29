@@ -6781,10 +6781,14 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
     const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
     const paneHelpers = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
     const vtMod = await server.ssrLoadModule("/src/engines/virtual/VirtualizedTranscript.tsx");
+    const writerMod = await server.ssrLoadModule("/src/engines/virtual/transcriptScrollWriter.ts");
     assert.equal(typeof paneHelpers.canTriggerPaneReachedBottomRead, "function", "ConversationPaneHelpers 须导出 canTriggerPaneReachedBottomRead");
     assert.equal(typeof vtMod.shouldShowJumpToBottomButton, "function", "VirtualizedTranscript 须导出 shouldShowJumpToBottomButton");
+    assert.equal(typeof writerMod.measureUserScrollDelta, "function", "OPT-042 5.3：transcriptScrollWriter 须导出 measureUserScrollDelta");
+    assert.match(virtualSrc, /\bmeasureUserScrollDelta\s*\(/, "OPT-042 5.3：VirtualizedTranscript 必须统一经 measureUserScrollDelta 从滚动事件计算用户位移");
 
-    // 移动端折叠输入区触底展开时，isBlockedFromReengage 读取同步 isCollapsed()，同帧恢复 autoFollow 并叠加 6px 容差
+    // OPT-042 5.3：移动端收放改为由滚动事件里的 measureUserScrollDelta 驱动（在 anchor.onScroll 更新 lastScrollTop 之前计算）；
+    // 程序改写 scrollTop 算 0 不误折叠，用户真实上滚折叠，下滑触底后同步展开并恢复 autoFollow（无额外容差窗口）。
     const mobileComposer = paneMod.createComposerScrollController({
       enabled: true,
       isNarrowViewport: () => true,
@@ -6799,10 +6803,38 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
         reengagedCount += 1;
       },
     });
+    const scrollEl = { scrollTop: 600, scrollHeight: 1000, clientHeight: 400 };
+    anchor.syncScrollTop(600);
+
+    // 列表程序改写不触发折叠
+    writerMod.writeTranscriptScrollTop(scrollEl, 520, { controller: anchor, source: "virtualizer" });
+    const rewriteDelta = writerMod.measureUserScrollDelta(scrollEl, {
+      scrollTop: scrollEl.scrollTop,
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
+      lastScrollTop: anchor.getLastScrollTop(),
+      programmaticNavActive: anchor.isProgrammaticNavigationActive(),
+    });
+    assert.equal(rewriteDelta, 0, "程序写入不得产生收放位移");
+    mobileComposer.scrollConversation(rewriteDelta, scrollEl);
+    assert.equal(mobileComposer.isCollapsed(), false, "列表程序改写后移动端输入区不得误折叠");
+
+    // 用户真实上滚 -160px：必须在 anchor.onScroll 之前调用 measureUserScrollDelta
     anchor.onUserScrollIntent("up");
-    anchor.onScroll({ scrollTop: 300, scrollHeight: 1000, clientHeight: 400, nowMs: 100 });
-    mobileComposer.scrollConversation(-160, { scrollTop: 300, scrollHeight: 1000, clientHeight: 400 });
-    assert.equal(mobileComposer.isCollapsed(), true, "上滚后移动端输入区应进入折叠态");
+    scrollEl.scrollTop = 360;
+    const userUpDelta = writerMod.measureUserScrollDelta(scrollEl, {
+      scrollTop: scrollEl.scrollTop,
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
+      lastScrollTop: anchor.getLastScrollTop(),
+      programmaticNavActive: anchor.isProgrammaticNavigationActive(),
+    });
+    assert.equal(userUpDelta, -160, "用户真实上滚应精确测得 -160px 位移");
+    mobileComposer.scrollConversation(userUpDelta, scrollEl);
+    anchor.onScroll({ scrollTop: 360, scrollHeight: 1000, clientHeight: 400, nowMs: 100 });
+    assert.equal(mobileComposer.isCollapsed(), true, "用户上滚后移动端输入区应进入折叠态");
+
+    scrollEl.scrollTop = 585;
     anchor.onScroll({ scrollTop: 585, scrollHeight: 1000, clientHeight: 400, nowMs: 200 });
     assert.equal(mobileComposer.isCollapsed(), false, "下滑触底后输入区须同步展开");
     assert.equal(anchor.getState().autoFollow, true, "同步展开后 isBlockedFromReengage()=false 须立即恢复贴底跟随");

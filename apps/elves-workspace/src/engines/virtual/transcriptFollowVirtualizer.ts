@@ -8,6 +8,7 @@
  */
 
 import type { Virtualizer, VirtualizerOptions } from "@tanstack/react-virtual";
+import { syncDockReserveForScrollElement } from "./dockReserve";
 import { BOTTOM_SNAP_THRESHOLD_PX, type ScrollAnchorController } from "./scrollAnchor";
 import { writeTranscriptScrollTop } from "./transcriptScrollWriter";
 
@@ -111,6 +112,7 @@ export function createTranscriptVirtualizerScrollToFn(params: {
       }
       anchorExecutor.clearReadingAnchor();
     }
+    syncDockReserveForScrollElement(el);
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const adjustments = options?.adjustments;
     const targetOffset = isFollowPin ? maxTop : offset + (adjustments ?? 0);
@@ -237,6 +239,7 @@ export function createTranscriptFollowController(params: {
     syncFollowOptions(true);
     const el = getScrollElement();
     if (!el || !el.isConnected || el.clientHeight <= 0) return;
+    syncDockReserveForScrollElement(el);
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const curTop = Math.max(0, el.scrollTop);
     if (Math.abs(maxTop - curTop) < 1) {

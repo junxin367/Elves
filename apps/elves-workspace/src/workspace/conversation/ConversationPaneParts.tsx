@@ -20,6 +20,7 @@ import { useThreadSkillInstanceId } from "../../stores/threadStructure";
 import { MessageRowContentLayers, type MessageRowProps, hasVisibleUserMessageBody } from "./ConversationMessageRow";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import { findTranscriptMessageNode } from "./ConversationPaneScrollHelpers";
+import { GoalBannerCard } from "./GoalBannerCard";
 import type {
   ConversationPaneIdentity,
   TopQuoteCard,
@@ -92,8 +93,13 @@ export interface ConversationTranscriptStageProps {
     readonly onTranscriptAreaClick: (event: React.MouseEvent<HTMLDivElement>) => void;
     readonly onUserScrollDelta: (
       deltaY: number,
-      meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
-    ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void;
+      meta: {
+        readonly scrollTop: number;
+        readonly scrollHeight: number;
+        readonly clientHeight: number;
+        readonly source: "scroll" | "wheel" | "touch" | "taskPlan";
+      },
+    ) => { readonly expandedNow?: boolean } | void;
     readonly onUserScroll?: () => void;
     readonly onBeforeJumpToBottom: () => void;
     readonly onReachedBottomRead: () => void;
@@ -704,4 +710,38 @@ export function usePaneSendTimingEffects({
     const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
     observeConversationPaneSendTimingQueue(threadId, composerDockRef.current, Math.max(0, now - timingRenderStartedAt));
   }, [threadId, queuedTimingSignature]);
+}
+
+export function ConversationPaneGoalBanner({
+  props,
+  goalCtrl,
+}: {
+  readonly props: ConversationPaneProps;
+  readonly goalCtrl: ReturnType<typeof usePaneGoalController>;
+}) {
+  const { pane, activeGoal = null } = props;
+  return (
+    <GoalBannerCard
+      paneId={pane.paneId}
+      goal={activeGoal}
+      backend={pane.backend}
+      compact={goalCtrl.isCompactGoalPane}
+      threadCapabilities={props.threadCapabilities ?? null}
+      editing={goalCtrl.isCompactGoalPane ? false : goalCtrl.mainGoalEditing}
+      stopping={goalCtrl.isCompactGoalPane ? goalCtrl.compactGoalStopping : false}
+      pendingRecord={goalCtrl.isCompactGoalPane ? goalCtrl.compactPendingRecord : goalCtrl.mainGoalPendingRecord}
+      currentDeviceId={goalCtrl.compactCurrentDeviceId}
+      hasReceiptRequest={goalCtrl.isCompactGoalPane ? goalCtrl.compactHasReceiptRequest : false}
+      online={props.connected !== false}
+      readOnly={pane.capabilities.readOnly}
+      recovery={props.goalRecovery ?? null}
+      onPause={props.onPauseGoal}
+      onResume={props.onResumeGoal}
+      onEdit={props.onEditGoal}
+      onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
+      onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
+      onReload={props.onReloadGoal}
+      onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
+    />
+  );
 }

@@ -27,6 +27,7 @@ import { runE15 } from "./scenarios/e15.mjs";
 import { runE16Reduced } from "./scenarios/e16.mjs";
 import { runE17 } from "./scenarios/e17.mjs";
 import { runE18Composer } from "./scenarios/e18.mjs";
+import { runE22Desktop, runE22Mobile } from "./scenarios/e22.mjs";
 import { runE24 } from "./scenarios/e24.mjs";
 import { runE25 } from "./scenarios/e25.mjs";
 import { runE26 } from "./scenarios/e26.mjs";
@@ -72,6 +73,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E18③",
   "E20",
   "E21",
+  "E22",
   "E23",
   "E24",
   "E25",
@@ -610,6 +612,27 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         run: () => runE18Composer({ device, assetRoot, limits }),
       });
     }
+  }
+  if (want("E22")) {
+    // 阶段 3.5 / E22：拆分为手机与电脑两个并行任务（A2/A4/A8/A11），并入浏览器池不拖长总耗时
+    tasks.push({
+      weight: 54,
+      expectedItems: [
+        { id: "E22", target: "A11-cutline", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
+        { id: "E22", target: "A4-stream-agy", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
+        { id: "E22", target: "A2-collapse", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
+        { id: "E22", target: "A8-mobile-side", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
+      ],
+      run: () => runE22Mobile({ assetRoot, fixturesDir, limits }),
+    });
+    tasks.push({
+      weight: 36,
+      expectedItems: [
+        { id: "E22", target: "A11-cutline", device: "电脑", rerunCmd: "npm run experience:check -- --only E22" },
+        { id: "E22", target: "A8-locked", device: "电脑", rerunCmd: "npm run experience:check -- --only E22" },
+      ],
+      run: () => runE22Desktop({ assetRoot, limits }),
+    });
   }
   if (want("E24")) {
     // 阶段 0.6 第 4 节：E24 完整跑电脑与手机共 6 项，提交钩子（--staged）只跑电脑三项。

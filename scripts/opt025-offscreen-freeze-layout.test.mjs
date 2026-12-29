@@ -26,6 +26,7 @@ const { createScrollAnchorController } = await importWorkspaceModule("apps/elves
 function createFakeElement({ tagName = "DIV", top = 0, bottom = 100, left = 0, width = 950, attrs = {}, classes = [] } = {}) {
   const classSet = new Set(classes);
   const attrMap = new Map(Object.entries(attrs));
+  const styleProps = new Map();
   const children = [];
   const el = {
     tagName,
@@ -37,7 +38,18 @@ function createFakeElement({ tagName = "DIV", top = 0, bottom = 100, left = 0, w
     scrollHeight: 2000,
     clientHeight: 600,
     clientWidth: width,
-    style: { containIntrinsicBlockSize: "" },
+    style: {
+      containIntrinsicBlockSize: "",
+      setProperty(k, v) {
+        styleProps.set(k, String(v));
+      },
+      removeProperty(k) {
+        styleProps.delete(k);
+      },
+      getPropertyValue(k) {
+        return styleProps.get(k) ?? "";
+      },
+    },
     classList: {
       add(...names) {
         for (const n of names) classSet.add(n);
@@ -243,7 +255,7 @@ test("OPT-025 测试 2：O(log N) 二分可见集查找（500 项列表步数 <=
   }
 });
 
-test("OPT-025 测试 3：视口正中心阅读锚定（贴顶锁 0、贴底吸底、中段块纵比回写）与 panelPushController 订阅同步", () => {
+test("OPT-025 测试 3：视口正中心阅读锚定（贴顶锁 0、贴底吸底、中段块纵比回写、扣减停靠留白）与 panelPushController 订阅同步", async () => {
   const prevHtmlElement = globalThis.HTMLElement;
   globalThis.HTMLElement = Object;
   try {
@@ -289,6 +301,40 @@ test("OPT-025 测试 3：视口正中心阅读锚定（贴顶锁 0、贴底吸�
     const prevTop = scrollEl.scrollTop;
     alignCenterReadingAnchor(scrollEl, blockAnchor, scrollAnchor);
     assert.equal(scrollEl.scrollTop, prevTop + 180);
+
+    // 3c-reserve（OPT-042 5.2）：存在停靠留白 160px 时，可视区中心由 300px 上移至 (600-160)/2 = 220px，捕获与对齐均须扣掉留白
+    const { writeDockReservePx } = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/dockReserve.ts");
+    const reserveScrollEl = createFakeElement({ top: 0, bottom: 600, width: 950 });
+    reserveScrollEl.scrollHeight = 2900;
+    reserveScrollEl.clientHeight = 600;
+    reserveScrollEl.scrollTop = 800;
+    writeDockReservePx(reserveScrollEl, 160);
+    const reserveListEl = createFakeElement({ top: 0, bottom: 2900, width: 950 });
+    let upperDocTop = 920; // visual [120, 280]，覆盖扣留白后的中心 y=220（ratio = 100/160 = 0.625）
+    const upperCard = {
+      ...createFakeElement({ top: 120, bottom: 280, attrs: { "data-index": "4" }, classes: ["message-turn-item"] }),
+      getBoundingClientRect() {
+        const visualTop = upperDocTop - reserveScrollEl.scrollTop;
+        return { top: visualTop, bottom: visualTop + 160, left: 0, right: 950, width: 950, height: 160 };
+      },
+    };
+    const lowerCard = {
+      ...createFakeElement({ top: 280, bottom: 480, attrs: { "data-index": "5" }, classes: ["message-turn-item"] }),
+      getBoundingClientRect() {
+        const visualTop = 1080 - reserveScrollEl.scrollTop;
+        return { top: visualTop, bottom: visualTop + 200, left: 0, right: 950, width: 950, height: 200 };
+      },
+    };
+    reserveListEl.appendChild(upperCard);
+    reserveListEl.appendChild(lowerCard);
+    const reserveAnchor = captureCenterReadingAnchor(reserveScrollEl, reserveListEl, { isAutoFollowing: false });
+    assert.equal(reserveAnchor?.mode, "block");
+    assert.equal(reserveAnchor?.el, upperCard, "扣掉 160px 留白后，中心参照行应命中 y=220 处的 upperCard 而非 y=300 处的 lowerCard");
+    assert.equal(reserveAnchor?.ratio, 0.625);
+    upperDocTop += 140;
+    alignCenterReadingAnchor(reserveScrollEl, reserveAnchor, scrollAnchor);
+    assert.equal(reserveScrollEl.scrollTop, 940, "alignCenterReadingAnchor 对齐时同样必须扣掉留白并精准补偿 +140px");
+    writeDockReservePx(reserveScrollEl, 0);
 
     // 3d. resolveMainTranscriptElements 优先命中真实滚动容器而非外层 #messages 外壳
     const root = createFakeElement();

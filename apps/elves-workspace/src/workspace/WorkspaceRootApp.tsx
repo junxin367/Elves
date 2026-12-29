@@ -8528,6 +8528,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }}
         conversation={{
           pane: paneIdentity,
+          // 用户要求（OPT-042 5.5 / A8）：手机/Android 整页查看侧边会话时显式透传，锁定编辑框收放且有附属条时切回上下排列。
+          isSideThreadView: isViewingSideThread,
           items: transcriptItems,
           scrollAnchorRef: mainScrollAnchorRef,
           onAutoFollowChange: handleMainAutoFollowChange,

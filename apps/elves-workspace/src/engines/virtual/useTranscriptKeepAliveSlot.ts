@@ -1,4 +1,5 @@
 import { type RefObject, startTransition, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { syncDockReserveForScrollElement } from "./dockReserve";
 import type { ScrollAnchorController } from "./scrollAnchor";
 import type { TranscriptAnchorExecutor } from "./transcriptAnchorExecutor";
 
@@ -198,6 +199,8 @@ export function useKeepAliveSlotActivationEffects(params: {
     }
 
     if (!wasActive && active) {
+      // 阶段 3.5 第 1 节：后台保活槽切回显示后（clientHeight > 0）先同步该容器的叠层留白，再在同一帧内恢复位置或贴底。
+      if (el) syncDockReserveForScrollElement(el);
       anchorExecutor.attach();
       const currentFollow = controller.getState().autoFollow;
       onReactivatedAutoFollowSync?.(currentFollow);
@@ -210,6 +213,8 @@ export function useKeepAliveSlotActivationEffects(params: {
         } else {
           needsReactivatedBottomPinRef.current = true;
         }
+      } else if (el) {
+        anchorExecutor.syncBaseline();
       }
       return;
     }

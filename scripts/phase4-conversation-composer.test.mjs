@@ -19265,7 +19265,6 @@ test("[LP-0534] buildComposerFormSurfaceProps 须向 autocomplete 透传 selecte
     pmHostRef: { current: null },
     placeholder: "",
     compactForDock: false,
-    mobileScrollCollapsed: false,
     lineCount: 1,
   });
   assert.equal(surface.autocomplete.selectedSkills, skills, "LP-0534：buildComposerFormSurfaceProps 必须向 autocomplete 透传 selectedSkills");

@@ -1,7 +1,7 @@
 // E2b：回答结束不跳动（① 等 600ms 再结束；② 写完立刻结束，只压过程步骤；③ AGY 拆两次结束隔 150ms）。
 // E2b② 同步复用同一次回放产出 E23（*-steps 流式不闪）。
 
-import { makeCheckResult } from "../probe.mjs";
+import { makeCheckResult, round1 } from "../probe.mjs";
 import {
   SHORT_ANSWER,
   backendOf,
@@ -15,6 +15,16 @@ import {
 } from "../replay.mjs";
 import { buildE18CollapseResult } from "./e18.mjs";
 import { buildStreamNoFlickerResult } from "./turn-plain.mjs";
+
+/** 验收加固（Neon #2）：换参照为输入区顶边后，endSettledBlankPx < 0 代表末行被输入区遮挡，必须判定不通过并输出遮挡像素。 */
+export function evaluateE2bSettledBlank(endSettledBlankPx, limBlank) {
+  const ok = endSettledBlankPx >= 0 && endSettledBlankPx <= limBlank;
+  const summary =
+    endSettledBlankPx < 0
+      ? `1s后被输入区遮挡 ${round1(-endSettledBlankPx)}px（blankPx=${endSettledBlankPx}px < 0）`
+      : `1s后空白 ${endSettledBlankPx}px（上限 ${limBlank}）`;
+  return { ok, summary };
+}
 
 const BUNDLE_THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued"];
 
@@ -254,7 +264,8 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, frames,
       const midGapOk =
         !midGap ||
         (typeof limMidShift === "number" && typeof limMidStyle === "number" && midGap.maxShiftPx <= limMidShift && midGap.styleChanges <= limMidStyle);
-      const passed = metrics.endMaxDownPx <= limDown && metrics.endMaxUpPx <= limUp && metrics.endSettledBlankPx <= limBlank && midGapOk;
+      const { ok: blankOk, summary: blankSummary } = evaluateE2bSettledBlank(metrics.endSettledBlankPx, limBlank);
+      const passed = metrics.endMaxDownPx <= limDown && metrics.endMaxUpPx <= limUp && blankOk && midGapOk;
       const midSummary = midGap ? `、中途位移 ${midGap.maxShiftPx}px/字号变 ${midGap.styleChanges} 次` : "";
       const fullPreconditions = midGap
         ? {
@@ -281,7 +292,7 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, frames,
             ...(midGap ? { midShiftPx: midGap.maxShiftPx, midStyleChanges: midGap.styleChanges } : {}),
           },
           limit: { downPx: limDown, upPx: limUp, blankPx: limBlank, ...(midGap ? { midShiftPx: limMidShift, midStyleChanges: limMidStyle } : {}) },
-          summary: `结束 ↓${metrics.endMaxDownPx}px（上限 ${limDown}）、↑${metrics.endMaxUpPx}px（上限 ${limUp}）、1s后空白 ${metrics.endSettledBlankPx}px（上限 ${limBlank}）${midSummary}`,
+          summary: `结束 ↓${metrics.endMaxDownPx}px（上限 ${limDown}）、↑${metrics.endMaxUpPx}px（上限 ${limUp}）、${blankSummary}${midSummary}`,
           details: midGap?.detail ? [midGap.detail] : undefined,
           rerunCmd: "npm run experience:check -- --only E2b",
         }),

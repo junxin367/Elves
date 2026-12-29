@@ -24,6 +24,30 @@
   initial-value: 280px;
 }
 
+/* 用户要求（OPT-042 / 2026-12-25 选定第 3 种变量写法）：
+ * 输入区收放与叠层留白的 4 个 CSS 自定义属性注册为 inherits: false，且只写入真正消费它的元素上，
+ * 避免滑动收放或留白变化时向下级联触发整个表单或消息列表大面积样式重算；旧浏览器自然回退普通继承。 */
+@property --composer-rows {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --composer-reveal {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --composer-toolbar-gap {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --composer-dock-reserve {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
 /*
  * 用户特定要求（UIP-0240 / A27）：在顶层工作区壳体声明 --main-nav-width（桌面 52px，手机/Android 0px），
  * 使会话工作区与设置页（SettingsPage 1000px 整窗居中公式）共同继承同一主导航宽度，消除设置页右移 52px 偏差；
@@ -252,10 +276,11 @@
     padding-right: 59px;
   }
 
-  /* 按 v0.1.3 基线还原（UIP-0137）：稳态正文滚动容器保持 overflow-x: auto；后台保活槽复用同款内边距与滚动条槽宽防止切后台触发列宽变更 */
+  /* 按 v0.1.3 基线还原（UIP-0137）并结合 OPT-042 5.2 叠层留白：稳态正文滚动容器保持 overflow-x: auto，下内边距为 26px + --composer-dock-reserve，scroll-padding-bottom 对齐留白供 Tab 焦点避让；后台保活槽复用同款内边距与滚动条槽宽防止切后台触发列宽变更 */
   .conversation-messages-scroller--main,
   .conversation-messages-scroller--main-inactive {
-    padding: 26px var(--content-padding-end, 24px) 26px var(--content-padding-start, 24px);
+    padding: 26px var(--content-padding-end, 24px) calc(26px + var(--composer-dock-reserve, 0px)) var(--content-padding-start, 24px);
+    scroll-padding-bottom: var(--composer-dock-reserve, 0px);
     scrollbar-gutter: stable both-edges;
   }
 
@@ -275,6 +300,8 @@
 /* 用户要求（2026-12-23）：新建会话欢迎提示固定位置，不随底部编辑区高度或实例文案行数变化而位移（桌面与手机共用）。
  * --new-chat-welcome-dock-reserve = 实测单行空编辑区基准高 + 滚动容器下内边距（桌面 190+26=216px，手机 196+22=218px）；
  * --new-chat-welcome-top-offset = 1 行说明时的 .welcome 基准高度 × 0.4（桌面 107.75×0.4≈43px，手机 100.08×0.4≈40px），用于固定标题顶边。
+ * OPT-042 叠层下仍成立：虽然正文区高度比上下排列多了留白量，但滚动容器 padding-bottom 同步增加了等额 --composer-dock-reserve，
+ * 容器 content-box 高度不变，且可用高度仍按 stageTop -> .conversation-pane bottom 减去固定基准预留计算，因此标题位置一致且无多余滚动条。
  * 调整默认新建会话编辑区高度或 .conversation-messages-scroller--main 底部留白时须同步核对。 */
 .new-chat-welcome-stage {
   --new-chat-welcome-dock-reserve: 216px;
@@ -299,6 +326,7 @@
 /* 用户要求（2026-12-24）：桌面主会话左侧用户消息导航位置固定，不随底部编辑区（多行输入、附件、队列、目标卡、审批/问答等）高度变化而上移。
  * --user-msg-nav-dock-reserve = Chromium 实测桌面已有会话单行空编辑区基准总高（4px 上边距 + 132px 空编辑框 + 20px 底边距 = 156px）；
  * 其中 132px = 80px 输入区 + 12px 内边距 + 2px 边框 + 6px 工具栏间距 + 32px 工具栏（与 ComposerBanners.tsx 基线一致）。
+ * OPT-042 叠层下仍成立：导航轨道直接挂载于 .conversation-pane，bottom 仍相对面板底边预留 156px + 16px，不受叠层正文延伸影响。
  * bottom 额外加 16px 与 top-4（16px）对称，使默认单行空编辑区下居中位置保持不变，编辑区变高时 0px 位移。
  * 独立挂载（非 .conversation-pane 直接子元素）的 UserMessageNavRail 仍沿用自身 top-4 bottom-4。
  * 调整默认已有会话编辑区高度（.composer、.prompt-editor、.composer-toolbar）或 .composer-area 上下留白时须同步核对。 */
@@ -473,12 +501,123 @@
 @media (max-width: 760px) {
   .conversation-messages-scroller--main,
   .conversation-messages-scroller--main-inactive {
-    padding: 22px 18px 22px 18px;
+    padding: 22px 18px calc(22px + var(--composer-dock-reserve, 0px)) 18px;
+    scroll-padding-bottom: var(--composer-dock-reserve, 0px);
   }
 
   .conversation-pane[data-pane-kind="main"] .scroll-to-bottom {
     left: 50%;
     bottom: 10px;
+  }
+}
+
+/*
+ * 用户要求（OPT-042 / 2026-12-24～2026-12-26）：
+ * 1. 全端共用同构输入区叠层架构（data-dock-overlay="true"），输入区停靠层覆盖在正文区上方，
+ *    裁切线固定在输入卡片底边上方 24px（首帧默认 44px + safe-area，运行期由 paneDockLayout.ts 按实测位置同步），
+ *    正文滚动条延伸到输入卡片旁边且圆角外/统计小字处绝不露正文；
+ * 2. 电脑端、平板、横屏与侧边会话锁定编辑框高度（data-scroll-collapse="locked"），
+ *    仅手机竖屏主会话叠层态（data-scroll-collapse="enabled"）读取 --composer-rows / --composer-reveal / --composer-toolbar-gap；
+ * 3. 手机竖屏主会话叠层态下附属条（排队/定时/目标状态/目标卡）左右边距 6px（正文列 18px - 输入卡 12px = 6px）且底边下伸 6px 垫入卡片圆角后方，
+ *    目标卡去除底部 6px 间隙贴住输入卡片，上方有排队条时顶部两角改直角；
+ * 4. 回到底部与返回最新消息按钮挂到 [data-role="composer-dock-stage"] 随停靠区上移，停靠区不阻挡两侧正文点击与滚动条拖动，按钮单独可点；
+ * 5. 全部规则置于未分层区域，严格零 !important。同步核对 paneDockLayout.ts、ConversationPane.tsx、ConversationDockStageParts.tsx、ComposerBodyParts.tsx。
+ */
+.conversation-messages-scroller--side {
+  padding-top: 20px;
+  padding-right: 12px;
+  padding-bottom: calc(20px + var(--composer-dock-reserve, 0px));
+  padding-left: 12px;
+  scroll-padding-bottom: var(--composer-dock-reserve, 0px);
+}
+
+.conversation-pane > [data-role="composer-dock-stage"] {
+  position: relative;
+}
+
+.conversation-pane[data-dock-overlay="true"] > .messages {
+  margin-bottom: calc(44px + var(--safe-area-bottom, 0px));
+}
+
+.conversation-pane[data-dock-overlay="true"] > [data-role="composer-dock-stage"] {
+  position: absolute;
+  inset: auto 0 0 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.conversation-pane[data-dock-overlay="true"] .composer-area > * {
+  pointer-events: auto;
+}
+
+.conversation-pane[data-scroll-collapse="enabled"] .composer-input {
+  display: grid;
+  grid-template-rows: var(--composer-rows, 1fr);
+  opacity: var(--composer-reveal, 1);
+}
+
+.conversation-pane[data-scroll-collapse="enabled"] .composer-input[data-composer-animating="true"] {
+  transition:
+    grid-template-rows 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.conversation-pane[data-scroll-collapse="enabled"] .composer-input-content {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.conversation-pane[data-scroll-collapse="enabled"] .composer:not(.is-compact-for-approval) .composer-toolbar {
+  margin-top: var(--composer-toolbar-gap, 6px);
+}
+
+.conversation-pane[data-scroll-collapse="enabled"] .composer:not(.is-compact-for-approval) .composer-toolbar[data-composer-animating="true"] {
+  transition: margin-top 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-pane[data-scroll-collapse="enabled"] .composer-input[data-composer-animating="true"],
+  .conversation-pane[data-scroll-collapse="enabled"] .composer:not(.is-compact-for-approval) .composer-toolbar[data-composer-animating="true"] {
+    transition: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .composer-context {
+    margin: 0 6px -6px;
+    padding-bottom: 5px;
+  }
+
+  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .goal-dock-slot {
+    margin: 0 6px -6px;
+  }
+
+  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .goal-dock-slot > * {
+    border-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+    padding-bottom: 11px;
+  }
+
+  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .composer-context + .goal-dock-slot > * {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+}
+
+.conversation-pane > [data-role="composer-dock-stage"] > .scroll-to-bottom {
+  bottom: calc(100% + 12px);
+  pointer-events: auto;
+}
+
+.conversation-pane > [data-role="composer-dock-stage"] > [data-role="detached-return-latest-bar"] {
+  bottom: calc(100% + 12px);
+}
+
+@media (max-width: 760px) {
+  .conversation-pane > [data-role="composer-dock-stage"] > .scroll-to-bottom,
+  .conversation-pane[data-pane-kind="main"] > [data-role="composer-dock-stage"] > .scroll-to-bottom {
+    bottom: calc(100% + 10px);
   }
 }
 

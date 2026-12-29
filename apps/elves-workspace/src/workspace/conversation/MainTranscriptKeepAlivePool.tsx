@@ -276,6 +276,8 @@ export interface MainKeepAliveSlotSnapshot {
   readonly isCompacting: boolean;
   readonly isBlockedFromReengage: () => boolean;
   readonly handleBottomScrollWhileBlocked: () => void;
+  readonly dockStageEl?: HTMLDivElement | null;
+  readonly onSyncDockReserve?: (scrollEl: HTMLElement | null) => void;
   readonly renderMessageRow: (rowProps: PaneMessageRowProps) => ReactNode;
 }
 
@@ -388,7 +390,7 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
     ? isActive
       ? "conversation-messages-scroller--main"
       : "conversation-messages-scroller--main-inactive"
-    : "px-3 py-5";
+    : "conversation-messages-scroller--side";
 
   return (
     <div
@@ -425,6 +427,8 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
         onRegisterScrollToItem={refs.handleRegisterScrollToItem}
         onVirtualScrollTargetMounted={state.interactions.handleVirtualScrollTargetMounted}
         onUserScrollDelta={handlers.onUserScrollDelta}
+        onSyncDockReserve={snapshot.onSyncDockReserve}
+        floatingButtonPortalTarget={isActive ? (snapshot.dockStageEl ?? null) : null}
         onUserScroll={handlers.onUserScroll}
         onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
         isDetached={windowMode === "detached"}

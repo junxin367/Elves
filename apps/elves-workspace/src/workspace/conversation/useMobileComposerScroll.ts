@@ -1,11 +1,15 @@
-// 按 6072e9be6 恢复（LP-0487）：旧位置 assets/harness/features/composer/composer.js:180-308（C10-0239~C10-0246）
-// 手机端/窄视口（<= 760px）主会话正文滚动渐进折叠输入区、点击/聚焦展开并主动聚焦编辑框、
-// 跨 760px 切回桌面恢复展开并联动 recheckFollowAtBottom，支持独立手势挂载与外置统一手势管线。
+/**
+ * 手机竖屏主会话正文滚动渐进收放编辑框控制器（OPT-042 / 阶段 3.5）。
+ *
+ * 用户要求（2026-12-24～2026-12-25 确认，第 3 种变量写法）：
+ * 1. `--composer-rows`、`--composer-reveal` 仅写在 `.composer-input` 上，`--composer-toolbar-gap` 仅写在 `.composer-toolbar` 上
+ *    （均由 workspace-app.css 注册 `@property ... inherits: false`，避免每帧重算整个表单样式）；
+ * 2. 禁止写入内联 `pointer-events`，禁止直接写元素高度；收放样式仅在 `.conversation-pane[data-scroll-collapse="enabled"]` 下生效；
+ * 3. 完全展开（`reveal === 1`）后立即删除全部三个变量回落样式默认值，不残留 `1` / `6px`；
+ * 4. 仅由正文 `scroll` 事件（真实用户滚动位移）与触底继续上推驱动，滑 2px 收放 1px（行程 `max(160px, 自然高 × 2)`），
+ *    “是否收起”不进入 React 状态，收放期间零面板重渲染。
+ */
 
-import { canNestedVerticalScrollConsume } from "../../engines/virtual/scrollAnchor";
-import { taskPlanScrollHandled } from "./taskPlanScroll";
-
-// 仅拦截真正打开的浮层/弹框列表，排除常驻侧栏「最近会话列表」自带的裸 [role="listbox"]（fix4 G1-D：LP-0487 / LP-0523 / LP-0824）。
 export const MOBILE_COMPOSER_POPUP_SELECTOR =
   '.composer-popover, .elves-menu-popup, [role="menu"], [data-base-ui-portal] [role="listbox"], #model-settings, .model-settings, .ui-popup, [data-role="slash-menu"], [data-role="mention-menu"], [data-role="skill-menu"], dialog[open], .workspace.sidebar-open';
 
@@ -38,10 +42,15 @@ export function canMobileComposerCollapseNow(input: MobileComposerCollapseGuardI
   return true;
 }
 
+export interface EventTargetLike {
+  readonly addEventListener: (type: string, listener: (event: any) => void, options?: AddEventListenerOptions | boolean) => void;
+  readonly removeEventListener: (type: string, listener: (event: any) => void, options?: EventListenerOptions | boolean) => void;
+}
+
 export interface ComposerRevealStyleTarget {
   readonly dataset?: Record<string, string | undefined>;
+  readonly classList?: { readonly contains?: (token: string) => boolean };
   readonly style?: {
-    pointerEvents?: string;
     setProperty?: (name: string, value: string) => void;
     removeProperty?: (name: string) => void;
     getPropertyValue?: (name: string) => string;
@@ -51,11 +60,7 @@ export interface ComposerRevealStyleTarget {
     readonly scrollHeight?: number;
   } | null;
   readonly offsetHeight?: number;
-  readonly querySelector?: (selector: string) => {
-    readonly offsetHeight?: number;
-    readonly scrollHeight?: number;
-    readonly style?: { readonly height?: string };
-  } | null;
+  readonly querySelector?: (selector: string) => any;
   readonly getBoundingClientRect?: () => { readonly height: number };
   readonly setAttribute?: (name: string, value: string) => void;
   readonly removeAttribute?: (name: string) => void;
@@ -79,6 +84,16 @@ interface ComposerRevealAnimState {
 const MOBILE_COMPOSER_EXPAND_TIMEOUT_MS = 220;
 const revealAnimStateByInput = new WeakMap<object, ComposerRevealAnimState>();
 
+function resolveToolbarTarget(target: ComposerRevealStyleTarget | null | undefined): ComposerRevealStyleTarget | null {
+  if (!target) return null;
+  if (target.classList?.contains?.("composer-toolbar")) return target;
+  if (typeof target.querySelector === "function") {
+    const found = target.querySelector(".composer-toolbar") as ComposerRevealStyleTarget | null;
+    if (found) return found;
+  }
+  return target;
+}
+
 function setComposerAnimatingAttr(target: ComposerRevealStyleTarget | null | undefined, active: boolean): void {
   if (!target) return;
   if (active) {
@@ -96,9 +111,15 @@ function setComposerAnimatingAttr(target: ComposerRevealStyleTarget | null | und
   }
 }
 
+function clearComposerRevealVars(inputEl: ComposerRevealStyleTarget | null | undefined, toolbarEl: ComposerRevealStyleTarget | null | undefined): void {
+  inputEl?.style?.removeProperty?.("--composer-rows");
+  inputEl?.style?.removeProperty?.("--composer-reveal");
+  toolbarEl?.style?.removeProperty?.("--composer-toolbar-gap");
+}
+
 function clearComposerRevealAnimation(
   inputEl: ComposerRevealStyleTarget | null | undefined,
-  formEl: ComposerRevealStyleTarget | null | undefined,
+  toolbarEl: ComposerRevealStyleTarget | null | undefined,
 ): ComposerRevealAnimState | null {
   if (!inputEl || typeof inputEl !== "object") return null;
   let state = revealAnimStateByInput.get(inputEl);
@@ -117,7 +138,7 @@ function clearComposerRevealAnimation(
   if (state.animating) {
     state.animating = false;
     setComposerAnimatingAttr(inputEl, false);
-    setComposerAnimatingAttr(formEl, false);
+    setComposerAnimatingAttr(toolbarEl, false);
   }
   return state;
 }
@@ -128,8 +149,8 @@ function isReducedMotionPreferred(): boolean {
 
 /**
  * 解析 `.composer-input` 展开态的真实像素高度：
- * - 优先读取内层 `.prompt-editor` 的实际盒高度 `offsetHeight`（或内联 `style.height`，默认 80px、多行封顶 180px），
- *   即使外层 `.composer-input` 正处于折叠态（0px）也不受影响，且不会因超长可滚草稿的 `scrollHeight`（> 180px）虚增折叠行程；
+ * - 优先读取内层 `.prompt-editor` 的实际盒高度 `offsetHeight`（默认 80px、多行封顶 180px），
+ *   折叠态（0px）下仍可读出准确展开高度，且不受超长草稿 `scrollHeight` 虚增影响；
  * - 无真实布局的单测节点回退读取 `firstElementChild.offsetHeight` / `scrollHeight`。
  */
 export function resolveComposerInputNaturalHeight(inputEl: ComposerRevealStyleTarget | null | undefined, explicitHeightPx?: number): number {
@@ -162,10 +183,7 @@ export function resolveComposerInputNaturalHeight(inputEl: ComposerRevealStyleTa
   return 0;
 }
 
-/**
- * 读取自动展开过渡（`data-composer-animating="true"`）中途的实时视觉展开比例：
- * 供手指在 180ms 展开过渡未结束时反向按住滑动无缝接管当前像素位置（DESIGN.md 第 99.6 条），消除打断跳变。
- */
+/** 读取自动展开过渡（`data-composer-animating="true"`）中途的实时视觉展开比例，支持反向滑动无缝接管（DESIGN.md 第 99.6 条）。 */
 export function readLiveMobileComposerReveal(inputEl: ComposerRevealStyleTarget | null | undefined): number | null {
   if (!inputEl || typeof inputEl !== "object") return null;
   const state = revealAnimStateByInput.get(inputEl);
@@ -185,17 +203,19 @@ function roundCssPx(value: number): number {
 }
 
 /**
- * 用户要求（2026-12-24）：修复手机端上下滑动会话（尤其滑到露出最后一段内容）时编辑框先塌缩回 0px 再重新放大的重复跳动，并保持高度调整线性跟手：
- * 1. 折叠期以真实像素轨道 `${naturalH * clamped}px` 驱动 `--composer-rows`，消除 Blink 对不定高 Grid `<flex>` (`0.5fr`) 将内层裁切为 `H * reveal²` 的二次方畸变；
- * 2. 跟手期全程关闭 CSS transition，推满 `clamped === 1` 时同步移除 `--composer-rows` 回落静态 `var(--composer-rows, 1fr)`，彻底消除旧版 `var(--composer-rows, 0fr)` 与 React 异步状态拍差引发的 `75px -> 0px -> 80px` 归零重弹；
- * 3. 自动展开（松手触底补完、点击折叠表单、点击回到底部）先锁存当前真实像素起点 `${startPx}px`，再开启 `data-composer-animating="true"` 同单位平滑过渡至 `${naturalH}px`，结束后无感交回 `1fr`。
+ * 写入手机竖屏主会话收放变量（OPT-042 5.4 第 3 种写法）：
+ * - `--composer-rows` 与 `--composer-reveal` 只写在 `.composer-input` 上；
+ * - `--composer-toolbar-gap` 只写在 `.composer-toolbar` 上（传入 form 时自动向下定位 `.composer-toolbar`）；
+ * - 严禁写内联 `pointer-events`；完全展开（`reveal === 1`）后立即清空三个变量回落样式默认值；
+ * - 自动展开（松手触底补完、点击卡片空白处、聚焦编辑框、点击回到底部）先锁存当前真实像素起点，再开启 180ms 同单位过渡。
  */
 export function applyMobileComposerRevealStyle(
   inputEl: ComposerRevealStyleTarget | null | undefined,
-  formEl: ComposerRevealStyleTarget | null | undefined,
+  toolbarOrFormEl: ComposerRevealStyleTarget | null | undefined,
   reveal: number,
   options: ApplyMobileComposerRevealOptions = {},
 ): void {
+  const toolbarEl = resolveToolbarTarget(toolbarOrFormEl);
   const safeReveal = Number.isFinite(reveal) ? reveal : 1;
   const clamped = Math.max(0, Math.min(1, safeReveal));
   const prevState = inputEl && typeof inputEl === "object" ? revealAnimStateByInput.get(inputEl) : undefined;
@@ -214,7 +234,7 @@ export function applyMobileComposerRevealStyle(
     const startPx = Number.isFinite(measuredRectH)
       ? Math.max(0, Math.min(naturalH, roundCssPx(measuredRectH)))
       : roundCssPx(naturalH * Math.max(0, Math.min(1, prevReveal)));
-    const state = clearComposerRevealAnimation(inputEl, formEl);
+    const state = clearComposerRevealAnimation(inputEl, toolbarEl);
     if (naturalH - startPx >= 1 && state) {
       inputEl.style.setProperty?.("--composer-rows", `${startPx}px`);
       if (!inputEl.style.getPropertyValue?.("--composer-reveal")) {
@@ -224,11 +244,10 @@ export function applyMobileComposerRevealStyle(
       state.animating = true;
       state.lastReveal = 1;
       setComposerAnimatingAttr(inputEl, true);
-      setComposerAnimatingAttr(formEl, true);
+      setComposerAnimatingAttr(toolbarEl, true);
       inputEl.style.setProperty?.("--composer-rows", `${roundCssPx(naturalH)}px`);
       inputEl.style.setProperty?.("--composer-reveal", "1");
-      inputEl.style.pointerEvents = "";
-      formEl?.style?.setProperty?.("--composer-toolbar-gap", "6px");
+      toolbarEl?.style?.setProperty?.("--composer-toolbar-gap", "6px");
 
       const finish = () => {
         if (state.timer !== null) {
@@ -241,9 +260,9 @@ export function applyMobileComposerRevealStyle(
         state.onEnd = null;
         state.animating = false;
         setComposerAnimatingAttr(inputEl, false);
-        setComposerAnimatingAttr(formEl, false);
+        setComposerAnimatingAttr(toolbarEl, false);
         if (state.lastReveal >= 1) {
-          inputEl.style?.removeProperty?.("--composer-rows");
+          clearComposerRevealVars(inputEl, toolbarEl);
         }
       };
       const onEnd = (event: { readonly target?: unknown; readonly propertyName?: string }) => {
@@ -258,68 +277,22 @@ export function applyMobileComposerRevealStyle(
     }
   }
 
-  const state = clearComposerRevealAnimation(inputEl, formEl);
+  const state = clearComposerRevealAnimation(inputEl, toolbarEl);
   if (state) {
     state.lastReveal = clamped;
   }
+  if (clamped >= 1) {
+    clearComposerRevealVars(inputEl, toolbarEl);
+    return;
+  }
   if (inputEl?.style) {
-    if (clamped === 1) {
-      inputEl.style.removeProperty?.("--composer-rows");
-    } else {
-      const rowTrack = naturalH > 0 ? `${roundCssPx(naturalH * clamped)}px` : `${clamped}fr`;
-      inputEl.style.setProperty?.("--composer-rows", rowTrack);
-    }
+    const rowTrack = naturalH > 0 ? `${roundCssPx(naturalH * clamped)}px` : `${clamped}fr`;
+    inputEl.style.setProperty?.("--composer-rows", rowTrack);
     inputEl.style.setProperty?.("--composer-reveal", String(Math.round(clamped * 10000) / 10000));
-    inputEl.style.pointerEvents = clamped === 0 ? "none" : "";
   }
-  if (formEl?.style) {
-    formEl.style.setProperty?.("--composer-toolbar-gap", `${roundCssPx(6 * clamped)}px`);
+  if (toolbarEl?.style) {
+    toolbarEl.style.setProperty?.("--composer-toolbar-gap", `${roundCssPx(6 * clamped)}px`);
   }
-}
-
-export interface EventTargetLike {
-  readonly addEventListener: (type: string, listener: (event: any) => void, options?: AddEventListenerOptions | boolean) => void;
-  readonly removeEventListener: (type: string, listener: (event: any) => void, options?: EventListenerOptions | boolean) => void;
-}
-
-export interface MessagesScrollTargetLike extends EventTargetLike {
-  readonly scrollTop: number;
-  readonly scrollHeight: number;
-  readonly clientHeight: number;
-}
-
-export interface FormScrollTargetLike extends Omit<ComposerRevealStyleTarget, "addEventListener" | "removeEventListener">, EventTargetLike {
-  readonly classList?: { readonly contains?: (token: string) => boolean };
-}
-
-export interface InputScrollTargetLike extends ComposerRevealStyleTarget {
-  readonly firstElementChild?: { readonly scrollHeight?: number } | null;
-}
-
-export interface MediaQueryLike extends EventTargetLike {
-  readonly matches: boolean;
-}
-
-export interface MountMobileComposerScrollOptions {
-  readonly messages: MessagesScrollTargetLike | null | undefined;
-  readonly form: FormScrollTargetLike | null | undefined;
-  readonly input: InputScrollTargetLike | null | undefined;
-  readonly mediaQuery?: MediaQueryLike | null;
-  readonly externalGestureDriver?: boolean;
-  readonly canCollapseNow?: () => boolean;
-  readonly onSetFollowMessages?: (follow: boolean) => void;
-  readonly onRecheckFollowAtBottom?: () => void;
-  readonly onFocusPrompt?: () => void;
-  readonly onResizeEditor?: () => void;
-  readonly onCollapsedChange?: (collapsed: boolean) => void;
-}
-
-export interface MobileComposerScrollHandle {
-  readonly expand: (options?: { readonly recheckFollow?: boolean; readonly animated?: boolean }) => boolean;
-  readonly scrollConversation: (delta: number, options?: { readonly recheckFollow?: boolean }) => { readonly expandedNow: boolean };
-  readonly getReveal: () => number;
-  readonly collapsed: boolean;
-  readonly dispose: () => void;
 }
 
 export interface ComposerScrollControllerOptions {
@@ -339,16 +312,21 @@ export interface ComposerScrollController {
   readonly expand: (options?: { readonly recheckFollow?: boolean; readonly animated?: boolean }) => boolean;
   readonly scrollConversation: (
     delta: number,
-    metrics: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number },
+    metrics: {
+      readonly scrollTop: number;
+      readonly scrollHeight: number;
+      readonly clientHeight: number;
+      readonly source?: "scroll" | "wheel" | "touch" | "taskPlan";
+    },
     options?: { readonly recheckFollow?: boolean },
   ) => { readonly expandedNow: boolean };
   readonly handleViewportChange: (isNarrow: boolean) => void;
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0523）：旧位置 assets/harness/features/composer/session-composer.js:314-325 & composer.js:175-308
- * 手机端/窄视口（<= 760px）主会话滚动正文平滑折叠输入区，滑到底部/聚焦/引用/审批展开或切回桌面宽度（> 760px）自动恢复展开；
- * 侧边会话与子智能体不启用（enabled: false）。
+ * 手机竖屏主会话正文滚动收放状态机（OPT-042 5.3～5.5）：
+ * - 仅在 `enabled && isNarrowViewport()`（即 `data-scroll-collapse="enabled"`）时响应真实用户滚动位移；
+ * - 滑 2px 收放 1px（行程 `max(160px, 编辑框自然高 × 2)`），从折叠态恢复完全展开时通知复核跟底。
  */
 export function createComposerScrollController({
   enabled,
@@ -367,8 +345,6 @@ export function createComposerScrollController({
     value: number,
     { recheckFollow = true, animated = false }: { readonly recheckFollow?: boolean; readonly animated?: boolean } = {},
   ): boolean => {
-    // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 handleViewportChange 时
-    // isNarrowViewport() 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。（LP-0523 按 6072e9be6 恢复）
     const wasCollapsed = reveal < 1;
     const safeValue = Number.isFinite(value) ? value : 1;
     reveal = Math.max(0, Math.min(1, safeValue));
@@ -379,8 +355,6 @@ export function createComposerScrollController({
       onCollapsedChange?.(nextCollapsed);
     }
     const expandedNow = wasCollapsed && reveal === 1;
-    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随；
-    // 由切会话/显式回底触发时传 recheckFollow: false，由调用方按单一顺序处理。
     if (recheckFollow && expandedNow) {
       onRecheckFollowAtBottom?.();
     }
@@ -391,14 +365,21 @@ export function createComposerScrollController({
 
   const scrollConversation = (
     delta: number,
-    metrics: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number },
+    metrics: {
+      readonly scrollTop: number;
+      readonly scrollHeight: number;
+      readonly clientHeight: number;
+      readonly source?: "scroll" | "wheel" | "touch" | "taskPlan";
+    },
     { recheckFollow = true }: { readonly recheckFollow?: boolean } = {},
   ): { readonly expandedNow: boolean } => {
     if (!enabled || !isNarrowViewport() || !Number.isFinite(delta) || delta === 0 || !canCollapseNow()) {
       return { expandedNow: false };
     }
     if (delta < 0) {
-      if (metrics.scrollTop <= 0 || metrics.scrollHeight <= metrics.clientHeight + 1) {
+      // 验收修复（Carbon #2）：scroll 事件传入的是滚动发生后的 scrollTop，按 Home/PageUp 或短会话一滑到顶时 scrollTop 已为 0，
+      // 此时 measureUserScrollDelta 测得 delta < 0 已证明滚前起点 > 0，不得吞掉该笔位移；无 source="scroll" 的旧单测契约保留顶边界拦截。
+      if ((metrics.source !== "scroll" && metrics.scrollTop <= 0) || metrics.scrollHeight <= metrics.clientHeight + 1) {
         return { expandedNow: false };
       }
     }
@@ -424,170 +405,5 @@ export function createComposerScrollController({
     expand,
     scrollConversation,
     handleViewportChange,
-  };
-}
-
-// 按 6072e9be6 恢复（LP-0487）：旧位置 assets/harness/features/composer/composer.js:180-308
-// 完整还原 messages（wheel/touchstart/touchmove/touchend/touchcancel）、form（focusin/click）与 mediaQuery（change）8 类事件绑定。
-export function mountMobileComposerScroll(options: MountMobileComposerScrollOptions): MobileComposerScrollHandle {
-  const {
-    messages,
-    form,
-    input,
-    externalGestureDriver = false,
-    canCollapseNow = () => true,
-    onSetFollowMessages,
-    onRecheckFollowAtBottom,
-    onFocusPrompt,
-    onResizeEditor,
-    onCollapsedChange,
-  } = options;
-  if (!form || !input || !messages) {
-    return {
-      expand: () => false,
-      scrollConversation: () => ({ expandedNow: false }),
-      getReveal: () => 1,
-      get collapsed() {
-        return false;
-      },
-      dispose: () => {},
-    };
-  }
-  const mobile: MediaQueryLike | null =
-    options.mediaQuery !== undefined
-      ? options.mediaQuery
-      : typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? (window.matchMedia("(max-width: 760px)") as unknown as MediaQueryLike)
-        : null;
-
-  let reveal = 1;
-  let lastCollapsed = false;
-  let touch: { x: number; y: number } | null = null;
-
-  const isMobileNow = () => mobile?.matches === true;
-
-  const setReveal = (
-    value: number,
-    { recheckFollow = true, animated = false }: { readonly recheckFollow?: boolean; readonly animated?: boolean } = {},
-  ): boolean => {
-    // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 onMediaChange 时
-    // mobile.matches 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。（LP-0487 按 6072e9be6 恢复）
-    const wasCollapsed = reveal < 1;
-    const safeValue = Number.isFinite(value) ? value : 1;
-    reveal = Math.max(0, Math.min(1, safeValue));
-    applyMobileComposerRevealStyle(input, form, reveal, { animated });
-    const nextCollapsed = isMobileNow() && reveal < 1;
-    if (nextCollapsed !== lastCollapsed) {
-      lastCollapsed = nextCollapsed;
-      onCollapsedChange?.(nextCollapsed);
-    }
-    const expandedNow = wasCollapsed && reveal === 1;
-    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随；
-    // 由统一手势管线驱动或切会话/显式回底时传 recheckFollow: false，由调用方按单一顺序处理。
-    if (recheckFollow && expandedNow) {
-      onRecheckFollowAtBottom?.();
-    }
-    return expandedNow;
-  };
-
-  const expand = (expandOptions?: { readonly recheckFollow?: boolean; readonly animated?: boolean }) => setReveal(1, expandOptions);
-
-  const scroll = (delta: number, target: EventTarget | null, { recheckFollow = true }: { readonly recheckFollow?: boolean } = {}) => {
-    if (!isMobileNow() || !Number.isFinite(delta) || delta === 0 || form.classList?.contains?.("is-compact-for-approval") || !canCollapseNow()) {
-      return { expandedNow: false };
-    }
-    if (typeof HTMLElement === "function" && messages instanceof HTMLElement && canNestedVerticalScrollConsume(target, messages, delta)) {
-      return { expandedNow: false };
-    }
-    if (delta < 0) {
-      if (messages.scrollTop <= 0 || messages.scrollHeight <= messages.clientHeight + 1) {
-        return { expandedNow: false };
-      }
-      if (!externalGestureDriver) {
-        onSetFollowMessages?.(false);
-      }
-    }
-    const liveReveal = readLiveMobileComposerReveal(input);
-    if (liveReveal !== null) {
-      reveal = liveReveal;
-    }
-    const naturalHeight = resolveComposerInputNaturalHeight(input);
-    const baseHeight = naturalHeight > 0 ? naturalHeight : 80;
-    const distance = Math.max(160, baseHeight * 2);
-    const expandedNow = setReveal(reveal + delta / distance, { recheckFollow, animated: false });
-    return { expandedNow };
-  };
-
-  const onWheel = (event: WheelEvent) => {
-    if (event.ctrlKey || event.defaultPrevented || taskPlanScrollHandled(event) || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? messages.clientHeight : 1;
-    scroll(event.deltaY * unit, event.target);
-  };
-
-  const onTouchStart = (event: TouchEvent) => {
-    touch = event.touches?.length === 1 ? { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY } : null;
-  };
-
-  const onTouchMove = (event: TouchEvent) => {
-    const previous = touch;
-    onTouchStart(event);
-    if (!previous || !touch || event.defaultPrevented || taskPlanScrollHandled(event)) return;
-    const delta = previous.y - touch.y;
-    if (Math.abs(delta) >= Math.abs(previous.x - touch.x)) {
-      scroll(delta, event.target);
-    }
-  };
-
-  const onTouchEnd = () => {
-    touch = null;
-  };
-
-  const onFocusIn = () => {
-    expand({ animated: true });
-  };
-
-  const onFormClick = (event: MouseEvent) => {
-    if (reveal < 1 && event.target === form) {
-      expand({ animated: true });
-      onFocusPrompt?.();
-    }
-  };
-
-  const onMediaChange = () => {
-    touch = null;
-    expand({ animated: false });
-    onResizeEditor?.();
-  };
-
-  if (!externalGestureDriver) {
-    messages.addEventListener("wheel", onWheel, { passive: true });
-    messages.addEventListener("touchstart", onTouchStart, { passive: true });
-    messages.addEventListener("touchmove", onTouchMove, { passive: true });
-    messages.addEventListener("touchend", onTouchEnd, { passive: true });
-    messages.addEventListener("touchcancel", onTouchEnd, { passive: true });
-  }
-  form.addEventListener("focusin", onFocusIn);
-  form.addEventListener("click", onFormClick);
-  mobile?.addEventListener?.("change", onMediaChange);
-
-  return {
-    expand,
-    scrollConversation: (delta, scrollOptions = { recheckFollow: false }) => scroll(delta, messages as unknown as EventTarget, scrollOptions),
-    getReveal: () => reveal,
-    get collapsed() {
-      return isMobileNow() && reveal < 1;
-    },
-    dispose() {
-      if (!externalGestureDriver) {
-        messages.removeEventListener("wheel", onWheel);
-        messages.removeEventListener("touchstart", onTouchStart);
-        messages.removeEventListener("touchmove", onTouchMove);
-        messages.removeEventListener("touchend", onTouchEnd);
-        messages.removeEventListener("touchcancel", onTouchEnd);
-      }
-      form.removeEventListener("focusin", onFocusIn);
-      form.removeEventListener("click", onFormClick);
-      mobile?.removeEventListener?.("change", onMediaChange);
-    },
   };
 }

@@ -23,7 +23,9 @@ import type { NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry } from "./Us
 export const APPROVAL_OUTSIDE_EXEMPT_SELECTOR =
   "#model-settings, .ui-popup, .elves-menu-popup, [role='menu'], [role='listbox'], [role='dialog'], .composer-popover, .model-settings, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog, .composer-context-bar, .quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock, .quote-preview-popover";
 
-const APPROVAL_MESSAGES_SELECTOR = ".messages, .messages-shell, #messages";
+// OPT-042 5.7：回到底部与返回最新消息按钮已挂到停靠区 [data-role="composer-dock-stage"]（不再是 .messages 子节点），
+// 点审批“点正文自动弹回”时仍须将这两个按钮算作正文区。
+const APPROVAL_MESSAGES_SELECTOR = '.messages, .messages-shell, #messages, .scroll-to-bottom, [data-role="detached-return-latest-bar"]';
 
 function escapeCssAttributeValue(value: string): string {
   return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
@@ -405,7 +407,6 @@ export interface ConversationDockStageOptionalExtras {
   readonly sendMode?: "steer" | "queue";
   readonly canSteerOnSend?: boolean;
   readonly sendStatusText?: string;
-  readonly mobileScrollCollapsed?: boolean;
   readonly hasProject?: boolean;
   readonly loadingSkills?: boolean;
   /** 按 6072e9be6 恢复（LP-0210）：透传 Skill 目录读取失败错误文案至斜杠菜单 */
@@ -589,6 +590,8 @@ export function DockComposerContextBar({
 }) {
   const { pane } = props;
   return (
+    /* 用户要求（OPT-042 5.6）：手机竖屏主会话叠层态由 workspace-app.css 同步调整为 mx 6px / -mb 6px / pb 5px 以齐平正文列并垫入输入卡片圆角后方；
+     * 非叠层（上下排列）沿用此处 mx-[12px] -mb-[1px] max-[760px]:mx-[8px]。需与 ComposerBodyParts.tsx 同步核对。 */
     <div
       data-role="composer-context"
       className="composer-context mx-[12px] -mb-[1px] flex max-h-[min(32dvh,260px)] flex-col overflow-hidden rounded-t-[14px] rounded-b-none border border-b-0 border-line bg-control max-[760px]:mx-[8px]"

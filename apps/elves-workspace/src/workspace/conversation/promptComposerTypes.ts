@@ -280,8 +280,6 @@ export interface PromptComposerProps {
   readonly compacting?: boolean;
   readonly sendMode?: "steer" | "queue";
   readonly sendStatusText?: string;
-  /** 手机端消息滚屏自动折叠输入区（.is-mobile-scroll-collapsed） */
-  readonly mobileScrollCollapsed?: boolean;
   /** 是否有已选项目（供 `@` 补全空态区分「请先选择项目文件夹」与「无匹配」） */
   readonly hasProject?: boolean;
   /** `/` 技能目录冷加载态 */

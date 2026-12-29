@@ -5390,6 +5390,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           return {
             parentIsPane: rail.parentElement === pane,
             insideMessages: Boolean(rail.closest('.messages')),
+            dockOverlay: pane.dataset.dockOverlay ?? "",
+            scrollCollapse: pane.dataset.scrollCollapse ?? "",
             reserveRaw,
             paneHeight: Math.round(pr.height),
             dockHeight: Math.round(dr.height),
@@ -5408,6 +5410,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       const geomEmpty = await readNavGeom();
       assert.equal(geomEmpty.parentIsPane, true, "会话导航必须直接挂载在 .conversation-pane 下");
       assert.equal(geomEmpty.insideMessages, false, "会话导航不得再挂载在随编辑区伸缩的 .messages 内");
+      assert.equal(geomEmpty.dockOverlay, "true", "OPT-042：电脑主会话单输入卡片应启用叠层布局");
+      assert.equal(geomEmpty.scrollCollapse, "locked", "OPT-042：电脑主会话滚动收放必须锁定");
       assert.equal(
         geomEmpty.dockHeight,
         Number.parseFloat(geomEmpty.reserveRaw),
@@ -5425,7 +5429,12 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       );
       await waitFrames();
       const geomMultiline = await readNavGeom();
-      assert.ok(geomMultiline.messagesHeight < geomEmpty.messagesHeight - 60, "多行输入后 .messages 高度应显著减小");
+      assert.equal(geomMultiline.dockOverlay, "true", "OPT-042：电脑主会话多行输入应保持叠层布局");
+      assert.equal(geomMultiline.scrollCollapse, "locked", "OPT-042：电脑主会话多行输入滚动收放必须锁定");
+      assert.ok(
+        Math.abs(geomMultiline.messagesHeight - geomEmpty.messagesHeight) <= 1,
+        `OPT-042：叠层模式下多行输入 .messages 高度应保持不变（empty=${geomEmpty.messagesHeight}, multiline=${geomMultiline.messagesHeight}）`,
+      );
       assert.equal(geomMultiline.railTop, geomEmpty.railTop, "多行输入后导航 railTop 必须保持 0px 位移");
       assert.equal(geomMultiline.railBottom, geomEmpty.railBottom, "多行输入后导航 railBottom 必须保持 0px 位移");
       assert.equal(geomMultiline.railCenter, geomEmpty.railCenter, "多行输入后导航 railCenter 必须保持 0px 位移");
@@ -5444,6 +5453,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       );
       await waitFrames();
       const geomQueue = await readNavGeom();
+      assert.equal(geomQueue.dockOverlay, "false", "OPT-042 5.6：电脑主会话出现排队附属条时应切回上下排列");
+      assert.ok(geomQueue.messagesHeight < geomEmpty.messagesHeight - 60, "切回上下排列后 .messages 高度应相应收缩");
       assert.equal(geomQueue.railTop, geomEmpty.railTop, "叠加排队消息后导航 railTop 必须保持 0px 位移");
       assert.equal(geomQueue.railBottom, geomEmpty.railBottom, "叠加排队消息后导航 railBottom 必须保持 0px 位移");
       assert.equal(geomQueue.trackCenter, geomEmpty.trackCenter, "叠加排队消息后刻度轨道 trackCenter 必须保持 0px 位移");
@@ -5460,6 +5471,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       );
       await waitFrames();
       const geomApproval = await readNavGeom();
+      assert.equal(geomApproval.dockOverlay, "false", "OPT-042 5.6：审批停靠期间应保持上下排列");
       assert.equal(geomApproval.railTop, geomEmpty.railTop, "叠加审批弹窗后导航 railTop 必须保持 0px 位移");
       assert.equal(geomApproval.railBottom, geomEmpty.railBottom, "叠加审批弹窗后导航 railBottom 必须保持 0px 位移");
       assert.equal(geomApproval.trackCenter, geomEmpty.trackCenter, "叠加审批弹窗后刻度轨道 trackCenter 必须保持 0px 位移");
@@ -5522,11 +5534,15 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(emptyAndMulti.sideIsolated, true);
       assert.equal(emptyAndMulti.subIsolated, true);
 
-      // 2) 压缩状态切为 unknown → 必须显示恢复横幅
+      // 2) 压缩状态切为 unknown → 必须显示恢复横幅并切回上下排列（OPT-042 5.6）
+      const overlayBeforeBanner = await cdp.eval(`document.querySelector('#vp-main-host [data-role="conversation-pane"]')?.dataset.dockOverlay ?? ""`);
+      assert.equal(overlayBeforeBanner, "true", "OPT-042：无可见横幅时主会话应为叠层布局");
       await cdp.eval(`window.__sceneVirtual.setCompactionState({ state: "unknown", reason: "连接中断，请核对压缩结果" })`);
       await waitForPageCondition(cdp, `Boolean(document.querySelector('#vp-main-host [data-role="compaction-status-banner"]'))`, { timeoutMs: 2000 });
+      const overlayWithBanner = await cdp.eval(`document.querySelector('#vp-main-host [data-role="conversation-pane"]')?.dataset.dockOverlay ?? ""`);
+      assert.equal(overlayWithBanner, "false", "OPT-042 5.6：出现压缩恢复临时横幅时必须切回上下排列");
 
-      // 3) 载入 120 条消息 → 验证虚拟切片远小于 120 且滚轮上滑退出跟底并显示回底按钮（执行态含三圆点）
+      // 3) 载入 120 条消息 → 验证虚拟切片远小于 120 且滚轮上滑退出跟底并显示回底按钮（执行态含三圆点，且按 OPT-042 5.7 挂载到停靠区上方 12px）
       await cdp.eval(`window.__sceneVirtual.setShowEmpty(false)`);
       await waitForPageCondition(cdp, `document.querySelectorAll('#vp-main-host [data-message-id]').length > 0`, { timeoutMs: 3000 });
       const virtualizedStats = await cdp.eval(`(() => {
@@ -5542,16 +5558,41 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await waitForPageCondition(cdp, `Boolean(document.querySelector('#vp-main-host [data-role="scroll-to-bottom"]'))`, { timeoutMs: 3000 });
       const jumpBottomCheck = await cdp.eval(`(() => {
         const btn = document.querySelector('#vp-main-host [data-role="scroll-to-bottom"]');
+        const area = document.querySelector('#vp-main-host [data-role="composer-area"]');
+        const br = btn.getBoundingClientRect();
+        const ar = area.getBoundingClientRect();
         return {
           hasStreamingDots: Boolean(btn.querySelector('.scroll-working-dots')),
+          inDockStage: Boolean(btn.closest('[data-role="composer-dock-stage"]')),
+          insideMessages: Boolean(btn.closest('.messages')),
+          gapAboveDock: Math.round((ar.top - br.bottom) * 10) / 10,
         };
       })()`);
       assert.equal(jumpBottomCheck.hasStreamingDots, true, "流式执行中脱离底部时回底按钮必须展示三圆点");
+      assert.equal(jumpBottomCheck.inDockStage, true, "OPT-042 5.7：回到底部按钮必须挂载在 [data-role=composer-dock-stage] 内");
+      assert.equal(jumpBottomCheck.insideMessages, false, "OPT-042 5.7：非子智能体回到底部按钮不再位于 .messages 内");
+      assert.ok(
+        Math.abs(jumpBottomCheck.gapAboveDock - 12) <= 2,
+        `OPT-042 5.7：电脑端回到底部按钮应位于停靠区上方 12px，实测 ${jumpBottomCheck.gapAboveDock}px`,
+      );
 
-      // 4) DETACHED 模式：展示「返回最新消息」浮条、切入后严格抑制新的自动已读上报，点击触发 onReturnToLatest
+      // 4) DETACHED 模式：展示「返回最新消息」浮条（按 OPT-042 5.7 挂到停靠区上方 12px）、切入后严格抑制新的自动已读上报，点击触发 onReturnToLatest
       const markReadBeforeDetached = await cdp.eval(`window.__sceneVirtual.getMarkReadLog().length`);
       await cdp.eval(`window.__sceneVirtual.setWindowMode("detached")`);
       await waitForPageCondition(cdp, `Boolean(document.querySelector('#vp-main-host [data-role="detached-return-latest-bar"]'))`, { timeoutMs: 2000 });
+      const detachedBarGeom = await cdp.eval(`(() => {
+        const bar = document.querySelector('#vp-main-host [data-role="detached-return-latest-bar"]');
+        const btn = bar.querySelector('button');
+        const area = document.querySelector('#vp-main-host [data-role="composer-area"]');
+        return {
+          inDockStage: Boolean(bar.closest('[data-role="composer-dock-stage"]')),
+          insideMessages: Boolean(bar.closest('.messages')),
+          gapAboveDock: Math.round((area.getBoundingClientRect().top - btn.getBoundingClientRect().bottom) * 10) / 10,
+        };
+      })()`);
+      assert.equal(detachedBarGeom.inDockStage, true, "OPT-042 5.7：返回最新消息浮条必须挂载在 [data-role=composer-dock-stage] 内");
+      assert.equal(detachedBarGeom.insideMessages, false, "OPT-042 5.7：返回最新消息浮条不再位于 .messages 内");
+      assert.ok(Math.abs(detachedBarGeom.gapAboveDock - 12) <= 2, `OPT-042 5.7：返回最新消息浮条应位于停靠区上方 12px，实测 ${detachedBarGeom.gapAboveDock}px`);
       await cdp.eval(`window.__sceneVirtual.setIsStreaming(false)`);
       await cdp.eval(`document.querySelector('#vp-main-host [data-role="detached-return-latest-bar"] button').click()`);
       await waitForPageCondition(cdp, `window.__sceneVirtual.getReturnLatestCount() === 1`, { timeoutMs: 2000 });

@@ -10,6 +10,7 @@ import { isExperienceTriggerPath } from "./check.mjs";
 import { REPO_ROOT } from "./replay.mjs";
 import { analyzeE16FadeFrames } from "./scenarios/e16.mjs";
 import { analyzeTurnReplay } from "./probe.mjs";
+import { evaluateE2bSettledBlank } from "./scenarios/e2b.mjs";
 import { analyzeE18Collapse, analyzeE18Plain, buildE18CollapseResult, buildE18ComposerResult, buildE18PlainResult } from "./scenarios/e18.mjs";
 import { buildE21Result } from "./scenarios/e21.mjs";
 import { analyzeE25Samples } from "./scenarios/e25.mjs";
@@ -512,4 +513,41 @@ test("验收修复（Carbon #8）：E18③ 输入区增高纯函数防漏报（�
     limits: lim,
   });
   assert.equal(failed.status, "failed", "输入区增高引发 38.9px 漂移必须判为不通过");
+});
+
+test("验收修复（Neon #2 复验）：analyzeTurnReplay 保留负 blankPx 不钳零，防止 E2b 漏报叠层留白失效导致的末行遮挡", () => {
+  const mkBlockedFrame = t => ({
+    t,
+    now: t,
+    contentShown: true,
+    turn: {
+      blocks: [["b1", 1, 200, 40, 100]],
+      rows: [],
+      answer: 100,
+      blankPx: -84.2,
+      off: 0,
+      shrinkBuf: 0,
+      colored: 0,
+      codeLines: 0,
+      rawSymbols: 0,
+      thinking: false,
+    },
+  });
+  const m = analyzeTurnReplay({
+    marks: [
+      ["出字", 1000],
+      ["结束", 2000],
+    ],
+    frames: [mkBlockedFrame(1500), mkBlockedFrame(3100)],
+    arrivals: [],
+    bigGapWindows: [],
+    commits: [],
+    answerLength: 100,
+  });
+  assert.equal(m.endSettledBlankPx, -84.2, "末行被输入区遮挡产生的负 blankPx 不得被 Math.max(0, ...) 钳成 0");
+  const bad = evaluateE2bSettledBlank(m.endSettledBlankPx, 30);
+  assert.equal(bad.ok, false, "负 blankPx 经 E2b 评估必须判不通过");
+  assert.match(bad.summary, /被输入区遮挡 84\.2px/, "E2b 负 blankPx 摘要必须标明遮挡像素");
+  const ok = evaluateE2bSettledBlank(26, 30);
+  assert.equal(ok.ok, true, "正常正空白应通过");
 });

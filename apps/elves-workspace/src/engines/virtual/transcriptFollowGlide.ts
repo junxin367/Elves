@@ -12,6 +12,8 @@
  * 6. 每个会话画面独立实例化，禁止模块级共享状态，防止保活池多个会话互相干扰。
  */
 
+import { readDockReservePx } from "./dockReserve";
+
 const GLIDE_EASING = "cubic-bezier(0.25, 0.6, 0.35, 1)";
 const GLIDE_DURATION_BASE = 140;
 const GLIDE_DURATION_CAP = 320;
@@ -47,6 +49,8 @@ interface TailSnapshot {
   readonly top: number;
   readonly width: number;
   readonly clientHeight: number;
+  readonly dockReserve: number;
+  readonly dockOverlay: string;
 }
 
 interface FrameBaseline {
@@ -303,6 +307,8 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
 
     const width = scrollEl.clientWidth;
     const clientHeight = scrollEl.clientHeight;
+    const dockReserve = readDockReservePx(scrollEl);
+    const dockOverlay = typeof scrollEl.closest === "function" ? (scrollEl.closest(".conversation-pane")?.getAttribute("data-dock-overlay") ?? "") : "";
     const rows = collectMountedRows(listEl);
     const scrollViewportTop = typeof scrollEl.getBoundingClientRect === "function" ? scrollEl.getBoundingClientRect().top : 0;
     const listOwnY = listAnimation?.playState === "running" ? readTranslateY(listEl) : 0;
@@ -322,7 +328,7 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
       if (!last) return null;
       const key = readRowKey(last);
       const top = nextRowsMap.get(key)?.top ?? topOf(last);
-      return { key, top, width, clientHeight };
+      return { key, top, width, clientHeight, dockReserve, dockOverlay };
     };
 
     // 阶段 3 第 5 条：非跟随态（阅读/按住）、减少动态效果或推栏运动期间清空基线，
@@ -354,7 +360,9 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
     const from = frame.from;
     const widthChanged = Boolean(from && Math.abs(from.width - width) >= 1);
     const heightChanged = Boolean(from && Math.abs(from.clientHeight - clientHeight) >= 1);
-    if (widthChanged || heightChanged) {
+    // 阶段 3.5 第 1 节：留白变化、收放输入框、叠层和上下排列互相切换，都当帧到位，不播放平滑上移；只有内容变高才播放。
+    const dockChanged = Boolean(from && (Math.abs(from.dockReserve - dockReserve) >= 0.5 || from.dockOverlay !== dockOverlay));
+    if (widthChanged || heightChanged || dockChanged) {
       frame.viewportResized = true;
     }
     // Carbon #5 验收修复：同帧任一回调标记手动非吸收折叠（skipCollapseTransition=true）时锁存整帧，防止同帧二次回调击穿。
@@ -425,7 +433,9 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
       current.key === nextTail.key &&
       Math.abs(current.top - nextTail.top) < 0.5 &&
       current.width === width &&
-      current.clientHeight === clientHeight;
+      current.clientHeight === clientHeight &&
+      current.dockReserve === dockReserve &&
+      current.dockOverlay === dockOverlay;
     if (still) {
       prevRows = nextRows;
       return;

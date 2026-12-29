@@ -10,6 +10,7 @@
  */
 
 import { type CenterReadingAnchor, alignCenterReadingAnchor, captureCenterReadingAnchor } from "../panel/offscreenFreeze";
+import { readDockReservePx } from "./dockReserve";
 import type { ScrollAnchorController } from "./scrollAnchor";
 import { syncControllerClampedScrollTop } from "./transcriptFollowVirtualizer";
 import { writeTranscriptScrollTop } from "./transcriptScrollWriter";
@@ -137,7 +138,7 @@ function defaultApplyShrinkBufferCssVar(el: HTMLElement, bufferPx: number): void
 
 export function readRealContentHeight(el: HTMLElement, shrinkBufferPx: number, itemCount: number): number {
   if (itemCount === 0) return 0;
-  return Math.max(0, el.scrollHeight - shrinkBufferPx);
+  return Math.max(0, el.scrollHeight - shrinkBufferPx - readDockReservePx(el));
 }
 
 function readRowAnchorKey(child: Element): string | null {
@@ -216,11 +217,12 @@ function settleShrinkBufferByPolicy(
   afterHeight: number,
   applyShrinkBuffer: (scrollEl: HTMLElement, bufferPx: number) => void,
 ): void {
+  const visibleHeight = Math.max(0, scrollEl.clientHeight - readDockReservePx(scrollEl));
   if (policy === "clear") {
     const res = controller.onContentResize({
       beforeContentHeight: afterHeight,
       afterContentHeight: afterHeight,
-      clientHeight: scrollEl.clientHeight,
+      clientHeight: visibleHeight,
       allowAbsorb: false,
     });
     if (res.bufferChanged || res.shrinkBufferPx === 0) {
@@ -232,7 +234,7 @@ function settleShrinkBufferByPolicy(
   const res = controller.onContentResize({
     beforeContentHeight: effectiveBefore,
     afterContentHeight: afterHeight,
-    clientHeight: scrollEl.clientHeight,
+    clientHeight: visibleHeight,
     allowAbsorb: true,
   });
   if (res.bufferChanged) {
@@ -574,7 +576,8 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
 export function computeCenteredScrollTopForElement(scrollEl: HTMLElement, targetEl: HTMLElement): number {
   const scrollRect = scrollEl.getBoundingClientRect();
   const targetRect = targetEl.getBoundingClientRect();
-  const centerDelta = targetRect.top + targetRect.height / 2 - (scrollRect.top + scrollRect.height / 2);
+  const visibleHeight = Math.max(0, scrollRect.height - readDockReservePx(scrollEl));
+  const centerDelta = targetRect.top + targetRect.height / 2 - (scrollRect.top + visibleHeight / 2);
   const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   return Math.max(0, Math.min(maxScrollTop, scrollEl.scrollTop + centerDelta));
 }
@@ -897,7 +900,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     const res = controller.onContentResize({
       beforeContentHeight: realHeight,
       afterContentHeight: realHeight,
-      clientHeight: scrollEl.clientHeight,
+      clientHeight: Math.max(0, scrollEl.clientHeight - readDockReservePx(scrollEl)),
       allowAbsorb: false,
     });
     applyShrinkBuffer(scrollEl, res.shrinkBufferPx);

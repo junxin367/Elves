@@ -190,6 +190,7 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
       />
 
       {showInlineContext ? (
+        /* 用户要求（OPT-042 5.6）：手机竖屏主会话叠层态由 workspace-app.css 同步调整为 mx 6px / -mb 6px / pb 5px；需与 ConversationDockStageParts.tsx 同步核对。 */
         <div
           data-role="composer-context"
           className="composer-context mx-[12px] -mb-[1px] flex max-h-[min(32dvh,260px)] flex-col overflow-hidden rounded-t-[14px] rounded-b-none border border-b-0 border-line bg-control max-[760px]:mx-[8px]"
@@ -428,7 +429,7 @@ export function createCompactExpandTransitionController(deps: CompactExpandTrans
  * - `.prompt-editor` 初始 `height: 80px; min-height: 80px; max-height: var(--prompt-editor-max-height, 180px); padding: 0 0 0 4px; line-height: 1.7`；
  * - 接入动态增高与滚底跟随；
  * - `compactForDock` 紧凑态收紧为 `max(24px, 1.7em)` + `240ms cubic-bezier(.22,1,.36,1)` 平滑过渡，多行草稿显示右下角 `.composer-draft-badge` 胶囊（不遮挡 placeholder）；
- * - 手机端滚动折叠（`mobileScrollCollapsed`）通过 `.composer-input` grid-template-rows 平滑收起编辑区。
+ * - OPT-042 5.4：手机竖屏主会话滚动收放通过 `.conversation-pane[data-scroll-collapse="enabled"] .composer-input` 消费 `--composer-rows` / `--composer-reveal`（不进 React 状态）。
  */
 export function ComposerEditorSurface({
   isMainPane = false,
@@ -437,7 +438,6 @@ export function ComposerEditorSurface({
   placeholder,
   suppressPlaceholder = false,
   compactForDock,
-  mobileScrollCollapsed = false,
   text,
   isDisabled,
   lineCount,
@@ -456,7 +456,6 @@ export function ComposerEditorSurface({
   /** 用户要求：定时发送并开启「压缩」标签时（非禁用/断连提示态）隐藏占位描述信息，pmHost 仍保留 data-placeholder 供 ProseMirror 在删标签同帧恢复。 */
   readonly suppressPlaceholder?: boolean;
   readonly compactForDock: boolean;
-  readonly mobileScrollCollapsed?: boolean;
   readonly text: string;
   readonly isDisabled: boolean;
   readonly lineCount: number;
@@ -534,15 +533,13 @@ export function ComposerEditorSurface({
 
   return (
     <div
-      data-mobile-collapsed={mobileScrollCollapsed ? "true" : undefined}
       className={cn(
-        // 用户要求（2026-12-24）：移动端（<=760px）滚动折叠/展开直接消费 --composer-rows / --composer-reveal 像素级线性轨道并恒定以 1fr 作为缺省回退，
-        // 严禁按 React 异步状态切换 0fr/1fr 回退值或常驻挂载 CSS transition，彻底消除滑至 reveal=1 及露出末段内容时先塌缩为 0px 再重播 180ms 放大的重复跳动；
-        // 仅在点击展开、回底展开或松手触底自动补完（data-composer-animating="true"）时启用 180ms Ease-Out 过渡。
-        "composer-input min-w-0 max-[760px]:grid max-[760px]:grid-rows-[var(--composer-rows,1fr)] max-[760px]:opacity-[var(--composer-reveal,1)] data-[composer-animating=true]:max-[760px]:transition-[grid-template-rows,opacity] data-[composer-animating=true]:max-[760px]:duration-[180ms] data-[composer-animating=true]:max-[760px]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        // 用户要求（OPT-042 5.4）：仅在 workspace-app.css `.conversation-pane[data-scroll-collapse="enabled"] .composer-input` 下启用 Grid 折叠与读取 --composer-rows / --composer-reveal，
+        // 锁定端（电脑/平板/横屏/侧边）保持常规文档流，严禁按 760px 媒体查询直接折叠，也不写内联 pointer-events。
+        "composer-input min-w-0",
       )}
     >
-      <div className="composer-input-content relative min-w-0 max-[760px]:min-h-0 max-[760px]:overflow-hidden">
+      <div className="composer-input-content relative min-w-0">
         {createPromptEditor ? (
           // 按 v0.1.3 基线还原（UIP-0192）：ProseMirror 宿主显式声明 role="textbox" 与 aria-multiline="true"（桌面与手机共用）。
           <div

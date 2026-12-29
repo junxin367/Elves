@@ -378,7 +378,6 @@ export function PromptComposer(outerProps: PromptComposerExtendedProps) {
     scheduledAtMs = null,
     sendShortcut = "ctrl_enter",
     compactForDock = false,
-    mobileScrollCollapsed = false,
   } = props;
 
   const composerContainerRef = useRef<HTMLFormElement | null>(null);
@@ -711,7 +710,6 @@ export function PromptComposer(outerProps: PromptComposerExtendedProps) {
     pmHostRef,
     placeholder,
     compactForDock,
-    mobileScrollCollapsed,
     lineCount,
   });
   const toolbarRowProps = buildComposerToolbarRowProps({
@@ -725,7 +723,6 @@ export function PromptComposer(outerProps: PromptComposerExtendedProps) {
     hasSubmittableContent,
     sendDisposition,
     compactForDock,
-    mobileScrollCollapsed,
     handlers,
     onOpenScheduleDialog: stableOpenScheduleDialog,
     onSubmitCurrent: stableSubmitCurrentPrompt,
@@ -780,7 +777,6 @@ export function PromptComposer(outerProps: PromptComposerExtendedProps) {
           showBgTaskGlow && "has-background-tasks",
           handlers.dragOver && "composer-image-dragover",
           compactForDock && "is-compact-for-approval",
-          mobileScrollCollapsed && "is-mobile-scroll-collapsed",
           props.className,
         )}
       >

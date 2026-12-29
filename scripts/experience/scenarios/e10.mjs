@@ -43,18 +43,29 @@ export async function clickMessageFileLink(cdp, { requireInViewport = false, bef
   const link = await cdp.eval(`(() => {
     const s = window.__ux.scroller();
     const box = s.getBoundingClientRect();
+    const composerArea = s.closest('.conversation-pane')?.querySelector('[data-role="composer-area"]');
+    const visibleBottom = composerArea && window.__ux.visible(composerArea) ? Math.min(box.bottom, composerArea.getBoundingClientRect().top) : box.bottom;
     const nodes = [...s.querySelectorAll(".message-file-reference, a.local-file-reference")];
+    const isHitClickable = e => {
+      if (!window.__ux.visible(e)) return false;
+      const r = e.getBoundingClientRect();
+      if (!(r.top >= box.top && r.bottom <= visibleBottom - 2)) return false;
+      const cx = r.left + Math.min(12, Math.max(2, r.width / 2));
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return Boolean(hit && (hit === e || e.contains(hit)));
+    };
     const a = ${requireInViewport}
       ? nodes.find(e => {
           const r = e.getBoundingClientRect();
-          return window.__ux.visible(e) && r.top > box.top + 40 && r.bottom < box.bottom - 40;
-        })
-      : nodes[0];
+          return r.top > box.top + 40 && r.bottom < visibleBottom - 40 && isHitClickable(e);
+        }) ?? nodes.find(isHitClickable)
+      : nodes.find(isHitClickable);
     if (!a) return null;
     const r = a.getBoundingClientRect();
-    return { x: r.left + 12, y: r.top + r.height / 2 };
+    return { x: r.left + Math.min(12, Math.max(2, r.width / 2)), y: r.top + r.height / 2 };
   })()`);
-  if (!link) throw new Error("未找到正文文件链接");
+  if (!link) throw new Error("未找到输入区顶边以上可点击的正文文件链接");
   if (beforeClick) await beforeClick();
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
     await cdp.send("Input.dispatchMouseEvent", {

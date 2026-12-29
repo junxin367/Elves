@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
 import type { ScrollAnchorController } from "../../engines/virtual";
-import { BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS } from "../../engines/virtual/scrollAnchor";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
 import { scheduleReadingPosition } from "../../protocol/session/thread-cache";
 import { messageActionState } from "../../protocol/messages/message-actions";
@@ -279,7 +278,7 @@ export function usePaneMessageActionCaps(
 export function usePaneComposerScroll({
   props,
   sessionKey,
-  hasActiveDock,
+  scrollCollapseEnabled,
   compactComposerForDock,
   transcriptHostRef,
   composerDockRef,
@@ -288,7 +287,7 @@ export function usePaneComposerScroll({
 }: {
   readonly props: ConversationPaneProps;
   readonly sessionKey: string;
-  readonly hasActiveDock: boolean;
+  readonly scrollCollapseEnabled: boolean;
   readonly compactComposerForDock: boolean;
   readonly transcriptHostRef: React.RefObject<HTMLDivElement | null>;
   readonly composerDockRef: React.RefObject<HTMLDivElement | null>;
@@ -296,10 +295,9 @@ export function usePaneComposerScroll({
   readonly jumpingToBottomRef: React.RefObject<boolean>;
 }) {
   const { pane } = props;
-  const [internalMobileScrollCollapsed, setInternalMobileScrollCollapsed] = useState(false);
 
   const composerScrollContextRef = useRef({
-    isMobileViewport: props.isMobileViewport === true,
+    scrollCollapseEnabled,
     hasThread: Boolean(pane.threadId),
     creating: props.creating === true,
     editingMessage: Boolean(props.editingMessageId),
@@ -308,7 +306,7 @@ export function usePaneComposerScroll({
     onExpandComposerAtBottom: props.onExpandComposerAtBottom,
   });
   composerScrollContextRef.current = {
-    isMobileViewport: props.isMobileViewport === true,
+    scrollCollapseEnabled,
     hasThread: Boolean(pane.threadId),
     creating: props.creating === true,
     editingMessage: Boolean(props.editingMessageId),
@@ -317,14 +315,11 @@ export function usePaneComposerScroll({
     onExpandComposerAtBottom: props.onExpandComposerAtBottom,
   };
 
-  // 按 6072e9be6 恢复（LP-0523）：主会话窄视口（<= 760px）滚动折叠输入区，侧边/子智能体不启用
+  // OPT-042 5.4 & 5.5：是否收起不进 React 状态（零面板重渲染）；仅在 data-scroll-collapse="enabled"（手机竖屏主会话叠层态）下允许收放。
   const [composerScrollController] = useState<ComposerScrollController>(() =>
     createComposerScrollController({
       enabled: pane.paneKind === "main",
-      isNarrowViewport: () => {
-        if (composerScrollContextRef.current.isMobileViewport) return true;
-        return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 760px)").matches : false;
-      },
+      isNarrowViewport: () => composerScrollContextRef.current.scrollCollapseEnabled,
       canCollapseNow: () => {
         const ctx = composerScrollContextRef.current;
         return canMobileComposerCollapseNow({
@@ -348,17 +343,15 @@ export function usePaneComposerScroll({
       onApplyRevealStyle: (reveal, styleOptions) => {
         const dockEl = composerDockRef.current;
         if (!dockEl) return;
-        const formEl = dockEl.querySelector<HTMLElement>("form.composer, [data-role='prompt-composer']");
         const inputEl = dockEl.querySelector<HTMLElement>(".composer-input");
-        applyMobileComposerRevealStyle(inputEl, formEl, reveal, styleOptions);
+        const toolbarEl = dockEl.querySelector<HTMLElement>(".composer-toolbar");
+        applyMobileComposerRevealStyle(inputEl, toolbarEl, reveal, styleOptions);
       },
-      onCollapsedChange: collapsed => setInternalMobileScrollCollapsed(collapsed),
       onRecheckFollowAtBottom: () => {
         const host = transcriptHostRef.current;
-        const scrollEl = host?.querySelector<HTMLElement>('[role="log"]');
+        const scrollEl =
+          host?.querySelector<HTMLElement>('[data-keepalive-active="true"]:not([hidden]) [role="log"]') ?? host?.querySelector<HTMLElement>('[role="log"]');
         if (scrollEl && localScrollAnchorRef.current) {
-          // 按 6072e9be6 恢复（LP-0554）：展开输入区同步增加 --composer-toolbar-gap(6px) 时施加 6px 容差防反推脱附。
-          localScrollAnchorRef.current.armExtraTolerance(BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS);
           localScrollAnchorRef.current.onScroll({
             scrollTop: scrollEl.scrollTop,
             scrollHeight: scrollEl.scrollHeight,
@@ -369,28 +362,12 @@ export function usePaneComposerScroll({
     }),
   );
 
-  // 切会话、进入审批态或跨越 760px 切回桌面端时同步恢复展开输入区（LP-0523，非动画瞬时复位）
+  // 跨越 760px 断点时重算编辑框高度；收放归位统一在 ConversationPane 的单一 useLayoutEffect 中执行（方案 5 坑点 5）。
   useEffect(() => {
-    composerScrollController.expand({ recheckFollow: false, animated: false });
-  }, [composerScrollController, sessionKey]);
-
-  useEffect(() => {
-    if (hasActiveDock) {
-      composerScrollController.expand({ recheckFollow: false, animated: false });
-    }
-  }, [composerScrollController, hasActiveDock]);
-
-  useEffect(() => {
-    if (props.isMobileViewport === false) {
-      composerScrollController.handleViewportChange(false);
-    }
-  }, [composerScrollController, props.isMobileViewport]);
-
-  useEffect(() => {
+    void sessionKey;
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(max-width: 760px)");
-    const onChange = (event: MediaQueryListEvent) => {
-      composerScrollController.handleViewportChange(event.matches);
+    const onChange = () => {
       const promptEl = composerDockRef.current?.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]');
       resizePromptEditorInput(promptEl as Parameters<typeof resizePromptEditorInput>[0]);
     };
@@ -398,18 +375,21 @@ export function usePaneComposerScroll({
     return () => {
       mq.removeEventListener?.("change", onChange);
     };
-  }, [composerDockRef, composerScrollController]);
+  }, [composerDockRef, sessionKey]);
 
   const handleUserScrollDelta = useCallback(
     (
       deltaY: number,
-      meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
+      meta: {
+        readonly scrollTop: number;
+        readonly scrollHeight: number;
+        readonly clientHeight: number;
+        readonly source: "scroll" | "wheel" | "touch" | "taskPlan";
+      },
     ) => {
-      // 按 6072e9be6 恢复（LP-0487 / LP-0554）：由折叠态向下滑回完全展开（reveal: <1 -> 1）时同步复核贴底跟随并返回 6px 展开容差。
       const result = composerScrollController.scrollConversation(deltaY, meta, { recheckFollow: true });
       return {
         expandedNow: result.expandedNow,
-        extraTolerance: result.expandedNow ? BLOCKED_EXPAND_EXTRA_TOLERANCE_PX : 0,
       };
     },
     [composerScrollController],
@@ -436,8 +416,7 @@ export function usePaneComposerScroll({
 
   const handleDockStageClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
-      // 按 6072e9be6 恢复（LP-0487）：旧位置 assets/harness/features/composer/composer.js:266-271
-      // 折叠态下点击表单空白区域平滑展开输入区后立即聚焦编辑框。
+      // 折叠态下点击输入卡片空白区域平滑展开输入区后立即聚焦编辑框。
       if (composerScrollController.getReveal() < 1 && (event.target === event.currentTarget || (event.target as HTMLElement)?.tagName === "FORM")) {
         composerScrollController.expand({ animated: true });
         const promptEl = composerDockRef.current?.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]');
@@ -449,7 +428,6 @@ export function usePaneComposerScroll({
 
   return {
     composerScrollController,
-    internalMobileScrollCollapsed,
     handleUserScrollDelta,
     handleUserScroll,
     handleBeforeJumpToBottom,

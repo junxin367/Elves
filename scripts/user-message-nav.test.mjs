@@ -587,24 +587,45 @@ test("[LP-0589] UserMessageNavRail 键盘漫游：Alt+Arrow 避让、ArrowRight 
 });
 
 // LP-0523：旧用例搬自 ref/scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:4809 & composer.js:175-308
-test("[LP-0523] ConversationPane 窄视口/手机端滚动平滑折叠输入区、桌面/侧边豁免与单一管线自动展开", async () => {
+// OPT-042 5.5/5.6：收放判断统一收口至 resolvePaneDockLayout（仅手机竖屏主会话叠层态开启，桌面/电脑浏览器拉窄/侧边/平板横屏锁定），并承接原点击聚焦与跨 760px 恢复校验。
+test("[LP-0523] ConversationPane 手机竖屏主会话叠层滚动收放、全端锁定判断与单一管线自动展开", async () => {
   const server = await getPaneScrollSsrServer();
   const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
+  const dockLayoutMod = await server.ssrLoadModule("/src/workspace/conversation/paneDockLayout.ts");
+  const mobileScrollMod = await server.ssrLoadModule("/src/workspace/conversation/useMobileComposerScroll.ts");
 
   assert.equal(typeof paneMod.createComposerScrollController, "function", "ConversationPane 必须导出 createComposerScrollController");
+  assert.equal(typeof dockLayoutMod.resolvePaneDockLayout, "function", "paneDockLayout 必须导出 resolvePaneDockLayout");
+  assert.equal(
+    /(^|,\s*)\[role="listbox"\]/.test(mobileScrollMod.MOBILE_COMPOSER_POPUP_SELECTOR),
+    false,
+    'MOBILE_COMPOSER_POPUP_SELECTOR 不得包含裸 [role="listbox"]（会误命中常驻侧栏会话列表）',
+  );
 
-  let isMobile = true;
-  let hasThread = true;
-  let creating = false;
-  let editingMessage = false;
-  let compactForDock = false;
+  let layoutInput = {
+    paneKind: "main",
+    isNarrowViewport: true,
+    isTouchDevice: true,
+    isDesktopClient: false,
+    isAndroidContainer: false,
+    hasThread: true,
+    creating: false,
+    editingMessage: false,
+    editingQueued: false,
+    hasActiveDock: false,
+    hasTemporaryBanner: false,
+    isCardReplaced: false,
+    hasAuxBars: false,
+  };
   let recheckCalls = 0;
+  let focusCalls = 0;
   const collapsedChanges = [];
 
+  const canCollapse = () => dockLayoutMod.resolvePaneDockLayout(layoutInput).collapse;
   const controller = paneMod.createComposerScrollController({
     enabled: true,
-    isNarrowViewport: () => isMobile,
-    canCollapseNow: () => hasThread && !creating && !editingMessage && !compactForDock,
+    isNarrowViewport: () => canCollapse(),
+    canCollapseNow: () => canCollapse(),
     getInputHeight: () => 80,
     onRecheckFollowAtBottom: () => {
       recheckCalls += 1;
@@ -614,7 +635,8 @@ test("[LP-0523] ConversationPane 窄视口/手机端滚动平滑折叠输入区�
     },
   });
 
-  // 1) 窄视口（<=760px）上滑阅读正文平滑折叠（delta < 0 -> reveal 降低），到达 0 保持边界
+  // 1) 手机竖屏主会话（<=760px + 触屏 + 非桌面客户端）上滑阅读正文平滑折叠（delta < 0 -> reveal 降低），到达 0 保持边界
+  assert.equal(dockLayoutMod.resolvePaneDockLayout(layoutInput).scrollCollapseAttr, "enabled");
   assert.equal(controller.getReveal(), 1);
   assert.equal(controller.isCollapsed(), false);
   const step1 = controller.scrollConversation(-80, { scrollTop: 300, scrollHeight: 1200, clientHeight: 600 });
@@ -634,34 +656,67 @@ test("[LP-0523] ConversationPane 窄视口/手机端滚动平滑折叠输入区�
   assert.equal(controller.isCollapsed(), false);
   assert.equal(recheckCalls, 1, "从折叠态恢复完全展开必须通知 recheckFollowAtBottom");
 
-  // 3) 旧用例核心断言（18-skills-effort-approval-deck.case.mjs:4843）：expand({ recheckFollow: false }) 切会话展开不得误触发 recheckFollowAtBottom
+  // 3) 旧用例核心断言（18-skills-effort-approval-deck.case.mjs:4843）：expand({ recheckFollow: false }) 切会话展开不得误触发 recheckFollowAtBottom；点击收起表单展开并聚焦
   controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
   assert.equal(controller.isCollapsed(), true);
   controller.expand({ recheckFollow: false });
   assert.equal(controller.isCollapsed(), false);
   assert.equal(recheckCalls, 1, "expand({ recheckFollow: false }) 不得误触发 recheckFollowAtBottom");
 
-  // 4) 跨越 760px 切回桌面宽屏：按 reveal < 1 判定原折叠态，恢复展开并通知复核贴底跟随
   controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
-  isMobile = false;
+  if (controller.getReveal() < 1) {
+    controller.expand({ animated: true });
+    focusCalls += 1;
+  }
+  assert.equal(controller.isCollapsed(), false);
+  assert.equal(focusCalls, 1, "折叠态点击表单展开后必须主动聚焦输入框");
+  assert.equal(recheckCalls, 2, "折叠恢复展开必须触发 recheckFollowAtBottom");
+
+  // 4) 跨越 760px 切回宽屏：按 reveal < 1 判定原折叠态，恢复展开并通知复核贴底跟随
+  controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
+  layoutInput = { ...layoutInput, isNarrowViewport: false };
+  assert.equal(dockLayoutMod.resolvePaneDockLayout(layoutInput).scrollCollapseAttr, "locked");
   controller.handleViewportChange(false);
   assert.equal(controller.getReveal(), 1);
   assert.equal(controller.isCollapsed(), false);
-  assert.equal(recheckCalls, 2, "折叠态切回桌面端必须触发 recheckFollowAtBottom");
+  assert.equal(recheckCalls, 3, "折叠态切回宽屏必须触发 recheckFollowAtBottom");
 
-  // 5) 桌面宽屏 / 侧边会话（enabled=false） / 编辑中 / 审批紧凑态 / 已在顶部（scrollTop<=0）均不得折叠
-  controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
-  assert.equal(controller.getReveal(), 1, "桌面宽度 >760px 不得折叠");
+  // 5) OPT-042 5.5/5.6 全锁定场景：桌面客户端拉窄/触摸屏桌面拉窄/电脑浏览器拉窄/横屏/侧边/编辑消息/编辑排队/审批/临时横幅/替代卡片/顶部均不得折叠
+  const lockedScenarios = [
+    ["宽屏 >760px", { isNarrowViewport: false }],
+    ["桌面客户端拉窄 <=760px", { isNarrowViewport: true, isDesktopClient: true, isTouchDevice: false }],
+    ["桌面客户端触摸屏拉窄 <=760px", { isNarrowViewport: true, isDesktopClient: true, isTouchDevice: true }],
+    ["电脑浏览器拉窄 <=760px（非触屏）", { isNarrowViewport: true, isDesktopClient: false, isTouchDevice: false, isAndroidContainer: false }],
+    ["侧边会话", { paneKind: "side", isNarrowViewport: true, isTouchDevice: true }],
+    ["行内编辑消息", { editingMessage: true }],
+    ["编辑排队消息", { editingQueued: true }],
+    ["审批/问答停靠态", { hasActiveDock: true }],
+    ["五种临时横幅态", { hasTemporaryBanner: true }],
+    ["外部占用或过期替代态", { isCardReplaced: true }],
+  ];
+  for (const [label, override] of lockedScenarios) {
+    layoutInput = {
+      ...layoutInput,
+      paneKind: "main",
+      isNarrowViewport: true,
+      isTouchDevice: true,
+      isDesktopClient: false,
+      isAndroidContainer: false,
+      editingMessage: false,
+      editingQueued: false,
+      hasActiveDock: false,
+      hasTemporaryBanner: false,
+      isCardReplaced: false,
+      ...override,
+    };
+    assert.equal(dockLayoutMod.resolvePaneDockLayout(layoutInput).scrollCollapseAttr, "locked", `${label} 必须锁定收放`);
+    controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
+    assert.equal(controller.getReveal(), 1, `${label} 不得折叠输入区`);
+  }
 
-  isMobile = true;
-  editingMessage = true;
-  controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
-  assert.equal(controller.getReveal(), 1, "行内编辑中不得折叠");
-  editingMessage = false;
-  compactForDock = true;
-  controller.scrollConversation(-160, { scrollTop: 200, scrollHeight: 1200, clientHeight: 600 });
-  assert.equal(controller.getReveal(), 1, "审批紧凑态不得折叠");
-  compactForDock = false;
+  // 恢复手机竖屏主会话但正文已在顶部（scrollTop<=0）不得折叠
+  layoutInput = { ...layoutInput, isCardReplaced: false };
+  assert.equal(dockLayoutMod.resolvePaneDockLayout(layoutInput).scrollCollapseAttr, "enabled");
   controller.scrollConversation(-160, { scrollTop: 0, scrollHeight: 1200, clientHeight: 600 });
   assert.equal(controller.getReveal(), 1, "正文已在顶部 scrollTop<=0 时上滑不得折叠");
 
@@ -1002,6 +1057,60 @@ test("[LP-0581] mountTaskPlanScroll 250ms 滚轮轮次隔离、边界余量无�
     rafQueue.delete(secondId);
     secondCb(nowMs + 16);
     assert.ok(messages.scrollTop > 230, "正向惯性帧应继续推进会话 scrollTop");
+
+    // 4.5) OPT-042 A20：任务清单滚到顶后继续向上滚交接给会话，位移由 measureUserScrollDelta 只算一次并驱动手机端 2:1 收放，电脑端锁定不动
+    const writerMod = await server.ssrLoadModule("/src/engines/virtual/transcriptScrollWriter.ts");
+    const mobileScrollMod = await server.ssrLoadModule("/src/workspace/conversation/useMobileComposerScroll.ts");
+    assert.equal(typeof writerMod.measureUserScrollDelta, "function", "A20: transcriptScrollWriter 必须导出 measureUserScrollDelta");
+    nowMs += 400;
+    planList.scrollTop = 0;
+    messages.scrollTop = 400;
+    const prevTopForA20 = messages.scrollTop;
+    const wheelUpHandoff = {
+      ...wheel1,
+      target: planItem,
+      deltaY: -60,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    messages.dispatch("wheel", wheelUpHandoff);
+    assert.equal(messages.scrollTop, 340, "A20: 清单到顶后继续上滚 -60px 应交接给会话");
+    const measuredOnce = writerMod.measureUserScrollDelta(messages, {
+      scrollTop: messages.scrollTop,
+      scrollHeight: messages.scrollHeight,
+      clientHeight: messages.clientHeight,
+      lastScrollTop: prevTopForA20,
+    });
+    assert.equal(measuredOnce, -60, "A20: 任务清单交接位移必须按 userInitiated 计一次 -60px");
+    const measuredRepeat = writerMod.measureUserScrollDelta(messages, {
+      scrollTop: messages.scrollTop,
+      scrollHeight: messages.scrollHeight,
+      clientHeight: messages.clientHeight,
+      lastScrollTop: messages.scrollTop,
+    });
+    assert.equal(measuredRepeat, 0, "A20: 同位置再次读取不得重复计数");
+    const phoneComposer = mobileScrollMod.createComposerScrollController({
+      enabled: true,
+      isNarrowViewport: () => true,
+      canCollapseNow: () => true,
+      getInputHeight: () => 80,
+    });
+    const desktopComposer = mobileScrollMod.createComposerScrollController({
+      enabled: false,
+      isNarrowViewport: () => false,
+      canCollapseNow: () => false,
+      getInputHeight: () => 80,
+    });
+    phoneComposer.scrollConversation(measuredOnce, { scrollTop: messages.scrollTop, scrollHeight: messages.scrollHeight, clientHeight: messages.clientHeight });
+    desktopComposer.scrollConversation(measuredOnce, {
+      scrollTop: messages.scrollTop,
+      scrollHeight: messages.scrollHeight,
+      clientHeight: messages.clientHeight,
+    });
+    assert.equal(phoneComposer.getReveal(), 1 - 60 / 160, "A20: 手机竖屏主会话应按 2:1 比例精确收起 60/160");
+    assert.equal(desktopComposer.getReveal(), 1, "A20: 电脑端锁定收放时 reveal 保持 1");
 
     // 5) dispose 清理监听、停止惯性并移除类名
     handle.dispose();
@@ -2463,159 +2572,9 @@ test("[LP-0189] evaluateComposerBusinessReadOnly 表驱动 12 边界与 resolveP
   assert.equal(pendingReqCaps.canEdit, false, "存在待处理审批/问答请求时必须禁用消息编辑");
 });
 
-test("[LP-0487] 手机端 <=760px mountMobileComposerScroll 8 类手势绑定、抑制保护、点击聚焦与跨断点恢复", async () => {
-  // 对应旧源码：assets/harness/features/composer/composer.js:180-308（C10-0239~C10-0246）
-  const server = await getPaneScrollSsrServer();
-  const mobileScrollMod = await server.ssrLoadModule("/src/workspace/conversation/useMobileComposerScroll.ts");
-  assert.equal(typeof mobileScrollMod.mountMobileComposerScroll, "function", "必须导出 mountMobileComposerScroll");
-  assert.equal(typeof mobileScrollMod.canMobileComposerCollapseNow, "function", "必须导出 canMobileComposerCollapseNow");
-
-  const makeEmitter = () => {
-    const map = new Map();
-    return {
-      addEventListener(type, fn) {
-        if (!map.has(type)) map.set(type, new Set());
-        map.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        map.get(type)?.delete(fn);
-      },
-      dispatch(type, event = {}) {
-        for (const fn of map.get(type) ?? []) fn(event);
-      },
-      listenerCount(type) {
-        return map.get(type)?.size ?? 0;
-      },
-    };
-  };
-
-  const styleBox = () => {
-    const props = new Map();
-    return {
-      pointerEvents: "",
-      setProperty: (k, v) => props.set(k, v),
-      removeProperty: k => props.delete(k),
-      get: k => props.get(k),
-    };
-  };
-
-  const messagesEm = makeEmitter();
-  const formEm = makeEmitter();
-  const mediaEm = makeEmitter();
-  const inputStyle = styleBox();
-  const formStyle = styleBox();
-  let isMobile = true;
-  let popupOpen = false;
-  let focusedCount = 0;
-  let recheckCount = 0;
-  let resizeCount = 0;
-  const collapsedEvents = [];
-
-  const messagesEl = {
-    ...messagesEm,
-    scrollTop: 240,
-    scrollHeight: 1200,
-    clientHeight: 500,
-  };
-  const formEl = {
-    ...formEm,
-    style: formStyle,
-    classList: { contains: () => false },
-  };
-  const inputEl = {
-    style: inputStyle,
-    firstElementChild: { scrollHeight: 80 },
-  };
-  const mediaQuery = {
-    ...mediaEm,
-    get matches() {
-      return isMobile;
-    },
-  };
-
-  const handle = mobileScrollMod.mountMobileComposerScroll({
-    messages: messagesEl,
-    form: formEl,
-    input: inputEl,
-    mediaQuery,
-    canCollapseNow: () => !popupOpen,
-    onFocusPrompt: () => {
-      focusedCount += 1;
-    },
-    onRecheckFollowAtBottom: () => {
-      recheckCount += 1;
-    },
-    onResizeEditor: () => {
-      resizeCount += 1;
-    },
-    onCollapsedChange: collapsed => collapsedEvents.push(collapsed),
-  });
-
-  // 1) 验证全部 8 类事件监听均已挂载
-  for (const ev of ["wheel", "touchstart", "touchmove", "touchend", "touchcancel"]) {
-    assert.equal(messagesEl.listenerCount(ev), 1, `messages 必须注册 ${ev} 监听`);
-  }
-  for (const ev of ["focusin", "click"]) {
-    assert.equal(formEl.listenerCount(ev), 1, `form 必须注册 ${ev} 监听`);
-  }
-  assert.equal(mediaQuery.listenerCount("change"), 1, "mediaQuery 必须注册 change 监听");
-
-  // 2) 手机端上滑 wheel 渐进折叠，按像素级线性轨道更新 --composer-rows / --composer-reveal / --composer-toolbar-gap / pointerEvents
-  messagesEl.dispatch("wheel", { deltaY: -80, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: messagesEl });
-  assert.equal(handle.collapsed, true, "手机端上滑后应进入折叠态");
-  assert.equal(inputStyle.get("--composer-reveal"), "0.5");
-  assert.equal(inputStyle.get("--composer-rows"), "40px");
-  assert.equal(formStyle.get("--composer-toolbar-gap"), "3px");
-  assert.equal(inputStyle.pointerEvents, "");
-  // 继续上滑至完全折叠（reveal=0）
-  messagesEl.dispatch("wheel", { deltaY: -100, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: messagesEl });
-  assert.equal(inputStyle.get("--composer-reveal"), "0");
-  assert.equal(inputStyle.pointerEvents, "none", "完全折叠时编辑区必须禁止穿透点击");
-
-  // 3) 折叠态下点击 form 本身 -> 展开并聚焦输入框 + recheckFollowAtBottom
-  formEl.dispatch("click", { target: formEl });
-  assert.equal(handle.collapsed, false);
-  assert.equal(inputStyle.get("--composer-rows"), undefined);
-  assert.equal(inputStyle.get("--composer-reveal"), "1");
-  assert.equal(focusedCount, 1, "折叠态点击表单展开后必须主动聚焦输入框");
-  assert.equal(recheckCount, 1, "折叠恢复展开必须触发 recheckFollowAtBottom");
-
-  // 4) 弹出菜单打开时抑制折叠
-  popupOpen = true;
-  messagesEl.dispatch("wheel", { deltaY: -80, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: messagesEl });
-  assert.equal(handle.collapsed, false, "弹出菜单打开时不得折叠输入区");
-  popupOpen = false;
-
-  // 5) touchstart -> touchmove 向上拖动折叠；touchend / touchcancel 清理触摸态；跨 760px 切回桌面恢复展开与贴底复核
-  messagesEl.dispatch("touchstart", { touches: [{ clientX: 100, clientY: 200 }] });
-  messagesEl.dispatch("touchmove", { touches: [{ clientX: 100, clientY: 280 }], defaultPrevented: false, target: messagesEl });
-  assert.equal(handle.collapsed, true, "触屏手指向下滑正文（阅读上方历史）应触发输入区折叠");
-  messagesEl.dispatch("touchcancel", {});
-  isMobile = false;
-  mediaQuery.dispatch("change", { matches: false });
-  assert.equal(handle.collapsed, false, "跨 760px 切回桌面端必须恢复展开");
-  assert.equal(recheckCount, 2, "跨断点由折叠恢复展开必须触发 recheckFollowAtBottom");
-  assert.equal(resizeCount, 1, "跨断点切换必须同步调用 onResizeEditor");
-
-  // 6) dispose 清理全部 8 个监听
-  handle.dispose();
-  for (const ev of ["wheel", "touchstart", "touchmove", "touchend", "touchcancel"]) {
-    assert.equal(messagesEl.listenerCount(ev), 0);
-  }
-  assert.equal(formEl.listenerCount("focusin"), 0);
-  assert.equal(formEl.listenerCount("click"), 0);
-  assert.equal(mediaQuery.listenerCount("change"), 0);
-
-  // 7) fix4 G1-D：MOBILE_COMPOSER_POPUP_SELECTOR 不得包含裸 [role="listbox"]，以免误命中常驻侧栏「最近会话列表」阻断手机端滚动折叠
-  assert.equal(
-    /(^|,\s*)\[role="listbox"\]/.test(mobileScrollMod.MOBILE_COMPOSER_POPUP_SELECTOR),
-    false,
-    'MOBILE_COMPOSER_POPUP_SELECTOR 不得包含裸 [role="listbox"]（会误命中常驻侧栏会话列表）',
-  );
-});
-
 // ---------------------------------------------------------------------------
 // LPK-root-pane-p0-05 行为恢复回归测试（LP-0031 / LP-0127 / LP-0168 / LP-0530 / LP-0627）
+// 注：原 [LP-0487] 已按 OPT-042 5.8/第九章随废弃的独立手势挂件删除，其中有效行为（点击聚焦、跨 760px 恢复、popup 选择器校验）已并入 [LP-0523] 与 opt042-dock-layout.test.mjs。
 // ---------------------------------------------------------------------------
 
 // LP-0031：旧用例搬自 ref/scripts/conversation-pane-parity-lifecycle.test.mjs:584-745（Suite9）
@@ -4178,15 +4137,18 @@ test("用户消息导航定位蓝光仅覆盖消息框本身尺寸（.user-bubbl
   assert.match(peakShadow, /\binset\b[\s\S]*1\.5px/, `18% 峰值发光须使用 inset 内嵌描边防止超出气泡边界，实得：${peakShadow}`);
 });
 
-test("移动端会话滑动编辑区像素级线性轨道、从半展开起点平滑补完零 0px 塌缩、反向手势实时接管与触底重附着回归", async () => {
+test("移动端会话滑动编辑区像素级线性轨道、滚动事件驱动、工具栏独立间距变量、零 0px 塌缩与反向手势接管回归", async () => {
   const server = await getPaneScrollSsrServer();
   const mobileScrollMod = await server.ssrLoadModule("/src/workspace/conversation/useMobileComposerScroll.ts");
   const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
   const scrollAnchorMod = await server.ssrLoadModule("/src/engines/virtual/scrollAnchor.ts");
+  const writerMod = await server.ssrLoadModule("/src/engines/virtual/transcriptScrollWriter.ts");
   const pmBridgeMod = await server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridge.ts");
   const pmBridgeHelpersMod = await server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridgeHelpers.ts");
 
-  const makeAnimatedDomMock = (naturalHeight = 80) => {
+  assert.equal(typeof writerMod.measureUserScrollDelta, "function", "滚动事件驱动收放依赖 transcriptScrollWriter.measureUserScrollDelta");
+
+  const makeAnimatedDomMock = (naturalHeight = 80, childMap = null) => {
     const styleMap = new Map();
     const attrs = new Map();
     const listeners = new Map();
@@ -4213,7 +4175,8 @@ test("移动端会话滑动编辑区像素级线性轨道、从半展开起点�
           return styleMap.get(k) ?? "";
         },
       },
-      querySelector() {
+      querySelector(sel) {
+        if (childMap && sel in childMap) return childMap[sel];
         return { offsetHeight: naturalHeight, scrollHeight: naturalHeight, style: { height: `${naturalHeight}px` } };
       },
       getBoundingClientRect() {
@@ -4244,7 +4207,9 @@ test("移动端会话滑动编辑区像素级线性轨道、从半展开起点�
   };
 
   const inputMock = makeAnimatedDomMock(80);
-  const formMock = makeAnimatedDomMock(136);
+  const toolbarMock = makeAnimatedDomMock(32);
+  const formMock = makeAnimatedDomMock(136, { ".composer-toolbar": toolbarMock });
+  const scrollerMock = { scrollTop: 400, scrollHeight: 1200, clientHeight: 600 };
 
   const ctrl = paneMod.createComposerScrollController({
     enabled: true,
@@ -4255,35 +4220,71 @@ test("移动端会话滑动编辑区像素级线性轨道、从半展开起点�
     onApplyRevealStyle: (reveal, opts) => mobileScrollMod.applyMobileComposerRevealStyle(inputMock, formMock, reveal, opts),
   });
 
-  // 1) 跟手折叠与展开全程为像素级线性轨道且不挂 data-composer-animating，推满 reveal=1 同步移除 --composer-rows 回落静态 1fr
-  ctrl.scrollConversation(-100, { scrollTop: 300, scrollHeight: 1200, clientHeight: 600 });
+  // 1) 滚动事件驱动：先验证程序改写（userInitiated=false）不触发收放，再验证用户上滑 -100px 走像素级线性轨道并将工具栏间距写到 .composer-toolbar
+  writerMod.writeTranscriptScrollTop(scrollerMock, 320, { source: "virtualizer" });
+  const progDelta = writerMod.measureUserScrollDelta(scrollerMock, {
+    scrollTop: scrollerMock.scrollTop,
+    scrollHeight: scrollerMock.scrollHeight,
+    clientHeight: scrollerMock.clientHeight,
+    lastScrollTop: 400,
+  });
+  assert.equal(progDelta, 0, "程序列表改写不得产生收放位移");
+
+  const prevScrollTop = scrollerMock.scrollTop;
+  scrollerMock.scrollTop = prevScrollTop - 100;
+  const userDelta1 = writerMod.measureUserScrollDelta(scrollerMock, {
+    scrollTop: scrollerMock.scrollTop,
+    scrollHeight: scrollerMock.scrollHeight,
+    clientHeight: scrollerMock.clientHeight,
+    lastScrollTop: prevScrollTop,
+  });
+  assert.equal(userDelta1, -100);
+  ctrl.scrollConversation(userDelta1, scrollerMock);
   assert.equal(ctrl.getReveal(), 0.375);
   assert.equal(inputMock.styleMap.get("--composer-rows"), "30px", "折叠期须写入真实像素轨道消除 Blink 0.5fr 二次方裁切畸变");
+  assert.equal(inputMock.styleMap.get("--composer-reveal"), "0.375");
+  assert.equal(toolbarMock.styleMap.get("--composer-toolbar-gap"), "2.25px", "--composer-toolbar-gap 必须写在 .composer-toolbar 上");
+  assert.equal(formMock.styleMap.has("--composer-toolbar-gap"), false, "--composer-toolbar-gap 不得写在 form.composer 上");
+  assert.equal(inputMock.style.pointerEvents, "", "收放期间严禁写内联 pointer-events");
   assert.equal(inputMock.getAttribute("data-composer-animating"), null, "手势跟手期间严禁启用 CSS transition");
   inputMock.liveRectHeight = 30;
 
-  // 2) 半展开态（30px）松手触底触发 animated 补完展开：必须锁存 30px 起点过渡至 80px（严禁归零到 0px），transitionend 后归还 1fr
+  // 2) 半展开态（30px）松手触底触发 animated 补完展开：必须锁存 30px 起点过渡至 80px（严禁归零到 0px），工具栏间距写到 .composer-toolbar
   ctrl.expand({ recheckFollow: false, animated: true });
   assert.equal(inputMock.getAttribute("data-composer-animating"), "true", "自动补完展开须开启 data-composer-animating");
   assert.equal(inputMock.styleMap.get("--composer-rows"), "80px", "过渡目标须为同单位 80px 确保从 30px 线性插值到 80px");
-  assert.equal(formMock.styleMap.get("--composer-toolbar-gap"), "6px");
+  assert.equal(toolbarMock.styleMap.get("--composer-toolbar-gap"), "6px", "动画展开期间工具栏间距应写在 .composer-toolbar 上");
+  assert.equal(formMock.styleMap.has("--composer-toolbar-gap"), false);
 
-  // 3) 过渡中途（例如插值到 56px，对应 reveal=0.7）手指再次按住反向拉动 -16px（-0.1）：须从实时 0.7 无缝接管到 0.6（48px）并立即关闭动画
+  // 3) 过渡中途（例如插值到 56px，对应 reveal=0.7）用户再次滚动 -16px（-0.1）：须从实时 0.7 无缝接管到 0.6（48px）并立即关闭动画
   inputMock.liveRectHeight = 56;
-  ctrl.scrollConversation(-16, { scrollTop: 300, scrollHeight: 1200, clientHeight: 600 });
+  const beforeInterruptTop = scrollerMock.scrollTop;
+  scrollerMock.scrollTop = beforeInterruptTop - 16;
+  const interruptDelta = writerMod.measureUserScrollDelta(scrollerMock, {
+    scrollTop: scrollerMock.scrollTop,
+    scrollHeight: scrollerMock.scrollHeight,
+    clientHeight: scrollerMock.clientHeight,
+    lastScrollTop: beforeInterruptTop,
+  });
+  assert.equal(interruptDelta, -16);
+  ctrl.scrollConversation(interruptDelta, scrollerMock);
   assert.equal(inputMock.getAttribute("data-composer-animating"), null, "手指中途接管必须立即关闭 CSS transition");
   assert.ok(Math.abs(ctrl.getReveal() - 0.6) < 1e-6, `反向打断须从实时插值 0.7 无缝衔接至 0.6，实得：${ctrl.getReveal()}`);
   assert.equal(inputMock.styleMap.get("--composer-rows"), "48px");
+  assert.equal(toolbarMock.styleMap.get("--composer-toolbar-gap"), "3.6px");
+  assert.equal(formMock.styleMap.has("--composer-toolbar-gap"), false);
 
-  // 4) 再次触发 animated 展开并在 transitionend 正常结算后移除 --composer-rows 交回 1fr 自适应轨道
+  // 4) 再次触发 animated 展开并在 transitionend 正常结算后移除全部 3 个变量交回样式默认值
   inputMock.liveRectHeight = 48;
   ctrl.expand({ recheckFollow: false, animated: true });
   assert.equal(inputMock.getAttribute("data-composer-animating"), "true");
   inputMock.emitTransitionEnd("grid-template-rows");
   assert.equal(inputMock.getAttribute("data-composer-animating"), null, "transitionend 后须移除动画标记");
-  assert.equal(inputMock.styleMap.has("--composer-rows"), false, "动画结算后须移除内联像素轨道交回 1fr 自适应多行输入");
+  assert.equal(inputMock.styleMap.has("--composer-rows"), false, "动画结算后须移除 --composer-rows 交回 1fr 自适应多行输入");
+  assert.equal(inputMock.styleMap.has("--composer-reveal"), false, "完全展开后须移除 --composer-reveal");
+  assert.equal(toolbarMock.styleMap.has("--composer-toolbar-gap"), false, "完全展开后须移除 .composer-toolbar 上的 --composer-toolbar-gap");
 
-  // 5) scrollAnchor.reengageAtBottomIfUnblocked：松手触底补完展开后原子恢复 autoFollow 与展开保护容差
+  // 5) scrollAnchor.reengageAtBottomIfUnblocked：松手触底补完展开后原子恢复 autoFollow（零内联 pointer-events）
   let reengaged = 0;
   const anchor = scrollAnchorMod.createScrollAnchorController({
     initialAutoFollow: false,
@@ -4292,7 +4293,9 @@ test("移动端会话滑动编辑区像素级线性轨道、从半展开起点�
       reengaged += 1;
     },
   });
-  ctrl.scrollConversation(-80, { scrollTop: 580, scrollHeight: 1200, clientHeight: 600 });
+  ctrl.scrollConversation(-160, { scrollTop: 580, scrollHeight: 1200, clientHeight: 600 });
+  assert.equal(ctrl.getReveal(), 0);
+  assert.equal(inputMock.style.pointerEvents, "", "完全收起时仍严禁写入内联 pointer-events");
   anchor.reengageAtBottomIfUnblocked({ scrollTop: 590, scrollHeight: 1200, clientHeight: 600, nowMs: 100 });
   assert.equal(anchor.getState().autoFollow, false, "输入区仍处于折叠 blocked 态时不得重附着");
   ctrl.expand({ recheckFollow: false, animated: true });

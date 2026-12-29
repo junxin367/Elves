@@ -4,6 +4,7 @@
   "frontendCiTests": [
     "scripts/workspace-root-e2e.test.mjs",
     "scripts/transcript-layout-invariants.test.mjs",
+    "scripts/opt042-dock-layout.test.mjs",
     "scripts/manager-behavior-dom.test.mjs",
     "scripts/session-active-sync.test.mjs",
     "scripts/experience/draft-replay-protection.test.mjs",

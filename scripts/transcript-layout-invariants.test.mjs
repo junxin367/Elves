@@ -191,6 +191,11 @@ function TranscriptInvariantsApp() {
   const [sidebarEntering, setSidebarEntering] = useState(false);
   const [sidebarClosing, setSidebarClosing] = useState(false);
   const [readerResizing, setReaderResizing] = useState(false);
+  const [paneKind, setPaneKind] = useState<"main" | "side">("main");
+  const [mobileShell, setMobileShell] = useState(false);
+  const [sideWidth, setSideWidth] = useState(260);
+  const [composerText, setComposerText] = useState<string | undefined>(undefined);
+  const [dockExtra, setDockExtra] = useState<Record<string, any>>({});
 
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const scrollAnchorRef = useRef<any>(null);
@@ -211,14 +216,14 @@ function TranscriptInvariantsApp() {
   const pane = useMemo(
     () =>
       createConversationPaneIdentity({
-        paneId: "t1-main-pane",
-        paneKind: "main",
+        paneId: paneKind === "side" ? "t1-side-pane" : "t1-main-pane",
+        paneKind,
         backend: "codex",
-        threadId: "t1-thread-main",
+        threadId: paneKind === "side" ? "t1-thread-side" : "t1-thread-main",
         bindingEpoch: 1,
         readOnly: false,
       }),
-    [],
+    [paneKind],
   );
 
   const clearTransitionTimer = useCallback(() => {
@@ -569,12 +574,22 @@ function TranscriptInvariantsApp() {
       setSidebarClosing,
       setItems,
       setIsStreaming,
+      setPaneKind,
+      setMobileShell,
+      setSideWidth,
+      setComposerText,
+      setDockExtra,
       resetFixture: () => {
         setIsStreaming(false);
         setSidebarCollapsed(false);
         setSidebarEntering(false);
         setSidebarClosing(false);
         setReaderResizing(false);
+        setPaneKind("main");
+        setMobileShell(false);
+        setSideWidth(260);
+        setComposerText(undefined);
+        setDockExtra({});
         setItems(buildInitialFixtureItems());
       },
       getScrollAnchor: () => scrollAnchorRef.current,
@@ -613,6 +628,42 @@ function TranscriptInvariantsApp() {
   ]
     .filter(Boolean)
     .join(" ");
+
+  const paneNode = (
+    <ConversationPane
+      pane={pane}
+      items={items}
+      isStreaming={isStreaming}
+      confirmedRunning={isStreaming}
+      {...(composerText !== undefined ? { composerText } : {})}
+      {...dockExtra}
+      scrollAnchorRef={ctrl => {
+        scrollAnchorRef.current = ctrl;
+      }}
+      className="min-h-0 min-w-0 flex-1"
+    />
+  );
+
+  if (mobileShell || paneKind === "side") {
+    return (
+      <TooltipProvider>
+        <div
+          id="t1-shell"
+          style={
+            {
+              width: paneKind === "side" ? \`\${sideWidth}px\` : "100vw",
+              height: "100vh",
+              display: "flex",
+              overflow: "hidden",
+              "--main-nav-width": "0px",
+            } as React.CSSProperties
+          }
+        >
+          {paneNode}
+        </div>
+      </TooltipProvider>
+    );
+  }
 
   return (
     <TooltipProvider>
@@ -653,18 +704,7 @@ function TranscriptInvariantsApp() {
               background: "var(--side, #181818)",
             }}
           />
-          <main className="conversation flex min-h-0 min-w-0 flex-col overflow-hidden">
-            <ConversationPane
-              pane={pane}
-              items={items}
-              isStreaming={isStreaming}
-              confirmedRunning={isStreaming}
-              scrollAnchorRef={ctrl => {
-                scrollAnchorRef.current = ctrl;
-              }}
-              className="min-h-0 min-w-0 flex-1"
-            />
-          </main>
+          <main className="conversation flex min-h-0 min-w-0 flex-col overflow-hidden">{paneNode}</main>
           <section
             className="workspace-reader min-w-0"
             style={{
@@ -1468,6 +1508,326 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
       assert.ok(report.maxBottomDist <= 1, `K 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
       assert.equal(shrinkBufferState.shrinkBufferPx, 0, `K 结束后收缩缓冲必须为 0，实测 ${JSON.stringify(shrinkBufferState)}`);
       assert.equal(shrinkBufferState.spacerHeight, 0, `K 结束后 response-spacer 高度必须为 0，实测 ${shrinkBufferState.spacerHeight}px`);
+    });
+
+    // OPT-042 长期回归场景（方案第九章新增 A9、A10、A11、A12）
+    const opt042Lines = Array.from({ length: 8 }, (_, k) => `第 ${k + 1} 行多行草稿内容`).join("\n");
+    const opt042Queued = [
+      { id: "opt042-q1", text: "排队消息 1：验证叠层与留白", clientUserMessageId: "opt042-q1", status: "queued" },
+      { id: "opt042-q2", text: "排队消息 2：验证叠层与留白", clientUserMessageId: "opt042-q2", status: "queued" },
+    ];
+    const opt042Scheduled = [
+      { id: "opt042-s1", prompt: "明天上午继续处理", scheduledAtMs: Date.UTC(2026, 11, 26, 1), status: "pending", canEdit: true, canCancel: true },
+    ];
+    const opt042Goal = { id: "opt042-g1", title: "输入区叠层", objective: "验证附属条零露字", status: "active", startedAtMs: Date.now() - 60000 };
+    const opt042Approval = [
+      { id: "opt042-ap1", kind: "command", title: "执行命令", description: "需要确认后执行。", command: "npm run build", cwd: "/tmp/demo" },
+    ];
+    const opt042Metrics = {
+      turnCount: 12,
+      steps: 36,
+      turnTokens: 46912,
+      inputTokens: 123456,
+      outputTokens: 23456,
+      cachedInputTokens: 100000,
+      totalTokens: 146912,
+      reasoningOutputTokens: 1200,
+      tokensPerSecond: 45.6,
+      firstTokenMs: 1200,
+      durationMs: 65000,
+    };
+
+    const setDevice = async ({ width, height, mobile = false }) => {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+      await cdp.send("Emulation.setTouchEmulationEnabled", mobile ? { enabled: true, maxTouchPoints: 1 } : { enabled: false });
+      await waitForPageCondition(cdp, `window.innerWidth === ${width} && window.innerHeight === ${height}`, { timeoutMs: 4000 });
+      await waitFrames(2);
+    };
+
+    const setupOpt042Surface = async ({ mobile = false, paneKind = "main", sideWidth = 260, streaming = false } = {}) => {
+      await cdp.eval(`window.__t1.resetFixture()`);
+      await cdp.eval(`document.documentElement.style.removeProperty("--safe-area-bottom")`);
+      await setDevice(mobile ? { width: 390, height: 844, mobile: true } : { width: 1280, height: 960, mobile: false });
+      await cdp.eval(
+        `window.__t1.setPaneKind(${JSON.stringify(paneKind)}); window.__t1.setMobileShell(${JSON.stringify(mobile)}); window.__t1.setSideWidth(${sideWidth}); window.__t1.setIsStreaming(${JSON.stringify(streaming)}); window.__t1.setComposerText(""); window.__t1.setDockExtra({})`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('.conversation-pane [role="log"] [data-index]') && document.querySelector('[data-role="composer-area"]'))`,
+        {
+          timeoutMs: 6000,
+        },
+      );
+      await waitFrames(4);
+    };
+
+    const runDockPhases = async ({ mode, mobile, streaming }) => {
+      await setupOpt042Surface({ mobile, streaming });
+      if (streaming) {
+        for (let k = 0; k < 3; k += 1) {
+          await cdp.eval(`window.__t1.appendStreamingChunk(${JSON.stringify(`\n执行中流式增量 ${k + 1}。`)})`);
+          await new Promise(r => setTimeout(r, 70));
+        }
+        await waitFrames(4);
+      }
+      if (mode === "reading") {
+        await cdp.eval(`(() => {
+          const s = document.querySelector('.conversation-pane [role="log"]');
+          const ctrl = window.__t1.getScrollAnchor();
+          ctrl?.onUserScrollIntent?.("up");
+          s.scrollTop = Math.max(0, s.scrollHeight - s.clientHeight - 1200);
+          s.dispatchEvent(new Event("scroll", { bubbles: false }));
+        })()`);
+        await waitFrames(4);
+      } else {
+        await cdp.eval(`(() => {
+          const s = document.querySelector('.conversation-pane [role="log"]');
+          s.scrollTop = s.scrollHeight;
+          s.dispatchEvent(new Event("scroll", { bubbles: false }));
+          window.__t1.getScrollAnchor()?.jumpToBottom?.();
+        })()`);
+        await waitFrames(4);
+      }
+      const readingIndex =
+        mode === "reading"
+          ? await cdp.eval(`(() => {
+              const s = document.querySelector('.conversation-pane [role="log"]'), sr = s.getBoundingClientRect();
+              const hit = [...s.querySelectorAll("[data-index]")].find(e => e.getBoundingClientRect().bottom > sr.top + 1);
+              return hit ? hit.dataset.index : null;
+            })()`)
+          : null;
+
+      const baselineState = await cdp.eval(`(() => {
+        const pane = document.querySelector(".conversation-pane");
+        const messages = pane.querySelector(":scope > .messages");
+        return { overlay: pane.dataset.dockOverlay ?? "", messagesHeight: Math.round(messages.getBoundingClientRect().height) };
+      })()`);
+      assert.equal(baselineState.overlay, "true", `OPT-042 ${mode}/${mobile ? "mobile" : "pc"} 初始单卡片态必须为叠层`);
+
+      await cdp.eval(`(() => {
+        const pane = document.querySelector(".conversation-pane");
+        window.__opt042Mutated = false;
+        window.__opt042Observer?.disconnect();
+        window.__opt042Observer = new MutationObserver(() => { window.__opt042Mutated = true; });
+        window.__opt042Observer.observe(pane, { childList: true, characterData: true, subtree: true });
+        const measure = () => {
+          const s = pane.querySelector('[role="log"]');
+          if (${JSON.stringify(readingIndex)} !== null) {
+            const row = s.querySelector('[data-index="${readingIndex}"]');
+            return row ? row.getBoundingClientRect().top - s.getBoundingClientRect().top : NaN;
+          }
+          const rows = [...s.querySelectorAll("[data-index]")];
+          const last = rows.reduce((m, e) => (Number(e.dataset.index) > Number(m.dataset.index) ? e : m));
+          return pane.querySelector('[data-role="composer-area"]').getBoundingClientRect().top - last.getBoundingClientRect().bottom;
+        };
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          if (!window.__opt042Samples || window.__opt042Mutated) return;
+          window.__opt042Samples.push(Math.round(measure() * 10) / 10);
+        };
+        window.__opt042Running = true;
+        const loop = () => {
+          if (!window.__opt042Running) return;
+          window.__opt042Mutated = false;
+          ch.port2.postMessage(0);
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      })()`);
+
+      const phaseDefs = [
+        [
+          "换行8行再清空",
+          [
+            [`window.__t1.setComposerText("第 1 行")`, "true", true],
+            [`window.__t1.setComposerText(${JSON.stringify(opt042Lines)})`, "true", true],
+            [`window.__t1.setComposerText("")`, "true", true],
+          ],
+        ],
+        [
+          "排队出现再清空",
+          [
+            [`window.__t1.setDockExtra({ queuedMessages: ${JSON.stringify(opt042Queued)} })`, mobile ? "true" : "false", false],
+            [`window.__t1.setDockExtra({})`, "true", false],
+          ],
+        ],
+        [
+          "审批弹出再处理",
+          [
+            [`window.__t1.setDockExtra({ approvals: ${JSON.stringify(opt042Approval)} })`, "false", false],
+            [`window.__t1.setDockExtra({})`, "true", false],
+          ],
+        ],
+      ];
+
+      const summary = {};
+      try {
+        for (const [phaseName, steps] of phaseDefs) {
+          await cdp.eval(`window.__opt042Samples = []`);
+          for (let round = 0; round < 2; round += 1) {
+            for (const [expr, expectedOverlay, checkMessagesHeight] of steps) {
+              await cdp.eval(expr);
+              await new Promise(r => setTimeout(r, 240));
+              const snap = await cdp.eval(`(() => {
+              const pane = document.querySelector(".conversation-pane");
+              const messages = pane.querySelector(":scope > .messages");
+              return {
+                overlay: pane.dataset.dockOverlay ?? "",
+                messagesHeight: Math.round(messages.getBoundingClientRect().height),
+                autoFollow: window.__t1.getScrollAnchor()?.getState?.().autoFollow ?? null,
+                shrinkBufferPx: window.__t1.getScrollAnchor()?.getState?.().shrinkBufferPx ?? -1,
+              };
+            })()`);
+              assert.equal(snap.overlay, expectedOverlay, `${phaseName} data-dock-overlay 应为 ${expectedOverlay}，实测 ${snap.overlay}`);
+              if (checkMessagesHeight) {
+                assert.ok(
+                  Math.abs(snap.messagesHeight - baselineState.messagesHeight) <= 1,
+                  `${phaseName} 叠层输入换行期间 .messages 高度不得变化（${baselineState.messagesHeight} vs ${snap.messagesHeight}）`,
+                );
+              }
+              if (mode === "follow") {
+                assert.equal(snap.autoFollow, true, `${phaseName} 贴底态必须保持 autoFollow=true`);
+                assert.equal(snap.shrinkBufferPx, 0, `${phaseName} 贴底态不得残留收缩缓冲`);
+              }
+            }
+          }
+          const samples = await cdp.eval(`(() => { const out = window.__opt042Samples; window.__opt042Samples = null; return out; })()`);
+          const span = Number((Math.max(...samples) - Math.min(...samples)).toFixed(2));
+          summary[phaseName] = { frames: samples.length, span };
+          assert.ok(samples.length >= 10, `${phaseName} 采样帧数不足: ${samples.length}`);
+          assert.ok(samples.every(Number.isFinite) && span <= 1.5, `${phaseName} 逐帧位置变化超过 1.5px: ${JSON.stringify(summary[phaseName])}`);
+        }
+      } finally {
+        await cdp.eval(`window.__opt042Running = false; window.__opt042Samples = null; window.__opt042Observer?.disconnect()`);
+      }
+      return summary;
+    };
+
+    await t.test("场景 A9（OPT-042 贴底逐帧不变式）：电脑与手机竖屏停底换行/排队/审批每帧间距变化 <= 1.5px 且零多余空白", async () => {
+      const pcIdle = await runDockPhases({ mode: "follow", mobile: false, streaming: false });
+      const pcStreaming = await runDockPhases({ mode: "follow", mobile: false, streaming: true });
+      const mobileStreaming = await runDockPhases({ mode: "follow", mobile: true, streaming: true });
+      console.log(`[T1] A9-opt042-follow: ${JSON.stringify({ pcIdle, pcStreaming, mobileStreaming })}`);
+    });
+
+    await t.test("场景 A10（OPT-042 翻历史逐帧不变式）：电脑与手机竖屏翻历史换行/排队/审批阅读行位移 <= 1.5px", async () => {
+      const pcReading = await runDockPhases({ mode: "reading", mobile: false, streaming: false });
+      const mobileReading = await runDockPhases({ mode: "reading", mobile: true, streaming: false });
+      console.log(`[T1] A10-opt042-reading: ${JSON.stringify({ pcReading, mobileReading })}`);
+    });
+
+    await t.test("场景 A11（OPT-042 裁切线与安全区不变式）：安全区 0/20/34px 与侧边统计栏下正文底边恒距输入卡片底边 24px", async () => {
+      const readCutline = () =>
+        cdp.eval(`(() => {
+          const pane = document.querySelector(".conversation-pane");
+          const s = pane.querySelector('[role="log"]');
+          const f = pane.querySelector("form.composer");
+          const a = pane.querySelector('[data-role="composer-area"]');
+          const rows = [...s.querySelectorAll("[data-index]")];
+          const last = rows.reduce((m, e) => (Number(e.dataset.index) > Number(m.dataset.index) ? e : m));
+          return {
+            overlay: pane.dataset.dockOverlay ?? "",
+            cutPx: Math.round(f.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom),
+            gap: Math.round((a.getBoundingClientRect().top - last.getBoundingClientRect().bottom) * 10) / 10,
+            autoFollow: window.__t1.getScrollAnchor()?.getState?.().autoFollow ?? null,
+          };
+        })()`);
+
+      for (const mobile of [true, false]) {
+        await setupOpt042Surface({ mobile });
+        await cdp.eval(`(() => {
+          const s = document.querySelector('.conversation-pane [role="log"]');
+          s.scrollTop = s.scrollHeight;
+          s.dispatchEvent(new Event("scroll", { bubbles: false }));
+          window.__t1.getScrollAnchor()?.jumpToBottom?.();
+        })()`);
+        await waitFrames(4);
+        const snapshots = [];
+        for (const safeArea of ["34px", "0px", "20px", "0px"]) {
+          await cdp.eval(`document.documentElement.style.setProperty("--safe-area-bottom", ${JSON.stringify(safeArea)})`);
+          await new Promise(r => setTimeout(r, 240));
+          const snap = await readCutline();
+          snapshots.push({ safeArea, ...snap });
+          assert.equal(snap.overlay, "true", `A11 ${mobile ? "mobile" : "pc"} safeArea=${safeArea} 必须为叠层`);
+          assert.ok(Math.abs(snap.cutPx - 24) <= 1, `A11 ${mobile ? "mobile" : "pc"} safeArea=${safeArea} 裁切线应距卡片底边 24px，实测 ${snap.cutPx}px`);
+          assert.equal(snap.autoFollow, true, `A11 safeArea=${safeArea} 必须维持跟底`);
+        }
+        const gaps = snapshots.map(s => s.gap);
+        assert.ok(Math.max(...gaps) - Math.min(...gaps) <= 1.5, `A11 安全区变化前后末行间距不得抖动: ${JSON.stringify(snapshots)}`);
+      }
+
+      // 侧边会话统计栏 + 多行草稿裁切线校验
+      await setupOpt042Surface({ mobile: false, paneKind: "side", sideWidth: 240 });
+      await cdp.eval(`window.__t1.setDockExtra({ composerMetrics: ${JSON.stringify(opt042Metrics)} })`);
+      await new Promise(r => setTimeout(r, 240));
+      const sideWithMetrics = await readCutline();
+      await cdp.eval(`window.__t1.setComposerText(${JSON.stringify(opt042Lines)})`);
+      await new Promise(r => setTimeout(r, 240));
+      const sideMultiline = await readCutline();
+      assert.equal(sideWithMetrics.overlay, "true");
+      assert.ok(Math.abs(sideWithMetrics.cutPx - 24) <= 1, `A11 侧边有统计栏裁切线应为 24px，实测 ${sideWithMetrics.cutPx}px`);
+      assert.ok(Math.abs(sideMultiline.cutPx - 24) <= 1, `A11 侧边多行草稿裁切线应为 24px，实测 ${sideMultiline.cutPx}px`);
+      assert.ok(Math.abs(sideWithMetrics.gap - sideMultiline.gap) <= 1.5, "A11 侧边多行草稿不得引起末行间距跳动");
+      console.log(`[T1] A11-opt042-cutline: ${JSON.stringify({ sideWithMetrics, sideMultiline })}`);
+    });
+
+    await t.test("场景 A12（OPT-042 手机竖屏附属条叠层与零露字不变式）：排队/定时/目标卡左右齐正文且底部垫入卡片防圆角露字", async () => {
+      await setupOpt042Surface({ mobile: true });
+      const cases = [
+        ["只有排队", { queuedMessages: opt042Queued }],
+        ["只有定时", { scheduledMessages: opt042Scheduled }],
+        ["只有目标", { activeGoal: opt042Goal }],
+        ["排队+定时+目标", { queuedMessages: opt042Queued, scheduledMessages: opt042Scheduled, activeGoal: opt042Goal }],
+      ];
+      const out = [];
+      try {
+        for (const [label, extra] of cases) {
+          await cdp.eval(`window.__t1.setDockExtra(${JSON.stringify(extra)})`);
+          await new Promise(r => setTimeout(r, 260));
+          const geom = await cdp.eval(`(() => {
+            const pane = document.querySelector(".conversation-pane");
+            const form = pane.querySelector("form.composer");
+            const scroller = pane.querySelector('[role="log"]');
+            const ctx = pane.querySelector('[data-role="composer-area"] .composer-context');
+            const goal = pane.querySelector(".goal-dock-slot");
+            const goalChild = goal?.firstElementChild;
+            const pr = pane.getBoundingClientRect();
+            const fr = form.getBoundingClientRect();
+            const sStyle = getComputedStyle(scroller);
+            const bodyLeft = pr.left + (parseFloat(sStyle.paddingLeft) || 18);
+            const bodyRight = pr.right - (parseFloat(sStyle.paddingRight) || 18);
+            const bars = [ctx, goal].filter(Boolean).map(el => el.getBoundingClientRect());
+            const lowestBottom = Math.max(...bars.map(r => r.bottom));
+            const maxLeft = Math.max(...bars.map(r => r.left));
+            const minRight = Math.min(...bars.map(r => r.right));
+            const goalStyle = goalChild ? getComputedStyle(goalChild) : null;
+            return {
+              overlay: pane.dataset.dockOverlay ?? "",
+              collapse: pane.dataset.scrollCollapse ?? "",
+              bodyLeft: Math.round(bodyLeft),
+              bodyRight: Math.round(bodyRight),
+              maxLeft: Math.round(maxLeft),
+              minRight: Math.round(minRight),
+              overlapIntoCardPx: Math.round((lowestBottom - fr.top) * 10) / 10,
+              seamGapPx: ctx && goal ? Math.round((goal.getBoundingClientRect().top - ctx.getBoundingClientRect().bottom) * 10) / 10 : 0,
+              goalTopRadius: goalStyle ? [goalStyle.borderTopLeftRadius, goalStyle.borderTopRightRadius] : null,
+            };
+          })()`);
+          out.push({ label, ...geom });
+          assert.equal(geom.overlay, "true", `A12 手机竖屏主会话 [${label}] 必须保持叠层`);
+          assert.equal(geom.collapse, "enabled", `A12 手机竖屏主会话 [${label}] 必须保持可收放`);
+          assert.ok(geom.maxLeft <= geom.bodyLeft + 0.5, `A12 [${label}] 附属条左缘 (${geom.maxLeft}) 必须覆盖正文左缘 (${geom.bodyLeft})`);
+          assert.ok(geom.minRight >= geom.bodyRight - 0.5, `A12 [${label}] 附属条右缘 (${geom.minRight}) 必须覆盖正文右缘 (${geom.bodyRight})`);
+          assert.ok(geom.overlapIntoCardPx >= 4, `A12 [${label}] 附属条底边须伸入输入卡片后方 >=4px 填平圆角缝隙，实测 ${geom.overlapIntoCardPx}px`);
+          if (label === "排队+定时+目标") {
+            assert.ok(geom.seamGapPx <= 1, `A12 排队条与目标卡之间不得留缝隙，实测 ${geom.seamGapPx}px`);
+            assert.deepEqual(geom.goalTopRadius, ["0px", "0px"], "A12 上方有排队条时目标卡上两角必须改为直角");
+          }
+        }
+        console.log(`[T1] A12-opt042-mobile-aux: ${JSON.stringify(out)}`);
+      } finally {
+        await setupOpt042Surface({ mobile: false });
+      }
     });
 
     const runtimeErrors = await cdp.eval(`window.__t1.getRuntimeErrors()`);

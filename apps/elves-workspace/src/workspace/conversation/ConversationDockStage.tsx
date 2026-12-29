@@ -1,5 +1,5 @@
 import { Button, cn } from "@elves/ui";
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { buildComposerGuardSnapshot, evaluateComposerGuards } from "../../../../../assets/harness/core/action-guards.js";
 import { fitFloatingApprovalArea } from "../../protocol/composer/composer-rules";
 import { enrichComposerMetricsWithTurnTimings } from "../../protocol/composer/metrics";
@@ -42,6 +42,7 @@ import type {
 } from "./conversationModel";
 import type { ConversationPaneProps } from "./conversationPaneTypes";
 import { CompactionStatusBanner } from "./MessageItemViews";
+import { usePaneScheduledMessages } from "./paneDockLayout";
 import { PromptComposer, type PromptSubmitPayload } from "./PromptComposer";
 import type { QueueDisplayItem } from "./QueueSection";
 
@@ -65,44 +66,6 @@ export type { ConversationDockStageOptionalExtras, QuestionOptionDisplay };
 export interface ApprovalAreaViewportFitOptions {
   readonly containerTop?: number;
   readonly clearWhenEmpty?: boolean;
-}
-
-const EMPTY_SCHEDULED_ITEMS: NonNullable<ConversationPaneProps["scheduledMessages"]> = Object.freeze([]);
-const NOOP_UNSUBSCRIBE = () => {};
-const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
-
-function sameScheduledItemsList(
-  prev: NonNullable<ConversationPaneProps["scheduledMessages"]>,
-  next: NonNullable<ConversationPaneProps["scheduledMessages"]>,
-): boolean {
-  if (prev === next) return true;
-  if (prev.length !== next.length) return false;
-  for (let i = 0; i < prev.length; i += 1) {
-    if (prev[i] !== next[i]) return false;
-  }
-  return true;
-}
-
-/** 阶段 2-3：主面板停靠区独立订阅当前会话的定时消息，不再由根组件持有 scheduledMsgState 导致每次接口返回整页重算。 */
-function useDockScheduledMessages(
-  explicitItems: ConversationPaneProps["scheduledMessages"],
-  controller: ConversationPaneProps["scheduledMessagesController"],
-  threadId: string | null | undefined,
-  creating: boolean,
-): NonNullable<ConversationPaneProps["scheduledMessages"]> {
-  const activeCtrl = !creating && controller ? controller : null;
-  const cachedRef = useRef<NonNullable<ConversationPaneProps["scheduledMessages"]>>(EMPTY_SCHEDULED_ITEMS);
-  const subscribe = useCallback((listener: () => void) => (activeCtrl ? activeCtrl.subscribe(listener) : NOOP_UNSUBSCRIBE), [activeCtrl]);
-  const getSnapshot = useCallback(() => {
-    if (!activeCtrl) return EMPTY_SCHEDULED_ITEMS;
-    const raw = activeCtrl.getItemsForThread(threadId ?? null);
-    const next = raw.length === 0 ? EMPTY_SCHEDULED_ITEMS : raw;
-    if (sameScheduledItemsList(cachedRef.current, next)) return cachedRef.current;
-    cachedRef.current = next;
-    return next;
-  }, [activeCtrl, threadId]);
-  const subscribed = useSyncExternalStore(activeCtrl ? subscribe : NOOP_SUBSCRIBE, getSnapshot, () => EMPTY_SCHEDULED_ITEMS);
-  return activeCtrl ? subscribed : (explicitItems ?? EMPTY_SCHEDULED_ITEMS);
 }
 
 /** 阶段 2-3：主面板停靠区独立消费技能列表、Token 指标与每秒跳秒、外部额度与后台任务指示，彻底隔绝根组件整页重算。 */
@@ -470,7 +433,6 @@ function buildDockPromptComposerBaseProps(params: {
     canSteerOnSend: props.canSteerOnSend,
     sendStatusText: props.sendStatusText,
     compactForDock: compactComposerForDock,
-    mobileScrollCollapsed: props.mobileScrollCollapsed,
     placeholder: props.composerPlaceholder,
     connected: props.connected,
     deleting: props.deleting,
@@ -567,6 +529,9 @@ function buildDockPromptComposerBaseProps(params: {
 
 export interface ConversationDockStageProps {
   readonly props: ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>;
+  /** OPT-042 5.8：复用 ConversationPane 已订阅的定时消息与附属条判定，避免停靠区重复订阅和重复计算。 */
+  readonly resolvedScheduledMessages?: NonNullable<ConversationPaneProps["scheduledMessages"]>;
+  readonly resolvedHasComposerContextContent?: boolean;
   readonly currentDockMode: ApprovalDockMode;
   readonly updateDockMode: (nextMode: ApprovalDockMode) => void;
   readonly dispatchDockEvent: (event: Parameters<typeof transitionApprovalDockMode>[1]) => void;
@@ -592,6 +557,8 @@ export interface ConversationDockStageProps {
  */
 export function ConversationDockStage({
   props: rawProps,
+  resolvedScheduledMessages,
+  resolvedHasComposerContextContent,
   currentDockMode,
   updateDockMode,
   dispatchDockEvent,
@@ -609,13 +576,19 @@ export function ConversationDockStage({
   const { pane } = rawProps;
   const isSidePane = pane.paneKind === "side";
   const queuedItems = (rawProps.queuedMessages ?? []) as readonly QueueDisplayItem[];
-  const scheduledItems = useDockScheduledMessages(rawProps.scheduledMessages, rawProps.scheduledMessagesController, pane.threadId, rawProps.creating === true);
+  const fallbackScheduledItems = usePaneScheduledMessages(
+    rawProps.scheduledMessages,
+    resolvedScheduledMessages !== undefined ? undefined : rawProps.scheduledMessagesController,
+    pane.threadId,
+    rawProps.creating === true,
+  );
+  const scheduledItems = resolvedScheduledMessages ?? fallbackScheduledItems;
   // 主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）：
   // 阶段 2-3 将主面板实时本轮耗时、指标、技能、额度与后台任务汇总在停靠区独立订阅，避免触发根组件整页重算。
   const mainAux = useDockMainAuxProps(rawProps);
   const props = useMemo(
     () =>
-      mainAux.useMainAux || rawProps.scheduledMessagesController
+      mainAux.useMainAux || rawProps.scheduledMessagesController || resolvedScheduledMessages !== undefined
         ? {
             ...rawProps,
             scheduledMessages: scheduledItems,
@@ -628,12 +601,15 @@ export function ConversationDockStage({
             hasBackgroundTasks: mainAux.hasBackgroundTasks,
           }
         : rawProps,
-    [mainAux, rawProps, scheduledItems],
+    [mainAux, rawProps, resolvedScheduledMessages, scheduledItems],
   );
   // 按 6072e9be6 恢复（LP-0647）：旧位置 assets/harness/features/queue/queued-edit-recovery.js:231-232
   // editState 为 committed 或 canceled 时不隐藏恢复横幅，继续展示已完成编辑核对提醒。
   const showRecovery = Boolean(props.queuedEditRecovery);
-  const hasComposerContextContent = queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || Boolean(props.activeGoal);
+  const hasComposerContextContent =
+    resolvedHasComposerContextContent !== undefined
+      ? resolvedHasComposerContextContent
+      : queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || Boolean(props.activeGoal);
   const approvalReadOnly = pane.capabilities.readOnly || !pane.capabilities.canApprove;
   // 用户要求问答与审核弹窗迁移至底部文档流避免遮挡正文，且问答（展开与收起）叠在消息队列上方、审核避让消息队列；（LP-0467 按 6072e9be6 恢复）
   const hasQuestionLayer = effectiveQuestions.length > 0 || effectiveElicitations.length > 0;

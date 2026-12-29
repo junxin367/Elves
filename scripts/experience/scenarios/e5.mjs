@@ -250,7 +250,7 @@ const DESKTOP_GESTURES = [
     up: true,
     run: async c => {
       await c.cdp.eval(
-        `(() => { const s = window.__ux.scroller(); const r = s.getBoundingClientRect(); const all = [...s.querySelectorAll('a[href],button:not([disabled]),[tabindex="0"]')].filter(e => { const b = e.getBoundingClientRect(); return b.height > 0 && b.top > r.top && b.bottom < r.bottom; }); all[0]?.focus({ preventScroll: true }); return all.length; })()`,
+        `(() => { const s = window.__ux.scroller(); const r = s.getBoundingClientRect(); const inScroller = [...s.querySelectorAll('a[href],button:not([disabled]),[tabindex="0"]')].filter(e => e.getBoundingClientRect().height > 0); const inView = inScroller.filter(e => { const b = e.getBoundingClientRect(); return b.top > r.top && b.bottom < r.bottom; }); (inView[0] ?? inScroller.at(-1))?.focus({ preventScroll: true }); return inView.length || inScroller.length; })()`,
       );
       for (let i = 0; i < 4; i += 1) {
         await sendKey(c.cdp, "Tab", { modifiers: 8 });

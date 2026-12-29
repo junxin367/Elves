@@ -314,6 +314,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly isMobileViewport?: boolean;
+  /** 用户要求（OPT-042 5.5 / A8）：手机/Android 整页通过主面板渲染侧边会话（viewKind="side"）时为 true，用于锁定编辑框收放并在有附属条时切回上下排列。 */
+  readonly isSideThreadView?: boolean;
   /** 会话历史加载失败文案（无框内联展示 errorCircle + 文案 + 重试按钮，对齐 6072e9be6） */
   readonly historyError?: string | null;
   readonly onRetryHistory?: () => void;
