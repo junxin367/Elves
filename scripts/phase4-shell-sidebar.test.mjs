@@ -1,10 +1,28 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { createFakeClock } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  classTokensFromText,
+  collectClassExprStrings,
+  collectStaticStrings,
+  collectTopLevelConstStrings,
+  findJsxOpenings as findAstJsxOpenings,
+  getExportedNames as getNamedExportedNames,
+  getJsxAttr,
+  getJsxClassTokens as getJsxOpeningClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp as getObjectProp,
+  hasAstNode,
+  jsxNameOf,
+  parseTsxFile,
+  stripCommentsWithOxc,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
+import { createFakeClock, createWorkspaceSsrLoader } from "./fixtures/logic-parity-test-helpers.mjs";
 import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -18,14 +36,122 @@ const overlayCoordinator = await importWorkspaceModule("apps/elves-workspace/src
 const coreState = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
 const capabilitiesProtocol = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/capabilities.ts");
 
-// Node 22 原生不支持 .tsx 扩展名，但 Spinner.tsx 的同步器函数零 JSX；用内置 stripTypeScriptTypes 加载真实源码校验。
-const spinnerSourceFull = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Spinner.tsx"), "utf8");
-const spinnerSyncSection = spinnerSourceFull
-  .slice(spinnerSourceFull.indexOf("const SPINNER_ANIMATION_NAMES"), spinnerSourceFull.indexOf("export function Spinner("))
-  .replace(/export /g, "");
-const spinnerMod = new Function(
-  `${stripTypeScriptTypes(spinnerSyncSection)}\nreturn { installSessionActiveAnimationSync, syncSessionActiveAnimations, installSpinnerAnimationSync, syncSpinnerAnimations };`,
-)();
+// 共享 AST 解析与结构断言辅助（统一复用 harness-ast.mjs，避免正则绑死换行、属性顺序或误删字符串中的 // 字面量）。
+const loadPhase4Ast = relPath => {
+  const parsed = parseTsxFile(path.join(REPO_ROOT, relPath));
+  return { source: parsed.sourceText, program: parsed.program, comments: parsed.comments };
+};
+const stripSourceComments = relPath => stripCommentsWithOxc(loadPhase4Ast(relPath).source, relPath);
+const getMemberChain = node => {
+  const p = getMemberPath(node);
+  return p ? p.split(".") : null;
+};
+const getJsxTagName = opening => jsxNameOf(opening?.name);
+const getJsxAttrString = (opening, attrName) => (getJsxAttr(opening, attrName)?.value ? getJsxStaticAttrText(opening, attrName) : null);
+function getJsxAttrChain(opening, attrName) {
+  const attr = getJsxAttr(opening, attrName);
+  return attr?.value?.type === "JSXExpressionContainer" ? getMemberPath(attr.value.expression) : null;
+}
+function collectStringLiterals(node) {
+  const out = [];
+  walkAst(node, inner => {
+    if (inner.type === "Literal" && typeof inner.value === "string") out.push(inner.value);
+    if (inner.type === "TemplateElement" && typeof inner.value?.cooked === "string") out.push(inner.value.cooked);
+  });
+  return out;
+}
+function buildScopedConstMap(program, targetNode, baseConstMap = null) {
+  const map = new Map(baseConstMap || collectTopLevelConstStrings(program));
+  if (typeof targetNode?.start !== "number" || typeof targetNode?.end !== "number") return map;
+  const enclosingBlocks = [];
+  walkAst(program, node => {
+    if (node.type === "BlockStatement" && node.start <= targetNode.start && node.end >= targetNode.end) {
+      enclosingBlocks.push(node);
+    }
+  });
+  enclosingBlocks.sort((a, b) => a.start - b.start);
+  for (const block of enclosingBlocks) {
+    for (const stmt of block.body || []) {
+      if (stmt?.type !== "VariableDeclaration" || stmt.start > targetNode.start) continue;
+      for (const decl of stmt.declarations || []) {
+        if (decl?.type === "VariableDeclarator" && decl.id?.type === "Identifier" && decl.init) {
+          const strings = collectClassExprStrings(decl.init, map, [], new Set([decl.id.name]));
+          if (strings.length > 0) map.set(decl.id.name, strings);
+        }
+      }
+    }
+  }
+  return map;
+}
+const getJsxClassTokens = (opening, program = null) => getJsxOpeningClassTokens(opening, program ? buildScopedConstMap(program, opening) : null);
+const hasAstCall = (root, expectedChain) => hasAstNode(root, node => node.type === "CallExpression" && getMemberPath(node.callee) === expectedChain);
+const hasAstIdentifier = (root, identName) => hasAstNode(root, node => node.type === "Identifier" && node.name === identName);
+const findJsxOpenings = (root, predicate) => findAstJsxOpenings(root, predicate ? (_name, node) => predicate(node) : null);
+function getVarInit(program, varName) {
+  let found = null;
+  walkAst(program, node => {
+    if (!found && node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === varName) found = node.init;
+  });
+  return found;
+}
+
+function createAutoCloseTestFixture() {
+  const clock = createFakeClock();
+  const state = { closeCount: 0 };
+  const machine = createSidebarSearchAutoCloseMachine({
+    initialOpen: true,
+    initialQuery: "",
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    onAutoClose: () => {
+      state.closeCount += 1;
+    },
+  });
+  return { clock, machine, getCloseCount: () => state.closeCount };
+}
+
+function saveGlobalProps(...keys) {
+  const saved = keys.map(key => ({
+    key,
+    hadOwn: Object.prototype.hasOwnProperty.call(globalThis, key),
+    desc: Object.getOwnPropertyDescriptor(globalThis, key),
+  }));
+  return () => {
+    for (const { key, hadOwn, desc } of saved) {
+      if (!hadOwn) delete globalThis[key];
+      else if (desc) Object.defineProperty(globalThis, key, desc);
+    }
+  };
+}
+
+const sharedShellSsrLoader = createWorkspaceSsrLoader(REPO_ROOT);
+let sharedShellSsrPromise = null;
+async function getSharedShellSsrServer() {
+  if (!sharedShellSsrPromise) {
+    sharedShellSsrPromise = sharedShellSsrLoader.getSsr();
+  }
+  return sharedShellSsrPromise;
+}
+
+function createPendingHostHooksFixture(pendingMod, { deviceId, threadId, saveDraft = async () => {}, showNotice = () => {} }) {
+  const scope = JSON.stringify([deviceId, 1]);
+  return pendingMod.createWorkspacePendingHostHooks({
+    auth: { getState: () => ({ deviceId, authScope: scope }) },
+    composer: { loadDraft: async () => null, saveDraft, deleteDraft: async () => {}, cancelPromptOptimizationsForThread: () => {} },
+    conversation: { selectAndLoadThread: async () => {}, reloadThread: async () => {} },
+    sidebar: { loadSidebar: async () => {} },
+    approval: { reloadQueue: async () => {}, handleQueueMutationEvent: () => {} },
+    stores: {
+      threadLive: threadLiveStoreMod.createThreadLiveStore(),
+      receipt: { getState: () => ({ owners: {}, clearPending: () => {}, setPending: () => {} }) },
+      streamPacer: { clearThread: () => {} },
+    },
+    getSelectedThreadId: () => threadId,
+    showNotice,
+    getRecoveryScope: () => scope,
+    setRecoveryScope: () => {},
+  });
+}
 
 const {
   MACOS_TRAFFIC_LIGHTS_TOP_INSET_PX,
@@ -613,25 +739,15 @@ test("右键菜单跨端裁剪与相对时间格式化", () => {
 test("4 秒空搜索自动收起：常规延迟、非空（含纯空格）保留、IME 组词保护", () => {
   assert.equal(SIDEBAR_SEARCH_AUTO_CLOSE_MS, 4000);
 
-  const clock = createFakeClock();
-  let closeCount = 0;
-  const machine = createSidebarSearchAutoCloseMachine({
-    initialOpen: true,
-    initialQuery: "",
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    onAutoClose: () => {
-      closeCount += 1;
-    },
-  });
+  const { clock, machine, getCloseCount } = createAutoCloseTestFixture();
 
   // 1. 焦点离开空搜索框：3999ms 不关，4000ms 关闭
   machine.onFocusIn("external");
   assert.equal(machine.hasPendingTimer(), true);
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS - 1);
-  assert.equal(closeCount, 0);
+  assert.equal(getCloseCount(), 0);
   clock.advance(1);
-  assert.equal(closeCount, 1);
+  assert.equal(getCloseCount(), 1);
   assert.equal(machine.getSnapshot().open, false);
 
   // 2. 搜索框非空（含纯空格）绝不启动倒计时，也不受侧栏隐藏即时关闭影响
@@ -641,7 +757,7 @@ test("4 秒空搜索自动收起：常规延迟、非空（含纯空格）保留
     machine.onFocusIn("external");
     assert.equal(machine.hasPendingTimer(), false, `query=${JSON.stringify(nonEmpty)} 不得启动倒计时`);
     clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS * 3);
-    assert.equal(closeCount, 1);
+    assert.equal(getCloseCount(), 1);
     assert.equal(machine.onSidebarVisibilityChange(false), false, "非空搜索框在侧栏隐藏时仍须保留");
   }
 
@@ -656,50 +772,40 @@ test("4 秒空搜索自动收起：常规延迟、非空（含纯空格）保留
   machine.onPointerUp({ area: "external", pointerId: 7 });
   assert.equal(machine.hasPendingTimer(), true, "组词在 pointerdown-pointerup 间结束且为空时须启动 4000ms 倒计时");
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS);
-  assert.equal(closeCount, 2);
+  assert.equal(getCloseCount(), 2);
 });
 
 test("4 秒空搜索自动收起：搜索框内 pointerdown 暂停、释放后重置 4000ms、copy / contextmenu 续期", () => {
-  const clock = createFakeClock();
-  let closeCount = 0;
-  const machine = createSidebarSearchAutoCloseMachine({
-    initialOpen: true,
-    initialQuery: "",
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    onAutoClose: () => {
-      closeCount += 1;
-    },
-  });
+  const { clock, machine, getCloseCount } = createAutoCloseTestFixture();
 
   // 先进入外部焦点启动倒计时，推进 3500ms
   machine.onFocusIn("external");
   clock.advance(3500);
-  assert.equal(closeCount, 0);
+  assert.equal(getCloseCount(), 0);
 
   // 搜索框内 pointerdown 立即暂停倒计时；即使长按超过 10 秒也不收起
   machine.onPointerDown({ area: "search", button: 0, pointerId: 1, isPrimary: true });
   assert.equal(machine.hasPendingTimer(), false, "搜索框内 pointerdown 必须暂停倒计时");
   clock.advance(10_000);
-  assert.equal(closeCount, 0);
+  assert.equal(getCloseCount(), 0);
 
   // 释放指针后（焦点未回到搜索相关区域），重置完整 4000ms 倒计时
   machine.onPointerUp({ area: "search", pointerId: 1 });
   assert.equal(machine.hasPendingTimer(), true, "释放后须重置 4000ms 倒计时");
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS - 500);
-  assert.equal(closeCount, 0);
+  assert.equal(getCloseCount(), 0);
 
   // 外部触发 copy 重置完整 4000ms 倒计时
   machine.onCopy("external");
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS - 500);
-  assert.equal(closeCount, 0, "触发 copy 后须刷新完整 4000ms 窗口");
+  assert.equal(getCloseCount(), 0, "触发 copy 后须刷新完整 4000ms 窗口");
 
   // 外部触发 contextmenu 重置完整 4000ms 倒计时
   machine.onContextMenu("external");
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS - 1);
-  assert.equal(closeCount, 0, "触发 contextmenu 后未满 4000ms 不得收起");
+  assert.equal(getCloseCount(), 0, "触发 contextmenu 后未满 4000ms 不得收起");
   clock.advance(1);
-  assert.equal(closeCount, 1);
+  assert.equal(getCloseCount(), 1);
 
   // 重新打开并验证：搜索框/相关弹层活跃期间，迟到的 copy 不得误重启倒计时
   machine.setOpen(true);
@@ -714,17 +820,7 @@ test("4 秒空搜索自动收起：搜索框内 pointerdown 暂停、释放后�
 });
 
 test("4 秒空搜索自动收起：侧栏隐藏立即关闭、window blur 不关闭且复位拖拽态、dispose 清理", () => {
-  const clock = createFakeClock();
-  let closeCount = 0;
-  const machine = createSidebarSearchAutoCloseMachine({
-    initialOpen: true,
-    initialQuery: "",
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    onAutoClose: () => {
-      closeCount += 1;
-    },
-  });
+  const { clock, machine, getCloseCount } = createAutoCloseTestFixture();
 
   // 1. 外部主按键拖选期间（含次指针干扰）暂停倒计时；鼠标拖出窗口外松手移回经 pointermove 兜底结算
   machine.onFocusIn("external");
@@ -741,7 +837,7 @@ test("4 秒空搜索自动收起：侧栏隐藏立即关闭、window blur 不关
   assert.equal(machine.getSnapshot().externalPrimaryPointerDown, false);
   assert.equal(machine.hasPendingTimer(), false);
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS * 3);
-  assert.equal(closeCount, 0, "window blur 绝不能触发自动关闭");
+  assert.equal(getCloseCount(), 0, "window blur 绝不能触发自动关闭");
 
   // 切回后外部聚焦仍可正常倒计时，未被拖拽态卡死
   machine.onFocusIn("external");
@@ -749,7 +845,7 @@ test("4 秒空搜索自动收起：侧栏隐藏立即关闭、window blur 不关
 
   // 3. 侧栏隐藏/折叠时立即同步关闭空搜索框
   assert.equal(machine.onSidebarVisibilityChange(false), true);
-  assert.equal(closeCount, 1);
+  assert.equal(getCloseCount(), 1);
   assert.equal(machine.getSnapshot().open, false);
 
   // 4. dispose 后已挂起的定时器不再触发
@@ -758,7 +854,7 @@ test("4 秒空搜索自动收起：侧栏隐藏立即关闭、window blur 不关
   assert.equal(machine.hasPendingTimer(), true);
   machine.dispose();
   clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_MS * 2);
-  assert.equal(closeCount, 1, "dispose 后旧定时器不得继续触发");
+  assert.equal(getCloseCount(), 1, "dispose 后旧定时器不得继续触发");
 });
 
 /* ============================================================================
@@ -766,15 +862,17 @@ test("4 秒空搜索自动收起：侧栏隐藏立即关闭、window blur 不关
  * ========================================================================== */
 
 test("源码合规守卫：严禁 OPT-016 / OPT-020 / 代理管理器泄露 / 旧术语 / dangerouslySetInnerHTML", () => {
-  const shellDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell");
+  const shellRelDir = "apps/elves-workspace/src/workspace/shell";
+  const shellDir = path.join(REPO_ROOT, shellRelDir);
   const files = readdirSync(shellDir).filter(name => name.endsWith(".ts") || name.endsWith(".tsx"));
 
   for (const requiredFile of ["shellModel.ts", "MainNavigation.tsx", "MobileBottomNav.tsx", "WorkspaceSidebar.tsx", "index.ts"]) {
     assert.ok(files.includes(requiredFile), `缺少必备文件：${requiredFile}`);
   }
 
-  const combinedSource = files.map(name => readFileSync(path.join(shellDir, name), "utf8")).join("\n");
-  const combinedCodeOnly = combinedSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  // 基于 oxc-parser comments span 精确剥离注释，避免正则误伤 URL 等含 // 的字符串字面量
+  const combinedSource = files.map(name => loadPhase4Ast(`${shellRelDir}/${name}`).source).join("\n");
+  const combinedCodeOnly = files.map(name => stripSourceComments(`${shellRelDir}/${name}`)).join("\n");
 
   // 1. 严禁出现 OPT-016（会话内容搜索）与 OPT-020（权限弹窗 UI）
   for (const forbidden of ["OPT-016", "OPT-020", "会话内容搜索", "消息全文检索", "权限弹窗", "PermissionModal"]) {
@@ -791,106 +889,223 @@ test("源码合规守卫：严禁 OPT-016 / OPT-020 / 代理管理器泄露 / �
     assert.equal(combinedSource.includes(forbidden), false, `严禁出现禁用模式或旧术语：${forbidden}`);
   }
 
-  // 4. 核对核心组件规范接入
-  const mainNavSource = readFileSync(path.join(shellDir, "MainNavigation.tsx"), "utf8");
-  const mobileNavSource = readFileSync(path.join(shellDir, "MobileBottomNav.tsx"), "utf8");
-  const sidebarSource = readFileSync(path.join(shellDir, "WorkspaceSidebar.tsx"), "utf8");
-  const indexSource = readFileSync(path.join(shellDir, "index.ts"), "utf8");
+  // 4. 核对核心组件规范接入（AST 校验，不受 JSX 属性顺序或换行影响）
+  const mainNavAst = loadPhase4Ast(`${shellRelDir}/MainNavigation.tsx`).program;
+  const mobileNavAst = loadPhase4Ast(`${shellRelDir}/MobileBottomNav.tsx`).program;
+  const sidebarAst = loadPhase4Ast(`${shellRelDir}/WorkspaceSidebar.tsx`).program;
+  const indexAst = loadPhase4Ast(`${shellRelDir}/index.ts`).program;
 
-  assert.match(mainNavSource, /aria-current=/, "MainNavigation 须设置 aria-current");
-  assert.match(mainNavSource, /data-platform=/, "MainNavigation 须适配 macOS data-platform 留白");
-  assert.match(mainNavSource, /MAIN_NAV_WIDTH_PX/, "MainNavigation 须引用 52px 宽度常量");
-  assert.match(mainNavSource, /MAIN_NAV_UPDATE_GAP_PX/, "MainNavigation 须引用设置上方 8px 更新间距常量");
-  assert.match(mainNavSource, /MobileBottomNav/, "MainNavigation 须支持自动切换 MobileBottomNav");
+  assert.ok(findJsxOpenings(mainNavAst, el => Boolean(getJsxAttr(el, "aria-current"))).length > 0, "MainNavigation 须设置 aria-current");
+  assert.ok(findJsxOpenings(mainNavAst, el => Boolean(getJsxAttr(el, "data-platform"))).length > 0, "MainNavigation 须适配 macOS data-platform 留白");
+  assert.equal(hasAstIdentifier(mainNavAst, "MAIN_NAV_WIDTH_PX"), true, "MainNavigation 须引用 52px 宽度常量");
+  assert.equal(hasAstIdentifier(mainNavAst, "MAIN_NAV_UPDATE_GAP_PX"), true, "MainNavigation 须引用设置上方 8px 更新间距常量");
+  assert.ok(findJsxOpenings(mainNavAst, el => getJsxTagName(el) === "MobileBottomNav").length > 0, "MainNavigation 须支持自动切换 MobileBottomNav");
 
-  assert.match(mobileNavSource, /MOBILE_BOTTOM_NAV_HEIGHT_PX/, "MobileBottomNav 须引用 60px 基础高度常量");
-  assert.match(mobileNavSource, /safe-area-inset-bottom/, "MobileBottomNav 须叠加系统底部安全区");
-  assert.match(mobileNavSource, /退出登录/, "MobileBottomNav 须包含退出登录按钮");
-  assert.match(mobileNavSource, /canShowLogoutAction/, "MobileBottomNav 须屏蔽桌面本机端退出登录");
+  assert.equal(hasAstIdentifier(mobileNavAst, "MOBILE_BOTTOM_NAV_HEIGHT_PX"), true, "MobileBottomNav 须引用 60px 基础高度常量");
+  assert.equal(
+    collectStringLiterals(mobileNavAst).some(s => s.includes("safe-area-inset-bottom")),
+    true,
+    "MobileBottomNav 须叠加系统底部安全区",
+  );
+  assert.equal(
+    collectStringLiterals(mobileNavAst).some(s => s.includes("退出登录")),
+    true,
+    "MobileBottomNav 须包含退出登录按钮",
+  );
+  assert.equal(hasAstCall(mobileNavAst, "canShowLogoutAction"), true, "MobileBottomNav 须屏蔽桌面本机端退出登录");
 
-  assert.match(sidebarSource, /VirtualizedSidebarList/, "WorkspaceSidebar 须集成 Phase 1 VirtualizedSidebarList");
-  assert.match(sidebarSource, /PopoverMenu/, "WorkspaceSidebar 须复用 @elves/ui PopoverMenu");
-  assert.match(sidebarSource, /SearchInput/, "WorkspaceSidebar 须复用 @elves/ui SearchInput");
-  assert.match(sidebarSource, /ContextMenu/, "WorkspaceSidebar 须复用 @elves/ui ContextMenu");
-  assert.match(sidebarSource, /StateBlock/, "WorkspaceSidebar 须复用 @elves/ui StateBlock");
-  assert.match(sidebarSource, /SkeletonLine/, "WorkspaceSidebar 须复用 @elves/ui SkeletonLine");
+  // 按 commit 8474f8bc7（回归基线 6072e9be6）：无缓存首次加载保持侧栏空白已移除 SkeletonLine，保留 RevalidatingContainer 2px 扫光条
+  for (const requiredComp of ["VirtualizedSidebarList", "PopoverMenu", "SearchInput", "ContextMenu", "StateBlock", "RevalidatingContainer"]) {
+    assert.ok(hasAstIdentifier(sidebarAst, requiredComp), `WorkspaceSidebar 须复用 ${requiredComp}`);
+  }
+  assert.equal(hasAstIdentifier(sidebarAst, "SkeletonLine"), false, "WorkspaceSidebar 不得恢复已按基线移除的 SkeletonLine");
 
-  assert.match(indexSource, /export \{ MainNavigation/, "index.ts 须导出 MainNavigation");
-  assert.match(indexSource, /export \{ MobileBottomNav/, "index.ts 须导出 MobileBottomNav");
-  assert.match(indexSource, /export \{ WorkspaceSidebar/, "index.ts 须导出 WorkspaceSidebar");
+  const shellExports = getNamedExportedNames(indexAst);
+  for (const expName of ["MainNavigation", "MobileBottomNav", "WorkspaceSidebar"]) {
+    assert.equal(shellExports.has(expName), true, `index.ts 须导出 ${expName}`);
+  }
 
   // 5. 壳层收口与基线纠偏回归核对：WorkspaceApp 常驻挂载 + 手机底栏归属侧栏抽屉不重复渲染 + 完整基线顶栏 + 全局输入与右键菜单接入
-  const appSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  assert.match(
-    appSource,
-    /hidden=\{!showSessionsStageVisually\}[\s\S]*inert=\{!isSessionsActive \? true : undefined\}/,
+  const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const stageEls = findJsxOpenings(appAst, el => getJsxAttrString(el, "data-slot") === "workspace-sessions-stage");
+  assert.ok(stageEls.length > 0, "WorkspaceApp 须渲染 workspace-sessions-stage 常驻容器");
+  assert.ok(
+    getJsxAttr(stageEls[0], "hidden") && getJsxAttr(stageEls[0], "inert"),
     "WorkspaceApp 会话层必须常驻挂载并经 hidden + inert 切换显隐（含手机进入设置页 220ms 入场保护）",
   );
-  assert.doesNotMatch(appSource, /useMobileBottomNav \? "flex-col" : "flex-row"/, "WorkspaceApp 严禁在主视口切 flex-col 重复挂底部导航栏");
-  assert.doesNotMatch(appSource, /order-last/, "WorkspaceApp 严禁在主视口用 order-last 重复渲染手机底栏");
-  assert.match(appSource, /\{!useMobileBottomNav \? \([\s\S]*<MainNavigation/, "移动端必须取消左侧 52px 主导航占位");
-  assert.match(
-    appSource,
-    /showMobileBottomNav:\s*sidebar\.showMobileBottomNav \?\? useMobileBottomNav/,
-    "手机端底部设置与退出双按钮必须挂载在 WorkspaceSidebar 底部",
+  const appStrings = collectStaticStrings(appAst);
+  assert.ok(appStrings.length > 0, "WorkspaceApp AST 必须提取到非空静态字符串（防空树假绿）");
+  const hasForbiddenMobileFlexColToggle = hasAstNode(appAst, node => {
+    if (node.type !== "ConditionalExpression") return false;
+    if (!hasAstNode(node.test, inner => inner.type === "Identifier" && inner.name === "useMobileBottomNav")) return false;
+    const consTokens = new Set(collectStaticStrings(node.consequent).flatMap(classTokensFromText));
+    const altTokens = new Set(collectStaticStrings(node.alternate).flatMap(classTokensFromText));
+    return (consTokens.has("flex-col") && altTokens.has("flex-row")) || (consTokens.has("flex-row") && altTokens.has("flex-col"));
+  });
+  assert.equal(hasForbiddenMobileFlexColToggle, false, "WorkspaceApp 严禁在主视口切 flex-col 重复挂底部导航栏");
+  assert.equal(
+    appStrings.some(s => /\border-last\b/.test(s)),
+    false,
+    "WorkspaceApp 严禁在主视口用 order-last 重复渲染手机底栏",
   );
-  assert.match(appSource, /<GlobalTextContextMenu\b[\s\S]*?\/>/, "WorkspaceApp 必须挂载 @elves/ui GlobalTextContextMenu（W-24）");
-  assert.match(appSource, /useShellGlobalInput\(/, "WorkspaceApp 必须接入壳层全局输入仲裁 useShellGlobalInput（G-1～G-6）");
-  assert.match(appSource, /<ConnectionStateButton/, "WorkspaceApp 顶栏必须恢复网络延迟探测指示器（#connection-state）");
-  assert.match(appSource, /<WorkspaceOpenInControl/, "WorkspaceApp 顶栏必须恢复 Open in 拆分按钮组");
-  assert.match(appSource, /<WorkspaceSessionToolsTrigger/, "WorkspaceApp 顶栏必须恢复会话菜单触发器（#open-session-tools）");
-  assert.match(appSource, /MOBILE_SIDEBAR_BACKDROP_GUARD_MS\s*=\s*100/, "移动端侧栏遮罩必须保留 100ms 独立手势防误关保护");
-  assert.match(
-    appSource,
-    /<WorkspaceSidebar[\s\S]*?panelPushController=\{useMobileBottomNav \? undefined : panelPushController\}/,
-    "WorkspaceApp 必须将 OPT-025 panelPushController 同步接入桌面 WorkspaceSidebar",
+  let hasConditionalMainNav = false;
+  walkAst(appAst, node => {
+    if (
+      node.type === "ConditionalExpression" &&
+      node.test?.type === "UnaryExpression" &&
+      node.test.operator === "!" &&
+      getMemberChain(node.test.argument)?.join(".") === "useMobileBottomNav" &&
+      findJsxOpenings(node.consequent, el => getJsxTagName(el) === "MainNavigation").length > 0
+    ) {
+      hasConditionalMainNav = true;
+    }
+  });
+  assert.equal(hasConditionalMainNav, true, "移动端必须取消左侧 52px 主导航占位");
+  let hasMobileBottomNavProp = false;
+  walkAst(appAst, node => {
+    if (node.type === "Property" && node.key?.name === "showMobileBottomNav") {
+      const val = unwrapTsExpr(node.value);
+      if (
+        val?.type === "LogicalExpression" &&
+        val.operator === "??" &&
+        getMemberChain(val.left)?.join(".") === "sidebar.showMobileBottomNav" &&
+        getMemberChain(val.right)?.join(".") === "useMobileBottomNav"
+      ) {
+        hasMobileBottomNavProp = true;
+      }
+    }
+  });
+  assert.equal(hasMobileBottomNavProp, true, "手机端底部设置与退出双按钮必须挂载在 WorkspaceSidebar 底部");
+  assert.ok(
+    findJsxOpenings(appAst, el => getJsxTagName(el) === "GlobalTextContextMenu").length > 0,
+    "WorkspaceApp 必须挂载 @elves/ui GlobalTextContextMenu（W-24）",
+  );
+  assert.equal(hasAstCall(appAst, "useShellGlobalInput"), true, "WorkspaceApp 必须接入壳层全局输入仲裁 useShellGlobalInput（G-1～G-6）");
+  assert.ok(
+    findJsxOpenings(appAst, el => getJsxTagName(el) === "ConnectionStateButton").length > 0,
+    "WorkspaceApp 顶栏必须恢复网络延迟探测指示器（#connection-state）",
+  );
+  assert.ok(findJsxOpenings(appAst, el => getJsxTagName(el) === "WorkspaceOpenInControl").length > 0, "WorkspaceApp 顶栏必须恢复 Open in 拆分按钮组");
+  assert.ok(
+    findJsxOpenings(appAst, el => getJsxTagName(el) === "WorkspaceSessionToolsTrigger").length > 0,
+    "WorkspaceApp 顶栏必须恢复会话菜单触发器（#open-session-tools）",
+  );
+  const guardInit = getVarInit(appAst, "MOBILE_SIDEBAR_BACKDROP_GUARD_MS");
+  assert.equal(guardInit?.type === "Literal" && guardInit.value === 100, true, "移动端侧栏遮罩必须保留 100ms 独立手势防误关保护");
+  assert.ok(
+    findJsxOpenings(appAst, el => {
+      const tag = getJsxTagName(el);
+      if (tag !== "WorkspaceSidebar" && tag !== "SidebarComponent") return false;
+      const attr = getJsxAttr(el, "panelPushController");
+      if (attr?.value?.type !== "JSXExpressionContainer") return false;
+      const expr = unwrapTsExpr(attr.value.expression);
+      if (expr?.type !== "ConditionalExpression") return false;
+      const testExpr = unwrapTsExpr(expr.test);
+      const testHasMobileBottomNav =
+        testExpr?.type !== "UnaryExpression" && hasAstNode(testExpr, inner => inner.type === "Identifier" && inner.name === "useMobileBottomNav");
+      const consExpr = unwrapTsExpr(expr.consequent);
+      const consIsUndefined =
+        (consExpr?.type === "Identifier" && consExpr.name === "undefined") || (consExpr?.type === "UnaryExpression" && consExpr.operator === "void");
+      const altIsController = getMemberPath(expr.alternate) === "panelPushController";
+      return testHasMobileBottomNav && consIsUndefined && altIsController;
+    }).length > 0,
+    "WorkspaceApp 必须经 useMobileBottomNav ? undefined : panelPushController 将 OPT-025 panelPushController 仅接入桌面 WorkspaceSidebar",
   );
 
   // 严禁在壳层与侧栏中残留不存在的 --control-font-size-xs、选中态加粗、实例筛选 searchMode="auto" 及 UI-001 标题区状态图标
-  const recentViewSource = readFileSync(path.join(shellDir, "SidebarRecentView.tsx"), "utf8");
-  const rowBadgesSource = readFileSync(path.join(shellDir, "SidebarRowBadges.tsx"), "utf8");
-  for (const [label, src] of [
-    ["WorkspaceSidebar.tsx", sidebarSource],
-    ["SidebarRecentView.tsx", recentViewSource],
-    ["SidebarRowBadges.tsx", rowBadgesSource],
-    ["WorkspaceApp.tsx", appSource],
+  const recentViewAst = loadPhase4Ast(`${shellRelDir}/SidebarRecentView.tsx`).program;
+  const rowBadgesAst = loadPhase4Ast(`${shellRelDir}/SidebarRowBadges.tsx`).program;
+  for (const [label, ast] of [
+    ["WorkspaceSidebar.tsx", sidebarAst],
+    ["SidebarRecentView.tsx", recentViewAst],
+    ["SidebarRowBadges.tsx", rowBadgesAst],
+    ["WorkspaceApp.tsx", appAst],
   ]) {
-    assert.doesNotMatch(src, /--control-font-size-xs/, `${label} 严禁使用不存在的 --control-font-size-xs，应统一改为 --menu-description-font-size`);
+    assert.equal(
+      collectStringLiterals(ast).some(s => s.includes("--control-font-size-xs")),
+      false,
+      `${label} 严禁使用不存在的 --control-font-size-xs，应统一改为 --menu-description-font-size`,
+    );
   }
-  assert.doesNotMatch(recentViewSource, /isSelected && "[^"]*font-medium/, "选中会话时标题严禁额外加粗（layout.css:231）");
-  assert.match(
-    sidebarSource,
-    /menuLabel="会话实例多选筛选"[\s\S]{0,160}searchMode="off"|searchMode="off"[\s\S]{0,160}menuLabel="会话实例多选筛选"/,
+  let selectedHasFontMedium = false;
+  walkAst(recentViewAst, node => {
+    if (
+      node.type === "LogicalExpression" &&
+      node.operator === "&&" &&
+      getMemberChain(node.left)?.join(".") === "isSelected" &&
+      collectStringLiterals(node.right).some(s => /\bfont-medium\b/.test(s))
+    ) {
+      selectedHasFontMedium = true;
+    }
+  });
+  assert.equal(selectedHasFontMedium, false, "选中会话时标题严禁额外加粗（layout.css:231）");
+  assert.ok(
+    findJsxOpenings(
+      sidebarAst,
+      el => getJsxTagName(el) === "PopoverMenu" && getJsxAttrString(el, "menuLabel") === "会话实例多选筛选" && getJsxAttrString(el, "searchMode") === "off",
+    ).length > 0,
     '实例筛选菜单必须固定 searchMode="off"（docs/product-standards/core/components.md#菜单搜索框）',
   );
-  assert.doesNotMatch(appSource, /id="thread-state"/, "UI-001：顶栏严禁恢复 #thread-state 状态图标");
+  assert.equal(findJsxOpenings(appAst, el => getJsxAttrString(el, "id") === "thread-state").length, 0, "UI-001：顶栏严禁恢复 #thread-state 状态图标");
 
-  assert.doesNotMatch(sidebarSource, /<span[\s\S]{0,80}role="button"/, "WorkspaceSidebar 的 ... 菜单按钮须为真正的兄弟 <button> 而非 <span role=button>");
-  assert.match(sidebarSource, /inPrioritySection:\s*contextMenuTarget\.inPrioritySection/, "WorkspaceSidebar 必须透传 inPrioritySection 激活「移出分组」");
-  assert.match(sidebarSource, /canRemoveFromPriority/, "WorkspaceSidebar 必须透传 canRemoveFromPriority");
-  assert.doesNotMatch(sidebarSource, /<SessionStatusIndicator[^>]*group-hover\/thread:opacity-0/, "非空闲状态图标在 hover 时必须保持可见不得隐藏");
+  assert.equal(
+    findJsxOpenings(sidebarAst, el => getJsxTagName(el) === "span" && getJsxAttrString(el, "role") === "button").length,
+    0,
+    "WorkspaceSidebar 的 ... 菜单按钮须为真正的兄弟 <button> 而非 <span role=button>",
+  );
+  let passesInPrioritySection = false;
+  walkAst(sidebarAst, node => {
+    if (node.type === "Property" && node.key?.name === "inPrioritySection" && getMemberChain(node.value)?.join(".") === "contextMenuTarget.inPrioritySection") {
+      passesInPrioritySection = true;
+    }
+  });
+  assert.equal(passesInPrioritySection, true, "WorkspaceSidebar 必须透传 inPrioritySection 激活「移出分组」");
+  assert.equal(hasAstIdentifier(sidebarAst, "canRemoveFromPriority"), true, "WorkspaceSidebar 必须透传 canRemoveFromPriority");
+  assert.equal(
+    findJsxOpenings(sidebarAst, el => getJsxTagName(el) === "SessionStatusIndicator" && [...getJsxClassTokens(el)].includes("group-hover/thread:opacity-0"))
+      .length,
+    0,
+    "非空闲状态图标在 hover 时必须保持可见不得隐藏",
+  );
 
-  // 确认已消除 shellModel.ts 对 format.js / session-id-copy.js 的重复实现
-  const shellModelSource = readFileSync(path.join(shellDir, "shellModel.ts"), "utf8");
-  assert.match(shellModelSource, /assets\/harness\/format\.js/, "shellModel.ts 必须直接复用 assets/harness/format.js 真源");
-  assert.match(shellModelSource, /assets\/harness\/session-id-copy\.js/, "shellModel.ts 必须直接复用 assets/harness/session-id-copy.js 真源");
+  // 确认已消除 shellModel.ts 对 format.js / session-id-copy.js 的重复实现（AST ImportDeclaration）
+  const shellModelAst = loadPhase4Ast(`${shellRelDir}/shellModel.ts`).program;
+  const importedSources = [];
+  walkAst(shellModelAst, node => {
+    if (node.type === "ImportDeclaration" && typeof node.source?.value === "string") importedSources.push(node.source.value);
+  });
+  assert.ok(
+    importedSources.some(src => src.endsWith("assets/harness/format.js")),
+    "shellModel.ts 必须直接复用 assets/harness/format.js 真源",
+  );
+  assert.ok(
+    importedSources.some(src => src.endsWith("assets/harness/session-id-copy.js")),
+    "shellModel.ts 必须直接复用 assets/harness/session-id-copy.js 真源",
+  );
 
   // 6. Wave 3 基线补齐合规守卫：子组件拆分、stores 导出、Tailwind v4 length: 前缀与裸 button border-0 保护
   for (const extraFile of ["SidebarRecentView.tsx", "SidebarRenameDialog.tsx", "SidebarRowBadges.tsx"]) {
     assert.ok(files.includes(extraFile), `缺少 Wave 3 拆分辅助组件：${extraFile}`);
   }
-  const storesIndexSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/stores/index.ts"), "utf8");
-  assert.match(storesIndexSource, /useSidebarStore/, "stores/index.ts 须导出 useSidebarStore");
-  assert.match(storesIndexSource, /sidebar:\s*useSidebarStore/, "workspaceStores 须挂载 sidebar: useSidebarStore");
+  const storesIndexAst = loadPhase4Ast("apps/elves-workspace/src/stores/index.ts").program;
+  assert.equal(getNamedExportedNames(storesIndexAst).has("useSidebarStore"), true, "stores/index.ts 须导出 useSidebarStore");
+  const workspaceStoresInit = getVarInit(storesIndexAst, "workspaceStores");
+  const sidebarStoreProp = getObjectProp(workspaceStoresInit, "sidebar");
+  assert.equal(getMemberChain(sidebarStoreProp?.value)?.join("."), "useSidebarStore", "workspaceStores 须挂载 sidebar: useSidebarStore");
 
   // 严禁在 workspace/shell/ 内使用未带类型前缀的 text-[var(--...)]
   for (const fileName of files) {
-    const src = readFileSync(path.join(shellDir, fileName), "utf8");
-    assert.doesNotMatch(src, /text-\[var\(--/, `${fileName} 禁止使用未带 length:/color: 前缀的 Tailwind v4 text-[var(--...)]`);
+    const ast = loadPhase4Ast(`${shellRelDir}/${fileName}`).program;
+    assert.equal(
+      collectStringLiterals(ast).some(s => s.includes("text-[var(--")),
+      false,
+      `${fileName} 禁止使用未带 length:/color: 前缀的 Tailwind v4 text-[var(--...]`,
+    );
     if (fileName.endsWith(".tsx")) {
-      const buttonTags = src.match(/<button\b[\s\S]*?>/g) ?? [];
-      for (const tag of buttonTags) {
-        assert.match(tag, /\bborder-0\b|\bborder\s+border-/, `${fileName} 中的裸 <button> 必须显式声明 border-0 或明确边框防止 tokens.css:83 泄漏：\n${tag}`);
+      for (const btn of findJsxOpenings(ast, el => getJsxTagName(el) === "button")) {
+        const tokens = getJsxClassTokens(btn, ast);
+        const hasExplicitBorder = tokens.has("border-0") || (tokens.has("border") && [...tokens].some(t => t.startsWith("border-")));
+        assert.equal(hasExplicitBorder, true, `${fileName} 中的裸 <button> 必须显式声明 border-0 或明确边框防止 tokens.css:83 泄漏`);
       }
     }
   }
@@ -1283,30 +1498,24 @@ test("服务端分页、最近视图本地 +40 增量与项目内单组展开条
   assert.equal(store.getState().nextCursor, "cursor-page-2");
   assert.equal(store.getState().hasMore, true);
 
-  let view = prepareRecentSidebarView({
-    groups: [],
-    recentThreads: manyThreads,
-    recentPriorityIds: [],
-    recentLimit: store.getState().recentLimit,
-    nextCursor: store.getState().nextCursor,
-    hasMore: store.getState().hasMore,
-    nowMs: now,
-  });
+  const readRecentView = () =>
+    prepareRecentSidebarView({
+      groups: [],
+      recentThreads: manyThreads,
+      recentPriorityIds: [],
+      recentLimit: store.getState().recentLimit,
+      nextCursor: store.getState().nextCursor,
+      hasMore: store.getState().hasMore,
+      nowMs: now,
+    });
+  let view = readRecentView();
   assert.equal(view.visibleDatedCount, 40);
   assert.equal(view.hasMoreLocalRecent, true);
 
   // 每次增量 +40：40 -> 80 -> 120
   assert.equal(store.getState().expandRecentLimit(), 80);
   assert.equal(store.getState().expandRecentLimit(), 120);
-  view = prepareRecentSidebarView({
-    groups: [],
-    recentThreads: manyThreads,
-    recentPriorityIds: [],
-    recentLimit: store.getState().recentLimit,
-    nextCursor: store.getState().nextCursor,
-    hasMore: store.getState().hasMore,
-    nowMs: now,
-  });
+  view = readRecentView();
   assert.equal(view.visibleDatedCount, 95);
   assert.equal(view.hasMoreLocalRecent, false);
   assert.equal(view.hasMoreServer, true);
@@ -1468,44 +1677,19 @@ test("选中会话一致性复核（externalWriter 占用同步与 updatedAt 内
     false,
   );
   clock.advance(1);
-  assert.equal(
-    store.getState().evaluateSelectedThreadReconcile({
-      id: "antigravity-1",
-      row: { externalWriter: true, updatedAt: 1000 },
-      thread: { id: "antigravity-1", externalWriter: false },
-      contentReconcile: true,
-    }).reason,
-    "ownership",
-  );
+  const evalAgy = (row, thread, busy = false) =>
+    store.getState().evaluateSelectedThreadReconcile({ id: "antigravity-1", row, thread, ...(busy ? { busy: true } : {}), contentReconcile: true });
+  assert.equal(evalAgy({ externalWriter: true, updatedAt: 1000 }, { id: "antigravity-1", externalWriter: false }).reason, "ownership");
   clock.advance(OWNERSHIP_RETRY_DELAY_MS * 2);
   assert.equal(
-    store.getState().evaluateSelectedThreadReconcile({
-      id: "antigravity-1",
-      row: { externalWriter: true, updatedAt: 1000 },
-      thread: { id: "antigravity-1", externalWriter: false },
-      contentReconcile: true,
-    }).needsReconcile,
+    evalAgy({ externalWriter: true, updatedAt: 1000 }, { id: "antigravity-1", externalWriter: false }).needsReconcile,
     false,
     "同一列表值最多补读 2 次",
   );
 
   // 3. AGY 内容 updatedAt 超前：busy 期间保留旧基线不丢失，busy 解除后立即触发 content 补读
-  store.getState().evaluateSelectedThreadReconcile({
-    id: "antigravity-1",
-    row: { externalWriter: true, updatedAt: 1000 },
-    thread: { id: "antigravity-1", externalWriter: true },
-    contentReconcile: true,
-  });
-  assert.equal(
-    store.getState().evaluateSelectedThreadReconcile({
-      id: "antigravity-1",
-      row: { externalWriter: true, updatedAt: 2000 },
-      thread: { id: "antigravity-1", externalWriter: true },
-      busy: true,
-      contentReconcile: true,
-    }).needsReconcile,
-    false,
-  );
+  evalAgy({ externalWriter: true, updatedAt: 1000 }, { id: "antigravity-1", externalWriter: true });
+  assert.equal(evalAgy({ externalWriter: true, updatedAt: 2000 }, { id: "antigravity-1", externalWriter: true }, true).needsReconcile, false);
   assert.equal(
     store.getState().evaluateSelectedThreadReconcile({
       id: "antigravity-1",
@@ -1840,7 +2024,7 @@ test("G-1～G-6：捕获阶段模态与子菜单放行、Esc 分级优先级、�
     querySelector: () => null,
   };
   const submenuNode = { closest: sel => (sel.includes('[role="menu"]') ? {} : null) };
-  const prevElement = globalThis.Element;
+  const restoreElement = saveGlobalProps("Element");
   globalThis.Element = Object;
   try {
     const modRes = resolveCaptureKeyModality({ key: "ArrowDown", target: submenuNode });
@@ -1972,7 +2156,7 @@ test("G-1～G-6：捕获阶段模态与子菜单放行、Esc 分级优先级、�
     assert.equal(drawerClosed, 0);
 
     // G-6：挂起垫底的子智能体列表（.subagents-mobile-suspended）不得拦截子代理详情返回父会话
-    const prevDocument = globalThis.document;
+    const restoreDocument = saveGlobalProps("document");
     globalThis.document = {
       querySelector: sel => {
         if (sel.includes(":not(.subagents-mobile-suspended)")) return null;
@@ -1993,7 +2177,7 @@ test("G-1～G-6：捕获阶段模态与子菜单放行、Esc 分级优先级、�
       assert.equal(backSuspended.handled, true);
       assert.equal(relatedReturned, 1, "G-6：挂起垫底子智能体列表绝不能阻塞子代理详情返回键");
     } finally {
-      globalThis.document = prevDocument;
+      restoreDocument();
     }
 
     // 返回键在设置/子页时退回会话页
@@ -2019,7 +2203,7 @@ test("G-1～G-6：捕获阶段模态与子菜单放行、Esc 分级优先级、�
       "重构验收会话 · Elves",
     );
   } finally {
-    globalThis.Element = prevElement;
+    restoreElement();
   }
 });
 
@@ -2303,8 +2487,7 @@ test("sidebar-search-auto-close Test 8 接线、manual-unread 视图回归与 se
   assert.match(sidebarSrc, /onSidebarVisibilityChange/, "侧栏隐藏或主导航切离会话页时必须立即静默收起空搜索框");
 
   let dispatchedElvesCopy = 0;
-  const prevDocForCopy = globalThis.document;
-  const prevNav = globalThis.navigator;
+  const restoreCopyGlobals = saveGlobalProps("document", "navigator");
   globalThis.document = {
     dispatchEvent(ev) {
       if (ev?.type === "elves-copy") dispatchedElvesCopy += 1;
@@ -2320,8 +2503,7 @@ test("sidebar-search-auto-close Test 8 接线、manual-unread 视图回归与 se
     assert.equal(ok, true);
     assert.equal(dispatchedElvesCopy, 1, "应用内 copyText 必须向 document 派发 elves-copy 事件供空搜索框刷新延迟");
   } finally {
-    globalThis.document = prevDocForCopy;
-    Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+    restoreCopyGlobals();
   }
 
   // 2) manual-unread Test 3 & Test 6 视图断言：markRead/markUnread SVG 路径精度 + OPT-017 穿透占用隐藏执行/等待态
@@ -2357,25 +2539,28 @@ test("sidebar-search-auto-close Test 8 接线、manual-unread 视图回归与 se
     addEventListener: (type, fn, opts) => listeners.set(type, { fn, opts }),
     removeEventListener: type => listeners.delete(type),
   };
-  const prevDoc = globalThis.document;
+  const restoreAnimDoc = saveGlobalProps("document");
   globalThis.document = fakeDoc;
   try {
-    const uninstall = spinnerMod.installSessionActiveAnimationSync(fakeDoc);
-    assert.equal(orbitAnim.startTime, 0, "session-active-orbit 必须对齐到 startTime = 0");
-    assert.equal(haloAnim.startTime, 0, "session-active-halo 必须对齐到 startTime = 0");
-    assert.equal(unrelatedAnim.startTime, 99, "不得篡改无关动画 thread-spin 的 startTime");
-    const animOpts = listeners.get("animationstart")?.opts;
-    assert.equal(animOpts === true || animOpts?.capture === true, true, "animationstart 必须在 capture 阶段监听");
+    await withShellBodySsrServer(async server => {
+      const spinnerMod = await server.ssrLoadModule("/../../packages/elves-ui/src/primitives/Spinner.tsx");
+      const uninstall = spinnerMod.installSessionActiveAnimationSync(fakeDoc);
+      assert.equal(orbitAnim.startTime, 0, "session-active-orbit 必须对齐到 startTime = 0");
+      assert.equal(haloAnim.startTime, 0, "session-active-halo 必须对齐到 startTime = 0");
+      assert.equal(unrelatedAnim.startTime, 99, "不得篡改无关动画 thread-spin 的 startTime");
+      const animOpts = listeners.get("animationstart")?.opts;
+      assert.equal(animOpts === true || animOpts?.capture === true, true, "animationstart 必须在 capture 阶段监听");
 
-    // 隐藏态跳过同步
-    orbitAnim.startTime = 777;
-    fakeDoc.hidden = true;
-    spinnerMod.syncSessionActiveAnimations(fakeDoc);
-    assert.equal(orbitAnim.startTime, 777, "页面隐藏期间 syncSessionActiveAnimations 必须跳过同步");
-    uninstall();
-    assert.equal(listeners.size, 0);
+      // 隐藏态跳过同步
+      orbitAnim.startTime = 777;
+      fakeDoc.hidden = true;
+      spinnerMod.syncSessionActiveAnimations(fakeDoc);
+      assert.equal(orbitAnim.startTime, 777, "页面隐藏期间 syncSessionActiveAnimations 必须跳过同步");
+      uninstall();
+      assert.equal(listeners.size, 0);
+    });
   } finally {
-    globalThis.document = prevDoc;
+    restoreAnimDoc();
   }
 });
 
@@ -2565,25 +2750,36 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
 });
 
 test("会话菜单对齐基线 SideSessionMenu 与侧栏实例筛选单行紧凑展示", () => {
-  const sidebarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  const recentSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
-  const rowBadgesSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
-  const shellIconsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/ShellIcons.tsx"), "utf8");
-  const sideMenuSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
-  const sideMenuHooksSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts"), "utf8");
-  const appSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
+  const recentAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx").program;
+  const rowBadgesAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx").program;
+  const shellIconsAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/ShellIcons.tsx").program;
+  const sideMenuAst = loadPhase4Ast("apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx").program;
+  const sideMenuHooksAst = loadPhase4Ast("apps/elves-workspace/src/workspace/reader/sideSessionMenuHooks.ts").program;
+  const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const rootAppAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
 
-  assert.doesNotMatch(
-    sidebarSource,
-    /description:\s*instance\.wslDistribution\s*\?\s*`WSL ·/,
-    "侧栏会话实例筛选菜单不得附加冗余第二行 WSL 副标题，避免同组拉高成双行空白",
+  let hasWslMenuDescription = false;
+  walkAst(sidebarAst, node => {
+    if (node.type === "Property" && node.key?.name === "description" && collectStringLiterals(node.value).some(s => s.includes("WSL ·"))) {
+      hasWslMenuDescription = true;
+    }
+  });
+  assert.equal(hasWslMenuDescription, false, "侧栏会话实例筛选菜单不得附加冗余第二行 WSL 副标题，避免同组拉高成双行空白");
+  assert.ok(findJsxOpenings(appAst, el => getJsxTagName(el) === "SideSessionMenu").length > 0, "WorkspaceApp 顶栏必须接入基线级 SideSessionMenu");
+  assert.ok(
+    findJsxOpenings(rootAppAst, el => Boolean(getJsxAttr(el, "sideSessionMenu"))).length > 0,
+    "WorkspaceRootApp 必须向顶栏传入完整 sideSessionMenu 快照与操作回调",
   );
-  assert.match(appSource, /<SideSessionMenu\b/, "WorkspaceApp 顶栏必须接入基线级 SideSessionMenu");
-  assert.match(rootAppSource, /sideSessionMenu=\{\{/, "WorkspaceRootApp 必须向顶栏传入完整 sideSessionMenu 快照与操作回调");
-  assert.match(sideMenuSource, /id="open-session-tools"/, "SideSessionMenu 触发器必须保留 #open-session-tools");
-  assert.match(sideMenuSource, /<Icon name="tools"/, "SideSessionMenu 触发器必须使用旧基线四宫格 tools 图标");
-  assert.match(sideMenuSource, /showMobileTaskRecordsItem/, "窄屏保留后台任务入口，桌面端顶部仅展示变更与文件");
+  assert.ok(
+    findJsxOpenings(sideMenuAst, el => getJsxAttrString(el, "id") === "open-session-tools").length > 0,
+    "SideSessionMenu 触发器必须保留 #open-session-tools",
+  );
+  assert.ok(
+    findJsxOpenings(sideMenuAst, el => getJsxTagName(el) === "Icon" && getJsxAttrString(el, "name") === "tools").length > 0,
+    "SideSessionMenu 触发器必须使用旧基线四宫格 tools 图标",
+  );
+  assert.equal(hasAstIdentifier(sideMenuAst, "showMobileTaskRecordsItem"), true, "窄屏保留后台任务入口，桌面端顶部仅展示变更与文件");
 
   const sheet = loadHarnessCss();
   const hasRule = (selMatcher, prop, value) =>
@@ -2615,22 +2811,62 @@ test("会话菜单对齐基线 SideSessionMenu 与侧栏实例筛选单行紧凑
     false,
     "常驻会话主菜单不得被单独覆写为 var(--bg)（UIP-0318）",
   );
-  assert.match(sideMenuSource, /eventDetails\?\.cancel\?\.\(\)/, "SideSessionMenu 必须拦截 Base UI 自动 outside-press 关闭");
-  assert.match(sideMenuSource, /useMobileSideMenuDismiss/, "SideSessionMenu 必须接入抽离后的手机外点关闭 Hook");
-  assert.match(sideMenuHooksSource, /canDismissOutside/, "手机端会话菜单必须通过主会话区外点/滑动判定关闭");
+  assert.equal(hasAstCall(sideMenuAst, "eventDetails.cancel"), true, "SideSessionMenu 必须拦截 Base UI 自动 outside-press 关闭");
+  assert.equal(hasAstCall(sideMenuAst, "useMobileSideMenuDismiss"), true, "SideSessionMenu 必须接入抽离后的手机外点关闭 Hook");
+  assert.equal(hasAstIdentifier(sideMenuHooksAst, "canDismissOutside"), true, "手机端会话菜单必须通过主会话区外点/滑动判定关闭");
 
   // 用户要求（2026-12-17 / 2026-12-18 13:04 明确指定按原基线对齐）：桌面与手机统一在主会话顶栏最左显示 #open-sidebar 汉堡开关，侧栏顶栏右侧仅保留三图标组
-  assert.match(appSource, /const showHeaderSidebarButton = !navigation\.isSessionWindow;/, "桌面端与手机/窄窗统一在主会话顶栏最左显示 #open-sidebar");
-  assert.doesNotMatch(appSource, /data-slot="sidebar-toggle-floater"/, "桌面端不得再渲染悬浮侧栏开关 sidebar-toggle-floater");
-  assert.doesNotMatch(sidebarSource, /data-slot="sidebar-toggle-slot"/, "侧栏顶栏右侧不得预留悬浮开关槽位");
-  assert.match(sidebarSource, /className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4"/, "侧栏顶栏须保持原基线 pb-4 与三图标右对齐间距");
-  assert.match(recentSource, /min-h-\[36px\]/, "最近视图分组头须对齐旧基线 36px 高度");
-  assert.match(recentSource, /min-h-\[48px\]/, "最近视图会话行须对齐旧基线 48px 高度");
-  assert.match(recentSource, /<SidebarThreadActionSlot\b/, "最近视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥");
-  assert.match(sidebarSource, /<SidebarThreadActionSlot\b/, "项目视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥");
-  assert.match(rowBadgesSource, /data-thread-action-slot="true"/, "右侧状态与更多按钮必须共用同一 34px/42px 网格槽位");
-  assert.match(rowBadgesSource, /group-hover\/thread:opacity-0/, "PC 悬停会话行时主状态图标必须原地隐藏，避免与「…」并排挤位");
-  assert.match(shellIconsSource, /text-\[#3076df\]/, "侧栏未读状态点必须固定旧基线蓝点 #3076df");
+  const showBtnInit = getVarInit(appAst, "showHeaderSidebarButton");
+  assert.equal(
+    showBtnInit?.type === "UnaryExpression" && showBtnInit.operator === "!" && getMemberChain(showBtnInit.argument)?.join(".") === "navigation.isSessionWindow",
+    true,
+    "桌面端与手机/窄窗统一在主会话顶栏最左显示 #open-sidebar",
+  );
+  assert.equal(
+    findJsxOpenings(appAst, el => getJsxAttrString(el, "data-slot") === "sidebar-toggle-floater").length,
+    0,
+    "桌面端不得再渲染悬浮侧栏开关 sidebar-toggle-floater",
+  );
+  assert.equal(findJsxOpenings(sidebarAst, el => getJsxAttrString(el, "data-slot") === "sidebar-toggle-slot").length, 0, "侧栏顶栏右侧不得预留悬浮开关槽位");
+  const sidebarHeaders = findJsxOpenings(sidebarAst, el => getJsxClassTokens(el).has("sidebar-header"));
+  assert.ok(sidebarHeaders.length > 0, "须渲染 .sidebar-header 顶栏容器");
+  const headerTokens = getJsxClassTokens(sidebarHeaders[0]);
+  for (const tok of ["flex", "items-center", "justify-between", "gap-2", "px-2", "pb-4"]) {
+    assert.equal(headerTokens.has(tok), true, `侧栏顶栏须保持原基线类名 ${tok}`);
+  }
+  const recentStrings = collectStringLiterals(recentAst);
+  assert.equal(
+    recentStrings.some(s => s.split(/\s+/).includes("min-h-[36px]")),
+    true,
+    "最近视图分组头须对齐旧基线 36px 高度",
+  );
+  assert.equal(
+    recentStrings.some(s => s.split(/\s+/).includes("min-h-[48px]")),
+    true,
+    "最近视图会话行须对齐旧基线 48px 高度",
+  );
+  assert.ok(
+    findJsxOpenings(recentAst, el => getJsxTagName(el) === "SidebarThreadActionSlot").length > 0,
+    "最近视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥",
+  );
+  assert.ok(
+    findJsxOpenings(sidebarAst, el => getJsxTagName(el) === "SidebarThreadActionSlot").length > 0,
+    "项目视图会话行须复用 SidebarThreadActionSlot 实现状态图标与「…」同槽位互斥",
+  );
+  assert.ok(
+    findJsxOpenings(rowBadgesAst, el => getJsxAttrString(el, "data-thread-action-slot") === "true").length > 0,
+    "右侧状态与更多按钮必须共用同一 34px/42px 网格槽位",
+  );
+  assert.equal(
+    collectStringLiterals(rowBadgesAst).some(s => s.includes("group-hover/thread:opacity-0")),
+    true,
+    "PC 悬停会话行时主状态图标必须原地隐藏，避免与「…」并排挤位",
+  );
+  assert.equal(
+    collectStringLiterals(shellIconsAst).some(s => s.split(/\s+/).includes("text-[#3076df]")),
+    true,
+    "侧栏未读状态点必须固定旧基线蓝点 #3076df",
+  );
 });
 
 test("UIP-0304 回归：已读/运行中会话不发 markRead，未读会话并发触发合并为单次且不陷入重渲染风暴", async () => {
@@ -2704,34 +2940,85 @@ test("UIP-0038 / UIP-0092 / UIP-0093 / UIP-0105 / UIP-0106 / UIP-0274 / UIP-0321
   assert.deepEqual(store.getState().expandedProjectLimits, {}, "修改 projectThreadLimit 时须重置单组展开计数");
   store.getState().dispose();
 
-  const sidebarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  const appSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const sideMenuSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
+  const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const rootAppAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
+  const sideMenuAst = loadPhase4Ast("apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx").program;
 
-  assert.match(sidebarSource, /sidebarStore\(state => state\.projectThreadLimit\)/, "WorkspaceSidebar 必须订阅 sidebarStore.projectThreadLimit");
-  assert.match(sidebarSource, /会话已移至置顶区[\s\S]*?没有符合实例筛选的会话/, "WorkspaceSidebar 空项目文案须对齐基线三态");
-  assert.match(
-    rootAppSource,
-    /const activeScopeKey = creating \? `new:\$\{selectedProjectId \?\? ""\}`/,
+  let subscribesProjectLimit = false;
+  walkAst(sidebarAst, node => {
+    if (node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "sidebarStore") {
+      if (getMemberChain(node.arguments?.[0]?.body)?.join(".") === "state.projectThreadLimit") subscribesProjectLimit = true;
+    }
+  });
+  assert.equal(subscribesProjectLimit, true, "WorkspaceSidebar 必须订阅 sidebarStore.projectThreadLimit");
+  const sidebarStrings = collectStringLiterals(sidebarAst);
+  assert.equal(sidebarStrings.includes("会话已移至置顶区"), true, "WorkspaceSidebar 须保留「会话已移至置顶区」空态文案");
+  assert.equal(sidebarStrings.includes("没有符合实例筛选的会话"), true, "WorkspaceSidebar 须保留「没有符合实例筛选的会话」空态文案");
+
+  const activeScopeInit = getVarInit(rootAppAst, "activeScopeKey");
+  assert.equal(
+    activeScopeInit?.type === "ConditionalExpression" && getMemberChain(activeScopeInit.test)?.join(".") === "creating",
+    true,
+    "activeScopeKey 须基于 creating 分支",
+  );
+  assert.equal(
+    collectStringLiterals(activeScopeInit?.consequent).some(s => s.startsWith("new:")),
+    true,
     "无项目新建会话须保留 new: 作用域使顶栏阅读器开关可见（UIP-0038/0105）",
   );
-  assert.match(rootAppSource, /hasTarget:\s*hasReaderTarget/, "无项目新建会话新标签页 hasTarget 须保持 false");
-  assert.match(
-    rootAppSource,
-    /onNewSession:\s*\(\) => void switchSessionView\(\{ projectId: resolveSelectedThreadProjectId\(\) \}\)/,
-    "点击新建会话须继承当前会话项目（UIP-0106）",
+  let hasTargetWired = false;
+  let hasNewSessionInherit = false;
+  walkAst(rootAppAst, node => {
+    if (node.type === "Property" && node.key?.name === "hasTarget" && getMemberChain(node.value)?.join(".") === "hasReaderTarget") hasTargetWired = true;
+    if (node.type === "Property" && node.key?.name === "onNewSession") {
+      walkAst(node.value, inner => {
+        if (inner.type === "CallExpression" && getMemberChain(inner.callee)?.join(".") === "switchSessionView") {
+          const pidProp = getObjectProp(inner.arguments?.[0], "projectId");
+          if (pidProp && hasAstCall(pidProp.value, "resolveSelectedThreadProjectId")) hasNewSessionInherit = true;
+        }
+      });
+    }
+  });
+  assert.equal(hasTargetWired, true, "无项目新建会话新标签页 hasTarget 须保持 false");
+  assert.equal(hasNewSessionInherit, true, "点击新建会话须继承当前会话项目（UIP-0106）");
+
+  const titleMemo = getVarInit(rootAppAst, "activeConversationTitle");
+  let creatingReturnsNewTitle = false;
+  walkAst(titleMemo?.arguments?.[0], node => {
+    if (
+      node.type === "IfStatement" &&
+      getMemberChain(node.test)?.join(".") === "creating" &&
+      node.consequent?.type === "ReturnStatement" &&
+      node.consequent.argument?.value === "新建会话"
+    ) {
+      creatingReturnsNewTitle = true;
+    }
+  });
+  assert.equal(creatingReturnsNewTitle, true, "新建会话态即便继承项目，顶栏主标题也须对齐基线固定返回「新建会话」（UIP-0039）");
+
+  assert.ok(
+    findJsxOpenings(appAst, el => getJsxAttrChain(el, "workspaceVisible") === "isSessionsActive").length > 0,
+    "WorkspaceApp 必须向 SideSessionMenu 透传 workspaceVisible（UIP-0274）",
   );
-  assert.match(
-    rootAppSource,
-    /const activeConversationTitle = useMemo\(\(\) => \{[\s\S]{0,220}if \(creating\) return "新建会话";/,
-    "新建会话态即便继承项目，顶栏主标题也须对齐基线固定返回「新建会话」（UIP-0039）",
+  const effOpenInit = getVarInit(sideMenuAst, "effectiveOpen");
+  assert.equal(
+    effOpenInit?.type === "LogicalExpression" &&
+      effOpenInit.operator === "&&" &&
+      getMemberChain(effOpenInit.left)?.join(".") === "isOpen" &&
+      getMemberChain(effOpenInit.right)?.join(".") === "workspaceVisible",
+    true,
+    "SideSessionMenu 切离会话视图首帧即须阻断 Portal 渲染（UIP-0274）",
   );
-  assert.match(appSource, /workspaceVisible=\{isSessionsActive\}/, "WorkspaceApp 必须向 SideSessionMenu 透传 workspaceVisible（UIP-0274）");
-  assert.match(sideMenuSource, /const effectiveOpen = isOpen && workspaceVisible;/, "SideSessionMenu 切离会话视图首帧即须阻断 Portal 渲染（UIP-0274）");
-  assert.match(
-    sideMenuSource,
-    /role="menuitem"[\s\S]{0,160}data-menu-key="create"[\s\S]{0,160}aria-keyshortcuts=\{createSideKeyShortcuts\}/,
+  assert.ok(
+    findJsxOpenings(
+      sideMenuAst,
+      el =>
+        getJsxTagName(el) === "button" &&
+        getJsxAttrString(el, "role") === "menuitem" &&
+        getJsxAttrString(el, "data-menu-key") === "create" &&
+        getJsxAttrChain(el, "aria-keyshortcuts") === "createSideKeyShortcuts",
+    ).length > 0,
     "新建侧边会话按钮须还原 role=menuitem、data-menu-key=create 与桌面 aria-keyshortcuts（UIP-0321）",
   );
 });
@@ -2759,29 +3046,81 @@ test("UIP-0282~0289 / UIP-0318~0320 / UIP-0323 富文本 Tooltip 与会话菜单
     "Tooltip 不得保留退场过渡规则（UIP-0289）",
   );
 
-  const tooltipSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
-  const matrixSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
-  const sideMenuSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  const tooltipAst = loadPhase4Ast("packages/elves-ui/src/primitives/Tooltip.tsx").program;
+  const matrixAst = loadPhase4Ast("apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx").program;
+  const sideMenuAst = loadPhase4Ast("apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx").program;
 
-  assert.match(tooltipSource, /max-w-\[min\(310px,calc\(100vw-16px\)\)\]/, "Tooltip 最大宽度须对齐基线 min(310px, calc(100vw - 16px))（UIP-0282）");
-  assert.match(tooltipSource, /data-tooltip-pin-trigger/, "Tooltip pinOnClick 须区分触发器防二次点击翻转（UIP-0282 手机连带）");
-  const richContentSlice = matrixSource.slice(matrixSource.indexOf("export function RichTooltipContent"), matrixSource.indexOf("function envPillTone"));
-  assert.doesNotMatch(richContentSlice, /leading-\[1\.35\]/, "RichTooltipContent 标题须继承外层 1.45 行高以确保 85.2px 总高（UIP-0282）");
-  assert.match(
-    matrixSource,
-    /<Tooltip\s+delay=\{350\}\s+pinOnClick(?:\s+dismissOnViewportChange)?\s+content=\{<RichTooltipContent\s+title=\{config\.infoTipTitle\}/,
+  assert.equal(
+    collectStringLiterals(tooltipAst).some(s => s.split(/\s+/).includes("max-w-[min(310px,calc(100vw-16px))]")),
+    true,
+    "Tooltip 最大宽度须对齐基线 min(310px, calc(100vw - 16px))（UIP-0282）",
+  );
+  assert.equal(
+    findJsxOpenings(tooltipAst, el => Boolean(getJsxAttr(el, "data-tooltip-pin-trigger"))).length > 0,
+    true,
+    "Tooltip pinOnClick 须区分触发器防二次点击翻转（UIP-0282 手机连带）",
+  );
+
+  let richFn = null;
+  walkAst(matrixAst, node => {
+    if (!richFn && node.type === "FunctionDeclaration" && node.id?.name === "RichTooltipContent") richFn = node;
+  });
+  assert.ok(richFn, "ExtensionMatrixShell 须导出 RichTooltipContent");
+  assert.equal(
+    collectStringLiterals(richFn.body).some(s => s.split(/\s+/).includes("leading-[1.35]")),
+    false,
+    "RichTooltipContent 标题须继承外层 1.45 行高以确保 85.2px 总高（UIP-0282）",
+  );
+  assert.ok(
+    findJsxOpenings(matrixAst, el => {
+      if (getJsxTagName(el) !== "Tooltip" || !getJsxAttr(el, "pinOnClick")) return false;
+      const delayAttr = getJsxAttr(el, "delay");
+      const contentAttr = getJsxAttr(el, "content");
+      return (
+        delayAttr?.value?.expression?.value === 350 &&
+        contentAttr &&
+        findJsxOpenings(contentAttr, inner => getJsxTagName(inner) === "RichTooltipContent" && getJsxAttrChain(inner, "title") === "config.infoTipTitle")
+          .length > 0
+      );
+    }).length > 0,
     "MCP/Skills 页头同步规则说明须开启 pinOnClick 以支持手机点按打开（UIP-0282 手机连带）",
   );
 
-  const popoverSlice = sideMenuSource.slice(sideMenuSource.indexOf("<PopoverContent"), sideMenuSource.indexOf('data-side-session-menu="true"'));
-  assert.doesNotMatch(popoverSlice, /\bbg-bg\b/, "SideSessionMenu 外层弹层不得写死 bg-bg（UIP-0318）");
-  assert.match(popoverSlice, /max-h-\[var\(--side-menu-max-height,min\(480px,80dvh\)\)\]/, "SideSessionMenu 外层弹层须约束 max-height 480px（UIP-0319）");
-  assert.match(popoverSlice, /overflow-y-auto/, "SideSessionMenu 外层弹层须声明 overflow-y-auto（UIP-0319）");
-  const completedStart = sideMenuSource.indexOf("查看子智能体列表");
-  const completedSlice = sideMenuSource.slice(completedStart, sideMenuSource.indexOf("</section>", completedStart));
-  assert.doesNotMatch(completedSlice, /justify-start/, "已完成子智能体汇总行不得使用 justify-start 覆盖 space-between（UIP-0320）");
-  assert.doesNotMatch(completedSlice, /flex-1/, "已完成子智能体汇总行计数不得加 flex-1 挤向左侧（UIP-0320）");
-  assert.doesNotMatch(sideMenuSource, /reason === "escape-key"/, "常驻会话主菜单按 Escape 不得自动关闭（UIP-0323 / UIP-0025）");
+  const popoverEls = findJsxOpenings(sideMenuAst, el => getJsxTagName(el) === "PopoverContent");
+  assert.ok(popoverEls.length > 0, "SideSessionMenu 须渲染 PopoverContent");
+  const popoverTokens = getJsxClassTokens(popoverEls[0]);
+  assert.equal(popoverTokens.has("bg-bg"), false, "SideSessionMenu 外层弹层不得写死 bg-bg（UIP-0318）");
+  assert.equal(popoverTokens.has("max-h-[var(--side-menu-max-height,min(480px,80dvh))]"), true, "SideSessionMenu 外层弹层须约束 max-height 480px（UIP-0319）");
+  assert.equal(popoverTokens.has("overflow-y-auto"), true, "SideSessionMenu 外层弹层须声明 overflow-y-auto（UIP-0319）");
+
+  const completedBtns = findJsxOpenings(sideMenuAst, el => getJsxAttrString(el, "data-menu-key") === "open-subagents-list");
+  assert.ok(completedBtns.length > 0, "SideSessionMenu 须渲染已完成子智能体汇总行");
+  let completedRowJsx = null;
+  walkAst(sideMenuAst, node => {
+    if (node.type === "JSXElement" && getJsxAttrString(node.openingElement, "data-menu-key") === "open-subagents-list") completedRowJsx = node;
+  });
+  const completedStrings = collectStringLiterals(completedRowJsx);
+  assert.equal(
+    completedStrings.some(s => s.split(/\s+/).includes("justify-start")),
+    false,
+    "已完成子智能体汇总行不得使用 justify-start 覆盖 space-between（UIP-0320）",
+  );
+  assert.equal(
+    completedStrings.some(s => s.split(/\s+/).includes("flex-1")),
+    false,
+    "已完成子智能体汇总行计数不得加 flex-1 挤向左侧（UIP-0320）",
+  );
+  let comparesEscapeReason = false;
+  walkAst(sideMenuAst, node => {
+    if (
+      node.type === "BinaryExpression" &&
+      (node.operator === "===" || node.operator === "==") &&
+      (node.right?.value === "escape-key" || node.left?.value === "escape-key")
+    ) {
+      comparesEscapeReason = true;
+    }
+  });
+  assert.equal(comparesEscapeReason, false, "常驻会话主菜单按 Escape 不得自动关闭（UIP-0323 / UIP-0025）");
 });
 
 test("UIP-0130 / UIP-0512 回归：fileChange.changes[*].diff 延迟存根自动批量水合、复用缓存并完整统计增删行", async () => {
@@ -2864,42 +3203,76 @@ test("UIP-0130 / UIP-0512 回归：fileChange.changes[*].diff 延迟存根自动
 
 test("打开并关闭设置或切往远程会话时，左侧会话列表保持展开态不触发推栏收起再弹出动画", async () => {
   const { createPanelPushController } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/panelPushController.ts");
-  const appSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  const sidebarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
 
-  // 1. 源码契约：WorkspaceApp 必须拆分侧栏自身展开态（不含 isSessionsActive）与页面可见态，分别透传 sidebarOpen 与 sidebarVisible
-  assert.match(
-    appSource,
-    /const effectiveSidebarOpen\s*=\s*!navigation\.isSessionWindow && \(useSidebarDrawer \? mobileDrawerOpen : desktopSidebarOpen\);/,
+  // 1. AST 契约：WorkspaceApp 必须拆分侧栏自身展开态（不含 isSessionsActive）与页面可见态，分别透传 sidebarOpen 与 sidebarVisible
+  const appOpenInit = getVarInit(appAst, "effectiveSidebarOpen");
+  assert.ok(appOpenInit, "WorkspaceApp 须声明 effectiveSidebarOpen");
+  assert.equal(
+    hasAstIdentifier(appOpenInit, "isSessionsActive"),
+    false,
     "WorkspaceApp 的 effectiveSidebarOpen 不得混入 isSessionsActive，切往设置/远程会话页不得改动侧栏展开态",
   );
-  assert.match(
-    appSource,
-    /const effectiveSidebarVisible\s*=\s*isSessionsActive && effectiveSidebarOpen;/,
+  const appVisibleInit = getVarInit(appAst, "effectiveSidebarVisible");
+  assert.equal(
+    appVisibleInit?.type === "LogicalExpression" &&
+      appVisibleInit.operator === "&&" &&
+      getMemberChain(appVisibleInit.left)?.join(".") === "isSessionsActive" &&
+      getMemberChain(appVisibleInit.right)?.join(".") === "effectiveSidebarOpen",
+    true,
     "WorkspaceApp 须保留 effectiveSidebarVisible 表达路由可见性，用于切离会话页时静默关闭空搜索框",
   );
-  assert.match(
-    appSource,
-    /<WorkspaceSidebar[\s\S]*?sidebarOpen=\{effectiveSidebarOpen\}[\s\S]*?sidebarVisible=\{effectiveSidebarVisible\}/,
+  assert.ok(
+    findJsxOpenings(
+      appAst,
+      el =>
+        (getJsxTagName(el) === "WorkspaceSidebar" || getJsxTagName(el) === "SidebarComponent") &&
+        getJsxAttrChain(el, "sidebarOpen") === "effectiveSidebarOpen" &&
+        getJsxAttrChain(el, "sidebarVisible") === "effectiveSidebarVisible",
+    ).length > 0,
     "WorkspaceApp 必须向 WorkspaceSidebar 同时透传 sidebarOpen 与 sidebarVisible",
   );
 
   // 2. WorkspaceSidebar 桌面左推栏控制器必须仅由 effectiveSidebarOpen 驱动，不得依赖 sidebarVisible
-  assert.match(
-    sidebarSource,
-    /const effectiveSidebarOpen\s*=\s*sidebarOpen \?\? sidebarVisible;/,
+  const sidebarOpenInit = getVarInit(sidebarAst, "effectiveSidebarOpen");
+  assert.equal(
+    sidebarOpenInit?.type === "LogicalExpression" &&
+      sidebarOpenInit.operator === "??" &&
+      getMemberChain(sidebarOpenInit.left)?.join(".") === "sidebarOpen" &&
+      getMemberChain(sidebarOpenInit.right)?.join(".") === "sidebarVisible",
+    true,
     "WorkspaceSidebar 须优先使用 sidebarOpen（缺省回退 sidebarVisible）驱动桌面推栏",
   );
-  assert.match(
-    sidebarSource,
-    /activeLeftPushController\.transition\(\{\s*side:\s*"left",\s*open:\s*effectiveSidebarOpen,\s*widthPx:\s*sidebarWidthPx,\s*reason:\s*"toggle",\s*twoPhase:\s*effectiveSidebarOpen,?\s*\}\)/,
-    "桌面左推栏 transition 必须由 effectiveSidebarOpen 变化触发",
-  );
-  assert.match(
-    sidebarSource,
-    /\}, \[activeLeftPushController, effectiveSidebarOpen, sidebarWidthPx\]\);/,
-    "桌面左推栏 useLayoutEffect 依赖数组不得包含 sidebarVisible，避免打开/关闭设置触发误过渡",
-  );
+  let transitionUsesOpen = false;
+  let leftPushDeps = null;
+  walkAst(sidebarAst, node => {
+    if (node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "activeLeftPushController.transition") {
+      const arg = node.arguments?.[0];
+      if (
+        getObjectProp(arg, "side")?.value?.value === "left" &&
+        getMemberChain(getObjectProp(arg, "open")?.value)?.join(".") === "effectiveSidebarOpen" &&
+        getMemberChain(getObjectProp(arg, "twoPhase")?.value)?.join(".") === "effectiveSidebarOpen"
+      ) {
+        transitionUsesOpen = true;
+      }
+    }
+    if (
+      node.type === "CallExpression" &&
+      getMemberChain(node.callee)?.join(".") === "useLayoutEffect" &&
+      hasAstCall(node.arguments?.[0], "activeLeftPushController.transition")
+    ) {
+      const depsArr = unwrapTsExpr(node.arguments?.[1]);
+      leftPushDeps =
+        depsArr?.type === "ArrayExpression"
+          ? depsArr.elements.map(el => (el?.type === "Identifier" ? el.name : el?.type === "Literal" ? String(el.value) : null)).filter(Boolean)
+          : null;
+    }
+  });
+  assert.equal(transitionUsesOpen, true, "桌面左推栏 transition 必须由 effectiveSidebarOpen 变化触发");
+  assert.ok(leftPushDeps, "须定位桌面左推栏 useLayoutEffect 依赖数组");
+  assert.equal(leftPushDeps.includes("effectiveSidebarOpen"), true, "桌面左推栏 useLayoutEffect 须依赖 effectiveSidebarOpen");
+  assert.equal(leftPushDeps.includes("sidebarVisible"), false, "桌面左推栏 useLayoutEffect 依赖数组不得包含 sidebarVisible，避免打开/关闭设置触发误过渡");
 
   // 3. 状态机联调验证：打开设置（sidebarVisible=false, sidebarOpen=true）再关闭设置，空搜索框收起而推栏保持稳态不触发 transition
   let searchClosedCount = 0;
@@ -2951,29 +3324,62 @@ test("2026-12-18 回归：左侧会话列表无会话与搜索/筛选无匹配�
   assert.doesNotMatch(sidebarSource, /title="暂无会话"/, "左侧栏全部无会话不得再渲染带重复新建按钮的 StateBlock 卡片");
 });
 
-test("2026-12-18 回归：Button plain 变体与壳层/侧栏纯图标按钮悬停统一保持透明无灰底", () => {
-  const buttonSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Button.tsx"), "utf8");
-  assert.match(buttonSrc, /plain:\s*\["bg-transparent text-fg border-transparent",\s*"active:enabled:opacity-65"\]/, "Button 须提供悬停无背景的 plain 变体");
+test("2026-12-18 回归：Button plain 变体与壳层/侧栏纯图标按钮悬停统一保持透明无灰底", async () => {
+  // 1) 运行时校验 Button plain 变体实际产出的类名
+  await withShellBodySsrServer(async server => {
+    const buttonMod = await server.ssrLoadModule("/../../packages/elves-ui/src/primitives/Button.tsx");
+    const plainTokens = new Set(String(buttonMod.buttonVariants({ variant: "plain" })).split(/\s+/));
+    for (const expected of ["bg-transparent", "text-fg", "border-transparent", "active:enabled:opacity-65"]) {
+      assert.equal(plainTokens.has(expected), true, `Button plain 变体须包含 ${expected}`);
+    }
+    assert.equal(plainTokens.has("hover:bg-hover"), false, "Button plain 变体严禁包含 hover:bg-hover");
+  });
 
-  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  const recentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
-  const badgesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
-  const headerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx"), "utf8");
+  // 2) AST 精准核验各图标按钮变体与类名（无字符窗口偏移耦合）
+  const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
+  const recentAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx").program;
+  const badgesAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx").program;
+  const headerAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx").program;
 
-  assert.match(appSrc, /id="open-sidebar"\s+variant="plain"/, "主顶栏 #open-sidebar 须使用 variant='plain'");
-  assert.doesNotMatch(appSrc, /id="open-sidebar"[\s\S]{0,360}hover:bg-hover/, "主顶栏 #open-sidebar 不得叠加 hover:bg-hover");
-  assert.match(appSrc, /variant="plain"[\s\S]{0,180}data-slot="workspace-reader-toggle-pinned"/, "推栏钉住态阅读器开关须使用 variant='plain'");
-  assert.match(headerSrc, /variant="plain"[\s\S]{0,160}data-action="toggle-reader"/, "顶栏阅读器开关须使用 variant='plain'");
-  assert.doesNotMatch(headerSrc, /data-action="open-session-tools"[\s\S]{0,360}hover:bg-hover/, "顶栏回退会话菜单按钮不得叠加 hover:bg-hover");
-  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-instance-filter="true"/, "侧栏实例筛选须使用 variant='plain'");
-  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-view-toggle="true"/, "侧栏视图切换须使用 variant='plain'");
-  assert.doesNotMatch(sidebarSrc, /data-sidebar-view-toggle="true"[\s\S]{0,220}hover:bg-hover/, "侧栏视图切换不得叠加 hover:bg-hover");
-  assert.match(sidebarSrc, /variant="plain"[\s\S]{0,220}data-sidebar-search-toggle="true"/, "侧栏搜索切换须使用 variant='plain'");
-  assert.doesNotMatch(sidebarSrc, /data-row-menu-button="true"[\s\S]{0,650}hover:bg-hover/, "项目行更多菜单按钮不得叠加 hover:bg-hover");
-  assert.doesNotMatch(badgesSrc, /hover:bg-hover/, "会话行更多菜单按钮不得叠加 hover:bg-hover");
-  assert.doesNotMatch(recentSrc, /priority-clear-button[^"]*hover:bg-hover/, "优先事项清除按钮不得叠加 hover:bg-hover");
-  assert.doesNotMatch(recentSrc, /priority-options-button[^"]*hover:bg-hover/, "优先事项选项按钮悬停不得叠加 hover:bg-hover（仅展开态保底色）");
+  const constMapCache = new WeakMap();
+  const getAstConstMap = ast => {
+    let map = constMapCache.get(ast);
+    if (!map) {
+      map = collectTopLevelConstStrings(ast);
+      constMapCache.set(ast, map);
+    }
+    return map;
+  };
+  const assertPlainNoHover = (ast, label, predicate) => {
+    const constMap = getAstConstMap(ast);
+    const matches = findJsxOpenings(ast, el => predicate(el, buildScopedConstMap(ast, el, constMap)));
+    assert.ok(matches.length >= 1, `未找到目标按钮：${label}`);
+    for (const el of matches) {
+      assert.equal(getJsxAttrString(el, "variant"), "plain", `${label} 须使用 variant="plain"`);
+      assert.equal(getJsxOpeningClassTokens(el, buildScopedConstMap(ast, el, constMap)).has("hover:bg-hover"), false, `${label} 不得叠加 hover:bg-hover`);
+    }
+  };
+  const assertNoHover = (ast, label, predicate) => {
+    const constMap = getAstConstMap(ast);
+    const matches = findJsxOpenings(ast, el => predicate(el, buildScopedConstMap(ast, el, constMap)));
+    assert.ok(matches.length >= 1, `未找到目标按钮：${label}`);
+    for (const el of matches) {
+      assert.equal(getJsxOpeningClassTokens(el, buildScopedConstMap(ast, el, constMap)).has("hover:bg-hover"), false, `${label} 不得叠加 hover:bg-hover`);
+    }
+  };
+
+  assertPlainNoHover(appAst, "主顶栏 #open-sidebar", el => getJsxAttrString(el, "id") === "open-sidebar");
+  assertPlainNoHover(appAst, "推栏钉住态阅读器开关", el => getJsxAttrString(el, "data-slot") === "workspace-reader-toggle-pinned");
+  assertPlainNoHover(headerAst, "顶栏阅读器开关", el => getJsxAttrString(el, "data-action") === "toggle-reader");
+  assertNoHover(headerAst, "顶栏回退会话菜单按钮", el => getJsxAttrString(el, "data-action") === "open-session-tools");
+  assertPlainNoHover(sidebarAst, "侧栏实例筛选", el => getJsxAttrString(el, "data-sidebar-instance-filter") === "true");
+  assertPlainNoHover(sidebarAst, "侧栏视图切换", el => getJsxAttrString(el, "data-sidebar-view-toggle") === "true");
+  assertPlainNoHover(sidebarAst, "侧栏搜索切换", el => getJsxAttrString(el, "data-sidebar-search-toggle") === "true");
+  assertNoHover(sidebarAst, "项目行更多菜单按钮", el => getJsxAttrString(el, "data-row-menu-button") === "true");
+  assertNoHover(badgesAst, "会话行更多菜单按钮", el => getJsxTagName(el) === "button" && getJsxAttrString(el, "data-row-menu-button") === "true");
+  assertNoHover(recentAst, "优先事项清除按钮", (el, constMap) => getJsxOpeningClassTokens(el, constMap).has("priority-clear-button"));
+  assertNoHover(recentAst, "优先事项选项按钮", (el, constMap) => getJsxOpeningClassTokens(el, constMap).has("priority-options-button"));
 });
 
 /* ============================================================================
@@ -3176,9 +3582,7 @@ test("LP-0018：确认删除清理取回及冲突草稿的持久记录，只作�
   // 「确认删除清理取回及冲突草稿的持久记录，只作用于准确会话」
   const prevSession = coreState.session;
   const prevRemove = coreStoresMod.recoveryStore.remove;
-  const prevStorage = globalThis.sessionStorage;
-  const prevLocation = globalThis.location;
-  const prevHistory = globalThis.history;
+  const restoreDelGlobals = saveGlobalProps("sessionStorage", "location", "history");
   const storage = createMemoryStorage();
   globalThis.sessionStorage = storage;
   globalThis.location = { pathname: "/", search: "", hash: "" };
@@ -3283,16 +3687,16 @@ test("LP-0018：确认删除清理取回及冲突草稿的持久记录，只作�
     deletionStateMod.threadDeletions.clear();
     coreStoresMod.recoveryStore.remove = prevRemove;
     coreState.setSession(prevSession);
-    globalThis.sessionStorage = prevStorage;
-    globalThis.location = prevLocation;
-    globalThis.history = prevHistory;
+    restoreDelGlobals();
   }
 });
 
 test("LP-0018：生产组装路径 useWorkspaceRuntime 登记全部 registerThreadDeletionHostHooks 真实回调并完整收尾（含侧边退回父会话与 hash 清理）", async () => {
-  // 1) 长期契约检查：生产唯一组装位置 useWorkspaceRuntime.ts 必须调用 registerThreadDeletionHostHooks 并登记全部 7 个回调且无空函数
+  // 1) 长期契约检查：生产唯一组装位置 useWorkspaceRuntime.ts 必须调用 registerThreadDeletionHostHooks 并以真实 threadDeletionHooks 绑定全部必需回调
   const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  assert.match(runtimeSrc, /registerThreadDeletionHostHooks\s*\(/, "useWorkspaceRuntime.ts 必须在生产启动路径调用 registerThreadDeletionHostHooks");
+  const regMatch = runtimeSrc.match(/registerThreadDeletionHostHooks\s*\(\s*\{([\s\S]*?)\}\s*\)/);
+  assert.ok(regMatch, "useWorkspaceRuntime.ts 必须在生产启动路径调用 registerThreadDeletionHostHooks({...})");
+  const regBody = regMatch[1];
   for (const hookName of [
     "deleteDraft",
     "getRecoveryScope",
@@ -3301,9 +3705,15 @@ test("LP-0018：生产组装路径 useWorkspaceRuntime 登记全部 registerThre
     "persistQueuedEdits",
     "persistGoalComposerRecoveries",
     "cancelPromptOptimizationsForThread",
+    ...threadDeletionMod.THREAD_DELETION_REQUIRED_HOST_HOOKS,
   ]) {
-    assert.match(runtimeSrc, new RegExp(`\\b${hookName}\\b`), `useWorkspaceRuntime.ts 登记 registerThreadDeletionHostHooks 必须包含 ${hookName}`);
+    assert.match(
+      regBody,
+      new RegExp(`\\b${hookName}\\s*:\\s*threadDeletionHooks\\.${hookName}\\b`),
+      `useWorkspaceRuntime.ts 的 registerThreadDeletionHostHooks 必须真实接线 ${hookName}: threadDeletionHooks.${hookName}`,
+    );
   }
+  assert.doesNotMatch(regBody, /=>\s*\{\s*\}/, "registerThreadDeletionHostHooks 登记体不得包含空函数");
   assert.equal(
     typeof threadDeletionMod.createWorkspaceThreadDeletionHostHooks,
     "function",
@@ -3315,9 +3725,7 @@ test("LP-0018：生产组装路径 useWorkspaceRuntime 登记全部 registerThre
   const prevSession = coreState.session;
   const prevRemove = coreStoresMod.recoveryStore.remove;
   const prevPut = coreStoresMod.recoveryStore.put;
-  const prevStorage = globalThis.sessionStorage;
-  const prevLocation = globalThis.location;
-  const prevHistory = globalThis.history;
+  const restoreDelRuntimeGlobals = saveGlobalProps("sessionStorage", "location", "history");
   const storage = createMemoryStorage();
   globalThis.sessionStorage = storage;
 
@@ -3568,9 +3976,7 @@ test("LP-0018：生产组装路径 useWorkspaceRuntime 登记全部 registerThre
     coreStoresMod.recoveryStore.remove = prevRemove;
     coreStoresMod.recoveryStore.put = prevPut;
     coreState.setSession(prevSession);
-    globalThis.sessionStorage = prevStorage;
-    globalThis.location = prevLocation;
-    globalThis.history = prevHistory;
+    restoreDelRuntimeGlobals();
   }
 });
 
@@ -4010,7 +4416,61 @@ test("LP-0005：项目视图底部展示可折叠“最近”分区并按 chatsS
     "无匹配的无项目会话时不渲染“最近”分区",
   );
 
-  // 3) 校验 WorkspaceSidebar 已消费 sidebarStore.chatsSort 与 sharedPreferencesReady，且冷启动未就绪不擦除本地持久化状态优先序
+  // 3) 运行时验证冷启动 sharedPreferencesReady=false 保护本地持久化状态优先序且禁用优先事项菜单，ready=true 时才权威清空
+  const restoreColdStorage = saveGlobalProps("localStorage");
+  const coldStorage = createMemoryStorage();
+  globalThis.localStorage = coldStorage;
+  try {
+    const coldStore = createSidebarStore({ localStorage: coldStorage });
+    coldStore.getState().setScope("scope-cold-0005");
+    coldStore.getState().setPrioritySort("status");
+    const seededOrder = coldStore.getState().evaluatePriorityStatusOrder({
+      baseIds: ["t-a", "t-b"],
+      pendingById: new Map([
+        ["t-a", false],
+        ["t-b", true],
+      ]),
+      focusedThreadId: null,
+    });
+    assert.deepEqual(seededOrder.order, ["t-b", "t-a"]);
+    const persistedBefore = coldStorage.snapshot();
+    assert.ok(Object.keys(persistedBefore).length > 0, "status 排序评估后须持久化本地状态优先序");
+
+    coldStore.getState().syncSharedPreferences({
+      scope: "scope-cold-0005",
+      epoch: "ep-cold",
+      ready: false,
+      error: "共享设置暂不可用",
+      sidebar: { mode: "list", showPinned: false, prioritySort: "default", chats: "updated_at", projects: "updated_at", pinned: "manual" },
+    });
+    assert.equal(coldStore.getState().sharedPreferencesReady, false);
+    assert.deepEqual(coldStore.getState().priorityStatusOrder?.order, ["t-b", "t-a"], "sharedPreferencesReady=false 时不得擦除内存状态优先序");
+    assert.deepEqual(coldStorage.snapshot(), persistedBefore, "sharedPreferencesReady=false 时不得擦除本地持久化状态优先序");
+    const unreadyControls = shellModel.resolvePriorityControlsState({
+      scope: "scope-cold-0005",
+      online: true,
+      readOnly: false,
+      clearing: false,
+      sharedPreferencesReady: coldStore.getState().sharedPreferencesReady,
+      sharedPreferencesError: coldStore.getState().sharedPreferencesError,
+    });
+    assert.equal(unreadyControls.menuDisabled, true, "sharedPreferencesReady=false 时必须禁用优先事项排序菜单");
+    assert.equal(unreadyControls.menuDisabledReason, "共享设置暂不可用");
+
+    coldStore.getState().syncSharedPreferences({
+      scope: "scope-cold-0005",
+      epoch: "ep-cold",
+      ready: true,
+      error: null,
+      sidebar: { mode: "list", showPinned: false, prioritySort: "default", chats: "updated_at", projects: "updated_at", pinned: "manual" },
+    });
+    assert.equal(coldStore.getState().sharedPreferencesReady, true);
+    assert.equal(coldStore.getState().priorityStatusOrder, null, "sharedPreferencesReady=true 权威确认 default 排序时须清空状态优先序");
+  } finally {
+    restoreColdStorage();
+  }
+
+  // 4) 校验 WorkspaceSidebar 已消费 sidebarStore.chatsSort 与 sharedPreferencesReady
   const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
   assert.match(sidebarSrc, /state\s*=>\s*state\.chatsSort/, "WorkspaceSidebar 须读取 sidebarStore.chatsSort");
   assert.match(sidebarSrc, /state\s*=>\s*state\.sharedPreferencesReady/, "WorkspaceSidebar 须读取 sidebarStore.sharedPreferencesReady");
@@ -4392,37 +4852,10 @@ test("LP-0740：清除已读按钮离线/无 scope 禁用，状态优先正式�
   // 2) 离线状态正式下沉时不清除 deferredReadRefreshIds，也不发起无效补拉
   const tok6 = store.getState().beginReadRefreshSuppression("t6");
   store.getState().markDeferredPriorityReadRefresh("t6", tok6);
-  store.getState().evaluatePriorityStatusOrder({
-    baseIds: ["t2", "t6", "t1"],
-    pendingById: new Map([
-      ["t2", false],
-      ["t6", false],
-      ["t1", false],
-    ]),
-    focusedThreadId: "t6",
-    canRefreshClearable: false,
-  });
-  store.getState().evaluatePriorityStatusOrder({
-    baseIds: ["t2", "t6", "t1"],
-    pendingById: new Map([
-      ["t2", false],
-      ["t6", false],
-      ["t1", false],
-    ]),
-    focusedThreadId: "t1",
-    canRefreshClearable: false,
-  });
+  evalStatus("t6", false);
+  evalStatus("t1", false);
   clock.advance(4000);
-  store.getState().evaluatePriorityStatusOrder({
-    baseIds: ["t2", "t6", "t1"],
-    pendingById: new Map([
-      ["t2", false],
-      ["t6", false],
-      ["t1", false],
-    ]),
-    focusedThreadId: "t1",
-    canRefreshClearable: false,
-  });
+  evalStatus("t1", false);
   assert.equal(loadCalls.length, 1, "离线正式下沉不得发起无效 loadSidebar");
   assert.equal(store.getState().deferredReadRefreshIds.includes("t6"), true, "离线未补拉时须保留 deferredReadRefreshIds 标记");
 
@@ -4570,15 +5003,57 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   store741.getState().dispose();
 });
 
-test("[LP-0182] 设备级 readOnly=true 时侧栏会话行与项目行 DOM 不渲染行菜单按钮", () => {
-  const badgesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
-  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  assert.equal(badgesSrc.includes("hideMenuButton"), true, "LP-0182：SidebarThreadActionSlot 须支持 hideMenuButton 不渲染按钮 DOM");
-  assert.doesNotMatch(badgesSrc, /data-scheduled-message-count/, "按 6072e9be6 基线，侧栏会话行不得并存定时发送胶囊");
-  assert.doesNotMatch(badgesSrc, /data-background-task-count/, "按 6072e9be6 基线，侧栏会话行不得并存后台任务计数胶囊");
-  assert.doesNotMatch(badgesSrc, /data-deletion-badge/, "按 6072e9be6 基线，侧栏会话行不得并存删除态胶囊");
-  assert.doesNotMatch(badgesSrc, /includePrimaryStatus=\{false\}/, "SidebarThreadActionSlot 不得在主状态左侧叠加副态徽章");
-  assert.match(sidebarSrc, /!readOnly\s*\?\s*\(\s*<button[\s\S]{0,120}data-row-menu-button="true"/, "LP-0182：项目行设备级 readOnly 时须不渲染行菜单按钮");
+test("[LP-0182] 设备级 readOnly=true 时侧栏会话行与项目行 DOM 不渲染行菜单按钮", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  await withShellBodySsrServer(async server => {
+    const badgesMod = await server.ssrLoadModule("/src/workspace/shell/SidebarRowBadges.tsx");
+    const status = { state: "unread", label: "未读", ariaLabel: "未读", icon: "unreadDot", priority: 6, usesCometAnimation: false };
+    const readOnlyHtml = renderToStaticMarkup(
+      React.createElement(badgesMod.SidebarThreadActionSlot, {
+        titleText: "只读测试会话",
+        status,
+        hideMenuButton: true,
+        onOpenMenu: () => {},
+      }),
+    );
+    assert.equal(readOnlyHtml.includes('data-row-menu-button="true"'), false, "LP-0182：hideMenuButton=true 时会话行真实 DOM 不得渲染行菜单按钮");
+    assert.equal(readOnlyHtml.includes("data-scheduled-message-count"), false, "按 6072e9be6 基线，侧栏会话行不得并存定时发送胶囊");
+    assert.equal(readOnlyHtml.includes("data-background-task-count"), false, "按 6072e9be6 基线，侧栏会话行不得并存后台任务计数胶囊");
+    assert.equal(readOnlyHtml.includes("data-deletion-badge"), false, "按 6072e9be6 基线，侧栏会话行不得并存删除态胶囊");
+
+    const writableHtml = renderToStaticMarkup(
+      React.createElement(badgesMod.SidebarThreadActionSlot, {
+        titleText: "可写测试会话",
+        status,
+        hideMenuButton: false,
+        onOpenMenu: () => {},
+      }),
+    );
+    assert.equal(writableHtml.includes('data-row-menu-button="true"'), true, "LP-0182：hideMenuButton=false 时会话行须正常渲染行菜单按钮");
+  });
+
+  // AST 验证 SidebarRowBadges 无遗留副态徽章且 WorkspaceSidebar 项目行按钮受 !readOnly 条件守卫
+  const badgesAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx").program;
+  assert.equal(
+    findJsxOpenings(badgesAst, el => Boolean(getJsxAttr(el, "includePrimaryStatus"))).length,
+    0,
+    "SidebarThreadActionSlot 不得在主状态左侧叠加副态徽章",
+  );
+  const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
+  let guardedByNotReadOnly = false;
+  walkAst(sidebarAst, node => {
+    if (
+      node.type === "ConditionalExpression" &&
+      node.test?.type === "UnaryExpression" &&
+      node.test.operator === "!" &&
+      getMemberChain(node.test.argument)?.join(".") === "readOnly" &&
+      findJsxOpenings(node.consequent, el => getJsxTagName(el) === "button" && getJsxAttrString(el, "data-row-menu-button") === "true").length > 0
+    ) {
+      guardedByNotReadOnly = true;
+    }
+  });
+  assert.equal(guardedByNotReadOnly, true, "LP-0182：项目行设备级 readOnly 时须不渲染行菜单按钮");
 });
 
 const sidebarTreeMod = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/sidebarTree.ts");
@@ -5881,11 +6356,10 @@ function createMemoryWebStorage(initial = {}) {
 test("[LP-0013] 410 永久删除会话附带 readThreadId 触发 clearMissingThreadSelection 清 hash 与提示，手机整页侧边关闭自动退回父会话并释放 sidePresence", async () => {
   const relatedMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related.ts");
   const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
-  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  const runtimeAst = loadPhase4Ast("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts").program;
 
   const prevSession = coreState.session;
-  const prevWindow = globalThis.window;
-  const prevHistory = globalThis.history;
+  const restoreWinHistory = saveGlobalProps("window", "history");
   const prevRelatedView = relatedStateMod.relatedSessionView;
   const prevBackPending = relatedStateMod.relatedBackPending;
 
@@ -6028,27 +6502,55 @@ test("[LP-0013] 410 永久删除会话附带 readThreadId 触发 clearMissingThr
     assert.equal(fakeHash, `#thread=${parentId}`, "退回父会话后 hash 必须切回父会话");
     assert.equal(relatedStateMod.relatedBackPending, false, "退回完成后不得残留 relatedBackPending=true");
 
-    // 生产总装 useWorkspaceRuntime 必须将 showWelcome({ clearHash: true })、getSelectedThreadId 与 sidePresence.syncMainSidePresence 统一接通
-    assert.match(
-      runtimeSrc,
-      /clearHash[\s\S]*syncNewChatHash/,
-      "useWorkspaceRuntime.ts 的 relatedHooks.showWelcome 须在 clearHash=true 时调用 syncNewChatHash",
-    );
-    assert.match(
-      runtimeSrc,
-      /syncMainSidePresence/,
+    // 生产总装 useWorkspaceRuntime 必须将 showWelcome({ clearHash: true })、getSelectedThreadId 与 sidePresence.syncMainSidePresence 统一接通（AST 校验）
+    let relatedWelcomeClearsHash = false;
+    let relatedSyncsSidePresence = false;
+    let runtimeShowWelcomeRoutes = false;
+    walkAst(runtimeAst, node => {
+      if (node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "createWorkspaceRelatedSessionHostHooks") {
+        const arg = node.arguments?.[0];
+        const welcomeProp = getObjectProp(arg, "showWelcome");
+        if (welcomeProp && hasAstCall(welcomeProp.value, "syncNewChatHash")) relatedWelcomeClearsHash = true;
+        const presenceProp = getObjectProp(arg, "syncSideThreadPresence");
+        if (presenceProp && getMemberChain(presenceProp.value)?.join(".") === "syncMainSidePresenceFromHooks") relatedSyncsSidePresence = true;
+      }
+      if (node.type === "Property" && node.key?.name === "showWelcome" && hasAstCall(node.value, "setSuppressAutomaticNewChat")) {
+        if (hasAstCall(node.value, "uiBridgeHandlers.showWelcome") && hasAstIdentifier(node.value, "readOnly") && hasAstIdentifier(node.value, "startNew")) {
+          runtimeShowWelcomeRoutes = true;
+        }
+      }
+    });
+    assert.equal(relatedWelcomeClearsHash, true, "useWorkspaceRuntime.ts 的 relatedHooks.showWelcome 须在 clearHash=true 时调用 syncNewChatHash");
+    assert.equal(
+      relatedSyncsSidePresence && hasAstCall(runtimeAst, "sidePresence.syncMainSidePresence"),
+      true,
       "useWorkspaceRuntime.ts 须将 relatedHooks.syncSideThreadPresence 与 sidePresence.syncMainSidePresence 单源接通",
     );
-    // 回归：删除当前主会话后的 showWelcome() 必须经 runtimeUiBridge 区分可写/只读与 startNew，可写模式下切回完整新建会话态（不抢焦、不关手机侧栏）
-    assert.match(
-      runtimeSrc,
-      /showWelcome:\s*\(opts\?:[\s\S]*?const startNew = opts\?\.startNew !== false && !readOnly;[\s\S]*?setSuppressAutomaticNewChat\(false\);[\s\S]*?uiBridgeHandlers\.showWelcome\(\{ startNew, clearHash: opts\?\.clearHash === true \}\)/,
-      "useWorkspaceRuntime.ts 的 showWelcome 必须按 readOnly 与 opts.startNew 路由至 uiBridgeHandlers.showWelcome",
-    );
-    const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    assert.match(
-      rootAppSrc,
-      /showWelcome:\s*opts\s*=>\s*\{[\s\S]*?if\s*\(opts\?\.startNew\)[\s\S]*?switchSessionView\(\{\s*projectId:\s*null,\s*focus:\s*false,\s*replaceHistory:\s*opts\.clearHash === true,?\s*\}\)[\s\S]*?setCreating\(false\);/,
+    assert.equal(runtimeShowWelcomeRoutes, true, "useWorkspaceRuntime.ts 的 showWelcome 必须按 readOnly 与 opts.startNew 路由至 uiBridgeHandlers.showWelcome");
+
+    const rootAppAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
+    let rootWelcomeWired = false;
+    walkAst(rootAppAst, node => {
+      if (node.type === "Property" && node.key?.name === "showWelcome" && node.value?.type === "ArrowFunctionExpression") {
+        let switchesNew = false;
+        walkAst(node.value.body, inner => {
+          if (inner.type === "CallExpression" && getMemberChain(inner.callee)?.join(".") === "switchSessionView") {
+            const arg = inner.arguments?.[0];
+            if (
+              getObjectProp(arg, "projectId")?.value?.value === null &&
+              getObjectProp(arg, "focus")?.value?.value === false &&
+              getObjectProp(arg, "replaceHistory")
+            ) {
+              switchesNew = true;
+            }
+          }
+        });
+        if (switchesNew && hasAstCall(node.value.body, "setCreating")) rootWelcomeWired = true;
+      }
+    });
+    assert.equal(
+      rootWelcomeWired,
+      true,
       "WorkspaceRootApp.tsx 必须将 showWelcome(startNew=true) 接入新建会话态（projectId:null, focus:false），startNew=false 时重置 creating=false",
     );
     controller.dispose();
@@ -6056,8 +6558,7 @@ test("[LP-0013] 410 永久删除会话附带 readThreadId 触发 clearMissingThr
     coreState.setSession(prevSession);
     relatedStateMod.setRelatedSessionView(prevRelatedView);
     relatedStateMod.setRelatedBackPending(prevBackPending);
-    globalThis.window = prevWindow;
-    globalThis.history = prevHistory;
+    restoreWinHistory();
     sidebarStore.getState().dispose();
   }
 });
@@ -6166,7 +6667,7 @@ test("[LP-0289] 历史消息编辑提交返回 500 失败后写入失败恢复�
 
 test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行前台不覆盖所有权、后台仅取消显示读取保写请求/回执/草稿、失败回执不回退 unknown（搬运 06-sidebar:6031,6281,6294,6440,6456）", async () => {
   const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
-  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  const runtimeAst = loadPhase4Ast("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts").program;
   const sessionStore = sessionStoreMod.useSessionStore;
   sessionStore.getState().syncFromCoreState({ sidebar: null, selectedThreadId: null, readOnly: false });
   const sidebarStore = sidebarStoreMod.createSidebarStore();
@@ -6385,8 +6886,16 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
     "failed",
   );
 
-  assert.match(runtimeSrc, /retireForegroundReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 sidebar.retireForegroundReads");
-  assert.match(runtimeSrc, /abortDisplayReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 conversation.abortDisplayReads");
+  assert.equal(
+    hasAstCall(runtimeAst, "deps.sidebar.retireForegroundReads"),
+    true,
+    "useWorkspaceRuntime.ts 退后台可见性回调必须调用 sidebar.retireForegroundReads",
+  );
+  assert.equal(
+    hasAstCall(runtimeAst, "deps.conversation.abortDisplayReads"),
+    true,
+    "useWorkspaceRuntime.ts 退后台可见性回调必须调用 conversation.abortDisplayReads",
+  );
 
   // 6) fix4 G1-E：runtimeTransport 去重请求须按调用方引用计数透传 callerAbort 至底层 fetch signal，且单调用方 abort 立即中止底层请求；多调用方仅在全部 abort 后才中止底层请求
   const capturedSignals = [];
@@ -6419,13 +6928,57 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
   await assert.rejects(() => reqB);
   assert.equal(capturedSignals[1]?.aborted, true, "全部调用方都已中止后必须立即中止共享底层 fetch");
 
-  // 7) fix4 G1-E：composerController 收到明确 failed 回执但恢复草稿抛错时，须先将 receiptStore 中 pending.state 更新为 failed（防止 UI 残留送达未知横幅）
-  const composerCtrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/composerController.ts"), "utf8");
-  assert.match(
-    composerCtrlSrc,
-    /catch\s*\(restoreError\)\s*\{[\s\S]*?updatePendingState\(ownerKey,\s*clientMessageId,\s*\{\s*state:\s*"failed"/,
-    "明确失败回执恢复草稿抛错时必须将 receiptStore pending.state 更新为 failed，避免 UI 残留送达未知横幅",
-  );
+  // 7) fix4 G1-E：真实调用 composerController.pollPendingReceipt，收到明确 failed 回执但恢复草稿抛错时，须将 pending.state 更新为 failed（防止 UI 残留送达未知横幅）
+  const failReceiptStore = receiptStoreMod.createReceiptStore({ storage: null, scope: '["dev-37",1]' });
+  const failLiveStore = threadLiveStoreMod.createThreadLiveStore();
+  failReceiptStore.getState().setPending(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, {
+    clientMessageId: "c-restore-err-37",
+    receiptId: "rcpt-restore-err-37",
+    threadId: "thread-restore-37",
+    action: "send",
+    state: "unknown",
+    scope: '["dev-37",1]',
+    draft: createTextDraft("失败待恢复文本"),
+  });
+  const failComposerCtrl = composerControllerMod.createComposerController({
+    transport: {
+      requestJson: async apiPath => {
+        if (apiPath.startsWith("/api/receipts/")) {
+          return { state: "failed", result: { message: "原生明确拒绝" } };
+        }
+        return {};
+      },
+      getAuthScope: () => '["dev-37",1]',
+      getAuthEpoch: () => 1,
+    },
+    draftBacking: {
+      get: async () => createTextDraft("现有其他草稿"),
+      set: async () => {
+        throw new Error("模拟存储写入失败");
+      },
+      delete: async () => {},
+    },
+    sessionStore,
+    threadLiveStore: failLiveStore,
+    receiptStore: failReceiptStore,
+  });
+  try {
+    const polledFail = await failComposerCtrl.pollPendingReceipt(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, "rcpt-restore-err-37", {
+      threadId: "thread-restore-37",
+      clientUserMessageId: "c-restore-err-37",
+      text: "失败待恢复文本",
+    });
+    assert.equal(polledFail.state, "failed");
+    assert.equal(
+      failReceiptStore
+        .getState()
+        .getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "thread-restore-37" }))?.state,
+      "failed",
+      "明确失败回执恢复草稿抛错时必须将 receiptStore pending.state 更新为 failed，避免 UI 残留送达未知横幅",
+    );
+  } finally {
+    failComposerCtrl.dispose();
+  }
 
   convCtrl.dispose();
   sidebarCtrl.dispose();
@@ -6664,9 +7217,7 @@ test("[LP-0066] 侧栏旧请求失败后仍完成已排队的 fresh 读取且普
   const prevEdit = messageEditMod.editingMessage;
   const prevSession = coreState.session;
   const prevMainPane = paneRegistryMod.getMainConversationPane();
-  const prevSetTimeout = globalThis.setTimeout;
-  const prevClearTimeout = globalThis.clearTimeout;
-  const prevSessionStorage66 = globalThis.sessionStorage;
+  const restoreTimerAndStorage66 = saveGlobalProps("setTimeout", "clearTimeout", "sessionStorage");
   const memSession66 = new Map();
   const fakeMainPane = { id: "main-lp66", state: { threadId: "t-1", creating: false } };
   try {
@@ -6749,9 +7300,7 @@ test("[LP-0066] 侧栏旧请求失败后仍完成已排队的 fresh 读取且普
       }
     }
   } finally {
-    globalThis.setTimeout = prevSetTimeout;
-    globalThis.clearTimeout = prevClearTimeout;
-    globalThis.sessionStorage = prevSessionStorage66;
+    restoreTimerAndStorage66();
     paneRegistryMod.unregisterMainConversationPane(fakeMainPane);
     if (prevMainPane) paneRegistryMod.registerMainConversationPane(prevMainPane);
     pendingProtoMod.registerPendingHostHooks(prevHooks);
@@ -6778,7 +7327,7 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
     const sidebarDeferred = createDeferredPromise();
     let currentScope = '["desktop-a",1]';
     let currentSelectionVersion = 1;
-    const prevBridge = globalThis.__ELVES_CLIENT__;
+    const restoreBridge = saveGlobalProps("__ELVES_CLIENT__");
     globalThis.__ELVES_CLIENT__ = {
       projectNavigation: async ackId => {
         if (ackId && pendingNav?.requestId === ackId) pendingNav = null;
@@ -6809,7 +7358,7 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
         changed === "selection" ? "切换会话必须消费确认请求" : "授权变化必须保留原待处理请求供新授权处理",
       );
     } finally {
-      globalThis.__ELVES_CLIENT__ = prevBridge;
+      restoreBridge();
     }
   }
   assert.match(runtimeSrc, /consumeNativeProjectBridge/, "useWorkspaceRuntime.ts 必须调用 consumeNativeProjectBridge");
@@ -7288,7 +7837,7 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
     },
   };
   const protocolStoresMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/stores.ts");
-  const prevGlobalSessionStorage = globalThis.sessionStorage;
+  const restoreGlobalSessionStorage = saveGlobalProps("sessionStorage");
   const prevQueuedEditsEntries = [...queueStateLocal.queuedEdits.entries()];
   const prevEditingQueuedMessage = queueStateLocal.editingQueuedMessage;
   const prevProtocolRecoveryMethods = {
@@ -7338,22 +7887,7 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
       listMany: async (scope, kinds) => Promise.all(kinds.map(kind => mockRecoveryStore.list(scope, kind))),
       remove: (scope, kind, id) => mockRecoveryStore.remove(scope, kind, id),
     });
-    const restartHooks = pendingMod.createWorkspacePendingHostHooks({
-      auth: { getState: () => ({ deviceId: "dev", authScope: '["dev",1]' }) },
-      composer: { loadDraft: async () => null, saveDraft: async () => {}, deleteDraft: async () => {}, cancelPromptOptimizationsForThread: () => {} },
-      conversation: { selectAndLoadThread: async () => {}, reloadThread: async () => {} },
-      sidebar: { loadSidebar: async () => {} },
-      approval: { reloadQueue: async () => {}, handleQueueMutationEvent: () => {} },
-      stores: {
-        threadLive: threadLiveStoreMod.createThreadLiveStore(),
-        receipt: { getState: () => ({ owners: {}, clearPending: () => {}, setPending: () => {} }) },
-        streamPacer: { clearThread: () => {} },
-      },
-      getSelectedThreadId: () => "main",
-      showNotice: () => {},
-      getRecoveryScope: () => '["dev",1]',
-      setRecoveryScope: () => {},
-    });
+    const restartHooks = createPendingHostHooksFixture(pendingMod, { deviceId: "dev", threadId: "main" });
     await restartHooks.restorePrivateInputs({ device: { id: "dev", createdAtMs: 1 } });
     await Promise.resolve();
     assert.equal(queueStateLocal.queuedEdits.size, 0, "重启恢复后旧版 queue-edit 绝不得复活到真实 queueState.queuedEdits");
@@ -7369,7 +7903,7 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
     );
   } finally {
     Object.assign(protocolStoresMod.recoveryStore, prevProtocolRecoveryMethods);
-    globalThis.sessionStorage = prevGlobalSessionStorage;
+    restoreGlobalSessionStorage();
     queueStateLocal.queuedEdits.clear();
     for (const [k, v] of prevQueuedEditsEntries) queueStateLocal.queuedEdits.set(k, v);
     queueStateLocal.setEditingQueuedMessage(prevEditingQueuedMessage);
@@ -7392,26 +7926,11 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
   };
   queueStateLocal.queuedEdits.set("main-c490", finishEdit);
   queueStateLocal.setEditingQueuedMessage(finishEdit);
-  const pendingHooks = pendingMod.createWorkspacePendingHostHooks({
-    auth: { getState: () => ({ deviceId: "device-a", authScope: '["device-a",1]' }) },
-    composer: {
-      loadDraft: async () => null,
-      saveDraft: async (...args) => ordinaryDraftWrites.push(args),
-      deleteDraft: async () => {},
-      cancelPromptOptimizationsForThread: () => {},
-    },
-    conversation: { selectAndLoadThread: async () => {}, reloadThread: async () => {} },
-    sidebar: { loadSidebar: async () => {} },
-    approval: { reloadQueue: async () => {}, handleQueueMutationEvent: () => {} },
-    stores: {
-      threadLive: threadLiveStoreMod.createThreadLiveStore(),
-      receipt: { getState: () => ({ owners: {}, clearPending: () => {}, setPending: () => {} }) },
-      streamPacer: { clearThread: () => {} },
-    },
-    getSelectedThreadId: () => "main-c490",
+  const pendingHooks = createPendingHostHooksFixture(pendingMod, {
+    deviceId: "device-a",
+    threadId: "main-c490",
+    saveDraft: async (...args) => ordinaryDraftWrites.push(args),
     showNotice: msg => conflictNotices.push(msg),
-    getRecoveryScope: () => '["device-a",1]',
-    setRecoveryScope: () => {},
   });
   pendingHooks.finishQueuedMessageEdit(finishEdit);
   assert.equal(queueStateLocal.queuedEdits.has("main-c490"), false, "跨窗口结束后必须立即清除 queuedEdits");
@@ -7423,18 +7942,10 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
 // 搬自 05-goal-queue-compaction.case.mjs:3285,3299,3548,3574,3658,4615（LP-0064 分支 2/3/4）
 test("[LP-0064] 压缩期间队列编辑与停止按钮、取回409刷新队列与starting禁发、Claude rewind双阶段文案", async () => {
   const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
-  const { createServer: createViteServer } = await import("vite");
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const server = await createViteServer({
-    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, ws: false },
-    appType: "custom",
-    logLevel: "error",
-    optimizeDeps: { noDiscovery: true },
-  });
-  try {
+  const server = await getSharedShellSsrServer();
+  {
     const composerMod = await server.ssrLoadModule("/src/workspace/conversation/PromptComposer.tsx");
     const ssrCoreState = await server.ssrLoadModule("/src/protocol/core/state.ts");
     const { PromptComposer, resolvePromptComposerSendControls } = composerMod;
@@ -7792,8 +8303,6 @@ test("[LP-0064] 压缩期间队列编辑与停止按钮、取回409刷新队列�
     assert.deepEqual([...confirmRewind.rewindNoticeLines], ["终端正在确认回退到这条消息之前：只回复 R2-OK", queuedLine]);
     const missingDescRewind = viewProjectors.projectClaudeNativeNotices({ rewindDialog: { step: "confirm" } });
     assert.equal(missingDescRewind.rewindNoticeLines[0], "终端正在确认回退到这条消息之前：（未读到消息原文）");
-  } finally {
-    await server.close();
   }
 });
 
@@ -7967,32 +8476,112 @@ test("[LP-0176] 侧栏视图与最近置顶分组只读离线保护及失败回�
     "断线/未知失败必须保留 unknown 原回执阻止后续误发",
   );
 
-  // 4) fix4 G1-E：保留本机回环 window.offline 防断网保护（与 network-probe.test.mjs:916 一致），同时确认非回环断网进入 4500ms 宽限、
+  // 4) fix4 G1-E：AST 校验保留本机回环 window.offline 防断网保护，同时非回环断网进入 4500ms 宽限，
   // 且 connection.ts 在 grace-expired 遇到真实探活失败+浏览器离线时置 setConnection(false)
-  const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/page-lifecycle.ts"), "utf8");
-  assert.match(
-    lifecycleSrc,
-    /bindLifecycleListener\(window,\s*"offline",\s*\(\)\s*=>\s*\{\s*\n\s*if\s*\(usesLoopbackTransport\(\)\)\s*return;/,
-    "page-lifecycle.ts 在 loopback 下收到 window.offline 时须保持本机回环在线保护，避免断 Wi-Fi 锁死本地客户端",
-  );
-  assert.match(
-    lifecycleSrc,
-    /beginOfflineConnectionGrace\(\{\s*explicit:\s*false\s*\}\)/,
-    "page-lifecycle.ts 在非回环下收到 window.offline 时须进入 4500ms 软重连宽限期",
-  );
-  const connSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/connection.ts"), "utf8");
-  assert.match(
-    connSrc,
-    /reason\s*===\s*"grace-expired"[\s\S]*?navigator\?\.onLine\s*===\s*false/,
+  const lifecycleAst = loadPhase4Ast("apps/elves-workspace/src/protocol/session/page-lifecycle.ts").program;
+  let offlineLoopbackGuarded = false;
+  let offlineStartsGrace = false;
+  walkAst(lifecycleAst, node => {
+    if (
+      node.type === "CallExpression" &&
+      getMemberChain(node.callee)?.join(".") === "bindLifecycleListener" &&
+      getMemberChain(node.arguments?.[0])?.join(".") === "window" &&
+      node.arguments?.[1]?.value === "offline"
+    ) {
+      const handler = node.arguments?.[2];
+      walkAst(handler?.body, inner => {
+        if (inner.type === "IfStatement" && hasAstCall(inner.test, "usesLoopbackTransport") && inner.consequent?.type === "ReturnStatement") {
+          offlineLoopbackGuarded = true;
+        }
+        if (
+          inner.type === "CallExpression" &&
+          getMemberChain(inner.callee)?.join(".") === "beginOfflineConnectionGrace" &&
+          getObjectProp(inner.arguments?.[0], "explicit")?.value?.value === false
+        ) {
+          offlineStartsGrace = true;
+        }
+      });
+    }
+  });
+  assert.equal(offlineLoopbackGuarded, true, "page-lifecycle.ts 在 loopback 下收到 window.offline 时须保持本机回环在线保护，避免断 Wi-Fi 锁死本地客户端");
+  assert.equal(offlineStartsGrace, true, "page-lifecycle.ts 在非回环下收到 window.offline 时须进入 4500ms 软重连宽限期");
+
+  const connAst = loadPhase4Ast("apps/elves-workspace/src/protocol/session/connection.ts").program;
+  let graceChecksBrowserOffline = false;
+  walkAst(connAst, node => {
+    if (node.type === "FunctionDeclaration" && node.id?.name === "handleSessionProbeFailure") {
+      let hasGraceCmp = false;
+      let hasOnlineFalse = false;
+      walkAst(node.body, inner => {
+        if (inner.type === "BinaryExpression" && inner.operator === "===") {
+          if (
+            (inner.left?.name === "reason" && inner.right?.value === "grace-expired") ||
+            (inner.right?.name === "reason" && inner.left?.value === "grace-expired")
+          ) {
+            hasGraceCmp = true;
+          }
+          if (getMemberChain(inner.left)?.at(-1) === "onLine" && inner.right?.value === false) {
+            hasOnlineFalse = true;
+          }
+        }
+      });
+      if (hasGraceCmp && hasOnlineFalse) graceChecksBrowserOffline = true;
+    }
+  });
+  assert.equal(
+    graceChecksBrowserOffline,
+    true,
     "connection.ts handleSessionProbeFailure 在 grace-expired 且真实探活失败并伴随 navigator.onLine===false 时须切入离线而非被 hasRecentStreamActivity 拦截",
   );
-  // 5) fix4 G1-E（LP-0037）：503 后用户主动点击「查回执」(GET /api/receipts/*) 须允许突破冷却探测同源路由，且默认草稿存储透传写入失败
-  const channelsSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/channels.js"), "utf8");
-  assert.match(
-    channelsSrc,
-    /pathname\.startsWith\("\/api\/receipts\/"\)\s*&&\s*options\.method\s*===\s*"GET"/,
-    "channels.js 在 503 冷却后须放行 GET /api/receipts/* 探测同源路由，避免点击查回执被锁死",
-  );
+
+  // 5) fix4 G1-E（LP-0037）：真实调用 channels.js requestRemote，验证 503 冷却后 GET /api/receipts/* 仍突破冷却探测同源路由
+  const channelsMod = await import("../assets/harness/channels.js");
+  const restoreFetchAndLocation = saveGlobalProps("fetch", "location");
+  const fetchedUrls = [];
+  let sessionProbeCount = 0;
+  try {
+    globalThis.location = { origin: "http://127.0.0.1:46223", pathname: "/", search: "", hash: "" };
+    globalThis.fetch = async url => {
+      const target = String(url);
+      fetchedUrls.push(target);
+      if (target.includes("/api/session")) {
+        sessionProbeCount += 1;
+        return new Response(JSON.stringify({ message: "暂时不可用" }), { status: 503, headers: { "content-type": "application/json" } });
+      }
+      if (target.includes("/api/receipts/rcpt-176")) {
+        return new Response(JSON.stringify({ state: "completed", result: { ok: true } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    channelsMod.applyChannelConfiguration({
+      serverId: "srv-lp176",
+      version: 1,
+      routes: [
+        { origin: "http://127.0.0.1:46223", token: null },
+        { origin: "https://alt-lp176.example", token: "tok-176" },
+      ],
+    });
+    const consumeJson = async r => {
+      const body = await r.json();
+      if (!r.ok) throw Object.assign(new Error(body?.message || String(r.status)), { code: r.status });
+      return body;
+    };
+    const excludedAlt = [{ origin: "https://alt-lp176.example", status: "unavailable" }];
+    await assert.rejects(
+      () => channelsMod.requestRemote("/api/session", { method: "GET" }, consumeJson, excludedAlt),
+      err => err?.code === 503,
+    );
+    assert.equal(sessionProbeCount, 1, "前置 503 应命中主路由并记入冷却");
+    const receiptRes = await channelsMod.requestRemote("/api/receipts/rcpt-176", { method: "GET" }, consumeJson, excludedAlt);
+    assert.equal(receiptRes?.state, "completed", "503 冷却后 GET /api/receipts/* 须放行同源路由完成查回执");
+    assert.ok(
+      fetchedUrls.some(u => u.includes("/api/receipts/rcpt-176")),
+      "须真实发出 GET /api/receipts/rcpt-176 请求",
+    );
+  } finally {
+    channelsMod.clearRemoteChannels();
+    restoreFetchAndLocation();
+  }
 });
 
 // 搬自 06-sidebar-prompt-queue-receipts.case.mjs:2136（LP-0197：最近会话优先事项分组右键菜单「移出分组」）
@@ -8334,58 +8923,35 @@ test("[LP-0198] 外部占用离线禁用与弹窗切上下文拦截、后台删�
   const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
   const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
   const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
-  const { createServer: createViteServer } = await import("vite");
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");
 
   // 1) C2-0629：离线时 ExternalOwnershipBanner 重试与关闭其他占用按钮必须 disabled=true
-  const server = await createViteServer({
-    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, ws: false },
-    appType: "custom",
-    logLevel: "error",
-    optimizeDeps: { noDiscovery: true },
-  });
-  try {
+  const server = await getSharedShellSsrServer();
+  {
     const bodyPartsMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBodyParts.tsx");
-    const offlineHtml = renderToStaticMarkup(
-      React.createElement(bodyPartsMod.ComposerBlockedFallback, {
-        props: {
-          backend: "claude",
-          capabilities: { canSend: true, readOnly: false },
-          text: "",
-          onTextChange: () => {},
-          externalWriter: true,
-          canReleaseExternalWriter: true,
-          connected: false,
-          semanticIds: true,
-          onRetryExternalWriter: () => {},
-          onReleaseExternalWriter: () => {},
-        },
-      }),
-    );
+    const renderOwnershipBanner = connected =>
+      renderToStaticMarkup(
+        React.createElement(bodyPartsMod.ComposerBlockedFallback, {
+          props: {
+            backend: "claude",
+            capabilities: { canSend: true, readOnly: false },
+            text: "",
+            onTextChange: () => {},
+            externalWriter: true,
+            canReleaseExternalWriter: true,
+            connected,
+            semanticIds: true,
+            onRetryExternalWriter: () => {},
+            onReleaseExternalWriter: () => {},
+          },
+        }),
+      );
+    const offlineHtml = renderOwnershipBanner(false);
     assert.match(offlineHtml, /<button[^>]*disabled=""[^>]*id="thread-ownership-retry"/, "离线时外部占用重试按钮必须置 disabled");
     assert.match(offlineHtml, /<button[^>]*disabled=""[^>]*id="thread-ownership-release"/, "离线时关闭其他占用按钮必须置 disabled");
-    const onlineHtml = renderToStaticMarkup(
-      React.createElement(bodyPartsMod.ComposerBlockedFallback, {
-        props: {
-          backend: "claude",
-          capabilities: { canSend: true, readOnly: false },
-          text: "",
-          onTextChange: () => {},
-          externalWriter: true,
-          canReleaseExternalWriter: true,
-          connected: true,
-          semanticIds: true,
-          onRetryExternalWriter: () => {},
-          onReleaseExternalWriter: () => {},
-        },
-      }),
-    );
+    const onlineHtml = renderOwnershipBanner(true);
     assert.doesNotMatch(onlineHtml, /<button[^>]*disabled=""[^>]*id="thread-ownership-retry"/, "在线时外部占用重试按钮应可点击");
-  } finally {
-    await server.close();
   }
 
   // 2) C2-0626：确认弹窗期间切换 selectedId/selectionToken/scope/nativeConnectionVersion 后确认绝不发释放请求
@@ -8503,7 +9069,6 @@ test("[LP-0198] 外部占用离线禁用与弹窗切上下文拦截、后台删�
 
 // 对齐 6072e9be6 assets/harness/features/composer/session-aux-controller.js:396-474（LP-0518）
 test("[LP-0518] 待确认回执区未启用实例横幅、pendingFeedbackReady 防闪现门槛及各类回执精确文案与按钮门控", async () => {
-  const { createServer: createViteServer } = await import("vite");
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");
 
@@ -8559,15 +9124,8 @@ test("[LP-0518] 待确认回执区未启用实例横幅、pendingFeedbackReady �
   }
 
   // 3) PendingReceiptsBanner 渲染未启用实例横幅、unavailable 隐藏查回执、Claude/AGY 隐藏查回执与人工确认
-  const server = await createViteServer({
-    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, ws: false },
-    appType: "custom",
-    logLevel: "error",
-    optimizeDeps: { noDiscovery: true },
-  });
-  try {
+  const server = await getSharedShellSsrServer();
+  {
     const bannersMod = await server.ssrLoadModule("/src/workspace/conversation/ComposerBanners.tsx");
     const disabledHtml = renderToStaticMarkup(
       React.createElement(bannersMod.PendingReceiptsBanner, {
@@ -8624,23 +9182,13 @@ test("[LP-0518] 待确认回执区未启用实例横幅、pendingFeedbackReady �
     } finally {
       ctrl.dispose();
     }
-  } finally {
-    await server.close();
   }
 });
 
 // 搬运旧用例：scripts/conversation-pane.test.mjs:1452（[B4] 行为契约：global-input 经单一 overlay-coordinator 仲裁 Esc/pointerdown/失焦收起，且同级焦点面板优先）
 test("[LP-0032] [B4] global-input 经单一 overlay-coordinator 仲裁 Esc/pointerdown/失焦收起，且同级焦点面板优先", async () => {
-  const { createServer: createViteServer } = await import("vite");
-  const server = await createViteServer({
-    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, ws: false },
-    appType: "custom",
-    logLevel: "error",
-    optimizeDeps: { noDiscovery: true },
-  });
-  try {
+  const server = await getSharedShellSsrServer();
+  {
     const useShellGlobalInputMod = await server.ssrLoadModule("/src/workspace/shell/useShellGlobalInput.ts");
     const overlayMod = await server.ssrLoadModule("/src/protocol/core/overlay-coordinator.ts");
     const paneRegistryMod = await server.ssrLoadModule("/src/protocol/core/pane-registry.ts");
@@ -8676,8 +9224,7 @@ test("[LP-0032] [B4] global-input 经单一 overlay-coordinator 仲裁 Esc/point
       addEventListener: (type, fn, opts) => pushListener(winListeners, type, fn, opts),
       removeEventListener() {},
     };
-    const prevDoc = globalThis.document;
-    const prevWin = globalThis.window;
+    const restoreGlobalInputEnv = saveGlobalProps("document", "window");
     globalThis.document = fakeDoc;
     globalThis.window = fakeWin;
 
@@ -8771,8 +9318,7 @@ test("[LP-0032] [B4] global-input 经单一 overlay-coordinator 仲裁 Esc/point
     } finally {
       dispose();
       for (const u of unregOverlays) u();
-      globalThis.document = prevDoc;
-      globalThis.window = prevWin;
+      restoreGlobalInputEnv();
     }
 
     // 2) overlay-coordinator 行为验证（1:1 搬运旧用例后半段）：优先级 10 -> 40(preferredOwner 优先) -> 45 与 dismissUnfocusedOverlays 精准收起
@@ -8856,8 +9402,6 @@ test("[LP-0032] [B4] global-input 经单一 overlay-coordinator 仲裁 Esc/point
       paneRegistryMod.setFocusedConversationPane(prevFocused);
       for (const u of unregs) u();
     }
-  } finally {
-    await server.close();
   }
 });
 
@@ -8866,18 +9410,8 @@ test("[LP-0032] [B4] global-input 经单一 overlay-coordinator 仲裁 Esc/point
 // ============================================================================
 
 async function withWorkspaceSsr(fn) {
-  const { createServer } = await import("vite");
-  const server = await createServer({
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-    logLevel: "error",
-  });
-  try {
-    return await fn(server);
-  } finally {
-    await server.close();
-  }
+  const server = await getSharedShellSsrServer();
+  return fn(server);
 }
 
 // 搬自 06-sidebar-prompt-queue-receipts.case.mjs:794（LP-0176 实机回归：WorkspaceSidebar 组件视图切换不得绕过控制器改写 store）
@@ -8963,13 +9497,17 @@ test("[LP-0088] WorkspaceRootApp 主面板查看临时侧边过期/空闲释放�
 
 // 搬自 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:3827（LP-0251 WorkspaceRootApp 补传 onReloadThread）
 test("[LP-0251] WorkspaceRootApp 向 useWorkspaceRootAux 补传 onReloadThread 并在 Fast 保存失败时核对会话详情", async () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const startIdx = rootSrc.indexOf("const aux = useWorkspaceRootAux({");
-  assert.ok(startIdx >= 0, "WorkspaceRootApp 必须调用 useWorkspaceRootAux");
-  const endIdx = rootSrc.indexOf("});", startIdx);
-  const auxCallBlock = rootSrc.slice(startIdx, endIdx + 3);
-  assert.equal(auxCallBlock.includes("onReloadThread:"), true, "LP-0251：WorkspaceRootApp 必须向 useWorkspaceRootAux 透传 onReloadThread");
-  assert.equal(auxCallBlock.includes("conversation.reloadThread"), true, "LP-0251：onReloadThread 必须连接到 conversation.reloadThread");
+  const rootAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
+  let auxCallArg = null;
+  walkAst(rootAst, node => {
+    if (!auxCallArg && node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "useWorkspaceRootAux") {
+      auxCallArg = node.arguments?.[0] ?? null;
+    }
+  });
+  assert.ok(auxCallArg, "WorkspaceRootApp 必须调用 useWorkspaceRootAux");
+  const onReloadProp = getObjectProp(auxCallArg, "onReloadThread");
+  assert.ok(onReloadProp, "LP-0251：WorkspaceRootApp 必须向 useWorkspaceRootAux 透传 onReloadThread");
+  assert.equal(hasAstCall(onReloadProp.value, "conversation.reloadThread"), true, "LP-0251：onReloadThread 必须连接到 conversation.reloadThread");
 });
 
 // 搬自 scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:1137-1174（LP-0042 全部 3 条旧用例同输入同断言）
@@ -8990,7 +9528,7 @@ test("[LP-0042] 原生添加文件夹先刷新并选择项目保留草稿再确�
     assert.match(rootSrc, /retainDraft/, "LP-0042：WorkspaceRootApp 打开原生添加文件夹项目时必须保留草稿");
 
     const projectId = `elves-project-${"a".repeat(64)}`;
-    const prevClient = globalThis.__ELVES_CLIENT__;
+    const restoreClient = saveGlobalProps("__ELVES_CLIENT__");
 
     const makeFixture = () => {
       const calls = [];
@@ -9096,7 +9634,7 @@ test("[LP-0042] 原生添加文件夹先刷新并选择项目保留草稿再确�
         assert.deepEqual(h.calls, []);
         assert.ok(h.pending());
       }
-      const prevDoc = globalThis.document;
+      const restoreSessionWinDoc = saveGlobalProps("document");
       try {
         globalThis.document = { documentElement: { dataset: { sessionWindow: "true" } } };
         assert.equal(runtimeMod.resolveWorkspaceIsSessionWindow("desktop", false), true, "桌面端 dataset.sessionWindow=true 须单源识别为独立会话窗口");
@@ -9106,7 +9644,7 @@ test("[LP-0042] 原生添加文件夹先刷新并选择项目保留草稿再确�
         assert.deepEqual(hDataset.calls, [], "dataset.sessionWindow=true 时即使调用方传 false 也不得触发 projectNavigation");
         assert.deepEqual(hDataset.notices, []);
       } finally {
-        globalThis.document = prevDoc;
+        restoreSessionWinDoc();
       }
       {
         const hStrErr = makeFixture();
@@ -9117,7 +9655,7 @@ test("[LP-0042] 原生添加文件夹先刷新并选择项目保留草稿再确�
         assert.deepEqual(hStrErr.notices, [{ msg: "只有 Elves 本机主工作区可以接收菜单项目。", isErr: true }]);
       }
     } finally {
-      globalThis.__ELVES_CLIENT__ = prevClient;
+      restoreClient();
     }
   });
 });
@@ -9422,20 +9960,8 @@ test("[LP-0652] beginQueuedMessageEdit 按 queuedWithdrawDraft 能力分流、�
 // ==================== LPK-shell-body-p1-01：LP-0143 / LP-0599 / LP-0681 ====================
 
 async function withShellBodySsrServer(fn) {
-  const { createServer } = await import("vite");
-  const server = await createServer({
-    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
-    root: path.join(REPO_ROOT, "apps/elves-workspace"),
-    server: { middlewareMode: true, ws: false },
-    appType: "custom",
-    logLevel: "error",
-    optimizeDeps: { noDiscovery: true },
-  });
-  try {
-    return await fn(server);
-  } finally {
-    await server.close();
-  }
+  const server = await getSharedShellSsrServer();
+  return fn(server);
 }
 
 test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框焦点选区，且编辑器被动刷新保留手动滚动位（搬运 10-workspace-metrics-prosemirror.case.mjs:3695,3725,3799）", async () => {
@@ -9447,11 +9973,7 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
     const ssrCoreState = await server.ssrLoadModule("/src/protocol/core/state.ts");
     const bodyParts = await server.ssrLoadModule("/src/workspace/conversation/ComposerBodyParts.tsx");
 
-    const origDoc = globalThis.document;
-    const origWin = globalThis.window;
-    const origNav = globalThis.navigator;
-    const origGetComputedStyle = globalThis.getComputedStyle;
-    const origEventSource = globalThis.EventSource;
+    const restoreLifecycleGlobals = saveGlobalProps("document", "window", "navigator", "getComputedStyle", "EventSource");
     const prevSession = ssrCoreState.session;
 
     const docListeners = new Map();
@@ -9752,12 +10274,7 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       sessionLifecycle.stopConnectionPoll();
       paneRegistry.unregisterMainConversationPane(mainPaneAdapter);
       ssrCoreState.setSession(prevSession);
-      globalThis.document = origDoc;
-      globalThis.window = origWin;
-      if (origNav !== undefined) Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
-      globalThis.getComputedStyle = origGetComputedStyle;
-      if (origEventSource === undefined) delete globalThis.EventSource;
-      else globalThis.EventSource = origEventSource;
+      restoreLifecycleGlobals();
     }
   });
 });
@@ -9818,30 +10335,45 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
       }),
     );
     assert.equal(hiddenToolsHtml, "", "WorkspaceSessionToolsTrigger 全隐藏时须返回 null，不得留下空 workspace-header-tools 占位 div");
-    const mobileOverlaySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8");
-    const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    assert.match(mobileOverlaySrc, /variant="text"[\s\S]{0,220}session-tools-back h-8 min-h-8 min-w-\[48px\] border-0 px-\[5px\]/);
-    assert.match(
-      rootSrc,
-      /session-tools-heading flex min-h-\[48px\] shrink-0 items-center justify-between gap-\[6px\] border-b border-line py-\[3px\] pr-2 pl-3/,
-      "手机侧边创建整页顶栏内边距须与基线 features.css:838（左 12px / 右 8px / 上下 3px）对齐",
-    );
-    assert.match(rootSrc, /variant="text"[\s\S]{0,220}session-tools-back h-8 min-h-8 min-w-\[48px\] border-0 px-\[5px\]/);
+    const rootAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
+    const headingEls = findJsxOpenings(rootAst, el => getJsxClassTokens(el).has("session-tools-heading"));
+    assert.ok(headingEls.length > 0, "WorkspaceRootApp 须渲染手机侧边创建整页顶栏 .session-tools-heading");
+    const headingTokens = getJsxClassTokens(headingEls[0]);
+    for (const tok of [
+      "flex",
+      "min-h-[48px]",
+      "shrink-0",
+      "items-center",
+      "justify-between",
+      "gap-[6px]",
+      "border-b",
+      "border-line",
+      "py-[3px]",
+      "pr-2",
+      "pl-3",
+    ]) {
+      assert.equal(headingTokens.has(tok), true, `手机侧边创建整页顶栏须包含基线类名 ${tok}（features.css:838）`);
+    }
+    const rootBackBtns = findJsxOpenings(rootAst, el => getJsxClassTokens(el).has("session-tools-back"));
+    assert.ok(rootBackBtns.length > 0, "WorkspaceRootApp 须渲染返回按钮 .session-tools-back");
+    assert.equal(getJsxAttrString(rootBackBtns[0], "variant"), "text", "WorkspaceRootApp 返回按钮须使用 variant='text'");
+    for (const tok of ["h-8", "min-h-8", "min-w-[48px]", "border-0", "px-[5px]"]) {
+      assert.equal(getJsxClassTokens(rootBackBtns[0]).has(tok), true, `WorkspaceRootApp 返回按钮须包含类名 ${tok}`);
+    }
 
     // 2) WorkspaceApp：关联整页挂载 .related-session-view / .related-session-readonly 并隐藏 #open-sidebar 与 #connection-state
-    const relatedAppHtml = renderToStaticMarkup(
-      React.createElement(workspaceAppMod.WorkspaceApp, {
-        activeRoute: "sessions",
-        navigation: { platform: "web", osPlatform: "windows", isSessionWindow: false },
-        sidebar: { groups: [] },
-        conversation: {
-          pane: { capabilities: { canQuote: true }, threadId: "sub-1" },
-          items: [],
-        },
-        connectionIndicator: { status: "online", rttMs: 12 },
-        relatedHeader: { kind: "subagent", readOnly: true, onBack: () => {} },
-      }),
-    );
+    const renderWorkspaceShell = (threadId, relatedHeader) =>
+      renderToStaticMarkup(
+        React.createElement(workspaceAppMod.WorkspaceApp, {
+          activeRoute: "sessions",
+          navigation: { platform: "web", osPlatform: "windows", isSessionWindow: false },
+          sidebar: { groups: [] },
+          conversation: { pane: { capabilities: { canQuote: true }, threadId }, items: [] },
+          connectionIndicator: { status: "online", rttMs: 12 },
+          ...(relatedHeader ? { relatedHeader } : {}),
+        }),
+      );
+    const relatedAppHtml = renderWorkspaceShell("sub-1", { kind: "subagent", readOnly: true, onBack: () => {} });
     assert.match(
       relatedAppHtml,
       /class="[^"]*\bworkspace\b[^"]*\brelated-session-view\b[^"]*\brelated-session-readonly\b/,
@@ -9850,36 +10382,13 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
     assert.equal(relatedAppHtml.includes('id="open-sidebar"'), false, "关联整页须隐藏 #open-sidebar");
     assert.equal(relatedAppHtml.includes('id="connection-state"'), false, "关联整页须隐藏 #connection-state");
 
-    const sideAppHtml = renderToStaticMarkup(
-      React.createElement(workspaceAppMod.WorkspaceApp, {
-        activeRoute: "sessions",
-        navigation: { platform: "web", osPlatform: "windows", isSessionWindow: false },
-        sidebar: { groups: [] },
-        conversation: {
-          pane: { capabilities: { canQuote: true }, threadId: "side-1" },
-          items: [],
-        },
-        connectionIndicator: { status: "online", rttMs: 12 },
-        relatedHeader: { kind: "side", onBack: () => {} },
-      }),
-    );
+    const sideAppHtml = renderWorkspaceShell("side-1", { kind: "side", onBack: () => {} });
     assert.match(sideAppHtml, /class="[^"]*\bworkspace\b[^"]*\brelated-session-view\b/, "侧边会话整页须挂 related-session-view");
     assert.equal(sideAppHtml.includes("related-session-readonly"), false, "侧边会话整页不得挂 related-session-readonly");
     assert.equal(sideAppHtml.includes('id="open-sidebar"'), false, "侧边会话整页须隐藏 #open-sidebar");
     assert.equal(sideAppHtml.includes('id="connection-state"'), false, "侧边会话整页须隐藏 #connection-state");
 
-    const normalAppHtml = renderToStaticMarkup(
-      React.createElement(workspaceAppMod.WorkspaceApp, {
-        activeRoute: "sessions",
-        navigation: { platform: "web", osPlatform: "windows", isSessionWindow: false },
-        sidebar: { groups: [] },
-        conversation: {
-          pane: { capabilities: { canQuote: true }, threadId: "main-1" },
-          items: [],
-        },
-        connectionIndicator: { status: "online", rttMs: 12 },
-      }),
-    );
+    const normalAppHtml = renderWorkspaceShell("main-1");
     assert.equal(normalAppHtml.includes("related-session-view"), false);
     assert.ok(normalAppHtml.includes('id="open-sidebar"'), "非关联主会话须正常渲染 #open-sidebar");
     assert.ok(normalAppHtml.includes('id="connection-state"'), "非关联主会话须正常渲染 #connection-state");
@@ -9897,6 +10406,13 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
       }),
     );
     assert.ok(singleSubagentHtml.includes('aria-label="返回主会话"'), "手机单层直达只读子智能体整页返回按钮 aria-label 须为「返回主会话」");
+    const mobileBackTag = singleSubagentHtml.match(/<button\b[^>]*class="[^"]*\bsession-tools-back\b[^"]*"[^>]*>/)?.[0] ?? "";
+    assert.ok(mobileBackTag, "MobileReaderOverlay 渲染 DOM 须包含 .session-tools-back 返回按钮");
+    assert.ok(mobileBackTag.includes('data-variant="text"'), "MobileReaderOverlay 返回按钮须使用 variant='text'");
+    const mobileBackClasses = new Set((mobileBackTag.match(/class="([^"]*)"/)?.[1] ?? "").split(/\s+/));
+    for (const tok of ["h-8", "min-h-8", "min-w-[48px]", "border-0", "px-[5px]"]) {
+      assert.equal(mobileBackClasses.has(tok), true, `MobileReaderOverlay 返回按钮 DOM 须包含类名 ${tok}`);
+    }
 
     const singleSideHtml = renderToStaticMarkup(
       React.createElement(mobileOverlay.MobileReaderOverlay, {
@@ -10147,10 +10663,7 @@ test("[LP-0836] openWorkspacePreviewWindow 经 normalizeWorkspacePreview 前置�
     const runtimeMod = await server.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts");
     assert.equal(typeof runtimeMod.openWorkspacePreviewWindow, "function", "useWorkspaceRuntime 须导出 openWorkspacePreviewWindow");
 
-    const origDoc = globalThis.document;
-    const origStorage = globalThis.localStorage;
-    const origGetComputedStyle = globalThis.getComputedStyle;
-    const origMutationObserver = globalThis.MutationObserver;
+    const restorePreviewGlobals = saveGlobalProps("document", "localStorage", "getComputedStyle", "MutationObserver");
 
     const storage = new Map();
     let currentTheme = "dark";
@@ -10277,10 +10790,7 @@ test("[LP-0836] openWorkspacePreviewWindow 经 normalizeWorkspacePreview 前置�
       );
     } finally {
       runtimeMod.resetPreviewAppearanceObserverForTest?.();
-      globalThis.document = origDoc;
-      globalThis.localStorage = origStorage;
-      globalThis.getComputedStyle = origGetComputedStyle;
-      globalThis.MutationObserver = origMutationObserver;
+      restorePreviewGlobals();
     }
   });
 });
@@ -10305,12 +10815,27 @@ test("[LP-0599] Goal 草稿恢复判等忽略 quotes[].id 与 goalMode 归一化
       quotes: [{ id: "q-rec-599", text: "引用正文599", label: "引用1" }],
     };
     assert.equal(modelHelpers.areDraftContentsEqual(a, b), true, "LP-0599：语义相同仅 quotes[].id 不同时 areDraftContentsEqual 必须返回 true，不误报草稿冲突");
-    const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    const restoreBlock = rootSrc.slice(rootSrc.indexOf("onRestoreDraft: record =>"), rootSrc.indexOf("onRestoreDraft: record =>") + 1600);
-    assert.match(restoreBlock, /scheduledAtMs/, "LP-0599：onRestoreDraft 须保留 record.draft.scheduledAtMs");
-    assert.match(restoreBlock, /queueInsertBeforeIds/, "LP-0599：onRestoreDraft 须保留 record.draft.queueInsertBeforeIds");
-    assert.match(restoreBlock, /permissionMode/, "LP-0599：onRestoreDraft 须保留 record.draft.permissionMode");
-    assert.match(restoreBlock, /permissionBackend/, "LP-0599：onRestoreDraft 须保留 record.draft.permissionBackend");
+    const rootAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx").program;
+    let restoreNextDraftInit = null;
+    walkAst(rootAst, node => {
+      if (!restoreNextDraftInit && node.type === "Property" && node.key?.name === "onRestoreDraft") {
+        restoreNextDraftInit = getVarInit(node.value, "nextDraft");
+      }
+    });
+    assert.ok(restoreNextDraftInit && restoreNextDraftInit.type === "ObjectExpression", "LP-0599：onRestoreDraft 须构造 nextDraft 对象");
+    const hasDraftField = fieldName =>
+      (restoreNextDraftInit.properties ?? []).some(prop => {
+        if (prop.type === "Property" && !prop.computed && (prop.key?.name === fieldName || prop.key?.value === fieldName)) return true;
+        if (prop.type === "SpreadElement") {
+          const unwrapped = unwrapTsExpr(prop.argument);
+          if (unwrapped?.type === "ConditionalExpression") return Boolean(getObjectProp(unwrapped.consequent, fieldName));
+        }
+        return false;
+      });
+    assert.equal(hasDraftField("scheduledAtMs"), true, "LP-0599：onRestoreDraft 须保留 record.draft.scheduledAtMs");
+    assert.equal(hasDraftField("queueInsertBeforeIds"), true, "LP-0599：onRestoreDraft 须保留 record.draft.queueInsertBeforeIds");
+    assert.equal(hasDraftField("permissionMode"), true, "LP-0599：onRestoreDraft 须保留 record.draft.permissionMode");
+    assert.equal(hasDraftField("permissionBackend"), true, "LP-0599：onRestoreDraft 须保留 record.draft.permissionBackend");
   });
 });
 
@@ -10452,4 +10977,10 @@ test("全局 Tooltip 原生 title 抑制回归：@elves/ui Tooltip 底座统一�
     /id="connection-state"[\s\S]{0,260}title=\{connectionRttDescription\}/,
     "#connection-state 已包裹 Tooltip 与 aria-label，不得再挂载冗余静态 title",
   );
+});
+
+// 必须置于文件末尾（所有顶层 await 与 test() 之后），防止 --test-name-pattern 过滤时提前触发关闭钩子。
+test.after(async () => {
+  sharedShellSsrPromise = null;
+  await sharedShellSsrLoader.closeSsr();
 });

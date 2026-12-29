@@ -39,6 +39,7 @@ import {
 } from "../assets/harness/features/composer/file-mentions.js";
 import { normalizeQuoteInput, sameQuoteSignature, serializeQuotesPayload } from "../assets/harness/features/quotes/model.js";
 import { Marked, Renderer, marked } from "marked";
+import { findCalls, getMemberPath, getPropertyKeyName, hasAstNode, parseTsxFile, stripModuleSyntaxWithAst, unwrapTsExpr } from "./harness-ast.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -1335,13 +1336,16 @@ async function loadTsxModule(relPath, scope, exportNames) {
     lang: "tsx",
     jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
   });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
-    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
-  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
+  const { code: bodyCode, exported } = stripModuleSyntaxWithAst(transformed.code, fullPath);
+  const returnExpr = `{ ${exportNames
+    .map(name => {
+      const local = exported.get(name) ?? name;
+      return `${name}: typeof ${local} !== "undefined" ? ${local} : undefined`;
+    })
+    .join(", ")} }`;
   const keys = Object.keys(scope);
-  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
+  const sourceUrl = `${pathToFileURL(fullPath).href}?elvesVirtualTsx=1`;
+  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};\n//# sourceURL=${sourceUrl}`);
   return factory(...keys.map(k => scope[k]));
 }
 
@@ -3818,24 +3822,76 @@ test("LP-0297：WSL/mnt 路径展开首帧引用、workspaceFileCapabilities 开
   assert.equal(apiCalls.length, 1, "缓存命中后 0ms 同步弹出不再发包");
   assert.equal(openedMenus.length, 2);
 
-  // 5) 源码接线校验：localFileMenuController / markdown.ts / MarkdownView.tsx / WorkspaceRootApp.tsx
-  const ctrlSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/localFileMenuController.tsx"), "utf8");
-  assert.match(ctrlSrc, /workspaceFileCapabilities/, "useLocalFileContextMenu 须接入 workspaceFileCapabilities 开关");
-  assert.match(ctrlSrc, /fileMentionDir/, "buildMenuOptionsForCapabilities 须识别触发器 data-file-mention-dir 标记");
-  const mdSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/markdown.ts"), "utf8");
-  assert.match(mdSrc, /getMenuOptions\(path,\s*line,\s*link\)/, "markdown.ts 须向 getMenuOptions 透传 link 触发节点");
-  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /workspaceFileCapabilities:\s*authState\.capabilities\.workspaceFileCapabilities\s*===\s*true/,
-    "WorkspaceRootApp 须透传 workspaceFileCapabilities",
+  // 5) AST 接线校验：localFileMenuController / markdown.ts / WorkspaceRootApp.tsx / MarkdownView.tsx（防注释误匹配与排版脆弱性）
+  const ctrlAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/localFileMenuController.tsx"));
+  assert.equal(
+    hasAstNode(ctrlAst.program, node => node.type === "Identifier" && node.name === "workspaceFileCapabilities"),
+    true,
+    "useLocalFileContextMenu 须接入 workspaceFileCapabilities 开关",
   );
-  assert.match(rootSrc, /onQuoteFileMention:\s*\(quotePath,\s*isDir,\s*sourceProjectId\)/, "WorkspaceRootApp onQuoteFileMention 须接收并透传 sourceProjectId");
+  assert.equal(
+    hasAstNode(
+      ctrlAst.program,
+      node => (node.type === "Identifier" && node.name === "fileMentionDir") || (node.type === "Literal" && node.value === "data-file-mention-dir"),
+    ),
+    true,
+    "buildMenuOptionsForCapabilities 须识别触发器 data-file-mention-dir 标记",
+  );
+
+  const mdAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/markdown.ts"));
+  const menuOptionCalls = findCalls(mdAst.program, callee => Boolean(callee && callee.endsWith("getMenuOptions")));
+  assert.equal(
+    menuOptionCalls.some(call => call.arguments?.length >= 3 && call.arguments[2]?.type === "Identifier" && call.arguments[2].name === "link"),
+    true,
+    "markdown.ts 须向 getMenuOptions 透传 link 触发节点",
+  );
+
+  const rootAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  assert.equal(
+    hasAstNode(rootAst.program, node => {
+      if (node.type !== "Property" || getPropertyKeyName(node.key, node.computed, true) !== "workspaceFileCapabilities") return false;
+      const val = unwrapTsExpr(node.value);
+      return (
+        val?.type === "BinaryExpression" &&
+        val.operator === "===" &&
+        unwrapTsExpr(val.right)?.type === "Literal" &&
+        unwrapTsExpr(val.right)?.value === true &&
+        (getMemberPath(val.left) || "").endsWith(".capabilities.workspaceFileCapabilities")
+      );
+    }),
+    true,
+    "WorkspaceRootApp 须严格按 === true 透传 workspaceFileCapabilities",
+  );
+  assert.equal(
+    hasAstNode(rootAst.program, node => {
+      if (node.type !== "Property" || getPropertyKeyName(node.key, node.computed, true) !== "onQuoteFileMention") return false;
+      const fn = unwrapTsExpr(node.value);
+      const isFn = fn && (fn.type === "ArrowFunctionExpression" || fn.type === "FunctionExpression");
+      return Boolean(isFn && fn.params?.length >= 3 && fn.params[2]?.type === "Identifier" && fn.params[2].name === "sourceProjectId");
+    }),
+    true,
+    "WorkspaceRootApp onQuoteFileMention 须接收并透传 sourceProjectId",
+  );
+
   // 第二轮回归（LP-0297）：MarkdownView createInlineChipSvgIcon 不得对 SVGElement 写入只读 className（真实浏览器抛 TypeError 导致渲染目录芯片整页白屏）
-  const mdViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
-  const svgIconFnMatch = mdViewSrc.match(/function createInlineChipSvgIcon[\s\S]*?\n\}/);
-  assert.ok(svgIconFnMatch, "MarkdownView.tsx 须包含 createInlineChipSvgIcon");
-  assert.doesNotMatch(svgIconFnMatch[0], /svg\.className\s*=/, "LP-0297：SVGElement.className 为只读 getter，须仅使用 setAttribute('class', className)");
+  const mdViewAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"));
+  let svgIconFn = null;
+  hasAstNode(mdViewAst.program, node => {
+    if (node.type === "FunctionDeclaration" && node.id?.name === "createInlineChipSvgIcon") {
+      svgIconFn = node;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(svgIconFn, "MarkdownView.tsx 须包含 createInlineChipSvgIcon");
+  const assignsSvgClassName = hasAstNode(
+    svgIconFn.body,
+    node =>
+      node.type === "AssignmentExpression" &&
+      node.left?.type === "MemberExpression" &&
+      getPropertyKeyName(node.left.property, node.left.computed, true) === "className",
+  );
+  assert.equal(assignsSvgClassName, false, "LP-0297：SVGElement.className 为只读 getter，须仅使用 setAttribute('class', className)");
 });
 
 // LP-0608（搬自 6072e9be6 assets/harness/features/local-files.js:24-62, 170-180, 906-930）：

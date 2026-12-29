@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
 import { addDualMock, addSharedEventSyncAndHistoryMocks, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
+import { compactRustCode } from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -182,8 +183,25 @@ test("需求原例与核心防挤压规则 + 九态分层边界（isRecentPriori
   assert.deepEqual(s1.order, ["t2", "t3", "t4", "t6", "t1", "t5"]);
 
   // 2) 需求原例：第 3 项 t4 在待处理层内从未读变执行中/等待审批/异常（仍 pending=true）-> 绝不挤压前置未读 t2、t3！
-  const s2 = listMod.reconcileRecentPriorityStatusState(s1, baseIds, pending1);
-  assert.deepEqual(s2.order, ["t2", "t3", "t4", "t6", "t1", "t5"], "待处理层内状态变化不得挤压前置未读会话");
+  let s2 = s1;
+  for (const [label, t4Patch] of [
+    ["执行中", { active: true }],
+    ["等待审批", { waiting: true }],
+    ["异常", { sideThreadAttention: { error: true } }],
+  ]) {
+    const threads2 = [
+      makePriorityThread("t1", { now }),
+      makePriorityThread("t2", { now, unread: true }),
+      makePriorityThread("t3", { now, unread: true }),
+      makePriorityThread("t4", { now, ...t4Patch }),
+      makePriorityThread("t5", { now }),
+      makePriorityThread("t6", { now, unread: true }),
+    ];
+    const pending2 = new Map(threads2.map(t => [t.id, listMod.isRecentPriorityPendingState(t)]));
+    assert.equal(pending2.get("t4"), true, `t4 切为${label}后仍须属于待处理层`);
+    s2 = listMod.reconcileRecentPriorityStatusState(s2, baseIds, pending2);
+    assert.deepEqual(s2.order, ["t2", "t3", "t4", "t6", "t1", "t5"], `待处理层内 t4 切为${label}不得挤压前置未读会话`);
+  }
 
   // 3) 第 1 项 t2 状态消除 -> 沉入已消除层顶部（t1 之前），后置项自然前移补位
   const pending3 = new Map(pending1);
@@ -616,33 +634,30 @@ test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统
     readFile(new URL("../crates/elves-harness/src/antigravity/turn_dispatch.rs", import.meta.url), "utf8"),
     readFile(new URL("../crates/elves-harness/src/session_command_guard.rs", import.meta.url), "utf8"),
   ]);
-  assert.equal(codexCommands.includes('"priorityRead"'), false, "Codex 主会话 markRead 不得继续发 priorityRead 绕过前端 5 秒防重复刷新");
-  assert.match(codexCommands, /"method":"remote\/sidebarChanged","params":\{"threadId":id,"reason":"read"\}/);
-  assert.match(
-    codexCommands,
-    /"method":\s*"remote\/sidebarChanged",\s*"params":\s*\{\s*"threadId":\s*id,\s*"reason":\s*"unread"\s*\}/,
-    "Codex 主会话 markUnread 必须广播 reason=unread",
-  );
-  assert.match(
-    codexCommands,
-    /"method":"remote\/sidebarChanged","params":\{"threadId":parent,"reason":"sideRead"\}/,
+  // 复用线性 O(N) Rust 词法空白/标点压缩器（零引号奇偶翻转），保留完整跨端事件口径守卫
+  const cc = compactRustCode(codexCommands);
+  const cs = compactRustCode(codexSides);
+  const cl = compactRustCode(claudeCommands);
+  const agy = compactRustCode(agyDispatch);
+  const guard = compactRustCode(commandGuard);
+
+  assert.equal(cc.includes('"priorityRead"'), false, "Codex 主会话 markRead 不得继续发 priorityRead 绕过前端 5 秒防重复刷新");
+  assert.ok(cc.includes('"method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}'), "Codex 主会话 markRead 必须广播 reason=read");
+  assert.ok(cc.includes('"method":"remote/sidebarChanged","params":{"threadId":id,"reason":"unread"}'), "Codex 主会话 markUnread 必须广播 reason=unread");
+  assert.ok(
+    cc.includes('"method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}'),
     "Codex 持久侧边 markRead 必须与临时侧边、Antigravity 侧边一致向父会话广播 reason=sideRead",
   );
-  assert.match(
-    codexSides,
-    /projection\.priority_runtime_changed\(\);/,
+  assert.ok(
+    cs.includes("projection.priority_runtime_changed();"),
     "Codex 临时侧边 markRead 清除未读后须推进 priority_runtime_changed 防止并发读取漏算清除资格",
   );
+  assert.match(cl, /change_if_changed[\s\S]*if !c\.unread\{return Ok\(\(\(\),false\)\);/, "Claude markRead 须在写锁内二次复核未读态实现并发幂等短路");
+  assert.ok(cl.includes("metadata_sidebar_reason(action)"), "Claude 须复用 metadata_sidebar_reason(action)");
+  assert.ok(agy.includes('"params":{"threadId":parent_id,"reason":"sideRead"}'), "Antigravity 侧边 markRead 须广播 reason=sideRead");
+  assert.ok(agy.includes("metadata_sidebar_reason(action)"), "Antigravity 须复用 metadata_sidebar_reason(action)");
   assert.match(
-    claudeCommands,
-    /change_if_changed[\s\S]*if !c\.unread \{[\s\S]*return Ok\(\(\(\), false\)\);/,
-    "Claude markRead 须在写锁内二次复核未读态实现并发幂等短路",
-  );
-  assert.match(claudeCommands, /metadata_sidebar_reason\(action\)/);
-  assert.match(agyDispatch, /"params":\s*\{\s*"threadId":\s*parent_id,\s*"reason":\s*"sideRead"\s*\}/);
-  assert.match(agyDispatch, /metadata_sidebar_reason\(action\)/);
-  assert.match(
-    commandGuard,
+    guard,
     /"markRead"\s*=>\s*"read"[\s\S]*"markUnread"\s*=>\s*"unread"[\s\S]*_\s*=>\s*"metadata"/,
     "Claude 与 Antigravity 共享的 metadata_sidebar_reason 必须统一输出 read / unread / metadata",
   );

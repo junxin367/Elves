@@ -39,6 +39,7 @@ import { localFileReference, normalizeWorkspaceRelativePath } from "../assets/ha
 import { escapeHtml, formatDurationMs } from "../assets/harness/format.js";
 import { sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { canonicalSkillPathKey, decodeLocalSkillUri, isOpenableSkillPath, normalizeSkillFilePath } from "../assets/harness/skill-path.js";
+import { findJsxOpenings, getJsxClassTokens, getJsxStaticAttrText, parseTsxFile } from "./harness-ast.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { createFakeIndexedDb as createP0FakeIndexedDb, ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -2535,6 +2536,7 @@ test("[R1-P0] protocol/session/related.ts：关联会话缺失错误区分（临
       );
       assert.equal(relatedMod.isMissingThreadError({ code: 410, readThreadId: "side-ephemeral-1", message: "gone" }, "side-ephemeral-1"), true);
       assert.equal(relatedMod.isMissingThreadError({ code: 401, readThreadId: "side-ephemeral-1", message: "unauthorized" }, "side-ephemeral-1"), false);
+      assert.equal(relatedMod.isMissingThreadError({ code: 403, readThreadId: "side-ephemeral-1", message: "forbidden" }, "side-ephemeral-1"), false);
       assert.equal(relatedMod.isMissingThreadError({ code: 500, readThreadId: "side-ephemeral-1", message: "internal" }, "side-ephemeral-1"), false);
 
       // 2) 持久侧边遇到瞬态 503 不误判过期，但 Antigravity 永久删除 404 收敛回父会话
@@ -3384,10 +3386,13 @@ test("[R1-P1] ARCH-007：#notice 与 Toast 桌面/移动端安全区回退及代
   assert.ok(desktopTopRule, "workspace-islands.css 必须保留桌面端 Toast 顶部安全区 max(24px, calc(12px + var(--safe-area-top, 0px)))");
   assert.ok(mobileTopRule, "workspace-islands.css 必须保留移动端断点 Toast 顶部安全区 max(16px, calc(10px + var(--safe-area-top, 0px)))");
 
-  // 3) @elves/ui Toast.tsx 真源锁定 760px 移动端安全区断点
-  const toastSrc = await readFile(resolve(REPO_ROOT, "packages/elves-ui/src/primitives/Toast.tsx"), "utf8");
-  assert.match(toastSrc, /top-\[max\(24px,calc\(12px\+var\(--safe-area-top,0px\)\)\)\]/);
-  assert.match(toastSrc, /max-\[760px\]:top-\[max\(16px,calc\(10px\+var\(--safe-area-top,0px\)\)\)\]/);
+  // 3) @elves/ui Toast.tsx 真源锁定 760px 移动端安全区断点（AST 读取 viewport 节点的 className token，免疫类名重排与格式化）
+  const toastAst = parseTsxFile(resolve(REPO_ROOT, "packages/elves-ui/src/primitives/Toast.tsx"));
+  const viewportDiv = findJsxOpenings(toastAst.program, "div").find(el => getJsxStaticAttrText(el, "data-toast-viewport") === "true");
+  assert.ok(viewportDiv, "Toast.tsx 必须包含 data-toast-viewport='true' 视口容器");
+  const viewportClasses = getJsxClassTokens(viewportDiv);
+  assert.ok(viewportClasses.has("top-[max(24px,calc(12px+var(--safe-area-top,0px)))]"), "Toast.tsx 须包含桌面端安全区 top token");
+  assert.ok(viewportClasses.has("max-[760px]:top-[max(16px,calc(10px+var(--safe-area-top,0px)))]"), "Toast.tsx 须包含 760px 移动端安全区 top token");
 
   // 4) 代理管理器 Tailwind v4 首个 @layer 层序声明
   const mgmtStylesSrc = await readFile(resolve(REPO_ROOT, "apps/elves-management/src/styles.css"), "utf8");
@@ -4559,13 +4564,18 @@ test("[LP-0246] 提示词优化：recentContext、写入受限、切授权不携
   assert.equal(fgDraft.text, "原提示词长一点");
   assert.equal(fgDraft.skills[0]._offset, 7);
 
-  // 4) 切授权域后：迟到结果绝不写回新授权后台草稿，且取消绝不携带新凭据发送 cancelPromptOptimize
+  // 4) 切授权域后：syncView/cancel/dispose 取消旧授权在途请求均绝不携带新凭据发送 cancelPromptOptimize，且迟到结果绝不写回新授权后台草稿
   const runAuth = mainRunner.trigger();
   await Promise.resolve();
   assert.equal(optCalls.length, 3);
   currentScope = "scope-b";
   currentDevice = "dev-b";
   persistedBg.set("thread-a", { text: "新授权草稿", skills: [], fileMentions: [], inlineQuotes: [] });
+  mainRunner.syncView();
+  assert.equal(mainRunner.getViewState().status, "idle", "切授权后 syncView 必须丢弃旧在途状态并回到 idle");
+  assert.equal(cancelCalls.length, 0, "切授权后 syncView 丢弃旧请求时绝不能携带新凭据发送 cancelPromptOptimize");
+  mainRunner.cancel();
+  assert.equal(cancelCalls.length, 0, "切授权后调用 cancel 绝不能携带新凭据发送 cancelPromptOptimize");
   pendingResolvers[2]({ status: "completed", requestId: optCalls[2].requestId, text: "旧授权迟到结果", totalTokens: 99 });
   await runAuth;
   assert.equal(persistedBg.get("thread-a")?.text, "新授权草稿", "切授权后迟到结果绝不能写回后台草稿");
@@ -5163,6 +5173,72 @@ test("[LP-0485] 切实例自动转内联前先同步附件禁用态，禁用时�
   assert.equal(disabledRes.changed, false);
   assert.equal(disabledRes.note, "");
   assert.equal(fetchCount, 0, "附件禁用态下 inlineStagedImages 不得发起网络读取");
+
+  // 启用态：允许自动转内联，合法暂存图成功转为 inline image，超限暂存图保留原图并给出准确提示
+  assert.equal(
+    attMod.canInlineStagedImages({
+      attachments: [validStaged],
+      unifiedStagedInputs: false,
+      isDisabled: false,
+      canStageImages: false,
+      canReadDesktopImages: true,
+    }),
+    true,
+    "附件启用态且非统一暂存时 canInlineStagedImages 必须返回 true",
+  );
+  const png1x1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const prevCreateImageBitmap = globalThis.createImageBitmap;
+  const prevFileReader = globalThis.FileReader;
+  globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+  globalThis.FileReader = class MockFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then(
+        buf => {
+          this.result = `data:${blob.type || "image/png"};base64,${Buffer.from(buf).toString("base64")}`;
+          this.onload?.();
+        },
+        err => {
+          this.onerror?.(err);
+        },
+      );
+    }
+  };
+  try {
+    let inlineFetchCount = 0;
+    const inlineMockFetch = async () => {
+      inlineFetchCount += 1;
+      return {
+        ok: true,
+        headers: new Headers({ "Content-Type": "image/png" }),
+        blob: async () => new Blob([png1x1], { type: "image/png" }),
+      };
+    };
+    const enabledRes = await attMod.inlineStagedImages([validStaged], { isDisabled: false, fetchImpl: inlineMockFetch });
+    assert.equal(enabledRes.changed, true, "启用态合法暂存图必须成功转为内联图");
+    assert.equal(inlineFetchCount, 1, "启用态转换应触发 1 次暂存图读取");
+    assert.equal(enabledRes.nextAttachments[0]?.kind, "image");
+    assert.match(enabledRes.nextAttachments[0]?.dataUrl || "", /^data:image\/png;base64,/);
+    assert.equal(enabledRes.note, "");
+
+    const oversizedStaged = {
+      ...validStaged,
+      id: "staged-485-big",
+      name: "大图.png",
+      sizeBytes: 5 * 1024 * 1024 + 1,
+      staged: { id: "00000000-0000-4000-8000-000000000486", index: 0, entries: 1 },
+    };
+    const mixedRes = await attMod.inlineStagedImages([validStaged, oversizedStaged], { isDisabled: false, fetchImpl: inlineMockFetch });
+    assert.equal(mixedRes.changed, true, "混合列表中合法暂存图仍应转内联");
+    assert.equal(mixedRes.nextAttachments[0]?.kind, "image");
+    assert.equal(mixedRes.nextAttachments[1]?.kind, "staged-image", "超限暂存图必须保留原图");
+    assert.match(mixedRes.note, /大图\.png：单张图片不能超过 5 MiB/);
+    assert.match(mixedRes.note, /原图已保留/);
+  } finally {
+    if (prevCreateImageBitmap === undefined) delete globalThis.createImageBitmap;
+    else globalThis.createImageBitmap = prevCreateImageBitmap;
+    if (prevFileReader === undefined) delete globalThis.FileReader;
+    else globalThis.FileReader = prevFileReader;
+  }
 });
 
 // ---------------------------------------------------------------------------

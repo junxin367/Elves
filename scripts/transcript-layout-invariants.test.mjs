@@ -867,6 +867,7 @@ const INSTALL_PROBE_EXPR = `(() => {
           }
         }
         if (drift !== null) {
+          this.stats.anchorSamples += 1;
           // S2（最后创建的 ResizeObserver）位于执行器 RO 之后、浏览器绘制之前，代表实际绘制到屏幕上的锚点误差；
           // S1（rAF）位于 CSS 过渡推进之后、ResizeObserver 之前，此处单独记录预 RO 参考值。
           if (source === "ro") {
@@ -904,6 +905,8 @@ const INSTALL_PROBE_EXPR = `(() => {
       this.stats = {
         rafFrames: 0,
         roSamples: 0,
+        anchorSamples: 0,
+        anchorCaptured: false,
         maxAbsGap: 0,
         worstGap: null,
         maxAnchorDrift: 0,
@@ -924,11 +927,15 @@ const INSTALL_PROBE_EXPR = `(() => {
             this.centerNode = capCenter.node;
             this.centerOffset = capCenter.offset;
             this.centerInitialY = capCenter.initialY;
+            this.stats.anchorCaptured = true;
           }
         }
         const cap = this.captureReadingRowAnchor();
         this.anchorRowId = cap ? cap.rowId : null;
         this.anchorInitialTopOffset = cap ? cap.topOffset : 0;
+        if (!this.useCenterAnchor && this.anchorRowId) {
+          this.stats.anchorCaptured = true;
+        }
       }
       const scroller = this.getScrollEl();
       const list = this.getListEl();
@@ -987,6 +994,9 @@ const INSTALL_PROBE_EXPR = `(() => {
       const out = {
         rafFrames: this.stats.rafFrames,
         roSamples: this.stats.roSamples,
+        anchorCaptured: this.stats.anchorCaptured,
+        anchorSamples: this.stats.anchorSamples,
+        finalAnchorMatched: this.mode !== "reading" ? true : false,
         maxAbsGap: Number(this.stats.maxAbsGap.toFixed(2)),
         worstGap: this.stats.worstGap,
         maxAnchorDrift: Number(Math.max(this.stats.maxAnchorDrift, finalAnchorDrift).toFixed(2)),
@@ -998,6 +1008,13 @@ const INSTALL_PROBE_EXPR = `(() => {
         distinctWidths: this.stats.widthsSeen.size,
         residualFrozen,
       };
+      if (this.mode === "reading" && scroller && list) {
+        if (this.useCenterAnchor && this.centerNode && this.centerNode.isConnected) {
+          out.finalAnchorMatched = true;
+        } else if (!this.useCenterAnchor && this.anchorRowId && list.querySelector(':scope > [data-row-id="' + this.anchorRowId + '"]')) {
+          out.finalAnchorMatched = true;
+        }
+      }
       this.stats = null;
       return out;
     },
@@ -1119,14 +1136,23 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
       }
     };
 
-    const assertMotionMetrics = (label, mode, report, requireFrames = true) => {
+    const assertMotionMetrics = (label, mode, report, requireFrames = true, { expectWidthChange = false, requireRoSamples = true } = {}) => {
       console.log(`[T1] ${label}: ${JSON.stringify(report)}`);
       if (requireFrames) {
         assert.ok(report.rafFrames >= 5, `${label} 动画至少需采到 5 帧，实测 ${report.rafFrames}`);
       }
+      if (requireRoSamples) {
+        assert.ok(report.roSamples > 0, `${label} ResizeObserver 采样数必须 > 0，实测 ${report.roSamples}`);
+      }
+      if (expectWidthChange) {
+        assert.ok(report.distinctWidths > 1, `${label} 容器宽度变化场景必须观察到多个宽度，实测 ${report.distinctWidths}`);
+      }
       assert.equal(report.residualFrozen, 0, `${label} 结束后不得残留冻结类`);
       assert.ok(report.maxAbsGap <= 0.5, `${label} 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
       if (mode === "reading") {
+        assert.equal(report.anchorCaptured, true, `${label} 阅读模式必须成功捕获初始锚点`);
+        assert.equal(report.finalAnchorMatched, true, `${label} 结束时阅读锚点必须仍命中，不得因断连伪造 0 漂移`);
+        assert.ok(report.anchorSamples > 0, `${label} 阅读模式必须采到至少 1 次锚点样本`);
         assert.ok(report.maxAnchorDrift < 2, `${label} 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
       } else {
         assert.ok(report.maxBottomDist <= 1, `${label} 跟随模式离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
@@ -1160,7 +1186,7 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
       await waitFrames(4);
       const report = await cdp.eval(`window.__t1Probe.stop()`);
       await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
-      assertMotionMetrics(label, mode, report, true);
+      assertMotionMetrics(label, mode, report, true, { expectWidthChange: true, requireRoSamples: true });
     };
 
     await t.test("场景 A（1920/880，跟随）：展开标签栏", async () => {
@@ -1215,18 +1241,31 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
           };
           const activitySummary = pickVisible(".activity-summary");
           const editedToggle = pickVisible('[data-role="edited-files-toggle-more"]');
-          const ops = { activity: Boolean(activitySummary), edited: Boolean(editedToggle) };
+          const readActivityOpen = el => el?.closest("details")?.open ?? el?.getAttribute("aria-expanded");
+          const readEditedState = el => el?.getAttribute("aria-expanded") ?? el?.textContent?.trim() ?? "";
+          const ops = {
+            activity: Boolean(activitySummary),
+            edited: Boolean(editedToggle),
+            activityStates: [],
+            editedStates: [],
+          };
           if (activitySummary) {
+            ops.activityStates.push(readActivityOpen(activitySummary));
             activitySummary.click();
             await wait();
+            ops.activityStates.push(readActivityOpen(activitySummary));
             activitySummary.click();
             await wait();
+            ops.activityStates.push(readActivityOpen(activitySummary));
           }
           if (editedToggle) {
+            ops.editedStates.push(readEditedState(editedToggle));
             editedToggle.click();
             await wait();
+            ops.editedStates.push(readEditedState(editedToggle));
             editedToggle.click();
             await wait();
+            ops.editedStates.push(readEditedState(editedToggle));
           }
           return ops;
         })()`);
@@ -1235,9 +1274,17 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
         console.log(`[T1] G-${mode}: ${JSON.stringify({ clicked, ...report })}`);
         assert.equal(clicked.activity, true, `G-${mode} 视口内应能点击活动分组`);
         assert.equal(clicked.edited, true, `G-${mode} 视口内应能点击已编辑文件展开/收起`);
+        assert.notEqual(clicked.activityStates[1], clicked.activityStates[0], `G-${mode} 活动分组首次点击必须实际切换展开/收起态`);
+        assert.equal(clicked.activityStates[2], clicked.activityStates[0], `G-${mode} 活动分组二次点击必须恢复原展开/收起态`);
+        assert.notEqual(clicked.editedStates[1], clicked.editedStates[0], `G-${mode} 已编辑文件卡片首次点击必须实际切换展开/收起态`);
+        assert.equal(clicked.editedStates[2], clicked.editedStates[0], `G-${mode} 已编辑文件卡片二次点击必须恢复原展开/收起态`);
         assert.equal(report.residualFrozen, 0, `G-${mode} 结束后不得残留冻结类`);
         assert.ok(report.maxAbsGap <= 0.5, `G-${mode} 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
-        if (mode === "follow") {
+        if (mode === "reading") {
+          assert.equal(report.anchorCaptured, true, `G-${mode} 阅读模式必须捕获锚点`);
+          assert.equal(report.finalAnchorMatched, true, `G-${mode} 结束时锚点必须仍命中`);
+          assert.ok(report.maxAnchorDrift < 2, `G-${mode} 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
+        } else {
           assert.ok(report.maxBottomDist <= 1, `G-${mode} 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
         }
       });

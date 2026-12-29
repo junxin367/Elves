@@ -18,6 +18,7 @@ import { buildVirtualWorkspaceFixtureRoutes } from "./fixtures/logic-parity-test
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
+import { findAstNodes, findJsxOpenings, getJsxAttr, getMemberPath, parseTsxFile, unwrapTsExpr, walkAst } from "./harness-ast.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -7613,12 +7614,45 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
     const forkWhenDisabled = await cdp.eval(`document.querySelectorAll('#lp0561-host [aria-label="分支到新聊天"]').length`);
     assert.equal(forkWhenDisabled, 0, "pane.capabilities.allowFork=false 时必须屏蔽助手回复的「分支到新聊天」入口");
 
-    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
-    assert.doesNotMatch(
-      rootSrc,
-      /historyError:\s*!creating\s*&&\s*selectedThreadId\s*&&\s*threadLoadError\?\.threadId\s*===\s*selectedThreadId\s*&&\s*transcriptItems\.length\s*===\s*0/,
-      "WorkspaceRootApp 已有消息时不得屏蔽 historyError 透传",
-    );
+    // LP-0561：经 AST 校验 WorkspaceRootApp 传递 historyError 时不以 transcriptItems.length === 0 屏蔽错误透传
+    const rootAst = parseTsxFile(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"));
+    const mainHistoryErrorProps = [];
+    walkAst(rootAst.program, node => {
+      if (node.type !== "Property" || node.computed || node.key?.type !== "Identifier" || node.key.name !== "historyError") return;
+      const val = unwrapTsExpr(node.value);
+      if (val?.type === "ConditionalExpression") mainHistoryErrorProps.push(val);
+    });
+    assert.ok(mainHistoryErrorProps.length >= 1, "WorkspaceRootApp 必须存在条件透传 historyError 的主面板属性");
+    for (const cond of mainHistoryErrorProps) {
+      const gatesOnEmptyTranscript = Boolean(
+        findAstNodes(
+          cond.test,
+          n =>
+            n.type === "BinaryExpression" &&
+            n.operator === "===" &&
+            getMemberPath(n.left)?.endsWith("transcriptItems.length") &&
+            n.right?.type === "Literal" &&
+            n.right.value === 0,
+        ).length ||
+          findAstNodes(
+            cond.test,
+            n =>
+              n.type === "BinaryExpression" &&
+              n.operator === "===" &&
+              getMemberPath(n.right)?.endsWith("transcriptItems.length") &&
+              n.left?.type === "Literal" &&
+              n.left.value === 0,
+          ).length,
+      );
+      assert.equal(gatesOnEmptyTranscript, false, "WorkspaceRootApp 已有消息时不得以 transcriptItems.length === 0 屏蔽 historyError 透传");
+      const hasErrorSource = Boolean(
+        findAstNodes(cond.consequent, n => {
+          const p = getMemberPath(n);
+          return Boolean(p && (p.endsWith(".message") || p.endsWith(".historyError")));
+        }).length,
+      );
+      assert.equal(hasErrorSource, true, "WorkspaceRootApp historyError 分支必须透传错误消息或 threadSlice.historyError");
+    }
   });
 });
 
@@ -7785,11 +7819,14 @@ describe("LPK-pane-goal-01", () => {
     assert.equal(protoCheck.okRes, true);
     assert.deepEqual(protoCheck.busyTrace, [true, false], "删除提交期间必须置忙态并在结束后释放");
     assert.equal(protoCheck.confirmArgs[0]?.title, "删除目标");
-    // LP-0605：SideSessionView 必须透传 activeGoal / threadCapabilities / onReloadGoal，驱动侧边紧凑目标条渲染「停止目标」与待确认回执操作
-    const sideViewSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "reader", "SideSessionView.tsx"), "utf8");
-    assert.match(sideViewSrc, /activeGoal=/, "LP-0605：SideSessionView 必须透传 activeGoal");
-    assert.match(sideViewSrc, /threadCapabilities=/, "LP-0605：SideSessionView 必须透传 threadCapabilities");
-    assert.match(sideViewSrc, /onReloadGoal=/, "LP-0605：SideSessionView 必须透传 onReloadGoal");
+    // LP-0605：经 AST 校验 SideSessionView 向 SideConversationPane 透传 activeGoal / threadCapabilities / onReloadGoal
+    const sideViewAst = parseTsxFile(path.join(WORKSPACE_ROOT, "src", "workspace", "reader", "SideSessionView.tsx"));
+    const sidePaneOpening = findJsxOpenings(sideViewAst.program, "SideConversationPane")[0];
+    assert.ok(sidePaneOpening, "LP-0605：SideSessionView 必须渲染 SideConversationPane");
+    for (const propName of ["activeGoal", "threadCapabilities", "onReloadGoal"]) {
+      const attr = getJsxAttr(sidePaneOpening, propName);
+      assert.ok(attr?.value?.type === "JSXExpressionContainer", `LP-0605：SideSessionView 必须向 SideConversationPane 透传 ${propName}`);
+    }
     assert.equal(protoCheck.confirmArgs[0]?.msg, "删除当前目标？会话消息会保留。");
     assert.equal(protoCheck.apiCalls[0]?.url, "/api/action/updateGoal");
     assert.equal(protoCheck.apiCalls[0]?.payload?.operation, "delete");
@@ -8164,11 +8201,21 @@ describe("LPK-pane-goal-01", () => {
     assert.equal(standaloneCheck.chartState.text, "源码");
     assert.equal(standaloneCheck.modeToggles, 2);
 
-    // 4) C1b-0067: MediaLightboxProps 收敛为单字段 isDiagram（移除冗余 isFlowchart）
-    const lightboxSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "MediaLightbox.tsx"), "utf8");
-    const paneSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "ConversationPane.tsx"), "utf8");
-    assert.doesNotMatch(lightboxSrc, /\bisFlowchart\b/, "MediaLightbox.tsx 应移除冗余 isFlowchart，统一使用 isDiagram");
-    assert.match(paneSrc, /isDiagram=\{interactions\.lightboxState\.isFlowchart\}/, "ConversationPane.tsx 应向 MediaLightbox 传入 isDiagram");
+    // 4) C1b-0067: 经 AST 校验 MediaLightboxProps 收敛为单字段 isDiagram（移除冗余 isFlowchart）
+    const lightboxAst = parseTsxFile(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "MediaLightbox.tsx"));
+    const paneAst = parseTsxFile(path.join(WORKSPACE_ROOT, "src", "workspace", "conversation", "ConversationPane.tsx"));
+    const lightboxHasFlowchart = findAstNodes(lightboxAst.program, n => n.type === "Identifier" && n.name === "isFlowchart");
+    assert.equal(lightboxHasFlowchart.length, 0, "MediaLightbox.tsx 应移除冗余 isFlowchart，统一使用 isDiagram");
+    const mediaLightboxOpening = findJsxOpenings(paneAst.program, "MediaLightbox")[0];
+    assert.ok(mediaLightboxOpening, "ConversationPane.tsx 必须渲染 MediaLightbox");
+    assert.equal(getJsxAttr(mediaLightboxOpening, "isFlowchart"), null, "ConversationPane.tsx 不得再向 MediaLightbox 传递冗余 isFlowchart");
+    const isDiagramAttr = getJsxAttr(mediaLightboxOpening, "isDiagram");
+    assert.ok(isDiagramAttr?.value?.type === "JSXExpressionContainer", "ConversationPane.tsx 必须向 MediaLightbox 传入 isDiagram");
+    const isDiagramPath = getMemberPath(isDiagramAttr.value.expression);
+    assert.ok(
+      isDiagramPath && (isDiagramPath.endsWith(".isFlowchart") || isDiagramPath.endsWith(".isDiagram")),
+      `ConversationPane.tsx isDiagram 属性应透传灯箱流程图标记（实测：${isDiagramPath || isDiagramAttr.value.expression.type}）`,
+    );
   });
 });
 
@@ -9173,18 +9220,53 @@ describe("LPK-p0-dom-catalog-01", () => {
     assert.equal(ui004.find(o => o.label === "极高")?.value, "xhigh", "C2-0015: 底层提交协议值须保持原始英文 xhigh");
 
     // C2-0019 (UI-003): 指针态不误亮蓝框，键盘态展示统一 1px -1px 内描边
-    const ui003 = await session.cdp.eval(`(() => {
+    await session.cdp.eval(`(() => {
       const btn = document.getElementById("lp0085-ui003-btn");
       document.documentElement.setAttribute("data-input-modality", "pointer");
       btn.focus();
-      const pointerOutline = getComputedStyle(btn).outlineStyle;
+    })()`);
+    const ui003Pointer = await session.cdp.eval(`getComputedStyle(document.getElementById("lp0085-ui003-btn")).outlineStyle`);
+    await session.cdp.eval(`(() => {
+      const btn = document.getElementById("lp0085-ui003-btn");
       document.documentElement.setAttribute("data-input-modality", "keyboard");
       btn.blur();
-      btn.focus();
-      return { pointerOutline, hasFocusRingClass: btn.classList.contains("elves-focus-ring") };
     })()`);
+    // 并发启动多无头 Chromium 时先置顶并启用焦点模拟，防止页面未获焦导致 :focus-visible 偶发抖动。
+    await session.cdp.send("Page.bringToFront");
+    await session.cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+    let ui003;
+    try {
+      await session.cdp.eval(`window.focus()`);
+      await session.cdp.send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Shift",
+        code: "ShiftLeft",
+        windowsVirtualKeyCode: 16,
+        nativeVirtualKeyCode: 16,
+      });
+      await session.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16, nativeVirtualKeyCode: 16 });
+      ui003 = await session.cdp.eval(`(() => {
+        const btn = document.getElementById("lp0085-ui003-btn");
+        btn.focus();
+        const cs = getComputedStyle(btn);
+        return {
+          pointerOutline: ${JSON.stringify(ui003Pointer)},
+          hasFocusRingClass: btn.classList.contains("elves-focus-ring"),
+          focusVisible: btn.matches(":focus-visible"),
+          keyboardOutlineStyle: cs.outlineStyle,
+          keyboardOutlineWidth: cs.outlineWidth,
+          keyboardOutlineOffset: cs.outlineOffset,
+        };
+      })()`);
+    } finally {
+      await session.cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+    }
     assert.equal(ui003.pointerOutline, "none", "C2-0019: 指针态点击按钮不得误亮焦点框");
     assert.equal(ui003.hasFocusRingClass, true, "C2-0019: 公共交互控件须统一挂接 .elves-focus-ring 1px 内描边");
+    assert.equal(ui003.focusVisible, true, "C2-0019: 键盘态聚焦后必须命中 :focus-visible");
+    assert.equal(ui003.keyboardOutlineStyle, "solid", "C2-0019: 键盘态 computed outlineStyle 必须为 solid");
+    assert.equal(ui003.keyboardOutlineWidth, "1px", "C2-0019: 键盘态 computed outlineWidth 必须为 1px");
+    assert.equal(ui003.keyboardOutlineOffset, "-1px", "C2-0019: 键盘态 computed outlineOffset 必须为 -1px");
 
     // C2-0036 + C2-0012: 手机宽度 390×844 不启右侧分栏、整页切入侧边递增 bindingEpoch、实时更新后返回父会话递增 epoch 且不残留侧边消息
     await session.setViewport(390, 844, true);
@@ -9622,11 +9704,19 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
       const mountedAfterRelease = Boolean(el.querySelector('[data-row-id="row-5"]'));
       const anchorAfter = anchorId ? Array.from(el.querySelectorAll("[data-index]")).find(n => n.getAttribute("data-row-key") === anchorId) : null;
       const driftPx = anchorAfter ? Math.abs(anchorAfter.getBoundingClientRect().top - anchorTopBefore) : -1;
-      return { pinnedWhileOffscreen, mountedAfterRelease, stDelta: Math.abs(el.scrollTop - stBeforeRelease), driftPx };
+      return {
+        pinnedWhileOffscreen,
+        mountedAfterRelease,
+        stDelta: Math.abs(el.scrollTop - stBeforeRelease),
+        anchorId,
+        anchorFound: Boolean(anchorAfter),
+        driftPx,
+      };
     })()`);
     assert.equal(c1a.pinnedWhileOffscreen, true, `C1a: 编辑行离屏期间必须 Pin 保活: ${JSON.stringify(c1a)}`);
     assert.equal(c1a.mountedAfterRelease, false, `C1a: 取消编辑释放 Pin 后离屏行应被虚拟回收: ${JSON.stringify(c1a)}`);
-    assert.ok(c1a.stDelta <= 2 && c1a.driftPx <= 2, `C1a: 释放 Pin 后视口不得跳变: ${JSON.stringify(c1a)}`);
+    assert.ok(c1a.anchorId && c1a.anchorFound, `C1a: 释放 Pin 后视口锚点必须仍存在，不得因锚点丢失回落 -1 误过: ${JSON.stringify(c1a)}`);
+    assert.ok(c1a.stDelta <= 2 && c1a.driftPx >= 0 && c1a.driftPx <= 2, `C1a: 释放 Pin 后视口不得跳变: ${JSON.stringify(c1a)}`);
 
     // C1b: 模拟编辑提交回退截断后续多轮（40 -> 8），校验 scrollTop 收敛、无白屏空洞且可正常贴底
     const c1b = await session.cdp.eval(`(async () => {

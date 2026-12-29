@@ -297,7 +297,8 @@ test("真实无头 Chromium 验收 TurnPlanCard：5 状态等光学大小、已�
       alias: [
         { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
         { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
-        { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
+        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
+        { find: /^@elves\/ui$/, replacement: path.join(UI_SRC_ROOT, "index.ts") },
       ],
     },
     define: { "process.env.NODE_ENV": '"production"' },

@@ -3,9 +3,85 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
+import {
+  collectClassExprStrings,
+  collectStaticStrings,
+  collectTopLevelConstStrings,
+  findCalls as findAstCalls,
+  findJsxOpenings as findAstJsxOpenings,
+  getExportedNames,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath as getAstMemberPath,
+  getObjProp,
+  getPropertyKeyName,
+  getStaticStringValue,
+  hasAstNode,
+  jsxNameOf,
+  parseTsxFile,
+  unwrapParens,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
+import { loadHarnessCss, loadUiStylesheet, parseCss } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount, maskAccountEmail } from "../assets/harness/format.js";
+
+const tsAstParentsCache = new WeakMap();
+function parseTsxAst(relPath) {
+  const parsed = parseTsxFile(path.join(REPO_ROOT, relPath));
+  let parents = tsAstParentsCache.get(parsed.program);
+  if (!parents) {
+    parents = new WeakMap();
+    walkAst(parsed.program, (node, parent) => {
+      if (parent) parents.set(node, parent);
+    });
+    tsAstParentsCache.set(parsed.program, parents);
+  }
+  return { ...parsed, parents };
+}
+const astNodeText = (ast, node) =>
+  node && typeof node.start === "number" && typeof node.end === "number" ? ast.sourceText.slice(node.start, node.end) : "";
+const getMemberPath = node => (node?.type?.startsWith("JSX") ? jsxNameOf(node) || null : getAstMemberPath(node));
+function getJsxAttrValueNode(openingEl, attrName) {
+  const attr = getJsxAttr(openingEl, attrName);
+  if (!attr) return undefined;
+  if (!attr.value) return true;
+  if (attr.value.type === "JSXExpressionContainer") return unwrapParens(attr.value.expression);
+  return attr.value;
+}
+const getJsxAttrString = (openingEl, attrName) => (getJsxAttr(openingEl, attrName)?.value ? getJsxStaticAttrText(openingEl, attrName) : null);
+const collectStringLiterals = (node, constStrings = null, out = []) => collectStaticStrings(node, constStrings, out);
+const collectConstStrings = ast => collectTopLevelConstStrings(ast.program);
+const findJsxOpenings = (ast, pred) => findAstJsxOpenings(ast?.program ?? ast, pred ? (_name, el) => pred(el) : null);
+const findCalls = (ast, pred) => findAstCalls(ast?.program ?? ast, pred ? (_path, node) => pred(node) : null);
+function hasAncestor(ast, node, pred) {
+  let cur = ast.parents.get(node);
+  while (cur) {
+    if (pred(cur)) return true;
+    cur = ast.parents.get(cur);
+  }
+  return false;
+}
+const isInsideJsxTag = (ast, node, tagName) => hasAncestor(ast, node, anc => anc.type === "JSXElement" && jsxNameOf(anc.openingElement?.name) === tagName);
+const getJsxClassText = (openingEl, constStrings = null) => [...getJsxClassTokens(openingEl, constStrings)].join(" ");
+const hasClassToken = (classText, token) => classText.split(/\s+/).includes(token);
+function hasHtmlClass(html, token) {
+  for (const m of html.matchAll(/\bclass="([^"]*)"/g)) {
+    if (m[1].split(/\s+/).includes(token)) return true;
+  }
+  return false;
+}
+const hasHoverBgToken = classText => /(?:^|\s)(?:\[[^\]]*\]:)?hover:(?:enabled:)?bg-/.test(classText);
+const hasImportName = (ast, sourceValue, importedName) =>
+  (ast.program?.body || []).some(
+    node =>
+      node.type === "ImportDeclaration" &&
+      node.source?.value === sourceValue &&
+      (node.specifiers || []).some(s => s.type === "ImportSpecifier" && (s.imported?.name ?? s.imported?.value) === importedName),
+  );
+const hasExportName = (ast, name) => getExportedNames(ast.program).has(name);
 
 const model = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationModel.ts");
 const viewProjectors = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
@@ -565,179 +641,373 @@ test("$new 单草稿槽：跨项目与跨实例保留正文、芯片与目标/�
 /* ---------- 8. 源码合规守卫（禁 OPT-016 / OPT-020 / Codex App 桥接 / 禁用术语 / dangerouslySetInnerHTML） ---------- */
 
 test("源码合规守卫：核心对话目录满足全部规范与零违规边界", () => {
-  const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
+  const convRelDir = "apps/elves-workspace/src/workspace/conversation";
+  const convDir = path.join(REPO_ROOT, convRelDir);
   const files = readdirSync(convDir).filter(name => name.endsWith(".ts") || name.endsWith(".tsx"));
-
   for (const requiredFile of ["conversationModel.ts", "ActivityGroup.tsx", "ApprovalDock.tsx", "PromptComposer.tsx", "ConversationPane.tsx", "index.ts"]) {
     assert.ok(files.includes(requiredFile), `缺少必备交付文件：${requiredFile}`);
   }
 
-  const combinedSource = files.map(name => readFileSync(path.join(convDir, name), "utf8")).join("\n");
-  const codeOnly = combinedSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-
-  // 1. 严禁出现 dangerouslySetInnerHTML
-  assert.equal(combinedSource.includes("dangerouslySetInnerHTML"), false, "严禁使用 dangerouslySetInnerHTML");
-
-  // 2. 严禁出现尚未定稿的 OPT-016（会话内容搜索）范围外标识（OPT-020 授权弹窗已于 2026-12-24 正式定稿实施）
-  for (const forbidden of ["OPT-016", "会话内容搜索", "会话搜索"]) {
-    assert.equal(codeOnly.includes(forbidden), false, `严禁包含范围外功能标识：${forbidden}`);
+  // 1-4. 全目录 AST 边界扫描：零 dangerouslySetInnerHTML、零 OPT-016、零 Codex App 桥接、零禁用旧术语
+  const forbiddenScope = ["OPT-016", "会话内容搜索", "会话搜索"];
+  const forbiddenBridges = new Set(["cdpBridge", "desktopOwner", "followerIpc", "codexAppBridge", "injectRenderer"]);
+  const forbiddenTerms = ["推理等级", "思考等级", "思路深度"];
+  for (const name of files) {
+    const raw = readFileSync(path.join(convDir, name), "utf8");
+    assert.equal(raw.includes("dangerouslySetInnerHTML"), false, `${name} 严禁使用 dangerouslySetInnerHTML`);
+    for (const term of forbiddenTerms) assert.equal(raw.includes(term), false, `${name} 严禁使用禁用旧术语：${term}`);
+    const ast = parseTsxAst(`${convRelDir}/${name}`);
+    walkAst(ast.program, node => {
+      if (node.type === "Identifier" && forbiddenBridges.has(node.name)) {
+        assert.fail(`${name} 严禁包含 Codex App 桥接代码：${node.name}`);
+      }
+      if (node.type === "MemberExpression" && getMemberPath(node) === "window.codexApp") {
+        assert.fail(`${name} 严禁包含 Codex App 桥接代码：window.codexApp`);
+      }
+      const lit =
+        node.type === "Literal" && typeof node.value === "string"
+          ? node.value
+          : node.type === "TemplateElement"
+            ? (node.value?.cooked ?? "")
+            : node.type === "JSXText"
+              ? node.value
+              : null;
+      if (lit !== null) {
+        for (const f of forbiddenScope) assert.equal(lit.includes(f), false, `${name} 严禁包含范围外功能标识：${f}`);
+        for (const b of forbiddenBridges) assert.equal(lit.includes(b), false, `${name} 严禁包含 Codex App 桥接标识：${b}`);
+      }
+    });
   }
 
-  // 3. 严禁任何 Codex App 桥接逻辑
-  for (const forbiddenBridge of ["cdpBridge", "desktopOwner", "followerIpc", "codexAppBridge", "injectRenderer", "window.codexApp"]) {
-    assert.equal(codeOnly.includes(forbiddenBridge), false, `严禁包含 Codex App 桥接代码：${forbiddenBridge}`);
+  // 5. 核心组件结构契约（AST + CSS 关键帧校验）
+  const paneAst = parseTsxAst(`${convRelDir}/ConversationPane.tsx`);
+  const poolAst = parseTsxAst(`${convRelDir}/MainTranscriptKeepAlivePool.tsx`);
+  const dockAst = parseTsxAst(`${convRelDir}/ApprovalDock.tsx`);
+  const composerAst = parseTsxAst(`${convRelDir}/PromptComposer.tsx`);
+  const controlsAst = parseTsxAst(`${convRelDir}/PromptComposerControls.tsx`);
+  const activityAst = parseTsxAst(`${convRelDir}/ActivityGroup.tsx`);
+  const toolbarAst = parseTsxAst(`${convRelDir}/ComposerToolbarMenus.tsx`);
+  const modelListAst = parseTsxAst(`${convRelDir}/ComposerModelOptionsList.tsx`);
+  const footerAst = parseTsxAst(`${convRelDir}/ComposerFooterBar.tsx`);
+  const bannersAst = parseTsxAst(`${convRelDir}/ComposerBanners.tsx`);
+  const autocompleteAst = parseTsxAst(`${convRelDir}/ComposerAutocompleteMenu.tsx`);
+  const queueAst = parseTsxAst(`${convRelDir}/QueueSection.tsx`);
+  const activitySmoothAst = parseTsxAst(`${convRelDir}/useActivitySmoothedDisplay.ts`);
+  const bridgeAst = parseTsxAst(`${convRelDir}/prosemirrorPromptBridge.ts`);
+  const indexAst = parseTsxAst(`${convRelDir}/index.ts`);
+  const staticQuotesAst = parseTsxAst(`${convRelDir}/StaticUserQuotesBar.tsx`);
+  const lifecycleAst = parseTsxAst(`${convRelDir}/usePromptComposerLifecycle.tsx`);
+
+  assert.ok(hasImportName(paneAst, "./MainTranscriptKeepAlivePool", "MainTranscriptKeepAlivePool"), "ConversationPane 必须集成 MainTranscriptKeepAlivePool");
+  assert.ok(hasImportName(poolAst, "../../engines/virtual", "VirtualizedTranscript") || findJsxOpenings(poolAst, el => getMemberPath(el.name) === "VirtualizedTranscript").length > 0, "MainTranscriptKeepAlivePool 必须集成 VirtualizedTranscript");
+  assert.ok(findJsxOpenings(paneAst, el => getMemberPath(el.name) === "MarkdownView").length > 0, "ConversationPane 必须集成 MarkdownView");
+  assert.ok(hasImportName(paneAst, "@elves/ui", "ContextMenuItem") || findJsxOpenings(paneAst, el => getMemberPath(el.name) === "ContextMenu").length > 0, "ConversationPane 必须集成消息右键 ContextMenu");
+  assert.ok(
+    findJsxOpenings(paneAst, el => getJsxAttrString(el, "data-role") === "composer-dock-stage" || getJsxClassText(el).includes("composer-dock-stage")).length > 0,
+    "底部停靠区必须挂载在文档流 .composer-dock-stage 内",
+  );
+  const paneLabels = new Set();
+  walkAst(paneAst.program, node => {
+    const s = getStaticStringValue(node);
+    if (s !== null) paneLabels.add(s);
+  });
+  for (const label of ["编辑并从此处重发", "引用所选内容", "复制全文"]) {
+    assert.ok(paneLabels.has(label), `消息右键菜单必须包含「${label}」入口`);
   }
 
-  // 4. 严禁使用禁用旧术语，统一使用「思考深度」
-  for (const forbiddenTerm of ["推理等级", "思考等级", "思路深度"]) {
-    assert.equal(combinedSource.includes(forbiddenTerm), false, `严禁使用禁用旧术语：${forbiddenTerm}`);
+  const dockClassTexts = findJsxOpenings(dockAst).map(el => getJsxClassText(el));
+  assert.ok(dockClassTexts.some(c => hasClassToken(c, "h-[38px]")), "ApprovalDock 折叠胶囊条必须固定高 38px");
+  assert.ok(dockClassTexts.some(c => hasClassToken(c, "h-[34px]")), "ApprovalDock 移动端操作条必须固定高 34px");
+  assert.ok(dockClassTexts.some(c => c.includes("approval-mobile-sheet")), "ApprovalDock 移动端必须提供底部审批操作表");
+  assert.ok(dockClassTexts.some(c => c.includes("approval-split-button")) || findJsxOpenings(dockAst, el => getJsxAttrString(el, "data-role") === "approval-split-button").length > 0 || dockAst.sourceText.includes("approval-split-button"), "ApprovalDock PC 端必须提供 Split Button 审批");
+  for (const el of findJsxOpenings(dockAst)) {
+    const cls = getJsxClassText(el);
+    if (hasClassToken(cls, "approval-card")) assert.equal(hasClassToken(cls, "absolute"), false, "ApprovalDock 卡片严禁绝对定位遮挡上方正文");
   }
 
-  // 5. 核对核心组件与规范结构契约
-  const paneSource = readFileSync(path.join(convDir, "ConversationPane.tsx"), "utf8");
-  const poolSource = readFileSync(path.join(convDir, "MainTranscriptKeepAlivePool.tsx"), "utf8");
-  const dockSource = readFileSync(path.join(convDir, "ApprovalDock.tsx"), "utf8");
-  const composerSource =
-    readFileSync(path.join(convDir, "PromptComposer.tsx"), "utf8") + "\n" + readFileSync(path.join(convDir, "PromptComposerControls.tsx"), "utf8");
-  const activitySource = readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8");
+  assert.ok(hasImportName(composerAst, "./PromptComposerControls", "ComposerAddMenuButton") || findJsxOpenings(composerAst, el => getMemberPath(el.name) === "ComposerAddMenuButton").length > 0 || findJsxOpenings(controlsAst, el => getMemberPath(el.name) === "ComposerAddMenuButton").length > 0, "PromptComposer 必须挂载 + 菜单");
+  for (const tag of ["ComposerModelEffortMenu", "ContextUsageRingButton", "ComposerFooterBar"]) {
+    assert.ok(
+      findJsxOpenings(composerAst, el => getMemberPath(el.name) === tag).length > 0 ||
+        findJsxOpenings(controlsAst, el => getMemberPath(el.name) === tag).length > 0,
+      `PromptComposer 必须挂载 ${tag}`,
+    );
+  }
+  const hasCreatePm = [composerAst, controlsAst].some(a => {
+    let hit = false;
+    walkAst(a.program, n => {
+      if (n.type === "Identifier" && n.name === "createPromptEditor") hit = true;
+    });
+    return hit;
+  });
+  assert.ok(hasCreatePm, "PromptComposer 必须提供 ProseMirror 桥接适配器");
+  assert.ok(findCalls(composerAst, c => getMemberPath(c.callee) === "syncComposerAutocompleteAria").length > 0 || findCalls(controlsAst, c => getMemberPath(c.callee) === "syncComposerAutocompleteAria").length > 0, "W-30：PromptComposer 必须维护编辑器 aria-activedescendant 与 aria-controls");
 
-  assert.match(paneSource, /MainTranscriptKeepAlivePool/, "ConversationPane 必须集成 MainTranscriptKeepAlivePool");
-  assert.match(poolSource, /VirtualizedTranscript/, "MainTranscriptKeepAlivePool 必须集成 VirtualizedTranscript");
-  assert.match(paneSource, /MarkdownView/, "ConversationPane 必须集成 MarkdownView");
-  assert.match(paneSource, /ContextMenu/, "ConversationPane 必须集成消息右键 ContextMenu");
-  assert.match(paneSource, /composer-dock-stage/, "底部停靠区必须挂载在文档流 .composer-dock-stage 内");
-  assert.match(paneSource, /编辑并从此处重发/, "消息右键菜单必须包含用户消息编辑重发入口");
-  assert.match(paneSource, /引用所选内容/, "消息右键菜单必须包含引用所选内容入口");
-  assert.match(paneSource, /复制全文/, "消息右键菜单必须包含复制全文入口");
+  // T-D8 发送/停止按钮中性色与尺寸守卫
+  const controlsConsts = collectConstStrings(controlsAst);
+  const composerConsts = collectConstStrings(composerAst);
+  const isButtonOpening = el => {
+    const tag = jsxNameOf(el.name);
+    return tag === "button" || tag === "Button";
+  };
+  const sendStopButtonTokenSets = [
+    ...findJsxOpenings(controlsAst, isButtonOpening).map(el => getJsxClassTokens(el, controlsConsts)),
+    ...findJsxOpenings(composerAst, isButtonOpening).map(el => getJsxClassTokens(el, composerConsts)),
+  ];
+  assert.ok(sendStopButtonTokenSets.length >= 1, "T-D8：必须能从 PromptComposer / PromptComposerControls 定位到发送/停止按钮");
+  const primarySendBtnTokens = sendStopButtonTokenSets.find(tokens => tokens.has("bg-primary-bg") && tokens.has("text-primary-fg"));
+  assert.ok(primarySendBtnTokens, "T-D8：发送/停止按钮必须使用中性主色 bg-primary-bg text-primary-fg");
+  assert.ok(
+    primarySendBtnTokens.has("h-7") && primarySendBtnTokens.has("w-7") && primarySendBtnTokens.has("rounded-full"),
+    "发送/停止按钮必须为固定 28px 圆形",
+  );
+  assert.equal(primarySendBtnTokens.has("active:enabled:bg-primary-active"), true, "T-D8：发送/停止按钮按下必须使用 --primary-active");
+  assert.equal(
+    sendStopButtonTokenSets.some(tokens => tokens.has("hover:enabled:bg-primary-hover")),
+    false,
+    "用户要求（2026-12-21）：发送/停止按钮去除悬停变色，仅保留光标与按下态",
+  );
+  assert.equal(
+    sendStopButtonTokenSets.some(tokens => tokens.has("bg-button-bg")),
+    false,
+    "T-D8：发送/停止按钮严禁使用受自定义按钮颜色影响的 bg-button-bg",
+  );
+  assert.equal(
+    sendStopButtonTokenSets.some(tokens => tokens.has("bg-danger-solid")),
+    false,
+    "T-D8：停止按钮须保留中性色，严禁错用 bg-danger-solid",
+  );
 
-  assert.match(dockSource, /h-\[38px\]/, "ApprovalDock 折叠胶囊条必须固定高 38px");
-  assert.match(dockSource, /h-\[34px\]/, "ApprovalDock 移动端操作条必须固定高 34px");
-  assert.match(dockSource, /approval-mobile-sheet/, "ApprovalDock 移动端必须提供底部审批操作表（LPK-approvals-01 已对齐 6072e9be6）");
-  assert.match(dockSource, /approval-split-button/, "ApprovalDock PC 端必须提供 Split Button 审批");
-  assert.equal(/className=[^\n]*\babsolute\b[^\n]*approval-card/.test(dockSource), false, "ApprovalDock 卡片严禁绝对定位遮挡上方正文");
-
-  assert.match(composerSource, /createPromptEditor/, "PromptComposer 必须提供 ProseMirror 桥接适配器");
-  assert.match(composerSource, /h-7 w-7[\s\S]*rounded-full|w-7 h-7[\s\S]*rounded-full/, "发送/停止按钮必须为固定 28px 圆形");
-  // T-D8 真 Bug 守卫：发送/停止按钮必须保持原中性色（bg-primary-bg text-primary-fg），绝不受自定义按钮颜色 bg-button-bg 影响
-  assert.match(composerSource, /bg-primary-bg text-primary-fg/, "T-D8：发送/停止按钮必须使用中性主色 bg-primary-bg text-primary-fg");
-  assert.doesNotMatch(composerSource, /hover:enabled:bg-primary-hover/, "用户要求（2026-12-21）：发送/停止按钮去除悬停变色，仅保留光标与按下态");
-  assert.match(composerSource, /active:enabled:bg-primary-active/, "T-D8：发送/停止按钮按下必须使用 --primary-active");
-  assert.equal(composerSource.includes("bg-button-bg"), false, "T-D8：发送/停止按钮严禁使用受自定义按钮颜色影响的 bg-button-bg");
-  assert.equal(composerSource.includes("bg-danger-solid"), false, "T-D8：停止按钮须保留中性色，严禁错用 bg-danger-solid");
-  assert.match(composerSource, /syncComposerAutocompleteAria/, "W-30：PromptComposer 必须维护编辑器 aria-activedescendant 与 aria-controls");
-  assert.match(composerSource, /<ComposerAddMenuButton/, "PromptComposer 必须挂载恢复后的 + 菜单");
-  assert.match(composerSource, /<ComposerModelEffortMenu/, "PromptComposer 必须挂载合并后的模型+思考深度弹层");
-  assert.match(composerSource, /<ContextUsageRingButton/, "PromptComposer 必须挂载上下文占用圆环");
-  assert.match(composerSource, /<ComposerFooterBar/, "PromptComposer 必须挂载外置底栏（Token 统计 + 320px 额度条）");
-
-  const toolbarMenusSource = readFileSync(path.join(convDir, "ComposerToolbarMenus.tsx"), "utf8");
-  const footerBarSource = readFileSync(path.join(convDir, "ComposerFooterBar.tsx"), "utf8");
-  const bannersSource = readFileSync(path.join(convDir, "ComposerBanners.tsx"), "utf8");
-  const autocompleteSource = readFileSync(path.join(convDir, "ComposerAutocompleteMenu.tsx"), "utf8");
-  const queueSource = readFileSync(path.join(convDir, "QueueSection.tsx"), "utf8");
-
-  // W-17 守卫：模型+思考深度合并弹层采用 menuWidth: "model"（250～350px 自适应），严禁写死 menuWidth={320}
-  assert.equal(composerSource.includes("menuWidth={320}"), false, "W-17：PromptComposer 严禁写死固定 menuWidth={320}");
-  assert.equal(toolbarMenusSource.includes("menuWidth={320}"), false, "W-17：ComposerToolbarMenus 严禁写死固定 menuWidth={320}");
-  assert.match(toolbarMenusSource, /menuWidth:\s*"model"/, 'W-17：模型弹层必须采用 menuWidth: "model"（250～350px 自适应）');
-  assert.match(toolbarMenusSource, /shouldShowMenuSearch\("auto"/, '模型弹层必须开启 searchMode="auto"（>=9 项锁存搜索）');
-  const modelOptionsListSource = readFileSync(path.join(convDir, "ComposerModelOptionsList.tsx"), "utf8");
-  assert.match(toolbarMenusSource, /modelsHaveBelowDescription[\s\S]*filteredModels\.some/, "模型菜单须基于当前展示列表动态判定是否存在第二行项");
-  assert.match(
-    modelOptionsListSource,
-    /modelsHaveBelowDescription\s*\?\s*[\s\S]{0,220}data-slot="menu-description-spacer"[\s\S]{0,220}h-\[1\.5em\]/,
-    "模型菜单仅在当前展示列表存在第二行项时启用 1.5em 空行占位，全单行时保持垂直居中",
+  // W-17 模型弹层自适应宽度与双行空行占位守卫
+  for (const [label, ast] of [["PromptComposer", composerAst], ["ComposerToolbarMenus", toolbarAst]]) {
+    assert.equal(
+      findJsxOpenings(ast).some(el => {
+        const mw = getJsxAttrValueNode(el, "menuWidth");
+        return mw && mw.type === "Literal" && mw.value === 320;
+      }),
+      false,
+      `W-17：${label} 严禁写死固定 menuWidth={320}`,
+    );
+  }
+  const hasModelWidthOpt = findCalls(toolbarAst, c => getMemberPath(c.callee) === "resolveMenuPopupWidthStyle").some(
+    c => getStaticStringValue(getObjProp(c.arguments[0], "menuWidth")?.value) === "model",
+  );
+  assert.ok(hasModelWidthOpt, 'W-17：模型弹层必须采用 menuWidth: "model"（250～350px 自适应）');
+  assert.ok(
+    findCalls(toolbarAst, c => getMemberPath(c.callee) === "shouldShowMenuSearch" && getStaticStringValue(c.arguments[0]) === "auto").length > 0,
+    '模型弹层必须开启 searchMode="auto"（>=9 项锁存搜索）',
+  );
+  assert.ok(
+    findCalls(toolbarAst, c => getMemberPath(c.callee) === "filteredModels.some").length > 0 &&
+      hasExportName(modelListAst, "ModelOptionsGroupList"),
+    "模型菜单须基于当前展示列表动态判定是否存在第二行项",
+  );
+  const modelSpacerEl = findJsxOpenings(modelListAst, el => getJsxAttrString(el, "data-slot") === "menu-description-spacer")[0];
+  assert.ok(
+    modelSpacerEl &&
+      hasClassToken(getJsxClassText(modelSpacerEl), "h-[1.5em]") &&
+      hasAncestor(
+        modelListAst,
+        modelSpacerEl,
+        anc =>
+          (anc.type === "ConditionalExpression" &&
+            hasAstNode(anc.test, t => getMemberPath(unwrapTsExpr(t)) === "modelsHaveBelowDescription") &&
+            hasAstNode(anc.consequent, n => n === modelSpacerEl)) ||
+          (anc.type === "LogicalExpression" &&
+            anc.operator === "&&" &&
+            hasAstNode(anc.left, t => getMemberPath(unwrapTsExpr(t)) === "modelsHaveBelowDescription") &&
+            hasAstNode(anc.right, n => n === modelSpacerEl)),
+      ),
+    "ComposerModelOptionsList 仅在 modelsHaveBelowDescription 为真时渲染 1.5em 空行占位，全单行时保持垂直居中",
   );
   for (const [label, relPath] of [
     ["Select", "packages/elves-ui/src/primitives/Select.tsx"],
     ["PopoverMenu", "packages/elves-ui/src/primitives/PopoverMenu.tsx"],
   ]) {
-    const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
-    assert.match(src, /data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/, `${label} 同组存在下方描述时，无第二行项须保留第一行位置并将第二行留空`);
+    const ast = parseTsxAst(relPath);
+    const spacerEl = findJsxOpenings(ast, el => getJsxAttrString(el, "data-slot") === "menu-description-spacer")[0];
+    assert.ok(spacerEl && hasClassToken(getJsxClassText(spacerEl), "h-[1.5em]"), `${label} 同组存在下方描述时，无第二行项须保留第一行位置并将第二行留空`);
   }
-  const modelVisibilityPickerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx"), "utf8");
-  assert.match(modelVisibilityPickerSrc, /<PopoverMenu[\s\S]*items=\{menuItems\}/, "ModelVisibilityPicker 须复用公共 PopoverMenu 继承双行描述空行占位规范");
-  assert.match(toolbarMenusSource, /menuWidth=\{300\}/, "+ 菜单须保持 300px 宽度规范");
-  assert.match(
-    toolbarMenusSource,
-    /label:\s*"定时发送"[\s\S]*label:\s*"压缩"[\s\S]*label:\s*"目标"[\s\S]*label:\s*"文件和文件夹"[\s\S]*label:\s*"图片"/,
+  const pickerAst = parseTsxAst("apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx");
+  assert.ok(
+    findJsxOpenings(pickerAst, el => getMemberPath(el.name) === "PopoverMenu" && getMemberPath(getJsxAttrValueNode(el, "items")) === "menuItems").length > 0,
+    "ModelVisibilityPicker 须复用公共 PopoverMenu 继承双行描述空行占位规范",
+  );
+  assert.ok(
+    findJsxOpenings(toolbarAst, el => {
+      const mw = getJsxAttrValueNode(el, "menuWidth");
+      return mw && mw.type === "Literal" && mw.value === 300;
+    }).length > 0,
+    "+ 菜单须保持 300px 宽度规范",
+  );
+  const unwrapTs = node => {
+    let v = unwrapParens(node);
+    while (v && (v.type === "TSAsExpression" || v.type === "TSSatisfiesExpression")) v = unwrapParens(v.expression);
+    return v;
+  };
+  let addMenuSpecNode = null;
+  walkAst(toolbarAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.name === "ADD_MENU_PRESENTATION_SPEC") addMenuSpecNode = unwrapTs(n.init);
+  });
+  assert.ok(addMenuSpecNode?.type === "ObjectExpression", "必须定义 ADD_MENU_PRESENTATION_SPEC");
+  const addProps = addMenuSpecNode.properties.filter(p => p.type === "Property");
+  assert.deepEqual(
+    addProps.map(p => getStaticStringValue(getObjProp(p.value, "label")?.value)),
+    ["定时发送", "压缩", "目标", "文件和文件夹", "图片"],
     "+ 菜单须保持 5 项固定顺序",
   );
-  assert.match(toolbarMenusSource, /descriptionPlacement:\s*"inline"/, "+ 菜单前三项须使用同行说明");
+  for (let i = 0; i < 3; i++) {
+    assert.equal(getStaticStringValue(unwrapTs(getObjProp(addProps[i].value, "descriptionPlacement")?.value)), "inline", "+ 菜单前三项须使用同行说明");
+  }
 
   // 外置底栏与上下文环守卫
-  assert.match(footerBarSource, /CONTEXT_RING_HOVER_DELAY_MS\s*=\s*300/, "上下文占用圆环 hover 气泡必须至少延迟 300ms");
-  assert.match(footerBarSource, /conic-gradient/, "上下文占用圆环必须使用 conic-gradient 环形进度展示");
-  assert.match(footerBarSource, /w-\[320px\]/, "外置 Claude/AGY 额度详情弹层总宽固定 320px");
-  assert.match(footerBarSource, /maskAccountEmail/, "外置额度条与弹层必须默认脱敏账号邮箱");
-  assert.match(footerBarSource, /PopoverContent/, "外置底栏必须提供 Token 用量与额度详情 Popover");
+  let ringDelayVal = null;
+  walkAst(footerAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.name === "CONTEXT_RING_HOVER_DELAY_MS") ringDelayVal = n.init?.value;
+  });
+  assert.equal(ringDelayVal, 300, "上下文占用圆环 hover 气泡必须至少延迟 300ms");
+  assert.ok(footerAst.sourceText.includes("conic-gradient"), "上下文占用圆环必须使用 conic-gradient 环形进度展示");
+  assert.ok(findJsxOpenings(footerAst, el => hasClassToken(getJsxClassText(el), "w-[320px]")).length > 0, "外置 Claude/AGY 额度详情弹层总宽固定 320px");
+  assert.ok(findCalls(footerAst, c => getMemberPath(c.callee) === "maskAccountEmail").length > 0, "外置额度条与弹层必须默认脱敏账号邮箱");
+  assert.ok(findJsxOpenings(footerAst, el => getMemberPath(el.name) === "PopoverContent").length > 0, "外置底栏必须提供 Token 用量与额度详情 Popover");
 
-  // W-31 守卫：新建项目 Select 传 searchLabelOnly + 置顶「不在项目中工作」+ 外部占用标题「已在另一个应用中打开」
-  assert.match(bannersSource, /searchLabelOnly/, "W-31：新建会话项目选择必须开启 searchLabelOnly");
-  assert.match(bannersSource, /pinned:\s*"footer"/, 'W-31：「不在项目中工作」必须传入 pinned: "footer" 固定在菜单底部带分割线');
-  assert.match(bannersSource, /excludeFromSearchThreshold:\s*true/, "W-31：「不在项目中工作」不得计入 9 项自动搜索阈值");
-  assert.match(bannersSource, /searchPlaceholder="搜索项目名称"/, "W-31：项目搜索占位文案须对齐「搜索项目名称」");
-  assert.match(bannersSource, /已在另一个应用中打开/, "外部占用锁提示标题须为「已在另一个应用中打开」");
-
-  // W-30 / W-33 守卫：补全菜单外层兜底滚动 + 稳定选项 id
-  assert.match(autocompleteSource, /overflow-y-auto/, "W-33：补全浮层外层须支持 overflow-y-auto 极端低视口滚动");
-  assert.equal(/role="listbox"[\s\S]{0,360}overflow-hidden/.test(autocompleteSource), false, "W-33：补全浮层外层禁止 overflow-hidden 阻断滚动");
-  assert.match(autocompleteSource, /id=\{optionId\}/, "W-30：补全菜单每个选项须分配稳定 id");
-
-  // 队列视图守卫：双附件同行 + 指针拖拽 + 手动暂停重试 + 更多菜单 + 移除 queue-edit-ended
-  assert.match(queueSource, /POINTER_DRAG_THRESHOLD_PX\s*=\s*4/, "队列鼠标拖拽阈值须为 4px");
-  assert.match(queueSource, /TOUCH_LONG_PRESS_MS\s*=\s*240/, "队列触屏手柄长按拖拽须为 240ms");
-  assert.match(queueSource, /label:\s*"暂停消息"[\s\S]*label:[^\n]*"删除消息"/, "队列更多菜单须包含「暂停消息」与「删除消息」且暂停在删除上方");
-  const queueCodeOnly = queueSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.equal(queueCodeOnly.includes("排队消息已在其他操作中完成"), false, "队列区代码严禁残留已废弃的 queue-edit-ended 文案");
-
-  const activitySmoothSource = readFileSync(path.join(convDir, "useActivitySmoothedDisplay.ts"), "utf8");
-  assert.match(activitySource, /\buseActivitySmoothedDisplay\(/, "ActivityGroup 必须调用 useActivitySmoothedDisplay 接入平滑状态机");
-  assert.match(activitySmoothSource, /computeActivityDisplayTransition/, "useActivitySmoothedDisplay 必须接入 420ms/320ms/180ms 纯状态机");
-
-  // 6. R1-A 回归核对：真实 ProseMirror 桥接模块、placeholder 移出挂载依赖、完整文档签名判重、用户引用条与幽灵交叉淡出
-  assert.ok(files.includes("prosemirrorPromptBridge.ts"), "必须提供真实 prosemirrorPromptBridge.ts 封装");
-  const bridgeSource = readFileSync(path.join(convDir, "prosemirrorPromptBridge.ts"), "utf8");
-  const bridgeCodeOnly = bridgeSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.match(bridgeSource, /prosemirror-prompt\.js/, "prosemirrorPromptBridge 必须指向外部 /features/composer/prosemirror-prompt.js");
-  assert.doesNotMatch(
-    bridgeCodeOnly,
-    /^\s*import\s+[^;]*?prosemirror-prompt\.js/m,
-    "R2-A P0-2：严禁静态 import prosemirror-prompt.js 导致重复打包与双 ProseMirror 实例分裂",
+  // W-31 新建项目 Select 与外部占用锁标题
+  assert.ok(
+    findJsxOpenings(bannersAst, el => getJsxAttr(el, "searchLabelOnly") && getJsxAttrString(el, "searchPlaceholder") === "搜索项目名称").length > 0,
+    "W-31：新建会话项目选择必须开启 searchLabelOnly 与「搜索项目名称」占位",
   );
-  assert.match(bridgeSource, /import\(\s*\/\*\s*@vite-ignore\s*\*\/\s*runtimeSpecifier\s*\)/, "必须通过外部动态 ESM 按需加载宿主同一份模块缓存");
-  assert.doesNotMatch(
-    bridgeCodeOnly,
-    /^export\s+const\s+createProseMirrorPromptEditor\b[^\n]*=\s*createProseMirrorPromptBridge\(/m,
+  const hasFooterOptionValue = node => {
+    const cur = unwrapTsExpr(node);
+    if (!cur) return false;
+    if (getStaticStringValue(cur) === "footer") return true;
+    return cur.type === "ConditionalExpression" && getStaticStringValue(unwrapTsExpr(cur.consequent)) === "footer";
+  };
+  const hasTrueLiteralValue = node => {
+    const cur = unwrapTsExpr(node);
+    if (!cur) return false;
+    if (cur.type === "Literal" && cur.value === true) return true;
+    return cur.type === "ConditionalExpression" && unwrapTsExpr(cur.consequent)?.type === "Literal" && unwrapTsExpr(cur.consequent).value === true;
+  };
+  assert.ok(
+    hasAstNode(bannersAst.program, obj => {
+      if (obj.type !== "ObjectExpression") return false;
+      const pinnedProp = getObjProp(obj, "pinned");
+      const excludeProp = getObjProp(obj, "excludeFromSearchThreshold");
+      return Boolean(pinnedProp && excludeProp && hasFooterOptionValue(pinnedProp.value) && hasTrueLiteralValue(excludeProp.value));
+    }),
+    'W-31：「不在项目中工作」必须传入 pinned: "footer" 且 excludeFromSearchThreshold: true 固定在底部并不计入搜索阈值',
+  );
+  let hasExternalLockTitle = false;
+  walkAst(bannersAst.program, n => {
+    if (n.type === "JSXText" && n.value.includes("已在另一个应用中打开")) hasExternalLockTitle = true;
+  });
+  assert.ok(hasExternalLockTitle, "外部占用锁提示标题须为「已在另一个应用中打开」");
+
+  // W-30 / W-33 补全菜单守卫
+  const listboxEl = findJsxOpenings(autocompleteAst, el => getJsxAttrString(el, "role") === "listbox")[0];
+  assert.ok(listboxEl, "补全浮层必须具备 role='listbox'");
+  const listboxCls = getJsxClassText(listboxEl);
+  assert.ok(hasClassToken(listboxCls, "overflow-y-auto"), "W-33：补全浮层外层须支持 overflow-y-auto 极端低视口滚动");
+  assert.equal(hasClassToken(listboxCls, "overflow-hidden"), false, "W-33：补全浮层外层禁止 overflow-hidden 阻断滚动");
+  assert.ok(findJsxOpenings(autocompleteAst, el => getMemberPath(getJsxAttrValueNode(el, "id")) === "optionId").length > 0, "W-30：补全菜单每个选项须分配稳定 id");
+
+  // 队列视图守卫
+  const queueConsts = new Map();
+  walkAst(queueAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.init?.type === "Literal") queueConsts.set(n.id.name, n.init.value);
+  });
+  assert.equal(queueConsts.get("POINTER_DRAG_THRESHOLD_PX"), 4, "队列鼠标拖拽阈值须为 4px");
+  assert.equal(queueConsts.get("TOUCH_LONG_PRESS_MS"), 240, "队列触屏手柄长按拖拽须为 240ms");
+  const queueStrings = [];
+  walkAst(queueAst.program, n => {
+    const s = getStaticStringValue(n);
+    if (s !== null) queueStrings.push(s);
+    if (n.type === "JSXText") queueStrings.push(n.value);
+  });
+  const pauseIdx = queueStrings.indexOf("暂停消息");
+  const deleteIdx = queueStrings.indexOf("删除消息");
+  assert.ok(pauseIdx >= 0 && deleteIdx > pauseIdx, "队列更多菜单须包含「暂停消息」与「删除消息」且暂停在删除上方");
+  assert.equal(queueStrings.some(s => s.includes("排队消息已在其他操作中完成")), false, "队列区代码严禁残留已废弃的 queue-edit-ended 文案");
+
+  assert.ok(findCalls(activityAst, c => getMemberPath(c.callee) === "useActivitySmoothedDisplay").length > 0, "ActivityGroup 必须调用 useActivitySmoothedDisplay");
+  assert.ok(findCalls(activitySmoothAst, c => getMemberPath(c.callee) === "computeActivityDisplayTransition").length > 0, "useActivitySmoothedDisplay 必须接入纯状态机");
+
+  // 6. R1-A ProseMirror 桥接、placeholder 依赖与交叉淡出
+  assert.ok(files.includes("prosemirrorPromptBridge.ts"), "必须提供真实 prosemirrorPromptBridge.ts 封装");
+  const bridgeStrings = collectStaticStrings(bridgeAst.program);
+  assert.ok(
+    bridgeStrings.some(s => s.includes("prosemirror-prompt.js")),
+    "prosemirrorPromptBridge 必须指向外部 /features/composer/prosemirror-prompt.js",
+  );
+  assert.equal(
+    bridgeAst.program.body.some(n => n.type === "ImportDeclaration" && String(n.source?.value || "").includes("prosemirror-prompt.js")),
+    false,
+    "R2-A P0-2：严禁静态 import prosemirror-prompt.js 导致双 ProseMirror 实例分裂",
+  );
+  assert.ok(
+    findCalls(bridgeAst, () => true).length >= 0 &&
+      (() => {
+        let dynImport = false;
+        walkAst(bridgeAst.program, n => {
+          if (n.type === "ImportExpression" && getMemberPath(n.source) === "runtimeSpecifier") dynImport = true;
+        });
+        return dynImport;
+      })(),
+    "必须通过外部动态 ESM 按需加载宿主同一份模块缓存",
+  );
+  assert.equal(
+    bridgeAst.program.body.some(
+      n =>
+        n.type === "ExportNamedDeclaration" &&
+        n.declaration?.type === "VariableDeclaration" &&
+        n.declaration.declarations.some(d => d.id?.name === "createProseMirrorPromptEditor" && d.init?.type === "CallExpression" && getMemberPath(d.init.callee) === "createProseMirrorPromptBridge"),
+    ),
+    false,
     "严禁模块顶层立即执行 createProseMirrorPromptBridge()",
   );
-  assert.match(bridgeSource, /mountProseMirrorPrompt/, "prosemirrorPromptBridge 必须调用 mountProseMirrorPrompt");
-  assert.match(bridgeSource, /buildDocFromParts/, "prosemirrorPromptBridge 必须调用 buildDocFromParts");
-  assert.match(bridgeSource, /extractStateFromDoc/, "prosemirrorPromptBridge 必须调用 extractStateFromDoc");
-  assert.match(bridgeSource, /insertPmFileMentionAtCaret/, "prosemirrorPromptBridge 必须接入 insertPmFileMentionAtCaret");
-  assert.match(bridgeSource, /insertPmSkillAtSlash/, "prosemirrorPromptBridge 必须接入 insertPmSkillAtSlash");
-  assert.match(bridgeSource, /insertPmInlineQuoteAtCaret/, "prosemirrorPromptBridge 必须接入 insertPmInlineQuoteAtCaret");
-  assert.match(bridgeSource, /removePmInlineQuoteById/, "prosemirrorPromptBridge 必须接入 removePmInlineQuoteById");
-  assert.match(bridgeSource, /controller\.view\.focus\(\)/, "prosemirrorPromptBridge 必须暴露 view.focus()");
+  for (const sym of ["mountProseMirrorPrompt", "buildDocFromParts", "extractStateFromDoc", "insertPmFileMentionAtCaret", "insertPmSkillAtSlash", "insertPmInlineQuoteAtCaret", "removePmInlineQuoteById"]) {
+    assert.ok(
+      hasAstNode(bridgeAst.program, n => {
+        if (n.type !== "CallExpression") return false;
+        const callee = unwrapTsExpr(n.callee);
+        if (callee?.type === "Identifier" && callee.name === sym) return true;
+        if (callee?.type === "MemberExpression") {
+          return getPropertyKeyName(callee.property, callee.computed, true) === sym;
+        }
+        return false;
+      }),
+      `prosemirrorPromptBridge 必须通过 AST 调用接入 ${sym}`,
+    );
+  }
+  assert.ok(findCalls(bridgeAst, c => getMemberPath(c.callee) === "controller.view.focus").length > 0, "prosemirrorPromptBridge 必须暴露 view.focus()");
+  assert.ok(hasExportName(indexAst, "createProseMirrorPromptBridge") && hasExportName(indexAst, "createProseMirrorPromptEditor"), "conversation/index.ts 必须导出桥接工厂");
 
-  const indexSource = readFileSync(path.join(convDir, "index.ts"), "utf8");
-  assert.match(indexSource, /createProseMirrorPromptBridge/, "conversation/index.ts 必须导出 createProseMirrorPromptBridge");
-  assert.match(indexSource, /createProseMirrorPromptEditor/, "conversation/index.ts 必须导出 createProseMirrorPromptEditor");
-
-  assert.doesNotMatch(
-    composerSource,
-    /\[createPromptEditor,\s*backend,\s*capabilities\.readOnly,\s*capabilities\.canUseSkills,\s*placeholder\]/,
+  const mountEffect = findCalls(lifecycleAst, c => getMemberPath(c.callee) === "useEffect" && c.arguments[1]?.type === "ArrayExpression" && astNodeText(lifecycleAst, c.arguments[0]).includes("createPromptEditor"))[0];
+  assert.ok(mountEffect, "应能定位 useProseMirrorLifecycle 编辑器挂载 useEffect");
+  assert.equal(
+    mountEffect.arguments[1].elements.some(el => el?.type === "Identifier" && el.name === "placeholder"),
+    false,
     "PromptComposer 挂载 effect 严禁依赖 placeholder 导致重建编辑器",
   );
-  assert.match(composerSource, /host\.dataset\.placeholder\s*=\s*placeholder/, "placeholder 变更必须就地更新 dataset.placeholder");
-  assert.match(composerSource, /serializePromptDocSignature/, "内部回流判重必须比对含芯片的完整文档签名");
+  assert.ok(
+    (() => {
+      let ok = false;
+      walkAst(composerAst.program, n => {
+        if (n.type === "AssignmentExpression" && getMemberPath(n.left) === "host.dataset.placeholder" && getMemberPath(n.right) === "placeholder") ok = true;
+      });
+      return ok;
+    })(),
+    "placeholder 变更必须就地更新 dataset.placeholder",
+  );
+  assert.ok(hasImportName(composerAst, "./usePromptComposerLifecycle", "serializePromptDocSignature") || hasExportName(composerAst, "serializePromptDocSignature"), "内部回流判重必须比对含芯片的完整文档签名");
 
-  const staticQuotesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
-  assert.match(paneSource, /<StaticUserQuotesBar/, "ConversationPane 用户消息行必须渲染 StaticUserQuotesBar 静态引用条");
-  assert.match(staticQuotesSrc, /data-role="message-quotes-strip"/, "StaticUserQuotesBar 必须渲染 item.quotes 静态引用条");
+  assert.ok(findJsxOpenings(paneAst, el => getMemberPath(el.name) === "StaticUserQuotesBar").length > 0, "ConversationPane 用户消息行必须渲染 StaticUserQuotesBar");
+  assert.ok(
+    findJsxOpenings(staticQuotesAst, el => getJsxAttrString(el, "containerRole") === "message-quotes-strip" || getJsxAttrString(el, "data-role") === "message-quotes-strip").length > 0,
+    "StaticUserQuotesBar 必须渲染 message-quotes-strip",
+  );
   const appCss = loadUiStylesheet("app-workspace");
-  assert.match(activitySource, /command-group-title-unit is-exiting/, "ActivityGroup 离场单元必须通过 .command-group-title-unit.is-exiting 执行柔边扫换");
-  assert.match(activitySource, /data-exiting-from/, "ActivityGroup 离场幽灵必须标注 data-exiting-from 供动画与验收定位");
+  assert.ok(findJsxOpenings(activityAst, el => getJsxAttr(el, "data-exiting-from") && getJsxClassText(el).includes("command-group-title-unit") && getJsxClassText(el).includes("is-exiting")).length > 0, "ActivityGroup 离场单元必须具备 command-group-title-unit is-exiting 与 data-exiting-from");
   assert.ok(appCss.getKeyframes("command-group-wipe-out").length > 0, "motion-conversation.css 必须定义 N1-D 离场扫换关键帧");
   assert.ok(appCss.getKeyframes("command-group-wipe-in").length > 0, "motion-conversation.css 必须定义 N1-D 入场扫换关键帧");
 });
@@ -1826,17 +2096,40 @@ test("[cross-device-recovery-audit 回归] 清空草稿自动清除定时残余�
   assert.ok(goalComposerReceiptMessage({ action: "create" }, "unknown").length > 0);
 });
 
-test("提示词优化实例过滤：Claude 账号登录方式不出现在实例选择中，仅保留 Codex 与 API 接入模式的 Claude", () => {
-  const auxBarsSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
-  assert.match(
-    auxBarsSource,
-    /export function filterPromptOptimizationInstances[\s\S]*?item\.backend === "codex" \|\| \(item\.backend === "claude" && item\.connectionMode === "api"\)/,
-    "提示词优化实例过滤必须仅允许 Codex 与 API 接入模式的 Claude，隐藏 Claude 账号登录方式",
+test("提示词优化实例过滤：Claude 账号登录方式不出现在实例选择中，仅保留 Codex 与 API 接入模式的 Claude", async () => {
+  const server = await getComposerSsrServer();
+  const { filterPromptOptimizationInstances } = await server.ssrLoadModule("/src/workspace/conversation/ComposerAuxBars.tsx");
+  const filtered = filterPromptOptimizationInstances([
+    { id: "codex:local", backend: "codex", label: "Codex", connectionMode: "account" },
+    { id: "codex:api", backend: "codex", label: "Codex API", connectionMode: "api" },
+    { id: "claude:account", backend: "claude", label: "Claude 账号", connectionMode: "account" },
+    { id: "claude:unknown", backend: "claude", label: "Claude 未标模式" },
+    { id: "claude:api", backend: "claude", label: "Claude API", connectionMode: "api" },
+    { id: "antigravity:local", backend: "antigravity", label: "AGY", connectionMode: "api" },
+  ]);
+  assert.deepEqual(
+    filtered.map(item => item.id),
+    ["codex:local", "codex:api", "claude:api"],
+    "提示词优化实例过滤必须仅保留 Codex 与 API 接入模式的 Claude，隐藏 Claude 账号登录与 Antigravity",
   );
-  assert.match(auxBarsSource, /disabled=\{!selectedInstanceEligible\}/, "所选实例非允许项时须禁止保存");
 
-  const rootAppSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rootAppSource, /connectionMode:\s*i\.connectionMode/, "WorkspaceRootApp 须向编辑区透传 connectionMode");
+  const auxBarsAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx");
+  const saveBtn = findJsxOpenings(auxBarsAst, el => getJsxAttrString(el, "aria-label") === "保存提示词优化设置")[0];
+  assert.ok(saveBtn, "应能定位保存提示词优化设置按钮");
+  const disabledExpr = getJsxAttrValueNode(saveBtn, "disabled");
+  assert.ok(
+    disabledExpr?.type === "UnaryExpression" && disabledExpr.operator === "!" && getMemberPath(disabledExpr.argument) === "selectedInstanceEligible",
+    "所选实例非允许项时须禁止保存",
+  );
+
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  let passesConnectionMode = false;
+  walkAst(rootAst.program, node => {
+    if (node.type === "Property" && getPropertyKeyName(node.key, node.computed) === "connectionMode" && String(getMemberPath(node.value) || "").endsWith(".connectionMode")) {
+      passesConnectionMode = true;
+    }
+  });
+  assert.ok(passesConnectionMode, "WorkspaceRootApp 须向编辑区透传 connectionMode");
 });
 
 test("权限菜单警示色对齐明暗主题，提示词优化与上下文圆圈悬停无 hover 背景", () => {
@@ -1878,32 +2171,82 @@ test("权限菜单警示色对齐明暗主题，提示词优化与上下文圆�
   assert.doesNotMatch(contextBtnMatch[0], /hover:bg-hover/, "上下文进度圆圈悬停不得附加 hover 背景");
 });
 
-test("UIP-0110 / UIP-0191：在线新建与空闲态统一基线占位文案，ProseMirror 宿主使用静态类名不覆写 .ProseMirror", () => {
-  const lifecycleSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerLifecycle.tsx"), "utf8");
-  const placeholderBlock = lifecycleSrc.match(/function resolveComposerPlaceholder\([\s\S]*?\n\}/)?.[0] ?? "";
-  assert.ok(placeholderBlock.length > 0, "应能定位 resolveComposerPlaceholder");
-  assert.doesNotMatch(placeholderBlock, /"[^"\n]*开始新会话[^"\n]*"/, "在线新建态不得使用非基线占位文案“开始新会话…”（UIP-0110）");
-  assert.match(
-    placeholderBlock,
-    /const backendLabel = backend === "claude" \? "Claude" : backend === "antigravity" \? "Antigravity" : "Codex";/,
-    "三实例默认占位须使用统一 backendLabel 模板",
-  );
-  assert.match(placeholderBlock, /`给 \$\{backendLabel\} 发送消息，输入 \/ 选择命令…`/, "三实例默认占位须统一为「给 <实例> 发送消息，输入 / 选择命令…」");
-  assert.match(lifecycleSrc, /host\.setAttribute\("aria-placeholder",\s*mountMeta\.placeholder\)/, "ProseMirror 挂载时须同步 aria-placeholder");
+test("UIP-0110 / UIP-0191：在线新建与空闲态统一基线占位文案，ProseMirror 宿主使用静态类名不覆写 .ProseMirror", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [lifecycleMod, bodyPartsMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerLifecycle.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerBodyParts.tsx"),
+  ]);
 
-  const bodyPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx"), "utf8");
-  assert.match(
-    bodyPartsSrc,
-    /const PROMPT_EDITOR_PM_HOST_CLASS\s*=\s*"[^"]*data-\[compact=true\]:[^"]*data-\[compact=false\]:[^"]*aria-disabled:/,
-    "ProseMirror 宿主类名须提取为模块级静态常量并以 data-compact / aria-disabled 变体驱动样式（UIP-0191）",
+  const baseCaps = { readOnly: false };
+  for (const [backend, expectedLabel] of [
+    ["codex", "Codex"],
+    ["claude", "Claude"],
+    ["antigravity", "Antigravity"],
+  ]) {
+    for (const creating of [true, false]) {
+      const placeholder = lifecycleMod.resolveComposerPlaceholder({
+        backend,
+        capabilities: baseCaps,
+        creating,
+        connected: true,
+      });
+      assert.equal(placeholder.includes("开始新会话"), false, "在线新建态不得使用非基线占位文案“开始新会话…”（UIP-0110）");
+      assert.equal(placeholder, `给 ${expectedLabel} 发送消息，输入 / 选择命令…`, `${backend}(creating=${creating}) 默认占位须统一基线模板`);
+    }
+  }
+
+  const noopEditor = () => ({ destroy() {} });
+  const renderHost = overrides =>
+    renderToStaticMarkup(
+      React.createElement(bodyPartsMod.ComposerEditorSurface, {
+        isMainPane: true,
+        createPromptEditor: noopEditor,
+        pmHostRef: { current: null },
+        placeholder: "给 Codex 发送消息，输入 / 选择命令…",
+        suppressPlaceholder: false,
+        compactForDock: false,
+        text: "",
+        isDisabled: false,
+        lineCount: 1,
+        onTextChange: () => {},
+        onCaretPosChange: () => {},
+        onTextareaKeyDown: () => {},
+        ...overrides,
+      }),
+    );
+  const defaultHtml = renderHost({});
+  const compactHtml = renderHost({ compactForDock: true });
+  const disabledHtml = renderHost({ isDisabled: true });
+  const suppressedHtml = renderHost({ suppressPlaceholder: true });
+  const extractHostTag = html => html.match(/<div\b[^>]*data-role="prosemirror-host"[^>]*>/)?.[0] ?? "";
+  const extractAttr = (tag, name) => tag.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? null;
+  const defaultTag = extractHostTag(defaultHtml);
+  const compactTag = extractHostTag(compactHtml);
+  const disabledTag = extractHostTag(disabledHtml);
+  const suppressedTag = extractHostTag(suppressedHtml);
+  const baseClass = extractAttr(defaultTag, "class");
+  assert.ok(baseClass && baseClass.includes("data-[compact=true]:") && baseClass.includes("data-[compact=false]:") && baseClass.includes("aria-disabled:"), "ProseMirror 宿主须以 data-compact / aria-disabled 变体驱动样式（UIP-0191）");
+  assert.equal(extractAttr(compactTag, "class"), baseClass, "紧凑态切换不得变动宿主 className");
+  assert.equal(extractAttr(disabledTag, "class"), baseClass, "禁用态切换不得变动宿主 className");
+  assert.equal(extractAttr(defaultTag, "data-compact"), "false");
+  assert.equal(extractAttr(compactTag, "data-compact"), "true");
+  assert.equal(extractAttr(defaultTag, "aria-placeholder"), "给 Codex 发送消息，输入 / 选择命令…");
+  assert.equal(extractAttr(suppressedTag, "aria-placeholder"), "", "定时压缩态须抑制 aria-placeholder");
+  assert.equal(extractAttr(suppressedTag, "data-placeholder"), "给 Codex 发送消息，输入 / 选择命令…");
+
+  const bodyAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx");
+  const hostEl = findJsxOpenings(bodyAst, el => getJsxAttrString(el, "data-role") === "prosemirror-host")[0];
+  const hostClassExpr = getJsxAttrValueNode(hostEl, "className");
+  assert.equal(hostClassExpr?.type, "Identifier", "div#prompt 必须绑定静态 className 标识符防止 cn(...) 覆写运行时类名（UIP-0191）");
+
+  const lifecycleAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/usePromptComposerLifecycle.tsx");
+  assert.ok(
+    findCalls(lifecycleAst, c => getMemberPath(c.callee) === "host.setAttribute" && getStaticStringValue(c.arguments[0]) === "aria-placeholder").length > 0,
+    "ProseMirror 挂载时须同步 aria-placeholder",
   );
-  const hostTag = bodyPartsSrc.match(/data-role="prosemirror-host"[\s\S]*?\/>/)?.[0] ?? "";
-  assert.ok(hostTag.length > 0, "应能定位 div#prompt 宿主节点");
-  assert.match(hostTag, /className=\{PROMPT_EDITOR_PM_HOST_CLASS\}/, "div#prompt 必须绑定静态 className 防止 React 重渲染抹掉 .ProseMirror（UIP-0191）");
-  assert.doesNotMatch(hostTag, /className=\{cn\(/, "div#prompt 禁止使用动态 cn(...) 覆写运行时类名");
-  assert.match(hostTag, /data-compact=\{compactForDock \? "true" : "false"\}/, "紧凑态须通过 data-compact 属性表达");
-  assert.match(bodyPartsSrc, /const visiblePlaceholder = suppressPlaceholder \? "" : placeholder;/, "定时压缩态须经 visiblePlaceholder 抑制可见/无障碍占位");
-  assert.match(hostTag, /aria-placeholder=\{visiblePlaceholder\}/, "宿主须同步透传 aria-placeholder");
 });
 
 test("UIP-0205：Codex 会话输入区默认过滤 minimal 仅列 5 档、提示词优化保留目录档位且 1px 分隔线归属 .model-options 底部", () => {
@@ -2537,48 +2880,110 @@ test("2026-12-22 回归：编辑区与会话内容全部引用、行内芯片及
 });
 
 test("2026-12-22 回归：已发送会话消息中的文件、图片、引用、Skill、Mermaid 图表与文件引用链接去除 hover 高亮", () => {
-  const userLayerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageLayerParts.tsx"), "utf8");
-  const toolbarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8");
-  const mediaSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MediaLightbox.tsx"), "utf8");
-  const helpersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneHelpers.tsx"), "utf8");
-  const rowPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRowParts.tsx"), "utf8");
-  const markdownCss = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdown.css"), "utf8");
+  const convRelDir = "apps/elves-workspace/src/workspace/conversation";
+  const checkNoHoverClass = (relPath, predicate, msg) => {
+    const ast = parseTsxAst(relPath);
+    const topConsts = collectConstStrings(ast);
+    const resolveScopedConsts = el => {
+      const scoped = new Map(topConsts);
+      const frames = [];
+      let cur = ast.parents.get(el);
+      while (cur) {
+        if (cur.type === "BlockStatement") frames.push(cur);
+        cur = ast.parents.get(cur);
+      }
+      // 从外到内叠加词法块局部 const，避免同名变量跨函数串台，同时支持如 `const buttonClass = cn(...)`。
+      for (let i = frames.length - 1; i >= 0; i--) {
+        for (const stmt of frames[i].body || []) {
+          if (stmt?.type !== "VariableDeclaration") continue;
+          for (const decl of stmt.declarations || []) {
+            if (decl?.type === "VariableDeclarator" && decl.id?.type === "Identifier" && decl.init) {
+              const strings = collectClassExprStrings(decl.init, scoped, [], new Set([decl.id.name]));
+              if (strings.length > 0) scoped.set(decl.id.name, strings);
+            }
+          }
+        }
+      }
+      return scoped;
+    };
+    const matches = findJsxOpenings(ast, el => predicate(el, getJsxClassText(el, resolveScopedConsts(el))));
+    assert.ok(matches.length > 0, `应能定位目标元素：${msg}`);
+    for (const el of matches) {
+      const cls = getJsxClassText(el, resolveScopedConsts(el));
+      assert.equal(/(?:^|\s)hover:/.test(cls), false, msg);
+    }
+  };
+  checkNoHoverClass(`${convRelDir}/UserMessageLayerParts.tsx`, el => getJsxAttrString(el, "data-role") === "user-file-capsule", "已发送文件胶囊不得保留 hover 高亮");
+  checkNoHoverClass(`${convRelDir}/QuoteSelectionToolbar.tsx`, (_el, cls) => hasClassToken(cls, "message-quote-pill"), "已发送静态引用胶囊不得保留 hover 边框/底色高亮");
+  checkNoHoverClass(`${convRelDir}/MediaLightbox.tsx`, (_el, cls) => hasClassToken(cls, "message-image"), "已发送图片缩略图不得保留 hover 透明度变化");
+  checkNoHoverClass(`${convRelDir}/MediaLightbox.tsx`, (_el, cls) => hasClassToken(cls, "image-load-retry"), "已发送失败图片重试占位不得保留 hover 高亮");
+  checkNoHoverClass(`${convRelDir}/MediaLightbox.tsx`, (_el, cls) => hasClassToken(cls, "message-video-preview"), "已发送视频卡片不得保留 hover 高亮");
+  checkNoHoverClass(`${convRelDir}/ConversationPaneHelpers.tsx`, (_el, cls) => hasClassToken(cls, "image-view-entry"), "消息看图缩略图不得保留 hover 透明度变化");
+  checkNoHoverClass(`${convRelDir}/ConversationMessageRowParts.tsx`, el => getJsxAttr(el, "data-skill-path") !== null, "已发送 Skill 芯片不得保留 hover 下划线");
 
-  assert.doesNotMatch(userLayerSrc, /cn\(pillClass,\s*"[^"]*hover:/, "已发送文件胶囊不得保留 hover 高亮");
-  assert.doesNotMatch(toolbarSrc, /message-quote-pill[^"]*hover:/, "已发送静态引用胶囊不得保留 hover 边框/底色高亮");
-  assert.doesNotMatch(mediaSrc, /message-image[^"]*hover:/, "已发送图片缩略图不得保留 hover 透明度变化");
-  assert.doesNotMatch(mediaSrc, /image-load-retry[^"]*hover:/, "已发送失败图片重试占位不得保留 hover 高亮");
-  assert.doesNotMatch(mediaSrc, /message-video-preview[^"]*hover:/, "已发送视频卡片不得保留 hover 高亮");
-  assert.doesNotMatch(helpersSrc, /image-view-entry[^"]*hover:/, "消息看图缩略图不得保留 hover 透明度变化");
-  assert.doesNotMatch(rowPartsSrc, /skill\.path && onOpenFileLink \? "cursor-pointer hover:/, "已发送 Skill 芯片不得保留 hover 下划线");
-  assert.doesNotMatch(markdownCss, /\.mermaid-diagram-trigger:hover/, "正文 Mermaid 图表卡片不得保留 hover 灰底");
-  assert.doesNotMatch(markdownCss, /\.message-video-preview:hover/, "正文视频卡片不得保留 hover 高亮");
-  assert.match(
-    markdownCss,
-    /\.markdown a:not\(\.message-file-reference\):not\(\.local-file-reference\):not\(\.message-file-mention\):hover/,
+  const mdSheet = parseCss(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdown.css"), "utf8"), { source: "markdown.css" });
+  const mdSelectors = mdSheet.allSelectors();
+  assert.equal(mdSelectors.some(sel => sel.includes(".mermaid-diagram-trigger:hover")), false, "正文 Mermaid 图表卡片不得保留 hover 灰底");
+  assert.equal(mdSelectors.some(sel => sel.includes(".message-video-preview:hover")), false, "正文视频卡片不得保留 hover 高亮");
+  assert.equal(
+    mdSelectors.includes(".markdown a:not(.message-file-reference):not(.local-file-reference):not(.message-file-mention):hover"),
+    true,
     "正文文件引用链接不得继承普通外链 hover 变色",
   );
 });
 
-test("2026-12-18 回归：上下文已压缩详情气泡与触发按钮字号样式对回 v0.1.3 基线", () => {
-  const eventLineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/TranscriptEventLine.tsx"), "utf8");
-  assert.match(
-    eventLineSrc,
-    /transcript-event muted relative my-5[\s\S]*?text-\[0\.78571rem\] leading-\[1\.5\]/,
-    "事件行须对回基线 style.css:2024 的 0.78571rem 字号、1.5 行高与 20px 上下外边距",
+test("2026-12-18 回归：上下文已压缩详情气泡与触发按钮字号样式对回 v0.1.3 基线", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [{ TranscriptEventLine }, uiMod, projectorsSsrMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/TranscriptEventLine.tsx"),
+    server.ssrLoadModule("/../../packages/elves-ui/src/primitives/Tooltip.tsx"),
+    server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts"),
+  ]);
+  const eventId = "lp-compact-tooltip-event";
+  const reuseKey = projectorsSsrMod.resolveTranscriptEventReuseKey(null, eventId);
+  assert.equal(uiMod.HOVER_POPUP_DELAY_MS, 300, "事件详情气泡 hover 弹出须遵循 300ms 最小延迟规范");
+
+  projectorsSsrMod.setPinnedEventTooltip(reuseKey, true);
+  let html;
+  try {
+    html = renderToStaticMarkup(
+      React.createElement(TranscriptEventLine, {
+        id: eventId,
+        label: "上下文已压缩",
+        description: "压缩前 12,000 tokens",
+        enableTooltip: true,
+      }),
+    );
+  } finally {
+    projectorsSsrMod.setPinnedEventTooltip(reuseKey, false);
+  }
+  for (const tok of ["transcript-event", "muted", "relative", "my-5", "text-[0.78571rem]", "leading-[1.5]"]) {
+    assert.ok(hasHtmlClass(html, tok), `事件行缺少基线样式类 ${tok}`);
+  }
+  const btnMatch = html.match(/<button\b[^>]*class="[^"]*\btranscript-event-info\b[^"]*"[^>]*>/);
+  assert.ok(btnMatch, "须渲染 transcript-event-info 信息按钮");
+  for (const tok of ["h-[var(--control-inline-size,28px)]", "w-[var(--control-inline-size,28px)]", "rounded-full"]) {
+    assert.ok(hasHtmlClass(btnMatch[0], tok), `信息按钮缺少基线样式类 ${tok}`);
+  }
+  assert.doesNotMatch(btnMatch[0], /\btitle="/, "启用自定义气泡时不得挂原生 title 造成双弹窗");
+
+  const tipMatch = html.match(/<div\b[^>]*data-role="transcript-event-tooltip"[^>]*>/);
+  assert.ok(tipMatch, "钉住态须渲染 transcript-event-tooltip 气泡");
+  for (const tok of ["rounded-[12px]", "px-3", "py-2.5", "text-[length:var(--control-font-size-sm,12px)]", "leading-[1.65]", "tabular-nums"]) {
+    assert.ok(hasHtmlClass(tipMatch[0], tok), `详情气泡缺少基线样式类 ${tok}`);
+  }
+
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(TranscriptEventLine, {
+      id: `${eventId}-off`,
+      label: "上下文已压缩",
+      description: "降级原生提示",
+      enableTooltip: false,
+    }),
   );
-  assert.match(
-    eventLineSrc,
-    /transcript-event-info[\s\S]*?h-\[var\(--control-inline-size,28px\)\] w-\[var\(--control-inline-size,28px\)\][\s\S]*?rounded-full/,
-    "信息图标按钮须对回基线 28px 圆形样式，不显示圆角灰方块底",
-  );
-  assert.match(
-    eventLineSrc,
-    /data-role="transcript-event-tooltip"[\s\S]*?rounded-\[12px\][\s\S]*?px-3 py-2\.5[\s\S]*?text-\[length:var\(--control-font-size-sm,12px\)\] leading-\[1\.65\][\s\S]*?tabular-nums/,
-    "压缩/事件详情气泡须对回基线 --control-font-size-sm(12px)、1.65 行高、10px 12px 内边距、12px 圆角与 tabular-nums",
-  );
-  assert.match(eventLineSrc, /HOVER_POPUP_DELAY_MS/, "事件详情气泡 hover 弹出须遵循 300ms 最小延迟规范");
-  assert.match(eventLineSrc, /title=\{pinnableTooltip \? undefined : resolvedDescription\}/, "启用自定义气泡时不得挂原生 title 造成双弹窗");
+  assert.match(disabledHtml, /title="降级原生提示"/, "禁用自定义气泡时须回退原生 title");
 });
 
 test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留新版代码高亮与 diff 块效果", () => {
@@ -2880,47 +3285,143 @@ test("2026-12-18 回归：projectTurnsToTranscript 优先消费服务端 display
   assert.equal(quotedMsg.quotes[0].text, "原文引用");
 });
 
-test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具/看图折叠头悬停保持透明无灰底", () => {
-  const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
-  const goalSrc = readFileSync(path.join(convDir, "GoalBannerCard.tsx"), "utf8");
-  const queueSrc = readFileSync(path.join(convDir, "QueueSection.tsx"), "utf8");
-  const itemViewsSrc = readFileSync(path.join(convDir, "MessageItemViews.tsx"), "utf8");
-  const helpersSrc = readFileSync(path.join(convDir, "ConversationPaneHelpers.tsx"), "utf8");
+test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具/看图折叠头悬停保持透明无灰底", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [goalMod, itemViewsMod, helpersMod, queuePartsMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/MessageItemViews.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/QueueSectionParts.tsx"),
+  ]);
 
-  const goalControlsSlice = goalSrc.slice(goalSrc.indexOf('data-role="goal-controls"'), goalSrc.indexOf('data-role="goal-recovery-row"'));
-  assert.doesNotMatch(goalControlsSlice, /variant="ghost"/, "目标卡操作按钮不得再使用带 hover 灰底的 variant='ghost'");
-  assert.match(goalControlsSlice, /variant="plain"[\s\S]*?aria-label="停止目标"/, "目标卡操作按钮须统一使用 variant='plain'");
-  assert.doesNotMatch(queueSrc, /queued-menu-button[^"]*hover:(?:enabled:)?bg-hover/, "待发送队列「…」图标按钮悬停不得叠加灰底");
-  assert.doesNotMatch(itemViewsSrc, /tool-item[\s\S]{0,600}hover:bg-hover/, "正文工具折叠卡头悬停不得叠加灰底");
-  assert.doesNotMatch(helpersSrc, /image-view-item[\s\S]{0,420}hover:bg-hover/, "正文看图折叠头悬停不得叠加灰底");
+  const goalHtml = renderToStaticMarkup(
+    React.createElement(goalMod.GoalBannerCard, {
+      paneId: "goal-hover",
+      goal: { id: "g-1", status: "running", objective: "测试目标", startedAtMs: 1_000 },
+      backend: "codex",
+      online: true,
+      readOnly: false,
+      onEdit: () => {},
+      onPause: () => {},
+      onCancel: () => {},
+    }),
+  );
+  const goalControlsHtml = goalHtml.slice(goalHtml.indexOf('data-role="goal-controls"'));
+  assert.ok(goalControlsHtml.includes("goal-edit-button"), "目标卡须渲染行内操作按钮");
+  assert.equal(hasHoverBgToken(goalControlsHtml), false, "目标卡操作按钮不得叠加 hover 灰底");
+  const goalAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/GoalBannerCard.tsx");
+  const goalBtns = findJsxOpenings(goalAst, el => {
+    if (getMemberPath(el.name) !== "Button") return false;
+    return hasAncestor(goalAst, el, anc => anc.type === "JSXElement" && getJsxAttrString(anc.openingElement, "data-role") === "goal-controls");
+  });
+  for (const btn of goalBtns) {
+    if (getJsxAttrString(btn, "className")?.includes("goal-action-button") || getJsxClassText(btn).includes("goal-edit-button")) {
+      assert.equal(getJsxAttrString(btn, "variant"), "plain", "目标卡操作按钮须统一使用 variant='plain'");
+    }
+  }
+
+  const queueHtml = renderToStaticMarkup(
+    React.createElement(queuePartsMod.QueuedRowControls, {
+      backend: "codex",
+      accepted: false,
+      active: true,
+      readOnly: false,
+      busy: false,
+      compacting: false,
+      awaitingReceipt: false,
+      manualPaused: false,
+      retryable: false,
+      compact: false,
+      showSteeringPending: false,
+      showClaudeSendAll: false,
+      showPerRowControls: true,
+      primaryLabel: "引导",
+      primaryAriaLabel: "引导",
+      primaryDisabled: false,
+      primaryTitle: "引导",
+      menuDisabled: false,
+      menuItems: [{ id: "delete", label: "删除消息", onSelect: () => {} }],
+      contextMenuItems: [],
+      moreMenuOpen: false,
+      setMoreMenuOpen: () => {},
+      contextPoint: null,
+      setContextPoint: () => {},
+      hasPrimaryAction: false,
+      onPrimaryClick: () => {},
+      onClaudeSendAll: () => {},
+    }),
+  );
+  const queueMenuBtn = queueHtml.match(/<button\b[^>]*class="[^"]*\bqueued-menu-button\b[^"]*"[^>]*>/);
+  assert.ok(queueMenuBtn, "须渲染待发送队列「…」图标按钮");
+  assert.equal(hasHoverBgToken(queueMenuBtn[0]), false, "待发送队列「…」图标按钮悬停不得叠加灰底");
+
+  const toolHtml = renderToStaticMarkup(
+    React.createElement(itemViewsMod.ToolCallDetailCard, {
+      itemId: "tc-1",
+      toolCall: { id: "tc-1", kind: "commandExecution", title: "echo ok", status: "completed" },
+    }),
+  );
+  const toolHeaderBtn = toolHtml.match(/<button\b[^>]*aria-expanded="[^"]*"[^>]*>/);
+  assert.ok(toolHeaderBtn, "须渲染正文工具折叠卡头按钮");
+  assert.equal(hasHoverBgToken(toolHeaderBtn[0]), false, "正文工具折叠卡头悬停不得叠加灰底");
+
+  const imageViewHtml = renderToStaticMarkup(
+    React.createElement(helpersMod.ImageViewGroupBlock, {
+      groupId: "img-1",
+      steps: [{ id: "s1", type: "imageView", path: "a.png", url: "data:image/png;base64,AA==" }],
+      running: false,
+    }),
+  );
+  const imgSummary = imageViewHtml.match(/<summary\b[^>]*>/);
+  assert.ok(imgSummary, "须渲染正文看图折叠头 summary");
+  assert.equal(hasHoverBgToken(imgSummary[0]), false, "正文看图折叠头悬停不得叠加灰底");
 });
 
 /* ---------- 17. LP-0012 / LP-0627 / LP-0629 历史消息行内编辑功能逻辑对齐 ---------- */
 
 test("[LP-0012] 行内编辑引用预览 Popover 复用与未接通空壳钩子清理", async () => {
-  const protocolEditSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/messages/message-edit.ts"), "utf8");
-  const chipsBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");
-  const editInlineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx"), "utf8");
-  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [protocolEditMod, chipsBarMod, editInlineMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerChipsBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/MessageEditInline.tsx"),
+  ]);
 
-  // 1) 清理 protocol/messages/message-edit.ts 空壳注册钩子，且已删除的生产不可达 protocol/index.ts 不得回流
-  assert.equal(protocolEditSrc.includes("registerMessageEditUiHooks"), false, "LP-0012：不得残留未接通空壳 registerMessageEditUiHooks");
-  assert.equal(protocolEditSrc.includes("closeQuotePreviewPopoverHook"), false, "LP-0012：不得残留空函数 closeQuotePreviewPopoverHook");
+  assert.equal("registerMessageEditUiHooks" in protocolEditMod, false, "LP-0012：不得残留未接通空壳 registerMessageEditUiHooks");
+  assert.equal("closeQuotePreviewPopoverHook" in protocolEditMod, false, "LP-0012：不得残留空函数 closeQuotePreviewPopoverHook");
   assert.equal(existsSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/index.ts")), false, "LP-0012：废弃出口 protocol/index.ts 不得回流");
+  assert.equal(typeof chipsBarMod.ComposerQuotesStrip, "function", "LP-0012：ComposerChipsBar 必须导出 ComposerQuotesStrip");
 
-  // 2) ComposerChipsBar 导出 ComposerQuotesStrip 供 MessageEditInline 复用，且保留 >=32x32px 触屏热区与 quote-preview-popover
-  assert.match(chipsBarSrc, /export function ComposerQuotesStrip\b/, "LP-0012：ComposerChipsBar 必须导出 ComposerQuotesStrip");
-  assert.match(chipsBarSrc, /data-role="quote-preview-popover"/, "LP-0012：ComposerQuotesStrip 必须内置引用预览 Popover");
-  assert.match(chipsBarSrc, /max-\[760px\]:min-h-\[32px\] max-\[760px\]:w-8/, "LP-0012：触屏端 × 按钮热区必须 >=32x32px");
+  const sampleQuotes = [{ id: "q-lp12", kind: "file", title: "demo.ts", sourcePath: "src/demo.ts", text: "const x = 1;" }];
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(chipsBarMod.ComposerQuotesStrip, { quotes: sampleQuotes, disabled: false, onRemoveQuote: () => {} }),
+  );
+  assert.ok(hasHtmlClass(stripHtml, "max-[760px]:min-h-[32px]") && hasHtmlClass(stripHtml, "max-[760px]:w-8"), "LP-0012：触屏端 × 按钮热区必须 >=32x32px");
+  const chipsAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx");
+  assert.ok(findJsxOpenings(chipsAst, el => getJsxAttrString(el, "data-role") === "quote-preview-popover").length > 0, "LP-0012：ComposerQuotesStrip 必须内置引用预览 Popover");
 
-  // 3) MessageEditInline 复用 ComposerQuotesStrip，彻底移除静态 edit-quote-pill
-  assert.match(editInlineSrc, /ComposerQuotesStrip/, "LP-0012：MessageEditInline 必须复用 ComposerQuotesStrip 以提供点击预览与隔离卸载");
-  assert.equal(editInlineSrc.includes('data-role="edit-quote-pill"'), false, "LP-0012：不得保留无法预览的静态 edit-quote-pill 实现");
+  const editHtml = renderToStaticMarkup(
+    React.createElement(editInlineMod.MessageEditInline, {
+      item: { id: "m-12", turnId: "t-12", role: "user", text: "修改内容", quotes: sampleQuotes },
+      backend: "codex",
+      supportsHistoryEdit: true,
+      revertsFiles: true,
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.equal(editHtml.includes('data-role="edit-quote-pill"'), false, "LP-0012：不得保留无法预览的静态 edit-quote-pill 实现");
+  assert.ok(editHtml.includes('data-role="top-quote-card"'), "LP-0012：MessageEditInline 必须复用 ComposerQuotesStrip");
 
-  // 4) ConversationMessageRow 透传 onJumpToQuoteSource 供行内编辑引用预览定位原位置
-  assert.match(
-    rowSrc,
-    /<MessageEditInline[\s\S]*?onJumpToQuoteSource=\{props\.onJumpToQuoteSource\}/,
+  const rowAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx");
+  const editEl = findJsxOpenings(rowAst, el => getMemberPath(el.name) === "MessageEditInline")[0];
+  assert.equal(
+    getMemberPath(getJsxAttrValueNode(editEl, "onJumpToQuoteSource")),
+    "props.onJumpToQuoteSource",
     "LP-0012：ConversationMessageRow 必须向 MessageEditInline 透传 onJumpToQuoteSource",
   );
 });
@@ -3835,31 +4336,25 @@ test("[LP-0288] AGY 点击停止后释放 stopping 恢复消息编辑按钮、�
       if (body.threadId === "antigravity-stop-a") resolveA = resolve;
       else resolveB = resolve;
     });
+  const callStop = threadId =>
+    fx.composer.stopGeneration("main", threadId, {
+      backend: "antigravity",
+      bindingEpoch: currentEpoch,
+      getBindingEpoch: () => currentEpoch,
+      getCurrentThreadId: () => currentThreadId,
+      reloadThread: async () => {},
+      onAfterStop: tid => switchRenders.push(tid),
+      onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    });
   currentThreadId = "antigravity-stop-a";
   currentEpoch = 10;
-  const stopA = fx.composer.stopGeneration("main", "antigravity-stop-a", {
-    backend: "antigravity",
-    bindingEpoch: currentEpoch,
-    getBindingEpoch: () => currentEpoch,
-    getCurrentThreadId: () => currentThreadId,
-    reloadThread: async () => {},
-    onAfterStop: tid => switchRenders.push(tid),
-    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
-  });
+  const stopA = callStop("antigravity-stop-a");
   assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, true);
 
   currentThreadId = "antigravity-stop-b";
   currentEpoch = 11;
   fx.receiptStore.getState().setActivity("main", { stopping: false });
-  const stopB = fx.composer.stopGeneration("main", "antigravity-stop-b", {
-    backend: "antigravity",
-    bindingEpoch: currentEpoch,
-    getBindingEpoch: () => currentEpoch,
-    getCurrentThreadId: () => currentThreadId,
-    reloadThread: async () => {},
-    onAfterStop: tid => switchRenders.push(tid),
-    onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
-  });
+  const stopB = callStop("antigravity-stop-b");
   assert.equal(fx.receiptStore.getState().owners.main?.activities.stopping, true);
 
   resolveA({ ok: true, threadId: "antigravity-stop-a", stopRequested: true });
@@ -3891,41 +4386,28 @@ test("[LP-0289] 历史编辑提交前持久保存修改文字，不能把普通�
     scheduledAtMs: null,
   };
   let editRequestCount = 0;
-  const fx = await createEditRuntimeFixture(
-    async apiPath => {
-      if (apiPath === "/api/action/editMessage") {
-        editRequestCount += 1;
-        if (editRequestCount === 1) {
-          return new Promise(resolve => {
-            resolveEdit = resolve;
-          });
-        }
-        return { requestId: "req-edit-2", state: "failed", result: { ok: false, message: "编辑提交被拒绝" } };
+  const handleEditRequest = async apiPath => {
+    if (apiPath === "/api/action/editMessage") {
+      editRequestCount += 1;
+      if (editRequestCount === 1) {
+        return new Promise(resolve => {
+          resolveEdit = resolve;
+        });
       }
-      return { ok: true };
+      return { requestId: "req-edit-2", state: "failed", result: { ok: false, message: "编辑提交被拒绝" } };
+    }
+    return { ok: true };
+  };
+  const fx = await createEditRuntimeFixture(handleEditRequest, {
+    initialThreadId: "main",
+    conversationOptions: {
+      draftBacking: undefined,
     },
-    {
-      initialThreadId: "main",
-      conversationOptions: {
-        draftBacking: undefined,
-      },
-    },
-  );
+  });
   // 注入共享 draftBacking，验证持久化记录与失败恢复衔接
   const convWithPersistence = fx.convMod.createConversationController({
     transport: {
-      requestJson: async (apiPath, body, opts) => {
-        if (apiPath === "/api/action/editMessage") {
-          editRequestCount += 1;
-          if (editRequestCount === 1) {
-            return new Promise(resolve => {
-              resolveEdit = resolve;
-            });
-          }
-          return { requestId: "req-edit-2", state: "failed", result: { ok: false, message: "编辑提交被拒绝" } };
-        }
-        return { ok: true };
-      },
+      requestJson: handleEditRequest,
       randomId: () => `req-edit-${editRequestCount + 1}`,
       getAuthScope: () => "scope-1",
       getAuthEpoch: () => fx.receiptStore.getState().authEpoch,
@@ -4694,28 +5176,42 @@ test("[LP-0456] Claude nativeDialog 审批回调完整透传 optionId / optionIn
 });
 
 test("[LP-0730] 远程退出宿主接线：确认框文案、expectedDeviceId 校验与失败错误提示（WorkspaceRootApp / LoginScreen）", async () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const expectedDesc = "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。";
+  const logoutContent = rootMod.resolveRootConfirmDialogContent({ kind: "logout", expectedDeviceId: "dev-730" });
+  assert.equal(logoutContent.description, expectedDesc, "LP-0730：WorkspaceRootApp 退出确认文案必须与 6072e9be6 一致");
+  assert.equal(logoutContent.title, "退出");
+  assert.equal(logoutContent.confirmLabel, "退出");
 
-  // 1) 确认框文案对齐 6072e9be6 shell.js:689：「退出 / 将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。 / 退出」
-  assert.match(rootSrc, /将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。/, "LP-0730：WorkspaceRootApp 退出确认文案必须与 6072e9be6 一致");
-  assert.match(loginSrc, /将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。/, "LP-0730：LoginScreen 退出确认文案必须与 6072e9be6 一致");
-
-  // 2) 打开确认框时快照 deviceId 并向 auth.logout 透传 expectedDeviceId，且捕获 /api/logout 失败弹错误提示不吞错也不产生未处理拒绝
-  assert.match(
-    rootSrc,
-    /kind\s*:\s*"logout"\s*,\s*expectedDeviceId\s*:\s*authState\.deviceId/,
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  assert.ok(
+    findCalls(rootAst, c => getMemberPath(c.callee) === "setConfirmDialog").some(c => {
+      const payload = getObjProp(c.arguments[0], "payload")?.value;
+      return getStaticStringValue(getObjProp(payload, "kind")?.value) === "logout" && getMemberPath(getObjProp(payload, "expectedDeviceId")?.value) === "authState.deviceId";
+    }),
     "LP-0730：WorkspaceRootApp 打开退出确认框时须快照 authState.deviceId",
   );
-  assert.match(
-    rootSrc,
-    /auth\s*\.logout\(\{\s*expectedDeviceId\s*:\s*confirmState\.expectedDeviceId\s*\}\)/,
-    "LP-0730：WorkspaceRootApp 确认退出须传 expectedDeviceId",
+  const rootLogoutCall = findCalls(rootAst, c => getMemberPath(c.callee) === "auth.logout" && getMemberPath(getObjProp(c.arguments[0], "expectedDeviceId")?.value) === "confirmState.expectedDeviceId")[0];
+  assert.ok(rootLogoutCall, "LP-0730：WorkspaceRootApp 确认退出须传 expectedDeviceId");
+  assert.ok(
+    hasAncestor(rootAst, rootLogoutCall, anc => anc.type === "CallExpression" && anc.callee?.type === "MemberExpression" && anc.callee.property?.name === "catch" && findCalls({ program: anc.arguments[0] }, cc => getMemberPath(cc.callee) === "showNotice").length > 0),
+    "LP-0730：WorkspaceRootApp 须捕获 logout 失败并调用 showNotice 提示错误",
   );
-  assert.match(rootSrc, /auth\s*\.logout\([\s\S]*?\.catch\([\s\S]*?showNotice\(/, "LP-0730：WorkspaceRootApp 须捕获 logout 失败并调用 showNotice 提示错误");
 
-  assert.match(loginSrc, /expectedDeviceId/, "LP-0730：LoginScreen 须快照并透传 expectedDeviceId 给 onLogout");
-  assert.match(loginSrc, /onLogout\([\s\S]*?\.catch\([\s\S]*?showToast\(/, "LP-0730：LoginScreen 须捕获 onLogout 失败并提示错误");
+  const loginAst = parseTsxAst("apps/elves-workspace/src/workspace/LoginScreen.tsx");
+  const loginDialog = findJsxOpenings(loginAst, el => getMemberPath(el.name) === "ConfirmDialog")[0];
+  assert.ok(loginDialog && collectStringLiterals(getJsxAttrValueNode(loginDialog, "description")).includes(expectedDesc), "LP-0730：LoginScreen 退出确认文案必须与 6072e9be6 一致");
+  const loginLogoutCall = findCalls(loginAst, c => getMemberPath(c.callee) === "onLogout" && Boolean(getObjProp(c.arguments[0], "expectedDeviceId")))[0];
+  assert.ok(loginLogoutCall, "LP-0730：LoginScreen 须快照并透传 expectedDeviceId 给 onLogout");
+  let loginCatchShowsToast = false;
+  walkAst(loginAst.program, n => {
+    if (n.type === "CallExpression" && n.callee?.type === "MemberExpression" && n.callee.property?.name === "catch") {
+      const chainText = astNodeText(loginAst, n.callee.object);
+      if (chainText.includes("onLogout(") && findCalls({ program: n.arguments[0] }, cc => getMemberPath(cc.callee) === "showToast").length > 0) loginCatchShowsToast = true;
+    }
+  });
+  assert.ok(loginCatchShowsToast, "LP-0730：LoginScreen 须捕获 onLogout 失败并提示错误");
 });
 
 // LP-0004（附录 B.6 / 旧位置 assets/harness/features/messages/edited-files.js:16-37,435,464-490）
@@ -4975,16 +5471,30 @@ test("[LP-0535] 输入框 @ 提及搜索按 capabilities.workspaceMentionSearch 
     "降级 /api/workspace/files 后必须按 query 在前端做子串过滤",
   );
 
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /searchFileMentions\(\s*target\s*,\s*query\s*,\s*\{[\s\S]*?supportsMentionSearch\s*:\s*authState\.capabilities\.workspaceMentionSearch\s*===\s*true/,
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  assert.ok(
+    findCalls(rootAst, c => {
+      const name = getMemberPath(c.callee);
+      if (!name || !name.endsWith("searchFileMentions")) return false;
+      const optExpr = getObjProp(c.arguments[2], "supportsMentionSearch")?.value;
+      return optExpr?.type === "BinaryExpression" && optExpr.operator === "===" && getMemberPath(optExpr.left) === "authState.capabilities.workspaceMentionSearch" && optExpr.right?.value === true;
+    }).length > 0,
     "WorkspaceRootApp 必须读取 authState.capabilities.workspaceMentionSearch === true 并传给 composer.searchFileMentions",
   );
-  const keyHandlersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
-  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.doesNotMatch(keyHandlersSrc, /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/);
-  assert.doesNotMatch(vtSrc, /\},\s*\[controller,\s*onAutoFollowChange\]\);/);
+  const depNamesOfHooks = relPath =>
+    findCalls(parseTsxAst(relPath), c => c.arguments[1]?.type === "ArrayExpression").map(c => c.arguments[1].elements.map(el => getMemberPath(el)));
+  assert.equal(
+    depNamesOfHooks("apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts").some(
+      deps => deps.length === 3 && deps[0] === "activeAtQuerySegment" && deps[1] === "activeAtQueryValue" && deps[2] === "params.onSearchWorkspaceFiles",
+    ),
+    false,
+  );
+  assert.equal(
+    depNamesOfHooks("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx").some(
+      deps => deps.length === 2 && deps[0] === "controller" && deps[1] === "onAutoFollowChange",
+    ),
+    false,
+  );
   // fix4 G1-A 尾项：filterFileMentionCandidates 默认上限须对齐旧版 60 条（而非 40 条）
   const acModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
   const seventyFiles = Array.from({ length: 70 }, (_, i) => ({ path: `src/needle-${i + 1}.ts`, isDir: false }));
@@ -6608,11 +7118,11 @@ test("[LP-0244] OPT-001：提示词优化设置优先使用已有持久化模型
 });
 
 test('[LP-0245] 模型菜单宽度：提示词优化优化模型 Select 配置 menuWidth="model" 与 #prompt-optimization-model（搬自 04-permissions-composer-theme.case.mjs:4068）', () => {
-  const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
-  const modelSelectMatch = auxBarsSrc.match(/<Select\b[^>]*?ariaLabel="优化模型"[^>]*?\/>/);
-  assert.ok(modelSelectMatch, "应能定位提示词优化弹窗中的优化模型 <Select>");
-  assert.equal(/menuWidth="model"/.test(modelSelectMatch[0]), true, '优化模型 Select 必须配置统一模型菜单宽度 menuWidth="model"（250px~350px）');
-  assert.equal(/id="prompt-optimization-model"/.test(modelSelectMatch[0]), true, "优化模型 Select 必须保留稳定标识 #prompt-optimization-model");
+  const auxBarsAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx");
+  const modelSelect = findJsxOpenings(auxBarsAst, el => getMemberPath(el.name) === "Select" && getJsxAttrString(el, "ariaLabel") === "优化模型")[0];
+  assert.ok(modelSelect, "应能定位提示词优化弹窗中的优化模型 <Select>");
+  assert.equal(getJsxAttrString(modelSelect, "menuWidth"), "model", '优化模型 Select 必须配置统一模型菜单宽度 menuWidth="model"（250px~350px）');
+  assert.equal(getJsxAttrString(modelSelect, "id"), "prompt-optimization-model", "优化模型 Select 必须保留稳定标识 #prompt-optimization-model");
 });
 
 test("[LP-0248] 提示词优化弹窗：首读骨架、切换实例、expectedRevision 保存、首读失败重试、跨端冲突重读、只读切换与 model_required 自动弹窗（搬自 14-skeleton-scheduled-redesign.case.mjs:1287,2480,2540,2613）", async () => {
@@ -7196,18 +7706,19 @@ test("[LP-0507] 提示词优化跨会话运行态注册表：切走后台完成�
     cc.dispose();
     h.runner.dispose();
 
-    // LP-0507：useWorkspaceRootAux.ts 的 applyActiveDraft 必须同步更新 promptOptContextRef.current.draft，
-    // 避免紧随其后的 registry.notifyHosts() 在 React 重渲染前读到旧文本把 optimized 重置回 idle
-    const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
-    const applyBlock = auxSrc.slice(auxSrc.indexOf("applyActiveDraft:"), auxSrc.indexOf("loadBackgroundDraft:"));
-    assert.match(
-      applyBlock,
-      /promptOptContextRef\.current\s*=/,
-      "LP-0507：applyActiveDraft 必须同步刷新 promptOptContextRef.current.draft 以免 notifyHosts 同帧将 optimized 重置为 idle",
-    );
-    assert.match(
-      auxSrc,
-      /isRebinding:\s*\(\)\s*=>\s*promptOptContextRef\.current\.isDraftRebinding/,
+    const auxAst = parseTsxAst("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+    const runnerCall = findCalls(auxAst, c => getMemberPath(c.callee) === "createPromptOptimizationRunner")[0];
+    assert.ok(runnerCall?.arguments[0]?.type === "ObjectExpression", "应能定位 createPromptOptimizationRunner 调用参数");
+    const applyProp = getObjProp(runnerCall.arguments[0], "applyActiveDraft");
+    assert.ok(applyProp, "createPromptOptimizationRunner 须配置 applyActiveDraft");
+    let updatesContextRef = false;
+    walkAst(applyProp.value, n => {
+      if (n.type === "AssignmentExpression" && getMemberPath(n.left) === "promptOptContextRef.current") updatesContextRef = true;
+    });
+    assert.ok(updatesContextRef, "LP-0507：applyActiveDraft 必须同步刷新 promptOptContextRef.current.draft 以免 notifyHosts 同帧将 optimized 重置为 idle");
+    const rebindingProp = getObjProp(runnerCall.arguments[0], "isRebinding");
+    assert.ok(
+      rebindingProp && astNodeText(auxAst, rebindingProp.value).includes("promptOptContextRef.current.isDraftRebinding"),
       "LP-0507：createPromptOptimizationRunner 须接入 isDraftRebinding 防止切会话异步加载草稿期间用旧稿签名误清目标优化态",
     );
   }
@@ -9853,7 +10364,8 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
 
   assert.equal(uiMod.HOVER_POPUP_DELAY_MS, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
 
-  // 1) 原需求注释与 6 份编辑区源码均接入 ComposerHoverTooltip（禁止裸露 HTML title）
+  // 1) 原需求注释与 6 份编辑区源码均接入 ComposerHoverTooltip（AST 校验 import 与 JSX 嵌套）
+  const convRelDir = "apps/elves-workspace/src/workspace/conversation";
   const targetFiles = [
     "ComposerAuxBars.tsx",
     "ComposerAttachmentsBar.tsx",
@@ -9862,100 +10374,99 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
     "ComposerFooterBar.tsx",
     "ComposerAutocompleteMenu.tsx",
   ];
-  const sources = Object.fromEntries(
-    targetFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation", file), "utf8")]),
-  );
+  const asts = Object.fromEntries(targetFiles.map(file => [file, parseTsxAst(`${convRelDir}/${file}`)]));
   for (const file of targetFiles) {
-    assert.match(sources[file], /import\s*\{[^}]*ComposerHoverTooltip[^}]*\}\s*from\s*"\.\/ComposerToolbarMenus"/, `${file} 必须导入 ComposerHoverTooltip`);
-    assert.match(sources[file], /<ComposerHoverTooltip\b/, `${file} 必须使用 ComposerHoverTooltip 包裹提示目标`);
+    assert.ok(hasImportName(asts[file], "./ComposerToolbarMenus", "ComposerHoverTooltip"), `${file} 必须导入 ComposerHoverTooltip`);
+    assert.ok(findJsxOpenings(asts[file], el => getMemberPath(el.name) === "ComposerHoverTooltip").length > 0, `${file} 必须使用 ComposerHoverTooltip 包裹提示目标`);
   }
   assert.ok(
-    Object.values(sources).some(src =>
-      src.includes("用户要求 hover 信息跟随 Codex 配色；浏览器原生 title 无法应用网页主题，编辑区改用可访问的普通提示层。（LP-0835 按 6072e9be6 恢复）"),
+    Object.values(asts).some(ast =>
+      ast.sourceText.includes("用户要求 hover 信息跟随 Codex 配色；浏览器原生 title 无法应用网页主题，编辑区改用可访问的普通提示层。（LP-0835 按 6072e9be6 恢复）"),
     ),
     "LP-0835 必须恢复 ui/tooltip.js:6 原需求注释",
   );
 
-  // 2) 各文件核心节点包裹校验（含异步 Fast 状态、附件/移除、新建分支与清除、引用/芯片、底栏额度/详情、Slash 技能）
-  assert.match(sources["ComposerAuxBars.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="prompt-optimize-btn"/, "提示词优化按钮必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerAuxBars.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?prompt-optimization-settings-status/,
-    "优化设置状态文案必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(sources["ComposerAuxBars.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="composer-fast-toggle"/, "Fast 开关必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerAttachmentsBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?composer-video-preview-trigger/,
-    "视频附件预览必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(
-    sources["ComposerAttachmentsBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?composer-local-attachment-icon/,
-    "文件/文件夹附件图标必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(sources["ComposerAttachmentsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?<figcaption/, "附件标题 figcaption 必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerAttachmentsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?composer-attachment-remove/, "附件移除按钮必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerBanners.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="clear-new-chat-project"/, "清除项目按钮必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerBanners.tsx"], /<ComposerHoverTooltip[\s\S]*?data-role="new-chat-git-branch"/, "Git 分支徽章必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerChipsBar.tsx"],
-    /quote-pill-main[\s\S]*?<ComposerHoverTooltip[\s\S]*?disabled=\{effectiveOpen\}/,
+  // 2) 各文件核心节点包裹校验（AST 祖先链精确核对）
+  const assertWrappedInTooltip = (file, pred, msg) => {
+    const ast = asts[file];
+    const consts = collectConstStrings(ast);
+    const hits = findJsxOpenings(ast, el => pred(el, getJsxClassText(el, consts)));
+    assert.ok(hits.some(el => isInsideJsxTag(ast, el, "ComposerHoverTooltip")), msg);
+  };
+  const hasRole = (el, role) => getJsxAttrString(el, "data-role") === role;
+  assertWrappedInTooltip("ComposerAuxBars.tsx", el => hasRole(el, "prompt-optimize-btn"), "提示词优化按钮必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAuxBars.tsx", (_el, cls) => hasClassToken(cls, "prompt-optimization-settings-status"), "优化设置状态文案必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAuxBars.tsx", el => hasRole(el, "composer-fast-toggle"), "Fast 开关必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAttachmentsBar.tsx", (_el, cls) => hasClassToken(cls, "composer-video-preview-trigger"), "视频附件预览必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAttachmentsBar.tsx", (_el, cls) => hasClassToken(cls, "composer-local-attachment-icon"), "文件/文件夹附件图标必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAttachmentsBar.tsx", el => el.name?.name === "figcaption", "附件标题 figcaption 必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAttachmentsBar.tsx", (_el, cls) => hasClassToken(cls, "composer-attachment-remove"), "附件移除按钮必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerBanners.tsx", el => hasRole(el, "clear-new-chat-project"), "清除项目按钮必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerBanners.tsx", el => hasRole(el, "new-chat-git-branch"), "Git 分支徽章必须包裹 ComposerHoverTooltip");
+  assert.ok(
+    findJsxOpenings(asts["ComposerChipsBar.tsx"], el => getMemberPath(el.name) === "ComposerHoverTooltip" && getMemberPath(getJsxAttrValueNode(el, "disabled")) === "effectiveOpen").length > 0,
     "引用胶囊必须包裹 ComposerHoverTooltip 且预览展开时禁用悬停",
   );
-  assert.match(sources["ComposerChipsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?data-file-mention-path=/, "文件引用芯片必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerChipsBar.tsx"], /<ComposerHoverTooltip[\s\S]*?data-skill-name=/, "Skill 芯片必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?\{detailTitle\}/, "Token 统计详情标题必须包裹 ComposerHoverTooltip");
-  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-group-tab/, "额度分组 Tab 必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerFooterBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?data-role="quota-account-email"/,
-    "额度弹层账号邮箱必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(
-    sources["ComposerFooterBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?data-role="quota-email-toggle"/,
-    "额度弹层邮箱显隐按钮必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-subscription/, "额度弹层订阅徽章必须包裹 ComposerHoverTooltip");
-  const quotaStatsBlock = sources["ComposerFooterBar.tsx"].match(/<div className="claude-usage-stats[\s\S]*?<\/div>/)?.[0] ?? "";
-  assert.ok(quotaStatsBlock.length > 0, "必须存在 .claude-usage-stats 额度统计容器");
-  assert.doesNotMatch(quotaStatsBlock, /ComposerHoverTooltip/, "额度弹窗已消耗与预估总额度不得包裹悬停气泡 Tooltip");
-  assert.doesNotMatch(quotaStatsBlock, /\btitle=/, "额度弹窗已消耗与预估总额度不得透传原生 title 提示");
-  assert.match(quotaStatsBlock, /<QuotaMetricBadge[\s\S]*?kind="consumed"/, "额度已消耗指标必须保留渲染");
-  assert.match(quotaStatsBlock, /<QuotaMetricBadge[\s\S]*?kind="forecast"/, "额度预测指标必须保留渲染");
-  const footerModForQuota = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  assertWrappedInTooltip("ComposerChipsBar.tsx", el => getJsxAttr(el, "data-file-mention-path") !== null, "文件引用芯片必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerChipsBar.tsx", el => getJsxAttr(el, "data-skill-name") !== null, "Skill 芯片必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerFooterBar.tsx", el => el.name?.name === "strong" && getMemberPath(getJsxAttrValueNode(el, "title")) === "detailTitle", "Token 统计详情标题必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerFooterBar.tsx", (_el, cls) => hasClassToken(cls, "claude-usage-group-tab"), "额度分组 Tab 必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerFooterBar.tsx", el => hasRole(el, "quota-account-email"), "额度弹层账号邮箱必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerFooterBar.tsx", el => hasRole(el, "quota-email-toggle"), "额度弹层邮箱显隐按钮必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerFooterBar.tsx", (_el, cls) => hasClassToken(cls, "claude-usage-subscription"), "额度弹层订阅徽章必须包裹 ComposerHoverTooltip");
+
+  const footerAst = asts["ComposerFooterBar.tsx"];
+  const quotaStatsEl = findJsxOpenings(footerAst, el => hasClassToken(getJsxClassText(el), "claude-usage-stats"))[0];
+  assert.ok(quotaStatsEl, "必须存在 .claude-usage-stats 额度统计容器");
+  const quotaStatsJsx = footerAst.parents.get(quotaStatsEl);
+  assert.equal(findJsxOpenings({ program: quotaStatsJsx }, el => getMemberPath(el.name) === "ComposerHoverTooltip").length, 0, "额度弹窗已消耗与预估总额度不得包裹悬停气泡 Tooltip");
+  assert.equal(findJsxOpenings({ program: quotaStatsJsx }, el => getJsxAttr(el, "title") !== null).length, 0, "额度弹窗已消耗与预估总额度不得透传原生 title 提示");
+  const quotaKinds = findJsxOpenings({ program: quotaStatsJsx }, el => getMemberPath(el.name) === "QuotaMetricBadge").map(el => getJsxAttrString(el, "kind"));
+  assert.ok(quotaKinds.includes("consumed") && quotaKinds.includes("forecast"), "额度已消耗与预测指标必须保留渲染");
+
   for (const [kind, expectedLabel] of [
     ["consumed", "已消耗"],
     ["forecast", "预估总额度"],
   ]) {
-    const html = renderToStaticMarkup(React.createElement(footerModForQuota.QuotaMetricBadge, { kind, cost: 11.98, tokens: 77_222_289 }));
+    const html = renderToStaticMarkup(React.createElement(footerMod.QuotaMetricBadge, { kind, cost: 11.98, tokens: 77_222_289 }));
     assert.doesNotMatch(html, /\btitle=/, `${expectedLabel} 未传 title 时不得渲染原生 title 属性`);
     assert.match(html, new RegExp(`aria-label="${expectedLabel}`), `${expectedLabel} 必须保留无障碍 aria-label`);
   }
-  assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-reset/, "额度重置时间必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerFooterBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?popupClassName="w-max max-w-\[min\(420px,calc\(100vw-16px\)\)\] whitespace-pre-line tabular-nums"[\s\S]*?claude-usage-reset/,
-    "额度重置时间 Tooltip 必须启用 whitespace-pre-line、w-max、420px 视口上限与等宽数字保证每条时区独占一行不折断",
-  );
-  const toolbarPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenusParts.tsx"), "utf8");
-  assert.match(
-    toolbarPartsSrc,
-    /content\.includes\("\\n"\)\s*&&\s*"whitespace-pre-line"/,
+  const resetSpan = findJsxOpenings(footerAst, el => hasClassToken(getJsxClassText(el), "claude-usage-reset"))[0];
+  assert.ok(resetSpan && isInsideJsxTag(footerAst, resetSpan, "ComposerHoverTooltip"), "额度重置时间必须包裹 ComposerHoverTooltip");
+  let resetTip = null;
+  let curAnc = footerAst.parents.get(resetSpan);
+  while (curAnc) {
+    if (curAnc.type === "JSXElement" && getMemberPath(curAnc.openingElement?.name) === "ComposerHoverTooltip") {
+      resetTip = curAnc.openingElement;
+      break;
+    }
+    curAnc = footerAst.parents.get(curAnc);
+  }
+  const resetPopupCls = getJsxAttrString(resetTip, "popupClassName") || "";
+  for (const tok of ["w-max", "max-w-[min(420px,calc(100vw-16px))]", "whitespace-pre-line", "tabular-nums"]) {
+    assert.ok(hasClassToken(resetPopupCls, tok), `额度重置时间 Tooltip 必须包含 ${tok}`);
+  }
+
+  const toolbarPartsAst = parseTsxAst(`${convRelDir}/ComposerToolbarMenusParts.tsx`);
+  assert.ok(
+    findCalls(toolbarPartsAst, c => getMemberPath(c.callee) === "content.includes" && getStaticStringValue(c.arguments[0]) === "\n").length > 0 &&
+      toolbarPartsAst.sourceText.includes('"whitespace-pre-line"'),
     "ComposerHoverTooltip 针对含换行符的多行文案必须自动透传 whitespace-pre-line",
   );
-  assert.match(
-    toolbarPartsSrc,
-    /<Tooltip[\s\S]*?side="top"[\s\S]*?anchorToTrigger\b/,
-    "ComposerHoverTooltip 必须启用 anchorToTrigger，确保模型选择按钮等输入区气泡在侧边/关联会话下仍固定在按钮上方",
+  assert.ok(
+    findJsxOpenings(toolbarPartsAst, el => getMemberPath(el.name) === "Tooltip" && getJsxAttrString(el, "side") === "top" && getJsxAttr(el, "anchorToTrigger") !== null).length > 0,
+    "ComposerHoverTooltip 必须启用 anchorToTrigger 与 side='top'",
   );
-  const tooltipPrimSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
-  assert.match(
-    tooltipPrimSrc,
-    /if\s*\(anchorToTrigger\s*\|\|\s*!sideHoverPoint\s*\|\|\s*pinned\)\s*return undefined;/,
-    "Tooltip 启用 anchorToTrigger 时不得回退使用侧边会话鼠标指针虚拟锚点",
-  );
+  const tooltipPrimAst = parseTsxAst("packages/elves-ui/src/primitives/Tooltip.tsx");
+  let hasAnchorGuard = false;
+  walkAst(tooltipPrimAst.program, n => {
+    if (n.type === "IfStatement" && astNodeText(tooltipPrimAst, n.test).includes("anchorToTrigger") && astNodeText(tooltipPrimAst, n.test).includes("sideHoverPoint") && astNodeText(tooltipPrimAst, n.consequent).includes("return undefined")) {
+      hasAnchorGuard = true;
+    }
+  });
+  assert.ok(hasAnchorGuard, "Tooltip 启用 anchorToTrigger 时不得回退使用侧边会话鼠标指针虚拟锚点");
+
   const rootAuxMod = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
   const nowRefMs = Date.UTC(2026, 11, 21, 9, 58, 0);
   const resetRefMs = Date.UTC(2026, 11, 22, 1, 0, 0);
@@ -9968,7 +10479,7 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
     "",
     "非 IANA 时区标识（如 PST8PDT）必须返回空串以触发未知时区兜底",
   );
-  assert.match(sources["ComposerAutocompleteMenu.tsx"], /<ComposerHoverTooltip[\s\S]*?skill-option/, "Slash 技能选项必须包裹 ComposerHoverTooltip");
+  assertWrappedInTooltip("ComposerAutocompleteMenu.tsx", (_el, cls) => hasClassToken(cls, "skill-option"), "Slash 技能选项必须包裹 ComposerHoverTooltip");
 
   // 3) 运行时原生 title 抑制与恢复（对应 10-workspace-metrics-prosemirror.case.mjs:1481-1514）
   const attrs = new Map([["title", "本会话 Fast 已关闭，点击开启"]]);
@@ -12653,24 +13164,29 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
 
 // 尾项接线核对（LP-0198 删除确认弹窗文案/按钮/confirming 锁 + 退场期保留载荷不闪变「退出」 + LP-0518 projectPendingReceipts 透传）
 test("[LP-0198/LP-0518] WorkspaceRootApp 删除确认弹窗文案与 confirming 锁及 projectPendingReceipts 透传选项", async () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   const server = await getComposerSsrServer();
   const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
   assert.equal(typeof rootMod.resolveRootConfirmDialogContent, "function", "WorkspaceRootApp 须导出 resolveRootConfirmDialogContent");
 
-  assert.match(
-    rootSrc,
-    /将永久删除「\$\{confirmState\.thread\.title \|\| "未命名会话"\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。/,
-    "LP-0198：主会话删除确认文案须保留永久删除、原生会话历史与草稿、不可恢复与项目文件不受影响",
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  const hasCallNamed = (ast, method) => findCalls(ast, c => (c.callee?.type === "MemberExpression" && !c.callee.computed && c.callee.property?.name === method) || (c.callee?.type === "Identifier" && c.callee.name === method)).length > 0;
+  assert.ok(hasCallNamed(rootAst, "beginDeletionConfirm"), "LP-0198：打开删除确认弹窗前须登记 confirming 锁");
+  assert.ok(hasCallNamed(rootAst, "cancelDeletionConfirm"), "LP-0198：取消或退出删除确认弹窗须释放 confirming 锁");
+  assert.equal(findCalls(rootAst, c => getMemberPath(c.callee) === "setConfirmState" && c.arguments[0]?.type === "Literal" && c.arguments[0].value === null).length, 0, "关闭确认弹窗时不得清空 payload");
+  assert.ok(
+    findCalls(rootAst, c => getMemberPath(c.callee) === "setConfirmDialog" && c.arguments[0]?.type === "ArrowFunctionExpression").some(c => {
+      const body = unwrapParens(c.arguments[0].body);
+      return body?.type === "ObjectExpression" && body.properties.some(p => p.type === "SpreadElement") && getObjProp(body, "open")?.value?.value === false;
+    }),
+    "关闭确认弹窗时须仅将 open 置为 false",
   );
-  assert.match(rootSrc, /case "delete":[\s\S]{0,360}confirmLabel:\s*"删除会话"/, "LP-0198：删除确认主按钮文案须为「删除会话」");
-  assert.match(rootSrc, /beginDeletionConfirm\(/, "LP-0198：打开删除确认弹窗前须登记 confirming 锁");
-  assert.match(rootSrc, /cancelDeletionConfirm\(/, "LP-0198：取消或退出删除确认弹窗须释放 confirming 锁");
-  // 退场期间仅置 open: false 保留 payload，严禁 setConfirmState(null) 或无条件兜底「退出」。
-  assert.doesNotMatch(rootSrc, /setConfirmState\(null\)/, "关闭确认弹窗时不得清空 payload，须保留退场期原内容");
-  assert.match(rootSrc, /setConfirmDialog\(prev => \(\{ \.\.\.prev, open: false \}\)\)/, "关闭确认弹窗时须仅将 open 置为 false");
-  assert.match(rootSrc, /if \(!open && confirmDialog\.open && !confirmBusy\)/, "退场期间重复触发 onOpenChange(false) 不得重复结算取消");
-  assert.match(rootSrc, /if \(!confirmDialog\.open \|\| !confirmState \|\| confirmBusy\) return;/, "退场期间触发 onConfirm 不得执行副作用");
+  const confirmEl = findJsxOpenings(rootAst, el => getMemberPath(el.name) === "ConfirmDialog")[0];
+  assert.ok(confirmEl, "应能定位根级 ConfirmDialog");
+  const openChangeText = astNodeText(rootAst, getJsxAttrValueNode(confirmEl, "onOpenChange"));
+  assert.ok(openChangeText.includes("!open") && openChangeText.includes("confirmDialog.open") && openChangeText.includes("!confirmBusy"), "退场期间重复触发 onOpenChange(false) 不得重复结算取消");
+  const confirmBody = getJsxAttrValueNode(confirmEl, "onConfirm")?.body;
+  const firstGuard = confirmBody?.body?.[0];
+  assert.ok(firstGuard?.type === "IfStatement" && astNodeText(rootAst, firstGuard.test).includes("!confirmDialog.open") && astNodeText(rootAst, firstGuard.test).includes("!confirmState") && astNodeText(rootAst, firstGuard.test).includes("confirmBusy"), "退场期间触发 onConfirm 不得执行副作用");
 
   const emptyContent = rootMod.resolveRootConfirmDialogContent(null);
   assert.equal(emptyContent.title, "", "无载荷时不得兜底渲染「退出」标题");
@@ -12732,9 +13248,12 @@ test("[LP-0198/LP-0518] WorkspaceRootApp 删除确认弹窗文案与 confirming 
   assert.equal(logoutContent.confirmLabel, "退出");
   assert.equal(logoutContent.description, "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。");
 
-  assert.match(
-    rootSrc,
-    /projectPendingReceipts\(receiptOwner\?\.pending,\s*\{[\s\S]{0,220}currentDeviceId[\s\S]{0,220}backend[\s\S]{0,220}instanceDisabled/,
+  assert.ok(
+    findCalls(rootAst, c => {
+      if (getMemberPath(c.callee) !== "projectPendingReceipts" || c.arguments[1]?.type !== "ObjectExpression") return false;
+      const opts = c.arguments[1];
+      return Boolean(getObjProp(opts, "currentDeviceId") && getObjProp(opts, "backend") && getObjProp(opts, "instanceDisabled"));
+    }).length > 0,
     "LP-0518：WorkspaceRootApp 须向 projectPendingReceipts 透传 currentDeviceId、backend 与 instanceDisabled",
   );
 });
@@ -13986,15 +14505,23 @@ test("[LP-0616] CommandGroupBlock 无冗余 title、带 aria-busy 与较早过�
   assert.doesNotMatch(expandedHtml, /暂无详细步骤记录/, "存在 historyLoad 时不得显示空步骤占位文案");
 
   // 3) 展开触发补载回调须在事件处理外层执行而非嵌套于 React setOpen updater 内，避免 StrictMode 重复触发
-  assert.match(
-    activitySrc,
-    /用户要求减少会话正文鼠标悬停时弹出的冗余浏览器默认 title，过程\/思考汇总行仅保留 aria-label。/,
-    "ActivityGroup 须保留 LP-0616 原始需求注释",
+  const activityAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx");
+  assert.ok(
+    activityAst.comments.some(c =>
+      /用户要求减少会话正文鼠标悬停时弹出的冗余浏览器默认 title，过程\/思考汇总行仅保留 aria-label/.test(c.value),
+    ),
+    "ActivityGroup 须在单条源码注释中保留 LP-0616 原始需求语义（去除冗余 title、仅保留 aria-label）",
   );
-  assert.doesNotMatch(
-    activitySrc,
-    /setOpen\(prev\s*=>\s*\{[\s\S]{0,300}onLoadTurnHistory/,
-    "CommandGroupBlock 不得在 setOpen updater 内部调用 onLoadTurnHistory 副作用",
+  for (const call of findCalls(activityAst, c => getMemberPath(c.callee) === "setOpen")) {
+    const updater = call.arguments[0];
+    if (updater?.type === "ArrowFunctionExpression" || updater?.type === "FunctionExpression") {
+      assert.equal(findCalls({ program: updater }, c => getMemberPath(c.callee) === "onLoadTurnHistory").length, 0, "CommandGroupBlock 不得在 setOpen updater 内部调用 onLoadTurnHistory 副作用");
+    }
+  }
+  const summaryEl = findJsxOpenings(activityAst, el => el.name?.name === "summary")[0];
+  assert.ok(
+    summaryEl && findCalls({ program: getJsxAttrValueNode(summaryEl, "onClick") }, c => getMemberPath(c.callee) === "onLoadTurnHistory").length > 0,
+    "CommandGroupBlock 展开 summary 点击处理外层须调用 onLoadTurnHistory",
   );
 });
 
@@ -18041,10 +18568,9 @@ test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，�
     deleting: false,
   });
   assert.equal(disabledSendControls.sendDisabled, true, "LP-0488：instanceDisabled=true 时 resolvePromptComposerSendControls 必须禁用发送按钮");
-  const rootSrc0488 = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc0488,
-    /claudeCommandSupported\("goal",\s*\{[\s\S]{0,160}nativeCapabilities:/,
+  const rootAst0488 = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  assert.ok(
+    findCalls(rootAst0488, c => getMemberPath(c.callee) === "claudeCommandSupported" && getStaticStringValue(c.arguments[0]) === "goal" && Boolean(getObjProp(c.arguments[1], "nativeCapabilities"))).length > 0,
     'LP-0488：WorkspaceRootApp 须将当前实例已加载的 nativeCapabilities 透传给 claudeCommandSupported("goal", ...)',
   );
 
@@ -18307,12 +18833,28 @@ test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，�
   assert.equal(submitCalls, 0);
   ctrl.dispose();
 
-  // 5) 顶层装配接线校验：WorkspaceRootApp 必须向 conversation 透传 deleting，并向 buildMainSubmitMessageInput 透传 instanceEnabled
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  assert.match(rootSrc, /conversation=\{\{[\s\S]*?deleting:\s*selectedThreadDeleting/, "WorkspaceRootApp 必须向 conversation 透传 deleting");
-  assert.match(rootSrc, /buildMainSubmitMessageInput\(\{[\s\S]*?instanceEnabled:\s*!activeInstanceDisabled/, "WorkspaceRootApp 提交必须透传 instanceEnabled");
-  assert.match(dockSrc, /props\.deleting\s*\|\|\s*props\.instanceDisabled/, "ConversationDockStage composerDisabled 必须包含 instanceDisabled");
+  // 5) 顶层装配接线校验（AST 精确核对透传属性与逻辑或表达式）
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  const dockAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx");
+  assert.ok(
+    findJsxOpenings(rootAst).some(el => getMemberPath(getObjProp(getJsxAttrValueNode(el, "conversation"), "deleting")?.value) === "selectedThreadDeleting"),
+    "WorkspaceRootApp 必须向 conversation 透传 deleting",
+  );
+  assert.ok(
+    findCalls(rootAst, c => getMemberPath(c.callee) === "buildMainSubmitMessageInput").some(c => {
+      const expr = getObjProp(c.arguments[0], "instanceEnabled")?.value;
+      return expr?.type === "UnaryExpression" && expr.operator === "!" && getMemberPath(expr.argument) === "activeInstanceDisabled";
+    }),
+    "WorkspaceRootApp 提交必须透传 instanceEnabled",
+  );
+  let dockChecksBoth = false;
+  walkAst(dockAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.name === "composerDisabled") {
+      const txt = astNodeText(dockAst, n.init);
+      if (txt.includes("props.deleting") && txt.includes("props.instanceDisabled")) dockChecksBoth = true;
+    }
+  });
+  assert.ok(dockChecksBoth, "ConversationDockStage composerDisabled 必须包含 props.deleting 与 props.instanceDisabled");
 });
 
 /* ---------- LPK-p0-consistent-tests-02：LP-0323 / LP-0195 ---------- */
@@ -18701,13 +19243,32 @@ test("[LP-0155] creationLocationText 实例目录为空数组时回退 session.c
   }
 });
 
-test("[LP-0534] buildComposerFormSurfaceProps 须向 autocomplete 透传 selectedSkills 以排除已选 Skill", () => {
-  const controlsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
-  const acStart = controlsSrc.indexOf("autocomplete: {");
-  const acEnd = controlsSrc.indexOf("attachments: {", acStart);
-  assert.ok(acStart > 0 && acEnd > acStart);
-  const acBlock = controlsSrc.slice(acStart, acEnd);
-  assert.equal(acBlock.includes("selectedSkills: skills"), true, "LP-0534：PromptComposerControls 必须向 ComposerAutocompleteMenu 透传 selectedSkills: skills");
+test("[LP-0534] buildComposerFormSurfaceProps 须向 autocomplete 透传 selectedSkills 以排除已选 Skill", async () => {
+  const server = await getComposerSsrServer();
+  const { buildComposerFormSurfaceProps } = await server.ssrLoadModule("/src/workspace/conversation/PromptComposerControls.tsx");
+  const skills = [{ name: "audit", path: "/skills/audit/SKILL.md" }];
+  const surface = buildComposerFormSurfaceProps({
+    props: { paneId: "p-534", text: "", onTextChange: () => {}, skills, slashItems: [] },
+    handlers: {
+      autocompleteMenuId: "ac-534",
+      activeTriggerQuery: null,
+      autocompleteIndex: 0,
+      setAutocompleteIndex: () => {},
+      handleSelectSlashItem: () => {},
+      handleSelectFileMention: () => {},
+    },
+    isDisabled: false,
+    isPromptDisabled: false,
+    isAttachmentLocked: false,
+    allowStagedVideoPreview: false,
+    projectNameById: new Map(),
+    pmHostRef: { current: null },
+    placeholder: "",
+    compactForDock: false,
+    mobileScrollCollapsed: false,
+    lineCount: 1,
+  });
+  assert.equal(surface.autocomplete.selectedSkills, skills, "LP-0534：buildComposerFormSurfaceProps 必须向 autocomplete 透传 selectedSkills");
 });
 
 test("[LP-0141] sessionStorage['elves-input-owner'] 不匹配时 saveDraft 与 deleteDraft 均拦截禁止覆盖或删除他页草稿", async () => {
@@ -19854,22 +20415,32 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
 
   // 4) 源码契约：首次终端登录跃迁、首次 CLI 安装均调用硬失效 invalidateModelCatalog，且首次开启开关不把未安装槽位锁死为 false
   assert.equal(typeof identityMod.computeReconciledLoginOp, "function");
-  const identitySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
-  const runtimeCardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx"), "utf8");
-  const sectionSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
-  assert.match(
-    identitySrc,
-    /if\s*\(wasWaitingOrUnconfigured\s*&&\s*nextConfigured\)\s*\{\s*void runtimeBridge\.hostActions\.invalidateModelCatalog\(scope,\s*\{\s*mode:\s*"hard"/,
-    "终端登录从未配置跃迁为已认证时必须硬失效该实例模型目录缓存",
-  );
-  assert.match(
-    runtimeCardSrc,
-    /handleInstallResult[\s\S]{0,1200}invalidateModelCatalog\(scope,\s*\{\s*mode:\s*"hard",\s*instanceId:\s*id/,
+  const identityAst = parseTsxAst("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx");
+  let loginHardInvalidates = false;
+  walkAst(identityAst.program, n => {
+    if (n.type === "IfStatement" && n.test.type === "LogicalExpression" && n.test.operator === "&&" && getMemberPath(n.test.left) === "wasWaitingOrUnconfigured" && getMemberPath(n.test.right) === "nextConfigured") {
+      loginHardInvalidates = findCalls({ program: n.consequent }, c => getMemberPath(c.callee) === "runtimeBridge.hostActions.invalidateModelCatalog" && getStaticStringValue(getObjProp(c.arguments[1], "mode")?.value) === "hard").length > 0;
+    }
+  });
+  assert.ok(loginHardInvalidates, "终端登录从未配置跃迁为已认证时必须硬失效该实例模型目录缓存");
+
+  const runtimeCardAst = parseTsxAst("apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx");
+  let installHandlerNode = null;
+  walkAst(runtimeCardAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.name === "handleInstallResult") installHandlerNode = n.init;
+  });
+  assert.ok(
+    installHandlerNode &&
+      findCalls({ program: installHandlerNode }, c => String(getMemberPath(c.callee) || "").endsWith("invalidateModelCatalog") && getStaticStringValue(getObjProp(c.arguments[1], "mode")?.value) === "hard" && getMemberPath(getObjProp(c.arguments[1], "instanceId")?.value) === "id").length > 0,
     "首次一键安装 CLI 完成后必须硬失效该实例安装前残留的模型目录错误缓存",
   );
-  assert.match(
-    sectionSrc,
-    /refs\.instancesRef\.current\.filter\(item\s*=>\s*item\.installed\s*\|\|\s*item\.id\s*===\s*id\)/,
+
+  const sectionAst = parseTsxAst("apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx");
+  assert.ok(
+    findCalls(sectionAst, c => getMemberPath(c.callee) === "refs.instancesRef.current.filter" && c.arguments[0]?.type === "ArrowFunctionExpression").some(c => {
+      const expr = unwrapParens(c.arguments[0].body);
+      return expr?.type === "LogicalExpression" && expr.operator === "||" && getMemberPath(expr.left) === "item.installed" && expr.right?.type === "BinaryExpression" && expr.right.operator === "===" && getMemberPath(expr.right.left) === "item.id" && getMemberPath(expr.right.right) === "id";
+    }),
     "首次初始化 sessionInstances 映射时不得将尚未安装的默认槽位提前固化为 false",
   );
 });
@@ -20556,11 +21127,16 @@ test("已发送消息行内编辑富标签反解析、跨项目绝对路径受�
   assert.match(richSsrHtml, /aria-label="编辑历史消息"/, "ProseMirror 行内编辑宿主须保持准确 aria-label");
   assert.match(richSsrHtml, /aria-describedby="message-editor-hint-/, "ProseMirror 行内编辑宿主须保持 aria-describedby 关联");
 
-  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rowSrc, /createPromptEditor=\{props\.createPromptEditor\}/, "ConversationMessageRow 须透传 createPromptEditor 至 MessageEditInline");
-  assert.match(rowSrc, /onOpenFileLink=\{props\.onOpenFileLink\}/, "ConversationMessageRow 须透传 onOpenFileLink 供编辑态点击打开文件与 Skill");
-  assert.match(rootSrc, /onMessageEditDraftChange:/, "WorkspaceRootApp 须通过 onMessageEditDraftChange 同步富文本草稿给空闲中止恢复");
+  const rowAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx");
+  const editEl = findJsxOpenings(rowAst, el => getMemberPath(el.name) === "MessageEditInline")[0];
+  assert.equal(getMemberPath(getJsxAttrValueNode(editEl, "createPromptEditor")), "props.createPromptEditor", "ConversationMessageRow 须透传 createPromptEditor 至 MessageEditInline");
+  assert.equal(getMemberPath(getJsxAttrValueNode(editEl, "onOpenFileLink")), "props.onOpenFileLink", "ConversationMessageRow 须透传 onOpenFileLink 供编辑态点击打开文件与 Skill");
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  let hasEditDraftChange = false;
+  walkAst(rootAst.program, n => {
+    if (n.type === "Property" && getPropertyKeyName(n.key, n.computed) === "onMessageEditDraftChange") hasEditDraftChange = true;
+  });
+  assert.ok(hasEditDraftChange, "WorkspaceRootApp 须通过 onMessageEditDraftChange 同步富文本草稿给空闲中止恢复");
 
   // 5) 边界场景回归：含空格/<...> Skill 路径、多枚声明式 leadingSkills 空格隔离、threadCwd 继承 isDir、顶部浮层下翻、右键放行与粘贴、空闲中止保留富标签
   const spaceSkillExtracted = draftMod.extractEditableMessageDraft(
@@ -21416,25 +21992,29 @@ test("阶段 1 返工 F8：quoteOverflowObserver 宽度为 0 时不清除溢出�
 });
 
 test("阶段 2-2：主会话草稿移出根组件、新建页刷新恢复 $new 草稿与输入区按键局部重算接线回归", () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
-  const composerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
-  const partsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerParts.tsx"), "utf8");
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  const auxAst = parseTsxAst("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const composerAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx");
+  const partsAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/PromptComposerParts.tsx");
 
-  assert.doesNotMatch(
-    rootSrc,
-    /const \[draft,\s*setDraft\]\s*=\s*useState<ComposerDraftPayload>/,
-    "WorkspaceRootApp 不得再以根组件 useState 持有高频变更的 draft",
-  );
-  assert.doesNotMatch(rootSrc, /composerText:\s*draft\.text/, "WorkspaceRootApp 不得通过根组件 props 向下传递高频变更的 composerText");
-  assert.match(rootSrc, /useMainComposerDraftHandleRef/, "WorkspaceRootApp 须经 useMainComposerDraftHandleRef 绑定主面板草稿 Store");
-  assert.match(
-    rootSrc,
-    /const isNewChatTarget = creating && !selectedThreadId;[\s\S]{0,600}isNewChatTarget \? composer\.loadDraft\(null\) : composer\.loadDraft\(selectedThreadId\)/,
-    "冷加载与刷新恢复草稿副作用必须同时覆盖已有会话与新建会话页（$new）",
-  );
-  assert.match(auxSrc, /useComposerDraftStore\.subscribe\(/, "useWorkspaceRootAux 须以命令式订阅同步提示词优化草稿视图，不随按键重算根组件");
-  assert.match(composerSrc, /isMainComposerDraftHandleRef\(outerProps\.editorHandleRef\)/, "PromptComposer 须按主面板 handleRef 直接订阅草稿 Store");
-  assert.match(composerSrc, /MemoComposerToolbarRow/, "PromptComposer 须缓存工具栏，避免普通打字触发整个工具栏子树重算");
-  assert.match(partsSrc, /handleDeduplicatedSelectionChanged/, "PromptComposerParts 须对同值选区回调去重，消除单次按键双提交");
+  let hasRootDraftState = false;
+  let hasComposerTextProp = false;
+  let hasNewChatLoadDraft = false;
+  walkAst(rootAst.program, n => {
+    if (n.type === "VariableDeclarator" && n.id?.type === "ArrayPattern" && n.id.elements[0]?.name === "draft" && n.id.elements[1]?.name === "setDraft" && n.init?.type === "CallExpression" && getMemberPath(n.init.callee) === "useState") {
+      hasRootDraftState = true;
+    }
+    if (n.type === "Property" && getPropertyKeyName(n.key, n.computed) === "composerText" && getMemberPath(n.value) === "draft.text") hasComposerTextProp = true;
+    if (n.type === "ConditionalExpression" && getMemberPath(n.test) === "isNewChatTarget" && getMemberPath(n.consequent?.callee) === "composer.loadDraft" && n.consequent.arguments[0]?.value === null && getMemberPath(n.alternate?.callee) === "composer.loadDraft" && getMemberPath(n.alternate.arguments[0]) === "selectedThreadId") {
+      hasNewChatLoadDraft = true;
+    }
+  });
+  assert.equal(hasRootDraftState, false, "WorkspaceRootApp 不得再以根组件 useState 持有高频变更的 draft");
+  assert.equal(hasComposerTextProp, false, "WorkspaceRootApp 不得通过根组件 props 向下传递高频变更的 composerText");
+  assert.ok(findCalls(rootAst, c => getMemberPath(c.callee) === "useMainComposerDraftHandleRef").length > 0, "WorkspaceRootApp 须经 useMainComposerDraftHandleRef 绑定主面板草稿 Store");
+  assert.ok(hasNewChatLoadDraft, "冷加载与刷新恢复草稿副作用必须同时覆盖已有会话与新建会话页（$new）");
+  assert.ok(findCalls(auxAst, c => getMemberPath(c.callee) === "useComposerDraftStore.subscribe").length > 0, "useWorkspaceRootAux 须以命令式订阅同步提示词优化草稿视图，不随按键重算根组件");
+  assert.ok(findCalls(composerAst, c => getMemberPath(c.callee) === "isMainComposerDraftHandleRef" && getMemberPath(c.arguments[0]) === "outerProps.editorHandleRef").length > 0, "PromptComposer 须按主面板 handleRef 直接订阅草稿 Store");
+  assert.ok(findJsxOpenings(composerAst, el => getMemberPath(el.name) === "MemoComposerToolbarRow").length > 0, "PromptComposer 须缓存工具栏，避免普通打字触发整个工具栏子树重算");
+  assert.ok(findCalls(partsAst, c => getMemberPath(c.callee) === "useCallback" && hasAncestor(partsAst, c, a => a.type === "VariableDeclarator" && a.id?.name === "handleDeduplicatedSelectionChanged")).length > 0, "PromptComposerParts 须对同值选区回调去重，消除单次按键双提交");
 });

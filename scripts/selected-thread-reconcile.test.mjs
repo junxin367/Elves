@@ -6,6 +6,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer as createViteServer } from "vite";
 import "./harness-test-safety.mjs";
+import { findCalls, getObjProp, hasAstNode, parseTsxFile } from "./harness-ast.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 const { OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler } = await importWorkspaceModule(
   "apps/elves-workspace/src/protocol/sidebar/selected-thread-reconcile.ts",
@@ -1814,11 +1815,22 @@ test("LP-0076：hydrateWithdrawnOrdinaryDraft 还原无 kind 的 raw.images 为 
     }),
     "/api/images/abcdefghijklmnopqrst1234",
   );
-  const { readFile } = await import("node:fs/promises");
-  const scrollHelpersSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
-  assert.match(scrollHelpersSrc, /const handlePreviewAttachmentImage = useCallback\([\s\S]{0,160}resolveAttachmentOriginalImageSrc\(attachment\)/);
-  const queuePartsSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueRowParts.tsx"), "utf8");
-  assert.match(queuePartsSrc, /resolveAttachmentOriginalImageSrc\(firstMedia\)/);
+  const scrollHelpersAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"));
+  let previewHandlerInit = null;
+  hasAstNode(scrollHelpersAst.program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "handlePreviewAttachmentImage") {
+      previewHandlerInit = node.init;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(previewHandlerInit, "ConversationPaneScrollHelpers 必须定义 handlePreviewAttachmentImage");
+  assert.ok(
+    findCalls(previewHandlerInit, "resolveAttachmentOriginalImageSrc").length >= 1,
+    "handlePreviewAttachmentImage 必须复用 resolveAttachmentOriginalImageSrc",
+  );
+  const queuePartsAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueRowParts.tsx"));
+  assert.ok(findCalls(queuePartsAst.program, "resolveAttachmentOriginalImageSrc").length >= 1, "QueueRowParts 必须复用 resolveAttachmentOriginalImageSrc");
 
   // 额外分支：无 staged 的内联图片与 raw.videos 项
   const extraDraft = hydrateWithdrawnOrdinaryDraft({
@@ -3750,9 +3762,24 @@ test("[LP-0057][b7] 跨刷新旧待确认 editQueued 回执恢复：启动恢复
     assert.equal(rehydrated, 0, "人工解锁后再次冷重载不得复活已解除的 editQueued 回执");
 
     // 5) 第二轮回归（LP-0057）：主工作区在有 editQueued 待确认回执时 queueBusy=true，但 QueuedEditRecoveryBanner「已人工确认」不得因此被禁用死锁
-    const { readFileSync: readLocalFile } = await import("node:fs");
-    const rootSrc = readLocalFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    assert.match(rootSrc, /queuedEditRecoveryBusy:/, "WorkspaceRootApp 必须向 ConversationPane 单独透传排除 hasActivePendingReceipt 的 queuedEditRecoveryBusy");
+    const rootAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+    let recoveryBusyProp = null;
+    hasAstNode(rootAst.program, node => {
+      if (node.type === "ObjectExpression") {
+        const hit = getObjProp(node, "queuedEditRecoveryBusy");
+        if (hit) {
+          recoveryBusyProp = hit;
+          return true;
+        }
+      }
+      return false;
+    });
+    assert.ok(recoveryBusyProp, "WorkspaceRootApp 必须向 ConversationPane 单独透传排除 hasActivePendingReceipt 的 queuedEditRecoveryBusy");
+    assert.equal(
+      hasAstNode(recoveryBusyProp.value, inner => inner.type === "Identifier" && inner.name === "hasActivePendingReceipt"),
+      false,
+      "queuedEditRecoveryBusy 计算式不得包含 hasActivePendingReceipt",
+    );
     const React = (await import("react")).default;
     const { renderToStaticMarkup } = await import("react-dom/server");
     const server = await getQueueSsrServer();

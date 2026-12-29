@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { withWebScript as withWebScriptAtRoot } from "./fixtures/logic-parity-test-helpers.mjs";
+import { extractBalancedBraceBlock, stripRustComments } from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -31,36 +32,59 @@ function createDeferredTauriHost(extra = {}) {
 
 const withWebScript = (relPath, globals, fn) => withWebScriptAtRoot(WEB_ROOT, relPath, globals, fn);
 
+function sliceRsFnBody(src, sigRe, label) {
+  const clean = stripRustComments(src);
+  const masked = stripRustComments(src, { maskLiterals: true });
+  const m = sigRe.exec(masked);
+  assert.ok(m, `未找到 Rust 函数签名：${label}`);
+  const open = masked.indexOf("{", m.index + m[0].length - 1);
+  assert.ok(open >= 0, `未找到函数起始大括号：${label}`);
+  const block = extractBalancedBraceBlock(clean, masked, open);
+  assert.ok(block, `Rust 函数大括号未闭合：${label}`);
+  return block.body;
+}
+
 test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，且主窗口等原生缓存防 SW 初始化完成后再加载工作区", async () => {
-  const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
-  const nativeCache = await readFile(new URL("src-tauri/src/native_cache.rs", base), "utf8");
-  const resourceCache = await readFile(new URL("src-tauri/src/resource_cache.rs", base), "utf8");
-  assert.match(desktop, /content_builder = content_builder\.with_environment\(environment\)/);
-  assert.match(desktop, /let sw_clear_marker = clear_service_workers\.then\(\|\| webview_dir\.join\("sw-cleared-v1"\)\);/);
+  // 词法去除 Rust 注释，并按大括号配对切出函数体，避免 indexOf 漏检或换行/局部命名微调误报
+  const desktopClean = stripRustComments(await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8"));
+  const nativeCacheClean = stripRustComments(await readFile(new URL("src-tauri/src/native_cache.rs", base), "utf8"));
+  const resourceCacheClean = stripRustComments(await readFile(new URL("src-tauri/src/resource_cache.rs", base), "utf8"));
+  assert.match(desktopClean, /\.with_environment\s*\(/, "独立窗口必须复用主 WebView2 环境");
+  assert.match(desktopClean, /clear_service_workers\s*\.\s*then\s*\(\s*\|\|\s*[\s\S]*?"sw-cleared-v1"/, "须保留 sw-cleared-v1 清理标记");
   assert.match(
-    desktop,
-    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*sw_clear_marker,\s*cache_ready,\s*initial_navigation_claimed,?\s*\)/,
+    desktopClean,
+    /native_cache::install\s*\([\s\S]*?clear_service_workers[\s\S]*?sw_clear_marker[\s\S]*?cache_ready[\s\S]*?initial_navigation_claimed/,
+    "主窗口须将缓存与 SW 清理参数完整传入 native_cache::install",
   );
-  assert.match(desktop, /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/);
-  assert.match(nativeCache, /let needs_sw_clear = clear_service_workers[\s\S]*?&& sw_clear_marker/);
-  assert.match(nativeCache, /if !needs_sw_clear \{/);
-  assert.match(nativeCache, /ClearBrowsingData\(/);
+  assert.match(desktopClean, /cache_ready\s*\.\s*clone\s*\(\s*\)[\s\S]*?wait_for\s*\([\s\S]*?Err\s*\(\s*_\s*\)\s*=>\s*\{[\s\S]*?return\s+Err\s*\(/);
+  assert.match(nativeCacheClean, /needs_sw_clear\s*=\s*clear_service_workers[\s\S]*?&&\s*sw_clear_marker/);
+  assert.match(nativeCacheClean, /if\s*!needs_sw_clear\s*\{/);
+  assert.match(nativeCacheClean, /ClearBrowsingData\s*\(/);
   // 防 SW 脚本（由 resource_cache.rs 抽取共用并由 native_cache.rs 再导出）必须先于 window.top 判断执行，覆盖顶层与全部子 frame。
-  assert.match(`${nativeCache}\n${resourceCache}`, /delete Navigator\.prototype\.serviceWorker;[\s\S]*?if \(window\.top !== window\) return;/);
+  const combinedCache = `${resourceCacheClean}\n${nativeCacheClean}`;
+  const swDeletePos = combinedCache.indexOf("delete Navigator.prototype.serviceWorker;");
+  const topGuardPos = combinedCache.indexOf("if (window.top !== window) return;");
+  assert.ok(swDeletePos >= 0 && topGuardPos > swDeletePos, "delete Navigator.prototype.serviceWorker 须先于 window.top !== window 执行");
   // 延迟的启动页导航不得覆盖已离开 about:blank 的页面。
-  assert.match(nativeCache, /current\.as_str\(\) == "about:blank"/);
+  assert.match(nativeCacheClean, /current\s*\.\s*as_str\s*\(\s*\)\s*==\s*"about:blank"/);
 });
 
 test("独立窗口及原生顶栏只在主界面线程创建，异步命令不直接创建 Win32 子窗口", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const appBar = await readFile(new URL("src-tauri/src/app_bar.rs", base), "utf8");
-  const command = desktop.slice(desktop.indexOf("async fn client_open_session_window"), desktop.indexOf("fn open_session_window("));
+  const command = sliceRsFnBody(desktop, /async\s+fn\s+client_open_session_window\s*\(/, "client_open_session_window");
   // 工作线程创建顶栏会让主线程调整尺寸时跨线程 SendMessage 永久阻塞（2026-11 实测 Cross-thread 挂起）。
-  assert.match(command, /app\.run_on_main_thread\(move \|\| \{\s*let _ = sender\.send\(open_session_window\(/);
-  assert.match(command, /receiver\s*\.await/);
-  assert.doesNotMatch(command, /create_client_window\(|restore_window\(/);
-  assert.match(appBar, /pub fn install[\s\S]*?ensure_ui_thread\(parent\)\?;[\s\S]*?CreateWindowExW/);
-  assert.match(appBar, /pub fn resize[\s\S]*?ensure_ui_thread\(parent\)\?;[\s\S]*?MoveWindow/);
+  assert.match(command, /app\s*\.\s*run_on_main_thread\s*\(\s*move\s*\|\|\s*\{[\s\S]*?open_session_window\s*\(/);
+  assert.match(command, /receiver\s*\.\s*await/);
+  assert.doesNotMatch(command, /\b(?:create_client_window|restore_window)\s*\(/);
+  const installBody = sliceRsFnBody(appBar, /pub\s+fn\s+install\s*\(/, "app_bar::install");
+  const resizeBody = sliceRsFnBody(appBar, /pub\s+fn\s+resize\s*\(/, "app_bar::resize");
+  const installGuard = installBody.indexOf("ensure_ui_thread(");
+  const installCreate = installBody.indexOf("CreateWindowExW");
+  assert.ok(installGuard >= 0 && installCreate > installGuard, "app_bar::install 必须先调用 ensure_ui_thread 再创建 Win32 子窗口");
+  const resizeGuard = resizeBody.indexOf("ensure_ui_thread(");
+  const resizeMove = resizeBody.indexOf("MoveWindow");
+  assert.ok(resizeGuard >= 0 && resizeMove > resizeGuard, "app_bar::resize 必须先调用 ensure_ui_thread 再移动 Win32 子窗口");
 });
 
 test("独立窗口的原生标题跟随页面标题，主窗口保持程序标题且页面不获得窗口命令", async () => {

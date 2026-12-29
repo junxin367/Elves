@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { findCalls, findJsxOpenings, getJsxAttr, getMemberPath, hasAstNode, parseTsxFile, unwrapTsExpr } from "./harness-ast.mjs";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT } from "./workspace-ts-test-loader.mjs";
 
@@ -626,22 +627,68 @@ test("DOM 契约隔离: findTranscriptMessageNode 在多槽并存 agy-local-msg-
     }
   }
 
-  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.match(vtSrc, /role=\{active \? "log" : "presentation"\}/, "后台保活槽必须降级为 presentation 保证全局唯一 role=log");
-  assert.match(vtSrc, /useProgressiveOverscan\(/, "虚拟列表必须接入池外首帧渐进 overscan 限流器");
-  assert.match(vtSrc, /useKeepAliveSlotActivationEffects\(/, "虚拟列表必须接入保活槽激活/失活同步移交器");
-  assert.match(vtSrc, /if \(!activeRef\.current\) return;\s*triggerTopLoadOlderIfEligible\(/, "后台保活槽必须拦截滚动触顶自动加载更早历史请求");
-  assert.match(vtSrc, /if \(!activeRef\.current \|\| !onAtTopLoadOlder/, "后台保活槽必须拦截手动点击加载更早历史请求");
+  // AST 核验保活槽契约与 Mermaid 尺寸快照缓存，避免排版或换行重构误报
+  const vtAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  const hasRoleToggle = findJsxOpenings(vtAst.program).some(opening => {
+    const roleAttr = getJsxAttr(opening, "role");
+    const expr = roleAttr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(roleAttr.value.expression) : null;
+    return (
+      expr?.type === "ConditionalExpression" &&
+      getMemberPath(expr.test) === "active" &&
+      unwrapTsExpr(expr.consequent)?.type === "Literal" &&
+      unwrapTsExpr(expr.consequent)?.value === "log" &&
+      unwrapTsExpr(expr.alternate)?.type === "Literal" &&
+      unwrapTsExpr(expr.alternate)?.value === "presentation"
+    );
+  });
+  assert.equal(hasRoleToggle, true, "后台保活槽必须降级为 presentation 保证全局唯一 role=log");
+  assert.ok(findCalls(vtAst.program, "useProgressiveOverscan").length >= 1, "虚拟列表必须接入池外首帧渐进 overscan 限流器");
+  assert.ok(findCalls(vtAst.program, "useKeepAliveSlotActivationEffects").length >= 1, "虚拟列表必须接入保活槽激活/失活同步移交器");
 
-  const poolSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
-  assert.doesNotMatch(
-    poolSrc,
-    /onAtTopLoadOlder=\{isActive &&/,
+  const isNegatedActiveRef = node => {
+    const expr = unwrapTsExpr(node);
+    if (!expr) return false;
+    if (expr.type === "UnaryExpression" && expr.operator === "!" && getMemberPath(expr.argument) === "activeRef.current") return true;
+    return expr.type === "LogicalExpression" && expr.operator === "||" && isNegatedActiveRef(expr.left);
+  };
+  const hasEarlyReturnGuard = (root, checkStmt) =>
+    hasAstNode(root, node => {
+      if (node.type !== "BlockStatement" || !Array.isArray(node.body)) return false;
+      const guardIdx = node.body.findIndex(
+        stmt => stmt.type === "IfStatement" && isNegatedActiveRef(stmt.test) && hasAstNode(stmt.consequent, inner => inner.type === "ReturnStatement"),
+      );
+      if (guardIdx < 0) return false;
+      return node.body.slice(guardIdx + 1).some(stmt => checkStmt(stmt));
+    });
+  assert.equal(
+    hasEarlyReturnGuard(vtAst.program, stmt => findCalls(stmt, "triggerTopLoadOlderIfEligible").length > 0),
+    true,
+    "后台保活槽必须拦截滚动触顶自动加载更早历史请求",
+  );
+  assert.equal(
+    hasEarlyReturnGuard(vtAst.program, stmt => hasAstNode(stmt, inner => inner.type === "Identifier" && inner.name === "onAtTopLoadOlder")),
+    true,
+    "后台保活槽必须拦截手动点击加载更早历史请求",
+  );
+
+  const poolAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"));
+  const stripsLoadOlderWhenInactive = findJsxOpenings(poolAst.program).some(opening => {
+    const attr = getJsxAttr(opening, "onAtTopLoadOlder");
+    const expr = attr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(attr.value.expression) : null;
+    return expr?.type === "LogicalExpression" && expr.operator === "&&" && getMemberPath(expr.left) === "isActive";
+  });
+  assert.equal(
+    stripsLoadOlderWhenInactive,
+    false,
     "后台保活槽不得剥离 onAtTopLoadOlder，避免卸载顶部 46px history-load-older 按钮造成前后台切换高度跳变与重排",
   );
 
-  const mdSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdownRenderer.ts"), "utf8");
-  assert.match(mdSrc, /settledDiagrams/, "Mermaid 渲染器必须维护已解码尺寸快照缓存，消除池外重挂载二次异步排版抖动");
+  const mdAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdownRenderer.ts"));
+  const hasSettledDiagrams = hasAstNode(
+    mdAst.program,
+    node => node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "settledDiagrams",
+  );
+  assert.equal(hasSettledDiagrams, true, "Mermaid 渲染器必须维护已解码尺寸快照缓存，消除池外重挂载二次异步排版抖动");
 });
 
 test("resolveCompactionRowSpacing: 方案二全场景压缩行留白统一且不影响非压缩轮次与内容", () => {

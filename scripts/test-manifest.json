@@ -6,6 +6,8 @@
     "scripts/transcript-layout-invariants.test.mjs",
     "scripts/manager-behavior-dom.test.mjs",
     "scripts/session-active-sync.test.mjs",
+    "scripts/experience/draft-replay-protection.test.mjs",
+    "scripts/worker-browser.test.mjs",
     "scripts/workspace-side-session-prod-smoke.test.mjs",
     "scripts/session-switch-60fps.test.mjs",
     "scripts/phase0-visual-baseline.test.mjs",
@@ -71,40 +73,12 @@
     "scripts/experience/record.test.mjs",
     "scripts/stream-pacer.test.mjs",
     "scripts/worker-runtime.test.mjs",
-    "scripts/state-block-inline-icon.test.mjs"
+    "scripts/state-block-inline-icon.test.mjs",
+    "scripts/turn-plan.test.mjs",
+    "scripts/harness-recovery.test.mjs",
+    "scripts/workspace-tab-search.test.mjs"
   ],
-  "quarantinedOrphans": [
-    {
-      "file": "scripts/harness-recovery.test.mjs",
-      "reason": "长期脱离 CI 后用例 9/10 断言与当前重连读取顺序失配（/api/read/history vs /api/read/queue），待复核后修复并转正进 CI",
-      "triage": "REWRITE_OR_FIX",
-      "verifiedAt": "2026-12-29"
-    },
-    {
-      "file": "scripts/workspace-tab-search.test.mjs",
-      "reason": "用例 1 行为失配、用例 5 强依赖未入库 temp/workspace-tab-search-plan-d-variants.html、用例 6 断言 workspace-app.css 0 !important 失败，待去 temp 依赖并对齐现行实现",
-      "triage": "REWRITE_OR_FIX",
-      "verifiedAt": "2026-12-29"
-    },
-    {
-      "file": "scripts/worker-browser.test.mjs",
-      "reason": "构建 assets/harness/app 后无头 Chromium Worker 回归仍失败，待定位 Worker 浏览器加载契约后转正",
-      "triage": "REWRITE_OR_FIX",
-      "verifiedAt": "2026-12-29"
-    },
-    {
-      "file": "scripts/turn-plan.test.mjs",
-      "reason": "纯逻辑用例 1-4 全绿，用例 5 无头 Chromium TurnPlanCard 样式验收失败，待复核后转正",
-      "triage": "REWRITE_OR_FIX",
-      "verifiedAt": "2026-12-29"
-    },
-    {
-      "file": "scripts/experience/draft-replay-protection.test.mjs",
-      "reason": "61s Chromium 回放用例 1（未发送保护弹窗）当前失败，属会话体验阶段修复范围，待阶段 3.5 收口后统一复核",
-      "triage": "DEFERRED_SESSION_UX",
-      "verifiedAt": "2026-12-29"
-    }
-  ],
+  "quarantinedOrphans": [],
   "pythonCiTests": [
     "scripts/session-deletion.test.py",
     "scripts/agy-discovery.test.py",

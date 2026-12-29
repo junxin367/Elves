@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { addDualMock, ensureProtocolTsHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
+import { findCalls, getMemberPath, getObjProp, getStaticStringValue, parseTsxFile } from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -2086,10 +2087,15 @@ test("[LP-0161] VirtualizedTranscript 生产入口超矮轮次 maxRenderTurns=80
 
 test("[LP-0559] 轮次内过程补载不锁死顶部翻页按钮，且含步骤活动组展开不抢发 itemCursor", async () => {
   const { exports: vtMod } = await loadVirtualizedTranscriptExports(["resolveHistoryLoadButtonState"]);
-  // 顶部「加载更早的消息」使用独立顶部锁，轮次内 loadingTurnId 不锁死顶部翻页
+  // 顶部「加载更早的消息」在生产调用点 VirtualizedTranscript.tsx 传入独立顶部锁（loadingTurnId=""），
+  // 当传入单轮 loadingTurnId 时 helper 保留原按钮文案不误翻为“加载中…”，且 disabled 按入参 loading 反映锁状态。
   assert.deepEqual(
-    vtMod.resolveHistoryLoadButtonState({ label: "加载更早的消息", historyPage: "older" }, { loading: false, loadingOlder: false, loadingTurnId: "" }),
+    vtMod.resolveHistoryLoadButtonState({ label: "加载更早的消息", historyPage: "older" }, { loading: false, loadingOlder: false, loadingTurnId: "t-1" }),
     { disabled: false, text: "加载更早的消息", ariaLabel: "加载更早的消息" },
+  );
+  assert.deepEqual(
+    vtMod.resolveHistoryLoadButtonState({ label: "加载更早的消息", historyPage: "older" }, { loading: true, loadingOlder: false, loadingTurnId: "t-1" }),
+    { disabled: true, text: "加载更早的消息", ariaLabel: "加载更早的消息" },
   );
   assert.deepEqual(
     vtMod.resolveHistoryLoadButtonState(
@@ -2098,8 +2104,50 @@ test("[LP-0559] 轮次内过程补载不锁死顶部翻页按钮，且含步骤�
     ),
     { disabled: true, text: "加载中…", ariaLabel: "查看更早的过程记录" },
   );
-  const projectorSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"), "utf8");
-  assert.match(projectorSrc, /!wasOpen\s*&&\s*historyLoad\s*&&\s*renderBlocks\.length\s*===\s*0/, "LP-0559：仅空占位活动组展开时自动补载 itemCursor");
+  const { program: vtAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  const olderButtonCalls = findCalls(vtAst, "resolveHistoryLoadButtonState").filter(
+    call => getStaticStringValue(getObjProp(call.arguments?.[0], "historyPage")?.value) === "older",
+  );
+  assert.ok(olderButtonCalls.length >= 1, "LP-0559：VirtualizedTranscript 必须调用 resolveHistoryLoadButtonState 构造顶部翻页按钮状态");
+  const olderCall = olderButtonCalls[0];
+  assert.equal(getStaticStringValue(getObjProp(olderCall.arguments?.[0], "label")?.value), "加载更早的消息", "LP-0559：顶部翻页按钮文案须为「加载更早的消息」");
+  assert.equal(getStaticStringValue(getObjProp(olderCall.arguments?.[0], "turnId")?.value), "", "LP-0559：顶部翻页参数不得绑定单轮 turnId");
+  assert.equal(
+    getMemberPath(getObjProp(olderCall.arguments?.[1], "loading")?.value),
+    "effectiveOlderLoading",
+    "LP-0559：顶部翻页 loading 必须使用独立顶部锁 effectiveOlderLoading",
+  );
+  assert.equal(
+    getMemberPath(getObjProp(olderCall.arguments?.[1], "loadingOlder")?.value),
+    "effectiveOlderLoading",
+    "LP-0559：顶部翻页 loadingOlder 必须使用独立顶部锁 effectiveOlderLoading",
+  );
+  assert.equal(getStaticStringValue(getObjProp(olderCall.arguments?.[1], "loadingTurnId")?.value), "", "LP-0559：顶部翻页不得传递单轮 loadingTurnId");
+  // 直接实测 syncActivityGroupLifecycleCache：仅无实际步骤的空历史占位活动组展开时自动补载 itemCursor
+  const { syncActivityGroupLifecycleCache } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const loadCalls = [];
+  const onLoadTurnHistory = (turnId, cursor) => loadCalls.push({ turnId, cursor });
+  const historyLoad = { turnId: "t-559", cursor: "cur-1" };
+  // 1) 含步骤的活动组展开时不抢发 itemCursor
+  syncActivityGroupLifecycleCache(
+    "g-steps",
+    null,
+    false,
+    true,
+    false,
+    true,
+    [{ kind: "command-group", id: "b1", steps: [{ id: "s1" }] }],
+    1000,
+    historyLoad,
+    onLoadTurnHistory,
+  );
+  assert.deepEqual(loadCalls, [], "LP-0559：含步骤活动组展开时不得抢发 itemCursor");
+  // 2) 已展开的活动组刷新时不重复补载
+  syncActivityGroupLifecycleCache("g-empty", null, true, true, false, true, [], 1000, historyLoad, onLoadTurnHistory);
+  assert.deepEqual(loadCalls, [], "LP-0559：已展开的活动组不得重复补载 itemCursor");
+  // 3) 从收起转为展开的空占位活动组自动补载一次
+  syncActivityGroupLifecycleCache("g-empty", null, false, true, false, true, [], 1000, historyLoad, onLoadTurnHistory);
+  assert.deepEqual(loadCalls, [{ turnId: "t-559", cursor: "cur-1" }], "LP-0559：仅空占位活动组展开时自动补载 itemCursor");
 });
 
 test("阶段 0.6-6（P8 与 Claude 待生效末轮）：无回答被引导截断的过程用下一条用户消息 sentAtMs 算用时、算不出时不显示用时，且 Claude 待生效末轮位置正确", async () => {

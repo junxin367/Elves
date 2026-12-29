@@ -1,12 +1,21 @@
 // ARCH-005 对象能力描述器与新工作区生产消费点纯原生 ESM 单元测试（零 VM / 零 harness-source / 零 CSS 读取）。
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "./harness-test-safety.mjs";
-import { ensureTsExtResolveHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  buildVirtualWorkspaceFixtureRoutes,
+  createWorkspaceSsrLoader,
+  ensureTsExtResolveHook,
+  respondVirtualFixtureRoute,
+} from "./fixtures/logic-parity-test-helpers.mjs";
+import { collectTopLevelConstStrings, findJsxOpenings, getJsxAttr, getJsxClassTokens, getJsxStaticAttrText, hasAstNode, parseTsxFile } from "./harness-ast.mjs";
+import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ACTION_GUARD_CODES, canSendMessage, normalizeActionGuardSnapshot } from "../assets/harness/core/action-guards.js";
@@ -30,6 +39,11 @@ ensureWorkspaceTsHooks();
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const WORKSPACE_SRC_ROOT = resolve(REPO_ROOT, "apps/elves-workspace/src");
 const PROTOCOL_ROOT = resolve(WORKSPACE_SRC_ROOT, "protocol");
+const { getSsr: getCapabilitiesSsr, closeSsr: closeCapabilitiesSsr } = createWorkspaceSsrLoader(REPO_ROOT);
+
+test.after(async () => {
+  await closeCapabilitiesSsr();
+});
 
 async function loadConversationControllerIsolated() {
   const [coreModel, composerModel] = await Promise.all([
@@ -2035,37 +2049,12 @@ test("ARCH-R45 业务只读边界矩阵：protocol/session/capabilities.ts + ses
 // ---------------------------------------------------------------------------
 // 旧用例：scripts/object-capabilities.test.mjs:919（生产接入联动 1）
 test("LP-0304：生产文件菜单控制器、ReaderFileContextMenu 与 openInModel 统一经 core/object-capabilities.js 驱动兜底推断与 8 项顺序", async () => {
-  const fileRef = await import("../assets/harness/file-reference.js");
-  const openInModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
-  const readerModels = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerModels.ts");
-  const markdownMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
-  const baseReactScope = {
-    __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-    __Frag: "Fragment",
-    useCallback: fn => fn,
-    useEffect: () => {},
-    useMemo: fn => fn(),
-    useRef: v => ({ current: v }),
-    useState: v => [typeof v === "function" ? v() : v, () => {}],
-  };
-
-  const { exports: localMenu } = await loadWorkspaceTsxInNode(
-    "apps/elves-workspace/src/workspace/localFileMenuController.tsx",
-    {
-      ...baseReactScope,
-      buildWorkspaceTargetMenuDescriptors,
-      describeWorkspaceTarget,
-      inferWorkspaceTargetFallbackCapabilities,
-      normalizeWorkspaceRelativePath: fileRef.normalizeWorkspaceRelativePath,
-      resolveActionableFileReference: fileRef.resolveActionableFileReference,
-      FILE_MENU_CAPABILITY_CACHE_TTL_MS: openInModel.FILE_MENU_CAPABILITY_CACHE_TTL_MS,
-      OPEN_IN_SUBMENU_WIDTH: openInModel.OPEN_IN_SUBMENU_WIDTH,
-      renderOpenInTargetIcon: () => null,
-      openAndroidBrowser: async () => {},
-      registerDeferredLocalFileMenuDriver: markdownMod.registerDeferredLocalFileMenuDriver ?? noop,
-    },
-    ["inferFallbackFileMenuCapabilities", "buildLocalFileContextMenuOptions"],
-  );
+  const ssr = await getCapabilitiesSsr();
+  const [localMenu, readerMenu, openInModel] = await Promise.all([
+    ssr.ssrLoadModule("/src/workspace/localFileMenuController.tsx"),
+    ssr.ssrLoadModule("/src/workspace/reader/ReaderFileContextMenu.tsx"),
+    ssr.ssrLoadModule("/src/workspace/shell/openInModel.ts"),
+  ]);
 
   // 1) 兜底能力推断必须由生产控制器经 core/object-capabilities.js 统一导出并拦截 0 字节 SVG
   assert.equal(typeof localMenu.inferFallbackFileMenuCapabilities, "function", "localFileMenuController.tsx 必须导出 inferFallbackFileMenuCapabilities");
@@ -2110,22 +2099,6 @@ test("LP-0304：生产文件菜单控制器、ReaderFileContextMenu 与 openInMo
   assert.deepEqual(copied, ["E:\\repo\\docs\\guide.html"]);
 
   // 3) ReaderFileContextMenu 与 openInModel 同样经 core/object-capabilities.js 保持顺序、分隔线与 0 字节 SVG 拦截
-  const { exports: readerMenu } = await loadWorkspaceTsxInNode(
-    "apps/elves-workspace/src/workspace/reader/ReaderFileContextMenu.tsx",
-    {
-      ...baseReactScope,
-      COMPACT_CONTEXT_MENU_MIN_WIDTH: 112,
-      ContextMenu: () => null,
-      Icon: () => null,
-      copyClipboardText: noop,
-      buildWorkspaceTargetMenuDescriptors,
-      OPEN_IN_SUBMENU_WIDTH: openInModel.OPEN_IN_SUBMENU_WIDTH,
-      renderOpenInTargetIcon: () => null,
-      isHtmlFilePath: readerModels.isHtmlFilePath,
-      normalizeReaderPath: readerModels.normalizeReaderPath,
-    },
-    ["buildReaderFileContextMenuItems"],
-  );
   const readerCopied = [];
   const readerQuoted = [];
   const readerItems = readerMenu.buildReaderFileContextMenuItems({
@@ -2248,222 +2221,199 @@ test("LP-0641：openNotificationThread 在同步与异步切页后 selectThread 
   assert.equal(selected.length, beforeCount);
 });
 
-test("LP-0808：SettingsPromptDialog 补齐 defaultValue=undefined 禁用恢复默认、取消直关、失败兜底文案与 visualViewport 适配", async () => {
-  const states = [];
-  const memos = [];
-  const refs = [];
-  let stateIdx = 0;
-  let memoIdx = 0;
-  let refIdx = 0;
-  let dirtyState = false;
-  const hooks = {
-    useState(initial) {
-      const i = stateIdx++;
-      if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
-      const setState = next => {
-        const resolved = typeof next === "function" ? next(states[i]) : next;
-        if (!Object.is(states[i], resolved)) {
-          states[i] = resolved;
-          dirtyState = true;
-        }
+test("LP-0808：SettingsPromptDialog 补齐 defaultValue=undefined 禁用恢复默认、取消直关、失败兜底文案与 visualViewport 适配", async t => {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到 Chromium/Edge，跳过 SettingsPromptDialog 真实渲染验证");
+    return;
+  }
+  const routes = await buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "elves-lp0808-prompt-dialog",
+    virtualEntryId: "\0virtual:lp0808-prompt-dialog",
+    virtualEntryCode: `
+      import React, { useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import { SettingsPromptDialog } from "@/pages/settings/shared/SettingsPromptDialog";
+
+      const vpListeners = new Map();
+      const fakeViewport = {
+        height: 520,
+        offsetTop: 40,
+        addEventListener(type, fn) {
+          if (!vpListeners.has(type)) vpListeners.set(type, new Set());
+          vpListeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+          vpListeners.get(type)?.delete(fn);
+        },
+        emit(type) {
+          for (const fn of [...(vpListeners.get(type) ?? [])]) fn();
+        },
       };
-      return [states[i], setState];
-    },
-    useMemo(factory, deps) {
-      const i = memoIdx++;
-      const prev = memos[i];
-      if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
-        memos[i] = { deps: deps ? [...deps] : [], value: factory() };
+      Object.defineProperty(window, "visualViewport", { configurable: true, value: fakeViewport });
+
+      const openChanges = [];
+      let failSave = false;
+      let externalSetOpen = null;
+
+      function Harness() {
+        const [open, setOpen] = useState(true);
+        externalSetOpen = setOpen;
+        return React.createElement(SettingsPromptDialog, {
+          open,
+          onOpenChange(next) {
+            openChanges.push(next);
+            setOpen(next);
+          },
+          title: "压缩提示词",
+          value: "custom prompt",
+          defaultValue: undefined,
+          async onSave() {
+            if (failSave) throw new Error("");
+          },
+        });
       }
-      return memos[i].value;
-    },
-    useRef(initial) {
-      const i = refIdx++;
-      if (!(i in refs)) refs[i] = { current: initial };
-      return refs[i];
-    },
-  };
-  const ContainerDialog = Symbol("ContainerDialog");
-  const ConfirmDialog = Symbol("ConfirmDialog");
-  const Textarea = Symbol("Textarea");
-  const Button = Symbol("Button");
-  const Frag = Symbol("Fragment");
-  const { exports: dialogMod } = await loadWorkspaceTsxInNode(
-    "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx",
-    {
-      ...hooks,
-      Button,
-      ConfirmDialog,
-      ContainerDialog,
-      Textarea,
-      cn: (...parts) => parts.filter(Boolean).join(" "),
-      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-      __Frag: Frag,
-    },
-    ["SettingsPromptDialog"],
-  );
-  const SettingsPromptDialog = dialogMod.SettingsPromptDialog;
-  const renderTree = props => {
-    let tree = null;
-    for (let pass = 0; pass < 10; pass += 1) {
-      stateIdx = 0;
-      memoIdx = 0;
-      refIdx = 0;
-      dirtyState = false;
-      tree = SettingsPromptDialog(props);
-      if (!dirtyState) return tree;
-    }
-    throw new Error("SettingsPromptDialog 状态未收敛");
-  };
-  const collectNodes = (node, pred, out = []) => {
-    if (!node || typeof node !== "object") return out;
-    if (pred(node)) out.push(node);
-    const propsChildren = [node.props?.children, node.props?.footer].flat(Infinity);
-    for (const child of propsChildren) collectNodes(child, pred, out);
-    return out;
-  };
-  const findButton = (tree, label) =>
-    collectNodes(tree, n => n.type === Button).find(
-      n => (Array.isArray(n.props?.children) ? n.props.children.join("") : String(n.props?.children ?? "")) === label,
-    );
 
-  // 1) defaultValue === undefined 时禁用「恢复默认」、隐藏默认预览、占位提示「暂未取得默认提示词」
-  const openChanges = [];
-  let saveError = null;
-  const propsUndef = {
-    open: true,
-    onOpenChange: next => openChanges.push(next),
-    title: "压缩提示词",
-    value: "custom prompt",
-    defaultValue: undefined,
-    onSave: async () => {
-      if (saveError) throw saveError;
-    },
-  };
-  const tree1 = renderTree(propsUndef);
-  assert.equal(findButton(tree1, "恢复默认")?.props.disabled, true, "defaultValue===undefined 时必须禁用「恢复默认」");
-  assert.equal(collectNodes(tree1, n => n.type === "details").length, 0, "defaultValue===undefined 时必须隐藏默认预览");
-  assert.equal(collectNodes(tree1, n => n.type === Textarea)[0]?.props.placeholder, "暂未取得默认提示词");
+      window.__lp0808 = {
+        openChanges,
+        setFailSave(next) { failSave = next; },
+        setOpen(next) { externalSetOpen?.(next); },
+        setViewport(height, offsetTop, eventType) {
+          fakeViewport.height = height;
+          fakeViewport.offsetTop = offsetTop;
+          if (eventType) fakeViewport.emit(eventType);
+        },
+        listenerCount(type) {
+          return vpListeners.get(type)?.size ?? 0;
+        },
+      };
 
-  // 2) 编辑草稿后点击「取消」直接关闭不写入、不弹二次确认框
-  collectNodes(tree1, n => n.type === Textarea)[0].props.onChange({ target: { value: "edited prompt" } });
-  const treeEdited = renderTree(propsUndef);
-  findButton(treeEdited, "取消")?.props.onClick();
-  const treeAfterCancel = renderTree(propsUndef);
-  assert.deepEqual(openChanges, [false], "未保存修改点击取消应直接关闭，不弹二次确认框");
-  assert.equal(collectNodes(treeAfterCancel, n => n.type === ConfirmDialog && n.props?.open === true).length, 0);
+      createRoot(document.getElementById("root")).render(React.createElement(Harness));
+    `,
+  });
 
-  // 3) 保存失败无 message 时展示旧版兜底文案「保存未能确认，请重新打开设置核对。」
-  saveError = new Error("");
-  await findButton(treeEdited, "保存")?.props.onClick();
-  const treeAfterErr = renderTree(propsUndef);
-  const alertText = collectNodes(treeAfterErr, n => n.props?.role === "alert")
-    .map(n => (Array.isArray(n.props?.children) ? n.props.children.join("") : String(n.props?.children ?? "")))
-    .join("");
-  assert.equal(alertText, "保存未能确认，请重新打开设置核对。");
-
-  // 4) visualViewport resize / scroll 实时更新 CSS 变量并在关闭时移除监听
-  const vpListeners = new Map();
-  const fakeViewport = {
-    height: 520,
-    offsetTop: 40,
-    addEventListener(type, fn) {
-      if (!vpListeners.has(type)) vpListeners.set(type, new Set());
-      vpListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      vpListeners.get(type)?.delete(fn);
-    },
-    emit(type) {
-      for (const fn of [...(vpListeners.get(type) ?? [])]) fn();
-    },
-  };
-  const cssVars = new Map();
-  const fakeDialogEl = {
-    style: {
-      setProperty(k, v) {
-        cssVars.set(k, v);
-      },
-    },
-  };
-  const fakeBodyNode = { closest: sel => (sel === '[role="dialog"]' ? fakeDialogEl : null), style: fakeDialogEl.style };
-  const prevWin = globalThis.window;
-  globalThis.window = { visualViewport: fakeViewport };
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    respondVirtualFixtureRoute(res, routes, pathname);
+  });
+  await new Promise(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  let browser = null;
+  let cdp = null;
   try {
-    const refNodes = collectNodes(treeAfterErr, n => typeof n.props?.ref === "function");
-    assert.ok(refNodes.length > 0, "SettingsPromptDialog 必须绑定 visualViewport 宿主回调 ref");
-    refNodes[0].props.ref(fakeBodyNode);
-    assert.equal(cssVars.get("--settings-prompt-viewport-height"), "520px");
-    assert.equal(cssVars.get("--settings-prompt-viewport-top"), "40px");
+    browser = await launchHeadlessBrowserProcess({ executablePath: executable, prefix: "elves-lp0808-" });
+    cdp = new CdpClient(browser.pageWsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/` });
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('[role="dialog"] textarea'))`, { timeoutMs: 8000 });
 
-    fakeViewport.height = 340;
-    fakeViewport.offsetTop = 18;
-    fakeViewport.emit("resize");
-    assert.equal(cssVars.get("--settings-prompt-viewport-height"), "340px");
-    assert.equal(cssVars.get("--settings-prompt-viewport-top"), "18px");
+    // 1) defaultValue === undefined：禁用「恢复默认」、隐藏默认预览、占位提示「暂未取得默认提示词」
+    const initial = await cdp.eval(`(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      const btns = [...dlg.querySelectorAll('button')];
+      const resetBtn = btns.find(b => b.textContent?.trim() === '恢复默认');
+      const ta = dlg.querySelector('textarea');
+      return {
+        resetDisabled: Boolean(resetBtn?.disabled),
+        detailsCount: dlg.querySelectorAll('details').length,
+        placeholder: ta?.placeholder ?? '',
+        vpH: dlg.style.getPropertyValue('--settings-prompt-viewport-height'),
+        vpTop: dlg.style.getPropertyValue('--settings-prompt-viewport-top'),
+      };
+    })()`);
+    assert.equal(initial.resetDisabled, true, "defaultValue===undefined 时必须禁用「恢复默认」");
+    assert.equal(initial.detailsCount, 0, "defaultValue===undefined 时必须隐藏默认预览");
+    assert.equal(initial.placeholder, "暂未取得默认提示词");
+    assert.equal(initial.vpH, "520px");
+    assert.equal(initial.vpTop, "40px");
 
-    fakeViewport.offsetTop = 26;
-    fakeViewport.emit("scroll");
-    assert.equal(cssVars.get("--settings-prompt-viewport-top"), "26px");
+    // 2) visualViewport resize / scroll 实时更新 CSS 变量
+    const afterVp = await cdp.eval(`(() => {
+      window.__lp0808.setViewport(340, 18, 'resize');
+      const dlg = document.querySelector('[role="dialog"]');
+      const afterResize = { h: dlg.style.getPropertyValue('--settings-prompt-viewport-height'), top: dlg.style.getPropertyValue('--settings-prompt-viewport-top') };
+      window.__lp0808.setViewport(340, 26, 'scroll');
+      const afterScroll = dlg.style.getPropertyValue('--settings-prompt-viewport-top');
+      return { afterResize, afterScroll };
+    })()`);
+    assert.deepEqual(afterVp.afterResize, { h: "340px", top: "18px" });
+    assert.equal(afterVp.afterScroll, "26px");
 
-    // 关闭弹窗 / 卸载后必须移除监听
-    refNodes[0].props.ref(null);
-    assert.equal(vpListeners.get("resize")?.size ?? 0, 0);
-    assert.equal(vpListeners.get("scroll")?.size ?? 0, 0);
+    // 3) 编辑草稿后点击「取消」直接关闭不弹二次确认框，且卸载后移除 visualViewport 监听
+    await cdp.eval(`(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      const ta = dlg.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'edited prompt');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const cancelBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent?.trim() === '取消');
+      cancelBtn.click();
+    })()`);
+    await waitForPageCondition(cdp, `window.__lp0808.openChanges.length === 1`, { timeoutMs: 5000 });
+    const afterCancel = await cdp.eval(`({
+      openChanges: window.__lp0808.openChanges,
+      alertDialogCount: document.querySelectorAll('[role="alertdialog"]').length,
+      resizeListeners: window.__lp0808.listenerCount('resize'),
+      scrollListeners: window.__lp0808.listenerCount('scroll'),
+    })`);
+    assert.deepEqual(afterCancel.openChanges, [false], "未保存修改点击取消应直接关闭，不弹二次确认框");
+    assert.equal(afterCancel.alertDialogCount, 0);
+    assert.equal(afterCancel.resizeListeners, 0);
+    assert.equal(afterCancel.scrollListeners, 0);
+
+    // 4) 重新打开并保存失败（空 message Error）展示兜底文案「保存未能确认，请重新打开设置核对。」
+    await cdp.eval(`(() => {
+      window.__lp0808.setFailSave(true);
+      window.__lp0808.setOpen(true);
+    })()`);
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('[role="dialog"] textarea'))`, { timeoutMs: 5000 });
+    await cdp.eval(`(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      const ta = dlg.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'edited prompt 2');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      setTimeout(() => {
+        const saveBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent?.trim() === '保存');
+        saveBtn?.click();
+      }, 0);
+    })()`);
+    await waitForPageCondition(cdp, `Boolean(document.querySelector('[role="dialog"] [role="alert"]')?.textContent?.trim())`, { timeoutMs: 5000 });
+    const alertText = await cdp.eval(`document.querySelector('[role="dialog"] [role="alert"]')?.textContent?.trim() ?? ''`);
+    assert.equal(alertText, "保存未能确认，请重新打开设置核对。");
   } finally {
-    globalThis.window = prevWin;
+    try {
+      await cdp?.close();
+    } catch {}
+    try {
+      await browser?.close();
+    } catch {}
+    try {
+      server?.closeAllConnections?.();
+      await new Promise(resolveClose => server.close(() => resolveClose()));
+    } catch {}
   }
 });
 
 test("LP-0837：FilePreviewStandaloneApp 恢复代次竞态守卫、中止旧请求、15s 超时文案、严格能力开关与旧提示文案", async () => {
-  const { src, exports: previewMod } = await loadWorkspaceTsxInNode(
-    "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx",
-    {
-      Button: () => null,
-      GlobalTextContextMenu: () => null,
-      StateBlock: () => null,
-      StateStage: () => null,
-      cn: (...a) => a.filter(Boolean).join(" "),
-      copyClipboardText: noop,
-      showToast: noop,
-      useCallback: fn => fn,
-      useEffect: noop,
-      useMemo: fn => fn(),
-      useRef: v => ({ current: v }),
-      useState: v => [typeof v === "function" ? v() : v, noop],
-      safeInlineImageSource: () => "",
-      installThemeObserver: () => noop,
-      DiffDetailView: () => null,
-      FileDetailView: () => null,
-      HtmlPreviewView: () => null,
-      closeActiveMediaPreviews: noop,
-      createReaderStore: () => ({ getState: () => ({}) }),
-      validWorkspaceMediaPath: () => false,
-      createReaderController: () => ({}),
-      createFetchRuntimeTransport: () => ({}),
-      createHostBridgedTransport: () => ({}),
-      toRuntimeApiError: (e, fallback) => ({ status: 0, message: e instanceof Error && e.message ? e.message : fallback }),
-      installWorkspaceInputGuards: () => noop,
-      isNativeDesktopClient: () => true,
-      readDesktopClientBridge: () => null,
-      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-      __Frag: "Fragment",
-    },
-    [
-      "STANDALONE_PREVIEW_LOADING_TEXT",
-      "STANDALONE_PREVIEW_INVALID_AUTH_TEXT",
-      "STANDALONE_PREVIEW_TIMEOUT_TEXT",
-      "resolveStandalonePreviewCapabilities",
-      "createStandalonePreviewLoader",
-    ],
-  );
+  const ssr = await getCapabilitiesSsr();
+  const previewMod = await ssr.ssrLoadModule("/src/workspace/FilePreviewStandaloneApp.tsx");
 
-  // 1) 文案对齐 6072e9be6 workspace-preview.js:403,419,454
+  // 1) 文案对齐 6072e9be6 workspace-preview.js:403,419,454，并用 AST 核验组件内部真实引用这些常量
   assert.equal(previewMod.STANDALONE_PREVIEW_LOADING_TEXT, "正在读取文件预览…");
   assert.equal(previewMod.STANDALONE_PREVIEW_INVALID_AUTH_TEXT, "远程授权响应无效。");
   assert.equal(previewMod.STANDALONE_PREVIEW_TIMEOUT_TEXT, "读取超时，请检查网络后重试。");
-  assert.match(src, /正在读取文件预览…/);
-  assert.match(src, /远程授权响应无效。/);
+  const { program: previewAst } = parseTsxFile(resolve(WORKSPACE_SRC_ROOT, "workspace/FilePreviewStandaloneApp.tsx"));
+  for (const constName of ["STANDALONE_PREVIEW_LOADING_TEXT", "STANDALONE_PREVIEW_INVALID_AUTH_TEXT", "STANDALONE_PREVIEW_TIMEOUT_TEXT"]) {
+    let refs = 0;
+    hasAstNode(previewAst, n => {
+      if (n.type === "Identifier" && n.name === constName) refs += 1;
+      return false;
+    });
+    assert.ok(refs >= 2, `FilePreviewStandaloneApp 必须定义并实际引用 ${constName}`);
+  }
 
   // 2) 严格 === true 能力开关（旧后端省略字段不得误判为 true）
   assert.equal(typeof previewMod.resolveStandalonePreviewCapabilities, "function", "必须导出 resolveStandalonePreviewCapabilities");
@@ -2613,52 +2563,20 @@ test("LP-0837：FilePreviewStandaloneApp 恢复代次竞态守卫、中止旧请
 });
 
 test("LP-0727：移动端侧栏遮罩完整指针配对（保护期 timeStamp、主指针左键、pointerId、pointercancel、防穿透）", async () => {
-  const { src, exports: wsAppMod } = await loadWorkspaceTsxInNode(
-    "apps/elves-workspace/src/workspace/WorkspaceApp.tsx",
-    {
-      Button: () => null,
-      GlobalTextContextMenu: () => null,
-      Icon: () => null,
-      Tooltip: () => null,
-      cn: (...a) => a.filter(Boolean).join(" "),
-      Suspense: () => null,
-      lazy: () => () => null,
-      useCallback: fn => fn,
-      useEffect: noop,
-      useMemo: fn => fn(),
-      useRef: v => ({ current: v }),
-      useState: v => [typeof v === "function" ? v() : v, noop],
-      setCoreActiveRoute: noop,
-      RemoteAccessPage: () => null,
-      DEFAULT_LEFT_PANEL_WIDTH_PX: 260,
-      createPanelPushController: () => ({ getState: () => ({}), subscribe: () => noop, dispose: noop }),
-      ConversationPane: () => null,
-      InstanceBackendIcon: () => null,
-      READER_DEFAULT_WIDTH: 420,
-      WorkspaceReader: () => null,
-      installQuoteOverflowObserver: () => noop,
-      resolveEffectiveReaderWidth: w => w,
-      useReaderStore: () => false,
-      MainNavigation: () => null,
-      resolveSafeNavRoute: (_p, r) => r,
-      ConnectionStateButton: () => null,
-      RemoteBackgroundMirrorLayer: () => null,
-      WorkspaceOpenInControl: () => null,
-      WorkspaceRelatedHeader: () => null,
-      WorkspaceSessionToolsTrigger: () => null,
-      WorkspaceSidebar: () => null,
-      createPanelMotionAnchorOrchestrator: () => ({ onLockAnchor: noop, onUnlockAnchor: noop, dispose: noop }),
-      useElementClientWidth: () => 0,
-      useSettingsStageTransition: () => ({ transition: null, beginEnter: noop, settle: noop }),
-      useShellGlobalInput: noop,
-      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-      __Frag: "Fragment",
-    },
-    ["MOBILE_SIDEBAR_BACKDROP_GUARD_MS", "createMobileSidebarBackdropController"],
-  );
+  const ssr = await getCapabilitiesSsr();
+  const wsAppMod = await ssr.ssrLoadModule("/src/workspace/WorkspaceApp.tsx");
 
   assert.equal(wsAppMod.MOBILE_SIDEBAR_BACKDROP_GUARD_MS, 100);
-  assert.match(src, /onPointerCancel=/, "mobile-sidebar-backdrop 必须绑定 onPointerCancel");
+  const { program: wsAppAst } = parseTsxFile(resolve(WORKSPACE_SRC_ROOT, "workspace/WorkspaceApp.tsx"));
+  const wsAppConsts = collectTopLevelConstStrings(wsAppAst);
+  const backdropOpening = findJsxOpenings(wsAppAst).find(
+    opening =>
+      getJsxStaticAttrText(opening, "data-slot") === "mobile-sidebar-backdrop" || getJsxClassTokens(opening, wsAppConsts).has("mobile-sidebar-backdrop"),
+  );
+  assert.ok(backdropOpening, "WorkspaceApp 必须渲染 mobile-sidebar-backdrop 遮罩元素");
+  for (const handlerAttr of ["onPointerDown", "onPointerUp", "onPointerCancel", "onClick"]) {
+    assert.ok(getJsxAttr(backdropOpening, handlerAttr), `mobile-sidebar-backdrop 必须绑定 ${handlerAttr}`);
+  }
   assert.equal(typeof wsAppMod.createMobileSidebarBackdropController, "function", "必须导出 createMobileSidebarBackdropController");
 
   const backdrop = { tag: "backdrop" };

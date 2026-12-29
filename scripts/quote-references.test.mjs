@@ -49,6 +49,20 @@ import {
 } from "../assets/harness/features/quotes/model.js";
 import { normalizeWorkspaceRelativePath, scanQuotedStringEnd } from "../assets/harness/file-reference.js";
 import { Marked, Renderer, marked } from "marked";
+import {
+  findAstNodes,
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  jsxNameOf,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -535,24 +549,67 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
 });
 
 test("[OPT-011 布局结构] 图片/文件附件在引用胶囊上方，物理分区清空不误删附件与单行横滚无内部分隔线", async () => {
-  const [composerSrc, chipsSrc, quotesToolbarSrc] = await Promise.all([
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8"),
-  ]);
+  // 1) 经 AST 校验 PromptComposer 中附件栏 -> 引用/芯片栏 -> 编辑区的严格 JSX 顺序与兄弟关系
+  const composerAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"));
+  const attOpen = findJsxOpenings(composerAst.program, "ComposerAttachmentsBar")[0];
+  const chipsOpen = findJsxOpenings(composerAst.program, "ComposerChipsBar")[0];
+  const editorOpen = findJsxOpenings(composerAst.program, "ComposerEditorSurface")[0];
+  assert.ok(attOpen && chipsOpen && editorOpen, "PromptComposer 必须渲染 ComposerAttachmentsBar / ComposerChipsBar / ComposerEditorSurface");
+  assert.ok(attOpen.start < chipsOpen.start && chipsOpen.start < editorOpen.start, "附件栏必须严格位于引用/芯片栏上方且两者均在编辑器上方");
 
-  const attIdx = composerSrc.indexOf("<ComposerAttachmentsBar");
-  const chipsIdx = composerSrc.indexOf("<ComposerChipsBar");
-  const editorIdx = composerSrc.indexOf("<ComposerEditorSurface");
-  assert.ok(attIdx > 0 && chipsIdx > attIdx && editorIdx > chipsIdx, "附件栏必须严格位于引用/芯片栏上方且两者均在编辑器上方");
-  assert.match(chipsSrc, /onRemoveQuote/, "顶部引用胶囊具备独立移除回调，不与外部附件移除耦合");
-  assert.match(quotesToolbarSrc, /data-no-quote="true"/, "已发送气泡引用条必须带 data-no-quote 禁止递归划词套娃");
-  assert.equal(quotesToolbarSrc.includes("message-quote-preview"), false, "已发送气泡严禁渲染多行展开预览块");
+  // 2) 经真实 SSR 渲染验证 ComposerChipsBar 引用独立移除回调，以及 MessageQuotesBar 静态胶囊规格
+  const server = await getQuoteSsrServer();
+  const [{ default: React }, { renderToStaticMarkup }, chipsMod, toolbarMod] = await Promise.all([
+    import("react"),
+    import("react-dom/server"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerChipsBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/QuoteSelectionToolbar.tsx"),
+  ]);
+  const removedQuoteIds = [];
+  const chipsAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"));
+  assert.ok(
+    findAstNodes(chipsAst.program, n => n.type === "Identifier" && n.name === "onRemoveQuote").length >= 2,
+    "顶部引用胶囊必须接收并传递独立的 onRemoveQuote 移除回调",
+  );
+  const chipsHtml = renderToStaticMarkup(
+    React.createElement(chipsMod.ComposerChipsBar, {
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [{ id: "q-layout-1", kind: "message", role: "assistant", text: "布局引用测试" }],
+      goalMode: false,
+      scheduledAtMs: null,
+      disabled: false,
+      onRemoveQuote: id => removedQuoteIds.push(id),
+    }),
+  );
+  assert.match(chipsHtml, /布局引用测试/, "ComposerChipsBar 须独立渲染顶部引用胶囊");
+
   // LP-0305 按 6072e9be6 恢复（原 ref/scripts/quote-references.test.mjs:2531-2534）：已发送引用胶囊桌面端 200px、手机 <=760px 140px
-  assert.match(quotesToolbarSrc, /max-w-\[min\(100%,200px\)\]/, "已发送引用胶囊桌面端宽度上限为 min(100%,200px)");
-  assert.match(quotesToolbarSrc, /max-\[760px\]:max-w-\[140px\]/, "已发送引用胶囊 <=760px 窄屏宽度上限为 140px");
-  assert.match(quotesToolbarSrc, /is-single/, "单条引用条应带 is-single 样式类");
-  assert.match(quotesToolbarSrc, /is-multi/, "多条引用胶囊应带 is-multi 样式类");
+  const singleHtml = renderToStaticMarkup(
+    React.createElement(toolbarMod.MessageQuotesBar, {
+      quotes: [{ id: "q-single-1", kind: "message", role: "assistant", text: "单条摘录" }],
+      onJumpToQuoteSource: () => {},
+    }),
+  );
+  assert.equal(singleHtml.includes('data-no-quote="true"'), true, "已发送气泡引用条必须带 data-no-quote 禁止递归划词套娃");
+  assert.equal(singleHtml.includes("message-quote-preview"), false, "已发送气泡严禁渲染多行展开预览块");
+  assert.equal(singleHtml.includes("max-w-[min(100%,200px)]"), true, "已发送引用胶囊桌面端宽度上限为 min(100%,200px)");
+  assert.equal(singleHtml.includes("max-[760px]:max-w-[140px]"), true, "已发送引用胶囊 <=760px 窄屏宽度上限为 140px");
+  assert.equal(singleHtml.includes("is-single"), true, "单条引用条应带 is-single 样式类");
+
+  const multiHtml = renderToStaticMarkup(
+    React.createElement(toolbarMod.MessageQuotesBar, {
+      quotes: [
+        { id: "q-m-1", kind: "message", role: "assistant", text: "摘录一" },
+        { id: "q-m-2", kind: "file", sourcePath: "src/app.js", text: "const x = 1;" },
+      ],
+      onJumpToQuoteSource: () => {},
+    }),
+  );
+  assert.equal(multiHtml.includes("is-multi"), true, "多条引用胶囊应带 is-multi 样式类");
+  assert.equal(multiHtml.includes("message-quote-preview"), false, "多条引用胶囊同样严禁渲染多行展开预览块");
+  assert.equal(removedQuoteIds.length, 0);
 });
 
 test("[OPT-011 第 2 轮回归] 队列取回普通草稿、前导空白+Skill+/goal、统一 /gooal 口径与动作门禁", () => {
@@ -965,24 +1022,81 @@ test("[OPT-011 展示与选区行为回归] 去除来源角色描述、单源分
 });
 
 test("[OPT-011 焦点与样式回归] 先清旧选区再回焦防僵尸光标、点击选区内部防闪现与移动端 220ms 吸底条/全屏 dock", async () => {
-  const toolbarSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8");
+  const toolbarAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"));
 
-  // 1) 严格顺序：先收起浮层并清空浏览器旧选区，再回调 onQuoteSelection 触发回焦
-  const dismissPos = toolbarSrc.indexOf("dismissAllSelectionBars();");
-  const clearPos = toolbarSrc.indexOf("clearBrowserSelection();", dismissPos);
-  const callbackPos = toolbarSrc.indexOf("onQuoteSelection(payload);", clearPos);
-  assert.ok(dismissPos > 0 && clearPos > dismissPos && callbackPos > clearPos, "必须严格先收起浮层、清选区，再回调上层回焦避免僵尸光标");
+  // 1) AST 验证 applyCandidate 块内严格顺序：先收起浮层并清空浏览器旧选区，再回调 onQuoteSelection 触发回焦
+  let foundOrderedApply = false;
+  walkAst(toolbarAst.program, node => {
+    if (node.type !== "BlockStatement") return;
+    const dismissCall = findCalls(node, "dismissAllSelectionBars")[0];
+    const clearCall = findCalls(node, "clearBrowserSelection")[0];
+    const quoteCall = findCalls(node, "onQuoteSelection")[0];
+    if (dismissCall && clearCall && quoteCall && dismissCall.start < clearCall.start && clearCall.start < quoteCall.start) {
+      // 确保是同一直接语句序列而非嵌套无关闭包
+      const stmtIdx = target => node.body.findIndex(st => st.start <= target.start && st.end >= target.end);
+      const di = stmtIdx(dismissCall);
+      const ci = stmtIdx(clearCall);
+      const qi = stmtIdx(quoteCall);
+      if (di >= 0 && ci > di && qi > ci) foundOrderedApply = true;
+    }
+  });
+  assert.equal(foundOrderedApply, true, "必须严格先收起浮层、清选区，再回调上层回焦避免僵尸光标");
 
-  // 2) PC 端防闪现、顶部翻转、rAF 滚动重定位、中性色按钮、手机端 220ms 防抖固定底栏与全屏 dock
-  assert.match(toolbarSrc, /setTimeout\(\(\)\s*=>\s*\{[\s\S]*refreshSelection\(false\);\s*\},\s*0\)/, "pointerup 须用 setTimeout(0) 等待默认折叠防闪现");
-  assert.match(toolbarSrc, /if\s*\(top\s*<\s*56\)/, "顶部不足 56px 须自动翻转至选区末行下方");
-  assert.match(toolbarSrc, /requestAnimationFrame/, "滚屏/缩放须经 rAF 重定位浮动工具条");
-  assert.match(toolbarSrc, /bg-primary-bg[\s\S]*text-primary-fg/, "划词浮动引用主按钮须使用中性主色");
-  assert.match(toolbarSrc, /MOBILE_DEBOUNCE_MS\s*=\s*220/, "手机/Android 须经 220ms 防抖 selectionchange 呈现吸底条");
-  assert.match(toolbarSrc, /data-role="quote-mobile-bar"/, "须提供脱离文档流的手机固定吸底引用条");
-  assert.match(toolbarSrc, /data-role="quote-mobile-dock"/, "须提供手机全屏文件/变更页留页收集计数条");
-  assert.match(toolbarSrc, /返回会话/, "全屏留页 dock 须提供一键返回会话按钮");
-  assert.match(toolbarSrc, /if\s*\(event\.pointerType\s*===\s*"touch"\)\s*return;/, "触屏 pointerup 绝不拦截系统原生长按选字气泡");
+  // 2) AST 验证 PC 端 setTimeout(0) 防闪现、触屏 pointerup 不拦截、顶部 <56px 翻转、rAF 重定位、220ms 防抖与中性主色吸底条/全屏 dock
+  const hasZeroTimeoutRefresh = findCalls(toolbarAst.program, "setTimeout").some(call => {
+    const delay = unwrapTsExpr(call.arguments?.[1]);
+    return delay?.type === "Literal" && delay.value === 0 && findCalls(call.arguments?.[0], "refreshSelection").length > 0;
+  });
+  assert.equal(hasZeroTimeoutRefresh, true, "pointerup 须用 setTimeout(0) 等待默认折叠防闪现");
+
+  const hasTopFlipGuard =
+    findAstNodes(
+      toolbarAst.program,
+      n =>
+        n.type === "BinaryExpression" &&
+        n.operator === "<" &&
+        n.left?.type === "Identifier" &&
+        n.left.name === "top" &&
+        n.right?.type === "Literal" &&
+        n.right.value === 56,
+    ).length > 0;
+  assert.equal(hasTopFlipGuard, true, "顶部不足 56px 须自动翻转至选区末行下方");
+  assert.ok(findCalls(toolbarAst.program, "requestAnimationFrame").length > 0, "滚屏/缩放须经 rAF 重定位浮动工具条");
+
+  const mobileDebounceDecl = findAstNodes(
+    toolbarAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "MOBILE_DEBOUNCE_MS",
+  )[0];
+  assert.equal(unwrapTsExpr(mobileDebounceDecl?.init)?.value, 220, "手机/Android 须经 220ms 防抖 selectionchange 呈现吸底条");
+
+  const touchGuard =
+    findAstNodes(
+      toolbarAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        n.consequent?.type === "ReturnStatement" &&
+        n.test?.type === "BinaryExpression" &&
+        n.test.operator === "===" &&
+        getMemberPath(n.test.left)?.endsWith(".pointerType") &&
+        unwrapTsExpr(n.test.right)?.value === "touch",
+    ).length > 0;
+  assert.equal(touchGuard, true, "触屏 pointerup 绝不拦截系统原生长按选字气泡");
+
+  const mobileBarOpen = findJsxOpenings(toolbarAst.program, (_, op) => getJsxStaticAttrText(op, "data-role") === "quote-mobile-bar")[0];
+  const mobileBarBtnOpen = findJsxOpenings(toolbarAst.program, (_, op) => getJsxStaticAttrText(op, "data-role") === "quote-mobile-bar-btn")[0];
+  const mobileDockEl = findAstNodes(
+    toolbarAst.program,
+    n => n.type === "JSXElement" && getJsxStaticAttrText(n.openingElement, "data-role") === "quote-mobile-dock",
+  )[0];
+  assert.ok(mobileBarOpen, "须提供脱离文档流的手机固定吸底引用条");
+  assert.ok(mobileBarBtnOpen, "手机吸底引用条须包含主按钮");
+  const mobileBtnTokens = getJsxClassTokens(mobileBarBtnOpen);
+  assert.equal(mobileBtnTokens.has("bg-primary-bg") && mobileBtnTokens.has("text-primary-fg"), true, "划词浮动引用主按钮须使用中性主色");
+  assert.ok(mobileDockEl, "须提供手机全屏文件/变更页留页收集计数条");
+  const dockHasReturnText =
+    findAstNodes(mobileDockEl, n => (n.type === "JSXText" || (n.type === "Literal" && typeof n.value === "string")) && String(n.value).includes("返回会话"))
+      .length > 0;
+  assert.equal(dockHasReturnText, true, "全屏留页 dock 须提供一键返回会话按钮");
 
   // 3) prosemirrorPromptBridge 焦点同步与 W-30 ARIA 同步函数
   const attrs = new Map();
@@ -2103,10 +2217,18 @@ test("[LP-0160] VirtualizedTranscript 跨多轮划词选区经 selectionchange �
   assert.equal(listeners.get("selectionchange")?.size, 0, "dispose() 必须彻底移除 document selectionchange 监听");
 
   // LP-0160：VirtualizedTranscript.tsx 的 rangeExtractor 依赖必须随 selectionPinTick 重算，否则选区释放后 TanStack Virtual 缓存不回收离屏行
-  const vtSrc = await readFile(path.resolve("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.match(
-    vtSrc,
-    /rangeExtractor\s*=\s*useCallback[\s\S]*?selectionPinTick/,
+  const vtAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  const rangeExtractorDecl = findAstNodes(
+    vtAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "rangeExtractor",
+  )[0];
+  const cbCall = unwrapTsExpr(rangeExtractorDecl?.init);
+  assert.equal(cbCall?.type, "CallExpression", "LP-0160：VirtualizedTranscript 必须通过 useCallback 声明 rangeExtractor");
+  assert.equal(getMemberPath(cbCall.callee), "useCallback");
+  const depsArray = unwrapTsExpr(cbCall.arguments?.[1]);
+  assert.equal(depsArray?.type, "ArrayExpression", "LP-0160：rangeExtractor 的 useCallback 必须声明依赖数组");
+  assert.ok(
+    depsArray.elements.some(el => el?.type === "Identifier" && el.name === "selectionPinTick"),
     "LP-0160：rangeExtractor 依赖必须包含 selectionPinTick 以触发选区释放后的虚拟列表重新切片回收",
   );
 });
@@ -2164,28 +2286,36 @@ test("[LP-0824] ScrollAnchorController 折叠态触底解锁 onBottomScrollWhile
 
 // LP-0390：ConversationPane -> MediaLightbox 透传 allowSvg
 test("[LP-0390] ConversationPane 将 interactions.lightboxState.allowSvg 传递给 MediaLightbox 放行安全内联 SVG", async () => {
-  const paneSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(
-    paneSrc,
-    /<MediaLightbox[\s\S]*allowSvg=\{interactions\.lightboxState\.allowSvg\}/,
-    "ConversationPane 必须向 MediaLightbox 传递 allowSvg={interactions.lightboxState.allowSvg}",
-  );
+  const paneAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"));
+  const lightboxOpen = findJsxOpenings(paneAst.program, "MediaLightbox")[0];
+  assert.ok(lightboxOpen, "ConversationPane 必须渲染 MediaLightbox");
+  const allowSvgAttr = getJsxAttr(lightboxOpen, "allowSvg");
+  assert.ok(allowSvgAttr?.value?.type === "JSXExpressionContainer", "ConversationPane 必须向 MediaLightbox 传递 allowSvg 属性");
+  const allowSvgPath = getMemberPath(allowSvgAttr.value.expression);
+  assert.ok(allowSvgPath?.endsWith(".allowSvg"), `allowSvg 属性必须来自灯箱状态 allowSvg（实测：${allowSvgPath || allowSvgAttr.value.expression.type}）`);
 });
 
 // LP-0524：ConversationPane & ConversationDockStage 透传 onPreviewAttachmentVideo
 test("[LP-0524] ConversationPane 与 ConversationDockStage 将 handlePreviewAttachmentVideo 透传至 PromptComposer", async () => {
-  const paneSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  const dockSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  assert.match(
-    paneSrc,
-    /<ConversationDockStage[\s\S]*onPreviewAttachmentVideo=\{interactions\.handlePreviewAttachmentVideo\}/,
-    "ConversationPane 必须向 ConversationDockStage 传递 onPreviewAttachmentVideo={interactions.handlePreviewAttachmentVideo}",
+  const paneAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"));
+  const dockAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"));
+  const dockOpen = findJsxOpenings(paneAst.program, "ConversationDockStage")[0];
+  assert.ok(dockOpen, "ConversationPane 必须渲染 ConversationDockStage");
+  const panePreviewAttr = getJsxAttr(dockOpen, "onPreviewAttachmentVideo");
+  assert.ok(panePreviewAttr?.value?.type === "JSXExpressionContainer", "ConversationPane 必须向 ConversationDockStage 传递 onPreviewAttachmentVideo");
+  assert.ok(
+    getMemberPath(panePreviewAttr.value.expression)?.endsWith("handlePreviewAttachmentVideo"),
+    "ConversationPane 必须透传 handlePreviewAttachmentVideo 处理器",
   );
-  assert.match(
-    dockSrc,
-    /onPreviewAttachmentVideo=\{props\.onPreviewAttachmentVideo\s*\?\?\s*onPreviewAttachmentVideo\}/,
-    "ConversationDockStage 必须将默认 onPreviewAttachmentVideo 透传给 PromptComposer",
-  );
+  const composerOpen = findJsxOpenings(dockAst.program, "PromptComposer")[0];
+  assert.ok(composerOpen, "ConversationDockStage 必须渲染 PromptComposer");
+  const dockPreviewAttr = getJsxAttr(composerOpen, "onPreviewAttachmentVideo");
+  assert.ok(dockPreviewAttr?.value?.type === "JSXExpressionContainer", "ConversationDockStage 必须将 onPreviewAttachmentVideo 透传给 PromptComposer");
+  const expr = unwrapTsExpr(dockPreviewAttr.value.expression);
+  assert.equal(expr?.type, "LogicalExpression", "ConversationDockStage 须优先透传 props.onPreviewAttachmentVideo 并回落默认处理器");
+  assert.equal(expr.operator, "??");
+  assert.equal(getMemberPath(expr.left), "props.onPreviewAttachmentVideo");
+  assert.equal(getMemberPath(expr.right), "onPreviewAttachmentVideo");
 });
 
 /* ==================== LPK-composer-04 逻辑对齐行为测试（LP-0144 / LP-0218 / LP-0348 / LP-0527 / LP-0596 / LP-0654 / LP-0833） ==================== */
@@ -2555,10 +2685,14 @@ test("[LP-0218] Skill 标签路径校验、粘贴内容解析与 ProseMirror onP
     handle.destroy();
   }
 
-  // PromptComposer 源码必须把 existingSkills 传给 usePromptComposerHandlers 并注册 ProseMirror paste 处理器
-  const composerSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
-  assert.match(composerSrc, /registerProseMirrorPasteHandler/, "PromptComposer 必须在 ProseMirror 宿主上注册粘贴处理器");
-  assert.match(composerSrc, /existingSkills:\s*skills|skills,/, "PromptComposer 必须将当前 skills 透传给 usePromptComposerHandlers");
+  // PromptComposer 经 AST 校验须向 usePromptComposerHandlers 透传 skills/existingSkills 并注册 ProseMirror paste 处理器
+  const composerAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"));
+  assert.ok(findCalls(composerAst.program, "registerProseMirrorPasteHandler").length > 0, "PromptComposer 必须在 ProseMirror 宿主上注册粘贴处理器");
+  const handlersCall = findCalls(composerAst.program, "usePromptComposerHandlers")[0];
+  assert.ok(handlersCall, "PromptComposer 必须调用 usePromptComposerHandlers");
+  const skillsProp = getObjProp(handlersCall.arguments?.[0], "existingSkills") ?? getObjProp(handlersCall.arguments?.[0], "skills");
+  assert.ok(skillsProp, "PromptComposer 必须将当前 skills 透传给 usePromptComposerHandlers");
+  assert.equal(getMemberPath(skillsProp.value), "skills", "usePromptComposerHandlers 接收的技能字段应绑定当前 skills");
 });
 
 // LP-0348：旧用例搬自 ref/scripts/conversation-pane-dom.test.mjs:1892-2056（硬离线草稿文案、发送按钮禁用与 title、硬离线自动关模型菜单、handleContextMenuPaste）
@@ -2938,12 +3072,29 @@ test("[LP-0833] 输入区核心按钮接入主题化 300ms Tooltip 并抑制原�
   menusMod.restoreNativeTitleForTooltip(fakeButton, saved);
   assert.equal(fakeButton.getAttribute("title"), "发送消息（Ctrl+Enter）", "离开或关闭后必须恢复 title 属性");
 
-  // 2) 主发送/停止按钮、+ 添加按钮、模型选择按钮源码必须全部包裹 ComposerHoverTooltip
-  const composerSrc = `${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8")}\n${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8")}`;
-  const menusSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
-  assert.match(composerSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-send-button"/, "主发送/停止按钮必须包裹 ComposerHoverTooltip");
-  assert.match(menusSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-attach-btn"/, "+ 添加菜单按钮必须包裹 ComposerHoverTooltip");
-  assert.match(menusSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-model-effort-trigger"/, "模型选择触发按钮必须包裹 ComposerHoverTooltip");
+  // 2) AST 校验主发送/停止按钮、+ 添加按钮、模型选择按钮均位于 ComposerHoverTooltip 子树内部
+  const tooltipTargetRoles = new Map([
+    ["composer-send-button", false],
+    ["composer-attach-btn", false],
+    ["composer-model-effort-trigger", false],
+  ]);
+  for (const rel of [
+    "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx",
+    "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx",
+    "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx",
+  ]) {
+    const ast = parseTsxFile(path.join(rootDir, rel));
+    const tooltipElements = findAstNodes(ast.program, n => n.type === "JSXElement" && jsxNameOf(n.openingElement?.name) === "ComposerHoverTooltip");
+    for (const tooltipEl of tooltipElements) {
+      for (const opening of findJsxOpenings(tooltipEl)) {
+        const role = getJsxStaticAttrText(opening, "data-role");
+        if (role && tooltipTargetRoles.has(role)) tooltipTargetRoles.set(role, true);
+      }
+    }
+  }
+  assert.equal(tooltipTargetRoles.get("composer-send-button"), true, "主发送/停止按钮必须直接包裹于 ComposerHoverTooltip 内");
+  assert.equal(tooltipTargetRoles.get("composer-attach-btn"), true, "+ 添加菜单按钮必须直接包裹于 ComposerHoverTooltip 内");
+  assert.equal(tooltipTargetRoles.get("composer-model-effort-trigger"), true, "模型选择触发按钮必须直接包裹于 ComposerHoverTooltip 内");
 });
 
 test("发送按钮发送中与同步中隐藏 hover 气泡与原生 title，保留 aria-label 与状态文字", async () => {
@@ -7264,21 +7415,60 @@ test("回归：Android/触屏选词不弹深色右键菜单，且切换会话清
     }
   }
 
-  // 4) 核对 TextContextMenu Android 桥识别与 QuoteSelectionToolbar 切会话清理接线
-  const [textMenuSrc, toolbarSrc, paneSrc, mobileOverlaySrc, panePartsSrc, staticQuotesSrc] = await Promise.all([
-    readFile(path.join(rootDir, "packages/elves-ui/src/components/TextContextMenu.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8"),
-  ]);
-  assert.match(textMenuSrc, /g\.ElvesAndroid[\s\S]{0,80}postMessage/, "TextContextMenu 默认 Android 检测须识别 ElvesAndroid.postMessage");
-  assert.match(toolbarSrc, /prevSessionKeyRef\.current === sessionKey[\s\S]{0,160}dismissAllSelectionBars\(\);\s*clearBrowserSelection\(\);/);
-  assert.match(paneSrc, /<QuoteSelectionToolbar[\s\S]{0,120}sessionKey=\{state\.sessionKey\}/);
-  assert.match(mobileOverlaySrc, /<QuoteSelectionToolbar[\s\S]{0,160}sessionKey=/);
-  assert.match(panePartsSrc, /useControlledMessageContextMenu\(\{[\s\S]{0,160}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
-  assert.match(staticQuotesSrc, /evaluateMessageContextMenuEvent\(\{[\s\S]{0,200}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
+  // 4) AST 校验 TextContextMenu Android 桥识别与 QuoteSelectionToolbar 切会话清理接线
+  const textMenuAst = parseTsxFile(path.join(rootDir, "packages/elves-ui/src/components/TextContextMenu.tsx"));
+  const toolbarAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"));
+  const paneAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"));
+  const mobileOverlayAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"));
+  const panePartsAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"));
+  const staticQuotesAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"));
+
+  const detectsAndroidBridge =
+    findAstNodes(textMenuAst.program, n => {
+      const p = getMemberPath(n);
+      return Boolean(p && p.includes("ElvesAndroid.postMessage"));
+    }).length > 0;
+  assert.equal(detectsAndroidBridge, true, "TextContextMenu 默认 Android 检测须识别 ElvesAndroid.postMessage");
+
+  const sessionCleanupEffect = findCalls(toolbarAst.program, "useEffect").find(call => {
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    return deps?.type === "ArrayExpression" && deps.elements.some(el => el?.type === "Identifier" && el.name === "sessionKey");
+  });
+  assert.ok(sessionCleanupEffect, "QuoteSelectionToolbar 必须存在依赖 sessionKey 的切会话清理 useEffect");
+  const effectBody = sessionCleanupEffect.arguments?.[0];
+  const hasSessionGuard =
+    findAstNodes(
+      effectBody,
+      n =>
+        n.type === "IfStatement" &&
+        n.test?.type === "BinaryExpression" &&
+        n.test.operator === "===" &&
+        getMemberPath(n.test.left) === "prevSessionKeyRef.current" &&
+        n.test.right?.type === "Identifier" &&
+        n.test.right.name === "sessionKey",
+    ).length > 0;
+  assert.equal(hasSessionGuard, true, "切会话清理 effect 须先守卫 prevSessionKeyRef.current === sessionKey");
+  const dismissCall = findCalls(effectBody, "dismissAllSelectionBars")[0];
+  const clearCall = findCalls(effectBody, "clearBrowserSelection")[0];
+  assert.ok(dismissCall && clearCall && dismissCall.start < clearCall.start, "切会话清理 effect 须先收起引用条再清空浏览器选区");
+
+  for (const [label, ast] of [
+    ["ConversationPane", paneAst],
+    ["MobileReaderOverlay", mobileOverlayAst],
+  ]) {
+    const opens = findJsxOpenings(ast.program, "QuoteSelectionToolbar");
+    assert.ok(opens.length >= 1, `${label} 必须渲染 QuoteSelectionToolbar`);
+    for (const op of opens) {
+      assert.ok(getJsxAttr(op, "sessionKey")?.value, `${label} 必须向 QuoteSelectionToolbar 透传 sessionKey`);
+    }
+  }
+  const panePartsMenuCall = findCalls(panePartsAst.program, "useControlledMessageContextMenu")[0];
+  assert.ok(getObjProp(panePartsMenuCall?.arguments?.[0], "isAndroidContainer"), "ConversationPaneParts 必须透传 isAndroidContainer");
+  assert.ok(getObjProp(panePartsMenuCall?.arguments?.[0], "isDesktopClient"), "ConversationPaneParts 必须透传 isDesktopClient");
+
+  const staticEvalCall = findCalls(staticQuotesAst.program, "evaluateMessageContextMenuEvent")[0];
+  assert.ok(getObjProp(staticEvalCall?.arguments?.[0], "isAndroidContainer"), "StaticUserQuotesBar 必须透传 isAndroidContainer");
+  assert.ok(getObjProp(staticEvalCall?.arguments?.[0], "isDesktopClient"), "StaticUserQuotesBar 必须透传 isDesktopClient");
 });
 
 // 长期回归：侧边会话划选与右键引用必须接入 SideSessionView，且仅写入本侧边会话自身草稿与编辑器、不可写/隐藏态卸载监听。
@@ -7448,10 +7638,9 @@ test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补
   const mdRendererMod = await ssr.ssrLoadModule("/src/engines/markdown/markdownRenderer.ts");
   const mdMod = await ssr.ssrLoadModule("/src/engines/markdown/markdown.ts");
   const sideMenuMod = await ssr.ssrLoadModule("/src/workspace/reader/useSideLocalFileMenu.ts");
-  const mdViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
-  const sideMenuSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/useSideLocalFileMenu.ts"), "utf8");
-  const sideViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
-  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const mdViewAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"));
+  const sideMenuAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/useSideLocalFileMenu.ts"));
+  const rootAst = parseTsxFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
 
   settledCacheMod.clearSettledMarkdownSnapshots();
 
@@ -7573,24 +7762,79 @@ test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补
     globalThis.document = origDoc;
   }
 
-  // 3) 关键源码契约核验：MarkdownView 同 citation 切换作用域防串写、TableBlockView 缓存直出图标增强、流式尾块依赖、侧边 WSL 回退与透传
-  assert.match(mdViewSrc, /session\.cacheKey\s*===\s*settledCacheKey/, "useMarkdownContent 必须核对 settledCacheKey 防止跨工作区串写缓存");
-  assert.match(mdViewSrc, /streamingActive=\{streaming\s*&&\s*index\s*>=\s*snapshot\.settledBlocks\.length\}/, "MarkdownView 必须标记流式尾块");
-  assert.match(
-    mdViewSrc,
-    /const TableBlockView[\s\S]*?bindLocalFileReferences\(el,\s*bindOptions\);[\s\S]*?mentionCleanups\.push\(\.\.\.enhanceMessageFileMentions\(el,\s*notify\(\)\)\);/,
+  // 3) AST 核验：MarkdownView 同 citation 切换作用域防串写、TableBlockView 缓存直出图标增强、流式尾块依赖、侧边 WSL 回退与透传
+  const checksSameCacheKey =
+    findAstNodes(
+      mdViewAst.program,
+      n =>
+        n.type === "BinaryExpression" &&
+        n.operator === "===" &&
+        getMemberPath(n.left) === "session.cacheKey" &&
+        n.right?.type === "Identifier" &&
+        n.right.name === "settledCacheKey",
+    ).length > 0;
+  assert.equal(checksSameCacheKey, true, "useMarkdownContent 必须核对 settledCacheKey 防止跨工作区串写缓存");
+
+  const hasStreamingActiveProp = findJsxOpenings(mdViewAst.program).some(opening => {
+    const attr = getJsxAttr(opening, "streamingActive");
+    const expr = unwrapTsExpr(attr?.value?.expression);
+    return (
+      expr?.type === "LogicalExpression" &&
+      expr.operator === "&&" &&
+      getMemberPath(expr.left) === "streaming" &&
+      expr.right?.type === "BinaryExpression" &&
+      expr.right.operator === ">=" &&
+      getMemberPath(expr.right.right)?.endsWith("settledBlocks.length")
+    );
+  });
+  assert.equal(hasStreamingActiveProp, true, "MarkdownView 必须标记流式尾块");
+
+  const findNamedBlock = name => {
+    const decl = findAstNodes(mdViewAst.program, n => (n.type === "FunctionDeclaration" || n.type === "FunctionExpression") && n.id?.name === name)[0];
+    return decl?.body ?? null;
+  };
+  const tableBody = findNamedBlock("TableBlockView");
+  assert.ok(tableBody, "MarkdownView 必须定义 TableBlockView");
+  assert.ok(findCalls(tableBody, "bindLocalFileReferences").length > 0, "TableBlockView 必须调用 bindLocalFileReferences");
+  assert.ok(
+    findCalls(tableBody, "enhanceMessageFileMentions").length > 0,
     "TableBlockView 挂载时必须直接调用 enhanceMessageFileMentions 补齐缓存直出 @path 图标",
   );
-  assert.match(
-    mdViewSrc,
-    /\[block\.html,\s*callbacks\.implicitFileRefOwnerKey,\s*callbacks\.verifyImplicitFileRefs,\s*hasCustomProber,\s*streamingActive\]/,
-    "HtmlBlockView 探活 effect 必须依赖 streamingActive 以在 true->false 时原位补探",
+
+  const htmlBody = findNamedBlock("HtmlBlockView");
+  assert.ok(htmlBody, "MarkdownView 必须定义 HtmlBlockView");
+  const htmlProbeEffect = findCalls(htmlBody, "useIsomorphicLayoutEffect").find(call => {
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    return deps?.type === "ArrayExpression" && findCalls(call.arguments?.[0], "resolveImplicitFileRefsInElement").length > 0;
+  });
+  assert.ok(htmlProbeEffect, "HtmlBlockView 必须通过 useIsomorphicLayoutEffect 触发路径补探");
+  const htmlProbeDepNames = new Set(
+    unwrapTsExpr(htmlProbeEffect.arguments[1])
+      .elements.map(el => getMemberPath(el))
+      .filter(Boolean),
   );
+  for (const dep of ["block.html", "callbacks.implicitFileRefOwnerKey", "callbacks.verifyImplicitFileRefs", "hasCustomProber", "streamingActive"]) {
+    assert.equal(htmlProbeDepNames.has(dep), true, `HtmlBlockView 探活 effect 必须依赖 ${dep} 以在 true->false 时原位补探`);
+  }
+
   assert.equal(typeof sideMenuMod.useSideLocalFileMenu, "function");
-  assert.match(sideMenuSrc, /implicitFileRefCacheKey:\s*menu\.pathsOwnerKey/);
-  assert.match(sideMenuSrc, /rawThreadCwd[\s\S]*?props\.workspaceLinuxCwd[\s\S]*?props\.wslDistribution/, "侧边仅在回退父 cwd 时继承父 WSL 元数据");
-  assert.match(rootSrc, /workspaceLinuxCwd=\{readNonEmptyString\(activeThreadRecord\?\.linuxCwd\)/);
-  assert.match(rootSrc, /wslDistribution=\{readNonEmptyString\(activeThreadRecord\?\.wslDistribution\)/);
+  const cacheKeyProp = findAstNodes(sideMenuAst.program, n => n.type === "Property" && !n.computed && n.key?.name === "implicitFileRefCacheKey")[0];
+  assert.equal(getMemberPath(cacheKeyProp?.value), "menu.pathsOwnerKey", "useSideLocalFileMenu 必须透传 implicitFileRefCacheKey: menu.pathsOwnerKey");
+
+  for (const varName of ["sideLinuxCwd", "sideWslDistro"]) {
+    const decl = findAstNodes(sideMenuAst.program, n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === varName)[0];
+    const cond = unwrapTsExpr(decl?.init);
+    assert.equal(cond?.type, "ConditionalExpression", `${varName} 必须按 rawThreadCwd 分支决定是否继承父 WSL 元数据`);
+    assert.equal(getMemberPath(cond.test), "rawThreadCwd");
+    const fallbackRefs = findAstNodes(cond.alternate, n => n.type === "MemberExpression").map(n => getMemberPath(n));
+    const expectedProp = varName === "sideLinuxCwd" ? "props.workspaceLinuxCwd" : "props.wslDistribution";
+    assert.ok(fallbackRefs.includes(expectedProp), `${varName} 仅在回退父 cwd 时继承 ${expectedProp}`);
+  }
+
+  const rootHasWorkspaceLinuxCwd = findJsxOpenings(rootAst.program).some(opening => getJsxAttr(opening, "workspaceLinuxCwd")?.value);
+  const rootHasWslDistro = findJsxOpenings(rootAst.program).some(opening => getJsxAttr(opening, "wslDistribution")?.value);
+  assert.equal(rootHasWorkspaceLinuxCwd, true, "WorkspaceRootApp 必须透传 workspaceLinuxCwd");
+  assert.equal(rootHasWslDistro, true, "WorkspaceRootApp 必须透传 wslDistribution");
 });
 
 test("回归：排队消息行内引用标签一致性、全表面复制粘贴无损还原与编辑区 @文件选择单事务生成标签", async () => {

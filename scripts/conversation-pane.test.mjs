@@ -5,9 +5,24 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import {
+  findAstNodes,
+  findCalls,
+  findJsxOpenings,
+  getImportSources,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  jsxNameOf,
+  parseTsxFile,
+  stripCommentsWithOxc,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { importWorkspaceModule, REPO_ROOT } from "./workspace-ts-test-loader.mjs";
 
 const formatMod = await import(new URL("../assets/harness/format.js", import.meta.url).href);
@@ -730,33 +745,75 @@ test("唯一真源复用（format.js / file-reference.js / quotes/model.js / fil
   assert.equal(quotesModelMod.isMentionOwnedByWorkspaceQuotes("src/app.ts", [{ kind: "workspaceFile", path: "src/app.ts" }], ""), true);
   assert.equal(fileMentionsMod.isMentionOwnedByInlineFileMentions("src/app.ts", "请看 @src/app.ts 这行", ""), true);
 
-  // 3) W-28：ElicitationFormCard 零原生 date / datetime-local，强制使用 DateTimePicker（去除注释后检验实际代码）
-  const elicitationSrc = readSource(CONV_DIR, "ElicitationFormCard.tsx");
-  const elicitationCode = elicitationSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  assert.match(elicitationCode, /DateTimePicker/);
-  assert.equal(/["']datetime-local["']/.test(elicitationCode), false, "严禁使用原生 datetime-local");
-  assert.equal(/type=["']date["']/.test(elicitationCode), false, "严禁使用原生 input type=date");
-  assert.equal(elicitationCode.includes("dangerouslySetInnerHTML"), false);
+  const DUPLICATE_HELPER_NAME_RE = /^(?:formatDuration|localFileReference|formatByteSize)/;
+  const hasDuplicateHelperDef = program =>
+    findAstNodes(program, node => {
+      if (node.type === "FunctionDeclaration" && node.id?.name) return DUPLICATE_HELPER_NAME_RE.test(node.id.name);
+      if (
+        node.type === "VariableDeclarator" &&
+        node.id?.type === "Identifier" &&
+        DUPLICATE_HELPER_NAME_RE.test(node.id.name) &&
+        (node.init?.type === "ArrowFunctionExpression" || node.init?.type === "FunctionExpression")
+      ) {
+        return true;
+      }
+      return false;
+    }).length > 0;
+  const hasDangerousInnerHtmlAttr = program =>
+    findAstNodes(program, node => node.type === "JSXAttribute" && jsxNameOf(node.name) === "dangerouslySetInnerHTML").length > 0;
 
-  // 4) OPT-023：QuestionDeckCard 与 QuestionDeckParts 均不得存在独立「取消自动推进」暂停按钮（去除注释后检验实际代码）
+  // 3) W-28：ElicitationFormCard 零原生 date / datetime-local，强制使用 DateTimePicker（AST 检验实际代码）
+  const elicitationAst = parseTsxFile(path.join(CONV_DIR, "ElicitationFormCard.tsx"));
+  assert.ok(findJsxOpenings(elicitationAst.program, "DateTimePicker").length > 0, "ElicitationFormCard 必须复用 DateTimePicker");
+  const nativeDateInputs = findJsxOpenings(elicitationAst.program, "input").filter(opening => {
+    const typeText = getJsxStaticAttrText(opening, "type");
+    return typeText === "date" || typeText === "datetime-local";
+  });
+  assert.equal(nativeDateInputs.length, 0, "严禁使用原生 input type=date 或 datetime-local");
+  const hasNativeDateString = findAstNodes(elicitationAst.program, n => n.type === "Literal" && n.value === "datetime-local").length > 0;
+  assert.equal(hasNativeDateString, false, "严禁使用原生 datetime-local");
+  assert.equal(hasDangerousInnerHtmlAttr(elicitationAst.program), false);
+
+  // 4) OPT-023：QuestionDeckCard 与 QuestionDeckParts 均不得存在独立「取消自动推进」暂停按钮（oxc 去注释后检验实际代码）
   for (const name of ["QuestionDeckCard.tsx", "QuestionDeckParts.tsx"]) {
-    const src = readSource(CONV_DIR, name);
-    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const code = stripCommentsWithOxc(readSource(CONV_DIR, name), name);
     assert.equal(code.includes("cancel-auto-advance"), false, `${name} 禁止独立的取消自动推进暂停按钮`);
     assert.equal(code.includes("取消自动推进"), false, `${name} 禁止独立的取消自动推进暂停文案`);
   }
 
   // 5) ActivityGroup 与 TranscriptEventLine 直接复用 assets/harness/format.js，无手写格式化副本
-  const activitySrc = readSource(CONV_DIR, "ActivityGroup.tsx");
-  assert.match(activitySrc, /assets\/harness\/format\.js/);
-  assert.match(activitySrc, /formatDurationMs/);
-  const eventLineSrc = readSource(CONV_DIR, "TranscriptEventLine.tsx");
-  assert.match(eventLineSrc, /assets\/harness\/format\.js/);
+  const activityAst = parseTsxFile(path.join(CONV_DIR, "ActivityGroup.tsx"));
+  assert.ok(
+    getImportSources(activityAst.program).some(src => src.endsWith("assets/harness/format.js")),
+    "ActivityGroup 必须直接导入 assets/harness/format.js",
+  );
+  assert.ok(findCalls(activityAst.program, "formatDurationMs").length > 0, "ActivityGroup 必须复用 formatDurationMs");
+  const eventLineAst = parseTsxFile(path.join(CONV_DIR, "TranscriptEventLine.tsx"));
+  const eventLineImportsOrReexportsFormat =
+    getImportSources(eventLineAst.program).some(src => src.endsWith("assets/harness/format.js")) ||
+    eventLineAst.program.body.some(st => st.type === "ExportNamedDeclaration" && String(st.source?.value || "").endsWith("assets/harness/format.js"));
+  assert.equal(eventLineImportsOrReexportsFormat, true, "TranscriptEventLine 必须直接复用 assets/harness/format.js");
 
-  // 6) ConversationPane 明确排除 Antigravity Fork，且全部会话正文组件零 dangerouslySetInnerHTML、零手写重复工具
-  const convPaneSrc = readSource(CONV_DIR, "ConversationPane.tsx");
-  assert.match(convPaneSrc, /pane\.backend === "codex"/);
-  assert.match(convPaneSrc, /pane\.backend === "antigravity"/);
+  // 6) ConversationPane 明确默认排除 Antigravity Fork（仅 item.canForkTurn === true 时允许），且全部会话正文组件零 dangerouslySetInnerHTML、零手写重复工具
+  const convPaneAst = parseTsxFile(path.join(CONV_DIR, "ConversationPane.tsx"));
+  const forkSupportedDecl = findAstNodes(
+    convPaneAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "forkSupported",
+  )[0];
+  assert.ok(forkSupportedDecl, "ConversationPane 必须声明 forkSupported 门控");
+  const forkCond = findAstNodes(forkSupportedDecl.init, n => n.type === "ConditionalExpression")[0];
+  assert.ok(forkCond, "forkSupported 须按 pane.backend 分支门控 Fork 能力");
+  assert.equal(forkCond.test?.type, "BinaryExpression");
+  assert.equal(getMemberPath(forkCond.test.left), "pane.backend");
+  assert.equal(unwrapTsExpr(forkCond.test.right)?.value, "codex");
+  assert.equal(forkCond.alternate?.type, "LogicalExpression", "非 codex 分支须显式收紧 Antigravity Fork 条件");
+  assert.equal(forkCond.alternate.operator, "&&");
+  assert.equal(unwrapTsExpr(forkCond.alternate.left?.right)?.value, "antigravity");
+  assert.equal(forkCond.alternate.right?.type, "BinaryExpression");
+  assert.equal(forkCond.alternate.right.operator, "===");
+  assert.equal(getMemberPath(forkCond.alternate.right.left), "item.canForkTurn");
+  assert.equal(unwrapTsExpr(forkCond.alternate.right.right)?.value, true, "Antigravity 默认排除 Fork（仅 canForkTurn === true 放行）");
+
   for (const name of [
     "ConversationPane.tsx",
     "ConversationMessageRow.tsx",
@@ -773,24 +830,16 @@ test("唯一真源复用（format.js / file-reference.js / quotes/model.js / fil
     "MessageItemViews.tsx",
     "ActivityGroup.tsx",
   ]) {
-    const src = readSource(CONV_DIR, name);
-    assert.equal(src.includes("dangerouslySetInnerHTML"), false, `${name} 不得包含 dangerouslySetInnerHTML`);
-    assert.equal(
-      /function formatDuration|function localFileReference|function formatByteSize/.test(src),
-      false,
-      `${name} 不得重复实现 format.js/file-reference.js`,
-    );
+    const ast = parseTsxFile(path.join(CONV_DIR, name));
+    assert.equal(hasDangerousInnerHtmlAttr(ast.program), false, `${name} 不得包含 dangerouslySetInnerHTML`);
+    assert.equal(hasDuplicateHelperDef(ast.program), false, `${name} 不得重复实现 format.js/file-reference.js（含函数声明与箭头函数）`);
   }
 
   // 7) 核对 engines/virtual 无重复 format.js / file-reference.js 实现，且无 dangerouslySetInnerHTML
   for (const name of ["VirtualizedTranscript.tsx", "scrollAnchor.ts", "VirtualizedSidebarList.tsx", "sidebarTree.ts"]) {
-    const src = readSource(VIRTUAL_DIR, name);
-    assert.equal(src.includes("dangerouslySetInnerHTML"), false, `${name} 不得包含 dangerouslySetInnerHTML`);
-    assert.equal(
-      /function formatDuration|function localFileReference|function formatByteSize/.test(src),
-      false,
-      `${name} 不得重复实现 format.js/file-reference.js`,
-    );
+    const ast = parseTsxFile(path.join(VIRTUAL_DIR, name));
+    assert.equal(hasDangerousInnerHtmlAttr(ast.program), false, `${name} 不得包含 dangerouslySetInnerHTML`);
+    assert.equal(hasDuplicateHelperDef(ast.program), false, `${name} 不得重复实现 format.js/file-reference.js（含函数声明与箭头函数）`);
   }
 
   // 8) 核对 core/object-capabilities 与 action-guards 导出完好（ARCH-003 / ARCH-005 单源门禁保底）
@@ -1090,42 +1139,85 @@ test("UIP-0156 / UIP-0294：projectTurnsToTranscript 与 deriveMediaFileName 从
 
 test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒体条单行横向滚动与灯箱兜底对齐 v0.1.3 基线（含手机分支与 2026-12-22 去悬停高亮）", () => {
   // UIP-0149：助手回复 ⋯ 更多菜单「分支到新聊天」图标 13px×13px；菜单宽度按用户要求调整为 180px（2026-12-23）
-  const userLayersSrc = readSource(CONV_DIR, "UserMessageLayers.tsx");
-  const forkEntryMatch = userLayersSrc.match(/id:\s*"fork-turn"[\s\S]*?onSelect:/);
-  assert.ok(forkEntryMatch, "应能定位 UserMessageLayers.tsx 中的 fork-turn 菜单项");
-  assert.match(forkEntryMatch[0], /<Icon\s+name="gitBranch"\s+size="13px"\s*\/>/, "分支图标须对齐基线 13px×13px（UIP-0149）");
-  assert.match(userLayersSrc, /<PopoverMenu[\s\S]{0,400}\bmenuWidth=\{180\}/, "助手回复 ⋯「分支到新聊天」菜单宽度须为 180px");
+  const userLayersAst = parseTsxFile(path.join(CONV_DIR, "UserMessageLayers.tsx"));
+  const forkEntryObj = findAstNodes(userLayersAst.program, node => {
+    if (node.type !== "ObjectExpression") return false;
+    const idProp = getObjProp(node, "id");
+    return unwrapTsExpr(idProp?.value)?.value === "fork-turn";
+  })[0];
+  assert.ok(forkEntryObj, "应能定位 UserMessageLayers.tsx 中的 fork-turn 菜单项");
+  const forkIconProp = getObjProp(forkEntryObj, "icon");
+  const forkIconOpen = findJsxOpenings(forkIconProp?.value, "Icon")[0];
+  assert.ok(forkIconOpen, "fork-turn 菜单项必须渲染 Icon");
+  assert.equal(getJsxStaticAttrText(forkIconOpen, "name"), "gitBranch", "分支图标须为 gitBranch");
+  assert.equal(getJsxStaticAttrText(forkIconOpen, "size"), "13px", "分支图标须对齐基线 13px×13px（UIP-0149）");
+  const forkPopoverOpen = findJsxOpenings(userLayersAst.program, "PopoverMenu")[0];
+  assert.ok(forkPopoverOpen, "应能定位助手回复 ⋯ PopoverMenu");
+  assert.equal(unwrapTsExpr(getJsxAttr(forkPopoverOpen, "menuWidth")?.value?.expression)?.value, 180, "助手回复 ⋯「分支到新聊天」菜单宽度须为 180px");
 
   // UIP-0153 / UIP-0154 / UIP-0155：.user-attachments 单行横向滚动、主轴 flow-start 与横向裁剪
-  const mediaLightboxSrc = readSource(CONV_DIR, "MediaLightbox.tsx");
-  const stripTagMatch = mediaLightboxSrc.match(/<div[\s\S]*?data-role="message-media-strip"[\s\S]*?>/);
-  assert.ok(stripTagMatch, "应能定位 .user-attachments 容器节点");
-  assert.match(stripTagMatch[0], /\bflex-nowrap\b/, ".user-attachments 须恢复 flex-nowrap（UIP-0153）");
-  assert.doesNotMatch(stripTagMatch[0], /\bflex-wrap\b/, ".user-attachments 不得使用 flex-wrap（UIP-0153）");
-  assert.match(stripTagMatch[0], /\bjustify-start\b/, ".user-attachments 须恢复 justify-start（UIP-0154）");
-  assert.doesNotMatch(stripTagMatch[0], /\bjustify-end\b/, ".user-attachments 不得使用 justify-end（UIP-0154）");
-  assert.match(stripTagMatch[0], /\boverflow-x-auto\b/, ".user-attachments 须恢复 overflow-x-auto（UIP-0155）");
-  assert.match(stripTagMatch[0], /\boverflow-y-hidden\b/, ".user-attachments 须恢复 overflow-y-hidden（UIP-0155）");
-  assert.match(stripTagMatch[0], /\boverscroll-x-contain\b/, ".user-attachments 须保留 overscroll-x-contain");
-  assert.doesNotMatch(
-    mediaLightboxSrc,
-    /transition-opacity hover:opacity-90/,
-    "用户要求（2026-12-22，commit 2b5449877）：已发送图片缩略图已去除 hover 透明度变化，仅保留手型光标与键盘焦点环",
-  );
-  assert.match(mediaLightboxSrc, /message-video-name[\s\S]*?max-\[760px\]:px-1\.5/, "手机端 <=760px 视频卡片文件名左右内边距须收紧为 6px（style.css:2418）");
+  const mediaLightboxAst = parseTsxFile(path.join(CONV_DIR, "MediaLightbox.tsx"));
+  const stripOpen = findJsxOpenings(mediaLightboxAst.program, (_, op) => getJsxStaticAttrText(op, "data-role") === "message-media-strip")[0];
+  assert.ok(stripOpen, "应能定位 .user-attachments 容器节点");
+  const stripClasses = getJsxClassTokens(stripOpen);
+  assert.equal(stripClasses.has("flex-nowrap"), true, ".user-attachments 须恢复 flex-nowrap（UIP-0153）");
+  assert.equal(stripClasses.has("flex-wrap"), false, ".user-attachments 不得使用 flex-wrap（UIP-0153）");
+  assert.equal(stripClasses.has("justify-start"), true, ".user-attachments 须恢复 justify-start（UIP-0154）");
+  assert.equal(stripClasses.has("justify-end"), false, ".user-attachments 不得使用 justify-end（UIP-0154）");
+  assert.equal(stripClasses.has("overflow-x-auto"), true, ".user-attachments 须恢复 overflow-x-auto（UIP-0155）");
+  assert.equal(stripClasses.has("overflow-y-hidden"), true, ".user-attachments 须恢复 overflow-y-hidden（UIP-0155）");
+  assert.equal(stripClasses.has("overscroll-x-contain"), true, ".user-attachments 须保留 overscroll-x-contain");
+  // 用户要求（2026-12-22，commit 2b5449877）：已发送图片缩略图已去除 hover 透明度变化，仅保留手型光标与键盘焦点环
+  const hasImageHoverOpacity = findJsxOpenings(mediaLightboxAst.program).some(op => {
+    const tokens = getJsxClassTokens(op);
+    return tokens.has("transition-opacity") && tokens.has("hover:opacity-90");
+  });
+  assert.equal(hasImageHoverOpacity, false, "用户要求（2026-12-22，commit 2b5449877）：已发送图片缩略图已去除 hover 透明度变化，仅保留手型光标与键盘焦点环");
+  const videoNameOpen = findJsxOpenings(mediaLightboxAst.program, (_, op) => getJsxClassTokens(op).has("message-video-name"))[0];
+  assert.ok(videoNameOpen, "应能定位 .message-video-name 节点");
+  assert.equal(getJsxClassTokens(videoNameOpen).has("max-[760px]:px-1.5"), true, "手机端 <=760px 视频卡片文件名左右内边距须收紧为 6px（style.css:2418）");
 
   // UIP-0154：ConversationMessageRow 不得向 MessageMediaStrip 传入 justify-end 覆盖主轴对齐
-  const rowSrc = readSource(CONV_DIR, "ConversationMessageRow.tsx");
-  const mediaStripCall = rowSrc.match(/<MessageMediaStrip[\s\S]*?\/>/);
-  assert.ok(mediaStripCall, "应能定位 ConversationMessageRow.tsx 中的 MessageMediaStrip 调用");
-  assert.doesNotMatch(mediaStripCall[0], /justify-end/, "ConversationMessageRow 不得传 justify-end 覆盖 .user-attachments 的 flow-start（UIP-0154）");
+  const rowAst = parseTsxFile(path.join(CONV_DIR, "ConversationMessageRow.tsx"));
+  const mediaStripOpen = findJsxOpenings(rowAst.program, "MessageMediaStrip")[0];
+  assert.ok(mediaStripOpen, "应能定位 ConversationMessageRow.tsx 中的 MessageMediaStrip 调用");
+  assert.equal(
+    getJsxClassTokens(mediaStripOpen).has("justify-end"),
+    false,
+    "ConversationMessageRow 不得传 justify-end 覆盖 .user-attachments 的 flow-start（UIP-0154）",
+  );
 
   // UIP-0156 / UIP-0294：SharedImageLightbox 保留三处基线兜底，不提前以「图片预览」覆盖无 alt 时的「图片」与「附件」
-  const sharedLightboxSrc = readSource(MEDIA_DIR, "SharedImageLightbox.tsx");
-  assert.doesNotMatch(sharedLightboxSrc, /alt\s*=\s*"图片预览"/, "SharedImageLightbox 参数不得把 alt 默认写死为「图片预览」");
-  assert.match(sharedLightboxSrc, /aria-label=\{normalizedAlt \|\| "图片预览"\}/);
-  assert.match(sharedLightboxSrc, /const displayAlt = normalizedAlt \|\| "图片";/);
-  assert.match(sharedLightboxSrc, /\$\{captionPrefix\}：\$\{normalizedAlt \|\| "附件"\}/);
+  const sharedLightboxAst = parseTsxFile(path.join(MEDIA_DIR, "SharedImageLightbox.tsx"));
+  const hardCodedDefaultAlt = findAstNodes(
+    sharedLightboxAst.program,
+    n => n.type === "AssignmentPattern" && n.left?.type === "Identifier" && n.left.name === "alt" && unwrapTsExpr(n.right)?.value === "图片预览",
+  );
+  assert.equal(hardCodedDefaultAlt.length, 0, "SharedImageLightbox 参数不得把 alt 默认写死为「图片预览」");
+  const dialogOpen = findJsxOpenings(sharedLightboxAst.program, "dialog")[0];
+  const ariaLabelExpr = unwrapTsExpr(getJsxAttr(dialogOpen, "aria-label")?.value?.expression);
+  assert.equal(ariaLabelExpr?.type, "LogicalExpression");
+  assert.equal(ariaLabelExpr.operator, "||");
+  assert.equal(getMemberPath(ariaLabelExpr.left), "normalizedAlt");
+  assert.equal(unwrapTsExpr(ariaLabelExpr.right)?.value, "图片预览");
+  const displayAltDecl = findAstNodes(
+    sharedLightboxAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "displayAlt",
+  )[0];
+  const displayAltInit = unwrapTsExpr(displayAltDecl?.init);
+  assert.equal(displayAltInit?.type, "LogicalExpression");
+  assert.equal(getMemberPath(displayAltInit.left), "normalizedAlt");
+  assert.equal(unwrapTsExpr(displayAltInit.right)?.value, "图片");
+  const captionTextDecl = findAstNodes(
+    sharedLightboxAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "captionText",
+  )[0];
+  const captionHasAttachmentFallback =
+    findAstNodes(
+      captionTextDecl?.init,
+      n => n.type === "LogicalExpression" && n.operator === "||" && getMemberPath(n.left) === "normalizedAlt" && unwrapTsExpr(n.right)?.value === "附件",
+    ).length > 0;
+  assert.equal(captionHasAttachmentFallback, true, "SharedImageLightbox captionText 在无 alt 时须兜底为「附件」");
 });
 
 /* ==================== LPK-recovery-01（LP-0289 / LP-0522 / LP-0261 / LP-0019 / LP-0140 / LP-0844 / LP-0845 / LP-0613） ==================== */
@@ -1160,17 +1252,6 @@ function createTestSessionStore(initial = {}) {
       return () => listeners.delete(fn);
     },
   };
-}
-
-function evalPureTsBlock(source, startMarker, endMarker, returnNames, deps = {}) {
-  const start = source.indexOf(startMarker);
-  assert.ok(start >= 0, `未找到源码标记：${startMarker}`);
-  const end = endMarker ? source.indexOf(endMarker, start) : source.length;
-  assert.ok(end > start, `未找到结束标记：${endMarker}`);
-  const snippet = source.slice(start, end).replace(/\bexport\s+/g, "");
-  const depKeys = Object.keys(deps);
-  const fn = new Function(...depKeys, `${stripTypeScriptTypes(snippet)}\nreturn { ${returnNames.join(", ")} };`);
-  return fn(...depKeys.map(k => deps[k]));
 }
 
 test("[LP-0289] 历史编辑提交前跨刷新持久化待确认回执与修改文字，刷新后自动恢复轮询且不覆盖普通草稿（搬自 06-sidebar-prompt-queue-receipts:5620）", async () => {
@@ -1335,11 +1416,16 @@ test("[LP-0522] 失败输入恢复横幅文案、恢复输入/覆盖确认/忽�
   );
   assert.equal(composerMod.describeFailedRecoveryBanner({ action: "sendMessage", recoveryReason: "queue-edit-ended" }, true), null);
 
-  // 2) ComposerBanners.tsx 真实接入失败恢复横幅（「恢复输入」「忽略」及无障碍文案）
-  const bannersSrc = readSource(CONV_DIR, "ComposerBanners.tsx");
-  assert.match(bannersSrc, /describeFailedRecoveryBanner/, "ComposerBanners 须调用 describeFailedRecoveryBanner 渲染恢复文案");
-  assert.match(bannersSrc, /恢复保留的输入，不会自动发送/, "恢复输入按钮须带无障碍文案");
-  assert.match(bannersSrc, /丢弃保留的恢复草稿/, "忽略按钮须带无障碍文案");
+  // 2) ComposerBanners.tsx 经 AST 校验真实接入失败恢复横幅（「恢复输入」「忽略」及无障碍文案）
+  const bannersAst = parseTsxFile(path.join(CONV_DIR, "ComposerBanners.tsx"));
+  assert.ok(findCalls(bannersAst.program, "describeFailedRecoveryBanner").length > 0, "ComposerBanners 须调用 describeFailedRecoveryBanner 渲染恢复文案");
+  const bannerAriaLabels = new Set(
+    findJsxOpenings(bannersAst.program)
+      .map(op => getJsxStaticAttrText(op, "aria-label"))
+      .filter(Boolean),
+  );
+  assert.equal(bannerAriaLabels.has("恢复保留的输入，不会自动发送"), true, "恢复输入按钮须带无障碍文案");
+  assert.equal(bannerAriaLabels.has("丢弃保留的恢复草稿"), true, "忽略按钮须带无障碍文案");
 
   // 3) 恢复输入流程：主会话非空禁覆盖、侧边会话非空弹「覆盖当前草稿」确认、sessionRecovery 保留至发送成功
   const confirmCalls = [];
@@ -1453,14 +1539,25 @@ test("[LP-0522] 失败输入恢复横幅文案、恢复输入/覆盖确认/忽�
     "sessionRecovery 恢复到输入框后须继续保留直至成功发送",
   );
 
-  // 4) 侧边会话 SideSessionView 必须同样接入失败输入恢复横幅（listFailedRecoveries + restoreFailedRecoveryToDraft）
-  const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
-  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
-  const sideHooksSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx"), "utf8");
-  const sideCombinedSrc = `${sideViewSrc}\n${sidePartsSrc}\n${sideHooksSrc}`;
-  assert.match(sideCombinedSrc, /listFailedRecoveries/, "侧边会话必须订阅并加载 composer.listFailedRecoveries 渲染失败恢复横幅");
-  assert.match(sideCombinedSrc, /restoreFailedRecoveryToDraft/, "侧边会话恢复输入必须走 composer.restoreFailedRecoveryToDraft（含覆盖当前草稿确认）");
-  assert.match(sideCombinedSrc, /failed_recovery/, "侧边会话必须将失败输入恢复条目拼入 pendingReceipts 渲染 [data-role=failed-recovery-row]");
+  // 4) 侧边会话模块经 AST 校验接入失败输入恢复横幅（listFailedRecoveries + restoreFailedRecoveryToDraft + failed_recovery）
+  const sideAsts = ["SideSessionView.tsx", "SideSessionViewParts.tsx", "SideSessionViewHooks.tsx"].map(name =>
+    parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader", name)),
+  );
+  assert.equal(
+    sideAsts.some(ast => findCalls(ast.program, p => Boolean(p?.endsWith("listFailedRecoveries"))).length > 0),
+    true,
+    "侧边会话必须订阅并加载 composer.listFailedRecoveries 渲染失败恢复横幅",
+  );
+  assert.equal(
+    sideAsts.some(ast => findCalls(ast.program, p => Boolean(p?.endsWith("restoreFailedRecoveryToDraft"))).length > 0),
+    true,
+    "侧边会话恢复输入必须走 composer.restoreFailedRecoveryToDraft（含覆盖当前草稿确认）",
+  );
+  assert.equal(
+    sideAsts.some(ast => findAstNodes(ast.program, n => n.type === "Literal" && n.value === "failed_recovery").length > 0),
+    true,
+    "侧边会话必须将失败输入恢复条目拼入 pendingReceipts 渲染 [data-role=failed-recovery-row]",
+  );
 });
 
 test("[LP-0561] remote/resync 携带 recoveryCurrent 遇 503 sessionStoreSyncing 必须写入 historyError 与 historyErrorCode 而非早退吞错", async () => {
@@ -1980,18 +2077,31 @@ test("[LP-0844] eventsBridge 生产总装传入 isFollowingMessages 与 onConver
 
 test("[LP-0845] WorkspaceRootApp 透传 globalInputHooks 与 relatedHeader：全量快捷键/返回键仲裁及手机关联会话顶栏附加项", async () => {
   const globalInputMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellGlobalInputModel.ts");
-  const rootSrc = readSource(WORKSPACE_DIR, "WorkspaceRootApp.tsx");
+  const rootAst = parseTsxFile(path.join(WORKSPACE_DIR, "WorkspaceRootApp.tsx"));
+  const appOpening = findJsxOpenings(rootAst.program, "WorkspaceApp")[0];
+  assert.ok(appOpening, "WorkspaceRootApp 必须渲染 WorkspaceApp");
+  assert.ok(getJsxAttr(appOpening, "globalInputHooks")?.value, "WorkspaceRootApp 必须向 WorkspaceApp 传入 globalInputHooks");
+  assert.ok(getJsxAttr(appOpening, "relatedHeader")?.value, "WorkspaceRootApp 必须向 WorkspaceApp 传入 relatedHeader");
 
-  assert.match(rootSrc, /\bglobalInputHooks=\{/, "WorkspaceRootApp 必须向 WorkspaceApp 传入 globalInputHooks");
-  assert.match(rootSrc, /\brelatedHeader=\{/, "WorkspaceRootApp 必须向 WorkspaceApp 传入 relatedHeader");
-
-  const { createWorkspaceGlobalInputHooks, resolveRelatedSessionHeaderState } = evalPureTsBlock(
-    rootSrc,
-    "// LP-0845-PURE-START",
-    "// LP-0845-PURE-END",
-    ["createWorkspaceGlobalInputHooks", "resolveRelatedSessionHeaderState"],
-    { formatReasoningEffortLabel: composerModel.formatReasoningEffortLabel, readNonEmptyString: viewProjectors.readNonEmptyString },
-  );
+  const { createServer } = await import("vite");
+  const server = await createServer({
+    root: path.join(REPO_ROOT, "apps/elves-workspace"),
+    logLevel: "silent",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+    resolve: { alias: { "@elves/ui": path.join(REPO_ROOT, "packages/elves-ui/src/index.ts") } },
+  });
+  let createWorkspaceGlobalInputHooks;
+  let resolveRelatedSessionHeaderState;
+  try {
+    const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+    createWorkspaceGlobalInputHooks = rootMod.createWorkspaceGlobalInputHooks;
+    resolveRelatedSessionHeaderState = rootMod.resolveRelatedSessionHeaderState;
+  } finally {
+    await server.close();
+  }
+  assert.equal(typeof createWorkspaceGlobalInputHooks, "function", "WorkspaceRootApp 必须导出 createWorkspaceGlobalInputHooks");
+  assert.equal(typeof resolveRelatedSessionHeaderState, "function", "WorkspaceRootApp 必须导出 resolveRelatedSessionHeaderState");
 
   // 1) globalInputHooks 全量 8 组钩子接线验证
   const calls = [];
@@ -6508,11 +6618,12 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
   const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const sessionMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
   const streamPacerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
-  const runtimeSrc = readSource(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime"), "useWorkspaceRuntime.ts");
+  const runtimeAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime", "useWorkspaceRuntime.ts"));
   const virtualSrc = readSource(VIRTUAL_DIR, "VirtualizedTranscript.tsx");
-  const paneSrc = readSource(CONV_DIR, "ConversationPane.tsx");
-  const poolSrc = readSource(CONV_DIR, "MainTranscriptKeepAlivePool.tsx");
-  const helpersSrc = readSource(CONV_DIR, "ConversationPaneHelpers.tsx");
+  const virtualAst = parseTsxFile(path.join(VIRTUAL_DIR, "VirtualizedTranscript.tsx"));
+  const paneAst = parseTsxFile(path.join(CONV_DIR, "ConversationPane.tsx"));
+  const poolAst = parseTsxFile(path.join(CONV_DIR, "MainTranscriptKeepAlivePool.tsx"));
+  const helpersAst = parseTsxFile(path.join(CONV_DIR, "ConversationPaneHelpers.tsx"));
 
   // 1) handleReverted 前台/后台分支：中止在途读("会话已回退")、重置窗口与清旧轮次/流式节拍器、标 stale 并前台 50ms 延迟重载、后台仅标 pendingRenderDirty
   const threadId = "t-lp0554-revert";
@@ -6640,10 +6751,10 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
   assert.equal(scheduledDelays.length, delaysBeforeBg, "后台回退不得新增重载定时器");
   controller.dispose();
 
-  // 生产总装接线核验
-  assert.match(
-    runtimeSrc,
-    /onThreadReverted\s*:\s*threadId\s*=>[\s\S]{0,160}handleThreadReverted\s*\(/,
+  // 生产总装接线核验（AST）
+  const onRevertedProp = findAstNodes(runtimeAst.program, n => n.type === "Property" && !n.computed && n.key?.name === "onThreadReverted")[0];
+  assert.ok(
+    onRevertedProp && findCalls(onRevertedProp.value, p => Boolean(p?.endsWith("handleThreadReverted"))).length > 0,
     "useWorkspaceRuntime.ts onThreadReverted 必须接入 handleThreadReverted",
   );
 
@@ -6652,9 +6763,8 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
     virtualSrc.includes("用户要求流式输出期间手动滚动（尤其鼠标滚轮上滚）立即接管阅读位置，不再被自动拉回最新内容"),
     "VirtualizedTranscript.tsx 须保留 C3-0137 用户需求注释",
   );
-  assert.match(
-    paneSrc,
-    /composerScrollController\.isCollapsed\(\)/,
+  assert.ok(
+    findCalls(paneAst.program, p => Boolean(p?.endsWith("isCollapsed"))).length > 0,
     "ConversationPane isBlockedFromReengage 须读取同步 composerScrollController.isCollapsed() 防触底展开后 React 状态滞后",
   );
 
@@ -6744,15 +6854,30 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
     );
     assert.equal(vtMod.shouldShowJumpToBottomButton({ isDetached: false, showJumpToBottom: false, itemsLength: 3 }), false);
     assert.equal(vtMod.shouldShowJumpToBottomButton({ isDetached: true, showJumpToBottom: true, itemsLength: 0 }), false);
-    assert.match(
-      virtualSrc,
-      /isDetachedRef\.current[\s\S]{0,120}onReturnToLatestRef\.current/,
-      "VirtualizedTranscript 点击回底按钮在 DETACHED 模式下须直接调用 onReturnToLatest",
+    const detachedReturnBranch = findAstNodes(
+      virtualAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        findAstNodes(n.test, t => getMemberPath(t) === "isDetachedRef.current").length > 0 &&
+        findCalls(n.consequent, p => Boolean(p?.endsWith("onReturnToLatestRef.current"))).length > 0,
     );
-    assert.match(virtualSrc, /onReachedBottomReadRef\.current\?\.\(\)/, "VirtualizedTranscript LIVE_TAIL 点击回底按钮后须触发 onReachedBottomRead");
-    assert.match(poolSrc, /onReachedBottomRead=\{/, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 onReachedBottomRead");
-    assert.match(poolSrc, /isDetached=\{windowMode === "detached"\}/, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 isDetached");
-    assert.match(helpersSrc, /canTriggerPaneReachedBottomRead/, "ConversationPaneHelpers 须使用 canTriggerPaneReachedBottomRead 守护已读上报");
+    assert.ok(detachedReturnBranch.length > 0, "VirtualizedTranscript 点击回底按钮在 DETACHED 模式下须直接调用 onReturnToLatest");
+    assert.ok(
+      findCalls(virtualAst.program, p => Boolean(p?.endsWith("onReachedBottomReadRef.current"))).length > 0,
+      "VirtualizedTranscript LIVE_TAIL 点击回底按钮后须触发 onReachedBottomRead",
+    );
+    const poolVtOpen = findJsxOpenings(poolAst.program, "VirtualizedTranscript")[0];
+    assert.ok(poolVtOpen, "MainTranscriptKeepAlivePool 必须渲染 VirtualizedTranscript");
+    assert.ok(getJsxAttr(poolVtOpen, "onReachedBottomRead")?.value, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 onReachedBottomRead");
+    const poolDetachedExpr = unwrapTsExpr(getJsxAttr(poolVtOpen, "isDetached")?.value?.expression);
+    assert.equal(poolDetachedExpr?.type, "BinaryExpression");
+    assert.equal(poolDetachedExpr.operator, "===");
+    assert.equal(getMemberPath(poolDetachedExpr.left), "windowMode");
+    assert.equal(unwrapTsExpr(poolDetachedExpr.right)?.value, "detached", "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 isDetached");
+    assert.ok(
+      findCalls(helpersAst.program, "canTriggerPaneReachedBottomRead").length > 0,
+      "ConversationPaneHelpers 须使用 canTriggerPaneReachedBottomRead 守护已读上报",
+    );
   } finally {
     await server.close();
   }
@@ -6768,9 +6893,9 @@ test("[LP-0555] 多面板捕获阶段焦点登记、resetTranscriptState 统一�
   const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const sessionMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
   const streamPacerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
-  const composerSrc = `${readSource(CONV_DIR, "PromptComposer.tsx")}\n${readSource(CONV_DIR, "PromptComposerControls.tsx")}`;
-  const paneSrc = readSource(CONV_DIR, "ConversationPane.tsx");
-  const runtimeSrc = readSource(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime"), "useWorkspaceRuntime.ts");
+  const composerAsts = [parseTsxFile(path.join(CONV_DIR, "PromptComposer.tsx")), parseTsxFile(path.join(CONV_DIR, "PromptComposerControls.tsx"))];
+  const paneAst = parseTsxFile(path.join(CONV_DIR, "ConversationPane.tsx"));
+  const runtimeAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime", "useWorkspaceRuntime.ts"));
 
   // 1) resetTranscriptState：中止在途读请求（"重置正文视图"）、清流式节拍器、重置窗口/轮次/sessionPlan/版本追踪并复位 lifecycleState
   const threadId = "t-lp0555-reset";
@@ -6899,12 +7024,10 @@ test("[LP-0555] 多面板捕获阶段焦点登记、resetTranscriptState 统一�
     "eventsBridge 须将 remote/relatedThreadsChanged 的 parentThreadId 与 closedThreadIds 完整转发给 onRelatedThreadsChanged",
   );
 
-  // 3) C1b-0058：PromptComposer 向 ComposerModelEffortMenu 透传 backend
-  assert.match(
-    composerSrc,
-    /<ComposerModelEffortMenu[\s\S]{0,400}\bbackend=\{backend\}/,
-    "PromptComposer 渲染 ComposerModelEffortMenu 时必须透传 backend={backend}",
-  );
+  // 3) C1b-0058：AST 校验 PromptComposerControls 向 ComposerModelEffortMenu 透传 backend
+  const modelMenuOpen = composerAsts.flatMap(ast => findJsxOpenings(ast.program, "ComposerModelEffortMenu"))[0];
+  assert.ok(modelMenuOpen, "PromptComposer 必须渲染 ComposerModelEffortMenu");
+  assert.ok(getJsxAttr(modelMenuOpen, "backend")?.value?.type === "JSXExpressionContainer", "PromptComposer 渲染 ComposerModelEffortMenu 时必须透传 backend");
 
   // 4) ConversationPane 多面板 capture pointerdown / focusin 焦点追踪 + useWorkspaceRuntime relatedThreadsChanged 侧边重载闭环 + ComposerModelEffortMenu 后端分支
   const { createServer } = await import("vite");
@@ -6924,7 +7047,7 @@ test("[LP-0555] 多面板捕获阶段焦点登记、resetTranscriptState 统一�
     const { renderToStaticMarkup } = await import("react-dom/server");
 
     assert.equal(typeof paneMod.bindConversationPaneFocusTracking, "function", "ConversationPane 须导出 bindConversationPaneFocusTracking");
-    assert.match(paneSrc, /bindConversationPaneFocusTracking\s*\(/, "ConversationPane 须在根节点挂载 bindConversationPaneFocusTracking");
+    assert.ok(findCalls(paneAst.program, "bindConversationPaneFocusTracking").length > 0, "ConversationPane 须在根节点挂载 bindConversationPaneFocusTracking");
 
     const createFakeRoot = () => {
       const listeners = [];
@@ -7025,9 +7148,9 @@ test("[LP-0555] 多面板捕获阶段焦点登记、resetTranscriptState 统一�
 
     // useWorkspaceRuntime：dispatchRelatedThreadsChangedInRuntime 覆盖关闭侧边、桌面存活侧边重载与手机整页侧边重载
     assert.equal(typeof runtimeMod.dispatchRelatedThreadsChangedInRuntime, "function", "useWorkspaceRuntime 须导出 dispatchRelatedThreadsChangedInRuntime");
-    assert.match(
-      runtimeSrc,
-      /onRelatedThreadsChanged\s*:\s*\(parentThreadId,\s*closedIds,\s*params\)\s*=>[\s\S]{0,220}dispatchRelatedThreadsChangedInRuntime\s*\(/,
+    const relatedProp = findAstNodes(runtimeAst.program, n => n.type === "Property" && !n.computed && n.key?.name === "onRelatedThreadsChanged")[0];
+    assert.ok(
+      relatedProp && findCalls(relatedProp.value, "dispatchRelatedThreadsChangedInRuntime").length > 0,
       "useWorkspaceRuntime onRelatedThreadsChanged 须调用 dispatchRelatedThreadsChangedInRuntime",
     );
 
@@ -8975,28 +9098,51 @@ test("LP-0164：isPersistentSideThread 完整分支判定、多面板独立 ID �
 });
 
 test("[LP-0170] 手机整页查看侧边会话时主面板透传 sessionPermissionsSupported 须排除 isViewingSideThread", () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /sessionPermissionsSupported:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
+  const rootAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const dockAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"));
+  const isNotViewingSide = expr => {
+    const cur = unwrapTsExpr(expr);
+    return (
+      cur?.type === "LogicalExpression" &&
+      cur.operator === "&&" &&
+      cur.right?.type === "UnaryExpression" &&
+      cur.right.operator === "!" &&
+      getMemberPath(cur.right.argument) === "isViewingSideThread"
+    );
+  };
+  const findProp = (ast, name) => findAstNodes(ast.program, n => n.type === "Property" && !n.computed && n.key?.name === name);
+
+  assert.equal(
+    findProp(rootAst, "sessionPermissionsSupported").some(p => isNotViewingSide(p.value)),
+    true,
     "LP-0170：手机端整页侧边会话必须对主面板隐藏权限触发器",
   );
-  assert.match(
-    rootSrc,
-    /canSwitchPermissionMode:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
+  assert.equal(
+    findProp(rootAst, "canSwitchPermissionMode").some(p => isNotViewingSide(p.value)),
+    true,
     "LP-0170：手机端整页侧边会话能力投影必须同步关闭 canSwitchPermissionMode",
   );
-  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  assert.match(rootSrc, /hideQuotaSummary:\s*isViewingSideThread/, "手机端整页查看侧边会话时必须向主面板停靠区透传 hideQuotaSummary: isViewingSideThread");
-  assert.match(
-    dockSrc,
-    /quotaSummary:\s*useMainAux\s*\?\s*\(props\.mainBackgroundTasksContext\?\.hideQuotaSummary\s*\?\s*null\s*:\s*mainQuotaSummary\)\s*:\s*props\.quotaSummary/,
-    "手机端整页查看侧边会话时主面板停靠区必须屏蔽 quotaSummary，返回主会话自动恢复",
+  assert.equal(
+    findProp(rootAst, "hideQuotaSummary").some(p => getMemberPath(p.value) === "isViewingSideThread"),
+    true,
+    "手机端整页查看侧边会话时必须向主面板停靠区透传 hideQuotaSummary: isViewingSideThread",
   );
-  assert.match(
-    rootSrc,
-    /onQuotaRefresh:\s*isViewingSideThread\s*\?\s*undefined\s*:\s*aux\.onQuotaRefresh/,
+  assert.equal(
+    findProp(rootAst, "onQuotaRefresh").some(p => {
+      const cond = unwrapTsExpr(p.value);
+      return cond?.type === "ConditionalExpression" && getMemberPath(cond.test) === "isViewingSideThread" && getMemberPath(cond.consequent) === "undefined";
+    }),
+    true,
     "手机端整页查看侧边会话时必须屏蔽主面板 onQuotaRefresh，返回主会话自动恢复",
+  );
+  const quotaSummaryProp = findProp(dockAst, "quotaSummary").find(p => unwrapTsExpr(p.value)?.type === "ConditionalExpression");
+  assert.ok(quotaSummaryProp, "ConversationDockStage 必须按 mainAux 与 hideQuotaSummary 条件透传 quotaSummary");
+  const qsCond = unwrapTsExpr(quotaSummaryProp.value);
+  const qsInner = unwrapTsExpr(qsCond.consequent);
+  assert.equal(qsInner?.type, "ConditionalExpression");
+  assert.ok(
+    getMemberPath(qsInner.test)?.endsWith(".hideQuotaSummary") && qsInner.consequent?.type === "Literal" && qsInner.consequent.value === null,
+    "手机端整页查看侧边会话时主面板停靠区必须屏蔽 quotaSummary，返回主会话自动恢复",
   );
 });
 

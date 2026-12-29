@@ -51,7 +51,7 @@ export const E21_SAMPLE_ROW_FN_SOURCE = `((row, visible) => {
     const compactLen = (n.data || "").replace(/\\s+/g, "").length;
     if (compactLen > 0) scannedTextChars += compactLen;
     if (!/[|\`]/.test(n.data)) continue;
-    const trimmed = n.data.trim().slice(-60);
+    const trimmed = n.data.trim();
     if (trimmed) hits.push(trimmed);
   }
   const tableEl = root.querySelector(".table-scroll");
@@ -153,7 +153,11 @@ export function analyzeE21Frames(frames) {
   const snippetSet = new Set();
   for (const s of samples) {
     for (const text of s.hits) {
-      if (!finalHits.has(text) && snippetSet.size < 5) snippetSet.add(text);
+      if (!finalHits.has(text) && snippetSet.size < 5) {
+        const idx = text.search(/[|`]/);
+        const start = idx >= 0 ? Math.max(0, idx - 20) : 0;
+        snippetSet.add(text.slice(start, start + 60));
+      }
     }
   }
 

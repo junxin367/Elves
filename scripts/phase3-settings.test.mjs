@@ -24,6 +24,22 @@ import {
   transformTsxFileClassic,
   triggerOnboardingDialog,
 } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  collectTopLevelConstStrings,
+  findAstNodes,
+  findCalls,
+  getImportSources,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  hasAstNode,
+  jsxNameOf,
+  parseTsxFile,
+  stripModuleSyntaxWithAst,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const settingsModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/settingsModel.ts");
@@ -46,26 +62,197 @@ const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/w
 const composerAutocompleteModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
 const composerFileMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
 
+const stripImportsExportsAst = (code, filename = "virtual-module.js") => {
+  const { code: out, exported } = stripModuleSyntaxWithAst(code, filename);
+  return { code: out, exportedSymbolMap: exported };
+};
+
+const parseSourceAst = relPath => {
+  const parsed = parseTsxFile(path.join(REPO_ROOT, relPath));
+  return { src: parsed.sourceText, program: parsed.program };
+};
+
+function getStaticJsxAttrText(attr) {
+  if (!attr) return undefined;
+  if (!attr.value) return true;
+  const text = getJsxStaticAttrText({ attributes: [attr] }, jsxNameOf(attr.name));
+  return text === null ? undefined : text;
+}
+
+const collectJsxElements = (program, tagName) => findAstNodes(program, node => node.type === "JSXElement" && jsxNameOf(node.openingElement?.name) === tagName);
+const containsJsxElementNamed = (node, tagName) => hasAstNode(node, child => child.type === "JSXElement" && jsxNameOf(child.openingElement?.name) === tagName);
+const collectImportedSources = program => new Set(getImportSources(program));
+
+function getNumericAttrValue(attr) {
+  if (attr?.value?.type !== "JSXExpressionContainer") return null;
+  const expr = attr.value.expression;
+  return expr?.type === "Literal" && typeof expr.value === "number" ? expr.value : null;
+}
+
+function collectCodeTexts(program) {
+  const texts = [];
+  walkAst(program, node => {
+    if (node.type === "Literal" && typeof node.value === "string") texts.push(node.value);
+    else if (node.type === "JSXText") texts.push(node.value);
+    else if (node.type === "TemplateElement") texts.push(node.value?.cooked ?? node.value?.raw ?? "");
+  });
+  return texts;
+}
+
+function getJsxAttrRawSource(src, attr) {
+  return attr ? src.slice(attr.start, attr.end) : "";
+}
+
+function saveGlobalProps(...keys) {
+  const saved = keys.map(key => ({
+    key,
+    hadOwn: Object.prototype.hasOwnProperty.call(globalThis, key),
+    desc: Object.getOwnPropertyDescriptor(globalThis, key),
+  }));
+  return () => {
+    for (const { key, hadOwn, desc } of saved) {
+      if (!hadOwn) delete globalThis[key];
+      else if (desc) Object.defineProperty(globalThis, key, desc);
+    }
+  };
+}
+
+function getAttrTemplateSkeleton(attr) {
+  if (!attr?.value) return "";
+  if (attr.value.type === "Literal" && typeof attr.value.value === "string") return attr.value.value;
+  if (attr.value.type !== "JSXExpressionContainer") return "";
+  const expr = attr.value.expression;
+  if (expr?.type === "Literal" && typeof expr.value === "string") return expr.value;
+  if (expr?.type === "TemplateLiteral") return expr.quasis.map(q => q.value?.raw ?? "").join("${}");
+  return "";
+}
+
+function collectDeclaredTopAndLocalNames(program) {
+  const names = new Set();
+  walkAst(program, node => {
+    if (node.type === "FunctionDeclaration" && node.id?.name) names.add(node.id.name);
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") names.add(node.id.name);
+  });
+  return names;
+}
+
+function createStatefulHookRunner() {
+  const states = [];
+  const setters = [];
+  const memos = [];
+  const refs = [];
+  const effects = [];
+  let sIdx = 0;
+  let mIdx = 0;
+  let rIdx = 0;
+  let eIdx = 0;
+  let dirty = false;
+  let pendingEffects = [];
+  const depsChanged = (prev, next) => !prev || !next || prev.length !== next.length || next.some((v, i) => !Object.is(v, prev[i]));
+  const hooks = {
+    useState(initial) {
+      const i = sIdx++;
+      if (!(i in states)) {
+        states[i] = typeof initial === "function" ? initial() : initial;
+        setters[i] = next => {
+          const val = typeof next === "function" ? next(states[i]) : next;
+          if (!Object.is(states[i], val)) {
+            states[i] = val;
+            dirty = true;
+          }
+        };
+      }
+      return [states[i], setters[i]];
+    },
+    useMemo(factory, deps) {
+      const i = mIdx++;
+      if (depsChanged(memos[i]?.deps, deps)) memos[i] = { deps: deps ? [...deps] : null, value: factory() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      return hooks.useMemo(() => fn, deps);
+    },
+    useRef(initial) {
+      const i = rIdx++;
+      if (!(i in refs)) refs[i] = { current: initial };
+      return refs[i];
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++;
+      if (depsChanged(effects[i]?.deps, deps)) pendingEffects.push({ i, fn, deps: deps ? [...deps] : null });
+    },
+  };
+  const flushEffects = () => {
+    const queue = pendingEffects;
+    pendingEffects = [];
+    for (const item of queue) {
+      effects[item.i]?.cleanup?.();
+      const cleanup = item.fn();
+      effects[item.i] = { deps: item.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+    }
+  };
+  const render = (Comp, props) => {
+    let tree = null;
+    for (let pass = 0; pass < 12; pass += 1) {
+      sIdx = 0;
+      mIdx = 0;
+      rIdx = 0;
+      eIdx = 0;
+      dirty = false;
+      tree = Comp(props);
+      flushEffects();
+      if (!dirty) return tree;
+    }
+    return tree;
+  };
+  const unmount = () => {
+    for (const item of effects) item?.cleanup?.();
+    effects.length = 0;
+  };
+  return { hooks, render, unmount };
+}
+
+function createMemoryWindowDocumentEnv(options = {}) {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const makeTarget = store => ({
+    addEventListener(type, fn) {
+      let set = store.get(type);
+      if (!set) {
+        set = new Set();
+        store.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      store.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(store.get(type) ?? [])]) fn({ type, preventDefault() {}, stopPropagation() {}, ...event });
+    },
+  });
+  const mockWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false }),
+    ...makeTarget(winListeners),
+    ...(options.window ?? {}),
+  };
+  const mockDocument = {
+    body: {},
+    documentElement: { dataset: {} },
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    ...makeTarget(docListeners),
+    ...(options.document ?? {}),
+  };
+  return { mockWindow, mockDocument, winListeners, docListeners };
+}
+
 async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
   const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
-  const exportedSymbolMap = new Map();
-  for (const match of transformed.code.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) {
-    exportedSymbolMap.set(match[1], match[1]);
-  }
-  for (const match of transformed.code.matchAll(/^\s*export\s*\{([\s\S]*?)\}\s*;\s*$/gm)) {
-    for (const rawSpec of match[1].split(",")) {
-      const spec = rawSpec.trim();
-      if (!spec || spec.startsWith("type ")) continue;
-      const parts = spec.split(/\s+as\s+/);
-      const localName = parts[0].trim();
-      const exportedName = (parts[1] ?? parts[0]).trim();
-      if (localName && exportedName) exportedSymbolMap.set(exportedName, localName);
-    }
-  }
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\}\s*;\s*$/gm, "")
-    .replace(/\bexport\s+(?=function|const|let|var|class|async\s+function)/g, "");
+  const { code: bodyCode, exportedSymbolMap } = stripImportsExportsAst(transformed.code, relPath);
   const stubNs = () => new Proxy({}, { get: () => () => null });
   const env = {
     __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
@@ -83,8 +270,8 @@ async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
     useId: () => "test-id",
     createContext: init => ({ Provider: ({ children }) => children, _currentValue: init }),
     useContext: ctx => ctx?._currentValue,
-    isValidElement: () => false,
-    cloneElement: x => x,
+    isValidElement: node => Boolean(node && typeof node === "object" && "type" in node && "props" in node),
+    cloneElement: (el, patch = {}) => ({ ...el, props: { ...(el.props || {}), ...patch } }),
     MENU_EXIT_DURATION_MS: 120,
     PROMPT_OPTIMIZATION_EMOJI: "✨️",
     prefersReducedMotion: () => false,
@@ -99,47 +286,169 @@ async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
   return evaluateVirtualModuleCode(path.join(REPO_ROOT, relPath), env, bodyCode, `{ ${exportExpr} }`);
 }
 
-const selectMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Select.tsx", [
-  "resolveSelectFilteredOptions",
-  "resolveSelectTriggerOpenEdge",
-  "Select",
-]);
-const popoverMenuMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/PopoverMenu.tsx", [
-  "resolvePopoverMenuFilteredItems",
-  "shouldShowMenuSearch",
-  "PopoverMenu",
-]);
-const tooltipMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Tooltip.tsx", [
-  "HOVER_POPUP_DELAY_MS",
-  "resolveSideTooltipPoint",
-  "canOpenHoverTooltip",
-  "registerPinnedTooltipId",
-  "Tooltip",
-]);
-const autocompleteMod = await loadTsxModuleExports(
-  "apps/elves-workspace/src/workspace/conversation/ComposerAutocompleteMenu.tsx",
-  [
-    "resolveSlashMenuDisplayState",
-    "buildAutocompleteQuerySegmentKey",
-    "shouldAcceptAsyncSkillError",
-    "syncAutocompleteMenuScroll",
-    "buildFlattenedAutocompleteEntries",
-    "ComposerAutocompleteMenu",
-  ],
-  {
-    getAutocompleteOptionId: composerFileMentionsMod.getAutocompleteOptionId,
-    filterFileMentionCandidates: composerModelMod.filterFileMentionCandidates,
-    filterSlashAutocompleteItems: composerModelMod.filterSlashAutocompleteItems,
-    resolveSlashMenuDisplayState: composerAutocompleteModelMod.resolveSlashMenuDisplayState,
-    buildAutocompleteQuerySegmentKey: composerAutocompleteModelMod.buildAutocompleteQuerySegmentKey,
-    shouldAcceptAsyncSkillError: composerAutocompleteModelMod.shouldAcceptAsyncSkillError,
-    syncAutocompleteMenuScroll: composerAutocompleteModelMod.syncAutocompleteMenuScroll,
-  },
-);
-const extraCardsMod = await loadTsxModuleExports("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", [
-  "createClaudeRecapController",
-  "ExtraSettingsCards",
-]);
+function createAndroidNotifBridge({ permission = "granted", delivery = "connected", read, subscribe } = {}) {
+  const payload = async () => ({ supported: true, permission, delivery, message: "" });
+  return {
+    platform: {
+      isAndroidContainer: true,
+      isConnected: () => true,
+      readOnly: () => false,
+      androidNotifications: {
+        read: read || payload,
+        subscribe: subscribe || (() => () => {}),
+        requestPermission: payload,
+        openSystemSettings: payload,
+      },
+    },
+    sharedSettings: {
+      getSnapshot: () => ({
+        ready: true,
+        notificationsReady: true,
+        settings: { notifications: { enabled: true, approval: true, question: true, completed: true, failed: false } },
+      }),
+      subscribe: () => () => {},
+      sharedSettingsWritable: () => true,
+      saveSharedSettings: async () => {},
+    },
+  };
+}
+
+function createSettingsPageMockEnv({
+  isAndroidContainer = false,
+  scope = "scope-preload",
+  readInstanceSettings = async () => ({}),
+  readEnvironments = async () => ({ environments: [], types: [], instances: [] }),
+} = {}) {
+  return {
+    mockBridge: {
+      platform: { isAndroidContainer, isConnected: () => true, readOnly: () => false, authorizationScope: () => scope, capabilities: {} },
+      sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+      hostActions: {},
+    },
+    mockAdapters: {
+      instance: { readInstanceSettings, readEnvironments },
+      config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
+      extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
+      shared: { readConversationNamingDefaults: async () => ({}) },
+    },
+  };
+}
+
+function createInstructionsSectionHarness(TextareaSym = Symbol.for("elves.test.Textarea")) {
+  return createNodeTsxHarness("apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx", {
+    __exports: ["InstructionsSection"],
+    Textarea: TextareaSym,
+    deleteInstructionDraft: configAdapterMod.deleteInstructionDraft,
+    getInstructionDraft: configAdapterMod.getInstructionDraft,
+    hasInstructionDraft: configAdapterMod.hasInstructionDraft,
+    normalizeInstructionText: configAdapterMod.normalizeInstructionText,
+    setInstructionDraft: configAdapterMod.setInstructionDraft,
+    isAbortError: httpClientMod.isAbortError,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+    sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+  });
+}
+
+async function loadStatefulTsxModule(relPath, exportNames, extraGlobals = {}) {
+  const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
+  const { code: bodyCode } = stripImportsExportsAst(transformed.code, relPath);
+  let activeRunner = createStatefulHookRunner();
+  const sym = name => Symbol.for(`elves.test.${name}`);
+  const env = {
+    useState: (...a) => activeRunner.hooks.useState(...a),
+    useMemo: (...a) => activeRunner.hooks.useMemo(...a),
+    useCallback: (...a) => activeRunner.hooks.useCallback(...a),
+    useRef: (...a) => activeRunner.hooks.useRef(...a),
+    useEffect: (...a) => activeRunner.hooks.useEffect(...a),
+    cn: (...parts) => parts.filter(Boolean).join(" "),
+    __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+    __Frag: Symbol("Fragment"),
+    Badge: sym("Badge"),
+    Button: sym("Button"),
+    ConfirmDialog: sym("ConfirmDialog"),
+    ContainerDialog: sym("ContainerDialog"),
+    Icon: sym("Icon"),
+    Input: sym("Input"),
+    SkeletonBox: sym("SkeletonBox"),
+    SkeletonLine: sym("SkeletonLine"),
+    Spinner: sym("Spinner"),
+    StateBlock: sym("StateBlock"),
+    Switch: sym("Switch"),
+    Textarea: sym("Textarea"),
+    InstanceSelectField: sym("InstanceSelectField"),
+    SettingRow: sym("SettingRow"),
+    SettingsCard: sym("SettingsCard"),
+    SettingsPageFooter: sym("SettingsPageFooter"),
+    SettingsSection: sym("SettingsSection"),
+    ...extraGlobals,
+  };
+  const mod = evaluateVirtualModuleCode(path.join(REPO_ROOT, relPath), env, bodyCode, `{ ${exportNames.join(", ")} }`);
+  return {
+    mod,
+    env,
+    sym,
+    mountNew() {
+      activeRunner = createStatefulHookRunner();
+      return activeRunner;
+    },
+    current: () => activeRunner,
+  };
+}
+
+const lazyTsxModuleCache = new Map();
+function getLazyTsxModule(cacheKey, loader) {
+  if (!lazyTsxModuleCache.has(cacheKey)) {
+    lazyTsxModuleCache.set(cacheKey, loader());
+  }
+  return lazyTsxModuleCache.get(cacheKey);
+}
+
+const getSelectMod = () =>
+  getLazyTsxModule("select", () =>
+    loadTsxModuleExports("packages/elves-ui/src/primitives/Select.tsx", ["resolveSelectFilteredOptions", "resolveSelectTriggerOpenEdge", "Select"]),
+  );
+const getPopoverMenuMod = () =>
+  getLazyTsxModule("popoverMenu", () =>
+    loadTsxModuleExports("packages/elves-ui/src/primitives/PopoverMenu.tsx", ["resolvePopoverMenuFilteredItems", "shouldShowMenuSearch", "PopoverMenu"]),
+  );
+const getTooltipMod = () =>
+  getLazyTsxModule("tooltip", () =>
+    loadTsxModuleExports("packages/elves-ui/src/primitives/Tooltip.tsx", [
+      "HOVER_POPUP_DELAY_MS",
+      "resolveSideTooltipPoint",
+      "canOpenHoverTooltip",
+      "registerPinnedTooltipId",
+      "TooltipProvider",
+      "Tooltip",
+    ]),
+  );
+const getAutocompleteMod = () =>
+  getLazyTsxModule("autocomplete", () =>
+    loadTsxModuleExports(
+      "apps/elves-workspace/src/workspace/conversation/ComposerAutocompleteMenu.tsx",
+      [
+        "resolveSlashMenuDisplayState",
+        "buildAutocompleteQuerySegmentKey",
+        "shouldAcceptAsyncSkillError",
+        "syncAutocompleteMenuScroll",
+        "buildFlattenedAutocompleteEntries",
+        "ComposerAutocompleteMenu",
+      ],
+      {
+        getAutocompleteOptionId: composerFileMentionsMod.getAutocompleteOptionId,
+        filterFileMentionCandidates: composerModelMod.filterFileMentionCandidates,
+        filterSlashAutocompleteItems: composerModelMod.filterSlashAutocompleteItems,
+        resolveSlashMenuDisplayState: composerAutocompleteModelMod.resolveSlashMenuDisplayState,
+        buildAutocompleteQuerySegmentKey: composerAutocompleteModelMod.buildAutocompleteQuerySegmentKey,
+        shouldAcceptAsyncSkillError: composerAutocompleteModelMod.shouldAcceptAsyncSkillError,
+        syncAutocompleteMenuScroll: composerAutocompleteModelMod.syncAutocompleteMenuScroll,
+      },
+    ),
+  );
+const getExtraCardsMod = () =>
+  getLazyTsxModule("extraCards", () =>
+    loadTsxModuleExports("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", ["createClaudeRecapController", "ExtraSettingsCards"]),
+  );
 
 const {
   applySharedPreferencesToInstances,
@@ -304,7 +613,7 @@ test("LP-0332：appearanceModel 统一 manual/auto 单一口径并对齐 03-file
 
   // 2) 搬运 03-files-subagents-filters.case.mjs:2145-2233：真实 theme.js 读取默认配置、阅读字号钳位、旧颜色兼容与多主题色板隔离
   const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
-  const origLocalStorage = globalThis.localStorage;
+  const restoreThemeStorage = saveGlobalProps("localStorage");
   const origAppearance = themeMod.appearance;
   const disk = new Map();
   globalThis.localStorage = {
@@ -420,7 +729,7 @@ test("LP-0332：appearanceModel 统一 manual/auto 单一口径并对齐 03-file
     assert.equal(configured.backgroundOpacity, 1);
   } finally {
     themeMod.setAppearance(origAppearance);
-    globalThis.localStorage = origLocalStorage;
+    restoreThemeStorage();
   }
 });
 
@@ -1056,76 +1365,182 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
     "diagnostics",
   ]);
 
-  const combinedSource = allFiles.map(file => readFileSync(file, "utf8")).join("\n");
-  const combinedCodeOnly = combinedSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const parsedSettingsFiles = new Map(
+    allFiles.map(file => {
+      const rel = path.relative(REPO_ROOT, file).replace(/\\/g, "/");
+      return [path.relative(settingsDir, file).replace(/\\/g, "/"), parseSourceAst(rel)];
+    }),
+  );
 
-  // 1. 严禁暴露代理管理器业务页面与接口
-  for (const forbidden of ["渠道管理", "本地代理", "上下文压缩", "/api/management/", "/management/"]) {
-    assert.equal(combinedCodeOnly.includes(forbidden), false, `设置页业务代码严禁暴露代理管理器内容：${forbidden}`);
+  // 1. 严禁暴露代理管理器业务页面与接口；2. 严禁包含 OPT-016 / OPT-020（仅检查 AST 字符串/模板/JSX 文本，自动排除注释）
+  const forbiddenCodeTexts = ["渠道管理", "本地代理", "上下文压缩", "/api/management/", "/management/", "OPT-016", "OPT-020", "会话搜索", "权限弹窗"];
+  // 3. UI-004 术语守卫：全文件严禁使用旧称
+  const forbiddenTerms = ["推理等级", "思考等级", "思路深度"];
+  let blindRevisionIncrement = null;
+  for (const [rel, { src, program }] of parsedSettingsFiles.entries()) {
+    const codeTexts = collectCodeTexts(program);
+    for (const forbidden of forbiddenCodeTexts) {
+      assert.equal(
+        codeTexts.some(t => t.includes(forbidden)),
+        false,
+        `${rel} 业务代码严禁包含范围外/代理管理器内容：${forbidden}`,
+      );
+    }
+    for (const term of forbiddenTerms) {
+      assert.equal(src.includes(term), false, `${rel} 严禁使用已废止术语：${term}`);
+    }
+    walkAst(program, node => {
+      if (node.type === "CallExpression" && node.callee?.type === "Identifier" && node.callee.name === "setRevision") {
+        const arg0 = node.arguments?.[0];
+        const hasPlusOne = arg => arg?.type === "BinaryExpression" && arg.operator === "+" && arg.right?.type === "Literal" && arg.right.value === 1;
+        if (hasPlusOne(arg0) || (arg0?.type === "ArrowFunctionExpression" && hasPlusOne(arg0.body))) {
+          blindRevisionIncrement = rel;
+        }
+      }
+    });
   }
+  assert.equal(blindRevisionIncrement, null, `禁止盲猜 prev + 1 递增 revision（命中 ${blindRevisionIncrement}）`);
 
-  // 2. 严禁包含 OPT-016（会话搜索）与 OPT-020（权限弹窗 UI）
-  for (const forbidden of ["OPT-016", "OPT-020", "会话搜索", "权限弹窗"]) {
-    assert.equal(combinedCodeOnly.includes(forbidden), false, `设置页业务代码严禁包含范围外功能：${forbidden}`);
-  }
+  // 4. 关键布局、表面透传与 12 子页核心契约（AST 精确核对，不绑死空格/变量名）
+  const pageAst = parsedSettingsFiles.get("SettingsPage.tsx");
+  const generalAst = parsedSettingsFiles.get("general/GeneralSection.tsx");
+  const appearanceAst = parsedSettingsFiles.get("appearance/AppearanceSection.tsx");
+  const colorOverrideAst = parsedSettingsFiles.get("appearance/ColorOverrideList.tsx");
+  const namingAst = parsedSettingsFiles.get("agents/ConversationNamingSection.tsx");
+  const mcpModalsAst = parsedSettingsFiles.get("extensions/McpModals.tsx");
+  const extShellAst = parsedSettingsFiles.get("extensions/ExtensionMatrixShell.tsx");
+  const skillsAst = parsedSettingsFiles.get("extensions/SkillsSection.tsx");
+  const promptDialogAst = parsedSettingsFiles.get("shared/SettingsPromptDialog.tsx");
+  const navSidebarAst = parsedSettingsFiles.get("shared/SettingsNavSidebar.tsx");
+  const settingRowAst = parsedSettingsFiles.get("shared/SettingRow.tsx");
+  const extraCardsAst = parsedSettingsFiles.get("instances/ExtraSettingsCards.tsx");
+  const permAst = parsedSettingsFiles.get("agents/PermissionsSection.tsx");
+  const skillsModalsAst = parsedSettingsFiles.get("extensions/SkillsModals.tsx");
+  const mcpSectionAst = parsedSettingsFiles.get("extensions/McpSection.tsx");
+  const identityRowAst = parsedSettingsFiles.get("instances/InstanceIdentityRow.tsx");
+  const instModelAst = parsedSettingsFiles.get("model/instanceSettingsModel.ts");
+  const reasoningModelAst = parsedSettingsFiles.get("model/reasoningEffortModel.ts");
 
-  // 3. UI-004 术语守卫：严禁使用旧称
-  for (const forbiddenTerm of ["推理等级", "思考等级", "思路深度"]) {
-    assert.equal(combinedSource.includes(forbiddenTerm), false, `严禁使用已废止术语：${forbiddenTerm}`);
-  }
+  const pageTexts = collectCodeTexts(pageAst.program);
+  assert.ok(
+    pageTexts.some(t => t.includes("max-w-[1000px]")),
+    "右侧滚动内容区必须约束最大宽度 1000px",
+  );
+  assert.ok(
+    collectJsxElements(pageAst.program, "div").some(el => getStaticJsxAttrText(getJsxAttr(el.openingElement, "data-workspace-surface")) === "page"),
+    "设置页根节点必须声明 data-workspace-surface='page' 以支持透明背景图",
+  );
+  let callsHasOpenOverlay = false;
+  let checksInstancesPreload = false;
+  const isInstancesEq = expr => {
+    const cur = unwrapTsExpr(expr);
+    if (cur?.type !== "BinaryExpression" || cur.operator !== "===") return false;
+    const left = unwrapTsExpr(cur.left);
+    const right = unwrapTsExpr(cur.right);
+    const leftIsLit = left?.type === "Literal" && left.value === "instances";
+    const rightIsLit = right?.type === "Literal" && right.value === "instances";
+    if (!leftIsLit && !rightIsLit) return false;
+    const other = leftIsLit ? right : left;
+    return other?.type === "Identifier" || other?.type === "MemberExpression";
+  };
+  const refsTargetInstance = expr => hasAstNode(expr, inner => inner.type === "Identifier" && inner.name === "targetInstance");
+  const flattenLogicalAnd = (expr, out = []) => {
+    const cur = unwrapTsExpr(expr);
+    if (cur?.type === "LogicalExpression" && cur.operator === "&&") {
+      flattenLogicalAnd(cur.left, out);
+      flattenLogicalAnd(cur.right, out);
+    } else if (cur) {
+      out.push(cur);
+    }
+    return out;
+  };
+  walkAst(pageAst.program, node => {
+    if (
+      node.type === "CallExpression" &&
+      ((node.callee?.type === "Identifier" && node.callee.name === "hasOpenOverlay") ||
+        (node.callee?.type === "MemberExpression" && node.callee.property?.name === "hasOpenOverlay"))
+    ) {
+      callsHasOpenOverlay = true;
+    }
+    if (node.type === "LogicalExpression" && node.operator === "&&") {
+      const parts = flattenLogicalAnd(node);
+      if (parts.some(isInstancesEq) && parts.some(refsTargetInstance)) {
+        checksInstancesPreload = true;
+      }
+    } else if (node.type === "IfStatement") {
+      const testHasInstances = hasAstNode(node.test, isInstancesEq);
+      const testHasTarget = refsTargetInstance(node.test);
+      if (testHasInstances && hasAstNode(node.consequent, child => child.type === "IfStatement" && refsTargetInstance(child.test))) {
+        checksInstancesPreload = true;
+      }
+      if (testHasTarget && hasAstNode(node.consequent, child => child.type === "IfStatement" && hasAstNode(child.test, isInstancesEq))) {
+        checksInstancesPreload = true;
+      }
+    }
+  });
+  assert.ok(callsHasOpenOverlay, "Esc 仲裁必须优先交由统一浮层栈 hasOpenOverlay() 消费");
+  assert.ok(
+    pageTexts.some(t => t.includes(":not([data-ending-style])")),
+    "Esc 弹层判定必须排除退场中的 [data-ending-style] 节点",
+  );
+  assert.ok(checksInstancesPreload, "悬停/聚焦会话实例导航应仅预读当前记住的单个实例（同时校验 instances 与 targetInstance）");
+  assert.ok(generalAst.src.includes("projectThreadLimit"), "GeneralSection 必须包含 projectThreadLimit 控制项");
+  assert.ok(containsJsxElementNamed(generalAst.program, "Segmented"), "GeneralSection 必须复用 Segmented");
+  assert.ok(containsJsxElementNamed(appearanceAst.program, "ColorOverrideList"), "AppearanceSection 必须装配 ColorOverrideList");
+  assert.ok(containsJsxElementNamed(colorOverrideAst.program, "ColorPickerPopover"), "ColorOverrideList 必须复用 ColorPickerPopover");
+  assert.ok(
+    collectCodeTexts(appearanceAst.program).some(t => t.includes("背景图片")),
+    "AppearanceSection 必须包含背景图片设置",
+  );
+  assert.ok(containsJsxElementNamed(extShellAst.program, "SearchInput"), "ExtensionMatrixShell 必须复用 SearchInput");
+  assert.ok(containsJsxElementNamed(extShellAst.program, "ConfirmDialog"), "ExtensionMatrixShell 必须复用 ConfirmDialog");
+  assert.ok(containsJsxElementNamed(mcpModalsAst.program, "ContainerDialog"), "McpModals 必须复用 ContainerDialog");
+  const mcpModalTexts = collectCodeTexts(mcpModalsAst.program);
+  assert.ok(
+    mcpModalTexts.some(t => t.includes("环境变量（env）")),
+    "McpModals 必须包含环境变量（env）配置",
+  );
+  assert.ok(
+    mcpModalTexts.some(t => t.includes("请求头（headers）")),
+    "McpModals 必须包含请求头（headers）配置",
+  );
+  let readsSkillDetail = false;
+  walkAst(skillsAst.program, node => {
+    if ((node.type === "Identifier" && node.name === "readSkillDetail") || (node.type === "MemberExpression" && node.property?.name === "readSkillDetail")) {
+      readsSkillDetail = true;
+    }
+  });
+  assert.ok(readsSkillDetail, "SkillsSection 必须接入 readSkillDetail");
 
-  // 4. 关键布局、表面透传与 12 子页核心契约核对
-  const pageSource = readFileSync(path.join(settingsDir, "SettingsPage.tsx"), "utf8");
-  const generalSource = readFileSync(path.join(settingsDir, "general/GeneralSection.tsx"), "utf8");
-  const appearanceSource = readFileSync(path.join(settingsDir, "appearance/AppearanceSection.tsx"), "utf8");
-  const colorOverrideSource = readFileSync(path.join(settingsDir, "appearance/ColorOverrideList.tsx"), "utf8");
-  const namingSource = readFileSync(path.join(settingsDir, "agents/ConversationNamingSection.tsx"), "utf8");
-  const mcpModalsSource = readFileSync(path.join(settingsDir, "extensions/McpModals.tsx"), "utf8");
-  const extShellSource = readFileSync(path.join(settingsDir, "extensions/ExtensionMatrixShell.tsx"), "utf8");
-  const skillsSource = readFileSync(path.join(settingsDir, "extensions/SkillsSection.tsx"), "utf8");
-
-  const pageCodeOnly = pageSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.match(pageSource, /max-w-\[1000px\]/, "右侧滚动内容区必须约束最大宽度 1000px");
-  assert.match(pageSource, /data-workspace-surface="page"/, "设置页根节点必须声明 page 表面契约以支持透明背景图");
-  assert.match(pageSource, /hasOpenOverlay\(\)/, "Esc 仲裁必须优先交由统一浮层栈消费");
-  assert.match(pageSource, /:not\(\[data-ending-style\]\)/, "Esc 弹层判定必须排除退场中的 [data-ending-style] 节点");
-  assert.equal(/setRevision\s*\([^)]*\+\s*1/.test(combinedCodeOnly), false, "禁止盲猜 prev + 1 递增 revision");
-  assert.match(generalSource, /projectThreadLimit/, "GeneralSection 必须包含 projectThreadLimit 控制项");
-  assert.match(generalSource, /Segmented/);
-  assert.match(appearanceSource, /ColorOverrideList/, "AppearanceSection 必须装配 ColorOverrideList");
-  assert.match(colorOverrideSource, /ColorPickerPopover/, "ColorOverrideList 必须复用 ColorPickerPopover");
-  assert.match(appearanceSource, /背景图片/);
-  assert.match(extShellSource, /SearchInput/);
-  assert.match(extShellSource, /ConfirmDialog/);
-  assert.match(mcpModalsSource, /ContainerDialog/);
-  assert.match(mcpModalsSource, /环境变量（env）/);
-  assert.match(mcpModalsSource, /请求头（headers）/);
-  assert.match(skillsSource, /readSkillDetail/);
-  const promptDialogSource = readFileSync(path.join(settingsDir, "shared/SettingsPromptDialog.tsx"), "utf8");
-  const navSidebarSource = readFileSync(path.join(settingsDir, "shared/SettingsNavSidebar.tsx"), "utf8");
-  const settingRowSource = readFileSync(path.join(settingsDir, "shared/SettingRow.tsx"), "utf8");
-  const extraCardsSource = readFileSync(path.join(settingsDir, "instances/ExtraSettingsCards.tsx"), "utf8");
-  const permSource = readFileSync(path.join(settingsDir, "agents/PermissionsSection.tsx"), "utf8");
-  const skillsModalsSource = readFileSync(path.join(settingsDir, "extensions/SkillsModals.tsx"), "utf8");
-  const mcpSectionSource = readFileSync(path.join(settingsDir, "extensions/McpSection.tsx"), "utf8");
-  const identityRowSource = readFileSync(path.join(settingsDir, "instances/InstanceIdentityRow.tsx"), "utf8");
-  const instModelSource = readFileSync(path.join(settingsDir, "model/instanceSettingsModel.ts"), "utf8");
-  const reasoningModelSource = readFileSync(path.join(settingsDir, "model/reasoningEffortModel.ts"), "utf8");
-
-  assert.equal(namingSource.includes("留空则使用内置默认"), false, "必须移除与后端冲突的「留空则使用内置默认」误导文案");
-  assert.match(namingSource, /SettingsPromptDialog/);
-  assert.match(promptDialogSource, /恢复默认/);
+  const namingTexts = collectCodeTexts(namingAst.program);
+  assert.equal(
+    namingTexts.some(t => t.includes("留空则使用内置默认")),
+    false,
+    "必须移除与后端冲突的「留空则使用内置默认」误导文案",
+  );
+  assert.ok(containsJsxElementNamed(namingAst.program, "SettingsPromptDialog"), "ConversationNamingSection 必须复用 SettingsPromptDialog");
+  assert.ok(
+    collectCodeTexts(promptDialogAst.program).some(t => t.includes("恢复默认")),
+    "SettingsPromptDialog 必须包含「恢复默认」动作",
+  );
 
   // 5. D 组收尾纠偏守卫：旧别名删除、5 处 DraftInput 统一复用、format.js/display-labels.js 去重、W-27 delay={350} 与手机关闭按钮
-  assert.equal(pageSource.includes("initialSection"), false, "SettingsPage.tsx 不得保留旧别名 initialSection");
-  assert.equal(pageSource.includes("activeSection"), false, "SettingsPage.tsx 不得保留旧别名 activeSection");
-  assert.equal(pageSource.includes("onSectionChange"), false, "SettingsPage.tsx 不得保留旧别名 onSectionChange");
-  assert.match(pageSource, /pageId === "instances" && targetInstance/, "悬停/聚焦会话实例导航应仅预读当前记住的单个实例");
+  const pageDeclNames = collectDeclaredTopAndLocalNames(pageAst.program);
+  for (const legacyProp of ["initialSection", "activeSection", "onSectionChange"]) {
+    assert.equal(pageDeclNames.has(legacyProp), false, `SettingsPage.tsx 不得保留旧别名 ${legacyProp}`);
+    assert.equal(pageAst.src.includes(legacyProp), false, `SettingsPage.tsx 不得保留旧别名 ${legacyProp}`);
+  }
 
-  const uiIndexSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/index.ts"), "utf8");
-  const draftInputSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/DraftInput.tsx"), "utf8");
-  assert.match(uiIndexSrc, /DraftInput/, "@elves/ui 必须导出 DraftInput");
-  assert.match(draftInputSrc, /focusedRef/, "DraftInput 须统一收敛 focusedRef 与草稿同步逻辑");
+  const uiIndexAst = parseSourceAst("packages/elves-ui/src/index.ts");
+  const draftInputAst = parseSourceAst("packages/elves-ui/src/primitives/DraftInput.tsx");
+  let exportsDraftInput = false;
+  for (const stmt of uiIndexAst.program.body) {
+    if (stmt.type === "ExportNamedDeclaration" && stmt.specifiers?.some(s => (s.exported?.name ?? s.exported?.value) === "DraftInput")) {
+      exportsDraftInput = true;
+    }
+  }
+  assert.ok(exportsDraftInput, "@elves/ui 必须导出 DraftInput");
+  assert.ok(collectDeclaredTopAndLocalNames(draftInputAst.program).has("focusedRef"), "DraftInput 须统一收敛 focusedRef 与草稿同步逻辑");
   for (const relConsumer of [
     "appearance/BackgroundImageCard.tsx",
     "appearance/ColorPickerPopover.tsx",
@@ -1133,61 +1548,151 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
     "appearance/ColorOverrideList.tsx",
     "general/GeneralSection.tsx",
   ]) {
-    const src = readFileSync(path.join(settingsDir, relConsumer), "utf8");
-    assert.match(src, /<DraftInput/, `${relConsumer} 必须切换为复用 @elves/ui DraftInput`);
-    assert.equal(src.includes("skipNextBlurCommitRef"), false, `${relConsumer} 不得保留重复草稿输入状态机`);
-    assert.equal(src.includes("focusedRef"), false, `${relConsumer} 不得保留重复 focusedRef`);
+    const ast = parsedSettingsFiles.get(relConsumer);
+    assert.ok(containsJsxElementNamed(ast.program, "DraftInput"), `${relConsumer} 必须切换为复用 @elves/ui DraftInput`);
+    const names = collectDeclaredTopAndLocalNames(ast.program);
+    assert.equal(names.has("skipNextBlurCommitRef"), false, `${relConsumer} 不得保留重复草稿输入状态机`);
+    assert.equal(names.has("focusedRef"), false, `${relConsumer} 不得保留重复 focusedRef`);
   }
 
-  assert.equal(/\bfunction\s+formatByteSize\b/.test(skillsModalsSource), false, "SkillsModals.tsx 不得重定义 formatByteSize");
-  assert.match(skillsModalsSource, /assets\/harness\/format\.js/, "SkillsModals.tsx 必须直接从 format.js 导入 formatByteSize");
-  assert.match(skillsSource, /assets\/harness\/format\.js/, "SkillsSection.tsx 必须直接从 format.js 导入 formatByteSize");
-  assert.equal(/\bfunction\s+maskAccountEmail\b/.test(instModelSource), false, "instanceSettingsModel.ts 不得重定义 maskAccountEmail");
-  assert.match(identityRowSource, /assets\/harness\/format\.js/, "InstanceIdentityRow.tsx 必须直接从 format.js 导入 maskAccountEmail");
-  assert.match(extShellSource, /nativePngIconData/, "ExtensionMatrixShell.tsx 必须复用 format.js 的 nativePngIconData");
-  assert.match(reasoningModelSource, /assets\/harness\/display-labels\.js/, "reasoningEffortModel.ts 必须复用 display-labels.js 真源");
+  assert.equal(collectDeclaredTopAndLocalNames(skillsModalsAst.program).has("formatByteSize"), false, "SkillsModals.tsx 不得重定义 formatByteSize");
+  assert.ok(
+    [...collectImportedSources(skillsModalsAst.program)].some(s => s.endsWith("assets/harness/format.js")),
+    "SkillsModals.tsx 必须直接从 format.js 导入 formatByteSize",
+  );
+  assert.ok(
+    [...collectImportedSources(skillsAst.program)].some(s => s.endsWith("assets/harness/format.js")),
+    "SkillsSection.tsx 必须直接从 format.js 导入 formatByteSize",
+  );
+  assert.equal(collectDeclaredTopAndLocalNames(instModelAst.program).has("maskAccountEmail"), false, "instanceSettingsModel.ts 不得重定义 maskAccountEmail");
+  assert.ok(
+    [...collectImportedSources(identityRowAst.program)].some(s => s.endsWith("assets/harness/format.js")),
+    "InstanceIdentityRow.tsx 必须直接从 format.js 导入 maskAccountEmail",
+  );
+  const formatImportDecl = extShellAst.program.body.find(
+    stmt => stmt?.type === "ImportDeclaration" && typeof stmt.source?.value === "string" && stmt.source.value.endsWith("assets/harness/format.js"),
+  );
+  const nativePngImportSpec = formatImportDecl?.specifiers?.find(
+    spec => spec?.type === "ImportSpecifier" && (spec.imported?.name ?? spec.imported?.value) === "nativePngIconData",
+  );
+  assert.ok(nativePngImportSpec, "ExtensionMatrixShell.tsx 必须从 assets/harness/format.js 具名导入 nativePngIconData");
+  const nativePngLocalName = nativePngImportSpec.local?.name || "nativePngIconData";
+  assert.ok(findCalls(extShellAst.program, nativePngLocalName).length >= 1, "ExtensionMatrixShell.tsx 必须实际调用导入的 nativePngIconData");
+  assert.ok(
+    [...collectImportedSources(reasoningModelAst.program)].some(s => s.endsWith("assets/harness/display-labels.js")),
+    "reasoningEffortModel.ts 必须复用 display-labels.js 真源",
+  );
 
-  // W-27：所有富文本 RichTooltipContent 所在 Tooltip 必须显式传 delay={350}
-  for (const [label, src] of [
-    ["ExtensionMatrixShell.tsx", extShellSource],
-    ["McpSection.tsx", mcpSectionSource],
-    ["SkillsSection.tsx", skillsSource],
-    ["McpModals.tsx", mcpModalsSource],
+  // W-27：AST 遍历全部 <Tooltip>，无论 delay 属性在 content 前还是后，凡 content 含 <RichTooltipContent> 必须显式传 delay={350}
+  for (const [label, ast] of [
+    ["ExtensionMatrixShell.tsx", extShellAst],
+    ["McpSection.tsx", mcpSectionAst],
+    ["SkillsSection.tsx", skillsAst],
+    ["McpModals.tsx", mcpModalsAst],
   ]) {
-    const richTooltips = src.match(/<Tooltip\b[^>]*content=\{\s*<RichTooltipContent/gs) ?? [];
+    const richTooltips = collectJsxElements(ast.program, "Tooltip").filter(el => {
+      const contentAttr = getJsxAttr(el.openingElement, "content");
+      return contentAttr && containsJsxElementNamed(contentAttr, "RichTooltipContent");
+    });
     assert.ok(richTooltips.length > 0, `${label} 应包含富文本 Tooltip`);
-    for (const tag of richTooltips) {
-      assert.match(tag, /delay=\{350\}/, `${label} 中的富文本 Tooltip 必须显式使用 delay={350}（W-27）`);
+    for (const el of richTooltips) {
+      assert.equal(getNumericAttrValue(getJsxAttr(el.openingElement, "delay")), 350, `${label} 中的富文本 Tooltip 必须显式使用 delay={350}（W-27）`);
     }
   }
 
-  // 手机端保留顶部关闭按钮 .appearance-close，不提供返回箭头；显示条件改由 mobileOverlay 显式传入（基线 data-settings-mobile 由宿主写入）
-  assert.match(navSidebarSource, /appearance-close/, "手机端顶部必须保留 .appearance-close 关闭按钮");
-  assert.match(navSidebarSource, /aria-label="关闭"/, "关闭按钮无障碍名称须对齐基线「关闭」");
-  assert.equal(navSidebarSource.includes("settings-back-button"), false, "手机端设置页不得提供返回箭头按钮");
-  assert.match(navSidebarSource, /showBackAction && mobileOverlay \?/, "关闭按钮须仅在手机覆盖层显示，不得依赖无人写入的祖先选择器");
-  assert.match(navSidebarSource, /fromLogin && !mobileOverlay \?/, "手机覆盖层从登录进入时须显示「设置」标题与关闭按钮，不显示「返回登录」");
-  assert.match(pageSource, /closest\?\.\('\[data-settings-overlay\]\[data-settings-mobile="true"\]'\)/, "手机返回滑出须作用于宿主 SettingsStage 覆盖层节点");
-  // 基线 .appearance-nav-group 内导航项无额外间隙（桌面 34px / 手机 44px 行距），标题行高两端统一 32px
-  assert.equal(/data-nav-group=\{group\.id\} className="[^"]*\bgap-/.test(navSidebarSource), false, "导航分组内不得追加 gap，避免行距比基线多 2px");
-  assert.equal(navSidebarSource.includes("max-[760px]:leading-[28px]"), false, "手机端标题行高须保持基线 32px");
-  // Android / 手机端沉浸式状态栏与手势条安全区（对齐 6072e9be6 features.css:508 .appearance-screen --safe-area-*）
-  assert.match(navSidebarSource, /--safe-area-top/, "设置页左侧导航栏顶部必须预留 --safe-area-top，防止与 Android 状态栏重叠");
-  assert.match(navSidebarSource, /--safe-area-bottom/, "设置页左侧导航栏底部必须预留 --safe-area-bottom");
-  assert.match(navSidebarSource, /--safe-area-left/, "设置页左侧导航栏必须兼容横屏左侧安全区 --safe-area-left");
-  assert.match(pageSource, /--safe-area-top/, "设置页右侧滚动区顶部必须预留 --safe-area-top，防止子页标题与 Android 状态栏重叠");
-  assert.match(pageSource, /--safe-area-bottom/, "设置页右侧滚动区底部必须预留 --safe-area-bottom");
+  // 手机端保留顶部关闭按钮 .appearance-close 与安全区，分组内不得追加 gap-
+  const navTexts = collectCodeTexts(navSidebarAst.program);
+  assert.ok(
+    navTexts.some(t => t.includes("appearance-close")),
+    "手机端顶部必须保留 .appearance-close 关闭按钮",
+  );
+  assert.ok(
+    collectJsxElements(navSidebarAst.program, "Button").some(el => getStaticJsxAttrText(getJsxAttr(el.openingElement, "aria-label")) === "关闭"),
+    "关闭按钮无障碍名称须对齐基线「关闭」",
+  );
+  assert.equal(
+    navTexts.some(t => t.includes("settings-back-button")),
+    false,
+    "手机端设置页不得提供返回箭头按钮",
+  );
+  const navSidebarConstMap = collectTopLevelConstStrings(navSidebarAst.program);
+  const navGroups = collectJsxElements(navSidebarAst.program, "div").filter(el => getJsxAttr(el.openingElement, "data-nav-group"));
+  assert.ok(navGroups.length >= 1, "SettingsNavSidebar 应渲染 data-nav-group 分组容器");
+  for (const group of navGroups) {
+    const tokens = [...getJsxClassTokens(group.openingElement, navSidebarConstMap)];
+    assert.equal(
+      tokens.some(tok => /^(?:.*:)?gap-/.test(tok)),
+      false,
+      "导航分组内不得追加 gap，避免行距比基线多 2px",
+    );
+  }
+  assert.equal(
+    navTexts.some(t => t.includes("max-[760px]:leading-[28px]")),
+    false,
+    "手机端标题行高须保持基线 32px",
+  );
+  let hasShowCloseCond = false;
+  let hasFromLoginCond = false;
+  walkAst(navSidebarAst.program, node => {
+    if (node.type === "ConditionalExpression" && node.test?.type === "LogicalExpression" && node.test.operator === "&&") {
+      const testSrc = navSidebarAst.src.slice(node.test.start, node.test.end);
+      if (testSrc.includes("showBackAction") && testSrc.includes("mobileOverlay")) hasShowCloseCond = true;
+      if (testSrc.includes("fromLogin") && testSrc.includes("!mobileOverlay")) hasFromLoginCond = true;
+    }
+  });
+  assert.ok(hasShowCloseCond, "关闭按钮须仅在手机覆盖层显示，不得依赖无人写入的祖先选择器");
+  assert.ok(hasFromLoginCond, "手机覆盖层从登录进入时须显示「设置」标题与关闭按钮，不显示「返回登录」");
+  assert.ok(
+    pageTexts.some(t => t.includes('[data-settings-overlay][data-settings-mobile="true"]')),
+    "手机返回滑出须作用于宿主 SettingsStage 覆盖层节点",
+  );
+  for (const token of ["--safe-area-top", "--safe-area-bottom", "--safe-area-left"]) {
+    assert.ok(
+      navTexts.some(t => t.includes(token)),
+      `设置页左侧导航栏必须预留 ${token}`,
+    );
+  }
+  for (const token of ["--safe-area-top", "--safe-area-bottom"]) {
+    assert.ok(
+      pageTexts.some(t => t.includes(token)),
+      `设置页右侧滚动区必须预留 ${token}`,
+    );
+  }
 
   // SettingReadonlyValue 36px 等高、自动压缩阈值隐藏左侧 cliPreview、权限迟到选择绑定 revision
-  assert.match(settingRowSource, /min-h-9/, "SettingReadonlyValue 须对齐 36px 控件高度防止切换实例跳动");
-  assert.match(extraCardsSource, /option\.id !== "autoCompactThreshold"/, "自动压缩阈值不得展示输入框左侧 cliPreview");
-  assert.match(permSource, /target\.revision !== targetRevision/, "权限选择器迟到选择必须核对原 revision 防止写入刚切换的记录");
+  assert.ok(
+    collectCodeTexts(settingRowAst.program).some(t => t.includes("min-h-9")),
+    "SettingReadonlyValue 须对齐 36px 控件高度防止切换实例跳动",
+  );
+  let checksAutoCompactPreview = false;
+  walkAst(extraCardsAst.program, node => {
+    if (
+      node.type === "BinaryExpression" &&
+      node.operator === "!==" &&
+      (node.left?.value === "autoCompactThreshold" || node.right?.value === "autoCompactThreshold")
+    ) {
+      checksAutoCompactPreview = true;
+    }
+  });
+  assert.ok(checksAutoCompactPreview, "自动压缩阈值不得展示输入框左侧 cliPreview");
+  const checksPermRevision = hasAstNode(permAst.program, node => {
+    if (node.type !== "BinaryExpression" || node.operator !== "!==") return false;
+    const leftPath = getMemberPath(node.left);
+    const rightPath = getMemberPath(node.right);
+    return (leftPath === "target.revision" && rightPath === "targetRevision") || (leftPath === "targetRevision" && rightPath === "target.revision");
+  });
+  assert.ok(checksPermRevision, "权限选择器迟到选择必须核对 target.revision !== targetRevision 防止写入刚切换的记录");
 
   // 会话命名方案 A：仅保留自动更新命名开关与精简说明，渲染代码无消息数/字数阈值及上次失败提示条
-  const namingCodeOnly = namingSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  assert.match(namingCodeOnly, /主任务切换后自动更新，手动命名保持原名/);
-  assert.equal(namingCodeOnly.includes("触发阈值"), false);
-  assert.equal(namingCodeOnly.includes("上次自动命名失败"), false);
+  assert.ok(namingTexts.some(t => t.includes("主任务切换后自动更新，手动命名保持原名")));
+  assert.equal(
+    namingTexts.some(t => t.includes("触发阈值")),
+    false,
+  );
+  assert.equal(
+    namingTexts.some(t => t.includes("上次自动命名失败")),
+    false,
+  );
 });
 
 test("Stage 2 全 12 子页核心模型与适配器：导航门控、四色 HSV、单实例 API、权限、指令 CRLF/草稿与扩展全协议", async () => {
@@ -1772,55 +2277,150 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
   assert.equal(instAdapter2.peekInstanceSettings("codex:local", "general", fp), null);
 });
 
-test("会话实例账号行退出登录：三端（Codex / Claude / Antigravity）统一在账号右侧展示退出按钮并匹配各自官方 CLI 确认文案", () => {
-  const identityRowSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
-  const instancesSectionSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
+test("会话实例账号行退出登录：三端（Codex / Claude / Antigravity）统一在账号右侧展示退出按钮并匹配各自官方 CLI 确认文案", async () => {
+  const identityHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx", {
+    __exports: ["InstanceIdentityRow", "InstanceAuthDialogs", "resolveInstanceLogoutDialogCopy"],
+    maskAccountEmail,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+  });
+  const ButtonSym = identityHarness.env.Button;
+  const ConfirmDialogSym = identityHarness.env.ConfirmDialog;
+  const idleOp = { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false };
 
-  // 1. 退出按钮不得硬编码仅限 Antigravity，应按 connection.canLogout && canOpenDesktopApi 统一展示于账号信息右侧
-  assert.doesNotMatch(
-    identityRowSource,
-    /backend === "antigravity" && connection\.canLogout === true/,
-    "退出登录按钮不得仅限 Antigravity，必须覆盖全部已登录实例",
-  );
-  assert.match(identityRowSource, /connection\.canLogout === true && canOpenDesktopApi/);
-  assert.match(identityRowSource, /id="settings-general-logout-entry"/);
-  assert.match(
-    identityRowSource,
-    /id="settings-general-logout-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"/,
-    "退出登录按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
-  );
-  assert.match(
-    identityRowSource,
-    /id="settings-general-login-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"/,
-    "登录按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
-  );
-  assert.match(
-    identityRowSource,
-    /id="settings-general-api-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"[\s\S]*?aria-label="打开 API 设置"/,
-    "API 模式设置按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
-  );
-  assert.match(
-    identityRowSource,
-    /id="settings-general-api-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"[\s\S]*?aria-label="配置 API 接入"/,
-    "未登录态 API 接入按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
-  );
-  assert.match(
-    identityRowSource,
-    /iconOnly[\s\S]*?className="h-\[30px\] min-h-\[30px\] w-\[30px\] min-w-\[30px\]"[\s\S]*?显示完整邮箱/,
-    "邮箱显隐图标按钮必须显式覆写为 30×30px",
-  );
-  assert.match(identityRowSource, /\{plan \?[\s\S]*?\{logoutNode\}/, "退出按钮须位于已登录账号/订阅徽章右侧");
+  // 1. 三端已登录态：退出按钮统一渲染于账号/订阅徽章右侧，点击触发 onStartLogout，按钮尺寸 30px
+  for (const [backend, expectedTitle, expectedCmd] of [
+    ["codex", "退出 Codex 账号", "codex logout"],
+    ["claude", "退出 Claude 账号", "claude auth logout"],
+    ["antigravity", "退出 Antigravity 账号", "agy logout"],
+  ]) {
+    let logoutClicks = 0;
+    const tree = expandTree(
+      identityHarness.render(identityHarness.mod.InstanceIdentityRow, {
+        backend,
+        connection: {
+          mode: "account",
+          authenticated: true,
+          email: `${backend}@example.com`,
+          plan: "Pro",
+          canLogout: true,
+          canLogin: false,
+          canConfigureApi: false,
+        },
+        loginOp: idleOp,
+        canOpenDesktopApi: true,
+        canOperateIdentity: true,
+        emailRevealed: false,
+        onToggleEmailRevealed: () => {},
+        onOpenApiSettings: () => {},
+        onStartLogin: () => {},
+        onStartLogout: () => {
+          logoutClicks += 1;
+        },
+      }),
+    );
+    const buttons = findTreeNodes(tree, n => n.type === ButtonSym);
+    const logoutBtn = buttons.find(b => b.props.id === "settings-general-logout-entry");
+    assert.ok(logoutBtn, `${backend} 已登录态须展示退出登录按钮`);
+    assert.match(logoutBtn.props.className ?? "", /\bh-\[30px\]\b.*\bmin-h-\[30px\]\b/, "退出登录按钮必须显式覆写为 30px 高度");
+    const emailEyeBtn = buttons.find(b => b.props.iconOnly && b.props["aria-label"] === "显示完整邮箱");
+    assert.ok(emailEyeBtn, `${backend} 应展示邮箱显隐图标按钮`);
+    assert.match(emailEyeBtn.props.className ?? "", /\bh-\[30px\]\b.*\bmin-h-\[30px\]\b.*\bw-\[30px\]\b.*\bmin-w-\[30px\]\b/, "邮箱显隐按钮必须为 30×30px");
 
-  // 2. 三端二次确认文案分别对应各自官方无窗口退出命令
-  assert.match(identityRowSource, /退出 Codex 账号[\s\S]*?codex logout/);
-  assert.match(identityRowSource, /退出 Claude 账号[\s\S]*?claude auth logout/);
-  assert.match(identityRowSource, /退出 Antigravity 账号[\s\S]*?agy logout/);
+    const rightGroup = findTreeNodes(
+      tree,
+      n => Array.isArray(n.props?.children) && n.props.children.some(c => c?.props?.id === "settings-general-logout-entry"),
+    )[0];
+    const planIdx = rightGroup.props.children.findIndex(c => collectTreeText(c) === "Pro");
+    const logoutIdx = rightGroup.props.children.findIndex(c => c?.props?.id === "settings-general-logout-entry");
+    assert.ok(planIdx >= 0 && logoutIdx > planIdx, `${backend} 退出按钮须位于订阅徽章右侧`);
 
-  // 3. 退出登录请求由 InstancesSection 传入当前实例 backend
-  assert.match(
-    instancesSectionSource,
-    /auth\.requestLogout\(s\.selectedId,\s*currentInstance\?\.label \|\| s\.selectedId,\s*s\.record\?\.backend \?\? currentInstance\?\.backend \?\? "codex"\)/,
-  );
+    logoutBtn.props.onClick();
+    assert.equal(logoutClicks, 1, `${backend} 点击退出按钮须触发 onStartLogout`);
+
+    const remoteTree = expandTree(
+      identityHarness.render(identityHarness.mod.InstanceIdentityRow, {
+        backend,
+        connection: {
+          mode: "account",
+          authenticated: true,
+          email: `${backend}@example.com`,
+          plan: "Pro",
+          canLogout: true,
+          canLogin: false,
+          canConfigureApi: false,
+        },
+        loginOp: idleOp,
+        canOpenDesktopApi: false,
+        canOperateIdentity: true,
+        emailRevealed: false,
+        onToggleEmailRevealed: () => {},
+        onOpenApiSettings: () => {},
+        onStartLogin: () => {},
+        onStartLogout: () => {},
+      }),
+    );
+    assert.equal(
+      findTreeNodes(remoteTree, n => n.type === ButtonSym && n.props.id === "settings-general-logout-entry").length,
+      0,
+      `${backend} 远程网页端不得暴露退出登录按钮`,
+    );
+
+    const dialogTree = expandTree(
+      identityHarness.render(identityHarness.mod.InstanceAuthDialogs, {
+        onboardingDialog: null,
+        logoutDialog: { instanceId: `${backend}:local`, label: backend, backend },
+        onConfirmOnboarding: () => {},
+        onCancelOnboarding: () => {},
+        onConfirmLogout: () => {},
+        onCancelLogout: () => {},
+      }),
+    );
+    const logoutDialog = findTreeNodes(dialogTree, n => n.type === ConfirmDialogSym && n.props.open === true)[0];
+    assert.ok(logoutDialog, `${backend} 须渲染打开态退出确认弹窗`);
+    assert.equal(logoutDialog.props.title, expectedTitle);
+    assert.ok(logoutDialog.props.description.includes(expectedCmd), `${backend} 确认文案须包含官方命令 ${expectedCmd}`);
+  }
+
+  // 2. API 已接入态与未登录态操作按钮均保持 30px 高度
+  const renderIdentity = (connection, backend = "codex") =>
+    expandTree(
+      identityHarness.render(identityHarness.mod.InstanceIdentityRow, {
+        backend,
+        connection,
+        loginOp: idleOp,
+        canOpenDesktopApi: true,
+        canOperateIdentity: true,
+        emailRevealed: false,
+        onToggleEmailRevealed: () => {},
+        onOpenApiSettings: () => {},
+        onStartLogin: () => {},
+        onStartLogout: () => {},
+      }),
+    );
+  const apiTree = renderIdentity({ mode: "api", authenticated: true, apiName: "My API", canLogout: false, canLogin: false, canConfigureApi: true });
+  const openApiBtn = findTreeNodes(apiTree, n => n.type === ButtonSym && n.props.id === "settings-general-api-entry")[0];
+  assert.equal(openApiBtn?.props["aria-label"], "打开 API 设置");
+  assert.match(openApiBtn.props.className ?? "", /\bh-\[30px\]\b.*\bmin-h-\[30px\]\b/);
+
+  const unauthTree = renderIdentity({ mode: "account", authenticated: false, canLogout: false, canLogin: true, canConfigureApi: true }, "claude");
+  const configApiBtn = findTreeNodes(unauthTree, n => n.type === ButtonSym && n.props.id === "settings-general-api-entry")[0];
+  const loginBtn = findTreeNodes(unauthTree, n => n.type === ButtonSym && n.props.id === "settings-general-login-entry")[0];
+  assert.equal(configApiBtn?.props["aria-label"], "配置 API 接入");
+  assert.match(configApiBtn.props.className ?? "", /\bh-\[30px\]\b.*\bmin-h-\[30px\]\b/);
+  assert.match(loginBtn?.props.className ?? "", /\bh-\[30px\]\b.*\bmin-h-\[30px\]\b/);
+
+  // 3. InstancesSection 调用 auth.requestLogout 时透传当前实例 backend
+  const instSectionAst = parseSourceAst("apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx");
+  let logoutCallArgs = 0;
+  let forwardsBackend = false;
+  walkAst(instSectionAst.program, node => {
+    if (node.type === "CallExpression" && node.callee?.type === "MemberExpression" && node.callee.property?.name === "requestLogout") {
+      logoutCallArgs = node.arguments.length;
+      forwardsBackend = instSectionAst.src.slice(node.arguments[2]?.start ?? 0, node.arguments[2]?.end ?? 0).includes("backend");
+    }
+  });
+  assert.equal(logoutCallArgs, 3, "InstancesSection 须向 auth.requestLogout 传入 (id, label, backend)");
+  assert.ok(forwardsBackend, "InstancesSection 须向 auth.requestLogout 透传实例 backend");
 });
 
 test("会话命名实例过滤：Claude 账号登录方式禁用且不出现在下拉选择中，仅保留 Codex 与 API 接入模式的 Claude", () => {
@@ -2154,10 +2754,7 @@ test("内置背景图片预设与方案 A 融合卡片：浅色默认晴雾波�
 });
 
 test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-background，严禁向 React 容器注入 .remote-background-layer", async () => {
-  const prevDocument = globalThis.document;
-  const prevWindow = globalThis.window;
-  const prevLocalStorage = globalThis.localStorage;
-  const prevMutationObserver = globalThis.MutationObserver;
+  const restoreSyncBgGlobals = saveGlobalProps("document", "window", "localStorage", "MutationObserver");
 
   const createStubNode = (tagName, id = "", className = "") => {
     const attrs = new Map();
@@ -2262,15 +2859,12 @@ test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-backgr
       themeMod.appearance.backgroundOpacity = prevOpacity;
     }
   } finally {
-    globalThis.document = prevDocument;
-    globalThis.window = prevWindow;
-    globalThis.localStorage = prevLocalStorage;
-    globalThis.MutationObserver = prevMutationObserver;
+    restoreSyncBgGlobals();
   }
 });
 
 test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定义背景存档模块初始化不受 TDZ 影响回落 parity-mist", async () => {
-  const prevLocalStorage = globalThis.localStorage;
+  const restoreColdStorage = saveGlobalProps("localStorage");
   const themeUrl = pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href;
   const runColdImport = async (tag, entries) => {
     const store = new Map(Object.entries(entries));
@@ -2365,14 +2959,12 @@ test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定�
     assert.equal(explicitNone.appearance.backgroundPresetCustomized, true);
     assert.equal(explicitNone.appearance.backgroundOpacity, 15);
   } finally {
-    globalThis.localStorage = prevLocalStorage;
+    restoreColdStorage();
   }
 });
 
 test("默认背景跟随主题明暗切换（apply.js）：未手动锁定随浅/深/自动切换，手动选择后锁定并随 localAppearance 持久化", async () => {
-  const prevDocument = globalThis.document;
-  const prevLocalStorage = globalThis.localStorage;
-  const prevMatchMedia = globalThis.matchMedia;
+  const restoreDefaultBgGlobals = saveGlobalProps("document", "localStorage", "matchMedia", "window");
   const prevWindow = globalThis.window;
 
   const storageMap = new Map();
@@ -2455,63 +3047,75 @@ test("默认背景跟随主题明暗切换（apply.js）：未手动锁定随浅
     assert.match(bgCardSource, /applySetting\(\{\s*backgroundPreset:\s*presetId,\s*backgroundPresetCustomized:\s*true\s*\}\)/);
   } finally {
     themeMod.setAppearance(prevAppearanceSnapshot);
-    globalThis.document = prevDocument;
-    globalThis.localStorage = prevLocalStorage;
-    globalThis.matchMedia = prevMatchMedia;
-    globalThis.window = prevWindow;
+    restoreDefaultBgGlobals();
   }
 });
 
 test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false 且父级清空会话/defaultValue 时保留正文且不闪现占位文案", async () => {
-  const extraCardsPath = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx");
-  const extraCardsSource = readFileSync(extraCardsPath, "utf8");
-
-  // 1. 源码契约：ExtraSettingsCards 关闭弹窗时仅切 promptOpen=false，不得在 165ms 退场起点立即 setPromptSession(null)
-  assert.match(extraCardsSource, /const \[promptOpen,\s*setPromptOpen\] = useState<boolean>\(false\)/);
-  assert.match(extraCardsSource, /open=\{promptOpen && Boolean\(promptSession\)\}/);
-  assert.equal(/onOpenChange=\{open => \{\s*if \(!open\) setPromptSession\(null\)/.test(extraCardsSource), false);
-
-  // 2. 在纯 Node 环境中编译并驱动真实 SettingsPromptDialog 组件跨 open=true -> open=false -> open=true 多轮渲染
-  const transformed = await transformTsxFileClassic(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx");
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/\bexport\s+function\s+SettingsPromptDialog\b/, "function SettingsPromptDialog");
-
-  const { hooks, renderComponent, findNode } = createMinimalReactHookRunner("SettingsPromptDialog 渲染阶段状态更新未收敛");
-
-  const ContainerDialog = Symbol("ContainerDialog");
-  const ConfirmDialog = Symbol("ConfirmDialog");
-  const Textarea = Symbol("Textarea");
-  const Button = Symbol("Button");
-  const Frag = Symbol("Fragment");
-  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
-  const SettingsPromptDialog = evaluateVirtualModuleCode(
-    path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"),
-    {
-      useMemo: hooks.useMemo,
-      useRef: hooks.useRef,
-      useState: hooks.useState,
-      Button,
-      ConfirmDialog,
-      ContainerDialog,
-      Textarea,
-      cn: (...parts) => parts.filter(Boolean).join(" "),
-      __h: createEl,
-      __Frag: Frag,
-    },
-    bodyCode,
-    "SettingsPromptDialog",
-  );
-
-  const renderTree = props => renderComponent(SettingsPromptDialog, props);
-
+  // 1. 行为校验：真实驱动 ExtraSettingsCards 打开并关闭提示词弹窗，确认关闭时仅置 open=false 而保留标题与 defaultValue 供 165ms 退场渲染
+  const extraHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", {
+    __exports: ["ExtraSettingsCards"],
+    SectionFootHint: ({ children }) => ({ type: "div", props: { children } }),
+  });
   const defaultPrompt = "You are writing a continuation checkpoint for an agent task that is still in progress.";
+  const extraProps = {
+    instanceId: "codex:local",
+    recordIdentity: "id-1",
+    readOnly: false,
+    canWrite: true,
+    canReadPrompt: true,
+    record: {
+      instanceId: "codex:local",
+      backend: "codex",
+      readOnly: false,
+      revision: "r1",
+      preferenceRevision: "p1",
+      settings: { compactionPrompt: null },
+      extraSettings: [
+        {
+          id: "compactionPrompt",
+          kind: "text",
+          group: "缓存与压缩",
+          label: "自定义压缩提示词",
+          description: "",
+          defaultValue: defaultPrompt,
+          max: 5000,
+          readOnly: false,
+        },
+      ],
+    },
+    onSaveSetting: async () => "",
+    onRequestResetMemories: () => {},
+  };
+  let extraTree = expandTree(extraHarness.render(extraHarness.mod.ExtraSettingsCards, extraProps));
+  const openBtn = findTreeNodes(extraTree, n => n.type === extraHarness.env.Button && n.props.id === "settings-general-compactionPrompt-prompt")[0];
+  assert.ok(openBtn, "ExtraSettingsCards 须渲染提示词弹窗打开按钮");
+  openBtn.props.onClick();
+  extraTree = expandTree(extraHarness.render(extraHarness.mod.ExtraSettingsCards, extraProps));
+  const openedDlg = findTreeNodes(extraTree, n => n.type === extraHarness.env.SettingsPromptDialog)[0];
+  assert.equal(openedDlg?.props.open, true);
+  assert.equal(openedDlg?.props.defaultValue, defaultPrompt);
+
+  openedDlg.props.onOpenChange(false);
+  extraTree = expandTree(extraHarness.render(extraHarness.mod.ExtraSettingsCards, extraProps));
+  const closingDlg = findTreeNodes(extraTree, n => n.type === extraHarness.env.SettingsPromptDialog)[0];
+  assert.equal(closingDlg?.props.open, false, "关闭弹窗时须置 open=false");
+  assert.equal(closingDlg?.props.defaultValue, defaultPrompt, "165ms 退场起点不得立即清空 promptSession.defaultValue");
+  assert.equal(closingDlg?.props.title, "自定义压缩提示词", "165ms 退场起点不得重置弹窗标题");
+
+  // 2. 复用 createNodeTsxHarness 驱动真实 SettingsPromptDialog 组件跨 open=true -> open=false -> open=true 多轮渲染
+  const Textarea = Symbol.for("elves.test.Textarea");
+  const dlgHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx", {
+    __exports: ["SettingsPromptDialog"],
+    Textarea,
+  });
+  const renderTree = props => dlgHarness.render(dlgHarness.mod.SettingsPromptDialog, props);
+  const { ContainerDialog } = dlgHarness.env;
   const baseProps = {
     onOpenChange() {},
     onSave() {},
   };
 
-  // 场景 A：内置默认态打开 -> 按 Esc 关闭且父组件立即清空 defaultValue=undefined（原 UIP-0256 退场闪空复现路径）
   const openDefaultTree = renderTree({
     ...baseProps,
     open: true,
@@ -2519,7 +3123,7 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     value: null,
     defaultValue: defaultPrompt,
   });
-  const openTextarea = findNode(openDefaultTree, n => n.type === Textarea);
+  const openTextarea = findTreeNodes(openDefaultTree, n => n.type === Textarea)[0];
   assert.equal(openTextarea?.props.value, defaultPrompt, "打开内置默认态时应展示完整默认提示词正文");
   assert.equal(openTextarea?.props.readOnly, false);
 
@@ -2530,11 +3134,10 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     value: null,
     defaultValue: undefined,
   });
-  const closingTextarea = findNode(closingDefaultTree, n => n.type === Textarea);
+  const closingTextarea = findTreeNodes(closingDefaultTree, n => n.type === Textarea)[0];
   assert.equal(closingTextarea?.props.value, defaultPrompt, "165ms 退场期父级清空 defaultValue 后，textarea 必须保持完整提示词正文而非退回空串闪现占位文案");
   assert.equal(closingTextarea?.props.readOnly, true, "退场期间必须禁止二次输入编辑");
 
-  // 退场期间触发输入回调不得改写草稿正文
   closingTextarea.props.onChange({ target: { value: "should-ignore" } });
   const stillClosingTree = renderTree({
     ...baseProps,
@@ -2543,9 +3146,8 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     value: null,
     defaultValue: undefined,
   });
-  assert.equal(findNode(stillClosingTree, n => n.type === Textarea)?.props.value, defaultPrompt);
+  assert.equal(findTreeNodes(stillClosingTree, n => n.type === Textarea)[0]?.props.value, defaultPrompt);
 
-  // 场景 B：自定义已保存提示词 + 默认模板折叠预览 + 阻塞提示态 -> 关闭时父级置空全部实时 props，退场期外观与正文均不跳变
   const customPrompt = "Custom compaction prompt body";
   const openCustomTree = renderTree({
     ...baseProps,
@@ -2556,11 +3158,8 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     maxLength: 5000,
     getBlock: () => "实例设置已更新，请关闭后重新打开核对。",
   });
-  assert.equal(findNode(openCustomTree, n => n.type === Textarea)?.props.value, customPrompt);
-  assert.ok(
-    findNode(openCustomTree, n => n.type === "details"),
-    "自定义正文与默认模板不同时应显示内置默认模板折叠预览",
-  );
+  assert.equal(findTreeNodes(openCustomTree, n => n.type === Textarea)[0]?.props.value, customPrompt);
+  assert.ok(findTreeNodes(openCustomTree, n => n.type === "details")[0], "自定义正文与默认模板不同时应显示内置默认模板折叠预览");
 
   const closingCustomTree = renderTree({
     ...baseProps,
@@ -2571,15 +3170,11 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     maxLength: 10000,
     getBlock: () => "",
   });
-  assert.equal(findNode(closingCustomTree, n => n.type === ContainerDialog)?.props.title, "自定义提示词标题");
-  assert.equal(findNode(closingCustomTree, n => n.type === Textarea)?.props.value, customPrompt);
-  assert.ok(
-    findNode(closingCustomTree, n => n.type === "details"),
-    "退场期不得因 defaultValue 变 undefined 而卸载默认模板折叠预览造成高度跳动",
-  );
-  assert.equal(findNode(closingCustomTree, n => n.props?.role === "alert")?.props.children.join(""), "实例设置已更新，请关闭后重新打开核对。");
+  assert.equal(findTreeNodes(closingCustomTree, n => n.type === ContainerDialog)[0]?.props.title, "自定义提示词标题");
+  assert.equal(findTreeNodes(closingCustomTree, n => n.type === Textarea)[0]?.props.value, customPrompt);
+  assert.ok(findTreeNodes(closingCustomTree, n => n.type === "details")[0], "退场期不得因 defaultValue 变 undefined 而卸载默认模板折叠预览造成高度跳动");
+  assert.equal(findTreeNodes(closingCustomTree, n => n.props?.role === "alert")[0]?.props.children.join(""), "实例设置已更新，请关闭后重新打开核对。");
 
-  // 场景 C：再次以新会话打开时，在首帧即同步重置为最新默认正文，不残留上次草稿
   const reopenTree = renderTree({
     ...baseProps,
     open: true,
@@ -2587,57 +3182,131 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
     value: null,
     defaultValue: "Fresh default prompt on reopen",
   });
-  assert.equal(findNode(reopenTree, n => n.type === Textarea)?.props.value, "Fresh default prompt on reopen");
+  assert.equal(findTreeNodes(reopenTree, n => n.type === Textarea)[0]?.props.value, "Fresh default prompt on reopen");
 });
 
-test("UIP-0264 / A27 回归守卫：自定义指令等宽编辑区行高 1.7、标签行高 normal 与手机端路径自动换行，且不影响代理管理器共享 Textarea", () => {
-  const instructionsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx"), "utf8");
-  const selectFieldSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/InstanceSelectField.tsx"), "utf8");
-  const inputSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx"), "utf8");
+test("UIP-0264 / A27 回归守卫：自定义指令等宽编辑区行高 1.7、标签行高 normal 与手机端路径自动换行，且不影响代理管理器共享 Textarea", async () => {
+  const inputMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Input.tsx", ["Textarea"], {
+    cva: () => () => "",
+  });
+  const monoTextarea = inputMod.Textarea({ mono: true });
+  assert.match(monoTextarea.props.className ?? "", /\bfont-mono\b.*\bleading-\[1\.6\]\b/, "共享 Textarea mono 默认保持 leading-[1.6]");
 
+  const selectFieldMod = await loadTsxModuleExports("apps/elves-workspace/src/pages/settings/shared/InstanceSelectField.tsx", ["InstanceSelectField"], {
+    Select: "Select",
+    InstanceBrandIcon: "InstanceBrandIcon",
+    InstanceBackendIcon: "InstanceBackendIcon",
+    formatPathTailPreview: instModelMod.formatPathTailPreview,
+  });
+  const stackedTree = selectFieldMod.InstanceSelectField({
+    label: "会话实例",
+    layout: "stacked-left",
+    instances: [{ id: "codex:local", name: "Codex", backend: "codex", installed: true }],
+    value: "codex:local",
+    filePath: "C:/Users/demo/.codex/AGENTS.md",
+    onValueChange: () => {},
+  });
+  const labelNode = findTreeNodes(stackedTree, n => n.type === "span" && collectTreeText(n) === "会话实例")[0];
+  const pathNode = findTreeNodes(stackedTree, n => n.type === "span" && n.props?.title === "C:/Users/demo/.codex/AGENTS.md")[0];
+  assert.match(labelNode?.props.className ?? "", /\bleading-\[normal\]\b/, "stacked-left 标签须使用 leading-[normal] 对齐 702.83px 高度");
+  assert.match(pathNode?.props.className ?? "", /\bmax-\[760px\]:whitespace-normal\b/, "手机端路径须正常折行不截断");
+
+  const TextareaSym = Symbol.for("elves.test.Textarea");
+  const instrHarness = await createInstructionsSectionHarness(TextareaSym);
+  const instrTree = expandTree(
+    instrHarness.render(instrHarness.mod.InstructionsSection, {
+      active: false,
+      runtimeBridge: {
+        platform: {
+          isConnected: () => false,
+          readOnly: () => false,
+          authorizationScope: () => "scope-uip-0264",
+          nativeConnectionVersion: () => 1,
+          capabilities: {},
+        },
+        sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+      },
+      adapters: {
+        instance: { readEnvironments: async () => ({ instances: [] }) },
+        config: { invalidateInstance: () => {} },
+      },
+    }),
+  );
+  const instrTextarea = findTreeNodes(instrTree, n => n.type === TextareaSym && n.props.id === "instruction-content")[0];
+  assert.equal(instrTextarea?.props.mono, true, "自定义指令编辑区必须启用 mono");
   assert.match(
-    instructionsSrc,
-    /id="instruction-content"[\s\S]*?leading-\[1\.7\] \[tab-size:2\]/,
+    instrTextarea?.props.className ?? "",
+    /\bleading-\[1\.7\]\b.*\[tab-size:2\]/,
     "UIP-0264：自定义指令 textarea 须还原 line-height 1.7 与 tab-size 2",
   );
-  assert.match(
-    selectFieldSrc,
-    /layout === "stacked-left"[\s\S]*?leading-\[normal\][\s\S]*?max-\[760px\]:whitespace-normal/,
-    "UIP-0264 / A27：stacked-left 标签须用 leading-[normal] 对齐 702.83px 高度，手机端路径须正常折行不截断",
-  );
-  assert.match(
-    inputSrc,
-    /font-mono text-\[length:var\(--code-font-size,12px\)\] leading-\[1\.6\]/,
-    "共享 Textarea mono 默认保持 leading-[1.6]，确保 apps/elves-management 外观不受影响",
-  );
 });
 
-test("UIP-0292 回归守卫：SettingsPromptDialog（桌面与手机共用）启用 baseline 24×24 关闭图标，且不波及 UIP-0225 提示词优化弹窗", () => {
-  const promptDialogSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"), "utf8");
-  const composerAuxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
-  assert.match(
-    promptDialogSrc,
-    /<ContainerDialog[\s\S]*?closeIconVariant="baseline"/,
-    'UIP-0292：SettingsPromptDialog 必须传入 closeIconVariant="baseline" 还原 0 0 24 24（m6 6 12 12M18 6 6 18）关闭图标',
+test("UIP-0292 回归守卫：SettingsPromptDialog（桌面与手机共用）启用 baseline 24×24 关闭图标，且不波及 UIP-0225 提示词优化弹窗", async () => {
+  const dlgHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx", {
+    __exports: ["SettingsPromptDialog"],
+    Textarea: Symbol.for("elves.test.Textarea"),
+  });
+  const dlgTree = dlgHarness.render(dlgHarness.mod.SettingsPromptDialog, {
+    open: true,
+    title: "压缩提示词",
+    value: null,
+    defaultValue: "default prompt",
+    onOpenChange: () => {},
+    onSave: () => {},
+  });
+  const dlgNode = findTreeNodes(dlgTree, n => n.type === dlgHarness.env.ContainerDialog)[0];
+  assert.equal(dlgNode?.props.closeIconVariant, "baseline", 'UIP-0292：SettingsPromptDialog 必须传入 closeIconVariant="baseline"');
+
+  const composerAuxAst = parseSourceAst("apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx");
+  const optDialog = collectJsxElements(composerAuxAst.program, "ContainerDialog").find(
+    el => getStaticJsxAttrText(getJsxAttr(el.openingElement, "title")) === "提示词优化设置",
   );
-  const optDialogSlice = composerAuxSrc.slice(composerAuxSrc.indexOf('title="提示词优化设置"') - 160, composerAuxSrc.indexOf('title="提示词优化设置"') + 260);
+  assert.ok(optDialog, "ComposerAuxBars.tsx 中必须定位到 title='提示词优化设置' 的 ContainerDialog");
   assert.equal(
-    optDialogSlice.includes('closeIconVariant="baseline"'),
-    false,
-    "UIP-0225（用户亲手保留新版）：提示词优化设置弹窗不得切入 baseline 图标，继续沿用默认 0 0 16 16",
+    getJsxAttr(optDialog.openingElement, "closeIconVariant"),
+    null,
+    "UIP-0225（用户亲手保留新版）：提示词优化设置弹窗不得传入 closeIconVariant 属性，继续沿用默认 0 0 16 16",
   );
 });
 
 test("2026-12-18 回归：远程会话与扩展/MCP 设置纯图标按钮统一使用无悬停灰底的 variant='plain'", () => {
-  const remoteSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx"), "utf8");
-  const matrixSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
-  const mcpSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx"), "utf8");
+  const assertPlainButtonByLabel = (relPath, matcher, desc) => {
+    const ast = parseSourceAst(relPath);
+    const matched = collectJsxElements(ast.program, "Button").filter(el => {
+      const skel = getAttrTemplateSkeleton(getJsxAttr(el.openingElement, "aria-label"));
+      return matcher(skel, getJsxAttrRawSource(ast.src, getJsxAttr(el.openingElement, "aria-label")));
+    });
+    assert.ok(matched.length > 0, `${relPath} 未命中目标 Button（${desc}）`);
+    for (const btn of matched) {
+      assert.equal(getStaticJsxAttrText(getJsxAttr(btn.openingElement, "variant")), "plain", desc);
+    }
+  };
 
-  assert.match(remoteSrc, /variant="plain"[\s\S]{0,200}aria-label="刷新远程会话状态"/, "远程会话刷新按钮须使用 variant='plain'");
-  assert.match(matrixSrc, /variant="plain"[\s\S]{0,160}aria-label=\{`编辑 \$\{row\.label\}`\}/, "扩展矩阵编辑图标按钮须使用 variant='plain'");
-  assert.match(matrixSrc, /variant="plain"[\s\S]{0,160}aria-label=\{`\$\{row\.label\} 更多操作`\}/, "扩展矩阵更多操作图标按钮须使用 variant='plain'");
-  assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label=\{row\.visible \? "隐藏值" : "显示值"\}/, "MCP 键值对显隐图标按钮须使用 variant='plain'");
-  assert.match(mcpSrc, /variant="plain"[\s\S]{0,180}aria-label="移除此行"/, "MCP 键值对删除行图标按钮须使用 variant='plain'");
+  assertPlainButtonByLabel(
+    "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx",
+    s => s === "刷新远程会话状态",
+    "远程会话刷新按钮须使用 variant='plain'",
+  );
+  assertPlainButtonByLabel(
+    "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx",
+    s => s === "编辑 ${}",
+    "扩展矩阵编辑图标按钮须使用 variant='plain'",
+  );
+  assertPlainButtonByLabel(
+    "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx",
+    s => s === "${} 更多操作",
+    "扩展矩阵更多操作图标按钮须使用 variant='plain'",
+  );
+  assertPlainButtonByLabel(
+    "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx",
+    (_s, raw) => raw.includes("隐藏值") && raw.includes("显示值"),
+    "MCP 键值对显隐图标按钮须使用 variant='plain'",
+  );
+  assertPlainButtonByLabel(
+    "apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx",
+    s => s === "移除此行",
+    "MCP 键值对删除行图标按钮须使用 variant='plain'",
+  );
 });
 
 /* ---------- 逻辑对齐回归（LPK-settings-01：LP-0072 / LP-0165 / LP-0183 / LP-0429 / LP-0200） ---------- */
@@ -2648,9 +3317,7 @@ let cachedSettingRowBodyCode = null;
 async function getRealSettingsPageFooter(env) {
   if (!cachedSettingRowBodyCode) {
     const transformed = await transformTsxFileClassic(REPO_ROOT, SETTING_ROW_REL_PATH);
-    cachedSettingRowBodyCode = transformed.code
-      .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-      .replace(/\bexport\s+(?=function|const|class|async\s+function)/g, "");
+    cachedSettingRowBodyCode = stripImportsExportsAst(transformed.code, SETTING_ROW_REL_PATH).code;
   }
   const footerScope = {
     cn: env.cn,
@@ -2666,54 +3333,8 @@ async function getRealSettingsPageFooter(env) {
 
 async function createNodeTsxHarness(relPath, extraGlobals = {}) {
   const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
-  const bodyCode = transformed.code.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "").replace(/\bexport\s+(?=function|const|class|async\s+function)/g, "");
-
-  const states = [];
-  const setters = [];
-  const memos = [];
-  const refs = [];
-  const effects = [];
-  let sIdx = 0;
-  let mIdx = 0;
-  let rIdx = 0;
-  let eIdx = 0;
-  let dirty = false;
-  let pendingEffects = [];
-
-  const depsChanged = (prev, next) => !prev || !next || prev.length !== next.length || next.some((v, i) => !Object.is(v, prev[i]));
-  const hooks = {
-    useState(initial) {
-      const i = sIdx++;
-      if (!(i in states)) {
-        states[i] = typeof initial === "function" ? initial() : initial;
-        setters[i] = next => {
-          const val = typeof next === "function" ? next(states[i]) : next;
-          if (!Object.is(states[i], val)) {
-            states[i] = val;
-            dirty = true;
-          }
-        };
-      }
-      return [states[i], setters[i]];
-    },
-    useMemo(factory, deps) {
-      const i = mIdx++;
-      if (depsChanged(memos[i]?.deps, deps)) memos[i] = { deps: deps ? [...deps] : null, value: factory() };
-      return memos[i].value;
-    },
-    useCallback(fn, deps) {
-      return hooks.useMemo(() => fn, deps);
-    },
-    useRef(initial) {
-      const i = rIdx++;
-      if (!(i in refs)) refs[i] = { current: initial };
-      return refs[i];
-    },
-    useEffect(fn, deps) {
-      const i = eIdx++;
-      if (depsChanged(effects[i]?.deps, deps)) pendingEffects.push({ i, fn, deps: deps ? [...deps] : null });
-    },
-  };
+  const { code: bodyCode } = stripImportsExportsAst(transformed.code, relPath);
+  const { hooks, render, unmount } = createStatefulHookRunner();
 
   const Frag = Symbol("Fragment");
   const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
@@ -2755,34 +3376,6 @@ async function createNodeTsxHarness(relPath, extraGlobals = {}) {
   }
   const exportsList = extraGlobals.__exports || [];
   const mod = evaluateVirtualModuleCode(path.join(REPO_ROOT, relPath), env, bodyCode, `{ ${exportsList.join(", ")} }`);
-
-  const flushEffects = () => {
-    const queue = pendingEffects;
-    pendingEffects = [];
-    for (const item of queue) {
-      effects[item.i]?.cleanup?.();
-      const cleanup = item.fn();
-      effects[item.i] = { deps: item.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
-    }
-  };
-  const render = (Comp, props) => {
-    let tree = null;
-    for (let pass = 0; pass < 12; pass += 1) {
-      sIdx = 0;
-      mIdx = 0;
-      rIdx = 0;
-      eIdx = 0;
-      dirty = false;
-      tree = Comp(props);
-      flushEffects();
-      if (!dirty) return tree;
-    }
-    return tree;
-  };
-  const unmount = () => {
-    for (const item of effects) item?.cleanup?.();
-    effects.length = 0;
-  };
   return { mod, env, render, unmount };
 }
 
@@ -3415,29 +4008,7 @@ test("LP-0429：权限重读确认弹窗原准确文案与 Android 通知权限 
     __exports: ["AndroidNotificationsSection"],
     normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications,
   });
-  const androidBridge = {
-    platform: {
-      isAndroidContainer: true,
-      isConnected: () => true,
-      readOnly: () => false,
-      androidNotifications: {
-        read: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
-        subscribe: () => () => {},
-        requestPermission: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
-        openSystemSettings: async () => ({ supported: true, permission: "denied", delivery: "permission-required", message: "" }),
-      },
-    },
-    sharedSettings: {
-      getSnapshot: () => ({
-        ready: true,
-        notificationsReady: true,
-        settings: { notifications: { enabled: true, approval: true, question: true, completed: true, failed: false } },
-      }),
-      subscribe: () => () => {},
-      sharedSettingsWritable: () => true,
-      saveSharedSettings: async () => {},
-    },
-  };
+  const androidBridge = createAndroidNotifBridge({ permission: "denied", delivery: "permission-required" });
   androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge: androidBridge });
   await new Promise(r => setImmediate(r));
   const androidTree = expandTree(androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge: androidBridge }));
@@ -3610,19 +4181,7 @@ test("LP-0200：版本与升级卡片 28px 红色重试标签（重试升级/重
 
 test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿、重读弹窗目标守卫与跨授权/跨实例保存防串写（搬自 04-permissions-composer-theme.case.mjs:4536,4593）", async () => {
   configAdapterMod.clearAllInstructionDrafts();
-  const makeInstructionsHarness = () =>
-    createNodeTsxHarness("apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx", {
-      __exports: ["InstructionsSection"],
-      Textarea: Symbol.for("elves.test.Textarea"),
-      deleteInstructionDraft: configAdapterMod.deleteInstructionDraft,
-      getInstructionDraft: configAdapterMod.getInstructionDraft,
-      hasInstructionDraft: configAdapterMod.hasInstructionDraft,
-      normalizeInstructionText: configAdapterMod.normalizeInstructionText,
-      setInstructionDraft: configAdapterMod.setInstructionDraft,
-      isAbortError: httpClientMod.isAbortError,
-      toSettingsApiError: httpClientMod.toSettingsApiError,
-      sortInstancesForSettings: instModelMod.sortInstancesForSettings,
-    });
+  const makeInstructionsHarness = () => createInstructionsSectionHarness();
 
   const makeBridgeAndAdapters = ({
     readOnlyFn = () => false,
@@ -4037,9 +4596,7 @@ test("LP-0438：恢复默认外观保留共享与本地非外观设置、清空 
   const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
   const bridge = applyMod.createAppearanceRuntimeBridge();
 
-  const origIndexedDB = globalThis.indexedDB;
-  const origLocalStorage = globalThis.localStorage;
-  const origDocument = globalThis.document;
+  const restoreBridgeGlobals = saveGlobalProps("indexedDB", "localStorage", "document");
   const storageMap = new Map();
   const styleProps = new Map();
   globalThis.document = {
@@ -4135,35 +4692,23 @@ test("LP-0438：恢复默认外观保留共享与本地非外观设置、清空 
     assert.equal(themeMod.remoteBackground.dataUrl, "");
     assert.equal(themeMod.hasSavedAppearancePalette(), false, "恢复默认外观须调用 clearPendingThemeOverrides()");
   } finally {
-    globalThis.indexedDB = origIndexedDB;
-    globalThis.localStorage = origLocalStorage;
-    globalThis.document = origDocument;
+    restoreBridgeGlobals();
   }
 
   // 2) SettingsPage 打开挂载时按需预读当前记住的单个实例设置（不扫描其他 CLI）
   const preloadedCalls = [];
   let envScanned = 0;
   const settingsHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", createSettingsPageHarnessGlobals(navMod));
-  const mockBridge = {
-    platform: { isAndroidContainer: false, isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-preload", capabilities: {} },
-    sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
-    hostActions: {},
-  };
-  const mockAdapters = {
-    instance: {
-      readInstanceSettings: async (id, section, opts) => {
-        preloadedCalls.push({ id, section, opts });
-        return {};
-      },
-      readEnvironments: async () => {
-        envScanned += 1;
-        return { environments: [], types: [], instances: [] };
-      },
+  const { mockBridge, mockAdapters } = createSettingsPageMockEnv({
+    readInstanceSettings: async (id, section, opts) => {
+      preloadedCalls.push({ id, section, opts });
+      return {};
     },
-    config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
-    extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
-    shared: { readConversationNamingDefaults: async () => ({}) },
-  };
+    readEnvironments: async () => {
+      envScanned += 1;
+      return { environments: [], types: [], instances: [] };
+    },
+  });
   settingsHarness.render(settingsHarness.mod.SettingsPage, {
     initialPage: "general",
     runtimeBridge: mockBridge,
@@ -4305,8 +4850,7 @@ test("LP-0697：ModelRequestCombobox 经 Portal 挂载到 body、支持底部不
   const portals = [];
   const winListeners = [];
   const removedListeners = [];
-  const origWindow = globalThis.window;
-  const origDocument = globalThis.document;
+  const restoreComboGlobals = saveGlobalProps("window", "document");
   const fakeBody = { nodeType: 1, tagName: "BODY" };
   globalThis.document = { body: fakeBody };
   globalThis.window = {
@@ -4409,8 +4953,7 @@ test("LP-0697：ModelRequestCombobox 经 Portal 挂载到 body、支持底部不
     comboHarness.unmount();
     assert.ok(removedListeners.some(l => l.type === "resize") && removedListeners.some(l => l.type === "scroll" && l.capture === true));
   } finally {
-    globalThis.window = origWindow;
-    globalThis.document = origDocument;
+    restoreComboGlobals();
   }
 });
 
@@ -4493,9 +5036,11 @@ test("LP-0755：SettingsPageFooter 透传保存/重读 busyLabel 且后台重读
   // 触发非 force 后台重读：保存按钮仍须保持可用（不被后台重读阻塞）
   subCb({ instance: true, instanceId: "codex:local" });
   tree = expandTree(permHarness.render(permHarness.mod.PermissionsSection, props));
+  assert.equal(readCount, 2, "订阅事件必须触发第 2 次后台重读 readPermissions");
+  assert.equal(typeof resolveBgRead, "function", "第 2 次后台重读必须处于在途挂起态");
   const saveDuringBg = findTreeNodes(tree, n => n.type === permHarness.env.Button && collectTreeText(n) === "保存")[0];
   assert.equal(saveDuringBg.props.disabled, false, "非 force 后台重读期间不得禁用保存按钮");
-  resolveBgRead?.(baseRes);
+  resolveBgRead(baseRes);
   await new Promise(r => setImmediate(r));
 
   // ownerKey（epoch）变化后：allowed() 失效，禁用保存按钮和字段选择器，且迟到修改不得写入
@@ -4698,8 +5243,7 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
 });
 
 test("LP-0702：Antigravity onboardingRequired 确认弹窗切换实例竞态、外部已登录守卫与取消 reconcileFor 结算（搬自 12-instances-ui-components.case.mjs:1001）", async () => {
-  const origWindow = globalThis.window;
-  const origDocument = globalThis.document;
+  const restoreLp0702Globals = saveGlobalProps("window", "document");
   globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
   globalThis.document = { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} };
   try {
@@ -4896,8 +5440,7 @@ test("LP-0702：Antigravity onboardingRequired 确认弹窗切换实例竞态、
       drv.unmount();
     }
   } finally {
-    globalThis.window = origWindow;
-    globalThis.document = origDocument;
+    restoreLp0702Globals();
   }
 });
 
@@ -5155,6 +5698,7 @@ function createMemorySkillStore(initial = {}) {
 
 // 搬自 04-permissions-composer-theme.case.mjs:2632,2653,2675,2699,3074
 test("LP-0169：Claude 回顾状态机按实例/授权隔离与未知结果锁定，及编辑区权限保存 permissionRevision 单调递增守卫", async () => {
+  const extraCardsMod = await getExtraCardsMod();
   assert.equal(typeof extraCardsMod.createClaudeRecapController, "function", "ExtraSettingsCards 须导出 createClaudeRecapController");
 
   // 1) 确认回执后才变更开关状态，等待期间禁用防连点并保持原值
@@ -5297,7 +5841,8 @@ test("LP-0169：Claude 回顾状态机按实例/授权隔离与未知结果锁�
 });
 
 // 搬自 04-permissions-composer-theme.case.mjs:3253-3296
-test("LP-0170：Select 与 PopoverMenu 强制搜索支持空目录自定义输入提交，关闭搜索清隐藏查询并恢复焦点", () => {
+test("LP-0170：Select 与 PopoverMenu 强制搜索支持空目录自定义输入提交，关闭搜索清隐藏查询并恢复焦点", async () => {
+  const [selectMod, popoverMenuMod] = await Promise.all([getSelectMod(), getPopoverMenuMod()]);
   assert.equal(typeof selectMod.resolveSelectFilteredOptions, "function", "Select 须导出 resolveSelectFilteredOptions");
   assert.equal(typeof popoverMenuMod.resolvePopoverMenuFilteredItems, "function", "PopoverMenu 须导出 resolvePopoverMenuFilteredItems");
 
@@ -5345,6 +5890,7 @@ test("LP-0170：Select 与 PopoverMenu 强制搜索支持空目录自定义输�
 
 // 搬自 10-workspace-metrics-prosemirror.case.mjs:1682,4569,4646,4714,4769,4788
 test("LP-0210：固定 Tooltip 不被其他悬停抢占、Slash 菜单错误态保底栏与查词重置滚动、Skill 目录隔离与指数退避", async () => {
+  const [tooltipMod, autocompleteMod] = await Promise.all([getTooltipMod(), getAutocompleteMod()]);
   // 1) Tooltip 固定态防其他悬停抢占
   assert.equal(typeof tooltipMod.canOpenHoverTooltip, "function", "Tooltip 须导出 canOpenHoverTooltip 守卫");
   assert.equal(typeof tooltipMod.registerPinnedTooltipId, "function", "Tooltip 须导出 registerPinnedTooltipId");
@@ -5491,6 +6037,7 @@ test("LP-0217：冷启动命中新鲜 Skill 磁盘缓存通知已打开菜单，
   assert.equal(notified[0].scopeKey, cwdKey);
 
   // 2) 光标在两处相同 /open 之间跳转（start 改变）重置高亮索引为 0
+  const autocompleteMod = await getAutocompleteMod();
   assert.equal(typeof autocompleteMod.buildAutocompleteQuerySegmentKey, "function", "ComposerAutocompleteMenu 须导出 buildAutocompleteQuerySegmentKey");
   const seg1 = autocompleteMod.buildAutocompleteQuerySegmentKey({ trigger: "/", query: "open", raw: "/open", start: 0, end: 5 });
   const seg2 = autocompleteMod.buildAutocompleteQuerySegmentKey({ trigger: "/", query: "open", raw: "/open", start: 6, end: 11 });
@@ -5589,6 +6136,7 @@ test("LP-0219：Skill 持久化缓存 SWR、盘符归一化、projectless 别名
   assert.equal(ambiguous, null, "多实例 Claude 未知会话归属时不得猜测默认实例");
 
   // 5) 冷加载时即使底部有命令仍显示「正在读取 Skill…」，有 Skill 缓存时零加载占位
+  const autocompleteMod = await getAutocompleteMod();
   const coldWithFooter = autocompleteMod.resolveSlashMenuDisplayState({
     isSlash: true,
     slashErrorMessage: "",
@@ -5795,7 +6343,8 @@ test("LP-0221：目录资源内存缓存防慢盘回滚、驱逐代次拦截迟�
 });
 
 // 对应 C7-0066 & C7-0078 规范回归
-test("LP-0369：Tooltip 侧边 6px 定位与固定防抢占、Slash 菜单冷加载/错误态顶部展示且底部命令不收缩", () => {
+test("LP-0369：Tooltip 侧边 6px 定位与固定防抢占、Slash 菜单冷加载/错误态顶部展示且底部命令不收缩", async () => {
+  const [tooltipMod, autocompleteMod] = await Promise.all([getTooltipMod(), getAutocompleteMod()]);
   assert.equal(tooltipMod.HOVER_POPUP_DELAY_MS, 300);
   const pt = tooltipMod.resolveSideTooltipPoint(
     { pointerType: "mouse", clientX: 204, clientY: 226 },
@@ -6148,7 +6697,7 @@ test("LP-0213：Antigravity 原生目标能力按会话和项目隔离、设置�
 
   // 3) C2-1052：常规设置「会话缓存数」默认 4、1～20 钳位、非法值回退 4、本端持久化且恢复默认外观不重置
   const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
-  const origLocalStorage = globalThis.localStorage;
+  const restoreCacheLimitStorage = saveGlobalProps("localStorage");
   const disk = new Map();
   globalThis.localStorage = {
     getItem: k => (disk.has(k) ? disk.get(k) : null),
@@ -6173,7 +6722,7 @@ test("LP-0213：Antigravity 原生目标能力按会话和项目隔离、设置�
     assert.equal(themeMod.localAppearance(parsed).liveThreadCacheLimit, 8, "应写入本端持久化外观对象");
     assert.equal(themeMod.defaultAppearance().liveThreadCacheLimit, 4, "默认外观配置应与默认会话缓存数一致");
   } finally {
-    globalThis.localStorage = origLocalStorage;
+    restoreCacheLimitStorage();
   }
 });
 
@@ -6427,8 +6976,7 @@ test("LP-0211：手机端显示模型多选触发器全宽覆盖（C2-0976）与
 });
 
 test("LP-0701：Antigravity 退出登录（含退出期间切换其他实例）无条件清除内存热缓存与 IDB 持久快照防旧邮箱闪现（对照 instance-settings-cache.js:190-225）", async () => {
-  const origWindow = globalThis.window;
-  const origDocument = globalThis.document;
+  const restoreLp0701Globals = saveGlobalProps("window", "document");
   globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
   globalThis.document = { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} };
 
@@ -6687,30 +7235,193 @@ test("LP-0701：Antigravity 退出登录（含退出期间切换其他实例）�
     assert.equal(refreshCalls[0].opts.keepRecord?.connection?.email, null);
   } finally {
     authHarness.unmount();
-    globalThis.window = origWindow;
-    globalThis.document = origDocument;
+    restoreLp0701Globals();
   }
 });
 
-test("[LP-0434] Android 通知操作在途时禁用左侧通知导航入口并拦截切走重入并发读取", () => {
-  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
-  const navSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx"), "utf8");
-  assert.match(notifSrc, /subscribeAndroidNotificationBusy|getAndroidNotificationOpsCount/, "LP-0434：通知页须暴露模块级在途操作计数与订阅");
-  assert.match(navSrc, /notificationsBusy/, "LP-0434：SettingsNavSidebar 须在通知操作在途时禁用通知导航项");
+test("[LP-0434] Android 通知操作在途时禁用左侧通知导航入口并拦截切走重入并发读取", async () => {
+  let resolveRead;
+  let readCalls = 0;
+  // 复用同一模块实例验证模块级 activeAndroidNotificationOps 在途防重入
+  const stateful = await loadStatefulTsxModule(
+    "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx",
+    ["AndroidNotificationsSection", "getAndroidNotificationOpsCount", "subscribeAndroidNotificationBusy"],
+    { normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications },
+  );
+  const busySnapshots = [];
+  const unsubBusy = stateful.mod.subscribeAndroidNotificationBusy(() => {
+    busySnapshots.push(stateful.mod.getAndroidNotificationOpsCount());
+  });
+  const bridge = createAndroidNotifBridge({
+    read: () => {
+      readCalls += 1;
+      return new Promise(resolve => {
+        resolveRead = resolve;
+      });
+    },
+  });
+  let runner1 = null;
+  let runner2 = null;
+  try {
+    runner1 = stateful.current();
+    runner1.render(stateful.mod.AndroidNotificationsSection, { bridge });
+    assert.equal(readCalls, 1, "首次进入通知页须发起 1 次读取");
+    assert.equal(stateful.mod.getAndroidNotificationOpsCount(), 1, "读取在途时模块级操作计数须为 1");
+    assert.ok(busySnapshots.includes(1), "在途计数变更须通知 subscribeAndroidNotificationBusy 订阅方");
+
+    // 模拟切走卸载后立即重入挂载（共享同一模块级 activeAndroidNotificationOps）
+    runner1.unmount();
+    runner2 = stateful.mountNew();
+    runner2.render(stateful.mod.AndroidNotificationsSection, { bridge });
+    assert.equal(readCalls, 1, "LP-0434：在途通知操作期间切走重入不得发起并发 read()");
+
+    const navModUi = await loadTsxModuleExports("apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx", ["SettingsNavSidebar"], {
+      Button: "Button",
+      Icon: "Icon",
+      getSettingsPageAvailability: navMod.getSettingsPageAvailability,
+    });
+    const navContext = { isAndroidContainer: true, connected: true, fromLogin: false, capabilities: {} };
+    const groups = navMod.getVisibleSettingsNavGroups(navContext);
+    const busyNavTree = navModUi.SettingsNavSidebar({
+      groups,
+      currentPage: "general",
+      navContext,
+      fromLogin: false,
+      showBackAction: false,
+      mobileOverlay: false,
+      notificationsBusy: true,
+      onSelectPage: () => {},
+      onPreloadPage: () => {},
+      onRequestBack: () => {},
+    });
+    const idleNavTree = navModUi.SettingsNavSidebar({
+      groups,
+      currentPage: "general",
+      navContext,
+      fromLogin: false,
+      showBackAction: false,
+      mobileOverlay: false,
+      notificationsBusy: false,
+      onSelectPage: () => {},
+      onPreloadPage: () => {},
+      onRequestBack: () => {},
+    });
+    assert.equal(findTreeNodes(busyNavTree, n => n.type === "button" && n.props?.["data-settings-page"] === "notifications")[0]?.props.disabled, true);
+    assert.equal(findTreeNodes(idleNavTree, n => n.type === "button" && n.props?.["data-settings-page"] === "notifications")[0]?.props.disabled, false);
+
+    resolveRead({ supported: true, permission: "granted", delivery: "connected", message: "" });
+    await new Promise(r => setImmediate(r));
+    assert.equal(stateful.mod.getAndroidNotificationOpsCount(), 0, "请求完成后操作计数须归零");
+  } finally {
+    unsubBusy();
+    runner2?.unmount();
+    runner1?.unmount();
+  }
 });
 
-test("[LP-0435] 通知未知错误统一回退「请稍后重试。」不透传原 message，推送摘要覆盖陈旧错误态", () => {
-  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
-  const fnIdx = notifSrc.indexOf("function formatNotificationError");
-  const fnBlock = notifSrc.slice(fnIdx, fnIdx + 420);
-  assert.doesNotMatch(fnBlock, /error\.message/, "LP-0435：未知错误不得透传原始 error.message");
-  const subIdx = notifSrc.indexOf("bridge.platform.androidNotifications.subscribe");
-  assert.match(notifSrc.slice(subIdx, subIdx + 360), /setFeedback\(\{\s*text:\s*""/, "LP-0435：收到原生推送摘要须清空陈旧错误反馈");
+test("[LP-0435] 通知未知错误统一回退「请稍后重试。」不透传原 message，推送摘要覆盖陈旧错误态", async () => {
+  let pushNative = null;
+  const androidHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx", {
+    __exports: ["AndroidNotificationsSection"],
+    normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications,
+  });
+  let readImpl = async () => {
+    throw new Error("INTERNAL_SECRET_STACK_DETAIL_123");
+  };
+  const bridge = createAndroidNotifBridge({
+    read: () => readImpl(),
+    subscribe: fn => {
+      pushNative = fn;
+      return () => {
+        pushNative = null;
+      };
+    },
+  });
+  try {
+    androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge });
+    await new Promise(r => setImmediate(r));
+    const errTree = expandTree(androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge }));
+    const errText = collectTreeText(errTree);
+    assert.ok(errText.includes("请稍后重试。"), "未知错误须回退「请稍后重试。」");
+    assert.equal(errText.includes("INTERNAL_SECRET_STACK_DETAIL_123"), false, "LP-0435：未知错误不得透传原始 error.message");
+
+    assert.equal(typeof pushNative, "function", "应订阅 androidNotifications.subscribe");
+    pushNative({
+      supported: true,
+      permission: "granted",
+      delivery: "connected",
+      message: "",
+      settings: { enabled: true, approval: true, question: true, completed: true, failed: false },
+    });
+    const recoveredTree = expandTree(androidHarness.render(androidHarness.mod.AndroidNotificationsSection, { bridge }));
+    assert.equal(findTreeNodes(recoveredTree, n => n.props?.role === "alert").length, 0, "LP-0435：收到原生推送摘要须清空陈旧错误反馈");
+    const statusText = collectTreeText(findTreeNodes(recoveredTree, n => n.type === "p" && n.props?.role === "status")[0]);
+    assert.ok(statusText.includes("系统通知权限已开启") && statusText.includes("通知连接已建立"), "推送摘要应覆盖错误态并展示最新状态");
+  } finally {
+    androidHarness.unmount();
+  }
+
+  const codeHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx", {
+    __exports: ["AndroidNotificationsSection"],
+    normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications,
+  });
+  try {
+    readImpl = async () => {
+      throw Object.assign(new Error("raw-timeout"), { code: "timeout" });
+    };
+    codeHarness.render(codeHarness.mod.AndroidNotificationsSection, { bridge });
+    await new Promise(r => setImmediate(r));
+    const timeoutText = collectTreeText(expandTree(codeHarness.render(codeHarness.mod.AndroidNotificationsSection, { bridge })));
+    assert.ok(timeoutText.includes("请更新 App 后重试。"), "timeout 错误码应提示更新 App");
+    assert.equal(timeoutText.includes("raw-timeout"), false);
+  } finally {
+    codeHarness.unmount();
+  }
 });
 
-test("[LP-0665] 「显示此实例」开关 aria-label 有当前实例时包含实例名", () => {
-  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
-  assert.match(rowSrc, /显示此实例：\$\{/, "LP-0665：显示此实例开关 aria-label 须拼接当前实例名");
+test("[LP-0665] 「显示此实例」开关 aria-label 有当前实例时包含实例名", async () => {
+  const headerHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx", {
+    __exports: ["InstanceHeaderCard"],
+    maskAccountEmail,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+  });
+  const baseProps = {
+    instances: [{ id: "codex:wsl-us", label: "Codex · WSL", backend: "codex", installed: true }],
+    selectedId: "codex:wsl-us",
+    record: null,
+    loadingSkeleton: false,
+    controlsLocked: false,
+    isUninstalled: false,
+    isDisplayed: true,
+    displaySwitchDisabled: false,
+    loginOp: { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false },
+    canOpenDesktopApi: true,
+    canOperateIdentity: true,
+    emailRevealed: false,
+    onSelectInstance: () => {},
+    onToggleDisplay: () => {},
+    onToggleEmailRevealed: () => {},
+    onOpenApiSettings: () => {},
+    onStartLogin: () => {},
+    onStartLogout: () => {},
+  };
+  const withInstTree = expandTree(
+    headerHarness.render(headerHarness.mod.InstanceHeaderCard, {
+      ...baseProps,
+      currentInstance: { id: "codex:wsl-us", label: "Codex · WSL", backend: "codex", installed: true },
+    }),
+  );
+  const withInstSwitch = findTreeNodes(withInstTree, n => n.type === headerHarness.env.Switch && n.props.id === "settings-general-display")[0];
+  assert.equal(withInstSwitch?.props["aria-label"], "显示此实例：Codex · WSL");
+
+  const withoutInstTree = expandTree(
+    headerHarness.render(headerHarness.mod.InstanceHeaderCard, {
+      ...baseProps,
+      currentInstance: null,
+    }),
+  );
+  const withoutInstSwitch = findTreeNodes(withoutInstTree, n => n.type === headerHarness.env.Switch && n.props.id === "settings-general-display")[0];
+  assert.equal(withoutInstSwitch?.props["aria-label"], "显示此实例");
 });
 
 test("[LP-0686] ConversationNamingSection 底栏按钮补传空闲与忙碌态 aria-label", () => {
@@ -6730,9 +7441,76 @@ test("[LP-0711] InstanceSelectField 不可用占位选项描述须包含「暂�
   );
 });
 
-test("[LP-0719] InstructionsSection 切页重进后保留含草稿的不可用原实例并恢复草稿与提示", () => {
-  const instrSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx"), "utf8");
-  assert.match(instrSrc, /lastSelectedInstructionByScope/, "LP-0719：InstructionsSection 须按 scope 记忆选中实例防止切页重进丢失原实例与草稿");
+test("[LP-0719] InstructionsSection 切页重进后保留含草稿的不可用原实例并恢复草稿与提示", async () => {
+  configAdapterMod.clearAllInstructionDrafts();
+  const scope = "scope-lp0719-reenter";
+  const stateful = await loadStatefulTsxModule("apps/elves-workspace/src/pages/settings/agents/InstructionsSection.tsx", ["InstructionsSection"], {
+    deleteInstructionDraft: configAdapterMod.deleteInstructionDraft,
+    getInstructionDraft: configAdapterMod.getInstructionDraft,
+    hasInstructionDraft: configAdapterMod.hasInstructionDraft,
+    normalizeInstructionText: configAdapterMod.normalizeInstructionText,
+    setInstructionDraft: configAdapterMod.setInstructionDraft,
+    isAbortError: httpClientMod.isAbortError,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+    sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+  });
+  const makeBridge = () => ({
+    platform: {
+      isConnected: () => true,
+      readOnly: () => false,
+      authorizationScope: () => scope,
+      nativeConnectionVersion: () => 1,
+      capabilities: {},
+    },
+    sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+  });
+  let envList = [
+    { id: "codex:wsl-draft", backend: "codex", label: "Codex WSL", environmentId: "wsl:u1", installed: true },
+    { id: "codex:local", backend: "codex", label: "Codex 本机", environmentId: "local", installed: true },
+  ];
+  const makeAdapters = () => ({
+    instance: { readEnvironments: async () => ({ environments: [], instances: envList }) },
+    config: {
+      invalidateInstance: () => {},
+      peekInstructions: () => null,
+      readInstructions: async id => ({
+        instanceId: id,
+        path: "~/.codex/AGENTS.md",
+        content: "server baseline",
+        lineEnding: "lf",
+        revision: "rev-1",
+        readOnly: false,
+      }),
+    },
+  });
+  const props = { runtimeBridge: makeBridge(), adapters: makeAdapters(), active: true, preferredInstanceId: "codex:wsl-draft" };
+  let runner = stateful.current();
+  try {
+    runner.render(stateful.mod.InstructionsSection, props);
+    await new Promise(r => setImmediate(r));
+    let tree = expandTree(runner.render(stateful.mod.InstructionsSection, props));
+    const select1 = findTreeNodes(tree, n => n.type === stateful.env.InstanceSelectField)[0];
+    assert.equal(select1?.props.value, "codex:wsl-draft", "首轮应先选中 codex:wsl-draft");
+    const ta1 = findTreeNodes(tree, n => n.type === stateful.env.Textarea && n.props.id === "instruction-content")[0];
+    ta1.props.onChange({ target: { value: "unsaved wsl draft" } });
+    runner.render(stateful.mod.InstructionsSection, props);
+    runner.unmount();
+
+    envList = [{ id: "codex:local", backend: "codex", label: "Codex 本机", environmentId: "local", installed: true }];
+    runner = stateful.mountNew();
+    const props2 = { runtimeBridge: makeBridge(), adapters: makeAdapters(), active: true, preferredInstanceId: "codex:local" };
+    runner.render(stateful.mod.InstructionsSection, props2);
+    await new Promise(r => setImmediate(r));
+    tree = expandTree(runner.render(stateful.mod.InstructionsSection, props2));
+    const selectNode = findTreeNodes(tree, n => n.type === stateful.env.InstanceSelectField)[0];
+    const ta2 = findTreeNodes(tree, n => n.type === stateful.env.Textarea && n.props.id === "instruction-content")[0];
+    assert.equal(selectNode?.props.value, "codex:wsl-draft", "LP-0719：切页重进后必须保留含草稿的不可用原实例");
+    assert.equal(ta2?.props.value, "unsaved wsl draft", "LP-0719：切页重进后必须恢复未保存草稿正文");
+    assert.ok(collectTreeText(tree).includes("所选实例暂不可用，草稿已保留。"), "LP-0719：切页重进后须提示草稿已保留");
+  } finally {
+    runner.unmount();
+    configAdapterMod.clearAllInstructionDrafts();
+  }
 });
 
 test("[LP-0809] SettingsPromptDialog 校验文案、常态空状态行与 saving 态「正在保存…」对齐旧版", () => {
@@ -6752,107 +7530,351 @@ test("[LP-0725] normalizeSkillsMatrixResponse 收到 HTTP 200 { ok: false } 时�
   assert.throws(() => mod.normalizeSkillsMatrixResponse({ ok: false, error: "磁盘不可读" }), /读取统一 Skills 配置失败|磁盘不可读/);
 });
 
-test("[LP-0833] TooltipProvider 默认 timeout=0 防止相邻按钮跳过 300ms 延迟，且 Tooltip.tsx 保持稳定 ref 与 Hook 顺序", () => {
-  const tipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
-  assert.match(tipSrc, /timeout\s*=\s*0/, "LP-0833：TooltipProvider 默认 timeout 须为 0 以防相邻按钮跳过 300ms 延迟");
-  assert.match(tipSrc, /assignTooltipTriggerRef\s*=\s*useCallback/, "红线保护：必须保留 useCallback 稳定 trigger ref");
+test("[LP-0833] TooltipProvider 默认 timeout=0 防止相邻按钮跳过 300ms 延迟，且 Tooltip.tsx 保持稳定 ref 与 Hook 顺序", async () => {
+  const providerSentinel = Symbol("BaseTooltip.Provider");
+  const tipMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Tooltip.tsx", ["TooltipProvider"], {
+    BaseTooltip: { Provider: providerSentinel },
+  });
+  const defaultEl = tipMod.TooltipProvider({ children: null });
+  assert.equal(defaultEl?.type, providerSentinel, "TooltipProvider 须渲染 BaseTooltip.Provider");
+  assert.equal(defaultEl?.props?.timeout, 0, "LP-0833：TooltipProvider 默认 timeout 须为 0 以防相邻按钮跳过 300ms 延迟");
+  assert.equal(defaultEl?.props?.delay, 300, "默认悬停延迟须为 300ms");
+  const clampedEl = tipMod.TooltipProvider({ children: null, delay: 50 });
+  assert.equal(clampedEl?.props?.delay, 300, "低于 300ms 的悬停延迟须被钳位为 300ms");
+
+  const tipAst = parseSourceAst("packages/elves-ui/src/primitives/Tooltip.tsx");
+  let usesStableCallback = false;
+  walkAst(tipAst.program, node => {
+    if (
+      node.type === "VariableDeclarator" &&
+      node.id?.type === "Identifier" &&
+      node.id.name === "assignTooltipTriggerRef" &&
+      node.init?.type === "CallExpression" &&
+      node.init.callee?.type === "Identifier" &&
+      node.init.callee.name === "useCallback"
+    ) {
+      usesStableCallback = true;
+    }
+  });
+  assert.ok(usesStableCallback, "红线保护：必须保留 useCallback 稳定 trigger ref");
 });
 
-test("[LP-0834] 富文本固定说明在 scroll/resize/blur 无条件关闭且编辑 Skill 按钮 Tooltip 延迟 >= 350ms", () => {
-  const tipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
-  const matrixSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx"), "utf8");
-  assert.match(tipSrc, /dismissOnViewportChange\?:\s*boolean/, "LP-0834：TooltipProps 须支持 dismissOnViewportChange 控制富文本固定提示在视口变化/失焦时关闭");
-  assert.match(matrixSrc, /pinOnClick\s+dismissOnViewportChange/, "LP-0834：ExtensionMatrixShell 富文本说明须开启 dismissOnViewportChange");
-  assert.match(matrixSrc, /<Tooltip\s+delay=\{350\}\s+content=\{tip\}>/, "LP-0834：编辑 Skill 按钮 Tooltip 须显式设置 delay={350}");
+test("[LP-0834] 富文本固定说明在 scroll/resize/blur 无条件关闭且编辑 Skill 按钮 Tooltip 延迟 >= 350ms", async () => {
+  const restoreLp0834Globals = saveGlobalProps("window", "document");
+  const { mockWindow, mockDocument } = createMemoryWindowDocumentEnv();
+  globalThis.window = mockWindow;
+  globalThis.document = mockDocument;
+  try {
+    const baseTooltipStub = {
+      Root: props => ({ type: "Root", props }),
+      Trigger: props => ({ type: "Trigger", props }),
+      Portal: props => ({ type: "Portal", props }),
+      Positioner: props => ({ type: "Positioner", props }),
+      Popup: props => ({ type: "Popup", props }),
+    };
+    const tipHarness = await createNodeTsxHarness("packages/elves-ui/src/primitives/Tooltip.tsx", {
+      __exports: ["Tooltip"],
+      BaseTooltip: baseTooltipStub,
+      BasePopover: baseTooltipStub,
+      useId: () => "pin-tip-1",
+      useOverlayZIndex: () => ({ tooltip: "z-50" }),
+      useOverlayRegistration: () => {},
+      isValidElement: node => Boolean(node && typeof node === "object" && "type" in node && "props" in node),
+      cloneElement: (el, patch = {}) => ({ ...el, props: { ...(el.props || {}), ...patch } }),
+    });
+    const events = [];
+    const baseProps = {
+      content: "rich content",
+      pinOnClick: true,
+      dismissOnViewportChange: true,
+      onOpenChange: next => events.push(next),
+      children: { type: "button", props: {} },
+    };
+    for (const triggerDismiss of [
+      () => mockDocument.dispatch("scroll", { target: {} }),
+      () => mockWindow.dispatch("resize"),
+      () => mockWindow.dispatch("blur"),
+    ]) {
+      events.length = 0;
+      const tree = tipHarness.render(tipHarness.mod.Tooltip, baseProps);
+      tree.props.children[0].props.render.props.onClick({});
+      tipHarness.render(tipHarness.mod.Tooltip, baseProps);
+      triggerDismiss();
+      tipHarness.render(tipHarness.mod.Tooltip, baseProps);
+      assert.equal(events.at(-1), false, "LP-0834：dismissOnViewportChange=true 时视口变化/失焦必须关闭固定说明");
+    }
+
+    const defaultProps = { ...baseProps, dismissOnViewportChange: false };
+    events.length = 0;
+    const defaultTree = tipHarness.render(tipHarness.mod.Tooltip, defaultProps);
+    defaultTree.props.children[0].props.render.props.onClick({});
+    tipHarness.render(tipHarness.mod.Tooltip, defaultProps);
+    mockWindow.dispatch("blur");
+    tipHarness.render(tipHarness.mod.Tooltip, defaultProps);
+    assert.notEqual(events.at(-1), false, "默认 dismissOnViewportChange=false 时 window blur 不得误关事件行固定提示");
+    tipHarness.unmount();
+  } finally {
+    restoreLp0834Globals();
+  }
+
+  const matrixAst = parseSourceAst("apps/elves-workspace/src/pages/settings/extensions/ExtensionMatrixShell.tsx");
+  const tooltips = collectJsxElements(matrixAst.program, "Tooltip");
+  assert.ok(
+    tooltips.some(el => getJsxAttr(el.openingElement, "pinOnClick") && getJsxAttr(el.openingElement, "dismissOnViewportChange")),
+    "LP-0834：ExtensionMatrixShell 富文本说明须开启 pinOnClick 与 dismissOnViewportChange",
+  );
+  const editTip = tooltips.find(el => {
+    const contentAttr = getJsxAttr(el.openingElement, "content");
+    return (
+      contentAttr?.value?.type === "JSXExpressionContainer" &&
+      contentAttr.value.expression?.type === "Identifier" &&
+      contentAttr.value.expression.name === "tip"
+    );
+  });
+  assert.ok(editTip, "应定位到编辑 Skill 按钮所在 Tooltip");
+  assert.ok((getNumericAttrValue(getJsxAttr(editTip.openingElement, "delay")) ?? 0) >= 350, "LP-0834：编辑 Skill 按钮 Tooltip 延迟必须 >= 350ms");
 });
 
-test("Android 设备工具：app.js 诊断会话契约匹配 diagnostics.js，诊断日志/通知事件窄屏堆叠且设置滚动区安全区置外边界", () => {
-  const appSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/app.js"), "utf8");
-  assert.match(
-    appSrc,
-    /getSession:\s*\(\)\s*=>\s*\(activeDeviceId\s*\?\s*\{\s*device:\s*\{\s*id:\s*activeDeviceId\s*\}\s*\}\s*:\s*null\)/,
-    "app.js configureAndroidDiagnostics.getSession 必须返回 { device: { id } }，匹配 diagnostics.js::getSession()?.device?.id",
-  );
-  assert.doesNotMatch(appSrc, /getSession:\s*\(\)\s*=>\s*\(\{\s*deviceId:\s*activeDeviceId\s*\}\)/, "不得再使用错误的 deviceId 扁平字段");
-  assert.match(appSrc, /payload\?\.message/, "诊断上传失败时应透出服务端 ApiError.message");
+test("Android 设备工具：app.js 诊断会话契约匹配 diagnostics.js，诊断日志/通知事件窄屏堆叠且设置滚动区安全区置外边界", async () => {
+  const appAst = parseSourceAst("assets/harness/app.js");
+  let configArg = null;
+  walkAst(appAst.program, node => {
+    if (
+      node.type === "CallExpression" &&
+      node.callee?.type === "MemberExpression" &&
+      node.callee.property?.name === "configureAndroidDiagnostics" &&
+      node.arguments?.[0]?.type === "ObjectExpression"
+    ) {
+      configArg = node.arguments[0];
+    }
+  });
+  assert.ok(configArg, "assets/harness/app.js 应调用 configureAndroidDiagnostics({...})");
+  const getSessionProp = configArg.properties.find(p => p.key?.name === "getSession");
+  const uploadProp = configArg.properties.find(p => p.key?.name === "upload");
+  assert.ok(getSessionProp && uploadProp, "configureAndroidDiagnostics 必须提供 getSession 与 upload");
+  let hasDeviceIdShape = false;
+  let hasFlatDeviceId = false;
+  walkAst(getSessionProp.value, node => {
+    if (node.type === "ObjectExpression") {
+      if (node.properties.some(p => p.key?.name === "deviceId")) hasFlatDeviceId = true;
+      const devProp = node.properties.find(p => p.key?.name === "device");
+      if (devProp?.value?.type === "ObjectExpression" && devProp.value.properties.some(p => p.key?.name === "id")) hasDeviceIdShape = true;
+    }
+  });
+  assert.ok(hasDeviceIdShape, "getSession 必须返回 { device: { id } }");
+  assert.equal(hasFlatDeviceId, false, "不得再使用错误的 deviceId 扁平字段");
+  assert.ok(appAst.src.slice(uploadProp.start, uploadProp.end).includes("payload?.message"), "诊断上传失败时应透出服务端 ApiError.message");
 
-  const diagSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidDiagnosticsSection.tsx"), "utf8");
-  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
-  const pageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/SettingsPage.tsx"), "utf8");
+  const diagHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/android/AndroidDiagnosticsSection.tsx", {
+    __exports: ["AndroidDiagnosticsSection"],
+  });
+  const diagBridge = {
+    platform: {
+      isAndroidContainer: true,
+      isConnected: () => true,
+      readOnly: () => false,
+      androidDiagnostics: { diagnosticsVersion: async () => 1, sendDiagnostics: async () => {}, exportDiagnostics: async () => {} },
+    },
+  };
+  diagHarness.render(diagHarness.mod.AndroidDiagnosticsSection, { bridge: diagBridge });
+  await new Promise(r => setImmediate(r));
+  const diagTree = expandTree(diagHarness.render(diagHarness.mod.AndroidDiagnosticsSection, { bridge: diagBridge }));
+  const diagRoot = findTreeNodes(diagTree, n => n.props?.["data-testid"] === "settings-section-android-diagnostics")[0];
+  const diagRow = findTreeNodes(diagTree, n => n.type === diagHarness.env.SettingRow && n.props?.title === "运行日志")[0];
+  assert.equal(diagRow?.props.stackOnNarrow, true, "诊断日志双按钮行在窄屏须上下堆叠");
+  assert.match(diagRow?.props.controlClassName ?? "", /\bmax-\[760px\]:justify-end\b/, "诊断日志双按钮行在窄屏须右对齐");
+  assert.doesNotMatch(diagRoot?.props.className ?? "", /\bgap-6\b/, "诊断日志根节点不得叠加 gap-6");
+  diagHarness.unmount();
 
-  assert.match(
-    diagSrc,
-    /<SettingRow[\s\S]{0,220}title="运行日志"[\s\S]{0,220}stackOnNarrow[\s\S]{0,120}controlClassName="max-\[760px\]:justify-end"/,
-    "诊断日志双按钮行在窄屏须上下堆叠并右对齐，防挤成单字竖条",
-  );
-  assert.doesNotMatch(diagSrc, /settings-section-android-diagnostics"[\s\S]{0,80}gap-6/, "诊断日志根节点不得叠加 gap-6 与 header mb-9/mb-8");
+  const notifHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx", {
+    __exports: ["AndroidNotificationsSection"],
+    normalizeSharedNotifications: sharedModelMod.normalizeSharedNotifications,
+  });
+  const notifBridge = createAndroidNotifBridge();
+  notifHarness.render(notifHarness.mod.AndroidNotificationsSection, { bridge: notifBridge });
+  await new Promise(r => setImmediate(r));
+  const notifTree = expandTree(notifHarness.render(notifHarness.mod.AndroidNotificationsSection, { bridge: notifBridge }));
+  const notifRoot = findTreeNodes(notifTree, n => n.props?.["data-testid"] === "settings-section-android-notifications")[0];
+  const notifRow = findTreeNodes(notifTree, n => n.type === notifHarness.env.SettingRow && n.props?.title === "系统通知权限")[0];
+  assert.equal(notifRow?.props.stackOnNarrow, true, "通知事件系统通知权限双按钮行在窄屏须上下堆叠");
+  assert.match(notifRow?.props.controlClassName ?? "", /\bmax-\[760px\]:justify-end\b/, "通知事件系统通知权限双按钮行在窄屏须右对齐");
+  assert.doesNotMatch(notifRoot?.props.className ?? "", /\bgap-6\b/, "通知事件根节点不得叠加 gap-6");
+  notifHarness.unmount();
 
-  assert.match(
-    notifSrc,
-    /<SettingRow[\s\S]{0,320}title="系统通知权限"[\s\S]{0,320}stackOnNarrow[\s\S]{0,120}controlClassName="max-\[760px\]:justify-end"/,
-    "通知事件系统通知权限双按钮行在窄屏须上下堆叠并右对齐，防竖排与按钮遮挡徽章",
-  );
-  assert.doesNotMatch(notifSrc, /settings-section-android-notifications"[\s\S]{0,80}gap-6/, "通知事件根节点不得叠加 gap-6 与 header mb-3.5/mb-2.5");
-
-  assert.match(
-    pageSrc,
-    /data-testid="settings-content-scroll"[\s\S]{0,400}mt-\[var\(--safe-area-top,0px\)\][\s\S]{0,160}mb-\[var\(--safe-area-bottom,0px\)\]/,
-    "设置页滚动容器安全区须落在容器外边界 margin 上，防止滚动时文字穿透 Android 状态栏",
-  );
+  const pageHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", createSettingsPageHarnessGlobals(navMod));
+  const pageTree = pageHarness.render(pageHarness.mod.SettingsPage, {
+    initialPage: "general",
+    runtimeBridge: {
+      platform: { isAndroidContainer: true, isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-safe-area", capabilities: {} },
+      sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+      hostActions: {},
+    },
+    adapters: {
+      instance: { readInstanceSettings: async () => ({}), readEnvironments: async () => ({ environments: [], types: [], instances: [] }) },
+      config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
+      extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
+      shared: { readConversationNamingDefaults: async () => ({}) },
+    },
+  });
+  const scrollNode = findTreeNodes(pageTree, n => n.props?.["data-testid"] === "settings-content-scroll")[0];
+  assert.match(scrollNode?.props.className ?? "", /\bmt-\[var\(--safe-area-top,0px\)\]\b/, "滚动容器顶部安全区须为外边界 mt");
+  assert.match(scrollNode?.props.className ?? "", /\bmb-\[var\(--safe-area-bottom,0px\)\]\b/, "滚动容器底部安全区须为外边界 mb");
+  pageHarness.unmount();
 });
 
-test("会话实例设置页稳定性：目录初始化不随 selectedInstanceId 重跑、同实例刷新保留原记录、settingsRuntimeBridge 不随无关 authState 重建", () => {
-  const cardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx"), "utf8");
-  const sectionSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
-  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+test("会话实例设置页稳定性：目录初始化不随 selectedInstanceId 重跑、同实例刷新保留原记录、settingsRuntimeBridge 不随无关 authState 重建", async () => {
+  let nonForceEnvReads = 0;
+  const runtimeHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx", {
+    __exports: ["useInstanceCatalogSync"],
+    isAbortError: httpClientMod.isAbortError,
+    toSettingsApiError: httpClientMod.toSettingsApiError,
+    applySharedPreferencesToInstances: instAdapterMod.applySharedPreferencesToInstances,
+    extractInstanceDisplayPreferences: instAdapterMod.extractInstanceDisplayPreferences,
+    formatRelativeCheckTime: instModelMod.formatRelativeCheckTime,
+    formatVersionText: instModelMod.formatVersionText,
+    sortInstancesForSettings: instModelMod.sortInstancesForSettings,
+    splitExecutablePath: instModelMod.splitExecutablePath,
+    DEFAULT_LOGIN_OP: { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false },
+    isLoginOpBusyPhase: () => false,
+  });
+  const refs = {
+    catalogSyncSeqRef: { current: 0 },
+    instancesRef: { current: [] },
+    mountedRef: { current: true },
+    selectedIdRef: { current: "" },
+    userSelectedRef: { current: false },
+    recordRef: { current: null },
+  };
+  const sharedBridge = {
+    platform: { isConnected: () => true, authorizationScope: () => "scope-cat-sync" },
+    sharedSettings: { getSnapshot: () => ({ settings: {} }), subscribe: () => () => {} },
+  };
+  const sharedAdapter = {
+    readEnvironments: async force => {
+      if (!force) nonForceEnvReads += 1;
+      return { instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true }] };
+    },
+  };
+  const noop = () => {};
+  const busyFlags = { saving: false, loading: false, detecting: false, resettingMemories: false };
+  const Host = ({ selectedInstanceId }) => {
+    runtimeHarness.mod.useInstanceCatalogSync({
+      runtimeBridge: sharedBridge,
+      instanceAdapter: sharedAdapter,
+      scope: "scope-cat-sync",
+      active: true,
+      suspended: false,
+      selectedInstanceId,
+      refs,
+      runtimeOpsRef: { current: {} },
+      loginOpsRef: { current: {} },
+      busyFlags,
+      setInstances: noop,
+      setRecord: noop,
+      setDisplayOverrides: noop,
+      patchIo: noop,
+      applySelectedId: noop,
+      triggerRefresh: noop,
+    });
+    return null;
+  };
+  try {
+    runtimeHarness.render(Host, { selectedInstanceId: "" });
+    await new Promise(r => setImmediate(r));
+    assert.equal(nonForceEnvReads, 1, "首次挂载应执行 1 次初始化 readEnvironments(false)");
+    runtimeHarness.render(Host, { selectedInstanceId: "codex:local" });
+    await new Promise(r => setImmediate(r));
+    assert.equal(nonForceEnvReads, 1, "变更 selectedInstanceId 重渲染不得重跑 init() 触发二次 readEnvironments(false)");
+  } finally {
+    runtimeHarness.unmount();
+  }
 
-  const initBlockStart = cardSrc.indexOf("export function useInstanceCatalogSync");
-  const initBlock = cardSrc.slice(initBlockStart, cardSrc.indexOf("useEffect(() => {\n    return runtimeBridge.sharedSettings.subscribe", initBlockStart));
-  assert.match(initBlock, /selectedInstanceIdPropRef\.current\s*\|\|\s*refs\.selectedIdRef\.current/, "init() 应经 ref 读取初始 selectedInstanceId");
-  const depsMatch = initBlock.match(/void init\(\);[\s\S]*?\},\s*\[([^\]]+)\]\);/);
-  assert.ok(depsMatch, "应定位到 useInstanceCatalogSync init() useEffect 依赖数组");
-  assert.doesNotMatch(depsMatch[1], /\bselectedInstanceId\b/, "init() 依赖数组不得包含 selectedInstanceId，避免首次选中或切实例重跑 init()");
+  const sectionAst = parseSourceAst("apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx");
+  let hasCatalogBusyMemo = false;
+  let hasSameInstanceFallback = false;
+  let hasChangedGuard = false;
+  walkAst(sectionAst.program, node => {
+    if (
+      node.type === "VariableDeclarator" &&
+      node.id?.type === "Identifier" &&
+      node.id.name === "catalogBusyFlags" &&
+      node.init?.type === "CallExpression" &&
+      node.init.callee?.name === "useMemo"
+    ) {
+      hasCatalogBusyMemo = true;
+    }
+    if (node.type === "VariableDeclarator" && node.id?.name === "sameInstancePrev") {
+      hasSameInstanceFallback = true;
+    }
+    if (
+      node.type === "IfStatement" &&
+      sectionAst.src.slice(node.test.start, node.test.end) === "changed" &&
+      sectionAst.src.slice(node.consequent.start, node.consequent.end).includes("onSelectedInstanceChange")
+    ) {
+      hasChangedGuard = true;
+    }
+  });
+  assert.ok(hasSameInstanceFallback, "同实例刷新缓存瞬时缺失时须经 sameInstancePrev 保留已显示记录");
+  assert.ok(hasChangedGuard, "applySelectedId 仅在选中实例真实变化时通知父组件");
+  assert.ok(hasCatalogBusyMemo, "传入 useInstanceCatalogSync 的 busyFlags 须经 useMemo 稳定");
 
-  assert.match(
-    sectionSrc,
-    /const sameInstancePrev\s*=\s*refs\.recordRef\.current\?\.instanceId\s*===\s*targetId\s*\?\s*refs\.recordRef\.current\s*:\s*null;[\s\S]{0,120}const initialRec\s*=\s*cached\?\.value\s*\?\?\s*keepRecord\s*\?\?\s*sameInstancePrev\s*\?\?\s*null;/,
-    "同实例刷新缓存瞬时缺失时须保留已显示记录，禁止先 setRecord(null) 塌缩回顶",
-  );
-  assert.match(
-    sectionSrc,
-    /const changed\s*=\s*selectedIdRef\.current\s*!==\s*nextId;[\s\S]{0,160}if\s*\(changed\)\s*onSelectedInstanceChange\?\.\(nextId\);/,
-    "applySelectedId 仅在选中实例真实变化时通知父组件",
-  );
-  assert.match(sectionSrc, /const catalogBusyFlags\s*=\s*useMemo\(/, "传入 useInstanceCatalogSync 的 busyFlags 须经 useMemo 稳定");
-
-  const bridgeMemoStart = runtimeSrc.indexOf("const settingsRuntimeBridge = useMemo");
-  const bridgeMemo = runtimeSrc.slice(bridgeMemoStart, runtimeSrc.indexOf(");\n", bridgeMemoStart) + 2);
-  assert.doesNotMatch(bridgeMemo, /\bauthState\b/, "settingsRuntimeBridge useMemo 不得直接依赖整个 authState 对象");
-  assert.match(bridgeMemo, /bridgeWslIcon/, "settingsRuntimeBridge 须在 wslIcon 标量变化时重建");
-  assert.match(bridgeMemo, /stableCapabilities/, "settingsRuntimeBridge 须在 capabilities 内容变化时重建");
+  const runtimeAst = parseSourceAst("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts");
+  let bridgeDeps = null;
+  walkAst(runtimeAst.program, node => {
+    if (
+      node.type === "VariableDeclarator" &&
+      node.id?.name === "settingsRuntimeBridge" &&
+      node.init?.type === "CallExpression" &&
+      node.init.callee?.name === "useMemo"
+    ) {
+      bridgeDeps = node.init.arguments?.[1];
+    }
+  });
+  assert.equal(bridgeDeps?.type, "ArrayExpression", "应定位到 settingsRuntimeBridge useMemo 依赖数组");
+  const depNames = bridgeDeps.elements.map(el => el?.name).filter(Boolean);
+  assert.equal(depNames.includes("authState"), false, "settingsRuntimeBridge useMemo 不得直接依赖整个 authState 对象");
+  assert.ok(depNames.includes("bridgeWslIcon"), "settingsRuntimeBridge 须在 wslIcon 标量变化时重建");
+  assert.ok(depNames.includes("stableCapabilities"), "settingsRuntimeBridge 须在 capabilities 内容变化时重建");
 });
 
-test("SettingsPromptDialog 对齐基线 6072e9be6：700px 宽度、透明底栏、文字取消按钮、等宽不可拖拽编辑框与无框默认预览", () => {
-  const dlgSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"), "utf8");
-  assert.match(dlgSrc, /defaultPreviewLabel = "默认提示词"/, "默认预览摘要须对齐基线「默认提示词」");
-  assert.match(dlgSrc, /viewportClassName="p-3"/, "弹窗视口须保留 12px 外边距以对齐基线 calc(100% - 24px)");
-  assert.match(dlgSrc, /w-\[min\(700px,100%\)\]/, "弹窗宽度须对齐基线 min(700px, calc(100% - 24px))");
-  assert.match(dlgSrc, /headerClassName="px-4 py-3"/, "弹窗头部内边距须对齐基线 12px 16px");
-  assert.match(dlgSrc, /bodyClassName="gap-2 px-4 py-3"/, "弹窗正文内边距须对齐基线 12px 16px");
-  assert.match(dlgSrc, /footerClassName="gap-3 bg-transparent px-4 pt-3 pb-4"/, "弹窗底栏须对齐基线透明背景与 12px 16px 16px 内边距");
-  assert.match(dlgSrc, /<Button variant="text" size="md" aria-label="取消编辑"/, "取消按钮须对齐基线 text 变体与无障碍名称");
-  assert.match(
-    dlgSrc,
-    /<Textarea[\s\S]{0,160}\bmono\b[\s\S]{0,80}spellCheck=\{false\}[\s\S]{0,480}h-\[clamp\(140px,40dvh,360px\)\] min-h-0 resize-none/,
-    "编辑框须使用等宽字体、关闭拼写检查、限定 clamp(140px, 40dvh, 360px) 高度并禁止拖拽缩放",
-  );
-  assert.match(dlgSrc, /<details className="mt-2 text-\[0\.85714rem\]">/, "默认模板折叠区须对齐基线无外框布局");
+test("SettingsPromptDialog 对齐基线 6072e9be6：700px 宽度、透明底栏、文字取消按钮、等宽不可拖拽编辑框与无框默认预览", async () => {
+  const TextareaSym = Symbol.for("elves.test.Textarea");
+  const dlgHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx", {
+    __exports: ["SettingsPromptDialog"],
+    Textarea: TextareaSym,
+  });
+  const tree = dlgHarness.render(dlgHarness.mod.SettingsPromptDialog, {
+    open: true,
+    title: "压缩提示词",
+    value: "custom body",
+    defaultValue: "default body",
+    onOpenChange: () => {},
+    onSave: () => {},
+  });
+  const dlg = findTreeNodes(tree, n => n.type === dlgHarness.env.ContainerDialog)[0];
+  assert.equal(dlg?.props.viewportClassName, "p-3", "弹窗视口须保留 12px 外边距以对齐基线");
+  assert.match(dlg?.props.className ?? "", /w-\[min\(700px,100%\)\]/, "弹窗宽度须对齐基线 min(700px, calc(100% - 24px))");
+  assert.equal(dlg?.props.headerClassName, "px-4 py-3", "弹窗头部内边距须对齐基线 12px 16px");
+  assert.equal(dlg?.props.bodyClassName, "gap-2 px-4 py-3", "弹窗正文内边距须对齐基线 12px 16px");
+  assert.equal(dlg?.props.footerClassName, "gap-3 bg-transparent px-4 pt-3 pb-4", "弹窗底栏须对齐基线透明背景与 12px 16px 16px 内边距");
+
+  const cancelBtn = findTreeNodes(dlg?.props.footer, n => n.type === dlgHarness.env.Button && n.props?.["aria-label"] === "取消编辑")[0];
+  assert.equal(cancelBtn?.props.variant, "text", "取消按钮须对齐基线 text 变体");
+  assert.equal(cancelBtn?.props.size, "md", "取消按钮须对齐 md 尺寸");
+
+  const ta = findTreeNodes(tree, n => n.type === TextareaSym)[0];
+  assert.equal(ta?.props.mono, true, "编辑框须使用等宽字体");
+  assert.equal(ta?.props.spellCheck, false, "编辑框须关闭拼写检查");
+  assert.match(ta?.props.className ?? "", /h-\[clamp\(140px,40dvh,360px\)\].*\bmin-h-0\b.*\bresize-none\b/, "编辑框须限定 clamp 高度并禁止拖拽缩放");
+
+  const details = findTreeNodes(tree, n => n.type === "details")[0];
+  assert.match(details?.props.className ?? "", /\bmt-2\b.*\btext-\[0\.85714rem\]\b/, "默认模板折叠区须对齐基线无外框布局");
+  const summary = findTreeNodes(details, n => n.type === "summary")[0];
+  assert.equal(collectTreeText(summary), "默认提示词", "默认预览摘要须对齐基线「默认提示词」");
 });
 
 test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 listbox 不拦截 elves-native-back 与 Escape，真实可见浮层仍拦截", async () => {
-  const origWindow = globalThis.window;
-  const origDocument = globalThis.document;
-  const origUseOverlayStore = globalThis.useOverlayStore;
+  const restoreBackGlobals = saveGlobalProps("window", "document", "useOverlayStore");
   const winListeners = new Map();
   let queryNodes = [];
   const lastSelectors = [];
@@ -6918,20 +7940,7 @@ test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 l
   const settingsHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", globals);
   let backCalls = 0;
   try {
-    const mockBridge = {
-      platform: { isAndroidContainer: true, isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-back", capabilities: {} },
-      sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
-      hostActions: {},
-    };
-    const mockAdapters = {
-      instance: {
-        readInstanceSettings: async () => ({}),
-        readEnvironments: async () => ({ environments: [], types: [], instances: [] }),
-      },
-      config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
-      extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
-      shared: { readConversationNamingDefaults: async () => ({}) },
-    };
+    const { mockBridge, mockAdapters } = createSettingsPageMockEnv({ isAndroidContainer: true, scope: "scope-back" });
     settingsHarness.render(settingsHarness.mod.SettingsPage, {
       initialPage: "general",
       mobileOverlay: true,
@@ -6981,10 +7990,7 @@ test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 l
     );
   } finally {
     settingsHarness.unmount();
-    globalThis.window = origWindow;
-    globalThis.document = origDocument;
-    if (origUseOverlayStore === undefined) delete globalThis.useOverlayStore;
-    else globalThis.useOverlayStore = origUseOverlayStore;
+    restoreBackGlobals();
   }
 });
 

@@ -11,6 +11,7 @@ import test from "node:test";
 import { buildVirtualWorkspaceFixtureRoutes, respondVirtualFixtureRoute } from "./fixtures/logic-parity-test-helpers.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { getPropertyKeyName, hasAstNode, parseTsxFile, unwrapTsExpr } from "./harness-ast.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const WORKSPACE_SRC_ROOT = path.join(REPO_ROOT, "apps", "elves-workspace", "src");
@@ -908,13 +909,57 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
     assert.equal(defaultProbeResult.standaloneHasPreviewToggle, false, "独立预览窗省略 workspaceHtmlPreview 时不得显示 HTML 预览切换");
     assert.equal(defaultProbeResult.standalonePreviewLeaseCalls, 0, "独立预览窗省略 workspaceHtmlPreview 时绝不请求租约接口");
 
-    // 核对 WorkspaceRootApp 与 useWorkspaceRuntime 均严格按 === true 判定 workspaceHtmlPreview（禁止 !== false）
-    const rootAppSrc = readFileSync(path.join(WORKSPACE_SRC_ROOT, "workspace", "WorkspaceRootApp.tsx"), "utf8");
-    const runtimeSrc = readFileSync(path.join(WORKSPACE_SRC_ROOT, "workspace", "runtime", "useWorkspaceRuntime.ts"), "utf8");
-    assert.match(rootAppSrc, /allowHtmlPreview:\s*authState\.capabilities\.workspaceHtmlPreview\s*===\s*true/);
-    assert.doesNotMatch(rootAppSrc, /workspaceHtmlPreview\s*!==\s*false/);
-    assert.match(runtimeSrc, /workspaceHtmlPreview:\s*caps\(\)\.workspaceHtmlPreview\s*===\s*true/);
-    assert.doesNotMatch(runtimeSrc, /workspaceHtmlPreview\s*!==\s*false/);
+    // AST 核对 WorkspaceRootApp 与 useWorkspaceRuntime 均严格按 === true 判定 workspaceHtmlPreview（禁止 !== false，抗排版与局部变量重构）
+    const rootAppAst = parseTsxFile(path.join(WORKSPACE_SRC_ROOT, "workspace", "WorkspaceRootApp.tsx"));
+    const runtimeAst = parseTsxFile(path.join(WORKSPACE_SRC_ROOT, "workspace", "runtime", "useWorkspaceRuntime.ts"));
+    const isStrictTrueCapCheck = (expr, capName) => {
+      const node = unwrapTsExpr(expr);
+      if (node?.type !== "BinaryExpression" || node.operator !== "===") return false;
+      const right = unwrapTsExpr(node.right);
+      const left = unwrapTsExpr(node.left);
+      return (
+        right?.type === "Literal" &&
+        right.value === true &&
+        left?.type === "MemberExpression" &&
+        getPropertyKeyName(left.property, left.computed, true) === capName
+      );
+    };
+    const hasLooseNotFalseCheck = (program, capName) =>
+      hasAstNode(program, node => {
+        if (node.type !== "BinaryExpression" || node.operator !== "!==") return false;
+        const right = unwrapTsExpr(node.right);
+        const left = unwrapTsExpr(node.left);
+        return (
+          right?.type === "Literal" &&
+          right.value === false &&
+          left?.type === "MemberExpression" &&
+          getPropertyKeyName(left.property, left.computed, true) === capName
+        );
+      });
+    assert.equal(
+      hasAstNode(
+        rootAppAst.program,
+        node =>
+          node.type === "Property" &&
+          getPropertyKeyName(node.key, node.computed, true) === "allowHtmlPreview" &&
+          isStrictTrueCapCheck(node.value, "workspaceHtmlPreview"),
+      ),
+      true,
+      "WorkspaceRootApp 必须严格以 workspaceHtmlPreview === true 传递 allowHtmlPreview",
+    );
+    assert.equal(hasLooseNotFalseCheck(rootAppAst.program, "workspaceHtmlPreview"), false, "WorkspaceRootApp 禁止使用 workspaceHtmlPreview !== false");
+    assert.equal(
+      hasAstNode(
+        runtimeAst.program,
+        node =>
+          node.type === "Property" &&
+          getPropertyKeyName(node.key, node.computed, true) === "workspaceHtmlPreview" &&
+          isStrictTrueCapCheck(node.value, "workspaceHtmlPreview"),
+      ),
+      true,
+      "useWorkspaceRuntime 必须严格以 workspaceHtmlPreview === true 透传能力开关",
+    );
+    assert.equal(hasLooseNotFalseCheck(runtimeAst.program, "workspaceHtmlPreview"), false, "useWorkspaceRuntime 禁止使用 workspaceHtmlPreview !== false");
   });
 });
 

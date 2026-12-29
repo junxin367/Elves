@@ -1204,6 +1204,48 @@ test("LP-0706 手动压缩模型策略控件具备策略提示与键盘展开，
     "重新开启手动压缩模型开关后，此前被禁用的策略菜单不得自动弹出",
   );
 
+  // 校验工具记忆开关保留原生默认三态（null -> mixed -> 切换 true/false 往返保存并更新 aria-checked 与 aria-label）
+  const readAllowToolsExpr = `(() => {
+    const el = document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]');
+    return {
+      role: el?.getAttribute("role"),
+      checked: el?.getAttribute("aria-checked"),
+      ariaLabel: el?.getAttribute("aria-label"),
+      disabled: Boolean(el?.disabled),
+    };
+  })()`;
+  const allowToolsInit = await sharedBrowser.cdp.eval(readAllowToolsExpr);
+  assert.deepEqual(
+    allowToolsInit,
+    {
+      role: "checkbox",
+      checked: "mixed",
+      ariaLabel: "允许从使用工具的聊天中生成记忆，使用原生默认",
+      disabled: false,
+    },
+    "memoriesAllowTools=null 且记忆开启时应呈 indeterminate 第三态",
+  );
+  const savesBeforeTools = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.saved.length");
+  await sharedBrowser.cdp.eval(`document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]').click()`);
+  await sharedBrowser.waitFor(`window.__SETTINGS_TEST__.saved.length > ${savesBeforeTools}`);
+  const firstToolVal = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.saved.at(-1)?.memoriesAllowTools");
+  assert.equal(typeof firstToolVal, "boolean", "首次点击工具记忆原生默认开关后须提交布尔值");
+  await sharedBrowser.waitFor(
+    `document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]')?.getAttribute('aria-checked') === ${JSON.stringify(String(firstToolVal))}`,
+  );
+  assert.equal(
+    await sharedBrowser.cdp.eval(`document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]')?.getAttribute('aria-label')`),
+    "允许从使用工具的聊天中生成记忆",
+  );
+  const savesAfterFirstTool = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.saved.length");
+  await sharedBrowser.cdp.eval(`document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]').click()`);
+  await sharedBrowser.waitFor(`window.__SETTINGS_TEST__.saved.length > ${savesAfterFirstTool}`);
+  const secondToolVal = await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.saved.at(-1)?.memoriesAllowTools");
+  assert.equal(secondToolVal, !firstToolVal, "再次点击工具记忆开关须切换为相反布尔值以覆盖 true/false 两态");
+  await sharedBrowser.waitFor(
+    `document.querySelector('[aria-label^="允许从使用工具的聊天中生成记忆"]')?.getAttribute('aria-checked') === ${JSON.stringify(String(secondToolVal))}`,
+  );
+
   // 手机端（390px）：开关位于首行右侧与标题同行，模型与策略控件落在次行
   await sharedBrowser.cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   try {

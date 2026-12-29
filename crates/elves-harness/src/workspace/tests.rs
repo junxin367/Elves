@@ -6185,14 +6185,26 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     .unwrap();
     std::fs::write(non_git.path().join(".venv").join("lib").join("y.py"), "").unwrap();
     let cancelled = AtomicBool::new(false);
-    let bfs_build = index_from_bfs_scan(
+    let bfs_limits = index_service::IndexScanLimits {
+        max_primary_entries: MAX_MENTION_INDEX_ENTRIES,
+        max_ignored_entries: 0,
+        max_directories: MAX_MENTION_BFS_DIRECTORIES,
+        max_ignored_directories: 0,
+    };
+    let bfs_build = index_service::scan_workspace_snapshot(
         non_git.path(),
+        bfs_limits,
         &cancelled,
         Instant::now() + Duration::from_secs(4),
     )
     .unwrap();
-    assert!(!bfs_build.truncated());
-    let bfs_paths: Vec<&str> = bfs_build.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(!bfs_build.primary_truncated && !bfs_build.timed_out && !bfs_build.cancelled);
+    let bfs_paths: Vec<&str> = bfs_build
+        .entries
+        .iter()
+        .filter(|e| e.is_within_workspace() && !e.is_ignored())
+        .map(|e| e.path())
+        .collect();
     assert!(bfs_paths.contains(&"src"));
     assert!(bfs_paths.contains(&"src/app.rs"));
     assert!(
@@ -6259,13 +6271,26 @@ async fn mention_search_real_git_marks_changed_file() {
 
     let (web_state, _) = fixture_web_state(&repo);
     let canonical_root = std::fs::canonicalize(root).unwrap();
-    // 走真实 `git status --porcelain=v1 -z` 子进程验证变更标记，不断言排序与墙钟耗时。
-    let changes = load_mention_change_set(
+    // 走真实 `git status --porcelain=v1 -z` 子进程与生产入口 `load_mention_change_set_with_fetcher` 验证变更标记。
+    let changes = load_mention_change_set_with_fetcher(
         &web_state,
         &canonical_root,
         true,
         GIT_TIMEOUT,
-        &repo.authorization,
+        || {
+            git(
+                &canonical_root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--ignore-submodules=all",
+                ],
+                MAX_STATUS_BYTES,
+                &repo.authorization,
+            )
+        },
     )
     .await;
     assert_eq!(changes.status_for("src/main.rs"), Some("M"));

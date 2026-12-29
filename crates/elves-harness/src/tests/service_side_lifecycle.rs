@@ -910,12 +910,55 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
         ids.push(create_side_thread_ok(&authorization, &parent).await);
     }
     write_side_policy(directory.path(), &json!({"idleEventBurst": true}));
+    let before_burst = controller
+        .engines
+        .codex()
+        .call("events", json!({"cursor": 0}), None)
+        .await
+        .unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
         controller.engines.codex().release_idle_sides_for_test(),
     )
     .await
     .expect("回收不能持租约锁等待 RPC，阻断其他会话的流式事件");
+    // 1024 条突发事件经容量 512 的异步通道异步刷入投影环形缓冲（MAX_EVENTS=2048），
+    // 等待异步消费任务排空全部 1024 条且无队列截断。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let (after_burst, burst_delivered) = loop {
+        let after_burst = controller
+            .engines
+            .codex()
+            .call(
+                "events",
+                json!({"epoch": before_burst["epoch"], "cursor": before_burst["cursor"]}),
+                None,
+            )
+            .await
+            .unwrap();
+        let burst_delivered = after_burst["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|frame| {
+                frame["method"] == "thread/status/changed"
+                    && frame["params"]["threadId"] == "idle-background"
+                    && frame["params"]["status"]["type"] == "idle"
+            })
+            .count();
+        if burst_delivered >= 1024 || tokio::time::Instant::now() >= deadline {
+            break (after_burst, burst_delivered);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        after_burst["reset"], false,
+        "idleEventBurst 回放期间事件队列不应被截断覆盖"
+    );
+    assert_eq!(
+        burst_delivered, 1024,
+        "idleEventBurst 的 1024 条后台状态事件应全部送达"
+    );
     let requests = harness_engine_requests(directory.path());
     let unsubscribes: Vec<_> = requests
         .iter()
@@ -942,13 +985,28 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
     let detail = read_thread_ok(&authorization, &ids[1]).await;
     assert_ne!(detail["thread"]["sideThreadExpired"], true);
     assert_eq!(detail["thread"]["sideIdleReleaseUnknown"], true);
-    let _ = call_err(
+    let blocked = call_err(
         &authorization,
         "send",
         json!({"threadId":ids[1],"prompt":"不能越过未知退订",
             "clientUserMessageId":"idle-unknown-barrier"}),
     )
     .await;
+    assert_eq!(api_error_status(&blocked), 409);
+    assert!(
+        blocked.to_string().contains("侧边闲置退订结果待核对"),
+        "未知退订应拦截后续发送并说明原因，实际：{blocked}"
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "turn/start", Some(&ids[1])),
+        0,
+        "未知退订拦截后不得发出 turn/start"
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/resume", Some(&ids[1])),
+        0,
+        "未知退订拦截后不得发出 thread/resume"
+    );
     disable_and_release_codex(controller).await;
 }
 
@@ -1000,6 +1058,25 @@ async fn harness_service_side_idle_temporary_history_and_capacity_removal() {
     for _ in 0..17 {
         ids.push(create_side_thread_ok(&authorization, &parent).await);
     }
+    // 用户要求移除正文容量兜底：临时侧边不按数量上限提前淘汰，17 个均须保持在线且未退订。
+    let related = related_threads_ok(&authorization, &parent).await;
+    let listed_ids: std::collections::HashSet<&str> = related["sideThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    for side_id in &ids {
+        assert!(
+            listed_ids.contains(side_id.as_str()),
+            "临时侧边 {side_id} 不得因创建超过 16 个而被容量淘汰"
+        );
+    }
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/unsubscribe", None),
+        0,
+        "临时侧边未达到闲置阈值前不得触发退订"
+    );
     let id = &ids[0];
     send_message_ok(
         &authorization,
@@ -1012,17 +1089,37 @@ async fn harness_service_side_idle_temporary_history_and_capacity_removal() {
     age_and_release_idle_sides(&authorization, id, 10801).await;
     let detail = read_thread_ok(&authorization, id).await;
     assert_eq!(detail["thread"]["sideIdleReleased"], true);
+    assert_eq!(detail["thread"]["sideThreadExpired"], true);
     assert_eq!(detail["thread"]["readOnly"], true);
     let history = read_history_ok(&authorization, id).await;
     assert!(history.to_string().contains("闲置前已取得的正文"));
-    let _ = call_err(
+    let send_err = call_err(
         &authorization,
         "send",
         json!({"threadId":id,"prompt":"不自动复活","clientUserMessageId":"idle-expired"}),
     )
     .await;
+    assert_eq!(api_error_status(&send_err), 410);
+    assert!(
+        send_err.to_string().contains("侧边会话已过期"),
+        "过期临时侧边发送应返回 410，实际：{send_err}"
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "turn/start", Some(id)),
+        1,
+        "过期后拒绝发送不得新增 turn/start"
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/resume", Some(id)),
+        0,
+        "过期后拒绝发送不得发出 thread/resume"
+    );
     assert_eq!(
         count_engine_method(directory.path(), "thread/unsubscribe", None),
+        1
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/unsubscribe", Some(id)),
         1
     );
     disable_and_release_codex(controller).await;

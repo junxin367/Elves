@@ -9,6 +9,18 @@ import path from "node:path";
 import test from "node:test";
 import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import {
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getMemberPath,
+  getObjProp,
+  getStaticStringValue,
+  hasAstNode,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -1417,38 +1429,84 @@ test("[LP-0661] 远程会话页经 RuntimeTransport 走 401 本机授权恢复�
 
 // 对应旧实现：assets/harness/features/session/login.js:558-590
 test("[LP-0671] 本机恢复页「重试本机连接」无冗余 title，且 onNativeRenewing 断流前调用 rememberPageInputs 冲刷草稿", async () => {
-  const loginSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
-  const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  const server = await getRootWiringSsrServer();
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const loginMod = await server.ssrLoadModule("/src/workspace/LoginScreen.tsx");
 
-  assert.doesNotMatch(loginSrc, /title="重试本机连接"/, "NativeInitRecoveryView 的「重试本机连接」按钮不应附加冗余 title");
-  assert.match(loginSrc, /aria-label="重试本机连接"/, "NativeInitRecoveryView 的「重试本机连接」按钮须保留 aria-label");
-  assert.match(
-    runtimeSrc,
-    /onNativeRenewing\s*:\s*\(\)\s*=>\s*\{[\s\S]*?rememberPageInputs\(\)[\s\S]*?late\.events\?\.stop\(\)/,
-    "onNativeRenewing 必须在断流（late.events?.stop()）前先调用 rememberPageInputs() 冲刷未落盘输入草稿",
+  const recoveryHtml = renderToStaticMarkup(
+    React.createElement(loginMod.LoginScreen, {
+      authState: {
+        phase: "connection_error",
+        authenticated: false,
+        readOnly: false,
+        deviceId: "",
+        errorMessage: "本机服务暂未就绪",
+        statusMessage: "",
+        authEpoch: 1,
+        authScope: "",
+        capabilities: {},
+        lockedUntilMs: 0,
+      },
+      isDesktopClient: true,
+      onSubmitAccessKey: async () => {},
+      onCheckLoginStatus: async () => {},
+      onRetryNative: async () => {},
+      onRetryConnection: async () => {},
+    }),
   );
+  const retryBtnMatch = recoveryHtml.match(/<button\b[^>]*aria-label="重试本机连接"[^>]*>/);
+  assert.ok(retryBtnMatch, "NativeInitRecoveryView 的「重试本机连接」按钮须保留 aria-label");
+  assert.equal(/\btitle=/.test(retryBtnMatch[0]), false, "NativeInitRecoveryView 的「重试本机连接」按钮不应附加冗余 title");
+
+  const { program: runtimeProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+  let orderedBeforeStop = false;
+  walkAst(runtimeProgram, node => {
+    if (orderedBeforeStop || node.type !== "Property") return;
+    if (node.key?.name !== "onNativeRenewing" && node.key?.value !== "onNativeRenewing") return;
+    const fnBody = node.method ? node.value : unwrapTsExpr(node.value);
+    const rememberCalls = findCalls(fnBody, "rememberPageInputs");
+    const stopCalls = findCalls(fnBody, p => Boolean(p && p.endsWith(".events.stop")));
+    if (rememberCalls.length > 0 && stopCalls.length > 0) {
+      orderedBeforeStop = rememberCalls[0].start < stopCalls[0].start;
+    }
+  });
+  assert.equal(orderedBeforeStop, true, "onNativeRenewing 必须在断流（events.stop()）前先调用 rememberPageInputs() 冲刷未落盘输入草稿");
 });
 
 // 对应旧实现：assets/harness/features/session/login.js:664-758
 test("[LP-0674] useWorkspaceRuntime showConnectionRecovery 切入连接恢复视图，断线退出确认文案对齐 6072e9be6", async () => {
-  const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  const loginSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
+  const { program: runtimeProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+  const { program: loginProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"));
 
-  assert.match(
-    runtimeSrc,
-    /showConnectionRecovery\s*:\s*\([^)]*\)\s*=>\s*[\s\S]*?bundle\.auth\.showConnectionRecovery\(/,
-    "useWorkspaceRuntime 必须将 showConnectionRecovery 钩子接入 bundle.auth.showConnectionRecovery 而非仅弹 Toast",
+  const propCallsRecovery = propName => {
+    let found = false;
+    walkAst(runtimeProgram, node => {
+      if (found || node.type !== "Property") return;
+      if (node.key?.name !== propName && node.key?.value !== propName) return;
+      const fn = node.method ? node.value : unwrapTsExpr(node.value);
+      if (fn && findCalls(fn, p => Boolean(p && p.endsWith(".auth.showConnectionRecovery"))).length > 0) {
+        found = true;
+      }
+    });
+    return found;
+  };
+  assert.equal(
+    propCallsRecovery("showConnectionRecovery"),
+    true,
+    "useWorkspaceRuntime 必须将 showConnectionRecovery 钩子接入 auth.showConnectionRecovery 而非仅弹 Toast",
   );
-  assert.match(
-    runtimeSrc,
-    /handleInitialConnectionError\s*:\s*\([^)]*\)\s*=>\s*[\s\S]*?bundle\.auth\.showConnectionRecovery\(/,
-    "useWorkspaceRuntime 必须将 handleInitialConnectionError 非 401 分支接入 bundle.auth.showConnectionRecovery",
+  assert.equal(
+    propCallsRecovery("handleInitialConnectionError"),
+    true,
+    "useWorkspaceRuntime 必须将 handleInitialConnectionError 非 401 分支接入 auth.showConnectionRecovery",
   );
-  assert.match(
-    loginSrc,
-    /将清理当前设备的本地草稿并返回连接页面；再次进入需要重新输入访问密钥。/,
-    "LoginScreen 连接恢复页断网退出确认文案必须与 6072e9be6 login.js:717 一致",
+
+  const hasLogoutCopy = hasAstNode(
+    loginProgram,
+    node => getStaticStringValue(node) === "将清理当前设备的本地草稿并返回连接页面；再次进入需要重新输入访问密钥。",
   );
+  assert.equal(hasLogoutCopy, true, "LoginScreen 连接恢复页断网退出确认文案必须与 6072e9be6 login.js:717 一致");
 });
 
 test("冷启动描述防闪跳帧策略、中性文案与遮罩退出门控（避免欢迎页闪现）", async () => {
@@ -2138,36 +2196,58 @@ test("[LP-0252] 目标控制 503(notSubmitted)/409 解除回执锁并通知原�
 
 // LP-0062 & LP-0067 尾项核对：WorkspaceRootApp 与 SideSessionView 透传 activeReceipt、confirmedMessages 与已受理队列同步
 test("[LP-0062 / LP-0067] WorkspaceRootApp 向 projectQueuedMessages 透传 activeReceipt，并向 projectTurnsToTranscript 统一透传 confirmedMessages 与 cwd", () => {
-  const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /projectQueuedMessages\([\s\S]{0,240}activeReceipt\s*:\s*receiptOwner\?\.pending\s*\?\?\s*null/,
+  const { program: rootProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const { program: sideProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"));
+  const { program: cacheProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"));
+
+  const rootQueueCalls = findCalls(rootProgram, "projectQueuedMessages");
+  assert.equal(
+    rootQueueCalls.some(call => {
+      const opts = call.arguments?.[1];
+      const activeProp = getObjProp(opts, "activeReceipt");
+      return Boolean(activeProp && hasAstNode(activeProp.value, n => (getMemberPath(n) || "").endsWith(".pending")));
+    }),
+    true,
     "WorkspaceRootApp 必须向 projectQueuedMessages 透传 activeReceipt",
   );
-  assert.match(
-    rootSrc,
-    /projectQueuedMessages\([\s\S]{0,300}confirmedMessages\s*:\s*receiptOwner\?\.confirmedMessages/,
+  assert.equal(
+    rootQueueCalls.some(call => {
+      const opts = call.arguments?.[1];
+      const confirmedProp = getObjProp(opts, "confirmedMessages");
+      return Boolean(confirmedProp && (getMemberPath(confirmedProp.value) || "").endsWith(".confirmedMessages"));
+    }),
+    true,
     "WorkspaceRootApp 必须向 projectQueuedMessages 透传 confirmedMessages 以隐藏已受理排队行",
   );
-  assert.match(rootSrc, /useSyncAcceptedQueueMessages\(\s*OWNER\s*,/, "WorkspaceRootApp 必须调用 useSyncAcceptedQueueMessages 同步 live 队列中的已受理行");
-  const sideSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
-  assert.match(
-    sideSrc,
-    /projectQueuedMessages\([\s\S]{0,260}confirmedMessages\s*:\s*receiptOwner\?\.confirmedMessages/,
+  assert.ok(
+    findCalls(rootProgram, "useSyncAcceptedQueueMessages").length > 0,
+    "WorkspaceRootApp 必须调用 useSyncAcceptedQueueMessages 同步 live 队列中的已受理行",
+  );
+
+  const sideQueueCalls = findCalls(sideProgram, "projectQueuedMessages");
+  assert.equal(
+    sideQueueCalls.some(call => {
+      const opts = call.arguments?.[1];
+      const confirmedProp = getObjProp(opts, "confirmedMessages");
+      return Boolean(confirmedProp && (getMemberPath(confirmedProp.value) || "").endsWith(".confirmedMessages"));
+    }),
+    true,
     "SideSessionView 必须向 projectQueuedMessages 透传 confirmedMessages 以隐藏侧边已受理排队行",
   );
-  assert.match(
-    sideSrc,
-    /useSyncAcceptedQueueMessages\(\s*ownerKey\s*,/,
+  assert.ok(
+    findCalls(sideProgram, "useSyncAcceptedQueueMessages").length > 0,
     "SideSessionView 必须调用 useSyncAcceptedQueueMessages 同步侧边 live 队列中的已受理行",
   );
-  const cacheSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"), "utf8");
-  assert.match(
-    rootSrc,
-    /transcriptProjectionCacheRef\.current!\.project\(\{[\s\S]{0,600}projectOptions:\s*\{[\s\S]{0,260}confirmedMessages\s*:/,
+
+  assert.equal(
+    findCalls(rootProgram, p => Boolean(p && p.endsWith(".project"))).some(call => {
+      const projOpts = getObjProp(call.arguments?.[0], "projectOptions")?.value;
+      return Boolean(getObjProp(projOpts, "confirmedMessages") && getObjProp(projOpts, "cwd"));
+    }),
+    true,
     "WorkspaceRootApp 必须经 transcriptProjectionCache 统一透传 confirmedMessages 并保留 cwd",
   );
-  assert.match(cacheSrc, /projectTurnsToTranscript\(/, "transcriptProjectionCache 必须复用 projectTurnsToTranscript");
+  assert.ok(findCalls(cacheProgram, "projectTurnsToTranscript").length > 0, "transcriptProjectionCache 必须复用 projectTurnsToTranscript");
 });
 
 // 长期回归：对齐基线 6072e9be6（lifecycle.js:614,644-652 & thread-display.js:169-259 & shell.js:205），
@@ -2865,45 +2945,105 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
     }
   });
 
-  const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  assert.match(runtimeSrc, /restoreWorkspaceLastSession\s*\(/, "onSessionConnected 必须调用 restoreWorkspaceLastSession");
-  assert.match(runtimeSrc, /!sameIdentity && hostDepsRef\.current\.isSessionWindow !== true/, "独立会话窗口不得反抢主窗口的 restoreWorkspaceLastSession");
-  assert.match(
-    runtimeSrc,
-    /onAfterAuthReset[\s\S]{0,260}markRestoredReadingPositionThread\(null\)[\s\S]{0,160}coldStartResolved\s*=\s*false/,
-    "完整登出/换授权重置后须复位 coldStartResolved 与恢复跳过标记",
+  const { program: runtimeAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+  assert.ok(findCalls(runtimeAst, "restoreWorkspaceLastSession").length > 0, "onSessionConnected 必须调用 restoreWorkspaceLastSession");
+  const hasWindowGuard = hasAstNode(
+    runtimeAst,
+    node =>
+      node.type === "BinaryExpression" &&
+      node.operator === "!==" &&
+      getMemberPath(node.left)?.endsWith(".isSessionWindow") &&
+      node.right?.type === "Literal" &&
+      node.right.value === true,
   );
-  const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /consumeRestoredReadingPositionThread\(selectedThreadId\)[\s\S]{0,120}rememberReadingPosition\(\)/,
-    "useThreadHashHistorySync 须保护刚恢复会话并在切换后立即写入 view:last",
+  assert.equal(hasWindowGuard, true, "独立会话窗口不得反抢主窗口的 restoreWorkspaceLastSession");
+  let afterAuthResetValid = false;
+  walkAst(runtimeAst, node => {
+    if (afterAuthResetValid || node.type !== "Property") return;
+    if (node.key?.name !== "onAfterAuthReset" && node.key?.value !== "onAfterAuthReset") return;
+    const fn = node.method ? node.value : unwrapTsExpr(node.value);
+    const clearsMark = findCalls(fn, "markRestoredReadingPositionThread").some(c => c.arguments?.[0]?.type === "Literal" && c.arguments[0].value === null);
+    const resetsColdStart = hasAstNode(
+      fn,
+      n => n.type === "AssignmentExpression" && n.left?.type === "Identifier" && n.left.name === "coldStartResolved" && n.right?.value === false,
+    );
+    if (clearsMark && resetsColdStart) afterAuthResetValid = true;
+  });
+  assert.equal(afterAuthResetValid, true, "完整登出/换授权重置后须复位 coldStartResolved 与恢复跳过标记");
+
+  const { program: rootAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  let hashSyncGuardsRestore = false;
+  let hashSyncAllowsExplicitClear = false;
+  walkAst(rootAst, node => {
+    if (node.type !== "FunctionDeclaration" || node.id?.name !== "useThreadHashHistorySync") return;
+    hashSyncGuardsRestore = hasAstNode(
+      node.body,
+      n =>
+        n.type === "IfStatement" &&
+        hasAstNode(n.test, t => t.type === "CallExpression" && getMemberPath(t.callee) === "consumeRestoredReadingPositionThread") &&
+        findCalls(n.consequent, "rememberReadingPosition").length > 0,
+    );
+    hashSyncAllowsExplicitClear = findCalls(node.body, "rememberReadingPosition").some(call => {
+      const firstIsNull = call.arguments?.[0]?.type === "Literal" && call.arguments[0].value === null;
+      const allowClearVal = unwrapTsExpr(getObjProp(call.arguments?.[1], "allowClear")?.value);
+      return firstIsNull && allowClearVal?.type === "Literal" && allowClearVal.value === true;
+    });
+  });
+  assert.equal(hashSyncGuardsRestore, true, "useThreadHashHistorySync 须保护刚恢复会话并在切换后立即写入 view:last");
+  assert.equal(hashSyncAllowsExplicitClear, true, "仅同一授权域内显式切回新建会话才允许携带 allowClear: true 持久化 threadId: null");
+
+  const { program: deletionAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/sidebar/thread-deletion.ts"));
+  assert.ok(
+    findCalls(deletionAst, "discardPersistentThreadDisplay").length > 0,
+    "applyThreadDeletion 必须通过 discardPersistentThreadDisplay 同步清理匹配的 view:last",
   );
-  assert.match(
-    rootSrc,
-    /else if \(prevScope === authScope && prevId && !selectedThreadId\)[\s\S]{0,240}rememberReadingPosition\(null,\s*\{\s*allowClear:\s*true\s*\}\)/,
-    "仅同一授权域内显式切回新建会话才允许携带 allowClear: true 持久化 threadId: null",
-  );
-  const deletionSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/sidebar/thread-deletion.ts"), "utf8");
-  assert.match(deletionSrc, /discardPersistentThreadDisplay\(id\)/, "applyThreadDeletion 必须通过 discardPersistentThreadDisplay 同步清理匹配的 view:last");
-  const pageLifecycleSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/page-lifecycle.ts"), "utf8");
-  assert.match(
-    pageLifecycleSrc,
-    /rememberReadingPosition\(\);\s*flushPendingTranscriptPersists\(\);\s*rememberTranscript\(\);/,
+
+  const { program: pageLifecycleAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/page-lifecycle.ts"));
+  const readPosCalls = findCalls(pageLifecycleAst, "rememberReadingPosition");
+  const flushCalls = findCalls(pageLifecycleAst, "flushPendingTranscriptPersists");
+  const rememberTxCalls = findCalls(pageLifecycleAst, "rememberTranscript");
+  assert.equal(
+    readPosCalls.some(rp => flushCalls.some(fl => rememberTxCalls.some(tx => rp.start < fl.start && fl.start < tx.start && tx.start - rp.start < 400))),
+    true,
     "visibilitychange 隐藏时须先排队写入轻量 view:last 再写入大体积 transcript",
   );
-  const actionsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
-  assert.match(
-    actionsSrc,
-    /handleUserScroll\s*=\s*useCallback\(\(\)\s*=>\s*\{[\s\S]{0,80}pane\.paneKind\s*===\s*"main"[\s\S]{0,40}scheduleReadingPosition\(\)/,
-    "仅主面板真实用户滚动触发 scheduleReadingPosition",
+
+  const { program: actionsAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"));
+  let userScrollGuarded = false;
+  walkAst(actionsAst, node => {
+    if (userScrollGuarded || node.type !== "VariableDeclarator" || node.id?.name !== "handleUserScroll") return;
+    userScrollGuarded = hasAstNode(
+      node.init,
+      n =>
+        n.type === "IfStatement" &&
+        n.test?.type === "BinaryExpression" &&
+        n.test.operator === "===" &&
+        getMemberPath(n.test.left)?.endsWith(".paneKind") &&
+        getStaticStringValue(n.test.right) === "main" &&
+        findCalls(n.consequent, "scheduleReadingPosition").length > 0,
+    );
+  });
+  assert.equal(userScrollGuarded, true, "仅主面板真实用户滚动触发 scheduleReadingPosition");
+
+  const { program: poolAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"));
+  assert.equal(
+    findJsxOpenings(poolAst, "VirtualizedTranscript").some(opening => {
+      const attr = getJsxAttr(opening, "onUserScroll");
+      return Boolean(attr?.value?.type === "JSXExpressionContainer" && getMemberPath(attr.value.expression)?.endsWith(".onUserScroll"));
+    }),
+    true,
+    "MainTranscriptKeepAlivePool 必须将 onUserScroll 透传给 VirtualizedTranscript",
   );
-  const poolSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
-  assert.match(poolSrc, /onUserScroll=\{handlers\.onUserScroll\}/, "MainTranscriptKeepAlivePool 必须将 onUserScroll 透传给 VirtualizedTranscript");
-  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.match(
-    vtSrc,
-    /if\s*\(!result\.isProgrammatic\)\s*\{[\s\S]{0,160}onUserScrollRef\.current\?\.\(\)/,
-    "VirtualizedTranscript 须在任意非程序滚动后调用 onUserScrollRef",
+
+  const { program: vtAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  const notifiesOnNonProgrammatic = hasAstNode(
+    vtAst,
+    node =>
+      node.type === "IfStatement" &&
+      node.test?.type === "UnaryExpression" &&
+      node.test.operator === "!" &&
+      getMemberPath(node.test.argument)?.endsWith(".isProgrammatic") &&
+      findCalls(node.consequent, p => Boolean(p && p.endsWith("onUserScrollRef.current"))).length > 0,
   );
+  assert.equal(notifiesOnNonProgrammatic, true, "VirtualizedTranscript 须在任意非程序滚动后调用 onUserScrollRef");
 });

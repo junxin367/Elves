@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import "./harness-test-safety.mjs";
+import { findCalls, getObjProp, hasAstNode, parseTsxFile } from "./harness-ast.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 ensureWorkspaceTsHooks();
 const noop = () => {};
@@ -685,13 +686,51 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
     true,
   );
   for (const [label, err, mode, thread, expectedScope] of [
-    ["503 中文", Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["503 他人ID", Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["403 权限", Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["404 他人ID正文", Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    ["404 错 readThreadId", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }), "side", { id, ephemeral: true }, scopeA],
-    ["裸 HTTP 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    [
+      "503 中文",
+      Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "503 他人ID",
+      Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "403 权限",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "404 他人ID正文",
+      Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    [
+      "404 错 readThreadId",
+      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side", readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
+    ["裸 HTTP 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }), "side", { id, ephemeral: true }, scopeA],
+    [
+      "空正文 404 不得误判缺失",
+      Object.assign(new Error(""), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: true },
+      scopeA,
+    ],
     ["无归属 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404 }), "side", { id, ephemeral: true }, scopeA],
+    ["缺少归属 scope 的裸 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
     [
       "旧授权 scope",
       Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
@@ -699,8 +738,20 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       { id, ephemeral: true },
       scopeB,
     ],
-    ["持久侧边 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "side", { id, ephemeral: false }, scopeA],
-    ["主会话 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "main", { id, ephemeral: true }, scopeA],
+    [
+      "持久侧边 503 notLoaded",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      "side",
+      { id, ephemeral: false },
+      scopeA,
+    ],
+    [
+      "主会话 503 notLoaded",
+      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+      "main",
+      { id, ephemeral: true },
+      scopeA,
+    ],
     [
       "主会话无父归属 404 不推断过期侧边",
       Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
@@ -712,13 +763,6 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       "子智能体 503 notLoaded 不误判临时侧边",
       Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
       "subagent",
-      { id, ephemeral: true },
-      scopeA,
-    ],
-    [
-      "缺少归属 scope 的裸 404",
-      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeB }),
-      "side",
       { id, ephemeral: true },
       scopeA,
     ],
@@ -2104,13 +2148,19 @@ test("[LP-0141] 同 scope 多标签空稿/未编辑旧稿卸载不删不覆他�
     assert.deepEqual(state.keep, { source: "unrelated" });
   }
 
-  // 4) C2-0723 + C2-0762：syncMainSidePresenceFromHooks 同步所有同文档侧边租约；从侧边返回父会话时迟到侧边详情不覆盖父缓存
-  const runtimeSrc = readFileSync(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  assert.match(
-    runtimeSrc,
-    /syncMainSidePresenceFromHooks[\s\S]{0,400}syncAllSidePresences/,
-    "useWorkspaceRuntime.ts 的 syncMainSidePresenceFromHooks 必须同步所有同文档侧边面板租约",
-  );
+  // 4) C2-0723 + C2-0762：AST 核验 syncMainSidePresenceFromHooks 函数体内调用 syncAllSidePresences；从侧边返回父会话时迟到侧边详情不覆盖父缓存
+  const runtimeAst = parseTsxFile(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+  let syncHookInit = null;
+  hasAstNode(runtimeAst.program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "syncMainSidePresenceFromHooks") {
+      syncHookInit = node.init;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(syncHookInit, "useWorkspaceRuntime.ts 必须定义 syncMainSidePresenceFromHooks");
+  const callsSyncAll = findCalls(syncHookInit, calleePath => Boolean(calleePath && calleePath.endsWith("syncAllSidePresences"))).length > 0;
+  assert.equal(callsSyncAll, true, "useWorkspaceRuntime.ts 的 syncMainSidePresenceFromHooks 必须同步所有同文档侧边面板租约");
 
   const liveStore = createThreadLiveStore();
   const receiptStore = createReceiptStore();
@@ -2313,11 +2363,16 @@ test("[LP-0675] 原生添加文件夹统一校验非法 projectId/requestId、�
       assert.deepEqual(acks, ["req-q1", "req-q2"]);
     }
 
-    // 5) 源码门禁：useWorkspaceRuntime.ts 中 onAuthReady 与 elves:project-added/focus 两处入口均调用 runWorkspaceNativeProjectBridge 且透传 showConversationPage
-    const runtimeSrc = readFileSync(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-    const callMatches = runtimeSrc.match(/runWorkspaceNativeProjectBridge\s*\(/g) ?? [];
-    assert.ok(callMatches.length >= 2, "useWorkspaceRuntime.ts 的授权就绪与原生事件两处入口均须调用 runWorkspaceNativeProjectBridge");
-    assert.equal((runtimeSrc.match(/showConversationPage:\s*\(\)\s*=>/g) ?? []).length >= 2, true, "两处入口均须透传 showConversationPage");
+    // 5) AST 源码门禁：useWorkspaceRuntime.ts 中 onAuthReady 与 elves:project-added/focus 两处入口均实际调用 runWorkspaceNativeProjectBridge 且传入 showConversationPage
+    const runtimeAst = parseTsxFile(path.join(import.meta.dirname, "../apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+    const bridgeCalls = findCalls(runtimeAst.program, calleePath => calleePath === "runWorkspaceNativeProjectBridge");
+    assert.ok(
+      bridgeCalls.length >= 2,
+      `useWorkspaceRuntime.ts 的授权就绪与原生事件两处入口均须调用 runWorkspaceNativeProjectBridge（实际 ${bridgeCalls.length}）`,
+    );
+    for (const call of bridgeCalls) {
+      assert.ok(getObjProp(call.arguments?.[0], "showConversationPage"), "每处 runWorkspaceNativeProjectBridge 调用都必须显式透传 showConversationPage");
+    }
   } finally {
     if (prevClient === undefined) delete globalThis.__ELVES_CLIENT__;
     else globalThis.__ELVES_CLIENT__ = prevClient;

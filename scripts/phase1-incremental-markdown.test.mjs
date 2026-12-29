@@ -1,6 +1,6 @@
 // Phase 1（A 组）Markdown 引擎与共享 Shiki 高亮综合验收测试：
 // 覆盖 2026-12-16 架构重构收尾纠偏执行提示词 第 6.1 节 第 1、2、3、4、6、7、8 条，
-// 以 temp/baseline-6072e9be6/assets/harness/{markdown-renderer.js,markdown.js} 为唯一对照基线。
+// 验证固定语义不变量、DOMPurify 配置与钩子真实执行效果、流式增量与一次性解析逐字节自洽。
 
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
@@ -11,22 +11,29 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Marked, Renderer, marked } from "marked";
-import { buildVirtualWorkspaceFixtureRoutes, respondVirtualFixtureRoute } from "./fixtures/logic-parity-test-helpers.mjs";
+import { buildVirtualWorkspaceFixtureRoutes, createWorkspaceSsrLoader, respondVirtualFixtureRoute } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getMemberPath,
+  getStaticStringValue,
+  hasAstNode,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
-import { loadUiStylesheet } from "./harness-css-helper.mjs";
+import { loadUiStylesheet, parseCss } from "./harness-css-helper.mjs";
+
+const { getSsr: getMarkdownSsr, closeSsr: closeMarkdownSsr } = createWorkspaceSsrLoader(path.resolve(import.meta.dirname, ".."));
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const WORKSPACE_SRC_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src");
 const MARKDOWN_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown");
 const HIGHLIGHT_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/highlight");
 const PANEL_ENGINE_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/engines/panel");
-const DEFAULT_BASELINE_HARNESS_DIR = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness");
-const WORKTREE_BASELINE_HARNESS_DIR = path.resolve(REPO_ROOT, "../../temp/baseline-6072e9be6/assets/harness");
-const BASELINE_HARNESS_DIR =
-  existsSync(DEFAULT_BASELINE_HARNESS_DIR) || path.basename(path.dirname(REPO_ROOT)) !== ".worktrees"
-    ? DEFAULT_BASELINE_HARNESS_DIR
-    : WORKTREE_BASELINE_HARNESS_DIR;
 
 // Node 22 原生 TS 剥离执行辅助：将 engines/{markdown,highlight} 与 workspace 纯 .ts 内部无扩展名相对导入解析到 .ts 源码，零构建产物依赖。
 registerHooks({
@@ -57,7 +64,7 @@ registerHooks({
   },
 });
 
-// Node 环境为基线 markdown.js 顶层事件监听提供最小无害桩（仅限测试导入旧基线文件，不污染真实逻辑）。
+// Node 环境为 markdown.ts 顶层事件监听提供最小无害桩（仅限 Node 纯逻辑测试导入）。
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
     addEventListener() {},
@@ -107,62 +114,265 @@ const {
   tokenizeCodeOneShot,
 } = highlightMod;
 
-// @elves-test-lifecycle id=RETIRE-REACT19-MD-BASELINE kind=migration-parity
-const HAS_BASELINE_SNAPSHOT =
-  process.env.ELVES_DISABLE_BASELINE_SNAPSHOT !== "1" &&
-  existsSync(path.join(BASELINE_HARNESS_DIR, "markdown-renderer.js")) &&
-  existsSync(path.join(BASELINE_HARNESS_DIR, "markdown.js"));
+const VOID_HTML_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+const DROP_CONTENT_HTML_TAGS = new Set(["script", "style", "iframe", "object", "embed", "svg", "math", "noembed", "noframes"]);
+const SAFE_URI_PROTOCOLS = new Set(["http:", "https:", "mailto:", "tel:", "file:", "data:", "blob:"]);
 
-let baselineRendererMod = null;
-let baselineMarkdownMod = null;
-let baselineAttachmentsMod = null;
-if (HAS_BASELINE_SNAPSHOT) {
-  const baselineRendererUrl = pathToFileURL(path.join(BASELINE_HARNESS_DIR, "markdown-renderer.js")).href;
-  const baselineMarkdownUrl = pathToFileURL(path.join(BASELINE_HARNESS_DIR, "markdown.js")).href;
-  const baselineAttachmentsUrl = pathToFileURL(path.join(BASELINE_HARNESS_DIR, "attachments.js")).href;
-  [baselineRendererMod, baselineMarkdownMod, baselineAttachmentsMod] = await Promise.all([
-    import(baselineRendererUrl),
-    import(baselineMarkdownUrl),
-    import(baselineAttachmentsUrl),
-  ]);
+function decodeBasicHtmlEntities(value) {
+  return String(value ?? "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function escapeHtmlAttrValue(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 function createCapturingDOMPurify() {
   const hooks = new Map();
   let lastConfig = null;
+  let sanitizeCalls = 0;
+  const hookCalls = new Map();
+  const strippedTags = [];
+  const strippedAttrs = [];
+
+  const getHookList = name => hooks.get(name) ?? [];
+  const bumpHookCalls = name => hookCalls.set(name, (hookCalls.get(name) ?? 0) + 1);
+
+  const sanitizeHtmlWithConfig = (dirty, config) => {
+    const raw = String(dirty ?? "");
+    if (!config) return raw;
+
+    const allowedTags = Array.isArray(config.ALLOWED_TAGS) ? new Set(config.ALLOWED_TAGS.map(t => String(t).toLowerCase())) : null;
+    const forbidTags = Array.isArray(config.FORBID_TAGS) ? new Set(config.FORBID_TAGS.map(t => String(t).toLowerCase())) : new Set();
+    const allowedAttrs = Array.isArray(config.ALLOWED_ATTR) ? new Set(config.ALLOWED_ATTR.map(a => String(a).toLowerCase())) : null;
+    const forbidAttrs = Array.isArray(config.FORBID_ATTR) ? new Set(config.FORBID_ATTR.map(a => String(a).toLowerCase())) : new Set();
+    const uriSafeAttrs = Array.isArray(config.ADD_URI_SAFE_ATTR) ? new Set(config.ADD_URI_SAFE_ATTR.map(a => String(a).toLowerCase())) : new Set();
+    const allowDataAttr = config.ALLOW_DATA_ATTR !== false;
+    const allowAriaAttr = config.ALLOW_ARIA_ATTR !== false;
+    const allowUnknownProtocols = Boolean(config.ALLOW_UNKNOWN_PROTOCOLS);
+    const allowComments = Boolean(config.ALLOW_COMMENTS);
+    const uponAttrHooks = getHookList("uponSanitizeAttribute");
+    const afterAttrHooks = getHookList("afterSanitizeAttributes");
+
+    const tokenRe = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+    const openStack = [];
+    let dropContentTag = null;
+    let out = "";
+    let cursor = 0;
+    let match;
+
+    while ((match = tokenRe.exec(raw)) !== null) {
+      if (match.index > cursor && !dropContentTag) {
+        out += raw.slice(cursor, match.index);
+      }
+      cursor = tokenRe.lastIndex;
+
+      const token = match[0];
+      if (token.startsWith("<!--")) {
+        if (!dropContentTag && allowComments) out += token;
+        continue;
+      }
+
+      const isClosing = Boolean(match[1]);
+      const tagLower = match[2].toLowerCase();
+      const rawAttrChunk = match[3] || "";
+      const selfClosing = !isClosing && /\/\s*$/.test(rawAttrChunk);
+      const attrBody = selfClosing ? rawAttrChunk.replace(/\/\s*$/, "") : rawAttrChunk;
+
+      if (dropContentTag) {
+        if (isClosing && tagLower === dropContentTag) dropContentTag = null;
+        continue;
+      }
+
+      const tagDisallowed = forbidTags.has(tagLower) || (allowedTags !== null && !allowedTags.has(tagLower));
+      if (tagDisallowed) {
+        if (!isClosing) {
+          strippedTags.push(tagLower);
+          if (!selfClosing && DROP_CONTENT_HTML_TAGS.has(tagLower)) {
+            dropContentTag = tagLower;
+          }
+        }
+        continue;
+      }
+
+      if (isClosing) {
+        for (let i = openStack.length - 1; i >= 0; i--) {
+          if (openStack[i].tagLower === tagLower) {
+            openStack.length = i;
+            break;
+          }
+        }
+        out += token;
+        continue;
+      }
+
+      // 先完整解析所有原始属性，再执行白名单与钩子，确保 node.classList / getAttribute 不受属性书写顺序影响
+      const parsedAttrs = [];
+      const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrBody)) !== null) {
+        const rawName = am[1];
+        const attrLower = rawName.toLowerCase();
+        const hasValue = am[2] !== undefined || am[3] !== undefined || am[4] !== undefined;
+        const rawVal = am[2] ?? am[3] ?? am[4] ?? "";
+        parsedAttrs.push({
+          rawName,
+          attrLower,
+          rawToken: am[0],
+          hasValue,
+          rawVal,
+          decodedVal: hasValue ? decodeBasicHtmlEntities(rawVal) : "",
+        });
+      }
+
+      const attrMap = new Map();
+      for (const attr of parsedAttrs) {
+        attrMap.set(attr.attrLower, attr.decodedVal);
+      }
+      const mutatedKeys = new Set();
+      const parentEntry = openStack.length > 0 ? openStack[openStack.length - 1] : null;
+      const getClasses = () =>
+        new Set(
+          String(attrMap.get("class") ?? "")
+            .split(/\s+/)
+            .filter(Boolean),
+        );
+      const node = {
+        tagName: tagLower.toUpperCase(),
+        parentElement: parentEntry ? { tagName: parentEntry.tagLower.toUpperCase() } : null,
+        classList: {
+          contains: cls => getClasses().has(cls),
+          add: (...names) => {
+            const set = getClasses();
+            for (const name of names) {
+              if (name) set.add(name);
+            }
+            attrMap.set("class", [...set].join(" "));
+            mutatedKeys.add("class");
+          },
+        },
+        getAttribute: k => {
+          const key = String(k).toLowerCase();
+          return attrMap.has(key) ? attrMap.get(key) : null;
+        },
+        setAttribute: (k, v) => {
+          const key = String(k).toLowerCase();
+          attrMap.set(key, String(v));
+          mutatedKeys.add(key);
+        },
+      };
+
+      const keptAttrParts = [];
+      const emittedKeys = new Set();
+      for (const attr of parsedAttrs) {
+        if (forbidAttrs.has(attr.attrLower)) {
+          strippedAttrs.push({ tag: tagLower, attr: attr.attrLower, reason: "forbid-attr" });
+          continue;
+        }
+        const inAllowed = allowedAttrs === null || allowedAttrs.has(attr.attrLower);
+        const wildcardAllowed = (attr.attrLower.startsWith("data-") && allowDataAttr) || (attr.attrLower.startsWith("aria-") && allowAriaAttr);
+        if (!inAllowed && !wildcardAllowed) {
+          strippedAttrs.push({ tag: tagLower, attr: attr.attrLower, reason: "not-allowed-attr" });
+          continue;
+        }
+
+        const hookData = { attrName: attr.attrLower, attrValue: attr.decodedVal, keepAttr: true };
+        for (const fn of uponAttrHooks) {
+          bumpHookCalls("uponSanitizeAttribute");
+          fn(node, hookData);
+          if (!hookData.keepAttr) break;
+        }
+        if (!hookData.keepAttr) {
+          strippedAttrs.push({ tag: tagLower, attr: attr.attrLower, reason: "hook" });
+          continue;
+        }
+
+        if (!allowUnknownProtocols && (attr.attrLower === "href" || attr.attrLower === "src") && !uriSafeAttrs.has(attr.attrLower)) {
+          const protoMatch = /^\s*([a-z][a-z0-9+.-]*:)/i.exec(hookData.attrValue);
+          if (protoMatch && !SAFE_URI_PROTOCOLS.has(protoMatch[1].toLowerCase())) {
+            strippedAttrs.push({ tag: tagLower, attr: attr.attrLower, reason: "unknown-protocol" });
+            continue;
+          }
+        }
+
+        if (mutatedKeys.has(attr.attrLower)) {
+          const nextVal = attrMap.get(attr.attrLower) ?? "";
+          keptAttrParts.push(`${attr.rawName}="${escapeHtmlAttrValue(nextVal)}"`);
+          mutatedKeys.delete(attr.attrLower);
+        } else if (hookData.attrValue !== attr.decodedVal) {
+          keptAttrParts.push(`${attr.rawName}="${escapeHtmlAttrValue(hookData.attrValue)}"`);
+        } else {
+          keptAttrParts.push(attr.rawToken);
+        }
+        emittedKeys.add(attr.attrLower);
+      }
+
+      for (const fn of afterAttrHooks) {
+        bumpHookCalls("afterSanitizeAttributes");
+        fn(node);
+      }
+
+      for (const key of mutatedKeys) {
+        if (emittedKeys.has(key) || forbidAttrs.has(key)) continue;
+        if (allowedAttrs !== null && !allowedAttrs.has(key)) continue;
+        keptAttrParts.push(`${key}="${escapeHtmlAttrValue(attrMap.get(key) ?? "")}"`);
+        emittedKeys.add(key);
+      }
+
+      const closeSuffix = selfClosing ? "/>" : ">";
+      out += keptAttrParts.length > 0 ? `<${match[2]} ${keptAttrParts.join(" ")}${closeSuffix}` : `<${match[2]}${closeSuffix}`;
+      if (!selfClosing && !VOID_HTML_TAGS.has(tagLower)) {
+        openStack.push({ tagLower });
+      }
+    }
+
+    if (cursor < raw.length && !dropContentTag) {
+      out += raw.slice(cursor);
+    }
+    return out;
+  };
+
   return {
     createDOMPurify: () => ({
       isSupported: true,
       addHook(name, fn) {
-        hooks.set(name, fn);
+        const list = hooks.get(name) ?? [];
+        list.push(fn);
+        hooks.set(name, list);
       },
       sanitize(html, config) {
         lastConfig = config;
-        return String(html ?? "");
+        sanitizeCalls += 1;
+        return sanitizeHtmlWithConfig(html, config);
       },
     }),
     getHook(name) {
-      return hooks.get(name);
+      return hooks.get(name)?.[0];
+    },
+    getHookCallCount(name) {
+      return hookCalls.get(name) ?? 0;
+    },
+    getSanitizeCalls() {
+      return sanitizeCalls;
+    },
+    getStrippedTags() {
+      return [...strippedTags];
+    },
+    getStrippedAttrs() {
+      return [...strippedAttrs];
     },
     getLastConfig() {
       return lastConfig;
     },
   };
-}
-
-function makeBaselineRenderer() {
-  // 严禁在缺少未入库 temp/baseline-6072e9be6 快照时回退返回 makeNewRenderer() 伪造自比自恒真结果
-  if (!baselineRendererMod) {
-    return null;
-  }
-  const purifyHarness = createCapturingDOMPurify();
-  const instance = baselineRendererMod.createMarkdownRenderer({
-    marked,
-    Marked,
-    Renderer,
-    createDOMPurify: purifyHarness.createDOMPurify,
-  });
-  return { instance, purifyHarness };
 }
 
 function makeNewRenderer() {
@@ -375,7 +585,7 @@ const PARITY_CORPUS = [
   },
 ];
 
-// 不依赖 temp/baseline-6072e9be6 的固定预期语义断言：覆盖全部 15 组语料的结构、链接、表格、代码块、Goal 哨兵与 XSS 边界
+// 固定预期语义断言：覆盖全部 15 组语料的结构、链接、表格、代码块、Goal 哨兵与 XSS 边界
 function assertParityCorpusSemantics(itemName, html, { goalStripped = false } = {}) {
   switch (itemName) {
     case "短回复-中英混排与基础格式":
@@ -477,23 +687,16 @@ function assertParityCorpusSemantics(itemName, html, { goalStripped = false } = 
 }
 
 // ============================================================================
-// 测试 1：旧版 6072e9be6 迁移逐字节等价性 + DOMPurify 安全配置/Hook + 清理守卫（第 6.1 节第 1 条）
+// 测试 1：固定语义不变量 + DOMPurify 安全配置/Hook 实测 + 附件与公式边界（第 6.1 节第 1 条）
 // ============================================================================
 
-test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts 语义不变量与 6072e9be6 基线逐字节一致", () => {
-  const base = makeBaselineRenderer();
+test("1. 语义与安全不变量：markdownRenderer.ts / markdown.ts / attachments.ts 固定语义与 DOMPurify 配置/Hook 实测", () => {
   const next = makeNewRenderer();
 
-  const normalizeExpectedForMode = (html, options = {}) => (options.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(html) : html);
-
-  // 1a. 全部 15 组语料固定语义断言（无基线快照的干净 CI 同样真测），存在基线快照时同步执行逐字节严格对照（2026-12-29：userMessage 额外剔除块级标签间排版 `\n` 以安全恢复 pre-wrap）
+  // 1a. 全部 15 组语料固定语义断言（2026-12-29：userMessage 额外剔除块级标签间排版 `\n` 以安全恢复 pre-wrap）
   for (const item of PARITY_CORPUS) {
     const nextHtml = next.instance.markdown(item.text, [], item.options);
     assertParityCorpusSemantics(item.name, nextHtml, { goalStripped: false });
-    if (base) {
-      const baseHtml = normalizeExpectedForMode(base.instance.markdown(item.text, [], item.options), item.options);
-      assert.strictEqual(nextHtml, baseHtml, `渲染器迁移输出不一致：${item.name}`);
-    }
   }
 
   // 1a-2. 未闭合围栏代码块须自动闭合生成 <pre><code>
@@ -503,20 +706,14 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
     /<div class="code-block" data-code-lang="ts">[\s\S]*<pre><code>const x = 1;<\/code><\/pre><\/div>/,
     "未闭合代码块围栏必须正确生成 <pre><code>",
   );
-  if (base) {
-    assert.strictEqual(unclosedFenceHtml, base.instance.markdown("前文\n\n```ts\nconst x = 1;", [], {}));
-  }
 
-  // 1b. inlineQuotes、remoteImages、remoteVideos、inline、verifyImplicitFileRefs 语义断言 + 可选基线逐字节一致
+  // 1b. inlineQuotes、remoteImages、remoteVideos、inline、verifyImplicitFileRefs 固定语义断言
   const remoteImages = [{ source: "shot.png", url: "/api/images/abc12345678901234567890", name: "shot.png", mime: "image/png" }];
   const remoteVideos = [{ source: "clip.mp4", url: `/api/videos/${"a".repeat(64)}`, poster: `/api/videos/${"a".repeat(64)}/poster`, name: "clip.mp4" }];
   const mediaMd = "截图 ![示例](shot.png) 与视频 ![演示](clip.mp4)";
   const mediaHtml = next.instance.markdown(mediaMd, remoteImages, { remoteVideos });
   assert.match(mediaHtml, /data-remote-media="\/api\/images\/abc12345678901234567890"/, "远程图片应渲染受控 data-remote-media");
   assert.match(mediaHtml, /class="message-video-preview"[\s\S]*data-remote-media="\/api\/videos\/a{64}\/poster"/, "远程视频应渲染封面预览按钮");
-  if (base) {
-    assert.strictEqual(mediaHtml, base.instance.markdown(mediaMd, remoteImages, { remoteVideos }), "远程图片与视频预览输出必须与基线逐字节一致");
-  }
 
   const inlineQuoteText = "请修改「foo()」和正文";
   const quoteOpts = {
@@ -529,13 +726,6 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
     /class="inline-quote message-inline-quote"[^>]*data-elves-inline-quote="1"[^>]*data-kind="code"[^>]*>[\s\S]*foo\(\)/,
     "用户消息行内短引用须渲染胶囊节点",
   );
-  if (base) {
-    assert.strictEqual(
-      inlineQuoteHtml,
-      normalizeExpectedForMode(base.instance.markdown(inlineQuoteText, [], quoteOpts), quoteOpts),
-      "用户消息行内短引用渲染必须与基线（剔除块间排版换行后）逐字节一致",
-    );
-  }
 
   const verifyOpts = {
     verifyImplicitFileRefs: true,
@@ -546,11 +736,9 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   assert.ok(verifyHtml.includes("不存在 src/missing.ts"), "校验不存在的隐式路径须保持纯文本");
   assert.match(verifyHtml, /data-pending-file-path="src\/pending\.ts"/, "待探测隐式路径须渲染 pending 占位");
   assert.doesNotMatch(verifyHtml, /data-pending-file-path="src\/missing\.ts"/, "已确认不存在路径不得渲染 pending 占位");
-  if (base) {
-    assert.strictEqual(verifyHtml, base.instance.markdown(verifyMd, [], verifyOpts), "隐式文件引用三态校验输出必须与基线逐字节一致");
-  }
 
-  // 1c. DOMPurify 安全白名单不变量断言（无基线时同样生效）+ 有基线时深度一致 + uponSanitizeAttribute hook 实测
+  // 1c. DOMPurify 安全白名单不变量断言 + 真实消毒过滤与 uponSanitizeAttribute hook 执行实测
+  // 注：markdownRenderer.ts 仅注册 uponSanitizeAttribute 钩子，未注册 afterSanitizeAttributes。
   const purifyCfg = next.purifyHarness.getLastConfig();
   assert.ok(purifyCfg, "必须向 DOMPurify 传递显式安全白名单配置");
   assert.equal(purifyCfg.ALLOW_DATA_ATTR, false, "DOMPurify 必须关闭全局 data-* 通配放行");
@@ -573,9 +761,34 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   ]) {
     assert.ok(purifyCfg.ALLOWED_ATTR.includes(allowedAttr), `DOMPurify ALLOWED_ATTR 必须包含 ${allowedAttr}`);
   }
-  if (base) {
-    assert.deepStrictEqual(purifyCfg, base.purifyHarness.getLastConfig(), "DOMPurify 白名单配置必须与 6072e9be6 完全一致");
-  }
+  assert.ok(next.purifyHarness.getSanitizeCalls() >= PARITY_CORPUS.length, "全部语料渲染必须经过 DOMPurify.sanitize");
+  assert.ok(next.purifyHarness.getHookCallCount("uponSanitizeAttribute") > 0, "DOMPurify.sanitize 必须实际调用已注册的 uponSanitizeAttribute 安全钩子");
+
+  // 直接喂入脏 HTML 验证 FORBID_TAGS / FORBID_ATTR / ALLOWED_ATTR / uponSanitizeAttribute Hook 真实剥离与放行效果
+  const dirtyHtml = [
+    "<script>alert(1)</script>",
+    '<iframe src="https://evil.example"></iframe>',
+    '<div data-code-lang="ts;onclick=1" class="code-block" style="color:red" data-evil="1" aria-label="sneaky" onclick="alert(2)">',
+    '<a href="javascript:alert(3)">bad</a>',
+    '<a href="https://example.com" class="local-file-reference" data-local-file-path="//evil.com/x.js">badpath</a>',
+    '<span class="message-skill-reference" data-skill-name="git:commit">ok</span>',
+    '<span class="other" data-skill-name="git:commit">badskill</span>',
+    '<img class="message-image" src="https://evil.example/a.png" data-remote-media="https://evil.example/a.png">',
+    "</div>",
+  ].join("");
+  const hookCallsBefore = next.purifyHarness.getHookCallCount("uponSanitizeAttribute");
+  const sanitizedDirty = next.instance.sanitizeHtml(dirtyHtml);
+  assert.ok(next.purifyHarness.getHookCallCount("uponSanitizeAttribute") > hookCallsBefore, "sanitizeHtml 必须触发 uponSanitizeAttribute 钩子");
+  assert.doesNotMatch(sanitizedDirty, /<script\b|<iframe\b|alert\(1\)/i, "FORBID_TAGS 必须剥离 <script>/<iframe> 及其载荷");
+  assert.doesNotMatch(sanitizedDirty, /\s(?:style|data-evil|aria-label|onclick)=/i, "FORBID_ATTR 与 ALLOWED_ATTR 必须剥离 style/未知 data-*/aria-*/事件属性");
+  assert.doesNotMatch(sanitizedDirty, /data-code-lang="ts;onclick=1"/i, "Hook 必须剥离非法 data-code-lang");
+  assert.doesNotMatch(sanitizedDirty, /href="javascript:/i, "Hook 与协议检查必须剥离 javascript: 链接");
+  assert.doesNotMatch(sanitizedDirty, /data-local-file-path="\/\/evil\.com/i, "Hook 必须剥离协议相对公网路径");
+  assert.doesNotMatch(sanitizedDirty, /class="other"[^>]*data-skill-name=/i, "Hook 必须剥离非技能节点上的 data-skill-name");
+  assert.doesNotMatch(sanitizedDirty, /data-remote-media="https:\/\/evil\.example/i, "Hook 必须剥离公网 data-remote-media");
+  assert.doesNotMatch(sanitizedDirty, /src="https:\/\/evil\.example/i, "Hook 必须剥离公网 img src");
+  assert.match(sanitizedDirty, /<span class="message-skill-reference" data-skill-name="git:commit">ok<\/span>/, "合法技能节点属性必须保留");
+  assert.match(sanitizedDirty, /<a href="https:\/\/example\.com" class="local-file-reference">badpath<\/a>/, "合法外链与 class 必须保留");
 
   const hook = next.purifyHarness.getHook("uponSanitizeAttribute");
   assert.equal(typeof hook, "function", "必须注册 DOMPurify uponSanitizeAttribute 安全钩子");
@@ -609,7 +822,7 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   assert.equal(runHook("img", { class: "message-image" }, "data-remote-media", "/api/images/abc12345678901234567890").keepAttr, true, "受控远程图片放行");
   assert.equal(runHook("img", { class: "message-image" }, "data-remote-media", "https://evil.com/a.png").keepAttr, false, "公网 data-remote-media 拦截");
 
-  // 1d. markdown.js 流式修复与 Goal 哨兵函数：全部 22 组样本固定预期精确断言（无基线快照同样严格校验），存在基线时额外逐字节对照
+  // 1d. markdown.ts 流式修复与 Goal 哨兵函数：全部 22 组样本固定预期精确断言
   const repairSamples = [
     { sample: "普通文本", stabilized: "普通文本", finalText: "普通文本", streamingText: "普通文本" },
     {
@@ -701,23 +914,6 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
     assert.strictEqual(actualStabilized, stabilized, `stabilizeStreamingMarkdown 固定预期不符：${JSON.stringify(sample)}`);
     assert.strictEqual(actualFinal, finalText, `stripGoalSentinelForDisplay(final) 固定预期不符：${JSON.stringify(sample)}`);
     assert.strictEqual(actualStreaming, streamingText, `stripGoalSentinelForDisplay(streaming) 固定预期不符：${JSON.stringify(sample)}`);
-    if (baselineMarkdownMod) {
-      assert.strictEqual(
-        actualStabilized,
-        baselineMarkdownMod.stabilizeStreamingMarkdown(sample),
-        `stabilizeStreamingMarkdown 与基线不一致：${JSON.stringify(sample)}`,
-      );
-      assert.strictEqual(
-        actualFinal,
-        baselineMarkdownMod.stripGoalSentinelForDisplay(sample, { streaming: false }),
-        `stripGoalSentinelForDisplay(final) 与基线不一致：${JSON.stringify(sample)}`,
-      );
-      assert.strictEqual(
-        actualStreaming,
-        baselineMarkdownMod.stripGoalSentinelForDisplay(sample, { streaming: true }),
-        `stripGoalSentinelForDisplay(streaming) 与基线不一致：${JSON.stringify(sample)}`,
-      );
-    }
   }
   // 额外核验 Goal 哨兵剥离后渲染 HTML 不残留哨兵，且未闭合代码块内哨兵留在 <pre><code> 中
   const goalHalfHtml = next.instance.markdown(stabilizeStreamingMarkdown("Goal半截\n已完成 <!-- GOAL_COMP"), [], {});
@@ -758,33 +954,38 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   ];
   for (const [name, sample, expected] of liveSamples) assert.strictEqual(stabilizeStreamingMarkdown(sample), expected, name);
 
-  // 1e. attachments.ts 关键函数不变量（存在旧基线目录时同步校验逐字节一致）
+  // 1e. attachments.ts 关键函数不变量
   assert.strictEqual(canonicalImageMime("image/jpg; charset=utf-8"), "image/jpeg");
-  assert.match(videoPreviewMarkup(remoteVideos[0], "测试视频"), /<video|video-preview|测试视频/);
-  assert.equal(attachmentsFromRemoteImages(remoteImages).length, 1);
-  if (baselineAttachmentsMod) {
-    assert.strictEqual(canonicalImageMime("image/jpg; charset=utf-8"), baselineAttachmentsMod.canonicalImageMime("image/jpg; charset=utf-8"));
-    assert.strictEqual(videoPreviewMarkup(remoteVideos[0], "测试视频"), baselineAttachmentsMod.videoPreviewMarkup(remoteVideos[0], "测试视频"));
-    assert.deepStrictEqual(attachmentsFromRemoteImages(remoteImages), baselineAttachmentsMod.attachmentsFromRemoteImages(remoteImages));
-  }
+  const videoHtml = videoPreviewMarkup(remoteVideos[0], "测试视频");
+  assert.match(videoHtml, /<button[^>]*class="message-video-preview"/, "videoPreviewMarkup 须输出真实视频预览按钮容器");
+  assert.ok(videoHtml.includes(`data-remote-media="${remoteVideos[0].poster}"`), "videoPreviewMarkup 须携带远端视频封面地址");
+  assert.ok(
+    videoHtml.includes('alt="测试视频"') && videoHtml.includes('<span class="message-video-name">测试视频</span>'),
+    "videoPreviewMarkup 须在封面与标题节点安全展示“测试视频”",
+  );
+  assert.doesNotMatch(videoHtml, /<video\b|<source\b/i, "正文视频预览仅保留静态封面，不得直出 <video>/<source>");
+  assert.deepStrictEqual(attachmentsFromRemoteImages(remoteImages), [
+    {
+      kind: "remote",
+      source: "shot.png",
+      url: "/api/images/abc12345678901234567890",
+      mime: "image/png",
+      name: "shot.png",
+    },
+  ]);
   assert.strictEqual(safeInlineImageSource("javascript:alert(1)"), null);
 
-  // 1f. 确认无公式渲染（与线上基线保持一致）
+  // 1f. 确认无公式渲染
   const mathCheck = next.instance.markdown("行内 $x+1$ 与块级\n\n$$\na^2 + b^2 = c^2\n$$");
   assert.doesNotMatch(mathCheck, /md-math-/, "不得新增线上没有的公式渲染节点");
   assert.ok(mathCheck.includes("$x+1$") && mathCheck.includes("a^2 + b^2 = c^2"), "公式原文必须按纯文本保留");
-  if (base) {
-    assert.strictEqual(mathCheck, base.instance.markdown("行内 $x+1$ 与块级\n\n$$\na^2 + b^2 = c^2\n$$"));
-  }
 });
 
 // ============================================================================
 // 测试 2：逐字符与多策略分片流式逐步去壳 HTML 与一次性解析逐字节一致（第 6.1 节第 2、3 条）
-// 逐步输入用现在的流式修复规则处理后，再交给一次性渲染器（及可选 6072e9be6 基线）渲染；修复规则和旧版不同的步骤，只能是行内代码、表格和列表里缩进 4 格以上的行。
 // ============================================================================
 
-test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与一次性解析（及可选 6072e9be6 基线）逐字节一致", () => {
-  const base = makeBaselineRenderer();
+test("2. 逐字节自洽：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与一次性解析逐字节一致", () => {
   const oneShot = makeNewRenderer();
   let totalStepsVerified = 0;
   let totalDocumentsVerified = 0;
@@ -802,50 +1003,22 @@ test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去
 
       const plain = options.userMessage || options.fileDocument;
       const effective = plain ? acc : stabilizeStreamingMarkdown(acc);
-      if (baselineMarkdownMod && !plain) {
-        const baseEffective = baselineMarkdownMod.stabilizeStreamingMarkdown(acc);
-        if (effective !== baseEffective) {
-          const lastTwo = acc.split("\n").slice(-2).join("\n");
-          const baseLastLineStart = baseEffective.lastIndexOf("\n") + 1;
-          const baseLastLine = baseEffective.slice(baseLastLineStart);
-          const isMarkerOnlyTrim = /^[ \t]*[-*+_][-*+_ \t]*$/u.test(baseLastLine) && effective === baseEffective.slice(0, baseLastLineStart);
-          assert.ok(/`|^ *\||^ {4,}\S/mu.test(lastTwo) || isMarkerOnlyTrim, `流式修复规则在其他内容上和旧版不同 ${step}`);
-        }
-      }
       // 引用式链接的定义写到标题时（[spec]: 网址 "规），前面已经变成链接的文字保持链接，不像旧版那样退回方括号。
       const linkKept = /(?:^|\n)\[[^\]\n]+\]: \S+ "[^"\n]*$/u.test(acc) && previousHtml.includes(">设计规范</a>");
       if (linkKept) {
         assert.ok(actualStripped.includes(">设计规范</a>"), `已经变成链接的文字退回了方括号 ${step}`);
       } else {
         assert.strictEqual(actualStripped, oneShot.instance.markdown(effective, [], options), `增量引擎与一次性解析逐步不一致 ${step}`);
-        if (base) {
-          const expectedStepHtml =
-            options.userMessage && !options.fileDocument
-              ? stripUserMessageInterBlockNewlines(base.instance.markdown(effective, [], options))
-              : base.instance.markdown(effective, [], options);
-          assert.strictEqual(actualStripped, expectedStepHtml, `流式逐步与基线不一致 ${step}`);
-        }
       }
       previousHtml = actualStripped;
       totalStepsVerified++;
     }
 
-    // 流式收尾（streaming: false）再对照一次性解析、固定语义断言及可选基线最终态
+    // 流式收尾（streaming: false）再对照一次性解析与固定语义断言
     const finalSnap = engine.update(fullText, { streaming: false });
     const finalActual = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
     const finalText = options.userMessage || options.fileDocument ? fullText : stripGoalSentinelForDisplay(fullText, { streaming: false });
     assert.strictEqual(finalActual, oneShot.instance.markdown(finalText, [], options), `流式最终态与一次性解析不一致 [${docName} | ${label}]`);
-    if (base) {
-      const baseFinalText =
-        options.userMessage || options.fileDocument
-          ? fullText
-          : baselineMarkdownMod
-            ? baselineMarkdownMod.stripGoalSentinelForDisplay(fullText, { streaming: false })
-            : finalText;
-      const expectedFinalRaw = base.instance.markdown(baseFinalText, [], options);
-      const expectedFinal = options.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(expectedFinalRaw) : expectedFinalRaw;
-      assert.strictEqual(finalActual, expectedFinal, `流式最终态与基线不一致 [${docName} | ${label}]`);
-    }
     semanticCheck?.(finalActual);
     totalStepsVerified++;
     totalDocumentsVerified++;
@@ -1065,7 +1238,6 @@ test("4. 调度与异常恢复：FrameBudgetScheduler 2ms 预算与停止/非追
   assert.equal(directRan, true, "prefers-reduced-motion 开启时应同步直出");
 
   // 4b. 异常流式序列：中途停止 -> 断线重同步改写前文 -> 后置 linkDef -> reset
-  const base = makeBaselineRenderer();
   const oneShot = makeNewRenderer();
   const engine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
 
@@ -1098,12 +1270,6 @@ test("4. 调度与异常恢复：FrameBudgetScheduler 2ms 预算与停止/非追
     assert.strictEqual(actual, step.expectedHtml, `异常恢复步固定预期 HTML 不符：${JSON.stringify(step)}`);
     const expectedText = step.streaming ? stabilizeStreamingMarkdown(step.text) : stripGoalSentinelForDisplay(step.text, { streaming: false });
     assert.strictEqual(actual, oneShot.instance.markdown(expectedText, [], {}), `异常恢复步与一次性解析不一致：${JSON.stringify(step)}`);
-    if (base) {
-      const baseExpectedText = step.streaming
-        ? baselineMarkdownMod.stabilizeStreamingMarkdown(step.text)
-        : baselineMarkdownMod.stripGoalSentinelForDisplay(step.text, { streaming: false });
-      assert.strictEqual(actual, base.instance.markdown(baseExpectedText, [], {}), `异常恢复步与基线不一致：${JSON.stringify(step)}`);
-    }
   }
 
   engine.reset();
@@ -1112,16 +1278,13 @@ test("4. 调度与异常恢复：FrameBudgetScheduler 2ms 预算与停止/非追
   const afterResetHtml = renderDocumentHtml(afterReset);
   assert.strictEqual(afterResetHtml, "<p>重置后新内容</p>\n", "reset 后重渲染应精确输出新内容且不残留旧块");
   assert.strictEqual(afterResetHtml, oneShot.instance.markdown("重置后新内容", [], {}));
-  if (base) {
-    assert.strictEqual(afterResetHtml, base.instance.markdown("重置后新内容", [], {}));
-  }
 });
 
 // ============================================================================
 // 测试 5：大 Markdown 文件预览分段解析（OPT-029 fileDocument:true）与 Reader 上限守卫（第 6.1 节第 7 条）
 // ============================================================================
 
-test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be6 fileDocument:true 逐字节一致，4 MiB / 256 KiB 规则完好", () => {
+test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与一次性 fileDocument:true 解析逐字节一致，4 MiB / 256 KiB 规则完好", () => {
   const sections = [];
   for (let i = 0; i < 60; i++) {
     sections.push(
@@ -1135,10 +1298,8 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be
   const bigMarkdown = sections.join("\n");
   assert.ok(bigMarkdown.length > 10_000, `大文档样本长度=${bigMarkdown.length}`);
 
-  const base = makeBaselineRenderer();
   const oneShot = makeNewRenderer();
   const expectedOneShot = oneShot.instance.markdown(bigMarkdown, [], { fileDocument: true });
-  const expectedBaseline = base ? base.instance.markdown(bigMarkdown, [], { fileDocument: true }) : null;
 
   const engine = createIncrementalMarkdownEngine({
     fileDocument: true,
@@ -1167,9 +1328,6 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be
   assert.equal((longParseHtml.match(/<h2>章节 \d+<\/h2>/g) || []).length, 60, "大文件必须完整渲染全部 60 个章节标题");
   assert.equal((longParseHtml.match(/<table>/g) || []).length, 60, "大文件必须完整渲染全部 60 张表格");
   assert.equal((longParseHtml.match(/data-code-lang="ts"/g) || []).length, 60, "大文件必须完整渲染全部 60 个代码块");
-  if (expectedBaseline !== null) {
-    assert.strictEqual(longParseHtml, expectedBaseline, "大 Markdown 文件分段解析最终 HTML 必须与 6072e9be6 fileDocument:true 100% 逐字节一致");
-  }
 
   // 校验 MarkdownView 按视口挂载（OPT-029）与 Reader 4 MiB / 256 KiB textWindow 规则完好
   const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
@@ -2921,91 +3079,244 @@ test("2026-12-23 回归：流式长列表文件链接保持稳定 block.id 且�
   assert.equal(crlfStep2.blocks[0]?.id, crlfStep1.blocks[0]?.id);
   assert.equal(crlfStep2.blocks[1]?.id, crlfStep1.blocks[1]?.id);
 
-  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
-  const mdTsSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.ts"), "utf8");
-  const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
+  const mdViewAst = parseTsxFile(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"));
+  const mdTsAst = parseTsxFile(path.join(MARKDOWN_ENGINE_DIR, "markdown.ts"));
+  const mdSheet = parseCss(readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8"), {
+    source: "apps/elves-workspace/src/engines/markdown/markdown.css",
+  });
 
-  assert.match(mdViewSrc, /const useIsomorphicLayoutEffect = typeof window !== "undefined" \? useLayoutEffect : useEffect;/);
-  assert.doesNotMatch(mdViewSrc, /markdown-stream-update/, "流式提交不得延迟至下一帧 rAF");
-  const htmlBlockLayoutRe =
-    /const HtmlBlockView = memo\(function HtmlBlockView[\s\S]*?useIsomorphicLayoutEffect\(\(\) => \{\s*const el = containerRef\.current;/;
-  assert.match(mdViewSrc, htmlBlockLayoutRe, "HtmlBlockView 须在绘制前同步绑定文件引用");
-  assert.match(mdTsSrc, /node\.className = "ui-icon";/, "图标本体不得带外边距类");
-  const explicitLinkCssRe = /\.markdown a\.message-file-reference\s*\{[\s\S]*?font-weight:\s*600;/;
-  assert.match(mdCssSrc, explicitLinkCssRe, "显式文件链接须恢复 600 字重");
-  const implicitLinkCssRe = /\.markdown a\.message-file-reference\.message-file-reference--implicit\s*\{[\s\S]*?display:\s*inline;/;
-  assert.match(mdCssSrc, implicitLinkCssRe);
-  const bgCodeLinkCssRe = /:root\[data-has-background="true"\]\s+\.markdown a\.message-file-reference\.message-file-reference--code\s*\{/;
-  assert.match(mdCssSrc, bgCodeLinkCssRe);
+  // AST 校验绘制前同步布局副作用声明、零 rAF 延迟更新与 HtmlBlockView 使用 memo + useIsomorphicLayoutEffect
+  const isTypeofWindowExpr = expr => {
+    const cur = unwrapTsExpr(expr);
+    if (cur?.type !== "UnaryExpression" || cur.operator !== "typeof") return false;
+    const arg = unwrapTsExpr(cur.argument);
+    return arg?.type === "Identifier" && arg.name === "window";
+  };
+  let isomorphicDeclValid = false;
+  let htmlBlockViewNode = null;
+  walkAst(mdViewAst.program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+      if (node.id.name === "useIsomorphicLayoutEffect") {
+        const init = unwrapTsExpr(node.init);
+        const testExpr = unwrapTsExpr(init?.test);
+        const testLeft = unwrapTsExpr(testExpr?.left);
+        const testRight = unwrapTsExpr(testExpr?.right);
+        const isBrowserCheck =
+          testExpr?.type === "BinaryExpression" &&
+          testExpr.operator === "!==" &&
+          ((isTypeofWindowExpr(testLeft) && getStaticStringValue(testRight) === "undefined") ||
+            (getStaticStringValue(testLeft) === "undefined" && isTypeofWindowExpr(testRight)));
+        const consequent = unwrapTsExpr(init?.consequent);
+        const alternate = unwrapTsExpr(init?.alternate);
+        isomorphicDeclValid =
+          init?.type === "ConditionalExpression" &&
+          isBrowserCheck &&
+          consequent?.type === "Identifier" &&
+          consequent.name === "useLayoutEffect" &&
+          alternate?.type === "Identifier" &&
+          alternate.name === "useEffect";
+      } else if (node.id.name === "HtmlBlockView") {
+        htmlBlockViewNode = node.init;
+      }
+    }
+  });
+  assert.equal(isomorphicDeclValid, true, 'MarkdownView 必须在 typeof window !== "undefined" 时选择 useLayoutEffect，否则回退 useEffect');
+  assert.equal(
+    hasAstNode(mdViewAst.program, n => n.type === "Literal" && n.value === "markdown-stream-update"),
+    false,
+    "流式提交不得延迟至下一帧 rAF",
+  );
+  const htmlBlockViewInit = unwrapTsExpr(htmlBlockViewNode);
+  const htmlBlockViewMemoCallee = htmlBlockViewInit?.type === "CallExpression" ? getMemberPath(htmlBlockViewInit.callee) : null;
+  assert.equal(htmlBlockViewMemoCallee === "memo" || htmlBlockViewMemoCallee === "React.memo", true, "HtmlBlockView 必须由 memo(...) 包裹以防无关状态重渲染");
+  assert.ok(
+    findCalls(htmlBlockViewInit.arguments?.[0], "useIsomorphicLayoutEffect").length > 0,
+    "HtmlBlockView 须在绘制前同步调用 useIsomorphicLayoutEffect 绑定文件引用",
+  );
+
+  const hasBareUiIconClass = hasAstNode(
+    mdTsAst.program,
+    n => n.type === "AssignmentExpression" && n.operator === "=" && getMemberPath(n.left) === "node.className" && getStaticStringValue(n.right) === "ui-icon",
+  );
+  assert.equal(hasBareUiIconClass, true, "图标本体不得带外边距类");
+
+  assert.equal(mdSheet.hasDeclaration(".markdown a.message-file-reference", "font-weight", "600"), true, "显式文件链接须恢复 600 字重");
+  assert.equal(
+    mdSheet.hasDeclaration(".markdown a.message-file-reference.message-file-reference--implicit", "display", "inline"),
+    true,
+    "隐式文件链接须保持 inline 自然折行",
+  );
+  assert.equal(
+    mdSheet.findRules(':root[data-has-background="true"] .markdown a.message-file-reference.message-file-reference--code').length > 0,
+    true,
+    "背景图模式下须保留代码文件链接对比度规则",
+  );
 });
 
 test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯片图标、基线 CSS 补齐与展开态思考按需缓释", async () => {
-  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
-  const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
-  const wsSheet = loadUiStylesheet("app-workspace");
-  const staticQuotesSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
-  const streamPacerStoreSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "stores/streamPacerStore.ts"), "utf8");
-  const toolOutputViewsSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ToolOutputViews.tsx"), "utf8");
-  const { ATOM_ICON_PATHS } = await import("../assets/harness/features/composer/atom-icon-paths.js");
+  const ssr = await getMarkdownSsr();
+  try {
+    const [mdViewMod, pacerStoreMod, { ATOM_ICON_PATHS }] = await Promise.all([
+      ssr.ssrLoadModule("/src/engines/markdown/MarkdownView.tsx"),
+      ssr.ssrLoadModule("/src/stores/streamPacerStore.ts"),
+      import("../assets/harness/features/composer/atom-icon-paths.js"),
+    ]);
+    const mdViewAst = parseTsxFile(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"));
+    const mdSheet = parseCss(readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8"), {
+      source: "apps/elves-workspace/src/engines/markdown/markdown.css",
+    });
+    const wsSheet = loadUiStylesheet("app-workspace");
+    const staticQuotesAst = parseTsxFile(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/StaticUserQuotesBar.tsx"));
+    const toolOutputViewsAst = parseTsxFile(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ToolOutputViews.tsx"));
 
-  // 1) 行内芯片图标 100% 与 prosemirror-prompt.js 单源对齐（1.6 线宽 + OPT-011 方案 F 对话气泡双引号 + 方案 J 双层技能卡），且 StaticUserQuotesBar 移除重复 useLayoutEffect
-  assert.match(mdViewSrc, /\["stroke-width",\s*"1\.6"\]/, "MarkdownView 行内芯片图标线宽须统一为 1.6");
-  assert.doesNotMatch(mdViewSrc, /\["stroke-width",\s*"1\.8"\]/, "不得残留旧版 1.8 线宽芯片图标");
-  for (const key of ["skillCard", "folderClosed", "document", "fileChange", "code", "quote"]) {
-    assert.ok(ATOM_ICON_PATHS[key], `prosemirror-prompt.js 应定义 ${key} 路径`);
-    assert.equal(mdViewSrc.includes(ATOM_ICON_PATHS[key]), true, `MarkdownView INLINE_CHIP_SVG_PATHS 须与编辑框 ${key} 路径逐字一致`);
-  }
-  assert.doesNotMatch(staticQuotesSrc, /\buseLayoutEffect\s*\(/, "StaticUserQuotesBar 不得再对气泡重复执行 useLayoutEffect 图标注入");
+    // 1) 行内芯片图标 100% 与 prosemirror-prompt.js 单源对齐（1.6 线宽 + OPT-011 方案 F 对话气泡双引号 + 方案 J 双层技能卡），实测运行 createInlineChipSvgIcon
+    const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const recordedAttrs = new Map();
+    const makeMiniEl = tag => ({
+      tag,
+      dataset: {},
+      setAttribute(k, v) {
+        recordedAttrs.set(`${tag}:${k}`, v);
+      },
+      append() {},
+      appendChild() {},
+      innerHTML: "",
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: {
+        createElement: makeMiniEl,
+        createElementNS: (_ns, tag) => makeMiniEl(tag),
+        addEventListener() {},
+        querySelectorAll: () => [],
+      },
+    });
+    try {
+      mdViewMod.createInlineChipSvgIcon("skill", "inline-skill-icon", ["skillIcon", "skill"]);
+    } finally {
+      if (prevDocDesc) Object.defineProperty(globalThis, "document", prevDocDesc);
+      else delete globalThis.document;
+    }
+    assert.equal(recordedAttrs.get("svg:stroke-width"), "1.6", "MarkdownView 行内芯片图标线宽须统一为 1.6");
+    assert.notEqual(recordedAttrs.get("svg:stroke-width"), "1.8", "不得残留旧版 1.8 线宽芯片图标");
+    for (const key of ["skillCard", "folderClosed", "document", "fileChange", "code", "quote"]) {
+      assert.ok(ATOM_ICON_PATHS[key], `prosemirror-prompt.js 应定义 ${key} 路径`);
+      assert.equal(mdViewMod.INLINE_CHIP_SVG_PATHS[key], ATOM_ICON_PATHS[key], `MarkdownView INLINE_CHIP_SVG_PATHS.${key} 须与编辑框路径逐字一致`);
+    }
+    assert.equal(findCalls(staticQuotesAst.program, "useLayoutEffect").length, 0, "StaticUserQuotesBar 不得再对气泡重复执行 useLayoutEffect 图标注入");
 
-  // 2) 流式块内媒体原位保留：HtmlBlockView 锁定媒体块 dangerouslySetInnerHTML 并通过 reconcileHtmlBlockPreservingMedia 原位对账
-  assert.match(mdViewSrc, /export function reconcileHtmlBlockPreservingMedia\(/);
-  assert.match(mdViewSrc, /dangerouslySetInnerHTML=\{\{\s*__html:\s*renderedHtmlProp\s*\}\}/);
-
-  // 3) markdown.css 与 workspace-app.css 补齐基线 6072e9be6 表格列对齐、任务复选框、附件/重试占位与用户气泡芯片规则
-  assert.match(mdCssSrc, /\.markdown th\[align="center"\],\s*\.markdown td\[align="center"\]\s*\{\s*text-align:\s*center;\s*\}/);
-  assert.match(mdCssSrc, /\.markdown th\[align="right"\],\s*\.markdown td\[align="right"\]\s*\{\s*text-align:\s*right;\s*\}/);
-  assert.match(mdCssSrc, /\.markdown input\[type="checkbox"\]\s*\{[\s\S]*?accent-color:\s*var\(--accent-solid\);/);
-  assert.match(mdCssSrc, /\.attachment-placeholder\s*\{[\s\S]*?display:\s*block;[\s\S]*?font-size:\s*0\.85714rem;/);
-  assert.match(mdCssSrc, /\.image-load-retry\s*\{[\s\S]*?cursor:\s*pointer;/);
-  assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "background", /7%,\s*transparent/), true);
-  assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "border-color", /16%,\s*transparent/), true);
-  for (const sel of [".inline-file", ".message-file-mention", ".markdown a.message-file-mention"]) {
+    // 2) 流式块内媒体原位保留：导出 reconcileHtmlBlockPreservingMedia 且 HtmlBlockView 渲染受控 dangerouslySetInnerHTML 并调用原位对账
+    assert.equal(typeof mdViewMod.reconcileHtmlBlockPreservingMedia, "function", "MarkdownView 必须导出 reconcileHtmlBlockPreservingMedia");
+    let htmlBlockViewNode = null;
+    walkAst(mdViewAst.program, node => {
+      if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "HtmlBlockView") {
+        htmlBlockViewNode = node.init;
+      }
+    });
+    assert.ok(htmlBlockViewNode, "MarkdownView 必须定义 HtmlBlockView");
     assert.equal(
-      wsSheet
-        .findRules(sel)
-        .some(rule => rule.media.length === 0 && rule.declarations.some(d => d.prop === "max-width" && d.value === "min(200px, calc(100vw - 84px))")),
+      findJsxOpenings(htmlBlockViewNode).some(opening => Boolean(getJsxAttr(opening, "dangerouslySetInnerHTML"))),
       true,
-      `${sel} 桌面端 max-width 须为 min(200px, calc(100vw - 84px))`,
+      "HtmlBlockView 必须通过 dangerouslySetInnerHTML 渲染净化后 HTML",
     );
-  }
-  assert.equal(
-    wsSheet.hasDeclaration(".message-inline-quote", "max-width", "min(140px, calc(100vw - 84px))", {
-      media: /max-width:\s*760px/,
-    }),
-    true,
-    "手机端 .message-inline-quote max-width 须为 min(140px, calc(100vw - 84px))",
-  );
-  assert.equal(wsSheet.findRules('.message-skill[data-skill-unresolved="true"]').length > 0, true);
+    assert.ok(
+      findCalls(htmlBlockViewNode, "reconcileHtmlBlockPreservingMedia").length > 0,
+      "HtmlBlockView 必须调用 reconcileHtmlBlockPreservingMedia 原位对账",
+    );
 
-  // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，阶段 1 返工 F3：挂载有字即一次全显打底，空挂载平滑出字）
-  assert.match(streamPacerStoreSrc, /export function useOnDemandStreamPacedText\(/);
-  assert.match(streamPacerStoreSrc, /resolveStreamPacerInitialSyncAction\(/);
-  assert.match(streamPacerStoreSrc, /shouldSeedStreamPacerOnSync\(/);
-  assert.match(streamPacerStoreSrc, /if\s*\(\s*action\s*===\s*"seed_existing"\s*\)\s*return\s*true;/);
-  assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
+    // 3) markdown.css 与 workspace-app.css 补齐基线 6072e9be6 表格列对齐、任务复选框、附件/重试占位与用户气泡芯片规则
+    assert.equal(mdSheet.hasDeclaration('.markdown th[align="center"], .markdown td[align="center"]', "text-align", "center"), true);
+    assert.equal(mdSheet.hasDeclaration('.markdown th[align="right"], .markdown td[align="right"]', "text-align", "right"), true);
+    assert.equal(mdSheet.hasDeclaration('.markdown input[type="checkbox"]', "accent-color", "var(--accent-solid)"), true);
+    assert.equal(mdSheet.hasDeclaration(".attachment-placeholder", "display", "block"), true);
+    assert.equal(mdSheet.hasDeclaration(".attachment-placeholder", "font-size", "0.85714rem"), true);
+    assert.equal(mdSheet.hasDeclaration(".image-load-retry", "cursor", "pointer"), true);
+    assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "background", /7%,\s*transparent/), true);
+    assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "border-color", /16%,\s*transparent/), true);
+    for (const sel of [".inline-file", ".message-file-mention", ".markdown a.message-file-mention"]) {
+      assert.equal(
+        wsSheet
+          .findRules(sel)
+          .some(rule => rule.media.length === 0 && rule.declarations.some(d => d.prop === "max-width" && d.value === "min(200px, calc(100vw - 84px))")),
+        true,
+        `${sel} 桌面端 max-width 须为 min(200px, calc(100vw - 84px))`,
+      );
+    }
+    assert.equal(
+      wsSheet.hasDeclaration(".message-inline-quote", "max-width", "min(140px, calc(100vw - 84px))", {
+        media: /max-width:\s*760px/,
+      }),
+      true,
+      "手机端 .message-inline-quote max-width 须为 min(140px, calc(100vw - 84px))",
+    );
+    assert.equal(wsSheet.findRules('.message-skill[data-skill-unresolved="true"]').length > 0, true);
+
+    // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（实测阶段 1 返工 F3：挂载有字即一次全显打底，空挂载平滑出字）
+    assert.equal(typeof pacerStoreMod.useOnDemandStreamPacedText, "function", "streamPacerStore 必须导出 useOnDemandStreamPacedText");
+    assert.equal(
+      pacerStoreMod.resolveStreamPacerInitialSyncAction({ isFirstForKey: true, fullTextLength: 12 }),
+      "seed_existing",
+      "挂载时已有字应返回 seed_existing 打底全显",
+    );
+    assert.equal(pacerStoreMod.resolveStreamPacerInitialSyncAction({ isFirstForKey: true, fullTextLength: 0 }), "skip_empty_mount", "空挂载不得种入空条目");
+    assert.equal(
+      pacerStoreMod.resolveStreamPacerInitialSyncAction({ isFirstForKey: true, fullTextLength: 12, seedIfNewOverride: false }),
+      "pace_normal",
+      "显式禁用打底时走正常出字",
+    );
+    assert.equal(
+      pacerStoreMod.shouldSeedStreamPacerOnSync({
+        action: "seed_existing",
+        tracked: false,
+        everDisplayedForKey: false,
+        currentDisplayedLength: 5,
+      }),
+      true,
+      "seed_existing 必须返回 true 以一次全显已有正文",
+    );
+    assert.equal(
+      pacerStoreMod.shouldSeedStreamPacerOnSync({
+        action: "pace_normal",
+        tracked: false,
+        everDisplayedForKey: true,
+        currentDisplayedLength: -1,
+      }),
+      true,
+      "已展示过正文的条目在进度被清空后必须续接打底防清空重打",
+    );
+    assert.equal(
+      pacerStoreMod.shouldSeedStreamPacerOnSync({
+        action: "pace_normal",
+        tracked: false,
+        everDisplayedForKey: false,
+        currentDisplayedLength: -1,
+      }),
+      false,
+      "全新流式条目不得跳过平滑出字",
+    );
+    assert.ok(findCalls(toolOutputViewsAst.program, "useOnDemandStreamPacedText").length > 0, "ToolOutputViews 必须调用 useOnDemandStreamPacedText");
+  } finally {
+    await closeMarkdownSsr();
+  }
 });
 
 test("2026-12-29 回归：用户气泡 .markdown 恢复 white-space: pre-wrap 并精确剔除块级标签间排版换行，保留连续空格且不复发多余空行", () => {
   const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
-  const paneSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ConversationPane.tsx"), "utf8");
+  const mdSheet = parseCss(mdCssSrc, { source: "apps/elves-workspace/src/engines/markdown/markdown.css" });
+  const paneAst = parseTsxFile(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ConversationPane.tsx"));
 
-  assert.match(
-    mdCssSrc,
-    /\.user-bubble\s+\.markdown\s*\{\s*white-space:\s*pre-wrap;\s*\}/,
+  assert.equal(
+    mdSheet.hasDeclaration(".user-bubble .markdown", "white-space", "pre-wrap"),
+    true,
     "markdown.css 须声明 .user-bubble .markdown { white-space: pre-wrap; } 以保留用户输入的连续普通空格",
   );
-  assert.match(mdCssSrc, /stripUserMessageInterBlockNewlines/, "markdown.css 注释须交叉引用块间换行剔除约束");
-  assert.match(paneSrc, /stripUserMessageInterBlockNewlines/, "ConversationPane.tsx 须交叉引用块间换行剔除约束");
+  assert.match(mdCssSrc, /\/\*[\s\S]*?stripUserMessageInterBlockNewlines[\s\S]*?\*\//, "markdown.css 注释须交叉引用块间换行剔除约束");
+  assert.equal(
+    paneAst.comments.some(c => paneAst.sourceText.slice(c.start, c.end).includes("stripUserMessageInterBlockNewlines")),
+    true,
+    "ConversationPane.tsx 注释须交叉引用块间换行剔除约束",
+  );
 
   // 1) 边界工具单测：仅剔除 <pre>/<code> 外紧邻块级标签的纯换行段，保留空格、属性内 `>` 与代码内换行
   assert.equal(
@@ -3105,7 +3416,6 @@ test("2026-12-29 回归：用户气泡 .markdown 恢复 white-space: pre-wrap �
 });
 
 test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及紧列表转松散列表逐字节一致", () => {
-  const base = makeBaselineRenderer();
   const oneShot = makeNewRenderer();
 
   // 1) 60 项三层嵌套列表：流式追加时已完成顶层项进入 settledBlocks 且严格 === 复用，累计分词字符数大幅下降
@@ -3147,9 +3457,6 @@ test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及
   const finalSnap = engine.update(longListDoc, { streaming: false });
   const finalListHtml = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
   assert.strictEqual(finalListHtml, oneShot.instance.markdown(longListDoc, [], {}), "长列表最终去壳 HTML 须与一次性解析逐字节一致");
-  if (base) {
-    assert.strictEqual(finalListHtml, base.instance.markdown(longListDoc, [], {}), "长列表最终去壳 HTML 须与基线一次性解析逐字节一致");
-  }
   assert.ok(sawMidstreamSettledListItems >= 50, `60 项长列表流式期间应逐项冻结至少 50 项，实际=${sawMidstreamSettledListItems}`);
   assert.ok(listItemReuseChecks >= 50, `已完成列表项应高频 === 复用，实际=${listItemReuseChecks}`);
   assert.ok(
@@ -3193,18 +3500,12 @@ test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及
         oneShot.instance.markdown(stabilized, [], {}),
         `1-2 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(text.slice(-12))}]`,
       );
-      if (base) {
-        assert.strictEqual(actual, base.instance.markdown(stabilized, [], {}), `1-2 逐字与基线不一致 [${label} | step ${i + 1}/${doc.length}]`);
-      }
       const firstListBlock = snap.blocks.find(b => b.tokenType === "list");
       if (firstListBlock) firstItemIds.push(firstListBlock.id);
     }
     const endSnap = stepEngine.update(doc, { streaming: false });
     const endHtml = stripHighlightAndBucketSpans(renderDocumentHtml(endSnap));
     assert.strictEqual(endHtml, oneShot.instance.markdown(doc, [], {}), `1-2 终态不一致 [${label}]`);
-    if (base) {
-      assert.strictEqual(endHtml, base.instance.markdown(doc, [], {}), `1-2 终态与基线不一致 [${label}]`);
-    }
     assert.equal(new Set(firstItemIds).size, 1, `[${label}] 首项在紧转松与收尾期间应保持稳定 block.id`);
   }
 
@@ -3665,7 +3966,6 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
 });
 
 test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先不解析不显示，列表后接分隔线逐字与终态均与一次性解析逐字节一致", () => {
-  const base = makeBaselineRenderer();
   const oneShot = makeNewRenderer();
 
   // 1) 流式稳定器边界：仅在最后一行只有 -、*、+、_ 和空格且无文字时暂隐；代码块、表格分隔行与已有文字行不受影响
@@ -3712,18 +4012,12 @@ test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先
         oneShot.instance.markdown(stabilized, [], {}),
         `F6 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(acc.slice(-16))}]`,
       );
-      if (base) {
-        assert.strictEqual(actual, base.instance.markdown(stabilized, [], {}), `F6 逐字与基线不一致 [${label} | step ${i + 1}/${doc.length}]`);
-      }
     }
 
     const finalSnap = stepEngine.update(doc, { streaming: false });
     const finalHtml = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
     assert.strictEqual(finalHtml, oneShot.instance.markdown(doc, [], {}), `F6 终态必须与一次性解析逐字节一致 [${label}]`);
     assert.match(finalHtml, /<hr>/, `F6 终态必须渲染分隔线 <hr> [${label}]`);
-    if (base) {
-      assert.strictEqual(finalHtml, base.instance.markdown(doc, [], {}), `F6 终态必须与基线一次性解析逐字节一致 [${label}]`);
-    }
     assert.doesNotMatch(finalHtml, /<li>\s*<p>/u, `F6 紧列表后接分隔线不得被误判成松散列表多出 <p> [${label}]`);
 
     const reloadedEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });

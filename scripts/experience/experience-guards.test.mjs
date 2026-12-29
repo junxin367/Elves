@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { getMemberPath, hasAstNode, parseTsxFile, unwrapTsExpr } from "../harness-ast.mjs";
 import { isExperienceTriggerPath } from "./check.mjs";
 import { REPO_ROOT } from "./replay.mjs";
 import { analyzeE16FadeFrames } from "./scenarios/e16.mjs";
@@ -244,23 +245,75 @@ test("验收修复（Neon R1 / R2）：E5 单次上翻直接跳顶必须识别�
 
 test("验收修复（Carbon C1 / C7 & Neon P1-P5）：E5 禁静默重试且复用 JUMP_BTN、E2b 中途采样前置与阈值受控、E11 出现前提交非空", async () => {
   const e2bMod = await import("./scenarios/e2b.mjs");
-  const e5Src = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e5.mjs"), "utf8");
-  const e2bSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e2b.mjs"), "utf8");
-  const e11Src = fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/scenarios/e11-extra.mjs"), "utf8");
+  const e5Ast = parseTsxFile(path.join(REPO_ROOT, "scripts/experience/scenarios/e5.mjs"));
+  const e2bAst = parseTsxFile(path.join(REPO_ROOT, "scripts/experience/scenarios/e2b.mjs"));
+  const e11Ast = parseTsxFile(path.join(REPO_ROOT, "scripts/experience/scenarios/e11-extra.mjs"));
   const limitsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "scripts/experience/limits.json"), "utf8"));
 
-  // C1：E5 自定义手势检查不得对“不符合”静默重试
-  const customIdx = e5Src.indexOf("if (item.custom)");
-  const beforeIdx = e5Src.indexOf("const before = await readScrollState(cdp);", customIdx);
-  assert.ok(customIdx > 0 && beforeIdx > customIdx, "应能定位 E5 的 item.custom 分支");
-  const customCodeOnly = e5Src.slice(customIdx, beforeIdx).replace(/\/\/[^\n]*/g, "");
-  assert.doesNotMatch(customCodeOnly, /\bcontinue\b/, "C1：item.custom 检出不符合时禁止静默重试第 2 轮");
+  // C1：E5 自定义手势检查不得对“不符合”静默重试（AST 定位 if (item.custom) 分支，防注释误匹配与窗口漂移）
+  let foundItemCustomIf = false;
+  let customIfHasContinue = false;
+  hasAstNode(e5Ast.program, node => {
+    if (node.type === "IfStatement" && getMemberPath(node.test) === "item.custom") {
+      foundItemCustomIf = true;
+      customIfHasContinue = hasAstNode(node.consequent, inner => inner.type === "ContinueStatement");
+      return true;
+    }
+    return false;
+  });
+  assert.equal(foundItemCustomIf, true, "应能通过 AST 定位 E5 的 if (item.custom) 分支");
+  assert.equal(customIfHasContinue, false, "C1：item.custom 检出不符合时禁止静默重试第 2 轮");
 
-  // P4：E5 单击恢复跟随检测必须复用顶部 JUMP_BTN 常量
-  assert.doesNotMatch(e5Src.slice(e5Src.indexOf("DESKTOP_GESTURES")), /button\[aria-label\*="最新消息"\]/, "P4：不应硬编码按钮选择器，必须复用 JUMP_BTN");
+  // P4：E5 DESKTOP_GESTURES 及后续逻辑不得硬编码恢复跟随按钮选择器，必须复用顶部 JUMP_BTN 常量
+  let desktopGesturesStart = -1;
+  hasAstNode(e5Ast.program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === "DESKTOP_GESTURES") {
+      desktopGesturesStart = node.start;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(desktopGesturesStart >= 0, "E5 应定义 DESKTOP_GESTURES 常量");
+  const hardcodedJumpSelector = 'button[aria-label*="最新消息"]';
+  const hasHardcodedJump = hasAstNode(e5Ast.program, node => {
+    if (node.start < desktopGesturesStart) return false;
+    if (node.type === "Literal" && typeof node.value === "string") return node.value.includes(hardcodedJumpSelector);
+    if (node.type === "TemplateElement") {
+      const text = node.value?.cooked ?? node.value?.raw ?? "";
+      return text.includes(hardcodedJumpSelector);
+    }
+    return false;
+  });
+  assert.equal(hasHardcodedJump, false, "P4：不应硬编码按钮选择器，必须复用 JUMP_BTN");
 
-  // P1：E2b 单变体入口不得把 MID_GAP_SAMPLER_START 延迟挂在 rawSymbolsSamplerSource 里
-  assert.doesNotMatch(e2bSrc, /rawSymbolsSamplerSource[\s\S]{0,120}MID_GAP_SAMPLER_START/, "P1：单变体 E2b② 必须在推送前启动中途间距采样");
+  // P1：E2b 单变体入口 runE2b 必须在 beforePlay 中启动 MID_GAP_SAMPLER_START，且不得挂入 rawSymbolsSamplerSource
+  let runE2bFn = null;
+  hasAstNode(e2bAst.program, node => {
+    if (node.type === "FunctionDeclaration" && node.id?.name === "runE2b") {
+      runE2bFn = node;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(runE2bFn, "e2b.mjs 应导出 runE2b 函数");
+  const hasBeforePlayMidGap = hasAstNode(
+    runE2bFn,
+    node =>
+      node.type === "Property" &&
+      node.key?.type === "Identifier" &&
+      node.key.name === "beforePlay" &&
+      hasAstNode(node.value, inner => inner.type === "Identifier" && inner.name === "MID_GAP_SAMPLER_START"),
+  );
+  assert.equal(hasBeforePlayMidGap, true, "P1：单变体 E2b② 必须在 beforePlay 中推送前启动中途间距采样");
+  const delayedInRawSymbols = hasAstNode(
+    e2bAst.program,
+    node =>
+      node.type === "Property" &&
+      node.key?.type === "Identifier" &&
+      node.key.name === "rawSymbolsSamplerSource" &&
+      hasAstNode(node.value, inner => inner.type === "Identifier" && inner.name === "MID_GAP_SAMPLER_START"),
+  );
+  assert.equal(delayedInRawSymbols, false, "P1：不得把 MID_GAP_SAMPLER_START 延迟挂在 rawSymbolsSamplerSource 里");
 
   // P2：analyzeMidTurnGap 在 *-steps 缺少摘要行/步骤行或未执行任何相邻比较时必须判为没测到
   assert.equal(typeof e2bMod.analyzeMidTurnGap, "function", "e2b.mjs 应导出 analyzeMidTurnGap 供单测校验");
@@ -291,9 +344,15 @@ test("验收修复（Carbon C1 / C7 & Neon P1-P5）：E5 禁静默重试且复�
   assert.equal(limitsJson.limits["E2b2.midShiftPx"], 1, "P5：limits.json 应管控 E2b2.midShiftPx");
   assert.equal(limitsJson.limits["E2b2.midStyleChanges"], 0, "P5：limits.json 应管控 E2b2.midStyleChanges");
 
-  // C7 / P3：E11 首开必须校验 commitsBeforeAppear 与 rootCommitsBeforeAppear 均大于 0
-  assert.match(e11Src, /commitsBeforeAppear\.length\s*>\s*0/, "P3：E11 必须校验出现前提交非空");
-  assert.match(e11Src, /rootCommitsBeforeAppear\s*>\s*0/, "C7：E11 必须校验出现前根组件重算次数 > 0");
+  // C7 / P3：E11 首开必须校验 commitsBeforeAppear.length > 0 与 rootCommitsBeforeAppear > 0（AST 检查排除注释误匹配）
+  const isPositiveCheck = (program, targetPath) =>
+    hasAstNode(program, node => {
+      if (node.type !== "BinaryExpression" || node.operator !== ">") return false;
+      const right = unwrapTsExpr(node.right);
+      return right?.type === "Literal" && right.value === 0 && getMemberPath(node.left) === targetPath;
+    });
+  assert.equal(isPositiveCheck(e11Ast.program, "commitsBeforeAppear.length"), true, "P3：E11 必须校验出现前提交非空");
+  assert.equal(isPositiveCheck(e11Ast.program, "rootCommitsBeforeAppear"), true, "C7：E11 必须校验出现前根组件重算次数 > 0");
 });
 
 test("阶段 3（E18 量具防漏报）：平滑上移与步骤收起检查对未滚动/未收起报没测到，对超限/回跳/正文随动报不通过", () => {

@@ -2304,6 +2304,43 @@ if ($mode -eq 'unauth') {
         "TUI 必须禁用自动更新"
     );
 
+    // 1b. TUI 返回不完整额度（缺少 gemini-weekly）时，同样回退 `agy usage --json` 兜底成功。
+    set_tui("incomplete");
+    set_p("ok");
+    let incomplete_fallback = expire_and_refresh_usage(&service, &cfg, 100).await;
+    assert_eq!(incomplete_fallback["refreshing"], false);
+    assert!(
+        incomplete_fallback["cacheStatus"]["error"].is_null(),
+        "TUI 额度不完整兜底成功后不应残留错误: {incomplete_fallback}"
+    );
+    assert_five_hour_pct(&incomplete_fallback, 28.0);
+    assert_eq!(
+        incomplete_fallback["usage"]["accountEmail"],
+        "fallback@example.test"
+    );
+    assert_eq!(
+        incomplete_fallback["usage"]["subscriptionType"],
+        "Google AI Pro"
+    );
+    assert_eq!(
+        lines("tui-starts.txt").len(),
+        2,
+        "incomplete 分支必须实际启动 TUI"
+    );
+    assert_eq!(
+        lines("usage-calls.txt").len(),
+        2,
+        "TUI 额度不完整时必须回退触发 `agy usage --json`"
+    );
+    // TUI incomplete 响应已顺带写入邮箱确认时间；重置 native_at 以保留步骤 2 对“尚未确认邮箱时优先走 TUI”的验证。
+    service
+        .quota_identities
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .expect("测试实例身份应存在")
+        .set_native_at_for_test(0);
+
     // 2. TUI 恢复正常后，因尚未确认原生邮箱（native_at=0），本次先走 TUI 确认邮箱并落盘 native_at。
     set_tui("ok");
     let via_tui = expire_and_refresh_usage(&service, &cfg, 100).await;
@@ -2311,7 +2348,7 @@ if ($mode -eq 'unauth') {
     assert_five_hour_pct(&via_tui, 40.0);
     assert_eq!(
         lines("usage-calls.txt").len(),
-        1,
+        2,
         "首次确认邮箱阶段 TUI 正常时不调用 usage 兜底"
     );
 
@@ -2326,7 +2363,7 @@ if ($mode -eq 'unauth') {
     assert_five_hour_pct(&via_cli_primary, 28.0);
     assert_eq!(
         lines("usage-calls.txt").len(),
-        2,
+        3,
         "邮箱确认后应直接走 usage 主通道"
     );
 
@@ -2345,7 +2382,7 @@ if ($mode -eq 'unauth') {
         both_failed["usage"]["observedAtMs"],
         via_cli_primary["usage"]["observedAtMs"]
     );
-    assert_eq!(lines("usage-calls.txt").len(), 3);
+    assert_eq!(lines("usage-calls.txt").len(), 4);
 
     // 5. 稳态 usage 主通道明确返回 401 未登录时，立即进入 unauthenticated 并清空快照，不回退 TUI。
     set_tui("ok");
@@ -2355,7 +2392,7 @@ if ($mode -eq 'unauth') {
     assert!(unauth["usage"].is_null());
     assert_eq!(
         lines("usage-calls.txt").len(),
-        4,
+        5,
         "usage 主通道已明确 401 时不得再回退 TUI"
     );
 
@@ -2371,7 +2408,7 @@ if ($mode -eq 'unauth') {
     assert!(tui_unauth["usage"].is_null());
     assert_eq!(
         lines("usage-calls.txt").len(),
-        5,
+        6,
         "登出态经 CLI 探活后若 TUI 返回 401 须严格标记 unauthenticated"
     );
 

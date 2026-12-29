@@ -4,6 +4,23 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
+import {
+  collectStaticStrings,
+  findAstNodes,
+  findCalls,
+  findJsxOpenings,
+  getExportedNames,
+  getImportSources,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  getPropertyKeyName,
+  jsxNameOf,
+  parseTsxFile,
+  unwrapTsExpr,
+} from "./harness-ast.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const dateTimeUtils = await importWorkspaceModule("packages/elves-ui/src/components/dateTimeUtils.ts");
@@ -408,53 +425,91 @@ test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向�
 });
 
 test("组件真源约束守卫：DateTimePicker（方案 C）与 ContextMenu（方案 B）符合零偏差设计规范", () => {
-  const dtSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"), "utf8");
-  const cmSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+  const dtAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"));
+  const cmAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"));
+  const hasToken = (program, token) => findJsxOpenings(program).some(op => getJsxClassTokens(op).has(token));
 
   // DateTimePicker：使用 @base-ui/react/popover + .elves-menu-popup + 响应式 7 列日历（326px 内每格 38×28 / 6px > 3px）+ ARIA grid/row/gridcell + 禁用原生 <select>
-  const dtCodeOnly = dtSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.match(dtSource, /@base-ui\/react\/popover/);
-  assert.match(dtSource, /elves-menu-popup/);
-  assert.match(dtSource, /w-\[326px\]/);
-  assert.match(dtSource, /grid-cols-7\s+gap-x-\[6px\]/);
-  assert.match(dtSource, /h-\[28px\]\s+w-full\s+max-w-\[38px\]/);
-  assert.match(dtSource, /gap-y-\[3px\]/);
-  assert.match(dtSource, /role="row"/);
-  assert.match(dtSource, /role="gridcell"/);
-  assert.match(dtSource, /useOverlayZIndex/);
-  assert.match(dtSource, /overlayZ\.nestedSelect/);
-  assert.match(dtSource, /collisionAvoidance=\{\{\s*fallbackAxisSide:\s*"none"\s*\}\}/);
-  assert.match(dtSource, /bg-\[color-mix\(in_srgb,var\(--text\)_3\.2%,var\(--control-bg\)\)\]/);
-  assert.doesNotMatch(dtSource, /var\(--side\)_(60|45)%,var\(--bg\)/);
-  assert.match(dtSource, /prevOpenRef/);
-  assert.equal(/<select[\s>]/.test(dtCodeOnly), false, "时间选择禁止使用浏览器原生 <select>");
+  assert.ok(getImportSources(dtAst.program).includes("@base-ui/react/popover"), "DateTimePicker 必须使用 @base-ui/react/popover");
+  for (const cls of ["elves-menu-popup", "w-[326px]", "grid-cols-7", "gap-x-[6px]", "h-[28px]", "w-full", "max-w-[38px]", "gap-y-[3px]"]) {
+    assert.equal(hasToken(dtAst.program, cls), true, `DateTimePicker 必须保留布局类名 ${cls}`);
+  }
+  const dtRoles = new Set(
+    findJsxOpenings(dtAst.program)
+      .map(op => getJsxStaticAttrText(op, "role"))
+      .filter(Boolean),
+  );
+  assert.equal(dtRoles.has("row"), true, "DateTimePicker 必须声明 role=row");
+  assert.equal(dtRoles.has("gridcell"), true, "DateTimePicker 必须声明 role=gridcell");
+  assert.ok(findCalls(dtAst.program, "useOverlayZIndex").length > 0, "DateTimePicker 必须接入 useOverlayZIndex");
+  assert.ok(findAstNodes(dtAst.program, n => getMemberPath(n) === "overlayZ.nestedSelect").length > 0, "DateTimePicker 内嵌下拉必须使用 overlayZ.nestedSelect");
+  const hasFallbackAxisNone = findJsxOpenings(dtAst.program).some(op => {
+    const prop = getObjProp(getJsxAttr(op, "collisionAvoidance")?.value?.expression, "fallbackAxisSide");
+    return unwrapTsExpr(prop?.value)?.value === "none";
+  });
+  assert.equal(hasFallbackAxisNone, true, 'DateTimePicker 须设置 collisionAvoidance={{ fallbackAxisSide: "none" }}');
+  const dtStrings = collectStaticStrings(dtAst.program);
+  assert.ok(dtStrings.length > 0, "DateTimePicker AST 静态字符串采集不得为空");
+  const dtHasBgToken =
+    findAstNodes(
+      dtAst.program,
+      n => n.type === "Literal" && typeof n.value === "string" && n.value.includes("bg-[color-mix(in_srgb,var(--text)_3.2%,var(--control-bg))]"),
+    ).length > 0;
+  assert.equal(dtHasBgToken, true, "DateTimePicker 须使用标准中性色底 bg-[color-mix(in_srgb,var(--text)_3.2%,var(--control-bg))]");
+  assert.equal(
+    dtStrings.some(s => /var\(--side\)_(60|45)%,var\(--bg\)/.test(s)),
+    false,
+    "DateTimePicker 不得回退旧 var(--side)_60%/45% 背景混合",
+  );
+  assert.ok(findAstNodes(dtAst.program, n => n.type === "Identifier" && n.name === "prevOpenRef").length > 0, "DateTimePicker 须使用 prevOpenRef 追踪开关边沿");
+  assert.equal(findJsxOpenings(dtAst.program, "select").length, 0, "时间选择禁止使用浏览器原生 <select>");
 
   // ContextMenu：方案 B 最小宽 176px + .elves-menu-popup + 选区保护 + 触屏退让 + 键盘锚点测量 + 子菜单 120ms 容错与退场
-  assert.match(cmSource, /elves-menu-popup/);
-  assert.match(cmSource, /min-w-\[176px\]/);
-  assert.match(cmSource, /onMouseDown=\{event => event\.preventDefault\(\)\}/);
-  assert.match(cmSource, /shouldYieldToNativeTouchMenu/);
-  assert.match(cmSource, /resolveKeyboardAnchorRect/);
-  assert.match(cmSource, /firstElementChild/);
-  assert.match(cmSource, /SUBMENU_CLOSE_DELAY_MS\s*=\s*120/);
-  assert.match(cmSource, /submenuClosing/);
-  assert.match(cmSource, /useOverlayZIndex/);
+  assert.equal(hasToken(cmAst.program, "elves-menu-popup"), true, "ContextMenu 必须复用 .elves-menu-popup");
+  assert.equal(hasToken(cmAst.program, "min-w-[176px]"), true, "ContextMenu 最小宽度必须为 176px");
+  const hasMouseDownPrevent = findJsxOpenings(cmAst.program).some(op => {
+    const handler = unwrapTsExpr(getJsxAttr(op, "onMouseDown")?.value?.expression);
+    return handler && findCalls(handler, p => Boolean(p?.endsWith(".preventDefault"))).length > 0;
+  });
+  assert.equal(hasMouseDownPrevent, true, "ContextMenu 须在 onMouseDown 调用 preventDefault() 保护选区");
+  assert.ok(findCalls(cmAst.program, "shouldYieldToNativeTouchMenu").length > 0, "ContextMenu 必须接入 shouldYieldToNativeTouchMenu");
+  assert.ok(
+    findAstNodes(cmAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "resolveKeyboardAnchorRect").length > 0,
+    "ContextMenu 必须定义 resolveKeyboardAnchorRect",
+  );
+  assert.ok(
+    findAstNodes(cmAst.program, n => {
+      const p = getMemberPath(n);
+      return Boolean(p?.includes("firstElementChild"));
+    }).length > 0,
+    "ContextMenu 键盘锚点测量须读取 firstElementChild",
+  );
+  const submenuDelayDecl = findAstNodes(
+    cmAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "SUBMENU_CLOSE_DELAY_MS",
+  )[0];
+  assert.equal(unwrapTsExpr(submenuDelayDecl?.init)?.value, 120, "SUBMENU_CLOSE_DELAY_MS 必须为 120");
+  assert.ok(findAstNodes(cmAst.program, n => n.type === "Identifier" && n.name === "submenuClosing").length > 0, "ContextMenu 须追踪 submenuClosing 退场态");
+  assert.ok(findCalls(cmAst.program, "useOverlayZIndex").length > 0, "ContextMenu 必须接入 useOverlayZIndex");
 });
 
 test("R1 审查回归守卫：Portal z-index 层级上下文、CSS @source 隔离及组件库交互与性能修复", () => {
-  const readUi = rel => readFileSync(path.join(REPO_ROOT, rel), "utf8");
+  const parseUi = rel => parseTsxFile(path.join(REPO_ROOT, rel));
 
   // 1. [R1-B P0-1] OverlayLayerContext 与 theme.css 层级令牌
-  const layerCtx = readUi("packages/elves-ui/src/primitives/OverlayLayerContext.tsx");
-  const uiIndex = readUi("packages/elves-ui/src/index.ts");
+  const layerCtxAst = parseUi("packages/elves-ui/src/primitives/OverlayLayerContext.tsx");
+  const uiIndexAst = parseUi("packages/elves-ui/src/index.ts");
   const themeCss = loadUiStylesheet("ui-theme").strippedCss;
-  assert.match(layerCtx, /OverlayLayerProvider/);
-  assert.match(layerCtx, /useOverlayZIndex/);
-  assert.match(layerCtx, /z-\[var\(--z-modal-menu,calc\(var\(--z-modal,500\)\+20\)\)\]/);
-  assert.match(layerCtx, /z-\[calc\(var\(--z-modal-menu,calc\(var\(--z-modal,500\)\+20\)\)\+10\)\]/);
-  assert.match(layerCtx, /z-\[var\(--z-modal-tooltip,calc\(var\(--z-modal,500\)\+40\)\)\]/);
-  assert.match(uiIndex, /OverlayLayerProvider/);
-  assert.match(uiIndex, /useOverlayZIndex/);
+  const layerExports = getExportedNames(layerCtxAst.program);
+  assert.equal(layerExports.has("OverlayLayerProvider"), true);
+  assert.equal(layerExports.has("useOverlayZIndex"), true);
+  const layerStrings = findAstNodes(layerCtxAst.program, n => n.type === "Literal" && typeof n.value === "string").map(n => n.value);
+  assert.ok(layerStrings.some(s => s.includes("z-[var(--z-modal-menu,calc(var(--z-modal,500)+20))]")));
+  assert.ok(layerStrings.some(s => s.includes("z-[calc(var(--z-modal-menu,calc(var(--z-modal,500)+20))+10)]")));
+  assert.ok(layerStrings.some(s => s.includes("z-[var(--z-modal-tooltip,calc(var(--z-modal,500)+40))]")));
+  const uiIndexExports = getExportedNames(uiIndexAst.program);
+  assert.equal(uiIndexExports.has("OverlayLayerProvider"), true);
+  assert.equal(uiIndexExports.has("useOverlayZIndex"), true);
   assert.match(themeCss, /--z-modal-menu:\s*calc\(var\(--z-modal,\s*500\)\s*\+\s*20\);/);
   assert.match(themeCss, /--z-modal-tooltip:\s*calc\(var\(--z-modal,\s*500\)\s*\+\s*40\);/);
   assert.match(themeCss, /--button-bg:/);
@@ -463,59 +518,135 @@ test("R1 审查回归守卫：Portal z-index 层级上下文、CSS @source 隔�
   // 2. [R1-C P1-9] workspace.css 纯净性与 workspace-app.css 拆分
   const pkgWorkspaceCss = loadUiStylesheet("ui-workspace").strippedCss;
   const appWorkspaceCss = loadUiStylesheet("app-workspace").strippedCss;
-  const entryTs = readUi("apps/elves-workspace/src/islands/entry.ts");
+  const entryAst = parseUi("apps/elves-workspace/src/islands/entry.ts");
   assert.equal(pkgWorkspaceCss.includes("apps/elves-workspace"), false, "@elves/ui workspace.css 不得扫描主工作区源码");
   assert.match(pkgWorkspaceCss, /@source "\.\.";/);
   assert.match(appWorkspaceCss, /@import "@elves\/ui\/styles\/workspace\.css";/);
   assert.match(appWorkspaceCss, /@source "\.\.";/);
-  assert.match(entryTs, /import "\.\.\/styles\/workspace-app\.css";/);
+  assert.equal(getImportSources(entryAst.program).includes("../styles/workspace-app.css"), true);
 
   // 3. [R1-B P1-1] Select 交互修复
-  const selectSrc = readUi("packages/elves-ui/src/primitives/Select.tsx");
-  assert.match(selectSrc, /excludeFromSearchThreshold\?:\s*boolean/);
-  assert.match(selectSrc, /opt\.disabled \|\| opt\.excludeFromSearchThreshold/);
-  assert.match(selectSrc, /initialEdge/);
-  assert.match(selectSrc, /prevOpenRef/);
-  assert.match(selectSrc, /nextFiltered\.findIndex\(opt => !opt\.disabled\)/);
-  assert.match(selectSrc, /useOverlayZIndex/);
+  const selectAst = parseUi("packages/elves-ui/src/primitives/Select.tsx");
+  assert.ok(
+    findAstNodes(selectAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "excludeFromSearchThreshold").length > 0,
+    "Select 须声明 excludeFromSearchThreshold 属性",
+  );
+  const excludesThreshold =
+    findAstNodes(
+      selectAst.program,
+      n =>
+        n.type === "LogicalExpression" &&
+        n.operator === "||" &&
+        getMemberPath(n.left) === "opt.disabled" &&
+        findAstNodes(n.right, r => getMemberPath(r) === "opt.excludeFromSearchThreshold").length > 0,
+    ).length > 0;
+  assert.equal(excludesThreshold, true, "Select 自动搜索阈值统计须跳过 disabled 与 excludeFromSearchThreshold 项");
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "Identifier" && n.name === "initialEdge").length > 0);
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "Identifier" && n.name === "prevOpenRef").length > 0);
+  assert.ok(
+    findCalls(selectAst.program, "nextFiltered.findIndex").some(call => {
+      const fn = unwrapTsExpr(call.arguments?.[0]);
+      return fn && findAstNodes(fn, n => n.type === "UnaryExpression" && n.operator === "!" && getMemberPath(n.argument) === "opt.disabled").length > 0;
+    }),
+    "Select 过滤后须定位首个非禁用项",
+  );
+  assert.ok(findCalls(selectAst.program, "useOverlayZIndex").length > 0);
 
   // 4. [R1-B P1-3] MobileScreen Tab 焦点与 mountedRef 修复
-  const mobileSrc = readUi("packages/elves-ui/src/primitives/MobileScreen.tsx");
-  assert.match(mobileSrc, /<OverlayLayerProvider inModal>/);
-  assert.match(mobileSrc, /mountedRef/);
-  assert.equal(/,\s*\[open,\s*mounted,\s*lockOwner\]/.test(mobileSrc), false, "open 入场 effect 严禁依赖 mounted 导致自取消 rAF");
-  assert.match(mobileSrc, /event\.key === "Tab"[\s\S]{0,220}hasOccludingTopMobileOverlay\(screen/);
+  const mobileAst = parseUi("packages/elves-ui/src/primitives/MobileScreen.tsx");
+  assert.ok(
+    findJsxOpenings(mobileAst.program, "OverlayLayerProvider").some(op => Boolean(getJsxAttr(op, "inModal"))),
+    "MobileScreen 必须包裹 <OverlayLayerProvider inModal>",
+  );
+  assert.ok(findAstNodes(mobileAst.program, n => n.type === "Identifier" && n.name === "mountedRef").length > 0);
+  const entryRafEffectHasMountedDep = findCalls(mobileAst.program, "useEffect").some(call => {
+    const body = call.arguments?.[0];
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    return (
+      findCalls(body, "requestAnimationFrame").length > 0 &&
+      deps?.type === "ArrayExpression" &&
+      deps.elements.some(e => e?.type === "Identifier" && e.name === "mounted")
+    );
+  });
+  assert.equal(entryRafEffectHasMountedDep, false, "open 入场 rAF effect 严禁依赖 mounted 导致自取消 rAF");
+  const tabHandlerGuardsOccluding =
+    findAstNodes(
+      mobileAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        findAstNodes(n.test, t => t.type === "BinaryExpression" && getMemberPath(t.left) === "event.key" && unwrapTsExpr(t.right)?.value === "Tab").length >
+          0 &&
+        findCalls(n.consequent, "hasOccludingTopMobileOverlay").length > 0,
+    ).length > 0;
+  assert.equal(tabHandlerGuardsOccluding, true, "MobileScreen Tab 焦点陷阱须跳过被上层移动弹层遮挡的页面");
 
   // 5. [R1-B P1-4] Dialog 遮罩防误关与 ConfirmDialog loading 锁
-  const dialogSrc = readUi("packages/elves-ui/src/primitives/Dialog.tsx");
-  assert.match(dialogSrc, /<OverlayLayerProvider inModal>/);
-  assert.match(dialogSrc, /createBackdropDismissGuard/);
-  assert.match(dialogSrc, /BACKDROP_DRAG_THRESHOLD_PX/);
-  assert.match(dialogSrc, /if \(!nextOpen && confirmLoading\)/);
-  assert.match(dialogSrc, /disabled=\{confirmLoading\}/);
+  const dialogAst = parseUi("packages/elves-ui/src/primitives/Dialog.tsx");
+  assert.ok(findJsxOpenings(dialogAst.program, "OverlayLayerProvider").some(op => Boolean(getJsxAttr(op, "inModal"))));
+  assert.equal(getExportedNames(dialogAst.program).has("createBackdropDismissGuard"), true);
+  assert.ok(findAstNodes(dialogAst.program, n => n.type === "VariableDeclarator" && n.id?.name === "BACKDROP_DRAG_THRESHOLD_PX").length > 0);
+  assert.ok(
+    findAstNodes(
+      dialogAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        findAstNodes(n.test, t => t.type === "Identifier" && t.name === "confirmLoading").length > 0 &&
+        findAstNodes(n.test, t => t.type === "UnaryExpression" && t.operator === "!" && t.argument?.name === "nextOpen").length > 0,
+    ).length > 0,
+    "ConfirmDialog confirmLoading 时必须阻止关闭",
+  );
+  assert.ok(
+    findJsxOpenings(dialogAst.program).some(op => getMemberPath(getJsxAttr(op, "disabled")?.value?.expression) === "confirmLoading"),
+    "ConfirmDialog confirmLoading 期间须禁用按钮",
+  );
   // 退场期（165ms）快照保护：ConfirmDialog / ContainerDialog 须接入 useRetainedDialogDisplay，且 ConfirmDialog 退场期拦截 onConfirm
-  assert.match(dialogSrc, /export function useRetainedDialogDisplay<T>/);
-  assert.equal((dialogSrc.match(/useRetainedDialogDisplay\(open,/g) ?? []).length, 2, "ConfirmDialog 与 ContainerDialog 均须接入退场期展示快照");
-  assert.match(dialogSrc, /if \(open === false \|\| confirmLoading\) return;/, "ConfirmDialog 退场期须拦截 onConfirm 防止误触旧回调");
+  assert.equal(getExportedNames(dialogAst.program).has("useRetainedDialogDisplay"), true);
+  assert.equal(findCalls(dialogAst.program, "useRetainedDialogDisplay").length, 2, "ConfirmDialog 与 ContainerDialog 均须接入退场期展示快照");
+  const confirmExitGuard =
+    findAstNodes(
+      dialogAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        n.consequent?.type === "ReturnStatement" &&
+        n.test?.type === "LogicalExpression" &&
+        n.test.operator === "||" &&
+        findAstNodes(n.test, t => t.type === "BinaryExpression" && getMemberPath(t.left) === "open" && unwrapTsExpr(t.right)?.value === false).length > 0 &&
+        findAstNodes(n.test, t => t.type === "Identifier" && t.name === "confirmLoading").length > 0,
+    ).length > 0;
+  assert.equal(confirmExitGuard, true, "ConfirmDialog 退场期须拦截 onConfirm 防止误触旧回调");
 
   // 6. [R1-B P1-5] Toast 性能优化与双 rAF
-  const toastSrc = readUi("packages/elves-ui/src/primitives/Toast.tsx");
-  const providerSlice = toastSrc.slice(toastSrc.indexOf("export function ToastProvider"));
-  assert.equal(providerSlice.includes("useSyncExternalStore"), false, "ToastProvider 不得订阅外部 Toast 队列");
-  assert.match(providerSlice, /useMemo<ToastContextValue>/);
-  assert.match(toastSrc, /requestAnimationFrame\(\(\) => \{\s*requestAnimationFrame\(/);
+  const toastAst = parseUi("packages/elves-ui/src/primitives/Toast.tsx");
+  const toastProviderFn = findAstNodes(toastAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "ToastProvider")[0];
+  assert.ok(toastProviderFn, "Toast.tsx 必须导出 ToastProvider");
+  assert.equal(findCalls(toastProviderFn.body, "useSyncExternalStore").length, 0, "ToastProvider 不得订阅外部 Toast 队列");
+  assert.ok(findCalls(toastProviderFn.body, "useMemo").length > 0, "ToastProvider 须使用 useMemo 稳定 context value");
+  const hasDoubleRaf = findCalls(toastAst.program, "requestAnimationFrame").some(outer => findCalls(outer.arguments?.[0], "requestAnimationFrame").length > 0);
+  assert.equal(hasDoubleRaf, true, "Toast 入场须使用双 rAF 确保首帧样式提交");
 
   // 7. [R1-B P2-2 / P2-4] Button、Input、PopoverMenu、Tooltip 细节对齐
-  const buttonSrc = readUi("packages/elves-ui/src/primitives/Button.tsx");
-  const inputSrc = readUi("packages/elves-ui/src/primitives/Input.tsx");
-  const popoverSrc = readUi("packages/elves-ui/src/primitives/PopoverMenu.tsx");
-  const tooltipSrc = readUi("packages/elves-ui/src/primitives/Tooltip.tsx");
-  assert.match(buttonSrc, /"danger-soft":/);
-  assert.match(buttonSrc, /--surface-button-outline,var\(--button-outline,transparent\)/);
-  assert.match(inputSrc, /hoverHighlight\?: boolean;/);
-  assert.doesNotMatch(inputSrc, /hover:not-focus-within:bg-composer-hover/, "用户要求（2026-12-21）去除 SearchInput 悬停背景变化");
-  assert.match(popoverSrc, /useOverlayZIndex/);
-  assert.match(tooltipSrc, /useOverlayZIndex/);
+  const buttonAst = parseUi("packages/elves-ui/src/primitives/Button.tsx");
+  const inputAst = parseUi("packages/elves-ui/src/primitives/Input.tsx");
+  const popoverAst = parseUi("packages/elves-ui/src/primitives/PopoverMenu.tsx");
+  const tooltipAst = parseUi("packages/elves-ui/src/primitives/Tooltip.tsx");
+  assert.ok(findAstNodes(buttonAst.program, n => n.type === "Property" && getObjProp({ type: "ObjectExpression", properties: [n] }, "danger-soft")).length > 0);
+  assert.ok(
+    findAstNodes(
+      buttonAst.program,
+      n => n.type === "Literal" && typeof n.value === "string" && n.value.includes("--surface-button-outline,var(--button-outline,transparent)"),
+    ).length > 0,
+  );
+  assert.ok(findAstNodes(inputAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "hoverHighlight").length > 0);
+  // 用户要求（2026-12-21）去除 SearchInput 悬停背景变化
+  const inputStrings = collectStaticStrings(inputAst.program);
+  assert.ok(inputStrings.length > 0, "Input AST 静态字符串采集不得为空");
+  assert.equal(
+    inputStrings.some(s => s.includes("hover:not-focus-within:bg-composer-hover")),
+    false,
+    "用户要求（2026-12-21）去除 SearchInput 悬停背景变化",
+  );
+  assert.ok(findCalls(popoverAst.program, "useOverlayZIndex").length > 0);
+  assert.ok(findCalls(tooltipAst.program, "useOverlayZIndex").length > 0);
 });
 
 test("W-18 / OPT-002 统一动效模块（lib/motion.ts）：时长常量、幂等等待与唯一真源去重", async () => {
@@ -908,7 +1039,7 @@ test("W-26 统一剪贴板模块（lib/clipboard.ts）：完整导出、降级�
 });
 
 test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 规格守卫", () => {
-  const readFile = rel => readFileSync(path.join(REPO_ROOT, rel), "utf8");
+  const parseUi = rel => parseTsxFile(path.join(REPO_ROOT, rel));
 
   // 1. workspace.css：经 PostCSS（loadHarnessCss）结构化校验严格 0 !important 与 UI-003 指针焦点规则
   const workspaceSheet = loadUiStylesheet("ui-workspace");
@@ -922,68 +1053,146 @@ test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 �
   assert.match(strippedCss, /:root\[data-input-modality="pointer"\]\s+\.elves-focus-ring/);
   assert.match(strippedCss, /prefers-reduced-motion:\s*reduce/);
 
-  // 2. W-10 Switch indeterminate 第三态 + HooksSection 联动
-  const switchSrc = readFile("packages/elves-ui/src/primitives/Switch.tsx");
-  const hooksSrc = readFile("apps/elves-workspace/src/pages/settings/extensions/HooksSection.tsx");
-  assert.match(switchSrc, /indeterminate\?:\s*boolean/);
-  assert.match(switchSrc, /ariaOverrideProps\.role\s*=\s*"checkbox"/);
-  assert.match(switchSrc, /ariaOverrideProps\["aria-checked"\]\s*=\s*"mixed"/);
-  assert.match(hooksSrc, /indeterminate=\{isDefault\}/);
+  // 2. W-10 Switch indeterminate 第三态 + HooksSection 联动（AST）
+  const switchAst = parseUi("packages/elves-ui/src/primitives/Switch.tsx");
+  const hooksAst = parseUi("apps/elves-workspace/src/pages/settings/extensions/HooksSection.tsx");
+  assert.ok(findAstNodes(switchAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "indeterminate").length > 0);
+  const assignRoleCheckbox =
+    findAstNodes(
+      switchAst.program,
+      n => n.type === "AssignmentExpression" && getMemberPath(n.left) === "ariaOverrideProps.role" && unwrapTsExpr(n.right)?.value === "checkbox",
+    ).length > 0;
+  const assignAriaMixed =
+    findAstNodes(
+      switchAst.program,
+      n =>
+        n.type === "AssignmentExpression" &&
+        n.left?.type === "MemberExpression" &&
+        getMemberPath(n.left.object) === "ariaOverrideProps" &&
+        unwrapTsExpr(n.left.property)?.value === "aria-checked" &&
+        unwrapTsExpr(n.right)?.value === "mixed",
+    ).length > 0;
+  assert.equal(assignRoleCheckbox && assignAriaMixed, true, "Switch indeterminate 第三态须设置 role=checkbox 与 aria-checked=mixed");
+  assert.ok(
+    findJsxOpenings(hooksAst.program, "Switch").some(op => getMemberPath(getJsxAttr(op, "indeterminate")?.value?.expression) === "isDefault"),
+    "HooksSection Switch 必须接入 indeterminate={isDefault}",
+  );
 
-  // 3. W-15 Spinner 星轨彗星全局 animationstart + visibilitychange 相位同步
-  const spinnerSrc = readFile("packages/elves-ui/src/primitives/Spinner.tsx");
-  assert.match(spinnerSrc, /addEventListener\("animationstart"/);
-  assert.match(spinnerSrc, /addEventListener\("visibilitychange"/);
-  assert.match(spinnerSrc, /addEventListener\?\.\("pageshow"/);
-  assert.match(spinnerSrc, /syncSpinnerAnimations/);
+  // 3. W-15 Spinner 星轨彗星全局 animationstart + visibilitychange 相位同步（AST）
+  const spinnerAst = parseUi("packages/elves-ui/src/primitives/Spinner.tsx");
+  const spinnerEventNames = new Set(
+    findCalls(spinnerAst.program, p => Boolean(p?.endsWith(".addEventListener")))
+      .map(call => unwrapTsExpr(call.arguments?.[0])?.value)
+      .filter(Boolean),
+  );
+  assert.equal(spinnerEventNames.has("animationstart"), true);
+  assert.equal(spinnerEventNames.has("visibilitychange"), true);
+  assert.equal(spinnerEventNames.has("pageshow"), true);
+  assert.equal(getExportedNames(spinnerAst.program).has("syncSpinnerAnimations"), true);
 
-  // 4. W-16 FileIcons 共享文件/文件夹图标
-  const fileIconsSrc = readFile("packages/elves-ui/src/components/FileIcons.tsx");
-  const fileIconsCodeOnly = fileIconsSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.match(fileIconsSrc, /WORKSPACE_FILE_ICON_COLORS/);
-  assert.match(fileIconsSrc, /folderOpen/);
-  assert.match(fileIconsSrc, /tab \? 1\.3 : 1\.35/);
-  assert.equal(/dangerouslySetInnerHTML/.test(fileIconsCodeOnly), false, "FileIcons 代码禁止使用 dangerouslySetInnerHTML");
+  // 4. W-16 FileIcons 共享文件/文件夹图标（AST 禁止 dangerouslySetInnerHTML）
+  const fileIconsAst = parseUi("packages/elves-ui/src/components/FileIcons.tsx");
+  assert.equal(getExportedNames(fileIconsAst.program).has("WORKSPACE_FILE_ICON_COLORS"), true);
+  assert.ok(findAstNodes(fileIconsAst.program, n => n.type === "Literal" && n.value === "folderOpen").length > 0);
+  const hasTabStrokeCond =
+    findAstNodes(
+      fileIconsAst.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        getMemberPath(n.test) === "tab" &&
+        unwrapTsExpr(n.consequent)?.value === 1.3 &&
+        unwrapTsExpr(n.alternate)?.value === 1.35,
+    ).length > 0;
+  assert.equal(hasTabStrokeCond, true, "FileIcons 描边宽度须为 tab ? 1.3 : 1.35");
+  assert.equal(
+    findAstNodes(fileIconsAst.program, n => n.type === "JSXAttribute" && jsxNameOf(n.name) === "dangerouslySetInnerHTML").length,
+    0,
+    "FileIcons 代码禁止使用 dangerouslySetInnerHTML",
+  );
 
-  // 5. W-19 MobileScreen 互斥路由键清理
-  const mobileSrc = readFile("packages/elves-ui/src/primitives/MobileScreen.tsx");
-  assert.match(mobileSrc, /MOBILE_SCREEN_ROUTE_KEYS/);
-  assert.match(mobileSrc, /clearMobileScreenRoutes/);
-  assert.match(mobileSrc, /stripRelatedReturnToParent/);
-  assert.match(mobileSrc, /elvesTools[\s\S]*elvesFiles[\s\S]*elvesTaskView[\s\S]*elvesSubagentsView[\s\S]*elvesSideCreation/);
+  // 5. W-19 MobileScreen 互斥路由键清理（AST 核对数组元素）
+  const mobileAst = parseUi("packages/elves-ui/src/primitives/MobileScreen.tsx");
+  const mobileExports = getExportedNames(mobileAst.program);
+  assert.equal(mobileExports.has("MOBILE_SCREEN_ROUTE_KEYS"), true);
+  assert.equal(mobileExports.has("clearMobileScreenRoutes"), true);
+  assert.equal(mobileExports.has("stripRelatedReturnToParent"), true);
+  const routeKeysDecl = findAstNodes(
+    mobileAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "MOBILE_SCREEN_ROUTE_KEYS",
+  )[0];
+  const routeKeys = collectStaticStrings(routeKeysDecl?.init);
+  for (const key of ["elvesTools", "elvesFiles", "elvesTaskView", "elvesSubagentsView", "elvesSideCreation"]) {
+    assert.equal(routeKeys.includes(key), true, `MOBILE_SCREEN_ROUTE_KEYS 须包含 ${key}`);
+  }
 
   // 6. W-20/21/22/30 Select & PopoverMenu 规格 + 基线回归守卫（UIP-0021/0065/0085/0112/0201/0226/0251/0261/0276/0279）
-  const popoverSrc = readFile("packages/elves-ui/src/primitives/PopoverMenu.tsx");
-  const selectSrc = readFile("packages/elves-ui/src/primitives/Select.tsx");
-  assert.match(popoverSrc, /descriptionPlacement\?:\s*MenuDescriptionPlacement/);
-  assert.match(popoverSrc, /popupHelpAfterTitle\?:\s*boolean/);
-  assert.match(popoverSrc, /export const DEFAULT_POPUP_MAX_HEIGHT = 360;/);
-  assert.match(popoverSrc, /max-h-\[min\(360px,var\(--popup-max-height,80dvh\)\)\]/);
-  assert.match(popoverSrc, /export function MenuButton/);
-  assert.match(popoverSrc, /resolveMenuPopupWidthStyle/);
-  assert.match(popoverSrc, /savedScrollTopRef/);
-  assert.match(popoverSrc, /isComposingRef/);
-  assert.match(selectSrc, /descriptionPlacement\?:\s*MenuDescriptionPlacement/);
-  assert.match(selectSrc, /popupHelpAfterTitle\?:\s*boolean/);
-  assert.match(selectSrc, /popupAutoWidth\?:\s*boolean/);
-  assert.match(selectSrc, /max-h-\[min\(360px,var\(--popup-max-height,80dvh\)\)\]/);
-  assert.match(selectSrc, /"--select-width": `calc\(\$\{width\} \* var\(--ui-narrow-unit, 1px\)\)`/);
-  assert.match(selectSrc, /w-\[var\(--select-width\)\]/);
-  assert.match(selectSrc, /isInlineDesc \? "shrink-0" : "min-w-0 \[overflow-wrap:anywhere\]"/);
-  assert.equal(selectSrc.includes('<Icon name="chevronDown" size={12} className="text-muted" />'), false, "UIP-0226/0279：Select 下拉箭头不得附加 text-muted");
-  assert.match(selectSrc, /<Icon name="chevronDown" size=\{12\} \/>/);
-  assert.match(selectSrc, /savedScrollTopRef/);
-  assert.match(selectSrc, /isComposingRef/);
+  const popoverAst = parseUi("packages/elves-ui/src/primitives/PopoverMenu.tsx");
+  const selectAst = parseUi("packages/elves-ui/src/primitives/Select.tsx");
+  const popoverExports = getExportedNames(popoverAst.program);
+  assert.ok(findAstNodes(popoverAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "descriptionPlacement").length > 0);
+  assert.ok(findAstNodes(popoverAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "popupHelpAfterTitle").length > 0);
+  const maxHDecl = findAstNodes(
+    popoverAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "DEFAULT_POPUP_MAX_HEIGHT",
+  )[0];
+  assert.equal(unwrapTsExpr(maxHDecl?.init)?.value, 360);
+  const hasPopupMaxHToken = ast => findJsxOpenings(ast.program).some(op => getJsxClassTokens(op).has("max-h-[min(360px,var(--popup-max-height,80dvh))]"));
+  assert.equal(hasPopupMaxHToken(popoverAst), true);
+  assert.equal(popoverExports.has("MenuButton"), true);
+  assert.equal(popoverExports.has("resolveMenuPopupWidthStyle"), true);
+  assert.ok(findAstNodes(popoverAst.program, n => n.type === "Identifier" && n.name === "savedScrollTopRef").length > 0);
+  assert.ok(findAstNodes(popoverAst.program, n => n.type === "Identifier" && n.name === "isComposingRef").length > 0);
 
-  // 7. W-24 全局方案 B 文本右键菜单与 @elves/ui 入口导出 + 全包禁止 dangerouslySetInnerHTML
-  const textMenuSrc = readFile("packages/elves-ui/src/components/TextContextMenu.tsx");
-  const indexSrc = readFile("packages/elves-ui/src/index.ts");
-  const motionSrc = readFile("packages/elves-ui/src/lib/motion.ts");
-  assert.match(textMenuSrc, /export function installTextContextMenu/);
-  assert.match(textMenuSrc, /export function GlobalTextContextMenu/);
-  assert.match(textMenuSrc, /export function createImageContextMenuItems/);
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "descriptionPlacement").length > 0);
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "popupHelpAfterTitle").length > 0);
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "TSPropertySignature" && n.key?.name === "popupAutoWidth").length > 0);
+  assert.equal(hasPopupMaxHToken(selectAst), true);
+  const selectWidthProps = findAstNodes(selectAst.program, n => n.type === "Property" && getPropertyKeyName(n.key, n.computed, true) === "--select-width");
+  assert.ok(selectWidthProps.length > 0, "Select 须通过 --select-width CSS 变量驱动数字宽度");
+  const hasNarrowSelectWidthFormula = selectWidthProps.some(prop => {
+    const val = unwrapTsExpr(prop.value);
+    if (val?.type !== "TemplateLiteral") return false;
+    const quasis = (val.quasis || []).map(q => q?.value?.cooked ?? q?.value?.raw ?? "");
+    const hasCalcPrefix = quasis[0]?.includes("calc(");
+    const hasNarrowUnit = quasis.slice(1).some(text => /\*\s*var\(--ui-narrow-unit,\s*1px\)/.test(text));
+    const hasWidthExpr = (val.expressions || []).some(expr => {
+      const unwrapped = unwrapTsExpr(expr);
+      return unwrapped?.type === "Identifier" && unwrapped.name === "width";
+    });
+    return Boolean(hasCalcPrefix && hasNarrowUnit && hasWidthExpr);
+  });
+  assert.equal(hasNarrowSelectWidthFormula, true, "Select 的 --select-width 必须保持 `calc(${width} * var(--ui-narrow-unit, 1px))` 窄屏缩放公式");
+  assert.ok(
+    findJsxOpenings(selectAst.program).some(op => getJsxClassTokens(op).has("w-[var(--select-width)]")),
+    "Select 触发器须接入 w-[var(--select-width)]",
+  );
+  const hasInlineDescClass =
+    findAstNodes(
+      selectAst.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        getMemberPath(n.test) === "isInlineDesc" &&
+        unwrapTsExpr(n.consequent)?.value === "shrink-0" &&
+        unwrapTsExpr(n.alternate)?.value === "min-w-0 [overflow-wrap:anywhere]",
+    ).length > 0;
+  assert.equal(hasInlineDescClass, true);
+  const chevronIconOpen = findJsxOpenings(selectAst.program, "Icon").find(op => getJsxStaticAttrText(op, "name") === "chevronDown");
+  assert.ok(chevronIconOpen, "Select 须渲染 chevronDown 图标");
+  assert.equal(unwrapTsExpr(getJsxAttr(chevronIconOpen, "size")?.value?.expression)?.value, 12);
+  assert.equal(getJsxClassTokens(chevronIconOpen).has("text-muted"), false, "UIP-0226/0279：Select 下拉箭头不得附加 text-muted");
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "Identifier" && n.name === "savedScrollTopRef").length > 0);
+  assert.ok(findAstNodes(selectAst.program, n => n.type === "Identifier" && n.name === "isComposingRef").length > 0);
+
+  // 7. W-24 全局方案 B 文本右键菜单与 @elves/ui 入口导出（AST getExportedNames）
+  const textMenuExports = getExportedNames(parseUi("packages/elves-ui/src/components/TextContextMenu.tsx").program);
+  const indexExports = getExportedNames(parseUi("packages/elves-ui/src/index.ts").program);
+  const motionExports = getExportedNames(parseUi("packages/elves-ui/src/lib/motion.ts").program);
+  const componentsIndexExports = getExportedNames(parseUi("packages/elves-ui/src/components/index.ts").program);
+  for (const sym of ["installTextContextMenu", "GlobalTextContextMenu", "createImageContextMenuItems"]) {
+    assert.equal(textMenuExports.has(sym), true, `TextContextMenu.tsx 必须导出 ${sym}`);
+  }
   for (const sym of ["canAnimateMotion", "prefersReducedMotion", "waitForMotionEnd"]) {
-    assert.ok(motionSrc.includes(`export function ${sym}`), `packages/elves-ui/src/lib/motion.ts 必须唯一导出 ${sym}`);
+    assert.equal(motionExports.has(sym), true, `packages/elves-ui/src/lib/motion.ts 必须唯一导出 ${sym}`);
   }
   for (const sym of [
     "MENU_EXIT_DURATION_MS",
@@ -1000,72 +1209,189 @@ test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 �
     "resolveMenuPopupWidthStyle",
     "HOVER_POPUP_DELAY_MS",
   ]) {
-    assert.ok(indexSrc.includes(sym), `packages/elves-ui/src/index.ts 必须导出 ${sym}`);
+    assert.equal(indexExports.has(sym), true, `packages/elves-ui/src/index.ts 必须导出 ${sym}`);
   }
-  const componentsIndexSrc = readFile("packages/elves-ui/src/components/index.ts");
   for (const sym of ["FileIcon", "GlobalTextContextMenu", "installTextContextMenu", "COMPACT_CONTEXT_MENU_MIN_WIDTH"]) {
-    assert.ok(componentsIndexSrc.includes(sym), `packages/elves-ui/src/components/index.ts 必须导出 ${sym}`);
+    assert.equal(componentsIndexExports.has(sym), true, `packages/elves-ui/src/components/index.ts 必须导出 ${sym}`);
   }
 });
 
 test("UIP-0275 回归：Select 方向键/Home/End 同步迁移真实 DOM 焦点与 keyboard 模态、清除 hover 灰底及触屏/Android 搜索防抢焦", () => {
-  const rawSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
-  const codeOnly = rawSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const selectAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"));
+  const getConstInit = name => {
+    const decl = findAstNodes(selectAst.program, n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === name)[0];
+    return decl?.init ?? null;
+  };
 
   // 1) focusOptionAtIndex 必须切入 keyboard 模态、清除鼠标 hover 灰底并同步迁移真实 DOM 焦点到目标选项
-  const focusHelperMatch = codeOnly.match(/const focusOptionAtIndex = \(index: number\) => \{[\s\S]*?\n\s*\};/);
-  assert.ok(focusHelperMatch, "Select.tsx 必须定义 focusOptionAtIndex 统一处理键盘导航落焦");
-  const focusHelper = focusHelperMatch[0];
-  assert.match(focusHelper, /document\.documentElement\.dataset\.inputModality\s*=\s*"keyboard"/, "键盘导航必须同步切入 keyboard 输入模态");
-  assert.match(focusHelper, /setHoveredIndex\(-1\)/, "键盘导航必须清除鼠标 hover 灰底，保持焦点环与当前项合一");
-  assert.match(focusHelper, /optionRefs\.current\[index\]/, "必须定位目标选项真实 DOM 按钮引用");
-  assert.match(focusHelper, /targetEl\?\.focus\(\{\s*preventScroll:\s*true\s*\}\)/, "必须同步迁移真实 DOM 焦点到目标选项");
-  assert.match(focusHelper, /targetEl\?\.scrollIntoView\(\{\s*block:\s*"nearest"\s*\}\)/, "迁移焦点后必须就近滚入可视区");
+  const focusHelperInit = getConstInit("focusOptionAtIndex");
+  assert.ok(focusHelperInit, "Select.tsx 必须定义 focusOptionAtIndex 统一处理键盘导航落焦");
+  const setsKeyboardModality =
+    findAstNodes(
+      focusHelperInit,
+      n =>
+        n.type === "AssignmentExpression" &&
+        getMemberPath(n.left) === "document.documentElement.dataset.inputModality" &&
+        unwrapTsExpr(n.right)?.value === "keyboard",
+    ).length > 0;
+  assert.equal(setsKeyboardModality, true, "键盘导航必须同步切入 keyboard 输入模态");
+  assert.ok(
+    findCalls(focusHelperInit, "setHoveredIndex").some(
+      c => unwrapTsExpr(c.arguments?.[0])?.operator === "-" && unwrapTsExpr(c.arguments[0].argument)?.value === 1,
+    ),
+    "键盘导航必须清除鼠标 hover 灰底，保持焦点环与当前项合一",
+  );
+  assert.ok(
+    findAstNodes(focusHelperInit, n => n.type === "MemberExpression" && getMemberPath(n.object) === "optionRefs.current").length > 0,
+    "必须定位目标选项真实 DOM 按钮引用",
+  );
+  assert.ok(
+    findCalls(focusHelperInit, p => Boolean(p?.endsWith(".focus"))).some(
+      c => unwrapTsExpr(getObjProp(c.arguments?.[0], "preventScroll")?.value)?.value === true,
+    ),
+    "必须同步迁移真实 DOM 焦点到目标选项",
+  );
+  assert.ok(
+    findCalls(focusHelperInit, p => Boolean(p?.endsWith(".scrollIntoView"))).some(
+      c => unwrapTsExpr(getObjProp(c.arguments?.[0], "block")?.value)?.value === "nearest",
+    ),
+    "迁移焦点后必须就近滚入可视区",
+  );
 
   // 2) handlePopupKeyDown 的 ArrowDown/ArrowUp/Home/End 均须经 focusOptionAtIndex 迁移焦点，且不再使用虚拟键盘灰底状态
-  const keyDownMatch = codeOnly.match(/const handlePopupKeyDown = [\s\S]*?\n\s*\};\n\n\s*const handleCompositionStart/);
-  assert.ok(keyDownMatch, "Select.tsx 必须包含 handlePopupKeyDown");
-  const keyDownBody = keyDownMatch[0];
-  assert.match(keyDownBody, /event\.key === "ArrowDown"[\s\S]{0,260}focusOptionAtIndex\(next\)/);
-  assert.match(keyDownBody, /event\.key === "ArrowUp"[\s\S]{0,260}focusOptionAtIndex\(prev\)/);
-  assert.match(keyDownBody, /event\.key === "Home" && !isSearchFocused[\s\S]{0,200}focusOptionAtIndex\(first\)/);
-  assert.match(keyDownBody, /event\.key === "End" && !isSearchFocused[\s\S]{0,220}focusOptionAtIndex\(i\)/);
-  assert.equal(/highlightVisualActive/.test(codeOnly), false, "不得再使用会给键盘导航叠加灰底的 highlightVisualActive");
+  const keyDownInit = getConstInit("handlePopupKeyDown");
+  assert.ok(keyDownInit, "Select.tsx 必须包含 handlePopupKeyDown");
+  for (const keyName of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+    const branch = findAstNodes(
+      keyDownInit,
+      n =>
+        n.type === "IfStatement" &&
+        findAstNodes(n.test, t => t.type === "BinaryExpression" && getMemberPath(t.left) === "event.key" && unwrapTsExpr(t.right)?.value === keyName).length >
+          0,
+    )[0];
+    assert.ok(branch, `handlePopupKeyDown 必须处理 ${keyName}`);
+    if (keyName === "Home" || keyName === "End") {
+      assert.ok(
+        findAstNodes(branch.test, t => t.type === "UnaryExpression" && t.operator === "!" && t.argument?.name === "isSearchFocused").length > 0,
+        `${keyName} 仅在搜索框未聚焦时接管选项导航`,
+      );
+    }
+    assert.ok(findCalls(branch.consequent, "focusOptionAtIndex").length > 0, `${keyName} 分支须经 focusOptionAtIndex 迁移焦点`);
+  }
+  assert.equal(
+    findAstNodes(selectAst.program, n => n.type === "Identifier" && n.name === "highlightVisualActive").length,
+    0,
+    "不得再使用会给键盘导航叠加灰底的 highlightVisualActive",
+  );
 
   // 3) 鼠标悬停仅在精细指针 (hover: hover) and (pointer: fine) 生效，触屏不残留灰底，移出 listbox 必须无条件清零
-  assert.match(codeOnly, /window\.matchMedia\("\(hover: hover\) and \(pointer: fine\)"\)\.matches/);
-  assert.match(codeOnly, /onMouseEnter=\{\(\) => \{\s*if \(!option\.disabled && canHoverFinePointer\(\)\) \{\s*setHoveredIndex\(flatIndex\);/);
-  assert.match(codeOnly, /onMouseLeave=\{\(\) => \{\s*setHoveredIndex\(-1\);\s*\}\}/);
+  const finePointerFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "canHoverFinePointer")[0];
+  assert.ok(
+    finePointerFn &&
+      findCalls(finePointerFn.body, "window.matchMedia").some(c => unwrapTsExpr(c.arguments?.[0])?.value === "(hover: hover) and (pointer: fine)"),
+    "canHoverFinePointer 须检查 (hover: hover) and (pointer: fine)",
+  );
+  const hasGuardedMouseEnter = findJsxOpenings(selectAst.program).some(op => {
+    const fn = unwrapTsExpr(getJsxAttr(op, "onMouseEnter")?.value?.expression);
+    return (
+      fn &&
+      findAstNodes(
+        fn,
+        n => n.type === "IfStatement" && findCalls(n.test, "canHoverFinePointer").length > 0 && findCalls(n.consequent, "setHoveredIndex").length > 0,
+      ).length > 0
+    );
+  });
+  assert.equal(hasGuardedMouseEnter, true, "选项 onMouseEnter 须经 canHoverFinePointer() 守卫");
+  const hasClearMouseLeave = findJsxOpenings(selectAst.program).some(op => {
+    if (getJsxStaticAttrText(op, "role") !== "listbox") return false;
+    const fn = unwrapTsExpr(getJsxAttr(op, "onMouseLeave")?.value?.expression);
+    return (
+      fn && findCalls(fn, "setHoveredIndex").some(c => unwrapTsExpr(c.arguments?.[0])?.operator === "-" && unwrapTsExpr(c.arguments[0].argument)?.value === 1)
+    );
+  });
+  assert.equal(hasClearMouseLeave, true, "移出 listbox 须无条件清零 hoveredIndex");
 
   // 4) Android 容器与触屏展开不自动聚焦搜索框；initialFocus 精准聚焦当前目标选项而非默认首元素
-  assert.match(codeOnly, /globalObj\.ElvesAndroid\?\.postMessage === "function"/);
-  assert.match(codeOnly, /dataset\?\.platform === "android"/);
-  assert.match(codeOnly, /\/ElvesAndroid\/i\.test/);
-  assert.match(codeOnly, /if \(isAndroidContainer\(\)\) return false;/);
-  assert.match(codeOnly, /openType !== "touch" && canAutoFocusSearchOnOpen\(\)/);
-  assert.match(codeOnly, /initialFocus=\{resolveInitialFocus\}/);
+  const androidFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "isAndroidContainer")[0];
+  assert.ok(androidFn, "Select.tsx 必须定义 isAndroidContainer");
+  assert.ok(findAstNodes(androidFn.body, n => getMemberPath(n)?.includes("ElvesAndroid.postMessage")).length > 0);
+  assert.ok(
+    findAstNodes(
+      androidFn.body,
+      n => n.type === "BinaryExpression" && getMemberPath(n.left)?.endsWith("dataset.platform") && unwrapTsExpr(n.right)?.value === "android",
+    ).length > 0,
+  );
+  assert.ok(findAstNodes(androidFn.body, n => n.type === "Literal" && n.regex?.pattern === "ElvesAndroid").length > 0);
+  const autoFocusFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "canAutoFocusSearchOnOpen")[0];
+  assert.ok(autoFocusFn && findCalls(autoFocusFn.body, "isAndroidContainer").length > 0);
+  const searchOpenGuard =
+    findAstNodes(
+      selectAst.program,
+      n =>
+        n.type === "IfStatement" &&
+        findAstNodes(
+          n.test,
+          t => t.type === "BinaryExpression" && t.operator === "!==" && t.left?.name === "openType" && unwrapTsExpr(t.right)?.value === "touch",
+        ).length > 0 &&
+        findCalls(n.test, "canAutoFocusSearchOnOpen").length > 0,
+    ).length > 0;
+  assert.equal(searchOpenGuard, true, "触屏或 Android 展开不得自动聚焦搜索框");
+  assert.ok(
+    findJsxOpenings(selectAst.program).some(op => getMemberPath(getJsxAttr(op, "initialFocus")?.value?.expression) === "resolveInitialFocus"),
+    "BasePopover.Popup 须接入 initialFocus={resolveInitialFocus}",
+  );
 });
 
 test('UIP-0292 回归：ContainerDialog 支持 closeIconVariant="baseline" 还原 24×24 关闭图标，且默认保持 16×16 守护 UIP-0225 与代理管理器', () => {
-  const dialogSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Dialog.tsx"), "utf8");
-  const iconSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Icon.tsx"), "utf8");
-  const dialogCode = dialogSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const dialogAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Dialog.tsx"));
+  const iconAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Icon.tsx"));
 
-  assert.match(dialogCode, /export type DialogCloseIconVariant = "default" \| "baseline";/);
-  assert.match(dialogCode, /closeIconVariant\?: DialogCloseIconVariant;/);
-  assert.match(dialogCode, /closeIconVariant = "default",/);
-  assert.match(
-    dialogCode,
-    /if \(variant === "baseline"\) \{\s*return <Icon name="close" size=\{size\} \/>;\s*\}/,
-    "baseline 变体必须复用统一 Icon(close) 以输出 24×24 viewBox 与 m6 6 12 12M18 6 6 18 路径",
+  // 1) 类型联合与默认参数
+  const variantType = findAstNodes(dialogAst.program, n => n.type === "TSTypeAliasDeclaration" && n.id?.name === "DialogCloseIconVariant")[0];
+  const unionValues = (variantType?.typeAnnotation?.types ?? []).map(t => t?.literal?.value);
+  assert.deepEqual(unionValues, ["default", "baseline"], 'DialogCloseIconVariant 须为 "default" | "baseline"');
+  assert.ok(
+    findAstNodes(
+      dialogAst.program,
+      n =>
+        n.type === "TSPropertySignature" && n.key?.name === "closeIconVariant" && n.typeAnnotation?.typeAnnotation?.typeName?.name === "DialogCloseIconVariant",
+    ).length > 0,
+    "ContainerDialogProps 须声明 closeIconVariant?: DialogCloseIconVariant",
   );
-  assert.match(
-    dialogCode,
-    /<svg viewBox="0 0 16 16"[\s\S]{0,160}<path d="m4 4 8 8M12 4l-8 8" \/>/,
-    "默认 default 变体必须保持 0 0 16 16 与 m4 4 8 8M12 4l-8 8，不影响 UIP-0225 及代理管理器外观",
-  );
-  assert.match(dialogCode, /<CloseCrossIcon size=\{16\} variant=\{display\.closeIconVariant\} \/>/);
-  assert.match(iconSrc, /close:\s*<path d="m6 6 12 12M18 6 6 18" \/>/);
+  const containerFn = findAstNodes(dialogAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "ContainerDialog")[0];
+  const hasDefaultVariantParam =
+    findAstNodes(
+      containerFn?.params?.[0],
+      n => n.type === "AssignmentPattern" && n.left?.name === "closeIconVariant" && unwrapTsExpr(n.right)?.value === "default",
+    ).length > 0;
+  assert.equal(hasDefaultVariantParam, true, 'ContainerDialog closeIconVariant 默认值必须为 "default"');
+
+  // 2) CloseCrossIcon 分支：baseline 复用 Icon(close)，default 保持 16×16 SVG
+  const closeCrossFn = findAstNodes(dialogAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "CloseCrossIcon")[0];
+  assert.ok(closeCrossFn, "Dialog.tsx 必须定义 CloseCrossIcon");
+  const baselineIf = findAstNodes(
+    closeCrossFn.body,
+    n => n.type === "IfStatement" && n.test?.type === "BinaryExpression" && n.test.left?.name === "variant" && unwrapTsExpr(n.test.right)?.value === "baseline",
+  )[0];
+  const baselineIcon = baselineIf && findJsxOpenings(baselineIf.consequent, "Icon")[0];
+  assert.ok(baselineIcon, "baseline 分支必须渲染统一 Icon(close)");
+  assert.equal(getJsxStaticAttrText(baselineIcon, "name"), "close");
+  assert.equal(getMemberPath(getJsxAttr(baselineIcon, "size")?.value?.expression), "size");
+
+  const defaultSvg = findJsxOpenings(closeCrossFn.body, "svg")[0];
+  assert.ok(defaultSvg, "default 分支必须保留 16×16 svg");
+  assert.equal(getJsxStaticAttrText(defaultSvg, "viewBox"), "0 0 16 16");
+  const defaultPath = findJsxOpenings(closeCrossFn.body, "path")[0];
+  assert.equal(getJsxStaticAttrText(defaultPath, "d"), "m4 4 8 8M12 4l-8 8", "默认 default 变体必须保持 UIP-0225 / 代理管理器 16×16 路径");
+
+  const closeUsage = findJsxOpenings(containerFn.body, "CloseCrossIcon")[0];
+  assert.ok(closeUsage, "ContainerDialog 须渲染 CloseCrossIcon");
+  assert.equal(unwrapTsExpr(getJsxAttr(closeUsage, "size")?.value?.expression)?.value, 16);
+  assert.equal(getMemberPath(getJsxAttr(closeUsage, "variant")?.value?.expression), "display.closeIconVariant");
+
+  const closeIconProp = findAstNodes(iconAst.program, n => n.type === "Property" && !n.computed && n.key?.name === "close")[0];
+  const closeIconPath = closeIconProp && findJsxOpenings(closeIconProp.value, "path")[0];
+  assert.equal(getJsxStaticAttrText(closeIconPath, "d"), "m6 6 12 12M18 6 6 18", "Icon(close) 必须保留 24×24 路径");
 });
 
 // LP-0226：旧用例参考 scripts/conversation-pane-dom.test.mjs:5963「真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮层统一 120ms 关闭淡出、逻辑即时关闭、重开无残留且尊重减少动态」

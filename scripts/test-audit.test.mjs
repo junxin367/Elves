@@ -100,12 +100,14 @@ test("Stage 1B：生产模式增强依赖图按 workspace 隔离 @/ 别名防误
     0,
     "目录 barrel 导入（./media -> media/index.ts）必须正确解析为可达生产文件，不得误报死文件",
   );
-  assert.equal(liveGraph.summary.unreachableProdFrontend, 1, "除避让锁定的 engines/index.ts 外，非锁定前端死孤岛应已全部清零");
-  assert.deepEqual(allUnreachable, ["apps/elves-workspace/src/engines/index.ts"], "仅剩避让会话体验阶段 3.5 锁定的 engines/index.ts");
-  const enginesIsland = liveGraph.islands.find(isl => isl.deadProdFiles.includes("apps/elves-workspace/src/engines/index.ts"));
-  assert.equal(enginesIsland?.deferredBySessionUxLock, true, "engines/index.ts 必须标记避让 AGENTS.md 会话体验锁定路径");
+  // 真实仓库不得新增任何未受会话体验锁保护的前端死生产模块（CI 唯一死模块拦截门禁）
+  const unlockedIslands = liveGraph.islands.filter(isl => !isl.deferredBySessionUxLock);
+  assert.equal(unlockedIslands.length, 0, `真实仓库存在未锁定的不可达前端死生产模块：${JSON.stringify(unlockedIslands)}`);
+  for (const isl of liveGraph.islands) {
+    assert.equal(isl.verdict, "DEFERRED_BY_FILE_LOCK", `仅允许会话体验锁暂缓清理的不可达孤岛：${JSON.stringify(isl)}`);
+  }
 
-  // 破坏性自检：构造微型仓库（1 活入口 + 1 死生产模块 + 1 纯孤岛绿测试 + 1 死夹具），确认提取完整 SubgraphGCBundle
+  // 破坏性自检：构造微型仓库（1 活入口 + 1 死生产模块 + 1 受锁定路径死文件 + 1 纯孤岛绿测试 + 1 死夹具），确认提取完整 SubgraphGCBundle 与锁定避让
   const tempRoot = mkdtempSync(join(tmpdir(), "elves-graph-probe-"));
   try {
     writeTree(tempRoot, {
@@ -114,15 +116,24 @@ test("Stage 1B：生产模式增强依赖图按 workspace 隔离 @/ 别名防误
       "apps/elves-workspace/src/islands/entry.ts": 'import { liveFn } from "@/live"; console.log(liveFn());\n',
       "apps/elves-workspace/src/live.ts": "export function liveFn() { return 1; }\n",
       "apps/elves-workspace/src/deadIsland.ts": "export function deadFn() { return 2; }\n",
+      "apps/elves-workspace/src/engines/index.ts": "export const lockedStub = 1;\n",
       "scripts/dead-island.test.mjs":
         'import { deadFn } from "../apps/elves-workspace/src/deadIsland.ts"; import fx from "./fixtures/dead-only.json" with { type: "json" }; console.log(deadFn(), fx);\n',
       "scripts/fixtures/dead-only.json": '{"legacy":true}\n',
     });
     const probeGraph = buildAugmentedDependencyGraph(tempRoot);
     assert.equal(probeGraph.exitCode, EXIT_FINDINGS);
-    assert.equal(probeGraph.islands.length, 1);
-    assert.deepEqual(probeGraph.islands[0].deadProdFiles, ["apps/elves-workspace/src/deadIsland.ts"]);
-    assert.deepEqual(probeGraph.islands[0].pureIslandTests, ["scripts/dead-island.test.mjs"]);
+    assert.equal(probeGraph.islands.length, 2);
+    const unlockedIsland = probeGraph.islands.find(isl => isl.deadProdFiles.includes("apps/elves-workspace/src/deadIsland.ts"));
+    assert.ok(unlockedIsland, "应提取未锁定死生产模块孤岛");
+    assert.equal(unlockedIsland.deferredBySessionUxLock, false);
+    assert.equal(unlockedIsland.verdict, "SAFE_DELETE_ISLAND");
+    assert.deepEqual(unlockedIsland.deadProdFiles, ["apps/elves-workspace/src/deadIsland.ts"]);
+    assert.deepEqual(unlockedIsland.pureIslandTests, ["scripts/dead-island.test.mjs"]);
+    const lockedIsland = probeGraph.islands.find(isl => isl.deadProdFiles.includes("apps/elves-workspace/src/engines/index.ts"));
+    assert.ok(lockedIsland, "应提取命中会话体验锁定前缀的隔离孤岛");
+    assert.equal(lockedIsland.deferredBySessionUxLock, true, "engines/index.ts 必须标记避让 AGENTS.md 会话体验锁定路径");
+    assert.equal(lockedIsland.verdict, "DEFERRED_BY_FILE_LOCK");
     assert.deepEqual(probeGraph.deadFixtures, ["scripts/fixtures/dead-only.json"]);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
@@ -345,7 +356,7 @@ test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向�
   assert.equal(liveLifecycle.violations.filter(v => v.kind === "dangling_inline_annotation").length, 0, "仓内 @elves-test-lifecycle 注释必须与注册表完全对齐");
   assert.equal(liveLifecycle.summary.dueEntries, 0, "v0.2.2 兼容退役清理完成后不应残留未清理到期条目");
 
-  const plan = buildDeepCleanPlan(REPO_ROOT, "RETIRE-REACT19-MD-BASELINE");
+  const plan = buildDeepCleanPlan(REPO_ROOT, "RETIRE-V030-LEGACY-IMPORT");
   assert.equal(plan.exitCode, EXIT_OK);
   assert.ok(plan.plan.coupledTests.length >= 1);
 
@@ -369,17 +380,43 @@ test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向�
           },
         ],
       }),
-      "scripts/stale-coupled.test.mjs": "// @elves-test-lifecycle id=RETIRE-OLD-PATH kind=migration-parity\n// @elves-test-lifecycle id=DANGLING-UNKNOWN\n",
+      "scripts/stale-coupled.test.mjs":
+        "// @elves-test-lifecycle id=RETIRE-OLD-PATH kind=migration-parity\n// @elves-test-lifecycle id=DANGLING-UNKNOWN\nconst oldBaseline = 'temp/baseline-6072e9be6/assets/harness/markdown-renderer.js';\nvoid oldBaseline;\n",
+      "scripts/brittle-inline.test.mjs": 'import test from "node:test";\ntest("brittle", () => { return new Function("return 1")(); });\n',
+      "scripts/test-audit/guardrail-policy.json": JSON.stringify({
+        schemaVersion: 1,
+        protectedPaths: [],
+        protectedTestNamePatterns: [],
+        protectedCommentPatterns: [],
+      }),
     });
     const evalRes = evaluateLifecycleRegistry(tempRoot, { today: "2026-12-29" });
     assert.equal(evalRes.exitCode, EXIT_FINDINGS);
     assert.ok(evalRes.violations.some(v => v.kind === "dangling_inline_annotation" && v.reason.includes("DANGLING-UNKNOWN")));
     assert.ok(evalRes.violations.some(v => v.kind === "retirement_due" && v.id === "RETIRE-OLD-PATH"));
+
+    const staleTriage = runDiffSemanticTriage(tempRoot, {
+      changedFiles: { deleted: ["assets/harness/markdown-renderer.js"], modified: ["scripts/brittle-inline.test.mjs"], added: [] },
+      graph: { exitCode: EXIT_OK, islands: [] },
+      reconcile: { exitCode: EXIT_OK, findings: { unregisteredJsOrphans: [], unregisteredPyOrphans: [] } },
+      smells: {
+        exitCode: EXIT_FINDINGS,
+        byFile: { "scripts/brittle-inline.test.mjs": [{ kind: "BrittleInteraction", subkind: "new_function_eval" }] },
+      },
+    });
+    assert.ok(
+      staleTriage.quadrants.Q1_TEST_STALE.some(item => item.file === "scripts/stale-coupled.test.mjs"),
+      "仍带 temp/baseline- 迁移基线比对分支的陈旧测试必须命中 Q1_TEST_STALE",
+    );
+    assert.ok(
+      staleTriage.quadrants.Q2_BRITTLE_REWRITE.some(item => item.file === "scripts/brittle-inline.test.mjs"),
+      "含 BrittleInteraction 信号的活跃测试必须命中 Q2_BRITTLE_REWRITE",
+    );
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
 
-  // 3. Diff 四象限分诊校验
+  // 3. Diff 四象限分诊校验（真实仓库：React 19 旧基线已退役清零；不在现仓硬编码特定待改写脆弱测试文件名，避免修复后误报）
   const triage = runDiffSemanticTriage(REPO_ROOT, {
     changedFiles: {
       deleted: ["assets/harness/markdown-renderer.js"],
@@ -387,14 +424,14 @@ test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向�
       added: [],
     },
   });
-  assert.ok(
-    triage.quadrants.Q1_TEST_STALE.some(item => item.file === "scripts/phase1-incremental-markdown.test.mjs"),
-    "仍带迁移基线比对分支的 phase1-incremental-markdown.test.mjs 应命中 Q1_TEST_STALE",
+  assert.equal(
+    triage.quadrants.Q1_TEST_STALE.some(
+      item => item.file === "scripts/phase1-incremental-markdown.test.mjs" || item.file === "scripts/phase1-diff-and-panel.test.mjs",
+    ),
+    false,
+    "退役清理完成后，phase1-incremental-markdown / phase1-diff-and-panel 不得再残留 temp/baseline- 信号命中 Q1_TEST_STALE",
   );
-  assert.ok(
-    triage.quadrants.Q2_BRITTLE_REWRITE.some(item => item.file === "scripts/network-probe.test.mjs"),
-    "含内联模拟/切片的活跃测试应命中 Q2_BRITTLE_REWRITE",
-  );
+  assert.equal(triage.exitCode === EXIT_OK || triage.exitCode === EXIT_FINDINGS, true, "真实仓库四象限分诊应正常完成");
 });
 
 test("A2-P1-#4：Windows .cmd/.bat 与 npm/npx 经 cmd.exe /d /s /c 无窗口包装，消除 Node 22 EINVAL", () => {

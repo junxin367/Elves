@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
@@ -18,6 +17,7 @@ import {
   flushMicrotasks,
   mountSettingsIslandInBrowser,
 } from "./extension-settings-test-helper.mjs";
+import { findCalls, getMemberPath, hasAstNode, parseTsxFile } from "./harness-ast.mjs";
 import { createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const extensionModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/extensionMatrixModel.ts");
@@ -1233,7 +1233,7 @@ test("[LP-0674] 连接恢复页重试状态切换、401 跳登录页与断网离
         return { ok: true };
       }`,
     });
-    await sharedBrowser.waitFor(`(document.body.textContent || "").includes("当前无法连接远程服务。")`);
+    await sharedBrowser.waitFor(`(document.body.textContent || "").includes("无法连接服务，请检查网络和远程访问地址后重试。")`);
 
     if (!android) {
       await sharedBrowser.cdp.eval(`(() => {
@@ -1241,13 +1241,16 @@ test("[LP-0674] 连接恢复页重试状态切换、401 跳登录页与断网离
         btn.click();
       })()`);
       await sharedBrowser.waitFor("Boolean(window.__LOGIN_TEST__.pendingResolvers.retry)");
+      await sharedBrowser.waitFor(`(document.querySelector('main[role="status"] p')?.textContent || "").includes("正在连接远程服务…")`);
       assert.equal(
-        await sharedBrowser.cdp.eval(`document.querySelector('p[role="status"]')?.textContent?.trim()`),
+        await sharedBrowser.cdp.eval(`document.querySelector('main[role="status"] p')?.textContent?.trim()`),
         "正在连接远程服务…",
         "连接恢复页点击重试期间状态行必须切为「正在连接远程服务…」",
       );
       await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.pendingResolvers.retry.reject(new TypeError("Still offline"))`);
-      await sharedBrowser.waitFor(`document.querySelector('p[role="status"]')?.textContent?.includes("设备授权仍保留")`);
+      await sharedBrowser.waitFor(
+        `(document.querySelector('[role="alert"]')?.textContent || "").includes("无法连接服务") && (document.body.textContent || "").includes("设备授权仍保留")`,
+      );
     }
 
     await sharedBrowser.cdp.eval(`(() => {
@@ -1277,6 +1280,27 @@ test("[LP-0674] 连接恢复页重试状态切换、401 跳登录页与断网离
       android ? "Android 端离线退出不弹撤销提示" : "非 Android 端离线退出失败须提示「已退出本地会话；设备授权可在电脑端撤销。」",
     );
   }
+
+  // 3) 真实浏览器：首屏 /api/session 返回 401 直跳登录页且不进入连接恢复页
+  await mountWorkspaceLoginInBrowser(sharedBrowser, {
+    android: false,
+    apiHandlerSource: `async path => {
+      const s = window.__LOGIN_TEST__;
+      if (path === "/api/session") {
+        s.sessionCalls = (s.sessionCalls || 0) + 1;
+        throw Object.assign(new Error("未授权"), { code: 401 });
+      }
+      if (path === "/api/login-status") return { loginLocked: false };
+      return { ok: true };
+    }`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('elves-access-key'))");
+  assert.equal(
+    await sharedBrowser.cdp.eval(`(document.body.textContent || "").includes("无法连接服务，请检查网络和远程访问地址后重试。")`),
+    false,
+    "401 鉴权失效必须直接跳转登录页，不得误入断线恢复页",
+  );
+  assert.ok((await sharedBrowser.cdp.eval(`window.__LOGIN_TEST__.sessionCalls`)) >= 1, "必须实际发起 /api/session 校验并收到 401");
 });
 
 // LP-0210（旧位置 assets/harness/ui/tooltip.js:42-69,265-386,418-423；旧用例 10-workspace-metrics-prosemirror.case.mjs:1470,1649）
@@ -1302,9 +1326,28 @@ test("[LP-0210] Tooltip 固定展开：滚动仍在可见区保留、滚出关�
   //    而未开启 dismissOnViewportChange 的普通 pinOnClick（LP-0210）由 Tooltip.tsx 仅在 dismissOnViewportChange 为 true 时绑定 blur。
   await sharedBrowser.cdp.eval(`window.dispatchEvent(new Event("blur"))`);
   await sharedBrowser.waitFor(`!document.querySelector('[data-tooltip-pinned="true"]')`);
-  const tooltipSrc = readFileSync(path.resolve(import.meta.dirname, "../packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
-  assert.match(tooltipSrc, /if\s*\(dismissOnViewportChange\)\s*window\.addEventListener\("blur",\s*onWindowBlur\)/);
-  assert.match(tooltipSrc, /if\s*\(dismissOnViewportChange\)\s*dismiss\(\);\s*else\s*checkPinnedVisibility\(\);/);
+  const tooltipAst = parseTsxFile(path.resolve(import.meta.dirname, "../packages/elves-ui/src/primitives/Tooltip.tsx"));
+  const hasGuardedBlurListener = hasAstNode(
+    tooltipAst.program,
+    node =>
+      node.type === "IfStatement" &&
+      getMemberPath(node.test) === "dismissOnViewportChange" &&
+      findCalls(node.consequent, callee => Boolean(callee && callee.endsWith("addEventListener"))).some(call => {
+        const eventArg = call.arguments?.[0];
+        const listenerArg = call.arguments?.[1];
+        return eventArg?.type === "Literal" && eventArg.value === "blur" && listenerArg?.type === "Identifier" && listenerArg.name === "onWindowBlur";
+      }),
+  );
+  assert.equal(hasGuardedBlurListener, true, "LP-0210：Tooltip.tsx 仅可在 dismissOnViewportChange 为 true 时绑定 window blur");
+  const hasViewportDismissBranch = hasAstNode(
+    tooltipAst.program,
+    node =>
+      node.type === "IfStatement" &&
+      getMemberPath(node.test) === "dismissOnViewportChange" &&
+      findCalls(node.consequent, "dismiss").length > 0 &&
+      Boolean(node.alternate && findCalls(node.alternate, "checkPinnedVisibility").length > 0),
+  );
+  assert.equal(hasViewportDismissBranch, true, "LP-0210：scroll/resize 须按 dismissOnViewportChange 区分直接关闭与可见性检查");
 
   // 2) 重新点击固定后，按 Escape 关闭并 preventDefault + stopPropagation（不冒泡到 document 冒泡监听）
   await sharedBrowser.cdp.eval(`document.querySelector('[data-tooltip-pin-trigger]').click()`);
@@ -1367,7 +1410,10 @@ test("[LP-0689] SkillEditModal 校验失败聚焦首个非法输入框、错误�
   await mountSettingsIslandInBrowser(sharedBrowser, {
     initialPage: "skills",
     apiHandlerSource: `async (_path, body) => {
-      if (body?.action === "upsert") throw new Error("保存失败测试");
+      if (body?.action === "upsert") {
+        if (body?.skill?.id === "empty-err-skill") throw new Error("");
+        throw new Error("保存失败测试");
+      }
       return {
         ok: true,
         snapshotSeq: 1,
@@ -1429,9 +1475,23 @@ test("[LP-0689] SkillEditModal 校验失败聚焦首个非法输入框、错误�
   }))()`);
   assert.equal(submitErr.text, "保存失败测试");
   assert.equal(submitErr.scrolled, true, "提交错误挂载后必须调用 scrollIntoView({ block: 'nearest' })");
-  const { readFileSync } = await import("node:fs");
-  const skillsModalsSrc = readFileSync("apps/elves-workspace/src/pages/settings/extensions/SkillsModals.tsx", "utf8");
-  assert.match(skillsModalsSrc, /保存失败，请核对后重试/, "SkillEditModal 保存失败兜底文案必须为「保存失败，请核对后重试」");
+
+  // 实测后端抛出空 message 错误时前端渲染兜底文案「保存失败，请核对后重试」
+  await sharedBrowser.cdp.eval(`(() => {
+    const idInput = document.querySelector('[role="dialog"] input[aria-label="Skill 目录标识"]');
+    window.__ISLAND__.setReactInputValue(idInput, "empty-err-skill");
+  })()`);
+  await sharedBrowser.waitFor(`document.querySelector('[role="dialog"] input[aria-label="Skill 目录标识"]')?.value === "empty-err-skill"`);
+  await sharedBrowser.cdp.eval(`(() => {
+    const saveBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || "").trim() === "添加 Skill");
+    saveBtn.click();
+  })()`);
+  await sharedBrowser.waitFor(`(document.querySelector('[role="dialog"] [role="alert"]')?.textContent || "").includes("保存失败，请核对后重试")`);
+  assert.equal(
+    await sharedBrowser.cdp.eval(`(document.querySelector('[role="dialog"] [role="alert"]')?.textContent || "").trim()`),
+    "保存失败，请核对后重试",
+    "SkillEditModal 保存失败抛出空 message 时必须渲染兜底文案",
+  );
 });
 
 // LP-0690（旧位置 assets/harness/features/settings/extension-modals-common.js:300-348,421-434；旧用例 extension-settings-shared.test.mjs）

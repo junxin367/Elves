@@ -8,6 +8,22 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
+import {
+  collectTopLevelConstStrings,
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  getStaticStringValue,
+  hasAstNode,
+  isFunctionLikeNode,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule, REPO_ROOT } from "./workspace-ts-test-loader.mjs";
 import * as channelsMod from "../assets/harness/channels.js";
 
@@ -1380,12 +1396,31 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删完全静默中止、�
   assert.equal(recovered.messageId, "u-remote-0");
   assert.equal(recovered.turnId, "turn-remote-0");
 
-  // LP-0587 & LP-0159：ConversationPaneScrollHelpers 跳转在 reduced-motion 或远端即时定位下使用非 smooth，且目标缺失时返回 false
-  const scrollHelperSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
-  assert.match(scrollHelperSrc, /prefers-reduced-motion/, "LP-0159：handleJumpToMessage 在 prefers-reduced-motion 下必须降级为 auto 非 smooth 滚动");
-  assert.match(scrollHelperSrc, /return false/, "LP-0587：handleJumpToMessage 在目标缺失时必须返回 false");
-  const panePartsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8");
-  assert.match(panePartsSrc, /return interactions\.handleJumpToMessage/, "LP-0587：handleJumpToMessageWithLock 必须透传 handleJumpToMessage 的布尔返回值");
+  // LP-0587 & LP-0159：AST 校验 ConversationPaneScrollHelpers 跳转在 reduced-motion 下降级非 smooth 且目标缺失返回 false，ConversationPaneParts 透传返回值
+  const { program: scrollHelperAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"));
+  let jumpHasReducedMotion = false;
+  let jumpReturnsFalse = false;
+  walkAst(scrollHelperAst, node => {
+    if (node.type !== "VariableDeclarator" || node.id?.name !== "executeJumpToMessage") return;
+    jumpHasReducedMotion = hasAstNode(node.init, n => {
+      const s = getStaticStringValue(n);
+      return Boolean(s && s.includes("prefers-reduced-motion"));
+    });
+    jumpReturnsFalse = hasAstNode(node.init, n => n.type === "ReturnStatement" && n.argument?.type === "Literal" && n.argument.value === false);
+  });
+  assert.equal(jumpHasReducedMotion, true, "LP-0159：executeJumpToMessage 在 prefers-reduced-motion 下必须降级为 auto 非 smooth 滚动");
+  assert.equal(jumpReturnsFalse, true, "LP-0587：executeJumpToMessage 在目标缺失时必须返回 false");
+
+  const { program: panePartsAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"));
+  let lockForwardsBool = false;
+  walkAst(panePartsAst, node => {
+    if (node.type !== "VariableDeclarator" || node.id?.name !== "handleJumpToMessageWithLock") return;
+    lockForwardsBool = hasAstNode(
+      node.init,
+      n => n.type === "ReturnStatement" && n.argument?.type === "CallExpression" && Boolean(getMemberPath(n.argument.callee)?.endsWith(".handleJumpToMessage")),
+    );
+  });
+  assert.equal(lockForwardsBool, true, "LP-0587：handleJumpToMessageWithLock 必须透传 handleJumpToMessage 的布尔返回值");
 
   // abort 时同样静默取消
   const abortCtrl = new AbortController();
@@ -1964,15 +1999,43 @@ test("[LP-0562] 空文本消息复制提示「这条消息没有可复制的文�
     "主壳不传 onPassiveRestoreFocus 时应交由 PromptComposer 11 条件焦点快照控制器处理",
   );
 
-  // 6) 守卫断言：WorkspaceRootApp.tsx 登录态早退 LoginScreen 之后严禁出现任何 React Hook 调用（防止切入 connected 态触发 React error #310）
-  const fs = await import("node:fs");
-  const rootSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const earlyReturnMarker = 'if (!authState.authenticated || authState.phase !== "connected")';
-  const earlyReturnIdx = rootSource.indexOf(earlyReturnMarker);
-  assert.ok(earlyReturnIdx > 0, "WorkspaceRootApp.tsx 应包含未连接态早退 LoginScreen 分支");
-  const afterEarlyReturn = rootSource.slice(earlyReturnIdx);
-  const hookAfterEarlyReturn = afterEarlyReturn.match(/\b(useMemo|useEffect|useLayoutEffect|useCallback|useState|useRef|useReducer|useContext)\s*\(/);
-  assert.equal(hookAfterEarlyReturn, null, `未连接态早退分支后不得调用 React Hook，发现：${hookAfterEarlyReturn?.[0] ?? ""}`);
+  // 6) AST 守卫断言：WorkspaceRootApp 组件顶层在登录态早退 LoginScreen 之后严禁出现任何 React Hook 调用（防止切入 connected 态触发 React error #310）
+  const { program: rootProgram } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const hookNames = new Set(["useMemo", "useEffect", "useLayoutEffect", "useCallback", "useState", "useRef", "useReducer", "useContext"]);
+  let earlyReturnBody = null;
+  let earlyReturnIdx = -1;
+  walkAst(rootProgram, node => {
+    if (earlyReturnBody || !node?.body || node.body.type !== "BlockStatement") return;
+    if (!isFunctionLikeNode(node)) return;
+    const stmts = node.body.body || [];
+    for (let i = 0; i < stmts.length; i += 1) {
+      const stmt = stmts[i];
+      if (stmt?.type !== "IfStatement") continue;
+      const condHasAuth =
+        hasAstNode(stmt.test, n => getMemberPath(n) === "authState.authenticated") &&
+        hasAstNode(stmt.test, n => getMemberPath(n) === "authState.phase") &&
+        hasAstNode(stmt.test, n => getStaticStringValue(n) === "connected");
+      if (condHasAuth && hasAstNode(stmt.consequent, n => n.type === "ReturnStatement")) {
+        earlyReturnBody = stmts;
+        earlyReturnIdx = i;
+        return;
+      }
+    }
+  });
+  assert.ok(earlyReturnBody && earlyReturnIdx >= 0, "WorkspaceRootApp.tsx 应包含未连接态早退 LoginScreen 分支");
+  let illegalHook = null;
+  for (let i = earlyReturnIdx + 1; i < earlyReturnBody.length && !illegalHook; i += 1) {
+    walkAst(earlyReturnBody[i], node => {
+      if (illegalHook) return false;
+      // 忽略内部嵌套子组件/回调函数定义，避免误报子组件自身的合法 Hook
+      if (isFunctionLikeNode(node)) return false;
+      if (node.type === "CallExpression" && node.callee?.type === "Identifier" && hookNames.has(node.callee.name)) {
+        illegalHook = node.callee.name;
+        return false;
+      }
+    });
+  }
+  assert.equal(illegalHook, null, `未连接态早退分支后不得调用 React Hook，发现：${illegalHook ?? ""}`);
 });
 
 test("[LP-0077] 审批/问答卡 questionLeadText 过滤、fitFloatingApprovalArea 避让队列、主导航切页与切会话停靠态重置及主壳透传", async () => {
@@ -2042,19 +2105,30 @@ test("[LP-0077] 审批/问答卡 questionLeadText 过滤、fitFloatingApprovalAr
     globalThis.window = prevWin;
   }
 
-  // 4) 主壳接线核对：WorkspaceRootApp 导航离页/切会话复位停靠态 + LP-0138/LP-0171 透传收口
-  const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const dockSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  assert.match(rootSrc, /resolveDockModeOnNavLeave/, "WorkspaceRootApp 必须在主导航离页时接入 resolveDockModeOnNavLeave");
-  assert.match(rootSrc, /resolveDockModeOnSessionChange/, "WorkspaceRootApp 必须在切会话/新建态接入 resolveDockModeOnSessionChange");
-  assert.match(rootSrc, /projectClaudeGoalNoticeBanner/, "LP-0138 尾项：WorkspaceRootApp 必须经 projectClaudeGoalNoticeBanner 投射 threadRec?.goalNotice");
-  assert.match(dockSrc, /ClaudeGoalNoticeBanner/, "LP-0138 尾项：ConversationDockStage 必须渲染 ClaudeGoalNoticeBanner");
-  assert.match(rootSrc, /permissionPendingReason:\s*aux\.permissionPendingReason/, "LP-0171 尾项：WorkspaceRootApp 必须透传 aux.permissionPendingReason");
-  assert.match(rootSrc, /permissionCatalogError:\s*aux\.permissionCatalogError/, "LP-0171 尾项：WorkspaceRootApp 必须透传 aux.permissionCatalogError");
-  assert.match(rootSrc, /onPermissionOpenIntent:\s*aux\.onPermissionOpenIntent/, "LP-0171 尾项：WorkspaceRootApp 必须透传 aux.onPermissionOpenIntent");
-  assert.match(
-    dockSrc,
-    /onPermissionOpenIntent=\{props\.onPermissionOpenIntent\}/,
+  // 4) 主壳接线核对（AST）：WorkspaceRootApp 导航离页/切会话复位停靠态 + LP-0138/LP-0171 透传收口
+  const { program: rootAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const { program: dockAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"));
+  assert.ok(findCalls(rootAst, "resolveDockModeOnNavLeave").length > 0, "WorkspaceRootApp 必须在主导航离页时接入 resolveDockModeOnNavLeave");
+  assert.ok(findCalls(rootAst, "resolveDockModeOnSessionChange").length > 0, "WorkspaceRootApp 必须在切会话/新建态接入 resolveDockModeOnSessionChange");
+  assert.ok(
+    findCalls(rootAst, "projectClaudeGoalNoticeBanner").length > 0,
+    "LP-0138 尾项：WorkspaceRootApp 必须经 projectClaudeGoalNoticeBanner 投射 threadRec?.goalNotice",
+  );
+  assert.ok(findJsxOpenings(dockAst, "ClaudeGoalNoticeBanner").length > 0, "LP-0138 尾项：ConversationDockStage 必须渲染 ClaudeGoalNoticeBanner");
+  for (const field of ["permissionPendingReason", "permissionCatalogError", "onPermissionOpenIntent"]) {
+    const hasForwardedProp = hasAstNode(rootAst, node => {
+      if (node.type !== "Property") return false;
+      const prop = node.key?.name ?? node.key?.value;
+      return prop === field && getMemberPath(node.value) === `aux.${field}`;
+    });
+    assert.equal(hasForwardedProp, true, `LP-0171 尾项：WorkspaceRootApp 必须透传 aux.${field}`);
+  }
+  assert.equal(
+    findJsxOpenings(dockAst, "PromptComposer").some(opening => {
+      const attr = getJsxAttr(opening, "onPermissionOpenIntent");
+      return Boolean(attr?.value?.type === "JSXExpressionContainer" && getMemberPath(attr.value.expression) === "props.onPermissionOpenIntent");
+    }),
+    true,
     "LP-0171 尾项：ConversationDockStage 必须向 PromptComposer 透传 onPermissionOpenIntent",
   );
 });
@@ -2914,19 +2988,41 @@ test("[LP-0168] 手机端关联整页覆盖原会话菜单：保持挂载并透�
   assert.equal(uncoveredState.covered, false);
   assert.equal(uncoveredState.hideTriggerButton, false);
 
-  // 3) 源码接线守卫：WorkspaceRootApp 必须向 sideSessionMenu 传递 covered，WorkspaceApp 不得再以 !relatedHeader 卸载 SideSessionMenu
-  const appSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  assert.equal(appSource.includes("sideSessionMenu && !relatedHeader"), false, "WorkspaceApp 不得用 !relatedHeader 条件卸载 SideSessionMenu");
-  assert.ok(appSource.includes('dataSlot="related-session-background"'), "关联会话整页必须挂载 RemoteBackgroundMirrorLayer 镜像背景层防止盖掉底图");
-  const rootSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.ok(rootSource.includes("covered: sideMenuCovered"), "WorkspaceRootApp 必须向 sideSessionMenu 传递 covered 属性");
+  // 3) AST 接线守卫：WorkspaceRootApp 必须向 sideSessionMenu 传递 covered，WorkspaceApp 不得以 !relatedHeader 卸载 SideSessionMenu
+  const { program: appAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"));
+  const unmountsOnRelated = hasAstNode(
+    appAst,
+    node =>
+      node.type === "LogicalExpression" &&
+      node.operator === "&&" &&
+      hasAstNode(node.left, n => n.type === "Identifier" && n.name === "sideSessionMenu") &&
+      hasAstNode(
+        node.right,
+        n => n.type === "UnaryExpression" && n.operator === "!" && n.argument?.type === "Identifier" && n.argument.name === "relatedHeader",
+      ),
+  );
+  assert.equal(unmountsOnRelated, false, "WorkspaceApp 不得用 !relatedHeader 条件卸载 SideSessionMenu");
+  assert.equal(
+    findJsxOpenings(appAst, "RemoteBackgroundMirrorLayer").some(opening => getJsxStaticAttrText(opening, "dataSlot") === "related-session-background"),
+    true,
+    "关联会话整页必须挂载 RemoteBackgroundMirrorLayer 镜像背景层防止盖掉底图",
+  );
+  const { program: rootAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const passesCovered = hasAstNode(
+    rootAst,
+    node => node.type === "Property" && (node.key?.name === "covered" || node.key?.value === "covered") && getMemberPath(node.value) === "sideMenuCovered",
+  );
+  assert.equal(passesCovered, true, "WorkspaceRootApp 必须向 sideSessionMenu 传递 covered 属性");
 
   // 4) 层级覆盖守卫：常驻会话菜单须落在 --layer-session-menu（18 层），关联整页 .conversation 须在更高层级并保留实底遮挡下层菜单
-  const sideMenuSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
-  assert.ok(
-    sideMenuSource.includes("z-[var(--layer-session-menu,18)]"),
-    "SideSessionMenu PopoverContent 必须固定在 --layer-session-menu（18 层），不得停留在 200 层盖住关联会话整页",
-  );
+  const { program: sideMenuAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"));
+  const sideMenuConsts = collectTopLevelConstStrings(sideMenuAst);
+  const hasSessionMenuLayer = findJsxOpenings(sideMenuAst).some(opening => {
+    const posClass = getJsxStaticAttrText(opening, "positionerClassName") ?? "";
+    if (posClass.includes("z-[var(--layer-session-menu,18)]")) return true;
+    return getJsxClassTokens(opening, sideMenuConsts).has("z-[var(--layer-session-menu,18)]");
+  });
+  assert.equal(hasSessionMenuLayer, true, "SideSessionMenu PopoverContent 必须固定在 --layer-session-menu（18 层），不得停留在 200 层盖住关联会话整页");
   const { loadUiStylesheet } = await import("./harness-css-helper.mjs");
   const appSheet = loadUiStylesheet("app-workspace");
   assert.equal(
@@ -3210,22 +3306,42 @@ test("[LP-0530] @ 工作区文件补全：变更 aria-label/无 hover title、�
   assert.equal(mentionRows[0]?.changeStatus, "M", "normalizeMentionRow 必须保留 changeStatus 字段");
   mentionCatalog.dispose();
 
-  const keyHandlersSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
-  assert.doesNotMatch(
-    keyHandlersSrc,
-    /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/,
-    "usePromptComposerKeyHandlers 不得将 params.onSearchWorkspaceFiles 放入 @ 搜索 useEffect 依赖数组（防 React #185）",
-  );
-  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.doesNotMatch(
-    vtSrc,
-    /\},\s*\[controller,\s*onAutoFollowChange\]\);/,
-    "VirtualizedTranscript 订阅 useLayoutEffect 不得将 onAutoFollowChange 放入依赖数组（防 React #185）",
-  );
-  const promptComposerSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
-  assert.match(
-    promptComposerSrc,
-    /usePromptComposerHandlers\(\{[\s\S]*?isPromptDisabled,/,
+  const isEffectHook = name =>
+    name === "useEffect" || name === "useLayoutEffect" || Boolean(name?.endsWith(".useEffect")) || Boolean(name?.endsWith(".useLayoutEffect"));
+  const { program: keyHandlersAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"));
+  let matchedAtHooks = 0;
+  for (const call of findCalls(keyHandlersAst, isEffectHook)) {
+    const body = call.arguments?.[0];
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    if (deps?.type !== "ArrayExpression") continue;
+    const touchesAtSearch = hasAstNode(body, n => n.type === "Identifier" && (n.name === "activeAtQuerySegment" || n.name === "activeAtQueryValue"));
+    if (!touchesAtSearch) continue;
+    matchedAtHooks += 1;
+    const hasUnstableDep = (deps.elements || []).some(el => {
+      const p = getMemberPath(el);
+      return p === "params.onSearchWorkspaceFiles" || p === "onSearchWorkspaceFiles";
+    });
+    assert.equal(hasUnstableDep, false, "usePromptComposerKeyHandlers 不得将 onSearchWorkspaceFiles 放入 @ 搜索 Hook 依赖数组（防 React #185）");
+  }
+  assert.ok(matchedAtHooks >= 1, "usePromptComposerKeyHandlers 必须命中至少 1 处 @ 搜索 Effect Hook");
+  const { program: vtAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  let matchedVtHooks = 0;
+  for (const call of findCalls(vtAst, isEffectHook)) {
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    if (deps?.type !== "ArrayExpression") continue;
+    const depPaths = (deps.elements || []).map(el => getMemberPath(el));
+    if (depPaths.includes("controller")) matchedVtHooks += 1;
+    assert.equal(
+      depPaths.includes("controller") && depPaths.includes("onAutoFollowChange"),
+      false,
+      "VirtualizedTranscript 订阅 Hook 不得同时依赖 controller 与 onAutoFollowChange（防 React #185）",
+    );
+  }
+  assert.ok(matchedVtHooks >= 1, "VirtualizedTranscript 必须命中至少 1 处依赖 controller 的 Effect Hook");
+  const { program: promptComposerAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"));
+  assert.equal(
+    findCalls(promptComposerAst, "usePromptComposerHandlers").some(call => Boolean(getObjProp(call.arguments?.[0], "isPromptDisabled"))),
+    true,
     "PromptComposer 须将 isPromptDisabled 透传给 usePromptComposerHandlers，保证硬离线时仍可触发 @ 显示离线错误态",
   );
 });
@@ -3851,21 +3967,59 @@ test("[OPT-035] 缺陷 1 修复：VirtualizedTranscript.scrollToItem 兼容 id �
     "目标不在 visibleItems 中必须返回 false",
   );
 
-  // 源码约束：handleTrackPointerDown 不在按下瞬间 setPointerCapture，且点按统一走 onExecuteEntryJump 并设置防重窗口；
+  // AST 约束：handleTrackPointerDown 不在按下瞬间 setPointerCapture，且点按统一走 onExecuteEntryJump；
   // 远端补载返回后不得再依赖固定 setTimeout(32) 盲等 React commit 或 tryFinishMount 重试，改由 pendingRemoteJump + ResizeObserver 收敛居中与高亮。
-  const partsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageNavRailParts.tsx"), "utf8");
-  const downBlock = partsSrc.slice(partsSrc.indexOf("const handleTrackPointerDown"), partsSrc.indexOf("const handleTrackPointerMove"));
-  assert.doesNotMatch(downBlock, /setPointerCapture/, "handleTrackPointerDown 严禁立即 setPointerCapture 吞掉子按钮原生 click");
-  assert.match(partsSrc, /onExecuteEntryJump/, "轨道点按必须统一收敛至 executeEntryJump（覆盖已加载与未加载项）");
-  assert.doesNotMatch(partsSrc, /setTimeout\(resolve,\s*32\)/, "executeEntryJump 不得依赖固定 32ms 盲等 React commit");
-  const scrollHelpersSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
-  assert.match(scrollHelpersSrc, /pendingRemoteJumpRef/, "远端补载当帧未 commit 时须登记待定位意图等待新 visibleItems 提交");
-  assert.doesNotMatch(scrollHelpersSrc, /tryFinishMount/, "不得再用仅重试 2 次的 setTimeout 盲等屏外节点挂载");
-  assert.match(scrollHelpersSrc, /behavior === "auto" && tryScrollVirtualTarget/, "即时定位已挂载目标须统一经 scrollToItem 锁定目标行锚点");
-  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.match(vtSrc, /onVirtualScrollTargetMounted/, "VirtualizedTranscript 须在目标挂载居中到位后回调触发高亮");
-  assert.match(vtSrc, /clearReadingAnchor/, "VirtualizedTranscript 须在编程式滚动前清除陈旧 readingAnchor");
-  assert.match(vtSrc, /cancelScroll/, "VirtualizedTranscript 须在目标到位或用户滚动时取消 TanStack 残余 scrollState");
+  const { program: partsAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageNavRailParts.tsx"));
+  let pointerDownNode = null;
+  walkAst(partsAst, node => {
+    if (node.type === "VariableDeclarator" && node.id?.name === "handleTrackPointerDown") {
+      pointerDownNode = node.init;
+    }
+  });
+  assert.ok(pointerDownNode, "UserMessageNavRailParts 必须定义 handleTrackPointerDown");
+  assert.equal(
+    findCalls(pointerDownNode, p => Boolean(p && p.endsWith(".setPointerCapture"))).length,
+    0,
+    "handleTrackPointerDown 严禁立即 setPointerCapture 吞掉子按钮原生 click",
+  );
+  assert.ok(findCalls(partsAst, "onExecuteEntryJump").length > 0, "轨道点按必须统一收敛至 executeEntryJump（覆盖已加载与未加载项）");
+  assert.equal(
+    findCalls(partsAst, "setTimeout").some(c => c.arguments?.[1]?.type === "Literal" && c.arguments[1].value === 32),
+    false,
+    "executeEntryJump 不得依赖固定 32ms 盲等 React commit",
+  );
+
+  const { program: scrollHelpersAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"));
+  assert.equal(
+    hasAstNode(scrollHelpersAst, n => n.type === "Identifier" && n.name === "pendingRemoteJumpRef"),
+    true,
+    "远端补载当帧未 commit 时须登记待定位意图等待新 visibleItems 提交",
+  );
+  assert.equal(
+    hasAstNode(scrollHelpersAst, n => n.type === "Identifier" && n.name === "tryFinishMount"),
+    false,
+    "不得再用仅重试 2 次的 setTimeout 盲等屏外节点挂载",
+  );
+  const autoScrollViaVirtual = hasAstNode(
+    scrollHelpersAst,
+    n =>
+      n.type === "IfStatement" &&
+      hasAstNode(
+        n.test,
+        t => t.type === "BinaryExpression" && t.operator === "===" && getMemberPath(t.left) === "behavior" && getStaticStringValue(t.right) === "auto",
+      ) &&
+      hasAstNode(n.test, t => t.type === "CallExpression" && getMemberPath(t.callee) === "tryScrollVirtualTarget"),
+  );
+  assert.equal(autoScrollViaVirtual, true, "即时定位已挂载目标须统一经 scrollToItem 锁定目标行锚点");
+
+  const { program: vtAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  for (const name of ["onVirtualScrollTargetMounted", "clearReadingAnchor", "cancelScroll"]) {
+    assert.equal(
+      hasAstNode(vtAst, n => (n.type === "Identifier" && n.name === name) || (n.type === "MemberExpression" && n.property?.name === name)),
+      true,
+      `VirtualizedTranscript 必须保留 ${name} 定位收敛机制`,
+    );
+  }
 });
 
 test("[Milestone-3] createTurnIndexRemoteController 按 revisionKey 失效 30s 缓存并在轮次回退缩减时立即清空陈旧远端刻度", async () => {

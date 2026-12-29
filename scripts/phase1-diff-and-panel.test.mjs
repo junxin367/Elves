@@ -1,7 +1,8 @@
 import "./harness-test-safety.mjs";
 import { loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
+import { stripModuleSyntaxWithAst } from "./harness-ast.mjs";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -102,10 +103,8 @@ function buildFallbackSyntheticDiff(filePath, hunkCount) {
 }
 
 /**
- * 轻量模拟 DOM 工厂，用于：
- * 1) 构造 6072e9be6 旧 renderDiff 的 .session-tools-diff DOM 并喂给真实旧版 selection.js::extractSelectionQuote；
- * 2) 构造 @pierre/diffs 开放 Shadow DOM（[data-gutter] + [data-content] + [data-line-index] + 嵌套 syntax <span> / [data-diff-span]）
- *    并喂给新版 diffQuoteSelection.ts::extractDiffSelectionQuote（经 Selection.getComposedRanges）。
+ * 轻量模拟 DOM 工厂，用于构造 @pierre/diffs 开放 Shadow DOM（[data-gutter] + [data-content] + [data-line-index] + 嵌套 syntax <span> / [data-diff-span]）
+ * 并喂给 diffQuoteSelection.ts::extractDiffSelectionQuote（经 Selection.getComposedRanges）。
  */
 function createMockTreeFactory() {
   let docOrder = 0;
@@ -256,90 +255,6 @@ function createMockTreeFactory() {
   };
 
   return { makeEl, append, makeText, makeShadowRoot };
-}
-
-function createLegacyRenderDiffDom(diffText, { filePath, section = "unstaged", repository = "", sourceThreadId = "" }) {
-  const { makeEl, append, makeText } = createMockTreeFactory();
-  const model = extractLegacyRenderDiffModel(diffText);
-  const dataset = {
-    ...(filePath ? { quoteFilePath: filePath } : {}),
-    ...(section ? { quoteDiffSection: section } : {}),
-    ...(repository ? { quoteDiffRepo: repository } : {}),
-    ...(sourceThreadId ? { quoteSourceThreadId: sourceThreadId } : {}),
-  };
-  const container = makeEl("div", {}, ["session-tools-diff"], dataset);
-  const rows = [];
-  for (const row of model.rows) {
-    if (row.kind === "meta") continue;
-    const rowDataset = {
-      diffKind: row.kind,
-      ...(row.oldLine !== null ? { oldLine: String(row.oldLine) } : {}),
-      ...(row.newLine !== null ? { newLine: String(row.newLine) } : {}),
-    };
-    const rowEl = append(container, makeEl("div", {}, ["session-tools-diff-line", row.kind], rowDataset));
-    const lineNumText = row.kind === "delete" ? String(row.oldLine ?? "") : row.newLine !== null ? String(row.newLine) : "";
-    if (lineNumText) {
-      const gutter = append(rowEl, makeEl("span", {}, ["session-tools-line-number"]));
-      append(gutter, makeText(lineNumText));
-    }
-    const codeEl = append(rowEl, makeEl("code"));
-    const codeText = append(codeEl, makeText(row.rawLine));
-    rows.push({ row, rowEl, codeEl, codeText });
-  }
-  return { container, rows };
-}
-
-function createLegacySelectionForRows(rows, startIdx, startRawOffset, endIdx, endRawOffset) {
-  const startNode = rows[startIdx].codeText;
-  const endNode = rows[endIdx].codeText;
-  const rawChunks = [];
-  for (let i = startIdx; i <= endIdx; i++) {
-    const raw = rows[i].row.rawLine;
-    if (startIdx === endIdx) {
-      rawChunks.push(raw.slice(startRawOffset, endRawOffset));
-    } else if (i === startIdx) {
-      rawChunks.push(raw.slice(startRawOffset));
-    } else if (i === endIdx) {
-      if (endRawOffset > 0) rawChunks.push(raw.slice(0, endRawOffset));
-    } else {
-      rawChunks.push(raw);
-    }
-  }
-  const selectedText = rawChunks.join("\n");
-  const startOrder = startNode._order;
-  const endOrder = endNode._order;
-  const range = {
-    collapsed: false,
-    commonAncestorContainer: rows[startIdx].rowEl.parentElement,
-    startContainer: startNode,
-    startOffset: startRawOffset,
-    endContainer: endNode,
-    endOffset: endRawOffset,
-    intersectsNode(node) {
-      const descendants = [node];
-      const walk = n => {
-        for (const c of n.childNodes ?? []) {
-          descendants.push(c);
-          walk(c);
-        }
-      };
-      walk(node);
-      const minOrder = Math.min(...descendants.map(n => n._order));
-      const maxOrder = Math.max(...descendants.map(n => n._order));
-      return maxOrder >= startOrder && minOrder <= endOrder;
-    },
-    comparePoint(node) {
-      if (node._order < startOrder) return -1;
-      if (node._order > endOrder) return 1;
-      return 0;
-    },
-  };
-  return {
-    rangeCount: 1,
-    isCollapsed: false,
-    toString: () => selectedText,
-    getRangeAt: () => range,
-  };
 }
 
 /**
@@ -548,303 +463,294 @@ test("测试 1：@pierre/diffs@1.7.3 对 3 份本仓库真实提交样本（约 
   assert.equal(countPierreDiffStats([]), null);
 });
 
-test("测试 2：OPT-011 Shadow DOM 选区引用（单行、多行、跨差异块、中文、超出视口）与旧版 extractSelectionQuote 100% 逐字一致", async () => {
-  // @elves-test-lifecycle id=RETIRE-REACT19-DIFF-BASELINE kind=migration-parity
-  // 加载 6072e9be6 基线 selection.js 做真实基线对照（若本地副本存在则直接调用原模块）
-  const baselineSelectionPath = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness/features/quotes/selection.js");
-  const baselinePaneRegistryPath = path.join(REPO_ROOT, "temp/baseline-6072e9be6/assets/harness/core/pane-registry.js");
-  let legacyExtractSelectionQuote = null;
-  let cleanupLegacyEnv = null;
+test("测试 2：OPT-011 Shadow DOM 选区引用（单行、多行、跨差异块、中文、超出视口）固定预期文本与属性精确断言", () => {
+  const sampleDiff = [
+    "diff --git a/src/ui/panel.ts b/src/ui/panel.ts",
+    "--- a/src/ui/panel.ts",
+    "+++ b/src/ui/panel.ts",
+    "@@ -20,2 +20,2 @@ export function renderTitle() {",
+    ' const 标题 = "推栏防重排与引用测试";',
+    '-const oldMode = "legacy";',
+    '+const newMode = "gpu-composite";',
+    "@@ -50,1 +50,2 @@ export function nextSection() {",
+    ' const 结语 = "精准边界";',
+    "+return 结语;",
+    "",
+  ].join("\n");
 
-  if (existsSync(baselineSelectionPath) && existsSync(baselinePaneRegistryPath)) {
-    const prevDocument = globalThis.document;
-    const prevNode = globalThis.Node;
-    globalThis.document = {
-      documentElement: {},
-      body: {},
-      getElementById: () => null,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-    };
-    globalThis.Node = {
-      DOCUMENT_POSITION_DISCONNECTED: 1,
-      DOCUMENT_POSITION_PRECEDING: 2,
-      DOCUMENT_POSITION_FOLLOWING: 4,
-      DOCUMENT_POSITION_CONTAINS: 8,
-      DOCUMENT_POSITION_CONTAINED_BY: 16,
-    };
-    const paneReg = await import(pathToFileURL(baselinePaneRegistryPath).href);
-    const baselineSel = await import(pathToFileURL(baselineSelectionPath).href);
-    const mockMainPane = {
-      id: "main",
-      mode: "main",
-      visible: true,
-      disposed: false,
-      composer: { canAddQuote: () => true },
-      refs: { prompt: { disabled: false } },
-      state: { thread: { readOnly: false } },
-    };
-    paneReg.registerMainConversationPane(mockMainPane);
-    legacyExtractSelectionQuote = baselineSel.extractSelectionQuote;
-    cleanupLegacyEnv = () => {
-      paneReg.unregisterMainConversationPane(mockMainPane);
-      if (prevDocument === undefined) delete globalThis.document;
-      else globalThis.document = prevDocument;
-      if (prevNode === undefined) delete globalThis.Node;
-      else globalThis.Node = prevNode;
-    };
-  }
+  const fileDiff = parsePierreFileDiff(sampleDiff, "src/ui/panel.ts");
+  assert.ok(fileDiff);
+  const diffView = buildPierreUnifiedDiffView(fileDiff);
+  const ctx = {
+    filePath: "subrepo/src/ui/panel.ts",
+    section: "staged",
+    repository: "subrepo",
+    sourceThreadId: "thread-diff-1",
+  };
 
-  try {
-    const sampleDiff = [
-      "diff --git a/src/ui/panel.ts b/src/ui/panel.ts",
-      "--- a/src/ui/panel.ts",
-      "+++ b/src/ui/panel.ts",
-      "@@ -20,2 +20,2 @@ export function renderTitle() {",
-      ' const 标题 = "推栏防重排与引用测试";',
-      '-const oldMode = "legacy";',
-      '+const newMode = "gpu-composite";',
-      "@@ -50,1 +50,2 @@ export function nextSection() {",
-      ' const 结语 = "精准边界";',
-      "+return 结语;",
-      "",
-    ].join("\n");
+  const pierreDom = createPierreShadowDom(diffView, ctx);
 
-    const fileDiff = parsePierreFileDiff(sampleDiff, "src/ui/panel.ts");
-    assert.ok(fileDiff);
-    const diffView = buildPierreUnifiedDiffView(fileDiff);
-    const ctx = {
-      filePath: "subrepo/src/ui/panel.ts",
-      section: "staged",
-      repository: "subrepo",
-      sourceThreadId: "thread-diff-1",
-    };
+  const assertQuoteMetadata = (label, quote, expected) => {
+    assert.ok(quote, `${label}: 引用不应为 null`);
+    assert.equal(quote.kind, "diff", `${label}: kind 必须为 diff`);
+    assert.equal(quote.path, "subrepo/src/ui/panel.ts", `${label}: path 必须一致`);
+    assert.equal(quote.section, "staged", `${label}: section 必须一致`);
+    assert.equal(quote.repository, "subrepo", `${label}: repository 必须一致`);
+    assert.equal(quote.sourceThreadId, "thread-diff-1", `${label}: sourceThreadId 必须一致`);
+    assert.equal(quote.language, "diff", `${label}: language 必须为 diff`);
+    assert.equal(quote.side, expected.side, `${label}: side 必须一致`);
+    assert.equal(quote.lineStart, expected.lineStart, `${label}: lineStart 必须一致`);
+    assert.equal(quote.lineEnd, expected.lineEnd, `${label}: lineEnd 必须一致`);
+    assert.equal(quote.lineRangeLabel, expected.lineRangeLabel, `${label}: lineRangeLabel 必须一致`);
+    assert.equal(quote.text, expected.text, `${label}: text 必须逐字一致`);
+    assert.equal(quote.label, expected.label, `${label}: label 必须逐字一致`);
+    const expectedPreview = [...expected.text.replace(/\s+/g, " ").trim()].slice(0, 120).join("");
+    assert.ok(quote.preview.length > 0 && quote.preview.length <= 120, `${label}: preview 须非空且不超过 120 字符`);
+    assert.equal(quote.preview.includes("\n"), false, `${label}: preview 须归一化为单行摘要`);
+    assert.equal(quote.preview, expectedPreview, `${label}: preview 须与选区单行折叠/截断规则一致`);
+    const markdown = formatQuoteBlockMarkdown(quote);
+    const expectedHeader = `\`subrepo/src/ui/panel.ts:${expected.lineRangeLabel} (Diff · staged)\``;
+    assert.equal(markdown.startsWith(`${expectedHeader}\n\`\`\`diff\n`), true, `${label}: Markdown 引用块首行须含规范路径/行号头部与 diff 围栏`);
+    assert.equal(markdown.endsWith("\n```"), true, `${label}: Markdown 引用块须以规范围栏闭合`);
+    assert.equal(markdown, `${expectedHeader}\n\`\`\`diff\n${expected.text}\n\`\`\``, `${label}: 格式化后的 Markdown 引用块须完整保留头部、围栏与选中正文`);
+  };
 
-    const legacyDom = createLegacyRenderDiffDom(sampleDiff, ctx);
-    const pierreDom = createPierreShadowDom(diffView, ctx);
+  const zhIdx = diffView.lines.findIndex(r => r.codeText.includes("推栏防重排与引用测试"));
+  const delIdx = diffView.lines.findIndex(r => r.kind === "delete");
+  const addIdx = diffView.lines.findIndex(r => r.codeText === 'const newMode = "gpu-composite";');
+  const lastIdx = diffView.lines.findIndex(r => r.codeText === "return 结语;");
+  assert.ok(zhIdx >= 0 && delIdx >= 0 && addIdx >= 0 && lastIdx >= 0);
 
-    const assertMatchesLegacyQuote = (label, newQuote, legacyStartIdx, legacyStartRawOff, legacyEndIdx, legacyEndRawOff) => {
-      assert.ok(newQuote, `${label}: 新版引用不应为 null`);
-      if (!legacyExtractSelectionQuote) return;
-      const legacySel = createLegacySelectionForRows(legacyDom.rows, legacyStartIdx, legacyStartRawOff, legacyEndIdx, legacyEndRawOff);
-      const legacyRes = legacyExtractSelectionQuote(legacySel);
-      assert.ok(legacyRes?.quote, `${label}: 旧版基线 extractSelectionQuote 不应为 null`);
-      const oldQ = legacyRes.quote;
+  // 2a. 单行局部中文选区（经 Shadow DOM Selection.getComposedRanges）
+  const targetZh = "推栏防重排";
+  const zhStart = diffView.lines[zhIdx].codeText.indexOf(targetZh);
+  const zhEnd = zhStart + targetZh.length;
+  const zhNode = pierreDom.lineNodesByRowIndex.get(zhIdx);
+  const zhStartPt = resolveLineTextPoint(zhNode, zhStart);
+  const zhEndPt = resolveLineTextPoint(zhNode, zhEnd);
+  const composedZhSel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges({ shadowRoots }) {
+      assert.deepEqual(shadowRoots, [pierreDom.shadowRoot]);
+      return [
+        {
+          collapsed: false,
+          startContainer: zhStartPt.container,
+          startOffset: zhStartPt.offset,
+          endContainer: zhEndPt.container,
+          endOffset: zhEndPt.offset,
+        },
+      ];
+    },
+  };
+  assert.ok(getComposedSelectionRange(composedZhSel, pierreDom.shadowRoot));
+  const singleZhQuote = extractDiffSelectionQuote(composedZhSel, pierreDom.host, diffView, ctx);
+  assert.equal(singleZhQuote?.startColumn, zhStart);
+  assert.equal(singleZhQuote?.endColumn, zhEnd);
+  assertQuoteMetadata("单行中文局部选区", singleZhQuote, {
+    side: "both",
+    lineStart: 20,
+    lineEnd: 20,
+    lineRangeLabel: "L20",
+    label: "± panel.ts:L20",
+    text: "推栏防重排",
+  });
 
-      assert.equal(newQuote.kind, oldQ.kind, `${label}: kind 必须一致`);
-      assert.equal(newQuote.path, oldQ.path, `${label}: path 必须一致`);
-      assert.equal(newQuote.lineStart, oldQ.lineStart, `${label}: lineStart 必须一致`);
-      assert.equal(newQuote.lineEnd, oldQ.lineEnd, `${label}: lineEnd 必须一致`);
-      assert.equal(newQuote.section, oldQ.section, `${label}: section 必须一致`);
-      assert.equal(newQuote.repository, oldQ.repository, `${label}: repository 必须一致`);
-      assert.equal(newQuote.sourceThreadId, oldQ.sourceThreadId, `${label}: sourceThreadId 必须一致`);
-      assert.equal(newQuote.language, oldQ.language, `${label}: language 必须一致`);
-      assert.equal(newQuote.text, oldQ.text, `${label}: text 必须逐字一致`);
-      assert.equal(newQuote.label, oldQ.label, `${label}: label 必须逐字一致`);
-      assert.equal(newQuote.preview, oldQ.preview, `${label}: preview 必须逐字一致`);
-      assert.equal(formatQuoteBlockMarkdown(newQuote), formatQuoteBlockMarkdown(oldQ), `${label}: 最终 Markdown 引用块必须逐字一致`);
-    };
+  // 2b. 单行整行选区 + 反向归一化 + 三击 endOffset===0（跨过 hunk 分隔条落在下一 hunk 首行偏移 0 时绝不吞入 @@）
+  const delNode = pierreDom.lineNodesByRowIndex.get(delIdx);
+  const addNode = pierreDom.lineNodesByRowIndex.get(addIdx);
+  const nextHunkFirstIdx = diffView.lines.findIndex(r => r.codeText.includes("精准边界"));
+  const nextHunkFirstNode = pierreDom.lineNodesByRowIndex.get(nextHunkFirstIdx);
 
-    const zhIdx = diffView.lines.findIndex(r => r.codeText.includes("推栏防重排与引用测试"));
-    const delIdx = diffView.lines.findIndex(r => r.kind === "delete");
-    const addIdx = diffView.lines.findIndex(r => r.codeText === 'const newMode = "gpu-composite";');
-    const lastIdx = diffView.lines.findIndex(r => r.codeText === "return 结语;");
-    assert.ok(zhIdx >= 0 && delIdx >= 0 && addIdx >= 0 && lastIdx >= 0);
-
-    // 2a. 单行局部中文选区（经 Shadow DOM Selection.getComposedRanges）
-    const targetZh = "推栏防重排";
-    const zhStart = diffView.lines[zhIdx].codeText.indexOf(targetZh);
-    const zhEnd = zhStart + targetZh.length;
-    const zhNode = pierreDom.lineNodesByRowIndex.get(zhIdx);
-    const zhStartPt = resolveLineTextPoint(zhNode, zhStart);
-    const zhEndPt = resolveLineTextPoint(zhNode, zhEnd);
-    const composedZhSel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges({ shadowRoots }) {
-        assert.deepEqual(shadowRoots, [pierreDom.shadowRoot]);
-        return [
-          {
-            collapsed: false,
-            startContainer: zhStartPt.container,
-            startOffset: zhStartPt.offset,
-            endContainer: zhEndPt.container,
-            endOffset: zhEndPt.offset,
-          },
-        ];
+  const tripleClickAcrossHunkSel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges: () => [
+      {
+        collapsed: false,
+        startContainer: addNode.leftText,
+        startOffset: 0,
+        endContainer: nextHunkFirstNode.leftText,
+        endOffset: 0,
       },
-    };
-    assert.ok(getComposedSelectionRange(composedZhSel, pierreDom.shadowRoot));
-    const singleZhQuote = extractDiffSelectionQuote(composedZhSel, pierreDom.host, diffView, ctx);
-    assert.equal(singleZhQuote?.text, "推栏防重排");
-    assert.equal(singleZhQuote?.lineRangeLabel, "L20");
-    assert.equal(singleZhQuote?.startColumn, zhStart);
-    assert.equal(singleZhQuote?.endColumn, zhEnd);
-    assertMatchesLegacyQuote("单行中文局部选区", singleZhQuote, zhIdx, zhStart + 1, zhIdx, zhEnd + 1);
+    ],
+  };
+  const tripleAddQuote = extractDiffSelectionQuote(tripleClickAcrossHunkSel, pierreDom.host, diffView, ctx);
+  assertQuoteMetadata("三击整行（跨 hunk 落于下一行偏移 0）", tripleAddQuote, {
+    side: "new",
+    lineStart: 21,
+    lineEnd: 21,
+    lineRangeLabel: "L21",
+    label: "± panel.ts:L21",
+    text: '+const newMode = "gpu-composite";',
+  });
 
-    // 2b. 单行整行选区 + 反向归一化 + 三击 endOffset===0（跨过 hunk 分隔条落在下一 hunk 首行偏移 0 时绝不吞入 @@）
-    const delNode = pierreDom.lineNodesByRowIndex.get(delIdx);
-    const addNode = pierreDom.lineNodesByRowIndex.get(addIdx);
-    const nextHunkFirstIdx = diffView.lines.findIndex(r => r.codeText.includes("精准边界"));
-    const nextHunkFirstNode = pierreDom.lineNodesByRowIndex.get(nextHunkFirstIdx);
+  // 2c. 纯删除行选区（无新侧行号，严格回退旧侧行号 oldLine=21）
+  const delWholeQuote = extractDiffQuoteFromLines(diffView.lines, {
+    startRowIndex: delIdx,
+    startOffset: 0,
+    endRowIndex: delIdx,
+    endOffset: diffView.lines[delIdx].codeText.length,
+    ...ctx,
+  });
+  assertQuoteMetadata("纯删除行选区", delWholeQuote, {
+    side: "old",
+    lineStart: 21,
+    lineEnd: 21,
+    lineRangeLabel: "L21",
+    label: "± panel.ts:L21",
+    text: '-const oldMode = "legacy";',
+  });
 
-    const tripleClickAcrossHunkSel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges: () => [
-        {
-          collapsed: false,
-          startContainer: addNode.leftText,
-          startOffset: 0,
-          endContainer: nextHunkFirstNode.leftText,
-          endOffset: 0,
-        },
-      ],
-    };
-    const tripleAddQuote = extractDiffSelectionQuote(tripleClickAcrossHunkSel, pierreDom.host, diffView, ctx);
-    assert.equal(tripleAddQuote?.text, '+const newMode = "gpu-composite";');
-    assert.equal(tripleAddQuote?.lineStart, 21);
-    assert.equal(tripleAddQuote?.lineEnd, 21);
-    assert.equal(tripleAddQuote?.side, "new");
-    assertMatchesLegacyQuote("三击整行（跨 hunk 落于下一行偏移 0）", tripleAddQuote, addIdx, 0, addIdx, diffView.lines[addIdx].rawLine.length);
+  // 2d. 多行删+增选区（优先新侧行号且逐字保留 - / + 前缀）
+  const multiDelAddSel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges: () => [
+      {
+        collapsed: false,
+        startContainer: delNode.leftText,
+        startOffset: 0,
+        endContainer: addNode.rightText,
+        endOffset: addNode.rightText.textContent.length,
+      },
+    ],
+  };
+  const multiDelAddQuote = extractDiffSelectionQuote(multiDelAddSel, pierreDom.host, diffView, ctx);
+  assertQuoteMetadata("多行删+增选区", multiDelAddQuote, {
+    side: "both",
+    lineStart: 21,
+    lineEnd: 21,
+    lineRangeLabel: "L21",
+    label: "± panel.ts:L21",
+    text: '-const oldMode = "legacy";\n+const newMode = "gpu-composite";',
+  });
 
-    // 2c. 纯删除行选区（无新侧行号，严格回退旧侧行号 oldLine=21）
-    const delWholeQuote = extractDiffQuoteFromLines(diffView.lines, {
-      startRowIndex: delIdx,
-      startOffset: 0,
-      endRowIndex: delIdx,
-      endOffset: diffView.lines[delIdx].codeText.length,
-      ...ctx,
-    });
-    assert.equal(delWholeQuote?.side, "old");
-    assert.equal(delWholeQuote?.lineStart, 21);
-    assert.equal(delWholeQuote?.lineEnd, 21);
-    assert.equal(delWholeQuote?.text, '-const oldMode = "legacy";');
-    assertMatchesLegacyQuote("纯删除行选区", delWholeQuote, delIdx, 0, delIdx, diffView.lines[delIdx].rawLine.length);
+  // 2e. 跨差异块选区（含中文、跨越 @@ -50,1 +50,2 @@）与反向选区归一化（固定预期文本与全部引用属性）
+  const expectedCrossHunkText = [
+    'newMode = "gpu-composite";',
+    "@@ -50,1 +50,2 @@ export function nextSection() {",
+    ' const 结语 = "精准边界";',
+    "+return 结语",
+  ].join("\n");
+  const addStartPt = resolveLineTextPoint(addNode, 6); // "newMode..."
+  const lastNode = pierreDom.lineNodesByRowIndex.get(lastIdx);
+  const lastEndPt = resolveLineTextPoint(lastNode, 9); // "return 结语"
+  const crossHunkSel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges: () => [
+      {
+        collapsed: false,
+        startContainer: addStartPt.container,
+        startOffset: addStartPt.offset,
+        endContainer: lastEndPt.container,
+        endOffset: lastEndPt.offset,
+      },
+    ],
+  };
+  const crossHunkQuote = extractDiffSelectionQuote(crossHunkSel, pierreDom.host, diffView, ctx);
+  assert.equal(crossHunkQuote?.startColumn, 6);
+  assert.equal(crossHunkQuote?.endColumn, 9);
+  assertQuoteMetadata("跨差异块选区", crossHunkQuote, {
+    side: "both",
+    lineStart: 21,
+    lineEnd: 51,
+    lineRangeLabel: "L21-L51",
+    label: "± panel.ts:L21-L51",
+    text: expectedCrossHunkText,
+  });
 
-    // 2d. 多行删+增选区（优先新侧行号且逐字保留 - / + 前缀）
-    const multiDelAddSel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges: () => [
-        {
-          collapsed: false,
-          startContainer: delNode.leftText,
-          startOffset: 0,
-          endContainer: addNode.rightText,
-          endOffset: addNode.rightText.textContent.length,
-        },
-      ],
-    };
-    const multiDelAddQuote = extractDiffSelectionQuote(multiDelAddSel, pierreDom.host, diffView, ctx);
-    assert.equal(multiDelAddQuote?.text, '-const oldMode = "legacy";\n+const newMode = "gpu-composite";');
-    assertMatchesLegacyQuote("多行删+增选区", multiDelAddQuote, delIdx, 0, addIdx, diffView.lines[addIdx].rawLine.length);
+  // 反向选区归一化（终点在前、起点在后）必须输出完全一致文本、行号与属性
+  const reversedCrossQuote = extractDiffQuoteFromLines(diffView.lines, {
+    startRowIndex: lastIdx,
+    startOffset: 9,
+    endRowIndex: addIdx,
+    endOffset: 6,
+    ...ctx,
+  });
+  assertQuoteMetadata("反向跨差异块选区", reversedCrossQuote, {
+    side: "both",
+    lineStart: 21,
+    lineEnd: 51,
+    lineRangeLabel: "L21-L51",
+    label: "± panel.ts:L21-L51",
+    text: expectedCrossHunkText,
+  });
 
-    // 2e. 跨差异块选区（含中文、跨越 @@ -50,2 +50,2 @@）与反向选区归一化
-    const addStartPt = resolveLineTextPoint(addNode, 6); // "newMode..."
-    const lastNode = pierreDom.lineNodesByRowIndex.get(lastIdx);
-    const lastEndPt = resolveLineTextPoint(lastNode, 9); // "return 结语"
-    const crossHunkSel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges: () => [
-        {
-          collapsed: false,
-          startContainer: addStartPt.container,
-          startOffset: addStartPt.offset,
-          endContainer: lastEndPt.container,
-          endOffset: lastEndPt.offset,
-        },
-      ],
-    };
-    const crossHunkQuote = extractDiffSelectionQuote(crossHunkSel, pierreDom.host, diffView, ctx);
-    assert.equal(crossHunkQuote?.lineStart, 21);
-    assert.equal(crossHunkQuote?.lineEnd, 51);
-    assert.equal(crossHunkQuote?.lineRangeLabel, "L21-L51");
-    assertMatchesLegacyQuote("跨差异块选区", crossHunkQuote, addIdx, 7, lastIdx, 10);
+  // 2f. 超出视口选区（模拟虚拟滚动卸载前半部分行，仅挂载末尾 2 行，通过拖选锚点 fallbackAnchor 无损补齐全部中间行！）
+  const virtualizedDom = createPierreShadowDom(diffView, {
+    ...ctx,
+    mountedSlice: [nextHunkFirstIdx, diffView.lines.length],
+  });
+  assert.equal(virtualizedDom.lineNodesByRowIndex.has(addIdx), false, "起始行应已被虚拟滚动卸载出 Shadow DOM");
+  const virtLastNode = virtualizedDom.lineNodesByRowIndex.get(lastIdx);
+  const virtLastEndPt = resolveLineTextPoint(virtLastNode, 9);
+  const offscreenSel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges: () => [
+      {
+        collapsed: false,
+        startContainer: virtualizedDom.topBuffer,
+        startOffset: 0,
+        endContainer: virtLastEndPt.container,
+        endOffset: virtLastEndPt.offset,
+      },
+    ],
+  };
+  const offscreenAnchor = {
+    rowIndex: addIdx,
+    unifiedLineIndex: diffView.lines[addIdx].unifiedLineIndex,
+    codeOffset: 6,
+  };
+  const offscreenQuote = extractDiffSelectionQuote(offscreenSel, virtualizedDom.host, diffView, ctx, offscreenAnchor);
+  assert.equal(offscreenQuote?.startColumn, 6);
+  assert.equal(offscreenQuote?.endColumn, 9);
+  assertQuoteMetadata("超出视口虚拟化选区", offscreenQuote, {
+    side: "both",
+    lineStart: 21,
+    lineEnd: 51,
+    lineRangeLabel: "L21-L51",
+    label: "± panel.ts:L21-L51",
+    text: expectedCrossHunkText,
+  });
 
-    // 反向选区归一化（终点在前、起点在后）必须输出完全一致文本与行号
-    const reversedCrossQuote = extractDiffQuoteFromLines(diffView.lines, {
-      startRowIndex: lastIdx,
-      startOffset: 9,
-      endRowIndex: addIdx,
-      endOffset: 6,
-      ...ctx,
-    });
-    assert.equal(reversedCrossQuote?.text, crossHunkQuote?.text);
-    assert.equal(reversedCrossQuote?.lineStart, crossHunkQuote?.lineStart);
-    assert.equal(reversedCrossQuote?.lineEnd, crossHunkQuote?.lineEnd);
+  // 2g. 仅选中行号列返回 null；项目外路径安全降级为 kind:"code" 且剥离 path / lineStart / lineEnd
+  const zhGutter = pierreDom.gutterNodesByRowIndex.get(zhIdx);
+  const gutterOnlySel = {
+    rangeCount: 0,
+    isCollapsed: false,
+    getComposedRanges: () => [
+      {
+        collapsed: false,
+        startContainer: zhGutter.gutterText,
+        startOffset: 0,
+        endContainer: zhGutter.gutterText,
+        endOffset: 2,
+      },
+    ],
+  };
+  assert.equal(extractDiffSelectionQuote(gutterOnlySel, pierreDom.host, diffView, ctx), null, "仅选中行号列必须拒绝引用");
 
-    // 2f. 超出视口选区（模拟虚拟滚动卸载前半部分行，仅挂载末尾 2 行，通过拖选锚点 fallbackAnchor 无损补齐全部中间行！）
-    const virtualizedDom = createPierreShadowDom(diffView, {
-      ...ctx,
-      mountedSlice: [nextHunkFirstIdx, diffView.lines.length],
-    });
-    assert.equal(virtualizedDom.lineNodesByRowIndex.has(addIdx), false, "起始行应已被虚拟滚动卸载出 Shadow DOM");
-    const virtLastNode = virtualizedDom.lineNodesByRowIndex.get(lastIdx);
-    const virtLastEndPt = resolveLineTextPoint(virtLastNode, 9);
-    const offscreenSel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges: () => [
-        {
-          collapsed: false,
-          startContainer: virtualizedDom.topBuffer,
-          startOffset: 0,
-          endContainer: virtLastEndPt.container,
-          endOffset: virtLastEndPt.offset,
-        },
-      ],
-    };
-    const offscreenAnchor = {
-      rowIndex: addIdx,
-      unifiedLineIndex: diffView.lines[addIdx].unifiedLineIndex,
-      codeOffset: 6,
-    };
-    const offscreenQuote = extractDiffSelectionQuote(offscreenSel, virtualizedDom.host, diffView, ctx, offscreenAnchor);
-    assert.ok(offscreenQuote, "超出视口虚拟化卸载起点行时必须经锚点无损提取完整引用");
-    assert.equal(offscreenQuote.text, crossHunkQuote?.text, "超出视口选区文本必须与全量 DOM 选区逐字一致");
-    assert.equal(offscreenQuote.lineStart, crossHunkQuote?.lineStart);
-    assert.equal(offscreenQuote.lineEnd, crossHunkQuote?.lineEnd);
-    assertMatchesLegacyQuote("超出视口虚拟化选区", offscreenQuote, addIdx, 7, lastIdx, 10);
+  const outsideQuote = extractDiffQuoteFromLines(diffView.lines, {
+    startRowIndex: zhIdx,
+    startOffset: zhStart,
+    endRowIndex: zhIdx,
+    endOffset: zhEnd,
+    filePath: "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    section: "unstaged",
+  });
+  assert.equal(outsideQuote?.kind, "code", "项目外路径必须安全降级为 code");
+  assert.equal(outsideQuote?.path, undefined);
+  assert.equal(outsideQuote?.lineStart, undefined);
+  assert.equal(outsideQuote?.text, "推栏防重排");
 
-    // 2g. 仅选中行号列返回 null；项目外路径安全降级为 kind:"code" 且剥离 path / lineStart / lineEnd
-    const zhGutter = pierreDom.gutterNodesByRowIndex.get(zhIdx);
-    const gutterOnlySel = {
-      rangeCount: 0,
-      isCollapsed: false,
-      getComposedRanges: () => [
-        {
-          collapsed: false,
-          startContainer: zhGutter.gutterText,
-          startOffset: 0,
-          endContainer: zhGutter.gutterText,
-          endOffset: 2,
-        },
-      ],
-    };
-    assert.equal(extractDiffSelectionQuote(gutterOnlySel, pierreDom.host, diffView, ctx), null, "仅选中行号列必须拒绝引用");
-
-    const outsideQuote = extractDiffQuoteFromLines(diffView.lines, {
-      startRowIndex: zhIdx,
-      startOffset: zhStart,
-      endRowIndex: zhIdx,
-      endOffset: zhEnd,
-      filePath: "C:\\Windows\\System32\\drivers\\etc\\hosts",
-      section: "unstaged",
-    });
-    assert.equal(outsideQuote?.kind, "code", "项目外路径必须安全降级为 code");
-    assert.equal(outsideQuote?.path, undefined);
-    assert.equal(outsideQuote?.lineStart, undefined);
-    assert.equal(outsideQuote?.text, "推栏防重排");
-
-    // 2h. 行号格式化工具
-    assert.equal(formatDiffLineRangeLabel(8, 8), "L8");
-    assert.equal(formatDiffLineRangeLabel(8, 12), "L8-L12");
-    assert.equal(formatDiffLineRangeLabel(null, null), "");
-  } finally {
-    cleanupLegacyEnv?.();
-  }
+  // 2h. 行号格式化工具
+  assert.equal(formatDiffLineRangeLabel(8, 8), "L8");
+  assert.equal(formatDiffLineRangeLabel(8, 12), "L8-L12");
+  assert.equal(formatDiffLineRangeLabel(null, null), "");
 });
 
 test("测试 3：OPT-025 推栏瞬态动效、双阶段推栏、瞬时收敛、内层锁宽及左右并发独立锚点令牌释放隔离", () => {
@@ -1148,10 +1054,7 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
       lang: "tsx",
       jsx: { runtime: "classic", pragma: "__el", pragmaFrag: "__Fr" },
     });
-    return res.code
-      .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-      .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
-      .replace(/\bexport\s+(?=async\s+function|function|const)\b/g, "");
+    return stripModuleSyntaxWithAst(res.code, targetFullPath).code;
   };
   const body =
     fileName === "ReaderListViews.tsx"
@@ -1283,6 +1186,47 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
     closeActiveMediaPreviews: () => {},
     releaseVideoElement: () => {},
     useImageContextMenu: () => ({ openForImage() {}, close() {}, contextMenuNode: null }),
+    useTabSearchStore: {
+      getState: () => ({
+        openSearch: () => {},
+        closeSearch: () => {},
+        setQuery: () => {},
+        toggleOption: () => {},
+        cycleDiffScope: () => {},
+        stepMatch: () => {},
+      }),
+    },
+    useScopedTabSearchEntry: () => ({
+      open: false,
+      query: "",
+      caseSensitive: false,
+      wholeWord: false,
+      regex: false,
+      diffScope: "all",
+      revealSeq: 0,
+      activeIndex: 0,
+    }),
+    useReaderTabSearchHotkeys: () => {},
+    compileTabSearchRegex: () => ({ regex: null, error: null }),
+    findMatchesInPierreDiff: () => null,
+    buildPierreUnifiedDiffView,
+    TabSearchD1Layer: tag("TabSearchD1Layer"),
+    MatchTickRail: tag("MatchTickRail"),
+    useFileDetailTabSearch: () => ({
+      isSearching: false,
+      canSearch: false,
+      entry: { open: false, query: "", revealSeq: 0 },
+      total: 0,
+      error: null,
+      placeholder: "",
+      scopeAction: null,
+      ticks: [],
+      clampedActiveIndex: 0,
+      spreadsheetSearchResult: null,
+      lineSearchResult: null,
+      onClose: () => {},
+    }),
+    renderSourceLineWithSearchHits: ({ line }) => line,
     ...readerStoreMod,
     ...readerStoreHelpersMod,
     ...extraBindings,
@@ -2939,6 +2883,15 @@ test("LP-0779: 变更未选目标提示、首次加载文案、notModified 目�
           if (changesMode === "err-403") {
             throw Object.assign(new Error("无权访问工作区"), { status: 403, code: 403 });
           }
+          if (changesMode === "err-404") {
+            throw Object.assign(new Error("工作区不存在"), { status: 404, code: 404 });
+          }
+          if (changesMode === "err-409") {
+            throw Object.assign(new Error("变更状态已过期"), { status: 409, code: 409 });
+          }
+          if (changesMode === "err-422") {
+            throw Object.assign(new Error("请求参数无效"), { status: 422, code: 422 });
+          }
           if (changesMode === "err-empty") {
             throw new Error("");
           }
@@ -2990,17 +2943,30 @@ test("LP-0779: 变更未选目标提示、首次加载文案、notModified 目�
   await ctrl.loadChanges(target, listTabId, { fresh: true });
   assert.match(getTab(listTabId).errorMessage || "", /变更列表响应无效，请重新打开变更页。/);
 
-  // 2d) 恢复有效列表与 Diff，遇 403 -> 清空旧列表、报「读取变更失败：无权访问工作区」并同步失效已打开 Diff 标签
-  changesMode = "ok-root1";
-  await ctrl.loadChanges(target, listTabId, { fresh: true });
-  await ctrl.loadDiff(target, diffTabId, { path: "a.ts", section: "unstaged" });
-  assert.equal(getTab(diffTabId).diffData?.diffText, "+hello");
+  // 2d) 恢复有效列表与 Diff，逐一验证 403/404/409/422 -> 清空旧列表、报「读取变更失败：...」并同步失效已打开 Diff 标签
+  const statusInvalidationCases = [
+    { mode: "err-403", status: 403, expected: "读取变更失败：无权访问工作区" },
+    { mode: "err-404", status: 404, expected: "读取变更失败：工作区不存在" },
+    { mode: "err-409", status: 409, expected: "读取变更失败：变更状态已过期" },
+    { mode: "err-422", status: 422, expected: "读取变更失败：请求参数无效" },
+  ];
+  for (const tc of statusInvalidationCases) {
+    changesMode = "ok-root1";
+    await ctrl.loadChanges(target, listTabId, { fresh: true });
+    await ctrl.loadDiff(target, diffTabId, { path: "a.ts", section: "unstaged" });
+    assert.equal(getTab(listTabId).changesData.length, 1, `${tc.status} 预置阶段须先加载出变更列表`);
+    assert.equal(getTab(diffTabId).diffData?.diffText, "+hello", `${tc.status} 预置阶段须先加载出 Diff 详情`);
 
-  changesMode = "err-403";
-  await ctrl.loadChanges(target, listTabId, { fresh: true });
-  assert.equal(getTab(listTabId).changesData.length, 0, "403 须清空旧变更列表缓存");
-  assert.equal(getTab(listTabId).errorMessage, "读取变更失败：无权访问工作区", "403 须带「读取变更失败：」前缀");
-  assert.equal(getTab(diffTabId).diffData, null, "403 失效项目时须同步清空已打开 Diff 详情");
+    changesMode = tc.mode;
+    await ctrl.loadChanges(target, listTabId, { fresh: true });
+    assert.equal(getTab(listTabId).loadState, "error", `${tc.status} 列表须进入 error 状态`);
+    assert.equal(getTab(listTabId).changesData.length, 0, `${tc.status} 须清空旧变更列表缓存`);
+    assert.equal(getTab(listTabId).changesMeta, null, `${tc.status} 须清空旧变更列表元信息`);
+    assert.equal(getTab(listTabId).errorMessage, tc.expected, `${tc.status} 须带「读取变更失败：」前缀`);
+    assert.equal(getTab(diffTabId).loadState, "error", `${tc.status} 失效项目时 Diff 标签须同步进入 error 状态`);
+    assert.equal(getTab(diffTabId).diffData, null, `${tc.status} 失效项目时须同步清空已打开 Diff 详情`);
+    assert.equal(getTab(diffTabId).errorMessage, tc.expected, `${tc.status} 失效项目时须同步透传错误原因至 Diff 标签`);
+  }
 
   // 2e) 变更列表刷新失败且当前有打开 Diff 标签（且无错误正文时兜底「未能核对变更，请刷新后重试。」）
   changesMode = "ok-root1";
@@ -3010,16 +2976,21 @@ test("LP-0779: 变更未选目标提示、首次加载文案、notModified 目�
   await ctrl.loadChanges(target, listTabId, { fresh: true });
   assert.equal(getTab(diffTabId).errorMessage?.includes("未能核对变更，请刷新后重试。"), true, "列表刷新失败须通知已打开 Diff 标签并带兜底文案");
 
-  // 2f) forgetDetails（forgetProjectChangeDetails）：中止在途详情请求、清空详情并提示「文件变更已失效，请返回列表。」
+  // 2f) forgetDetails（forgetProjectChangeDetails）：中止在途详情请求、清空详情、隔离迟到响应并提示「文件变更已失效，请返回列表。」
   assert.equal(typeof ctrl.forgetProjectChangeDetails, "function", "readerController 必须提供 forgetProjectChangeDetails");
   changesMode = "hold-diff";
   const inFlightDiff = ctrl.loadDiff(target, diffTabId, { path: "a.ts", section: "unstaged" }, { fresh: true });
+  assert.ok(holdDiffResolve, "在途 Diff 请求必须已进入 /api/workspace/change");
   ctrl.forgetProjectChangeDetails(target);
-  await inFlightDiff;
+  const inFlightResult = await inFlightDiff;
+  assert.equal(inFlightResult, null, "被中止的在途 Diff 请求应返回 null");
   assert.equal(diffAborted, true, "forgetProjectChangeDetails 必须中止在途 Diff 详情请求");
-  assert.equal(getTab(diffTabId).diffData, null, "forgetProjectChangeDetails 必须清空已打开 Diff 详情");
+  // 模拟传输层在 abort 后仍迟到 resolve，验证不会覆盖已失效状态
+  holdDiffResolve({ ok: true, root: "D:/repo-1", revision: rev1, path: "a.ts", section: "unstaged", kind: "text", truncated: false, diff: "+stale-late" });
+  await Promise.resolve();
+  assert.equal(getTab(diffTabId).loadState, "error", "迟到响应不得将已失效 Diff 标签恢复为 ready");
+  assert.equal(getTab(diffTabId).diffData, null, "forgetProjectChangeDetails 必须清空已打开 Diff 详情且拦截迟到响应");
   assert.equal(getTab(diffTabId).errorMessage, "文件变更已失效，请返回列表。", "默认失效提示必须为「文件变更已失效，请返回列表。」");
-  assert.equal(typeof holdDiffResolve, "function");
   unsub();
   ctrl.dispose();
 });

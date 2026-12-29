@@ -104,7 +104,7 @@ export function createWorkspaceSsrLoader(repoRoot) {
       ssrServer = await createViteServer({
         configFile: path.join(repoRoot, "apps/elves-workspace/vite.config.ts"),
         root: path.join(repoRoot, "apps/elves-workspace"),
-        server: { middlewareMode: true, ws: false },
+        server: { middlewareMode: true, ws: false, watch: null },
         appType: "custom",
         logLevel: "error",
         optimizeDeps: { noDiscovery: true },

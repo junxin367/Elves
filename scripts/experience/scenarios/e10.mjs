@@ -165,17 +165,27 @@ export async function runE10({ assetRoot, limits }) {
   // 阶段 1 返工 F10：给目标侧边/子智能体会话历史响应施加 220ms 真实往返延迟（同时覆盖 HTTP 与 WebSocket RPC），
   // 返工前滑到位后再发请求会串行超过 500ms 报错；返工后点击即发与 220ms 滑入并行可在 500ms 内显示内容。
   let delayRelatedHistory = false;
+  let sideDelayHits = 0;
+  let subagentDelayHits = 0;
   const sideMarkerBuf = Buffer.from(SIDE_MARKER, "utf8");
   const subagentMarkerBuf = Buffer.from(SUBAGENT_MARKER, "utf8");
-  const isTargetHistoryBuf = chunk => {
-    if (!delayRelatedHistory || !chunk) return false;
+  const matchTargetHistoryBuf = chunk => {
+    if (!delayRelatedHistory || !chunk) return null;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-    return buf.includes(sideMarkerBuf) || buf.includes(subagentMarkerBuf);
+    if (buf.includes(sideMarkerBuf)) return "side";
+    if (buf.includes(subagentMarkerBuf)) return "subagent";
+    return null;
+  };
+  const recordDelayHit = kind => {
+    if (kind === "side") sideDelayHits += 1;
+    else if (kind === "subagent") subagentDelayHits += 1;
   };
   sharedMock.server.prependListener("request", (_req, res) => {
     const origEnd = res.end.bind(res);
     res.end = (chunk, ...rest) => {
-      if (isTargetHistoryBuf(chunk)) {
+      const kind = matchTargetHistoryBuf(chunk);
+      if (kind) {
+        recordDelayHit(kind);
         setTimeout(() => {
           if (!res.writableEnded) origEnd(chunk, ...rest);
         }, 220);
@@ -187,7 +197,9 @@ export async function runE10({ assetRoot, limits }) {
   sharedMock.server.prependListener("upgrade", (_req, socket) => {
     const origWrite = socket.write.bind(socket);
     socket.write = (buf, ...rest) => {
-      if (isTargetHistoryBuf(buf)) {
+      const kind = matchTargetHistoryBuf(buf);
+      if (kind) {
+        recordDelayHit(kind);
         setTimeout(() => {
           if (!socket.destroyed) origWrite(buf, ...rest);
         }, 220);
@@ -212,7 +224,7 @@ export async function runE10({ assetRoot, limits }) {
         [SIDE_THREAD_ID]: {
           id: SIDE_THREAD_ID,
           title: "E10 侧边会话",
-          preview: SIDE_MARKER,
+          preview: "E10 侧边会话列表预览",
           backend: "antigravity",
           instanceId: "antigravity:local",
           viewKind: "side",
@@ -225,7 +237,7 @@ export async function runE10({ assetRoot, limits }) {
         [SUBAGENT_THREAD_ID]: {
           id: SUBAGENT_THREAD_ID,
           title: "E10 子智能体",
-          preview: SUBAGENT_MARKER,
+          preview: "E10 子智能体列表预览",
           backend: "antigravity",
           instanceId: "antigravity:local",
           viewKind: "subagent",
@@ -407,9 +419,13 @@ export async function runE10({ assetRoot, limits }) {
     }
     if (sideOpenMs === null) {
       reasons.push(`点击侧边会话后未在右侧面板看到历史内容（${JSON.stringify(sideOpen.diag)}）`);
+    } else if (sideDelayHits < 1) {
+      reasons.push(`侧边会话历史响应未命中 220ms 延迟拦截（sideDelayHits=${sideDelayHits}）`);
     }
     if (subagentOpenMs === null) {
       reasons.push(`点击子智能体会话后未在右侧面板看到历史内容（${JSON.stringify(subagentOpen.diag)}）`);
+    } else if (subagentDelayHits < 1) {
+      reasons.push(`子智能体会话历史响应未命中 220ms 延迟拦截（subagentDelayHits=${subagentDelayHits}）`);
     }
 
     const lim = limits["E10.preSlideNodes"];
@@ -438,6 +454,8 @@ export async function runE10({ assetRoot, limits }) {
           matchedSnippet: contentCheck.matchedSnippet,
           closeBeforeTop,
           closeSlideFrames,
+          sideDelayHits,
+          subagentDelayHits,
         },
         value: {
           preSlideNodes,

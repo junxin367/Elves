@@ -15,6 +15,17 @@ import { mountSettingsIslandInBrowser } from "./extension-settings-test-helper.m
 import { launchHeadlessBrowser } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable } from "./harness-browser-launcher.mjs";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
+import {
+  findJsxOpenings,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getPropertyKeyName,
+  hasAstNode,
+  parseTsxFile,
+  unwrapTsExpr,
+} from "./harness-ast.mjs";
 import { REPO_ROOT, createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const {
@@ -907,12 +918,18 @@ test("[LP-0463] 额度 60 秒周期轮询、visibilitychange 暂停/续查、错
   await clk.flush();
   assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 76);
   assert.equal(clk.snapshots.at(-1)?.historical, false);
-  // 必须已注册约 60 秒的常态轮询定时器
+  // 必须已注册约 60 秒的常态轮询定时器，且到期执行后确实发起下一次轮询
   const scheduled = [...clk.timers.values()];
   assert.ok(
     scheduled.some(t => t.delayMs >= 59_000 && t.delayMs <= 61_000),
     "成功后必须调度 60 秒常态周期轮询",
   );
+  clk.advance(60_005);
+  clk.runDueTimers();
+  assert.equal(clk.requests.length, 2, "60 秒常态轮询定时器到期后必须实际触发续查");
+  clk.requests[1].resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:1", accountScope: "acc-1", usage: clk.usagePayload(25, 53) });
+  await clk.flush();
+  assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 75);
 
   // 页面切后台应暂停定时器
   clk.setHidden(true);
@@ -923,24 +940,48 @@ test("[LP-0463] 额度 60 秒周期轮询、visibilitychange 暂停/续查、错
   clk.advance(61_000);
   clk.setHidden(false);
   ctrl.sync(baseInput);
-  assert.equal(clk.requests.length, 2, "切回前台超过 60s 必须立即续查");
+  assert.equal(clk.requests.length, 3, "切回前台超过 60s 必须立即续查");
 
   // 本次普通网络失败：不得清空旧值，必须保留上次数值并标记 historical: true，记录失败状态「额度请求失败」
-  clk.requests[1].reject(new Error(""));
+  clk.requests[2].reject(new Error(""));
   await clk.flush();
-  assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 76, "普通网络失败必须保留上次数值");
+  assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 75, "普通网络失败必须保留上次数值");
   assert.equal(clk.snapshots.at(-1)?.historical, true, "普通网络失败必须标记 historical: true");
   assert.equal(ctrl.getDebugState()?.failure?.message, "额度请求失败");
 
   // 上次失败后手动展开弹窗必须携带 manualRefresh: true 触发重试
   ctrl.refresh({ manual: true, verifyAccount: false, tipOpen: true });
-  const manualReq = clk.requests.find((r, i) => i >= 2 && r.params.manualRefresh === true);
+  const manualReq = clk.requests.find((r, i) => i >= 3 && r.params.manualRefresh === true);
   assert.ok(manualReq, "上次失败后用户手动展开必须携带 manualRefresh: true");
 
-  // 401 鉴权失效必须立即清空状态与缓存
+  // 401/403/424 鉴权失效均必须立即清空状态与缓存
   manualReq.reject(Object.assign(new Error("未授权"), { code: 401 }));
   await clk.flush();
   assert.equal(clk.snapshots.at(-1), null, "401 认证失效必须清空额度状态与缓存");
+
+  for (const authCode of [403, 424]) {
+    const reqCountBeforeSeed = clk.requests.length;
+    clk.advance(61_000);
+    ctrl.sync(baseInput);
+    if (clk.requests.length === reqCountBeforeSeed) {
+      ctrl.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+    }
+    assert.ok(clk.requests.length > reqCountBeforeSeed, `${authCode} 用例前必须能重新拉取额度`);
+    clk.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: "claude:wsl:1", accountScope: "acc-1", usage: clk.usagePayload(20, 40) });
+    await clk.flush();
+    assert.equal(clk.snapshots.at(-1)?.windows?.[0]?.remainingPercent, 80, `${authCode} 用例前须先建立有效缓存值`);
+
+    const reqCountBeforeReject = clk.requests.length;
+    clk.advance(60_005);
+    clk.runDueTimers();
+    if (clk.requests.length === reqCountBeforeReject) {
+      ctrl.refresh({ manual: true, verifyAccount: false, tipOpen: true });
+    }
+    assert.ok(clk.requests.length > reqCountBeforeReject, `${authCode} 用例必须实际发出待拒绝请求`);
+    clk.requests.at(-1).reject(Object.assign(new Error(`auth ${authCode}`), { code: authCode }));
+    await clk.flush();
+    assert.equal(clk.snapshots.at(-1), null, `${authCode} 鉴权失效必须清空额度状态与缓存`);
+  }
 
   // 3) 响应无效同样进入失败记录
   clk.advance(61_000);
@@ -2252,36 +2293,78 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
   assert.equal(openedDialog, 0, "LP-0472：业务只读点击 .inline-scheduled 不可打开弹窗");
   assert.equal(chipNotices.length, noticesBeforeReadOnly, "LP-0188：业务只读点击 .inline-scheduled 须静默拦截不误弹离线提示");
 
-  // 4) LP-0866 C5-0030 & WorkspaceRootApp / ConversationDockStage 接线检查
-  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  assert.doesNotMatch(dockSrc, /supportsScheduled:\s*false\s*,/, "LP-0103/LP-0478/LP-0531：ConversationDockStage 不得硬编码 supportsScheduled: false");
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rootSrc, /scheduledMessageEditing/, "LP-0866 C5-0030：前端须读取 capabilities.scheduledMessageEditing 能力");
-  assert.match(rootSrc, /scheduledMessageWithdrawal/, "LP-0850：前端须读取 capabilities.scheduledMessageWithdrawal 能力");
-  assert.match(
-    rootSrc,
-    /scheduledMessages:\s*scheduledMsgState\.items|scheduledMessages:\s*aux\.scheduledMessages|scheduledMessages:/,
-    "LP-0851：WorkspaceRootApp 须向主面板透传当前会话 scheduledMessages 列表",
-  );
+  // 4) LP-0866 C5-0030 & WorkspaceRootApp / ConversationDockStage AST 接线检查
+  const dockAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"));
+  const hardcodesSupportsScheduledFalse = hasAstNode(dockAst.program, node => {
+    if (node.type !== "Property" || getPropertyKeyName(node.key, node.computed, true) !== "supportsScheduled") return false;
+    const val = unwrapTsExpr(node.value);
+    return val?.type === "Literal" && val.value === false;
+  });
+  assert.equal(hardcodesSupportsScheduledFalse, false, "LP-0103/LP-0478/LP-0531：ConversationDockStage 不得硬编码 supportsScheduled: false");
+  const rootAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const readsCap = capName =>
+    hasAstNode(rootAst.program, node => {
+      const p = getMemberPath(node);
+      return Boolean(p && p.endsWith(`.capabilities.${capName}`));
+    });
+  assert.equal(readsCap("scheduledMessageEditing"), true, "LP-0866 C5-0030：前端须读取 capabilities.scheduledMessageEditing 能力");
+  assert.equal(readsCap("scheduledMessageWithdrawal"), true, "LP-0850：前端须读取 capabilities.scheduledMessageWithdrawal 能力");
+  const passesScheduledMessagesProp = findJsxOpenings(rootAst.program).some(opening => Boolean(getJsxAttr(opening, "scheduledMessages")));
+  assert.equal(passesScheduledMessagesProp, true, "LP-0851：WorkspaceRootApp 须向主面板透传当前会话 scheduledMessages 列表");
 });
 
-test("ScheduledSendDialog 与定时消息更多菜单对齐基线 6072e9be6：420px 宽、提示放回 body 底部、md 按钮且菜单 side=bottom", () => {
-  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBarsParts.tsx"), "utf8");
-  const dlgStart = auxSrc.indexOf("export function ScheduledSendDialog");
-  const listStart = auxSrc.indexOf("export function ScheduledMessagesListBar");
-  const dlgSrc = auxSrc.slice(dlgStart, listStart);
-  const listSrc = auxSrc.slice(listStart, auxSrc.indexOf("export interface GoalStatusBarProps"));
+test("ScheduledSendDialog 与定时消息更多菜单对齐基线 6072e9be6：420px 宽、提示放回 body 底部、md 按钮且菜单 side=bottom", async () => {
+  const auxPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx");
+  const listHtml = renderToStaticMarkup(
+    React.createElement(auxPartsMod.ScheduledMessagesListBar, {
+      items: [{ id: "sm-align-1", prompt: "对齐测试", status: "pending", sendAtMs: Date.now() + 600_000, canEdit: true }],
+      onEditScheduled: () => {},
+      onCancelScheduled: () => {},
+    }),
+  );
+  assert.match(listHtml, /aria-label="定时消息操作"/, "ScheduledMessagesListBar 须真实渲染更多操作按钮");
 
-  assert.match(dlgSrc, /w-\[min\(420px,calc\(100vw-32px\)\)\]/, "定时发送弹窗宽度须对齐基线 420px");
-  assert.match(dlgSrc, /max-h-\[calc\(100dvh-32px\)\]/, "定时发送弹窗最大高度须对齐基线 calc(100dvh - 32px)");
-  assert.doesNotMatch(dlgSrc, /\bdescription=/, "定时发送弹窗 header 不得放置 description（避免推低触发器导致日期面板向上翻转）");
-  assert.match(dlgSrc, /headerClassName="gap-4 px-4 py-3"/, "定时发送弹窗 header 内边距须对齐基线 12px 16px");
-  assert.match(dlgSrc, /bodyClassName="gap-0 p-4"/, "定时发送弹窗 body 内边距须对齐基线 16px 且无多余 gap");
-  assert.match(dlgSrc, /footerClassName="bg-bg px-4 py-3"/, "定时发送弹窗 footer 须使用 bg-bg 与 12px 16px 内边距");
-  assert.match(dlgSrc, /可设置当前时间起未来 24 小时内的时间/, "定时发送提示文案须放回 body 底部并对齐基线文案");
-  assert.match(dlgSrc, /variant="text" size="md" aria-label="取消定时发送设置"/, "取消按钮须对齐基线 text/md 36px 与无障碍标签");
-  assert.match(dlgSrc, /variant="primary" size="md" aria-label="确认定时发送时间"/, "确定按钮须对齐基线 primary/md 36px 与无障碍标签");
-  assert.match(listSrc, /<PopoverMenu[\s\S]{0,240}side="bottom"[\s\S]{0,260}aria-label="定时消息操作"/, "定时消息更多菜单须对齐基线优先向下展开");
+  const auxAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBarsParts.tsx"));
+  const findExportedFn = name => {
+    let hit = null;
+    hasAstNode(auxAst.program, node => {
+      if (node.type === "FunctionDeclaration" && node.id?.name === name) {
+        hit = node;
+        return true;
+      }
+      return false;
+    });
+    return hit;
+  };
+  const dlgFn = findExportedFn("ScheduledSendDialog");
+  const listFn = findExportedFn("ScheduledMessagesListBar");
+  assert.ok(dlgFn && listFn, "ComposerAuxBarsParts.tsx 须导出 ScheduledSendDialog 与 ScheduledMessagesListBar");
+
+  const dialogOpening = findJsxOpenings(dlgFn, "ContainerDialog")[0];
+  assert.ok(dialogOpening, "ScheduledSendDialog 须渲染 ContainerDialog");
+  const dialogClasses = getJsxClassTokens(dialogOpening);
+  assert.ok(dialogClasses.has("w-[min(420px,calc(100vw-32px))]"), "定时发送弹窗宽度须对齐基线 420px");
+  assert.ok(dialogClasses.has("max-h-[calc(100dvh-32px)]"), "定时发送弹窗最大高度须对齐基线 calc(100dvh - 32px)");
+  assert.equal(getJsxAttr(dialogOpening, "description"), null, "定时发送弹窗 header 不得放置 description（避免推低触发器导致日期面板向上翻转）");
+  assert.equal(getJsxStaticAttrText(dialogOpening, "headerClassName"), "gap-4 px-4 py-3", "定时发送弹窗 header 内边距须对齐基线 12px 16px");
+  assert.equal(getJsxStaticAttrText(dialogOpening, "bodyClassName"), "gap-0 p-4", "定时发送弹窗 body 内边距须对齐基线 16px 且无多余 gap");
+  assert.equal(getJsxStaticAttrText(dialogOpening, "footerClassName"), "bg-bg px-4 py-3", "定时发送弹窗 footer 须使用 bg-bg 与 12px 16px 内边距");
+  const hasHintText = hasAstNode(dlgFn, node => node.type === "JSXText" && String(node.value || "").includes("可设置当前时间起未来 24 小时内的时间"));
+  assert.equal(hasHintText, true, "定时发送提示文案须放回 body 底部并对齐基线文案");
+
+  const dlgButtons = findJsxOpenings(dlgFn, "Button");
+  const cancelBtn = dlgButtons.find(b => getJsxStaticAttrText(b, "aria-label") === "取消定时发送设置");
+  const confirmBtn = dlgButtons.find(b => getJsxStaticAttrText(b, "aria-label") === "确认定时发送时间");
+  assert.ok(cancelBtn, "取消按钮须包含无障碍标签");
+  assert.equal(getJsxStaticAttrText(cancelBtn, "variant"), "text");
+  assert.equal(getJsxStaticAttrText(cancelBtn, "size"), "md");
+  assert.ok(confirmBtn, "确定按钮须包含无障碍标签");
+  assert.equal(getJsxStaticAttrText(confirmBtn, "variant"), "primary");
+  assert.equal(getJsxStaticAttrText(confirmBtn, "size"), "md");
+
+  const menuOpening = findJsxOpenings(listFn, "PopoverMenu")[0];
+  assert.ok(menuOpening, "ScheduledMessagesListBar 须渲染 PopoverMenu");
+  assert.equal(getJsxStaticAttrText(menuOpening, "side"), "bottom", "定时消息更多菜单须对齐基线优先向下展开");
 });
 
 test("定时发送结合压缩（Scheduled Compaction）：菜单切换、压缩中+额度受限双锁放行、空正文提交、列表文案与撤回回填边界", async () => {

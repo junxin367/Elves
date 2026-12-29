@@ -6,6 +6,17 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
+  getJsxAttr,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp as getObjectProp,
+  hasAstNode,
+  jsxNameOf,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
+import {
   BOTTOM_SNAP_THRESHOLD_PX,
   canNestedVerticalScrollConsume,
   computeShrinkBufferCapPx,
@@ -34,6 +45,49 @@ const { getLastTranscriptScrollWrite, getLastWrittenTranscriptScrollTop, scrollT
 const { createUserScrollInteractionTracker, isPointAboveVerticalScrollbarThumb, isVerticalScrollbarPointerDown, shouldClearUpwardMomentum } =
   await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/userScrollInteraction.ts");
 const { hasVisibleStreamingAnswerText } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityStreamModel.ts");
+
+const PHASE1_REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const loadPhase1Ast = relPath => {
+  const parsed = parseTsxFile(path.join(PHASE1_REPO_ROOT, relPath));
+  return { source: parsed.sourceText, program: parsed.program, comments: parsed.comments };
+};
+const getMemberChain = node => {
+  const p = getMemberPath(node);
+  return p ? p.split(".") : null;
+};
+const getJsxTagName = opening => jsxNameOf(opening?.name);
+const getJsxAttrChain = (opening, attrName) => {
+  const attr = getJsxAttr(opening, attrName);
+  return attr?.value?.type === "JSXExpressionContainer" ? getMemberPath(attr.value.expression) : null;
+};
+const getJsxAttrString = (opening, attrName) => (getJsxAttr(opening, attrName)?.value ? getJsxStaticAttrText(opening, attrName) : null);
+function getArrayIdentifierNames(node) {
+  const arr = unwrapTsExpr(node);
+  if (!arr || arr.type !== "ArrayExpression") return null;
+  return arr.elements.map(el => (el?.type === "Identifier" ? el.name : el?.type === "Literal" ? String(el.value) : null)).filter(Boolean);
+}
+const hasAstCall = (root, expectedChain) => hasAstNode(root, node => node.type === "CallExpression" && getMemberPath(node.callee) === expectedChain);
+
+function findFunctionDeclaration(program, fnName) {
+  let matched = null;
+  walkAst(program, node => {
+    if (!matched && node.type === "FunctionDeclaration" && node.id?.name === fnName) matched = node;
+  });
+  return matched;
+}
+
+function hasInterfaceProperty(program, interfaceName, propName) {
+  let found = false;
+  walkAst(program, node => {
+    if (found || node.type !== "TSInterfaceDeclaration" || node.id?.name !== interfaceName) return;
+    for (const member of node.body?.body ?? []) {
+      if (member.type === "TSPropertySignature" && !member.computed && member.key?.type === "Identifier" && member.key.name === propName) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
 
 function attachLibraryFollowHarness({ scrollEl, controller, anchorExecutor, getItemHeights }) {
   let offsetCb = null;
@@ -602,35 +656,108 @@ test("UIP-0124 / UIP-0125 / UIP-0273：切会话隔离虚拟列表防重影与�
   assert.match(vtlSrc, /max-\[760px\]:bottom-\[10px\]/, "手机 <=760px 断点 .scroll-to-bottom 底距须对齐基线 10px（UIP-0273 手机连带）");
 });
 
-test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer 变量同帧与 VirtualizedSidebarList 无嵌套交互控件", async () => {
-  const { readFileSync } = await import("node:fs");
-  const pathMod = await import("node:path");
-  const repoRoot = pathMod.resolve(import.meta.dirname, "..");
+test("R1-A 回归：VirtualizedTranscript 滚底锁防误破、ResponseSpacer 变量同帧与 VirtualizedSidebarList 无嵌套交互控件", () => {
+  // 1) 运行时行为校验 @tanstack/virtual-core 内置跟随选项配置（替代源码选项正则）
+  assert.deepEqual(
+    buildTranscriptFollowOptions(true),
+    { anchorTo: "end", followOnAppend: "auto", scrollEndThreshold: BOTTOM_SNAP_THRESHOLD_PX },
+    "阶段 3 第 1 条跟随态必须启用 anchorTo=end、followOnAppend=auto 与 scrollEndThreshold",
+  );
+  assert.deepEqual(
+    buildTranscriptFollowOptions(false),
+    { anchorTo: "start", followOnAppend: false, scrollEndThreshold: BOTTOM_SNAP_THRESHOLD_PX },
+    "阶段 3 第 1 条非跟随态必须切回 anchorTo=start、followOnAppend=false",
+  );
 
-  const transcriptSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  const executorSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts"), "utf8");
-  const followSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/transcriptFollowVirtualizer.ts"), "utf8");
-  assert.match(transcriptSource, /scrollToFn:\s*handleVirtualizerScrollTo/, "VirtualizedTranscript 必须注入自定义 scrollToFn 保护动态高度测量不破 autoFollow");
-  assert.match(
-    transcriptSource,
-    /createTranscriptVirtualizerScrollToFn\(/,
+  // 2) AST 边界校验：scrollToFn 唯一写入入口、isAtEnd 复用、无自研遗留跟底、ResponseSpacer 同帧变量
+  const transcriptAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx").program;
+  const executorAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts").program;
+  const followAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/transcriptFollowVirtualizer.ts").program;
+  const sidebarListAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedSidebarList.tsx").program;
+
+  let hasCustomScrollToProp = false;
+  let hasPinScrollContainerRef = false;
+  let hasDirectElementScrollCall = false;
+  let hasShrinkBufferStyle = false;
+  let hasUnconditionalScrollbarUp = false;
+  walkAst(transcriptAst, node => {
+    if (node.type === "Property" && node.key?.name === "scrollToFn" && getMemberChain(node.value)?.join(".") === "handleVirtualizerScrollTo") {
+      hasCustomScrollToProp = true;
+    }
+    if (node.type === "Identifier" && node.name === "pinScrollContainerToBottom") {
+      hasPinScrollContainerRef = true;
+    }
+    if (node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "elementScroll") {
+      hasDirectElementScrollCall = true;
+    }
+    if (
+      node.type === "Property" &&
+      node.key?.name === "height" &&
+      node.value?.type === "Literal" &&
+      node.value.value === "var(--messages-shrink-buffer, 0px)"
+    ) {
+      hasShrinkBufferStyle = true;
+    }
+    if (node.type === "IfStatement" && hasAstCall(node.test, "isVerticalScrollbarPointerDown")) {
+      walkAst(node.consequent, inner => {
+        if (
+          inner.type === "CallExpression" &&
+          getMemberChain(inner.callee)?.at(-1) === "onUserScrollIntent" &&
+          inner.arguments?.[0]?.type === "Literal" &&
+          inner.arguments[0].value === "up"
+        ) {
+          hasUnconditionalScrollbarUp = true;
+        }
+      });
+    }
+  });
+  assert.equal(hasCustomScrollToProp, true, "VirtualizedTranscript 必须注入自定义 scrollToFn 保护动态高度测量不破 autoFollow");
+  assert.equal(
+    hasAstCall(transcriptAst, "createTranscriptVirtualizerScrollToFn"),
+    true,
     "自定义 scrollToFn 必须经 createTranscriptVirtualizerScrollToFn -> writeTranscriptScrollTop 写入正文 scrollTop",
   );
-  assert.match(followSource, /anchorTo:\s*followActive\s*\?\s*"end"\s*:\s*"start"/, "阶段 3 第 1 条必须启用 @tanstack/virtual-core 内置 anchorTo");
-  assert.match(followSource, /followOnAppend:\s*followActive\s*\?\s*"auto"\s*:\s*false/, "阶段 3 第 1 条必须启用 @tanstack/virtual-core 内置 followOnAppend");
-  assert.match(followSource, /scrollEndThreshold:\s*BOTTOM_SNAP_THRESHOLD_PX/, "阶段 3 第 1 条必须配置 scrollEndThreshold");
-  assert.match(followSource, /\.isAtEnd\(/, "阶段 3 第 1 条必须使用 @tanstack/virtual-core 内置 isAtEnd()");
-  assert.doesNotMatch(transcriptSource, /\bpinScrollContainerToBottom\b/, "阶段 3 第 1 条替换后必须删除自研 pinScrollContainerToBottom");
-  assert.doesNotMatch(transcriptSource, /\belementScroll\s*\(/, "VirtualizedTranscript 不得绕过唯一写入函数直接调用 elementScroll");
-  assert.doesNotMatch(executorSource, /source:\s*"follow"/, "阶段 3 第 1 条替换后 transcriptAnchorExecutor 不得保留自研跟底写入分支");
-  assert.match(executorSource, /readRealContentHeight/, "onContentResize 与 onScroll 必须统一使用 el.scrollHeight 坐标系");
-  assert.match(transcriptSource, /var\(--messages-shrink-buffer,\s*0px\)/, "ResponseSpacer 必须直接消费 --messages-shrink-buffer 消除 1 帧脱节");
-  assert.doesNotMatch(transcriptSource, /isVerticalScrollbarPointerDown[\s\S]{0,120}onUserScrollIntent\("up"\)/, "点击滚动条不得无条件按上滑解锁");
+  assert.equal(hasPinScrollContainerRef, false, "阶段 3 第 1 条替换后必须删除自研 pinScrollContainerToBottom");
+  assert.equal(hasDirectElementScrollCall, false, "VirtualizedTranscript 不得绕过唯一写入函数直接调用 elementScroll");
+  assert.equal(hasShrinkBufferStyle, true, "ResponseSpacer 必须直接消费 --messages-shrink-buffer 消除 1 帧脱节");
+  assert.equal(hasUnconditionalScrollbarUp, false, "点击滚动条不得无条件按上滑解锁");
 
-  const sidebarListSource = readFileSync(pathMod.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedSidebarList.tsx"), "utf8");
-  assert.doesNotMatch(sidebarListSource, /<button[\s\S]{0,220}role="option"/, "侧栏行容器不得使用 <button role=option> 引发嵌套交互控件违规");
-  assert.match(sidebarListSource, /<div[\s\S]{0,220}role="option"/, "侧栏行容器必须使用 <div role=option tabIndex={...}>");
-  assert.match(sidebarListSource, /onBlur=\{handleListBlur\}/, "列表失焦时必须清除 pendingFocusKeyRef 防止后续滚动劫持焦点");
+  let followCallsIsAtEnd = false;
+  walkAst(followAst, node => {
+    if (node.type === "CallExpression" && getMemberChain(node.callee)?.at(-1) === "isAtEnd") followCallsIsAtEnd = true;
+  });
+  assert.equal(followCallsIsAtEnd, true, "阶段 3 第 1 条必须使用 @tanstack/virtual-core 内置 isAtEnd()");
+
+  let executorHasFollowSource = false;
+  walkAst(executorAst, node => {
+    if (
+      node.type === "Property" &&
+      !node.computed &&
+      (node.key?.name === "source" || node.key?.value === "source") &&
+      node.value?.type === "Literal" &&
+      node.value.value === "follow"
+    ) {
+      executorHasFollowSource = true;
+    }
+  });
+  assert.equal(executorHasFollowSource, false, "阶段 3 第 1 条替换后 transcriptAnchorExecutor 不得保留自研跟底写入分支");
+  assert.equal(hasAstCall(executorAst, "readRealContentHeight"), true, "onContentResize 与 onScroll 必须统一使用 el.scrollHeight 坐标系");
+
+  let optionDivCount = 0;
+  let optionButtonCount = 0;
+  let hasListBlurHandler = false;
+  walkAst(sidebarListAst, node => {
+    if (node.type !== "JSXOpeningElement") return;
+    if (getJsxAttrString(node, "role") === "option") {
+      const tag = getJsxTagName(node);
+      if (tag === "button") optionButtonCount += 1;
+      if (tag === "div") optionDivCount += 1;
+    }
+    if (getJsxAttrChain(node, "onBlur") === "handleListBlur") hasListBlurHandler = true;
+  });
+  assert.equal(optionButtonCount, 0, "侧栏行容器不得使用 <button role=option> 引发嵌套交互控件违规");
+  assert.ok(optionDivCount > 0, "侧栏行容器必须使用 <div role=option tabIndex={...}>");
+  assert.equal(hasListBlurHandler, true, "列表失焦时必须清除 pendingFocusKeyRef 防止后续滚动劫持焦点");
 });
 
 test("UIP-0092 / UIP-0093 回归：项目视图每组 5 条分页（project-load-more）与展开态空项目占位行（empty-project）", async () => {
@@ -716,51 +843,130 @@ test("UIP-0092 / UIP-0093 回归：项目视图每组 5 条分页（project-load
 });
 
 test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切换接入非吸收信号（旧补丁行为已由 T1 场景 G/K 验证）", () => {
-  const repoRoot = path.resolve(import.meta.dirname, "..");
-  const messageViewsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
-  const messageRowSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
-  const paneSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  const poolSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
-  const markdownViewSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
+  const messageViewsAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx").program;
+  const messageRowAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx").program;
+  const paneAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx").program;
+  const poolAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx").program;
+  const markdownViewAst = loadPhase1Ast("apps/elves-workspace/src/engines/markdown/MarkdownView.tsx").program;
+  const activityGroupAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx").program;
+  const stepDetailsAst = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ActivityStepItemDetails.tsx").program;
 
-  assert.match(messageViewsSource, /readonly onToggleOpen\?: \(\) => void;/, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
-  assert.match(
-    messageRowSource,
-    /<EditedFilesSummaryCard[\s\S]*?onToggleOpen=\{props\.onToggleActivity\}/,
-    "EditedFilesSummaryCard 展开/收起须接入 onToggleActivity 非吸收信号",
-  );
-  assert.match(markdownViewSource, /readonly onMermaidModeToggle\?: \(\) => void;/, "MarkdownView 须透出 onMermaidModeToggle 回调");
-  assert.match(
-    markdownViewSource,
-    /options\?\.allowShrinkAbsorb === false[\s\S]*?callbacks\.onMermaidModeToggle\?\.\(\)/,
-    "Mermaid 源码/图表手动切换须触发 onMermaidModeToggle 非吸收信号",
-  );
-  assert.match(
-    paneSource,
-    /<MarkdownView[\s\S]*?onMermaidModeToggle=\{rowProps\.onToggleActivity\}/,
-    "ConversationPane 正文 MarkdownView 须将 Mermaid 切换接入 onToggleActivity",
-  );
-  assert.match(
-    messageRowSource,
-    /<MarkdownView[\s\S]*?onMermaidModeToggle=\{props\.onToggleActivity\}/,
-    "ConversationMessageRow 活动内说明 MarkdownView 须将 Mermaid 切换接入 onToggleActivity",
-  );
+  assert.equal(hasInterfaceProperty(messageViewsAst, "EditedFilesSummaryCardProps", "onToggleOpen"), true, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
+  assert.equal(hasInterfaceProperty(markdownViewAst, "MarkdownViewProps", "onMermaidModeToggle"), true, "MarkdownView 须透出 onMermaidModeToggle 回调");
+
+  let rowSummaryWired = false;
+  let rowMarkdownWired = false;
+  let rowActivityGroupWired = false;
+  walkAst(messageRowAst, node => {
+    if (node.type !== "JSXOpeningElement") return;
+    const tag = getJsxTagName(node);
+    if (tag === "EditedFilesSummaryCard" && getJsxAttrChain(node, "onToggleOpen") === "props.onToggleActivity") rowSummaryWired = true;
+    if (tag === "MarkdownView" && getJsxAttrChain(node, "onMermaidModeToggle") === "props.onToggleActivity") rowMarkdownWired = true;
+    if (
+      tag === "ActivityGroup" &&
+      getJsxAttrChain(node, "onToggleOpen") === "props.onToggleActivity" &&
+      getJsxAttrChain(node, "onToggleDetailOpen") === "props.onToggleActivityDetail"
+    ) {
+      rowActivityGroupWired = true;
+    }
+  });
+  assert.equal(rowSummaryWired, true, "EditedFilesSummaryCard 展开/收起须接入 onToggleActivity 非吸收信号");
+  assert.equal(rowMarkdownWired, true, "ConversationMessageRow 活动内说明 MarkdownView 须将 Mermaid 切换接入 onToggleActivity");
+  assert.equal(rowActivityGroupWired, true, "ConversationMessageRow 须保持第 1 层走 onToggleActivity、第 2/3 层走 onToggleActivityDetail");
+
+  let mermaidToggleInGuard = false;
+  walkAst(markdownViewAst, node => {
+    if (node.type !== "IfStatement") return;
+    const test = unwrapTsExpr(node.test);
+    const isAllowShrinkFalse =
+      test?.type === "BinaryExpression" &&
+      test.operator === "===" &&
+      getMemberChain(test.left)?.join(".") === "options.allowShrinkAbsorb" &&
+      test.right?.type === "Literal" &&
+      test.right.value === false;
+    if (isAllowShrinkFalse && hasAstCall(node.consequent, "callbacks.onMermaidModeToggle")) mermaidToggleInGuard = true;
+  });
+  assert.equal(mermaidToggleInGuard, true, "Mermaid 源码/图表手动切换须触发 onMermaidModeToggle 非吸收信号");
+
+  let paneMarkdownWired = false;
+  walkAst(paneAst, node => {
+    if (
+      node.type === "JSXOpeningElement" &&
+      getJsxTagName(node) === "MarkdownView" &&
+      getJsxAttrChain(node, "onMermaidModeToggle") === "rowProps.onToggleActivity"
+    ) {
+      paneMarkdownWired = true;
+    }
+  });
+  assert.equal(paneMarkdownWired, true, "ConversationPane 正文 MarkdownView 须将 Mermaid 切换接入 onToggleActivity");
+
   // 长期回归：对齐基线 6072e9be6，第 2 层命令组 / 第 3 层工具明细展开收起须走 onToggleActivityDetail + preserveScrollResizeToken
-  const activityGroupSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
-  const stepDetailsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ActivityStepItemDetails.tsx"), "utf8");
-  assert.match(
-    messageRowSource,
-    /<ActivityGroup[\s\S]*?onToggleOpen=\{props\.onToggleActivity\}[\s\S]*?onToggleDetailOpen=\{props\.onToggleActivityDetail\}/,
-    "ConversationMessageRow 须保持第 1 层走 onToggleActivity、第 2/3 层走 onToggleActivityDetail",
+  let activityPassesStepToggle = false;
+  let activityPassesGroupToggle = false;
+  walkAst(activityGroupAst, node => {
+    if (node.type === "Property" && node.key?.name === "onToggleStep" && getMemberChain(node.value)?.join(".") === "detailToggleHandler") {
+      activityPassesStepToggle = true;
+    }
+    if (node.type === "JSXOpeningElement" && getJsxTagName(node) === "CommandGroupBlock" && getJsxAttrChain(node, "onToggle") === "detailToggleHandler") {
+      activityPassesGroupToggle = true;
+    }
+  });
+  assert.equal(activityPassesStepToggle, true, "ActivityGroup 须将 detailToggleHandler 传入第 3 层步骤");
+  assert.equal(activityPassesGroupToggle, true, "ActivityGroup 须将 detailToggleHandler 传入第 2 层 CommandGroupBlock");
+
+  const toggleStepCalls = [];
+  const collectToggleStepCalls = (node, ancestors) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectToggleStepCalls(item, ancestors);
+      return;
+    }
+    if (typeof node.type !== "string") return;
+    if (node.type === "CallExpression") {
+      const calleePath = getMemberPath(node.callee);
+      if (calleePath === "handlers.onToggleStep" || calleePath === "onToggleStep") {
+        const enclosingSetter = ancestors.find(
+          entry =>
+            entry.node.type === "CallExpression" &&
+            entry.viaKey === "arguments" &&
+            /^(?:.+\.)?set[A-Z][A-Za-z0-9_]*$/.test(getMemberPath(entry.node.callee) ?? ""),
+        );
+        toggleStepCalls.push({
+          calleePath,
+          insideStateSetter: Boolean(enclosingSetter),
+          setterName: enclosingSetter ? getMemberPath(enclosingSetter.node.callee) : null,
+        });
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (key === "type" || key === "start" || key === "end" || key === "loc" || key === "raw" || key === "span") continue;
+      ancestors.push({ node, viaKey: key });
+      collectToggleStepCalls(node[key], ancestors);
+      ancestors.pop();
+    }
+  };
+  collectToggleStepCalls(stepDetailsAst, []);
+  assert.ok(toggleStepCalls.length >= 1, "ActivityStepItemDetails 必须至少有一处 onToggleStep 调用");
+  assert.equal(
+    toggleStepCalls.every(hit => !hit.insideStateSetter),
+    true,
+    `ActivityStepItemDetails 展开/收起的所有 onToggleStep 调用均不得位于 React state setter 回调内（违规调用：${toggleStepCalls
+      .filter(hit => hit.insideStateSetter)
+      .map(hit => hit.setterName)
+      .join(", ")}）`,
   );
-  assert.match(activityGroupSource, /onToggleStep:\s*detailToggleHandler/, "ActivityGroup 须将 detailToggleHandler 传入第 3 层步骤");
-  assert.match(activityGroupSource, /onToggle=\{detailToggleHandler\}/, "ActivityGroup 须将 detailToggleHandler 传入第 2 层 CommandGroupBlock");
-  assert.match(stepDetailsSource, /handlers\.onToggleStep\?\.\(next\);/, "ActivityStepItemDetails 展开/收起须在 updater 外回调 onToggleStep");
-  assert.match(
-    poolSource,
-    /preserveScrollResizeToken=\{state\.preserveScrollResizeToken\}/,
-    "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 preserveScrollResizeToken",
-  );
+
+  let poolPassesPreserveToken = false;
+  walkAst(poolAst, node => {
+    if (
+      node.type === "JSXOpeningElement" &&
+      getJsxTagName(node) === "VirtualizedTranscript" &&
+      getJsxAttrChain(node, "preserveScrollResizeToken") === "state.preserveScrollResizeToken"
+    ) {
+      poolPassesPreserveToken = true;
+    }
+  });
+  assert.equal(poolPassesPreserveToken, true, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 preserveScrollResizeToken");
 });
 
 test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preserveScroll: true }) 清零收缩缓冲且跳过该次贴底滚动", () => {
@@ -791,16 +997,7 @@ test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preser
       style: { setProperty() {}, removeProperty() {} },
       getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 900, width: 900, height: 600 }),
     };
-    const row1 = {
-      isConnected: true,
-      get offsetHeight() {
-        return row1Height;
-      },
-      hasAttribute: name => name === "data-index",
-      getAttribute: name =>
-        name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : name === "data-row-role" ? "assistant" : name === "data-row-streaming" ? "true" : null,
-      getBoundingClientRect: () => ({ top: 100, bottom: 100 + row1Height, left: 0, right: 900, width: 900, height: row1Height }),
-    };
+    const row1 = createStreamingAssistantRow({ getHeight: () => row1Height, getTop: () => 100, getWidth: () => 900 });
     const listEl = { isConnected: true, clientWidth: 900, children: [row1], querySelector: () => null };
     const controller = createScrollAnchorController({ initialAutoFollow: true });
     const executor = createTranscriptAnchorExecutor({
@@ -947,19 +1144,11 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
         return { top: 0, bottom: 600, left: 0, right: clientWidth, width: clientWidth, height: 600 };
       },
     };
-    const row1 = {
-      isConnected: true,
-      get offsetHeight() {
-        return row1Height;
-      },
-      hasAttribute: name => name === "data-index",
-      getAttribute: name =>
-        name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : name === "data-row-role" ? "assistant" : name === "data-row-streaming" ? "true" : null,
-      getBoundingClientRect() {
-        const top = rowTopDoc - scrollEl.scrollTop;
-        return { top, bottom: top + row1Height, left: 0, right: clientWidth, width: clientWidth, height: row1Height };
-      },
-    };
+    const row1 = createStreamingAssistantRow({
+      getHeight: () => row1Height,
+      getTop: () => rowTopDoc - scrollEl.scrollTop,
+      getWidth: () => clientWidth,
+    });
     const listEl = {
       isConnected: true,
       get clientWidth() {
@@ -1054,48 +1243,13 @@ test("T2 锚定执行器：模拟 ResizeObserver 下跟随贴底、阅读锚点�
 });
 
 test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高度时保持原 scrollTop 与阅读锚点", () => {
-  const prevHtmlElement = globalThis.HTMLElement;
-  const prevResizeObserver = globalThis.ResizeObserver;
-  let roCallback = null;
-  globalThis.HTMLElement = Object;
-  globalThis.ResizeObserver = class {
-    constructor(cb) {
-      roCallback = cb;
-    }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-
-  try {
-    let clientHeight = 500;
-    let scrollHeight = 2400;
-    let scrollTop = 640;
-    const scrollEl = {
-      isConnected: true,
-      clientWidth: 680,
-      get clientHeight() {
-        return clientHeight;
-      },
-      get scrollHeight() {
-        return scrollHeight;
-      },
-      get scrollTop() {
-        return scrollTop;
-      },
-      set scrollTop(v) {
-        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
-      },
-      style: { setProperty() {}, removeProperty() {} },
-      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 680, width: 680, height: clientHeight }),
-    };
+  let clientHeight = 500;
+  withMockAnchorEnv({ width: 680, height: 500, initialTop: 640, initialHeight: 2400, getClientHeight: () => clientHeight }, env => {
     const row1 = {
-      isConnected: true,
-      hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-mid" : null),
+      ...env.buildNode(1, "row-mid", () => 700, 200),
       getBoundingClientRect: () => ({
-        top: clientHeight > 0 ? 700 - scrollTop : 0,
-        bottom: clientHeight > 0 ? 900 - scrollTop : 0,
+        top: clientHeight > 0 ? 700 - env.getTop() : 0,
+        bottom: clientHeight > 0 ? 900 - env.getTop() : 0,
         left: 0,
         right: 680,
         width: 680,
@@ -1106,7 +1260,7 @@ test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高
     const controller = createScrollAnchorController({ initialAutoFollow: false });
     const executor = createTranscriptAnchorExecutor({
       controller,
-      getScrollEl: () => scrollEl,
+      getScrollEl: () => env.scroller,
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 10, isStreamingOrRunning: false }),
     });
@@ -1117,18 +1271,18 @@ test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高
 
     // 非切页隐藏：容器高度缩至 0 且浏览器强制归零 scrollTop
     clientHeight = 0;
-    scrollHeight = 0;
-    scrollTop = 0;
-    roCallback([{ target: scrollEl }]);
+    env.setTotalHeight(0);
+    env.setTop(0);
+    env.triggerResize([{ target: env.scroller }]);
     executor.onUserScrollSettled();
     assert.equal(controller.getState().autoFollow, false, "高度归零期间不得误切回跟底模式");
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-mid", topOffsetPx: 60 }, "高度归零期间不得清除阅读锚点");
 
     // 恢复正常高度：必须还原原 scrollTop=640 并保持阅读态
     clientHeight = 500;
-    scrollHeight = 2400;
-    roCallback([{ target: scrollEl }]);
-    assert.equal(scrollTop, 640, "容器从 0 高度恢复正常高度后必须保持原 scrollTop=640");
+    env.setTotalHeight(2400);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(env.getTop(), 640, "容器从 0 高度恢复正常高度后必须保持原 scrollTop=640");
     assert.equal(controller.getState().autoFollow, false, "恢复后仍保持阅读态");
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-mid", topOffsetPx: 60 });
 
@@ -1137,12 +1291,7 @@ test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高
     assert.match(vtSrc, /if\s*\(\s*el\.clientHeight\s*<=\s*0\s*\)\s*return;/, "VirtualizedTranscript handleScroll 须忽略零高度触发的归零滚动");
 
     executor.dispose();
-  } finally {
-    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
-    else globalThis.HTMLElement = prevHtmlElement;
-    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
-    else globalThis.ResizeObserver = prevResizeObserver;
-  }
+  });
 });
 
 test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 拉回，并支持 syncBaseline 指定目标行锚定", () => {
@@ -1208,24 +1357,59 @@ test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 
 });
 
 test("2026-12-21 回归：useTranscriptSessionEffects 显式接收 cancelPendingJumpRef，杜绝发送消息 userSendSignal 递增抛出 ReferenceError 卸载 #root", () => {
-  const repoRoot = path.resolve(import.meta.dirname, "..");
-  const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const vtAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx").program;
+  const fnNode = findFunctionDeclaration(vtAst, "useTranscriptSessionEffects");
+  assert.ok(fnNode, "须能定位顶层 useTranscriptSessionEffects 函数声明");
+  const firstParam = fnNode.params?.[0];
+  assert.equal(firstParam?.type, "ObjectPattern", "useTranscriptSessionEffects 首参须为解构对象");
+  const hasDestructuredProp = (firstParam.properties ?? []).some(prop => prop.type === "Property" && prop.key?.name === "cancelPendingJumpRef");
+  assert.equal(hasDestructuredProp, true, "顶层 useTranscriptSessionEffects 必须在解构形参中接收 cancelPendingJumpRef");
+  const paramTypeLiteral = firstParam.typeAnnotation?.typeAnnotation;
+  assert.equal(paramTypeLiteral?.type, "TSTypeLiteral", "useTranscriptSessionEffects 首参必须具备对象字面量类型签名");
+  const cancelRefTypeProp = (paramTypeLiteral.members ?? []).find(
+    member => member.type === "TSPropertySignature" && !member.computed && member.key?.type === "Identifier" && member.key.name === "cancelPendingJumpRef",
+  );
+  assert.ok(cancelRefTypeProp, "useTranscriptSessionEffects 类型签名必须显式声明 cancelPendingJumpRef");
+  assert.equal(cancelRefTypeProp.readonly, true, "cancelPendingJumpRef 参数类型属性须为 readonly");
+  assert.equal(cancelRefTypeProp.optional, false, "cancelPendingJumpRef 参数类型属性不得为可选");
+  const cancelRefValueType = cancelRefTypeProp.typeAnnotation?.typeAnnotation;
+  assert.equal(cancelRefValueType?.type, "TSTypeLiteral", "cancelPendingJumpRef 类型须为 { readonly current: (() => void) | null }");
+  const currentTypeProp = (cancelRefValueType.members ?? []).find(
+    member => member.type === "TSPropertySignature" && !member.computed && member.key?.type === "Identifier" && member.key.name === "current",
+  );
+  assert.ok(currentTypeProp, "cancelPendingJumpRef 类型须声明 current 属性");
+  assert.equal(currentTypeProp.readonly, true, "cancelPendingJumpRef.current 须为 readonly");
+  assert.equal(currentTypeProp.optional, false, "cancelPendingJumpRef.current 不得为可选");
+  const currentUnionType = currentTypeProp.typeAnnotation?.typeAnnotation;
+  assert.equal(currentUnionType?.type, "TSUnionType", "cancelPendingJumpRef.current 须为 (() => void) | null 联合类型");
+  const unwrapTsType = typeNode => {
+    let cur = typeNode;
+    while (cur?.type === "TSParenthesizedType") cur = cur.typeAnnotation;
+    return cur;
+  };
+  const unionMembers = (currentUnionType.types ?? []).map(unwrapTsType);
+  assert.equal(unionMembers.length, 2, "cancelPendingJumpRef.current 联合类型须包含 (() => void) 与 null 两项");
+  assert.equal(
+    unionMembers.some(
+      t => t?.type === "TSFunctionType" && (t.params?.length ?? 0) === 0 && unwrapTsType(t.returnType?.typeAnnotation)?.type === "TSVoidKeyword",
+    ),
+    true,
+    "cancelPendingJumpRef.current 须包含 () => void 函数分支",
+  );
+  assert.equal(
+    unionMembers.some(t => t?.type === "TSNullKeyword"),
+    true,
+    "cancelPendingJumpRef.current 须包含 null 分支",
+  );
+  assert.equal(hasAstCall(fnNode.body, "cancelPendingJumpRef.current"), true, "useTranscriptSessionEffects 须调用 cancelPendingJumpRef.current");
 
-  assert.match(
-    vtSrc,
-    /useTranscriptSessionEffects\(\{[\s\S]*?\bcancelPendingJumpRef,\s*\n\s*savedItemSizesRef,/,
-    "VirtualizedTranscriptCore 调用 useTranscriptSessionEffects 时必须显式传入 cancelPendingJumpRef",
-  );
-  assert.match(
-    vtSrc,
-    /function useTranscriptSessionEffects\(\{[\s\S]*?\bcancelPendingJumpRef,/,
-    "顶层 useTranscriptSessionEffects 必须在解构形参中接收 cancelPendingJumpRef",
-  );
-  assert.match(
-    vtSrc,
-    /readonly cancelPendingJumpRef: \{ readonly current: \(\(\) => void\) \| null \};/,
-    "useTranscriptSessionEffects 类型签名必须显式声明 cancelPendingJumpRef",
-  );
+  let callArgHasProp = false;
+  walkAst(vtAst, node => {
+    if (node.type === "CallExpression" && getMemberChain(node.callee)?.join(".") === "useTranscriptSessionEffects") {
+      if (getObjectProp(node.arguments?.[0], "cancelPendingJumpRef")) callArgHasProp = true;
+    }
+  });
+  assert.equal(callArgHasProp, true, "VirtualizedTranscriptCore 调用 useTranscriptSessionEffects 时必须显式传入 cancelPendingJumpRef");
 });
 
 test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制仅吸收目标落点回声并放行触屏惯性、上滑脱附即刻捕获锚点、钳制边界同步刷新锚点与移动端输入栏渐进折叠", () => {
@@ -1247,60 +1431,16 @@ test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制
   assert.equal(flingRes.scrollingUp, true);
 
   // 2) transcriptAnchorExecutor: 当目标补偿触发顶部/底部钳制（wasClamped=true）且 scrollTop 已在边界（wrote=false）时，仍须刷新 readingAnchor 清零幽灵债务
-  const prevHtmlElement = globalThis.HTMLElement;
-  const prevResizeObserver = globalThis.ResizeObserver;
-  let roCallback = null;
-  globalThis.HTMLElement = Object;
-  globalThis.ResizeObserver = class {
-    constructor(cb) {
-      roCallback = cb;
-    }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-  try {
-    let scrollTop = 0;
-    let scrollHeight = 4000;
-    const clientHeight = 800;
+  withMockAnchorEnv({ width: 390, height: 800, initialTop: 0, initialHeight: 4000 }, env => {
     let row0DocTop = 0;
     let row1DocTop = 180;
-    const scrollEl = {
-      isConnected: true,
-      clientWidth: 390,
-      clientHeight,
-      get scrollHeight() {
-        return scrollHeight;
-      },
-      get scrollTop() {
-        return scrollTop;
-      },
-      set scrollTop(v) {
-        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
-      },
-      style: { setProperty() {}, removeProperty() {} },
-      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 390, width: 390, height: clientHeight }),
-    };
-    const makeRow = (idx, id, getTop, height) => ({
-      isConnected: true,
-      hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? String(idx) : name === "data-row-id" ? id : null),
-      getBoundingClientRect: () => ({
-        top: getTop() - scrollTop,
-        bottom: getTop() + height - scrollTop,
-        left: 0,
-        right: 390,
-        width: 390,
-        height,
-      }),
-    });
-    const row0 = makeRow(0, "r0", () => row0DocTop, 180);
-    const row1 = makeRow(1, "r1", () => row1DocTop, 260);
+    const row0 = env.buildNode(0, "r0", () => row0DocTop, 180);
+    const row1 = env.buildNode(1, "r1", () => row1DocTop, 260);
     const listEl = { isConnected: true, clientWidth: 390, children: [row0, row1], querySelector: () => null };
     const execCtrl = createScrollAnchorController({ initialAutoFollow: false });
     const executor = createTranscriptAnchorExecutor({
       controller: execCtrl,
-      getScrollEl: () => scrollEl,
+      getScrollEl: () => env.scroller,
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: false }),
     });
@@ -1310,25 +1450,20 @@ test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制
 
     // r0 高度从 180 缩至 60（r1DocTop=60，delta=-120，rawTarget=-120 被钳制到 0，由于 scrollTop 本就是 0，wrote=false）
     row1DocTop = 60;
-    scrollHeight = 3880;
-    roCallback([{ target: listEl }]);
-    assert.equal(scrollTop, 0);
+    env.setTotalHeight(3880);
+    env.triggerResize([{ target: listEl }]);
+    assert.equal(env.getTop(), 0);
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "r0", topOffsetPx: 0 }, "钳制在顶部边界未实际写 scrollTop 时也必须刷新锚点消除残留债务");
 
     // 随后用户滚到 scrollTop=90（handleScroll 触发 onUserScrollSettled）且发生容器尺寸微调，稳定维持 90 不跳变
-    scrollTop = 90;
-    const userRes = execCtrl.onScroll({ scrollTop: 90, scrollHeight, clientHeight, nowMs: 2000 });
+    env.setTop(90);
+    const userRes = execCtrl.onScroll({ scrollTop: 90, scrollHeight: env.scroller.scrollHeight, clientHeight: 800, nowMs: 2000 });
     assert.equal(userRes.isProgrammatic, false);
     executor.onUserScrollSettled();
-    roCallback([{ target: scrollEl }]);
-    assert.equal(scrollTop, 90, "消除钳制残留债务后后续滚动与 ResizeObserver 不得发生反向跳变");
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(env.getTop(), 90, "消除钳制残留债务后后续滚动与 ResizeObserver 不得发生反向跳变");
     executor.dispose();
-  } finally {
-    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
-    else globalThis.HTMLElement = prevHtmlElement;
-    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
-    else globalThis.ResizeObserver = prevResizeObserver;
-  }
+  });
 
   // 3) 源码契约：上滑意图同步捕获首帧阅读锚点，且移动端输入栏直接绑定 --composer-rows / --composer-reveal / --composer-toolbar-gap
   const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -1359,61 +1494,18 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
     "apps/elves-workspace/src/workspace/conversation/useMobileComposerScroll.ts",
   );
 
-  const prevHtmlElement = globalThis.HTMLElement;
-  const prevResizeObserver = globalThis.ResizeObserver;
-  let roCallback = null;
-  globalThis.HTMLElement = Object;
-  globalThis.ResizeObserver = class {
-    constructor(cb) {
-      roCallback = cb;
-    }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-
-  try {
-    let scrollTop = 4300;
-    let scrollHeight = 9000;
-    const clientHeight = 800;
+  withMockAnchorEnv({ width: 390, height: 800, initialTop: 4300, initialHeight: 9000 }, env => {
     let r19DocTop = 4000;
     let r19Height = 250;
     let r20DocTop = 4250;
     const r20Height = 300;
-
-    const scrollEl = {
-      isConnected: true,
-      clientWidth: 390,
-      clientHeight,
-      get scrollHeight() {
-        return scrollHeight;
-      },
-      get scrollTop() {
-        return scrollTop;
-      },
-      set scrollTop(v) {
-        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
-      },
-      style: { setProperty() {}, removeProperty() {} },
-      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 390, width: 390, height: clientHeight }),
-    };
-    const makeRow = (idx, id, getTop, getHeight) => ({
-      isConnected: true,
-      hasAttribute: name => name === "data-index",
-      getAttribute: name => (name === "data-index" ? String(idx) : name === "data-row-id" ? id : null),
-      getBoundingClientRect: () => {
-        const top = getTop() - scrollTop;
-        const h = getHeight();
-        return { top, bottom: top + h, left: 0, right: 390, width: 390, height: h };
-      },
-    });
-    const row19 = makeRow(
+    const row19 = env.buildNode(
       19,
       "r19",
       () => r19DocTop,
       () => r19Height,
     );
-    const row20 = makeRow(
+    const row20 = env.buildNode(
       20,
       "r20",
       () => r20DocTop,
@@ -1424,7 +1516,7 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
     const ctrl = createScrollAnchorController({ initialAutoFollow: true });
     const executor = createTranscriptAnchorExecutor({
       controller: ctrl,
-      getScrollEl: () => scrollEl,
+      getScrollEl: () => env.scroller,
       getListEl: () => listEl,
       getRuntimeContext: () => ({ itemCount: 30, isStreamingOrRunning: false }),
     });
@@ -1432,14 +1524,14 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
 
     // A) 先通过推栏对齐写入记录 lastProgrammaticScrollTop=8200，随后脱附但 readingAnchor 为 null 时触发 onUserScrollSettled：
     //    绝不能因 scrollTop===lastProgrammaticScrollTop 跳过首次锚点捕获
-    scrollTop = 8100;
+    env.setTop(8100);
     executor.beginLayoutMotion();
     executor.alignLayoutMotion();
     executor.endLayoutMotion();
-    assert.equal(scrollTop, 8200);
+    assert.equal(env.getTop(), 8200);
     ctrl.onUserScrollIntent("up");
-    ctrl.onScroll({ scrollTop: 4300, scrollHeight, clientHeight, nowMs: 2000 });
-    scrollTop = 8200;
+    ctrl.onScroll({ scrollTop: 4300, scrollHeight: env.scroller.scrollHeight, clientHeight: 800, nowMs: 2000 });
+    env.setTop(8200);
     r19DocTop = 7950;
     r20DocTop = 8200;
     executor.onUserScrollSettled();
@@ -1447,37 +1539,32 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
 
     // B) 同帧竞态：在 scrollTop=4300 捕获 r20(topOffsetPx=-50)，下一帧 scroll 事件尚未派发前合成器已上滑 -80px（scrollTop=4220），
     //    同时上方 r19 测量增高 +200px（r20DocTop: 4250 -> 4450）：必须仅补偿 +200px 排版位移（4220 -> 4420），完整保留用户 -80px 上滑！
-    scrollTop = 4300;
+    env.setTop(4300);
     r19DocTop = 4000;
     r19Height = 250;
     r20DocTop = 4250;
     executor.syncBaseline("r20");
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "r20", topOffsetPx: -50 });
 
-    scrollTop = 4220;
+    env.setTop(4220);
     r19Height = 450;
     r20DocTop = 4450;
-    scrollHeight = 9200;
-    roCallback([{ target: listEl }]);
-    assert.equal(scrollTop, 4420, "同帧未结算用户上滑 -80px 与上方排版 +200px 并发时，必须精确落位 4420 而非抹除用户滚动拉回 4500");
+    env.setTotalHeight(9200);
+    env.triggerResize([{ target: listEl }]);
+    assert.equal(env.getTop(), 4420, "同帧未结算用户上滑 -80px 与上方排版 +200px 并发时，必须精确落位 4420 而非抹除用户滚动拉回 4500");
     assert.deepEqual(executor.getReadingAnchor(), { rowId: "r19", topOffsetPx: -420 }, "补偿后须晋升当前视口顶部可见行 r19 为新锚点");
 
     // C) 若用户合成器大幅上滑已将旧锚点完全推出视口底边（expectedTop >= clientHeight），RO 严禁按屏外旧锚点反拉视口
     executor.syncBaseline("r20");
-    scrollTop = 3200; // r20 期望视口 top = (4450 - 4420) - (3200 - 4420) = 1250 >= 800（已滚出视口底部）
+    env.setTop(3200); // r20 期望视口 top = (4450 - 4420) - (3200 - 4420) = 1250 >= 800（已滚出视口底部）
     r19DocTop = 3100;
     r20DocTop = 4600;
-    roCallback([{ target: listEl }]);
-    assert.equal(scrollTop, 3200, "旧锚点已被用户滚出视口底边时严禁反拉 scrollTop");
+    env.triggerResize([{ target: listEl }]);
+    assert.equal(env.getTop(), 3200, "旧锚点已被用户滚出视口底边时严禁反拉 scrollTop");
     assert.equal(executor.getReadingAnchor()?.rowId, "r19");
 
     executor.dispose();
-  } finally {
-    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
-    else globalThis.HTMLElement = prevHtmlElement;
-    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
-    else globalThis.ResizeObserver = prevResizeObserver;
-  }
+  });
 
   // D) 非有限数值（NaN / Infinity）传入移动端输入栏渐进折叠时必须安全归一化，绝不产出 NaNfr / NaNpx
   const styleBag = new Map();
@@ -1502,12 +1589,42 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
   assert.equal(compCtrl.getReveal(), 1, "NaN 滚动增量不得污染 reveal 状态");
 });
 
-function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
+function createStreamingAssistantRow({ getHeight, getTop, getWidth }) {
+  return {
+    isConnected: true,
+    get offsetHeight() {
+      return getHeight();
+    },
+    hasAttribute: name => name === "data-index",
+    getAttribute: name =>
+      name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : name === "data-row-role" ? "assistant" : name === "data-row-streaming" ? "true" : null,
+    getBoundingClientRect: () => {
+      const top = getTop();
+      const h = getHeight();
+      const w = getWidth();
+      return { top, bottom: top + h, left: 0, right: w, width: w, height: h };
+    },
+  };
+}
+
+function createMockTracker(env, getLastScrollTop = () => env.el.scrollTop) {
+  return createUserScrollInteractionTracker({
+    el: env.el,
+    getLastScrollTop,
+    onKeyboardFocusScrollUp: () => {},
+    doc: env.doc,
+    win: env.win,
+  });
+}
+
+function withMockAnchorEnv({ width, height, initialTop, initialHeight, getClientHeight }, fn) {
   const prevHtml = globalThis.HTMLElement;
   const prevRo = globalThis.ResizeObserver;
   let triggerRo = null;
   let topPx = initialTop;
   let totalH = initialHeight;
+  let curH = height;
+  const readH = () => (typeof getClientHeight === "function" ? getClientHeight() : curH);
   const observed = new Set();
   let disconnectCount = 0;
   globalThis.HTMLElement = Object;
@@ -1529,7 +1646,9 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
   const scroller = {
     isConnected: true,
     clientWidth: width,
-    clientHeight: height,
+    get clientHeight() {
+      return readH();
+    },
     get scrollHeight() {
       return totalH;
     },
@@ -1537,10 +1656,10 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
       return topPx;
     },
     set scrollTop(next) {
-      topPx = Math.max(0, Math.min(Math.max(0, totalH - height), next));
+      topPx = Math.max(0, Math.min(Math.max(0, totalH - readH()), next));
     },
     style: { setProperty() {}, removeProperty() {} },
-    getBoundingClientRect: () => ({ top: 0, bottom: height, left: 0, right: width, width, height }),
+    getBoundingClientRect: () => ({ top: 0, bottom: readH(), left: 0, right: width, width, height: readH() }),
   };
   const buildNode = (idx, rawId, docTopFn, h, rowKey = null) => ({
     isConnected: true,
@@ -1548,7 +1667,8 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
     getAttribute: attr => (attr === "data-index" ? String(idx) : attr === "data-row-id" ? rawId : attr === "data-row-key" ? rowKey : null),
     getBoundingClientRect: () => {
       const y = docTopFn() - topPx;
-      return { top: y, bottom: y + h, left: 0, right: width, width, height: h };
+      const nodeH = typeof h === "function" ? h() : h;
+      return { top: y, bottom: y + nodeH, left: 0, right: width, width, height: nodeH };
     },
   });
   try {
@@ -1563,6 +1683,9 @@ function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
       },
       setTotalHeight: next => {
         totalH = next;
+      },
+      setClientHeight: next => {
+        curH = next;
       },
       triggerResize: entries => triggerRo(entries),
     });
@@ -1749,12 +1872,62 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*latestScrollCallbacksRef\.current\.onAfterScroll\(el\);\s*\}/);
 });
 
-test("2026-12-22 S5 回归：跨行划词选区按稳定行键（startKey/endKey）追踪，顶部 prepend 加载更早历史后仍保活原选区行不丢失", () => {
-  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.match(vtSrc, /export function resolveSelectionPinnedIndexRange\(/);
-  assert.match(vtSrc, /resolveSelectionPinnedIndexRange\(selectionPinnedRange, scopedItemKeys\)/);
-  assert.match(vtSrc, /\(\) => scopedItemKeysRef\.current,\s*\);\s*\},/);
-  assert.match(vtSrc, /readonly startKey\?: string;\s*readonly endKey\?: string;/);
+test("2026-12-22 S5 回归：跨行划词选区按稳定行键（startKey/endKey）追踪，顶部 prepend 加载更早历史后仍保活原选区行不丢失", async () => {
+  const { createServer: createViteServer } = await import("vite");
+  const server = await createViteServer({
+    configFile: path.join(PHASE1_REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+    root: path.join(PHASE1_REPO_ROOT, "apps/elves-workspace"),
+    server: { middlewareMode: true, ws: false },
+    appType: "custom",
+    logLevel: "error",
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const vtMod = await server.ssrLoadModule("/src/engines/virtual/VirtualizedTranscript.tsx");
+    assert.equal(typeof vtMod.resolveSelectionPinnedIndexRange, "function", "VirtualizedTranscript 须导出 resolveSelectionPinnedIndexRange");
+
+    const { resolveSelectionPinnedIndexRange } = vtMod;
+    assert.equal(resolveSelectionPinnedIndexRange(null, ["s\0a"]), null);
+    assert.deepEqual(resolveSelectionPinnedIndexRange({ start: 1, end: 3 }, ["s\0a", "s\0b"]), { start: 1, end: 3 });
+
+    // 顶部 prepend 3 条旧历史后，原选区行键 s\0m1..s\0m3 顺移至下标 4..6
+    const initialKeys = ["s\0m0", "s\0m1", "s\0m2", "s\0m3", "s\0m4"];
+    const prependedKeys = ["s\0old-1", "s\0old-2", "s\0old-3", ...initialKeys];
+    const pinnedRange = { start: 1, end: 3, startKey: "s\0m1", endKey: "s\0m3" };
+    assert.deepEqual(resolveSelectionPinnedIndexRange(pinnedRange, prependedKeys), { start: 4, end: 6 }, "顶部 prepend 后须按稳定行键重定位选区区间");
+
+    // 反向划词（endKey 位于 startKey 之前）须归一化为 start <= end
+    assert.deepEqual(
+      resolveSelectionPinnedIndexRange({ start: 3, end: 1, startKey: "s\0m3", endKey: "s\0m1" }, prependedKeys),
+      { start: 4, end: 6 },
+      "反向跨行选区须归一化为升序下标",
+    );
+
+    // 仅单端键命中时收敛到单行，双端均失效时返回 null
+    assert.deepEqual(resolveSelectionPinnedIndexRange({ start: 1, end: 3, startKey: "s\0m1", endKey: "s\0removed" }, prependedKeys), { start: 4, end: 4 });
+    assert.deepEqual(resolveSelectionPinnedIndexRange({ start: 1, end: 3, startKey: "s\0removed", endKey: "s\0m3" }, prependedKeys), { start: 6, end: 6 });
+    assert.equal(resolveSelectionPinnedIndexRange({ start: 1, end: 3, startKey: "s\0gone-a", endKey: "s\0gone-b" }, prependedKeys), null);
+  } finally {
+    await server.close();
+  }
+
+  // AST 核对生产 rangeExtractor 与选区追踪均真实接入 resolveSelectionPinnedIndexRange 与 scopedItemKeysRef
+  const vtAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx").program;
+  let callsResolveWithKeys = false;
+  let readsScopedItemKeysRef = false;
+  walkAst(vtAst, node => {
+    if (
+      node.type === "CallExpression" &&
+      getMemberChain(node.callee)?.join(".") === "resolveSelectionPinnedIndexRange" &&
+      getMemberChain(node.arguments?.[0])?.join(".") === "selectionPinnedRange" &&
+      getMemberChain(node.arguments?.[1])?.join(".") === "scopedItemKeys"
+    ) {
+      callsResolveWithKeys = true;
+    }
+    if (getMemberChain(node)?.join(".") === "scopedItemKeysRef.current") readsScopedItemKeysRef = true;
+  });
+  assert.equal(callsResolveWithKeys, true, "rangeExtractor 必须调用 resolveSelectionPinnedIndexRange(selectionPinnedRange, scopedItemKeys)");
+  assert.equal(readsScopedItemKeysRef, true, "选区监听须读取 scopedItemKeysRef.current 以获取最新行键");
 });
 
 test("2026-12-22 S8 回归：非 scroll 高度变化（如 Mermaid 源码切回图表或离底后台流式增长）同步更新回底按钮显隐且不改 autoFollow", () => {
@@ -2041,53 +2214,56 @@ function createMockInteractionEnv({ clientHeight = 750, clientWidth = 900, scrol
 }
 
 test("阶段 1 返工（F5）：useTranscriptScrollListeners 经 ref 读取易变回调，回调引用变化时不重建监听并在恢复跟随时同步清惯性", () => {
-  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  const fnStart = vtSrc.indexOf("function useTranscriptScrollListeners(");
-  assert.ok(fnStart > 0, "须能定位 useTranscriptScrollListeners 定义");
-  const fnEnd = vtSrc.indexOf("\nconst MAX_LIVE_MEASURED_SIZES", fnStart);
-  assert.ok(fnEnd > fnStart, "须能定位 useTranscriptScrollListeners 结束位置");
-  const hookBody = vtSrc.slice(fnStart, fnEnd);
+  const vtAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx").program;
+  const hookFn = findFunctionDeclaration(vtAst, "useTranscriptScrollListeners");
+  assert.ok(hookFn, "须能定位 useTranscriptScrollListeners 函数声明");
 
-  assert.match(
-    hookBody,
-    /const latestScrollCallbacksRef = useRef\(\{\s*maybeTriggerTopLoadOlder,\s*onAfterScroll\s*\}\);\s*useLayoutEffect\(\(\) => \{\s*latestScrollCallbacksRef\.current = \{\s*maybeTriggerTopLoadOlder,\s*onAfterScroll\s*\};\s*\},\s*\[maybeTriggerTopLoadOlder,\s*onAfterScroll\]\);/,
+  let syncsCallbacksInLayoutEffect = false;
+  let mainEffectDeps = null;
+  walkAst(hookFn.body, node => {
+    if (node.type !== "CallExpression") return;
+    const calleeName = getMemberChain(node.callee)?.join(".");
+    if (calleeName === "useLayoutEffect") {
+      const deps = getArrayIdentifierNames(node.arguments?.[1]);
+      let assignsRef = false;
+      walkAst(node.arguments?.[0], inner => {
+        if (inner.type === "AssignmentExpression" && getMemberChain(inner.left)?.join(".") === "latestScrollCallbacksRef.current") {
+          if (getObjectProp(inner.right, "maybeTriggerTopLoadOlder") && getObjectProp(inner.right, "onAfterScroll")) assignsRef = true;
+        }
+      });
+      if (assignsRef && deps?.length === 2 && deps.includes("maybeTriggerTopLoadOlder") && deps.includes("onAfterScroll")) {
+        syncsCallbacksInLayoutEffect = true;
+      }
+    }
+    if (calleeName === "useEffect") {
+      const deps = getArrayIdentifierNames(node.arguments?.[1]);
+      if (deps && hasAstCall(node.arguments?.[0], "controller.subscribe")) mainEffectDeps = deps;
+    }
+  });
+
+  assert.equal(
+    syncsCallbacksInLayoutEffect,
+    true,
     "maybeTriggerTopLoadOlder 与 onAfterScroll 必须经 useLayoutEffect 同步到 latestScrollCallbacksRef（避免 render 写 ref 触发 React Compiler bailout）",
   );
-  assert.match(hookBody, /latestScrollCallbacksRef\.current\.onAfterScroll\(el\);/, "handleScroll 须通过 ref 调用最新 onAfterScroll");
-  assert.match(
-    hookBody,
-    /latestScrollCallbacksRef\.current\.maybeTriggerTopLoadOlder\(el,\s*result\.isProgrammatic,\s*result\.scrollingUp\);/,
+  assert.equal(hasAstCall(hookFn.body, "latestScrollCallbacksRef.current.onAfterScroll"), true, "handleScroll 须通过 ref 调用最新 onAfterScroll");
+  assert.equal(
+    hasAstCall(hookFn.body, "latestScrollCallbacksRef.current.maybeTriggerTopLoadOlder"),
+    true,
     "handleScroll 须通过 ref 调用最新 maybeTriggerTopLoadOlder",
   );
-
-  // 提取主 useEffect 的依赖数组，严格验证易变回调不在依赖中，防流式输出时监听每秒重建丢失滚动条/划词/惯性状态
-  const effectStart = hookBody.indexOf("useEffect(() => {");
-  assert.ok(effectStart > 0, "须能定位主监听 useEffect");
-  const effectBody = hookBody.slice(effectStart);
-  const depsMatch = effectBody.match(/\}\s*,\s*\[([^[\]]*)\]\s*\);\s*\}\s*$/);
-  assert.ok(depsMatch, "须匹配到 useTranscriptScrollListeners 末尾 useEffect 依赖数组");
-  const deps = depsMatch[1]
-    .split(",")
-    .map(s => s.trim())
-    .filter(Boolean);
-  assert.ok(deps.includes("controller"), "主监听 useEffect 依赖数组应包含 controller");
-  assert.equal(deps.includes("maybeTriggerTopLoadOlder"), false, "maybeTriggerTopLoadOlder 不得进入监听 useEffect 依赖数组");
-  assert.equal(deps.includes("onAfterScroll"), false, "onAfterScroll 不得进入监听 useEffect 依赖数组");
-  assert.match(hookBody, /const unsubscribeFollow = controller\.subscribe\(/, "须在监听内订阅 controller 状态恢复跟随同步清惯性");
-  assert.match(hookBody, /interactionTracker\.isUserInitiatedOnScroll\(/, "handleScroll 须先只读查询用户滚动意图");
-  assert.match(hookBody, /interactionTracker\.settleScrollEvent\(result\);/, "handleScroll 须在 controller.onScroll 结算后再清理一次性标记");
-  assert.match(hookBody, /shouldClearUpwardMomentum\(/, "handleScroll 须经 shouldClearUpwardMomentum 清理结束的触屏向上惯性");
+  assert.ok(mainEffectDeps, "须定位到包含 controller.subscribe 的主监听 useEffect 依赖数组");
+  assert.ok(mainEffectDeps.includes("controller"), "主监听 useEffect 依赖数组应包含 controller");
+  assert.equal(mainEffectDeps.includes("maybeTriggerTopLoadOlder"), false, "maybeTriggerTopLoadOlder 不得进入监听 useEffect 依赖数组");
+  assert.equal(mainEffectDeps.includes("onAfterScroll"), false, "onAfterScroll 不得进入监听 useEffect 依赖数组");
+  assert.equal(hasAstCall(hookFn.body, "interactionTracker.isUserInitiatedOnScroll"), true, "handleScroll 须先只读查询用户滚动意图");
+  assert.equal(hasAstCall(hookFn.body, "interactionTracker.settleScrollEvent"), true, "handleScroll 须在 controller.onScroll 结算后再清理一次性标记");
+  assert.equal(hasAstCall(hookFn.body, "shouldClearUpwardMomentum"), true, "handleScroll 须经 shouldClearUpwardMomentum 清理结束的触屏向上惯性");
 });
 
 test("阶段 1 返工（F5）：中键自动滚动、划词拖动、焦点不在正文时翻页键、页面查找（Ctrl+F/Ctrl+G/F3）与后台槽位隔离", () => {
   const env = createMockInteractionEnv();
-  const tracker = createUserScrollInteractionTracker({
-    el: env.el,
-    getLastScrollTop: () => env.el.scrollTop,
-    onKeyboardFocusScrollUp: () => {},
-    doc: env.doc,
-    win: env.win,
-  });
+  const tracker = createMockTracker(env);
   const idleTouch = { isTouchActive: false, touchMovedVertically: false, momentumDir: 0 };
 
   // 1) 中键自动滚动：正文内中键点击启动 -> 多次 scroll 保持 userInitiated -> 点击左键或按键或再次中键或 window blur 结束
@@ -2189,13 +2365,7 @@ test("阶段 1 返工（F5）：中键自动滚动、划词拖动、焦点不在
 
 test("阶段 1 返工（F5）：点滚动条空白处先 pointerup 后 scroll 竞态不丢失，点底部滑块不动松手不误伤排版缩小", () => {
   const env = createMockInteractionEnv({ clientHeight: 750, clientWidth: 900, scrollHeight: 14000, scrollTop: 13250 });
-  const tracker = createUserScrollInteractionTracker({
-    el: env.el,
-    getLastScrollTop: () => env.el.scrollTop,
-    onKeyboardFocusScrollUp: () => {},
-    doc: env.doc,
-    win: env.win,
-  });
+  const tracker = createMockTracker(env);
   const idleTouch = { isTouchActive: false, touchMovedVertically: false, momentumDir: 0 };
 
   assert.equal(isVerticalScrollbarPointerDown(env.el, { target: env.el, button: 0, offsetX: 905, offsetY: 60 }), true);
@@ -2257,13 +2427,7 @@ test("阶段 1 返工（F5）：手机上翻恢复跟随（点回到底部或发
     const env = createMockInteractionEnv({ clientHeight: 750, clientWidth: 390, scrollHeight: 14000, scrollTop: 13250 });
     const controller = createScrollAnchorController({ initialAutoFollow: true });
     controller.onScroll({ scrollTop: 13250, scrollHeight: 14000, clientHeight: 750, nowMs: 100 });
-    const tracker = createUserScrollInteractionTracker({
-      el: env.el,
-      getLastScrollTop: () => controller.getLastScrollTop(),
-      onKeyboardFocusScrollUp: () => {},
-      doc: env.doc,
-      win: env.win,
-    });
+    const tracker = createMockTracker(env, () => controller.getLastScrollTop());
 
     let momentumDir = -1;
     let prevFollow = controller.getState().autoFollow;

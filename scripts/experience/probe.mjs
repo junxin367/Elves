@@ -11,10 +11,10 @@ export const pct = (arr, p) => {
 export const round1 = v => (v === null || v === undefined || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
 
 /**
- * 估算 Markdown 正文渲染为页面可见文本后的非空白字符数（剥离块级/行内语法标记，不删正文内容）。
- * 用于 E1/E2b/E11 同口径核验“最后画出来的正文字数 ≥ 录制正文的 95%”，避免 Markdown 语法符造成误报。
+ * 估算 Markdown 正文渲染为页面可见文本后的无空白正文字符串（剥离块级/行内语法标记，不删正文内容）。
+ * 供 E1/E2b/E11/E25 统一复用，避免多处复制剥离逻辑产生漂移。
  */
-export function expectedVisibleMarkdownChars(md) {
+export function expectedVisibleMarkdownText(md) {
   const lines = String(md || "")
     .replace(/\r\n/g, "\n")
     .split("\n");
@@ -42,7 +42,15 @@ export function expectedVisibleMarkdownChars(md) {
     s = s.replace(/\*\*|__|~~|`/g, "").replace(/\|/g, " ");
     kept.push(s);
   }
-  return kept.join("").replace(/\s+/g, "").length;
+  return kept.join("").replace(/\s+/g, "");
+}
+
+/**
+ * 估算 Markdown 正文渲染为页面可见文本后的非空白字符数（剥离块级/行内语法标记，不删正文内容）。
+ * 用于 E1/E2b/E11 同口径核验“最后画出来的正文字数 ≥ 录制正文的 95%”，避免 Markdown 语法符造成误报。
+ */
+export function expectedVisibleMarkdownChars(md) {
+  return expectedVisibleMarkdownText(md).length;
 }
 
 /**
@@ -312,24 +320,25 @@ export const PROBE_SOURCE = `(() => {
     return Math.round(Math.max(0, Math.min(r.width, visibleRightSpan)));
   };
   // 向下剪枝遍历，每个元素仅校验一次样式与包围盒，避免逐文本节点向上回溯祖先链拖慢逐帧采样
-  P.visibleTextNoWs = (root, stopAt = null) => {
-    if (!root || !visible(root, stopAt)) return 0;
-    let total = 0;
+  P.visibleTextString = (root, stopAt = null) => {
+    if (!root || !visible(root, stopAt)) return "";
+    const parts = [];
     const walk = node => {
       for (let child = node.firstChild; child; child = child.nextSibling) {
         if (child.nodeType === 3) {
           const text = (child.data || "").replace(/\\s+/g, "");
-          if (text) total += text.length;
+          if (text) parts.push(text);
         } else if (child.nodeType === 1) {
-          if (child.tagName === "BUTTON" || child.classList.contains("code-block-header") || child.classList.contains("code-block-toolbar")) continue;
+          if (child.tagName === "BUTTON" || child.classList.contains("code-header") || child.classList.contains("code-block-header") || child.classList.contains("code-block-toolbar")) continue;
           if (!isElShown(child)) continue;
           walk(child);
         }
       }
     };
     walk(root);
-    return total;
+    return parts.join("");
   };
+  P.visibleTextNoWs = (root, stopAt = null) => P.visibleTextString(root, stopAt).length;
   P.hasVisibleText = (root, stopAt = null) => {
     if (!root || !visible(root, stopAt)) return false;
     const walk = node => {

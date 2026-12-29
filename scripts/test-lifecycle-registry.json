@@ -3,56 +3,6 @@
   "description": "Elves 机器可读测试与向后兼容代码退役注册表（纳入 Git，联动生产代码、耦合测试、夹具与过时门禁深度清理）。",
   "entries": [
     {
-      "id": "RETIRE-REACT19-MD-BASELINE",
-      "kind": "migration-parity",
-      "owner": "React-19-Phase1",
-      "status": "active",
-      "retireTrigger": {
-        "version": "0.3.0",
-        "orAfterDate": "2027-03-01",
-        "orWhenRemoved": []
-      },
-      "productionTargets": [
-        "apps/elves-workspace/src/engines/markdown/markdownRenderer.ts",
-        "apps/elves-workspace/src/engines/markdown/incrementalEngine.ts"
-      ],
-      "coupledTests": [
-        "scripts/phase1-incremental-markdown.test.mjs#optional-baseline-6072e9be6"
-      ],
-      "coupledFixtures": [
-        "temp/baseline-6072e9be6/assets/harness/markdown-renderer.js",
-        "temp/baseline-6072e9be6/assets/harness/markdown.js",
-        "temp/baseline-6072e9be6/assets/harness/attachments.js"
-      ],
-      "coupledGates": [],
-      "deepCleanAction": "remove_transition_branch_keep_invariants",
-      "notes": "已于 Stage 0 解耦对未入库 temp/baseline-6072e9be6 的 CI 硬依赖；v0.3.0 前移除残留的可选旧基线比对分支，保留全部增量自洽与行为回归断言"
-    },
-    {
-      "id": "RETIRE-REACT19-DIFF-BASELINE",
-      "kind": "migration-parity",
-      "owner": "React-19-Phase1",
-      "status": "active",
-      "retireTrigger": {
-        "version": "0.3.0",
-        "orAfterDate": "2027-03-01",
-        "orWhenRemoved": []
-      },
-      "productionTargets": [
-        "apps/elves-workspace/src/engines/diff/pierreDiff.ts"
-      ],
-      "coupledTests": [
-        "scripts/phase1-diff-and-panel.test.mjs#optional-baseline-6072e9be6"
-      ],
-      "coupledFixtures": [
-        "temp/baseline-6072e9be6/assets/harness/features/quotes/selection.js",
-        "temp/baseline-6072e9be6/assets/harness/core/pane-registry.js"
-      ],
-      "coupledGates": [],
-      "deepCleanAction": "remove_transition_branch_keep_invariants",
-      "notes": "React 19 选区与 Diff 迁移期可选基线对照分支，计划 v0.3.0 前移除"
-    },
-    {
       "id": "RETIRE-V030-LEGACY-IMPORT",
       "kind": "backward-compat",
       "owner": "ARCH-R02",
@@ -75,7 +25,7 @@
       "coupledFixtures": [],
       "coupledGates": [],
       "deepCleanAction": "retire_after_cold_history_batch_migration",
-      "notes": "保留旧 *-session-turns/{id}.json 只读惰性回退，防止 v0.2.0/v0.2.1 已建 harness.db 用户升级后冷历史丢失；须待不删原文件且覆盖 Claude+Antigravity 全部侧文件的幂等批量迁入落盘并验证后再于 v0.3.0 移除"
+      "notes": "已在 v0.2.2 于 storage_upgrade.rs 落地非破坏性、幂等、覆盖 Claude+Antigravity 且兼容已有 harness.db 老用户的安装期冷历史批量迁入器（保留原侧文件）；待 v0.2.2 覆盖升级并核实零残留后于 v0.3.0 移除运行时只读惰性回退"
     }
   ]
 }

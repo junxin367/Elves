@@ -194,7 +194,7 @@ test("队列操作已确认而权威队列读取失败时，下次只补读一�
       requestJson: async path => {
         calls.push(path);
         if (path === "/api/action/removeQueued") return { state: "unknown" };
-        if (path === "/api/receipts/queued") return { state: "completed", result: { ok: true } };
+        if (path === "/api/receipts/queued") return { state: "completed", result: { ok: true, threadId: "a", messageId: "old" } };
         if (calls.length === 3) throw new Error("busy");
         return { queuedMessages: [{ id: "latest" }] };
       },
@@ -232,7 +232,10 @@ test("重连并发核对原发送、审批、排队和压缩回执，404 只读 
         }
         if (path === "/api/receipts/send") throw Object.assign(new Error("missing"), { code: 404 });
         if (path === "/api/read/sendState") return { ...body, confirmed: true, deliveryState: "queued" };
-        if (path === "/api/read/queue") return { queuedMessages: [{ id: "new" }] };
+        if (path === "/api/read/queue") return { threadId: "a", queuedMessages: [{ id: "new" }] };
+        if (path === "/api/read/thread") return { thread: { id: "a", status: "idle", requests: [], queuedMessages: [{ id: "new" }] } };
+        if (path === "/api/read/history") return { threadId: "a", data: [] };
+        if (path === `/api/receipts/${submitted[1]}`) return { state: "completed", result: { ok: true, threadId: "a", messageId: "old" } };
         return { state: "completed", result: { ok: true, compaction: { state: "running" } } };
       },
     },
@@ -244,7 +247,17 @@ test("重连并发核对原发送、审批、排队和压缩回执，404 只读 
   calls.length = 0;
   await Promise.all([bundle.recoverReceipts(), bundle.recoverReceipts()]);
   assert.equal(submitted.length, 3);
-  assert.deepEqual(calls.sort(), ["/api/read/queue", "/api/read/sendState", ...submitted.map(id => `/api/receipts/${id}`), "/api/receipts/send"].sort());
+  assert.deepEqual(
+    calls.sort(),
+    [
+      "/api/read/history",
+      "/api/read/queue",
+      "/api/read/sendState",
+      "/api/read/thread",
+      ...submitted.map(id => `/api/receipts/${id}`),
+      "/api/receipts/send",
+    ].sort(),
+  );
   assert.equal(receiptStore.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "a" })), null);
   assert.equal(threadLiveStore.getState().byThreadId.a.queue.messages[0].id, "new");
   assert.equal(bundle.conversation.getCompactionRecord("a").state, "running");

@@ -168,21 +168,24 @@ export async function finishE27AfterFinishedSwitch({
       // 保留足量 750ms 采样观察窗，覆盖 200ms~600ms 异步对账回包触发的二次重淡
       await sleep(750);
       const samples = await stopSampler(cdp, targetThread);
-      const visibleSamples = samples.filter(x => x[2] > 0);
-      const first = visibleSamples[0];
+      const first = samples[0];
       if (!first || before < 400) {
         reasons.push(`${label}未测到有效切回首帧（后端 ${before} 字，首帧=${Boolean(first)}）`);
-        return { firstChars: 0, before, firstDim: 0, missing: 0 };
+        return { firstChars: 0, before, firstDim: 0, missing: 0, blankFrames: 0 };
       }
+      // 不跳过 x[2] === 0 的空白闪屏帧：一旦目标会话面板已切入，首帧及后续帧均不得出现 rows=0 的空白闪屏。
+      const blankFrames = samples.filter(x => x[2] === 0).length;
       const minExpected = Math.floor(before * 0.75);
       const missing = first[3] < minExpected ? minExpected - first[3] : 0;
       // 验收修复（Carbon #13）：除切回首帧必须 0 半透明外，紧邻第 2~3 帧若突发 >60 字半透明（超过新到达增量）同样计为重淡
-      const followBurstDim = visibleSamples.slice(1, 3).reduce((max, x) => Math.max(max, x[4] > 60 ? x[4] : 0), 0);
+      const followBurstDim = samples.slice(1, 3).reduce((max, x) => Math.max(max, x[4] > 60 ? x[4] : 0), 0);
       const refadeDim = Math.max(first[4], followBurstDim);
-      if (missing > 0 || refadeDim > 0) {
-        details.push(`${label}：切回首帧 ${first[3]} 字（后端约 ${before} 字），半透明 ${first[4]} 字（次帧突发 ${followBurstDim} 字）`);
+      if (missing > 0 || refadeDim > 0 || blankFrames > 0) {
+        details.push(
+          `${label}：切回首帧 ${first[3]} 字（rows=${first[2]}，空白 ${blankFrames} 帧，后端约 ${before} 字），半透明 ${first[4]} 字（次帧突发 ${followBurstDim} 字）`,
+        );
       }
-      return { firstChars: first[3], before, firstDim: refadeDim, missing };
+      return { firstChars: first[3], before, firstDim: refadeDim, missing, blankFrames };
     } finally {
       st.stop();
     }
@@ -237,10 +240,11 @@ export async function finishE27AfterFinishedSwitch({
   const errors = await cdp.eval("window.__ux.errors");
   const maxRefadeChars = Math.max(doneMaxDim, sw1.firstDim, sw5.firstDim);
   const maxFirstFrameMissing = Math.max(sw1.missing, sw5.missing);
+  const totalBlankFrames = (sw1.blankFrames ?? 0) + (sw5.blankFrames ?? 0);
   const limRefade = limits["E27.switchRefadeChars"] ?? 0;
   const limMissing = limits["E27.switchFirstFrameMissing"] ?? 0;
   const limBgDrop = limits["E27.bgVisibleDropChars"] ?? 0;
-  const passed = reasons.length === 0 && maxRefadeChars <= limRefade && maxFirstFrameMissing <= limMissing && bgDrop <= limBgDrop;
+  const passed = reasons.length === 0 && totalBlankFrames === 0 && maxRefadeChars <= limRefade && maxFirstFrameMissing <= limMissing && bgDrop <= limBgDrop;
 
   return makeCheckResult({
     id: "E27",
@@ -259,8 +263,10 @@ export async function finishE27AfterFinishedSwitch({
       doneMaxDim,
       sw1FirstChars: sw1.firstChars,
       sw1FirstDim: sw1.firstDim,
+      sw1BlankFrames: sw1.blankFrames ?? 0,
       sw5FirstChars: sw5.firstChars,
       sw5FirstDim: sw5.firstDim,
+      sw5BlankFrames: sw5.blankFrames ?? 0,
       bgBefore,
       bgMin,
       bgDrop,
@@ -270,7 +276,7 @@ export async function finishE27AfterFinishedSwitch({
       switchFirstFrameMissing: limMissing,
       bgVisibleDropChars: limBgDrop,
     },
-    summary: `写完切回半透明 ${doneMaxDim} 字，输出切 1/5 会话首帧 ${sw1.firstChars}/${sw5.firstChars} 字（半透明 ${sw1.firstDim}/${sw5.firstDim}），切后台 ${bgBefore}→${bgMin} 字（上限 0/0/0）`,
+    summary: `写完切回半透明 ${doneMaxDim} 字，输出切 1/5 会话首帧 ${sw1.firstChars}/${sw5.firstChars} 字（空白 ${sw1.blankFrames ?? 0}/${sw5.blankFrames ?? 0} 帧，半透明 ${sw1.firstDim}/${sw5.firstDim}），切后台 ${bgBefore}→${bgMin} 字（上限 0/0/0）`,
     details,
     rerunCmd: "npm run experience:check -- --only E27",
   });

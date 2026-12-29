@@ -9,6 +9,7 @@ import "./harness-test-safety.mjs";
 import { browserNetworkAvailable, createStreamNetworkGuard, notifyStreamOnlineIfNotGuarded, usesLoopbackTransport } from "../assets/harness/channels.js";
 import { ACTION_GUARD_CODES, canQueueMessage, canScheduleMessage, canSendMessage, evaluateComposerGuards } from "../assets/harness/core/action-guards.js";
 import { ensureTsExtResolveHook } from "./fixtures/logic-parity-test-helpers.mjs";
+import { extractBalancedBraceBlock, jsxNameOf, parseTsxFile, stripJavaComments, stripModuleSyntaxWithAst, walkAst } from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -2187,14 +2188,35 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     },
   );
 
-  // 4) P0-1: 静态验证 Android NotificationStreamClient.backoff() 绝不在 synchronized (this) 块内调用 callback.active()
-  const backoffMatch = notificationStreamClientSource.match(/private boolean backoff\(long delay, int observedEpoch\)\s*\{[\s\S]*?\n    \}/);
-  assert.ok(backoffMatch, "必须存在带 observedEpoch 的 backoff 方法");
-  const syncBlockMatch = backoffMatch[0].match(/synchronized\s*\(this\)\s*\{([\s\S]*?)\n        \}/);
-  assert.ok(syncBlockMatch, "backoff 必须包含 synchronized (this) 块");
-  const syncCodeWithoutComments = syncBlockMatch[1].replace(/\/\/.*$/gm, "");
-  assert.doesNotMatch(syncCodeWithoutComments, /callback\.active\(/, "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁");
-  assert.match(backoffMatch[0], /return !closed && callback\.active\(\);/, "callback.active() 必须在同步块外调用");
+  // 4) P0-1: 复用单遍词法去注释与字面量掩码工具解析 Android NotificationStreamClient.backoff()，
+  //    严禁在任意 synchronized (this) 块内调用 callback.active()（免疫缩进、块注释与字符串含 `}` 截断）
+  const javaClean = stripJavaComments(notificationStreamClientSource);
+  const javaMasked = stripJavaComments(notificationStreamClientSource, { maskLiterals: true });
+  const backoffSig = /private\s+boolean\s+backoff\s*\(\s*long\s+\w+\s*,\s*int\s+observedEpoch\s*\)\s*\{/.exec(javaMasked);
+  assert.ok(backoffSig, "必须存在带 observedEpoch 的 backoff 方法");
+  const backoffBlock = extractBalancedBraceBlock(javaClean, javaMasked, backoffSig.index + backoffSig[0].length - 1);
+  assert.ok(backoffBlock, "backoff 方法大括号必须闭合");
+  const backoffInnerClean = backoffBlock.body.slice(1, -1);
+  const backoffInnerMasked = backoffBlock.maskedBody.slice(1, -1);
+  const syncBlocks = [];
+  const syncRe = /synchronized\s*\(\s*this\s*\)\s*\{/g;
+  let syncMatch;
+  let outsideSyncMasked = "";
+  let cursor = 0;
+  while ((syncMatch = syncRe.exec(backoffInnerMasked)) !== null) {
+    const inner = extractBalancedBraceBlock(backoffInnerClean, backoffInnerMasked, syncMatch.index + syncMatch[0].length - 1);
+    assert.ok(inner, "backoff 内 synchronized (this) 大括号必须闭合");
+    syncBlocks.push(inner.maskedBody);
+    outsideSyncMasked += backoffInnerMasked.slice(cursor, syncMatch.index);
+    cursor = inner.endIndex;
+    syncRe.lastIndex = inner.endIndex;
+  }
+  outsideSyncMasked += backoffInnerMasked.slice(cursor);
+  assert.ok(syncBlocks.length >= 1, "backoff 必须包含 synchronized (this) 块");
+  for (const blockBody of syncBlocks) {
+    assert.doesNotMatch(blockBody, /callback\s*\.\s*active\s*\(/, "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁");
+  }
+  assert.match(outsideSyncMasked, /return\s+!\s*closed\s*&&\s*callback\s*\.\s*active\s*\(\s*\)\s*;/, "callback.active() 必须在同步块外调用");
 });
 
 test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败补拉重连、原生保护窗防滞后 offline 与旧 HTTP 反杀、退后台保留权威在线、Worker 防 2N 握手自杀、15s 轮询校准与 explicitOnlineOverride 防粘滞", async () => {
@@ -6116,15 +6138,18 @@ test("[LP-0184] C2-1112/1120/1122/1123/1125：SettingRow 非 label 容器、调�
   const connState = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/connection-state.ts");
 
   // 1) C2-1112：SettingRow 外层容器严格使用非交互 <div> 而非 <label>，避免点击标题或空白区误触开关
+  // 复用共享 AST stripModuleSyntaxWithAst 剥离模块语法，并保留 evaluateVirtualModuleCode 的 sourceURL 供 Stage 3A 归因 SettingRow.tsx
   const settingRowRel = "apps/elves-workspace/src/pages/settings/shared/SettingRow.tsx";
   const transformedRow = await transformTsxFileClassic(REPO_ROOT, settingRowRel);
-  const rowBody = transformedRow.code.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "").replace(/\bexport\s+(?=function|const|class)/g, "");
+  const { code: rowBody, exported: rowExported } = stripModuleSyntaxWithAst(transformedRow.code, resolve(REPO_ROOT, settingRowRel));
+  const settingRowLocal = rowExported.get("SettingRow");
+  assert.ok(settingRowLocal, "SettingRow.tsx 必须导出 SettingRow");
   const h = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
   const settingRowExports = evaluateVirtualModuleCode(
     resolve(REPO_ROOT, settingRowRel),
     { __h: h, __Frag: Symbol("Fragment"), Button: Symbol("Button"), cn: (...parts) => parts.filter(Boolean).join(" ") },
     rowBody,
-    "{ SettingRow }",
+    `{ SettingRow: ${settingRowLocal} }`,
   );
   const collectTags = (node, acc = []) => {
     if (!node || typeof node !== "object") return acc;
@@ -6147,10 +6172,41 @@ test("[LP-0184] C2-1112/1120/1122/1123/1125：SettingRow 非 label 容器、调�
     control: h("input", { id: "custom-url" }),
   });
   assert.equal(inputRowTree.type, "div", "即使传入 htmlFor，SettingRow 外层整行容器仍必须是 div 而非 label");
-  const permSrc = await readFile(resolve(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx"), "utf8");
-  const namingSrc = await readFile(resolve(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/ConversationNamingSection.tsx"), "utf8");
-  assert.doesNotMatch(permSrc, /<label[^>]*>\s*<SettingRow/, "权限设置页不得用 label 包裹 SettingRow");
-  assert.doesNotMatch(namingSrc, /<label[^>]*>\s*<SettingRow/, "会话命名设置页不得用 label 包裹 SettingRow");
+  const hasLabelWrappingSettingRow = filePath => {
+    const ast = parseTsxFile(filePath);
+    let found = false;
+    const inspect = (node, insideLabel) => {
+      if (found || !node || typeof node !== "object") return;
+      if (node.type === "JSXElement") {
+        const tag = jsxNameOf(node.openingElement?.name);
+        if (insideLabel && tag === "SettingRow") {
+          found = true;
+          return;
+        }
+        const nextInside = insideLabel || tag === "label";
+        for (const child of node.children || []) inspect(child, nextInside);
+        return;
+      }
+      walkAst(node, child => {
+        if (child !== node && child.type === "JSXElement") {
+          inspect(child, insideLabel);
+          return false;
+        }
+      });
+    };
+    inspect(ast.program, false);
+    return found;
+  };
+  assert.equal(
+    hasLabelWrappingSettingRow(resolve(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx")),
+    false,
+    "权限设置页不得用 label 包裹 SettingRow",
+  );
+  assert.equal(
+    hasLabelWrappingSettingRow(resolve(REPO_ROOT, "apps/elves-workspace/src/pages/settings/agents/ConversationNamingSection.tsx")),
+    false,
+    "会话命名设置页不得用 label 包裹 SettingRow",
+  );
 
   // 2) C2-1120 & C2-1122：调度器同参去重隔离取消、P0 抢占/P2 让路/辅助并发 <=2 与 setReadOverWsBridge 注册撤销
   scheduler.resetRequestSchedulerForTests();

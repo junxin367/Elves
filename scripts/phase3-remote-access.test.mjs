@@ -5,6 +5,25 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import {
+  collectStaticStrings,
+  findAstNodes,
+  findCalls,
+  findJsxOpenings,
+  getExportedNames,
+  getImportSources,
+  getJsxAttr,
+  getJsxClassTokens,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  getPropertyKeyName,
+  getStaticStringValue,
+  parseTsxFile,
+  stripModuleSyntaxWithAst,
+  unwrapTsExpr,
+} from "./harness-ast.mjs";
+import { createMinimalReactHookRunner, createWorkspaceSsrLoader, evaluateVirtualModuleCode } from "./fixtures/logic-parity-test-helpers.mjs";
 
 const model = await importWorkspaceModule("apps/elves-workspace/src/pages/remote-access/remoteAccessModel.ts");
 
@@ -37,6 +56,29 @@ const {
   validateRemoteAccessFieldErrors,
   validateRemoteAccessSettings,
 } = model;
+
+function saveGlobalProps(...keys) {
+  const saved = keys.map(key => ({
+    key,
+    hadOwn: Object.prototype.hasOwnProperty.call(globalThis, key),
+    desc: Object.getOwnPropertyDescriptor(globalThis, key),
+  }));
+  return () => {
+    for (const { key, hadOwn, desc } of saved) {
+      if (!hadOwn) delete globalThis[key];
+      else if (desc) Object.defineProperty(globalThis, key, desc);
+    }
+  };
+}
+
+const sharedRemoteAccessSsrLoader = createWorkspaceSsrLoader(REPO_ROOT);
+let sharedRemoteAccessSsrPromise = null;
+async function getSharedRemoteAccessSsrServer() {
+  if (!sharedRemoteAccessSsrPromise) {
+    sharedRemoteAccessSsrPromise = sharedRemoteAccessSsrLoader.getSsr();
+  }
+  return sharedRemoteAccessSsrPromise;
+}
 
 function makeSettings(overrides = {}) {
   return {
@@ -338,109 +380,344 @@ test("状态徽章映射、轮询频率判定与格式化辅助函数", () => {
   assert.equal(formatRemoteTimeOnly(sampleMs), "09:05:07");
 });
 
-test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语且严守本机边界", () => {
+test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语且严守本机边界", async () => {
   const pageDir = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access");
-  const pageSource = readFileSync(path.join(pageDir, "RemoteAccessPage.tsx"), "utf8");
-  const coreSource = readFileSync(path.join(pageDir, "CoreConfigCard.tsx"), "utf8");
-  const primarySource = readFileSync(path.join(pageDir, "PrimaryTunnelCard.tsx"), "utf8");
-  const skeletonSource = readFileSync(path.join(pageDir, "RemoteAccessSkeleton.tsx"), "utf8");
-  const stylesSource = readFileSync(path.join(pageDir, "remoteAccessStyles.ts"), "utf8");
-  const ngrokSource = readFileSync(path.join(pageDir, "NgrokSecondaryCard.tsx"), "utf8");
-  const devicesSource = readFileSync(path.join(pageDir, "AuthorizedDevicesCard.tsx"), "utf8");
-  const indexSource = readFileSync(path.join(pageDir, "index.ts"), "utf8");
+  const pageAst = parseTsxFile(path.join(pageDir, "RemoteAccessPage.tsx"));
+  const coreAst = parseTsxFile(path.join(pageDir, "CoreConfigCard.tsx"));
+  const primaryAst = parseTsxFile(path.join(pageDir, "PrimaryTunnelCard.tsx"));
+  const skeletonAst = parseTsxFile(path.join(pageDir, "RemoteAccessSkeleton.tsx"));
+  const stylesAst = parseTsxFile(path.join(pageDir, "remoteAccessStyles.ts"));
+  const ngrokAst = parseTsxFile(path.join(pageDir, "NgrokSecondaryCard.tsx"));
+  const devicesAst = parseTsxFile(path.join(pageDir, "AuthorizedDevicesCard.tsx"));
+  const indexAst = parseTsxFile(path.join(pageDir, "index.ts"));
+  const modelAst = parseTsxFile(path.join(pageDir, "remoteAccessModel.ts"));
+  const stateAst = parseTsxFile(path.join(pageDir, "useRemoteAccessState.ts"));
+  const actionsAst = parseTsxFile(path.join(pageDir, "useRemoteAccessActions.ts"));
+  const inputAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx"));
 
-  assert.match(pageSource, /max-w-\[1000px\]/, "页面主内容区须为 1000px 居中容器");
-  assert.match(pageSource, /<StateBlock[\s\S]*kind="permission"/, '非本机端须展示 StateBlock(kind="permission")');
-  assert.match(pageSource, /<RevalidatingContainer/, "刷新期须通过 RevalidatingContainer 保留内容并显示顶部扫描线");
-  assert.match(pageSource, /<ConfirmDialog/, "危险/敏感操作须经 ConfirmDialog 二次确认");
-  assert.match(coreSource, /远程会话网页/, "分区 1 标题须与基线一致为「远程会话网页」");
-  assert.doesNotMatch(coreSource, /settings\.enabled\s*\?\s*"已启用"/, "远程会话网页总开关旁不得显示「已启用/已停用」文字");
-  assert.doesNotMatch(coreSource, /expiryEnabled\s*\?\s*"已开启"/, "设备授权有效期开关旁不得显示「已开启/已关闭」文字");
-  assert.match(coreSource, /type="number"/, "设备有效期开启态须对齐基线使用纯数字输入框（无重复“小时”后缀）");
-  assert.match(coreSource, /长期有效/, "设备有效期关闭态输入框与说明须对齐基线「长期有效」");
-  assert.equal(coreSource.includes("只读模式"), false, "超范围清理：远程会话页不得渲染线上没有的只读模式开关");
-  assert.equal(coreSource.includes("允许远程审批"), false, "超范围清理：远程会话页不得渲染线上没有的允许远程审批开关");
-  assert.match(primarySource, /公网入口/, "分区 2 标题须与基线一致为「公网入口」");
-  assert.match(primarySource, /PrimaryProviderTabs/, "公网主链路须对齐基线使用下划线 Tab + / 分隔符（PrimaryProviderTabs）切换 frp / zrok");
-  assert.match(primarySource, /⚡️推荐/, "frp 标签徽章须对齐基线为「⚡️推荐」");
-  assert.match(primarySource, /测试访问/, "zrok 测试按钮文案须对齐基线为「测试访问」");
-  const frpIdx = primarySource.indexOf('value: "frp"');
-  const zrokIdx = primarySource.indexOf('value: "zrok"');
-  assert.ok(frpIdx > 0 && zrokIdx > frpIdx, "公网主链路 Segmented 顺序必须为 frp 在前、zrok 在后");
-  assert.match(ngrokSource, /aria-label="启用 ngrok 第二线路"/, "ngrok 区块须提供启用开关");
-  assert.doesNotMatch(ngrokSource, /ngrokEnabled\s*\?\s*"已启用"/, "ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
-  assert.equal(ngrokSource.includes("publicUrl"), false, "后端不存在 ngrok.publicUrl，前端不得展示虚假第二线路入口");
-  assert.match(pageSource, /secondarySlot=\{\s*<NgrokSecondaryCard/, "RemoteAccessPage 须把 NgrokSecondaryCard 通过 secondarySlot 传入分区 2");
-  assert.match(primarySource, /editingPrimary === "zrok" \? secondarySlot : null/, "ngrok 第二线路须在分区 2 选中 zrok 时作为内嵌槽位渲染");
-  assert.equal(pageSource.includes("loadedFrpTokenRef.current"), false, "render 期不得读取 loadedFrpTokenRef.current");
-  assert.equal(pageSource.includes("loadedNgrokTokenRef.current"), false, "render 期不得读取 loadedNgrokTokenRef.current");
-  assert.equal(pageSource.includes("currentDeviceId"), false, "超范围清理：RemoteAccessPage 不得保留 currentDeviceId 属性");
-  assert.match(pageSource, /onRequestGenerateKey=\{\(\) => void actions\.executeGenerateKey\(\)\}/, "生成随机访问密钥应直接填入待保存框，无需先弹确认弹窗");
+  // 1) 通过真实 SSR 渲染核验非本机权限边界、核心分区标题、无多余开关文字、纯数字有效期输入与空设备文案
+  {
+    const [server, React, { renderToStaticMarkup }] = await Promise.all([getSharedRemoteAccessSsrServer(), import("react"), import("react-dom/server")]);
+    const [pageMod, coreMod, primaryMod, ngrokMod, devicesMod, uiMod] = await Promise.all([
+      server.ssrLoadModule("/src/pages/remote-access/RemoteAccessPage.tsx"),
+      server.ssrLoadModule("/src/pages/remote-access/CoreConfigCard.tsx"),
+      server.ssrLoadModule("/src/pages/remote-access/PrimaryTunnelCard.tsx"),
+      server.ssrLoadModule("/src/pages/remote-access/NgrokSecondaryCard.tsx"),
+      server.ssrLoadModule("/src/pages/remote-access/AuthorizedDevicesCard.tsx"),
+      server.ssrLoadModule("@elves/ui"),
+    ]);
 
-  const modelSource = readFileSync(path.join(pageDir, "remoteAccessModel.ts"), "utf8");
-  const stateSource = readFileSync(path.join(pageDir, "useRemoteAccessState.ts"), "utf8");
-  const actionsSource = readFileSync(path.join(pageDir, "useRemoteAccessActions.ts"), "utf8");
-  assert.match(modelSource, /assets\/harness\/format\.js/, "时间格式化必须复用 assets/harness/format.js 真源");
-  assert.match(stateSource, /requestSeqRef/, "须用单调 requestSeqRef 防旧轮询快照覆盖最新写回");
-  assert.match(stateSource, /pendingRefreshRef/, "须用 pendingRefreshRef 确保写后刷新绝不静默丢弃");
-  assert.match(
-    stateSource,
-    /if\s*\(refreshingRef\.current\)\s*\{[\s\S]*?requestSeqRef\.current\s*\+=\s*1;[\s\S]*?pendingRefreshRef\.current\s*=/,
-    "R2-A P2-1：排队 pendingRefreshRef 时必须同步递增 requestSeqRef 作废在途旧轮询",
+    const deniedHtml = renderToStaticMarkup(React.createElement(pageMod.RemoteAccessPage, { isDesktopClient: false, disablePolling: true }));
+    assert.match(deniedHtml, /仅限 Elves 本机工作区使用/, '非本机端须展示 StateBlock(kind="permission")');
+    assert.match(deniedHtml, /max-w-\[1000px\]/, "页面主内容区须为 1000px 居中容器");
+
+    const assertNoCoreSwitchLabels = (html, stateLabel) => {
+      assert.equal(html.includes("已启用"), false, `${stateLabel}：远程会话网页总开关旁不得显示「已启用/已停用」文字`);
+      assert.equal(html.includes("已停用"), false, `${stateLabel}：远程会话网页总开关旁不得显示「已启用/已停用」文字`);
+      assert.equal(html.includes("已开启"), false, `${stateLabel}：设备授权有效期开关旁不得显示「已开启/已关闭」文字`);
+      assert.equal(html.includes("已关闭"), false, `${stateLabel}：设备授权有效期开关旁不得显示「已开启/已关闭」文字`);
+    };
+    const makeCoreCardProps = (settingsOverrides, expiryText = "") => ({
+      settings: makeSettings(settingsOverrides),
+      portText: "45222",
+      expiryText,
+      fieldErrors: {},
+      serviceError: null,
+      busy: false,
+      activeAction: "",
+      onToggleWebService: () => {},
+      onSaveServiceSettings: () => {},
+      onBindHostChange: () => {},
+      onPortTextChange: () => {},
+      onExpiryEnabledChange: () => {},
+      onExpiryTextChange: () => {},
+    });
+
+    const coreDisabledHtml = renderToStaticMarkup(
+      React.createElement(coreMod.CoreConfigCard, makeCoreCardProps({ enabled: false, deviceSessionHours: 0 }, "")),
+    );
+    assertNoCoreSwitchLabels(coreDisabledHtml, "CoreConfigCard(enabled=false,deviceSessionHours=0)");
+
+    const coreOffHtml = renderToStaticMarkup(React.createElement(coreMod.CoreConfigCard, makeCoreCardProps({ enabled: true, deviceSessionHours: 0 }, "")));
+    assert.match(coreOffHtml, /远程会话网页/, "分区 1 标题须与基线一致为「远程会话网页」");
+    assert.match(coreOffHtml, /长期有效/, "设备有效期关闭态输入框与说明须对齐基线「长期有效」");
+    assertNoCoreSwitchLabels(coreOffHtml, "CoreConfigCard(enabled=true,deviceSessionHours=0)");
+    assert.equal(coreOffHtml.includes("只读模式"), false, "超范围清理：远程会话页不得渲染线上没有的只读模式开关");
+    assert.equal(coreOffHtml.includes("允许远程审批"), false, "超范围清理：远程会话页不得渲染线上没有的允许远程审批开关");
+
+    const coreOnHtml = renderToStaticMarkup(React.createElement(coreMod.CoreConfigCard, makeCoreCardProps({ enabled: true, deviceSessionHours: 24 }, "24")));
+    assertNoCoreSwitchLabels(coreOnHtml, "CoreConfigCard(enabled=true,deviceSessionHours=24)");
+    assert.match(coreOnHtml, /id="remote-expiry"[^>]*type="number"/, "设备有效期开启态须对齐基线使用纯数字输入框");
+
+    const makePrimaryProps = editingPrimary => ({
+      settings: makeSettings({ enabled: true }),
+      serviceConnected: true,
+      serviceRunning: true,
+      statusOk: true,
+      zrok: { state: "ready", installed: true, bound: true, fixedName: "elves-demo" },
+      primary: { provider: "frp", frp: { state: "ready", config: DEFAULT_FRP_CONFIG } },
+      editingPrimary,
+      onEditingPrimaryChange: () => {},
+      busy: false,
+      activeAction: "",
+      primaryOperation: null,
+      primaryFeedback: null,
+      openingDirectory: false,
+      frpConfig: DEFAULT_FRP_CONFIG,
+      customPublicOrigin: false,
+      frpToken: "tok",
+      loadedFrpToken: "tok",
+      frpTokenVisible: false,
+      onFrpConfigChange: () => {},
+      onFrpTokenChange: () => {},
+      onFrpTokenVisibleChange: () => {},
+      zrokValue: "",
+      fixedNameValue: "elves-demo",
+      onZrokValueChange: () => {},
+      onFixedNameChange: () => {},
+      onZrokAction: () => {},
+      onTestZrokUrl: () => {},
+      onExecutePrimary: () => {},
+      onOpenFrpDirectory: () => {},
+      onCopyText: () => {},
+      secondarySlot: React.createElement("div", { "data-testid": "ngrok-slot-probe" }, "ngrok-slot"),
+    });
+    const frpHtml = renderToStaticMarkup(React.createElement(primaryMod.PrimaryTunnelCard, makePrimaryProps("frp")));
+    const zrokHtml = renderToStaticMarkup(React.createElement(primaryMod.PrimaryTunnelCard, makePrimaryProps("zrok")));
+    assert.match(frpHtml, /公网入口/, "分区 2 标题须与基线一致为「公网入口」");
+    assert.match(frpHtml, /⚡️推荐/, "frp 标签徽章须对齐基线为「⚡️推荐」");
+    assert.match(frpHtml, /<strong>frp程序会被误杀需要自行加白<\/strong>/, "UIP-0053：frp 说明语 strong 须不带 text-fg 以继承 --muted");
+    assert.equal(frpHtml.includes("ngrok-slot-probe"), false, "frp 标签下不得渲染 ngrok 第二线路槽位");
+    assert.match(zrokHtml, /测试访问/, "zrok 测试按钮文案须对齐基线为「测试访问」");
+    assert.match(zrokHtml, /<strong>ngrok 第二线路<\/strong>/, "UIP-0053：zrok 说明语 strong 须不带 text-fg 以继承 --muted");
+    assert.match(zrokHtml, /data-testid="ngrok-slot-probe"/, "ngrok 第二线路须在分区 2 选中 zrok 时作为内嵌槽位渲染");
+
+    const makeNgrokProps = ngrokEnabled => ({
+      webEnabled: true,
+      ngrokEnabled,
+      ngrokStatus: { configured: true, state: "ready" },
+      ngrokToken: "",
+      ngrokTokenConfigured: true,
+      loadedNgrokToken: "tok",
+      ngrokTokenVisible: false,
+      busy: false,
+      activeAction: "",
+      onToggleNgrok: () => {},
+      onNgrokTokenChange: () => {},
+      onNgrokTokenVisibleChange: () => {},
+      onSaveNgrokToken: () => {},
+      onCopyText: () => {},
+    });
+    const ngrokOnHtml = renderToStaticMarkup(React.createElement(ngrokMod.NgrokSecondaryCard, makeNgrokProps(true)));
+    assert.match(ngrokOnHtml, /aria-label="启用 ngrok 第二线路"/, "ngrok 区块须提供启用开关");
+    assert.equal(ngrokOnHtml.includes("已启用"), false, "ngrokEnabled=true：ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
+    assert.equal(ngrokOnHtml.includes("已停用"), false, "ngrokEnabled=true：ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
+
+    const ngrokOffHtml = renderToStaticMarkup(React.createElement(ngrokMod.NgrokSecondaryCard, makeNgrokProps(false)));
+    assert.match(ngrokOffHtml, /aria-label="启用 ngrok 第二线路"/, "ngrok 关闭态仍须保留启用开关");
+    assert.equal(ngrokOffHtml.includes("已启用"), false, "ngrokEnabled=false：ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
+    assert.equal(ngrokOffHtml.includes("已停用"), false, "ngrokEnabled=false：ngrok 第二线路开关旁不得显示「已启用/已停用」文字");
+
+    const devicesHtml = renderToStaticMarkup(
+      React.createElement(devicesMod.AuthorizedDevicesCard, {
+        credentials: { status: "ok", accessKeyConfigured: true, key: "12345678" },
+        loginLocked: false,
+        keyValue: "12345678",
+        keyDirty: false,
+        keyVisible: false,
+        devices: [],
+        busy: false,
+        activeAction: "",
+        onKeyValueChange: () => {},
+        onKeyVisibleChange: () => {},
+        onCopyKey: () => {},
+        onRequestGenerateKey: () => {},
+        onRequestSaveKey: () => {},
+        onRequestRevokeDevice: () => {},
+      }),
+    );
+    assert.match(devicesHtml, /访问密钥与设备授权/, "分区 3 标题须合并访问密钥与设备授权");
+    assert.match(devicesHtml, /设置访问密钥/, "分区 3 须包含访问密钥区块");
+    assert.match(devicesHtml, /aria-label="生成随机访问密钥"/, "密钥生成按钮无障碍标签须对齐基线");
+    assert.match(devicesHtml, /尚无已授权设备。/, "空设备列表文案须对齐基线");
+    assert.equal(devicesHtml.includes("撤销全部其他设备"), false, "超范围清理：设备列表不得包含线上没有的批量撤销操作");
+
+    const inputHtml = renderToStaticMarkup(React.createElement(uiMod.Input, { type: "text" }));
+    assert.match(inputHtml, /\bborder-line\b/, "UIP-0057：公共 Input 须渲染 border-line");
+    assert.match(inputHtml, /\bpy-0\b/, "UIP-0057：公共 Input 须渲染 py-0 消除 UA 默认上下 1px 内边距");
+    assert.match(inputHtml, /\bleading-\[1\.4\]/, "UIP-0058：公共 Input md 档位须保留未被 tailwind-merge 剥离的 leading-[1.4]");
+  }
+
+  // 2) AST 结构与本机边界核验（替代跨行/空白敏感正则）
+  const pageStateBlocks = findJsxOpenings(pageAst.program, "StateBlock");
+  assert.ok(
+    pageStateBlocks.some(el => getJsxStaticAttrText(el, "kind") === "permission"),
+    '非本机端须展示 StateBlock(kind="permission")',
   );
-  assert.match(stateSource, /useState<string \| undefined>\(undefined\)/, "loadedFrpToken 须为 React state");
-  assert.match(stateSource, /useState<string \| null>\(null\)/, "loadedNgrokToken 须为 React state");
-  assert.match(actionsSource, /refs\.frpTokenDirtyRef\.current\s*=\s*false;/, "R2-A P2-2：保存 FRP 成功后必须清除 frpTokenDirtyRef 为 false");
-  assert.doesNotMatch(
-    actionsSource,
-    /saveFrp\([\s\S]{0,300}frpTokenDirtyRef\.current\s*=\s*true/,
-    "保存 FRP 成功后严禁将 frpTokenDirtyRef 设为 true 锁死后续同步",
+  assert.ok(findJsxOpenings(pageAst.program, "RevalidatingContainer").length >= 1, "刷新期须通过 RevalidatingContainer 保留内容并显示顶部扫描线");
+  assert.ok(findJsxOpenings(pageAst.program, "ConfirmDialog").length >= 1, "危险/敏感操作须经 ConfirmDialog 二次确认");
+  assert.ok(
+    findJsxOpenings(pageAst.program, "div").some(el => getJsxStaticAttrText(el, "data-testid") === "remote-access-error-banner"),
+    "已有状态快照但刷新返回错误时须展示明确错误横幅",
   );
-  assert.match(actionsSource, /FRP 主链路配置已保存/);
-  assert.match(actionsSource, /FRP 候选配置已保存/);
+  const pagePrimaryTag = findJsxOpenings(pageAst.program, "PrimaryTunnelCard")[0];
+  const secondarySlotAttr = getJsxAttr(pagePrimaryTag, "secondarySlot");
+  assert.ok(
+    secondarySlotAttr?.value?.type === "JSXExpressionContainer" && findJsxOpenings(secondarySlotAttr.value.expression, "NgrokSecondaryCard").length === 1,
+    "RemoteAccessPage 须把 NgrokSecondaryCard 通过 secondarySlot 传入分区 2",
+  );
+  const pageDevicesTag = findJsxOpenings(pageAst.program, "AuthorizedDevicesCard")[0];
+  const onGenAttr = getJsxAttr(pageDevicesTag, "onRequestGenerateKey");
+  assert.ok(
+    onGenAttr?.value?.type === "JSXExpressionContainer" && findCalls(onGenAttr.value.expression, p => p === "actions.executeGenerateKey").length === 1,
+    "生成随机访问密钥应直接填入待保存框，无需先弹确认弹窗",
+  );
+  assert.equal(
+    findAstNodes(pageAst.program, n => n.type === "MemberExpression" && ["loadedFrpTokenRef.current", "loadedNgrokTokenRef.current"].includes(getMemberPath(n)))
+      .length,
+    0,
+    "render 期不得读取 loadedFrpTokenRef.current / loadedNgrokTokenRef.current",
+  );
+  assert.equal(
+    findAstNodes(pageAst.program, n => n.type === "Identifier" && n.name === "currentDeviceId").length,
+    0,
+    "超范围清理：RemoteAccessPage 不得保留 currentDeviceId 属性",
+  );
 
-  assert.match(devicesSource, /访问密钥与设备授权/, "分区 3 标题须合并访问密钥与设备授权");
-  assert.match(devicesSource, /设置访问密钥/, "分区 3 须包含访问密钥区块");
-  assert.match(devicesSource, /const trimmedKey = keyValue\.trim\(\)/, "访问密钥实时校验须对 keyValue.trim() 统一校验");
-  assert.match(devicesSource, /aria-label="生成随机访问密钥"/, "密钥生成按钮无障碍标签须对齐基线");
-  assert.match(devicesSource, /尚无已授权设备。/, "空设备列表文案须对齐基线");
-  assert.equal(devicesSource.includes("撤销全部其他设备"), false, "超范围清理：设备列表不得包含线上没有的批量撤销操作");
-  assert.match(indexSource, /export \{ RemoteAccessPage/, "index.ts 须统一导出 RemoteAccessPage");
+  // CoreConfigCard：保存按钮仅按独立 activeAction === "saveService" 显示 Loading
+  const saveServiceBtn = findJsxOpenings(coreAst.program, "Button").find(el => getJsxStaticAttrText(el, "aria-label") === "保存并应用远程会话设置");
+  const saveLoadingExpr = unwrapTsExpr(getJsxAttr(saveServiceBtn, "loading")?.value?.expression);
+  assert.ok(
+    saveLoadingExpr?.type === "BinaryExpression" &&
+      saveLoadingExpr.operator === "===" &&
+      getMemberPath(saveLoadingExpr.left) === "activeAction" &&
+      getStaticStringValue(saveLoadingExpr.right) === "saveService",
+    "保存远程会话设置须按独立 activeAction 隔离按钮锁宽 Loading",
+  );
 
-  // Wave 1A P0/P1 修复守卫：FRP 独立草稿聚焦保护、expiryText 回滚、错误隔离与不确定下载动画（对齐 14-skeleton-scheduled-redesign）
-  assert.match(primarySource, /originFocused/, "FRP 固定公网地址输入框必须具备聚焦态保护以允许全选清空重输");
-  assert.match(primarySource, /elves-download-indeterminate/, "未知 totalBytes 的下载进度条须启用平滑不确定动画");
-  assert.match(actionsSource, /previousExpiryText/, "保存设置失败回滚时须同步恢复 expiryText");
-  assert.match(coreSource, /activeAction === "saveService"/, "保存远程会话设置须按独立 activeAction 隔离按钮锁宽 Loading");
-  assert.match(stateSource, /function isAbortError\(/, "AbortError 判定须宽泛兼容非 DOMException 实例");
-  assert.match(pageSource, /data-testid="remote-access-error-banner"/, "已有状态快照但刷新返回错误时须展示明确错误横幅");
+  // PrimaryTunnelCard：主链路 Tab 顺序、样式与聚焦态保护
+  const tabsDecl = findAstNodes(
+    primaryAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "PRIMARY_PROVIDER_TABS",
+  )[0];
+  const tabsArray = unwrapTsExpr(tabsDecl?.init);
+  assert.deepEqual(
+    tabsArray?.elements?.map(el => getStaticStringValue(getObjProp(el, "value")?.value)),
+    ["frp", "zrok"],
+    "公网主链路 Tab 顺序必须为 frp 在前、zrok 在后",
+  );
+  assert.ok(findJsxOpenings(primaryAst.program, "PrimaryProviderTabs").length >= 1, "公网主链路须使用 PrimaryProviderTabs");
+  const tabButton = findJsxOpenings(primaryAst.program, "button").find(el => getJsxStaticAttrText(el, "role") === "tab");
+  const tabButtonClasses = getJsxClassTokens(tabButton);
+  assert.ok(tabButtonClasses.has("text-[length:var(--control-font-size-md,13px)]"), "UIP-0055：主链路标签按钮须使用 control-font-size-md");
+  assert.ok(tabButtonClasses.has("leading-[normal]"), "UIP-0055：主链路标签按钮行高须恢复 normal");
+  assert.equal(tabButtonClasses.has("transition-[color,border-color]"), false, "UIP-0056：主链路标签按钮不得覆盖基线 ease 过渡");
+  const strongTags = findJsxOpenings(primaryAst.program, "strong");
+  assert.ok(strongTags.length >= 2 && strongTags.every(el => !getJsxClassTokens(el).has("text-fg")), "UIP-0053：说明语 strong 不得带 text-fg");
+  assert.ok(
+    findAstNodes(primaryAst.program, n => n.type === "Identifier" && n.name === "originFocused").length >= 1,
+    "FRP 固定公网地址输入框必须具备聚焦态保护以允许全选清空重输",
+  );
+  assert.ok(
+    findAstNodes(primaryAst.program, n => n.type === "Literal" && typeof n.value === "string" && n.value.includes("elves-download-indeterminate")).length >= 1,
+    "未知 totalBytes 的下载进度条须启用平滑不确定动画",
+  );
+  assert.ok(
+    findAstNodes(primaryAst.program, n => n.type === "ConditionalExpression" && getMemberPath(n.consequent) === "secondarySlot" && n.alternate?.value === null)
+      .length === 1,
+    "ngrok 第二线路须在分区 2 选中 zrok 时作为内嵌槽位渲染",
+  );
 
-  // FRP 第一行网格列宽守卫：两个端口输入框默认 100px，前两列最小宽同步降至 160px 并由真实表单与骨架屏共用
-  assert.match(
-    stylesSource,
-    /REMOTE_FRP_PRIMARY_ROW_CLASS\s*=\s*"grid grid-cols-\[minmax\(160px,1fr\)_minmax\(160px,1fr\)_100px_100px\] gap-x-3 gap-y-3\.5 max-\[900px\]:grid-cols-2"/,
+  // NgrokSecondaryCard 不得读取或引用 publicUrl
+  assert.equal(
+    findAstNodes(ngrokAst.program, n => (n.type === "Identifier" && n.name === "publicUrl") || (n.type === "Literal" && n.value === "publicUrl")).length,
+    0,
+    "后端不存在 ngrok.publicUrl，前端不得展示虚假第二线路入口",
+  );
+
+  // AuthorizedDevicesCard 对 keyValue.trim() 统一校验
+  const trimmedKeyDecl = findAstNodes(devicesAst.program, n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "trimmedKey")[0];
+  assert.ok(
+    trimmedKeyDecl?.init?.type === "CallExpression" && getMemberPath(trimmedKeyDecl.init.callee) === "keyValue.trim",
+    "访问密钥实时校验须对 keyValue.trim() 统一校验",
+  );
+  assert.ok(getExportedNames(indexAst.program).has("RemoteAccessPage"), "index.ts 须统一导出 RemoteAccessPage");
+
+  // FRP 第一行 4 列网格样式常量由真实表单与骨架屏共用
+  const rowConstDecl = findAstNodes(
+    stylesAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "REMOTE_FRP_PRIMARY_ROW_CLASS",
+  )[0];
+  assert.equal(
+    getStaticStringValue(rowConstDecl?.init),
+    "grid grid-cols-[minmax(160px,1fr)_minmax(160px,1fr)_100px_100px] gap-x-3 gap-y-3.5 max-[900px]:grid-cols-2",
     "FRP 第一行 4 列网格须定义 100px 双端口列宽并同步收紧前两列最小宽度至 160px",
   );
-  assert.match(primarySource, /REMOTE_FRP_PRIMARY_ROW_CLASS/, "PrimaryTunnelCard 须复用 REMOTE_FRP_PRIMARY_ROW_CLASS");
-  assert.match(skeletonSource, /REMOTE_FRP_PRIMARY_ROW_CLASS/, "RemoteAccessSkeleton 须复用 REMOTE_FRP_PRIMARY_ROW_CLASS 避免加载前后列宽跳动");
+  assert.ok(findAstNodes(primaryAst.program, n => n.type === "Identifier" && n.name === "REMOTE_FRP_PRIMARY_ROW_CLASS").length >= 1);
+  assert.ok(findAstNodes(skeletonAst.program, n => n.type === "Identifier" && n.name === "REMOTE_FRP_PRIMARY_ROW_CLASS").length >= 1);
 
-  // UIP-0053 / UIP-0055 / UIP-0056 / UIP-0057 / UIP-0058 基线回归守卫
-  assert.match(primarySource, /<strong>frp程序会被误杀需要自行加白<\/strong>/, "UIP-0053：frp 说明语 strong 须不带 text-fg 以继承 --muted");
-  assert.match(primarySource, /<strong>ngrok 第二线路<\/strong>/, "UIP-0053：zrok 说明语 strong 须不带 text-fg 以继承 --muted");
-  assert.match(primarySource, /text-\[length:var\(--control-font-size-md,13px\)\] leading-\[normal\]/, "UIP-0055：主链路标签按钮行高须恢复 normal");
-  assert.doesNotMatch(primarySource, /transition-\[color,border-color\]/, "UIP-0056：主链路标签按钮不得用 Tailwind transition-* 覆盖基线 ease 过渡");
-
-  const inputSource = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx"), "utf8");
-  assert.match(inputSource, /border-line py-0/, "UIP-0057：公共 Input 须显式声明 py-0 消除 UA 默认上下 1px 内边距");
-  assert.match(
-    inputSource,
-    /md:\s*"h-9 min-h-9 text-\[length:var\(--control-font-size-md,13px\)\] leading-\[1\.4\]"/,
-    "UIP-0058：leading-[1.4] 须位于 text-[length:...] 之后防止被 tailwind-merge 剥离",
+  // model / state / actions AST 守卫
+  assert.ok(
+    getImportSources(modelAst.program).some(src => src.endsWith("assets/harness/format.js")),
+    "时间格式化必须复用 assets/harness/format.js 真源",
   );
-  assert.doesNotMatch(
-    inputSource.slice(0, inputSource.indexOf("SearchInputProps")),
-    /transition-\[background-color,border-color,opacity\]/,
-    "UIP-0057/0058：Input 须沿用 motion-overlays.css @layer base 的 0.15s ease 过渡",
+  assert.ok(findAstNodes(stateAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "isAbortError").length === 1);
+  const refreshingIf = findAstNodes(stateAst.program, n => n.type === "IfStatement" && getMemberPath(n.test) === "refreshingRef.current")[0];
+  assert.ok(refreshingIf, "useRemoteAccessState 须用 refreshingRef.current 门控并发刷新");
+  assert.ok(
+    findAstNodes(
+      refreshingIf.consequent,
+      n =>
+        (n.type === "AssignmentExpression" && getMemberPath(n.left) === "requestSeqRef.current") ||
+        (n.type === "UpdateExpression" && getMemberPath(n.argument) === "requestSeqRef.current"),
+    ).length >= 1,
+    "R2-A P2-1：排队 pendingRefreshRef 时必须同步递增 requestSeqRef 作废在途旧轮询",
+  );
+  assert.ok(
+    findAstNodes(refreshingIf.consequent, n => n.type === "AssignmentExpression" && getMemberPath(n.left) === "pendingRefreshRef.current").length >= 1,
+    "须用 pendingRefreshRef 确保写后刷新绝不静默丢弃",
+  );
+  for (const stateName of ["loadedFrpToken", "loadedNgrokToken"]) {
+    const decl = findAstNodes(
+      stateAst.program,
+      n => n.type === "VariableDeclarator" && n.id?.type === "ArrayPattern" && n.id.elements?.[0]?.type === "Identifier" && n.id.elements[0].name === stateName,
+    )[0];
+    assert.ok(decl?.init?.type === "CallExpression" && getMemberPath(decl.init.callee) === "useState", `${stateName} 须为 React state`);
+  }
+
+  const execPrimaryFn = findAstNodes(actionsAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "performExecutePrimaryAction")[0];
+  assert.ok(execPrimaryFn, "useRemoteAccessActions 须定义 performExecutePrimaryAction");
+  const dirtyAssignments = findAstNodes(execPrimaryFn, n => n.type === "AssignmentExpression" && getMemberPath(n.left) === "refs.frpTokenDirtyRef.current");
+  assert.ok(
+    dirtyAssignments.some(n => n.right?.type === "Literal" && n.right.value === false),
+    "R2-A P2-2：保存 FRP 成功后必须清除 frpTokenDirtyRef 为 false",
+  );
+  assert.equal(
+    dirtyAssignments.some(n => n.right?.type === "Literal" && n.right.value === true),
+    false,
+    "保存 FRP 成功后严禁将 frpTokenDirtyRef 设为 true",
+  );
+  const actionStrings = findAstNodes(execPrimaryFn, n => n.type === "Literal" && typeof n.value === "string").map(n => n.value);
+  assert.ok(actionStrings.some(s => s.includes("FRP 主链路配置已保存")));
+  assert.ok(actionStrings.some(s => s.includes("FRP 候选配置已保存")));
+  assert.ok(
+    findAstNodes(actionsAst.program, n => n.type === "Identifier" && n.name === "previousExpiryText").length >= 2,
+    "保存设置失败回滚时须同步恢复 previousExpiryText",
+  );
+
+  // Input.tsx UIP-0057 / UIP-0058 AST 顺序守卫
+  const inputVariantsCall = findCalls(inputAst.program, "cva")[0];
+  assert.ok(inputVariantsCall, "Input.tsx 须通过 cva 定义 inputVariants");
+  const baseClassText = collectStaticStrings(inputVariantsCall.arguments[0]).join(" ");
+  assert.match(baseClassText, /\bborder-line\b/);
+  assert.match(baseClassText, /\bpy-0\b/);
+  assert.equal(baseClassText.includes("transition-[background-color,border-color,opacity]"), false);
+  const mdProp = getObjProp(getObjProp(getObjProp(inputVariantsCall.arguments[1], "variants")?.value, "size")?.value, "md");
+  const mdText = getStaticStringValue(mdProp?.value) ?? "";
+  assert.ok(
+    mdText.includes("text-[length:var(--control-font-size-md,13px)]") &&
+      mdText.indexOf("leading-[1.4]") > mdText.indexOf("text-[length:var(--control-font-size-md,13px)]"),
+    "UIP-0058：leading-[1.4] 须位于 text-[length:...] 之后防止被 tailwind-merge 剥离",
   );
 });
 
@@ -471,7 +748,7 @@ function createMemoryStorage() {
 }
 
 test("LP-0730：远程退出先调 /api/logout，失败不清空本地状态与草稿并抛错；确认期 deviceId 变更中止；成功后写 elves-auth-required", async () => {
-  const prevSessionStorage = globalThis.sessionStorage;
+  const restoreSessionStorage = saveGlobalProps("sessionStorage");
   const memSessionStorage = createMemoryStorage();
   globalThis.sessionStorage = memSessionStorage;
   try {
@@ -552,7 +829,7 @@ test("LP-0730：远程退出先调 /api/logout，失败不清空本地状态与�
     assert.equal(memSessionStorage.getItem("elves-auth-required"), "1", "远程登出成功后须写入 elves-auth-required=1");
     okAuth.dispose();
   } finally {
-    globalThis.sessionStorage = prevSessionStorage;
+    restoreSessionStorage();
   }
 });
 
@@ -820,38 +1097,83 @@ test("LP-0662：DEFAULT_REMOTE_ACCESS_SETTINGS 须保留 readOnly/allowApprovals
 
 test("LP-0712：登录/登出取消或失败后经 flushExternalRefreshIfIdle 补拉外部刷新，且保存返回校验实例与授权 scope 归属", () => {
   const instDir = path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances");
-  const identitySource = readFileSync(path.join(instDir, "InstanceIdentityRow.tsx"), "utf8");
-  const sectionSource = readFileSync(path.join(instDir, "InstancesSection.tsx"), "utf8");
+  const identityAst = parseTsxFile(path.join(instDir, "InstanceIdentityRow.tsx"));
+  const sectionAst = parseTsxFile(path.join(instDir, "InstancesSection.tsx"));
 
-  // 1) InstanceIdentityRow 须同步更新 loginOpsRef 并在登录启动/失败、引导取消/守卫、取消登出、登出失败至少 5 处触发外部刷新补拉
-  assert.match(identitySource, /onFlushExternalRefresh\?:\s*\(\)\s*=>\s*void/, "useInstanceAuthController 须支持 onFlushExternalRefresh 回调");
-  const flushCallMatches = identitySource.match(/onFlushExternalRefresh(?:\?\.)?\(\)/g) ?? [];
-  assert.ok(flushCallMatches.length >= 5, `登录/登出取消与结束分支应至少有 5 处触发 onFlushExternalRefresh，实际 ${flushCallMatches.length}`);
-  assert.match(
-    identitySource,
-    /const cancelOnboarding\s*=\s*\(\)\s*=>\s*\{[\s\S]{0,600}onFlushExternalRefresh(?:\?\.)?\(\)/,
-    "取消引导分支须触发 onFlushExternalRefresh",
+  // 1) InstanceIdentityRow：AST 精确核验 onFlushExternalRefresh 类型、调用次数（>=5）、取消引导/取消登出分支与 loginOpsRef 同步更新
+  const authFn = findAstNodes(identityAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "useInstanceAuthController")[0];
+  assert.ok(authFn, "InstanceIdentityRow 须定义 useInstanceAuthController");
+  assert.ok(
+    findAstNodes(identityAst.program, n => n.type === "TSPropertySignature" && getPropertyKeyName(n.key, n.computed, true) === "onFlushExternalRefresh")
+      .length >= 1,
+    "useInstanceAuthController 须支持 onFlushExternalRefresh 回调",
   );
-  assert.match(
-    identitySource,
-    /const cancelLogout\s*=\s*\(\)\s*=>\s*\{[\s\S]{0,400}onFlushExternalRefresh(?:\?\.)?\(\)/,
-    "取消登出分支须触发 onFlushExternalRefresh",
+  const flushCalls = findCalls(identityAst.program, p => p === "onFlushExternalRefresh");
+  assert.ok(flushCalls.length >= 5, `登录/登出取消与结束分支应至少有 5 处触发 onFlushExternalRefresh，实际 ${flushCalls.length}`);
+  for (const fnName of ["cancelOnboarding", "cancelLogout"]) {
+    const fnDecl = findAstNodes(authFn, n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === fnName)[0];
+    assert.ok(fnDecl && findCalls(fnDecl.init, p => p === "onFlushExternalRefresh").length >= 1, `${fnName} 分支须触发 onFlushExternalRefresh`);
+  }
+  const setLoginOpDecl = findAstNodes(authFn, n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "setLoginOpFor")[0];
+  assert.ok(
+    setLoginOpDecl && findAstNodes(setLoginOpDecl.init, n => n.type === "AssignmentExpression" && getMemberPath(n.left) === "loginOpsRef.current").length >= 1,
+    "setLoginOpFor 须同步更新 loginOpsRef.current，避免紧随补拉误读旧忙态",
   );
-  assert.match(identitySource, /loginOpsRef\.current\s*=\s*updated/, "setLoginOpFor 须同步更新 loginOpsRef.current，避免紧随补拉误读旧忙态");
 
-  // 2) InstancesSection 须实现 flushExternalRefreshIfIdle（检查 externalRefreshRef 与全套忙标志）并接入 useInstanceAuthController
-  assert.match(sectionSource, /const flushExternalRefreshIfIdle\s*=\s*useCallback\(/, "InstancesSection 须实现 flushExternalRefreshIfIdle");
-  assert.match(sectionSource, /onFlushExternalRefresh:\s*flushExternalRefreshIfIdle/, "useInstanceAuthController 须接入 flushExternalRefreshIfIdle");
-
-  // 3) saveInstancePatch 须在发起前捕获 authorizationScope 并在返回后与 catch 分支同时校验实例与授权归属并弹 Toast
-  assert.match(sectionSource, /const savedScope\s*=\s*runtimeBridge\.platform\.authorizationScope\(\)/, "saveInstancePatch 发起前须捕获当前授权 scope");
-  assert.match(
-    sectionSource,
-    /runtimeBridge\.platform\.authorizationScope\(\)\s*!==\s*savedScope[\s\S]{0,120}保存结果不属于当前实例或授权。/,
-    "saveInstancePatch 返回后须校验授权 scope 归属并返回「保存结果不属于当前实例或授权。」",
+  // 2) InstancesSection：AST 精确核验 flushExternalRefreshIfIdle 强刷、接入 useInstanceAuthController 与 saveInstancePatch 跨 scope 归属守卫
+  const flushDecl = findAstNodes(
+    sectionAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "flushExternalRefreshIfIdle",
+  )[0];
+  assert.ok(
+    flushDecl?.init?.type === "CallExpression" && getMemberPath(flushDecl.init.callee) === "useCallback",
+    "InstancesSection 须实现 flushExternalRefreshIfIdle",
   );
-  assert.match(sectionSource, /triggerRefresh\(curId,\s*\{\s*force:\s*true\s*\}\)/, "LP-0712：flushExternalRefreshIfIdle 须强刷突破热缓存");
-  assert.match(sectionSource, /showToast\(msg,\s*\{\s*variant:\s*"error"\s*\}\)/, "LP-0712：跨 scope 返回须通过 showToast 保留错误提示");
+  assert.ok(
+    findCalls(flushDecl.init, "triggerRefresh").some(call => {
+      const forceProp = getObjProp(call.arguments?.[1], "force");
+      return forceProp?.value?.type === "Literal" && forceProp.value.value === true;
+    }),
+    "LP-0712：flushExternalRefreshIfIdle 须以 { force: true } 强刷突破热缓存",
+  );
+  const useAuthCall = findCalls(sectionAst.program, "useInstanceAuthController")[0];
+  assert.ok(
+    getMemberPath(getObjProp(useAuthCall?.arguments?.[0], "onFlushExternalRefresh")?.value) === "flushExternalRefreshIfIdle",
+    "useInstanceAuthController 须接入 flushExternalRefreshIfIdle",
+  );
+
+  const saveDecl = findAstNodes(
+    sectionAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "saveInstancePatch",
+  )[0];
+  assert.ok(saveDecl, "InstancesSection 须定义 saveInstancePatch");
+  const scopeCaptureDecl = findAstNodes(
+    saveDecl.init,
+    n =>
+      n.type === "VariableDeclarator" &&
+      n.id?.type === "Identifier" &&
+      n.init?.type === "CallExpression" &&
+      getMemberPath(n.init.callee) === "runtimeBridge.platform.authorizationScope",
+  )[0];
+  assert.ok(scopeCaptureDecl, "saveInstancePatch 发起前须捕获当前授权 scope");
+  const scopeVarName = scopeCaptureDecl.id.name;
+  const mismatchChecks = findAstNodes(
+    saveDecl.init,
+    n =>
+      n.type === "BinaryExpression" &&
+      n.operator === "!==" &&
+      ((getMemberPath(n.left) === "runtimeBridge.platform.authorizationScope" && n.right?.name === scopeVarName) ||
+        (n.left?.type === "CallExpression" && getMemberPath(n.left.callee) === "runtimeBridge.platform.authorizationScope" && n.right?.name === scopeVarName)),
+  );
+  assert.ok(mismatchChecks.length >= 2, "saveInstancePatch 返回后与 catch 分支均须校验授权 scope 归属");
+  assert.ok(
+    findAstNodes(saveDecl.init, n => n.type === "Literal" && typeof n.value === "string" && n.value.includes("保存结果不属于当前实例或授权。")).length >= 1,
+    "saveInstancePatch 跨 scope 返回须提示「保存结果不属于当前实例或授权。」",
+  );
+  assert.ok(
+    findCalls(saveDecl.init, "showToast").some(call => getStaticStringValue(getObjProp(call.arguments?.[1], "variant")?.value) === "error"),
+    "LP-0712：跨 scope 返回须通过 showToast(..., { variant: 'error' }) 保留错误提示",
+  );
 });
 
 async function loadTsxModuleInNode(relPath, scope, exportNames) {
@@ -862,14 +1184,14 @@ async function loadTsxModuleInNode(relPath, scope, exportNames) {
     lang: "tsx",
     jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
   });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
-    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)\b/g, "");
-  const returnExpr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
-  const keys = Object.keys(scope);
-  const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
-  return { src, exports: factory(...keys.map(k => scope[k])) };
+  const { code: bodyCode, exported } = stripModuleSyntaxWithAst(transformed.code, `${fullPath}.js`);
+  const returnExpr = `{ ${exportNames
+    .map(name => {
+      const local = exported.get(name) ?? name;
+      return `${JSON.stringify(name)}: typeof ${local} !== "undefined" ? ${local} : undefined`;
+    })
+    .join(", ")} }`;
+  return { src, exports: evaluateVirtualModuleCode(fullPath, scope, bodyCode, returnExpr) };
 }
 
 function createWorkspaceAppTestScope() {
@@ -926,8 +1248,7 @@ function createWorkspaceAppTestScope() {
 // 旧用例：scripts/harness-ui-state/01-navigation-settings.case.mjs:549（设置作为主导航页面切换，保留会话节点，返回前提交输入框失焦）
 test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reducedMotion 返回离开设置页前均须先 blur 提交输入草稿", async () => {
   const noop = () => {};
-  const origDocument = globalThis.document;
-  const origWindow = globalThis.window;
+  const restoreBlurGlobals = saveGlobalProps("document", "window");
 
   try {
     const effectCleanups = [];
@@ -1194,8 +1515,7 @@ test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reduc
     assert.equal(appMod.blurSettingsActiveElementBeforeLeave(mockRoot), false, "焦点不在设置页舞台内时不得误触发 blur");
     assert.equal(blurCount, 1);
   } finally {
-    globalThis.document = origDocument;
-    globalThis.window = origWindow;
+    restoreBlurGlobals();
   }
 });
 
@@ -1569,24 +1889,41 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
   nativeBackListener(makeEvent({ key: undefined }));
   assert.equal(backCalls, 11, "真实页面挂载完成（isBlocked=true）后不得再拦截返回事件");
 
-  // 2) 核验生产入口全部接入 DeferredPageHost / createDeferredLazyComponent（不再使用裸 React.lazy 加载设置页和远程会话页）
-  const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
-  const registrySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/islands/registry.tsx"), "utf8");
-  const loaderSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx"), "utf8");
+  // 2) AST 核验生产入口全部接入 DeferredPageHost / createDeferredLazyComponent（不再使用裸 React.lazy 加载设置页和远程会话页）
+  const appAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"));
+  const loginAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"));
+  const registryAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/islands/registry.tsx"));
+  const loaderAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx"));
+  const deferredHostFn = findAstNodes(loaderAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "DeferredPageHost")[0];
+  assert.ok(deferredHostFn, "lazyModuleLoader.tsx 须定义 DeferredPageHost");
+  assert.ok(
+    findCalls(deferredHostFn, "window.addEventListener").some(c => getStaticStringValue(c.arguments?.[0]) === "keydown"),
+    "DeferredPageHost 须在加载/失败期监听 keydown Escape",
+  );
+  assert.ok(
+    findCalls(deferredHostFn, "window.addEventListener").some(c => getStaticStringValue(c.arguments?.[0]) === "elves-native-back"),
+    "DeferredPageHost 须在加载/失败期监听 elves-native-back",
+  );
+  assert.ok(findCalls(deferredHostFn, "location.reload").length >= 1, "DeferredPageHost 达重试上限点击「刷新页面」须调用 location.reload()");
+  assert.ok(findCalls(deferredHostFn, "showToast").length >= 1, "DeferredPageHost 加载失败须调用 showToast 提示错误");
+  assert.ok(
+    findJsxOpenings(deferredHostFn, "div").some(el => getJsxStaticAttrText(el, "role") === "alert"),
+    'DeferredPageHost 错误视图须标记 role="alert"',
+  );
+  assert.ok(
+    findAstNodes(
+      deferredHostFn,
+      n =>
+        n.type === "JSXElement" && n.openingElement?.name?.name === "Button" && (n.children ?? []).some(c => c.type === "JSXText" && c.value.trim() === "返回"),
+    ).length >= 1,
+    "DeferredPageHost 有 onBack 时须渲染「返回」按钮",
+  );
 
-  assert.match(loaderSrc, /window\.addEventListener\("keydown",/, "DeferredPageHost 须在加载/失败期监听 keydown Escape");
-  assert.match(loaderSrc, /window\.addEventListener\("elves-native-back",/, "DeferredPageHost 须在加载/失败期监听 elves-native-back");
-  assert.match(loaderSrc, /location\.reload\(\)/, "DeferredPageHost 达重试上限点击「刷新页面」须调用 location.reload()");
-  assert.match(loaderSrc, /showToast\(/, "DeferredPageHost 加载失败须调用 showToast 提示错误");
-  assert.match(loaderSrc, /role="alert"/, 'DeferredPageHost 错误视图须标记 role="alert"');
-  assert.match(loaderSrc, />\s*返回\s*<\/Button>/, "DeferredPageHost 有 onBack 时须渲染「返回」按钮");
-
-  // 2b) 真实执行 DeferredPageHost 状态流：loading -> 失败1次显示「重试」+「返回」+通知 -> 连续失败3次切「刷新页面」并触发 reloadPage -> 点击「返回」触发 onBack
+  // 2b) 使用多槽位 Hook 运行器真实执行 DeferredPageHost 状态流：loading -> 返回事件 -> 失败1次显示「重试」+「返回」+通知 -> 连续失败3次切「刷新页面」并触发 reloadPage
   {
     const toastMessages = [];
     const windowListeners = new Map();
-    const origWindow = globalThis.window;
+    const restoreOfflineWin = saveGlobalProps("window");
     globalThis.window = {
       addEventListener(type, fn) {
         if (!windowListeners.has(type)) windowListeners.set(type, new Set());
@@ -1597,7 +1934,8 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
       },
     };
     try {
-      let stateSlot;
+      const states = [];
+      let stateIdx = 0;
       const refs = [];
       let refIdx = 0;
       const effects = [];
@@ -1613,11 +1951,12 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
           return refs[refIdx++];
         },
         useState: init => {
-          if (stateSlot === undefined) stateSlot = typeof init === "function" ? init() : init;
+          const slot = stateIdx++;
+          if (!(slot in states)) states[slot] = typeof init === "function" ? init() : init;
           return [
-            stateSlot,
+            states[slot],
             next => {
-              stateSlot = typeof next === "function" ? next(stateSlot) : next;
+              states[slot] = typeof next === "function" ? next(states[slot]) : next;
             },
           ];
         },
@@ -1648,6 +1987,7 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
         },
       };
       const renderOnce = () => {
+        stateIdx = 0;
         refIdx = 0;
         effects.length = 0;
         const tree = hostMod.DeferredPageHost(props);
@@ -1665,11 +2005,15 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
         return out;
       };
 
-      // 首次挂载：处于 loading，window 已注册 keydown 与 elves-native-back
+      // 首次挂载：处于 loading，window 已注册 keydown 与 elves-native-back 且实际触发 onBack
       const loadingTree = renderOnce();
       assert.equal(loadingTree.props.role, "status");
       assert.ok((windowListeners.get("keydown")?.size ?? 0) >= 1, "加载期间须注册 keydown Escape 监听");
       assert.ok((windowListeners.get("elves-native-back")?.size ?? 0) >= 1, "加载期间须注册 elves-native-back 监听");
+      for (const fn of [...windowListeners.get("keydown")]) fn(makeEvent({ key: "Escape" }));
+      assert.equal(backs, 1, "加载期触发 Escape 须回调 onBack");
+      for (const fn of [...windowListeners.get("elves-native-back")]) fn(makeEvent({ key: undefined }));
+      assert.equal(backs, 2, "加载期触发 elves-native-back 须回调 onBack");
 
       // 等待第 1 次失败完成
       await new Promise(r => setTimeout(r, 0));
@@ -1685,7 +2029,7 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
 
       // 点击「返回」触发 onBack
       buttons1[1].props.onClick();
-      assert.equal(backs, 1);
+      assert.equal(backs, 3);
 
       // 点击「重试」触发第 2 次、第 3 次失败
       buttons1[0].props.onClick();
@@ -1711,22 +2055,44 @@ test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 
       assert.equal(reloads, 1);
       assert.equal(attempts, 3);
     } finally {
-      globalThis.window = origWindow;
+      restoreOfflineWin();
     }
   }
 
-  assert.doesNotMatch(appSrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/remote-access\/index"\)/, "WorkspaceApp 不得再用裸 React.lazy 加载远程会话页");
-  assert.doesNotMatch(appSrc, /\blazy\(\(\)\s*=>\s*preloadSettingsModule\(/, "WorkspaceApp 不得再用裸 React.lazy 加载设置页");
-  assert.match(appSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="remote-access"/, "WorkspaceApp 远程会话页须经 DeferredPageHost 加载");
-  assert.match(appSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="settings"/, "WorkspaceApp 设置页须经 DeferredPageHost 加载");
+  const hasBareLazyImport = (program, targetSubstr) =>
+    findCalls(program, p => p === "lazy" || p === "React.lazy").some(call => {
+      const hasImport = findAstNodes(call, n => n.type === "ImportExpression" && getStaticStringValue(n.source)?.includes(targetSubstr)).length > 0;
+      const hasPreload = findCalls(call, "preloadSettingsModule").length > 0 && targetSubstr === "preloadSettingsModule";
+      return hasImport || hasPreload;
+    });
 
-  assert.doesNotMatch(loginSrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/settings\/index"\)/, "LoginScreen 不得再用裸 React.lazy 加载离线设置页");
-  assert.match(loginSrc, /<DeferredPageHost[\s\S]{0,400}cacheKey="settings"/, "LoginScreen 离线设置页须经 DeferredPageHost 加载并透传 onBack");
+  assert.equal(hasBareLazyImport(appAst.program, "../pages/remote-access/index"), false, "WorkspaceApp 不得再用裸 React.lazy 加载远程会话页");
+  assert.equal(hasBareLazyImport(appAst.program, "preloadSettingsModule"), false, "WorkspaceApp 不得再用裸 React.lazy 加载设置页");
+  const appHosts = findJsxOpenings(appAst.program, "DeferredPageHost");
+  assert.ok(
+    appHosts.some(el => getJsxStaticAttrText(el, "cacheKey") === "remote-access"),
+    "WorkspaceApp 远程会话页须经 DeferredPageHost 加载",
+  );
+  assert.ok(
+    appHosts.some(el => getJsxStaticAttrText(el, "cacheKey") === "settings"),
+    "WorkspaceApp 设置页须经 DeferredPageHost 加载",
+  );
 
-  assert.doesNotMatch(registrySrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/remote-access\/index"\)/, "registry.tsx 不得再用裸 React.lazy 注册远程会话页");
-  assert.doesNotMatch(registrySrc, /\blazy\(\(\)\s*=>\s*import\("\.\.\/pages\/settings\/index"\)/, "registry.tsx 不得再用裸 React.lazy 注册设置页");
-  assert.match(registrySrc, /createDeferredLazyComponent\([\s\S]{0,200}"remote-access"/, "registry.tsx 远程会话页须经 createDeferredLazyComponent 注册");
-  assert.match(registrySrc, /createDeferredLazyComponent\([\s\S]{0,200}"settings"/, "registry.tsx 设置页须经 createDeferredLazyComponent 注册");
+  assert.equal(hasBareLazyImport(loginAst.program, "../pages/settings/index"), false, "LoginScreen 不得再用裸 React.lazy 加载离线设置页");
+  const loginSettingsHost = findJsxOpenings(loginAst.program, "DeferredPageHost").find(el => getJsxStaticAttrText(el, "cacheKey") === "settings");
+  assert.ok(loginSettingsHost && getJsxAttr(loginSettingsHost, "onBack"), "LoginScreen 离线设置页须经 DeferredPageHost 加载并透传 onBack");
+
+  assert.equal(hasBareLazyImport(registryAst.program, "../pages/remote-access/index"), false, "registry.tsx 不得再用裸 React.lazy 注册远程会话页");
+  assert.equal(hasBareLazyImport(registryAst.program, "../pages/settings/index"), false, "registry.tsx 不得再用裸 React.lazy 注册设置页");
+  const deferredRegistrations = findCalls(registryAst.program, "createDeferredLazyComponent");
+  assert.ok(
+    deferredRegistrations.some(c => getStaticStringValue(getObjProp(c.arguments?.[0], "cacheKey")?.value) === "remote-access"),
+    "registry.tsx 远程会话页须经 createDeferredLazyComponent 注册",
+  );
+  assert.ok(
+    deferredRegistrations.some(c => getStaticStringValue(getObjProp(c.arguments?.[0], "cacheKey")?.value) === "settings"),
+    "registry.tsx 设置页须经 createDeferredLazyComponent 注册",
+  );
 });
 
 /* ============================================================================
@@ -2238,14 +2604,16 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
     ["createLocalPasteCoordinator"],
   );
 
-  const origWindow = globalThis.window;
-  const origDocument = globalThis.document;
-  const origNavigator = globalThis.navigator;
-  const origEvent = globalThis.Event;
-  const origInputEvent = globalThis.InputEvent;
-  const origClipboardItem = globalThis.ClipboardItem;
-  const origFileReader = globalThis.FileReader;
-  const origCreateImageBitmap = globalThis.createImageBitmap;
+  const restoreContextMenuGlobals = saveGlobalProps(
+    "window",
+    "document",
+    "navigator",
+    "Event",
+    "InputEvent",
+    "ClipboardItem",
+    "FileReader",
+    "createImageBitmap",
+  );
 
   const setGlobalProp = (name, value) => {
     Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
@@ -2986,14 +3354,7 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
     assert.equal(typeof menuEl.props.isAndroidContainer, "function", "GlobalTextContextMenu 必须传入 isAndroidContainer");
     assert.equal(menuEl.props.isAndroidContainer(), false);
   } finally {
-    setGlobalProp("window", origWindow);
-    setGlobalProp("document", origDocument);
-    setGlobalProp("navigator", origNavigator);
-    setGlobalProp("Event", origEvent);
-    setGlobalProp("InputEvent", origInputEvent);
-    setGlobalProp("ClipboardItem", origClipboardItem);
-    setGlobalProp("FileReader", origFileReader);
-    setGlobalProp("createImageBitmap", origCreateImageBitmap);
+    restoreContextMenuGlobals();
   }
 });
 
@@ -3048,9 +3409,7 @@ test("[LP-0299] 本机 Codex 选择/拖放/截图粘贴/侧边拖放保留大图
     ["createLocalPasteCoordinator"],
   );
 
-  const origDoc = globalThis.document;
-  const origFr = globalThis.FileReader;
-  const origCib = globalThis.createImageBitmap;
+  const restoreAttachmentGlobals = saveGlobalProps("document", "FileReader", "createImageBitmap");
   const setG = (k, v) => Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
   const makeTestBlob = (name, data, type) => Object.assign(new Blob([data], { type }), { name });
 
@@ -3327,9 +3686,7 @@ test("[LP-0299] 本机 Codex 选择/拖放/截图粘贴/侧边拖放保留大图
     }
     assert.equal(draws, 5, "脚本或外部引用不能进入图片解码和转换");
   } finally {
-    setG("document", origDoc);
-    setG("FileReader", origFr);
-    setG("createImageBitmap", origCib);
+    restoreAttachmentGlobals();
   }
 });
 
@@ -3463,32 +3820,65 @@ test("[LP-0772] 右侧标签面板开关在空面板直开 launcher、展开已�
 
 test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves/ui 动效原语统一收口（C7-0059）与公共 UI 组件零业务依赖边界（C7-0079）", async () => {
   const { readdirSync } = await import("node:fs");
-  const [motionMod, coreModelMod, readerStoreMod, { createWorkspaceSsrLoader }] = await Promise.all([
+  const [motionMod, coreModelMod, readerStoreMod] = await Promise.all([
     importWorkspaceModule("packages/elves-ui/src/lib/motion.ts"),
     importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts"),
     importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts"),
-    import("./fixtures/logic-parity-test-helpers.mjs"),
   ]);
 
-  // 1) C7-0045：设置页挂载于独立内容区（与管理 iframe 分离），登录页共用同一 SettingsPage，打开设置时保留原登录表单并聚焦返回，离开清理监听订阅
-  const loginSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"), "utf8");
-  const workspaceAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
-  assert.match(loginSrc, /hidden=\{offlineSettings\.loginHidden\}/, "登录页打开设置时必须隐藏而非销毁原登录表单容器");
-  assert.match(loginSrc, /inert=\{settingsOpen \? true : undefined\}/, "登录页打开设置时原登录表单容器必须设 inert 防止底层穿透交互");
-  assert.match(loginSrc, /loadModule=\{\(\) => import\("\.\.\/pages\/settings\/index"\)\}/, "登录页必须复用同一 SettingsPage 模块");
-  assert.match(loginSrc, /<mod\.SettingsPage[\s\S]{0,240}fromLogin=\{true\}/, "登录页必须以 fromLogin={true} 挂载共用 SettingsPage");
-  assert.match(loginSrc, /settingsBtnRef\.current\?\.focus\(\{ preventScroll: true \}\)/, "关闭登录离线设置页返回时必须恢复原登录页设置按钮焦点");
-  assert.match(loginSrc, /document\.removeEventListener\("visibilitychange", onVisibility\)/, "离开登录页轮询监听时必须注销 visibilitychange");
-  assert.match(loginSrc, /window\.removeEventListener\("pagehide", onPageHide\)/, "离开登录页监听时必须注销 pagehide");
-  assert.match(loginSrc, /window\.removeEventListener\("pageshow", onPageShow\)/, "离开登录页监听时必须注销 pageshow");
-  assert.match(loginSrc, /media\.removeEventListener\?\.\("change", sync\)/, "离开登录页时必须注销媒体查询订阅");
-  assert.doesNotMatch(loginSrc, /<iframe\b/, "登录页离线设置区不得复用管理 iframe");
-  assert.match(workspaceAppSrc, /import\("\.\.\/pages\/settings\/index"\)/, "主导航设置区同样经独立内容区挂载同一 SettingsPage 模块");
+  // 1) C7-0045：通过 AST 解耦私有变量名，核验登录页共用 SettingsPage、保留原登录表单（hidden + inert）、返回聚焦及事件卸载清理
+  const loginAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/LoginScreen.tsx"));
+  const workspaceAppAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"));
+  assert.ok(
+    findJsxOpenings(loginAst.program, "div").some(el => getJsxAttr(el, "hidden") && getJsxAttr(el, "inert")),
+    "登录页打开设置时必须隐藏并设 inert 而非销毁原登录表单容器",
+  );
+  const loginSettingsHost = findJsxOpenings(loginAst.program, "DeferredPageHost").find(el => getJsxStaticAttrText(el, "cacheKey") === "settings");
+  assert.ok(
+    loginSettingsHost &&
+      findAstNodes(
+        getJsxAttr(loginSettingsHost, "loadModule")?.value,
+        n => n.type === "ImportExpression" && getStaticStringValue(n.source) === "../pages/settings/index",
+      ).length === 1,
+    "登录页必须复用同一 SettingsPage 模块",
+  );
+  const loginSettingsRenderTag = findJsxOpenings(getJsxAttr(loginSettingsHost, "renderModule")?.value, name => name.endsWith("SettingsPage"))[0];
+  const fromLoginAttr = getJsxAttr(loginSettingsRenderTag, "fromLogin");
+  assert.ok(
+    fromLoginAttr?.value?.type === "JSXExpressionContainer" &&
+      fromLoginAttr.value.expression?.type === "Literal" &&
+      fromLoginAttr.value.expression.value === true,
+    "登录页必须以 fromLogin={true} 挂载共用 SettingsPage",
+  );
+  assert.ok(
+    findCalls(loginAst.program, p => Boolean(p?.endsWith(".focus"))).some(call => {
+      const prevent = getObjProp(call.arguments?.[0], "preventScroll");
+      return prevent?.value?.type === "Literal" && prevent.value.value === true;
+    }),
+    "关闭登录离线设置页返回时必须以 preventScroll: true 恢复触发按钮焦点",
+  );
+  for (const [calleeSuffix, eventName] of [
+    ["document.removeEventListener", "visibilitychange"],
+    ["window.removeEventListener", "pagehide"],
+    ["window.removeEventListener", "pageshow"],
+    [".removeEventListener", "change"],
+  ]) {
+    assert.ok(
+      findCalls(loginAst.program, p => Boolean(p && (p === calleeSuffix || p.endsWith(calleeSuffix)))).some(
+        call => getStaticStringValue(call.arguments?.[0]) === eventName,
+      ),
+      `离开登录页时必须注销 ${eventName} 事件订阅`,
+    );
+  }
+  assert.equal(findJsxOpenings(loginAst.program, "iframe").length, 0, "登录页离线设置区不得复用管理 iframe");
+  assert.ok(
+    findAstNodes(workspaceAppAst.program, n => n.type === "ImportExpression" && getStaticStringValue(n.source) === "../pages/settings/index").length >= 1,
+    "主导航设置区同样经独立内容区挂载同一 SettingsPage 模块",
+  );
 
   // 通过 Vite SSR 渲染 LoginScreen，验证未授权态输出独立登录表单节点与离线「设置」入口（无 iframe）
-  const ssrLoader = createWorkspaceSsrLoader(REPO_ROOT);
-  try {
-    const [server, React, { renderToStaticMarkup }] = await Promise.all([ssrLoader.getSsr(), import("react"), import("react-dom/server")]);
+  {
+    const [server, React, { renderToStaticMarkup }] = await Promise.all([getSharedRemoteAccessSsrServer(), import("react"), import("react-dom/server")]);
     const loginMod = await server.ssrLoadModule("/src/workspace/LoginScreen.tsx");
     const html = renderToStaticMarkup(
       React.createElement(loginMod.LoginScreen, {
@@ -3511,8 +3901,6 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
     assert.match(html, /elves-access-key/, "远程未授权态必须渲染原登录密钥表单");
     assert.match(html, />设置</, "登录页必须提供离线设置入口按钮");
     assert.doesNotMatch(html, /<iframe\b/, "登录页不得挂载管理 iframe");
-  } finally {
-    await ssrLoader.closeSsr();
   }
 
   // 2) C7-0059：@elves/ui/lib/motion.ts 动效常量（220/165/280/205/120/160）与等待原语完整一致
@@ -3531,8 +3919,7 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
   assert.equal(motionMod.computePanelExitDurationMs(400), 300);
   assert.equal(motionMod.computePanelExitDurationMs(0), 150);
 
-  const prevMatchMedia = globalThis.matchMedia;
-  const prevWindow = globalThis.window;
+  const restoreMotionGlobals = saveGlobalProps("matchMedia", "window");
   try {
     globalThis.matchMedia = q => ({ matches: q.includes("prefers-reduced-motion: reduce") });
     assert.equal(motionMod.prefersReducedMotion(), true);
@@ -3594,10 +3981,7 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
     assert.equal(menuNode.inert, true);
     assert.equal(removed, true);
   } finally {
-    if (prevMatchMedia === undefined) delete globalThis.matchMedia;
-    else globalThis.matchMedia = prevMatchMedia;
-    if (prevWindow === undefined) delete globalThis.window;
-    else globalThis.window = prevWindow;
+    restoreMotionGlobals();
   }
 
   // 3) C7-0079：@elves/ui 公共 UI 组件零业务依赖、不发起业务会话请求，归属与失效校验统一由业务层承担
@@ -3613,13 +3997,29 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
   walkUi(uiSrcRoot);
   assert.ok(uiFiles.length >= 10, "packages/elves-ui/src 应包含公共 UI 组件与原语源码");
 
-  const forbiddenBusinessImportRe = /from\s+["'](?:@\/|.*apps\/elves-workspace|.*workspace\/runtime|.*protocol\/|.*stores\/|.*assets\/harness\/features\/)/;
-  const forbiddenBusinessApiRe = /["'`]\/api\/(?:action\/|threads|settings\/|login|logout|receipts|workspace\/)/;
+  const forbiddenBusinessImportRe = /^(?:@\/|.*apps\/elves-workspace|.*workspace\/runtime|.*protocol\/|.*stores\/|.*assets\/harness\/features\/)/;
+  const forbiddenBusinessApiRe = /\/api\/(?:action\/|threads|settings\/|login|logout|receipts|workspace\/)/;
   for (const file of uiFiles) {
-    const src = readFileSync(file, "utf8");
+    const ast = parseTsxFile(file);
     const rel = path.relative(REPO_ROOT, file);
-    assert.doesNotMatch(src, forbiddenBusinessImportRe, `公共 UI 模块 ${rel} 不得导入任何业务模块`);
-    assert.doesNotMatch(src, forbiddenBusinessApiRe, `公共 UI 模块 ${rel} 不得直接提交会话或设置请求`);
+    const importSources = [
+      ...getImportSources(ast.program),
+      ...findAstNodes(ast.program, n => n.type === "ImportExpression")
+        .map(n => getStaticStringValue(n.source))
+        .filter(Boolean),
+    ];
+    for (const src of importSources) {
+      assert.doesNotMatch(src, forbiddenBusinessImportRe, `公共 UI 模块 ${rel} 不得导入任何业务模块（发现 ${src}）`);
+    }
+    const staticStrings = collectStaticStrings(ast.program);
+    for (const text of staticStrings) {
+      assert.doesNotMatch(text, forbiddenBusinessApiRe, `公共 UI 模块 ${rel} 不得直接提交会话或设置请求（发现 ${text}）`);
+    }
+    for (const tpl of findAstNodes(ast.program, n => n.type === "TemplateLiteral")) {
+      const quasisText = (tpl.quasis || []).map(q => q?.value?.cooked ?? q?.value?.raw ?? "");
+      assert.doesNotMatch(quasisText.join(""), forbiddenBusinessApiRe, `公共 UI 模块 ${rel} 模板字符串不得直接提交会话或设置请求`);
+      assert.doesNotMatch(quasisText.join("${}"), forbiddenBusinessApiRe, `公共 UI 模块 ${rel} 模板字符串不得直接提交会话或设置请求`);
+    }
   }
 
   // 业务层归属与失效校验实测：会话面板 bindingEpoch/threadId 与侧边阅读器 authEpoch 拦截过期/跨归属写入
@@ -3646,28 +4046,224 @@ test("LP-0374：登录页共用设置组件与返回恢复（C7-0045）、@elves
   assert.equal(currentTab?.title, "新授权标题", "业务层 authEpoch 守卫必须拦截过期授权写回标题");
 });
 
-test("[LP-0428] ThemeModeCards 光照阈值滑块实时同步受控状态且 apply.js 变更后派发 elves-appearance-changed", () => {
-  const cardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/ThemeModeCards.tsx"), "utf8");
-  const applySrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js"), "utf8");
-  assert.match(cardSrc, /useState<number>\(/, "LP-0428：ThemeModeCards 须维护受控 lightLux 状态避免滑块回弹旧值");
-  const luxFn = applySrc.slice(applySrc.indexOf("export function setAutomaticThemeLightLux"), applySrc.indexOf("function systemPrefersHighContrast"));
-  assert.match(luxFn, /elves-appearance-changed/, "LP-0428：setAutomaticThemeLightLux 变更后须派发 elves-appearance-changed");
+test("[LP-0428] ThemeModeCards 光照阈值滑块实时同步受控状态且 apply.js 变更后派发 elves-appearance-changed", async () => {
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/runtimeBridge.ts");
+  const modelMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/appearanceModel.ts");
+
+  // 1) 真实调用 ThemeModeCards：拖动滑块时受控 lightLux 实时更新 value 与 <output> 不回弹旧值
+  const runner = createMinimalReactHookRunner("ThemeModeCards 状态更新未收敛");
+  const SettingRowStub = props => ({ type: "SettingRow", props });
+  const SettingsCardStub = props => ({ type: "SettingsCard", props });
+  const { exports: themeCardsMod } = await loadTsxModuleInNode(
+    "apps/elves-workspace/src/pages/settings/appearance/ThemeModeCards.tsx",
+    {
+      cn: (...a) => a.filter(Boolean).join(" "),
+      ...runner.hooks,
+      useEffect: () => {},
+      APPEARANCE_BOUNDS: modelMod.APPEARANCE_BOUNDS,
+      clampAutomaticThemeLightLux: modelMod.clampAutomaticThemeLightLux,
+      SettingRow: SettingRowStub,
+      SettingsCard: SettingsCardStub,
+      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Frag: "Fragment",
+    },
+    ["ThemeModeCards"],
+  );
+  const androidBridge = bridgeMod.createNoopSettingsRuntimeBridge({
+    platform: { isAndroidContainer: true },
+    appearance: {
+      getAmbientLightStatus: () => ({ supported: true, lux: 18 }),
+      subscribeAndroidAmbientLight: () => () => {},
+    },
+  });
+  androidBridge.appearance.setAppearanceThemeMode("auto");
+  androidBridge.appearance.setAutomaticThemeLightLux(12);
+  let updatedCount = 0;
+  // 模拟父级尚未刷新 appearanceState（仍传 12），验证组件自身受控状态当帧更新至 32 不回弹
+  const staleAppearanceState = androidBridge.appearance.getState();
+  const findSliderAndOutput = tree => {
+    const collect = (node, pred, out = []) => {
+      if (!node || typeof node !== "object") return out;
+      if (pred(node)) out.push(node);
+      const children = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+      for (const child of children.flat(Infinity)) collect(child, pred, out);
+      if (node.props?.control) collect(node.props.control, pred, out);
+      return out;
+    };
+    return {
+      slider: collect(tree, n => n.type === "input" && n.props?.type === "range")[0],
+      output: collect(tree, n => n.type === "output")[0],
+    };
+  };
+  let tree = runner.renderComponent(themeCardsMod.ThemeModeCards, {
+    bridge: androidBridge,
+    appearanceState: staleAppearanceState,
+    onAppearanceUpdated: () => {
+      updatedCount += 1;
+    },
+  });
+  let parts = findSliderAndOutput(tree);
+  assert.equal(parts.slider?.props.value, 12);
+  parts.slider.props.onChange({ target: { value: "32" } });
+  assert.equal(updatedCount, 1);
+  tree = runner.renderComponent(themeCardsMod.ThemeModeCards, {
+    bridge: androidBridge,
+    appearanceState: staleAppearanceState,
+    onAppearanceUpdated: () => {
+      updatedCount += 1;
+    },
+  });
+  parts = findSliderAndOutput(tree);
+  assert.equal(parts.slider?.props.value, 32, "LP-0428：拖动滑块后受控 value 须当帧更新为 32 不回弹旧值");
+  assert.match(String(parts.output?.props.children ?? ""), /32/, "LP-0428：滑块 <output> 读数须同步更新为 32");
+
+  // 2) 真实调用 apply.js setAutomaticThemeLightLux，验证派发 elves-appearance-changed（非法值/同值不派发）
+  const restoreThemeLuxGlobals = saveGlobalProps("document", "localStorage", "dispatchEvent");
+  const prevLux = themeMod.currentAutomaticThemeLightLux();
+  const events = [];
+  const rootEl = {
+    dataset: { theme: "light", customButtonColor: "false" },
+    style: { setProperty() {}, colorScheme: "" },
+    classList: { add() {}, remove() {} },
+    getAnimations: () => [],
+    offsetWidth: 0,
+  };
+  globalThis.document = {
+    documentElement: rootEl,
+    querySelector: () => null,
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  };
+  globalThis.localStorage = createMemoryStorage();
+  globalThis.dispatchEvent = ev => {
+    events.push(ev);
+    return true;
+  };
+  try {
+    const nextLux = prevLux === 28 ? 22 : 28;
+    assert.equal(applyMod.setAutomaticThemeLightLux(4), false);
+    assert.equal(applyMod.setAutomaticThemeLightLux(41), false);
+    assert.equal(events.length, 0, "非法阈值不得派发外观变更事件");
+
+    assert.equal(applyMod.setAutomaticThemeLightLux(nextLux), true);
+    const hit = events.find(ev => ev?.type === "elves-appearance-changed" && ev.detail?.automaticThemeLightLux === nextLux);
+    assert.ok(hit, "LP-0428：setAutomaticThemeLightLux 变更后须派发携带新 automaticThemeLightLux 的 elves-appearance-changed");
+    assert.equal(hit.detail?.automaticThemeLightLux, nextLux);
+
+    events.length = 0;
+    assert.equal(applyMod.setAutomaticThemeLightLux(nextLux), true);
+    assert.equal(events.length, 0, "阈值未变化时不应重复派发外观变更事件");
+  } finally {
+    applyMod.setAutomaticThemeLightLux(prevLux);
+    restoreThemeLuxGlobals();
+  }
 });
 
-test("[LP-0659] 远程会话有效期实时夹逼 1..720 且保存按钮仅在 busy 时禁用（无效端口点击 Toast 报错）", () => {
-  const coreSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/CoreConfigCard.tsx"), "utf8");
-  const pageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx"), "utf8");
-  assert.doesNotMatch(coreSrc, /disabled=\{busy \|\| hasFieldErrors\}/, "LP-0659：保存按钮不得因字段错误预禁用");
-  const expIdx = pageSrc.indexOf("onExpiryTextChange={");
-  assert.match(pageSrc.slice(expIdx, expIdx + 420), /MAX_DEVICE_SESSION_HOURS|720/, "LP-0659：有效期输入须实时夹逼至 1..720");
+test("[LP-0659] 远程会话有效期实时夹逼 1..720 且保存按钮仅在 busy 时禁用（无效端口点击 Toast 报错）", async () => {
+  {
+    const [server, React, { renderToStaticMarkup }] = await Promise.all([getSharedRemoteAccessSsrServer(), import("react"), import("react-dom/server")]);
+    const coreMod = await server.ssrLoadModule("/src/pages/remote-access/CoreConfigCard.tsx");
+    const renderCore = (busy, fieldErrors) =>
+      renderToStaticMarkup(
+        React.createElement(coreMod.CoreConfigCard, {
+          settings: makeSettings({ enabled: true, port: 45221 }),
+          portText: "45221",
+          expiryText: "24",
+          fieldErrors,
+          serviceError: null,
+          busy,
+          activeAction: "",
+          onToggleWebService: () => {},
+          onSaveServiceSettings: () => {},
+          onBindHostChange: () => {},
+          onPortTextChange: () => {},
+          onExpiryEnabledChange: () => {},
+          onExpiryTextChange: () => {},
+        }),
+      );
+    const hasDisabledAttr = tag => /\bdisabled(?:=""|="disabled"|\s|>|$)/.test(tag.replace(/\bclass="[^"]*"/g, ""));
+    const invalidIdleHtml = renderCore(false, { port: "端口必须在 1–65535 之间。" });
+    const saveBtnMatch = invalidIdleHtml.match(/<button\b[^>]*aria-label="保存并应用远程会话设置"[^>]*>/);
+    assert.ok(saveBtnMatch, "必须渲染保存并应用远程会话设置按钮");
+    assert.equal(hasDisabledAttr(saveBtnMatch[0]), false, "LP-0659：存在字段校验错误但非 busy 时保存按钮不得预禁用");
+
+    const busyHtml = renderCore(true, {});
+    const busyBtnMatch = busyHtml.match(/<button\b[^>]*aria-label="保存并应用远程会话设置"[^>]*>/);
+    assert.ok(busyBtnMatch && hasDisabledAttr(busyBtnMatch[0]), "LP-0659：busy 态保存按钮必须禁用");
+  }
+
+  // 通过 AST 精确提取并核验 RemoteAccessPage 中 CoreConfigCard 的 onExpiryTextChange 实时夹逼 1..720 逻辑
+  const pageAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx"));
+  const coreTag = findJsxOpenings(pageAst.program, "CoreConfigCard")[0];
+  const expiryAttr = getJsxAttr(coreTag, "onExpiryTextChange");
+  assert.ok(expiryAttr?.value?.type === "JSXExpressionContainer", "RemoteAccessPage 必须为 CoreConfigCard 绑定 onExpiryTextChange");
+  const clampMinCalls = findCalls(expiryAttr.value.expression, "Math.min");
+  const clampMaxCalls = findCalls(expiryAttr.value.expression, "Math.max");
+  assert.ok(
+    clampMinCalls.some(c => c.arguments?.some(a => (a.type === "Literal" && a.value === 720) || a.name === "MAX_DEVICE_SESSION_HOURS")),
+    "LP-0659：有效期输入须用 Math.min 夹逼上界至 720",
+  );
+  assert.ok(
+    clampMaxCalls.some(c => c.arguments?.some(a => a.type === "Literal" && a.value === 1)),
+    "LP-0659：有效期输入须用 Math.max 夹逼下界至 1",
+  );
 });
 
-test("[LP-0663] PrimaryTunnelCard 三个操作按钮在加载/下载态须提供对应无障碍 aria-label", () => {
-  const tunnelSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/remote-access/PrimaryTunnelCard.tsx"), "utf8");
-  assert.match(tunnelSrc, /正在打开…/, "LP-0663：openFrpDirButton 加载态 aria-label 须为「正在打开…」");
-  assert.match(tunnelSrc, /正在处理…/, "LP-0663：primaryTestButton 测试态 aria-label 须为「正在处理…」");
-  assert.match(tunnelSrc, /下载中…/, "LP-0663：primaryTestButton 下载态 aria-label 须为「下载中…」");
-  assert.match(tunnelSrc, /正在切换…/, "LP-0663：primaryApplyButton 切换态 aria-label 须为「正在切换…」");
+test("[LP-0663] PrimaryTunnelCard 三个操作按钮在加载/下载态须提供对应无障碍 aria-label", async () => {
+  {
+    const [server, React, { renderToStaticMarkup }] = await Promise.all([getSharedRemoteAccessSsrServer(), import("react"), import("react-dom/server")]);
+    const primaryMod = await server.ssrLoadModule("/src/pages/remote-access/PrimaryTunnelCard.tsx");
+    const renderPrimary = overrides =>
+      renderToStaticMarkup(
+        React.createElement(primaryMod.PrimaryTunnelCard, {
+          settings: makeSettings({ enabled: true }),
+          serviceConnected: true,
+          serviceRunning: true,
+          statusOk: true,
+          zrok: { state: "ready", installed: true, bound: true, fixedName: "elves-demo" },
+          primary: { provider: "frp", frp: { state: "ready", config: DEFAULT_FRP_CONFIG } },
+          editingPrimary: "frp",
+          onEditingPrimaryChange: () => {},
+          busy: false,
+          activeAction: "",
+          primaryOperation: null,
+          primaryFeedback: null,
+          openingDirectory: false,
+          frpConfig: DEFAULT_FRP_CONFIG,
+          customPublicOrigin: false,
+          frpToken: "tok",
+          loadedFrpToken: "tok",
+          frpTokenVisible: false,
+          onFrpConfigChange: () => {},
+          onFrpTokenChange: () => {},
+          onFrpTokenVisibleChange: () => {},
+          zrokValue: "",
+          fixedNameValue: "elves-demo",
+          onZrokValueChange: () => {},
+          onFixedNameChange: () => {},
+          onZrokAction: () => {},
+          onTestZrokUrl: () => {},
+          onExecutePrimary: () => {},
+          onOpenFrpDirectory: () => {},
+          onCopyText: () => {},
+          ...overrides,
+        }),
+      );
+
+    assert.match(renderPrimary({ openingDirectory: true }), /aria-label="正在打开…"/, "LP-0663：openFrpDirButton 加载态 aria-label 须为「正在打开…」");
+    assert.match(renderPrimary({ primaryOperation: "test" }), /aria-label="正在处理…"/, "LP-0663：primaryTestButton 测试态 aria-label 须为「正在处理…」");
+    assert.match(
+      renderPrimary({
+        primaryOperation: null,
+        primary: { provider: "frp", frp: { state: "downloading", downloadedBytes: 1024, downloadTotalBytes: 4096, config: DEFAULT_FRP_CONFIG } },
+      }),
+      /aria-label="下载中…"/,
+      "LP-0663：primaryTestButton 下载态 aria-label 须为「下载中…」",
+    );
+    assert.match(renderPrimary({ primaryOperation: "apply" }), /aria-label="正在切换…"/, "LP-0663：primaryApplyButton 切换态 aria-label 须为「正在切换…」");
+  }
 });
 
 test("[LP-0409] loadDeferredModule 未传 preloadDeps 时从动态导入失败中分类断网/HTTP 500/非 JS MIME 为标准中文原因", async () => {
@@ -3738,10 +4334,8 @@ test("[P0-4] InstancesSection 与 InstanceRuntimeCard 对远程端收口宿主�
 
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const { createWorkspaceSsrLoader } = await import("./fixtures/logic-parity-test-helpers.mjs");
-  const loader = createWorkspaceSsrLoader(REPO_ROOT);
-  try {
-    const ssr = await loader.getSsr();
+  {
+    const ssr = await getSharedRemoteAccessSsrServer();
     const cardMod = await ssr.ssrLoadModule("/src/pages/settings/instances/InstanceRuntimeCard.tsx");
     const baseProps = {
       instanceLabel: "Codex",
@@ -3860,7 +4454,11 @@ test("[P0-4] InstancesSection 与 InstanceRuntimeCard 对远程端收口宿主�
       }),
     );
     assert.doesNotMatch(remoteHtmlPreview, /浏览器打开/, "远程端未传递 onOpenExternal 时 HTML 降级视图不得展示「浏览器打开」按钮");
-  } finally {
-    await loader.closeSsr();
   }
+});
+
+// 必须置于文件末尾（所有顶层 await 与 test() 之后），防止 --test-name-pattern 过滤时提前触发关闭钩子。
+test.after(async () => {
+  sharedRemoteAccessSsrPromise = null;
+  await sharedRemoteAccessSsrLoader.closeSsr();
 });

@@ -401,7 +401,38 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
     );
     ctrl.auth
         .update_access_policy_for_test(|policy| policy.read_only = true);
-    let _ = call_err(&auth, "stopBackgroundTask", payload.clone()).await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        format!("{COOKIE_NAME}=isolated-service-dispatch-token")
+            .parse()
+            .unwrap(),
+    );
+    let ro_state = WebState {
+        desktop: false,
+        controller: ctrl.clone(),
+        settings: RemoteAccessSettings {
+            enabled: true,
+            read_only: true,
+            ..Default::default()
+        },
+    };
+    let ro_http = crate::http_api::action(
+        axum::extract::State(ro_state),
+        axum::extract::Path("stopBackgroundTask".into()),
+        headers,
+        axum::Json(payload.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ro_http.status_code(), 403);
+    assert_eq!(ro_http.message, "当前为只读访问");
+    let ro_direct = call_err(&auth, "stopBackgroundTask", payload.clone()).await;
+    assert_eq!(api_error_status(&ro_direct), 403);
+    assert!(
+        ro_direct.to_string().contains("只读"),
+        "只读策略下直调分发也应返回 403 只读拒绝，实际={ro_direct}"
+    );
     ctrl.auth
         .update_access_policy_for_test(|policy| policy.read_only = false);
     let stopped = call_err(&auth, "stopBackgroundTask", payload).await;
@@ -1499,12 +1530,17 @@ async fn harness_fast_respects_account_admin_model_and_readonly_boundaries() {
             serde_json::to_vec(&policy).unwrap(),
         )
         .unwrap();
-        let _ = call_err(
+        let err = call_err(
             &fast_auth,
             "setFast",
             json!({"threadId": id, "model": "gpt-6.1-sol", "enabled": true}),
         )
         .await;
+        assert_eq!(api_error_status(&err), 409, "{policy}");
+        assert!(
+            err.to_string().contains("未开放 Fast"),
+            "策略 {policy} 应明确拒绝开启 Fast，实际={err}"
+        );
         assert!(!saved_fast(), "{policy}");
     }
     std::fs::write(directory.path().join("fast-policy.json"), b"{}").unwrap();
@@ -1527,15 +1563,24 @@ async fn harness_fast_respects_account_admin_model_and_readonly_boundaries() {
     )
     .await;
     assert!(!saved_fast());
+    // 恢复允许开启的策略后再置为只读，请求 enabled: true 以验证只读守卫真实拦截 false -> true 写入。
+    std::fs::write(directory.path().join("fast-policy.json"), b"{}").unwrap();
+    call_ok(&authorization, "models", json!({"forceReload": true})).await;
     controller
         .auth
         .update_access_policy_for_test(|policy| policy.read_only = true);
-    let _ = call_err(
+    let ro_err = call_err(
         &fast_auth,
         "setFast",
-        json!({"threadId": id, "model": "gpt-6.1-sol", "enabled": false}),
+        json!({"threadId": id, "model": "gpt-6.1-sol", "enabled": true}),
     )
     .await;
+    assert_eq!(api_error_status(&ro_err), 403);
+    assert!(
+        ro_err.to_string().contains("当前为只读访问"),
+        "只读模式下 setFast 应被 403 只读守卫拒绝，实际={ro_err}"
+    );
+    assert!(!saved_fast(), "只读拒绝后 fastMode 必须保持关闭");
     assert_eq!(count_engine_method(directory.path(), "turn/start", None), 1);
 }
 
@@ -1807,17 +1852,34 @@ async fn harness_subagent_history_pages_and_all_write_guards_remain_separate() {
         "createSideThread",
         "closeSideThread",
     ] {
+        let err = controller
+            .call_authorized(
+                action,
+                json!({
+                    "threadId": "agent-live",
+                    "parentThreadId": root,
+                    "prompt": "禁止发送",
+                    "title": "禁止改名",
+                    "name": "禁止改名",
+                    "pinned": true,
+                    "messageId": "q-guard",
+                    "requestId": 1,
+                    "method": "item/commandExecution/requestApproval",
+                    "decision": "accept"
+                }),
+                &authorization,
+            )
+            .await
+            .expect_err(&format!("{action} 不能对只读子智能体执行"));
+        let msg = err.to_string();
         assert!(
-            controller
-                .call_authorized(
-                    action,
-                    json!({"threadId":"agent-live","prompt":"禁止发送","name":"禁止改名","pinned":true}),
-                    &authorization
-                )
-                .await
-                .is_err(),
-            "{action} 不能对只读子智能体执行"
+            msg.contains("Codex CLI service 只提供主会话元数据"),
+            "{action} 应命中止读子智能体身份守卫（而非缺字段 400），实际错误={msg}"
         );
+        if action == "deleteThread" {
+            assert_eq!(api_error_status(&err), 503);
+            assert!(msg.contains("删除前校验失败"), "{msg}");
+        }
     }
     let child_writes: Vec<_> = harness_engine_requests(directory.path())
         .into_iter()

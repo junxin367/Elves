@@ -1,9 +1,19 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { transformTsxFileClassic } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getMemberPath,
+  getPropertyKeyName,
+  hasAstNode,
+  parseTsxFile,
+  stripModuleSyntaxWithAst,
+  unwrapTsExpr,
+} from "./harness-ast.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const schedMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/scheduledMessageController.ts");
@@ -28,13 +38,16 @@ const promptModelMod = await loadTsxPureExports(
 );
 
 function loadTsxPureExports(relPath, extraEnv, exportNames) {
+  const fullPath = path.join(REPO_ROOT, relPath);
   return transformTsxFileClassic(REPO_ROOT, relPath).then(transformed => {
-    const body = transformed.code
-      .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-      .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
-      .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|var|class)\b/g, "");
+    const { code: body, exported } = stripModuleSyntaxWithAst(transformed.code, fullPath);
+    for (const name of exportNames) {
+      if (!exported.has(name)) {
+        throw new Error(`模块 ${relPath} 缺少预期导出符号：${name}`);
+      }
+    }
     const keys = Object.keys(extraEnv);
-    const expr = `{ ${exportNames.map(name => `${name}: typeof ${name} !== "undefined" ? ${name} : undefined`).join(", ")} }`;
+    const expr = `{ ${exportNames.map(name => `${name}: ${exported.get(name)}`).join(", ")} }`;
     return new Function(...keys, `${body}\nreturn ${expr};`)(...keys.map(k => extraEnv[k]));
   });
 }
@@ -302,15 +315,36 @@ test("UI-027 7 & 8：Android 跨项目文件回退活跃会话与侧边/子智�
   assert.equal(new URL(openedAndroid[0].url).pathname, "/api/workspace/view/t-main/E%3A/proj-b/notes.md");
   assert.deepEqual(openedAndroid[0].meta, { threadId: "t-main" });
 
-  // 确认侧边会话接线引用与独立窗口、子智能体页接入只读右键菜单与隐式路径探活
-  const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
-  const sideBindingsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/useSideSessionBindings.ts"), "utf8");
-  const subSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
-  assert.match(sideBindingsSrc, /onQuoteFileMention:/);
-  assert.match(sideSrc, /supportsScheduled=\{sideSupportsScheduled\}/);
-  assert.match(subSrc, /useLocalFileContextMenu\(/);
-  assert.match(subSrc, /verifyImplicitFileRefs=\{verifyImplicitFileRefs\}/);
-  assert.match(subSrc, /implicitFileRefCacheKey=\{subagentFileMenu\.pathsOwnerKey\}/);
+  // AST 核验侧边会话接线引用与独立窗口、子智能体页接入只读右键菜单与隐式路径探活（抗注释与排版变化）
+  const sideAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"));
+  const sideBindingsAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/useSideSessionBindings.ts"));
+  const subAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"));
+  assert.equal(
+    hasAstNode(sideBindingsAst.program, node => node.type === "Property" && getPropertyKeyName(node.key, node.computed, true) === "onQuoteFileMention"),
+    true,
+    "useSideSessionBindings 须透传 onQuoteFileMention",
+  );
+  assert.equal(
+    findJsxOpenings(sideAst.program).some(opening => {
+      const attr = getJsxAttr(opening, "supportsScheduled");
+      const expr = attr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(attr.value.expression) : null;
+      return expr && getMemberPath(expr) === "sideSupportsScheduled";
+    }),
+    true,
+    "SideSessionView 须透传 supportsScheduled={sideSupportsScheduled}",
+  );
+  assert.ok(findCalls(subAst.program, "useLocalFileContextMenu").length >= 1, "SubagentSessionView 须接入 useLocalFileContextMenu");
+  assert.equal(
+    findJsxOpenings(subAst.program).some(opening => {
+      const verifyAttr = getJsxAttr(opening, "verifyImplicitFileRefs");
+      const cacheKeyAttr = getJsxAttr(opening, "implicitFileRefCacheKey");
+      const verifyExpr = verifyAttr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(verifyAttr.value.expression) : null;
+      const cacheKeyExpr = cacheKeyAttr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(cacheKeyAttr.value.expression) : null;
+      return getMemberPath(verifyExpr) === "verifyImplicitFileRefs" && getMemberPath(cacheKeyExpr) === "subagentFileMenu.pathsOwnerKey";
+    }),
+    true,
+    "SubagentSessionView 须向视图透传 verifyImplicitFileRefs 与 implicitFileRefCacheKey",
+  );
 });
 
 test("UI-027 9（2A）：持久侧边会话独立管理定时消息列表，临时侧边会话保持禁用", async () => {

@@ -2599,7 +2599,7 @@ class SdkHostConnectionTests(unittest.TestCase):
 
         只关闭标准输入或只发 SIGTERM 对这样的 CLI 无效；host_stop 的收尾时限是 30 秒，强制结束不能再等。"""
         scope = self.load_host()
-        scope["STOP_TIMEOUT"] = 0.4  # 生产值 30 秒；缩短只为测试不空等
+        scope["STOP_TIMEOUT"] = 10.0  # 生产值 30 秒；保持显著大于断言阈值，确保退化为等满 STOP_TIMEOUT 时必败
         scope["KILL_GRACE"] = 0.4
         host = scope["Host"]("00000000-0000-4000-8000-000000000000", {})
         stubborn = ("import signal, sys, time\n"
@@ -2614,7 +2614,15 @@ class SdkHostConnectionTests(unittest.TestCase):
         client.sendall(b'{"type":"host_kill"}\n')
         # 先 SIGTERM（被忽略），KILL_GRACE 之后 SIGKILL；返回码 -9 说明确实是强制结束。
         self.assertEqual(host.cli.wait(timeout=5), -9)
-        self.assertLess(time.monotonic() - started, 3, "强制结束不能等满 STOP_TIMEOUT")
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.35, "须先发 SIGTERM 并等待 KILL_GRACE 后再 SIGKILL")
+        self.assertLess(elapsed, 2.0, "强制结束必须跳过 STOP_TIMEOUT 早停，不能等满 10 秒")
+        self.assertIsNotNone(host.stop_at)
+        self.assertLessEqual(
+            host.stop_at,
+            started - scope["STOP_TIMEOUT"] + 1.0,
+            "host_kill 必须把 stop_at 回拨超过 STOP_TIMEOUT 以立即进入 SIGTERM 阶段",
+        )
         exit_frame = json.loads(reader.readline())
         self.assertEqual(exit_frame["type"], "host_exit", "宿主要把 CLI 退出报告给 Harness，对端据此确认已退出")
         supervisor.join(timeout=3)

@@ -3,7 +3,7 @@
 // 只提供分析函数、场景运行函数与单独运行入口，由协调者接入 check.mjs。
 
 import { pathToFileURL } from "node:url";
-import { expectedVisibleMarkdownChars, makeCheckResult, pct, round1, sleep } from "../probe.mjs";
+import { expectedVisibleMarkdownChars, expectedVisibleMarkdownText, makeCheckResult, pct, round1, sleep } from "../probe.mjs";
 import {
   DEFAULT_FIXTURES_DIR,
   buildHistory,
@@ -85,7 +85,17 @@ function createCodexLiveEmitter(mock, threadId, baseHistory, turnId) {
   };
 }
 
-export function analyzeE25Samples({ log, endPerf = null, reads, refreshAtEpochMs, feedEndedAtEpochMs, shownText, fullText, expectedVisibleChars }) {
+export function analyzeE25Samples({
+  log,
+  endPerf = null,
+  reads,
+  refreshAtEpochMs,
+  feedEndedAtEpochMs,
+  shownText,
+  fullText,
+  expectedText = "",
+  expectedVisibleChars,
+}) {
   const first = log.find(entry => entry[1] > 0) ?? null;
   const after = first ? log.filter(entry => entry[0] >= first[0]) : [];
   const gaps = [];
@@ -114,8 +124,10 @@ export function analyzeE25Samples({ log, endPerf = null, reads, refreshAtEpochMs
   const gapMedianMs = gaps.length ? Math.round(pct(gaps, 0.5) ?? 0) : Infinity;
   const jumpP95Chars = jumps.length ? Math.round(pct(jumps, 0.95) ?? 0) : Infinity;
   const jumpMedianChars = jumps.length ? Math.round(pct(jumps, 0.5) ?? 0) : Infinity;
-  const textExactMatch = shownText === fullText && fullText.length > 0;
-  const missingChars = textExactMatch ? 0 : Math.max(1, Math.abs(fullText.length - shownText.length));
+  // 与录制源文本（若提供 expectedText）逐字精确比对，避免仅同 DOM 前后自比放过共同缺字或错字。
+  const referenceText = typeof expectedText === "string" && expectedText.length > 0 ? expectedText : fullText;
+  const textExactMatch = referenceText.length > 0 && shownText === referenceText && fullText === referenceText;
+  const missingChars = textExactMatch ? 0 : Math.max(1, Math.abs(referenceText.length - shownText.length), Math.abs(referenceText.length - fullText.length));
   return {
     historyReads,
     firstSeenMs: first ? Math.round(first[0]) : null,
@@ -201,6 +213,7 @@ export async function runE25({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
   const deltas = raw.events.filter(([, m]) => m?.method === "item/agentMessage/delta").map(([t, m]) => [t, m.params.delta]);
   const t00 = deltas[0]?.[0] ?? 0;
   const fullSourceText = deltas.map(([, d]) => d).join("");
+  const expectedText = expectedVisibleMarkdownText(fullSourceText);
   const expectedVisibleChars = expectedVisibleMarkdownChars(fullSourceText);
   const baseHistory = buildHistory(12);
 
@@ -263,7 +276,7 @@ export async function runE25({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       const row = s?.querySelector('[data-row-id="live-a"]');
       if (!row || !window.__ux?.visible?.(row)) return "";
       const md = row.querySelector(".markdown") || row;
-      return (md.textContent || "").replace(/\\s+/g, "");
+      return window.__ux.visibleTextString(md, row);
     })()`;
 
     live.start();
@@ -315,6 +328,7 @@ export async function runE25({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       feedEndedAtEpochMs,
       shownText,
       fullText,
+      expectedText,
       expectedVisibleChars,
     });
     const ev = evaluateE25(metrics, limits);

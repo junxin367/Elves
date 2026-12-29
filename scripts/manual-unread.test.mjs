@@ -1474,7 +1474,6 @@ test("[LP-0576] 新建副标题动态展示、再点当前会话走快路径清�
   try {
     const rootMod = await viteServer.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
     const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    const convSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/conversationController.ts"), "utf8");
 
     // 1) C3-0151：新建副标题随本机/WSL 实例动态展示（通过 resolveSelectionHeaderText -> creationLocationText）
     const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
@@ -1515,7 +1514,7 @@ test("[LP-0576] 新建副标题动态展示、再点当前会话走快路径清�
     assert.match(rootSrc, /setRelatedSessionView\([\s\S]{0,450}switchSessionView\(/, "LP-0576 C3-0153：必须先落位 relatedSessionView 再切会话");
 
     // 4) C3-0154：首次冷切在线（含首次 SSE CONNECTING 无退避）不闪现 IndexedDB 旧快照；离线或错误退避时回退读取持久化快照并合并 view:last
-    assert.match(convSrc, /首次阅读会话（含重启\/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容/, "LP-0576 C3-0154：须保留用户明确要求注释");
+    // 注：用户明确要求注释保留于生产源码 conversationController.ts，此处改为直接实测 runColdOpen 冷启动运行时行为。
     const runColdOpen = async streamState => {
       const liveStore = createThreadLiveStore();
       const sidebarStore = createSidebarStore();
@@ -1822,9 +1821,7 @@ test("[LP-0735] reconcileSelectedThread 保留 AGY-008 注释与诊断日志、b
   const server = await getLpkViteServer();
   const sidebarMod = await server.ssrLoadModule("/src/workspace/shell/WorkspaceSidebar.tsx");
 
-  // 1) AGY-008 用户要求注释（C3-0251）
-  const ctrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/sidebarController.ts"), "utf8");
-  assert.match(ctrlSrc, /外部 CLI 在已打开的 AGY 会话里继续或回退后，也要静默重读详情/, "sidebarController 必须保留 AGY-008 用户要求原文注释");
+  // 1) AGY-008：用户要求注释保留于生产源码 sidebarController.ts，此处以运行时静默重读行为核验外部 CLI 继续/回退场景（C3-0251）
 
   // 2) reconcileSelectedThread 重载时写 sidebar.reconcileSelectedThread 诊断日志，creating/busy 时跳过重载
   const sidebarStore = createSidebarStore();
@@ -1890,6 +1887,45 @@ test("[LP-0735] reconcileSelectedThread 保留 AGY-008 注释与诊断日志、b
       projects: [],
     });
     assert.equal(reloads.length, 1, "busy=true（切换中/在途读）时不得误触发 reconcileSelectedThread 重载");
+
+    // 恢复空闲后，按 AGY-008 用户要求（外部 CLI 继续或回退后静默重读详情）仅推进 updatedAt 也须静默重读并写诊断日志
+    activeState = { ...activeState, creating: false, busy: false, thread: { id: "antigravity-735", externalWriter: false } };
+    ctrl.reconcileSelectedThread({
+      recent: [{ id: "antigravity-735", externalWriter: false, updatedAt: 4000 }],
+      pinnedThreads: [],
+      projects: [],
+    });
+    assert.equal(reloads.length, 2, "AGY-008：空闲会话在外部更新 updatedAt 后必须静默重读详情");
+    assert.equal(reloads.at(-1), "content", "AGY-008：外部 updatedAt 推进必须走 content 重读而非 ownership");
+    assert.ok(
+      diagnostics.some(item => item.name === "sidebar.reconcileSelectedThread" && item.fields?.reason === "content"),
+      "AGY-008：内容过期重读必须写入 reason=content 的 sidebar.reconcileSelectedThread 诊断日志",
+    );
+
+    // 负向边界（对齐 sidebarController.ts AGY-008 用户要求）：非 antigravity-* 会话仅外部推进 updatedAt 不得触发内容过期重读
+    for (const nonAgyId of ["codex-735", "claude-735"]) {
+      const reloadsBefore = reloads.length;
+      const diagBefore = diagnostics.length;
+      activeState = {
+        selectedId: nonAgyId,
+        creating: false,
+        busy: false,
+        active: false,
+        thread: { id: nonAgyId, externalWriter: false },
+      };
+      ctrl.reconcileSelectedThread({
+        recent: [{ id: nonAgyId, externalWriter: false, updatedAt: 5000 }],
+        pinnedThreads: [],
+        projects: [],
+      });
+      ctrl.reconcileSelectedThread({
+        recent: [{ id: nonAgyId, externalWriter: false, updatedAt: 6000 }],
+        pinnedThreads: [],
+        projects: [],
+      });
+      assert.equal(reloads.length, reloadsBefore, `AGY-008 负向边界：${nonAgyId} 外部推进 updatedAt 不得触发内容过期重读`);
+      assert.equal(diagnostics.length, diagBefore, `AGY-008 负向边界：${nonAgyId} 不得记录多余的 reconcileSelectedThread 日志`);
+    }
   } finally {
     ctrl.dispose();
   }
@@ -1944,7 +1980,9 @@ test("[LP-0735] reconcileSelectedThread 保留 AGY-008 注释与诊断日志、b
       sidebarBusy: false,
       selectedThreadId: "other",
       threadLiveById: {},
-      receiptOwners: { main: { pending: { threadId: "t-pending" }, activities: {}, approvals: [], questions: [] } },
+      receiptOwners: {},
+      // 对齐 49cc6a077 后的真实签名：待确认发送回执已由 owner.pending 迁移至 receiptPendings
+      receiptPendings: { "thread:t-pending": { threadId: "t-pending" } },
     }),
     true,
     "存在待确认发送回执时删除菜单项必须禁用",

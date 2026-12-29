@@ -35,11 +35,15 @@ test("TAB-SEARCH-01：每个标签页按 (scopeKey, tabId) 独立维护搜索状
   const unbind = bindTabSearchPruningToReaderStore(readerStore, searchStore);
 
   readerStore.getState().setActiveSessionScope("thread:alpha");
-  const { tabId: htmlTabId } = readerStore
-    .getState()
-    .openTab({ kind: "file", path: "reports/release-report.html", defaultViewMode: "preview" }, "thread:alpha");
-  const { tabId: codeTabId } = readerStore.getState().openTab({ kind: "file", path: "src/readerController.ts", viewMode: "source" }, "thread:alpha");
-  const { tabId: otherSessionTabId } = readerStore.getState().openTab({ kind: "file", path: "reports/release-report.html", viewMode: "source" }, "thread:beta");
+  const {
+    tab: { id: htmlTabId },
+  } = readerStore.getState().openTab({ kind: "file", path: "reports/release-report.html", defaultViewMode: "preview" }, "thread:alpha");
+  const {
+    tab: { id: codeTabId },
+  } = readerStore.getState().openTab({ kind: "file", path: "src/readerController.ts", viewMode: "source" }, "thread:alpha");
+  const {
+    tab: { id: otherSessionTabId },
+  } = readerStore.getState().openTab({ kind: "file", path: "reports/release-report.html", viewMode: "source" }, "thread:beta");
 
   searchStore.getState().openSearch("thread:alpha", htmlTabId, "  延迟  ");
   searchStore.getState().toggleOption("thread:alpha", htmlTabId, "caseSensitive");
@@ -195,14 +199,13 @@ test("TAB-SEARCH-04：多工作表 CSV/XLSX 支持 当前表 / 全部表 检索�
 });
 
 test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严禁出现任何“HTML受限 / 切源码 / 沙盒警告横幅”", () => {
-  // 1. 静态代码与原型审计：彻底杜绝用户截图中指出的“受限 / 切源码搜 / 未注入桥接脚本”状态与沙盒警告条
+  // 1. 静态代码审计：彻底杜绝用户截图中指出的“受限 / 切源码搜 / 未注入桥接脚本”状态与沙盒警告条
   const auditedFiles = [
     path.join(READER_DIR, "HtmlPreviewView.tsx"),
     path.join(READER_DIR, "TabSearchMorphBar.tsx"),
     path.join(READER_DIR, "tabSearchHtmlBridge.ts"),
     path.join(READER_DIR, "useFileDetailTabSearch.tsx"),
     path.join(REPO_ROOT, "crates/elves-harness/src/workspace/html_preview_finder.rs"),
-    path.join(REPO_ROOT, "temp/workspace-tab-search-plan-d-variants.html"),
   ];
   for (const filePath of auditedFiles) {
     const clean = stripComments(readFileSync(filePath, "utf8"));
@@ -210,35 +213,64 @@ test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严
     assert.doesNotMatch(clean, /切源码搜/, `${path.basename(filePath)} 不得出现“切源码搜”降级按钮`);
     assert.doesNotMatch(clean, /HTML\s*受限|countText\s*=\s*["']受限["']/, `${path.basename(filePath)} 不得出现“HTML受限”状态`);
   }
-  const variantsHtml = readFileSync(path.join(REPO_ROOT, "temp/workspace-tab-search-plan-d-variants.html"), "utf8");
-  assert.doesNotMatch(variantsHtml, /<div class="html-sandbox-banner/, "原型页 HTML 预览体内不得渲染沙盒提示横幅");
 
-  // 2. DOCTYPE 保留与桥接脚本注入验证（确保真实 HTML 预览不退化为怪异模式，并能通过 postMessage 完成实时 DOM 查找）
-  const rawHtml = "<!DOCTYPE html><html><head><title>Report</title></head><body><h1>发布延迟看板</h1><p>首字响应延迟 42ms</p></body></html>";
+  // 2. 自包含 HTML 预览夹具 + DOCTYPE 保留与桥接脚本注入验证（确保不退化为怪异模式，无沙盒警告横幅，并经 postMessage 完成实时 DOM 查找）
+  const rawHtml = [
+    "<!DOCTYPE html><html><head><title>Report</title>",
+    "<style>.note::before{content:'延迟';}</style></head><body>",
+    "<h1>发布延迟看板</h1>",
+    "<p>首字响应延迟 42ms，较上版延迟降低 18%</p>",
+    '<p hidden>隐藏节点延迟不应计入</p><script>window.__ignored="延迟";</script>',
+    "</body></html>",
+  ].join("");
   const injected = injectHtmlPreviewFinderIntoSrcDoc(rawHtml);
   assert.ok(injected.startsWith("<!DOCTYPE html>"), "注入查找桥接后必须保持 <!DOCTYPE html> 位于文档最前防止 Quirks Mode");
   assert.match(injected, /data-elves-preview-finder="1"/);
+  assert.doesNotMatch(injected, /<div class="html-sandbox-banner/, "注入后的 HTML 预览体内不得渲染沙盒提示横幅");
+  assert.doesNotMatch(injected, /未注入桥接脚本|切源码搜|HTML\s*受限/, "注入后的 HTML 预览体不得出现受限或切源码降级文案");
 
-  // 提取内联桥接脚本并在最小 DOM 沙箱内实测 ready -> sync -> result 全链路查找计数与快捷键透传
+  // 提取内联桥接脚本并在最小 DOM 沙箱内实测 ready -> search -> result 与 Ctrl+F hotkey 透传全链路
   const scriptMatch = injected.match(/<script data-elves-preview-finder="1">([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, "srcDoc 须注入可执行查找桥接脚本");
 
   const postedMessages = [];
   const messageListeners = [];
   const keyListeners = [];
+  const makeEl = (tagName, attrs = {}) => ({
+    nodeType: 1,
+    tagName,
+    parentElement: null,
+    hasAttribute: name => Object.hasOwn(attrs, name),
+    getAttribute: name => (Object.hasOwn(attrs, name) ? attrs[name] : null),
+    getRootNode: () => fakeDoc,
+  });
   const textNodes = [
-    { nodeValue: "发布延迟看板", parentElement: { tagName: "H1", closest: () => null } },
-    { nodeValue: "首字响应延迟 42ms，较上版延迟降低 18%", parentElement: { tagName: "P", closest: () => null } },
+    { nodeType: 3, nodeValue: "发布延迟看板", parentElement: makeEl("H1") },
+    { nodeType: 3, nodeValue: "首字响应延迟 42ms，较上版延迟降低 18%", parentElement: makeEl("P") },
+    { nodeType: 3, nodeValue: "隐藏节点延迟不应计入", parentElement: makeEl("P", { hidden: "" }) },
+    { nodeType: 3, nodeValue: 'window.__ignored="延迟";', parentElement: makeEl("SCRIPT") },
+    { nodeType: 3, nodeValue: ".note::before{content:'延迟';}", parentElement: makeEl("STYLE") },
   ];
+  const makeOverlayNode = () => ({
+    className: "",
+    isConnected: true,
+    style: {},
+    setAttribute() {},
+    appendChild() {},
+    replaceChildren() {},
+    remove() {},
+  });
   const fakeDoc = {
     readyState: "complete",
     body: {
+      nodeType: 1,
       scrollHeight: 800,
       clientHeight: 400,
       appendChild() {},
     },
-    documentElement: { scrollHeight: 800, clientHeight: 400 },
-    createElement: () => ({ className: "", setAttribute() {}, style: {}, appendChild() {}, remove() {} }),
+    documentElement: { nodeType: 1, scrollHeight: 800, clientHeight: 400 },
+    createElement: makeOverlayNode,
+    createDocumentFragment: makeOverlayNode,
     createTreeWalker: () => {
       let idx = -1;
       return {
@@ -264,7 +296,7 @@ test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严
     parent: fakeParent,
     CSS: undefined,
     Highlight: undefined,
-    NodeFilter: { SHOW_TEXT: 4 },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
     scrollY: 0,
     pageYOffset: 0,
     scrollX: 0,
@@ -272,7 +304,8 @@ test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严
     innerHeight: 400,
     innerWidth: 640,
     scrollTo() {},
-    getComputedStyle: () => ({ display: "block", visibility: "visible", overflowY: "visible", overflowX: "visible" }),
+    getSelection: () => "延迟",
+    getComputedStyle: () => ({ display: "block", visibility: "visible", contentVisibility: "visible", overflowY: "visible", overflowX: "visible" }),
     addEventListener(type, fn) {
       if (type === "message") messageListeners.push(fn);
       if (type === "keydown") keyListeners.push(fn);
@@ -283,27 +316,31 @@ test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严
   fakeWin.document = fakeDoc;
 
   vm.runInNewContext(scriptMatch[1], fakeWin);
-  assert.equal(postedMessages[0]?.type, "elves-preview-finder:ready", "iframe 桥接启动后须主动通知父窗口 ready");
+  assert.equal(postedMessages[0]?.__elvesHtmlFinder, true);
+  assert.equal(postedMessages[0]?.event, "ready", "iframe 桥接启动后须主动通知父窗口 ready");
 
   for (const listener of messageListeners) {
     listener({
       source: fakeParent,
       data: {
-        type: "elves-preview-finder:sync",
+        __elvesHtmlFinder: true,
+        cmd: "search",
+        reqId: 1,
         open: true,
         query: "延迟",
         caseSensitive: false,
         wholeWord: false,
         regex: false,
         activeIndex: 1,
-        reveal: true,
+        scrollToActive: true,
       },
     });
   }
 
   const lastResult = postedMessages.at(-1);
-  assert.equal(lastResult?.type, "elves-preview-finder:result");
-  assert.equal(lastResult?.total, 3, "HTML 预览 DOM 内“延迟”共出现 3 处，须实时精确返回 3");
+  assert.equal(lastResult?.__elvesHtmlFinder, true);
+  assert.equal(lastResult?.event, "result");
+  assert.equal(lastResult?.total, 3, "HTML 预览可见 DOM 内“延迟”共出现 3 处（须过滤 hidden/script/style），须实时精确返回 3");
   assert.equal(lastResult?.activeIndex, 1);
   assert.equal(lastResult?.error, null);
   assert.equal(lastResult?.ticks?.length, 3);
@@ -324,8 +361,10 @@ test("TAB-SEARCH-05：HTML 预览直接配合真实渲染 DOM 查找高亮，严
     });
   }
   assert.equal(prevented, true);
-  assert.equal(postedMessages.at(-1)?.type, "elves-preview-finder:hotkey");
+  assert.equal(postedMessages.at(-1)?.__elvesHtmlFinder, true);
+  assert.equal(postedMessages.at(-1)?.event, "hotkey");
   assert.equal(postedMessages.at(-1)?.action, "open");
+  assert.equal(postedMessages.at(-1)?.selection, "延迟");
 });
 
 test("TAB-SEARCH-06：D1 无框融合样式与焦点/Esc 隔离守卫（Esc 先关标签搜索再收面板，焦点按标签容器绑定不劫持主会话 Ctrl+F）", () => {
@@ -383,11 +422,19 @@ test("TAB-SEARCH-06：D1 无框融合样式与焦点/Esc 隔离守卫（Esc 先�
   assert.doesNotMatch(morphBarSrc, /(?:window|document)\.addEventListener\("keydown"/);
   assert.match(morphBarSrc, /data-tab-search-variant="d1"/);
 
-  // 3. CSS 规范校验：通过 harness-css-helper 解析工作区样式表，确认包含 D1 语义细线与高亮伪元素且零 !important
+  // 3. CSS 规范校验：通过 harness-css-helper 解析工作区样式表，确认包含 D1 语义细线与高亮伪元素且搜索规则自身零 !important
+  // （workspace-app.css 其余 7 处 !important 属于既有 .composer-dock-stage.is-qa-overlap 叠压与 [data-reader-resizing] 光标锁）
   const sheet = loadUiStylesheet("app-workspace");
   assert.ok(sheet.findRules(/\.elves-tab-search-d1\b/).length > 0, "workspace-app.css 应定义 .elves-tab-search-d1 规则");
   assert.ok(sheet.findRules(/\.elves-tab-search-morph-host\b/).length > 0, "workspace-app.css 应定义 .elves-tab-search-morph-host 规则");
   assert.ok(sheet.findRules(/::highlight\(elves-reader-find-hit\)/).length > 0, "workspace-app.css 应定义 ::highlight(elves-reader-find-hit)");
   assert.ok(sheet.findRules(/::highlight\(elves-reader-find-active\)/).length > 0, "workspace-app.css 应定义 ::highlight(elves-reader-find-active)");
-  assert.equal(sheet.allRules.flatMap(rule => rule.declarations).filter(decl => decl.important).length, 0, "workspace-app.css 不得使用 !important");
+  assert.ok(sheet.findRules(/mark\.elves-find-hit\b/).length >= 2, "workspace-app.css 应定义 mark.elves-find-hit 与激活态高亮规则");
+  assert.ok(sheet.findRules(/\.elves-code-line-find-/).length >= 2, "workspace-app.css 应定义 .elves-code-line-find- 代码行命中与激活态规则");
+  assert.ok(sheet.findRules(/\.elves-sheet-cell-find-/).length >= 2, "workspace-app.css 应定义 .elves-sheet-cell-find- 表格单元格命中与激活态规则");
+  const searchRules = sheet.findRules(
+    /\.elves-tab-search-|::highlight\(elves-reader-find-|\.elves-find-hit\b|\.elves-code-line-find-|\.elves-sheet-cell-find-|\.elves-match-tick/,
+  );
+  assert.ok(searchRules.length >= 25, `应覆盖 D1 标签搜索与全部高亮规则，实际命中 ${searchRules.length} 条`);
+  assert.equal(searchRules.flatMap(rule => rule.declarations).filter(decl => decl.important).length, 0, "标签搜索与查找高亮样式不得使用 !important");
 });

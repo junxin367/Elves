@@ -16,6 +16,11 @@ use crate::storage::{self, Domain};
 
 const MAX_JSON: u64 = 64 * 1024 * 1024;
 const DONE: &str = storage::COMPLETION_MARKER;
+const CLAUDE_TURNS_DIR: &str = "claude-session-turns";
+const ANTIGRAVITY_TURNS_DIR: &str = "antigravity-session-turns";
+const SESSION_STORE_DB_FILE: &str = crate::session_store_bridge::SESSION_STORE_DB_FILE;
+const SESSION_STORE_WAL_FILE: &str = "session-store.db-wal";
+const SESSION_STORE_SHM_FILE: &str = "session-store.db-shm";
 /// 安装器刚结束残余 Elves 进程后，Windows 内核释放文件句柄与映像映射存在短暂窗口；
 /// 对共享/锁占用冲突按 3 秒总预算做指数退避重试，非占用类错误（如权限拒绝）立即失败。
 const TRANSIENT_CONFLICT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
@@ -366,6 +371,9 @@ impl Pending {
             matches!(
                 first.as_ref(),
                 "harness.db"
+                    | SESSION_STORE_DB_FILE
+                    | SESSION_STORE_WAL_FILE
+                    | SESSION_STORE_SHM_FILE
                     | storage::FORMAT_MARKER
                     | "claude-session-turns"
                     | "antigravity-session-turns"
@@ -523,7 +531,9 @@ impl Pending {
                 0
             } else if operation.after.is_none() {
                 3
-            } else if operation.relative == storage::FILE {
+            } else if operation.relative == storage::FILE
+                || operation.relative == SESSION_STORE_DB_FILE
+            {
                 2
             } else {
                 1
@@ -708,8 +718,14 @@ fn ensure_no_pending_upgrade(state: &Path) -> anyhow::Result<()> {
 fn installer_backup_file(name: &str) -> bool {
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let base = |value: &str| {
-        matches!(value, "manifest.json" | "database.new")
-            || value.strip_prefix("before-").is_some_and(digits)
+        matches!(
+            value,
+            "manifest.json"
+                | "database.new"
+                | "session-store.new"
+                | "session-store.new-wal"
+                | "session-store.new-shm"
+        ) || value.strip_prefix("before-").is_some_and(digits)
             || value.strip_prefix("after-").is_some_and(digits)
             || value
                 .strip_prefix(".elves-upgrade-")
@@ -991,6 +1007,21 @@ fn validate_database(state: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_session_store_database(state: &Path) -> anyhow::Result<()> {
+    let path = state.join(SESSION_STORE_DB_FILE);
+    ensure!(regular(&path)?, "会话存储库缺失");
+    let connection =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("无法只读打开会话存储库：{}", path.display()))?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    let check: String = connection
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .context("会话存储库完整性校验失败")?;
+    ensure!(check == "ok", "会话存储库完整性校验失败：{check}");
+    connection.close().map_err(|(_, e)| e)?;
+    Ok(())
+}
+
 /// 将历史独立的 `prompt-optimize-settings.json` 迁入 SQLite `Domain::SharedSettings`（`values.promptOptimization`），
 /// 并通过 `pending.capture` 在安装提交时原子清理旧文件、失败时完整回滚；
 /// 不符合新 schema（例如早期本地代理版 `version: 4`）或 `shared_settings` 已有该配置时，仅清理旧文件并记录为已失效缓存，避免阻塞升级。
@@ -1054,6 +1085,566 @@ fn migrate_prompt_optimization_into_db(
     Ok(true)
 }
 
+enum ColdSidecarSource {
+    /// 首次迁移阶段已由 `pending.stage_json` 暂存在 `backup_dir` 内的侧文件副本。
+    Staged { path: PathBuf },
+    /// 磁盘 `state/{turns_dir}/{id}.json` 原侧文件，只读访问且须校验未逃逸 `canonical_turns_dir`。
+    Disk {
+        path: PathBuf,
+        canonical_turns_dir: PathBuf,
+    },
+}
+
+impl ColdSidecarSource {
+    fn display_path(&self) -> &Path {
+        match self {
+            Self::Staged { path } | Self::Disk { path, .. } => path.as_path(),
+        }
+    }
+}
+
+struct ColdSessionCandidate {
+    session_id: String,
+    backend: &'static str,
+    instance_id: String,
+    native_id: String,
+    title: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    mtime_ms: i64,
+    source: ColdSidecarSource,
+}
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn read_existing_session_ids_from_conn(
+    conn: &rusqlite::Connection,
+) -> anyhow::Result<HashSet<String>> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_meta')",
+            [],
+            |row| row.get(0),
+        )
+        .context("检查 session_meta 表失败")?;
+    if !has_table {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM session_meta")
+        .context("读取已有会话列表失败")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>, _>>()
+        .context("遍历已有会话列表失败")?;
+    Ok(ids)
+}
+
+fn deletion_tombstones(
+    conn: &rusqlite::Connection,
+    domain: Domain,
+) -> anyhow::Result<(HashSet<String>, HashSet<(String, String)>)> {
+    let mut thread_ids = HashSet::new();
+    let mut native_pairs = HashSet::new();
+    let Some(Value::Object(records)) = storage::read_document(conn, domain)? else {
+        return Ok((thread_ids, native_pairs));
+    };
+    for (key, record) in records {
+        thread_ids.insert(key);
+        if let Some(tid) = record.get("threadId").and_then(Value::as_str) {
+            thread_ids.insert(tid.to_owned());
+        }
+        if let Some(list) = record.get("threadIds").and_then(Value::as_array) {
+            for tid in list.iter().filter_map(Value::as_str) {
+                thread_ids.insert(tid.to_owned());
+            }
+        }
+        let instance_id = record
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !instance_id.is_empty()
+            && let Some(natives) = record.get("nativeIds").and_then(Value::as_array)
+        {
+            for native in natives.iter().filter_map(Value::as_str) {
+                if !native.is_empty() {
+                    native_pairs.insert((instance_id.to_owned(), native.to_owned()));
+                }
+            }
+        }
+    }
+    Ok((thread_ids, native_pairs))
+}
+
+fn safe_turns_dir(
+    state: &Path,
+    dir_name: &str,
+    warnings: &mut Vec<String>,
+) -> Option<(PathBuf, PathBuf)> {
+    let path = state.join(dir_name);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warnings.push(format!("无法检查冷历史目录 {}：{error}", path.display()));
+            return None;
+        }
+    };
+    if !meta.is_dir() || elves_core::is_link_metadata(&meta) {
+        warnings.push(format!("跳过非普通冷历史目录或链接：{}", path.display()));
+        return None;
+    }
+    match path.canonicalize() {
+        Ok(canonical) => Some((path, canonical)),
+        Err(error) => {
+            warnings.push(format!("无法规范化冷历史目录 {}：{error}", path.display()));
+            None
+        }
+    }
+}
+
+fn valid_cold_session_id(backend: &str, id: &str) -> bool {
+    if id.is_empty() || id.contains(['/', '\\', '\0']) || matches!(id, "." | "..") {
+        return false;
+    }
+    match backend {
+        "claude" => {
+            crate::claude::Claude::owns_id(id)
+                && id
+                    .strip_prefix("claude-")
+                    .is_some_and(elves_core::is_canonical_uuid)
+        }
+        "antigravity" => {
+            crate::antigravity::Antigravity::owns_id(id)
+                && !crate::antigravity::Antigravity::is_subagent_id(id)
+        }
+        _ => false,
+    }
+}
+
+fn real_instance_id(backend: &str, conv: &Value) -> anyhow::Result<String> {
+    let config = conv.get("config").context("缺少实例配置")?;
+    match backend {
+        "claude" => {
+            let parsed: crate::claude::WslConfig =
+                serde_json::from_value(config.clone()).context("Claude 实例配置无效")?;
+            Ok(parsed.instance_id())
+        }
+        "antigravity" => {
+            let parsed: crate::antigravity::acp::EnvConfig =
+                serde_json::from_value(config.clone()).context("Antigravity 实例配置无效")?;
+            Ok(parsed.instance_id())
+        }
+        _ => anyhow::bail!("不支持的冷历史后端：{backend}"),
+    }
+}
+
+fn find_staged_sidecar(
+    pending: &Pending,
+    backup_dir: &Path,
+    relative: &str,
+) -> Option<Option<PathBuf>> {
+    let op = pending
+        .operations
+        .iter()
+        .find(|op| op.root == "state" && op.relative == relative)?;
+    if op.after.is_none() {
+        return Some(None);
+    }
+    if op.before == op.after {
+        return None;
+    }
+    Some(Some(backup_dir.join(&op.staged)))
+}
+
+fn collect_cold_history_candidates(
+    pending: &Pending,
+    backup_dir: &Path,
+    db_conn: &rusqlite::Connection,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<ColdSessionCandidate>> {
+    let state = &pending.state_directory;
+    let mut candidates = Vec::new();
+    for (backend, domain, deletions_domain, turns_dir_name) in [
+        (
+            "claude",
+            Domain::Claude,
+            Domain::ClaudeDeletions,
+            CLAUDE_TURNS_DIR,
+        ),
+        (
+            "antigravity",
+            Domain::Antigravity,
+            Domain::AntigravityDeletions,
+            ANTIGRAVITY_TURNS_DIR,
+        ),
+    ] {
+        let Some(doc) = storage::read_document(db_conn, domain)? else {
+            continue;
+        };
+        let Some(conversations) = doc.get("conversations").and_then(Value::as_object) else {
+            continue;
+        };
+        let disk_turns_dir = safe_turns_dir(state, turns_dir_name, warnings);
+        let (deleted_threads, deleted_natives) = deletion_tombstones(db_conn, deletions_domain)?;
+        for (id, conv) in conversations {
+            if conv.get("deleted").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            // Claude 仅共享分片会话使用侧文件正文，非共享内联会话绝不误读磁盘残留同名侧文件。
+            if backend == "claude" && conv.get("shared").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            if !valid_cold_session_id(backend, id) {
+                continue;
+            }
+            let instance_id = match real_instance_id(backend, conv) {
+                Ok(instance_id) => instance_id,
+                Err(error) => {
+                    warnings.push(format!("跳过缺少真实实例身份的冷历史会话 {id}：{error:#}"));
+                    continue;
+                }
+            };
+            let native_id = conv
+                .get("nativeId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            // 同步核对主 nativeId 与 supersededNativeIds，避免经 `/rewind` 替换后的已删会话复活。
+            let superseded_deleted = conv
+                .get("supersededNativeIds")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter().filter_map(Value::as_str).any(|old_native| {
+                        !old_native.is_empty()
+                            && deleted_natives
+                                .contains(&(instance_id.clone(), old_native.to_owned()))
+                    })
+                });
+            if deleted_threads.contains(id)
+                || (!native_id.is_empty()
+                    && deleted_natives.contains(&(instance_id.clone(), native_id.clone())))
+                || superseded_deleted
+            {
+                continue;
+            }
+
+            let relative = format!("{turns_dir_name}/{id}.json");
+            let (source, mtime_ms) = match find_staged_sidecar(pending, backup_dir, &relative) {
+                Some(None) => continue,
+                Some(Some(staged_path)) => {
+                    let meta = match staged_path.symlink_metadata() {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            warnings.push(format!(
+                                "跳过无法检查的暂存冷历史侧文件 {}：{error}",
+                                staged_path.display()
+                            ));
+                            continue;
+                        }
+                    };
+                    if !meta.is_file() || elves_core::is_link_metadata(&meta) {
+                        warnings.push(format!(
+                            "跳过非普通暂存冷历史侧文件：{}",
+                            staged_path.display()
+                        ));
+                        continue;
+                    }
+                    if meta.len() > MAX_JSON {
+                        warnings.push(format!(
+                            "跳过超过 64 MiB 的暂存冷历史侧文件：{}",
+                            staged_path.display()
+                        ));
+                        continue;
+                    }
+                    (
+                        ColdSidecarSource::Staged { path: staged_path },
+                        file_mtime_ms(&meta),
+                    )
+                }
+                None => {
+                    let Some((turns_dir, canonical_turns_dir)) = disk_turns_dir.as_ref() else {
+                        continue;
+                    };
+                    let sidecar_path = turns_dir.join(format!("{id}.json"));
+                    let meta = match sidecar_path.symlink_metadata() {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            warnings.push(format!(
+                                "跳过无法检查的冷历史侧文件 {}：{error}",
+                                sidecar_path.display()
+                            ));
+                            continue;
+                        }
+                    };
+                    if !meta.is_file() || elves_core::is_link_metadata(&meta) {
+                        warnings.push(format!(
+                            "跳过非普通冷历史侧文件或链接：{}",
+                            sidecar_path.display()
+                        ));
+                        continue;
+                    }
+                    if meta.len() > MAX_JSON {
+                        warnings.push(format!(
+                            "跳过超过 64 MiB 的冷历史侧文件：{}",
+                            sidecar_path.display()
+                        ));
+                        continue;
+                    }
+                    match sidecar_path.canonicalize() {
+                        Ok(canon) if canon.starts_with(canonical_turns_dir) => {}
+                        Ok(_) => {
+                            warnings
+                                .push(format!("跳过越界冷历史侧文件：{}", sidecar_path.display()));
+                            continue;
+                        }
+                        Err(error) => {
+                            warnings.push(format!(
+                                "跳过无法规范化的冷历史侧文件 {}：{error}",
+                                sidecar_path.display()
+                            ));
+                            continue;
+                        }
+                    }
+                    (
+                        ColdSidecarSource::Disk {
+                            path: sidecar_path,
+                            canonical_turns_dir: canonical_turns_dir.clone(),
+                        },
+                        file_mtime_ms(&meta),
+                    )
+                }
+            };
+            let title = conv
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let created_at_ms = conv
+                .get("createdAt")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| i64::try_from(v).unwrap_or(i64::MAX));
+            let updated_at_ms = conv
+                .get("updatedAt")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| i64::try_from(v).unwrap_or(i64::MAX));
+            candidates.push(ColdSessionCandidate {
+                session_id: id.clone(),
+                backend,
+                instance_id,
+                native_id,
+                title,
+                created_at_ms,
+                updated_at_ms,
+                mtime_ms,
+                source,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+fn read_sidecar_json_readonly(source: &ColdSidecarSource) -> anyhow::Result<Value> {
+    let path = source.display_path();
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && !elves_core::is_link_metadata(&meta),
+        "侧文件不是普通文件"
+    );
+    ensure!(meta.len() <= MAX_JSON, "侧文件超过 64 MiB");
+    if let ColdSidecarSource::Disk {
+        canonical_turns_dir,
+        ..
+    } = source
+    {
+        let canon = path.canonicalize()?;
+        ensure!(canon.starts_with(canonical_turns_dir), "侧文件路径越界");
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_JSON + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_JSON, "侧文件读取期间超过大小限制");
+    let value: Value = serde_json::from_slice(&bytes).context("侧文件 JSON 损坏")?;
+    ensure!(
+        value.is_array() || value.get("turns").is_some_and(Value::is_array),
+        "侧文件不是有效轮次数组或含 turns 数组的对象"
+    );
+    Ok(value)
+}
+
+fn remove_file_ignore_missing(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn cleanup_staged_session_store_files(backup_dir: &Path) {
+    for name in [
+        "session-store.new",
+        "session-store.new-wal",
+        "session-store.new-shm",
+    ] {
+        remove_file_ignore_missing(&backup_dir.join(name));
+    }
+}
+
+/// 面向安装升级期的原子可回滚冷历史批量迁入准备阶段（RETIRE-V030-LEGACY-IMPORT 前置能力）。
+/// 绝不直接修改 `state/session-store.db`：在 `backup_dir/session-store.new` 工作副本上合并已有库（含未 checkpoint WAL）
+/// 与合法冷历史侧文件，仅当实际导入至少 1 个会话时才通过 `pending` 登记原子替换与旧 `-wal`/`-shm` 清理。
+/// 严格只读原 `claude-session-turns/{id}.json` 与 `antigravity-session-turns/{id}.json`，绝不删除或改写原侧文件。
+fn prepare_cold_history_migration(
+    pending: &mut Pending,
+    harness_db_path: &Path,
+    report: &mut Report,
+) -> anyhow::Result<usize> {
+    if !regular(harness_db_path)? {
+        return Ok(0);
+    }
+    let backup_dir = pending.backup_dir()?;
+    let source_ro = rusqlite::Connection::open_with_flags(
+        harness_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .with_context(|| {
+        format!(
+            "无法只读打开主库以扫描冷历史：{}",
+            harness_db_path.display()
+        )
+    })?;
+    let candidates = collect_cold_history_candidates(
+        pending,
+        &backup_dir,
+        &source_ro,
+        &mut report.cleanup.warnings,
+    )?;
+    drop(source_ro);
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let state = pending.state_directory.clone();
+    let staged_session_db = backup_dir.join("session-store.new");
+    let staged_session_wal = backup_dir.join("session-store.new-wal");
+    let staged_session_shm = backup_dir.join("session-store.new-shm");
+    cleanup_staged_session_store_files(&backup_dir);
+
+    let source_session_db = state.join(SESSION_STORE_DB_FILE);
+    if regular(&source_session_db)? {
+        replace_file(&source_session_db, &staged_session_db)?;
+        let source_wal = state.join(SESSION_STORE_WAL_FILE);
+        if regular(&source_wal)? {
+            replace_file(&source_wal, &staged_session_wal)?;
+        }
+        let source_shm = state.join(SESSION_STORE_SHM_FILE);
+        if regular(&source_shm)? {
+            replace_file(&source_shm, &staged_session_shm)?;
+        }
+    }
+
+    let conn = rusqlite::Connection::open(&staged_session_db)
+        .with_context(|| format!("打开会话库暂存副本失败：{}", staged_session_db.display()))?;
+    elves_session_store::schema::configure_connection(&conn)?;
+    elves_session_store::schema::init_schema(&conn)?;
+    let mut existing_ids = read_existing_session_ids_from_conn(&conn)?;
+    let mut imported_sessions = 0usize;
+
+    for candidate in candidates {
+        if existing_ids.contains(&candidate.session_id) {
+            continue;
+        }
+        let mut legacy_json = match read_sidecar_json_readonly(&candidate.source) {
+            Ok(value) => value,
+            Err(error) => {
+                report.cleanup.warnings.push(format!(
+                    "跳过异常冷历史侧文件 {}：{error:#}",
+                    candidate.source.display_path().display()
+                ));
+                continue;
+            }
+        };
+        if candidate.backend == "antigravity" {
+            crate::antigravity::normalize_cold_turns_json(&mut legacy_json, &candidate.native_id);
+        }
+        let meta = elves_session_store::SessionMeta {
+            session_id: candidate.session_id.clone(),
+            backend: candidate.backend.to_owned(),
+            instance_id: candidate.instance_id,
+            native_id: candidate.native_id,
+            title: candidate.title,
+            created_at_ms: candidate.created_at_ms,
+            updated_at_ms: candidate.updated_at_ms,
+            turn_count: 0,
+            legacy_source_mtime_ms: Some(candidate.mtime_ms),
+            schema_version: elves_session_store::SCHEMA_VERSION,
+            content_generation: 0,
+        };
+        let imported = elves_session_store::import_legacy_session_json(&conn, &meta, &legacy_json)?;
+        if !imported.skipped {
+            existing_ids.insert(candidate.session_id);
+            imported_sessions += 1;
+            let key = match candidate.backend {
+                "claude" => "cold-claude-sessions",
+                "antigravity" => "cold-antigravity-sessions",
+                _ => "cold-sessions",
+            };
+            *report.imported_records.entry(key.into()).or_default() += 1;
+            *report
+                .imported_records
+                .entry("cold-session-turns".into())
+                .or_default() += imported.imported_turns;
+        }
+    }
+
+    if imported_sessions == 0 {
+        conn.close().map_err(|(_, e)| e)?;
+        cleanup_staged_session_store_files(&backup_dir);
+        return Ok(0);
+    }
+
+    // 切回 DELETE 模式并完整 checkpoint，确保待原子替换的单文件不依赖外部 `-wal`/`-shm` 且 SHA-256 稳定。
+    let (busy, _, _): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .context("会话库暂存副本 WAL checkpoint 失败")?;
+    ensure!(busy == 0, "会话库暂存副本 WAL checkpoint 未完成");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+        .context("会话库暂存副本切换 DELETE 日志模式失败")?;
+    ensure!(
+        mode.eq_ignore_ascii_case("delete"),
+        "会话库暂存副本未切回 DELETE 日志模式：{mode}"
+    );
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .context("会话库暂存副本完整性校验失败")?;
+    ensure!(check == "ok", "会话库暂存副本完整性校验失败：{check}");
+    conn.close().map_err(|(_, e)| e)?;
+    remove_file_ignore_missing(&staged_session_wal);
+    remove_file_ignore_missing(&staged_session_shm);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&staged_session_db)?
+        .sync_all()?;
+
+    pending.add("state", SESSION_STORE_DB_FILE, Some(&staged_session_db))?;
+    // 旧 WAL/SHM 通过 `pending.capture` 纳入同一事务：apply 时清除防错配，rollback 时按原件完整恢复。
+    for side_file in [SESSION_STORE_WAL_FILE, SESSION_STORE_SHM_FILE] {
+        if regular(&state.join(side_file))? {
+            pending.capture(side_file)?;
+        }
+    }
+    remove_file_ignore_missing(&staged_session_db);
+    Ok(imported_sessions)
+}
+
 fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()> {
     let state = pending.state_directory.clone();
     ensure!(
@@ -1063,8 +1654,9 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
     storage::check_format_marker(&state)?;
     if regular(&state.join(storage::FILE))? {
         validate_database(&state)?;
+        let has_prompt_opt = regular(&state.join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE))?;
         // 用户要求：已有 harness.db 但仍遗留旧独立 prompt-optimize-settings.json 时，在安装阶段识别迁入 shared_settings 并删除旧文件。
-        if regular(&state.join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE))? {
+        if has_prompt_opt {
             let staged_db = pending.backup_dir()?.join("database.new");
             let source_ro = rusqlite::Connection::open_with_flags(
                 state.join(storage::FILE),
@@ -1090,11 +1682,23 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             } else {
                 let _ = std::fs::remove_file(&staged_db);
             }
+            let effective_db = if db_updated {
+                staged_db
+            } else {
+                state.join(storage::FILE)
+            };
+            let _ = prepare_cold_history_migration(pending, &effective_db, report)?;
             pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
             return Ok(());
         }
+        let imported_cold =
+            prepare_cold_history_migration(pending, &state.join(storage::FILE), report)?;
         pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
-        report.already_current = true;
+        // 仅当既无遗留 prompt-optimize-settings.json 也无实际迁入冷历史会话时才标记 already_current；
+        // 仅存在损坏侧文件时已记录告警并跳过，不破坏 already_current 幂等语义。
+        if imported_cold == 0 {
+            report.already_current = true;
+        }
         return Ok(());
     }
     let staged_db = pending.backup_dir()?.join("database.new");
@@ -1194,6 +1798,7 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
         .open(&staged_db)?
         .sync_all()?;
     pending.add("state", storage::FILE, Some(&staged_db))?;
+    let _ = prepare_cold_history_migration(pending, &staged_db, report)?;
     pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
     Ok(())
 }
@@ -1263,8 +1868,22 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
     // 先验证备份和原数据未改变，再写启动阻断标记。直到 committed，任何失败都恢复旧组合。
     pending.verify_sources()?;
     pending.persist()?;
-    // 用户要求“安装成功且没有问题”后清理：替换校验之外，再用运行时同一规则回读实际主库。
-    if let Err(failure) = pending.apply().and_then(|_| validate_database(&state)) {
+    // 用户要求“安装成功且没有问题”后清理：替换校验之外，再用运行时同一规则回读实际主库与会话库，
+    // 任意失败均按统一恢复清单原子回滚至升级前状态。
+    let has_session_store_change = pending.operations.iter().any(|op| {
+        op.root == "state" && op.relative == SESSION_STORE_DB_FILE && op.before != op.after
+    });
+    if let Err(failure) = pending
+        .apply()
+        .and_then(|_| validate_database(&state))
+        .and_then(|_| {
+            if has_session_store_change {
+                validate_session_store_database(&state)
+            } else {
+                Ok(())
+            }
+        })
+    {
         match pending.rollback() {
             Ok(()) => {
                 let marker = state.join(storage::UPGRADE_PENDING);
@@ -1284,7 +1903,9 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
     std::fs::remove_file(&marker)?;
     sync_parent(&marker)?;
     // 清理是提交后的空间回收；失败只报告并留待下次成功安装重试，不能回滚已提交的新数据。
+    let cold_warnings = std::mem::take(&mut report.cleanup.warnings);
     report.cleanup = cleanup_completed_backups(&state);
+    report.cleanup.warnings.extend(cold_warnings);
     Ok(report)
 }
 
@@ -1366,5 +1987,878 @@ mod legacy_preview_cleanup_tests {
         let items = upgraded[0]["items"].as_array().unwrap();
         let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["u-1", "reply-0"]);
+    }
+}
+
+#[cfg(test)]
+mod cold_history_migration_tests {
+    use super::*;
+
+    fn sample_turn(id: &str, text: &str) -> Value {
+        json!({
+            "id": id,
+            "status": "completed",
+            "items": [
+                { "id": format!("{id}-u"), "type": "userMessage", "content": [{ "type": "text", "text": text }] },
+                { "id": format!("{id}-a"), "type": "agentMessage", "text": format!("reply:{text}"), "status": "completed" }
+            ]
+        })
+    }
+
+    fn claude_record(
+        native_id: &str,
+        config: &crate::claude::WslConfig,
+        title: &str,
+        created_at: u64,
+        updated_at: u64,
+        deleted: bool,
+    ) -> Value {
+        let id = format!("claude-{native_id}");
+        json!({
+            "id": id,
+            "backend": "claude",
+            "nativeId": native_id,
+            "projectId": "p1",
+            "cwd": "E:\\fixture",
+            "linuxCwd": "/fixture",
+            "config": config,
+            "title": title,
+            "model": "claude-sonnet-4-5",
+            "effort": "low",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "pinned": false,
+            "unread": false,
+            "deleted": deleted,
+            "resumed": true,
+            "shared": true,
+            "turns": []
+        })
+    }
+
+    fn agy_record(
+        id: &str,
+        native_id: &str,
+        config: &crate::antigravity::acp::EnvConfig,
+        title: &str,
+        created_at: u64,
+        updated_at: u64,
+        deleted: bool,
+    ) -> Value {
+        json!({
+            "id": id,
+            "backend": "antigravity",
+            "nativeId": native_id,
+            "projectId": "p1",
+            "cwd": "E:\\fixture",
+            "linuxCwd": "E:\\fixture",
+            "config": config,
+            "title": title,
+            "model": "gemini-4-neon",
+            "effort": "medium",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "pinned": false,
+            "unread": false,
+            "deleted": deleted
+        })
+    }
+
+    fn tombstone_record(thread_id: &str, instance_id: &str, native_id: &str, state: &str) -> Value {
+        json!({
+            "threadId": thread_id,
+            "instanceId": instance_id,
+            "nativeIds": [native_id],
+            "threadIds": [thread_id],
+            "deviceId": "device",
+            "requestId": "req-1",
+            "state": state,
+            "plan": null,
+            "environment": {},
+            "payloadHash": "a".repeat(64)
+        })
+    }
+
+    fn fixture_configs() -> (crate::claude::WslConfig, crate::antigravity::acp::EnvConfig) {
+        (
+            crate::claude::WslConfig {
+                distribution: "wsl-elves-us".into(),
+                user: "elves-test".into(),
+                executable: "/home/elves-test/.local/bin/claude".into(),
+            },
+            crate::antigravity::acp::EnvConfig {
+                distribution: String::new(),
+                user: String::new(),
+                executable: "C:\\bin\\agy.exe".into(),
+            },
+        )
+    }
+
+    fn write_sidecar(dir: &Path, id: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.json")), bytes).unwrap();
+    }
+
+    fn assert_sidecars_equal(pairs: &[(&Path, &str, &[u8])]) {
+        for (dir, id, expected) in pairs {
+            assert_eq!(
+                std::fs::read(dir.join(format!("{id}.json"))).unwrap(),
+                *expected
+            );
+        }
+    }
+
+    fn seed_single_claude_cold_state(
+        native_id: &str,
+        title: &str,
+        turn_id: &str,
+        text: &str,
+    ) -> (tempfile::TempDir, PathBuf, crate::claude::WslConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("migrations")).unwrap();
+        let state = state.canonicalize().unwrap();
+        let (claude_cfg, _) = fixture_configs();
+        let cold_id = format!("claude-{native_id}");
+        let db = storage::Database::open(&state).unwrap();
+        db.write(
+            Domain::Claude,
+            &json!({
+                "conversations": {
+                    &cold_id: claude_record(native_id, &claude_cfg, title, 10, 20, false),
+                }
+            }),
+        )
+        .unwrap();
+        drop(db);
+        write_sidecar(
+            &state.join(CLAUDE_TURNS_DIR),
+            &cold_id,
+            &serde_json::to_vec(&json!([sample_turn(turn_id, text)])).unwrap(),
+        );
+        (dir, state, claude_cfg, cold_id)
+    }
+
+    fn run_prepared_pending(state: &Path) -> (Pending, Report) {
+        let mut pending = Pending {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            phase: "prepared".into(),
+            state_directory: state.to_path_buf(),
+            install_directory: None,
+            operations: Vec::new(),
+        };
+        let backup_directory = pending.backup_dir().unwrap();
+        std::fs::create_dir(&backup_directory).unwrap();
+        let mut report = Report {
+            backup_directory,
+            ..Report::default()
+        };
+        prepare_data(&mut pending, &mut report).unwrap();
+        (pending, report)
+    }
+
+    #[test]
+    fn existing_db_migrates_claude_and_antigravity_cold_sidecars_idempotently_and_non_destructively()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (claude_cfg, agy_cfg) = fixture_configs();
+        let claude_native = "11111111-1111-4111-8111-111111111111";
+        let claude_id = format!("claude-{claude_native}");
+        let claude_del_flag_native = "22222222-2222-4222-8222-222222222222";
+        let claude_del_flag_id = format!("claude-{claude_del_flag_native}");
+        let claude_tombstone_native = "33333333-3333-4333-8333-333333333333";
+        let claude_tombstone_id = format!("claude-{claude_tombstone_native}");
+        let claude_existing_native = "44444444-4444-4444-8444-444444444444";
+        let claude_existing_id = format!("claude-{claude_existing_native}");
+        let claude_corrupt_native = "55555555-5555-4555-8555-555555555555";
+        let claude_corrupt_id = format!("claude-{claude_corrupt_native}");
+
+        let agy_native = "66666666-6666-4666-8666-666666666666";
+        let agy_id = format!("antigravity-{agy_native}");
+        let agy_tombstone_native = "77777777-7777-4777-8777-777777777777";
+        let agy_tombstone_id = format!("antigravity-{agy_tombstone_native}");
+
+        let db = storage::Database::open(state).unwrap();
+        db.write(
+            Domain::Claude,
+            &json!({
+                "conversations": {
+                    &claude_id: claude_record(claude_native, &claude_cfg, "真实 Claude 标题", 101, 202, false),
+                    &claude_del_flag_id: claude_record(claude_del_flag_native, &claude_cfg, "已删标记", 1, 2, true),
+                    &claude_tombstone_id: claude_record(claude_tombstone_native, &claude_cfg, "墓碑会话", 1, 2, false),
+                    &claude_existing_id: claude_record(claude_existing_native, &claude_cfg, "已有新轮次", 10, 20, false),
+                    &claude_corrupt_id: claude_record(claude_corrupt_native, &claude_cfg, "损坏侧文件", 10, 20, false),
+                }
+            }),
+        )
+        .unwrap();
+        db.write(
+            Domain::ClaudeDeletions,
+            &json!({
+                &claude_tombstone_id: tombstone_record(&claude_tombstone_id, &claude_cfg.instance_id(), claude_tombstone_native, "deleted")
+            }),
+        )
+        .unwrap();
+        db.write(
+            Domain::Antigravity,
+            &json!({
+                "conversations": {
+                    &agy_id: agy_record(&agy_id, agy_native, &agy_cfg, "真实 AGY 标题", 303, 404, false),
+                    &agy_tombstone_id: agy_record(&agy_tombstone_id, agy_tombstone_native, &agy_cfg, "AGY 墓碑", 1, 2, false),
+                }
+            }),
+        )
+        .unwrap();
+        db.write(
+            Domain::AntigravityDeletions,
+            &json!({
+                "antigravity-other-thread": {
+                    "threadId": "antigravity-other-thread",
+                    "instanceId": agy_cfg.instance_id(),
+                    "nativeIds": [agy_tombstone_native],
+                    "threadIds": ["antigravity-other-thread"],
+                    "deviceId": "device",
+                    "requestId": "req-2",
+                    "state": "pending",
+                    "plan": null,
+                    "environment": {},
+                    "payloadHash": "b".repeat(64)
+                }
+            }),
+        )
+        .unwrap();
+        drop(db);
+
+        // 预先在 session-store.db 写入 claude_existing_id 的更新轮次，验证迁入绝不覆盖已有记录。
+        let session_db_path = state.join(crate::session_store_bridge::SESSION_STORE_DB_FILE);
+        let pre_conn = rusqlite::Connection::open(&session_db_path).unwrap();
+        elves_session_store::schema::configure_connection(&pre_conn).unwrap();
+        elves_session_store::schema::init_schema(&pre_conn).unwrap();
+        let pre_meta = elves_session_store::SessionMeta::new(
+            &claude_existing_id,
+            "claude",
+            claude_cfg.instance_id(),
+            claude_existing_native,
+            "库内最新标题",
+            10,
+            999,
+        );
+        elves_session_store::import_legacy_session_json(
+            &pre_conn,
+            &pre_meta,
+            &json!([sample_turn("new-turn", "库内新消息")]),
+        )
+        .unwrap();
+        pre_conn.close().map_err(|(_, e)| e).unwrap();
+
+        let claude_dir = state.join(CLAUDE_TURNS_DIR);
+        let agy_dir = state.join(ANTIGRAVITY_TURNS_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let claude_raw = serde_json::to_vec(&json!([sample_turn("c-1", "Claude 冷历史")])).unwrap();
+        let agy_raw =
+            serde_json::to_vec(&json!({"turns": [sample_turn("a-1", "AGY 冷历史")]})).unwrap();
+        let stale_raw =
+            serde_json::to_vec(&json!([sample_turn("old-turn", "旧侧文件不应覆盖")])).unwrap();
+        std::fs::write(claude_dir.join(format!("{claude_id}.json")), &claude_raw).unwrap();
+        std::fs::write(
+            claude_dir.join(format!("{claude_del_flag_id}.json")),
+            &claude_raw,
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join(format!("{claude_tombstone_id}.json")),
+            &claude_raw,
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join(format!("{claude_existing_id}.json")),
+            &stale_raw,
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join(format!("{claude_corrupt_id}.json")),
+            b"{broken-json",
+        )
+        .unwrap();
+        std::fs::write(agy_dir.join(format!("{agy_id}.json")), &agy_raw).unwrap();
+        std::fs::write(agy_dir.join(format!("{agy_tombstone_id}.json")), &agy_raw).unwrap();
+
+        let first = migrate_fixture(state).unwrap();
+        assert!(
+            !first.already_current,
+            "有待迁冷历史侧文件时不得标为 already_current"
+        );
+        assert_eq!(first.imported_records.get("cold-claude-sessions"), Some(&1));
+        assert_eq!(
+            first.imported_records.get("cold-antigravity-sessions"),
+            Some(&1)
+        );
+        assert_eq!(first.imported_records.get("cold-session-turns"), Some(&2));
+        assert!(
+            first
+                .cleanup
+                .warnings
+                .iter()
+                .any(|w| w.contains(&claude_corrupt_id)),
+            "损坏侧文件应记录告警并安全跳过：{:?}",
+            first.cleanup.warnings
+        );
+
+        let verify_conn = rusqlite::Connection::open(&session_db_path).unwrap();
+        let c_meta = elves_session_store::get_session_meta(&verify_conn, &claude_id)
+            .unwrap()
+            .expect("Claude 冷历史应已迁入");
+        assert_eq!(c_meta.backend, "claude");
+        assert_eq!(c_meta.instance_id, claude_cfg.instance_id());
+        assert_ne!(
+            c_meta.instance_id,
+            format!("claude:{}", claude_cfg.distribution)
+        );
+        assert_eq!(c_meta.native_id, claude_native);
+        assert_eq!(c_meta.title, "真实 Claude 标题");
+        assert_eq!(c_meta.created_at_ms, 101);
+        assert_eq!(c_meta.updated_at_ms, 202);
+        let c_turns = elves_session_store::load_session_turns_hydrated(&verify_conn, &claude_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_turns.len(), 1);
+        assert_eq!(c_turns[0]["id"], "c-1");
+
+        let a_meta = elves_session_store::get_session_meta(&verify_conn, &agy_id)
+            .unwrap()
+            .expect("Antigravity 冷历史应已迁入");
+        assert_eq!(a_meta.backend, "antigravity");
+        assert_eq!(a_meta.instance_id, agy_cfg.instance_id());
+        assert_eq!(a_meta.native_id, agy_native);
+        assert_eq!(a_meta.title, "真实 AGY 标题");
+        assert_eq!(a_meta.created_at_ms, 303);
+        assert_eq!(a_meta.updated_at_ms, 404);
+        let a_turns = elves_session_store::load_session_turns_hydrated(&verify_conn, &agy_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_turns.len(), 1);
+        assert_eq!(a_turns[0]["id"], "a-1");
+
+        for skipped_id in [
+            &claude_del_flag_id,
+            &claude_tombstone_id,
+            &claude_corrupt_id,
+            &agy_tombstone_id,
+        ] {
+            assert!(
+                elves_session_store::get_session_meta(&verify_conn, skipped_id)
+                    .unwrap()
+                    .is_none(),
+                "已删除墓碑或损坏会话 {skipped_id} 不得迁入 session-store.db"
+            );
+        }
+
+        let existing_meta =
+            elves_session_store::get_session_meta(&verify_conn, &claude_existing_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(existing_meta.title, "库内最新标题");
+        let existing_turns =
+            elves_session_store::load_session_turns_hydrated(&verify_conn, &claude_existing_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(existing_turns.len(), 1);
+        assert_eq!(existing_turns[0]["id"], "new-turn");
+        verify_conn.close().map_err(|(_, e)| e).unwrap();
+
+        // 原始侧文件必须完整保留、未被删除或改写。
+        assert_sidecars_equal(&[
+            (&claude_dir, &claude_id, &claude_raw),
+            (&agy_dir, &agy_id, &agy_raw),
+        ]);
+
+        // 保留损坏侧文件原样再次运行升级：仍必须 100% 幂等（already_current == true）、
+        // 不修改 session-store.db，且损坏侧文件与正常原侧文件均原样保留。
+        let second = migrate_fixture(state).unwrap();
+        assert!(
+            second.already_current,
+            "仅剩损坏侧文件时再次升级必须保持 already_current == true"
+        );
+        assert_eq!(second.changed_files, 0);
+        assert!(
+            second
+                .imported_records
+                .get("cold-claude-sessions")
+                .is_none()
+        );
+        assert!(
+            second
+                .imported_records
+                .get("cold-antigravity-sessions")
+                .is_none()
+        );
+        assert!(
+            second
+                .cleanup
+                .warnings
+                .iter()
+                .any(|w| w.contains(&claude_corrupt_id)),
+            "二次升级仍应记录损坏侧文件告警：{:?}",
+            second.cleanup.warnings
+        );
+        assert_sidecars_equal(&[
+            (&claude_dir, &claude_corrupt_id, b"{broken-json"),
+            (&claude_dir, &claude_id, &claude_raw),
+            (&agy_dir, &agy_id, &agy_raw),
+        ]);
+    }
+
+    #[test]
+    fn cold_history_antigravity_normalizes_dirty_runtime_state_and_m6_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let agy_cfg = crate::antigravity::acp::EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: "C:\\bin\\agy.exe".into(),
+        };
+        let agy_native = "88888888-8888-4888-8888-888888888888";
+        let agy_id = format!("antigravity-{agy_native}");
+        let agy_arr_native = "99999999-9999-4999-8999-999999999999";
+        let agy_arr_id = format!("antigravity-{agy_arr_native}");
+
+        let db = storage::Database::open(state).unwrap();
+        db.write(
+            Domain::Antigravity,
+            &json!({
+                "conversations": {
+                    &agy_id: agy_record(&agy_id, agy_native, &agy_cfg, "对象格式脏状态", 100, 200, false),
+                    &agy_arr_id: agy_record(&agy_arr_id, agy_arr_native, &agy_cfg, "数组格式脏状态", 100, 200, false),
+                }
+            }),
+        )
+        .unwrap();
+        drop(db);
+
+        let agy_dir = state.join(ANTIGRAVITY_TURNS_DIR);
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let dirty_turns = json!([
+            {
+                "id": "turn-1",
+                "status": "completed",
+                "_sessionMissing": true,
+                "items": [
+                    {
+                        "id": "u-1",
+                        "type": "userMessage",
+                        "pendingSteering": true,
+                        "content": [{ "type": "text", "text": "check tool" }]
+                    },
+                    {
+                        "id": "tool-1",
+                        "type": "dynamicToolCall",
+                        "status": "completed",
+                        "tool": "read_file",
+                        "contentItems": [{ "type": "text", "text": "duplicate tool output" }],
+                        "_acpRawOutput": "duplicate tool output",
+                        "result": { "text": "duplicate tool output" }
+                    }
+                ]
+            },
+            {
+                "id": "turn-2",
+                "status": "inProgress",
+                "_sessionMissing": true,
+                "items": [
+                    {
+                        "id": "u-2",
+                        "type": "userMessage",
+                        "pendingSteering": true,
+                        "content": [{ "type": "text", "text": "interrupted task" }]
+                    },
+                    {
+                        "id": "a-2",
+                        "type": "agentMessage",
+                        "status": "inProgress",
+                        "text": "partial reply"
+                    }
+                ]
+            }
+        ]);
+        let obj_raw = serde_json::to_vec(&json!({ "turns": dirty_turns })).unwrap();
+        let arr_raw = serde_json::to_vec(&dirty_turns).unwrap();
+        std::fs::write(agy_dir.join(format!("{agy_id}.json")), &obj_raw).unwrap();
+        std::fs::write(agy_dir.join(format!("{agy_arr_id}.json")), &arr_raw).unwrap();
+
+        let report = migrate_fixture(state).unwrap();
+        assert!(!report.already_current);
+        assert_eq!(
+            report.imported_records.get("cold-antigravity-sessions"),
+            Some(&2)
+        );
+
+        let conn = rusqlite::Connection::open(state.join(SESSION_STORE_DB_FILE)).unwrap();
+        for id in [&agy_id, &agy_arr_id] {
+            let turns = elves_session_store::load_session_turns_hydrated(&conn, id)
+                .unwrap()
+                .expect("应已迁入 Antigravity 冷历史");
+            assert_eq!(turns.len(), 2);
+            for turn in &turns {
+                assert!(
+                    turn.get("_sessionMissing").is_none(),
+                    "{id}: _sessionMissing 应被清洗：{turn}"
+                );
+                for item in turn["items"].as_array().unwrap() {
+                    assert_ne!(
+                        item.get("pendingSteering").and_then(Value::as_bool),
+                        Some(true),
+                        "{id}: pendingSteering 应被清洗：{item}"
+                    );
+                }
+            }
+            let tool = &turns[0]["items"][1];
+            assert!(
+                tool.get("_acpRawOutput").is_none(),
+                "{id}: M6 冗余 _acpRawOutput 应被去重：{tool}"
+            );
+            assert!(
+                tool.get("result").is_none(),
+                "{id}: M6 冗余 result.text 应被去重：{tool}"
+            );
+            assert_eq!(tool["contentItems"][0]["text"], "duplicate tool output");
+
+            assert_eq!(turns[1]["status"], "interrupted");
+            assert_eq!(turns[1]["error"]["source"], "antigravity");
+            assert_ne!(turns[1]["items"][1]["status"], "inProgress");
+        }
+        conn.close().map_err(|(_, e)| e).unwrap();
+
+        // 原始侧文件必须保持只读未改。
+        assert_eq!(
+            std::fs::read(agy_dir.join(format!("{agy_id}.json"))).unwrap(),
+            obj_raw
+        );
+        assert_eq!(
+            std::fs::read(agy_dir.join(format!("{agy_arr_id}.json"))).unwrap(),
+            arr_raw
+        );
+    }
+
+    #[test]
+    fn cold_history_respects_superseded_tombstones_subagents_and_claude_shared_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (claude_cfg, agy_cfg) = fixture_configs();
+
+        let claude_shared_native = "12121212-1212-4121-8121-121212121212";
+        let claude_shared_id = format!("claude-{claude_shared_native}");
+        let claude_inline_native = "23232323-2323-4232-8232-232323232323";
+        let claude_inline_id = format!("claude-{claude_inline_native}");
+
+        let agy_superseded_old = "34343434-3434-4343-8343-343434343434";
+        let agy_superseded_new = "45454545-4545-4454-8454-454545454545";
+        let agy_superseded_id = format!("antigravity-{agy_superseded_new}");
+
+        let agy_parent_native = "56565656-5656-4565-8565-565656565656";
+        let agy_child_native = "67676767-6767-4676-8676-676767676767";
+        let agy_subagent_id = crate::antigravity::subagents::child_id(
+            &format!("antigravity-{agy_parent_native}"),
+            agy_child_native,
+        )
+        .unwrap();
+        assert!(crate::antigravity::Antigravity::is_subagent_id(
+            &agy_subagent_id
+        ));
+
+        let mut inline_conv = claude_record(
+            claude_inline_native,
+            &claude_cfg,
+            "非共享内联会话",
+            10,
+            20,
+            false,
+        );
+        inline_conv["shared"] = json!(false);
+
+        let mut superseded_conv = agy_record(
+            &agy_superseded_id,
+            agy_superseded_new,
+            &agy_cfg,
+            "旧原生已被墓碑拦截",
+            10,
+            20,
+            false,
+        );
+        superseded_conv["supersededNativeIds"] = json!([agy_superseded_old]);
+
+        let db = storage::Database::open(state).unwrap();
+        db.write(
+            Domain::Claude,
+            &json!({
+                "conversations": {
+                    &claude_shared_id: claude_record(claude_shared_native, &claude_cfg, "共享对照组", 10, 20, false),
+                    &claude_inline_id: inline_conv,
+                }
+            }),
+        )
+        .unwrap();
+        db.write(
+            Domain::Antigravity,
+            &json!({
+                "conversations": {
+                    &agy_superseded_id: superseded_conv,
+                    &agy_subagent_id: agy_record(&agy_subagent_id, agy_child_native, &agy_cfg, "子智能体只读投影", 10, 20, false),
+                }
+            }),
+        )
+        .unwrap();
+        db.write(
+            Domain::AntigravityDeletions,
+            &json!({
+                "antigravity-deleted-wrapper": tombstone_record(
+                    "antigravity-deleted-wrapper",
+                    &agy_cfg.instance_id(),
+                    agy_superseded_old,
+                    "deleted"
+                )
+            }),
+        )
+        .unwrap();
+        drop(db);
+
+        let claude_dir = state.join(CLAUDE_TURNS_DIR);
+        let agy_dir = state.join(ANTIGRAVITY_TURNS_DIR);
+        let claude_raw = serde_json::to_vec(&json!([sample_turn("t-1", "claude")])).unwrap();
+        let agy_raw = serde_json::to_vec(&json!([sample_turn("t-2", "agy")])).unwrap();
+        for id in [&claude_shared_id, &claude_inline_id] {
+            write_sidecar(&claude_dir, id, &claude_raw);
+        }
+        for id in [&agy_superseded_id, &agy_subagent_id] {
+            write_sidecar(&agy_dir, id, &agy_raw);
+        }
+
+        let report = migrate_fixture(state).unwrap();
+        assert_eq!(
+            report.imported_records.get("cold-claude-sessions"),
+            Some(&1)
+        );
+        assert!(
+            report
+                .imported_records
+                .get("cold-antigravity-sessions")
+                .is_none()
+        );
+
+        let conn = rusqlite::Connection::open(state.join(SESSION_STORE_DB_FILE)).unwrap();
+        assert!(
+            elves_session_store::get_session_meta(&conn, &claude_shared_id)
+                .unwrap()
+                .is_some()
+        );
+        for skipped in [&claude_inline_id, &agy_superseded_id, &agy_subagent_id] {
+            assert!(
+                elves_session_store::get_session_meta(&conn, skipped)
+                    .unwrap()
+                    .is_none(),
+                "{skipped} 不应被迁入 session-store.db"
+            );
+        }
+        conn.close().map_err(|(_, e)| e).unwrap();
+    }
+
+    #[test]
+    fn cold_history_session_store_preserves_uncheckpointed_wal_and_rolls_back_atomically() {
+        let pre_native = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let pre_id = format!("claude-{pre_native}");
+        let cold_native = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let (_dir, state, claude_cfg, cold_id) =
+            seed_single_claude_cold_state(cold_native, "待迁冷会话", "cold-1", "冷消息");
+
+        // 在独立临时目录中创建含未 checkpoint WAL 帧的 session-store.db，并在关闭连接前复制出三件套。
+        let wal_src = tempfile::tempdir().unwrap();
+        let wal_src_db = wal_src.path().join(SESSION_STORE_DB_FILE);
+        let wal_conn = rusqlite::Connection::open(&wal_src_db).unwrap();
+        elves_session_store::schema::configure_connection(&wal_conn).unwrap();
+        wal_conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        elves_session_store::schema::init_schema(&wal_conn).unwrap();
+        let pre_meta = elves_session_store::SessionMeta::new(
+            &pre_id,
+            "claude",
+            claude_cfg.instance_id(),
+            pre_native,
+            "仅在 WAL 的热会话",
+            1,
+            2,
+        );
+        elves_session_store::import_legacy_session_json(
+            &wal_conn,
+            &pre_meta,
+            &json!([sample_turn("wal-1", "未 checkpoint 消息")]),
+        )
+        .unwrap();
+
+        let src_wal = wal_src.path().join(SESSION_STORE_WAL_FILE);
+        let src_shm = wal_src.path().join(SESSION_STORE_SHM_FILE);
+        assert!(
+            src_wal.metadata().unwrap().len() > 0,
+            "测试前置条件：WAL 必须非空"
+        );
+        std::fs::copy(&wal_src_db, state.join(SESSION_STORE_DB_FILE)).unwrap();
+        std::fs::copy(&src_wal, state.join(SESSION_STORE_WAL_FILE)).unwrap();
+        if src_shm.is_file() {
+            std::fs::copy(&src_shm, state.join(SESSION_STORE_SHM_FILE)).unwrap();
+        }
+        wal_conn.close().map_err(|(_, e)| e).unwrap();
+
+        let before_db = std::fs::read(state.join(SESSION_STORE_DB_FILE)).unwrap();
+        let before_wal = std::fs::read(state.join(SESSION_STORE_WAL_FILE)).unwrap();
+        let before_shm = std::fs::read(state.join(SESSION_STORE_SHM_FILE)).ok();
+        let assert_wal_triplet_intact = || {
+            assert_eq!(
+                std::fs::read(state.join(SESSION_STORE_DB_FILE)).unwrap(),
+                before_db
+            );
+            assert_eq!(
+                std::fs::read(state.join(SESSION_STORE_WAL_FILE)).unwrap(),
+                before_wal
+            );
+            assert_eq!(
+                std::fs::read(state.join(SESSION_STORE_SHM_FILE)).ok(),
+                before_shm
+            );
+        };
+
+        // 1. 验证：prepare + apply 成功后回滚，session-store.db / -wal / -shm 100% 字节级还原，绝无半写残留。
+        let (pending, report) = run_prepared_pending(&state);
+        assert_eq!(
+            report.imported_records.get("cold-claude-sessions"),
+            Some(&1)
+        );
+        assert!(
+            pending
+                .operations
+                .iter()
+                .any(|op| op.root == "state" && op.relative == SESSION_STORE_DB_FILE),
+            "session-store.db 必须纳入 pending 原子替换清单"
+        );
+        assert!(
+            pending.operations.iter().any(|op| op.root == "state"
+                && op.relative == SESSION_STORE_WAL_FILE
+                && op.after.is_none()),
+            "旧 session-store.db-wal 必须纳入 pending 原子清理清单"
+        );
+        // prepare 阶段绝不触碰原 state/session-store.db* 一字节。
+        assert_wal_triplet_intact();
+
+        pending.persist().unwrap();
+        pending.apply().unwrap();
+        validate_session_store_database(&state).unwrap();
+        assert!(!state.join(SESSION_STORE_WAL_FILE).exists());
+        assert!(!state.join(SESSION_STORE_SHM_FILE).exists());
+
+        // 模拟提交前任意后置阶段失败，触发原子回滚。
+        pending.rollback().unwrap();
+        assert_wal_triplet_intact();
+        std::fs::remove_file(state.join(storage::UPGRADE_PENDING)).unwrap();
+
+        // 2. 验证正常提交：既保留原本仅在未 checkpoint WAL 中的热会话，也完整迁入冷会话。
+        let applied = migrate_fixture(&state).unwrap();
+        assert!(!applied.already_current);
+        assert_eq!(
+            applied.imported_records.get("cold-claude-sessions"),
+            Some(&1)
+        );
+        assert!(!state.join(SESSION_STORE_WAL_FILE).exists());
+        assert!(!state.join(SESSION_STORE_SHM_FILE).exists());
+
+        let verify_conn = rusqlite::Connection::open(state.join(SESSION_STORE_DB_FILE)).unwrap();
+        assert!(
+            elves_session_store::get_session_meta(&verify_conn, &pre_id)
+                .unwrap()
+                .is_some(),
+            "原 WAL 中未 checkpoint 的会话必须完整保留"
+        );
+        assert!(
+            elves_session_store::get_session_meta(&verify_conn, &cold_id)
+                .unwrap()
+                .is_some(),
+            "冷历史会话必须成功迁入"
+        );
+        verify_conn.close().map_err(|(_, e)| e).unwrap();
+    }
+
+    #[test]
+    fn cold_history_rollback_removes_newly_created_session_store_db() {
+        let cold_native = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let (_dir, state, _cfg, _cold_id) =
+            seed_single_claude_cold_state(cold_native, "新建库回滚测试", "c-new", "新会话");
+        assert!(!state.join(SESSION_STORE_DB_FILE).exists());
+
+        let (pending, _report) = run_prepared_pending(&state);
+        assert!(!state.join(SESSION_STORE_DB_FILE).exists());
+
+        pending.persist().unwrap();
+        pending.apply().unwrap();
+        assert!(state.join(SESSION_STORE_DB_FILE).is_file());
+        validate_session_store_database(&state).unwrap();
+
+        pending.rollback().unwrap();
+        assert!(
+            !state.join(SESSION_STORE_DB_FILE).exists(),
+            "原本无 session-store.db 时，回滚必须彻底移除新建文件"
+        );
+        assert!(!state.join(SESSION_STORE_WAL_FILE).exists());
+        assert!(!state.join(SESSION_STORE_SHM_FILE).exists());
+    }
+
+    #[test]
+    fn first_time_legacy_migration_imports_staged_claude_turns_into_session_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (claude_cfg, _) = fixture_configs();
+        let native_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let thread_id = format!("claude-{native_id}");
+        let mut conv = claude_record(
+            native_id,
+            &claude_cfg,
+            "首次旧 JSON 拆分迁入",
+            11,
+            22,
+            false,
+        );
+        conv["turns"] = json!([{
+            "id": "turn-1",
+            "status": "completed",
+            "items": [
+                { "id": "u-1", "type": "userMessage", "content": [{ "type": "text", "text": "hello" }] },
+                { "id": "native-live-1", "type": "agentMessage", "text": "should strip" },
+                { "id": "a-1", "type": "agentMessage", "text": "clean reply", "status": "completed" }
+            ]
+        }]);
+        std::fs::write(
+            state.join("remote-claude-sessions.json"),
+            serde_json::to_vec(&json!({ "conversations": { &thread_id: conv } })).unwrap(),
+        )
+        .unwrap();
+
+        let report = migrate_fixture(state).unwrap();
+        assert_eq!(
+            report.imported_records.get("cold-claude-sessions"),
+            Some(&1)
+        );
+
+        let conn = rusqlite::Connection::open(state.join(SESSION_STORE_DB_FILE)).unwrap();
+        let turns = elves_session_store::load_session_turns_hydrated(&conn, &thread_id)
+            .unwrap()
+            .expect("首次迁移时应直接从 pending staged 副本迁入 session-store.db");
+        assert_eq!(turns.len(), 1);
+        let ids: Vec<&str> = turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["u-1", "a-1"]);
+        conn.close().map_err(|(_, e)| e).unwrap();
     }
 }

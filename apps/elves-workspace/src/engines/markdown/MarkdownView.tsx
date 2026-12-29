@@ -2395,12 +2395,15 @@ function useMarkdownContent({
     longSnapshot,
   );
 
+  // 将非长文稳态缓存写入与无 Worker 长文分片解析拆分为两个独立 layoutEffect：
+  // 避免 isLongFile=true 时因依赖 activeSnapshot 在每次 setLongSnapshot 后重复触发 beginLongParse 导致 React #185 无限重渲染。
   useIsomorphicLayoutEffect(() => {
-    if (useDocumentWorker) return;
-    if (!isLongFile) {
-      storeSettledMarkdownSnapshot(settledCacheKey, activeSnapshot);
-      return;
-    }
+    if (useDocumentWorker || isLongFile) return;
+    storeSettledMarkdownSnapshot(settledCacheKey, activeSnapshot);
+  }, [activeSnapshot, isLongFile, settledCacheKey, useDocumentWorker]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (useDocumentWorker || !isLongFile) return;
 
     let active = true;
     const session = getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker);
@@ -2438,19 +2441,7 @@ function useMarkdownContent({
         else clearTimeout(rafId);
       }
     };
-  }, [
-    activeSnapshot,
-    configSignature,
-    createEngine,
-    fileDocument,
-    frameBudgetMs,
-    isLongFile,
-    sessionToken,
-    settledCacheKey,
-    streaming,
-    text,
-    useDocumentWorker,
-  ]);
+  }, [configSignature, createEngine, fileDocument, frameBudgetMs, isLongFile, sessionToken, settledCacheKey, streaming, text, useDocumentWorker]);
 
   return { fileEngine, snapshot: activeSnapshot, failDocument, frameBudgetMs, fileDocument };
 }

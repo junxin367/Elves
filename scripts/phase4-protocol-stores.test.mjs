@@ -7,6 +7,19 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createFakeIndexedDb, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import {
+  findAstNodes,
+  findCalls,
+  getMemberPath,
+  getObjProp,
+  getPropertyKeyName,
+  getStaticStringValue,
+  hasAstNode,
+  parseTsxFile,
+  stripModuleSyntaxWithAst,
+  unwrapTsExpr,
+} from "./harness-ast.mjs";
+import { evaluateVirtualModuleCode } from "./fixtures/logic-parity-test-helpers.mjs";
 
 const streamPacerMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
 const threadLiveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
@@ -882,7 +895,8 @@ test("stores/index.ts：workspaceStores 正确暴露 threadLive、receipt 与 st
  * 5. LPK-hooks-01（LP-0006 ～ LP-0010）：协议宿主回调总装与核心行为回归
  * ========================================================================== */
 
-const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+const runtimeFilePath = path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts");
+const runtimeSrc = fs.readFileSync(runtimeFilePath, "utf8");
 const eventsBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
 const convCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
 const pendingStoreMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/pending-store.ts");
@@ -896,13 +910,18 @@ const msgEditProtoMod = await importWorkspaceModule("apps/elves-workspace/src/pr
 const queueStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/queue/state.ts");
 
 function assertRuntimeRegistersHooks(registerFnName, hookNames) {
-  const callRe = new RegExp(`${registerFnName}\\s*\\(`);
-  assert.match(runtimeSrc, callRe, `useWorkspaceRuntime.ts 必须在生产启动路径调用 ${registerFnName}`);
+  const runtimeAst = parseTsxFile(runtimeFilePath);
+  const calls = findCalls(runtimeAst.program, registerFnName);
+  assert.ok(calls.length >= 1, `useWorkspaceRuntime.ts 必须在生产启动路径调用 ${registerFnName}`);
+  const objArgs = calls.map(c => unwrapTsExpr(c.arguments?.[0])).filter(arg => arg?.type === "ObjectExpression");
+  assert.ok(objArgs.length >= 1, `useWorkspaceRuntime.ts 调用 ${registerFnName} 须传入对象字面量`);
   for (const name of hookNames) {
-    const keyRe = new RegExp(`\\b${name}\\b`);
-    assert.match(runtimeSrc, keyRe, `useWorkspaceRuntime.ts 登记 ${registerFnName} 必须包含真实回调 ${name}`);
-    const emptyRe = new RegExp(`\\b${name}\\s*:\\s*\\([^)]*\\)\\s*=>\\s*\\{\\s*\\}`);
-    assert.doesNotMatch(runtimeSrc, emptyRe, `useWorkspaceRuntime.ts 不得为 ${name} 登记空函数`);
+    const prop = objArgs.map(obj => getObjProp(obj, name)).find(Boolean);
+    assert.ok(prop, `useWorkspaceRuntime.ts 登记 ${registerFnName} 必须包含真实回调 ${name}`);
+    const val = unwrapTsExpr(prop.value);
+    const isEmptyFn =
+      (val?.type === "ArrowFunctionExpression" || val?.type === "FunctionExpression") && val.body?.type === "BlockStatement" && val.body.body.length === 0;
+    assert.equal(isEmptyFn, false, `useWorkspaceRuntime.ts 不得为 ${name} 登记空函数`);
   }
 }
 
@@ -1679,6 +1698,8 @@ test("LP-0002：Android 系统通知 elves-notification-open 校验、延迟暂�
       // 异步 showConversationPage 返回 false 时中止打开
       switchResult = Promise.resolve(false);
       assert.equal(dispatch({ threadId: "thread_abort" }, true), true);
+      await Promise.resolve();
+      await Promise.resolve();
       await Promise.resolve();
       assert.deepEqual(opened, ["thread_ok-2"]);
 
@@ -4374,11 +4395,19 @@ test("LP-0491：授权启动恢复时清理旧版 IndexedDB queue-edit 残留与
         "授权恢复必须遍历删除当前 scope 下全部 IndexedDB queue-edit 残留记录",
       );
       assert.deepEqual(activateCalls, [[expectedScope, { replace: true }]], "首次恢复私有输入必须以 replace: true 激活当前授权作用域");
-      const runtimeSrc = fs.readFileSync(path.join(process.cwd(), "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-      assert.match(runtimeSrc, /restoreQueuedEdits\(\)/, "useWorkspaceRuntime 授权启动链路必须调用 restoreQueuedEdits()");
-      assert.match(
-        runtimeSrc,
-        /restorePrivateInputs\(_session,\s*\{\s*replace:\s*!sameIdentity\s*\}\)/,
+      const runtimeAst = parseTsxFile(path.join(process.cwd(), "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"));
+      const onConnectedProp = findAstNodes(
+        runtimeAst.program,
+        n => n.type === "Property" && n.key?.type === "Identifier" && n.key.name === "onSessionConnected",
+      )[0];
+      assert.ok(onConnectedProp, "useWorkspaceRuntime 必须定义 onSessionConnected 启动恢复钩子");
+      assert.ok(findCalls(onConnectedProp.value, "restoreQueuedEdits").length >= 1, "useWorkspaceRuntime 授权启动链路必须调用 restoreQueuedEdits()");
+      const restorePrivateCalls = findCalls(onConnectedProp.value, p => Boolean(p?.endsWith(".restorePrivateInputs")));
+      assert.ok(
+        restorePrivateCalls.some(call => {
+          const replaceExpr = unwrapTsExpr(getObjProp(call.arguments?.[1], "replace")?.value);
+          return replaceExpr?.type === "UnaryExpression" && replaceExpr.operator === "!";
+        }),
         "useWorkspaceRuntime onSessionConnected 必须按 !sameIdentity 激活 recoveryStore 清理旧授权残留",
       );
     } finally {
@@ -5477,6 +5506,26 @@ test("LP-0073：三端排队判定口径统一（isQueuedSendResult + queueSyncP
     false,
   );
   fx.composer.dispose();
+
+  // readCache 跨授权隔离：授权 A 写入的缓存切换到授权 B 后不得被 B 读出，且 A 旧授权凭据读写均须拒绝
+  const { createReadCache } = await import("../assets/harness/recovery-store.js");
+  const isoTables = { records: new Map(), images: new Map(), meta: new Map() };
+  const isoCache = createReadCache({ indexedDB: createFakeIndexedDb(isoTables) });
+  const scopeA = JSON.stringify(["dev-73-a", 1]);
+  const scopeB = JSON.stringify(["dev-73-b", 2]);
+  await isoCache.activate(scopeA);
+  const putOk = await isoCache.put(scopeA, "thread", "t-iso", { id: "t-iso", secret: "auth-a-only" });
+  assert.equal(putOk, true, "授权 A 激活态须成功写入 readCache");
+  assert.equal((await isoCache.get(scopeA, "thread", "t-iso"))?.secret, "auth-a-only");
+
+  await isoCache.activate(scopeB);
+  assert.equal(await isoCache.get(scopeB, "thread", "t-iso"), null, "切换到授权 B 后绝不得读出授权 A 的缓存快照");
+  await assert.rejects(() => isoCache.get(scopeA, "thread", "t-iso"), /只读快照所属授权已变化/, "切换后旧授权 A 读取必须拒绝");
+  await assert.rejects(
+    () => isoCache.put(scopeA, "thread", "t-iso", { id: "t-iso", secret: "stale-write" }),
+    /只读快照所属授权已变化/,
+    "切换后旧授权 A 写入必须拒绝",
+  );
 });
 
 test("LP-0101：warmSessionOnInput 90s 静默限频与压缩 6 条边界（持久化失败回滚不发请求、已确认读失败不退回 unknown、原生开始/旧轮完成守卫、明确拒绝保留模型与 502/409/503 分流）（搬自 11-compaction-fork-scheduled.case.mjs:646,656,851,886,915,926,3039）", async () => {
@@ -5760,10 +5809,23 @@ test("LP-0232：审批明确失败清锁报原文、已接受后刷新失败保�
 test("LP-0454：审批/问答请求变化即时同步主侧栏、侧边标签与 AGY 队列引导态，且 useWorkspaceRuntime 不登记空函数（搬自 approvals.js:213-264）", async () => {
   const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
 
-  const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  assert.equal(/renderApprovals:\s*\(\)\s*=>\s*\{\s*\}/.test(runtimeSrc), false, "renderApprovals 严禁注册为空函数");
-  assert.equal(/updateComposer:\s*\(\)\s*=>\s*\{\s*\}/.test(runtimeSrc), false, "updateComposer 严禁注册为空函数");
-  assert.ok(runtimeSrc.includes("用户要求请求出现和处理完成时同步主侧栏与侧边标签，不能仅刷新审批卡片或等待执行状态变化"), "必须保留 C3-0036 用户要求注释");
+  const runtimeAst = parseTsxFile(runtimeFilePath);
+  const registerActionsObj = unwrapTsExpr(findCalls(runtimeAst.program, "registerActions")[0]?.arguments?.[0]);
+  assert.ok(registerActionsObj?.type === "ObjectExpression", "useWorkspaceRuntime 必须以对象字面量调用 registerActions");
+  for (const hookKey of ["renderApprovals", "updateComposer"]) {
+    const prop = getObjProp(registerActionsObj, hookKey);
+    const val = unwrapTsExpr(prop?.value);
+    assert.ok(
+      val &&
+        (val.type === "ArrowFunctionExpression" || val.type === "FunctionExpression") &&
+        !(val.body?.type === "BlockStatement" && val.body.body.length === 0),
+      `${hookKey} 严禁注册为空函数`,
+    );
+  }
+  assert.ok(
+    runtimeAst.comments.some(c => c.value.includes("用户要求") && c.value.includes("同步主侧栏与侧边标签")),
+    "必须保留 C3-0036 用户要求注释",
+  );
 
   const agySideId = "antigravity-side-1";
   const {
@@ -9650,15 +9712,26 @@ test("[LP-0224] 共享设置瞬时失联不擦盘、多标签页 storage 同步�
 });
 
 test("[LP-0432] 常规页修改会话缓存数时生产 settingsRuntimeBridge 必须注入 pruneLiveThreadStores 并保护当前选中会话裁剪空闲缓存", async () => {
-  const runtimeSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts");
-  const generalSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/pages/settings/general/GeneralSection.tsx");
-  assert.match(
-    runtimeSrc,
-    /hostActions\s*:\s*\{[\s\S]*?\bpruneLiveThreadStores\s*:/,
-    "useWorkspaceRuntime 构造 settingsRuntimeBridge.hostActions 必须注入 pruneLiveThreadStores，不得落入空桩",
+  const runtimeAst = parseTsxFile(runtimeFilePath);
+  const generalAst = parseTsxFile(path.resolve("apps/elves-workspace/src/pages/settings/general/GeneralSection.tsx"));
+  const hostActionsProp = findAstNodes(
+    runtimeAst.program,
+    n => n.type === "Property" && n.key?.type === "Identifier" && n.key.name === "hostActions" && unwrapTsExpr(n.value)?.type === "ObjectExpression",
+  ).find(prop => Boolean(getObjProp(unwrapTsExpr(prop.value), "pruneLiveThreadStores")));
+  assert.ok(hostActionsProp, "useWorkspaceRuntime 构造 settingsRuntimeBridge.hostActions 必须注入 pruneLiveThreadStores，不得落入空桩");
+  const pruneProp = getObjProp(unwrapTsExpr(hostActionsProp.value), "pruneLiveThreadStores");
+  const pruneFn = unwrapTsExpr(pruneProp?.value);
+  assert.ok(
+    pruneFn &&
+      (pruneFn.type === "ArrowFunctionExpression" || pruneFn.type === "FunctionExpression") &&
+      findAstNodes(pruneFn, n => n.type === "CallExpression" && n.callee?.type === "MemberExpression" && n.callee.property?.name === "evictStaleThreads")
+        .length >= 1,
+    "useWorkspaceRuntime pruneLiveThreadStores 必须同步裁剪 workspaceStores.threadLive 空闲会话",
   );
-  assert.match(runtimeSrc, /\bevictStaleThreads\b/, "useWorkspaceRuntime pruneLiveThreadStores 必须同步裁剪 workspaceStores.threadLive 空闲会话");
-  assert.match(generalSrc, /pruneLiveThreadStores\s*\(/, "GeneralSection 修改会话缓存数必须调用 pruneLiveThreadStores");
+  assert.ok(
+    findCalls(generalAst.program, p => Boolean(p?.endsWith(".pruneLiveThreadStores"))).length >= 1,
+    "GeneralSection 修改会话缓存数必须调用 pruneLiveThreadStores",
+  );
 
   // 行为验证：降低缓存上限至 1 时保护当前选中空闲会话与运行中会话，淘汰多余空闲会话
   const live = createThreadLiveStore();
@@ -12700,12 +12773,14 @@ test("[LP-0096] 断线恢复门控、侧边冻结模型深度与主动返回保�
     reasoningEffort: "xhigh",
   });
   assert.equal(sideWrites[0].payload.model, "parent-selected", "创建后更改主会话模型不得改写已发出原请求");
-  const rootSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(
-    rootSrc,
-    /resolveSideCreationModelSettings\(/,
-    "WorkspaceRootApp::handleCreateSideThread 必须调用 resolveSideCreationModelSettings 透传冻结模型与深度",
-  );
+  const rootAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  for (const propName of ["getSelectedModel", "getSelectedReasoningEffort"]) {
+    const prop = findAstNodes(rootAst.program, n => n.type === "Property" && n.key?.type === "Identifier" && n.key.name === propName)[0];
+    assert.ok(
+      prop && findCalls(prop.value, "resolveSideCreationModelSettings").length >= 1,
+      `WorkspaceRootApp::${propName} 必须调用 resolveSideCreationModelSettings 透传冻结模型与深度`,
+    );
+  }
   readerCtrl.dispose?.();
 
   // 3) C2-0735：侧边创建主动返回仍后退一次，迟到成功只登记关系且保留父会话草稿
@@ -13279,9 +13354,14 @@ test("[LP-0269] Claude 与 Antigravity 压缩按需携带模型与深度切换�
     selectedEffort: "xhigh",
   });
   assert.deepEqual({ ...codexBody }, { threadId: "antigravity-thread" });
-  const rootSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rootSrc, /resolveCompactionModelChoice\(/, "handleTriggerCompaction 必须接入 resolveCompactionModelChoice");
-  assert.match(rootSrc, /applyAcceptedCompactionChoice\(/, "handleTriggerCompaction 必须接入 applyAcceptedCompactionChoice");
+  const rootAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const compactHandlerDecl = findAstNodes(
+    rootAst.program,
+    n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.id.name === "handleTriggerCompaction",
+  )[0];
+  assert.ok(compactHandlerDecl, "WorkspaceRootApp 必须定义 handleTriggerCompaction");
+  assert.ok(findCalls(compactHandlerDecl.init, "resolveCompactionModelChoice").length >= 1, "handleTriggerCompaction 必须接入 resolveCompactionModelChoice");
+  assert.ok(findCalls(compactHandlerDecl.init, "applyAcceptedCompactionChoice").length >= 1, "handleTriggerCompaction 必须接入 applyAcceptedCompactionChoice");
   conv?.dispose();
 });
 
@@ -13400,15 +13480,44 @@ test("[LP-0318] Claude Skill 读取迟到时不覆盖另一实例，授权切换
     assert.equal(controller.peekCachedSkillCatalog(keyB)?.skills?.[0]?.name, "new-instance", "授权切换后迟到响应不得覆盖既有缓存目录");
     assert.equal(slashItems[0].name, "new-instance", "授权切换后迟到响应不得覆盖当前 slashItems");
 
-    // 4) 核对生产 useWorkspaceRootAux.ts 的 cancelled 守卫与依赖数组包含 activeInstanceId 和 authScope
-    const auxSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
-    const skillsEffectMatch = auxSrc.match(
-      /let cancelled = false;[\s\S]*?composer\s*\.loadSkills\(target\)[\s\S]*?return \(\) => \{\s*cancelled = true;[\s\S]*?\};\s*\}, \[([\s\S]*?)\]\);/,
+    // 4) 通过 AST 核对生产 useWorkspaceRootAux.ts 的 loadSkills useEffect 取消守卫、cleanup 与依赖数组（不绑定私有变量名）
+    const auxAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"));
+    const skillsEffectCall = findCalls(auxAst.program, "useEffect").find(
+      call => findCalls(call.arguments?.[0], p => Boolean(p?.endsWith(".loadSkills"))).length >= 1,
     );
-    assert.ok(skillsEffectMatch, "useWorkspaceRootAux.ts 必须以 cancelled 标志隔离异步 loadSkills 回写");
-    assert.match(skillsEffectMatch[0], /if \(cancelled\) return;/, "loadSkills.then 必须先检查 cancelled 再写入 skills store");
-    assert.match(skillsEffectMatch[1], /\bactiveInstanceId\b/, "loadSkills effect 依赖数组必须包含 activeInstanceId");
-    assert.match(skillsEffectMatch[1], /\bauthScope\b/, "loadSkills effect 依赖数组必须包含 authScope");
+    assert.ok(skillsEffectCall, "useWorkspaceRootAux.ts 必须存在调用 loadSkills 的 useEffect");
+    const effectFn = skillsEffectCall.arguments?.[0];
+    const cancelDecl = findAstNodes(
+      effectFn,
+      n => n.type === "VariableDeclarator" && n.id?.type === "Identifier" && n.init?.type === "Literal" && n.init.value === false,
+    )[0];
+    assert.ok(cancelDecl, "loadSkills effect 须声明初始为 false 的取消标记");
+    const cancelVar = cancelDecl.id.name;
+    const cleanupReturn = findAstNodes(
+      effectFn,
+      n =>
+        n.type === "ReturnStatement" &&
+        findAstNodes(n.argument, inner => inner.type === "AssignmentExpression" && inner.left?.name === cancelVar && inner.right?.value === true).length >= 1,
+    )[0];
+    assert.ok(cleanupReturn, "loadSkills effect cleanup 须将取消标记置为 true");
+    const thenCall = findAstNodes(
+      effectFn,
+      n =>
+        n.type === "CallExpression" &&
+        n.callee?.type === "MemberExpression" &&
+        n.callee.property?.name === "then" &&
+        findCalls(n.callee.object, p => Boolean(p?.endsWith(".loadSkills"))).length >= 1,
+    )[0];
+    assert.ok(
+      thenCall &&
+        findAstNodes(thenCall.arguments?.[0], n => n.type === "IfStatement" && n.test?.name === cancelVar && n.consequent?.type === "ReturnStatement").length >=
+          1,
+      "loadSkills.then 必须先检查取消标记再写入 skills store",
+    );
+    const depsArr = skillsEffectCall.arguments?.[1];
+    const depNames = new Set((depsArr?.elements ?? []).filter(el => el?.type === "Identifier").map(el => el.name));
+    assert.ok(depNames.has("activeInstanceId"), "loadSkills effect 依赖数组必须包含 activeInstanceId");
+    assert.ok(depNames.has("authScope"), "loadSkills effect 依赖数组必须包含 authScope");
   } finally {
     unsub();
     controller.dispose();
@@ -13766,32 +13875,57 @@ test("[LP-0068][b7] 真实 readCache 激活与多实例统一：访问含 goal �
 });
 
 test("[LP-0019] 压缩状态提示登记会话归属后切换会话调用 syncNoticeOwner 自动收起旧通知", async () => {
-  const { readFileSync: readFsSync } = await import("node:fs");
   const hostHooks = await importWorkspaceModule("apps/elves-workspace/src/protocol/ui/host-hooks.ts");
-  const convSrc = readFsSync(path.resolve("apps/elves-workspace/src/workspace/runtime/conversationController.ts"), "utf8");
   const dismissed = [];
-  let ownerAlive = true;
+  const shown = [];
   const hooks = hostHooks.createWorkspaceProtocolUiHostHooks({
-    showNotice: () => "toast-compaction-a",
+    showNotice: message => {
+      const id = `toast-compaction-${shown.length + 1}`;
+      shown.push({ id, message });
+      return id;
+    },
     dismissNotice: id => dismissed.push(id),
     confirmAction: async () => false,
   });
-  hooks.notice("可继续发送，消息将排队至压缩完成后执行。", false, () => ownerAlive);
-  ownerAlive = false;
-  hooks.syncNoticeOwner();
-  assert.deepEqual(dismissed, ["toast-compaction-a"], "LP-0019：syncNoticeOwner 必须收起归属旧会话的通知");
-  assert.match(convSrc, /notice\(message,\s*Boolean\(reason\),\s*isSameOwner\)/, "LP-0019：refreshCompactionStatus 须经 host-hooks.notice 绑定 isSameOwner");
-  assert.match(
-    convSrc,
-    /syncFromCoreState\(\{\s*selectedThreadId:\s*id\s*\}\);[\s\S]{0,160}syncNoticeOwner\(\);/,
-    "LP-0019：selectAndLoadThread 更新 selectedThreadId 后须立即调用 syncNoticeOwner",
-  );
+  hostHooks.registerProtocolUiHooks(hooks);
+  const { live, receipt, sb, sessionStore } = createLiveStore02Fixture();
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-a", connected: true, transportConnected: true, deviceId: "dev-19" });
+  live.getState().putLiveSnapshot("thread-a", { thread: { id: "thread-a", backend: "codex", status: { type: "idle" } }, turns: [] });
+  live.getState().putLiveSnapshot("thread-b", { thread: { id: "thread-b", backend: "codex", status: { type: "idle" } }, turns: [] });
+  const conv = convCtrlMod.createConversationController({
+    transport: {
+      request: async () => ({ ok: true }),
+      requestJson: async () => ({ ok: true, thread: { id: "thread-b", backend: "codex", status: { type: "idle" } }, turns: [] }),
+      getAuthEpoch: () => receipt.getState().authEpoch,
+      getAuthScope: () => "scope-19",
+      getDeviceId: () => "dev-19",
+    },
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sb,
+    sessionStore,
+    paneKind: "main",
+    initialThreadId: "thread-a",
+  });
+  try {
+    // 1) 真实调用 recoverCompaction 在 thread-a 发出绑定 isSameOwner 的压缩提示
+    const ok = await conv.recoverCompaction("thread-a", { reloadThread: async () => {} });
+    assert.equal(ok, true);
+    assert.equal(shown.length, 1, "recoverCompaction 须经 host-hooks.notice 发出归属 thread-a 的提示");
+    assert.deepEqual(dismissed, []);
+
+    // 2) 真实调用 selectAndLoadThread 切换到 thread-b，验证自动调用 syncNoticeOwner 收起旧通知
+    await conv.selectAndLoadThread("thread-b");
+    assert.deepEqual(dismissed, [shown[0].id], "LP-0019：切换会话后 selectAndLoadThread 必须触发 syncNoticeOwner 收起旧通知");
+  } finally {
+    conv.dispose();
+    hostHooks.registerProtocolUiHooks({ notice: undefined, syncNoticeOwner: undefined, confirmAction: undefined });
+  }
 });
 
 test("[LP-0712][LP-0808][LP-0557] 鉴权恢复等待、空 Error 保留及 disconnect 先升代次再中止只读", async () => {
   const transportMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
-  const lifecycleSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/protocol/session/lifecycle.ts");
-  const authSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/workspace/runtime/authController.ts");
+  const authMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/authController.ts");
   const transport = transportMod.createFetchRuntimeTransport({
     fetchImpl: async () => {
       throw new Error("");
@@ -13803,10 +13937,47 @@ test("[LP-0712][LP-0808][LP-0557] 鉴权恢复等待、空 Error 保留及 disco
     err => err instanceof Error && err.message === "",
     "LP-0808：显式空 Error('') 不得被 runtimeTransport 覆写为「请求 … 失败」",
   );
-  assert.match(authSrc, /waitForRecovery\s*=\s*async/, "LP-0712：authController 须提供 waitForRecovery 等待在途鉴权恢复");
-  const bumpIdx = lifecycleSrc.indexOf("bumpBinding?.({ resetToken: false })");
-  const abortIdx = lifecycleSrc.indexOf('abortAllPaneReads("连接已断开")');
-  assert.ok(bumpIdx > 0 && abortIdx > bumpIdx, "LP-0557：disconnect 必须先推进主面板 bindingEpoch 再中止只读请求");
+
+  // LP-0712：真实运行 authController.waitForRecovery()，验证等待在途恢复/连接落定且拒绝时不外抛
+  let rejectConnect;
+  const auth = authMod.createAuthController({
+    receiptStore: createReceiptStore(),
+    threadLiveStore: createThreadLiveStore(),
+    sessionStore: { getState: () => ({ syncFromCoreState() {} }) },
+    transport: {
+      isElvesClient: () => false,
+      requestJson: () =>
+        new Promise((_resolve, reject) => {
+          rejectConnect = reject;
+        }),
+    },
+  });
+  try {
+    const connectPromise = auth.connectSession().catch(() => null);
+    let settled = false;
+    const waitPromise = auth.waitForRecovery().then(() => {
+      settled = true;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false, "LP-0712：在途鉴权连接未落定时 waitForRecovery 不得提前返回");
+    rejectConnect(new Error("401"));
+    await Promise.all([connectPromise, waitPromise]);
+    assert.equal(settled, true, "LP-0712：在途鉴权连接失败落定后 waitForRecovery 必须正常 resolve");
+  } finally {
+    auth.dispose();
+  }
+
+  // LP-0557：通过 AST 精确核对 lifecycle.ts 的 disconnect 函数体内先调用 bumpBinding 再调用 abortAllPaneReads
+  const lifecycleAst = parseTsxFile(path.resolve("apps/elves-workspace/src/protocol/session/lifecycle.ts"));
+  const disconnectFn = findAstNodes(lifecycleAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "disconnect")[0];
+  assert.ok(disconnectFn, "lifecycle.ts 必须导出 disconnect 函数");
+  const bumpCall = findAstNodes(
+    disconnectFn,
+    n => n.type === "CallExpression" && n.callee?.type === "MemberExpression" && n.callee.property?.name === "bumpBinding",
+  )[0];
+  const abortCall = findCalls(disconnectFn, "abortAllPaneReads")[0];
+  assert.ok(bumpCall && abortCall, "disconnect 必须同时调用 bumpBinding 与 abortAllPaneReads");
+  assert.ok(bumpCall.start < abortCall.start, "LP-0557：disconnect 必须先推进主面板 bindingEpoch 再中止只读请求");
 });
 
 test("回归：turn/started 与空闲状态事件不得污染 receiptStore.busy（不误置灰引导/压缩），并发写令牌互不覆盖且删除冲突不退化", async () => {
@@ -15547,17 +15718,16 @@ test("主面板多会话回执与面板状态隔离：持久化全量恢复、�
 
 test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持固定 Hook 次数，防止侧边会话触发 React #310 白屏", () => {
   const hooksFilePath = path.resolve("apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx");
-  const fullSource = fs.readFileSync(hooksFilePath, "utf8");
-  const startIdx = fullSource.indexOf("export function useSideReceiptOwner(");
-  assert.notEqual(startIdx, -1, "SideSessionViewHooks.tsx 必须导出 useSideReceiptOwner");
-  const hookSource = fullSource.slice(startIdx);
-  const hookSourceWithoutComments = hookSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-  assert.doesNotMatch(
-    hookSourceWithoutComments,
-    /\bworkspaceStores\.receipt\s*\(/,
+  const fullAst = parseTsxFile(hooksFilePath);
+  const fullSource = fullAst.sourceText;
+  const hookFnNode = findAstNodes(fullAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "useSideReceiptOwner")[0];
+  assert.ok(hookFnNode, "SideSessionViewHooks.tsx 必须导出 useSideReceiptOwner");
+  assert.equal(
+    findCalls(hookFnNode, "workspaceStores.receipt").length,
+    0,
     "useSideReceiptOwner 不得以 workspaceStores.receipt(...) 成员表达式调用 Hook，否则 React Compiler 会将其包进条件缓存分支引发 React #310",
   );
-  assert.match(hookSourceWithoutComments, /\buseReceiptStore\s*\(/, "useSideReceiptOwner 必须直接通过 useReceiptStore(...) 标识符订阅回执状态");
+  assert.ok(findCalls(hookFnNode, "useReceiptStore").length >= 1, "useSideReceiptOwner 必须直接通过 useReceiptStore(...) 标识符订阅回执状态");
   assert.equal(
     storesIndexMod.workspaceStores.receipt,
     receiptMod.useReceiptStore,
@@ -15578,7 +15748,8 @@ test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持�
   });
   assert.ok(fullCompiled?.code && fullCompiled.code.includes("function useSideReceiptOwner"), "整份 SideSessionViewHooks.tsx 须能正常通过 React Compiler 编译");
 
-  // 2) 编译独立的 useSideReceiptOwner 模块并按 react/compiler-runtime 语义模拟跨渲染缓存槽，验证同参重渲染不跳过 Hook
+  // 2) 通过 AST 精确提取 useSideReceiptOwner 函数体，编译后经 AST 剥离模块语法并按 sourceURL 沙盒验证跨渲染固定 Hook 次数
+  const hookSource = `export ${fullSource.slice(hookFnNode.start, hookFnNode.end)}`;
   const isolatedModule = [
     'import { useMemo } from "react";',
     'import { buildReceiptTargetKey, buildReceiptTargetViewSlice, useReceiptStore } from "../../stores/receiptStore";',
@@ -15593,10 +15764,8 @@ test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持�
   });
   assert.ok(isolatedCompiled?.code, "独立的 useSideReceiptOwner 模块须成功经 React Compiler 编译");
 
-  // 擦除 TypeScript 类型注解并剥离 ESM import/export（仅用于沙盒执行 React Compiler 编译后的 Hook，保留编译器提升到顶层的 helper）
-  const runnableBody = stripTypeScriptTypes(isolatedCompiled.code)
-    .replace(/^import\s+[^\n]+;\s*$/gm, "")
-    .replace(/\bexport\s+function\s+useSideReceiptOwner\b/, "function useSideReceiptOwner");
+  const strippedTypes = stripTypeScriptTypes(isolatedCompiled.code);
+  const { code: runnableBody } = stripModuleSyntaxWithAst(strippedTypes, "SideSessionViewHooks.isolated.js");
 
   const sentinel = Symbol.for("react.memo_cache_sentinel");
   let memoCacheSlots = null;
@@ -15618,14 +15787,18 @@ test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持�
   };
   mockUseReceiptStore.getState = () => mockStoreState;
 
-  const compiledHook = new Function(
-    "_c",
-    "useMemo",
-    "useReceiptStore",
-    "buildReceiptTargetKey",
-    "buildReceiptTargetViewSlice",
-    `${runnableBody}\nreturn useSideReceiptOwner;`,
-  )(_c, fn => fn(), mockUseReceiptStore, receiptMod.buildReceiptTargetKey, receiptMod.buildReceiptTargetViewSlice);
+  const compiledHook = evaluateVirtualModuleCode(
+    hooksFilePath,
+    {
+      _c,
+      useMemo: fn => fn(),
+      useReceiptStore: mockUseReceiptStore,
+      buildReceiptTargetKey: receiptMod.buildReceiptTargetKey,
+      buildReceiptTargetViewSlice: receiptMod.buildReceiptTargetViewSlice,
+    },
+    runnableBody,
+    "useSideReceiptOwner",
+  );
 
   const renderCounts = [];
   for (const args of [
@@ -16374,30 +16547,111 @@ test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位�
     assert.equal(targetPending(h.receiptStore, MAIN_RECEIPT_OWNER_KEY, tid), null);
     h.dispose();
 
-    // 静态核对 WorkspaceRootApp.onAgyOnboardingFailure 必须清空残留的 editProgressStage
-    const rootSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-    assert.match(
-      rootSrc,
-      /onAgyOnboardingFailure:\s*\(threadId,\s*detail\)\s*=>\s*\{[\s\S]*?editProgressStage:\s*""/,
-      "onAgyOnboardingFailure 必须同步清空残留的 editProgressStage",
+    // AST 核对 WorkspaceRootApp.onAgyOnboardingFailure 必须清空残留的 editBusy 与 editProgressStage（不绑定参数名）
+    const rootAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+    const onboardingProp = findAstNodes(
+      rootAst.program,
+      n =>
+        n.type === "Property" &&
+        n.key?.type === "Identifier" &&
+        n.key.name === "onAgyOnboardingFailure" &&
+        (n.value?.type === "ArrowFunctionExpression" || n.value?.type === "FunctionExpression"),
+    )[0];
+    assert.ok(onboardingProp, "WorkspaceRootApp 须注册 onAgyOnboardingFailure 回调");
+    const refAssign = findAstNodes(onboardingProp.value, n => n.type === "AssignmentExpression" && getMemberPath(n.left) === "inlineOpRef.current")[0];
+    assert.equal(
+      getStaticStringValue(getObjProp(refAssign?.right, "editProgressStage")?.value),
+      "",
+      "onAgyOnboardingFailure 必须同步清空 inlineOpRef.current.editProgressStage",
     );
+    assert.equal(getObjProp(refAssign?.right, "editBusy")?.value?.value, false, "onAgyOnboardingFailure 必须同步清空 inlineOpRef.current.editBusy");
+    const setInlineCall = findCalls(onboardingProp.value, "setInlineOp")[0];
+    const updaterObj = unwrapTsExpr(setInlineCall?.arguments?.[0]?.body);
+    assert.equal(
+      getStaticStringValue(getObjProp(updaterObj, "editProgressStage")?.value),
+      "",
+      "onAgyOnboardingFailure 必须同步清空 React state editProgressStage",
+    );
+    assert.equal(getObjProp(updaterObj, "editBusy")?.value?.value, false, "onAgyOnboardingFailure 必须同步清空 React state editBusy");
   }
 });
 
 test("扩展防线回归：设置页保存默认权限保留旧 newChat.permissionMode 记忆且刷新权限目录缓存", async () => {
-  // 设置页保存实例默认权限联动守卫：仅刷新目录缓存，保留用户上一次新建权限选择记忆（newChat[id].permissionMode）与当前草稿选择
-  const permSectionSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx"), "utf8");
-  const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  const auxSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
-  const rootAppSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(permSectionSrc, /rememberInstancePermissionCatalog\(id,\s*mergedResult\.raw\)/);
-  assert.doesNotMatch(permSectionSrc, /resetNewChatChoice/);
-  assert.doesNotMatch(permSectionSrc, /saveSharedSettings\(\{\s*newChat:\s*\{\s*\[id\]:\s*\{\s*permissionMode:\s*null\s*\}\s*\}\s*\}\)/);
-  assert.match(runtimeSrc, /rememberInstancePermissionCatalog:\s*\(instanceId,\s*result\)\s*=>/);
-  assert.doesNotMatch(runtimeSrc, /resetNewChatChoice/);
-  assert.doesNotMatch(runtimeSrc, /pruneStaleDraftScopes/);
-  assert.doesNotMatch(rootAppSrc, /detail\.resetNewChatChoice/);
-  assert.doesNotMatch(auxSrc, /detail\.resetNewChatChoice/);
+  // 通过 AST 核验四处联动边界（无正则）：仅刷新目录缓存，保留用户上一次新建权限选择记忆（newChat[id].permissionMode）与当前草稿选择
+  const permAst = parseTsxFile(path.resolve("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx"));
+  const runtimeAst = parseTsxFile(runtimeFilePath);
+  const auxAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"));
+  const rootAppAst = parseTsxFile(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+
+  const rememberCalls = findCalls(permAst.program, p => Boolean(p?.endsWith(".rememberInstancePermissionCatalog")));
+  assert.ok(
+    rememberCalls.some(c => getMemberPath(c.arguments?.[1]) === "mergedResult.raw"),
+    "PermissionsSection 保存成功后必须调用 rememberInstancePermissionCatalog(id, mergedResult.raw)",
+  );
+  assert.equal(
+    findAstNodes(permAst.program, n => n.type === "Identifier" && n.name === "resetNewChatChoice").length,
+    0,
+    "PermissionsSection 不得引用 resetNewChatChoice",
+  );
+  assert.equal(
+    findCalls(permAst.program, p => p === "saveSharedSettings" || Boolean(p?.endsWith(".saveSharedSettings"))).some(call => {
+      const newChatVal = getObjProp(call.arguments?.[0], "newChat")?.value;
+      return Boolean(
+        newChatVal &&
+          findAstNodes(
+            newChatVal,
+            n =>
+              n.type === "Property" &&
+              getPropertyKeyName(n.key, n.computed, true) === "permissionMode" &&
+              unwrapTsExpr(n.value)?.type === "Literal" &&
+              unwrapTsExpr(n.value)?.value === null,
+          ).length,
+      );
+    }),
+    false,
+    "PermissionsSection 保存默认权限时不得清空 newChat.<id>.permissionMode",
+  );
+
+  const hostActionsProp = findAstNodes(
+    runtimeAst.program,
+    n => n.type === "Property" && n.key?.type === "Identifier" && n.key.name === "hostActions" && unwrapTsExpr(n.value)?.type === "ObjectExpression",
+  ).find(prop => Boolean(getObjProp(unwrapTsExpr(prop.value), "rememberInstancePermissionCatalog")));
+  assert.ok(hostActionsProp, "useWorkspaceRuntime.hostActions 必须注入 rememberInstancePermissionCatalog");
+  const hostActionsObj = unwrapTsExpr(hostActionsProp.value);
+  assert.equal(getObjProp(hostActionsObj, "resetNewChatChoice"), null, "useWorkspaceRuntime.hostActions 不得暴露 resetNewChatChoice");
+  assert.equal(
+    findCalls(runtimeAst.program, p => p === "pruneStaleDraftScopes" || Boolean(p?.endsWith(".pruneStaleDraftScopes"))).length,
+    0,
+    "useWorkspaceRuntime 不得调用 pruneStaleDraftScopes",
+  );
+  const isDetailPath = p => p === "detail" || Boolean(p?.endsWith(".detail"));
+  const hasDetailResetNewChatChoice = program =>
+    hasAstNode(program, n => {
+      if (n.type === "MemberExpression") {
+        const p = getMemberPath(n);
+        if (p === "detail.resetNewChatChoice" || Boolean(p?.endsWith(".detail.resetNewChatChoice"))) return true;
+      }
+      if (
+        (n.type === "VariableDeclarator" && n.id?.type === "ObjectPattern" && n.init) ||
+        (n.type === "AssignmentExpression" && n.left?.type === "ObjectPattern" && n.right)
+      ) {
+        const pattern = n.type === "VariableDeclarator" ? n.id : n.left;
+        const source = n.type === "VariableDeclarator" ? n.init : n.right;
+        const touchesDetail = hasAstNode(source, s => isDetailPath(getMemberPath(s)));
+        if (
+          touchesDetail &&
+          hasAstNode(pattern, prop => prop.type === "Property" && getPropertyKeyName(prop.key, prop.computed, true) === "resetNewChatChoice")
+        ) {
+          return true;
+        }
+      }
+      if (n.type === "Property" && getPropertyKeyName(n.key, n.computed, true) === "detail" && n.value?.type === "ObjectPattern") {
+        return hasAstNode(n.value, prop => prop.type === "Property" && getPropertyKeyName(prop.key, prop.computed, true) === "resetNewChatChoice");
+      }
+      return false;
+    });
+  assert.equal(hasDetailResetNewChatChoice(rootAppAst.program), false, "WorkspaceRootApp 不得消费 detail.resetNewChatChoice");
+  assert.equal(hasDetailResetNewChatChoice(auxAst.program), false, "useWorkspaceRootAux 不得消费 detail.resetNewChatChoice");
 });
 
 test("AC-R2-05：撤回定时消息前强制落盘 recoveryStore，失败/换授权阻断撤回，成功落盘后清理，未知/超时保留并兼容重连恢复", async () => {

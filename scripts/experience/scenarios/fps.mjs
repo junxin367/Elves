@@ -31,10 +31,16 @@ async function stopFpsProbe(cdp, cpu, windowMs) {
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
   }
   const data = await cdp.eval("window.__ux.stop()");
-  if (cpu > 1 && data.frames.length > 2 && windowMs > 0) {
+  if (!data || !Array.isArray(data.frames) || data.frames.length < 2) {
+    throw new Error(`FPS 探针未采到足够帧（帧数 ${data?.frames?.length ?? 0}，windowMs=${Math.round(windowMs)}）`);
+  }
+  if (cpu > 1 && windowMs > 0) {
     const startT = data.frames[0].t;
     const clipped = data.frames.filter(f => f.t <= startT + windowMs);
-    if (clipped.length >= 2) return frameStats(clipped);
+    if (clipped.length < 2) {
+      throw new Error(`4x 节流窗口内仅采到 ${clipped.length} 帧（总帧数 ${data.frames.length}，windowMs=${Math.round(windowMs)}）`);
+    }
+    return frameStats(clipped);
   }
   return frameStats(data.frames);
 }
@@ -96,7 +102,10 @@ async function measureRecordedStreamFps({
       },
     });
     await sleep(endWaitMs);
-    const windowMs = startedAt > 0 ? performance.now() - startedAt : 0;
+    if (!startedAt) {
+      throw new Error(`FPS 采样未触发「出字」标记，探针未启动（${fixtureName} / ${device}）`);
+    }
+    const windowMs = performance.now() - startedAt;
     return await stopFpsProbe(cdp, cpu, windowMs);
   } finally {
     await app.close();
@@ -122,13 +131,22 @@ async function measureToggleFps({ width, streaming, assetRoot, fixturesDir, exte
   });
   try {
     const { cdp } = setup;
+    const w0 = await cdp.eval("window.__ux.readerWidth()");
+    if (w0 <= 50) {
+      throw new Error(`右侧标签页初始未展开（w0=${w0}px，width=${width}，streaming=${streaming}）`);
+    }
     await cdp.eval("window.__ux.start({ light: true }); 1");
     await sleep(60);
     await clickElement(cdp, READER_TOGGLE_SELECTORS);
     await sleep(450);
+    const w1 = await cdp.eval("window.__ux.readerWidth()");
     await clickElement(cdp, READER_TOGGLE_SELECTORS);
     await sleep(450);
     const data = await cdp.eval("window.__ux.stop()");
+    const w2 = await cdp.eval("window.__ux.readerWidth()");
+    if (w1 > 5 || w2 <= 50) {
+      throw new Error(`右侧标签页切换未真实生效（宽 ${w0}→${w1}→${w2}，width=${width}，streaming=${streaming}）`);
+    }
     return frameStats(data.frames);
   } finally {
     await setup.close();

@@ -672,8 +672,22 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
 
 #[tokio::test]
 async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_refused() {
-    let (_directory, service, c, _calls) =
-        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
+    let (_directory, service, mut c, calls, _auth_dir, remote) =
+        shared_idle_discovery_with_remote_auth().await;
+    let queued_id = "held-queued-1";
+    c.remote_queue = serde_json::from_value(json!({
+        "messages": [{
+            "id": queued_id,
+            "payload": {"prompt": "待发队列消息", "clientUserMessageId": queued_id},
+            "createdAt": 1,
+            "deviceId": remote.device.id,
+            "keyId": remote.device.key_id,
+            "state": "queued"
+        }],
+        "revision": 1
+    }))
+    .unwrap();
+    put_saved_conversation(&service, &c).await;
 
     let free = service.detail(&c.id).await.unwrap();
     assert_eq!(free["thread"]["externalWriter"], false);
@@ -694,15 +708,55 @@ async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_r
         "请先在那边关闭会话，才能在这里继续。"
     );
 
-    // 服务端同样拒绝写入：不能只靠网页隐藏输入框。发送、编辑、压缩和目标动作派发前都走这一道核对，
-    // 实际派发路径在真实 WSL 联调中验证。
-    let failure = service
+    // 服务端同样拒绝写入：不能只靠网页隐藏输入框。先验证守卫本身，再经公开写入口 `command("send", ...)` 核实拦截。
+    let guard_failure = service
         .ensure_not_held_elsewhere(&service.conversation(&c.id).await.unwrap())
         .await
         .unwrap_err();
     assert_eq!(
-        failure.downcast_ref::<ApiError>().unwrap().message,
+        guard_failure
+            .downcast_ref::<ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+    assert_eq!(
+        guard_failure.downcast_ref::<ApiError>().unwrap().message,
         "已在另一个应用中打开"
+    );
+    let send_failure = service
+        .command(
+            "send",
+            &json!({
+                "threadId": c.id,
+                "prompt": "外部持有期间禁止发送",
+                "clientUserMessageId": "held-send-refused"
+            }),
+            &remote,
+        )
+        .await
+        .unwrap_err();
+    let send_api_err = send_failure.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(send_api_err.status_code(), 409);
+    assert_eq!(send_api_err.message, "已在另一个应用中打开");
+    assert!(
+        calls
+            .lock()
+            .await
+            .iter()
+            .all(|call| call["subtype"] == "holders"),
+        "外部占用拦截后不得向读取器发出发送或写入控制请求"
+    );
+    assert_eq!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .remote_queue
+            .messages
+            .len(),
+        1,
+        "外部占用拒绝写入后不得清空既有队列"
     );
 
     // 终端关闭后，重新读取即恢复可写，草稿和队列没有被清理。
@@ -710,6 +764,16 @@ async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_r
     let released = service.detail(&c.id).await.unwrap();
     assert_eq!(released["thread"]["externalWriter"], false);
     assert_ne!(released["thread"]["readOnly"], true);
+    let after = service.conversation(&c.id).await.unwrap();
+    assert_eq!(after.remote_queue.revision, 1);
+    assert_eq!(after.remote_queue.messages.len(), 1);
+    assert_eq!(
+        released["thread"]["queuedMessages"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "恢复可写后队列消息仍完整保留"
+    );
 }
 
 #[tokio::test]
@@ -1017,7 +1081,9 @@ async fn missing_native_history_clears_only_its_unread_and_preserves_the_read_fa
                     .await
                     .unwrap_err(),
             };
-            assert_eq!(failure.downcast_ref::<ApiError>().unwrap().message, message);
+            let api_err = failure.downcast_ref::<ApiError>().unwrap();
+            assert_eq!(api_err.status_code(), code, "{action}: {code} {message}");
+            assert_eq!(api_err.message, message, "{action}: {code} {message}");
             assert_eq!(calls.lock().await.len(), 1, "失败不重读或重发任务");
             let restored = Claude::open_for_test(directory.path()).unwrap();
             let current = restored.conversation(&c.id).await.unwrap();
@@ -1027,14 +1093,20 @@ async fn missing_native_history_clears_only_its_unread_and_preserves_the_read_fa
             let mut sidebar = json!({"recent":[],"pinnedThreads":[],
                 "projects":[{"id":c.project_id,"threads":[]}]});
             restored.merge_sidebar(&mut sidebar).await;
-            for row in sidebar["recent"]
+            let matched: Vec<&Value> = sidebar["recent"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .chain(sidebar["pinnedThreads"].as_array().unwrap())
                 .chain(sidebar["projects"][0]["threads"].as_array().unwrap())
                 .filter(|row| row["id"] == c.id)
-            {
+                .collect();
+            assert_eq!(
+                matched.len(),
+                3,
+                "{action}: recent/pinnedThreads/projects 均须命中目标会话 ({code} {message})"
+            );
+            for row in matched {
                 assert_eq!(row["hasUnreadTurn"], !clears);
             }
         }

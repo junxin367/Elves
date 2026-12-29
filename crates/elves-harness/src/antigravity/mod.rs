@@ -1111,6 +1111,16 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
     normalize_loaded_turns_preserving_pending(turns, native_id, None)
 }
 
+/// 安装期冷历史侧文件（数组或含 `turns` 数组的对象）复用运行期 `normalize_loaded_turns`，
+/// 保证与 `export_session_store_snapshot` 清洗行为一致。
+pub(crate) fn normalize_cold_turns_json(legacy_json: &mut Value, native_id: &str) {
+    if let Some(turns) = legacy_json.as_array_mut() {
+        let _ = normalize_loaded_turns(turns, native_id);
+    } else if let Some(turns) = legacy_json.get_mut("turns").and_then(Value::as_array_mut) {
+        let _ = normalize_loaded_turns(turns, native_id);
+    }
+}
+
 pub(super) fn normalize_loaded_turns_preserving_pending<T: crate::turn_cache::TurnMut>(
     turns: &mut [T],
     native_id: &str,

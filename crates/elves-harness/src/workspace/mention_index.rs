@@ -2,12 +2,6 @@
 
 use super::*;
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(super) struct MentionIndexEntry {
-    pub(super) path: String,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct MentionChangeSet {
     pub(super) exact: Arc<HashMap<String, String>>,
@@ -70,51 +64,6 @@ pub(super) fn mention_search_item_from_entry(
         changed: status.is_some(),
         change_status: status,
     }
-}
-
-#[cfg(test)]
-pub(super) struct MentionIndexBuild {
-    pub(super) entries: Vec<MentionIndexEntry>,
-    pub(super) limit_truncated: bool,
-    pub(super) timed_out: bool,
-    pub(super) cancelled: bool,
-}
-
-#[cfg(test)]
-impl MentionIndexBuild {
-    pub(super) fn truncated(&self) -> bool {
-        self.limit_truncated || self.timed_out || self.cancelled
-    }
-}
-
-/// 统一委托 `index_service::scan_workspace_snapshot` 构建工作区提及快照：
-#[cfg(test)]
-pub(super) fn index_from_bfs_scan(
-    root: &Path,
-    cancelled: &AtomicBool,
-    deadline: Instant,
-) -> Result<MentionIndexBuild, ApiError> {
-    let limits = super::index_service::IndexScanLimits {
-        max_primary_entries: MAX_MENTION_INDEX_ENTRIES,
-        max_ignored_entries: 0,
-        max_directories: MAX_MENTION_BFS_DIRECTORIES,
-        max_ignored_directories: 0,
-    };
-    let build = super::index_service::scan_workspace_snapshot(root, limits, cancelled, deadline)?;
-    let entries = build
-        .entries
-        .into_iter()
-        .filter(|entry| entry.is_within_workspace() && !entry.is_ignored())
-        .map(|entry| MentionIndexEntry {
-            path: entry.path().to_owned(),
-        })
-        .collect();
-    Ok(MentionIndexBuild {
-        entries,
-        limit_truncated: build.primary_truncated,
-        timed_out: build.timed_out,
-        cancelled: build.cancelled,
-    })
 }
 
 pub(super) fn parse_mention_change_statuses(
@@ -244,31 +193,6 @@ where
         }
         _ => MentionChangeSet::empty(),
     }
-}
-
-#[cfg(test)]
-pub(super) async fn load_mention_change_set(
-    state: &WebState,
-    root: &Path,
-    is_git_repo: bool,
-    timeout: Duration,
-    authorization: &HarnessAuthorization,
-) -> MentionChangeSet {
-    load_mention_change_set_with_fetcher(state, root, is_git_repo, timeout, || {
-        git(
-            root,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=normal",
-                "--ignore-submodules=all",
-            ],
-            MAX_STATUS_BYTES,
-            authorization,
-        )
-    })
-    .await
 }
 
 // 用户选择方案 A：行内 `@` 工作区文件/目录模糊检索接口（只读），严格限制于当前会话/项目物理工作区根内部，

@@ -8,6 +8,7 @@ import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
+import { extractBalancedBraceBlock, hasAstNode, parseTsxFile, stripJavaComments, stripRustComments } from "./harness-ast.mjs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -2021,19 +2022,33 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(enterSnap.phase, "entering");
     assert.ok(locked.length >= 1);
 
-    // 左栏并发收起不破坏右栏状态
+    // 左栏并发收起不破坏右栏状态；在右栏过渡进行中直接 convergeInstant 必须打断过渡并释放锚点锁
     const leftExit = ctrl.transition({ side: "left", open: false, widthPx: 260, reason: "toggle" });
     assert.equal(leftExit.phase, "closing");
-    ctrl.completeTransition("right", enterSnap.anchorToken);
-    ctrl.completeTransition("left", leftExit.anchorToken);
-
-    // 切会话与断点变更立即瞬收（无过渡延迟）
+    assert.equal(ctrl.isAnchorLocked(), true, "过渡进行中必须持有锚点锁");
+    const unlockedBeforeCtx = unlocked.length;
     const ctxSnap = ctrl.convergeInstant("right", "context-switch", { open: false, widthPx: 480 });
-    assert.equal(ctxSnap.isTransitioning, false);
+    assert.equal(ctxSnap.isTransitioning, false, "context-switch 必须立即打断进行中的右栏过渡");
+    assert.equal(ctxSnap.open, false);
+    assert.equal(ctxSnap.anchorToken, null, "打断过渡后右栏 anchorToken 必须清空");
+    assert.equal(ctrl.getActiveAnchorTokens().includes(enterSnap.anchorToken), false, "打断右栏过渡后必须立即移除右栏锚点令牌");
+    assert.equal(ctrl.getActiveAnchorTokens().includes(leftExit.anchorToken), true, "打断右栏不得误释放左栏并发锚点令牌");
+    assert.equal(ctrl.isAnchorLocked(), true, "左栏仍在过渡时控制器须保持锚点锁定");
+    ctrl.completeTransition("left", leftExit.anchorToken);
+    assert.equal(ctrl.isAnchorLocked(), false, "左栏收尾完成后不得残留锚点锁");
+    assert.ok(unlocked.length > unlockedBeforeCtx, "双栏令牌均释放后必须触发 onUnlockAnchor");
+
+    // 断点变更同样须打断进行中的过渡并释放锁
+    const reEnter = ctrl.transition({ side: "right", open: true, widthPx: 480, reason: "toggle" });
+    assert.equal(reEnter.isTransitioning, true);
+    assert.equal(ctrl.isAnchorLocked(), true);
+    const unlockedBeforeBp = unlocked.length;
     const bpSnap = ctrl.convergeInstant("right", "breakpoint", { open: false, widthPx: 480 });
-    assert.equal(bpSnap.isTransitioning, false);
+    assert.equal(bpSnap.isTransitioning, false, "breakpoint 必须立即打断进行中的过渡");
+    assert.equal(bpSnap.anchorToken, null);
+    assert.equal(ctrl.isAnchorLocked(), false, "breakpoint 打断后不得残留锚点锁");
+    assert.ok(unlocked.length > unlockedBeforeBp, "breakpoint 打断后必须释放锚点锁");
     ctrl.dispose();
-    assert.ok(unlocked.length >= 1);
 
     // 3) 校验 @elves/ui workspace.css 单一真源动效与 --menu-* 菜单变量契约（经 PostCSS 结构化解析）
     const uiWorkspaceSheet = loadUiStylesheet("ui-workspace");
@@ -2340,8 +2355,41 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../assets/harness/channels.js");
     const rustHttpApiSource = await readFile(path.join(REPO_ROOT, "crates/elves-harness/src/http_api.rs"), "utf8");
     const rustChannelsSource = await readFile(path.join(REPO_ROOT, "crates/elves-harness/src/channels.rs"), "utf8");
-    const devHarnessSource = await readFile(path.join(REPO_ROOT, "scripts/dev-harness.mjs"), "utf8");
     const androidOriginSource = await readFile(path.join(REPO_ROOT, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8");
+    const httpClean = stripRustComments(rustHttpApiSource);
+    const httpMasked = stripRustComments(rustHttpApiSource, { maskLiterals: true });
+    const channelsClean = stripRustComments(rustChannelsSource);
+    const javaClean = stripJavaComments(androidOriginSource);
+
+    // 结构化提取 http_api.rs 路由集合与 ws_rpc_http_mapping POST 映射表
+    const httpRoutes = new Set([...httpClean.matchAll(/\.route\s*\(\s*"([^"]+)"/g)].map(m => m[1]));
+    const wsFnStart = httpMasked.indexOf("fn ws_rpc_http_mapping");
+    assert.ok(wsFnStart >= 0, "http_api.rs 必须包含 ws_rpc_http_mapping");
+    const wsOpen = httpMasked.indexOf("{", wsFnStart);
+    const wsFnBlock = extractBalancedBraceBlock(httpClean, httpMasked, wsOpen);
+    assert.ok(wsFnBlock, "ws_rpc_http_mapping 函数体大括号必须闭合");
+    const wsPostMappings = new Map(
+      [...wsFnBlock.body.matchAll(/"([^"]+)"\s*=>\s*Some\s*\(\s*\(\s*Method::POST\s*,\s*"([^"]+)"\s*\)\s*\)/g)].map(m => [m[1], m[2]]),
+    );
+
+    // 结构化提取 channels.rs WORKSPACE_READ_PATHS 数组
+    const readPathsMatch = /const\s+WORKSPACE_READ_PATHS\s*:[^=]+=\s*&\[([\s\S]*?)\];/.exec(channelsClean);
+    assert.ok(readPathsMatch, "channels.rs 必须定义 WORKSPACE_READ_PATHS 数组");
+    const channelsReadPaths = new Set([...readPathsMatch[1].matchAll(/"([^"]+)"/g)].map(m => m[1]));
+
+    // AST 提取 dev-harness.mjs 中静态字符串路径
+    const devHarnessAst = parseTsxFile(path.join(REPO_ROOT, "scripts/dev-harness.mjs"));
+    const devHarnessPaths = new Set();
+    hasAstNode(devHarnessAst.program, node => {
+      if (node.type === "Literal" && typeof node.value === "string" && node.value.startsWith("/api/workspace/")) {
+        devHarnessPaths.add(node.value);
+      }
+      return false;
+    });
+
+    // 结构化提取 ServiceOrigin.java 中 .equals(path) 白名单路径
+    const androidReadPaths = new Set([...javaClean.matchAll(/"([^"]+)"\s*\.\s*equals\s*\(\s*path\s*\)/g)].map(m => m[1]));
+
     assert.ok(WORKSPACE_READ_ENDPOINTS.length >= 9);
     const fcEntry = WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/file-capabilities");
     assert.deepEqual(fcEntry, {
@@ -2351,18 +2399,17 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       secondaryAllowed: true,
     });
     for (const entry of WORKSPACE_READ_ENDPOINTS) {
-      assert.ok(rustHttpApiSource.includes(`"${entry.path}"`), `http_api.rs HTTP 路由缺少 ${entry.path}`);
-      assert.ok(
-        rustHttpApiSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`),
-        `http_api.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`,
+      assert.equal(httpRoutes.has(entry.path), true, `http_api.rs HTTP 路由缺少 ${entry.path}`);
+      assert.equal(wsPostMappings.get(entry.wsAction), entry.path, `http_api.rs ws_rpc_http_mapping 缺少或错配 ${entry.wsAction}`);
+      assert.equal(
+        channelsReadPaths.has(entry.path),
+        Boolean(entry.secondaryAllowed),
+        entry.secondaryAllowed
+          ? `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`
+          : `channels.rs WORKSPACE_READ_PATHS 不应包含本机桌面专属的 ${entry.path}`,
       );
-      if (entry.secondaryAllowed) {
-        assert.ok(rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`);
-      } else {
-        assert.ok(!rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 不应包含本机桌面专属的 ${entry.path}`);
-      }
-      assert.ok(devHarnessSource.includes(`"${entry.path}"`), `dev-harness.mjs 缺少 ${entry.path}`);
-      assert.ok(androidOriginSource.includes(`"${entry.path}"`), `Android ServiceOrigin.java 缺少 ${entry.path}`);
+      assert.equal(devHarnessPaths.has(entry.path), true, `dev-harness.mjs 缺少 ${entry.path}`);
+      assert.equal(androidReadPaths.has(entry.path), true, `Android ServiceOrigin.java 缺少 ${entry.path}`);
     }
   });
 
@@ -3804,7 +3851,14 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
       metrics: { source: "codex-side", turnId: "side-turn", steps: null, turnTokens: null, totalTokens: null, tokensPerSecond: null, totalIncomplete: true },
     });
     await flushTicks();
-    assert.equal(ctrl.getState().value?.totalIncomplete, true, "同轮 totalIncomplete 必须覆盖并隐藏先前统计");
+    const incompleteVal = ctrl.getState().value;
+    assert.equal(incompleteVal?.totalIncomplete, true, "同轮 totalIncomplete 必须覆盖并隐藏先前统计");
+    assert.equal(incompleteVal?.turnTokens, null, "同轮 totalIncomplete 必须清空旧 turnTokens");
+    assert.equal(incompleteVal?.totalTokens, null, "同轮 totalIncomplete 必须清空旧 totalTokens");
+    assert.equal(incompleteVal?.steps, null, "同轮 totalIncomplete 必须清空旧 steps");
+    assert.equal(incompleteVal?.tokensPerSecond, null, "同轮 totalIncomplete 必须清空旧 tokensPerSecond");
+    assert.equal(snapshots.at(-1)?.totalIncomplete, true, "onSnapshot 须同步推送 totalIncomplete 快照");
+    assert.equal(snapshots.at(-1)?.totalTokens, null, "onSnapshot 推送的 totalIncomplete 快照须清空旧 totalTokens");
 
     // 5) 页面隐藏立即中止在途请求并清空轮询定时器
     clock += 2001;
@@ -4142,6 +4196,218 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
       assert.equal(workspace.inert, false, `${eventName} 后按工作区真实状态恢复 inert`);
       assert.equal(finishCount, 1);
       assert.equal(listeners.size, 0, "完成后必须移除全部动画监听");
+    }
+
+    // 分支 2：缺失会话四分流（持久侧边 / 临时侧边 / 只读子智能体[回列表 vs 回主会话] / 普通主会话）
+    // 使用独立隔离的 Vite SSR 模块图加载协议单例（host-hooks / core/actions / session/related 等），
+    // 并在 finally 中完整还原 3 个协议单例及外围状态、销毁隔离模块图，杜绝僵尸闭包污染进程级全局单例。
+    const { getSsr, closeSsr } = createWorkspaceSsrLoader(REPO_ROOT);
+    let relatedProtoMod = null;
+    let relatedStateProtoMod = null;
+    let coreStateProtoMod = null;
+    let uiHooksProtoMod = null;
+    let shellHooksProtoMod = null;
+    let paneRegProtoMod = null;
+    let coreActionsProtoMod = null;
+    let coreStoresProtoMod = null;
+    let prevCoreSession = null;
+    let prevShellTools = null;
+    let prevShellMenu = null;
+    let prevMainPane = null;
+    let prevTcRemove = null;
+    let prevRelatedHooks = {};
+    let registeredRelatedHooks = null;
+    const missingNotices = [];
+    const missingActions = [];
+    const retiredIds = [];
+    const removedMenuIds = [];
+    const removedTranscriptArgs = [];
+    let selectedMissingId = null;
+    let missingThreadObj = null;
+    let hasSuspendedList = false;
+    let welcomeArgs = null;
+    let retriedRecovery = 0;
+    const fakeMainPane = {
+      state: {
+        get threadId() {
+          return selectedMissingId;
+        },
+        get thread() {
+          return missingThreadObj;
+        },
+        turns: new Map(),
+      },
+      setThread: next => {
+        missingThreadObj = next;
+      },
+      setHistoryState: () => {},
+    };
+    try {
+      const ssr = await getSsr();
+      [
+        relatedProtoMod,
+        relatedStateProtoMod,
+        coreStateProtoMod,
+        uiHooksProtoMod,
+        shellHooksProtoMod,
+        paneRegProtoMod,
+        coreActionsProtoMod,
+        coreStoresProtoMod,
+      ] = await Promise.all([
+        ssr.ssrLoadModule("/src/protocol/session/related.ts"),
+        ssr.ssrLoadModule("/src/protocol/session/related-state.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/state.ts"),
+        ssr.ssrLoadModule("/src/protocol/ui/host-hooks.ts"),
+        ssr.ssrLoadModule("/src/protocol/session/shell-hooks.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/pane-registry.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/actions.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/stores.ts"),
+      ]);
+      prevCoreSession = coreStateProtoMod.session;
+      prevShellTools = shellHooksProtoMod.sessionTools;
+      prevShellMenu = shellHooksProtoMod.sessionMenu;
+      prevMainPane = paneRegProtoMod.getMainConversationPane();
+      prevTcRemove = coreStoresProtoMod.transcriptCache.remove;
+      prevRelatedHooks = relatedProtoMod.getRelatedSessionHooks();
+      coreStateProtoMod.setSession({ device: { id: "dev-682", createdAtMs: 1 }, capabilities: {} });
+      paneRegProtoMod.registerMainConversationPane(fakeMainPane);
+      uiHooksProtoMod.registerProtocolUiHooks({ notice: (msg, isErr) => missingNotices.push({ msg, isErr }) });
+      coreActionsProtoMod.registerActions({
+        renderMessages: () => {},
+        renderSidebar: () => {},
+        updateComposer: () => {},
+        showWelcome: opts => {
+          welcomeArgs = opts;
+          missingActions.push("welcome");
+        },
+        selectThread: async tid => {
+          missingActions.push(`select:${tid}`);
+        },
+      });
+      shellHooksProtoMod.setProtocolShellHooks({
+        sessionTools: {
+          hideMobileOverlays: () => missingActions.push("hideMobileOverlays"),
+          hasSuspendedMobileSubagents: () => hasSuspendedList,
+          removeThreadContext: tid => missingActions.push(`removeCtx:${tid}`),
+          onRelatedExitFinished: () => {},
+        },
+        sessionMenu: {
+          markSideThreadRead: () => {},
+          removeThread: tid => removedMenuIds.push(tid),
+          updateContext: () => {},
+        },
+      });
+      coreStoresProtoMod.transcriptCache.remove = (dev, tid) => removedTranscriptArgs.push([dev, tid]);
+      const hooks = relatedProtoMod.createWorkspaceRelatedSessionHostHooks({
+        getSelectedThreadId: () => selectedMissingId,
+        getThread: id => (missingThreadObj?.id === id ? missingThreadObj : null),
+        showWelcome: opts => {
+          welcomeArgs = opts;
+          missingActions.push("welcome");
+        },
+        selectThread: async tid => {
+          missingActions.push(`select:${tid}`);
+        },
+        retryConnectionRecovery: () => {
+          retriedRecovery += 1;
+          missingActions.push("retryRecovery");
+        },
+        onRetireExpiredSideThread: async tid => {
+          retiredIds.push(tid);
+          return true;
+        },
+      });
+      registeredRelatedHooks = hooks;
+      relatedProtoMod.registerRelatedSessionHooks(hooks);
+
+      // 2a) 持久侧边：返回主会话并提示「此持久侧边已不可读取，已返回主会话」
+      selectedMissingId = "side-persist-682";
+      missingThreadObj = { id: "side-persist-682", viewKind: "side", parentThreadId: "main-682", ephemeral: false };
+      relatedStateProtoMod.setRelatedSessionView({
+        scope: JSON.stringify(["dev-682", 1]),
+        threadId: "side-persist-682",
+        parentThreadId: "main-682",
+        kind: "side",
+        ephemeral: false,
+      });
+      assert.equal(await hooks.clearMissingThreadSelection("side-persist-682"), true);
+      assert.equal(missingNotices.at(-1)?.msg, "此持久侧边已不可读取，已返回主会话");
+      assert.ok(missingActions.includes("select:main-682"));
+
+      // 2b) 临时侧边：走过期收尾回调
+      selectedMissingId = "side-ephem-682";
+      missingThreadObj = { id: "side-ephem-682", viewKind: "side", parentThreadId: "main-682", ephemeral: true };
+      relatedStateProtoMod.setRelatedSessionView({
+        scope: JSON.stringify(["dev-682", 1]),
+        threadId: "side-ephem-682",
+        parentThreadId: "main-682",
+        kind: "side",
+        ephemeral: true,
+      });
+      assert.equal(await hooks.clearMissingThreadSelection("side-ephem-682"), true);
+      assert.deepEqual(retiredIds, ["side-ephem-682"]);
+
+      // 2c) 只读子智能体：无挂起列表回主会话，有挂起列表回子智能体列表
+      selectedMissingId = "subagent-682";
+      missingThreadObj = { id: "subagent-682", viewKind: "subagent", parentThreadId: "main-682", openedFromThreadId: "main-682" };
+      relatedStateProtoMod.setRelatedSessionView({
+        scope: JSON.stringify(["dev-682", 1]),
+        threadId: "subagent-682",
+        parentThreadId: "main-682",
+        openedFromThreadId: "main-682",
+        kind: "subagent",
+      });
+      hasSuspendedList = false;
+      assert.equal(await hooks.clearMissingThreadSelection("subagent-682"), true);
+      assert.equal(missingNotices.at(-1)?.msg, "子智能体已不可读取，已返回主会话");
+      hasSuspendedList = true;
+      relatedStateProtoMod.setRelatedSessionView({
+        scope: JSON.stringify(["dev-682", 1]),
+        threadId: "subagent-682",
+        parentThreadId: "main-682",
+        openedFromThreadId: "main-682",
+        kind: "subagent",
+      });
+      assert.equal(await hooks.clearMissingThreadSelection("subagent-682"), true);
+      assert.equal(missingNotices.at(-1)?.msg, "子智能体已不可读取，已返回子智能体列表");
+
+      // 2d) 普通主会话：退回欢迎页、清理上下文/菜单/缓存并触发 retryRecovery
+      removedMenuIds.length = 0;
+      selectedMissingId = "main-missing-682";
+      missingThreadObj = { id: "main-missing-682" };
+      relatedStateProtoMod.setRelatedSessionView(null);
+      assert.equal(await hooks.clearMissingThreadSelection("main-missing-682"), true);
+      assert.deepEqual(welcomeArgs, { startNew: false, clearHash: true });
+      assert.deepEqual(removedMenuIds, ["main-missing-682"]);
+      assert.deepEqual(removedTranscriptArgs, [["dev-682", "main-missing-682"]]);
+      assert.equal(retriedRecovery, 1);
+      assert.equal(missingNotices.at(-1)?.msg, "当前会话已不存在，已返回会话列表，请重新选择会话。");
+    } finally {
+      relatedStateProtoMod?.setRelatedSessionView(null);
+      if (relatedProtoMod) {
+        const clearedRelatedHooks = Object.fromEntries(Object.keys(registeredRelatedHooks || {}).map(key => [key, prevRelatedHooks[key]]));
+        relatedProtoMod.registerRelatedSessionHooks({ ...clearedRelatedHooks, ...prevRelatedHooks });
+      }
+      uiHooksProtoMod?.registerProtocolUiHooks({ notice: undefined });
+      if (coreActionsProtoMod) {
+        const noopAction = () => {};
+        const asyncNoopAction = async () => {};
+        coreActionsProtoMod.registerActions({
+          renderMessages: noopAction,
+          renderSidebar: noopAction,
+          updateComposer: noopAction,
+          showWelcome: noopAction,
+          selectThread: asyncNoopAction,
+        });
+      }
+      if (paneRegProtoMod) {
+        if (prevMainPane) paneRegProtoMod.registerMainConversationPane(prevMainPane);
+        else paneRegProtoMod.unregisterMainConversationPane(fakeMainPane);
+      }
+      if (coreStoresProtoMod && prevTcRemove) coreStoresProtoMod.transcriptCache.remove = prevTcRemove;
+      shellHooksProtoMod?.setProtocolShellHooks({ sessionTools: prevShellTools, sessionMenu: prevShellMenu });
+      if (coreStateProtoMod) coreStateProtoMod.setSession(prevCoreSession);
+      await closeSsr();
     }
 
     // 分支 4：手机新建侧边等待页文案与终态解锁按钮
@@ -4953,7 +5219,8 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
     let currentHash = "#thread=thread-a";
     let pendingStates = [];
     const pops = [];
-    const relatedForwards = [];
+    let relatedForwards = [];
+    let resumedCount = 0;
 
     const ctrl = mod.createMobileReaderHistoryController({
       routeKey: "elvesSubagentsView",
@@ -4968,13 +5235,18 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
       onBackPendingChange: flag => pendingStates.push(flag),
       onPopToDepth: (depth, opts) => {
         currentDepth = depth;
+        if (depth <= 0) suspended = false;
         pops.push({ depth, ...opts });
       },
       onForwardToRelatedSubagent: related => {
         suspended = true;
         relatedForwards.push(related);
       },
-      isRelatedSubagentActive: threadId => currentHash === `#thread=${threadId}` && suspended,
+      onResumeSubagentList: () => {
+        resumedCount += 1;
+        suspended = false;
+      },
+      isRelatedSubagentActive: threadId => currentHash === `#thread=${threadId}` && suspended && threadId !== "sa-dead",
     });
     hist.onPop(evt => ctrl.handlePopState(evt));
 
@@ -4997,10 +5269,34 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
     hist.setDeferPop(false);
 
     // 3) 浏览器前进 H1 -> H2 回到同父会话只读子智能体详情时触发挂起；微任务核对失败则自动恢复列表防死锁
-    currentHash = "#thread=sa-run";
-    ctrl.handlePopState({ state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } } });
+    // 自有路由仍在场（options.history.state 含 elvesSubagentsView）且事件跳往 elvesRelatedSession、微任务核对失败时：须调用 onResumeSubagentList 自动恢复列表
+    currentHash = "#thread=sa-dead";
+    ctrl.handlePopState({ state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-dead", openedFromThreadId: "thread-a" } } });
     assert.equal(relatedForwards.length, 1);
     assert.equal(suspended, true);
+    await Promise.resolve();
+    assert.equal(resumedCount, 1, "微任务核对失败且自有路由仍在场时必须自动恢复子智能体列表");
+    assert.equal(suspended, false, "微任务核对失败后须解除 suspended 防死锁");
+
+    // 无自有路由且核对失败时：须退回 depth=0 且 restoreFocus=false
+    hist.replaceState(
+      { elvesRelatedSession: { kind: "subagent", threadId: "sa-dead", openedFromThreadId: "thread-a" } },
+      "",
+      "http://127.0.0.1/#thread=sa-dead",
+    );
+    ctrl.handlePopState({ state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-dead", openedFromThreadId: "thread-a" } } });
+    assert.equal(suspended, true);
+    await Promise.resolve();
+    assert.equal(suspended, false, "微任务核对失败且无自有路由时须解除 suspended 防死锁");
+    assert.equal(pops.at(-1)?.depth, 0);
+    assert.equal(pops.at(-1)?.restoreFocus, false, "微任务核对失败无自有路由收尾时不得抢焦");
+
+    // 切回正常存活子智能体详情，供后续窄转宽测试使用
+    currentHash = "#thread=sa-run";
+    ctrl.handlePopState({ state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } } });
+    assert.equal(suspended, true);
+    await Promise.resolve();
+    assert.equal(suspended, true, "核对存活时不得误解除 suspended");
 
     // 4) 窄转宽（canResume=false）后收到返回列表 popstate，直接清理并 restoreFocus=false
     canResume = false;

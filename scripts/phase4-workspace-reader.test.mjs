@@ -1,8 +1,26 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import {
+  classTokensFromText as classTokensArrayFromText,
+  collectStaticStrings,
+  findAstNodes,
+  getExportedNames,
+  getImportSources as getImportSourcesArray,
+  getJsxAttr as getJsxOpeningAttr,
+  getJsxClassTokens as getJsxOpeningClassTokens,
+  getJsxStaticAttrText as getJsxOpeningStaticAttrText,
+  getMemberPath,
+  getObjProp as getObjectProp,
+  hasAstNode,
+  jsxNameOf as jsxNameOfNode,
+  parseTsxFile,
+  stripModuleSyntaxWithAst as stripModuleSyntaxAst,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -10,6 +28,128 @@ const READER_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/read
 const readerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
 const pierreDiffMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreDiff.ts");
 const { createReaderController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+const mediaRegistryMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/media/activeMediaRegistry.ts");
+const { buildWorkspaceTargetMenuDescriptors } = await importWorkspaceModule("assets/harness/core/object-capabilities.js");
+
+const _compiledTsxCache = new Map();
+
+function parseSourceAst(absPath) {
+  const parsed = parseTsxFile(absPath);
+  return { source: parsed.sourceText, program: parsed.program, comments: parsed.comments, lineCount: parsed.lineStarts.length };
+}
+
+function astNodeText(source, node) {
+  return node ? source.slice(node.start, node.end) : "";
+}
+
+const openingOf = node => (node?.type === "JSXElement" ? node.openingElement : node?.type === "JSXOpeningElement" ? node : null);
+const jsxNameOf = node => jsxNameOfNode(openingOf(node)?.name);
+const getJsxAttr = (openingOrEl, attrName) => getJsxOpeningAttr(openingOf(openingOrEl), attrName);
+const getJsxClassTokens = openingOrEl => getJsxOpeningClassTokens(openingOf(openingOrEl));
+const classTokensFromText = text => new Set(classTokensArrayFromText(text));
+const hasAllTokens = (tokenSet, expected) => expected.every(tok => tokenSet.has(tok));
+const getImportSources = program => new Set(getImportSourcesArray(program));
+const stripModuleSyntaxWithAst = (code, filePath) => stripModuleSyntaxAst(code, filePath).code;
+
+function getJsxStaticAttrString(openingOrEl, attrName) {
+  const opening = openingOf(openingOrEl);
+  const attr = getJsxOpeningAttr(opening, attrName);
+  return attr?.value ? getJsxOpeningStaticAttrText(opening, attrName) : null;
+}
+
+function findNamedFnOrVar(program, name) {
+  let found = null;
+  walkAst(program, node => {
+    if (found) return false;
+    if (node.type === "FunctionDeclaration" && node.id?.name === name) {
+      found = node;
+      return false;
+    }
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.id.name === name) {
+      found = node.init;
+      return false;
+    }
+  });
+  return found;
+}
+
+async function compileTsxBodyCached(absPath, { pragma = "__h", pragmaFrag = "__Frag" } = {}) {
+  const mtimeMs = statSync(absPath).mtimeMs;
+  const cacheKey = `${absPath}::${pragma}::${pragmaFrag}`;
+  const cached = _compiledTsxCache.get(cacheKey);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.bodyCode;
+  const { transformWithOxc } = await import("vite");
+  const src = readFileSync(absPath, "utf8");
+  const transformed = await transformWithOxc(src, absPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma, pragmaFrag },
+  });
+  const bodyCode = stripModuleSyntaxWithAst(transformed.code, absPath);
+  _compiledTsxCache.set(cacheKey, { mtimeMs, bodyCode });
+  return bodyCode;
+}
+
+function createStubComponents(names) {
+  const result = {};
+  for (const name of names) {
+    result[name] = Object.assign(props => ({ type: name, props }), { displayName: name });
+  }
+  return result;
+}
+
+function createReaderListStubGlobals(fileIconStub = Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" })) {
+  return {
+    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
+    FileIcon: fileIconStub,
+    useVirtualizer: ({ count }) => ({
+      getTotalSize: () => count * 30,
+      getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
+      measureElement: () => {},
+    }),
+  };
+}
+
+function createReaderHooksHarness(exportsList) {
+  return createTsxHarness("useReaderHooks.ts", exportsList, {
+    useLayoutEffect: () => {},
+    createPanelPushController: () => ({}),
+    createReaderResizeSessionController: () => ({}),
+    useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
+    ...readerStoreMod,
+  });
+}
+
+function assertVideoErrorHidden(harness, tree, message) {
+  assert.equal(
+    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
+    false,
+    message,
+  );
+}
+
+function buildReaderTabBarBaseProps(overrides = {}) {
+  return {
+    tabBarScrollLeft: 0,
+    panelOpen: true,
+    onSelectTab: () => {},
+    onCloseTab: () => {},
+    onCloseOtherTabs: () => {},
+    onCloseTabsToLeft: () => {},
+    onCloseTabsToRight: () => {},
+    onCloseAllTabs: () => {},
+    onHidePanel: () => {},
+    onScrollLeftChange: () => {},
+    ...overrides,
+  };
+}
+
+function createNoopFunctions(names) {
+  const result = {};
+  for (const name of names) {
+    result[name] = () => {};
+  }
+  return result;
+}
 const {
   CHANGES_CACHE_MEMORY_LIMIT_BYTES,
   HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX,
@@ -746,71 +886,165 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
   const files = readdirSync(READER_DIR).filter(name => name.endsWith(".ts") || name.endsWith(".tsx"));
   assert.ok(files.length >= 5, "reader 目录须按职责拆分为 store / tabbar / views / workspace / index");
 
-  const sources = new Map(files.map(name => [name, readFileSync(path.join(READER_DIR, name), "utf8")]));
-  const combinedSource = [...sources.values()].join("\n");
+  const asts = new Map(files.map(name => [name, parseSourceAst(path.join(READER_DIR, name))]));
 
-  // 1. 严禁 dangerouslySetInnerHTML、严禁实现 OPT-016 与 OPT-020
-  assert.doesNotMatch(combinedSource, /dangerouslySetInnerHTML/, "reader 目录严禁使用 dangerouslySetInnerHTML");
-  assert.doesNotMatch(combinedSource, /OPT-016|OPT-020/, "严禁实现 OPT-016 或 OPT-020");
+  // 1. 严禁 dangerouslySetInnerHTML JSX 属性、严禁实现 OPT-016 与 OPT-020
+  for (const [name, { source, program }] of asts) {
+    assert.equal(
+      hasAstNode(program, n => n.type === "JSXAttribute" && n.name?.name === "dangerouslySetInnerHTML"),
+      false,
+      `${name} 严禁使用 dangerouslySetInnerHTML`,
+    );
+    assert.doesNotMatch(source, /OPT-016|OPT-020/, `${name} 严禁实现 OPT-016 或 OPT-020`);
+  }
 
   // 2. HTML 预览严格区分内联 srcDoc（仅 allow-scripts，严禁 allow-same-origin）与经 isSafeHtmlPreviewUrl 校验的本机隔离子域 src
-  const viewsSource = `${sources.get("ReaderContentViews.tsx") ?? ""}\n${sources.get("DiffDetailView.tsx") ?? ""}\n${sources.get("HtmlPreviewView.tsx") ?? ""}`;
-  assert.match(
-    viewsSource,
-    /hasInlineHtml\s*\?\s*\(\s*<iframe[\s\S]*?sandbox=\{HTML_PREVIEW_SANDBOX\}[\s\S]*?srcDoc=\{previewData\?\.html\}/,
+  const htmlViewAst = asts.get("HtmlPreviewView.tsx").program;
+  const htmlIframes = findAstNodes(htmlViewAst, n => n.type === "JSXElement" && jsxNameOf(n) === "iframe");
+  assert.ok(htmlIframes.length >= 2, "HtmlPreviewView 必须区分内联 srcDoc 与隔离子域 src 两个 iframe 分支");
+  const inlineIframe = htmlIframes.find(el => getJsxAttr(el, "srcDoc"));
+  const remoteIframe = htmlIframes.find(el => getJsxAttr(el, "src"));
+  assert.ok(inlineIframe, "内联 HTML 预览必须渲染 srcDoc iframe");
+  assert.equal(
+    getMemberPath(unwrapTsExpr(getJsxAttr(inlineIframe, "sandbox")?.value?.expression)),
+    "HTML_PREVIEW_SANDBOX",
     "内联 srcDoc 必须严格使用 HTML_PREVIEW_SANDBOX (allow-scripts) 且绝不允许 allow-same-origin",
   );
-  assert.match(
-    viewsSource,
-    /safeUrl\s*\?\s*\(\s*<iframe[\s\S]*?sandbox=\{HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX\}[\s\S]*?src=\{safeUrl\}/,
+  assert.equal(getJsxStaticAttrString(inlineIframe, "referrerPolicy"), "no-referrer", "内联 HTML iframe 必须设置 referrerPolicy=no-referrer");
+  assert.ok(
+    hasAstNode(
+      htmlViewAst,
+      n =>
+        n.type === "ConditionalExpression" &&
+        unwrapTsExpr(n.test)?.type === "Identifier" &&
+        unwrapTsExpr(n.test).name === "hasInlineHtml" &&
+        hasAstNode(n.consequent, c => c === inlineIframe),
+    ),
+    "内联 srcDoc iframe 必须处于 hasInlineHtml 条件分支守卫内",
+  );
+  assert.ok(remoteIframe, "受控本机隔离子域 HTML 预览必须渲染 src iframe");
+  assert.equal(
+    getMemberPath(unwrapTsExpr(getJsxAttr(remoteIframe, "sandbox")?.value?.expression)),
+    "HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX",
     "经 isSafeHtmlPreviewUrl 校验的本机隔离子域 src 应使用 allow-scripts allow-same-origin allow-forms",
   );
-  assert.match(viewsSource, /referrerPolicy="no-referrer"/, "HTML 预览 iframe 必须设置 referrerPolicy=no-referrer");
-  assert.match(viewsSource, /useVirtualizer/, "FilesTreeView 与 FileDetailView 必须接入 @tanstack/react-virtual 虚拟化");
-  assert.match(viewsSource, /flattenVisibleFileTree/, "FilesTreeView 必须展平文件树供虚拟滚动");
-  assert.match(viewsSource, /codeLineVirtualizer/, "FileDetailView 代码行必须虚拟化渲染");
+  const remoteSrcExpr = unwrapTsExpr(getJsxAttr(remoteIframe, "src")?.value?.expression);
+  assert.ok(
+    remoteSrcExpr?.type === "Identifier" && remoteSrcExpr.name === "safeUrl",
+    "隔离子域 HTML iframe 的 src 必须精确绑定经 isSafeHtmlPreviewUrl 净化的 safeUrl",
+  );
+  assert.equal(getJsxStaticAttrString(remoteIframe, "referrerPolicy"), "no-referrer", "隔离子域 HTML iframe 必须设置 referrerPolicy=no-referrer");
+  assert.ok(
+    hasAstNode(
+      htmlViewAst,
+      n =>
+        n.type === "ConditionalExpression" &&
+        unwrapTsExpr(n.test)?.type === "Identifier" &&
+        unwrapTsExpr(n.test).name === "safeUrl" &&
+        hasAstNode(n.consequent, c => c === remoteIframe),
+    ),
+    "remote iframe 必须受 safeUrl 条件守卫保护",
+  );
+
+  // 虚拟滚动接入（FilesTreeView 与 FileDetailView 均调用 useVirtualizer，文件树逻辑调用 flattenVisibleFileTree）
+  const listViewsAst = asts.get("ReaderListViews.tsx").program;
+  const listViewsPartsAst = asts.get("ReaderListViewsParts.tsx").program;
+  const contentViewsAst = asts.get("ReaderContentViews.tsx").program;
+  assert.ok(
+    hasAstNode(listViewsAst, n => n.type === "CallExpression" && n.callee?.name === "useVirtualizer"),
+    "FilesTreeView 必须接入 @tanstack/react-virtual 虚拟化",
+  );
+  assert.ok(
+    hasAstNode(listViewsAst, n => n.type === "CallExpression" && n.callee?.name === "flattenVisibleFileTree") ||
+      hasAstNode(listViewsPartsAst, n => n.type === "CallExpression" && n.callee?.name === "flattenVisibleFileTree"),
+    "FilesTreeView 必须展平文件树供虚拟滚动",
+  );
+  assert.ok(
+    hasAstNode(contentViewsAst, n => n.type === "CallExpression" && n.callee?.name === "useVirtualizer"),
+    "FileDetailView 代码行必须虚拟化渲染",
+  );
 
   // 3. 复用 Phase 1 VirtualizedDiffView（并透传 OPT-011 onQuoteSelection）与 MarkdownView
-  assert.match(viewsSource, /import\s+\{[^}]*VirtualizedDiffView[^}]*\}\s+from\s+"\.\.\/\.\.\/engines\/diff"/);
-  assert.match(viewsSource, /<VirtualizedDiffView[\s\S]*onQuoteSelection=\{onQuoteSelection\}/, "Diff 视图必须透传 OPT-011 onQuoteSelection");
-  assert.match(viewsSource, /import\s+\{[^}]*MarkdownView[^}]*\}\s+from\s+"\.\.\/\.\.\/engines\/markdown"/);
-  assert.match(viewsSource, /<MarkdownView[\s\S]*fileDocument/, "Markdown 文件详情必须复用 Phase 1 MarkdownView");
+  const diffViewAst = asts.get("DiffDetailView.tsx").program;
+  assert.ok(getImportSources(diffViewAst).has("../../engines/diff"), "DiffDetailView 必须从 ../../engines/diff 导入 VirtualizedDiffView");
+  const diffOpening = findAstNodes(diffViewAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "VirtualizedDiffView")[0];
+  assert.ok(diffOpening && getJsxAttr(diffOpening, "onQuoteSelection"), "Diff 视图必须透传 OPT-011 onQuoteSelection");
+  assert.ok(getImportSources(contentViewsAst).has("../../engines/markdown"), "ReaderContentViews 必须从 ../../engines/markdown 导入 MarkdownView");
+  const mdOpening = findAstNodes(contentViewsAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "MarkdownView")[0];
+  assert.ok(mdOpening && getJsxAttr(mdOpening, "fileDocument"), "Markdown 文件详情必须复用 Phase 1 MarkdownView 并传入 fileDocument");
 
   // 4. WorkspaceReader 接入 Phase 1 OPT-025 panelPushController、桌面专属隐藏保活 HTML iframe、以及移动端 @elves/ui MobileScreen
-  const workspaceSource = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("ReaderTabContentDispatcher.tsx") ?? ""}\n${sources.get("MobileReaderOverlay.tsx") ?? ""}\n${sources.get("useReaderHooks.ts") ?? ""}`;
-  assert.match(workspaceSource, /createPanelPushController/, "WorkspaceReader 必须接入 Phase 1 panelPushController");
-  assert.match(workspaceSource, /acquireAnchorToken/, "拖拽调宽必须经 panelPushController 申请独立 anchorToken");
-  assert.match(workspaceSource, /releaseAnchorToken/, "拖拽结束/取消必须释放 anchorToken");
-  assert.match(workspaceSource, /activeTransitionTokenRef/, "useReaderPanelPush 清理时必须安全释放进行中的过渡 anchorToken");
-  assert.match(
-    workspaceSource,
-    /collectKeptAliveHtmlPreviewTabs\(sessions,\s*\{\s*activeScopeKey\s*\}\)/,
+  const readerFile = asts.get("WorkspaceReader.tsx");
+  const hooksAst = asts.get("useReaderHooks.ts").program;
+  const dispatcherAst = asts.get("ReaderTabContentDispatcher.tsx").program;
+  const mobileOverlayAst = asts.get("MobileReaderOverlay.tsx").program;
+  assert.ok(
+    hasAstNode(hooksAst, n => n.type === "CallExpression" && n.callee?.name === "createPanelPushController"),
+    "useReaderHooks 必须接入 Phase 1 panelPushController",
+  );
+  assert.ok(
+    hasAstNode(hooksAst, n => n.type === "CallExpression" && n.callee?.property?.name === "acquireAnchorToken"),
+    "拖拽调宽必须经 panelPushController 申请独立 anchorToken",
+  );
+  assert.ok(
+    hasAstNode(hooksAst, n => n.type === "CallExpression" && n.callee?.property?.name === "releaseAnchorToken"),
+    "拖拽结束/取消必须释放 anchorToken",
+  );
+  assert.ok(
+    hasAstNode(hooksAst, n => n.type === "Identifier" && n.name === "activeTransitionTokenRef"),
+    "useReaderPanelPush 清理时必须安全释放进行中的过渡 anchorToken",
+  );
+  assert.ok(
+    hasAstNode(readerFile.program, n => {
+      if (n.type !== "CallExpression" || n.callee?.name !== "collectKeptAliveHtmlPreviewTabs") return false;
+      const optArg = n.arguments[1];
+      return optArg?.type === "ObjectExpression" && Boolean(getObjectProp(optArg, "activeScopeKey"));
+    }),
     "WorkspaceReader 必须向 collectKeptAliveHtmlPreviewTabs 透传 activeScopeKey",
   );
-  assert.match(
-    workspaceSource,
-    /!effectiveIsMobile[\s\S]*<HtmlPreviewKeepAliveLayer[\s\S]*allHtmlPreviewTabs=\{allHtmlPreviewTabs\}/,
+  assert.ok(
+    hasAstNode(
+      readerFile.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        astNodeText(readerFile.source, n.test) === "!effectiveIsMobile" &&
+        hasAstNode(n.consequent, c => c.type === "JSXOpeningElement" && jsxNameOf(c) === "HtmlPreviewKeepAliveLayer"),
+    ),
     "移动端时严禁在桌面 <aside> 同时挂载保活 HTML iframe",
   );
-  assert.match(workspaceSource, /hidden=\{!isCurrentHtmlVisible\}/, "非激活会话或标签的 HTML iframe 必须以 hidden 保活而不卸载");
-  assert.match(workspaceSource, /<MobileScreen/, "移动端必须使用 @elves/ui MobileScreen 整页导航");
-  assert.match(workspaceSource, /role="separator"/, "桌面端必须提供可键盘访问与拖拽的调宽分隔线");
+  const keepAliveSlots = findAstNodes(dispatcherAst, n => n.type === "JSXOpeningElement" && getJsxAttr(n, "hidden") && getJsxAttr(n, "data-keepalive-visible"));
+  assert.ok(keepAliveSlots.length > 0, "非激活会话或标签的 HTML iframe 必须以 hidden 保活而不卸载");
+  assert.ok(
+    hasAstNode(mobileOverlayAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "MobileScreen"),
+    "移动端必须使用 @elves/ui MobileScreen 整页导航",
+  );
+  assert.ok(
+    hasAstNode(readerFile.program, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "role") === "separator"),
+    "桌面端必须提供可键盘访问与拖拽的调宽分隔线",
+  );
 
   // 5. ReaderTabBar 接入 @elves/ui ContextMenu 且严格提供 4 个关闭项（无「关闭当前」，对齐 6072e9be6 T-05）
-  const tabBarSource = sources.get("ReaderTabBar.tsx") ?? "";
-  assert.match(tabBarSource, /<ContextMenu/, "标签栏必须接入 @elves/ui ContextMenu");
-  assert.doesNotMatch(tabBarSource, /label:\s*"关闭当前"/, "对齐基线：标签右键菜单不得包含「关闭当前」");
-  assert.match(tabBarSource, /关闭其他/);
-  assert.match(tabBarSource, /关闭左侧标签页/);
-  assert.match(tabBarSource, /关闭右侧/);
-  assert.match(tabBarSource, /关闭全部/);
+  const tabBarAst = asts.get("ReaderTabBar.tsx").program;
+  assert.ok(
+    hasAstNode(tabBarAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "ContextMenu"),
+    "标签栏必须接入 @elves/ui ContextMenu",
+  );
+  const menuLabels = findAstNodes(tabBarAst, n => n.type === "Property" && !n.computed && n.key?.name === "label" && n.value?.type === "Literal").map(
+    n => n.value.value,
+  );
+  assert.equal(menuLabels.includes("关闭当前"), false, "对齐基线：标签右键菜单不得包含「关闭当前」");
+  for (const requiredLabel of ["关闭其他", "关闭左侧标签页", "关闭右侧", "关闭全部"]) {
+    assert.ok(
+      menuLabels.some(label => typeof label === "string" && label.includes(requiredLabel)),
+      `标签右键菜单必须包含「${requiredLabel}」`,
+    );
+  }
 
   // 6. index.ts 统一导出核心接口
-  const indexSource = sources.get("index.ts") ?? "";
-  assert.match(indexSource, /WorkspaceReader/);
-  assert.match(indexSource, /useReaderStore/);
-  assert.match(indexSource, /createReaderStore/);
-  assert.match(indexSource, /ReaderTabBar/);
+  const indexExports = getExportedNames(asts.get("index.ts").program);
+  for (const symbol of ["WorkspaceReader", "useReaderStore", "createReaderStore", "ReaderTabBar"]) {
+    assert.ok(indexExports.has(symbol), `reader/index.ts 必须导出 ${symbol}`);
+  }
 });
 
 test("测试 8：全部 10 类右侧标签槽位（12 种 kind）共存、launcher 原位替换、side presence 与 activateThreadTab", () => {
@@ -1167,105 +1401,191 @@ test("测试 13：关联会话菜单快照降级保护、实时耗时与状态�
 
 test("测试 14：全量补齐代码质量与架构守卫（单文件 <= 900 行 / Tailwind v4 规范 / 新子模块与插槽完整接入）", () => {
   const files = readdirSync(READER_DIR).filter(name => name.endsWith(".ts") || name.endsWith(".tsx"));
-  const sources = new Map(files.map(name => [name, readFileSync(path.join(READER_DIR, name), "utf8")]));
+  const asts = new Map(files.map(name => [name, parseSourceAst(path.join(READER_DIR, name))]));
 
-  // 1. 每个文件严格 <= 900 行，且零 text-[var(--...)] 误用
-  for (const [name, src] of sources) {
-    const lineCount = src.split("\n").length;
+  // 1. 每个文件严格 <= 900 行，且字符串字面量中零 text-[var(--...)] 误用（忽略注释）
+  for (const [name, { program, lineCount }] of asts) {
     assert.ok(lineCount <= 900, `${name} 行数为 ${lineCount}，超出单文件 900 行上限`);
-    assert.doesNotMatch(src, /text-\[var\(/, `${name} 严禁使用 Tailwind v4 歧义写法 text-[var(--...)]，须使用 text-[length:var(...)]`);
+    const badClass = collectStaticStrings(program).find(s => s.includes("text-[var("));
+    assert.equal(badClass, undefined, `${name} 严禁使用 Tailwind v4 歧义写法 text-[var(--...)]，须使用 text-[length:var(...)]`);
   }
 
   // 2. 新建核心子模块齐全并复用了 @elves/ui 原语
-  assert.ok(sources.has("RichFilePreviewers.tsx"), "必须包含 RichFilePreviewers.tsx");
-  assert.ok(sources.has("ReaderFileContextMenu.tsx"), "必须包含 ReaderFileContextMenu.tsx");
-  assert.ok(sources.has("SideSessionMenu.tsx"), "必须包含 SideSessionMenu.tsx");
-  assert.ok(sources.has("ReaderExtensionViews.tsx"), "必须包含 ReaderExtensionViews.tsx");
+  for (const requiredFile of ["RichFilePreviewers.tsx", "ReaderFileContextMenu.tsx", "SideSessionMenu.tsx", "ReaderExtensionViews.tsx"]) {
+    assert.ok(asts.has(requiredFile), `必须包含 ${requiredFile}`);
+  }
 
-  const mediaPreviewSrc = `${sources.get("RichFilePreviewers.tsx") ?? ""}\n${sources.get("MediaAndImagePreviewers.tsx") ?? ""}`;
-  assert.match(mediaPreviewSrc, /ContainerDialog/, "图片全屏灯箱必须复用 @elves/ui Dialog");
-  assert.match(mediaPreviewSrc, /isSafeMediaStreamUrl/, "音视频流式播放必须经过安全 URL 校验");
-  assert.match(mediaPreviewSrc, /ImageDiffPreviewer/, "必须提供图片 Diff 并排对比视图");
+  const mediaAsts = [asts.get("RichFilePreviewers.tsx").program, asts.get("MediaAndImagePreviewers.tsx").program];
+  assert.ok(
+    mediaAsts.some(prog => hasAstNode(prog, n => n.type === "Identifier" && n.name === "ContainerDialog")),
+    "图片/文档预览必须复用 @elves/ui ContainerDialog",
+  );
+  assert.ok(
+    mediaAsts.some(prog => hasAstNode(prog, n => n.type === "CallExpression" && n.callee?.name === "isSafeMediaStreamUrl")),
+    "音视频流式播放必须经过安全 URL 校验",
+  );
+  assert.ok(
+    mediaAsts.some(prog => getExportedNames(prog).has("ImageDiffPreviewer")),
+    "必须导出 ImageDiffPreviewer 图片 Diff 并排对比视图",
+  );
 
-  const ctxMenuSrc = sources.get("ReaderFileContextMenu.tsx") ?? "";
-  const objectCapsSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/core/object-capabilities.js"), "utf8");
-  assert.match(ctxMenuSrc, /<ContextMenu/, "文件右键菜单必须基于 @elves/ui ContextMenu");
-  // 对齐 LP-0411 恢复的 object-capabilities.js 统一描述符委托与标准文案（「复制路径」/「复制相对路径」/「在 File Explorer 打开」）
-  assert.match(ctxMenuSrc, /buildWorkspaceTargetMenuDescriptors/, "文件右键菜单必须委托 object-capabilities.js 统一构建描述符");
-  assert.match(ctxMenuSrc, /case "copyPath":/);
-  assert.match(ctxMenuSrc, /case "copyRelativePath":/);
-  assert.match(ctxMenuSrc, /case "revealFile":/);
-  assert.match(objectCapsSrc, /addCopy\("copyPath",\s*"复制路径"/);
-  assert.match(objectCapsSrc, /addCopy\("copyRelativePath",\s*"复制相对路径"/);
-  assert.match(objectCapsSrc, /value:\s*"revealFile",\s*label:\s*"在 File Explorer 打开"/);
-  assert.match(ctxMenuSrc, /useOpenInAppsPrefetch/);
+  // 文件右键菜单委托 object-capabilities.js 统一构建描述符，并直接验证运行时描述符标准文案（LP-0411）
+  const ctxMenuAst = asts.get("ReaderFileContextMenu.tsx").program;
+  assert.ok(
+    hasAstNode(ctxMenuAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "ContextMenu"),
+    "文件右键菜单必须基于 @elves/ui ContextMenu",
+  );
+  assert.ok(
+    hasAstNode(ctxMenuAst, n => n.type === "CallExpression" && n.callee?.name === "buildWorkspaceTargetMenuDescriptors"),
+    "文件右键菜单必须委托 object-capabilities.js 统一构建描述符",
+  );
+  const switchCases = new Set(findAstNodes(ctxMenuAst, n => n.type === "SwitchCase" && n.test?.type === "Literal").map(n => n.test.value));
+  for (const caseKey of ["copyPath", "copyRelativePath", "revealFile"]) {
+    assert.ok(switchCases.has(caseKey), `ReaderFileContextMenu 必须处理 ${caseKey} 描述符`);
+  }
+  assert.ok(getExportedNames(ctxMenuAst).has("useOpenInAppsPrefetch"), "ReaderFileContextMenu 须导出 useOpenInAppsPrefetch");
+  const sampleDescriptors = buildWorkspaceTargetMenuDescriptors(
+    { path: "src/demo.ts", fullPath: "E:/repo/src/demo.ts", relativePath: "src/demo.ts", kind: "file" },
+    { valid: true, isDesktop: true, isRemote: false, supportsRevealInExplorer: true },
+    { onCopyPath: () => {}, onCopyRelativePath: () => {}, onRevealInExplorer: () => {} },
+  );
+  const descLabelByValue = new Map(sampleDescriptors.map(d => [d.value, d.label]));
+  assert.equal(descLabelByValue.get("copyPath"), "复制路径");
+  assert.equal(descLabelByValue.get("copyRelativePath"), "复制相对路径");
+  assert.equal(descLabelByValue.get("revealFile"), "在 File Explorer 打开");
 
-  const sideMenuSrc = sources.get("SideSessionMenu.tsx") ?? "";
-  assert.match(sideMenuSrc, /PopoverRoot/, "关联会话菜单必须基于 @elves/ui Popover");
-  assert.match(sideMenuSrc, /mergeSideSessionMenuSnapshot/);
+  const sideMenuAst = asts.get("SideSessionMenu.tsx").program;
+  assert.ok(
+    hasAstNode(sideMenuAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "PopoverRoot"),
+    "关联会话菜单必须基于 @elves/ui PopoverRoot",
+  );
+  assert.ok(
+    hasAstNode(sideMenuAst, n => n.type === "CallExpression" && n.callee?.name === "mergeSideSessionMenuSnapshot"),
+    "关联会话菜单须接入 mergeSideSessionMenuSnapshot",
+  );
 
-  const viewsSrc = `${sources.get("ReaderContentViews.tsx") ?? ""}\n${sources.get("DiffDetailView.tsx") ?? ""}`;
-  assert.match(viewsSrc, /<VirtualizedDiffView[\s\S]*filePath=\{effectiveFilePath\}/, "Diff 视图必须透传完整文件路径给 VirtualizedDiffView");
-  assert.match(viewsSrc, /<ImageDiffPreviewer/, "Diff 视图必须接入图片并排对比");
+  const diffAst = asts.get("DiffDetailView.tsx").program;
+  const diffOpening = findAstNodes(diffAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "VirtualizedDiffView")[0];
+  const diffFilePathAttr = diffOpening ? getJsxAttr(diffOpening, "filePath") : null;
+  assert.equal(
+    diffFilePathAttr?.value?.type === "JSXExpressionContainer" ? getMemberPath(unwrapTsExpr(diffFilePathAttr.value.expression)) : null,
+    "effectiveFilePath",
+    "Diff 视图必须透传完整文件路径 effectiveFilePath 给 VirtualizedDiffView",
+  );
+  assert.ok(
+    hasAstNode(diffAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "ImageDiffPreviewer"),
+    "Diff 视图必须接入图片并排对比",
+  );
 
-  const dispatcherSrc = sources.get("ReaderTabContentDispatcher.tsx") ?? "";
-  assert.match(dispatcherSrc, /renderSideSession/);
-  assert.match(dispatcherSrc, /renderSubagent/);
+  const dispatcherAst = asts.get("ReaderTabContentDispatcher.tsx").program;
+  for (const slotProp of ["renderSideSession", "renderSubagent"]) {
+    assert.ok(
+      hasAstNode(dispatcherAst, n => n.type === "Identifier" && n.name === slotProp),
+      `ReaderTabContentDispatcher 须支持 ${slotProp} 插槽`,
+    );
+  }
 });
 
 test("测试 15：Reader 域收口守卫（清理 diffMode / 单一真源导入 / W-29 / T-D7 / W-16 / W-03 / 独立预览 / 路径与 SVG 安全校验）", async () => {
   const files = readdirSync(READER_DIR).filter(name => name.endsWith(".ts") || name.endsWith(".tsx"));
-  const sources = new Map(files.map(name => [name, readFileSync(path.join(READER_DIR, name), "utf8")]));
-  const standalonePath = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx");
-  const standaloneSrc = readFileSync(standalonePath, "utf8");
+  const asts = new Map(files.map(name => [name, parseSourceAst(path.join(READER_DIR, name))]));
+  const standaloneAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"));
 
-  // 1. 彻底清除已废止的 ReaderDiffDisplayMode / diffMode，且零 dangerouslySetInnerHTML 赋值
-  for (const [name, src] of [...sources.entries(), ["FilePreviewStandaloneApp.tsx", standaloneSrc]]) {
-    assert.doesNotMatch(src, /\bReaderDiffDisplayMode\b/, `${name} 不得残留已废止的 ReaderDiffDisplayMode`);
-    assert.doesNotMatch(src, /\bdiffMode\b/, `${name} 不得残留已废止的 diffMode`);
-    assert.doesNotMatch(src, /dangerouslySetInnerHTML\s*=/, `${name} 不得使用 dangerouslySetInnerHTML`);
+  // 1. 彻底清除已废止的 ReaderDiffDisplayMode / diffMode 标识，且零 dangerouslySetInnerHTML JSX 属性
+  for (const [name, { program }] of [...asts.entries(), ["FilePreviewStandaloneApp.tsx", standaloneAst]]) {
+    assert.equal(
+      hasAstNode(
+        program,
+        n =>
+          ((n.type === "Identifier" || n.type === "TSTypeReference") &&
+            (n.name === "ReaderDiffDisplayMode" || n.name === "diffMode" || n.typeName?.name === "ReaderDiffDisplayMode")) ||
+          (n.type === "JSXAttribute" && n.name?.name === "dangerouslySetInnerHTML"),
+      ),
+      false,
+      `${name} 不得残留已废止的 ReaderDiffDisplayMode / diffMode 或 dangerouslySetInnerHTML`,
+    );
   }
 
   // 2. 单一真源去重：不得在 readerModels / changesModels / index 内留存或 value 重导出 formatByteSize / measureUtf8Bytes
-  const modelsSrc = sources.get("readerModels.ts") ?? "";
-  const changesSrc = sources.get("changesModels.ts") ?? "";
-  const indexSrc = sources.get("index.ts") ?? "";
-  assert.doesNotMatch(modelsSrc, /export function formatByteSize\b/, "readerModels.ts 不得保留 formatByteSize 副本");
-  assert.doesNotMatch(indexSrc, /\bformatByteSize\b/, "reader/index.ts 不得值重导出 formatByteSize");
-  assert.match(modelsSrc, /assets\/harness\/file-reference\.js/, "readerModels.ts 必须直接导入 file-reference.js 单一真源");
-  assert.match(modelsSrc, /assets\/harness\/format\.js/, "readerModels.ts 必须直接导入 format.js 单一真源");
-  assert.match(modelsSrc, /assets\/harness\/core\/object-capabilities\.js/, "readerModels.ts 必须直接导入 object-capabilities.js 单一真源");
-  assert.match(changesSrc, /assets\/harness\/core\/object-capabilities\.js/, "changesModels.ts 必须直接导入 object-capabilities.js 单一真源");
-  assert.match(changesSrc, /assets\/harness\/session-status\.js/, "changesModels.ts 必须直接导入 session-status.js 单一真源");
-  assert.doesNotMatch(changesSrc, /function measureUtf8Bytes\b/, "changesModels.ts 不得保留 measureUtf8Bytes 副本");
+  const modelsAst = asts.get("readerModels.ts").program;
+  const changesAst = asts.get("changesModels.ts").program;
+  const indexAst = asts.get("index.ts").program;
+  assert.equal(findNamedFnOrVar(modelsAst, "formatByteSize"), null, "readerModels.ts 不得保留 formatByteSize 副本");
+  assert.equal(getExportedNames(indexAst).has("formatByteSize"), false, "reader/index.ts 不得值重导出 formatByteSize");
+  const modelImports = [...getImportSources(modelsAst)];
+  assert.ok(
+    modelImports.some(src => src.endsWith("assets/harness/file-reference.js")),
+    "readerModels.ts 必须直接导入 file-reference.js 单一真源",
+  );
+  assert.ok(
+    modelImports.some(src => src.endsWith("assets/harness/format.js")),
+    "readerModels.ts 必须直接导入 format.js 单一真源",
+  );
+  assert.ok(
+    modelImports.some(src => src.endsWith("assets/harness/core/object-capabilities.js")),
+    "readerModels.ts 必须直接导入 object-capabilities.js 单一真源",
+  );
+  const changesImports = [...getImportSources(changesAst)];
+  assert.ok(
+    changesImports.some(src => src.endsWith("assets/harness/core/object-capabilities.js")),
+    "changesModels.ts 必须直接导入 object-capabilities.js 单一真源",
+  );
+  assert.ok(
+    changesImports.some(src => src.endsWith("assets/harness/session-status.js")),
+    "changesModels.ts 必须直接导入 session-status.js 单一真源",
+  );
+  assert.equal(findNamedFnOrVar(changesAst, "measureUtf8Bytes"), null, "changesModels.ts 不得保留 measureUtf8Bytes 副本");
 
   // 3. W-29 与 T-D7：SideSessionMenu 复用 --menu-* 变量，服务模式置灰不加提示
-  const sideMenuSrc = sources.get("SideSessionMenu.tsx") ?? "";
+  const sideMenuFile = asts.get("SideSessionMenu.tsx");
+  const sideMenuStrings = collectStaticStrings(sideMenuFile.program).join("\n");
   for (const token of ["--menu-padding", "--menu-item-height", "--menu-item-padding-block", "--menu-item-padding-inline", "--menu-item-gap"]) {
-    assert.ok(sideMenuSrc.includes(token), `SideSessionMenu.tsx 必须复用 CSS 变量 ${token}`);
+    assert.ok(sideMenuStrings.includes(token), `SideSessionMenu.tsx 必须复用 CSS 变量 ${token}`);
   }
-  assert.match(sideMenuSrc, /用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示/);
-  assert.match(sideMenuSrc, /aria-disabled=\{!sideThreadsEnabled \? "true" : undefined\}/);
+  assert.ok(
+    sideMenuFile.comments.some(c => c.value.includes("用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示")),
+    "SideSessionMenu.tsx 须保留服务模式只置灰不增加提示的原需求注释",
+  );
+  const sideSection = findAstNodes(
+    sideMenuFile.program,
+    n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "section" && getJsxStaticAttrString(n, "aria-label") === "侧边会话",
+  )[0];
+  assert.ok(sideSection, "SideSessionMenu.tsx 必须包含 aria-label='侧边会话' 分组");
+  const ariaDisabledExpr = astNodeText(sideMenuFile.source, getJsxAttr(sideSection, "aria-disabled")?.value?.expression);
+  assert.match(ariaDisabledExpr, /^!(?:effectiveSideThreadsEnabled|sideThreadsEnabled)\s*\?\s*"true"\s*:\s*undefined$/);
 
   // 4. W-16：FileIcon 接入标签栏、文件树、变更列表与详情页
-  assert.match(sources.get("ReaderTabBar.tsx") ?? "", /<FileIcon\b/);
-  assert.match(sources.get("ReaderListViews.tsx") ?? "", /<FileIcon\b/);
-  assert.match(sources.get("ReaderContentViews.tsx") ?? "", /<FileIcon\b/);
-  assert.match(sources.get("RichFilePreviewers.tsx") ?? "", /<FileIcon\b/);
+  for (const iconHost of ["ReaderTabBar.tsx", "ReaderListViews.tsx", "ReaderContentViews.tsx", "RichFilePreviewers.tsx"]) {
+    assert.ok(
+      hasAstNode(asts.get(iconHost).program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "FileIcon"),
+      `${iconHost} 必须接入 <FileIcon>`,
+    );
+  }
 
   // 5. W-03/W-04：SessionSlotView 去除开发占位提示并在 WorkspaceReader 桌面保活层同步 visible
-  const extSrc = sources.get("ReaderExtensionViews.tsx") ?? "";
-  const readerSrc = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("WorkspaceReaderFileMenu.tsx") ?? ""}`;
-  assert.doesNotMatch(extSrc, /请通过 renderSideSession 插槽挂载/, "SessionSlotView 不得展示开发态占位提示");
-  assert.doesNotMatch(extSrc, /请通过 renderSubagent 插槽挂载/, "SessionSlotView 不得展示开发态占位提示");
-  assert.match(readerSrc, /data-session-keepalive-tab/, "WorkspaceReader 桌面端必须保活 side/subagent 会话面板");
+  const extStrings = collectStaticStrings(asts.get("ReaderExtensionViews.tsx").program);
+  assert.ok(extStrings.length > 0, "ReaderExtensionViews.tsx 须采集到静态字符串与 JSXText");
+  assert.equal(
+    extStrings.some(s => s.includes("请通过 renderSideSession 插槽挂载") || s.includes("请通过 renderSubagent 插槽挂载")),
+    false,
+    "SessionSlotView 不得展示开发态占位提示",
+  );
+  assert.ok(
+    hasAstNode(asts.get("WorkspaceReaderFileMenu.tsx").program, n => n.type === "JSXAttribute" && n.name?.name === "data-session-keepalive-tab") ||
+      hasAstNode(asts.get("WorkspaceReader.tsx").program, n => n.type === "JSXAttribute" && n.name?.name === "data-session-keepalive-tab"),
+    "WorkspaceReader 桌面端必须保活 side/subagent 会话面板",
+  );
 
-  // 6. 独立预览窗口：33 个外观 Token、GlobalTextContextMenu、createWorkspaceCopyCommands 与媒体白名单
-  assert.match(standaloneSrc, /GlobalTextContextMenu/);
-  assert.match(standaloneSrc, /createWorkspaceCopyCommands/);
-  assert.match(standaloneSrc, /closeActiveMediaPreviews/);
-  assert.match(standaloneSrc, /elves-native-back/);
-  assert.match(standaloneSrc, /pagehide/);
+  // 6. 独立预览窗口：GlobalTextContextMenu、createWorkspaceCopyCommands、closeActiveMediaPreviews 与事件监听
+  for (const sym of ["GlobalTextContextMenu", "createWorkspaceCopyCommands", "closeActiveMediaPreviews"]) {
+    assert.ok(
+      hasAstNode(standaloneAst.program, n => (n.type === "Identifier" && n.name === sym) || (n.type === "JSXIdentifier" && n.name === sym)),
+      `FilePreviewStandaloneApp.tsx 必须接入 ${sym}`,
+    );
+  }
+  const standaloneStrings = new Set(collectStaticStrings(standaloneAst.program));
+  assert.ok(standaloneStrings.has("elves-native-back"), "FilePreviewStandaloneApp.tsx 必须监听 elves-native-back");
+  assert.ok(standaloneStrings.has("pagehide"), "FilePreviewStandaloneApp.tsx 必须监听 pagehide");
 
   // 7. 纯函数安全与新导出能力实测
   const {
@@ -1345,33 +1665,75 @@ test("文件页与目录预览右侧元信息：文件夹、大小（KiB 一位�
   assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: true, repository: { name: "sub-repo", git: null } }), "分支不可用");
   assert.equal(resolveFileEntryRepositoryBranch({ isDirectory: false, repository: { name: "sub-repo", git: { branch: "main" } } }), null);
 
-  const listViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"), "utf8");
-  const contentViewsSrc =
-    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8") +
-    "\n" +
-    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViewsParts.tsx"), "utf8");
-  assert.match(listViewsSrc, /export function FileEntryTrailingMeta/, "ReaderListViews 必须导出共享的 FileEntryTrailingMeta");
-  assert.match(listViewsSrc, /<FileEntryTrailingMeta\b/, "FilesTreeView 文件夹与文件行必须渲染右侧元信息");
-  assert.match(contentViewsSrc, /<FileEntryTrailingMeta\b/, "FileDetailView 目录预览行必须复用右侧元信息");
+  const listViewsAst = parseSourceAst(path.join(READER_DIR, "ReaderListViews.tsx")).program;
+  const contentViewAsts = [
+    parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx")).program,
+    parseSourceAst(path.join(READER_DIR, "ReaderContentViewsParts.tsx")).program,
+  ];
+  assert.ok(getExportedNames(listViewsAst).has("FileEntryTrailingMeta"), "ReaderListViews 必须导出共享的 FileEntryTrailingMeta");
+  assert.ok(
+    hasAstNode(listViewsAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "FileEntryTrailingMeta"),
+    "FilesTreeView 文件夹与文件行必须渲染右侧元信息",
+  );
+  assert.ok(
+    contentViewAsts.some(prog => hasAstNode(prog, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "FileEntryTrailingMeta")),
+    "FileDetailView 目录预览行必须复用右侧元信息",
+  );
 
-  const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const subagentViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
-  const workspaceReaderSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
-  assert.match(rootAppSrc, /renderSubagent:\s*ctx\s*=>/, "WorkspaceRootApp 必须传入 renderSubagent 插槽以渲染只读子智能体会话");
-  assert.match(subagentViewSrc, /paneKind:\s*"subagent"/, "SubagentSessionView 必须以 paneKind='subagent' 实例化 ConversationPane");
-  assert.match(subagentViewSrc, /readOnly:\s*true/, "SubagentSessionView 必须锁定只读模式");
-  assert.match(
-    subagentViewSrc,
-    /subagentDurationLabel=\{subagentDurationLabel\}/,
+  const rootAppAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx")).program;
+  const subagentViewAst = parseSourceAst(path.join(READER_DIR, "SubagentSessionView.tsx")).program;
+  const workspaceReaderFile = parseSourceAst(path.join(READER_DIR, "WorkspaceReader.tsx"));
+  assert.ok(
+    hasAstNode(rootAppAst, n => {
+      const prop = getObjectProp(n, "renderSubagent");
+      return prop?.value?.type === "ArrowFunctionExpression" || prop?.value?.type === "FunctionExpression";
+    }),
+    "WorkspaceRootApp 必须传入 renderSubagent 插槽以渲染只读子智能体会话",
+  );
+  assert.ok(
+    hasAstNode(subagentViewAst, n => {
+      const prop = getObjectProp(n, "paneKind");
+      return prop?.value?.type === "Literal" && prop.value.value === "subagent";
+    }),
+    "SubagentSessionView 必须以 paneKind='subagent' 实例化 ConversationPane",
+  );
+  assert.ok(
+    hasAstNode(subagentViewAst, n => {
+      const prop = getObjectProp(n, "readOnly");
+      return prop?.value?.type === "Literal" && prop.value.value === true;
+    }),
+    "SubagentSessionView 必须锁定只读模式",
+  );
+  assert.ok(
+    hasAstNode(subagentViewAst, n => n.type === "JSXAttribute" && n.name?.name === "subagentDurationLabel"),
     "SubagentSessionView 必须透传 subagentDurationLabel 给 ConversationPane 元信息条",
   );
-  assert.match(workspaceReaderSrc, /updatedAtMs:\s*agent\.updatedAtMs/, "WorkspaceReader 打开子智能体标签时须保留 updatedAtMs");
-  assert.match(workspaceReaderSrc, /completedAtMs:\s*agent\.completedAtMs/, "WorkspaceReader 打开子智能体标签时须保留 completedAtMs");
-  assert.match(rootAppSrc, /updatedAtMs:\s*agent\.updatedAtMs/, "WorkspaceRootApp 打开子智能体标签时须保留 updatedAtMs");
-  assert.match(rootAppSrc, /completedAtMs:\s*agent\.completedAtMs/, "WorkspaceRootApp 打开子智能体标签时须保留 completedAtMs");
-  assert.doesNotMatch(
-    workspaceReaderSrc,
-    /const isMobileScreenOpen = Boolean\([^;]*?activeTab\.kind !== "subagent"/,
+  for (const [label, prog] of [
+    ["WorkspaceReader", workspaceReaderFile.program],
+    ["WorkspaceRootApp", rootAppAst],
+  ]) {
+    for (const field of ["updatedAtMs", "completedAtMs"]) {
+      assert.ok(
+        hasAstNode(prog, n => {
+          const prop = getObjectProp(n, field);
+          return prop?.value?.type === "MemberExpression" && prop.value.property?.name === field;
+        }),
+        `${label} 打开子智能体标签时须保留 ${field}`,
+      );
+    }
+  }
+  const mobileOpenInit = findNamedFnOrVar(workspaceReaderFile.program, "isMobileScreenOpen");
+  assert.ok(mobileOpenInit, "WorkspaceReader 须声明 isMobileScreenOpen");
+  assert.equal(
+    hasAstNode(
+      mobileOpenInit,
+      n =>
+        n.type === "BinaryExpression" &&
+        n.operator === "!==" &&
+        astNodeText(workspaceReaderFile.source, n.left) === "activeTab.kind" &&
+        n.right?.value === "subagent",
+    ),
+    false,
     "手机端独立整页不得排除 subagent 只读子智能体详情",
   );
 });
@@ -1511,11 +1873,28 @@ test("方案 B 轻柔半透阅读纸：背景图态统一文件/变更/查看文
     true,
     "文件页元信息条应保持透明融入统一列表底面，不再单独叠涂色带",
   );
-  // 对齐守卫：文件页「当前工作区」元信息栏高度、行高与间距须与变更页汇总行一致
-  const listViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"), "utf8");
-  assert.match(
-    listViewsSrc,
-    /session-tools-files-meta flex min-h-\[calc\(1rem\*0\.78571\*1\.7\+16px\)\] shrink-0 items-center justify-between gap-2 border-b border-line bg-side\/40 px-\[14px\] pt-2 pb-\[7px\] text-\[0\.78571rem\] leading-\[1\.7\] text-muted/,
+  // 对齐守卫：文件页「当前工作区」元信息栏高度、行高与间距须与变更页汇总行一致（按无序类名集合校验，解耦类顺序）
+  const listViewsAst = parseSourceAst(path.join(READER_DIR, "ReaderListViews.tsx")).program;
+  const filesMetaEl = findAstNodes(listViewsAst, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("session-tools-files-meta"))[0];
+  assert.ok(filesMetaEl, "ReaderListViews 必须渲染 .session-tools-files-meta 元信息栏");
+  assert.ok(
+    hasAllTokens(getJsxClassTokens(filesMetaEl), [
+      "flex",
+      "min-h-[calc(1rem*0.78571*1.7+16px)]",
+      "shrink-0",
+      "items-center",
+      "justify-between",
+      "gap-2",
+      "border-b",
+      "border-line",
+      "bg-side/40",
+      "px-[14px]",
+      "pt-2",
+      "pb-[7px]",
+      "text-[0.78571rem]",
+      "leading-[1.7]",
+      "text-muted",
+    ]),
     "文件页「当前工作区」元信息栏必须与变更页汇总行保持一致的高度、行高与 14px/8px 间距（pb-[7px] 扣抵 1px 底边线）",
   );
   assert.equal(
@@ -1566,45 +1945,141 @@ test("方案 B 轻柔半透阅读纸：背景图态统一文件/变更/查看文
 });
 
 test("文件查看精简工具栏（无复制/复制路径/行号/沙盒预览/浏览器打开）且行号列自适应等宽并对齐 v0.1.3 配色", () => {
-  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  const fileViewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8"));
-  const htmlViewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/HtmlPreviewView.tsx"), "utf8"));
-  assert.doesNotMatch(
-    fileViewSrc,
-    /沙盒预览|浏览器打开|复制路径|已复制正文|>\s*自动换行\s*<\/Button>/,
-    "FileDetailView 不得保留沙盒预览/浏览器打开/复制/复制路径/旧自动换行文案",
+  const fileView = parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx"));
+  const htmlView = parseSourceAst(path.join(READER_DIR, "HtmlPreviewView.tsx"));
+  const richPreview = parseSourceAst(path.join(READER_DIR, "RichFilePreviewers.tsx"));
+  const dialogPreview = parseSourceAst(path.join(READER_DIR, "MediaLightboxDialogs.tsx"));
+
+  const fileViewTextNodes = collectStaticStrings(fileView.program);
+  assert.ok(fileViewTextNodes.length > 0, "ReaderContentViews.tsx 须采集到静态字符串与 JSXText");
+  const jsxButtonText = el =>
+    (el.children ?? [])
+      .map(ch => (ch.type === "JSXText" ? ch.value.trim() : ch.type === "JSXExpressionContainer" ? collectStaticStrings(ch.expression).join("") : ""))
+      .join("")
+      .trim();
+
+  for (const forbidden of ["沙盒预览", "浏览器打开", "复制路径", "已复制正文"]) {
+    assert.equal(
+      fileViewTextNodes.some(s => s.includes(forbidden)),
+      false,
+      `FileDetailView 不得保留「${forbidden}」`,
+    );
+  }
+  const fileButtons = findAstNodes(fileView.program, n => n.type === "JSXElement" && jsxNameOf(n) === "Button");
+  assert.equal(
+    fileButtons.some(el => jsxButtonText(el) === "自动换行"),
+    false,
+    "FileDetailView 不得保留旧「自动换行」按钮文案",
   );
-  assert.match(fileViewSrc, />\s*换行\s*<\/Button>[\s\S]*?<Segmented<ReaderFileViewMode>/, "文件查看「换行」按钮必须位于「预览 / 源码」分段切换左侧");
-  assert.doesNotMatch(fileViewSrc, /aria-pressed=\{showLineNumbers\}|>\s*行号\s*<\/Button>/, "FileDetailView 不得渲染行号开关按钮");
-  assert.match(fileViewSrc, /const showLineNumbers = true;/, "源码视图默认始终显示行号");
-  assert.match(
-    fileViewSrc,
-    /const maxLineLabelLen = String\(Math\.max\(1, lines\.length\)\)\.length \+ \(windowNav\.enabled && !windowNav\.isAtStart \? 1 : 0\);/,
+  assert.equal(
+    fileButtons.some(el => jsxButtonText(el) === "行号" || getJsxAttr(el.openingElement, "aria-pressed")?.value?.expression?.name === "showLineNumbers"),
+    false,
+    "FileDetailView 不得渲染行号开关按钮",
   );
-  assert.match(fileViewSrc, /style=\{\{ width: gutterWidthCss, flex: `0 0 \$\{gutterWidthCss\}` \}\}/, "行号列必须锁定统一固定宽度避免 +9/+10 错位");
-  assert.match(
-    fileViewSrc,
-    /session-tools-line-gutter-track.*border-r border-line bg-\[color-mix\(in_srgb,var\(--side\)_70%,transparent\)\]/,
+  const wrapBtn = fileButtons.find(el => jsxButtonText(el) === "换行");
+  const modeSegmented = findAstNodes(fileView.program, n => n.type === "JSXElement" && jsxNameOf(n) === "Segmented")[0];
+  assert.ok(wrapBtn && modeSegmented && wrapBtn.start < modeSegmented.start, "文件查看「换行」按钮必须位于「预览 / 源码」分段切换左侧");
+
+  // 默认始终显示行号，并使用固定 gutterWidthCss 等宽列与 v0.1.3 对齐配色
+  const showLineNumbersInit = findNamedFnOrVar(fileView.program, "showLineNumbers");
+  assert.equal(showLineNumbersInit?.type === "Literal" && showLineNumbersInit.value === true, true, "源码视图默认始终显示行号");
+  const maxLineLabelLenInit = unwrapTsExpr(findNamedFnOrVar(fileView.program, "maxLineLabelLen"));
+  assert.ok(
+    maxLineLabelLenInit?.type === "BinaryExpression" &&
+      maxLineLabelLenInit.operator === "+" &&
+      hasAstNode(
+        maxLineLabelLenInit.right,
+        n =>
+          n.type === "ConditionalExpression" &&
+          hasAstNode(n.test, t => getMemberPath(t) === "windowNav.enabled") &&
+          hasAstNode(n.test, t => t.type === "UnaryExpression" && t.operator === "!" && getMemberPath(t.argument) === "windowNav.isAtStart") &&
+          unwrapTsExpr(n.consequent)?.type === "Literal" &&
+          unwrapTsExpr(n.consequent).value === 1 &&
+          unwrapTsExpr(n.alternate)?.type === "Literal" &&
+          unwrapTsExpr(n.alternate).value === 0,
+      ),
+    "FileDetailView 须按最大行号长度并在分窗非起始段（windowNav.enabled && !windowNav.isAtStart）补偿 +1 槽宽",
+  );
+  const gutterTrackEl = findAstNodes(fileView.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("session-tools-line-gutter-track"))[0];
+  assert.ok(gutterTrackEl, "FileDetailView 须渲染 .session-tools-line-gutter-track 全高贯通行号背景轨");
+  assert.ok(
+    hasAllTokens(getJsxClassTokens(gutterTrackEl), ["border-r", "border-line", "bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"]),
     "行号列配色与右边框必须对齐 v0.1.3 基线并全高贯通",
   );
-  assert.doesNotMatch(htmlViewSrc, /安全沙盒/, "HtmlPreviewView 不得显示安全沙盒徽章");
-  assert.doesNotMatch(htmlViewSrc, />\s*查看源码\s*<\/Button>/, "HtmlPreviewView 降级态不得保留「查看源码」按钮（LP-0187 用户裁决已改为浏览器打开）");
-  assert.match(htmlViewSrc, /onOpenExternal\([\s\S]*?>\s*浏览器打开\s*<\/Button>/, "HtmlPreviewView 降级态必须提供「浏览器打开」按钮并调用 onOpenExternal");
-  assert.match(htmlViewSrc, /<Segmented<ReaderFileViewMode>[\s\S]*?label:\s*"预览"[\s\S]*?label:\s*"源码"/, "HTML 预览与 MD 保持统一预览/源码分段切换");
-  assert.doesNotMatch(
-    fileViewSrc,
-    /TextWindowToolbar|data-reader-text-window-bar|文件超过 4 MiB 内联预览上限/,
+  const lineNumberSpan = findAstNodes(
+    fileView.program,
+    n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "span" && Boolean(getJsxAttr(n, "data-file-line-number")),
+  )[0];
+  assert.ok(lineNumberSpan && getJsxAttr(lineNumberSpan, "style"), "行号列必须绑定固定 width/flex style 避免 +9/+10 错位");
+  const lineStyleObj = unwrapTsExpr(getJsxAttr(lineNumberSpan, "style").value?.expression);
+  assert.ok(getObjectProp(lineStyleObj, "width") && getObjectProp(lineStyleObj, "flex"), "行号列 style 必须同时锁定 width 与 flex");
+
+  // HtmlPreviewView（LP-0187 用户裁决）：去除安全沙盒徽章，降级态改「浏览器打开」调用 onOpenExternal，并保留预览/源码切换
+  const htmlStrings = collectStaticStrings(htmlView.program);
+  assert.ok(htmlStrings.length > 0, "HtmlPreviewView.tsx 须采集到静态字符串与 JSXText");
+  assert.equal(
+    htmlStrings.some(s => s.includes("安全沙盒")),
+    false,
+    "HtmlPreviewView 不得显示安全沙盒徽章",
+  );
+  const htmlButtons = findAstNodes(htmlView.program, n => n.type === "JSXElement" && jsxNameOf(n) === "Button");
+  assert.equal(
+    htmlButtons.some(el => jsxButtonText(el) === "查看源码"),
+    false,
+    "HtmlPreviewView 降级态不得保留「查看源码」按钮（LP-0187）",
+  );
+  const openExternalBtn = htmlButtons.find(el => jsxButtonText(el) === "浏览器打开");
+  assert.ok(
+    openExternalBtn && hasAstNode(getJsxAttr(openExternalBtn, "onClick"), n => n.type === "CallExpression" && n.callee?.name === "onOpenExternal"),
+    "HtmlPreviewView 降级态必须提供「浏览器打开」按钮并调用 onOpenExternal",
+  );
+  const htmlSeg = findAstNodes(htmlView.program, n => n.type === "JSXElement" && jsxNameOf(n) === "Segmented")[0];
+  const htmlSegLabels = findAstNodes(htmlSeg, n => n.type === "Property" && !n.computed && n.key?.name === "label" && n.value?.type === "Literal").map(
+    n => n.value.value,
+  );
+  assert.deepEqual(htmlSegLabels, ["预览", "源码"], "HTML 预览与 MD 保持统一预览/源码分段切换");
+
+  assert.equal(
+    hasAstNode(
+      fileView.program,
+      n =>
+        (n.type === "JSXIdentifier" && n.name === "TextWindowToolbar") ||
+        (n.type === "JSXAttribute" && n.name?.name === "data-reader-text-window-bar") ||
+        (n.type === "Literal" && typeof n.value === "string" && n.value.includes("文件超过 4 MiB 内联预览上限")),
+    ),
+    false,
     "FileDetailView 不得保留手动分窗按钮条或 4 MiB 提示条",
   );
-  const richPreviewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/RichFilePreviewers.tsx"), "utf8"));
-  const dialogPreviewSrc = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MediaLightboxDialogs.tsx"), "utf8"));
-  assert.doesNotMatch(richPreviewSrc, /按文本查看|tableTextAvailable/, "SpreadsheetPreviewer 不得保留「按文本查看」按钮或 tableTextAvailable");
-  assert.doesNotMatch(dialogPreviewSrc, /按文本查看|tableTextAvailable/, "UnavailableFileCard 不得保留表格「按文本查看」按钮或 tableTextAvailable");
-  assert.match(dialogPreviewSrc, /提取文字/, "UnavailableFileCard 应保留 PDF「提取文字」入口");
-  assert.match(fileViewSrc, /<RichDocumentHeaderMeta\b[\s\S]*?<ArchiveHeaderMeta\b/, "PDF、文档与归档统计信息必须合并进第 2 层文件大小行");
-  assert.match(fileViewSrc, /<RichDocumentHeaderActions\b[\s\S]*?<ArchiveHeaderActions\b/, "PDF、文档与归档翻页/提取文字操作必须合并进第 2 层右侧");
-  assert.match(fileViewSrc, /<RichDocumentPreviewer[\s\S]*?hideHeader/, "FileDetailView 挂载 RichDocumentPreviewer 时必须隐藏独立第 3 层栏");
-  assert.match(fileViewSrc, /<ArchiveTreePreviewer[\s\S]*?hideHeader/, "FileDetailView 挂载 ArchiveTreePreviewer 时必须隐藏独立第 3 层栏");
+  for (const [name, prog] of [
+    ["RichFilePreviewers", richPreview.program],
+    ["MediaLightboxDialogs", dialogPreview.program],
+  ]) {
+    assert.equal(
+      hasAstNode(
+        prog,
+        n =>
+          (n.type === "Identifier" && n.name === "tableTextAvailable") ||
+          (n.type === "Literal" && typeof n.value === "string" && n.value.includes("按文本查看")) ||
+          (n.type === "JSXText" && n.value.includes("按文本查看")),
+      ),
+      false,
+      `${name} 不得保留「按文本查看」按钮或 tableTextAvailable`,
+    );
+  }
+  assert.ok(
+    collectStaticStrings(dialogPreview.program).some(s => s.includes("提取文字")),
+    "UnavailableFileCard 应保留 PDF「提取文字」入口",
+  );
+  for (const slotName of ["RichDocumentHeaderMeta", "ArchiveHeaderMeta", "RichDocumentHeaderActions", "ArchiveHeaderActions"]) {
+    assert.ok(
+      hasAstNode(fileView.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === slotName),
+      `FileDetailView 须在第 2 层复用 <${slotName}>`,
+    );
+  }
+  for (const previewerName of ["RichDocumentPreviewer", "ArchiveTreePreviewer"]) {
+    const opening = findAstNodes(fileView.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === previewerName)[0];
+    assert.ok(opening && getJsxAttr(opening, "hideHeader"), `FileDetailView 挂载 ${previewerName} 时必须传入 hideHeader 隐藏独立第 3 层栏`);
+  }
 });
 
 test("mergeTextWindowSegment 支持双向无缝拼接、2 MiB 滑动窗口淘汰、版本切换重置与双层调用幂等", () => {
@@ -1941,28 +2416,68 @@ test("UIP-0296 / UIP-0297：全屏视频灯箱居中布局与 760px 手机收紧
     "<=760px 手机断点 .video-preview-controls 列间距须收紧为 8px（UIP-0296 手机连带）",
   );
 
-  const lightboxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/media/SharedVideoLightbox.tsx"), "utf8");
-  assert.match(
-    lightboxSrc,
-    /const stableDimensions = useMemo<MediaPreviewDimensions \| null>\([\s\S]*?\[dimWidth,\s*dimHeight\]/,
-    "SharedVideoLightbox 须按宽高标量记忆化 stableDimensions 防止重渲染误触发 releaseVideoElement（UIP-0297）",
-  );
-  assert.match(lightboxSrc, /dimensions:\s*stableDimensions/, "useSharedVideoController 须接收稳定的 stableDimensions");
-  assert.match(lightboxSrc, /max-\[760px\]:gap-x-2/, "控制栏须对齐 760px 手机端 8px 列间距（UIP-0296 手机连带）");
-  const ctrlCallIdx = lightboxSrc.indexOf("const ctrl = useSharedVideoController(");
-  const layoutIdx = lightboxSrc.indexOf("useLayoutEffect(() => {");
-  const autoplayEffectIdx = lightboxSrc.indexOf("if (autoplay) {\n      ctrl.startPlayback();");
-  const effectBeforeAutoplayIdx = lightboxSrc.lastIndexOf("useEffect(() => {", autoplayEffectIdx);
-  assert.ok(ctrlCallIdx > 0 && layoutIdx > ctrlCallIdx, "useSharedVideoController 须声明在布局 effect 之前");
+  // AST 核验 SharedVideoLightbox Hook 调用顺序与稳定 dimensions 引用（不耦合缩进/换行）
+  const lightboxFile = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/media/SharedVideoLightbox.tsx"));
+  const stableDimsInit = findNamedFnOrVar(lightboxFile.program, "stableDimensions");
   assert.ok(
-    effectBeforeAutoplayIdx > layoutIdx && autoplayEffectIdx > effectBeforeAutoplayIdx,
+    stableDimsInit?.type === "CallExpression" && stableDimsInit.callee?.name === "useMemo",
+    "SharedVideoLightbox 须用 useMemo 记忆化 stableDimensions 防止重渲染误触发 releaseVideoElement（UIP-0297）",
+  );
+  const stableDeps = stableDimsInit.arguments[1]?.elements?.map(el => el.name) ?? [];
+  assert.deepEqual(stableDeps, ["dimWidth", "dimHeight"], "stableDimensions 依赖须仅为标量 [dimWidth, dimHeight]");
+
+  const ctrlCall = findAstNodes(lightboxFile.program, n => n.type === "CallExpression" && n.callee?.name === "useSharedVideoController")[0];
+  assert.ok(ctrlCall, "SharedVideoLightbox 须调用 useSharedVideoController");
+  assert.equal(getObjectProp(ctrlCall.arguments[0], "dimensions")?.value?.name, "stableDimensions", "useSharedVideoController 须接收稳定的 stableDimensions");
+  const controlsBarEl = findAstNodes(lightboxFile.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("max-[760px]:gap-x-2"))[0];
+  assert.ok(controlsBarEl, "控制栏须对齐 760px 手机端 8px 列间距（UIP-0296 手机连带）");
+
+  const layoutEffectCall = findAstNodes(lightboxFile.program, n => n.type === "CallExpression" && n.callee?.name === "useLayoutEffect")[0];
+  const autoplayEffectCall = findAstNodes(
+    lightboxFile.program,
+    n =>
+      n.type === "CallExpression" &&
+      n.callee?.name === "useEffect" &&
+      hasAstNode(
+        n.arguments[0],
+        inner =>
+          inner.type === "IfStatement" &&
+          inner.test?.name === "autoplay" &&
+          hasAstNode(inner.consequent, c => c.type === "CallExpression" && c.callee?.property?.name === "startPlayback"),
+      ),
+  )[0];
+  assert.ok(layoutEffectCall && ctrlCall.start < layoutEffectCall.start, "useSharedVideoController 须声明在布局 effect 之前");
+  assert.ok(
+    autoplayEffectCall && autoplayEffectCall.start > layoutEffectCall.start,
     "autoplay 起播须位于 useSharedVideoController 之后的 useEffect，确保在 handleResetState 与 closedRef 复位后执行（UIP-0297）",
   );
 
-  const previewerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/FileVideoPreviewer.tsx"), "utf8");
-  assert.match(previewerSrc, /const lightboxDimensions = useMemo\(/, "FileVideoPreviewer 须记忆化 lightboxDimensions 传入 SharedVideoLightbox（UIP-0297）");
-  assert.match(previewerSrc, /dimensions=\{lightboxDimensions\}/, "SharedVideoLightbox 须消费记忆化后的 lightboxDimensions");
-  assert.match(previewerSrc, /wasPlaying \|\| currentPos === 0/, "文件预览从 0:00 打开全屏视频灯箱须默认 autoplay=true（UIP-0297）");
+  const previewerFile = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/FileVideoPreviewer.tsx"));
+  const lightboxDimsInit = findNamedFnOrVar(previewerFile.program, "lightboxDimensions");
+  assert.ok(
+    lightboxDimsInit?.type === "CallExpression" && lightboxDimsInit.callee?.name === "useMemo",
+    "FileVideoPreviewer 须记忆化 lightboxDimensions 传入 SharedVideoLightbox（UIP-0297）",
+  );
+  const lightboxOpening = findAstNodes(previewerFile.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "SharedVideoLightbox")[0];
+  assert.equal(
+    getJsxAttr(lightboxOpening, "dimensions")?.value?.expression?.name,
+    "lightboxDimensions",
+    "SharedVideoLightbox 须消费记忆化后的 lightboxDimensions",
+  );
+  assert.ok(
+    hasAstNode(
+      previewerFile.program,
+      n =>
+        n.type === "LogicalExpression" &&
+        n.operator === "||" &&
+        n.left?.name === "wasPlaying" &&
+        n.right?.type === "BinaryExpression" &&
+        n.right.operator === "===" &&
+        n.right.left?.name === "currentPos" &&
+        n.right.right?.value === 0,
+    ),
+    "文件预览从 0:00 打开全屏视频灯箱须默认 autoplay=true（UIP-0297）",
+  );
 });
 
 function createMiniHooksRuntime() {
@@ -2055,166 +2570,84 @@ function createMiniEventTarget(extra = {}) {
 }
 
 test("UIP-0308：图片预览加载态 .file-image-viewport 互斥隐藏不与 flex 共存、就绪态切回 flex 且源切换无重置竞态", async () => {
-  const { transformWithOxc } = await import("vite");
-  const mediaPath = path.join(READER_DIR, "MediaAndImagePreviewers.tsx");
-  const mediaSrc = readFileSync(mediaPath, "utf8");
-  const transformed = await transformWithOxc(mediaSrc, mediaPath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
-  });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\};\s*$/gm, "")
-    .replace(/\bexport\s+(?=function|const)\b/g, "");
-
-  const runtime = createMiniHooksRuntime();
-  const { hooks, flushEffects } = runtime;
-
-  const Frag = Symbol("Fragment");
-  const stub = name => Symbol(name);
-  const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
-  const loadPreviewer = new Function(
-    "Button",
-    "Icon",
-    "Spinner",
-    "StateBlock",
-    "StateStage",
-    "cn",
-    "useCallback",
-    "useEffect",
-    "useRef",
-    "useState",
-    "formatChangeByteSize",
-    "IMAGE_PREVIEW_LOAD_DELAY_MS",
-    "MEDIA_LOAD_TIMEOUT_MS",
-    "SharedImageLightbox",
-    "SharedVideoLightbox",
-    "VIDEO_PREVIEW_LOADING_DELAY_MS",
-    "closeActiveMediaPreviews",
-    "releaseVideoElement",
-    "useImageContextMenu",
-    "FileVideoPreviewer",
-    "probeWorkspaceMediaHead",
-    "startMediaPlayback",
-    "UnavailableFileCard",
-    "isSafeImageSourceUrl",
-    "isSafeMediaStreamUrl",
-    "__h",
-    "__Frag",
-    `${bodyCode}\nreturn ImageFilePreviewer;`,
-  );
-  const ImageFilePreviewer = loadPreviewer(
-    stub("Button"),
-    stub("Icon"),
-    stub("Spinner"),
-    stub("StateBlock"),
-    stub("StateStage"),
-    (...parts) => parts.filter(Boolean).join(" "),
-    hooks.useCallback,
-    hooks.useEffect,
-    hooks.useRef,
-    hooks.useState,
-    readerStoreMod.formatChangeByteSize,
-    200,
-    15000,
-    stub("SharedImageLightbox"),
-    stub("SharedVideoLightbox"),
-    200,
-    () => {},
-    () => {},
-    () => ({ close() {}, openForImage() {}, contextMenuNode: null }),
-    stub("FileVideoPreviewer"),
-    async () => null,
-    async () => {},
-    stub("UnavailableFileCard"),
-    isSafeImageSourceUrl,
-    isSafeMediaStreamUrl,
-    createEl,
-    Frag,
-  );
-
-  const renderOnce = props => {
-    runtime.resetIndices();
-    return ImageFilePreviewer(props);
-  };
-  const findNode = (node, predicate) => {
-    if (!node || typeof node !== "object") return null;
-    if (predicate(node)) return node;
-    const list = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
-    for (const child of list.flat(Infinity)) {
-      const hit = findNode(child, predicate);
-      if (hit) return hit;
-    }
-    return null;
-  };
+  const imgHarness = await createTsxHarness("MediaAndImagePreviewers.tsx", ["ImageFilePreviewer"]);
+  const { render, flushEffects, unmount, find, isDirty } = imgHarness;
   const classTokens = node =>
     String(node?.props?.className ?? "")
       .trim()
       .split(/\s+/)
       .filter(Boolean);
 
-  const imgA = "/api/workspace/media/82851f113c67420cbebdc9acea0704c7c2a2ee76196a48a89e438ad0e8eae059";
-  const imgB = "/api/workspace/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-  const propsA = {
-    filePath: "docs/architecture/elves-system-architecture.drawio.png",
-    fileData: { path: "docs/architecture/elves-system-architecture.drawio.png", text: "", imageUrl: imgA, width: 2400, height: 1900 },
-  };
+  try {
+    const imgA = "/api/workspace/media/82851f113c67420cbebdc9acea0704c7c2a2ee76196a48a89e438ad0e8eae059";
+    const imgB = "/api/workspace/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const propsA = {
+      filePath: "docs/architecture/elves-system-architecture.drawio.png",
+      fileData: { path: "docs/architecture/elves-system-architecture.drawio.png", text: "", imageUrl: imgA, width: 2400, height: 1900 },
+    };
 
-  // 1. 加载态：展示居中状态文案，.file-image-viewport 必须隐藏且不与 Tailwind flex 共存（防止覆盖 [hidden]）
-  const loadingTree = renderOnce(propsA);
-  const statusEl = findNode(loadingTree, n => n.type === "p" && n.props?.role === "status");
-  const loadingViewport = findNode(loadingTree, n => classTokens(n).includes("file-image-viewport"));
-  const loadingImg = findNode(loadingTree, n => n.type === "img");
-  assert.ok(statusEl, "图片加载态必须显示 role=status 占位文案");
-  assert.equal(loadingViewport?.props?.hidden, true, "图片加载态 .file-image-viewport 必须保留 hidden 属性");
-  assert.equal(classTokens(loadingViewport).includes("hidden"), true, "图片加载态 .file-image-viewport 必须使用 hidden（display: none）");
-  assert.equal(classTokens(loadingViewport).includes("flex"), false, "图片加载态 .file-image-viewport 禁止同时挂载 flex 覆盖原生 hidden");
+    // 1. 加载态：展示居中状态文案，.file-image-viewport 必须隐藏且不与 Tailwind flex 共存（防止覆盖 [hidden]）
+    const loadingTree = render("ImageFilePreviewer", propsA);
+    const statusEl = find(loadingTree, n => n.type === "p" && n.props?.role === "status");
+    const loadingViewport = find(loadingTree, n => classTokens(n).includes("file-image-viewport"));
+    const loadingImg = find(loadingTree, n => n.type === "img");
+    assert.ok(statusEl, "图片加载态必须显示 role=status 占位文案");
+    assert.equal(loadingViewport?.props?.hidden, true, "图片加载态 .file-image-viewport 必须保留 hidden 属性");
+    assert.equal(classTokens(loadingViewport).includes("hidden"), true, "图片加载态 .file-image-viewport 必须使用 hidden（display: none）");
+    assert.equal(classTokens(loadingViewport).includes("flex"), false, "图片加载态 .file-image-viewport 禁止同时挂载 flex 覆盖原生 hidden");
 
-  // 2. 首次挂载 onLoad 先于首轮 useEffect 到达后冲刷 effect：不得被无条件重置回 loading
-  loadingImg.props.onLoad({ currentTarget: { naturalWidth: 2400, naturalHeight: 1900 } });
-  flushEffects();
-  const readyTree = renderOnce(propsA);
-  flushEffects();
-  const readyViewport = findNode(readyTree, n => classTokens(n).includes("file-image-viewport"));
-  const readyTrigger = findNode(readyTree, n => classTokens(n).includes("file-image-trigger"));
-  const readyImg = findNode(readyTree, n => n.type === "img");
-  assert.equal(runtime.isDirty(), false, "就绪态重渲染不得产生多余状态回退");
-  assert.equal(
-    findNode(readyTree, n => n.type === "p" && n.props?.role === "status"),
-    null,
-    "就绪态必须卸载加载中占位文案",
-  );
-  assert.equal(readyViewport?.props?.hidden, false, "就绪态 .file-image-viewport 必须移除 hidden");
-  assert.equal(classTokens(readyViewport).includes("flex"), true, "就绪态 .file-image-viewport 必须切回 flex 居中布局");
-  assert.equal(classTokens(readyViewport).includes("hidden"), false, "就绪态 .file-image-viewport 不得残留 hidden 类");
-  assert.equal(classTokens(readyTrigger).includes("cursor-zoom-in"), true, "须保留 UIP-0342 图片放大光标 cursor-zoom-in");
-  assert.equal(classTokens(readyImg).includes("max-w-full") && classTokens(readyImg).includes("max-h-full"), true, "须保留 UIP-0342 100% 自适应上限");
+    // 2. 首次挂载 onLoad 先于首轮 useEffect 到达后冲刷 effect：不得被无条件重置回 loading
+    loadingImg.props.onLoad({ currentTarget: { naturalWidth: 2400, naturalHeight: 1900 } });
+    flushEffects();
+    const readyTree = render("ImageFilePreviewer", propsA);
+    flushEffects();
+    const readyViewport = find(readyTree, n => classTokens(n).includes("file-image-viewport"));
+    const readyTrigger = find(readyTree, n => classTokens(n).includes("file-image-trigger"));
+    const readyImg = find(readyTree, n => n.type === "img");
+    assert.equal(isDirty(), false, "就绪态重渲染不得产生多余状态回退");
+    assert.equal(
+      find(readyTree, n => n.type === "p" && n.props?.role === "status"),
+      null,
+      "就绪态必须卸载加载中占位文案",
+    );
+    assert.equal(readyViewport?.props?.hidden, false, "就绪态 .file-image-viewport 必须移除 hidden");
+    assert.equal(classTokens(readyViewport).includes("flex"), true, "就绪态 .file-image-viewport 必须切回 flex 居中布局");
+    assert.equal(classTokens(readyViewport).includes("hidden"), false, "就绪态 .file-image-viewport 不得残留 hidden 类");
+    assert.equal(classTokens(readyTrigger).includes("cursor-zoom-in"), true, "须保留 UIP-0342 图片放大光标 cursor-zoom-in");
+    assert.equal(classTokens(readyImg).includes("max-w-full") && classTokens(readyImg).includes("max-h-full"), true, "须保留 UIP-0342 100% 自适应上限");
 
-  // 3. 切换图片源（sourceResetKey 变化）：首帧无需等待 effect 即同步回退加载态并隐藏视口，加载后再次切回 flex
-  const propsB = {
-    filePath: "docs/architecture/next.png",
-    fileData: { path: "docs/architecture/next.png", text: "", imageUrl: imgB, width: 1200, height: 800 },
-  };
-  const switchedLoadingTree = renderOnce(propsB);
-  const switchedViewport = findNode(switchedLoadingTree, n => classTokens(n).includes("file-image-viewport"));
-  assert.ok(
-    findNode(switchedLoadingTree, n => n.type === "p" && n.props?.role === "status"),
-    "切换图片源首帧须立即显示加载文案",
-  );
-  assert.equal(switchedViewport?.props?.hidden, true, "切换图片源首帧 .file-image-viewport 须立即隐藏");
-  assert.equal(classTokens(switchedViewport).includes("hidden") && !classTokens(switchedViewport).includes("flex"), true, "切换图片源首帧须互斥切回 hidden");
+    // 3. 切换图片源（sourceResetKey 变化）：首帧无需等待 effect 即同步回退加载态并隐藏视口，加载后再次切回 flex
+    const propsB = {
+      filePath: "docs/architecture/next.png",
+      fileData: { path: "docs/architecture/next.png", text: "", imageUrl: imgB, width: 1200, height: 800 },
+    };
+    const switchedLoadingTree = render("ImageFilePreviewer", propsB);
+    const switchedViewport = find(switchedLoadingTree, n => classTokens(n).includes("file-image-viewport"));
+    assert.ok(
+      find(switchedLoadingTree, n => n.type === "p" && n.props?.role === "status"),
+      "切换图片源首帧须立即显示加载文案",
+    );
+    assert.equal(switchedViewport?.props?.hidden, true, "切换图片源首帧 .file-image-viewport 须立即隐藏");
+    assert.equal(classTokens(switchedViewport).includes("hidden") && !classTokens(switchedViewport).includes("flex"), true, "切换图片源首帧须互斥切回 hidden");
 
-  findNode(switchedLoadingTree, n => n.type === "img").props.onLoad({ currentTarget: { naturalWidth: 1200, naturalHeight: 800 } });
-  flushEffects();
-  const switchedReadyTree = renderOnce(propsB);
-  const switchedReadyViewport = findNode(switchedReadyTree, n => classTokens(n).includes("file-image-viewport"));
-  assert.equal(
-    findNode(switchedReadyTree, n => n.type === "p" && n.props?.role === "status"),
-    null,
-    "新图片就绪后须移除加载文案",
-  );
-  assert.equal(switchedReadyViewport?.props?.hidden, false, "新图片就绪后须恢复显示视口");
-  assert.equal(classTokens(switchedReadyViewport).includes("flex") && !classTokens(switchedReadyViewport).includes("hidden"), true, "新图片就绪后须切回 flex");
+    find(switchedLoadingTree, n => n.type === "img").props.onLoad({ currentTarget: { naturalWidth: 1200, naturalHeight: 800 } });
+    flushEffects();
+    const switchedReadyTree = render("ImageFilePreviewer", propsB);
+    const switchedReadyViewport = find(switchedReadyTree, n => classTokens(n).includes("file-image-viewport"));
+    assert.equal(
+      find(switchedReadyTree, n => n.type === "p" && n.props?.role === "status"),
+      null,
+      "新图片就绪后须移除加载文案",
+    );
+    assert.equal(switchedReadyViewport?.props?.hidden, false, "新图片就绪后须恢复显示视口");
+    assert.equal(
+      classTokens(switchedReadyViewport).includes("flex") && !classTokens(switchedReadyViewport).includes("hidden"),
+      true,
+      "新图片就绪后须切回 flex",
+    );
+  } finally {
+    unmount();
+  }
 });
 
 test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增量高亮、标签行高、根目录去重与独立预览重试", async () => {
@@ -2237,11 +2670,34 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   assert.equal(store.getState().resetForAuthChange(5).authEpoch, 5);
   assert.equal(store.getState().resetForAuthChange().authEpoch, 6);
 
-  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
-  const ctxMenuSrc = readFileSync(path.join(READER_DIR, "ReaderFileContextMenu.tsx"), "utf8");
-  assert.match(readerSrc, /store\.getState\(\)\.authEpoch !== authEpoch/, "WorkspaceReader 仅在 store 尚未同步目标代次时回写 resetForAuthChange");
-  assert.match(ctxMenuSrc, /prevAuthEpochRef\.current === authEpoch/, "useOpenInAppsPrefetch 须跳过首次挂载与同代次空重置");
-  assert.match(ctxMenuSrc, /Object\.keys\(prev\)\.length === 0 \? prev : \{\}/, "useOpenInAppsPrefetch 空缓存不得写入新对象引用");
+  const readerFile = parseSourceAst(path.join(READER_DIR, "WorkspaceReader.tsx"));
+  const ctxMenuFile = parseSourceAst(path.join(READER_DIR, "ReaderFileContextMenu.tsx"));
+  assert.ok(
+    hasAstNode(
+      readerFile.program,
+      n =>
+        n.type === "IfStatement" &&
+        astNodeText(readerFile.source, n.test).replace(/\s+/g, " ") === "store.getState().authEpoch !== authEpoch" &&
+        hasAstNode(n.consequent, c => c.type === "CallExpression" && c.callee?.property?.name === "resetForAuthChange"),
+    ),
+    "WorkspaceReader 仅在 store 尚未同步目标代次时回写 resetForAuthChange",
+  );
+  assert.ok(
+    hasAstNode(ctxMenuFile.program, n => n.type === "IfStatement" && astNodeText(ctxMenuFile.source, n.test) === "prevAuthEpochRef.current === authEpoch"),
+    "useOpenInAppsPrefetch 须跳过首次挂载与同代次空重置",
+  );
+  assert.ok(
+    hasAstNode(
+      ctxMenuFile.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        astNodeText(ctxMenuFile.source, n.test) === "Object.keys(prev).length === 0" &&
+        n.consequent?.name === "prev" &&
+        n.alternate?.type === "ObjectExpression" &&
+        n.alternate.properties.length === 0,
+    ),
+    "useOpenInAppsPrefetch 空缓存不得写入新对象引用",
+  );
 
   // 2. UIP-0332：Cargo.lock 与 .cargo/config.toml 经共享 Shiki 增量高亮产出彩色 elves-hl-* 类名
   const hl = await importWorkspaceModule("apps/elves-workspace/src/engines/highlight/sharedHighlighter.ts");
@@ -2255,11 +2711,7 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   const sourceKey = hl.buildFileCodeHighlightKey(true, "tab-hl", "Cargo.lock", undefined, sampleText);
   const driver = hl.createFileCodeHighlightDriver();
   let emitCount = 0;
-  const doneSnap = await new Promise(resolve => {
-    driver.subscribe(snap => {
-      emitCount++;
-      if (snap && snap.lines.length === sampleLines.length) resolve(snap);
-    });
+  const syncHighlight = lastVisibleRowIndex =>
     driver.sync({
       enabled: true,
       visible: true,
@@ -2269,9 +2721,15 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
       linesPending: false,
       lineCount: sampleLines.length,
       getLine: idx => sampleLines[idx] ?? "",
-      lastVisibleRowIndex: 4,
+      lastVisibleRowIndex,
       targetLine: null,
     });
+  const doneSnap = await new Promise(resolve => {
+    driver.subscribe(snap => {
+      emitCount++;
+      if (snap && snap.lines.length === sampleLines.length) resolve(snap);
+    });
+    syncHighlight(4);
   });
   const commentTokens = hl.getHighlightedLineTokens(doneSnap, sourceKey, 0, sampleLines[0]);
   const headerTokens = hl.getHighlightedLineTokens(doneSnap, sourceKey, 3, sampleLines[3]);
@@ -2290,70 +2748,133 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   );
   assert.equal(stringTokens.map(tok => tok.text).join(""), sampleLines[4], "Shiki token 拼接须精确还原原文");
   const emitsBeforeScroll = emitCount;
-  driver.sync({
-    enabled: true,
-    visible: true,
-    tabId: "tab-hl",
-    filePath: "Cargo.lock",
-    sourceText: sampleText,
-    linesPending: false,
-    lineCount: sampleLines.length,
-    getLine: idx => sampleLines[idx] ?? "",
-    lastVisibleRowIndex: 2,
-    targetLine: null,
-  });
+  syncHighlight(2);
   assert.equal(emitCount, emitsBeforeScroll, "已覆盖行范围内滚动不得重复触发高亮推送");
   driver.dispose();
 
-  // 3. UIP-0309 / UIP-0333 / UIP-0344 与手机连带页头守卫
-  const tabBarSrc = readFileSync(path.join(READER_DIR, "ReaderTabBar.tsx"), "utf8");
-  const contentViewsSrc = readFileSync(path.join(READER_DIR, "ReaderContentViews.tsx"), "utf8");
-  const standaloneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"), "utf8");
-  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
-  assert.match(tabBarSrc, /workspace-reader-tab-select[^"]*leading-\[normal\]/, "UIP-0309：标签按钮须恢复 leading-[normal] 防止下伸字符裁切");
-  assert.match(contentViewsSrc, /showDetailPathSubtitle = Boolean\([\s\S]*?displayBaseName\)/, "UIP-0333：根目录文件详情页头须去重路径");
-  assert.match(standaloneSrc, /文件预览参数无效，请从文件或变更列表重新打开。[\s\S]{0,200}setRetryable\(true\)/, "UIP-0344：独立预览参数无效态须保留重试按钮");
-  assert.match(mobileOverlaySrc, /activeTab\?\.kind === "files"\s*\?\s*"文件"/, "手机端文件树顶栏标题须还原为「文件」");
-  assert.doesNotMatch(readerSrc, /activeTab\.kind === "files" && onLoadFiles/, "手机端文件树顶栏不得渲染刷新按钮");
+  // 3. UIP-0309 / UIP-0333 / UIP-0344 与手机连带页头守卫（AST 校验无序类名与分支逻辑）
+  const tabBarFile = parseSourceAst(path.join(READER_DIR, "ReaderTabBar.tsx"));
+  const contentViewsAst = parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx")).program;
+  const standaloneFile = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"));
+  const mobileOverlayFile = parseSourceAst(path.join(READER_DIR, "MobileReaderOverlay.tsx"));
+
+  const tabSelectEl = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("workspace-reader-tab-select"))[0];
+  assert.ok(tabSelectEl, "ReaderTabBar 须渲染 .workspace-reader-tab-select");
+  assert.ok(getJsxClassTokens(tabSelectEl).has("leading-[normal]"), "UIP-0309：标签按钮须恢复 leading-[normal] 防止下伸字符裁切");
+
+  const subtitleInit = findNamedFnOrVar(contentViewsAst, "showDetailPathSubtitle");
+  assert.ok(
+    subtitleInit && hasAstNode(subtitleInit, n => n.type === "Identifier" && n.name === "displayBaseName"),
+    "UIP-0333：根目录文件详情页头须基于 displayBaseName 去重路径",
+  );
+  // UIP-0344：独立预览参数无效错误态在两处（初始化 state 回调 & 渲染分支）均须保留重试按钮
+  assert.ok(
+    hasAstNode(standaloneFile.program, n => {
+      const errProp = getObjectProp(n, "bootError");
+      const retryProp = getObjectProp(n, "retryable");
+      return errProp?.value?.value === "文件预览参数无效，请从文件或变更列表重新打开。" && retryProp?.value?.value === true;
+    }),
+    "UIP-0344：独立预览参数无效状态对象须保留 retryable: true",
+  );
+  assert.ok(
+    hasAstNode(
+      standaloneFile.program,
+      n =>
+        n.type === "BlockStatement" &&
+        hasAstNode(
+          n,
+          s =>
+            s.type === "ExpressionStatement" &&
+            s.expression?.callee?.name === "setBootError" &&
+            s.expression.arguments[0]?.value === "文件预览参数无效，请从文件或变更列表重新打开。",
+        ) &&
+        hasAstNode(n, s => s.type === "ExpressionStatement" && s.expression?.callee?.name === "setRetryable" && s.expression.arguments[0]?.value === true),
+    ),
+    "UIP-0344：独立预览参数无效态须调用 setRetryable(true) 保留重试按钮",
+  );
+  assert.ok(
+    hasAstNode(
+      mobileOverlayFile.program,
+      n =>
+        n.type === "ConditionalExpression" && astNodeText(mobileOverlayFile.source, n.test) === 'activeTab?.kind === "files"' && n.consequent?.value === "文件",
+    ),
+    "手机端文件树顶栏标题须还原为「文件」",
+  );
+  assert.equal(
+    hasAstNode(
+      readerFile.program,
+      n => n.type === "LogicalExpression" && n.operator === "&&" && astNodeText(readerFile.source, n).includes('activeTab.kind === "files" && onLoadFiles'),
+    ),
+    false,
+    "手机端文件树顶栏不得渲染刷新按钮",
+  );
 
   // 4. UIP-0014 / UIP-0310 / UIP-0311 / UIP-0312 / UIP-0315 / UIP-0316 基线回归守卫
-  const buttonSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Button.tsx"), "utf8");
-  const mobileNavSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/MobileBottomNav.tsx"), "utf8");
-  assert.doesNotMatch(
-    buttonSrc,
-    /transition-\[background-color,border-color,color,opacity\]/,
+  const buttonStrings = collectStaticStrings(parseSourceAst(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Button.tsx")).program);
+  const mobileNavStrings = collectStaticStrings(parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/MobileBottomNav.tsx")).program);
+  assert.equal(
+    buttonStrings.some(s => s.includes("transition-[background-color,border-color,color,opacity]")),
+    false,
     "UIP-0014：Button 须沿用 motion-overlays.css @layer base 的 0.15s ease 过渡",
   );
-  assert.doesNotMatch(mobileNavSrc, /transition-\[background-color,color,opacity\]/, "UIP-0014 手机连带：MobileBottomNav 底栏按钮须沿用基线 0.15s ease 过渡");
-  assert.match(
-    readerSrc,
-    /<aside[\s\S]*?aria-label="工作区标签面板"[\s\S]*?workspace-reader[^"]*flex-col/,
+  assert.equal(
+    mobileNavStrings.some(s => s.includes("transition-[background-color,color,opacity]")),
+    false,
+    "UIP-0014 手机连带：MobileBottomNav 底栏按钮须沿用基线 0.15s ease 过渡",
+  );
+
+  const asideEl = findAstNodes(
+    readerFile.program,
+    n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "aside" && getJsxClassTokens(n).has("workspace-reader"),
+  )[0];
+  assert.ok(
+    asideEl && getJsxStaticAttrString(asideEl, "aria-label") === "工作区标签面板" && getJsxClassTokens(asideEl).has("flex-col"),
     "UIP-0310：阅读面板容器 aria-label 须为「工作区标签面板」且 flex-col",
   );
-  assert.match(
-    tabBarSrc,
-    /role="tablist"\s+aria-label="工作区标签页"[\s\S]*?workspace-reader-tabs[^"]*items-center/,
+  const tabListEl = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "role") === "tablist")[0];
+  assert.ok(
+    tabListEl &&
+      getJsxStaticAttrString(tabListEl, "aria-label") === "工作区标签页" &&
+      hasAllTokens(getJsxClassTokens(tabListEl), ["workspace-reader-tabs", "items-center"]),
     "UIP-0311：tablist aria-label 须为「工作区标签页」且配合悬浮圆角标签垂直居中（items-center）",
   );
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-tab-select[^"]*rounded-\[7px\][^"]*py-\[5px\] pr-\[9px\] pl-\[9px\]/,
+  assert.ok(
+    hasAllTokens(getJsxClassTokens(tabSelectEl), ["rounded-[7px]", "py-[5px]", "pr-[9px]", "pl-[9px]"]),
     "2026-12-29 方案 A：桌面端标签按钮须使用对称 5px 9px 5px 9px 内边距与 7px 圆角",
   );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab-select[^"]*max-w-\[185px\]/, "2026-12-24：主按钮须移除 max-w-[185px] 使标签放满外框 220px");
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-tab-title min-w-0 flex-1 overflow-hidden whitespace-nowrap/,
+  assert.equal(getJsxClassTokens(tabSelectEl).has("max-w-[185px]"), false, "2026-12-24：主按钮须移除 max-w-[185px] 使标签放满外框 220px");
+
+  const tabTitleEl = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("workspace-reader-tab-title"))[0];
+  assert.ok(
+    tabTitleEl && hasAllTokens(getJsxClassTokens(tabTitleEl), ["min-w-0", "flex-1", "overflow-hidden", "whitespace-nowrap"]),
     "2026-12-24：标签标题须取消 truncate 改为尾部线性渐隐",
   );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab-title[^"]*truncate/, "2026-12-24：标签标题不得保留 ... truncate");
-  assert.match(tabBarSrc, /syncQuoteOverflowInRoot\(/, "2026-12-24：ReaderTabBar 须复用 syncQuoteOverflowInRoot 同步溢出渐隐标记");
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-tab-close[^"]*inline-flex h-6 w-6[^"]*items-center justify-center[\s\S]{0,220}<Icon name="close" size=\{14\} \/>/,
+  assert.equal(getJsxClassTokens(tabTitleEl).has("truncate"), false, "2026-12-24：标签标题不得保留 ... truncate");
+  assert.ok(
+    hasAstNode(tabBarFile.program, n => n.type === "CallExpression" && n.callee?.name === "syncQuoteOverflowInRoot"),
+    "2026-12-24：ReaderTabBar 须复用 syncQuoteOverflowInRoot 同步溢出渐隐标记",
+  );
+
+  const tabCloseEl = findAstNodes(tabBarFile.program, n => n.type === "JSXElement" && getJsxClassTokens(n.openingElement).has("workspace-reader-tab-close"))[0];
+  assert.ok(
+    tabCloseEl &&
+      hasAllTokens(getJsxClassTokens(tabCloseEl.openingElement), ["inline-flex", "h-6", "w-6", "items-center", "justify-center"]) &&
+      hasAstNode(
+        tabCloseEl,
+        n =>
+          n.type === "JSXOpeningElement" &&
+          jsxNameOf(n) === "Icon" &&
+          getJsxStaticAttrString(n, "name") === "close" &&
+          getJsxAttr(n, "size")?.value?.expression?.value === 14,
+      ),
     '2026-12-29：标签关闭按钮须改用 inline-flex 居中的矢量 <Icon name="close" size={14} /> 替代偏心字符 ×',
   );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab-close[\s\S]{0,360}>\s*×\s*<\/button>/, "2026-12-29：标签关闭按钮不得残留受字体基线影响偏下的字符 ×");
+  assert.equal(
+    hasAstNode(tabCloseEl, n => n.type === "JSXText" && n.value.trim() === "×"),
+    false,
+    "2026-12-29：标签关闭按钮不得残留受字体基线影响偏下的字符 ×",
+  );
+
   const appSheet = loadUiStylesheet("app-workspace");
   const tabTitleBaseDecls = appSheet.getDeclarationEntries(".workspace-reader-tab-title");
   assert.ok(
@@ -2421,137 +2942,246 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
       tabTitleHoverMask.declarations.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 36px)") && d.value.includes("calc(100% - 19px)")),
     "桌面端 Hover / :has(:focus-visible) 须对标题右缘应用 36px → 19px mask-image 渐隐让位（对齐 24×24 悬停底框左缘）",
   );
-  assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043 / UIP-0315：展开态显隐开关按钮须声明 aria-expanded={panelOpen}");
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*transition-colors/, "UIP-0316：新建标签（+）按钮须沿用基线 0.15s ease 过渡");
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*transition-colors/, "UIP-0316：显隐开关按钮须沿用基线 0.15s ease 过渡");
+  const toggleBtn = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "aria-label") === "隐藏标签页")[0];
+  assert.ok(
+    toggleBtn && getJsxAttr(toggleBtn, "aria-expanded")?.value?.expression?.name === "panelOpen",
+    "UIP-0043 / UIP-0315：展开态显隐开关按钮须声明 aria-expanded={panelOpen}",
+  );
+  const newTabBtn = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("workspace-reader-new-tab"))[0];
+  assert.equal(getJsxClassTokens(newTabBtn).has("transition-colors"), false, "UIP-0316：新建标签（+）按钮须沿用基线 0.15s ease 过渡");
+  assert.equal(getJsxClassTokens(toggleBtn).has("transition-colors"), false, "UIP-0316：显隐开关按钮须沿用基线 0.15s ease 过渡");
 });
 
-test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮文案对齐及会话菜单分组头部按钮基线回归", () => {
-  const tabBarSrc = readFileSync(path.join(READER_DIR, "ReaderTabBar.tsx"), "utf8");
-  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
-  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮文案对齐及会话菜单分组头部按钮基线回归", async () => {
+  // 真实渲染 ReaderTabBar 断言新标签 SVG 图标、配色、悬浮圆角标签（用户要求（2026-12-22）：34px 高、10px 四角全圆角闭合，52px 顶栏垂直居中）与无障碍名称
+  const tabBarH = await createTsxHarness("ReaderTabBar.tsx", ["ReaderTabBar"], {
+    document: { documentElement: { dataset: {} }, addEventListener() {}, removeEventListener() {} },
+    ...createStubComponents(["ContextMenu", "FileIcon"]),
+    useLayoutEffect: () => {},
+    pulseEnteringAttribute: () => {},
+    syncQuoteOverflowInRoot: () => {},
+    resolveReaderTabKeyAction: readerStoreMod.resolveReaderTabKeyAction,
+    resolveSideThreadStatusBadge,
+  });
+  try {
+    const tokensOf = node => classTokensFromText(node?.props?.className);
+    const tree = tabBarH.render(
+      "ReaderTabBar",
+      buildReaderTabBarBaseProps({
+        scopeKey: "thread:tabs-s2",
+        tabs: [{ id: "tab-launch", kind: "launcher", title: "新标签页" }],
+        activeTabId: "tab-launch",
+        onOpenLauncher: () => {},
+      }),
+    );
 
-  // UIP-0040 / UIP-0066：新标签页前置图标采用 14×14px、viewBox="0 0 20 20"（M5 10h10M10 5v10、strokeWidth 1.3），常规标签前置图标统一使用 var(--muted)
-  assert.match(
-    tabBarSrc,
-    /if \(tab\.kind === "launcher"\)[\s\S]{0,420}viewBox="0 0 20 20"[\s\S]{0,160}width=\{14\}[\s\S]{0,60}height=\{14\}[\s\S]{0,160}strokeWidth=\{1\.3\}[\s\S]{0,160}<path d="M5 10h10M10 5v10" \/>/,
-    "UIP-0040：新标签页前置图标须还原为 14×14px viewBox 0 0 20 20 自定义十字路径",
-  );
-  assert.match(
-    tabBarSrc,
-    /if \(tab\.kind === "launcher"\)[\s\S]{0,200}workspace-reader-tab-icon[^"]*text-muted/,
-    "UIP-0066：新标签页前置图标须使用 text-muted（var(--muted)），不随激活态加深",
-  );
-  assert.doesNotMatch(tabBarSrc, /function renderTabLeadingIcon\([^)]*isActive/, "UIP-0066：标签前置图标不得按 isActive 切换为 text-fg / text-fg-secondary");
+    // UIP-0040 / UIP-0066：新标签页前置图标 14×14px viewBox="0 0 20 20"、text-muted 不随激活态加深
+    const iconWrap = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-tab-icon"));
+    assert.ok(iconWrap && tokensOf(iconWrap).has("text-muted"), "UIP-0066：新标签页前置图标须使用 text-muted，不随激活态加深");
+    const svg = tabBarH.find(iconWrap, n => n.type === "svg");
+    assert.equal(svg?.props?.viewBox, "0 0 20 20", "UIP-0040：新标签页前置图标须使用 viewBox 0 0 20 20");
+    assert.equal(svg?.props?.width, 14);
+    assert.equal(svg?.props?.height, 14);
+    assert.equal(svg?.props?.strokeWidth, 1.3);
+    assert.equal(tabBarH.find(svg, n => n.type === "path")?.props?.d, "M5 10h10M10 5v10");
 
-  // UIP-0041 / UIP-0046 / UIP-0313 / UIP-0314：新建标签「+」按钮无 mb-[3px]（top=9.5px / svgY=17.5px），aria-label 与 title 均为「新建标签页」
-  assert.match(
-    tabBarSrc,
-    /aria-label="新建标签页"\s+title="新建标签页"[\s\S]{0,180}workspace-reader-new-tab/,
-    "UIP-0046 / UIP-0314：新建标签「+」按钮 aria-label 与 title 须均为「新建标签页」",
-  );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[3px\]/, "UIP-0041 / UIP-0313：新建标签「+」按钮须移除 mb-[3px] 使垂直坐标与显隐开关齐平");
-  // 用户要求（2026-12-22）：右侧标签调整为悬浮圆角标签（34px 高、10px 四角全圆角闭合），在 52px 顶栏内垂直居中不压底线
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-toolbar flex min-h-\[52px\] min-w-0 shrink-0 items-center gap-\[4px\] border-b border-line bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\] py-0 pr-\[24px\] pl-\[8px\]/,
-    "悬浮圆角标签：标签栏须维持 52px 高与 72% 背景透明度，使用 items-center + py-0 pl-[8px] gap-[4px]",
-  );
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-tabs flex min-w-0 flex-\[0_1_auto\] items-center gap-\[4px\]/,
-    "悬浮圆角标签：tablist 须去除 mb-[-1px] 压线偏移并使用 items-center gap-[4px]",
-  );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-tabs[^"]*mb-\[-1px\]/, "悬浮圆角标签：tablist 不得再压住顶栏底线");
-  assert.match(
-    tabBarSrc,
-    /workspace-reader-tab group relative flex h-\[34px\] min-w-\[100px\] max-w-\[220px\] flex-\[0_1_auto\] items-center rounded-\[10px\] border transition-/,
-    "悬浮圆角标签：标签须为 34px 高、四角 10px 圆角且四边闭合",
-  );
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab[^"]*border-b-0/, "悬浮圆角标签：标签不得去掉底边框");
-  assert.match(tabBarSrc, /workspace-reader-tab-select[^"]*flex h-full min-w-0/, "悬浮圆角标签：标签内按钮须 h-full 随 34px 外框垂直居中");
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：+ 按钮由顶栏 items-center 自动居中（top=9.5px）");
-  assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：显隐开关由顶栏 items-center 自动居中（top=9.5px）");
+    // 悬浮圆角标签（52px 顶栏、34px 高、10px 四角全圆角闭合）与无障碍名称
+    const toolbar = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-toolbar"));
+    assert.ok(
+      hasAllTokens(tokensOf(toolbar), [
+        "flex",
+        "min-h-[52px]",
+        "min-w-0",
+        "shrink-0",
+        "items-center",
+        "gap-[4px]",
+        "border-b",
+        "border-line",
+        "bg-[color-mix(in_srgb,var(--bg)_72%,transparent)]",
+        "py-0",
+        "pr-[24px]",
+        "pl-[8px]",
+      ]),
+      "悬浮圆角标签：标签栏须维持 52px 高与 72% 背景透明度并垂直居中",
+    );
+    const tabList = tabBarH.find(tree, n => n.props?.role === "tablist");
+    assert.equal(tabList?.props?.["aria-label"], "工作区标签页", "UIP-0045：tablist aria-label 须为「工作区标签页」");
+    assert.ok(hasAllTokens(tokensOf(tabList), ["workspace-reader-tabs", "items-center", "gap-[4px]"]));
+    assert.equal(tokensOf(tabList).has("mb-[-1px]"), false, "悬浮圆角标签：tablist 不得再压住顶栏底线");
 
-  // 2026-12-29 方案 A（更新原 2026-12-24 与 UIP-0042）：桌面端关闭按钮不单独占位、改用 <Icon name="close" size={14} /> 居中；触屏保留常规流占位与 mr-[4px]；容器与 tablist 无障碍名称保留。
-  assert.match(tabBarSrc, /workspace-reader-tab-close[\s\S]{0,260}<Icon name="close" size=\{14\} \/>/, "2026-12-29：标签关闭按钮须使用居中矢量 close 图标");
-  assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043：展开态显隐开关须声明 aria-expanded={panelOpen}");
-  assert.match(readerSrc, /<aside[\s\S]{0,120}aria-label="工作区标签面板"/, "UIP-0044：右侧多标签面板容器 aria-label 须为「工作区标签面板」");
-  assert.match(tabBarSrc, /role="tablist"\s+aria-label="工作区标签页"/, "UIP-0045：tablist 容器 aria-label 须为「工作区标签页」");
+    const tabItem = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-tab"));
+    assert.ok(
+      hasAllTokens(tokensOf(tabItem), ["h-[34px]", "min-w-[100px]", "max-w-[220px]", "rounded-[10px]", "border", "items-center"]),
+      "悬浮圆角标签：标签须为 34px 高、四角 10px 圆角且四边闭合",
+    );
+    assert.equal(tokensOf(tabItem).has("border-b-0"), false, "悬浮圆角标签：标签不得去掉底边框");
+    const tabSelect = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-tab-select"));
+    assert.ok(hasAllTokens(tokensOf(tabSelect), ["flex", "h-full", "min-w-0"]));
+    const closeBtn = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-tab-close"));
+    const closeIcon = tabBarH.find(closeBtn, n => n.type === "Icon");
+    assert.equal(closeIcon?.props?.name, "close", "2026-12-29：标签关闭按钮须使用居中矢量 close 图标");
+    assert.equal(closeIcon?.props?.size, 14);
 
-  // UIP-0322（桌面与手机共用）：会话菜单分组头部操作按钮（子智能体展开箭头与新建侧边会话 +）须为 display: flex、line-height: 11px 与 13.75×13.75px（100%）SVG
-  assert.match(
-    sideMenuSrc,
-    /aria-expanded=\{subagentsExpanded\}[\s\S]{0,360}className="elves-focus-ring flex size-\[1\.25em\][^"]*leading-none[^"]*"[\s\S]{0,220}<Icon[\s\S]{0,120}name="chevronDown"[\s\S]{0,80}size="100%"[\s\S]{0,80}strokeWidth=\{1\.8\}/,
-    "UIP-0322：子智能体折叠箭头按钮须为 flex + leading-none（11px）与 100%（13.75×13.75px）SVG",
+    // UIP-0041 / UIP-0043 / UIP-0046 / UIP-0313 / UIP-0314：新建 + 与显隐开关齐平及语义标签
+    const newTabBtn = tabBarH.find(tree, n => tokensOf(n).has("workspace-reader-new-tab"));
+    assert.equal(newTabBtn?.props?.["aria-label"], "新建标签页");
+    assert.equal(newTabBtn?.props?.title, "新建标签页");
+    assert.equal(tokensOf(newTabBtn).has("mb-[3px]"), false);
+    assert.equal(tokensOf(newTabBtn).has("mb-[9.5px]"), false);
+    const toggleBtn = tabBarH.find(tree, n => n.props?.["aria-label"] === "隐藏标签页");
+    assert.equal(toggleBtn?.props?.["aria-expanded"], true, "UIP-0043：展开态显隐开关须声明 aria-expanded={panelOpen}");
+    assert.equal(tokensOf(toggleBtn).has("mb-[9.5px]"), false);
+  } finally {
+    tabBarH.unmount();
+  }
+
+  // UIP-0066 / UIP-0044 / UIP-0322：AST 核验 renderTabLeadingIcon 签名、aside aria-label 及会话菜单分组头部按钮基线
+  const tabBarAst = parseSourceAst(path.join(READER_DIR, "ReaderTabBar.tsx")).program;
+  const leadingIconFn = findNamedFnOrVar(tabBarAst, "renderTabLeadingIcon");
+  assert.ok(leadingIconFn);
+  assert.equal(
+    (leadingIconFn.params ?? []).some(p => p.name === "isActive"),
+    false,
+    "UIP-0066：标签前置图标不得按 isActive 切换为 text-fg / text-fg-secondary",
   );
-  assert.match(
-    sideMenuSrc,
-    /data-menu-key="create"[\s\S]{0,420}className="elves-focus-ring flex size-\[1\.25em\][^"]*leading-none[^"]*"[\s\S]{0,160}<Icon name="plus" size="100%" strokeWidth=\{1\.8\} className="h-full w-full" \/>/,
-    "UIP-0322：新建侧边会话「+」按钮须为 flex + leading-none（11px）与 100%（13.75×13.75px）SVG",
+  const readerAst = parseSourceAst(path.join(READER_DIR, "WorkspaceReader.tsx")).program;
+  assert.ok(
+    hasAstNode(readerAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "aside" && getJsxStaticAttrString(n, "aria-label") === "工作区标签面板"),
+    "UIP-0044：右侧多标签面板容器 aria-label 须为「工作区标签面板」",
   );
-  assert.doesNotMatch(sideMenuSrc, /inline-grid size-\[1\.25em\]/, "UIP-0322：会话菜单分组头部操作按钮不得使用 inline-grid");
+
+  const sideMenuAst = parseSourceAst(path.join(READER_DIR, "SideSessionMenu.tsx")).program;
+  const subToggleBtn = findAstNodes(
+    sideMenuAst,
+    n =>
+      n.type === "JSXElement" &&
+      jsxNameOf(n.openingElement) === "button" &&
+      getJsxAttr(n.openingElement, "aria-expanded")?.value?.expression?.name === "subagentsExpanded",
+  )[0];
+  assert.ok(
+    subToggleBtn &&
+      hasAllTokens(getJsxClassTokens(subToggleBtn.openingElement), ["elves-focus-ring", "flex", "size-[1.25em]", "leading-none"]) &&
+      hasAstNode(
+        subToggleBtn,
+        n =>
+          n.type === "JSXOpeningElement" &&
+          jsxNameOf(n) === "Icon" &&
+          getJsxStaticAttrString(n, "name") === "chevronDown" &&
+          getJsxStaticAttrString(n, "size") === "100%",
+      ),
+    "UIP-0322：子智能体折叠箭头按钮须为 flex + leading-none（11px）与 100% SVG",
+  );
+  const createBtn = findAstNodes(
+    sideMenuAst,
+    n => n.type === "JSXElement" && jsxNameOf(n.openingElement) === "button" && getJsxStaticAttrString(n.openingElement, "data-menu-key") === "create",
+  )[0];
+  assert.ok(
+    createBtn &&
+      hasAllTokens(getJsxClassTokens(createBtn.openingElement), ["elves-focus-ring", "flex", "size-[1.25em]", "leading-none"]) &&
+      hasAstNode(
+        createBtn,
+        n =>
+          n.type === "JSXOpeningElement" &&
+          jsxNameOf(n) === "Icon" &&
+          getJsxStaticAttrString(n, "name") === "plus" &&
+          getJsxStaticAttrString(n, "size") === "100%",
+      ),
+    "UIP-0322：新建侧边会话「+」按钮须为 flex + leading-none（11px）与 100% SVG",
+  );
+  assert.equal(
+    collectStaticStrings(sideMenuAst).some(s => s.includes("inline-grid size-[1.25em]")),
+    false,
+    "UIP-0322：会话菜单分组头部操作按钮不得使用 inline-grid",
+  );
 });
 
 test("PKG-S3-READER-02（UIP-0359 / UIP-0363）：子智能体与后台任务列表页头对齐文件/变更样式、无框刷新按钮及手机单页头防叠加", () => {
-  const extSrc = readFileSync(path.join(READER_DIR, "ReaderExtensionViews.tsx"), "utf8");
-  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
-  const dispatcherSrc = readFileSync(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"), "utf8");
-  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  const extAst = parseSourceAst(path.join(READER_DIR, "ReaderExtensionViews.tsx")).program;
+  const listViewsAst = parseSourceAst(path.join(READER_DIR, "ReaderListViews.tsx")).program;
+  const dispatcherAst = parseSourceAst(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx")).program;
+  const mobileOverlayFile = parseSourceAst(path.join(READER_DIR, "MobileReaderOverlay.tsx"));
 
-  // 1. UIP-0359 / UIP-0363：页头样式类与还原后的文件/变更页头（UIP-0324 / UIP-0346）逐项一致
-  const listHeaderClass = listViewsSrc.match(/<header className="([^"]*session-tools-heading[^"]*)"/)?.[1] ?? "";
-  const extHeaderClass = extSrc.match(/const READER_EXTENSION_LIST_HEADER_CLASS =\s*"([^"]+)"/)?.[1] ?? "";
-  assert.ok(listHeaderClass.length > 0, "ReaderListViews.tsx 须包含 .session-tools-heading 页头样式");
-  assert.equal(extHeaderClass, listHeaderClass, "UIP-0359 / UIP-0363：子智能体与后台任务列表页头底色、底边框与高度须与文件/变更页头完全一致");
+  // 1. UIP-0359 / UIP-0363：页头样式类集合与文件/变更页头逐项一致（解耦顺序）
+  const listHeaderEl = findAstNodes(
+    listViewsAst,
+    n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "header" && getJsxClassTokens(n).has("session-tools-heading"),
+  )[0];
+  const extHeaderInit = findNamedFnOrVar(extAst, "READER_EXTENSION_LIST_HEADER_CLASS");
+  assert.ok(listHeaderEl && extHeaderInit?.type === "Literal", "须存在文件/变更页头与扩展列表页头常量");
+  assert.deepEqual(
+    [...classTokensFromText(extHeaderInit.value)].sort(),
+    [...getJsxClassTokens(listHeaderEl)].sort(),
+    "UIP-0359 / UIP-0363：子智能体与后台任务列表页头样式须与文件/变更页头完全一致",
+  );
 
-  // 2. 刷新按钮采用无框透明 32×32 图标按钮（border-width 0px），且两列表均保留名称、计数（子智能体）与刷新入口
-  assert.match(
-    extSrc,
-    /const READER_EXTENSION_REFRESH_BUTTON_CLASS =\s*"session-tools-refresh h-8 w-8 min-h-8 min-w-8 shrink-0 border-0 bg-transparent text-fg"/,
+  // 2. 刷新按钮采用无框透明 32×32 图标按钮，两列表均保留标题、计数与无框刷新入口
+  const extRefreshInit = findNamedFnOrVar(extAst, "READER_EXTENSION_REFRESH_BUTTON_CLASS");
+  assert.ok(
+    extRefreshInit?.type === "Literal" &&
+      hasAllTokens(classTokensFromText(extRefreshInit.value), [
+        "session-tools-refresh",
+        "h-8",
+        "w-8",
+        "min-h-8",
+        "min-w-8",
+        "shrink-0",
+        "border-0",
+        "bg-transparent",
+        "text-fg",
+      ]),
     "UIP-0359 / UIP-0363：列表页头刷新按钮须为 32×32 border-0 bg-transparent 无框样式",
   );
-  assert.match(
-    extSrc,
-    /data-reader-view="subagents"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,420}>子智能体<\/h2>[\s\S]{0,360}summaryLabel[\s\S]{0,420}variant="plain"[\s\S]{0,180}aria-label="刷新子智能体列表"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
-    "UIP-0359：SubagentsListView 须保留页头名称、计数与无框无悬停背景刷新按钮",
-  );
-  assert.match(
-    extSrc,
-    /data-reader-view="records"[\s\S]{0,650}<header className=\{READER_EXTENSION_LIST_HEADER_CLASS\}>[\s\S]{0,360}>后台任务<\/h2>[\s\S]{0,420}variant="plain"[\s\S]{0,180}aria-label="刷新后台任务记录"[\s\S]{0,180}className=\{READER_EXTENSION_REFRESH_BUTTON_CLASS\}/,
-    "UIP-0363：TaskRecordsListView 须保留页头名称与无框无悬停背景刷新按钮",
-  );
-  assert.doesNotMatch(
-    extSrc,
-    /variant="secondary"[^>]*aria-label="刷新(?:子智能体列表|后台任务记录)"/,
-    'UIP-0359 / UIP-0363：子智能体与后台任务列表刷新按钮不得保留带外框的 variant="secondary"',
-  );
+  for (const [fnName, ariaLabel] of [
+    ["SubagentsListView", "刷新子智能体列表"],
+    ["TaskRecordsListView", "刷新后台任务记录"],
+  ]) {
+    const fnNode = findNamedFnOrVar(extAst, fnName);
+    assert.ok(fnNode, `ReaderExtensionViews 须定义 ${fnName}`);
+    const refreshBtn = findAstNodes(
+      fnNode,
+      n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "Button" && getJsxStaticAttrString(n, "aria-label") === ariaLabel,
+    )[0];
+    assert.ok(refreshBtn, `${fnName} 须渲染 aria-label="${ariaLabel}" 的刷新按钮`);
+    assert.equal(getJsxStaticAttrString(refreshBtn, "variant"), "plain", `${fnName} 刷新按钮须为 variant="plain" 无框样式`);
+    assert.equal(getJsxAttr(refreshBtn, "className")?.value?.expression?.name, "READER_EXTENSION_REFRESH_BUTTON_CLASS");
+  }
 
   // 3. 手机连带修复：透传 hideDetailHeader 消除双页头/双刷新按钮，并在 MobileReaderOverlay 顶栏补回子智能体计数摘要
-  assert.match(
-    dispatcherSrc,
-    /<SubagentsListView[\s\S]{0,260}hideDetailHeader=\{hideDetailHeader\}/,
-    "UIP-0359 手机连带：SubagentsListView 必须透传 hideDetailHeader 防止移动端双页头",
+  for (const viewName of ["SubagentsListView", "TaskRecordsListView"]) {
+    const opening = findAstNodes(dispatcherAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === viewName)[0];
+    assert.ok(
+      opening && getJsxAttr(opening, "hideDetailHeader")?.value?.expression?.name === "hideDetailHeader",
+      `${viewName} 必须透传 hideDetailHeader 防止移动端双页头`,
+    );
+  }
+  assert.ok(
+    hasAstNode(
+      mobileOverlayFile.program,
+      n =>
+        n.type === "IfStatement" &&
+        astNodeText(mobileOverlayFile.source, n.test) === 'activeTab.kind === "subagents"' &&
+        hasAstNode(n.consequent, c => c.type === "CallExpression" && c.callee?.name === "formatSubagentsSummaryLabel"),
+    ),
+    "UIP-0359 手机连带：MobileReaderOverlay 顶栏副标题须展示子智能体计数摘要",
   );
-  assert.match(
-    dispatcherSrc,
-    /<TaskRecordsListView[\s\S]{0,260}hideDetailHeader=\{hideDetailHeader\}/,
-    "UIP-0363 手机连带：TaskRecordsListView 必须透传 hideDetailHeader 防止移动端双页头",
-  );
-  const mobileOverlaySrc = readFileSync(path.join(READER_DIR, "MobileReaderOverlay.tsx"), "utf8");
-  assert.match(
-    mobileOverlaySrc,
-    /if \(activeTab\.kind === "subagents"\)[\s\S]{0,260}formatSubagentsSummaryLabel\(/,
-    "UIP-0359 手机连带：MobileReaderOverlay 顶栏副标题须展示子智能体计数摘要（如「55 已完成」）",
-  );
-  assert.match(
-    mobileOverlaySrc,
-    /activeTab\?\.kind === "subagents"\s*\?\s*"刷新子智能体列表"/,
+  assert.ok(
+    hasAstNode(
+      mobileOverlayFile.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        astNodeText(mobileOverlayFile.source, n.test) === 'activeTab?.kind === "subagents"' &&
+        n.consequent?.value === "刷新子智能体列表",
+    ),
     "UIP-0359 手机连带：MobileReaderOverlay 须为 subagents 刷新按钮声明语义 aria-label",
   );
-  assert.match(
-    mobileOverlaySrc,
-    /activeTab\?\.kind === "records"\s*\?\s*"刷新后台任务记录"/,
+  assert.ok(
+    hasAstNode(
+      mobileOverlayFile.program,
+      n =>
+        n.type === "ConditionalExpression" &&
+        astNodeText(mobileOverlayFile.source, n.test) === 'activeTab?.kind === "records"' &&
+        n.consequent?.value === "刷新后台任务记录",
+    ),
     "UIP-0363 手机连带：MobileReaderOverlay 须为 records 刷新按钮声明语义 aria-label",
   );
 });
@@ -3043,24 +3673,20 @@ test("[LP-0336] 会话菜单 12px 定位、PC 短窗口 300px / 手机 65% / 偏
   assert.equal(phone.width, 253.5, "手机端须按 65% 视口宽度计算为 253.5px");
   assert.equal(phone.left, 124.5, "手机端距主会话右缘 12px 时 left 须为 124.5px");
 
-  const offsetView = hooksMod.computeSideMenuLayout({
-    mainRect: { left: 0, right: 1200, bottom: 800 },
-    headerRect: { bottom: 64 },
-    view: { left: 100, top: 40, width: 700, height: 400 },
-    isDesktopClient: false,
-    isNarrowViewport: false,
-  });
+  const layoutAt = mainLeft =>
+    hooksMod.computeSideMenuLayout({
+      mainRect: { left: mainLeft, right: 1200, bottom: 800 },
+      headerRect: { bottom: 64 },
+      view: { left: 100, top: 40, width: 700, height: 400 },
+      isDesktopClient: false,
+      isNarrowViewport: false,
+    });
+  const offsetView = layoutAt(0);
   assert.equal(offsetView.left, 488, "偏移视口下可见主会话右侧保留 12px");
   assert.equal(offsetView.top, 76);
   assert.equal(offsetView.maxHeight, 320);
 
-  const narrowed = hooksMod.computeSideMenuLayout({
-    mainRect: { left: 650, right: 1200, bottom: 800 },
-    headerRect: { bottom: 64 },
-    view: { left: 100, top: 40, width: 700, height: 400 },
-    isDesktopClient: false,
-    isNarrowViewport: false,
-  });
+  const narrowed = layoutAt(650);
   assert.equal(narrowed.width, 126, "区域变窄时缩小菜单，左右各保留 12px");
   assert.equal(narrowed.left, 662);
 
@@ -3302,23 +3928,76 @@ test("[LP-0769] 会话菜单后台任务图标与耗时提示、子智能体按�
   assert.equal(unknownElapsed.title, "未获取到任务开始时间", "未知开始时间时 title 须为「未获取到任务开始时间」");
 
   // 2) 已移除底部授权不可用与离线提示条，静默保留缓存或留空等待恢复
+  const sideMenuFile = parseSourceAst(path.join(READER_DIR, "SideSessionMenu.tsx"));
+  const sideMenuStrings = collectStaticStrings(sideMenuFile.program);
+  assert.ok(sideMenuStrings.length > 0, "SideSessionMenu.tsx 须采集到静态字符串与 JSXText");
   assert.equal("resolveSideMenuFooterStatus" in sideMenuMod, false, "已移除底部异常提示，不应再导出 resolveSideMenuFooterStatus");
-  assert.doesNotMatch(
-    sideMenuSrc,
-    /当前授权不可用|当前离线，显示上次记录|当前离线，连接后读取相关会话/,
-    "SideSessionMenu 不得再包含底部授权不可用或离线提示文案",
+  for (const bannedText of ["当前授权不可用", "当前离线，显示上次记录", "当前离线，连接后读取相关会话"]) {
+    assert.equal(
+      sideMenuStrings.some(s => s.includes(bannedText)),
+      false,
+      `SideSessionMenu 不得再包含底部异常提示文案「${bannedText}」`,
+    );
+  }
+  assert.equal(
+    hasAstNode(sideMenuFile.program, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "role") === "status"),
+    false,
+    'SideSessionMenu 不得再渲染底部 role="status" 提示条',
   );
-  assert.doesNotMatch(sideMenuSrc, /role="status"/, 'SideSessionMenu 不得再渲染底部 role="status" 提示条');
 
-  // 3) 组件源码契约：后台任务图标、时间 title、子智能体按会话记忆折叠+回焦、sideThreadView 禁用“N 完成”、保留 C3-0258/C3-0259 注释
-  assert.match(sideMenuSrc, /resolveBackgroundTaskIconName\(task\.kind\)/, "后台任务行须渲染左侧任务图标");
-  assert.match(sideMenuSrc, /formatBackgroundTaskElapsedDisplay\(/, "后台任务行须使用 formatBackgroundTaskElapsedDisplay 展示耗时与 title");
-  assert.match(sideMenuSrc, /title="执行时间"/, '运行中子智能体时间节点须设置 title="执行时间"');
-  assert.match(sideMenuSrc, /subagentsExpandedByThread/, "子智能体折叠态须按会话记忆而非单份全局 state");
-  assert.match(sideMenuSrc, /subagentsContentRef\.current\?\.contains\(document\.activeElement\)/, "收起子智能体分组时若焦点在子项内须回焦切换按钮");
-  assert.match(sideMenuSrc, /disabled=\{!onOpenSubagentsList \|\| sideThreadView\}/, "手机侧边整页（sideThreadView）须禁用「N 完成」入口");
-  assert.match(sideMenuSrc, /用户要求 PC 布局（宽于 760px）不显示浏览器/, "须保留 C3-0258 用户注释原文");
-  assert.match(sideMenuSrc, /用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标/, "须保留 C3-0259 用户注释原文");
+  // 3) AST 结构契约：后台任务图标、时间 title、子智能体按会话记忆折叠+回焦、sideThreadView 禁用“N 完成”、保留 C3-0258/C3-0259 注释
+  assert.ok(
+    sideMenuFile.comments.some(c => c.value.includes("用户要求 PC 布局（宽于 760px）不显示浏览器")),
+    "须保留 C3-0258 用户注释原文",
+  );
+  assert.ok(
+    sideMenuFile.comments.some(c => c.value.includes("用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标")),
+    "须保留 C3-0259 用户注释原文",
+  );
+  assert.ok(
+    hasAstNode(sideMenuFile.program, n => n.type === "CallExpression" && n.callee?.name === "resolveBackgroundTaskIconName"),
+    "后台任务行须渲染左侧任务图标",
+  );
+  assert.ok(
+    hasAstNode(sideMenuFile.program, n => n.type === "CallExpression" && n.callee?.name === "formatBackgroundTaskElapsedDisplay"),
+    "后台任务行须使用 formatBackgroundTaskElapsedDisplay 展示耗时与 title",
+  );
+  assert.ok(
+    hasAstNode(sideMenuFile.program, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "title") === "执行时间"),
+    '运行中子智能体时间节点须设置 title="执行时间"',
+  );
+  assert.ok(
+    hasAstNode(sideMenuFile.program, n => n.type === "MemberExpression" && n.computed && n.property?.name === "snapshotThreadId"),
+    "子智能体折叠态须按会话 ID（snapshotThreadId）索引记忆而非单份全局 state",
+  );
+  assert.ok(
+    hasAstNode(
+      sideMenuFile.program,
+      n =>
+        n.type === "IfStatement" &&
+        hasAstNode(
+          n.test,
+          t =>
+            t.type === "CallExpression" &&
+            t.callee?.property?.name === "contains" &&
+            astNodeText(sideMenuFile.source, t.arguments[0]) === "document.activeElement",
+        ),
+    ),
+    "收起子智能体分组时若焦点在子项内须回焦切换按钮",
+  );
+  const completedBtn = findAstNodes(
+    sideMenuFile.program,
+    n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "data-menu-key") === "open-subagents-list",
+  )[0];
+  assert.ok(completedBtn, "须渲染 data-menu-key='open-subagents-list' 入口");
+  const disabledExpr = getJsxAttr(completedBtn, "disabled")?.value?.expression;
+  assert.ok(
+    disabledExpr?.type === "LogicalExpression" &&
+      disabledExpr.operator === "||" &&
+      hasAstNode(disabledExpr, x => x.type === "Identifier" && x.name === "sideThreadView") &&
+      hasAstNode(disabledExpr, x => x.type === "UnaryExpression" && x.operator === "!" && x.argument?.name === "onOpenSubagentsList"),
+    "手机侧边整页（sideThreadView）须禁用「N 完成」入口",
+  );
 });
 
 test("[LP-0770] 侧边会话 500ms 长按操作菜单、2000ms suppressedClick 防误开、移动/多指/滚动取消与键盘 ContextMenu/Shift+F10", async () => {
@@ -3785,22 +4464,17 @@ test("[LP-0778] 变更请求 45s 超时/取消/非 JSON/断网文案、有缓存
   assert.match(diffViewSrc, /data-diff-cache-notice="true"/, "DiffDetailView 须在已有差异数据时渲染缓存降级/目录变化告警条");
 });
 
-// 共享 TSX 轻量渲染测试夹具（供 LP-0745 / LP-0746 / LP-0747 / LP-0749 / LP-0750 / LP-0751 / LP-0776 共用）
+let _cachedMediaLightboxExports = null;
+let _cachedMediaLightboxMtime = -1;
+
+// 共享 TSX 轻量渲染测试夹具（供 LP-0745 / LP-0746 / LP-0747 / LP-0749 / LP-0750 / LP-0751 / LP-0776 / UIP-0308 等共用）
+// 改用 oxc-parser AST 精准剥离 import/export、按 mtime 缓存转译产物并直接引用 activeMediaRegistry 真实常量（消除硬编码漂移）。
 async function createTsxHarness(fileName, exportNames, extraScope = {}) {
-  const { transformWithOxc } = await import("vite");
   const filePath = path.join(READER_DIR, fileName);
-  const src = readFileSync(filePath, "utf8");
-  const transformed = await transformWithOxc(src, filePath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "__h", pragmaFrag: "__Frag" },
-  });
-  const bodyCode = transformed.code
-    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
-    .replace(/^\s*export\s*\{[\s\S]*?\}(?:\s*from\s*["'][^"']+["'])?;\s*$/gm, "")
-    .replace(/\bexport\s+(?=async\s+function|function|const)\b/g, "");
+  const bodyCode = await compileTsxBodyCached(filePath);
 
   const runtime = createMiniHooksRuntime();
-  const { hooks, flushEffects, unmount } = runtime;
+  const { hooks, flushEffects, unmount, isDirty } = runtime;
   const Frag = Symbol("Fragment");
   const stub = name => {
     const fn = props => ({ type: name, props });
@@ -3819,9 +4493,15 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
   const formatMod = await importWorkspaceModule("assets/harness/format.js");
   let sharedMediaDialogs = null;
   if (fileName !== "MediaLightboxDialogs.tsx") {
-    sharedMediaDialogs = (
-      await createTsxHarness("MediaLightboxDialogs.tsx", ["FileVideoControlsBar", "probeWorkspaceMediaHead", "startMediaPlayback", "UnavailableFileCard"])
-    ).exports;
+    const dialogsPath = path.join(READER_DIR, "MediaLightboxDialogs.tsx");
+    const dialogsMtime = statSync(dialogsPath).mtimeMs;
+    if (!_cachedMediaLightboxExports || _cachedMediaLightboxMtime !== dialogsMtime) {
+      _cachedMediaLightboxExports = (
+        await createTsxHarness("MediaLightboxDialogs.tsx", ["FileVideoControlsBar", "probeWorkspaceMediaHead", "startMediaPlayback", "UnavailableFileCard"])
+      ).exports;
+      _cachedMediaLightboxMtime = dialogsMtime;
+    }
+    sharedMediaDialogs = _cachedMediaLightboxExports;
   }
   const baseScope = {
     window: fakeWindow,
@@ -3842,9 +4522,9 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     formatMediaTime: formatMod.formatMediaTime,
     formatDiffLineRangeLabel: (start, end) => (start === end ? `L${start}` : `L${start}-L${end}`),
     formatChangeByteSize,
-    IMAGE_PREVIEW_LOAD_DELAY_MS: 200,
-    MEDIA_LOAD_TIMEOUT_MS: 15000,
-    VIDEO_PREVIEW_LOADING_DELAY_MS: 180,
+    IMAGE_PREVIEW_LOAD_DELAY_MS: mediaRegistryMod.IMAGE_PREVIEW_LOAD_DELAY_MS,
+    MEDIA_LOAD_TIMEOUT_MS: mediaRegistryMod.MEDIA_LOAD_TIMEOUT_MS,
+    VIDEO_PREVIEW_LOADING_DELAY_MS: mediaRegistryMod.VIDEO_PREVIEW_LOADING_DELAY_MS,
     activeMediaDialogClosers: new Set(),
     closeActiveMediaPreviews: () => {},
     releaseVideoElement: el => {
@@ -3914,7 +4594,7 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     runtime.resetIndices();
     return expand(loaded[name](props));
   };
-  return { exports: loaded, render, flushEffects, unmount, find, findAll, textOf };
+  return { exports: loaded, render, flushEffects, unmount, find, findAll, textOf, isDirty };
 }
 
 function makeFakeMediaElement(tagName = "video") {
@@ -4325,11 +5005,7 @@ test("[LP-0749] 视频进度条 pointercancel/blur 复位 seeking、原生 play 
   vNode.props.onStalled({ currentTarget: fakeVideo });
   t.mock.timers.tick(16_000);
   tree = harness.render("FileVideoPreviewer", props);
-  assert.equal(
-    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
-    false,
-    "readyState >= 3 时 stalled 不得触发 15s 超时报错",
-  );
+  assertVideoErrorHidden(harness, tree, "readyState >= 3 时 stalled 不得触发 15s 超时报错");
 
   fakeVideo.paused = true;
   fakeVideo.readyState = 1;
@@ -4337,11 +5013,7 @@ test("[LP-0749] 视频进度条 pointercancel/blur 复位 seeking、原生 play 
   harness.find(tree, n => n.type === "video").props.onStalled({ currentTarget: fakeVideo });
   t.mock.timers.tick(16_000);
   tree = harness.render("FileVideoPreviewer", props);
-  assert.equal(
-    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
-    false,
-    "暂停态触发 waiting/stalled 不得在 15s 后误报超时",
-  );
+  assertVideoErrorHidden(harness, tree, "暂停态触发 waiting/stalled 不得在 15s 后误报超时");
   harness.unmount();
 });
 
@@ -4349,7 +5021,8 @@ test("[LP-0750] 视频 pause 记进度、timeupdate(readyState>=3) 清残留缓�
   // 旧用例来源：scripts/workspace-tabs.test.mjs:4951-5015、assets/harness/file-preview.js:1100-1128
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async () => ({ status: 401, ok: false });
+  let headStatus = 500;
+  globalThis.fetch = async () => ({ status: headStatus, ok: false });
   t.after(() => {
     globalThis.fetch = origFetch;
   });
@@ -4373,33 +5046,43 @@ test("[LP-0750] 视频 pause 记进度、timeupdate(readyState>=3) 清残留缓�
   harness.find(tree, n => n.type === "video").props.onTimeUpdate({ currentTarget: fakeVideo });
   t.mock.timers.tick(15_500);
   tree = harness.render("FileVideoPreviewer", props);
-  assert.equal(
-    String(harness.find(tree, n => String(n.props?.className ?? "").includes("file-video-error")).props.className).includes("is-visible"),
-    false,
-    "timeupdate(readyState>=3) 清除缓冲定时器后不得遗留 15s 超时报错",
-  );
+  assertVideoErrorHidden(harness, tree, "timeupdate(readyState>=3) 清除缓冲定时器后不得遗留 15s 超时报错");
 
   // 2) onPause 保存当前播放进度（即使未再次触发 timeupdate）
   fakeVideo.currentTime = 19.2;
   fakeVideo.readyState = 3;
   fakeVideo.paused = true;
   harness.find(tree, n => n.type === "video").props.onPause({ currentTarget: fakeVideo });
+  const remountVideoAndLoadMetadata = () => {
+    fakeVideo.readyState = 0;
+    fakeVideo.currentTime = 0;
+    tree = harness.render("FileVideoPreviewer", { ...props, visible: false });
+    harness.flushEffects();
+    tree = harness.render("FileVideoPreviewer", props);
+    harness.find(tree, n => n.type === "video").props.ref.current = fakeVideo;
+    harness.flushEffects();
+    fakeVideo.duration = 60;
+    harness.find(tree, n => n.type === "video").props.onLoadedMetadata({ currentTarget: fakeVideo });
+  };
   // 模拟隐藏重挂：suspendSource 时若 currentTime 已归零，之前 onPause 记住的 19.2 仍须保留并在 loadedmetadata 恢复
-  fakeVideo.readyState = 0;
-  fakeVideo.currentTime = 0;
-  tree = harness.render("FileVideoPreviewer", { ...props, visible: false });
-  harness.flushEffects();
-  tree = harness.render("FileVideoPreviewer", props);
-  harness.find(tree, n => n.type === "video").props.ref.current = fakeVideo;
-  harness.flushEffects();
-  fakeVideo.duration = 60;
-  harness.find(tree, n => n.type === "video").props.onLoadedMetadata({ currentTarget: fakeVideo });
+  remountVideoAndLoadMetadata();
   assert.equal(fakeVideo.currentTime, 19.2, "onPause 必须记录 currentTime 以便恢复播放位置");
 
-  // 3) onError 记进度 + HEAD 401 通知外层 onInvalidate(401)
+  // 3) onError 记进度（非 401 探活失败后隐藏重挂恢复 22.4s）+ HEAD 401 通知外层 onInvalidate(401) 并卸载媒体源
   fakeVideo.src = resource;
   fakeVideo.readyState = 2;
   fakeVideo.currentTime = 22.4;
+  fakeVideo.error = { code: 2 };
+  harness.find(tree, n => n.type === "video").props.onError({ currentTarget: fakeVideo });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(invalidated, [], "非 401 错误不得误触发 onInvalidate");
+  remountVideoAndLoadMetadata();
+  assert.equal(fakeVideo.currentTime, 22.4, "onError 必须先记录 currentTime 以便重挂恢复播放位置");
+
+  headStatus = 401;
+  fakeVideo.src = resource;
+  fakeVideo.readyState = 2;
+  fakeVideo.currentTime = 25.6;
   fakeVideo.error = { code: 2 };
   harness.find(tree, n => n.type === "video").props.onError({ currentTarget: fakeVideo });
   await new Promise(resolve => setImmediate(resolve));
@@ -4534,13 +5217,7 @@ async function createFilesTreeTestHarness(controllerMod) {
     ...helpersMod,
     ...controllerMod,
     ...listPartsHarness.exports,
-    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
-    FileIcon: Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" }),
-    useVirtualizer: ({ count }) => ({
-      getTotalSize: () => count * 30,
-      getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
-      measureElement: () => {},
-    }),
+    ...createReaderListStubGlobals(),
   });
 }
 
@@ -4987,9 +5664,13 @@ test("[LP-0767] 文件树 unsupported 项不绑上下文菜单及展开未加载
     assert.equal(failedState.errors.broken, "目录拒绝访问", "懒加载失败须记录目录错误文案");
 
     // WorkspaceReader.tsx 展开目录必须触发 loadWorkspaceDirectoryChildren 且单文件 <= 900 行
-    const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
-    assert.ok(readerSrc.split("\n").length <= 900, `WorkspaceReader.tsx 行数必须 <= 900，实际 ${readerSrc.split("\n").length}`);
-    assert.match(readerSrc, /loadWorkspaceDirectoryChildren/, "WorkspaceReader.toggleDirInScope 展开目录须触发子目录懒加载");
+    const readerFile = parseSourceAst(path.join(READER_DIR, "WorkspaceReader.tsx"));
+    assert.ok(readerFile.lineCount <= 900, `WorkspaceReader.tsx 行数必须 <= 900，实际 ${readerFile.lineCount}`);
+    const toggleDirInit = findNamedFnOrVar(readerFile.program, "toggleDirInScope");
+    assert.ok(
+      toggleDirInit && hasAstNode(toggleDirInit, n => n.type === "CallExpression" && n.callee?.name === "loadWorkspaceDirectoryChildren"),
+      "WorkspaceReader.toggleDirInScope 展开目录须触发子目录懒加载",
+    );
   } finally {
     controller.dispose();
   }
@@ -5822,17 +6503,7 @@ async function createMobileOverlayHarness(extraScope = {}) {
 // 搬运旧用例：ref/scripts/conversation-pane-parity-subagents.test.mjs:544-1080 (Suite-13)
 test("[LP-0330] 手机端子智能体 H1→H2→H3 多层栈回退/前进、退场期 elvesSubagentsView 重进与窄转宽卸载释放覆盖锁", async () => {
   const modelsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerInteractionModels.ts");
-  const hooksH = await createTsxHarness(
-    "useReaderHooks.ts",
-    ["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab", "resolveMobileReaderRootRouteKind"],
-    {
-      useLayoutEffect: () => {},
-      createPanelPushController: () => ({}),
-      createReaderResizeSessionController: () => ({}),
-      useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
-      ...readerStoreMod,
-    },
-  );
+  const hooksH = await createReaderHooksHarness(["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab", "resolveMobileReaderRootRouteKind"]);
   const hooksMod = hooksH.exports;
   assert.equal(typeof hooksMod.resolveMobileReaderStack, "function", "useReaderHooks 须导出 resolveMobileReaderStack");
   assert.equal(typeof hooksMod.resolveMobileReaderBackTargetTab, "function", "useReaderHooks 须导出 resolveMobileReaderBackTargetTab");
@@ -6029,7 +6700,6 @@ test("[LP-0330] 手机端子智能体 H1→H2→H3 多层栈回退/前进、退�
 test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项目与侧边/跨项目来源并派发 elves-open-local-file", async () => {
   const readerHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
   const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
-  const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
   const dispatched = [];
   const fakeWin = {
     addEventListener() {},
@@ -6040,59 +6710,48 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     },
   };
   const h = await createTsxHarness("ReaderContentViews.tsx", ["FileDetailView"], {
+    ...readerStoreMod,
+    ...readerHelpersMod,
+    ...readerCtrlMod,
+    ...createStubComponents([
+      "Segmented",
+      "FileIcon",
+      "MarkdownView",
+      "FileEntryTrailingMeta",
+      "ArchiveHeaderActions",
+      "ArchiveHeaderMeta",
+      "ArchiveTreePreviewer",
+      "ImageFilePreviewer",
+      "MediaFilePreviewer",
+      "RichDocumentHeaderActions",
+      "RichDocumentHeaderMeta",
+      "RichDocumentPreviewer",
+      "SpreadsheetPreviewer",
+      "DirectoryPreviewBody",
+      "TabSearchD1Layer",
+      "MatchTickRail",
+    ]),
+    ...createNoopFunctions(["useLayoutEffect", "applyTextWindowLayoutSync", "maybeAutofillShortTextViewport"]),
     window: fakeWin,
-    useLayoutEffect: () => {},
-    Segmented: stub("Segmented"),
-    FileIcon: stub("FileIcon"),
-    MarkdownView: stub("MarkdownView"),
-    FileEntryTrailingMeta: stub("FileEntryTrailingMeta"),
-    ArchiveHeaderActions: stub("ArchiveHeaderActions"),
-    ArchiveHeaderMeta: stub("ArchiveHeaderMeta"),
-    ArchiveTreePreviewer: stub("ArchiveTreePreviewer"),
-    ImageFilePreviewer: stub("ImageFilePreviewer"),
-    MediaFilePreviewer: stub("MediaFilePreviewer"),
-    RichDocumentHeaderActions: stub("RichDocumentHeaderActions"),
-    RichDocumentHeaderMeta: stub("RichDocumentHeaderMeta"),
-    RichDocumentPreviewer: stub("RichDocumentPreviewer"),
-    SpreadsheetPreviewer: stub("SpreadsheetPreviewer"),
     copyClipboardText: () => Promise.resolve(),
     useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [], measure() {}, measureElement() {}, scrollToIndex() {} }),
     buildFileCodeHighlightKey: () => "",
     createFileCodeHighlightDriver: () => ({ subscribe: () => () => {}, sync() {} }),
     getHighlightedLineTokens: () => null,
     useTextIndex: () => ({ length: 0, widest: 0, pending: false, get: () => "" }),
-    PREVIEW_CONTROLS_SHELL_STYLE: readerCtrlMod.PREVIEW_CONTROLS_SHELL_STYLE,
-    invalidateWorkspaceFilePreview: readerCtrlMod.invalidateWorkspaceFilePreview,
-    parseFileWindowRequestError: readerCtrlMod.parseFileWindowRequestError,
-    resolveFileWindowBannerState: readerCtrlMod.resolveFileWindowBannerState,
     extractCodeSelectionQuote: () => null,
     TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX: 240,
-    applyTextWindowLayoutSync: () => {},
     executeTextWindowAutoLoad: () => false,
-    maybeAutofillShortTextViewport: () => {},
     useRestoredScrollTop: () => ({ ref: { current: null }, handleScroll() {} }),
     computeArchiveHeaderState: () => null,
     computeRichDocumentHeaderState: () => null,
-    computeTextWindowNavigation: readerStoreMod.computeTextWindowNavigation,
-    displayWorkspaceName: readerStoreMod.displayWorkspaceName,
-    displayWorkspacePath: readerStoreMod.displayWorkspacePath,
-    resolveRelativeFileLink: readerStoreMod.resolveRelativeFileLink,
-    computeTextWindowAutoLoadDirection: readerHelpersMod.computeTextWindowAutoLoadDirection,
-    deriveFileDetailViewMeta: readerHelpersMod.deriveFileDetailViewMeta,
-    getParentDirectoryPath: readerHelpersMod.getParentDirectoryPath,
-    markTabManualViewModePreference: readerHelpersMod.markTabManualViewModePreference,
-    resolveDirectoryPreviewTarget: readerHelpersMod.resolveDirectoryPreviewTarget,
-    sortDirectoryPreviewEntries: readerHelpersMod.sortDirectoryPreviewEntries,
     createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
     useFileLineHeight: () => 20,
-    DirectoryPreviewBody: stub("DirectoryPreviewBody"),
     computeVirtualSourceHeightPx: h => h + 16,
     computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
     isVirtualSourceHeightCapped: () => false,
     mapDomScrollTopToVirtual: top => top,
     useTabSearchStore: { getState: () => ({ stepMatch: () => {} }) },
-    TabSearchD1Layer: stub("TabSearchD1Layer"),
-    MatchTickRail: stub("MatchTickRail"),
     useFileDetailTabSearch: () => ({
       isSearching: false,
       canSearch: false,
@@ -7259,27 +7918,52 @@ test("[LP-0068] 审批无变化去重与侧边隔离、侧边九状态原生执�
 });
 
 test("[LP-0186/0304/0767/0821/0187/0676/0268/0404/0763/0764/0364/0753/0194] Wave4 G4-A 租约撤销、错误透传、白名单、图标盒与断线联动", async () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const readerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
-  const contentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderContentViews.tsx"), "utf8");
+  const rootAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx")).program;
+  const readerFile = parseSourceAst(path.join(READER_DIR, "WorkspaceReader.tsx"));
+  const contentAst = parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx")).program;
 
   // 1) LP-0186 / LP-0304 / LP-0767: WorkspaceReader 与 WorkspaceRootApp 透传 onOpenBrowser / onRevealInFolder / resolveAbsolutePath
-  assert.match(readerSrc, /onOpenBrowser=\{onOpenBrowser\}/, "WorkspaceReader 须向 ReaderFileContextMenu 透传 onOpenBrowser");
-  assert.match(
-    rootSrc,
-    /onOpenBrowser:\s*isDesktopClient\s*\|\|\s*isAndroidContainer\s*\?\s*target\s*=>/,
+  assert.ok(
+    hasAstNode(readerFile.program, n => n.type === "JSXAttribute" && n.name?.name === "onOpenBrowser" && n.value?.expression?.name === "onOpenBrowser"),
+    "WorkspaceReader 须向 ReaderFileContextMenu 透传 onOpenBrowser",
+  );
+  const openBrowserProp = findAstNodes(rootAst, n => {
+    const p = getObjectProp(n, "onOpenBrowser");
+    return p?.value?.type === "ConditionalExpression";
+  }).map(n => getObjectProp(n, "onOpenBrowser"))[0];
+  assert.ok(
+    openBrowserProp &&
+      hasAstNode(openBrowserProp.value.test, x => x.type === "Identifier" && x.name === "isDesktopClient") &&
+      hasAstNode(openBrowserProp.value.test, x => x.type === "Identifier" && x.name === "isAndroidContainer"),
     "WorkspaceRootApp 须仅在桌面端或 Android 容器下向 WorkspaceReader 透传 onOpenBrowser",
   );
-  assert.match(rootSrc, /onRevealInFolder:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onRevealInFolder");
-  assert.match(rootSrc, /resolveAbsolutePath:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 resolveAbsolutePath");
+  for (const propName of ["onRevealInFolder", "resolveAbsolutePath"]) {
+    assert.ok(
+      hasAstNode(rootAst, n => {
+        const p = getObjectProp(n, propName);
+        return p?.value?.type === "ArrowFunctionExpression" || p?.value?.type === "FunctionExpression";
+      }),
+      `WorkspaceRootApp 须向 WorkspaceReader 透传 ${propName}`,
+    );
+  }
 
   // 2) LP-0187 & 2026-12-20: HtmlPreviewView 切换「源码」时须在同一个标签内原地切换并清空 htmlPreviewData 触发撤销预览租约
-  assert.match(
-    readerSrc,
-    /switchHtmlTabToSource[\s\S]{0,420}htmlPreviewData:\s*null/,
+  const switchFn = findNamedFnOrVar(readerFile.program, "switchHtmlTabToSource");
+  assert.ok(
+    switchFn &&
+      hasAstNode(switchFn, n => {
+        const p = getObjectProp(n, "htmlPreviewData");
+        return p?.value?.type === "Literal" && p.value.value === null;
+      }),
     "WorkspaceReader switchHtmlTabToSource 须清空 htmlPreviewData 触发撤销预览租约",
   );
-  assert.match(readerSrc, /onSwitchToSource=\{switchHtmlTabToSource\}/, "WorkspaceReader 须将 switchHtmlTabToSource 传给桌面 HTML 保活层");
+  assert.ok(
+    hasAstNode(
+      readerFile.program,
+      n => n.type === "JSXAttribute" && n.name?.name === "onSwitchToSource" && n.value?.expression?.name === "switchHtmlTabToSource",
+    ),
+    "WorkspaceReader 须将 switchHtmlTabToSource 传给桌面 HTML 保活层",
+  );
 
   // 4) LP-0676: loadOpenInTargets 须按 applicationIds 白名单过滤未知目标并去重
   const store676 = createReaderStore({ storage: null });
@@ -7331,21 +8015,36 @@ test("[LP-0186/0304/0767/0821/0187/0676/0268/0404/0763/0764/0364/0753/0194] Wave
   assert.equal(dialogH.textOf(textNode), "BIN");
 
   // 7) LP-0753: FileDetailView Markdown 灯箱须透传 returnFocusTo={markdownLightbox.trigger}
-  assert.match(contentSrc, /returnFocusTo=\{markdownLightbox\.trigger\}/, "FileDetailView SharedImageLightbox 须透传 returnFocusTo 归还焦点");
+  assert.ok(
+    hasAstNode(
+      contentAst,
+      n =>
+        n.type === "JSXOpeningElement" &&
+        jsxNameOf(n) === "SharedImageLightbox" &&
+        getJsxAttr(n, "returnFocusTo")?.value?.expression?.property?.name === "trigger",
+    ),
+    "FileDetailView SharedImageLightbox 须透传 returnFocusTo 归还焦点",
+  );
 
   // 8) LP-0194: WorkspaceRootApp 须向 WorkspaceReader 透传 sideMenuConnected: transportConnected
-  assert.match(rootSrc, /sideMenuConnected:\s*transportConnected/, "WorkspaceRootApp 须透传 sideMenuConnected 以在断线时隐藏停止按钮并切换最近输出");
+  assert.ok(
+    hasAstNode(rootAst, n => {
+      const p = getObjectProp(n, "sideMenuConnected");
+      return p?.value?.type === "Identifier" && p.value.name === "transportConnected";
+    }),
+    "WorkspaceRootApp 须透传 sideMenuConnected 以在断线时隐藏停止按钮并切换最近输出",
+  );
 });
 
 test("[LP-0763/0284/0653/0773/0774/0778/0779/0788/0789/0260] Wave4 G4-B 变更差异、标签栏、引用定位与日期选择器边界", async () => {
   const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
   const interactionMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerInteractionModels.ts");
   const projMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
-  const tabBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderTabBar.tsx"), "utf8");
-  const diffViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/DiffDetailView.tsx"), "utf8");
-  const dtSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"), "utf8");
-  const actSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const tabBarFile = parseSourceAst(path.join(READER_DIR, "ReaderTabBar.tsx"));
+  const diffViewAst = parseSourceAst(path.join(READER_DIR, "DiffDetailView.tsx")).program;
+  const dtFile = parseSourceAst(path.join(REPO_ROOT, "packages/elves-ui/src/components/DateTimePicker.tsx"));
+  const actAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx")).program;
+  const rootAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx")).program;
 
   // 1) LP-0763: formatWorkspaceFileRequestError 将裸 HTTP 500 / 409 映射为旧版中文契约文案
   assert.equal(readerCtrlMod.formatWorkspaceFileRequestError(Object.assign(new Error("HTTP 500"), { status: 500 })), "读取失败（HTTP 500）");
@@ -7407,13 +8106,34 @@ test("[LP-0763/0284/0653/0773/0774/0778/0779/0788/0789/0260] Wave4 G4-B 变更�
   );
 
   // 4) LP-0774: DiffDetailView 绑定内层实际滚动容器而非外层 section
-  assert.match(diffViewSrc, /onScrollerRef=\{setDiffScrollerEl\}/, "DiffDetailView 须将 VirtualizedDiffView 内层滚动容器接入控制栏收起控制器");
+  assert.ok(
+    hasAstNode(diffViewAst, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "VirtualizedDiffView" && Boolean(getJsxAttr(n, "onScrollerRef"))),
+    "DiffDetailView 须将 VirtualizedDiffView 内层滚动容器接入控制栏收起控制器",
+  );
 
   // 5) LP-0778/0779: WorkspaceRootApp 透传 reader.changesCache 共享同一缓存实例
-  assert.match(rootSrc, /changesCache:\s*reader\.changesCache/, "WorkspaceRootApp 须向 WorkspaceReader 透传共享 changesCache");
+  assert.ok(
+    hasAstNode(rootAst, n => {
+      const p = getObjectProp(n, "changesCache");
+      return p?.value?.type === "MemberExpression" && p.value.property?.name === "changesCache";
+    }),
+    "WorkspaceRootApp 须向 WorkspaceReader 透传共享 changesCache",
+  );
 
   // 6) LP-0788: ReaderTabBar 右键菜单 aria-label 为 `<文件名>标签页操作`
-  assert.match(tabBarSrc, /`\$\{contextTabLabel\}标签页操作`/, "ReaderTabBar 右键菜单 ariaLabel 须按目标标签名生成「<标签名>标签页操作」");
+  const tabMenuOpening = findAstNodes(tabBarFile.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "ContextMenu")[0];
+  const tabMenuAriaExpr = getJsxAttr(tabMenuOpening, "ariaLabel")?.value?.expression;
+  assert.ok(
+    tabMenuOpening &&
+      hasAstNode(
+        tabMenuAriaExpr,
+        n =>
+          n.type === "TemplateLiteral" &&
+          (n.quasis ?? []).some(q => (q.value?.cooked ?? q.value?.raw ?? "").includes("标签页操作")) &&
+          (n.expressions ?? []).some(expr => getMemberPath(unwrapTsExpr(expr)) === "contextTabLabel"),
+      ),
+    "ReaderTabBar 右键菜单 ariaLabel 须按目标标签名生成「<标签名>标签页操作」",
+  );
 
   // 7) LP-0789: focusWorkspaceReaderToggle 跳过过渡期临时 pinned 按钮，避免退场后焦点落回 BODY
   const focused = [];
@@ -7437,13 +8157,26 @@ test("[LP-0763/0284/0653/0773/0774/0778/0779/0788/0789/0260] Wave4 G4-B 变更�
   assert.deepEqual(focused, ["permanent"]);
 
   // 8) LP-0653: ActivityGroup 标注 data-activity-item-ids 供折叠命令引用展开定位
-  assert.match(actSrc, /data-activity-item-ids=/, "ActivityGroup/CommandGroupBlock 须标注 data-activity-item-ids");
+  assert.ok(
+    hasAstNode(actAst, n => n.type === "JSXAttribute" && n.name?.name === "data-activity-item-ids"),
+    "ActivityGroup/CommandGroupBlock 须标注 data-activity-item-ids",
+  );
 
   // 9) LP-0260: DateTimePicker 展开浮层时若存在 preserveInvalidInputRef 且值为空则保留用户原文
-  assert.match(
-    dtSrc,
-    /preserveInvalidInputRef\.current\s*&&\s*currentValueMs\s*===\s*null[\s\S]{0,160}syncedInputText/,
-    "DateTimePicker 打开浮层须保留非法原文",
+  const preserveInvalidInit = findNamedFnOrVar(dtFile.program, "preserveInvalid");
+  assert.ok(
+    preserveInvalidInit?.type === "LogicalExpression" &&
+      preserveInvalidInit.operator === "&&" &&
+      astNodeText(dtFile.source, preserveInvalidInit.left) === "preserveInvalidInputRef.current" &&
+      astNodeText(dtFile.source, preserveInvalidInit.right) === "currentValueMs === null",
+    "DateTimePicker 打开浮层须以 preserveInvalidInputRef && currentValueMs === null 保留非法原文",
+  );
+  const syncedTextInit = findNamedFnOrVar(dtFile.program, "syncedInputText");
+  assert.ok(
+    syncedTextInit?.type === "ConditionalExpression" &&
+      hasAstNode(syncedTextInit.test, n => n.type === "Identifier" && n.name === "preserveInvalid") &&
+      syncedTextInit.consequent?.name === "inputText",
+    "DateTimePicker syncedInputText 须在 preserveInvalid 为真时保留 inputText",
   );
 
   // 10) LP-0778 补强: 非 2xx 非 JSON 响应映射为「无法读取服务响应（HTTP 502）」
@@ -7457,22 +8190,43 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
   const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
   const relMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/relatedOperationController.ts");
   const readerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
-  const sideMenuSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
-  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
-  const sidebarCtrlSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/sidebarController.ts"), "utf8");
-  const mobileScreenSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/MobileScreen.tsx"), "utf8");
-  const overlaySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8");
+  const sideMenuAst = parseSourceAst(path.join(READER_DIR, "SideSessionMenu.tsx")).program;
+  const runtimeAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts")).program;
+  const rootAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx")).program;
+  const sideViewAst = parseSourceAst(path.join(READER_DIR, "SideSessionView.tsx")).program;
+  const sideBindingsAst = parseSourceAst(path.join(READER_DIR, "useSideSessionBindings.ts")).program;
+  const sidebarCtrlAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/sidebarController.ts")).program;
+  const mobileScreenAst = parseSourceAst(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/MobileScreen.tsx")).program;
+  const overlayAst = parseSourceAst(path.join(READER_DIR, "MobileReaderOverlay.tsx")).program;
 
   // 1) LP-0021: SideSessionMenu 后台任务轮询返回同任务签名新数组时不得重置 sampledAtMs
-  assert.match(sideMenuSrc, /runningSig/, "SideSessionMenu 须按运行任务签名判定是否重置 sampledAtMs");
+  assert.ok(
+    hasAstNode(sideMenuAst, n => n.type === "Identifier" && n.name === "runningSig") &&
+      hasAstNode(
+        sideMenuAst,
+        n =>
+          n.type === "IfStatement" &&
+          n.test?.name === "bgBasisChanged" &&
+          hasAstNode(n.consequent, c => c.type === "MemberExpression" && c.property?.name === "sampledAtMs"),
+      ),
+    "SideSessionMenu 须仅在 bgBasisChanged（含运行任务签名变化）时重置 sampledAtMs",
+  );
 
   // 2) LP-0024: 可见跟底侧边会话完成时强制提交 markRead（force: true）
-  assert.match(runtimeSrc, /sideHandle\.reportRead\(\{\s*force:\s*true\s*\}\)/, "useWorkspaceRuntime onMarkVisibleThreadRead 须传 force: true");
+  assert.ok(
+    hasAstNode(runtimeAst, n => {
+      if (n.type !== "CallExpression" || n.callee?.property?.name !== "reportRead") return false;
+      const forceProp = getObjectProp(n.arguments[0], "force");
+      return forceProp?.value?.type === "Literal" && forceProp.value.value === true;
+    }),
+    "useWorkspaceRuntime onMarkVisibleThreadRead 须传 force: true",
+  );
 
   // 3) LP-0027: WorkspaceRootApp 透传 threadMissingChecking 阻断缺失会话后台预热 Skills
-  assert.match(rootSrc, /threadMissingChecking:/, "WorkspaceRootApp 须向 useWorkspaceRootAux 透传 threadMissingChecking");
+  assert.ok(
+    hasAstNode(rootAst, n => Boolean(getObjectProp(n, "threadMissingChecking"))),
+    "WorkspaceRootApp 须向 useWorkspaceRootAux 透传 threadMissingChecking",
+  );
 
   // 4) LP-0029: relatedOperationController 2s 轮询 pending 创建完成时若等待标签存在须允许 allowSelection 原位替换
   let openedPayload = null;
@@ -7513,9 +8267,12 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
   assert.equal(openedPayload?.threadId, "s-29", "隐藏面板等待创建完成须静默替换标签");
   assert.equal(openedPayload?.revealSidePanel, false, "隐藏面板等待创建完成不得自动强弹面板");
 
-  // 5) LP-0135: SideSessionView 接入按父会话身份绑定的本地文件右键菜单（已拆入 useSideSessionBindings.ts）
-  const sideBindingsSrc = readFileSync(path.join(READER_DIR, "useSideSessionBindings.ts"), "utf8");
-  assert.match(`${sideViewSrc}\n${sideBindingsSrc}`, /useSideLocalFileMenu/, "SideSessionView 须接入父会话身份本地文件右键菜单");
+  // 5) LP-0135: SideSessionView 经 useSideSessionBindings 接入父会话身份本地文件右键菜单
+  assert.ok(
+    hasAstNode(sideBindingsAst, n => n.type === "CallExpression" && n.callee?.name === "useSideLocalFileMenu") ||
+      hasAstNode(sideViewAst, n => n.type === "CallExpression" && n.callee?.name === "useSideLocalFileMenu"),
+    "SideSessionView/useSideSessionBindings 须接入父会话身份本地文件右键菜单",
+  );
 
   // 6) LP-0339: 冷却期 inProgress 短快照合并不得截断本地更长的流式内容
   const merged339 = convMod.mergeHistoryItemsWithLive(
@@ -7527,9 +8284,27 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
   assert.equal(merged339.items[0].text, "初始正文-流式更长内容ABC", "inProgress 短快照不得截断本地流式正文");
 
   // 7) LP-0340 / LP-0800: 空明细 [] 清空旧 backgroundTasks 摘要；MobileScreen inert 覆盖 [data-slot="main-navigation"]；详情退回列表归还焦点
-  assert.match(sidebarCtrlSrc, /items\.length === 0[\s\S]{0,80}backgroundTasks:\s*undefined/, "applyThreadBackgroundTasks 空明细须清空旧 backgroundTasks 摘要");
-  assert.match(mobileScreenSrc, /\[data-slot="main-navigation"\]/, 'MobileScreen inert 锁须匹配 [data-slot="main-navigation"]');
-  assert.match(overlaySrc, /listBackButtonRef/, "MobileReaderOverlay 详情层退回列表层须归还焦点到列表返回按钮");
+  assert.ok(
+    hasAstNode(sidebarCtrlAst, n => {
+      if (n.type !== "ConditionalExpression" && n.type !== "IfStatement") return false;
+      const cond = n.test;
+      if (cond?.type !== "BinaryExpression" || cond.operator !== "===" || cond.right?.value !== 0) return false;
+      if (cond.left?.type !== "MemberExpression" || cond.left.property?.name !== "length") return false;
+      return hasAstNode(n, inner => {
+        const p = getObjectProp(inner, "backgroundTasks");
+        return p?.value?.type === "Identifier" && p.value.name === "undefined";
+      });
+    }),
+    "applyThreadBackgroundTasks 空明细须清空旧 backgroundTasks 摘要",
+  );
+  assert.ok(
+    collectStaticStrings(mobileScreenAst).some(s => s.includes('[data-slot="main-navigation"]')),
+    'MobileScreen inert 锁须匹配 [data-slot="main-navigation"]',
+  );
+  assert.ok(
+    hasAstNode(overlayAst, n => n.type === "Identifier" && n.name === "listBackButtonRef"),
+    "MobileReaderOverlay 详情层退回列表层须归还焦点到列表返回按钮",
+  );
 
   // 8) LP-0682: relatedThreads 缺失 threadId 须提示「关联会话返回内容无效」
   const store682 = createReaderStore({ storage: null });
@@ -7549,10 +8324,18 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
   );
 
   // 9) LP-0683: 关闭等待标签须从 sideCreationHandlesRef 移除并刷新关联操作横幅状态
-  assert.match(
-    rootSrc,
-    /handleSideCreationTabClose[\s\S]{0,360}sideCreationHandlesRef\.current\.delete\(requestId\)/,
-    "关闭等待标签须删除句柄以放行主会话横幅",
+  const closeCreationFn = findNamedFnOrVar(rootAst, "handleSideCreationTabClose");
+  assert.ok(
+    closeCreationFn &&
+      hasAstNode(
+        closeCreationFn,
+        n =>
+          n.type === "CallExpression" &&
+          n.callee?.property?.name === "delete" &&
+          n.callee.object?.property?.name === "current" &&
+          n.callee.object.object?.name === "sideCreationHandlesRef",
+      ),
+    "关闭等待标签须从 sideCreationHandlesRef 删除句柄以放行主会话横幅",
   );
 
   // 10) LP-0794: 离线态有缓存/无缓存均产出精确文案
@@ -7607,13 +8390,33 @@ test("[LP-0150] 切主会话 B 时立即中止主会话 A 在途 relatedThreads 
 });
 
 test("[LP-0726] 手机端关联会话返回父主会话失败时向上抛错并保留关联视图供顶栏弹出错误 Toast", () => {
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const fnIdx = rootSrc.indexOf("const handleReturnToParentSession");
+  const rootAst = parseSourceAst(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx")).program;
+  const returnFn = findNamedFnOrVar(rootAst, "handleReturnToParentSession");
+  assert.ok(returnFn, "WorkspaceRootApp 须定义 handleReturnToParentSession");
+  const switchCalls = findAstNodes(returnFn, n => n.type === "CallExpression" && n.callee?.name === "switchSessionView");
+  assert.ok(switchCalls.length > 0, "handleReturnToParentSession 须调用 switchSessionView");
   assert.ok(
-    fnIdx > 0 && rootSrc.slice(fnIdx, fnIdx + 2600).includes("throwOnLoadError: true"),
-    "LP-0726：返回父主会话须启用 throwOnLoadError 向 WorkspaceApp 抛错弹 Toast",
+    switchCalls.every(call => {
+      const prop = getObjectProp(call.arguments[0], "throwOnLoadError");
+      return prop?.value?.type === "Literal" && prop.value.value === true;
+    }),
+    "LP-0726：返回父主会话所有 switchSessionView 分支均须启用 throwOnLoadError: true 向 WorkspaceApp 抛错弹 Toast",
   );
-  assert.match(rootSrc, /if\s*\(params\.throwOnLoadError\s*===\s*true\)\s*throw\s+err/, "LP-0726：runGuardedSessionSwitch 开启 throwOnLoadError 时须重新抛错");
+  const guardedFn = findNamedFnOrVar(rootAst, "runGuardedSessionSwitch");
+  assert.ok(
+    guardedFn &&
+      hasAstNode(
+        guardedFn,
+        n =>
+          n.type === "IfStatement" &&
+          n.test?.type === "BinaryExpression" &&
+          n.test.operator === "===" &&
+          n.test.left?.property?.name === "throwOnLoadError" &&
+          n.test.right?.value === true &&
+          hasAstNode(n.consequent, c => c.type === "ThrowStatement"),
+      ),
+    "LP-0726：runGuardedSessionSwitch 开启 throwOnLoadError 时须重新抛错",
+  );
 });
 
 test("[LP-0772] 展开已有侧边会话聚焦宿主自身 contenteditable 且空面板打开 launcher 后聚焦常驻显隐开关而非临时 pinned 按钮", async () => {
@@ -7680,7 +8483,7 @@ test("[LP-0781] Diff 有缓存遇 500 保留缓存并标「正在显示上次缓
   ctrl781.dispose();
 });
 
-test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchInput 默认保留", async () => {
+test("文件页、变更页及默认 SearchInput 均关闭未聚焦悬停高亮", async () => {
   const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
   const helpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
   const changesModelsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/changesModels.ts");
@@ -7707,13 +8510,7 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
     ...controllerMod,
     ...changesModelsMod,
     ...listPartsHarness.exports,
-    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
-    FileIcon: fileIconStub,
-    useVirtualizer: ({ count }) => ({
-      getTotalSize: () => count * 30,
-      getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
-      measureElement: () => {},
-    }),
+    ...createReaderListStubGlobals(fileIconStub),
   });
 
   const baseTab = {
@@ -7770,16 +8567,11 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
 
   const { createElement, useRef, useState } = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const { transformWithOxc } = await import("vite");
   const { cva } = await import("class-variance-authority");
   const { clsx } = await import("clsx");
   const { twMerge } = await import("tailwind-merge");
   const inputPath = path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx");
-  const inputTransformed = await transformWithOxc(readFileSync(inputPath, "utf8"), inputPath, {
-    lang: "tsx",
-    jsx: { runtime: "classic", pragma: "createElement", pragmaFrag: "Fragment" },
-  });
-  const inputCode = inputTransformed.code.replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "").replace(/\bexport\s+(?=(?:const|function)\s)/g, "");
+  const inputCode = await compileTsxBodyCached(inputPath, { pragma: "createElement", pragmaFrag: "Fragment" });
   const { SearchInput } = new Function("createElement", "Fragment", "useRef", "useState", "cva", "cn", `${inputCode}\nreturn { SearchInput };`)(
     createElement,
     Symbol.for("react.fragment"),
@@ -7796,13 +8588,7 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
 });
 
 test("手机端阅读器返回路径严格记忆真实打开来源：会话直达覆盖残留旧列表与复用文件、列表进入回对应列表、防环及父标签失效回会话", async () => {
-  const hooksH = await createTsxHarness("useReaderHooks.ts", ["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab"], {
-    useLayoutEffect: () => {},
-    createPanelPushController: () => ({}),
-    createReaderResizeSessionController: () => ({}),
-    useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
-    ...readerStoreMod,
-  });
+  const hooksH = await createReaderHooksHarness(["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab"]);
   const { resolveMobileReaderStack } = hooksH.exports;
   const scopeKey = "thread:mobile-origin";
   const store = readerStoreMod.createReaderStore();
@@ -8161,22 +8947,15 @@ test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签�
     { id: "tab-files", kind: "files", title: "文件" },
   ];
   const renderTabBar = () =>
-    tabBarH.render("ReaderTabBar", {
-      scopeKey: "thread:antigravity-main",
-      tabs,
-      activeTabId: "tab-agy-temp",
-      tabBarScrollLeft: 0,
-      panelOpen: true,
-      onSelectTab: () => {},
-      onCloseTab: () => {},
-      onCloseOtherTabs: () => {},
-      onCloseTabsToLeft: () => {},
-      onCloseTabsToRight: () => {},
-      onCloseAllTabs: () => {},
-      onHidePanel: () => {},
-      onScrollLeftChange: () => {},
-      onPersistSideThread: side => tabPersistCalls.push(side.threadId),
-    });
+    tabBarH.render(
+      "ReaderTabBar",
+      buildReaderTabBarBaseProps({
+        scopeKey: "thread:antigravity-main",
+        tabs,
+        activeTabId: "tab-agy-temp",
+        onPersistSideThread: side => tabPersistCalls.push(side.threadId),
+      }),
+    );
 
   let barTree = renderTabBar();
   const tabContainers = tabBarH.findAll(barTree, n => typeof n.props?.onContextMenu === "function");
@@ -8340,36 +9119,72 @@ test("S2 handover seedCreatedThreadRelatedSnapshot 命中当前 relatedScope、�
 });
 
 test("侧边会话 hover 高亮零闪烁守卫：移除菜单条目与状态徽章原生 title、增量局部元数据保活能力位、虚拟锚点幂等复用", async () => {
-  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
-  const sideMenuPartsSrc = readFileSync(path.join(READER_DIR, "SideSessionMenuParts.tsx"), "utf8");
-  const sideMenuBgSrc = readFileSync(path.join(READER_DIR, "SideSessionMenuBackgroundSection.tsx"), "utf8");
-  const sideMenuHooksSrc = readFileSync(path.join(READER_DIR, "sideSessionMenuHooks.ts"), "utf8");
+  const sideMenuAst = parseSourceAst(path.join(READER_DIR, "SideSessionMenu.tsx")).program;
+  const sideMenuBgAst = parseSourceAst(path.join(READER_DIR, "SideSessionMenuBackgroundSection.tsx")).program;
+  const sideMenuHooksFile = parseSourceAst(path.join(READER_DIR, "sideSessionMenuHooks.ts"));
 
-  // 1) 侧边会话行与状态徽章不得向 DOM 渲染原生 title（杜绝 Windows WebView2 原生 Tooltip 弹窗触发 WM_MOUSELEAVE 双闪烁），无障碍保留 aria-label
-  const sideThreadStart = sideMenuSrc.indexOf("sideThreads.map");
-  const sideThreadBlock = sideMenuSrc.slice(sideThreadStart, sideMenuSrc.indexOf("</section>", sideThreadStart));
-  assert.ok(sideThreadStart > 0 && sideThreadBlock.length > 0, "须定位到侧边会话列表渲染块");
-  assert.match(sideThreadBlock, /aria-label=/, "侧边会话菜单行必须保留 aria-label 无障碍名称");
-  assert.doesNotMatch(sideThreadBlock, /\btitle=\{/, "侧边会话菜单行严禁设置原生 title 悬停提示，防止 WebView2 原生气泡打断 hover 高亮造成双闪");
-
-  const statusMarkStart = sideMenuPartsSrc.indexOf("export function SideSessionStatusMark");
-  const statusMarkEnd = sideMenuPartsSrc.indexOf("export interface SideSessionMenuSideContextProps", statusMarkStart);
-  const statusMarkBlock = sideMenuPartsSrc.slice(statusMarkStart, statusMarkEnd);
-  assert.ok(statusMarkStart > 0 && statusMarkBlock.length > 0, "须定位到 SideSessionStatusMark");
-  assert.doesNotMatch(statusMarkBlock, /\btitle=\{/, "SideSessionStatusMark 状态徽章严禁设置原生 title，保留 role=img 与 aria-label");
-  assert.match(
-    sideMenuPartsSrc,
-    /const SIDE_STATUS_SLOT_CLASS = "inline-flex h-\[14px\] w-\[14px\] shrink-0 items-center justify-center";/,
-    "侧边会话状态图标须统一使用 14×14px 居中槽位",
+  // 1) 侧边会话行与运行中子智能体/后台任务名称不得向 DOM 渲染原生 title（杜绝 WebView2 原生 Tooltip 弹窗打断 hover 高亮），保留无障碍 aria-label
+  const sideThreadMap = findAstNodes(
+    sideMenuAst,
+    n => n.type === "CallExpression" && n.callee?.property?.name === "map" && n.callee?.object?.name === "sideThreads",
+  )[0];
+  assert.ok(sideThreadMap, "须定位到 sideThreads.map 渲染块");
+  assert.ok(
+    hasAstNode(sideThreadMap, n => n.type === "JSXAttribute" && n.name?.name === "aria-label"),
+    "侧边会话菜单行必须保留 aria-label 无障碍名称",
   );
-  assert.equal((statusMarkBlock.match(/SIDE_STATUS_SLOT_CLASS/g) ?? []).length, 4, "unread、active、图标态与圆点兜底 4 条分支须全部复用 14×14px 居中槽位");
+  assert.equal(
+    hasAstNode(sideThreadMap, n => n.type === "JSXAttribute" && n.name?.name === "title"),
+    false,
+    "侧边会话菜单行严禁设置原生 title 悬停提示，防止 WebView2 原生气泡打断 hover 高亮造成双闪",
+  );
 
-  // 运行中子智能体名称与后台任务名称同步移除原生 title（保留 LP-0769 时间节点 title="执行时间" / elapsedDisplay.title）
-  const activeSubStart = sideMenuSrc.indexOf("activeSubagents.map");
-  const activeSubBlock = sideMenuSrc.slice(activeSubStart, sideMenuSrc.indexOf("completedSubagentCount > 0", activeSubStart));
-  assert.doesNotMatch(activeSubBlock, /truncate"\s+title=/, "运行中子智能体名称节点不得设置原生 title");
-  assert.match(activeSubBlock, /title="执行时间"/, "运行中子智能体耗时节点继续保留 LP-0769 执行时间提示");
-  assert.doesNotMatch(sideMenuBgSrc, /truncate"\s+title=/, "后台任务名称节点不得设置原生 title");
+  // 真实渲染 SideSessionStatusMark 4 条分支（unread / active / icon / dot fallback），验证零 title 且统一 14×14px 居中槽位
+  const partsH = await createTsxHarness("SideSessionMenuParts.tsx", ["SideSessionStatusMark"], {
+    ...createStubComponents(["ContextMenu"]),
+  });
+  try {
+    const badges = [
+      { state: "unread", label: "有未读回复", icon: null, tone: "info" },
+      { state: "active", label: "执行中", icon: null, tone: "accent" },
+      { state: "error", label: "出错", icon: "alertTriangle", tone: "danger" },
+      { state: "reply", label: "等待回复", icon: null, tone: "info" },
+    ];
+    for (const badge of badges) {
+      const node = partsH.render("SideSessionStatusMark", { badge });
+      assert.ok(node, `SideSessionStatusMark 必须渲染 ${badge.state} 分支`);
+      assert.equal(node.props?.role, "img");
+      assert.equal(node.props?.["aria-label"], badge.label);
+      assert.equal(node.props?.title, undefined, `${badge.state} 状态徽章严禁设置原生 title`);
+      assert.ok(
+        hasAllTokens(classTokensFromText(node.props?.className), ["inline-flex", "h-[14px]", "w-[14px]", "shrink-0", "items-center", "justify-center"]),
+        `${badge.state} 状态徽章必须复用 14×14px 居中槽位`,
+      );
+    }
+  } finally {
+    partsH.unmount();
+  }
+
+  // 运行中子智能体名称与后台任务名称同步移除原生 title（保留 LP-0769 时间节点 title="执行时间"）
+  const activeSubMap = findAstNodes(
+    sideMenuAst,
+    n => n.type === "CallExpression" && n.callee?.property?.name === "map" && n.callee?.object?.name === "activeSubagents",
+  )[0];
+  assert.ok(activeSubMap, "须定位到 activeSubagents.map 渲染块");
+  assert.equal(
+    hasAstNode(activeSubMap, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("truncate") && Boolean(getJsxAttr(n, "title"))),
+    false,
+    "运行中子智能体名称节点不得设置原生 title",
+  );
+  assert.ok(
+    hasAstNode(activeSubMap, n => n.type === "JSXOpeningElement" && getJsxStaticAttrString(n, "title") === "执行时间"),
+    "运行中子智能体耗时节点继续保留 LP-0769 执行时间提示",
+  );
+  assert.equal(
+    hasAstNode(sideMenuBgAst, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("truncate") && Boolean(getJsxAttr(n, "title"))),
+    false,
+    "后台任务名称节点不得设置原生 title",
+  );
 
   // 2) Antigravity / Claude 增量元数据补丁（尚无 capabilities 布尔字段）到达时，须回退已确认同会话缓存，禁止短暂失能卸载重建按钮节点
   const coreHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModelHelpers.ts");
@@ -8414,8 +9229,25 @@ test("侧边会话 hover 高亮零闪烁守卫：移除菜单条目与状态徽�
   );
 
   // 3) 虚拟定位锚点首帧同步采用 computeSideMenuLayout 且相同坐标幂等保持同一引用，避免触发器微移造成 Positioner 反复重绑
-  assert.match(sideMenuSrc, /computeSideMenuLayout\(\{/, "SideSessionMenu 首帧虚拟锚点须同步使用 computeSideMenuLayout 计算坐标");
-  assert.match(sideMenuHooksSrc, /if\s*\(nextAnchorKey\s*!==\s*lastAnchorKey\)/, "useSideMenuBoundsPosition 须仅在锚点坐标变化时更新 virtualAnchorRef 引用");
+  assert.ok(
+    hasAstNode(sideMenuAst, n => n.type === "CallExpression" && n.callee?.name === "computeSideMenuLayout"),
+    "SideSessionMenu 首帧虚拟锚点须同步使用 computeSideMenuLayout 计算坐标",
+  );
+  const boundsHookFn = findNamedFnOrVar(sideMenuHooksFile.program, "useSideMenuBoundsPosition");
+  assert.ok(
+    boundsHookFn &&
+      hasAstNode(
+        boundsHookFn,
+        n =>
+          n.type === "IfStatement" &&
+          n.test?.type === "BinaryExpression" &&
+          n.test.operator === "!==" &&
+          n.test.left?.name === "nextAnchorKey" &&
+          n.test.right?.name === "lastAnchorKey" &&
+          hasAstNode(n.consequent, c => c.type === "MemberExpression" && c.object?.name === "virtualAnchorRef"),
+      ),
+    "useSideMenuBoundsPosition 须仅在锚点坐标变化时更新 virtualAnchorRef 引用",
+  );
 });
 
 test("阶段 1 返工 F9：关闭最后一个标签滑出期间 mergeClosingSnapshotEntries 按关闭前原顺序放回原位，禁止追加到末尾重排节点", async () => {

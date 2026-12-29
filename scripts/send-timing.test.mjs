@@ -6,6 +6,18 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzeSendTimingLines, parseDurationMs } from "./analyze-send-timing.mjs";
 import { buildSampleSkillQueuedMessages } from "./fixtures/logic-parity-test-helpers.mjs";
+import {
+  findCalls,
+  findJsxOpenings,
+  getJsxAttr,
+  getJsxStaticAttrText,
+  getMemberPath,
+  getObjProp,
+  hasAstNode,
+  parseTsxFile,
+  unwrapTsExpr,
+  walkAst,
+} from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -1046,21 +1058,56 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
 });
 
 test("LP-0334：文件不存在删除提示带 title 无重试按钮，open-in 30 秒短缓存强制复核失败或换授权自动清空（搬运 03-files 用例）", async () => {
-  // 1) ContextMenu 源码断言：文件不存在错误仅渲染禁用项且保留 data 字段 title="文件不存在或已删除"，button 不再渲染浏览器原生 title
+  // 1) 实测 ContextMenu.buildAsyncSubmenuErrorItem 运行时返回值，并用 AST 核验各菜单组件无原生 DOM title 泄露
   // 对齐旧用例 03-files-subagents-filters.case.mjs:3537-3557,3681-3686 与后续去除菜单原生 title 要求
-  const contextMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
-  assert.match(contextMenuSrc, /title\?:\s*string/, "ContextMenuActionItem 必须保留 title 数据字段兼容调用方");
-  assert.doesNotMatch(contextMenuSrc, /title=\{item\.(?:title|description)\}/, "ContextMenuPanel 不得向 DOM 渲染浏览器原生 title");
-  const popoverMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/PopoverMenu.tsx"), "utf8");
-  assert.doesNotMatch(popoverMenuSrc, /<(?:div|span|button)\b[^>]*\btitle=\{(?:title|item\.description)\}/, "PopoverMenu 标题与描述不得渲染浏览器原生 title");
-  const selectSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
-  assert.doesNotMatch(selectSrc, /title=\{option\.(?:label|description)\}/, "Select 下拉选项与描述不得渲染浏览器原生 title");
-  const toolbarMenusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
-  assert.doesNotMatch(toolbarMenusSrc, /role="menuitemradio"[\s\S]{0,160}title=\{entry\.displayName\}/, "模型菜单选项不得渲染浏览器原生 title");
-  assert.match(
-    contextMenuSrc,
-    /文件不存在或已删除[\s\S]{0,160}title:\s*"文件不存在或已删除"|title:\s*"文件不存在或已删除"[\s\S]{0,160}文件不存在或已删除/,
-    '文件不存在删除提示必须同时设置 title="文件不存在或已删除"（对齐 03-files:3556,3684）',
+  const contextMenuMod = await loadComposerSsrModule("/../../packages/elves-ui/src/components/ContextMenu.tsx");
+  const missingItem = contextMenuMod.buildAsyncSubmenuErrorItem(new Error("文件不存在或已删除"), () => {});
+  assert.equal(missingItem.label, "文件不存在或已删除", "文件不存在错误应展示「文件不存在或已删除」");
+  assert.equal(missingItem.title, "文件不存在或已删除", '文件不存在删除提示必须同时设置 title="文件不存在或已删除"（对齐 03-files:3556,3684）');
+  assert.equal(missingItem.disabled, true, "文件不存在删除提示必须为禁用项");
+  assert.equal(missingItem.onSelect, undefined, "文件不存在删除提示不得附带重试动作");
+
+  const checkMenuNoNativeTitle = (relPath, tagPred, badExprPred, msg) => {
+    const { program } = parseTsxFile(path.join(REPO_ROOT, relPath));
+    const offending = findJsxOpenings(program, tagPred).some(opening => {
+      const titleAttr = getJsxAttr(opening, "title");
+      if (!titleAttr?.value) return false;
+      if (titleAttr.value.type === "Literal") {
+        return typeof titleAttr.value.value === "string" && titleAttr.value.value.trim().length > 0;
+      }
+      if (titleAttr.value.type !== "JSXExpressionContainer") return false;
+      return hasAstNode(titleAttr.value.expression, (n, parent) => {
+        if (parent?.type === "MemberExpression" && !parent.computed && parent.property === n) return false;
+        if (parent?.type === "Property" && !parent.computed && parent.key === n) return false;
+        const memberPath = getMemberPath(n);
+        return Boolean(memberPath && badExprPred(memberPath));
+      });
+    });
+    assert.equal(offending, false, msg);
+  };
+  checkMenuNoNativeTitle(
+    "packages/elves-ui/src/components/ContextMenu.tsx",
+    () => true,
+    expr => expr === "item.title" || expr === "item.description",
+    "ContextMenuPanel 不得向 DOM 渲染浏览器原生 title",
+  );
+  checkMenuNoNativeTitle(
+    "packages/elves-ui/src/primitives/PopoverMenu.tsx",
+    tag => tag === "div" || tag === "span" || tag === "button",
+    expr => expr === "title" || expr === "item.description",
+    "PopoverMenu 标题与描述不得渲染浏览器原生 title",
+  );
+  checkMenuNoNativeTitle(
+    "packages/elves-ui/src/primitives/Select.tsx",
+    () => true,
+    expr => expr === "option.label" || expr === "option.description",
+    "Select 下拉选项与描述不得渲染浏览器原生 title",
+  );
+  checkMenuNoNativeTitle(
+    "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx",
+    (_tag, opening) => getJsxStaticAttrText(opening, "role") === "menuitemradio",
+    expr => expr === "entry.displayName",
+    "模型菜单选项不得渲染浏览器原生 title",
   );
 
   // 2) readerController 共享 30 秒短缓存：首次 peek 为 null，拉取后 30s 内命中，换授权清空，强制复核失败必须驱逐旧缓存
@@ -1499,9 +1546,13 @@ test("LP-0469：工具栏与补全弹层 7 处无障碍 aria-label 与 modelButt
   );
   assert.equal(defaultInitModelHtml.includes("选择模型"), true, "modelButtonInitialLabel 传「选择模型」时必须渲染初始标签");
 
-  // 3) modelMenu aria-label="模型与思考深度"
-  const toolbarMenusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
-  assert.equal(/aria-label="模型与思考深度"/.test(toolbarMenusSrc), true, "模型弹层 aria-label 必须为「模型与思考深度」");
+  // 3) modelMenu aria-label="模型与思考深度"（AST 精确核对 JSX 属性）
+  const toolbarMenusAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"));
+  assert.equal(
+    findJsxOpenings(toolbarMenusAst.program).some(opening => getJsxStaticAttrText(opening, "aria-label") === "模型与思考深度"),
+    true,
+    "模型弹层 aria-label 必须为「模型与思考深度」",
+  );
 
   // 4) skillMenu aria-label="命令与 Skill"；fileMentionMenu aria-label="工作区文件与目录"
   const slashAttrs = acMod.buildAutocompleteMenuSurfaceAttrs({ menuId: "ac-slash", isSlash: true, closing: false });
@@ -1513,11 +1564,39 @@ test("LP-0469：工具栏与补全弹层 7 处无障碍 aria-label 与 modelButt
   assert.equal(footerMod.COMPOSER_METRICS_INITIAL_ARIA_LABEL, "会话 Token 统计", "必须提供「会话 Token 统计」初始无障碍名");
   assert.equal(footerMod.CLAUDE_USAGE_INITIAL_ARIA_LABEL, "查看 Claude 账号信息", "必须提供「查看 Claude 账号信息」初始无障碍名");
 
-  // 6) fix4 G1-A：输入 @ 展开文件补全菜单时不得因不稳定回调依赖触发 React #185 白屏
-  const keyHandlersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
-  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
-  assert.doesNotMatch(keyHandlersSrc, /\[activeAtQuerySegment,\s*activeAtQueryValue,\s*params\.onSearchWorkspaceFiles\]/);
-  assert.doesNotMatch(vtSrc, /\},\s*\[controller,\s*onAutoFollowChange\]\);/);
+  // 6) fix4 G1-A：输入 @ 展开文件补全菜单时不得因不稳定回调依赖触发 React #185 白屏（AST 检验 Hook 依赖数组）
+  const isEffectHook = name =>
+    name === "useEffect" || name === "useLayoutEffect" || Boolean(name?.endsWith(".useEffect")) || Boolean(name?.endsWith(".useLayoutEffect"));
+  const keyHandlersAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"));
+  let matchedAtHooks = 0;
+  for (const call of findCalls(keyHandlersAst.program, isEffectHook)) {
+    const body = call.arguments?.[0];
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    if (deps?.type !== "ArrayExpression") continue;
+    const touchesAtSearch = hasAstNode(body, n => n.type === "Identifier" && (n.name === "activeAtQuerySegment" || n.name === "activeAtQueryValue"));
+    if (!touchesAtSearch) continue;
+    matchedAtHooks += 1;
+    const hasUnstableDep = (deps.elements || []).some(el => {
+      const p = getMemberPath(el);
+      return p === "params.onSearchWorkspaceFiles" || p === "onSearchWorkspaceFiles";
+    });
+    assert.equal(hasUnstableDep, false, "usePromptComposerKeyHandlers 不得将 onSearchWorkspaceFiles 放入 @ 搜索 Hook 依赖数组（防 React #185）");
+  }
+  assert.ok(matchedAtHooks >= 1, "usePromptComposerKeyHandlers 必须命中至少 1 处 @ 搜索 Effect Hook");
+  const vtAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"));
+  let matchedVtHooks = 0;
+  for (const call of findCalls(vtAst.program, isEffectHook)) {
+    const deps = unwrapTsExpr(call.arguments?.[1]);
+    if (deps?.type !== "ArrayExpression") continue;
+    const depPaths = (deps.elements || []).map(el => getMemberPath(el));
+    if (depPaths.includes("controller")) matchedVtHooks += 1;
+    assert.equal(
+      depPaths.includes("controller") && depPaths.includes("onAutoFollowChange"),
+      false,
+      "VirtualizedTranscript 订阅 Hook 不得同时依赖 controller 与不稳定回调 onAutoFollowChange（防 React #185）",
+    );
+  }
+  assert.ok(matchedVtHooks >= 1, "VirtualizedTranscript 必须命中至少 1 处依赖 controller 的 Effect Hook");
 });
 
 // 搬运旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:3963-3986 + 行内粘贴/上限提示 + 异步折叠回退守卫
@@ -2508,14 +2587,29 @@ test("LP-0506：+ 菜单开启目标后选区落目标标签之后并同步 DOM 
   );
   assert.deepEqual(rangeRes, { start: 1, end: 4, empty: false });
 
-  const composerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
-  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
-  assert.match(composerSrc, /computeScheduledPromptSpaceShift\(/, "PromptComposer 确认定时时间须同步计算前导空格偏移");
-  assert.match(composerSrc, /scheduledDialogFinalFocus=\{handleScheduledDialogFinalFocus\}/, "PromptComposer 须向弹窗透传 finalFocus 回焦门面");
-  assert.match(composerSrc, /onConfirmScheduledAt=\{handleConfirmScheduledAt\}/, "PromptComposer 须向弹窗透传带选区位移的 onConfirmScheduledAt");
-  assert.match(rootSrc, /applyScheduledPromptSpacing\(p, scheduledAtMs\)/, "WorkspaceRootApp onSetScheduledAt 须复用 applyScheduledPromptSpacing");
-  assert.match(sidePartsSrc, /applyScheduledPromptSpacing\(p, scheduledAtMs\)/, "SideSessionViewParts onSetScheduledAt 须复用 applyScheduledPromptSpacing");
+  const composerAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"));
+  const rootAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"));
+  const sidePartsAst = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"));
+  assert.ok(findCalls(composerAst.program, "computeScheduledPromptSpaceShift").length > 0, "PromptComposer 确认定时时间须同步计算前导空格偏移");
+  const hasScheduledDialogAttrs = findJsxOpenings(composerAst.program).some(
+    opening => Boolean(getJsxAttr(opening, "scheduledDialogFinalFocus")) && Boolean(getJsxAttr(opening, "onConfirmScheduledAt")),
+  );
+  assert.equal(hasScheduledDialogAttrs, true, "PromptComposer 须向弹窗透传 scheduledDialogFinalFocus 与 onConfirmScheduledAt");
+  const hasOnSetScheduledSpacing = program => {
+    let matched = false;
+    walkAst(program, node => {
+      if (matched || node.type !== "ObjectExpression") return;
+      const prop = getObjProp(node, "onSetScheduledAt");
+      if (!prop) return;
+      const fn = prop.method ? prop.value : unwrapTsExpr(prop.value);
+      if (fn && findCalls(fn, "applyScheduledPromptSpacing").some(c => (c.arguments || []).length === 2)) {
+        matched = true;
+      }
+    });
+    return matched;
+  };
+  assert.equal(hasOnSetScheduledSpacing(rootAst.program), true, "WorkspaceRootApp onSetScheduledAt 须复用 applyScheduledPromptSpacing");
+  assert.equal(hasOnSetScheduledSpacing(sidePartsAst.program), true, "SideSessionViewParts onSetScheduledAt 须复用 applyScheduledPromptSpacing");
 
   // 2) 长草稿超过 180px 手动上滚阅读时，普通刷新/光标不在末尾/未聚焦均保留原 scrollTop；仅聚焦且光标在末尾的主动输入才滚底
   const makeScrollEl = (scrollTop, selEnd, textLen) => ({
