@@ -1228,7 +1228,8 @@ Section "Uninstall"
   !insertmacro StopClients "$INSTDIR\elves.exe" "[1/4] " un.ElevateUninstallerAndQuit
   !insertmacro PrepareShutdown "$INSTDIR\elves.exe" uninstall "卸载" "[2/4] "
   !insertmacro StopElves "$INSTDIR\elves.exe" "[3/4] "
-  DetailPrint "[4/4] 正在清理 Elves 受管钩子配置（保留用户自定义钩子与会话数据）…"
+  ; 必须在移除程序文件前清理旧版 elves-antigravity-cmd-timeout，保留同名自定义钩子。
+  DetailPrint "[4/4] 正在清理旧版 Antigravity 命令超时钩子（保留自定义钩子与会话数据）…"
   ${If} ${FileExists} "$INSTDIR\elves.exe"
     nsExec::ExecToLog '"$INSTDIR\elves.exe" --uninstall-managed-hooks'
     Pop $0

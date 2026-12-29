@@ -292,9 +292,15 @@ impl HistoryItems {
             .into_iter()
             .enumerate()
             .filter(|(index, item)| {
+                // 用户要求重进会话仍看见首条输入及前序波次主干对话；但 phase == "commentary" 属于折叠活动组内部与前序工具耦合的过程旁白，
+                // 不得单独剥离前序工具抽到 remoteHistoryContext，否则 >40 步轮次收尾或重开时会在「用时」摘要行上方裸露逃逸过程说明。
                 !loaded.contains(item["id"].as_str().unwrap_or(""))
                     && (first_user.is_some_and(|first| *index <= first)
-                        || item["type"] == "agentMessage")
+                        || item["type"] == "userMessage"
+                        || (item["type"] == "steeringUserMessage"
+                            && (item["status"] == "accepted"
+                                || item["serverUserMessageId"].is_string()))
+                        || (item["type"] == "agentMessage" && item["phase"] != "commentary"))
             })
             .map(|(_, mut item)| {
                 // 用户要求重进会话仍看见首条输入；补回的开头不是连续分页内容，不能充当下一页定位点。
@@ -1872,5 +1878,51 @@ impl CodexHarness {
             edit.as_ref().map(|entry| entry.as_edit_ref(edit_id)),
             false,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod pagination_context_tests {
+    use super::*;
+
+    #[test]
+    fn prepend_visible_context_keeps_user_and_final_answer_but_omits_commentary() {
+        let first = HistoryItems {
+            items: vec![
+                json!({"id": "u-1", "type": "userMessage", "text": "安装 skill"}),
+                json!({"id": "rs-1", "type": "reasoning", "summary": ["思考"]}),
+                json!({"id": "c-1", "type": "agentMessage", "phase": "commentary", "text": "我会先核对目录结构"}),
+                json!({"id": "mcp-1", "type": "mcpToolCall", "tool": "run_batch", "status": "completed"}),
+                json!({"id": "fa-1", "type": "agentMessage", "phase": "final_answer", "text": "第一波主回复"}),
+                json!({"id": "u-steer-accepted", "type": "steeringUserMessage", "status": "accepted", "text": "继续核对"}),
+                json!({"id": "u-steer-pending", "type": "steeringUserMessage", "status": "pending", "text": "未生效引导"}),
+                json!({"id": "c-2", "type": "agentMessage", "phase": "commentary", "text": "正在解压"}),
+                json!({"id": "tail-1", "type": "mcpToolCall", "tool": "run", "status": "completed"}),
+            ],
+            next_cursor: Some("asc-next".to_owned()),
+            newest_snapshot_item_id: Some("tail-1".to_owned()),
+        };
+        let mut tail_page = HistoryItems {
+            items: vec![
+                json!({"id": "tail-1", "type": "mcpToolCall", "tool": "run", "status": "completed"}),
+                json!({"id": "fa-2", "type": "agentMessage", "phase": "final_answer", "text": "已完成安装"}),
+            ],
+            next_cursor: Some("desc-older".to_owned()),
+            newest_snapshot_item_id: Some("fa-2".to_owned()),
+        };
+        tail_page.prepend_visible_context(first);
+        let ids: Vec<&str> = tail_page
+            .items
+            .iter()
+            .filter_map(|it| it["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["u-1", "fa-1", "u-steer-accepted", "tail-1", "fa-2"]
+        );
+        assert_eq!(tail_page.items[0]["remoteHistoryContext"], json!(true));
+        assert_eq!(tail_page.items[1]["remoteHistoryContext"], json!(true));
+        assert_eq!(tail_page.items[2]["remoteHistoryContext"], json!(true));
+        assert!(tail_page.items[3].get("remoteHistoryContext").is_none());
     }
 }

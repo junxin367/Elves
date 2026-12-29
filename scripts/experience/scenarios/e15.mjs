@@ -378,7 +378,9 @@ export function countWholeThreadLiveSubscribes(source, opts) {
   );
 }
 
-export async function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) {
+export async function runE15({ root: rawRoot, rootDir, gitRoot: rawGitRoot, origRootDir, limits }) {
+  const root = path.resolve(rawRoot ?? rootDir ?? REPO_ROOT);
+  const gitRoot = path.resolve(rawGitRoot ?? origRootDir ?? REPO_ROOT);
   const results = [];
 
   // ① 未被 React Compiler 优化的函数数
@@ -478,7 +480,7 @@ export async function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) 
       ...virtualFiles,
       ...collectTsFiles(path.join(root, "apps", "elves-workspace", "src", "engines", "panel")),
       ...collectTsFiles(path.join(root, "apps", "elves-workspace", "src", "workspace", "conversation")).filter(f =>
-        /(?:ConversationPane|MainTranscript|MessageList|StaticUserQuotesBar)/.test(path.basename(f)),
+        /(?:ConversationPane|MainTranscript|MessageList|StaticUserQuotesBar|taskPlanScroll)/.test(path.basename(f)),
       ),
     ];
     let transcriptScrollWrites = 0;

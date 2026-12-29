@@ -1155,7 +1155,8 @@ pub(super) fn sync_turn_wave_boundaries_from_transcript<
     for saved_slot in saved_turns.iter_mut() {
         let native_idx = {
             let saved = saved_slot.as_value();
-            if is_inherited_turn(saved) {
+            // 活跃执行中的轮次不从本地转录回填波次终态，避免把等待进度提前标成 final_answer/waveCompleted 导致流式误分波。
+            if is_inherited_turn(saved) || saved["status"] == "inProgress" {
                 None
             } else {
                 match_saved_turn_by_content(saved, parsed_turns)
@@ -1200,6 +1201,10 @@ pub(super) fn sync_turn_wave_boundaries_from_transcript<
             };
             let src = parsed_msgs[cursor + rel_idx];
             cursor += rel_idx + 1;
+            // 实时流已确认归为 commentary 的过程说明不得再被转录回填补写 waveCompleted / waveDurationMs。
+            if saved_item["phase"] == "commentary" {
+                continue;
+            }
             for field in ["phase", "waveCompleted", "waveDurationMs"] {
                 if saved_item[field].is_null() && !src[field].is_null() {
                     saved_item[field] = src[field].clone();
@@ -1742,5 +1747,56 @@ mod tests {
             &mut legacy_managed,
             &parsed.turns
         ));
+
+        // 已由实时流标记为 commentary 的条目不得被转录回填污染为 waveCompleted/waveDurationMs；
+        // 且仍在执行中的 inProgress 轮次也不得提前回填波次终态边界。
+        let mut live_and_commentary = vec![
+            json!({
+                "id": "agy-commentary-guarded",
+                "status": "completed",
+                "turnStartedAtMs": t0_ms,
+                "turnCompletedAtMs": t0_ms + 65_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "sentAtMs": t0_ms, "content": [{ "type": "text", "text": "启动后台验证" }] },
+                    { "id": "m2", "type": "agentMessage", "status": "completed", "phase": "commentary", "text": "首波阶段结论已整理。" },
+                    { "id": "m4", "type": "agentMessage", "status": "completed", "text": "次波最终报告。" }
+                ]
+            }),
+            json!({
+                "id": "agy-in-progress-guarded",
+                "status": "inProgress",
+                "turnStartedAtMs": t0_ms,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "sentAtMs": t0_ms, "content": [{ "type": "text", "text": "启动后台验证" }] },
+                    { "id": "m2", "type": "agentMessage", "status": "completed", "text": "首波阶段结论已整理。" }
+                ]
+            }),
+        ];
+        assert!(sync_turn_wave_boundaries_from_transcript(
+            &mut live_and_commentary,
+            &parsed.turns
+        ));
+        let guarded_completed = live_and_commentary[0]["items"].as_array().unwrap();
+        assert_eq!(guarded_completed[1]["phase"], "commentary");
+        assert!(
+            guarded_completed[1]["waveCompleted"].is_null(),
+            "已标记为 commentary 的条目不得被补写 waveCompleted"
+        );
+        assert!(
+            guarded_completed[1]["waveDurationMs"].is_null(),
+            "已标记为 commentary 的条目不得被补写 waveDurationMs"
+        );
+        assert_eq!(guarded_completed[2]["phase"], "final_answer");
+        assert_eq!(guarded_completed[2]["waveCompleted"], true);
+
+        let guarded_running = live_and_commentary[1]["items"].as_array().unwrap();
+        assert!(
+            guarded_running[1]["phase"].is_null(),
+            "执行中的 inProgress 轮次不得从转录提前回填 phase"
+        );
+        assert!(
+            guarded_running[1]["waveCompleted"].is_null(),
+            "执行中的 inProgress 轮次不得从转录提前回填 waveCompleted"
+        );
     }
 }

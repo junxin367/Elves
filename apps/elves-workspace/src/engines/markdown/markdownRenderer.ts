@@ -184,6 +184,110 @@ function resolvePurifier(createDOMPurifyFn: CreateDOMPurifyFn): DOMPurifyLike {
   throw new Error("DOMPurify is not supported in the current window environment");
 }
 
+const USER_MSG_BLOCK_TAGS = new Set([
+  "blockquote",
+  "div",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "hr",
+  "li",
+  "ol",
+  "p",
+  "pre",
+  "table",
+  "tbody",
+  "td",
+  "th",
+  "thead",
+  "tr",
+  "ul",
+]);
+
+function findHtmlTagEnd(html: string, startIndex: number): number {
+  let quote = "";
+  for (let i = startIndex + 1; i < html.length; i++) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseHtmlTagMeta(rawTag: string): { readonly name: string; readonly closing: boolean; readonly selfClosing: boolean } | null {
+  const match = rawTag.match(/^<(\/)?([a-z][a-z0-9]*)(?=[\s/>])/iu);
+  if (!match) return null;
+  const closing = Boolean(match[1]);
+  const name = match[2]!.toLowerCase();
+  const selfClosing = !closing && /\/\s*>$/u.test(rawTag);
+  return { name, closing, selfClosing };
+}
+
+/**
+ * 用户要求（2026-12-29）：保留 .user-bubble .markdown 的 white-space: pre-wrap 以显示连续普通空格，
+ * 同时仅在 userMessage HTML 输出中剔除块级标签旁由 marked / 渲染器产生的纯换行排版符（严格跳过 <pre> 与 <code> 内部），
+ * 避免列表、引用、表格等块标签间的 `\n` 被渲染为多余空行；纯换行段不碰普通空格，复制语义保持原生 0x20。
+ */
+export function stripUserMessageInterBlockNewlines(html: string): string {
+  if (!html || (!html.includes("\n") && !html.includes("\r"))) return html;
+  const parts: string[] = [];
+  let preDepth = 0;
+  let codeDepth = 0;
+  let prevBlockTag = false;
+  let cursor = 0;
+
+  while (cursor < html.length) {
+    const lt = html.indexOf("<", cursor);
+    if (lt < 0) {
+      const tail = html.slice(cursor);
+      const dropTail = preDepth === 0 && codeDepth === 0 && prevBlockTag && /^[\r\n]+$/u.test(tail);
+      if (!dropTail) parts.push(tail);
+      break;
+    }
+    const gt = findHtmlTagEnd(html, lt);
+    if (gt < 0) {
+      parts.push(html.slice(cursor));
+      break;
+    }
+    const rawTag = html.slice(lt, gt + 1);
+    const meta = parseHtmlTagMeta(rawTag);
+    const nextIsBlockTag = Boolean(meta && USER_MSG_BLOCK_TAGS.has(meta.name));
+
+    if (lt > cursor) {
+      const text = html.slice(cursor, lt);
+      const dropText = preDepth === 0 && codeDepth === 0 && (prevBlockTag || nextIsBlockTag) && /^[\r\n]+$/u.test(text);
+      if (!dropText) parts.push(text);
+    }
+
+    parts.push(rawTag);
+    if (meta) {
+      if (meta.name === "pre") {
+        if (meta.closing) preDepth = Math.max(0, preDepth - 1);
+        else if (!meta.selfClosing) preDepth++;
+      } else if (meta.name === "code") {
+        if (meta.closing) codeDepth = Math.max(0, codeDepth - 1);
+        else if (!meta.selfClosing) codeDepth++;
+      }
+      prevBlockTag = nextIsBlockTag;
+    } else {
+      prevBlockTag = false;
+    }
+    cursor = gt + 1;
+  }
+
+  return parts.join("");
+}
+
 const noopImageContextMenuBinder: ImageContextMenuBinder = () => {};
 
 export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): MarkdownRendererInstance {
@@ -1197,17 +1301,23 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
 
   let activeFileDocumentSanitize: { readonly basePath?: string; readonly threadId?: string } | null = null;
 
-  const sanitizeWithOptions = (html: string, options?: Pick<MarkdownRenderOptions, "fileDocument" | "fileDocumentPath" | "fileDocumentThreadId">): string => {
+  const sanitizeWithOptions = (
+    html: string,
+    options?: Pick<MarkdownRenderOptions, "userMessage" | "fileDocument" | "fileDocumentPath" | "fileDocumentThreadId">,
+  ): string => {
+    let sanitized: string;
     if (!options?.fileDocument) {
-      return purifier.sanitize(html, sanitizeOptions);
+      sanitized = purifier.sanitize(html, sanitizeOptions);
+    } else {
+      const prev = activeFileDocumentSanitize;
+      activeFileDocumentSanitize = { basePath: options.fileDocumentPath, threadId: options.fileDocumentThreadId };
+      try {
+        sanitized = purifier.sanitize(html, fileDocumentSanitizeOptions);
+      } finally {
+        activeFileDocumentSanitize = prev;
+      }
     }
-    const prev = activeFileDocumentSanitize;
-    activeFileDocumentSanitize = { basePath: options.fileDocumentPath, threadId: options.fileDocumentThreadId };
-    try {
-      return purifier.sanitize(html, fileDocumentSanitizeOptions);
-    } finally {
-      activeFileDocumentSanitize = prev;
-    }
+    return options?.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(sanitized) : sanitized;
   };
 
   purifier.addHook?.("uponSanitizeAttribute", (node, data) => {
@@ -1537,6 +1647,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       activeInlineQuoteSlots = prevSlots;
     }
     return sanitizeWithOptions(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), {
+      userMessage,
       fileDocument,
       fileDocumentPath,
       fileDocumentThreadId,
@@ -1604,6 +1715,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
           slice.links = links;
           const html = engine.parser(slice, { ...options, renderer: ensureRenderer() });
           return sanitizeWithOptions(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), {
+            userMessage,
             fileDocument,
             fileDocumentPath,
             fileDocumentThreadId,

@@ -2201,6 +2201,19 @@ pub(super) async fn execute_read_value(
     }
     let post_ms = post_started.elapsed().as_secs_f64() * 1000.0;
     authorization.check().await.map_err(authorization_error)?;
+    #[cfg(feature = "debug-edition")]
+    {
+        let wsl_distro = crate::debug_flight_recorder::extract_read_thread_id(&payload, &value)
+            .and_then(|tid| controller.thread_wsl_distribution(Some(tid)));
+        crate::debug_flight_recorder::record_read_exchange(
+            &controller.state_dir,
+            &action,
+            &payload,
+            &value,
+            exec_ms + post_ms,
+            wsl_distro.as_deref(),
+        );
+    }
     let timing = format!("exec;dur={exec_ms:.1}, post;dur={post_ms:.1}");
     Ok((value, timing))
 }

@@ -27,7 +27,7 @@ fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, st
         .flatten()
 }
 
-pub(super) fn safe_descendant_path_checked(
+pub(crate) fn safe_descendant_path_checked(
     root: &Path,
     components: &[&str],
 ) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {

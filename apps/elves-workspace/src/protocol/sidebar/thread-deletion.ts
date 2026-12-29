@@ -37,6 +37,7 @@ import {
 import { sessionMenu, sessionTools } from "../session/shell-hooks";
 import { sidebarBusy } from "./actions";
 import { clearManualUnreadHold } from "./list-state";
+import { clearWaveWatermarksForThread } from "../../workspace/waveLifecycleModel";
 import { clearThreadDeletionPoll, filterDeletedSidebar, setThreadDeletion, threadDeleted, threadDeletionKey, threadDeletions } from "./deletion-state";
 
 // 按 6072e9be6 恢复（LP-0018）：旧位置 assets/harness/features/sidebar/thread-deletion.js:93-123
@@ -198,6 +199,7 @@ export function applyThreadDeletion(id?: any, deviceId: any = deletionHostHooks.
   if (activeDeviceId !== deviceId) return;
   clearSentMessageDisplays(id);
   clearThreadInlineError(id);
+  clearWaveWatermarksForThread(typeof id === "string" ? id : "");
   sessionMenu?.removeThread(id);
   if (typeof sessionTools !== "undefined") sessionTools?.removeThreadContext?.(id);
   const currentSelectedId = deletionHostHooks.getSelectedThreadId?.() ?? readMainSessionState().selectedId;

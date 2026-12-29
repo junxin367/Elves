@@ -3,7 +3,7 @@
 // - Codex / Claude 顶部展示「钩子设置」卡片与「开启钩子」三态总开关（支持原生默认 null）；Antigravity 无总开关；
 // - 钩子条目列表支持独立开关即时保存（含回执核对与失败锁写回滚）、只读原因/状态展示，复用 instanceAdapter 60s 热缓存与 60ms IDB 持久快照竞速。
 
-import { Badge, Button, RevalidatingContainer, SkeletonBox, SkeletonLine, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
+import { RevalidatingContainer, SkeletonBox, SkeletonLine, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { isAbortError } from "../adapter/httpClient";
 import {
@@ -116,16 +116,12 @@ function HooksInventoryBody({
   busyKey,
   onToggleGlobal,
   onToggleRow,
-  onInstallRow,
-  onUninstallRow,
 }: {
   record: InstanceSettingsPayload;
   disabled: boolean;
   busyKey: string;
   onToggleGlobal: (next: boolean) => void;
   onToggleRow: (row: InstanceInventoryRow, next: boolean) => void;
-  onInstallRow: (row: InstanceInventoryRow) => void;
-  onUninstallRow: (row: InstanceInventoryRow) => void;
 }) {
   const inventory = record.inventory ?? { data: [] };
   const rows = Array.isArray(inventory.data) ? inventory.data : [];
@@ -180,43 +176,7 @@ function HooksInventoryBody({
               } else if (inherited) {
                 primaryControl = <SettingReadonlyValue>使用原生默认</SettingReadonlyValue>;
               }
-              let control: ReactNode = primaryControl;
-              if (row.canUninstall === true && row.id) {
-                // 用户要求（2026-12-23）：已安装受管钩子的「卸载」按钮置于左侧、启停开关置于右侧（仅互换二者顺序，不影响未安装占位的「安装」分支）。
-                control = (
-                  <div className="flex items-center gap-2.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={disabled}
-                      loading={busyKey === `${rowId}:uninstall`}
-                      aria-label={`卸载受管钩子 ${label}`}
-                      onClick={() => onUninstallRow(row)}
-                    >
-                      卸载
-                    </Button>
-                    {primaryControl}
-                  </div>
-                );
-              } else if (row.installed === false && row.canInstall === true && row.id) {
-                control = (
-                  <div className="flex items-center gap-2.5">
-                    {primaryControl}
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={disabled}
-                      loading={busyKey === `${rowId}:install`}
-                      aria-label={`安装受管钩子 ${label}`}
-                      onClick={() => onInstallRow(row)}
-                    >
-                      安装
-                    </Button>
-                  </div>
-                );
-              }
-              const badge = row.managed ? <Badge variant="neutral">Elves 受管钩子</Badge> : undefined;
-              return <SettingRow key={rowId} title={label} badge={badge} description={desc} control={control} />;
+              return <SettingRow key={rowId} title={label} description={desc} control={primaryControl} />;
             })}
           </SettingsCard>
         </SettingsSection>
@@ -246,20 +206,8 @@ function assertHookSaveMatches(settings: Record<string, unknown>, res: InstanceS
   // 核对保存回执中的实际值与提交目标一致，防止外部并发覆盖导致静默漂移。
   for (const [k, v] of Object.entries(settings)) {
     if (k === "hook" && v && typeof v === "object") {
-      const patch = v as { id: string; enabled?: boolean; action?: string };
+      const patch = v as { id: string; enabled: boolean };
       const matched = res.inventory?.data?.find(row => row.id === patch.id);
-      if (patch.action === "install") {
-        if (!matched || matched.installed !== true || matched.enabled !== true) {
-          throw new Error("安装受管钩子结果与预期不一致，请重新读取核对。");
-        }
-        continue;
-      }
-      if (patch.action === "uninstall") {
-        if (!matched || matched.installed !== false) {
-          throw new Error("卸载受管钩子结果与预期不一致，请重新读取核对。");
-        }
-        continue;
-      }
       if (matched?.enabled !== patch.enabled) {
         throw new Error("保存结果与所选设置不一致，请重新读取核对。");
       }
@@ -608,12 +556,6 @@ export function HooksSection(props: HooksSectionProps) {
             onToggleGlobal={next => void saveHooks({ enabled: next }, "__global__")}
             onToggleRow={(row, next) => {
               if (row.id) void saveHooks({ hook: { id: row.id, enabled: next } }, row.id);
-            }}
-            onInstallRow={row => {
-              if (row.id) void saveHooks({ hook: { id: row.id, action: "install" } }, `${row.id}:install`);
-            }}
-            onUninstallRow={row => {
-              if (row.id) void saveHooks({ hook: { id: row.id, action: "uninstall" } }, `${row.id}:uninstall`);
             }}
           />
         ) : null}

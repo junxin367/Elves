@@ -293,11 +293,11 @@ function ReaderTabItem({
         isActive && "selected",
       )}
     >
-      {/* 用户要求（2026-12-24，方案 E 调整 pr 为 6px）：
-          - 保留外框 34px 高、100px–220px 宽、10px 圆角与 1px 描边；移除主按钮 max-w-[185px] 使长标签放满 220px（按钮上限 190px、标题槽 155px）；
-          - 主按钮维持 font-size 12px、line-height normal、7px 圆角、pl-[9px] / gap-[6px]，pr 由 5px 改为 6px 使标题左右均保持 6px 间距；
-          - 标题取消 truncate（... 省略号）避免中文整字截断死区，改为复用 quoteOverflowObserver 在真实溢出时右缘 16px → transparent 线性渐隐；
-          - 配合关闭按钮 mr-[4px] 使最小宽 100px 标签下按钮宽 70px（100 - 2 - 24 - 4）。 */}
+      {/* 用户要求（2026-12-29，方案 A）：桌面端关闭按钮不单独占位，改为 Hover / 键盘聚焦时浮层叠加在标题右侧并配合渐隐让位；
+          - 保留外框 34px 高、100px–220px 宽、10px 圆角与 1px 描边；主按钮维持 font-size 12px、line-height normal、7px 圆角、gap-[6px]；
+          - 桌面端（@media (hover: hover) and (pointer: fine)）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
+          - 触屏无悬停设备由 workspace-app.css 回退为 pr 6px + 常规流 24×24 关闭按钮常显占位，防止无法点击关闭或遮挡标题；
+          - 标题取消 truncate（... 省略号），静止溢出沿用 quoteOverflowObserver 的 16px → transparent 线性渐隐，Hover / Focus 渐隐规则见 workspace-app.css。 */}
       {/* 用户要求（2026-12-20）：标签页禁止原生 hover 提示（移除 title，保留 aria-label 无障碍名称）。 */}
       <button
         ref={node => onRegisterButton(index, node)}
@@ -308,14 +308,17 @@ function ReaderTabItem({
         tabIndex={isActive ? 0 : -1}
         onClick={() => onSelect(tab.id)}
         onKeyDown={event => onKeyDown(event, index, tab.id)}
-        className="workspace-reader-tab-select elves-focus-ring flex h-full min-w-0 flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[6px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
+        className="workspace-reader-tab-select elves-focus-ring flex h-full min-w-0 flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[9px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
       >
         {renderTabLeadingIcon(tab, sideState)}
         <span className="workspace-reader-tab-title min-w-0 flex-1 overflow-hidden whitespace-nowrap">{displayTitle}</span>
       </button>
-      {/* 用户要求关闭按钮保留 24×24 占位防标题抖动；桌面态默认 invisible（含激活态不常显），仅 hover/聚焦或无悬停触屏显现（T-03） */}
       {/* 用户要求（2026-12-20）：标签页内关闭按钮同步移除原生 title 提示，保留 aria-label 为「关闭<标题>」；
-          用户要求（2026-12-24）：mr 由 3px 改为 4px，使 24×24 关闭按钮在 34px 高（内高 32px）外框内上/下/右内距全为 4px、含 1px 边框外距全为 5px，与外圆角 10px 满足同心圆角（10 - 5 = 5px）。 */}
+          用户要求（2026-12-29，方案 A + 图标居中修复）：
+          - 桌面态（@media (hover: hover) and (pointer: fine)）由 workspace-app.css 设为绝对定位（right: 4px，top/bottom: 0 + margin-block: auto 整数居中，
+            34px 高/内高 32px 外框内上/下/右内距全为 4px、含 1px 边框外距全为 5px，与外圆角 10px 满足同心圆角），默认隐藏且不占位，仅 Hover / :focus-visible 显现；
+          - 触屏无悬停设备保留常规流 24×24 与 margin-right: 4px 常显占位；
+          - 改用几何对称 <Icon name="close" size={14} /> 替代受字体基线度量影响偏下的 Unicode 字符「×」，配合 inline-flex 严格居中（0px 偏移）。 */}
       <button
         type="button"
         aria-label={`关闭${displayTitle}`}
@@ -325,11 +328,11 @@ function ReaderTabItem({
           onClose(tab.id);
         }}
         className={cn(
-          "workspace-reader-tab-close elves-focus-ring mr-[4px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
-          "invisible hover:bg-[color-mix(in_srgb,var(--text)_10%,transparent)] hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
+          "workspace-reader-tab-close elves-focus-ring inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent p-0 text-muted",
+          "hover:bg-[color-mix(in_srgb,var(--text)_10%,transparent)] hover:text-fg",
         )}
       >
-        ×
+        <Icon name="close" size={14} />
       </button>
     </div>
   );
@@ -340,7 +343,7 @@ function ReaderTabItem({
  * - 固定 52px 高，与主会话页头底边对齐，padding: 0 24px 0 8px，背景透明度与主会话页头完全对齐（无背景图 72% --bg；自定义背景图下由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）；
  * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
  * - 单标签 100px–220px、34px 高、四角 10px 圆角闭合悬浮（52px 顶栏内垂直居中，不压底线），选中态与 hover 效果统一由 workspace-app.css 的 --reader-tab-* 语义变量驱动（全主题与背景图透明态自适应，无顶部蓝条、无竖线）；
- * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
+ * - 关闭按钮使用几何对称 <Icon name="close" size={14} />；桌面端默认隐藏且不占位，仅 Hover / :focus-visible 时浮层叠加在标题右侧并配合渐隐让位（触屏无悬停设备保留常规流常显占位）；
  * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */
 function ReaderTabBarContextMenu({

@@ -316,7 +316,11 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     return { status: 200, data: { threadId: tid, data: [...turns].reverse(), nextCursor: null, totalTurns: turns.length } };
   };
 
-  const handleApiPayload = (pathname, body = {}) => {
+  const handleApiPayload = async (pathname, body = {}) => {
+    if (typeof state.readOverrideHandler === "function" && pathname.startsWith("/api/read/")) {
+      const overridden = await state.readOverrideHandler(pathname.slice("/api/read/".length), body);
+      if (overridden) return overridden;
+    }
     if (pathname === "/api/channels") {
       return { status: 200, data: { version: 1, channels: [] } };
     }
@@ -844,6 +848,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
             workspaceOpenIn: isDesktop,
             workspacePathsExist: true,
             workspaceFileCapabilities: true,
+            ...(state.extraCapabilities ?? {}),
           },
         });
         return;
@@ -904,7 +909,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
         return;
       }
 
-      const handled = handleApiPayload(pathname, body);
+      const handled = await handleApiPayload(pathname, body);
       if (handled?.hold) {
         let released = false;
         const release = () => {
@@ -999,7 +1004,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     const accept = createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
     socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "", ""].join("\r\n"));
     const client = attachWebSocketConnection(socket, head, {
-      onMessage: (raw, sendText) => {
+      onMessage: async (raw, sendText) => {
         try {
           const msg = JSON.parse(raw);
           if (msg?.type === "ping") {
@@ -1008,7 +1013,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
           }
           if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
             const rpcPath = resolveWsRpcPath(msg.action);
-            const result = handleApiPayload(rpcPath, msg.payload || {});
+            const result = await handleApiPayload(rpcPath, msg.payload || {});
             if (result?.hold) {
               // 加载态挂起，不回发 rpcResult，直到切场景关闭连接
               return;

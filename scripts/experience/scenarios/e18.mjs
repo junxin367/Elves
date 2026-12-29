@@ -385,12 +385,14 @@ export function buildE18ComposerResult({ device, initial, peakLines, peakAreaHei
 
   const limDrift = limits["E18.composerGapDriftPx"];
   if (typeof limDrift !== "number") reasons.push("缺少有效的上限配置 E18.composerGapDriftPx");
+  // 阶段 3 返工（S2）：硬校验列表外层裁切容器存在且 overflowY === "clip"，移除 [overflow-y:clip] 时直接红灯失败。
+  const clipOverflowOk = Boolean(initial.hasClipHost && initial.clipOverflowY === "clip");
 
   return makeCheckResult({
     id: "E18③",
     target: "composer-8lines",
     device,
-    passed: driftPx <= limDrift,
+    passed: driftPx <= limDrift && clipOverflowOk,
     errors: sampled.errors,
     unmeasuredReasons: reasons,
     preconditions: {
@@ -401,10 +403,14 @@ export function buildE18ComposerResult({ device, initial, peakLines, peakAreaHei
       peakLines,
       growPx,
       clearReturnDiffPx,
+      hasClipHost: Boolean(initial.hasClipHost),
+      clipOverflowY: initial.clipOverflowY ?? null,
     },
-    value: { driftPx, minGap: round1(minGap), maxGap: round1(maxGap), growPx },
+    value: { driftPx, minGap: round1(minGap), maxGap: round1(maxGap), growPx, clipOverflowY: initial.clipOverflowY ?? null },
     limit: limDrift,
-    summary: `8 行换行并清空（增高 ${growPx}px），末行到输入区距离范围 [${round1(minGap)}, ${round1(maxGap)}]px，变化 ${driftPx}px（上限 ${limDrift}px，${gaps.length} 帧）`,
+    summary: clipOverflowOk
+      ? `8 行换行并清空（增高 ${growPx}px），末行到输入区距离范围 [${round1(minGap)}, ${round1(maxGap)}]px，变化 ${driftPx}px（上限 ${limDrift}px，${gaps.length} 帧，clip=clip）`
+      : `列表外层裁切容器缺失或 overflow-y 异常（存在=${Boolean(initial.hasClipHost)}，overflowY=${initial.clipOverflowY ?? "null"}，要求 clip）；间距变化 ${driftPx}px`,
     rerunCmd: "npm run experience:check -- --only E18",
   });
 }
@@ -433,6 +439,9 @@ export async function runE18Composer({ device, assetRoot, limits }) {
         const area = document.querySelector('[data-role="composer-area"]');
         const ed = document.querySelector(".ProseMirror, .prompt-editor");
         const s = window.__ux?.scroller?.();
+        const pane = document.querySelector('.conversation-pane[data-pane-kind="main"]');
+        const clipEl = pane?.querySelector('[data-role="virtual-transcript-clip"]') || null;
+        const clipOverflowY = clipEl ? getComputedStyle(clipEl).overflowY : null;
         const cleaned = (ed?.innerText || "").replace(/\\u200b/g, "");
         const lines = cleaned.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean).length;
         const off = s ? +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1) : 999;
@@ -440,6 +449,8 @@ export async function runE18Composer({ device, assetRoot, limits }) {
           areaHeight: area ? Math.round(area.getBoundingClientRect().height * 10) / 10 : 0,
           lines,
           off,
+          hasClipHost: Boolean(clipEl),
+          clipOverflowY,
         };
       })()`);
 

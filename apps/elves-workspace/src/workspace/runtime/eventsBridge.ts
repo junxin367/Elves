@@ -31,6 +31,7 @@ import { subscribePageLifecycleResume } from "../../protocol/session/page-lifecy
 import { currentThreadDisplay, threadDisplayKey, threadDisplays } from "../../protocol/session/thread-cache";
 import { rememberBackgroundThreadDisplay, rememberThreadDisplay, syncThreadSettingsDisplayCache } from "../../protocol/session/thread-display";
 import { notifyThreadDisplayCacheRevision, registerBeforeHistoryCommitFlusher } from "./conversationController";
+import { clearAllWaveWatermarks, clearWaveWatermarksForThread } from "../waveLifecycleModel";
 import { normalizeTurnOutcome } from "../../protocol/sidebar/list-state";
 import {
   MAIN_RECEIPT_OWNER_KEY,
@@ -1015,8 +1016,13 @@ class WorkspaceEventsBridgeImpl {
         if (shouldRefreshSidebar) this.options.onScheduleSidebarRefresh?.(method);
         return this.result(method, tid, touched, shouldRefreshSidebar);
       }
-      if (tid) this.streamPacerStore.clearThreadPacerEntries(tid);
-      else this.streamPacerStore.clearAllPacerEntries();
+      if (tid) {
+        this.streamPacerStore.clearThreadPacerEntries(tid);
+        clearWaveWatermarksForThread(tid);
+      } else {
+        this.streamPacerStore.clearAllPacerEntries();
+        clearAllWaveWatermarks();
+      }
       addTouched(touched, "streamPacer", "threadLive");
       if (tid) {
         this.options.onScheduleSidebarRefresh?.(method);
@@ -1051,6 +1057,7 @@ class WorkspaceEventsBridgeImpl {
       const previousThread = this.threadLiveStore.getState().byThreadId[threadId]?.thread ?? null;
       const deviceId = this.options.transport?.getDeviceId?.() ?? this.sessionStore.getState().deviceId ?? undefined;
       clearEvictedEditTurns(threadId);
+      clearWaveWatermarksForThread(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
       this.receiptStore.getState().purgeThreadState(threadId);
       this.sidebarStore.getState().resolveDeletionOutcome(threadId, { ok: true, deleted: true, threadId, receiptState: "completed" });
@@ -1131,6 +1138,7 @@ class WorkspaceEventsBridgeImpl {
         return this.result(method, threadId, touched);
       }
       clearEvictedEditTurns(threadId);
+      clearWaveWatermarksForThread(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
       const threadTargetKey = buildReceiptTargetKey({ threadId });
       for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
@@ -1494,6 +1502,7 @@ class WorkspaceEventsBridgeImpl {
         const cutIndex = confirmedClaudeEditHandoff.editedTurnId ? existingTurns.findIndex(t => t.id === confirmedClaudeEditHandoff.editedTurnId) : -1;
         const evictedSlice = cutIndex >= 0 ? existingTurns.slice(cutIndex) : existingTurns.filter(t => !authoritativeIds.has(t.id));
         recordEvictedEditTurns(threadId, [...evictedSlice, confirmedClaudeEditHandoff.editedTurnId], confirmedClaudeEditHandoff.confirmedTurnId);
+        clearWaveWatermarksForThread(threadId);
         this.purgeOwnersEvictedBranch(
           threadId,
           evictedSlice,
@@ -2349,6 +2358,10 @@ class WorkspaceEventsBridgeImpl {
             const currentSlice = this.threadLiveStore.getState().byThreadId[targetThreadId];
             const evictedSlice = existingTurns.slice(cutIndex);
             recordEvictedEditTurns(targetThreadId, evictedSlice, turnId);
+            clearWaveWatermarksForThread(
+              targetThreadId,
+              evictedSlice.map(t => t.id),
+            );
             this.purgeOwnersEvictedBranch(
               targetThreadId,
               evictedSlice,

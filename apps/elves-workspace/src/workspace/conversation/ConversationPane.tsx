@@ -117,9 +117,10 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
   // 挂载时已经有的字一次全显不重打，只有挂载以后新到的才平滑出；正常完成继续在 8 帧内补完尾字，停止/报错/切走会话立即落定当前全文。
   const isActivePane = rowProps.paneActive !== false;
   const isImmediateFinish = rowProps.isImmediateFinish === true;
-  const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.id}` : null;
+  // 阶段 3.1 返工（R3）：pacerKey 与实时文本读取按 turnId 隔离，避免 AGY 跨轮复用 agy-msg-2 串改前轮正文。
+  const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.turnId || "_"}:${item.id}` : null;
   // 阶段 2-1 + 阶段 1 补修（防穿透保活槽 memo）：仅当前面板可见且正在流式输出时独立订阅自身文本，后台隐藏槽停订，切回前台首帧同步读出最新全文。
-  const assistantFullText = useLiveItemText(rowProps.pane.threadId, item.id, item.text || "", isActivePane && !isUser && item.streaming === true);
+  const assistantFullText = useLiveItemText(rowProps.pane.threadId, item.id, item.text || "", isActivePane && !isUser && item.streaming === true, item.turnId);
   // 阶段 1 返工（E16/F2/F3）：仅本次挂载在会话前台就绪后新诞生的新流式回复才从 0 平滑吐字并渐显首批块；
   // 挂载/重挂或保活切回时已存在的条目按默认 seedIfNew=true 直接全显且 0 淡入。
   const [mountAllowsInitialFade] = useState<boolean>(() => !isUser && rowProps.allowInitialStreamFade === true);
@@ -143,9 +144,9 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
         "max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
         // 用户要求（6072e9be6:conversation.css:14,18,381,839,943）：
         // 用户气泡无边框，桌面 max-w 85%、手机 95%，18px 圆角、12px 18px 内边距、whitespace-pre-wrap 与 1.625 行高；
-        // 注意（2026-12-24 · 方案 A）：此处的 whitespace-pre-wrap 仅服务于非 Markdown 内容（如 QuestionRepliesContent）；
-        // 内部 .markdown 已在 markdown.css 中重置为 white-space: normal，避免 marked 块级标签间的 `\n` 被渲染为多余空行。
-        // 若后续收到“用户消息连续空格被折叠”等相关反馈，请同步核对 markdown.css 的 `.user-bubble .markdown` 注释说明与方案取舍，切勿单独删掉重置规则。
+        // 用户要求（2026-12-29）：.user-bubble 与内部 .markdown 均保持 white-space: pre-wrap 以保留用户输入的连续普通空格；
+        // 块级标签间的 marked 排版 `\n` 由 markdownRenderer.ts 的 stripUserMessageInterBlockNewlines() 精确剔除，避免列表/引用/表格多余空行复发。
+        // 同步核对 markdown.css 的 `.user-bubble .markdown` 注释说明与 tablePrefix.ts 的 buildTableRawHtml 紧凑模式，切勿绕过剔除逻辑。
         // 助手正文行高 1.625，手机端 0.92857rem，且末段由 markdown.css 清零下边距，确保操作栏紧贴正文无偏移。
         // 按 v0.1.3 基线还原（UIP-0139、UIP-0140、UIP-0141、UIP-0142）：桌面与手机正文及气泡统一 overflow-wrap: anywhere；.user-bubble 保持 min-width: auto，仅助手 .markdown 设 min-w-0。
         // 用户要求（2026-12-22）：会话左侧消息导航定位的蓝色发光仅覆盖消息框（.user-bubble）本身大小，严禁超出气泡边界。
@@ -215,7 +216,7 @@ export function MessageRow(props: PaneMessageRowProps) {
   const handleCopyFullText = useCallback(() => {
     const copyItem =
       item.role !== "user" && item.streaming === true && pane.threadId && item.id
-        ? { ...item, text: getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true) }
+        ? { ...item, text: getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true, item.turnId) }
         : item;
     executeCopyTranscriptItem(copyItem, { onCopyMessageText: props.onCopyMessageText, onNotice: props.onNotice });
   }, [item, pane.threadId, props.onCopyMessageText, props.onNotice]);
@@ -237,7 +238,7 @@ export function MessageRow(props: PaneMessageRowProps) {
   const handleQuoteSelection = useCallback(() => {
     const fallbackText =
       item.role !== "user" && item.streaming === true && pane.threadId && item.id
-        ? getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true)
+        ? getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true, item.turnId)
         : item.text || "";
     const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || fallbackText;
     if (selected.trim()) props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });

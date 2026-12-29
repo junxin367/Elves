@@ -68,7 +68,7 @@ pub(super) async fn antigravity_settings(
     )
     .await?;
 
-    // OPT-036：读取已启用实例的钩子页时（非只读访问），先在独占写锁下按需完成首次受管钩子自动安装/升级。
+    // 仅可写、已启用实例清理旧版超时钩子；不再自动安装或重建已删除的条目。
     let auto_reconcile_hooks = !write
         && section == "hooks"
         && !state.settings.read_only
@@ -97,11 +97,10 @@ pub(super) async fn antigravity_settings(
             user: &environment.user,
             gemini_root,
             user_home_root: target.antigravity_home_root.as_deref(),
-            instance_home_display: (!target.home.is_empty()).then_some(target.home.as_str()),
         };
         if matches!(
-            crate::managed_hooks::reconcile_antigravity_managed_hooks(directory, &hook_target),
-            Ok(crate::managed_hooks::ReconcileHooksOutcome::InstalledOrUpdated)
+            crate::managed_hooks::remove_legacy_timeout_hook(directory, &hook_target),
+            Ok(true)
         ) {
             state
                 .controller
@@ -324,50 +323,23 @@ async fn apply_antigravity_write(
             }
             let hook_change = &changes["hook"];
             let expected_rev = payload["expectedRevision"].as_str().unwrap_or("");
-            if let Some(action) = hook_change["action"].as_str() {
-                let hook_id = hook_change["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 200)
-                    .ok_or_else(|| ApiError::new(400, "请选择当前实例的受管钩子"))?;
-                let is_local = target
-                    .antigravity_config
-                    .as_ref()
-                    .is_none_or(|c| c.is_local());
-                let hook_target = crate::managed_hooks::AntigravityHookTarget {
-                    instance_id: instance,
-                    is_local,
-                    distribution: &environment.distribution,
-                    user: &environment.user,
-                    gemini_root,
-                    user_home_root: target.antigravity_home_root.as_deref(),
-                    instance_home_display: (!target.home.is_empty())
-                        .then_some(target.home.as_str()),
-                };
-                crate::managed_hooks::apply_antigravity_managed_hook_action(
-                    &state.controller.state_dir,
-                    &hook_target,
-                    expected_rev,
-                    hook_id,
-                    action,
-                    authorization,
-                )
-                .await?;
-            } else {
-                let is_local = target
-                    .antigravity_config
-                    .as_ref()
-                    .is_none_or(|c| c.is_local());
-                let wsl_write_target = (!is_local)
-                    .then_some((environment.distribution.as_str(), environment.user.as_str()));
-                crate::antigravity::local_store::update_hook_enabled(
-                    gemini_root,
-                    expected_rev,
-                    hook_change,
-                    wsl_write_target,
-                    authorization,
-                )
-                .await?;
+            if hook_change.get("action").is_some() {
+                return Err(ApiError::new(400, "仅支持切换已有钩子的启用状态"));
             }
+            let is_local = target
+                .antigravity_config
+                .as_ref()
+                .is_none_or(|c| c.is_local());
+            let wsl_write_target = (!is_local)
+                .then_some((environment.distribution.as_str(), environment.user.as_str()));
+            crate::antigravity::local_store::update_hook_enabled(
+                gemini_root,
+                expected_rev,
+                hook_change,
+                wsl_write_target,
+                authorization,
+            )
+            .await?;
             state
                 .controller
                 .engines
@@ -663,10 +635,8 @@ fn build_antigravity_section_view(
             )
         }
         "hooks" => {
-            let (inv, rev) = crate::antigravity::local_store::read_hooks_inventory_with_managed(
-                gemini_root,
-                read_only,
-            )?;
+            let (inv, rev) =
+                crate::antigravity::local_store::read_hooks_inventory(gemini_root, read_only)?;
             (
                 json!({}),
                 rev,

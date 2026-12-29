@@ -17,6 +17,7 @@ import { streamPacerExternalStore, useReceiptStore, useSessionStore, useSidebarS
 import { clearStoredPendingReceipts } from "../../stores/receiptStore";
 import type { ReaderStoreHook } from "../reader/readerStore";
 import { useReaderStore } from "../reader/readerStore";
+import { clearAllWaveWatermarks } from "../waveLifecycleModel";
 import { validateReceiptEnvelope } from "./runtimeTransport";
 
 export const ACCESS_KEY_PATTERN = /^[\x21-\x7e]{8,256}$/;
@@ -563,6 +564,7 @@ class AuthControllerRuntime {
     this.sidebarStore.getState().reset();
     this.deps.sessionStore.getState().reset();
     this.streamPacer.clearAllPacerEntries();
+    clearAllWaveWatermarks();
     // 同步清理迁移协议层的 core/state 与连接鉴权标记，保持单一会话真相源一致。
     setCoreSession(null);
     setCoreConnected(false);

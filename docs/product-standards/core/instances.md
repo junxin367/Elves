@@ -158,23 +158,15 @@ Claude Skill 的“关闭”写入对应名称的 `"off"` 覆盖项；“开启�
 
 ### 受管钩子
 
-Elves 统一受管钩子（`elves-*`）遵循以下生命周期与命名约定：内置受管钩子键名统一采用全小写连字符 `kebab-case`（`[a-z0-9-]`），以 `elves-` 开头，**优先使用简短钩子名称**，严禁包含下划线 `_`、大写字母、`harness` 词段与 `agy` 等缩写；**整条钩子名最多只允许 4 个 `-` 连接符**（`1..=4` 个 `-`，禁止空段），且**除 `elves-<codex|claude|antigravity>-`（实例专属）或 `elves-`（跨实例通用）前缀外，功能后缀长度不得超出 20 个字符**（`1..=20`）——实例专属钩子固定为 `elves-<codex|claude|antigravity>-<简短功能名>`（首期为 `elves-antigravity-cmd-timeout`，共 3 个 `-`、后缀 11 字符），跨实例通用钩子固定为 `elves-<简短功能名>`（第二段避开保留实例全称；
+Elves 统一受管钩子（`elves-*`）遵循以下生命周期与命名约定：内置受管钩子键名统一采用全小写连字符 `kebab-case`（`[a-z0-9-]`），以 `elves-` 开头，**优先使用简短钩子名称**，严禁包含下划线 `_`、大写字母、`harness` 词段与 `agy` 等缩写；**整条钩子名最多只允许 4 个 `-` 连接符**（`1..=4` 个 `-`，禁止空段），且**除 `elves-<codex|claude|antigravity>-`（实例专属）或 `elves-`（跨实例通用）前缀外，功能后缀长度不得超出 20 个字符**（`1..=20`）——实例专属钩子固定为 `elves-<codex|claude|antigravity>-<简短功能名>`，跨实例通用钩子固定为 `elves-<简短功能名>`（第二段避开保留实例全称；
 
 该命名同时 100% 原生兼容 Antigravity `hooks.json` 顶层键、Codex `config.toml` `[hooks.state.<key>]` TOML 裸键及 `hooks/list` `key`、Claude `settings.json` 事件规则下的受管脚本文件名）。
 
-受管脚本按 `<实例 Home>/.elves/hooks/<backend>/<hook-name>.<ext>` 自包含落盘，仅经标准输入/输出处理 JSON，不依赖 Elves 后台服务在线或本地回环端口；配置文件中的命令内置存在性短路包装（脚本或二进制缺失时立即输出 `{}` 并以退出码 `0` 放行，避免孤儿 Hook 阻塞外部裸跑 CLI）：WSL 实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 执行；
-
-Windows 与 macOS 本机 `antigravity:local` 实例落盘本机受管脚本（Windows 为无双引号 `pushd` 包装的 `.cmd`，macOS 为 `/bin/sh` 包装的 `.sh`），内部统一经 `resolve_callback_executable` 调用原生回调入口（Windows 优先同目录无窗口轻量回调器 `elves-callback.exe`、Debug 版 `elves-callback-debug.exe`、冷启约 `14ms`，缺失回退 `elves.exe`；
-
-macOS 调用 `Elves.app/Contents/MacOS/elves`；双端均零 Python 外部依赖）。**受管脚本与钩子条目只在用户于设置页手动安装后写入**：全部 Antigravity 实例（Windows / macOS 本机与 WSL）由 Elves 派生 `agy acp` 时统一注入官方进程级环境变量 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，v3 起不再默认自动向全局 `~/.gemini/config/hooks.json` 写入钩子（避免 Windows 外部终端独立运行 `agy.exe` 引发控制台闪窗、macOS 未装 Xcode CLT 时触发 `/usr/bin/python3` 系统弹窗，以及 `PreToolUse` 改写参数的提示横幅混入工具输出），并对 v1 / v2 历史自动注入条目执行一次性静默清理、100% 保留用户自有钩子。
+`elves-antigravity-cmd-timeout`（早期名称 `elves_antigravity_command_timeout`）已下线。本机与 WSL 均不再安装该钩子、提供重装入口或修改 `run_command` 的 `NotificationTimeoutSeconds`；启动 `agy acp` 不再强制设置 90 秒空闲唤醒间隔。保留 AGY 原生通知、用户环境和命令自身指定的超时。
 
 受管钩子台账保存于 `<state_dir>/managed-hooks.json`（Debug 版与正式版物理隔离），Windows 宿主机操作真实 WSL UNC 路径时经 `harness-exec` 的 WSL 常驻脚本池在目标 WSL `(distribution, user)` 用户上下文内原子写入（保留原文件 `st_mode & 0o7777`、BOM 与换行风格，避免 UNC 建出 `root` 属主文件）。
 
-首期 `elves-antigravity-cmd-timeout` 在 `PreToolUse` 的非守护 `run_command`（`IsDaemon != true`）未显式提供正数 `NotificationTimeoutSeconds` 时默认注入 `90` 秒超时唤醒（不覆盖显式传参与守护命令）；手动安装后的条目由后续启动继续维护并平滑升级，若原 `hooks.json` 存在 JSON 语法损坏或非对象根结构则严禁覆盖或清空并如实报告解析错误，保留用户既有 `enabled: false` 与其他同名自定义钩子。
-
-「设置 → 扩展 → 钩子」对受管钩子标识「Elves 受管钩子」，已安装态同时提供「卸载」按钮与独立启停开关（「卸载」在左、开关在右），卸载后记录 `userRemoved: true`（后续重启不再自动重装）并保留“未安装 + 「安装」按钮”占位条目供随时重装（只读访问禁用写操作）；手动安装、启停或卸载写盘成功后同步将该实例存量共享宿主标记为 `Draining`（不强杀运行中会话）使新轮次立即加载最新 `hooks.json`。
-
-Windows 安装包覆盖升级保留受管钩子并平滑更新脚本版本，仅在真正卸载（`Elves.nsi` 的 `Section "Uninstall"`）时调用 `"$INSTDIR\elves.exe" --uninstall-managed-hooks`（复用 `ELVES_USER_PROFILE` 还原普通用户台账）自动清理全部已登记受管钩子键（校验 `.elves/hooks/` 归属，不触碰用户自建钩子与 `~/.elves` 数据）及受管脚本目录，离线或已卸载 WSL 发行版仅记录提示不阻塞卸载。
+升级后准备实例宿主或以可写身份读取已启用实例的钩子页时，清理旧版自动及手动安装的超时钩子。Windows 卸载程序在删除 `elves.exe` 前调用 `--uninstall-managed-hooks`，核对本机和已登记 WSL 实例。只清理匹配原包装命令的规则、确认归属的固定路径脚本与对应台账；保留同名自定义规则和其他用户数据。配置损坏或实例不可达时不清空原文件，不阻塞卸载。
 
 ### 扩展搜索与 Skills 管理
 

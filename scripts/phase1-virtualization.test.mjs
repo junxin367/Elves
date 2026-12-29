@@ -3050,3 +3050,81 @@ test("冷打开 startRenderingFromBottom：items 从 0 -> N 首次填充直接�
   assert.equal(domLayoutReads, 0, "无残态左键点击页面其他区域不得触发任何 DOM 几何同步回流");
   fslTracker.dispose();
 });
+
+test("阶段 3 & 3.1 返工回归（R7/S3）：taskPlanScroll 交接正文走唯一写入函数且标记 userInitiated，保活槽切出前恢复未滚左键暂挂跟随", async () => {
+  const { mountTaskPlanScroll } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/taskPlanScroll.ts");
+  const { getLastTranscriptScrollWrite, getLastWrittenTranscriptScrollTop } = await importWorkspaceModule(
+    "apps/elves-workspace/src/engines/virtual/transcriptScrollWriter.ts",
+  );
+
+  // R7：.turn-plan 滚轮越界交接给 messages 时，必须经唯一写入函数更新落点并标明 userInitiated=true
+  const wheelListeners = [];
+  const planDetails = { open: true };
+  const planList = {
+    isConnected: true,
+    parentElement: planDetails,
+    scrollTop: 0,
+    scrollHeight: 120,
+    clientHeight: 120,
+    closest: sel => (sel === ".turn-plan-block > .turn-plan" ? planList : null),
+  };
+  const messagesEl = {
+    isConnected: true,
+    scrollTop: 500,
+    scrollHeight: 1200,
+    clientHeight: 400,
+    classList: { add() {}, remove() {} },
+    contains: node => node === planList,
+    addEventListener(type, fn) {
+      if (type === "wheel") wheelListeners.push(fn);
+    },
+    removeEventListener() {},
+  };
+  const targetInPlan = {
+    parentElement: planList,
+  };
+  const handle = mountTaskPlanScroll(messagesEl, { onConversationScroll: () => {} });
+  try {
+    let prevented = false;
+    for (const fn of wheelListeners) {
+      fn({
+        target: targetInPlan,
+        cancelable: true,
+        defaultPrevented: false,
+        deltaX: 0,
+        deltaY: -60,
+        deltaMode: 0,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+    }
+    assert.equal(prevented, true);
+    assert.equal(messagesEl.scrollTop, 440, "R7: 向上滚轮交接应将 messages.scrollTop 从 500 移至 440");
+    assert.equal(getLastWrittenTranscriptScrollTop(messagesEl), 440, "R7: 唯一写入函数落点必须同步更新为 440");
+    assert.equal(getLastTranscriptScrollWrite(messagesEl)?.userInitiated, true, "R7: 落点记录必须标明 userInitiated=true");
+    assert.equal(getLastTranscriptScrollWrite(messagesEl)?.previousActualTop, 500, "R7: 落点记录必须保留 previousActualTop=500");
+  } finally {
+    handle.dispose();
+  }
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const taskPlanSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/taskPlanScroll.ts"), "utf8");
+  assert.equal(/\.scrollTop\s*=/.test(taskPlanSource), false, "R7: taskPlanScroll.ts 内不得再保留裸 .scrollTop = 赋值");
+
+  // S3：左键按住正文暂挂跟随期间未上滚即切出保活槽，应在 persistCurrentSnapshot 之前恢复按住前 autoFollow
+  const vtSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(
+    vtSource,
+    /restorePendingFollowHoldBeforeDeactivate/,
+    "S3: VirtualizedTranscript.tsx 必须定义并在保活槽切出保存快照前调用 restorePendingFollowHoldBeforeDeactivate",
+  );
+  assert.match(
+    vtSource,
+    /restorePendingFollowHoldBeforeDeactivateRef\.current\?\.\(\)[\s\S]{0,200}persistCurrentSnapshot\(/,
+    "S3: 保活槽失活保存快照前必须先同步恢复未上滚的左键暂挂跟随状态",
+  );
+});

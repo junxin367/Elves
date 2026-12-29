@@ -320,6 +320,58 @@ function CommandGroupBlock({
 }
 
 /**
+ * 阶段 3.1：单向活动组展开/收起状态机。
+ * 将 disclosure（展开/收起）与 running 计时文案解耦；同一 groupId 一旦自动收起即单向锁存 autoFolded，
+ * 无用户点击时绝不因上游瞬态回退自动弹开（消除 open: true -> false -> true 布局扑动）。
+ */
+function useMonotonicActivityDisclosure(
+  groupId: string,
+  collapsible: boolean,
+  showSummary: boolean,
+  defaultOpen: boolean,
+): {
+  readonly canUserToggle: boolean;
+  readonly outerOpen: boolean;
+  readonly setUserOverride: (next: boolean) => void;
+} {
+  const effectiveCollapsible = collapsible && showSummary;
+  const [disclosureState, setDisclosureState] = useState<{
+    readonly groupId: string;
+    readonly autoFolded: boolean;
+    readonly userOverride: boolean | null;
+  }>(() => ({
+    groupId,
+    autoFolded: effectiveCollapsible && !defaultOpen,
+    userOverride: null,
+  }));
+  if (disclosureState.groupId !== groupId) {
+    setDisclosureState({
+      groupId,
+      autoFolded: effectiveCollapsible && !defaultOpen,
+      userOverride: null,
+    });
+  } else if (effectiveCollapsible && !defaultOpen && !disclosureState.autoFolded) {
+    setDisclosureState({
+      ...disclosureState,
+      autoFolded: true,
+    });
+  }
+  const activeAutoFolded =
+    disclosureState.groupId === groupId ? disclosureState.autoFolded || (effectiveCollapsible && !defaultOpen) : effectiveCollapsible && !defaultOpen;
+  const activeUserOverride = disclosureState.groupId === groupId ? disclosureState.userOverride : null;
+  const canUserToggle = showSummary && (collapsible || activeAutoFolded);
+  const outerOpen = activeUserOverride !== null ? activeUserOverride : !activeAutoFolded;
+  const setUserOverride = (next: boolean) => {
+    setDisclosureState(prev => ({
+      groupId,
+      autoFolded: prev.groupId === groupId ? prev.autoFolded : activeAutoFolded,
+      userOverride: next,
+    }));
+  };
+  return { canUserToggle, outerOpen, setUserOverride };
+}
+
+/**
  * 三层独立可折叠过程活动组（对齐 6072e9be6:features/messages/activity.js & conversation.css:617-708）：
  * - 第 1 层 `details.activity-group`（`.collapsible` 或 `.activity-continuation`）：整组活动总览 + 耗时（formatDurationMs 中文格式）；
  * - 第 2 层 `details.command-group` / `details.image-view-item` / `.skill-read-item` / `.commentary` / `.subagent-item`：中层分组与活动内穿插条目；
@@ -362,9 +414,7 @@ export function ActivityGroup({
   className,
 }: ActivityGroupProps) {
   const reducedMotion = useThemeStore(state => state.reducedMotion);
-  const effectiveCollapsible = collapsible && showSummary;
-  const [manualOpen, setManualOpen] = useState(defaultOpen);
-  const outerOpen = effectiveCollapsible ? manualOpen : true;
+  const { canUserToggle, outerOpen, setUserOverride } = useMonotonicActivityDisclosure(groupId, collapsible, showSummary, defaultOpen);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const prevOuterOpenRef = useRef(outerOpen);
   const validStartedAtMs = typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0 ? startedAtMs : null;
@@ -501,7 +551,7 @@ export function ActivityGroup({
         "activity-group min-w-0 text-[1rem] text-muted",
         !showSummary && startsWithText ? "mt-0" : "mt-2",
         endsWithSummary ? "mb-4" : "mb-0",
-        effectiveCollapsible && "collapsible",
+        canUserToggle && "collapsible",
         !showSummary && "activity-continuation",
         className,
       )}
@@ -512,12 +562,12 @@ export function ActivityGroup({
         aria-label={showSummary ? summaryAriaLabel : undefined}
         onClick={event => {
           event.preventDefault();
-          if (!effectiveCollapsible) return;
-          const next = !manualOpen;
+          if (!canUserToggle) return;
+          const next = !outerOpen;
           if (!next) {
             captureTrackedToolScrollers(bodyRef.current, groupId, true);
           }
-          setManualOpen(next);
+          setUserOverride(next);
           onToggleOpen?.(next);
         }}
         className={cn(
@@ -527,7 +577,7 @@ export function ActivityGroup({
           // 用户要求滑动期间绝不误触「用时 42秒 >」等整行摘要的悬停高亮，且鼠标稳定悬停满 >= 300ms 才平滑提亮文字（移出 0ms 即时复位）。
           "transition-[color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
-          effectiveCollapsible
+          canUserToggle
             ? "cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
             : "uncollapsible is-placeholder cursor-default",
         )}
@@ -538,7 +588,7 @@ export function ActivityGroup({
             <ActivityFoldChevron
               open={outerOpen}
               withOpacity
-              className={cn("activity-chevron duration-200", !effectiveCollapsible && "pointer-events-none opacity-0")}
+              className={cn("activity-chevron duration-200", !canUserToggle && "pointer-events-none opacity-0")}
             />
           </>
         ) : null}

@@ -597,9 +597,17 @@
   }
 }
 
-/* 用户要求（2026-12-24，方案 E 调整 pr 为 6px）：右侧标签标题取消 "..." 省略号，
- * 仅在水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时右缘应用 16px → transparent 线性渐隐，
- * 兼容深浅色、半透顶栏与自定义背景图且短标题保持实色；与 ReaderTabBar.tsx 的 .workspace-reader-tab-title 联动。 */
+/* 用户要求（2026-12-24）：右侧标签标题取消 "..." 省略号，
+ * 静止态仅在水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时右缘应用 16px → transparent 线性渐隐，
+ * 兼容深浅色、半透顶栏与自定义背景图且短标题保持实色；
+ * 用户要求（2026-12-29，方案 A）：桌面端关闭按钮不单独占位，Hover / :focus-visible 时浮层叠加在右侧并由标题渐隐让位，
+ * - 触屏/粗指针等非 hover 环境默认保持常规流 24×24 常显占位（pr: 6px、mr: 4px），避免无法点击关闭或遮挡标题；
+ * - 桌面端（@media (hover: hover) and (pointer: fine)）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
+ * - 关闭按钮宽 24px 距右内边 4px，top/bottom: 0 + margin-block: auto 整数居中（32px 内高下上下各 4px、含边框外距 5px，与 10px 外圆角同心）；
+ * - <Icon name="close" size={14} /> 所在 24×24 悬停底框左缘距右内边 28px（right: 4px + width: 24px）；标题右缘距右内边 9px，
+ *   故 calc(100% - 19px) 正好对齐悬停底框左缘（底框内彻底无残字穿透），calc(100% - 36px) 开始 17px 渐隐，短标题（「变更」「文件」约 24px）保持实色；
+ * - 采用 :has(:focus-visible) 而非 :focus-within，避免鼠标点击切换标签后移开指针仍保持关闭按钮常显与标题渐隐；
+ * - 与 ReaderTabBar.tsx 的 .workspace-reader-tab-select / .workspace-reader-tab-title / .workspace-reader-tab-close 联动。 */
 .workspace-reader-tab-title {
   text-overflow: clip;
 }
@@ -607,6 +615,54 @@
 .workspace-reader-tab-title[data-quote-overflow="true"] {
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+}
+
+.workspace-reader-tab-select {
+  padding-right: 6px;
+}
+
+.workspace-reader-tab-close {
+  margin-right: 4px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .workspace-reader-tab-select {
+    padding-right: 9px;
+  }
+
+  .workspace-reader-tab-close {
+    position: absolute;
+    top: 0;
+    right: 4px;
+    bottom: 0;
+    margin-block: auto;
+    margin-right: 0;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 2;
+    transition:
+      opacity 140ms ease-out,
+      background-color 150ms ease-out,
+      color 150ms ease-out;
+  }
+
+  .workspace-reader-tab:hover .workspace-reader-tab-close,
+  .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-close {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .workspace-reader-tab:hover .workspace-reader-tab-title,
+  .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-title {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-reader-tab-close {
+    transition: none;
+  }
 }
 
 /* 对齐 6072e9be6 features.css:2201：存在背景图片时设置子导航选中项改用文字色 8% 半透明底，透出底图，

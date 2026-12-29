@@ -1,6 +1,9 @@
 // 按 6072e9be6 恢复（LP-0581）：旧位置 assets/harness/features/conversation/task-plan-scroll.js:1-265
 // 任务清单保留内部滚动；手势只在清单与所属会话之间交接，不接管正文中的代码、表格等滚动区。
 
+import { writeTranscriptScrollTop } from "../../engines/virtual/transcriptScrollWriter";
+import { applyTurnPlanInnerScrollTop } from "./turnPlanInnerScroll";
+
 const handledTaskPlanScrollEvents = new WeakSet<Event>();
 
 export function taskPlanScrollHandled(event: Event | null | undefined): boolean {
@@ -125,12 +128,16 @@ function consumeTaskPlanScrollDelta(ctx: ConsumeTaskPlanScrollContext, node: HTM
   const used = after - before;
   if (used) {
     if (node === messages && delta < 0) {
-      // 向上滚动先通知会话即时退出跟随并联动输入区，再改写 scrollTop。
+      // 向上滚动先通知会话即时退出跟随并联动输入区，再经唯一写入函数改写 scrollTop（标明 userInitiated=true）。
       onConversationScroll(used, { totalDelta: delta, after });
-      node.scrollTop = after;
+      writeTranscriptScrollTop(messages, after, { force: true, userInitiated: true, source: "task-plan-handoff" });
       scrollPositions.set(node, { desired: after, actual: boundedScrollTop(node) });
     } else {
-      node.scrollTop = after;
+      if (node === messages) {
+        writeTranscriptScrollTop(messages, after, { force: true, userInitiated: true, source: "task-plan-handoff" });
+      } else {
+        applyTurnPlanInnerScrollTop(node, after);
+      }
       const actualAfter = boundedScrollTop(node);
       scrollPositions.set(node, { desired: after, actual: actualAfter });
       if (node === messages) {

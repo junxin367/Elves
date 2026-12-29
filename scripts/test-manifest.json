@@ -25,6 +25,7 @@
     "scripts/workspace-tabs.test.mjs",
     "scripts/conversation-pane-dom.test.mjs",
     "scripts/conversation-pane.test.mjs",
+    "scripts/activity-group-mbt.test.mjs",
     "scripts/windowed-transcript.test.mjs",
     "scripts/session-model.test.mjs",
     "scripts/mcp-settings.test.mjs",

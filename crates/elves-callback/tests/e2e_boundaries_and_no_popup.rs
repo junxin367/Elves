@@ -87,7 +87,7 @@ fn e2e_statusline_sink_managed_hook_and_diagnostic_logs_handle_all_boundaries() 
         br#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}}"#,
     );
     assert!(hook_out.status.success());
-    assert!(String::from_utf8_lossy(&hook_out.stdout).contains("NotificationTimeoutSeconds"));
+    assert_eq!(hook_out.stdout, b"{}");
 
     let bad_hook_out = run_managed_hook(
         "elves-antigravity-cmd-timeout",
