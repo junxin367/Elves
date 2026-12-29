@@ -1367,9 +1367,28 @@ fn concurrent_local_occupancy_probes_never_false_positive_on_free_session() {
 fn windows_transient_db_handle_is_filtered_by_confirm_while_persistent_handle_is_detected() {
     let (_dir, gemini, _presence, convs) =
         init_occupancy_dirs("antigravity-cli", "antigravity-cli");
-    let nid = "transient-db-sess";
-    let db_path = convs.join(format!("{nid}.db"));
-    std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
+    // 选出 .db 与 .db-wal 落在不同分片锁的会话 ID，利用 .db-wal 分片锁把探测线程精确冻结在
+    // 「首探命中 .db 冲突」与「进入 60ms 二次复核」之间，彻底消除 25ms/60ms 双向窄时间窗竞态。
+    let (nid, db_path, wal_path) = (0..128)
+        .find_map(|idx| {
+            let candidate = format!("transient-db-sess-{idx}");
+            let db = convs.join(format!("{candidate}.db"));
+            let wal = convs.join(format!("{candidate}.db-wal"));
+            std::fs::write(&db, b"sqlite-placeholder").unwrap();
+            std::fs::write(&wal, b"").unwrap();
+            let same_stripe = std::ptr::eq(
+                local_occupancy_stripe_for_path(&db),
+                local_occupancy_stripe_for_path(&wal),
+            );
+            if !same_stripe {
+                Some((candidate, db, wal))
+            } else {
+                let _ = std::fs::remove_file(&db);
+                let _ = std::fs::remove_file(&wal);
+                None
+            }
+        })
+        .expect("64 分片锁内必可找到 .db 与 .db-wal 分属不同桶的测试路径");
 
     // 1) 持续持有 .db 句柄时，启用二次复核仍稳定检出 DbHandle
     let persistent = std::fs::OpenOptions::new()
@@ -1377,44 +1396,58 @@ fn windows_transient_db_handle_is_filtered_by_confirm_while_persistent_handle_is
         .write(true)
         .open(&db_path)
         .unwrap();
-    let hit = probe_local_session_occupancy(&gemini, nid, true);
+    let hit = probe_local_session_occupancy(&gemini, &nid, true);
     assert_eq!(hit.map(|h| h.kind), Some(LocalOccupancyKind::DbHandle));
     drop(persistent);
 
-    // 2) 短暂只读打开 30ms 后释放（模拟杀毒/索引扫描）：先确认无复核会命中，再验证复核路径实际走满 ~60ms 且过滤掉闪锁
-    let db_for_thread = db_path.clone();
-    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let ready_worker = std::sync::Arc::clone(&ready);
-    let release_gate = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let release_worker = std::sync::Arc::clone(&release_gate);
-    let scanner = std::thread::spawn(move || {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&db_for_thread)
-            .unwrap();
-        ready_worker.wait();
-        release_worker.wait();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        drop(file);
-    });
-    ready.wait();
+    // 2) 短暂只读打开后释放（模拟杀毒/索引扫描）：
+    //    先确认无复核必命中，再在探测线程命中 .db 首探后被 wal_stripe 卡停（60ms 复核尚未开始）时同步释放句柄，
+    //    随后放行 wal_stripe，确保句柄释放严格早于 60ms 二次复核，且复核路径真实走满 60ms 并过滤掉闪锁。
+    let transient = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&db_path)
+        .unwrap();
     assert_eq!(
-        probe_local_session_occupancy(&gemini, nid, false).map(|h| h.kind),
+        probe_local_session_occupancy(&gemini, &nid, false).map(|h| h.kind),
         Some(LocalOccupancyKind::DbHandle),
-        "先决确认：scanner 持句柄期间无复核探测必须命中 DbHandle"
+        "先决确认：持句柄期间无复核探测必须命中 DbHandle"
     );
-    let started = std::time::Instant::now();
-    release_gate.wait();
+
+    let wal_guard = local_occupancy_stripe_for_path(&wal_path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let entered_worker = std::sync::Arc::clone(&entered);
+    let gemini_worker = gemini.clone();
+    let nid_worker = nid.clone();
+    let probe_thread = std::thread::spawn(move || {
+        entered_worker.wait();
+        probe_local_session_occupancy(&gemini_worker, &nid_worker, true)
+    });
+
+    entered.wait();
+    // wal_guard 阻止探测线程进入 60ms 复核，此处无需顾忌 60ms 上限，给足宽裕窗口让 .db 首探完成并停在 wal_stripe 上。
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let finished_before_release = probe_thread.is_finished();
+    // 严格先关闭瞬时句柄，再放行 wal_stripe 启动 60ms 二次复核，避免释放锁前 panic 污染全局分片锁。
+    drop(transient);
+    let confirm_started = std::time::Instant::now();
+    drop(wal_guard);
+
+    let confirm_result = probe_thread.join().unwrap();
+    let confirm_elapsed = confirm_started.elapsed();
+    assert!(
+        !finished_before_release,
+        "放行 wal 分片锁前探测线程必须已停在复核前阻塞点，不能提前结束"
+    );
     assert_eq!(
-        probe_local_session_occupancy(&gemini, nid, true),
-        None,
-        "毫秒级只读扫描触发的瞬时 .db 共享冲突应被 60ms 二次复核过滤"
+        confirm_result, None,
+        "瞬时只读扫描触发的 .db 共享冲突在句柄释放后应被 60ms 二次复核过滤"
     );
     assert!(
-        started.elapsed() >= std::time::Duration::from_millis(50),
-        "必须实际走过 60ms 二次复核路径，避免未命中首次冲突就虚假通过"
+        confirm_elapsed >= std::time::Duration::from_millis(45),
+        "放行后必须实际走过 60ms 二次复核路径，避免未命中首次冲突就虚假通过，实际 {confirm_elapsed:?}"
     );
-    scanner.join().unwrap();
 }
 
 #[cfg(windows)]

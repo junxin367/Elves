@@ -4503,6 +4503,7 @@ test("[LP-0116] 纯文件/文件夹可靠发送、旧服务能力拦截、跨轮
 
   // 1) C2-0664：支持 localFileInput 时纯文件/文件夹走可靠发送，确认前不显示正文，确认后渲染 mention 胶囊；旧服务不支持时拦截并提示「附件已保留」
   let resolveSend = null;
+  const requestStarted = Promise.withResolvers();
   const okFx = await makeComposerRuntimeFixture({
     capabilities: { localFileInput: true },
     onCallJson: (_url, body, opts) =>
@@ -4513,6 +4514,7 @@ test("[LP-0116] 纯文件/文件夹可靠发送、旧服务能力拦截、跨轮
             state: "completed",
             result: { ok: true, threadId: "main", clientUserMessageId: body.clientUserMessageId, deliveryState: "accepted" },
           });
+        requestStarted.resolve();
       }),
   });
   try {
@@ -4523,7 +4525,8 @@ test("[LP-0116] 纯文件/文件夹可靠发送、旧服务能力拦截、跨轮
       backend: "codex",
       draft: { text: "", files: localFiles },
     });
-    await new Promise(r => setTimeout(r, 10));
+    await requestStarted.promise;
+    await Promise.resolve();
     assert.equal(okFx.calls.length, 1);
     assert.equal(okFx.calls[0].body.prompt, "");
     assert.deepEqual(okFx.calls[0].body.files, localFiles);
@@ -5751,6 +5754,7 @@ test("LP-0053：[Suite6-direct/queue/compact] 主/侧同帧连点只直发一次
 
       const disk = new Map();
       const pendingSend = Promise.withResolvers();
+      const sendStarted = Promise.withResolvers();
       const pendingPersist = Promise.withResolvers();
       let sendCalls = 0;
       let lastSendBody = null;
@@ -5761,6 +5765,7 @@ test("LP-0053：[Suite6-direct/queue/compact] 主/侧同帧连点只直发一次
             if (reqPath === "/api/action/send") {
               sendCalls += 1;
               lastSendBody = body;
+              sendStarted.resolve();
               await pendingSend.promise;
               return {
                 requestId: opts?.idempotencyKey,
@@ -5827,7 +5832,8 @@ test("LP-0053：[Suite6-direct/queue/compact] 主/侧同帧连点只直发一次
         draft: { text: "对等直发测试消息" },
       });
       pendingPersist.resolve();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await sendStarted.promise;
+      await Promise.resolve();
       try {
         const whileInFlightTurns = receipt.getState().reconcileOwnerTurns(ownerKey, live.getState().byThreadId[threadId]?.turns ?? [], { threadId }).turns;
         const whileInFlightText = whileInFlightTurns.flatMap(t => t.items.map(it => it.text ?? "")).join("\n");
@@ -6104,23 +6110,29 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
         queuedMessages: [{ id: "q-rcpt-1", text: "待暂停排队项", paused: false, manualPaused: false }],
         authoritative: true,
       });
-      const approval = approvalCtrlMod.createApprovalController({ transport, threadLiveStore: live, receiptStore: receipt, sidebarStore: sb, sessionStore });
-      const composer = composerCtrlMod.createComposerController({
-        transport,
-        threadLiveStore: live,
-        receiptStore: receipt,
-        sidebarStore: sb,
-        sessionStore,
-        queueHooks: { reloadQueue: tid => approval.reloadQueue(tid) },
-      });
-      receipt.getState().setPending(ownerKey, {
-        clientMessageId: "q-rcpt-1",
-        messageId: "q-rcpt-1",
-        receiptId: "r-q-ok",
-        threadId: codexId,
-        action: "pauseQueued",
-        state: "unknown",
-      });
+      const createQueueCtrls = () => {
+        const approval = approvalCtrlMod.createApprovalController({ transport, threadLiveStore: live, receiptStore: receipt, sidebarStore: sb, sessionStore });
+        const composer = composerCtrlMod.createComposerController({
+          transport,
+          threadLiveStore: live,
+          receiptStore: receipt,
+          sidebarStore: sb,
+          sessionStore,
+          queueHooks: { reloadQueue: tid => approval.reloadQueue(tid) },
+        });
+        return { approval, composer };
+      };
+      const { approval, composer } = createQueueCtrls();
+      const setPausePending = () =>
+        receipt.getState().setPending(ownerKey, {
+          clientMessageId: "q-rcpt-1",
+          messageId: "q-rcpt-1",
+          receiptId: "r-q-ok",
+          threadId: codexId,
+          action: "pauseQueued",
+          state: "unknown",
+        });
+      setPausePending();
       await composer.pollPendingReceipt(ownerKey, "r-q-ok");
       const snapA = live.getState().byThreadId[codexId]?.queue;
       const pendingClearedA = receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: codexId })) === null;
@@ -6128,14 +6140,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
 
       // 同样核对 approval.recoverPendingActions 路径
       readQueueCalls = 0;
-      receipt.getState().setPending(ownerKey, {
-        clientMessageId: "q-rcpt-1",
-        messageId: "q-rcpt-1",
-        receiptId: "r-q-ok",
-        threadId: codexId,
-        action: "pauseQueued",
-        state: "unknown",
-      });
+      setPausePending();
       await approval.recoverPendingActions();
       const snapB = live.getState().byThreadId[codexId]?.queue;
       outcome.queue_completed = {
@@ -6167,12 +6172,23 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
           return { ok: true };
         },
       });
-      live.getState().ingestQueueSnapshot(codexId, {
-        queueEpoch: "ep-r2",
-        queueRevision: 1,
-        queuedMessages: [{ id: "q-rcpt-fail", text: "即将失败清空项", paused: false }],
-        authoritative: true,
-      });
+      const seedFailedQueue = () =>
+        live.getState().ingestQueueSnapshot(codexId, {
+          queueEpoch: "ep-r2",
+          queueRevision: 1,
+          queuedMessages: [{ id: "q-rcpt-fail", text: "即将失败清空项", paused: false }],
+          authoritative: true,
+        });
+      const setFailPending = () =>
+        receipt.getState().setPending(ownerKey, {
+          clientMessageId: "q-rcpt-fail",
+          messageId: "q-rcpt-fail",
+          receiptId: "r-q-fail",
+          threadId: codexId,
+          action: "pauseQueued",
+          state: "unknown",
+        });
+      seedFailedQueue();
       const approval = approvalCtrlMod.createApprovalController({ transport, threadLiveStore: live, receiptStore: receipt, sidebarStore: sb, sessionStore });
       const composer = composerCtrlMod.createComposerController({
         transport,
@@ -6182,34 +6198,15 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
         sessionStore,
         queueHooks: { reloadQueue: tid => approval.reloadQueue(tid) },
       });
-      receipt.getState().setPending(ownerKey, {
-        clientMessageId: "q-rcpt-fail",
-        messageId: "q-rcpt-fail",
-        receiptId: "r-q-fail",
-        threadId: codexId,
-        action: "pauseQueued",
-        state: "unknown",
-      });
+      setFailPending();
       await composer.pollPendingReceipt(ownerKey, "r-q-fail");
       const composerReloaded = readQueueCalls >= 1;
       const composerCount = live.getState().byThreadId[codexId]?.queue.messages.length ?? -1;
 
       // 同样核对 approval.recoverPendingActions failed 路径
-      live.getState().ingestQueueSnapshot(codexId, {
-        queueEpoch: "ep-r2",
-        queueRevision: 1,
-        queuedMessages: [{ id: "q-rcpt-fail", text: "即将失败清空项", paused: false }],
-        authoritative: true,
-      });
+      seedFailedQueue();
       readQueueCalls = 0;
-      receipt.getState().setPending(ownerKey, {
-        clientMessageId: "q-rcpt-fail",
-        messageId: "q-rcpt-fail",
-        receiptId: "r-q-fail",
-        threadId: codexId,
-        action: "pauseQueued",
-        state: "unknown",
-      });
+      setFailPending();
       await approval.recoverPendingActions();
       const snap = live.getState().byThreadId[codexId]?.queue;
       outcome.queue_failed = {
@@ -8127,29 +8124,48 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
   let mainPaneAbortReason = null;
   let sidePaneAbortReason = null;
   const sideVisEvents = [];
+  const paneDispatchEvents = [];
   const mainAttachments = [{ id: "att-m1", name: "main-pic.png" }];
   const sideAttachments = [{ id: "att-s1", name: "side-pic.png" }];
-  const createAttCtrl = list => ({
-    items: list,
-    snapshot: () => [...list],
-    clear: () => {
-      list.length = 0;
-    },
-  });
-  const mainAttCtrl = createAttCtrl(mainAttachments);
-  const sideAttCtrl = createAttCtrl(sideAttachments);
-  mainPaneFocus.attachments = mainAttCtrl;
-  mainPaneFocus.clearAttachments = () => mainAttCtrl.clear();
+  let mainAttachmentsClearCalls = 0;
+  let sideAttachmentsClearCalls = 0;
+  // 分别挂载 clearAttachments（主面板）与 attachments.clear（侧面板），同时覆盖 pane-registry.ts::clearAllPaneAttachments 两条真实分发分支
+  mainPaneFocus.clearAttachments = () => {
+    mainAttachmentsClearCalls += 1;
+    mainAttachments.length = 0;
+  };
   mainPaneFocus.abortReads = reason => {
     mainPaneAbortReason = reason;
   };
-  sidePaneFocus.attachments = sideAttCtrl;
-  sidePaneFocus.clearAttachments = () => sideAttCtrl.clear();
+  mainPaneFocus.handleModelsUpdated = () => {
+    paneDispatchEvents.push("main:models");
+  };
+  mainPaneFocus.handleSkillsUpdated = scope => {
+    paneDispatchEvents.push(`main:skills:${scope}`);
+  };
+  mainPaneFocus.setWorkspaceVisible = visible => {
+    paneDispatchEvents.push(`main:visible:${visible}`);
+  };
+  sidePaneFocus.attachments = {
+    clear: () => {
+      sideAttachmentsClearCalls += 1;
+      sideAttachments.length = 0;
+    },
+  };
   sidePaneFocus.abortReads = reason => {
     sidePaneAbortReason = reason;
   };
   sidePaneFocus.handlePageVisibilityChange = visible => {
     sideVisEvents.push(visible);
+  };
+  sidePaneFocus.handleModelsUpdated = () => {
+    paneDispatchEvents.push("side:models");
+  };
+  sidePaneFocus.handleSkillsUpdated = scope => {
+    paneDispatchEvents.push(`side:skills:${scope}`);
+  };
+  sidePaneFocus.setWorkspaceVisible = visible => {
+    paneDispatchEvents.push(`side:visible:${visible}`);
   };
 
   ssrPaneRegistry.registerMainConversationPane(mainPaneFocus);
@@ -8326,12 +8342,47 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
       "未授权时主面板提示词优化禁止抢焦",
     );
 
-    // 2) [R2-BUG05 / R1-BUG3] 登出前确认双面板独立租约与零分发异常
+    // 2) [R2-BUG05 / R1-BUG3] 登出前真实触发双面板事件分发与错误隔离，并确认双面板独立租约
     await authCtrl.connectSession();
     ssrLiveStore.clearLiveThreadStores();
     ssrLiveStore.putLiveThreadStore(SCOPE_PC, PARENT_ID, { thread: { id: PARENT_ID }, turns: new Map() });
     ssrLiveStore.putLiveThreadStore(SCOPE_PC, SIDE_ID, { thread: { id: SIDE_ID }, turns: new Map() });
-    assert.equal(ssrPaneRegistry.getPaneDispatchErrors().length, 0, "[PC][R2-BUG05] 双面板事件分发不得产生异常");
+    ssrPaneRegistry.notifyAllPanesModelsUpdated();
+    ssrPaneRegistry.notifyAllPanesSkillsUpdated("codex");
+    ssrPaneRegistry.notifyAllPanesWorkspaceVisibility(false);
+    ssrPaneRegistry.notifyAllPanesWorkspaceVisibility(true);
+    assert.deepEqual(
+      paneDispatchEvents,
+      [
+        "main:models",
+        "side:models",
+        "main:skills:codex",
+        "side:skills:codex",
+        "main:visible:false",
+        "side:visible:false",
+        "main:visible:true",
+        "side:visible:true",
+      ],
+      "[PC][R2-BUG05] 双面板必须真实收到 models/skills/workspaceVisibility 广播分发",
+    );
+    assert.equal(ssrPaneRegistry.getPaneDispatchErrors().length, 0, "[PC][R2-BUG05] 正常双面板事件分发不得产生异常");
+    // 反证隔离守卫：单面板回调抛错时，必须记录到 getPaneDispatchErrors 且不阻断另一面板分发
+    const origSideModelsHandler = sidePaneFocus.handleModelsUpdated;
+    paneDispatchEvents.length = 0;
+    sidePaneFocus.handleModelsUpdated = () => {
+      throw new Error("simulated-side-dispatch-failure");
+    };
+    try {
+      ssrPaneRegistry.notifyAllPanesModelsUpdated();
+      assert.deepEqual(paneDispatchEvents, ["main:models"], "[PC][R2-BUG05] 侧面板抛错不得阻断主面板继续接收事件分发");
+      const dispatchErrors = ssrPaneRegistry.getPaneDispatchErrors();
+      assert.equal(dispatchErrors.length, 1, "[PC][R2-BUG05] getPaneDispatchErrors 必须真实捕获面板分发异常");
+      assert.equal(dispatchErrors[0].event, "models.updated");
+      assert.equal(dispatchErrors[0].paneId, "side-pane-lp0113");
+    } finally {
+      sidePaneFocus.handleModelsUpdated = origSideModelsHandler;
+      ssrPaneRegistry.clearPaneDispatchErrors();
+    }
     assert.ok(
       ssrSessionModel.getSessionLeaseCount(SCOPE_PC, PARENT_ID) >= 1 && ssrSessionModel.getSessionLeaseCount(SCOPE_PC, SIDE_ID) >= 1,
       "[PC][R1-BUG3] 登出前主/侧面板均应在 session-model 持有租约",
@@ -8342,14 +8393,14 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
     assert.equal(mainCtrl.hasInFlightRead(), true, "[PC][R2-BUG08] 切后台前主面板必须确有在途读取");
     assert.equal(sideCtrl.hasInFlightRead(), true, "[PC][R2-BUG08] 切后台前侧边面板必须确有在途读取");
 
-    runtimeMod.handleWorkspaceVisibilityChange(true, {
+    const makeVisibilityDeps = ({ recordRetire = false, recordStart = false } = {}) => ({
       conversation: mainCtrl,
       sidebar: {
         retireForegroundReads: reason => {
-          sidebarRetireReason = reason;
+          if (recordRetire) sidebarRetireReason = reason;
         },
         startUnreadBadgePolling: () => {
-          badgePollingStarted += 1;
+          if (recordStart) badgePollingStarted += 1;
         },
         stopUnreadBadgePolling: () => {
           badgePollingStopped += 1;
@@ -8364,6 +8415,7 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
         },
       },
     });
+    runtimeMod.handleWorkspaceVisibilityChange(true, makeVisibilityDeps({ recordRetire: true, recordStart: true }));
 
     assert.equal(mainCtrl.hasInFlightRead(), false, "[PC][R2-BUG08] 页面进入后台时必须中止主面板全部在途读取");
     assert.equal(sideCtrl.hasInFlightRead(), false, "[PC][R2-BUG08] 页面进入后台时必须中止侧边面板全部在途读取");
@@ -8379,24 +8431,7 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
     assert.equal(badgePollingStarted, 1);
 
     // 回前台联动恢复
-    runtimeMod.handleWorkspaceVisibilityChange(false, {
-      conversation: mainCtrl,
-      sidebar: {
-        retireForegroundReads: () => {},
-        startUnreadBadgePolling: () => {},
-        stopUnreadBadgePolling: () => {
-          badgePollingStopped += 1;
-        },
-        syncUnreadBadge: () => {
-          badgeSynced += 1;
-        },
-      },
-      recovery: {
-        flush: () => {
-          recoveryFlushed += 1;
-        },
-      },
-    });
+    runtimeMod.handleWorkspaceVisibilityChange(false, makeVisibilityDeps());
     assert.deepEqual(sideVisEvents, [false, true], "回前台必须联动 notifySidePanesVisibilityChanged(true)");
     assert.equal(badgePollingStopped, 1);
     assert.equal(badgeSynced, 1);
@@ -8404,19 +8439,7 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
     releaseHistoryGate?.();
     await Promise.allSettled(pendingReads);
 
-    // 4A) [R1-BUG3 / R3-BUG3 / M2] PC 双面板各自带附件 + 持久化草稿 + 提示词优化 → 收到 remote/unauthorized 彻底清空
-    assert.equal(mainAttCtrl === sideAttCtrl, false, "[PC][M2] 主面板与侧边面板必须持有独立的附件控制器实例");
-    assert.deepEqual(
-      mainAttCtrl.snapshot().map(x => x.name),
-      ["main-pic.png"],
-      "[PC][M2] 主面板附件内存快照应仅含 main-pic.png",
-    );
-    assert.deepEqual(
-      sideAttCtrl.snapshot().map(x => x.name),
-      ["side-pic.png"],
-      "[PC][M2] 侧边附件内存快照应仅含 side-pic.png",
-    );
-
+    // 4A) [R1-BUG3 / R3-BUG3 / M2] PC 双面板各自带附件 + 持久化草稿 + 提示词优化 → 收到 remote/unauthorized 经 clearAllPaneAttachments 彻底清空
     const makeDraftWithAtt = (text, name) => ({
       text,
       fileMentions: [],
@@ -8444,13 +8467,18 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
     readerStoreInst.getState().openTab({ kind: "side", threadId: SIDE_ID, title: "对等侧边" });
     assert.ok(Object.keys(readerStoreInst.getState().sessions).length >= 1, "登出前侧边标签面板应处于打开状态");
 
+    mainAttachmentsClearCalls = 0;
+    sideAttachmentsClearCalls = 0;
     await authCtrl.handleUnauthorized(Object.assign(new Error("Unauthorized"), { code: 401 }));
     await pendingOpt;
 
     assert.equal(ssrSessionModel.getSessionLeaseCount(SCOPE_PC, PARENT_ID), 0, "[PC][R1-BUG3] 未授权后主面板租约必须清零");
     assert.equal(ssrSessionModel.getSessionLeaseCount(SCOPE_PC, SIDE_ID), 0, "[PC][R1-BUG3] 未授权后侧边面板租约必须清零");
-    assert.equal(mainAttCtrl.snapshot().length, 0, "[PC][M2][R3-BUG3] 未授权后主面板附件控制器内存快照必须清零");
-    assert.equal(sideAttCtrl.snapshot().length, 0, "[PC][M2][R3-BUG3] 未授权后侧边面板附件控制器内存快照必须清零");
+    // 精确计数 2 次：分别源于 authController.ts:598（resetSession 内直接清理）与 useWorkspaceRuntime.ts:344（onClearPrivateInputs 回调），防止后续退化为 3 次重复调用
+    assert.equal(mainAttachmentsClearCalls, 2, "[PC][M2][R3-BUG3] 未授权必须经 clearAllPaneAttachments 精确触发 2 次主面板 clearAttachments");
+    assert.equal(sideAttachmentsClearCalls, 2, "[PC][M2][R3-BUG3] 未授权必须经 clearAllPaneAttachments 精确触发 2 次侧边面板 attachments.clear");
+    assert.equal(mainAttachments.length, 0, "[PC][M2][R3-BUG3] 未授权后主面板附件清单必须清零");
+    assert.equal(sideAttachments.length, 0, "[PC][M2][R3-BUG3] 未授权后侧边面板附件清单必须清零");
     assert.equal(Object.keys(readerStoreInst.getState().sessions).length, 0, "[PC][R2-BUG08] 未授权后必须释放侧边标签面板");
     assert.equal(ssrLiveStore.liveThreadStoreCount(SCOPE_PC), 0, "[PC][4A-P1-4] 未授权后 liveStore 必须清零且绝不复活");
     assert.equal(await composerCtrl.loadDraft(PARENT_ID), null, "[PC][R3-BUG3] 未授权后主面板持久化草稿必须清空");
@@ -8481,10 +8509,13 @@ test("[LP-0113][Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板租约、切�
       await composerCtrl.saveDraft(PARENT_ID, makeDraftWithAtt("手机草稿", "mobile-pic.png"));
       assert.ok(ssrSessionModel.getSessionLeaseCount(SCOPE_MOBILE, PARENT_ID) >= 1, "[Mobile] 登出前应持有主会话租约");
 
+      mainAttachmentsClearCalls = 0;
       await authCtrl.logout();
 
       assert.equal(ssrSessionModel.getSessionLeaseCount(SCOPE_MOBILE, PARENT_ID), 0, "[Mobile][R1-BUG3] 手机端主动登出后主会话租约必须清零");
-      assert.equal(mainAttCtrl.snapshot().length, 0, "[Mobile][R3-BUG3] 手机端主动登出后主面板附件必须清零");
+      // 精确计数 2 次：源于 authController.ts:598 + useWorkspaceRuntime.ts:344 两处受控清理，防止后续退化为 3 次重复调用
+      assert.equal(mainAttachmentsClearCalls, 2, "[Mobile][R3-BUG3] 手机端主动登出后必须经 clearAllPaneAttachments 精确触发 2 次清空主面板附件");
+      assert.equal(mainAttachments.length, 0, "[Mobile][R3-BUG3] 手机端主动登出后主面板附件必须清零");
       assert.equal(ssrLiveStore.liveThreadStoreCount(SCOPE_MOBILE), 0, "[Mobile][4A-P1-4] 手机端主动登出后 liveStore 必须清零");
       assert.equal(await composerCtrl.loadDraft(PARENT_ID), null, "[Mobile][R3-BUG3] 手机端主动登出后持久化草稿必须清空");
     } finally {
@@ -9499,7 +9530,14 @@ test("折叠思考摘要轻量星号强调解析：渲染成对 */**/***，aria-
 });
 
 test("侧边会话状态单一真源与 turn/completed 并发已读单调保护：不出现执行中与未读蓝点并存，旧详情快照不回退已读", async () => {
-  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const [{ createConversationController }, liveMod, receiptMod, sidebarMod, eventsBridgeMod, pacerMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts"),
+  ]);
   const threadId = "antigravity:side-race-1";
   const sessionStore = createTestSessionStore({
     selectedThreadId: "antigravity:main-1",
@@ -9537,6 +9575,10 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
 
   let releaseThreadRead;
   let releaseMarkRead;
+  const markReadStarted = Promise.withResolvers();
+  const threadReadStarted = Promise.withResolvers();
+  let markReadTask = null;
+  let paneEventTask = null;
   const sideEvents = [];
   const ctrl = createConversationController({
     paneId: "side-pane-race-1",
@@ -9555,12 +9597,14 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
         if (endpoint === "/api/action/markRead") {
           await new Promise(resolve => {
             releaseMarkRead = resolve;
+            markReadStarted.resolve();
           });
           return { ok: true };
         }
         if (endpoint === "/api/read/thread") {
           await new Promise(resolve => {
             releaseThreadRead = resolve;
+            threadReadStarted.resolve();
           });
           // 模拟后端免锁快照在 markRead 获取写锁前被读出（hasUnreadTurn: true + priority.attentionState: "unread"）
           return {
@@ -9607,13 +9651,13 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
     receiptStore,
     sidebarStore,
     streamPacerStore: pacerMod.createStreamPacerExternalStore(),
-    isVisiblePaneThread: tid => tid === threadId,
+    isThreadVisible: tid => tid === threadId,
     isFollowingMessages: () => true,
     onMarkVisibleThreadRead: tid => {
-      if (tid === threadId) void ctrl.reportThreadRead(tid, { force: true });
+      if (tid === threadId) markReadTask = ctrl.reportThreadRead(tid, { force: true });
     },
     onSidePaneEvent: (tid, ev) => {
-      if (tid === threadId) void ctrl.handlePaneEvent(ev);
+      if (tid === threadId) paneEventTask = ctrl.handlePaneEvent(ev);
     },
     onSideThreadUnreadChanged: (tid, unread, reason, extra) => {
       sideEvents.push({ tid, unread, reason, running: extra?.running });
@@ -9639,17 +9683,28 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
       },
     });
 
-    for (let i = 0; i < 10 && (!releaseMarkRead || !releaseThreadRead); i += 1) {
-      await new Promise(resolve => setTimeout(resolve, 0));
+    let waitTimer = null;
+    try {
+      await Promise.race([
+        Promise.all([markReadStarted.promise, threadReadStarted.promise]),
+        new Promise((_res, rej) => {
+          waitTimer = setTimeout(() => rej(new Error("等待 markRead 与 /api/read/thread 并发发起 超时 (2000ms)")), 2_000);
+          waitTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer);
     }
     assert.equal(typeof releaseMarkRead, "function", "可见贴底 turn/completed 必须派发 /api/action/markRead");
     assert.equal(typeof releaseThreadRead, "function", "turn/completed 必须触发终态轻量 reloadThread");
+    assert.ok(markReadTask, "应捕获 reportThreadRead 异步任务句柄");
+    assert.ok(paneEventTask, "应捕获 handlePaneEvent(turn/completed) 异步任务句柄");
 
     // markRead 先返回成功（推进 readMarkVersion），随后迟到的 /api/read/thread 返回旧未读快照
     releaseMarkRead();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await markReadTask;
     releaseThreadRead();
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await paneEventTask;
 
     const afterCompletedSlice = liveStore.getState().byThreadId[threadId];
     assert.equal(afterCompletedSlice?.thread?.hasUnreadTurn, false, "已读提交后迟到的旧 /api/read/thread 快照绝不能将 hasUnreadTurn 回退为 true");
@@ -9677,8 +9732,24 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
       threadRunning: true,
       nowMs: 100,
     });
+    const passiveActivity = sideProjected.find(it => it.role === "activity" && it.turnId === "agy-turn-1");
+    assert.equal(passiveActivity?.activityRunning, true, "侧边会话被动唤醒期间末轮正文投影必须同步启用被动续跑运行态");
+    assert.equal(passiveActivity?.activityStartedAtMs, 40, "侧边会话被动唤醒活动组必须透传 passiveStartedAtMs");
+    assert.equal(passiveActivity?.activityDurationMs, 60, "侧边会话被动唤醒耗时须按 nowMs - passiveStartedAtMs 实时推进");
     const passiveReply = sideProjected.find(it => it.id === "a-1");
-    assert.equal(passiveReply?.streaming, true, "侧边会话被动唤醒期间末轮正文投影必须同步启用被动续跑运行态");
+    assert.equal(passiveReply?.streaming, false, "已完成回复本身不伪造 streaming，而通过活动组与 thinkingLine 承接被动续跑态");
+    assert.equal(passiveReply?.thinkingLine, "after-summary", "被动续跑态末轮回复须挂载 after-summary 思考承接标记");
+
+    const withoutPassiveProjected = viewProjectors.projectSideTranscriptItems(
+      { ...passiveSlice, thread: { ...passiveSlice.thread, passiveActiveTurnId: null, passiveStartedAtMs: null } },
+      undefined,
+      { backend: "antigravity", threadId, threadRunning: true, nowMs: 100 },
+    );
+    assert.equal(
+      withoutPassiveProjected.some(it => it.role === "activity" && it.activityRunning === true),
+      false,
+      "对照：未携带 passiveActiveTurnId 时侧边已完成末轮不得误入被动续跑运行态",
+    );
   } finally {
     ctrl.dispose();
   }

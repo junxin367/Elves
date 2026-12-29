@@ -35,17 +35,63 @@ const SMELL_WEIGHTS = Object.freeze({
   BrittleInteraction: 6,
 });
 
-function readGitFileHistory(repoRoot, relPath) {
-  const res = runGit(repoRoot, ["log", "--follow", "--format=%ct", "--", relPath]);
-  if (res.status !== 0) return { commits: 0, lastTs: 0, firstTs: 0 };
-  const timestamps = String(res.stdout || "")
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map(Number)
-    .filter(Number.isFinite);
-  if (timestamps.length === 0) return { commits: 0, lastTs: 0, firstTs: 0 };
-  return { commits: timestamps.length, lastTs: timestamps[0], firstTs: timestamps[timestamps.length - 1] };
+const GIT_IGNORE_REVS_REL = ".git-blame-ignore-revs";
+
+/**
+ * 解析仓内 `.git-blame-ignore-revs` 忽略列表（跳过纯格式化提交，避免重置文件真实老化年龄）。
+ */
+export function loadGitIgnoreRevs(repoRoot) {
+  const ignorePath = join(resolve(repoRoot), GIT_IGNORE_REVS_REL);
+  const revs = new Set();
+  if (!existsSync(ignorePath)) return revs;
+  for (const rawLine of readFileSync(ignorePath, "utf8").split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/#.*$/, "").trim().toLowerCase();
+    if (/^[0-9a-f]{7,40}$/.test(cleaned)) {
+      revs.add(cleaned);
+    }
+  }
+  return revs;
+}
+
+function isIgnoredGitCommit(sha, ignoreRevs) {
+  if (!sha || !ignoreRevs || ignoreRevs.size === 0) return false;
+  const lower = sha.toLowerCase();
+  if (ignoreRevs.has(lower)) return true;
+  for (const ignored of ignoreRevs) {
+    if (lower.startsWith(ignored) || ignored.startsWith(lower)) return true;
+  }
+  return false;
+}
+
+export function parseGitLogTimestamps(stdout, ignoreRevs = new Set()) {
+  const timestamps = [];
+  let ignoredCommits = 0;
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    let sha = "";
+    let tsRaw = parts[0];
+    if (parts.length >= 2 && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
+      sha = parts[0];
+      tsRaw = parts[1];
+    }
+    const ts = Number(tsRaw);
+    if (!Number.isFinite(ts)) continue;
+    if (sha && isIgnoredGitCommit(sha, ignoreRevs)) {
+      ignoredCommits += 1;
+      continue;
+    }
+    timestamps.push(ts);
+  }
+  if (timestamps.length === 0) return { commits: 0, lastTs: 0, firstTs: 0, ignoredCommits };
+  return { commits: timestamps.length, lastTs: timestamps[0], firstTs: timestamps[timestamps.length - 1], ignoredCommits };
+}
+
+function readGitFileHistory(repoRoot, relPath, ignoreRevs = new Set()) {
+  const res = runGit(repoRoot, ["log", "--follow", "--format=%H %ct", "--", relPath]);
+  if (res.status !== 0) return { commits: 0, lastTs: 0, firstTs: 0, ignoredCommits: 0 };
+  return parseGitLogTimestamps(res.stdout, ignoreRevs);
 }
 
 /**
@@ -86,6 +132,8 @@ export function buildAgingPriorityQueue(repoRoot = DEFAULT_REPO_ROOT, options = 
   if (existsSync(junitPath)) {
     telemetryMap = parseJunitTelemetry(readFileSync(junitPath, "utf8"));
   }
+  const ciHistoryAvailable = telemetryMap.size > 0;
+  const ignoreRevs = loadGitIgnoreRevs(root);
 
   // 收集各测试文件在孤岛包中的角色
   const islandRoleByTest = new Map();
@@ -116,17 +164,21 @@ export function buildAgingPriorityQueue(repoRoot = DEFAULT_REPO_ROOT, options = 
     const smellRaw = fileSmells.reduce((sum, s) => sum + (SMELL_WEIGHTS[s.kind] || 2), 0);
     const smellNorm = Math.min(1, smellRaw / 25);
 
-    const hist = options.skipGit ? { commits: 1, lastTs: nowSec - 30 * 86400, firstTs: nowSec - 60 * 86400 } : readGitFileHistory(root, rel);
+    const hist = options.skipGit
+      ? { commits: 1, lastTs: nowSec - 30 * 86400, firstTs: nowSec - 60 * 86400, ignoredCommits: 0 }
+      : readGitFileHistory(root, rel, ignoreRevs);
     const ageDays = hist.lastTs > 0 ? Math.max(0, Math.round((nowSec - hist.lastTs) / 86400)) : 0;
     const ageNorm = Math.min(1, ageDays / 90);
 
     const ciInfo = telemetryMap.get(rel) || null;
-    const zeroFail = ciInfo ? ciInfo.failures === 0 : true;
+    const itemCiHistoryAvailable = Boolean(ciInfo);
+    // 无 JUnit 历史报告时不盲目给全仓加满 ZeroFail90d (+10)，仅在实测有 CI 遥测且 failures === 0 时计分。
+    const zeroFailScore = ciInfo && ciInfo.failures === 0 ? 10 : 0;
     const durationMs = ciInfo?.durationMs || 0;
     const runtimeNorm = Math.min(1, Math.log2(1 + durationMs) / 14);
 
     const islandScore = islandInfo?.role === "PURE_ISLAND_TEST" ? 40 : islandInfo?.role === "MIXED_ISLAND_TEST" ? 28 : 0;
-    const priorityScore = Number((islandScore + 25 * smellNorm + 20 * ageNorm + (zeroFail ? 10 : 0) + 5 * runtimeNorm).toFixed(2));
+    const priorityScore = Number((islandScore + 25 * smellNorm + 20 * ageNorm + zeroFailScore + 5 * runtimeNorm).toFixed(2));
 
     let bucket = "NORMAL_KEEP";
     if (guardrail.exempt) {
@@ -151,7 +203,10 @@ export function buildAgingPriorityQueue(repoRoot = DEFAULT_REPO_ROOT, options = 
       smellKinds: [...new Set(fileSmells.map(s => s.kind))],
       ageDays,
       gitCommits: hist.commits,
-      ciTelemetryAvailable: Boolean(ciInfo),
+      gitIgnoredCommits: hist.ignoredCommits || 0,
+      ciHistoryAvailable: itemCiHistoryAvailable,
+      ciTelemetryAvailable: itemCiHistoryAvailable,
+      zeroFailScore,
       ciFailures: ciInfo?.failures ?? null,
       ciDurationMs: durationMs,
     });
@@ -166,7 +221,12 @@ export function buildAgingPriorityQueue(repoRoot = DEFAULT_REPO_ROOT, options = 
       totalTestFiles: queue.length,
       guardrailExemptCount: queue.filter(q => q.exemptFromAutoPrune).length,
       auditCandidateCount: auditCandidates.length,
+      ciHistoryAvailable,
       ciTelemetryLoadedFiles: telemetryMap.size,
+      gitIgnoreRevsCount: ignoreRevs.size,
+      ciHistoryNote: ciHistoryAvailable
+        ? `已加载 ${telemetryMap.size} 个测试文件的 CI JUnit 遥测`
+        : "未检测到 CI JUnit 报告，ZeroFail90d 按 0 分计（ciHistoryAvailable=false）",
     },
     topCandidates: auditCandidates.slice(0, options.top || 25),
     guardrailProtected: queue.filter(q => q.exemptFromAutoPrune),
@@ -187,7 +247,7 @@ if (import.meta.url === `file://${process.argv[1]?.replaceAll("\\", "/")}` || pr
   } else {
     const s = result.summary;
     process.stdout.write(
-      `Elves 测试老化与优先审计队列：总计=${s.totalTestFiles} | 高危护栏豁免=${s.guardrailExemptCount} | 待审计候选=${s.auditCandidateCount}\n`,
+      `Elves 测试老化与优先审计队列：总计=${s.totalTestFiles} | 高危护栏豁免=${s.guardrailExemptCount} | 待审计候选=${s.auditCandidateCount} | CI历史=${s.ciHistoryAvailable ? `可用(${s.ciTelemetryLoadedFiles}文件)` : "不可用(ZeroFail90d=+0)"}\n`,
     );
     for (const item of result.topCandidates.slice(0, 12)) {
       process.stdout.write(

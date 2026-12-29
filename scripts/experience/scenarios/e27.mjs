@@ -2,6 +2,7 @@
 // 要求：切回的第一帧，已有的字全部显示，半透明 0 字；切后台前后字数不变少。
 
 import { pathToFileURL } from "node:url";
+import { waitForPageCondition } from "../../harness-browser-cdp.mjs";
 import { makeCheckResult, sleep } from "../probe.mjs";
 import {
   DEFAULT_FIXTURES_DIR,
@@ -25,6 +26,29 @@ const THREAD_BG = "th-error";
 const EXTRA_THREADS = ["th-approvals", "th-stream-code"];
 
 const goThread = (cdp, id) => clickElement(cdp, [`#sidebar-content [data-thread-id="${id}"]`, `[data-thread-id="${id}"]`]);
+
+const waitThreadMounted = async (cdp, threadId, timeoutMs = 10000) => {
+  // mock-harness-server.mjs:281 对 th-error 固定返回 500 历史读取错误，无消息列表行，仅等待目标面板切换挂载并稳定。
+  const requireRows = threadId !== "th-error";
+  await waitForPageCondition(
+    cdp,
+    `(() => {
+      const s = window.__ux?.scroller?.();
+      const p = s?.closest?.(".conversation-pane");
+      if (!s || p?.getAttribute("data-thread-id") !== ${JSON.stringify(threadId)}) return false;
+      return ${requireRows ? "s.querySelectorAll('[data-index], .message[data-item-id]').length > 0" : "true"};
+    })()`,
+    { timeoutMs },
+  );
+  await cdp.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+};
+
+const waitSamplerVisibleFrame = (cdp, threadId, minChars = 0, timeoutMs = 8000) =>
+  waitForPageCondition(
+    cdp,
+    `Array.isArray(window.__e27) && window.__e27.some(x => x[1] === ${JSON.stringify(threadId)} && x[2] > 0 && x[3] > ${Number(minChars)})`,
+    { timeoutMs },
+  );
 
 const buildSampler = (threadId, ids) => `(() => {
   window.__e27 = [];
@@ -125,7 +149,7 @@ export async function finishE27AfterFinishedSwitch({
   // 2) 输出中切走 1 个会话再切回；3) 输出中切走 5 个会话再切回（移出保活池）
   const runStreamingSwitch = async (label, targetThread, awayThreads) => {
     await goThread(cdp, targetThread);
-    await sleep(300);
+    await waitThreadMounted(cdp, targetThread);
     const st = startRecordedAgyStream({ fixturesDir, mock, threadId: targetThread, baseHistory: historyMap[targetThread], repeats: 4 });
     activeStreams.push(st);
     try {
@@ -134,13 +158,15 @@ export async function finishE27AfterFinishedSwitch({
       await sleep(500);
       for (const id of awayThreads) {
         await goThread(cdp, id);
-        await sleep(380);
+        await waitThreadMounted(cdp, id);
       }
       for (let i = 0; i < 100 && sentChars(mock, targetThread, st.answerIds) < 700; i += 1) await sleep(100);
       const before = sentChars(mock, targetThread, st.answerIds);
       await cdp.eval(buildSampler(targetThread, st.answerIds));
       await goThread(cdp, targetThread);
-      await sleep(800);
+      await waitSamplerVisibleFrame(cdp, targetThread, 0, 8000).catch(() => {});
+      // 保留足量 750ms 采样观察窗，覆盖 200ms~600ms 异步对账回包触发的二次重淡
+      await sleep(750);
       const samples = await stopSampler(cdp, targetThread);
       const visibleSamples = samples.filter(x => x[2] > 0);
       const first = visibleSamples[0];
@@ -167,12 +193,13 @@ export async function finishE27AfterFinishedSwitch({
 
   // 4) 出字停顿时切到后台再回来，正文不消失（字数不变少）
   await goThread(cdp, bgThread);
-  await sleep(300);
+  await waitThreadMounted(cdp, bgThread);
   const stBg = startRecordedAgyStream({ fixturesDir, mock, threadId: bgThread, baseHistory: historyMap[bgThread], repeats: 4 });
   activeStreams.push(stBg);
   let bgBefore = 0;
   let bgMin = 0;
   let bgDrop = 0;
+  let visibilityOverridden = false;
   try {
     await stBg.textStarted;
     await waitStreamAnswerVisible(cdp, stBg.answerIds);
@@ -181,11 +208,13 @@ export async function finishE27AfterFinishedSwitch({
     await sleep(800);
     await cdp.eval(buildSampler(bgThread, stBg.answerIds));
     await sleep(150);
+    visibilityOverridden = true;
     await cdp.eval(
       `(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); return 1; })()`,
     );
     await sleep(600);
     await cdp.eval(`(() => { delete document.hidden; delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); return 1; })()`);
+    visibilityOverridden = false;
     await sleep(1000);
     const sBg = await stopSampler(cdp, bgThread);
     bgBefore = sBg[0]?.[3] ?? 0;
@@ -197,6 +226,11 @@ export async function finishE27AfterFinishedSwitch({
       if (bgDrop > 0) details.push(`切到后台再回来：切前 ${bgBefore} 字，最少 ${bgMin} 字（减少 ${bgDrop} 字）`);
     }
   } finally {
+    if (visibilityOverridden) {
+      await cdp
+        .eval(`(() => { delete document.hidden; delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); return 1; })()`)
+        .catch(() => {});
+    }
     stBg.stop();
   }
 
@@ -282,11 +316,22 @@ export async function runE27({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       baseHistory: historyMap[THREAD_FINISHED],
       speed: 1,
     });
-    await sleep(1200);
+    await waitForPageCondition(
+      cdp,
+      `(() => {
+        const s = window.__ux?.scroller?.();
+        const ids = ${JSON.stringify(prepared.ids)};
+        return Boolean(s) && document.querySelectorAll('.stream-token-fade').length === 0 && ids.some(id => (s.querySelector('[data-row-id="' + id + '"]')?.textContent?.replace(/\\s+/g, '')?.length || 0) > 200);
+      })()`,
+      { timeoutMs: 8000 },
+    );
+    await cdp.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
     await goThread(cdp, THREAD_SWITCH1);
-    await sleep(600);
+    await waitThreadMounted(cdp, THREAD_SWITCH1);
     await cdp.eval(buildSampler(THREAD_FINISHED, prepared.ids));
     await goThread(cdp, THREAD_FINISHED);
+    await waitSamplerVisibleFrame(cdp, THREAD_FINISHED, 200, 8000).catch(() => {});
+    // 保留足量 750ms 采样观察窗，覆盖 200ms~600ms 异步对账回包触发的二次重淡
     await sleep(750);
     const sDone = await stopSampler(cdp, THREAD_FINISHED);
     const doneSawChars = sDone.some(x => x[3] > 200);

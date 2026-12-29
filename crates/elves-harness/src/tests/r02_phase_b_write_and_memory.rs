@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::r02_sqlite_history_read::{
     agent_msg_item, agy_conv_meta, claude_conv_meta, cmd_exec_item, hydrate_all_deferred_stubs,
-    make_desktop_auth, seed_sqlite_turns, user_msg_item,
+    make_desktop_auth, user_msg_item, write_turns_files,
 };
 use crate::storage::{Database, Domain};
 use crate::{HarnessAuthorization, HarnessController};
@@ -32,27 +32,21 @@ async fn phase_b_auth(controller: &Arc<HarnessController>) -> HarnessAuthorizati
 
 fn seed_backend_conversations(dir: &Path, domain: Domain, entries: &[(&str, &str, Vec<Value>)]) {
     let mut conv_map = Map::new();
-    let backend = match domain {
-        Domain::Claude => "claude",
-        Domain::Antigravity => "antigravity",
+    let mut files: Vec<(&str, &[Value])> = Vec::with_capacity(entries.len());
+    let subdir = match domain {
+        Domain::Claude => "claude-session-turns",
+        Domain::Antigravity => "antigravity-session-turns",
         _ => unreachable!("仅用于 Claude 与 Antigravity R02B 夹具"),
     };
-    let mut sqlite_entries: Vec<(&str, &str, String, u64, u64, &[Value])> =
-        Vec::with_capacity(entries.len());
     for (idx, (id, native_id, turns)) in entries.iter().enumerate() {
         let created = 1_700_000_000_000u64 + idx as u64 * 1000;
         let updated = 1_700_000_010_000u64 + idx as u64 * 1000;
-        let title = match domain {
-            Domain::Claude => format!("Claude R02B 会话 {idx}"),
-            Domain::Antigravity => format!("AGY R02B 会话 {idx}"),
-            _ => unreachable!(),
-        };
         let meta = match domain {
             Domain::Claude => claude_conv_meta(
                 id,
                 native_id,
                 "r02b",
-                &title,
+                &format!("Claude R02B 会话 {idx}"),
                 created,
                 updated,
                 "completed",
@@ -62,7 +56,7 @@ fn seed_backend_conversations(dir: &Path, domain: Domain, entries: &[(&str, &str
                 id,
                 native_id,
                 "r02b",
-                &title,
+                &format!("AGY R02B 会话 {idx}"),
                 "gemini-4-neon",
                 created,
                 updated,
@@ -73,15 +67,9 @@ fn seed_backend_conversations(dir: &Path, domain: Domain, entries: &[(&str, &str
             _ => unreachable!(),
         };
         conv_map.insert((*id).to_owned(), meta);
-        sqlite_entries.push((id, native_id, title, created, updated, turns.as_slice()));
+        files.push((id, turns.as_slice()));
     }
-    let sqlite_refs: Vec<(&str, &str, &str, u64, u64, &[Value])> = sqlite_entries
-        .iter()
-        .map(|(id, native_id, title, created, updated, turns)| {
-            (*id, *native_id, title.as_str(), *created, *updated, *turns)
-        })
-        .collect();
-    seed_sqlite_turns(dir, backend, &sqlite_refs);
+    write_turns_files(dir, subdir, &files);
     let db = Database::open(dir).unwrap();
     db.write(domain, &json!({ "conversations": conv_map }))
         .unwrap();
@@ -263,24 +251,40 @@ async fn r02_phase_b_sqlite_primary_write_and_crash_recovery_claude_and_antigrav
     assert!(agy_hydrated[1]["items"][2].get("_acpRawOutput").is_none());
     assert!(agy_hydrated[1]["items"][2].get("result").is_none());
 
-    // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，最新第 2 轮仅存于 SQLite。
-    assert!(
-        !dir.path()
-            .join("claude-session-turns")
-            .join(format!("{claude_id}.json"))
-            .exists(),
-        "阶段 C 停写后绝不得创建 Claude 旧侧文件"
+    // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
+    // 既有旧侧文件必须原封不动保留原 1 轮内容（绝不覆写、绝不删除、绝不截断），最新第 2 轮仅存于 SQLite。
+    let cl_legacy: Vec<Value> = serde_json::from_slice(
+        &std::fs::read(
+            dir.path()
+                .join("claude-session-turns")
+                .join(format!("{claude_id}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cl_legacy.len(),
+        1,
+        "阶段 C 停写后既有 Claude 旧侧文件不得被改写或截断"
     );
-    assert!(
-        !dir.path()
-            .join("antigravity-session-turns")
-            .join(format!("{agy_id}.json"))
-            .exists(),
-        "阶段 C 停写后绝不得创建 AGY 旧侧文件"
+    let agy_legacy: Vec<Value> = serde_json::from_slice(
+        &std::fs::read(
+            dir.path()
+                .join("antigravity-session-turns")
+                .join(format!("{agy_id}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agy_legacy.len(),
+        1,
+        "阶段 C 停写后既有 AGY 旧侧文件不得被改写或截断"
     );
 
     // 2. 模拟写入中途崩溃：
-    // SQLite WAL 写入半截未提交事务后直接丢弃回滚，验证重启后真源完全由 SQLite WAL 守护。
+    // (a) SQLite WAL 写入半截未提交事务后直接丢弃回滚；
+    // (b) 模拟旧 `{id}.json` 在崩溃时刻尚未落盘/已滞后或残留 `.tmp`，验证重启后真源完全由 SQLite WAL 守护。
     drop(auth);
     drop(controller);
     {
@@ -295,6 +299,19 @@ async fn r02_phase_b_sqlite_primary_write_and_crash_recovery_claude_and_antigrav
         .unwrap();
         // 不 COMMIT 直接 drop，模拟进程写入中途崩溃回滚。
     }
+    std::fs::remove_file(
+        dir.path()
+            .join("claude-session-turns")
+            .join(format!("{claude_id}.json")),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path()
+            .join("antigravity-session-turns")
+            .join(format!("{agy_id}.json")),
+        b"[]",
+    )
+    .unwrap();
 
     // 3. 重启全新 HarnessController：验证冷启动零加载、全部已提交轮次无损恢复且无半截脏轮次。
     let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
@@ -934,23 +951,15 @@ async fn r02_phase_c_stops_writing_legacy_json_and_recovers_eager_from_sqlite() 
         db.write(Domain::Antigravity, &json!({ "conversations": agy_convs }))
             .unwrap();
     }
-    let eager_t0 = make_agy_turn("eager-t0", "旧版第 0 轮", "legacy-out");
-    seed_sqlite_turns(
-        dir.path(),
-        "antigravity",
-        &[(
-            eager_agy_id,
-            "native-r02c-eager-01",
-            "AGY 阶段 C 重启活跃收尾会话",
-            1_700_000_000_000,
-            1_700_000_000_000,
-            std::slice::from_ref(&eager_t0),
-        )],
-    );
     let agy_turns_dir = dir.path().join("antigravity-session-turns");
     std::fs::create_dir_all(&agy_turns_dir).unwrap();
     let legacy_eager_path = agy_turns_dir.join(format!("{eager_agy_id}.json"));
-    let legacy_eager_bytes = serde_json::to_vec(&vec![eager_t0]).unwrap();
+    let legacy_eager_bytes = serde_json::to_vec(&vec![make_agy_turn(
+        "eager-t0",
+        "旧版第 0 轮",
+        "legacy-out",
+    )])
+    .unwrap();
     std::fs::write(&legacy_eager_path, &legacy_eager_bytes).unwrap();
 
     // 2. 写入新轮次：验证不新建旧 `{id}.json`，且不修改既有 `legacy_eager_path`。

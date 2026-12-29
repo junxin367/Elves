@@ -77,10 +77,6 @@ const MENTION_SCAN_MIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MENTION_GIT_LS_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MENTION_GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(1_200);
 #[cfg(test)]
-const MAX_MENTION_INDEX_CACHE_ROOTS: usize = 8;
-#[cfg(test)]
-const MENTION_INDEX_CACHE_TTL: Duration = Duration::from_secs(9);
-#[cfg(test)]
 const MAX_MENTION_BFS_DIRECTORIES: usize = 15_000;
 #[cfg(test)]
 const MAX_MENTION_INDEX_ENTRIES: usize = 80_000;

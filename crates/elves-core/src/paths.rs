@@ -483,4 +483,72 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn windows_installer_script_runs_ordered_shutdown_and_safe_elevation() {
+        let script_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/installer/windows/Elves.nsi");
+        let content = std::fs::read_to_string(&script_path)
+            .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", script_path.display()));
+        let active_code: String = content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(';'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lower = active_code.to_ascii_lowercase();
+
+        assert!(
+            !lower.contains("legacyinstalldir"),
+            "Elves.nsi 不应包含旧安装目录删除或覆盖清理逻辑"
+        );
+        assert!(
+            active_code.contains("--stop-clients"),
+            "Elves.nsi 必须先执行 --stop-clients 关闭客户端，再停服务端"
+        );
+        for (section_name, start_marker) in [
+            ("Install", r#"Section "Install""#),
+            ("Uninstall", r#"Section "Uninstall""#),
+        ] {
+            let section_start = active_code
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("Elves.nsi 缺少 {section_name} 节"));
+            let section_body = &active_code[section_start..];
+            let section_end = section_body
+                .find("SectionEnd")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 SectionEnd"));
+            let section = &section_body[..section_end];
+            let stop_clients = section
+                .find("!insertmacro StopClients")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 StopClients"));
+            let prepare_shutdown = section
+                .find("!insertmacro PrepareShutdown")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 PrepareShutdown"));
+            let stop_elves = section
+                .find("!insertmacro StopElves")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 StopElves"));
+            assert!(
+                stop_clients < prepare_shutdown && prepare_shutdown < stop_elves,
+                "Elves.nsi {section_name} 节必须按 StopClients -> PrepareShutdown -> StopElves 顺序执行"
+            );
+        }
+        assert!(
+            active_code.contains("ShellExecuteExW")
+                && active_code.contains("WaitForSingleObject")
+                && active_code.contains("GetExitCodeProcess")
+                && active_code.contains("/ELVES_CTX=")
+                && active_code.contains("ELVES_USER_PROFILE")
+                && active_code.contains("ELVES_USER_LOCALAPPDATA")
+                && active_code.contains("ELVES_STATE_DIR"),
+            "Elves.nsi 必须通过临时 INI 上下文 + ShellExecuteExW 提权并透传原用户目录与真实退出码"
+        );
+        assert!(
+            active_code.contains("HKLM")
+                && active_code.contains("GetFileAttributesW")
+                && active_code.contains("CreateFileW")
+                && active_code.contains("--launch-unelevated")
+                && active_code.contains("--stop-remaining-elves")
+                && active_code.contains("ELEVATION_REQUIRED_EXIT_CODE"),
+            "Elves.nsi 必须包含机器级注册表区分、Win32 可写探测、按需提权 740 处理、降权启动与会话级进程清理"
+        );
+    }
 }

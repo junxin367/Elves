@@ -108,7 +108,10 @@ const {
 } = highlightMod;
 
 // @elves-test-lifecycle id=RETIRE-REACT19-MD-BASELINE kind=migration-parity
-const HAS_BASELINE_SNAPSHOT = existsSync(path.join(BASELINE_HARNESS_DIR, "markdown-renderer.js")) && existsSync(path.join(BASELINE_HARNESS_DIR, "markdown.js"));
+const HAS_BASELINE_SNAPSHOT =
+  process.env.ELVES_DISABLE_BASELINE_SNAPSHOT !== "1" &&
+  existsSync(path.join(BASELINE_HARNESS_DIR, "markdown-renderer.js")) &&
+  existsSync(path.join(BASELINE_HARNESS_DIR, "markdown.js"));
 
 let baselineRendererMod = null;
 let baselineMarkdownMod = null;
@@ -148,8 +151,9 @@ function createCapturingDOMPurify() {
 }
 
 function makeBaselineRenderer() {
+  // 严禁在缺少未入库 temp/baseline-6072e9be6 快照时回退返回 makeNewRenderer() 伪造自比自恒真结果
   if (!baselineRendererMod) {
-    return makeNewRenderer();
+    return null;
   }
   const purifyHarness = createCapturingDOMPurify();
   const instance = baselineRendererMod.createMarkdownRenderer({
@@ -371,55 +375,201 @@ const PARITY_CORPUS = [
   },
 ];
 
+// 不依赖 temp/baseline-6072e9be6 的固定预期语义断言：覆盖全部 15 组语料的结构、链接、表格、代码块、Goal 哨兵与 XSS 边界
+function assertParityCorpusSemantics(itemName, html, { goalStripped = false } = {}) {
+  switch (itemName) {
+    case "短回复-中英混排与基础格式":
+      assert.match(html, /<strong>世界<\/strong>/, `${itemName}: 粗体渲染缺失`);
+      assert.match(html, /<a href="https:\/\/example\.com\/docs"[^>]*>官方文档<\/a>/, `${itemName}: 外链渲染缺失`);
+      assert.match(html, /data-local-file-path="src\/app\.ts"/, `${itemName}: 行内本地路径属性缺失`);
+      assert.match(html, /data-local-file-line="42"/, `${itemName}: 行号属性缺失`);
+      break;
+    case "长中英文混排-标题-引用-嵌套列表":
+      assert.match(html, /<h1>主标题 Heading<\/h1>/, `${itemName}: H1 标题缺失`);
+      assert.match(html, /<blockquote>[\s\S]*https:\/\/elves\.example\.com\/a\?x=1&amp;y=2/, `${itemName}: 引用块与外链缺失`);
+      assert.match(html, /<ul>[\s\S]*<li>[\s\S]*<ul>[\s\S]*子列表 1\.1/, `${itemName}: 嵌套无序列表缺失`);
+      assert.match(html, /<ol>[\s\S]*有序一[\s\S]*有序二<\/li>\s*<\/ol>/, `${itemName}: 有序列表缺失`);
+      assert.match(html, /<hr>/, `${itemName}: 分隔线缺失`);
+      assert.ok(html.includes("$x + y = z$") && html.includes("$$a^2 + b^2 = c^2$$"), `${itemName}: 公式须保持纯文本`);
+      assert.doesNotMatch(html, /md-math-/, `${itemName}: 不得注入公式渲染节点`);
+      break;
+    case "D6中文强调正例与防误伤负例":
+      assert.ok(html.includes("<strong>「加粗中文引号」</strong>"), `${itemName}: 中文引号加粗缺失`);
+      assert.ok(html.includes("<strong>（括号加粗）</strong>"), `${itemName}: 中文括号加粗缺失`);
+      assert.ok(html.includes("<em>「斜体」</em>"), `${itemName}: 中文斜体缺失`);
+      assert.ok(html.includes("<del>（删除）</del>"), `${itemName}: 中文删除线缺失`);
+      assert.ok(html.includes("src/**/*.ts") && html.includes("int **ptr = NULL;"), `${itemName}: Glob 与 C 指针不得被误伤`);
+      break;
+    case "长代码块420行(覆盖256/16/tail三段)":
+      assert.match(html, /data-code-lang="typescript"/, `${itemName}: 代码语言标记缺失`);
+      assert.match(html, /<pre><code>[\s\S]*line_0[\s\S]*line_419[\s\S]*<\/code><\/pre>/, `${itemName}: 420 行代码块结构不完整`);
+      assert.match(html, /<strong>加粗<\/strong>[\s\S]*data-local-file-path="src\/main\.ts"/, `${itemName}: 代码块后正文缺失`);
+      break;
+    case "长GFM管道表220行":
+      assert.match(html, /<table>[\s\S]*<thead>[\s\S]*<tbody>[\s\S]*code_0[\s\S]*code_219[\s\S]*<\/tbody>\s*<\/table>/, `${itemName}: 220 行表格结构不完整`);
+      assert.ok(html.includes("<br>换行说明") && html.includes("表格之后的结束段落"), `${itemName}: 表格单元格换行与尾段缺失`);
+      break;
+    case "嵌套与松散列表屏障":
+      assert.match(
+        html,
+        /<ul>[\s\S]*第一项[\s\S]*第二项[\s\S]*<\/ul>[\s\S]*<p>普通段落屏障（结束列表）<\/p>[\s\S]*<ul>[\s\S]*新列表第一项/,
+        `${itemName}: 列表屏障结构错误`,
+      );
+      break;
+    case "引用式链接定义文末出现(触发全量回退)":
+      assert.match(html, /<a href="https:\/\/example\.com\/spec"[^>]*>设计规范<\/a>/, `${itemName}: 文末引用定义未回填 spec 链接`);
+      assert.match(html, /<a href="https:\/\/example\.com\/impl"[^>]*>实现细节<\/a>/, `${itemName}: 文末引用定义未回填 impl 链接`);
+      assert.match(html, /data-code-lang="python"[\s\S]*<pre><code>[\s\S]*print\('\[12:00\]: ok'\)/, `${itemName}: 代码块内假定义须原样保留`);
+      assert.doesNotMatch(html, /\[spec\]:\s*https:\/\/example\.com\/spec/, `${itemName}: 已消费的链接定义不得泄漏至正文`);
+      break;
+    case "Mermaid图表块闭合与前后正文":
+      assert.match(html, /class="code-block mermaid-block"\s+data-code-lang="mermaid"[\s\S]*<pre><code>flowchart LR/, `${itemName}: Mermaid 代码块结构缺失`);
+      assert.ok(html.includes("后续说明文字"), `${itemName}: Mermaid 后续正文缺失`);
+      break;
+    case "本地文件路径与WSL_UNC引用":
+      assert.match(
+        html,
+        /data-local-file-path="src\/engines\/markdown\/markdownRenderer\.ts"[^>]*data-local-file-line="120"/,
+        `${itemName}: 显式行号本地路径缺失`,
+      );
+      assert.match(html, /data-local-file-path="apps\/elves-workspace\/package\.json"/, `${itemName}: 行内代码本地路径缺失`);
+      assert.match(html, /<a href="https:\/\/example\.com\/foo\/bar\.js:80"[^>]*>/, `${itemName}: 网络外链不得被误判为本地文件`);
+      break;
+    case "Goal哨兵剥离与代码块内保护":
+      assert.match(html, /<pre><code>&lt;!-- GOAL_COMPLETE --&gt;<\/code><\/pre>/, `${itemName}: 围栏代码块内 Goal 哨兵必须保留`);
+      assert.ok(html.includes("<code>&lt;!-- GOAL_CANCELLED --&gt;</code>"), `${itemName}: 行内代码内 Goal 哨兵必须保留`);
+      if (goalStripped) {
+        assert.match(html, /<p>全部验收完成！<\/p>/, `${itemName}: 正文末尾 GOAL_COMPLETE 哨兵必须被剥离`);
+        assert.doesNotMatch(html, /全部验收完成！[\s\S]*GOAL_COMPLETE/, `${itemName}: 渲染 HTML 中正文不得残留 GOAL_COMPLETE 哨兵`);
+      }
+      break;
+    case "XSS安全矩阵与原生HTML转义":
+      assert.doesNotMatch(html, /<script\b/i, `${itemName}: 不得输出未转义 <script> 标签`);
+      assert.doesNotMatch(html, /<img\b[^>]*onerror=/i, `${itemName}: 不得输出带 onerror 的未转义 <img> 标签`);
+      assert.doesNotMatch(html, /href\s*=\s*["']\s*(?:javascript:|data:|\/\/evil\.example)/i, `${itemName}: 危险协议链接必须被拦截`);
+      assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), `${itemName}: 原生 <script> 须被安全转义`);
+      assert.ok(html.includes("第一行<br>第二行<br>第三行"), `${itemName}: 合法 <br> 换行须保留`);
+      break;
+    case "Setext标题开关-会话消息默认禁用":
+      assert.doesNotMatch(html, /<h[12]>/, `${itemName}: 会话消息模式禁止 Setext 标题`);
+      assert.ok(html.includes("<p>这不是标题</p>") && html.includes("<hr>"), `${itemName}: Setext --- 在禁用时应落为普通段落与分隔线`);
+      break;
+    case "Setext标题开关-文件预览模式启用":
+      assert.ok(html.includes("<h1>文件一级标题</h1>") && html.includes("<h2>文件二级标题</h2>"), `${itemName}: fileDocument=true 必须启用 Setext 标题`);
+      assert.match(html, /data-local-file-path="README\.md"/, `${itemName}: 文件预览内路径引用缺失`);
+      break;
+    case "用户消息Skill芯片与行内文件提及":
+      assert.match(html, /data-skill-name="review-code"/, `${itemName}: $skill 芯片缺失`);
+      assert.match(html, /data-skill-name="commit"/, `${itemName}: /slash skill 芯片缺失`);
+      assert.match(html, /data-file-mention-path="src\/app\.ts"/, `${itemName}: @文件 提及芯片缺失`);
+      assert.match(html, /data-file-mention-path="\/\/wsl\.localhost\/Ubuntu\/home\/dev\/a\.rs"/, `${itemName}: WSL UNC 文件提及芯片缺失`);
+      break;
+    case "表格内br与对齐与空单元格":
+      assert.match(
+        html,
+        /<table>[\s\S]*a1<br>a2[\s\S]*<strong>粗<\/strong>[\s\S]*<em>斜<\/em>[\s\S]*<del>删<\/del>[\s\S]*<\/table>/,
+        `${itemName}: 表格内换行与内联格式缺失`,
+      );
+      break;
+    default:
+      assert.fail(`缺少固定预期语义断言覆盖：${itemName}`);
+  }
+}
+
 // ============================================================================
 // 测试 1：旧版 6072e9be6 迁移逐字节等价性 + DOMPurify 安全配置/Hook + 清理守卫（第 6.1 节第 1 条）
 // ============================================================================
 
-test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts 与 6072e9be6 基线 100% 逐字节一致", () => {
+test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts 语义不变量与 6072e9be6 基线逐字节一致", () => {
   const base = makeBaselineRenderer();
   const next = makeNewRenderer();
 
-  // 1a. 全部语料 + 全部渲染模式与基线逐字节一致
+  // 1a. 全部 15 组语料固定语义断言（无基线快照的干净 CI 同样真测），存在基线快照时同步执行逐字节严格对照
   for (const item of PARITY_CORPUS) {
-    const baseHtml = base.instance.markdown(item.text, [], item.options);
     const nextHtml = next.instance.markdown(item.text, [], item.options);
-    assert.strictEqual(nextHtml, baseHtml, `渲染器迁移输出不一致：${item.name}`);
+    assertParityCorpusSemantics(item.name, nextHtml, { goalStripped: false });
+    if (base) {
+      const baseHtml = base.instance.markdown(item.text, [], item.options);
+      assert.strictEqual(nextHtml, baseHtml, `渲染器迁移输出不一致：${item.name}`);
+    }
   }
 
-  // 1b. inlineQuotes、remoteImages、remoteVideos、inline、verifyImplicitFileRefs 逐字节一致
+  // 1a-2. 未闭合围栏代码块须自动闭合生成 <pre><code>
+  const unclosedFenceHtml = next.instance.markdown("前文\n\n```ts\nconst x = 1;", [], {});
+  assert.match(
+    unclosedFenceHtml,
+    /<div class="code-block" data-code-lang="ts">[\s\S]*<pre><code>const x = 1;<\/code><\/pre><\/div>/,
+    "未闭合代码块围栏必须正确生成 <pre><code>",
+  );
+  if (base) {
+    assert.strictEqual(unclosedFenceHtml, base.instance.markdown("前文\n\n```ts\nconst x = 1;", [], {}));
+  }
+
+  // 1b. inlineQuotes、remoteImages、remoteVideos、inline、verifyImplicitFileRefs 语义断言 + 可选基线逐字节一致
   const remoteImages = [{ source: "shot.png", url: "/api/images/abc12345678901234567890", name: "shot.png", mime: "image/png" }];
   const remoteVideos = [{ source: "clip.mp4", url: `/api/videos/${"a".repeat(64)}`, poster: `/api/videos/${"a".repeat(64)}/poster`, name: "clip.mp4" }];
   const mediaMd = "截图 ![示例](shot.png) 与视频 ![演示](clip.mp4)";
-  assert.strictEqual(
-    next.instance.markdown(mediaMd, remoteImages, { remoteVideos }),
-    base.instance.markdown(mediaMd, remoteImages, { remoteVideos }),
-    "远程图片与视频预览输出必须与基线逐字节一致",
-  );
+  const mediaHtml = next.instance.markdown(mediaMd, remoteImages, { remoteVideos });
+  assert.match(mediaHtml, /data-remote-media="\/api\/images\/abc12345678901234567890"/, "远程图片应渲染受控 data-remote-media");
+  assert.match(mediaHtml, /class="message-video-preview"[\s\S]*data-remote-media="\/api\/videos\/a{64}\/poster"/, "远程视频应渲染封面预览按钮");
+  if (base) {
+    assert.strictEqual(mediaHtml, base.instance.markdown(mediaMd, remoteImages, { remoteVideos }), "远程图片与视频预览输出必须与基线逐字节一致");
+  }
 
   const inlineQuoteText = "请修改「foo()」和正文";
   const quoteOpts = {
     userMessage: true,
     inlineQuotes: [{ placement: "inline", promptRange: [3, 10], kind: "code", role: "assistant", preview: "foo()", text: "foo()" }],
   };
-  assert.strictEqual(
-    next.instance.markdown(inlineQuoteText, [], quoteOpts),
-    base.instance.markdown(inlineQuoteText, [], quoteOpts),
-    "用户消息行内短引用渲染必须与基线逐字节一致",
+  const inlineQuoteHtml = next.instance.markdown(inlineQuoteText, [], quoteOpts);
+  assert.match(
+    inlineQuoteHtml,
+    /class="inline-quote message-inline-quote"[^>]*data-elves-inline-quote="1"[^>]*data-kind="code"[^>]*>[\s\S]*foo\(\)/,
+    "用户消息行内短引用须渲染胶囊节点",
   );
+  if (base) {
+    assert.strictEqual(inlineQuoteHtml, base.instance.markdown(inlineQuoteText, [], quoteOpts), "用户消息行内短引用渲染必须与基线逐字节一致");
+  }
 
   const verifyOpts = {
     verifyImplicitFileRefs: true,
     resolveImplicitFileRef: p => (p.endsWith("exists.ts") ? { exists: true, kind: "file" } : p.endsWith("missing.ts") ? false : null),
   };
   const verifyMd = "存在 src/exists.ts、不存在 src/missing.ts、待探测 src/pending.ts。";
-  assert.strictEqual(
-    next.instance.markdown(verifyMd, [], verifyOpts),
-    base.instance.markdown(verifyMd, [], verifyOpts),
-    "隐式文件引用三态校验输出必须与基线逐字节一致",
-  );
+  const verifyHtml = next.instance.markdown(verifyMd, [], verifyOpts);
+  assert.ok(verifyHtml.includes("不存在 src/missing.ts"), "校验不存在的隐式路径须保持纯文本");
+  assert.match(verifyHtml, /data-pending-file-path="src\/pending\.ts"/, "待探测隐式路径须渲染 pending 占位");
+  assert.doesNotMatch(verifyHtml, /data-pending-file-path="src\/missing\.ts"/, "已确认不存在路径不得渲染 pending 占位");
+  if (base) {
+    assert.strictEqual(verifyHtml, base.instance.markdown(verifyMd, [], verifyOpts), "隐式文件引用三态校验输出必须与基线逐字节一致");
+  }
 
-  // 1c. DOMPurify 配置深度一致 + uponSanitizeAttribute hook 实测
-  assert.deepStrictEqual(next.purifyHarness.getLastConfig(), base.purifyHarness.getLastConfig(), "DOMPurify 白名单配置必须与 6072e9be6 完全一致");
+  // 1c. DOMPurify 安全白名单不变量断言（无基线时同样生效）+ 有基线时深度一致 + uponSanitizeAttribute hook 实测
+  const purifyCfg = next.purifyHarness.getLastConfig();
+  assert.ok(purifyCfg, "必须向 DOMPurify 传递显式安全白名单配置");
+  assert.equal(purifyCfg.ALLOW_DATA_ATTR, false, "DOMPurify 必须关闭全局 data-* 通配放行");
+  assert.equal(purifyCfg.ALLOW_ARIA_ATTR, false, "DOMPurify 必须关闭全局 aria-* 通配放行");
+  assert.equal(purifyCfg.ALLOW_UNKNOWN_PROTOCOLS, false, "DOMPurify 必须禁止未知协议");
+  assert.deepStrictEqual(purifyCfg.FORBID_ATTR, ["style"], "DOMPurify 必须禁用行内 style 属性");
+  for (const forbiddenTag of ["script", "iframe", "object", "embed", "style", "svg", "form"]) {
+    assert.ok(purifyCfg.FORBID_TAGS.includes(forbiddenTag), `DOMPurify FORBID_TAGS 必须包含 ${forbiddenTag}`);
+  }
+  for (const allowedTag of ["a", "code", "pre", "table", "thead", "tbody", "ul", "ol", "li", "h1", "strong", "em", "del", "br"]) {
+    assert.ok(purifyCfg.ALLOWED_TAGS.includes(allowedTag), `DOMPurify ALLOWED_TAGS 必须包含 ${allowedTag}`);
+  }
+  for (const allowedAttr of [
+    "data-local-file-path",
+    "data-code-lang",
+    "data-skill-name",
+    "data-elves-file-mention",
+    "data-elves-inline-quote",
+    "data-remote-media",
+  ]) {
+    assert.ok(purifyCfg.ALLOWED_ATTR.includes(allowedAttr), `DOMPurify ALLOWED_ATTR 必须包含 ${allowedAttr}`);
+  }
+  if (base) {
+    assert.deepStrictEqual(purifyCfg, base.purifyHarness.getLastConfig(), "DOMPurify 白名单配置必须与 6072e9be6 完全一致");
+  }
 
   const hook = next.purifyHarness.getHook("uponSanitizeAttribute");
   assert.equal(typeof hook, "function", "必须注册 DOMPurify uponSanitizeAttribute 安全钩子");
@@ -453,54 +603,131 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   assert.equal(runHook("img", { class: "message-image" }, "data-remote-media", "/api/images/abc12345678901234567890").keepAttr, true, "受控远程图片放行");
   assert.equal(runHook("img", { class: "message-image" }, "data-remote-media", "https://evil.com/a.png").keepAttr, false, "公网 data-remote-media 拦截");
 
-  // 1d. markdown.js 流式修复与 Goal 哨兵函数 100% 逐字节一致
+  // 1d. markdown.js 流式修复与 Goal 哨兵函数：全部 22 组样本固定预期精确断言（无基线快照同样严格校验），存在基线时额外逐字节对照
   const repairSamples = [
-    "普通文本",
-    "半截链接 [文档](https://example.com/a",
-    "半截图片\n![图](https://example.com/a",
-    "尾方括号 [待定]",
-    "数组下标 JSON[0]",
-    "任务框 - [ ] 未完",
-    "裸路径行号 src/app.ts:",
-    "裸路径行号2 src/app.ts#L",
-    "网址不截断 https://example.com/foo/bar.js:",
-    "未闭合加粗 **正在输入中",
-    "半个闭合星 **正在输入*",
-    "加粗含URL **https://example.com/**",
-    "未闭合删除 ~~准备删除",
-    "不误补指针 int **ptr = NULL;",
-    "不误补幂次 a**2 + (x+1)**n",
-    "不误补Glob src/**/*.ts",
-    "不误补近似值 约 ~~100",
-    "多未闭合指针 常见 **p、**q",
-    "代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE",
-    "行内代码保护 `**unclosed` 之后 **要补",
-    "Goal半截\n已完成 <!-- GOAL_COMP",
-    "Goal完整\n已完成 <!-- GOAL_COMPLETE -->\n",
+    { sample: "普通文本", stabilized: "普通文本", finalText: "普通文本", streamingText: "普通文本" },
+    {
+      sample: "半截链接 [文档](https://example.com/a",
+      stabilized: "半截链接 ",
+      finalText: "半截链接 [文档](https://example.com/a",
+      streamingText: "半截链接 [文档](https://example.com/a",
+    },
+    {
+      sample: "半截图片\n![图](https://example.com/a",
+      stabilized: "半截图片\n",
+      finalText: "半截图片\n![图](https://example.com/a",
+      streamingText: "半截图片\n![图](https://example.com/a",
+    },
+    { sample: "尾方括号 [待定]", stabilized: "尾方括号 ", finalText: "尾方括号 [待定]", streamingText: "尾方括号 [待定]" },
+    { sample: "数组下标 JSON[0]", stabilized: "数组下标 JSON[0]", finalText: "数组下标 JSON[0]", streamingText: "数组下标 JSON[0]" },
+    { sample: "任务框 - [ ] 未完", stabilized: "任务框 - [ ] 未完", finalText: "任务框 - [ ] 未完", streamingText: "任务框 - [ ] 未完" },
+    { sample: "裸路径行号 src/app.ts:", stabilized: "裸路径行号 src/app.ts", finalText: "裸路径行号 src/app.ts:", streamingText: "裸路径行号 src/app.ts:" },
+    {
+      sample: "裸路径行号2 src/app.ts#L",
+      stabilized: "裸路径行号2 src/app.ts",
+      finalText: "裸路径行号2 src/app.ts#L",
+      streamingText: "裸路径行号2 src/app.ts#L",
+    },
+    {
+      sample: "网址不截断 https://example.com/foo/bar.js:",
+      stabilized: "网址不截断 https://example.com/foo/bar.js:",
+      finalText: "网址不截断 https://example.com/foo/bar.js:",
+      streamingText: "网址不截断 https://example.com/foo/bar.js:",
+    },
+    {
+      sample: "未闭合加粗 **正在输入中",
+      stabilized: "未闭合加粗 **正在输入中**",
+      finalText: "未闭合加粗 **正在输入中",
+      streamingText: "未闭合加粗 **正在输入中",
+    },
+    { sample: "半个闭合星 **正在输入*", stabilized: "半个闭合星 **正在输入**", finalText: "半个闭合星 **正在输入*", streamingText: "半个闭合星 **正在输入*" },
+    {
+      sample: "加粗含URL **https://example.com/**",
+      stabilized: "加粗含URL **https://example.com/**",
+      finalText: "加粗含URL **https://example.com/**",
+      streamingText: "加粗含URL **https://example.com/**",
+    },
+    { sample: "未闭合删除 ~~准备删除", stabilized: "未闭合删除 ~~准备删除~~", finalText: "未闭合删除 ~~准备删除", streamingText: "未闭合删除 ~~准备删除" },
+    {
+      sample: "不误补指针 int **ptr = NULL;",
+      stabilized: "不误补指针 int **ptr = NULL;",
+      finalText: "不误补指针 int **ptr = NULL;",
+      streamingText: "不误补指针 int **ptr = NULL;",
+    },
+    {
+      sample: "不误补幂次 a**2 + (x+1)**n",
+      stabilized: "不误补幂次 a**2 + (x+1)**n",
+      finalText: "不误补幂次 a**2 + (x+1)**n",
+      streamingText: "不误补幂次 a**2 + (x+1)**n",
+    },
+    { sample: "不误补Glob src/**/*.ts", stabilized: "不误补Glob src/**/*.ts", finalText: "不误补Glob src/**/*.ts", streamingText: "不误补Glob src/**/*.ts" },
+    { sample: "不误补近似值 约 ~~100", stabilized: "不误补近似值 约 ~~100", finalText: "不误补近似值 约 ~~100", streamingText: "不误补近似值 约 ~~100" },
+    {
+      sample: "多未闭合指针 常见 **p、**q",
+      stabilized: "多未闭合指针 常见 **p、**q",
+      finalText: "多未闭合指针 常见 **p、**q",
+      streamingText: "多未闭合指针 常见 **p、**q",
+    },
+    {
+      sample: "代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE",
+      stabilized: "代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE",
+      finalText: "代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE",
+      streamingText: "代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE",
+    },
+    {
+      sample: "行内代码保护 `**unclosed` 之后 **要补",
+      stabilized: "行内代码保护 `**unclosed` 之后 **要补**",
+      finalText: "行内代码保护 `**unclosed` 之后 **要补",
+      streamingText: "行内代码保护 `**unclosed` 之后 **要补",
+    },
+    {
+      sample: "Goal半截\n已完成 <!-- GOAL_COMP",
+      stabilized: "Goal半截\n已完成",
+      finalText: "Goal半截\n已完成 <!-- GOAL_COMP",
+      streamingText: "Goal半截\n已完成",
+    },
+    { sample: "Goal完整\n已完成 <!-- GOAL_COMPLETE -->\n", stabilized: "Goal完整\n已完成", finalText: "Goal完整\n已完成", streamingText: "Goal完整\n已完成" },
   ];
-  for (const sample of repairSamples) {
+  for (const { sample, stabilized, finalText, streamingText } of repairSamples) {
+    const actualStabilized = stabilizeStreamingMarkdown(sample);
+    const actualFinal = stripGoalSentinelForDisplay(sample, { streaming: false });
+    const actualStreaming = stripGoalSentinelForDisplay(sample, { streaming: true });
+    assert.strictEqual(actualStabilized, stabilized, `stabilizeStreamingMarkdown 固定预期不符：${JSON.stringify(sample)}`);
+    assert.strictEqual(actualFinal, finalText, `stripGoalSentinelForDisplay(final) 固定预期不符：${JSON.stringify(sample)}`);
+    assert.strictEqual(actualStreaming, streamingText, `stripGoalSentinelForDisplay(streaming) 固定预期不符：${JSON.stringify(sample)}`);
     if (baselineMarkdownMod) {
       assert.strictEqual(
-        stabilizeStreamingMarkdown(sample),
+        actualStabilized,
         baselineMarkdownMod.stabilizeStreamingMarkdown(sample),
         `stabilizeStreamingMarkdown 与基线不一致：${JSON.stringify(sample)}`,
       );
       assert.strictEqual(
-        stripGoalSentinelForDisplay(sample, { streaming: false }),
+        actualFinal,
         baselineMarkdownMod.stripGoalSentinelForDisplay(sample, { streaming: false }),
         `stripGoalSentinelForDisplay(final) 与基线不一致：${JSON.stringify(sample)}`,
       );
       assert.strictEqual(
-        stripGoalSentinelForDisplay(sample, { streaming: true }),
+        actualStreaming,
         baselineMarkdownMod.stripGoalSentinelForDisplay(sample, { streaming: true }),
         `stripGoalSentinelForDisplay(streaming) 与基线不一致：${JSON.stringify(sample)}`,
       );
-    } else {
-      assert.equal(typeof stabilizeStreamingMarkdown(sample), "string");
-      assert.equal(typeof stripGoalSentinelForDisplay(sample, { streaming: false }), "string");
-      assert.equal(typeof stripGoalSentinelForDisplay(sample, { streaming: true }), "string");
     }
   }
+  // 额外核验 Goal 哨兵剥离后渲染 HTML 不残留哨兵，且未闭合代码块内哨兵留在 <pre><code> 中
+  const goalHalfHtml = next.instance.markdown(stabilizeStreamingMarkdown("Goal半截\n已完成 <!-- GOAL_COMP"), [], {});
+  assert.doesNotMatch(goalHalfHtml, /GOAL_COMP/, "残缺 Goal 哨兵经流式稳定器渲染后不得残留在 HTML 中");
+  const goalDoneHtml = next.instance.markdown(stripGoalSentinelForDisplay("Goal完整\n已完成 <!-- GOAL_COMPLETE -->\n", { streaming: false }), [], {});
+  assert.doesNotMatch(goalDoneHtml, /GOAL_COMPLETE/, "完整 Goal 哨兵经剥离渲染后不得残留在 HTML 中");
+  const fencedSentinelHtml = next.instance.markdown(
+    stabilizeStreamingMarkdown("代码块保护\n```js\nconst a = **unclosed [link](http://\n<!-- GOAL_COMPLETE"),
+    [],
+    {},
+  );
+  assert.match(
+    fencedSentinelHtml,
+    /data-code-lang="js"[\s\S]*<pre><code>[\s\S]*&lt;!-- GOAL_COMPLETE<\/code><\/pre>/,
+    "未闭合围栏代码块须正确生成 <pre><code> 且保留内部文本",
+  );
 
   // 1d-2. 用户要求（2026-12-26）：行内代码和表格写完前就按写完后的样子显示，不先露出反引号和竖线
   const liveSamples = [
@@ -539,20 +766,24 @@ test("1. 迁移等价性：markdownRenderer.ts / markdown.ts / attachments.ts �
   // 1f. 确认无公式渲染（与线上基线保持一致）
   const mathCheck = next.instance.markdown("行内 $x+1$ 与块级\n\n$$\na^2 + b^2 = c^2\n$$");
   assert.doesNotMatch(mathCheck, /md-math-/, "不得新增线上没有的公式渲染节点");
-  assert.strictEqual(mathCheck, base.instance.markdown("行内 $x+1$ 与块级\n\n$$\na^2 + b^2 = c^2\n$$"));
+  assert.ok(mathCheck.includes("$x+1$") && mathCheck.includes("a^2 + b^2 = c^2"), "公式原文必须按纯文本保留");
+  if (base) {
+    assert.strictEqual(mathCheck, base.instance.markdown("行内 $x+1$ 与块级\n\n$$\na^2 + b^2 = c^2\n$$"));
+  }
 });
 
 // ============================================================================
 // 测试 2：逐字符与多策略分片流式逐步去壳 HTML 与一次性解析逐字节一致（第 6.1 节第 2、3 条）
-// 逐步输入用现在的流式修复规则处理后，再交给 6072e9be6 渲染；修复规则和旧版不同的步骤，只能是行内代码、表格和列表里缩进 4 格以上的行。
+// 逐步输入用现在的流式修复规则处理后，再交给一次性渲染器（及可选 6072e9be6 基线）渲染；修复规则和旧版不同的步骤，只能是行内代码、表格和列表里缩进 4 格以上的行。
 // ============================================================================
 
-test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与 6072e9be6 一次性解析逐字节一致", () => {
+test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去壳 HTML 与一次性解析（及可选 6072e9be6 基线）逐字节一致", () => {
   const base = makeBaselineRenderer();
+  const oneShot = makeNewRenderer();
   let totalStepsVerified = 0;
   let totalDocumentsVerified = 0;
 
-  const verifyStreamingSequence = (docName, fullText, options, chunks, label) => {
+  const verifyStreamingSequence = (docName, fullText, options, chunks, label, semanticCheck) => {
     const newRenderer = makeNewRenderer().instance;
     const engine = createIncrementalMarkdownEngine({ ...options, renderer: newRenderer });
     let acc = "";
@@ -565,61 +796,94 @@ test("2. 逐字节等价性：1/3/17/随机(1~19) 字符分片流式每一步去
 
       const plain = options.userMessage || options.fileDocument;
       const effective = plain ? acc : stabilizeStreamingMarkdown(acc);
-      const baseEffective = plain ? acc : baselineMarkdownMod ? baselineMarkdownMod.stabilizeStreamingMarkdown(acc) : effective;
-      if (!plain && effective !== baseEffective) {
-        const lastTwo = acc.split("\n").slice(-2).join("\n");
-        const baseLastLineStart = baseEffective.lastIndexOf("\n") + 1;
-        const baseLastLine = baseEffective.slice(baseLastLineStart);
-        const isMarkerOnlyTrim = /^[ \t]*[-*+_][-*+_ \t]*$/u.test(baseLastLine) && effective === baseEffective.slice(0, baseLastLineStart);
-        assert.ok(/`|^ *\||^ {4,}\S/mu.test(lastTwo) || isMarkerOnlyTrim, `流式修复规则在其他内容上和旧版不同 ${step}`);
+      if (baselineMarkdownMod && !plain) {
+        const baseEffective = baselineMarkdownMod.stabilizeStreamingMarkdown(acc);
+        if (effective !== baseEffective) {
+          const lastTwo = acc.split("\n").slice(-2).join("\n");
+          const baseLastLineStart = baseEffective.lastIndexOf("\n") + 1;
+          const baseLastLine = baseEffective.slice(baseLastLineStart);
+          const isMarkerOnlyTrim = /^[ \t]*[-*+_][-*+_ \t]*$/u.test(baseLastLine) && effective === baseEffective.slice(0, baseLastLineStart);
+          assert.ok(/`|^ *\||^ {4,}\S/mu.test(lastTwo) || isMarkerOnlyTrim, `流式修复规则在其他内容上和旧版不同 ${step}`);
+        }
       }
       // 引用式链接的定义写到标题时（[spec]: 网址 "规），前面已经变成链接的文字保持链接，不像旧版那样退回方括号。
       const linkKept = /(?:^|\n)\[[^\]\n]+\]: \S+ "[^"\n]*$/u.test(acc) && previousHtml.includes(">设计规范</a>");
-      if (linkKept) assert.ok(actualStripped.includes(">设计规范</a>"), `已经变成链接的文字退回了方括号 ${step}`);
-      else assert.strictEqual(actualStripped, base.instance.markdown(effective, [], options), `流式逐步不一致 ${step}`);
+      if (linkKept) {
+        assert.ok(actualStripped.includes(">设计规范</a>"), `已经变成链接的文字退回了方括号 ${step}`);
+      } else {
+        assert.strictEqual(actualStripped, oneShot.instance.markdown(effective, [], options), `增量引擎与一次性解析逐步不一致 ${step}`);
+        if (base) {
+          assert.strictEqual(actualStripped, base.instance.markdown(effective, [], options), `流式逐步与基线不一致 ${step}`);
+        }
+      }
       previousHtml = actualStripped;
       totalStepsVerified++;
     }
 
-    // 流式收尾（streaming: false）再对照基线最终态
+    // 流式收尾（streaming: false）再对照一次性解析、固定语义断言及可选基线最终态
     const finalSnap = engine.update(fullText, { streaming: false });
     const finalActual = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
-    const baseFinalText =
-      options.userMessage || options.fileDocument
-        ? fullText
-        : baselineMarkdownMod
-          ? baselineMarkdownMod.stripGoalSentinelForDisplay(fullText, { streaming: false })
-          : stripGoalSentinelForDisplay(fullText, { streaming: false });
-    const expectedFinal = base.instance.markdown(baseFinalText, [], options);
-    assert.strictEqual(finalActual, expectedFinal, `流式最终态不一致 [${docName} | ${label}]`);
+    const finalText = options.userMessage || options.fileDocument ? fullText : stripGoalSentinelForDisplay(fullText, { streaming: false });
+    assert.strictEqual(finalActual, oneShot.instance.markdown(finalText, [], options), `流式最终态与一次性解析不一致 [${docName} | ${label}]`);
+    if (base) {
+      const baseFinalText =
+        options.userMessage || options.fileDocument
+          ? fullText
+          : baselineMarkdownMod
+            ? baselineMarkdownMod.stripGoalSentinelForDisplay(fullText, { streaming: false })
+            : finalText;
+      assert.strictEqual(finalActual, base.instance.markdown(baseFinalText, [], options), `流式最终态与基线不一致 [${docName} | ${label}]`);
+    }
+    semanticCheck?.(finalActual);
     totalStepsVerified++;
     totalDocumentsVerified++;
   };
 
   // A. 对全部核心非超长语料执行 1 字符逐字分片（最严苛的逐字节检验！）
   for (const item of PARITY_CORPUS) {
+    const checkSemantics = html => assertParityCorpusSemantics(item.name, html, { goalStripped: !(item.options.userMessage || item.options.fileDocument) });
     if (item.text.length <= 800) {
-      verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 1), "1-char");
+      verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 1), "1-char", checkSemantics);
     }
     // 3 字符分片（对 420 行代码/220 行表使用 17 字符 + 随机，中短文档全部覆盖 3 字符）
     if (item.text.length <= 2000) {
-      verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 3), "3-char");
+      verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 3), "3-char", checkSemantics);
     }
     // 17 字符分片（覆盖全部 15 类语料，含 420 行代码与 220 行表格）
-    verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 17), "17-char");
+    verifyStreamingSequence(item.name, item.text, item.options, chunkStringFixed(item.text, 17), "17-char", checkSemantics);
     // 固定种子伪随机 1~19 字符分片（覆盖全部 15 类语料）
-    verifyStreamingSequence(item.name, item.text, item.options, chunkStringRandom(item.text, 20261216, 1, 19), "rand-1..19");
+    verifyStreamingSequence(item.name, item.text, item.options, chunkStringRandom(item.text, 20261216, 1, 19), "rand-1..19", checkSemantics);
   }
 
   // B. 专项 1 字符逐字验证代码块开闭边界、表格开闭边界、引用定义边界
   const boundaryDocs = [
-    { name: "围栏代码逐字开闭", text: "前文\n\n```ts\nconst x = 1;\nconst y = 2;\n```\n\n后文\n", options: {} },
-    { name: "围栏代码Tab与闭合紧邻新块", text: "  ```js\n\tconst a = 1;\n  ```\n紧邻段落\n", options: {} },
-    { name: "GFM表逐字开闭与懒惰行", text: "说明\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n懒惰行\n\n新段\n", options: {} },
-    { name: "链接定义逐字到达", text: "看 [这里][k]\n\n[k]: https://example.com\n", options: {} },
+    {
+      name: "围栏代码逐字开闭",
+      text: "前文\n\n```ts\nconst x = 1;\nconst y = 2;\n```\n\n后文\n",
+      options: {},
+      check: html => assert.match(html, /data-code-lang="ts"[\s\S]*<pre><code>const x = 1;\nconst y = 2;<\/code><\/pre>[\s\S]*<p>后文<\/p>/),
+    },
+    {
+      name: "围栏代码Tab与闭合紧邻新块",
+      text: "  ```js\n\tconst a = 1;\n  ```\n紧邻段落\n",
+      options: {},
+      check: html => assert.match(html, /data-code-lang="js"[\s\S]*<pre><code>\tconst a = 1;<\/code><\/pre>[\s\S]*<p>紧邻段落<\/p>/),
+    },
+    {
+      name: "GFM表逐字开闭与懒惰行",
+      text: "说明\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n懒惰行\n\n新段\n",
+      options: {},
+      check: html => assert.match(html, /<table>[\s\S]*<th>A<\/th>[\s\S]*<td>4<\/td>[\s\S]*<\/table>[\s\S]*<p>新段<\/p>/),
+    },
+    {
+      name: "链接定义逐字到达",
+      text: "看 [这里][k]\n\n[k]: https://example.com\n",
+      options: {},
+      check: html => assert.match(html, /<a href="https:\/\/example\.com\/"[^>]*>这里<\/a>/),
+    },
   ];
   for (const doc of boundaryDocs) {
-    verifyStreamingSequence(doc.name, doc.text, doc.options, chunkStringFixed(doc.text, 1), "1-char-edge");
+    verifyStreamingSequence(doc.name, doc.text, doc.options, chunkStringFixed(doc.text, 1), "1-char-edge", doc.check);
   }
 
   console.log(`[A-TEST-METRIC] parity_docs_runs=${totalDocumentsVerified} parity_steps_verified=${totalStepsVerified}`);
@@ -790,33 +1054,55 @@ test("4. 调度与异常恢复：FrameBudgetScheduler 2ms 预算与停止/非追
 
   // 4b. 异常流式序列：中途停止 -> 断线重同步改写前文 -> 后置 linkDef -> reset
   const base = makeBaselineRenderer();
+  const oneShot = makeNewRenderer();
   const engine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
 
   const sequence = [
-    { text: "第一段\n\n第二段 **未闭", streaming: true },
-    { text: "第一段\n\n第二段 **未闭", streaming: false }, // 中途停止
-    { text: "第一段（已改写）\n\n新第二段 [ref][a]\n\n", streaming: true }, // 非追加改写
-    { text: "第一段（已改写）\n\n新第二段 [ref][a]\n\n[a]: https://example.com\n", streaming: false }, // 文末出现引用定义
+    {
+      text: "第一段\n\n第二段 **未闭",
+      streaming: true,
+      expectedHtml: "<p>第一段</p>\n<p>第二段 <strong>未闭</strong></p>\n",
+    },
+    {
+      text: "第一段\n\n第二段 **未闭",
+      streaming: false,
+      expectedHtml: "<p>第一段</p>\n<p>第二段 **未闭</p>\n",
+    }, // 中途停止
+    {
+      text: "第一段（已改写）\n\n新第二段 [ref][a]\n\n",
+      streaming: true,
+      expectedHtml: "<p>第一段（已改写）</p>\n<p>新第二段 [ref][a]</p>\n",
+    }, // 非追加改写
+    {
+      text: "第一段（已改写）\n\n新第二段 [ref][a]\n\n[a]: https://example.com\n",
+      streaming: false,
+      expectedHtml: '<p>第一段（已改写）</p>\n<p>新第二段 <a href="https://example.com/" target="_blank" rel="noopener noreferrer">ref</a></p>\n',
+    }, // 文末出现引用定义
   ];
 
   for (const step of sequence) {
     const snap = engine.update(step.text, { streaming: step.streaming });
     const actual = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
-    const expectedText = step.streaming
-      ? baselineMarkdownMod
+    assert.strictEqual(actual, step.expectedHtml, `异常恢复步固定预期 HTML 不符：${JSON.stringify(step)}`);
+    const expectedText = step.streaming ? stabilizeStreamingMarkdown(step.text) : stripGoalSentinelForDisplay(step.text, { streaming: false });
+    assert.strictEqual(actual, oneShot.instance.markdown(expectedText, [], {}), `异常恢复步与一次性解析不一致：${JSON.stringify(step)}`);
+    if (base) {
+      const baseExpectedText = step.streaming
         ? baselineMarkdownMod.stabilizeStreamingMarkdown(step.text)
-        : stabilizeStreamingMarkdown(step.text)
-      : baselineMarkdownMod
-        ? baselineMarkdownMod.stripGoalSentinelForDisplay(step.text, { streaming: false })
-        : stripGoalSentinelForDisplay(step.text, { streaming: false });
-    const expected = base.instance.markdown(expectedText, [], {});
-    assert.strictEqual(actual, expected, `异常恢复步不一致：${JSON.stringify(step)}`);
+        : baselineMarkdownMod.stripGoalSentinelForDisplay(step.text, { streaming: false });
+      assert.strictEqual(actual, base.instance.markdown(baseExpectedText, [], {}), `异常恢复步与基线不一致：${JSON.stringify(step)}`);
+    }
   }
 
   engine.reset();
   assert.equal(engine.getSnapshot().blocks.length, 0);
   const afterReset = engine.update("重置后新内容", { streaming: false });
-  assert.strictEqual(renderDocumentHtml(afterReset), base.instance.markdown("重置后新内容", [], {}));
+  const afterResetHtml = renderDocumentHtml(afterReset);
+  assert.strictEqual(afterResetHtml, "<p>重置后新内容</p>\n", "reset 后重渲染应精确输出新内容且不残留旧块");
+  assert.strictEqual(afterResetHtml, oneShot.instance.markdown("重置后新内容", [], {}));
+  if (base) {
+    assert.strictEqual(afterResetHtml, base.instance.markdown("重置后新内容", [], {}));
+  }
 });
 
 // ============================================================================
@@ -838,7 +1124,9 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be
   assert.ok(bigMarkdown.length > 10_000, `大文档样本长度=${bigMarkdown.length}`);
 
   const base = makeBaselineRenderer();
-  const expected = base.instance.markdown(bigMarkdown, [], { fileDocument: true });
+  const oneShot = makeNewRenderer();
+  const expectedOneShot = oneShot.instance.markdown(bigMarkdown, [], { fileDocument: true });
+  const expectedBaseline = base ? base.instance.markdown(bigMarkdown, [], { fileDocument: true }) : null;
 
   const engine = createIncrementalMarkdownEngine({
     fileDocument: true,
@@ -862,11 +1150,14 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与 6072e9be
     assert.ok(stepCount < 200, "分段解析不得陷入死循环");
   }
   assert.ok(stepCount >= 3, `大文件应分多步完成，实际步数=${stepCount}`);
-  assert.strictEqual(
-    stripHighlightAndBucketSpans(renderDocumentHtml(progress.snapshot)),
-    expected,
-    "大 Markdown 文件分段解析最终 HTML 必须与 6072e9be6 fileDocument:true 100% 逐字节一致",
-  );
+  const longParseHtml = stripHighlightAndBucketSpans(renderDocumentHtml(progress.snapshot));
+  assert.strictEqual(longParseHtml, expectedOneShot, "大 Markdown 文件分段解析最终 HTML 必须与一次性 fileDocument:true 解析逐字节一致");
+  assert.equal((longParseHtml.match(/<h2>章节 \d+<\/h2>/g) || []).length, 60, "大文件必须完整渲染全部 60 个章节标题");
+  assert.equal((longParseHtml.match(/<table>/g) || []).length, 60, "大文件必须完整渲染全部 60 张表格");
+  assert.equal((longParseHtml.match(/data-code-lang="ts"/g) || []).length, 60, "大文件必须完整渲染全部 60 个代码块");
+  if (expectedBaseline !== null) {
+    assert.strictEqual(longParseHtml, expectedBaseline, "大 Markdown 文件分段解析最终 HTML 必须与 6072e9be6 fileDocument:true 100% 逐字节一致");
+  }
 
   // 校验 MarkdownView 按视口挂载（OPT-029）与 Reader 4 MiB / 256 KiB textWindow 规则完好
   const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
@@ -1747,6 +2038,27 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
     };
 
     const renderedSources = [];
+    const renderPromises = [];
+    const renderWaiters = [];
+    const flushMicrotasks = async (rounds = 12) => {
+      for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+    };
+    const waitForRendersSettled = async (expectedCount, timeoutMs = 2_000) => {
+      if (renderPromises.length < expectedCount) {
+        await new Promise((resolve, reject) => {
+          const waiter = { expectedCount, resolve, timer: null };
+          waiter.timer = setTimeout(() => {
+            const idx = renderWaiters.indexOf(waiter);
+            if (idx >= 0) renderWaiters.splice(idx, 1);
+            reject(new Error(`等待 Mermaid 渲染达到 ${expectedCount} 次超时 (${timeoutMs}ms)，实际=${renderPromises.length}`));
+          }, timeoutMs);
+          waiter.timer.unref?.();
+          renderWaiters.push(waiter);
+        });
+      }
+      await Promise.allSettled(renderPromises);
+      await flushMicrotasks();
+    };
     const layoutCalls = [];
     const renderer = createMarkdownRenderer({
       marked,
@@ -1758,9 +2070,20 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
           initialize() {},
           mermaidAPI: {
             defaultConfig: {},
-            render: async (_id, source) => {
+            render: (_id, source) => {
               renderedSources.push(source);
-              return { svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"></svg>' };
+              const p = Promise.resolve({
+                svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"></svg>',
+              });
+              renderPromises.push(p);
+              for (let i = renderWaiters.length - 1; i >= 0; i -= 1) {
+                if (renderPromises.length >= renderWaiters[i].expectedCount) {
+                  const [waiter] = renderWaiters.splice(i, 1);
+                  clearTimeout(waiter.timer);
+                  waiter.resolve();
+                }
+              }
+              return p;
             },
           },
         },
@@ -1802,7 +2125,7 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
     // 触发进入可视区并等待完成渲染
     observers[0].cb([{ target: msgBlock, isIntersecting: true }]);
     observers[1].cb([{ target: fileBlock, isIntersecting: true }]);
-    await new Promise(r => setTimeout(r, 20));
+    await waitForRendersSettled(2);
     assert.equal(msgBlock.classList.contains("mermaid-ready"), true);
     assert.equal(fileBlock.classList.contains("mermaid-ready"), true);
     assert.ok(
@@ -1817,7 +2140,7 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
     for (const mo of mutationObservers) if (!mo.disconnected) mo.cb();
     assert.equal(observers.length, 2, "主题刷新重扫须复用现有容器观察器");
     observers[1].cb([{ target: fileBlock, isIntersecting: true }]);
-    await new Promise(r => setTimeout(r, 20));
+    await waitForRendersSettled(3);
     assert.notEqual(fileBlock.mermaidKey, keyBefore, "切换主题后文件图表须自动更新为新主题 mermaidKey");
 
     // 卸载文件预览（如切源码/切目录/关闭文件）：仅断开文件观察器，消息观察器保持活跃；之后主题变化不再扫描文件
@@ -1830,7 +2153,7 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
     for (const mo of mutationObservers) if (!mo.disconnected) mo.cb();
     assert.equal(observers.length, 2, "卸载后的文件容器不得在主题变化时重建观察器");
     observers[0].cb([{ target: msgBlock, isIntersecting: true }]);
-    await new Promise(r => setTimeout(r, 20));
+    await waitForRendersSettled(countBefore + 1);
     assert.notEqual(msgBlock.mermaidKey, msgKeyBefore, "仅仍挂载的消息图表须更新为新主题");
     assert.equal(renderedSources.length, countBefore + 1, "仅仍挂载的消息图表响应新主题，已卸载文件图表不再渲染");
 
@@ -1839,6 +2162,8 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
 
     // 3) 搬自 06-sidebar-prompt-queue-receipts.case.mjs:4748：文件关闭与主题更新后，迟到的旧任务不得写回或清除新 mermaidKey
     const pendingRenders = new Map();
+    const pendingRenderPromises = new Map();
+    const staleRenderStarted = Promise.withResolvers();
     const deferredRenderer = createMarkdownRenderer({
       marked,
       Marked,
@@ -1855,6 +2180,8 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
                 resolveFn = resolve;
               });
               pendingRenders.set(source, resolveFn);
+              pendingRenderPromises.set(source, promise);
+              if (source === "flowchart TD; staleFile --> B") staleRenderStarted.resolve();
               return promise;
             },
           },
@@ -1881,11 +2208,13 @@ test("LP-0342: Mermaid 独立容器观察器、主题切换自动重绘与文件
     });
     const staleObs = observers.at(-1);
     staleObs.cb([{ target: staleFileBlock, isIntersecting: true }]);
-    await new Promise(r => setTimeout(r, 10));
+    await staleRenderStarted.promise;
     unmountStale();
     assert.equal(staleObs.disconnected, true, "关闭文件容器后观察器须断开");
-    pendingRenders.get("flowchart TD; staleFile --> B")?.({ svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"></svg>' });
-    await new Promise(r => setTimeout(r, 10));
+    const staleSource = "flowchart TD; staleFile --> B";
+    pendingRenders.get(staleSource)?.({ svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"></svg>' });
+    await Promise.allSettled([pendingRenderPromises.get(staleSource)]);
+    await flushMicrotasks();
     assert.equal(staleFileBlock.classList.contains("mermaid-ready"), false, "已释放文件容器的迟到旧任务不能写回内容");
   } finally {
     globalThis.IntersectionObserver = origIO;
@@ -2669,6 +2998,7 @@ test("2026-12-24 回归：用户气泡内 .markdown 重置 white-space: normal�
 
 test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及紧列表转松散列表逐字节一致", () => {
   const base = makeBaselineRenderer();
+  const oneShot = makeNewRenderer();
 
   // 1) 60 项三层嵌套列表：流式追加时已完成顶层项进入 settledBlocks 且严格 === 复用，累计分词字符数大幅下降
   const longListDoc =
@@ -2707,11 +3037,11 @@ test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及
   }
 
   const finalSnap = engine.update(longListDoc, { streaming: false });
-  assert.strictEqual(
-    stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap)),
-    base.instance.markdown(longListDoc, [], {}),
-    "长列表最终去壳 HTML 须与一次性解析逐字节一致",
-  );
+  const finalListHtml = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
+  assert.strictEqual(finalListHtml, oneShot.instance.markdown(longListDoc, [], {}), "长列表最终去壳 HTML 须与一次性解析逐字节一致");
+  if (base) {
+    assert.strictEqual(finalListHtml, base.instance.markdown(longListDoc, [], {}), "长列表最终去壳 HTML 须与基线一次性解析逐字节一致");
+  }
   assert.ok(sawMidstreamSettledListItems >= 50, `60 项长列表流式期间应逐项冻结至少 50 项，实际=${sawMidstreamSettledListItems}`);
   assert.ok(listItemReuseChecks >= 50, `已完成列表项应高频 === 复用，实际=${listItemReuseChecks}`);
   assert.ok(
@@ -2749,13 +3079,24 @@ test("阶段 1（1-2）：长列表逐项冻结、仅重算最后一项，以及
       text += doc[i];
       const snap = stepEngine.update(text, { streaming: true });
       const actual = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
-      const expected = base.instance.markdown(stabilizeStreamingMarkdown(text), [], {});
-      assert.strictEqual(actual, expected, `1-2 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(text.slice(-12))}]`);
+      const stabilized = stabilizeStreamingMarkdown(text);
+      assert.strictEqual(
+        actual,
+        oneShot.instance.markdown(stabilized, [], {}),
+        `1-2 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(text.slice(-12))}]`,
+      );
+      if (base) {
+        assert.strictEqual(actual, base.instance.markdown(stabilized, [], {}), `1-2 逐字与基线不一致 [${label} | step ${i + 1}/${doc.length}]`);
+      }
       const firstListBlock = snap.blocks.find(b => b.tokenType === "list");
       if (firstListBlock) firstItemIds.push(firstListBlock.id);
     }
     const endSnap = stepEngine.update(doc, { streaming: false });
-    assert.strictEqual(stripHighlightAndBucketSpans(renderDocumentHtml(endSnap)), base.instance.markdown(doc, [], {}), `1-2 终态不一致 [${label}]`);
+    const endHtml = stripHighlightAndBucketSpans(renderDocumentHtml(endSnap));
+    assert.strictEqual(endHtml, oneShot.instance.markdown(doc, [], {}), `1-2 终态不一致 [${label}]`);
+    if (base) {
+      assert.strictEqual(endHtml, base.instance.markdown(doc, [], {}), `1-2 终态与基线不一致 [${label}]`);
+    }
     assert.equal(new Set(firstItemIds).size, 1, `[${label}] 首项在紧转松与收尾期间应保持稳定 block.id`);
   }
 
@@ -3008,19 +3349,28 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
 
     // B. 验证 F2 保活槽切走拆包、切回第一帧积压字 0 淡入、下一帧新字恢复渐显
     await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。", true, true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(cdp, `document.querySelectorAll('#keepalive-slot .stream-token-fade').length > 0`, { timeoutMs: 5000 });
     const fadesBeforeHide = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
     assert.ok(fadesBeforeHide > 0, "前台流式追加应产生渐显包裹层");
     await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。", true, false)`);
-    await new Promise(r => setTimeout(r, 40));
+    await waitForPageCondition(
+      cdp,
+      `document.querySelector('#keepalive-slot')?.getAttribute('data-keepalive-active') === 'false' && document.querySelectorAll('#keepalive-slot .stream-token-fade').length === 0`,
+      { timeoutMs: 5000 },
+    );
     const fadesWhileHidden = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
     assert.equal(fadesWhileHidden, 0, "切入后台保活槽时必须立即拆掉残留渐显包裹层");
     await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。\\n\\n后台期间积压的一大段新文字内容。", true, true)`);
-    await new Promise(r => setTimeout(r, 20));
+    await waitForPageCondition(
+      cdp,
+      `document.querySelector('#keepalive-slot')?.getAttribute('data-keepalive-active') === 'true' && (document.querySelector('#keepalive-slot')?.textContent || '').includes('后台期间积压的一大段新文字内容。')`,
+      { timeoutMs: 5000 },
+    );
+    await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))`);
     const fadesOnReturnFirstFrame = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
     assert.equal(fadesOnReturnFirstFrame, 0, "切回第一帧积压文字必须直接全显不淡入");
     await cdp.eval(`window.__mdRework.setState("开始说明，追加第一批文字。\\n\\n后台期间积压的一大段新文字内容。随后新字", true, true)`);
-    await new Promise(r => setTimeout(r, 20));
+    await waitForPageCondition(cdp, `document.querySelectorAll('#keepalive-slot .stream-token-fade').length > 0`, { timeoutMs: 5000 });
     const fadesOnNextFrame = await cdp.eval(`document.querySelectorAll('#keepalive-slot .stream-token-fade').length`);
     assert.ok(fadesOnNextFrame > 0, "切回后的下一帧新到达文字必须恢复渐显");
 
@@ -3032,20 +3382,36 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     const p3 = `${p2}| [scrollAnchor.ts](apps/elves-workspace/src/engines/virtual/scrollAnchor.ts) | 状态机 |\n`;
     const p4 = `${p3}\n表格后面还有正文，提到 \`apps/elves-workspace/src/engines/virtual/scrollAnchor.ts:406\` 这一行。\n\n收尾段落。`;
     await cdp.eval(`window.__mdRework.resetView(${JSON.stringify(p0)}, true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(
+      cdp,
+      `(document.querySelector('#keepalive-slot')?.textContent || '').includes('下面的表里有文件路径：') && !document.querySelector('#keepalive-slot table')`,
+      { timeoutMs: 5000 },
+    );
     await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p1)}, true, true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(cdp, `document.querySelectorAll('#keepalive-slot table thead th').length === 2`, { timeoutMs: 5000 });
     await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p2)}, true, true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(
+      cdp,
+      `document.querySelectorAll('#keepalive-slot table tbody tr').length >= 1 && (document.querySelector('#keepalive-slot table tbody')?.textContent || '').includes('VirtualizedTranscript.tsx')`,
+      { timeoutMs: 5000 },
+    );
     await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p3)}, true, true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(
+      cdp,
+      `document.querySelectorAll('#keepalive-slot table tbody tr').length >= 2 && document.querySelectorAll('#keepalive-slot table tr[data-streaming-active-block="true"]').length >= 1`,
+      { timeoutMs: 5000 },
+    );
     const tableActiveRowsMidStream = await cdp.eval(`document.querySelectorAll('#keepalive-slot table tr[data-streaming-active-block="true"]').length`);
     assert.ok(tableActiveRowsMidStream >= 1, "流式追加表格必须命中 TableBlockView 且行带 data-streaming-active-block");
     await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p4)}, true, true)`);
-    await new Promise(r => setTimeout(r, 60));
+    await waitForPageCondition(cdp, `(document.querySelector('#keepalive-slot')?.textContent || '').includes('收尾段落。')`, { timeoutMs: 5000 });
     // 流式结束：streaming true -> false（表格行 fadeActive true -> false）
     await cdp.eval(`window.__mdRework.setState(${JSON.stringify(p4)}, false, true)`);
-    await new Promise(r => setTimeout(r, 200));
+    await waitForPageCondition(
+      cdp,
+      `document.querySelectorAll('#keepalive-slot table [data-pending-file-path]').length === 0 && document.querySelectorAll('#keepalive-slot p [data-pending-file-path]').length === 0 && Boolean(document.querySelector('#keepalive-slot table a.local-file-reference[data-local-file-path="apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"]'))`,
+      { timeoutMs: 5000 },
+    );
 
     const f7State = await cdp.eval(`(() => {
       const tablePending = document.querySelectorAll('#keepalive-slot table [data-pending-file-path]').length;
@@ -3062,7 +3428,7 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     assert.equal(f7State.bodyPending, 0, "表格外正文路径应完成校验");
     assert.equal(f7State.tablePending, 0, "F7：流式结束后表格内不得残留未校验的 [data-pending-file-path]");
     assert.equal(f7State.hasTableLink, true, "F7：表格内隐式文件路径在写完后必须升级为可点击 <a>");
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(cdp, `(window.__mdRework.getLogs().openedFiles || []).length >= 1`, { timeoutMs: 5000 });
     const openedAfterClick = await cdp.eval(`window.__mdRework.getLogs().openedFiles`);
     assert.deepEqual(
       openedAfterClick,
@@ -3073,7 +3439,11 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     // D. 回归（F12 升级 E16 单调不降）：流式表格表头跨列扩展并从 HtmlBlockView 切换到 TableBlockView 期间，
     //    表头已淡入字符的不透明度必须单调不降、绝不归 0 重播，且播完后无残留 .stream-token-fade。
     await cdp.eval(`window.__mdRework.resetView("说明段落。", true)`);
-    await new Promise(r => setTimeout(r, 30));
+    await waitForPageCondition(
+      cdp,
+      `(document.querySelector('#keepalive-slot')?.textContent || '').trim() === '说明段落。' && !document.querySelector('#keepalive-slot thead')`,
+      { timeoutMs: 5000 },
+    );
     await cdp.eval(`(() => {
       window.__hdrFrames = [];
       window.__hdrOn = true;
@@ -3099,18 +3469,34 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     })()`);
 
     const hdrSteps = [
-      ["说明段落。\n\n| 写入方", 90],
-      ["说明段落。\n\n| 写入方 | 触发时机", 90],
-      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响", 80],
-      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n", 90],
-      ["说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n| 引擎 | 渲染前 | 是 | 低 |\n", 80],
+      {
+        text: "说明段落。\n\n| 写入方",
+        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 3)`,
+      },
+      {
+        text: "说明段落。\n\n| 写入方 | 触发时机",
+        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 7)`,
+      },
+      {
+        text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响",
+        // 按 rAF 等到切换前 HtmlBlockView 中出现半透明渐显帧后再推进分隔行切换，避免慢机错过 350ms 动画窗口
+        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 13 && f.chars.some(c => c[1] > 0.1 && c[1] < 0.95))`,
+      },
+      {
+        text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n",
+        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.chars.length >= 13)`,
+      },
+      {
+        text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n| 引擎 | 渲染前 | 是 | 低 |\n",
+        readyExpr: `document.querySelectorAll('#keepalive-slot tbody tr').length >= 1 && (window.__hdrFrames || []).at(-1)?.isTableBlockView === true`,
+      },
     ];
-    for (const [stepText, waitMs] of hdrSteps) {
-      await cdp.eval(`window.__mdRework.setState(${JSON.stringify(stepText)}, true, true)`);
-      await new Promise(r => setTimeout(r, waitMs));
+    for (const step of hdrSteps) {
+      await cdp.eval(`window.__mdRework.setState(${JSON.stringify(step.text)}, true, true)`);
+      await waitForPageCondition(cdp, step.readyExpr, { timeoutMs: 5000, intervalMs: 10 });
     }
-    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(hdrSteps.at(-1)[0])}, false, true)`);
-    await new Promise(r => setTimeout(r, 600));
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(hdrSteps.at(-1).text)}, false, true)`);
+    await waitForPageCondition(cdp, `document.querySelectorAll("#keepalive-slot .stream-token-fade").length === 0`, { timeoutMs: 5000 });
 
     const hdrAudit = await cdp.eval(`(() => {
       window.__hdrOn = false;
@@ -3172,6 +3558,7 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
 
 test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先不解析不显示，列表后接分隔线逐字与终态均与一次性解析逐字节一致", () => {
   const base = makeBaselineRenderer();
+  const oneShot = makeNewRenderer();
 
   // 1) 流式稳定器边界：仅在最后一行只有 -、*、+、_ 和空格且无文字时暂隐；代码块、表格分隔行与已有文字行不受影响
   const markerOnlyCases = [
@@ -3211,14 +3598,24 @@ test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先
       acc += doc[i];
       const snap = stepEngine.update(acc, { streaming: true });
       const actual = stripHighlightAndBucketSpans(renderDocumentHtml(snap));
-      const expected = base.instance.markdown(stabilizeStreamingMarkdown(acc), [], {});
-      assert.strictEqual(actual, expected, `F6 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(acc.slice(-16))}]`);
+      const stabilized = stabilizeStreamingMarkdown(acc);
+      assert.strictEqual(
+        actual,
+        oneShot.instance.markdown(stabilized, [], {}),
+        `F6 逐字不一致 [${label} | step ${i + 1}/${doc.length} | tail=${JSON.stringify(acc.slice(-16))}]`,
+      );
+      if (base) {
+        assert.strictEqual(actual, base.instance.markdown(stabilized, [], {}), `F6 逐字与基线不一致 [${label} | step ${i + 1}/${doc.length}]`);
+      }
     }
 
     const finalSnap = stepEngine.update(doc, { streaming: false });
     const finalHtml = stripHighlightAndBucketSpans(renderDocumentHtml(finalSnap));
-    const expectedFinalHtml = base.instance.markdown(doc, [], {});
-    assert.strictEqual(finalHtml, expectedFinalHtml, `F6 终态必须与一次性解析逐字节一致 [${label}]`);
+    assert.strictEqual(finalHtml, oneShot.instance.markdown(doc, [], {}), `F6 终态必须与一次性解析逐字节一致 [${label}]`);
+    assert.match(finalHtml, /<hr>/, `F6 终态必须渲染分隔线 <hr> [${label}]`);
+    if (base) {
+      assert.strictEqual(finalHtml, base.instance.markdown(doc, [], {}), `F6 终态必须与基线一次性解析逐字节一致 [${label}]`);
+    }
     assert.doesNotMatch(finalHtml, /<li>\s*<p>/u, `F6 紧列表后接分隔线不得被误判成松散列表多出 <p> [${label}]`);
 
     const reloadedEngine = createIncrementalMarkdownEngine({ renderer: makeNewRenderer().instance });
@@ -3231,23 +3628,416 @@ test("阶段 1 返工（F6）：最后一行只有 -、*、+、_ 和空格时先
 });
 
 test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防打断拖选，且列表/引用含 <pre> 时外层文字正常淡入", async () => {
-  const fadePatchSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "streamFadePatch.ts"), "utf8");
-  assert.match(fadePatchSrc, /deferredFinishedFadeSpans/, "streamFadePatch 必须在主按键划词期间暂缓拆包并在松手时立即拆净");
-  assert.match(fadePatchSrc, /selectionTouchesNode/, "streamFadePatch 必须保护活跃非折叠选区免受 parent.normalize() 破坏");
-  assert.match(
-    fadePatchSrc,
-    /hasActiveRangeSelection[\s\S]*selectionchange/,
-    "streamFadePatch 必须通过 selectionchange 维护活跃选区标记，避免每次 animationend 拆包后无条件读 window.getSelection().isCollapsed 触发同步强制重排",
-  );
-  assert.match(
-    fadePatchSrc,
-    /patchStreamChildren\(aEl,\s*bEl,\s*fade\s*&&\s*!isFadeSkippedElement\(bEl\)\)/,
-    "列表项或引用包含代码块 <pre> 时，只跳过 <pre> 内部淡入，外层文字保持正常渐显",
-  );
-  // 行为级核对：在真实 Node/DOM 模拟环境下验证列表与引用内含 <pre> 时，patchStreamingHtml 对 <pre> 外部新增文字包上 .stream-token-fade、对 <pre> 内部跳过
-  assert.doesNotMatch(
-    fadePatchSrc,
-    /html\.includes\(\s*["']<pre["']\s*\)/,
-    "不得因块内含 <pre> 就整块跳过 patchStreamingHtml 与渐显（已根治阶段 1 返工第 3 节建议 2）",
-  );
+  // 轻量纯 JS DOM 夹具：在纯 Node 环境下真实执行 streamFadePatch.ts 导出的 patchStreamingHtml / releaseFinishedFadeSpan / flushDeferredFadeSpans
+  class MiniNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur === miniDoc.body || cur === miniDoc;
+    }
+    appendChild(child) {
+      return this.insertBefore(child, null);
+    }
+    insertBefore(child, ref) {
+      if (child.nodeType === 11) {
+        const items = [...child.childNodes];
+        for (const item of items) this.insertBefore(item, ref);
+        return child;
+      }
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      if (ref == null) {
+        this.childNodes.push(child);
+      } else {
+        const idx = this.childNodes.indexOf(ref);
+        if (idx === -1) this.childNodes.push(child);
+        else this.childNodes.splice(idx, 0, child);
+      }
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    replaceWith(...nodes) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      for (const node of nodes) {
+        parent.insertBefore(node, this);
+      }
+      this.remove();
+    }
+    normalize() {
+      normalizeCalls.push(this);
+      for (let i = 0; i < this.childNodes.length; i += 1) {
+        const cur = this.childNodes[i];
+        if (cur.nodeType === 3) {
+          if (cur.data === "") {
+            cur.remove();
+            i -= 1;
+            continue;
+          }
+          while (i + 1 < this.childNodes.length && this.childNodes[i + 1].nodeType === 3) {
+            cur.data += this.childNodes[i + 1].data;
+            this.childNodes[i + 1].remove();
+          }
+        }
+      }
+    }
+  }
+
+  class MiniText extends MiniNode {
+    constructor(data) {
+      super(3, "#text");
+      this.data = String(data);
+    }
+    get textContent() {
+      return this.data;
+    }
+    set textContent(val) {
+      this.data = String(val ?? "");
+    }
+    splitText(offset) {
+      const rest = new MiniText(this.data.slice(offset));
+      this.data = this.data.slice(0, offset);
+      if (this.parentNode) {
+        this.parentNode.insertBefore(rest, this.nextSibling);
+      }
+      return rest;
+    }
+  }
+
+  class MiniFragment extends MiniNode {
+    constructor() {
+      super(11, "#document-fragment");
+    }
+    get textContent() {
+      return this.childNodes.map(c => c.textContent).join("");
+    }
+  }
+
+  function matchesSimpleSelector(el, selector) {
+    return selector
+      .split(",")
+      .map(s => s.trim())
+      .some(part => {
+        if (!part) return false;
+        if (part === "*") return true;
+        if (part.startsWith(".")) return el.classList.contains(part.slice(1));
+        return el.nodeName === part.toUpperCase();
+      });
+  }
+
+  class MiniHTMLElement extends MiniNode {
+    constructor(tagName) {
+      super(1, String(tagName).toUpperCase());
+      this._attrs = new Map();
+      this._styles = new Map();
+      this.style = {
+        setProperty: (k, v) => this._styles.set(k, String(v)),
+        getPropertyValue: k => this._styles.get(k) ?? "",
+      };
+      this.classList = {
+        contains: cls => this.className.split(/\s+/).filter(Boolean).includes(cls),
+      };
+      if (this.nodeName === "TEMPLATE") {
+        this.content = new MiniFragment();
+      }
+    }
+    get attributes() {
+      return [...this._attrs.entries()].map(([name, value]) => ({ name, value }));
+    }
+    get className() {
+      return this._attrs.get("class") ?? "";
+    }
+    set className(val) {
+      this._attrs.set("class", String(val ?? ""));
+    }
+    getAttribute(name) {
+      return this._attrs.has(name) ? this._attrs.get(name) : null;
+    }
+    setAttribute(name, value) {
+      this._attrs.set(name, String(value));
+    }
+    removeAttribute(name) {
+      this._attrs.delete(name);
+    }
+    hasAttribute(name) {
+      return this._attrs.has(name);
+    }
+    get textContent() {
+      return this.childNodes.map(c => c.textContent).join("");
+    }
+    set textContent(val) {
+      for (const child of [...this.childNodes]) child.remove();
+      if (val !== "" && val != null) this.appendChild(new MiniText(String(val)));
+    }
+    get outerHTML() {
+      const attrs = [...this._attrs.entries()].map(([k, v]) => ` ${k}="${v}"`).join("");
+      const tag = this.nodeName.toLowerCase();
+      const inner = this.childNodes.map(c => (c.nodeType === 3 ? c.data : c.outerHTML)).join("");
+      return `<${tag}${attrs}>${inner}</${tag}>`;
+    }
+    set innerHTML(html) {
+      const target = this.nodeName === "TEMPLATE" ? this.content : this;
+      for (const child of [...target.childNodes]) child.remove();
+      parseSimpleHtmlInto(target, String(html ?? ""));
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (matchesSimpleSelector(cur, selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+    querySelectorAll(selector) {
+      const parts = selector.trim().split(/\s+/);
+      const out = [];
+      const walk = node => {
+        for (const child of node.childNodes) {
+          if (child.nodeType === 1) {
+            const matchLeaf = matchesSimpleSelector(child, parts[parts.length - 1]);
+            if (matchLeaf) {
+              if (parts.length === 1) {
+                out.push(child);
+              } else {
+                let anc = child.parentElement;
+                let idx = parts.length - 2;
+                while (anc && idx >= 0) {
+                  if (matchesSimpleSelector(anc, parts[idx])) idx -= 1;
+                  anc = anc.parentElement;
+                }
+                if (idx < 0) out.push(child);
+              }
+            }
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  function parseSimpleHtmlInto(container, html) {
+    const stack = [container];
+    const tokenRe = /(<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?>)/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(html)) !== null) {
+      if (match.index > last) {
+        stack[stack.length - 1].appendChild(new MiniText(html.slice(last, match.index)));
+      }
+      const tag = match[1];
+      if (tag.startsWith("</")) {
+        if (stack.length > 1) stack.pop();
+      } else {
+        const inner = tag.slice(1, -1).trim();
+        const selfClosing = inner.endsWith("/");
+        const body = selfClosing ? inner.slice(0, -1).trim() : inner;
+        const spaceIdx = body.search(/\s/);
+        const tagName = spaceIdx === -1 ? body : body.slice(0, spaceIdx);
+        const attrPart = spaceIdx === -1 ? "" : body.slice(spaceIdx + 1);
+        const el = new MiniHTMLElement(tagName);
+        const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+        let am;
+        while ((am = attrRe.exec(attrPart)) !== null) {
+          el.setAttribute(am[1], am[2] ?? "");
+        }
+        stack[stack.length - 1].appendChild(el);
+        if (!selfClosing) stack.push(el);
+      }
+      last = match.index + tag.length;
+    }
+    if (last < html.length) {
+      stack[stack.length - 1].appendChild(new MiniText(html.slice(last)));
+    }
+  }
+
+  const normalizeCalls = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let selectionState = { rangeCount: 0, isCollapsed: true, touchedParent: null };
+
+  const miniBody = new MiniHTMLElement("body");
+  const miniDoc = {
+    hidden: false,
+    body: miniBody,
+    createElement: tag => new MiniHTMLElement(tag),
+    createTextNode: text => new MiniText(text),
+    createDocumentFragment: () => new MiniFragment(),
+    createTreeWalker(root, whatToShow) {
+      const nodes = [];
+      const walk = n => {
+        for (const c of n.childNodes) {
+          if (whatToShow === 4 && c.nodeType === 3) nodes.push(c);
+          if (c.childNodes?.length) walk(c);
+        }
+      };
+      walk(root);
+      let idx = -1;
+      return {
+        currentNode: null,
+        nextNode() {
+          idx += 1;
+          if (idx >= nodes.length) return null;
+          this.currentNode = nodes[idx];
+          return this.currentNode;
+        },
+      };
+    },
+    querySelectorAll: sel => miniBody.querySelectorAll(sel),
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(docListeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    },
+  };
+  const miniWin = {
+    getSelection: () => ({
+      rangeCount: selectionState.rangeCount,
+      isCollapsed: selectionState.isCollapsed,
+      containsNode: node => Boolean(selectionState.touchedParent && node === selectionState.touchedParent),
+    }),
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) ?? [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(winListeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    },
+  };
+
+  const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevHtmlElDesc = Object.getOwnPropertyDescriptor(globalThis, "HTMLElement");
+  const prevMatchMediaDesc = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+  Object.defineProperty(globalThis, "document", { value: miniDoc, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "window", { value: miniWin, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "HTMLElement", { value: MiniHTMLElement, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "matchMedia", {
+    value: () => ({ matches: false }),
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const fadeMod = await import(`${markdownDirUrl}/streamFadePatch.ts?behavior-rework-test=1`);
+
+    // 1) 列表含 <pre>：流式增量补丁保留原有 ul/li/pre/code 节点引用，仅对 <pre> 外部新增文字包 .stream-token-fade，对 <pre> 内部跳过淡入
+    const listRoot = miniDoc.createElement("div");
+    miniBody.appendChild(listRoot);
+    listRoot.innerHTML = '<ul class="mb-0"><li>说明前缀 <pre><code>const a = 1;</code></pre> 尾部</li></ul>';
+    const origUl = listRoot.querySelector("ul");
+    const origLi = listRoot.querySelector("li");
+    const origPre = listRoot.querySelector("pre");
+    const origCode = listRoot.querySelector("code");
+
+    fadeMod.patchStreamingHtml(listRoot, '<ul class="my-0"><li>说明前缀新增 <pre><code>const a = 1;\nconst b = 2;</code></pre> 尾部追加</li></ul>', true);
+    assert.equal(listRoot.querySelector("ul"), origUl, "列表含 <pre> 时必须原位复用 <ul> 节点，不得整块重写");
+    assert.equal(listRoot.querySelector("ul").className, "my-0", "外层列表 class 应就地同步更新");
+    assert.equal(listRoot.querySelector("li"), origLi, "列表含 <pre> 时必须原位复用 <li> 节点");
+    assert.equal(listRoot.querySelector("pre"), origPre, "列表内 <pre> 节点必须原位保留不重建");
+    assert.equal(listRoot.querySelector("code"), origCode, "列表内 <code> 节点必须原位保留不重建");
+    assert.equal(origCode.textContent, "const a = 1;\nconst b = 2;", "<pre><code> 内容必须同步更新");
+    assert.equal(listRoot.querySelectorAll("pre .stream-token-fade").length, 0, "<pre> 内部不得生成 .stream-token-fade");
+    const listFadeSpans = listRoot.querySelectorAll(".stream-token-fade");
+    assert.deepEqual(
+      listFadeSpans.map(s => s.textContent),
+      ["新增 ", "追加"],
+      "列表含 <pre> 时，外层新增文字必须正常包裹 .stream-token-fade",
+    );
+
+    // 2) 引用块含 <pre>：同样只对 <pre> 外部新增文字淡入，跳过 <pre> 内部且不破坏已有节点
+    const quoteRoot = miniDoc.createElement("div");
+    miniBody.appendChild(quoteRoot);
+    quoteRoot.innerHTML = "<blockquote><p>引用前缀</p><pre><code>fn()</code></pre><p>引用尾</p></blockquote>";
+    const origBq = quoteRoot.querySelector("blockquote");
+    const origBqPre = quoteRoot.querySelector("pre");
+    fadeMod.patchStreamingHtml(quoteRoot, "<blockquote><p>引用前缀加字</p><pre><code>fn(1)</code></pre><p>引用尾续写</p></blockquote>", true);
+    assert.equal(quoteRoot.querySelector("blockquote"), origBq, "引用块含 <pre> 时必须原位复用 <blockquote>");
+    assert.equal(quoteRoot.querySelector("pre"), origBqPre, "引用块内 <pre> 节点必须原位保留");
+    assert.equal(quoteRoot.querySelectorAll("pre .stream-token-fade").length, 0, "引用块内 <pre> 不得生成 .stream-token-fade");
+    assert.deepEqual(
+      quoteRoot.querySelectorAll(".stream-token-fade").map(s => s.textContent),
+      ["加字", "续写"],
+      "引用块含 <pre> 时，外层段落新增文字必须正常渐显",
+    );
+
+    // 3) 主按键按住划词期间：animationend 暂缓拆包防止打断拖选，pointerup 松手立即拆净
+    miniDoc.dispatchEvent({ type: "pointerdown", button: 0, pointerType: "mouse" });
+    for (const span of listFadeSpans) {
+      miniDoc.dispatchEvent({ type: "animationend", animationName: "stream-token-fade-in", target: span });
+    }
+    assert.equal(listRoot.querySelectorAll(".stream-token-fade").length, 2, "主按键按住划词期间不得立即拆包破坏拖拽起点节点");
+
+    // 4) 松手时若存在活跃非折叠选区覆盖父节点，拆包不得调用 parent.normalize() 破坏选区；选区折叠后正常 normalize
+    selectionState = { rangeCount: 1, isCollapsed: false, touchedParent: origLi };
+    miniDoc.dispatchEvent({ type: "selectionchange" });
+    normalizeCalls.length = 0;
+    miniDoc.dispatchEvent({ type: "pointerup", button: 0, pointerType: "mouse" });
+    assert.equal(listRoot.querySelectorAll(".stream-token-fade").length, 0, "松手 pointerup 必须立即拆净暂存的 .stream-token-fade");
+    assert.equal(normalizeCalls.includes(origLi), false, "活跃非折叠选区覆盖父节点时不得调用 parent.normalize()");
+    assert.equal(listRoot.textContent, "说明前缀新增 const a = 1;\nconst b = 2; 尾部追加");
+
+    selectionState = { rangeCount: 0, isCollapsed: true, touchedParent: null };
+    miniDoc.dispatchEvent({ type: "selectionchange" });
+    normalizeCalls.length = 0;
+    const quoteSpans = quoteRoot.querySelectorAll(".stream-token-fade");
+    for (const span of quoteSpans) {
+      miniDoc.dispatchEvent({ type: "animationend", animationName: "stream-token-fade-in", target: span });
+    }
+    assert.equal(quoteRoot.querySelectorAll(".stream-token-fade").length, 0, "普通 animationend 须立即拆包");
+    assert.ok(normalizeCalls.length >= 2, "无活跃非折叠选区时拆包后应正常调用 parent.normalize() 合并相邻文本节点");
+  } finally {
+    if (prevDocDesc) Object.defineProperty(globalThis, "document", prevDocDesc);
+    else delete globalThis.document;
+    if (prevWinDesc) Object.defineProperty(globalThis, "window", prevWinDesc);
+    else delete globalThis.window;
+    if (prevHtmlElDesc) Object.defineProperty(globalThis, "HTMLElement", prevHtmlElDesc);
+    else delete globalThis.HTMLElement;
+    if (prevMatchMediaDesc) Object.defineProperty(globalThis, "matchMedia", prevMatchMediaDesc);
+    else delete globalThis.matchMedia;
+  }
 });

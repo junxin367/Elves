@@ -172,21 +172,86 @@ mod tests {
 
     #[test]
     fn com_sta_runner_works_even_when_caller_thread_is_mta() {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        };
 
-        let result = std::thread::spawn(|| {
+        struct MtaGuard;
+        impl Drop for MtaGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        // 先在常规线程采集基线结果，与后续 MTA 线程结果做精确比对，避免吞掉真实错误。
+        let baseline = resolve_default_browser_executable("https");
+
+        let (sta_probe_result, mta_browser_result) = std::thread::spawn(|| {
+            let mta_tid = std::thread::current().id();
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             assert!(hr.is_ok(), "MTA init failed: {hr:?}");
-            let explorer = crate::windows_integration::ComApartment::run_in_sta(|| {
-                // 在 MTA 线程中切换到临时 STA 执行查询，不能因 RPC_E_CHANGED_MODE 失败。
-                resolve_default_browser_executable("https").is_ok()
+            let _mta_guard = MtaGuard;
+
+            // 前置条件确认：当前线程已处于 MTA，直接初始化 STA 必返 RPC_E_CHANGED_MODE。
+            let direct_sta = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            assert_eq!(
+                direct_sta, RPC_E_CHANGED_MODE,
+                "MTA 线程直接调用 STA 初始化应返回 RPC_E_CHANGED_MODE，实际: {direct_sta:?}"
+            );
+
+            // 验证 run_in_sta 确实切到独立 STA 线程、处于 STA 套间且可创建 COM 对象，不吞掉内层错误。
+            let sta_probe = crate::windows_integration::ComApartment::run_in_sta(move || {
+                assert_ne!(
+                    std::thread::current().id(),
+                    mta_tid,
+                    "从 MTA 线程调用 run_in_sta 必须切换到独立 STA 线程执行"
+                );
+                let probe_mta = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                assert_eq!(
+                    probe_mta, RPC_E_CHANGED_MODE,
+                    "run_in_sta 回调必须运行在 STA 套间内，实际: {probe_mta:?}"
+                );
+                let registration: windows::core::Result<IApplicationAssociationRegistration> = unsafe {
+                    CoCreateInstance(
+                        &ApplicationAssociationRegistration,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    )
+                };
+                registration.map(|_| ())
             });
-            unsafe { CoUninitialize() };
-            explorer
+
+            // 直接在 MTA 线程中调用真实默认浏览器查询，不得因 RPC_E_CHANGED_MODE 失败。
+            let browser = resolve_default_browser_executable("https");
+            (sta_probe, browser)
         })
         .join()
         .unwrap();
-        assert!(result.is_ok(), "run_in_sta from MTA failed: {result:?}");
+
+        let inner_com_result = sta_probe_result.expect("run_in_sta from MTA failed");
+        inner_com_result.expect("CoCreateInstance inside run_in_sta from MTA failed");
+
+        assert_eq!(
+            mta_browser_result, baseline,
+            "MTA 线程下查询系统默认浏览器结果必须与常规 STA 基线一致"
+        );
+        match mta_browser_result {
+            Ok(path) => {
+                assert!(
+                    path.is_absolute() && path.is_file(),
+                    "默认浏览器可执行路径无效: {}",
+                    path.display()
+                );
+            }
+            Err(LaunchError::DefaultBrowserUnavailable(msg)) => {
+                assert_ne!(
+                    msg, "无法读取系统默认浏览器",
+                    "MTA 线程下不得因 COM STA 切换或 CoCreateInstance 失败返回读取异常"
+                );
+            }
+            Err(other) => panic!("意外的默认浏览器查询错误类型: {other:?}"),
+        }
     }
 
     #[test]

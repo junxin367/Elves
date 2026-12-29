@@ -269,7 +269,7 @@ pub fn find_deferred_output_in_turns<T: std::borrow::Borrow<Value>>(
     let mut turn_seq = 0i64;
     for raw_turn_item in raw_turns {
         let raw_turn = raw_turn_item.borrow();
-        if crate::incremental_sync::is_metrics_retired_turn(raw_turn) {
+        if crate::legacy_import::is_metrics_retired_turn(raw_turn) {
             continue;
         }
         let current_seq = turn_seq;

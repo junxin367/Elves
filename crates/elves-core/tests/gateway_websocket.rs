@@ -8,7 +8,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -19,11 +19,12 @@ use common::{
     detected_endpoint, local_test_client, responses_assistant_msg, responses_user_msg,
     single_relay_settings, spawn_mock_upstream, spawn_test_gateway, sse_stream_response,
 };
+use elves_core::gateway::upstream_ws::UpstreamWsPool;
 use elves_core::protocol_server::LocalProxyRuntime;
 use elves_core::settings::RelayProtocol;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
 
 type WsClient =
@@ -74,6 +75,26 @@ async fn send_chat_sse_text_and_done(
         )))
         .await;
     let _ = tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+}
+
+async fn wait_for_pooled_ws_count(
+    pool: &UpstreamWsPool,
+    expected: usize,
+    timeout: Duration,
+    context: &str,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pool.pooled_count() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{context}: 等待上游 WS 连接池数量达到 {expected} 超时（{timeout:?}），当前为 {}",
+            pool.pooled_count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn post_responses_stream(
@@ -693,8 +714,14 @@ async fn upstream_ws_pool_reuses_socket_with_incremental_delta_and_recovers_when
     assert!(t1.contains("reply-1-1"));
     assert_eq!(ws_cfg.ws_connections.load(Ordering::SeqCst), 1);
 
-    // 给后台 reader 一点时间把长连接放回池中
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // 确定性等待后台 reader 将健康长连接归还到池中，避免硬编码 sleep 在高负载下竞态抖动。
+    wait_for_pooled_ws_count(
+        gw.upstream_ws_pool(),
+        1,
+        Duration::from_secs(2),
+        "第 1 轮结束后等待上游 WS 归还连接池",
+    )
+    .await;
     assert_eq!(gw.upstream_ws_pool().pooled_count(), 1);
 
     // 第 2 轮：相同 session-id 且 input 在第 1 轮 input+output 之后追加 -> 复用同一条 WS（仍为 conn 1）并自动转为增量 `previous_response_id`！
@@ -726,7 +753,13 @@ async fn upstream_ws_pool_reuses_socket_with_incremental_delta_and_recovers_when
     }
 
     // 第 3 轮：模拟中转忽略 previous_response_id（不在 response.created 中回显）-> 首字节前丢弃旧连接、标记 no_delta 并自动在新 WS（conn 2）整包重发成功！
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_pooled_ws_count(
+        gw.upstream_ws_pool(),
+        1,
+        Duration::from_secs(2),
+        "第 2 轮结束后等待上游 WS 归还连接池",
+    )
+    .await;
     *ws_cfg.ignore_delta_mode.lock().await = true;
     let t3 = post_responses_stream(
         &client,
@@ -920,7 +953,13 @@ async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and
     )
     .await;
     assert!(t1.contains("ans-1-1"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_pooled_ws_count(
+        gw.upstream_ws_pool(),
+        1,
+        Duration::from_secs(2),
+        "Turn 1 结束后等待上游 WS 归还连接池",
+    )
+    .await;
 
     // 2) Turn 2 模拟真实 Codex CLI 回传已剥离 id/status/annotations/logprobs/phase 的精简历史项 -> 仍命中 ws_delta！
     let t2 = post_responses_stream(
@@ -947,7 +986,13 @@ async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and
     }
 
     // 3) Turn 3 中转跳过 `response.created` 直发 `output_text.delta` -> 严格判为 DeltaIgnored，标记 no_delta 并新建 conn 2 整包重发成功！
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_pooled_ws_count(
+        gw.upstream_ws_pool(),
+        1,
+        Duration::from_secs(2),
+        "Turn 2 结束后等待上游 WS 归还连接池",
+    )
+    .await;
     *ws_cfg.skip_created_mode.lock().await = true;
     let t3 = post_responses_stream(
         &client,
@@ -1016,33 +1061,75 @@ async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and
 
 #[tokio::test]
 async fn downstream_ws_queues_pipelined_turn_and_closes_1011_on_premature_eof() {
+    let first_turn_in_flight = Arc::new(Notify::new());
+    let release_first_turn = Arc::new(Notify::new());
+    let first_turn_released = Arc::new(AtomicBool::new(false));
+    let upstream_turn_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let first_turn_in_flight_cb = first_turn_in_flight.clone();
+    let release_first_turn_cb = release_first_turn.clone();
+    let first_turn_released_cb = first_turn_released.clone();
+    let upstream_turn_order_cb = upstream_turn_order.clone();
+
     let router = Router::new()
         .route(
             "/v1/chat/completions",
-            post(|axum::Json(body): axum::Json<Value>| async move {
-                let text = body.to_string();
-                let (tx, rx) = tokio::sync::mpsc::channel(8);
-                tokio::spawn(async move {
-                    if text.contains("cut-early") {
-                        // 发送一条增量后未发 finish_reason / [DONE] 直接断流（模拟上游截断）
-                        let _ = tx
-                            .send(Ok(
-                                "data: {\"id\":\"chat_cut\",\"model\":\"chat-edge\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n".to_string(),
-                            ))
-                            .await;
-                        // 故意直接 drop tx 触发截断，且由于 ChatStreamDecoder 只有在流正常 EOF 才刷 Finish，
-                        // 这里返回畸形空流由真实 Responses 透传测试更精确，改由下方 Responses 上游验证截断。
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        let label = if text.contains("second-turn") {
-                            "second-ok"
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let first_turn_in_flight = first_turn_in_flight_cb.clone();
+                let release_first_turn = release_first_turn_cb.clone();
+                let first_turn_released = first_turn_released_cb.clone();
+                let upstream_turn_order = upstream_turn_order_cb.clone();
+                async move {
+                    let text = body.to_string();
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    tokio::spawn(async move {
+                        if text.contains("cut-early") {
+                            // 发送一条增量后未发 finish_reason / [DONE] 直接断流（模拟上游截断）
+                            let _ = tx
+                                .send(Ok(
+                                    "data: {\"id\":\"chat_cut\",\"model\":\"chat-edge\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n".to_string(),
+                                ))
+                                .await;
+                            // 故意直接 drop tx 触发截断，且由于 ChatStreamDecoder 只有在流正常 EOF 才刷 Finish，
+                            // 这里返回畸形空流由真实 Responses 透传测试更精确，改由下方 Responses 上游验证截断。
+                        } else if text.contains("second-turn") {
+                            assert!(
+                                first_turn_released.load(Ordering::SeqCst),
+                                "第 2 轮应在排队等待第 1 轮放行后再发往上游"
+                            );
+                            upstream_turn_order
+                                .lock()
+                                .await
+                                .push("second-turn".to_string());
+                            send_chat_sse_text_and_done(&tx, "chat_q2", "chat-edge", "second-ok")
+                                .await;
                         } else {
-                            "first-ok"
-                        };
-                        send_chat_sse_text_and_done(&tx, "chat_q", "chat-edge", label).await;
-                    }
-                });
-                sse_stream_response(rx)
+                            upstream_turn_order
+                                .lock()
+                                .await
+                                .push("first-turn".to_string());
+                            let _ = tx
+                                .send(Ok(
+                                    "data: {\"id\":\"chat_q1\",\"model\":\"chat-edge\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"first-ok\"},\"finish_reason\":null}]}\n\n".to_string(),
+                                ))
+                                .await;
+                            first_turn_in_flight.notify_one();
+                            let released = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                release_first_turn.notified(),
+                            )
+                            .await;
+                            assert!(released.is_ok(), "等待放行第 1 轮流式收尾超时");
+                            let _ = tx
+                                .send(Ok(
+                                    "data: {\"id\":\"chat_q1\",\"model\":\"chat-edge\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+                                ))
+                                .await;
+                            let _ = tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+                        }
+                    });
+                    sse_stream_response(rx)
+                }
             }),
         )
         .route(
@@ -1090,7 +1177,48 @@ async fn downstream_ws_queues_pipelined_turn_and_closes_1011_on_premature_eof() 
         }),
     )
     .await;
-    // 紧接着立即发送第 2 轮，不等待第 1 轮完成
+
+    // 确定性屏障 1：等第 1 轮抵达上游并推回首条增量，确保下游 WS 正处于第 1 轮流式循环内。
+    tokio::time::timeout(Duration::from_secs(3), first_turn_in_flight.notified())
+        .await
+        .expect("第 1 轮未按预期到达 mock 上游");
+
+    let mut first_resp_id = String::new();
+    let mut ordered_events = Vec::<String>::new();
+    let mut completed_turns = Vec::<(String, String)>::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("等待第 1 轮首条文本增量超时")
+            .expect("WS 连接意外结束")
+            .expect("读取 WS 帧失败");
+        let ClientWsMsg::Text(txt) = frame else {
+            continue;
+        };
+        let ev: Value = serde_json::from_str(&txt).unwrap();
+        match ev["type"].as_str().unwrap_or_default() {
+            "response.created" => {
+                first_resp_id = ev["response"]["id"].as_str().unwrap().to_string();
+            }
+            "response.output_text.delta" => {
+                let delta = ev["delta"].as_str().unwrap().to_string();
+                ordered_events.push(format!("delta:{delta}"));
+                assert_eq!(delta, "first-ok", "第 1 轮首条增量应为 first-ok");
+                break;
+            }
+            "response.completed" => {
+                panic!("第 1 轮在放行屏障触发前不应提前完成: {ev}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !first_resp_id.is_empty(),
+        "应收到第 1 轮 response.created ID"
+    );
+
+    // 确定性屏障 2：在第 1 轮尚未结束时发送第 2 轮并紧跟 Ping；
+    // 单条 WS 连接严格 FIFO，收到匹配 Pong 即证明第 2 轮已由流式循环读入 pending_frames 排队。
     send_ws_json(
         &mut ws,
         json!({
@@ -1100,30 +1228,84 @@ async fn downstream_ws_queues_pipelined_turn_and_closes_1011_on_premature_eof() 
         }),
     )
     .await;
+    ws.send(ClientWsMsg::Ping(b"sync-pipelined".to_vec().into()))
+        .await
+        .unwrap();
 
-    let mut completed_count = 0usize;
-    let mut saw_first = false;
-    let mut saw_second = false;
-    while let Ok(Some(Ok(ClientWsMsg::Text(txt)))) =
-        tokio::time::timeout(Duration::from_secs(3), ws.next()).await
-    {
-        let ev: Value = serde_json::from_str(&txt).unwrap();
-        if ev["type"] == "response.output_text.delta" {
-            if ev["delta"] == "first-ok" {
-                saw_first = true;
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("等待流水线 Ping/Pong 同步屏障超时")
+            .expect("WS 连接在同步屏障期间意外关闭")
+            .expect("读取同步屏障帧失败");
+        match frame {
+            ClientWsMsg::Pong(payload) if payload.as_ref() == b"sync-pipelined" => break,
+            ClientWsMsg::Text(txt) => {
+                let ev: Value = serde_json::from_str(&txt).unwrap();
+                panic!("放行第 1 轮前不应收到额外文本事件: {ev}");
             }
-            if ev["delta"] == "second-ok" {
-                saw_second = true;
-            }
-        }
-        if ev["type"] == "response.completed" {
-            completed_count += 1;
-            if completed_count == 2 {
-                break;
-            }
+            _ => {}
         }
     }
-    assert!(saw_first && saw_second && completed_count == 2);
+
+    // 放行第 1 轮收尾，严格校验两轮响应先后顺序与各自内容。
+    first_turn_released.store(true, Ordering::SeqCst);
+    release_first_turn.notify_one();
+
+    while completed_turns.len() < 2 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("等待流水线两轮响应完成超时")
+            .expect("WS 连接在收到两轮完成前意外关闭")
+            .expect("读取流水线响应帧失败");
+        let ClientWsMsg::Text(txt) = frame else {
+            continue;
+        };
+        let ev: Value = serde_json::from_str(&txt).unwrap();
+        match ev["type"].as_str().unwrap_or_default() {
+            "response.output_text.delta" => {
+                let delta = ev["delta"].as_str().unwrap().to_string();
+                ordered_events.push(format!("delta:{delta}"));
+            }
+            "response.completed" => {
+                let resp_id = ev["response"]["id"].as_str().unwrap().to_string();
+                let output_text = ev["response"]["output"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                completed_turns.push((resp_id, output_text.clone()));
+                ordered_events.push(format!("completed:{output_text}"));
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        *upstream_turn_order.lock().await,
+        vec!["first-turn".to_string(), "second-turn".to_string()],
+        "上游接收两轮请求的先后顺序不匹配"
+    );
+    assert_eq!(completed_turns.len(), 2);
+    assert_eq!(
+        completed_turns[0].0, first_resp_id,
+        "首个完成的必须是第 1 轮响应"
+    );
+    assert_ne!(
+        completed_turns[0].0, completed_turns[1].0,
+        "两轮流水线响应应拥有不同 response_id"
+    );
+    assert_eq!(completed_turns[0].1, "first-ok");
+    assert_eq!(completed_turns[1].1, "second-ok");
+    assert_eq!(
+        ordered_events,
+        vec![
+            "delta:first-ok",
+            "completed:first-ok",
+            "delta:second-ok",
+            "completed:second-ok",
+        ],
+        "流水线两轮事件先后顺序必须严格为第 1 轮先完成、第 2 轮后输出并完成"
+    );
     rt1.shutdown().await;
 
     // 2) 上游流缺少终态 `response.completed` 提前 EOF -> 下游 WS 主动发送 Close(1011) 而非假装成功！

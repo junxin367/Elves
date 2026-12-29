@@ -2273,6 +2273,31 @@ pub(crate) fn read_subagent_local_transcript(
     }
 }
 
+/// 测试用目录链接创建辅助：Windows 使用 NTFS Junction，Unix 使用符号链接。
+#[cfg(test)]
+pub(crate) fn create_test_dir_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let ok = elves_core::process::hidden_command("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "创建测试用 NTFS Junction 失败");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+}
+
 mod extensions;
 mod input_identity;
 pub(crate) mod mailbox;

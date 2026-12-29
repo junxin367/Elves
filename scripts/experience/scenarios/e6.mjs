@@ -1,5 +1,6 @@
 // E6（UI-037）：宽 1600，AGY 执行中开文件标签页，再来一段新思考，末行到输入区空白 ≤ 30px。
 
+import { waitForPageCondition } from "../../harness-browser-cdp.mjs";
 import { buildThoughtFollowUpPlan } from "../derive.mjs";
 import { makeCheckResult, round1, sleep } from "../probe.mjs";
 import {
@@ -25,6 +26,7 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
     historyIds: baseHistory.map(t => t.id),
   });
   const plan = buildThoughtFollowUpPlan(prepared.events, THREAD_ID);
+  const firstThoughtId = plan.beforeOpen.at(-1)?.params?.item?.id ?? "";
   const secondThoughtId = plan.afterOpen.at(-1)?.params?.item?.id ?? "";
 
   const app = await openWorkspaceApp({
@@ -45,12 +47,51 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
         mock.pushEvent(ev);
       }
     };
+    const thoughtVisibleExpr = thoughtId => `(() => {
+      const s = window.__ux?.scroller?.();
+      if (!s) return false;
+      const targetId = ${JSON.stringify(thoughtId)};
+      const matched = targetId
+        ? [...s.querySelectorAll('[data-activity-item-ids], [data-row-id]')].some(el => {
+            if (!window.__ux.visible(el)) return false;
+            const ids = (el.getAttribute("data-activity-item-ids") || "").split(/\\s+/);
+            return el.getAttribute("data-row-id") === targetId || ids.includes(targetId);
+          })
+        : false;
+      return matched && window.__ux.hasThinkingRow(s);
+    })()`;
+    const waitUntilReady = async (expr, timeoutMs = 5000) => {
+      try {
+        await waitForPageCondition(cdp, expr, { timeoutMs, intervalMs: 25 });
+        return true;
+      } catch (err) {
+        if (!String(err?.message || "").includes("等待真实页面条件超时")) throw err;
+        return false;
+      }
+    };
+    const waitTwoFrames = () => cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const reasons = [];
+
     await emit(plan.beforeOpen);
-    await sleep(600);
+    const firstThoughtReady = await waitUntilReady(thoughtVisibleExpr(firstThoughtId));
+    if (!firstThoughtReady) {
+      reasons.push(`开标签页前的首段思考（${firstThoughtId || "未知"}）等待超时`);
+    }
+    await waitTwoFrames();
+
     await openFileTabFromMenu(cdp);
-    await sleep(300);
+    await waitUntilReady(`(() => {
+      const readerWidth = window.__ux?.readerWidth?.() ?? 0;
+      const visibleTabs = [...document.querySelectorAll(".workspace-reader [role='tab']")].filter(window.__ux.visible).length;
+      return readerWidth > 50 && visibleTabs > 0;
+    })()`);
+    await waitTwoFrames();
+
     await emit(plan.afterOpen);
+    await waitUntilReady(thoughtVisibleExpr(secondThoughtId));
+    // 保留 600ms 退场回缩观察窗，覆盖 activityStreamModel.ts 120ms 入场延迟 + 560ms 退场回缩全周期后再采集 blankPx
     await sleep(600);
+    await waitTwoFrames();
 
     const measured = await cdp.eval(`(() => {
       const s = window.__ux.scroller();
@@ -80,7 +121,6 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
       };
     })()`);
 
-    const reasons = [];
     if (!(measured.readerWidth > 50 && measured.visibleTabs > 0)) {
       reasons.push(`标签页未打开（面板宽 ${measured.readerWidth}px，可见标签 ${measured.visibleTabs}）`);
     }
@@ -99,6 +139,7 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
         errors: measured.errors,
         unmeasuredReasons: reasons,
         preconditions: {
+          firstThoughtReady,
           readerWidth: measured.readerWidth,
           visibleTabs: measured.visibleTabs,
           hasSecondThought: measured.hasSecondThought,

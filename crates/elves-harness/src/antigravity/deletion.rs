@@ -1,6 +1,26 @@
 use super::*;
 use crate::session_deletion::{self as permanent, Record};
 
+#[cfg(test)]
+fn test_discover_lock_waiters()
+-> &'static std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>> {
+    static WAITERS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn notify_test_discover_lock_wait(thread_id: &str) {
+    if let Some(tx) = test_discover_lock_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(thread_id)
+    {
+        let _ = tx.send(());
+    }
+}
+
 /// 主会话永久删除开始前冻结的关联侧边快照（单一真相源）：
 /// - `side_native_ids`：送入 `discover` / `prepare` 的待删原生 ID（跳过已核验 `native_cleaned == true` 的临时侧边）；
 /// - `side_signatures`：`thread_id -> (native_id, native_cleaned, superseded_native_ids)`，
@@ -274,6 +294,8 @@ impl Antigravity {
         // 避免删除准备与落盘期间被后台发现并发重导入正待删除的会话或触碰本地摘要库。
         let lock_wait_started = Instant::now();
         let discovery_gate = self.lock(&format!("discover:{inst_id}")).await;
+        #[cfg(test)]
+        notify_test_discover_lock_wait(&c.id);
         let _discovery_guard = discovery_gate.lock().await;
         let discover_lock_wait_ms = lock_wait_started.elapsed().as_millis() as u64;
         // 持 discover 锁后严格用 discover 前冻结的 `side_snapshot` 二次核验关联侧边集合与原生状态未变化，
@@ -2043,9 +2065,27 @@ mod tests {
         }
 
         // 2) 端到端并发竞态：先持有 discover:<inst_id> 锁卡住 delete_permanently 在加锁前完成 discover，
+        //    通过确定性观测信号确认 delete_permanently 已越过前置 discover 并抵达锁竞争点后，
         //    再在放锁前模拟并发 create_side_thread 写入新侧边，确认 delete_permanently 严格返回 409 且零删盘、零孤儿侧边。
+        struct DiscoverWaiterGuard(String);
+        impl Drop for DiscoverWaiterGuard {
+            fn drop(&mut self) {
+                test_discover_lock_waiters()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.0);
+            }
+        }
+
         let discovery_gate = fx.service.lock(&format!("discover:{inst_id}")).await;
         let discovery_guard = discovery_gate.lock_owned().await;
+        let (at_lock_tx, at_lock_rx) = tokio::sync::oneshot::channel();
+        test_discover_lock_waiters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid_main.clone(), at_lock_tx);
+        let _waiter_guard = DiscoverWaiterGuard(tid_main.clone());
+
         let svc_del = fx.service.clone();
         let conv_main = fx.service.conversation(&tid_main).await.unwrap();
         let auth_del = fx.auth.clone();
@@ -2059,8 +2099,15 @@ mod tests {
                 )
                 .await
         });
-        // 等待 delete_permanently 越过前置 discover 并卡在 discovery_gate.lock() 上。
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(10), at_lock_rx)
+            .await
+            .expect("delete_permanently 应越过前置 discover 并抵达 discover 锁竞争点")
+            .expect("discover 锁观测通道不应提前关闭");
+        tokio::task::yield_now().await;
+        assert!(
+            !del_task.is_finished(),
+            "释放 discover 锁前 delete_permanently 必须阻塞在锁竞争点上"
+        );
         {
             let mut saved = fx.service.saved.lock().await;
             saved

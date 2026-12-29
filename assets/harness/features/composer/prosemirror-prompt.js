@@ -2260,11 +2260,14 @@ function countNodesOutsideRange(doc, from, to, nodeTypeName, onVisit = null) {
   return count;
 }
 
-// 单事务在 Slash 区间插入 Codex Skill 节点并按右侧空白决策补 1 个真实空格（对齐 Codex App insertMentionNodeInRange）。
-export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd }, skill) {
-  const target = prepareInlineAtomInsert(prompt, { pmFrom, pmTo, queryStart, queryEnd }, { clampPm: false });
-  if (!target) return null;
-  const { ctrl, doc, from, to } = target;
+// 单事务在 Slash 区间插入 Skill 节点并按右侧空白决策补 1 个真实空格（对齐 Codex App insertMentionNodeInRange）。
+// 拆出无 DOM 依赖的纯控制器入口，供 insertPmSkillAtSlash 复用并在 Node 单测中直接执行真实事务逻辑。
+export function applyPmSkillAtSlash(ctrl, { pmFrom, pmTo, queryStart, queryEnd }, skill) {
+  if (!ctrl || !ctrl.view || ctrl.view.isDestroyed) return null;
+  const { doc } = ctrl.view.state;
+  const resolved = resolveInsertRange(doc, { pmFrom, pmTo, queryStart, queryEnd }, { clampPm: false });
+  if (!resolved) return null;
+  const { from, to } = resolved;
 
   const shouldAppendSpace = !hasRightHorizontalSpace(doc, to);
   const rawName = String(skill?.name || "").trim();
@@ -2282,13 +2285,20 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
   return { appendedSpace: shouldAppendSpace, caretPos };
 }
 
+export function insertPmSkillAtSlash(prompt, range, skill) {
+  return applyPmSkillAtSlash(getPromptPmView(prompt), range, skill);
+}
+
 // 单事务在指定区间（如 `@query`）插入工作区文件/目录原子节点，并按右侧非水平空白自动补 1 个空格，支持 Ctrl+Z 一步完整撤销。
-export function insertPmFileMentionAtRange(prompt, range, fileMention) {
+// 拆出无 DOM 依赖的纯控制器入口，供 insertPmFileMentionAtRange 复用并在 Node 单测中直接执行真实事务逻辑。
+export function applyPmFileMentionAtRange(ctrl, range, fileMention) {
   const parsed = parseFileMentionPath(fileMention?.path || "");
   if (!parsed.path) return null;
-  const target = prepareInlineAtomInsert(prompt, range, { clampPm: true });
-  if (!target) return null;
-  const { ctrl, doc, from, to } = target;
+  if (!ctrl || !ctrl.view || ctrl.view.isDestroyed) return null;
+  const { doc } = ctrl.view.state;
+  const resolved = resolveInsertRange(doc, range, { clampPm: true });
+  if (!resolved) return null;
+  const { from, to } = resolved;
 
   if (countNodesOutsideRange(doc, from, to, "fileMention") >= MAX_FILE_MENTIONS) {
     return { limitReached: true, appendedSpace: false, caretPos: to };
@@ -2306,6 +2316,10 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
   const nodesToInsert = shouldAppendSpace ? [fileNode, promptSchema.text(" ")] : [fileNode];
   const caretPos = commitInlineAtomInsert(ctrl, from, to, nodesToInsert, "insertFileMention", shouldAppendSpace ? 2 : 1);
   return { appendedSpace: shouldAppendSpace, caretPos, path: parsed.path, isDir };
+}
+
+export function insertPmFileMentionAtRange(prompt, range, fileMention) {
+  return applyPmFileMentionAtRange(getPromptPmView(prompt), range, fileMention);
 }
 
 // 单事务在当前光标/选区处插入工作区文件/目录原子节点（供文件树/变更页快捷插入与拖拽复用）。

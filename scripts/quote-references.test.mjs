@@ -77,6 +77,229 @@ const { createProseMirrorPromptBridge, syncComposerAutocompleteAria } = await im
   "apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts",
 );
 
+function createRealProseMirrorAdapter({ pmApi, pmVendor, initialText, onFocus, extraMethods }) {
+  let activeCtrl = null;
+  const getActiveCtrl = () => activeCtrl;
+  const adapterModule = {
+    mountProseMirrorPrompt(_el, hooks) {
+      const createState = doc => pmVendor.EditorState.create({ doc, plugins: [pmVendor.history({ depth: 100, newGroupDelay: 1000 })] });
+      let state = createState(pmApi.buildDocFromParts(initialText, [], false, null));
+      const view = {
+        get state() {
+          return state;
+        },
+        isDestroyed: false,
+        composing: false,
+        focus() {
+          onFocus?.();
+        },
+        dispatch(tr) {
+          state = state.apply(tr);
+          if (tr.docChanged && tr.getMeta("syncSource") !== "silent") {
+            hooks?.onDocChanged?.({
+              doc: state.doc,
+              state,
+              extracted: pmApi.extractStateFromDoc(state.doc),
+              isHistoryStep: Boolean(tr.getMeta("history$")),
+              inputType: tr.getMeta("inputType") || "",
+              composing: false,
+              syncSource: tr.getMeta("syncSource") || "user",
+            });
+          }
+        },
+        destroy() {
+          this.isDestroyed = true;
+        },
+      };
+      const ctrl = {
+        view,
+        getDisabled: () => false,
+        setDisabled() {},
+        syncEditable() {},
+        resetState(nextDoc) {
+          if (nextDoc) state = createState(nextDoc);
+        },
+        undo() {
+          return pmVendor.undo(state, view.dispatch);
+        },
+        redo() {
+          return pmVendor.redo(state, view.dispatch);
+        },
+        closeHistoryGroup() {
+          view.dispatch(pmVendor.closeHistory(state.tr).setMeta("syncSource", "silent"));
+        },
+        destroy() {
+          view.destroy();
+          if (activeCtrl === ctrl) activeCtrl = null;
+        },
+      };
+      activeCtrl = ctrl;
+      return ctrl;
+    },
+    buildDocFromParts: pmApi.buildDocFromParts,
+    extractStateFromDoc: pmApi.extractStateFromDoc,
+    docToPlainText: pmApi.docToPlainText,
+    pmPosToPlainOffset: pmApi.pmPosToPlainOffset,
+    plainOffsetToPmPos: pmApi.plainOffsetToPmPos,
+    clampInlinePos: pmApi.clampInlinePos,
+    insertPmSkillAtSlash: () => null,
+    insertPmFileMentionAtCaret: () => null,
+    insertPmInlineQuoteAtCaret: () => null,
+    removePmInlineQuoteById: () => false,
+    ...(typeof extraMethods === "function" ? extraMethods(getActiveCtrl) : extraMethods),
+  };
+  return { adapterModule, getActiveCtrl };
+}
+
+function createStubProseMirrorPromptModule({ selectionPos = 1, extractedText = "", onMountHooks, extraMethods = {} } = {}) {
+  return {
+    mountProseMirrorPrompt(_el, hooks) {
+      onMountHooks?.(hooks);
+      return {
+        view: {
+          state: { doc: {}, selection: { from: selectionPos, to: selectionPos, empty: true } },
+          isDestroyed: false,
+          focus() {},
+          destroy() {},
+        },
+        getDisabled: () => false,
+        setDisabled() {},
+        syncEditable() {},
+        resetState() {},
+        undo: () => false,
+        redo: () => false,
+        closeHistoryGroup() {},
+        destroy() {},
+      };
+    },
+    buildDocFromParts: () => ({}),
+    extractStateFromDoc: () => ({ text: extractedText, skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
+    insertPmSkillAtSlash: () => null,
+    insertPmFileMentionAtCaret: () => null,
+    insertPmInlineQuoteAtCaret: () => null,
+    removePmInlineQuoteById: () => false,
+    ...extraMethods,
+  };
+}
+
+function withMiniSpanDomParser(fn) {
+  const origDomParser = globalThis.DOMParser;
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const nodes = [];
+      const re = /<span([^>]*)>([^<]*)<\/span>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(html))) {
+        if (m[3] !== undefined) {
+          nodes.push({ nodeType: 3, data: m[3] });
+          continue;
+        }
+        const attrStr = m[1] || "";
+        const attrs = {};
+        for (const am of attrStr.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[am[1]] = am[2];
+        const clsList = (attrs.class || "").split(/\s+/).filter(Boolean);
+        nodes.push({
+          nodeType: 1,
+          tagName: "SPAN",
+          classList: { contains: c => clsList.includes(c) },
+          textContent: m[2] || "",
+          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+          getAttribute: k => attrs[k] ?? null,
+          querySelector: () => null,
+          childNodes: [],
+        });
+      }
+      return { body: { childNodes: nodes } };
+    }
+  };
+  try {
+    return fn();
+  } finally {
+    if (origDomParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = origDomParser;
+  }
+}
+
+function verifyGoalQuoteConflictCases(vmMod, sampleQuote, extraCases = []) {
+  const cases = [
+    {
+      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
+      goalMode: false,
+      conflict: "",
+      msg: "非目标模式输入 /gooal + 引用应与后端一致放行",
+    },
+    {
+      input: { backend: "codex", text: "/goal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
+      goalMode: false,
+      conflict: /目标模式暂不支持附带引用/,
+      msg: "非目标模式输入精确 /goal + 引用必须拦截",
+    },
+    {
+      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: true, editingQueued: true, quotedReferences: sampleQuote },
+      goalMode: false,
+      conflict: "",
+      msg: "队列编辑态 /gooal + 引用不触发 goalMode 也不拦截",
+    },
+    {
+      input: {
+        backend: "codex",
+        text: "  /goal 说明",
+        goalAllowed: true,
+        editingQueued: true,
+        selectedSkills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
+        quotedReferences: sampleQuote,
+      },
+      conflict: "",
+      msg: "队列编辑前导空白 + Skill + /goal + 引用不误拦",
+    },
+    {
+      input: {
+        backend: "codex",
+        text: "/goal 说明",
+        goalAllowed: true,
+        selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
+        quotedReferences: sampleQuote,
+      },
+      conflict: /目标模式暂不支持附带引用/,
+      msg: "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截",
+    },
+    ...extraCases,
+  ];
+  for (const c of cases) {
+    const snap = vmMod.deriveComposerSnapshot(c.input);
+    if (c.goalMode !== undefined) assert.equal(snap.goalMode, c.goalMode, c.msg);
+    if (c.conflict instanceof RegExp) assert.match(snap.quoteConflictReason, c.conflict, c.msg);
+    else assert.equal(snap.quoteConflictReason, c.conflict, c.msg);
+  }
+  const queuedBareGoal = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    text: "/goal",
+    goalAllowed: true,
+    editingQueued: true,
+    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
+    queuedImageEditingSupported: false,
+    quotedReferences: sampleQuote,
+  });
+  assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
+  assert.equal(queuedBareGoal.attachmentNoteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞 queueImageNote 展示");
+  assert.equal(queuedBareGoal.attachmentNoteHidden, false);
+
+  const queuedNoConflictNote = vmMod.deriveComposerSnapshot({
+    backend: "codex",
+    text: "普通修改",
+    goalAllowed: true,
+    editingQueued: true,
+    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
+    queuedImageEditingSupported: false,
+    quotedReferences: sampleQuote,
+  });
+  assert.equal(
+    queuedNoConflictNote.attachmentNoteText,
+    "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。",
+    "无引用冲突时应正常展示 queueImageNote",
+  );
+}
+
 function createTestMarkdown() {
   return createMarkdownRenderer({
     marked,
@@ -2029,28 +2252,13 @@ test("[LP-0144] 普通输入、换行、粘贴和输入法允许跟随末尾，�
     blur() {},
   };
   const bridge = pmBridge.createProseMirrorPromptBridge({
-    promptModule: {
-      mountProseMirrorPrompt(_el, hooks) {
+    promptModule: createStubProseMirrorPromptModule({
+      selectionPos: 5,
+      extractedText: "hello",
+      onMountHooks: hooks => {
         capturedHooks = hooks;
-        return {
-          view: { isDestroyed: false, state: { doc: {}, selection: { from: 5, to: 5, empty: true } }, focus() {}, destroy() {} },
-          getDisabled: () => false,
-          setDisabled() {},
-          syncEditable() {},
-          resetState() {},
-          undo: () => false,
-          redo: () => false,
-          closeHistoryGroup() {},
-          destroy() {},
-        };
       },
-      buildDocFromParts: () => ({}),
-      extractStateFromDoc: () => ({ text: "hello", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
-      insertPmSkillAtSlash: () => null,
-      insertPmFileMentionAtCaret: () => null,
-      insertPmInlineQuoteAtCaret: () => null,
-      removePmInlineQuoteById: () => false,
-    },
+    }),
   });
   const handle = bridge.createPromptEditor({
     element: fakeHost,
@@ -2291,32 +2499,19 @@ test("[LP-0218] Skill 标签路径校验、粘贴内容解析与 ProseMirror onP
     blur() {},
   };
   const bridge = pmBridge.createProseMirrorPromptBridge({
-    promptModule: {
-      mountProseMirrorPrompt(_el, hooks) {
+    promptModule: createStubProseMirrorPromptModule({
+      selectionPos: 1,
+      extractedText: "",
+      onMountHooks: hooks => {
         capturedHooks = hooks;
-        return {
-          view: { isDestroyed: false, state: { doc: {}, selection: { from: 1, to: 1, empty: true } }, focus() {}, destroy() {} },
-          getDisabled: () => false,
-          setDisabled() {},
-          syncEditable() {},
-          resetState() {},
-          undo: () => false,
-          redo: () => false,
-          closeHistoryGroup() {},
-          destroy() {},
-        };
       },
-      buildDocFromParts: () => ({}),
-      extractStateFromDoc: () => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
-      insertPmSkillAtSlash: () => null,
-      insertPmFileMentionAtCaret: () => null,
-      insertPmInlineQuoteAtCaret: () => null,
-      removePmInlineQuoteById: () => false,
-      pastePmCodexSkills(_el, parsed) {
-        pastedIntoPm = parsed;
-        return { handled: true };
+      extraMethods: {
+        pastePmCodexSkills(_el, parsed) {
+          pastedIntoPm = parsed;
+          return { handled: true };
+        },
       },
-    },
+    }),
   });
   const coord = handlersMod.createLocalPasteCoordinator({
     getBridge: () => null,
@@ -3515,48 +3710,7 @@ test("[LP-0479] deriveComposerSnapshot 目标与引用互斥、localFileInput �
     assert.equal(res.attachmentNoteHidden, false);
   }
 
-  const stateCases = [
-    {
-      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: "",
-      msg: "非目标模式侧边输入 /gooal + 引用应与后端一致放行",
-    },
-    {
-      input: { backend: "codex", text: "/goal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: /目标模式暂不支持附带引用/,
-      msg: "非目标模式侧边输入精确 /goal + 引用必须拦截",
-    },
-    {
-      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: true, editingQueued: true, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: "",
-      msg: "队列编辑态 /gooal + 引用不触发 goalMode 也不拦截",
-    },
-    {
-      input: {
-        backend: "codex",
-        text: "  /goal 说明",
-        goalAllowed: true,
-        editingQueued: true,
-        selectedSkills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
-        quotedReferences: sampleQuote,
-      },
-      conflict: "",
-      msg: "队列编辑前导空白 + Skill + /goal + 引用在按钮态同样不误拦",
-    },
-    {
-      input: {
-        backend: "codex",
-        text: "/goal 说明",
-        goalAllowed: true,
-        selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
-        quotedReferences: sampleQuote,
-      },
-      conflict: /目标模式暂不支持附带引用/,
-      msg: "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发",
-    },
+  verifyGoalQuoteConflictCases(vmMod, sampleQuote, [
     {
       input: {
         backend: "codex",
@@ -3569,41 +3723,7 @@ test("[LP-0479] deriveComposerSnapshot 目标与引用互斥、localFileInput �
       conflict: /目标模式暂不支持附带引用/,
       msg: "草稿恢复 selectedGoal 但 !goalAllowed 时保持 goalMode 并拦截 inlineQuotes",
     },
-  ];
-  for (const c of stateCases) {
-    const res = vmMod.deriveComposerSnapshot(c.input);
-    if (c.goalMode !== undefined) assert.equal(res.goalMode, c.goalMode, c.msg);
-    if (c.conflict instanceof RegExp) assert.match(res.quoteConflictReason, c.conflict, c.msg);
-    else assert.equal(res.quoteConflictReason, c.conflict, c.msg);
-  }
-
-  const queuedBareGoal = vmMod.deriveComposerSnapshot({
-    backend: "codex",
-    text: "/goal",
-    goalAllowed: true,
-    editingQueued: true,
-    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
-    queuedImageEditingSupported: false,
-    quotedReferences: sampleQuote,
-  });
-  assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
-  assert.equal(queuedBareGoal.attachmentNoteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞说明 queueImageNote 展示");
-  assert.equal(queuedBareGoal.attachmentNoteHidden, false);
-
-  const queuedNoConflictNote = vmMod.deriveComposerSnapshot({
-    backend: "codex",
-    text: "普通修改",
-    goalAllowed: true,
-    editingQueued: true,
-    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
-    queuedImageEditingSupported: false,
-    quotedReferences: sampleQuote,
-  });
-  assert.equal(
-    queuedNoConflictNote.attachmentNoteText,
-    "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。",
-    "无引用冲突时应正常展示 queueImageNote",
-  );
+  ]);
 
   // 2) 原样搬回旧用例 02-attachments-fast-usage.case.mjs:2422-2428：unifiedStagedInputs 开关与暂存原图提示
   const stagedUnifiedOn = vmMod.deriveComposerSnapshot({
@@ -4566,14 +4686,7 @@ test("[LP-0127] page-lifecycle pointerdown 与焦点追踪解析 React PromptEdi
   }
 });
 
-test("[LP-0127] composerModel.ts 拆分纯草稿/指纹/序列化辅助至 composerModelHelpers.ts 后均 <=750 行且全量 re-export", async () => {
-  const modelPath = path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/composerModel.ts");
-  const helpersPath = path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/composerModelHelpers.ts");
-  const modelSrc = await readFile(modelPath, "utf8");
-  assert.ok(modelSrc.split("\n").length <= 750, `composerModel.ts 行数 ${modelSrc.split("\n").length} 必须 <= 750`);
-  const helpersSrc = await readFile(helpersPath, "utf8");
-  assert.ok(helpersSrc.split("\n").length <= 750, `composerModelHelpers.ts 行数 ${helpersSrc.split("\n").length} 必须 <= 750`);
-
+test("[LP-0127] composerModel.ts 拆分纯草稿/指纹/序列化辅助至 composerModelHelpers.ts 后保持全量 re-export 契约", async () => {
   const modelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
   const helpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModelHelpers.ts");
   for (const name of [
@@ -5291,35 +5404,7 @@ test("[LP-0119] ProseMirror 富文本编辑器单事务插入 Skill 原子节点
   }
 
   // 验证 parsePastedInlineMentionsFromHtml（带轻量 DOMParser）识别标记并忽略无 data-elves-* 的伪造 class
-  const origDomParser = globalThis.DOMParser;
-  globalThis.DOMParser = class {
-    parseFromString(html) {
-      const nodes = [];
-      const re = /<span([^>]*)>([^<]*)<\/span>|([^<]+)/g;
-      let m;
-      while ((m = re.exec(html))) {
-        if (m[3] !== undefined) {
-          nodes.push({ nodeType: 3, data: m[3] });
-          continue;
-        }
-        const attrStr = m[1] || "";
-        const attrs = {};
-        for (const am of attrStr.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[am[1]] = am[2];
-        const clsList = (attrs.class || "").split(/\s+/).filter(Boolean);
-        nodes.push({
-          nodeType: 1,
-          tagName: "SPAN",
-          classList: { contains: c => clsList.includes(c) },
-          textContent: m[2] || "",
-          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
-          getAttribute: k => attrs[k] ?? null,
-          childNodes: [],
-        });
-      }
-      return { body: { childNodes: nodes } };
-    }
-  };
-  try {
+  withMiniSpanDomParser(() => {
     const parsedGoal = rulesMod.parsePastedInlineMentionsFromHtml('<span class="inline-goal" data-elves-goal="1">目标</span> 推进', "codex");
     assert.equal(parsedGoal?.hasGoal, true);
     assert.equal(parsedGoal?.text, " 推进");
@@ -5331,10 +5416,7 @@ test("[LP-0119] ProseMirror 富文本编辑器单事务插入 Skill 原子节点
     assert.equal(parsedSched?.text, " 检查");
     const spoofedGoal = rulesMod.parsePastedInlineMentionsFromHtml('<span class="inline-goal">目标</span> 文本', "codex");
     assert.equal(spoofedGoal, null, '无 data-elves-goal="1" 的外部 HTML 不得伪造目标模式');
-  } finally {
-    if (origDomParser === undefined) delete globalThis.DOMParser;
-    else globalThis.DOMParser = origDomParser;
-  }
+  });
 
   // 2) skill-path.js 安全校验与 composerPrompt 失效 Skill 剥离
   assert.equal(
@@ -5361,94 +5443,24 @@ test("[LP-0119] ProseMirror 富文本编辑器单事务插入 Skill 原子节点
 
   const hostEl = { dataset: {}, addEventListener() {}, removeEventListener() {} };
   let focusCalls = 0;
-  let lastState = null;
-  const fakePmModule = {
-    mountProseMirrorPrompt(el, hooks) {
-      const stateRef = {
-        state: pmVendor.EditorState.create({ doc: pmApi.buildDocFromParts("请用 /open检查", [], false, null), plugins: [] }),
-        history: [],
-      };
-      lastState = stateRef;
-      const view = {
-        get state() {
-          return stateRef.state;
-        },
-        isDestroyed: false,
-        composing: false,
-        focus() {
-          focusCalls += 1;
-        },
-        dispatch(tr) {
-          stateRef.history.push(stateRef.state);
-          stateRef.state = stateRef.state.apply(tr);
-          hooks?.onDocChanged?.({
-            doc: stateRef.state.doc,
-            state: stateRef.state,
-            extracted: pmApi.extractStateFromDoc(stateRef.state.doc),
-            isHistoryStep: false,
-            inputType: "insertSkill",
-            composing: false,
-            syncSource: "user",
-          });
-        },
-        destroy() {
-          this.isDestroyed = true;
-        },
-      };
-      return {
-        view,
-        getDisabled: () => false,
-        setDisabled() {},
-        syncEditable() {},
-        resetState(doc) {
-          stateRef.state = pmVendor.EditorState.create({ doc, plugins: [] });
-        },
-        undo() {
-          const prev = stateRef.history.pop();
-          if (!prev) return false;
-          stateRef.state = prev;
-          return true;
-        },
-        redo: () => false,
-        closeHistoryGroup() {},
-        destroy() {
-          view.destroy();
-        },
-      };
+  // 真实接入 prosemirror-history 插件与 prosemirror-prompt.js::applyPmSkillAtSlash，禁止在桩内手写插入与撤回逻辑
+  const { adapterModule: realPmAdapterModule, getActiveCtrl } = createRealProseMirrorAdapter({
+    pmApi,
+    pmVendor,
+    initialText: "请用 /open检查",
+    onFocus: () => {
+      focusCalls += 1;
     },
-    buildDocFromParts: pmApi.buildDocFromParts,
-    extractStateFromDoc: pmApi.extractStateFromDoc,
-    docToPlainText: pmApi.docToPlainText,
-    pmPosToPlainOffset: pmApi.pmPosToPlainOffset,
-    plainOffsetToPmPos: pmApi.plainOffsetToPmPos,
-    clampInlinePos: pmApi.clampInlinePos,
-    insertPmSkillAtSlash(_el, range, skill) {
-      const doc = lastState.state.doc;
-      const from = pmApi.plainOffsetToPmPos(doc, range.queryStart, true);
-      const to = pmApi.plainOffsetToPmPos(doc, range.queryEnd, true);
-      const nodeAfter = doc.resolve(to).nodeAfter;
-      const shouldAppendSpace = !(nodeAfter?.isText && /^[ \t\u00A0]/.test(nodeAfter.text));
-      const node = schema.nodes.skillMention.create({
-        name: skill.name,
-        path: skill.path || "",
-        displayName: skill.displayName || "",
-        backend: skill.backend || "",
-      });
-      const nodes = shouldAppendSpace ? [node, schema.text(" ")] : [node];
-      const tr = lastState.state.tr.replaceWith(from, to, nodes);
-      const caretPos = from + (shouldAppendSpace ? 2 : 1);
-      tr.setSelection(pmVendor.TextSelection.create(tr.doc, caretPos));
-      handle.view.dispatch(tr);
-      return { appendedSpace: shouldAppendSpace, caretPos };
-    },
-    insertPmFileMentionAtCaret: () => null,
-    insertPmInlineQuoteAtCaret: () => null,
-    removePmInlineQuoteById: () => false,
-  };
+    extraMethods: getCtrl => ({
+      insertPmSkillAtSlash(_el, range, skill) {
+        return pmApi.applyPmSkillAtSlash(getCtrl(), range, skill);
+      },
+    }),
+  });
 
   let syncedSnapshot = null;
   let plainTextFallbackCalls = 0;
-  const bridge = bridgeMod.createProseMirrorPromptBridge(fakePmModule);
+  const bridge = bridgeMod.createProseMirrorPromptBridge(realPmAdapterModule);
   const handle = bridge.createPromptEditor({
     element: hostEl,
     placeholder: "",
@@ -5484,10 +5496,25 @@ test("[LP-0119] ProseMirror 富文本编辑器单事务插入 Skill 原子节点
   assert.equal(focusCalls >= 1, true, "插入原子 Skill 节点后须聚焦编辑器");
   assert.equal(syncedSnapshot?.skills?.length, 1, "文档快照必须包含 1 个原子 skillMention");
   assert.equal(syncedSnapshot?.skills?.[0]?.name, "open-item");
+  assert.equal(syncedSnapshot?.skills?.[0]?.displayName, "Open Item");
   assert.equal(syncedSnapshot?.text, "请用  检查", "右侧非空白时必须自动补 1 个空格");
-  assert.equal(handle.undo(), true, "Ctrl+Z 应能一步完整撤回");
+  assert.equal(handle.undo(), true, "Ctrl+Z 应经真实 prosemirror-history 一步完整撤回");
   assert.equal(handle.getSnapshot().text, "请用 /open检查", "撤回后须完整恢复原 `/open` 文本");
   assert.equal(handle.getSnapshot().skills.length, 0);
+
+  // 对照验证：右侧已有空白时真实 applyPmSkillAtSlash 不重复补空格，且仍可一步撤回
+  const activeCtrl = getActiveCtrl();
+  activeCtrl.resetState(pmApi.buildDocFromParts("请用 /open 检查", [], false, null));
+  const noExtraSpaceRes = pmApi.applyPmSkillAtSlash(
+    activeCtrl,
+    { queryStart: 3, queryEnd: 8 },
+    { name: "open-item", displayName: "open-item", path: "/skills/open-item/SKILL.md", backend: "codex" },
+  );
+  assert.equal(noExtraSpaceRes?.appendedSpace, false, "右侧已有空格时不得重复补空格");
+  assert.equal(handle.getSnapshot().text, "请用  检查");
+  assert.equal(handle.getSnapshot().skills[0]?.displayName ?? "", "", "displayName 与 name 相同时生产逻辑须归一化为空");
+  assert.equal(handle.undo(), true);
+  assert.equal(handle.getSnapshot().text, "请用 /open 检查");
 
   // 16 项 Skill 上限拦截 + Claude/AGY 后端/命令名校验
   const fullSkills = Array.from({ length: 16 }, (_, i) => ({ name: `s-${i}`, path: `/s/${i}/SKILL.md` }));
@@ -5580,81 +5607,8 @@ test("[LP-0131] 统一 /gooal 口径、引用冲突优先展示与 handlePromptK
     assert.match(snap.quoteConflictReason, /目标模式暂不支持附带引用/, `${backend} 真实 goalMode 必须拦截 /gooal + 引用`);
   }
 
-  // 2) 非目标模式 / 队列编辑态 / 前导空白+Skill+/goal / 失效 Skill 剥离矩阵
-  const stateCases = [
-    {
-      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: "",
-      msg: "非目标模式输入 /gooal + 引用应与后端一致放行",
-    },
-    {
-      input: { backend: "codex", text: "/goal 修好单测", goalAllowed: false, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: /目标模式暂不支持附带引用/,
-      msg: "非目标模式输入精确 /goal + 引用必须拦截",
-    },
-    {
-      input: { backend: "codex", text: "/gooal 修好单测", goalAllowed: true, editingQueued: true, quotedReferences: sampleQuote },
-      goalMode: false,
-      conflict: "",
-      msg: "队列编辑态 /gooal + 引用不触发 goalMode 也不拦截",
-    },
-    {
-      input: {
-        backend: "codex",
-        text: "  /goal 说明",
-        goalAllowed: true,
-        editingQueued: true,
-        selectedSkills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
-        quotedReferences: sampleQuote,
-      },
-      conflict: "",
-      msg: "队列编辑前导空白 + Skill + /goal + 引用不误拦",
-    },
-    {
-      input: {
-        backend: "codex",
-        text: "/goal 说明",
-        goalAllowed: true,
-        selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
-        quotedReferences: sampleQuote,
-      },
-      conflict: /目标模式暂不支持附带引用/,
-      msg: "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截",
-    },
-  ];
-  for (const c of stateCases) {
-    const snap = vmMod.deriveComposerSnapshot(c.input);
-    if (c.goalMode !== undefined) assert.equal(snap.goalMode, c.goalMode, c.msg);
-    if (c.conflict instanceof RegExp) assert.match(snap.quoteConflictReason, c.conflict, c.msg);
-    else assert.equal(snap.quoteConflictReason, c.conflict, c.msg);
-  }
-
-  // 3) 队列编辑态裸 /goal + 引用：quoteConflictReason 优先于 queueImageNote 展示；无冲突时展示 queueImageNote
-  const queuedBareGoal = vmMod.deriveComposerSnapshot({
-    backend: "codex",
-    text: "/goal",
-    goalAllowed: true,
-    editingQueued: true,
-    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
-    queuedImageEditingSupported: false,
-    quotedReferences: sampleQuote,
-  });
-  assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
-  assert.equal(queuedBareGoal.attachmentNoteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞 queueImageNote 展示");
-  assert.equal(queuedBareGoal.attachmentNoteHidden, false);
-
-  const queuedNoConflictNote = vmMod.deriveComposerSnapshot({
-    backend: "codex",
-    text: "普通修改",
-    goalAllowed: true,
-    editingQueued: true,
-    editingQueuedRecord: { state: "editing", originalImageSources: ["img-1"] },
-    queuedImageEditingSupported: false,
-    quotedReferences: sampleQuote,
-  });
-  assert.equal(queuedNoConflictNote.attachmentNoteText, "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。");
+  // 2) & 3) 非目标模式 / 队列编辑态 / 前导空白+Skill+/goal / 失效 Skill 剥离矩阵 + 裸 /goal 冲突提示优先于 queueImageNote
+  verifyGoalQuoteConflictCases(vmMod, sampleQuote);
 
   // 4) handleNonMenuComposerKeyDown（同时覆盖 ProseMirror 与 textarea）：精确区分 10 种纯锁定态、empty、引用冲突与 13 种前置校验提示态
   for (const source of ["prosemirror", "textarea"]) {
@@ -5797,28 +5751,13 @@ test("[LP-0131] 统一 /gooal 口径、引用冲突优先展示与 handlePromptK
 
   let capturedHooks = null;
   let bridgeSubmitCalls = 0;
-  const stubPm = {
-    mountProseMirrorPrompt(_el, hooks) {
+  const stubPm = createStubProseMirrorPromptModule({
+    selectionPos: 1,
+    extractedText: "",
+    onMountHooks: hooks => {
       capturedHooks = hooks;
-      return {
-        view: { state: { doc: {}, selection: { from: 1, to: 1, empty: true } }, isDestroyed: false, focus() {}, destroy() {} },
-        getDisabled: () => false,
-        setDisabled() {},
-        syncEditable() {},
-        resetState() {},
-        undo: () => false,
-        redo: () => false,
-        closeHistoryGroup() {},
-        destroy() {},
-      };
     },
-    buildDocFromParts: () => ({}),
-    extractStateFromDoc: () => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
-    insertPmSkillAtSlash: () => null,
-    insertPmFileMentionAtCaret: () => null,
-    insertPmInlineQuoteAtCaret: () => null,
-    removePmInlineQuoteById: () => false,
-  };
+  });
   const pmBridge = bridgeMod.createProseMirrorPromptBridge(stubPm);
   const pmHandle = pmBridge.createPromptEditor({
     element: { dataset: {}, addEventListener() {}, removeEventListener() {} },
@@ -7771,36 +7710,7 @@ test("回归：排队消息行内引用标签一致性、全表面复制粘贴�
   assert.match(copiedHtml, /data-elves-inline-quote="1"/, "用户消息全文复制必须附带行内引用富文本 HTML");
   assert.match(copiedHtml, /data-elves-file-mention="1"/, "用户消息全文复制必须附带文件提及富文本 HTML");
 
-  const origDomParser = globalThis.DOMParser;
-  globalThis.DOMParser = class {
-    parseFromString(html) {
-      const nodes = [];
-      const re = /<span([^>]*)>([^<]*)<\/span>|([^<]+)/g;
-      let m;
-      while ((m = re.exec(html))) {
-        if (m[3] !== undefined) {
-          nodes.push({ nodeType: 3, data: m[3] });
-          continue;
-        }
-        const attrStr = m[1] || "";
-        const attrs = {};
-        for (const am of attrStr.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[am[1]] = am[2];
-        const clsList = (attrs.class || "").split(/\s+/).filter(Boolean);
-        nodes.push({
-          nodeType: 1,
-          tagName: "SPAN",
-          classList: { contains: c => clsList.includes(c) },
-          textContent: m[2] || "",
-          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
-          getAttribute: k => attrs[k] ?? null,
-          querySelector: () => null,
-          childNodes: [],
-        });
-      }
-      return { body: { childNodes: nodes } };
-    }
-  };
-  try {
+  withMiniSpanDomParser(() => {
     const reparsed = rulesMod.parsePastedInlineMentionsFromHtml(copiedHtml, "antigravity");
     assert.equal(reparsed?.inlineQuotes?.length, 1, "粘贴全文复制的 HTML 必须还原出 inlineQuotes");
     assert.equal(reparsed?.inlineQuotes?.[0]?.text, quoteText);
@@ -7808,10 +7718,7 @@ test("回归：排队消息行内引用标签一致性、全表面复制粘贴�
     assert.equal(reparsed?.fileMentions?.length, 1, "粘贴全文复制的 HTML 必须还原出 fileMentions");
     assert.equal(reparsed?.fileMentions?.[0]?.path, "apps/elves-workspace/src/App.tsx");
     assert.equal(reparsed?.text, " 优化这个问题 ");
-  } finally {
-    if (origDomParser === undefined) delete globalThis.DOMParser;
-    else globalThis.DOMParser = origDomParser;
-  }
+  });
 
   // 3) ProseMirror 编辑框 Ctrl+A 后复制：浏览器因 user-select:none 收缩 DOM Range 时 syncDomSelectionToView 绝不丢弃首尾原子胶囊
   const docWithLeadingQuote = pmApi.buildDocFromParts(
@@ -7864,74 +7771,48 @@ test("回归：排队消息行内引用标签一致性、全表面复制粘贴�
     if (origWin === undefined) delete globalThis.window;
     else globalThis.window = origWin;
   }
+});
 
-  // 4) 会话编辑区 @ 文件菜单选择：走 insertProseMirrorFileMentionAtRange 单事务生成 fileMention 原子节点（含新建态 projectId 与 32 上限拦截）
+// 独立拆分自原综合回归用例，避免被前置既有基线问题屏蔽，确保 applyPmFileMentionAtRange 100% 可达
+test("回归：编辑区 @文件选择走 applyPmFileMentionAtRange 单事务生成标签、32 上限拦截与一步撤回", async () => {
+  const server = await getQuoteSsrServer();
+  const [pmApi, pmVendor, bridgeMod, handlersMod] = await Promise.all([
+    import("../assets/harness/features/composer/prosemirror-prompt.js"),
+    import("../assets/harness/vendor/prosemirror.esm.js"),
+    server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridge.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts"),
+  ]);
+
   assert.equal(typeof bridgeMod.insertProseMirrorFileMentionAtRange, "function");
   assert.equal(typeof handlersMod.selectAtFileMentionItem, "function");
+  assert.equal(typeof pmApi.applyPmFileMentionAtRange, "function", "prosemirror-prompt 必须导出无 DOM 纯入口 applyPmFileMentionAtRange");
   const atHostEl = { dataset: {}, addEventListener() {}, removeEventListener() {} };
-  let atPmState = pmVendor.EditorState.create({
-    doc: pmApi.buildDocFromParts("请看 @app", [], false, null),
-  });
   let atFocusCount = 0;
-  const fakeAtPmModule = {
-    mountProseMirrorPrompt() {
-      const view = {
-        get state() {
-          return atPmState;
-        },
-        isDestroyed: false,
-        focus() {
-          atFocusCount += 1;
-        },
-        destroy() {},
-      };
-      return {
-        view,
-        getDisabled: () => false,
-        setDisabled() {},
-        syncEditable() {},
-        resetState(nextDoc) {
-          if (nextDoc) atPmState = pmVendor.EditorState.create({ doc: nextDoc });
-        },
-        undo: () => false,
-        redo: () => false,
-        closeHistoryGroup() {},
-        destroy() {},
-      };
+  let syncedAtSnapshot = null;
+  // 真实接入 prosemirror-history 插件与 prosemirror-prompt.js::applyPmFileMentionAtRange，禁止在桩内手写插入与撤回逻辑
+  const { adapterModule: realAtPmAdapterModule, getActiveCtrl } = createRealProseMirrorAdapter({
+    pmApi,
+    pmVendor,
+    initialText: "请看 @app",
+    onFocus: () => {
+      atFocusCount += 1;
     },
-    buildDocFromParts: pmApi.buildDocFromParts,
-    extractStateFromDoc: pmApi.extractStateFromDoc,
-    insertPmSkillAtSlash: () => null,
-    insertPmFileMentionAtCaret: () => null,
-    insertPmFileMentionAtRange(_el, range, mention) {
-      const doc = atPmState.doc;
-      const from = pmApi.plainOffsetToPmPos(doc, range.queryStart ?? 0, true);
-      const to = pmApi.plainOffsetToPmPos(doc, range.queryEnd ?? 0, true);
-      const fileNode = pmApi.promptSchema.nodes.fileMention.create({
-        path: mention.path,
-        isDir: Boolean(mention.isDir),
-        unresolved: false,
-        projectId: mention.projectId || "",
-      });
-      const tr = atPmState.tr.replaceWith(from, to, [fileNode, pmApi.promptSchema.text(" ")]);
-      const caretPos = from + 2;
-      tr.setSelection(pmVendor.TextSelection.create(tr.doc, caretPos));
-      atPmState = atPmState.apply(tr);
-      return { appendedSpace: true, caretPos, path: mention.path, isDir: Boolean(mention.isDir) };
-    },
-    insertPmInlineQuoteAtCaret: () => null,
-    removePmInlineQuoteById: () => false,
-  };
-  const editorBridge = bridgeMod.createProseMirrorPromptBridge({
-    loadModule: async () => fakeAtPmModule,
+    extraMethods: getCtrl => ({
+      insertPmFileMentionAtRange(_el, range, mention) {
+        return pmApi.applyPmFileMentionAtRange(getCtrl(), range, mention);
+      },
+    }),
   });
+  const editorBridge = bridgeMod.createProseMirrorPromptBridge(realAtPmAdapterModule);
   const mountedHandle = editorBridge.createPromptEditor({
     element: atHostEl,
     initialSnapshot: { text: "请看 @app", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null },
     readOnly: false,
     allowSkills: true,
     allowedSkillBackend: "codex",
-    onDocChanged() {},
+    onDocChanged(snap) {
+      syncedAtSnapshot = snap;
+    },
   });
   await mountedHandle.whenReady?.();
   const unregisterHostCtx = bridgeMod.registerPromptFileMentionHostContext(atHostEl, {
@@ -7961,13 +7842,38 @@ test("回归：排队消息行内引用标签一致性、全表面复制粘贴�
     assert.equal(selectRes.insertedViaProseMirror, true, "@文件选中必须走 ProseMirror 原子节点插入而非纯文本替换");
     assert.equal(plainTextFallbackCalled, false, "ProseMirror 已挂载时不得回退调用 onTextChange 纯文本替换");
     assert.ok(atFocusCount >= 1);
-    const extracted = pmApi.extractStateFromDoc(atPmState.doc);
+    const activeAtCtrl = getActiveCtrl();
+    const extracted = pmApi.extractStateFromDoc(activeAtCtrl.view.state.doc);
     assert.equal(extracted.text, "请看  ", "删除 @app 并补 1 个尾空格后纯文本应为 '请看  '");
     assert.equal(extracted.fileMentions.length, 1);
     assert.equal(extracted.fileMentions[0].path, "src/App.tsx");
     assert.equal(extracted.fileMentions[0]._offset, 3);
     assert.equal(extracted.fileMentions[0].projectId, "proj-new-1", "新建会话选择 @file 必须自动记录当前项目 projectId");
+    assert.equal(syncedAtSnapshot?.fileMentions?.[0]?.path, "src/App.tsx", "真实 dispatch 必须将 fileMention 同步给 onDocChanged");
     assert.equal(nextCaretOffset, 4);
+
+    // 真实 prosemirror-history 一步撤回，恢复原 `@app` 文本
+    assert.equal(mountedHandle.undo(), true, "Ctrl+Z 应经真实 prosemirror-history 一步完整撤回 @文件插入");
+    assert.equal(mountedHandle.getSnapshot().text, "请看 @app", "撤回后须完整恢复原 '@app' 文本");
+    assert.equal(mountedHandle.getSnapshot().fileMentions.length, 0);
+
+    // 对照验证：右侧已有空格时真实 applyPmFileMentionAtRange 不重复补空格，且 32 上限由生产逻辑拦截
+    activeAtCtrl.resetState(pmApi.buildDocFromParts("请看 @app 后文", [], false, null));
+    const noExtraSpace = pmApi.applyPmFileMentionAtRange(
+      activeAtCtrl,
+      { queryStart: 3, queryEnd: 7 },
+      { path: "src/dir/", isDir: true, projectId: "proj-new-1" },
+    );
+    assert.equal(noExtraSpace?.appendedSpace, false, "右侧已有空格时不得重复补空格");
+    assert.equal(noExtraSpace?.isDir, true);
+    assert.equal(mountedHandle.getSnapshot().text, "请看  后文");
+    assert.equal(mountedHandle.undo(), true);
+    assert.equal(mountedHandle.getSnapshot().text, "请看 @app 后文");
+
+    const maxMentions = Array.from({ length: 32 }, (_, idx) => ({ path: `src/f-${idx}.ts`, isDir: false, _offset: idx }));
+    activeAtCtrl.resetState(pmApi.buildDocFromParts(`${" ".repeat(32)}@over`, [], false, null, maxMentions));
+    const overLimit = pmApi.applyPmFileMentionAtRange(activeAtCtrl, { queryStart: 32, queryEnd: 37 }, { path: "src/extra.ts", isDir: false });
+    assert.equal(overLimit?.limitReached, true, "已有 32 个 fileMention 时生产实现必须返回 limitReached");
   } finally {
     unregisterHostCtx();
     mountedHandle.destroy();

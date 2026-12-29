@@ -4430,21 +4430,59 @@ test("LP-0684 [build-06 回归]: pagehide 关流后 pageshow 由 eventsBridge �
       return s;
     };
 
+    const inFlightOps = new Set();
+    const trackOp = fn => {
+      const p = Promise.resolve().then(fn);
+      inFlightOps.add(p);
+      p.finally(() => inFlightOps.delete(p));
+      return p;
+    };
+    const drainAsyncOps = async () => {
+      for (let round = 0; round < 4; round += 1) {
+        while (inFlightOps.size > 0) {
+          await Promise.allSettled([...inFlightOps]);
+          await flushMicrotasks(10);
+        }
+        await new Promise(resolveNow => setImmediate(resolveNow));
+        await flushMicrotasks(10);
+      }
+      if (inFlightOps.size > 0) {
+        await Promise.allSettled([...inFlightOps]);
+        await flushMicrotasks(10);
+      }
+    };
+    const waitCondition = async (predicate, label, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error(`LP-0684 等待条件超时：${label}`);
+        }
+        if (inFlightOps.size > 0) {
+          await Promise.allSettled([...inFlightOps]);
+        }
+        await new Promise(resolveNow => setImmediate(resolveNow));
+        await flushMicrotasks(10);
+      }
+      await drainAsyncOps();
+    };
+
     const transport = transportMod.createFetchRuntimeTransport({
-      readOverWs: async ({ action, payload }) => {
-        const active = connStateMod.stream;
-        if (active && !active.closed && active.readyState === 1) {
-          presenceCalls.push({ via: "ws", action, payload });
-          return { handled: true, value: { ok: true } };
-        }
-        return { handled: false };
-      },
-      fetchImpl: async (url, init) => {
-        if (String(url).endsWith("/api/read/sidePresence")) {
-          presenceCalls.push({ via: "http", action: "sidePresence", payload: JSON.parse(String(init?.body || "{}")) });
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
-      },
+      readOverWs: ({ action, payload }) =>
+        trackOp(async () => {
+          const active = connStateMod.stream;
+          if (active && !active.closed && active.readyState === 1) {
+            presenceCalls.push({ via: "ws", action, payload });
+            return { handled: true, value: { ok: true } };
+          }
+          return { handled: false };
+        }),
+      fetchImpl: (url, init) =>
+        trackOp(async () => {
+          if (String(url).endsWith("/api/read/sidePresence")) {
+            presenceCalls.push({ via: "http", action: "sidePresence", payload: JSON.parse(String(init?.body || "{}")) });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }),
       subscribeEvents: () => {
         const s = createStream();
         return () => s.close();
@@ -4475,7 +4513,7 @@ test("LP-0684 [build-06 回归]: pagehide 关流后 pageshow 由 eventsBridge �
 
     const sideThread = { id: "side-b06-091", serviceSide: true };
     manager.syncMainSidePresence({ threadId: "side-b06-091", thread: sideThread });
-    await new Promise(resolveNow => setTimeout(resolveNow, 10));
+    await waitCondition(() => streams.length === 1 && presenceCalls.length === 1, "初始启动事件流与首次续租");
     assert.equal(streams.length, 1, "初始启动应建立 1 条事件流");
     assert.equal(presenceCalls.length, 1);
     assert.equal(presenceCalls[0].via, "ws");
@@ -4485,21 +4523,24 @@ test("LP-0684 [build-06 回归]: pagehide 关流后 pageshow 由 eventsBridge �
     fakeDoc.dispatchEvent("visibilitychange");
     fakeDoc.hidden = false;
     fakeDoc.dispatchEvent("visibilitychange");
-    await new Promise(resolveNow => setTimeout(resolveNow, 10));
+    await waitCondition(() => presenceCalls.length === 3, "visibilitychange 切换前后台续租");
+    assert.equal(presenceCalls.length, 3, "visibilitychange 切换前后台应精确触发 2 次上报（累计 3 次）");
     assert.equal(presenceCalls.at(-2).payload.visible, false);
     assert.equal(presenceCalls.at(-1).payload.visible, true);
 
     // 触发 pagehide：suspendPage 关闭 WS 并置 pageLeaving=true，同时发出 visible=false
+    const callsBeforeHide1 = presenceCalls.length;
     fakeWin.dispatchEvent("pagehide");
-    await new Promise(resolveNow => setTimeout(resolveNow, 10));
+    await waitCondition(() => streams[0].closed === true && presenceCalls.length === callsBeforeHide1 + 1, "pagehide 断流与 visible=false 上报");
     assert.equal(streams[0].closed, true, "pagehide 应关闭旧事件流");
     assert.equal(coreStateMod.getPageLeaving(), true);
+    assert.equal(presenceCalls.length, callsBeforeHide1 + 1, "pagehide 应精确触发 1 次 visible=false 上报");
     assert.equal(presenceCalls.at(-1).payload.visible, false);
 
     // 触发 pageshow：必须由 eventsBridge 重建真实事件流，并发出 visible=true 续租
     const beforePageshowCalls = presenceCalls.length;
     fakeWin.dispatchEvent("pageshow");
-    await new Promise(resolveNow => setTimeout(resolveNow, 20));
+    await waitCondition(() => streams.length === 2 && presenceCalls.length === beforePageshowCalls + 1, "pageshow 重建事件流并续租");
     assert.equal(coreStateMod.getPageLeaving(), false, "pageshow 必须清零 pageLeaving");
     assert.equal(streams.length, 2, "pageshow 必须由 eventsBridge 重建第 2 条真实事件流");
     assert.equal(streams[1].closed, false, "重建的新事件流必须处于活跃态");
@@ -4509,13 +4550,15 @@ test("LP-0684 [build-06 回归]: pagehide 关流后 pageshow 由 eventsBridge �
     assert.equal(presenceCalls.at(-1).payload.threadId, "side-b06-091");
 
     // 离线态 pageshow 不重建流也不发 visible=true
+    const callsBeforeHide2 = presenceCalls.length;
     fakeWin.dispatchEvent("pagehide");
-    await new Promise(resolveNow => setTimeout(resolveNow, 10));
+    await waitCondition(() => streams[1].closed === true && presenceCalls.length === callsBeforeHide2 + 1, "离线测试前 pagehide 断流与上报");
+    assert.equal(presenceCalls.length, callsBeforeHide2 + 1, "离线测试前 pagehide 应精确触发 1 次上报");
     const countBeforeOfflineShow = streams.length;
     const callsBeforeOfflineShow = presenceCalls.length;
     onlineFlag = false;
     fakeWin.dispatchEvent("pageshow");
-    await new Promise(resolveNow => setTimeout(resolveNow, 15));
+    await drainAsyncOps();
     assert.equal(streams.length, countBeforeOfflineShow, "离线 pageshow 不应重建事件流");
     assert.equal(presenceCalls.length, callsBeforeOfflineShow, "离线 pageshow 不应误发 visible=true");
 
@@ -4525,7 +4568,7 @@ test("LP-0684 [build-06 回归]: pagehide 关流后 pageshow 由 eventsBridge �
     const countAfterStop = streams.length;
     fakeWin.dispatchEvent("pagehide");
     fakeWin.dispatchEvent("pageshow");
-    await new Promise(resolveNow => setTimeout(resolveNow, 15));
+    await drainAsyncOps();
     assert.equal(streams.length, countAfterStop, "eventsBridge.stop() 后 pageshow 不得复活事件流");
   } finally {
     stopPresenceListeners?.();
@@ -5045,18 +5088,39 @@ test("LP-0315: 7 种失效探测隔离、侧边查看租约全分支、tokenUsag
     coreStateMod.setSession(prevSession);
   }
 
-  // --- C2-0755: 切换、离开页面、隐藏或更换授权后挂起操作不弹出迟到提示且保留原 pending 记录 ---
-  const setOk = receiptStore.getState().setPending("main", {
-    clientMessageId: "c-steer-1",
-    receiptId: "r-steer-1",
-    state: "sending",
-    action: "steerQueued",
-    threadId: "t-main",
-    scope: "dev-a:1",
-    createdAt: 1000,
-  });
-  assert.equal(setOk, true);
-  assert.equal(receiptStore.getState().findPendingByReceiptId("main", "r-steer-1")?.receiptId, "r-steer-1", "切会话/离页/隐藏不得误删原 pending 记录");
+  // --- C2-0755: 切换、离开页面、隐藏后保留原 pending 记录且不弹迟到错误提示，更换授权后推进 authEpoch 并彻底清空旧授权挂起记录 ---
+  const prevPendingLeaving = coreStateMod.getPageLeaving();
+  const prevAuthEpoch = receiptStore.getState().authEpoch;
+  try {
+    const setOk = receiptStore.getState().setPending("main", {
+      clientMessageId: "c-steer-1",
+      receiptId: "r-steer-1",
+      state: "sending",
+      action: "steerQueued",
+      threadId: "t-main",
+      scope: "dev-a:1",
+      createdAt: 1000,
+    });
+    assert.equal(setOk, true);
+
+    // 1) 切会话 + 页面隐藏 + 离开页面 + 收到后台其他会话事件：原 t-main pending 保留且不产生迟到错误提示
+    mainState.threadId = "t-other";
+    docHidden = true;
+    coreStateMod.setPageLeaving(true);
+    bridge.receive({
+      method: "thread/tokenUsage/updated",
+      params: { threadId: "t-bg", tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 12_345 } } },
+    });
+    assert.equal(receiptStore.getState().findPendingByReceiptId("main", "r-steer-1")?.receiptId, "r-steer-1", "切会话/离页/隐藏不得误删原 pending 记录");
+    assert.equal(receiptStore.getState().owners.main?.deferredErrors?.length ?? 0, 0, "切会话/离页/隐藏期间挂起操作不得弹出迟到错误提示");
+
+    // 2) 更换授权：必须推进 authEpoch 并清空旧授权下的全部挂起记录，防止跨授权回灌
+    const nextAuthEpoch = receiptStore.getState().resetForAuthChange();
+    assert.ok(nextAuthEpoch > prevAuthEpoch, "更换授权后 authEpoch 必须严格递增");
+    assert.equal(receiptStore.getState().findPendingByReceiptId("main", "r-steer-1"), null, "更换授权后旧授权下的 pending 记录必须彻底清空");
+  } finally {
+    coreStateMod.setPageLeaving(prevPendingLeaving);
+  }
 });
 
 /* ==================== LPK-b6-reader-composer-01：LP-0684 / LP-0340 / LP-0123 / LP-0504 回归测试 ==================== */

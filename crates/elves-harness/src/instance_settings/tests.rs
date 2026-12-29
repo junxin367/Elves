@@ -1590,13 +1590,6 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     assert_eq!(preserved.mode, CompactionModelMode::Always);
     assert!(validate_compaction_model_choice(Some("gpt-6.1-sol"), Some(&model_catalog)).is_ok());
     assert!(validate_compaction_model_choice(Some("unknown-model"), Some(&model_catalog)).is_err());
-
-    let prompt_row = unsupported_compaction_prompt_row("");
-    assert_eq!(prompt_row["id"], "compactionPrompt");
-    assert_eq!(prompt_row["group"], "缓存与压缩");
-    assert_eq!(prompt_row["readOnly"], true);
-    assert_eq!(prompt_row["cliPreview"], "不支持");
-    assert_eq!(prompt_row["readOnlyReason"], "");
 }
 
 #[test]

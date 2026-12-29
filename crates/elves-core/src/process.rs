@@ -1703,16 +1703,32 @@ mod tests {
     fn read_pipe_eof_within(
         mut pipe_rx: std::io::PipeReader,
         timeout: Duration,
+        on_timeout: impl FnOnce(),
     ) -> Result<std::io::Result<usize>, std::sync::mpsc::RecvTimeoutError> {
         use std::io::Read;
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
+            let _ = ready_tx.send(());
             let mut buf = [0u8; 16];
-            let _ = tx.send(pipe_rx.read(&mut buf));
+            let _ = result_tx.send(pipe_rx.read(&mut buf));
         });
-        let received = rx.recv_timeout(timeout);
-        if received.is_ok() {
+
+        // 等待读线程真正开始调度运行后再开始计时，避免线程创建/调度抖动挤占超时窗口。
+        ready_rx.recv().expect("管道读取线程未发出就绪信号");
+        let received = result_rx.recv_timeout(timeout);
+        if received.is_err() {
+            // 超时时先触发清理（如终止并回收子进程关闭其可能误继承的写端），解除 read 阻塞后回收线程，避免泄漏。
+            on_timeout();
+            let can_join = matches!(
+                result_rx.recv_timeout(Duration::from_secs(2)),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            if can_join {
+                let _ = reader_thread.join();
+            }
+        } else {
             let _ = reader_thread.join();
         }
         received
@@ -1721,8 +1737,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn detached_breakaway_process_does_not_inherit_unrelated_pipe_writer() {
+        const STAGE_VAR: &str = "ELVES_TEST_DETACHED_PIPE_ISOLATION_STAGE";
+        const TEST_NAME: &str =
+            "process::tests::detached_breakaway_process_does_not_inherit_unrelated_pipe_writer";
+        const SENTINEL: &str = "isolated-detached-pipe-check-ok";
+
+        // 必须在独占子测试进程内把 pipe_tx 设为可继承句柄，避免在并行 cargo test 进程内被其他
+        // 使用 Stdio::piped 的并发测试子进程误继承而导致父侧 drop(pipe_tx) 后迟迟收不到 EOF。
+        if std::env::var(STAGE_VAR).ok().as_deref() != Some("isolated_child") {
+            let output = hidden_command(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(STAGE_VAR, "isolated_child")
+                .stdin(Stdio::null())
+                .output()
+                .expect("启动句柄隔离验证子测试进程失败");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(SENTINEL),
+                "脱离作业句柄隔离验证失败: status={:?}\nstdout={}\nstderr={}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         for breakaway in [true, false] {
-            // 模拟外层 `cargo test | Tee-Object` 或并发 `wsl.exe` 管道：将写端标记为可继承。
+            // 模拟外层 `cargo test | Tee-Object` 或并发 `wsl.exe` 管道：在隔离进程内将写端标记为可继承。
             let (pipe_rx, pipe_tx) = make_inheritable_pipe();
 
             let dir = tempfile::tempdir().expect("创建临时目录失败");
@@ -1744,18 +1785,21 @@ mod tests {
             .expect("启动受控脱离作业测试子进程失败");
 
             // 父侧立即关闭管道写端；子进程因 HANDLE_LIST 白名单隔离未继承无关管道，
-            // 读端必须在 < 200ms 内立即收到 EOF（0 字节）。
+            // 读端必须在 < 500ms 内立即收到 EOF（0 字节）。
             drop(pipe_tx);
 
-            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(200));
-            // 无论断言成功与否，均先干净终止并回收测试子进程防残留。
+            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(500), || {
+                let _ = child.start_kill();
+                let _ = child.wait();
+            });
+            // 无论断言成功与否，均确保干净终止并回收测试子进程防残留。
             let _ = child.start_kill();
             let _ = child.wait();
 
             let bytes = received
                 .unwrap_or_else(|_| {
                     panic!(
-                        "breakaway={breakaway}: 脱离作业子进程错误继承了无关可继承管道写端，父侧 drop(pipe_tx) 后 200ms 内未收到 EOF"
+                        "breakaway={breakaway}: 脱离作业子进程错误继承了无关可继承管道写端，父侧 drop(pipe_tx) 后 500ms 内未收到 EOF"
                     )
                 })
                 .expect("读取匿名管道失败");
@@ -1764,6 +1808,7 @@ mod tests {
                 "breakaway={breakaway}: 父侧关闭写端后读端应立即收到 EOF (0 字节)"
             );
         }
+        println!("{SENTINEL}");
     }
 
     #[cfg(windows)]
@@ -2027,11 +2072,14 @@ mod tests {
             );
             drop(pipe_tx);
 
-            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(200));
+            let received = read_pipe_eof_within(pipe_rx, Duration::from_millis(500), || {
+                let _ = sleeper.start_kill();
+                let _ = sleeper.wait();
+            });
             let _ = sleeper.start_kill();
             let _ = sleeper.wait();
             let n = received
-                .expect("ERROR_ACCESS_DENIED 回退重试仍必须执行 HANDLE_LIST，200ms 内收到 EOF")
+                .expect("ERROR_ACCESS_DENIED 回退重试仍必须执行 HANDLE_LIST，500ms 内收到 EOF")
                 .expect("读取管道失败");
             assert_eq!(n, 0);
 

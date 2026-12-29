@@ -559,7 +559,22 @@ async fn wait_usage_settled(
     cfg: &EnvConfig,
     max_polls: usize,
 ) -> Value {
-    for _ in 0..max_polls {
+    let timeout =
+        Duration::from_millis((max_polls as u64).saturating_mul(50)).max(Duration::from_secs(20));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let lock = service
+        .lock(&format!("quota-usage:{}", cfg.instance_id()))
+        .await;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("AGY 后台刷新未在预期时间内完成（超过 {timeout:?}）");
+        }
+        // 事件驱动等待后台刷新释放 `quota-usage:{instance}` 并发锁，既避免 50ms 盲轮询又兼容并行子进程抖动。
+        let guard = tokio::time::timeout(remaining, lock.lock())
+            .await
+            .unwrap_or_else(|_| panic!("AGY 后台刷新未在预期时间内完成（超过 {timeout:?}）"));
+        drop(guard);
         let res = service
             .subscription_usage(cfg.clone(), true, false, false)
             .await
@@ -567,9 +582,8 @@ async fn wait_usage_settled(
         if res["refreshing"] != true {
             return res;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("AGY 后台刷新未在预期时间内完成")
 }
 
 #[cfg(windows)]
@@ -907,7 +921,17 @@ async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
     write_fake_tui_script(
         root,
         "fake.ps1",
-        r#"  $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'reply.json'))
+        r#"  if (-not $script:boot) {
+    $gatePath = Join-Path $PSScriptRoot 'gate-first.flag'
+    if ([IO.File]::Exists($gatePath)) {
+      [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'first-inflight.flag'), '1')
+      $gateStart = [DateTime]::UtcNow
+      while ([IO.File]::Exists($gatePath) -and ([DateTime]::UtcNow - $gateStart).TotalSeconds -lt 20) {
+        Start-Sleep -Milliseconds 20
+      }
+    }
+  }
+  $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'reply.json'))
   if ($body -eq 'error') { [Console]::WriteLine('Statusline Error'); return }
   $data = $body | ConvertFrom-Json
   $account = Get-Content (Join-Path $PSScriptRoot 'fixture-agy/app_storage.json') -Raw | ConvertFrom-Json
@@ -927,34 +951,56 @@ async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
     let cfg = local_cfg(cli.to_string_lossy().into_owned());
     let service = Antigravity::open_for_test(root).unwrap();
     let query = || service.subscription_usage(cfg.clone(), true, false, false);
-    let (a, b) = tokio::join!(query(), query());
-    let results = [a.unwrap(), b.unwrap()];
-    let first = results
-        .iter()
-        .find(|r| r["refreshing"] == false && r["usage"].is_object())
-        .cloned()
-        .expect("首次并发请求中应由持锁方同步拿到完整额度");
-    let second_concurrent = results
-        .iter()
-        .find(|r| r["refreshing"] == true)
-        .or_else(|| results.get(1))
+
+    // 通过门控文件确定性挂起首次在途查询，确保第二个并发请求必然撞上持锁在途态并立即返回 refreshing=true。
+    struct RemoveFileOnDrop(PathBuf);
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let gate_file = root.join("gate-first.flag");
+    let inflight_signal = root.join("first-inflight.flag");
+    std::fs::write(&gate_file, "hold").unwrap();
+    let gate_guard = RemoveFileOnDrop(gate_file);
+
+    let first_task = {
+        let service = service.clone();
+        let cfg = cfg.clone();
+        tokio::spawn(async move { service.subscription_usage(cfg, true, false, false).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !inflight_signal.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("首次同步额度查询应在超时内进入假 TUI 采集门控");
+
+    let second_concurrent = tokio::time::timeout(Duration::from_secs(2), query())
+        .await
+        .expect("已有首次查询持锁在途时并发请求不得阻塞")
+        .unwrap();
+    assert_eq!(
+        second_concurrent["refreshing"], true,
+        "已有首次查询持锁在途时并发请求必须确定性返回 refreshing=true: {second_concurrent}"
+    );
+    assert!(
+        second_concurrent["cacheStatus"]["retryAfterMs"].is_null(),
+        "已有首次查询持锁在途时并发请求不得携带 retryAfterMs: {second_concurrent}"
+    );
+
+    drop(gate_guard);
+    let first = tokio::time::timeout(Duration::from_secs(25), first_task)
+        .await
+        .expect("首次同步查询在放行门控后应及时返回完整额度")
+        .unwrap()
         .unwrap();
     assert!(
         first["cacheStatus"]["retryAfterMs"]
             .as_u64()
             .is_some_and(|ms| ms > 0 && ms <= 60_000)
     );
-    if second_concurrent["refreshing"] == true {
-        assert!(
-            second_concurrent["cacheStatus"]["retryAfterMs"].is_null(),
-            "已有首次查询持锁在途时并发请求应立即返回 refreshing=true 而不阻塞"
-        );
-    } else {
-        assert_eq!(
-            second_concurrent["usage"]["fiveHour"]["usedPercentage"],
-            25.0
-        );
-    }
     assert_eq!(first["usage"]["fiveHour"]["usedPercentage"], 25.0);
     assert_eq!(first["usage"]["accountEmail"], "first@example.test");
     assert_eq!(first["usage"]["subscriptionType"], "Google AI Ultra");
@@ -1213,8 +1259,13 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
 
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "需要本机已登录官方 agy CLI 的真实双通道（TUI 邮箱/额度 + ACP 版本等级）联调验收"]
+#[ignore = "需要本机已登录官方 agy CLI 的真实双通道（TUI 邮箱/额度 + ACP 版本等级）联调验收（会设置进程级 service_executable，须设 ELVES_LIVE_AGY_TEST=1 并单线程手工运行）"]
 async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
+    assert_eq!(
+        std::env::var("ELVES_LIVE_AGY_TEST").as_deref(),
+        Ok("1"),
+        "该实机联调会修改进程级 service_executable 并调用真实 agy.exe，请设置 ELVES_LIVE_AGY_TEST=1 后配合 -- --ignored --test-threads=1 运行"
+    );
     if let Ok(service_exe) = std::env::var("ELVES_LIVE_AGY_SERVICE_EXE")
         && !service_exe.trim().is_empty()
     {
@@ -1226,10 +1277,15 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
         );
         crate::service::set_service_executable(path);
     }
-    let exe = directories::BaseDirs::new()
-        .unwrap()
-        .data_local_dir()
-        .join("agy/bin/agy.exe");
+    let exe = std::env::var_os("ELVES_LIVE_AGY_EXE")
+        .filter(|raw| !raw.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            directories::BaseDirs::new()
+                .unwrap()
+                .data_local_dir()
+                .join("agy/bin/agy.exe")
+        });
     assert!(exe.is_file(), "未找到本机官方 agy.exe: {}", exe.display());
     let dir = tempfile::tempdir().unwrap();
     let cfg = local_cfg(exe.to_string_lossy().into_owned());

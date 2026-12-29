@@ -51,6 +51,31 @@
       "coupledGates": [],
       "deepCleanAction": "remove_transition_branch_keep_invariants",
       "notes": "React 19 选区与 Diff 迁移期可选基线对照分支，计划 v0.3.0 前移除"
+    },
+    {
+      "id": "RETIRE-V030-LEGACY-IMPORT",
+      "kind": "backward-compat",
+      "owner": "ARCH-R02",
+      "status": "active",
+      "retireTrigger": {
+        "version": "0.3.0",
+        "orAfterDate": "2027-06-01",
+        "orWhenRemoved": []
+      },
+      "productionTargets": [
+        "crates/elves-session-store/src/legacy_import.rs",
+        "crates/elves-harness/src/session_store_bridge.rs",
+        "crates/elves-harness/src/turn_list.rs"
+      ],
+      "coupledTests": [
+        "crates/elves-session-store/src/tests.rs",
+        "crates/elves-harness/src/tests/r02_sqlite_history_read.rs",
+        "crates/elves-harness/src/tests/r02_phase_b_write_and_memory.rs"
+      ],
+      "coupledFixtures": [],
+      "coupledGates": [],
+      "deepCleanAction": "retire_after_cold_history_batch_migration",
+      "notes": "保留旧 *-session-turns/{id}.json 只读惰性回退，防止 v0.2.0/v0.2.1 已建 harness.db 用户升级后冷历史丢失；须待不删原文件且覆盖 Claude+Antigravity 全部侧文件的幂等批量迁入落盘并验证后再于 v0.3.0 移除"
     }
   ]
 }

@@ -11,6 +11,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
+import { auditToolsDir, runAuditToolCommand } from "./audit-tools.mjs";
 import {
   DEFAULT_REPO_ROOT,
   EXIT_FINDINGS,
@@ -20,7 +21,6 @@ import {
   countFileLines,
   isSessionUxLockedPath,
   normalizePosix,
-  runHiddenCommand,
   walkRepoFiles,
 } from "./shared.mjs";
 
@@ -389,13 +389,17 @@ export function buildAugmentedDependencyGraph(repoRoot = DEFAULT_REPO_ROOT, opti
     });
   }
 
-  // 可选调用外部 Knip --production 做交叉核验
+  // 可选调用外部 Knip --production 做交叉核验（经 runAuditToolCommand 包装规避 Windows Node 22 .cmd EINVAL）
   let knipCrossCheck = { invoked: false, status: "skipped" };
   if (options.runKnip) {
-    const knipRes = runHiddenCommand(process.platform === "win32" ? "npx.cmd" : "npx", ["--no-install", "knip", "--production", "--reporter", "json"], {
-      cwd: root,
-    });
-    if (knipRes.status === 0 || knipRes.status === 1) {
+    const localKnip = join(auditToolsDir(root), "node_modules", ".bin", process.platform === "win32" ? "knip.cmd" : "knip");
+    const useLocal = existsSync(localKnip);
+    const knipCmd = useLocal ? localKnip : process.platform === "win32" ? "npx.cmd" : "npx";
+    const knipArgs = useLocal ? ["--production", "--reporter", "json"] : ["--no-install", "--offline", "knip", "--production", "--reporter", "json"];
+    const knipRes = runAuditToolCommand(knipCmd, knipArgs, { cwd: root });
+    if (knipRes.error) {
+      knipCrossCheck = { invoked: true, status: "error", error: knipRes.error.code || knipRes.error.message };
+    } else if (knipRes.status === 0 || knipRes.status === 1) {
       try {
         knipCrossCheck = { invoked: true, status: "ok", report: JSON.parse(knipRes.stdout || "{}") };
       } catch {

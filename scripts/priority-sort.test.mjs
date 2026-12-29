@@ -524,13 +524,20 @@ test("三端统一 5 秒防重复刷新抑制：Codex/Claude/AGY reason=read 被
       stateMod.setSidebar(sidebar);
 
       const loadSidebarCalls = [];
+      let clearableBatches = [
+        ["codex-1", "claude-1"],
+        ["codex-1", "claude-1", "agy-1"],
+      ];
+      // 使用生产 createDeferredSidebarReload 校验真实传入 loadSidebar 的参数，并按调用批次动态推进 recentPriorityClearableIds 状态流转
+      const deferredReload = localListState.createDeferredSidebarReload(async (cursor, opts) => {
+        loadSidebarCalls.push({ cursor, opts });
+        const nextBatch = clearableBatches.shift();
+        if (nextBatch) sidebar.recentPriorityClearableIds = [...nextBatch];
+      });
       for (const id of ["codex-1", "claude-1", "agy-1"]) {
         const token = localListState.beginSidebarReadSuppression(id, {
           isCurrentScope: () => true,
-          onDeferredReload: () => {
-            loadSidebarCalls.push({ cursor: null, opts: { fresh: true, resourcePriority: "background" } });
-            sidebar.recentPriorityClearableIds = ["codex-1", "claude-1", "agy-1"];
-          },
+          onDeferredReload: deferredReload,
         });
         localListState.markSidebarPriorityDeferredReadRefresh(id, token);
       }
@@ -549,12 +556,36 @@ test("三端统一 5 秒防重复刷新抑制：Codex/Claude/AGY reason=read 被
       eventsMod.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: "turn-2" } } });
       assert.equal(sidebarRefreshes.length, 2, "新增未读的 readState 事件不得被误抑制");
 
-      // 4999ms 未到期；满 5000ms 时自动后台补拉一次
+      // 4999ms 未到期；满 5000ms 时首次补拉先解锁 codex-1 与 claude-1（claude-1 被抑制不重复补拉），未解锁的 agy-1 继续触发第 2 次补拉
       clock.advance(4_999);
       assert.equal(loadSidebarCalls.length, 0);
       clock.advance(1);
-      assert.equal(loadSidebarCalls.length, 1, "5 秒防重复刷新到期后应自动后台补拉一次侧栏同步清除资格");
-      assert.deepEqual(loadSidebarCalls[0], { cursor: null, opts: { fresh: true, resourcePriority: "background" } });
+      assert.equal(loadSidebarCalls.length, 2, "已解锁的 claude-1 应抑制重复补拉，尚未解锁的 agy-1 应继续触发后台补拉");
+      assert.deepEqual(
+        loadSidebarCalls.map(call => ({ cursor: call.cursor, fresh: call.opts?.fresh, resourcePriority: call.opts?.resourcePriority })),
+        [
+          { cursor: null, fresh: true, resourcePriority: "background" },
+          { cursor: null, fresh: true, resourcePriority: "background" },
+        ],
+        "生产 createDeferredSidebarReload 必须向 loadSidebar 传入 (null, { fresh: true, resourcePriority: 'background' })",
+      );
+      assert.deepEqual(sidebar.recentPriorityClearableIds, ["codex-1", "claude-1", "agy-1"]);
+
+      // 对照验证：当首次补拉已将三端全部标记为 clearable 时，5 秒到期仅触发 1 次后台补拉
+      loadSidebarCalls.length = 0;
+      sidebar.recentPriorityClearableIds = [];
+      clearableBatches = [["codex-1", "claude-1", "agy-1"]];
+      for (const id of ["codex-1", "claude-1", "agy-1"]) {
+        const token = localListState.beginSidebarReadSuppression(id, {
+          isCurrentScope: () => true,
+          onDeferredReload: deferredReload,
+        });
+        localListState.markSidebarPriorityDeferredReadRefresh(id, token);
+      }
+      clock.advance(4_999);
+      assert.equal(loadSidebarCalls.length, 0);
+      clock.advance(1);
+      assert.equal(loadSidebarCalls.length, 1, "首次补拉已同步全部清除资格时，同批到期项只应补拉 1 次");
 
       // turn/started 立即清除抑制与 _tokens
       localListState.beginSidebarReadSuppression("codex-1", { isCurrentScope: () => true });
@@ -715,7 +746,12 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
         if (oldValue !== null) broadcast(key, oldValue, null);
       },
     };
-    const store = createSidebarStore({ now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, localStorage: storage });
+    const store = createSidebarStore({
+      now: clock.now,
+      setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+      clearTimer: id => clock.clearTimeout(id),
+      localStorage: storage,
+    });
     store.getState().syncSharedPreferences({
       scope: "dev-tab",
       epoch: "ep-1",
@@ -819,7 +855,12 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
     },
     removeItem: key => quotaData.delete(key),
   };
-  const qStore = createSidebarStore({ now: () => qClock.now, setTimer: qClock.setTimer, clearTimer: qClock.clearTimer, localStorage: quotaStorage });
+  const qStore = createSidebarStore({
+    now: qClock.now,
+    setTimer: (fn, ms) => qClock.setTimeout(fn, ms),
+    clearTimer: id => qClock.clearTimeout(id),
+    localStorage: quotaStorage,
+  });
   qStore.getState().syncSharedPreferences({ scope: "dev-quota", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
   const qBase = ["t1", "t2", "t3", "t4", "t5", "t6"];
   const qPending = new Map([
@@ -1681,9 +1722,25 @@ test("[LP-0732] 侧栏重命名自动命名入口门控、刷新失败提示与�
 
   // 2) 重命名保存后刷新侧栏/顶部标题失败时分别弹错误 Toast；授权切换后静默中止不误报
   const notices = [];
+  const noticeWaiters = [];
+  const waitForNotices = (count, timeoutMs = 2_000) => {
+    if (notices.length >= count) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const waiter = { count, resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = noticeWaiters.indexOf(waiter);
+        if (idx >= 0) noticeWaiters.splice(idx, 1);
+        reject(new Error(`等待 ${count} 条提示超时 (${timeoutMs}ms)，当前=${JSON.stringify(notices)}`));
+      }, timeoutMs);
+      waiter.timer.unref?.();
+      noticeWaiters.push(waiter);
+    });
+  };
+  const { track, drainInFlight } = createInFlightTracker();
   let currentScope = "scope-a";
   let switchScopeDuringAction = false;
   let reloadCalls = 0;
+  let reloadSettled = Promise.withResolvers();
   const sidebarStore = createSidebarStore();
   sidebarStore.getState().setScope("scope-a");
   useSessionStore.getState().syncFromCoreState({ selectedThreadId: "th-1" });
@@ -1696,25 +1753,39 @@ test("[LP-0732] 侧栏重命名自动命名入口门控、刷新失败提示与�
       getScope: () => currentScope,
       getConnected: () => true,
       getReadOnly: () => false,
-      request: async () => {
+      request: track(async () => {
         throw new Error("侧栏接口超时");
-      },
-      action: async () => {
+      }),
+      action: track(async () => {
         if (switchScopeDuringAction) currentScope = "scope-b";
         return { ok: true };
-      },
+      }),
       readReceipt: async () => ({ state: "completed", result: { ok: true } }),
     },
-    onReloadSelectedThread: async () => {
+    onReloadSelectedThread: track(async () => {
       reloadCalls += 1;
-      throw new Error("详情接口超时");
+      try {
+        throw new Error("详情接口超时");
+      } finally {
+        reloadSettled.resolve();
+      }
+    }),
+    onNotice: (msg, isError) => {
+      notices.push({ msg, isError });
+      for (let i = noticeWaiters.length - 1; i >= 0; i -= 1) {
+        if (notices.length >= noticeWaiters[i].count) {
+          const [waiter] = noticeWaiters.splice(i, 1);
+          clearTimeout(waiter.timer);
+          waiter.resolve();
+        }
+      }
     },
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
 
   const saved = await ctrl.renameThread("th-1", "新标题");
   assert.equal(saved, true);
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await Promise.all([reloadSettled.promise, waitForNotices(2)]);
+  await drainInFlight();
   assert.equal(reloadCalls, 1);
   assert.ok(
     notices.some(n => n.isError && n.msg.includes("名称已保存，列表刷新失败：") && n.msg.includes("侧栏接口超时")),
@@ -1728,10 +1799,11 @@ test("[LP-0732] 侧栏重命名自动命名入口门控、刷新失败提示与�
   // 请求返回后授权已切换 -> 静默返回 false，不弹提示不触发刷新
   notices.length = 0;
   reloadCalls = 0;
+  reloadSettled = Promise.withResolvers();
   switchScopeDuringAction = true;
   const staleRename = await ctrl.renameThread("th-1", "切号标题");
   assert.equal(staleRename, false);
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await drainInFlight();
   assert.equal(reloadCalls, 0);
   assert.equal(notices.length, 0);
 
@@ -1750,6 +1822,26 @@ test("[LP-0732] 侧栏重命名自动命名入口门控、刷新失败提示与�
   ctrl.dispose();
   sidebarStore.getState().dispose();
 });
+
+function createInFlightTracker() {
+  const inFlight = [];
+  const track =
+    fn =>
+    (...args) => {
+      const p = Promise.resolve().then(() => fn(...args));
+      inFlight.push(p);
+      return p;
+    };
+  const drainInFlight = async () => {
+    while (inFlight.length > 0) {
+      const batch = inFlight.splice(0, inFlight.length);
+      await Promise.allSettled(batch);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    }
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+  return { track, drainInFlight };
+}
 
 test("[LP-0338] 侧栏后台任务实时同步与三实例持久化异常/等待状态映射一致（搬运 13-context-menu-live-store.case.mjs:2937）", async () => {
   const shellModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
@@ -1985,7 +2077,12 @@ test("优先事项会话标已读后立即解锁移出分组（不等 5s 抑制�
   // 2) sidebarController.toggleThreadUnread(id, false) 成功后不等 5s 抑制到期即可在 recentView 与右键菜单中移出
   const clock = createFakeClock();
   const prevSessionSidebar = useSessionStore.getState().sidebar;
-  const sidebarStore = createSidebarStore({ now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, storage: memoryStorage() });
+  const sidebarStore = createSidebarStore({
+    now: clock.now,
+    setTimer: (fn, ms) => clock.setTimeout(fn, ms),
+    clearTimer: id => clock.clearTimeout(id),
+    localStorage: memoryStorage(),
+  });
   sidebarStore.getState().setScope("dev-immediate-clear");
   const ctrl = createSidebarController({
     sidebarStore,
@@ -2045,6 +2142,7 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
   const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
 
   const notices = [];
+  const { track, drainInFlight } = createInFlightTracker();
   let failMode = "ok";
   const prevSessionSidebar = useSessionStore.getState().sidebar;
   const sidebarStore = createSidebarStore({ storage: memoryStorage() });
@@ -2058,16 +2156,16 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
       getScope: () => "dev-abort",
       getConnected: () => true,
       getReadOnly: () => false,
-      request: async () => {
+      request: track(async () => {
         if (failMode === "abort") throw new DOMException("授权已更新", "AbortError");
         if (failMode === "error") throw new Error("网络异常");
         return { recent: [], pinnedThreads: [], projects: [{ id: "proj-1", name: "P1", threads: [] }] };
-      },
-      action: async actionName => {
+      }),
+      action: track(async actionName => {
         if (actionName === "rename") return { ok: true };
         if (failMode === "abort") throw new DOMException("授权已更新", "AbortError");
         throw new Error("业务失败");
-      },
+      }),
       readReceipt: async () => ({ state: "completed", result: { ok: true } }),
     },
   });
@@ -2078,8 +2176,10 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
     await ctrl.removeProject("proj-1");
     await ctrl.clearRecentPriority(["t1"]);
     await ctrl.toggleThreadUnread("t1", false);
-    await ctrl.renameThread("t1", "新名称", { reloadSelectedThread: () => Promise.reject(new DOMException("授权已更新", "AbortError")) });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await ctrl.renameThread("t1", "新名称", {
+      reloadSelectedThread: track(() => Promise.reject(new DOMException("授权已更新", "AbortError"))),
+    });
+    await drainInFlight();
     assert.equal(notices.length, 0, `AbortError（授权已更新）不应弹任何提示，实际：${JSON.stringify(notices)}`);
 
     failMode = "error";
@@ -2087,7 +2187,7 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
     await ctrl.clearRecentPriority(["t1"]);
     await ctrl.toggleThreadUnread("t1", false);
     await ctrl.renameThread("t1", "新名称2");
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await drainInFlight();
     assert.equal(notices.length, 4, `普通业务/网络失败仍须正常触发错误提示，实际：${JSON.stringify(notices)}`);
     assert.ok(notices.slice(0, 3).every(entry => entry.isError === true && entry.message === "业务失败"));
     assert.equal(notices[3].isError, true);

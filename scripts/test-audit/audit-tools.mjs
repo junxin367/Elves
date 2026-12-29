@@ -8,6 +8,7 @@
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { spawnHiddenSync } from "../hidden-process.mjs";
 import { DEFAULT_REPO_ROOT, EXIT_FINDINGS, EXIT_OK, runHiddenCommand } from "./shared.mjs";
 
 export const PINNED_AUDIT_TOOLS = Object.freeze({
@@ -17,28 +18,77 @@ export const PINNED_AUDIT_TOOLS = Object.freeze({
   cargoMutants: "26.2.0",
 });
 
+const WIN_CMD_WRAPPER_BARE_COMMANDS = new Set(["npm", "npx", "knip", "stryker"]);
+const SAFE_CMD_TOKEN_RE = /^[A-Za-z0-9_./:\\@=+-]+$/;
+
+export function needsWindowsCmdWrapper(command, platform = process.platform) {
+  if (platform !== "win32") return false;
+  const lower = String(command || "")
+    .trim()
+    .toLowerCase();
+  if (!lower) return false;
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) return true;
+  return WIN_CMD_WRAPPER_BARE_COMMANDS.has(lower);
+}
+
+function quoteWindowsCmdToken(token) {
+  const s = String(token ?? "");
+  if (s.length > 0 && SAFE_CMD_TOKEN_RE.test(s)) return s;
+  return `"${s.replaceAll('"', '""')}"`;
+}
+
+export function buildWindowsCmdCommandLine(command, args = []) {
+  // cmd.exe /d /s /c 会剥离最外层一对双引号并按原文执行内部命令，可安全保留含空格路径与参数引号。
+  const parts = [quoteWindowsCmdToken(command), ...args.map(quoteWindowsCmdToken)];
+  return `"${parts.join(" ")}"`;
+}
+
+/**
+ * 统一经 scripts/hidden-process.mjs 无窗口执行审计工具命令：
+ * Windows Node 22+ 直接 spawnSync `.cmd`/`.bat` 会报 EINVAL，需经 `cmd.exe /d /s /c` + `windowsHide: true` 包装。
+ */
+export function runAuditToolCommand(command, args = [], options = {}) {
+  const baseOptions = {
+    cwd: options.cwd || DEFAULT_REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: options.maxBuffer || 64 * 1024 * 1024,
+    env: options.env || process.env,
+    input: options.input,
+    timeout: options.timeout,
+  };
+  if (needsWindowsCmdWrapper(command)) {
+    const comspec = process.env.ComSpec || "cmd.exe";
+    return spawnHiddenSync(comspec, ["/d", "/s", "/c", buildWindowsCmdCommandLine(command, args)], {
+      ...baseOptions,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return runHiddenCommand(command, args, baseOptions);
+}
+
 export function auditToolsDir(repoRoot = DEFAULT_REPO_ROOT, env = process.env) {
   const base = env.ELVES_DEV_TOOLS_DIR ? resolve(env.ELVES_DEV_TOOLS_DIR) : join(resolve(repoRoot), ".dev-tools");
   return join(base, "test-audit");
 }
 
 function probeBinary(cmd, args, cwd) {
-  const res = runHiddenCommand(cmd, args, { cwd });
+  const res = runAuditToolCommand(cmd, args, { cwd });
+  const ok = res.status === 0 && !res.error;
   return {
-    installed: res.status === 0 && !res.error,
-    version:
-      res.status === 0
-        ? String(res.stdout || "")
-            .trim()
-            .split(/\r?\n/)[0]
-        : null,
+    installed: ok,
+    version: ok
+      ? String(res.stdout || "")
+          .trim()
+          .split(/\r?\n/)[0]
+      : null,
+    ...(res.error ? { error: res.error.code || res.error.message } : {}),
   };
 }
 
 export function getAuditToolsStatus(repoRoot = DEFAULT_REPO_ROOT) {
   const root = resolve(repoRoot);
   const dir = auditToolsDir(root);
-  const npmCmd = process.platform === "win32" ? "npx.cmd" : "npx";
+  const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
   const localKnip = join(dir, "node_modules", ".bin", process.platform === "win32" ? "knip.cmd" : "knip");
   const localStryker = join(dir, "node_modules", ".bin", process.platform === "win32" ? "stryker.cmd" : "stryker");
 
@@ -53,7 +103,7 @@ export function getAuditToolsStatus(repoRoot = DEFAULT_REPO_ROOT) {
       python3: probeBinary("python", ["--version"], root),
     },
     optionalOffline: {
-      knip: existsSync(localKnip) ? probeBinary(localKnip, ["--version"], root) : probeBinary(npmCmd, ["--no-install", "knip", "--version"], root),
+      knip: existsSync(localKnip) ? probeBinary(localKnip, ["--version"], root) : probeBinary(npxCmd, ["--no-install", "--offline", "knip", "--version"], root),
       stryker: existsSync(localStryker) ? probeBinary(localStryker, ["--version"], root) : { installed: false, version: null },
       cargoMutants: probeBinary("cargo", ["mutants", "--version"], root),
     },
@@ -83,12 +133,13 @@ export function installOfflineJsAuditTools(repoRoot = DEFAULT_REPO_ROOT) {
     "utf8",
   );
   const npmExe = process.platform === "win32" ? "npm.cmd" : "npm";
-  const res = runHiddenCommand(npmExe, ["install", "--no-audit", "--no-fund"], { cwd: dir, timeout: 300_000 });
+  const res = runAuditToolCommand(npmExe, ["install", "--no-audit", "--no-fund"], { cwd: dir, timeout: 300_000 });
+  const ok = res.status === 0 && !res.error;
   return {
-    ok: res.status === 0,
-    exitCode: res.status === 0 ? EXIT_OK : EXIT_FINDINGS,
+    ok,
+    exitCode: ok ? EXIT_OK : EXIT_FINDINGS,
     dir,
-    stderr: String(res.stderr || "").slice(0, 600),
+    stderr: String(res.stderr || res.error?.message || "").slice(0, 600),
   };
 }
 

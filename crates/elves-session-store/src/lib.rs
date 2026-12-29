@@ -9,7 +9,7 @@
 //!      [`init_schema`] 及各子模块自由函数，实现零迁移阻力的平滑集成。
 
 pub mod blob_codec;
-pub mod incremental_sync;
+pub mod legacy_import;
 pub mod schema;
 pub mod turn_store;
 
@@ -25,8 +25,9 @@ pub use blob_codec::{
     extract_and_defer_turn_outputs, extract_and_defer_turn_outputs_with_existing,
     find_deferred_output_in_turns, rehydrate_deferred_turn_outputs,
 };
-pub use incremental_sync::{
-    IncrementalSyncReport, IncrementalTurnPatch, is_metrics_retired_turn,
+pub use legacy_import::{
+    IncrementalSyncReport, IncrementalTurnPatch, LegacyImportReport, import_legacy_session_json,
+    import_legacy_session_json_with_threshold, is_metrics_retired_turn,
     sync_session_turns_incremental, sync_session_turns_incremental_with_threshold,
 };
 pub use schema::{
@@ -179,6 +180,19 @@ impl SessionStore {
 
     pub fn delete_session(&self, session_id: &str) -> anyhow::Result<DeleteSessionReport> {
         delete_session(&self.conn, session_id)
+    }
+
+    pub fn import_legacy_session_json(
+        &self,
+        meta: &SessionMeta,
+        legacy_json: &Value,
+    ) -> anyhow::Result<LegacyImportReport> {
+        import_legacy_session_json_with_threshold(
+            &self.conn,
+            meta,
+            legacy_json,
+            self.defer_threshold_bytes,
+        )
     }
 
     pub fn sync_turns_incremental(

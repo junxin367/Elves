@@ -1312,33 +1312,97 @@ async fn steering_skips_user_input_that_is_not_ours() {
     runtime.client.close().await;
 }
 
+async fn setup_direct_send_prompt_seen_fixture(
+    delayed_output_ms: Option<u64>,
+    initial_transcript: &str,
+    flag_name: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    Arc<ActiveRuntime>,
+    PathBuf,
+    PathBuf,
+) {
+    let delayed_block = match delayed_output_ms {
+        Some(ms) => format!(
+            "setTimeout(()=>{{if(globalThis.promptId===q.id){{\
+                console.log(JSON.stringify({{method:'session/update',params:{{sessionId:'audit',\
+                    update:{{sessionUpdate:'agent_message_chunk',content:{{type:'text',text:'迟到十秒的输出'}}}}}}}}));\
+                console.log(JSON.stringify({{id:q.id,result:{{stopReason:'end_turn'}}}}));\
+            }}}}, {ms});"
+        ),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"
+        if(q.method==='fixture/path') {{
+            globalThis.receiptPath=q.params.path;
+            globalThis.promptSeenPath=q.params.promptSeenPath;
+            console.log(JSON.stringify({{id:q.id,result:{{}}}}));
+            return;
+        }}
+        if(q.method==='session/prompt') {{
+            globalThis.promptId=q.id;
+            if(globalThis.promptSeenPath) require('fs').writeFileSync(globalThis.promptSeenPath, '1');
+            {delayed_block}
+            return;
+        }}
+        console.log(JSON.stringify({{id:q.id,result:{{}}}}));
+    "#
+    );
+    let (dir, service, _auth, runtime) = audit_fixture(&script, false, true).await;
+    let path = audit_transcript_full_path(dir.path());
+    let prompt_seen = dir.path().join(flag_name);
+    std::fs::write(&path, initial_transcript).unwrap();
+    fixture_call(
+        &runtime,
+        "fixture/path",
+        json!({"path": path, "promptSeenPath": prompt_seen}),
+    )
+    .await;
+    (dir, service, runtime, path, prompt_seen)
+}
+
+async fn wait_prompt_seen_flag(flag_path: &std::path::Path, msg: &str) {
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while !flag_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(msg);
+}
+
+fn format_remote_queue_entries(conv: &Conversation) -> Vec<String> {
+    conv.remote_queue
+        .messages
+        .iter()
+        .map(|m| format!("{}:{}", m.id, m.state))
+        .collect()
+}
+
+async fn fixture_with_fast_recheck() -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    HarnessAuthorization,
+    Arc<ActiveRuntime>,
+    PathBuf,
+) {
+    let (dir, service, auth, runtime, path) = fixture(false).await;
+    service.set_steering_recheck_interval(Duration::from_millis(20));
+    (dir, service, auth, runtime, path)
+}
+
 #[tokio::test]
 async fn direct_send_is_confirmed_within_2s_even_if_baseline_read_failed() {
     // F4：AGY 直接发送发出前读取失败，模型 10 秒后才有输出 -> 原生记录写入后 2 秒内显示已发送。
-    let script = r#"
-        if(q.method==='fixture/path') {
-            globalThis.receiptPath=q.params.path;
-            console.log(JSON.stringify({id:q.id,result:{}}));
-            return;
-        }
-        if(q.method==='session/prompt') {
-            globalThis.promptId=q.id;
-            setTimeout(()=>{
-                if(globalThis.promptId===q.id){
-                    console.log(JSON.stringify({method:'session/update',params:{sessionId:'audit',
-                        update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'迟到十秒的输出'}}}}));
-                    console.log(JSON.stringify({id:q.id,result:{stopReason:'end_turn'}}));
-                }
-            }, 10000);
-            return;
-        }
-        console.log(JSON.stringify({id:q.id,result:{}}));
-    "#;
-    let (dir, service, _auth, runtime) = audit_fixture(script, false, true).await;
-    let path = audit_transcript_full_path(dir.path());
     // 末行没写完，制造发出前读起点失败（baseline 返回 None）。
-    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}").unwrap();
-    fixture_call(&runtime, "fixture/path", json!({"path": path})).await;
+    let (_dir, service, runtime, path, prompt_seen) = setup_direct_send_prompt_seen_fixture(
+        Some(10_000),
+        "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}",
+        "f4-prompt-seen.flag",
+    )
+    .await;
 
     let payload = json!({
         "threadId": THREAD_ID,
@@ -1354,11 +1418,16 @@ async fn direct_send_is_confirmed_within_2s_even_if_baseline_read_failed() {
             .await
     });
 
-    // 等派发落盘并写入原生记录后开始计时：必须 2 秒内确认，不能干等 10 秒模型输出。
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // 等 mock 收到 session/prompt（此时发出前起点读取已完成失败并已派发）再补写原生记录行。
+    wait_prompt_seen_flag(
+        &prompt_seen,
+        "F4：mock 应在超时前收到 session/prompt 并写回就绪标记",
+    )
+    .await;
     finish_partial_line(&path);
     append_transcript_lines(&path, &[user_input_row(6, "直接发送恢复测试")]);
 
+    // 恢复阶段 0.6 F4 原 2 秒 SLA 硬约束：原生记录写入后必须在 2 秒内确认，且早于 10 秒模型输出。
     let receipt = tokio::time::timeout(Duration::from_secs(2), sending)
         .await
         .expect("F4：发出前读起点失败后，原生记录写入后必须在 2 秒内确认已发送")
@@ -1369,6 +1438,10 @@ async fn direct_send_is_confirmed_within_2s_even_if_baseline_read_failed() {
     assert_eq!(receipt["clientId"], "direct-f4-1");
     assert!(receipt["sentAtMs"].as_u64().is_some_and(|v| v > 0));
     let conv = service.conversation(THREAD_ID).await.unwrap();
+    assert!(
+        conv.active(),
+        "F4：确认应来自原生记录恢复，早于 10 秒延迟的模型输出与轮次结束"
+    );
     assert_eq!(
         steer_order(&conv.turns.to_vec()),
         ["[直接发送恢复测试]"],
@@ -2084,12 +2157,7 @@ async fn edit_resend_reuses_step_then_stop_must_not_requeue_effective_steer() {
     append_transcript_lines(&path, &[user_input_row(6, "引导内容")]);
     stop_and_cancel_turn(&service, &auth, &runtime).await;
     let conv = service.conversation(THREAD_ID).await.unwrap();
-    let queue: Vec<String> = conv
-        .remote_queue
-        .messages
-        .iter()
-        .map(|m| format!("{}:{}", m.id, m.state))
-        .collect();
+    let queue = format_remote_queue_entries(&conv);
     runtime.client.close().await;
     assert!(
         queue.is_empty(),
@@ -2106,17 +2174,13 @@ async fn edit_resend_reuses_step_then_stop_must_not_requeue_effective_steer() {
 async fn edit_resend_reuses_step_direct_send_confirms_from_record() {
     // 阶段 0.6 返工 T3 回归测试：防止编辑重发复用旧 step_index 后，
     // 残留步号跳过新消息的原生记录，导致直接发送干等 6 秒直到模型输出才显示已发送。
-    let script = r#"
-        if(q.method==='fixture/path') { console.log(JSON.stringify({id:q.id,result:{}})); return; }
-        if(q.method==='session/prompt') { setTimeout(()=>{
-            console.log(JSON.stringify({method:'session/update',params:{sessionId:'audit',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'迟到的输出'}}}}));
-            console.log(JSON.stringify({id:q.id,result:{stopReason:'end_turn'}}));}, 6000); return; }
-        console.log(JSON.stringify({id:q.id,result:{}}));
-    "#;
-    let (dir, service, _auth, runtime) = audit_fixture(script, false, true).await;
-    let path = audit_transcript_full_path(dir.path());
-    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-    fixture_call(&runtime, "fixture/path", json!({"path": path})).await;
+    // mock 收到 session/prompt 后写出就绪标记并挂起模型输出与结束回执，确定性证明确认只依赖原生记录。
+    let (_dir, service, runtime, path, prompt_seen) = setup_direct_send_prompt_seen_fixture(
+        None,
+        "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n",
+        "edit-resend-prompt-seen.flag",
+    )
+    .await;
     service
         .saved
         .lock()
@@ -2128,18 +2192,30 @@ async fn edit_resend_reuses_step_direct_send_confirms_from_record() {
         .insert("被编辑掉的旧消息".into(), 6);
     let payload = json!({"threadId": THREAD_ID, "clientUserMessageId": "edit-resend", "prompt": "改过以后重发"});
     let (s, r, p) = (service.clone(), runtime.clone(), payload.clone());
-    let started = Instant::now();
     let sending = tokio::spawn(async move { s.dispatch_turn(THREAD_ID, &r, &p).await });
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_prompt_seen_flag(
+        &prompt_seen,
+        "mock 应在超时前收到 session/prompt 并写回就绪标记",
+    )
+    .await;
+    let started = std::time::Instant::now();
     append_transcript_lines(&path, &[user_input_row(6, "改过以后重发")]);
-    let receipt = tokio::time::timeout(Duration::from_secs(9), sending)
+    // 恢复阶段 0.6 返工 T3 原 < 2500ms SLA 硬约束。
+    let receipt = tokio::time::timeout(Duration::from_millis(2500), sending)
         .await
+        .expect("编辑重发复用步号后必须在 2500ms 内从原生记录直接确认，不能等待模型输出")
         .unwrap()
         .unwrap();
     let ms = started.elapsed().as_millis();
+    let conv = service.conversation(THREAD_ID).await.unwrap();
     runtime.client.close().await;
-    assert_eq!(receipt.unwrap()["deliveryState"], json!("accepted"));
+    assert_eq!(receipt["deliveryState"], json!("accepted"));
     assert!(ms < 2500, "编辑重发后要等 {ms} 毫秒才确认");
+    assert!(
+        conv.active(),
+        "确认应直接来自原生记录而非等待模型输出或轮次结束"
+    );
+    assert_eq!(steer_order(&conv.turns.to_vec()), ["[改过以后重发]"]);
 }
 
 /// 阶段 0.6 返工 T4 回归辅助：模拟新会话首轮已有输出（或同时已有已确认引导）时，
@@ -2149,7 +2225,7 @@ async fn turn_end_unreadable_recovers_after_transcript_returns(
     missing: bool,
     first_effective: bool,
 ) -> Vec<String> {
-    let (_dir, service, auth, runtime, path) = fixture(false).await;
+    let (_dir, service, auth, runtime, path) = fixture_with_fast_recheck().await;
     {
         let mut saved = service.saved.lock().await;
         let conv = saved.conversations.get_mut(THREAD_ID).unwrap();
@@ -2166,27 +2242,48 @@ async fn turn_end_unreadable_recovers_after_transcript_returns(
         let _ = wait_steer_effective(&service, "引导内容").await;
     }
     let hidden = path.with_extension("hidden");
-    let mut hold = None;
-    if missing {
+    let hold: Option<std::fs::File> = if missing {
         std::fs::rename(&path, &hidden).unwrap();
+        None
     } else {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            hold = Some(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&path)
-                    .unwrap(),
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(
+                std::fs::File::open(&path).is_err(),
+                "先决确认：独占 share_mode(0) 占锁期间必须阻止常规 File::open 读取"
             );
+            Some(file)
         }
-    }
+        #[cfg(not(windows))]
+        {
+            unreachable!("非 Windows 平台无强制共享排他锁，占锁用例已限定 #[cfg(windows)]");
+        }
+    };
     let (s2, r2) = (service.clone(), runtime.clone());
     let finishing = tokio::spawn(async move { finish_and_wait_idle(&s2, &r2, false).await });
-    tokio::time::sleep(Duration::from_secs(7)).await;
-    drop(hold);
+    // 不可读期间轮次收尾遇临时读盘失败会交由后台退避重试并收敛会话空闲；等待 finishing 完成即可确定已进入重试阶段。
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, finishing)
+        .await
+        .expect("轮次收尾遇临时不可读时必须转交后台退避重试并正常收敛会话空闲")
+        .unwrap();
+    let mid = service.conversation(THREAD_ID).await.unwrap();
+    assert!(!mid.active(), "轮次收尾后会话应已进入空闲态");
+    assert!(
+        mid.pending_steering_records
+            .contains_key("turn-1-steer-queued-2"),
+        "临时不可读期间不得误清待生效引导记录"
+    );
+    assert!(
+        mid.remote_queue.messages.is_empty(),
+        "临时不可读期间不得误把引导退回排队区"
+    );
     let rows = if first_effective {
         vec![
             json!({"step_index":7,"type":"PLANNER_RESPONSE"}),
@@ -2198,20 +2295,35 @@ async fn turn_end_unreadable_recovers_after_transcript_returns(
             user_input_row(7, "第二条引导"),
         ]
     };
-    append_transcript_lines(if missing { &hidden } else { &path }, &rows);
-    if missing {
+    // 在解除占锁 / 恢复文件前先写入全部新增记录，确保文件重新可读瞬间即含完整数据，消除释放锁与追加写入之间的竞态窗口。
+    if let Some(mut file) = hold {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        for row in &rows {
+            writeln!(file, "{row}").unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+    } else {
+        append_transcript_lines(&hidden, &rows);
         std::fs::rename(&hidden, &path).unwrap();
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), finishing).await;
-    tokio::time::sleep(Duration::from_secs(9)).await;
+    let order = wait_steer_effective(&service, "第二条引导").await;
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while !service
+            .conversation(THREAD_ID)
+            .await
+            .unwrap()
+            .pending_steering_records
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("文件恢复核对生效后全部待生效引导记录应收敛清空");
     let conv = service.conversation(THREAD_ID).await.unwrap();
-    let order = steer_order(&conv.turns.to_vec());
-    let queue: Vec<String> = conv
-        .remote_queue
-        .messages
-        .iter()
-        .map(|m| format!("{}:{}", m.id, m.state))
-        .collect();
+    let queue = format_remote_queue_entries(&conv);
     assert!(
         queue.is_empty(),
         "文件恢复核对生效后引导不得残留在排队区：{queue:?}"
@@ -2220,6 +2332,9 @@ async fn turn_end_unreadable_recovers_after_transcript_returns(
     order
 }
 
+// Unix 建议锁不阻止常规 File::open 读取，强制共享排他占锁恢复用例仅在 Windows 运行；
+// 跨平台不可读恢复边界由下方 turn_end_unreadable_missing_{split,whole} 覆盖。
+#[cfg(windows)]
 #[tokio::test]
 async fn turn_end_unreadable_locked_split() {
     // 防止首轮第一条引导已生效、收尾时记录文件被独占占锁导致第二条引导无法自行恢复。
@@ -2230,6 +2345,7 @@ async fn turn_end_unreadable_locked_split() {
     );
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn turn_end_unreadable_locked_whole() {
     // 防止首轮两条待生效引导在收尾时记录文件被独占占锁导致无法自行恢复。
@@ -2296,8 +2412,7 @@ async fn fresh_turn_without_confirmed_input_or_output_treats_missing_transcript_
 /// 不得立刻标成队列 `unknown`（待核对）结束确认，而应转交后台持续重试；文件恢复后自动核对并退回排队区标已暂停。
 #[tokio::test]
 async fn r5_unaccepted_steering_missing_transcript_retries_in_background_instead_of_suspected() {
-    let (_dir, service, auth, runtime, path) = fixture(false).await;
-    service.set_steering_recheck_interval(Duration::from_millis(20));
+    let (_dir, service, auth, runtime, path) = fixture_with_fast_recheck().await;
     {
         let mut saved = service.saved.lock().await;
         let conv = saved.conversations.get_mut(THREAD_ID).unwrap();

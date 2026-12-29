@@ -4178,6 +4178,31 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
   const disk = new Map();
   const sessionDisk = createMemoryStorageLike();
   const timers = [];
+  const timerWaiters = [];
+  const notifyTimerWaiters = handle => {
+    for (let i = timerWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = timerWaiters[i];
+      if (waiter.predicate(handle)) {
+        clearTimeout(waiter.timeoutId);
+        timerWaiters.splice(i, 1);
+        waiter.resolve(handle);
+      }
+    }
+  };
+  const waitForTimer = (predicate, timeoutMs = 2_000) => {
+    const existing = timers.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const waiter = { predicate, resolve, timeoutId: null };
+      waiter.timeoutId = setTimeout(() => {
+        const idx = timerWaiters.indexOf(waiter);
+        if (idx >= 0) timerWaiters.splice(idx, 1);
+        reject(new Error(`等待定时器注册超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      waiter.timeoutId.unref?.();
+      timerWaiters.push(waiter);
+    });
+  };
   const notices = [];
   const receiptEvents = [];
   const clearedUnreads = [];
@@ -4218,6 +4243,7 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
     setTimer: (cb, ms) => {
       const handle = { id: timers.length + 1, ms, cb, cleared: false };
       timers.push(handle);
+      notifyTimerWaiters(handle);
       return handle;
     },
     clearTimer: handle => {
@@ -4266,6 +4292,7 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
     disk,
     sessionDisk,
     timers,
+    waitForTimer,
     notices,
     receiptEvents,
     clearedUnreads,
@@ -9686,16 +9713,26 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   assert.equal(unsupportedCtrl.getSnapshot().error, "当前服务不支持共享设置，请更新服务后修改。");
 
   // 3) Android 容器 initializeLegacy 迁移通知设置 & synchronizeNativeNotifications 同步与错误提示
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+  const waitWithTimeout = waitPromiseWithTimeout;
+
   const androidDisk = makeRuntimeP1Storage();
   const androidNotices = [];
   const androidPosts = [];
   const nativeApplied = [];
+  const androidInFlight = [];
+  const androidPostDeferred = Promise.withResolvers();
+  const androidReadyDeferred = Promise.withResolvers();
+  const nativeAppliedDeferred = Promise.withResolvers();
   let nativeCurrent = { enabled: true, approval: true, question: false, completed: true, failed: false };
   const androidCtrl = sharedMod.createSharedSettingsController({
     transport: {
       request: async (_path, opts) => {
         if (opts?.method === "POST") {
           androidPosts.push(opts.body);
+          androidPostDeferred.resolve();
           return {
             ok: true,
             snapshot: makeValidSharedSnapshot({
@@ -9719,22 +9756,39 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
     isSupported: () => true,
     storage: androidDisk,
     isAndroidContainer: () => true,
-    getAndroidNotificationSettings: async () => ({ supported: true, settings: { ...nativeCurrent } }),
-    setAndroidNotificationSettings: async next => {
-      nativeCurrent = { ...next };
-      nativeApplied.push({ ...next });
+    getAndroidNotificationSettings: () => {
+      const p = Promise.resolve({ supported: true, settings: { ...nativeCurrent } });
+      androidInFlight.push(p);
+      return p;
+    },
+    setAndroidNotificationSettings: next => {
+      const p = Promise.resolve().then(() => {
+        nativeCurrent = { ...next };
+        nativeApplied.push({ ...next });
+        nativeAppliedDeferred.resolve();
+      });
+      androidInFlight.push(p);
+      return p;
     },
     onNotice: (message, isError) => androidNotices.push({ message, isError }),
   });
+  const unsubAndroidReady = androidCtrl.subscribe(() => {
+    if (androidCtrl.getSnapshot().notificationsReady) androidReadyDeferred.resolve();
+  });
   androidCtrl.applySessionSnapshot({ scope: "s-and", snapshot: makeValidSharedSnapshot(), supported: true });
-  await new Promise(r => setTimeout(r, 20));
+  await waitWithTimeout(Promise.all([androidPostDeferred.promise, androidReadyDeferred.promise]), "Android 通知迁移完成");
+  await Promise.allSettled(androidInFlight);
+  await flushMicrotasks();
+  unsubAndroidReady();
   assert.equal(androidPosts.length, 1);
   assert.equal(androidPosts[0].operation, "initialize");
   assert.deepEqual(androidPosts[0].patch.notifications, { enabled: true, approval: true, question: false, completed: true, failed: false });
   assert.equal(androidDisk.getItem("elves-legacy-settings-migrated:s-and"), "1");
   // 跨端更新通知设置后应自动同步到 Android 原生壳
   await androidCtrl.refreshSharedSettings(true);
-  await new Promise(r => setTimeout(r, 20));
+  await waitWithTimeout(nativeAppliedDeferred.promise, "Android 原生通知同步完成");
+  await Promise.allSettled(androidInFlight);
+  await flushMicrotasks();
   assert.equal(nativeApplied.length, 1);
   assert.equal(nativeApplied[0].enabled, false);
   assert.deepEqual(androidNotices, []);
@@ -9742,6 +9796,10 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   // Android 读取通知迁移失败静默处理且不写完成标记，待下次启动重试
   const failDisk = makeRuntimeP1Storage();
   const failNotices = [];
+  const failInFlight = [];
+  const failReadyDeferred = Promise.withResolvers();
+  const failSyncReadDeferred = Promise.withResolvers();
+  let failReadCount = 0;
   const failCtrl = sharedMod.createSharedSettingsController({
     transport: { request: async () => ({ ok: true, snapshot: makeValidSharedSnapshot() }) },
     isConnected: () => true,
@@ -9749,24 +9807,51 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
     isSupported: () => true,
     storage: failDisk,
     isAndroidContainer: () => true,
-    getAndroidNotificationSettings: async () => {
-      throw new Error("桥超时");
+    getAndroidNotificationSettings: () => {
+      failReadCount += 1;
+      const p = Promise.reject(new Error("桥超时"));
+      failInFlight.push(p);
+      // initializeLegacy 失败后仍会触发一次后台 synchronizeNativeNotifications 读取，两次均收敛后再断言静默无提示
+      if (failReadCount >= 2) failSyncReadDeferred.resolve();
+      return p;
     },
-    setAndroidNotificationSettings: async () => {
-      throw new Error("写入失败");
+    setAndroidNotificationSettings: () => {
+      const p = Promise.reject(new Error("写入失败"));
+      failInFlight.push(p);
+      return p;
     },
     onNotice: (message, isError) => failNotices.push({ message, isError }),
   });
+  const unsubFailReady = failCtrl.subscribe(() => {
+    if (failCtrl.getSnapshot().notificationsReady) failReadyDeferred.resolve();
+  });
   failCtrl.applySessionSnapshot({ scope: "s-and-fail", snapshot: makeValidSharedSnapshot(), supported: true });
-  await new Promise(r => setTimeout(r, 20));
+  await waitWithTimeout(Promise.all([failReadyDeferred.promise, failSyncReadDeferred.promise]), "Android 迁移失败与后台同步静默收敛");
+  await Promise.allSettled(failInFlight);
+  await flushMicrotasks();
+  unsubFailReady();
   assert.deepEqual(failNotices, [], "后台迁移读取失败须静默处理，不弹强提示");
   assert.equal(failDisk.getItem("elves-legacy-settings-migrated:s-and-fail"), null, "迁移失败不得写入迁移完成标记");
 
   // 4) settings/changed instanceRevision 连续性：连续事件保留 modelCatalogChanged/skillCatalogChanged=false；跳号退回全量刷新
   let nextRemoteSnap = makeValidSharedSnapshot({ revision: 2, instanceRevision: 2 });
   const eventsSeen = [];
+  const revRequests = [];
+  const revEventWaiters = [];
+  const waitForInstanceEvents = count => {
+    if (eventsSeen.length >= count) return Promise.resolve();
+    return new Promise(resolve => {
+      revEventWaiters.push({ count, resolve });
+    });
+  };
   const revCtrl = sharedMod.createSharedSettingsController({
-    transport: { request: async () => ({ ok: true, snapshot: nextRemoteSnap }) },
+    transport: {
+      request: () => {
+        const p = Promise.resolve({ ok: true, snapshot: nextRemoteSnap });
+        revRequests.push(p);
+        return p;
+      },
+    },
     isConnected: () => true,
     isReadOnly: () => false,
     isSupported: () => true,
@@ -9774,11 +9859,21 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   });
   revCtrl.applySessionSnapshot({ scope: "s-rev", snapshot: makeValidSharedSnapshot({ revision: 1, instanceRevision: 1 }), supported: true });
   revCtrl.subscribe(ev => {
-    if (ev.instance) eventsSeen.push(ev);
+    if (ev.instance) {
+      eventsSeen.push(ev);
+      for (let i = revEventWaiters.length - 1; i >= 0; i -= 1) {
+        if (eventsSeen.length >= revEventWaiters[i].count) {
+          const [waiter] = revEventWaiters.splice(i, 1);
+          waiter.resolve();
+        }
+      }
+    }
   });
   // 连续版本 1 -> 2：保留布尔标记与 instanceId
   revCtrl.handleSettingsEvent({ kind: "instance", instanceId: "claude:local", instanceRevision: 2, modelCatalogChanged: false, skillCatalogChanged: false });
-  await new Promise(r => setTimeout(r, 20));
+  await waitWithTimeout(waitForInstanceEvents(1), "连续 instanceRevision=2 事件投递");
+  await Promise.allSettled(revRequests);
+  await flushMicrotasks();
   assert.equal(eventsSeen.length, 1);
   assert.equal(eventsSeen[0].instanceId, "claude:local");
   assert.equal(eventsSeen[0].modelCatalogChanged, false);
@@ -9786,7 +9881,9 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   // 跳号 2 -> 4（漏事件）：清空 instanceId 并退回全量刷新
   nextRemoteSnap = makeValidSharedSnapshot({ revision: 3, instanceRevision: 4 });
   revCtrl.handleSettingsEvent({ kind: "instance", instanceId: "claude:local", instanceRevision: 4, modelCatalogChanged: false, skillCatalogChanged: false });
-  await new Promise(r => setTimeout(r, 20));
+  await waitWithTimeout(waitForInstanceEvents(2), "跳号 instanceRevision=4 事件投递");
+  await Promise.allSettled(revRequests);
+  await flushMicrotasks();
   assert.equal(eventsSeen.length, 2);
   assert.equal(eventsSeen[1].instanceId, undefined, "漏事件跳号必须清除 changedInstance 退回全量刷新");
   assert.notEqual(eventsSeen[1].modelCatalogChanged, false, "漏事件跳号不得跳过模型目录刷新");
@@ -11308,15 +11405,31 @@ test("LP-0664：Antigravity 技能目录读取与缓存命中按实例隔离同�
     data: [{ name: "legacy-wf", path: "antigravity-skill:legacy-wf", command: "legacy-wf", backend: "antigravity" }],
     nativeCapabilities: { fork: true, side: true },
   };
-  await controller.loadSkills({ backend: "antigravity", instanceId: "agy:3", threadId: agyTid2, cwd: "/repo/agy664-legacy" });
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(netReqs.length, reqsBeforeProbe + 1, "旧磁盘缓存缺 forkHistory 且未 forkHistoryProbed 须触发一次后台补探");
-  assert.equal(live.getState().byThreadId[agyTid2]?.thread?.capabilities?.forkThread, true, "磁盘缓存与补探的 fork:true 须同步到主会话");
-  const reqsAfterProbe = netReqs.length;
-  await controller.loadSkills({ backend: "antigravity", instanceId: "agy:3", threadId: agyTid2, cwd: "/repo/agy664-legacy" });
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(netReqs.length, reqsAfterProbe, "补探记录 forkHistoryProbed:true 后不得反复探测");
-  controller.dispose();
+  const probeDone = Promise.withResolvers();
+  const liveSynced = Promise.withResolvers();
+  const checkLiveForkReady = () => {
+    if (live.getState().byThreadId[agyTid2]?.thread?.capabilities?.forkThread === true) liveSynced.resolve();
+  };
+  const unsubLiveProbe = live.subscribe(checkLiveForkReady);
+  const unsubSkillProbe = controller.subscribeSkillCatalog(ev => {
+    if (ev.scopeKey === legacyKey && ev.snapshot?.forkHistoryProbed === true) probeDone.resolve(ev);
+  });
+  try {
+    await controller.loadSkills({ backend: "antigravity", instanceId: "agy:3", threadId: agyTid2, cwd: "/repo/agy664-legacy" });
+    checkLiveForkReady();
+    await waitPromiseWithTimeout(Promise.all([probeDone.promise, liveSynced.promise]), "旧缓存后台补探完成并同步主会话能力");
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert.equal(netReqs.length, reqsBeforeProbe + 1, "旧磁盘缓存缺 forkHistory 且未 forkHistoryProbed 须触发一次后台补探");
+    assert.equal(live.getState().byThreadId[agyTid2]?.thread?.capabilities?.forkThread, true, "磁盘缓存与补探的 fork:true 须同步到主会话");
+    const reqsAfterProbe = netReqs.length;
+    await controller.loadSkills({ backend: "antigravity", instanceId: "agy:3", threadId: agyTid2, cwd: "/repo/agy664-legacy" });
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    assert.equal(netReqs.length, reqsAfterProbe, "补探记录 forkHistoryProbed:true 后不得反复探测");
+  } finally {
+    unsubLiveProbe();
+    unsubSkillProbe();
+    controller.dispose();
+  }
 });
 
 /* ============================================================================
@@ -11346,6 +11459,64 @@ test.after(async () => {
     sharedSweepSsrServer = null;
   }
 });
+
+function waitPromiseWithTimeout(promise, label, timeoutMs = 2_000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`等待 ${label} 超时 (${timeoutMs}ms)`)), timeoutMs);
+    timer.unref?.();
+    Promise.resolve(promise).then(
+      val => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function createEditValidationInputBase(overrides) {
+  return {
+    quotes: [],
+    inlineQuotes: [],
+    busy: false,
+    stopping: false,
+    hasPending: false,
+    submitting: false,
+    onboardingLaunching: false,
+    readOnly: false,
+    sentMessageEditAllowed: true,
+    connected: true,
+    compactionLocked: false,
+    isActiveThread: false,
+    stale: false,
+    messageEditHistory: true,
+    quotedReferencesSupported: true,
+    messageEditModelSettingsSupported: false,
+    ...overrides,
+  };
+}
+
+const SWEEP_EMPTY_DRAFT_FIELDS = Object.freeze({
+  fileMentions: [],
+  skills: [],
+  inlineQuotes: [],
+  quotes: [],
+  attachments: [],
+  goalMode: false,
+  scheduledAtMs: null,
+});
+
+async function loadSweepComposerModules() {
+  const server = await getSweepSsrServer();
+  const [composerCtrlMod, composerModelMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/runtime/composerController.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/composerModel.ts"),
+  ]);
+  return { server, composerCtrlMod, composerModelMod, emptyDraft: SWEEP_EMPTY_DRAFT_FIELDS };
+}
 
 function resetSweepSessionStore() {
   sessionStoreMod.useSessionStore.getState().reset();
@@ -11476,7 +11647,7 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
     onClearEdit,
     onNotice,
   }) => ({
-    validationInput: {
+    validationInput: createEditValidationInputBase({
       threadId: "claude-reverted-fail",
       selectedThreadId: "claude-reverted-fail",
       turnId: "last-turn",
@@ -11484,23 +11655,7 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
       backend: "claude",
       text,
       originalText: "旧问题",
-      quotes: [],
-      inlineQuotes: [],
-      busy: false,
-      stopping: false,
-      hasPending: false,
-      submitting: false,
-      onboardingLaunching: false,
-      readOnly: false,
-      sentMessageEditAllowed: true,
-      connected: true,
-      compactionLocked: false,
-      isActiveThread: false,
-      stale: false,
-      messageEditHistory: true,
-      quotedReferencesSupported: true,
-      messageEditModelSettingsSupported: false,
-    },
+    }),
     submitMessageEdit: async () => ({
       status: "failed",
       receiptId,
@@ -14454,19 +14609,8 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
 });
 
 test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删发送后新编辑、他页草稿或受旧异步写入回填", async () => {
-  const server = await getSweepSsrServer();
-  const composerCtrlMod = await server.ssrLoadModule("/src/workspace/runtime/composerController.ts");
-  const composerModelMod = await server.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
-  const emptyDraft = {
-    fileMentions: [],
-    skills: [],
-    inlineQuotes: [],
-    quotes: [],
-    attachments: [],
-    goalMode: false,
-    scheduledAtMs: null,
-  };
-  const makeComposerFixture = ({ callImpl, backing }) => {
+  const { composerCtrlMod, composerModelMod, emptyDraft } = await loadSweepComposerModules();
+  const makeComposerFixture = ({ callImpl, backing, now }) => {
     const sessionStore = resetSweepSessionStore();
     sessionStore.setState({ selectedThreadId: "t-a", connected: true, readOnly: false, deviceId: "dev-draft-fix" });
     const live = createThreadLiveStore();
@@ -14483,6 +14627,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
           return () => `df-${++seq}`;
         })(),
         isReadOnly: () => false,
+        ...(now ? { now } : {}),
       },
       sessionStore,
       threadLiveStore: live,
@@ -14492,10 +14637,12 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
     });
     return { sessionStore, live, receipt, composer };
   };
-  const makeDeferredSendFixture = () => {
+  const makeDeferredSendFixture = ({ now } = {}) => {
     const disk = new Map();
     let resolveSend;
+    const sendStarted = Promise.withResolvers();
     const fx = makeComposerFixture({
+      now,
       backing: {
         get: k => disk.get(k) ?? null,
         peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
@@ -14506,17 +14653,24 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         if (reqPath === "/api/action/send") {
           return await new Promise(resolve => {
             resolveSend = resolve;
+            sendStarted.resolve();
           });
         }
         return { state: "completed", result: { ok: true } };
       },
     });
-    return { disk, fx, resolve: payload => resolveSend(payload), hasResolve: () => typeof resolveSend === "function" };
+    return {
+      disk,
+      fx,
+      resolve: payload => resolveSend(payload),
+      hasResolve: () => typeof resolveSend === "function",
+      waitForSendStarted: () => sendStarted.promise,
+    };
   };
 
   // 1) 截图精确场景：自动保存旧快照（少最后一个“等”）-> 300ms 内补齐并点击发送 -> 立即切去 t-b -> 回包完成 -> t-a 磁盘与缓存均已清空
   {
-    const { fx, resolve, hasResolve } = makeDeferredSendFixture();
+    const { fx, resolve, hasResolve, waitForSendStarted } = makeDeferredSendFixture();
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "n1在扩展几个以为调整去入场的时间等" });
       const sendP = fx.composer.submitMessage({
@@ -14527,7 +14681,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         instanceId: "antigravity:local",
         draft: { ...emptyDraft, text: "n1在扩展几个以为调整去入场的时间等等" },
       });
-      await new Promise(r => setTimeout(r, 10));
+      await waitForSendStarted();
       fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "t-b", connected: true, deviceId: "dev-draft-fix" });
       assert.equal(hasResolve(), true, "发送请求应已发出");
       resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-1", deliveryState: "accepted" } });
@@ -14542,7 +14696,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
 
   // 2) 同标签发送后新编辑须保留
   {
-    const { fx, resolve } = makeDeferredSendFixture();
+    const { fx, resolve, waitForSendStarted } = makeDeferredSendFixture();
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "旧快照" });
       const sendP = fx.composer.submitMessage({
@@ -14553,7 +14707,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         instanceId: "antigravity:local",
         draft: { ...emptyDraft, text: "旧快照补全" },
       });
-      await new Promise(r => setTimeout(r, 10));
+      await waitForSendStarted();
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "发送后新输入草稿" });
       resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-2", deliveryState: "accepted" } });
       await sendP;
@@ -14565,15 +14719,19 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
 
   // 3) 他页写入的新草稿（含发送开始前已落盘的他页稿）须保留
   {
-    const { disk, fx, resolve } = makeDeferredSendFixture();
+    const origDateNow = Date.now;
+    let fakeNow = 1_765_000_000_000;
+    Date.now = () => fakeNow;
+    const { disk, fx, resolve, waitForSendStarted } = makeDeferredSendFixture({ now: () => fakeNow });
     try {
       await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "本页旧快照" });
+      fakeNow += 50;
       const otherTabRecord = {
         ...emptyDraft,
         text: "另一标签页的新草稿",
         key: "t-a",
         scope: "scope-draft-fix",
-        updatedAtMs: Date.now() + 50,
+        updatedAtMs: fakeNow,
       };
       disk.set("elves:drafts:v2:draft:scope-draft-fix:t-a", JSON.stringify(otherTabRecord));
       const sendP = fx.composer.submitMessage({
@@ -14584,11 +14742,12 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
         instanceId: "antigravity:local",
         draft: { ...emptyDraft, text: "本页发送文本" },
       });
-      await new Promise(r => setTimeout(r, 10));
+      await waitForSendStarted();
       resolve({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-3", deliveryState: "accepted" } });
       await sendP;
       assert.equal((await fx.composer.loadDraft("t-a"))?.text, "另一标签页的新草稿", "他页已写入的草稿绝不得被本页发送回执误删");
     } finally {
+      Date.now = origDateNow;
       fx.composer.dispose();
     }
   }
@@ -14680,18 +14839,7 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
 });
 
 test("草稿自动保存防抖支持 maxWait、IME 组词挂起、失焦/发送强冲刷及跨刷新基线与外部同步采样", async () => {
-  const server = await getSweepSsrServer();
-  const composerCtrlMod = await server.ssrLoadModule("/src/workspace/runtime/composerController.ts");
-  const composerModelMod = await server.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
-  const emptyDraft = {
-    fileMentions: [],
-    skills: [],
-    inlineQuotes: [],
-    quotes: [],
-    attachments: [],
-    goalMode: false,
-    scheduledAtMs: null,
-  };
+  const { composerCtrlMod, composerModelMod, emptyDraft } = await loadSweepComposerModules();
 
   // 1) createDebouncedDraftSaver：300ms 防抖、1000ms maxWait、IME 组词挂起与强制 flush
   {
@@ -14999,13 +15147,11 @@ test("在途 5s 旁路快探（下行黑洞早结案 / 双次快速 404 半开�
       },
     });
 
-    await new Promise(r => setTimeout(r, 15));
-    const firstProbe = fxA.timers.find(t => !t.cleared && t.ms === 5_000);
+    const firstProbe = await fxA.waitForTimer(t => !t.cleared && t.ms === 5_000);
     assert.ok(firstProbe, "小载荷发送须挂载 5 秒旁路回执快探");
     firstProbe.cb();
-    await new Promise(r => setTimeout(r, 15));
 
-    const secondProbe = fxA.timers.find(t => t !== firstProbe && !t.cleared && t.ms >= 1_500 && t.ms <= 3_000);
+    const secondProbe = await fxA.waitForTimer(t => t !== firstProbe && !t.cleared && t.ms >= 1_500 && t.ms <= 3_000);
     assert.ok(secondProbe, "首次快速 404 后须挂载二次确认探测");
     secondProbe.cb();
 
@@ -15070,8 +15216,7 @@ test("在途 5s 旁路快探（下行黑洞早结案 / 双次快速 404 半开�
         scheduledAtMs: null,
       },
     });
-    await new Promise(r => setTimeout(r, 15));
-    const probeB = fxB.timers.find(t => !t.cleared && t.ms === 5_000);
+    const probeB = await fxB.waitForTimer(t => !t.cleared && t.ms === 5_000);
     assert.ok(probeB);
     probeB.cb();
     const outcomeB = await submitTaskB;
@@ -15697,7 +15842,7 @@ test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位�
 
     const runSubmit = () =>
       executeMainMessageEditSubmit({
-        validationInput: {
+        validationInput: createEditValidationInputBase({
           threadId,
           selectedThreadId: threadId,
           turnId: inlineOp.editTurnId,
@@ -15705,23 +15850,8 @@ test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位�
           backend,
           text: editDraftText,
           originalText: inlineOp.editOriginalText,
-          quotes: [],
-          inlineQuotes: [],
-          busy: false,
-          stopping: false,
-          hasPending: false,
-          submitting: false,
-          onboardingLaunching: false,
-          readOnly: false,
-          sentMessageEditAllowed: true,
-          connected: true,
-          compactionLocked: false,
-          isActiveThread: false,
-          stale: false,
           messageEditHistory: backend !== "antigravity",
-          quotedReferencesSupported: true,
-          messageEditModelSettingsSupported: false,
-        },
+        }),
         submitMessageEdit: payload => conv.submitMessageEdit(payload),
         clearUnread: () => {},
         reloadThread: async tid => {

@@ -233,48 +233,6 @@ function TranscriptInvariantsApp() {
     motionPendingRef.current = false;
   }, []);
 
-  const openReaderAnimated = useCallback(
-    (widthPx: number) => {
-      clearTransitionTimer();
-      setReaderWidth(widthPx);
-      setReaderClosing(false);
-      setReaderEntering(true);
-      setReaderOpen(false);
-      requestAnimationFrame(() => {
-        // 强制应用初始 0px 状态再启动 220ms 真实轨道过渡
-        void workspaceRef.current?.offsetWidth;
-        setReaderOpen(true);
-        transitionTimerRef.current = window.setTimeout(() => {
-          setReaderEntering(false);
-          transitionTimerRef.current = null;
-        }, 320);
-      });
-    },
-    [clearTransitionTimer],
-  );
-
-  const closeReaderAnimated = useCallback(() => {
-    clearTransitionTimer();
-    setReaderEntering(false);
-    setReaderClosing(true);
-    transitionTimerRef.current = window.setTimeout(() => {
-      setReaderOpen(false);
-      setReaderClosing(false);
-      transitionTimerRef.current = null;
-    }, 260);
-  }, [clearTransitionTimer]);
-
-  const setReaderImmediate = useCallback(
-    (open: boolean, widthPx?: number) => {
-      clearTransitionTimer();
-      if (typeof widthPx === "number") setReaderWidth(widthPx);
-      setReaderEntering(false);
-      setReaderClosing(false);
-      setReaderOpen(open);
-    },
-    [clearTransitionTimer],
-  );
-
   const waitTrackTransitionEnd = useCallback(
     (propertyName: string, fallbackMs: number, onDone: () => void, isSettled?: () => boolean) => {
       const ws = workspaceRef.current;
@@ -327,6 +285,58 @@ function TranscriptInvariantsApp() {
     const raw = workspaceRef.current ? window.getComputedStyle(workspaceRef.current).getPropertyValue(propertyName) : "";
     return parseFloat(raw) || 0;
   }, []);
+
+  const openReaderAnimated = useCallback(
+    (widthPx: number) => {
+      clearTransitionTimer();
+      motionPendingRef.current = true;
+      setReaderWidth(widthPx);
+      setReaderClosing(false);
+      setReaderEntering(true);
+      setReaderOpen(false);
+      requestAnimationFrame(() => {
+        // 强制应用初始 0px 状态再启动 220ms 真实轨道过渡
+        void workspaceRef.current?.offsetWidth;
+        setReaderOpen(true);
+        waitTrackTransitionEnd(
+          "--workspace-reader-track",
+          320,
+          () => {
+            setReaderEntering(false);
+          },
+          () => Math.abs(readTrackPx("--workspace-reader-track") - widthPx) <= 1,
+        );
+      });
+    },
+    [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd],
+  );
+
+  const closeReaderAnimated = useCallback(() => {
+    clearTransitionTimer();
+    motionPendingRef.current = true;
+    setReaderEntering(false);
+    setReaderClosing(true);
+    waitTrackTransitionEnd(
+      "--workspace-reader-track",
+      260,
+      () => {
+        setReaderOpen(false);
+        setReaderClosing(false);
+      },
+      () => readTrackPx("--workspace-reader-track") <= 0.5,
+    );
+  }, [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd]);
+
+  const setReaderImmediate = useCallback(
+    (open: boolean, widthPx?: number) => {
+      clearTransitionTimer();
+      if (typeof widthPx === "number") setReaderWidth(widthPx);
+      setReaderEntering(false);
+      setReaderClosing(false);
+      setReaderOpen(open);
+    },
+    [clearTransitionTimer],
+  );
 
   const openReaderWithOrchestrator = useCallback(
     (widthPx: number) => {
@@ -1027,10 +1037,21 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
       }
     });
 
+    const waitFrames = async count => {
+      await cdp.eval(
+        `new Promise(resolve => { let n = ${count}; const step = () => { if (--n <= 0) resolve(true); else requestAnimationFrame(step); }; requestAnimationFrame(step); })`,
+      );
+    };
+
     await cdp.navigateAndWaitLoad(`${server.baseUrl}/__t1-transcript-layout.html`);
     await waitForPageCondition(cdp, `document.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]').length >= 6`, { timeoutMs: 8000 });
-    // 等待延迟 300ms 首屏图片完成，确保进入场景前首屏处于稳态
-    await new Promise(resolve => setTimeout(resolve, 450));
+    // 等待已挂载首屏图片加载完成，确保进入场景前首屏处于稳态
+    await waitForPageCondition(
+      cdp,
+      `Array.from(document.querySelectorAll('[data-role="virtual-transcript-list"] img')).every(img => img.complete && img.naturalWidth > 0)`,
+      { timeoutMs: 8000 },
+    );
+    await waitFrames(2);
     await cdp.eval(INSTALL_PROBE_EXPR);
 
     const setViewport = async (width, height) => {
@@ -1040,13 +1061,8 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
         deviceScaleFactor: 1,
         mobile: false,
       });
-      await new Promise(resolve => setTimeout(resolve, 120));
-    };
-
-    const waitFrames = async count => {
-      await cdp.eval(
-        `new Promise(resolve => { let n = ${count}; const step = () => { if (--n <= 0) resolve(true); else requestAnimationFrame(step); }; requestAnimationFrame(step); })`,
-      );
+      await waitForPageCondition(cdp, `window.innerWidth === ${width} && window.innerHeight === ${height}`, { timeoutMs: 4000 });
+      await waitFrames(2);
     };
 
     const prepareMode = async mode => {
@@ -1139,7 +1155,7 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
         await waitForPageCondition(cdp, `!window.__t1.isMotionPending()`, { timeoutMs: 4000 });
       } else {
         await cdp.eval(action === "open" ? `window.__t1.openReaderAnimated(${panelWidth})` : `window.__t1.closeReaderAnimated()`);
-        await new Promise(resolve => setTimeout(resolve, 680));
+        await waitForPageCondition(cdp, `!window.__t1.isMotionPending()`, { timeoutMs: 4000, intervalMs: 60 });
       }
       await waitFrames(4);
       const report = await cdp.eval(`window.__t1Probe.stop()`);

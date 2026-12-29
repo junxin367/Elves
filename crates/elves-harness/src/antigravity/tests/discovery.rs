@@ -3,6 +3,74 @@
 use super::super::*;
 use super::helpers::*;
 
+fn assert_permission_settings_event(
+    ag: &Antigravity,
+    thread_id: &str,
+    instance_id: &str,
+    expected_mode: &str,
+    expected_revision: u64,
+) {
+    let events = ag.published_events.lock().unwrap();
+    let params = &events
+        .iter()
+        .find(|ev| {
+            ev["method"] == "thread/settings/updated" && ev["params"]["threadId"] == thread_id
+        })
+        .expect("setPermissions 必须广播 thread/settings/updated 事件")["params"];
+    assert_eq!(params["instanceId"], instance_id);
+    assert_eq!(params["permissionMode"], expected_mode);
+    assert_eq!(params["permissionRevision"], expected_revision);
+    assert_eq!(params["appliesTo"], "immediate");
+    assert_eq!(params["permissionPending"], false);
+    assert_eq!(params["nativeSettings"]["permissionMode"], expected_mode);
+}
+
+fn assert_sidebar_rate_limit_error_row(row: &Value) {
+    assert_eq!(
+        (
+            row["lastTurnOutcome"]["status"].as_str(),
+            row["lastTurnOutcome"]["kind"].as_str(),
+            row["priority"]["attentionState"].as_str(),
+            row["priority"]["error"].as_bool(),
+        ),
+        (Some("failed"), Some("rateLimit"), Some("error"), Some(true))
+    );
+}
+
+fn build_local_and_wsl_environments(distro: &str) -> Vec<crate::preferences::Environment> {
+    vec![
+        test_environment("local", "本机", "", "", "C:\\Users\\junes"),
+        test_environment(
+            &format!("wsl:{distro}"),
+            &format!("WSL · {distro}"),
+            distro,
+            "junes",
+            "/home/junes",
+        ),
+    ]
+}
+
+fn open_conversation_summaries_db(db_path: &std::path::Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let ddl = [
+        "conversation_id TEXT PRIMARY KEY",
+        "title TEXT NOT NULL DEFAULT ''",
+        "preview TEXT NOT NULL DEFAULT ''",
+        "step_count INTEGER NOT NULL DEFAULT 0",
+        "last_modified_time DATETIME NOT NULL",
+        "workspace_uris TEXT NOT NULL DEFAULT ''",
+        "parent_conversation_id TEXT NOT NULL DEFAULT ''",
+        "nesting_depth INTEGER NOT NULL DEFAULT 0",
+        "killed NUMERIC NOT NULL DEFAULT 0",
+        "app_data_dir TEXT NOT NULL DEFAULT ''",
+        "raw_summary BLOB",
+    ]
+    .join(", ");
+    conn.execute_batch(&format!("CREATE TABLE conversation_summaries ({ddl});"))
+        .unwrap();
+    conn
+}
+
 #[test]
 fn agy_discovery_reuses_edited_identity_without_reimporting_or_resetting_state() {
     let config = EnvConfig::default();
@@ -727,13 +795,14 @@ async fn live_real_agy_acp_local_and_wsl_smoke() {
 
 #[tokio::test]
 async fn set_permissions_response_includes_instance_id_and_applies_to() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, auth) = crate::tests::service_dispatch_fixture().await;
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
     let id = "antigravity-perm-test-1";
     let cfg = default_local_env_config();
     {
         let mut conv = test_conversation(id, "perm-test-1", cfg.clone());
-        conv.cwd = r"C:\work".into();
+        conv.cwd = dir.path().to_string_lossy().into_owned();
         conv.title = "Perm Test".into();
         conv.available_modes = vec![
             "default".into(),
@@ -743,17 +812,86 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
         ];
         conv.local_projection_version = 0;
         conv.edit_history_head = "agy-head-0".into();
-        ag.saved.lock().await.conversations.insert(id.into(), conv);
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(id.into(), conv);
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
     }
-    let detail = ag.detail_authorized(id, None).await.unwrap();
+
+    ag.published_events.lock().unwrap().clear();
+    let res = ag
+        .command(
+            "setPermissions",
+            &json!({ "threadId": id, "permissionMode": "auto" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["threadId"], id);
+    assert_eq!(res["instanceId"], "antigravity:local");
+    assert_eq!(res["permissionMode"], "auto");
+    assert_eq!(res["permissionRevision"], 1);
+    assert_eq!(res["appliesTo"], "immediate");
+    assert_eq!(res["permissionPending"], false);
+    assert!(res["pendingReason"].is_null());
+    assert_eq!(res["nativeSettings"]["permissionMode"], "auto");
+    assert!(res["nativeSettings"]["changes"]["permissionMode"].is_null());
+
+    assert_permission_settings_event(&ag, id, "antigravity:local", "auto", 1);
+
+    // 校验读写往返一致性：写接口回执与后续 detail_authorized 读取结果必须完全一致。
+    let detail = ag.detail_authorized(id, Some(&auth)).await.unwrap();
     assert_eq!(detail["thread"]["instanceId"], "antigravity:local");
     assert_eq!(detail["thread"]["capabilities"]["compact"], true);
-    assert_eq!(detail["thread"]["permissionMode"], "default");
+    assert_eq!(detail["thread"]["permissionMode"], "auto");
+    assert_eq!(detail["thread"]["permissionRevision"], 1);
+    assert_eq!(detail["thread"]["nativeSettings"]["permissionMode"], "auto");
     assert_eq!(
         detail["thread"]["permissionModes"],
         json!(["default", "accept-edits", "auto", "bypassPermissions"])
     );
     assert_eq!(cfg.instance_id(), "antigravity:local");
+
+    // 再次切换到无限制模式（空闲无活跃宿主时立即生效并递增 revision）
+    let bypass_res = ag
+        .command(
+            "setPermissions",
+            &json!({ "threadId": id, "permissionMode": "bypassPermissions" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bypass_res["instanceId"], "antigravity:local");
+    assert_eq!(bypass_res["permissionMode"], "bypassPermissions");
+    assert_eq!(bypass_res["permissionRevision"], 2);
+    assert_eq!(bypass_res["appliesTo"], "immediate");
+    assert_eq!(bypass_res["permissionPending"], false);
+    assert_eq!(
+        bypass_res["nativeSettings"]["permissionMode"],
+        "bypassPermissions"
+    );
+
+    // 非法权限模式必须返回 400 且不得覆盖已落盘的权限模式与 revision
+    let invalid_err = ag
+        .command(
+            "setPermissions",
+            &json!({ "threadId": id, "permissionMode": "plan" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_api_status(&invalid_err, 400, "Antigravity 必须拒绝非法权限模式 plan");
+
+    let detail_after = ag.detail_authorized(id, Some(&auth)).await.unwrap();
+    assert_eq!(
+        detail_after["thread"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(detail_after["thread"]["permissionRevision"], 2);
+    assert_eq!(
+        detail_after["thread"]["nativeSettings"]["permissionMode"],
+        "bypassPermissions"
+    );
 }
 
 #[tokio::test]
@@ -983,10 +1121,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
     ag.merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
         .await;
     let row = &sidebar["recent"][0];
-    assert_eq!(row["lastTurnOutcome"]["status"], "failed");
-    assert_eq!(row["lastTurnOutcome"]["kind"], "rateLimit");
-    assert_eq!(row["priority"]["attentionState"], "error");
-    assert_eq!(row["priority"]["error"], true);
+    assert_sidebar_rate_limit_error_row(row);
 
     // 2) apply_waiting_requests 精确区分问答与审批，未知方法不猜成审批。
     let conv = ag.conversation(id).await.unwrap();
@@ -1467,16 +1602,7 @@ async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
             saved.conversations.insert(conv.id.clone(), conv);
         }
     }
-    let environments = vec![
-        test_environment("local", "本机", "", "", "C:\\Users\\junes"),
-        test_environment(
-            "wsl:wsl-cc-us",
-            "WSL · wsl-cc-us",
-            "wsl-cc-us",
-            "junes",
-            "/home/junes",
-        ),
-    ];
+    let environments = build_local_and_wsl_environments("wsl-cc-us");
     let mut instances = crate::instances::catalog(&environments);
     ag.add_known_instances(&environments, &mut instances).await;
 
@@ -1560,23 +1686,7 @@ async fn discovery_blocks_new_non_main_sessions_while_preserving_already_importe
     // - new-real-main 为真实新增主会话。
     std::fs::write(conv_dir.join("new-real-main.db"), b"").unwrap();
     {
-        let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL DEFAULT '',
-                preview TEXT NOT NULL DEFAULT '',
-                step_count INTEGER NOT NULL DEFAULT 0,
-                last_modified_time DATETIME NOT NULL,
-                workspace_uris TEXT NOT NULL DEFAULT '',
-                parent_conversation_id TEXT NOT NULL DEFAULT '',
-                nesting_depth INTEGER NOT NULL DEFAULT 0,
-                killed NUMERIC NOT NULL DEFAULT 0,
-                app_data_dir TEXT NOT NULL DEFAULT '',
-                raw_summary BLOB
-            );",
-        )
-        .unwrap();
+        let conn = open_conversation_summaries_db(&cli_dir.join("conversation_summaries.db"));
         let hidden_raw: &[u8] = &[0x8a, 0x01, 0x04, 0x62, 0x02, 0x18, 0x01];
         for (cid, title, raw) in [
             ("main-parent-1", "种草带货AI分拍分镜工作流改造", None),

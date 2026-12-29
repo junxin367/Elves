@@ -1164,6 +1164,111 @@ mod tests {
         assert!(tail.len() <= LIVE_TASK_LOG_TAIL_BYTES);
         assert!(!tail.contains('\u{fffd}'));
         assert!(tail.ends_with("正在编译模块并执行测试套件\n"));
+
+        // OPT-036 安全边界：1) 真实目录越界软链接 / Windows NTFS Junction 必须被 safe_descendant_path_checked 与 403 拦截。
+        struct RemoveDirLinkOnDrop(PathBuf);
+        impl Drop for RemoveDirLinkOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let external = tempfile::tempdir().unwrap();
+        let outside_dir_log = external.path().join("task-40.log");
+        std::fs::write(&outside_dir_log, "SECRET_OUTSIDE_VIA_DIR_LINK\n").unwrap();
+        let link_parent = gemini
+            .join("antigravity-cli")
+            .join("brain")
+            .join("native-link-dir")
+            .join(".system_generated");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        let link_tasks = link_parent.join("tasks");
+        local_store::create_test_dir_link(&link_tasks, external.path());
+        let _dir_link_guard = RemoveDirLinkOnDrop(link_tasks);
+
+        assert!(
+            local_store::safe_descendant_path_checked(
+                &gemini,
+                &[
+                    "antigravity-cli",
+                    "brain",
+                    "native-link-dir",
+                    ".system_generated",
+                    "tasks",
+                    "task-40.log",
+                ],
+            )
+            .unwrap()
+            .is_none(),
+            "safe_descendant_path_checked 必须拦截越界目录软链接/Junction"
+        );
+        let dir_err = read_live_task_log_tail(&gemini, "native-link-dir", 40)
+            .expect_err("越界目录软链接/Junction 日志必须被 403 拒绝");
+        let dir_api = dir_err
+            .downcast_ref::<ApiError>()
+            .expect("拒绝目录链接逃逸应返回结构化 ApiError");
+        assert_eq!(dir_api.status_code(), 403);
+        let dir_msg = format!("{dir_err:#}");
+        assert!(
+            dir_msg.contains("符号链接") || dir_msg.contains("重解析点"),
+            "报错应明确指出链接拦截：{dir_msg}"
+        );
+
+        // OPT-036 安全边界：2) 真实文件软链接逃逸（tasks/task-41.log -> 外部文件）必须被 safe_descendant_path_checked 与 403 拦截。
+        let outside_file_log = external.path().join("outside-secret.log");
+        std::fs::write(&outside_file_log, "SECRET_OUTSIDE_VIA_FILE_LINK\n").unwrap();
+        let file_link = tasks_dir.join("task-41.log");
+        let file_link_created = {
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(&outside_file_log, &file_link) {
+                    Ok(()) => true,
+                    Err(err) if err.raw_os_error() == Some(1314) => {
+                        eprintln!(
+                            "跳过文件符号链接子断言：Windows 当前无 SeCreateSymbolicLinkPrivilege (OS 1314)，目录 NTFS Junction 已验证"
+                        );
+                        false
+                    }
+                    Err(err) => panic!("创建测试用文件软链接失败：{err}"),
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_file_log, &file_link).unwrap();
+                true
+            }
+        };
+        if file_link_created {
+            assert!(
+                local_store::safe_descendant_path_checked(
+                    &gemini,
+                    &[
+                        "antigravity-cli",
+                        "brain",
+                        "native-1",
+                        ".system_generated",
+                        "tasks",
+                        "task-41.log",
+                    ],
+                )
+                .unwrap()
+                .is_none(),
+                "safe_descendant_path_checked 必须拦截指向外部目标的文件软链接"
+            );
+            let file_err = read_live_task_log_tail(&gemini, "native-1", 41)
+                .expect_err("指向外部目标的文件软链接必须被 403 拒绝");
+            let file_api = file_err
+                .downcast_ref::<ApiError>()
+                .expect("拒绝文件软链接逃逸应返回结构化 ApiError");
+            assert_eq!(file_api.status_code(), 403);
+            let file_msg = format!("{file_err:#}");
+            assert!(
+                file_msg.contains("符号链接") || file_msg.contains("重解析点"),
+                "报错应明确指出链接拦截：{file_msg}"
+            );
+            let _ = std::fs::remove_file(&file_link);
+        }
     }
 
     #[test]

@@ -2944,7 +2944,7 @@ input.on('line', line => {
     }
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "需要本机已安装官方 Codex 引擎与真实会话数据的预热实机烟测（手工单独运行）"]
     async fn installed_engine_prewarm_smoke() {
         let directory = tempfile::tempdir().unwrap();
         let service = CodexHarness::new(directory.path()).unwrap();
@@ -2974,7 +2974,7 @@ input.on('line', line => {
     }
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "需要本机已安装官方 Codex 引擎与真实会话数据的侧栏/模型性能实机烟测（手工单独运行）"]
     async fn installed_engine_performance_smoke() {
         let directory = tempfile::tempdir().unwrap();
         let service = CodexHarness::new(directory.path()).unwrap();
@@ -3043,7 +3043,7 @@ input.on('line', line => {
     }
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "需要本机已安装官方 Codex 引擎与真实置顶会话的只读联调烟测（手工单独运行）"]
     async fn installed_engine_native_pins_read_only_smoke() {
         let directory = tempfile::tempdir().unwrap();
         let service = CodexHarness::new(directory.path()).unwrap();
@@ -3076,7 +3076,7 @@ input.on('line', line => {
     }
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "需要本机已安装官方 Codex 引擎与真实项目/会话数据的只读联调烟测（手工单独运行）"]
     async fn installed_engine_read_only_smoke() {
         let directory = tempfile::tempdir().unwrap();
         let service = CodexHarness::new(directory.path()).unwrap();

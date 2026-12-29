@@ -12,25 +12,6 @@ import {
 } from "./extension-settings-test-helper.mjs";
 import { createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-function awaitWithAbort(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new DOMException("aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    Promise.resolve(promise).then(
-      value => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      err => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 const extensionModel = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/extensionMatrixModel.ts");
 const extensionAdapterMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/extensionAdapter.ts");
 const httpClientMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/adapter/httpClient.ts");
@@ -69,17 +50,20 @@ test("extensionAdapter：60s 内存热缓存、共享在途读去重、AbortSign
     getScopeKey: () => currentScope,
   });
 
-  // 1. 初始缓存为空；preload + readMcpMatrix(useHotCache) 共享单次在途 Promise
+  // 1. 初始缓存为空；preload + readMcpMatrix(useHotCache) 共享单次在途 Promise，且支持传入真实 AbortSignal 独立取消
   assert.equal(adapter.peekMcpCache(), null);
+  const ac = new AbortController();
   const p1 = adapter.preloadMcpMatrix();
-  const p2 = adapter.readMcpMatrix(false, undefined, { useHotCache: true });
+  const p2 = adapter.readMcpMatrix(false, ac.signal, { useHotCache: true });
   assert.equal(apiCalls, 1, "preloadMcpMatrix 与 readMcpMatrix 应共享同一在途请求");
 
-  // 2. AbortSignal 独立取消等待方，不中断共享底层请求
-  const ac = new AbortController();
-  const abortedPromise = awaitWithAbort(p2, ac.signal);
+  // 2. 经生产 awaitWithSignal 独立取消等待方（含预中止与在途 abort），不中断共享底层请求
+  const preAbortedMcp = new AbortController();
+  preAbortedMcp.abort();
+  await assert.rejects(adapter.readMcpMatrix(false, preAbortedMcp.signal, { useHotCache: true }), err => err?.name === "AbortError");
+  assert.equal(apiCalls, 1, "已中止的 AbortSignal 应立即拒绝且不发起额外请求");
   ac.abort();
-  await assert.rejects(abortedPromise, err => err?.name === "AbortError");
+  await assert.rejects(p2, err => err?.name === "AbortError");
 
   resolveRead(makeSettingsSnapshot({ listKey: "servers", items: [], instances: LOCAL_3 }));
   const res1 = await p1;
@@ -95,15 +79,18 @@ test("extensionAdapter：60s 内存热缓存、共享在途读去重、AbortSign
   adapter.clearMcpCache();
   assert.equal(adapter.peekMcpCache(), null);
 
-  // 3.1 Skills 同款热缓存、共享在途 Promise、AbortSignal 独立取消与 scope 隔离
+  // 3.1 Skills 同款热缓存、共享在途 Promise、真实 AbortSignal 独立取消与 scope 隔离
   assert.equal(adapter.peekSkillsCache(), null);
-  const sp1 = adapter.preloadSkillsMatrix();
-  const sp2 = adapter.readSkillsMatrix(false, undefined, { useHotCache: true });
-  assert.equal(apiCalls, 2, "preloadSkillsMatrix 与 readSkillsMatrix 应共享同一在途请求");
   const sac = new AbortController();
-  const abortedSkill = awaitWithAbort(sp2, sac.signal);
+  const sp1 = adapter.preloadSkillsMatrix();
+  const sp2 = adapter.readSkillsMatrix(false, sac.signal, { useHotCache: true });
+  assert.equal(apiCalls, 2, "preloadSkillsMatrix 与 readSkillsMatrix 应共享同一在途请求");
+  const preAbortedSkills = new AbortController();
+  preAbortedSkills.abort();
+  await assert.rejects(adapter.readSkillsMatrix(false, preAbortedSkills.signal, { useHotCache: true }), err => err?.name === "AbortError");
+  assert.equal(apiCalls, 2, "Skills 已中止的 AbortSignal 应立即拒绝且不发起额外请求");
   sac.abort();
-  await assert.rejects(abortedSkill, err => err?.name === "AbortError");
+  await assert.rejects(sp2, err => err?.name === "AbortError");
   resolveRead(makeSettingsSnapshot({ listKey: "skills", items: [], instances: LOCAL_3 }));
   const sres = await sp1;
   assert.equal(sres.desktopManagement, true);

@@ -617,7 +617,8 @@ function buildRevisions(turnsRev: number, metaRev: number, queueRev: number, sta
 
 function isClaudeSessionPlanThread(threadId: string, thread: ThreadRecordLike | null | undefined): boolean {
   // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/history-view.js:1311-1316,1356-1361
-  // 仅 Claude 会话（claude- 前缀或 backend === "claude"）维护会话级 sessionPlan；Antigravity / Codex 始终按轮次独立展示。
+  // 用户要求新开 Claude 页面显示完整会话的最新任务，翻旧页也不能回到旧清单；
+  // 用户要求 Antigravity 遵循 agy 原生单轮 update_steps 语义，按轮次展示 turn.plan；仅 Claude 维护会话级 sessionPlan。
   return thread?.backend === "claude" || Boolean(claudeThreadId(threadId)) || threadId.startsWith("claude-") || threadId.startsWith("claude:");
 }
 

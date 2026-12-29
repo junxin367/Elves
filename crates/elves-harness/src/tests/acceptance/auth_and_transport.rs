@@ -4,11 +4,11 @@ async fn channel_ngrok_live_token_validation() {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     assert_eq!(std::env::var("ELVES_NGROK_LIVE_TEST").as_deref(), Ok("1"));
-    let config: Value = serde_json::from_slice(
-        &std::fs::read(crate::paths::default_app_state_dir().join("remote-access-ngrok.json"))
-            .unwrap(),
-    )
-    .unwrap();
+    let config_path = std::env::var_os("ELVES_NGROK_CONFIG_PATH")
+        .filter(|raw| !raw.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::paths::default_app_state_dir().join("remote-access-ngrok.json"));
+    let config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let (_directory, state) = login_lock_test_state();
     let controller = state.controller.clone();
     let server = spawn_test_web_server(

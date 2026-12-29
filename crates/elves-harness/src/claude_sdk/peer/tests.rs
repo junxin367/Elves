@@ -13,8 +13,6 @@ struct Log {
     /// 假 CLI 收到 host_stop / host_kill 的时刻，以及它真正退出（连接关闭）的时刻。
     stop_seen_at: StdMutex<Option<tokio::time::Instant>>,
     exited_at: StdMutex<Option<tokio::time::Instant>>,
-    /// 假读取器收到 sdk_rewind 的时刻。
-    rewound_at: StdMutex<Option<tokio::time::Instant>>,
     /// 为真时假读取器在 shared_sync 时不重发快照（真实读取器没有变化时的行为，见 claude_shared.py 的 skip_unchanged）。
     quiet_sync: StdMutex<bool>,
     /// 结束当前假读取器进程（模拟重启 WSL 等外部结束）。
@@ -307,14 +305,10 @@ impl Backend for Fake {
                     }
                     "sdk_edit_lock_acquire" => out.push(success(id, json!({"locked":true}))),
                     "sdk_edit_lock_release" => {
-                        if request["rewound"] == true {
-                            *lock(&log.rewound_at) = Some(tokio::time::Instant::now());
-                        }
                         out.push(success(id, json!({"released":true})));
                     }
                     "sdk_rewind" if request["target"] == "refuse" => out.push(failure(id, "refused")),
                     "sdk_rewind" => {
-                        *lock(&log.rewound_at) = Some(tokio::time::Instant::now());
                         out.push(success(id, json!({"rewound":true})));
                     }
                     _ => out.push(success(id, json!({}))),
@@ -1072,8 +1066,7 @@ async fn model_and_effort_chosen_before_the_cli_starts_are_applied_after_it_star
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn bypass_permission_is_pending_while_busy_and_restarts_the_cli_when_idle() {
+async fn start_busy_peer_with_idle_on_interrupt() -> Upper {
     let idle_after_run: Script = Arc::new(|frame| {
         let mut out = standard_cli(frame);
         if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
@@ -1087,7 +1080,10 @@ async fn bypass_permission_is_pending_while_busy_and_restarts_the_cli_when_idle(
         upper.call(send_request("client-1", "work")).await["subtype"],
         "success"
     );
-    // 会话正在执行：完全访问只登记，不重启。
+    upper
+}
+
+async fn request_pending_bypass_permission(upper: &mut Upper) {
     let response = upper
         .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
         .await;
@@ -1096,6 +1092,13 @@ async fn bypass_permission_is_pending_while_busy_and_restarts_the_cli_when_idle(
         response["response"]["nativeSettings"]["changes"]["permissionMode"]["state"],
         "pending"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bypass_permission_is_pending_while_busy_and_restarts_the_cli_when_idle() {
+    let mut upper = start_busy_peer_with_idle_on_interrupt().await;
+    // 会话正在执行：完全访问只登记，不重启。
+    request_pending_bypass_permission(&mut upper).await;
     assert_eq!(
         lock(&upper.log.specs).len(),
         1,
@@ -1677,14 +1680,7 @@ async fn assert_bypass_permission_settled_offline(upper: &mut Upper) {
 #[tokio::test(start_paused = true)]
 async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
     let mut upper = Upper::start_working(Arc::new(standard_cli)).await;
-    let response = upper
-        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
-        .await;
-    assert_eq!(response["response"]["permissionPending"], true);
-    assert_eq!(
-        response["response"]["nativeSettings"]["changes"]["permissionMode"]["state"],
-        "pending"
-    );
+    request_pending_bypass_permission(&mut upper).await;
 
     // 模拟运行中 CLI 意外退出（不经 interrupt 重启）：对端必须立即结清 pending 并推快照。
     let _ = lock(&upper.log.cli_stop).take().unwrap().send(());
@@ -1705,23 +1701,8 @@ async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
 
 #[tokio::test(start_paused = true)]
 async fn bypass_permission_pending_settles_when_restart_ensure_cli_fails() {
-    let idle_after_run: Script = Arc::new(|frame| {
-        let mut out = standard_cli(frame);
-        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
-            out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
-        }
-        out
-    });
-    let mut upper = Upper::start(idle_after_run, false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "work")).await["subtype"],
-        "success"
-    );
-    let response = upper
-        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
-        .await;
-    assert_eq!(response["response"]["permissionPending"], true);
+    let mut upper = start_busy_peer_with_idle_on_interrupt().await;
+    request_pending_bypass_permission(&mut upper).await;
 
     // 让权限重启阶段停止旧 CLI 后的 ensure_cli(false) 失败：旧进程已退出，不能永久停在 pending。
     *lock(&upper.log.refuse_cli_spawn) = true;

@@ -43,7 +43,8 @@ import { resolveDockStageActionGuards } from "@/workspace/conversation/Conversat
 import * as ConvPaneMod from "@/workspace/conversation/ConversationPane";
 import { enhanceMessageInlineQuotes, reconcileHtmlBlockPreservingMedia } from "@/engines/markdown/MarkdownView";
 import { enhanceInlineQuoteElements } from "@/workspace/conversation/StaticUserQuotesBar";
-import { ActivityGroup } from "@/workspace/conversation/ActivityGroup";
+import { ActivityGroup, readActivityGroupUiCache } from "@/workspace/conversation/ActivityGroup";
+import { ACTIVITY_DWELL_MS, nowTimestampMs } from "@/workspace/conversation/activityStreamModel";
 import { ApprovalDock } from "@/workspace/conversation/ApprovalDock";
 import { ComposerChipsBar } from "@/workspace/conversation/ComposerChipsBar";
 import { ElicitationFormCard, splitQuestionOptionDisplay } from "@/workspace/conversation/ElicitationFormCard";
@@ -67,11 +68,12 @@ import { CommandShellBlock, GenericToolOutputBody } from "@/workspace/conversati
 import { SideSessionView } from "@/workspace/reader/SideSessionView";
 import { createSidePresenceManager } from "@/workspace/runtime/sidePresenceManager";
 import { createReceiptStore, createSidebarStore, createThreadLiveStore } from "@/stores";
+import { createEmptyComposerDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 import { UserMessageNavRail, resolveNavScrollBehavior } from "@/workspace/conversation/UserMessageNavRail";
 import * as NavRailMod from "@/workspace/conversation/UserMessageNavRail";
 import { createConversationPaneIdentity } from "@/workspace/conversation/conversationModel";
 import { WorkspaceReader } from "@/workspace/reader/WorkspaceReader";
-import { createReaderStore } from "@/workspace/reader/readerStore";
+import { createReaderStore, useReaderStore } from "@/workspace/reader/readerStore";
 import { createConversationController } from "@/workspace/runtime/conversationController";
 import { createWorkspaceEventsBridge } from "@/workspace/runtime/eventsBridge";
 import { workspaceStores } from "@/stores";
@@ -1434,6 +1436,8 @@ function SceneLpkTranscript02() {
     historyLoad: null,
     hostHidden: false,
   });
+  const crossfadeGroupIdRef = useRef(crossfadeState.groupId);
+  crossfadeGroupIdRef.current = crossfadeState.groupId;
 
   const [mobileHitState, setMobileHitState] = useState<{
     shellMode: "none" | "mobile" | "desktop";
@@ -1547,6 +1551,59 @@ function SceneLpkTranscript02() {
           historyLoad: next.historyLoad !== undefined ? next.historyLoad : prev.historyLoad,
           hostHidden: next.hostHidden !== undefined ? next.hostHidden : prev.hostHidden,
         })),
+      isCrossfadeIdle: (groupId?: string) => {
+        const host = document.querySelector("#lp0617-crossfade");
+        if (!host) return false;
+        const targetId = groupId || crossfadeGroupIdRef.current;
+        const cache = readActivityGroupUiCache(targetId, false);
+        if (cache) {
+          for (const state of cache.commandGroupStates.values()) {
+            if (state.pending) return false;
+          }
+        }
+        if (
+          host.querySelector(
+            ".command-group-title-unit.is-exiting, .command-group-title-unit.is-entering, .command-group-state > svg.is-exiting, .command-group-state > svg.is-entering",
+          )
+        ) {
+          return false;
+        }
+        const anims = typeof host.getAnimations === "function" ? host.getAnimations({ subtree: true }) : [];
+        return !anims.some(anim => {
+          const name = (anim as any).animationName || "";
+          return (
+            anim.playState === "running" &&
+            (name === "command-group-wipe-out" || name === "command-group-wipe-in" || name === "command-group-icon-out" || name === "command-group-icon-in")
+          );
+        });
+      },
+      isCrossfadeReady: (groupId?: string) => {
+        const host = document.querySelector("#lp0617-crossfade");
+        if (!host) return false;
+        const targetId = groupId || crossfadeGroupIdRef.current;
+        const cache = readActivityGroupUiCache(targetId, false);
+        if (!cache || cache.commandGroupStates.size === 0) return false;
+        const now = nowTimestampMs();
+        for (const state of cache.commandGroupStates.values()) {
+          if (state.pending) return false;
+          if (now - state.committedAtMs < ACTIVITY_DWELL_MS + 10) return false;
+        }
+        if (
+          host.querySelector(
+            ".command-group-title-unit.is-exiting, .command-group-title-unit.is-entering, .command-group-state > svg.is-exiting, .command-group-state > svg.is-entering",
+          )
+        ) {
+          return false;
+        }
+        const anims = typeof host.getAnimations === "function" ? host.getAnimations({ subtree: true }) : [];
+        return !anims.some(anim => {
+          const name = (anim as any).animationName || "";
+          return (
+            anim.playState === "running" &&
+            (name === "command-group-wipe-out" || name === "command-group-wipe-in" || name === "command-group-icon-out" || name === "command-group-icon-in")
+          );
+        });
+      },
       syncThemeFromDom: () => workspaceStores.theme.getState().syncFromDom(),
       getHydrateCalls: () => hydrateCallsRef.current,
       resetHydrateCalls: () => {
@@ -1695,11 +1752,86 @@ function SceneLpkRootPane02() {
     [parityCfg.backend, paritySlice?.sessionPlan, paritySlice?.turns],
   );
 
-  // LP-0191: 手机全屏文件/变更页留页连续收集 dock 透传 + 子智能体去重
+  // LP-0191: 手机全屏文件/变更页留页连续收集 dock 透传 + 子智能体去重 + WorkspaceRootApp 空 previewUrl 回落浏览器打开
   const readerStore = useMemo(() => createReaderStore(), []);
   const [mobileQuoteCount, setMobileQuoteCount] = useState(0);
   const mobileQuoteLogRef = useRef<any[]>([]);
   const mobileReturnCountRef = useRef(0);
+  const lp0191RootRequestsRef = useRef<Array<{ path: string; body: any }>>([]);
+  const lp0191HostDeps = useMemo(
+    () => ({
+      initialThreadId: "thread-lp0191-root",
+      subscribeEvents: () => () => {},
+      platform: {
+        isDesktopClient: () => true,
+        isAndroidContainer: () => false,
+      },
+      hostApi: async (reqPath: string, body: any) => {
+        lp0191RootRequestsRef.current.push({ path: reqPath, body: body ? JSON.parse(JSON.stringify(body)) : null });
+        if (reqPath === "/api/session") {
+          return {
+            device: { id: "dev-lp0191-root", createdAtMs: 100 },
+            serviceConnected: true,
+            readOnly: false,
+            capabilities: { localFiles: true, workspaceFileCapabilities: true, workspaceHtmlPreview: true },
+          };
+        }
+        if (reqPath === "/api/read/sidebar") {
+          return {
+            projects: [
+              {
+                id: "proj-lp0191",
+                name: "demo",
+                path: "E:/demo-workspace",
+                threads: [
+                  {
+                    id: "thread-lp0191-root",
+                    title: "LP-0191 根应用验证",
+                    backend: "codex",
+                    instanceId: "codex:local",
+                    cwd: "E:/demo-workspace",
+                    updatedAt: 100,
+                  },
+                ],
+              },
+            ],
+            standaloneThreads: [],
+            instances: [{ id: "codex:local", backend: "codex", label: "Codex", connected: true, enabled: true }],
+          };
+        }
+        if (reqPath === "/api/read/thread") {
+          return {
+            thread: {
+              id: "thread-lp0191-root",
+              title: "LP-0191 根应用验证",
+              backend: "codex",
+              instanceId: "codex:local",
+              cwd: "E:/demo-workspace",
+              status: { type: "idle" },
+            },
+            turns: [],
+          };
+        }
+        if (reqPath === "/api/read/history") {
+          return { data: [], nextCursor: null, totalTurns: 0 };
+        }
+        if (reqPath === "/api/workspace/html-preview-session") {
+          return { previewUrl: "", html: "" };
+        }
+        if (reqPath === "/api/workspace/file" || reqPath === "/api/read/workspace-file") {
+          return {
+            path: body?.path || "src/demo.ts",
+            content: "真实 WorkspaceRootApp 文件内容",
+            language: "typescript",
+            sizeBytes: 32,
+            truncated: false,
+          };
+        }
+        return { ok: true };
+      },
+    }),
+    [],
+  );
 
   // LP-0294: 30 轮虚拟化 .is-settled-turn + 编辑/流式 Pin 防卸载
   const [vpEditId, setVpEditId] = useState<string | null>("u-t-0");
@@ -1816,6 +1948,9 @@ function SceneLpkRootPane02() {
       },
       lp0191: {
         readerStore,
+        useReaderStore,
+        useComposerDraftStore,
+        createEmptyComposerDraft,
         setMobileQuoteCount,
         getLogs: () => ({ quotes: [...mobileQuoteLogRef.current], returns: mobileReturnCountRef.current }),
         resetLogs: () => {
@@ -1823,6 +1958,16 @@ function SceneLpkRootPane02() {
           mobileReturnCountRef.current = 0;
           setMobileQuoteCount(0);
         },
+        getRootRequests: () => [...lp0191RootRequestsRef.current],
+        resetRootRequests: () => {
+          lp0191RootRequestsRef.current = [];
+        },
+      },
+      lp0564: {
+        createConversationController,
+        createThreadLiveStore,
+        createReceiptStore,
+        createSidebarStore,
       },
       lp0294: {
         setVpEditId,
@@ -1920,6 +2065,12 @@ function SceneLpkRootPane02() {
               </div>
             )}
           />
+        </div>
+      ) : null}
+
+      {subScene === "lp0191-root" ? (
+        <div id="lp0191-root-host" style={{ position: "relative", width: 390, height: 844 }}>
+          <WorkspaceRootMod.WorkspaceRootApp hostDeps={lp0191HostDeps} />
         </div>
       ) : null}
 
@@ -2521,6 +2672,16 @@ function SceneLpkConvToolP101() {
   const presenceCallsRef = useRef<any[]>([]);
   const readMutatesRef = useRef<any[]>([]);
   const syncStateCallsRef = useRef<any[]>([]);
+  const historyRequestedRef = useRef(0);
+  const historyResolvedRef = useRef(0);
+  const createHistoryGate = () => {
+    let resolveFn!: () => void;
+    const promise = new Promise<void>(resolve => {
+      resolveFn = resolve;
+    });
+    return { promise, resolve: resolveFn };
+  };
+  const historyGateRef = useRef<{ promise: Promise<void>; resolve: () => void }>(createHistoryGate());
   const copiedTextsRef = useRef<string[]>([]);
   const hydrateCallsRef = useRef<any[]>([]);
   const pendingHydrateMapRef = useRef<Map<string, { promise: Promise<any>; resolve: (v?: any) => void; reject: (e?: any) => void }>>(new Map());
@@ -2569,7 +2730,9 @@ function SceneLpkConvToolP101() {
           };
         }
         if (reqPath === "/api/read/history") {
-          await new Promise(r => setTimeout(r, 120));
+          historyRequestedRef.current += 1;
+          await historyGateRef.current.promise;
+          historyResolvedRef.current += 1;
           return { data: [], hasOlder: false, hasNewer: false };
         }
         return { ok: true };
@@ -2711,6 +2874,10 @@ function SceneLpkConvToolP101() {
         presenceCallsRef.current = [];
         readMutatesRef.current = [];
         syncStateCallsRef.current = [];
+        historyRequestedRef.current = 0;
+        historyResolvedRef.current = 0;
+        historyGateRef.current.resolve();
+        historyGateRef.current = createHistoryGate();
         workspaceStores.session.getState().syncFromCoreState({ connected: false, readOnly: false, transportConnected: true });
         workspaceStores.threadLive.getState().ingestThreadMeta("antigravity-side-9", {
           id: "antigravity-side-9",
@@ -2723,6 +2890,9 @@ function SceneLpkConvToolP101() {
         setTransportOn(true);
         setSideMounted(true);
       },
+      releaseLp0028History: () => {
+        historyGateRef.current.resolve();
+      },
       setTransportOn: (next: boolean) => {
         workspaceStores.session.getState().syncFromCoreState({ transportConnected: next });
         setTransportOn(next);
@@ -2731,6 +2901,8 @@ function SceneLpkConvToolP101() {
         presenceCalls: [...presenceCallsRef.current],
         readMutates: [...readMutatesRef.current],
         syncStateCalls: [...syncStateCallsRef.current],
+        historyRequestedCount: historyRequestedRef.current,
+        historyResolvedCount: historyResolvedRef.current,
       }),
       runMainPresenceMobileCheck: () => {
         const calls: any[] = [];
@@ -2793,10 +2965,31 @@ function SceneLpkConvToolP101() {
           initialThreadId: "antigravity-side-offline",
           isBackendOnline: () => false,
         } as any);
-        await ctrl.reloadThread("antigravity-side-offline");
-        await new Promise(r => setTimeout(r, 30));
+        let settled = false;
+        const pendingReadReports: Promise<any>[] = [];
+        const reportResults: any[] = [];
+        const origReportThreadRead = (ctrl as any).reportThreadRead;
+        if (typeof origReportThreadRead === "function") {
+          (ctrl as any).reportThreadRead = (threadId: string, opts?: any) => {
+            const p = Promise.resolve(origReportThreadRead(threadId, opts)).then(res => {
+              reportResults.push(res);
+              return res;
+            });
+            pendingReadReports.push(p);
+            return p;
+          };
+        }
+        await ctrl.reloadThread("antigravity-side-offline", {
+          onSettled: () => {
+            settled = true;
+          },
+        });
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+        await Promise.allSettled(pendingReadReports);
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        await Promise.allSettled(pendingReadReports);
         ctrl.dispose();
-        return mutates;
+        return { mutates, settled, reportCount: pendingReadReports.length, reportResults };
       },
       resetLp0636: () => {
         copiedTextsRef.current = [];
@@ -2890,6 +3083,7 @@ function SceneLpkConvToolP101() {
       },
     };
     return () => {
+      historyGateRef.current.resolve();
       sidePresence.dispose();
       if (origClip) {
         try {
@@ -3352,17 +3546,74 @@ function SceneLpkP0DomCatalog01() {
       },
       runReaderEscCheck: () => {
         let mainStops = 0;
-        const btn = document.getElementById("lp0085-non-pane-tab") as HTMLElement | null;
-        btn?.focus();
-        const handled = handleDesktopReaderEscape({
-          target: btn,
-          isMobile: false,
-          isReaderOpen: true,
-          closeActiveSubOverlay: () => false,
-          closeReader: () => false,
-        });
-        if (!handled && btn && !btn.closest(".workspace-reader")) mainStops += 1;
-        return { mainStops, insideReader: Boolean(btn?.closest(".workspace-reader")) };
+        let closeReaderCalls = 0;
+        let focusToggleCalls = 0;
+        let lastOutcome = "";
+        const readerBtn = document.getElementById("lp0085-non-pane-tab") as HTMLElement | null;
+        const mainBtn = document.getElementById("lp0085-ui003-btn") as HTMLElement | null;
+        const readerEl = readerBtn?.closest(".workspace-reader") as HTMLElement | null;
+        const hostEl = readerEl?.parentElement ?? document.body;
+
+        const onReaderKeyDown = (event: KeyboardEvent) => {
+          lastOutcome = handleDesktopReaderEscape(event, {
+            activeScopeKey: "lp0085-scope",
+            sessionOpen: true,
+            activeTabKind: "changes",
+            fileContextMenuOpen: false,
+            doc: document,
+            closeFileContextMenu: () => {},
+            hidePanel: () => {
+              closeReaderCalls += 1;
+            },
+            focusToggle: () => {
+              focusToggleCalls += 1;
+            },
+          });
+        };
+        const onHostKeyDown = (event: KeyboardEvent) => {
+          const target = event.target as HTMLElement | null;
+          if (event.key === "Escape" && !event.defaultPrevented && target && !target.closest(".workspace-reader")) {
+            mainStops += 1;
+          }
+        };
+
+        readerEl?.addEventListener("keydown", onReaderKeyDown);
+        hostEl.addEventListener("keydown", onHostKeyDown);
+        try {
+          // 1) 焦点位于右侧 .workspace-reader 非对话标签：由双参 handleDesktopReaderEscape 消费并阻止冒泡，关闭右栏且不触发主会话停止
+          readerBtn?.focus();
+          const readerEscEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+          readerBtn?.dispatchEvent(readerEscEvent);
+          const readerOutcome = lastOutcome;
+          const readerDefaultPrevented = readerEscEvent.defaultPrevented;
+          const closeReaderAfterReaderEsc = closeReaderCalls;
+          const focusToggleAfterReaderEsc = focusToggleCalls;
+          const mainStopsAfterReaderEsc = mainStops;
+
+          // 2) 焦点位于主工作区按钮（.workspace-reader 外）：事件冒泡至主工作区停止监听，触发 mainStops 且不误关右栏
+          mainBtn?.focus();
+          const mainEscEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+          mainBtn?.dispatchEvent(mainEscEvent);
+          const mainDefaultPrevented = mainEscEvent.defaultPrevented;
+          const closeReaderAfterMainEsc = closeReaderCalls;
+          const mainStopsAfterMainEsc = mainStops;
+
+          return {
+            handled: readerOutcome,
+            readerDefaultPrevented,
+            closeReader: closeReaderAfterReaderEsc,
+            focusToggle: focusToggleAfterReaderEsc,
+            mainStops: mainStopsAfterReaderEsc,
+            insideReader: Boolean(readerBtn?.closest(".workspace-reader")),
+            mainInsideReader: Boolean(mainBtn?.closest(".workspace-reader")),
+            mainDefaultPrevented,
+            closeReaderAfterMainEsc,
+            mainStopsAfterMainEsc,
+          };
+        } finally {
+          readerEl?.removeEventListener("keydown", onReaderKeyDown);
+          hostEl.removeEventListener("keydown", onHostKeyDown);
+        }
       },
       runMobileSideFlow: async () => {
         setMobileMode(true);
@@ -3617,8 +3868,16 @@ function SceneAbaCrossWidthRace() {
   const [isRunningA, setIsRunningA] = useState(true);
   const snapshotStore = useMemo(() => createTranscriptScrollSnapshotStore(), []);
   const readerStore = useMemo(() => createReaderStore(), []);
-  const pushController = useMemo(() => createPanelPushController({ open: true, width: 520 }), []);
+  const pushController = useMemo(
+    () => createPanelPushController({ initialRightOpen: true, initialRightWidthPx: 520 }),
+    [],
+  );
+  const [pushState, setPushState] = useState(() => pushController.getState());
+  React.useEffect(() => pushController.subscribe(setPushState), [pushController]);
   const committedScopeRef = useRef<string>("A");
+  const switchGuardLogRef = useRef<
+    Array<{ fromScope: string; toScope: string; staleRightOpen: boolean; openTarget: boolean; rightOpenVisual: boolean }>
+  >([]);
   useLayoutEffect(() => {
     committedScopeRef.current = threadId;
     if (readerStore.getState().activeScopeKey !== threadId) {
@@ -3674,6 +3933,7 @@ function SceneAbaCrossWidthRace() {
       setRunning: (active: boolean) => setIsRunningA(active),
       getReaderOpen: () => readerStore.getState().sessions[threadId]?.open === true,
       getActiveThread: () => threadId,
+      getSwitchGuardLog: () => [...switchGuardLogRef.current],
     };
     return () => {
       delete (window as any).__abaRace;
@@ -3682,7 +3942,20 @@ function SceneAbaCrossWidthRace() {
 
   const isSwitchingScope = committedScopeRef.current !== threadId;
   const openTarget = threadId === "A";
-  const rightOpenVisual = isSwitchingScope ? openTarget : openTarget;
+  const rightPushSnap = pushState.right;
+  const settledRightOpen = rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open;
+  // 与生产 WorkspaceApp 对齐：切会话首帧（isSwitchingScope=true）时 pushState.right 仍为上一会话的旧帧开关态，
+  // 错帧守卫立即按目标态 openTarget 瞬切轨道，避免首帧闪现错误列宽；同会话稳态下则按真实 panelPushController 状态驱动。
+  const rightOpenVisual = isSwitchingScope ? openTarget : settledRightOpen;
+  if (isSwitchingScope) {
+    switchGuardLogRef.current.push({
+      fromScope: committedScopeRef.current,
+      toScope: threadId,
+      staleRightOpen: settledRightOpen,
+      openTarget,
+      rightOpenVisual,
+    });
+  }
   const activeItems = threadId === "A" ? itemsA : itemsB;
   const readerTrack = rightOpenVisual ? "520px" : "0px";
 
@@ -5660,10 +5933,18 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
     await t.test("9e. ActivityGroup 摘要行切换纯 @keyframes 错峰淡换零重叠、二次打断零反向淡入与 groupId 切换零残影（手机深色 & PC 浅色）", async () => {
       await switchScene("lpk-transcript-02", "#lp0617-crossfade");
 
-      const sampleCrossfade = async (triggerJs, durationMs = 260) =>
+      const waitCrossfadeReady = (groupId, timeoutMs = 4500) =>
+        waitForPageCondition(cdp, `window.__sceneLpk02.isCrossfadeReady(${JSON.stringify(groupId)})`, { timeoutMs });
+
+      const sampleCrossfade = async (
+        triggerJs,
+        { groupId, expectedText = null, minFrames = 4, maxWaitMs = 5000, onFrameJs = "", requireTrigger = false } = {},
+      ) =>
         cdp.eval(`(async () => {
           const samples = [];
           const t0 = performance.now();
+          const ctx = { triggered: false, triggerWipeP: null, triggerAnimMs: null };
+          let idleStreak = 0;
           ${triggerJs};
           return await new Promise(resolve => {
             function tick() {
@@ -5678,6 +5959,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               const exUnitCs = exitingUnit ? getComputedStyle(exitingUnit) : null;
               const acUnitCs = activeUnit ? getComputedStyle(activeUnit) : null;
               const acCs = active ? getComputedStyle(active) : null;
+              ${onFrameJs}
               samples.push({
                 dt,
                 stageRight: stage ? Math.round(stage.getBoundingClientRect().right) : null,
@@ -5703,8 +5985,15 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
                     }
                   : null,
               });
-              if (dt < ${durationMs}) requestAnimationFrame(tick);
-              else resolve(samples);
+              const expectedOk = ${JSON.stringify(expectedText)} === null || (active?.textContent || '') === ${JSON.stringify(expectedText)};
+              const triggerOk = !${Boolean(requireTrigger)} || ctx.triggered;
+              const idleNow = triggerOk && expectedOk && samples.length >= ${minFrames} && window.__sceneLpk02.isCrossfadeIdle(${JSON.stringify(groupId || "")});
+              idleStreak = idleNow ? idleStreak + 1 : 0;
+              if (idleStreak >= 2 || dt >= ${maxWaitMs}) {
+                resolve({ samples, ctx, timedOut: idleStreak < 2 });
+              } else {
+                requestAnimationFrame(tick);
+              }
             }
             requestAnimationFrame(tick);
           });
@@ -5729,9 +6018,9 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           document.documentElement.classList.add('dark');
           window.__sceneLpk02.syncThemeFromDom();
         })()`);
-        await new Promise(r => setTimeout(r, 950));
+        await waitCrossfadeReady("act-crossfade-1");
 
-        const s1 = await sampleCrossfade(
+        const r1 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             running: true,
             steps: [
@@ -5739,16 +6028,19 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'running' },
             ],
           })`,
-          1100,
+          { groupId: "act-crossfade-1", expectedText: "正在运行命令" },
         );
-        assertWipeTransition(s1, "手机深色-长工具切短命令");
+        assert.equal(r1.timedOut, false, "手机深色-长工具切短命令等待动画完成超时");
+        assertWipeTransition(r1.samples, "手机深色-长工具切短命令");
         assert.ok(
-          s1.some(f => f.active?.entering && String(f.active.anim).includes("working-shimmer") && String(f.active.wipeAnim).includes("command-group-wipe-in")),
+          r1.samples.some(
+            f => f.active?.entering && String(f.active.anim).includes("working-shimmer") && String(f.active.wipeAnim).includes("command-group-wipe-in"),
+          ),
           "运行态标题入场必须同步保留内层 working-shimmer 与外层 command-group-wipe-in 解耦动画",
         );
 
-        await new Promise(r => setTimeout(r, 950));
-        const s2 = await sampleCrossfade(
+        await waitCrossfadeReady("act-crossfade-1");
+        const r2 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             running: false,
             steps: [
@@ -5756,12 +6048,13 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'completed' },
             ],
           })`,
-          1100,
+          { groupId: "act-crossfade-1", expectedText: "浏览了文件运行了命令" },
         );
-        assertWipeTransition(s2, "手机深色-运行命令切终态汇总");
-        assert.equal(s2.at(-1)?.active?.text, "浏览了文件运行了命令");
+        assert.equal(r2.timedOut, false, "手机深色-运行命令切终态汇总等待动画完成超时");
+        assertWipeTransition(r2.samples, "手机深色-运行命令切终态汇总");
+        assert.equal(r2.samples.at(-1)?.active?.text, "浏览了文件运行了命令");
 
-        // 2a) PC 1280×860 浅色主题：60ms 早打断（仍在 120ms 入场延迟隐身段，不得闪现虚假残影）
+        // 2a) PC 1280×860 浅色主题：入场延迟 120ms 隐身段内早打断（不得闪现虚假残影）
         await setViewport(1280, 860, false);
         await cdp.eval(`(() => {
           document.documentElement.dataset.theme = 'light';
@@ -5775,9 +6068,9 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
             steps: [{ id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'running' }],
           });
         })()`);
-        await new Promise(r => setTimeout(r, 950));
+        await waitCrossfadeReady("act-crossfade-pc-early");
 
-        const s3Early = await sampleCrossfade(
+        const r3Early = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-crossfade-pc-early',
             running: true,
@@ -5785,36 +6078,52 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'completed' },
               { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'running' },
             ],
-          });
-          setTimeout(() => {
-            window.__sceneLpk02.setCrossfadeScenario({
-              groupId: 'act-crossfade-pc-early',
-              running: false,
-              steps: [
-                { id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'completed' },
-                { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'completed' },
-              ],
-            });
-          }, 60);`,
-          1100,
+          });`,
+          {
+            groupId: "act-crossfade-pc-early",
+            expectedText: "运行了命令",
+            requireTrigger: true,
+            onFrameJs: `
+              if (!ctx.triggered && activeUnit?.classList.contains('is-entering')) {
+                const wipeRaw = acUnitCs?.getPropertyValue('--command-group-wipe-p')?.trim() || '';
+                const wipeP = wipeRaw ? Number.parseFloat(wipeRaw) : Number.NaN;
+                ctx.triggered = true;
+                ctx.triggerWipeP = wipeP;
+                window.__sceneLpk02.setCrossfadeScenario({
+                  groupId: 'act-crossfade-pc-early',
+                  running: false,
+                  steps: [
+                    { id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'completed' },
+                    { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'completed' },
+                  ],
+                });
+              }
+            `,
+          },
+        );
+        assert.equal(r3Early.timedOut, false, "入场延迟段早打断等待动画收敛超时");
+        assert.equal(r3Early.ctx.triggered, true, "必须在首帧 .is-entering 命中入场延迟段触发早打断");
+        assert.ok(
+          Number.isFinite(r3Early.ctx.triggerWipeP) && r3Early.ctx.triggerWipeP <= -44,
+          `早打断必须命中 120ms 隐身段（--command-group-wipe-p <= -44），实测 ${r3Early.ctx.triggerWipeP}`,
         );
         assert.equal(
-          s3Early.some(f => f.exiting && f.exiting.text === "正在运行命令"),
+          r3Early.samples.some(f => f.exiting && f.exiting.text === "正在运行命令"),
           false,
           "120ms 入场延迟内未曾显现的中间步骤被打断时不得闪现虚假残影",
         );
-        assert.equal(s3Early.at(-1)?.exiting, null);
-        assert.equal(s3Early.at(-1)?.active?.text, "运行了命令");
+        assert.equal(r3Early.samples.at(-1)?.exiting, null);
+        assert.equal(r3Early.samples.at(-1)?.active?.text, "运行了命令");
 
-        // 2b) PC 1280×860 浅色主题：350ms 扫换中段打断（收尾必须卸载全部残影与图标残影）
+        // 2b) PC 1280×860 浅色主题：扫换中段打断（收尾必须卸载全部残影与图标残影）
         await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
           groupId: 'act-crossfade-pc-mid',
           running: true,
           steps: [{ id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 950));
+        await waitCrossfadeReady("act-crossfade-pc-mid");
 
-        const s3Mid = await sampleCrossfade(
+        const r3Mid = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-crossfade-pc-mid',
             running: true,
@@ -5822,22 +6131,36 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'completed' },
               { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'running' },
             ],
-          });
-          setTimeout(() => {
-            window.__sceneLpk02.setCrossfadeScenario({
-              groupId: 'act-crossfade-pc-mid',
-              running: false,
-              steps: [
-                { id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'completed' },
-                { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'completed' },
-              ],
-            });
-          }, 350);`,
-          1500,
+          });`,
+          {
+            groupId: "act-crossfade-pc-mid",
+            expectedText: "运行了命令",
+            requireTrigger: true,
+            onFrameJs: `
+              if (!ctx.triggered && activeUnit?.classList.contains('is-entering')) {
+                const wipeAnim = (activeUnit.getAnimations?.() || []).find(a => a.animationName === 'command-group-wipe-in');
+                const animMs = typeof wipeAnim?.currentTime === 'number' ? wipeAnim.currentTime : dt;
+                if (animMs >= 220) {
+                  ctx.triggered = true;
+                  ctx.triggerAnimMs = Math.round(animMs);
+                  window.__sceneLpk02.setCrossfadeScenario({
+                    groupId: 'act-crossfade-pc-mid',
+                    running: false,
+                    steps: [
+                      { id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'completed' },
+                      { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'completed' },
+                    ],
+                  });
+                }
+              }
+            `,
+          },
         );
-        assert.equal(s3Mid.at(-1)?.exiting, null, "中段打断结束后不得残留离场标题单元");
-        assert.equal(s3Mid.at(-1)?.exitingIconCount, 0, "过渡结束后左侧图标不得滞留 .is-exiting SVG");
-        assert.equal(s3Mid.at(-1)?.active?.text, "运行了命令");
+        assert.equal(r3Mid.timedOut, false, "扫换中段打断等待动画收敛超时");
+        assert.equal(r3Mid.ctx.triggered, true, "必须在扫换中段（currentTime >= 220ms）触发二次打断");
+        assert.equal(r3Mid.samples.at(-1)?.exiting, null, "中段打断结束后不得残留离场标题单元");
+        assert.equal(r3Mid.samples.at(-1)?.exitingIconCount, 0, "过渡结束后左侧图标不得滞留 .is-exiting SVG");
+        assert.equal(r3Mid.samples.at(-1)?.active?.text, "运行了命令");
 
         // 3) 同条思考流式追加：保持 DOM 节点复用且零残影
         await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
@@ -5870,8 +6193,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           running: true,
           steps: [{ id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 1750));
-        const scopeSwitch = await sampleCrossfade(
+        await waitCrossfadeReady("act-scope-a");
+        const rScopeSwitch = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-scope-a',
             running: true,
@@ -5879,22 +6202,32 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'completed' },
               { id: 'cf-sa2', kind: 'command', title: '运行命令', status: 'running' },
             ],
-          });
-          setTimeout(() => {
-            window.__sceneLpk02.setCrossfadeScenario({
-              groupId: 'act-scope-b',
-              running: true,
-              steps: [
-                { id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'completed' },
-                { id: 'cf-sa2', kind: 'command', title: '运行命令', status: 'running' },
-              ],
-            });
-          }, 5);`,
-          280,
+          });`,
+          {
+            groupId: "act-scope-b",
+            expectedText: "正在运行命令",
+            minFrames: 6,
+            requireTrigger: true,
+            onFrameJs: `
+              if (!ctx.triggered && exitingUnit) {
+                ctx.triggered = true;
+                window.__sceneLpk02.setCrossfadeScenario({
+                  groupId: 'act-scope-b',
+                  running: true,
+                  steps: [
+                    { id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'completed' },
+                    { id: 'cf-sa2', kind: 'command', title: '运行命令', status: 'running' },
+                  ],
+                });
+              }
+            `,
+          },
         );
-        assert.equal(scopeSwitch.at(-1)?.exiting, null, "groupId 切换后不得遗留孤儿 .is-exiting 节点");
-        assert.equal(scopeSwitch.at(-1)?.exitingIconCount, 0, "groupId 切换后不得触发跨组图标残影");
-        assert.equal(scopeSwitch.at(-1)?.active?.text, "正在运行命令");
+        assert.equal(rScopeSwitch.timedOut, false, "groupId 过渡中切换等待收敛超时");
+        assert.equal(rScopeSwitch.ctx.triggered, true, "必须在观测到 .is-exiting 过渡态时触发 groupId 切换");
+        assert.equal(rScopeSwitch.samples.at(-1)?.exiting, null, "groupId 切换后不得遗留孤儿 .is-exiting 节点");
+        assert.equal(rScopeSwitch.samples.at(-1)?.exitingIconCount, 0, "groupId 切换后不得触发跨组图标残影");
+        assert.equal(rScopeSwitch.samples.at(-1)?.active?.text, "正在运行命令");
 
         // 5) 桌面托盘隐藏态 data-page-hidden="true"：切换零残影且在途残影立即清零
         await cdp.eval(`(() => {
@@ -5905,8 +6238,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
             steps: [{ id: 'cf-th1', kind: 'reasoning', title: '托盘隐藏前思考', status: 'running' }],
           });
         })()`);
-        await new Promise(r => setTimeout(r, 1750));
-        const trayHiddenSamples = await sampleCrossfade(
+        await waitCrossfadeReady("act-tray-hidden");
+        const rTrayHidden = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-tray-hidden',
             running: true,
@@ -5915,14 +6248,15 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-th2', kind: 'command', title: '运行命令', status: 'running' },
             ],
           })`,
-          120,
+          { groupId: "act-tray-hidden", expectedText: "正在运行命令", minFrames: 6 },
         );
+        assert.equal(rTrayHidden.timedOut, false, "托盘隐藏态切换等待收敛超时");
         assert.equal(
-          trayHiddenSamples.some(f => f.exiting !== null || f.exitingIconCount > 0),
+          rTrayHidden.samples.some(f => f.exiting !== null || f.exitingIconCount > 0),
           false,
           "data-page-hidden=true 后台托盘隐藏期间不得挂载标题或图标残影",
         );
-        assert.equal(trayHiddenSamples.at(-1)?.active?.text, "正在运行命令");
+        assert.equal(rTrayHidden.samples.at(-1)?.active?.text, "正在运行命令");
         await cdp.eval(`document.documentElement.removeAttribute('data-page-hidden')`);
 
         // 6) 祖先容器 hidden（如切离设置页/隐藏侧边标签）：隐藏期切换不挂载残影，恢复显示直接呈现稳态新标题
@@ -5932,7 +6266,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           hostHidden: true,
           steps: [{ id: 'cf-ah1', kind: 'reasoning', title: '隐藏前思考', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 1750));
+        await waitCrossfadeReady("act-ancestor-hidden");
         const ancestorHiddenRes = await cdp.eval(`(async () => {
           window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-ancestor-hidden',
@@ -5953,7 +6287,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-ah2', kind: 'command', title: '运行命令', status: 'completed' },
             ],
           });
-          await new Promise(r => requestAnimationFrame(r));
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           const host = document.querySelector('#lp0617-crossfade');
           return {
             hasGhost: Boolean(host?.querySelector('.command-group-title-unit.is-exiting')),
@@ -5974,29 +6308,34 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
         await waitForPageCondition(cdp, `document.querySelector('#lp0617-crossfade .command-group-title[role="status"]')?.textContent === '较早的过程记录'`, {
           timeoutMs: 2000,
         });
-        const histToSteps = await sampleCrossfade(
+        const rHistToSteps = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-history-to-steps',
             running: false,
             historyLoad: null,
             steps: [{ id: 'cf-hs1', kind: 'command', title: 'git status', status: 'completed' }],
           })`,
-          120,
+          { groupId: "act-history-to-steps", expectedText: "运行了命令", minFrames: 6 },
         );
+        assert.equal(rHistToSteps.timedOut, false, "历史占位切真实步骤等待收敛超时");
         assert.equal(
-          histToSteps.some(f => f.exiting !== null),
+          rHistToSteps.samples.some(f => f.exiting !== null),
           false,
           "从「较早的过程记录」切到真实步骤不得闪现“已完成操作”虚假残影",
         );
-        assert.equal(histToSteps.at(-1)?.active?.text, "运行了命令");
+        assert.equal(rHistToSteps.samples.at(-1)?.active?.text, "运行了命令");
 
         // 8) prefers-reduced-motion: reduce 下零延迟直接切换、无残影
         await cdp.send("Emulation.setEmulatedMedia", {
           features: [{ name: "prefers-reduced-motion", value: "reduce" }],
         });
         await cdp.eval(`window.__sceneLpk02.syncThemeFromDom()`);
-        await new Promise(r => setTimeout(r, 460));
-        const reducedSamples = await sampleCrossfade(
+        await waitForPageCondition(
+          cdp,
+          `document.querySelector('#lp0617-crossfade details.command-group')?.getAttribute('data-reduced-motion') === 'true' && window.__sceneLpk02.isCrossfadeIdle('act-history-to-steps')`,
+          { timeoutMs: 2500 },
+        );
+        const rReduced = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-history-to-steps',
             running: true,
@@ -6005,14 +6344,15 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-hs2', kind: 'fileChange', title: '编辑文件', paths: ['a.ts'], status: 'running' },
             ],
           })`,
-          120,
+          { groupId: "act-history-to-steps", expectedText: "正在修改文件", minFrames: 6 },
         );
+        assert.equal(rReduced.timedOut, false, "prefers-reduced-motion 切换等待收敛超时");
         assert.equal(
-          reducedSamples.some(f => f.exiting !== null || f.exitingIconCount > 0),
+          rReduced.samples.some(f => f.exiting !== null || f.exitingIconCount > 0),
           false,
           "prefers-reduced-motion: reduce 下不得挂载标题或图标残影",
         );
-        assert.equal(reducedSamples.at(-1)?.active?.text, "正在修改文件");
+        assert.equal(rReduced.samples.at(-1)?.active?.text, "正在修改文件");
       } finally {
         await cdp.send("Emulation.setEmulatedMedia", { features: [] }).catch(() => {});
         await cdp
@@ -6807,15 +7147,94 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
       const subagentDockCount = await cdp.eval(`document.querySelectorAll('[data-role="quote-mobile-dock"]').length`);
       assert.equal(subagentDockCount, 1, `手机全屏子智能体页只允许挂载 1 个 quote-mobile-dock，实测：${subagentDockCount}`);
 
-      // 3) WorkspaceRootApp 必须向 WorkspaceReader 透传手机留页连续收集 props，且 onOpenExternalHtml 空 previewUrl 回落 localFileMenu.openBrowser(path)
-      const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
-      assert.match(rootSrc, /collectedQuoteCount:\s*mainCollectedQuoteCount/, "WorkspaceRootApp 须向 WorkspaceReader 透传 collectedQuoteCount");
-      assert.match(rootSrc, /onReturnToConversation:/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onReturnToConversation");
-      assert.match(
-        rootSrc,
-        /onOpenExternalHtml:\s*\(path,\s*previewUrl(?:,\s*source)?\)\s*=>[\s\S]{0,1800}localFileMenu\.openBrowser\(path\)/,
-        "WorkspaceRootApp.onOpenExternalHtml 在 previewUrl 为空时必须回落 localFileMenu.openBrowser(path)",
-      );
+      // 3) 真实挂载 WorkspaceRootApp：验证向 WorkspaceReader 透传手机留页连续收集 props，且 onOpenExternalHtml 空 previewUrl 真实回落 /api/workspace/open-browser
+      await openSubScene("lp0191-root");
+      try {
+        await waitForPageCondition(cdp, `window.__lpkRootPane02?.lp0191?.useReaderStore?.getState?.()?.activeScopeKey === "thread:thread-lp0191-root"`, {
+          timeoutMs: 4000,
+        });
+        // 3a) 通过真实全局 composerDraftStore + readerStore 验证 WorkspaceRootApp 透传 collectedQuoteCount 与 onReturnToConversation
+        await cdp.eval(`(() => {
+          const { useReaderStore, useComposerDraftStore, createEmptyComposerDraft, resetRootRequests } = window.__lpkRootPane02.lp0191;
+          resetRootRequests();
+          useComposerDraftStore.getState().setDraft({
+            ...createEmptyComposerDraft(),
+            quotes: [
+              { id: "q-root-1", kind: "file", text: "片段1", sourcePath: "src/demo.ts" },
+              { id: "q-root-2", kind: "file", text: "片段2", sourcePath: "src/demo.ts" },
+            ],
+          });
+          const rs = useReaderStore.getState();
+          const scopeKey = rs.activeScopeKey || "thread:thread-lp0191-root";
+          rs.setActiveSessionScope(scopeKey);
+          rs.openTab({ kind: "file", path: "src/demo.ts", title: "demo.ts" }, scopeKey);
+          rs.setPanelOpen(true, scopeKey);
+        })()`);
+        await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="quote-mobile-dock"]'))`, { timeoutMs: 3000 });
+        const rootDockRes = await cdp.eval(`(() => {
+          const dock = document.querySelector('[data-role="quote-mobile-dock"]');
+          const text = dock?.textContent || '';
+          dock?.querySelector('button')?.click();
+          return { text };
+        })()`);
+        assert.match(rootDockRes.text, /已引用\s*2\s*处/, `真实 WorkspaceRootApp 须向 WorkspaceReader 透传 mainCollectedQuoteCount，实测：${rootDockRes.text}`);
+        await waitForPageCondition(
+          cdp,
+          `(() => {
+            const rs = window.__lpkRootPane02.lp0191.useReaderStore.getState();
+            const scopeKey = rs.activeScopeKey || "thread:thread-lp0191-root";
+            return rs.sessions[scopeKey]?.open === false;
+          })()`,
+          { timeoutMs: 3000 },
+        );
+
+        // 3b) 打开空 previewUrl 的 html-preview 标签，真实点击降级卡片「浏览器打开」，验证回落 localFileMenu.openBrowser -> /api/workspace/open-browser
+        await cdp.eval(`(() => {
+          const { useReaderStore, resetRootRequests } = window.__lpkRootPane02.lp0191;
+          resetRootRequests();
+          window.__lp0191WindowOpenCalls = [];
+          window.__lp0191OrigOpen = window.open;
+          window.open = (...args) => {
+            window.__lp0191WindowOpenCalls.push(args);
+            return null;
+          };
+          const rs = useReaderStore.getState();
+          const scopeKey = rs.activeScopeKey || "thread:thread-lp0191-root";
+          const opened = rs.openTab(
+            { kind: "file", path: "docs/preview.html", title: "preview.html", viewMode: "preview", defaultViewMode: "preview" },
+            scopeKey,
+          );
+          if (opened?.tab?.id) {
+            rs.updateTab(opened.tab.id, { loadState: "ready", htmlPreviewData: { previewUrl: "", html: "" } }, scopeKey);
+          }
+          rs.setPanelOpen(true, scopeKey);
+        })()`);
+        await waitForPageCondition(cdp, `Boolean(document.querySelector('button[aria-label="在系统默认浏览器中打开当前 HTML 文件"]'))`, { timeoutMs: 3000 });
+        await cdp.eval(`document.querySelector('button[aria-label="在系统默认浏览器中打开当前 HTML 文件"]')?.click()`);
+        await waitForPageCondition(cdp, `window.__lpkRootPane02.lp0191.getRootRequests().some(r => r.path === "/api/workspace/open-browser")`, {
+          timeoutMs: 3000,
+        });
+        const openBrowserCheck = await cdp.eval(`(() => ({
+          openBrowserReqs: window.__lpkRootPane02.lp0191.getRootRequests().filter(r => r.path === "/api/workspace/open-browser"),
+          windowOpenCalls: window.__lp0191WindowOpenCalls || [],
+        }))()`);
+        assert.equal(openBrowserCheck.openBrowserReqs.length, 1, "onOpenExternalHtml 在 previewUrl 为空时必须回落调用 /api/workspace/open-browser");
+        assert.equal(openBrowserCheck.openBrowserReqs[0].body?.threadId, "thread-lp0191-root");
+        assert.match(String(openBrowserCheck.openBrowserReqs[0].body?.path || ""), /docs\/preview\.html$/);
+        assert.equal(openBrowserCheck.windowOpenCalls.length, 0, "previewUrl 为空回落本地浏览器打开时不得误调 window.open");
+      } finally {
+        await cdp.eval(`(() => {
+          if (typeof window.__lp0191OrigOpen === "function") {
+            window.open = window.__lp0191OrigOpen;
+            delete window.__lp0191OrigOpen;
+          }
+          delete window.__lp0191WindowOpenCalls;
+          const { useReaderStore, useComposerDraftStore } = window.__lpkRootPane02.lp0191;
+          useComposerDraftStore.getState().resetDraft();
+          useReaderStore.getState().resetAllSessions();
+        })()`);
+        await openSubScene("lp0191");
+      }
     } finally {
       await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
     }
@@ -6947,13 +7366,79 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
     assert.equal(result.removedWithOthers, true, "目标消息从完整 turns 移除后须触发自动退出");
     assert.equal(result.removedBecameEmpty, true, "唯一轮次被删除后（fullTurns=[]）仍须触发自动退出");
 
-    const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
-    assert.match(rootSrc, /正在编辑的历史消息已不在当前记录中/, "WorkspaceRootApp 必须使用「正在编辑的历史消息已不在当前记录中」退出原因文案");
-    const convCtrlSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "runtime", "conversationController.ts"), "utf8");
-    assert.match(
-      convCtrlSrc,
-      /onAbortIdleMessageEditFn\?\.\(threadId,\s*\{\s*reason:\s*"正在编辑的历史消息已不在当前记录中"\s*\}\)/,
-      "LP-0564：conversationController.ts 自动退出原因必须对齐「正在编辑的历史消息已不在当前记录中」",
+    // 6) 真实驱动 conversationController.reloadThread -> commitLiveTailHistory，验证自动退出原因文案与在途/仍存在守卫
+    const ctrlCheck = await cdp.eval(`(async () => {
+      const { createConversationController, createThreadLiveStore, createReceiptStore, createSidebarStore } = window.__lpkRootPane02.lp0564;
+      const tid = "th-lp0564";
+      const liveStore = createThreadLiveStore();
+      const receiptStore = createReceiptStore();
+      const sidebarStore = createSidebarStore();
+      let serverTurns = [
+        { id: "t-0", status: "completed", items: [{ id: "u-t-0", type: "userMessage", text: "待编辑原消息" }] },
+        { id: "t-1", status: "completed", items: [{ id: "u-t-1", type: "userMessage", text: "后续消息" }] },
+      ];
+      let activeEdit = { threadId: tid, turnId: "t-0", messageId: "u-t-0", submitting: false };
+      const abortCalls = [];
+      const controller = createConversationController({
+        paneKind: "main",
+        paneId: "pane-lp0564",
+        initialThreadId: tid,
+        threadLiveStore: liveStore,
+        receiptStore,
+        sidebarStore,
+        getActiveMessageEdit: () => activeEdit,
+        onAbortIdleMessageEdit: (threadId, opts) => {
+          abortCalls.push({ threadId, reason: opts?.reason ?? "" });
+        },
+        transport: {
+          requestJson: async reqPath => {
+            if (reqPath === "/api/read/thread") {
+              return {
+                thread: { id: tid, backend: "codex", status: { type: "idle" } },
+                turns: JSON.parse(JSON.stringify(serverTurns)),
+              };
+            }
+            if (reqPath === "/api/read/history") {
+              return { data: JSON.parse(JSON.stringify(serverTurns)), nextCursor: null, totalTurns: serverTurns.length };
+            }
+            return {};
+          },
+          isReadOnly: () => false,
+        },
+      });
+      try {
+        // 6a) 消息仍在完整记录中 -> 不触发自动退出
+        await controller.reloadThread(tid);
+        const afterStillPresent = [...abortCalls];
+
+        // 6b) 消息从完整记录移除但处于提交在途（editMessage pending）-> 绝不误触发自动退出
+        serverTurns = [{ id: "t-1", status: "completed", items: [{ id: "u-t-1", type: "userMessage", text: "后续消息" }] }];
+        receiptStore.getState().setPending("main", {
+          clientMessageId: "cmid-lp0564-edit",
+          state: "sending",
+          action: "editMessage",
+          threadId: tid,
+          editPayload: { turnId: "t-0", messageId: "u-t-0", clientUserMessageId: "cmid-lp0564-edit" },
+        });
+        await controller.reloadThread(tid);
+        const afterInFlightPending = [...abortCalls];
+
+        // 6c) 清除提交在途后，空闲编辑目标已从完整记录移除 -> 必须以精确 reason 触发 onAbortIdleMessageEdit
+        receiptStore.getState().clearPending("main", "cmid-lp0564-edit");
+        await controller.reloadThread(tid);
+        const afterRemovedIdle = [...abortCalls];
+
+        return { afterStillPresent, afterInFlightPending, afterRemovedIdle };
+      } finally {
+        controller.dispose();
+      }
+    })()`);
+    assert.deepEqual(ctrlCheck.afterStillPresent, [], "目标消息仍在完整历史中时 conversationController 不得误退行内编辑");
+    assert.deepEqual(ctrlCheck.afterInFlightPending, [], "存在 editMessage 提交在途回执时 conversationController 不得误退行内编辑");
+    assert.deepEqual(
+      ctrlCheck.afterRemovedIdle,
+      [{ threadId: "th-lp0564", reason: "正在编辑的历史消息已不在当前记录中" }],
+      "LP-0564：空闲行内编辑目标从完整记录移除后，conversationController 必须以精确文案回调 onAbortIdleMessageEdit",
     );
   });
 
@@ -7551,7 +8036,7 @@ describe("LPK-pane-goal-01", () => {
 
     // 1) ConversationPane 内：点击已就绪 Mermaid 触发器打开灯箱（isDiagram 生效），关闭后即使点击前焦点在 body 也归还至 .mermaid-diagram-trigger
     await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger'))`, { timeoutMs: 4000 });
-    const paneFocusCheck = await session.cdp.eval(`(async () => {
+    await session.cdp.eval(`(() => {
       const block = document.querySelector('#lp0753-pane-box .mermaid-block');
       const trigger = block.querySelector('.mermaid-diagram-trigger');
       const img = trigger.querySelector('.mermaid-diagram');
@@ -7569,23 +8054,30 @@ describe("LPK-pane-goal-01", () => {
       document.body.focus?.();
       if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-      await new Promise(r => setTimeout(r, 80));
+    })()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.getElementById('image-preview-dialog'))`, { timeoutMs: 2500 });
+    const paneOpened = await session.cdp.eval(`(() => {
       const dialog = document.getElementById('image-preview-dialog');
       const isDiagramClass = Boolean(dialog?.querySelector('.image-preview-diagram'));
-      const closeBtn = dialog?.querySelector('[data-role="media-lightbox-close"]');
-      closeBtn?.click();
-      await new Promise(r => setTimeout(r, 80));
+      dialog?.querySelector('[data-role="media-lightbox-close"]')?.click();
+      return { opened: Boolean(dialog), isDiagramClass };
+    })()`);
+    await waitForPageCondition(
+      session.cdp,
+      `!document.getElementById('image-preview-dialog') && document.activeElement === document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger')`,
+      { timeoutMs: 2500 },
+    );
+    const paneFocusCheck = await session.cdp.eval(`(() => {
+      const trigger = document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger');
       return {
-        opened: Boolean(dialog),
-        isDiagramClass,
         closed: !document.getElementById('image-preview-dialog'),
         focusedBackToTrigger: document.activeElement === trigger,
         activeTag: document.activeElement?.tagName || '',
         activeClass: document.activeElement?.className || '',
       };
     })()`);
-    assert.equal(paneFocusCheck.opened, true, "点击已就绪 Mermaid 触发器必须打开共享灯箱");
-    assert.equal(paneFocusCheck.isDiagramClass, true, "Mermaid 流程图灯箱必须带 .image-preview-diagram");
+    assert.equal(paneOpened.opened, true, "点击已就绪 Mermaid 触发器必须打开共享灯箱");
+    assert.equal(paneOpened.isDiagramClass, true, "Mermaid 流程图灯箱必须带 .image-preview-diagram");
     assert.equal(paneFocusCheck.closed, true, "点击关闭按钮必须关闭灯箱");
     assert.equal(
       paneFocusCheck.focusedBackToTrigger,
@@ -7595,18 +8087,23 @@ describe("LPK-pane-goal-01", () => {
 
     // 2) 手机端（390×844）触屏长按 .mermaid-diagram-trigger 弹出「复制图片」菜单并抑制紧随的合成 click（不误开灯箱）
     await session.setViewport(390, 844, true);
-    const touchLongPressCheck = await session.cdp.eval(`(async () => {
+    const longPressPoint = await session.cdp.eval(`(() => {
       const trigger = document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger');
       const rect = trigger.getBoundingClientRect();
       const x = Math.round(rect.left + 20);
       const y = Math.round(rect.top + 20);
       trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 21, pointerType: 'touch', clientX: x, clientY: y }));
-      await new Promise(r => setTimeout(r, 560));
+      return { x, y };
+    })()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, { timeoutMs: 2500 });
+    const touchLongPressCheck = await session.cdp.eval(`(async () => {
+      const trigger = document.querySelector('#lp0753-pane-box .mermaid-diagram-trigger');
       const menuAfterHold = Boolean(document.querySelector('[role="menu"] [role="menuitem"]'));
       const menuLabel = document.querySelector('[role="menu"] [role="menuitem"]')?.textContent?.trim() || '';
-      trigger.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 21, pointerType: 'touch', clientX: x, clientY: y }));
+      trigger.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 21, pointerType: 'touch', clientX: ${longPressPoint.x}, clientY: ${longPressPoint.y} }));
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-      await new Promise(r => setTimeout(r, 50));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const lightboxOpenedBySyntheticClick = Boolean(document.getElementById('image-preview-dialog'));
       return { menuAfterHold, menuLabel, lightboxOpenedBySyntheticClick };
     })()`);
@@ -7618,7 +8115,7 @@ describe("LPK-pane-goal-01", () => {
     await session.setViewport(1280, 860, false);
     await session.cdp.eval(`window.__lpkPaneGoal01.lp0753.setMermaidMode("standalone")`);
     await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0753-standalone-box .mermaid-diagram-trigger'))`, { timeoutMs: 4000 });
-    const standaloneCheck = await session.cdp.eval(`(async () => {
+    await session.cdp.eval(`(() => {
       const block = document.querySelector('#lp0753-standalone-box .mermaid-block');
       const trigger = block.querySelector('.mermaid-diagram-trigger');
       const img = trigger.querySelector('.mermaid-diagram');
@@ -7635,9 +8132,19 @@ describe("LPK-pane-goal-01", () => {
       document.body.focus?.();
       if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-      await new Promise(r => setTimeout(r, 80));
-      document.querySelector('#image-preview-dialog [data-role="media-lightbox-close"]')?.click();
-      await new Promise(r => setTimeout(r, 80));
+    })()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#image-preview-dialog [data-role="media-lightbox-close"]'))`, { timeoutMs: 2500 });
+    await session.cdp.eval(`document.querySelector('#image-preview-dialog [data-role="media-lightbox-close"]')?.click()`);
+    await waitForPageCondition(
+      session.cdp,
+      `!document.getElementById('image-preview-dialog') && document.activeElement === document.querySelector('#lp0753-standalone-box .mermaid-diagram-trigger')`,
+      { timeoutMs: 2500 },
+    );
+    const standaloneCheck = await session.cdp.eval(`(() => {
+      const block = document.querySelector('#lp0753-standalone-box .mermaid-block');
+      const trigger = block.querySelector('.mermaid-diagram-trigger');
+      const pre = block.querySelector('pre');
+      const toggle = block.querySelector('.mermaid-source-toggle');
       const focusedBack = document.activeElement === trigger;
 
       window.__lpkPaneGoal01.lp0753.resetLogs();
@@ -8003,42 +8510,70 @@ describe("LPK-conv-tool-p1-01", () => {
   // 源自旧用例：scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:4023 & :4181
   test("LP-0028: 主面板 Codex 离线但传输与 AGY 在线时 SideSessionView 无崩溃续租与立即上报已读，断线释放租约并拦截已读，手机整页按自身后端判活", async () => {
     await openSubScene("lp0028");
-    await session.cdp.eval(`window.__lpkConvToolP101.mountLp0028()`);
-    await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().presenceCalls.length >= 1`, { timeoutMs: 3000 });
-    // 在 /api/read/history 120ms 仍在途（transcriptChecking=true）期间，显式打开含未读的 AGY 侧边必须已立即提交 markRead
-    await session.cdp.eval(`new Promise(r => setTimeout(r, 35))`);
-    const duringLoad = await session.cdp.eval(`({
-      state: window.__lpkConvToolP101.getLp0028State(),
-      runtimeErrors: window.__convDom.getRuntimeErrors(),
-    })`);
-    assert.deepEqual(duringLoad.runtimeErrors, [], "挂载 SideSessionView（内联 onSyncSideState）不得触发 React #185 或运行时异常");
-    assert.equal(duringLoad.state.presenceCalls.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，AGY 侧边面板必须正常续租");
-    assert.equal(duringLoad.state.presenceCalls[0].visible, true);
-    assert.equal(duringLoad.state.presenceCalls[0].threadId, "antigravity-side-9");
-    assert.equal(duringLoad.state.readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，显式打开未读 AGY 侧边应立即上报 markRead");
-    assert.equal(duringLoad.state.readMutates[0].reqPath, "/api/action/markRead");
-    assert.equal(duringLoad.state.readMutates[0].body.threadId, "antigravity-side-9");
-    assert.ok(
-      duringLoad.state.syncStateCalls.some(c => c.tid === "antigravity-side-9" && c.patch?.unread === false && c.patch?.hasUnreadTurn === false),
-      "markRead 成功后必须回调 onSyncSideState 同步清除侧边标签未读态",
-    );
+    try {
+      await session.cdp.eval(`window.__lpkConvToolP101.mountLp0028()`);
+      // 在 /api/read/history 仍受控挂起在途（transcriptChecking=true）期间，显式打开含未读的 AGY 侧边必须已立即提交 markRead
+      await waitForPageCondition(
+        session.cdp,
+        `(() => {
+          const s = window.__lpkConvToolP101.getLp0028State();
+          return (
+            s.presenceCalls.length >= 1 &&
+            s.historyRequestedCount >= 1 &&
+            s.readMutates.length >= 1 &&
+            s.syncStateCalls.some(c => c.tid === "antigravity-side-9" && c.patch?.unread === false && c.patch?.hasUnreadTurn === false)
+          );
+        })()`,
+        { timeoutMs: 3000 },
+      );
+      const duringLoad = await session.cdp.eval(`({
+        state: window.__lpkConvToolP101.getLp0028State(),
+        runtimeErrors: window.__convDom.getRuntimeErrors(),
+      })`);
+      assert.deepEqual(duringLoad.runtimeErrors, [], "挂载 SideSessionView（内联 onSyncSideState）不得触发 React #185 或运行时异常");
+      assert.equal(duringLoad.state.historyRequestedCount >= 1, true, "/api/read/history 必须已发起");
+      assert.equal(duringLoad.state.historyResolvedCount, 0, "在途断言期间 /api/read/history 必须仍处于挂起未返回状态");
+      assert.equal(duringLoad.state.presenceCalls.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，AGY 侧边面板必须正常续租");
+      assert.equal(duringLoad.state.presenceCalls[0].visible, true);
+      assert.equal(duringLoad.state.presenceCalls[0].threadId, "antigravity-side-9");
+      assert.equal(duringLoad.state.readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，显式打开未读 AGY 侧边应立即上报 markRead");
+      assert.equal(duringLoad.state.readMutates[0].reqPath, "/api/action/markRead");
+      assert.equal(duringLoad.state.readMutates[0].body.threadId, "antigravity-side-9");
+      assert.ok(
+        duringLoad.state.syncStateCalls.some(c => c.tid === "antigravity-side-9" && c.patch?.unread === false && c.patch?.hasUnreadTurn === false),
+        "markRead 成功后必须回调 onSyncSideState 同步清除侧边标签未读态",
+      );
 
-    // 传输层断线：立即释放租约（visible: false）
-    await session.cdp.eval(`window.__lpkConvToolP101.setTransportOn(false)`);
-    await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().presenceCalls.length >= 2`, { timeoutMs: 3000 });
-    const afterDisconnect = await session.cdp.eval(`window.__lpkConvToolP101.getLp0028State()`);
-    assert.equal(afterDisconnect.presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
-    assert.equal(afterDisconnect.presenceCalls[1].visible, false);
+      // 放行受控 /api/read/history 门闩
+      await session.cdp.eval(`window.__lpkConvToolP101.releaseLp0028History()`);
+      await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().historyResolvedCount >= 1`, { timeoutMs: 3000 });
 
-    // 手机/Android 整页侧边会话（syncMainSidePresence）：主连接在线但目标后端离线时必须释放租约
-    const mobileCalls = await session.cdp.eval(`window.__lpkConvToolP101.runMainPresenceMobileCheck()`);
-    assert.equal(mobileCalls.length, 2, "手机整页侧边在自身后端由在线转离线时应先后发出 visible:true 与 visible:false");
-    assert.equal(mobileCalls[0].visible, true);
-    assert.equal(mobileCalls[1].visible, false, "目标侧边自身后端离线时不得因主连接在线而维持租约");
+      // 传输层断线：立即释放租约（visible: false）
+      await session.cdp.eval(`window.__lpkConvToolP101.setTransportOn(false)`);
+      await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0028State().presenceCalls.length >= 2`, { timeoutMs: 3000 });
+      const afterDisconnect = await session.cdp.eval(`window.__lpkConvToolP101.getLp0028State()`);
+      assert.equal(afterDisconnect.presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
+      assert.equal(afterDisconnect.presenceCalls[1].visible, false);
 
-    // 后端离线时 reloadThread 内部自动触发 reportThreadRead 必须被拦截
-    const offlineMutates = await session.cdp.eval(`window.__lpkConvToolP101.runOfflineReloadReadCheck()`);
-    assert.equal(offlineMutates.length, 0, "侧边面板自身后端离线时，reloadThread 不得误发 /api/action/markRead");
+      // 手机/Android 整页侧边会话（syncMainSidePresence）：主连接在线但目标后端离线时必须释放租约
+      const mobileCalls = await session.cdp.eval(`window.__lpkConvToolP101.runMainPresenceMobileCheck()`);
+      assert.equal(mobileCalls.length, 2, "手机整页侧边在自身后端由在线转离线时应先后发出 visible:true 与 visible:false");
+      assert.equal(mobileCalls[0].visible, true);
+      assert.equal(mobileCalls[1].visible, false, "目标侧边自身后端离线时不得因主连接在线而维持租约");
+
+      // 后端离线时 reloadThread 内部自动触发 reportThreadRead 必须被拦截
+      const offlineCheck = await session.cdp.eval(`window.__lpkConvToolP101.runOfflineReloadReadCheck()`);
+      assert.equal(offlineCheck.settled, true, "离线 reloadThread 必须完成 onSettled 结算");
+      assert.ok(offlineCheck.reportCount >= 1, "离线 reloadThread 必须实际触发 reportThreadRead 守卫检查");
+      assert.equal(
+        offlineCheck.reportResults.every(res => res?.reported === false && res?.suppressed === true),
+        true,
+        "离线 reportThreadRead 必须显式返回 suppressed=true",
+      );
+      assert.equal(offlineCheck.mutates.length, 0, "侧边面板自身后端离线时，reloadThread 不得误发 /api/action/markRead");
+    } finally {
+      await session.cdp.eval(`window.__lpkConvToolP101?.releaseLp0028History?.()`).catch(() => {});
+    }
   });
 
   // 源自旧用例：object-capabilities.test.mjs:980,1046,1240 & 15-streaming-scheduler-worker.case.mjs:189 & tool-output.js:215-348
@@ -8053,13 +8588,16 @@ describe("LPK-conv-tool-p1-01", () => {
       await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0636-cmd-box .command-shell'))`, { timeoutMs: 3000 });
 
       // 1) CommandShellBlock 延迟态（outputTruncated=false）：标题、复制按钮 aria-label、复制正文、<pre> 展示 previewText 与 summaryText
-      const cmdCheck = await session.cdp.eval(`(async () => {
+      const copyAria = await session.cdp.eval(`(() => {
+        const copyBtn = document.querySelector('#lp0636-cmd-box .command-shell .command-shell-copy');
+        const label = copyBtn?.getAttribute('aria-label') || '';
+        copyBtn?.click();
+        return label;
+      })()`);
+      await waitForPageCondition(session.cdp, `window.__lpkConvToolP101.getLp0636Logs().copied.length >= 1`, { timeoutMs: 2500 });
+      const cmdCheck = await session.cdp.eval(`(() => {
         const box = document.querySelector('#lp0636-cmd-box .command-shell');
         const title = box.querySelector('.command-shell-title span')?.textContent?.trim() || '';
-        const copyBtn = box.querySelector('.command-shell-copy');
-        const copyAria = copyBtn?.getAttribute('aria-label') || '';
-        copyBtn?.click();
-        await new Promise(r => setTimeout(r, 20));
         const preText = box.querySelector('pre.command-output')?.textContent || '';
         const summaryText = box.querySelector('.tool-result-empty')?.textContent?.trim() || '';
         const genBox = document.querySelector('#lp0636-generic-box .generic-tool-body');
@@ -8070,7 +8608,7 @@ describe("LPK-conv-tool-p1-01", () => {
         return {
           mode: box.getAttribute('data-output-mode') || '',
           title,
-          copyAria,
+          copyAria: ${JSON.stringify(copyAria)},
           copied: window.__lpkConvToolP101.getLp0636Logs().copied,
           preText,
           summaryText,
@@ -8095,20 +8633,29 @@ describe("LPK-conv-tool-p1-01", () => {
       // 2) C8-0034：无 onHydrate 连续重绘保持同一 <pre> 节点与 scrollTop，且不展示误导文案与按钮
       await session.cdp.eval(`window.__lpkConvToolP101.setCmdHydrateOn(false)`);
       await waitForPageCondition(session.cdp, `!document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)')`, { timeoutMs: 2000 });
-      const reuseCheck = await session.cdp.eval(`(async () => {
+      const reuseBase = await session.cdp.eval(`(() => {
         const pre = document.querySelector('#lp0636-cmd-box pre.command-output');
         window.__lp0636PreRef = pre;
         pre.scrollTop = 40;
-        const topBefore = pre.scrollTop;
-        window.__lpkConvToolP101.bumpRerender();
-        await new Promise(r => setTimeout(r, 30));
-        window.__lpkConvToolP101.bumpRerender();
-        await new Promise(r => setTimeout(r, 30));
+        const tick = Number(document.getElementById('lpk-conv-tool-p1-01-host')?.dataset.tick || 0);
+        return { topBefore: pre.scrollTop, tick };
+      })()`);
+      await session.cdp.eval(`window.__lpkConvToolP101.bumpRerender()`);
+      await waitForPageCondition(session.cdp, `Number(document.getElementById('lpk-conv-tool-p1-01-host')?.dataset.tick || 0) >= ${reuseBase.tick + 1}`, {
+        timeoutMs: 2000,
+      });
+      await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      await session.cdp.eval(`window.__lpkConvToolP101.bumpRerender()`);
+      await waitForPageCondition(session.cdp, `Number(document.getElementById('lpk-conv-tool-p1-01-host')?.dataset.tick || 0) >= ${reuseBase.tick + 2}`, {
+        timeoutMs: 2000,
+      });
+      await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const reuseCheck = await session.cdp.eval(`(() => {
         const preAfter = document.querySelector('#lp0636-cmd-box pre.command-output');
         const summary = document.querySelector('#lp0636-cmd-box .tool-result-empty')?.textContent?.trim() || '';
         return {
           sameNode: preAfter === window.__lp0636PreRef,
-          topBefore,
+          topBefore: ${reuseBase.topBefore},
           topAfter: preAfter?.scrollTop ?? -1,
           summary,
         };
@@ -8122,19 +8669,41 @@ describe("LPK-conv-tool-p1-01", () => {
       await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)'))`, {
         timeoutMs: 2000,
       });
-      const remountCheck = await session.cdp.eval(`(async () => {
+      await session.cdp.eval(`(() => {
         const cmdBtn = document.querySelector('#lp0636-cmd-box .command-shell button:not(.command-shell-copy)');
         const cardBtn = document.querySelector('#lp0636-card-box [data-role="tool-call-deferred-stub"] button');
         cmdBtn.click();
         cardBtn.click();
-        await new Promise(r => setTimeout(r, 25));
-        // 模拟虚拟列表滑出卸载后再滑回重挂
+      })()`);
+      await waitForPageCondition(
+        session.cdp,
+        `window.__lpkConvToolP101.getLp0636Logs().hydrateCalls.length === 2 &&
+         Boolean(document.querySelector('#lp0636-cmd-box .command-shell')?.classList.contains('tool-hydrate-loading')) &&
+         Boolean(document.querySelector('#lp0636-card-box [data-role="tool-call-detail-card"]')?.classList.contains('tool-hydrate-loading'))`,
+        { timeoutMs: 2500 },
+      );
+      // 模拟虚拟列表滑出卸载后再滑回重挂
+      await session.cdp.eval(`(() => {
         window.__lpkConvToolP101.setCmdMounted(false);
         window.__lpkConvToolP101.setCardMounted(false);
-        await new Promise(r => setTimeout(r, 25));
+      })()`);
+      await waitForPageCondition(
+        session.cdp,
+        `!document.querySelector('#lp0636-cmd-box .command-shell') && !document.querySelector('#lp0636-card-box [data-role="tool-call-detail-card"]')`,
+        { timeoutMs: 2500 },
+      );
+      await session.cdp.eval(`(() => {
         window.__lpkConvToolP101.setCmdMounted(true);
         window.__lpkConvToolP101.setCardMounted(true);
-        await new Promise(r => setTimeout(r, 25));
+      })()`);
+      await waitForPageCondition(
+        session.cdp,
+        `Boolean(document.querySelector('#lp0636-cmd-box .command-shell')) && Boolean(document.querySelector('#lp0636-card-box [data-role="tool-call-detail-card"]'))`,
+        { timeoutMs: 2500 },
+      );
+      const remountMid = await session.cdp.eval(`(async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
         const cmdShell = document.querySelector('#lp0636-cmd-box .command-shell');
         const cmdBtn2 = cmdShell?.querySelector('button:not(.command-shell-copy)');
         const cardEl = document.querySelector('#lp0636-card-box [data-role="tool-call-detail-card"]');
@@ -8148,11 +8717,11 @@ describe("LPK-conv-tool-p1-01", () => {
         const cardText = cardBtn2?.textContent?.trim() || '';
         cmdBtn2?.click();
         cardBtn2?.click();
-        await new Promise(r => setTimeout(r, 20));
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
         const callsAfterRemountClick = window.__lpkConvToolP101.getLp0636Logs().hydrateCalls.length;
         window.__lpkConvToolP101.resolvePendingBlob("blob-cmd-lp0636");
         window.__lpkConvToolP101.rejectPendingBlob("blob-card-lp0636", "重挂后错误透传");
-        await new Promise(r => setTimeout(r, 35));
         return {
           cmdLoading,
           cmdDisabled,
@@ -8162,10 +8731,19 @@ describe("LPK-conv-tool-p1-01", () => {
           cardText,
           cardPreCount,
           callsAfterRemountClick,
-          cmdLoadingAfterResolve: document.querySelector('#lp0636-cmd-box .command-shell')?.classList.contains('tool-hydrate-loading') || false,
-          cardErrAfterReject: document.querySelector('#lp0636-card-box .tool-hydrate-error')?.textContent?.trim() || '',
         };
       })()`);
+      await waitForPageCondition(
+        session.cdp,
+        `!document.querySelector('#lp0636-cmd-box .command-shell')?.classList.contains('tool-hydrate-loading') &&
+         Boolean(document.querySelector('#lp0636-card-box .tool-hydrate-error')?.textContent?.trim())`,
+        { timeoutMs: 2500 },
+      );
+      const remountFinal = await session.cdp.eval(`(() => ({
+        cmdLoadingAfterResolve: document.querySelector('#lp0636-cmd-box .command-shell')?.classList.contains('tool-hydrate-loading') || false,
+        cardErrAfterReject: document.querySelector('#lp0636-card-box .tool-hydrate-error')?.textContent?.trim() || '',
+      }))()`);
+      const remountCheck = { ...remountMid, ...remountFinal };
       assert.equal(remountCheck.cmdLoading, true, `${vp.label}: CommandShellBlock 重挂后必须恢复 .tool-hydrate-loading`);
       assert.equal(remountCheck.cmdDisabled, true, `${vp.label}: CommandShellBlock 重挂后按钮必须禁用`);
       assert.equal(remountCheck.cmdText, "正在加载完整输出...", `${vp.label}: CommandShellBlock 重挂后按钮文案必须恢复`);
@@ -8558,10 +9136,18 @@ describe("LPK-p0-dom-catalog-01", () => {
     const hitsAfter = await session.cdp.eval(`window.__lpkP0Dom01.getSideApiHits().filter(p => p === "/api/read/thread").length`);
     assert.equal(hitsAfter, hitsBefore, "C2-0005: 重复连接态通知不得触发任何额外 /api/read/thread 请求");
 
-    // C2-0035: 右侧非对话标签按 Esc 不得穿透中断主会话
+    // C2-0035: 右侧非对话标签按 Esc 由双参 handleDesktopReaderEscape 消费关栏且不穿透主会话；主工作区按 Esc 真实触发主会话停止
     const escRes = await session.cdp.eval(`window.__lpkP0Dom01.runReaderEscCheck()`);
+    assert.equal(escRes.insideReader, true, "非对话标签按钮必须位于 .workspace-reader 容器内");
+    assert.equal(escRes.handled, "hide-panel", "焦点在右侧非对话标签按 Esc 必须由 handleDesktopReaderEscape 返回 hide-panel");
+    assert.equal(escRes.readerDefaultPrevented, true, "非对话标签按 Esc 必须调用 preventDefault 消费按键");
+    assert.equal(escRes.closeReader, 1, "非对话标签按 Esc 必须调用 hidePanel 关闭右栏 1 次");
+    assert.equal(escRes.focusToggle, 1, "非对话标签按 Esc 必须调用 focusToggle 归还焦点 1 次");
     assert.equal(escRes.mainStops, 0, "C2-0035: 焦点在右侧非对话标签按 Esc 绝不得触发主会话停止");
-    assert.equal(escRes.insideReader, true);
+    assert.equal(escRes.mainInsideReader, false, "主工作区按钮必须位于 .workspace-reader 之外");
+    assert.equal(escRes.mainDefaultPrevented, false, "主工作区按 Esc 不得被右栏拦截消费");
+    assert.equal(escRes.closeReaderAfterMainEsc, 1, "主工作区按 Esc 不得重复关闭右栏");
+    assert.equal(escRes.mainStopsAfterMainEsc, 1, "焦点在主工作区按 Esc 必须真实触发主会话停止计数");
 
     // 临时侧边收到 sideIdleReleased 必须转为只读并展示过期横幅、隐藏输入框
     await session.cdp.eval(`window.__lpkP0Dom01.mountSide("side-ephemeral-1", true)`);
@@ -8721,11 +9307,85 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
   test("A(开右栏窄列) 流式执行中往返 B(关右栏宽屏) 贴底不丢、离底不误吸底且划词顶部 prepend 保活选区行", async () => {
     await session.setViewport(1280, 860, false);
     await session.cdp.eval(`window.__convDom.setScene("aba-cross-width-race")`);
-    await waitForPageCondition(session.cdp, `Boolean(window.__abaRace && document.querySelector("#aba-main-col [data-role=virtual-transcript-list]"))`, {
-      timeoutMs: 6000,
-    });
-    const waitMs = ms => new Promise(r => setTimeout(r, ms));
-    await waitMs(250);
+    await waitForPageCondition(
+      session.cdp,
+      `(() => {
+        const host = document.querySelector("#aba-grid-host");
+        const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]');
+        if (!window.__abaRace || host?.dataset.threadId !== "A" || !el) return false;
+        const dist = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+        return el.clientWidth >= 580 && el.clientWidth <= 600 && el.scrollHeight > el.clientHeight && dist <= 2;
+      })()`,
+      { timeoutMs: 6000 },
+    );
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+    const abaPageHelpers = `
+      const getScroller = () => document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]') || null;
+      const getDist = el => (el ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop) : -1);
+      const flushFrames = (count = 2) =>
+        new Promise(resolve => {
+          let left = count;
+          const step = () => {
+            if (--left <= 0) resolve();
+            else requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        });
+      const waitUntil = (pred, label, timeoutMs = 3000) =>
+        new Promise((resolve, reject) => {
+          const deadline = performance.now() + timeoutMs;
+          const tick = () => {
+            if (pred()) {
+              resolve();
+              return;
+            }
+            if (performance.now() >= deadline) {
+              reject(new Error("ABA 条件等待超时: " + label));
+              return;
+            }
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+      const waitLayoutStable = (stableFrames = 3, timeoutMs = 3000) =>
+        new Promise((resolve, reject) => {
+          const deadline = performance.now() + timeoutMs;
+          let lastKey = "";
+          let streak = 0;
+          const tick = () => {
+            const el = getScroller();
+            const host = document.querySelector("#aba-grid-host");
+            const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
+            const key = el
+              ? [
+                  host?.dataset.threadId || "",
+                  el.clientWidth,
+                  el.clientHeight,
+                  el.scrollHeight,
+                  Math.round(el.scrollTop),
+                  el.querySelectorAll("[data-index]").length,
+                  Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0),
+                ].join("|")
+              : "none";
+            if (key !== "none" && key === lastKey) streak += 1;
+            else {
+              lastKey = key;
+              streak = 1;
+            }
+            if (streak >= stableFrames) {
+              resolve();
+              return;
+            }
+            if (performance.now() >= deadline) {
+              reject(new Error("ABA 布局稳定等待超时: " + key));
+              return;
+            }
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+    `;
 
     // 1) 贴底流式态：确认 A 为窄列 600px 且紧贴底部；注入增量后同 tick 切 B，后台继续增高再切回 A（连跑 5 轮）
     const baseWidthA = await session.cdp.eval(
@@ -8734,27 +9394,44 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     assert.ok(baseWidthA >= 580 && baseWidthA <= 600, `A 开右栏 520px 时主列应为 ~590px（扣除滚动条），实际 ${baseWidthA}`);
     for (let round = 1; round <= 5; round++) {
       const roundSnap = await session.cdp.eval(`(async () => {
+        ${abaPageHelpers}
         window.__abaRace.pushStream(2);
         window.__abaRace.switchTo("B");
-        await new Promise(r => setTimeout(r, 80));
+        await waitUntil(() => {
+          const host = document.querySelector("#aba-grid-host");
+          const el = getScroller();
+          return host?.dataset.threadId === "B" && Boolean(el) && el.clientWidth > ${baseWidthA + 200};
+        }, "切至宽屏 B 就绪");
+        await flushFrames(2);
         window.__abaRace.pushStream(2);
-        await new Promise(r => setTimeout(r, 80));
+        await flushFrames(2);
         window.__abaRace.switchTo("A");
-        const firstW = await new Promise(resolve => {
+        const firstW = await new Promise((resolve, reject) => {
+          const startedAt = performance.now();
+          let frames = 0;
           const check = () => {
+            frames += 1;
             const host = document.querySelector("#aba-grid-host");
-            if (host?.dataset.threadId !== "A") {
-              requestAnimationFrame(check);
+            if (host?.dataset.threadId === "A") {
+              const el = getScroller();
+              resolve(el ? el.clientWidth : -1);
               return;
             }
-            const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]');
-            resolve(el ? el.clientWidth : -1);
+            if (frames >= 120 || performance.now() - startedAt >= 3000) {
+              reject(new Error("ABA 切回 A 首帧检测超时（当前 threadId=" + (host?.dataset.threadId ?? "null") + "）"));
+              return;
+            }
+            requestAnimationFrame(check);
           };
           requestAnimationFrame(check);
         });
-        await new Promise(r => setTimeout(r, 220));
-        const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.closest('[role="log"]');
-        const dist = el ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop) : -1;
+        await waitUntil(() => {
+          const el = getScroller();
+          return Boolean(el) && el.clientWidth === ${baseWidthA};
+        }, "切回 A 窄列宽稳定");
+        await waitLayoutStable(3);
+        const el = getScroller();
+        const dist = getDist(el);
         const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
         const jumpVisible = Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0);
         return { firstW, cw: el?.clientWidth ?? -1, dist, jumpVisible };
@@ -8763,13 +9440,24 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
       assert.ok(roundSnap.dist <= 2, `第 ${round} 轮切回 A 稳态距底应 <=2px，实际 ${roundSnap.dist}`);
       assert.equal(roundSnap.jumpVisible, false, `第 ${round} 轮贴底切回 A 不得误弹回到底部按钮`);
     }
+    const switchGuardLog = await session.cdp.eval(`window.__abaRace.getSwitchGuardLog()`);
+    assert.ok(
+      switchGuardLog.some(e => e.fromScope === "A" && e.toScope === "B" && e.staleRightOpen === true && e.openTarget === false && e.rightOpenVisual === false),
+      `A->B 切换瞬间必须经过旧帧(true) vs 目标态(false) 差异态并由错帧守卫瞬切为 false，实测：${JSON.stringify(switchGuardLog)}`,
+    );
+    assert.ok(
+      switchGuardLog.some(e => e.fromScope === "B" && e.toScope === "A" && e.staleRightOpen === false && e.openTarget === true && e.rightOpenVisual === true),
+      `B->A 切换瞬间必须经过旧帧(false) vs 目标态(true) 差异态并由错帧守卫瞬切为 true，实测：${JSON.stringify(switchGuardLog)}`,
+    );
 
     // 2) 离底阅读态跨列宽保护：上滑离底 -> 切 B（后台 A 继续增高）-> 切回 A 不误吸底、原锚点行稳留视口且回到底部按钮显现
     const detachedSnap = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
+      ${abaPageHelpers}
+      const el = getScroller();
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 520);
-      await new Promise(r => setTimeout(r, 250));
+      await waitUntil(() => getDist(getScroller()) > 100 && Boolean(document.querySelector("#aba-main-col .scroll-to-bottom")?.getBoundingClientRect().width > 0), "离底状态与回底按钮稳定");
+      await waitLayoutStable(3);
       const er = el.getBoundingClientRect();
       const rows = Array.from(el.querySelectorAll("[data-index]")).map(node => ({
         key: node.getAttribute("data-row-key"),
@@ -8778,17 +9466,27 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
       })).sort((a, b) => a.top - b.top);
       const anchor = rows.find(r => r.bot > 20 && r.top < er.height) || rows[0];
       window.__abaRace.switchTo("B");
-      await new Promise(r => setTimeout(r, 120));
+      await waitUntil(() => {
+        const host = document.querySelector("#aba-grid-host");
+        const sc = getScroller();
+        return host?.dataset.threadId === "B" && Boolean(sc) && sc.clientWidth > ${baseWidthA + 200};
+      }, "离底态切至 B 就绪");
+      await flushFrames(2);
       window.__abaRace.pushStream(4);
-      await new Promise(r => setTimeout(r, 120));
+      await flushFrames(2);
       window.__abaRace.switchTo("A");
-      await new Promise(r => setTimeout(r, 280));
-      const el2 = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
+      await waitUntil(() => {
+        const host = document.querySelector("#aba-grid-host");
+        const sc = getScroller();
+        return host?.dataset.threadId === "A" && Boolean(sc) && sc.clientWidth === ${baseWidthA};
+      }, "离底态切回 A 就绪");
+      await waitLayoutStable(3);
+      const el2 = getScroller();
       const er2 = el2.getBoundingClientRect();
       const anchorAfter = Array.from(el2.querySelectorAll("[data-index]")).find(node => node.getAttribute("data-row-key") === anchor.key);
       const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
       return {
-        distAfter: Math.max(0, el2.scrollHeight - el2.clientHeight - el2.scrollTop),
+        distAfter: getDist(el2),
         driftPx: anchorAfter ? Math.abs(anchorAfter.getBoundingClientRect().top - er2.top - anchor.top) : 999,
         jumpVisible: Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0),
       };
@@ -8799,9 +9497,16 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
 
     // 3) 跨行划词选区 + 顶部 prepend 加载更早历史仍保活选区行键不丢失
     const pinAfterPrepend = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
+      ${abaPageHelpers}
+      const el = getScroller();
       el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) * 0.65);
-      await new Promise(r => setTimeout(r, 220));
+      await waitUntil(() => {
+        const sc = getScroller();
+        if (!sc) return false;
+        const top = sc.getBoundingClientRect().top;
+        return Array.from(sc.querySelectorAll("[data-index]")).filter(node => node.getBoundingClientRect().height > 60 && node.getBoundingClientRect().top > top).length >= 2;
+      }, "中段滚动待划词行就绪");
+      await waitLayoutStable(2);
       const rows = Array.from(el.querySelectorAll("[data-index]")).filter(node => node.getBoundingClientRect().height > 60 && node.getBoundingClientRect().top > el.getBoundingClientRect().top);
       const r0 = rows[0];
       const r1 = rows[1];
@@ -8813,12 +9518,19 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
       const sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(range);
-      await new Promise(r => setTimeout(r, 120));
+      await waitUntil(() => (window.getSelection()?.toString() || "").length > 0, "划词选区就绪");
+      await flushFrames(3);
       const selBefore = (sel.toString() || "").length;
+      const shBeforePrepend = el.scrollHeight;
       window.__abaRace.prependOlder(10);
-      await new Promise(r => setTimeout(r, 180));
+      await waitUntil(() => (getScroller()?.scrollHeight ?? 0) > shBeforePrepend + 500, "顶部 prepend 增高提交");
+      await waitLayoutStable(2);
       el.scrollTop = 0;
-      await new Promise(r => setTimeout(r, 260));
+      await waitUntil(() => {
+        const sc = getScroller();
+        return Boolean(sc) && sc.scrollTop <= 2 && Boolean(sc.querySelector('[data-index="0"]'));
+      }, "滚至顶部后首行挂载稳定");
+      await waitLayoutStable(3);
       const mountedKeys = Array.from(el.querySelectorAll("[data-index]")).map(node => node.getAttribute("data-row-key"));
       const selAfter = (window.getSelection()?.toString() || "").length;
       window.getSelection()?.removeAllRanges();
@@ -8832,36 +9544,45 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     // 4) S8 回归：离底态因内容缩矮（如 Mermaid 图表切源码）被浏览器物理钳制触底（dist=0, 按钮隐藏, autoFollow 仍为 false）后，
     //    再由非 scroll 引发内容撑高（切回图表）必须立刻重新显现回底按钮且不强拉底部
     const s8JumpSync = await session.cdp.eval(`(async () => {
-      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").closest('[role="log"]');
+      ${abaPageHelpers}
+      const el = getScroller();
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      await new Promise(r => setTimeout(r, 120));
+      await waitUntil(() => getDist(el) <= 2, "S8 归底就绪");
+      await flushFrames(2);
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
-      await new Promise(r => setTimeout(r, 180));
+      await waitUntil(() => getDist(el) > 100, "S8 离底就绪");
+      await waitLayoutStable(2);
       const rows = Array.from(el.querySelectorAll("[data-index]"));
       const lastRow = rows[rows.length - 1];
+      const shBeforeAppend = el.scrollHeight;
       const box = document.createElement("div");
       box.style.cssText = "display:block;width:100%;flex-shrink:0;height:800px;";
       lastRow.appendChild(box);
-      await new Promise(r => setTimeout(r, 200));
+      await waitUntil(() => el.scrollHeight >= shBeforeAppend + 400, "S8 注入 800px 节点完成重测");
+      await waitLayoutStable(2);
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
-      await new Promise(r => setTimeout(r, 200));
+      await waitUntil(() => getDist(el) >= 200, "S8 离底 400px 定位稳定");
+      await waitLayoutStable(2);
       // 模拟 Mermaid 图表切源码：高度骤降 800px 触发浏览器物理钳制 scrollTop 到新底部（非主动下滑）
+      const shBeforeShrink = el.scrollHeight;
       box.style.height = "0px";
-      await new Promise(r => setTimeout(r, 220));
+      await waitUntil(() => el.scrollHeight <= shBeforeShrink - 400 && getDist(el) <= 2, "S8 缩矮触发物理触底稳定");
+      await waitLayoutStable(3);
       const jumpBefore = Boolean(document.querySelector("#aba-main-col .scroll-to-bottom")?.getBoundingClientRect().width > 0);
       const stBefore = el.scrollTop;
       const shBefore = el.scrollHeight;
       // 模拟 Mermaid 源码切回图表：非 scroll 撑高 +800px
       box.style.height = "800px";
-      await new Promise(r => setTimeout(r, 240));
+      await waitUntil(() => el.scrollHeight >= shBefore + 400, "S8 撑高 +800px 重测完成");
+      await waitLayoutStable(3);
       const jumpAfter = Boolean(document.querySelector("#aba-main-col .scroll-to-bottom")?.getBoundingClientRect().width > 0);
       const res = {
         jumpBefore,
         jumpAfter,
         stDelta: Math.abs(el.scrollTop - stBefore),
         shDelta: el.scrollHeight - shBefore,
-        distAfter: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+        distAfter: getDist(el),
       };
       box.remove();
       return res;

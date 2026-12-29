@@ -257,8 +257,6 @@ pub(crate) struct WorkspaceRuntime {
     workspace_paths_exist_slots: Arc<Semaphore>,
     workspace_mention_search_slots: Arc<Semaphore>,
     workspace_path_index: workspace::WorkspaceIndexService,
-    #[cfg(test)]
-    workspace_mention_index: workspace::MentionIndexCache,
     image_previews: std::sync::Mutex<image_preview::PreviewCache>,
     image_preview_slots: Arc<Semaphore>,
     browser_tunnels: browser::Registry,
@@ -276,8 +274,6 @@ impl WorkspaceRuntime {
             workspace_paths_exist_slots: Arc::new(Semaphore::new(4)),
             workspace_mention_search_slots: Arc::new(Semaphore::new(4)),
             workspace_path_index: Default::default(),
-            #[cfg(test)]
-            workspace_mention_index: Default::default(),
             image_previews: std::sync::Mutex::new(image_preview::PreviewCache::default()),
             image_preview_slots: Arc::new(Semaphore::new(2)),
             browser_tunnels: browser::Registry::new(),
@@ -448,11 +444,6 @@ impl WorkspaceRuntime {
 
     pub(crate) fn path_index(&self) -> &workspace::WorkspaceIndexService {
         &self.workspace_path_index
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mention_index(&self) -> &workspace::MentionIndexCache {
-        &self.workspace_mention_index
     }
 
     pub(crate) fn browser_tunnels(&self) -> &browser::Registry {

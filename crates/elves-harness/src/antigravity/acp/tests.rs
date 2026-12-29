@@ -283,6 +283,57 @@ fn copy_of_cmd_exe(target: &std::path::Path) {
 async fn spawn_retries_briefly_while_an_update_replaces_the_executable() {
     // 用户要求启动会话不能被更新影响：更新替换 agy 的瞬间可执行文件短暂不存在，启动会失败，
     // 此时应在更新进行中重试几次，而不是把一次失败的会话启动交给用户。
+    struct UpdatingFlagGuard {
+        config: EnvConfig,
+    }
+    impl UpdatingFlagGuard {
+        fn activate(config: EnvConfig) -> Self {
+            super::super::agy_update::set_updating_for_test(&config, true);
+            Self { config }
+        }
+    }
+    impl Drop for UpdatingFlagGuard {
+        fn drop(&mut self) {
+            super::super::agy_update::set_updating_for_test(&self.config, false);
+        }
+    }
+
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl AbortOnDrop {
+        fn new(handle: tokio::task::AbortHandle) -> Self {
+            Self(Some(handle))
+        }
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    struct ResumeTimeOnDrop(bool);
+    impl ResumeTimeOnDrop {
+        fn pause() -> Self {
+            tokio::time::pause();
+            Self(true)
+        }
+        fn resume(&mut self) {
+            if self.0 {
+                self.0 = false;
+                tokio::time::resume();
+            }
+        }
+    }
+    impl Drop for ResumeTimeOnDrop {
+        fn drop(&mut self) {
+            self.resume();
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("late-agy.exe");
     let config = EnvConfig {
@@ -290,33 +341,68 @@ async fn spawn_retries_briefly_while_an_update_replaces_the_executable() {
         user: "tester".into(),
         executable: "/home/tester/.local/bin/agy".into(),
     };
-    super::super::agy_update::set_updating_for_test(&config, true);
+    let _updating_guard = UpdatingFlagGuard::activate(config.clone());
+
+    // 1) 更新进行中可执行文件短暂缺失 -> 首次 spawn 失败后进入 1s 重试等待，文件恢复后在下一次重试窗口内成功。
     let lease = super::super::agy_update::lease(&config);
-    let writer = tokio::spawn({
-        let exe = exe.clone();
-        async move {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            copy_of_cmd_exe(&exe);
-        }
-    });
     let mut command = fixture_command(&exe);
     command.args(["/c", "ping", "-n", "20", "127.0.0.1"]);
-    let started = std::time::Instant::now();
-    let (client, _channels) = AcpClient::spawn_command_leased(command, Some(lease))
+    let mut time_guard = ResumeTimeOnDrop::pause();
+    let mut spawn_task = tokio::spawn(AcpClient::spawn_command_leased(command, Some(lease)));
+    let mut spawn_abort = AbortOnDrop::new(spawn_task.abort_handle());
+    // 推进 500ms：spawn_task 同步跑完第 1 次失败的 command.spawn() 并停在 1s 重试定时器上。
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(
+        !spawn_task.is_finished(),
+        "文件出现之前首次启动失败必须进入重试等待，不能提前报错返回"
+    );
+    copy_of_cmd_exe(&exe);
+    // 再推进 600ms 越过第 1 次 1s 重试定时器，确认文件恢复后重试立即成功。
+    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::task::yield_now().await;
+    time_guard.resume();
+    let (client, _channels) = tokio::time::timeout(Duration::from_secs(5), &mut spawn_task)
         .await
+        .expect("可执行文件恢复后应在重试周期内成功启动，不能拖住会话启动")
+        .unwrap()
         .expect("更新进行中的启动失败应被重试");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(500),
-        "文件出现之前启动是失败的，能成功说明确实重试过：{elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "重试要有上限，不能拖住会话启动"
-    );
+    spawn_abort.disarm();
+    assert!(client.is_live());
     client.close().await;
-    writer.await.unwrap();
-    super::super::agy_update::set_updating_for_test(&config, false);
+
+    // 2) 更新进行中若可执行文件始终未恢复，达到重试上限（3 次 × 1s）后必须立刻失败返回，不能无限拖住会话启动。
+    let missing_lease = super::super::agy_update::lease(&config);
+    let missing_cmd = fixture_command(&dir.path().join("never-appears-agy.exe"));
+    let mut cap_time_guard = ResumeTimeOnDrop::pause();
+    let mut capped_task = tokio::spawn(AcpClient::spawn_command_leased(
+        missing_cmd,
+        Some(missing_lease),
+    ));
+    let mut capped_abort = AbortOnDrop::new(capped_task.abort_handle());
+    // 须按 1s 周期逐轮步进，避免单次大跨度 advance 使后续 sleep(1s) 叠加在更高虚拟时刻上。
+    for step in 1..=2 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !capped_task.is_finished(),
+            "第 {step} 次更新重试后窗口（3 次 × 1s）未耗尽，不应提前放弃"
+        );
+    }
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !capped_task.is_finished(),
+        "第 3 次更新重试等待（1s）尚未到期前不应提前放弃"
+    );
+    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::task::yield_now().await;
+    cap_time_guard.resume();
+    let capped_res = tokio::time::timeout(Duration::from_secs(2), &mut capped_task)
+        .await
+        .expect("达到重试上限后必须立即失败返回，不能拖住会话启动")
+        .unwrap();
+    capped_abort.disarm();
+    assert!(capped_res.is_err(), "文件始终未恢复时最终必须返回启动错误");
 }
 
 #[cfg(windows)]
@@ -476,6 +562,68 @@ async fn graceful_close_falls_back_to_killing_the_tree_when_the_root_ignores_std
 // ---- 顺序屏障：客户端层（真实 stdout 读取任务 + 自定义消费者）----
 
 /// 用 node 模拟 agy：收到 `fixture/emit` 就把 `frames` 逐行写到 stdout，再答复空结果。
+fn build_node_acp_command(script: &str) -> tokio::process::Command {
+    let mut command = crate::process::hidden_tokio_command("node");
+    command
+        .args(["-e", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+async fn spawn_node_acp_with_ping(script: &str) -> (Arc<AcpClient>, AcpChannels) {
+    let (client, channels) = AcpClient::spawn_command(build_node_acp_command(script))
+        .await
+        .unwrap();
+    client
+        .request_with_timeout("fixture/ping", json!({}), Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    (client, channels)
+}
+
+fn spawn_update_pump(
+    order: Arc<OrderBarriers>,
+    mut updates: mpsc::UnboundedReceiver<Value>,
+    log: EventLog,
+    per_update_delay: Duration,
+    prefix: Option<&'static str>,
+    mut entered: Option<oneshot::Sender<()>>,
+    mut release: Option<oneshot::Receiver<()>>,
+) {
+    let guard = order.attach();
+    tokio::spawn(async move {
+        let _guard = guard;
+        while let Some(frame) = updates.recv().await {
+            if let Some(id) = crate::antigravity::order_barrier::barrier_id(&frame) {
+                order.release(id);
+            } else {
+                if let Some(tx) = entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release.take() {
+                    let _ = rx.await;
+                }
+                // 延迟为零时不进定时器：Windows 上 sleep(0) 仍按定时器粒度等待，会把 3000 帧的突发用例拖成数十秒。
+                if !per_update_delay.is_zero() {
+                    tokio::time::sleep(per_update_delay).await;
+                }
+                if let Some(prefix) = prefix {
+                    let text = frame["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_owned();
+                    log.lock().unwrap().push(format!("{prefix}{text}"));
+                } else if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+                    log.lock().unwrap().push(text.to_owned());
+                }
+            }
+        }
+    });
+}
+
 async fn order_fixture() -> (Arc<AcpClient>, AcpChannels) {
     order_fixture_with("").await
 }
@@ -489,19 +637,7 @@ async fn order_fixture_with(extra: &str) -> (Arc<AcpClient>, AcpChannels) {
             {extra}\
             console.log(JSON.stringify({{id:q.id,result:{{}}}}));}});"
     );
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args(["-e", script.as_str()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
-    client
-        .request_with_timeout("fixture/ping", json!({}), Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    (client, channels)
+    spawn_node_acp_with_ping(script.as_str()).await
 }
 
 #[tokio::test]
@@ -583,30 +719,18 @@ fn spawn_consumers(
     log: EventLog,
 ) {
     let AcpChannels {
-        mut updates,
+        updates,
         mut requests,
     } = channels;
-    let guard = client.order().attach();
-    let pump_client = client.clone();
-    let pump_log = log.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        while let Some(frame) = updates.recv().await {
-            if let Some(id) = crate::antigravity::order_barrier::barrier_id(&frame) {
-                pump_client.order().release(id);
-            } else {
-                // 延迟为零时不进定时器：Windows 上 sleep(0) 仍按定时器粒度等待，会把 3000 帧的突发用例拖成数十秒。
-                if !per_update_delay.is_zero() {
-                    tokio::time::sleep(per_update_delay).await;
-                }
-                let text = frame["params"]["update"]["content"]["text"]
-                    .as_str()
-                    .unwrap_or("?")
-                    .to_owned();
-                pump_log.lock().unwrap().push(format!("u:{text}"));
-            }
-        }
-    });
+    spawn_update_pump(
+        client.order().clone(),
+        updates,
+        log.clone(),
+        per_update_delay,
+        Some("u:"),
+        None,
+        None,
+    );
     tokio::spawn(async move {
         while let Some(OrderedRequest { request, order }) = requests.recv().await {
             if let Some(order) = order {
@@ -760,21 +884,81 @@ async fn request_before_pump_attach_carries_no_order_wait() {
     client.close().await;
 }
 
-// 进程在输出最后几帧通知后退出：合成的 503 回包也要排在这些通知之后，
+// 用户要求（AGY-009）：进程在输出最后几帧通知后退出时，合成的 503 回包也要排在这些通知之后，
 // 否则轮次先以错误收尾，随后处理的文字帧会落成已结束轮次之后的新消息。
 #[tokio::test]
 async fn disconnect_error_reply_waits_for_updates_queued_before_exit() {
     let tail = chunk_frame("tail").to_string();
-    let (client, channels) = order_fixture_with(&format!(
-        "if(q.method==='session/prompt'){{console.log({});setTimeout(()=>process.exit(0),150);return;}}",
+    let script = format!(
+        "const rl = require('readline').createInterface({{ input: process.stdin }});\
+         rl.on('line', (line) => {{\
+           const q = JSON.parse(line);\
+           if (q.method === 'fixture/exit') {{ process.exit(0); }}\
+           if (q.method === 'session/prompt') {{ console.log({}); return; }}\
+           if (q.id !== undefined) {{ console.log(JSON.stringify({{ id: q.id, result: {{}} }})); }}\
+         }});",
         serde_json::to_string(&tail).unwrap()
-    ))
-    .await;
+    );
+    let (client, channels) = spawn_node_acp_with_ping(script.as_str()).await;
+
     let log: EventLog = Arc::default();
-    spawn_consumers(&client, channels, Duration::from_millis(200), log.clone());
-    let result = client
-        .request_with_timeout("session/prompt", json!({}), Some(Duration::from_secs(10)))
-        .await;
+    let (tail_entered_tx, tail_entered_rx) = oneshot::channel::<()>();
+    let (release_tail_tx, release_tail_rx) = oneshot::channel::<()>();
+    let AcpChannels {
+        updates,
+        requests: _requests,
+    } = channels;
+    spawn_update_pump(
+        client.order().clone(),
+        updates,
+        log.clone(),
+        Duration::ZERO,
+        Some("u:"),
+        Some(tail_entered_tx),
+        Some(release_tail_rx),
+    );
+
+    let mut exited = client.exited_watch();
+    let prompt_client = client.clone();
+    let prompt_task = tokio::spawn(async move {
+        prompt_client
+            .request_with_timeout("session/prompt", json!({}), Some(Duration::from_secs(10)))
+            .await
+    });
+
+    // 1) 确定性等到 tail 通知已入队并停在通知泵处理中，再发出控制信号让子进程退出。
+    tokio::time::timeout(Duration::from_secs(5), tail_entered_rx)
+        .await
+        .expect("通知泵应在超时前收到退出前发出的 tail 通知")
+        .expect("tail 通知观测通道不应提前关闭");
+    client
+        .notify("fixture/exit", json!({}))
+        .await
+        .expect("发送确定性退出信号失败");
+
+    // 2) 等到读帧循环已跑完 finalize_disconnect（发出 503 与屏障帧）并置位 exited_watch。
+    tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+        .await
+        .expect("子进程收到退出信号后应迅速退出并触发 finalize_disconnect")
+        .unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !prompt_task.is_finished(),
+        "断开前入队的 tail 通知尚未处理完前，合成 503 回包必须等待顺序屏障，不得提前返回"
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "放行通知泵前 tail 通知尚未完成处理"
+    );
+
+    // 3) 放行通知泵后，tail 先落 log 再释放屏障，随后 prompt 以 503 错误收尾。
+    let _ = release_tail_tx.send(());
+    let result = tokio::time::timeout(Duration::from_secs(5), prompt_task)
+        .await
+        .expect("放行通知泵后 prompt 应在屏障释放后立即返回")
+        .unwrap();
     let at_return = log.lock().unwrap().clone();
     assert!(result.is_err(), "进程退出时未答复的 prompt 应以错误结束");
     assert_eq!(
@@ -814,15 +998,9 @@ async fn agent_cannot_forge_a_barrier_frame() {
 
 #[tokio::test]
 async fn dropping_acp_client_without_close_immediately_terminates_child_and_releases_lease() {
-    let mut command = crate::process::hidden_tokio_command("node");
     // 故意忽略 stdin EOF（用定时保活句柄），验证不调用 close() 直接 drop(client) 仍能立刻终止子进程，
     // 不会因为读帧任务持有强 Arc 而破坏 kill_on_drop / KILL_ON_JOB_CLOSE。
-    command
-        .args(["-e", "setInterval(() => {}, 60000);"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let command = build_node_acp_command("setInterval(() => {}, 60000);");
     let config = EnvConfig {
         distribution: "drop-kill-test".into(),
         user: "tester".into(),
@@ -904,14 +1082,20 @@ fn acp_command_with_conn_id_injects_wsl_env_without_affecting_local() {
 }
 
 async fn spawn_node_multiplexed_script(script: &str) -> Arc<AcpClient> {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args(["-e", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    AcpClient::spawn_command_multiplexed(command).await.unwrap()
+    AcpClient::spawn_command_multiplexed(build_node_acp_command(script))
+        .await
+        .unwrap()
+}
+
+async fn spawn_node_multiplexed_json_handler(handler_body: &str) -> Arc<AcpClient> {
+    let script = format!(
+        "const rl = require('readline').createInterface({{ input: process.stdin }});\
+         rl.on('line', (line) => {{\
+           let q; try {{ q = JSON.parse(line); }} catch {{ return; }}\
+           {handler_body}\
+         }});"
+    );
+    spawn_node_multiplexed_script(&script).await
 }
 
 #[tokio::test]
@@ -974,36 +1158,29 @@ async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_r
         .unwrap();
     assert_eq!(early2["params"]["sessionId"], "s-2");
 
-    // 2. s-1 通知泵故意慢 500ms，验证 s-2 的 prompt 回执不被 s-1 的屏障阻塞，且双方帧互不串台。
+    // 2. s-1 通知泵通过确定性门控停在慢处理点，验证在 s-1 尚未放行前 s-2 的 prompt 回执可直接完成、不被 s-1 屏障阻塞，且双方帧互不串台。
     let s1_log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let s2_log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let s1_order = s1.order.clone();
-    let s1_log_c = s1_log.clone();
-    tokio::spawn(async move {
-        let _guard = s1_order.attach();
-        while let Some(frame) = s1.channels.updates.recv().await {
-            if let Some(id) = super::super::order_barrier::barrier_id(&frame) {
-                s1_order.release(id);
-            } else {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Some(t) = frame["params"]["update"]["content"]["text"].as_str() {
-                    s1_log_c.lock().unwrap().push(t.to_owned());
-                }
-            }
-        }
-    });
-    let s2_order = s2.order.clone();
-    let s2_log_c = s2_log.clone();
-    tokio::spawn(async move {
-        let _guard = s2_order.attach();
-        while let Some(frame) = s2.channels.updates.recv().await {
-            if let Some(id) = super::super::order_barrier::barrier_id(&frame) {
-                s2_order.release(id);
-            } else if let Some(t) = frame["params"]["update"]["content"]["text"].as_str() {
-                s2_log_c.lock().unwrap().push(t.to_owned());
-            }
-        }
-    });
+    let (s1_entered_tx, s1_entered_rx) = oneshot::channel::<()>();
+    let (s1_release_tx, s1_release_rx) = oneshot::channel::<()>();
+    spawn_update_pump(
+        s1.order.clone(),
+        s1.channels.updates,
+        s1_log.clone(),
+        Duration::ZERO,
+        None,
+        Some(s1_entered_tx),
+        Some(s1_release_rx),
+    );
+    spawn_update_pump(
+        s2.order.clone(),
+        s2.channels.updates,
+        s2_log.clone(),
+        Duration::ZERO,
+        None,
+        None,
+        None,
+    );
 
     let c_a = client.clone();
     let t_a = tokio::spawn(async move {
@@ -1011,18 +1188,31 @@ async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_r
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let b_started = std::time::Instant::now();
-    client
-        .session_prompt("s-2", vec![json!({"type":"text","text":"fast"})])
+    tokio::time::timeout(Duration::from_secs(5), s1_entered_rx)
         .await
-        .unwrap();
-    let b_elapsed = b_started.elapsed();
+        .expect("s-1 通知泵应先收到 slow 帧并停在慢处理点")
+        .expect("s-1 通知泵观测通道不应提前关闭");
+
+    // 在 s-1 尚未放行前执行 s-2：若跨会话串行阻塞则此处必超时，直接完成即可确定性证明并发非阻塞。
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.session_prompt("s-2", vec![json!({"type":"text","text":"fast"})]),
+    )
+    .await
+    .expect("s-2 回执不应被停滞中的 s-1 通知泵屏障拖住")
+    .unwrap();
     assert!(
-        b_elapsed < Duration::from_millis(300),
-        "s-2 回执不应被 s-1 500ms 慢通知泵拖住，实际 {b_elapsed:?}"
+        !t_a.is_finished(),
+        "s-1 通知泵未放行前，s-1 自身回执仍应被 s-1 顺序屏障拦住"
     );
-    t_a.await.unwrap();
+    assert!(s1_log.lock().unwrap().is_empty());
+    assert_eq!(s2_log.lock().unwrap().as_slice(), ["s-2:fast"]);
+
+    let _ = s1_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), t_a)
+        .await
+        .expect("放行 s-1 通知泵后回执应立即完成")
+        .unwrap();
     assert_eq!(s1_log.lock().unwrap().as_slice(), ["s-1:slow"]);
     assert_eq!(s2_log.lock().unwrap().as_slice(), ["s-2:fast"]);
 
@@ -1070,11 +1260,8 @@ async fn multiplexed_client_isolates_sessions_barriers_early_frames_and_cancel_r
 #[tokio::test]
 async fn multiplexed_cancel_cleans_pending_reply_respond_touches_activity_and_eviction_cleans_elicitation()
  {
-    let client = spawn_node_multiplexed_script(
+    let client = spawn_node_multiplexed_json_handler(
         r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
   if (!q.method) return;
   if (q.method === 'fixture/hang') {
     // 故意不回复，测试外层 timeout 取消后 PendingReplyGuard 立即清理 pending 表
@@ -1109,19 +1296,33 @@ rl.on('line', (line) => {
     return;
   }
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
-});
 "#,
     )
     .await;
     let mut s1 = client.attach_session("s-1");
 
-    // 1) 外层 timeout 取消在途 RPC 时，PendingReplyGuard 必须立即清理 pending 条目。
-    let hang_res = tokio::time::timeout(
-        Duration::from_millis(60),
-        client.request_with_timeout("fixture/hang", json!({}), None),
-    )
-    .await;
-    assert!(hang_res.is_err(), "挂起请求应触发外层超时");
+    // 1) 先经 written 通道确定挂起 RPC 已真实登记进 pending 表并写出 stdin，再主动取消外层任务，
+    //    验证 PendingReplyGuard 立即清理 pending 条目。
+    let (written_tx, written_rx) = oneshot::channel();
+    let hang_client = client.clone();
+    let hang_task = tokio::spawn(async move {
+        hang_client
+            .request_observing_write("fixture/hang", json!({}), None, Some(written_tx))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), written_rx)
+        .await
+        .expect("fixture/hang 应在超时前完成入表与写入")
+        .expect("fixture/hang 写入观测通道不应提前关闭");
+    assert!(
+        client.has_in_flight_requests().await,
+        "取消前挂起请求必须已真实登记在 pending 表中"
+    );
+    hang_task.abort();
+    let join_err = hang_task
+        .await
+        .expect_err("主动取消挂起 RPC 任务后应返回 Cancelled");
+    assert!(join_err.is_cancelled());
     assert!(
         !client.has_in_flight_requests().await,
         "外层取消后 pending 表不得残留幽灵条目锁死宿主回收"
@@ -1194,11 +1395,8 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn multiplexed_concurrent_write_frame_serializes_via_write_gate_without_false_503() {
-    let client = spawn_node_multiplexed_script(
+    let client = spawn_node_multiplexed_json_handler(
         r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
   if (q.id === undefined) return;
   if (q.method === 'session/prompt') {
     const sid = q.params.sessionId;
@@ -1214,7 +1412,6 @@ rl.on('line', (line) => {
     return;
   }
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
-});
 "#,
     )
     .await;
@@ -1257,14 +1454,10 @@ rl.on('line', (line) => {
 #[tokio::test]
 async fn writer_broken_marks_client_unhealthy_and_pool_evicts_poisoned_host() {
     let spawn_live_client = || {
-        spawn_node_multiplexed_script(
+        spawn_node_multiplexed_json_handler(
             r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
   if (q.id === undefined) return;
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { ok: true } }));
-});
 "#,
         )
     };
@@ -1397,34 +1590,76 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn cancelled_write_frame_does_not_poison_healthy_shared_host() {
-    let client = spawn_node_multiplexed_script(
+    let client = spawn_node_multiplexed_json_handler(
         r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
   if (q.id === undefined) return;
   console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { ok: true, m: q.method } }));
-});
 "#,
     )
     .await;
 
-    // 连续发起大量在极短窗口内被取消的并发写入与正常请求，验证 `writer.reserve()` 保证取消不会导致
-    // 后续 `try_send` 撞满 `channel(1)` 而错误置位 `writer_broken` 毒死健康共享宿主。
+    // 确定性占满底层容量-1 writer 通道的唯一槽位，分别验证：
+    // 1) 写任务阻塞在 `writer.reserve()` 上后被取消，会正确释放 `write_gate` 且绝不错误置位 `writer_broken`；
+    // 2) 当通道槽位被占用时，后续正常请求会在 `writer.reserve()` 等待槽位腾空而非 `try_send` 撞满毒死健康共享宿主。
     let large_text = "x".repeat(64 * 1024);
-    for round in 0..20usize {
+    for round in 0..3usize {
+        // 1) 先占满容量-1 通道唯一槽位，确定性让写任务持有 write_gate 并阻塞在 writer.reserve()，随后取消。
+        let hold_for_cancel = client
+            .writer
+            .reserve()
+            .await
+            .expect("健康宿主 writer 通道应可预留");
         let c1 = client.clone();
         let payload = large_text.clone();
         let cancelled = tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_micros(50),
-                c1.notify(
+            let _ = c1
+                .notify(
                     "session/cancel",
                     json!({ "sessionId": format!("c-{round}"), "pad": payload }),
-                ),
-            )
-            .await;
+                )
+                .await;
         });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.write_gate.try_lock().is_ok() {
+                assert!(
+                    !cancelled.is_finished(),
+                    "第 {round} 轮通道满槽时写任务应阻塞在 writer.reserve()，不得直接撞满失败退出"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("被取消写任务应在超时前持锁进入 writer.reserve()");
+        tokio::task::yield_now().await;
+        assert!(
+            !cancelled.is_finished(),
+            "第 {round} 轮通道槽位尚未释放前，写任务应停留在 writer.reserve()"
+        );
+        assert!(
+            client.is_healthy_for_pool(),
+            "第 {round} 轮阻塞在 writer.reserve() 期间不得错误标坏宿主"
+        );
+        cancelled.abort();
+        let cancel_err = cancelled
+            .await
+            .expect_err("取消阻塞中的写任务应返回 Cancelled");
+        assert!(cancel_err.is_cancelled());
+        assert!(
+            client.write_gate.try_lock().is_ok(),
+            "第 {round} 轮写任务取消后必须释放 write_gate"
+        );
+        assert!(
+            client.is_healthy_for_pool(),
+            "第 {round} 轮写取消不得误把健康共享宿主标为 writer_broken"
+        );
+        drop(hold_for_cancel);
+
+        // 2) 模拟通道短暂满槽（如残留帧待写入器消费），验证后续正常请求在 writer.reserve() 等待并在腾槽后成功返回。
+        let hold_for_survivor = client
+            .writer
+            .reserve()
+            .await
+            .expect("健康宿主 writer 通道应可再次预留");
         let c2 = client.clone();
         let survivor = tokio::spawn(async move {
             c2.request_with_timeout(
@@ -1434,9 +1669,28 @@ rl.on('line', (line) => {
             )
             .await
         });
-        let _ = cancelled.await;
-        let res = survivor
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.write_gate.try_lock().is_ok() {
+                assert!(
+                    !survivor.is_finished(),
+                    "第 {round} 轮通道满槽时后续正常请求应等待 writer.reserve()，不得因 try_send 撞满提前失败"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("后续正常请求应在超时前持锁进入 writer.reserve()");
+        tokio::task::yield_now().await;
+        assert!(
+            !survivor.is_finished(),
+            "第 {round} 轮槽位释放前正常请求应停在 writer.reserve() 等待"
+        );
+        assert!(client.is_healthy_for_pool());
+        drop(hold_for_survivor);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), survivor)
             .await
+            .expect("释放通道槽位后正常请求应在超时前完成")
             .unwrap()
             .unwrap_or_else(|e| panic!("第 {round} 轮取消竞态后健康宿主写入失败：{e:#}"));
         assert_eq!(res["ok"], true);
@@ -1451,11 +1705,8 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn auth_stdout_prefix_fails_pending_with_424_and_terminates_child() {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            r#"
+    let command = build_node_acp_command(
+        r#"
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let q; try { q = JSON.parse(line); } catch { return; }
@@ -1465,11 +1716,7 @@ rl.on('line', (line) => {
   }
 });
 "#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    );
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
     let err = client
         .request_with_timeout("authenticate", json!({}), Some(Duration::from_secs(5)))
@@ -1493,11 +1740,8 @@ rl.on('line', (line) => {
 
 #[tokio::test]
 async fn non_json_exit_includes_stderr_detail_and_extracts_authenticated_email() {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            r#"
+    let command = build_node_acp_command(
+        r#"
 console.error('I1211 10:00:00.123456 12345 server_oauth.go:42] OAuth: authenticated successfully as alice@example.com');
 console.error('fatal transport error');
 const rl = require('readline').createInterface({ input: process.stdin });
@@ -1505,11 +1749,7 @@ rl.on('line', () => {
   setTimeout(() => process.exit(2), 30);
 });
 "#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    );
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
     let err = client
         .request_with_timeout("initialize", json!({}), Some(Duration::from_secs(5)))

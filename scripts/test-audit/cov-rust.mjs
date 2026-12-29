@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { isRustProductionFile } from "../check-arch-ratchets.mjs";
-import { DEFAULT_REPO_ROOT, EXIT_FINDINGS, EXIT_OK, EXIT_UNMEASURED, getHeadCommit, runHiddenCommand } from "./shared.mjs";
+import { DEFAULT_REPO_ROOT, EXIT_FINDINGS, EXIT_OK, EXIT_UNMEASURED, compareAscii, getHeadCommit, runHiddenCommand } from "./shared.mjs";
 
 function parseShowEnvOutput(stdout) {
   const env = {};
@@ -28,37 +28,144 @@ function parseShowEnvOutput(stdout) {
   return env;
 }
 
-function findRustupLlvmTool(toolBaseName) {
-  const exe = process.platform === "win32" ? `${toolBaseName}.exe` : toolBaseName;
-  const toolchainsDir = join(homedir(), ".rustup", "toolchains");
-  if (!existsSync(toolchainsDir)) return null;
-  for (const tc of readdirSync(toolchainsDir)) {
-    const rustlib = join(toolchainsDir, tc, "lib", "rustlib");
-    if (!existsSync(rustlib)) continue;
-    for (const target of readdirSync(rustlib)) {
-      const candidate = join(rustlib, target, "bin", exe);
+function findToolInToolchainRoot(toolchainRoot, exeName) {
+  if (!toolchainRoot || !existsSync(toolchainRoot)) return null;
+  const rustlib = join(toolchainRoot, "lib", "rustlib");
+  if (existsSync(rustlib)) {
+    let targets = [];
+    try {
+      targets = readdirSync(rustlib).sort(compareAscii);
+    } catch {
+      targets = [];
+    }
+    for (const target of targets) {
+      const candidate = join(rustlib, target, "bin", exeName);
       if (existsSync(candidate)) return candidate;
     }
   }
+  const directBin = join(toolchainRoot, "bin", exeName);
+  if (existsSync(directBin)) return directBin;
   return null;
+}
+
+/**
+ * 发现 rustup 工具链中的 llvm-profdata / llvm-cov：
+ * 1. 优先尝试 `rustup which <tool>`；
+ * 2. 解析活动工具链（`rustc --print sysroot` 与 `RUSTUP_HOME` + `rustup show active-toolchain`）；
+ * 3. 最后回退遍历 `<RUSTUP_HOME>/toolchains` 目录。
+ */
+export function findRustupLlvmTool(toolBaseName, options = {}) {
+  const platform = options.platform || process.platform;
+  const exe = platform === "win32" ? `${toolBaseName}.exe` : toolBaseName;
+  const env = options.env || process.env;
+  const cwd = options.cwd || DEFAULT_REPO_ROOT;
+  const runCmd = options.runCommand || runHiddenCommand;
+  const home = options.homeDir || homedir();
+  const rustupHome = env.RUSTUP_HOME ? resolve(env.RUSTUP_HOME) : join(home, ".rustup");
+
+  // 1. 优先尝试 rustup which
+  const whichRes = runCmd("rustup", ["which", toolBaseName], { cwd, env });
+  if (!whichRes?.error && whichRes?.status === 0) {
+    const candidate = String(whichRes.stdout || "")
+      .trim()
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+
+  // 2. 解析活动工具链目录（优先 rustup show active-toolchain + RUSTUP_HOME，再试 rustc --print sysroot）
+  const activeRoots = [];
+  const activeRes = runCmd("rustup", ["show", "active-toolchain"], { cwd, env });
+  if (!activeRes?.error && activeRes?.status === 0) {
+    const firstLine = String(activeRes.stdout || "")
+      .trim()
+      .split(/\r?\n/)[0]
+      ?.trim();
+    const tcName = firstLine ? firstLine.split(/\s+/)[0] : "";
+    if (tcName) activeRoots.push(join(rustupHome, "toolchains", tcName));
+  }
+  const sysrootRes = runCmd("rustc", ["--print", "sysroot"], { cwd, env });
+  if (!sysrootRes?.error && sysrootRes?.status === 0) {
+    const sysroot = String(sysrootRes.stdout || "")
+      .trim()
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (sysroot) activeRoots.push(sysroot);
+  }
+  for (const tcRoot of activeRoots) {
+    const hit = findToolInToolchainRoot(tcRoot, exe);
+    if (hit) return hit;
+  }
+
+  // 3. 回退遍历工具链目录
+  const toolchainsDir = join(rustupHome, "toolchains");
+  if (!existsSync(toolchainsDir)) return null;
+  let toolchains = [];
+  try {
+    toolchains = readdirSync(toolchainsDir).sort(compareAscii);
+  } catch {
+    return null;
+  }
+  for (const tc of toolchains) {
+    const hit = findToolInToolchainRoot(join(toolchainsDir, tc), exe);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function parseLlvmCovExportOutput(expRes, repoRoot) {
+  if (!expRes || expRes.error || expRes.status !== 0) {
+    const detail = String(expRes?.stderr || expRes?.error?.message || "")
+      .trim()
+      .slice(0, 300);
+    return { ok: false, error: `llvm-cov export 失败（exit=${expRes?.status ?? "null"}）：${detail || "无输出"}`, lines: [] };
+  }
+  const stdout = String(expRes.stdout || "").trim();
+  if (!stdout) {
+    return { ok: false, error: "llvm-cov export 返回空输出", lines: [] };
+  }
+  let expJson;
+  try {
+    expJson = JSON.parse(stdout);
+  } catch (err) {
+    return { ok: false, error: `解析 llvm-cov export JSON 失败：${err?.message || err}`, lines: [] };
+  }
+  if (!Array.isArray(expJson?.data)) {
+    return { ok: false, error: "llvm-cov export JSON 缺少 data 数组", lines: [] };
+  }
+  const root = resolve(repoRoot);
+  const covered = new Set();
+  for (const f of expJson.data[0]?.files || []) {
+    const rel = relative(root, f.filename).replaceAll("\\", "/");
+    if (rel.startsWith("..") || !isRustProductionFile(rel)) continue;
+    for (const seg of f.segments || []) {
+      // LLVM coverage segment: [line, col, count, hasCount, isRegionEntry, isGapRegion]
+      if (seg[2] > 0 && seg[3] === true) {
+        covered.add(`${rel}:${seg[0]}`);
+      }
+    }
+  }
+  return { ok: true, error: null, lines: [...covered].sort(compareAscii) };
 }
 
 export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options = {}) {
   const root = resolve(repoRoot);
   const pkg = options.packageName;
+  const runCmd = options.runCommand || runHiddenCommand;
+  const findTool = options.findLlvmTool || (name => findRustupLlvmTool(name, { cwd: root, runCommand: runCmd }));
   if (!pkg) {
     return { exitCode: EXIT_UNMEASURED, error: "必须通过 --package <crate> 指定目标 Rust crate（遵循最小作用域边界）" };
   }
 
-  const llvmProfdata = findRustupLlvmTool("llvm-profdata");
-  const llvmCov = findRustupLlvmTool("llvm-cov");
+  const llvmProfdata = findTool("llvm-profdata");
+  const llvmCov = findTool("llvm-cov");
   if (!llvmProfdata || !llvmCov) {
     return { exitCode: EXIT_UNMEASURED, error: "未在 rustup 工具链找到 llvm-profdata / llvm-cov（需安装 llvm-tools-preview）" };
   }
 
-  const showEnv = runHiddenCommand("cargo", ["llvm-cov", "show-env", "--sh"], { cwd: root });
-  if (showEnv.status !== 0) {
-    return { exitCode: EXIT_UNMEASURED, error: `cargo llvm-cov show-env 失败：${showEnv.stderr || showEnv.error?.message || ""}` };
+  const showEnv = runCmd("cargo", ["llvm-cov", "show-env", "--sh"], { cwd: root });
+  if (showEnv?.error || showEnv?.status !== 0) {
+    return { exitCode: EXIT_UNMEASURED, error: `cargo llvm-cov show-env 失败：${showEnv?.stderr || showEnv?.error?.message || ""}` };
   }
 
   const isolatedTargetDir = options.targetDir || join(tmpdir(), `elves-rust-cov-target-${pkg}`);
@@ -68,13 +175,13 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
     CARGO_TARGET_DIR: isolatedTargetDir,
   };
 
-  const buildRes = runHiddenCommand("cargo", ["test", "--no-run", "-p", pkg, "--lib", "--message-format=json"], {
+  const buildRes = runCmd("cargo", ["test", "--no-run", "-p", pkg, "--lib", "--message-format=json"], {
     cwd: root,
     env: covEnv,
     timeout: options.buildTimeoutMs || 300_000,
   });
-  if (buildRes.status !== 0) {
-    return { exitCode: EXIT_UNMEASURED, error: `编译插桩测试失败（-p ${pkg}）：${String(buildRes.stderr || "").slice(0, 400)}` };
+  if (buildRes?.error || buildRes?.status !== 0) {
+    return { exitCode: EXIT_UNMEASURED, error: `编译插桩测试失败（-p ${pkg}）：${String(buildRes?.stderr || buildRes?.error?.message || "").slice(0, 400)}` };
   }
 
   let testExe = null;
@@ -91,7 +198,10 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
     return { exitCode: EXIT_UNMEASURED, error: `未定位到 -p ${pkg} 的插桩测试可执行文件` };
   }
 
-  const listRes = runHiddenCommand(testExe, ["--list"], { cwd: root, env: covEnv });
+  const listRes = runCmd(testExe, ["--list"], { cwd: root, env: covEnv });
+  if (listRes?.error || listRes?.status !== 0) {
+    return { exitCode: EXIT_UNMEASURED, error: `列出 -p ${pkg} 测试用例失败：${String(listRes?.stderr || listRes?.error?.message || "").slice(0, 300)}` };
+  }
   let testNames = String(listRes.stdout || "")
     .split(/\r?\n/)
     .filter(l => l.endsWith(": test"))
@@ -117,7 +227,7 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
       const rawFile = join(profDir, `t-${i}.profraw`);
       const profData = join(profDir, `t-${i}.profdata`);
       const t0 = performance.now();
-      const runRes = runHiddenCommand(testExe, ["--exact", tn, "--nocapture"], {
+      const runRes = runCmd(testExe, ["--exact", tn, "--nocapture"], {
         cwd: root,
         env: { ...covEnv, LLVM_PROFILE_FILE: rawFile },
         timeout: options.testTimeoutMs || 60_000,
@@ -125,12 +235,16 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
       const durationMs = Math.max(0, Math.round(performance.now() - t0));
       const tid = `rust::${pkg}::${tn}`;
 
-      if (runRes.status !== 0 || !existsSync(rawFile)) {
+      if (runRes?.error || runRes?.status !== 0 || !existsSync(rawFile)) {
+        const failed = Boolean(runRes?.error) || runRes?.status !== 0;
         tests[tid] = {
           lang: "rust",
           package: pkg,
           testName: tn,
-          attributionState: runRes.status !== 0 ? "ERROR" : "UNATTRIBUTED_HARNESS",
+          attributionState: failed ? "ERROR" : "UNATTRIBUTED_HARNESS",
+          error: failed
+            ? `测试执行失败（exit=${runRes?.status ?? "null"}）：${String(runRes?.stderr || runRes?.error?.message || "").slice(0, 200)}`
+            : `未生成 .profraw 覆盖文件：${rawFile}`,
           durationMs,
           reachableProdLines: [],
           exclusiveReachableLines: [],
@@ -138,26 +252,38 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
         continue;
       }
 
-      runHiddenCommand(llvmProfdata, ["merge", "-sparse", rawFile, "-o", profData], { cwd: root });
-      const expRes = runHiddenCommand(llvmCov, ["export", "--format=text", `--instr-profile=${profData}`, testExe], { cwd: root });
-      const covered = new Set();
-      if (expRes.status === 0 && expRes.stdout) {
-        try {
-          const expJson = JSON.parse(expRes.stdout);
-          for (const f of expJson.data?.[0]?.files || []) {
-            const rel = relative(root, f.filename).replaceAll("\\", "/");
-            if (rel.startsWith("..") || !isRustProductionFile(rel)) continue;
-            for (const seg of f.segments || []) {
-              // LLVM coverage segment: [line, col, count, hasCount, isRegionEntry, isGapRegion]
-              if (seg[2] > 0 && seg[3] === true) {
-                covered.add(`${rel}:${seg[0]}`);
-              }
-            }
-          }
-        } catch {}
+      const mergeRes = runCmd(llvmProfdata, ["merge", "-sparse", rawFile, "-o", profData], { cwd: root });
+      if (mergeRes?.error || mergeRes?.status !== 0 || !existsSync(profData)) {
+        tests[tid] = {
+          lang: "rust",
+          package: pkg,
+          testName: tn,
+          attributionState: "UNMEASURED",
+          error: `llvm-profdata merge 失败（exit=${mergeRes?.status ?? "null"}）：${String(mergeRes?.stderr || mergeRes?.error?.message || "未产出 .profdata").slice(0, 300)}`,
+          durationMs,
+          reachableProdLines: [],
+          exclusiveReachableLines: [],
+        };
+        continue;
       }
 
-      const sortedLines = [...covered].sort();
+      const expRes = runCmd(llvmCov, ["export", "--format=text", `--instr-profile=${profData}`, testExe], { cwd: root });
+      const parsedCov = parseLlvmCovExportOutput(expRes, root);
+      if (!parsedCov.ok) {
+        tests[tid] = {
+          lang: "rust",
+          package: pkg,
+          testName: tn,
+          attributionState: "UNMEASURED",
+          error: parsedCov.error,
+          durationMs,
+          reachableProdLines: [],
+          exclusiveReachableLines: [],
+        };
+        continue;
+      }
+
+      const sortedLines = parsedCov.lines;
       for (const loc of sortedLines) {
         if (!lineToTests.has(loc)) lineToTests.set(loc, []);
         lineToTests.get(loc).push(tid);
@@ -178,21 +304,39 @@ export function collectRustDynamicContexts(repoRoot = DEFAULT_REPO_ROOT, options
 
   const zeroReachableCovTests = [];
   const zeroExclusiveCovTests = [];
+  let verifiedTests = 0;
+  let unmeasuredTests = 0;
+  let errorTests = 0;
   for (const [tid, info] of Object.entries(tests)) {
-    if (info.attributionState !== "VERIFIED") continue;
+    if (info.attributionState !== "VERIFIED") {
+      if (info.attributionState === "ERROR") errorTests += 1;
+      else unmeasuredTests += 1;
+      continue;
+    }
+    verifiedTests += 1;
     const excl = info.reachableProdLines.filter(loc => (lineToTests.get(loc)?.length || 0) === 1);
     info.exclusiveReachableLines = excl;
     if (info.reachableProdLines.length === 0) zeroReachableCovTests.push(tid);
     else if (excl.length === 0) zeroExclusiveCovTests.push(tid);
   }
 
+  const exitCode = verifiedTests === 0 ? EXIT_UNMEASURED : zeroReachableCovTests.length > 0 || zeroExclusiveCovTests.length > 0 ? EXIT_FINDINGS : EXIT_OK;
+
   return {
     schemaVersion: 1,
-    exitCode: zeroReachableCovTests.length > 0 || zeroExclusiveCovTests.length > 0 ? EXIT_FINDINGS : EXIT_OK,
+    exitCode,
+    ...(verifiedTests === 0
+      ? {
+          error: `在 -p ${pkg} 中未采集到任何 VERIFIED 覆盖用例（total=${testNames.length}, error=${errorTests}, unmeasured=${unmeasuredTests}）`,
+        }
+      : {}),
     baselineCommit: getHeadCommit(root),
     summary: {
       package: pkg,
       totalTests: testNames.length,
+      verifiedTests,
+      errorTests,
+      unmeasuredTests,
       uniqueReachableProdLines: lineToTests.size,
       zeroReachableCovCount: zeroReachableCovTests.length,
       zeroExclusiveCovCount: zeroExclusiveCovTests.length,

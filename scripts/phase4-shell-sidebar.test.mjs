@@ -6243,21 +6243,54 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
   await Promise.all([fgLoad, coalesced]);
 
   // 4) C2-0614：后台仅取消显示读取，保留原写请求、未知回执、草稿与已显示 turns
+  const transportMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
   let threadReadSignal = null;
+  let pendingWriteSignal = null;
+  let convWriteSignal = null;
+  const pendingWriteDeferred = createDeferredPromise();
+  const cancelProbeDeferred = createDeferredPromise();
+  let sendWriteCallCount = 0;
+  const convWriteDeferred = createDeferredPromise();
+  const makeJsonResponse = body => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const sharedBgTransport = transportMod.createFetchRuntimeTransport({
+    getDeviceId: () => "dev-37",
+    getAuthScope: () => '["dev-37",1]',
+    fetchImpl: (url, init = {}) => {
+      const target = String(url);
+      if (target.endsWith("/api/read/thread")) {
+        threadReadSignal = init.signal ?? null;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      if (target.endsWith("/api/action/send")) {
+        sendWriteCallCount += 1;
+        const deferred = sendWriteCallCount === 1 ? pendingWriteDeferred : cancelProbeDeferred;
+        pendingWriteSignal = init.signal ?? null;
+        return new Promise((resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+          void deferred.promise.then(resolve, reject);
+        });
+      }
+      if (target.endsWith("/api/action/markUnread")) {
+        convWriteSignal = init.signal ?? null;
+        return new Promise((resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+          void convWriteDeferred.promise.then(resolve, reject);
+        });
+      }
+      return Promise.resolve(makeJsonResponse({ data: [] }));
+    },
+  });
+  const convTransport = {
+    ...sharedBgTransport,
+    requestJson: (apiPath, body, reqOpts) => sharedBgTransport.request(apiPath, { method: body === undefined ? "GET" : "POST", body, ...reqOpts }),
+  };
   const convCtrl = convMod.createConversationController({
     paneId: "main-lp37",
     paneKind: "main",
     initialThreadId: "thread-a",
-    transport: {
-      requestJson: async (apiPath, _body, reqOpts) => {
-        if (apiPath === "/api/read/thread") {
-          threadReadSignal = reqOpts?.signal ?? null;
-          return new Promise(() => {});
-        }
-        return { data: [] };
-      },
-      getAuthScope: () => '["dev-37",1]',
-    },
+    transport: convTransport,
     sessionStore,
     sidebarStore,
     threadLiveStore,
@@ -6277,12 +6310,60 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
     scope: '["dev-37",1]',
   });
   const pendingWrite = new AbortController();
-  void convCtrl.reloadThread("thread-a").catch(() => {});
-  await Promise.resolve();
-  const abortedCount = convCtrl.abortDisplayReads("页面退入后台");
-  assert.ok(abortedCount >= 1, "退后台必须中止在途会话显示读取");
-  assert.equal(threadReadSignal?.aborted, true);
-  assert.equal(pendingWrite.signal.aborted, false);
+  let pendingWriteSettled = false;
+  const pendingWriteTask = sharedBgTransport
+    .request("/api/action/send", {
+      method: "POST",
+      body: { threadId: "thread-a", text: "后台在途写请求" },
+      signal: pendingWrite.signal,
+    })
+    .finally(() => {
+      pendingWriteSettled = true;
+    });
+  let convWriteSettled = false;
+  const convWriteTask = convCtrl.markThreadUnread("thread-a").finally(() => {
+    convWriteSettled = true;
+  });
+  const reloadTask = convCtrl.reloadThread("thread-a").catch(() => null);
+  try {
+    await Promise.resolve();
+    assert.ok(threadReadSignal, "必须真实捕获到 /api/read/thread 显示读取信号");
+    assert.ok(pendingWriteSignal, "必须将 pendingWrite.signal 真实传入在途 /api/action/send 写请求");
+    const abortedCount = convCtrl.abortDisplayReads("页面退入后台");
+    await Promise.resolve();
+    assert.ok(abortedCount >= 1, "退后台必须中止在途会话显示读取");
+    assert.equal(threadReadSignal?.aborted, true);
+    assert.equal(pendingWrite.signal.aborted, false, "退后台不得误中止在途写请求的 pendingWrite 信号");
+    assert.equal(pendingWriteSignal?.aborted, false, "退后台不得误中止在途 /api/action/send 底层写信号");
+    assert.equal(convWriteSignal?.aborted ?? false, false, "退后台不得误中止控制器自身的在途 /api/action/markUnread 写请求");
+    assert.equal(pendingWriteSettled, false, "退后台不得令在途写请求提前失败或结束");
+    assert.equal(convWriteSettled, false, "退后台不得令控制器自身写请求提前失败或结束");
+    pendingWriteDeferred.resolve(makeJsonResponse({ state: "completed", result: { ok: true, deliveryState: "accepted" } }));
+    convWriteDeferred.resolve(makeJsonResponse({ ok: true }));
+    const writeResult = await pendingWriteTask;
+    assert.equal(writeResult?.state, "completed", "退后台后在途写请求仍须正常完成");
+    assert.equal(await convWriteTask, true, "退后台后控制器自身写请求仍须正常完成");
+    await reloadTask;
+
+    // 反证对照：调用方主动 abort pendingWrite 时，runtimeTransport 必须立即穿透中止底层 /api/action/send fetch signal
+    pendingWriteSignal = null;
+    const cancelProbe = new AbortController();
+    const cancelProbeTask = sharedBgTransport.request("/api/action/send", {
+      method: "POST",
+      body: { threadId: "thread-a", text: "调用方主动中止验证" },
+      signal: cancelProbe.signal,
+    });
+    await Promise.resolve();
+    assert.ok(pendingWriteSignal, "对照写请求必须捕获到底层 fetch signal");
+    cancelProbe.abort("caller-cancel");
+    await assert.rejects(() => cancelProbeTask);
+    assert.equal(pendingWriteSignal.aborted, true, "caller AbortController 必须真实绑定至底层在途写请求信号");
+  } finally {
+    convCtrl.abortDisplayReads("cleanup");
+    pendingWriteDeferred.resolve(makeJsonResponse({ state: "completed", result: { ok: true } }));
+    convWriteDeferred.resolve(makeJsonResponse({ ok: true }));
+    await Promise.allSettled([pendingWriteTask, convWriteTask, reloadTask]);
+  }
   assert.equal(
     receiptStore.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "thread-a" }))?.state,
     "unknown",
@@ -6308,7 +6389,6 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
   assert.match(runtimeSrc, /abortDisplayReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 conversation.abortDisplayReads");
 
   // 6) fix4 G1-E：runtimeTransport 去重请求须按调用方引用计数透传 callerAbort 至底层 fetch signal，且单调用方 abort 立即中止底层请求；多调用方仅在全部 abort 后才中止底层请求
-  const transportMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts");
   const capturedSignals = [];
   const transport = transportMod.createFetchRuntimeTransport({
     fetchImpl: (_url, init = {}) => {
@@ -6579,14 +6659,44 @@ test("[LP-0066] 侧栏旧请求失败后仍完成已排队的 fresh 读取且普
     },
   ];
 
+  const paneRegistryMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/pane-registry.ts");
   const prevHooks = pendingProtoMod.getPendingHostHooks();
   const prevEdit = messageEditMod.editingMessage;
   const prevSession = coreState.session;
+  const prevMainPane = paneRegistryMod.getMainConversationPane();
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevSessionStorage66 = globalThis.sessionStorage;
+  const memSession66 = new Map();
+  const fakeMainPane = { id: "main-lp66", state: { threadId: "t-1", creating: false } };
   try {
+    globalThis.sessionStorage = {
+      getItem: k => (memSession66.has(k) ? memSession66.get(k) : null),
+      setItem: (k, v) => memSession66.set(k, String(v)),
+      removeItem: k => memSession66.delete(k),
+      clear: () => memSession66.clear(),
+      get length() {
+        return memSession66.size;
+      },
+      key: idx => [...memSession66.keys()][idx] ?? null,
+    };
     coreState.setSession({ device: { id: "dev-66", createdAtMs: 1 } });
+    paneRegistryMod.registerMainConversationPane(fakeMainPane);
     for (const c of cases) {
+      memSession66.clear();
       let recoverCalls = 0;
       const notices = [];
+      const scheduledRetryTimers = [];
+      const clearedRetryTimers = [];
+      let nextFakeTimerId = 1000;
+      globalThis.setTimeout = (fn, delay) => {
+        const handle = ++nextFakeTimerId;
+        scheduledRetryTimers.push({ handle, fn, delay });
+        return handle;
+      };
+      globalThis.clearTimeout = handle => {
+        if (handle !== undefined && handle !== null) clearedRetryTimers.push(handle);
+      };
       messageEditMod.setEditingMessage({ threadId: "t-1" });
       protocolUiHooksMod.registerProtocolUiHooks({
         notice: (msg, isErr) => notices.push({ msg, isErr }),
@@ -6621,14 +6731,29 @@ test("[LP-0066] 侧栏旧请求失败后仍完成已排队的 fresh 读取且普
       assert.equal(recoverCalls, c.expectRecover, c.name);
       const stillPending = receiptRegMod.receiptById(rec.id) === rec;
       assert.equal(!stillPending, c.expectCleared, c.name);
+      assert.equal(notices.length, c.expectNotice, `${c.name}：notices 数量必须严格匹配 expectNotice`);
+      if (c.expectNotice > 0) {
+        assert.equal(notices[0].isErr, true, `${c.name}：恢复失败提示须为错误级别`);
+        assert.match(notices[0].msg, /恢复失败/, `${c.name}：恢复失败提示须包含错误原因`);
+      }
+      assert.equal(scheduledRetryTimers.length, c.expectRetry, `${c.name}：预约重试定时器数量必须严格匹配 expectRetry`);
       if (c.expectRetry > 0) {
-        assert.ok(rec.retryTimer != null || stillPending, c.name);
+        assert.equal(stillPending, true, `${c.name}：预约重试时原回执必须独立保持 pending`);
+        assert.equal(scheduledRetryTimers[0].delay, 5000, `${c.name}：必须预约精确 5000ms 重试定时器`);
       }
       pendingStoreMod.savePending(null, rec);
       pendingStateMod.setPending(null);
       pendingProtoMod.stopReceiptChecks?.();
+      if (c.expectRetry > 0) {
+        assert.equal(clearedRetryTimers.includes(scheduledRetryTimers[0].handle), true, `${c.name}：stopReceiptChecks 须清理已预约的 5000ms 重试定时器`);
+      }
     }
   } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.sessionStorage = prevSessionStorage66;
+    paneRegistryMod.unregisterMainConversationPane(fakeMainPane);
+    if (prevMainPane) paneRegistryMod.registerMainConversationPane(prevMainPane);
     pendingProtoMod.registerPendingHostHooks(prevHooks);
     messageEditMod.setEditingMessage(prevEdit);
     coreState.setSession(prevSession);
@@ -7124,7 +7249,10 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
     sessionRecovery: true,
     draft: { text: "其他授权失败稿", skills: [], attachments: [] },
   };
-  const sessionMap = new Map([["elves-failed-inputs", JSON.stringify([legacyFailed, { ...realFailed, sessionRecovery: true }, otherScopeFailed])]]);
+  const sessionMap = new Map([
+    ["elves-failed-inputs", JSON.stringify([legacyFailed, { ...realFailed, sessionRecovery: true }, otherScopeFailed])],
+    ["elves-queue-edits", JSON.stringify([{ threadId: "main", editId: "legacy-edit", deviceId: "dev", state: "editing", text: "旧 sessionStorage 残留" }])],
+  ]);
   const mockSessionStorage = {
     getItem: key => (sessionMap.has(key) ? sessionMap.get(key) : null),
     setItem: (key, val) => {
@@ -7136,45 +7264,116 @@ test("[LP-0064] 服务端编辑完成后清理 queuedEdits 保留待确认回执
   };
   const removedLegacyQueueEdits = [];
   const removedLegacyFailed = [];
+  const recoveryBuckets = new Map([
+    ["queue-edit", new Map([["legacy-edit", { threadId: "main", editId: "legacy-edit", deviceId: "dev", state: "editing", text: "旧取回内容" }]])],
+    [
+      "failed",
+      new Map([
+        [legacyFailed.id, structuredClone(legacyFailed)],
+        [realFailed.id, structuredClone(realFailed)],
+      ]),
+    ],
+    ["draft", new Map([["main", { text: "普通草稿保留", skills: [], attachments: [] }]])],
+    ["pending", new Map()],
+  ]);
   const mockRecoveryStore = {
     list: async (_scope, kind) => {
-      if (kind === "queue-edit") {
-        return [{ id: "legacy-edit", value: { threadId: "main", editId: "legacy-edit", deviceId: "dev", state: "editing", text: "旧取回内容" } }];
-      }
-      if (kind === "failed") {
-        return [
-          { id: legacyFailed.id, value: structuredClone(legacyFailed) },
-          { id: realFailed.id, value: structuredClone(realFailed) },
-        ];
-      }
-      return [];
+      const bucket = recoveryBuckets.get(kind);
+      return bucket ? [...bucket.entries()].map(([id, value]) => ({ id, value: structuredClone(value) })) : [];
     },
     remove: async (_scope, kind, id) => {
+      recoveryBuckets.get(kind)?.delete(id);
       if (kind === "queue-edit") removedLegacyQueueEdits.push(id);
       if (kind === "failed") removedLegacyFailed.push(id);
     },
   };
-  const liveQueuedEdits = new Map();
-  const cleanupResult = await recoveryMod.cleanupLegacyQueuedEditStorage({
-    scope: '["dev",1]',
-    deviceId: "dev",
-    recoveryStore: mockRecoveryStore,
-    sessionStorage: mockSessionStorage,
-  });
-  assert.equal(liveQueuedEdits.size, 0, "旧版 queue-edit 不得复活到 queuedEdits");
-  assert.deepEqual(removedLegacyQueueEdits, ["legacy-edit"], "旧版 IndexedDB queue-edit 必须自动清理");
-  assert.deepEqual(removedLegacyFailed, [legacyFailed.id], "IndexedDB 中的历史 queue-edit-ended 记录应自动清理");
-  assert.deepEqual(
-    cleanupResult.validFailedRecoveries.map(item => item.id),
-    [realFailed.id],
-    "返回的有效失败恢复记录应仅含当前作用域真发送失败记录",
-  );
-  const storedAfterRestore = JSON.parse(mockSessionStorage.getItem("elves-failed-inputs"));
-  assert.deepEqual(
-    storedAfterRestore.map(item => item.id),
-    [realFailed.id, otherScopeFailed.id],
-    "清理旧 queue-edit-ended 时不得误删其他授权作用域的有效恢复记录",
-  );
+  const protocolStoresMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/stores.ts");
+  const prevGlobalSessionStorage = globalThis.sessionStorage;
+  const prevQueuedEditsEntries = [...queueStateLocal.queuedEdits.entries()];
+  const prevEditingQueuedMessage = queueStateLocal.editingQueuedMessage;
+  const prevProtocolRecoveryMethods = {
+    activate: protocolStoresMod.recoveryStore.activate,
+    list: protocolStoresMod.recoveryStore.list,
+    listMany: protocolStoresMod.recoveryStore.listMany,
+    remove: protocolStoresMod.recoveryStore.remove,
+  };
+  try {
+    globalThis.sessionStorage = mockSessionStorage;
+    queueStateLocal.queuedEdits.clear();
+    queueStateLocal.setEditingQueuedMessage(null);
+
+    const cleanupResult = await recoveryMod.cleanupLegacyQueuedEditStorage({
+      scope: '["dev",1]',
+      deviceId: "dev",
+      recoveryStore: mockRecoveryStore,
+      sessionStorage: mockSessionStorage,
+    });
+    assert.deepEqual(removedLegacyQueueEdits, ["legacy-edit"], "旧版 IndexedDB queue-edit 必须自动清理");
+    assert.deepEqual(cleanupResult.removedQueueEditIds, ["legacy-edit"], "返回值必须报告已删除的旧 queue-edit id");
+    assert.equal((await mockRecoveryStore.list('["dev",1]', "queue-edit")).length, 0, "真实存储中的旧 queue-edit 记录必须已清空");
+    assert.deepEqual(removedLegacyFailed, [legacyFailed.id], "IndexedDB 中的历史 queue-edit-ended 记录应自动清理");
+    assert.deepEqual(
+      (await mockRecoveryStore.list('["dev",1]', "failed")).map(entry => entry.id),
+      [realFailed.id],
+      "真实存储中仅保留真发送失败记录",
+    );
+    assert.deepEqual(
+      (await mockRecoveryStore.list('["dev",1]', "draft")).map(entry => entry.id),
+      ["main"],
+      "清理旧 queue-edit 时不得误删普通草稿",
+    );
+    assert.deepEqual(
+      cleanupResult.validFailedRecoveries.map(item => item.id),
+      [realFailed.id],
+      "返回的有效失败恢复记录应仅含当前作用域真发送失败记录",
+    );
+
+    // 模拟重启后走真实 restorePrivateInputs 恢复路径：即使再放入一条旧 queue-edit，也不得复活进全局 queueState.queuedEdits 并自动清理 elves-queue-edits
+    recoveryBuckets
+      .get("queue-edit")
+      .set("legacy-edit-restart", { threadId: "main", editId: "legacy-edit-restart", deviceId: "dev", state: "editing", text: "重启前残留" });
+    Object.assign(protocolStoresMod.recoveryStore, {
+      activate: async scope => ({ owner: scope, generation: "gen-1" }),
+      list: (scope, kind) => mockRecoveryStore.list(scope, kind),
+      listMany: async (scope, kinds) => Promise.all(kinds.map(kind => mockRecoveryStore.list(scope, kind))),
+      remove: (scope, kind, id) => mockRecoveryStore.remove(scope, kind, id),
+    });
+    const restartHooks = pendingMod.createWorkspacePendingHostHooks({
+      auth: { getState: () => ({ deviceId: "dev", authScope: '["dev",1]' }) },
+      composer: { loadDraft: async () => null, saveDraft: async () => {}, deleteDraft: async () => {}, cancelPromptOptimizationsForThread: () => {} },
+      conversation: { selectAndLoadThread: async () => {}, reloadThread: async () => {} },
+      sidebar: { loadSidebar: async () => {} },
+      approval: { reloadQueue: async () => {}, handleQueueMutationEvent: () => {} },
+      stores: {
+        threadLive: threadLiveStoreMod.createThreadLiveStore(),
+        receipt: { getState: () => ({ owners: {}, clearPending: () => {}, setPending: () => {} }) },
+        streamPacer: { clearThread: () => {} },
+      },
+      getSelectedThreadId: () => "main",
+      showNotice: () => {},
+      getRecoveryScope: () => '["dev",1]',
+      setRecoveryScope: () => {},
+    });
+    await restartHooks.restorePrivateInputs({ device: { id: "dev", createdAtMs: 1 } });
+    await Promise.resolve();
+    assert.equal(queueStateLocal.queuedEdits.size, 0, "重启恢复后旧版 queue-edit 绝不得复活到真实 queueState.queuedEdits");
+    assert.equal(queueStateLocal.editingQueuedMessage, null, "重启恢复后不得进入 editingQueuedMessage 态");
+    assert.equal(mockSessionStorage.getItem("elves-queue-edits"), null, "重启恢复必须自动清理 sessionStorage 旧 elves-queue-edits");
+    assert.equal((await mockRecoveryStore.list('["dev",1]', "queue-edit")).length, 0, "重启恢复后残留 queue-edit 也必须从存储删除");
+
+    const storedAfterRestore = JSON.parse(mockSessionStorage.getItem("elves-failed-inputs"));
+    assert.deepEqual(
+      storedAfterRestore.map(item => item.id),
+      [realFailed.id, otherScopeFailed.id],
+      "清理旧 queue-edit-ended 时不得误删其他授权作用域的有效恢复记录",
+    );
+  } finally {
+    Object.assign(protocolStoresMod.recoveryStore, prevProtocolRecoveryMethods);
+    globalThis.sessionStorage = prevGlobalSessionStorage;
+    queueStateLocal.queuedEdits.clear();
+    for (const [k, v] of prevQueuedEditsEntries) queueStateLocal.queuedEdits.set(k, v);
+    queueStateLocal.setEditingQueuedMessage(prevEditingQueuedMessage);
+  }
 
   // 3) C2-0491 渲染层忽略 queue-edit-ended 且不遮挡后续真实发送失败记录
   assert.equal(composerControllerMod.describeFailedRecoveryBanner(legacyFailed, true), null, "queue-edit-ended 不得生成横幅文案");
@@ -7434,24 +7633,154 @@ test("[LP-0064] 压缩期间队列编辑与停止按钮、取回409刷新队列�
     assert.equal(mainReloads, 1, "409 取回失败后必须刷新队列");
     assert.deepEqual(stateTrace, ["starting", ""], "取回期间置 starting，结束后复位");
 
-    let sideEditingQueued = false;
-    const sideOk = await auxMod.executeQueuedMessageWithdrawToDraft({
-      threadId: "t-side",
-      message: msg,
-      supportsQueuedWithdrawDraft: true,
-      withdrawFromServer: async () => ({ status: "completed", withdrawnDraft: { prompt: "侧边排队内容" }, queueInsertBeforeIds: [] }),
-      reloadQueue: async () => {},
-      isOnline: () => true,
-      hasActiveReceipt: () => false,
-      isCurrentThread: () => true,
-      showNotice: m => withdrawNotices.push(m),
-      onApplyDraft: draft => {
-        sideDraftText = draft.text || "";
-      },
+    // 侧边面板经真实 approvalController.withdrawQueuedMessageToDraft 取回为普通草稿，绝不进入受限编辑态；
+    // 并以同一控制器的 getQueuedEditRecoveryState / pane 编辑态字段做正反对照（进入编辑态为真、切走其他会话与取消后为假）
+    const approvalMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+    const queueStateSide = await importWorkspaceModule("apps/elves-workspace/src/protocol/queue/state.ts");
+    const sideSessionStore = sessionStoreMod.useSessionStore;
+    const prevSideSession = coreState.session;
+    const prevSideSelected = sideSessionStore.getState().selectedThreadId;
+    const prevSideQueuedEdits = [...queueStateSide.queuedEdits.entries()];
+    const prevSideChecks = [...queueStateSide.queuedEditChecks.entries()];
+    const prevSideEditing = queueStateSide.editingQueuedMessage;
+    const sideLiveStore = threadLiveStoreMod.createThreadLiveStore();
+    const sideReceiptStore = receiptStoreMod.createReceiptStore({ initialAuthEpoch: 1, scope: '["dev-side-64",1]' });
+    sideLiveStore.getState().putLiveSnapshot("t-side", {
+      thread: { id: "t-side", backend: "codex", status: { type: "running" } },
+      turns: [],
+      queue: { messages: [msg], paused: false },
     });
-    assert.equal(sideOk.ok, true);
-    assert.equal(sideDraftText, "侧边排队内容", "侧边面板应直接写入普通草稿");
-    assert.equal(sideEditingQueued, false, "侧边取回为普通草稿不得进入旧受限编辑态");
+    const withdrawDeferred = createDeferredPromise();
+    const sideApprovalCtrl = approvalMod.createApprovalController({
+      transport: {
+        requestJson: async (apiPath, body) => {
+          if (apiPath === "/api/action/removeQueued") {
+            assert.equal(body?.returnDraft, true, "侧边取回必须携带 returnDraft: true");
+            return withdrawDeferred.promise;
+          }
+          if (apiPath === "/api/read/queueEdit") {
+            return {
+              ok: true,
+              threadId: body?.threadId,
+              editId: body?.editId,
+              canResume: true,
+              canDismiss: true,
+              editState: "editing",
+              draftText: "旧受限编辑",
+            };
+          }
+          if (apiPath === "/api/action/dismissQueuedEdit") {
+            return { state: "completed", result: { ok: true, queuedMessages: [] } };
+          }
+          if (apiPath === "/api/read/queue") {
+            return { queuedMessages: [], paused: false };
+          }
+          return { ok: true };
+        },
+        getAuthScope: () => '["dev-side-64",1]',
+        getDeviceId: () => "dev-side-64",
+        randomId: () => "rcpt-side-64",
+        now: () => 1_000_000,
+      },
+      threadLiveStore: sideLiveStore,
+      receiptStore: sideReceiptStore,
+      sessionStore: sideSessionStore,
+    });
+    sideApprovalCtrl.setQueueRuntimeHooks({
+      confirmAction: async () => true,
+      supportsQueueEditRecovery: () => true,
+      isBackendOnline: () => true,
+      isThreadReadOnly: () => false,
+    });
+    const sidePane = { id: "side-pane-t-side", primaryMain: false };
+    const otherSidePane = { id: "side-pane-t-other", primaryMain: false };
+    const sideStateTrace = [];
+    try {
+      coreState.setSession({
+        connected: true,
+        device: { id: "dev-side-64", createdAtMs: 1 },
+        capabilities: { queuedWithdrawDraft: true, queueEditRecovery: true },
+      });
+      sideSessionStore.getState().syncFromCoreState({ selectedThreadId: "t-main", connected: true, readOnly: false, deviceId: "dev-side-64" });
+      queueStateSide.queuedEdits.clear();
+      queueStateSide.queuedEditChecks.clear();
+      queueStateSide.clearPaneEditingQueuedMessages();
+      queueStateSide.setEditingQueuedMessage(null);
+
+      const sideTask = auxMod.executeQueuedMessageWithdrawToDraft({
+        threadId: "t-side",
+        message: msg,
+        supportsQueuedWithdrawDraft: true,
+        withdrawFromServer: () => sideApprovalCtrl.withdrawQueuedMessageToDraft("side:t-side", "t-side", msg.id),
+        reloadQueue: async () => {},
+        isOnline: () => true,
+        hasActiveReceipt: () => false,
+        isCurrentThread: () => true,
+        showNotice: m => withdrawNotices.push(m),
+        onStateChange: s => sideStateTrace.push(s),
+        onApplyDraft: draft => {
+          sideDraftText = draft.text || "";
+        },
+      });
+      await Promise.resolve();
+      assert.deepEqual(sideStateTrace, ["starting"], "侧边取回在途须进入 starting 过渡态");
+      withdrawDeferred.resolve({ state: "completed", result: { ok: true, draft: { prompt: "侧边排队内容" }, queueInsertBeforeIds: [] } });
+      const sideOk = await sideTask;
+      assert.equal(sideOk.ok, true);
+      assert.equal(sideDraftText, "侧边排队内容", "侧边面板应直接写入普通草稿");
+      assert.deepEqual(sideStateTrace, ["starting", ""], "侧边取回完成后须退出 starting 且不进入 editing");
+      assert.equal(sideApprovalCtrl.getQueuedEditRecoveryState("t-side"), null, "侧边取回为普通草稿后控制器不得进入排队编辑恢复态");
+      assert.equal(queueStateSide.queuedEdits.has("t-side"), false, "侧边取回为普通草稿不得写入 queuedEdits");
+      assert.equal(queueStateSide.getPaneEditingQueuedMessage(sidePane), null, "侧边取回为普通草稿不得占用侧边面板受限编辑态");
+
+      // 正反对照：真实进入旧排队编辑态时控制器字段为真，切走其他会话与取消编辑后回到假
+      const legacySideEdit = {
+        threadId: "t-side",
+        editId: "edit-side-64",
+        deviceId: "dev-side-64",
+        state: "editing",
+        message: { id: msg.id },
+        originalText: "原文",
+        text: "旧受限编辑",
+        backup: { text: "" },
+      };
+      queueStateSide.queuedEdits.set("t-side", legacySideEdit);
+      queueStateSide.setPaneEditingQueuedMessage(sidePane, legacySideEdit);
+      sideReceiptStore.getState().setPending("side:t-side", {
+        clientMessageId: "cid-side-edit-64",
+        receiptId: "rid-side-edit-64",
+        threadId: "t-side",
+        action: "editQueued",
+        editId: "edit-side-64",
+        deviceId: "dev-side-64",
+        state: "unknown",
+        scope: '["dev-side-64",1]',
+      });
+      await sideApprovalCtrl.checkQueuedMessageEdit("t-side", "edit-side-64");
+      const activeRecoveryState = sideApprovalCtrl.getQueuedEditRecoveryState("t-side");
+      assert.equal(activeRecoveryState?.editState, "editing", "正对照：进入编辑态时控制器真实返回 editState=editing");
+      assert.equal(activeRecoveryState?.canDismiss, true, "正对照：进入编辑态时控制器真实返回可结束编辑");
+      assert.equal(Boolean(queueStateSide.getPaneEditingQueuedMessage(sidePane)), true, "正对照：侧边面板真实进入排队编辑态");
+      assert.equal(sideApprovalCtrl.getQueuedEditRecoveryState("t-other"), null, "切走对照：切换到其他会话时编辑态必须为 null");
+      assert.equal(Boolean(queueStateSide.getPaneEditingQueuedMessage(otherSidePane)), false, "切走对照：其他侧边面板编辑态必须为假");
+
+      const dismissed = await sideApprovalCtrl.dismissQueuedMessageEdit("side:t-side", "t-side", "edit-side-64");
+      queueStateSide.setPaneEditingQueuedMessage(sidePane, null);
+      assert.equal(dismissed, true, "取消/结束排队编辑须成功");
+      assert.equal(sideApprovalCtrl.getQueuedEditRecoveryState("t-side"), null, "反对照：取消编辑后控制器真实编辑态必须归零");
+      assert.equal(queueStateSide.queuedEdits.has("t-side"), false, "反对照：取消编辑后 queuedEdits 必须清空");
+      assert.equal(Boolean(queueStateSide.getPaneEditingQueuedMessage(sidePane)), false, "反对照：取消编辑后侧边面板编辑态必须为假");
+    } finally {
+      sideApprovalCtrl.dispose();
+      queueStateSide.queuedEdits.clear();
+      for (const [k, v] of prevSideQueuedEdits) queueStateSide.queuedEdits.set(k, v);
+      queueStateSide.queuedEditChecks.clear();
+      for (const [k, v] of prevSideChecks) queueStateSide.queuedEditChecks.set(k, v);
+      queueStateSide.clearPaneEditingQueuedMessages();
+      queueStateSide.setEditingQueuedMessage(prevSideEditing);
+      coreState.setSession(prevSideSession);
+      sideSessionStore.getState().syncFromCoreState({ selectedThreadId: prevSideSelected });
+    }
 
     // 6) C2-0526：Claude 终端回退菜单选择/确认双阶段提示与缺原文回退说明
     const queuedLine = "此时发送的消息会先排队，等终端完成或取消回退后再执行；如果终端确认回退，这些消息会接在回退点之后执行。";

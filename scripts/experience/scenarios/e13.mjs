@@ -1,8 +1,18 @@
 // E13：结束后、切走再切回、整页重载三种状态的排版一致性（差 ≤ 1px）。
 // 切回和重载时模拟后端原样返回录制里“结束后读到的真实历史”（不篡改轮次状态），并对比顶、高、左、宽及与上一轮的距离。
 
+import { waitForPageCondition } from "../../harness-browser-cdp.mjs";
 import { makeCheckResult, round1, sleep } from "../probe.mjs";
-import { buildHistory, loadRecording, openWorkspaceApp, patchThreadBackend, prepareRecording, resolveFixturePath, syncMockTurn } from "../replay.mjs";
+import {
+  buildHistory,
+  loadRecording,
+  openWorkspaceApp,
+  patchThreadBackend,
+  prepareRecording,
+  resolveFixturePath,
+  switchThreadInApp,
+  syncMockTurn,
+} from "../replay.mjs";
 
 const THREAD_A = "th-conv-rich";
 const THREAD_B = "th-tools";
@@ -127,17 +137,127 @@ export async function measureE13AfterPlayback({
     syncMockTurn(mock, threadId, settledTurn, baseHistory);
   }
 
-  await cdp.eval(`location.hash = "#thread=${otherThreadId}"; 1`);
-  await sleep(900);
-  await cdp.eval(`location.hash = "#thread=${threadId}"; 1`);
-  await sleep(1000);
+  // 等待目标线程页面挂载且自身排版连续稳定后再拍快照（不以与 doneSnap 的偏差为条件，确保真实排版回归必被检出）
+  const waitReasons = [];
+  const waitForThreadRendered = async (targetThreadId, { stageLabel, minStableMs, requireFreshDocument = false }) => {
+    const readyExpr = `(() => {
+      ${requireFreshDocument ? "if (window.__e13BeforeReload === true) return false;" : ""}
+      const s = window.__ux?.scroller?.();
+      const pane = s?.closest?.(".conversation-pane");
+      if (!s || pane?.getAttribute("data-thread-id") !== ${JSON.stringify(targetThreadId)}) return false;
+      const list = s.querySelector('[data-role="virtual-transcript-list"]');
+      if (!list) return false;
+      const all = [...list.children].filter(r => r.hasAttribute("data-index") && window.__ux.visible(r));
+      let uIdx = -1;
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        if (all[i].querySelector(".user-bubble")) {
+          uIdx = i;
+          break;
+        }
+      }
+      if (uIdx <= 0) return false;
+      const answerIds = ${JSON.stringify(prepared.ids)};
+      const uTop = all[uIdx].getBoundingClientRect().top;
+      let blocks = 0;
+      for (const row of all) {
+        if (row.getBoundingClientRect().top < uTop - 1) continue;
+        if (answerIds.includes(row.getAttribute("data-row-id"))) {
+          blocks += [...row.querySelectorAll(".md-block, .code-block, .markdown > .table-scroll")].filter(window.__ux.visible).length;
+        }
+      }
+      return blocks >= 1;
+    })()`;
+    try {
+      await waitForPageCondition(cdp, readyExpr, { timeoutMs: 15000, intervalMs: 25 });
+    } catch (err) {
+      if (!String(err?.message || "").includes("等待真实页面条件超时")) throw err;
+      waitReasons.push(`${stageLabel}后目标会话（${targetThreadId}）有效渲染行等待超时`);
+      return;
+    }
+    const maxWaitMs = Math.max(4000, minStableMs + 3000);
+    await cdp.eval(`new Promise(resolve => {
+      const answerIds = ${JSON.stringify(prepared.ids)};
+      const minStableMs = ${Number(minStableMs)};
+      const maxWaitMs = ${Number(maxWaitMs)};
+      const readSig = () => {
+        const s = window.__ux?.scroller?.();
+        const list = s?.querySelector('[data-role="virtual-transcript-list"]');
+        if (!list) return "";
+        const sLeft = s.getBoundingClientRect().left;
+        const all = [...list.children].filter(r => r.hasAttribute("data-index") && window.__ux.visible(r));
+        let uIdx = -1;
+        for (let i = all.length - 1; i >= 0; i -= 1) {
+          if (all[i].querySelector(".user-bubble")) {
+            uIdx = i;
+            break;
+          }
+        }
+        if (uIdx <= 0) return "";
+        const base = all[uIdx].getBoundingClientRect().top;
+        const parts = [];
+        for (const row of all) {
+          const r = row.getBoundingClientRect();
+          if (r.top < base - 1) continue;
+          const id = row.getAttribute("data-row-id") || "";
+          parts.push(id + ":" + (r.top - base).toFixed(1) + "," + r.height.toFixed(1) + "," + (r.left - sLeft).toFixed(1) + "," + r.width.toFixed(1));
+          if (answerIds.includes(id)) {
+            const blocks = [...row.querySelectorAll(".md-block, .code-block, .markdown > .table-scroll")].filter(window.__ux.visible);
+            parts.push("b=" + blocks.length);
+          }
+        }
+        return parts.join("|");
+      };
+      const started = performance.now();
+      let lastSig = "";
+      let stableSince = started;
+      let stableFrames = 0;
+      const tick = () => {
+        const now = performance.now();
+        const sig = readSig();
+        if (sig && sig === lastSig) {
+          stableFrames += 1;
+          if (stableFrames >= 3 && now - stableSince >= minStableMs) {
+            resolve(1);
+            return;
+          }
+        } else {
+          lastSig = sig;
+          stableSince = now;
+          stableFrames = 0;
+        }
+        if (now - started >= maxWaitMs) {
+          resolve(0);
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })`);
+  };
+
+  await switchThreadInApp(cdp, otherThreadId, 0);
+  await switchThreadInApp(cdp, threadId, 0);
+  await waitForThreadRendered(threadId, { stageLabel: "切回", minStableMs: 1000 });
   const backSnap = await snap();
   const errorsBeforeReload = await cdp.eval("window.__ux.errors");
 
-  await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${threadId}`);
-  await sleep(150);
+  // 标记旧文档后触发整页重载，等待 Page.loadEventFired 与新文档目标轮次稳定挂载后再拍 reloadSnap
+  await cdp.eval("window.__e13BeforeReload = true; 1");
+  const reloadDone = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cdp.off("Page.loadEventFired", onLoad);
+      reject(new Error("等待 Page.reload 后 Page.loadEventFired 超时"));
+    }, 15000);
+    const onLoad = () => {
+      clearTimeout(timer);
+      cdp.off("Page.loadEventFired", onLoad);
+      resolve();
+    };
+    cdp.on("Page.loadEventFired", onLoad);
+  });
   await cdp.send("Page.reload");
-  await sleep(2400);
+  await reloadDone;
+  await waitForThreadRendered(threadId, { stageLabel: "重载", minStableMs: 1200, requireFreshDocument: true });
   const reloadSnap = await snap();
   const errorsAfterReload = await cdp.eval("window.__ux.errors");
   const errors = [...(Array.isArray(errorsBeforeReload) ? errorsBeforeReload : []), ...(Array.isArray(errorsAfterReload) ? errorsAfterReload : [])];
@@ -145,7 +265,7 @@ export async function measureE13AfterPlayback({
   const doneBlocks = doneSnap?.answerBlocks ?? 0;
   const backBlocks = backSnap?.answerBlocks ?? 0;
   const reloadBlocks = reloadSnap?.answerBlocks ?? 0;
-  const reasons = [];
+  const reasons = [...waitReasons];
   if (!doneSnap || !backSnap || !reloadSnap) {
     reasons.push(`缺少状态快照（结束=${Boolean(doneSnap)}，切回=${Boolean(backSnap)}，重载=${Boolean(reloadSnap)}）`);
   } else if (doneBlocks < 10 || backBlocks < 10 || reloadBlocks < 10) {

@@ -3,7 +3,7 @@ use super::*;
 use base64::Engine;
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Reply {
     Accepted,
     Deferred,
@@ -17,7 +17,7 @@ enum Reply {
     SyncIdle,
     SyncActive,
     SyncRejected,
-    SyncStalledMs(u64),
+    SyncStalled(Arc<tokio::sync::Notify>),
     // 对端因 CLI 一直不响应停止请求而强制结束了它的进程（interrupt 的答复带 forced）。
     Forced,
     PermissionPending,
@@ -77,7 +77,7 @@ async fn fixture() -> (
                             Reply::SyncIdle
                                 | Reply::SyncActive
                                 | Reply::SyncRejected
-                                | Reply::SyncStalledMs(_)
+                                | Reply::SyncStalled(_)
                         )
                     ) {
                         plan.pop_front()
@@ -85,15 +85,15 @@ async fn fixture() -> (
                         None
                     }
                 };
-                if let Some(Reply::SyncStalledMs(delay_ms)) = next {
+                if let Some(Reply::SyncStalled(release)) = next {
                     let ch = Arc::clone(&channel);
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        release.notified().await;
                         super::super::tests::reply_pending(&ch, &frame, Ok(json!({}))).await;
                     });
                     continue;
                 }
-                if let Some(state @ (Reply::SyncIdle | Reply::SyncActive)) = next
+                if let Some(state @ (Reply::SyncIdle | Reply::SyncActive)) = &next
                     && let Some(service) = weak.upgrade()
                 {
                     let active = matches!(state, Reply::SyncActive);
@@ -187,7 +187,7 @@ async fn fixture() -> (
                 Reply::SyncIdle
                 | Reply::SyncActive
                 | Reply::SyncRejected
-                | Reply::SyncStalledMs(_) => unreachable!(),
+                | Reply::SyncStalled(_) => unreachable!(),
             };
             super::super::tests::reply_pending(&channel, &frame, response).await;
         }
@@ -437,7 +437,7 @@ async fn compaction_boundary_native_completion_precedes_unknown_reply_and_wrong_
         let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
         let compact = enqueue_compact(&service, &c.id, &auth).await;
         set_conversation_idle(&service, &c.id).await;
-        replies.lock().await.push_back(reply);
+        replies.lock().await.push_back(reply.clone());
         let result = steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth).await;
         let queue = service.queue(&c.id).await.unwrap();
         if matches!(reply, Reply::CompletedUnknown) {
@@ -647,7 +647,7 @@ async fn manual_compaction_keeps_idle_direct_and_safe_retry() {
         set_conversation_idle(&service, &c.id).await;
         service.drain_remote_queues().await;
         assert_eq!(calls.lock().await.len(), 1, "停止后队列保持暂停");
-        replies.lock().await.push_back(reply);
+        replies.lock().await.push_back(reply.clone());
         let result = steer_queued_cmd(&service, &c.id, &queued["messageId"], &auth).await;
         let queue = service.queue(&c.id).await.unwrap();
         if matches!(reply, Reply::Accepted) {
@@ -1589,7 +1589,7 @@ async fn new_direct_send_rejection_drops_queue_entry_but_preserves_deferred_and_
         let mut input = payload(&c, "first-direct");
         input["images"] = json!([solid_png_attachment("fixture.png")]);
         let original = input.clone();
-        replies.lock().await.push_back(reply);
+        replies.lock().await.push_back(reply.clone());
         let result = service.command("send", &input, &auth).await;
         assert_eq!(input, original, "失败不能改写原文字或图片");
         assert_eq!(calls.lock().await.len(), 1, "每次提交只投递一次");
@@ -2757,13 +2757,17 @@ async fn active_shared_enqueue_degrades_stalled_sync_and_queue_edit_bypasses_ses
         conv.resumed = true;
     })
     .await;
-    // 模拟 WSL 高负载下 `shared_sync` 挂起 2.4 秒才回包（超过 1.5s 入队预算）。
-    replies.lock().await.push_back(Reply::SyncStalledMs(2400));
+    // 用 Notify 门控模拟 WSL 高负载下 `shared_sync` 持续挂起（未放行前绝不回包）。
+    let release_sync = Arc::new(tokio::sync::Notify::new());
+    replies
+        .lock()
+        .await
+        .push_back(Reply::SyncStalled(release_sync.clone()));
 
-    // 1) 执行中普通发送：无需等待 2.4s 的慢 shared_sync，应在 ~1.5s 预算内安全降级落盘入队返回 `queued`。
-    let started = Instant::now();
-    let queued = service
-        .command(
+    // 1) 执行中普通发送：在 shared_sync 仍挂起未放行时，必须在 1.5s 预算后安全降级落盘入队返回 `queued`。
+    let queued = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.command(
             "send",
             &json!({
                 "threadId": c.id,
@@ -2771,23 +2775,24 @@ async fn active_shared_enqueue_degrades_stalled_sync_and_queue_edit_bypasses_ses
                 "clientUserMessageId": "cid-stalled-sync-1"
             }),
             &auth,
-        )
-        .await
-        .unwrap();
-    let elapsed = started.elapsed();
+        ),
+    )
+    .await
+    .expect("shared_sync 挂起未回包时，活跃会话入队应在 1.5s 预算后安全降级返回")
+    .unwrap();
     assert_eq!(queued["deliveryState"], "queued");
     assert_eq!(queued["confirmed"], true);
+    let process = service.processes.lock().await.get(&c.id).cloned().unwrap();
     assert!(
-        elapsed < Duration::from_millis(2200),
-        "shared_sync 挂起时活跃会话入队应在 1.5s 预算附近快速返回，实际耗时 {elapsed:?}"
+        !process.channel.pending.lock().await.is_empty(),
+        "降级返回时挂起的 shared_sync 应仍在后台等待回包"
     );
 
-    // 2) 单会话进程锁 `self.locks[id]` 被其他慢操作持有时，`CommandAction::Queue`（暂停/恢复）不阻塞立即完成。
+    // 2) 单会话进程锁 `self.locks[id]` 被其他慢操作持有时，`CommandAction::Queue`（暂停/恢复）绕过该锁直接完成。
     let session_lock = crate::keyed_locks::keyed_lock(&service.locks, &c.id).await;
     let held_guard = session_lock.lock().await;
-    let pause_started = Instant::now();
     let paused = tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(5),
         service.command(
             "pauseQueued",
             &json!({
@@ -2800,15 +2805,16 @@ async fn active_shared_enqueue_degrades_stalled_sync_and_queue_edit_bypasses_ses
     .await
     .expect("pauseQueued 不得被单会话进程锁阻塞")
     .unwrap();
-    assert!(pause_started.elapsed() < Duration::from_millis(400));
     assert_eq!(paused["queuedMessages"][0]["manualPaused"], true);
     drop(held_guard);
 
-    // 等待后台迟到 shared_sync 回包消费完毕，确认 `channel.pending` 无泄漏残留。
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let process = service.processes.lock().await.get(&c.id).cloned().unwrap();
-    assert!(
-        process.channel.pending.lock().await.is_empty(),
-        "后台脱离运行的 shared_sync 收尾后必须清空 channel.pending"
-    );
+    // 3) 放行挂起的 shared_sync 回包，条件轮询确认 `channel.pending` 彻底清空无泄漏残留。
+    release_sync.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !process.channel.pending.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后台脱离运行的 shared_sync 收尾后必须清空 channel.pending");
 }

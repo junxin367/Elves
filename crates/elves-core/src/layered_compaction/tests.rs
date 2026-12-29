@@ -688,7 +688,7 @@ fn synthetic_remote_compaction_is_limited_to_decodable_size() {
 }
 
 #[test]
-fn synthetic_remote_compaction_writes_plain_text_and_reads_legacy_base64() {
+fn synthetic_remote_compaction_writes_and_reads_v2_plain_text() {
     let item = synthetic_remote_compaction_item("中文摘要\n带换行与\"引号\"");
     let encrypted_content = item["encrypted_content"].as_str().unwrap();
     // 新写入一律为 v2 明文，不再携带 Base64 膨胀。

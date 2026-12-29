@@ -463,6 +463,8 @@ async fn audit_concurrent_prompts_each_wait_for_their_own_preceding_updates() {
                 chunk("乙");
                 console.log(JSON.stringify({id:second,result:{stopReason:"end_turn"}}));
             }
+        } else if(q.method==="fixture/state"){
+            console.log(JSON.stringify({id:q.id,result:{pending:(globalThis.pending??[]).length}}));
         } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
     let (_dir, ag, _auth, rt) = audit_fixture(script, true, true).await;
     let prompt = |client: Arc<AcpClient>| {
@@ -473,7 +475,13 @@ async fn audit_concurrent_prompts_each_wait_for_their_own_preceding_updates() {
         })
     };
     let first = prompt(rt.client.clone());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while elicitation_state(&rt).await["pending"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("应确认第一个 session/prompt 已写入 mock pending[0] 后再发起第二个");
     let second = prompt(rt.client.clone());
     // 第二个回执的屏障排在第一个之后，只在两个都返回后断言会掩盖“第一个根本没等”；
     // 所以第一个回执一返回就核对它之前的通知（“甲”）已经处理。

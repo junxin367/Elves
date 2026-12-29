@@ -41,19 +41,27 @@ def collect_with_monitoring(repo_root, test_file, prod_prefix):
     current_lines = set()
     prod_cache = {}
 
+    abs_root = os.path.abspath(repo_root)
+    norm_root = os.path.normcase(abs_root).replace("\\", "/").rstrip("/")
+    norm_prefix = os.path.normcase(prod_prefix).replace("\\", "/").strip("/")
+    expected_prefix = f"{norm_root}/{norm_prefix}/" if norm_prefix else f"{norm_root}/"
+    expected_exact = f"{norm_root}/{norm_prefix}" if norm_prefix else norm_root
+
     def is_prod_file(filename):
         hit = prod_cache.get(filename)
         if hit is None:
-            norm = os.path.abspath(filename).replace("\\", "/")
-            root_norm = repo_root.replace("\\", "/")
-            hit = norm.startswith(root_norm + "/" + prod_prefix)
+            if not filename or filename.startswith("<"):
+                hit = False
+            else:
+                norm = os.path.normcase(os.path.abspath(filename)).replace("\\", "/")
+                hit = norm.startswith(expected_prefix) or norm == expected_exact
             prod_cache[filename] = hit
         return hit
 
     def on_line(code, line_number):
         fn = code.co_filename
         if is_prod_file(fn):
-            rel = os.path.relpath(fn, repo_root).replace("\\", "/")
+            rel = os.path.relpath(os.path.abspath(fn), abs_root).replace("\\", "/")
             current_lines.add(f"{rel}:{line_number}")
         return sys.monitoring.DISABLE
 

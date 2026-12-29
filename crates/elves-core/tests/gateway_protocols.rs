@@ -30,8 +30,9 @@ use elves_core::gateway::gemini::{
     encode_request as encode_gemini_request,
 };
 use elves_core::gateway::ir::{
-    IrEvent, IrMessage, IrPart, IrRequest, IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool,
-    IrToolResultContent, IrUsage, ProtocolCodecContext, remember_gemini_thought_signature,
+    ELVES_SIG_PREFIX, IrEvent, IrMessage, IrPart, IrRequest, IrResponse, IrRole, IrStopReason,
+    IrSystemBlock, IrTool, IrToolResultContent, IrUsage, ProtocolCodecContext, SseParser,
+    remember_gemini_thought_signature,
 };
 use elves_core::gateway::responses::{
     ResponsesStreamDecoder, ResponsesStreamEncoder, decode_request as decode_responses_request,
@@ -41,6 +42,20 @@ use elves_core::gateway::responses::{
 use elves_core::settings::RelayProtocol;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+fn parse_sse_json_events(raw: &str) -> Vec<(Option<String>, Value)> {
+    let mut parser = SseParser::default();
+    let mut frames = parser.push(raw.as_bytes());
+    frames.extend(parser.finish());
+    frames
+        .into_iter()
+        .map(|frame| {
+            let payload: Value = serde_json::from_str(&frame.data)
+                .unwrap_or_else(|e| panic!("SSE 帧数据不是合法 JSON: {e}; data={}", frame.data));
+            (frame.event, payload)
+        })
+        .collect()
+}
 
 fn ir_text_msg(role: IrRole, text: &str) -> IrMessage {
     IrMessage {
@@ -1903,9 +1918,82 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
             }
         }
     }
-    assert!(sse_all.contains("sig_ONE"));
-    assert!(sse_all.contains("sig_TWO"));
-    assert!(!sse_all.contains("sig_ONEsig_TWO"));
+    let multi_think_events = parse_sse_json_events(&sse_all);
+    let done_items: Vec<(u64, &Value)> = multi_think_events
+        .iter()
+        .filter(|(ev, payload)| {
+            ev.as_deref() == Some("response.output_item.done")
+                && payload["type"] == "response.output_item.done"
+        })
+        .map(|(_, payload)| {
+            (
+                payload["output_index"].as_u64().expect("缺少 output_index"),
+                &payload["item"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        done_items.len(),
+        2,
+        "多思考块应生成恰好 2 个独立的 output_item.done，实际: {done_items:?}"
+    );
+    assert_eq!(done_items[0].0, 0);
+    assert_eq!(done_items[1].0, 1);
+
+    let parse_reasoning_envelope = |item: &Value| -> (String, String, Value) {
+        let id = item["id"]
+            .as_str()
+            .expect("reasoning item 缺少 id")
+            .to_string();
+        assert!(
+            id.starts_with("rs_"),
+            "reasoning item id 应以 rs_ 开头，实际: {id}"
+        );
+        assert_eq!(item["type"], "reasoning");
+        assert_eq!(item["status"], "completed");
+        let summary_text = item["summary"][0]["text"]
+            .as_str()
+            .expect("reasoning item 缺少 summary text")
+            .to_string();
+        let encrypted = item["encrypted_content"]
+            .as_str()
+            .expect("reasoning item 缺少 encrypted_content");
+        let rest = encrypted.strip_prefix(ELVES_SIG_PREFIX).unwrap_or_else(|| {
+            panic!("encrypted_content 缺少前缀 {ELVES_SIG_PREFIX}: {encrypted}")
+        });
+        let envelope: Value =
+            serde_json::from_str(rest).expect("encrypted_content 信封不是合法 JSON");
+        (id, summary_text, envelope)
+    };
+
+    let (id_one, summary_one, env_one) = parse_reasoning_envelope(done_items[0].1);
+    let (id_two, summary_two, env_two) = parse_reasoning_envelope(done_items[1].1);
+    assert_ne!(id_one, id_two, "两个思考块必须拥有彼此独立的 rs_ item ID");
+    assert_eq!(summary_one, "first");
+    assert_eq!(env_one["text"], "first");
+    assert_eq!(env_one["signature"], "sig_ONE");
+    assert_eq!(summary_two, "second");
+    assert_eq!(env_two["text"], "second");
+    assert_eq!(env_two["signature"], "sig_TWO");
+
+    let completed_events: Vec<&Value> = multi_think_events
+        .iter()
+        .filter(|(ev, payload)| {
+            ev.as_deref() == Some("response.completed") && payload["type"] == "response.completed"
+        })
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        completed_events.len(),
+        1,
+        "应恰好包含 1 条 response.completed"
+    );
+    let completed_output = completed_events[0]["response"]["output"]
+        .as_array()
+        .expect("response.completed 缺少 output 数组");
+    assert_eq!(completed_output.len(), 2);
+    assert_eq!(&completed_output[0], done_items[0].1);
+    assert_eq!(&completed_output[1], done_items[1].1);
 
     // 4) Chat 分片工具名（chunk1 只有 id，chunk2 才有 name）+ `<think>` 内联拆分 + 截断 MaxTokens 不发布工具！
     let mut chat_dec = ChatStreamDecoder::default();
@@ -1954,8 +2042,72 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
             trunc_out.push_str(&String::from_utf8_lossy(&b));
         }
     }
-    assert!(trunc_out.contains("response.incomplete"));
-    assert!(trunc_out.contains("\"status\":\"incomplete\""));
+    let trunc_events = parse_sse_json_events(&trunc_out);
+    assert!(
+        !trunc_events
+            .iter()
+            .any(|(ev, payload)| ev.as_deref() == Some("response.completed")
+                || payload["type"] == "response.completed"),
+        "MaxTokens 截断流不得发出 response.completed"
+    );
+    assert!(
+        !trunc_events.iter().any(|(ev, payload)| {
+            ev.as_deref() == Some("response.function_call_arguments.done")
+                || payload["type"] == "response.function_call_arguments.done"
+        }),
+        "MaxTokens 截断不得确认发布被截断的工具参数"
+    );
+    assert!(
+        !trunc_events.iter().any(|(ev, payload)| {
+            (ev.as_deref() == Some("response.output_item.done")
+                || payload["type"] == "response.output_item.done")
+                && (payload["item"]["type"] == "function_call"
+                    || payload["item"]["call_id"] == "c_trunc"
+                    || payload["item"]["name"] == "run")
+        }),
+        "MaxTokens 截断不得发出被截断工具的 output_item.done"
+    );
+
+    let incomplete_events: Vec<&Value> = trunc_events
+        .iter()
+        .filter(|(ev, payload)| {
+            ev.as_deref() == Some("response.incomplete") && payload["type"] == "response.incomplete"
+        })
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        incomplete_events.len(),
+        1,
+        "MaxTokens 截断应恰好发出 1 条 response.incomplete"
+    );
+    let incomplete_resp = &incomplete_events[0]["response"];
+    assert_eq!(incomplete_resp["status"], "incomplete");
+    assert_eq!(
+        incomplete_resp["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    let incomplete_output = incomplete_resp["output"]
+        .as_array()
+        .expect("response.incomplete 缺少 output 数组");
+    assert_eq!(
+        incomplete_output.len(),
+        1,
+        "response.incomplete.output 应仅保留文本消息并丢弃被截断工具: {incomplete_output:?}"
+    );
+    assert_eq!(incomplete_output[0]["type"], "message");
+    assert_eq!(incomplete_output[0]["status"], "incomplete");
+    assert_eq!(incomplete_output[0]["content"][0]["text"], "partial");
+    assert!(
+        !incomplete_output
+            .iter()
+            .any(|item| item["type"] == "function_call"),
+        "response.incomplete.output 不得包含 function_call item: {incomplete_output:?}"
+    );
+    let incomplete_output_json = serde_json::to_string(incomplete_output).unwrap();
+    assert!(
+        !incomplete_output_json.contains("c_trunc") && !incomplete_output_json.contains("\"run\""),
+        "response.incomplete.output 必须彻底丢弃被截断工具 c_trunc/run: {incomplete_output_json}"
+    );
 
     // 5) Gemini 非流式 `thoughtSignature` 不污染 Anthropic `signature`，且 `gemini-4-carbon` / `gemini-3.1-pro` / `glm-5.2` 参数精准！
     let gem_resp = decode_gemini_response(

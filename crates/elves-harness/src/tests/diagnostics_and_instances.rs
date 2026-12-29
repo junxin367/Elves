@@ -922,23 +922,17 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 
-    let text = std::fs::read_to_string(&log_path).unwrap();
-    for secret in [
-        "private-fixture-cookie",
-        "private-auth-token",
-        "private-referer-token",
-        "private-frag",
-        "private-query-value",
-        "private-client-close-reason",
-    ] {
-        assert!(!text.contains(secret), "diagnostics leaked {secret}");
-    }
-    let records: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|record| record["event"] == "remote_access.connection_request")
-        .map(|record| record["detail"].clone())
-        .collect();
+    let records = read_connection_request_details_without_secrets(
+        &log_path,
+        &[
+            "private-fixture-cookie",
+            "private-auth-token",
+            "private-referer-token",
+            "private-frag",
+            "private-query-value",
+            "private-client-close-reason",
+        ],
+    );
     assert_eq!(records.len(), 14);
     for (request_id, status) in [
         ("http-ready", 200),
@@ -1161,20 +1155,14 @@ async fn connection_diagnostics_capture_frp_check_untracked_rejections_and_ws_re
     .await
     .unwrap();
 
-    let text = std::fs::read_to_string(&log_path).unwrap();
-    for secret in [
-        "private-frp-cookie",
-        "private-frp-query",
-        "private-untracked-token",
-    ] {
-        assert!(!text.contains(secret), "diagnostics leaked {secret}");
-    }
-    let records: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|record| record["event"] == "remote_access.connection_request")
-        .map(|record| record["detail"].clone())
-        .collect();
+    let records = read_connection_request_details_without_secrets(
+        &log_path,
+        &[
+            "private-frp-cookie",
+            "private-frp-query",
+            "private-untracked-token",
+        ],
+    );
 
     let bad_host = records
         .iter()
@@ -1407,26 +1395,16 @@ async fn sidebar_without_codex_reads_saved_projects_without_starting_the_backend
         .add_local_folder(directory.path().to_str().unwrap())
         .await
         .unwrap();
-    for ids in [
-        json!([]),
-        json!(["antigravity:local"]),
-        json!(["claude:local"]),
-    ] {
-        let sidebar = call_ok(
-            &auth,
-            "sidebar",
-            json!({"enabledInstanceIds":ids, "lightweight":true}),
-        )
-        .await;
-        assert!(sidebar["projectPreferencesWarning"].is_null(), "{sidebar}");
-        assert!(
-            sidebar["projects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["id"] == project["id"])
-        );
-    }
+    assert_lightweight_sidebar_contains_project(
+        &auth,
+        &project["id"],
+        &[
+            json!([]),
+            json!(["antigravity:local"]),
+            json!(["claude:local"]),
+        ],
+    )
+    .await;
     engines.shared_settings().update(&json!({
         "operation":"save", "expectedRevision":0, "patch":{"sessionInstances":{"antigravity:local":true}}
     }), &auth).await.unwrap();
@@ -1455,6 +1433,45 @@ async fn sidebar_without_codex_reads_saved_projects_without_starting_the_backend
     )
     .await;
     assert_eq!(codex.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+fn read_connection_request_details_without_secrets(
+    log_path: &std::path::Path,
+    secrets: &[&str],
+) -> Vec<Value> {
+    let text = std::fs::read_to_string(log_path).unwrap();
+    for secret in secrets {
+        assert!(!text.contains(secret), "diagnostics leaked {secret}");
+    }
+    text.lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["event"] == "remote_access.connection_request")
+        .map(|record| record["detail"].clone())
+        .collect()
+}
+
+async fn assert_lightweight_sidebar_contains_project(
+    auth: &HarnessAuthorization,
+    project_id: &Value,
+    instance_id_sets: &[Value],
+) {
+    for ids in instance_id_sets {
+        let sidebar = call_ok(
+            auth,
+            "sidebar",
+            json!({"enabledInstanceIds": ids, "lightweight": true}),
+        )
+        .await;
+        assert!(sidebar["projectPreferencesWarning"].is_null(), "{sidebar}");
+        assert!(
+            sidebar["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| &p["id"] == project_id),
+            "{sidebar}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1639,28 +1656,17 @@ async fn session_bootstrap_and_sidebar_without_codex_do_not_leak_wsl_elves_us() 
         .add_local_folder(folder.to_str().unwrap())
         .await
         .unwrap();
-    for ids in [
-        json!(["codex:local"]),
-        json!(["codex:local", "claude:local"]),
-        json!(["codex:local", "antigravity:local"]),
-        json!(["claude:local"]),
-    ] {
-        let sidebar = call_ok(
-            &sidebar_auth,
-            "sidebar",
-            json!({"enabledInstanceIds": ids, "lightweight": true}),
-        )
-        .await;
-        assert!(sidebar["projectPreferencesWarning"].is_null(), "{sidebar}");
-        assert!(
-            sidebar["projects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["id"] == project["id"]),
-            "{sidebar}"
-        );
-    }
+    assert_lightweight_sidebar_contains_project(
+        &sidebar_auth,
+        &project["id"],
+        &[
+            json!(["codex:local"]),
+            json!(["codex:local", "claude:local"]),
+            json!(["codex:local", "antigravity:local"]),
+            json!(["claude:local"]),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2185,14 +2191,34 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
     let (directory, state) = login_lock_test_state();
     let controller = state.controller.clone();
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let (slow_done_tx, slow_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let slow_done_tx = Arc::new(Mutex::new(Some(slow_done_tx)));
     {
         let captured = captured.clone();
+        let release_slow = release_slow.clone();
+        let slow_done_tx = slow_done_tx.clone();
         controller
             .engines
             .prompt_optimization()
             .set_test_runner(Arc::new(move |req| {
                 let captured = captured.clone();
+                let release_slow = release_slow.clone();
+                let slow_done_tx = slow_done_tx.clone();
                 Box::pin(async move {
+                    struct DoneOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+                    impl Drop for DoneOnDrop {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    let _done_guard = if req.user_input.contains("cancel-after-start") {
+                        Some(DoneOnDrop(slow_done_tx.lock().await.take()))
+                    } else {
+                        None
+                    };
                     captured.lock().await.push(json!({
                         "instanceId": req.instance_id,
                         "model": req.model,
@@ -2200,8 +2226,8 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
                         "instructions": req.instructions,
                         "userInput": req.user_input,
                     }));
-                    if req.user_input.contains("cancel-after-start") {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    if _done_guard.is_some() {
+                        release_slow.notified().await;
                     }
                     Ok(prompt_optimization::OptimizeOutcome {
                         text: "优化结果".into(),
@@ -2529,7 +2555,14 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
         .await
         .unwrap();
     assert_eq!(cancelled["result"]["state"], "cancelled");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    release_slow.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), slow_done_rx)
+        .await
+        .expect("已取消的优化任务应在放行后完成退出")
+        .unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     let cancelled = post(status, "read", json!({"requestId": "slow"}), cookie)
         .send()
         .await

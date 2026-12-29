@@ -182,9 +182,24 @@ async fn harness_session_queue_and_approval_share_one_runtime() {
     .await;
     let id = created["threadId"].as_str().unwrap();
     assert_eq!(created["ok"], true);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let thread = read_thread_ok(&authorization, id).await;
-    let request = thread["thread"]["requests"][0].clone();
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let thread = read_thread_ok(&authorization, id).await;
+            if let Some(request) = thread["thread"]["requests"]
+                .as_array()
+                .and_then(|requests| {
+                    requests
+                        .iter()
+                        .find(|r| r["method"] == "item/commandExecution/requestApproval")
+                })
+            {
+                break request.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("等待审批请求摄入超时");
     assert_eq!(request["method"], "item/commandExecution/requestApproval");
     let png = encode_solid_rgb_png(1, 1);
     let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
@@ -969,16 +984,15 @@ async fn harness_manual_compaction_keeps_stop_pause_and_allows_idle_retry_of_the
     }
 }
 
-#[tokio::test]
-async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() {
-    let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    // 隔离引擎保留 2 秒压缩窗口，供真实只读及入队 RPC 完成，不依赖事件竞速。
-    write_fast_policy(directory.path(), &json!({"compactDelayMs": 2000}));
-    let id = create_thread_ok(&authorization, "project-a", "initial").await;
+async fn create_idle_initial_thread(
+    authorization: &HarnessAuthorization,
+    project: &str,
+    timeout_msg: &str,
+) -> String {
+    let id = create_thread_ok(authorization, project, "initial").await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let detail = read_thread_ok(&authorization, &id).await;
+            let detail = read_thread_ok(authorization, &id).await;
             if detail["thread"]["priority"]["active"] == false {
                 break;
             }
@@ -986,7 +1000,19 @@ async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() 
         }
     })
     .await
-    .unwrap();
+    .expect(timeout_msg);
+    id
+}
+
+#[tokio::test]
+async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() {
+    let (directory, authorization) = harness_fixture().await;
+    let controller = &authorization.controller;
+    // 隔离引擎保留 2 秒压缩窗口，供真实只读及入队 RPC 完成，不依赖事件竞速。
+    write_fast_policy(directory.path(), &json!({"compactDelayMs": 2000}));
+    let id =
+        create_idle_initial_thread(&authorization, "project-a", "等待压缩前首轮进入空闲态超时")
+            .await;
     call_ok(&authorization, "compact", json!({"threadId": id})).await;
     let queued = send_message_ok(
         &authorization,
@@ -1024,12 +1050,12 @@ async fn harness_idle_send_bypasses_old_queue_and_deduplicates_success() {
         sent["deliveryState"], "accepted",
         "旧队列不能让空闲普通消息继续入队"
     );
-    let queue = read_queue_ok(&authorization, &id).await;
-    assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        queue["queuedMessages"][0]["clientUserMessageId"],
-        "old-waiting"
-    );
+    let queued_messages = read_queue_ok(&authorization, &id).await["queuedMessages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(queued_messages.len(), 1);
+    assert_eq!(queued_messages[0]["clientUserMessageId"], "old-waiting");
     assert_eq!(call_ok(&authorization, "send", input).await, sent);
     assert_eq!(
         count_turn_starts_for_client(directory.path(), "new-direct"),
@@ -1040,8 +1066,8 @@ async fn harness_idle_send_bypasses_old_queue_and_deduplicates_success() {
 #[tokio::test]
 async fn harness_idle_direct_unknown_is_hidden_and_recovers_without_replay() {
     let (directory, authorization) = harness_fixture().await;
-    let id = create_thread_ok(&authorization, "project-a", "initial").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id =
+        create_idle_initial_thread(&authorization, "project-a", "等待首轮完成进入空闲态超时").await;
     let input =
         json!({"threadId":id,"prompt":"uncertain direct","clientUserMessageId":"direct-unknown"});
     let _ = call_err(&authorization, "send", input.clone()).await;
@@ -1068,12 +1094,13 @@ async fn harness_idle_direct_unknown_is_hidden_and_recovers_without_replay() {
 #[tokio::test]
 async fn harness_uncertain_send_recovers_from_history_without_duplicate_turn() {
     let (directory, authorization) = harness_fixture().await;
-    // 本用例验证排队消息派发后结果未知、再从历史恢复的路径：发送时首轮必须仍在执行才会入队。
-    // 模拟引擎默认 20 毫秒结束一轮，机器繁忙时“创建返回到再次发送”可能超过 20 毫秒，消息改走直接发送并报错
-    // （2026-11-29 全量测试中出现；6 份并行时改动前的版本也失败 5 次）。`linger` 让首轮保持 500 毫秒。
-    let id = create_thread_ok(&authorization, "project-a", "initial linger").await;
+    // 本用例验证排队消息派发后结果未知、再从历史恢复的路径：用 `wait` 挂起首轮确保发送必走入队，
+    // 待 `uncertain-a` 确定入队后再显式放行首轮结束，彻底消除墙钟窗口竞态。
+    let id = create_thread_ok(&authorization, "project-a", "wait initial").await;
     let payload = json!({"threadId":id,"prompt":"uncertain","clientUserMessageId":"uncertain-a"});
-    call_ok(&authorization, "send", payload.clone()).await;
+    let queued = call_ok(&authorization, "send", payload.clone()).await;
+    assert_eq!(queued["deliveryState"], "queued");
+    finish_codex_turn(&authorization, &id).await;
     wait_send_accepted(
         &authorization,
         &id,

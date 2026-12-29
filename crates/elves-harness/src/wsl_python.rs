@@ -476,11 +476,15 @@ mod tests {
         assert_eq!(summary.chars().count(), MAX_DIAGNOSTIC_CHARS + 3);
     }
 
+    async fn require_local_python3() -> &'static str {
+        detect_local_python3()
+            .await
+            .expect("测试环境必须存在可用的本机 python3/python（AGY-013 回归门禁禁止静默跳过）")
+    }
+
     #[tokio::test]
     async fn python_stdin_bootstrap_executes_large_scripts_and_real_collectors_without_deadlock() {
-        let Some(python) = detect_local_python3().await else {
-            return;
-        };
+        let python = require_local_python3().await;
 
         // 1) 验证 > 80 KiB 大脚本（超过 Windows 64 KiB 管道缓冲上限）经并发管道 + `json.load(sys.stdin)` 完整无死锁往返。
         let padding = "# ".to_owned() + &"x".repeat(90 * 1024) + "\n";
@@ -612,9 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_child_with_stdin_enforces_limits_timeout_and_broken_pipe_diagnostics() {
-        let Some(python) = detect_local_python3().await else {
-            return;
-        };
+        let python = require_local_python3().await;
 
         // 1) stdout 超限时立即截停返回 StdoutLimitExceeded。
         let mut cmd = crate::process::hidden_tokio_command(python);
@@ -713,9 +715,7 @@ mod tests {
             }
         }
 
-        let Some(python) = detect_local_python3().await else {
-            return;
-        };
+        let python = require_local_python3().await;
 
         // 1) prepare_dispatch 拒绝 -> BeforeDispatch
         let mut cmd = crate::process::hidden_tokio_command(python);

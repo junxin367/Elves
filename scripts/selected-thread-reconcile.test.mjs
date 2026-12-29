@@ -479,21 +479,37 @@ test("LP-0493：persistQueuedEdits 处理 sessionStorage 禁用异常（required
 test("LP-0642：reloadPaneQueueWithNotice / applyQueueReorderResult 失败提示与指针拖拽（capture/lostpointercapture/自动滚动/触感）", async () => {
   // 1) approvalController：reloadQueue 失败弹出「队列正在重新核对：」与「队列顺序同步失败：」，AbortError 静默
   let readErr = new Error("网络断开");
+  const queueReads = [];
+  const flushQueueReads = async () => {
+    assert.ok(queueReads.length > 0, "必须已触发后台 /api/read/queue 重读");
+    while (queueReads.length > 0) {
+      await Promise.allSettled(queueReads.splice(0));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  };
   const fx = await createQueueApprovalFixture({
     queuedMessages: [
       { id: "m1", prompt: "一" },
       { id: "m2", prompt: "二" },
     ],
-    requestJson: async path => {
-      if (path === "/api/action/pauseQueued") return { state: "completed", result: { queueSyncPending: true, queuedMessages: [{ id: "m1", prompt: "一" }] } };
-      if (path === "/api/action/reorderQueued") return { state: "completed", result: { queueSyncPending: true } };
-      if (path === "/api/read/queue") throw readErr;
-      return { state: "completed", result: { ok: true } };
+    requestJson: path => {
+      if (path === "/api/action/pauseQueued")
+        return Promise.resolve({ state: "completed", result: { queueSyncPending: true, queuedMessages: [{ id: "m1", prompt: "一" }] } });
+      if (path === "/api/action/reorderQueued") return Promise.resolve({ state: "completed", result: { queueSyncPending: true } });
+      if (path === "/api/read/queue") {
+        const readPromise = (async () => {
+          throw readErr;
+        })();
+        queueReads.push(readPromise);
+        return readPromise;
+      }
+      return Promise.resolve({ state: "completed", result: { ok: true } });
     },
   });
   try {
     await fx.approval.pauseQueuedMessage("main", "t-q", "m1");
-    await new Promise(r => setTimeout(r, 10));
+    await flushQueueReads();
     assert.equal(
       fx.notices.some(n => n.isError && n.message === "队列正在重新核对：网络断开"),
       true,
@@ -501,7 +517,7 @@ test("LP-0642：reloadPaneQueueWithNotice / applyQueueReorderResult 失败提示
     );
 
     await fx.approval.reorderQueuedMessages("main", "t-q", ["m1", "m2"], ["m2", "m1"]);
-    await new Promise(r => setTimeout(r, 10));
+    await flushQueueReads();
     assert.equal(
       fx.notices.some(n => n.isError && n.message === "队列顺序同步失败：网络断开"),
       true,
@@ -511,7 +527,7 @@ test("LP-0642：reloadPaneQueueWithNotice / applyQueueReorderResult 失败提示
     const countBeforeAbort = fx.notices.length;
     readErr = Object.assign(new Error("aborted"), { name: "AbortError" });
     await fx.approval.reorderQueuedMessages("main", "t-q", ["m1", "m2"], ["m2", "m1"]);
-    await new Promise(r => setTimeout(r, 10));
+    await flushQueueReads();
     assert.equal(fx.notices.length, countBeforeAbort, "AbortError 不得弹出错误提示");
   } finally {
     fx.cleanup();
@@ -611,6 +627,8 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
   const diagnostics = [];
   const clearedUnread = [];
   const reloadedThreads = [];
+  let onReloadDiagComplete = null;
+  let reloadDiagTimer = null;
   const fx = await createQueueApprovalFixture({
     queuedMessages: [{ id: "q-1", clientUserMessageId: "cid-1", prompt: "引导正文" }],
     runtimeHooks: {
@@ -624,7 +642,12 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
           flush: () => timingEvents.push({ type: "flush" }),
         };
       },
-      recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }),
+      recordDiagnostic: (name, fields) => {
+        diagnostics.push({ name, fields });
+        if (name === "remote.steer.reload" && fields?.phase === "complete") {
+          onReloadDiagComplete?.({ name, fields });
+        }
+      },
       onClearThreadUnread: tid => clearedUnread.push(tid),
       onReloadThread: async tid => reloadedThreads.push(tid),
     },
@@ -657,6 +680,14 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
     );
 
     fx.receiptStore.getState().setApprovalsAndQuestions("main", { approvals: [], questions: [], authEpoch: fx.receiptStore.getState().authEpoch });
+    const reloadDiagDone = new Promise((resolve, reject) => {
+      reloadDiagTimer = setTimeout(() => reject(new Error("等待 remote.steer.reload complete 诊断超时（2000ms）")), 2000);
+      onReloadDiagComplete = entry => {
+        clearTimeout(reloadDiagTimer);
+        reloadDiagTimer = null;
+        resolve(entry);
+      };
+    });
     const outcome = await fx.approval.steerQueuedMessage("main", "t-q", "q-1");
     assert.equal(outcome.status, "completed");
     assert.equal(
@@ -685,7 +716,7 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
       "引导成功须记录 remote.steer complete",
     );
     assert.deepEqual(clearedUnread, ["t-q"], "主会话引导成功须清未读");
-    await new Promise(r => setTimeout(r, 10));
+    await reloadDiagDone;
     assert.deepEqual(reloadedThreads, ["t-q"], "引导成功须触发 reloadThread");
     assert.equal(
       diagnostics.some(d => d.name === "remote.steer.reload" && d.fields.phase === "complete"),
@@ -693,6 +724,8 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
       "引导重读须记录 remote.steer.reload complete",
     );
   } finally {
+    if (reloadDiagTimer) clearTimeout(reloadDiagTimer);
+    onReloadDiagComplete = null;
     fx.cleanup();
   }
 

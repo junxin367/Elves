@@ -754,22 +754,68 @@ test("LP-0660：FRP 服务器地址失焦规范化仅写回归一化主机名，
   );
 });
 
-test("LP-0662：DEFAULT_REMOTE_ACCESS_SETTINGS 须保留 readOnly/allowApprovals 透传默认值，saveSettings 合并后不丢失服务端策略字段", () => {
+test("LP-0662：DEFAULT_REMOTE_ACCESS_SETTINGS 须保留 readOnly/allowApprovals 透传默认值，saveSettings 合并后不丢失服务端策略字段", async () => {
   assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.readOnly, false, "默认设置须包含 readOnly: false 透传字段");
   assert.equal(DEFAULT_REMOTE_ACCESS_SETTINGS.allowApprovals, true, "默认设置须包含 allowApprovals: true 透传字段");
 
-  // 从默认值合并后端返回的策略字段后提交 saveSettings 须原样透传
   const mergedFromServer = makeSettings({ enabled: true, readOnly: true, allowApprovals: false });
-  assert.equal(mergedFromServer.readOnly, true);
-  assert.equal(mergedFromServer.allowApprovals, false);
   assert.equal(validateRemoteAccessSettings(mergedFromServer), null);
-
-  // 未收到服务端覆盖时构造新对象也不应丢掉 readOnly/allowApprovals
   const fallbackPayload = makeSettings({ enabled: true });
-  assert.equal("readOnly" in fallbackPayload, true);
-  assert.equal("allowApprovals" in fallbackPayload, true);
-  assert.equal(fallbackPayload.readOnly, false);
-  assert.equal(fallbackPayload.allowApprovals, true);
+
+  // 1) 真实调用 createRemoteAccessApiAdapterFromCommand.saveSettings，验证原样透传 readOnly/allowApprovals 与 apply
+  const commandCalls = [];
+  const cmdAdapter = createRemoteAccessApiAdapterFromCommand(
+    async (action, payload) => {
+      commandCalls.push({ action, payload });
+      return { status: "ok", settings: payload.settings };
+    },
+    { isDesktopClient: () => true },
+  );
+  await cmdAdapter.saveSettings(mergedFromServer, true);
+  await cmdAdapter.saveSettings(fallbackPayload, false);
+  assert.equal(commandCalls.length, 2, "必须实际通过 command 适配器派发 2 次 saveSettings");
+  assert.equal(commandCalls[0].action, "saveSettings");
+  assert.equal(commandCalls[0].payload.apply, true);
+  assert.equal(commandCalls[0].payload.settings.readOnly, true, "服务端返回的 readOnly: true 须原样透传给 saveSettings");
+  assert.equal(commandCalls[0].payload.settings.allowApprovals, false, "服务端返回的 allowApprovals: false 须原样透传给 saveSettings");
+  assert.equal(commandCalls[1].action, "saveSettings");
+  assert.equal(commandCalls[1].payload.apply, false);
+  assert.equal(commandCalls[1].payload.settings.readOnly, false, "未覆盖时须保留 readOnly: false 默认透传字段");
+  assert.equal(commandCalls[1].payload.settings.allowApprovals, true, "未覆盖时须保留 allowApprovals: true 默认透传字段");
+
+  // 2) 真实调用 HTTP 适配器 saveSettings，验证 POST /api/desktop/remote-access/settings 请求体完整携带策略字段
+  const fetchCalls = [];
+  const httpAdapter = createDefaultRemoteAccessApiAdapter({
+    isDesktopClient: () => true,
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({ url, method: init?.method, body: JSON.parse(String(init?.body ?? "{}")) });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "ok", settings: mergedFromServer }),
+      };
+    },
+  });
+  await httpAdapter.saveSettings(mergedFromServer, true);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, `${REMOTE_ACCESS_API_PREFIX}/saveSettings`);
+  assert.equal(fetchCalls[0].method, "POST");
+  assert.equal(fetchCalls[0].body.apply, true);
+  assert.equal(fetchCalls[0].body.settings.readOnly, true);
+  assert.equal(fetchCalls[0].body.settings.allowApprovals, false);
+
+  // 3) 非本机桌面端调用 saveSettings 必须直接被权限守卫拦截，不得下发配置保存
+  const nonDesktopAdapter = createRemoteAccessApiAdapterFromCommand(
+    async () => {
+      throw new Error("should not reach command handler");
+    },
+    { isDesktopClient: () => false },
+  );
+  await assert.rejects(
+    () => nonDesktopAdapter.saveSettings(mergedFromServer, true),
+    error => isRemoteAccessPermissionError(error) && error instanceof RemoteAccessPermissionError,
+    "非桌面客户端严禁调用 saveSettings 保存远程会话配置",
+  );
 });
 
 test("LP-0712：登录/登出取消或失败后经 flushExternalRefreshIfIdle 补拉外部刷新，且保存返回校验实例与授权 scope 归属", () => {
@@ -1234,10 +1280,9 @@ test("LP-0203（C2-0131 / C2-0132 / C2-0133）：设置页返回后手机/Androi
   );
 });
 
-// 旧用例：scripts/conversation-pane.test.mjs:2740（ARCH-R17）及 temp/logic-parity/ref/assets/harness/core/lazy-page.js 全分支
-test("LP-0408（core/lazy-page.js）：loadDeferredModule 依赖预检、并发复用、3 次失败上限 DEFERRED_MODULE_RETRY_EXHAUSTED 与错误恢复文案", async () => {
+async function loadLazyModuleLoaderForTest(exportNames) {
   const noop = () => {};
-  const { exports: lazyMod } = await loadTsxModuleInNode(
+  const { exports } = await loadTsxModuleInNode(
     "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx",
     {
       Button: () => null,
@@ -1251,15 +1296,21 @@ test("LP-0408（core/lazy-page.js）：loadDeferredModule 依赖预检、并发�
       __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
       __Frag: "Fragment",
     },
-    [
-      "MAX_DEFERRED_MODULE_RETRIES",
-      "DEFERRED_MODULE_RETRY_EXHAUSTED",
-      "DEFERRED_MODULE_RETRY_EXHAUSTED_MESSAGE",
-      "DEFERRED_MODULE_LOAD_FAILED_MESSAGE",
-      "createDeferredModuleLoaderRegistry",
-      "createPendingBackListener",
-    ],
+    exportNames,
   );
+  return exports;
+}
+
+// 旧用例：scripts/conversation-pane.test.mjs:2740（ARCH-R17）及 temp/logic-parity/ref/assets/harness/core/lazy-page.js 全分支
+test("LP-0408（core/lazy-page.js）：loadDeferredModule 依赖预检、并发复用、3 次失败上限 DEFERRED_MODULE_RETRY_EXHAUSTED 与错误恢复文案", async () => {
+  const lazyMod = await loadLazyModuleLoaderForTest([
+    "MAX_DEFERRED_MODULE_RETRIES",
+    "DEFERRED_MODULE_RETRY_EXHAUSTED",
+    "DEFERRED_MODULE_RETRY_EXHAUSTED_MESSAGE",
+    "DEFERRED_MODULE_LOAD_FAILED_MESSAGE",
+    "createDeferredModuleLoaderRegistry",
+    "createPendingBackListener",
+  ]);
 
   assert.equal(lazyMod.MAX_DEFERRED_MODULE_RETRIES, 3);
   assert.equal(lazyMod.DEFERRED_MODULE_RETRY_EXHAUSTED, "DEFERRED_MODULE_RETRY_EXHAUSTED");
@@ -1454,23 +1505,7 @@ test("LP-0408（core/lazy-page.js）：loadDeferredModule 依赖预检、并发�
 });
 
 test("LP-0408（core/lazy-page.js:119-206）：createPendingBackListener 响应 Escape / elves-native-back，且 WorkspaceApp / LoginScreen / registry 全部接入延迟模块恢复边界", async () => {
-  const noop = () => {};
-  const { exports: lazyMod } = await loadTsxModuleInNode(
-    "apps/elves-workspace/src/workspace/lazyModuleLoader.tsx",
-    {
-      Button: () => null,
-      showToast: noop,
-      Component: class {},
-      useCallback: fn => fn,
-      useEffect: noop,
-      useMemo: fn => fn(),
-      useRef: v => ({ current: v }),
-      useState: v => [typeof v === "function" ? v() : v, noop],
-      __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-      __Frag: "Fragment",
-    },
-    ["createPendingBackListener", "DeferredPageHost", "createDeferredLazyComponent"],
-  );
+  const lazyMod = await loadLazyModuleLoaderForTest(["createPendingBackListener", "DeferredPageHost", "createDeferredLazyComponent"]);
 
   assert.equal(typeof lazyMod.createPendingBackListener, "function");
   assert.equal(typeof lazyMod.DeferredPageHost, "function");

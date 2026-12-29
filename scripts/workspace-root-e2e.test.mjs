@@ -43,6 +43,7 @@ function buildStrictCsp(port, { desktop = true } = {}) {
 
 async function startMockHarnessServer() {
   const wsClients = new Set();
+  const wsWaiters = new Set();
   const state = {
     mode: "desktop",
     authenticated: true,
@@ -51,6 +52,8 @@ async function startMockHarnessServer() {
     failedProbes: 0,
     loginLocked: false,
     sendDelayMs: 0,
+    sendGate: null,
+    onSendArrived: null,
     apiLog: [],
     sendCalls: [],
     createCalls: [],
@@ -601,6 +604,12 @@ async function startMockHarnessServer() {
       if (pathname === "/api/action/send" && method === "POST") {
         const receiptId = String(req.headers["idempotency-key"] || `send-${Date.now()}`);
         state.sendCalls.push({ receiptId, body });
+        if (typeof state.onSendArrived === "function") {
+          const notify = state.onSendArrived;
+          state.onSendArrived = null;
+          notify({ receiptId, body });
+        }
+        if (state.sendGate) await state.sendGate;
         if (state.sendDelayMs > 0) await new Promise(r => setTimeout(r, state.sendDelayMs));
         const tid = String(body.threadId || "th-e2e-1");
         const turnId = `turn-sent-${state.sendCalls.length}`;
@@ -824,6 +833,7 @@ async function startMockHarnessServer() {
     });
     wsClients.add(client);
     client.sendText(JSON.stringify({ method: "remote/streamReady", channelEpoch: "workspace-e2e", cursor: 0, events: [], pingSupported: true }));
+    for (const waiter of [...wsWaiters]) waiter.resolve();
   });
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -836,7 +846,32 @@ async function startMockHarnessServer() {
     state,
     pushEvent,
     wsClients,
+    waitForWsClient(timeoutMs = 5000) {
+      if (wsClients.size > 0) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const waiter = {
+          resolve: () => {
+            clearTimeout(timer);
+            wsWaiters.delete(waiter);
+            resolve();
+          },
+          reject: err => {
+            clearTimeout(timer);
+            wsWaiters.delete(waiter);
+            reject(err);
+          },
+        };
+        const timer = setTimeout(() => {
+          wsWaiters.delete(waiter);
+          reject(new Error(`等待实时事件 WebSocket 建立超时（${timeoutMs}ms）；apiLog=${JSON.stringify(state.apiLog.slice(-12))}`));
+        }, timeoutMs);
+        wsWaiters.add(waiter);
+      });
+    },
     async close() {
+      const closeErr = new Error("Mock harness server closed before WebSocket connected");
+      for (const waiter of [...wsWaiters]) waiter.reject(closeErr);
+      wsWaiters.clear();
       for (const client of wsClients) client.close();
       wsClients.clear();
       await new Promise(resolve => server.close(resolve));
@@ -961,15 +996,31 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         // 按 LP-0182：设备级 readOnly === true 时不渲染项目行「更多操作」按钮，右键不提供可执行的移除项目入口
         const menuBtn = await cdp.eval(`document.querySelector('[aria-label="项目「Elves Alpha」更多操作"]')`);
         assert.equal(menuBtn, null, "LP-0182：远程只读模式不得渲染项目行更多操作按钮");
-        await cdp.eval(`(() => {
+        const dispatched = await cdp.eval(`(() => {
           const row = [...document.querySelectorAll('[data-row-kind="project"]')].find(el => (el.textContent || "").includes("Elves Alpha"));
-          row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 135, clientY: 180 }));
+          if (!row) return { foundRow: false, foundTarget: false };
+          const target = row.querySelector('[data-sidebar-row-key]') || row;
+          target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 135, clientY: 180 }));
+          return { foundRow: true, foundTarget: Boolean(row.querySelector('[data-sidebar-row-key]')) };
         })()`);
-        await new Promise(r => setTimeout(r, 150));
-        const enabledRemoveItem = await cdp.eval(
-          `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.trim()==="移除项目" && !el.disabled)`,
-        );
-        assert.equal(enabledRemoveItem, false, "远程只读模式严禁提供可点击的「移除项目」入口");
+        assert.equal(dispatched.foundRow, true, "目标项目行「Elves Alpha」必须存在");
+        assert.equal(dispatched.foundTarget, true, "目标项目行必须包含右键菜单事件承载节点 [data-sidebar-row-key]");
+        await waitFor(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.trim() === "移除项目")`, {
+          label: "远程只读模式项目右键菜单渲染完成",
+          mock,
+        });
+        const removeMenuState = await cdp.eval(`(() => {
+          const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+          const removeItem = items.find(el => el.textContent.trim() === "移除项目");
+          return {
+            found: Boolean(removeItem),
+            disabled: Boolean(removeItem && (removeItem.disabled || removeItem.getAttribute("aria-disabled") === "true")),
+            enabledRemoveItem: items.some(el => el.textContent.trim() === "移除项目" && !el.disabled && el.getAttribute("aria-disabled") !== "true"),
+          };
+        })()`);
+        assert.equal(removeMenuState.found, true, "项目右键菜单必须已真实弹出");
+        assert.equal(removeMenuState.disabled, true, "远程只读模式下「移除项目」菜单项必须置灰禁用");
+        assert.equal(removeMenuState.enabledRemoveItem, false, "远程只读模式严禁提供可点击的「移除项目」入口");
         assert.equal(mock.state.removeProjectCalls.length, 0);
       } finally {
         await ctx.close();
@@ -1836,17 +1887,24 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
     await t.test("3. 主工作区端到端全流：侧栏/流式 Markdown+LaTeX/ProseMirror 发送铁律/审批问答表单/Reader 多标签与状态保活", async () => {
       mock.state.mode = "desktop";
       mock.state.authenticated = true;
-      mock.state.sendDelayMs = 250;
+      mock.state.sendDelayMs = 0;
+      mock.state.sendGate = null;
+      mock.state.onSendArrived = null;
       mock.state.sendCalls.length = 0;
       mock.state.approveCalls.length = 0;
       mock.state.answerCalls.length = 0;
       mock.state.revokedLeases.length = 0;
       mock.state.pendingRequests.length = 0;
 
+      let releaseSend = null;
       const ctx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 768 } });
       try {
         await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
-        await waitFor(ctx.cdp, `document.body.textContent.includes("重构验收对话")`, { label: "侧栏会话列表渲染完成" });
+        await waitFor(
+          ctx.cdp,
+          `document.body.textContent.includes("重构验收对话") && !document.querySelector('[data-slot="elves-boot-overlay"]:not([aria-hidden="true"])')`,
+          { label: "侧栏会话列表渲染完成且冷启动遮罩已退场", mock },
+        );
 
         // 1) 侧栏项目/最近视图切换 + 搜索筛选
         const initialMode = await ctx.cdp.eval(`document.querySelector('[data-workspace-sidebar="true"]')?.getAttribute("data-sidebar-mode")`);
@@ -1884,10 +1942,7 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         });
 
         // 等待实时事件 WebSocket 建立
-        await new Promise(resolve => {
-          const check = () => (mock.wsClients.size > 0 ? resolve() : setTimeout(check, 40));
-          check();
-        });
+        await mock.waitForWsClient(5000);
 
         mock.pushEvent({ method: "turn/started", params: { threadId: "th-e2e-1", turn: { id: "turn-stream-1", status: "inProgress" } } });
         mock.pushEvent({
@@ -1941,10 +1996,24 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         const sentProbeText = "E2E_PROSEMIRROR_NO_OPTIMISTIC_INSERT";
         await ctx.cdp.send("Input.insertText", { text: sentProbeText });
         await waitFor(ctx.cdp, `document.querySelector('[data-role="composer-send-button"]')?.disabled === false`, { label: "发送按钮激活" });
+        mock.state.sendGate = new Promise(resolve => {
+          releaseSend = resolve;
+        });
+        const sendArrived = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            mock.state.onSendArrived = null;
+            reject(new Error("等待 /api/action/send 请求抵达 mock 服务端超时（5000ms）"));
+          }, 5000);
+          mock.state.onSendArrived = info => {
+            clearTimeout(timer);
+            resolve(info);
+          };
+        });
         await ctx.cdp.clickSelector('[data-role="composer-send-button"]');
 
-        // 立即检查（250ms 延迟内）：正文区严禁提前插入未确认用户消息
-        await new Promise(r => setTimeout(r, 60));
+        // 确认 /api/action/send 已抵达服务端且处于挂起态后，等待双 rAF 检查正文区严禁提前插入未确认用户消息
+        await sendArrived;
+        await ctx.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
         const prematureInBody = await ctx.cdp.eval(`(() => {
           const transcript = document.querySelector('[data-role="conversation-pane"]');
           const editor = document.querySelector('[data-role="prosemirror-host"]');
@@ -1953,7 +2022,13 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         })()`);
         assert.equal(prematureInBody, false, "发送铁律：在收到成功回执/原生事件前严禁提前插入会话正文");
 
-        // 等待服务端回执 + 原生 userMessage 事件到达后正文展示
+        // 放行服务端响应，等待回执 + 原生 userMessage 事件到达后正文展示
+        mock.state.sendGate = null;
+        if (releaseSend) {
+          const release = releaseSend;
+          releaseSend = null;
+          release();
+        }
         await waitFor(
           ctx.cdp,
           `(() => {
@@ -2186,6 +2261,13 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
 
         ctx.errors.assertZeroErrors("场景 3（主工作区端到端全流）");
       } finally {
+        mock.state.onSendArrived = null;
+        mock.state.sendGate = null;
+        if (releaseSend) {
+          const release = releaseSend;
+          releaseSend = null;
+          release();
+        }
         await ctx.close();
       }
 
@@ -2204,10 +2286,14 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
       const androidErrors = attachErrorCollectors(androidCdp);
       try {
         await androidCdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
-        await waitFor(androidCdp, `Boolean(document.querySelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]'))`, {
-          label: "Android 底部导航展示设置入口",
-          mock,
-        });
+        await waitFor(
+          androidCdp,
+          `Boolean(document.querySelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]')) && !document.querySelector('[data-slot="elves-boot-overlay"]:not([aria-hidden="true"])')`,
+          {
+            label: "Android 底部导航展示设置入口且冷启动遮罩已退场",
+            mock,
+          },
+        );
         await androidCdp.clickSelector('[data-mobile-bottom-nav="true"] [aria-label="设置"]');
         await androidCdp.eval(`(async () => {
           await new Promise(r => setTimeout(r, 80));
@@ -2425,7 +2511,12 @@ test("Claude 引导受理：主会话点击引导与吸收去重、刷新快照�
         method: "remote/queueUpdated",
         params: { threadId: mainTid, queuedMessages: mock.state.queuedByThread[mainTid], queueEpoch: "q-1", queueRevision: mock.state.queueRevision },
       });
-      await ctx1.cdp.eval(`new Promise(r => setTimeout(r, 200))`);
+      await waitFor(
+        ctx1.cdp,
+        `Boolean(document.querySelector('[data-pane-kind="main"] [data-item-id="native-main-guide-1"], [data-pane-kind="main"] [data-native-id="native-main-guide-1"]'))`,
+        { label: "主会话原生引导消息到达并接管正文身份", mock },
+      );
+      await ctx1.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const afterAbsorbCount = await ctx1.cdp.eval(`(() => {
         const main = document.querySelector('[data-pane-kind="main"]');
         return [...(main?.querySelectorAll('.user-bubble') || [])].filter(el => (el.textContent || "").includes("主会话立即引导")).length;
@@ -2463,7 +2554,21 @@ test("Claude 引导受理：主会话点击引导与吸收去重、刷新快照�
       assert.ok(sideInitial.runningGroups >= 1, "侧边会话正在执行的轮次必须保持 data-running=true");
 
       // 关闭桌面常驻会话菜单后再点击侧边会话「引导」→ 排队行立即减少为 1 条，正文出现第 2 条引导且吸收后去重为 1 条
-      await new Promise(r => setTimeout(r, 260));
+      await waitFor(
+        ctx1.cdp,
+        `(() => {
+          const btn = document.querySelector("#open-session-tools");
+          const panel = document.querySelector('[data-side-session-menu-panel="true"]');
+          if (!btn || !panel || btn.getAttribute("aria-expanded") !== "true") return false;
+          if (panel.inert || panel.hasAttribute("data-starting-style") || panel.hasAttribute("data-ending-style")) return false;
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(topEl && (topEl === btn || btn.contains(topEl)));
+        })()`,
+        { label: "等待桌面会话菜单按钮进入可点击稳定态", mock },
+      );
+      await ctx1.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       await ctx1.cdp.clickSelector("#open-session-tools");
       await waitFor(ctx1.cdp, `!document.querySelector('[data-side-session-menu-panel="true"]')`, {
         label: "收起桌面会话菜单面板以露出侧边会话",
@@ -2503,7 +2608,12 @@ test("Claude 引导受理：主会话点击引导与吸收去重、刷新快照�
           item: { id: "native-side-guide-2", type: "userMessage", clientId: "cid-side-guide-2", content: [{ type: "text", text: "侧边再次引导" }] },
         },
       });
-      await ctx1.cdp.eval(`new Promise(r => setTimeout(r, 200))`);
+      await waitFor(
+        ctx1.cdp,
+        `Boolean(document.querySelector('[data-pane-kind="side"] [data-item-id="native-side-guide-2"], [data-pane-kind="side"] [data-native-id="native-side-guide-2"]'))`,
+        { label: "侧边会话原生引导消息到达并接管正文身份", mock },
+      );
+      await ctx1.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const sideAfterAbsorb = await ctx1.cdp.eval(`(() => {
         const side = document.querySelector('[data-pane-kind="side"]');
         return [...(side?.querySelectorAll('.user-bubble') || [])].filter(el => (el.textContent || "").includes("侧边再次引导")).length;

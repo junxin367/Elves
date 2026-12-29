@@ -366,7 +366,6 @@ impl Pending {
             matches!(
                 first.as_ref(),
                 "harness.db"
-                    | crate::session_store_bridge::SESSION_STORE_DB_FILE
                     | storage::FORMAT_MARKER
                     | "claude-session-turns"
                     | "antigravity-session-turns"
@@ -709,10 +708,8 @@ fn ensure_no_pending_upgrade(state: &Path) -> anyhow::Result<()> {
 fn installer_backup_file(name: &str) -> bool {
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let base = |value: &str| {
-        matches!(
-            value,
-            "manifest.json" | "database.new" | "session-store.db.new"
-        ) || value.strip_prefix("before-").is_some_and(digits)
+        matches!(value, "manifest.json" | "database.new")
+            || value.strip_prefix("before-").is_some_and(digits)
             || value.strip_prefix("after-").is_some_and(digits)
             || value
                 .strip_prefix(".elves-upgrade-")
@@ -865,12 +862,8 @@ fn read_receipts(pending: &mut Pending) -> anyhow::Result<Option<Value>> {
     Ok(Some(records))
 }
 
-fn migrate_claude(
-    pending: &mut Pending,
-    value: &mut Value,
-) -> anyhow::Result<Vec<(elves_session_store::SessionMeta, Vec<Value>)>> {
+fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()> {
     crate::claude::validate_storage(value)?;
-    let mut session_store_seeds = Vec::new();
     for (id, conversation) in value["conversations"]
         .as_object_mut()
         .context("Claude 会话目录损坏")?
@@ -882,7 +875,7 @@ fn migrate_claude(
             .as_object_mut()
             .context("Claude 会话记录损坏")?;
         object.remove("nativeJobId");
-        // 与当前正文适配器一致：只有规范 ID 的共享会话正文迁入 SQLite 主存储，其他身份保留内联正文。
+        // 与当前正文适配器一致：只有规范 ID 才作为侧文件名，其他已支持身份保留内联正文，不重命名或丢弃。
         if canonical && object.get("shared") == Some(&Value::Bool(true)) {
             let relative = format!("claude-session-turns/{id}.json");
             let inline = object.get("turns").cloned().unwrap_or_else(|| json!([]));
@@ -891,8 +884,7 @@ fn migrate_claude(
             } else {
                 pending.json_source(&relative)?.unwrap_or_else(|| json!([]))
             };
-            let turn_list = turns.as_array_mut().context("Claude 正文不是轮次数组")?;
-            for turn in turn_list.iter_mut() {
+            for turn in turns.as_array_mut().context("Claude 正文不是轮次数组")? {
                 if let Some(items) = turn["items"].as_array_mut() {
                     // 仅保留旧存档升级清理：移除历史版本曾误落盘的 `_nativePreview` 与 `native-live-*` 临时预览气泡。
                     items.retain(|item| {
@@ -905,7 +897,9 @@ fn migrate_claude(
             }
             object.insert(
                 "lastTurnStatus".into(),
-                turn_list
+                turns
+                    .as_array()
+                    .unwrap()
                     .last()
                     .map_or(Value::Null, |turn| turn["status"].clone()),
             );
@@ -913,42 +907,10 @@ fn migrate_claude(
                 object.insert("lastTurnStatus".into(), json!(""));
             }
             object.insert("turns".into(), json!([]));
-            let native_id = object
-                .get("nativeId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let title = object
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let created_at = object.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
-            let updated_at = object
-                .get("updatedAt")
-                .and_then(Value::as_u64)
-                .unwrap_or(created_at);
-            let instance_id = object
-                .get("config")
-                .and_then(|cfg| cfg.get("distribution"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| "claude:local".to_owned(), |d| format!("claude:{d}"));
-            let mut meta = elves_session_store::SessionMeta::new(
-                id.clone(),
-                "claude".to_owned(),
-                instance_id,
-                native_id,
-                title,
-                i64::try_from(created_at).unwrap_or(i64::MAX),
-                i64::try_from(updated_at).unwrap_or(i64::MAX),
-            );
-            meta.content_generation = 1;
-            session_store_seeds.push((meta, std::mem::take(turn_list)));
+            pending.stage_json(&relative, &turns)?;
         }
     }
-    crate::claude::validate_storage(value)?;
-    Ok(session_store_seeds)
+    crate::claude::validate_storage(value)
 }
 
 fn upgrade_prices(mut value: Value) -> Option<Value> {
@@ -1137,7 +1099,6 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
     }
     let staged_db = pending.backup_dir()?.join("database.new");
     let mut connection = storage::open_connection(&staged_db, true)?;
-    let mut claude_session_seeds: Vec<(elves_session_store::SessionMeta, Vec<Value>)> = Vec::new();
     for domain in Domain::ALL {
         let Some(file) = domain.legacy_file() else {
             continue;
@@ -1152,7 +1113,7 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             let object = value.as_object_mut().context("Codex 主存档不是对象")?;
             object.remove("taskRecords");
         } else if domain == Domain::Claude {
-            claude_session_seeds = migrate_claude(pending, &mut value)?;
+            migrate_claude(pending, &mut value)?;
         }
         validate_domain(domain, &value)?;
         storage::replace_document(&mut connection, domain, &value, None)?;
@@ -1233,48 +1194,6 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
         .open(&staged_db)?
         .sync_all()?;
     pending.add("state", storage::FILE, Some(&staged_db))?;
-    if !claude_session_seeds.is_empty() {
-        let staged_session_db = pending.backup_dir()?.join("session-store.db.new");
-        let existing_session_db = state.join(crate::session_store_bridge::SESSION_STORE_DB_FILE);
-        if regular(&existing_session_db)? {
-            let source_ro = rusqlite::Connection::open_with_flags(
-                &existing_session_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            source_ro.execute(
-                "VACUUM INTO ?1",
-                rusqlite::params![staged_session_db.to_string_lossy().as_ref()],
-            )?;
-        }
-        let session_conn = rusqlite::Connection::open(&staged_session_db)?;
-        elves_session_store::init_schema(&session_conn)?;
-        for (meta, turns) in &claude_session_seeds {
-            let dirty_turns: Vec<(i64, &Value)> = turns
-                .iter()
-                .enumerate()
-                .map(|(idx, turn)| (idx as i64, turn))
-                .collect();
-            let patch = elves_session_store::IncrementalTurnPatch {
-                total_active_turns: turns.len(),
-                dirty_turns,
-            };
-            elves_session_store::sync_session_turns_incremental(&session_conn, meta, &patch)?;
-        }
-        let session_check: String =
-            session_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        ensure!(session_check == "ok", "迁移会话主库完整性校验失败");
-        session_conn.close().map_err(|(_, e)| e)?;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&staged_session_db)?
-            .sync_all()?;
-        pending.add(
-            "state",
-            crate::session_store_bridge::SESSION_STORE_DB_FILE,
-            Some(&staged_session_db),
-        )?;
-    }
     pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
     Ok(())
 }
@@ -1434,16 +1353,16 @@ mod legacy_preview_cleanup_tests {
         )
         .unwrap();
         migrate_fixture(directory.path()).unwrap();
-        let store = elves_session_store::SessionStore::open(
-            directory
-                .path()
-                .join(crate::session_store_bridge::SESSION_STORE_DB_FILE),
+        let upgraded: Value = serde_json::from_slice(
+            &std::fs::read(
+                directory
+                    .path()
+                    .join("claude-session-turns")
+                    .join(format!("{thread_id}.json")),
+            )
+            .unwrap(),
         )
         .unwrap();
-        let upgraded = store
-            .load_session_turns_hydrated(&thread_id)
-            .unwrap()
-            .expect("升级后共享会话正文应已写入 session-store.db");
         let items = upgraded[0]["items"].as_array().unwrap();
         let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["u-1", "reply-0"]);

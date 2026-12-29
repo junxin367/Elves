@@ -3636,6 +3636,7 @@ test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩
   const abortedEvents = [];
   const notices = [];
   let activeEdit = null;
+  let abortInvokeCount = 0;
   const fx = await createEditRuntimeFixture(
     async apiPath => {
       if (apiPath === "/api/read/thread") {
@@ -3654,20 +3655,21 @@ test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩
       initialThreadId: "t-edit",
       conversationOptions: {
         getActiveMessageEdit: () => activeEdit,
+        // 不在测试替身里重复拦截 activeEdit.submitting / pending，确保生产 conversationController 真实守卫失效时测试必红
         onAbortIdleMessageEdit: async (threadId, opts) => {
-          if (!activeEdit || activeEdit.threadId !== threadId || activeEdit.submitting) return false;
-          const pending = targetPending(fx.receiptStore, "main", threadId);
-          if (pending && pending.action === "editMessage" && pending.threadId === threadId) return false;
+          abortInvokeCount += 1;
           const snapshot = activeEdit;
           activeEdit = null;
-          const saved = await fx.composer.saveAbortedMessageEditRecovery({
-            threadId,
-            text: snapshot.text,
-            originalText: snapshot.originalText,
-            quotes: snapshot.quotes,
-            originalQuotes: snapshot.originalQuotes,
-            reason: opts?.reason ?? "",
-          });
+          const saved = snapshot
+            ? await fx.composer.saveAbortedMessageEditRecovery({
+                threadId,
+                text: snapshot.text,
+                originalText: snapshot.originalText,
+                quotes: snapshot.quotes,
+                originalQuotes: snapshot.originalQuotes,
+                reason: opts?.reason ?? "",
+              })
+            : false;
           abortedEvents.push({ threadId, reason: opts?.reason ?? "", saved });
           if (opts?.reason) notices.push(saved ? `${opts.reason}，你未提交的编辑内容已保留。` : `${opts.reason}，已退出历史消息编辑。`);
           return true;
@@ -3683,7 +3685,7 @@ test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩
 
   assert.equal(typeof fx.composer.saveAbortedMessageEditRecovery, "function", "LP-0286：composerController 必须提供 saveAbortedMessageEditRecovery");
 
-  // 1) 提交在途（submitting: true）绝不被自动退出
+  // 1a) 提交在途（submitting: true）由生产 conversationController 守卫拦截，绝不调用 onAbortIdleMessageEdit
   activeEdit = {
     threadId: "t-edit",
     turnId: "turn-2",
@@ -3695,10 +3697,35 @@ test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩
     submitting: true,
   };
   await fx.conversation.reloadThread("t-edit");
+  assert.equal(abortInvokeCount, 0, "提交在途（submitting: true）时生产守卫不得调用 onAbortIdleMessageEdit");
   assert.ok(activeEdit, "提交在途的行内编辑不得被历史裁剪自动退出");
   assert.equal(abortedEvents.length, 0);
 
-  // 2) 空闲态目标轮次在历史裁剪中消失 -> 自动退出并保存未提交修改文字与引用（id 前缀 aborted-edit-）
+  // 1b) 存在在途 editMessage pending 回执时，即便 submitting 复位为 false，生产守卫也绝不得误退
+  activeEdit = {
+    threadId: "t-edit",
+    turnId: "turn-2",
+    messageId: "m-2",
+    text: "提交等待确认中",
+    originalText: "原文",
+    quotes: [],
+    originalQuotes: [],
+    submitting: false,
+  };
+  fx.receiptStore.getState().setPending("main", {
+    clientMessageId: "cid-edit-inflight-286",
+    receiptId: "rid-edit-inflight-286",
+    threadId: "t-edit",
+    action: "editMessage",
+    state: "unknown",
+    scope: '["dev-edit",1]',
+  });
+  await fx.conversation.reloadThread("t-edit");
+  assert.equal(abortInvokeCount, 0, "存在在途 editMessage 回执时生产守卫不得调用 onAbortIdleMessageEdit");
+  assert.ok(activeEdit, "存在在途 editMessage 回执的行内编辑不得被历史裁剪误退");
+  fx.receiptStore.getState().clearPending("main", "cid-edit-inflight-286");
+
+  // 2) 空闲态且无在途回执时目标轮次在历史裁剪中消失 -> 自动退出并保存未提交修改文字与引用（id 前缀 aborted-edit-）
   activeEdit = {
     threadId: "t-edit",
     turnId: "turn-2",
@@ -3712,6 +3739,7 @@ test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩
   await fx.conversation.reloadThread("t-edit");
   await Promise.resolve();
   await Promise.resolve();
+  assert.equal(abortInvokeCount, 1, "空闲编辑目标消失时生产逻辑必须触发 1 次 onAbortIdleMessageEdit");
   assert.equal(activeEdit, null, "目标轮次被裁剪后空闲编辑态必须自动退出");
   const savedRecoveries = await fx.composer.listFailedRecoveries("t-edit");
   assert.equal(savedRecoveries.length, 1, "未提交的编辑内容必须写入失败输入恢复横幅");
@@ -9607,6 +9635,17 @@ test("[LP-0510] 提示词优化 OPT-001 空目录缓存即时生效、后台核�
 
   // 2) 空目录缓存快照（cached.models = []）也应即时进入缓存展示并提示“所选实例未返回可用模型…”，不空等网络
   let resolveNetwork;
+  let sawLoadingModels = false;
+  let resolveCacheApplied;
+  let rejectCacheApplied;
+  const cacheAppliedTimer = setTimeout(() => rejectCacheApplied(new Error("等待空目录缓存快照应用超时")), 3000);
+  const waitCacheApplied = new Promise((resolve, reject) => {
+    resolveCacheApplied = () => {
+      clearTimeout(cacheAppliedTimer);
+      resolve();
+    };
+    rejectCacheApplied = reject;
+  });
   const engine = auxMod.createPromptOptimizationDialogEngine({
     sharedSettings: {
       getSnapshot: () => ({ ready: true, revision: 1, epoch: "e1", settings: { promptOptimization: { instanceId: "codex:local", model: "" } } }),
@@ -9634,18 +9673,29 @@ test("[LP-0510] 提示词优化 OPT-001 空目录缓存即时生效、后台核�
         resolveNetwork = resolve;
       }),
     showNotice: () => {},
+    onChange: state => {
+      if (state.loadingModels) {
+        sawLoadingModels = true;
+      } else if (sawLoadingModels) {
+        resolveCacheApplied();
+      }
+    },
   });
 
   const openPromise = engine.open();
-  await new Promise(r => setTimeout(r, 10));
-  const mid = engine.getState();
-  assert.equal(mid.loadingModels, false, "命中空目录缓存快照后必须立即结束 loadingModels，允许用户手填模型名称");
-  assert.equal(mid.modelSelection.options[0]?.label, "选择模型或输入名称");
-  assert.equal(mid.statusText, "所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。");
-  resolveNetwork({ models: [{ id: "gpt-6-luna", displayName: "GPT-6 Luna" }], defaultModel: "gpt-6-luna", allowUltra: true });
-  await openPromise;
-  assert.equal(engine.getState().modelSelection.value, "gpt-6-luna");
-  engine.dispose();
+  try {
+    await waitCacheApplied;
+    const mid = engine.getState();
+    assert.equal(mid.loadingModels, false, "命中空目录缓存快照后必须立即结束 loadingModels，允许用户手填模型名称");
+    assert.equal(mid.modelSelection.options[0]?.label, "选择模型或输入名称");
+    assert.equal(mid.statusText, "所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。");
+    resolveNetwork({ models: [{ id: "gpt-6-luna", displayName: "GPT-6 Luna" }], defaultModel: "gpt-6-luna", allowUltra: true });
+    await openPromise;
+    assert.equal(engine.getState().modelSelection.value, "gpt-6-luna");
+  } finally {
+    clearTimeout(cacheAppliedTimer);
+    engine.dispose();
+  }
 });
 
 // LP-0512：旧用例搬自 scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:2480
@@ -12332,23 +12382,34 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
 
   // 旧用例 3（11-compaction-fork-scheduled.case.mjs:3039）：请求失败静默，不提示也不影响输入，失败后仍按 90 秒限频
   let attempts = 0;
+  const inFlight = [];
+  const flushWarmInFlight = async () => {
+    await Promise.allSettled(inFlight.splice(0));
+    await Promise.resolve();
+    await Promise.resolve();
+  };
   const h3 = await makeWarmHarness({
-    callImpl: async () => {
+    callImpl: () => {
       attempts += 1;
-      throw new Error("服务端暂时不可用");
+      const req = (async () => {
+        throw new Error("服务端暂时不可用");
+      })();
+      req.catch(() => {});
+      inFlight.push(req);
+      return req;
     },
   });
   h3.warmSessionOnInput();
-  await new Promise(r => setTimeout(r, 10));
+  await flushWarmInFlight();
   assert.equal(attempts, 1);
   assert.equal(h3.fx.notices.length, 0);
   h3.advance(89_000);
   h3.warmSessionOnInput();
-  await new Promise(r => setTimeout(r, 10));
+  await flushWarmInFlight();
   assert.equal(attempts, 1, "失败后仍按间隔限频，不会被每个按键重试");
   h3.advance(2_000);
   h3.warmSessionOnInput();
-  await new Promise(r => setTimeout(r, 10));
+  await flushWarmInFlight();
   assert.equal(attempts, 2);
   h3.fx.composer.dispose();
 
@@ -14391,23 +14452,490 @@ test("[LP-0623] MarkdownView 正文文件提及增强与未解析提示、行内
     replacedBad.dispatch("click", { button: 0 });
     assert.equal(openedSkills.length, 1, "点击非 SKILL.md Skill 标签不得触发文件打开");
 
-    // 4) 回归（LP-0622 / LP-0623）：HtmlBlockView DOM 增强依赖必须仅绑定 block.html 变更，
-    //    父组件重渲染更新 callbacks 时通过 latestRef 调用最新回调，不得 teardown 已替换节点监听或置 disposed=true 卡死图片重试。
+    // 4) 回归（LP-0622 / LP-0623）：真实挂载并重渲染生产 MarkdownView -> HtmlBlockView，
+    //    验证父组件重渲染更新 callbacks（含 mediaReadVersion 穿透 memo 触发 HtmlBlockView 重渲染）时不 teardown 已替换节点监听，
+    //    且点击 .message-skill 自动经 latestCallbacks 走最新回调。
     assert.equal(typeof mdViewMod.resolveLatestMarkdownCallbacks, "function", "MarkdownView 须导出 resolveLatestMarkdownCallbacks");
-    const dynamicOpened = [];
-    const latestHolder = { current: { onOpenSkillFile: p => dynamicOpened.push(`v1:${p}`) } };
-    const dynRoot = createEl("div");
-    const dynRef = createEl("span", "message-skill-reference", "Demo");
-    dynRef.dataset = { skillName: "demo" };
-    dynRef.title = "E:\\code\\junes\\test\\skills\\demo\\SKILL.md";
-    dynRoot.append(dynRef);
-    mdViewMod.enhanceMessageSkillReferences(dynRoot, p => mdViewMod.resolveLatestMarkdownCallbacks({ latestRef: latestHolder }).onOpenSkillFile?.(p));
-    latestHolder.current = { onOpenSkillFile: p => dynamicOpened.push(`v2:${p}`) };
-    dynRef._replacedBy.dispatch("click", { button: 0 });
-    assert.deepEqual(dynamicOpened, ["v2:E:\\code\\junes\\test\\skills\\demo\\SKILL.md"], "重渲染更新 callbacks 后点击 .message-skill 须走最新回调");
+    assert.equal(typeof mdViewMod.MarkdownView, "function", "MarkdownView 须导出 MarkdownView 组件");
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
+  }
+
+  // 在无 window 的纯 SSR 环境下先通过真实 MarkdownView 产出定态快照并落入 settled 缓存
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createRoot } = await import("react-dom/client");
+  const { flushSync } = await import("react-dom");
+  const demoSkillPath = "E:\\code\\junes\\test\\skills\\demo\\SKILL.md";
+  const demoSkills = [{ name: "demo", displayName: "Demo", path: demoSkillPath }];
+  const ssrMarkdownHtml = renderToStaticMarkup(
+    React.createElement(mdViewMod.MarkdownView, {
+      text: "请执行 $demo",
+      userMessage: true,
+      skills: demoSkills,
+    }),
+  );
+  assert.match(ssrMarkdownHtml, /class="message-skill-reference"/, "MarkdownView 须真实输出 .message-skill-reference 供 HtmlBlockView 增强");
+
+  // 轻量纯 JS DOM 夹具（支持 dangerouslySetInnerHTML、replaceWith 与事件监听增删计数），驱动真实 React 19 createRoot 挂载/重渲染 HtmlBlockView
+  class FakeNode {}
+  class FakeElement extends FakeNode {}
+  class FakeHTMLElement extends FakeElement {}
+  class FakeHTMLButtonElement extends FakeHTMLElement {}
+  class FakeHTMLAnchorElement extends FakeHTMLElement {}
+  class FakeHTMLImageElement extends FakeHTMLElement {}
+  class FakeHTMLIFrameElement extends FakeHTMLElement {}
+  class FakeSVGElement extends FakeElement {}
+
+  const decodeHtmlEntities = raw =>
+    String(raw ?? "")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+
+  const matchSimpleSelector = (node, rawSel) => {
+    if (!node || node.nodeType !== 1) return false;
+    const parts = String(rawSel)
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (const sel of parts) {
+      let rest = sel;
+      const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(rest);
+      if (tagMatch) {
+        if (node.tagName !== tagMatch[1].toUpperCase()) continue;
+        rest = rest.slice(tagMatch[0].length);
+      }
+      let ok = true;
+      const classRe = /\.([a-zA-Z0-9_-]+)/g;
+      let cm;
+      while ((cm = classRe.exec(rest)) !== null) {
+        if (!node.classList.contains(cm[1])) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+      let am;
+      while ((am = attrRe.exec(rest)) !== null) {
+        const [, attrName, attrVal] = am;
+        if (!node.hasAttribute(attrName)) {
+          ok = false;
+          break;
+        }
+        if (attrVal !== undefined && node.getAttribute(attrName) !== attrVal) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+
+  const parseHtmlFragmentInto = (doc, parent, html) => {
+    for (const c of parent.childNodes) c.parentNode = null;
+    parent.childNodes = [];
+    const stack = [parent];
+    const tokenRe = /<\/?([a-zA-Z0-9_-]+)([^>]*)>|([^<]+)/g;
+    let match;
+    while ((match = tokenRe.exec(String(html ?? ""))) !== null) {
+      const [full, tagName, rawAttrs, textPart] = match;
+      const top = stack[stack.length - 1] ?? parent;
+      if (textPart !== undefined) {
+        if (textPart.length > 0) top.appendChild(doc.createTextNode(decodeHtmlEntities(textPart)));
+        continue;
+      }
+      if (full.startsWith("</")) {
+        for (let i = stack.length - 1; i >= 1; i -= 1) {
+          if (stack[i].tagName === tagName.toUpperCase()) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      const el = doc.createElement(tagName);
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*"([^"]*)")?/g;
+      let am;
+      while ((am = attrRe.exec(rawAttrs || "")) !== null) {
+        const [, name, val] = am;
+        if (name === "/") continue;
+        el.setAttribute(name, val === undefined ? "" : decodeHtmlEntities(val));
+      }
+      top.appendChild(el);
+      const selfClosing = full.endsWith("/>") || /^(?:br|hr|img|input|meta|link|source)$/i.test(tagName);
+      if (!selfClosing) stack.push(el);
+    }
+  };
+
+  const makeDomNode = (doc, nodeType, nodeName) => {
+    const node =
+      nodeType === 1
+        ? nodeName === "BUTTON"
+          ? new FakeHTMLButtonElement()
+          : nodeName === "A"
+            ? new FakeHTMLAnchorElement()
+            : nodeName === "IMG"
+              ? new FakeHTMLImageElement()
+              : nodeName === "SVG" || nodeName === "PATH"
+                ? new FakeSVGElement()
+                : new FakeHTMLElement()
+        : new FakeNode();
+    const attrs = new Map();
+    const listeners = new Map();
+    let rawHtml = "";
+    Object.assign(node, {
+      nodeType,
+      nodeName,
+      tagName: nodeName,
+      ownerDocument: doc,
+      parentNode: null,
+      childNodes: [],
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      className: "",
+      tabIndex: -1,
+      contentEditable: "",
+      _value: "",
+      _addListenerCount: 0,
+      _removeListenerCount: 0,
+      attributes: attrs,
+    });
+    const toDatasetKey = attr => attr.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    node.classList = {
+      add: (...cls) => {
+        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        for (const c of cls) if (c) set.add(c);
+        node.className = [...set].join(" ");
+        attrs.set("class", node.className);
+      },
+      remove: (...cls) => {
+        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        for (const c of cls) set.delete(c);
+        node.className = [...set].join(" ");
+        if (node.className) attrs.set("class", node.className);
+        else attrs.delete("class");
+      },
+      contains: c => (node.className || "").split(/\s+/).includes(c),
+    };
+    Object.defineProperties(node, {
+      title: {
+        get: () => attrs.get("title") ?? "",
+        set: v => attrs.set("title", String(v ?? "")),
+      },
+      nodeValue: {
+        get: () => node._value,
+        set: v => {
+          node._value = String(v ?? "");
+        },
+      },
+      firstChild: { get: () => node.childNodes[0] ?? null },
+      nextSibling: {
+        get: () => {
+          if (!node.parentNode) return null;
+          const idx = node.parentNode.childNodes.indexOf(node);
+          return idx >= 0 ? (node.parentNode.childNodes[idx + 1] ?? null) : null;
+        },
+      },
+      children: {
+        get: () => node.childNodes.filter(c => c.nodeType === 1),
+      },
+      textContent: {
+        get: () => (nodeType === 1 ? node.childNodes.map(c => c.textContent).join("") : node._value),
+        set: v => {
+          if (nodeType === 1) {
+            for (const c of node.childNodes) c.parentNode = null;
+            node.childNodes = v === "" || v == null ? [] : [doc.createTextNode(String(v))];
+            for (const c of node.childNodes) c.parentNode = node;
+          } else {
+            node._value = String(v ?? "");
+          }
+        },
+      },
+      innerHTML: {
+        get: () => rawHtml,
+        set: v => {
+          rawHtml = String(v ?? "");
+          parseHtmlFragmentInto(doc, node, rawHtml);
+        },
+      },
+    });
+    Object.assign(node, {
+      setAttribute: (k, v) => {
+        const val = String(v);
+        attrs.set(k, val);
+        if (k === "class") node.className = val;
+        if (k.startsWith("data-")) node.dataset[toDatasetKey(k)] = val;
+      },
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: k => {
+        attrs.delete(k);
+        if (k === "class") node.className = "";
+        if (k.startsWith("data-")) delete node.dataset[toDatasetKey(k)];
+      },
+      hasAttribute: k => attrs.has(k),
+      matches: sel => matchSimpleSelector(node, sel),
+      closest: sel => {
+        for (let cur = node; cur; cur = cur.parentNode) {
+          if (cur.nodeType === 1 && matchSimpleSelector(cur, sel)) return cur;
+        }
+        return null;
+      },
+      appendChild: child => {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        node.childNodes.push(child);
+        return child;
+      },
+      append: (...nodes) => {
+        for (const child of nodes) {
+          if (typeof child === "string") node.appendChild(doc.createTextNode(child));
+          else if (child && typeof child === "object") node.appendChild(child);
+        }
+      },
+      prepend: (...nodes) => {
+        for (const child of [...nodes].reverse()) {
+          const item = typeof child === "string" ? doc.createTextNode(child) : child;
+          if (!item || typeof item !== "object") continue;
+          if (item.parentNode) item.parentNode.removeChild(item);
+          item.parentNode = node;
+          node.childNodes.unshift(item);
+        }
+      },
+      insertBefore: (child, before) => {
+        if (!before) return node.appendChild(child);
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        const idx = node.childNodes.indexOf(before);
+        if (idx < 0) node.childNodes.push(child);
+        else node.childNodes.splice(idx, 0, child);
+        return child;
+      },
+      removeChild: child => {
+        const idx = node.childNodes.indexOf(child);
+        if (idx >= 0) node.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      replaceWith: next => {
+        const parent = node.parentNode;
+        if (!parent) return;
+        const idx = parent.childNodes.indexOf(node);
+        if (idx < 0) return;
+        if (next.parentNode) next.parentNode.removeChild(next);
+        next.parentNode = parent;
+        parent.childNodes.splice(idx, 1, next);
+        node.parentNode = null;
+      },
+      remove: () => {
+        node.parentNode?.removeChild(node);
+      },
+      contains: target => {
+        for (let cur = target; cur; cur = cur.parentNode) if (cur === node) return true;
+        return false;
+      },
+      querySelectorAll: sel => {
+        const out = [];
+        const walk = cur => {
+          for (const ch of cur.childNodes) {
+            if (ch.nodeType !== 1) continue;
+            if (matchSimpleSelector(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector: sel => node.querySelectorAll(sel)[0] ?? null,
+      addEventListener: (type, fn) => {
+        node._addListenerCount += 1;
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener: (type, fn) => {
+        node._removeListenerCount += 1;
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch: (type, event = {}) => {
+        const ev = {
+          type,
+          target: node,
+          button: 0,
+          isPrimary: true,
+          clientX: 0,
+          clientY: 0,
+          defaultPrevented: false,
+          stopped: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {
+            this.stopped = true;
+          },
+          ...event,
+        };
+        for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentNode) {
+          const list = cur._listeners?.get(type);
+          if (list) {
+            for (const fn of [...list]) fn(ev);
+          }
+          if (ev.stopped) break;
+        }
+        return ev;
+      },
+      _listeners: listeners,
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    });
+    return node;
+  };
+
+  const fakeDoc = {
+    nodeType: 9,
+    nodeName: "#document",
+    ownerDocument: null,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: tag => makeDomNode(fakeDoc, 1, String(tag).toUpperCase()),
+    createElementNS: (ns, tag) => Object.assign(makeDomNode(fakeDoc, 1, String(tag).toUpperCase()), { namespaceURI: ns }),
+    createTextNode: text => Object.assign(makeDomNode(fakeDoc, 3, "#text"), { _value: String(text ?? "") }),
+    createComment: text => Object.assign(makeDomNode(fakeDoc, 8, "#comment"), { _value: String(text ?? "") }),
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+  const fakeMatchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const fakeWin = {
+    document: fakeDoc,
+    matchMedia: fakeMatchMedia,
+    getSelection: () => ({ isCollapsed: true }),
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    navigator: { userAgent: "" },
+    HTMLElement: FakeHTMLElement,
+    HTMLButtonElement: FakeHTMLButtonElement,
+    HTMLAnchorElement: FakeHTMLAnchorElement,
+    HTMLImageElement: FakeHTMLImageElement,
+    HTMLIFrameElement: FakeHTMLIFrameElement,
+    Element: FakeElement,
+    Node: FakeNode,
+    SVGElement: FakeSVGElement,
+  };
+  fakeDoc.defaultView = fakeWin;
+  const savedDomGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+    HTMLAnchorElement: globalThis.HTMLAnchorElement,
+    HTMLImageElement: globalThis.HTMLImageElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    SVGElement: globalThis.SVGElement,
+    matchMedia: globalThis.matchMedia,
+  };
+  Object.assign(globalThis, {
+    window: fakeWin,
+    document: fakeDoc,
+    HTMLElement: FakeHTMLElement,
+    HTMLButtonElement: FakeHTMLButtonElement,
+    HTMLAnchorElement: FakeHTMLAnchorElement,
+    HTMLImageElement: FakeHTMLImageElement,
+    HTMLIFrameElement: FakeHTMLIFrameElement,
+    Element: FakeElement,
+    Node: FakeNode,
+    SVGElement: FakeSVGElement,
+    matchMedia: fakeMatchMedia,
+  });
+
+  const mountContainer = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(mountContainer);
+  const root = createRoot(mountContainer);
+  let rootUnmounted = false;
+  try {
+    const dynamicOpened = [];
+    flushSync(() => {
+      root.render(
+        React.createElement(mdViewMod.MarkdownView, {
+          text: "请执行 $demo",
+          userMessage: true,
+          skills: demoSkills,
+          mediaReadVersion: 0,
+          onOpenSkillFile: p => dynamicOpened.push(`v1:${p}`),
+        }),
+      );
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const mdBlockBefore = mountContainer.querySelector(".md-block");
+    assert.ok(mdBlockBefore, "MarkdownView 必须挂载真实 HtmlBlockView .md-block 节点");
+    assert.equal(mdBlockBefore.querySelectorAll(".message-skill-reference").length, 0, "HtmlBlockView 挂载后必须完成 .message-skill-reference 替换");
+    const skillElBefore = mdBlockBefore.querySelector(".message-skill");
+    assert.ok(skillElBefore, "HtmlBlockView 挂载后必须产出真实 .message-skill 节点");
+    assert.equal(skillElBefore.dataset.skillInteractive, "true");
+
+    skillElBefore.dispatch("pointerdown", { clientX: 4, clientY: 4, button: 0, isPrimary: true });
+    skillElBefore.dispatch("click", { clientX: 4, clientY: 4, button: 0 });
+    assert.deepEqual(dynamicOpened, [`v1:${demoSkillPath}`], "首次挂载点击 .message-skill 须触发 v1 回调");
+
+    const skillAddBefore = skillElBefore._addListenerCount;
+    const skillRemoveBefore = skillElBefore._removeListenerCount;
+    const blockRemoveBefore = mdBlockBefore._removeListenerCount;
+    assert.ok(skillAddBefore > 0, "已替换 .message-skill 节点必须真实绑定了事件监听");
+    assert.equal(skillRemoveBefore, 0);
+    assert.equal(blockRemoveBefore, 0);
+
+    // 保持 block.html 不变，更新 onOpenSkillFile 并推进 mediaReadVersion 触发新 callbacks 引用穿透 HtmlBlockView memo 重渲染
+    flushSync(() => {
+      root.render(
+        React.createElement(mdViewMod.MarkdownView, {
+          text: "请执行 $demo",
+          userMessage: true,
+          skills: demoSkills,
+          mediaReadVersion: 1,
+          onOpenSkillFile: p => dynamicOpened.push(`v2:${p}`),
+        }),
+      );
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    assert.equal(mountContainer.querySelector(".md-block"), mdBlockBefore, "重渲染更新回调不得重建 .md-block 节点");
+    assert.equal(mdBlockBefore.querySelector(".message-skill"), skillElBefore, "重渲染更新回调不得重建已替换 .message-skill 节点");
+    assert.equal(skillElBefore._removeListenerCount, skillRemoveBefore, "HtmlBlockView 因 callbacks 变更重渲染时不得 teardown .message-skill 事件监听");
+    assert.equal(mdBlockBefore._removeListenerCount, blockRemoveBefore, "HtmlBlockView 因 callbacks 变更重渲染时不得 teardown 容器级事件委托");
+    assert.equal(skillElBefore._addListenerCount, skillAddBefore, "HtmlBlockView 重渲染不得重复绑定 .message-skill 监听");
+
+    skillElBefore.dispatch("pointerdown", { clientX: 6, clientY: 6, button: 0, isPrimary: true });
+    skillElBefore.dispatch("click", { clientX: 6, clientY: 6, button: 0 });
+    assert.deepEqual(dynamicOpened, [`v1:${demoSkillPath}`, `v2:${demoSkillPath}`], "重渲染更新 callbacks 后不拆监听仍须走最新 v2 回调");
+
+    // 卸载对照：真实卸载时必须执行 cleanup 拆卸监听，反证监听拆卸统计有效
+    rootUnmounted = true;
+    flushSync(() => {
+      root.unmount();
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(skillElBefore._removeListenerCount > skillRemoveBefore, "组件卸载时必须真实拆卸 .message-skill 监听");
+    assert.ok(mdBlockBefore._removeListenerCount > blockRemoveBefore, "组件卸载时必须真实拆卸 HtmlBlockView 容器监听");
+  } finally {
+    if (!rootUnmounted) {
+      try {
+        flushSync(() => {
+          root.unmount();
+        });
+      } catch {}
+    }
+    Object.assign(globalThis, savedDomGlobals);
   }
 });
 
@@ -14856,6 +15384,16 @@ test("[LP-0393] 编辑区图片/视频缩略图预览、禁用/锁定态原因�
   assert.equal(localBlockedNotices.at(-1), "当前不能添加文件和文件夹", "锁定态触发本机选择须明确提示");
 
   const queuedPasteNotices = [];
+  let resolveQueuedPasteNotice;
+  let rejectQueuedPasteNotice;
+  const queuedPasteNoticeTimer = setTimeout(() => rejectQueuedPasteNotice(new Error("等待编辑排队消息粘贴图片通知超时")), 3000);
+  const waitQueuedPasteNotice = new Promise((resolve, reject) => {
+    resolveQueuedPasteNotice = () => {
+      clearTimeout(queuedPasteNoticeTimer);
+      resolve();
+    };
+    rejectQueuedPasteNotice = reject;
+  });
   const coordinator = handlersMod.createLocalPasteCoordinator({
     getBridge: () => null,
     getAttachments: () => [],
@@ -14865,7 +15403,10 @@ test("[LP-0393] 编辑区图片/视频缩略图预览、禁用/锁定态原因�
     setReading: () => {},
     getVersion: () => 1,
     getEditingQueued: () => true,
-    onAddAttachments: (_next, msg) => queuedPasteNotices.push(msg),
+    onAddAttachments: (_next, msg) => {
+      queuedPasteNotices.push(msg);
+      resolveQueuedPasteNotice();
+    },
   });
   const fakePng = Object.assign(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: "image/png" }), {
     name: "p.png",
@@ -14877,7 +15418,11 @@ test("[LP-0393] 编辑区图片/视频缩略图预览、禁用/锁定态原因�
       prevented = true;
     },
   });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  try {
+    await waitQueuedPasteNotice;
+  } finally {
+    clearTimeout(queuedPasteNoticeTimer);
+  }
   assert.equal(prevented, true);
   assert.equal(queuedPasteNotices.at(-1), "编辑排队消息时只能删除原图片，不能添加图片", "编辑排队消息粘贴图片须提示只能删除原图片");
 
@@ -16259,17 +16804,25 @@ test("[LP-0070] Claude 压缩已受理后不按等待时长提示，真实未知
     requests: [],
     nativeCommands: [{ name: "compact", state: "pending" }],
   };
-  const evalBanner = () =>
+  const evalBanner = ({ isClaude = true, nativeCommands = thread.nativeCommands } = {}) =>
     transcriptMod.resolveCompactionBannerState(compaction, {
       showInProgressBanner: false,
-      isClaude: true,
-      nativeCommands: thread.nativeCommands,
-      pendingFeedbackReady: () => true,
+      enforcePendingFeedbackReady: true,
+      isClaude,
+      nativeCommands,
+      pendingFeedbackReady: state => now - Number(state?.time || 0) >= 15_000,
     });
 
   assert.equal(evalBanner().visible, false, "刚受理时静默");
   now += 300_000;
-  assert.equal(evalBanner().visible, false, "空闲五分钟仍未开始也不表示结果未知");
+  // 反证对照：非 Claude 未确认 pending 超过 15s 必须立即弹出恢复横幅，证明 pendingFeedbackReady 真实生效
+  const nonClaudePending = evalBanner({ isClaude: false, nativeCommands: [] });
+  assert.equal(nonClaudePending.visible, false, "已 acknowledged 的普通 pending 不因超时误弹");
+  compaction.acknowledged = false;
+  assert.equal(evalBanner({ isClaude: false, nativeCommands: [] }).visible, true, "未确认且超时 300s 的非 Claude pending 必须提示");
+  // Claude 有 pending compact 原生命令时，即使等待 300s 仍保持静默
+  assert.equal(evalBanner({ isClaude: true }).visible, false, "Claude 空闲五分钟仍未开始也不表示结果未知");
+  compaction.acknowledged = true;
   thread.status = { type: "active" };
   assert.equal(evalBanner().visible, false, "执行中排队不提示");
   thread.status = { type: "idle" };
@@ -16667,6 +17220,11 @@ test("[LP-0177] 过期侧边阅读后提交已读，清除父会话蓝点并保�
 test("[LP-0253] 通知切换在侧边创建回执未到时立即解除面板并保留两端草稿和原事务，迟到回执只登记原父关系不覆盖草稿", async () => {
   const readerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
   const relatedStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/related-state.ts");
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const draftStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/composerDraftStore.ts");
+  const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
   assert.equal(typeof readerMod.createSideCreationTransactionController, "function", "readerController 必须导出 createSideCreationTransactionController");
 
   const storageMap = new Map();
@@ -16700,86 +17258,208 @@ test("[LP-0253] 通知切换在侧边创建回执未到时立即解除面板并�
     },
   };
 
-  let selectedId = "main";
+  // 真实内存持久化 recoveryStore，承载 composerController.saveDraft / loadDraft 的实际读写
+  const persistedBuckets = new Map();
+  const bucketKey = (scope, kind) => `${scope}::${kind}`;
+  const getBucket = (scope, kind) => {
+    const k = bucketKey(scope, kind);
+    if (!persistedBuckets.has(k)) persistedBuckets.set(k, new Map());
+    return persistedBuckets.get(k);
+  };
+  const recoveryStore = {
+    put: async (scope, entries) => {
+      for (const entry of entries) {
+        getBucket(scope, entry.kind).set(entry.id, structuredClone(entry.value));
+      }
+    },
+    get: async (scope, kind, id) => {
+      const val = getBucket(scope, kind).get(id);
+      return val ? structuredClone(val) : null;
+    },
+    list: async (scope, kind) => [...getBucket(scope, kind).entries()].map(([id, value]) => ({ id, value: structuredClone(value) })),
+    remove: async (scope, kind, id) => {
+      getBucket(scope, kind).delete(id);
+    },
+  };
+
+  const sessionStore = storesMod.useSessionStore;
+  const prevSelectedThreadId = sessionStore.getState().selectedThreadId;
+  const sidebarStore = storesMod.createSidebarStore();
+  const threadLiveStore = storesMod.createThreadLiveStore();
+  const receiptStore = receiptMod.createReceiptStore({ initialAuthEpoch: 1, scope: "scope-1" });
+  const draftStore = draftStoreMod.createComposerDraftStore();
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "main", connected: true, readOnly: false, deviceId: "dev-253" });
+
+  const transport = {
+    requestJson: async (apiPath, body) => {
+      const tid = body?.threadId ?? "main";
+      if (apiPath === "/api/read/thread") return { thread: { id: tid, backend: "codex", status: { type: "idle" } } };
+      if (apiPath === "/api/read/history") return { threadId: tid, data: [] };
+      return { ok: true };
+    },
+    getAuthScope: () => "scope-1",
+    getDeviceId: () => "dev-253",
+    now: () => 1_000_000,
+    randomId: () => "id-253",
+  };
+  const composerCtrl = composerMod.createComposerController({
+    transport,
+    threadLiveStore,
+    receiptStore,
+    sessionStore,
+    recoveryStore,
+  });
+  const convCtrl = convMod.createConversationController({
+    paneId: "main-lp253",
+    paneKind: "main",
+    initialThreadId: "main",
+    transport,
+    sessionStore,
+    sidebarStore,
+    threadLiveStore,
+    receiptStore,
+  });
+
+  const makeDraft = (text, skills = [], attachments = []) => ({
+    text,
+    skills,
+    fileMentions: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments,
+    goalMode: false,
+    scheduledAtMs: null,
+  });
+
   let selectionToken = "tok-main";
   let workspaceInert = false;
   let mobileOverlayOpen = false;
   const menuChanges = [];
   const autoOpenedSides = [];
-  const drafts = new Map([
-    ["main", { text: "M 的未发送草稿", skills: [{ name: "M-skill" }], attachments: [{ name: "main.png" }] }],
-    ["other", { text: "C 的原有草稿", skills: [{ name: "C-skill" }], attachments: [{ name: "other.png" }] }],
-  ]);
-  let activeDraft = drafts.get("main");
+  const pendingSideSwitches = [];
+
+  const switchToThread = async (targetThreadId, opts = {}) => {
+    const prevId = sessionStore.getState().selectedThreadId;
+    if (prevId && prevId !== targetThreadId) {
+      await composerCtrl.saveDraft(prevId, draftStore.getState().draft, { force: true });
+    }
+    if (opts.fromAutoOpen !== true) {
+      txCtrl.dismissForNavigation(targetThreadId);
+    }
+    selectionToken = `tok-${targetThreadId}`;
+    await convCtrl.selectAndLoadThread(targetThreadId, { backend: "codex" });
+    const loaded = await composerCtrl.loadDraft(targetThreadId);
+    draftStore.getState().setDraft(loaded ?? makeDraft(""));
+  };
 
   const txCtrl = readerMod.createSideCreationTransactionController({
     storage: fakeSessionStorage,
     history: fakeHistory,
-    getLocationHref: () => `#thread=${selectedId}`,
+    getLocationHref: () => `#thread=${sessionStore.getState().selectedThreadId ?? ""}`,
     getScope: () => "scope-1",
-    getSelectedThreadId: () => selectedId,
+    getSelectedThreadId: () => sessionStore.getState().selectedThreadId,
     getSelectionToken: () => selectionToken,
     onOverlayChange: open => {
       mobileOverlayOpen = open;
       workspaceInert = open;
     },
     onUpdateParentSideMenu: (parentId, item) => menuChanges.push({ parent: parentId, item }),
-    onOpenCreatedSide: created => autoOpenedSides.push(created),
+    onOpenCreatedSide: created => {
+      autoOpenedSides.push(created);
+      pendingSideSwitches.push(switchToThread(created.threadId, { fromAutoOpen: true }));
+    },
   });
 
-  // 1) 启动整页侧边创建：锁定 workspace.inert，登记持久化事务并推入 sideCreationHistoryKey
-  const record = txCtrl.beginMobileSideCreation({ requestId: "req-side-1", parentThreadId: "main" });
-  assert.equal(workspaceInert, true);
-  assert.equal(mobileOverlayOpen, true);
-  assert.equal(relatedStateMod.relatedThreadOperations.size, 1);
-  assert.equal(historyEntries.length, 3);
-  assert.equal(historyEntries[2].state[creationKey]?.requestId, "req-side-1");
+  try {
+    relatedStateMod.relatedThreadOperations.clear();
+    relatedStateMod.relatedThreadViews.clear();
+    relatedStateMod.setSideCreationView(null);
 
-  // 2) 回执未到期间通过系统通知切换至 other：立即解除面板与 inert，标记 autoOpen=false 并持久化，清理 history 条目且不 history.back()
-  drafts.set("main", activeDraft);
-  txCtrl.dismissForNavigation("other");
-  selectedId = "other";
-  selectionToken = "tok-other";
-  activeDraft = drafts.get("other");
+    // 预置 main 与 other 的持久化草稿并载入 main 到实时 composerDraftStore
+    await composerCtrl.saveDraft("main", makeDraft("M 的未发送草稿", [{ name: "M-skill" }], [{ name: "main.png" }]), { force: true });
+    await composerCtrl.saveDraft("other", makeDraft("C 的原有草稿", [{ name: "C-skill" }], [{ name: "other.png" }]), { force: true });
+    await convCtrl.selectAndLoadThread("main", { backend: "codex" });
+    draftStore.getState().setDraft(await composerCtrl.loadDraft("main"));
+    assert.equal(sessionStore.getState().selectedThreadId, "main");
+    assert.equal(draftStore.getState().draft.text, "M 的未发送草稿");
 
-  assert.equal(selectedId, "other");
-  assert.equal(activeDraft.text, "C 的原有草稿");
-  assert.equal(workspaceInert, false, "创建回执未到时 C 就必须解除 inert，不能等收尾才关面板");
-  assert.equal(relatedStateMod.sideCreationView, null);
-  assert.equal(record.autoOpen, false);
-  assert.equal(relatedStateMod.relatedThreadOperations.size, 1, "关闭面板不能取消或丢弃原创建事务");
-  const persisted = JSON.parse(fakeSessionStorage.getItem(relatedStateMod.relatedOperationStorageKey));
-  assert.equal(persisted[0].autoOpen, false);
-  assert.equal(drafts.get("main").text, "M 的未发送草稿");
-  assert.equal(drafts.get("main").skills[0].name, "M-skill");
-  assert.equal(drafts.get("main").attachments[0].name, "main.png");
-  assert.equal(activeDraft.skills[0].name, "C-skill");
-  assert.equal(activeDraft.attachments[0].name, "other.png");
-  for (const entry of historyEntries) {
-    assert.equal(entry.state[creationKey], undefined, "不能把创建标记留在原条目或复制到 C");
-    assert.deepEqual(entry.state.keep, { source: "unrelated" });
+    // 1) 启动整页侧边创建：锁定 workspace.inert，登记持久化事务并推入 sideCreationHistoryKey
+    const record = txCtrl.beginMobileSideCreation({ requestId: "req-side-1", parentThreadId: "main" });
+    assert.equal(workspaceInert, true);
+    assert.equal(mobileOverlayOpen, true);
+    assert.equal(relatedStateMod.relatedThreadOperations.size, 1);
+    assert.equal(historyEntries.length, 3);
+    assert.equal(historyEntries[2].state[creationKey]?.requestId, "req-side-1");
+
+    // 2) 回执未到期间通过系统通知切换至 other：经真实控制器落盘 main、解除面板与 inert、切 sessionStore 并从持久化加载 other 草稿
+    await switchToThread("other");
+
+    assert.equal(sessionStore.getState().selectedThreadId, "other");
+    assert.equal(draftStore.getState().draft.text, "C 的原有草稿");
+    assert.equal(workspaceInert, false, "创建回执未到时 C 就必须解除 inert，不能等收尾才关面板");
+    assert.equal(relatedStateMod.sideCreationView, null);
+    assert.equal(record.autoOpen, false);
+    assert.equal(relatedStateMod.relatedThreadOperations.size, 1, "关闭面板不能取消或丢弃原创建事务");
+    const persisted = JSON.parse(fakeSessionStorage.getItem(relatedStateMod.relatedOperationStorageKey));
+    assert.equal(persisted[0].autoOpen, false);
+    const savedMainAfterSwitch = await composerCtrl.loadDraft("main");
+    assert.equal(savedMainAfterSwitch?.text, "M 的未发送草稿");
+    assert.equal(savedMainAfterSwitch?.skills[0].name, "M-skill");
+    assert.equal(savedMainAfterSwitch?.attachments[0].name, "main.png");
+    assert.equal(draftStore.getState().draft.skills[0].name, "C-skill");
+    assert.equal(draftStore.getState().draft.attachments[0].name, "other.png");
+    for (const entry of historyEntries) {
+      assert.equal(entry.state[creationKey], undefined, "不能把创建标记留在原条目或复制到 C");
+      assert.deepEqual(entry.state.keep, { source: "unrelated" });
+    }
+    assert.equal(backCalls, 0);
+
+    // 3) C 继续编辑草稿并持久化后，侧边创建迟到回执完成：仅登记原父子关系并更新菜单，绝不触发 onOpenCreatedSide 切离或覆盖草稿
+    const editedOtherDraft = makeDraft("C 在等待期间继续编辑", [{ name: "C-skill" }], [{ name: "C-new.png" }]);
+    draftStore.getState().setDraft(editedOtherDraft);
+    await composerCtrl.saveDraft("other", editedOtherDraft, { force: true });
+    const lateOutcome = await txCtrl.completeSideCreation(record, { threadId: "created-side", parentThreadId: "main", title: "侧边", ephemeral: true });
+    await Promise.all(pendingSideSwitches);
+
+    assert.equal(lateOutcome.autoOpened, false);
+    assert.equal(backCalls, 0, "迟到成功不能借用创建页返回动作回退当前历史");
+    assert.equal(sessionStore.getState().selectedThreadId, "other");
+    assert.equal(draftStore.getState().draft.text, "C 在等待期间继续编辑");
+    assert.equal(draftStore.getState().draft.attachments[0].name, "C-new.png");
+    const persistedMainFinal = await composerCtrl.loadDraft("main");
+    const persistedOtherFinal = await composerCtrl.loadDraft("other");
+    assert.equal(persistedMainFinal?.text, "M 的未发送草稿");
+    assert.equal(persistedOtherFinal?.text, "C 在等待期间继续编辑");
+    assert.equal(persistedOtherFinal?.attachments[0].name, "C-new.png");
+    assert.equal(relatedStateMod.sideCreationView, null);
+    assert.equal(relatedStateMod.relatedThreadOperations.size, 0);
+    assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.parentThreadId, "main");
+    assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.kind, "side");
+    assert.deepEqual(
+      menuChanges.map(c => [c.parent, c.item.threadId]),
+      [["main", "created-side"]],
+    );
+    assert.equal(autoOpenedSides.length, 0, "通知切走后迟到回执不得自动切入新侧边");
+
+    // 4) 正对照：停留在 main 且未通知切走时，completeSideCreation 必须真实经 onOpenCreatedSide 切入新侧边并保留 main 持久化草稿
+    await switchToThread("main");
+    const recordAuto = txCtrl.beginMobileSideCreation({ requestId: "req-side-2", parentThreadId: "main" });
+    const autoOutcome = await txCtrl.completeSideCreation(recordAuto, { threadId: "created-side-auto", parentThreadId: "main", title: "自动切入侧边", ephemeral: true });
+    await Promise.all(pendingSideSwitches);
+    assert.equal(autoOutcome.autoOpened, true);
+    assert.equal(autoOpenedSides.length, 1);
+    assert.equal(sessionStore.getState().selectedThreadId, "created-side-auto", "未切走时回执完成必须驱动真实选中态切入新侧边");
+    assert.equal(draftStore.getState().draft.text, "", "切入新侧边后活跃草稿应切换至新侧边空草稿");
+    assert.equal((await composerCtrl.loadDraft("main"))?.text, "M 的未发送草稿", "自动切入新侧边后原 main 草稿仍须保存在持久化层");
+  } finally {
+    relatedStateMod.relatedThreadOperations.clear();
+    relatedStateMod.relatedThreadViews.clear();
+    relatedStateMod.setSideCreationView(null);
+    composerCtrl.dispose();
+    convCtrl.dispose();
+    sidebarStore.getState().dispose();
+    sessionStore.getState().syncFromCoreState({ selectedThreadId: prevSelectedThreadId });
   }
-  assert.equal(backCalls, 0);
-
-  // 3) C 继续编辑草稿后，侧边创建迟到回执完成：仅登记原父子关系并更新菜单，不回退、不切离、不覆盖草稿
-  activeDraft = { text: "C 在等待期间继续编辑", skills: [{ name: "C-skill" }], attachments: [{ name: "C-new.png" }] };
-  drafts.set("other", activeDraft);
-  await txCtrl.completeSideCreation(record, { threadId: "created-side", parentThreadId: "main", title: "侧边", ephemeral: true });
-
-  assert.equal(backCalls, 0, "迟到成功不能借用创建页返回动作回退当前历史");
-  assert.equal(selectedId, "other");
-  assert.equal(activeDraft.text, "C 在等待期间继续编辑");
-  assert.equal(drafts.get("main").text, "M 的未发送草稿");
-  assert.equal(activeDraft.attachments[0].name, "C-new.png");
-  assert.equal(relatedStateMod.sideCreationView, null);
-  assert.equal(relatedStateMod.relatedThreadOperations.size, 0);
-  assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.parentThreadId, "main");
-  assert.equal(relatedStateMod.relatedThreadViews.get("created-side")?.kind, "side");
-  assert.deepEqual(
-    menuChanges.map(c => [c.parent, c.item.threadId]),
-    [["main", "created-side"]],
-  );
-  assert.equal(autoOpenedSides.length, 0, "通知切走后迟到回执不得自动切入新侧边");
 });
 
 // 对齐旧用例 scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5637（C2-0752）
@@ -17102,12 +17782,33 @@ test("[LP-0258] 跨会话发送按目标隔离、切回恢复保护不互清，�
   assert.equal(receiptStore.getState().getPendingForTarget("main", targetKeyNew2), null, "其他项目新建页不得命中 proj-1 的慢回执");
 
   // 9) 慢创建回执 pollPendingReceipt：切走再切回原新建页自动 selectCreatedThread；停在其他项目或会话则不误切
-  // 9a) completed 且切走再切回 proj-1
+  // 9a) completed 且切走（真实异步轮询在切走中间态完成 pending 结算）再切回 proj-1
+  currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-258" });
+  const poll1Away = ctrl.pollPendingReceipt("main", "rcpt-slow-create");
+  const pollIdx1Away = apiCalls.length - 1;
+  assert.equal(apiCalls[pollIdx1Away].reqPath, "/api/receipts/rcpt-slow-create");
+  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-b", connected: true, readOnly: false, deviceId: "dev-258" });
+  await Promise.resolve();
+  apiCalls[pollIdx1Away].deferred.resolve({
+    requestId: "rcpt-slow-create",
+    state: "pending",
+  });
+  const awayOutcome1 = await poll1Away;
+  assert.equal(awayOutcome1.state, "pending", "切走至 thread-b 期间首轮 pending 轮询须真实按切走态结算并保持待核对");
+  assert.deepEqual(selectedCreated, [], "切走期间 pending 轮询不得误触发切入");
+  assert.equal(receiptStore.getState().getPendingForTarget("main", targetKeyNew1)?.receiptId, "rcpt-slow-create", "切走期间原新建页回执不得丢失");
+  assert.equal(receiptStore.getState().getPendingForTarget("main", targetKeyB), null, "切走期间不得串入 thread-b");
+
+  // 仍在切走态发起下一轮 poll，挂起后再切回原新建页 proj-1 并放行 completed
   const poll1 = ctrl.pollPendingReceipt("main", "rcpt-slow-create");
   const pollIdx1 = apiCalls.length - 1;
   assert.equal(apiCalls[pollIdx1].reqPath, "/api/receipts/rcpt-slow-create");
-  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  await Promise.resolve();
   currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-258" });
+  await Promise.resolve();
   apiCalls[pollIdx1].deferred.resolve({
     requestId: "rcpt-slow-create",
     state: "completed",
@@ -17116,7 +17817,7 @@ test("[LP-0258] 跨会话发送按目标隔离、切回恢复保护不互清，�
   await poll1;
   assert.deepEqual(selectedCreated, ["created-thread-1"], "慢创建回执在途切走再切回原新建页时，仍应自动切入新建会话");
 
-  // 9b) failed 但已建出 threadId，切走再切回原新建页 proj-1 -> 仍切入
+  // 9b) failed 但已建出 threadId，先在切走至 thread-b 态异步结算一次 pending，再切回原新建页 proj-1 放行 failed -> 仍切入
   receiptStore.getState().setPending("main", {
     clientMessageId: "cm-slow-fail-1",
     receiptId: "rcpt-slow-fail-1",
@@ -17128,10 +17829,25 @@ test("[LP-0258] 跨会话发送按目标隔离、切回恢复保护不互清，�
     instanceId: "codex:local",
     scope: "scope-258",
   });
+  const poll2Away = ctrl.pollPendingReceipt("main", "rcpt-slow-fail-1");
+  const pollIdx2Away = apiCalls.length - 1;
+  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: "thread-b", connected: true, readOnly: false, deviceId: "dev-258" });
+  await Promise.resolve();
+  apiCalls[pollIdx2Away].deferred.resolve({
+    requestId: "rcpt-slow-fail-1",
+    state: "pending",
+  });
+  const awayOutcome2 = await poll2Away;
+  assert.equal(awayOutcome2.state, "pending");
+  assert.deepEqual(selectedCreated, ["created-thread-1"]);
+
   const poll2 = ctrl.pollPendingReceipt("main", "rcpt-slow-fail-1");
   const pollIdx2 = apiCalls.length - 1;
-  currentView = { creating: false, threadId: "thread-b", projectId: "", backend: "codex", instanceId: "codex:local" };
+  await Promise.resolve();
   currentView = { creating: true, threadId: null, projectId: "proj-1", backend: "codex", instanceId: "codex:local" };
+  sessionStore.getState().syncFromCoreState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-258" });
+  await Promise.resolve();
   apiCalls[pollIdx2].deferred.resolve({
     requestId: "rcpt-slow-fail-1",
     state: "failed",
@@ -17155,6 +17871,7 @@ test("[LP-0258] 跨会话发送按目标隔离、切回恢复保护不互清，�
   const poll3 = ctrl.pollPendingReceipt("main", "rcpt-slow-fail-2");
   const pollIdx3 = apiCalls.length - 1;
   currentView = { creating: true, threadId: null, projectId: "proj-2", backend: "codex", instanceId: "codex:local" };
+  await Promise.resolve();
   apiCalls[pollIdx3].deferred.resolve({
     requestId: "rcpt-slow-fail-2",
     state: "failed",
@@ -19065,6 +19782,7 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
   let settingsListener = null;
   let remoteInstalled = false;
   const syncedSnapshots = [];
+  let resolveSecondSync = null;
   const fakeSettings = {
     getSnapshot: () => ({ ready: true, scope: "local", revision: 1, epoch: "ep-1", instanceRevision: 1, settings: { sessionInstances: null }, stored: {} }),
     subscribe: fn => {
@@ -19097,7 +19815,14 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
     fakeSettings,
     { loadSidebar: async () => {} },
     {
-      onInstancesSynced: (list, isLoaded) => syncedSnapshots.push({ list, isLoaded }),
+      onInstancesSynced: (list, isLoaded) => {
+        syncedSnapshots.push({ list, isLoaded });
+        if (envCalls.length >= 2 && resolveSecondSync) {
+          const done = resolveSecondSync;
+          resolveSecondSync = null;
+          done();
+        }
+      },
     },
   );
   const unsubCat = catalogCtrl.subscribe();
@@ -19106,8 +19831,21 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
   assert.equal(syncedSnapshots.at(-1)?.list.length, 0, "初始未安装 Codex 时实例目录为空");
 
   remoteInstalled = true;
+  let secondSyncTimer;
+  const waitSecondSync = new Promise((resolve, reject) => {
+    secondSyncTimer = setTimeout(() => reject(new Error("等待 runtimeChanged=true 强制重新探测并同步实例目录超时")), 3000);
+    resolveSecondSync = () => {
+      clearTimeout(secondSyncTimer);
+      resolve();
+    };
+  });
   settingsListener?.({ instance: true, instanceId: "codex:local", runtimeChanged: true, modelCatalogChanged: true });
-  await new Promise(r => setTimeout(r, 10));
+  try {
+    await waitSecondSync;
+  } finally {
+    clearTimeout(secondSyncTimer);
+    resolveSecondSync = null;
+  }
   assert.deepEqual(envCalls, [false, true], "收到 codex:local runtimeChanged=true 事件后必须以 force=true 重新探测运行环境");
   assert.equal(syncedSnapshots.at(-1)?.list.length, 1);
   assert.equal(syncedSnapshots.at(-1)?.list[0]?.id, "codex:local");
@@ -20395,7 +21133,47 @@ test("Antigravity TC-01 回归：create 回包 permissionMode 透传交接快照
     assert.equal(outcome.permissionMode, "bypassPermissions", "SubmitMessageOutcome 必须同步携带服务端 create 回包的 permissionMode");
 
     // 2) 早期实时事件先于 /api/read/thread 创建了不含 permissionMode 的局部 threadSlice.thread 时，
-    //    currentCreatedHandover 仍持续提供 handoverPermissionMode，直至权威 threadMeta.permissionMode 到达才让权
+    //    经真实生产 useWorkspaceRootAux（threadMeta.permissionMode ?? handoverPermissionMode + resolveExistingThreadPermissionMode）校验：
+    //    handoverPermissionMode 持续生效避免闪回 default，直至权威 threadMeta.permissionMode 到达才让权
+    const React = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { useWorkspaceRootAux } = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
+    const probeAuxPermissionMode = ({ threadMeta, handoverPermissionMode }) => {
+      let observedMode = null;
+      const Probe = () => {
+        const aux = useWorkspaceRootAux({
+          ownerKey: "main",
+          authenticated: false,
+          connected: true,
+          readOnly: false,
+          creating: false,
+          selectedThreadId: "antigravity-tc01-created",
+          selectedProjectId: null,
+          activeBackend: "antigravity",
+          activeInstanceId: "antigravity:wsl:test",
+          capabilities: { antigravitySessions: true, sessionPermissions: true },
+          draft: { text: "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [], goalMode: false, scheduledAtMs: null },
+          updateDraft: () => {},
+          composer: ctrl,
+          approval: {
+            withdrawQueuedMessageToDraft: async () => ({ status: "completed", withdrawnDraft: null, queueInsertBeforeIds: [] }),
+            reloadQueue: async () => [],
+          },
+          transport: { requestJson: async () => ({}), getAuthScope: () => '["dev-tc01",1]' },
+          showNotice: () => {},
+          authScope: '["dev-tc01",1]',
+          isRunning: true,
+          handoverPermissionMode,
+          threadMeta,
+          threadTurns: [],
+        });
+        observedMode = aux.permissionMode;
+        return null;
+      };
+      renderToStaticMarkup(React.createElement(Probe));
+      return observedMode;
+    };
+
     const handover = buildPendingCreatedThreadHandover({
       threadId: "antigravity-tc01-created",
       authEpoch: 1,
@@ -20413,14 +21191,25 @@ test("Antigravity TC-01 回归：create 回包 permissionMode 透传交接快照
       authEpoch: 1,
     });
     const partialThreadMeta = { id: "antigravity-tc01-created", status: "running" };
-    const effectiveDuringPartial =
-      (typeof partialThreadMeta.permissionMode === "string" && partialThreadMeta.permissionMode) || activeDuringPartialLiveEvent?.permissionMode;
-    assert.equal(effectiveDuringPartial, "bypassPermissions", "早期局部 threadSlice.thread 缺少 permissionMode 时绝不得闪回 default");
+    const effectiveDuringPartial = probeAuxPermissionMode({
+      threadMeta: partialThreadMeta,
+      handoverPermissionMode: activeDuringPartialLiveEvent?.permissionMode,
+    });
+    assert.equal(effectiveDuringPartial, "bypassPermissions", "早期局部 threadSlice.thread 缺少 permissionMode 时生产权限合并逻辑绝不得闪回 default");
 
     const authoritativeThreadMeta = { id: "antigravity-tc01-created", status: "running", permissionMode: "auto" };
-    const effectiveAfterRead =
-      (typeof authoritativeThreadMeta.permissionMode === "string" && authoritativeThreadMeta.permissionMode) || activeDuringPartialLiveEvent?.permissionMode;
-    assert.equal(effectiveAfterRead, "auto", "权威 /api/read/thread 返回 permissionMode 后立即让权给服务端真值");
+    const effectiveAfterRead = probeAuxPermissionMode({
+      threadMeta: authoritativeThreadMeta,
+      handoverPermissionMode: activeDuringPartialLiveEvent?.permissionMode,
+    });
+    assert.equal(effectiveAfterRead, "auto", "权威 /api/read/thread 返回 permissionMode 后生产权限合并逻辑须立即让权给服务端真值");
+
+    // 对照：无交接快照且局部 threadMeta 无 permissionMode 时，生产逻辑回退 default
+    const effectiveWithoutHandover = probeAuxPermissionMode({
+      threadMeta: partialThreadMeta,
+      handoverPermissionMode: undefined,
+    });
+    assert.equal(effectiveWithoutHandover, "default", "无 handoverPermissionMode 且局部 threadMeta 缺失时应按 Antigravity 默认回退 default");
 
     // 3) Claude 新建切入交接保真：create 回包直返具体生效权限（如 bypassPermissions）时直接采用；
     //    若回包为 configured 或缺失，优先采用新建页当前已加载的具体展示模式（如实例默认 bypassPermissions），不退化为空或 configured

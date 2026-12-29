@@ -36,29 +36,6 @@ trust_namespace = {
 
 
 class SharedQueueHistoryTests(unittest.TestCase):
-
-
-    dialog_text = ("Switch model?\nYour next response will be slower and use more tokens\n"
-                   "This conversation is cached for the current model. Switching to Opus 5.5 means "
-                   "the full history gets re-read.\n❯ 1. Yes, switch to Opus 5.5\n  2. No, go back\n")
-
-    def waiting_dialog(self):
-        native = SdkReader("unused", "test-session")
-        native.initialized = True
-        native.model = "sonnet"
-        native.messages = [{"type": "system", "subtype": "turn_duration", "uuid": "old-done"}]
-        native.setting_catalog = [{"value": "opus", "displayName": "Opus 5.5"},
-                                  {"value": "sonnet", "displayName": "Sonnet 5.5"}]
-        native.actual_settings = {"model": "sonnet"}
-        native.job = {"short": "saved-job", "sessionId": "test-session", "state": "done", "tempo": "idle",
-                      "sessionStatus": "waiting", "sessionStatusAtMs": 2000, "needs": "dialog open"}
-        native.lookup = lambda: native.job
-        native.read_messages = lambda: None
-        native.context_configuration = lambda: {}
-        native.screen.feed(self.dialog_text)
-        return native
-
-
     def test_native_setting_result_roundtrips_through_history_and_reconnection(self):
         rows = [
             {"type": "assistant", "uuid": "previous", "timestamp": 1000, "message": {"model": "sonnet"}},
@@ -364,19 +341,6 @@ class SharedQueueHistoryTests(unittest.TestCase):
         native.lookup = lambda: {"short": "saved-job", "sessionId": "test-session",
                                  "tempo": "active"}
         return native
-
-
-    # 真实 CLI 2.1.325（本地模拟 API + 并行 MCP / 读取 / 搜索）的工具分组行；末尾展开提示可有可无。
-    # 过去式来自 CLI 源码，尚未在真实画面观察到。
-    TOOL_GROUP_LINES = (
-        "Calling playwright 3 times…",
-        "Calling fake 3 times… (ctrl+o to expand)",
-        "Reading 2 files… (ctrl+o to expand)",
-        "Searching for 1 pattern, reading 2 files, calling fake, other 3 times… (ctrl+o to expand)",
-        "Called fake 3 times (ctrl+o to expand)",
-        "Searched for 1 pattern, read 2 files, called fake, other 3 times",
-        "Listing 2 directories…",
-    )
 
 
     def test_native_skill_wrapper_confirms_the_original_slash_input_once(self):
@@ -2570,10 +2534,30 @@ class SdkHostConnectionTests(unittest.TestCase):
                 scope = self.load_host()
                 scope["socket_path"] = lambda _session, path=path: path
                 host = scope["Host"]("00000000-0000-4000-8000-000000000004", {"argv": argv, "cwd": "/"})
+                started_evt = threading.Event()
+                release_evt = threading.Event()
                 start_cli = host.start_cli
-                host.start_cli = lambda start=start_cli: (time.sleep(0.3), start())  # 拖慢启动，保证连接先到
+
+                def gated_start(start=start_cli, started=started_evt, release=release_evt):
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError("测试未在 5 秒内放行 CLI 启动门控")
+                    return start()
+
+                host.start_cli = gated_start
                 runner = threading.Thread(target=host.run, daemon=True)
                 runner.start()
+                try:
+                    self.assertTrue(started_evt.wait(5), "宿主未在 5 秒内进入 start_cli")
+                    # host.py 先同步调用 start_cli() 再 bind()；确认启动途中连接被拒后再放行，避免死锁或跳过竞争窗。
+                    probe = socket.socket(socket.AF_UNIX)
+                    try:
+                        with self.assertRaises((FileNotFoundError, ConnectionRefusedError)):
+                            probe.connect(path)
+                    finally:
+                        probe.close()
+                finally:
+                    release_evt.set()
                 deadline = time.monotonic() + 5
                 while True:
                     client = socket.socket(socket.AF_UNIX)

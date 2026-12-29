@@ -1320,7 +1320,7 @@ fn effective_history_side(item: &Value) -> Option<EffectiveHistorySide> {
     }
 }
 
-/// 解出合成 compaction 的摘要正文（v2 明文；v1 Base64 兼容分支已按 v0.2.2 退役窗口移除）。
+/// 解出合成 compaction 的摘要正文（仅接受 v2 明文格式，旧 v1 Base64 兼容分支已移除）。
 fn synthetic_remote_compaction_summary(encrypted_content: &str) -> Option<String> {
     let payload = encrypted_content.strip_prefix(REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX)?;
     if payload.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES {

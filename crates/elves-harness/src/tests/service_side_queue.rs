@@ -16,6 +16,45 @@ fn thread_turn_starts(dir: &std::path::Path, id: &str) -> Vec<Value> {
         .collect()
 }
 
+async fn wait_side_turn_inactive(auth: &HarnessAuthorization, thread_id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = read_thread_ok(auth, thread_id).await;
+            if detail["thread"]["priority"]["active"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("等待侧边会话轮次进入非活跃态超时");
+}
+
+/// 通过同父会话下的独立金丝雀侧边会话推进两轮排队续发，确保后台 `queue-worker` 在目标会话进入终态后
+/// 已至少完整扫完一整轮 `drain_queues()`，替代对 750ms 周期的硬编码 `sleep`。
+async fn wait_for_complete_queue_drain_cycle(
+    auth: &HarnessAuthorization,
+    directory: &std::path::Path,
+    target_side_id: &str,
+) {
+    let detail = read_thread_ok(auth, target_side_id).await;
+    let parent_id = detail["thread"]["parentThreadId"].as_str().unwrap();
+    let canary_id = create_side_thread_ok(auth, parent_id).await;
+    send_message_ok(
+        auth,
+        &canary_id,
+        "wait drain canary init",
+        Some("drain-canary-init"),
+    )
+    .await;
+    send_message_ok(auth, &canary_id, "drain canary 1", Some("drain-canary-1")).await;
+    send_message_ok(auth, &canary_id, "drain canary 2", Some("drain-canary-2")).await;
+    finish_codex_turn(auth, &canary_id).await;
+    // drain canary 1 无 wait 前缀会在 20ms 自动结束，随后下一拍派发 drain canary 2；
+    // 当第 3 次 turn/start 发出时，派发 drain canary 1 的那一整轮 drain_queues() 必然已完整扫过全部会话。
+    harness_wait_side_starts(directory, &canary_id, 3).await;
+}
+
 async fn reorder_edit_and_remove_three_queued(
     auth: &HarnessAuthorization,
     id: &str,
@@ -159,7 +198,8 @@ async fn harness_service_side_queue_supports_edit_reorder_remove_and_manual_retr
     )
     .await;
     stop_thread_ok(&authorization, &id).await;
-    tokio::time::sleep(Duration::from_millis(850)).await;
+    wait_side_turn_inactive(&authorization, &id).await;
+    wait_for_complete_queue_drain_cycle(&authorization, directory.path(), &id).await;
     let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 2);
     assert_eq!(queue["queuedMessages"][0]["pausedReason"], "消息已暂停");
@@ -443,9 +483,24 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
         let (directory, authorization, id) = harness_active_side_fixture().await;
         let controller = &authorization.controller;
         send_message_ok(&authorization, &id, "wait queued", Some("queued")).await;
-        if revoke {
+        let observer_auth = if revoke {
             controller.auth.lock_state().await.devices.clear();
-        }
+            let observer = super::auth_and_transport::register_test_device(
+                controller,
+                "revoked-check-observer",
+                "只读核对设备",
+                "revoked-check-observer-token",
+                120_000,
+            )
+            .await;
+            assert_ne!(
+                observer.id, authorization.device.id,
+                "观察设备必须独立于已撤销的入队设备"
+            );
+            controller.authorization(observer, None)
+        } else {
+            authorization.clone()
+        };
         controller
             .engines
             .codex()
@@ -453,7 +508,44 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
                 "status":if revoke {"completed"} else {"failed"}}))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        wait_side_turn_inactive(&observer_auth, &id).await;
+        if revoke {
+            // 等待后台 queue-worker 实际尝试派发该已撤销设备入队的消息、触发鉴权拒绝并暂停队列；
+            // 若期间错误发出了 turn/start 则立即报错，杜绝超窗假绿。
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    assert!(
+                        !harness_engine_requests(directory.path())
+                            .iter()
+                            .any(|frame| {
+                                frame["method"] == "turn/start"
+                                    && frame["params"]["clientUserMessageId"] == "queued"
+                            }),
+                        "已撤销设备入队的消息绝不得发出 turn/start"
+                    );
+                    let queue = read_queue_ok(&observer_auth, &id).await;
+                    if !queue["queuedMessages"][0]["pausedReason"].is_null() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("后台 queue-worker 应在超时内拦截已撤销设备并暂停该侧边队列");
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let queue = read_queue_ok(&authorization, &id).await;
+                    if !queue["queuedMessages"][0]["pausedReason"].is_null() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("失败轮次结束后侧边队列应立即进入暂停态");
+            wait_for_complete_queue_drain_cycle(&authorization, directory.path(), &id).await;
+        }
         assert!(
             !harness_engine_requests(directory.path())
                 .iter()

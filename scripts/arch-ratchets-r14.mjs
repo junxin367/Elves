@@ -886,20 +886,25 @@ export function collectRetirementDeadlines(repoRoot, options = {}) {
       const removedPaths = Array.isArray(trig.orWhenRemoved) ? trig.orWhenRemoved : [];
       const anyRemoved = removedPaths.some(p => p && !existsSync(join(repoRoot, normalizeRelPath(p))));
       if (anyRemoved) {
-        const remainingCoupled = [...(entry?.coupledTests || []), ...(entry?.coupledGates || [])]
-          .map(s =>
-            normalizeRelPath(
-              String(s || "")
-                .split("#")[0]
-                .split("::")[0],
-            ),
-          )
-          .filter(p => p && !p.includes("*") && existsSync(join(repoRoot, p)));
+        // 对齐 scripts/test-audit/deep-clean.mjs：旧路径下线触发退役时同步校验耦合生产/测试/夹具/门禁是否仍有残留。
+        const remainingCoupled = [
+          ...new Set(
+            [...(entry?.productionTargets || []), ...(entry?.coupledTests || []), ...(entry?.coupledFixtures || []), ...(entry?.coupledGates || [])]
+              .map(s =>
+                normalizeRelPath(
+                  String(s || "")
+                    .split("#")[0]
+                    .split("::")[0],
+                ),
+              )
+              .filter(p => p && !p.includes("*") && existsSync(join(repoRoot, p))),
+          ),
+        ].sort(compareAscii);
         if (remainingCoupled.length > 0) {
           violations.push({
             source: entryLabel,
             line: 1,
-            reason: `关联旧路径已下线但仍残留耦合测试/门禁：${remainingCoupled.join(", ")}`,
+            reason: `关联旧路径已下线但仍残留耦合生产/测试/夹具/门禁：${remainingCoupled.join(", ")}`,
             excerpt: String(entry?.notes || "").slice(0, 120),
           });
         }

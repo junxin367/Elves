@@ -899,7 +899,11 @@ async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_fil
 
     // 2) R4-3 & R4-4：存在孤悬进行中工具且无新转录落盘时，看门狗必须有界顺延后自动收尾退出，
     //    且无新游标收敛必须清空陈旧 last_known_tail 并置 dirty_since_sync=true。
-    *ag.test_passive_watchdog_override.lock().unwrap() = Some(Duration::from_millis(60));
+    //    #[cfg(test)] 下 PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS = 2，使用真实短步进 80ms：
+    //    第 1/2 次看门狗周期顺延期间保持 active，超过最大顺延上限后在第 3 个周期自动收敛退出。
+    let watchdog_step = Duration::from_millis(80);
+    *ag.test_passive_watchdog_override.lock().unwrap() = Some(watchdog_step);
+    let watchdog_started = std::time::Instant::now();
     ag.handle_session_update(
         tid,
         &json!({
@@ -909,12 +913,17 @@ async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_fil
         }),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    tokio::time::sleep(watchdog_step + Duration::from_millis(20)).await;
     assert!(
         ag.conversation(tid).await.unwrap().active(),
-        "第 1 次看门狗周期内仍在进行中的工具应允许顺延一次"
+        "第 1 次看门狗周期内仍在进行中的工具应允许顺延并保持活跃"
     );
-    wait_until_inactive(&ag, tid, Duration::from_secs(2)).await;
+    wait_until_inactive(&ag, tid, Duration::from_secs(5)).await;
+    let elapsed = watchdog_started.elapsed();
+    assert!(
+        elapsed >= watchdog_step * 2 + Duration::from_millis(40),
+        "存在进行中工具时看门狗应完成 2 次顺延并在第 3 个周期自动收敛退出，实际仅耗时 {elapsed:?}"
+    );
     let settled = ag.conversation(tid).await.unwrap();
     assert!(
         settled.passive_wakeup.last_known_tail.is_none() && settled.passive_wakeup.dirty_since_sync,

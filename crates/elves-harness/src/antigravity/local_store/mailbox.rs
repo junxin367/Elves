@@ -1480,26 +1480,7 @@ mod tests {
             .join(".system_generated");
         std::fs::create_dir_all(&link_parent).unwrap();
         let link_messages = link_parent.join("messages");
-        #[cfg(windows)]
-        {
-            let ok = elves_core::process::hidden_command("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &link_messages.to_string_lossy(),
-                    &external.path().to_string_lossy(),
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            assert!(ok, "创建测试用 NTFS Junction 失败");
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(external.path(), &link_messages).unwrap();
-        }
+        crate::antigravity::local_store::create_test_dir_link(&link_messages, external.path());
         let local_err = cleanup_local_undelivered_user_messages(
             &fx.gemini_root,
             Some("antigravity-cli"),

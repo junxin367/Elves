@@ -118,6 +118,11 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
   }
 
   export function readPmSlashSnapshot(state: unknown, view?: unknown): ProseMirrorSlashSnapshot;
+  export function applyPmSkillAtSlash(
+    ctrl: ProseMirrorPromptController | null | undefined,
+    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
+    skill: unknown,
+  ): { appendedSpace: boolean; caretPos: number } | null;
   export function insertPmSkillAtSlash(
     prompt: HTMLElement,
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
@@ -128,6 +133,11 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
   ): { active: boolean; caretPos: number } | null;
   export function insertPmFileMentionAtCaret(prompt: HTMLElement, fileMention: unknown): unknown;
+  export function applyPmFileMentionAtRange(
+    ctrl: ProseMirrorPromptController | null | undefined,
+    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
+    fileMention: unknown,
+  ): { appendedSpace?: boolean; caretPos?: number; limitReached?: boolean; path?: string; isDir?: boolean } | null;
   export function insertPmFileMentionAtRange(
     prompt: HTMLElement,
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },

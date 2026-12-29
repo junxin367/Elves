@@ -680,41 +680,65 @@ mod tests {
     use super::*;
     use crate::wsl_python::build_stdin_bootstrap;
 
-    async fn spawn_local_python_worker() -> Option<LiveWorker> {
+    enum LocalPythonWorker {
+        Python3Unavailable,
+        Ready(LiveWorker),
+    }
+
+    async fn find_local_python3() -> Option<&'static str> {
         for candidate in ["python3", "python"] {
             let mut probe = elves_core::process::hidden_tokio_command(candidate);
             probe
-                .arg("--version")
+                .args(ISOLATED_PYTHON_ARGS)
+                .args([
+                    "-c",
+                    "import sys; raise SystemExit(0 if sys.version_info >= (3, 7) else 1)",
+                ])
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let Ok(out) = probe.output().await else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
-            }
-            let bootstrap = build_stdin_bootstrap("wsl_persistent_worker.py");
-            let mut cmd = elves_core::process::hidden_tokio_command(candidate);
-            cmd.args(ISOLATED_PYTHON_ARGS)
-                .args(["-c", &bootstrap])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            if let Ok(child) = cmd.spawn()
-                && let Ok(worker) = init_spawned_worker(child).await
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(status) = probe.status().await
+                && status.success()
             {
-                return Some(worker);
+                return Some(candidate);
             }
         }
         None
     }
 
+    async fn spawn_local_python_worker() -> io::Result<LocalPythonWorker> {
+        let Some(candidate) = find_local_python3().await else {
+            return Ok(LocalPythonWorker::Python3Unavailable);
+        };
+        let bootstrap = build_stdin_bootstrap("wsl_persistent_worker.py");
+        let mut cmd = elves_core::process::hidden_tokio_command(candidate);
+        cmd.args(ISOLATED_PYTHON_ARGS)
+            .args(["-c", &bootstrap])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("启动本地 {candidate} 常驻 Worker 失败: {err}"),
+            )
+        })?;
+        let worker = init_spawned_worker(child).await.map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("初始化/握手本地 {candidate} 常驻 Worker 失败: {err}"),
+            )
+        })?;
+        Ok(LocalPythonWorker::Ready(worker))
+    }
+
     #[tokio::test]
     async fn persistent_worker_handles_warm_cache_isolation_exit_codes_and_overflow_boundaries() {
-        let Some(mut worker) = spawn_local_python_worker().await else {
-            return;
+        let mut worker = match spawn_local_python_worker().await {
+            Ok(LocalPythonWorker::Ready(worker)) => worker,
+            Ok(LocalPythonWorker::Python3Unavailable) => return,
+            Err(err) => panic!("本机已检测到可用 Python 3，但常驻 Worker 启动/握手失败：{err}"),
         };
         let worker_pid = worker.child.id();
 

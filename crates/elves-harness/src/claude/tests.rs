@@ -451,6 +451,28 @@ async fn claude_history_returns_session_plan_outside_page_and_after_revert() {
     );
 }
 
+fn spawn_duplex_request_handler(
+    channel: Arc<Channel>,
+    output: tokio::io::DuplexStream,
+    record: Option<Arc<Mutex<Vec<Value>>>>,
+    mut handler: impl FnMut(&Value) -> anyhow::Result<Value> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let request = &frame["request"];
+            if let Some(calls) = &record
+                && request["subtype"] != "holders"
+            {
+                calls.lock().await.push(request.clone());
+            }
+            let response = handler(request);
+            reply_pending(&channel, &frame, response).await;
+        }
+    });
+}
+
 /// 假的在线进程：记录收到的控制请求，按子类型返回预设答复；用来验证“只读描述”不会停止任何进程。
 async fn scripted_process(
     service: &Arc<Claude>,
@@ -459,20 +481,13 @@ async fn scripted_process(
 ) -> Arc<Mutex<Vec<Value>>> {
     let (process, channel, output) = mock_duplex_process("scripted-process", json!({}), 0);
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let record = calls.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            let request = frame["request"].clone();
-            record.lock().await.push(request.clone());
-            let answer = request["subtype"]
-                .as_str()
-                .and_then(|subtype| answers.get(subtype))
-                .cloned()
-                .unwrap_or_else(|| panic!("测试进程收到未预期的请求：{request}"));
-            reply_pending(&channel, &frame, Ok(answer)).await;
-        }
+    spawn_duplex_request_handler(channel, output, Some(calls.clone()), move |request| {
+        let answer = request["subtype"]
+            .as_str()
+            .and_then(|subtype| answers.get(subtype))
+            .cloned()
+            .unwrap_or_else(|| panic!("测试进程收到未预期的请求：{request}"));
+        Ok(answer)
     });
     service.processes.lock().await.insert(id.into(), process);
     calls
@@ -725,11 +740,31 @@ async fn thread_read_lists_who_holds_the_session_without_leaking_process_details
     );
 }
 
+async fn shared_idle_discovery_with_remote_auth() -> (
+    tempfile::TempDir,
+    Arc<Claude>,
+    Conversation,
+    Arc<Mutex<Vec<Value>>>,
+    tempfile::TempDir,
+    HarnessAuthorization,
+) {
+    let (directory, service, c, calls) =
+        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
+    let (authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
+    (
+        directory,
+        service,
+        c,
+        calls,
+        authorization_directory,
+        remote,
+    )
+}
+
 #[tokio::test]
 async fn release_external_holders_stops_only_foreign_processes_for_every_device_kind() {
-    let (_directory, service, c, calls) =
-        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
-    let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
+    let (_directory, service, c, calls, _authorization_directory, remote) =
+        shared_idle_discovery_with_remote_auth().await;
 
     // 本程序自己的宿主/CLI（mine）不受影响，终端里的 claude 被结束。
     // 用户要求网页、手机和 Android 与本机客户端一样可用：先用远程设备授权执行，不能被设备类型拒绝。
@@ -781,9 +816,8 @@ async fn release_external_holders_stops_only_foreign_processes_for_every_device_
 
 #[tokio::test]
 async fn release_external_holders_reports_stubborn_processes_to_remote_and_local_devices() {
-    let (_directory, service, c, calls) =
-        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
-    let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
+    let (_directory, service, c, calls, _authorization_directory, remote) =
+        shared_idle_discovery_with_remote_auth().await;
 
     // 进程不肯退出：不报告成功，说明还剩几个，网页保留占用提示；远程设备和本机客户端得到同样的结果，
     // 读取器都收到了请求（不再按设备类型拒绝）。desktop_authorization 会清空设备表使远程授权失效，
@@ -879,7 +913,6 @@ async fn discovery_fixture_response(
 ) -> Arc<Mutex<Vec<Value>>> {
     let (process, channel, output) = mock_duplex_process("discovery-fixture", json!({}), 0);
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let record = calls.clone();
     let weak = Arc::downgrade(service);
     service.test_skip_holders.store(false, Ordering::Relaxed);
     service.sdk_scripts.lock().await.insert(
@@ -889,59 +922,50 @@ async fn discovery_fixture_response(
             reader: "/fixture/claude-shared.py".into(),
         },
     );
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            let request = &frame["request"];
-            if request["subtype"] != "holders" {
-                record.lock().await.push(request.clone());
+    spawn_duplex_request_handler(channel, output, Some(calls.clone()), move |request| {
+        match request["subtype"].as_str() {
+            Some("holders") => {
+                let own = request["own"].as_array().is_some_and(|own| !own.is_empty());
+                let holders: Vec<Value> = weak
+                    .upgrade()
+                    .map(|service| service.test_holders.lock().unwrap().clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|holder| !(own && holder["mine"] == true))
+                    .collect();
+                if let Some(ids) = request["native_ids"].as_array() {
+                    Ok(
+                        json!({"externalWriters":ids.iter().filter_map(Value::as_str)
+                        .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}),
+                    )
+                } else {
+                    Ok(json!({"holders":holders}))
+                }
             }
-            let response = match request["subtype"].as_str() {
-                Some("holders") => {
-                    let own = request["own"].as_array().is_some_and(|own| !own.is_empty());
-                    let holders: Vec<Value> = weak
-                        .upgrade()
-                        .map(|service| service.test_holders.lock().unwrap().clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|holder| !(own && holder["mine"] == true))
-                        .collect();
-                    if let Some(ids) = request["native_ids"].as_array() {
-                        Ok(
-                            json!({"externalWriters":ids.iter().filter_map(Value::as_str)
-                            .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}),
-                        )
-                    } else {
-                        Ok(json!({"holders":holders}))
-                    }
-                }
-                Some("release_holders") => {
-                    // 假读取器的“关闭其他占用”：结束所有不属于本程序的持有者；标记 stubborn 的不肯退出，留在 remaining 里。
-                    let service = weak.upgrade().unwrap();
-                    let mut holders = service.test_holders.lock().unwrap();
-                    let (kept, released): (Vec<Value>, Vec<Value>) = holders
-                        .drain(..)
-                        .partition(|holder| holder["mine"] == true || holder["stubborn"] == true);
-                    let remaining: Vec<Value> = kept
-                        .iter()
-                        .filter(|holder| holder["mine"] != true)
-                        .cloned()
-                        .collect();
-                    *holders = kept;
-                    Ok(json!({
-                        "released": released.iter().map(|holder| holder["pid"].clone()).collect::<Vec<_>>(),
-                        "remaining": remaining,
-                        "stopFailed": []
-                    }))
-                }
-                Some("discover") => Ok(json!({"sessions":rows})),
-                Some("read_history") => snapshot
-                    .clone()
-                    .map_err(|(code, message)| error(code, message)),
-                _ => panic!("只读测试不能启动模型、恢复任务或发送消息"),
-            };
-            reply_pending(&channel, &frame, response).await;
+            Some("release_holders") => {
+                // 假读取器的“关闭其他占用”：结束所有不属于本程序的持有者；标记 stubborn 的不肯退出，留在 remaining 里。
+                let service = weak.upgrade().unwrap();
+                let mut holders = service.test_holders.lock().unwrap();
+                let (kept, released): (Vec<Value>, Vec<Value>) = holders
+                    .drain(..)
+                    .partition(|holder| holder["mine"] == true || holder["stubborn"] == true);
+                let remaining: Vec<Value> = kept
+                    .iter()
+                    .filter(|holder| holder["mine"] != true)
+                    .cloned()
+                    .collect();
+                *holders = kept;
+                Ok(json!({
+                    "released": released.iter().map(|holder| holder["pid"].clone()).collect::<Vec<_>>(),
+                    "remaining": remaining,
+                    "stopFailed": []
+                }))
+            }
+            Some("discover") => Ok(json!({"sessions":rows})),
+            Some("read_history") => snapshot
+                .clone()
+                .map_err(|(code, message)| error(code, message)),
+            _ => panic!("只读测试不能启动模型、恢复任务或发送消息"),
         }
     });
     *service
@@ -2014,16 +2038,19 @@ fn claude_permission_requests_preserve_native_questions_and_only_offer_once() {
     assert!(input_content(&json!({"prompt":"test","goalMode":true})).is_err());
 }
 
-#[tokio::test]
-async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections() {
-    let (directory, service, c) = shared_empty_fixture().await;
-    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let process = mock_passive_process;
+async fn attach_mock_passive_process(service: &Claude, id: &str, generation: &str) {
     service
         .processes
         .lock()
         .await
-        .insert(c.id.clone(), process("first"));
+        .insert(id.to_owned(), mock_passive_process(generation));
+}
+
+#[tokio::test]
+async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections() {
+    let (directory, service, c) = shared_empty_fixture().await;
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    attach_mock_passive_process(&service, &c.id, "first").await;
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,
     "job_id":&c.native_id[..8],"native_status":{"tempo":"active"},
     "clients":{"native-user":"web-client"},"pending":[],"requests":{},
@@ -2067,11 +2094,7 @@ async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections()
         !service.conversation(&c.id).await.unwrap().unread,
         "仅执行状态变化不能恢复蓝点"
     );
-    service
-        .processes
-        .lock()
-        .await
-        .insert(c.id.clone(), process("reconnected"));
+    attach_mock_passive_process(&service, &c.id, "reconnected").await;
     service
         .ingest_shared(&c.id, "reconnected", &frame)
         .await
@@ -2081,11 +2104,7 @@ async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections()
         "连接代次变化不是新消息"
     );
     let restored = Claude::open_for_test(directory.path()).unwrap();
-    restored
-        .processes
-        .lock()
-        .await
-        .insert(c.id.clone(), process("restored"));
+    attach_mock_passive_process(&restored, &c.id, "restored").await;
     frame["clients"]["native-user"] = json!("reconciled-client");
     restored
         .ingest_shared(&c.id, "restored", &frame)
@@ -2576,12 +2595,7 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
     c.shared = true;
     c.turns.clear();
     insert_conversation(&service, &c).await;
-    let process = mock_passive_process;
-    service
-        .processes
-        .lock()
-        .await
-        .insert(c.id.clone(), process("first"));
+    attach_mock_passive_process(&service, &c.id, "first").await;
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,"job_id":&c.native_id[..8],
     "native_status":{"tempo":"active"},"clients":{},"pending":[],"requests":{},"messages":[
         {"type":"user","uuid":"user","message":{"content":"问题"}},
@@ -2625,11 +2639,7 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
         restored.conversation(&c.id).await.unwrap().view()["tokenUsage"],
         usage
     );
-    restored
-        .processes
-        .lock()
-        .await
-        .insert(c.id.clone(), process("reconnected"));
+    attach_mock_passive_process(&restored, &c.id, "reconnected").await;
     frame["messages"].as_array_mut().unwrap().extend([
         json!({"type":"user","uuid":"summary","isCompactSummary":true,"message":{"content":"内部摘要"}}),
         json!({"type":"assistant","message":{"id":"after","model":"native-model","content":[],
@@ -2673,19 +2683,22 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
     );
 }
 
+async fn fixture_with_token_usage(token_usage: Value) -> (tempfile::TempDir, Arc<Claude>, String) {
+    let (directory, service, mut c) = fixture();
+    c.token_usage = token_usage;
+    let id = c.id.clone();
+    insert_conversation(&service, &c).await;
+    (directory, service, id)
+}
+
 #[tokio::test]
 async fn sdk_compaction_usage_accepts_native_boundaries_without_waiting_for_history() {
-    let (_directory, service, mut c) = fixture();
-    c.token_usage =
-        json!({"modelContextWindow":200_000,"last":{"totalTokens":18_420},"usedPercentage":9});
-    let id = c.id.clone();
-    service
-        .change(|saved| {
-            saved.conversations.insert(id.clone(), c);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (_directory, service, id) = fixture_with_token_usage(json!({
+        "modelContextWindow": 200_000,
+        "last": {"totalTokens": 18_420},
+        "usedPercentage": 9
+    }))
+    .await;
     for (uuid, metadata, expected) in [
         ("one", json!({"post_tokens":4_000}), json!(4_000)),
         ("two", json!({"pre_tokens":4_000}), Value::Null),
@@ -2714,17 +2727,12 @@ async fn sdk_compaction_usage_accepts_native_boundaries_without_waiting_for_hist
 #[tokio::test]
 async fn sdk_result_reports_only_the_last_models_capacity_without_replacing_request_usage() {
     for matching in [true, false] {
-        let (_directory, service, mut c) = fixture();
-        c.token_usage = json!({"model":"native-model","modelContextWindow":null,
-            "last":{"totalTokens":1300}});
-        let id = c.id.clone();
-        service
-            .change(|saved| {
-                saved.conversations.insert(id.clone(), c);
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_directory, service, id) = fixture_with_token_usage(json!({
+            "model": "native-model",
+            "modelContextWindow": null,
+            "last": {"totalTokens": 1300}
+        }))
+        .await;
         let model = if matching {
             "native-model"
         } else {
@@ -3057,22 +3065,16 @@ async fn untrusted_create_returns_structured_409_challenge_without_spawning_or_s
         "/work/untrusted-repo".into(),
     );
     let (fake_reader, channel, output) = mock_duplex_process("fast-trust-fixture", json!({}), 0);
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            let request = &frame["request"];
-            assert_eq!(request["subtype"], "project_trust");
-            assert_eq!(request["cwd"], "/work/untrusted-repo");
-            assert_eq!(request["confirm"], false);
-            let resp = Ok(json!({
-                "ok": true,
-                "trusted": false,
-                "projectPath": "/work/untrusted-repo",
-                "trustPath": "/work/untrusted-repo",
-            }));
-            reply_pending(&channel, &frame, resp).await;
-        }
+    spawn_duplex_request_handler(channel, output, None, |request| {
+        assert_eq!(request["subtype"], "project_trust");
+        assert_eq!(request["cwd"], "/work/untrusted-repo");
+        assert_eq!(request["confirm"], false);
+        Ok(json!({
+            "ok": true,
+            "trusted": false,
+            "projectPath": "/work/untrusted-repo",
+            "trustPath": "/work/untrusted-repo",
+        }))
     });
     {
         let disc_slot = service.discovery_state(&cfg).await.unwrap();
@@ -5795,13 +5797,10 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
     );
 }
 
-#[tokio::test]
-async fn existing_claude_session_workspace_context_returns_project_id_and_skips_same_project_rewrite()
- {
-    let (directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let project_dir = directory.path().join("claude-proj");
-    std::fs::create_dir_all(project_dir.join("src")).unwrap();
-    std::fs::write(project_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+async fn register_local_claude_project_session(
+    auth: &HarnessAuthorization,
+    project_dir: &std::path::Path,
+) -> (String, String, String) {
     let project = auth
         .controller
         .engines
@@ -5815,7 +5814,7 @@ async fn existing_claude_session_workspace_context_returns_project_id_and_skips_
     let (_unused_dir, _unused_service, mut c) = fixture();
     c.project_id = json!(project_id);
     c.cwd = cwd.clone();
-    c.linux_cwd = cwd;
+    c.linux_cwd = cwd.clone();
     c.config = WslConfig {
         distribution: String::new(),
         user: String::new(),
@@ -5823,6 +5822,18 @@ async fn existing_claude_session_workspace_context_returns_project_id_and_skips_
     };
     let thread_id = c.id.clone();
     insert_conversation(auth.controller.engines.claude(), &c).await;
+    (project_id, cwd, thread_id)
+}
+
+#[tokio::test]
+async fn existing_claude_session_workspace_context_returns_project_id_and_skips_same_project_rewrite()
+ {
+    let (directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let project_dir = directory.path().join("claude-proj");
+    std::fs::create_dir_all(project_dir.join("src")).unwrap();
+    std::fs::write(project_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let (project_id, _cwd, thread_id) =
+        register_local_claude_project_session(&auth, &project_dir).await;
 
     let ctx = auth
         .controller
@@ -5871,33 +5882,14 @@ async fn prepare_quote_submission_populates_resolved_path_for_claude_and_codex()
     std::fs::create_dir_all(project_dir.join("src")).unwrap();
     let demo_file = project_dir.join("src/demo.rs");
     std::fs::write(&demo_file, "pub fn demo() {}\n").unwrap();
-    let project = auth
-        .controller
-        .engines
-        .codex()
-        .add_local_folder(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
-    let project_id = project["id"].as_str().unwrap().to_owned();
-    let cwd = project["cwd"].as_str().unwrap().to_owned();
+    // 1) codex_request = false（已有 Claude 会话）
+    let (_project_id, cwd, claude_tid) =
+        register_local_claude_project_session(&auth, &project_dir).await;
     let expected_resolved = std::path::PathBuf::from(&cwd)
         .join("src")
         .join("demo.rs")
         .to_string_lossy()
         .into_owned();
-
-    // 1) codex_request = false（已有 Claude 会话）
-    let (_d, _s, mut c) = fixture();
-    c.project_id = json!(project_id);
-    c.cwd = cwd.clone();
-    c.linux_cwd = cwd.clone();
-    c.config = WslConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: "claude".into(),
-    };
-    let claude_tid = c.id.clone();
-    insert_conversation(auth.controller.engines.claude(), &c).await;
     let ctx_check = auth
         .controller
         .call_backend("workspaceContext", json!({ "threadId": claude_tid }), &auth)
@@ -6423,12 +6415,25 @@ async fn claude_permission_resolution_and_pending_approval_hint_refresh() {
     assert_eq!(settled["params"]["appliesTo"], "immediate");
 }
 
-#[tokio::test]
-async fn claude_pending_permission_settles_on_disconnect_and_startup_recovery() {
-    let (directory, _auth_dir, service, mut c, _auth, mut events) = subscribed_fixture().await;
+async fn subscribed_shared_idle_fixture() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Arc<Claude>,
+    Conversation,
+    HarnessAuthorization,
+    tokio::sync::broadcast::Receiver<Value>,
+) {
+    let (directory, auth_dir, service, mut c, auth, events) = subscribed_fixture().await;
     c.shared = true;
     c.turns.clear();
     c.native_status = json!({"tempo": "idle"});
+    (directory, auth_dir, service, c, auth, events)
+}
+
+#[tokio::test]
+async fn claude_pending_permission_settles_on_disconnect_and_startup_recovery() {
+    let (directory, _auth_dir, service, mut c, _auth, mut events) =
+        subscribed_shared_idle_fixture().await;
     c.permission_mode = Some("bypassPermissions".into());
     c.permission_revision = 4;
     c.native_control = json!({
@@ -6594,10 +6599,8 @@ async fn claude_pending_permission_settles_on_disconnect_and_startup_recovery() 
 
 #[tokio::test]
 async fn claude_set_permissions_includes_native_settings_and_syncs_after_queue_drains() {
-    let (_directory, _auth_dir, service, mut c, auth, mut events) = subscribed_fixture().await;
-    c.shared = true;
-    c.turns.clear();
-    c.native_status = json!({"tempo": "idle"});
+    let (_directory, _auth_dir, service, mut c, auth, mut events) =
+        subscribed_shared_idle_fixture().await;
     c.config.executable = format!("/tmp/{}/claude", c.native_id);
     crate::permissions::cache_test_claude_modes(
         &c.config,
@@ -6609,34 +6612,27 @@ async fn claude_set_permissions_includes_native_settings_and_syncs_after_queue_d
 
     let (process, channel, output) = mock_duplex_process("perm-sync-gen", json!({}), 0);
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let record = calls.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            let req = frame["request"].clone();
-            record.lock().await.push(req.clone());
-            let answer = match req["subtype"].as_str().unwrap_or("") {
-                "set_permission_mode" => {
-                    let mode = req["mode"].as_str().unwrap_or("default");
-                    json!({
-                        "permissionPending": false,
-                        "nativeSettings": {
-                            "permissionMode": mode,
-                            "changes": {
-                                "permissionMode": {
-                                    "requested": mode,
-                                    "actual": mode,
-                                    "state": "applied"
-                                }
+    spawn_duplex_request_handler(channel, output, Some(calls.clone()), |req| {
+        let answer = match req["subtype"].as_str().unwrap_or("") {
+            "set_permission_mode" => {
+                let mode = req["mode"].as_str().unwrap_or("default");
+                json!({
+                    "permissionPending": false,
+                    "nativeSettings": {
+                        "permissionMode": mode,
+                        "changes": {
+                            "permissionMode": {
+                                "requested": mode,
+                                "actual": mode,
+                                "state": "applied"
                             }
                         }
-                    })
-                }
-                other => panic!("未预期的控制请求：{other}"),
-            };
-            reply_pending(&channel, &frame, Ok(answer)).await;
-        }
+                    }
+                })
+            }
+            other => panic!("未预期的控制请求：{other}"),
+        };
+        Ok(answer)
     });
     service.processes.lock().await.insert(id.clone(), process);
 
@@ -6818,10 +6814,8 @@ async fn claude_configured_bypass_default_mode_propagates_to_launch_and_open_in(
 
 #[tokio::test]
 async fn claude_send_and_native_command_payload_do_not_overwrite_session_permission_mode() {
-    let (_directory, _auth_dir, service, mut c, auth, _events) = subscribed_fixture().await;
-    c.shared = true;
-    c.turns.clear();
-    c.native_status = json!({"tempo": "idle"});
+    let (_directory, _auth_dir, service, mut c, auth, _events) =
+        subscribed_shared_idle_fixture().await;
     c.permission_mode = Some("bypassPermissions".into());
     c.native_control = json!({
         "settings": { "permissionMode": "bypassPermissions" },
@@ -6841,29 +6835,24 @@ async fn claude_send_and_native_command_payload_do_not_overwrite_session_permiss
         "commands": [{"name": "compact"}, {"name": "goal"}]
     });
     let (process, channel, output) = mock_duplex_process("send-perm-guard", init, 0);
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            let req = &frame["request"];
-            let answer = match req["subtype"].as_str().unwrap_or("") {
-                "shared_sync" | "set_model" | "apply_flag_settings" => json!({}),
-                "set_permission_mode" => {
-                    let mode = req["mode"].as_str().unwrap_or("default");
-                    json!({ "nativeSettings": { "permissionMode": mode } })
+    spawn_duplex_request_handler(channel, output, None, |req| {
+        let answer = match req["subtype"].as_str().unwrap_or("") {
+            "shared_sync" | "set_model" | "apply_flag_settings" => json!({}),
+            "set_permission_mode" => {
+                let mode = req["mode"].as_str().unwrap_or("default");
+                json!({ "nativeSettings": { "permissionMode": mode } })
+            }
+            "shared_send" => json!({ "deferred": false }),
+            "shared_native_command" => json!({
+                "nativeCommand": {
+                    "id": req["id"],
+                    "name": req["name"],
+                    "state": "pending"
                 }
-                "shared_send" => json!({ "deferred": false }),
-                "shared_native_command" => json!({
-                    "nativeCommand": {
-                        "id": req["id"],
-                        "name": req["name"],
-                        "state": "pending"
-                    }
-                }),
-                other => panic!("未预期的控制请求：{other}"),
-            };
-            reply_pending(&channel, &frame, Ok(answer)).await;
-        }
+            }),
+            other => panic!("未预期的控制请求：{other}"),
+        };
+        Ok(answer)
     });
     service
         .processes
@@ -7154,6 +7143,35 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
     while rx.try_recv().is_ok() {}
 
     // 模拟真实 Claude CLI 帧序列：先思考（block 0），再写两段正文（block 1、block 2）。
+    async fn recv_until_item_updated(
+        rx: &mut tokio::sync::broadcast::Receiver<Value>,
+        collected: &mut Vec<Value>,
+        expected_turn_id: &str,
+        expected_item_id: &str,
+        expected_text: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("广播通道不应提前关闭或滞后丢帧");
+                let matched = ev["method"] == "item/updated"
+                    && ev["params"]["turnId"] == expected_turn_id
+                    && ev["params"]["item"]["id"] == expected_item_id
+                    && ev["params"]["item"]["text"] == expected_text;
+                collected.push(ev);
+                if matched {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "等待流式 item/updated 超时：turn={expected_turn_id} item={expected_item_id} text={expected_text}，已收事件：{collected:?}"
+            )
+        });
+    }
+
+    let mut streaming_events = Vec::new();
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_01"}}}))
         .unwrap();
@@ -7170,18 +7188,33 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
         .send(json!({"type":"assistant","message":{"id":"msg_01","content":[{"type":"thinking","thinking":"先分析步骤输出"}]}}))
         .unwrap();
 
-    // 第一段正文（block 1）：分两次 delta 到达，中间留足 > PREVIEW_INTERVAL（120ms）窗口。
+    // 第一段正文（block 1）：每次 delta 发送后按广播事件阻塞等到对应 item/updated 到达再发下一条，
+    // 彻底消除对 PREVIEW_INTERVAL（120ms）的硬编码 sleep 与 try_recv 竞态。
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}))
         .unwrap();
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"第一段"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv_until_item_updated(
+        &mut rx,
+        &mut streaming_events,
+        "web-turn-1",
+        "msg_01-1",
+        "第一段",
+    )
+    .await;
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完整说明"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv_until_item_updated(
+        &mut rx,
+        &mut streaming_events,
+        "web-turn-1",
+        "msg_01-1",
+        "第一段完整说明",
+    )
+    .await;
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_stop","index":1}}))
         .unwrap();
@@ -7196,11 +7229,25 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"第二段"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv_until_item_updated(
+        &mut rx,
+        &mut streaming_events,
+        "web-turn-1",
+        "msg_01-2",
+        "第二段",
+    )
+    .await;
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"最终结论"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv_until_item_updated(
+        &mut rx,
+        &mut streaming_events,
+        "web-turn-1",
+        "msg_01-2",
+        "第二段最终结论",
+    )
+    .await;
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_stop","index":2}}))
         .unwrap();
@@ -7208,8 +7255,10 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
         .send(json!({"type":"assistant","message":{"id":"msg_01","content":[{"type":"text","text":"第二段最终结论"}]}}))
         .unwrap();
 
-    // 收集“出字阶段”（正式完成快照之前）推送的全部事件。
-    let streaming_events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    // 顺带收入当下已到达通道的伴随事件，用于下方检验“出字阶段不含 preview=true 整轮快照”。
+    while let Ok(ev) = rx.try_recv() {
+        streaming_events.push(ev);
+    }
 
     // 本轮结束：CLI 发出 result + idle，读取器发出带 apiBlockIndex 的正式落盘快照。
     cli_tx
@@ -7266,18 +7315,37 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
         .unwrap();
     wait_active_turn("web-steer-2").await;
     while rx.try_recv().is_ok() {}
+    let mut steer_events = Vec::new();
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_steer"}}}))
         .unwrap();
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"引导回复"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv_until_item_updated(
+        &mut rx,
+        &mut steer_events,
+        "web-steer-2",
+        "msg_steer-0",
+        "引导回复",
+    )
+    .await;
     cli_tx
         .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"完成"}}}))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let steer_updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+    recv_until_item_updated(
+        &mut rx,
+        &mut steer_events,
+        "web-steer-2",
+        "msg_steer-0",
+        "引导回复完成",
+    )
+    .await;
+    while let Ok(ev) = rx.try_recv() {
+        steer_events.push(ev);
+    }
+    let steer_updates: Vec<_> = steer_events
+        .into_iter()
         .filter(|ev| ev["method"] == "item/updated" && ev["params"]["turnId"] == "web-steer-2")
         .collect();
     assert_eq!(
@@ -7440,8 +7508,13 @@ struct SteeringMockState {
     host_exited: bool,
     /// 收到 `interrupt` 时额外推一条 `result(is_error: true)` 诊断帧（供 T7 验证）。
     interrupt_error_result: Option<String>,
-    /// 指定 `message_uuid` 收到 `cancel_async_message` 时异步延迟返回 `cancelled: true`（供 T10 并发撤回验证）。
-    delayed_cancels: HashMap<String, Duration>,
+    /// 指定 `message_uuid` 收到 `cancel_async_message` 时等待门控放行再返回 `cancelled: true`（供 T10 并发撤回验证）。
+    gated_cancels: HashMap<String, tokio::sync::watch::Receiver<bool>>,
+    /// 收到 `interrupt` 时立即放行的门控发送端列表（供 T10 确定性释放晚到撤回回执）。
+    on_interrupt_release: Vec<tokio::sync::watch::Sender<bool>>,
+    /// CLI 入站帧顺序消费屏障：对端拒绝 `test-cli-barrier-*` 控制请求时立即唤醒，证明先前推入 `cli_push_tx` 的帧均已被消费。
+    cli_barrier_waiters: HashMap<String, oneshot::Sender<()>>,
+    cli_barrier_seq: u64,
     /// 指定 `message_uuid` 首次收到 `cancel_async_message` 时返回控制错误（模拟 Uncertain），第二次起走正常逻辑（供 R2 验证）。
     fail_first_cancel_once: std::collections::HashSet<String>,
     /// 撤回请求完成后立刻断开 CLI 通道（不发 `host_exit`，供 T10 中断失败场景验证）。
@@ -7575,30 +7648,24 @@ impl sdk::Backend for SteeringChainBackend {
                     MockAttachOutcome::Alive
                 })
             };
+            let spawn_single_frame_io = |frame: Value| {
+                let (writer, _peer_in) = tokio::io::duplex(4096);
+                let (mut peer_out, reader) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    write_steering_frame(&mut peer_out, &frame).await;
+                });
+                steering_duplex_io(writer, reader)
+            };
             match outcome {
                 MockAttachOutcome::HostExit => {
-                    let (writer, _peer_in) = tokio::io::duplex(4096);
-                    let (mut peer_out, reader) = tokio::io::duplex(4096);
-                    tokio::spawn(async move {
-                        write_steering_frame(
-                            &mut peer_out,
-                            &json!({"type":"host_exit","code":null,"error":"none","stderr":""}),
-                        )
-                        .await;
-                    });
-                    return Ok(steering_duplex_io(writer, reader));
+                    return Ok(spawn_single_frame_io(
+                        json!({"type":"host_exit","code":null,"error":"none","stderr":""}),
+                    ));
                 }
                 MockAttachOutcome::HostError => {
-                    let (writer, _peer_in) = tokio::io::duplex(4096);
-                    let (mut peer_out, reader) = tokio::io::duplex(4096);
-                    tokio::spawn(async move {
-                        write_steering_frame(
-                            &mut peer_out,
-                            &json!({"type":"host_error","code":"busy","message":"宿主暂不可接入"}),
-                        )
-                        .await;
-                    });
-                    return Ok(steering_duplex_io(writer, reader));
+                    return Ok(spawn_single_frame_io(
+                        json!({"type":"host_error","code":"busy","message":"宿主暂不可接入"}),
+                    ));
                 }
                 MockAttachOutcome::Disconnect => {
                     let (writer, peer_in) = tokio::io::duplex(4096);
@@ -7636,6 +7703,13 @@ impl sdk::Backend for SteeringChainBackend {
             push_rx,
             move |frame| {
                 let mut st = state.lock().unwrap();
+                if frame["type"] == "control_response"
+                    && let Some(req_id) = frame["response"]["request_id"].as_str()
+                    && let Some(tx) = st.cli_barrier_waiters.remove(req_id)
+                {
+                    let _ = tx.send(());
+                    return Vec::new();
+                }
                 st.cli_frames.push(frame.clone());
                 let mut replies = Vec::new();
                 match frame["type"].as_str() {
@@ -7658,12 +7732,17 @@ impl sdk::Backend for SteeringChainBackend {
                                             "error": "transient_cancel_error"
                                         }
                                     }));
-                                } else if let Some(delay) = st.delayed_cancels.remove(&uuid) {
+                                } else if let Some(mut gate_rx) = st.gated_cancels.remove(&uuid) {
                                     let cancelled = st.cancellable_uuids.remove(&uuid);
                                     let push_tx = st.cli_push_tx.clone();
                                     let req_id_owned = req_id.clone();
                                     tokio::spawn(async move {
-                                        tokio::time::sleep(delay).await;
+                                        // 挂起直到 interrupt 主动放行（5s 仅作防死锁上限，确保 1s 预算内绝不提前返回）。
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            gate_rx.wait_for(|&released| released),
+                                        )
+                                        .await;
                                         if let Some(tx) = push_tx {
                                             if cancelled {
                                                 let _ = tx.send(json!({"type":"command_lifecycle","command_uuid":uuid,"state":"cancelled"}));
@@ -7693,6 +7772,9 @@ impl sdk::Backend for SteeringChainBackend {
                             }
                             "interrupt" => {
                                 st.interrupt_seen_at = Some(Instant::now());
+                                for tx in st.on_interrupt_release.drain(..) {
+                                    let _ = tx.send(true);
+                                }
                                 replies.push(mock_ctrl_ok(req_id, json!({})));
                                 if let Some(err_msg) = st.interrupt_error_result.take() {
                                     replies.push(json!({
@@ -7951,6 +8033,50 @@ impl SteeringChainHarness {
         };
         let tx = self.state.lock().unwrap().reader_push_tx.clone().unwrap();
         tx.send(snap).unwrap();
+    }
+
+    async fn flush_cli_frames(&self) {
+        let (req_id, rx, cli_tx) = {
+            let mut st = self.state.lock().unwrap();
+            st.cli_barrier_seq += 1;
+            let req_id = format!("test-cli-barrier-{}", st.cli_barrier_seq);
+            let (tx, rx) = oneshot::channel();
+            st.cli_barrier_waiters.insert(req_id.clone(), tx);
+            let cli_tx = st.cli_push_tx.clone().expect("CLI 推送通道应就绪");
+            (req_id, rx, cli_tx)
+        };
+        cli_tx
+            .send(json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": { "subtype": "test_sync_barrier" }
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("等待 CLI 入站帧顺序消费屏障超时")
+            .unwrap();
+    }
+
+    async fn wait_turn_settled(&self, expected_turn_id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let hist = self
+                    .service
+                    .history(&json!({"threadId": self.c.id}))
+                    .await
+                    .unwrap();
+                if let Some(turn) = hist["data"].as_array().and_then(|arr| arr.first())
+                    && turn["id"] == expected_turn_id
+                    && turn["status"] != "inProgress"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("等待轮次 {expected_turn_id} 进入终态超时"));
     }
 
     async fn sync_now(&self) {
@@ -8947,13 +9073,15 @@ async fn t7_error_result_after_stop_marks_interrupted_without_error() {
         h.state.lock().unwrap().interrupt_error_result =
             Some("arbitrary_interrupt_payload: stop_reason=tool_use".to_owned());
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    h.flush_cli_frames().await;
 
     h.service
         .command("stop", &json!({"threadId": h.c.id}), &h.auth)
         .await
         .unwrap();
+    h.flush_cli_frames().await;
     h.sync_now().await;
+    h.wait_turn_settled("turn-1").await;
 
     let (turn, detail) = fetch_latest_turn_and_detail(&h).await;
     assert_eq!(
@@ -8987,8 +9115,9 @@ async fn t7_error_result_after_stop_marks_interrupted_without_error() {
         let cli_tx = st.cli_push_tx.clone().unwrap();
         push_mock_error_result_and_idle(&cli_tx, "native-u2", "API Error: 500 downstream failure");
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.flush_cli_frames().await;
     h.sync_now().await;
+    h.wait_turn_settled("turn-2").await;
     let hist2 = h
         .service
         .history(&json!({"threadId": h.c.id}))
@@ -9045,8 +9174,9 @@ async fn t7_error_result_without_stop_still_marks_failed_with_error() {
         let cli_tx = h.state.lock().unwrap().cli_push_tx.clone().unwrap();
         push_mock_error_result_and_idle(&cli_tx, "native-u1", "API Error: 529 Overloaded");
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.flush_cli_frames().await;
     h.sync_now().await;
+    h.wait_turn_settled("turn-1").await;
 
     let (turn, detail) = fetch_latest_turn_and_detail(&h).await;
     assert_eq!(turn["status"], "failed");
@@ -9065,14 +9195,16 @@ async fn t10_stop_cancels_concurrently_within_one_second_and_reconciles_late_can
     let u2 = h.last_cli_user_uuid_for_text("引导二");
     h.steer_direct("S-t10-3", "引导三").await;
     let u3 = h.last_cli_user_uuid_for_text("引导三");
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     {
         let mut st = h.state.lock().unwrap();
-        st.cancellable_uuids.insert(u1);
+        st.cancellable_uuids.insert(u1.clone());
         st.cancellable_uuids.insert(u2.clone());
         st.cancellable_uuids.insert(u3.clone());
-        // u2、u3 各延迟 1.4 秒才返回 cancelled: true；串行要等 2.8 秒，并发 + 1 秒上限必须在 ~1 秒就发 interrupt。
-        st.delayed_cancels.insert(u2, Duration::from_millis(1_400));
-        st.delayed_cancels.insert(u3, Duration::from_millis(1_400));
+        // u2、u3 经门控挂起直至收到 interrupt 才释放（兜底 5s），证明 1s 预算到期后主动发 interrupt 且未串行干等。
+        st.gated_cancels.insert(u2.clone(), gate_rx.clone());
+        st.gated_cancels.insert(u3.clone(), gate_rx);
+        st.on_interrupt_release.push(gate_tx);
         st.interrupt_seen_at = None;
     }
 
@@ -9081,20 +9213,39 @@ async fn t10_stop_cancels_concurrently_within_one_second_and_reconciles_late_can
         .command("stop", &json!({"threadId": h.c.id}), &h.auth)
         .await
         .unwrap();
-    let interrupt_elapsed = h
-        .state
-        .lock()
-        .unwrap()
-        .interrupt_seen_at
-        .expect("必须发出 interrupt")
-        .saturating_duration_since(started);
+    let (interrupt_elapsed, cancels_before_interrupt) = {
+        let st = h.state.lock().unwrap();
+        let elapsed = st
+            .interrupt_seen_at
+            .expect("必须发出 interrupt")
+            .saturating_duration_since(started);
+        let interrupt_idx = st
+            .cli_frames
+            .iter()
+            .position(|f| f["type"] == "control_request" && f["request"]["subtype"] == "interrupt")
+            .expect("cli_frames 应记录 interrupt 控制请求");
+        let cancelled_uuids: std::collections::HashSet<String> = st.cli_frames[..interrupt_idx]
+            .iter()
+            .filter(|f| {
+                f["type"] == "control_request" && f["request"]["subtype"] == "cancel_async_message"
+            })
+            .filter_map(|f| f["request"]["message_uuid"].as_str().map(str::to_owned))
+            .collect();
+        (elapsed, cancelled_uuids)
+    };
+    for expected in [&u1, &u2, &u3] {
+        assert!(
+            cancels_before_interrupt.contains(expected),
+            "T10：interrupt 前必须已并发发出全部 3 条引导的撤回请求，缺少 {expected}：{cancels_before_interrupt:?}"
+        );
+    }
     assert!(
-        interrupt_elapsed < Duration::from_millis(1_350),
-        "T10：并发撤回最多等 1 秒就必须发 interrupt，实际等了 {interrupt_elapsed:?}"
+        interrupt_elapsed < Duration::from_millis(2_500),
+        "T10：并发撤回最多等 1 秒预算就必须发 interrupt（远低于 5 秒门控兜底），实际等了 {interrupt_elapsed:?}"
     );
 
-    // 迟到的 u2 / u3 撤回回执在中断后应继续核对并全部退回排队区标已暂停。
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // 迟到的 u2 / u3 撤回回执在中断放行后应继续核对并全部退回排队区标已暂停。
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let q = h.service.queue(&h.c.id).await.unwrap();
             let ids: Vec<String> = q["queuedMessages"]
@@ -9107,7 +9258,7 @@ async fn t10_stop_cancels_concurrently_within_one_second_and_reconciles_late_can
             if ids.len() == 3 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await

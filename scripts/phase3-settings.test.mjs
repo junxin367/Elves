@@ -20,6 +20,7 @@ import {
   createPermissionsSectionHarnessGlobals,
   createSettingsPageHarnessGlobals,
   createSharedSettingsSnapshotFixture,
+  evaluateVirtualModuleCode,
   transformTsxFileClassic,
   triggerOnboardingDialog,
 } from "./fixtures/logic-parity-test-helpers.mjs";
@@ -89,15 +90,13 @@ async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
     prefersReducedMotion: () => false,
     ...extraGlobals,
   };
-  const keys = Object.keys(env);
   const exportExpr = exportNames
     .map(n => {
       const localName = exportedSymbolMap.get(n);
       return localName ? `${n}: typeof ${localName} !== "undefined" ? ${localName} : undefined` : `${n}: undefined`;
     })
     .join(", ");
-  const factory = new Function(...keys, `${bodyCode}\nreturn { ${exportExpr} };`);
-  return factory(...keys.map(k => env[k]));
+  return evaluateVirtualModuleCode(path.join(REPO_ROOT, relPath), env, bodyCode, `{ ${exportExpr} }`);
 }
 
 const selectMod = await loadTsxModuleExports("packages/elves-ui/src/primitives/Select.tsx", [
@@ -1686,6 +1685,10 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
     },
   };
   let releaseLiveInst = null;
+  let markLiveInstStarted = null;
+  const liveInstStarted = new Promise(resolve => {
+    markLiveInstStarted = resolve;
+  });
   const instHttp = httpClientMod.createSettingsHttpClient({
     request: async (apiPath, options = {}) => {
       if (apiPath === "/api/settings/environments") {
@@ -1712,6 +1715,7 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
         if (instCalls === 2) {
           return new Promise(resolve => {
             releaseLiveInst = () => resolve(payload);
+            markLiveInstStarted?.();
           });
         }
         return payload;
@@ -1743,11 +1747,18 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
     readCache: mockReadCache,
   });
   const hydratedHits = [];
+  let markHydratedReady = null;
+  const hydratedReady = new Promise(resolve => {
+    markHydratedReady = resolve;
+  });
   const livePromise = instAdapter2.readInstanceSettings("codex:local", "general", {
     instance: fp,
-    onHydratedSnapshot: hit => hydratedHits.push(hit),
+    onHydratedSnapshot: hit => {
+      hydratedHits.push(hit);
+      markHydratedReady?.();
+    },
   });
-  await new Promise(r => setTimeout(r, 25));
+  await Promise.all([hydratedReady, liveInstStarted]);
   assert.equal(hydratedHits.length, 1, "冷启动命中持久快照应通过 onHydratedSnapshot 立即回填");
   assert.equal(hydratedHits[0].blocked, true, "持久快照在实时核对前必须保持 blocked=true 锁写");
   assert.equal(instAdapter2.peekInstanceSettings("codex:local", "general", fp)?.blocked, true);
@@ -2474,30 +2485,22 @@ test("提示词弹窗 165ms 退场回归（UIP-0256）：关闭置 open=false �
   const Button = Symbol("Button");
   const Frag = Symbol("Fragment");
   const createEl = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
-  const loadDialog = new Function(
-    "useMemo",
-    "useRef",
-    "useState",
-    "Button",
-    "ConfirmDialog",
-    "ContainerDialog",
-    "Textarea",
-    "cn",
-    "__h",
-    "__Frag",
-    `${bodyCode}\nreturn SettingsPromptDialog;`,
-  );
-  const SettingsPromptDialog = loadDialog(
-    hooks.useMemo,
-    hooks.useRef,
-    hooks.useState,
-    Button,
-    ConfirmDialog,
-    ContainerDialog,
-    Textarea,
-    (...parts) => parts.filter(Boolean).join(" "),
-    createEl,
-    Frag,
+  const SettingsPromptDialog = evaluateVirtualModuleCode(
+    path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"),
+    {
+      useMemo: hooks.useMemo,
+      useRef: hooks.useRef,
+      useState: hooks.useState,
+      Button,
+      ConfirmDialog,
+      ContainerDialog,
+      Textarea,
+      cn: (...parts) => parts.filter(Boolean).join(" "),
+      __h: createEl,
+      __Frag: Frag,
+    },
+    bodyCode,
+    "SettingsPromptDialog",
   );
 
   const renderTree = props => renderComponent(SettingsPromptDialog, props);
@@ -2639,6 +2642,28 @@ test("2026-12-18 回归：远程会话与扩展/MCP 设置纯图标按钮统一�
 
 /* ---------- 逻辑对齐回归（LPK-settings-01：LP-0072 / LP-0165 / LP-0183 / LP-0429 / LP-0200） ---------- */
 
+const SETTING_ROW_REL_PATH = "apps/elves-workspace/src/pages/settings/shared/SettingRow.tsx";
+let cachedSettingRowBodyCode = null;
+
+async function getRealSettingsPageFooter(env) {
+  if (!cachedSettingRowBodyCode) {
+    const transformed = await transformTsxFileClassic(REPO_ROOT, SETTING_ROW_REL_PATH);
+    cachedSettingRowBodyCode = transformed.code
+      .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+      .replace(/\bexport\s+(?=function|const|class|async\s+function)/g, "");
+  }
+  const footerScope = {
+    cn: env.cn,
+    __h: env.__h,
+    __Frag: env.__Frag,
+    Button: env.Button,
+    Icon: env.Icon,
+    Spinner: env.Spinner,
+  };
+  // 复用 evaluateVirtualModuleCode 注入 file:// sourceURL 尾标，确保归因回 SettingRow.tsx 不落入匿名 eval
+  return evaluateVirtualModuleCode(path.join(REPO_ROOT, SETTING_ROW_REL_PATH), footerScope, cachedSettingRowBodyCode, "SettingsPageFooter");
+}
+
 async function createNodeTsxHarness(relPath, extraGlobals = {}) {
   const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
   const bodyCode = transformed.code.replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "").replace(/\bexport\s+(?=function|const|class|async\s+function)/g, "");
@@ -2717,68 +2742,19 @@ async function createNodeTsxHarness(relPath, extraGlobals = {}) {
     SettingReadonlyValue: sym("SettingReadonlyValue"),
     SettingsCard: sym("SettingsCard"),
     SettingsSection: sym("SettingsSection"),
-    SettingsPageFooter: ({
-      status,
-      actions,
-      onReload,
-      reloadLabel = "重新读取",
-      reloadAriaLabel,
-      reloadBusyAriaLabel,
-      reloadDisabled = false,
-      reloading = false,
-      onSave,
-      saveLabel = "保存",
-      saveAriaLabel,
-      saveBusyAriaLabel,
-      saveDisabled = false,
-      saving = false,
-    }) =>
-      createEl(
-        sym("SettingsPageFooter"),
-        { status, onReload, onSave },
-        actions ??
-          createEl(
-            Frag,
-            null,
-            onReload
-              ? createEl(
-                  sym("Button"),
-                  {
-                    variant: "secondary",
-                    size: "md",
-                    "aria-label": reloading ? (reloadBusyAriaLabel ?? reloadAriaLabel) : reloadAriaLabel,
-                    loading: reloading,
-                    disabled: reloadDisabled || saving,
-                    onClick: onReload,
-                  },
-                  reloadLabel,
-                )
-              : null,
-            onSave
-              ? createEl(
-                  sym("Button"),
-                  {
-                    variant: "primary",
-                    size: "md",
-                    "aria-label": saving ? (saveBusyAriaLabel ?? saveAriaLabel) : saveAriaLabel,
-                    loading: saving,
-                    disabled: saveDisabled,
-                    onClick: onSave,
-                  },
-                  saveLabel,
-                )
-              : null,
-          ),
-      ),
+    SettingsPageFooter: null,
     SettingsPromptDialog: sym("SettingsPromptDialog"),
     InstanceSelectField: sym("InstanceSelectField"),
     InstanceBrandIcon: sym("InstanceBrandIcon"),
     ...extraGlobals,
   };
-  const keys = Object.keys(env);
+  // 真实加载生产 SettingRow.tsx::SettingsPageFooter（保留 sym("SettingsPageFooter") 包裹节点供断言定位，按钮属性 100% 由生产组件渲染）
+  if (!Object.prototype.hasOwnProperty.call(extraGlobals, "SettingsPageFooter")) {
+    const realSettingsPageFooter = await getRealSettingsPageFooter(env);
+    env.SettingsPageFooter = props => createEl(sym("SettingsPageFooter"), props, realSettingsPageFooter(props));
+  }
   const exportsList = extraGlobals.__exports || [];
-  const factory = new Function(...keys, `${bodyCode}\nreturn { ${exportsList.join(", ")} };`);
-  const mod = factory(...keys.map(k => env[k]));
+  const mod = evaluateVirtualModuleCode(path.join(REPO_ROOT, relPath), env, bodyCode, `{ ${exportsList.join(", ")} }`);
 
   const flushEffects = () => {
     const queue = pendingEffects;
@@ -3673,8 +3649,62 @@ test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿�
         },
       },
     };
+    let requestCount = 0;
+    const inFlight = new Set();
+    const requestWaiters = [];
+    const notifyRequestWaiters = () => {
+      for (let i = requestWaiters.length - 1; i >= 0; i -= 1) {
+        if (requestCount >= requestWaiters[i].target) {
+          const waiter = requestWaiters.splice(i, 1)[0];
+          waiter.resolve();
+        }
+      }
+    };
+    const flushMicrotasks = async (rounds = 8) => {
+      for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+    };
+    const waitRequestsSettled = async ({ minCount = requestCount } = {}) => {
+      if (requestCount < minCount) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`等待请求计数达到 ${minCount} 超时（当前 ${requestCount}）`)), 2000);
+          requestWaiters.push({
+            target: minCount,
+            resolve: () => {
+              clearTimeout(timer);
+              resolve();
+            },
+          });
+        });
+      }
+      while (true) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled([...inFlight]);
+        }
+        await flushMicrotasks();
+        if (inFlight.size === 0) break;
+      }
+      await new Promise(r => setImmediate(r));
+      await flushMicrotasks();
+      if (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+        await flushMicrotasks();
+      }
+    };
     const http = httpClientMod.createSettingsHttpClient({
-      request: (apiPath, reqOpts = {}) => request(apiPath, reqOpts.body ?? {}, reqOpts),
+      request: (apiPath, reqOpts = {}) => {
+        requestCount += 1;
+        notifyRequestWaiters();
+        let raw;
+        try {
+          raw = request(apiPath, reqOpts.body ?? {}, reqOpts);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        const pending = Promise.resolve(raw);
+        inFlight.add(pending);
+        pending.finally(() => inFlight.delete(pending));
+        return pending;
+      },
     });
     const instance = instAdapterMod.createInstanceSettingsAdapter(http, {
       getScope: scopeFn,
@@ -3683,33 +3713,37 @@ test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿�
       getReadOnly: readOnlyFn,
     });
     const config = configAdapterMod.createSettingsConfigAdapter(http, { getScopeKey: scopeFn });
-    return { bridge, adapters: { instance, config }, emitShared: change => subs.forEach(fn => fn(change)) };
+    return { bridge, adapters: { instance, config }, emitShared: change => subs.forEach(fn => fn(change)), waitRequestsSettled };
   };
 
   // 1) 只读态：编辑器必须保持 disabled=false 允许阅读/选中/复制，同时保存按钮禁用
   {
     const h = await makeInstructionsHarness();
-    const { bridge, adapters } = makeBridgeAndAdapters({
-      readOnlyFn: () => true,
-      request: async apiPath => {
-        if (apiPath === "/api/settings/environments") {
-          return {
-            environments: [{ id: "local", label: "本机" }],
-            instances: [{ id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true }],
-          };
-        }
-        return { instanceId: "codex:local", content: "# 只读指令\n", revision: "r1", exists: true, path: "/fixture/AGENTS.md" };
-      },
-    });
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
-    await new Promise(r => setTimeout(r, 15));
-    const tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
-    const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
-    const saveBtn = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
-    assert.ok(textarea, "应渲染自定义指令编辑区");
-    assert.equal(textarea.props.disabled, false, "只读态不得禁用指令编辑器，须允许阅读与复制");
-    assert.equal(saveBtn.props.disabled, true, "只读态保存按钮必须禁用");
-    h.unmount();
+    try {
+      const { bridge, adapters, waitRequestsSettled } = makeBridgeAndAdapters({
+        readOnlyFn: () => true,
+        request: async apiPath => {
+          if (apiPath === "/api/settings/environments") {
+            return {
+              environments: [{ id: "local", label: "本机" }],
+              instances: [{ id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true }],
+            };
+          }
+          return { instanceId: "codex:local", content: "# 只读指令\n", revision: "r1", exists: true, path: "/fixture/AGENTS.md" };
+        },
+      });
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
+      await waitRequestsSettled({ minCount: 2 });
+      const tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+      const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+      const saveBtn = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
+      assert.ok(textarea, "应渲染自定义指令编辑区");
+      assert.equal(textarea.props.disabled, false, "只读态不得禁用指令编辑器，须允许阅读与复制");
+      assert.equal(saveBtn.props.disabled, true, "只读态保存按钮必须禁用");
+    } finally {
+      h.unmount();
+      configAdapterMod.clearAllInstructionDrafts();
+    }
   }
 
   // 2) 编辑草稿后所选实例在环境检测中消失变为不可用：保留原目标与草稿、标记暂不可用、禁用保存且写入 0 次（同旧用例 4593）
@@ -3718,58 +3752,62 @@ test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿�
     let wslAvailable = true;
     let writes = 0;
     const h = await makeInstructionsHarness();
-    const { bridge, adapters } = makeBridgeAndAdapters({
-      request: async (apiPath, body) => {
-        if (apiPath === "/api/settings/environments") {
-          return {
-            environments: wslAvailable
-              ? [
-                  { id: "wsl:test", label: "测试 WSL", executables: { claude: "/fixture/bin/claude" } },
-                  { id: "local", label: "本机" },
-                ]
-              : [{ id: "local", label: "本机" }],
-            instances: [
-              ...(wslAvailable ? [{ id: "claude:wsl:test", backend: "claude", label: "Claude · 测试 WSL", environmentId: "wsl:test", installed: true }] : []),
-              { id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true },
-            ],
-          };
-        }
-        if (body && Object.hasOwn(body, "content")) {
-          writes += 1;
-        }
-        return { instanceId: body.instanceId, content: "WSL 指令", revision: "r1", exists: true, path: "/test/CLAUDE.md" };
-      },
-    });
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
-    await new Promise(r => setTimeout(r, 15));
-    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
-    const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
-    textarea.props.onChange({ target: { value: "保留 WSL 草稿" } });
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+    try {
+      const { bridge, adapters, waitRequestsSettled } = makeBridgeAndAdapters({
+        request: async (apiPath, body) => {
+          if (apiPath === "/api/settings/environments") {
+            return {
+              environments: wslAvailable
+                ? [
+                    { id: "wsl:test", label: "测试 WSL", executables: { claude: "/fixture/bin/claude" } },
+                    { id: "local", label: "本机" },
+                  ]
+                : [{ id: "local", label: "本机" }],
+              instances: [
+                ...(wslAvailable ? [{ id: "claude:wsl:test", backend: "claude", label: "Claude · 测试 WSL", environmentId: "wsl:test", installed: true }] : []),
+                { id: "codex:local", backend: "codex", label: "Codex · 本机", environmentId: "local", installed: true },
+              ],
+            };
+          }
+          if (body && Object.hasOwn(body, "content")) {
+            writes += 1;
+          }
+          return { instanceId: body.instanceId, content: "WSL 指令", revision: "r1", exists: true, path: "/test/CLAUDE.md" };
+        },
+      });
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
+      await waitRequestsSettled({ minCount: 2 });
+      let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+      const textarea = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+      textarea.props.onChange({ target: { value: "保留 WSL 草稿" } });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
 
-    // 模拟所选 WSL 实例下线，切出再切回指令页触发目录刷新
-    wslAvailable = false;
-    adapters.instance.clearAllCaches();
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: false, preferredInstanceId: "claude:wsl:test" });
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
-    await new Promise(r => setTimeout(r, 15));
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
+      // 模拟所选 WSL 实例下线，切出再切回指令页触发目录刷新
+      wslAvailable = false;
+      adapters.instance.clearAllCaches();
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: false, preferredInstanceId: "claude:wsl:test" });
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" });
+      await waitRequestsSettled({ minCount: 3 });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "claude:wsl:test" }));
 
-    const selectField = findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0];
-    const textareaAfter = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
-    const footerAfter = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
-    const saveBtnAfter = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
-    assert.equal(selectField.props.value, "claude:wsl:test", "实例消失后不能自动跳成本机");
-    const offlineEntry = selectField.props.instances.find(item => item.id === "claude:wsl:test");
-    assert.ok(offlineEntry, "下拉选项列表须保留已消失的原实例条目");
-    assert.equal(offlineEntry.ready, false, "保留的原实例须标记为不可用");
-    assert.equal(offlineEntry.error, "暂不可用", "保留的原实例说明须为「暂不可用」");
-    assert.equal(textareaAfter.props.value, "保留 WSL 草稿", "原草稿内容不得被清空");
-    assert.equal(footerAfter.props.status, "所选实例暂不可用，草稿已保留。");
-    assert.equal(saveBtnAfter.props.disabled, true);
-    await footerAfter.props.onSave();
-    assert.equal(writes, 0, "不可用实例禁止提交保存");
-    h.unmount();
+      const selectField = findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0];
+      const textareaAfter = findTreeNodes(tree, n => n.type === h.env.Textarea)[0];
+      const footerAfter = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+      const saveBtnAfter = findTreeNodes(tree, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
+      assert.equal(selectField.props.value, "claude:wsl:test", "实例消失后不能自动跳成本机");
+      const offlineEntry = selectField.props.instances.find(item => item.id === "claude:wsl:test");
+      assert.ok(offlineEntry, "下拉选项列表须保留已消失的原实例条目");
+      assert.equal(offlineEntry.ready, false, "保留的原实例须标记为不可用");
+      assert.equal(offlineEntry.error, "暂不可用", "保留的原实例说明须为「暂不可用」");
+      assert.equal(textareaAfter.props.value, "保留 WSL 草稿", "原草稿内容不得被清空");
+      assert.equal(footerAfter.props.status, "所选实例暂不可用，草稿已保留。");
+      assert.equal(saveBtnAfter.props.disabled, true);
+      await footerAfter.props.onSave();
+      assert.equal(writes, 0, "不可用实例禁止提交保存");
+    } finally {
+      h.unmount();
+      configAdapterMod.clearAllInstructionDrafts();
+    }
   }
 
   // 3) 重读确认弹窗期间切换实例：确认回调不得删掉他人草稿或发起错误重读
@@ -3777,52 +3815,56 @@ test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿�
     configAdapterMod.clearAllInstructionDrafts();
     let forceReadCount = 0;
     const h = await makeInstructionsHarness();
-    const { bridge, adapters } = makeBridgeAndAdapters({
-      request: async (apiPath, body) => {
-        if (apiPath === "/api/settings/environments") {
-          return {
-            environments: [
-              { id: "local", label: "本机" },
-              { id: "wsl:a", label: "WSL A", executables: { claude: "/bin/claude" } },
-            ],
-            instances: [
-              { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", installed: true },
-              { id: "claude:wsl:a", backend: "claude", label: "Claude", environmentId: "wsl:a", installed: true },
-            ],
-          };
-        }
-        if (body.instanceId === "codex:local") {
-          forceReadCount += 1;
-          return { instanceId: "codex:local", content: "Codex 原文", revision: "c1", exists: true, path: "/codex/AGENTS.md" };
-        }
-        return { instanceId: "claude:wsl:a", content: "Claude 原文", revision: "a1", exists: true, path: "/claude/CLAUDE.md" };
-      },
-    });
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" });
-    await new Promise(r => setTimeout(r, 15));
-    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Codex 草稿" } });
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    // 点重读触发确认弹窗（快照 target=codex:local）
-    findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onReload();
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    const confirmDialog = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
-    assert.equal(confirmDialog.props.open, true);
+    try {
+      const { bridge, adapters, waitRequestsSettled } = makeBridgeAndAdapters({
+        request: async (apiPath, body) => {
+          if (apiPath === "/api/settings/environments") {
+            return {
+              environments: [
+                { id: "local", label: "本机" },
+                { id: "wsl:a", label: "WSL A", executables: { claude: "/bin/claude" } },
+              ],
+              instances: [
+                { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", installed: true },
+                { id: "claude:wsl:a", backend: "claude", label: "Claude", environmentId: "wsl:a", installed: true },
+              ],
+            };
+          }
+          if (body.instanceId === "codex:local") {
+            forceReadCount += 1;
+            return { instanceId: "codex:local", content: "Codex 原文", revision: "c1", exists: true, path: "/codex/AGENTS.md" };
+          }
+          return { instanceId: "claude:wsl:a", content: "Claude 原文", revision: "a1", exists: true, path: "/claude/CLAUDE.md" };
+        },
+      });
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" });
+      await waitRequestsSettled({ minCount: 2 });
+      let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Codex 草稿" } });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      // 点重读触发确认弹窗（快照 target=codex:local）
+      findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onReload();
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      const confirmDialog = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
+      assert.equal(confirmDialog.props.open, true);
 
-    // 弹窗打开期间切换到 claude:wsl:a 并编辑草稿，然后误点旧确认回调
-    findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0].props.onValueChange("claude:wsl:a");
-    await new Promise(r => setTimeout(r, 15));
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Claude 宝贵草稿" } });
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    const readsBeforeConfirm = forceReadCount;
-    const staleConfirm = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
-    staleConfirm.props.onConfirm();
-    await new Promise(r => setTimeout(r, 15));
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
-    assert.equal(findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.value, "Claude 宝贵草稿", "弹窗期间切换实例后确认不得覆盖新实例草稿");
-    assert.equal(forceReadCount, readsBeforeConfirm, "目标已变时确认重读不得触发读取");
-    h.unmount();
+      // 弹窗打开期间切换到 claude:wsl:a 并编辑草稿，然后误点旧确认回调
+      findTreeNodes(tree, n => n.type === h.env.InstanceSelectField)[0].props.onValueChange("claude:wsl:a");
+      await waitRequestsSettled({ minCount: 3 });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "Claude 宝贵草稿" } });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      const readsBeforeConfirm = forceReadCount;
+      const staleConfirm = findTreeNodes(tree, n => n.type === h.env.ConfirmDialog)[0];
+      staleConfirm.props.onConfirm();
+      await waitRequestsSettled();
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true, preferredInstanceId: "codex:local" }));
+      assert.equal(findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.value, "Claude 宝贵草稿", "弹窗期间切换实例后确认不得覆盖新实例草稿");
+      assert.equal(forceReadCount, readsBeforeConfirm, "目标已变时确认重读不得触发读取");
+    } finally {
+      h.unmount();
+      configAdapterMod.clearAllInstructionDrafts();
+    }
   }
 
   // 4) 保存异步返回时 owner（epoch/连接版本）变更须抛错提示“实例或服务已变化，请重新读取核对指令保存结果。”且不删草稿；scope 变更则静默丢弃
@@ -3831,64 +3873,71 @@ test("LP-0719：自定义指令只读态可读复制、离线实例保留草稿�
     let scope = "scope-save-a";
     let epoch = "ep-1";
     let releaseSave = null;
-    const h = await makeInstructionsHarness();
-    const { bridge, adapters } = makeBridgeAndAdapters({
-      scopeFn: () => scope,
-      epochFn: () => epoch,
-      request: createInstructionsDeferredRequest({
-        initialContent: "原文",
-        onSetRelease: fn => {
-          releaseSave = fn;
-        },
-      }),
-    });
-    h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
-    await new Promise(r => setTimeout(r, 15));
-    let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
-    findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "新内容" } });
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
-    const savePromise = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
-    // 保存请求在途期间服务 epoch 变化（模拟服务重启/切实例身份）
-    epoch = "ep-2";
-    releaseSave();
-    await savePromise;
-    tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
-    const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
-    assert.match(footer.props.status, /实例或服务已变化，请重新读取核对指令保存结果。/, "owner 变更时必须按旧版抛错提示用户核对");
     const fp = JSON.stringify(["codex", "local", "", "", "", ""]);
-    assert.ok(configAdapterMod.hasInstructionDraft(scope, "codex:local", fp), "owner 变更抛错时不得删除未确认草稿");
-    h.unmount();
+    const h = await makeInstructionsHarness();
+    try {
+      const { bridge, adapters, waitRequestsSettled } = makeBridgeAndAdapters({
+        scopeFn: () => scope,
+        epochFn: () => epoch,
+        request: createInstructionsDeferredRequest({
+          initialContent: "原文",
+          onSetRelease: fn => {
+            releaseSave = fn;
+          },
+        }),
+      });
+      h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true });
+      await waitRequestsSettled({ minCount: 2 });
+      let tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+      findTreeNodes(tree, n => n.type === h.env.Textarea)[0].props.onChange({ target: { value: "新内容" } });
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+      const savePromise = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
+      // 保存请求在途期间服务 epoch 变化（模拟服务重启/切实例身份）
+      epoch = "ep-2";
+      releaseSave();
+      await savePromise;
+      tree = expandTree(h.render(h.mod.InstructionsSection, { runtimeBridge: bridge, adapters, active: true }));
+      const footer = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+      assert.match(footer.props.status, /实例或服务已变化，请重新读取核对指令保存结果。/, "owner 变更时必须按旧版抛错提示用户核对");
+      assert.ok(configAdapterMod.hasInstructionDraft(scope, "codex:local", fp), "owner 变更抛错时不得删除未确认草稿");
+    } finally {
+      h.unmount();
+      configAdapterMod.clearAllInstructionDrafts();
+    }
 
     // scope 变更场景：静默退出，不更新状态也不清草稿
-    configAdapterMod.clearAllInstructionDrafts();
     scope = "scope-save-b";
     epoch = "ep-1";
     releaseSave = null;
     const h2 = await makeInstructionsHarness();
-    const ctx2 = makeBridgeAndAdapters({
-      scopeFn: () => scope,
-      epochFn: () => epoch,
-      request: createInstructionsDeferredRequest({
-        initialContent: "原文B",
-        onSetRelease: fn => {
-          releaseSave = fn;
-        },
-      }),
-    });
-    h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true });
-    await new Promise(r => setTimeout(r, 15));
-    let t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
-    findTreeNodes(t2, n => n.type === h2.env.Textarea)[0].props.onChange({ target: { value: "新内容B" } });
-    t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
-    const p2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
-    scope = "scope-save-c";
-    releaseSave();
-    await p2;
-    t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
-    const f2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
-    assert.notEqual(f2.props.status, "已保存至原生指令文件。", "授权 scope 变更后不得更新状态为已保存");
-    assert.ok(configAdapterMod.hasInstructionDraft("scope-save-b", "codex:local", fp), "授权 scope 变更后不得清理原 scope 草稿");
-    h2.unmount();
+    try {
+      const ctx2 = makeBridgeAndAdapters({
+        scopeFn: () => scope,
+        epochFn: () => epoch,
+        request: createInstructionsDeferredRequest({
+          initialContent: "原文B",
+          onSetRelease: fn => {
+            releaseSave = fn;
+          },
+        }),
+      });
+      h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true });
+      await ctx2.waitRequestsSettled({ minCount: 2 });
+      let t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+      findTreeNodes(t2, n => n.type === h2.env.Textarea)[0].props.onChange({ target: { value: "新内容B" } });
+      t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+      const p2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0].props.onSave();
+      scope = "scope-save-c";
+      releaseSave();
+      await p2;
+      t2 = expandTree(h2.render(h2.mod.InstructionsSection, { runtimeBridge: ctx2.bridge, adapters: ctx2.adapters, active: true }));
+      const f2 = findTreeNodes(t2, n => n.type === Symbol.for("elves.test.SettingsPageFooter"))[0];
+      assert.notEqual(f2.props.status, "已保存至原生指令文件。", "授权 scope 变更后不得更新状态为已保存");
+      assert.ok(configAdapterMod.hasInstructionDraft("scope-save-b", "codex:local", fp), "授权 scope 变更后不得清理原 scope 草稿");
+    } finally {
+      h2.unmount();
+      configAdapterMod.clearAllInstructionDrafts();
+    }
   }
 });
 
@@ -3898,6 +3947,10 @@ test("LP-0700：readEnvironments 排队等待非 force 请求与 owner 变更抛
   const envOrder = [];
   let releaseFirst = null;
   let releaseSecond = null;
+  let markSecondStarted = null;
+  const secondStarted = new Promise(resolve => {
+    markSecondStarted = resolve;
+  });
   const envHttp = httpClientMod.createSettingsHttpClient({
     request: async (_apiPath, reqOpts = {}) => {
       const body = reqOpts.body ?? {};
@@ -3907,6 +3960,7 @@ test("LP-0700：readEnvironments 排队等待非 force 请求与 owner 变更抛
           releaseFirst = fn;
         });
       }
+      markSecondStarted?.();
       return createDeferredEnvReadPromise(envOrder, body, fn => {
         releaseSecond = fn;
       });
@@ -3915,11 +3969,13 @@ test("LP-0700：readEnvironments 排队等待非 force 请求与 owner 变更抛
   const instAdapter = instAdapterMod.createInstanceSettingsAdapter(envHttp, { getScope: () => envScope });
   const nonForceP = instAdapter.readEnvironments(false);
   const forceP = instAdapter.readEnvironments(true);
-  await new Promise(r => setTimeout(r, 10));
+  // 保持 nonForceP 挂起并排空微任务与当前事件循环轮次，确认 force 请求不会并发抢发
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  await new Promise(r => setImmediate(r));
   assert.equal(envOrder.length, 1, "同 owner 已有非 force 在途请求时，force 请求须先等待其结束而不能立即并发覆盖");
   releaseFirst();
   await nonForceP;
-  await new Promise(r => setTimeout(r, 10));
+  await secondStarted;
   assert.equal(envOrder.length, 3, "旧非 force 结束后应顺序启动新的 force 请求");
   assert.equal(envOrder[2].force, true);
   // 第二个请求返回前切换 owner -> 必须抛 AbortError('实例检测结果已失效')

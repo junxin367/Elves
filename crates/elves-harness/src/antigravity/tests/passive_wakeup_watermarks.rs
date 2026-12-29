@@ -568,47 +568,91 @@ async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_an
 
     // 2) R9-4：spawn_capture_idle_transcript_tail 必须核对 passive_settle_gen，
     //    并发经历被动唤醒激活并 settle_passive_active(None) 后，旧尾捕获不得反向清脏写回旧 step。
-    std::fs::write(
-        &full_path,
-        concat!(
-            r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
-            "\n",
-            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
-            "\n"
-        ),
-    )
-    .unwrap();
-    let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
-    seed_synced_watermark(
-        &ag,
-        tid,
-        vec![simple_completed_turn("agy-turn-r9-1", "u1", "第一轮")],
-        &old_snap,
-        true,
-    )
-    .await;
-    // 触发异步尾捕获（此时磁盘仍停留 step=2，进入 20ms 重试窗口）。
-    ag.spawn_capture_idle_transcript_tail(tid);
-    // 在重试完成前，模拟并发推进到 step=4 并经历一次被动唤醒 + settle_passive_active(None)（递增 passive_settle_gen）。
-    std::fs::write(
-        &full_path,
-        concat!(
-            r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
-            "\n",
-            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn2完成"}"#,
-            "\n"
-        ),
-    )
-    .unwrap();
+    //    利用 spawn_capture_idle_transcript_tail 持有 Arc<Antigravity> 直至退出以及 SavedSlot 写锁门控，
+    //    确定性等待后台尾捕获任务彻底退出后再断言，消除固定 sleep(60ms) 假绿风险。
+    async fn wait_tail_capture_tasks_done(ag: &Arc<Antigravity>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(ag) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("后台 spawn_capture_idle_transcript_tail 任务应在超时内彻底退出");
+    }
+
+    let step2_jsonl = concat!(
+        r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+        "\n",
+        r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
+        "\n"
+    );
+    let step4_jsonl = concat!(
+        r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+        "\n",
+        r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn2完成"}"#,
+        "\n"
+    );
+
+    async fn reset_step2_dirty_watermark(
+        ag: &Arc<Antigravity>,
+        tid: &str,
+        full_path: &std::path::Path,
+        gemini_root: &std::path::Path,
+        step2_jsonl: &str,
+    ) {
+        std::fs::write(full_path, step2_jsonl).unwrap();
+        let old_snap = local_store::read_local_transcript_tail_snapshot(gemini_root, "audit");
+        seed_synced_watermark(
+            ag,
+            tid,
+            vec![simple_completed_turn("agy-turn-r9-1", "u1", "第一轮")],
+            &old_snap,
+            true,
+        )
+        .await;
+        wait_tail_capture_tasks_done(ag).await;
+    }
+
+    // 2a) 纯 passive_settle_gen TOCTOU：磁盘已推进到 step=4 且其余水位字段均未变，仅递增 passive_settle_gen，
+    //     持住 saved 写锁确保旧尾捕获落盘前必经过 passive_settle_gen 校验，等任务完全退出后断言未被反向清脏。
+    reset_step2_dirty_watermark(&ag, tid, &full_path, &gemini_root, step2_jsonl).await;
+    std::fs::write(&full_path, step4_jsonl).unwrap();
+    {
+        let _saved_gate = ag.saved.lock().await;
+        ag.spawn_capture_idle_transcript_tail(tid);
+        assert!(
+            Arc::strong_count(&ag) >= 2,
+            "spawn_capture_idle_transcript_tail 应已派发后台任务"
+        );
+        let _ = ag.bump_passive_settle_gen(tid);
+    }
+    wait_tail_capture_tasks_done(&ag).await;
+    let after_gen_race = ag.conversation(tid).await.unwrap();
+    assert!(
+        after_gen_race.passive_wakeup.dirty_since_sync
+            && after_gen_race.passive_wakeup.last_known_tail.is_none(),
+        "仅递增 passive_settle_gen 后，早先派发的 spawn_capture_idle_transcript_tail 绝不得反向清脏"
+    );
+
+    // 2b) 完整并发被动唤醒 + settle_passive_active(None) 链路：持住 saved 写锁跨过派发与激活，
+    //     收敛并等待旧尾捕获任务彻底退出后断言脏态保持不变。
+    reset_step2_dirty_watermark(&ag, tid, &full_path, &gemini_root, step2_jsonl).await;
     {
         let mut saved = ag.saved.lock().await;
+        // 派发时已发布的 published 快照仍为非活跃脏态；写入 step=4 后再经被动唤醒递增 passive_settle_gen。
+        ag.spawn_capture_idle_transcript_tail(tid);
+        assert!(
+            Arc::strong_count(&ag) >= 2,
+            "spawn_capture_idle_transcript_tail 应已派发后台任务"
+        );
+        std::fs::write(&full_path, step4_jsonl).unwrap();
         let c = saved.conversations.get_mut(tid).unwrap();
         c.passive_wakeup.turn_id = Some("agy-turn-r9-1".into());
         c.passive_wakeup.started_at_ms = Some(now_ms());
         let _ = ag.bump_passive_settle_gen(tid);
     }
     ag.settle_passive_active(tid, None, true, None, false).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_tail_capture_tasks_done(&ag).await;
     let after_race = ag.conversation(tid).await.unwrap();
     assert!(
         after_race.passive_wakeup.dirty_since_sync

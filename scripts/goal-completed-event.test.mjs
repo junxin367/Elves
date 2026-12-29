@@ -1600,10 +1600,41 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
   assert.match(readyHtml, /data-role="user-msg-nav-artifacts"/);
   assert.match(readyHtml, /\+2/, "4 项产出必须最多显示 2 枚芯片并折叠为 +2");
 
-  // 4) 目录同步失败时静默降级，不渲染轨道下方同步警告卡
+  // 4) 真实注入 readTurnIndex 失败分支：目录驱动静默降级收敛为空条目、不抛异常、不渲染错误重试卡
+  const navModelMod = await server.ssrLoadModule("/src/workspace/conversation/userMessageNavRailModel.ts");
+  const driverStates = [];
+  let readAttempts = 0;
+  const driver = navModelMod.createNavRailTurnIndexDriver({
+    scheduleIdle: cb => {
+      cb();
+      return () => {};
+    },
+    readTurnIndex: async threadId => {
+      readAttempts += 1;
+      assert.equal(threadId, "thread-sync");
+      throw new Error("503 turnIndex unavailable");
+    },
+    onStateChange: next => {
+      driverStates.push(next);
+    },
+  });
+  driver.sync({
+    isDesktopMain: true,
+    enabled: true,
+    leftGutterPx: 64,
+    ownerScope: "scope-nav-fail",
+    threadId: "thread-sync",
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readAttempts, 1, "必须真实触发 readTurnIndex 远端请求");
+  const settledState = driverStates.at(-1);
+  assert.equal(settledState?.loading, false, "readTurnIndex 失败后必须结束 loading 状态");
+  assert.deepEqual(settledState?.entries, [], "readTurnIndex 失败后必须降级为空远端条目而非报错卡死");
+  driver.dispose();
+
   const syncRailHtml = renderToStaticMarkup(
     React.createElement(navRailMod.UserMessageNavRail, {
-      items: [],
+      items: settledState.entries,
       leftGutterPx: 64,
       isDesktopMain: true,
       enabled: true,
@@ -1611,7 +1642,7 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
       onJumpToMessage: () => {},
     }),
   );
-  assert.doesNotMatch(syncRailHtml, /user-msg-nav-sync-notice|重试加载消息目录/);
+  assert.equal(syncRailHtml, "", "失败降级且无本地消息时导航轨应静默不渲染任何告警/重试节点");
 });
 
 // 补齐 LP-0794 两处薄透传：workspaceViewProjectors.ts::onLoadSubagents 与 ReaderTabContentDispatcher.tsx::case "subagents"

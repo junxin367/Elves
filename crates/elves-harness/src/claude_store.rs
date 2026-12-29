@@ -86,14 +86,21 @@ impl TurnListPolicy for ClaudeTurnMeta {
 
 pub(super) type Turns = TurnList<ClaudeTurnMeta>;
 
-fn claude_turn_loader(id: &str, session_store: &Arc<SessionStoreBridge>) -> Arc<dyn TurnLoader> {
+fn claude_turn_loader(
+    id: &str,
+    path: PathBuf,
+    session_store: &Arc<SessionStoreBridge>,
+) -> Arc<dyn TurnLoader> {
     Arc::new(SqliteTurnLoader::new(
         id.to_owned(),
+        path,
         Arc::clone(session_store),
         None,
-        Box::new(|kind, session_id, err| {
+        Box::new(|kind, session_id, _legacy_path, err| {
             let event = match kind {
                 TurnLoadDiagKind::SqliteUnreadable => "claude.store.sqlite-turns-unreadable",
+                TurnLoadDiagKind::LegacyCorrupt => "claude.store.turns-corrupt",
+                TurnLoadDiagKind::LegacyUnreadable => "claude.store.turns-unreadable",
             };
             report(event, json!({"conversation": session_id, "error": err}));
         }),
@@ -102,11 +109,11 @@ fn claude_turn_loader(id: &str, session_store: &Arc<SessionStoreBridge>) -> Arc<
 
 pub(super) fn conversation_has_any_content(
     turns: &Turns,
-    _directory: &Path,
+    directory: &Path,
     id: &str,
     session_store: &SessionStoreBridge,
 ) -> bool {
-    turns.has_any_content(id, session_store)
+    turns.has_any_content_with_legacy(id, session_store, turns_path(directory, id))
 }
 
 /// 一次持久修改开始后各会话改动前的样子；`None` 表示该会话原先不存在。
@@ -285,7 +292,7 @@ impl Conversations {
                 meta.rev = 0;
                 meta.flushed = Some(0);
             }
-            let Some(_path) =
+            let Some(path) =
                 turns_path(directory, &conversation.id).filter(|_| conversation.shared)
             else {
                 continue;
@@ -295,7 +302,7 @@ impl Conversations {
                 "Claude 存档包含旧内联正文，请运行升级安装程序"
             );
             conversation.turns.policy_mut().apart = true;
-            let loader = claude_turn_loader(&conversation.id, session_store);
+            let loader = claude_turn_loader(&conversation.id, path, session_store);
             let slot = TurnSlot::new(conversation.id.clone(), Arc::clone(cache), loader);
             let eager = conversation.native_status["tempo"] == "active"
                 || conversation.last_turn_status == "inProgress"
@@ -349,7 +356,8 @@ pub(super) struct Marks {
 }
 
 /// ARCH-R02 阶段 C / ARCH-R12 SQLite 主写准备结果：
-/// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL。
+/// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已彻底移除旧 `{id}.json` 写入路径；
+/// 旧 `{id}.json` 仅保留只读惰性导入（保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.3.0，不删除既有用户旧文件）。
 pub(super) struct PreparedSqlitePrimary {
     pub(super) main_file: Option<(PathBuf, Vec<u8>)>,
     pub(super) sidecar_ids: Vec<String>,
@@ -379,11 +387,12 @@ impl Saved {
                 conversation.turns.policy_mut().apart = apart;
                 main_dirty = true;
             }
-            if path.is_some() {
+            if let Some(ref p) = path {
                 let id = conversation.id.clone();
+                let path = p.clone();
                 conversation
                     .turns
-                    .ensure_slot_with(&id, cache, || claude_turn_loader(&id, session_store));
+                    .ensure_slot_with(&id, cache, || claude_turn_loader(&id, path, session_store));
             }
             if let Some(loaded) = conversation.turns.loaded_arc() {
                 let last = loaded
@@ -1219,7 +1228,7 @@ mod tests {
         assert!(!report.backup_directory.exists());
         assert!(report.cleanup.warnings.is_empty());
         assert!(!directory.path().join(MAIN_FILE).exists());
-        assert!(!sidecar(directory.path(), A).exists());
+        assert!(sidecar(directory.path(), A).is_file());
         assert!(!sidecar(directory.path(), B).exists());
         let env = SqliteStoreEnv::open(directory.path());
         let reloaded = env.reopen(directory.path());
@@ -1264,10 +1273,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_sqlite_turns_load_as_empty_and_write_on_update() {
+    fn corrupt_or_missing_sidecars_load_as_empty_and_are_rewritten() {
         let directory = tempfile::tempdir().unwrap();
         let env = SqliteStoreEnv::open(directory.path());
-        // 仅存主存档、SQLite 尚未入库时，冷加载返回空正文且不无故重写主存档。
+        // 模拟老版本升级前仅存主存档 + 旧侧文件（SQLite 尚未导入）：A 侧文件损坏，B 侧文件缺失。
         let mut saved = state(vec![
             conversation(A, true, json!([])),
             conversation(B, true, json!([])),
@@ -1279,6 +1288,8 @@ mod tests {
         if let Some(ref main_file) = prepared.main_file {
             write_files(std::slice::from_ref(main_file)).unwrap();
         }
+        std::fs::create_dir_all(directory.path().join(TURNS_DIRECTORY)).unwrap();
+        std::fs::write(sidecar(directory.path(), A), b"{broken").unwrap();
 
         let mut loaded = env.reopen(directory.path());
         for uuid in [A, B] {
@@ -1288,12 +1299,12 @@ mod tests {
                     .is_empty()
             );
         }
-        assert!(
-            env.prepare(directory.path(), &mut loaded, None)
-                .unwrap()
-                .is_none(),
-            "SQLite 未入库空正文不应触发多余重写"
-        );
+        // 缺失的旧侧文件等同空正文，不必补写；损坏的旧侧文件在下一次落盘时仅标记该会话待写入修复，不无故重写主存档。
+        let prepared = env
+            .prepare(directory.path(), &mut loaded, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&prepared), [format!("claude-{A}")]);
         loaded
             .conversations
             .get_mut(&format!("claude-{A}"))

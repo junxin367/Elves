@@ -1367,7 +1367,7 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
   );
 });
 
-test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空旧版本与 sessionStore 真实同步 activeRoute", async () => {
+test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空旧版本与 sessionStore 真实投影", async () => {
   const docListeners = new Map();
   const mockDoc = {
     hidden: false,
@@ -1416,30 +1416,51 @@ test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空�
       assert.equal(stateMod.getCoreState().serverVersion, "");
       assert.equal(stateMod.getCoreState().appVersion, "");
 
-      // 显式 setPageVisible 与 setActiveRoute 真实同步
+      // 显式 setPageVisible 与 setActiveRoute 在 coreState 侧生效
       assert.equal(stateMod.getCoreState().pageVisible, true);
       assert.equal(stateMod.setPageVisible(false, "visibilitychange"), false);
       assert.equal(stateMod.getCoreState().pageVisible, false);
       assert.equal(stateMod.setPageVisible(true, "visibilitychange"), true);
       assert.equal(stateMod.getCoreState().pageVisible, true);
+      for (const route of ["scheduled", "remoteAccess", "settings", "sessions"]) {
+        stateMod.setActiveRoute(route);
+        assert.equal(stateMod.getCoreState().activeRoute, route, `coreState.activeRoute 应更新为 ${route}`);
+      }
 
-      // 验证 bindCoreStateToSessionStore 单向投影与 activeRoute 切换同步
+      // 验证 bindCoreStateToSessionStore 对已投影真实字段的单向自动同步（不依赖手动 syncFromCoreState）
       sessionStoreMod.useSessionStore.getState().reset();
       const unbind = sessionStoreMod.bindCoreStateToSessionStore();
       stateMod.setConnected(true);
       stateMod.setTransportConnected(true);
-      stateMod.setSession({ device: { id: "dev-proj" }, readOnly: false });
+      stateMod.setBusy(true);
+      stateMod.setStopping(true);
+      stateMod.setSession({ device: { id: "dev-proj" }, readOnly: true });
       assert.equal(sessionStoreMod.useSessionStore.getState().connected, true);
       assert.equal(sessionStoreMod.useSessionStore.getState().transportConnected, true);
+      assert.equal(sessionStoreMod.useSessionStore.getState().busy, true);
+      assert.equal(sessionStoreMod.useSessionStore.getState().stopping, true);
+      assert.equal(sessionStoreMod.useSessionStore.getState().readOnly, true);
       assert.equal(sessionStoreMod.useSessionStore.getState().deviceId, "dev-proj");
 
-      for (const route of ["scheduled", "remoteAccess", "settings", "sessions"]) {
-        stateMod.setActiveRoute(route);
-        sessionStoreMod.useSessionStore.getState().syncFromCoreState({ activeRoute: stateMod.getCoreState().activeRoute });
-        assert.equal(stateMod.getCoreState().activeRoute, route);
-        assert.equal(sessionStoreMod.useSessionStore.getState().activeRoute, route);
-      }
+      stateMod.setBusy(false);
+      stateMod.setStopping(false);
+      assert.equal(sessionStoreMod.useSessionStore.getState().busy, false);
+      assert.equal(sessionStoreMod.useSessionStore.getState().stopping, false);
       unbind();
+
+      // 解除绑定后，coreState 变更不得再自动同步到 sessionStore
+      stateMod.setConnected(false);
+      stateMod.setBusy(true);
+      stateMod.setStopping(true);
+      stateMod.setSession({ device: { id: "dev-after-unbind" }, readOnly: false });
+      assert.equal(stateMod.getConnected(), false);
+      assert.equal(stateMod.getBusy(), true);
+      assert.equal(stateMod.getStopping(), true);
+      assert.equal(stateMod.getCoreState().deviceId, "dev-after-unbind");
+      assert.equal(sessionStoreMod.useSessionStore.getState().connected, true, "unbind 后 connected 变更不得再投影到 sessionStore");
+      assert.equal(sessionStoreMod.useSessionStore.getState().busy, false, "unbind 后 busy 变更不得再投影到 sessionStore");
+      assert.equal(sessionStoreMod.useSessionStore.getState().stopping, false, "unbind 后 stopping 变更不得再投影到 sessionStore");
+      assert.equal(sessionStoreMod.useSessionStore.getState().deviceId, "dev-proj", "unbind 后 deviceId 变更不得再投影到 sessionStore");
     },
     { assetRoot: REPO_ROOT, globals: { document: mockDoc } },
   );
@@ -1853,12 +1874,16 @@ test("UI-010 四入口单源一致回归：deletion-state / instances / composer
         const menuDirect = buildComposerAddMenuOptions({
           inlineDescriptions: true,
           scheduledSupported: true,
+          selectedScheduledAt,
+          scheduledLabel: selectedScheduledAt ? "已过期定时" : "",
           goalSupported: true,
           guardSnapshot: snap,
         }).find(i => i.value === "scheduled");
         const menuDelegated = buildComposerAddMenuOptions({
           inlineDescriptions: true,
           scheduledSupported: true,
+          selectedScheduledAt,
+          scheduledLabel: selectedScheduledAt ? "已过期定时" : "",
           goalSupported: true,
           guards: guardsDirect,
         }).find(i => i.value === "scheduled");
@@ -1928,15 +1953,31 @@ test("UI-010 四入口单源一致回归：deletion-state / instances / composer
       assert.equal(r4.guardsDirect.schedule.code, ACTION_GUARD_CODES.BUSY);
       busySending = false;
 
-      // 场景 5：已选定时芯片过期时，+ 菜单仍允许打开改期
+      // 场景 5：已选定时芯片过期时，+ 菜单仍允许打开改期并透传已选标签，但直接按过期时间戳提交仍被 INVALID_SCHEDULE_TIME 拦截
       selectedScheduledAt = nowMs - 60_000;
       const r5 = readAllEntries();
       assert.equal(r5.menuDirect?.disabled, false, "已选过期定时芯片时 + 菜单仍须允许点开修改时间");
       assert.equal(r5.menuDelegated?.disabled, false);
-      assert.equal(
-        canScheduleMessage({ connected: true, hasThread: true, scheduledAtMs: selectedScheduledAt, nowMs }).code,
-        ACTION_GUARD_CODES.INVALID_SCHEDULE_TIME,
-      );
+      assert.equal(r5.menuDirect?.description, "已过期定时", "已选定时芯片必须真实透传至菜单项描述");
+      assert.equal(r5.menuDelegated?.description, "已过期定时");
+      const expiredSubmitSnap = buildComposerGuardSnapshot({
+        connected: true,
+        hasThread: true,
+        backend: "antigravity",
+        supportsScheduled: true,
+        hasDraft: true,
+        nowMs,
+        scheduledAtMs: selectedScheduledAt,
+      });
+      assert.equal(canScheduleMessage(expiredSubmitSnap).code, ACTION_GUARD_CODES.INVALID_SCHEDULE_TIME);
+      const expiredMenuFromExpiredSnap = buildComposerAddMenuOptions({
+        inlineDescriptions: true,
+        scheduledSupported: true,
+        selectedScheduledAt,
+        scheduledLabel: "已过期定时",
+        guardSnapshot: expiredSubmitSnap,
+      }).find(i => i.value === "scheduled");
+      assert.equal(expiredMenuFromExpiredSnap?.disabled, true, "未清除旧时间戳直接按提交快照评估时必须被 guard 拦截");
     },
     { assetRoot: REPO_ROOT, globals: { sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop } } },
   );

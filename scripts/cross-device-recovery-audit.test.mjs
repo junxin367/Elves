@@ -980,6 +980,26 @@ test("LP-0457：关闭终端回退菜单按钮无障碍说明与二次确认弹�
   assert.equal(submittedHtml.includes("等同在终端取消回退，不会回退任何内容"), false, "rewind submitted 状态不得再渲染可点击关闭按钮");
 });
 
+function makeAgyOptionsOnlyQuestionRequest(id) {
+  return {
+    id,
+    method: "item/tool/requestUserInput",
+    params: {
+      questions: [
+        {
+          id: "interaction_1",
+          question: "选择分支？",
+          optionsOnly: true,
+          options: [
+            { value: "branch_main", label: "主分支" },
+            { value: "branch_dev", label: "开发分支" },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 // LP-0458：旧用例参考 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:4301「Antigravity 原生选项提问只显示选项并明示边界，提供取消按钮并提交 optionId」
 test("LP-0458：本会话允许二次确认文案、取消本轮与无可用方式提示、AGY optionsOnly 边界提示与取消按钮及 isSecret placeholder", async () => {
   const server = await getWorkspaceSsrServer();
@@ -1024,23 +1044,7 @@ test("LP-0458：本会话允许二次确认文案、取消本轮与无可用方�
   // 3) Antigravity optionsOnly 原样旧用例场景：无自由输入框 + 明示边界提示 + 左侧「取消」+ 右侧「提交回答」
   const classifiedQ = classifyProtocolRequests(
     [
-      {
-        id: "agy-q-1",
-        method: "item/tool/requestUserInput",
-        params: {
-          questions: [
-            {
-              id: "interaction_1",
-              question: "选择分支？",
-              optionsOnly: true,
-              options: [
-                { value: "branch_main", label: "主分支" },
-                { value: "branch_dev", label: "开发分支" },
-              ],
-            },
-          ],
-        },
-      },
+      makeAgyOptionsOnlyQuestionRequest("agy-q-1"),
       {
         id: "allow-other-false",
         method: "item/tool/requestUserInput",
@@ -2325,8 +2329,41 @@ test("LP-0241：审批卡三态联动与 overlay-coordinator Esc 仲裁、紧凑
       },
     ],
   });
-  assert.doesNotMatch(lockedMultiHtml, /<button[^>]*disabled=""[^>]*aria-label="收起问答"/, "提交锁定期间收起问答按钮不得被锁死");
-  assert.doesNotMatch(lockedMultiHtml, /<button[^>]*disabled=""[^>]*aria-label="第 2 题（未作答）"/, "提交锁定期间顶部进度条切题浏览不得被锁死");
+  const collapseBtn = lockedMultiHtml.match(/<button\b[^>]*aria-label="收起问答"[^>]*>/);
+  assert.ok(collapseBtn, "提交锁定期间应渲染收起问答按钮");
+  assert.doesNotMatch(collapseBtn[0], /\bdisabled\b/, "提交锁定期间收起问答按钮不得被锁死");
+
+  // 核对 QuestionDeckParts.tsx:66：进度段 aria-label 恒为「第 X 题」，已作答/未作答标记在 title 与 data-answered 属性上
+  const secondSegBtn = lockedMultiHtml.match(/<button\b[^>]*aria-label="第 2 题"[^>]*>/);
+  assert.ok(secondSegBtn, '提交锁定期间应渲染第 2 题进度段按钮（aria-label="第 2 题"）');
+  assert.match(secondSegBtn[0], /\btitle="第 2 题（未作答）"/, "未作答进度段应在 title 标注未作答");
+  assert.match(secondSegBtn[0], /\bdata-answered="false"/, '未作答进度段应标明 data-answered="false"');
+  assert.doesNotMatch(secondSegBtn[0], /\bdisabled\b/, "提交锁定期间顶部进度条切题浏览不得被锁死");
+  assert.match(lockedMultiHtml, /<button\b[^>]*disabled=""[^>]*>[\s\S]*?选项 1/, "提交锁定期间预设选项按钮应被真实禁用");
+
+  // 正反对照：异步提问首题预选为已作答、次题无选项为未作答，确认两者 title / data-answered 标记差异且提交锁定期间均不禁用切题
+  const lockedMixedHtml = renderDockMarkup(ApprovalDock, {
+    questions: [
+      {
+        id: "q-lock-mixed",
+        isAsync: true,
+        status: "submitting",
+        questions: [
+          { id: "f1", prompt: "第一题", options: [{ id: "o1", label: "选项 1" }] },
+          { id: "f2", prompt: "第二题" },
+        ],
+      },
+    ],
+  });
+  const mixedSeg1 = lockedMixedHtml.match(/<button\b[^>]*aria-label="第 1 题"[^>]*>/);
+  const mixedSeg2 = lockedMixedHtml.match(/<button\b[^>]*aria-label="第 2 题"[^>]*>/);
+  assert.ok(mixedSeg1 && mixedSeg2, "正反对照应同时渲染第 1 题与第 2 题进度段按钮");
+  assert.match(mixedSeg1[0], /\btitle="第 1 题（已作答）"/, "已作答进度段应在 title 标注已作答");
+  assert.match(mixedSeg1[0], /\bdata-answered="true"/, '已作答进度段应标明 data-answered="true"');
+  assert.doesNotMatch(mixedSeg1[0], /\bdisabled\b/, "已作答进度段在提交锁定期间不得被锁死");
+  assert.match(mixedSeg2[0], /\btitle="第 2 题（未作答）"/, "未作答进度段应在 title 标注未作答");
+  assert.match(mixedSeg2[0], /\bdata-answered="false"/, '未作答进度段应标明 data-answered="false"');
+  assert.doesNotMatch(mixedSeg2[0], /\bdisabled\b/, "未作答进度段在提交锁定期间不得被锁死");
 });
 
 /* ==================== LPK-approval-elicit-01：审批/提问/表单/侧边目标/队列恢复对齐回归测试 ==================== */
@@ -2564,88 +2601,56 @@ test("LP-0595：QuestionDeckParts 私密输入显隐眼图标切换按钮、禁�
   const server = await getWorkspaceSsrServer();
   const { QuestionFieldSection } = await server.ssrLoadModule("/src/workspace/conversation/QuestionDeckParts.tsx");
 
-  const secretHtml = renderToStaticMarkup(
-    React.createElement(QuestionFieldSection, {
-      currentField: { id: "sec-1", prompt: "请输入访问密钥", isSecret: true },
-      introText: "",
-      isAsync: false,
-      isMobile: false,
-      locked: false,
-      hasPresetOptions: false,
-      currentSelections: [],
-      currentCustomText: "s3cr3t",
-      showCustomInput: true,
-      customInputRef: { current: null },
-      onToggleOption: noop,
-      onCancelAutoAdvance: noop,
-      onCustomInputChange: noop,
-      onExpandCustomInput: noop,
-      onCollapseCustomInput: noop,
-      onTouchStart: noop,
-      onTouchEnd: noop,
-      onClickCapture: noop,
-      autoAdvanceActive: false,
-    }),
-  );
+  const renderQuestionField = overrides =>
+    renderToStaticMarkup(
+      React.createElement(QuestionFieldSection, {
+        introText: "",
+        isAsync: false,
+        isMobile: false,
+        locked: false,
+        hasPresetOptions: false,
+        currentSelections: [],
+        currentCustomText: "",
+        showCustomInput: true,
+        customInputRef: { current: null },
+        onToggleOption: noop,
+        onCancelAutoAdvance: noop,
+        onCustomInputChange: noop,
+        onExpandCustomInput: noop,
+        onCollapseCustomInput: noop,
+        onTouchStart: noop,
+        onTouchEnd: noop,
+        onClickCapture: noop,
+        autoAdvanceActive: false,
+        ...overrides,
+      }),
+    );
+  const secretHtml = renderQuestionField({
+    currentField: { id: "sec-1", prompt: "请输入访问密钥", isSecret: true },
+    currentCustomText: "s3cr3t",
+  });
   assert.ok(secretHtml.includes("question-secret-wrap"), "私密输入须包裹 .question-secret-wrap 容器");
   assert.ok(secretHtml.includes('type="password"'), "私密输入默认必须为 type=password");
   assert.ok(secretHtml.includes('aria-label="显示内容"'), "私密输入须提供右侧「显示内容」眼图标切换按钮");
   assert.ok(secretHtml.includes('aria-pressed="false"'), "私密输入切换按钮默认 aria-pressed 须为 false");
   assert.ok(secretHtml.includes('title="显示内容"'), "私密输入切换按钮默认 title 须为「显示内容」");
 
-  const lockedSecretHtml = renderToStaticMarkup(
-    React.createElement(QuestionFieldSection, {
-      currentField: { id: "sec-2", prompt: "锁定私密密钥", isSecret: true },
-      introText: "",
-      isAsync: false,
-      isMobile: false,
-      locked: true,
-      hasPresetOptions: false,
-      currentSelections: [],
-      currentCustomText: "",
-      showCustomInput: true,
-      customInputRef: { current: null },
-      onToggleOption: noop,
-      onCancelAutoAdvance: noop,
-      onCustomInputChange: noop,
-      onExpandCustomInput: noop,
-      onCollapseCustomInput: noop,
-      onTouchStart: noop,
-      onTouchEnd: noop,
-      onClickCapture: noop,
-      autoAdvanceActive: false,
-    }),
-  );
+  const lockedSecretHtml = renderQuestionField({
+    currentField: { id: "sec-2", prompt: "锁定私密密钥", isSecret: true },
+    locked: true,
+  });
   assert.match(lockedSecretHtml, /<button[^>]*disabled=""[^>]*aria-label="显示内容"/, "禁用态下私密输入显隐切换按钮必须同步禁用");
 
-  const multiHtml = renderToStaticMarkup(
-    React.createElement(QuestionFieldSection, {
-      currentField: {
-        id: "m-1",
-        prompt: "选择发布范围",
-        multiSelect: true,
-        options: [{ id: "pc", label: "(Recommended) 桌面端", description: "包含 Windows 客户端" }],
-      },
-      introText: "",
-      isAsync: false,
-      isMobile: false,
-      locked: false,
-      hasPresetOptions: true,
-      currentSelections: [],
-      currentCustomText: "",
-      showCustomInput: false,
-      customInputRef: { current: null },
-      onToggleOption: noop,
-      onCancelAutoAdvance: noop,
-      onCustomInputChange: noop,
-      onExpandCustomInput: noop,
-      onCollapseCustomInput: noop,
-      onTouchStart: noop,
-      onTouchEnd: noop,
-      onClickCapture: noop,
-      autoAdvanceActive: false,
-    }),
-  );
+  const multiHtml = renderQuestionField({
+    currentField: {
+      id: "m-1",
+      prompt: "选择发布范围",
+      multiSelect: true,
+      options: [{ id: "pc", label: "(Recommended) 桌面端", description: "包含 Windows 客户端" }],
+    },
+    hasPresetOptions: true,
+    showCustomInput: false,
+  });
   assert.ok(multiHtml.includes("补充其他说明…（可与多选共存）"), "多选预设题折叠触发行须显示「补充其他说明…（可与多选共存）」");
   assert.ok(multiHtml.includes('aria-label="桌面端（推荐），包含 Windows 客户端"'), "选项行按钮须带含（推荐）与描述的完整 aria-label");
 });
@@ -3512,6 +3517,16 @@ test("[LP-0229] 异步问答同版本读取不复活已答问题，快照消失�
     // 5) LP-0229 第二轮回归：submitAsyncQuestion 收到 202 pending 后须立即自动调用 recoverAsyncQuestionReceipts()
     // 查询 /api/receipts/*，遇 404 须转为 unknown + receiptMissing=true，避免卡片永久停在「提交中…」
     const autoCalls = [];
+    let resolveAutoReceiptRequest;
+    let rejectAutoReceiptRequest;
+    const autoReceiptTimer = setTimeout(() => rejectAutoReceiptRequest(new Error("等待自动 /api/receipts/* 核对请求超时")), 3000);
+    const waitAutoReceiptRequest = new Promise((resolve, reject) => {
+      resolveAutoReceiptRequest = () => {
+        clearTimeout(autoReceiptTimer);
+        resolve();
+      };
+      rejectAutoReceiptRequest = reject;
+    });
     const autoReceiptStore = createReceiptStore();
     const autoLiveStore = createThreadLiveStore();
     const autoStorageMap = new Map();
@@ -3535,6 +3550,7 @@ test("[LP-0229] 异步问答同版本读取不复活已答问题，快照消失�
           autoCalls.push(reqPath);
           if (reqPath === "/api/action/answer") return { requestId: "auto-rec-229", state: "pending" };
           if (reqPath.startsWith("/api/receipts/")) {
+            resolveAutoReceiptRequest();
             throw Object.assign(new Error("receipt not found"), { status: 404, code: 404 });
           }
           return { ok: true };
@@ -3552,7 +3568,12 @@ test("[LP-0229] 异步问答同版本读取不复活已答问题，快照消失�
         .ingestProtocolRequests("main", [qAuto], { partition: "all", threadId, requestsEpoch: "ep-1", requestsRevision: 12, requestsKnown: true });
       const rawAuto = autoReceiptStore.getState().owners.main.questions[0];
       await autoCtrl.submitAsyncQuestion("main", threadId, rawAuto, { f1: { answers: ["是"] } });
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await waitAutoReceiptRequest;
+      const settleDeadline = Date.now() + 3000;
+      while (autoCtrl.getActiveQuestionCheckCount() > 0 && Date.now() < settleDeadline) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(autoCtrl.getActiveQuestionCheckCount(), 0, "自动回执核对请求须在超时前收敛结束");
       assert.ok(
         autoCalls.some(u => u.startsWith("/api/receipts/")),
         `submitAsyncQuestion 返回 pending 后必须自动发起 /api/receipts/* 核对，实测请求：${JSON.stringify(autoCalls)}`,
@@ -3561,6 +3582,7 @@ test("[LP-0229] 异步问答同版本读取不复活已答问题，快照消失�
       assert.equal(autoRec?.state, "unknown", "自动核对遇 404 后须转为 unknown");
       assert.equal(autoRec?.receiptMissing, true, "自动核对遇 404 后须标记 receiptMissing=true");
     } finally {
+      clearTimeout(autoReceiptTimer);
       autoCtrl.dispose();
     }
   } finally {
@@ -4186,28 +4208,7 @@ test("LP-0236：问答气泡与受鉴权截图、Claude 多问草稿身份与折
   assert.equal(typeof blockingApprovalIdentity("thread-lp0236", rawReqForProto), "string");
 
   // 4) 旧用例 :4301 — Antigravity 原生 optionsOnly 选项提问（投影 + 渲染）
-  const agyDock = projectDockEntries(
-    [],
-    [
-      {
-        id: "agy-req-1",
-        method: "item/tool/requestUserInput",
-        params: {
-          questions: [
-            {
-              id: "interaction_1",
-              question: "选择分支？",
-              optionsOnly: true,
-              options: [
-                { value: "branch_main", label: "主分支" },
-                { value: "branch_dev", label: "开发分支" },
-              ],
-            },
-          ],
-        },
-      },
-    ],
-  );
+  const agyDock = projectDockEntries([], [makeAgyOptionsOnlyQuestionRequest("agy-req-1")]);
   const agyQ = agyDock.questions[0];
   assert.equal(agyQ.allOptionsOnly, true);
   assert.equal(agyQ.questions[0].allowCustomInput, false);

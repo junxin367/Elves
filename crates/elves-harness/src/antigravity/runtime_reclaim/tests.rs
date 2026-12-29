@@ -7,14 +7,67 @@ use super::super::tests::audit_fixture;
 use super::super::{PendingRequest, PendingRequestKind, input_receipt, projection};
 use super::*;
 
-async fn spawn_quiet_node_client() -> Arc<AcpClient> {
+fn build_node_piped_command(args: &[&str]) -> tokio::process::Command {
     let mut command = crate::process::hidden_tokio_command("node");
     command
-        .args(["-e", "process.stdin.resume();"])
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    command
+}
+
+struct ReleaseSignalOnDrop(std::path::PathBuf);
+
+impl Drop for ReleaseSignalOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, b"release");
+    }
+}
+
+fn build_eof_gated_db_holder_script(
+    eof_marker: &std::path::Path,
+    release_marker: &std::path::Path,
+) -> String {
+    format!(
+        "const fs=require('fs'), rl=require('readline'); \
+         const fd=fs.openSync(process.argv[1],'r+'); \
+         const eofFlag={}; \
+         const releaseFlag={}; \
+         console.log(JSON.stringify({{ready:true}})); \
+         rl.createInterface({{input:process.stdin}}).on('line',l=>{{try{{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({{id:q.id,result:{{}}}}));}}catch{{}}}}); \
+         process.stdin.on('end', () => {{ \
+           fs.writeFileSync(eofFlag, 'eof'); \
+           const timer = setInterval(() => {{ \
+             if (fs.existsSync(releaseFlag)) {{ \
+               clearInterval(timer); \
+               fs.closeSync(fd); \
+               process.exit(0); \
+             }} \
+           }}, 10); \
+         }});",
+        serde_json::to_string(&eof_marker.to_string_lossy()).unwrap(),
+        serde_json::to_string(&release_marker.to_string_lossy()).unwrap(),
+    )
+}
+
+async fn wait_for_marker_file(
+    marker: &std::path::Path,
+    timeout: Duration,
+    timeout_msg: &str,
+    mut on_tick: impl FnMut(),
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !marker.exists() {
+        assert!(std::time::Instant::now() < deadline, "{timeout_msg}");
+        on_tick();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn spawn_quiet_node_client() -> Arc<AcpClient> {
+    let command = build_node_piped_command(&["-e", "process.stdin.resume();"]);
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
     client
 }
@@ -370,13 +423,7 @@ async fn spawn_db_holding_runtime(
         .join(format!("{native_id}.db"));
     std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
 
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args(["-e", script, db_path.to_str().unwrap()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let command = build_node_piped_command(&["-e", script, db_path.to_str().unwrap()]);
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
     #[cfg(windows)]
     {
@@ -464,63 +511,90 @@ async fn setup_detached_reclaim_gemini(
 #[tokio::test]
 async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
  {
-    let (_dir, service, _gemini_dir, gemini_root, presence_dir, _convs_dir) =
+    let (_dir, service, gemini_dir, gemini_root, presence_dir, _convs_dir) =
         setup_detached_reclaim_gemini(true, true).await;
 
     let native_id = "reclaim-window-native";
     let lock_path = presence_dir.join(format!("{native_id}.lock"));
     std::fs::write(&lock_path, b"").unwrap();
     let (thread_id, conv, inst_id) = insert_local_test_conversation(&service, native_id).await;
-    // 模拟真实 agy acp：持有 conversations/<id>.db 句柄，收到 stdin EOF 后延迟 220ms 才落盘退出。
-    let _runtime = spawn_db_holding_runtime(
-        &service,
-        &gemini_root,
-        native_id,
-        &thread_id,
-        "const fs=require('fs'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 220));",
-    )
-    .await;
+    let eof_marker = gemini_dir.path().join("reclaim-eof.flag");
+    let release_marker = gemini_dir.path().join("reclaim-release.flag");
+    let _release_guard = ReleaseSignalOnDrop(release_marker.clone());
+    // 模拟真实 agy acp：持有 conversations/<id>.db 句柄，响应 session/close RPC 后接收 stdin EOF 并写就绪信号文件，
+    // 等待测试主协程完成关闭窗口采样并写入放行信号文件后再关闭句柄并退出，彻底消除固定 220ms 退出与 RPC 超时竞态。
+    let script = build_eof_gated_db_holder_script(&eof_marker, &release_marker);
+    let runtime =
+        spawn_db_holding_runtime(&service, &gemini_root, native_id, &thread_id, &script).await;
 
     let policy = ReclaimPolicy {
         idle_after: Duration::ZERO,
-        graceful_wait: Duration::from_secs(3),
+        graceful_wait: Duration::from_secs(10),
         ..ReclaimPolicy::default()
     };
     let reclaim_service = service.clone();
     let reclaim_task = tokio::spawn(async move { reclaim_service.reclaim_runtimes(&policy).await });
 
-    // 在整个关闭窗口内高频并发查询 detail / sidebar / external_occupancy_for：
-    // 即使 runtimes 已摘除且 client.is_live() 已变为 false，自身关闭租约仍须保证绝不误报 externalWriter=true；
-    // 同时无豁免的维护核对（exempt_thread_id = None）仍须保持 Occupied（Fail-Closed）。
-    let mut saw_detached_closing_window = false;
-    while !reclaim_task.is_finished() {
-        let detached = !service.runtimes.lock().await.contains_key(&thread_id);
-        if detached {
-            saw_detached_closing_window = true;
-            assert_eq!(
-                service
-                    .external_occupancy_for(None, &conv.config, native_id)
-                    .await,
-                super::super::ExternalOccupancy::Occupied,
-                "关闭窗口内无豁免的维护核对仍须 Fail-Closed 视为占用"
+    // 1) 确定性等待子进程收到 stdin EOF：此时会话已从 runtimes 摘除、is_live()=false 且关闭租约生效，
+    //    同时子进程仍被 release_marker 门控保持存活并握持 .db 句柄。
+    wait_for_marker_file(
+        &eof_marker,
+        Duration::from_secs(5),
+        "子进程应在超时前收到 stdin EOF 并进入关闭等待窗口",
+        || {
+            assert!(
+                !reclaim_task.is_finished(),
+                "未收到子进程退出信号前 reclaim_runtimes 不得提前结束"
             );
-        }
-        let detail = service.detail_authorized(&thread_id, None).await.unwrap();
-        assert_eq!(
-            detail["thread"]["externalWriter"], false,
-            "空闲回收关闭窗口内 detail_authorized 不得把自身退出中的 agy 误判为外部占用"
-        );
-        assert_eq!(
-            sidebar_external_writer(&service, &inst_id, &thread_id).await,
-            false,
-            "空闲回收关闭窗口内 merge_sidebar_instances 不得把自身退出中的 agy 误判为外部占用"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert_eq!(reclaim_task.await.unwrap(), 1);
+        },
+    )
+    .await;
+
+    // 2) 在确定的关闭窗口内校验 detail / sidebar / external_occupancy_for：
+    //    即使 runtimes 已摘除且 client.is_live() 已变为 false，自身关闭租约仍须保证绝不误报 externalWriter=true；
+    //    同时无豁免的维护核对（exempt_thread_id = None）仍须保持 Occupied（Fail-Closed）。
     assert!(
-        saw_detached_closing_window,
-        "测试应实际观测到已从 runtimes 摘除但子进程尚未退出的关闭窗口"
+        !reclaim_task.is_finished(),
+        "放行子进程退出前 reclaim_runtimes 必须停留在关闭等待窗口"
+    );
+    assert!(
+        !service.runtimes.lock().await.contains_key(&thread_id),
+        "关闭窗口内会话应已从 runtimes 摘除"
+    );
+    assert!(
+        !runtime.client.is_live(),
+        "进入优雅关闭窗口后 client.is_live() 应已变为 false"
+    );
+    assert_eq!(
+        service
+            .external_occupancy_for(None, &conv.config, native_id)
+            .await,
+        super::super::ExternalOccupancy::Occupied,
+        "关闭窗口内无豁免的维护核对仍须 Fail-Closed 视为占用"
+    );
+    let detail = service.detail_authorized(&thread_id, None).await.unwrap();
+    assert_eq!(
+        detail["thread"]["externalWriter"], false,
+        "空闲回收关闭窗口内 detail_authorized 不得把自身退出中的 agy 误判为外部占用"
+    );
+    assert_eq!(
+        sidebar_external_writer(&service, &inst_id, &thread_id).await,
+        false,
+        "空闲回收关闭窗口内 merge_sidebar_instances 不得把自身退出中的 agy 误判为外部占用"
+    );
+
+    // 3) 采样完成后放行子进程落盘退出，等待回收任务彻底结束。
+    std::fs::write(&release_marker, b"release").unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reclaim_task)
+            .await
+            .expect("放行退出信号后回收任务应在超时前完成")
+            .unwrap(),
+        1
+    );
+    assert!(
+        runtime.client.has_exited(),
+        "回收任务返回后子进程必须已彻底完成 OS 退出"
     );
 
     // 回收彻底退出后：无外部占用时为 false；一旦外部真实锁住 presence/<id>.lock，立刻检出 true 并写诊断日志。
@@ -822,19 +896,19 @@ async fn sidebar_wsl_occupancy_cache_serves_fresh_entry_and_invalidates_on_epoch
 
 #[tokio::test]
 async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
-    let (_dir, service, _gemini_dir, gemini_root, _presence_dir, _convs_dir) =
+    let (_dir, service, gemini_dir, gemini_root, _presence_dir, _convs_dir) =
         setup_detached_reclaim_gemini(false, true).await;
 
     let native_id = "cancel-close-native";
     let (thread_id, _conv, inst_id) = insert_local_test_conversation(&service, native_id).await;
-    let runtime = spawn_db_holding_runtime(
-        &service,
-        &gemini_root,
-        native_id,
-        &thread_id,
-        "const fs=require('fs'), rl=require('readline'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 200));",
-    )
-    .await;
+    let eof_marker = gemini_dir.path().join("cancel-close-eof.flag");
+    let release_marker = gemini_dir.path().join("cancel-close-release.flag");
+    let _release_guard = ReleaseSignalOnDrop(release_marker.clone());
+    // 用双标记文件门控子进程退出时机：收到 stdin EOF 后先落盘 eofFlag 并保持 .db 句柄打开，
+    // 待测试确认外层 JoinHandle 丢弃后仍持有自身关闭租约且 externalWriter==false，再写入 releaseFlag 放行退出。
+    let script = build_eof_gated_db_holder_script(&eof_marker, &release_marker);
+    let runtime =
+        spawn_db_holding_runtime(&service, &gemini_root, native_id, &thread_id, &script).await;
 
     let (rt, lease) = {
         let mut runtimes = service.runtimes.lock().await;
@@ -848,17 +922,43 @@ async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
             )
             .unwrap()
     };
-    // 启动不可取消关闭任务，并在 10ms 后故意丢弃外层 JoinHandle（模拟 HTTP 断连取消 Future）
+    // 启动不可取消关闭任务，并立即丢弃外层 JoinHandle（模拟 HTTP 断连取消 Future）
     let handle = super::super::spawn_close_runtime_with_lease(
         service.acp_pool.clone(),
         rt,
         lease,
-        super::super::CloseRuntimeMode::SessionCloseThenGraceful(Duration::from_secs(3)),
+        super::super::CloseRuntimeMode::SessionCloseThenGraceful(Duration::from_secs(10)),
     );
-    tokio::time::sleep(Duration::from_millis(10)).await;
     drop(handle);
 
-    // 外层 Future 已取消：在子进程尚未退完的窗口内仍须持续豁免，且后台任务最终必完成退出并释放租约与文件句柄。
+    // 1) 确定性等待后台关闭任务触发子进程 stdin EOF，此时子进程仍受 releaseFlag 门控并握持 .db 句柄。
+    wait_for_marker_file(
+        &eof_marker,
+        Duration::from_secs(5),
+        "丢弃外层 JoinHandle 后后台关闭任务应在超时前关闭子进程 stdin",
+        || {},
+    )
+    .await;
+    #[cfg(windows)]
+    assert!(
+        super::super::local_store::is_local_session_occupied(&gemini_root, native_id),
+        "放行退出前子进程必须仍握持 .db 句柄，确保关闭中豁免校验实际发生"
+    );
+    assert_eq!(
+        service
+            .owned_sessions
+            .check(Some(&thread_id), &inst_id, native_id),
+        super::super::OwnedSessionCheck::OwnedByExempt,
+        "放行退出前后台关闭任务必须继续持有自身关闭租约"
+    );
+    assert_eq!(
+        service.detail_authorized(&thread_id, None).await.unwrap()["thread"]["externalWriter"],
+        false,
+        "外层关闭 Future 被取消后，子进程退出前必须持续豁免不误报 externalWriter=true"
+    );
+
+    // 2) 放行子进程退出，并沿用确定性轮询等待后台关闭任务彻底释放租约与文件句柄。
+    std::fs::write(&release_marker, b"release").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     loop {
         assert_eq!(
@@ -883,6 +983,13 @@ async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
     }
 }
 
+async fn setup_clean_shared_host_service() -> (tempfile::TempDir, Arc<Antigravity>) {
+    let (dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    initial_rt.client.close().await;
+    service.runtimes.lock().await.clear();
+    (dir, service)
+}
+
 /// 启动一个支持响应 `session/close` 且在 stdin 关闭后正常退出的共享多路复用测试宿主，
 /// 并将其与指定会话列表挂载进 `service.acp_pool` 和 `service.runtimes`。
 async fn spawn_shared_host_with_sessions(
@@ -893,16 +1000,10 @@ async fn spawn_shared_host_with_sessions(
     Arc<super::super::acp_pool::AcpHost>,
     Vec<(String, Arc<ActiveRuntime>)>,
 ) {
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            "const rl=require('readline'); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => process.exit(0));",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let command = build_node_piped_command(&[
+        "-e",
+        "const rl=require('readline'); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => process.exit(0));",
+    ]);
     let client = AcpClient::spawn_command_multiplexed(command).await.unwrap();
     let base_conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
     let host_key = super::super::acp_pool::HostKey::new(&base_conv.config, cwd, false, None, None);
@@ -977,10 +1078,7 @@ async fn spawn_shared_host_with_sessions(
 #[tokio::test]
 async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_busy_sibling_and_closes_empty_host()
  {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-    initial_rt.client.close().await;
-    service.runtimes.lock().await.clear();
-
+    let (_dir, service) = setup_clean_shared_host_service().await;
     let (host, rts) = spawn_shared_host_with_sessions(
         &service,
         "e:\\shared-reclaim-proj",
@@ -1042,10 +1140,7 @@ async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_bus
 
 #[tokio::test]
 async fn shared_host_pinned_background_command_drains_host_and_draining_empty_closes_immediately() {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-    initial_rt.client.close().await;
-    service.runtimes.lock().await.clear();
-
+    let (_dir, service) = setup_clean_shared_host_service().await;
     let (host, rts) = spawn_shared_host_with_sessions(
         &service,
         "e:\\shared-pinned-proj",

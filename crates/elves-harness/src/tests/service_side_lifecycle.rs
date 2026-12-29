@@ -799,7 +799,24 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     age_and_release_idle_sides(&authorization, &id, 10801).await;
     send_message_ok(&authorization, &id, "队列保留", Some("idle-queued")).await;
     stop_thread_ok(&authorization, &id).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = read_thread_ok(&authorization, &id).await;
+            let queue = read_queue_ok(&authorization, &id).await;
+            let inactive = detail["thread"]["priority"]["active"] == false
+                && detail["thread"]["status"]["type"] == "idle";
+            let paused = queue["queuedMessages"]
+                .as_array()
+                .and_then(|list| list.first())
+                .is_some_and(|msg| !msg["pausedReason"].is_null());
+            if inactive && paused {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("停止侧边任务后应在超时内进入非活跃态且队列标已暂停");
     age_and_release_idle_sides(&authorization, &id, 10801).await;
     assert!(
         !has_engine_method(directory.path(), "thread/unsubscribe", None),
@@ -824,6 +841,17 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     let mut policy = json!({"readOverrides":{}});
     policy["readOverrides"][&id] = json!({"status":{"type":"unknown"}});
     write_side_policy(directory.path(), &policy);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = read_thread_ok(&authorization, &id).await;
+            if detail["thread"]["status"]["type"] == "unknown" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("未知状态事件应在超时内写入侧边会话视图");
     age_and_release_idle_sides(&authorization, &id, 10801).await;
     assert!(!has_engine_method(
         directory.path(),
@@ -842,7 +870,26 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
         ]}))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = read_thread_ok(&authorization, &id).await;
+            let is_idle = detail["thread"]["status"]["type"] == "idle";
+            let has_idle_question = detail["thread"]["requests"].as_array().is_some_and(|reqs| {
+                reqs.iter().any(|req| {
+                    req["method"] == "item/tool/requestUserInput"
+                        && req["params"]["questions"]
+                            .as_array()
+                            .is_some_and(|qs| qs.iter().any(|q| q["id"] == "idle-question"))
+                })
+            });
+            if is_idle && has_idle_question {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("idle 态与待处理问答 idle-question 应在超时内同步到侧边会话视图");
     age_and_release_idle_sides(&authorization, &id, 10801).await;
     assert!(!has_engine_method(
         directory.path(),

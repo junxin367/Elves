@@ -676,27 +676,42 @@ test("检查点身份增量按 requestId 补齐，乱序与后续身份变化仍
 });
 
 function createMemoryStorage(initial = {}) {
-  const map = new Map(Object.entries(initial));
+  const records = new Map(Object.entries(initial));
   return {
-    records: map,
+    records,
     get length() {
-      return map.size;
+      return records.size;
     },
-    key(index) {
-      return [...map.keys()][index] ?? null;
-    },
-    getItem(key) {
-      return map.has(key) ? map.get(key) : null;
-    },
-    setItem(key, value) {
-      map.set(String(key), String(value));
-    },
-    removeItem(key) {
-      map.delete(String(key));
-    },
-    clear() {
-      map.clear();
-    },
+    key: index => [...records.keys()][index] ?? null,
+    getItem: key => (records.has(key) ? records.get(key) : null),
+    setItem: (key, value) => records.set(String(key), String(value)),
+    removeItem: key => records.delete(String(key)),
+    clear: () => records.clear(),
+  };
+}
+
+function createStubPromptModuleForTiming({ view, isComposing, buildDocFromParts = () => ({}), extractStateFromDoc, extraMethods = {} }) {
+  const noop = () => {};
+  return {
+    mountProseMirrorPrompt: () => ({
+      view,
+      ...(isComposing ? { isComposing } : {}),
+      getDisabled: () => false,
+      setDisabled: noop,
+      syncEditable: noop,
+      resetState: noop,
+      undo: () => false,
+      redo: () => false,
+      closeHistoryGroup: noop,
+      destroy: noop,
+    }),
+    buildDocFromParts,
+    extractStateFromDoc: extractStateFromDoc ?? (() => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null })),
+    insertPmSkillAtSlash: () => null,
+    insertPmFileMentionAtCaret: () => null,
+    insertPmInlineQuoteAtCaret: () => null,
+    removePmInlineQuoteById: () => false,
+    ...extraMethods,
   };
 }
 
@@ -936,6 +951,36 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
       newChat: {},
       notifications: { enabled: false, approval: false, question: false, completed: false, failed: false },
     };
+    const waitForNotificationsReady = (ctrl, timeoutMs = 2000) => {
+      if (ctrl.getSnapshot().notificationsReady) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          unsub();
+          reject(new Error(`等待共享设置旧配置迁移落定超时（${timeoutMs}ms）`));
+        }, timeoutMs);
+        const unsub = ctrl.subscribe(() => {
+          if (ctrl.getSnapshot().notificationsReady) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+    };
+    const migratedKey = `elves-legacy-settings-migrated:${scope}`;
+    const origSetItem = localDisk.setItem.bind(localDisk);
+    let resolveMigratedWrite = null;
+    const migratedWriteDone = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("等待 elves-legacy-settings-migrated 标记落盘超时（2000ms）")), 2000);
+      resolveMigratedWrite = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    localDisk.setItem = (key, value) => {
+      origSetItem(key, value);
+      if (key === migratedKey && value === "1") resolveMigratedWrite?.();
+    };
     const shared = sharedMod.createSharedSettingsController({
       transport: createFakeReaderTransport(async (reqPath, opts) => {
         if (reqPath === "/api/settings/shared" && opts.method === "POST") {
@@ -959,12 +1004,13 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
       storage: localDisk,
     });
 
+    const firstMigrationReady = waitForNotificationsReady(shared);
     shared.applySessionSnapshot({
       scope,
       snapshot: { revision: 1, epoch: "ep-1", instanceRevision: 1, settings: baseSharedSettings, stored: {} },
       supported: true,
     });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await Promise.all([migratedWriteDone, firstMigrationReady]);
 
     assert.equal(posts.length, 1, "首次连接未迁移作用域必须发起 1 次 initialize 迁移");
     assert.equal(posts[0].operation, "initialize");
@@ -972,7 +1018,7 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
       "claude:wsl:us": { model: "claude-sonnet-4", reasoningEffort: "high", permissionMode: "acceptEdits" },
       "codex:local": { model: "gpt-5-codex" },
     });
-    assert.equal(localDisk.getItem(`elves-legacy-settings-migrated:${scope}`), "1", "迁移完成后必须写入 elves-legacy-settings-migrated 标记");
+    assert.equal(localDisk.getItem(migratedKey), "1", "迁移完成后必须写入 elves-legacy-settings-migrated 标记");
 
     // 已迁移标记存在时，再次新建控制器连接同 scope 不得重复发送 initialize
     const posts2 = [];
@@ -986,12 +1032,15 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
       isSupported: () => true,
       storage: localDisk,
     });
+    const secondMigrationReady = waitForNotificationsReady(shared2);
     shared2.applySessionSnapshot({
       scope,
       snapshot: { revision: 2, epoch: "ep-1", instanceRevision: 1, settings: baseSharedSettings, stored: {} },
       supported: true,
     });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await secondMigrationReady;
+    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(posts2.length, 0, "已有 elves-legacy-settings-migrated=1 时不得重复扫描迁移");
   }
 });
@@ -1095,7 +1144,37 @@ test("LP-0335：正文文件打开方式支持 defaultApp 规格、校验文件�
     const requests = [];
     const sessionDisk = createMemoryStorage();
     const localDisk = createMemoryStorage({ "existing-workspace-preference": "vscode" });
+    const localDiskWrites = [];
+    const trackedLocalStorage = {
+      get length() {
+        return localDisk.length;
+      },
+      key: idx => localDisk.key(idx),
+      getItem: key => localDisk.getItem(key),
+      setItem: (key, value) => {
+        localDiskWrites.push({ op: "set", key: String(key), value: String(value) });
+        localDisk.setItem(key, value);
+      },
+      removeItem: key => {
+        localDiskWrites.push({ op: "remove", key: String(key) });
+        localDisk.removeItem(key);
+      },
+      clear: () => {
+        localDiskWrites.push({ op: "clear" });
+        localDisk.clear();
+      },
+    };
+    const prevLocalDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "localStorage", { value: trackedLocalStorage, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { ...(typeof globalThis.window === "object" && globalThis.window ? globalThis.window : {}), localStorage: trackedLocalStorage },
+      configurable: true,
+      writable: true,
+    });
+
     let returnMismatchedPath = false;
+    let inFlightSessionKeys = [];
     const reader = readerMod.createReaderController({
       transport: createFakeReaderTransport(async (reqPath, opts) => {
         requests.push({ path: reqPath, body: structuredClone(opts.body), idempotencyKey: opts.idempotencyKey });
@@ -1114,6 +1193,8 @@ test("LP-0335：正文文件打开方式支持 defaultApp 规格、校验文件�
             ],
           };
         }
+        // 在途校验：发起 open-in 请求期间，sessionStorage 必须已落盘文件级待确认回执键
+        inFlightSessionKeys = [...sessionDisk.records.entries()];
         return { state: "completed", result: { target: opts.body.target, root: "E:\\repo\\packages\\client", path: opts.body.path } };
       }),
       sessionStorage: sessionDisk,
@@ -1121,24 +1202,45 @@ test("LP-0335：正文文件打开方式支持 defaultApp 规格、校验文件�
       randomId: () => "file-request",
     });
 
-    const identity = { scopeKey: "thread:main", threadId: "main" };
-    const loaded = await reader.loadOpenInTargets(identity, "src/app.ts");
-    assert.deepEqual(
-      loaded.targets.map(target => target.target),
-      ["vscode", "defaultApp", "fileManager"],
-    );
-    assert.equal(loaded.targets[1].label, "Default app");
+    try {
+      const identity = { scopeKey: "thread:main", threadId: "main" };
+      const loaded = await reader.loadOpenInTargets(identity, "src/app.ts");
+      assert.deepEqual(
+        loaded.targets.map(target => target.target),
+        ["vscode", "defaultApp", "fileManager"],
+      );
+      assert.equal(loaded.targets[1].label, "Default app");
+      const cachedTargets = reader.peekOpenInTargets(identity, "src/app.ts");
+      assert.deepEqual(
+        cachedTargets?.targets.map(target => target.target),
+        ["vscode", "defaultApp", "fileManager"],
+        "读取正文文件打开方式后应写入真实短缓存并保留 defaultApp 顺序",
+      );
 
-    await reader.openInApplication(identity, "defaultApp", { path: "src/app.ts" });
-    assert.equal(requests.length, 2);
-    assert.ok(requests.every(req => req.body.threadId === "main" && req.body.path === "src/app.ts"));
-    assert.equal(requests[1].body.target, "defaultApp");
-    assert.equal(localDisk.records.size, 1, "正文文件打开不得改写工作区首选程序");
-    assert.equal(sessionDisk.records.size, 0, "打开完成后清除待确认请求");
+      await reader.openInApplication(identity, "defaultApp", { path: "src/app.ts" });
+      assert.equal(requests.length, 2);
+      assert.ok(requests.every(req => req.body.threadId === "main" && req.body.path === "src/app.ts"));
+      assert.equal(requests[1].body.target, "defaultApp");
+      assert.equal(inFlightSessionKeys.length, 1, "openInApplication 请求在途时必须先将文件级回执写入 sessionStorage");
+      assert.ok(
+        inFlightSessionKeys[0][0].startsWith(readerMod.OPEN_IN_REQUEST_STORAGE_PREFIX) &&
+          inFlightSessionKeys[0][0].includes("src/app.ts") &&
+          inFlightSessionKeys[0][1] === "file-request",
+        "文件级回执键必须绑定目标文件路径与请求 ID",
+      );
+      assert.equal(localDiskWrites.length, 0, "正文文件打开过程不得向全局 localStorage 写入或改写工作区首选程序");
+      assert.equal(localDisk.records.get("existing-workspace-preference"), "vscode", "原有工作区首选程序记录必须原样保留");
+      assert.equal(sessionDisk.records.size, 0, "打开完成后清除待确认请求");
 
-    returnMismatchedPath = true;
-    await assert.rejects(reader.loadOpenInTargets(identity, "src/app.ts", { force: true }), /所选文件不一致/);
-    reader.dispose();
+      returnMismatchedPath = true;
+      await assert.rejects(reader.loadOpenInTargets(identity, "src/app.ts", { force: true }), /所选文件不一致/);
+    } finally {
+      reader.dispose();
+      if (prevLocalDesc) Object.defineProperty(globalThis, "localStorage", prevLocalDesc);
+      else delete globalThis.localStorage;
+      if (prevWindowDesc) Object.defineProperty(globalThis, "window", prevWindowDesc);
+      else delete globalThis.window;
+    }
   }
 
   // 3) 搬运 03-files-subagents-filters.case.mjs:5177-5207：正文不同文件的打开回执分别保留，结果未知不自动重发或回退工作区
@@ -1564,30 +1666,22 @@ test("LP-0471：撤销重做不强滚底、粘贴解析行内芯片与上限提�
       blur() {},
     };
     const pastedCalls = [];
-    const fakePmModule = {
-      mountProseMirrorPrompt: () => ({
-        view: {
-          state: { doc: { content: { size: 2 }, descendants() {} }, selection: { from: 1, to: 1, empty: true } },
-          isDestroyed: false,
-          focus() {},
-          destroy() {},
-        },
-        getDisabled: () => false,
-        setDisabled() {},
-        syncEditable() {},
-        resetState() {},
-        undo: () => false,
-        redo: () => false,
-        closeHistoryGroup() {},
+    const fakePmModule = createStubPromptModuleForTiming({
+      view: {
+        state: { doc: { content: { size: 2 }, descendants() {} }, selection: { from: 1, to: 1, empty: true } },
+        isDestroyed: false,
+        focus() {},
         destroy() {},
-      }),
+      },
       buildDocFromParts: pmPromptMod.buildDocFromParts,
       extractStateFromDoc: pmPromptMod.extractStateFromDoc,
-      pastePmCodexSkills: (_el, parsed, knownById) => {
-        pastedCalls.push({ kind: "skill", parsed, knownSize: knownById.size });
-        return { handled: true, inserted: 1, duplicateCount: 0, overflowed: false, skippedOnly: false };
+      extraMethods: {
+        pastePmCodexSkills: (_el, parsed, knownById) => {
+          pastedCalls.push({ kind: "skill", parsed, knownSize: knownById.size });
+          return { handled: true, inserted: 1, duplicateCount: 0, overflowed: false, skippedOnly: false };
+        },
       },
-    };
+    });
     const bridge = bridgeMod.createProseMirrorPromptBridge(fakePmModule);
     const editorHandle = bridge.createPromptEditor({
       element: fakeHost,
@@ -1853,7 +1947,7 @@ test("LP-0499：真实无头 Chromium 验收上下文气泡悬停/聚焦/点击�
     { default: http },
     { default: reactPlugin },
     { build: viteBuild },
-    { launchHeadlessBrowser },
+    { launchHeadlessBrowser, waitForPageCondition },
     { findHeadlessBrowserExecutable },
     { serveHarnessStaticAsset },
   ] = await Promise.all([
@@ -1915,6 +2009,56 @@ createRoot(document.getElementById("root")!).render(
   <title>Context Ring Test</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/app/workspace-islands.css">
+  <script>
+    (() => {
+      const nativeSetTimeout = window.setTimeout.bind(window);
+      const nativeClearTimeout = window.clearTimeout.bind(window);
+      let virtualNow = 0;
+      let nextId = 100000;
+      const entries = new Map();
+      window.setTimeout = function patchedSetTimeout(fn, delay = 0, ...args) {
+        const ms = Number(delay) || 0;
+        if (typeof fn !== "function" || ms < 50) {
+          return nativeSetTimeout(fn, delay, ...args);
+        }
+        const id = ++nextId;
+        entries.set(id, { id, fn, args, delay: ms, fireAt: virtualNow + ms });
+        return id;
+      };
+      window.clearTimeout = function patchedClearTimeout(id) {
+        if (entries.delete(id)) return;
+        nativeClearTimeout(id);
+      };
+      window.__timerControl = {
+        hasDelay(delay) {
+          for (const item of entries.values()) {
+            if (item.delay === delay) return true;
+          }
+          return false;
+        },
+        pendingDelays() {
+          return [...entries.values()].map(item => item.delay);
+        },
+        advance(ms) {
+          const target = virtualNow + Math.max(0, Number(ms) || 0);
+          while (true) {
+            let next = null;
+            for (const item of entries.values()) {
+              if (item.fireAt <= target && (!next || item.fireAt < next.fireAt || (item.fireAt === next.fireAt && item.id < next.id))) {
+                next = item;
+              }
+            }
+            if (!next) break;
+            entries.delete(next.id);
+            virtualNow = next.fireAt;
+            next.fn(...next.args);
+          }
+          virtualNow = target;
+          return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        },
+      };
+    })();
+  </script>
 </head>
 <body>
   <div id="root"></div>
@@ -1968,8 +2112,23 @@ createRoot(document.getElementById("root")!).render(
     browser = await launchHeadlessBrowser(exePath, { width: 1000, height: 700, prefix: "elves-context-ring-" });
     const cdp = browser.cdp;
     await cdp.navigateAndWaitLoad(`http://127.0.0.1:${port}/`);
-    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    await sleep(250);
+    await waitForPageCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-role="context-usage-ring"]') && document.querySelector("#prompt") && document.querySelector("#blank"))`,
+      { timeoutMs: 7000 },
+    );
+    const waitForFrames = () => cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const advanceTimers = ms => cdp.eval(`window.__timerControl.advance(${Number(ms)})`);
+    const waitForOpen = () =>
+      waitForPageCondition(
+        cdp,
+        `(() => {
+          const p = document.querySelector('[data-role="context-usage-popover"]');
+          return Boolean(p && !p.hasAttribute("data-ending-style"));
+        })()`,
+        { timeoutMs: 5000 },
+      );
+    const waitForClosed = () => waitForPageCondition(cdp, `!document.querySelector('[data-role="context-usage-popover"]')`, { timeoutMs: 5000 });
     const box = sel =>
       cdp.eval(
         `(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
@@ -2005,97 +2164,112 @@ createRoot(document.getElementById("root")!).render(
     const blank = await box("#blank");
     const reset = async () => {
       await click(prompt.x, prompt.y);
-      await sleep(300);
       await move(10, 10);
-      await sleep(150);
+      await advanceTimers(500);
+      await waitForClosed();
+      await waitForPageCondition(cdp, `document.activeElement?.id === "prompt"`, { timeoutMs: 5000 });
     };
 
     // 1) 悬停打开（不抢 #prompt 焦点）后点击圆环必须转为固定，移出不关闭，再次点击关闭
     await reset();
     await move(ring.x, ring.y);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(299);
+    assert.equal((await readState()).present, false, "悬停未满 300ms 前不得提前弹出气泡");
+    await advanceTimers(1);
+    await waitForOpen();
     let state = await readState();
     assert.equal(state.present, true);
     assert.equal(state.active, "prompt", "悬停打开不得抢走 #prompt 焦点");
     await click(ring.x, ring.y);
-    await sleep(300);
+    await advanceTimers(300);
     state = await readState();
     assert.equal(state.present, true, "悬停打开后点击圆环必须转为固定，不得淡出关闭");
     assert.equal(state.ending, false);
     assert.equal(state.active, "prompt", "点击固定不得抢走 #prompt 焦点");
     await move(10, 10);
-    await sleep(400);
+    await advanceTimers(400);
     state = await readState();
     assert.equal(state.present, true, "固定态移开鼠标不得自动关闭");
     await click(ring.x, ring.y);
-    await sleep(300);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false, "固定态再次点击圆环必须关闭");
 
     // 2) 悬停移出宽限期内点击圆环仍必须固定，点击外部关闭
     await reset();
     await move(ring.x, ring.y);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(300);
+    await waitForOpen();
     await move(10, 10);
-    await sleep(40);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(120)`, { timeoutMs: 5000 });
+    await advanceTimers(40);
     await click(ring.x, ring.y);
-    await sleep(300);
+    await advanceTimers(300);
     state = await readState();
     assert.equal(state.present, true, "移出宽限期内点击圆环必须固定");
+    assert.equal(state.ending, false);
     await click(blank.x, blank.y);
-    await sleep(300);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false, "点击外部必须关闭固定气泡");
 
     // 3) 键盘聚焦即时打开且焦点留在圆环上；Enter 固定、移开不关、再按 Enter 关闭；鼠标点击亦可固定
     await move(10, 10);
     await cdp.eval(`document.documentElement.dataset.inputModality = "keyboard"; document.querySelector('[data-role="context-usage-ring"]').focus();`);
-    await sleep(100);
+    await waitForOpen();
     state = await readState();
     assert.equal(state.present, true);
     assert.equal(state.active, "context-usage-ring", "键盘聚焦打开时焦点必须留在触发器上");
     await pressKey("Enter", "Enter", 13, "\r");
-    await sleep(250);
+    await advanceTimers(250);
     state = await readState();
     assert.equal(state.present, true, "键盘聚焦打开后按 Enter 必须转为固定");
+    assert.equal(state.ending, false);
     assert.equal(state.active, "context-usage-ring");
     await pressKey("Enter", "Enter", 13, "\r");
-    await sleep(300);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false, "固定态再按 Enter 必须关闭");
-    await cdp.eval(`document.documentElement.dataset.inputModality = "keyboard"; document.querySelector('[data-role="context-usage-ring"]').focus();`);
-    await sleep(100);
+    await cdp.eval(
+      `document.activeElement?.blur(); document.documentElement.dataset.inputModality = "keyboard"; document.querySelector('[data-role="context-usage-ring"]').focus();`,
+    );
+    await waitForOpen();
     await click(ring.x, ring.y);
-    await sleep(300);
+    await advanceTimers(300);
     state = await readState();
     assert.equal(state.present, true, "键盘聚焦打开后鼠标点击必须转为固定");
+    assert.equal(state.ending, false);
     await move(10, 10);
-    await sleep(400);
+    await advanceTimers(400);
     assert.equal((await readState()).present, true);
 
     // 4) 快速点击固定后按 Esc 关闭且焦点留在 #prompt
     await reset();
     await move(ring.x, ring.y);
-    await sleep(50);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(50);
     await click(ring.x, ring.y);
-    await sleep(100);
+    await waitForOpen();
     assert.equal((await readState()).active, "prompt");
     const pop = await box('[data-role="context-usage-popover"]');
     await click(pop.x, pop.y);
-    await sleep(100);
+    await waitForFrames();
     await move(10, 10);
-    await sleep(400);
+    await advanceTimers(400);
     assert.equal((await readState()).present, true, "固定态点击气泡内容并移开后不得关闭");
     await pressKey("Escape", "Escape", 27);
-    await sleep(300);
+    await waitForClosed();
     assert.equal((await readState()).present, false, "Esc 必须关闭气泡");
     await reset();
     await move(ring.x, ring.y);
-    await sleep(50);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(50);
     await click(ring.x, ring.y);
-    await sleep(100);
+    await waitForOpen();
     await pressKey("Escape", "Escape", 27);
-    await sleep(300);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false);
     assert.equal(state.active, "prompt", "Esc 关闭固定气泡后焦点应继续留在 #prompt");
@@ -2103,22 +2277,30 @@ createRoot(document.getElementById("root")!).render(
     // 5) 悬停打开 -> 移入气泡保持可见 -> 移出自动关闭；body 获焦时不强行回焦圆环
     await reset();
     await move(ring.x, ring.y);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(300);
+    await waitForOpen();
     const hoverPop = await box('[data-role="context-usage-popover"]');
     await move(hoverPop.x, hoverPop.y);
-    await sleep(200);
+    await advanceTimers(200);
     assert.equal((await readState()).present, true);
     await move(10, 10);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(120)`, { timeoutMs: 5000 });
+    await advanceTimers(120);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false, "未固定态离开气泡后必须自动关闭");
     assert.equal(state.active, "prompt");
     await cdp.eval("document.activeElement?.blur()");
     await move(ring.x, ring.y);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(300)`, { timeoutMs: 5000 });
+    await advanceTimers(300);
+    await waitForOpen();
     assert.equal((await readState()).active, "BODY", "body 获焦时悬停打开不得抢焦点");
     await move(10, 10);
-    await sleep(400);
+    await waitForPageCondition(cdp, `window.__timerControl.hasDelay(120)`, { timeoutMs: 5000 });
+    await advanceTimers(120);
+    await waitForClosed();
     state = await readState();
     assert.equal(state.present, false);
     assert.equal(state.active, "BODY", "body 获焦时悬停关闭不得回焦到圆环");
@@ -2185,28 +2367,16 @@ test("LP-0506：+ 菜单开启目标后选区落目标标签之后并同步 DOM 
     blur() {},
   };
   const bridge = bridgeMod.createProseMirrorPromptBridge({
-    promptModule: {
-      mountProseMirrorPrompt: () => ({
-        view: fakeView,
-        isComposing: () => ctrlComposing,
-        getDisabled: () => false,
-        setDisabled() {},
-        syncEditable() {},
-        resetState() {},
-        undo: () => false,
-        redo: () => false,
-        closeHistoryGroup() {},
-        destroy() {},
-      }),
+    promptModule: createStubPromptModuleForTiming({
+      view: fakeView,
+      isComposing: () => ctrlComposing,
       buildDocFromParts: () => fakeDoc,
       extractStateFromDoc: () => ({ text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: true, scheduledAtMs: null }),
-      plainOffsetToPmPos: (_doc, offset, afterTokens) => (afterTokens ? 2 + offset : 1 + offset),
-      clampInlinePos: (_doc, pos) => pos,
-      insertPmSkillAtSlash: () => null,
-      insertPmFileMentionAtCaret: () => null,
-      insertPmInlineQuoteAtCaret: () => null,
-      removePmInlineQuoteById: () => false,
-    },
+      extraMethods: {
+        plainOffsetToPmPos: (_doc, offset, afterTokens) => (afterTokens ? 2 + offset : 1 + offset),
+        clampInlinePos: (_doc, pos) => pos,
+      },
+    }),
   });
   const handle = bridge.createPromptEditor({
     element: hostEl,
@@ -2496,35 +2666,20 @@ test("LP-0531：focus/selectionchange 无需补空格恢复 / 与 @ 候选，且
     let caretPosInDoc = 4;
     const selectionEvents = [];
     const bridge = bridgeMod.createProseMirrorPromptBridge({
-      promptModule: {
-        mountProseMirrorPrompt: () => ({
-          view: {
-            isDestroyed: false,
-            state: {
-              doc: { content: { size: 10 }, textBetween: (_a, to) => "/cod".slice(0, to) },
-              get selection() {
-                return { from: caretPosInDoc, to: caretPosInDoc, empty: true };
-              },
+      promptModule: createStubPromptModuleForTiming({
+        view: {
+          isDestroyed: false,
+          state: {
+            doc: { content: { size: 10 }, textBetween: (_a, to) => "/cod".slice(0, to) },
+            get selection() {
+              return { from: caretPosInDoc, to: caretPosInDoc, empty: true };
             },
-            focus() {},
-            destroy() {},
           },
-          getDisabled: () => false,
-          setDisabled() {},
-          syncEditable() {},
-          resetState() {},
-          undo: () => false,
-          redo: () => false,
-          closeHistoryGroup() {},
+          focus() {},
           destroy() {},
-        }),
-        buildDocFromParts: () => ({}),
+        },
         extractStateFromDoc: () => ({ text: "/cod", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
-        insertPmSkillAtSlash: () => null,
-        insertPmFileMentionAtCaret: () => null,
-        insertPmInlineQuoteAtCaret: () => null,
-        removePmInlineQuoteById: () => false,
-      },
+      }),
     });
     const handle = bridge.createPromptEditor({
       element: fakeHostEl,
@@ -2566,57 +2721,44 @@ test("LP-0531：focus/selectionchange 无需补空格恢复 / 与 @ 候选，且
 
   // 2) + 菜单全禁用时同步禁用触发按钮（搬运 harness-core-primitives:2548-2549 & 07-ownership:3240-3249）
   assert.equal(typeof menusMod.isComposerAddMenuTriggerDisabled, "function", "ComposerToolbarMenus 必须导出 isComposerAddMenuTriggerDisabled");
-  const allDisabledHtml = renderToStaticMarkup(
-    React.createElement(menusMod.ComposerAddMenuButton, {
-      backend: "codex",
-      capabilities: {
-        canUseGoalAndSchedule: false,
-        canManageAttachments: true,
-        canSwitchModel: true,
-        canSwitchReasoningEffort: true,
-        canSwitchPermissionMode: true,
-        canUseSkills: true,
-        canSend: true,
-        readOnly: false,
-      },
-      disabled: false,
-      canCompact: true,
-      compactionDisabled: true,
-      goalSupported: true,
-      goalDisabledReason: "当前不可用",
-      localFilesSupported: true,
-      localFilesDisabled: true,
-      imagesDisabled: true,
-      onTriggerCompaction() {},
-      onToggleGoalMode() {},
-      onPickFilesAndFolders() {},
-      onPickImages() {},
-    }),
-  );
+  const renderAddMenuHtml = overrides =>
+    renderToStaticMarkup(
+      React.createElement(menusMod.ComposerAddMenuButton, {
+        backend: "codex",
+        capabilities: {
+          canUseGoalAndSchedule: false,
+          canManageAttachments: true,
+          canSwitchModel: true,
+          canSwitchReasoningEffort: true,
+          canSwitchPermissionMode: true,
+          canUseSkills: true,
+          canSend: true,
+          readOnly: false,
+        },
+        disabled: false,
+        canCompact: true,
+        compactionDisabled: true,
+        onPickImages() {},
+        ...overrides,
+      }),
+    );
+  const allDisabledHtml = renderAddMenuHtml({
+    goalSupported: true,
+    goalDisabledReason: "当前不可用",
+    localFilesSupported: true,
+    localFilesDisabled: true,
+    imagesDisabled: true,
+    onTriggerCompaction() {},
+    onToggleGoalMode() {},
+    onPickFilesAndFolders() {},
+  });
   assert.equal(/data-role="composer-attach-btn"[^>]*disabled=""/.test(allDisabledHtml), true, "全部菜单项禁用时 + 触发按钮本身必须同步置灰禁用");
 
-  const partialEnabledHtml = renderToStaticMarkup(
-    React.createElement(menusMod.ComposerAddMenuButton, {
-      backend: "codex",
-      capabilities: {
-        canUseGoalAndSchedule: false,
-        canManageAttachments: true,
-        canSwitchModel: true,
-        canSwitchReasoningEffort: true,
-        canSwitchPermissionMode: true,
-        canUseSkills: true,
-        canSend: true,
-        readOnly: false,
-      },
-      disabled: false,
-      canCompact: true,
-      compactionDisabled: true,
-      goalSupported: false,
-      localFilesSupported: false,
-      imagesDisabled: false,
-      onPickImages() {},
-    }),
-  );
+  const partialEnabledHtml = renderAddMenuHtml({
+    goalSupported: false,
+    localFilesSupported: false,
+    imagesDisabled: false,
+  });
   assert.equal(/data-role="composer-attach-btn"[^>]*disabled=""/.test(partialEnabledHtml), false, "存在可用菜单项时 + 触发按钮不得置灰");
 
   // 3) LP-0531 Wave 2 恢复：走生产路径 buildComposerAddMenuBaseProps，按 supportsScheduled 精确控制「定时发送」显隐与首位排序
@@ -2856,6 +2998,8 @@ function createFakePaneDom(threadId, { initialQueueIds = [] } = {}) {
 async function withPatchedTimingEnv({ desktop = false, android = false } = {}, fn) {
   const reports = [];
   const frames = [];
+  const pendingReportFetches = new Set();
+  const reportListeners = new Set();
   const origFetch = globalThis.fetch;
   const origLocation = globalThis.location;
   const origDoc = globalThis.document;
@@ -2873,23 +3017,61 @@ async function withPatchedTimingEnv({ desktop = false, android = false } = {}, f
   const flushFrames = () => {
     for (const cb of frames.splice(0)) cb(nowValue);
   };
-
-  globalThis.fetch = async (url, opts = {}) => {
-    const u = typeof url === "string" ? url : String(url);
-    if (u.includes("/api/diagnostics/send-timing")) {
-      reports.push(JSON.parse(String(opts.body || "{}")));
+  const waitForReport = (predicate, timeoutMs = 2000) => {
+    const existing = reports.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const onReport = entry => {
+        if (!predicate(entry)) return;
+        clearTimeout(timer);
+        reportListeners.delete(onReport);
+        resolve(entry);
+      };
+      const timer = setTimeout(() => {
+        reportListeners.delete(onReport);
+        reject(new Error(`等待 send-timing 上报超时（${timeoutMs}ms）；已收到 ${reports.length} 条`));
+      }, timeoutMs);
+      reportListeners.add(onReport);
+    });
+  };
+  const flushReports = async () => {
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    while (pendingReportFetches.size > 0) {
+      await Promise.allSettled([...pendingReportFetches]);
+      await Promise.resolve();
     }
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      async json() {
-        return { ok: true };
-      },
-      async text() {
-        return '{"ok":true}';
-      },
-    };
+    await new Promise(resolve => setImmediate(resolve));
+    while (pendingReportFetches.size > 0) {
+      await Promise.allSettled([...pendingReportFetches]);
+      await Promise.resolve();
+    }
+  };
+
+  globalThis.fetch = (url, opts = {}) => {
+    const u = typeof url === "string" ? url : String(url);
+    const reqPromise = (async () => {
+      if (u.includes("/api/diagnostics/send-timing")) {
+        const entry = JSON.parse(String(opts.body || "{}"));
+        reports.push(entry);
+        for (const listener of [...reportListeners]) listener(entry);
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async json() {
+          return { ok: true };
+        },
+        async text() {
+          return '{"ok":true}';
+        },
+      };
+    })();
+    if (u.includes("/api/diagnostics/send-timing")) {
+      pendingReportFetches.add(reqPromise);
+      reqPromise.finally(() => pendingReportFetches.delete(reqPromise));
+    }
+    return reqPromise;
   };
   globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
   globalThis.document = { visibilityState: "visible", querySelector: () => null };
@@ -2912,7 +3094,7 @@ async function withPatchedTimingEnv({ desktop = false, android = false } = {}, f
   }
 
   try {
-    return await fn({ reports, setNow, flushFrames });
+    return await fn({ reports, setNow, flushFrames, waitForReport, flushReports });
   } finally {
     globalThis.fetch = origFetch;
     if (origLocation === undefined) delete globalThis.location;
@@ -3134,7 +3316,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     { name: "web", env: { desktop: false, android: false }, expected: "web" },
   ]) {
     sendTimingMod.resetSendSubmitBlockedThrottle();
-    await withPatchedTimingEnv(surfaceCase.env, async ({ reports, setNow }) => {
+    await withPatchedTimingEnv(surfaceCase.env, async ({ reports, setNow, waitForReport, flushReports }) => {
       const tid = `t-515-${surfaceCase.name}`;
       const { sessionStore, threadLiveStore, receiptStore } = createTimingTestStores(storesMod, tid, { backend: "claude" });
       const composer = composerMod.createComposerController({
@@ -3183,8 +3365,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
         },
       });
       assert.equal(out.status, "completed");
-      await new Promise(resolve => setTimeout(resolve, 10));
-      const hit = reports.find(r => r.requestId === out.receiptId);
+      const hit = await waitForReport(r => r.requestId === out.receiptId);
       assert.ok(hit, `${surfaceCase.name} 端新建必须上报 send-timing`);
       assert.equal(hit.action, "create");
       assert.equal(hit.backend, "claude");
@@ -3214,9 +3395,9 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
         draft: { text: "取消内容" },
       });
       assert.equal(cancelled.status, "cancelled");
-      await new Promise(resolve => setTimeout(resolve, 10));
+      const blockedHit = await waitForReport(r => r.event === "client_blocked" && r.reasonCode === "project_trust_cancelled");
+      await flushReports();
       assert.equal(reports.filter(r => r.event !== "client_blocked").length, timingCountBefore, "信任确认取消时不得上报耗时 send-timing");
-      const blockedHit = reports.find(r => r.event === "client_blocked" && r.reasonCode === "project_trust_cancelled");
       assert.ok(blockedHit, "信任确认取消时须上报 client_blocked 原因");
       assert.equal(blockedHit.silent, true);
       assert.ok(!JSON.stringify(blockedHit).includes("取消内容"));
@@ -3224,7 +3405,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
   }
 
   // 2) setGoal、失败 errorCode、授权变更 aborted、以及 approvalController steerQueued 的 requestMs
-  await withPatchedTimingEnv({}, async ({ reports, setNow }) => {
+  await withPatchedTimingEnv({}, async ({ reports, setNow, waitForReport, flushReports }) => {
     const tid = "t-515-goal";
     const { sessionStore, threadLiveStore, receiptStore } = createTimingTestStores(storesMod, tid, {
       backend: "codex",
@@ -3251,16 +3432,14 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     setNow(40_000);
     const goalOut = await composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "完成重构", goalMode: true } });
     assert.equal(goalOut.action, "setGoal");
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const goalReport = reports.find(r => r.requestId === goalOut.receiptId);
+    const goalReport = await waitForReport(r => r.requestId === goalOut.receiptId);
     assert.ok(goalReport && goalReport.action === "setGoal" && goalReport.outcome === "completed");
 
     mode = "fail";
     setNow(41_000);
     const failOut = await composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "触发失败" } });
     assert.equal(failOut.status, "failed");
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const failReport = reports.find(r => r.requestId === failOut.receiptId);
+    const failReport = await waitForReport(r => r.requestId === failOut.receiptId);
     assert.ok(failReport, "失败请求仍须上报 send-timing");
     assert.equal(failReport.outcome, "failed");
     assert.equal(failReport.errorCode, 400);
@@ -3271,7 +3450,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     setNow(42_000);
     const abortOut = await composer.submitMessage({ creating: false, threadId: tid, backend: "codex", draft: { text: "授权变更" } });
     assert.equal(abortOut.status, "cancelled");
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushReports();
     assert.equal(reports.length, countBeforeAbort, "授权变化后 isCurrent 为 false，不得再上报诊断");
     receiptStore.getState().clearPendingForTarget("main", storesMod.buildReceiptTargetKey({ threadId: tid }));
 
@@ -3287,8 +3466,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     setNow(43_000);
     const steerOut = await approval.steerQueuedMessage("main", tid, "q-515");
     assert.equal(steerOut.status, "completed");
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const steerReport = reports.find(r => r.requestId === steerOut.receiptId);
+    const steerReport = await waitForReport(r => r.requestId === steerOut.receiptId);
     assert.ok(steerReport && Number.isFinite(steerReport.stages.requestMs), "steerQueued 必须记录 requestMs 阶段耗时");
   });
 });
@@ -4550,31 +4728,23 @@ test("[LP-0473] 权限菜单显式重读、切项目刷新行内 @file 显示、
   let branchRefreshes = 0;
   let quoteClosed = 0;
   const switchedProjects = [];
-  composerMod.handleComposerProjectSelection("proj-a", {
-    creating: true,
-    currentProjectId: "proj-a",
-    onProjectChange: id => switchedProjects.push(id),
-    onRefreshBranch: () => {
-      branchRefreshes += 1;
-    },
-    onCloseQuotePreview: () => {
-      quoteClosed += 1;
-    },
-  });
+  const selectProject = nextId =>
+    composerMod.handleComposerProjectSelection(nextId, {
+      creating: true,
+      currentProjectId: "proj-a",
+      onProjectChange: id => switchedProjects.push(id),
+      onRefreshBranch: () => {
+        branchRefreshes += 1;
+      },
+      onCloseQuotePreview: () => {
+        quoteClosed += 1;
+      },
+    });
+  selectProject("proj-a");
   assert.equal(branchRefreshes, 1, "同项目重选必须触发 refreshNewChatBranch");
   assert.equal(switchedProjects.length, 0, "同项目重选不重复走切项目流程");
 
-  composerMod.handleComposerProjectSelection("proj-b", {
-    creating: true,
-    currentProjectId: "proj-a",
-    onProjectChange: id => switchedProjects.push(id),
-    onRefreshBranch: () => {
-      branchRefreshes += 1;
-    },
-    onCloseQuotePreview: () => {
-      quoteClosed += 1;
-    },
-  });
+  selectProject("proj-b");
   assert.deepEqual(switchedProjects, ["proj-b"]);
   assert.equal(quoteClosed, 1, "切换项目必须关闭行内引用预览");
 
@@ -4681,24 +4851,8 @@ test("[LP-0074] 排队取回深度回归：定时首空格/纯芯片/混合_orde
     repeat,
     preventDefault() {},
   });
-  const blockedByExplicit = handlersMod.handleNonMenuComposerKeyDown(mkArrowUp(false), "prosemirror", {
-    text: "",
-    isComposerEmpty: true,
-    editingQueued: false,
-    queuedEditBaseline: null,
-    sendShortcut: "enter",
-    hasActivePopup: true,
-    onRecallLastQueuedMessage: () => {
-      recallHits += 1;
-    },
-    onSubmit: () => {},
-  });
-  assert.equal(blockedByExplicit, false, "显式 hasActivePopup=true 时按 ArrowUp 不得触发取回队列");
-  assert.equal(recallHits, 0);
-
-  storesMod.useOverlayStore.getState().openOverlay({ id: "lp-0074-menu", kind: "menu", close: () => {} });
-  try {
-    const blockedByStore = handlersMod.handleNonMenuComposerKeyDown(mkArrowUp(false), "prosemirror", {
+  const runArrowUpRecall = (repeat, extraOpts = {}) =>
+    handlersMod.handleNonMenuComposerKeyDown(mkArrowUp(repeat), "prosemirror", {
       text: "",
       isComposerEmpty: true,
       editingQueued: false,
@@ -4708,38 +4862,26 @@ test("[LP-0074] 排队取回深度回归：定时首空格/纯芯片/混合_orde
         recallHits += 1;
       },
       onSubmit: () => {},
+      ...extraOpts,
     });
+  const blockedByExplicit = runArrowUpRecall(false, { hasActivePopup: true });
+  assert.equal(blockedByExplicit, false, "显式 hasActivePopup=true 时按 ArrowUp 不得触发取回队列");
+  assert.equal(recallHits, 0);
+
+  storesMod.useOverlayStore.getState().openOverlay({ id: "lp-0074-menu", kind: "menu", close: () => {} });
+  try {
+    const blockedByStore = runArrowUpRecall(false);
     assert.equal(blockedByStore, false, "overlayStore 有打开弹层时按 ArrowUp 不得穿透取回队列");
     assert.equal(recallHits, 0);
   } finally {
     storesMod.useOverlayStore.getState().closeOverlay("lp-0074-menu");
   }
 
-  const blockedByRepeat = handlersMod.handleNonMenuComposerKeyDown(mkArrowUp(true), "prosemirror", {
-    text: "",
-    isComposerEmpty: true,
-    editingQueued: false,
-    queuedEditBaseline: null,
-    sendShortcut: "enter",
-    onRecallLastQueuedMessage: () => {
-      recallHits += 1;
-    },
-    onSubmit: () => {},
-  });
+  const blockedByRepeat = runArrowUpRecall(true);
   assert.equal(blockedByRepeat, false, "长按 repeat ArrowUp 不得重复取回");
   assert.equal(recallHits, 0);
 
-  const allowedRecall = handlersMod.handleNonMenuComposerKeyDown(mkArrowUp(false), "prosemirror", {
-    text: "",
-    isComposerEmpty: true,
-    editingQueued: false,
-    queuedEditBaseline: null,
-    sendShortcut: "enter",
-    onRecallLastQueuedMessage: () => {
-      recallHits += 1;
-    },
-    onSubmit: () => {},
-  });
+  const allowedRecall = runArrowUpRecall(false);
   assert.equal(allowedRecall, true);
   assert.equal(recallHits, 1, "空输入框且无弹层时按 ArrowUp 应触发取回队列");
 

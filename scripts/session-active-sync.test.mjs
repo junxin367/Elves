@@ -133,9 +133,18 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
 
   // 1) C2-0704：连接一直在线但只恢复旧消息、会话设置缺失时，selectedThreadReadIncomplete 为真且 refreshAll 自动补读并保留草稿
   const drafts = new Map([["main", "保留普通草稿"]]);
+  const promptRef = {
+    get value() {
+      return drafts.get("main") ?? "";
+    },
+    set value(next) {
+      drafts.set("main", String(next ?? ""));
+    },
+  };
   const threadReads = [];
   const historyReads = [];
   const writes = [];
+  let selectedId = "main";
   let loadedThread = null;
   let historyInitialized = false;
   let transcriptChecking = true;
@@ -150,7 +159,7 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
   await withPatchedGlobals({ document: fakeDoc, location: fakeLoc }, async () => {
     const unregisterPane = lifecycleHooksMod.registerRuntimeMainPaneAdapter({
       getState: () => ({
-        selectedThreadId: "main",
+        selectedThreadId: selectedId,
         creating: false,
         thread: loadedThread,
         followMessages: true,
@@ -162,7 +171,7 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
         latestHistoryReadFailed: false,
         historyError: "",
       }),
-      getPromptRef: () => ({ value: drafts.get("main") || "" }),
+      getPromptRef: () => promptRef,
       hasInFlightRead: () => false,
     });
     try {
@@ -182,6 +191,7 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
         "连接成功不能掩盖当前会话设置仍未取得",
       );
 
+      // 暴露可写草稿入口：若 refreshAll 误走 clearPrivateInputs / restorePrivateInputs / selectThread 或覆写 promptRef.value，均会真实改写 drafts
       lifecycleHooksMod.registerSessionLifecycleHooks({
         selectedThreadReadIncomplete: () =>
           lifecycleHooksMod.isWorkspaceSelectedThreadReadIncomplete({
@@ -190,6 +200,12 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
             slice: { thread: loadedThread, syncState: "live" },
             mainState: paneRegMod.readMainSessionState(),
           }),
+        clearPrivateInputs: () => {
+          drafts.delete("main");
+        },
+        restorePrivateInputs: () => {
+          drafts.set("main", "磁盘旧草稿");
+        },
       });
       actionsMod.registerActions({
         loadSidebar: async () => ({ recent: [], pinnedThreads: [], projects: [] }),
@@ -200,8 +216,9 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
           historyInitialized = true;
           transcriptChecking = false;
         },
-        selectThread: async () => {
-          writes.push("unexpected-select");
+        selectThread: async tid => {
+          writes.push(`select:${tid}`);
+          drafts.set(tid, "从磁盘重新加载的草稿");
         },
       });
 
@@ -210,9 +227,17 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
       assert.equal(threadReads.length, 1, "连接成功不能掩盖当前会话设置仍未取得");
       assert.equal(historyReads.length, 1);
       assert.equal(loadedThread?.id, "main");
-      assert.equal(drafts.get("main"), "保留普通草稿");
+      assert.equal(paneRegMod.getMainPaneRef("prompt")?.value, "保留普通草稿");
+      assert.equal(drafts.get("main"), "保留普通草稿", "同会话补读应走 reloadThread 而非覆写源草稿");
       assert.equal(writes.length, 0);
       assert.equal(lifecycleHooksMod.selectedThreadReadIncomplete(), false, "补读完成填回 thread 且历史已初始化后停止重复补读");
+
+      // 对照组：当主面板尚未选中会话而由 hash 指定目标时，refreshAll 会走 selectThread 真实触发草稿写入口并覆写 drafts
+      selectedId = null;
+      fakeLoc.hash = "#thread=main";
+      await connStateMod.refreshAll({ fresh: true });
+      assert.deepEqual(writes, ["select:main"], "对照组：未选会话时 refreshAll 必须经 selectThread 切入目标会话");
+      assert.equal(drafts.get("main"), "从磁盘重新加载的草稿", "对照组：可写草稿入口被触发时必须真实写入 drafts");
     } finally {
       unregisterPane();
       coreStateMod.setSession(prevSession);
@@ -223,9 +248,23 @@ test("[LP-0208] 在线但会话设置缺失时连接轮询自动补读并保留�
     }
   });
 
-  // 2) C2-0732：同一会话只有缓存历史但缺少设置时，再次选择会话补读但不覆写未落盘草稿
+  // 2) C2-0732：同一会话只有缓存历史但缺少设置时，再次选择会话补读但不覆写未落盘草稿（附真实磁盘草稿读/写对照）
   assert.equal(composerModelMod.shouldReloadDraftOnSessionSwitch(true), false, "同会话再选时不得从磁盘覆写当前未落盘草稿");
   assert.equal(composerModelMod.shouldReloadDraftOnSessionSwitch(false), true, "切换至不同会话或新建页时应加载目标槽位草稿");
+  const diskDrafts = new Map([
+    ["main", "磁盘旧草稿"],
+    ["other", "其他会话草稿"],
+  ]);
+  const liveDrafts = new Map([["main", "未落盘最新草稿"]]);
+  const applySessionSwitchDraft = (targetId, isReclickingActive) => {
+    if (composerModelMod.shouldReloadDraftOnSessionSwitch(isReclickingActive)) {
+      liveDrafts.set(targetId, diskDrafts.get(targetId) ?? "");
+    }
+  };
+  applySessionSwitchDraft("main", true);
+  assert.equal(liveDrafts.get("main"), "未落盘最新草稿", "同会话再选补读不得覆写当前未落盘草稿");
+  applySessionSwitchDraft("other", false);
+  assert.equal(liveDrafts.get("other"), "其他会话草稿", "切换至不同会话时应真实写入目标槽位草稿");
 });
 
 // 对应旧用例：scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3624 (verifySlowCreateReceiptAutoSelect)
@@ -478,6 +517,8 @@ test("[LP-0558] 分支回执校验、切走防抢跳、侧栏刷新失败提示�
   assert.equal(pendingMod.validForkResult({ ...forkResultFixture, conversationId: "mismatch" }, "main"), false);
 
   // 2) 同步路径：停留在源会话且 selectionToken 一致 -> 切换新分支 + 聚焦编辑器 + 保留源草稿 + 成功提示
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
   const selections = [];
   const focused = [];
   const notices = [];
@@ -487,26 +528,68 @@ test("[LP-0558] 分支回执校验、切走防抢跳、侧栏刷新失败提示�
   let currentScope = "scope-1";
   let draftCleared = 0;
 
-  await lifecycleHooksMod.applyForkTurnOutcome({
-    sourceThreadId: "main",
-    originScope: "scope-1",
-    originSelectionToken: "tok-a",
-    outcome: { status: "created", threadId: "fork-new" },
-    getCurrentState: () => ({ selectedThreadId: currentSelected, creating: currentCreating, selectionToken: currentToken, authScope: currentScope }),
-    loadSidebar: async () => {},
-    selectForkedThread: async id => {
-      selections.push(id);
-      currentSelected = id;
+  const draftDisk = new Map();
+  const receiptStore = createReceiptStore();
+  const composer = composerMod.createComposerController({
+    transport: {
+      requestJson: async () => ({ ok: true }),
+      randomId: () => "fork-draft-req",
+      getAuthScope: () => currentScope,
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      isReadOnly: () => false,
     },
-    focusPromptEditor: () => {
-      focused.push(currentSelected);
+    receiptStore,
+    draftBacking: {
+      get: key => draftDisk.get(key) ?? null,
+      peekSync: key => ({ hit: true, value: draftDisk.get(key) ?? null }),
+      set: (key, value) => {
+        draftDisk.set(key, value);
+      },
+      remove: key => {
+        if (draftDisk.delete(key)) draftCleared += 1;
+      },
     },
-    showNotice: (message, isError) => notices.push({ message, isError }),
   });
-  assert.deepEqual(selections, ["fork-new"]);
-  assert.deepEqual(focused, ["fork-new"]);
-  assert.equal(draftCleared, 0);
-  assert.deepEqual(notices, [{ message: "已分支到新聊天", isError: false }]);
+  await composer.saveDraft("main", { text: "源会话未发送草稿" });
+  const prevHooks = lifecycleHooksMod.getSessionLifecycleHooks();
+  lifecycleHooksMod.registerSessionLifecycleHooks({
+    clearPrivateInputs: async () => {
+      await composer.deleteDraft("main");
+    },
+  });
+
+  try {
+    await lifecycleHooksMod.applyForkTurnOutcome({
+      sourceThreadId: "main",
+      originScope: "scope-1",
+      originSelectionToken: "tok-a",
+      outcome: { status: "created", threadId: "fork-new" },
+      getCurrentState: () => ({ selectedThreadId: currentSelected, creating: currentCreating, selectionToken: currentToken, authScope: currentScope }),
+      loadSidebar: async () => {},
+      selectForkedThread: async id => {
+        selections.push(id);
+        currentSelected = id;
+        await composer.loadDraft(id);
+      },
+      focusPromptEditor: () => {
+        focused.push(currentSelected);
+      },
+      showNotice: (message, isError) => notices.push({ message, isError }),
+    });
+    assert.deepEqual(selections, ["fork-new"]);
+    assert.deepEqual(focused, ["fork-new"]);
+    assert.equal(draftCleared, 0, "分支切换后不得触发源草稿清理");
+    assert.equal((await composer.loadDraft("main"))?.text, "源会话未发送草稿", "源会话持久草稿必须原样保留");
+    assert.deepEqual(notices, [{ message: "已分支到新聊天", isError: false }]);
+
+    // 对照组：真实调用清理草稿钩子时 draftCleared 必须立即递增并清除源草稿，证明监控真实有效
+    await lifecycleHooksMod.clearPrivateInputs();
+    assert.equal(draftCleared, 1, "对照组：误触清理草稿钩子时必须递增 draftCleared");
+    assert.equal(await composer.loadDraft("main"), null, "对照组：清理后源草稿应确实被移除");
+  } finally {
+    lifecycleHooksMod.resetSessionLifecycleHooks();
+    lifecycleHooksMod.registerSessionLifecycleHooks(prevHooks);
+  }
 
   // 3) 带 permissionWarning / warning -> 以错误态提示警告；侧栏刷新失败 -> 提示“分支已创建，会话列表刷新失败：...”
   notices.length = 0;
@@ -2142,6 +2225,7 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         const selected = [];
         const removed = [];
         const threadGetCalls = [];
+        let onRemoveHook = null;
         const makeMemoryStorage = () => {
           const map = new Map();
           return {
@@ -2154,6 +2238,7 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         const memStorage1 = makeMemoryStorage();
         storesMod.readCache.remove = async (_s, kind, id) => {
           removed.push([kind, id]);
+          onRemoveHook?.(kind, id);
         };
         storesMod.readCache.get = async () => null;
         const hostCache1 = {
@@ -2205,33 +2290,37 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         const syncEvents = [];
         let slowIdbTouched = 0;
         const fastDiag = [];
-        const syncPromise = runtimeMod.restoreWorkspaceLastSession({
-          scope,
-          lastViewStorage: memStorage1,
-          hostReadCache: {
-            activate: async () => {
-              slowIdbTouched++;
-              await new Promise(resolve => setTimeout(resolve, 300));
+        let controlledNow = 1000;
+        await withPatchedGlobals({ performance: { now: () => controlledNow } }, async () => {
+          const syncPromise = runtimeMod.restoreWorkspaceLastSession({
+            scope,
+            lastViewStorage: memStorage1,
+            hostReadCache: {
+              activate: async () => {
+                slowIdbTouched++;
+                controlledNow += 300;
+                return new Promise(() => {});
+              },
+              get: async () => {
+                slowIdbTouched++;
+                controlledNow += 300;
+                return new Promise(() => {});
+              },
             },
-            get: async () => {
-              slowIdbTouched++;
-              await new Promise(resolve => setTimeout(resolve, 300));
-              return { threadId: "wrong-idb-fallback" };
+            isCurrent: () => true,
+            selectThread: async (id, opts) => {
+              syncEvents.push(`select:${id}`);
+              selected.push({ id, opts });
             },
-          },
-          isCurrent: () => true,
-          selectThread: async (id, opts) => {
-            syncEvents.push(`select:${id}`);
-            selected.push({ id, opts });
-          },
-          recordDiagnostic: (name, fields) => fastDiag.push({ name, fields }),
+            recordDiagnostic: (name, fields) => fastDiag.push({ name, fields }),
+          });
+          assert.deepEqual(syncEvents, ["select:thread-main-1"], "命中 localStorage 快读镜像必须在首个 await 前同一同步帧触发 selectThread");
+          assert.equal(fakeLocation.hash, "#thread=thread-main-1", "同步快读命中时须同帧更新 location.hash");
+          assert.equal(fastDiag.at(-1)?.fields?.decision, "applied", "同步快读命中时须同帧产出 session.restore 诊断事件");
+          assert.equal(await syncPromise, "thread-main-1");
+          assert.equal(slowIdbTouched, 0, "命中快读镜像时不得访问慢 IndexedDB");
+          assert.equal(fastDiag.at(-1)?.fields?.durationMs, 0, "受控时钟下同步快读命中无异步挂起，恢复耗时应为 0ms");
         });
-        assert.deepEqual(syncEvents, ["select:thread-main-1"], "命中 localStorage 快读镜像必须在首个 await 前同一同步帧触发 selectThread");
-        assert.equal(fakeLocation.hash, "#thread=thread-main-1", "同步快读命中时须同帧更新 location.hash");
-        assert.equal(fastDiag.at(-1)?.fields?.decision, "applied", "同步快读命中时须同帧产出 session.restore 诊断事件");
-        assert.equal(await syncPromise, "thread-main-1");
-        assert.equal(slowIdbTouched, 0, "命中快读镜像时不得访问慢 IndexedDB");
-        assert.ok((fastDiag.at(-1)?.fields?.durationMs ?? 999) < 20, "同步快读命中恢复耗时须显著低于 20ms");
 
         // 1c) 镜像明确记录新建会话 { threadId: null } 时直接同步停在新建页，不回退到可能滞后的 IndexedDB 复活旧会话
         fakeLocation.hash = "";
@@ -2384,28 +2473,45 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
           },
         ]) {
           removed.length = 0;
-          const blockedRes = await runtimeMod.restoreWorkspaceLastSession({
-            scope,
-            hostReadCache: {
-              activate: async () => {},
-              get: async (_s, kind, id) => {
-                if (kind === "view" && id === "last") return blocked.view;
-                if (kind === "thread" && id === blocked.id) return blocked.display;
-                return null;
-              },
-            },
-            isCurrent: () => true,
-            selectThread: async (id, opts) => {
-              selected.push({ id, opts });
-            },
+          let markRemovedReady = null;
+          const removedReady = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`${blocked.id} 持久化展示缓存清理超时`)), 2000);
+            markRemovedReady = () => {
+              clearTimeout(timer);
+              resolve();
+            };
           });
-          assert.equal(blockedRes, null, `${blocked.id} 不得被恢复`);
-          assert.equal(selected.length, 0);
-          await new Promise(resolve => setTimeout(resolve, 10));
-          assert.ok(
-            removed.some(([k, id]) => k === "thread" && id === blocked.id) && removed.some(([k, id]) => k === "transcript" && id === blocked.id),
-            `${blocked.id} 被拦截后须清理持久化展示缓存`,
-          );
+          onRemoveHook = () => {
+            if (removed.some(([k, id]) => k === "thread" && id === blocked.id) && removed.some(([k, id]) => k === "transcript" && id === blocked.id)) {
+              markRemovedReady?.();
+            }
+          };
+          try {
+            const blockedRes = await runtimeMod.restoreWorkspaceLastSession({
+              scope,
+              hostReadCache: {
+                activate: async () => {},
+                get: async (_s, kind, id) => {
+                  if (kind === "view" && id === "last") return blocked.view;
+                  if (kind === "thread" && id === blocked.id) return blocked.display;
+                  return null;
+                },
+              },
+              isCurrent: () => true,
+              selectThread: async (id, opts) => {
+                selected.push({ id, opts });
+              },
+            });
+            assert.equal(blockedRes, null, `${blocked.id} 不得被恢复`);
+            assert.equal(selected.length, 0);
+            await removedReady;
+            assert.ok(
+              removed.some(([k, id]) => k === "thread" && id === blocked.id) && removed.some(([k, id]) => k === "transcript" && id === blocked.id),
+              `${blocked.id} 被拦截后须清理持久化展示缓存`,
+            );
+          } finally {
+            onRemoveHook = null;
+          }
         }
 
         // 6) selectThread 抛错时清理 restoredReadingPositionThreadId，不残留跳过标记
@@ -2427,60 +2533,124 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-err"), false, "selectThread 失败时须清回恢复跳过标记");
 
         // 7) 慢盘读盘（超过旧 250ms 阈值的 320ms）在默认 1500ms 窗口内仍须成功恢复，且可选 thread 元数据读错不得丢弃已命中的 view/last
-        fakeLocation.hash = "";
-        selected.length = 0;
-        const restoreDiagnostics = [];
-        const slowRestoredId = await runtimeMod.restoreWorkspaceLastSession({
-          scope,
-          hostReadCache: {
-            activate: async () => {
-              await new Promise(resolve => setTimeout(resolve, 160));
+        // 8) 超过 cacheTimeoutMs 仍未返回时安全回退并上报 timeout 诊断（统一在受控假时钟下执行，消除真实墙钟竞态）
+        const createControlledClock = () => {
+          let now = 20_000;
+          let seq = 0;
+          const timers = new Map();
+          const flush = async (rounds = 12) => {
+            for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+          };
+          return {
+            setTimeout: (fn, delay = 0) => {
+              const id = ++seq;
+              timers.set(id, { fn, at: now + Math.max(0, Number(delay) || 0) });
+              return id;
             },
-            get: async (_s, kind, id) => {
-              if (kind === "view" && id === "last") {
-                await new Promise(resolve => setTimeout(resolve, 160));
-                return { threadId: "thread-slow-idb" };
-              }
-              if (kind === "thread" && id === "thread-slow-idb") {
-                throw new Error("corrupt-thread-entry");
-              }
-              return null;
+            clearTimeout: id => {
+              timers.delete(id);
             },
-          },
-          isCurrent: () => true,
-          selectThread: async (id, opts) => {
-            selected.push({ id, opts });
-          },
-          recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
-        });
-        assert.equal(slowRestoredId, "thread-slow-idb", "320ms 慢盘冷启动不得再因旧 250ms 超时丢回新建页");
-        assert.deepEqual(selected, [{ id: "thread-slow-idb", opts: { replaceHistory: true } }]);
-        assert.equal(restoreDiagnostics.at(-1)?.name, "session.restore");
-        assert.equal(restoreDiagnostics.at(-1)?.fields?.decision, "applied");
-        assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "success");
-        assert.equal(restoreDiagnostics.at(-1)?.fields?.threadId, "thread-slow-idb");
+            performance: { now: () => now },
+            advance: async ms => {
+              const target = now + ms;
+              while (true) {
+                await flush();
+                let nextId = null;
+                let nextTimer = null;
+                for (const [id, item] of timers) {
+                  if (item.at <= target && (!nextTimer || item.at < nextTimer.at)) {
+                    nextId = id;
+                    nextTimer = item;
+                  }
+                }
+                if (!nextTimer) break;
+                now = nextTimer.at;
+                timers.delete(nextId);
+                nextTimer.fn();
+              }
+              now = target;
+              await flush();
+            },
+          };
+        };
 
-        // 8) 超过 cacheTimeoutMs 仍未返回时安全回退并上报 timeout 诊断
-        fakeLocation.hash = "";
-        selected.length = 0;
-        restoreDiagnostics.length = 0;
-        const timedOutRes = await runtimeMod.restoreWorkspaceLastSession({
-          scope,
-          cacheTimeoutMs: 30,
-          hostReadCache: {
-            activate: async () => {},
-            get: () => new Promise(resolve => setTimeout(() => resolve({ threadId: "thread-too-slow" }), 120)),
+        const controlledClock = createControlledClock();
+        await withPatchedGlobals(
+          {
+            setTimeout: controlledClock.setTimeout,
+            clearTimeout: controlledClock.clearTimeout,
+            performance: controlledClock.performance,
           },
-          isCurrent: () => true,
-          selectThread: async (id, opts) => {
-            selected.push({ id, opts });
+          async () => {
+            fakeLocation.hash = "";
+            selected.length = 0;
+            const restoreDiagnostics = [];
+            const slowRestoreP = runtimeMod.restoreWorkspaceLastSession({
+              scope,
+              hostReadCache: {
+                activate: async () => {
+                  await new Promise(resolve => controlledClock.setTimeout(resolve, 160));
+                },
+                get: async (_s, kind, id) => {
+                  if (kind === "view" && id === "last") {
+                    await new Promise(resolve => controlledClock.setTimeout(resolve, 160));
+                    return { threadId: "thread-slow-idb" };
+                  }
+                  if (kind === "thread" && id === "thread-slow-idb") {
+                    throw new Error("corrupt-thread-entry");
+                  }
+                  return null;
+                },
+              },
+              isCurrent: () => true,
+              selectThread: async (id, opts) => {
+                selected.push({ id, opts });
+              },
+              recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
+            });
+            await controlledClock.advance(160);
+            await controlledClock.advance(160);
+            const slowRestoredId = await slowRestoreP;
+            assert.equal(slowRestoredId, "thread-slow-idb", "320ms 慢盘冷启动不得再因旧 250ms 超时丢回新建页");
+            assert.deepEqual(selected, [{ id: "thread-slow-idb", opts: { replaceHistory: true } }]);
+            assert.equal(restoreDiagnostics.at(-1)?.name, "session.restore");
+            assert.equal(restoreDiagnostics.at(-1)?.fields?.decision, "applied");
+            assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "success");
+            assert.equal(restoreDiagnostics.at(-1)?.fields?.threadId, "thread-slow-idb");
+            assert.equal(restoreDiagnostics.at(-1)?.fields?.durationMs, 320);
+
+            fakeLocation.hash = "";
+            selected.length = 0;
+            restoreDiagnostics.length = 0;
+            let releaseHungRead = null;
+            const hungReadPromise = new Promise(resolve => {
+              releaseHungRead = () => resolve({ threadId: "thread-too-slow" });
+            });
+            try {
+              const timedOutP = runtimeMod.restoreWorkspaceLastSession({
+                scope,
+                cacheTimeoutMs: 30,
+                hostReadCache: {
+                  activate: async () => {},
+                  get: () => hungReadPromise,
+                },
+                isCurrent: () => true,
+                selectThread: async (id, opts) => {
+                  selected.push({ id, opts });
+                },
+                recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
+              });
+              await controlledClock.advance(30);
+              const timedOutRes = await timedOutP;
+              assert.equal(timedOutRes, null);
+              assert.equal(selected.length, 0);
+              assert.equal(restoreDiagnostics.at(-1)?.fields?.phase, "failure");
+              assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "timeout");
+            } finally {
+              releaseHungRead?.();
+            }
           },
-          recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
-        });
-        assert.equal(timedOutRes, null);
-        assert.equal(selected.length, 0);
-        assert.equal(restoreDiagnostics.at(-1)?.fields?.phase, "failure");
-        assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "timeout");
+        );
       } finally {
         threadCacheMod.markRestoredReadingPositionThread(null);
         relatedStateMod.setRelatedSessionView(prevRelatedView);
@@ -2618,27 +2788,61 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
       // discardPersistentThreadDisplay（含 applyThreadDeletion）必须同步清空匹配的快读镜像、并行删除 transcript/thread 并在 view:last 匹配时一并清理，不误删其他会话
       const deletedKeys = [];
       let currentViewLast = { threadId: "thread-del-1" };
+      let onRemoveDelete = null;
+      let onGetViewLast = null;
+      const createWaiter = label => {
+        let resolveFn = null;
+        const promise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`${label} 超时`)), 2000);
+          resolveFn = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        return { promise, resolve: () => resolveFn?.() };
+      };
       threadCacheMod.writeFastLastView(scope2, currentViewLast);
       threadCacheMod.bindReadCache({
         put: async () => true,
-        get: async (_s, kind, id) => (kind === "view" && id === "last" ? currentViewLast : null),
+        get: async (_s, kind, id) => {
+          if (kind === "view" && id === "last") {
+            const val = currentViewLast;
+            onGetViewLast?.();
+            return val;
+          }
+          return null;
+        },
         remove: async (_s, kind, id) => {
           deletedKeys.push(`${kind}:${id}`);
           if (kind === "view" && id === "last") currentViewLast = null;
+          onRemoveDelete?.();
         },
         clear: async () => {},
       });
+      const del1Done = createWaiter("等待 thread-del-1 删除链完成");
+      onRemoveDelete = () => {
+        if (deletedKeys.length >= 3) del1Done.resolve();
+      };
       threadCacheMod.discardPersistentThreadDisplay("thread-del-1");
       assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, null, "删除命中 view:last 的会话必须在同步阶段即把快读镜像清为 null，防强杀复活");
-      await new Promise(resolve => setTimeout(resolve, 15));
+      await del1Done.promise;
       assert.deepEqual(deletedKeys, ["transcript:thread-del-1", "thread:thread-del-1", "view:last"], "删除命中 view:last 的会话须一并清理 view:last");
 
       deletedKeys.length = 0;
       currentViewLast = { threadId: "thread-other" };
       threadCacheMod.writeFastLastView(scope2, currentViewLast);
+      const del2Removed = createWaiter("等待 thread-del-2 删除 transcript/thread 完成");
+      const del2CheckedView = createWaiter("等待 thread-del-2 核对 view:last 完成");
+      onRemoveDelete = () => {
+        if (deletedKeys.length >= 2) del2Removed.resolve();
+      };
+      onGetViewLast = () => {
+        del2CheckedView.resolve();
+      };
       threadCacheMod.discardPersistentThreadDisplay("thread-del-2");
       assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, "thread-other", "删除其他会话不得误清指向 thread-other 的快读镜像");
-      await new Promise(resolve => setTimeout(resolve, 15));
+      await Promise.all([del2Removed.promise, del2CheckedView.promise]);
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
       assert.deepEqual(deletedKeys, ["transcript:thread-del-2", "thread:thread-del-2"], "删除非当前 view:last 会话不得误删其他会话的 view:last");
 
       // clearReadViews 仅清理匹配 previousScope 的快读镜像

@@ -1204,6 +1204,16 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     // 2) 真实 DOM：图片静态展示、共享灯箱 150ms 加载态无取消按钮、超时切换错误态、Mermaid 共享互斥与独立预览 33 Token 校验
     const domRes = await evalPage(`(async () => {
       const fx = window.__readerFixture;
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = async (predicate, label, timeoutMs = 4000) => {
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          if (predicate()) return;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        if (predicate()) return;
+        throw new Error("waitFor timeout: " + label);
+      };
       // 独立预览 33 Token 与 64-hex 白名单
       const h = fx.standaloneHelpers;
       const validHex64 = "/api/workspace/media/" + "a".repeat(64);
@@ -1219,10 +1229,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
       // 非法地址与主动 SVG 不挂载图片灯箱
       fx.setStandaloneImageModal({ open: true, src: "javascript:alert(1)", alt: "bad" });
-      await new Promise(r => setTimeout(r, 20));
+      await waitFrames();
       const badMounted = Boolean(document.getElementById("image-preview-dialog"));
       fx.setStandaloneImageModal({ open: true, src: ${JSON.stringify(activeSvg)}, alt: "bad-svg", allowSvg: true });
-      await new Promise(r => setTimeout(r, 20));
+      await waitFrames();
       const activeSvgMounted = Boolean(document.getElementById("image-preview-dialog"));
 
       // 慢图片触发加载浮层（无取消按钮）并超时显示错误说明
@@ -1232,25 +1242,31 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         alt: "慢图片",
         sourceOwner: "side-pane-1",
         loadDelayMs: 40,
-        loadTimeoutMs: 120,
+        loadTimeoutMs: 400,
       });
-      await new Promise(r => setTimeout(r, 65));
+      await waitFor(() => Boolean(document.querySelector('[data-image-preview-loading="true"]')), "slow image loading overlay");
       const loadingEl = document.querySelector('[data-image-preview-loading="true"]');
       const loadingHasCancelBtn = Boolean(loadingEl?.querySelector("button"));
       const ownerAttr = document.getElementById("image-preview-dialog")?.getAttribute("data-source-owner");
-      await new Promise(r => setTimeout(r, 90));
+      await waitFor(() => Boolean(document.querySelector('[data-image-preview-error="true"]')?.textContent), "slow image timeout error");
       const timeoutErrText = document.querySelector('[data-image-preview-error="true"]')?.textContent || "";
 
       // 安全 Mermaid SVG 挂载 .image-preview-diagram，打开视频弹窗前自动互斥关闭图片灯箱
       fx.setStandaloneImageModal({ open: true, src: ${JSON.stringify(safeMermaidSvg)}, alt: "流程图", allowSvg: true, isDiagram: true });
-      await new Promise(r => setTimeout(r, 40));
+      await waitFor(() => Boolean(document.querySelector(".image-preview-diagram")), "mermaid diagram modal");
       const hasDiagramClass = Boolean(document.querySelector(".image-preview-diagram"));
       fx.setStandaloneVideoModal({ open: true, src: validHex64, title: "clip.mp4", initialTime: 12.5, autoplay: false });
-      await new Promise(r => setTimeout(r, 40));
+      await waitFor(
+        () => !document.getElementById("image-preview-dialog") && Boolean(document.getElementById("video-preview-dialog")),
+        "video modal replaces image modal",
+      );
       const imgClosedByVideo = !document.getElementById("image-preview-dialog");
       const videoStagePresent = Boolean(document.getElementById("video-preview-dialog"));
       fx.closeActiveMediaPreviews();
-      await new Promise(r => setTimeout(r, 30));
+      await waitFor(
+        () => !document.getElementById("image-preview-dialog") && !document.getElementById("video-preview-dialog"),
+        "close active media previews",
+      );
       const allClosed = !document.getElementById("image-preview-dialog") && !document.getElementById("video-preview-dialog");
 
       // 文件页静态图片预览（无页内滚动与缩放按钮）+ 视频竖屏真实比例与 preload="none"
@@ -1260,7 +1276,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         path: "pic.png",
         fileData: { path: "pic.png", text: "", dataUrl: ${JSON.stringify(validPng)}, width: 200, height: 100, mime: "image/png", size: 68 },
       }, "thread:media");
-      await new Promise(r => setTimeout(r, 40));
+      await waitFor(
+        () => Boolean(document.querySelector(".file-image-viewport") && document.querySelector(".file-image-trigger")),
+        "file image preview",
+      );
       const viewport = document.querySelector(".file-image-viewport");
       const trigger = document.querySelector(".file-image-trigger");
       const triggerHasPopup = trigger?.getAttribute("aria-haspopup");
@@ -1269,17 +1288,26 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       fx.setExtraMediaKind("video");
       fx.setExtraFileData({ path: "portrait.mp4", text: "", mediaUrl: validHex64, mime: "video/mp4", width: 1080, height: 1920, duration: 92 });
       fx.setExtraView("media");
-      await new Promise(r => setTimeout(r, 40));
+      await waitFor(() => {
+        const stage = document.querySelector(".file-video-box, .file-video-stage");
+        const rect = stage?.getBoundingClientRect();
+        return Boolean(
+          stage?.querySelector("video") &&
+            stage.style.width.endsWith("px") &&
+            stage.style.height.endsWith("px") &&
+            rect &&
+            rect.width > 0 &&
+            rect.height > 0,
+        );
+      }, "file video stage sized");
       const videoStage = document.querySelector(".file-video-box, .file-video-stage");
       const videoEl = videoStage?.querySelector("video");
       const videoControls = videoEl?.hasAttribute("controls");
       const videoPreload = videoEl?.getAttribute("preload");
       const videoStageRect = videoStage?.getBoundingClientRect();
-      const videoAspect =
-        videoStage?.style.aspectRatio ||
-        (videoStageRect && videoStageRect.width > 0 && videoStageRect.height > 0 && videoStageRect.height > videoStageRect.width
-          ? "1080 / 1920"
-          : "");
+      const videoStyleAspect = videoStage?.style.aspectRatio || "";
+      const videoRectWidth = videoStageRect?.width ?? 0;
+      const videoRectHeight = videoStageRect?.height ?? 0;
 
       return {
         colorCount: h.COLOR_COUNT,
@@ -1304,7 +1332,9 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         viewportOverflow,
         videoControls,
         videoPreload,
-        videoAspect,
+        videoStyleAspect,
+        videoRectWidth,
+        videoRectHeight,
       };
     })()`);
 
@@ -1330,7 +1360,18 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(domRes.viewportOverflow, "hidden");
     assert.equal(domRes.videoControls, false, "文件页视频应关闭原生 controls 使用轻量自绘控制栏");
     assert.ok(["none", "metadata"].includes(domRes.videoPreload), `文件页视频不得设为 preload=auto 全量预加载，实得 ${domRes.videoPreload}`);
-    assert.match(domRes.videoAspect, /1080\s*\/\s*1920/);
+    assert.ok(
+      domRes.videoRectWidth > 0 && domRes.videoRectHeight > 0,
+      `竖屏视频容器须具备有效渲染尺寸，实得 ${domRes.videoRectWidth}x${domRes.videoRectHeight}`,
+    );
+    if (domRes.videoStyleAspect) {
+      assert.match(domRes.videoStyleAspect, /^1080\s*\/\s*1920$/, `style.aspectRatio 须精确匹配 1080 / 1920，实得 ${domRes.videoStyleAspect}`);
+    }
+    const actualVideoRatio = domRes.videoRectWidth / domRes.videoRectHeight;
+    assert.ok(
+      Math.abs(actualVideoRatio - 1080 / 1920) < 0.03,
+      `竖屏视频渲染容器宽高比须精确贴合 1080/1920 (0.5625)，实得 ${actualVideoRatio.toFixed(4)} (${domRes.videoRectWidth}x${domRes.videoRectHeight})`,
+    );
   });
 
   test("31 & 46-55. 空面板默认新标签页 4:6 居中、原位替换、侧边等待隐藏接替与跨来源文件读取隔离", async () => {
@@ -2743,6 +2784,16 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     await resetBrowserFixture();
     const res = await evalPage(`(async () => {
       const fx = window.__readerFixture;
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = async (predicate, label, timeoutMs = 4000) => {
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          if (predicate()) return;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        if (predicate()) return;
+        throw new Error("waitFor timeout: " + label);
+      };
       let releaseManual = null;
       let callCount = 0;
       fx.setChangesResponder(async ctx => {
@@ -2763,7 +2814,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       });
       fx.store.getState().setActiveSessionScope("thread:refresh-busy");
       const tab = fx.store.getState().openTab({ kind: "changes" }, "thread:refresh-busy").tab;
-      await new Promise(r => setTimeout(r, 80));
+      await waitFor(() => {
+        const btn = document.querySelector('[data-reader-view="changes"] .session-tools-refresh');
+        const firstRow = document.querySelector('[data-reader-view="changes"] section button[title]');
+        return Boolean(btn && !btn.disabled && callCount >= 1 && firstRow);
+      }, "changes initial mount");
 
       const refreshBtn = document.querySelector('[data-reader-view="changes"] .session-tools-refresh');
       const rowBefore = document.querySelector('[data-reader-view="changes"] section button[title]');
@@ -2781,7 +2836,13 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         },
         "thread:refresh-busy",
       );
-      await new Promise(r => setTimeout(r, 30));
+      await waitFor(
+        () =>
+          [...document.querySelectorAll('[data-reader-view="changes"] section button[title]')].some(el =>
+            (el.getAttribute("title") || el.textContent || "").includes("b.ts"),
+          ),
+        "background src/b.ts rendered",
+      );
       const bgDisabled = refreshBtn?.disabled ?? null;
       const bgAriaBusy = refreshBtn?.getAttribute("aria-busy") ?? null;
       const rowAfterBg = document.querySelector('[data-reader-view="changes"] section button[title]');
@@ -2789,14 +2850,21 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
       // 2) 手动点击刷新：请求期间禁用并标 aria-busy="true"，重复点击不重入，完成后恢复
       refreshBtn.click();
-      await new Promise(r => setTimeout(r, 20));
+      await waitFor(
+        () => refreshBtn.disabled && refreshBtn.getAttribute("aria-busy") === "true" && typeof releaseManual === "function",
+        "manual refresh busy and releaseManual ready",
+      );
       const manualDisabledDuring = refreshBtn.disabled;
       const manualAriaBusyDuring = refreshBtn.getAttribute("aria-busy");
       refreshBtn.click();
-      await new Promise(r => setTimeout(r, 10));
+      await waitFrames();
+      await Promise.resolve();
       const callsDuringBusy = callCount;
       releaseManual?.();
-      await new Promise(r => setTimeout(r, 60));
+      await waitFor(
+        () => !refreshBtn.disabled && refreshBtn.getAttribute("aria-busy") !== "true",
+        "manual refresh restored",
+      );
       const manualDisabledAfter = refreshBtn.disabled;
       const manualAriaBusyAfter = refreshBtn.getAttribute("aria-busy");
 
@@ -2827,6 +2895,18 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     await resetBrowserFixture();
     const res = await evalPage(`(async () => {
       const fx = window.__readerFixture;
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitForRender = async (predicate = null, label = "render", timeoutMs = 4000) => {
+        if (predicate) {
+          const deadline = performance.now() + timeoutMs;
+          while (performance.now() < deadline) {
+            if (predicate()) break;
+            await new Promise(r => requestAnimationFrame(r));
+          }
+          if (!predicate()) throw new Error("waitForRender timeout: " + label);
+        }
+        await waitFrames();
+      };
       let clock = 1000;
       const itemsA = [{ id: "task", kind: "local_bash", name: "任务", status: "running", elapsedMs: 5000 }];
       const baseSnap = {
@@ -2849,7 +2929,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         });
       };
       renderMenu({ snapshot: baseSnap });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender(
+        () => Boolean(document.querySelector("#open-session-tools") && document.querySelector('[data-menu-key="task:task"]')),
+        "initial background task row",
+      );
 
       const trigger = document.querySelector("#open-session-tools");
       const rowBefore = document.querySelector('[data-menu-key="task:task"]');
@@ -2860,25 +2943,28 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       // 推进时钟 +2s 且父组件因其他轮询刷新 loadedAtMs 但传入同一 itemsA 引用：不得重置计时基准
       clock = 3000;
       renderMenu({ snapshot: { ...baseSnap, loadedAtMs: 3000 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender();
       const t1 = timeNode?.textContent ?? "";
 
       // 菜单轮询更新（仅 elapsedMs 变化为 7000）：原位复用同一 DOM 按钮节点并续计至 8s
       const itemsA2 = [{ ...itemsA[0], elapsedMs: 7000 }];
       renderMenu({ snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 3000 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender();
       const rowAfter = document.querySelector('[data-menu-key="task:task"]');
       const reusedSameRow = rowBefore !== null && rowBefore === rowAfter;
       const t2 = timeNode?.textContent ?? "";
 
       clock = 4000;
       renderMenu({ snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4000 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender();
       const t3 = timeNode?.textContent ?? "";
 
       // 传输断线（connected=false）：立即清除 has-background-tasks 与同步列表，退役 itemsA2
       renderMenu({ connected: false, snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4000 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender(
+        () => !trigger?.classList.contains("has-background-tasks") && trigger?.getAttribute("data-has-background-tasks") === "false",
+        "disconnect clears background tasks",
+      );
       const litDisconnect = trigger?.classList.contains("has-background-tasks") ?? false;
       const attrDisconnect = trigger?.getAttribute("data-has-background-tasks") ?? "";
       const syncedDisconnect = fx.getLogs().bgSynced.at(-1)?.length ?? -1;
@@ -2890,7 +2976,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         coveredBackgroundTasks: itemsA2,
         snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4100 },
       });
-      await new Promise(r => setTimeout(r, 30));
+      await waitForRender();
       const syncCountAfterCoveredDisconnect = fx.getLogs().bgSynced.length;
       renderMenu({
         connected: false,
@@ -2898,25 +2984,26 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         coveredBackgroundTasks: itemsA2,
         snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4200 },
       });
+      await waitForRender();
       renderMenu({
         connected: false,
         covered: true,
         coveredBackgroundTasks: itemsA2,
         snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4300 },
       });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender();
       const syncCountAfterRepeatedCoveredDisconnect = fx.getLogs().bgSynced.length;
 
       // 重连恢复（connected=true）但仍传断线前的同一份 itemsA2：退役旧快照不得复活
       renderMenu({ connected: true, snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4500 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender();
       const litReconnectStale = trigger?.classList.contains("has-background-tasks") ?? false;
       const syncedReconnectStale = fx.getLogs().bgSynced.at(-1)?.length ?? -1;
 
       // 重新读取到新任务数组后恢复运行提示
       const itemsA3 = [{ ...itemsA[0], elapsedMs: 9000 }];
       renderMenu({ connected: true, snapshot: { ...baseSnap, backgroundTasks: itemsA3, loadedAtMs: 5000 } });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender(() => Boolean(trigger?.classList.contains("has-background-tasks")), "reconnect fresh background tasks");
       const litReconnectFresh = trigger?.classList.contains("has-background-tasks") ?? false;
       const syncedReconnectFresh = fx.getLogs().bgSynced.at(-1)?.length ?? -1;
 
@@ -2926,7 +3013,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         backgroundScope: "device:b",
         snapshot: { ...baseSnap, threadId: "b", backgroundTasks: [], loadedAtMs: 6000 },
       });
-      await new Promise(r => setTimeout(r, 40));
+      await waitForRender(
+        () => !trigger?.classList.contains("has-background-tasks") && trigger?.title === "会话菜单",
+        "switched scope clears background tasks",
+      );
       const litSwitched = trigger?.classList.contains("has-background-tasks") ?? false;
       const titleSwitched = trigger?.title ?? "";
 
@@ -3400,63 +3490,74 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
     assert.match(runtimeSrc, /\bonRelatedThreadsChanged\s*:/, "useWorkspaceRuntime 必须向 eventsBridge 传入 onRelatedThreadsChanged");
 
     const sideHelperMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidePresenceManager.ts");
+    const composerDraftStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/composerDraftStore.ts");
+    const liveStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
     assert.equal(typeof sideHelperMod.dispatchOpenSideSession, "function", "必须导出 dispatchOpenSideSession 跨端打开分发器");
 
-    const opened = [];
+    const pcReaderStore = createReaderStore();
+    pcReaderStore.getState().setActiveSessionScope("thread:main");
+    const mainDraftStore = composerDraftStoreMod.createComposerDraftStore({
+      ...composerDraftStoreMod.createEmptyComposerDraft(),
+      text: "主会话未发送草稿",
+    });
+    const mainLiveStore = liveStoreMod.createThreadLiveStore();
+    mainLiveStore.getState().ingestTurnsPatch("main", {
+      mode: "replace",
+      turns: [{ id: "main-t1", status: "completed", items: [{ id: "main-u1", type: "userMessage", text: "主会话原始提问" }] }],
+      updatedAt: Date.now(),
+    });
     const selected = [];
     let readMarked = 0;
     let readyCalls = 0;
     let mainSelectedId = "main";
-    let mainDraft = "主会话未发送草稿";
     const historyLog = ["H1:main"];
 
-    // 1) PC 桌面端：交给右侧同文档标签，不切主会话、不改主草稿与历史，并触发 onViewReady
-    const pcMode = await sideHelperMod.dispatchOpenSideSession(
-      { threadId: "side-one", title: "侧边一", ephemeral: true },
-      createSideSessionDispatchOptions({
-        isMobileLayout: false,
-        parentThreadId: mainSelectedId,
-        opened,
-        selected,
-        onSelectMobile: id => {
-          mainSelectedId = id;
-        },
-        onMarkRead: () => {
-          readMarked += 1;
-        },
-        onViewReady: () => {
-          readyCalls += 1;
-        },
-      }),
-    );
+    const buildDispatchDeps = isMobileLayout => ({
+      isMobileLayout,
+      parentThreadId: mainSelectedId,
+      openPanelTab: item => {
+        pcReaderStore.getState().openTab({ kind: "side", threadId: item.threadId, title: item.title, sideSessionData: item }, `thread:${mainSelectedId}`);
+        pcReaderStore.getState().setPanelOpen(true, `thread:${mainSelectedId}`);
+        return true;
+      },
+      openMobilePage: async item => {
+        selected.push(item.threadId);
+        mainSelectedId = item.threadId;
+        mainDraftStore.getState().setDraft({ ...composerDraftStoreMod.createEmptyComposerDraft(), text: "" });
+        mainLiveStore.getState().ingestThreadMeta(item.threadId, { id: item.threadId, viewKind: "side", parentThreadId: "main" });
+        historyLog.push(`H${historyLog.length + 1}:${item.threadId}`);
+      },
+      markRead: async () => {
+        readMarked += 1;
+      },
+      onViewReady: () => {
+        readyCalls += 1;
+      },
+    });
+
+    // 1) PC 桌面端：交给右侧同文档标签，不走 openMobilePage，主会话、真实 composerDraftStore 草稿与历史均保持原样，并触发 onViewReady
+    const pcMode = await sideHelperMod.dispatchOpenSideSession({ threadId: "side-one", title: "侧边一", ephemeral: true }, buildDispatchDeps(false));
     assert.equal(pcMode, "panel");
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0].threadId, "side-one");
+    const pcTabs = pcReaderStore.getState().sessions["thread:main"]?.tabs ?? [];
+    assert.equal(pcTabs.length, 1);
+    assert.equal(pcTabs[0].kind, "side");
+    assert.equal(pcTabs[0].threadId, "side-one");
+    assert.equal(pcReaderStore.getState().sessions["thread:main"]?.open, true);
     assert.equal(mainSelectedId, "main", "PC 打开侧边不切换主会话");
-    assert.equal(mainDraft, "主会话未发送草稿", "PC 打开侧边不改主草稿");
+    assert.equal(mainDraftStore.getState().draft.text, "主会话未发送草稿", "PC 打开侧边不得破坏主会话草稿 Store");
+    assert.equal(mainLiveStore.getState().byThreadId["main"]?.turns?.length, 1, "PC 打开侧边不得破坏主会话 liveStore 历史");
     assert.deepEqual(historyLog, ["H1:main"], "PC 打开侧边不改浏览器历史");
     assert.equal(readyCalls, 1, "PC 打开侧边触发 onViewReady");
 
-    // 2) 手机/Android 端：不建右侧桌面标签，回退整页打开并自动标记已读
-    const mobileMode = await sideHelperMod.dispatchOpenSideSession(
-      { threadId: "side-mobile", title: "手机侧边", ephemeral: true },
-      createSideSessionDispatchOptions({
-        isMobileLayout: true,
-        parentThreadId: mainSelectedId,
-        opened,
-        selected,
-        onSelectMobile: id => {
-          mainSelectedId = id;
-        },
-        onMarkRead: () => {
-          readMarked += 1;
-        },
-      }),
-    );
+    // 2) 手机/Android 端：不建右侧桌面标签，回退整页打开（真实切换主视图/草稿/历史栈）并自动标记已读
+    const mobileMode = await sideHelperMod.dispatchOpenSideSession({ threadId: "side-mobile", title: "手机侧边", ephemeral: true }, buildDispatchDeps(true));
     assert.equal(mobileMode, "mobile-page");
-    assert.equal(opened.length, 1, "手机端不得误打开桌面侧边标签");
+    assert.equal(pcReaderStore.getState().sessions["thread:main"]?.tabs?.length, 1, "手机端不得误打开桌面侧边标签");
     assert.deepEqual(selected, ["side-mobile"]);
     assert.equal(mainSelectedId, "side-mobile");
+    assert.equal(mainDraftStore.getState().draft.text, "", "手机整页切换后主草稿切换为侧边草稿");
+    assert.deepEqual(historyLog, ["H1:main", "H2:side-mobile"], "手机整页切换应推进浏览器历史");
+    assert.equal(mainLiveStore.getState().byThreadId["main"]?.turns?.length, 1, "主会话已有历史轮次仍保留在 liveStore");
     assert.equal(readMarked, 1, "手机端整页打开侧边后应自动标记已读");
 
     // 3) 原生关闭事件：PC 跨会话卸载同文档侧边标签，手机整页查看中置 readOnly/sideThreadClosed 并返回父会话
@@ -3468,7 +3569,6 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
     store.getState().setActiveSessionScope("thread:other");
     store.getState().openTab({ kind: "file", path: "keep.md" }, "thread:other");
 
-    const liveStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
     const receiptStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
     const liveStore = liveStoreMod.createThreadLiveStore();
     const receiptStore = receiptStoreMod.createReceiptStore();
@@ -4139,12 +4239,8 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
 
   // LP-0684（build-05 实机回归 + 6072e9be6 assets/harness/app.js:112-113 & features/session/side-panel.js:123-135 & page-lifecycle.js:157-189）
   test("LP-0684 [build-05 回归]: 无论 pageshow/visibilitychange 监听注册顺序如何，pagehide 返回前台都同步续租且不重发、不误发离线/隐藏态", async () => {
-    const presenceMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidePresenceManager.ts");
-    const pageLifecycleMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/page-lifecycle.ts");
-    const lifecycleMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/lifecycle.ts");
-    const coreStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
-    const coreActionsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/actions.ts");
-
+    // 使用独立隔离的 Vite SSR 模块图加载 core/actions.ts 与 page-lifecycle.ts，避免 registerActions 污染跨用例全局 Map
+    const { getSsr, closeSsr } = createWorkspaceSsrLoader(REPO_ROOT);
     const prevWindow = globalThis.window;
     const prevDocument = globalThis.document;
     const prevLocation = globalThis.location;
@@ -4152,109 +4248,123 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
     const prevEventSource = globalThis.EventSource;
     const prevFetch = globalThis.fetch;
 
-    let onlineFlag = true;
-    const makeBus = createMemoryEventTarget;
-
-    const fakeLocation = { origin: "https://remote.example.com", protocol: "https:", hostname: "remote.example.com", hash: "", search: "", pathname: "/" };
-    const fakeWin = makeBus({ location: fakeLocation });
-    const fakeDoc = makeBus({
-      hidden: false,
-      activeElement: null,
-      documentElement: { dataset: {} },
-      hasFocus: () => true,
-      querySelector: () => null,
-    });
-    const fakeNav = {
-      get onLine() {
-        return onlineFlag;
-      },
-    };
-
-    const setupScenario = async ({ sideFirst, reinstallLifecycle = false, withSession = true }) => {
-      const calls = [];
-      const timers = new Map();
-      fakeDoc.hidden = false;
-      onlineFlag = true;
-      coreStateMod.setPageLeaving(false);
-      coreStateMod.setSession(
-        withSession
-          ? {
-              device: { id: "dev-b5-presence", createdAtMs: 1 },
-              serviceConnected: true,
-              capabilities: { sideIdleRelease: true },
-            }
-          : null,
-      );
-      coreStateMod.setTransportConnected(true);
-      coreStateMod.setConnected(true);
-
-      const manager = createSidePresenceManagerStub(presenceMod, {
-        timers,
-        calls,
-        prefix: "view-b5-",
-        getScope: () => "scope-b5",
-        isSideIdleReleaseEnabled: () => true,
-        isBackendOnline: () => coreStateMod.getTransportConnected() === true,
-        isMainConnected: () => coreStateMod.getConnected() === true,
-        isPageLeaving: coreStateMod.getPageLeaving,
-        isDocumentHidden: () => fakeDoc.hidden === true,
-      });
-
-      let stopLifecycle = () => {};
-      let stopPresence = () => {};
-      if (sideFirst) {
-        stopPresence = manager.installLifecycleListeners();
-        stopLifecycle = pageLifecycleMod.installPageLifecycle();
-      } else {
-        stopLifecycle = pageLifecycleMod.installPageLifecycle();
-        stopPresence = manager.installLifecycleListeners();
-        if (reinstallLifecycle) {
-          stopLifecycle = pageLifecycleMod.installPageLifecycle();
-        }
-      }
-
-      const mainSide = { id: "side-b05-main", backend: "codex", serviceSide: true, ephemeral: true };
-      const paneSide = { id: "side-b05-pane", backend: "antigravity", serviceSide: true, ephemeral: true };
-      manager.syncMainSidePresence({ threadId: mainSide.id, thread: mainSide });
-      manager.syncPaneSidePresence("pane-b5", { threadId: paneSide.id, thread: paneSide, visible: true });
-
-      return {
-        manager,
-        calls,
-        timers,
-        cleanup() {
-          stopPresence();
-          manager.dispose();
-          lifecycleMod.suspendPage();
-          stopLifecycle();
-          coreStateMod.setPageLeaving(false);
-          coreStateMod.setSession(null);
-          coreStateMod.setConnected(false);
-          coreStateMod.setTransportConnected(null);
-        },
-      };
-    };
-
-    let actionEvents = 0;
-    coreActionsMod.registerActions({
-      updateComposer: () => {
-        actionEvents += 1;
-      },
-      scheduleMessages: () => {
-        actionEvents += 1;
-      },
-      renderApprovals: () => {
-        actionEvents += 1;
-      },
-    });
-    globalThis.window = fakeWin;
-    globalThis.document = fakeDoc;
-    globalThis.location = fakeLocation;
-    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: fakeNav });
-    globalThis.EventSource = { CONNECTING: 0, OPEN: 1, CLOSED: 2 };
-    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ device: { id: "dev-b5-presence" }, serviceConnected: true }) });
+    let pageLifecycleMod = null;
+    let coreStateMod = null;
 
     try {
+      const ssr = await getSsr();
+      const [presenceMod, loadedPageLifecycleMod, lifecycleMod, loadedCoreStateMod, coreActionsMod] = await Promise.all([
+        ssr.ssrLoadModule("/src/workspace/runtime/sidePresenceManager.ts"),
+        ssr.ssrLoadModule("/src/protocol/session/page-lifecycle.ts"),
+        ssr.ssrLoadModule("/src/protocol/session/lifecycle.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/state.ts"),
+        ssr.ssrLoadModule("/src/protocol/core/actions.ts"),
+      ]);
+      pageLifecycleMod = loadedPageLifecycleMod;
+      coreStateMod = loadedCoreStateMod;
+
+      let onlineFlag = true;
+      const makeBus = createMemoryEventTarget;
+
+      const fakeLocation = { origin: "https://remote.example.com", protocol: "https:", hostname: "remote.example.com", hash: "", search: "", pathname: "/" };
+      const fakeWin = makeBus({ location: fakeLocation });
+      const fakeDoc = makeBus({
+        hidden: false,
+        activeElement: null,
+        documentElement: { dataset: {} },
+        hasFocus: () => true,
+        querySelector: () => null,
+      });
+      const fakeNav = {
+        get onLine() {
+          return onlineFlag;
+        },
+      };
+
+      const setupScenario = async ({ sideFirst, reinstallLifecycle = false, withSession = true }) => {
+        const calls = [];
+        const timers = new Map();
+        fakeDoc.hidden = false;
+        onlineFlag = true;
+        coreStateMod.setPageLeaving(false);
+        coreStateMod.setSession(
+          withSession
+            ? {
+                device: { id: "dev-b5-presence", createdAtMs: 1 },
+                serviceConnected: true,
+                capabilities: { sideIdleRelease: true },
+              }
+            : null,
+        );
+        coreStateMod.setTransportConnected(true);
+        coreStateMod.setConnected(true);
+
+        const manager = createSidePresenceManagerStub(presenceMod, {
+          timers,
+          calls,
+          prefix: "view-b5-",
+          getScope: () => "scope-b5",
+          isSideIdleReleaseEnabled: () => true,
+          isBackendOnline: () => coreStateMod.getTransportConnected() === true,
+          isMainConnected: () => coreStateMod.getConnected() === true,
+          isPageLeaving: coreStateMod.getPageLeaving,
+          isDocumentHidden: () => fakeDoc.hidden === true,
+        });
+
+        let stopLifecycle = () => {};
+        let stopPresence = () => {};
+        if (sideFirst) {
+          stopPresence = manager.installLifecycleListeners();
+          stopLifecycle = pageLifecycleMod.installPageLifecycle();
+        } else {
+          stopLifecycle = pageLifecycleMod.installPageLifecycle();
+          stopPresence = manager.installLifecycleListeners();
+          if (reinstallLifecycle) {
+            stopLifecycle = pageLifecycleMod.installPageLifecycle();
+          }
+        }
+
+        const mainSide = { id: "side-b05-main", backend: "codex", serviceSide: true, ephemeral: true };
+        const paneSide = { id: "side-b05-pane", backend: "antigravity", serviceSide: true, ephemeral: true };
+        manager.syncMainSidePresence({ threadId: mainSide.id, thread: mainSide });
+        manager.syncPaneSidePresence("pane-b5", { threadId: paneSide.id, thread: paneSide, visible: true });
+
+        return {
+          manager,
+          calls,
+          timers,
+          cleanup() {
+            stopPresence();
+            manager.dispose();
+            lifecycleMod.suspendPage();
+            stopLifecycle();
+            coreStateMod.setPageLeaving(false);
+            coreStateMod.setSession(null);
+            coreStateMod.setConnected(false);
+            coreStateMod.setTransportConnected(null);
+          },
+        };
+      };
+
+      let actionEvents = 0;
+      coreActionsMod.registerActions({
+        updateComposer: () => {
+          actionEvents += 1;
+        },
+        scheduleMessages: () => {
+          actionEvents += 1;
+        },
+        renderApprovals: () => {
+          actionEvents += 1;
+        },
+      });
+      globalThis.window = fakeWin;
+      globalThis.document = fakeDoc;
+      globalThis.location = fakeLocation;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: fakeNav });
+      globalThis.EventSource = { CONNECTING: 0, OPEN: 1, CLOSED: 2 };
+      globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ device: { id: "dev-b5-presence" }, serviceConnected: true }) });
+
       // 1) build-05 精确复现：sidePresence 先于 page-lifecycle 注册，pagehide -> pageshow 必须同步恢复主页面与多面板 visible=true
       const s1 = await setupScenario({ sideFirst: true });
       try {
@@ -4367,11 +4477,13 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
       fakeWin.dispatchEvent({ type: "pageshow" });
       assert.equal(s7.calls.length, countAfterCleanup, "清理监听并 dispose 后 pageshow 不得再触发 sidePresence");
     } finally {
-      pageLifecycleMod.uninstallPageLifecycle();
-      coreStateMod.setPageLeaving(false);
-      coreStateMod.setSession(null);
-      coreStateMod.setConnected(false);
-      coreStateMod.setTransportConnected(null);
+      pageLifecycleMod?.uninstallPageLifecycle();
+      if (coreStateMod) {
+        coreStateMod.setPageLeaving(false);
+        coreStateMod.setSession(null);
+        coreStateMod.setConnected(false);
+        coreStateMod.setTransportConnected(null);
+      }
       globalThis.window = prevWindow;
       globalThis.document = prevDocument;
       if (prevLocation === undefined) delete globalThis.location;
@@ -4381,6 +4493,7 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
       if (prevEventSource === undefined) delete globalThis.EventSource;
       else globalThis.EventSource = prevEventSource;
       globalThis.fetch = prevFetch;
+      await closeSsr();
     }
   });
 });
@@ -5894,20 +6007,37 @@ describe("LPK-reader-p1-07: 任务身份守卫、标签右键菜单、并发无�
     const waitStore = createReaderStore({ storage: null });
     waitStore.getState().setActiveSessionScope("thread:thread-a");
     const closedEvents = [];
-    const waitTab = waitStore.getState().openTab({ kind: "side-creation", requestId: "request-a" }, "thread:thread-a");
-    assert.ok(waitTab);
-    waitStore.getState().setPanelOpen(false, "thread:thread-a");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].open, false, "隐藏后等待面板不可见");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs.length, 1, "隐藏后须保留等待标签");
-    assert.equal(closedEvents.length, 0, "隐藏不能当成用户关闭等待标签");
-    const replacedSide = waitStore.getState().openTab({ kind: "side", threadId: "side-a", title: "侧边 A", replaceTabId: waitTab.tab.id }, "thread:thread-a");
-    assert.ok(replacedSide);
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].open, false, "隐藏态接替后须保持面板隐藏不弹出");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs.length, 1, "接替后只保留 1 个侧边会话标签");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs[0].kind, "side");
-    waitStore.getState().setPanelOpen(true, "thread:thread-a");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].open, true, "重新展开即可见接替后的侧边会话");
-    assert.equal(waitStore.getState().sessions["thread:thread-a"].activeTabId, replacedSide.tab.id);
+    let prevWaitTabs = [];
+    const unsubscribeWaitStore = waitStore.subscribe(state => {
+      const nextTabs = state.sessions["thread:thread-a"]?.tabs ?? [];
+      const nextIds = new Set(nextTabs.map(t => t.id));
+      for (const prevTab of prevWaitTabs) {
+        if (!nextIds.has(prevTab.id)) closedEvents.push(prevTab.id);
+      }
+      prevWaitTabs = nextTabs;
+    });
+    try {
+      const waitTab = waitStore.getState().openTab({ kind: "side-creation", requestId: "request-a" }, "thread:thread-a");
+      assert.ok(waitTab);
+      waitStore.getState().setPanelOpen(false, "thread:thread-a");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].open, false, "隐藏后等待面板不可见");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs.length, 1, "隐藏后须保留等待标签");
+      assert.equal(closedEvents.length, 0, "隐藏不能当成用户关闭等待标签");
+      const replacedSide = waitStore.getState().openTab({ kind: "side", threadId: "side-a", title: "侧边 A", replaceTabId: waitTab.tab.id }, "thread:thread-a");
+      assert.ok(replacedSide);
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].open, false, "隐藏态接替后须保持面板隐藏不弹出");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs.length, 1, "接替后只保留 1 个侧边会话标签");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].tabs[0].kind, "side");
+      waitStore.getState().setPanelOpen(true, "thread:thread-a");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].open, true, "重新展开即可见接替后的侧边会话");
+      assert.equal(waitStore.getState().sessions["thread:thread-a"].activeTabId, replacedSide.tab.id);
+      // 反证探针有效：显式关闭标签时订阅器必须捕获到被移除的标签 ID
+      closedEvents.length = 0;
+      waitStore.getState().closeTab(replacedSide.tab.id, "thread:thread-a");
+      assert.deepEqual(closedEvents, [replacedSide.tab.id], "显式 closeTab 时关闭监听必须真实捕获移除事件");
+    } finally {
+      unsubscribeWaitStore();
+    }
 
     // 3) C2-1496: 侧边文件回调拒绝非激活标签、后台主会话及授权失效后的请求
     const guardStore = createReaderStore({ storage: null });

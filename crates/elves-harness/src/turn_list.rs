@@ -4,9 +4,10 @@
 //! - 克隆整个容器为 O(1) 外层 `Arc` 引用计数，且 `Clone` 永远重置局部 `view_pin`，绝不向已发布快照传染强引用；
 //! - 单轮变更（`push`/`last_mut`/`get_mut`/`index_mut`）仅复制外层指针数组与目标单轮，其余未改轮次零拷贝；
 //! - `clear()` 在写盘确认前不销毁与回滚副本共享的 `Arc<TurnSlot>`，仅在落盘成功后经 `clear_slot_after_commit` 注销旧缓存槽；
-//! - 冷加载器仅读取 SQLite 主存储（旧 `*-session-turns/<id>.json` 只读回退已按 `v0.2.2` 退役窗口移除）。
+//! - 冷加载器优先读 SQLite 主存储，尚未入库时只读惰性回退旧 `*-session-turns/<id>.json`（保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.3.0）。
 
 use std::ops::{Deref, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -22,17 +23,20 @@ use crate::turn_cache::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnLoadDiagKind {
     SqliteUnreadable,
+    LegacyCorrupt,
+    LegacyUnreadable,
 }
 
 type PostLoadFn = Box<dyn Fn(&mut Vec<Value>) + Send + Sync>;
-type OnLoadErrorFn = Box<dyn Fn(TurnLoadDiagKind, &str, &str) + Send + Sync>;
+type OnLoadErrorFn = Box<dyn Fn(TurnLoadDiagKind, &str, &Path, &str) + Send + Sync>;
 
 /// Claude 与 Antigravity 共享的历史正文冷加载器（ARCH-R02 阶段 B / ARCH-R12 / ARCH-R25）：
-/// 1. 直接从必填 `session_store` SQLite 主存储读回并补水还原完整原文；
-/// 2. 库内尚未入库时返回空轮次集合（旧 `*-session-turns/<id>.json` 只读回退已按 `v0.2.2` 窗口退役）；
+/// 1. 优先从必填 `session_store` SQLite 主存储读回并补水还原完整原文；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `*-session-turns/<id>.json`（不删除、不截断旧文件；保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.3.0）；
 /// 3. 遇瞬时 IO/SQLite 占锁错误返回 `Err(())` 绝不缓存空结果，防止后续覆盖历史。
 pub(crate) struct SqliteTurnLoader {
     session_id: String,
+    legacy_path: PathBuf,
     session_store: Arc<SessionStoreBridge>,
     post_load: Option<PostLoadFn>,
     on_error: OnLoadErrorFn,
@@ -41,12 +45,14 @@ pub(crate) struct SqliteTurnLoader {
 impl SqliteTurnLoader {
     pub(crate) fn new(
         session_id: String,
+        legacy_path: PathBuf,
         session_store: Arc<SessionStoreBridge>,
         post_load: Option<PostLoadFn>,
         on_error: OnLoadErrorFn,
     ) -> Self {
         Self {
             session_id,
+            legacy_path,
             session_store,
             post_load,
             on_error,
@@ -64,19 +70,55 @@ impl TurnLoader for SqliteTurnLoader {
                 if let Some(post_load) = self.post_load.as_ref() {
                     post_load(&mut turns);
                 }
-                Ok(TurnLoadOutcome {
+                return Ok(TurnLoadOutcome {
                     turns,
                     corrupt: false,
-                })
+                });
             }
-            Ok(None) => Ok(TurnLoadOutcome {
+            Ok(None) => {}
+            Err(failure) => {
+                (self.on_error)(
+                    TurnLoadDiagKind::SqliteUnreadable,
+                    &self.session_id,
+                    &self.legacy_path,
+                    &failure.to_string(),
+                );
+                return Err(());
+            }
+        }
+        match std::fs::read(&self.legacy_path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
+                Ok(mut turns) => {
+                    if let Some(post_load) = self.post_load.as_ref() {
+                        post_load(&mut turns);
+                    }
+                    Ok(TurnLoadOutcome {
+                        turns,
+                        corrupt: false,
+                    })
+                }
+                Err(failure) => {
+                    (self.on_error)(
+                        TurnLoadDiagKind::LegacyCorrupt,
+                        &self.session_id,
+                        &self.legacy_path,
+                        &failure.to_string(),
+                    );
+                    Ok(TurnLoadOutcome {
+                        turns: Vec::new(),
+                        corrupt: true,
+                    })
+                }
+            },
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(TurnLoadOutcome {
                 turns: Vec::new(),
                 corrupt: false,
             }),
             Err(failure) => {
                 (self.on_error)(
-                    TurnLoadDiagKind::SqliteUnreadable,
+                    TurnLoadDiagKind::LegacyUnreadable,
                     &self.session_id,
+                    &self.legacy_path,
                     &failure.to_string(),
                 );
                 Err(())
@@ -550,14 +592,21 @@ impl<P: TurnListPolicy> TurnList<P> {
         self.staged.is_some() || self.slot.as_ref().is_none_or(|slot| slot.is_loaded())
     }
 
-    /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时直接按主键查 SQLite `session_meta.turn_count`。
-    pub(crate) fn has_any_content(&self, id: &str, session_store: &SessionStoreBridge) -> bool {
+    /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时优先按主键查 SQLite `session_meta.turn_count`（阶段 C 真源），
+    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.3.0），不读盘解析 JSON。
+    pub(crate) fn has_any_content_with_legacy(
+        &self,
+        id: &str,
+        session_store: &SessionStoreBridge,
+        legacy_path: Option<PathBuf>,
+    ) -> bool {
         if let Some(loaded) = self.loaded_arc() {
             return !loaded.is_empty();
         }
-        session_store
-            .session_turn_count_blocking(id)
-            .is_some_and(|turn_count| turn_count > 0)
+        if let Some(turn_count) = session_store.session_turn_count_blocking(id) {
+            return turn_count > 0;
+        }
+        legacy_path.is_some_and(|path| std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2))
     }
 
     /// 不记入改动的按轮次共享可变切片（启动归一化与统计回填使用；调用方经 `TurnMut` 仅克隆实际改动的轮次）。

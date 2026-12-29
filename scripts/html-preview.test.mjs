@@ -511,76 +511,134 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
     assert.ok(ctrlResult.calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/ctrl-lease-3"));
 
     // 2) 真实 React DOM 验证 sandbox / referrerpolicy / 刷新 / 同标签原地预览与源码分段切换 / 无安全沙盒与浏览器打开 / 主题变化不重建 iframe
-    const result = await evalInPage(
-      cdp,
-      `(async () => {
-        const fx = window.__htmlPreviewFixture;
-        fx.store.getState().setActiveSessionScope("thread:dom-1");
-        fx.store.getState().openTab({ kind: "html-preview", path: "temp/demo.html" }, "thread:dom-1");
-        await new Promise(r => setTimeout(r, 80));
-        const initialTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
-        const initialTabCount = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
-        const frame1 = document.querySelector('[data-reader-view="html-preview"] iframe');
-        const sandbox = frame1?.getAttribute("sandbox");
-        const refPolicy = frame1?.getAttribute("referrerpolicy");
-        const src1 = frame1?.getAttribute("src");
-        // 主题变化不重建 iframe 实例
-        document.documentElement.dataset.theme = "dark";
-        await new Promise(r => setTimeout(r, 30));
-        const sameAfterTheme = document.querySelector('[data-reader-view="html-preview"] iframe') === frame1;
-        // 2) 真实 React DOM 验证 sandbox / referrerpolicy / 刷新 / 预览与源码统一分段切换 / 无安全沙盒与浏览器打开 / 主题变化不重建 iframe
-        const previewHost = document.querySelector('[data-reader-view="html-preview"]');
-        const previewText = previewHost?.textContent || "";
-        const buttons = [...(previewHost?.querySelectorAll("button") ?? [])];
-        const hasOpenBrowserBtn = buttons.some(b => b.textContent?.includes("浏览器打开"));
-        const hasSandboxBadge = previewText.includes("安全沙盒");
-        // 点击页头刷新图标按钮签发新租约并撤销旧租约
-        buttons.find(b => b.getAttribute("aria-label") === "刷新预览" || b.textContent?.includes("刷新"))?.click();
-        await new Promise(r => setTimeout(r, 80));
-        const src2 = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src");
-        // 点击「源码」分段选项在同一个标签内原地切到源码（LP-0187：切源码立即撤销当前 HTML 预览租约 lease-2 并销毁 iframe）
-        const sourceBtn = [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
-        sourceBtn?.click();
-        await new Promise(r => setTimeout(r, 80));
-        const sourceTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
-        const tabCountAfterSource = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
-        const iframesInSource = document.querySelectorAll("iframe").length;
-        const fileView = document.querySelector('[data-reader-view="file"]');
-        const fileViewOpen = Boolean(fileView);
-        const fileControlsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
-        // 点击「预览」分段在同一个标签内原地切回预览（拿新租约 lease-3），再更换授权销毁全部 iframe 并按 auth-changed 撤销 lease-3
-        const previewBtn = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "预览");
-        previewBtn?.click();
-        await new Promise(r => setTimeout(r, 80));
-        const restoredTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
-        const tabCountAfterBackToPreview = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
-        const iframesAfterBackToPreview = document.querySelectorAll("iframe").length;
-        fx.setAuthEpoch(2);
-        await new Promise(r => setTimeout(r, 60));
-        const iframesAfterAuth = document.querySelectorAll("iframe").length;
-        return {
-          initialTabId,
-          sourceTabId,
-          restoredTabId,
-          initialTabCount,
-          tabCountAfterSource,
-          tabCountAfterBackToPreview,
-          iframesInSource,
-          iframesAfterBackToPreview,
-          sandbox,
-          refPolicy,
-          src1,
-          src2,
-          sameAfterTheme,
-          hasOpenBrowserBtn,
-          hasSandboxBadge,
-          fileViewOpen,
-          fileControlsText,
-          iframesAfterAuth,
-          revoked: fx.getRevokedLeases(),
-        };
-      })()`,
-    );
+    let result;
+    try {
+      await evalInPage(
+        cdp,
+        `(() => {
+          const fx = window.__htmlPreviewFixture;
+          fx.store.getState().setActiveSessionScope("thread:dom-1");
+          fx.store.getState().openTab({ kind: "html-preview", path: "temp/demo.html" }, "thread:dom-1");
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `/\\/preview\\/lease-1\\/temp\\/demo\\.html$/.test(document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src") || "")`,
+        { timeoutMs: 7000 },
+      );
+      const step1 = await evalInPage(
+        cdp,
+        `(async () => {
+          const fx = window.__htmlPreviewFixture;
+          const initialTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+          const initialTabCount = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
+          const frame1 = document.querySelector('[data-reader-view="html-preview"] iframe');
+          window.__htmlPreviewThemeFrame1 = frame1;
+          const sandbox = frame1?.getAttribute("sandbox");
+          const refPolicy = frame1?.getAttribute("referrerpolicy");
+          const src1 = frame1?.getAttribute("src");
+          // 主题变化不重建 iframe 实例（双 rAF 确认主题更新已落盘后断言同节点）
+          document.documentElement.dataset.theme = "dark";
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const sameAfterTheme = document.querySelector('[data-reader-view="html-preview"] iframe') === window.__htmlPreviewThemeFrame1;
+          const previewHost = document.querySelector('[data-reader-view="html-preview"]');
+          const previewText = previewHost?.textContent || "";
+          const buttons = [...(previewHost?.querySelectorAll("button") ?? [])];
+          const hasOpenBrowserBtn = buttons.some(b => b.textContent?.includes("浏览器打开"));
+          const hasSandboxBadge = previewText.includes("安全沙盒");
+          // 点击页头刷新图标按钮签发新租约并撤销旧租约
+          buttons.find(b => b.getAttribute("aria-label") === "刷新预览" || b.textContent?.includes("刷新"))?.click();
+          return { initialTabId, initialTabCount, sandbox, refPolicy, src1, sameAfterTheme, hasOpenBrowserBtn, hasSandboxBadge };
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const src = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src") || "";
+          const revoked = window.__htmlPreviewFixture.getRevokedLeases();
+          return /\\/preview\\/lease-2\\/temp\\/demo\\.html$/.test(src) && revoked.some(r => r.leaseId === "lease-1" && r.reason === "lease-replaced");
+        })()`,
+        { timeoutMs: 7000 },
+      );
+      const src2 = await evalInPage(
+        cdp,
+        `(() => {
+          const previewHost = document.querySelector('[data-reader-view="html-preview"]');
+          const src = previewHost?.querySelector("iframe")?.getAttribute("src") ?? null;
+          // 点击「源码」分段选项在同一个标签内原地切到源码（LP-0187：切源码立即撤销当前 HTML 预览租约 lease-2 并销毁 iframe）
+          const sourceBtn = [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
+          sourceBtn?.click();
+          return src;
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const fileView = document.querySelector('[data-reader-view="file"]');
+          const iframes = document.querySelectorAll("iframe").length;
+          const revoked = window.__htmlPreviewFixture.getRevokedLeases();
+          return Boolean(fileView) && iframes === 0 && revoked.some(r => r.leaseId === "lease-2");
+        })()`,
+        { timeoutMs: 7000 },
+      );
+      const stepSource = await evalInPage(
+        cdp,
+        `(() => {
+          const fx = window.__htmlPreviewFixture;
+          const sourceTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+          const tabCountAfterSource = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
+          const iframesInSource = document.querySelectorAll("iframe").length;
+          const fileView = document.querySelector('[data-reader-view="file"]');
+          const fileViewOpen = Boolean(fileView);
+          const fileControlsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
+          // 点击「预览」分段在同一个标签内原地切回预览（拿新租约 lease-3），再更换授权销毁全部 iframe 并按 auth-changed 撤销 lease-3
+          const previewBtn = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "预览");
+          previewBtn?.click();
+          return { sourceTabId, tabCountAfterSource, iframesInSource, fileViewOpen, fileControlsText };
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `/\\/preview\\/lease-3\\/temp\\/demo\\.html$/.test(document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src") || "")`,
+        { timeoutMs: 7000 },
+      );
+      const stepBack = await evalInPage(
+        cdp,
+        `(() => {
+          const fx = window.__htmlPreviewFixture;
+          const restoredTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+          const tabCountAfterBackToPreview = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
+          const iframesAfterBackToPreview = document.querySelectorAll("iframe").length;
+          fx.setAuthEpoch(2);
+          return { restoredTabId, tabCountAfterBackToPreview, iframesAfterBackToPreview };
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const iframes = document.querySelectorAll("iframe").length;
+          const revoked = window.__htmlPreviewFixture.getRevokedLeases();
+          return iframes === 0 && revoked.some(r => r.leaseId === "lease-3" && r.reason === "auth-changed");
+        })()`,
+        { timeoutMs: 7000 },
+      );
+      const stepAuth = await evalInPage(
+        cdp,
+        `(() => ({
+          iframesAfterAuth: document.querySelectorAll("iframe").length,
+          revoked: window.__htmlPreviewFixture.getRevokedLeases(),
+        }))()`,
+      );
+      result = {
+        ...step1,
+        src2,
+        ...stepSource,
+        ...stepBack,
+        ...stepAuth,
+      };
+    } finally {
+      await evalInPage(cdp, `(() => { delete window.__htmlPreviewThemeFrame1; })()`).catch(() => {});
+    }
 
     assert.equal(result.initialTabCount, 1, "打开 HTML 文件初始只应有 1 个标签页");
     assert.equal(result.tabCountAfterSource, 1, "点击「源码」必须在同一个标签页内原地切换，绝不打开第二个标签页");
@@ -622,15 +680,29 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
 
 test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租约接口", async () => {
   await withHtmlFixtureBrowser(async ({ cdp }) => {
-    const result = await evalInPage(
+    await evalInPage(
       cdp,
       `(async () => {
         const fx = window.__htmlPreviewFixture;
         fx.setAllowHtmlPreview(false);
-        await new Promise(r => setTimeout(r, 30));
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
         fx.store.getState().setActiveSessionScope("thread:remote-1");
         fx.store.getState().openTab({ kind: "file", path: "docs/page.html" }, "thread:remote-1");
-        await new Promise(r => setTimeout(r, 80));
+      })()`,
+    );
+    await waitForPageCondition(
+      cdp,
+      `(() => {
+        const fileView = document.querySelector('[data-reader-view="file"]');
+        const tab = window.__htmlPreviewFixture.store.getState().sessions["thread:remote-1"]?.tabs.find(t => t.path === "docs/page.html");
+        return Boolean(fileView && tab?.loadState === "ready");
+      })()`,
+      { timeoutMs: 7000 },
+    );
+    const result = await evalInPage(
+      cdp,
+      `(() => {
+        const fx = window.__htmlPreviewFixture;
         const fileView = document.querySelector('[data-reader-view="file"]');
         const iframeCount = document.querySelectorAll("iframe").length;
         const buttonsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
@@ -654,9 +726,10 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
 
     // 搬自 6072e9be6 scripts/html-preview.test.mjs:353 & session-files.js:1191（LP-0347）：
     // 未声明 workspaceHtmlPreview（undefined / 初始 capabilities={}）及组件省略 allowHtmlPreview 时，必须默认关闭 HTML 隔离预览，绝不请求租约。
-    const defaultProbeResult = await evalInPage(
+    let defaultProbeResult;
+    await evalInPage(
       cdp,
-      `(async () => {
+      `(() => {
         const fx = window.__htmlPreviewFixture;
         const runtimeCalls = [];
         const unmountProbe = fx.mountDefaultProbe(async (input, init = {}) => {
@@ -702,17 +775,65 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
             },
           },
         });
-        try {
-          await new Promise(r => setTimeout(r, 180));
+        window.__defaultProbeTestState = { runtimeCalls, standaloneCalls, unmountProbe, unmountStandalone };
+      })()`,
+    );
+    try {
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const st = window.__defaultProbeTestState;
           const api = window.__defaultProbeApi;
-          // 1) 未传 allowHtmlPreview 的 WorkspaceReader 从文件树点击 HTML 文件，应保持源码模式不请求租约
+          const standaloneFileView = document.querySelector('#standalone-preview-root [data-reader-view="file"]');
+          return Boolean(
+            api &&
+              st?.runtimeCalls.some(c => c.pathname === "/api/session") &&
+              st?.standaloneCalls.some(c => c.pathname === "/api/session") &&
+              standaloneFileView,
+          );
+        })()`,
+        { timeoutMs: 7000 },
+      );
+
+      // 1) 未传 allowHtmlPreview 的 WorkspaceReader 从文件树点击 HTML 文件，应保持源码模式不请求租约
+      await evalInPage(
+        cdp,
+        `(() => {
+          const api = window.__defaultProbeApi;
           api.probeStore.getState().setActiveSessionScope("thread:default-reader");
           api.probeStore.getState().openTab({ kind: "files" }, "thread:default-reader");
-          await new Promise(r => setTimeout(r, 100));
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `[...document.querySelectorAll('[data-probe="default-reader"] button')].some(b => b.textContent?.includes("default.html"))`,
+        { timeoutMs: 7000 },
+      );
+      await evalInPage(
+        cdp,
+        `(() => {
           const readerEl = document.querySelector('[data-probe="default-reader"]');
           const fileRowBtn = [...(readerEl?.querySelectorAll("button") ?? [])].find(b => b.textContent?.includes("default.html"));
           fileRowBtn?.click();
-          await new Promise(r => setTimeout(r, 100));
+        })()`,
+      );
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const tabs = window.__defaultProbeApi.probeStore.getState().sessions["thread:default-reader"]?.tabs ?? [];
+          const tab = tabs.find(t => t.path === "docs/default.html");
+          return Boolean(tab && tab.loadState === "ready");
+        })()`,
+        { timeoutMs: 7000 },
+      );
+
+      defaultProbeResult = await evalInPage(
+        cdp,
+        `(async () => {
+          const fx = window.__htmlPreviewFixture;
+          const api = window.__defaultProbeApi;
+          const { runtimeCalls, standaloneCalls } = window.__defaultProbeTestState;
+          const readerEl = document.querySelector('[data-probe="default-reader"]');
           const readerTabs = api.probeStore.getState().sessions["thread:default-reader"]?.tabs ?? [];
           const openedReaderTab = readerTabs.find(t => t.path === "docs/default.html");
 
@@ -758,12 +879,21 @@ test("非桌面端打开 HTML 保持源码模式且绝不请求 HTML 预览租�
             standaloneHasPreviewToggle: standaloneBtns.includes("预览"),
             standalonePreviewLeaseCalls: standaloneCalls.filter(c => c.pathname === "/api/workspace/html-preview-session").length,
           };
-        } finally {
-          unmountStandalone();
-          unmountProbe();
-        }
-      })()`,
-    );
+        })()`,
+      );
+    } finally {
+      await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__defaultProbeTestState;
+          if (st) {
+            st.unmountStandalone?.();
+            st.unmountProbe?.();
+            delete window.__defaultProbeTestState;
+          }
+        })()`,
+      ).catch(() => {});
+    }
 
     assert.equal(defaultProbeResult.openedReaderTabKind, "file", "WorkspaceReader 缺省 allowHtmlPreview 时打开 HTML 必须保持源码模式");
     assert.equal(defaultProbeResult.readerIframeCount, 0, "WorkspaceReader 缺省 allowHtmlPreview 时不得创建 iframe");
@@ -1249,9 +1379,10 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
   // 搬自 6072e9be6 scripts/html-preview.test.mjs:492-616（LP-0347）：
   // 真实 React DOM 验证 3 槽 LRU 淘汰挂起占位（/挂起/）、切回自动重建并淘汰次老标签、pagehide 触发 keepalive DELETE 与单标签关闭销毁 iframe。
   await withHtmlFixtureBrowser(async ({ cdp }) => {
-    const domRes = await evalInPage(
+    let domRes;
+    await evalInPage(
       cdp,
-      `(async () => {
+      `(() => {
         const fx = window.__htmlPreviewFixture;
         const revokedCalls = [];
         const keepaliveRevoked = [];
@@ -1280,29 +1411,64 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
           }
           return jsonResp({ ok: true });
         });
-        try {
-          await new Promise(r => setTimeout(r, 80));
-          const { store: lruStore, controller: lruController } = window.__lruDomApi;
-          const root = document.querySelector("#lru-dom-root");
-          const tabIds = [];
-          for (let i = 1; i <= 4; i += 1) {
-            const scopeKey = \`thread:lru-\${i}\`;
+        window.__lruDomTestState = { unmount, revokedCalls, keepaliveRevoked, tabIds: [], frame2Ref: null, frame3Ref: null, extraId: null, extraFrame: null };
+      })()`,
+    );
+    try {
+      await waitForPageCondition(cdp, `Boolean(window.__lruDomApi && document.querySelector("#lru-dom-root"))`, { timeoutMs: 7000 });
+      for (let i = 1; i <= 4; i += 1) {
+        const openedId = await evalInPage(
+          cdp,
+          `(async () => {
+            const { store: lruStore, controller: lruController } = window.__lruDomApi;
+            const scopeKey = ${JSON.stringify(`thread:lru-${i}`)};
             lruStore.getState().setActiveSessionScope(scopeKey);
-            const id = await lruController.openHtmlPreviewTab({ scopeKey, threadId: \`lru-\${i}\` }, \`temp/page-\${i}.html\`);
-            tabIds.push({ scopeKey, id });
-            await new Promise(r => setTimeout(r, 40));
-          }
-          await new Promise(r => setTimeout(r, 60));
-
+            const id = await lruController.openHtmlPreviewTab({ scopeKey, threadId: ${JSON.stringify(`lru-${i}`)} }, ${JSON.stringify(`temp/page-${i}.html`)});
+            window.__lruDomTestState.tabIds.push({ scopeKey, id });
+            return id;
+          })()`,
+        );
+        await waitForPageCondition(
+          cdp,
+          `Boolean(document.querySelector(\`#lru-dom-root [data-html-keepalive-tab=\${JSON.stringify(${JSON.stringify(openedId)})}] iframe\`))`,
+          { timeoutMs: 7000 },
+        );
+      }
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const root = document.querySelector("#lru-dom-root");
+          const tabIds = window.__lruDomTestState.tabIds;
           const slotOf = id => root?.querySelector(\`[data-html-keepalive-tab="\${id}"]\`) ?? null;
-          const slot0Before = slotOf(tabIds[0].id);
-          const slot1Before = slotOf(tabIds[1].id);
-          const slot2Before = slotOf(tabIds[2].id);
-          const slot3Before = slotOf(tabIds[3].id);
-          const frame2Ref = slot2Before?.querySelector("iframe") ?? null;
-          const frame3Ref = slot3Before?.querySelector("iframe") ?? null;
+          const s0 = slotOf(tabIds[0].id);
+          return Boolean(
+            root &&
+              root.querySelectorAll("iframe").length === 3 &&
+              s0 &&
+              s0.getAttribute("data-html-suspended") === "true" &&
+              !s0.querySelector("iframe") &&
+              slotOf(tabIds[1].id)?.querySelector("iframe") &&
+              slotOf(tabIds[2].id)?.querySelector("iframe") &&
+              slotOf(tabIds[3].id)?.querySelector("iframe"),
+          );
+        })()`,
+        { timeoutMs: 7000 },
+      );
 
-          const after4 = {
+      const after4 = await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          const { store: lruStore } = window.__lruDomApi;
+          const root = document.querySelector("#lru-dom-root");
+          const slotOf = id => root?.querySelector(\`[data-html-keepalive-tab="\${id}"]\`) ?? null;
+          const slot0Before = slotOf(st.tabIds[0].id);
+          const slot1Before = slotOf(st.tabIds[1].id);
+          const slot2Before = slotOf(st.tabIds[2].id);
+          const slot3Before = slotOf(st.tabIds[3].id);
+          st.frame2Ref = slot2Before?.querySelector("iframe") ?? null;
+          st.frame3Ref = slot3Before?.querySelector("iframe") ?? null;
+          const snapshot = {
             totalIframes: root?.querySelectorAll("iframe").length ?? -1,
             slot0Exists: Boolean(slot0Before),
             slot0Iframe: Boolean(slot0Before?.querySelector("iframe")),
@@ -1312,17 +1478,45 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
             slot2Iframe: Boolean(slot2Before?.querySelector("iframe")),
             slot3Iframe: Boolean(slot3Before?.querySelector("iframe")),
           };
-
           // 切回最老被淘汰标签 tabs[0]：自动重建 iframe，淘汰次老隐藏标签 tabs[1]，tabs[2]/tabs[3] 原 iframe 不重建
-          lruStore.getState().setActiveSessionScope(tabIds[0].scopeKey);
-          lruStore.getState().selectTab(tabIds[0].id, tabIds[0].scopeKey);
-          await new Promise(r => setTimeout(r, 80));
-          const slot0After = slotOf(tabIds[0].id);
-          const slot1After = slotOf(tabIds[1].id);
-          const slot2After = slotOf(tabIds[2].id);
-          const slot3After = slotOf(tabIds[3].id);
+          lruStore.getState().setActiveSessionScope(st.tabIds[0].scopeKey);
+          lruStore.getState().selectTab(st.tabIds[0].id, st.tabIds[0].scopeKey);
+          return snapshot;
+        })()`,
+      );
 
-          const afterRevisit = {
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const root = document.querySelector("#lru-dom-root");
+          const tabIds = window.__lruDomTestState.tabIds;
+          const slotOf = id => root?.querySelector(\`[data-html-keepalive-tab="\${id}"]\`) ?? null;
+          const s0 = slotOf(tabIds[0].id);
+          const s1 = slotOf(tabIds[1].id);
+          return Boolean(
+            root &&
+              root.querySelectorAll("iframe").length === 3 &&
+              s0?.querySelector("iframe") &&
+              s0.getAttribute("data-html-suspended") === "false" &&
+              s1 &&
+              !s1.querySelector("iframe") &&
+              s1.getAttribute("data-html-suspended") === "true",
+          );
+        })()`,
+        { timeoutMs: 7000 },
+      );
+
+      const afterRevisit = await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          const root = document.querySelector("#lru-dom-root");
+          const slotOf = id => root?.querySelector(\`[data-html-keepalive-tab="\${id}"]\`) ?? null;
+          const slot0After = slotOf(st.tabIds[0].id);
+          const slot1After = slotOf(st.tabIds[1].id);
+          const slot2After = slotOf(st.tabIds[2].id);
+          const slot3After = slotOf(st.tabIds[3].id);
+          const snapshot = {
             totalIframes: root?.querySelectorAll("iframe").length ?? -1,
             slot0Iframe: Boolean(slot0After?.querySelector("iframe")),
             slot0Suspended: slot0After?.getAttribute("data-html-suspended"),
@@ -1330,38 +1524,96 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
             slot1Iframe: Boolean(slot1After?.querySelector("iframe")),
             slot1Suspended: slot1After?.getAttribute("data-html-suspended"),
             slot1Text: slot1After?.textContent?.trim() || "",
-            slot2SameFrame: slot2After?.querySelector("iframe") === frame2Ref && Boolean(frame2Ref),
-            slot3SameFrame: slot3After?.querySelector("iframe") === frame3Ref && Boolean(frame3Ref),
+            slot2SameFrame: slot2After?.querySelector("iframe") === st.frame2Ref && Boolean(st.frame2Ref),
+            slot3SameFrame: slot3After?.querySelector("iframe") === st.frame3Ref && Boolean(st.frame3Ref),
           };
-
           // 模拟 pagehide 卸载：触发 keepalive DELETE 撤销全部 4 个活跃预览租约
           window.dispatchEvent(new Event("pagehide"));
-          await new Promise(r => setTimeout(r, 80));
-          const keepaliveAfterPageHide = [...keepaliveRevoked];
+          return snapshot;
+        })()`,
+      );
 
+      await waitForPageCondition(cdp, `window.__lruDomTestState.keepaliveRevoked.length === 4`, { timeoutMs: 7000 });
+      const keepaliveAfterPageHide = await evalInPage(
+        cdp,
+        `(async () => {
+          const st = window.__lruDomTestState;
+          const keepaliveSnapshot = [...st.keepaliveRevoked];
           // 单独打开第 5 个标签并关闭：立即销毁 iframe 且调用 DELETE 撤销租约
+          const { store: lruStore, controller: lruController } = window.__lruDomApi;
           lruStore.getState().setActiveSessionScope("thread:lru-extra");
-          const extraId = await lruController.openHtmlPreviewTab({ scopeKey: "thread:lru-extra", threadId: "lru-extra" }, "temp/extra.html");
-          await new Promise(r => setTimeout(r, 60));
-          const extraSlotBefore = slotOf(extraId);
-          const extraFrame = extraSlotBefore?.querySelector("iframe") ?? null;
-          lruStore.getState().closeTab(extraId, "thread:lru-extra");
-          await new Promise(r => setTimeout(r, 60));
+          st.extraId = await lruController.openHtmlPreviewTab({ scopeKey: "thread:lru-extra", threadId: "lru-extra" }, "temp/extra.html");
+          return keepaliveSnapshot;
+        })()`,
+      );
 
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const root = document.querySelector("#lru-dom-root");
+          const id = window.__lruDomTestState.extraId;
+          return Boolean(id && root?.querySelector(\`[data-html-keepalive-tab="\${id}"] iframe\`));
+        })()`,
+        { timeoutMs: 7000 },
+      );
+
+      const extraHadFrame = await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          const { store: lruStore } = window.__lruDomApi;
+          const root = document.querySelector("#lru-dom-root");
+          const extraSlotBefore = root?.querySelector(\`[data-html-keepalive-tab="\${st.extraId}"]\`) ?? null;
+          st.extraFrame = extraSlotBefore?.querySelector("iframe") ?? null;
+          lruStore.getState().closeTab(st.extraId, "thread:lru-extra");
+          return Boolean(st.extraFrame);
+        })()`,
+      );
+
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          const root = document.querySelector("#lru-dom-root");
+          const slot = root?.querySelector(\`[data-html-keepalive-tab="\${st.extraId}"]\`);
+          const revokedExtra = st.revokedCalls.some(c => c.pathname === "/api/workspace/html-preview-session/lru-lease-5");
+          return !slot && !st.extraFrame?.isConnected && revokedExtra;
+        })()`,
+        { timeoutMs: 7000 },
+      );
+
+      const extraAfterClose = await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          const root = document.querySelector("#lru-dom-root");
           return {
-            after4,
-            afterRevisit,
-            keepaliveAfterPageHide,
-            extraHadFrame: Boolean(extraFrame),
-            extraFrameConnectedAfterClose: Boolean(extraFrame?.isConnected),
-            extraSlotAfterClose: Boolean(slotOf(extraId)),
-            revokedPaths: revokedCalls.map(c => c.pathname),
+            extraFrameConnectedAfterClose: Boolean(st.extraFrame?.isConnected),
+            extraSlotAfterClose: Boolean(root?.querySelector(\`[data-html-keepalive-tab="\${st.extraId}"]\`)),
+            revokedPaths: st.revokedCalls.map(c => c.pathname),
           };
-        } finally {
-          unmount();
-        }
-      })()`,
-    );
+        })()`,
+      );
+
+      domRes = {
+        after4,
+        afterRevisit,
+        keepaliveAfterPageHide,
+        extraHadFrame,
+        ...extraAfterClose,
+      };
+    } finally {
+      await evalInPage(
+        cdp,
+        `(() => {
+          const st = window.__lruDomTestState;
+          if (st) {
+            st.unmount?.();
+            delete window.__lruDomTestState;
+          }
+        })()`,
+      ).catch(() => {});
+    }
 
     assert.equal(domRes.after4.totalIframes, 3, "DOM 中同时保活的活跃 HTML iframe 最多 3 个");
     assert.equal(domRes.after4.slot0Exists, true, "超出上限 3 后最老隐藏标签应保留挂起占位容器");
@@ -1390,12 +1642,20 @@ test("跨标签 LRU 最多保活 3 个活跃 HTML iframe，切回被淘汰标签
   });
 });
 
-test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储及 Cookie/父窗口/API/导航沙箱边界", async () => {
+// 注：后端 `crates/elves-harness/src/http_api.rs:879-919` 对隔离 Host 访问 /api/* 返回 403、主 Host 访问 /preview/* 返回 403
+// 以及服务端响应头下发逻辑，由 Rust 端 `crates/elves-harness/src/workspace/html_preview_tests.rs` 的
+// `desktop_html_preview_end_to_end_isolation_assets_and_revocation` 承担真实端到端校验。
+// 本用例在真实无头 Chromium 中验证三项浏览器与前端行为：
+// 1) React `WorkspaceReader` + `HtmlPreviewView` 渲染的 `<iframe sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer">`
+//    在跨源隔离场景下的真实浏览器边界（跨目录资源、独立存储、Cookie 隔离、父窗口阻断、alert/top 导航沙箱拦截）；
+// 2) 真实无头 Chromium 收到隔离预览响应头 `Content-Security-Policy: ... connect-src 'self'` 后，在浏览器层拦截跨源访问主站 API（`mainApiBlocked === true` 且 `serverLog.mainApiHits === 0`）；
+// 3) 前端 `createReaderController.openHtmlPreviewTab` + `HtmlPreviewView` 面对 HTTP 403 租约拒绝响应时的降级卡片行为（仅验证前端处理 403 响应，不冒充 Rust 后端策略校验）。
+test("真实无头 Chromium 验证隔离源 iframe 沙箱与 CSP 跨源 API 阻断边界及前端处理 403 租约拒绝响应", async () => {
   const exe = await findHeadlessBrowserExecutable();
   assert.ok(exe, "必须存在可用无头浏览器以执行真实隔离源沙箱边界验证");
 
   const leaseId = "lease-chromium-e2e";
-  const serverLog = { previewCookies: [], mainApiHits: 0 };
+  const serverLog = { previewCookies: [], mainApiHits: 0, forbiddenLeaseRequests: 0 };
   const routes = await getHtmlFixtureRoutes();
 
   const server = http.createServer((req, res) => {
@@ -1406,16 +1666,7 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
 
     if (host === previewHost) {
       serverLog.previewCookies.push(req.headers.cookie || "");
-      if (!url.pathname.startsWith("/preview/")) {
-        res.writeHead(403, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-          "Referrer-Policy": "no-referrer",
-        });
-        res.end(JSON.stringify({ ok: false, error: "隔离预览来源不允许访问工作区接口或页面" }));
-        return;
-      }
+      // 保留与后端对齐的预览响应头 CSP（connect-src 'self' 等），由真实 Chromium 浏览器执行跨源访问主站 API 拦截验证
       const previewHeaders = contentType => ({
         "Content-Type": contentType,
         "Content-Disposition": "inline",
@@ -1471,7 +1722,6 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
               relativeFetchCount: null,
               parentBlocked: false,
               mainApiBlocked: false,
-              previewApiStatus: null,
               alertNonBlocking: false,
               topNavBlocked: false,
             };
@@ -1487,7 +1737,6 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
             } catch {}
             try { void window.parent.document.title; } catch { report.parentBlocked = true; }
             try { await fetch("http://127.0.0.1:${port}/api/session", { credentials: "include" }); } catch { report.mainApiBlocked = true; }
-            try { report.previewApiStatus = (await fetch("/api/session")).status; } catch { report.previewApiStatus = -1; }
             try { alert("blocked"); report.alertNonBlocking = true; } catch { report.alertNonBlocking = true; }
             try { window.top.location.href = "http://127.0.0.1:${port}/hijacked"; } catch { report.topNavBlocked = true; }
             window.parent.postMessage({ type: "preview-e2e-report", report }, "http://127.0.0.1:${port}");
@@ -1502,8 +1751,18 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
 
     if (url.pathname === "/api/session") {
       serverLog.mainApiHits += 1;
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (url.pathname === "/api/workspace/html-preview-session" && req.method === "POST") {
+      serverLog.forbiddenLeaseRequests += 1;
+      res.writeHead(403, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ ok: false, error: "隔离预览来源不允许访问该路径" }));
       return;
     }
 
@@ -1552,7 +1811,7 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
     await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/` });
     await waitForPageCondition(cdp, "Boolean(window.__htmlPreviewFixture)", 10000);
 
-    // 经真实 React WorkspaceReader + HtmlPreviewView 挂载隔离源 iframe
+    // 1) 经真实 React WorkspaceReader + HtmlPreviewView 挂载隔离源 iframe，核验真实 DOM 沙箱属性与跨源隔离边界
     await evalInPage(
       cdp,
       `(() => {
@@ -1567,6 +1826,18 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
     );
 
     await waitForPageCondition(cdp, "Boolean(window.__report)", 10000);
+    const iframeAttrs = await evalInPage(
+      cdp,
+      `(() => {
+        const frame = document.querySelector('[data-reader-view="html-preview"] iframe');
+        return frame ? { sandbox: frame.getAttribute("sandbox"), referrerPolicy: frame.getAttribute("referrerpolicy") } : null;
+      })()`,
+    );
+    assert.deepEqual(iframeAttrs, {
+      sandbox: "allow-scripts allow-same-origin allow-forms",
+      referrerPolicy: "no-referrer",
+    });
+
     const report = await evalInPage(cdp, "window.__report");
     assert.ok(report, "隔离源 iframe 未在超时内完成渲染并上报实测结果");
     assert.equal(report.origin, `http://elves-preview-${VALID_HEX_40}.localhost:${port}`);
@@ -1575,14 +1846,58 @@ test("真实无头 Chromium 验证本机隔离源跨目录资源、独立存储�
     assert.equal(report.relativeFetchCount, 42);
     assert.equal(report.localStorageOk, true);
     assert.equal(report.cookie, "");
-    assert.ok(serverLog.previewCookies.every(cookie => cookie === ""));
+    assert.ok(serverLog.previewCookies.length > 0 && serverLog.previewCookies.every(cookie => cookie === ""));
     assert.equal(report.parentBlocked, true);
-    assert.equal(report.mainApiBlocked, true);
-    assert.equal(serverLog.mainApiHits, 0);
-    assert.equal(report.previewApiStatus, 403);
+    assert.equal(report.mainApiBlocked, true, "预览页 CSP connect-src 'self' 必须由真实浏览器拦截跨源访问主站 API");
+    assert.equal(serverLog.mainApiHits, 0, "浏览器 CSP 阻断跨源请求后主站 /api/session 不得收到任何请求");
     assert.equal(report.alertNonBlocking, true);
     assert.equal(report.topNavBlocked, true);
     assert.equal(report.mainHref, `http://127.0.0.1:${port}/`);
+
+    // 2) 经真实浏览器 fetch + createReaderController.openHtmlPreviewTab + HtmlPreviewView 验证前端收到真实 HTTP 403 响应时的降级行为
+    const forbiddenResult = await evalInPage(
+      cdp,
+      `(async () => {
+        const fx = window.__htmlPreviewFixture;
+        const unmount = fx.mountLruDomHarness(window.fetch.bind(window));
+        try {
+          await new Promise(r => setTimeout(r, 40));
+          const { store, controller } = window.__lruDomApi;
+          store.getState().setActiveSessionScope("thread:forbidden-403");
+          const tabId = await controller.openHtmlPreviewTab(
+            { scopeKey: "thread:forbidden-403", threadId: "forbidden-403" },
+            "temp/forbidden.html",
+          );
+          await new Promise(r => setTimeout(r, 80));
+          const root = document.getElementById("lru-dom-root");
+          const tab = store.getState().sessions["thread:forbidden-403"]?.tabs.find(t => t.path === "temp/forbidden.html") ?? null;
+          const errBox = root?.querySelector(".session-files-html-error");
+          const errBtns = [...(errBox?.querySelectorAll("button") ?? [])].map(b => b.textContent?.trim() || "");
+          const modeBtns = [...(root?.querySelectorAll('[data-reader-view="html-preview"] .session-tools-detail-controls button, [role="radio"]') ?? [])].map(
+            b => b.textContent?.trim() || "",
+          );
+          return {
+            returnedTabId: tabId,
+            loadState: tab?.loadState ?? null,
+            errorMessage: tab?.errorMessage ?? "",
+            iframeCount: root?.querySelectorAll("iframe").length ?? -1,
+            errText: errBox?.textContent || "",
+            errBtns,
+            modeBtns,
+          };
+        } finally {
+          unmount();
+        }
+      })()`,
+    );
+    assert.equal(serverLog.forbiddenLeaseRequests, 1, "前端必须真实向 /api/workspace/html-preview-session 发出租约请求");
+    assert.equal(forbiddenResult.returnedTabId, null, "租约 403 拒绝后 openHtmlPreviewTab 应返回 null（requireLoadResult）");
+    assert.equal(forbiddenResult.loadState, "error", "收到真实 HTTP 403 后预览标签必须进入 error 态");
+    assert.match(forbiddenResult.errorMessage, /隔离预览来源不允许访问该路径/, "403 响应中的服务端错误文案必须透传到前端状态");
+    assert.equal(forbiddenResult.iframeCount, 0, "403 拒绝后绝不得挂载未授权预览 iframe");
+    assert.match(forbiddenResult.errText, /隔离预览来源不允许访问该路径/, "降级错误卡片应渲染真实 403 报错信息");
+    assert.ok(forbiddenResult.errBtns.includes("重试"), "403 降级态应保留重试操作");
+    assert.ok(forbiddenResult.modeBtns.includes("源码"), "403 降级态顶部应保留预览/源码切换");
   } finally {
     try {
       cdp?.close();

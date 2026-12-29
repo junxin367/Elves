@@ -1149,9 +1149,10 @@ async fn missing_credentials_allow_listener_but_reject_session_access() {
 #[tokio::test]
 async fn short_keys_saved_after_startup_take_effect_without_restart() {
     let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
     let state_dir = tempfile::Builder::new()
         .prefix("remote-key-test-")
-        .tempdir_in(temp_root)
+        .tempdir_in(&temp_root)
         .unwrap();
     let (controller, _settings, base_url) = spawn_offline_reconciled_server(state_dir.path()).await;
     let client = local_no_proxy_client();

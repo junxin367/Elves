@@ -11,20 +11,23 @@
 
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { collectRetirementDeadlines } from "./arch-ratchets-r14.mjs";
 import { resolveHarnessAstRuntime } from "./harness-ast.mjs";
-import { buildAgingPriorityQueue, parseJunitTelemetry } from "./test-audit/aging-rank.mjs";
+import { buildAgingPriorityQueue, loadGitIgnoreRevs, parseGitLogTimestamps, parseJunitTelemetry } from "./test-audit/aging-rank.mjs";
+import { buildWindowsCmdCommandLine, getAuditToolsStatus, needsWindowsCmdWrapper, runAuditToolCommand } from "./test-audit/audit-tools.mjs";
 import { collectNodeDynamicContexts } from "./test-audit/cov-node.mjs";
+import { collectRustDynamicContexts, findRustupLlvmTool, parseLlvmCovExportOutput } from "./test-audit/cov-rust.mjs";
 import { buildDeepCleanPlan, evaluateLifecycleRegistry } from "./test-audit/deep-clean.mjs";
 import { runDiffSemanticTriage } from "./test-audit/diff-triage.mjs";
 import { adaptCargoMutantsJunit, adaptStrykerReport, runDmsTestSuiteReduction } from "./test-audit/dms-reduce.mjs";
 import { buildAugmentedDependencyGraph } from "./test-audit/graph-edges.mjs";
-import { runJsTargetedMutation } from "./test-audit/js-fault-inject.mjs";
+import { cleanupIsolatedMutationWorkspace, createIsolatedMutationWorkspace, runJsTargetedMutation } from "./test-audit/js-fault-inject.mjs";
 import { reconcileEntries, scanRustIgnoredTests } from "./test-audit/reconcile.mjs";
-import { EXIT_FINDINGS, EXIT_OK, EXIT_UNMEASURED, evaluateGuardrailExemption, loadGuardrailPolicy } from "./test-audit/shared.mjs";
+import { EXIT_FINDINGS, EXIT_OK, EXIT_UNMEASURED, evaluateGuardrailExemption, loadGuardrailPolicy, runHiddenCommand } from "./test-audit/shared.mjs";
 import { runAstGrepTestSmells, scanJsTestSmellsInSource } from "./test-audit/smells.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -392,4 +395,355 @@ test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向�
     triage.quadrants.Q2_BRITTLE_REWRITE.some(item => item.file === "scripts/network-probe.test.mjs"),
     "含内联模拟/切片的活跃测试应命中 Q2_BRITTLE_REWRITE",
   );
+});
+
+test("A2-P1-#4：Windows .cmd/.bat 与 npm/npx 经 cmd.exe /d /s /c 无窗口包装，消除 Node 22 EINVAL", () => {
+  assert.equal(needsWindowsCmdWrapper("npm.cmd", "win32"), true);
+  assert.equal(needsWindowsCmdWrapper("C:\\tools\\knip.CMD", "win32"), true);
+  assert.equal(needsWindowsCmdWrapper("script.bat", "win32"), true);
+  assert.equal(needsWindowsCmdWrapper("npx", "win32"), true);
+  assert.equal(needsWindowsCmdWrapper("cargo.exe", "win32"), false);
+  assert.equal(needsWindowsCmdWrapper("npm.cmd", "linux"), false);
+
+  const cmdLine = buildWindowsCmdCommandLine("C:\\My Tools\\knip.cmd", ["--version", "a b"]);
+  assert.equal(cmdLine, '""C:\\My Tools\\knip.cmd" --version "a b""');
+
+  const toolStatus = getAuditToolsStatus(REPO_ROOT);
+  assert.equal(toolStatus.optionalOffline.knip.error, undefined, "tools status 探测 knip 不得再抛出 EINVAL");
+  assert.equal(toolStatus.builtInRepo.python3.error, undefined);
+
+  if (process.platform === "win32") {
+    const spaceDir = mkdtempSync(join(tmpdir(), "elves cmd wrap "));
+    try {
+      const batPath = join(spaceDir, "echo tool.cmd");
+      writeFileSync(batPath, "@echo off\r\necho OK:%*\r\n", "utf8");
+      const res = runAuditToolCommand(batPath, ["--version", "hello world"], { cwd: spaceDir });
+      assert.equal(res.error, undefined, `Windows .cmd 包装执行不得报 EINVAL：${res.error?.message || ""}`);
+      assert.equal(res.status, 0);
+      assert.match(String(res.stdout || ""), /OK:--version "hello world"/);
+    } finally {
+      rmSync(spaceDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("A2-P1-#5：js-fault-inject 经 junction 挂载依赖在真实仓库模块上基线必过、故障必检出且清理不伤源目录", () => {
+  // 1) 验证隔离副本创建 junction 与安全清理（绝不删除源仓库 node_modules）
+  const isolated = createIsolatedMutationWorkspace(REPO_ROOT, "assets/harness/channels.js", ["scripts/user-message-nav.test.mjs"]);
+  try {
+    const linkedNm = join(isolated.workDir, "node_modules");
+    assert.equal(existsSync(linkedNm), true, "隔离目录应挂载仓库 node_modules");
+    assert.equal(lstatSync(linkedNm).isSymbolicLink(), true, "node_modules 应通过 junction/symlink 挂载而非整目录拷贝");
+    assert.equal(existsSync(join(isolated.workDir, "scripts/harness-test-safety.mjs")), true, "应复制测试公共辅助脚本");
+    assert.equal(existsSync(join(isolated.workDir, "assets/harness/platform.js")), true, "应复制目标模块同目录相对依赖");
+  } finally {
+    const cleaned = cleanupIsolatedMutationWorkspace(isolated.workDir, isolated.createdJunctions);
+    assert.equal(cleaned, true, "全部 junction 必须干净卸载");
+    assert.equal(existsSync(isolated.workDir), false, "临时变异目录结束后必须彻底删除");
+    assert.equal(existsSync(join(REPO_ROOT, "node_modules/oxc-parser/package.json")), true, "卸载 junction 绝不得伤及源仓库 node_modules");
+  }
+
+  // 2) 真实仓库模块 1：assets/harness/channels.js + scripts/user-message-nav.test.mjs
+  const channelsMut = runJsTargetedMutation({
+    repoRoot: REPO_ROOT,
+    targetProdRel: "assets/harness/channels.js",
+    testFiles: ["scripts/user-message-nav.test.mjs"],
+    lines: new Set([59]),
+    testNamePattern: "ARCH-R22",
+    maxMutants: 3,
+  });
+  assert.notEqual(channelsMut.exitCode, EXIT_UNMEASURED, `真实模块 channels.js 基线应通过：${channelsMut.error || ""}`);
+  assert.ok(channelsMut.mutants.length >= 1, "应针对 channels.js::isNetworkFailure 生成 AST 变异");
+  assert.ok(
+    channelsMut.mutants.some(m => m.status === "Killed" && m.killedBy.length >= 1),
+    `注入 channels.js::isNetworkFailure 故障必须被真实测试检出：${JSON.stringify(channelsMut.mutants)}`,
+  );
+
+  // 3) 真实仓库模块 2：assets/harness/file-reference.js + scripts/conversation-pane.test.mjs
+  const fileRefMut = runJsTargetedMutation({
+    repoRoot: REPO_ROOT,
+    targetProdRel: "assets/harness/file-reference.js",
+    testFiles: ["scripts/conversation-pane.test.mjs"],
+    lines: new Set([101]),
+    testNamePattern: "唯一真源复用",
+    maxMutants: 2,
+  });
+  assert.notEqual(fileRefMut.exitCode, EXIT_UNMEASURED, `真实模块 file-reference.js 基线应通过：${fileRefMut.error || ""}`);
+  assert.ok(
+    fileRefMut.mutants.some(m => m.status === "Killed" && m.killedBy.length >= 1),
+    `注入 file-reference.js 故障必须被真实测试检出：${JSON.stringify(fileRefMut.mutants)}`,
+  );
+});
+
+test("A2-P1-#6：cov-rust 严格三态（0 VERIFIED 必报退出码 2）、merge/export 失败标 UNMEASURED 及活动工具链优先发现", () => {
+  // 1) 工具发现优先尊重 RUSTUP_HOME 与 active-toolchain，而非盲取字典序首个工具链
+  const fakeRustup = mkdtempSync(join(tmpdir(), "elves-rustup-probe-"));
+  const exe = process.platform === "win32" ? "llvm-cov.exe" : "llvm-cov";
+  try {
+    const oldBin = join(fakeRustup, "toolchains", "a-old-toolchain", "lib", "rustlib", "x86_64-pc-windows-msvc", "bin", exe);
+    const activeBin = join(fakeRustup, "toolchains", "z-active-toolchain", "lib", "rustlib", "x86_64-pc-windows-msvc", "bin", exe);
+    writeTree(fakeRustup, {
+      [`toolchains/a-old-toolchain/lib/rustlib/x86_64-pc-windows-msvc/bin/${exe}`]: "old",
+      [`toolchains/z-active-toolchain/lib/rustlib/x86_64-pc-windows-msvc/bin/${exe}`]: "active",
+    });
+    const picked = findRustupLlvmTool("llvm-cov", {
+      env: { RUSTUP_HOME: fakeRustup },
+      runCommand: (cmd, args) => {
+        if (cmd === "rustup" && args[0] === "which") return { status: 1, stdout: "", stderr: "unknown binary" };
+        if (cmd === "rustup" && args[0] === "show") return { status: 0, stdout: "z-active-toolchain (default)\n", stderr: "" };
+        return { status: 1, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(picked, activeBin, `应优先定位活动工具链，而非旧目录 ${oldBin}`);
+  } finally {
+    rmSync(fakeRustup, { recursive: true, force: true });
+  }
+
+  // 2) parseLlvmCovExportOutput 对非零退出 / 空输出 / 损坏 JSON 严禁静默通过
+  assert.equal(parseLlvmCovExportOutput({ status: 1, stdout: "", stderr: "corrupt" }, REPO_ROOT).ok, false);
+  assert.equal(parseLlvmCovExportOutput({ status: 0, stdout: "{not-json", stderr: "" }, REPO_ROOT).ok, false);
+  assert.equal(parseLlvmCovExportOutput({ status: 0, stdout: "{}", stderr: "" }, REPO_ROOT).ok, false);
+
+  // 3) 端到端桩运行：全部用例失败或 llvm-profdata merge 失败时，0 VERIFIED 必返回 EXIT_UNMEASURED (2) 且不误报进 zeroReachableCovTests
+  const fakeRoot = mkdtempSync(join(tmpdir(), "elves-cov-rust-probe-"));
+  try {
+    const fakeExe = join(fakeRoot, "fake-test-bin.exe");
+    writeFileSync(fakeExe, "stub", "utf8");
+    writeTree(fakeRoot, { "crates/demo/src/lib.rs": "pub fn ok() -> i32 { 1 }\n" });
+    const artifactLine = JSON.stringify({ reason: "compiler-artifact", profile: { test: true }, executable: fakeExe });
+
+    const allMergeFail = collectRustDynamicContexts(fakeRoot, {
+      packageName: "demo",
+      findLlvmTool: name => `/fake/${name}`,
+      runCommand: (cmd, args, opts) => {
+        if (cmd === "cargo" && args[0] === "llvm-cov") return { status: 0, stdout: "LLVM_PROFILE_FILE=stub\n", stderr: "" };
+        if (cmd === "cargo" && args[0] === "test") return { status: 0, stdout: `${artifactLine}\n`, stderr: "" };
+        if (cmd === fakeExe && args[0] === "--list") return { status: 0, stdout: "t_one: test\nt_two: test\n", stderr: "" };
+        if (cmd === fakeExe && args[0] === "--exact") {
+          if (args[1] === "t_one") {
+            writeFileSync(opts.env.LLVM_PROFILE_FILE, "raw", "utf8");
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 1, stdout: "", stderr: "panic" };
+        }
+        if (cmd === "/fake/llvm-profdata") return { status: 1, stdout: "", stderr: "merge boom" };
+        return { status: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    assert.equal(allMergeFail.exitCode, EXIT_UNMEASURED, "0 VERIFIED 时必须严格返回 EXIT_UNMEASURED (2) 而非 EXIT_OK (0)");
+    assert.equal(allMergeFail.zeroReachableCovTests.length, 0, "merge 失败用例绝不可误报进 zeroReachableCovTests");
+    assert.equal(allMergeFail.tests["rust::demo::t_one"].attributionState, "UNMEASURED");
+    assert.match(allMergeFail.tests["rust::demo::t_one"].error, /llvm-profdata merge/);
+    assert.equal(allMergeFail.tests["rust::demo::t_two"].attributionState, "ERROR");
+
+    // 4) 混合场景：1 个正常 VERIFIED + 1 个 llvm-cov export JSON 损坏 -> 损坏项标 UNMEASURED 且不进 zeroReachableCovTests
+    const mixedExportFail = collectRustDynamicContexts(fakeRoot, {
+      packageName: "demo",
+      findLlvmTool: name => `/fake/${name}`,
+      runCommand: (cmd, args, opts) => {
+        if (cmd === "cargo" && args[0] === "llvm-cov") return { status: 0, stdout: "LLVM_PROFILE_FILE=stub\n", stderr: "" };
+        if (cmd === "cargo" && args[0] === "test") return { status: 0, stdout: `${artifactLine}\n`, stderr: "" };
+        if (cmd === fakeExe && args[0] === "--list") return { status: 0, stdout: "t_good: test\nt_bad_json: test\n", stderr: "" };
+        if (cmd === fakeExe && args[0] === "--exact") {
+          writeFileSync(opts.env.LLVM_PROFILE_FILE, "raw", "utf8");
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "/fake/llvm-profdata") {
+          writeFileSync(args[args.indexOf("-o") + 1], "merged", "utf8");
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "/fake/llvm-cov") {
+          const profArg = args.find(a => a.startsWith("--instr-profile=")) || "";
+          if (profArg.includes("t-0.profdata")) {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                data: [{ files: [{ filename: join(fakeRoot, "crates/demo/src/lib.rs"), segments: [[1, 1, 1, true, true, false]] }] }],
+              }),
+              stderr: "",
+            };
+          }
+          return { status: 0, stdout: "{corrupted-json", stderr: "" };
+        }
+        return { status: 1, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(mixedExportFail.exitCode, EXIT_OK);
+    assert.equal(mixedExportFail.summary.verifiedTests, 1);
+    assert.equal(mixedExportFail.summary.unmeasuredTests, 1);
+    assert.equal(mixedExportFail.tests["rust::demo::t_bad_json"].attributionState, "UNMEASURED");
+    assert.equal(mixedExportFail.zeroReachableCovTests.length, 0, "JSON 解析失败的用例绝不可误报为 0 覆盖");
+  } finally {
+    rmSync(fakeRoot, { recursive: true, force: true });
+  }
+});
+
+test("A2-P2-#11：cov-python.py 归一化 Windows 盘符大小写（E:\\ vs e:\\）不漏匹配生产覆盖行", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "elves-py-normcase-"));
+  try {
+    writeTree(tempRoot, {
+      "crates/elves-harness/src/DemoMod.py": "def add(a, b):\n    return a + b\n",
+      "scripts/demo.test.py": [
+        "import os, unittest",
+        "PROD = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'crates', 'elves-harness', 'src', 'DemoMod.py'))",
+        "if len(PROD) >= 2 and PROD[1] == ':':",
+        "    PROD = (PROD[0].lower() if PROD[0].isupper() else PROD[0].upper()) + PROD[1:]",
+        "ns = {}",
+        "with open(PROD, 'r', encoding='utf-8') as f:",
+        "    exec(compile(f.read(), PROD, 'exec'), ns)",
+        "class DemoCase(unittest.TestCase):",
+        "    def test_add(self):",
+        "        self.assertEqual(ns['add'](2, 3), 5)",
+      ].join("\n"),
+    });
+    let rootArg = tempRoot;
+    if (process.platform === "win32" && /^[A-Za-z]:/.test(rootArg)) {
+      rootArg = `${rootArg[0].toUpperCase()}${rootArg.slice(1)}`;
+    }
+    const res = runHiddenCommand(
+      "python",
+      [join(REPO_ROOT, "scripts/test-audit/cov-python.py"), rootArg, join(tempRoot, "scripts/demo.test.py"), "crates/elves-harness/src/"],
+      { cwd: REPO_ROOT },
+    );
+    assert.equal(res.status, EXIT_OK, `cov-python.py 应归因成功，实际 stderr=${res.stderr}, stdout=${res.stdout}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.summary.verifiedTests, 1);
+    assert.equal(parsed.summary.zeroReachableCovCount, 0);
+    const entry = Object.values(parsed.tests)[0];
+    assert.ok(
+      entry.reachableProdLines.some(loc => loc.startsWith("crates/elves-harness/src/DemoMod.py:")),
+      `盘符大小写不一致时仍应准确归因并保留原大小写文件名，实得：${JSON.stringify(entry.reachableProdLines)}`,
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("A2-P2-#10：aging-rank 尊重 .git-blame-ignore-revs，且无 JUnit 报告时记 ciHistoryAvailable=false 并加 0 分", () => {
+  // 1) .git-blame-ignore-revs 解析与提交过滤
+  const repoRevs = loadGitIgnoreRevs(REPO_ROOT);
+  assert.ok(repoRevs.size >= 2, "应读取仓内 .git-blame-ignore-revs 格式化提交列表");
+  const fakeGitOut = [
+    "55d9062e15f541dc703e7d3e4de708be1503a55c 1800000000",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1700000000",
+    "5470ff39413ce627633967108d1001ca41faa66b 1650000000",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1600000000",
+  ].join("\n");
+  const hist = parseGitLogTimestamps(fakeGitOut, repoRevs);
+  assert.equal(hist.commits, 2, "格式化提交必须被排除在真实修改计数之外");
+  assert.equal(hist.ignoredCommits, 2);
+  assert.equal(hist.lastTs, 1700000000, "最近有效修改时间必须跳过 .git-blame-ignore-revs 中的格式化提交");
+  assert.equal(hist.firstTs, 1600000000);
+
+  // 2) 无 JUnit 文件时不盲加 ZeroFail90d (+10)；提供 JUnit 后再计入 +10
+  const tempRoot = mkdtempSync(join(tmpdir(), "elves-aging-ci-probe-"));
+  try {
+    writeTree(tempRoot, {
+      "package.json": '{"name":"aging-probe","type":"module"}',
+      "Cargo.toml": '[workspace]\nmembers = []\n[workspace.package]\nversion = "0.2.2"\n',
+      "apps/elves-workspace/src/islands/entry.ts": "export const live = 1;\n",
+      "scripts/sample.test.mjs": 'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => { assert.equal(1, 1); });\n',
+    });
+    const noJunit = buildAgingPriorityQueue(tempRoot, { skipAstGrep: true, skipGit: true, nowSec: 1_800_000_000 });
+    assert.equal(noJunit.summary.ciHistoryAvailable, false);
+    assert.match(noJunit.summary.ciHistoryNote, /ciHistoryAvailable=false/);
+    const itemNoJunit = noJunit.all.find(x => x.file === "scripts/sample.test.mjs");
+    assert.equal(itemNoJunit.ciHistoryAvailable, false);
+    assert.equal(itemNoJunit.zeroFailScore, 0, "无 JUnit 报告时不得盲目给 ZeroFail90d 加 10 分");
+
+    const junitFile = join(tempRoot, "temp/ci-frontend-junit.xml");
+    writeTree(tempRoot, {
+      "temp/ci-frontend-junit.xml": '<testsuite><testcase file="scripts/sample.test.mjs" time="0.01"/></testsuite>',
+    });
+    const withJunit = buildAgingPriorityQueue(tempRoot, { skipAstGrep: true, skipGit: true, nowSec: 1_800_000_000, junitPath: junitFile });
+    assert.equal(withJunit.summary.ciHistoryAvailable, true);
+    const itemWithJunit = withJunit.all.find(x => x.file === "scripts/sample.test.mjs");
+    assert.equal(itemWithJunit.ciHistoryAvailable, true);
+    assert.equal(itemWithJunit.zeroFailScore, 10);
+    assert.ok(itemWithJunit.priorityScore >= itemNoJunit.priorityScore + 10, "有 0 失败 JUnit 遥测后才应增加 ZeroFail90d (+10)");
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("A2-P2-#9 & #11：arch-ratchets-r14 同步拦截 orWhenRemoved 残留生产/夹具，reconcile 核验实际存在的 macos/android 工作流", () => {
+  // 1) arch-ratchets-r14：orWhenRemoved 触发后即使 coupledTests/coupledGates 已清空，残留 productionTargets 与 coupledFixtures 仍须拦截
+  const r14Temp = mkdtempSync(join(tmpdir(), "elves-r14-coupled-"));
+  try {
+    writeTree(r14Temp, {
+      "Cargo.toml": '[workspace.package]\nversion = "0.2.2"\n',
+      "apps/elves-workspace/src/legacy_compat.ts": "export const legacy = true;\n",
+      "scripts/fixtures/legacy_snap.json": "{}\n",
+      "scripts/test-lifecycle-registry.json": JSON.stringify({
+        schemaVersion: 1,
+        entries: [
+          {
+            id: "RETIRE-PROD-AND-FIXTURE",
+            retireTrigger: { version: "0.9.0", orWhenRemoved: ["apps/removed-old-entry.ts"] },
+            productionTargets: ["apps/elves-workspace/src/legacy_compat.ts"],
+            coupledTests: [],
+            coupledFixtures: ["scripts/fixtures/legacy_snap.json"],
+            coupledGates: [],
+          },
+        ],
+      }),
+    });
+    const r14 = collectRetirementDeadlines(r14Temp, { today: "2026-12-29", rustProductionFiles: [] });
+    assert.equal(r14.count, 1, "orWhenRemoved 触发后残留 productionTargets / coupledFixtures 必须触发 R14 违规");
+    assert.match(r14.violations[0].reason, /legacy_compat\.ts/);
+    assert.match(r14.violations[0].reason, /legacy_snap\.json/);
+  } finally {
+    rmSync(r14Temp, { recursive: true, force: true });
+  }
+
+  // 2) reconcile.mjs：真实仓库同步核验 macos-build.yml（20 条 cargo test）与 android-jvm-tests.yml
+  const liveReconcile = reconcileEntries(REPO_ROOT);
+  assert.equal(liveReconcile.exitCode, EXIT_OK);
+  assert.equal(liveReconcile.summary.macosWorkflowChecked, true);
+  assert.ok(
+    liveReconcile.summary.macosCargoTestCommands >= 15,
+    `macos-build.yml 应核验全部定向 cargo test，实得 ${liveReconcile.summary.macosCargoTestCommands}`,
+  );
+  assert.equal(liveReconcile.summary.androidWorkflowChecked, true);
+  assert.deepEqual(liveReconcile.findings.danglingMacosWorkflowTests, []);
+  assert.deepEqual(liveReconcile.findings.androidWorkflowDrift, []);
+
+  // 3) 破坏性自检：当 macos-build.yml / android-jvm-tests.yml 存在且指向幽灵目标或漏接 :app:runJvmTests 时必报 EXIT_FINDINGS (1)
+  const wfTemp = mkdtempSync(join(tmpdir(), "elves-reconcile-wf-"));
+  try {
+    writeTree(wfTemp, {
+      "Cargo.toml": '[workspace]\nmembers = ["crates/elves-core"]\n',
+      "crates/elves-core/Cargo.toml": '[package]\nname = "elves-core"\nversion = "0.1.0"\n',
+      "crates/elves-core/src/lib.rs": "pub mod ok_mod;\n",
+      "crates/elves-core/src/ok_mod.rs": "#[cfg(test)] mod tests {}\n",
+      "scripts/test-manifest.json": JSON.stringify({
+        schemaVersion: 1,
+        frontendCiTests: ["scripts/ok.test.mjs"],
+        quarantinedOrphans: [],
+        pythonCiTests: [],
+        androidJvmTests: ["apps/elves-android/app/src/test/java/DemoTest.java"],
+        rustKnownReasonlessIgnores: [],
+      }),
+      "scripts/ok.test.mjs": 'import test from "node:test"; test("ok", () => {});\n',
+      "apps/elves-android/app/src/test/java/DemoTest.java": "class DemoTest {}\n",
+      "apps/elves-android/app/build.gradle": 'def jvmSuites = ["DemoTest"]\ntasks.register("runJvmTests") {}\n',
+      ".github/workflows/main-tests.yml": "run: node --test scripts/ok.test.mjs\n",
+      ".github/workflows/pr-build.yml": "run: node --test scripts/ok.test.mjs\n",
+      ".github/workflows/macos-build.yml": [
+        "run: |",
+        "  cargo test --locked -p elves-core --lib ok_mod::tests",
+        "  cargo test --locked -p elves-core --test ghost_deleted_target",
+        "  cargo test --locked -p elves-core --lib missing_module::tests",
+      ].join("\n"),
+      ".github/workflows/android-jvm-tests.yml": "jobs:\n  jvm:\n    steps:\n      - run: echo noop\n",
+    });
+    const wfBad = reconcileEntries(wfTemp);
+    assert.equal(wfBad.exitCode, EXIT_FINDINGS);
+    assert.ok(wfBad.findings.danglingMacosWorkflowTests.includes("missing_test_target:elves-core::ghost_deleted_target"));
+    assert.ok(wfBad.findings.danglingMacosWorkflowTests.includes("missing_lib_filter:elves-core::missing_module::tests"));
+    assert.ok(wfBad.findings.androidWorkflowDrift.some(msg => msg.includes(":app:runJvmTests")));
+    assert.ok(wfBad.findings.androidWorkflowDrift.some(msg => msg.includes("main-tests.yml")));
+  } finally {
+    rmSync(wfTemp, { recursive: true, force: true });
+  }
 });

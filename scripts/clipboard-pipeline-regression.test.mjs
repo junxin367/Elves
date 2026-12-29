@@ -1230,7 +1230,24 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
 
       for (const btn of realButtons) btn.click();
       fakeBtn.click();
-      await new Promise(r => setTimeout(r, 30));
+      const waitFor = async (predicate, timeoutMs = 2000) => {
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until) {
+          if (predicate()) return true;
+          await new Promise(r => setTimeout(r, 10));
+        }
+        return predicate();
+      };
+      if (copyCodeImpl) {
+        const settled = await waitFor(() => clipboardRecords.length >= 3, 2000);
+        if (!settled) {
+          return {
+            unmeasured: "等待异步 copyCodeImpl 写入 3 条剪贴板记录超时，实际=" + clipboardRecords.length,
+          };
+        }
+        // 冲刷一次事件循环，确保若伪造按钮异常触发了第 4 次异步写入可被捕获
+        await new Promise(r => setTimeout(r, 0));
+      }
 
       return { unmeasured: null, copied, clipboardRecords };
     } finally {
@@ -1255,10 +1272,12 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
   assert.equal(result.copied[2].lang, "text");
   if (hasCopyCommands) {
     assert.equal(result.clipboardRecords.length, 3, "经 copyCode 复制的 3 处嵌套代码块均应写入剪贴板");
-    for (const rec of result.clipboardRecords) {
+    const expectedSnippets = [/const fromList = 1;/, /echo from-quote/, /nested-line-1\nnested-line-2/];
+    result.clipboardRecords.forEach((rec, idx) => {
       assert.deepEqual(rec.types, ["text/plain"], `嵌套代码块复制 MIME 必须严格为 ["text/plain"]，实际：${JSON.stringify(rec)}`);
       assert.equal(rec.html, null);
-    }
+      assert.match(rec.plain ?? "", expectedSnippets[idx], `第 ${idx + 1} 条异步剪贴板落盘内容必须准确`);
+    });
   }
 });
 
@@ -1735,11 +1754,19 @@ test("[Stage2] T3 主/侧边/子智能体与阅读器消息及划词复制契约
     const richHtml = clipboardLib.mintClipboardHtml('<span class="inline-skill" data-elves-skill="1" data-skill-path="p">Review</span>');
     assert.ok(richHtml);
     await commands.copyMessage("/review @src/a.ts", undefined, richHtml);
+    assert.equal(records.length, 1, "copyMessage 必须写入 1 条剪贴板记录");
     assert.deepEqual(records.at(-1)?.types, ["text/plain", "text/html"]);
+    assert.equal(records.at(-1)?.plain, "/review @src/a.ts");
     assert.equal(records.at(-1)?.html, richHtml);
 
-    await commands.copySelection("/review", richHtml);
+    records.length = 0;
+    const selectionHtml = clipboardLib.mintClipboardHtml('<span class="inline-skill" data-elves-skill="1" data-skill-path="p2">Sel</span>');
+    assert.ok(selectionHtml);
+    await commands.copySelection("/review", selectionHtml);
+    assert.equal(records.length, 1, "copySelection 必须产生独立剪贴板写入而非复用前步记录");
     assert.deepEqual(records.at(-1)?.types, ["text/plain", "text/html"]);
+    assert.equal(records.at(-1)?.plain, "/review");
+    assert.equal(records.at(-1)?.html, selectionHtml);
 
     notices.length = 0;
     const emptyOk = await commands.copyMessage("   ", undefined, undefined);

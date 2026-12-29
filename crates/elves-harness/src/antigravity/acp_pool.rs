@@ -455,6 +455,8 @@ struct StartingEntry {
     /// 使用带状态的 `watch::Receiver<bool>` 替代 `Notify::notify_waiters()`，
     /// 彻底杜绝 leader 在 waiter 释放 `starting` 锁与 poll 之间的唤醒丢失永久死锁。
     done_rx: watch::Receiver<bool>,
+    #[cfg(test)]
+    waiters_tx: watch::Sender<usize>,
 }
 
 /// 同 `HostKey` 冷启动 singleflight 的 RAII leader 守卫，供会话挂载与宿主预热共用。
@@ -614,10 +616,19 @@ impl AcpPool {
     ) -> Result<watch::Sender<bool>, watch::Receiver<bool>> {
         let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = starting.get(key) {
+            #[cfg(test)]
+            entry.waiters_tx.send_modify(|n| *n += 1);
             Err(entry.done_rx.clone())
         } else {
             let (done_tx, done_rx) = watch::channel(false);
-            starting.insert(key.clone(), StartingEntry { done_rx });
+            starting.insert(
+                key.clone(),
+                StartingEntry {
+                    done_rx,
+                    #[cfg(test)]
+                    waiters_tx: watch::channel(0usize).0,
+                },
+            );
             Ok(done_tx)
         }
     }
@@ -1750,7 +1761,7 @@ mod tests {
         pool: &Arc<AcpPool>,
         host_key: &HostKey,
         spawns: Option<&Arc<AtomicUsize>>,
-        delay: Option<Duration>,
+        gate: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> tokio::task::JoinHandle<anyhow::Result<(HostSlotReservation, bool)>> {
         let p = pool.clone();
         let k = host_key.clone();
@@ -1759,18 +1770,35 @@ mod tests {
             p.acquire_or_spawn(k.clone(), None, None, || {
                 let s = counter.clone();
                 let k_inner = k.clone();
+                let g = gate.clone();
                 async move {
                     if let Some(c) = s {
                         c.fetch_add(1, Ordering::Relaxed);
                     }
-                    if let Some(d) = delay {
-                        tokio::time::sleep(d).await;
+                    if let Some((entered, release)) = g {
+                        entered.notify_one();
+                        release.notified().await;
                     }
                     Ok(mock_bundle(k_inner, mock_host_client()))
                 }
             })
             .await
         })
+    }
+
+    async fn wait_for_singleflight_waiters(pool: &Arc<AcpPool>, key: &HostKey, expected: usize) {
+        let mut rx = {
+            let starting = pool.starting.lock().unwrap_or_else(|e| e.into_inner());
+            starting
+                .get(key)
+                .expect("singleflight leader 必须已登记在 starting 表中")
+                .waiters_tx
+                .subscribe()
+        };
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&n| n >= expected))
+            .await
+            .expect("并发 waiter 应在超时前进入 singleflight 等待")
+            .expect("singleflight entry 不应在等待期间被提前销毁");
     }
 
     async fn spawn_delayed_exit_bundle(host_key: HostKey, delay_ms: u64) -> ReadyHostBundle {
@@ -1856,13 +1884,32 @@ mod tests {
         let spawns = Arc::new(AtomicUsize::new(0));
         let k = key("antigravity:local", "e:\\sf", true);
 
-        let t1 =
-            spawn_concurrent_acquire(&pool, &k, Some(&spawns), Some(Duration::from_millis(80)));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let leader_entered = Arc::new(Notify::new());
+        let leader_release = Arc::new(Notify::new());
+        let t1 = spawn_concurrent_acquire(
+            &pool,
+            &k,
+            Some(&spawns),
+            Some((leader_entered.clone(), leader_release.clone())),
+        );
+        tokio::time::timeout(Duration::from_secs(5), leader_entered.notified())
+            .await
+            .expect("t1 应成为 singleflight leader 并进入冷启动");
         let t2 = spawn_concurrent_acquire(&pool, &k, Some(&spawns), None);
+        wait_for_singleflight_waiters(&pool, &k, 1).await;
+        assert!(!t1.is_finished() && !t2.is_finished());
+        leader_release.notify_one();
 
-        let (res1, cold1) = t1.await.unwrap().unwrap();
-        let (res2, cold2) = t2.await.unwrap().unwrap();
+        let (res1, cold1) = tokio::time::timeout(Duration::from_secs(5), t1)
+            .await
+            .expect("放行 leader 后 t1 应完成")
+            .unwrap()
+            .unwrap();
+        let (res2, cold2) = tokio::time::timeout(Duration::from_secs(5), t2)
+            .await
+            .expect("放行 leader 后 t2 应完成")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             spawns.load(Ordering::Relaxed),
             1,
@@ -1966,21 +2013,48 @@ mod tests {
         // Singleflight leader 被取消后，所有 waiter 必须通过 watch 立即被唤醒并成功选出新 leader（不死锁）。
         let k_sf = key("antigravity:local", "e:\\sf-cancel", true);
         let spawns = Arc::new(AtomicUsize::new(0));
-        let leader = spawn_concurrent_acquire(&pool, &k_sf, None, Some(Duration::from_secs(5)));
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let w1 =
-            spawn_concurrent_acquire(&pool, &k_sf, Some(&spawns), Some(Duration::from_millis(30)));
-        let w2 =
-            spawn_concurrent_acquire(&pool, &k_sf, Some(&spawns), Some(Duration::from_millis(30)));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        leader.abort();
+        let leader_entered = Arc::new(Notify::new());
+        let leader_release = Arc::new(Notify::new());
+        let leader = spawn_concurrent_acquire(
+            &pool,
+            &k_sf,
+            None,
+            Some((leader_entered.clone(), leader_release)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), leader_entered.notified())
+            .await
+            .expect("leader 应先占位进入 singleflight 冷启动");
 
-        let (r1, _) = tokio::time::timeout(Duration::from_secs(2), w1)
+        let takeover_entered = Arc::new(Notify::new());
+        let takeover_release = Arc::new(Notify::new());
+        let w1 = spawn_concurrent_acquire(
+            &pool,
+            &k_sf,
+            Some(&spawns),
+            Some((takeover_entered.clone(), takeover_release.clone())),
+        );
+        let w2 = spawn_concurrent_acquire(
+            &pool,
+            &k_sf,
+            Some(&spawns),
+            Some((takeover_entered.clone(), takeover_release.clone())),
+        );
+        wait_for_singleflight_waiters(&pool, &k_sf, 2).await;
+        leader.abort();
+        let _ = leader.await;
+
+        tokio::time::timeout(Duration::from_secs(5), takeover_entered.notified())
+            .await
+            .expect("leader 取消后必须唤醒并选出新 leader 接棒");
+        wait_for_singleflight_waiters(&pool, &k_sf, 1).await;
+        takeover_release.notify_one();
+
+        let (r1, cold1) = tokio::time::timeout(Duration::from_secs(2), w1)
             .await
             .expect("leader 取消后 waiter1 不得死锁")
             .unwrap()
             .unwrap();
-        let (r2, _) = tokio::time::timeout(Duration::from_secs(2), w2)
+        let (r2, cold2) = tokio::time::timeout(Duration::from_secs(2), w2)
             .await
             .expect("leader 取消后 waiter2 不得死锁")
             .unwrap()
@@ -1990,6 +2064,7 @@ mod tests {
             1,
             "接棒后仍应 singleflight 合并为 1 次冷启动"
         );
+        assert_ne!(cold1, cold2, "接棒后应恰好一方冷启动、另一方复用");
         assert_eq!(r1.host().id, r2.host().id);
     }
 
@@ -2212,21 +2287,32 @@ mod tests {
         let spawns = Arc::new(AtomicUsize::new(0));
         let k = key("antigravity:local", "e:\\warm-race", false);
 
+        let warm_entered = Arc::new(Notify::new());
+        let warm_release = Arc::new(Notify::new());
         let p_warm = pool.clone();
         let k_warm = k.clone();
         let s_warm = spawns.clone();
+        let entered_c = warm_entered.clone();
+        let release_c = warm_release.clone();
         let warm_task = tokio::spawn(async move {
             p_warm
                 .warm_host_if_absent(k_warm.clone(), "fp-race", None, || async move {
                     s_warm.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    entered_c.notify_one();
+                    release_c.notified().await;
                     Ok(mock_bundle(k_warm, mock_host_client()))
                 })
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::timeout(Duration::from_secs(5), warm_entered.notified())
+            .await
+            .expect("warm_task 应先占位成为 singleflight leader");
         let acquire_task = spawn_concurrent_acquire(&pool, &k, Some(&spawns), None);
+        wait_for_singleflight_waiters(&pool, &k, 1).await;
+        assert!(!warm_task.is_finished() && !acquire_task.is_finished());
+        warm_release.notify_one();
+
         let (warm_res, acquire_res) = tokio::join!(warm_task, acquire_task);
         assert_eq!(warm_res.unwrap().unwrap(), WarmHostResult::Warmed);
         let (reservation, cold_start) = acquire_res.unwrap().unwrap();

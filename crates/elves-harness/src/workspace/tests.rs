@@ -4033,22 +4033,23 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
 
         // 7. Unix 管道（FIFO）等 OS 特殊文件继续以 422 拦截，不阻塞打开。
         let fifo_path = root.join("test.fifo");
-        if elves_core::process::hidden_command("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .is_ok_and(|status| status.success())
-        {
-            assert_eq!(
-                open_local(&root, "test.fifo").unwrap_err().status_code(),
-                422
-            );
-            assert_eq!(
-                preview::inspect_default_for_test(&root, "test.fifo", true)
-                    .unwrap_err()
-                    .status_code(),
-                422
-            );
-        }
+        assert!(
+            elves_core::process::hidden_command("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|status| status.success()),
+            "Unix 测试环境必须成功创建 FIFO，不得静默跳过 422 安全拦截断言"
+        );
+        assert_eq!(
+            open_local(&root, "test.fifo").unwrap_err().status_code(),
+            422
+        );
+        assert_eq!(
+            preview::inspect_default_for_test(&root, "test.fifo", true)
+                .unwrap_err()
+                .status_code(),
+            422
+        );
     }
 
     #[cfg(windows)]
@@ -4069,51 +4070,62 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
                 .status()
                 .is_ok_and(|status| status.success())
         };
-        if make_junction(&link_dir, &external.join("shared-dir")) {
-            let _ = make_junction(&back_loop, &root);
-            let listing = project_directory(&root, "").unwrap();
-            let entries = listing["files"].as_array().unwrap();
-            let entry = entries
-                .iter()
-                .find(|item| item["name"] == "link-dir")
-                .expect("missing link-dir");
-            assert_eq!(entry["kind"], "directory");
+        assert!(
+            make_junction(&link_dir, &external.join("shared-dir")),
+            "Windows 下必须成功创建 link-dir 目录联接，不得静默跳过目录重解析点安全断言"
+        );
+        assert!(
+            make_junction(&back_loop, &root),
+            "Windows 下必须成功创建 back-to-root 防环目录联接"
+        );
+        let listing = project_directory(&root, "").unwrap();
+        let entries = listing["files"].as_array().unwrap();
+        let entry = entries
+            .iter()
+            .find(|item| item["name"] == "link-dir")
+            .expect("missing link-dir");
+        assert_eq!(entry["kind"], "directory");
 
-            assert_linked_dir_preview_search_and_harness_target(&root);
+        assert_linked_dir_preview_search_and_harness_target(&root);
 
-            let _ = std::fs::remove_dir(&back_loop);
-            let _ = std::fs::remove_dir(&link_dir);
-        }
+        let _ = std::fs::remove_dir(&back_loop);
+        let _ = std::fs::remove_dir(&link_dir);
+
         // 浅层目录联接指向深层常规目录 docs/sub，验证搜索优先返回常规路径 docs/sub/note.txt 而非被浅层联接抢占。
         let shallow_junction = root.join("latest-sub");
-        if make_junction(&shallow_junction, &root.join("docs/sub")) {
-            let regular_search = project_search(&root, "docs/sub/note.txt").unwrap();
-            assert!(
-                regular_search["files"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["path"] == "docs/sub/note.txt"),
-                "浅层目录联接不得抢占深层常规目录的搜索路径"
-            );
-            let _ = std::fs::remove_dir(&shallow_junction);
-        }
-        if make_junction(&link_git, &root.join(".git")) {
-            let listing = project_directory(&root, "").unwrap();
-            let entries = listing["files"].as_array().unwrap();
-            let git_entry = entries
+        assert!(
+            make_junction(&shallow_junction, &root.join("docs/sub")),
+            "Windows 下必须成功创建 latest-sub 浅层目录联接"
+        );
+        let regular_search = project_search(&root, "docs/sub/note.txt").unwrap();
+        assert!(
+            regular_search["files"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .find(|item| item["name"] == "link-git-dir")
-                .expect("missing link-git-dir");
-            assert_eq!(git_entry["kind"], "unsupported");
-            assert_eq!(
-                open_local(&root, "link-git-dir/config")
-                    .unwrap_err()
-                    .status_code(),
-                403
-            );
-            let _ = std::fs::remove_dir(&link_git);
-        }
+                .any(|item| item["path"] == "docs/sub/note.txt"),
+            "浅层目录联接不得抢占深层常规目录的搜索路径"
+        );
+        let _ = std::fs::remove_dir(&shallow_junction);
+
+        assert!(
+            make_junction(&link_git, &root.join(".git")),
+            "Windows 下必须成功创建 link-git-dir 目录联接，不得静默跳过 .git 403 拦截断言"
+        );
+        let listing = project_directory(&root, "").unwrap();
+        let entries = listing["files"].as_array().unwrap();
+        let git_entry = entries
+            .iter()
+            .find(|item| item["name"] == "link-git-dir")
+            .expect("missing link-git-dir");
+        assert_eq!(git_entry["kind"], "unsupported");
+        assert_eq!(
+            open_local(&root, "link-git-dir/config")
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+        let _ = std::fs::remove_dir(&link_git);
     }
 
     // 8. 统一路径策略与 SideKind 强类型原语测试：
@@ -5900,15 +5912,32 @@ async fn paths_exist_include_directories_returns_kinds_and_rejects_escapes() {
     let git_link = root.join("git_alias");
     let inside_dir_link = root.join("src_alias");
     #[cfg(unix)]
-    let symlinks_ok = std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).is_ok()
-        && std::os::unix::fs::symlink(&outside_file, &escape_file_link).is_ok()
-        && std::os::unix::fs::symlink(root.join(".git"), &git_link).is_ok()
-        && std::os::unix::fs::symlink(root.join("src"), &inside_dir_link).is_ok();
+    let file_symlink_ok = {
+        std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).unwrap();
+        std::os::unix::fs::symlink(&outside_file, &escape_file_link).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), &git_link).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), &inside_dir_link).unwrap();
+        true
+    };
     #[cfg(windows)]
-    let symlinks_ok = std::os::windows::fs::symlink_dir(&outside_dir, &escape_dir_link).is_ok()
-        && std::os::windows::fs::symlink_file(&outside_file, &escape_file_link).is_ok()
-        && std::os::windows::fs::symlink_dir(root.join(".git"), &git_link).is_ok()
-        && std::os::windows::fs::symlink_dir(root.join("src"), &inside_dir_link).is_ok();
+    let file_symlink_ok = {
+        let dir_links_ok = std::os::windows::fs::symlink_dir(&outside_dir, &escape_dir_link)
+            .is_ok()
+            && std::os::windows::fs::symlink_dir(root.join(".git"), &git_link).is_ok()
+            && std::os::windows::fs::symlink_dir(root.join("src"), &inside_dir_link).is_ok();
+        if !dir_links_ok {
+            let _ = std::fs::remove_dir(&escape_dir_link);
+            let _ = std::fs::remove_dir(&git_link);
+            let _ = std::fs::remove_dir(&inside_dir_link);
+            assert!(
+                create_windows_junction(&escape_dir_link, &outside_dir)
+                    && create_windows_junction(&git_link, &root.join(".git"))
+                    && create_windows_junction(&inside_dir_link, &root.join("src")),
+                "Windows 下必须能经 mklink /J 创建目录联接，不得静默跳过越界与 .git 隔离安全断言"
+            );
+        }
+        std::os::windows::fs::symlink_file(&outside_file, &escape_file_link).is_ok()
+    };
 
     let web_state = WebState {
         desktop: true,
@@ -5932,7 +5961,7 @@ async fn paths_exist_include_directories_returns_kinds_and_rejects_escapes() {
     assert_eq!(default_res["results"]["src/app.ts"], json!(true));
     assert!(default_res.get("kinds").is_none());
 
-    // includeDirectories=true 时对文件/目录返回 kinds，严格拒绝 .git、工作区外路径与越界符号链接
+    // includeDirectories=true 时对文件/目录返回 kinds，严格拒绝 .git、工作区外路径与越界符号链接/目录联接
     let outside_abs = elves_core::strip_verbatim_prefix(&outside_file, false)
         .to_string_lossy()
         .replace('\\', "/");
@@ -5945,14 +5974,13 @@ async fn paths_exist_include_directories_returns_kinds_and_rejects_escapes() {
         "../paths-exist-outside-dir/secret.txt".to_owned(),
         outside_abs.clone(),
         "does/not/exist".to_owned(),
+        "escape_dir".to_owned(),
+        "escape_dir/secret.txt".to_owned(),
+        "git_alias".to_owned(),
+        "src_alias".to_owned(),
     ];
-    if symlinks_ok {
-        query_paths.extend([
-            "escape_dir".to_owned(),
-            "escape_file.txt".to_owned(),
-            "git_alias".to_owned(),
-            "src_alias".to_owned(),
-        ]);
+    if file_symlink_ok {
+        query_paths.push("escape_file.txt".to_owned());
     }
 
     let res = paths_exist_value(
@@ -5981,24 +6009,26 @@ async fn paths_exist_include_directories_returns_kinds_and_rejects_escapes() {
         "../paths-exist-outside-dir/secret.txt",
         outside_abs.as_str(),
         "does/not/exist",
+        "escape_dir",
+        "escape_dir/secret.txt",
+        "git_alias",
     ] {
         assert_eq!(results[rejected], json!(false), "{rejected} 必须返回 false");
         assert!(!kinds.contains_key(rejected), "{rejected} 不得写入 kinds");
     }
-    if symlinks_ok {
-        assert_eq!(results["escape_dir"], json!(false));
-        assert!(!kinds.contains_key("escape_dir"));
+    assert_eq!(results["src_alias"], json!(true));
+    assert_eq!(kinds["src_alias"], json!("directory"));
+    if file_symlink_ok {
         assert_eq!(results["escape_file.txt"], json!(false));
         assert!(!kinds.contains_key("escape_file.txt"));
-        assert_eq!(results["git_alias"], json!(false));
-        assert!(!kinds.contains_key("git_alias"));
-        assert_eq!(results["src_alias"], json!(true));
-        assert_eq!(kinds["src_alias"], json!("directory"));
     }
 
+    let _ = std::fs::remove_dir(&escape_dir_link);
     let _ = std::fs::remove_file(&escape_dir_link);
     let _ = std::fs::remove_file(&escape_file_link);
+    let _ = std::fs::remove_dir(&git_link);
     let _ = std::fs::remove_file(&git_link);
+    let _ = std::fs::remove_dir(&inside_dir_link);
     let _ = std::fs::remove_file(&inside_dir_link);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }
@@ -6033,14 +6063,29 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     )
     .unwrap();
 
-    // 工作区外文件与指向工作区外的软链接不得出现在检索结果中
-    let outside_file = root.parent().unwrap().join("mention-outside-secret.txt");
+    // 工作区外文件与指向工作区外的软链接/目录联接不得出现在检索结果中
+    let outside_dir = root.parent().unwrap().join("mention-outside-dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("mention-outside-secret.txt");
     std::fs::write(&outside_file, "secret\n").unwrap();
+    let escape_dir_link = root.join("escape_dir");
     let escape_link = root.join("escape_link.txt");
     #[cfg(unix)]
-    let symlink_created = std::os::unix::fs::symlink(&outside_file, &escape_link).is_ok();
+    let file_symlink_created = {
+        std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).unwrap();
+        std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+        true
+    };
     #[cfg(windows)]
-    let symlink_created = std::os::windows::fs::symlink_file(&outside_file, &escape_link).is_ok();
+    let file_symlink_created = {
+        if std::os::windows::fs::symlink_dir(&outside_dir, &escape_dir_link).is_err() {
+            assert!(
+                create_windows_junction(&escape_dir_link, &outside_dir),
+                "Windows 下必须能经 mklink /J 创建 escape_dir 目录联接，不得静默跳过越界链接过滤断言"
+            );
+        }
+        std::os::windows::fs::symlink_file(&outside_file, &escape_link).is_ok()
+    };
 
     let (web_state, _) = fixture_web_state(&repo);
     let device = repo.authorization.device.clone();
@@ -6084,9 +6129,11 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
                 && !p.starts_with(".git/")
                 && p != "node_modules"
                 && !p.starts_with("node_modules/")
+                && p != "escape_dir"
+                && !p.starts_with("escape_dir/")
                 && p != "escape_link.txt"
         }),
-        "结果绝不能包含 .git / node_modules / 越界软链接: {items:?}"
+        "结果绝不能包含 .git / node_modules / 越界软链接或目录联接: {items:?}"
     );
     // 顶层目录与文件应在未变更深层文件之前出现
     let src_dir_idx = items
@@ -6159,10 +6206,15 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
         ("src/main.rs".to_owned(), None),
         ("src/features".to_owned(), None),
         ("src/missing.rs".to_owned(), None),
-        ("../mention-outside-secret.txt".to_owned(), None),
+        (
+            "../mention-outside-dir/mention-outside-secret.txt".to_owned(),
+            None,
+        ),
         (".git/config".to_owned(), None),
+        ("escape_dir".to_owned(), None),
+        ("escape_dir/mention-outside-secret.txt".to_owned(), None),
     ];
-    if symlink_created {
+    if file_symlink_created {
         batch_inputs.push(("escape_link.txt".to_owned(), None));
     }
     let batch_resolved =
@@ -6186,8 +6238,10 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
         assert_eq!(err.status_code(), 400);
     }
 
+    let _ = std::fs::remove_dir(&escape_dir_link);
+    let _ = std::fs::remove_file(&escape_dir_link);
     let _ = std::fs::remove_file(&escape_link);
-    let _ = std::fs::remove_file(&outside_file);
+    let _ = std::fs::remove_dir_all(&outside_dir);
 }
 
 #[tokio::test]
@@ -6216,14 +6270,71 @@ async fn mention_search_real_git_marks_changed_file() {
     .await;
     assert_eq!(changes.status_for("src/main.rs"), Some("M"));
 
-    let entries = vec![make_mention_entry("src/main.rs".to_owned(), false)];
-    let (items, _) = select_mention_items(&entries, &changes, "", 10);
-    let main_item = items
-        .iter()
-        .find(|item| item.path == "src/main.rs")
-        .expect("真实 git 变更文件应出现在检索条目中");
-    assert!(main_item.changed, "真实 git 变更文件必须被标记为已变更");
-    assert_eq!(main_item.change_status.as_deref(), Some("M"));
+    let entries = vec![
+        index_service::IndexedPathEntry::new("README.md".to_owned(), 10, false, false, true, false),
+        index_service::IndexedPathEntry::new("src".to_owned(), 0, true, false, true, false),
+        index_service::IndexedPathEntry::new(
+            "docs/main.rs".to_owned(),
+            20,
+            false,
+            false,
+            true,
+            false,
+        ),
+        index_service::IndexedPathEntry::new(
+            "src/main.rs".to_owned(),
+            20,
+            false,
+            false,
+            true,
+            false,
+        ),
+    ];
+    let empty_outcome = index_service::rank_entries(
+        &entries,
+        index_service::RankSearchParams {
+            consumer: index_service::SearchConsumer::MentionPopup,
+            query: "",
+            limit: 10,
+            include_ignored: false,
+            is_changed: |path| changes.status_for(path).is_some(),
+            is_allowed: |_| true,
+            cancelled: None,
+        },
+    );
+    assert!(!empty_outcome.cancelled);
+    assert_eq!(empty_outcome.total_matches, entries.len());
+    let items: Vec<MentionSearchItem> = empty_outcome
+        .indices
+        .into_iter()
+        .map(|idx| mention_search_item_from_entry(&entries[idx], &changes))
+        .collect();
+    assert_eq!(
+        items[0].path, "src/main.rs",
+        "真实 git 变更文件在生产 rank_entries 空查询排序中必须排在首位"
+    );
+    assert!(items[0].changed, "真实 git 变更文件必须被标记为已变更");
+    assert_eq!(items[0].change_status.as_deref(), Some("M"));
+
+    // 同名文件非空查询下，生产 rank_entries 必须为真实 git 变更文件提供加权优先排序。
+    let query_outcome = index_service::rank_entries(
+        &entries,
+        index_service::RankSearchParams {
+            consumer: index_service::SearchConsumer::MentionPopup,
+            query: "main.rs",
+            limit: 10,
+            include_ignored: false,
+            is_changed: |path| changes.status_for(path).is_some(),
+            is_allowed: |_| true,
+            cancelled: None,
+        },
+    );
+    assert!(!query_outcome.cancelled);
+    assert_eq!(
+        entries[query_outcome.indices[0]].path(),
+        "src/main.rs",
+        "非空查询命中同名文件时，已变更文件应优先于未变更文件"
+    );
 }
 
 #[tokio::test]
@@ -6261,107 +6372,110 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         controller: repo.authorization.controller.clone(),
         settings: super::super::RemoteAccessSettings::default(),
     };
+    let path_index = web_state.controller.workspace.path_index();
+    let topology = index_service::WorkspaceWatchTopology {
+        topology_version: 1,
+        generation: 1,
+        watch_ready: true,
+    };
 
-    // 1) 超时/取消扫描返回值显式区分 timed_out / cancelled 与 limit_truncated
+    // 1) 生产扫描入口显式区分 timed_out / cancelled 与 primary_truncated
     let expired = Instant::now() - Duration::from_millis(1);
-    let bfs_timed_out = index_from_bfs_scan(&root, &AtomicBool::new(false), expired).unwrap();
-    assert!(bfs_timed_out.timed_out);
-    assert!(!bfs_timed_out.limit_truncated);
-    assert!(bfs_timed_out.entries.is_empty());
-
-    let git_timed_out = index_from_git_ls_files(
+    let scan_timed_out = index_service::scan_workspace_snapshot(
         &root,
-        b"src/main.rs\0",
-        false,
+        index_service::IndexScanLimits::production(),
         &AtomicBool::new(false),
         expired,
     )
     .unwrap();
-    assert!(git_timed_out.timed_out);
-    assert!(!git_timed_out.limit_truncated);
-    assert!(git_timed_out.entries.is_empty());
+    assert!(scan_timed_out.timed_out);
+    assert!(!scan_timed_out.cancelled);
+    assert!(!scan_timed_out.primary_truncated);
+    assert!(scan_timed_out.entries.is_empty());
 
     let cancelled_flag = AtomicBool::new(true);
-    let git_cancelled = index_from_git_ls_files(
+    let scan_cancelled = index_service::scan_workspace_snapshot(
         &root,
-        b"src/main.rs\0",
-        false,
+        index_service::IndexScanLimits::production(),
         &cancelled_flag,
         Instant::now() + Duration::from_secs(4),
     )
     .unwrap();
-    assert!(git_cancelled.cancelled);
-    assert!(!git_cancelled.limit_truncated);
+    assert!(scan_cancelled.cancelled);
+    assert!(!scan_cancelled.timed_out);
+    assert!(!scan_cancelled.primary_truncated);
+    assert!(scan_cancelled.entries.is_empty());
 
-    // 2) timed_out 且 entries 为空 -> 返回 503 且不写入 9 秒缓存
-    let err = finalize_mention_index_build(
-        &web_state,
-        root.clone(),
-        Some(1),
-        bfs_timed_out,
-        MentionChangeSet::empty(),
-    )
-    .unwrap_err();
-    assert_eq!(err.status_code(), 503);
+    // 2) timed_out / cancelled 且 entries 为空 -> 生产 finalize_snapshot_build 返回 503 且不写入共享缓存
+    let timeout_err =
+        index_service::finalize_snapshot_build(path_index, &root, Some(topology), scan_timed_out)
+            .unwrap_err();
+    assert_eq!(timeout_err.status_code(), 503);
+    assert!(timeout_err.message.contains("超时"));
     assert!(
-        web_state
-            .controller
-            .workspace
-            .mention_index()
-            .get(&root, Some(1))
-            .is_none(),
-        "超时空索引绝不能污染 9 秒缓存"
+        path_index.peek_fresh(&root, Some(topology)).is_none(),
+        "超时空索引绝不能污染共享工作区缓存"
     );
 
-    // 3) timed_out 但已有部分条目 -> 返回 truncated: true 响应，同样绝不写入 9 秒缓存
-    let (_, partial_snapshot) = finalize_mention_index_build(
-        &web_state,
-        root.clone(),
-        Some(1),
-        MentionIndexBuild {
-            entries: vec![make_mention_entry("src/main.rs".to_owned(), false)],
-            limit_truncated: false,
-            timed_out: true,
+    let cancel_err =
+        index_service::finalize_snapshot_build(path_index, &root, Some(topology), scan_cancelled)
+            .unwrap_err();
+    assert_eq!(cancel_err.status_code(), 503);
+    assert!(cancel_err.message.contains("已取消"));
+    assert!(
+        path_index.peek_fresh(&root, Some(topology)).is_none(),
+        "取消空索引绝不能污染共享工作区缓存"
+    );
+
+    let make_single_file_build =
+        |primary_truncated: bool, timed_out: bool| index_service::WorkspaceSnapshotBuild {
+            entries: vec![index_service::IndexedPathEntry::new(
+                "src/main.rs".to_owned(),
+                12,
+                false,
+                false,
+                true,
+                false,
+            )],
+            dir_mtime_stamps: vec![(root.clone(), index_service::read_path_mtime(&root))],
+            has_git_marker: true,
+            primary_count: 1,
+            ignored_count: 0,
+            primary_truncated,
+            ignored_truncated: false,
+            timed_out,
             cancelled: false,
-        },
-        MentionChangeSet::empty(),
+        };
+
+    // 3) timed_out 但已有部分条目 -> 返回 primary_truncated=true 降级响应，同样绝不写入共享缓存
+    let partial_snapshot = index_service::finalize_snapshot_build(
+        path_index,
+        &root,
+        Some(topology),
+        make_single_file_build(false, true),
     )
     .unwrap();
-    assert!(partial_snapshot.truncated);
+    assert!(partial_snapshot.primary_truncated);
+    assert!(partial_snapshot.truncated_for(false));
     assert_eq!(partial_snapshot.entries.len(), 1);
     assert!(
-        web_state
-            .controller
-            .workspace
-            .mention_index()
-            .get(&root, Some(1))
-            .is_none(),
-        "超时残缺索引绝不能写入 9 秒缓存"
+        path_index.peek_fresh(&root, Some(topology)).is_none(),
+        "超时残缺索引绝不能写入共享工作区缓存"
     );
 
-    // 4) limit_truncated=true 属于完整有效受限索引，允许写入 9 秒缓存
-    let (_, cached_snapshot) = finalize_mention_index_build(
-        &web_state,
-        root.clone(),
-        Some(1),
-        MentionIndexBuild {
-            entries: vec![make_mention_entry("src/main.rs".to_owned(), false)],
-            limit_truncated: true,
-            timed_out: false,
-            cancelled: false,
-        },
-        MentionChangeSet::empty(),
+    // 4) primary_truncated=true 属于完整有效受限索引，生产 finalize_snapshot_build 允许写入共享缓存
+    let cached_snapshot = index_service::finalize_snapshot_build(
+        path_index,
+        &root,
+        Some(topology),
+        make_single_file_build(true, false),
     )
     .unwrap();
-    assert!(cached_snapshot.truncated);
+    assert!(cached_snapshot.primary_truncated);
+    assert!(cached_snapshot.truncated_for(false));
     assert!(
-        web_state
-            .controller
-            .workspace
-            .mention_index()
-            .get(&root, Some(1))
-            .is_some(),
-        "受限上限截断的有效索引应当缓存"
+        path_index.peek_fresh(&root, Some(topology)).is_some(),
+        "受限上限截断的有效索引应当写入共享工作区缓存"
     );
 }
 
@@ -6580,34 +6694,32 @@ async fn workspace_index_service_unifies_gitignore_layers_ranking_and_live_inval
     assert_eq!(exist_res["results"]["missing-nope.txt"], false);
 
     // 6) 浅层忽略目录 temp/ 实时创建与删除文件时，无需人工 mark_dirty 也能经 mtime 指纹即时失效刷新。
+    let query_files = |query: &'static str| {
+        let state = state.clone();
+        let headers = headers.clone();
+        async move {
+            fixture_response_json(
+                files(
+                    State(state),
+                    headers,
+                    Json(json!({"threadId": "thread-1", "path": "", "query": query})),
+                )
+                .await
+                .unwrap(),
+            )
+            .await
+        }
+    };
     tokio::time::sleep(Duration::from_millis(25)).await;
     let probe_path = root.join("temp/_live_probe_1221.txt");
     std::fs::write(&probe_path, "probe").unwrap();
-    let probe_hit = fixture_response_json(
-        files(
-            State(state.clone()),
-            headers.clone(),
-            Json(json!({"threadId": "thread-1", "path": "", "query": "_live_probe_1221"})),
-        )
-        .await
-        .unwrap(),
-    )
-    .await;
+    let probe_hit = query_files("_live_probe_1221").await;
     assert_eq!(probe_hit["files"].as_array().unwrap().len(), 1);
     assert_eq!(probe_hit["files"][0]["path"], "temp/_live_probe_1221.txt");
 
     tokio::time::sleep(Duration::from_millis(25)).await;
     std::fs::remove_file(&probe_path).unwrap();
-    let probe_gone = fixture_response_json(
-        files(
-            State(state.clone()),
-            headers.clone(),
-            Json(json!({"threadId": "thread-1", "path": "", "query": "_live_probe_1221"})),
-        )
-        .await
-        .unwrap(),
-    )
-    .await;
+    let probe_gone = query_files("_live_probe_1221").await;
     assert_eq!(probe_gone["files"].as_array().unwrap().len(), 0);
 
     assert!(
@@ -7011,9 +7123,18 @@ async fn p0_remote_redacts_environment_paths_and_blocks_desktop_only_host_action
         .unwrap();
     assert_eq!(env_resp.status().as_u16(), 200);
     let env_json: Value = env_resp.json().await.unwrap();
-    for env_item in env_json["environments"].as_array().into_iter().flatten() {
+    let environments = env_json["environments"]
+        .as_array()
+        .expect("远程 /api/settings/environments 必须返回 environments 数组");
+    assert!(
+        !environments.is_empty(),
+        "远程 /api/settings/environments 不得返回空 environments 列表，防止脱敏断言恒真"
+    );
+    let mut redacted_fields_checked = 0usize;
+    for env_item in environments {
         for key in ["home", "codexHome", "claudeHome", "claudeExecutable"] {
             if let Some(val) = env_item[key].as_str().filter(|s| !s.is_empty()) {
+                redacted_fields_checked += 1;
                 assert!(
                     val.starts_with("redacted:") && val.len() == "redacted:".len() + 16,
                     "远程环境字段 {key} 未脱敏: {val}"
@@ -7023,6 +7144,7 @@ async fn p0_remote_redacts_environment_paths_and_blocks_desktop_only_host_action
         if let Some(execs) = env_item["executables"].as_object() {
             for (k, v) in execs {
                 if let Some(val) = v.as_str().filter(|s| !s.is_empty()) {
+                    redacted_fields_checked += 1;
                     assert!(
                         val.starts_with("redacted:"),
                         "远程环境 executables.{k} 未脱敏: {val}"
@@ -7031,14 +7153,22 @@ async fn p0_remote_redacts_environment_paths_and_blocks_desktop_only_host_action
             }
         }
     }
-    for inst in env_json["instances"].as_array().into_iter().flatten() {
+    let instances = env_json["instances"]
+        .as_array()
+        .expect("远程 /api/settings/environments 必须返回 instances 数组");
+    for inst in instances {
         if let Some(val) = inst["executable"].as_str().filter(|s| !s.is_empty()) {
+            redacted_fields_checked += 1;
             assert!(
                 val.starts_with("redacted:"),
                 "远程实例 executable 未脱敏: {val}"
             );
         }
     }
+    assert!(
+        redacted_fields_checked > 0,
+        "必须实际校验到至少 1 个非空宿主机路径脱敏字段，防止全空数组造成假绿"
+    );
 
     // 2. /api/workspace/open-browser 与 /api/settings/instance 的 install/upgrade/login/logout 对远程可写端一律 403
     let open_browser_resp = client

@@ -26,8 +26,6 @@ pub(crate) use scanner::{
     IndexScanLimits, IndexedPathEntry, WorkspaceSnapshotBuild, canonical_dir_key, fold_lowercase,
     read_path_mtime, scan_workspace_snapshot,
 };
-#[cfg(test)]
-pub(crate) use scanner_links::canonical_within_workspace;
 
 const MAX_CACHED_WORKSPACE_ROOTS: usize = 12;
 const MAX_CACHED_ROOT_KEY_ENTRIES: usize = MAX_CACHED_WORKSPACE_ROOTS * 8;

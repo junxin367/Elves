@@ -577,6 +577,8 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
     .replace(/[\\/]+/g, " ");
   const hasActiveFilter = normalizedQuery.length > 0 || selectedInstanceIds !== null;
 
+  // 用户要求 App 添加及置顶的项目全部可见：项目所属 Codex 实例命中即可展示，不能要求先有会话。
+  // 只筛选 Claude 时，共享项目仍按其匹配会话显示；关闭 Codex 后不凭空展示 Codex 空项目。
   const isVisibleByInstance = (item: SidebarThreadEntry): boolean => {
     const instanceId = item.instanceId ?? (item.projectId ? projectInstanceById.get(item.projectId) : undefined);
     if (enabledInstanceIds !== null && instanceId && !enabledInstanceIds.has(instanceId)) return false;

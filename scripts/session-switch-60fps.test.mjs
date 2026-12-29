@@ -547,27 +547,83 @@ test("MainTranscriptKeepAlivePool: K=4 LRU 几何保活、bindingEpoch 跨代稳
 });
 
 test("DOM 契约隔离: findTranscriptMessageNode 在多槽并存 agy-local-msg-1 时严格命中当前激活槽，且 Mermaid/VirtualizedTranscript 具备同步保活守卫", () => {
-  const inactiveNode = { id: "inactive-msg", getAttribute: () => "agy-local-msg-1", closest: () => null };
-  const activeNode = Object.assign(Object.create(globalThis.HTMLElement?.prototype ?? Object.prototype), {
-    dataset: { slot: "active" },
-    getAttribute: () => "agy-local-msg-1",
-    closest: () => null,
-  });
-  const activeLog = {
-    querySelectorAll: selector => (selector.includes("agy-local-msg-1") ? [activeNode] : []),
-  };
-  const fakeHost = {
-    querySelector: selector => {
-      if (selector === '[data-keepalive-active="true"] [role="log"]' || selector === '[role="log"]') {
-        return activeLog;
-      }
-      return null;
-    },
-    querySelectorAll: () => [inactiveNode, activeNode],
-  };
+  const prevHtmlElementDesc = Object.getOwnPropertyDescriptor(globalThis, "HTMLElement");
+  class FakeHTMLElement {
+    constructor(props = {}) {
+      Object.assign(this, props);
+    }
+  }
+  if (typeof globalThis.HTMLElement !== "function") {
+    Object.defineProperty(globalThis, "HTMLElement", {
+      value: FakeHTMLElement,
+      configurable: true,
+      writable: true,
+    });
+  }
+  try {
+    const BaseEl = globalThis.HTMLElement;
+    const makeEl = props => Object.assign(Object.create(BaseEl.prototype), props);
+    const inactiveNode = makeEl({
+      id: "inactive-msg",
+      dataset: { slot: "inactive" },
+      getAttribute: () => "agy-local-msg-1",
+      closest: () => null,
+    });
+    const navRailNode = makeEl({
+      id: "nav-rail-tick",
+      dataset: { slot: "nav-rail" },
+      getAttribute: () => "agy-local-msg-1",
+      closest: selector => (selector === '[data-role="user-message-nav-rail"]' ? { role: "nav-rail" } : null),
+    });
+    const activeNode = makeEl({
+      id: "active-msg",
+      dataset: { slot: "active" },
+      getAttribute: () => "agy-local-msg-1",
+      closest: () => null,
+    });
+    const activeLog = {
+      querySelectorAll: selector => {
+        if (selector.includes("agy-local-msg-1")) return [navRailNode, activeNode];
+        if (selector.includes("turn-active-1")) return [navRailNode, activeNode];
+        return [];
+      },
+    };
+    const fakeHost = {
+      querySelector: selector => {
+        if (selector === '[data-keepalive-active="true"] [role="log"]' || selector === '[role="log"]') {
+          return activeLog;
+        }
+        return null;
+      },
+      querySelectorAll: () => [inactiveNode, navRailNode, activeNode],
+    };
 
-  if (typeof globalThis.HTMLElement === "function") {
-    assert.equal(scrollHelpersMod.findTranscriptMessageNode(fakeHost, "agy-local-msg-1"), activeNode);
+    assert.equal(
+      scrollHelpersMod.findTranscriptMessageNode(fakeHost, "agy-local-msg-1"),
+      activeNode,
+      "多槽并存同名消息 ID 且同宿主含 nav-rail 刻度按钮时，必须严格命中当前激活槽内的真实消息节点",
+    );
+    assert.equal(
+      scrollHelpersMod.findTranscriptMessageNode(fakeHost, "missing-id", "turn-active-1"),
+      activeNode,
+      "messageId 未命中时须按 turnId 回落命中当前激活槽内的真实消息节点（跳过刻度按钮）",
+    );
+    assert.equal(
+      scrollHelpersMod.findTranscriptMessageNode(
+        {
+          querySelector: () => ({ querySelectorAll: () => [navRailNode] }),
+        },
+        "agy-local-msg-1",
+      ),
+      null,
+      "仅命中 UserMessageNavRail 刻度按钮时必须返回 null，不得吞掉缺失提示",
+    );
+  } finally {
+    if (prevHtmlElementDesc) {
+      Object.defineProperty(globalThis, "HTMLElement", prevHtmlElementDesc);
+    } else {
+      delete globalThis.HTMLElement;
+    }
   }
 
   const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");

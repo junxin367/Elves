@@ -798,9 +798,15 @@ test("MCP 行级更多菜单全开/全关、并发调度、snapshotSeq 防回滚
   await browserClickMatrixCheckbox(sharedBrowser, ["Ubuntu", "关闭 context7"]);
   await sharedBrowser.waitFor("Boolean(window.__SETTINGS_TEST__.pendingResolvers.codex && window.__SETTINGS_TEST__.pendingResolvers.wsl)");
 
+  const flushBrowserMicrotasksAndPaint = () =>
+    sharedBrowser.cdp.eval(`(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+
   const readsBeforeBroadcast = await sharedBrowser.cdp.eval('window.__SETTINGS_TEST__.requests.filter(r => r.body?.action === "read").length');
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.emitSharedChange({ mcpChanged: true })");
-  await new Promise(r => setTimeout(r, 80));
+  await flushBrowserMicrotasksAndPaint();
   assert.equal(
     await sharedBrowser.cdp.eval('window.__SETTINGS_TEST__.requests.filter(r => r.body?.action === "read").length'),
     readsBeforeBroadcast,
@@ -810,7 +816,8 @@ test("MCP 行级更多菜单全开/全关、并发调度、snapshotSeq 防回滚
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.wsl()");
   await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="checkbox"][aria-label*="Ubuntu"][aria-label*="开启 context7"]\'))');
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.codex()");
-  await new Promise(r => setTimeout(r, 80));
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="checkbox"][aria-label*="Codex"][aria-label*="context7"]\'))');
+  await flushBrowserMicrotasksAndPaint();
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.raceMode = false");
   const afterRace = await sharedBrowser.cdp.eval(`(() => ({
     codexChecked: document.querySelector('[role="checkbox"][aria-label*="Codex"][aria-label*="context7"]')?.getAttribute("aria-checked"),
@@ -856,7 +863,7 @@ test("MCP 行级更多菜单全开/全关、并发调度、snapshotSeq 防回滚
 
   const readsInConflict = await sharedBrowser.cdp.eval('window.__SETTINGS_TEST__.requests.filter(r => r.body?.action === "read").length');
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.emitSharedChange({ mcpChanged: true })");
-  await new Promise(r => setTimeout(r, 80));
+  await flushBrowserMicrotasksAndPaint();
   assert.equal(
     await sharedBrowser.cdp.eval('window.__SETTINGS_TEST__.requests.filter(r => r.body?.action === "read").length'),
     readsInConflict,
@@ -870,7 +877,10 @@ test("MCP 行级更多菜单全开/全关、并发调度、snapshotSeq 防回滚
     btn.click();
   })()`);
   await sharedBrowser.waitFor('window.__SETTINGS_TEST__.requests.some(r => r.body?.action === "read" && r.body?.force === true)');
-  await new Promise(r => setTimeout(r, 80));
+  await sharedBrowser.waitFor(`(() => {
+    const cb = document.querySelector('[role="checkbox"][aria-label*="Codex"][aria-label*="context7"]');
+    return Boolean(cb && !cb.disabled && cb.getAttribute("aria-disabled") !== "true");
+  })()`);
   const recoveredMenu = await browserOpenRowMoreMenu(sharedBrowser, "context7");
   assert.equal(recoveredMenu.find(i => i.label === "从全部实例关闭")?.disabled, false, "强制重新读取后应清除冲突锁并覆盖快照");
   await browserCloseOpenMenu(sharedBrowser);
@@ -1397,6 +1407,9 @@ test("LP-0710 实例响应严格校验 models/inventory 行字段，且清空 Co
       let scope = "scope-1";
       let connVer = 1;
       let resolveReset = null;
+      let resetPromise = null;
+      let resetResolved = false;
+      let scopeChecksAfterReset = 0;
       const payload = ${JSON.stringify(payload)};
       const bridge = {
         async request(path, body) {
@@ -1404,26 +1417,68 @@ test("LP-0710 实例响应严格校验 models/inventory 行字段，且清空 Co
             return { ok: true, environments: [], instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }] };
           }
           if (body?.operation === "resetMemories") {
-            return new Promise(resolve => { resolveReset = () => resolve(payload); });
+            resetPromise = new Promise(resolve => {
+              resolveReset = () => {
+                resetResolved = true;
+                resolve(payload);
+              };
+            });
+            return resetPromise;
           }
           return payload;
         },
         appearance: { getState: () => ({}), updateState: () => ({}), applyAppearance() {}, listAppearanceThemes: () => [], resolveThemePalette: () => ({}), appearanceThemeColors: () => ({}), appearanceButtonColor: () => null, readRemoteBackground: async () => null, saveRemoteBackground: async () => {}, clearRemoteBackground: async () => {}, setAppearanceThemeMode() {}, resetAppearanceToDefaults: async () => {}, subscribeAndroidAmbientLight: () => () => {}, currentAutomaticThemeLightLux: () => 20, setAutomaticThemeLightLux: () => true, selectAppearanceThemePreset: () => true, recordAppearanceColorOverride() {} },
         sharedSettings: { getSnapshot: () => ({ scope, ready: true, saving: false, notificationsReady: false, error: "", revision: 1, epoch: "e1", instanceRevision: 1, settings: { sessionInstances: null, sessionTypes: { codex: true } }, stored: {} }), subscribe: () => () => {}, saveSharedSettings: async () => ({}), refreshSharedSettings: async () => ({}), sharedSettingsWritable: () => true },
-        platform: { isDesktopClient: true, isAndroidContainer: false, isMobileViewport: () => false, isConnected: () => true, readOnly: () => false, authorizationScope: () => scope, nativeConnectionVersion: () => connVer, capabilities: { instanceSettings: true, desktopInstanceApiSettings: true }, wslIcon: null, pwaState: () => ({ status: "ready", message: "", retryable: false }), subscribePwaState: () => () => {}, retryPwaCache: async () => {}, androidNotifications: { read: async () => ({}), requestPermission: async () => ({}), openSystemSettings: async () => ({}), subscribe: () => () => {} }, androidDiagnostics: { diagnosticsVersion: async () => null, exportDiagnostics: async () => {}, sendDiagnostics: async () => {} } },
+        platform: {
+          isDesktopClient: true,
+          isAndroidContainer: false,
+          isMobileViewport: () => false,
+          isConnected: () => true,
+          readOnly: () => false,
+          authorizationScope: () => {
+            if (resetResolved) scopeChecksAfterReset += 1;
+            return scope;
+          },
+          nativeConnectionVersion: () => connVer,
+          capabilities: { instanceSettings: true, desktopInstanceApiSettings: true },
+          wslIcon: null,
+          pwaState: () => ({ status: "ready", message: "", retryable: false }),
+          subscribePwaState: () => () => {},
+          retryPwaCache: async () => {},
+          androidNotifications: { read: async () => ({}), requestPermission: async () => ({}), openSystemSettings: async () => ({}), subscribe: () => () => {} },
+          androidDiagnostics: { diagnosticsVersion: async () => null, exportDiagnostics: async () => {}, sendDiagnostics: async () => {} },
+        },
         hostActions: { updateComposer() {}, loadModels: async () => {}, refreshSkillCatalog: async () => {}, pruneLiveThreadStores() {}, rememberInstancePermissionCatalog() {}, invalidateModelCatalog: async () => {}, syncInstanceCatalog: async () => [], renderSidebar() {}, copyText: async () => true, openExternalHelp() {}, setInstanceDisplay: async () => {}, getActiveInstanceId: () => "codex:local", clearUltraEffortInPanes() {}, onBeforeBack() {}, onBack() {} },
       };
       await window.__ISLAND__.mount("settings-page", { initialPage: "instances", runtimeBridge: bridge }, "appearance-screen");
-      const wait = async fn => { for (let i = 0; i < 60; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 25)); } throw new Error("timeout"); };
-      await wait(() => Boolean(document.getElementById("settings-general-resetMemories")));
+      const wait = async (fn, label = "condition", timeoutMs = 4000) => {
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          if (fn()) return;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        if (fn()) return;
+        throw new Error("timeout: " + label);
+      };
+      await wait(() => Boolean(document.getElementById("settings-general-resetMemories")), "resetMemories button");
       document.getElementById("settings-general-resetMemories").click();
-      await wait(() => Boolean([...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "确认删除")));
+      await wait(() => Boolean([...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "确认删除")), "confirm dialog");
       [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(b => (b.textContent || "").trim() === "确认删除").click();
-      await wait(() => Boolean(resolveReset));
+      await wait(() => Boolean(resolveReset), "resetMemories in-flight");
       if (mode === "identity") connVer = 2;
       if (mode === "scope") scope = "scope-2";
       resolveReset();
-      await new Promise(r => setTimeout(r, 120));
+      await resetPromise;
+      if (mode === "identity") {
+        await wait(() => {
+          const txt = (document.querySelector("footer [role='status']")?.textContent || "").trim();
+          return Boolean(txt) && !txt.includes("正在删除 Codex 记忆");
+        }, "identity footer status");
+      } else {
+        await wait(() => scopeChecksAfterReset >= 1, "scope guard checked after reset");
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
       const statusText = document.querySelector("footer [role='status']")?.textContent || "";
       window.__ISLAND__.unmount();
       return statusText;

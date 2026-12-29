@@ -42,7 +42,11 @@ async fn setup_active_thread(authorization: &HarnessAuthorization, side: bool) -
     (side_id, turn_id)
 }
 
-async fn wait_for_condition<F, Fut>(timeout: Duration, mut check: F) -> bool
+async fn wait_for_condition_interval<F, Fut>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut check: F,
+) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -55,17 +59,87 @@ where
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
-fn turn_start_requests(dir: &Path, thread_id: &str) -> Vec<Value> {
+async fn wait_for_condition<F, Fut>(timeout: Duration, check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    wait_for_condition_interval(timeout, Duration::from_millis(15), check).await
+}
+
+fn read_requests_for_method(dir: &Path, method: &str, thread_id: &str) -> Vec<Value> {
     std::fs::read_to_string(dir.join("requests.jsonl"))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|f| f["method"] == "turn/start" && f["params"]["threadId"] == thread_id)
+        .filter(|f| f["method"] == method && f["params"]["threadId"] == thread_id)
         .collect()
+}
+
+fn thread_turns_list_count(dir: &Path, thread_id: &str) -> usize {
+    read_requests_for_method(dir, "thread/turns/list", thread_id).len()
+}
+
+fn turn_start_requests(dir: &Path, thread_id: &str) -> Vec<Value> {
+    read_requests_for_method(dir, "turn/start", thread_id)
+}
+
+async fn setup_recheck_active_thread(
+    side: bool,
+    recheck_delay_ms: u64,
+) -> (tempfile::TempDir, HarnessAuthorization, String, String) {
+    let (dir, authorization) = crate::tests::harness_fixture().await;
+    authorization
+        .controller
+        .engines
+        .codex()
+        .set_steering_recheck_delay(Duration::from_millis(recheck_delay_ms));
+    let (thread_id, turn_id) = setup_active_thread(&authorization, side).await;
+    (dir, authorization, thread_id, turn_id)
+}
+
+async fn simulate_engine_disconnected(codex: &Arc<CodexHarness>, thread_id: &str) {
+    codex.runtime.shutdown().await;
+    // 按新规则（T2）：真实断线会经 harness/disconnected 清空投影 active；stdio 断开即确认 CLI 退出。
+    {
+        let mut proj = codex.projection.write().await;
+        let generation = proj.generation.clone();
+        proj.ingest(json!({
+            "method": "harness/disconnected",
+            "_generation": generation
+        }));
+    }
+    codex
+        .schedule_steering_reconcile(thread_id, ReconcileTrigger::EngineDisconnected)
+        .await;
+}
+
+async fn wait_pass1_probe_cleared(
+    codex: &CodexHarness,
+    thread_id: &str,
+    probe_client_id: &str,
+    target_client_id: &str,
+) -> bool {
+    wait_for_condition_interval(Duration::from_secs(3), Duration::from_millis(5), || async {
+        let proj = codex.projection.read().await;
+        let list = proj.pending_steerings.get(thread_id);
+        let probe_cleared =
+            list.is_none_or(|items| !items.iter().any(|p| p.client_id == probe_client_id));
+        let target_still_pending =
+            list.is_some_and(|items| items.iter().any(|p| p.client_id == target_client_id));
+        probe_cleared && target_still_pending
+    })
+    .await
+}
+
+fn build_node_line_script(prelude: &str, on_line_body: &str) -> String {
+    format!(
+        "{prelude}\nconst rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});\nrl.on(\"line\", line => {{\n  if (!line.trim()) return;\n  const q = JSON.parse(line);\n{on_line_body}\n}});\n"
+    )
 }
 
 async fn read_events_since(authorization: &HarnessAuthorization, cursor: &Value) -> Vec<Value> {
@@ -588,13 +662,44 @@ async fn f5_stop_before_cli_reads_steer_returns_to_original_queue_slot_paused_an
 #[tokio::test]
 async fn f5_stop_while_cli_already_read_steer_late_write_promotes_without_returning_to_queue() {
     for side in [false, true] {
-        let (_dir, authorization) = crate::tests::harness_fixture().await;
+        // 第一遍完成后留足 500ms 重查间隔供测试校验未提前退回并写入晚落盘记录（毫秒级完成），
+        // 严禁跨过 projection / RPC 持 steering_reconcile_triggers 锁以免与事件循环构成 ABBA 死锁。
+        let (dir, authorization, thread_id, turn_id) = setup_recheck_active_thread(side, 500).await;
         let controller = &authorization.controller;
-        controller
-            .engines
-            .codex()
-            .set_steering_recheck_delay(Duration::from_millis(120));
-        let (thread_id, turn_id) = setup_active_thread(&authorization, side).await;
+        let codex = controller.engines.codex();
+
+        // side=true 仅读内存 side.turns（不发 RPC），预置一条仅写入内存的哨兵引导以确认第一遍已读完；
+        // side=false 通过 requests.jsonl 的 thread/turns/list 计数确认第一遍已发出且排在晚写 RPC 之前。
+        let probe_client_id = format!("f5-pass1-probe-{side}");
+        if side {
+            let probe_queued = enqueue_prompt(
+                &authorization,
+                &thread_id,
+                "【哨兵】第一遍复核握手引导",
+                &probe_client_id,
+            )
+            .await;
+            steer_queued_message(
+                &authorization,
+                &thread_id,
+                probe_queued["messageId"].as_str().unwrap(),
+            )
+            .await;
+            deliver_native_user_message(
+                &authorization,
+                true,
+                &thread_id,
+                &turn_id,
+                json!({
+                    "id": format!("native-probe-{side}"),
+                    "type": "userMessage",
+                    "clientId": probe_client_id,
+                    "content": [{"type": "text", "text": "【哨兵】第一遍复核握手引导"}]
+                }),
+                false,
+            )
+            .await;
+        }
 
         let client_id = format!("f5-late-write-{side}");
         let queued = enqueue_prompt(
@@ -613,14 +718,46 @@ async fn f5_stop_while_cli_already_read_steer_late_write_promotes_without_return
             .call_authorized("events", json!({}), &authorization)
             .await
             .unwrap();
-        // 点停止：此时原生记录尚未写入，第一遍复核必然查不到
+        let list_calls_before = thread_turns_list_count(dir.path(), &thread_id);
+        // 点停止：此时原生记录尚未写入目标引导，第一遍复核必然查不到。
         controller
             .call_authorized("stop", json!({"threadId": thread_id}), &authorization)
             .await
             .unwrap();
 
-        // 等待第一遍复核跑完（45ms < 120ms），此时不应提前退回排队区，随后晚写入原生记录
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        // 等待第一遍复核确定性完成（side=true 哨兵已归位清除，side=false 已发出 thread/turns/list）。
+        let pass1_done = if side {
+            wait_pass1_probe_cleared(codex, &thread_id, &probe_client_id, &client_id).await
+        } else {
+            wait_for_condition_interval(
+                Duration::from_secs(3),
+                Duration::from_millis(5),
+                || async {
+                    let active = codex
+                        .projection
+                        .read()
+                        .await
+                        .active
+                        .contains_key(&thread_id);
+                    !active && thread_turns_list_count(dir.path(), &thread_id) > list_calls_before
+                },
+            )
+            .await
+        };
+        assert!(
+            pass1_done,
+            "side={side}: 必须观察到第一遍复核确定性执行后再写入晚落盘记录"
+        );
+        assert!(
+            codex
+                .projection
+                .read()
+                .await
+                .pending_steerings
+                .get(&thread_id)
+                .is_some_and(|items| items.iter().any(|p| p.client_id == client_id)),
+            "side={side}: 第一遍完成后间隔未到，目标引导必须仍处于待复核"
+        );
         assert!(
             read_queued_messages(&authorization, &thread_id)
                 .await
@@ -645,7 +782,7 @@ async fn f5_stop_while_cli_already_read_steer_late_write_promotes_without_return
         .await;
 
         // 等待第二遍复核完成并推送归位 item/updated（无 pendingSteering）
-        let promoted = wait_for_condition(Duration::from_secs(2), || async {
+        let promoted = wait_for_condition(Duration::from_secs(5), || async {
             let evs = read_events_since(&authorization, &cursor).await;
             evs.iter().any(|ev| {
                 ev["method"] == "item/updated"
@@ -789,30 +926,16 @@ async fn setup_disconnected_steer_case(
     let q = enqueue_prompt(&authorization, &thread_id, prompt, client_id).await;
     steer_queued_message(&authorization, &thread_id, q["messageId"].as_str().unwrap()).await;
 
-    codex.runtime.shutdown().await;
-    // 按新规则（T2）：真实断线会经 harness/disconnected 清空投影 active；stdio 断开即确认 CLI 退出。
-    {
-        let mut proj = codex.projection.write().await;
-        let generation = proj.generation.clone();
-        proj.ingest(json!({
-            "method": "harness/disconnected",
-            "_generation": generation
-        }));
-    }
-    codex
-        .schedule_steering_reconcile(&thread_id, ReconcileTrigger::EngineDisconnected)
-        .await;
+    simulate_engine_disconnected(codex, &thread_id).await;
     (dir, authorization, thread_id, turn_id)
 }
 
 #[tokio::test]
 async fn codex_normal_turn_completion_returns_unread_steer_to_queue_head_and_auto_dispatches() {
     for side in [false, true] {
-        let (dir, authorization) = crate::tests::harness_fixture().await;
+        let (dir, authorization, thread_id, _turn_id) = setup_recheck_active_thread(side, 50).await;
         let controller = &authorization.controller;
         let codex = controller.engines.codex();
-        codex.set_steering_recheck_delay(Duration::from_millis(50));
-        let (thread_id, _turn_id) = setup_active_thread(&authorization, side).await;
 
         // 先排队 [steer_msg, follower]，引导 steer_msg；随后本轮正常结束但原生未读到 steer_msg
         let steer_q = enqueue_prompt(
@@ -863,11 +986,9 @@ async fn codex_normal_turn_completion_returns_unread_steer_to_queue_head_and_aut
 #[tokio::test]
 async fn codex_suspicious_native_input_marks_steer_unknown_without_auto_resend() {
     for side in [false, true] {
-        let (dir, authorization) = crate::tests::harness_fixture().await;
+        let (dir, authorization, thread_id, turn_id) = setup_recheck_active_thread(side, 50).await;
         let controller = &authorization.controller;
         let codex = controller.engines.codex();
-        codex.set_steering_recheck_delay(Duration::from_millis(50));
-        let (thread_id, turn_id) = setup_active_thread(&authorization, side).await;
 
         let prompt = "这是一段超过二十个字的引导补充说明用来测试疑似输入识别逻辑";
         let q = enqueue_prompt(&authorization, &thread_id, prompt, "suspicious-client").await;
@@ -942,17 +1063,85 @@ async fn codex_app_server_exit_reconciles_pending_steer_via_rollout_both_outcome
 
     // 2) app-server 退出前 rollout 晚写入该 clientId -> 第二遍复核在 rollout 命中，归位不退回
     {
-        let (dir, authorization, thread_id, turn_id) = setup_disconnected_steer_case(
-            120,
+        let (dir, authorization) = crate::tests::harness_fixture().await;
+        let codex = authorization.controller.engines.codex();
+        codex.set_steering_recheck_delay(Duration::from_millis(500));
+        let (thread_id, turn_id) = setup_active_thread(&authorization, false).await;
+
+        // 预先写入并引导一条已落盘 rollout 的哨兵引导，作为第一遍 rollout 读取完成的确定性握手信号。
+        let probe_client_id = "exit-pass1-probe";
+        let q_probe = enqueue_prompt(
+            &authorization,
+            &thread_id,
+            "断连前已落盘哨兵引导",
+            probe_client_id,
+        )
+        .await;
+        steer_queued_message(
+            &authorization,
+            &thread_id,
+            q_probe["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let q = enqueue_prompt(
+            &authorization,
+            &thread_id,
             "断连瞬间已落盘 rollout 的引导",
             "exit-late-rollout",
         )
         .await;
-        let codex = authorization.controller.engines.codex();
+        steer_queued_message(&authorization, &thread_id, q["messageId"].as_str().unwrap()).await;
 
-        // 第一遍核对后再写入 rollout 文件，模拟晚落盘
-        tokio::time::sleep(Duration::from_millis(45)).await;
         let rollout_file = dir.path().join(format!("{thread_id}.jsonl"));
+        {
+            use std::io::Write;
+            let probe_line = json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "turn_id": turn_id,
+                    "client_id": probe_client_id,
+                    "message": "断连前已落盘哨兵引导"
+                }
+            });
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rollout_file)
+                .unwrap();
+            writeln!(f, "{probe_line}").unwrap();
+        }
+
+        simulate_engine_disconnected(codex, &thread_id).await;
+
+        // 等待第一遍 rollout 核对确定性完成（哨兵已归位清除且目标引导仍在待复核），
+        // 随即持住 steering_reconcile_triggers 锁硬阻断第二遍在晚落盘完成前抢跑。
+        let pass1_done =
+            wait_pass1_probe_cleared(codex, &thread_id, &probe_client_id, "exit-late-rollout")
+                .await;
+        assert!(
+            pass1_done,
+            "第一遍 rollout 核对应清除已落盘哨兵并保留未落盘目标待第二遍核对"
+        );
+        let pass2_gate = codex.steering_reconcile_triggers.lock().await;
+        assert!(
+            codex
+                .projection
+                .read()
+                .await
+                .pending_steerings
+                .get(&thread_id)
+                .is_some_and(|items| items.iter().any(|p| p.client_id == "exit-late-rollout")),
+            "锁住第二遍入口时目标引导必须仍处于待复核"
+        );
+        assert!(
+            codex.queue(&thread_id).await["queuedMessages"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "第一遍未找到后间隔未到，绝不能提前退回排队区"
+        );
+
         let line = json!({
             "type": "event_msg",
             "payload": {
@@ -962,15 +1151,18 @@ async fn codex_app_server_exit_reconciles_pending_steer_via_rollout_both_outcome
                 "message": "断连瞬间已落盘 rollout 的引导"
             }
         });
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&rollout_file)
-            .unwrap();
-        writeln!(f, "{line}").unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rollout_file)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+        drop(pass2_gate);
 
-        let cleared = wait_for_condition(Duration::from_secs(3), || async {
+        let cleared = wait_for_condition(Duration::from_secs(5), || async {
             !codex
                 .projection
                 .read()
@@ -1140,22 +1332,16 @@ async fn codex_private_server_liveness_guards_rollout_fallback_after_disconnect(
     ) -> Arc<CodexHarness> {
         let codex = CodexHarness::new(dir).unwrap();
         let script_path = dir.join(format!("mock-private-{tag}.mjs"));
-        std::fs::write(
-            &script_path,
-            format!(
-                r#"import readline from "node:readline";
-const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
-rl.on("line", line => {{
-  if (!line.trim()) return;
-  const q = JSON.parse(line);
-  if (q.method === "initialize") {{
+        let on_line = format!(
+            r#"  if (q.method === "initialize") {{
     process.stdout.write(JSON.stringify({{ id: q.id, result: {{ userAgent: "mock-private-{tag}" }} }}) + "\n");
   }} else if (q.method === "initialized") {{
     setTimeout(() => process.exit(0), 20);
-  }}
-}});
-"#
-            ),
+  }}"#
+        );
+        std::fs::write(
+            &script_path,
+            build_node_line_script(r#"import readline from "node:readline";"#, &on_line),
         )
         .unwrap();
         let mut process = crate::codex_service::RunningService::for_test_with_transport(
@@ -1264,128 +1450,120 @@ rl.on("line", line => {{
 fn spawn_turn_ends_during_steer_mock(dir: &Path) -> crate::codex_service::RunningService {
     let script_path = dir.join("mock-turn-ends-during-steer.mjs");
     let cwd = dir.to_string_lossy().replace('\\', "/");
-    let script = format!(
+    let prelude = format!(
         r#"import fs from "node:fs";
 import readline from "node:readline";
 const cwd = {cwd:?};
 const threads = new Map();
 let seq = 0;
 const out = obj => process.stdout.write(JSON.stringify(obj) + "\n");
-const ev = (method, params) => out({{ method, params }});
-const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
-rl.on("line", line => {{
-  if (!line.trim()) return;
-  const q = JSON.parse(line);
-  const p = q.params || {{}};
+const ev = (method, params) => out({{ method, params }});"#
+    );
+    let on_line = r#"  const p = q.params || {};
   if (q.id == null) return;
-  const ok = result => out({{ id: q.id, result }});
-  switch (q.method) {{
-    case "initialize": ok({{ userAgent: "mock-t11" }}); break;
-    case "config/read": ok({{ config: {{ model: "gpt-5.4", model_reasoning_effort: "medium" }} }}); break;
-    case "account/read": ok({{ account: null }}); break;
-    case "configRequirements/read": ok({{ requirements: null }}); break;
-    case "model/list": ok({{ data: [{{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [{{ reasoningEffort: "medium" }}] }}], nextCursor: null }}); break;
-    case "thread/loaded/list": ok({{ data: [...threads.keys()], nextCursor: null }}); break;
-    case "thread/goal/get": ok({{ goal: null }}); break;
-    case "thread/start": {{
-      const id = `th-${{++seq}}`;
-      const path = `${{cwd}}/${{id}}.jsonl`;
+  const ok = result => out({ id: q.id, result });
+  switch (q.method) {
+    case "initialize": ok({ userAgent: "mock-t11" }); break;
+    case "config/read": ok({ config: { model: "gpt-5.4", model_reasoning_effort: "medium" } }); break;
+    case "account/read": ok({ account: null }); break;
+    case "configRequirements/read": ok({ requirements: null }); break;
+    case "model/list": ok({ data: [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }], nextCursor: null }); break;
+    case "thread/loaded/list": ok({ data: [...threads.keys()], nextCursor: null }); break;
+    case "thread/goal/get": ok({ goal: null }); break;
+    case "thread/start": {
+      const id = `th-${++seq}`;
+      const path = `${cwd}/${id}.jsonl`;
       if (!p.ephemeral) fs.writeFileSync(path, "");
-      const thread = {{
+      const thread = {
         id, cwd, path, preview: "", name: id,
-        ephemeral: Boolean(p.ephemeral), status: {{ type: "idle" }}, turns: []
-      }};
+        ephemeral: Boolean(p.ephemeral), status: { type: "idle" }, turns: []
+      };
       threads.set(id, thread);
-      ev("thread/started", {{ thread }});
-      ok({{ thread }});
+      ev("thread/started", { thread });
+      ok({ thread });
       break;
-    }}
+    }
     case "thread/resume":
-    case "thread/read": {{
+    case "thread/read": {
       const t = threads.get(p.threadId);
-      ok({{ thread: t || {{ id: p.threadId, cwd, status: {{ type: "notLoaded" }}, turns: [] }} }});
+      ok({ thread: t || { id: p.threadId, cwd, status: { type: "notLoaded" }, turns: [] } });
       break;
-    }}
-    case "thread/turns/list": {{
+    }
+    case "thread/turns/list": {
       const t = threads.get(p.threadId);
       const turns = t ? [...t.turns].reverse() : [];
-      ok({{ data: turns, nextCursor: null }});
+      ok({ data: turns, nextCursor: null });
       break;
-    }}
-    case "thread/items/list": {{
+    }
+    case "thread/items/list": {
       const t = threads.get(p.threadId);
       const turn = t?.turns.find(x => x.id === p.turnId);
-      ok({{ data: turn ? [...turn.items].reverse() : [], nextCursor: null }});
+      ok({ data: turn ? [...turn.items].reverse() : [], nextCursor: null });
       break;
-    }}
-    case "thread/fork": {{
+    }
+    case "thread/fork": {
       const src = threads.get(p.threadId);
-      const id = `side-${{++seq}}`;
-      const thread = {{
+      const id = `side-${++seq}`;
+      const thread = {
         id, cwd, path: null, preview: "", name: id,
         ephemeral: Boolean(p.ephemeral), forkedFromId: p.threadId,
-        status: {{ type: "idle" }}, turns: []
-      }};
+        status: { type: "idle" }, turns: []
+      };
       threads.set(id, thread);
-      ev("thread/started", {{ thread }});
-      ok({{
+      ev("thread/started", { thread });
+      ok({
         thread,
         model: "gpt-5.4",
         reasoningEffort: "medium",
         cwd,
         approvalPolicy: "on-request",
         approvalsReviewer: "user",
-        sandbox: {{ type: "readOnly" }}
-      }});
+        sandbox: { type: "readOnly" }
+      });
       break;
-    }}
-    case "turn/start": {{
+    }
+    case "turn/start": {
       const t = threads.get(p.threadId);
-      const turn = {{
-        id: `turn-${{++seq}}`,
+      const turn = {
+        id: `turn-${++seq}`,
         status: "inProgress",
-        items: [{{ id: `u-${{seq}}`, type: "userMessage", clientId: p.clientUserMessageId || "", content: p.input || [] }}]
-      }};
-      if (t.path) {{
-        fs.appendFileSync(t.path, JSON.stringify({{
+        items: [{ id: `u-${seq}`, type: "userMessage", clientId: p.clientUserMessageId || "", content: p.input || [] }]
+      };
+      if (t.path) {
+        fs.appendFileSync(t.path, JSON.stringify({
           type: "turn_context",
-          payload: {{ turn_id: turn.id, collaboration_mode: {{ mode: "default", settings: {{ developer_instructions: null }} }} }}
-        }}) + "\n");
-      }}
+          payload: { turn_id: turn.id, collaboration_mode: { mode: "default", settings: { developer_instructions: null } } }
+        }) + "\n");
+      }
       t.turns.push(turn);
-      t.status = {{ type: "active" }};
-      ev("turn/started", {{ threadId: t.id, turn }});
-      ok({{ turn }});
+      t.status = { type: "active" };
+      ev("turn/started", { threadId: t.id, turn });
+      ok({ turn });
       break;
-    }}
-    case "turn/steer": {{
+    }
+    case "turn/steer": {
       const t = threads.get(p.threadId);
       const turn = t.turns.at(-1);
       // 模拟确定性竞态：turn/steer 飞行中途本轮先以 interrupted 结束，随后 turn/steer 才返回成功回执。
       turn.status = "interrupted";
-      t.status = {{ type: "idle" }};
-      ev("turn/completed", {{ threadId: t.id, turn: {{ id: turn.id, status: "interrupted", items: [] }} }});
-      ev("thread/status/changed", {{ threadId: t.id, status: {{ type: "idle" }} }});
-      setTimeout(() => ok({{ turnId: turn.id }}), 50);
+      t.status = { type: "idle" };
+      ev("turn/completed", { threadId: t.id, turn: { id: turn.id, status: "interrupted", items: [] } });
+      ev("thread/status/changed", { threadId: t.id, status: { type: "idle" } });
+      setTimeout(() => ok({ turnId: turn.id }), 50);
       break;
-    }}
-    default: ok({{}}); break;
-  }}
-}});
-"#
-    );
-    std::fs::write(&script_path, script).unwrap();
+    }
+    default: ok({}); break;
+  }"#;
+    std::fs::write(&script_path, build_node_line_script(&prelude, on_line)).unwrap();
     crate::codex_service::RunningService::for_test(spawn_mock_node_script(&script_path)).unwrap()
 }
 
 fn spawn_mock_node_script(script_path: &std::path::Path) -> tokio::process::Child {
     let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .arg(script_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+    command.arg(script_path).kill_on_drop(true);
+    command.stdin(std::process::Stdio::piped());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::null());
     command.spawn().unwrap()
 }
 
@@ -1558,62 +1736,50 @@ async fn codex_turn_ended_during_steer_registration_reconciles_all_four_paths() 
 fn r3_reorder_respects_items_complete_for_paginated_turns_and_items_scope() {
     let proj = crate::codex::projection::Projection::default();
     let tid = "th-r3";
+    let steer_and_long_cmd = |prefix: Option<Value>| -> Vec<String> {
+        let mut items = Vec::new();
+        if let Some(first) = prefix {
+            items.push(first);
+        }
+        items.push(json!({"id": "u-steer", "type": "userMessage", "sentAtMs": 20_000, "content": [{"type": "text", "text": "中途引导"}]}));
+        items.push(json!({"id": "cmd-long", "type": "commandExecution", "status": "completed", "startedAtMs": 15_000}));
+        let out = proj.history(
+            tid,
+            json!({
+                "ok": true,
+                "data": [{
+                    "id": "turn-1",
+                    "status": "completed",
+                    "itemsComplete": false,
+                    "items": items
+                }]
+            }),
+            true,
+        );
+        out["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["id"].as_str().map(ToOwned::to_owned))
+            .collect()
+    };
 
     // 1) 轮次列表纯尾页（itemsComplete: false，首条提问在更老一页）：本页首个 userMessage 是引导，长命令须排到它上方。
-    let tail_only = proj.history(
-        tid,
-        json!({
-            "ok": true,
-            "data": [{
-                "id": "turn-1",
-                "status": "completed",
-                "itemsComplete": false,
-                "items": [
-                    {"id": "u-steer", "type": "userMessage", "sentAtMs": 20_000, "content": [{"type": "text", "text": "中途引导"}]},
-                    {"id": "cmd-long", "type": "commandExecution", "status": "completed", "startedAtMs": 15_000}
-                ]
-            }]
-        }),
-        true,
-    );
-    let ids1: Vec<&str> = tail_only["data"][0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|it| it["id"].as_str())
-        .collect();
     assert_eq!(
-        ids1,
+        steer_and_long_cmd(None),
         vec!["cmd-long", "u-steer"],
         "R3：itemsComplete=false 的纯尾页首条引导必须参与 T9 重排"
     );
 
     // 2) 轮次列表带 remoteHistoryContext 首条提问的尾页：u0 保持首位，长命令排到 u-steer 上方。
-    let with_ctx = proj.history(
-        tid,
-        json!({
-            "ok": true,
-            "data": [{
-                "id": "turn-1",
-                "status": "completed",
-                "itemsComplete": false,
-                "items": [
-                    {"id": "u0", "type": "userMessage", "remoteHistoryContext": true, "sentAtMs": 10_000, "content": [{"type": "text", "text": "首条提问"}]},
-                    {"id": "u-steer", "type": "userMessage", "sentAtMs": 20_000, "content": [{"type": "text", "text": "中途引导"}]},
-                    {"id": "cmd-long", "type": "commandExecution", "status": "completed", "startedAtMs": 15_000}
-                ]
-            }]
-        }),
-        true,
-    );
-    let ids2: Vec<&str> = with_ctx["data"][0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|it| it["id"].as_str())
-        .collect();
     assert_eq!(
-        ids2,
+        steer_and_long_cmd(Some(json!({
+            "id": "u0",
+            "type": "userMessage",
+            "remoteHistoryContext": true,
+            "sentAtMs": 10_000,
+            "content": [{"type": "text", "text": "首条提问"}]
+        }))),
         vec!["u0", "cmd-long", "u-steer"],
         "R3：带 remoteHistoryContext 首条提问的尾页应保护 u0 并重排 cmd-long 到 u-steer 上方"
     );

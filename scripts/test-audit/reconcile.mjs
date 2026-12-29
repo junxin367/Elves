@@ -8,13 +8,15 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
 import { DEFAULT_REPO_ROOT, EXIT_FINDINGS, EXIT_OK, EXIT_UNMEASURED, compareAscii, normalizePosix, readJsonFile, walkRepoFiles } from "./shared.mjs";
 
 const MANIFEST_REL = "scripts/test-manifest.json";
 const MAIN_WF_REL = ".github/workflows/main-tests.yml";
 const PR_WF_REL = ".github/workflows/pr-build.yml";
+const MACOS_WF_REL = ".github/workflows/macos-build.yml";
+const ANDROID_WF_REL = ".github/workflows/android-jvm-tests.yml";
 const ANDROID_GRADLE_REL = "apps/elves-android/app/build.gradle";
 const EXPERIENCE_CHECK_REL = "scripts/experience/check.mjs";
 
@@ -189,6 +191,174 @@ export function scanStaleAstGrepLocks(repoRoot) {
   return findings;
 }
 
+function loadWorkspaceCrateDirs(repoRoot) {
+  const map = new Map();
+  const rootCargo = join(repoRoot, "Cargo.toml");
+  if (!existsSync(rootCargo)) return map;
+  const raw = readFileSync(rootCargo, "utf8");
+  const membersMatch = /members\s*=\s*\[([\s\S]*?)\]/.exec(raw);
+  if (!membersMatch) return map;
+  for (const m of membersMatch[1].matchAll(/"([^"]+)"/g)) {
+    const memberRel = normalizePosix(m[1]);
+    const memberCargo = join(repoRoot, memberRel, "Cargo.toml");
+    if (!existsSync(memberCargo)) continue;
+    const memberText = readFileSync(memberCargo, "utf8");
+    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(memberText);
+    if (nameMatch) map.set(nameMatch[1], memberRel);
+  }
+  return map;
+}
+
+function resolveRustModuleChild(currentFile, currentDir, seg) {
+  const candidates = [join(currentDir, `${seg}.rs`), join(currentDir, seg, "mod.rs")];
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return {
+        file: cand,
+        dir: cand.endsWith("mod.rs") ? dirname(cand) : join(currentDir, seg),
+      };
+    }
+  }
+  if (currentFile && existsSync(currentFile)) {
+    const src = readFileSync(currentFile, "utf8");
+    const pathAttrRe = new RegExp(`#\\[path\\s*=\\s*"([^"]+)"\\]\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${seg}\\s*;`);
+    const pm = pathAttrRe.exec(src);
+    if (pm) {
+      const target = resolve(dirname(currentFile), pm[1]);
+      if (existsSync(target)) {
+        return {
+          file: target,
+          dir: target.endsWith("mod.rs") ? dirname(target) : join(dirname(target), seg),
+        };
+      }
+    }
+    const inlineModRe = new RegExp(`\\bmod\\s+${seg}\\b`);
+    if (inlineModRe.test(src)) {
+      return { file: currentFile, dir: currentDir, inline: true };
+    }
+  }
+  return null;
+}
+
+function verifyRustLibFilterExists(crateAbsDir, filterSpec) {
+  const segments = String(filterSpec || "")
+    .split("::")
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return true;
+  const srcDir = join(crateAbsDir, "src");
+  const libFile = join(srcDir, "lib.rs");
+  let curFile = existsSync(libFile) ? libFile : null;
+  let curDir = srcDir;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const next = resolveRustModuleChild(curFile, curDir, seg);
+    if (next) {
+      curFile = next.file;
+      curDir = next.dir;
+      continue;
+    }
+    // 末段允许为 Rust cargo test 子串测试名（如 service::tests::owned_unix_service_state）
+    if (i === segments.length - 1 && curFile && existsSync(curFile)) {
+      const src = readFileSync(curFile, "utf8");
+      if (src.includes(seg)) return true;
+      const siblingTests = join(curDir, "tests.rs");
+      if (existsSync(siblingTests) && readFileSync(siblingTests, "utf8").includes(seg)) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+function verifyExtraWorkflows(root, mainYml, prYml, disk) {
+  const danglingMacosWorkflowTests = [];
+  const androidWorkflowDrift = [];
+  let macosWorkflowChecked = false;
+  let macosCargoTestCommands = 0;
+  let androidWorkflowChecked = false;
+
+  const macosWfPath = join(root, MACOS_WF_REL);
+  if (existsSync(macosWfPath)) {
+    macosWorkflowChecked = true;
+    const macosYml = readFileSync(macosWfPath, "utf8");
+    const crateDirs = loadWorkspaceCrateDirs(root);
+    const diskJsSet = new Set(disk.jsTests);
+    const diskPySet = new Set(disk.pyTests);
+
+    for (const ref of extractWorkflowTestRefs(macosYml, "mjs")) {
+      if (!diskJsSet.has(ref)) danglingMacosWorkflowTests.push(`missing_js:${ref}`);
+    }
+    for (const ref of extractWorkflowTestRefs(macosYml, "py")) {
+      if (!diskPySet.has(ref)) danglingMacosWorkflowTests.push(`missing_py:${ref}`);
+    }
+
+    for (const rawLine of macosYml.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (!/\bcargo\s+test\b/.test(trimmed)) continue;
+      const pkgMatch = /(?:-p|--package)\s+([A-Za-z0-9_-]+)/.exec(trimmed);
+      if (!pkgMatch) continue;
+      macosCargoTestCommands += 1;
+      const pkg = pkgMatch[1];
+      const crateRel = crateDirs.get(pkg);
+      if (crateDirs.size > 0 && !crateRel) {
+        danglingMacosWorkflowTests.push(`missing_crate:${pkg}`);
+        continue;
+      }
+      if (!crateRel) continue;
+      const crateAbs = join(root, crateRel);
+      const testTargetMatch = /--test\s+([A-Za-z0-9_-]+)/.exec(trimmed);
+      if (testTargetMatch) {
+        const targetRs = join(crateAbs, "tests", `${testTargetMatch[1]}.rs`);
+        if (!existsSync(targetRs)) {
+          danglingMacosWorkflowTests.push(`missing_test_target:${pkg}::${testTargetMatch[1]}`);
+        }
+        continue;
+      }
+      const libFilterMatch = /--lib(?:\s+([A-Za-z0-9_:]+))?/.exec(trimmed);
+      if (libFilterMatch && libFilterMatch[1]) {
+        if (!verifyRustLibFilterExists(crateAbs, libFilterMatch[1])) {
+          danglingMacosWorkflowTests.push(`missing_lib_filter:${pkg}::${libFilterMatch[1]}`);
+        }
+      }
+    }
+  }
+
+  const androidWfPath = join(root, ANDROID_WF_REL);
+  if (existsSync(androidWfPath)) {
+    androidWorkflowChecked = true;
+    const androidYml = readFileSync(androidWfPath, "utf8");
+    const diskJsSet = new Set(disk.jsTests);
+    const diskPySet = new Set(disk.pyTests);
+    for (const ref of extractWorkflowTestRefs(androidYml, "mjs")) {
+      if (!diskJsSet.has(ref)) androidWorkflowDrift.push(`missing_js:${ref}`);
+    }
+    for (const ref of extractWorkflowTestRefs(androidYml, "py")) {
+      if (!diskPySet.has(ref)) androidWorkflowDrift.push(`missing_py:${ref}`);
+    }
+    if (!androidYml.includes(":app:runJvmTests")) {
+      androidWorkflowDrift.push("android-jvm-tests.yml 缺少 :app:runJvmTests 执行步骤");
+    }
+    if (disk.androidTests.length > 0) {
+      if (!mainYml.includes("android-jvm-tests.yml") && !mainYml.includes(":app:runJvmTests")) {
+        androidWorkflowDrift.push("main-tests.yml 未复用 android-jvm-tests.yml 或 :app:runJvmTests");
+      }
+      if (!prYml.includes("android-jvm-tests.yml") && !prYml.includes(":app:runJvmTests")) {
+        androidWorkflowDrift.push("pr-build.yml 未复用 android-jvm-tests.yml 或 :app:runJvmTests");
+      }
+    }
+  }
+
+  return {
+    macosWorkflowChecked,
+    macosCargoTestCommands,
+    androidWorkflowChecked,
+    danglingMacosWorkflowTests,
+    androidWorkflowDrift,
+  };
+}
+
 export function reconcileEntries(repoRoot = DEFAULT_REPO_ROOT) {
   const root = resolve(repoRoot);
   const manifestPath = join(root, MANIFEST_REL);
@@ -271,6 +441,9 @@ export function reconcileEntries(repoRoot = DEFAULT_REPO_ROOT) {
     });
   }
 
+  // 5b) 核验实际存在的附加 CI 工作流（macos-build.yml / android-jvm-tests.yml）
+  const extraWorkflows = verifyExtraWorkflows(root, mainYml, prYml, disk);
+
   // 6) Ignored / Skipped 扫描与过时锁定符号扫描
   const rustIgnores = scanRustIgnoredTests(root, manifest);
   const unacknowledgedReasonlessIgnores = rustIgnores.filter(r => r.category === "reasonless_ignore" && !r.acknowledged);
@@ -295,6 +468,8 @@ export function reconcileEntries(repoRoot = DEFAULT_REPO_ROOT) {
     workflowPyDrift.length +
     orphanExperienceScenarios.length +
     missingAndroidInGradle.length +
+    extraWorkflows.danglingMacosWorkflowTests.length +
+    extraWorkflows.androidWorkflowDrift.length +
     unacknowledgedReasonlessIgnores.length +
     jsSkips.hardcodedSkips.length +
     staleAstGrepLocks.length;
@@ -308,6 +483,9 @@ export function reconcileEntries(repoRoot = DEFAULT_REPO_ROOT) {
       diskPyTests: disk.pyTests.length,
       diskAndroidTests: disk.androidTests.length,
       experienceScenarios: disk.experienceScenarios.length,
+      macosWorkflowChecked: extraWorkflows.macosWorkflowChecked,
+      macosCargoTestCommands: extraWorkflows.macosCargoTestCommands,
+      androidWorkflowChecked: extraWorkflows.androidWorkflowChecked,
       rustIgnoredTotal: rustIgnores.length,
       rustFixtureChildren: rustIgnores.filter(r => r.category === "fixture_child_entrypoint").length,
       rustReasonlessIgnores: rustIgnores.filter(r => r.category === "reasonless_ignore").length,
@@ -333,6 +511,8 @@ export function reconcileEntries(repoRoot = DEFAULT_REPO_ROOT) {
       workflowPyDrift,
       orphanExperienceScenarios,
       missingAndroidInGradle,
+      danglingMacosWorkflowTests: extraWorkflows.danglingMacosWorkflowTests,
+      androidWorkflowDrift: extraWorkflows.androidWorkflowDrift,
       unacknowledgedReasonlessIgnores,
       hardcodedJsSkips: jsSkips.hardcodedSkips,
       staleAstGrepLocks,

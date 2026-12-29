@@ -45,24 +45,122 @@ async function focusAndInsertText(cdp, selectorList, text) {
 
 async function failSendEndpoint(cdp, urlPattern = "/api/action/(send|create)\\b") {
   await cdp.eval(`(() => {
-    if (window.__a25OrigFetch) return 1;
+    if (window.__a25OrigFetch) {
+      window.__a25SendCalls = 0;
+      window.__a25SendSettled = 0;
+      window.__a25SendInFlight = 0;
+      return 1;
+    }
     const real = window.fetch.bind(window);
     window.__a25OrigFetch = real;
     window.__a25SendCalls = 0;
+    window.__a25SendSettled = 0;
+    window.__a25SendInFlight = 0;
     const re = new RegExp(${JSON.stringify(urlPattern)});
     window.fetch = async (...args) => {
       const url = String(args[0]?.url ?? args[0] ?? "");
       if (re.test(url)) {
         window.__a25SendCalls += 1;
-        return new Response(JSON.stringify({ error: "模拟发送失败" }), {
-          status: 400,
-          headers: { "Content-Type": "application/json" },
-        });
+        window.__a25SendInFlight += 1;
+        try {
+          return new Response(JSON.stringify({ error: "模拟发送失败" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        } finally {
+          queueMicrotask(() => {
+            window.__a25SendInFlight = Math.max(0, window.__a25SendInFlight - 1);
+            window.__a25SendSettled += 1;
+          });
+        }
       }
       return real(...args);
     };
     return 1;
   })()`);
+}
+
+async function waitTwoFrames(cdp) {
+  await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+}
+
+async function waitForPersistedDraft(cdp, threadKey, { text = "", attachments = 0 } = {}) {
+  await waitForPageCondition(
+    cdp,
+    `(() => {
+      const suffix = ${JSON.stringify(`:${threadKey}`)};
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith("elves:drafts:v2:draft:") || !k.endsWith(suffix)) continue;
+        try {
+          const parsed = JSON.parse(localStorage.getItem(k) || "null");
+          if (!parsed || typeof parsed !== "object") continue;
+          const savedText = typeof parsed.text === "string" ? parsed.text.trim() : "";
+          const savedAtts = Array.isArray(parsed.attachments) ? parsed.attachments.length : 0;
+          if (savedText === ${JSON.stringify(text)} && savedAtts === ${attachments}) return true;
+        } catch {}
+      }
+      return false;
+    })()`,
+    { timeoutMs: 8000 },
+  );
+}
+
+async function waitForVisibleMainPane(cdp, expectedThreadId) {
+  await waitForPageCondition(
+    cdp,
+    `(() => {
+      const pane = [...document.querySelectorAll('.conversation-pane[data-pane-kind="main"]')].find(el => window.__ux.visible(el));
+      if (!pane) return false;
+      if ((pane.getAttribute("data-thread-id") || "") !== ${JSON.stringify(expectedThreadId)}) return false;
+      const form = pane.querySelector("form.composer");
+      const ed = form?.querySelector(".ProseMirror, .prompt-editor");
+      return Boolean(form && ed && window.__ux.visible(form));
+    })()`,
+    { timeoutMs: 8000 },
+  );
+  await waitTwoFrames(cdp);
+}
+
+async function waitForMainComposerHydrated(cdp, { text, attachments = 0 }) {
+  await waitForPageCondition(
+    cdp,
+    `(() => {
+      const form = ${MAIN_FORM_EXPR};
+      if (!form) return false;
+      const ed = form.querySelector(".ProseMirror, .prompt-editor");
+      const curText = ed ? (ed.innerText || "").replace(/\\u200b|\\ufeff/g, "").trim() : "";
+      const curAtts = form.querySelectorAll(".composer-attachment").length;
+      return curText === ${JSON.stringify(text)} && curAtts === ${attachments};
+    })()`,
+    { timeoutMs: 8000 },
+  );
+  await waitTwoFrames(cdp);
+}
+
+async function waitForFailedSendSettled(cdp, { threadKey = "", text = "", attachments = 0 } = {}) {
+  await waitForPageCondition(
+    cdp,
+    `(() => {
+      if ((window.__a25SendCalls || 0) < 1 || (window.__a25SendSettled || 0) < 1 || (window.__a25SendInFlight || 0) > 0) return false;
+      const form = ${MAIN_FORM_EXPR};
+      if (!form) return false;
+      const sendBtn = form.querySelector('[data-role="composer-send-button"]');
+      if (!sendBtn || sendBtn.disabled || sendBtn.classList.contains("cursor-wait")) return false;
+      const pane = form.closest('.conversation-pane[data-pane-kind="main"]');
+      const hasRecoveryBanner = Boolean(pane && [...pane.querySelectorAll('[data-role="failed-recovery-row"]')].some(el => window.__ux.visible(el)));
+      const hasErrorToast = [...document.querySelectorAll('.elves-toast-item, [data-toast-id], [role="alert"]')].some(
+        el => window.__ux.visible(el) && /模拟发送失败|失败/.test(el.textContent || ""),
+      );
+      return hasRecoveryBanner || hasErrorToast;
+    })()`,
+    { timeoutMs: 8000 },
+  );
+  if (threadKey) {
+    await waitForPersistedDraft(cdp, threadKey, { text, attachments });
+  }
+  await sleep(350);
+  await waitTwoFrames(cdp);
 }
 
 async function waitForRestoreButton(cdp, paneKind) {
@@ -270,10 +368,11 @@ test("A2-5：带附件的草稿在切会话、刷新与发送失败后均保留�
     await waitForPageCondition(cdp, `document.querySelectorAll('.conversation-pane[data-pane-kind="main"] .composer-attachment').length === 1`, {
       timeoutMs: 6000,
     });
-    await sleep(900);
+    await waitForPersistedDraft(cdp, MAIN_TID, { text: "带附件草稿正文", attachments: 1 });
 
-    // 切到另一会话 B：不能串出附件或正文
+    // 切到另一会话 B：不能串出附件或正文（保留 700ms 覆盖异步 IndexedDB composer.loadDraft 完成周期，防止异步串稿尚未返回即抢跑）
     await clickElement(cdp, [`#sidebar-content [data-thread-id="${OTHER_TID}"]`, `[data-thread-id="${OTHER_TID}"]`]);
+    await waitForVisibleMainPane(cdp, OTHER_TID);
     await sleep(700);
     const otherState = await readComposerState(cdp);
     assert.equal(otherState.found, true, "切到其他会话后输入区必须已挂载");
@@ -282,7 +381,8 @@ test("A2-5：带附件的草稿在切会话、刷新与发送失败后均保留�
 
     // 切回原会话 A：正文和附件都在
     await clickElement(cdp, [`#sidebar-content [data-thread-id="${MAIN_TID}"]`, `[data-thread-id="${MAIN_TID}"]`]);
-    await sleep(800);
+    await waitForVisibleMainPane(cdp, MAIN_TID);
+    await waitForMainComposerHydrated(cdp, { text: "带附件草稿正文", attachments: 1 });
     const backState = await readComposerState(cdp);
     assert.equal(backState.text, "带附件草稿正文", "切回会话后正文草稿须保留");
     assert.equal(backState.attachments, 1, "切回会话后图片附件须保留");
@@ -292,10 +392,10 @@ test("A2-5：带附件的草稿在切会话、刷新与发送失败后均保留�
     await cdp.send("Page.reload");
     await waitForPageCondition(
       cdp,
-      `!window.__a25ReloadMark && Boolean(document.querySelector('.conversation-pane[data-pane-kind="main"] form.composer .ProseMirror')) && document.querySelectorAll('.conversation-pane[data-pane-kind="main"] .composer-attachment').length === 1`,
+      `!window.__a25ReloadMark && Boolean(document.querySelector('.conversation-pane[data-pane-kind="main"][data-thread-id="${MAIN_TID}"] form.composer .ProseMirror')) && document.querySelectorAll('.conversation-pane[data-pane-kind="main"] .composer-attachment').length === 1`,
       { timeoutMs: 12000 },
     );
-    await sleep(600);
+    await waitForMainComposerHydrated(cdp, { text: "带附件草稿正文", attachments: 1 });
     const reloadState = await readComposerState(cdp);
     assert.equal(reloadState.text, "带附件草稿正文", "刷新页面后正文草稿须保留");
     assert.equal(reloadState.attachments, 1, "刷新页面后图片附件须保留");
@@ -303,7 +403,7 @@ test("A2-5：带附件的草稿在切会话、刷新与发送失败后均保留�
     // 发送失败：正文和附件仍留在输入框
     await failSendEndpoint(cdp);
     await clickElement(cdp, ['.conversation-pane[data-pane-kind="main"] [data-role="composer-send-button"]']);
-    await sleep(1500);
+    await waitForFailedSendSettled(cdp, { threadKey: MAIN_TID, text: "带附件草稿正文", attachments: 1 });
     assert.ok((await cdp.eval("window.__a25SendCalls")) >= 1, "应真实发出发送请求");
     const failedState = await readComposerState(cdp);
     assert.equal(failedState.text, "带附件草稿正文", "发送失败后正文草稿须留在输入框");
@@ -328,13 +428,14 @@ test("A2-5：新建会话页草稿（$new）在切已有会话、切回、刷新
       `Boolean(document.querySelector('[data-role="new-chat-creation-bar"]') && document.querySelector('.conversation-pane[data-pane-kind="main"] form.composer .ProseMirror'))`,
       { timeoutMs: 8000 },
     );
-    await sleep(300);
+    await waitForVisibleMainPane(cdp, "");
 
     await focusAndInsertText(cdp, ['.conversation-pane[data-pane-kind="main"] form.composer .ProseMirror'], "新建会话页草稿内容");
-    await sleep(800);
+    await waitForPersistedDraft(cdp, "$new", { text: "新建会话页草稿内容", attachments: 0 });
 
-    // 切到已有会话：不串稿
+    // 切到已有会话：不串稿（保留 700ms 覆盖异步 IndexedDB composer.loadDraft 完成周期，防止异步串稿尚未返回即抢跑）
     await clickElement(cdp, [`#sidebar-content [data-thread-id="${MAIN_TID}"]`, `[data-thread-id="${MAIN_TID}"]`]);
+    await waitForVisibleMainPane(cdp, MAIN_TID);
     await sleep(700);
     const existingState = await readComposerState(cdp);
     assert.equal(existingState.found, true, "切到已有会话后输入区必须已挂载");
@@ -343,7 +444,8 @@ test("A2-5：新建会话页草稿（$new）在切已有会话、切回、刷新
     // 切回新建会话页：草稿仍在
     await clickElement(cdp, ['[data-sidebar-new-session="true"]']);
     await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="new-chat-creation-bar"]'))`, { timeoutMs: 8000 });
-    await sleep(600);
+    await waitForVisibleMainPane(cdp, "");
+    await waitForMainComposerHydrated(cdp, { text: "新建会话页草稿内容", attachments: 0 });
     assert.equal((await readComposerState(cdp)).text, "新建会话页草稿内容", "切回新建会话页后草稿必须保留");
 
     // 刷新页面：仍在新建页且草稿保留（先标记旧文档，确保在刷新后的新文档上采样）
@@ -354,13 +456,14 @@ test("A2-5：新建会话页草稿（$new）在切已有会话、切回、刷新
       `!window.__a25ReloadMark && Boolean(document.querySelector('[data-role="new-chat-creation-bar"]') && document.querySelector('.conversation-pane[data-pane-kind="main"] form.composer .ProseMirror'))`,
       { timeoutMs: 12000 },
     );
-    await sleep(1200);
+    await waitForVisibleMainPane(cdp, "");
+    await waitForMainComposerHydrated(cdp, { text: "新建会话页草稿内容", attachments: 0 });
     assert.equal((await readComposerState(cdp)).text, "新建会话页草稿内容", "刷新页面后新建会话页草稿必须保留");
 
     // 创建发送失败：草稿仍在输入框
     await failSendEndpoint(cdp);
     await clickElement(cdp, ['.conversation-pane[data-pane-kind="main"] [data-role="composer-send-button"]']);
-    await sleep(1500);
+    await waitForFailedSendSettled(cdp, { threadKey: "$new", text: "新建会话页草稿内容", attachments: 0 });
     assert.ok((await cdp.eval("window.__a25SendCalls")) >= 1, "应真实发出新建发送请求");
     assert.equal((await readComposerState(cdp)).text, "新建会话页草稿内容", "新建发送失败后草稿必须留在输入框");
   } finally {
