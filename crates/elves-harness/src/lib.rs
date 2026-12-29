@@ -1,6 +1,8 @@
 //! Harness：Elves 的独立执行、会话与管理产品。远程会话仅是可选的网页/Android 访问能力。
 #![deny(clippy::await_holding_lock)]
 mod controller_dispatch;
+#[cfg(feature = "debug-edition")]
+pub(crate) mod debug_flight_recorder;
 mod http_api;
 pub use elves_core::settings;
 pub(crate) use http_api::{

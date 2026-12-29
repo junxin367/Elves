@@ -22,7 +22,8 @@ export type TranscriptScrollWriteSource =
   | "message-nav"
   | "quote-locate"
   | "mobile-touch-bottom"
-  | "collapsed-restore";
+  | "collapsed-restore"
+  | "task-plan-handoff";
 
 export interface TranscriptScrollWriteTarget {
   scrollTop: number;
@@ -40,6 +41,8 @@ export interface WriteTranscriptScrollTopOptions {
   readonly recordLandingWhenUnchanged?: boolean;
   /** 写入来源标签，用于记录诊断信息 */
   readonly source?: TranscriptScrollWriteSource;
+  /** 本次写入是否源于用户手势（如 `.turn-plan` 滚轮越界交接正文）；为真时不标记程序滚动并记录供阶段 3.5 计入用户位移 */
+  readonly userInitiated?: boolean;
   /** 实际写入完成后以浏览器回读的真实落点触发的同步回调（如同步虚拟器 `scrollOffset`） */
   readonly onWritten?: (actualScrollTop: number) => void;
 }
@@ -48,6 +51,8 @@ export interface TranscriptScrollLandingRecord {
   readonly requestedTop: number;
   readonly clampedTop: number;
   readonly actualTop: number;
+  readonly previousActualTop: number;
+  readonly userInitiated: boolean;
   readonly source: TranscriptScrollWriteSource;
   readonly seq: number;
 }
@@ -110,6 +115,7 @@ export function writeTranscriptScrollTop(
     shouldWrite = options.controller ? options.controller.shouldWriteScrollTop(currentTop, clampedTop) : shouldWriteScrollTop(currentTop, clampedTop);
   }
 
+  const userInitiated = options.userInitiated === true;
   if (!shouldWrite) {
     if (options.recordLandingWhenUnchanged || options.force === true) {
       writeSeq += 1;
@@ -117,6 +123,8 @@ export function writeTranscriptScrollTop(
         requestedTop: targetTop,
         clampedTop,
         actualTop: currentTop,
+        previousActualTop: currentTop,
+        userInitiated,
         source,
         seq: writeSeq,
       });
@@ -138,7 +146,9 @@ export function writeTranscriptScrollTop(
     };
   }
 
-  options.controller?.markProgrammaticScroll();
+  if (!userInitiated) {
+    options.controller?.markProgrammaticScroll();
+  }
   scrollEl.scrollTop = clampedTop;
   const actualTop = Math.max(0, readSafeFinite(scrollEl.scrollTop));
   writeSeq += 1;
@@ -146,6 +156,8 @@ export function writeTranscriptScrollTop(
     requestedTop: targetTop,
     clampedTop,
     actualTop,
+    previousActualTop: currentTop,
+    userInitiated,
     source,
     seq: writeSeq,
   });

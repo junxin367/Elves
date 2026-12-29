@@ -1,6 +1,7 @@
 import { type ContextMenuItem, type ContextMenuPoint, showToast } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject, useCallback, useRef, useState } from "react";
 import { type RemoteVideoAssetLike, createInlineChipSvgIcon } from "../../engines/markdown";
+import { getTranscriptScrollAnchorController } from "../../engines/panel/offscreenFreeze";
 import { type ScrollAnchorController, scrollTranscriptElementIntoView } from "../../engines/virtual";
 import { useReaderStore } from "../reader/readerStore";
 import type { ConversationPaneIdentity, InlineQuoteChip, TopQuoteCard, TranscriptItem, transitionApprovalDockMode } from "./conversationModel";
@@ -219,7 +220,7 @@ export function beginPaneProgrammaticNavigationToMessage(
   if (!controller) return;
   const smooth = options.smooth !== false;
   let targetTop: number | null = null;
-  const scrollEl = hostEl?.querySelector?.('[role="log"]') as HTMLElement | null;
+  const scrollEl = hostEl ? (resolveLocateScrollContainer(hostEl as unknown as LocateQuoteDomElement) as unknown as HTMLElement | null) : null;
   if (scrollEl && targetEl?.getBoundingClientRect && typeof scrollEl.getBoundingClientRect === "function") {
     const nodeRect = targetEl.getBoundingClientRect();
     const boxRect = scrollEl.getBoundingClientRect();
@@ -250,18 +251,24 @@ function buildDomLocatePane(
   hostOverride?: HTMLElement | null,
   scrollToItem?: ((messageId: string) => boolean) | null,
 ): LocateQuotePaneLike {
-  const container = hostOverride ?? paneEl;
+  const rawContainer = hostOverride ?? paneEl;
+  // 阶段 3 返工（R8 / 验收 M3）：主面板多保活槽（MainTranscriptKeepAlivePool）按固定槽序保留后台隐藏槽，
+  // 必须先收敛至当前激活保活槽（data-keepalive-active="true"），再反查目标滚动容器的 ScrollAnchorController 及查找消息/活动组，
+  // 避免跨面板或兜底点击误命中排在前面的隐藏旧会话槽。
+  const activeScope = resolveActiveLocateScope(rawContainer as unknown as LocateQuoteDomElement) as unknown as HTMLElement;
+  const resolvedScroller = resolveLocateScrollContainer(activeScope as unknown as LocateQuoteDomElement) as unknown as HTMLElement | null;
+  const effectiveController = controller ?? getTranscriptScrollAnchorController(resolvedScroller);
   return {
     threadId: paneEl.dataset.threadId || null,
     isVisible: () => isDomElementVisible(paneEl),
-    container: container as unknown as LocateQuoteDomElement,
-    controller,
+    container: activeScope as unknown as LocateQuoteDomElement,
+    controller: effectiveController,
     scrollToItem: scrollToItem ?? undefined,
     // 按 6072e9be6 恢复（LP-0653）：支持折叠态活动组与命令组内命令引用自动展开定位并高亮 quote-locate-pulse。
-    hasActivityForItem: itemId => findCollapsedActivityDetailsForItem(container, itemId).length > 0,
+    hasActivityForItem: itemId => findCollapsedActivityDetailsForItem(activeScope, itemId).length > 0,
     revealActivityItem: itemId => {
       let touched = false;
-      for (const details of findCollapsedActivityDetailsForItem(container, itemId)) {
+      for (const details of findCollapsedActivityDetailsForItem(activeScope, itemId)) {
         if (!details.open) {
           const summary = details.querySelector<HTMLElement>(":scope > summary");
           if (summary) summary.click();
@@ -272,7 +279,7 @@ function buildDomLocatePane(
       return touched;
     },
     onBeforeLocateScroll: ({ targetEl }) => {
-      beginPaneProgrammaticNavigationToMessage(controller, container, targetEl, { smooth: true });
+      beginPaneProgrammaticNavigationToMessage(effectiveController, activeScope, targetEl, { smooth: true });
     },
   };
 }
@@ -339,14 +346,35 @@ function isPaneVisibleNow(targetPane: LocateQuotePaneLike): boolean {
   return targetPane.visible !== false;
 }
 
+function resolveActiveLocateScope(container: LocateQuoteDomElement): LocateQuoteDomElement {
+  const activeSlot =
+    container.querySelector?.('[data-keepalive-active="true"]:not([hidden])') ?? container.querySelector?.('[data-keepalive-active="true"]') ?? null;
+  if (activeSlot && !(activeSlot as unknown as { readonly hidden?: boolean }).hidden) {
+    return activeSlot;
+  }
+  return container;
+}
+
+function isScrollableLocateContainer(el: LocateQuoteDomElement | null | undefined): el is LocateQuoteDomElement {
+  return Boolean(el && typeof el.scrollTop === "number" && typeof el.scrollHeight === "number" && typeof el.clientHeight === "number");
+}
+
 function resolveLocateScrollContainer(container: LocateQuoteDomElement): LocateQuoteDomElement | null {
-  const logEl = container.querySelector?.('[role="log"]') ?? null;
-  if (logEl && typeof logEl.scrollTop === "number" && typeof logEl.scrollHeight === "number" && typeof logEl.clientHeight === "number") {
-    return logEl;
+  const scope = resolveActiveLocateScope(container);
+  const activeLog = scope.querySelector?.('[role="log"]') ?? null;
+  if (isScrollableLocateContainer(activeLog)) return activeLog;
+  if (typeof container.querySelectorAll === "function") {
+    for (const candidate of container.querySelectorAll('[role="log"]')) {
+      const closest = (candidate as unknown as { readonly closest?: (sel: string) => unknown }).closest;
+      if (typeof closest === "function" && (closest.call(candidate, "[hidden]") || closest.call(candidate, '[data-keepalive-active="false"]'))) {
+        continue;
+      }
+      if (isScrollableLocateContainer(candidate)) return candidate;
+    }
   }
-  if (typeof container.scrollTop === "number" && typeof container.scrollHeight === "number" && typeof container.clientHeight === "number") {
-    return container;
-  }
+  const fallbackLog = container.querySelector?.('[role="log"]') ?? null;
+  if (isScrollableLocateContainer(fallbackLog)) return fallbackLog;
+  if (isScrollableLocateContainer(container)) return container;
   return null;
 }
 

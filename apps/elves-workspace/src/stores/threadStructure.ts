@@ -22,26 +22,34 @@ export function getLiveItemDisplayText(
   itemId: string | null | undefined,
   fallbackText: string,
   streaming = false,
+  turnId?: string | null,
 ): string {
   if (!threadId || !itemId) return fallbackText;
-  return readLiveTurnItemDisplayText(useThreadLiveStore.getState().byThreadId[threadId], itemId, fallbackText, streaming);
+  return readLiveTurnItemDisplayText(useThreadLiveStore.getState().byThreadId[threadId], itemId, fallbackText, streaming, turnId);
 }
 
 /**
  * 阶段 2-1：正在流式输出的正文条目独立订阅自身文本；
  * 非流式条目（enabled=false）走常量空订阅，零监听、零重渲。
  */
-export function useLiveItemText(threadId: string | null | undefined, itemId: string | null | undefined, fallbackText: string, enabled: boolean): string {
+export function useLiveItemText(
+  threadId: string | null | undefined,
+  itemId: string | null | undefined,
+  fallbackText: string,
+  enabled: boolean,
+  turnId?: string | null,
+): string {
   const activeThreadId = enabled && threadId ? threadId : "";
   const activeItemId = enabled && itemId ? itemId : "";
+  const activeTurnId = typeof turnId === "string" && turnId.trim() ? turnId.trim() : null;
   const subscribe = useCallback(
     (listener: () => void) =>
       activeThreadId && activeItemId ? useThreadLiveStore.getState().subscribeLiveItemText(activeThreadId, activeItemId, listener) : NOOP_UNSUBSCRIBE,
     [activeItemId, activeThreadId],
   );
   const getSnapshot = useCallback(
-    () => (activeThreadId && activeItemId ? getLiveItemDisplayText(activeThreadId, activeItemId, fallbackText, true) : fallbackText),
-    [activeItemId, activeThreadId, fallbackText],
+    () => (activeThreadId && activeItemId ? getLiveItemDisplayText(activeThreadId, activeItemId, fallbackText, true, activeTurnId) : fallbackText),
+    [activeItemId, activeThreadId, activeTurnId, fallbackText],
   );
   return useSyncExternalStore(activeThreadId && activeItemId ? subscribe : NOOP_SUBSCRIBE, getSnapshot, () => fallbackText);
 }

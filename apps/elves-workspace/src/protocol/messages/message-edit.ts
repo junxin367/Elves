@@ -9,6 +9,7 @@ import { sentMessageIdentities } from "../queue/sent-display";
 import { receiptForPayload } from "../conversation/receipt-registry";
 import { claudeThreadId, privateInputScope } from "../session/capabilities";
 import { notice } from "../ui/host-hooks";
+import { clearAllWaveWatermarks, clearWaveWatermarksForThread } from "../../workspace/waveLifecycleModel";
 
 export interface MessageEditOnboardingState {
   readonly message?: string;
@@ -637,7 +638,11 @@ export function recordEvictedEditTurns(
     const nativeUid = typeof entry._nativeUserId === "string" ? entry._nativeUserId.trim() : "";
     if (nativeUid && nativeUid !== replacement) idsToEvict.add(nativeUid);
   }
-  if (idsToEvict.size === 0) return sharedEditCutRevision;
+  if (idsToEvict.size === 0) {
+    if (replacement) clearWaveWatermarksForThread(threadId, [replacement]);
+    return sharedEditCutRevision;
+  }
+  clearWaveWatermarksForThread(threadId, replacement ? [...idsToEvict, replacement] : idsToEvict);
   sharedEditCutRevision += 1;
   let threadMap = evictedEditTurnsByThread.get(key);
   if (!threadMap) {
@@ -668,10 +673,14 @@ export function unmarkEvictedEditTurn(threadId: string | null | undefined, turnI
 export function clearEvictedEditTurns(threadId: string | null | undefined = null): void {
   if (!threadId) {
     evictedEditTurnsByThread.clear();
+    clearAllWaveWatermarks();
     return;
   }
   const key = localEditRevertKey(threadId);
-  if (key) evictedEditTurnsByThread.delete(key);
+  if (key) {
+    evictedEditTurnsByThread.delete(key);
+    clearWaveWatermarksForThread(threadId);
+  }
 }
 
 export function isTurnIdEvictedByEdit(threadId: string | null | undefined, turnId: string | null | undefined): boolean {

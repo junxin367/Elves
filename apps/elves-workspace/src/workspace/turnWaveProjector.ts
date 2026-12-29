@@ -7,6 +7,14 @@ import { compactionAfterTurn as protocolCompactionAfterTurn } from "../protocol/
 import type { ThreadTurnItem, ThreadTurnRecord } from "../stores";
 import type { ExtendedTranscriptItem, QuestionReplyEntry } from "./conversation/UserMessageLayers";
 import type { ActivityStepItem, TranscriptSubagentInfo } from "./conversation/index";
+import {
+  type SealedWaveBoundary,
+  readTurnWaveResetEpoch,
+  readTurnWaveWatermarks,
+  rememberWaveStartedAtWatermark,
+  resolveWaveLifecycleDecision,
+  restoreSealedReplyMetadata,
+} from "./waveLifecycleModel";
 import type { ActivityBodyEntry, ActivityExtraBodyEntry } from "./workspaceViewProjectors";
 
 export interface WaveTimingSnapshot {
@@ -64,6 +72,8 @@ export interface TurnWaveProjectorDeps {
 }
 
 export interface ProjectTurnWavesParams {
+  readonly threadId?: string | null;
+  readonly wasTurnObservedLive?: boolean;
   readonly turn: ThreadTurnRecord;
   readonly turnStatus: string;
   readonly timelineItems: readonly ThreadTurnItem[];
@@ -185,7 +195,12 @@ function hasInterveningToolOrSubagent(tail: readonly IndexedTurnItem[], deps: Tu
   return false;
 }
 
-function splitCoarseSegmentByClosedReplies(segment: readonly IndexedTurnItem[], isLastCoarse: boolean, params: ProjectTurnWavesParams): IndexedTurnItem[][] {
+function splitCoarseSegmentByClosedReplies(
+  segment: readonly IndexedTurnItem[],
+  isLastCoarse: boolean,
+  params: ProjectTurnWavesParams,
+  sealedBoundaries: ReadonlyMap<string, SealedWaveBoundary> | null,
+): IndexedTurnItem[][] {
   const { turnRunning, passiveAgyRunning, turnStatus, deps } = params;
   const result: IndexedTurnItem[][] = [];
   let subStart = 0;
@@ -193,28 +208,41 @@ function splitCoarseSegmentByClosedReplies(segment: readonly IndexedTurnItem[], 
     const raw = segment[i]!.raw;
     // 仅跳过当前投影已确认的 AGY 等待进度，不改变其他实例或普通过程消息的历史边界。
     if (raw.agyTaskProgress === true) continue;
+    const tail = segment.slice(i + 1);
+    const hasSubsequentExecution = tail.some(
+      t => !PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(t.raw.type) && t.raw.type !== "error" && !deps.isWaitSubagentItem(t.raw),
+    );
+    const passiveWakingAfterWave = passiveAgyRunning && isLastCoarse && tail.length === 0 && turnStatus !== "interrupted";
+    if (!hasSubsequentExecution && !passiveWakingAfterWave) continue;
+
+    // 1) 已命中权威封口水位边界（含已完结回复边界，或纯工具轮次完成后的前缀边界）：后续任何新工作或被动唤醒一律开启新波次，绝不回退已封口组
+    if (raw.id && sealedBoundaries?.has(raw.id)) {
+      result.push(segment.slice(subStart, i + 1));
+      subStart = i + 1;
+      continue;
+    }
+
     if (!isAgentMsgType(raw.type) || deps.isDuplicateAgyErrorMessage(raw)) continue;
     const rec = raw as Record<string, unknown>;
     if (rec.phase === "commentary" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
     if (!deps.visibleAgentText(raw, turnRunning)) continue;
 
-    const tail = segment.slice(i + 1);
-    const hasSubsequentExecution = tail.some(
-      t => !PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(t.raw.type) && t.raw.type !== "error" && !deps.isWaitSubagentItem(t.raw),
-    );
     const hasSubsequentVisibleReply = tail.some(
       t =>
         (isAgentMsgType(t.raw.type) || t.raw.type === "plan") && !deps.isDuplicateAgyErrorMessage(t.raw) && Boolean(deps.visibleAgentText(t.raw, turnRunning)),
     );
-    const passiveWakingAfterWave = passiveAgyRunning && isLastCoarse && tail.length === 0 && turnStatus !== "interrupted";
-    if (!hasSubsequentExecution && !passiveWakingAfterWave) continue;
 
-    const closedByBackend = rec.waveCompleted === true && (turnStatus !== "interrupted" || hasSubsequentVisibleReply);
-    const closedByFinalPhase = rec.phase === "final_answer" && hasSubsequentVisibleReply;
+    const closedByBackend = rec.waveCompleted === true && (turnStatus !== "interrupted" || hasSubsequentExecution || hasSubsequentVisibleReply);
+    // 修复诱因 ②：只要前序回复已声明为 final_answer 且非 interrupted 轮次无新回复的被动唤醒回读（保持 LP-0339 契约），
+    // 其后出现任何新的实质执行步骤（工具/思考/被动唤醒）即立即切分新波次，不等次波回复文字产出，防止已折叠首波在新工具执行期间弹回 live。
+    const closedByFinalPhase =
+      rec.phase === "final_answer" && (turnStatus !== "interrupted" || hasSubsequentVisibleReply) && (hasSubsequentExecution || passiveWakingAfterWave);
+    // 修复诱因 ③A：AGY 主轮已完成（turnStatus==="completed"）后被动唤醒首帧到达（尚无新 item 或旧快照暂缺 waveCompleted）时，切出空的新波次保护首波不回弹。
+    const closedByCompletedTurnBeforePassive = passiveWakingAfterWave && (raw.status === "completed" || turnStatus === "completed");
     const closedByDirectReply =
       (raw.status === "completed" || !turnRunning) && hasSubsequentVisibleReply && !hasInterveningToolOrSubagent(tail, deps, turnRunning);
 
-    if (closedByBackend || closedByFinalPhase || closedByDirectReply) {
+    if (closedByBackend || closedByFinalPhase || closedByCompletedTurnBeforePassive || closedByDirectReply) {
       result.push(segment.slice(subStart, i + 1));
       subStart = i + 1;
     }
@@ -225,7 +253,11 @@ function splitCoarseSegmentByClosedReplies(segment: readonly IndexedTurnItem[], 
   return result;
 }
 
-function splitEntriesIntoWaves(entries: readonly IndexedTurnItem[], params: ProjectTurnWavesParams): IndexedTurnItem[][] {
+function splitEntriesIntoWaves(
+  entries: readonly IndexedTurnItem[],
+  params: ProjectTurnWavesParams,
+  sealedBoundaries: ReadonlyMap<string, SealedWaveBoundary> | null,
+): IndexedTurnItem[][] {
   if (entries.length === 0) return [[]];
   const coarseSegments: IndexedTurnItem[][] = [];
   let start = 0;
@@ -246,7 +278,7 @@ function splitEntriesIntoWaves(entries: readonly IndexedTurnItem[], params: Proj
 
   const waves: IndexedTurnItem[][] = [];
   for (let cIdx = 0; cIdx < coarseSegments.length; cIdx += 1) {
-    const subWaves = splitCoarseSegmentByClosedReplies(coarseSegments[cIdx]!, cIdx === coarseSegments.length - 1, params);
+    const subWaves = splitCoarseSegmentByClosedReplies(coarseSegments[cIdx]!, cIdx === coarseSegments.length - 1, params, sealedBoundaries);
     for (const sw of subWaves) waves.push(sw);
   }
   return waves.length > 0 ? waves : [[]];
@@ -328,7 +360,7 @@ function resolveMultiWaveTiming(
   const started = passiveAgyRunning
     ? normalizeTsMs(passiveStartedAtMs, true)
     : (resolveWaveStartMs(waveEntries, waveIndex === 0, turn) ??
-      normalizeTsMs(turn.turnStartedAtMs, true) ??
+      (waveIndex === 0 ? normalizeTsMs(turn.turnStartedAtMs, true) : null) ??
       (waveRunning ? normalizeTsMs(fallbackStartedAtMs, true) : null));
   const live = waveRunning && !(waveFinalItem != null && hasFinalAnswerPhase);
   let durationMs: number | null = null;
@@ -358,6 +390,36 @@ function isPureAsyncDeliveryWave(waveEntries: readonly IndexedTurnItem[], deps: 
   return hasAsyncAgent;
 }
 
+function appendWaveFinalReplyItems(
+  finalItem: ThreadTurnItem,
+  content: readonly WaveContentPart[],
+  afterFinalEvents: readonly ThreadTurnItem[],
+  waveRunning: boolean,
+  isLastWave: boolean,
+  deps: TurnWaveProjectorDeps,
+  outItems: ExtendedTranscriptItem[],
+): void {
+  const canForkTurn = isLastWave ? deps.computeCanForkForFinalItem(finalItem) : undefined;
+  const answer = deps.projectAssistantMessageItem(finalItem, waveRunning, canForkTurn);
+  // 第一个字画出来之前，“正在思考”留在原位；上面已经有步骤行时那一行自己会写“正在思考”，这里不能再多出一行（会闪 2 帧）
+  const above = content.at(-1);
+  const thinkingLine = !waveRunning
+    ? null
+    : !above || above.kind === "item"
+      ? "after-user"
+      : above.kind === "activity" && above.summaryOnly
+        ? "after-summary"
+        : null;
+  outItems.push(thinkingLine ? { ...answer, thinkingLine } : answer);
+  for (const trailing of afterFinalEvents) {
+    if (trailing.type === "error") outItems.push(deps.projectInlineErrorItem(trailing));
+    else {
+      const trailingEvent = deps.projectTranscriptEventItem(trailing);
+      if (trailingEvent) outItems.push(trailingEvent);
+    }
+  }
+}
+
 interface SingleWaveRenderContext {
   readonly waveEntries: readonly IndexedTurnItem[];
   readonly waveIndex: number;
@@ -366,7 +428,7 @@ interface SingleWaveRenderContext {
   readonly historyGapTarget: number;
   readonly nextUserSentAtMs: number | null;
   readonly params: ProjectTurnWavesParams;
-  activitySeq: number;
+  readonly resetSuffix: string;
   usedPendingThinkingKey: boolean;
 }
 
@@ -414,10 +476,39 @@ function projectSingleWaveSegment(
   const waveFinalIndex = deps.resolveFinalMessageIndex(waveTurnView, waveItems, waveRunning);
   const finalItem = waveFinalIndex >= 0 ? waveItems[waveFinalIndex]! : null;
   const finalPhase = readOptStr((finalItem as Record<string, unknown> | null)?.phase);
-  const waveCollapsible = waveFinalIndex >= 0 && waveStatus !== "interrupted" && finalPhase !== "commentary" && (!waveRunning || finalPhase === "final_answer");
-  const timing = isMultiWave
+  const rawTiming = isMultiWave
     ? resolveMultiWaveTiming(waveEntries, waveIndex, isLastWave, waveRunning, finalItem, ctx.nextUserSentAtMs, params)
     : deps.resolveSingleWaveTiming();
+  const lifecycle = resolveWaveLifecycleDecision({
+    threadId: params.threadId,
+    turn,
+    turnStatus,
+    wasTurnObservedLive: params.wasTurnObservedLive === true,
+    isLastWave,
+    waveRunning,
+    waveStatus,
+    waveEntriesRaw: waveItems,
+    finalItem,
+    finalPhase,
+    candidateDurationMs: rawTiming.durationMs,
+  });
+  const waveCollapsible = lifecycle.collapsible;
+  const rememberedStartMs = rememberWaveStartedAtWatermark(params.threadId, turn.id, waveIndex, rawTiming.startedAtMs);
+  const effectiveLiveStartedAtMs = lifecycle.running
+    ? (rawTiming.startedAtMs ?? rememberedStartMs ?? resolveWaveStartMs(waveEntries, waveIndex === 0, turn))
+    : null;
+  const timing: WaveTimingSnapshot = {
+    live: lifecycle.running,
+    durationMs: lifecycle.running
+      ? rawTiming.live && rawTiming.durationMs != null
+        ? rawTiming.durationMs
+        : effectiveLiveStartedAtMs != null
+          ? Math.max(params.nowMs - effectiveLiveStartedAtMs, 0)
+          : null
+      : (lifecycle.sealedBoundary?.durationMs ?? rawTiming.durationMs),
+    startedAtMs: effectiveLiveStartedAtMs,
+    summaryLabel: rawTiming.summaryLabel,
+  };
 
   const content: WaveContentPart[] = [];
   const afterFinalEvents: ThreadTurnItem[] = [];
@@ -522,13 +613,31 @@ function projectSingleWaveSegment(
   if (hasHistoryLoad && itemsNextCursor && historyGapTarget >= 0) {
     const gapIdx = content.findIndex(part => part.kind === "historyGap");
     if (gapIdx >= 0) {
-      const nextActivity = content.slice(gapIdx + 1).find((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
+      const prevPart = gapIdx > 0 ? content[gapIdx - 1] : undefined;
+      const nextDirectPart = content[gapIdx + 1];
       const historyLoadMeta = { turnId: turn.id, cursor: itemsNextCursor };
-      if (nextActivity) {
-        nextActivity.historyLoad = historyLoadMeta;
-        content.splice(gapIdx, 1);
+      // 阶段 3.1（根治 codex 01a2bc3a 图 3 过程说明逃逸）：
+      // 同一可折叠波次内被 historyGap 隔开的前后纯活动段必须合并在同一个可折叠 ActivityGroup 内（展开后展示断层加载按钮），
+      // 严禁分裂出 showSummary=false && collapsible=false 的无标题孤儿组将前序 commentary 裸露在「用时」摘要行上方。
+      if (waveCollapsible && prevPart?.kind === "activity" && nextDirectPart?.kind === "activity") {
+        const combinedActivity: Extract<WaveContentPart, { readonly kind: "activity" }> = {
+          kind: "activity",
+          steps: [...prevPart.steps, ...nextDirectPart.steps],
+          entries: [...prevPart.entries, ...nextDirectPart.entries],
+          collapsible: waveCollapsible,
+          historyLoad: historyLoadMeta,
+        };
+        content.splice(gapIdx - 1, 3, combinedActivity);
       } else {
-        content.splice(gapIdx, 1, { kind: "activity", steps: [], entries: [], collapsible: false, historyLoad: historyLoadMeta });
+        const nextActivity = content
+          .slice(gapIdx + 1)
+          .find((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
+        if (nextActivity) {
+          nextActivity.historyLoad = historyLoadMeta;
+          content.splice(gapIdx, 1);
+        } else {
+          content.splice(gapIdx, 1, { kind: "activity", steps: [], entries: [], collapsible: waveCollapsible, historyLoad: historyLoadMeta });
+        }
       }
     }
   }
@@ -549,6 +658,7 @@ function projectSingleWaveSegment(
   const headerPart = rawHeaderPart && waveIndex > 0 && rawHeaderPart.entries.length === 0 && !rawHeaderPart.historyLoad ? undefined : rawHeaderPart;
   const lastActivityPart = activityParts.at(-1);
   const deferWorkingBelow = isLastWave && pendingSteeringsCount > 0;
+  let waveActivitySeq = 0;
 
   for (const part of content) {
     if (part.kind === "item") {
@@ -556,7 +666,7 @@ function projectSingleWaveSegment(
       continue;
     }
     if (part.kind !== "activity") continue;
-    ctx.activitySeq += 1;
+    waveActivitySeq += 1;
     const showSummary = part === headerPart;
     const collapsible = part.collapsible && showSummary;
     const ownsLiveTail = isLastWave && part === content.at(-1);
@@ -570,8 +680,12 @@ function projectSingleWaveSegment(
       if (ctx.usedPendingThinkingKey) fallbackSuffix = `wave-${waveIndex + 1}-pending-thinking`;
       else ctx.usedPendingThinkingKey = true;
     }
-    const activityKey = `${turn.id}:${firstEntryId || fallbackSuffix}`;
-    const groupId = firstEntryId ? `${turn.id}-activity-${ctx.activitySeq}` : activityKey;
+    const activityKey = `${turn.id}:${firstEntryId || fallbackSuffix}${ctx.resetSuffix}`;
+    // 阶段 3.1：按 waveIndex 隔离波次内活动组序号，并在原地编辑复用同 turnId 重置水位后附加 @r<epoch>，
+    // 防止补加载前波步骤导致次波 groupId 顺移或原地编辑复用旧 groupId 使 ActivityGroup 折叠锁存死锁。
+    const waveScopedGroupId =
+      waveIndex === 0 ? `${turn.id}-activity-${waveActivitySeq}${ctx.resetSuffix}` : `${turn.id}-w${waveIndex}-activity-${waveActivitySeq}${ctx.resetSuffix}`;
+    const groupId = firstEntryId ? waveScopedGroupId : activityKey;
     outItems.push({
       id: groupId,
       role: "activity",
@@ -597,25 +711,7 @@ function projectSingleWaveSegment(
   }
 
   if (finalItem) {
-    const canForkTurn = isLastWave ? deps.computeCanForkForFinalItem(finalItem) : undefined;
-    const answer = deps.projectAssistantMessageItem(finalItem, waveRunning, canForkTurn);
-    // 第一个字画出来之前，“正在思考”留在原位；上面已经有步骤行时那一行自己会写“正在思考”，这里不能再多出一行（会闪 2 帧）
-    const above = content.at(-1);
-    const thinkingLine = !waveRunning
-      ? null
-      : !above || above.kind === "item"
-        ? "after-user"
-        : above.kind === "activity" && above.summaryOnly
-          ? "after-summary"
-          : null;
-    outItems.push(thinkingLine ? { ...answer, thinkingLine } : answer);
-    for (const trailing of afterFinalEvents) {
-      if (trailing.type === "error") outItems.push(deps.projectInlineErrorItem(trailing));
-      else {
-        const trailingEvent = deps.projectTranscriptEventItem(trailing);
-        if (trailingEvent) outItems.push(trailingEvent);
-      }
-    }
+    appendWaveFinalReplyItems(finalItem, content, afterFinalEvents, waveRunning, isLastWave, deps, outItems);
   }
 
   return { hasFinalReply: finalItem !== null, finalPhase };
@@ -626,8 +722,9 @@ export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): Projec
   const afterTurnEvents: ThreadTurnItem[] = [];
   const waveEntries: IndexedTurnItem[] = [];
 
+  const sealedBoundaries = readTurnWaveWatermarks(params.threadId, params.turn.id);
   for (let index = 0; index < timelineItems.length; index += 1) {
-    const raw = timelineItems[index]!;
+    const raw = restoreSealedReplyMetadata(timelineItems[index]!, sealedBoundaries);
     if (raw.type === "fileChange") deps.collectTurnFileChanges(raw);
     const hasPostTurnCompaction = afterTurnEvents.some(event => event.type === "contextCompaction");
     if (
@@ -641,7 +738,7 @@ export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): Projec
     waveEntries.push({ raw, timelineIndex: index });
   }
 
-  const waves = splitEntriesIntoWaves(waveEntries, params);
+  const waves = splitEntriesIntoWaves(waveEntries, params, sealedBoundaries);
   const isMultiWave = waves.length > 1;
   let gapWaveOwner = -1;
   if (hasHistoryLoad && historyGap >= 0) {
@@ -652,7 +749,9 @@ export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): Projec
   const projectedItems: ExtendedTranscriptItem[] = [];
   let hasAnyFinalReply = false;
   let lastWaveFinalPhase: string | undefined;
-  const sharedCtx = { activitySeq: 0, usedPendingThinkingKey: false };
+  const resetEpoch = readTurnWaveResetEpoch(params.threadId, params.turn.id);
+  const resetSuffix = resetEpoch > 0 ? `@r${resetEpoch}` : "";
+  const sharedCtx = { usedPendingThinkingKey: false };
 
   for (let w = 0; w < waves.length; w += 1) {
     let nextUserSentAtMs: number | null = null;
@@ -673,11 +772,10 @@ export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): Projec
       historyGapTarget: w === gapWaveOwner ? historyGap : -1,
       nextUserSentAtMs,
       params,
-      activitySeq: sharedCtx.activitySeq,
+      resetSuffix,
       usedPendingThinkingKey: sharedCtx.usedPendingThinkingKey,
     };
     const outcome = projectSingleWaveSegment(ctx, projectedItems);
-    sharedCtx.activitySeq = ctx.activitySeq;
     sharedCtx.usedPendingThinkingKey = ctx.usedPendingThinkingKey;
     if (outcome.hasFinalReply) hasAnyFinalReply = true;
     if (w === waves.length - 1) lastWaveFinalPhase = outcome.finalPhase;

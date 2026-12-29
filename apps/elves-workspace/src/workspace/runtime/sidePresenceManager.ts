@@ -9,6 +9,7 @@ import { type ReceiptStoreHook, type ThreadLiveStoreHook, type ThreadRecordLike,
 import type { ConversationBackend } from "../conversation/index";
 import { type ReaderSideSessionData, type ReaderStoreHook, type ReaderStoreState, useReaderStore } from "../reader/readerStore";
 import type { SessionMetricsSyncInput } from "../useWorkspaceRootAux";
+import { clearWaveWatermarksForThread } from "../waveLifecycleModel";
 
 /** 退场动画兜底超时（对齐 DESIGN.md / @elves/ui MOTION_EXIT_FALLBACK_MS：165ms + 40ms = 205ms）。 */
 export const RELATED_EXIT_FALLBACK_MS = 205;
@@ -765,6 +766,7 @@ export async function retireNativeSideThreadsInRuntime(ids: readonly string[], o
     relatedThreadViews.delete(id);
     receiptStore.getState().removeOwner(sideReceiptOwnerKey(id));
     workspaceStores.streamPacer.clearThreadPacerEntries(id);
+    clearWaveWatermarksForThread(id);
     if (!viewingClosedSide || id !== selectedId) {
       liveStore.getState().removeThread(id);
     }

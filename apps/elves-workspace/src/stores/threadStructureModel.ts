@@ -124,11 +124,20 @@ export function isPureStreamingTextSliceUpdate(prev: ThreadLiveSlice | undefined
   return changedItemIds.length > 0 ? { pure: true, changedItemIds } : NOT_PURE_STREAMING;
 }
 
-export function readLiveTurnItemDisplayText(slice: ThreadLiveSlice | null | undefined, itemId: string, fallbackText: string, streaming: boolean): string {
+export function readLiveTurnItemDisplayText(
+  slice: ThreadLiveSlice | null | undefined,
+  itemId: string,
+  fallbackText: string,
+  streaming: boolean,
+  turnId?: string | null,
+): string {
   if (!slice || !itemId) return fallbackText;
+  const scopedTurnId = typeof turnId === "string" && turnId.trim() ? turnId.trim() : "";
   const turns = slice.turns;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const items = turns[i]?.items;
+    const turn = turns[i];
+    if (scopedTurnId && turn?.id !== scopedTurnId) continue;
+    const items = turn?.items;
     if (!items) continue;
     for (let j = items.length - 1; j >= 0; j -= 1) {
       const item = items[j];

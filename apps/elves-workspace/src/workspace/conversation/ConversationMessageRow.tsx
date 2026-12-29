@@ -59,8 +59,10 @@ function CommentaryMarkdownEntry({
   readonly props: MessageRowProps;
 }) {
   const isActivePane = props.paneActive !== false;
-  const pacerKey = props.pane.threadId && entry.id ? `${props.pane.threadId}:${entry.id}` : null;
-  const fullText = useLiveItemText(props.pane.threadId, entry.id, entry.text || "", isActivePane && entry.streaming === true);
+  const entryTurnId = props.item.turnId;
+  // 阶段 3.1 返工（R3）：过程说明按 turnId 隔离 pacerKey 与实时文本，防止跨轮复用 itemId 串改前轮。
+  const pacerKey = props.pane.threadId && entry.id ? `${props.pane.threadId}:${entryTurnId || "_"}:${entry.id}` : null;
+  const fullText = useLiveItemText(props.pane.threadId, entry.id, entry.text || "", isActivePane && entry.streaming === true, entryTurnId);
   // 阶段 1 返工 F3：过程说明收起再展开重新挂载时，挂载时已有字一次全显不重打，只有展开以后新到的才平滑出。
   const pacedText = useOnDemandStreamPacedText(pacerKey, fullText, entry.streaming === true, {
     active: isActivePane,
@@ -452,13 +454,14 @@ export function MessageRowContentLayers({
   const hasInlineActivity = Boolean((item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0));
   const isStreamingAssistant = !isUser && item.streaming === true && item.isCommentary !== true && !hasInlineActivity;
   const hasRevealedCurrentItem = Boolean(item.id && revealedStreamingItemId === item.id);
-  const pacerKey = isStreamingAssistant && pane.threadId && item.id ? `${pane.threadId}:${item.id}` : "";
+  const pacerKey = isStreamingAssistant && pane.threadId && item.id ? `${pane.threadId}:${item.turnId || "_"}:${item.id}` : "";
   // 阶段 2-1 + 阶段 1 补修（防穿透保活槽 memo）：仅面板可见且首字尚未画出前订阅实时正文，后台隐藏槽或首字出现锁定后即退订。
   const liveAssistantText = useLiveItemText(
     pane.threadId,
     item.id,
     item.text || "",
     props.paneActive !== false && isStreamingAssistant && !hasRevealedCurrentItem,
+    item.turnId,
   );
   const hasPacedVisibleText = useStreamPacerHasVisibleContent(
     pacerKey,
@@ -484,7 +487,11 @@ export function MessageRowContentLayers({
     // 子组件 useOnDemandStreamPacedText 的 useLayoutEffect 先于父组件执行，可能把首帧游标收窄到尚无可见字的前缀（如 "##"）；
     // 在子组件重绘 DOM 之前，必须同步核对外部 Store 的最新可见性，避免误把未截断的临时 DOM 锁死为“已画出”导致首字下移 10~12px（E2a）。
     const hasLiveSourceVisible = () =>
-      hasStreamPacerVisibleContent(pacerKey, getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true), hasVisibleStreamingAnswerText) ||
+      hasStreamPacerVisibleContent(
+        pacerKey,
+        getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true, item.turnId),
+        hasVisibleStreamingAnswerText,
+      ) ||
       (item.questionReplies?.length ?? 0) > 0 ||
       (item.remoteImages?.length ?? 0) > 0 ||
       (item.remoteVideos?.length ?? 0) > 0;

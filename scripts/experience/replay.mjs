@@ -242,13 +242,16 @@ export function prepareRecording(
   const history = parsed.history;
   let events = noThought ? dropThoughts(parsed.events, history) : parsed.events;
 
-  const shortenUser = items =>
+  const keepOriginalUserText = raw?.kind === "flight";
+  const shortenUser = items => {
+    if (keepOriginalUserText) return;
     items?.forEach(i => {
       if (i?.type === "userMessage") {
         if (i.text) i.text = SHORT_PROMPT;
         if (Array.isArray(i.content)) i.content = [{ type: "text", text: SHORT_PROMPT }];
       }
     });
+  };
   history.forEach(t => shortenUser(t.items));
   for (const [, e] of events) {
     delete e.channelEpoch;

@@ -95,7 +95,13 @@
     "E26.missingLastLine": 0,
     "E27.switchRefadeChars": 0,
     "E27.switchFirstFrameMissing": 0,
-    "E27.bgVisibleDropChars": 0
+    "E27.bgVisibleDropChars": 0,
+    "E28.settledRegressions": 0,
+    "E28.unclickedReopens": 0,
+    "E28.commentaryEscapes": 0,
+    "E28.contentDrops": 0,
+    "E28.unexpectedShifts": 0,
+    "E28.reloadParityMismatches": 0
   },
   "allowedFailures": {}
 }

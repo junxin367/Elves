@@ -527,13 +527,17 @@ export function mergeItemProjection(previous?: any, item?: any, options: any = n
     "remoteCompactionInput",
     "remoteHistoryContext",
     "remoteItemCompleted",
+    "phase",
+    "waveCompleted",
+    "waveDurationMs",
   ])
     if (
       !Object.hasOwn(item, field) &&
       Object.hasOwn(previous || {}, field) &&
       (field !== "fileAttachments" || sameFileInput) &&
       !(isAgyCollab && field === "remoteItemCompleted") &&
-      !(agyCollabActive && (field === "completedAtMs" || field === "completed"))
+      !(agyCollabActive && (field === "completedAtMs" || field === "completed")) &&
+      !((field === "waveCompleted" || field === "waveDurationMs") && item.phase === "commentary")
     )
       projection[field] = previous[field];
   // Token hover 的观测时间只随同一原生条目合并，历史快照缺失时不能撤回已记录的时间边界。

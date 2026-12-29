@@ -376,16 +376,30 @@ impl HarnessController {
     pub(super) fn publish_event(&self, event: Value) {
         self.engines.conversation_naming().observe(&event);
         self.tunnel.send_timing_tracker().observe(&event);
-        let mut journal = self
-            .tunnel
-            .channels()
-            .journal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let payload = journal.push(&self.tunnel.channels().epoch, event);
-        // Send under the same lock so all subscribers see one canonical order.
-        // 无活跃订阅者时跳过向 broadcast::Sender 深拷贝事件负载。
-        self.tunnel.broadcast_event(&payload);
+        let _payload = {
+            let mut journal = self
+                .tunnel
+                .channels()
+                .journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let payload = journal.push(&self.tunnel.channels().epoch, event);
+            // Send under the same lock so all subscribers see one canonical order.
+            // 无活跃订阅者时跳过向 broadcast::Sender 深拷贝事件负载。
+            self.tunnel.broadcast_event(&payload);
+            payload
+        };
+        // 阶段 3.1 返工（S1）：将 Debug 飞行记录器移出 journal 锁作用域，避免高并发广播被持锁阻塞。
+        #[cfg(feature = "debug-edition")]
+        {
+            let wsl_distro = crate::debug_flight_recorder::extract_event_thread_id(&_payload)
+                .and_then(|tid| self.thread_wsl_distribution(Some(tid)));
+            crate::debug_flight_recorder::record_published_event(
+                &self.state_dir,
+                &_payload,
+                wsl_distro.as_deref(),
+            );
+        }
     }
 }
 

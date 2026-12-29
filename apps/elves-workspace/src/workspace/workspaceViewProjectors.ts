@@ -118,6 +118,7 @@ import type { ReaderController } from "./runtime/readerController";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
 import { projectAntigravityTaskProgress, projectTurnTimelineWaves } from "./turnWaveProjector";
+import { clearAllWaveWatermarksForTest, clearWaveWatermarksForThread, registerWaveWatermarkPurgeListener } from "./waveLifecycleModel";
 
 export type ActivityExtraBodyEntry =
   | {
@@ -2252,9 +2253,28 @@ function wasTurnObservedLive(threadId: string | null | undefined, turnId: string
   return Boolean(key && observedLiveTurnKeys.has(key));
 }
 
+registerWaveWatermarkPurgeListener((threadId, turnIds) => {
+  if (!threadId) {
+    observedLiveTurnKeys.clear();
+    return;
+  }
+  if (turnIds && turnIds.length > 0) {
+    for (const uid of turnIds) {
+      observedLiveTurnKeys.delete(`${threadId}::${uid}`);
+    }
+    return;
+  }
+  const prefix = `${threadId}::`;
+  for (const key of [...observedLiveTurnKeys]) {
+    if (key.startsWith(prefix)) observedLiveTurnKeys.delete(key);
+  }
+});
+
 export function clearObservedLiveTurnsForTest(): void {
   observedLiveTurnKeys.clear();
+  clearAllWaveWatermarksForTest();
 }
+export { clearWaveWatermarksForThread };
 
 /** 归一化三端计划步骤：兼容 Codex / Claude / Antigravity 全部 5 种状态与字段别名。 */
 export function normalizeTurnPlanSteps(raw: unknown): TurnPlanStep[] {
@@ -3420,6 +3440,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       (isVirtualSentTurn(turn) || (turn as Record<string, unknown>).createdHandoverSeed === true);
     const turnRunning =
       ((isLastRealTurn && (turnStatus === "inProgress" || passiveAgyRunning)) || isTrailingAcceptedVirtualTurn) && options?.threadRunning !== false;
+    const turnWasObservedLive = Boolean(options?.threadId && turn.id && wasTurnObservedLive(options.threadId, turn.id));
     if (turnRunning && !isTrailingAcceptedVirtualTurn && options?.threadId && turn.id) {
       markObservedLiveTurn(options.threadId, turn.id);
     }
@@ -3449,7 +3470,10 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
     // 统一按轮内响应波次分段投影（覆盖 Antigravity 被动唤醒、Codex turn/steer 同轮引导与多段 final_answer/async、Claude 同轮 Stop Hook 续跑）：
     // 已封口的前序波次独立保留各自的折叠「用时」分组与外部主回复（零回缩、保留复制栏），最末活跃波次独立计算运行态计时（同步修复 UI-020）。
+    const effectiveTurnObservedLive = turnWasObservedLive || Boolean(turnRunning && !isTrailingAcceptedVirtualTurn && options?.threadId && turn.id);
     const waveResult = projectTurnTimelineWaves({
+      threadId: options?.threadId ?? null,
+      wasTurnObservedLive: effectiveTurnObservedLive,
       turn,
       turnStatus,
       timelineItems,

@@ -529,13 +529,23 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
   });
   const subagentScopeKey = threadId ? `${context.scopeKey}:subagent:${threadId}` : null;
   const verifyImplicitFileRefs = Boolean(workspacePathsExistSupported && subagentFileMenu.canVerifyPaths() && threadId && subagentScopeKey);
-  const items = useMemo(
-    () => projectTurnsToTranscript(threadSlice?.turns, { backend, sessionPlan: threadSlice?.sessionPlan, cwd: threadCwd }),
-    [backend, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
-  );
   const rawThreadStatus = statusTypeOf(rawThread?.status);
   const isTerminalThread = ["completed", "failed", "interrupted", "cancelled", "canceled", "stopped", "idle"].includes(rawThreadStatus);
   const isRunning = isThreadSliceActive(threadSlice) || (!isTerminalThread && tab.subagentData?.status === "active");
+  // 阶段 3.1 返工（R4）：显式透传隔离 threadId、viewKind="subagent" 与 threadRunning，杜绝子智能体撞入匿名水位并严禁把 nowMs 放入依赖。
+  const subagentWaveThreadId = threadId || subagentScopeKey || tab.id;
+  const items = useMemo(
+    () =>
+      projectTurnsToTranscript(threadSlice?.turns, {
+        backend,
+        threadId: subagentWaveThreadId,
+        viewKind: "subagent",
+        threadRunning: isRunning,
+        sessionPlan: threadSlice?.sessionPlan,
+        cwd: threadCwd,
+      }),
+    [backend, isRunning, subagentWaveThreadId, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
+  );
   const isLiveTiming = isRunning || (!isTerminalThread && tab.subagentData?.status === "waiting");
   const timingBasisKey = `${threadId || tab.id}:${tab.subagentData?.startedAtMs ?? ""}:${tab.subagentData?.elapsedMs ?? ""}`;
   const timingSampleRef = useRef<{ key: string; sampledAtMs: number }>({ key: timingBasisKey, sampledAtMs: Date.now() });

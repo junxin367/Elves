@@ -749,6 +749,7 @@ function useTranscriptScrollListeners({
   maybeTriggerTopLoadOlder,
   onAfterScroll,
   onHoldingFollowPressChange,
+  restorePendingFollowHoldBeforeDeactivateRef,
 }: {
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly listContainerRef: RefObject<HTMLDivElement | null>;
@@ -778,6 +779,7 @@ function useTranscriptScrollListeners({
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
   readonly onHoldingFollowPressChange: (holding: boolean) => void;
+  readonly restorePendingFollowHoldBeforeDeactivateRef: RefObject<() => void>;
 }): void {
   // 输出期间这两个回调每次更新都会换新引用。放进依赖会让监听每秒重建约 6 次，
   // “正在拖滚动条 / 正在划词 / 触屏惯性方向”这些写在闭包里的状态跟着丢失，用户上翻会被拉回底部；改为经 ref 读取最新回调。
@@ -854,6 +856,31 @@ function useTranscriptScrollListeners({
         anchorExecutor.syncBaseline();
       }
     };
+    // 阶段 3 返工（S3）：保活槽切出保存快照前，若左键正按住正文暂挂跟随且未上滚、未拖选出非空选区，先同步恢复按住前的 autoFollow，避免切回丢失贴底态。
+    const restorePendingFollowHoldBeforeDeactivate = () => {
+      const heldAt = pressedScrollTop;
+      const scrolledUpByUser = userScrolledUpWhilePressed;
+      pressedScrollTop = null;
+      userScrolledUpWhilePressed = false;
+      onHoldingFollowPressChange(false);
+      const frozenOffset = followGlide.releasePaused();
+      if (heldAt === null || controller.getState().autoFollow) return;
+      const selection = typeof window !== "undefined" ? window.getSelection() : null;
+      const hasSelectionInEl = Boolean(selection && !selection.isCollapsed && (el.contains(selection.anchorNode) || el.contains(selection.focusNode)));
+      if (scrolledUpByUser || hasSelectionInEl) {
+        if (frozenOffset > 0.5 && el.clientHeight > 0) {
+          writeTranscriptScrollTop(el, el.scrollTop - frozenOffset, {
+            controller,
+            source: "reading-anchor",
+            onWritten: scrollTop => syncVirtualizerOffsetRef.current(scrollTop),
+          });
+          anchorExecutor.syncBaseline();
+        }
+        return;
+      }
+      controller.jumpToBottom();
+    };
+    restorePendingFollowHoldBeforeDeactivateRef.current = restorePendingFollowHoldBeforeDeactivate;
     const interactionTracker = createUserScrollInteractionTracker({
       el,
       onContentPointerEnd: resumeFollowAfterPress,
@@ -1170,6 +1197,7 @@ function useTranscriptScrollListeners({
 
     return () => {
       pendingUserScrollProbeRef.current = () => false;
+      restorePendingFollowHoldBeforeDeactivateRef.current = () => {};
       onHoldingFollowPressChange(false);
       followGlide.cancel();
       unsubscribeFollow();
@@ -1200,6 +1228,7 @@ function useTranscriptScrollListeners({
     pendingRestoreRef,
     pendingScrollTargetRef,
     pendingUserScrollProbeRef,
+    restorePendingFollowHoldBeforeDeactivateRef,
     scrollContainerRef,
     scrollFollowToEnd,
     sessionKey,
@@ -2421,6 +2450,15 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     scrollFollowToEnd,
   });
 
+  const restorePendingFollowHoldBeforeDeactivateRef = useRef<() => void>(() => {});
+  const persistSnapshotBeforeDeactivate = useCallback(
+    (targetSessionKey: string | null, el: HTMLElement | null) => {
+      restorePendingFollowHoldBeforeDeactivateRef.current?.();
+      persistCurrentSnapshot(targetSessionKey, el);
+    },
+    [persistCurrentSnapshot],
+  );
+
   useKeepAliveSlotActivationEffects({
     active,
     sessionKey,
@@ -2429,7 +2467,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     scrollContainerRef,
     controller,
     anchorExecutor,
-    persistCurrentSnapshot,
+    persistCurrentSnapshot: persistSnapshotBeforeDeactivate,
     scrollFollowToEnd,
     clearShrinkBuffer,
     onReactivatedAutoFollowSync: handleReactivatedAutoFollowSync,
@@ -2484,6 +2522,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
     onHoldingFollowPressChange: setHoldingFollowPress,
+    restorePendingFollowHoldBeforeDeactivateRef,
   });
 
   const handleKeyDown = useCallback(

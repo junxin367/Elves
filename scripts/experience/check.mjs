@@ -31,6 +31,7 @@ import { runE24 } from "./scenarios/e24.mjs";
 import { runE25 } from "./scenarios/e25.mjs";
 import { runE26 } from "./scenarios/e26.mjs";
 import { runE27 } from "./scenarios/e27.mjs";
+import { runE28 } from "./scenarios/e28.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -76,6 +77,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E25",
   "E26",
   "E27",
+  "E28",
 ]);
 
 function parseArgs(argv) {
@@ -634,6 +636,18 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       weight: 110,
       expectedItems: [{ id: "E27", target: "switch-and-bg", device: "电脑", rerunCmd: "npm run experience:check -- --only E27" }],
       run: () => runE27({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E28")) {
+    tasks.push({
+      weight: 64,
+      expectedItems: ["agy-steps-fault", "claude-steps-fault", "codex-steps-fault"].map(target => ({
+        id: "E28",
+        target,
+        device: "电脑",
+        rerunCmd: "npm run experience:check -- --only E28",
+      })),
+      run: () => runE28({ assetRoot, fixturesDir, limits }),
     });
   }
 

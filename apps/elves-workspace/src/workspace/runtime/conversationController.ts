@@ -49,6 +49,7 @@ import {
 } from "../../protocol/messages/message-edit";
 import { sentMessageIdentities } from "../../protocol/queue/sent-display";
 import { antigravityThreadId, claudeThreadId, normalizeRelatedView, privateInputScope } from "../../protocol/session/capabilities";
+import { clearAllWaveWatermarks, clearWaveWatermarksForThread } from "../waveLifecycleModel";
 import {
   applyRelatedThreadMetadata,
   clearMissingThreadSelection,
@@ -220,6 +221,11 @@ export interface HistoryReadResponse {
   readonly nextCursor?: string | null;
   readonly scope?: string;
   readonly turnId?: string;
+  readonly itemsComplete?: boolean;
+  readonly itemsNextCursor?: string | null;
+  readonly itemsPageComplete?: boolean;
+  readonly newestSnapshotItemId?: string | null;
+  readonly transcriptEvents?: readonly Readonly<Record<string, unknown>>[];
   readonly order?: readonly string[];
   // Claude / Antigravity /api/read/history 返回权威全量 turnIds（LP-0591）
   readonly turnIds?: readonly string[];
@@ -1150,6 +1156,67 @@ export function mergeHistoryItemsWithLive(
     return next;
   });
 
+  const serverRec = serverTurn as Record<string, unknown>;
+  const prevRec = prevTurn as Record<string, unknown>;
+  const serverIsPartialPage = serverRec.itemsPageComplete === true && serverRec.itemsComplete === false;
+  let paginationOverride: Record<string, unknown> | null = null;
+  if (serverIsPartialPage) {
+    // 阶段 3.1（恢复旧基线 protocol/conversation/history.ts:957-977 分页前缀保留，根治 codex 01a2bc3a >40 步轮次收尾补读丢弃已加载前序步骤）：
+    // 当服务端返回尾页 40 条 + remoteHistoryContext 摘要，而本地 prevTurn 内存中已持有更完整的连续前序步骤时，
+    // 完整保留已加载前缀并用服务端 context 条目就地补齐 messageMetadata / fileAttachments，绝不反向截断回残缺断层态；
+    // 同时不得在此提前 return，确保尾部刚到达的已确认引导消息与进行中新条目继续走下方 remainingLive 合流逻辑。
+    const pageAnchors = new Set<string>(
+      mergedItems
+        .filter(
+          it =>
+            Boolean(it?.id) && (it as Record<string, unknown>).remoteHistoryContext !== true && (it as Record<string, unknown>).remoteCompactionInput !== true,
+        )
+        .map(it => it.id),
+    );
+    const overlapIdx = prevTurn.items.findIndex(it => Boolean(it?.id) && pageAnchors.has(it.id));
+    if (overlapIdx > 0) {
+      const mergedById = new Map<string, ThreadTurnItem>(mergedItems.filter(it => Boolean(it?.id)).map(it => [it.id, it]));
+      const nonContextTail = mergedItems.filter(it => (it as Record<string, unknown>).remoteHistoryContext !== true);
+      const nonContextIds = new Set<string>(nonContextTail.map(it => it.id));
+      const prevWasComplete = prevRec.itemsComplete === true || (!prevRec.itemsNextCursor && prevRec.itemsComplete !== false);
+      const preservedPrefix: ThreadTurnItem[] = [];
+      for (let i = 0; i < overlapIdx; i += 1) {
+        const prevItem = prevTurn.items[i]!;
+        if (nonContextIds.has(prevItem.id)) continue;
+        const contextMatch = mergedById.get(prevItem.id);
+        if (contextMatch) {
+          let combined = contextMatch;
+          const prevWasContinuous = prevWasComplete || (prevItem as Record<string, unknown>).remoteHistoryContext !== true;
+          if (prevWasContinuous && (combined as Record<string, unknown>).remoteHistoryContext === true) {
+            const { remoteHistoryContext: _drop, ...clean } = combined as Record<string, unknown>;
+            combined = clean as ThreadTurnItem;
+          }
+          preservedPrefix.push(combined);
+        } else {
+          preservedPrefix.push(prevItem);
+          remainingLive.delete(prevItem.id);
+        }
+      }
+      if (preservedPrefix.length > 0) {
+        mergedItems.splice(0, mergedItems.length, ...preservedPrefix, ...nonContextTail);
+        mutated = true;
+      }
+      if (prevWasComplete) {
+        paginationOverride = {
+          itemsComplete: true,
+          itemsNextCursor: null,
+          itemsView: "full",
+        };
+      } else if (typeof prevRec.itemsNextCursor === "string" && prevRec.itemsNextCursor) {
+        paginationOverride = {
+          itemsComplete: false,
+          itemsNextCursor: prevRec.itemsNextCursor,
+          ...(prevRec.itemsCursorAnchor !== undefined ? { itemsCursorAnchor: prevRec.itemsCursorAnchor } : {}),
+        };
+      }
+    }
+  }
+
   if (remainingLive.size > 0) {
     for (const live of remainingLive.values()) {
       const itemKey = `${serverTurn.id}:${live.id}`;
@@ -1186,7 +1253,8 @@ export function mergeHistoryItemsWithLive(
     }
   }
 
-  return mutated ? { ...serverTurn, items: mergedItems } : serverTurn;
+  if (!mutated && !paginationOverride) return serverTurn;
+  return { ...serverTurn, ...(paginationOverride ?? {}), items: mergedItems } as ThreadTurnRecord;
 }
 
 type PlanAnnotatedTurn = ThreadTurnRecord & {
@@ -1206,11 +1274,41 @@ type TouchProbeLike = {
 
 // 按 6072e9be6 恢复（LP-0098）：旧位置 assets/harness/features/conversation/history.js:761-774,987
 // Codex 任务计划历史合流保护：同 remotePlanEpoch 低修订号或读取期间实时触达不得倒退；新引擎代次无 plan 时不得保留旧缓存或无代次旧缓存。
+function stripMigratedSplitTurnPrevItems(prevTurn: ThreadTurnRecord | undefined, splitChildTurns: readonly ThreadTurnRecord[]): ThreadTurnRecord | undefined {
+  if (!prevTurn || splitChildTurns.length === 0) return prevTurn;
+  const migratedItemIds = new Set<string>();
+  for (const child of splitChildTurns) {
+    for (const childItem of child.items) {
+      if (childItem?.id) migratedItemIds.add(childItem.id);
+    }
+  }
+  if (migratedItemIds.size === 0) return prevTurn;
+  const keptPrevItems = prevTurn.items.filter(it => !it?.id || !migratedItemIds.has(it.id));
+  return keptPrevItems.length !== prevTurn.items.length ? { ...prevTurn, items: keptPrevItems } : prevTurn;
+}
+
+function filterReturnedPendingSteeringItems(turn: ThreadTurnRecord, liveQueued: readonly ThreadQueueMessage[] | undefined): ThreadTurnRecord {
+  if (!liveQueued || liveQueued.length === 0 || !turn.items.some(it => it?.type === "userMessage" && it.pendingSteering === true)) {
+    return turn;
+  }
+  const returnedIds = new Set<string>();
+  for (const msg of liveQueued) {
+    if (!msg || msg.remoteDeliveryState === "accepted" || msg.action === "compact") continue;
+    for (const mid of sentMessageIdentities(msg) as string[]) returnedIds.add(mid);
+  }
+  if (returnedIds.size === 0) return turn;
+  const filtered = turn.items.filter(
+    it => !(it?.type === "userMessage" && it.pendingSteering === true && (sentMessageIdentities(it) as string[]).some(mid => returnedIds.has(mid))),
+  );
+  return filtered.length !== turn.items.length ? { ...turn, items: filtered } : turn;
+}
+
 function reconcileTurnPlanWithLive(
   prevTurn: ThreadTurnRecord | undefined,
   nextTurn: ThreadTurnRecord,
   serverTurn: ThreadTurnRecord,
   afterStartProbe: TouchProbeLike,
+  planMigratedToSplitTurn = false,
 ): ThreadTurnRecord {
   const prev = prevTurn as PlanAnnotatedTurn | undefined;
   const snap = serverTurn as PlanAnnotatedTurn;
@@ -1231,6 +1329,14 @@ function reconcileTurnPlanWithLive(
     };
   }
   if (!Array.isArray(snap.plan)) {
+    // 阶段 3.1 返工（antigravity-8e00857f 实证）：服务端 remote/resync 将带引导轮次拆分为 -steer-turn-* 子轮并把 plan 迁至子轮后，
+    // 严禁再把拆轮前缓存的 prev.plan 粘回原父轮，保证流式终态与冷重载一致。
+    if (planMigratedToSplitTurn) {
+      const cleaned: Record<string, unknown> = { ...nextTurn };
+      delete cleaned.plan;
+      delete cleaned.remotePlanRevision;
+      return cleaned as unknown as ThreadTurnRecord;
+    }
     // 服务重建后的新代次没有旧计划的恢复证据，不能继续把旧浏览器缓存当作当前任务。（LP-0098 按 6072e9be6 恢复）
     if (prev && snapEpoch && prevEpoch !== snapEpoch) {
       const cleaned: Record<string, unknown> = { ...nextTurn, remotePlanEpoch: snapEpoch };
@@ -1253,15 +1359,26 @@ function reconcileTurnPlanWithLive(
 // 按 6072e9be6 恢复（LP-0098）并按阶段 0.5 统一推送演进：
 // Claude 完整历史轮次与实时 item/updated 共用正式条目编号，不再维护临时预览；
 // 读取开始后收到的完整通知优先，单条目更新委托 mergeClaudeLiveItemsIntoSnapshot 保序合流。
+function hasClaudeAuthoritativeWaveSeal(turn: ThreadTurnRecord | undefined): boolean {
+  if (!turn || turn.status === "inProgress") return false;
+  if (typeof turn.status === "string" && TERMINAL_TURN_STATUS_SET.has(turn.status)) return true;
+  return Boolean(turn.items?.some(it => (it as Record<string, unknown> | undefined)?.waveCompleted === true));
+}
+
 function mergeClaudeCompleteHistoryTurn(
   prevTurn: ThreadTurnRecord | undefined,
   serverTurn: ThreadTurnRecord,
   afterStartProbe: TouchProbeLike,
+  liveThreadSettledIdle = false,
 ): ThreadTurnRecord | null {
   const snap = serverTurn as PlanAnnotatedTurn;
   if (!snap._nativeUserId || snap.itemsComplete !== true) return null;
   const prev = prevTurn as PlanAnnotatedTurn | undefined;
-  const authoritative = prev && afterStartProbe?.isTurnTouchedAfter(serverTurn.id) ? prev : snap;
+  // 阶段 3.1（修复诱因 ①B）：实时 claude/history/updated 已将当前轮次落定为非 inProgress（如 unknown + waveCompleted），
+  // 迟到返回的在途 HTTP 历史快照（仍带 status: "inProgress"）严禁把已收尾轮次倒退回 inProgress。
+  const prevAlreadySettled =
+    Boolean(prev && prev.status !== "inProgress" && snap.status === "inProgress") && (liveThreadSettledIdle || hasClaudeAuthoritativeWaveSeal(prev));
+  const authoritative = prev && (afterStartProbe?.isTurnTouchedAfter(serverTurn.id) || prevAlreadySettled) ? prev : snap;
   const items: ThreadTurnItem[] =
     authoritative === snap && prev
       ? (mergeClaudeLiveItemsIntoSnapshot(
@@ -1633,6 +1750,8 @@ class ConversationControllerRuntime {
     const targetId = (rawThreadId ?? this.paneIdentity.threadId ?? "").trim();
     const abortedReads = targetId ? this.abortThreadReads(targetId, "重置正文视图") : this.abortDisplayReads("重置正文视图");
     const clearedPacerEntries = targetId ? clearProtocolStreamPacerForThread(targetId) : streamPacerExternalStore.clearAllPacerEntries();
+    if (targetId) clearWaveWatermarksForThread(targetId);
+    else clearAllWaveWatermarks();
     if (!targetId) clearStreamPacer();
     if (targetId) {
       clearThreadInlineError(targetId);
@@ -2024,6 +2143,7 @@ class ConversationControllerRuntime {
     const abortedReads = this.abortThreadReads(id, "会话已回退");
     clearProtocolStreamPacerForThread(id);
     clearThreadInlineError(id);
+    clearWaveWatermarksForThread(id);
     const nowMs = this.deps.now();
     const live = this.deps.liveStore.getState();
     if (live.byThreadId[id]) {
@@ -2397,22 +2517,30 @@ class ConversationControllerRuntime {
     const prevTurnsById = new Map(baseExistingTurns.map(t => [t.id, t]));
     const serverTurnIds = new Set(reconciled.turns.map(t => t.id));
     const respThread = (resp as unknown as { readonly thread?: Record<string, unknown> }).thread;
+    const liveStatusNow = normalizeThreadStatusType((currentSlice?.status ?? null) as Parameters<typeof normalizeThreadStatusType>[0]);
+    const liveThreadSettledIdle =
+      Boolean(liveStatusNow) &&
+      !["active", "inProgress", "running"].includes(liveStatusNow) &&
+      !(typeof currentSlice?.thread?.passiveActiveTurnId === "string" && currentSlice.thread.passiveActiveTurnId);
     const mergedWithPlanAndItems = reconciled.turns.map(turn => {
       if (confirmedEditHandoffActive && confirmedEditTurn && turn.id === confirmedEditTurn.id) {
         return turn;
       }
       const prevTurn = prevTurnsById.get(turn.id);
-      const claudeComplete = mergeClaudeCompleteHistoryTurn(prevTurn, turn, afterStartProbe);
+      const claudeComplete = mergeClaudeCompleteHistoryTurn(prevTurn, turn, afterStartProbe, liveThreadSettledIdle);
       if (claudeComplete) {
         return reconcileTurnPlanWithLive(prevTurn, claudeComplete, turn, afterStartProbe);
       }
+      const splitChildTurns = reconciled.turns.filter(candidate => candidate.id !== turn.id && candidate.id.startsWith(`${turn.id}-steer-turn-`));
+      // 阶段 3.1 返工（antigravity-8e00857f 实证）：已迁入拆分子轮的条目与 plan 不得再塞回原父轮。
+      const effectivePrevTurn = stripMigratedSplitTurnPrevItems(prevTurn, splitChildTurns);
       const elevatedItems = new Set<string>();
-      if (afterStartProbe && prevTurn) {
-        for (const it of prevTurn.items) {
+      if (afterStartProbe && effectivePrevTurn) {
+        for (const it of effectivePrevTurn.items) {
           if (it?.id && afterStartProbe.isItemTouchedAfter(`${turn.id}:${it.id}`)) elevatedItems.add(`${turn.id}:${it.id}`);
         }
       }
-      let nextTurn = mergeHistoryItemsWithLive(prevTurn, turn, elevatedItems.size > 0 ? elevatedItems : undefined, {
+      let nextTurn = mergeHistoryItemsWithLive(effectivePrevTurn, turn, elevatedItems.size > 0 ? elevatedItems : undefined, {
         threadViewKind:
           (typeof currentSlice?.thread?.viewKind === "string" ? currentSlice.thread.viewKind : null) ??
           (typeof respThread?.viewKind === "string" ? respThread.viewKind : null),
@@ -2423,20 +2551,21 @@ class ConversationControllerRuntime {
         touchedItemKeys: currentSlice?.touchedItems,
         turnTouched: Boolean(currentSlice?.touchedTurns?.has(turn.id)),
       });
-      nextTurn = reconcileTurnPlanWithLive(prevTurn, nextTurn, turn, afterStartProbe);
+      const planMigratedToSplitTurn = splitChildTurns.some(
+        candidate => Array.isArray((candidate as PlanAnnotatedTurn).plan) && ((candidate as PlanAnnotatedTurn).plan?.length ?? 0) > 0,
+      );
+      nextTurn = reconcileTurnPlanWithLive(effectivePrevTurn, nextTurn, turn, afterStartProbe, planMigratedToSplitTurn);
       if (afterStartProbe?.isFieldTouchedAfter(`${turn.id}:diff`) && prevTurn?.diff !== undefined) {
         nextTurn = { ...nextTurn, diff: prevTurn.diff };
       }
-      if (
-        afterStartProbe?.isTurnTouchedAfter(turn.id) &&
-        prevTurn &&
-        typeof prevTurn.status === "string" &&
-        TERMINAL_TURN_STATUS_SET.has(prevTurn.status) &&
-        !(typeof nextTurn.status === "string" && TERMINAL_TURN_STATUS_SET.has(nextTurn.status))
-      ) {
+      const prevSettledNonRunning =
+        Boolean(prevTurn && prevTurn.status !== "inProgress") &&
+        (hasClaudeAuthoritativeWaveSeal(prevTurn) || (liveThreadSettledIdle && prevTurn?.status === "unknown"));
+      if (prevTurn && prevSettledNonRunning && (afterStartProbe?.isTurnTouchedAfter(turn.id) || liveThreadSettledIdle) && nextTurn.status === "inProgress") {
         nextTurn = { ...nextTurn, status: prevTurn.status };
       }
-      return nextTurn;
+      // 阶段 3.1 返工（01a2bed5 实证）：在途 /api/read/history 晚于退回排队区的 thread/queue/changed 到达时，禁止复活已退回排队区的 pendingSteering 项。
+      return filterReturnedPendingSteeringItems(nextTurn, currentSlice?.queue?.messages);
     });
     // 按 6072e9be6 恢复（LP-0098）：若本次 HTTP 读取期间实时 claude/history/updated 已推进更新的原生顺序，
     // 迟到的 HTTP order 不得覆盖较新的原生顺序或将新轮次挤出尾部。
@@ -3155,6 +3284,7 @@ class ConversationControllerRuntime {
       this.pendingRevertReloadTimers.delete(threadId);
     }
     const sliceAtEntry = this.deps.liveStore.getState().byThreadId[threadId];
+    const entryStatusRev = sliceAtEntry?.statusRev ?? 0;
     const fetchHistory = opts.skipHistory !== true && sliceAtEntry?.windowMode !== "detached";
     const hadPendingDeltaGapResync = fetchHistory && this.pendingDeltaGapResyncThreads.delete(threadId);
     const entryRealTurns = sliceAtEntry ? sliceAtEntry.turns.filter(t => !isVirtualSentTurn(t)) : [];
@@ -3179,7 +3309,7 @@ class ConversationControllerRuntime {
         let editCutRevAtStart = getEditCutRevision();
         const usageAtStart = before?.thread?.tokenUsage;
         const usageVerAtStart = before?.tokenUsageVersion ?? 0;
-        const statusRevAtStart = before?.statusRev ?? 0;
+        const statusRevAtStart = Math.min(entryStatusRev, before?.statusRev ?? 0);
         const readMarkVerAtStart = before?.readMarkVersion ?? 0;
         // 按 6072e9be6 恢复（LP-0354）：旧位置 assets/harness/features/conversation/session-reader.js:2139-2155
         // 请求前锁定尾端基准轮次 ID 与已知轮次数，以便区分上翻前置旧轮次与真正尾端新增轮次，防止指纹假失配。
@@ -3711,16 +3841,110 @@ class ConversationControllerRuntime {
     if (resp?.scope !== "items" || resp.turnId !== turnId || !Array.isArray(resp.data)) throw new Error("会话消息分页归属无效");
     this.flushPendingDeltasBeforeHistoryCommit(id);
     const live = this.deps.liveStore.getState();
-    const existing = live.byThreadId[id]?.turns.find(t => t.id === turnId);
-    const incoming = resp.data.find(t => t.id === turnId) ?? resp.data[0];
-    if (!incoming) return { ok: false };
-    const inc: readonly ThreadTurnItem[] = incoming.items;
-    const items = existing ? [...inc, ...existing.items.filter(item => !inc.some(x => x.id === item.id))] : inc;
-    const { turns: mergedTurnList } = applyHydratedBlobsToTurns(
-      [{ ...(existing ?? incoming), ...incoming, id: turnId, items }],
-      this.getThreadHydratedBlobMap(id),
+    const slice = live.byThreadId[id];
+    const existing = slice?.turns.find(t => t.id === turnId);
+    // 阶段 3.1 返工（R2）：codex/reads.rs 在 scope="items" 时返回的 resp.data 是 ThreadTurnItem[] 而非 Turn[]，
+    // 按 protocol/conversation/history.ts 对齐：保留未覆盖前置 remoteHistoryContext、剥离已覆盖项上下文标记、
+    // 本页条目插至断层锚点前并同步更新分页游标与 transcriptEvents。
+    const rawPageItems = resp.data as unknown as readonly ThreadTurnItem[];
+    const existingItems = existing?.items ?? [];
+    const existingContextItems: ThreadTurnItem[] = [];
+    const existingContextById = new Map<string, ThreadTurnItem>();
+    const existingRegularItems: ThreadTurnItem[] = [];
+    for (const item of existingItems) {
+      if ((item as Record<string, unknown>)?.remoteHistoryContext === true) {
+        existingContextItems.push(item);
+        if (item.id) existingContextById.set(item.id, item);
+      } else {
+        existingRegularItems.push(item);
+      }
+    }
+    const pageContextItems: ThreadTurnItem[] = [];
+    const pageRegularItems: ThreadTurnItem[] = [];
+    const coveredContextIds = new Set<string>();
+    const pageRegularIds = new Set<string>();
+    for (const rawItem of rawPageItems) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      if ((rawItem as Record<string, unknown>).remoteHistoryContext === true) {
+        pageContextItems.push(rawItem);
+        continue;
+      }
+      const prevCtx = rawItem.id ? existingContextById.get(rawItem.id) : undefined;
+      let normalized: ThreadTurnItem = rawItem;
+      if (prevCtx) {
+        coveredContextIds.add(rawItem.id);
+        const merged = mergeItemProjection(prevCtx, rawItem) as Record<string, unknown>;
+        delete merged.remoteHistoryContext;
+        normalized = merged as unknown as ThreadTurnItem;
+      }
+      if (normalized.id) pageRegularIds.add(normalized.id);
+      pageRegularItems.push(normalized);
+    }
+    const preservedContext: ThreadTurnItem[] = [];
+    const preservedContextIds = new Set<string>();
+    for (const ctxItem of [...existingContextItems, ...pageContextItems]) {
+      if (ctxItem.id && (coveredContextIds.has(ctxItem.id) || pageRegularIds.has(ctxItem.id) || preservedContextIds.has(ctxItem.id))) {
+        continue;
+      }
+      if (ctxItem.id) preservedContextIds.add(ctxItem.id);
+      preservedContext.push(ctxItem);
+    }
+    const existingById = new Map<string, ThreadTurnItem>();
+    for (const item of existingRegularItems) {
+      if (item.id) existingById.set(item.id, item);
+    }
+    const mergedPageRegular = pageRegularItems.map(item =>
+      item.id && existingById.has(item.id) ? (mergeItemProjection(existingById.get(item.id), item) as ThreadTurnItem) : item,
     );
-    live.ingestTurnsPatch(id, { mode: "upsert", turns: mergedTurnList, updatedAt: this.deps.now() });
+    const anchorId =
+      (existing && typeof (existing as Record<string, unknown>).itemsCursorAnchor === "string"
+        ? ((existing as Record<string, unknown>).itemsCursorAnchor as string)
+        : null) ||
+      existingRegularItems.find(
+        item => (item as Record<string, unknown>).remoteCompactionInput !== true && (item as Record<string, unknown>).remoteHistoryContext !== true,
+      )?.id ||
+      null;
+    const remainingRegular = existingRegularItems.filter(item => !item.id || (!pageRegularIds.has(item.id) && !preservedContextIds.has(item.id)));
+    const anchorIndex = anchorId ? remainingRegular.findIndex(item => item.id === anchorId) : -1;
+    const insertion = anchorIndex >= 0 ? anchorIndex : 0;
+    const items = [...preservedContext, ...remainingRegular.slice(0, insertion), ...mergedPageRegular, ...remainingRegular.slice(insertion)];
+    const itemsComplete = Boolean(resp.itemsComplete);
+    const firstPageAnchor =
+      mergedPageRegular.find(item => (item as Record<string, unknown>).remoteCompactionInput !== true)?.id ??
+      (existing && typeof (existing as Record<string, unknown>).itemsCursorAnchor === "string"
+        ? ((existing as Record<string, unknown>).itemsCursorAnchor as string)
+        : null);
+    const updatedTurn: ThreadTurnRecord = {
+      ...(existing ?? ({ id: turnId, items: [] } as ThreadTurnRecord)),
+      id: turnId,
+      items,
+      itemsComplete,
+      itemsNextCursor: itemsComplete ? null : (resp.itemsNextCursor ?? null),
+      itemsPageComplete: resp.itemsPageComplete ?? true,
+      itemsView: itemsComplete ? "full" : "summary",
+      itemsCursorAnchor: firstPageAnchor,
+    } as ThreadTurnRecord;
+    const { turns: mergedTurnList } = applyHydratedBlobsToTurns([updatedTurn], this.getThreadHydratedBlobMap(id));
+    let mergedTranscriptEvents: readonly Readonly<Record<string, unknown>>[] | undefined;
+    if (Array.isArray(resp.transcriptEvents) && resp.transcriptEvents.length > 0) {
+      const currentEvents = slice?.transcriptEvents ?? [];
+      const seen = new Set(currentEvents.map(ev => JSON.stringify(ev)));
+      const combined = [...currentEvents];
+      for (const ev of resp.transcriptEvents) {
+        const sig = JSON.stringify(ev);
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          combined.push(ev);
+        }
+      }
+      mergedTranscriptEvents = combined;
+    }
+    live.ingestTurnsPatch(id, {
+      mode: "upsert",
+      turns: mergedTurnList,
+      ...(mergedTranscriptEvents ? { transcriptEvents: mergedTranscriptEvents } : {}),
+      updatedAt: this.deps.now(),
+    });
     this.scheduleDeferredFileChangeHydration(id, mergedTurnList);
     return { ok: true };
   };

@@ -7973,3 +7973,210 @@ test("回归：排队消息行内引用标签一致性、全表面复制粘贴�
     mountedHandle.destroy();
   }
 });
+
+test("阶段 3 返工回归（R8）：跨面板引用定位到主面板时自动反查目标面板 ScrollAnchorController，禁止定位后被拉回底部", async () => {
+  const server = await getQuoteSsrServer();
+  const { locateQuoteFromConversationPane } = await server.ssrLoadModule("/src/workspace/conversation/StaticUserQuotesBar.tsx");
+  const { createScrollAnchorController } = await server.ssrLoadModule("/src/engines/virtual/scrollAnchor.ts");
+  const { registerTranscriptScrollAnchorController } = await server.ssrLoadModule("/src/engines/panel/offscreenFreeze.ts");
+
+  const mainCtrl = createScrollAnchorController();
+  assert.equal(mainCtrl.getState().autoFollow, true, "初始主面板处于 autoFollow=true 贴底态");
+  let markedProgrammatic = 0;
+  const wrappedMainCtrl = {
+    ...mainCtrl,
+    getState: () => mainCtrl.getState(),
+    onUserScrollIntent: dir => mainCtrl.onUserScrollIntent(dir),
+    beginProgrammaticNavigation: opts => mainCtrl.beginProgrammaticNavigation(opts),
+    markProgrammaticScroll: () => {
+      markedProgrammatic += 1;
+      mainCtrl.markProgrammaticScroll();
+    },
+    shouldWriteScrollTop: (a, b) => mainCtrl.shouldWriteScrollTop(a, b),
+    syncScrollTop: v => mainCtrl.syncScrollTop(v),
+  };
+
+  const targetEl = {
+    parentElement: null,
+    classList: { add() {}, remove() {} },
+    getBoundingClientRect: () => ({ top: -460, height: 40, width: 500 }),
+    offsetWidth: 500,
+    querySelector: () => null,
+  };
+  const mainScroller = {
+    scrollTop: 800,
+    scrollHeight: 1600,
+    clientHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, height: 600, width: 700 }),
+    querySelector: sel => (sel.includes("msg-early") ? targetEl : null),
+    querySelectorAll: () => [],
+  };
+  const mainPaneEl = {
+    isConnected: true,
+    parentElement: null,
+    dataset: { role: "conversation-pane", paneKind: "main", threadId: "th-main-r8" },
+    hidden: false,
+    getBoundingClientRect: () => ({ top: 0, height: 600, width: 700 }),
+    closest: sel => (sel === '[data-role="conversation-pane"]' ? mainPaneEl : null),
+    querySelector: sel => (sel.includes('role="log"') ? mainScroller : sel.includes("msg-early") ? targetEl : null),
+    querySelectorAll: () => [],
+  };
+  const sideHostEl = {
+    isConnected: true,
+    parentElement: null,
+    dataset: {},
+    closest: sel => (sel === '[data-role="conversation-pane"]' ? sidePaneEl : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const sidePaneEl = {
+    isConnected: true,
+    parentElement: null,
+    dataset: { role: "conversation-pane", paneKind: "side", threadId: "th-side-r8" },
+    hidden: false,
+    getBoundingClientRect: () => ({ top: 0, height: 600, width: 420 }),
+    closest: sel => (sel === '[data-role="conversation-pane"]' ? sidePaneEl : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const unregister = registerTranscriptScrollAnchorController(mainScroller, wrappedMainCtrl);
+  const prevDocument = globalThis.document;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  globalThis.document = {
+    querySelectorAll: sel => (sel === '[data-role="conversation-pane"]' ? [mainPaneEl, sidePaneEl] : []),
+  };
+  globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
+  try {
+    const ok = await locateQuoteFromConversationPane(
+      {
+        id: "q-r8",
+        kind: "message",
+        sourceMessageId: "msg-early",
+        sourceThreadId: "th-main-r8",
+        text: "早期消息",
+      },
+      { hostEl: sideHostEl, controller: null },
+    );
+    assert.equal(ok, true, "R8: 跨面板点击引用必须定位成功");
+    assert.equal(mainCtrl.getState().autoFollow, false, "R8: 定位到主面板早期消息前必须经反查 controller 将主面板 autoFollow 置为 false");
+    assert.ok(markedProgrammatic >= 1, "R8: 必须标记主面板程序滚动，防止异步 scroll 事件拉回底部");
+    assert.ok(mainScroller.scrollTop < 800, "R8: 主面板应停在目标早期消息位置而非 800 底部");
+  } finally {
+    unregister();
+    globalThis.document = prevDocument;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+
+  // R8 验收回归（多保活槽）：槽 0 隐藏旧会话 + 槽 1 激活目标会话，跨面板定位必须命中激活槽 1 而不得篡改隐藏槽 0
+  const hiddenCtrl = createScrollAnchorController();
+  const activeCtrl = createScrollAnchorController();
+  let hiddenMarked = 0;
+  let activeMarked = 0;
+  const wrapCtrl = (base, onMark) => ({
+    ...base,
+    getState: () => base.getState(),
+    onUserScrollIntent: dir => base.onUserScrollIntent(dir),
+    beginProgrammaticNavigation: opts => base.beginProgrammaticNavigation(opts),
+    markProgrammaticScroll: () => {
+      onMark();
+      base.markProgrammaticScroll();
+    },
+    shouldWriteScrollTop: (a, b) => base.shouldWriteScrollTop(a, b),
+    syncScrollTop: v => base.syncScrollTop(v),
+  });
+  const hiddenTarget = {
+    parentElement: null,
+    classList: { add() {}, remove() {} },
+    getBoundingClientRect: () => ({ top: 0, height: 0, width: 0 }),
+    offsetWidth: 0,
+    querySelector: () => null,
+  };
+  const activeTarget = {
+    parentElement: null,
+    classList: { add() {}, remove() {} },
+    getBoundingClientRect: () => ({ top: -460, height: 40, width: 500 }),
+    offsetWidth: 500,
+    querySelector: () => null,
+  };
+  const hiddenScroller = {
+    scrollTop: 500,
+    scrollHeight: 1600,
+    clientHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, height: 0, width: 0 }),
+    querySelector: sel => (sel.includes("msg-early") ? hiddenTarget : null),
+    querySelectorAll: () => [],
+  };
+  const activeScroller = {
+    scrollTop: 800,
+    scrollHeight: 1600,
+    clientHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, height: 600, width: 700 }),
+    querySelector: sel => (sel.includes("msg-early") ? activeTarget : null),
+    querySelectorAll: () => [],
+  };
+  const hiddenSlotEl = {
+    hidden: true,
+    dataset: { keepaliveActive: "false" },
+    querySelector: sel => (sel.includes('role="log"') ? hiddenScroller : sel.includes("msg-early") ? hiddenTarget : null),
+    querySelectorAll: () => [],
+  };
+  const activeSlotEl = {
+    hidden: false,
+    dataset: { keepaliveActive: "true" },
+    querySelector: sel => (sel.includes('role="log"') ? activeScroller : sel.includes("msg-early") ? activeTarget : null),
+    querySelectorAll: () => [],
+  };
+  const multiSlotMainPane = {
+    isConnected: true,
+    parentElement: null,
+    dataset: { role: "conversation-pane", paneKind: "main", threadId: "th-active-b" },
+    hidden: false,
+    getBoundingClientRect: () => ({ top: 0, height: 600, width: 700 }),
+    closest: sel => (sel === '[data-role="conversation-pane"]' ? multiSlotMainPane : null),
+    querySelector: sel => {
+      if (sel.includes('data-keepalive-active="true"') && sel.includes('role="log"')) return activeScroller;
+      if (sel.includes('data-keepalive-active="true"')) return activeSlotEl;
+      if (sel.includes('role="log"')) return hiddenScroller;
+      if (sel.includes("msg-early")) return hiddenTarget;
+      return null;
+    },
+    querySelectorAll: sel => (sel.includes('role="log"') ? [hiddenScroller, activeScroller] : []),
+  };
+  const unregHidden = registerTranscriptScrollAnchorController(
+    hiddenScroller,
+    wrapCtrl(hiddenCtrl, () => (hiddenMarked += 1)),
+  );
+  const unregActive = registerTranscriptScrollAnchorController(
+    activeScroller,
+    wrapCtrl(activeCtrl, () => (activeMarked += 1)),
+  );
+  globalThis.document = {
+    querySelectorAll: sel => (sel === '[data-role="conversation-pane"]' ? [multiSlotMainPane, sidePaneEl] : []),
+  };
+  globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
+  try {
+    const ok2 = await locateQuoteFromConversationPane(
+      {
+        id: "q-r8-multi",
+        kind: "message",
+        sourceMessageId: "msg-early",
+        sourceThreadId: "th-active-b",
+        text: "激活槽早期消息",
+      },
+      { hostEl: sideHostEl, controller: null },
+    );
+    assert.equal(ok2, true, "R8-multi: 多保活槽跨面板定位必须成功");
+    assert.equal(hiddenCtrl.getState().autoFollow, true, "R8-multi: 不得篡改隐藏槽 0 的 autoFollow");
+    assert.equal(hiddenMarked, 0, "R8-multi: 不得向隐藏槽 0 标记程序滚动");
+    assert.equal(hiddenScroller.scrollTop, 500, "R8-multi: 不得改动隐藏槽 0 的 scrollTop");
+    assert.equal(activeCtrl.getState().autoFollow, false, "R8-multi: 必须退出激活槽 1 的 autoFollow");
+    assert.ok(activeMarked >= 1, "R8-multi: 必须向激活槽 1 标记程序滚动");
+    assert.ok(activeScroller.scrollTop < 800, "R8-multi: 必须将激活槽 1 滚动到目标早期消息");
+  } finally {
+    unregHidden();
+    unregActive();
+    globalThis.document = prevDocument;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});

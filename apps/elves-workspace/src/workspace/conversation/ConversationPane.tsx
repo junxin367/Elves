@@ -117,9 +117,10 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
   // 挂载时已经有的字一次全显不重打，只有挂载以后新到的才平滑出；正常完成继续在 8 帧内补完尾字，停止/报错/切走会话立即落定当前全文。
   const isActivePane = rowProps.paneActive !== false;
   const isImmediateFinish = rowProps.isImmediateFinish === true;
-  const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.id}` : null;
+  // 阶段 3.1 返工（R3）：pacerKey 与实时文本读取按 turnId 隔离，避免 AGY 跨轮复用 agy-msg-2 串改前轮正文。
+  const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.turnId || "_"}:${item.id}` : null;
   // 阶段 2-1 + 阶段 1 补修（防穿透保活槽 memo）：仅当前面板可见且正在流式输出时独立订阅自身文本，后台隐藏槽停订，切回前台首帧同步读出最新全文。
-  const assistantFullText = useLiveItemText(rowProps.pane.threadId, item.id, item.text || "", isActivePane && !isUser && item.streaming === true);
+  const assistantFullText = useLiveItemText(rowProps.pane.threadId, item.id, item.text || "", isActivePane && !isUser && item.streaming === true, item.turnId);
   // 阶段 1 返工（E16/F2/F3）：仅本次挂载在会话前台就绪后新诞生的新流式回复才从 0 平滑吐字并渐显首批块；
   // 挂载/重挂或保活切回时已存在的条目按默认 seedIfNew=true 直接全显且 0 淡入。
   const [mountAllowsInitialFade] = useState<boolean>(() => !isUser && rowProps.allowInitialStreamFade === true);
@@ -215,7 +216,7 @@ export function MessageRow(props: PaneMessageRowProps) {
   const handleCopyFullText = useCallback(() => {
     const copyItem =
       item.role !== "user" && item.streaming === true && pane.threadId && item.id
-        ? { ...item, text: getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true) }
+        ? { ...item, text: getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true, item.turnId) }
         : item;
     executeCopyTranscriptItem(copyItem, { onCopyMessageText: props.onCopyMessageText, onNotice: props.onNotice });
   }, [item, pane.threadId, props.onCopyMessageText, props.onNotice]);
@@ -237,7 +238,7 @@ export function MessageRow(props: PaneMessageRowProps) {
   const handleQuoteSelection = useCallback(() => {
     const fallbackText =
       item.role !== "user" && item.streaming === true && pane.threadId && item.id
-        ? getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true)
+        ? getLiveItemDisplayText(pane.threadId, item.id, item.text || "", true, item.turnId)
         : item.text || "";
     const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || fallbackText;
     if (selected.trim()) props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });
