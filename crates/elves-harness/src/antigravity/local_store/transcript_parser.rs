@@ -1075,12 +1075,16 @@ pub(super) fn project_local_tool_call(
                 .as_str()
                 .or_else(|| args["command"].as_str())
                 .unwrap_or("");
-            Some(json!({
+            let mut item = json!({
                 "id": id,
                 "type": "commandExecution",
                 "command": cmd,
                 "status": initial_status,
-            }))
+            });
+            if crate::antigravity::task_notices::is_daemon_command_args(&args) {
+                item["isDaemon"] = json!(true);
+            }
+            Some(item)
         }
         "edit_file"
         | "write_file"

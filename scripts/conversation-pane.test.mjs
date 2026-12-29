@@ -10301,4 +10301,178 @@ test("Antigravity 等待进度折叠：流式未标 phase/waveCompleted、inProg
     "后继 m-next 仍处于无 phase 的 inProgress 流式阶段时不得提前切分并封口 m-prev",
   );
   assert.equal(waveLifecycle.readTurnWaveWatermarks(directReplyThread, "t-dr")?.size ?? 0, 0);
+
+  // 4b) 后继 m-next 未调用工具直接落定 completed 后，应正常切分为双波次
+  const afterDirectSettle = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-dr",
+        status: "inProgress",
+        turnStartedAtMs: 10_000,
+        items: [
+          ...directItems.slice(0, 3),
+          { id: "m-next", type: "agentMessage", status: "completed", startedAtMs: 26_000, sentAtMs: 26_000, text: "第二段独立答复" },
+        ],
+      },
+    ],
+    {
+      backend: "antigravity",
+      threadId: directReplyThread,
+      threadRunning: true,
+      nowMs: 28_000,
+    },
+  );
+  assert.deepEqual(
+    afterDirectSettle.filter(it => it.role === "assistant").map(it => it.id),
+    ["m-prev", "m-next"],
+    "后继 m-next 无工具直接落定 completed 后应恢复双波次展示",
+  );
+
+  // 5) 实时被动唤醒（passiveAgyRunning=true）+ 跨 turnCompletedAtMs 仍存活的原轮并发子代理，
+  //    以及链式多波次被动唤醒（Wave 0 -> Wave 1 settled -> Wave 2 wake）严守 G(settled -> G settled)
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  viewProjectors.clearObservedLiveTurnsForTest();
+  const passiveLiveThread = "agy-passive-live-cross-boundary";
+  const passiveLiveBase = [
+    { id: "u1", type: "userMessage", sentAtMs: 10_000, content: [{ type: "text", text: "派发双子代理" }] },
+    { id: "sub-a", type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", startedAtMs: 15_000, completedAtMs: 28_000 },
+    { id: "sub-b", type: "collabAgentToolCall", tool: "spawn_agent", status: "inProgress", startedAtMs: 15_200 },
+    {
+      id: "w0-final",
+      type: "agentMessage",
+      status: "completed",
+      phase: "final_answer",
+      waveCompleted: true,
+      waveDurationMs: 20_000,
+      sentAtMs: 29_000,
+      text: "首波已派发。",
+    },
+  ];
+  // Wave 0 落定封口
+  viewProjectors.projectTurnsToTranscript(
+    [{ id: "t-pl", status: "completed", turnStartedAtMs: 10_000, turnCompletedAtMs: 30_000, items: structuredClone(passiveLiveBase) }],
+    { backend: "antigravity", threadId: passiveLiveThread, threadRunning: false, nowMs: 31_000 },
+  );
+  // Wave 1 实时被动唤醒：原轮启动的 sub-b 仍在运行，Wave 1 内输出的进度 w1-prog 应实时折叠进 Wave 1 过程组，且不回弹 Wave 0
+  const passiveLiveWave1 = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-pl",
+        status: "completed",
+        turnStartedAtMs: 10_000,
+        turnCompletedAtMs: 30_000,
+        items: [
+          ...structuredClone(passiveLiveBase),
+          { id: "w1-prog", type: "agentMessage", status: "inProgress", startedAtMs: 65_000, text: "收到 A 报告，继续等 B…" },
+        ],
+      },
+    ],
+    {
+      backend: "antigravity",
+      threadId: passiveLiveThread,
+      threadRunning: true,
+      passiveActiveTurnId: "t-pl",
+      passiveStartedAtMs: 60_000,
+      nowMs: 66_000,
+    },
+  );
+  assert.deepEqual(
+    passiveLiveWave1.filter(it => it.role === "assistant").map(it => it.id),
+    ["w0-final"],
+    "实时被动唤醒等待跨边界原轮任务 sub-b 时，w1-prog 应折叠在次波活动组内，仅 w0-final 保留在组外",
+  );
+  // 冷重载同轮（sub-b 于 120_000 完成，w1-final 于 125_000 落定）：w1-prog 同样折叠，仅保留 w0-final 与 w1-final
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  const passiveColdCross = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-pl",
+        status: "completed",
+        turnStartedAtMs: 10_000,
+        turnCompletedAtMs: 30_000,
+        items: [
+          passiveLiveBase[0],
+          passiveLiveBase[1],
+          { ...passiveLiveBase[2], status: "completed", completedAtMs: 120_000 },
+          passiveLiveBase[3],
+          {
+            id: "w1-prog",
+            type: "agentMessage",
+            status: "completed",
+            phase: "final_answer",
+            waveCompleted: true,
+            sentAtMs: 65_000,
+            text: "收到 A 报告，继续等 B…",
+          },
+          { id: "w1-final", type: "agentMessage", status: "completed", phase: "final_answer", waveCompleted: true, sentAtMs: 125_000, text: "AB 均已完成。" },
+        ],
+      },
+    ],
+    { backend: "antigravity", threadId: passiveLiveThread, threadRunning: false },
+  );
+  assert.deepEqual(
+    passiveColdCross.filter(it => it.role === "assistant").map(it => it.id),
+    ["w0-final", "w1-final"],
+    "冷重载时跨边界存活任务 sub-b 亦应折掉 Wave 1 等待进度 w1-prog",
+  );
+
+  // 6) 已结束轮次在 turnCompletedAtMs 前落定的无标记终答后紧跟晚于 turnCompletedAtMs 的尾随命令（复现 b8a496f9）不得丢失唯一主回复
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  const postTurnToolTurn = {
+    id: "agy-post-turn-tool",
+    status: "completed",
+    turnStartedAtMs: 100_000,
+    turnCompletedAtMs: 220_000,
+    items: [
+      { id: "u1", type: "userMessage", sentAtMs: 100_000, content: [{ type: "text", text: "拆分提交" }] },
+      { id: "c1", type: "commandExecution", command: "git commit", status: "completed", startedAtMs: 150_000, completedAtMs: 205_000 },
+      { id: "m-prog", type: "agentMessage", status: "completed", sentAtMs: 180_000, text: "正在核对格式化" },
+      {
+        id: "m-final",
+        type: "agentMessage",
+        status: "completed",
+        startedAtMs: 215_000,
+        sentAtMs: 215_000,
+        completedAtMs: 220_000,
+        text: "已完成 5 个独立提交。",
+      },
+      { id: "c-late", type: "commandExecution", command: "Start-Process", status: "completed", startedAtMs: 222_900, completedAtMs: 222_900 },
+    ],
+  };
+  const postTurnToolOut = viewProjectors.projectTurnsToTranscript([postTurnToolTurn], {
+    backend: "antigravity",
+    threadId: "agy-post-turn-tool-thread",
+    threadRunning: false,
+  });
+  assert.deepEqual(
+    postTurnToolOut.filter(it => it.role === "assistant").map(it => it.id),
+    ["m-final"],
+    "已结束轮次尾随晚于 turnCompletedAtMs 的命令不得吞没原轮终答 m-final",
+  );
+
+  // 7) 同轮前序局部 interrupted 等待进度在后续恢复产出正式答复时应折叠，不经 closedByDirectReply 误裂波
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  const interruptedProgTurn = {
+    id: "agy-interrupted-mid-prog",
+    status: "completed",
+    turnStartedAtMs: 10_000,
+    turnCompletedAtMs: 90_000,
+    items: [
+      { id: "u1", type: "userMessage", sentAtMs: 10_000, content: [{ type: "text", text: "运行校验" }] },
+      { id: "c1", type: "commandExecution", command: "npm test", status: "completed", startedAtMs: 15_000, completedAtMs: 60_000 },
+      { id: "m-int", type: "agentMessage", status: "interrupted", startedAtMs: 30_000, sentAtMs: 30_000, text: "测试仍在跑…" },
+      { id: "m-ok", type: "agentMessage", status: "completed", startedAtMs: 70_000, sentAtMs: 70_000, text: "测试全部通过。" },
+    ],
+  };
+  const interruptedProgOut = viewProjectors.projectTurnsToTranscript([interruptedProgTurn], {
+    backend: "antigravity",
+    threadId: "agy-interrupted-mid-thread",
+    threadRunning: false,
+  });
+  assert.equal(interruptedProgOut.filter(it => it.role === "activity" && it.activityShowSummary).length, 1);
+  assert.deepEqual(
+    interruptedProgOut.filter(it => it.role === "assistant").map(it => it.id),
+    ["m-ok"],
+    "同轮前序局部 interrupted 等待进度应折入单一过程组，仅保留最终答复 m-ok",
+  );
 });

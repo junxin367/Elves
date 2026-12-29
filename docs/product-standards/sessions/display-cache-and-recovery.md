@@ -51,7 +51,7 @@ Codex 引导消息及其本地成功副本按原生顺序展示。本地副本�
 
 同一轮次内发生多响应波次续跑时（包括 Antigravity 主轮自然收尾后由后台命令/子代理/计时器触发被动唤醒续跑、Codex `turn/steer` 同轮引导追问与多段 `final_answer` 或尾随 `delivery: "async"` 后台通知、Claude 同轮 `end_turn` 后经 Stop Hook 等事件接续再答），按响应波次边界分段投影：已完结的前序波次保留各自折叠的「用时」过程分组与分组外的独立主回复（保留复制操作栏，且在后续波次流式执行期间不缩回折叠组），最新活跃波次仅按本波次状态独立计时；单步携带工具调用的中间过程说明（`commentary`）仍归入所属波次的折叠过程组，整轮已编辑文件汇总卡与按轮分支入口锚定于轮次末尾。
 
-Antigravity 在同一段执行中等待非守护命令、子代理（`spawn_agent`）或工作流（`run_workflow`）期间也可能产生中间进度回复（运行中可尚无 `phase`/`waveCompleted` 标记，或仍处于 `inProgress` 流式输出；转录回填后也可能带 `final_answer`/`waveCompleted`）。有任务时间证据表明回复发出时任务尚未结束，且当前波次仍在执行或同段已有后续正式答复时，该进度保留在「用时」内，不单独显示复制和时间，也不得被封口为独立波次边界。`schedule` 定时巡检与 `isDaemon` 守护命令期间的状态汇报不参与此折叠；跨用户输入、明确的后台续跑通知或原轮结束边界（`turnCompletedAtMs`）时重置分段（不得跨边界折叠前波答复，但后续被动唤醒波次内部按同规则折叠）；运行中后继消息仍处于无 `phase`/`waveCompleted` 的流式 `inProgress` 阶段时，不得经直接回复规则提前切分并封口前一条消息；已结束执行的最后答复、时间证据不足的独立回复仍按原规则显示。
+Antigravity 在同一段执行中等待非守护命令、子代理（`spawn_agent`）或工作流（`run_workflow`）期间也可能产生中间进度回复（运行中可尚无 `phase`/`waveCompleted` 标记，或仍处于 `inProgress` 流式输出；转录回填后也可能带 `final_answer`/`waveCompleted`）。有任务时间证据表明回复发出时任务尚未结束，且当前波次仍在执行或同段已有后续正式答复时，该进度保留在「用时」内，不单独显示复制和时间，也不得被封口为独立波次边界。服务端实时 ACP 投影、本地转录解析与托管回填须对显式 `IsDaemon: true` 守护命令统一写入公开字段 `commandExecution.isDaemon: true`，确保 `schedule` 定时巡检与 `isDaemon` 守护命令期间的状态汇报不参与此折叠；跨用户输入、明确的后台续跑通知、已封口前波主回复或原轮结束边界（`turnCompletedAtMs`）时重置待折进度（绝不跨边界或逆转已封口波次折叠前波终答，但跨过原轮结束/后台续跑边界仍存活的原轮并发任务窗口在后续被动唤醒波次内部继续生效；已结束轮次在 `turnCompletedAtMs` 前落定的终答后仅跟晚于 `turnCompletedAtMs` 的尾随工具时按结束边界切波以保留终答）；运行中后继消息仍处于无 `phase`/`waveCompleted` 的流式 `inProgress` 阶段时，不得经直接回复规则提前切分并封口前一条消息；已结束执行的最后答复、时间证据不足的独立回复仍按原规则显示。
 
 分页补回输入与发送成功副本的接替遵循[会话操作回执的归属](messaging.md#会话操作回执的归属)。`remoteHistoryContext` 只排除分页定位，不排除真实用户消息的身份去重；主会话和侧边会话共用 `sent-display.js`，分页锚点仍由 `history.js` 单独计算。
 

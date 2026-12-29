@@ -139,11 +139,17 @@ function isAntigravityWaitingTaskItem(item: ThreadTurnItem): boolean {
   return false;
 }
 
-// AGY 在命令、子代理或工作流还没结束时也会产生中间进度回复（运行中通常不带 phase/waveCompleted，
+// AGY 在命令、子代理或工作流还没结束时也会产生中间进度回复（运行中可尚无 phase/waveCompleted，
 // 转录回填后可能带 final_answer/waveCompleted）。只在同一段执行内用原生起止时间确认重叠，不匹配文案；
-// 跨用户输入、后台续跑通知或原轮结束边界重置分段（不跨边界折叠前波答复，但被动唤醒波次内部同样生效），
+// 跨用户输入、后台续跑通知或原轮结束边界重置 pending（绝不跨边界折叠前波答复，但跨边界仍存活的原轮任务区间保留供被动唤醒波次使用）；
+// 已锁存入 waveLifecycleModel 水位表的主回复边界（sealedBoundaries）永不降级折叠，守住链式被动唤醒 G(settled -> G settled)；
 // 已结束执行的最后答复仍保留独立展示与复制栏。
-export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: boolean, passiveRunning = false): ThreadTurnRecord {
+export function projectAntigravityTaskProgress(
+  turn: ThreadTurnRecord,
+  running: boolean,
+  passiveRunning = false,
+  sealedBoundaries?: ReadonlyMap<string, SealedWaveBoundary> | null,
+): ThreadTurnRecord {
   const items = turn.items;
   if (!items?.length) return turn;
   let result: ThreadTurnItem[] | undefined;
@@ -159,26 +165,34 @@ export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: 
     result[pending] = { ...items[pending]!, phase: "commentary", waveCompleted: false, waveDurationMs: undefined, agyTaskProgress: true };
     pending = -1;
   };
-  for (const [index, item] of items.entries()) {
-    if (isExplicitWaveStartItem(item)) {
-      pending = -1;
+  const resetSegmentOnBoundary = (boundaryTs: number, preserveSurvivingTask: boolean) => {
+    pending = -1;
+    const keepActive = preserveSurvivingTask && (boundaryTs > 0 ? activeUntil > boundaryTs : activeUntil === Infinity);
+    if (!keepActive) {
       activeFrom = 0;
       activeUntil = 0;
-      if (item.type === "backgroundTaskContinuation") inPassiveSegment = true;
+    }
+  };
+  for (const [index, item] of items.entries()) {
+    const itemTs = readNonNegMs(item.sentAtMs) ?? readNonNegMs(item.startedAtMs);
+    if (isExplicitWaveStartItem(item)) {
+      if (item.type === "backgroundTaskContinuation") {
+        inPassiveSegment = true;
+        resetSegmentOnBoundary(itemTs ?? turnCompletedAtMs ?? 0, true);
+      } else {
+        resetSegmentOnBoundary(0, false);
+      }
       continue;
     }
-    const itemTs = readNonNegMs(item.sentAtMs) ?? readNonNegMs(item.startedAtMs);
     if (!crossedTurnCompleted && turnCompletedAtMs && itemTs && itemTs > turnCompletedAtMs) {
       crossedTurnCompleted = true;
       inPassiveSegment = true;
-      pending = -1;
-      activeFrom = 0;
-      activeUntil = 0;
+      resetSegmentOnBoundary(turnCompletedAtMs, true);
     }
     const segmentRunning = running || (passiveRunning && inPassiveSegment);
     if (isAntigravityWaitingTaskItem(item)) {
       const start = readNonNegMs(item.startedAtMs);
-      const live = segmentRunning && (item.status === "inProgress" || item.status === "running");
+      const live = (running || passiveRunning) && (item.status === "inProgress" || item.status === "running");
       const end = readNonNegMs(item.completedAtMs) ?? (live ? Infinity : 0);
       if (start && start < end) {
         if (activeUntil > 0 && start <= activeUntil) {
@@ -192,7 +206,14 @@ export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: 
       continue;
     }
     if (!isAgentMsgType(item.type) || item.delivery === "async" || item.requestUserInputAsync != null || item.phase === "commentary") continue;
-    const statusOk = item.status === "completed" || (segmentRunning && item.status === "inProgress");
+    // 已进入权威封口水位的主回复边界永不降级折叠为等待进度，防止链式多波次被动唤醒（Wave 1 -> Wave 2）或同毫秒唤醒击穿 G(settled -> G settled)。
+    if (item.id && sealedBoundaries?.get(item.id)?.isReplyBoundary === true) {
+      foldPending();
+      pending = -1;
+      if (!running && passiveRunning) inPassiveSegment = true;
+      continue;
+    }
+    const statusOk = item.status === "completed" || item.status === "interrupted" || (segmentRunning && item.status === "inProgress");
     if (!statusOk || !item.text?.trim()) continue;
     foldPending();
     if (itemTs && activeFrom <= itemTs && itemTs < activeUntil) pending = index;
@@ -235,6 +256,31 @@ function hasSubsequentDirectReply(tail: readonly IndexedTurnItem[], deps: TurnWa
     }
   }
   return false;
+}
+
+function isCompletedTurnBoundaryBeforePostTurnTail(
+  raw: ThreadTurnItem,
+  tail: readonly IndexedTurnItem[],
+  turn: ThreadTurnRecord,
+  turnStatus: string,
+  deps: TurnWaveProjectorDeps,
+): boolean {
+  if (turnStatus !== "completed" || raw.status !== "completed") return false;
+  const turnCompletedAtMs = readNonNegMs(turn.turnCompletedAtMs);
+  if (!turnCompletedAtMs) return false;
+  const rec = raw as Record<string, unknown>;
+  const rawTs = readNonNegMs(rec.completedAtMs) ?? readNonNegMs(rec.sentAtMs) ?? readNonNegMs(rec.startedAtMs);
+  if (!rawTs || rawTs > turnCompletedAtMs) return false;
+  let hasPostTurnWork = false;
+  for (const entry of tail) {
+    const cand = entry.raw;
+    if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(cand.type) || cand.type === "error" || deps.isWaitSubagentItem(cand)) continue;
+    const cRec = cand as Record<string, unknown>;
+    const candTs = readNonNegMs(cRec.startedAtMs) ?? readNonNegMs(cRec.sentAtMs) ?? readNonNegMs(cRec.completedAtMs);
+    if (!candTs || candTs <= turnCompletedAtMs) return false;
+    hasPostTurnWork = true;
+  }
+  return hasPostTurnWork;
 }
 
 function splitCoarseSegmentByClosedReplies(
@@ -284,9 +330,11 @@ function splitCoarseSegmentByClosedReplies(
       rec.phase === "final_answer" && (turnStatus !== "interrupted" || hasSubsequentVisibleReply) && (hasSubsequentExecution || passiveWakingAfterWave);
     // 修复诱因 ③A：AGY 主轮已完成（turnStatus==="completed"）后被动唤醒首帧到达（尚无新 item 或旧快照暂缺 waveCompleted）时，切出空的新波次保护首波不回弹。
     const closedByCompletedTurnBeforePassive = passiveWakingAfterWave && (raw.status === "completed" || turnStatus === "completed");
+    // 已结束轮次在 turnCompletedAtMs 前落定的无标记终答后紧跟全部晚于 turnCompletedAtMs 的尾随步骤时，按原轮结束边界切波，防止尾随越界工具吞掉本轮唯一主回复。
+    const closedByTurnCompletedBoundary = isCompletedTurnBoundaryBeforePostTurnTail(raw, tail, params.turn, turnStatus, deps);
     const closedByDirectReply = (raw.status === "completed" || !turnRunning) && hasSubsequentDirectReply(tail, deps, turnRunning);
 
-    if (closedByBackend || closedByFinalPhase || closedByCompletedTurnBeforePassive || closedByDirectReply) {
+    if (closedByBackend || closedByFinalPhase || closedByCompletedTurnBeforePassive || closedByTurnCompletedBoundary || closedByDirectReply) {
       result.push(segment.slice(subStart, i + 1));
       subStart = i + 1;
     }

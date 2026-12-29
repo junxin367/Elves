@@ -1147,6 +1147,11 @@ test("AGY 并发子代理流式等待进度：未标 phase/waveCompleted 时零�
   let snap = env.project("P1: 等待进度流式起字", mon);
   assert.equal(snap.acts.length, 1);
   assert.equal(snap.acts[0].activityRunning, true);
+  assert.deepEqual(
+    snap.projected.filter(it => it.role === "assistant").map(it => it.id),
+    [],
+    "P1: 子代理运行期间流式等待进度 m-p1 应折入活动组，不得弹出为外部主回复",
+  );
 
   env.bridge.receive({
     method: "item/updated",
@@ -1168,6 +1173,11 @@ test("AGY 并发子代理流式等待进度：未标 phase/waveCompleted 时零�
   snap = env.project("P2: 第 2 条等待进度起字", mon);
   assert.equal(snap.acts.length, 1, "连续等待进度不得拆分出多条用时活动组");
   assert.equal(snap.acts[0].activityRunning, true);
+  assert.deepEqual(
+    snap.projected.filter(it => it.role === "assistant").map(it => it.id),
+    [],
+    "P2: 连续等待进度 m-p1/m-p2 在子代理未结束前均不得弹出为主回复",
+  );
   assert.equal(waveLifecycle.readTurnWaveWatermarks("agy-wait-progress-mbt", "t-prog")?.size ?? 0, 0);
 
   env.bridge.receive({
@@ -1217,4 +1227,94 @@ test("AGY 并发子代理流式等待进度：未标 phase/waveCompleted 时零�
   assert.equal(mon.violations.length, 0, `等待进度全链路不得触发 LTL 违例：\n${JSON.stringify(mon.violations, null, 2)}`);
   assert.equal(snap.acts.length, 1, "终态收口必须仅有 1 个折叠用时组");
   assert.equal(snap.acts[0].activityCollapsible, true);
+  assert.deepEqual(
+    snap.projected.filter(it => it.role === "assistant").map(it => it.id),
+    ["m-final"],
+    "P3: 终态收口仅保留真正最终答复 m-final",
+  );
+});
+
+test("AGY 链式多波次被动唤醒不击穿已封口水位，且 waveLifecycleModel 拒绝封口 agyTaskProgress 尾项", () => {
+  // 1) waveLifecycleModel.resolveWaveLifecycleDecision：末项为 agyTaskProgress 时严禁写入封口水位（覆盖故障 F）
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  const decision = waveLifecycle.resolveWaveLifecycleDecision({
+    threadId: "agy-wm-guard-thread",
+    turn: { id: "t-wm-guard", status: "interrupted", turnCompletedAtMs: 50_000, items: [] },
+    turnStatus: "interrupted",
+    wasTurnObservedLive: true,
+    isLastWave: true,
+    waveRunning: false,
+    waveStatus: "interrupted",
+    waveEntriesRaw: [{ id: "m-prog-only", type: "agentMessage", status: "completed", phase: "commentary", agyTaskProgress: true, text: "等待任务" }],
+    finalItem: null,
+    finalPhase: undefined,
+    candidateDurationMs: 12_000,
+  });
+  assert.equal(decision.sealedBoundary, null, "agyTaskProgress 尾项不得生成封口边界");
+  assert.equal(waveLifecycle.readTurnWaveWatermarks("agy-wm-guard-thread", "t-wm-guard")?.size ?? 0, 0, "agyTaskProgress 尾项不得写入 turnWaveWatermarks");
+
+  // 2) 链式被动唤醒：Wave 0 结束 -> Wave 1 派发 sub-2 并输出 w1-m 后自然收尾封口 -> Wave 2 唤醒首帧不得回弹 Wave 1
+  waveLifecycle.clearAllWaveWatermarksForTest();
+  viewProjectors.clearObservedLiveTurnsForTest();
+  const mon = createActivityLtlMonitor();
+  const tid = "agy-chained-passive-mbt";
+  const chainedTurn = {
+    id: "t-chain",
+    status: "completed",
+    turnStartedAtMs: 10_000,
+    turnCompletedAtMs: 20_000,
+    items: [
+      { id: "u1", type: "userMessage", sentAtMs: 10_000, content: [{ type: "text", text: "任务" }] },
+      {
+        id: "w0-m",
+        type: "agentMessage",
+        status: "completed",
+        phase: "final_answer",
+        waveCompleted: true,
+        waveDurationMs: 10_000,
+        sentAtMs: 19_000,
+        text: "W0终答",
+      },
+      { id: "sub-2", type: "collabAgentToolCall", tool: "spawn_agent", status: "inProgress", startedAtMs: 35_000 },
+      {
+        id: "w1-m",
+        type: "agentMessage",
+        status: "completed",
+        phase: "final_answer",
+        waveCompleted: true,
+        waveDurationMs: 10_000,
+        sentAtMs: 40_000,
+        text: "W1阶段报告",
+      },
+    ],
+  };
+  const settledProj = viewProjectors.projectTurnsToTranscript([chainedTurn], {
+    backend: "antigravity",
+    threadId: tid,
+    threadRunning: false,
+    nowMs: 41_000,
+  });
+  const settledActs = mon.step("W1 settled", settledProj);
+  assert.equal(settledActs.at(-1)?.activityRunning, false);
+  assert.equal(settledActs.at(-1)?.activityCollapsible, true);
+  assert.deepEqual(
+    settledProj.filter(it => it.role === "assistant").map(it => it.id),
+    ["w0-m", "w1-m"],
+  );
+
+  const wakeProj = viewProjectors.projectTurnsToTranscript([chainedTurn], {
+    backend: "antigravity",
+    threadId: tid,
+    threadRunning: true,
+    passiveActiveTurnId: "t-chain",
+    passiveStartedAtMs: 80_000,
+    nowMs: 81_000,
+  });
+  mon.step("W2 wake", wakeProj);
+  assert.equal(mon.violations.length, 0, `链式被动唤醒严禁击穿 G(settled -> G settled)：\n${JSON.stringify(mon.violations, null, 2)}`);
+  assert.deepEqual(
+    wakeProj.filter(it => it.role === "assistant").map(it => it.id),
+    ["w0-m", "w1-m"],
+    "Wave 2 唤醒首帧必须完整保留已封口的 w0-m 与 w1-m",
+  );
 });

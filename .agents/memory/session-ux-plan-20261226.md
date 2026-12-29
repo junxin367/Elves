@@ -1,6 +1,6 @@
 ---
 name: session-ux-plan-20261226
-description: 会话体验（卡顿、跳动、反复退化）规划，由新会话（用户用 agy 的 Gemini neon xhigh）按拆分后的执行提示词分阶段开发；附真实录制、测量方法和踩过的坑；阶段 0、0.5、0.6、1（33751c900）已提交；12-28 阶段 1 独立审核查出 7 处补修（`执行/阶段1-补修.md` + 5 份原型补丁），并入正在推进的阶段 2 合并后一起完成与验收
+description: 会话体验（卡顿、跳动、反复退化）规划，由新会话（用户用 agy 的 Gemini neon xhigh）按拆分后的执行提示词分阶段开发；附真实录制、测量方法和踩过的坑；阶段 0、0.5、0.6、1（33751c900）、2+阶段1补修（0a16d78d6）已提交；12-28 新增阶段 3.1（`执行/阶段3.1.md` + 原型补丁）根治三端收尾临界点 activity-group 状态扑动并补强 watch.mjs 已执行历史会话流式回放与 HUD LTL 告警
 metadata:
   node_type: memory
   type: project
@@ -45,57 +45,25 @@ metadata:
 
 **阶段 3.5 = OPT-042**（12-26 并入，文件 `执行/阶段3.5.md`，旧的单独提示词已停用）：7 个时间窗口改为阶段 3 删 4 个、3.5 删 2 个（只服务手机收放），`WHEEL_CONTINUITY_WINDOW_MS` 是规范写明的 250ms 滚轮规则，保留（原来误列进要删的）。`AGENTS.md` 临时占用约定顺延到 3.5 验收后删。叠层后正文区底边伸到输入框下面，E2b、E6、E10 要换成以输入区顶边为参照；OPT-042 的 7 个脚本在阶段 3 之后要先修（只许改装组件、模拟滚动、读内部状态三类），`--source` 模式仍可用，原型模式只能在 `874bb0375` 上跑。
 
-**阶段 0 验收（12-26 17:20）：不通过，返工 7 处**，清单在 `执行/阶段0-返工.md`，由原会话 `ebb8b127`（记录在本发行版 `~/.gemini/antigravity-cli/brain/`，用户给的编号，可读）做。主体合格（录制真实、旧提交好坏分得清、连跑 5 次一致、布局测试 12/12），主因是“什么都没测到也算通过”：把正文藏起来 E1/E2a/E2b/E13 全过，点击失效 E7/E8 也过。以后每次复核先跑 `实测脚本/break-check.mjs`（四种破坏必须全部报错，约 2 分钟）。
+**阶段 0～2 已闭环阶段经验沉淀**（阶段 0、0.5、0.6、1 `33751c900`、2+阶段1补修 `0a16d78d6` 均已提交）：
+- **测量防假绿**：每次复核先跑 `实测脚本/break-check.mjs`（全部破坏必须报错）；比例型指标必须查分母（渐显包裹层未拆曾把节点分母撑大 5 倍致 E12 假过）；最近看过的会话隐藏留在 `.conversation-pane` 内，脚本数行须用 `checkVisibility({ visibilityProperty: true })` 排除；给列表加 `translate` 会撑高 `scrollHeight` 被贴底抵消，自造破坏须先逐帧确认画面真变了。
+- **多时机与全链路验收**：不只测 3 秒短命令线性回放，须覆盖退出重开、断线、编辑重发、>30s 命令、>40 条长轮次、切走切回、切后台、缩放与 20 种上翻（`user-scroll.mjs`、`after-switch.mjs`、`phone-cost.mjs`、`no-loss.mjs`、`restart-steer.mjs`）；不能把“Elves 退出/断线”当成“Claude/Codex CLI 已退出”。
+- **真实延迟与环境基准**：人为加延迟前先在真实环境量（真实读历史 7～12ms，后端保留最近 1,024 条推送按序号补发；后端真耗时看 `performance.getEntriesByType("resource")` 的 `responseStart - requestStart`）；测帧率时机器严禁同时跑编译、门禁或 git 扫描（会低 6～8 FPS）。
+- **并行提效与验收模型**：各组交活前自己跑 `check-arch-ratchets.mjs`（`ratchets.mjs` 并行约 1 分钟）和 `tests.mjs 对比`；合回前同时派 `Gemini Carbon (High)`（只读代码，要求边查边写防推理超时）与 `Gemini Neon (XHigh)`（动手实测），`TypeName: "self"`，放连跑和测帧率之前。
+- **阶段 1 补修关键约束（已随 `0a16d78d6` 合入）**：G1 左键按住正文暂停跟随（起选探针排除 `<a href>`）；G2 `streamPacerStore.ts` `displayedLength < 0` 按 `seedIfNew: true` 续接；G3 首波无步骤常驻“已处理/用时”摘要行、`.commentary` 与主回复字号边距统一、用户消息上方统一 24px；M1～M4 隐藏侧边/子智能体 `hidden contain-layout` 并按 `contentVisible` 冻结保活槽、`replayHeldDeltas` 过滤编辑驱逐轮次、沿祖先链累乘不透明度 `< 0.95`。
 
-**阶段 0 当前状态（12-26 20:10）**：19:20 我判为通过，用户 19:30 自己提交了 `962fbb1b5`（未推送）；20:05 查出判早了，要做第二次返工 10 处（T10 是 20:25 补的 4 处小漏洞），清单 `执行/阶段0-返工2.md`，启动语“请阅读 docs/待跟进/attachments/会话体验/执行/阶段0-返工2.md，按它做阶段 0 第二次返工”。最急的是 T1：检查脚本入库后，改到 Claude/AGY/Codex 后端代码的提交全被钩子拦住（`--staged --only E20` 只导出部分目录，缺 `scripts/hidden-process.mjs`），修法一行、已验证。另有“不闪烁没有任何检查在管”（我列检查项时漏的），新加 E23。`break-check.mjs` 现在 9 种，后 5 种（nohook、err、blink、flash、jump）在第二次返工做完前会漏报，属正常。第一次返工单里 E12“66 倍”是我写错：55 倍由录制的 116 批决定。提交钩子首次 112～121 秒，已到 2 分钟上限。
-**状态（12-26 23:20）**：阶段 0 第二次返工我已验收通过（未提交，等用户提交）；遗留 5 处小修 G1～G5 写在 `阶段0.5.md` 第 0 节，开工先补，用 `break-check.mjs gap`、`stale` 验。用户已同意“停止时没生效的引导退回排队区、标已暂停”；提交钩子上限放宽到 3 分钟；0.6 只修真实发生过的 R1～R5、用例 7 条，R6～R10 只登记。节奏：0.5 提交后直接开 0.6，0.6 做完我验一次。
+**阶段 2（含阶段 1 补修）已合回提交 `0a16d78d6`；12-28 新增阶段 3.1（`执行/阶段3.1.md`，原型补丁 `复现/阶段3.1-活动组单调状态机与回放监测-原型.patch`）**：
+- 用户在阶段 1 编译版实机使用中发现收尾临界点 `details.activity-group` 状态扑动（`已处理(open=true) → 用时(open=false) → 已处理(open=true)`）并质询 Debug 回放为何漏检。
+- 四层取证证实三端诱因均存在：① Claude 双通道 `tempo=idle, turn.status=unknown` 未决瞬态抢跑假折叠 + 滞后 `/api/read/history` `inProgress` 覆盖已完成 `unknown` 轮次；② Codex/三端 `final_answer` 后同轮继续调工具（本机真实 DB 近 200 轮中占 24%～25.5%）在次波文字产出前 `closedByFinalPhase` 拒绝拆波致 `finalMessageIndex` 回退 `-1`；③ AGY/Codex `mergeItemProjection` 漏保 `phase`/`waveCompleted`/`waveDurationMs`、被动唤醒 `passiveActiveTurnId` 先于新步骤到达、`withExclusiveRead` 取锁后才采 `statusRev`。
+- Debug（OPT-043）漏检四因：只播 6 份单波次线性 `echo` 录制不支持回放本地 `session-store.db` 已执行复杂会话；`syncMockTurn` 0ms 同步抹平在途读取竞态；HUD 无活动组单调性告警且 `e2b`/`gap-shift` 在 `open` 切换改变上方相邻元素类型时 `ref=null` 跳过；无 `4x` 快进档难盯完 60s 末秒。
+- 原型踩坑必记：Codex 首字 `delta` 即带 `phase: "final_answer"` 且 `status: "inProgress"`，`SealedWaveBoundary` 必须区分前序活动组封口与 `replyCompleted`（未完成前 `restoreSealedReplyMetadata` 严禁把 `inProgress` 改成 `completed`，否则打断 `StreamPacer` 在 `E2b② codex-steps` 结束帧上跳 `442px`）。阶段 3.1 与阶段 3（`engines/virtual/`）核心滚动模块不重叠，可先做也可紧随阶段 3 做。
+- **用户补充真实案例 `codex 01a2bc3a-5dbd-7cb3-a570-4028f9798c39`（单轮 58 条，图 1 `5分47秒` 正常 → 图 2 `5分48秒` 折叠正常 → 图 3 `5分51秒` 前 3 段过程说明逃逸到 `用时` 上方裸露且中间工具消失）**：
+  - 双重根因：① `turn/completed` 因 `messageEditHistory: true` 标 `stale` 触发 `/api/read/history`，`crates/elves-harness/src/codex/reads.rs:279-307` 按 `HISTORY_ITEM_PAGE_LIMIT = 40` 截尾页 40 条，且 `prepend_visible_context` 把前半轮 3 条 `phase == "commentary"` 剥离前序工具打上 `remoteHistoryContext: true` 拼在头部；② 前端 `conversationController.ts::mergeHistoryItemsWithLive` 漏迁移旧基线 `history.ts:957-977` 分页前缀保留，丢弃内存完整前序工具，再被 `turnWaveProjector.ts` 在 `historyGap` 处劈出无标题不可折叠的 `.activity-continuation` 孤儿组。
+  - Debug 漏检深层原因与通用升级（用户拍板并入阶段 3.1，当前另一会话正在做阶段 3，阶段 3 完成后紧接做阶段 3.1）：① 仅在 `#[cfg(feature = "debug-edition")]` 下新增 `crates/elves-harness/src/debug_flight_recorder.rs` 拦截三端唯一汇流口 `channels::publish_event` 与 `http_api::execute_read_value`，在 `~/.elves-debug/flight-records/` 记录原样 SSE + `/api/read/*` 请求响应与耗时（正式版 `default = []` 物理剔除零代码零开销，硬拒 `.elves` 与 `wsl-cc-us`）；② `watch.mjs`（`--from-flight` / `--audit` / `--session` / `--real-backend`）与 `E28` 统一启用 5 条与具体 bug 无关的通用不变量（U1 任意块掉字、U2 任意稳定块间距/样式跳变、U3 跨折叠容器逃逸与无点击重开、U4 页面异常、U5 流式终态 === `Page.reload` 冷重载 1:1 块结构同构对账），可自动抓出未预见的新型渲染/补读故障。
 
-**阶段 0.6 发送与引导整条链路（12-26 21:00 新增，排在 0.5 之后、1 之前，文件 `执行/阶段0.6.md`）；22:50 按用户纠正重写：先修“确认到底”（R1～R10，规则 2.1 的四种结局，F1～F15“失败一次”用例），再修显示（P1～P12）；AGY 3 项复现用例和原型补丁在 `attachments/会话体验/复现/`（改前全部不通过、原型全部通过），`steering_consecutive_pending_steers…` 在 962fbb1b5 上本来就不通过**：起因是用户截图（WSL AGY 会话中 19:21 那条引导停在最底部）。根因：发出前读原生记录超过 350ms（`budget_exhausted`）就没有起点，`register_steering_promotion` 直接返回，没人负责归位；374 次引导里 3 次。真实 CLI 走全链路又查出 P1～P12：Claude 每条消息先画到最上面（`sent-display.ts:27` 用空的主面板轮次表算成第 0 位，只补 turnId 不够）；Codex 每轮结束时 `turn/completed` 只带摘要被当成完整列表，提问和过程闪没约 0.05 秒；Codex 引导后停止消息丢失、Claude 停止后仍接着执行；Codex/Claude 引导被接收后 2～3 秒读历史里没有它；用时显示 1 秒。统一规则：状态（排队、待生效、已生效、没生效就停了）、轮次、时间只由后端给，前端只画。默认：停止时没生效的退回排队区标“已暂停”（已告诉用户，等其反对才改）。UI-039 并入。验收脚本 `实测脚本/steer-chain.mjs`（真实 CLI，约 2 分钟，`--read` 可离线重判），改前数据在 `录制/改前/`。
-**验收同时派两个子代理，模型不同**（用户 12-26 定，`执行/复核.md` 第 1、2 节）：Gemini Carbon (High) 只读代码，Gemini Neon (XHigh) 动手实测（用户说 Neon 执行更快）；一个用不了就由另一个顶替，两份都要做完。原因是实测过的：只读代码的一次就看出了 T1，跑命令的验收三轮都没发现；但只读的 16 条里 6 条不成立，要动手分清。规则一多又只能读，它会一直想不交卷（10.7 万推理 token、两次超时没写出结论），所以必须要求“边查边写进文件”。
-自己造破坏方式时，先逐帧确认它真的作用到了画面：给消息列表加 `translate` 会撑大 `scrollHeight`，页面跟到底部后正好抵消，看起来像检查漏报，其实画面没动。
-
-**阶段 0 用时 4 小时 20 分的构成**：写代码约 67 分钟，至少一个后台命令在跑的时间 184 分钟；20 连跑做了两轮共 78 分钟，第二轮是因为合回后又改了代码、而我写的规则是“改了代码之前的结果就作废”。已改成“先快后慢、连跑只做一轮、只重跑受影响的”，后面阶段的 20 连跑降到 5～8 次。
-
-**并行**：规则和派发模板在 `执行/并行.md`（agy 用 `invoke_subagent`，参数 `Prompt/Role/TypeName`，`research` 是只读）。分组：0.5 前后端两组；1 分解析、出字、滚动、标签页四组；2 分订阅、缓存编译两组；3 库自带与精简自研两条路线同时试、只留一条；3.5 脚本、测试两组加协调者写布局；4 三组。整机同时开的浏览器不超过 16 个（开到约 32 个报 `ERR_NO_BUFFER_SPACE`），子代理跑检查用 `--jobs 3`。提交钩子实测 112 秒，离 120 秒只剩 8 秒，新检查必须共用已有回放；并发提到 12 只省 15 秒且出字延迟虚高，不可取。
-
-实施记录从规划文档拆到 `attachments/会话体验/实施记录.md`，防止规划文档超过 agy 一次能读的长度。
-
-**agy 子代理指定模型（12-26 在 Windows agy 1.6.4 实测）**：`invoke_subagent` 的 `Model` 填显示名 `Gemini Carbon (High)`、`Gemini Neon (XHigh)`（不是 `gemini-4-carbon-high`），Claude 模型不在可选值里、填了会报参数错误，`TypeName` 填 `self`；默认 `inherit`，工具说明要求“用户明确要求才换模型”，所以提示词里必须写明是用户要求的。验收放在连跑和测帧率之前，修完问题不用重跑最慢的部分。
-
-**阶段 0.6 验收（12-27）：不通过，返工 16 条**，文件 `执行/阶段0.6-返工.md`（改动未提交，都在主工作区，基线 `cf6d8987c`；启动语“请完整阅读 docs/待跟进/2026-12-26-会话体验修复-执行提示词.md，执行阶段 0.6 返工”）。原来“引导一直没生效”已修好。最严重的新问题：Claude 执行中引导后退出 Elves 再打开，这条被退回排队区，CLI 却照样执行。根因是把“Elves 断线、退出、重启”当成“CLI 已退出”，而 Claude 宿主和 Codex 私有 app-server 本来就在 Elves 退出后继续跑（用户要求）；0.6 的执行文件是我写的，没写明这一点。验收方法上的教训：
-- 要测“换一种时机”：退出重开、断线、编辑重发、隔几小时再发、超过 30 秒的命令、超过 40 条的长轮次；`steer-chain.mjs` 只有 3 秒的命令，全部通过也说明不了这些。新脚本 `restart-steer.mjs`、`steer-more.mjs burst|long`、`gap-time.mjs`。
-- Rust 要跑整个模块（`antigravity::`、`claude codex`，`--test-threads=3`，两路并行约 3 分钟）；执行方只跑定向测试，漏掉 1 项不通过。
-- 验收工具：`ratchets.mjs`（门禁并行，约 1 分钟）、`hook-sim.mjs`（临时暂存区模拟提交，不动真正的暂存区）、`snapshot.mjs`（返工开工时存一份未提交改动）。
-- 让隔离上下文的 sonnet 子代理核对返工文件里引用的代码位置，很值：查出我漏列的 5 处同类判断，其中一处最关键。
-- 用户随后问“0.5 也一起检查了吧”，其实没有按 0.5 的验收表单独查，当场补查：除“执行中停止”外都通过。查出写到一半的回答会消失：Claude 停止后闪没 0.16 秒，Codex 停止后不再回来、刷新或换设备打开时前半段要等写完才补齐（Codex 主会话后端没攒正在写的正文），并进返工 T16。脚本 `stream-real.mjs`（真实 CLI，编号段落逐帧核对）。教训：连着两个阶段一起验时，逐个对照各自的验收表，没单独查的要主动说。
-- 最近看过的会话会隐藏着留在同一个 `.conversation-pane` 里，脚本数行时要用 `checkVisibility({ visibilityProperty: true })` 排除，否则会把上一个会话的内容算进来。
-
-**阶段 0.6 返工验收（12-27，会话 fbee6b98）：通过，可以提交；下一个是阶段 1**。T1～T16 都做到，真实 CLI 14 次加 AGY 编辑重发 1 次全部符合。另查出三处，写进 `执行/阶段1.md` 第 0 节（1-A、1-B、1-C），原型补丁在 `复现/`，不再单开返工：Codex 写到一半刷新、读历史比推送慢时一跳一跳；命令大量输出时后端整段复制；命令大量输出时页面只剩每秒约 9 帧（以前就有，1 MB 卡 6～11 秒，按帧合并推送后 0 帧超过 50 毫秒）。新检查项 E25、E26。启动语“请完整阅读 docs/待跟进/2026-12-26-会话体验修复-执行提示词.md，执行阶段 1”。教训：
-- **回放里人为加的条件，先在真实环境量一遍再下结论**。我差点把 1-A 报成“必须先修”：回放给读历史加了 150 毫秒以上延迟，真实只有 7～12 毫秒；回放断线没模拟后端补发（真实后端留最近 1,024 条推送，重连按序号补），误以为短暂断线也会停住。
-- 网页读历史走推送连接（`remote/rpcResult`），刷新后头一次走普通请求；要模拟延迟，两条路都要加。桌面客户端刷新后 10 秒收不到推送（OPT-045），要测网页的情况得先去掉 `window.SharedWorker`。
-- 页面里用 `fetch` 计时，量到的包含页面自己卡住的时间；后端真正的响应时间看 `performance.getEntriesByType("resource")` 的 `responseStart - requestStart`。
-- 体验检查以前没有命令输出、刷新页面这两种场景；查新问题时先想“哪些真实场景没有检查在管”。
-
-**阶段 1 中途验收（12-27，会话 44460640，停在 D7）：D7 同意，整体不通过，返工 12 处（F1～F12）**，文件 `执行/阶段1-返工.md`，改动在 `.worktrees/experience` 未提交。五份原型补丁在 `复现/`，合起来跑过完整检查，95 项通过、E15 改好后单独复跑通过（E20 副本测不到）；F3、F4、F6～F11 没有原型。验收脚本 `user-scroll.mjs`（20 种上翻）、`after-switch.mjs`（切走再切回等 8 种）、`phone-cost.mjs`（手机级帧率分项）。教训：
-- **99 项检查全绿仍有 10 处新退化**：检查只测“一直看着、用滚轮和触摸”。以后验收必测切走再切回、切后台、窗口缩放、各种上翻方式，并自己跑手机级帧率，不等执行方最后才测。
-- **量比例的检查要看分母**：渐显包裹层没拆，把最终节点数撑大 5 倍，E12 假通过。
-- **我定的口径也会错**：E3 从“满 12 个字”开始算上色快慢，量的其实是出字速度（函数名要等 `(` 出来才有颜色）；我连续猜错两次原因（关键词没写完、机器忙），打出逐行明细才看清。下结论前先把原始数据打出来。
-- **给对方的原型要用同一套脚本自测**：上翻补丁第一版修好 11 种、又弄坏 2 种（惯性状态原来靠监听反复重建顺带清掉）。
-- 平滑出字后手机要撑得住，靠四件事：尾部只追加不重写、渐显播完就拆、慢设备按实测耗时隔开更新（收尾 8 帧不隔开）、Codex 增量每 100 毫秒提交一次。
-- 测帧率时不能同时跑别的命令，连 `git apply --check`、编译分析都会让数低 6～8 帧。
-
-**提速分析（12-27，用户嫌并行太慢，按执行会话记录统计）**：阶段 1 到 07:48（PST）共 354 分钟，四组同时写只占 110，合并后主会话一个人收尾 122，停下来等答复 112（其中约 103 是我在做中途验收），开工 10。阶段 0 和 0.6 返工共 530 分钟，第一遍共 560 分钟。并行时模型出字速度不变（167 对 165 字符/秒），前端构建 28→36 秒，所以错开跑命令几乎没用，加组也没用。用户 12-27 已同意，并已写进提示词：
-- 我在开工前写好验收脚本，各组交活前先跑（阶段 1 的 12 处里 9 处能被 `after-switch`、`user-scroll`、`phone-cost` 直接测出）；
-- 执行方提问时先答问题，验收结果随后再给；它等答复时先派子代理验收；
-- 各组交活前自己跑架构门禁和 `tests.mjs 对比`（原来 `并行.md` 禁止，两轮都在合并后才发现超标，第一遍修了 38 分钟）；子代理留到联调通过再结束，跨组问题退回对应的组；
-- 阶段 2 把 2-2（草稿）单独拆组：`WorkspaceRootApp.tsx` 里 2-1 约 117 行、2-2 约 81 行，相距 6 行以内的只有 5 行；阶段 3 的两路对比可在阶段 2 期间另开会话先做；
-- D7 放宽：检查脚本只是操作方式写错时可自己改、事后汇报，判断和上限不放。
-- 用户同时定：阶段 1 返工后**不单独验收**，先提交，再做阶段 2，做完两个阶段由我一起验收。在原会话还是新会话做阶段 2，由用户发消息时定（我建议夜里离开时直接发在原会话）。
-**How to apply:** 验收时两个阶段的分界是阶段 1 的提交；先跑 `no-loss.mjs`（新写，12 种，当前产物全部符合）、`after-switch.mjs`、`user-scroll.mjs`、`phone-cost.mjs`，再查脚本以外的场景。阶段 3 的两路对比是否提前做，用户还没定。
-
-**阶段 1 提交后独立审核（12-28，审核 `33751c900` + Carbon 会话 `b3759322` + 用户补充间距移位问题，期间阶段 2 会话 `3204df81` 已并行开工）：主体达标，审核不通过（`REWORK_REQUIRED`），7 处补修写在 `执行/阶段1-补修.md`**，不暂停阶段 2，由阶段 2 会话在 a/b/c 三组合并后、派验收子代理前一并补完。五份原型补丁均已在 `a5e6d4785` 干净副本验证并导出到 `复现/`（`划词停住-原型.patch`、`出字进度-原型.patch`、`后台侧边与旧轮次增量-原型.patch`、`会话间距统一-原型.patch`、`阶段1补修-检查加固-原型.patch`），除 `VirtualizedTranscript.tsx` 一处因阶段 2 重构虚拟器驱动需手工合入外，其余 20 个文件在合并后的 `.worktrees/experience` 上均可直接 `git apply`：
-- **G1 输出时划词 62% 选不中（新脚本 `select-text.mjs` + `E5` 扩充）**：Chromium 在按下到首次移动间只要页面滚过就作废整次拖选；工程取舍定为“左键按住正文暂停跟随且未上滚前不闪回底按钮，松手未选中则立即恢复跟随，选中则留在原处点回底继续”；起选探针注意排除 `<a href>` 超链接（否则触发浏览器链接拖拽而非选字）。
-- **G2 停止后 0.1s 补读历史仍标“正在写”致整段清空重打（新脚本 `stop-late.mjs`）**：`streamPacerStore.ts` 检测到曾跟踪的条目进度被清空（`displayedLength < 0`）时按 `seedIfNew: true` 续接。
-- **G3 用户要求会话内容间距统一、换容器不移位（新脚本 `gap-shift.mjs` + `E2b②` 中途检查）**：首波无步骤也常驻“已处理/用时”摘要行（含 Claude 结束前 `unknown` 态），留白归属内容块自身，`.commentary` 与最终回答字号边距完全统一，用户消息上方无论 `turnId` 是否拆分统一留 24px（消除引导结束后拆轮 24px 跳动）；采样器须识别 `[data-role="turn-end-note"]`（“已停止”高 20px），避免误判为相邻行移位。
-- **M1～M4（与 Carbon 审查对齐）**：隐藏侧边/子智能体标签改 `hidden contain-layout` 退出排版并按 `contentVisible`（滑出动画期间仍为 `true`）冻结 `KeepAliveTranscriptSlot`（新脚本 `side-live.mjs`）；`replayHeldDeltas` 过滤 `isTurnIdEvictedByEdit`；`e10.mjs` 加总新增节点与中间帧前置校验；`probe.mjs`/`e27.mjs`/`after-switch.mjs`/`side-live.mjs` 改为沿祖先链累乘有效不透明度 `< 0.95`。
-- 另：`0.2.2` 版本号升级使架构门禁新增 21 处“0.2.2 前删除”历史兼容到期项（非阶段 1 引入）；手机空载帧率留待阶段 2 合并完成后空闲机器统一测。
+**12-29 用户确认收编关联待跟进单据与文件/变更标签页流式掉帧盲区，新增阶段 3.6（`执行/阶段3.6.md`）、阶段 3.7（`执行/阶段3.7.md`）并扩容阶段 4（`执行/阶段4.md`）**：
+- 后续总执行顺序：`阶段 3（5142b5e2e 已提交）` → `阶段 3.1 + 返工（e92f2609c 已提交）` → `阶段 3.5（OPT-042）` → `阶段 3.6（新增，含 UI-043 流式表格防闪）` → `阶段 3.7（新增）` → `阶段 4（扩容收官，验收后删 AGENTS.md 临时占用段，后续可独立做 OPT-048 双端侧边宿主分离）`。
+- **阶段 3.6（3 个零重叠并行组 + 新检查 `E29` + 扩展 `E21`）**：① 组 a：`OPT-047` 围栏代码块顶栏「复制」左侧加单块「换行」按钮（同时覆盖 `CodeBlockView`/`WorkerDocument` 与列表嵌套 `HtmlBlockView`，类名进 `FILE_DOC_ALLOWED_INTERNAL_CLASSES` 与 `STREAM_FADE_SKIP_SELECTOR`，流式切换触发 `nonAbsorbingResizeToken` 防底部空白） + `UI-043` 流式复杂表格防闪烁（裁剪单元格起始纯 `| **`、未收到真实闭合反引号前挂起隐式文件链接防 `.js→.jso→.json` `<code>⇄<a>` 乒乓、表头预补全复用同一 `TableMarkdownBlock` ID 零换壳、`streamingActive && committedRows.length >= 1` 期间含行间空窗用 CSSOM `<colgroup>` + `table-layout:fixed` 锁住已提交行列宽并在流结束归还 `auto` 保冷重载 `0px` 同构、`derive.mjs` 表格流式细切片与 `watch.mjs` 开启 `workspacePathsExist:true`）；② 组 b：`UI-042①`（`prosemirror-prompt.js::syncDomSelectionToView` 保留 `anchorNode/focusNode` 反向选区修好 `Shift+←`）、`UI-040`（单层 `.composer-context` 融合目标条、5 态 `target` 靶心图标、编辑弹窗移除回执解锁并将 `.goal-edit-status` 移入字数左侧同行零额外占高）、`TOKEN-004`（连续 `N=3` 步缺配对计时才隐藏底栏实时速度）、`UI-039`/`UI-016`/`UI-017` 主会话控制；③ 组 c：`UI-042②③`（侧边 `/` 菜单共享加载 Skill + 消费 `consumePendingSlashPromptOptimizationText` 防 `syncView` 自取消）、`UI-017` 侧边 `fastMode`、`UI-041`（`!shell.parentElement?.closest("[inert]")` + `touchstart` 缓存零回流修手机 MD/Diff 顶栏死锁）、`UI-009`（目录标签页右键菜单）。
+- **阶段 3.7（3 个零重叠并行组 + 新检查 `E32` + 扩容 `fps.mjs` 4 项重负载流式场景与 `watch.mjs`）**：根治原先 `输出中开关标签页` 只测 3 行空文件列表及首次/二次打开文件与变更掉帧盲区：① 组 a：新建全站唯一 `shikiHighlightCache.ts`（`<=12 MiB` LRU，供单文件 `createFileCodeHighlightDriver` 与阶段 4 `CodePreBucketsView` 同源复用）、`useTextIndex` `<128 KiB` 行索引 LRU、放开只读 `fileDocument` 定态 Markdown 快照缓存与 `document.worker.ts` 4 槽 LRU；② 组 b：`ChangesListView` 接入 `@tanstack/react-virtual`（带 `initialRect` 兼容 Node 单测）、`pierreDiff.ts` 传入 `cacheKeyPrefix` 打通 `@pierre/diffs` `WorkerPoolManager.diffCache` 并建 `pierreDiffCache.ts`、消除 `DiffDetailView` 未搜时双倍 `buildPierreUnifiedDiffView`、空闲预热 `prewarmPierrePoolOnIdle()`；③ 组 c：`readerStageMachine.ts` 解耦空壳挂载与异步非空重载荷分帧挂载、`KeepAliveContentTabSlot` 去掉冲突 `.flex` 真正 `display:none` 退出布局树并保 `scrollTop`、`readerLiveRefresh` 推栏 260ms 避让且忽略纯文本 `claude/history/updated` 冲刷 + `E32`（150 项变更 + 1,500 行 Diff + 2,000 行代码 + 40 KiB MD 流式首开/关签二次重开/多保活隐藏展开）。
+- **阶段 4 扩容（4 个零重叠并行组 + 新检查 `E19,E30,E31`）**：① 组 a（`4-1`）：会话正文定态闭合代码块 `CodePreBucketsView` 直接复用阶段 3.7 `shikiHighlightCache.ts`（总内存增量 `<=30MB`），无损保留阶段 3.6 单块换行状态，手机快滚 `>=27 FPS`；② 组 b（`4-2` + `OPT-045`）：弱网断线 1s 平滑补出 + 修复 `events-worker.js`/`events-client.js` 刷新页面旧 `SharedWorker("elves-events-v4")` 不回应卡 10s 问题（刷新就绪 `<=500ms`）；③ 组 c（`OPT-031`）：编辑区选择/粘贴/拖拽图片转码迁入 `image.worker.ts`（流式贴图零 `>50ms` 长任务）；④ 组 d（`OPT-032` + `4-5`）：长会话展示缓存 `recovery-store.js` 跳过未变轮次并推迟切出落盘至新会话首屏后（切离 ≥2MB 长会话阻塞 `<=8ms`），扩充 `crates/elves-harness/src/send_timing.rs` `frame_metrics` 严格白名单上报真机帧率；⑤ 协调者（`4-6`）：基于真机数据输出 AGY/Claude 增量推送与 `OPT-028`（流式 Markdown 独立 Worker）两项技术裁决表。
+- 纯后端单据 `AGY-017`、`AGY-018` 保持在前端主线之外（随 `OPT-046` 或独立后端会话并行处理）。
