@@ -1110,3 +1110,111 @@ test("阶段 3.1 返工回归（R1/R2/R3/R4/R5①/R6）：飞行记录过滤销�
   ].join("\n");
   assert.throws(() => synthesizeStreamFromCodexRolloutJsonl(escapedRollout), /wsl-cc-us/, "R6: JSON Unicode 转义后的 wsl-cc-us rollout 也必须在解析后拦截");
 });
+
+test("AGY 并发子代理流式等待进度：未标 phase/waveCompleted 时零误封口且与冷重载同构", async () => {
+  const env = await createHarnessTestEnv("agy-wait-progress-mbt", "antigravity");
+  const mon = createActivityLtlMonitor();
+
+  env.bridge.receive({
+    method: "turn/started",
+    params: { threadId: "agy-wait-progress-mbt", turnId: "t-prog", startedAtMs: 100_000, turn: { id: "t-prog", status: "inProgress", items: [] } },
+  });
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "u1", type: "userMessage", sentAtMs: 100_000, content: [{ type: "text", text: "派发子代理" }] },
+    },
+  });
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "sub-1", type: "collabAgentToolCall", tool: "spawn_agent", status: "inProgress", startedAtMs: 105_000 },
+    },
+  });
+  env.advance(10_000);
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "m-p1", type: "agentMessage", status: "inProgress", startedAtMs: 115_000, text: "子代理仍在执行。" },
+    },
+  });
+  let snap = env.project("P1: 等待进度流式起字", mon);
+  assert.equal(snap.acts.length, 1);
+  assert.equal(snap.acts[0].activityRunning, true);
+
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "m-p1", type: "agentMessage", status: "completed", startedAtMs: 115_000, sentAtMs: 115_000, text: "子代理仍在执行。" },
+    },
+  });
+  env.advance(5_000);
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "m-p2", type: "agentMessage", status: "inProgress", startedAtMs: 120_000, text: "收到第一份子代理报告。" },
+    },
+  });
+  snap = env.project("P2: 第 2 条等待进度起字", mon);
+  assert.equal(snap.acts.length, 1, "连续等待进度不得拆分出多条用时活动组");
+  assert.equal(snap.acts[0].activityRunning, true);
+  assert.equal(waveLifecycle.readTurnWaveWatermarks("agy-wait-progress-mbt", "t-prog")?.size ?? 0, 0);
+
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "m-p2", type: "agentMessage", status: "completed", startedAtMs: 120_000, sentAtMs: 120_000, text: "收到第一份子代理报告。" },
+    },
+  });
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: { id: "sub-1", type: "collabAgentToolCall", tool: "spawn_agent", status: "completed", startedAtMs: 105_000, completedAtMs: 130_000 },
+    },
+  });
+  env.advance(15_000);
+  env.bridge.receive({
+    method: "item/updated",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      item: {
+        id: "m-final",
+        type: "agentMessage",
+        status: "completed",
+        phase: "final_answer",
+        waveCompleted: true,
+        startedAtMs: 135_000,
+        sentAtMs: 135_000,
+        text: "全部完成。",
+      },
+    },
+  });
+  env.bridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId: "agy-wait-progress-mbt",
+      turnId: "t-prog",
+      completedAtMs: 136_000,
+      turn: { id: "t-prog", status: "completed", durationMs: 36_000, items: [] },
+    },
+  });
+  snap = env.project("P3: 终态收口", mon);
+  assert.equal(mon.violations.length, 0, `等待进度全链路不得触发 LTL 违例：\n${JSON.stringify(mon.violations, null, 2)}`);
+  assert.equal(snap.acts.length, 1, "终态收口必须仅有 1 个折叠用时组");
+  assert.equal(snap.acts[0].activityCollapsible, true);
+});

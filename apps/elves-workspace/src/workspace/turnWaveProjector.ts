@@ -130,15 +130,29 @@ function isExplicitWaveStartItem(raw: ThreadTurnItem): boolean {
   return false;
 }
 
-// AGY 在命令或子代理还没结束时也会把等待进度记成 final_answer。只在同一段执行内用
-// 原生起止时间确认重叠，不匹配文案；独立续跑、用户追问和已结束轮次的末条答复仍可复制。
-export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: boolean): ThreadTurnRecord {
+function isAntigravityWaitingTaskItem(item: ThreadTurnItem): boolean {
+  // 用户要求（2026-12-29）：等待非守护命令、spawn_agent 子代理或 run_workflow 后台工作流期间的进度汇报归入当前过程组；
+  // schedule 定时巡检与 isDaemon 守护进程期间的状态回报仍保留为独立答复，不得误折入过程组。
+  if (item.type === "commandExecution") return item.isDaemon !== true;
+  if (item.type === "collabAgentToolCall") return item.tool === "spawn_agent";
+  if (item.type === "dynamicToolCall") return item.tool === "run_workflow";
+  return false;
+}
+
+// AGY 在命令、子代理或工作流还没结束时也会产生中间进度回复（运行中通常不带 phase/waveCompleted，
+// 转录回填后可能带 final_answer/waveCompleted）。只在同一段执行内用原生起止时间确认重叠，不匹配文案；
+// 跨用户输入、后台续跑通知或原轮结束边界重置分段（不跨边界折叠前波答复，但被动唤醒波次内部同样生效），
+// 已结束执行的最后答复仍保留独立展示与复制栏。
+export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: boolean, passiveRunning = false): ThreadTurnRecord {
   const items = turn.items;
   if (!items?.length) return turn;
   let result: ThreadTurnItem[] | undefined;
   let activeFrom = 0;
   let activeUntil = 0;
   let pending = -1;
+  let inPassiveSegment = false;
+  let crossedTurnCompleted = false;
+  const turnCompletedAtMs = readNonNegMs(turn.turnCompletedAtMs);
   const foldPending = () => {
     if (pending < 0) return;
     result ??= items.slice();
@@ -148,48 +162,76 @@ export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: 
   for (const [index, item] of items.entries()) {
     if (isExplicitWaveStartItem(item)) {
       pending = -1;
+      activeFrom = 0;
       activeUntil = 0;
+      if (item.type === "backgroundTaskContinuation") inPassiveSegment = true;
       continue;
     }
-    if (item.type === "commandExecution" || (item.type === "collabAgentToolCall" && item.tool === "spawn_agent")) {
+    const itemTs = readNonNegMs(item.sentAtMs) ?? readNonNegMs(item.startedAtMs);
+    if (!crossedTurnCompleted && turnCompletedAtMs && itemTs && itemTs > turnCompletedAtMs) {
+      crossedTurnCompleted = true;
+      inPassiveSegment = true;
+      pending = -1;
+      activeFrom = 0;
+      activeUntil = 0;
+    }
+    const segmentRunning = running || (passiveRunning && inPassiveSegment);
+    if (isAntigravityWaitingTaskItem(item)) {
       const start = readNonNegMs(item.startedAtMs);
-      const live = running && (item.status === "inProgress" || item.status === "running");
+      const live = segmentRunning && (item.status === "inProgress" || item.status === "running");
       const end = readNonNegMs(item.completedAtMs) ?? (live ? Infinity : 0);
-      if (start && start < end && end > activeUntil && item.isDaemon !== true) {
-        activeFrom = start;
-        activeUntil = end;
+      if (start && start < end) {
+        if (activeUntil > 0 && start <= activeUntil) {
+          activeFrom = activeFrom > 0 ? Math.min(activeFrom, start) : start;
+          activeUntil = Math.max(activeUntil, end);
+        } else if (end > activeUntil) {
+          activeFrom = start;
+          activeUntil = end;
+        }
       }
       continue;
     }
     if (!isAgentMsgType(item.type) || item.delivery === "async" || item.requestUserInputAsync != null || item.phase === "commentary") continue;
-    if (item.status !== "completed" || !item.text?.trim() || !(item.waveCompleted === true || item.phase === "final_answer")) continue;
-    const at = readNonNegMs(item.sentAtMs) ?? readNonNegMs(item.startedAtMs);
-    if (turn.turnCompletedAtMs && at && at > turn.turnCompletedAtMs) break;
+    const statusOk = item.status === "completed" || (segmentRunning && item.status === "inProgress");
+    if (!statusOk || !item.text?.trim()) continue;
     foldPending();
-    if (at && activeFrom <= at && at < activeUntil) pending = index;
+    if (itemTs && activeFrom <= itemTs && itemTs < activeUntil) pending = index;
   }
-  if (running) foldPending();
+  if (running || (passiveRunning && inPassiveSegment)) foldPending();
   return result ? { ...turn, items: result } : turn;
 }
 
-function hasInterveningToolOrSubagent(tail: readonly IndexedTurnItem[], deps: TurnWaveProjectorDeps, turnRunning: boolean): boolean {
+function hasSubsequentDirectReply(tail: readonly IndexedTurnItem[], deps: TurnWaveProjectorDeps, turnRunning: boolean): boolean {
   for (const entry of tail) {
     const candidate = entry.raw;
     const rec = candidate as Record<string, unknown>;
     if (
       (isAgentMsgType(candidate.type) || candidate.type === "plan") &&
       rec.phase !== "commentary" &&
+      candidate.agyTaskProgress !== true &&
       !deps.isDuplicateAgyErrorMessage(candidate) &&
       Boolean(deps.visibleAgentText(candidate, turnRunning))
     ) {
-      return false;
+      // 运行中后继消息仍为无 phase/waveCompleted 的非 async 流式文本时，可能紧随新工具转为 commentary，
+      // 不得此时经 closedByDirectReply 提前切分并触发 waveLifecycleModel 永久封口前一条消息。
+      if (
+        turnRunning &&
+        candidate.type !== "plan" &&
+        candidate.status === "inProgress" &&
+        rec.phase !== "final_answer" &&
+        rec.waveCompleted !== true &&
+        rec.delivery !== "async"
+      ) {
+        return false;
+      }
+      return true;
     }
     if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(candidate.type) || candidate.type === "error" || candidate.type === "reasoning") {
       continue;
     }
     if (deps.isWaitSubagentItem(candidate)) continue;
     if (deps.projectActivityStep(candidate, 0) !== null || deps.projectSubagentInfo(candidate, false) !== null) {
-      return true;
+      return false;
     }
   }
   return false;
@@ -229,7 +271,10 @@ function splitCoarseSegmentByClosedReplies(
 
     const hasSubsequentVisibleReply = tail.some(
       t =>
-        (isAgentMsgType(t.raw.type) || t.raw.type === "plan") && !deps.isDuplicateAgyErrorMessage(t.raw) && Boolean(deps.visibleAgentText(t.raw, turnRunning)),
+        (isAgentMsgType(t.raw.type) || t.raw.type === "plan") &&
+        t.raw.agyTaskProgress !== true &&
+        !deps.isDuplicateAgyErrorMessage(t.raw) &&
+        Boolean(deps.visibleAgentText(t.raw, turnRunning)),
     );
 
     const closedByBackend = rec.waveCompleted === true && (turnStatus !== "interrupted" || hasSubsequentExecution || hasSubsequentVisibleReply);
@@ -239,8 +284,7 @@ function splitCoarseSegmentByClosedReplies(
       rec.phase === "final_answer" && (turnStatus !== "interrupted" || hasSubsequentVisibleReply) && (hasSubsequentExecution || passiveWakingAfterWave);
     // 修复诱因 ③A：AGY 主轮已完成（turnStatus==="completed"）后被动唤醒首帧到达（尚无新 item 或旧快照暂缺 waveCompleted）时，切出空的新波次保护首波不回弹。
     const closedByCompletedTurnBeforePassive = passiveWakingAfterWave && (raw.status === "completed" || turnStatus === "completed");
-    const closedByDirectReply =
-      (raw.status === "completed" || !turnRunning) && hasSubsequentVisibleReply && !hasInterveningToolOrSubagent(tail, deps, turnRunning);
+    const closedByDirectReply = (raw.status === "completed" || !turnRunning) && hasSubsequentDirectReply(tail, deps, turnRunning);
 
     if (closedByBackend || closedByFinalPhase || closedByCompletedTurnBeforePassive || closedByDirectReply) {
       result.push(segment.slice(subStart, i + 1));

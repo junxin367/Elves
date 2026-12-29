@@ -3377,13 +3377,27 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     // 按 6072e9be6 恢复（LP-0265 / LP-0138）：旧位置 assets/harness/features/conversation/transcript-events.js:86-210；
     // 投影前幂等执行 enrichTurnTranscriptEvents，确保 Claude 首次模型变更位于问题前、Claude/AGY 压缩严格按原生锚点定位、终态轮次结算未完成压缩。
     const enrichedTurn = protocolEnrichTurnTranscriptEvents(turnList[turnIndex]!, options?.transcriptEvents ?? new Map()) as ThreadTurnRecord;
-    // 先识别等待进度：即使后台续跑通知本身不展示，也不能跨过它折叠上一段正式答复。
+    const turnStatus = readTurnStatusString(enrichedTurn.status);
+    const isLastRealTurn = turnIndex === lastRealTurnIndex;
+    // 用户要求兼容 Antigravity 原生异步唤醒（主 session/prompt 返回后由后台任务/子代理唤醒续跑）：
+    // 后端保留末轮原终态，经 Conversation::view 与 thread/status/changed 下发权威 passiveActiveTurnId / passiveStartedAtMs；
+    // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。（LP-0565 按 6072e9be6 恢复）
+    const isCompactionLocked = options?.compacting === true || options?.forkGate?.compacting === true || options?.retryGate?.compacting === true;
+    const effectiveViewKind = readNonEmptyString(options?.viewKind) ?? readNonEmptyString(options?.forkGate?.thread?.viewKind);
+    const effectivePaneMode = readNonEmptyString(options?.paneMode);
+    const passiveAgyRunning =
+      isLastRealTurn &&
+      options?.backend === "antigravity" &&
+      effectiveViewKind !== "subagent" &&
+      effectivePaneMode !== "subagent" &&
+      Boolean(options?.passiveActiveTurnId && options.passiveActiveTurnId === enrichedTurn.id) &&
+      options?.threadRunning === true &&
+      turnStatus !== "inProgress" &&
+      !isCompactionLocked;
+    // 先识别等待进度：即使后台续跑通知本身不展示，也不能跨过它折叠上一段正式答复；同步透传 passiveAgyRunning 以覆盖被动唤醒波次内的实时等待进度。
     const turn = filterVisibleTaskTurn(
       options?.backend === "antigravity"
-        ? projectAntigravityTaskProgress(
-            enrichedTurn,
-            turnIndex === lastRealTurnIndex && readTurnStatusString(enrichedTurn.status) === "inProgress" && options.threadRunning !== false,
-          )
+        ? projectAntigravityTaskProgress(enrichedTurn, isLastRealTurn && turnStatus === "inProgress" && options.threadRunning !== false, passiveAgyRunning)
         : enrichedTurn,
     );
     const turnStartItemCount = items.length;
@@ -3392,8 +3406,6 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     const rawItems = (turn.items ?? []).filter((raw): raw is ThreadTurnItem =>
       Boolean(raw && (raw.remotePendingInput !== true || raw.remoteConfirmedInput === true)),
     );
-    const turnStatus = readTurnStatusString(turn.status);
-    const isLastRealTurn = turnIndex === lastRealTurnIndex;
     // 阶段 0.6-6：Claude 待生效引导作为最后一轮（带 pendingSteering: true）时，直接渲染在正文最底部与“正在思考”之上，
     // 保持前序真实运行轮持续展示进行中步骤并由底部承接单一 pending-thinking 指示器。
     if (trailingPendingSteeringIndices.has(turnIndex)) {
@@ -3414,21 +3426,6 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       }
       continue;
     }
-    // 用户要求兼容 Antigravity 原生异步唤醒（主 session/prompt 返回后由后台任务/子代理唤醒续跑）：
-    // 后端保留末轮原终态，经 Conversation::view 与 thread/status/changed 下发权威 passiveActiveTurnId / passiveStartedAtMs；
-    // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。（LP-0565 按 6072e9be6 恢复）
-    const isCompactionLocked = options?.compacting === true || options?.forkGate?.compacting === true || options?.retryGate?.compacting === true;
-    const effectiveViewKind = readNonEmptyString(options?.viewKind) ?? readNonEmptyString(options?.forkGate?.thread?.viewKind);
-    const effectivePaneMode = readNonEmptyString(options?.paneMode);
-    const passiveAgyRunning =
-      isLastRealTurn &&
-      options?.backend === "antigravity" &&
-      effectiveViewKind !== "subagent" &&
-      effectivePaneMode !== "subagent" &&
-      Boolean(options?.passiveActiveTurnId && options.passiveActiveTurnId === turn.id) &&
-      options?.threadRunning === true &&
-      turnStatus !== "inProgress" &&
-      !isCompactionLocked;
     const isMainSubagentSurface =
       effectivePaneMode !== "subagent" && effectivePaneMode !== "side" && effectiveViewKind !== "subagent" && effectiveViewKind !== "side";
     const subagentsDisabled = isMainSubagentSurface && options?.subagentsEnabled === false;
