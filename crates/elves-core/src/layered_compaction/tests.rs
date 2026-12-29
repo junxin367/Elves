@@ -698,18 +698,6 @@ fn synthetic_remote_compaction_writes_plain_text_and_reads_legacy_base64() {
         .expect("v2 plain-text compaction should be readable");
     assert!(restored.contains("中文摘要"));
     assert!(restored.contains("带换行与\"引号\""));
-
-    // TODO(0.3.7): 兼容期结束后连同该断言一并删除。
-    let legacy = json!({
-        "type": "compaction",
-        "encrypted_content": format!(
-            "{REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX}{}",
-            URL_SAFE_NO_PAD.encode("LEGACY SUMMARY".as_bytes())
-        )
-    });
-    let restored_legacy = synthetic_remote_compaction_history_text(&legacy)
-        .expect("v1 base64 compaction should stay readable");
-    assert!(restored_legacy.contains("LEGACY SUMMARY"));
 }
 
 #[test]
@@ -2289,22 +2277,6 @@ fn claude_prefill_pause_depends_on_restored_tail_side() {
     assert!(!local_compaction_requires_real_user(
         &assistant_request,
         "deepseek-v4.1-flash"
-    ));
-    let legacy_v1_request = json!({
-        "model": "claude-sonnet-5",
-        "input": [
-            user_message("older"),
-            {
-                "type": "compaction",
-                "encrypted_content": format!(
-                    "{REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX}c3VtbWFyeQ"
-                )
-            }
-        ]
-    });
-    assert!(local_compaction_requires_real_user(
-        &legacy_v1_request,
-        "claude-sonnet-5"
     ));
 
     let user_request = json!({

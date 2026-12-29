@@ -59,7 +59,7 @@ const SYNC_PLAIN_FILES: &[&str] = &[CLAUDE_PUBLIC_MODEL_PRICES_FILE, WSL_ENVIRON
 
 /// 单向只读同步的状态目录白名单（目录内只拷普通非链接文件，先拷到临时目录再改名）。
 /// 每项均已确认新代码显示路径会读取且不含令牌、授权、设备标识或密钥：
-/// - `claude-session-turns`：`crates/elves-harness/src/claude_store.rs:29,296,345`、`turn_list.rs:89`、`crates/elves-session-store/src/legacy_import.rs:1-5`
+/// - `claude-session-turns`：`crates/elves-harness/src/claude_store.rs`、`crates/elves-session-store/src/incremental_sync.rs`
 /// - `antigravity-session-turns`：`crates/elves-harness/src/antigravity/mod.rs:60,1003,1260`、`turn_list.rs:89`、`storage_upgrade.rs:372`
 /// - `codex-session-fees`：`crates/elves-harness/src/session_metrics/fee_history.rs:476,498`
 /// - `antigravity-metrics`：`crates/elves-harness/src/antigravity/transcript_metrics.rs:603,675`

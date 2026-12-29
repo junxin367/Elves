@@ -707,100 +707,6 @@ impl HarnessController {
         Ok(value)
     }
 
-    /// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 当升级前的旧 Claude / Antigravity 会话首次访问规范化只读端点且尚未落入 `session-store.db` 时，
-    /// 按 `thread_id` 执行单飞（singleflight）去重，仅由首个请求从对应后端只读导出规范化快照并幂等导入
-    /// 全部 5 张表（含自动拆离大输出与 Token 历史账本），避免并发冷读重复反序列化几十 MB `{id}.json`；
-    /// 全程通过镜像代次水位保护，防止与并发保存或删除乱序覆盖、更不会复活已删除会话。
-    async fn ensure_session_store_imported(
-        &self,
-        action: &str,
-        thread_id: &str,
-    ) -> Result<(), ApiError> {
-        if self
-            .engines
-            .session_store()
-            .get_session_meta(thread_id.to_owned())
-            .await
-            .map_err(|error| session_store_read_error(action, thread_id, error))?
-            .is_some()
-        {
-            return Ok(());
-        }
-
-        let is_claude = claude::Claude::owns_id(thread_id);
-        let is_antigravity = !is_claude && antigravity::Antigravity::owns_id(thread_id);
-        if !is_claude && !is_antigravity {
-            return Ok(());
-        }
-
-        let _lease = self
-            .engines
-            .session_store()
-            .acquire_lazy_import_lease(thread_id)
-            .await;
-
-        // 单飞锁内二次检查：同会话并发首读的后续等待者在此直接命中并返回，避免重复反序列化旧侧文件。
-        if self
-            .engines
-            .session_store()
-            .get_session_meta(thread_id.to_owned())
-            .await
-            .map_err(|error| session_store_read_error(action, thread_id, error))?
-            .is_some()
-        {
-            return Ok(());
-        }
-
-        // 若导出期间恰好发生仅改标题等元数据镜像推进代次（导致首次 lazy_import_if_missing 返回 false 且库内仍空），
-        // 最多重读 1 次最新快照补齐导入；若会话已被删除则 export 返回 None，绝不复活已删会话。
-        for attempt in 0..2 {
-            let seen_generation = self
-                .engines
-                .session_store()
-                .current_mirror_generation(thread_id);
-
-            let exported = if is_claude {
-                self.engines
-                    .claude()
-                    .export_session_store_snapshot(thread_id)
-                    .await
-            } else {
-                self.engines
-                    .antigravity()
-                    .export_session_store_snapshot(thread_id)
-                    .await
-            };
-
-            let Some((meta, legacy_payload)) = exported else {
-                break;
-            };
-
-            let imported = self
-                .engines
-                .session_store()
-                .lazy_import_if_missing(seen_generation, meta, legacy_payload)
-                .await
-                .map_err(|error| session_store_read_error(action, thread_id, error))?;
-            if imported || attempt > 0 {
-                break;
-            }
-            if self
-                .engines
-                .session_store()
-                .get_session_meta(thread_id.to_owned())
-                .await
-                .map_err(|error| session_store_read_error(action, thread_id, error))?
-                .is_some()
-            {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// ARCH-R01：读取前比对所属后端当前内容代次与 `session_meta.content_generation`，
     /// 镜像落后时严格按「内存主数据 → 等待在途镜像（最多 2 秒）→ 返回带错误码的同步中失败」顺序处理，
     /// 绝不向只读端点返回过期旧内容。
@@ -820,8 +726,6 @@ impl HarnessController {
             .is_some_and(|mem| mem.has_unmirrored_turns);
 
         if expected_gen == 0 && !expected_deleted && !has_unmirrored_turns {
-            self.ensure_session_store_imported(action, thread_id)
-                .await?;
             return Ok(SessionStoreReadSource::Sqlite);
         }
 

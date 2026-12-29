@@ -23,7 +23,7 @@ const MAX_REMOTE_STAGED_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_REMOTE_STAGED_BATCH_BYTES: u64 = 200 * 1024 * 1024;
 // 512 个目录项，每条路径最多 4096 字节，再为 JSON 和大小字段留空间。这不是文件容量限制。
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-// 历史目录名保留兼容（见 elves-core legacy_migration），目录内按 sha256(device_id) 严格隔离本机与各远程设备。
+// 目录名沿用历史约定，目录内按 sha256(device_id) 严格隔离本机与各远程设备。
 const STAGED_ROOT: &str = "desktop-input-files";
 const PATH_BLOCK_PREFIX: &str = "\n\n附加的本地文件和文件夹：\n";
 

@@ -17,8 +17,6 @@
 //! 该转换只作用于 Responses 协议 SSE 文本（Chat/Anthropic 上游已在上层转换为 Responses SSE），
 //! 因此与上游协议无关。
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -80,12 +78,6 @@ const ANALYSIS_CLOSE_TAG: &str = "</analysis>";
 ///
 /// v2 直接存明文摘要：JSON 已能安全携带换行、引号和中文，Base64 只会让载荷膨胀约 1/3。
 const REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX: &str = "elves-compaction-v2:";
-
-/// 旧版 URL-safe Base64 载荷前缀，仅用于解码历史会话里已写入的 compaction。
-///
-/// v2 明文自 v0.1.3 起启用；因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，为保障旧版升级用户冷历史数据平滑只读迁入，兼容窗口顺延。
-/// 计划退役版本（用户要求）：在 v0.2.2 删除该 v1 Base64 兼容分支及对应解码依赖。
-const REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX: &str = "elves-compaction-v1:";
 
 /// 本地压缩结构化载荷：较早历史摘要 + 原始保留尾部。
 const LOCAL_COMPACTION_V3_STRUCTURED_PREFIX: &str = "elves-compaction-v3:";
@@ -1328,25 +1320,13 @@ fn effective_history_side(item: &Value) -> Option<EffectiveHistorySide> {
     }
 }
 
-/// 解出合成 compaction 的摘要正文：优先 v2 明文，其次回退 v1 Base64。
+/// 解出合成 compaction 的摘要正文（v2 明文；v1 Base64 兼容分支已按 v0.2.2 退役窗口移除）。
 fn synthetic_remote_compaction_summary(encrypted_content: &str) -> Option<String> {
-    if let Some(payload) = encrypted_content.strip_prefix(REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX) {
-        if payload.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES {
-            return None;
-        }
-        return Some(payload.to_string());
-    }
-    // 因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，为保障旧版升级用户冷历史数据平滑只读迁入，兼容窗口顺延；
-    // 计划退役版本（用户要求 v0.2.2）：到期删除该 v1 Base64 兼容分支。
-    let payload = encrypted_content.strip_prefix(REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX)?;
-    if payload.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES.saturating_mul(4) / 3 + 4 {
+    let payload = encrypted_content.strip_prefix(REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX)?;
+    if payload.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES {
         return None;
     }
-    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    if decoded.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
+    Some(payload.to_string())
 }
 
 #[derive(Debug, Clone, Copy, Default)]

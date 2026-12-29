@@ -265,35 +265,20 @@ pub(super) fn decode_cached_outcome(cached: &Value) -> Option<Value> {
 /// 构造 Antigravity 历史正文冷加载器（委托共享 `turn_list::SqliteTurnLoader`，保留归一化回调与 R25-Q1a 诊断字段）。
 pub(super) fn antigravity_turn_loader(
     session_id: String,
-    path: PathBuf,
     native_id: String,
     session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
 ) -> Arc<dyn crate::turn_cache::TurnLoader> {
     Arc::new(crate::turn_list::SqliteTurnLoader::new(
         session_id,
-        path,
         Arc::clone(session_store),
         Some(Box::new(move |turns| {
             let _ = normalize_loaded_turns(turns, &native_id);
         })),
-        Box::new(|kind, session_id, legacy_path, err| {
-            let file_name = legacy_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            // R25-Q1a：保留原有事件名与 path 字段，同时为旧 JSON 损坏/不可读诊断补充 sessionId 便于排查。
+        Box::new(|kind, session_id, err| {
             let (event, detail) = match kind {
                 crate::turn_list::TurnLoadDiagKind::SqliteUnreadable => (
                     "antigravity.turns.sqlite-unreadable",
                     json!({"sessionId": session_id, "error": err}),
-                ),
-                crate::turn_list::TurnLoadDiagKind::LegacyCorrupt => (
-                    "antigravity.turns.corrupt",
-                    json!({"sessionId": session_id, "path": file_name, "error": err}),
-                ),
-                crate::turn_list::TurnLoadDiagKind::LegacyUnreadable => (
-                    "antigravity.turns.unreadable",
-                    json!({"sessionId": session_id, "path": file_name, "error": err}),
                 ),
             };
             let _ = crate::diagnostic_log::append_diagnostic_log(event, detail);
@@ -305,12 +290,11 @@ pub(super) type SharedTurns = crate::turn_list::TurnList;
 
 pub(super) fn unloaded_turns_with_cache(
     session_id: String,
-    path: PathBuf,
     native_id: String,
     cache: &Arc<crate::turn_cache::BoundedTurnCache>,
     session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
 ) -> SharedTurns {
-    let loader = antigravity_turn_loader(session_id.clone(), path, native_id, session_store);
+    let loader = antigravity_turn_loader(session_id.clone(), native_id, session_store);
     let slot = crate::turn_cache::TurnSlot::new(session_id, Arc::clone(cache), loader);
     SharedTurns::unloaded_with_slot(slot)
 }

@@ -702,7 +702,6 @@ const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     crate::MANAGED_HOOK_EXEC_ARG,
     "--prepare-shutdown",
     "--install-harness-upgrade",
-    "--migrate-legacy-data",
     "--stop-clients",
     "--stop-remaining-elves",
     "--launch-unelevated",
@@ -903,14 +902,6 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
         let directory = crate::paths::default_app_state_dir();
         let mut known_harness_service_pids = HashSet::new();
         if let Ok(Some(endpoint)) = load_endpoint_any(&directory) {
-            known_harness_service_pids.insert(endpoint.process_id);
-        }
-        if !elves_core::paths::state_dir_redirected()
-            && !elves_core::legacy_migration::legacy_state_migration_completed(&directory)
-            && let Some(legacy) = elves_core::paths::legacy_app_state_dir()
-            && let Ok(Some(endpoint)) = load_endpoint_any(&legacy)
-            && is_elves_executable_pid(endpoint.process_id)
-        {
             known_harness_service_pids.insert(endpoint.process_id);
         }
         let mut known_proxy_service_pids = HashSet::new();
@@ -1658,24 +1649,6 @@ pub async fn prepare_shutdown_status(reason: &str) -> anyhow::Result<Value> {
     // 新版执行中的 Codex 在私有服务里，不随这些进程结束。
     let (endpoint_dir, endpoint) = match load_endpoint_any(&directory)? {
         Some(endpoint) => (directory.clone(), Some(endpoint)),
-        None if reason == "installer"
-            && !elves_core::paths::is_debug_edition()
-            && !elves_core::paths::state_dir_redirected()
-            && !elves_core::legacy_migration::legacy_state_migration_completed(&directory) =>
-        {
-            // 首次从旧目录升级到 `~/.elves` 时，上一版正在运行的 `elves.exe` 后台端点仍在旧目录；
-            // 仅确认 PID 为 `elves.exe` 时请求优雅关停，避免影响任何其他无关进程。
-            match elves_core::paths::legacy_app_state_dir().and_then(|legacy| {
-                load_endpoint_any(&legacy)
-                    .ok()
-                    .flatten()
-                    .filter(|endpoint| is_elves_executable_pid(endpoint.process_id))
-                    .map(|endpoint| (legacy, endpoint))
-            }) {
-                Some((legacy, endpoint)) => (legacy, Some(endpoint)),
-                None => (directory.clone(), None),
-            }
-        }
         None => (directory.clone(), None),
     };
     let Some(endpoint) = endpoint else {

@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::api_error::ApiError;
@@ -29,9 +29,9 @@ pub(crate) use elves_session_store::{
     defer_turn_outputs_for_view, find_deferred_output_in_turns, query_turns_around_from_turns,
 };
 
-/// 经新鲜度与惰性导入核对后的统一只读数据源判定（ARCH-R01 / ARCH-R02 阶段 A 共用）。
+/// 经新鲜度核对后的统一只读数据源判定（ARCH-R01 / ARCH-R02 阶段 A 共用）。
 pub(crate) enum FreshReadSource {
-    /// SQLite 已追平至最新内容代次（或刚完成冷会话按需惰性导入），可直接读取。
+    /// SQLite 已追平至最新内容代次，可直接读取。
     Sqlite,
     /// 后台镜像尚在途中但会话已加载于内存，直接从内存主数据构建同口径 `deferOutput` 视图。
     Memory(LoadedSessionMemorySnapshot),
@@ -214,34 +214,8 @@ struct BridgeInner {
     deferred_dirty: Mutex<HashMap<String, TurnDirtyLog>>,
     /// 单写者每次完成内容落盘/删除后唤醒正在等待追平的只读请求（零轮询、最多等 2 秒）。
     mirror_notify: Arc<Notify>,
-    /// 按 `session_id` 维护的冷会话首读惰性导入单飞（singleflight）互斥锁槽位，
-    /// 最后一个等待者释放后自动回收，避免并发冷读重复反序列化几十 MB `{id}.json`。
-    lazy_import_gates: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     last_incremental_reports: Mutex<HashMap<String, IncrementalSyncReport>>,
-}
-
-/// 冷会话惰性导入按 `session_id` 的单飞排他租约；释放时先释放互斥锁，再回收无引用弱槽位。
-pub(crate) struct LazyImportLease {
-    inner: Arc<BridgeInner>,
-    session_id: String,
-    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for LazyImportLease {
-    fn drop(&mut self) {
-        drop(self.permit.take());
-        let mut gates = self
-            .inner
-            .lazy_import_gates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(weak) = gates.get(&self.session_id)
-            && weak.strong_count() == 0
-        {
-            gates.remove(&self.session_id);
-        }
-    }
 }
 
 /// 面向 `HarnessController` 的并发安全会话存储桥接门面。
@@ -283,7 +257,6 @@ impl SessionStoreBridge {
                 mirror_generations: Mutex::new(HashMap::new()),
                 deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
-                lazy_import_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 last_incremental_reports: Mutex::new(HashMap::new()),
             }),
@@ -305,7 +278,6 @@ impl SessionStoreBridge {
                 mirror_generations: Mutex::new(HashMap::new()),
                 deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
-                lazy_import_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 last_incremental_reports: Mutex::new(HashMap::new()),
             }),
@@ -419,18 +391,13 @@ impl SessionStoreBridge {
         .await
     }
 
-    /// ARCH-R02 阶段 A：统一解析会话的新鲜只读数据源（优先 SQLite；冷会话单飞惰性导入且绝不唤醒内存；
+    /// ARCH-R02 阶段 A：统一解析会话的新鲜只读数据源（优先 SQLite；
     /// 镜像落后时按「内存主数据 → 等待在途镜像最多 2 秒 → Syncing」顺序防陈旧数据）。
-    pub(crate) async fn resolve_fresh_read_source<F, Fut>(
+    pub(crate) async fn resolve_fresh_read_source(
         &self,
         session_id: &str,
         memory_snapshot: Option<LoadedSessionMemorySnapshot>,
-        export_legacy: F,
-    ) -> anyhow::Result<FreshReadSource>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Option<(SessionMetaInput, Value)>>,
-    {
+    ) -> anyhow::Result<FreshReadSource> {
         let expected_gen = self.expected_content_generation(session_id);
         let expected_deleted = self.is_expected_deleted(session_id);
         let has_unmirrored_turns = memory_snapshot
@@ -438,37 +405,6 @@ impl SessionStoreBridge {
             .is_some_and(|mem| mem.has_unmirrored_turns);
 
         if expected_gen == 0 && !expected_deleted && !has_unmirrored_turns {
-            if self
-                .get_session_meta(session_id.to_owned())
-                .await?
-                .is_none()
-            {
-                let _lease = self.acquire_lazy_import_lease(session_id).await;
-                if self
-                    .get_session_meta(session_id.to_owned())
-                    .await?
-                    .is_none()
-                {
-                    for attempt in 0..2 {
-                        let seen_gen = self.current_mirror_generation(session_id);
-                        let Some((meta, legacy_payload)) = export_legacy().await else {
-                            break;
-                        };
-                        let imported = self
-                            .lazy_import_if_missing(seen_gen, meta, legacy_payload)
-                            .await?;
-                        if imported
-                            || attempt > 0
-                            || self
-                                .get_session_meta(session_id.to_owned())
-                                .await?
-                                .is_some()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
             return Ok(FreshReadSource::Sqlite);
         }
 
@@ -649,33 +585,6 @@ impl SessionStoreBridge {
         }
     }
 
-    /// 为指定会话获取冷读惰性导入单飞（singleflight）租约，串行化同一 `session_id` 的并发首次导入。
-    pub(crate) async fn acquire_lazy_import_lease(&self, session_id: &str) -> LazyImportLease {
-        let gate = {
-            let mut gates = self
-                .inner
-                .lazy_import_gates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = gates.get(session_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                if gates.len() >= 128 {
-                    gates.retain(|_, weak| weak.strong_count() > 0);
-                }
-                let created = Arc::new(tokio::sync::Mutex::new(()));
-                gates.insert(session_id.to_owned(), Arc::downgrade(&created));
-                created
-            }
-        };
-        let permit = gate.lock_owned().await;
-        LazyImportLease {
-            inner: Arc::clone(&self.inner),
-            session_id: session_id.to_owned(),
-            permit: Some(permit),
-        }
-    }
-
     fn advance_session_generation(&self, state: &mut SessionGenerationState) -> u64 {
         let base = state.latest.max(self.inner.initial_max_generation);
         let next = base.saturating_add(1);
@@ -684,9 +593,6 @@ impl SessionStoreBridge {
     }
 
     /// 为指定会话分配单调递增的镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
-    ///
-    /// 【SQLite 同步镜像/主写（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.2.2；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     pub(crate) fn next_mirror_generation_for(
         &self,
         session_id: &str,
@@ -826,49 +732,6 @@ impl SessionStoreBridge {
             .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
             .cloned()
-    }
-
-    /// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
-    /// 1）导出期间未发生更新的实时保存、元数据变更或删除（`current_generation == expected_generation`），
-    /// 2）库内仍不存在该会话元数据（`get_session_meta == None`），
-    /// 任一条件不满足则直接跳过返回 `Ok(false)`，既不作废在途镜像也不复活已删除会话。
-    pub(crate) async fn lazy_import_if_missing(
-        &self,
-        expected_generation: u64,
-        meta: SessionMetaInput,
-        legacy_payload: Value,
-    ) -> anyhow::Result<bool> {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let writer_state = inner
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
-            let unchanged = {
-                let gens = inner
-                    .mirror_generations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                gens.get(&meta.session_id).map(|s| s.latest).unwrap_or(0) == expected_generation
-            };
-            if !unchanged
-                || writer_state
-                    .store
-                    .get_session_meta(&meta.session_id)?
-                    .is_some()
-            {
-                return Ok(false);
-            }
-            writer_state
-                .store
-                .import_legacy_session_json(&meta, &legacy_payload)?;
-            Ok(true)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("会话存储惰性导入阻塞任务异常结束：{err}"))?
     }
 
     /// ARCH-R02 阶段 B 主写路径：经单一写入者同步原子提交脏轮次至 SQLite WAL。
@@ -1306,14 +1169,6 @@ pub(crate) fn build_session_store_meta(
     )
 }
 
-/// 构建镜像与惰性导入载荷（ARCH-R03 D2 选项 A / ARCH-R25 Claude/Antigravity 共用唯一实现）：
-/// 会话库仅存储 4 张核心会话表，因此只传递轮次数组（Token 统计继续走各后端生产真源）。
-pub(crate) fn build_session_store_payload<T: serde::Serialize>(turns: T) -> Value {
-    serde_json::json!({
-        "turns": turns,
-    })
-}
-
 /// 判断单个会话是否有任一影响 `session-store.db` 元数据的字段发生变化（零冷会话唤醒，ARCH-R25 共用）。
 pub(crate) fn conversation_meta_mirror_changed(
     old: MetaMirrorKey<'_>,
@@ -1545,21 +1400,16 @@ pub(crate) fn build_history_turn_items_response(
 
 /// ARCH-R02 阶段 A：Antigravity 与 Claude `/api/read/history` 共用的 SQLite 读源解析、
 /// 参数校验与单轮/分页查询骨架；差异仅通过 `include_latest_plan` 与 `error_prefix` 传入。
-pub(crate) async fn read_history_from_session_store<F, Fut>(
+pub(crate) async fn read_history_from_session_store(
     bridge: &SessionStoreBridge,
     session_id: &str,
     payload: &Value,
     memory_snapshot: Option<LoadedSessionMemorySnapshot>,
-    export_legacy: F,
     include_latest_plan: bool,
     error_prefix: &str,
-) -> anyhow::Result<HistoryStoreReadResult>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Option<(SessionMetaInput, Value)>>,
-{
+) -> anyhow::Result<HistoryStoreReadResult> {
     match bridge
-        .resolve_fresh_read_source(session_id, memory_snapshot, export_legacy)
+        .resolve_fresh_read_source(session_id, memory_snapshot)
         .await?
     {
         FreshReadSource::Deleted => {
@@ -1731,62 +1581,12 @@ pub(crate) fn build_loaded_memory_snapshot(
     }
 }
 
-/// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
-/// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-///
-/// ARCH-R25 Claude/Antigravity 共用只读导出实现：
-/// 统一完成归属校验、子代理过滤与删除屏障核对，同步查找存活会话后立即释放快照；
-/// 内存已加载时借用 `SerializeTurns` 零深拷贝序列化，冷会话在 `spawn_blocking` 中只读旧侧文件
-/// 并按需执行后端纯内存归一化，绝不改写内存或磁盘旧状态。
-pub(crate) async fn export_session_store_snapshot_with_legacy<C: MirrorConversation + Clone>(
-    thread_id: &str,
-    owns_id: fn(&str) -> bool,
-    is_subagent_id: fn(&str) -> bool,
-    deletions: &crate::session_deletion::Store,
-    lookup_conv: impl FnOnce() -> Option<C>,
-    legacy_path_of: impl FnOnce(&C) -> Option<std::path::PathBuf>,
-    normalize_cold: impl FnOnce(&C) -> Option<Box<dyn FnOnce(&mut Vec<Value>) + Send>>,
-) -> Option<(SessionMetaInput, Value)> {
-    if !is_exportable_session_id(thread_id, owns_id, is_subagent_id, deletions) {
-        return None;
-    }
-    let conversation = lookup_conv().filter(|c| !c.mirror_deleted())?;
-    let meta = conversation.mirror_session_meta();
-    let loaded_turns = conversation.mirror_loaded_turns();
-    let payload = if let Some(loaded) = loaded_turns {
-        build_session_store_payload(crate::turn_cache::SerializeTurns(loaded.as_slice()))
-    } else {
-        let path = legacy_path_of(&conversation)?;
-        let normalize = normalize_cold(&conversation);
-        let turns = tokio::task::spawn_blocking(move || match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes)
-                .ok()
-                .map(|mut turns| {
-                    if let Some(normalize) = normalize {
-                        normalize(&mut turns);
-                    }
-                    turns
-                }),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-            Err(_) => None,
-        })
-        .await
-        .ok()
-        .flatten()?;
-        build_session_store_payload(&turns)
-    };
-    Some((meta, payload))
-}
-
-/// ARCH-R01 / ARCH-R25：为 Claude / Antigravity 生成统一的无锁内存快照与只读惰性导出入口
-/// （【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；已登记于 `docs/待跟进/架构优化方向索引.md`）】）。
+/// ARCH-R01 / ARCH-R25：为 Claude / Antigravity 生成统一的无锁内存快照入口。
 macro_rules! impl_backend_session_store_readers {
     (
         $service:ty,
         backend = $backend:literal,
-        map = |$snap:ident| $map_expr:expr,
-        legacy_path = |$self_p:ident, $conv_p:ident| $path_expr:expr,
-        normalize_cold = |$conv_n:ident| $norm_expr:expr
+        map = |$snap:ident| $map_expr:expr
     ) => {
         impl $service {
             /// ARCH-R01：无锁读取内存中已加载会话的主数据快照（绝不唤醒冷会话读盘），
@@ -1804,34 +1604,6 @@ macro_rules! impl_backend_session_store_readers {
                     &self.deletions,
                     $map_expr,
                 )
-            }
-
-            /// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
-            /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-            ///
-            /// 只读导出单个存活会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
-            /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读旧侧文件，绝不改写内存或磁盘旧状态。
-            pub(crate) async fn export_session_store_snapshot(
-                &self,
-                thread_id: &str,
-            ) -> Option<(
-                crate::session_store_bridge::SessionMetaInput,
-                serde_json::Value,
-            )> {
-                let $self_p = self;
-                crate::session_store_bridge::export_session_store_snapshot_with_legacy(
-                    thread_id,
-                    Self::owns_id,
-                    Self::is_subagent_id,
-                    &self.deletions,
-                    || {
-                        let $snap = self.saved.read_snapshot();
-                        ($map_expr).get(thread_id).cloned()
-                    },
-                    |$conv_p| $path_expr,
-                    |$conv_n| $norm_expr,
-                )
-                .await
             }
         }
     };
@@ -2049,8 +1821,8 @@ pub(crate) fn open_backend_startup_context<S: serde::de::DeserializeOwned + Defa
 
 /// 绑定控制器弱引用并获取当前 Tokio 运行时句柄（无运行时返回 `None`，供各后端 `attach` 共用）。
 pub(crate) fn attach_controller_runtime(
-    slot: &std::sync::OnceLock<Weak<crate::HarnessController>>,
-    controller: Weak<crate::HarnessController>,
+    slot: &std::sync::OnceLock<std::sync::Weak<crate::HarnessController>>,
+    controller: std::sync::Weak<crate::HarnessController>,
 ) -> Option<tokio::runtime::Handle> {
     let _ = slot.set(controller);
     tokio::runtime::Handle::try_current().ok()
@@ -2354,28 +2126,6 @@ mod tests {
         )
     }
 
-    fn acp_usage(
-        input: i64,
-        uncached: i64,
-        cached: i64,
-        output: i64,
-        thought: i64,
-        total: i64,
-        observed_at_ms: i64,
-    ) -> Value {
-        json!({
-            "inputTokens": input,
-            "uncachedInputTokens": uncached,
-            "cachedReadTokens": cached,
-            "outputTokens": output,
-            "thoughtTokens": thought,
-            "totalTokens": total,
-            "model": "gemini-3-pro",
-            "lastObservedAtMs": observed_at_ms,
-            "source": "transcript"
-        })
-    }
-
     fn write_domain_conversations(
         dir: &Path,
         domain: crate::storage::Domain,
@@ -2388,16 +2138,6 @@ mod tests {
         let db = crate::storage::Database::open(dir).unwrap();
         db.write(domain, &json!({ "conversations": Value::Object(map) }))
             .unwrap();
-    }
-
-    fn write_sidecar_turns(dir: &Path, subdir: &str, thread_id: &str, turns: &[Value]) {
-        let turns_dir = dir.join(subdir);
-        std::fs::create_dir_all(&turns_dir).unwrap();
-        std::fs::write(
-            turns_dir.join(format!("{thread_id}.json")),
-            serde_json::to_vec(turns).unwrap(),
-        )
-        .unwrap();
     }
 
     async fn commit_turns_via_primary(
@@ -3013,24 +2753,7 @@ mod tests {
         );
         assert_session_cleared(&bridge, session_id).await;
 
-        // 4) 滞后惰性导入（expected_generation 落后于最新删除代次）同样绝不复活已删会话。
-        assert!(
-            !bridge
-                .lazy_import_if_missing(
-                    0,
-                    sample_meta(session_id, "claude"),
-                    json!({ "turns": [sample_turn_with_output(0, "滞后惰性导入", "x")] })
-                )
-                .await
-                .unwrap(),
-            "代次已推进后的滞后惰性导入必须跳过"
-        );
-        assert_eq!(
-            bridge.get_session_meta(session_id.into()).await.unwrap(),
-            None
-        );
-
-        // 5) 过时删除代次绝不能误删较新的保存。
+        // 4) 过时删除代次绝不能误删较新的保存。
         let g_old_del = bridge.next_mirror_generation_for(other_id, MirrorGenerationKind::Delete);
         let g_new_save = bridge.next_mirror_generation_for(other_id, MirrorGenerationKind::Content);
         assert!(
@@ -3056,270 +2779,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-    }
-
-    #[tokio::test]
-    async fn lazy_import_end_to_end_for_legacy_claude_and_antigravity_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let claude_uuid = "11111111-2222-4333-8444-555555555555";
-        let claude_thread = format!("claude-{claude_uuid}");
-        let deleted_claude_uuid = "22222222-3333-4444-8555-666666666666";
-        let deleted_claude_thread = format!("claude-{deleted_claude_uuid}");
-        let agy_thread = "antigravity-legacy-e2e-1";
-
-        let claude_huge = format!(
-            "CLAUDE-HEAD\n{}\nCLAUDE-TAIL",
-            "claude-output-chunk-0123456789\n".repeat(220)
-        );
-        assert!(claude_huge.len() > DEFAULT_DEFER_OUTPUT_BYTES);
-        let agy_huge = format!(
-            "AGY-HEAD\n{}\nAGY-TAIL",
-            "agy-output-chunk-9876543210\n".repeat(220)
-        );
-        assert!(agy_huge.len() > DEFAULT_DEFER_OUTPUT_BYTES);
-
-        // 1) 在创建 HarnessController / session-store.db 之前，模拟升级前遗留的
-        //    harness.db 元数据与侧文件 `{id}.json`（冷态未读盘）。
-        // 标记为历史发现冷会话：既覆盖未加载侧文件惰性导入，又避免单测里 `claude.attach` 触发 `reconnect()` 派生子进程。
-        let mut active_claude = legacy_claude_conv(
-            &claude_thread,
-            claude_uuid,
-            "E:/workspace/demo",
-            "旧版 Claude 历史会话",
-            1_700_000_005_000,
-        );
-        active_claude["spentRequests"] = json!({
-            "retired-req-1": { "inputTokens": 400, "outputTokens": 100 }
-        });
-        let mut deleted_claude = legacy_claude_conv(
-            &deleted_claude_thread,
-            deleted_claude_uuid,
-            "E:/workspace/demo",
-            "已删除旧 Claude 会话",
-            1_700_000_001_000,
-        );
-        deleted_claude["config"] = json!({});
-        deleted_claude["deleted"] = json!(true);
-        deleted_claude.as_object_mut().unwrap().remove("discovered");
-        write_domain_conversations(
-            dir.path(),
-            crate::storage::Domain::Claude,
-            vec![
-                (&claude_thread, active_claude),
-                (&deleted_claude_thread, deleted_claude),
-            ],
-        );
-
-        let mut legacy_agy = legacy_agy_conv(
-            agy_thread,
-            "agy-native-1",
-            "旧版 Antigravity 历史会话",
-            1_700_000_010_000,
-            1_700_000_015_000,
-        );
-        // 注入单步上下文窗口占用 `tokenUsage`，反向验证导出载荷绝不会误把上下文占用塞入历史累计账本。
-        legacy_agy["tokenUsage"] = json!({
-            "last": { "totalTokens": 999_999, "inputTokens": 999_000, "outputTokens": 999 },
-            "modelContextWindow": 1_000_000
-        });
-        write_domain_conversations(
-            dir.path(),
-            crate::storage::Domain::Antigravity,
-            vec![(agy_thread, legacy_agy)],
-        );
-
-        let mut cu0 = user_message_item("cu-0", "Claude 历史提问一");
-        cu0["_internalOnly"] = json!("strip-me");
-        let mut c_turn_0 = sample_turn(
-            "claude-legacy-turn-0",
-            Some(1_700_000_001_000),
-            vec![
-                cu0,
-                command_execution_item("cc-0", "output", &claude_huge, false),
-            ],
-        );
-        c_turn_0["_nativeUserId"] = json!("native-user-keep");
-        c_turn_0["_claudeInternalSecret"] = json!("must-be-stripped");
-        c_turn_0["_metricsRequests"] = json!({
-            "req-c0": { "inputTokens": 1_200, "cachedInputTokens": 300, "outputTokens": 250 }
-        });
-        let c_turn_1 = sample_turn(
-            "claude-legacy-turn-1",
-            Some(1_700_000_004_000),
-            vec![user_message_item("cu-1", "Claude 历史提问二")],
-        );
-        write_sidecar_turns(
-            dir.path(),
-            "claude-session-turns",
-            &claude_thread,
-            &[c_turn_0, c_turn_1],
-        );
-
-        let mut a_turn_0 = sample_turn(
-            "agy-turn-0",
-            Some(1_700_000_011_000),
-            vec![user_message_item("au-0", "Agy 历史提问一")],
-        );
-        a_turn_0["_agyUsageIncomplete"] = json!(true);
-        a_turn_0["_acpUsage"] = acp_usage(250, 200, 50, 50, 10, 300, 1_700_000_011_500);
-        let mut a_turn_1 = sample_turn(
-            "agy-turn-1",
-            Some(1_700_000_014_000),
-            vec![
-                user_message_item("au-1", "Agy 历史提问二"),
-                command_execution_item("ac-1", "output", &agy_huge, false),
-            ],
-        );
-        a_turn_1["_agyPrivateKey"] = json!("must-be-stripped");
-        a_turn_1["_meta"] = json!({ "keep": "ok" });
-        a_turn_1["_acpUsage"] = acp_usage(800, 500, 300, 200, 40, 1_000, 1_700_000_014_500);
-        write_sidecar_turns(
-            dir.path(),
-            "antigravity-session-turns",
-            agy_thread,
-            &[a_turn_0, a_turn_1],
-        );
-
-        // 2) 启动控制器：冷启动阶段不应把旧会话提前写入 session-store.db。
-        let fixture = ReadonlyWebFixture::start(
-            dir.path(),
-            "lazy-device",
-            "惰性导入测试设备",
-            "lazy-device-token",
-        )
-        .await;
-        let store = fixture.controller.engines.session_store();
-        assert_eq!(
-            store.get_session_meta(claude_thread.clone()).await.unwrap(),
-            None
-        );
-        assert_eq!(
-            store.get_session_meta(agy_thread.into()).await.unwrap(),
-            None
-        );
-
-        // 3) Claude 旧会话：turnIndex 触发按需惰性导入 → turnsAround 返回清洗后窗口 → hydrateOutput 完整解压。
-        let claude_idx = fixture
-            .post_json("/api/read/turnIndex", json!({ "threadId": claude_thread }))
-            .await;
-        assert_eq!(claude_idx["ok"], json!(true));
-        assert_eq!(claude_idx["entries"].as_array().map(Vec::len), Some(2));
-        assert_eq!(
-            claude_idx["entries"][0]["userPreview"],
-            json!("Claude 历史提问一")
-        );
-        assert_eq!(claude_idx["entries"][0]["hasDeferredOutput"], json!(true));
-        assert_eq!(
-            claude_idx["entries"][1]["userPreview"],
-            json!("Claude 历史提问二")
-        );
-        assert_eq!(claude_idx["entries"][1]["hasDeferredOutput"], json!(false));
-
-        let claude_win = fixture
-            .post_json(
-                "/api/read/turnsAround",
-                json!({ "threadId": claude_thread, "turnSeq": 0, "before": 0, "after": 0 }),
-            )
-            .await;
-        assert_eq!(claude_win["ok"], json!(true));
-        assert_eq!(claude_win["totalTurns"], json!(2));
-        assert_eq!(claude_win["hasNewer"], json!(true));
-        let c_turn0 = &claude_win["turns"][0]["payload"];
-        assert_eq!(c_turn0["_nativeUserId"], json!("native-user-keep"));
-        assert!(c_turn0.get("_claudeInternalSecret").is_none());
-        assert!(c_turn0["items"][0].get("_internalOnly").is_none());
-        assert_eq!(
-            c_turn0["items"][0]["messageMetadata"]["turnId"],
-            json!("claude-legacy-turn-0")
-        );
-        assert_eq!(
-            c_turn0["items"][0]["messageMetadata"]["messageId"],
-            json!("cu-0")
-        );
-        assert_eq!(c_turn0["items"][1]["output"]["deferred"], json!(true));
-        let claude_blob_id = c_turn0["items"][1]["output"]["blobId"]
-            .as_str()
-            .expect("Claude 大输出应拆离 blobId")
-            .to_owned();
-
-        let claude_hydrated = fixture
-            .post_json(
-                "/api/read/hydrateOutput",
-                json!({ "threadId": claude_thread, "blobId": claude_blob_id }),
-            )
-            .await;
-        assert_eq!(claude_hydrated["ok"], json!(true));
-        assert_eq!(claude_hydrated["content"], json!(claude_huge));
-
-        // 已删除的旧 Claude 会话绝不触发惰性导入。
-        let del_idx = fixture
-            .post_json(
-                "/api/read/turnIndex",
-                json!({ "threadId": deleted_claude_thread }),
-            )
-            .await;
-        assert_eq!(del_idx["ok"], json!(true));
-        assert_eq!(del_idx["entries"], json!([]));
-        assert_eq!(
-            store.get_session_meta(deleted_claude_thread).await.unwrap(),
-            None
-        );
-
-        // 4) Antigravity 旧会话：turnIndex 触发按需惰性导入 → turnsAround（按 turnId）→ hydrateOutput。
-        let agy_idx = fixture
-            .post_json("/api/read/turnIndex", json!({ "threadId": agy_thread }))
-            .await;
-        assert_eq!(agy_idx["ok"], json!(true));
-        assert_eq!(agy_idx["entries"].as_array().map(Vec::len), Some(2));
-        assert_eq!(
-            agy_idx["entries"][0]["userPreview"],
-            json!("Agy 历史提问一")
-        );
-        assert_eq!(agy_idx["entries"][0]["hasDeferredOutput"], json!(false));
-        assert_eq!(
-            agy_idx["entries"][1]["userPreview"],
-            json!("Agy 历史提问二")
-        );
-        assert_eq!(agy_idx["entries"][1]["hasDeferredOutput"], json!(true));
-
-        let agy_meta = store
-            .get_session_meta(agy_thread.into())
-            .await
-            .unwrap()
-            .expect("Antigravity 会话元数据应已惰性落盘");
-        assert_eq!(agy_meta.backend, "antigravity");
-        assert_eq!(agy_meta.turn_count, 2);
-
-        let agy_win = fixture
-            .post_json(
-                "/api/read/turnsAround",
-                json!({ "threadId": agy_thread, "turnId": "agy-turn-1", "before": 0, "after": 0 }),
-            )
-            .await;
-        assert_eq!(agy_win["ok"], json!(true));
-        assert_eq!(agy_win["anchorTurnSeq"], json!(1));
-        assert_eq!(agy_win["hasOlder"], json!(true));
-        assert_eq!(agy_win["hasNewer"], json!(false));
-        let a_turn1 = &agy_win["turns"][0]["payload"];
-        assert!(a_turn1.get("_agyPrivateKey").is_none());
-        assert_eq!(a_turn1["_meta"]["keep"], json!("ok"));
-        assert_eq!(a_turn1["items"][1]["output"]["deferred"], json!(true));
-        let agy_blob_id = a_turn1["items"][1]["output"]["blobId"]
-            .as_str()
-            .expect("Antigravity 大输出应拆离 blobId")
-            .to_owned();
-
-        let agy_hydrated = fixture
-            .post_json(
-                "/api/read/hydrateOutput",
-                json!({ "threadId": agy_thread, "blobId": agy_blob_id }),
-            )
-            .await;
-        assert_eq!(agy_hydrated["ok"], json!(true));
-        assert_eq!(agy_hydrated["content"], json!(agy_huge));
-
-        fixture.shutdown().await;
     }
 
     #[tokio::test]
@@ -3371,28 +2830,25 @@ mod tests {
                 (&non_shared_id, non_shared_conv),
             ],
         );
-        write_sidecar_turns(
-            dir.path(),
-            "claude-session-turns",
-            &shared_id,
-            &[sample_turn(
-                "shared-t0",
-                Some(1_700_000_000_500),
-                vec![user_message_item("su-0", "共享首轮提问")],
-            )],
-        );
-        write_sidecar_turns(
-            dir.path(),
-            "claude-session-turns",
-            &cold_id,
-            &[sample_turn(
-                "cold-t0",
-                None,
-                vec![user_message_item("cu-0", "冷会话历史")],
-            )],
-        );
 
         let bridge = Arc::new(SessionStoreBridge::open_in_dir(dir.path()).unwrap());
+        let g_shared_seed =
+            bridge.next_mirror_generation_for(&shared_id, MirrorGenerationKind::Content);
+        let mut shared_t0 = sample_turn(
+            "shared-t0",
+            Some(1_700_000_000_500),
+            vec![user_message_item("su-0", "共享首轮提问")],
+        );
+        shared_t0["status"] = json!("inProgress");
+        assert!(
+            commit_turns_via_primary(
+                &bridge,
+                g_shared_seed,
+                sample_meta(&shared_id, "claude"),
+                vec![shared_t0],
+            )
+            .await
+        );
         let claude =
             crate::claude::Claude::new_with_session_store(dir.path(), Arc::clone(&bridge)).unwrap();
 
@@ -3456,23 +2912,27 @@ mod tests {
             "尚未惰性导入的冷会话仅改标题时绝不得插入空壳 session_meta 阻断后续惰性导入"
         );
 
-        // 路径 A-3：已惰性导入的冷会话（内存 turns 仍未加载）再次修改标题时，
+        // 路径 A-3：已入库 SQLite 的冷会话（内存 turns 仍未加载）再次修改标题时，
         // 必须同步更新 session-store.db 的 session_meta（保留 turn_count）且仍不唤醒冷会话读盘。
-        let (cold_meta, cold_payload) = claude
-            .export_session_store_snapshot(&cold_id)
-            .await
-            .expect("冷会话只读导出应成功");
-        let cold_gen = bridge.current_mirror_generation(&cold_id);
+        let g_cold_seed =
+            bridge.next_mirror_generation_for(&cold_id, MirrorGenerationKind::Content);
         assert!(
-            bridge
-                .lazy_import_if_missing(cold_gen, cold_meta, cold_payload)
-                .await
-                .unwrap()
+            commit_turns_via_primary(
+                &bridge,
+                g_cold_seed,
+                sample_meta(&cold_id, "claude"),
+                vec![sample_turn(
+                    "cold-t0",
+                    None,
+                    vec![user_message_item("cu-0", "冷会话历史")],
+                )],
+            )
+            .await
         );
         assert_eq!(
             claude.test_is_turns_loaded(&cold_id),
             Some(false),
-            "只读导出冷会话不得唤醒内存 turns"
+            "写入 SQLite 冷会话不得唤醒内存 turns"
         );
         claude
             .test_change_conversation_title(&cold_id, "冷会话已导入后重命名")
@@ -3481,7 +2941,7 @@ mod tests {
         let cold_updated = wait_for_session_meta(
             &bridge,
             &cold_id,
-            "路径 A-3：已惰性导入的冷会话改标题后未能同步更新 session_meta",
+            "路径 A-3：已入库的冷会话改标题后未能同步更新 session_meta",
             |m| m.title == "冷会话已导入后重命名",
         )
         .await;
@@ -3695,7 +3155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn antigravity_metadata_only_persist_and_concurrent_cold_lazy_import_singleflight() {
+    async fn antigravity_metadata_only_persist_and_concurrent_cold_reads() {
         let dir = tempfile::tempdir().unwrap();
         let agy_thread = "antigravity-meta-sync-cold-1";
         write_domain_conversations(
@@ -3712,19 +3172,34 @@ mod tests {
                 ),
             )],
         );
-        write_sidecar_turns(
-            dir.path(),
-            "antigravity-session-turns",
-            agy_thread,
-            &[
-                sample_turn_with_output(0, "冷态 AGY 第一轮", "ok-0"),
-                sample_turn_with_output(1, "冷态 AGY 第二轮", "ok-1"),
-            ],
-        );
+        {
+            let seed_bridge = SessionStoreBridge::open_in_dir(dir.path()).unwrap();
+            let g_seed =
+                seed_bridge.next_mirror_generation_for(agy_thread, MirrorGenerationKind::Content);
+            let mut agy_meta = sample_meta(agy_thread, "antigravity");
+            agy_meta.native_id = "agy-native-orig".into();
+            agy_meta.title = "冷态 AGY 初始标题".into();
+            assert!(
+                commit_turns_via_primary(
+                    &seed_bridge,
+                    g_seed,
+                    agy_meta,
+                    vec![
+                        sample_turn_with_output(0, "冷态 AGY 第一轮", "ok-0"),
+                        sample_turn_with_output(1, "冷态 AGY 第二轮", "ok-1"),
+                    ],
+                )
+                .await
+            );
+        }
 
-        let fixture =
-            ReadonlyWebFixture::start(dir.path(), "sf-device", "单飞测试设备", "sf-device-token")
-                .await;
+        let fixture = ReadonlyWebFixture::start(
+            dir.path(),
+            "sf-device",
+            "并发冷读测试设备",
+            "sf-device-token",
+        )
+        .await;
         let store = fixture.controller.engines.session_store();
         assert_eq!(
             fixture
@@ -3736,7 +3211,7 @@ mod tests {
             "启动后冷态 AGY 会话正文应保持未加载"
         );
 
-        // 1) 并发 8 个冷读请求同时打向同一未导入冷会话：经单飞去重安全导入并全部成功返回 2 轮目录。
+        // 1) 并发 8 个冷读请求同时打向同一冷会话：直接命中 SQLite 全部成功返回 2 轮目录且不唤醒内存 turns。
         let mut handles = Vec::new();
         for _ in 0..8 {
             let client = fixture.client.clone();
@@ -3762,10 +3237,6 @@ mod tests {
             assert_eq!(body["ok"], json!(true));
             assert_eq!(body["entries"].as_array().map(Vec::len), Some(2));
         }
-        assert!(
-            store.inner.lazy_import_gates.lock().unwrap().is_empty(),
-            "全部并发冷读完成后，单飞租约槽位必须自动回收清零"
-        );
 
         // 2) touched_turn_id == None 元数据变更（重命名 + 换绑 native_id + 改模型）：
         //    不唤醒冷会话读盘，但即时同步更新 session-store.db 中的 session_meta 并保留 turn_count=2。
@@ -3823,8 +3294,7 @@ mod tests {
             })
             .collect();
 
-        // 写入旧会话元数据与侧文件，再启动 Claude 实例并通过真实保存链路触发首次入库。
-        write_sidecar_turns(dir.path(), "claude-session-turns", sid, &initial_turns);
+        // 写入会话元数据，再启动 Claude 实例并通过真实保存链路触发首次入库。
         let mut conv = legacy_claude_conv(
             sid,
             "22222222-2222-4222-8222-222222222222",
@@ -4048,7 +3518,6 @@ mod tests {
                 ],
             ),
         ];
-        write_sidecar_turns(dir.path(), "claude-session-turns", sid, &turns_v1);
         let mut conv = legacy_claude_conv(
             sid,
             "33333333-3333-4333-8333-333333333333",
@@ -4119,7 +3588,7 @@ mod tests {
             .claude()
             .loaded_session_store_memory_snapshot(sid);
         let fresh_src = store
-            .resolve_fresh_read_source(sid, loaded_mem, || async { None })
+            .resolve_fresh_read_source(sid, loaded_mem)
             .await
             .unwrap();
         assert!(

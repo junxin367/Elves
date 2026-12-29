@@ -174,14 +174,21 @@ async fn insert_recovered_uses_instance_default_permission_mode() {
         1_000,
         2_000,
     );
+    let local_gen = bridge.next_mirror_generation_for(
+        "antigravity-recovered-local",
+        crate::session_store_bridge::MirrorGenerationKind::Content,
+    );
+    let mut local_dirty = crate::session_store_bridge::TurnDirtyLog::default();
+    local_dirty.mark_full();
     bridge
-        .lazy_import_if_missing(
-            0,
-            local_meta,
-            crate::session_store_bridge::build_session_store_payload(vec![simple_completed_turn(
-                "t-1", "u-1", "你好",
-            )]),
-        )
+        .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+            content_generation: local_gen,
+            meta: local_meta,
+            turns: crate::turn_cache::wrap_turns(vec![simple_completed_turn("t-1", "u-1", "你好")]),
+            dirty: local_dirty,
+            prev_active_len: None,
+            prev_updated_at_ms: None,
+        })
         .await
         .unwrap();
 
@@ -201,14 +208,23 @@ async fn insert_recovered_uses_instance_default_permission_mode() {
         1_000,
         2_000,
     );
+    let wsl_gen = bridge.next_mirror_generation_for(
+        "antigravity-recovered-wsl",
+        crate::session_store_bridge::MirrorGenerationKind::Content,
+    );
+    let mut wsl_dirty = crate::session_store_bridge::TurnDirtyLog::default();
+    wsl_dirty.mark_full();
     bridge
-        .lazy_import_if_missing(
-            0,
-            wsl_meta,
-            crate::session_store_bridge::build_session_store_payload(vec![simple_completed_turn(
+        .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+            content_generation: wsl_gen,
+            meta: wsl_meta,
+            turns: crate::turn_cache::wrap_turns(vec![simple_completed_turn(
                 "t-2", "u-2", "hello",
             )]),
-        )
+            dirty: wsl_dirty,
+            prev_active_len: None,
+            prev_updated_at_ms: None,
+        })
         .await
         .unwrap();
 

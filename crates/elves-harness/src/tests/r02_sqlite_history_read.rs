@@ -243,15 +243,33 @@ pub(super) fn agy_conv_meta(
     meta
 }
 
-pub(super) fn write_turns_files(dir: &Path, subdir: &str, files: &[(&str, &[Value])]) {
-    let turns_dir = dir.join(subdir);
-    std::fs::create_dir_all(&turns_dir).unwrap();
-    for (id, turns) in files {
-        std::fs::write(
-            turns_dir.join(format!("{id}.json")),
-            serde_json::to_vec(turns).unwrap(),
-        )
-        .unwrap();
+pub(super) fn seed_sqlite_turns(
+    dir: &Path,
+    backend: &str,
+    entries: &[(&str, &str, &str, u64, u64, &[Value])],
+) {
+    let store = elves_session_store::SessionStore::open(dir.join("session-store.db")).unwrap();
+    for (id, native_id, title, created_at, updated_at, turns) in entries {
+        let mut meta = elves_session_store::SessionMeta::new(
+            (*id).to_owned(),
+            backend.to_owned(),
+            format!("{backend}:local"),
+            (*native_id).to_owned(),
+            (*title).to_owned(),
+            i64::try_from(*created_at).unwrap_or(i64::MAX),
+            i64::try_from(*updated_at).unwrap_or(i64::MAX),
+        );
+        meta.content_generation = 1;
+        let dirty_turns: Vec<(i64, &Value)> = turns
+            .iter()
+            .enumerate()
+            .map(|(idx, turn)| (idx as i64, turn))
+            .collect();
+        let patch = elves_session_store::IncrementalTurnPatch {
+            total_active_turns: turns.len(),
+            dirty_turns,
+        };
+        store.sync_turns_incremental(&meta, &patch).unwrap();
     }
 }
 
@@ -336,8 +354,30 @@ async fn r02_sqlite_history_first_page_payload_shrink_remains_at_least_85_percen
         )
         .unwrap();
     }
-    write_turns_files(dir.path(), "claude-session-turns", &[(&claude_id, &turns)]);
-    write_turns_files(dir.path(), "antigravity-session-turns", &[(agy_id, &turns)]);
+    seed_sqlite_turns(
+        dir.path(),
+        "claude",
+        &[(
+            &claude_id,
+            claude_uuid,
+            "Claude 40轮基准",
+            1_700_000_000_000,
+            1_700_000_050_000,
+            &turns,
+        )],
+    );
+    seed_sqlite_turns(
+        dir.path(),
+        "antigravity",
+        &[(
+            agy_id,
+            "agy-bench-native-40",
+            "AGY 40轮基准",
+            1_700_000_000_000,
+            1_700_000_050_000,
+            &turns,
+        )],
+    );
 
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
     let auth = make_desktop_auth(

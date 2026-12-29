@@ -11,7 +11,6 @@ pub const PRODUCTION_APP_STATE_DIR: &str = ".elves";
 const APP_STATE_DIR: &str = PRODUCTION_APP_STATE_DIR;
 #[cfg(feature = "debug-edition")]
 const APP_STATE_DIR: &str = ".elves-debug";
-pub const LEGACY_APP_STATE_DIR: &str = ".codex-session-delete";
 
 /// 当前二进制是否为独立并存的 Debug 验收版（`elves-debug.exe`）。
 pub const fn is_debug_edition() -> bool {
@@ -27,8 +26,6 @@ pub fn production_app_state_dir() -> PathBuf {
 }
 /// 安装器按需提权（含异账户 UAC）时透传原交互用户主目录，不视为隔离重定向。
 pub const USER_PROFILE_ENV: &str = "ELVES_USER_PROFILE";
-/// 安装器按需提权（含异账户 UAC）时透传原交互用户 LocalAppData 目录，用于旧版桌面数据迁移。
-pub const USER_LOCALAPPDATA_ENV: &str = "ELVES_USER_LOCALAPPDATA";
 const DESKTOP_DATA_SUBDIR: &str = "desktop";
 const CLI_HOME_SUBDIR: &str = "cli";
 const SETTINGS_FILE: &str = "settings.json";
@@ -63,23 +60,11 @@ fn resolve_app_state_dir_with(
         assert!(directory.is_absolute(), "ELVES_STATE_DIR 必须是绝对路径");
         return directory;
     }
-    // 未显式隔离时优先使用安装器提权透传的 `ELVES_USER_PROFILE`，避免异账户 UAC 误读管理员 Profile，
-    // 且保持 `state_dir_redirected() == false` 以确保旧目录服务端优雅关停仍正常执行。
+    // 未显式隔离时优先使用安装器提权透传的 `ELVES_USER_PROFILE`，避免异账户 UAC 误读管理员 Profile。
     if let Some(home_dir) = resolve_user_home_dir_with(user_profile_env, fallback_home) {
         return home_dir.join(APP_STATE_DIR);
     }
     PathBuf::from(APP_STATE_DIR)
-}
-
-fn resolve_legacy_desktop_candidates_with(
-    user_local_app_data_env: Option<&OsStr>,
-    local_app_data_env: Option<&OsStr>,
-    fallback_local: Option<PathBuf>,
-) -> Vec<PathBuf> {
-    let local = non_empty_abs_path(user_local_app_data_env)
-        .or_else(|| non_empty_abs_path(local_app_data_env))
-        .or(fallback_local);
-    legacy_desktop_data_candidates_from(local.as_deref())
 }
 
 fn is_state_dir_redirected_with(
@@ -101,8 +86,7 @@ pub fn default_app_state_dir() -> PathBuf {
     if let Some(path) = app_state_dir_for_tests() {
         return path;
     }
-    // 用户要求将 Elves 共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves` 下，
-    // 不再直接读写旧版目录；旧数据仅在安装包阶段单向同步，保留旧目录不变。
+    // 用户要求将 Elves 共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves` 下。
     let explicit_state_dir = std::env::var_os("ELVES_STATE_DIR");
     let user_profile = std::env::var_os(USER_PROFILE_ENV);
     let fallback_home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
@@ -122,28 +106,6 @@ pub fn default_desktop_data_dir() -> PathBuf {
 /// CLI Wrapper 默认 `CODEX_HOME` 目录（`~/.elves/cli`），与 `cli_wrapper::cli_home_dir` 联动。
 pub fn default_cli_home_dir() -> PathBuf {
     default_app_state_dir().join(CLI_HOME_SUBDIR)
-}
-
-/// 旧版共享状态目录（`~/.codex-session-delete`），仅用于安装包阶段识别并单向同步旧数据。
-/// 提权安装时优先基于 `ELVES_USER_PROFILE` 解析原交互用户目录，防止异账户 UAC 读错管理员目录。
-pub fn legacy_app_state_dir() -> Option<PathBuf> {
-    effective_user_home_dir().map(|home| home.join(LEGACY_APP_STATE_DIR))
-}
-
-/// 旧版桌面客户端本地数据候选目录（`%LOCALAPPDATA%\com.elves.app`）。
-pub fn legacy_desktop_data_candidates_from(local_app_data: Option<&Path>) -> Vec<PathBuf> {
-    let Some(base) = local_app_data else {
-        return Vec::new();
-    };
-    vec![base.join("com.elves.app")]
-}
-
-pub fn legacy_desktop_data_candidates() -> Vec<PathBuf> {
-    let user_local = std::env::var_os(USER_LOCALAPPDATA_ENV);
-    let local = std::env::var_os("LOCALAPPDATA");
-    let fallback_local =
-        directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf());
-    resolve_legacy_desktop_candidates_with(user_local.as_deref(), local.as_deref(), fallback_local)
 }
 
 pub fn default_settings_path() -> PathBuf {
@@ -285,8 +247,8 @@ fn app_state_dir_for_tests() -> Option<PathBuf> {
 /// 默认状态目录是否已被显式隔离改向（测试覆盖或显式 `ELVES_STATE_DIR`）。
 /// 诊断日志用它区分“测试自己指定了落点”和“测试没指定、会落进用户真实目录”；
 /// 安装器关停检查也据此区分隔离目录与真实用户目录。
-/// 注意：安装器提权透传的 `ELVES_USER_PROFILE` / `ELVES_USER_LOCALAPPDATA` 仅标识原交互用户目录，
-/// 不属于显式隔离改向，此处必须继续返回 `false`，避免升级时跳过旧目录服务端优雅关停。
+/// 注意：安装器提权透传的 `ELVES_USER_PROFILE` 仅标识原交互用户目录，
+/// 不属于显式隔离改向，此处必须继续返回 `false`。
 pub fn state_dir_redirected() -> bool {
     let explicit_state_dir = std::env::var_os("ELVES_STATE_DIR");
     is_state_dir_redirected_with(
@@ -410,11 +372,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let real_home = temp.path().join("users").join("standard-user");
         let admin_home = temp.path().join("users").join("admin-user");
-        let real_local = real_home.join("AppData").join("Local");
-        let admin_local = admin_home.join("AppData").join("Local");
 
-        // 仅透传 ELVES_USER_PROFILE / ELVES_USER_LOCALAPPDATA 时，状态目录与旧目录均归属真实用户，
-        // 且不触发 state_dir_redirected，确保旧版升级仍检查原用户旧目录服务。
+        // 仅透传 ELVES_USER_PROFILE 时，状态目录归属真实用户且不触发 state_dir_redirected。
         assert_eq!(
             resolve_app_state_dir_with(None, Some(real_home.as_os_str()), Some(admin_home.clone())),
             real_home.join(APP_STATE_DIR)
@@ -425,14 +384,6 @@ mod tests {
         assert_eq!(
             resolve_user_home_dir_with(Some(real_home.as_os_str()), Some(admin_home.clone())),
             Some(real_home.clone())
-        );
-        assert_eq!(
-            resolve_legacy_desktop_candidates_with(
-                Some(real_local.as_os_str()),
-                Some(admin_local.as_os_str()),
-                Some(admin_local.clone()),
-            ),
-            vec![real_local.join("com.elves.app")]
         );
 
         // 相对路径或空串不可覆盖默认主目录。

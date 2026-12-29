@@ -1101,18 +1101,6 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
 !macroend
-!macro MigrateLegacyData EXECUTABLE STEP_PREFIX
-  ; 用户要求在安装包阶段识别旧版目录并将配置与数据单向同步到新版 `~/.elves`（含 `desktop`、`cli`），
-  ; 旧目录保持只读不变；进入新格式迁移前必须确认来源同步成功，不能带着不完整数据继续启用新版。
-  DetailPrint "${STEP_PREFIX}正在核对并同步旧版配置与数据…"
-  Delete "$PLUGINSDIR\install-error.txt"
-  nsExec::ExecToLog '"${EXECUTABLE}" --migrate-legacy-data --error-file "$PLUGINSDIR\install-error.txt"'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "旧版配置同步未完成（退出码 $0），尚未替换已安装程序。"
-    !insertmacro ShowErrorFileAndAbort "$PLUGINSDIR\install-error.txt" "旧版配置与数据同步未完成，尚未替换已安装的 Elves 程序。请查看安装详情或日志后重试。" "旧版数据同步未完成，已保留旧版程序。"
-  ${EndIf}
-!macroend
 
 Section "Install"
   InitPluginsDir
@@ -1144,12 +1132,11 @@ Section "Install"
     SetErrorLevel 1
     Abort "准备安装辅助程序失败。"
   ${EndIf}
-  !insertmacro StopClients "$PLUGINSDIR\elves-shutdown-helper.exe" "[1/5] " ElevateInstallerAndQuit
-  !insertmacro PrepareShutdown "$PLUGINSDIR\elves-shutdown-helper.exe" install "安装" "[2/5] "
-  !insertmacro StopElves "$PLUGINSDIR\elves-shutdown-helper.exe" "[3/5] "
-  !insertmacro MigrateLegacyData "$PLUGINSDIR\elves-shutdown-helper.exe" "[4/5] "
+  !insertmacro StopClients "$PLUGINSDIR\elves-shutdown-helper.exe" "[1/4] " ElevateInstallerAndQuit
+  !insertmacro PrepareShutdown "$PLUGINSDIR\elves-shutdown-helper.exe" install "安装" "[2/4] "
+  !insertmacro StopElves "$PLUGINSDIR\elves-shutdown-helper.exe" "[3/4] "
   ; 由临时 helper 按实际变更临时备份并负责失败恢复；提交并校验成功后清理副本，不永久积累。
-  DetailPrint "[5/5] 正在校验并更新 Elves 程序与数据…"
+  DetailPrint "[4/4] 正在校验并更新 Elves 程序与数据…"
   Delete "$PLUGINSDIR\install-error.txt"
   Push "$INSTDIR"
   Call FormatCliDirArg

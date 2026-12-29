@@ -336,13 +336,13 @@ test("Stage 3B：无早停定向 AST 变异 + DMS 涵盖归约 + 护栏锁定最
 });
 
 test("Stage 4：静默陈旧四象限分诊、机器可读退役元数据双向校验与连带深度清理", () => {
-  // 1. 真实仓库生命周期注册表校验（Cargo.toml=0.2.2 应准确识别 3 条 v0.2.2 到期兼容项且 0 悬空标注）
+  // 1. 真实仓库生命周期注册表校验（v0.2.2 三条历史兼容已完成退役清理，当前应 0 到期、0 悬空标注）
   const liveLifecycle = evaluateLifecycleRegistry(REPO_ROOT);
-  assert.equal(liveLifecycle.exitCode, EXIT_FINDINGS);
+  assert.equal(liveLifecycle.exitCode, EXIT_OK);
   assert.equal(liveLifecycle.violations.filter(v => v.kind === "dangling_inline_annotation").length, 0, "仓内 @elves-test-lifecycle 注释必须与注册表完全对齐");
-  assert.equal(liveLifecycle.summary.dueEntries, 3, "v0.2.2 应检出 3 条历史兼容到期条目");
+  assert.equal(liveLifecycle.summary.dueEntries, 0, "v0.2.2 兼容退役清理完成后不应残留未清理到期条目");
 
-  const plan = buildDeepCleanPlan(REPO_ROOT, "RETIRE-V022-LEGACY-MIGRATION");
+  const plan = buildDeepCleanPlan(REPO_ROOT, "RETIRE-REACT19-MD-BASELINE");
   assert.equal(plan.exitCode, EXIT_OK);
   assert.ok(plan.plan.coupledTests.length >= 1);
 

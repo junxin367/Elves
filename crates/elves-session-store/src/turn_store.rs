@@ -18,7 +18,7 @@ use crate::blob_codec::{
     decompress_utf8_with_limit, defer_turn_outputs_for_view,
     extract_and_defer_turn_outputs_with_existing, turn_has_deferred_output,
 };
-use crate::legacy_import::is_metrics_retired_turn;
+use crate::incremental_sync::is_metrics_retired_turn;
 use crate::schema::{SCHEMA_VERSION, with_savepoint};
 
 /// 用户轻目录 `user_preview` 最大预览字符数。

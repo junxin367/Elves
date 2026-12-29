@@ -1073,14 +1073,7 @@ crate::session_store_bridge::impl_mirror_conversation!(Conversation, "antigravit
 crate::session_store_bridge::impl_backend_session_store_readers!(
     Antigravity,
     backend = "antigravity",
-    map = |snap| &snap.conversations,
-    legacy_path = |svc, c| Some(svc.directory.join(TURNS_DIR).join(format!("{}.json", c.id))),
-    normalize_cold = |c| {
-        let native_id = c.native_id.clone();
-        Some(Box::new(move |turns| {
-            let _ = normalize_loaded_turns(turns, &native_id);
-        }))
-    }
+    map = |snap| &snap.conversations
 );
 #[cfg(test)]
 crate::session_store_bridge::impl_backend_store_test_helpers!(
@@ -1349,7 +1342,6 @@ impl Antigravity {
     fn recover_loaded_conversation_turns_on_startup(
         conversation: &mut Conversation,
         local_gemini_root: Option<&Path>,
-        turn_file: PathBuf,
         turn_cache: &Arc<crate::turn_cache::BoundedTurnCache>,
         session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         metadata_changed: &mut bool,
@@ -1420,19 +1412,17 @@ impl Antigravity {
         conversation
             .turns
             .seed_into_slot_with(&id, turn_cache, keep_unmirrored, || {
-                antigravity_turn_loader(id.clone(), turn_file, native_id, session_store)
+                antigravity_turn_loader(id.clone(), native_id, session_store)
             });
     }
 
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
-    /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
-    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）。
+    /// 重启期对活跃/排队 `eager` 会话直接从 SQLite WAL 还原最新轮次完成中断收尾。
     pub(crate) fn new_with_session_store_and_logger(
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
         diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     ) -> anyhow::Result<Arc<Self>> {
-        let turns_dir = directory.join(TURNS_DIR);
         let ctx = crate::session_store_bridge::open_backend_startup_context::<SavedStore>(
             directory,
             crate::storage::Domain::Antigravity,
@@ -1470,7 +1460,6 @@ impl Antigravity {
                 || !conversation.remote_queue.messages.is_empty()
                 || !conversation.pending_steering_records.is_empty()
                 || recovery_eager_ids.contains(&conversation.id);
-            let turn_file = turns_dir.join(format!("{}.json", conversation.id));
             if conversation.turns.is_empty() {
                 if eager {
                     let from_sqlite = session_store
@@ -1479,15 +1468,9 @@ impl Antigravity {
                         .flatten();
                     if let Some(turns) = from_sqlite {
                         conversation.turns = turns.into();
-                    } else if turn_file.is_file()
-                        && let Ok(bytes) = std::fs::read(&turn_file)
-                        && let Ok(turns) = serde_json::from_slice::<Vec<Value>>(&bytes)
-                    {
-                        conversation.turns = turns.into();
                     } else {
                         conversation.turns = unloaded_turns_with_cache(
                             conversation.id.clone(),
-                            turn_file.clone(),
                             conversation.native_id.clone(),
                             &turn_cache,
                             &session_store,
@@ -1496,7 +1479,6 @@ impl Antigravity {
                 } else {
                     conversation.turns = unloaded_turns_with_cache(
                         conversation.id.clone(),
-                        turn_file.clone(),
                         conversation.native_id.clone(),
                         &turn_cache,
                         &session_store,
@@ -1507,7 +1489,6 @@ impl Antigravity {
                 Self::recover_loaded_conversation_turns_on_startup(
                     conversation,
                     local_gemini_root.as_deref(),
-                    turn_file,
                     &turn_cache,
                     &session_store,
                     &mut metadata_changed,
@@ -1859,25 +1840,18 @@ impl Antigravity {
         agy_update::clamp_wait(earliest)
     }
 
-    /// 一次性低优先级后台回填旧版存档缺失的 `last_turn_outcome` 摘要：
-    /// 仅在存在 `decode_cached_outcome == None` 的旧存档冷会话时触发；只读扫描侧文件计算摘要并丢弃正文（不常驻内存），
-    /// 一次性写回 SQLite 后以后所有重启保持 0 读盘且永不丢失红三角与异常保护。
+    /// 一次性低优先级后台回填存档缺失的 `last_turn_outcome` 摘要：
+    /// 仅在存在 `decode_cached_outcome == None` 的冷会话时触发；从 SQLite 主存储读取轮次计算摘要并丢弃正文（不常驻内存），
+    /// 一次性写回后以后所有重启保持 0 读盘且永不丢失红三角与异常保护。
     #[cfg(not(test))]
     fn spawn_outcome_backfill(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
-        let missing: Vec<(String, String, PathBuf)> = {
+        let missing: Vec<(String, String)> = {
             let snapshot = self.saved.read_snapshot();
-            let turns_dir = self.directory.join(TURNS_DIR);
             snapshot
                 .conversations
                 .values()
                 .filter(|c| !c.deleted && decode_cached_outcome(&c.last_turn_outcome).is_none())
-                .map(|c| {
-                    (
-                        c.id.clone(),
-                        c.native_id.clone(),
-                        turns_dir.join(format!("{}.json", c.id)),
-                    )
-                })
+                .map(|c| (c.id.clone(), c.native_id.clone()))
                 .collect()
         };
         if missing.is_empty() {
@@ -1895,33 +1869,17 @@ impl Antigravity {
             let bridge = Arc::clone(&service.session_store);
             let computed = tokio::task::spawn_blocking(move || {
                 let mut outcomes = Vec::with_capacity(missing.len());
-                for (id, native_id, path) in missing {
-                    let sqlite_turns = bridge
-                        .load_session_turns_hydrated_blocking(&id)
-                        .ok()
-                        .flatten();
-                    let encoded = if let Some(mut turns) = sqlite_turns {
-                        let _ = normalize_loaded_turns(&mut turns, &native_id);
-                        Some(encode_cached_outcome(
-                            crate::service_history::latest_turn_outcome(&turns, false),
-                        ))
-                    } else {
-                        match std::fs::read(&path) {
-                            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                                Ok(mut turns) => {
-                                    let _ = normalize_loaded_turns(&mut turns, &native_id);
-                                    Some(encode_cached_outcome(
-                                        crate::service_history::latest_turn_outcome(&turns, false),
-                                    ))
-                                }
-                                Err(_) => Some(encode_cached_outcome(Value::Null)),
-                            },
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                Some(encode_cached_outcome(Value::Null))
-                            }
-                            // 瞬时 IO 占锁错误跳过本次回填，留待下次重启或按需访问处理。
-                            Err(_) => None,
+                for (id, native_id) in missing {
+                    let encoded = match bridge.load_session_turns_hydrated_blocking(&id) {
+                        Ok(Some(mut turns)) => {
+                            let _ = normalize_loaded_turns(&mut turns, &native_id);
+                            Some(encode_cached_outcome(
+                                crate::service_history::latest_turn_outcome(&turns, false),
+                            ))
                         }
+                        Ok(None) => Some(encode_cached_outcome(Value::Null)),
+                        // 瞬时 SQLite 占锁错误跳过本次回填，留待下次重启或按需访问处理。
+                        Err(_) => None,
                     };
                     if let Some(value) = encoded {
                         outcomes.push((id, value));
@@ -2593,7 +2551,6 @@ impl Antigravity {
         }
         // 落盘成功后将已加载正文交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用，
         // 已删除会话释放旧槽；同步所有会话的活跃状态，保证任务结束后立即允许 LRU 预算驱逐。
-        let turns_dir = self.directory.join(TURNS_DIR);
         for (id, c) in saved.conversations.iter_mut() {
             if c.deleted {
                 c.turns.clear_slot_after_commit();
@@ -2601,21 +2558,13 @@ impl Antigravity {
             }
             let active = c.effective_active_turn_id().is_some();
             if c.turns.is_loaded() {
-                let turn_file = turns_dir.join(format!("{id}.json"));
                 let native_id = c.native_id.clone();
                 c.turns.ensure_slot_with(id, &self.turn_cache, || {
-                    antigravity_turn_loader(
-                        id.to_owned(),
-                        turn_file,
-                        native_id,
-                        &self.session_store,
-                    )
+                    antigravity_turn_loader(id.to_owned(), native_id, &self.session_store)
                 });
                 c.turns.commit_to_slot(active);
             }
         }
-        // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
-        // 仅保留首次访问旧会话时的只读惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）。
         self.saved.publish(saved);
         if !post_meta_delete_ids.is_empty()
             && let Err(delete_err) = bridge
@@ -3469,13 +3418,12 @@ impl Antigravity {
         let allow_edit = !has_waiting && !occupied && !c.is_side();
 
         // ARCH-R02 阶段 A：Antigravity `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
-        // 冷会话仅首次按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值大输出返回 `deferOutput` 存根。
+        // 绝不唤醒内存 `OnceLock`，超阈值大输出返回 `deferOutput` 存根。
         match crate::session_store_bridge::read_history_from_session_store(
             &self.session_store,
             id,
             payload,
             self.loaded_session_store_memory_snapshot(id),
-            || self.export_session_store_snapshot(id),
             false,
             "Antigravity",
         )

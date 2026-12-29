@@ -5,9 +5,9 @@ use tempfile::tempdir;
 use crate::blob_codec::{MAX_HYDRATED_BLOB_BYTES, decompress_utf8_with_limit};
 use crate::schema::with_savepoint;
 use crate::{
-    CODEC_GZIP, DEFAULT_DEFER_OUTPUT_BYTES, SCHEMA_VERSION, SessionMeta, SessionStore,
-    UpsertTurnOptions, compress_utf8, deferred_stub_blob_id, import_legacy_session_json,
-    init_schema, verify_schema,
+    CODEC_GZIP, DEFAULT_DEFER_OUTPUT_BYTES, IncrementalTurnPatch, SCHEMA_VERSION, SessionMeta,
+    SessionStore, UpsertTurnOptions, compress_utf8, deferred_stub_blob_id, init_schema,
+    verify_schema,
 };
 
 fn make_meta(session_id: &str, mtime: Option<i64>) -> SessionMeta {
@@ -499,126 +499,12 @@ fn delete_session_cascades_all_four_tables_without_touching_other_sessions() {
 }
 
 #[test]
-fn legacy_import_migrates_all_tables_and_is_idempotent_by_mtime() {
+fn upsert_turn_with_custom_defer_threshold_defers_output() {
     let store = SessionStore::open_in_memory().expect("打开内存库失败");
-    let sid = "claude-legacy-1";
-    let huge_output = "legacy-command-output-".repeat(300);
-    assert!(huge_output.len() > DEFAULT_DEFER_OUTPUT_BYTES);
-
-    let legacy_json = json!({
-        "model": "claude-sonnet-4-5",
-        "turns": [
-            {
-                "id": "legacy-t0",
-                "status": "completed",
-                "items": [
-                    { "id": "u0", "type": "userMessage", "content": "帮我检查日志" },
-                    { "id": "c0", "type": "commandExecution", "output": huge_output }
-                ]
-            },
-            {
-                "id": "legacy-t1",
-                "status": "completed",
-                "items": [
-                    { "id": "u1", "type": "userMessage", "content": "继续总结" }
-                ]
-            },
-            {
-                "_metricsRetired": true,
-                "_metricsRequests": {
-                    "retired-req-2": {
-                        "inputTokens": 300,
-                        "outputTokens": 100,
-                        "totalTokens": 400
-                    }
-                }
-            }
-        ]
-    });
-
-    let meta_v1 = make_meta(sid, Some(1_700_000_010_000));
-    let first_report = import_legacy_session_json(store.connection(), &meta_v1, &legacy_json)
-        .expect("首次旧 JSON 导入失败");
-    assert!(!first_report.skipped);
-    assert_eq!(first_report.imported_turns, 2);
-    assert_eq!(first_report.deferred_blobs, 1);
-
-    // 校验 4 表数据均已正确落盘，`_metricsRetired` 哨兵不入活跃轮次，大输出压入 session_item_outputs 并可还原。
-    let stored_meta = store
-        .get_session_meta(sid)
-        .expect("查询 meta 失败")
-        .expect("meta 应存在");
-    assert_eq!(stored_meta.turn_count, 2);
-    assert_eq!(stored_meta.schema_version, SCHEMA_VERSION);
-    assert_eq!(stored_meta.legacy_source_mtime_ms, Some(1_700_000_010_000));
-
-    let win = store
-        .query_turns_around(sid, 0, 0, 2)
-        .expect("查询导入轮次失败");
-    assert_eq!(win.turns.len(), 2);
-    let blob_id = deferred_stub_blob_id(&win.turns[0].payload["items"][1]["output"])
-        .expect("导入的大输出应已拆离为存根");
-    assert_eq!(
-        store
-            .hydrate_output(sid, blob_id)
-            .expect("还原导入大输出失败")
-            .as_deref(),
-        Some(huge_output.as_str())
-    );
-
-    // 相同 legacy_source_mtime_ms 重复导入 -> 快速跳过，幂等零写。
-    let second_report = import_legacy_session_json(store.connection(), &meta_v1, &legacy_json)
-        .expect("重复导入失败");
-    assert!(second_report.skipped);
-    assert_eq!(second_report.imported_turns, 0);
-
-    // mtime 更新且旧文件缩短为 1 轮 -> 重新导入并清理尾部多余旧轮与旧大输出。
-    let meta_v2 = make_meta(sid, Some(1_700_000_020_000));
-    let shrunk_legacy = json!([
-        {
-            "id": "legacy-t0-new",
-            "status": "completed",
-            "items": [
-                { "id": "u0", "type": "userMessage", "content": "缩容后的单轮" }
-            ]
-        }
-    ]);
-    let third_report = import_legacy_session_json(store.connection(), &meta_v2, &shrunk_legacy)
-        .expect("mtime 变化重导失败");
-    assert!(!third_report.skipped);
-    assert_eq!(third_report.imported_turns, 1);
-    assert_eq!(store.list_user_index(sid).expect("索引失败").len(), 1);
-    assert_eq!(
-        store.hydrate_output(sid, blob_id).expect("查旧 blob 失败"),
-        None,
-        "重导后旧轮大输出应已清理"
-    );
-
-    // 批量多轮导入（60 轮）在跳过中间 COUNT(*) 后循环末一次性精准回写 turn_count。
-    let batch_sid = "batch-import-60-turns";
-    let batch_turns: Vec<Value> = (0..60_i64)
-        .map(|seq| {
-            json!({
-                "id": format!("bt-{seq}"),
-                "status": "completed",
-                "items": [{ "id": format!("bu-{seq}"), "type": "userMessage", "content": format!("第 {seq} 轮") }]
-            })
-        })
-        .collect();
-    let batch_report = import_legacy_session_json(
-        store.connection(),
-        &make_meta(batch_sid, Some(1_700_000_050_000)),
-        &json!({ "turns": batch_turns }),
-    )
-    .expect("批量导入 60 轮失败");
-    assert_eq!(batch_report.imported_turns, 60);
-    let batch_meta = store
-        .get_session_meta(batch_sid)
-        .expect("读取批量元数据失败")
-        .expect("批量元数据应存在");
-    assert_eq!(batch_meta.turn_count, 60);
-
-    // 自定义阈值选项接口烟测。
+    let sid = "custom-defer-threshold-1";
+    store
+        .upsert_session_meta(&make_meta(sid, None))
+        .expect("写入元数据失败");
     let opts = UpsertTurnOptions::new(4000).with_defer_threshold(16);
     let custom_receipt = store
         .upsert_turn_with_options(
@@ -924,15 +810,17 @@ fn update_existing_session_meta_preserves_counts_and_skips_missing() {
     let mut initial_meta = make_meta(sid, Some(1_700_000_005_000));
     initial_meta.title = "原始标题".into();
     initial_meta.updated_at_ms = 1_700_000_010_000;
-    let payload = json!({
-        "turns": [
-            make_turn("t0", "问题一", "ok"),
-            make_turn("t1", "问题二", "ok")
-        ]
-    });
+    let t0 = make_turn("t0", "问题一", "ok");
+    let t1 = make_turn("t1", "问题二", "ok");
     store
-        .import_legacy_session_json(&initial_meta, &payload)
-        .expect("导入失败");
+        .sync_turns_incremental(
+            &initial_meta,
+            &IncrementalTurnPatch {
+                total_active_turns: 2,
+                dirty_turns: vec![(0, &t0), (1, &t1)],
+            },
+        )
+        .expect("初始化写入失败");
 
     let mut renamed = SessionMeta::new(
         sid,

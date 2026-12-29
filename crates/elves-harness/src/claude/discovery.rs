@@ -1261,14 +1261,13 @@ impl Claude {
             );
         }
         // ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
-        // 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
+        // 仅读取 SQLite 主存储（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
         // `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
         match crate::session_store_bridge::read_history_from_session_store(
             &self.session_store,
             id,
             payload,
             self.loaded_session_store_memory_snapshot(id),
-            || self.export_session_store_snapshot(id),
             true,
             "Claude",
         )

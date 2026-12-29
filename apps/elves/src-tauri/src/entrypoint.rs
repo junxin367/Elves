@@ -77,7 +77,6 @@ pub fn run() {
                 | "--stop-remaining-elves"
                 | "--uninstall-managed-hooks"
                 | "--install-harness-upgrade"
-                | "--migrate-legacy-data"
         ) || arg == elves_core::local_proxy_service::PROXY_SERVICE_ARG
     }) {
         installer_output(&format!(
@@ -242,52 +241,6 @@ pub fn run() {
                         &format!(
                             "Elves 升级未能完成。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n诊断日志：\r\n{}\r\n\r\n请保留现有程序、数据及安装备份，根据上述原因处理后重试安装。",
                             log_path.display()
-                        ),
-                    );
-                }
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    // 用户要求在安装包阶段识别旧版目录并单向同步配置与数据到新版 `~/.elves` 目录，
-    // 不干扰其他无关应用目录；由 NSIS 调用此专用模式并按系统代码页输出安装日志。
-    if std::env::args().any(|arg| arg == "--migrate-legacy-data") {
-        let error_file = optional_path_arg("--error-file");
-        match elves_core::legacy_migration::migrate_default_legacy_data() {
-            Ok(report) => {
-                for line in report.summary_lines() {
-                    installer_output(&line);
-                }
-                let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                    "installer.legacy_data_migration",
-                    &report,
-                );
-                if report.has_failures() {
-                    if let Some(path) = error_file.as_deref() {
-                        let summary = report.summary_lines().join("\r\n");
-                        write_installer_error_file(
-                            path,
-                            &format!(
-                                "旧版配置与数据同步未完成，尚未替换已安装的 Elves 程序。\r\n\r\n同步详情：\r\n{summary}\r\n\r\n请处理后重新运行安装程序。"
-                            ),
-                        );
-                    }
-                    std::process::exit(1);
-                }
-            }
-            Err(error) => {
-                let detail = format!("{error:#}");
-                installer_output(&format!("旧版数据同步失败：{detail}"));
-                let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                    "installer.legacy_data_migration_failed",
-                    serde_json::json!({"message": detail}),
-                );
-                if let Some(path) = error_file.as_deref() {
-                    write_installer_error_file(
-                        path,
-                        &format!(
-                            "旧版配置与数据同步失败，尚未替换已安装的 Elves 程序。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n请处理后重新运行安装程序。"
                         ),
                     );
                 }
