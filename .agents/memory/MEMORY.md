@@ -21,7 +21,7 @@
 
 ## 本机调试、安全边界、安装与诊断
 
-- [Elves AI 调试（CDP）与隔离运行](elves-ai-debug-cdp-access.md) — 开启与无 `Origin` 直连、WSL NAT 须用宿主机 `node.exe`、`/app-resources.json` 核对修订号；宿主窗口内 Agent 禁 `navigate/reload` 防白屏自杀；Debug 启停录制与 `elves-manager` 隔离验证
+- [Elves AI 调试（CDP）与隔离运行](elves-ai-debug-cdp-access.md) — 开启与无 `Origin` 直连、WSL NAT 须用宿主机 `node.exe`、`/app-resources.json` 核对修订号；宿主窗口防自杀禁令；Debug 启停录制、主动拟人五场景真窗巡检（滚动/跳转/流式查看/Win32 切后台等待回前台）与 `elves-manager` 隔离验证
 - [实机与 Debug 测试写操作边界](test-project-write-boundary.md) — 其他项目仅只读，真实 `/api/action/*` 与写文件仅限专用 `test` 测试目录；严禁读写用户日常私有 WSL 实例（按 `distribution` 识别哈希实例 ID）
 - [状态目录诊断日志与排查证据位置](phone-diagnostics-log-location.md) — `~/.elves` 下手机上传报告（`remote-client-diagnostics/`）、`elves.log`（含本地拒绝的 WS 握手）、`harness.db`（`operation_receipts`）、公开价格缓存与原生 Codex rollout 路径
 - [安装器关停判定与 WER 快照过滤](installer-shutdown-judged-by-running-harness.md) — 安装器自行关停 Elves 绝不 `Abort`、过滤 `thread_count == 0` 的 WER 挂起快照、安装期停 `--proxy-service` 影响及隔离 `ELVES_STATE_DIR` 测 `--prepare-shutdown`
