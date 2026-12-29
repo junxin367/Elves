@@ -1798,5 +1798,16 @@ mod tests {
             guarded_running[1]["waveCompleted"].is_null(),
             "执行中的 inProgress 轮次不得从转录提前回填 waveCompleted"
         );
+
+        // 两阶段闭环：同一轮次结束变为 completed 后，再次同步必须正常补齐波次边界
+        live_and_commentary[1]["status"] = json!("completed");
+        live_and_commentary[1]["turnCompletedAtMs"] = json!(t0_ms + 65_000);
+        assert!(sync_turn_wave_boundaries_from_transcript(
+            &mut live_and_commentary,
+            &parsed.turns
+        ));
+        let settled_backfilled = live_and_commentary[1]["items"].as_array().unwrap();
+        assert_eq!(settled_backfilled[1]["phase"], "final_answer");
+        assert_eq!(settled_backfilled[1]["waveCompleted"], true);
     }
 }

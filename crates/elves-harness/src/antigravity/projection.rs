@@ -2119,6 +2119,10 @@ fn project_tool_call(
             .as_i64()
             .or_else(|| raw_output["exit_code"].as_i64())
             .or_else(|| existing.and_then(|e| e["exitCode"].as_i64()));
+        // 用户要求（2026-12-29）：显式 IsDaemon: true 守护命令透传公开 isDaemon: true 字段（不被 public_sanitize 剥离），
+        // 避免前端等待进度投影把守护进程存活期间的正式状态汇报误折入过程组。
+        let is_daemon = super::task_notices::is_daemon_command_args(&raw_input)
+            || existing.is_some_and(|e| e["isDaemon"] == true);
         let mut item = json!({
             "id": item_id,
             "type": "commandExecution",
@@ -2129,6 +2133,9 @@ fn project_tool_call(
             "startedAtMs": started_at,
         });
         attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
+        if is_daemon {
+            item["isDaemon"] = json!(true);
+        }
         if let Some(code) = exit_code {
             item["exitCode"] = json!(code);
         }

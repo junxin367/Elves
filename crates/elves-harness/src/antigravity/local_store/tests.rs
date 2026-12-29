@@ -462,10 +462,27 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
     assert_eq!(count(&parse(&rows[..5])), 0, "只有回执，没有续跑");
     let projected = parse(&rows);
     let items = projected[0]["items"].as_array().unwrap();
+    assert_eq!(
+        items[1]["isDaemon"], true,
+        "本地转录 IsDaemon:true 命令必须写入 isDaemon:true"
+    );
     assert_eq!(items[1]["backgroundStatus"], "completed");
     assert_eq!(items[1]["aggregatedOutput"], "Command exited with code 0.");
     assert_eq!(items[3]["type"], "backgroundTaskContinuation");
     assert_eq!(items[4]["text"], "原生回复");
+    // 运行中（尚无 backgroundSummary）的托管守护命令亦须经 merge_managed 即时补齐 isDaemon: true
+    let mut running_managed = vec![json!({"id":"agy-turn-running-daemon","items":[
+        {"type":"commandExecution","id":"agy-tool-run","command":"test","status":"inProgress","aggregatedOutput":LAUNCH}]})];
+    let running_projected = parse(&rows[..4]);
+    assert_eq!(running_projected[0]["items"][1]["isDaemon"], true);
+    assert!(super::super::task_notices::merge_managed(
+        &mut running_managed,
+        &running_projected
+    ));
+    assert_eq!(
+        running_managed[0]["items"][0]["isDaemon"], true,
+        "运行中托管守护命令在终态回执到达前也必须补齐 isDaemon:true"
+    );
     let mut managed = vec![
         json!({"id":"agy-turn-test","error":{"message":"原错误"},"items":[
         {"type":"commandExecution","id":"agy-tool-one","command":"test","aggregatedOutput":LAUNCH},
@@ -485,6 +502,7 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
         super::super::task_notices::merge_managed(&mut managed, &projected);
     }
     assert_eq!(count(&managed), 1);
+    assert_eq!(managed[0]["items"][0]["isDaemon"], true);
     assert_eq!(managed[0]["items"][1]["id"], items[3]["id"]);
     assert_eq!(managed[0]["items"][2]["id"], "agy-msg-one");
     assert_eq!(
@@ -681,6 +699,7 @@ fn non_daemon_slow_foreground_command_is_always_excluded_from_records_and_card_b
         "带 PreToolUse 横幅的终态回执必须正常结算并解除宿主等待保护"
     );
     let cmd_card = &finished.turns[0]["items"][1];
+    assert!(cmd_card["isDaemon"].is_null());
     assert!(cmd_card["backgroundTaskId"].is_null());
     assert!(cmd_card["backgroundStatus"].is_null());
     assert_eq!(cmd_card["status"], "completed");

@@ -74,7 +74,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 // v17 统一无文本/纯媒体 USER_INPUT 身份真源并投影外部多模态附件展示胶囊。
 // v18 对齐实时 ACP 流时序：单步 PLANNER_RESPONSE 同时携带回复正文与工具调用时先落位 agentMessage 再落位工具调用项（goalCompleted 哨兵事件仍置于工具项之后）。
 // v19 标记轮内响应波次边界（phase / waveCompleted / waveDurationMs）并回填托管历史轮次，防止前序已完结主回复被后续后台唤醒回执折入用时分组。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 19;
+// v20 透传并回填守护命令 commandExecution.isDaemon: true，防止守护进程存活期间的正式状态汇报被误折入等待进度过程组。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 20;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);

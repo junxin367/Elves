@@ -226,7 +226,7 @@ export function restoreSealedReplyMetadata(raw: ThreadTurnItem, sealedBoundaries
   const sealed = sealedBoundaries.get(raw.id);
   if (!sealed || !sealed.isReplyBoundary) return raw;
   const rec = raw as Record<string, unknown>;
-  if (rec.phase === "commentary" || raw.agyTaskProgress === true) return raw;
+  if (rec.phase === "commentary") return raw;
   if (!sealed.replyCompleted) {
     // 流式输出中的 final_answer：仅保护 phase 不被无字段增量抹掉，绝不提前把 status="inProgress" 篡改为 "completed"（避免打断 StreamPacer 流式出字节奏）
     if (rec.phase === "final_answer") return raw;

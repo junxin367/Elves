@@ -240,3 +240,75 @@ fn wave_terminal_reply_seals_both_main_and_passive_wakeup_waves_and_marks_commen
     assert_eq!(msgs[3]["phase"], "final_answer");
     assert_eq!(msgs[3]["waveCompleted"], true);
 }
+
+#[test]
+fn daemon_command_projection_sets_and_preserves_public_is_daemon() {
+    let mut turn = json!({
+        "id": "turn-daemon-flag",
+        "status": "inProgress",
+        "turnStartedAtMs": 1_000,
+        "items": [],
+    });
+    // 1) 实时 ACP 显式 IsDaemon: true 守护命令必须在 commandExecution 写入公开 isDaemon: true
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "daemon-1",
+            "kind": "execute",
+            "title": "Start watcher daemon",
+            "status": "in_progress",
+            "rawInput": {
+                "CommandLine": "python watchctl.py run",
+                "IsDaemon": true,
+                "WaitMsBeforeAsync": 1000
+            }
+        }),
+        2_000,
+    );
+    // 后续 tool_call_update 不再携带 rawInput 时仍须保留 isDaemon: true
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "daemon-1",
+            "kind": "execute",
+            "status": "in_progress",
+            "content": [{"type": "content", "content": {"type": "text", "text": "watcher started"}}]
+        }),
+        3_000,
+    );
+    // 2) 非守护普通命令不得误标 isDaemon
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fg-1",
+            "kind": "execute",
+            "title": "Run tests",
+            "status": "in_progress",
+            "rawInput": {
+                "CommandLine": "cargo test",
+                "WaitMsBeforeAsync": 5000
+            }
+        }),
+        4_000,
+    );
+    let items = turn["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["type"], "commandExecution");
+    assert_eq!(items[0]["isDaemon"], true);
+    assert!(items[1]["isDaemon"].is_null());
+
+    // 3) 经下发脱敏（sanitize_emitted_item 与 public_sanitize）后，公开字段 isDaemon: true 必须完整保留而内部 _acpRawInput 被剥离
+    let emitted = crate::antigravity::turn_sync::sanitize_emitted_item(items[0].clone());
+    assert_eq!(emitted["isDaemon"], true);
+    assert!(emitted.get("_acpRawInput").is_none());
+    let mut public_val = items[0].clone();
+    elves_protocol_types::public_sanitize::sanitize_public_item(
+        &mut public_val,
+        elves_protocol_types::public_sanitize::SanitizeProfile::Strict,
+    );
+    assert_eq!(public_val["isDaemon"], true);
+    assert!(public_val.get("_acpRawInput").is_none());
+}

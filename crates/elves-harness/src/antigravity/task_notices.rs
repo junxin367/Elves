@@ -672,11 +672,13 @@ impl TaskNotices {
             return;
         };
         let (mut task, promoted_bg_task, attach_card_bg_fields) = match &launch {
-            Launch::Command { command, is_daemon } => (
-                json!({"type":"commandExecution","command":command}),
-                *is_daemon,
-                *is_daemon,
-            ),
+            Launch::Command { command, is_daemon } => {
+                let mut cmd_task = json!({"type":"commandExecution","command":command});
+                if *is_daemon {
+                    cmd_task["isDaemon"] = json!(true);
+                }
+                (cmd_task, *is_daemon, *is_daemon)
+            }
             Launch::Timer {
                 prompt,
                 seconds,
@@ -714,6 +716,7 @@ impl TaskNotices {
         });
         if attach_card_bg_fields && let Some((t, i)) = owner {
             for field in [
+                "isDaemon",
                 "backgroundTaskId",
                 "backgroundStatus",
                 "backgroundStartedAtMs",
@@ -1106,6 +1109,12 @@ pub(super) fn merge_managed<T: crate::turn_cache::TurnMut>(
             continue;
         }
         let target = &mut saved[t].as_value_mut()["items"][i];
+        // 运行中与已结束的托管守护命令均需即时补齐 isDaemon: true（不能等 backgroundSummary 落盘后才写），
+        // 以自愈升级前已落盘但缺少 isDaemon 标记的守护进程条目。
+        if item["isDaemon"] == true && target["isDaemon"] != true {
+            target["isDaemon"] = json!(true);
+            visible_changed = true;
+        }
         if is_timer(item) {
             for field in [
                 "backgroundTaskId",

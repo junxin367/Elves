@@ -118,7 +118,7 @@ import type { ReaderController } from "./runtime/readerController";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
 import { projectAntigravityTaskProgress, projectTurnTimelineWaves } from "./turnWaveProjector";
-import { clearAllWaveWatermarksForTest, clearWaveWatermarksForThread, registerWaveWatermarkPurgeListener } from "./waveLifecycleModel";
+import { clearAllWaveWatermarksForTest, clearWaveWatermarksForThread, readTurnWaveWatermarks, registerWaveWatermarkPurgeListener } from "./waveLifecycleModel";
 
 export type ActivityExtraBodyEntry =
   | {
@@ -3394,10 +3394,16 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       options?.threadRunning === true &&
       turnStatus !== "inProgress" &&
       !isCompactionLocked;
-    // 先识别等待进度：即使后台续跑通知本身不展示，也不能跨过它折叠上一段正式答复；同步透传 passiveAgyRunning 以覆盖被动唤醒波次内的实时等待进度。
+    // 先识别等待进度：即使后台续跑通知本身不展示，也不能跨过它折叠上一段正式答复；
+    // 同步透传 passiveAgyRunning 与已封口水位，覆盖被动唤醒波次内的实时等待进度并守住链式唤醒 G(settled -> G settled)。
     const turn = filterVisibleTaskTurn(
       options?.backend === "antigravity"
-        ? projectAntigravityTaskProgress(enrichedTurn, isLastRealTurn && turnStatus === "inProgress" && options.threadRunning !== false, passiveAgyRunning)
+        ? projectAntigravityTaskProgress(
+            enrichedTurn,
+            isLastRealTurn && turnStatus === "inProgress" && options.threadRunning !== false,
+            passiveAgyRunning,
+            readTurnWaveWatermarks(options?.threadId, enrichedTurn.id),
+          )
         : enrichedTurn,
     );
     const turnStartItemCount = items.length;
