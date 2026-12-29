@@ -21,6 +21,8 @@ export const EXIT_UNMEASURED = 2;
 export const DEFAULT_IGNORED_DIRS = new Set([
   ".git",
   ".worktrees",
+  ".claude",
+  ".codex",
   ".dev-tools",
   ".venv",
   "venv",
