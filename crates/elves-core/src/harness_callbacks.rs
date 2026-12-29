@@ -3,7 +3,7 @@
 //! 架构边界（用户要求 2026-12-23）：`harness-exec` 仅供 Elves Harness 内部使用，不向 Agent 提供 MCP、`cmd.exe` 垫片或环境变量。
 //! 1. 后台官方 TUI（`quota_tui` 额度刷新与 `rewind_tui` 消息回退）触发 `--agy-statusline-sink <quota|rewind>`；
 //!    优先由同目录无窗口轻量回调器 `elves-callback`（Debug 版 `elves-callback-debug`）执行，避免每次加载主程序的 Tauri/WebView2 依赖（本机实测单次约 14ms，主程序兜底约 529ms）；
-//! 2. 受管钩子 `--managed-hook <hook-name>` 由 [`ManagedHookRegistry`] 按名称分发，默认内置 `elves-antigravity-cmd-timeout`，
+//! 2. 受管钩子 `--managed-hook <hook-name>` 由 [`ManagedHookRegistry`] 按名称分发，
 //!    异常、超限或未知钩子写入脱敏诊断日志并安全放行 `{}`。
 
 use std::collections::HashMap;
@@ -26,11 +26,7 @@ pub const AGY_STATUSLINE_MAX_OUTPUT: usize = 256 * 1024;
 
 /// Harness 内置受管钩子命令行参数名。
 pub const MANAGED_HOOK_EXEC_ARG: &str = "--managed-hook";
-/// 首期 Antigravity 非守护后台命令默认超时唤醒钩子名（3 个 `-`，除 `elves-antigravity-` 外后缀 `cmd-timeout` 共 11 字符 ≤ 20）。
-pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT: &str = "elves-antigravity-cmd-timeout";
 pub const HOOK_ALLOW_EMPTY_JSON: &str = "{}";
-pub const ANTIGRAVITY_TIMEOUT_INJECT_JSON: &str =
-    r#"{"decision":"allow","overwrite":{"NotificationTimeoutSeconds":90}}"#;
 /// 受管钩子 stdin 读取上限（2 MiB）。
 pub const MANAGED_HOOK_MAX_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -52,7 +48,7 @@ pub fn callback_helper_executable() -> Option<PathBuf> {
 /// 依次优先同目录 `elves-callback(.exe)` → `service_fallback()` 主程序，确保仅返回真实存在的普通文件。
 ///
 /// 不回退到任意 `current_exe()`：单元测试二进制或未注册主程序的宿主进程不支持回调参数，
-/// 返回 `None` 才能让 `rewind_tui` 安全退回 PowerShell 兜底、`managed_hooks` 生成安全放行脚本。
+/// 返回 `None` 才能让 `rewind_tui` 安全退回 PowerShell 兜底。
 pub fn resolve_callback_executable(
     service_fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
@@ -188,14 +184,10 @@ impl Default for ManagedHookRegistry {
 
 impl ManagedHookRegistry {
     pub fn with_defaults() -> Self {
-        let mut reg = Self {
+        // 已下线的 Antigravity 超时钩子不再注册，旧脚本调用走未知钩子的原样放行路径。
+        Self {
             handlers: HashMap::new(),
-        };
-        reg.register(
-            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-            eval_antigravity_cmd_timeout,
-        );
-        reg
+        }
     }
 
     pub fn register(&mut self, name: impl Into<String>, handler: ManagedHookHandler) {
@@ -226,36 +218,6 @@ impl ManagedHookRegistry {
         };
         (handler(obj), None)
     }
-}
-
-fn eval_antigravity_cmd_timeout(obj: &serde_json::Map<String, Value>) -> String {
-    let event = obj
-        .get("hookEventName")
-        .or_else(|| obj.get("hook_event_name"))
-        .and_then(Value::as_str);
-    if event != Some("PreToolUse") {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    }
-    let Some(tool_call) = obj.get("toolCall").and_then(Value::as_object) else {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    };
-    if tool_call.get("name").and_then(Value::as_str) != Some("run_command") {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    }
-    let Some(args) = tool_call.get("args").and_then(Value::as_object) else {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    };
-    if args.get("IsDaemon").and_then(Value::as_bool) == Some(true) {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    }
-    let has_positive_timeout = match args.get("NotificationTimeoutSeconds") {
-        Some(Value::Number(num)) => num.as_f64().is_some_and(|v| v > 0.0),
-        _ => false,
-    };
-    if has_positive_timeout {
-        return HOOK_ALLOW_EMPTY_JSON.to_owned();
-    }
-    ANTIGRAVITY_TIMEOUT_INJECT_JSON.to_owned()
 }
 
 /// 执行受管钩子 stdio 流程，并在提供 `logger` 时记录超限、UTF-8 损坏、JSON 解析错误或未知钩子诊断日志（绝不记录原始 stdin 正文）。
@@ -399,38 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn cmd_timeout_hook_injects_90s_only_for_non_daemon_unbounded_run_command() {
-        let registry = ManagedHookRegistry::with_defaults();
-        let evaluate = |raw: &str| {
-            registry
-                .evaluate_checked(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT, raw)
-                .0
-        };
-        for injected in [
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff"}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff","NotificationTimeoutSeconds":0}}}"#,
-        ] {
-            assert_eq!(evaluate(injected), ANTIGRAVITY_TIMEOUT_INJECT_JSON);
-            // Windows 管道可能带 UTF-8 BOM，结果须一致。
-            assert_eq!(
-                evaluate(&format!("\u{feff}{injected}")),
-                ANTIGRAVITY_TIMEOUT_INJECT_JSON
-            );
-        }
-        // 守护命令、已显式设正数超时、其他工具或其他事件均原样输出 `{}`。
-        for passthrough in [
-            "",
-            "not-json",
-            r#"{"hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"IsDaemon":true}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"NotificationTimeoutSeconds":30}}}"#,
-        ] {
-            assert_eq!(evaluate(passthrough), HOOK_ALLOW_EMPTY_JSON);
-        }
-    }
-
-    #[test]
     fn hook_registry_dispatches_by_name_and_reports_why_input_was_allowed_through() {
         let mut registry = ManagedHookRegistry::with_defaults();
         registry.register("elves-custom-guard", |obj| {
@@ -447,7 +377,7 @@ mod tests {
             (allowed.clone(), Some("unknown_hook_name"))
         );
         assert_eq!(
-            registry.evaluate_checked(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT, "{bad json"),
+            registry.evaluate_checked("elves-custom-guard", "{bad json"),
             (allowed, Some("invalid_json_stdin"))
         );
     }

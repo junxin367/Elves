@@ -798,38 +798,7 @@ fn build_raw_hook_inventory_row(name: &str, val: &Value, read_only: bool) -> Val
 }
 
 /// 读取 Antigravity 用户级 `~/.gemini/config/hooks.json`（只返回具名钩子、监听事件和启停状态，不暴露 shell 命令原文）。
-pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
-    let path = hooks_config_path(gemini_root);
-    let (document, revision) = read_json_config_object(&path, "Antigravity hooks.json", false)?;
-    let Some(map) = document.as_object() else {
-        return Err(ApiError::new(
-            422,
-            "Antigravity hooks.json 必须为 JSON 对象",
-        ));
-    };
-    let rows: Vec<(String, Value)> = map
-        .iter()
-        .filter(|(_, val)| val.is_object())
-        .map(|(name, val)| {
-            (
-                name.to_ascii_lowercase(),
-                build_raw_hook_inventory_row(name, val, false),
-            )
-        })
-        .collect();
-    let data = sort_keyed_rows(rows);
-    Ok((
-        json!({
-            "data": data,
-            "enabled": Value::Null,
-            "message": "仅管理所选实例的用户级 ~/.gemini/config/hooks.json；每个具名钩子支持独立启停，插件钩子继续由插件管理。",
-        }),
-        revision,
-    ))
-}
-
-/// 读取 Antigravity `hooks.json` 并合并 Elves 内置 `elves-*` 受管钩子（含未安装占位与语法损坏零覆盖错误上报）。
-pub(crate) fn read_hooks_inventory_with_managed(
+pub(crate) fn read_hooks_inventory(
     gemini_root: &Path,
     read_only: bool,
 ) -> Result<(Value, String), ApiError> {
@@ -863,10 +832,10 @@ pub(crate) fn read_hooks_inventory_with_managed(
             "Antigravity hooks.json 必须为 JSON 对象",
         ));
     };
-    let managed_id = crate::managed_hooks::HOOK_ANTIGRAVITY_COMMAND_TIMEOUT;
-    let mut rows: Vec<(String, Value)> = map
+    // 超时钩子已下线，不生成占位行；同名用户钩子仍按原生配置展示。
+    let rows: Vec<(String, Value)> = map
         .iter()
-        .filter(|(name, val)| val.is_object() && name.as_str() != managed_id)
+        .filter(|(_, val)| val.is_object())
         .map(|(name, val)| {
             (
                 name.to_ascii_lowercase(),
@@ -874,16 +843,12 @@ pub(crate) fn read_hooks_inventory_with_managed(
             )
         })
         .collect();
-    rows.push((
-        managed_id.to_owned(),
-        crate::managed_hooks::build_antigravity_managed_hook_row(map.get(managed_id), read_only),
-    ));
     let data = sort_keyed_rows(rows);
     Ok((
         json!({
             "data": data,
             "enabled": Value::Null,
-            "message": "仅管理所选实例的用户级 ~/.gemini/config/hooks.json；Elves 受管钩子支持独立启停、手动卸载与重装，插件钩子继续由插件管理。",
+            "message": "仅管理所选实例的用户级 ~/.gemini/config/hooks.json；每个具名钩子支持独立启停，插件钩子继续由插件管理。",
         }),
         revision,
     ))

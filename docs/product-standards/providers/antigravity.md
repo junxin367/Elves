@@ -113,7 +113,7 @@ Antigravity 实例同时识别 Windows 本机（`agy.exe`、`%LOCALAPPDATA%\agy\
   **命名引擎边界**：Antigravity 实例与 Claude 账号登录方式（非 API 接入模式）的实例均不支持作为自动命名或提示词优化的执行引擎（Antigravity 下拉项显示“（暂不可用）”并禁用，Claude 账号登录方式直接隐藏不出现在实例选择中；服务端显式保存与运行期均拒绝 `antigravity:*` 及非 API 模式的 `claude:*`），仅作为被命名与待优化的会话对象使用 Codex 或 API 接入模式的 Claude 隔离引擎处理。
 - 完整实例设置页：会话实例（按实例隐藏/显示模型）、权限（按实例配置新会话默认权限模式）、自定义指令（读写 `~/.gemini/GEMINI.md`）、统一 Skills 矩阵（与 Codex / Claude 共享 `~/.agents/skills/` 单一源目录，本机 Antigravity 及共享宿主机 `.agents` 的 WSL Antigravity 通过 `~/.gemini/config/skills.json` 顶层 `exclude` 独立启停，Windows 本机同步经 `<state_dir>/antigravity-junction-skills.json` 将外部 NTFS Directory Junction 真实父目录幂等桥接到 `skills.json` 标准 `entries`/`include_only` 并在禁用/删除/卸载时回收，独立 WSL Antigravity 通过 `~/.gemini/config/skills/<id>` 软链接指向宿主机源目录）、统一 MCP 矩阵（与 Codex / Claude 跨实例统一管理，读写 `~/.gemini/config/mcp_config.json` 并按原生 `serverUrl` 同步）与钩子（读写 `~/.gemini/config/hooks.json` 并按具名钩子独立启停；
 
-  含 `elves-antigravity-cmd-timeout` 受管钩子的手动安装/卸载、历史自动注入条目清理、坏文件保护、未安装占位保留、宿主 `Draining` 换代与 NSIS 卸载自动清理，统一遵循 [`elves-*` 受管钩子约定](../core/instances.md#受管钩子)）。
+  仅展示实际配置的钩子，修改后让存量宿主进入 `Draining`，不强杀运行中的会话。旧版命令超时钩子的清理遵循[受管钩子约定](../core/instances.md#受管钩子)）。
 
 ## ACP 能力边界
 

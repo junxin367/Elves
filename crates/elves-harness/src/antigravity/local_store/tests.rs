@@ -1169,7 +1169,7 @@ fn scans_local_skills_and_reads_mcp_and_hooks_safely() {
     assert_eq!(rows[1]["enabled"], true);
     assert_eq!(rows[1]["transport"], "stdio");
 
-    let (hooks, _hrev) = read_hooks_inventory(&gemini).unwrap();
+    let (hooks, _hrev) = read_hooks_inventory(&gemini, false).unwrap();
     let hooks_json = serde_json::to_string(&hooks).unwrap();
     assert!(!hooks_json.contains("secret.sh"));
     let hrows = hooks["data"].as_array().unwrap();

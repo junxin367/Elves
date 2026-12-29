@@ -120,6 +120,48 @@ function isExplicitWaveStartItem(raw: ThreadTurnItem): boolean {
   return false;
 }
 
+// AGY 在命令或子代理还没结束时也会把等待进度记成 final_answer。只在同一段执行内用
+// 原生起止时间确认重叠，不匹配文案；独立续跑、用户追问和已结束轮次的末条答复仍可复制。
+export function projectAntigravityTaskProgress(turn: ThreadTurnRecord, running: boolean): ThreadTurnRecord {
+  const items = turn.items;
+  if (!items?.length) return turn;
+  let result: ThreadTurnItem[] | undefined;
+  let activeFrom = 0;
+  let activeUntil = 0;
+  let pending = -1;
+  const foldPending = () => {
+    if (pending < 0) return;
+    result ??= items.slice();
+    result[pending] = { ...items[pending]!, phase: "commentary", waveCompleted: false, waveDurationMs: undefined, agyTaskProgress: true };
+    pending = -1;
+  };
+  for (const [index, item] of items.entries()) {
+    if (isExplicitWaveStartItem(item)) {
+      pending = -1;
+      activeUntil = 0;
+      continue;
+    }
+    if (item.type === "commandExecution" || (item.type === "collabAgentToolCall" && item.tool === "spawn_agent")) {
+      const start = readNonNegMs(item.startedAtMs);
+      const live = running && (item.status === "inProgress" || item.status === "running");
+      const end = readNonNegMs(item.completedAtMs) ?? (live ? Infinity : 0);
+      if (start && start < end && end > activeUntil && item.isDaemon !== true) {
+        activeFrom = start;
+        activeUntil = end;
+      }
+      continue;
+    }
+    if (!isAgentMsgType(item.type) || item.delivery === "async" || item.requestUserInputAsync != null || item.phase === "commentary") continue;
+    if (item.status !== "completed" || !item.text?.trim() || !(item.waveCompleted === true || item.phase === "final_answer")) continue;
+    const at = readNonNegMs(item.sentAtMs) ?? readNonNegMs(item.startedAtMs);
+    if (turn.turnCompletedAtMs && at && at > turn.turnCompletedAtMs) break;
+    foldPending();
+    if (at && activeFrom <= at && at < activeUntil) pending = index;
+  }
+  if (running) foldPending();
+  return result ? { ...turn, items: result } : turn;
+}
+
 function hasInterveningToolOrSubagent(tail: readonly IndexedTurnItem[], deps: TurnWaveProjectorDeps, turnRunning: boolean): boolean {
   for (const entry of tail) {
     const candidate = entry.raw;
@@ -149,6 +191,8 @@ function splitCoarseSegmentByClosedReplies(segment: readonly IndexedTurnItem[], 
   let subStart = 0;
   for (let i = 0; i < segment.length; i += 1) {
     const raw = segment[i]!.raw;
+    // 仅跳过当前投影已确认的 AGY 等待进度，不改变其他实例或普通过程消息的历史边界。
+    if (raw.agyTaskProgress === true) continue;
     if (!isAgentMsgType(raw.type) || deps.isDuplicateAgyErrorMessage(raw)) continue;
     const rec = raw as Record<string, unknown>;
     if (rec.phase === "commentary" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;

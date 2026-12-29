@@ -38,12 +38,6 @@ const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
 /// 注入 WSL `agy acp` 子进程的纯标识环境变量：用于 `/proc/<pid>/environ` 精准区分自家共享宿主与外部进程，不干扰协议与凭据。
 pub(crate) const ELVES_ACP_CONN_ID_ENV: &str = "ELVES_ACP_CONN_ID";
-/// `agy` 原生进程级后台任务静默唤醒阈值环境变量（`backend.applyBackgroundTaskIdleNudgeOverride`）：
-/// 统一在 Elves 托管派生的全部本机（Windows / macOS）与 WSL `agy acp` 进程内注入 90 秒保护，替代全局 `hooks.json` 自动注入，
-/// 彻底根治 Windows 外部无控制台宿主 `cmd /s /c` 钩子弹窗（c75adb36）、macOS `/usr/bin/python3` 桩弹窗，以及 WSL `PreToolUse` 参数改写横幅污染工具输出与子进程开销。
-pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV: &str =
-    "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS";
-pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS: &str = "90";
 /// 多路复用模式下，对 `session/new` / `session/fork` 返回前提前到达的早到帧设置安全上界，避免未认领会话造成内存泄漏。
 const EARLY_SESSION_MAX_GROUPS: usize = 64;
 const EARLY_SESSION_MAX_FRAMES: usize = 256;
@@ -1367,15 +1361,12 @@ impl AcpClient {
     ) -> anyhow::Result<Command> {
         let verified_data_dir =
             app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
+        // 用户要求取消强制 90 秒唤醒：本机和 WSL 都沿用 agy 自身的后台提醒策略。
         let command = if config.is_local() {
             let mut cmd = crate::process::hidden_tokio_command(&config.executable);
             cmd.env(
                 super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
                 super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
-            );
-            cmd.env(
-                AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV,
-                AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS,
             );
             cmd.arg("acp");
             if dangerously_skip_permissions {
@@ -1411,9 +1402,6 @@ impl AcpClient {
                     "{}={}",
                     super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
                     super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE
-                ),
-                &format!(
-                    "{AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV}={AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS}"
                 ),
             ]);
             if let Some(conn_id) = wsl_conn_id.filter(|id| !id.is_empty()) {

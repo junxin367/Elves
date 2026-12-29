@@ -297,10 +297,9 @@ impl Antigravity {
             .await;
     }
 
-    /// OPT-036：在宿主准备与指纹计算前对目标 Antigravity 实例（含 Windows 本机与 WSL）执行幂等受管钩子自动安装/升级：
-    /// - 严格遵循 `userRemoved: true` 卸载记忆及坏 `hooks.json` 零覆盖保护；
+    /// 加载钩子指纹前清理已下线的旧版命令超时钩子，避免新宿主再次执行遗留脚本。
     /// - 无差异零写盘，对账异常仅记日志不阻塞会话启动；单测仅在显式配置隔离 `test_gemini_root` 时触发。
-    async fn reconcile_managed_hooks_before_host_prepare(
+    async fn remove_legacy_timeout_before_host_prepare(
         &self,
         config: &EnvConfig,
         gemini_root: Option<&Path>,
@@ -335,9 +334,15 @@ impl Antigravity {
                 user: &user,
                 gemini_root: &root,
                 user_home_root: user_home,
-                instance_home_display: None,
             };
-            let _ = crate::managed_hooks::reconcile_antigravity_managed_hooks(&state_dir, &target);
+            if let Err(error) =
+                crate::managed_hooks::remove_legacy_timeout_hook(&state_dir, &target)
+            {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "managed_hooks.legacy_cleanup_failed",
+                    serde_json::json!({"instanceId": instance_id, "error": error.to_string()}),
+                );
+            }
         })
         .await;
     }
@@ -355,7 +360,7 @@ impl Antigravity {
             spec.gemini_root.as_deref(),
         )
         .await;
-        self.reconcile_managed_hooks_before_host_prepare(&c.config, spec.gemini_root.as_deref())
+        self.remove_legacy_timeout_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
         let bundle = self
             .spawn_ready_host_bundle(
@@ -391,7 +396,7 @@ impl Antigravity {
             spec.gemini_root.as_deref(),
         )
         .await;
-        self.reconcile_managed_hooks_before_host_prepare(&c.config, spec.gemini_root.as_deref())
+        self.remove_legacy_timeout_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
         // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主；

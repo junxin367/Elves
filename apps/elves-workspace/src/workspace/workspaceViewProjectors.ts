@@ -117,7 +117,7 @@ import type { ComposerDraftPayload } from "./runtime/composerController";
 import type { ReaderController } from "./runtime/readerController";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
-import { projectTurnTimelineWaves } from "./turnWaveProjector";
+import { projectAntigravityTaskProgress, projectTurnTimelineWaves } from "./turnWaveProjector";
 
 export type ActivityExtraBodyEntry =
   | {
@@ -3357,7 +3357,15 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     // 按 6072e9be6 恢复（LP-0265 / LP-0138）：旧位置 assets/harness/features/conversation/transcript-events.js:86-210；
     // 投影前幂等执行 enrichTurnTranscriptEvents，确保 Claude 首次模型变更位于问题前、Claude/AGY 压缩严格按原生锚点定位、终态轮次结算未完成压缩。
     const enrichedTurn = protocolEnrichTurnTranscriptEvents(turnList[turnIndex]!, options?.transcriptEvents ?? new Map()) as ThreadTurnRecord;
-    const turn = filterVisibleTaskTurn(enrichedTurn);
+    // 先识别等待进度：即使后台续跑通知本身不展示，也不能跨过它折叠上一段正式答复。
+    const turn = filterVisibleTaskTurn(
+      options?.backend === "antigravity"
+        ? projectAntigravityTaskProgress(
+            enrichedTurn,
+            turnIndex === lastRealTurnIndex && readTurnStatusString(enrichedTurn.status) === "inProgress" && options.threadRunning !== false,
+          )
+        : enrichedTurn,
+    );
     const turnStartItemCount = items.length;
     // 按 6072e9be6 恢复（LP-0067）：旧位置 assets/harness/features/queue/sent-display.js:292；
     // 仅屏蔽未确认的 remotePendingInput，已获成功回执的 remoteConfirmedInput 必须保留显示。

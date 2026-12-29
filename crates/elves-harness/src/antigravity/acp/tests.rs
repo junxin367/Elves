@@ -175,10 +175,10 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
     );
     assert_eq!(command_env(&plain, "AGY_CLI_AUTO_COMPACT_OVERRIDE"), None);
     assert_eq!(command_args(&plain), vec!["acp"]);
-    // 90 秒唤醒：本机与 WSL 统一经进程级环境变量设置，零全局 hooks.json 污染。
+    // 不再强制缩短后台唤醒间隔，也不清空用户自行配置的环境变量。
     assert_eq!(
-        command_env(&plain, AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV),
-        Some(Some(AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS.into()))
+        command_env(&plain, "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS"),
+        None
     );
     // 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，agent 进程不得带上 Elves 工具变量或被改写 PATH。
     let injected: Vec<_> = plain
@@ -237,14 +237,13 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
             [
                 "env",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-                "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90",
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE=95%",
                 "/home/tester/.local/bin/agy",
                 "acp",
                 "--dangerously-skip-permissions",
             ]
         );
-        // 没有压缩阈值时也必须带禁用自更新与 90 秒后台静默唤醒变量。
+        // 没有压缩阈值时也必须禁用自更新。
         let bare = command_args(&AcpClient::acp_command(&wsl, "", "", None, false, None).unwrap());
         let env_at = bare.iter().position(|a| a == "env").unwrap();
         assert_eq!(
@@ -252,7 +251,6 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
             [
                 "env",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-                "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90",
                 "/home/tester/.local/bin/agy",
                 "acp"
             ]
