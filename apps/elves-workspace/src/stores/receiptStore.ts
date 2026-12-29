@@ -1236,16 +1236,22 @@ function advanceBlockingRequestVersion(
   return { accepted: true, nextVersion: incomingVersion, nextRetired };
 }
 
-function resolvePendingStorage(custom?: PendingReceiptStorageLike | null): PendingReceiptStorageLike | null {
-  if (custom !== undefined) return custom;
-  const g = globalThis as { readonly localStorage?: PendingReceiptStorageLike; readonly sessionStorage?: PendingReceiptStorageLike };
-  if (g.localStorage && typeof g.localStorage.getItem === "function" && typeof g.localStorage.setItem === "function") {
-    return g.localStorage;
-  }
-  if (g.sessionStorage && typeof g.sessionStorage.getItem === "function" && typeof g.sessionStorage.setItem === "function") {
-    return g.sessionStorage;
+function readGlobalPendingStorage(kind: "localStorage" | "sessionStorage"): PendingReceiptStorageLike | null {
+  try {
+    const g = globalThis as { readonly localStorage?: PendingReceiptStorageLike; readonly sessionStorage?: PendingReceiptStorageLike };
+    const candidate = g[kind];
+    if (candidate && typeof candidate.getItem === "function" && typeof candidate.setItem === "function") {
+      return candidate;
+    }
+  } catch {
+    // 受限 WebView 访问 localStorage/sessionStorage 可能抛 SecurityError，静默降级为仅内存态。
   }
   return null;
+}
+
+function resolvePendingStorage(custom?: PendingReceiptStorageLike | null): PendingReceiptStorageLike | null {
+  if (custom !== undefined) return custom;
+  return readGlobalPendingStorage("localStorage") ?? readGlobalPendingStorage("sessionStorage");
 }
 
 function normalizePersistenceScope(scope?: string | null): string {
@@ -1265,7 +1271,12 @@ function legacyRecordScope(raw: Record<string, unknown>): string | null {
 
 function readLegacyPendingArray(storage: PendingReceiptStorageLike | null, scope: string, mainThreadId?: string | null): Record<string, PendingReceiptEntry> {
   if (!storage) return {};
-  const raw = storage.getItem(LEGACY_PENDING_STORAGE_KEY);
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(LEGACY_PENDING_STORAGE_KEY);
+  } catch {
+    return {};
+  }
   if (!raw) return {};
   let parsed: unknown;
   try {
@@ -1413,9 +1424,9 @@ function removeSettledPendingFromLegacyAndRegistry(
   if (clearedIds.size === 0) return;
   removeLegacyRecordsFromSingleStorage(storage, targetScope, clearedIds);
   if (syncBrowserSessionStorage) {
-    const g = globalThis as { readonly sessionStorage?: PendingReceiptStorageLike };
-    if (g.sessionStorage && g.sessionStorage !== storage && typeof g.sessionStorage.getItem === "function") {
-      removeLegacyRecordsFromSingleStorage(g.sessionStorage, targetScope, clearedIds);
+    const browserSessionStorage = readGlobalPendingStorage("sessionStorage");
+    if (browserSessionStorage && browserSessionStorage !== storage) {
+      removeLegacyRecordsFromSingleStorage(browserSessionStorage, targetScope, clearedIds);
     }
   }
   for (const id of clearedIds) {
@@ -1561,9 +1572,19 @@ function normalizePersistedPendingEntry(value: unknown, scope: string): PendingR
 
 function readPersistedPendingMap(storage: PendingReceiptStorageLike | null, scope: string): Record<string, PendingReceiptEntry> {
   if (!storage) return {};
-  const raw = storage.getItem(pendingStorageKey(scope));
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(pendingStorageKey(scope));
+  } catch {
+    return {};
+  }
   if (!raw) return {};
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   const out: Record<string, PendingReceiptEntry> = {};
   for (const [rawKey, value] of Object.entries(parsed as Record<string, unknown>)) {
@@ -1594,11 +1615,15 @@ function writePersistedPendingMap(
     count += 1;
   }
   const key = pendingStorageKey(scope);
-  if (count === 0) {
-    storage.removeItem?.(key);
-    return;
+  try {
+    if (count === 0) {
+      storage.removeItem?.(key);
+      return;
+    }
+    storage.setItem(key, JSON.stringify(map));
+  } catch {
+    // 受限 WebView 或配额满时静默忽略持久化写入失败，保持内存态可用。
   }
-  storage.setItem(key, JSON.stringify(map));
 }
 
 /**
@@ -1761,9 +1786,9 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           entries = mergeHydratedPendingEntries(entries, legacyEntries);
         }
         if (options.storage === undefined) {
-          const g = globalThis as { readonly sessionStorage?: PendingReceiptStorageLike };
-          if (g.sessionStorage && g.sessionStorage !== storage && typeof g.sessionStorage.getItem === "function") {
-            const sessionLegacy = readLegacyPendingArray(g.sessionStorage, targetScope, hydrateOptions?.mainThreadId);
+          const browserSessionStorage = readGlobalPendingStorage("sessionStorage");
+          if (browserSessionStorage && browserSessionStorage !== storage) {
+            const sessionLegacy = readLegacyPendingArray(browserSessionStorage, targetScope, hydrateOptions?.mainThreadId);
             if (Object.keys(sessionLegacy).length > 0) {
               entries = mergeHydratedPendingEntries(entries, sessionLegacy);
             }

@@ -1096,6 +1096,180 @@ test("[LP-0673] 粘贴原位替换、#pair-status 分阶段状态、已验证但
   assert.equal(auth.getState().phase, "connected");
   auth.dispose();
 
+  // 1b) 非安全上下文（无 crypto.randomUUID）+ 非 UUID transport.randomId + 污染缓存自愈 + HTTP 400 真实文案透传
+  const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const makeMemStorage = (seed = {}) => {
+    const map = new Map(Object.entries(seed));
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: k => map.delete(k),
+    };
+  };
+  const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const boundGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  try {
+    Object.defineProperty(globalThis, "crypto", { value: { getRandomValues: boundGetRandomValues }, configurable: true });
+    const pollutedStorage = makeMemStorage({ "elves-remote-login-client-id": "elv-m5polluted-9x7y3z" });
+    const connectBodies = [];
+    const authHttp = createAuthController({
+      receiptStore: createReceiptStore(),
+      threadLiveStore: createThreadLiveStore(),
+      clientIdStorage: pollutedStorage,
+      transport: {
+        isElvesClient: () => false,
+        randomId: () => "elv-non-uuid-idempotency-key",
+        requestJson: async (path, body) => {
+          if (path === "/api/connect") {
+            connectBodies.push(body);
+            return { ok: true };
+          }
+          if (path === "/api/session") return { device: { id: "remote-http-1", createdAtMs: 200 }, capabilities: {} };
+          return { ok: true };
+        },
+      },
+    });
+    await authHttp.loginWithAccessKey("valid-access-key-123");
+    assert.equal(connectBodies.length, 1);
+    assert.match(String(connectBodies[0]?.clientId || ""), uuidV4Re, "非安全 HTTP 下 /api/connect 必须提交合法 UUID v4 而非幂等键");
+    assert.equal(pollutedStorage.getItem("elves-login-client-id"), connectBodies[0].clientId);
+    assert.equal(pollutedStorage.getItem("elves-remote-login-client-id"), null, "被污染的旧键必须清除");
+    authHttp.dispose();
+
+    // HTTP 400 保留服务端具体错误文案，仅 401 映射为密钥错误；已验证后 /api/session 401 经真实 RuntimeTransport.onUnauthorized 仍保留「授权未生效」
+    const [{ createFetchRuntimeTransport }, { randomId }] = await Promise.all([
+      importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts"),
+      importWorkspaceModule("apps/elves-workspace/src/protocol/core/util.ts"),
+    ]);
+    const errStorage = makeMemStorage();
+    let mode = "400";
+    let authErr = null;
+    const realRt = createFetchRuntimeTransport({
+      baseUrl: "http://127.0.0.1:1",
+      remoteRequestFn: null,
+      remoteRaceReadFn: null,
+      beginPwaForegroundWork: () => () => {},
+      receiveDiagnosticRequest: () => {},
+      fetchImpl: async url => {
+        const s = String(url);
+        if (s.includes("/api/connect")) {
+          if (mode === "400") {
+            return new Response(JSON.stringify({ ok: false, message: "客户端标识无效，请刷新页面后重试" }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (mode === "401") {
+            return new Response(JSON.stringify({ ok: false, message: "访问密钥不正确" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (s.includes("/api/session")) {
+          return new Response(JSON.stringify({ ok: false, message: "未授权" }), { status: 401, headers: { "Content-Type": "application/json" } });
+        }
+        if (s.includes("/api/login-status")) {
+          return new Response(JSON.stringify({ ok: true, loginLocked: false }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+      onUnauthorized: err => void authErr?.handleUnauthorized(err),
+    });
+    authErr = createAuthController({
+      receiptStore: createReceiptStore(),
+      threadLiveStore: createThreadLiveStore(),
+      clientIdStorage: errStorage,
+      transport: {
+        isElvesClient: () => false,
+        requestJson: (p, body, opts) => realRt.request(p, { method: body === undefined ? "GET" : "POST", body, ...opts }),
+      },
+    });
+    await assert.rejects(() => authErr.loginWithAccessKey("valid-access-key-123"));
+    assert.equal(authErr.getState().errorMessage, "客户端标识无效，请刷新页面后重试", "HTTP 400 必须透出服务端文案，不得误报访问密钥错误");
+    mode = "401";
+    await assert.rejects(() => authErr.loginWithAccessKey("valid-access-key-123"));
+    assert.equal(authErr.getState().errorMessage, "访问密钥错误，请重试。", "未认证 HTTP 401 须继续提示访问密钥错误");
+    mode = "session-401";
+    await assert.rejects(() => authErr.loginWithAccessKey("valid-access-key-123"));
+    await flushMicrotasks();
+    assert.equal(
+      authErr.getState().errorMessage,
+      "授权未生效，请重新输入访问密钥。",
+      "经生产 RuntimeTransport.onUnauthorized 时，/api/connect 200 后 /api/session 401 仍须保留「授权未生效」提示",
+    );
+    assert.equal(authErr.getState().authenticated, false);
+    // 非锁定态复核 /api/login-status 不得误清空当前登录错误文案
+    await authErr.checkLoginStatus();
+    assert.equal(authErr.getState().errorMessage, "授权未生效，请重新输入访问密钥。");
+    authErr.dispose();
+
+    // 本机桌面客户端构造不得向 clientIdStorage 写入无用远程标识
+    const nativeStorage = makeMemStorage();
+    const authNative = createAuthController({
+      receiptStore: createReceiptStore(),
+      threadLiveStore: createThreadLiveStore(),
+      clientIdStorage: nativeStorage,
+      transport: { isElvesClient: () => true, requestJson: async () => ({ ok: true }) },
+    });
+    assert.equal(authNative.getState().clientId, "");
+    assert.equal(nativeStorage.getItem("elves-login-client-id"), null, "本机桌面客户端启动不得写入远程 clientId 缓存");
+    authNative.dispose();
+
+    // 极端异常：crypto.getRandomValues 抛错或 crypto 缺失时，远程 clientId 降级空串且 randomId 不崩溃
+    for (const badCrypto of [
+      undefined,
+      {
+        getRandomValues() {
+          throw new Error("getRandomValues unavailable");
+        },
+      },
+    ]) {
+      Object.defineProperty(globalThis, "crypto", { value: badCrypto, configurable: true });
+      assert.ok(typeof randomId() === "string" && randomId().length > 0, "randomId 在 crypto 缺失或抛错时须安全降级");
+      const noCryptoBodies = [];
+      const authNoCrypto = createAuthController({
+        receiptStore: createReceiptStore(),
+        threadLiveStore: createThreadLiveStore(),
+        clientIdStorage: makeMemStorage(),
+        transport: {
+          isElvesClient: () => false,
+          randomId: () => "elv-fallback-id",
+          requestJson: async (path, body) => {
+            if (path === "/api/connect") {
+              noCryptoBodies.push(body);
+              return { ok: true };
+            }
+            if (path === "/api/session") return { device: { id: "remote-nocrypto", createdAtMs: 300 }, capabilities: {} };
+            return { ok: true };
+          },
+        },
+      });
+      await authNoCrypto.loginWithAccessKey("valid-access-key-123");
+      assert.equal(noCryptoBodies[0]?.clientId, "", "Web Crypto 不可用或抛错时 clientId 须降级空串，绝不崩溃或发送非 UUID");
+      authNoCrypto.dispose();
+    }
+
+    // 受限 WebView（localStorage getter 抛 SecurityError）下 receiptStore 持久化水合不得抛错阻断登录后进工作区
+    const origLsDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    try {
+      Object.defineProperty(globalThis, "localStorage", {
+        get() {
+          throw new DOMException("Access is denied", "SecurityError");
+        },
+        configurable: true,
+      });
+      const restrictedReceipts = createReceiptStore();
+      assert.equal(restrictedReceipts.getState().hydratePersistedPending("scope-restricted"), 0);
+    } finally {
+      if (origLsDesc) Object.defineProperty(globalThis, "localStorage", origLsDesc);
+      else delete globalThis.localStorage;
+    }
+  } finally {
+    if (origCryptoDesc) Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+  }
+
   // 2) 真实浏览器：粘贴原位替换、空粘贴/多行粘贴、#pair-status、/api/login-status 首次检查与 pagehide/pageshow
   await mountWorkspaceLoginInBrowser(sharedBrowser, {
     apiHandlerSource: `async (path, body) => {

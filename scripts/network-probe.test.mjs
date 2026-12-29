@@ -1934,12 +1934,58 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       cs.setAuthenticationRequired(true);
       assert.equal(cs.initialAuthenticationRequired, false, "本机 Elves 客户端禁止置位 initialAuthenticationRequired");
 
-      // 3) remoteLoginClientId 生成稳定 UUID v4 并持久化去重
+      // 3) remoteLoginClientId 生成稳定 UUID v4、兼容非安全上下文（无 crypto.randomUUID）、清理污染旧键并迁移合法旧键
+      const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
       const cid1 = cs.remoteLoginClientId();
       const cid2 = cs.remoteLoginClientId();
-      assert.match(cid1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+      assert.match(cid1, uuidV4Re);
       assert.equal(cid1, cid2, "同一浏览器重复读取 remoteLoginClientId 必须返回稳定标识");
       assert.equal(localStorage.getItem("elves-login-client-id"), cid1);
+
+      // 3a) 明文 HTTP（crypto.randomUUID 不可用）且存在被非 UUID 污染的旧键 elves-remote-login-client-id 时必须清理并重建 UUID v4
+      const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+      const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+      try {
+        Object.defineProperty(globalThis, "crypto", { value: { getRandomValues }, configurable: true });
+        localStorage.removeItem("elves-login-client-id");
+        localStorage.setItem("elves-remote-login-client-id", "elv-m5abcd12-9x7y3z2k1a");
+        const healed = cs.remoteLoginClientId();
+        assert.match(healed, uuidV4Re, "无 crypto.randomUUID 时必须通过 getRandomValues 生成合法 UUID v4");
+        assert.equal(localStorage.getItem("elves-login-client-id"), healed);
+        assert.equal(localStorage.getItem("elves-remote-login-client-id"), null, "被污染的旧错键须被自动清理");
+
+        // 3b) 合法旧错键 UUID 须无损迁入 elves-login-client-id，并在写盘成功后删除旧键
+        const validLegacy = "550e8400-e29b-41d4-a716-446655440000";
+        localStorage.removeItem("elves-login-client-id");
+        localStorage.setItem("elves-remote-login-client-id", validLegacy);
+        assert.equal(cs.remoteLoginClientId(), validLegacy);
+        assert.equal(localStorage.getItem("elves-login-client-id"), validLegacy);
+        assert.equal(localStorage.getItem("elves-remote-login-client-id"), null);
+
+        // 3c) 含首尾空白的合法 UUID 须自动裁剪并回写规范化，同时顺手清理残留旧键
+        localStorage.setItem("elves-login-client-id", `  ${validLegacy}  `);
+        localStorage.setItem("elves-remote-login-client-id", "elv-stale-junk");
+        assert.equal(cs.remoteLoginClientId(), validLegacy);
+        assert.equal(localStorage.getItem("elves-login-client-id"), validLegacy);
+        assert.equal(localStorage.getItem("elves-remote-login-client-id"), null);
+
+        // 3d) 存储写失败时保留合法旧错键不丢弃，且空存储降级返回合法 UUID v4
+        const roStore = new Map([["elves-remote-login-client-id", validLegacy]]);
+        let roRemoved = false;
+        const readOnlyStorage = {
+          getItem: k => (roStore.has(k) ? roStore.get(k) : null),
+          setItem: () => {
+            throw new Error("QuotaExceededError");
+          },
+          removeItem: () => {
+            roRemoved = true;
+          },
+        };
+        assert.equal(cs.remoteLoginClientId(readOnlyStorage), validLegacy);
+        assert.equal(roRemoved, false, "写入新键失败时不得删除原有的合法旧错键");
+      } finally {
+        if (origCryptoDesc) Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+      }
 
       // 4) connectionErrorMessage 与 withRecoveryErrorSilence 嵌套及异常安全
       assert.match(cs.connectionErrorMessage({ networkFailure: true }), /无法连接服务/);

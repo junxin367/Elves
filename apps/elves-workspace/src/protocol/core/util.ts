@@ -5,8 +5,16 @@
  *
  * @returns {string}
  */
-export const randomId = () =>
-  globalThis.crypto?.randomUUID?.() || [...crypto.getRandomValues(new Uint8Array(24))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+export const randomId = () => {
+  try {
+    const cryptoObj = globalThis.crypto;
+    if (typeof cryptoObj?.randomUUID === "function") return cryptoObj.randomUUID();
+    if (typeof cryptoObj?.getRandomValues === "function") {
+      return [...cryptoObj.getRandomValues(new Uint8Array(24))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+  } catch {}
+  return `rnd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
 
 /**
  * 等待 Promise 完成并在 AbortSignal 触发时以 AbortError 中止等待，同时清理 abort 监听防止泄漏。

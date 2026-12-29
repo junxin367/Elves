@@ -30,24 +30,121 @@ export function setAuthenticationRequired(required?: any): any {
     else sessionStorage.removeItem("elves-auth-required");
   } catch {}
 }
-let loginClientId: any = "";
-export function remoteLoginClientId(): any {
-  // 用户要求同一 App/浏览器重复登录不累积设备；随机标识只做去重，不能替代访问密钥，也不采集硬件指纹。
-  if (loginClientId) return loginClientId;
+export const REMOTE_LOGIN_CLIENT_ID_KEY = "elves-login-client-id";
+const LEGACY_REMOTE_LOGIN_CLIENT_ID_KEY = "elves-remote-login-client-id";
+export const REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ClientIdStorageLike {
+  readonly getItem: (key: string) => string | null;
+  readonly setItem: (key: string, value: string) => void;
+  readonly removeItem?: (key: string) => void;
+}
+
+let fallbackLoginClientId = "";
+
+export function isValidRemoteLoginClientId(value: unknown): value is string {
+  return typeof value === "string" && REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN.test(value.trim());
+}
+
+function generateRemoteLoginUuidV4(): string {
+  let cryptoObj: Crypto | undefined;
   try {
-    loginClientId = localStorage.getItem("elves-login-client-id") || "";
-  } catch {}
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(loginClientId)) {
-    const bytes: any = crypto.getRandomValues(new Uint8Array(16));
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    const hex: any = [...bytes].map((value: any) => value.toString(16).padStart(2, "0")).join("");
-    loginClientId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    cryptoObj = globalThis.crypto;
+  } catch {
+    return "";
   }
+  if (typeof cryptoObj?.randomUUID === "function") {
+    try {
+      const candidate = cryptoObj.randomUUID().trim();
+      if (REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN.test(candidate)) return candidate;
+    } catch {}
+  }
+  if (typeof cryptoObj?.getRandomValues === "function") {
+    try {
+      const bytes = cryptoObj.getRandomValues(new Uint8Array(16));
+      bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+      bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+      const hex = [...bytes].map(value => value.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    } catch {}
+  }
+  // 极端受限环境无 Web Crypto API 或随机数接口异常时返回空串：后端 /api/connect 将空串视为无去重标识，绝不生成非 UUID 触发 400。
+  return "";
+}
+
+function resolveDefaultClientIdStorage(): ClientIdStorageLike | null {
   try {
-    localStorage.setItem("elves-login-client-id", loginClientId);
-  } catch {}
-  return loginClientId;
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function remoteLoginClientId(customStorage?: ClientIdStorageLike | null): string {
+  // 用户要求同一 App/浏览器重复登录不累积设备；随机标识只做去重，不能替代访问密钥，也不采集硬件指纹。
+  // 明文 HTTP 等非安全上下文无 crypto.randomUUID，须使用 crypto.getRandomValues 构造标准 UUID v4 并校验缓存，
+  // 同时清理旧重构错键 elves-remote-login-client-id 中被非 UUID 污染的残留值。
+  const useDefaultStorage = customStorage === undefined;
+  const storage = useDefaultStorage ? resolveDefaultClientIdStorage() : customStorage;
+  const readTrimmed = (key: string): string => {
+    if (!storage) return "";
+    try {
+      const raw = storage.getItem(key);
+      return typeof raw === "string" ? raw.trim() : "";
+    } catch {
+      return "";
+    }
+  };
+  const removeKey = (key: string): void => {
+    if (!storage || typeof storage.removeItem !== "function") return;
+    try {
+      storage.removeItem(key);
+    } catch {}
+  };
+
+  const current = readTrimmed(REMOTE_LOGIN_CLIENT_ID_KEY);
+  if (REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN.test(current)) {
+    removeKey(LEGACY_REMOTE_LOGIN_CLIENT_ID_KEY);
+    try {
+      if (storage && storage.getItem(REMOTE_LOGIN_CLIENT_ID_KEY) !== current) {
+        storage.setItem(REMOTE_LOGIN_CLIENT_ID_KEY, current);
+      }
+    } catch {}
+    return current;
+  }
+
+  const legacy = readTrimmed(LEGACY_REMOTE_LOGIN_CLIENT_ID_KEY);
+  const legacyValid = REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN.test(legacy);
+  if (legacy && !legacyValid) {
+    removeKey(LEGACY_REMOTE_LOGIN_CLIENT_ID_KEY);
+  }
+
+  let resolved = legacyValid ? legacy : "";
+  if (!resolved) {
+    if (useDefaultStorage && REMOTE_LOGIN_CLIENT_ID_UUID_PATTERN.test(fallbackLoginClientId)) {
+      resolved = fallbackLoginClientId;
+    } else {
+      resolved = generateRemoteLoginUuidV4();
+    }
+  }
+  if (!resolved) return "";
+
+  let persisted = false;
+  if (storage) {
+    try {
+      storage.setItem(REMOTE_LOGIN_CLIENT_ID_KEY, resolved);
+      persisted = readTrimmed(REMOTE_LOGIN_CLIENT_ID_KEY) === resolved;
+    } catch {
+      persisted = false;
+    }
+  }
+  if (legacyValid && persisted) {
+    removeKey(LEGACY_REMOTE_LOGIN_CLIENT_ID_KEY);
+  }
+  if (useDefaultStorage && !persisted) {
+    fallbackLoginClientId = resolved;
+  }
+  return resolved;
 }
 export let loginPageCleanup: any = null;
 export function setLoginPageCleanup(value?: any): any {

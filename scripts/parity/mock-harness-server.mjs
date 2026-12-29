@@ -133,6 +133,20 @@ export function attachWebSocketConnection(socket, head, { onMessage, onClose }) 
   return { sendText, close: () => socket.destroy() };
 }
 
+const CONNECT_CLIENT_ID_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 对齐 crates/elves-harness/src/http_api.rs::connect 的 clientId 校验契约，非合法 UUID 返回 400 载荷。 */
+export function validateMockConnectClientId(body) {
+  if (!body || body.clientId === undefined || body.clientId === null) return null;
+  if (typeof body.clientId !== "string") {
+    return { status: 400, payload: { ok: false, message: "客户端标识格式无效", notSent: true } };
+  }
+  if (body.clientId.length > 0 && !CONNECT_CLIENT_ID_UUID_PATTERN.test(body.clientId)) {
+    return { status: 400, payload: { ok: false, message: "客户端标识无效，请刷新页面后重试", notSent: true } };
+  }
+  return null;
+}
+
 export function readJsonBody(req) {
   return new Promise(resolve => {
     let raw = "";
@@ -747,6 +761,11 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       }
       if (pathname === "/api/connect" && method === "POST") {
         const body = await readJsonBody(req);
+        const clientIdError = validateMockConnectClientId(body);
+        if (clientIdError) {
+          sendJson(clientIdError.status, clientIdError.payload);
+          return;
+        }
         if (String(body.key || "").trim() === PARITY_ACCESS_KEY) {
           state.authenticated = true;
           sendJson(200, { ok: true });

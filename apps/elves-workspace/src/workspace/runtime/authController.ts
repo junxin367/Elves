@@ -11,7 +11,11 @@ import { clearLiveThreadStores } from "../../protocol/conversation/live-store";
 import { getSessionLeaseOwners, releaseSessionLease } from "../../protocol/conversation/session-model";
 import { clearAllPaneAttachments, getAllRegisteredConversationPanes } from "../../protocol/core/pane-registry";
 import { setConnected as setCoreConnected, setSession as setCoreSession, setTransportConnected as setCoreTransportConnected } from "../../protocol/core/state";
-import { setAuthenticationRequired as setCoreAuthenticationRequired } from "../../protocol/session/connection-state";
+import {
+  isValidRemoteLoginClientId,
+  remoteLoginClientId,
+  setAuthenticationRequired as setCoreAuthenticationRequired,
+} from "../../protocol/session/connection-state";
 import type { ReceiptStoreHook, SidebarStoreHook, StreamPacerExternalStore, ThreadLiveStoreHook, ThreadQueueEdit, ThreadQueueMessage } from "../../stores";
 import { streamPacerExternalStore, useReceiptStore, useSessionStore, useSidebarStore, useThreadLiveStore } from "../../stores";
 import { clearStoredPendingReceipts } from "../../stores/receiptStore";
@@ -26,7 +30,6 @@ export const LOGIN_STATUS_TIMEOUT_MS = 10_000;
 export const LOGOUT_TIMEOUT_MS = 2_000;
 
 const LOCKED_MSG = "访问密钥连续输错超过3次，登录已锁定。请在本机客户端的远程会话页重新生成并保存密钥后再登录。";
-const REMOTE_CLIENT_ID_KEY = "elves-remote-login-client-id";
 // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/features/session/connection-state.js:15-32
 export const AUTH_REQUIRED_STORAGE_KEY = "elves-auth-required";
 // 按 6072e9be6 恢复（LP-0003）：旧位置 assets/harness/features/composer/draft-restore.js:112,181-192,203-212
@@ -342,19 +345,6 @@ export function syncQueueSnapshot(
   return { messages, outcome };
 }
 
-function resolveRemoteClientId(transport: ConversationTransportDeps, customStorage?: SimpleStorageLike | null): string {
-  const storage = resolveBrowserStorage("localStorage", customStorage);
-  try {
-    const existing = storage?.getItem(REMOTE_CLIENT_ID_KEY);
-    if (typeof existing === "string" && existing.trim()) return existing.trim();
-  } catch {}
-  const generated = createIdempotencyKey(transport);
-  try {
-    storage?.setItem(REMOTE_CLIENT_ID_KEY, generated);
-  } catch {}
-  return generated;
-}
-
 function withTimeoutSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): { readonly signal: AbortSignal; readonly cleanup: () => void } {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(parentSignal?.reason);
@@ -382,6 +372,7 @@ class AuthControllerRuntime {
   private inFlightNativeRecovery: Promise<SessionSnapshotPayload | null> | null = null;
   private requests = new AbortController();
   private renewing = false;
+  private authenticating = false;
   private state: AuthControllerState;
 
   constructor(options: AuthControllerOptions) {
@@ -400,7 +391,7 @@ class AuthControllerRuntime {
       loginLocked: false,
       authenticated: false,
       initialAuthenticationRequired: false,
-      clientId: resolveRemoteClientId(this.deps.transport, options.clientIdStorage),
+      clientId: this.isNativeClient() ? "" : remoteLoginClientId(options.clientIdStorage),
       errorMessage: "",
       statusMessage: "",
       wslIcon: null,
@@ -711,8 +702,8 @@ class AuthControllerRuntime {
       this.emit({
         loginLocked: locked,
         phase: locked ? "locked" : this.state.authenticated ? "connected" : "unauthenticated",
-        errorMessage: locked ? LOCKED_MSG : "",
-        statusMessage: "",
+        errorMessage: locked ? LOCKED_MSG : this.state.loginLocked ? "" : this.state.errorMessage,
+        statusMessage: locked ? "" : this.state.statusMessage,
       });
       return { loginLocked: locked };
     } catch {
@@ -743,24 +734,29 @@ class AuthControllerRuntime {
       errorMessage: "",
       statusMessage: this.state.authenticated ? "密钥已验证，正在加载会话…" : "正在验证访问密钥…",
     });
+    let authenticatedDuringLogin = this.state.authenticated;
+    this.authenticating = true;
     try {
       if (!this.state.authenticated) {
         const clientKind = this.deps.transport.isAndroidContainer?.() ? "android-app" : "browser";
-        await this.deps.transport.requestJson("/api/connect", { key: trimmed, clientId: this.state.clientId, clientKind }, { signal: timedSignal });
+        const clientId = isValidRemoteLoginClientId(this.state.clientId) ? this.state.clientId.trim() : remoteLoginClientId(this.options.clientIdStorage);
+        if (clientId !== this.state.clientId) this.emit({ clientId });
+        await this.deps.transport.requestJson("/api/connect", { key: trimmed, clientId, clientKind }, { signal: timedSignal });
+        authenticatedDuringLogin = true;
         this.emit({ authenticated: true, loginLocked: false, statusMessage: "密钥已验证，正在加载会话…" });
       }
       return await this.connectSession(timedSignal);
     } catch (rawError) {
-      this.applyLoginError(toApiError(rawError, "连接失败，请稍后重试。"), timedSignal.aborted);
+      this.applyLoginError(toApiError(rawError, "连接失败，请稍后重试。"), timedSignal.aborted, authenticatedDuringLogin);
       throw rawError;
     } finally {
+      this.authenticating = false;
       cleanup();
       this.activeControllers.delete(ctrl);
     }
   };
 
-  private applyLoginError(error: ApiErrorLike, aborted: boolean): void {
-    const wasAuthenticated = this.state.authenticated;
+  private applyLoginError(error: ApiErrorLike, aborted: boolean, wasAuthenticated = this.state.authenticated): void {
     if (error.code === 423 && !wasAuthenticated) {
       this.emit({ phase: "locked", loginLocked: true, errorMessage: LOCKED_MSG, statusMessage: "" });
       return;
@@ -774,16 +770,10 @@ class AuthControllerRuntime {
       });
       return;
     }
-    const invalid = !wasAuthenticated && error.code === 400;
     // 按 6072e9be6 恢复（LP-0404）：旧位置 assets/harness/features/session/login.js:445，复用 channels.js::isNetworkFailure。
     const isNetworkError = isAuthNetworkFailure(error) || error.code === 0 || /failed to fetch|networkerror|load failed/i.test(error.message || "");
-    const message = aborted
-      ? "连接超时，请检查网络后重试。"
-      : isNetworkError
-        ? NETWORK_CONNECTION_ERROR_MSG
-        : invalid
-          ? "访问密钥错误，请重试。"
-          : error.message || "连接失败，请稍后重试。";
+    // HTTP 400 可能来自客户端标识无效等参数校验失败，透出服务端具体提示而不强行改写为「访问密钥错误，请重试。」。
+    const message = aborted ? "连接超时，请检查网络后重试。" : isNetworkError ? NETWORK_CONNECTION_ERROR_MSG : error.message || "连接失败，请稍后重试。";
     // 按 6072e9be6 恢复（LP-0673）：旧位置 assets/harness/features/session/login.js:428-453；
     // /api/connect 成功但 /api/session 失败时留在登录表单（phase 保持 unauthenticated，authenticated 保持 true），展示可重新加载提示。
     this.emit({
@@ -829,6 +819,9 @@ class AuthControllerRuntime {
 
   handleUnauthorized = async (rawError?: unknown): Promise<void> => {
     if (rawError !== undefined && !isDeviceUnauthorizedError(rawError)) return;
+    // 登录提交流程（/api/connect -> /api/session）在途收到 401 时，由 loginWithAccessKey::applyLoginError 接管状态转换与「授权未生效」提示，
+    // 防止生产 RuntimeTransport::onUnauthorized 重入清空 errorMessage 与 authenticatedDuringLogin 上下文。
+    if (this.authenticating) return;
     if (this.isNativeClient()) {
       await this.recoverNativeAuth();
       return;

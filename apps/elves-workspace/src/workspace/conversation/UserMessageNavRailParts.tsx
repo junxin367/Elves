@@ -309,13 +309,17 @@ export function useNavRailRemoteJump({
     readonly result: NavRemoteJumpResult;
   }) => boolean;
 }) {
-  const bookmarkStore = useMemo(
-    () =>
-      createBookmarkStore({
-        storage: storage ?? (typeof window !== "undefined" ? window.localStorage : null),
-      }),
-    [storage],
-  );
+  const bookmarkStore = useMemo(() => {
+    let resolvedStorage: Storage | null = storage ?? null;
+    if (!resolvedStorage && typeof window !== "undefined") {
+      try {
+        resolvedStorage = window.localStorage ?? null;
+      } catch {
+        resolvedStorage = null;
+      }
+    }
+    return createBookmarkStore({ storage: resolvedStorage });
+  }, [storage]);
   const [bookmarks, setBookmarks] = useState<Set<string>>(() => (threadId ? new Set<string>(bookmarkStore.list(ownerScope, threadId)) : new Set<string>()));
   const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
   const remoteAbortRef = useRef<AbortController | null>(null);

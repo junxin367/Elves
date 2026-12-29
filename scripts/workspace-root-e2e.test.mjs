@@ -9,7 +9,7 @@ import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { harnessResourceContentTypes } from "./harness-resources.mjs";
 import { buildInstanceSettingsRecord } from "./parity/fixtures/parity-fixtures.mjs";
-import { attachWebSocketConnection as attachSimpleWs, readJsonBody } from "./parity/mock-harness-server.mjs";
+import { attachWebSocketConnection as attachSimpleWs, readJsonBody, validateMockConnectClientId } from "./parity/mock-harness-server.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -415,6 +415,11 @@ async function startMockHarnessServer() {
 
       if (pathname === "/api/connect" && method === "POST") {
         const body = await readJsonBody(req);
+        const clientIdError = validateMockConnectClientId(body);
+        if (clientIdError) {
+          sendJson(clientIdError.status, clientIdError.payload);
+          return;
+        }
         if (String(body.key || "").trim() === VALID_ACCESS_KEY) {
           state.authenticated = true;
           sendJson(200, { ok: true });
@@ -1780,8 +1785,31 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
       mock.state.logoutCalls = 0;
       const ctx = await openTrackedPage(browser, { injectDesktop: false, viewport: { width: 1366, height: 768 } });
       try {
+        // 模拟明文 HTTP 非安全上下文（crypto.randomUUID 不可用）且本地存储残留被污染旧键 elves-remote-login-client-id，
+        // 验证远程登录页加载后自动清理污染值并生成合法 UUID v4，避免 /api/connect 触发 400。
+        await ctx.cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+          source: `
+            try {
+              localStorage.removeItem("elves-login-client-id");
+              localStorage.setItem("elves-remote-login-client-id", "elv-polluted-non-uuid-123");
+              Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
+            } catch {}
+          `,
+        });
         await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/`);
         await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-login-root"] #elves-access-key'))`, { label: "渲染远程登录页" });
+        const clientIdMigration = await ctx.cdp.eval(`({
+          current: localStorage.getItem("elves-login-client-id"),
+          legacy: localStorage.getItem("elves-remote-login-client-id"),
+          hasRandomUUID: typeof globalThis.crypto?.randomUUID,
+        })`);
+        assert.equal(clientIdMigration.hasRandomUUID, "undefined", "非安全上下文模拟须使 crypto.randomUUID 为 undefined");
+        assert.match(
+          String(clientIdMigration.current || ""),
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+          "无 crypto.randomUUID 时必须回退 crypto.getRandomValues 生成合法 UUID v4",
+        );
+        assert.equal(clientIdMigration.legacy, null, "被污染的旧键 elves-remote-login-client-id 须自动清理");
 
         // 1) 输入错误密钥提交 -> 显示错误提示
         await ctx.cdp.clickSelector("#elves-access-key");
@@ -1817,7 +1845,9 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
           input.dispatchEvent(new Event("input", { bubbles: true }));
         })()`);
         await ctx.cdp.clickSelector("#elves-login-submit");
-        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-workspace-app"]'))`, { label: "远程登录成功进入工作区" });
+        await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-slot="elves-workspace-app"]') && !document.querySelector('.boot-splash'))`, {
+          label: "远程登录成功进入工作区且冷启动遮罩退场",
+        });
 
         const remoteNav = await ctx.cdp.eval(`(() => {
           const routes = Array.from(document.querySelectorAll('[data-main-navigation="true"] [data-nav-route]')).map(el => el.getAttribute("data-nav-route"));
