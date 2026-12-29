@@ -370,9 +370,63 @@ pub fn wait_for_webview_dir_release(webview_dir: &Path, timeout: Duration) -> bo
     }
 }
 
+/// Windows 下 Hyper-V / WSL2 / WinNAT 动态排除端口段（`netsh interface ipv4 show excludedportrange`）
+/// 或其他进程以 `SO_EXCLUSIVEADDRUSE` 独占端口时，`bind` 返回 `WSAEACCES`（os error 10013 / `PermissionDenied`），
+/// 而非 `WSAEADDRINUSE`（`AddrInUse`）；`last_port` 已校验 `>= 1024`，自动复用时应视为端口不可用并回退 `127.0.0.1:0`。
+/// 若进程全局被禁止绑定回环端口，回退绑定 `127.0.0.1:0` 仍会报出底层权限错误，不会吞错。
+fn is_reusable_port_unavailable(error: &std::io::Error, is_windows: bool) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (is_windows
+            && (error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(10013)))
+}
+
+fn bind_devtools_listener_with<F>(
+    spec: RemoteDebuggingPortArg,
+    last_port: Option<u16>,
+    upstream_port: u16,
+    is_windows: bool,
+    mut bind: F,
+) -> anyhow::Result<TcpListener>
+where
+    F: FnMut(u16) -> std::io::Result<TcpListener>,
+{
+    if spec.bind_port() == Some(upstream_port) {
+        bail!(
+            "请求的 AI 远程调试端口 127.0.0.1:{upstream_port} 与内部 WebView2 调试端口冲突，请改用其他端口或使用 auto"
+        );
+    }
+    // 用户要求（2026-12-04）：上次端口空闲就原样复用，仅占用冲突（含 Windows 排除端口段/独占端口返回的 WSAEACCES 10013）
+    // 才换端口；其他非占用错误及全局权限失败仍需明确报告。
+    // 直接绑定并持有监听套接字，不先探测后重绑，避免检查与监听之间被其他进程抢占。
+    let preferred_listener = match spec {
+        RemoteDebuggingPortArg::Auto => match last_port.filter(|port| *port != upstream_port) {
+            Some(port) => match bind(port) {
+                Ok(listener) => Some(listener),
+                Err(error) if is_reusable_port_unavailable(&error, is_windows) => None,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("无法复用上次 AI 远程调试回环端口 127.0.0.1:{port}")
+                    });
+                }
+            },
+            None => None,
+        },
+        RemoteDebuggingPortArg::Fixed(port) => Some(bind(port).with_context(|| {
+            format!(
+                "无法监听 AI 远程调试回环端口 127.0.0.1:{port}（可能已被其他程序占用或落入系统保留端口段）"
+            )
+        })?),
+    };
+    match preferred_listener {
+        Some(listener) => Ok(listener),
+        None => bind(0).context("无法由操作系统分配空闲的本机回环 AI 远程调试端口"),
+    }
+}
+
 /// 同步绑定本机回环对外代理套接字并返回控制句柄与异步服务 Future。
-/// - `Auto` 优先绑定上次成功端口；首次或端口被占用时绑定 `127.0.0.1:0`，由系统分配空闲端口；
-/// - `Fixed(p)` 仍必须绑定显式指定的端口，已被占用时立即返回明确错误；
+/// - `Auto` 优先绑定上次成功端口；首次、端口被占用或 Windows 落入系统保留端口段时绑定 `127.0.0.1:0`，由系统分配空闲端口；
+/// - `Fixed(p)` 仍必须绑定显式指定的端口，已被占用或被系统保留时立即返回明确错误；
 /// - 调用方可在任意线程同步拿回实际端口，再把 Future 交给 `tauri::async_runtime::spawn` 或 `tokio::spawn` 运行。
 pub fn bind_devtools_proxy(
     spec: RemoteDebuggingPortArg,
@@ -382,37 +436,10 @@ pub fn bind_devtools_proxy(
     DevtoolsProxyHandle,
     impl Future<Output = ()> + Send + 'static,
 )> {
-    if spec.bind_port() == Some(upstream_port) {
-        bail!(
-            "请求的 AI 远程调试端口 127.0.0.1:{upstream_port} 与内部 WebView2 调试端口冲突，请改用其他端口或使用 auto"
-        );
-    }
-    // 用户要求（2026-12-04）：上次端口空闲就原样复用，仅占用冲突才换端口；权限等其他错误仍需明确报告。
-    // 直接绑定并持有监听套接字，不先探测后重绑，避免检查与监听之间被其他进程抢占。
-    let preferred_listener = match spec {
-        RemoteDebuggingPortArg::Auto => match last_port.filter(|port| *port != upstream_port) {
-            Some(port) => match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(listener) => Some(listener),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("无法复用上次 AI 远程调试回环端口 127.0.0.1:{port}")
-                    });
-                }
-            },
-            None => None,
-        },
-        RemoteDebuggingPortArg::Fixed(port) => {
-            Some(TcpListener::bind(("127.0.0.1", port)).with_context(|| {
-                format!("无法监听 AI 远程调试回环端口 127.0.0.1:{port}（可能已被其他程序占用）")
-            })?)
-        }
-    };
-    let std_listener = match preferred_listener {
-        Some(listener) => listener,
-        None => TcpListener::bind(("127.0.0.1", 0))
-            .context("无法由操作系统分配空闲的本机回环 AI 远程调试端口")?,
-    };
+    let std_listener =
+        bind_devtools_listener_with(spec, last_port, upstream_port, cfg!(windows), |port| {
+            TcpListener::bind(("127.0.0.1", port))
+        })?;
     std_listener
         .set_nonblocking(true)
         .context("无法将 AI 远程调试监听套接字设置为非阻塞模式")?;
@@ -1915,6 +1942,91 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn auto_port_falls_back_on_windows_excluded_port_permission_denied() {
+        let mut attempted = Vec::new();
+        let listener = bind_devtools_listener_with(
+            RemoteDebuggingPortArg::Auto,
+            Some(51922),
+            51966,
+            true,
+            |port| {
+                attempted.push(port);
+                if port == 51922 {
+                    Err(std::io::Error::from_raw_os_error(10013))
+                } else {
+                    TcpListener::bind(("127.0.0.1", port))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempted, vec![51922, 0]);
+        assert_ne!(listener.local_addr().unwrap().port(), 51922);
+        drop(listener);
+
+        // 全局禁止绑定（包含 127.0.0.1:0）时，必须如实返回错误，不得吞错。
+        let global_err = bind_devtools_listener_with(
+            RemoteDebuggingPortArg::Auto,
+            Some(51922),
+            51966,
+            true,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            global_err.to_string().contains("无法由操作系统分配空闲"),
+            "全局权限失败应继续向上报错，实际：{global_err:#}"
+        );
+
+        // 非 Windows 下的 PermissionDenied 与 Windows 下非冲突错误（如 AddrNotAvailable）不静默换端口。
+        let non_win_err = bind_devtools_listener_with(
+            RemoteDebuggingPortArg::Auto,
+            Some(51922),
+            51966,
+            false,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(non_win_err.to_string().contains("51922"));
+
+        let other_err = bind_devtools_listener_with(
+            RemoteDebuggingPortArg::Auto,
+            Some(51922),
+            51966,
+            true,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no addr",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(other_err.to_string().contains("51922"));
+
+        // 显式固定端口遇到 WSAEACCES (10013) 仍不得擅自换端口，并给出清晰原因。
+        let fixed_err = bind_devtools_listener_with(
+            RemoteDebuggingPortArg::Fixed(51922),
+            None,
+            51966,
+            true,
+            |_| Err(std::io::Error::from_raw_os_error(10013)),
+        )
+        .unwrap_err();
+        assert!(fixed_err.to_string().contains("51922"));
+        assert!(fixed_err.to_string().contains("系统保留端口段"));
     }
 
     #[test]
