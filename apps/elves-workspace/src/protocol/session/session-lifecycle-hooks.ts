@@ -333,32 +333,7 @@ function dispatchLifecycleWindowEvent(name: string, detail?: unknown): void {
   window.dispatchEvent(event);
 }
 
-// 按 6072e9be6 恢复（LP-0014 / LP-0015 / LP-0016）：集中构造 session-lifecycle-hooks 全部真实宿主回调供 useWorkspaceRuntime.ts 唯一总装位置登记。
-export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionLifecycleHostDeps = {}): SessionLifecycleHostHooks {
-  let activityTimer: ReturnType<typeof setInterval> | null = null;
-  let sessionWindowTitleObserver: MutationObserver | null = null;
-  let sidePresenceViewId: string | null = null;
-  let sidePresenceSequence = 0;
-  let sidePresenceRecord: { scope: string; id: string; visible: boolean; sentAt: number } | null = null;
-  let sidePresenceTimer: ReturnType<typeof setTimeout> | null = null;
-  const pendingTranscriptPersists = new Map<string, () => void>();
-
-  const stopActivityTimerHook = (options: any = {}) => {
-    if (activityTimer !== null) {
-      clearInterval(activityTimer);
-      activityTimer = null;
-    }
-    deps.stopActivityTimer?.(options);
-  };
-
-  const syncActivityTimerHook = () => {
-    if (getPageLeaving() || (typeof document !== "undefined" && document.hidden) || !session) {
-      stopActivityTimerHook();
-      return;
-    }
-    deps.syncActivityTimer?.();
-  };
-
+function createWorkspaceInputAndDraftLifecycleHooks(deps: WorkspaceSessionLifecycleHostDeps): Partial<SessionLifecycleHostHooks> {
   const closeContextUsageTipHook = () => {
     const tip = contextUsageTip;
     if (tip?.closeTimer) clearTimeout(tip.closeTimer);
@@ -476,6 +451,63 @@ export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionL
     return true;
   };
 
+  // 按 6072e9be6 恢复（LP-0600）：旧位置 assets/harness/features/goal/composer.js:55,125；重载先恢复 goalComposerRecoveries 再恢复目标草稿。
+  const restoreGoalComposerDraftsHook = () => {
+    restoreGoalComposerRecoveries();
+    restoreGoalComposerDraftsSingleSource();
+    const matched = [...goalComposerRecoveries.entries()].filter(([, record]) => !session?.device?.id || record?.deviceId === session.device.id);
+    deps.restoreGoalComposerDrafts?.(matched);
+  };
+
+  const resumePendingGoalEditReceiptsHook = () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    const hasPending = [...goalEditPendings.values()].some(
+      record => record?.state === "pending" && (!session?.device?.id || record.deviceId === session.device.id) && backendConnected({ id: record.threadId }),
+    );
+    if (hasPending || typeof deps.resumePendingGoalEditReceipts === "function") {
+      deps.resumePendingGoalEditReceipts?.();
+    }
+  };
+
+  return {
+    syncAppearanceThemeControls: syncAppearanceThemeControlsHook,
+    cancelAllQuestionAutoAdvance: cancelAllQuestionAutoAdvanceHook,
+    resetClaudeUsage: resetClaudeUsageHook,
+    syncClaudeUsage: syncClaudeUsageHook,
+    syncComposerMetrics: syncComposerMetricsHook,
+    clearPrivateInputs: clearPrivateInputsHook,
+    restorePrivateInputs: restorePrivateInputsHook,
+    restoreSmallInputRecoveries: restoreSmallInputRecoveriesHook,
+    rememberDraft: rememberDraftHook,
+    resetComposerMetrics: resetComposerMetricsHook,
+    closeContextUsageTip: closeContextUsageTipHook,
+    promptSelection: promptSelectionHook,
+    focusPromptEditor: focusPromptEditorHook,
+    restoreGoalComposerDrafts: restoreGoalComposerDraftsHook,
+    resumePendingGoalEditReceipts: resumePendingGoalEditReceiptsHook,
+  };
+}
+
+function createWorkspaceTranscriptAndRelatedLifecycleHooks(deps: WorkspaceSessionLifecycleHostDeps): Partial<SessionLifecycleHostHooks> {
+  let activityTimer: ReturnType<typeof setInterval> | null = null;
+  const pendingTranscriptPersists = new Map<string, () => void>();
+
+  const stopActivityTimerHook = (options: any = {}) => {
+    if (activityTimer !== null) {
+      clearInterval(activityTimer);
+      activityTimer = null;
+    }
+    deps.stopActivityTimer?.(options);
+  };
+
+  const syncActivityTimerHook = () => {
+    if (getPageLeaving() || (typeof document !== "undefined" && document.hidden) || !session) {
+      stopActivityTimerHook();
+      return;
+    }
+    deps.syncActivityTimer?.();
+  };
+
   const syncHistoryButtonsHook = () => {
     if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
       const loading = Boolean(readMainSessionState().historyLoading);
@@ -523,24 +555,6 @@ export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionL
   const resetMessagesHook = () => {
     pendingTranscriptPersists.clear();
     deps.resetMessages?.();
-  };
-
-  // 按 6072e9be6 恢复（LP-0600）：旧位置 assets/harness/features/goal/composer.js:55,125；重载先恢复 goalComposerRecoveries 再恢复目标草稿。
-  const restoreGoalComposerDraftsHook = () => {
-    restoreGoalComposerRecoveries();
-    restoreGoalComposerDraftsSingleSource();
-    const matched = [...goalComposerRecoveries.entries()].filter(([, record]) => !session?.device?.id || record?.deviceId === session.device.id);
-    deps.restoreGoalComposerDrafts?.(matched);
-  };
-
-  const resumePendingGoalEditReceiptsHook = () => {
-    if (typeof document !== "undefined" && document.hidden) return;
-    const hasPending = [...goalEditPendings.values()].some(
-      record => record?.state === "pending" && (!session?.device?.id || record.deviceId === session.device.id) && backendConnected({ id: record.threadId }),
-    );
-    if (hasPending || typeof deps.resumePendingGoalEditReceipts === "function") {
-      deps.resumePendingGoalEditReceipts?.();
-    }
   };
 
   const invalidateFileMenuCapabilitiesHook = () => {
@@ -603,6 +617,35 @@ export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionL
     setTransientHistoryView(setRestoringTransientHistory(null));
     if (!options?.threadId) relatedThreadViews.clear();
   };
+
+  return {
+    closeActiveMediaPreviews: () => closeSharedMediaPreviews(),
+    syncHistoryButtons: syncHistoryButtonsHook,
+    selectedThreadReadIncomplete: selectedThreadReadIncompleteHook,
+    resetMessages: resetMessagesHook,
+    flushPendingTranscriptPersists: flushPendingTranscriptPersistsHook,
+    rememberTranscript: rememberTranscriptHook,
+    invalidateFileMenuCapabilities: invalidateFileMenuCapabilitiesHook,
+    cancelPendingFileContextMenu: cancelPendingFileContextMenuHook,
+    stopActivityTimer: stopActivityTimerHook,
+    syncActivityTimer: syncActivityTimerHook,
+    finishQueueDrag: finishQueueDragHook,
+    scheduleRelatedSessionCheck: scheduleRelatedSessionCheckHook,
+    resetRelatedSessions: resetRelatedSessionsHook,
+    scheduleRelatedOperationCheck: scheduleRelatedOperationCheckHook,
+    checkThreadDeletion: (record?: any, options?: any) => Promise.resolve(deps.checkThreadDeletion?.(record, options)),
+    warmMarkdownRenderer: () => warmSharedMarkdownRenderer(),
+    drainPendingNotificationOpen: () => deps.drainPendingNotificationOpen?.(),
+    setPendingNotificationOpen: (value?: any) => deps.setPendingNotificationOpen?.(value),
+  };
+}
+
+function createWorkspaceWindowAndPresenceLifecycleHooks(deps: WorkspaceSessionLifecycleHostDeps): Partial<SessionLifecycleHostHooks> {
+  let sessionWindowTitleObserver: MutationObserver | null = null;
+  let sidePresenceViewId: string | null = null;
+  let sidePresenceSequence = 0;
+  let sidePresenceRecord: { scope: string; id: string; visible: boolean; sentAt: number } | null = null;
+  let sidePresenceTimer: ReturnType<typeof setTimeout> | null = null;
 
   // 用户要求独立窗口保留完整会话/标签页，仅隐藏左侧列表。
   // 远程旧链接仍可进入原会话，但 sessionWindow 参数不再让网页进入独立窗口布局。（LP-0015 按 6072e9be6 恢复）
@@ -726,48 +769,24 @@ export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionL
   };
 
   return {
-    ...(deps.recoverWorkspace ? { recoverWorkspace: deps.recoverWorkspace } : {}),
-    ...(deps.loadSessionInstances ? { loadSessionInstances: deps.loadSessionInstances } : {}),
-    ...(deps.handleInitialConnectionError ? { handleInitialConnectionError: deps.handleInitialConnectionError } : {}),
-    ...(deps.showConnectionRecovery ? { showConnectionRecovery: deps.showConnectionRecovery } : {}),
-    closeActiveMediaPreviews: () => closeSharedMediaPreviews(),
-    syncAppearanceThemeControls: syncAppearanceThemeControlsHook,
-    cancelAllQuestionAutoAdvance: cancelAllQuestionAutoAdvanceHook,
-    resetClaudeUsage: resetClaudeUsageHook,
-    syncClaudeUsage: syncClaudeUsageHook,
-    syncComposerMetrics: syncComposerMetricsHook,
-    clearPrivateInputs: clearPrivateInputsHook,
-    restorePrivateInputs: restorePrivateInputsHook,
-    restoreSmallInputRecoveries: restoreSmallInputRecoveriesHook,
-    rememberDraft: rememberDraftHook,
-    resetComposerMetrics: resetComposerMetricsHook,
-    closeContextUsageTip: closeContextUsageTipHook,
-    promptSelection: promptSelectionHook,
-    focusPromptEditor: focusPromptEditorHook,
-    syncHistoryButtons: syncHistoryButtonsHook,
-    selectedThreadReadIncomplete: selectedThreadReadIncompleteHook,
-    resetMessages: resetMessagesHook,
-    flushPendingTranscriptPersists: flushPendingTranscriptPersistsHook,
-    rememberTranscript: rememberTranscriptHook,
-    restoreGoalComposerDrafts: restoreGoalComposerDraftsHook,
-    resumePendingGoalEditReceipts: resumePendingGoalEditReceiptsHook,
-    invalidateFileMenuCapabilities: invalidateFileMenuCapabilitiesHook,
-    cancelPendingFileContextMenu: cancelPendingFileContextMenuHook,
-    stopActivityTimer: stopActivityTimerHook,
-    syncActivityTimer: syncActivityTimerHook,
-    finishQueueDrag: finishQueueDragHook,
-    scheduleRelatedSessionCheck: scheduleRelatedSessionCheckHook,
-    resetRelatedSessions: resetRelatedSessionsHook,
-    scheduleRelatedOperationCheck: scheduleRelatedOperationCheckHook,
     applyWorkspaceWindowMode: applyWorkspaceWindowModeHook,
     installSessionWindowTitleSync: installSessionWindowTitleSyncHook,
     syncSideThreadPresence: syncSideThreadPresenceHook,
     flushDeferredSidebarRender: flushDeferredSidebarRenderHook,
-    checkThreadDeletion: (record?: any, options?: any) => Promise.resolve(deps.checkThreadDeletion?.(record, options)),
-    warmMarkdownRenderer: () => warmSharedMarkdownRenderer(),
     syncSessionActiveAnimations: syncSessionActiveAnimationsHook,
-    drainPendingNotificationOpen: () => deps.drainPendingNotificationOpen?.(),
-    setPendingNotificationOpen: (value?: any) => deps.setPendingNotificationOpen?.(value),
+  };
+}
+
+// 按 6072e9be6 恢复（LP-0014 / LP-0015 / LP-0016）：集中构造 session-lifecycle-hooks 全部真实宿主回调供 useWorkspaceRuntime.ts 唯一总装位置登记。
+export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionLifecycleHostDeps = {}): SessionLifecycleHostHooks {
+  return {
+    ...(deps.recoverWorkspace ? { recoverWorkspace: deps.recoverWorkspace } : {}),
+    ...(deps.loadSessionInstances ? { loadSessionInstances: deps.loadSessionInstances } : {}),
+    ...(deps.handleInitialConnectionError ? { handleInitialConnectionError: deps.handleInitialConnectionError } : {}),
+    ...(deps.showConnectionRecovery ? { showConnectionRecovery: deps.showConnectionRecovery } : {}),
+    ...createWorkspaceInputAndDraftLifecycleHooks(deps),
+    ...createWorkspaceTranscriptAndRelatedLifecycleHooks(deps),
+    ...createWorkspaceWindowAndPresenceLifecycleHooks(deps),
   };
 }
 

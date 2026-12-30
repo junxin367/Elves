@@ -1081,9 +1081,7 @@ export function scheduleHistoryLoad(visibleItems: any = false): any {
   mainPane?.scheduleHistoryLoad?.(visibleItems);
 }
 
-// 供 shell.js 挂载主会话 createSessionPanel({ mode: "main" }) 使用的宿主回调集：
-// 把主会话专属的编辑交接、顶栏标题、未读清除、队列联动与离线持久化接到共享 session-reader / session-model 管线。
-export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalog = null }: any = {}): any {
+function createMainHistoryPaginationCallbacks(): any {
   return {
     onBeforeApplyHistoryPage({ result, threadId, latestPage, historyInitialized: initialized }: any) {
       return prepareMainHistoryEditHandoff({ result, threadId, latestPage, initialized });
@@ -1156,6 +1154,12 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         });
       }
     },
+    renderPlaceholder: () => historyPlaceholder(),
+  };
+}
+
+function createMainThreadRecoveryCallbacks({ ensureAntigravityCommandCatalog = null }: any = {}): any {
+  return {
     async onMissingThread(threadId: any, error: any, extra: any = null) {
       if (!isMissingThreadError(error, threadId)) return false;
       if (extra?.awaitHistory) {
@@ -1264,159 +1268,166 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         });
       }
     },
-    onEventApplied(event: any, params: any, { nativeError, ingestResult, editHandoff }: any, pane: any) {
-      const id: any = pane.threadId;
-      const curThread: any = pane.state.thread;
-      const method: any = event?.method || "";
-      if (method === "claude/history/updated") {
-        if (curThread?.id === id) {
-          reconcileSentMessageDisplays(id, curThread.queuedMessages);
-          rememberThreadDisplay(curThread);
-        }
-        if (editHandoff?.confirmedEditHandoff) {
-          updateComposer();
-          pane.renderMessages(true);
-          if (!params?.metadataOnly) rememberTranscript();
-          return { renderedSync: true };
-        }
-        if (!params?.metadataOnly) rememberTranscript();
-        return null;
-      }
-      if (method === "remote/sidebarChanged") {
-        if (relatedSessionView?.kind === "side" && typeof params?.title === "string") {
+  };
+}
+
+function applyMainPanelRealtimeEvent(event: any, params: any, { nativeError, ingestResult, editHandoff }: any, pane: any): any {
+  const id: any = pane.threadId;
+  const curThread: any = pane.state.thread;
+  const method: any = event?.method || "";
+  if (method === "claude/history/updated") {
+    if (curThread?.id === id) {
+      reconcileSentMessageDisplays(id, curThread.queuedMessages);
+      rememberThreadDisplay(curThread);
+    }
+    if (editHandoff?.confirmedEditHandoff) {
+      updateComposer();
+      pane.renderMessages(true);
+      if (!params?.metadataOnly) rememberTranscript();
+      return { renderedSync: true };
+    }
+    if (!params?.metadataOnly) rememberTranscript();
+    return null;
+  }
+  if (method === "remote/sidebarChanged") {
+    if (relatedSessionView?.kind === "side" && typeof params?.title === "string") {
+      scheduleReload();
+    }
+    return null;
+  }
+  if (method === "remote/sideIdleReleased") {
+    // 持久侧边的延迟重载已由 session-model 的 scheduleReloadIfVisible 统一调度，此处不重复排队。
+    return null;
+  }
+  if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+    rememberThreadDisplay({ id, goal: pane.state.notifiedGoal });
+  }
+  if (method === "thread/tokenUsage/updated") {
+    const display: any = currentThreadDisplay();
+    rememberThreadDisplay({ ...display, id, tokenUsage: params.tokenUsage }, { persist: !!curThread || !!display?.model });
+  }
+  if (method === "thread/name/updated" && typeof params?.name === "string") {
+    const title: any = typeof document === "undefined" ? null : document.getElementById("thread-title");
+    if (title) title.textContent = curThread?.viewKind === "subagent" ? curThread.agentName || params.name : params.name;
+    rememberThreadDisplay({ id, title: params.name });
+  }
+  if (["thread/readState/updated", "thread/readState/changed"].includes(method) && curThread?.viewKind === "side") {
+    renderSidebar();
+  }
+  if (
+    method === "thread/settings/updated" &&
+    (typeof params?.model === "string" ||
+      typeof params?.reasoningEffort === "string" ||
+      typeof params?.nativeCapabilities?.fork === "boolean" ||
+      typeof params?.nativeCapabilities?.forkHistory === "boolean" ||
+      typeof params?.nativeCapabilities?.side === "boolean")
+  ) {
+    rememberThreadDisplay();
+    if (
+      (typeof params?.nativeCapabilities?.fork === "boolean" || typeof params?.nativeCapabilities?.forkHistory === "boolean") &&
+      pane.state?.historyInitialized
+    ) {
+      scheduleMessages();
+    }
+    if (typeof params?.nativeCapabilities?.side === "boolean") {
+      sessionTools?.updateContext?.();
+      sessionMenu?.updateContext?.();
+    }
+  }
+  if (method === "thread/status/changed") {
+    const raw: any = params?.status?.status || params?.status;
+    const statusType: any = typeof raw === "string" ? raw : raw?.type;
+    const becomingIdle: any = ["idle", "completed", "failed", "interrupted"].includes(statusType);
+    if (Object.hasOwn(params || {}, "passiveActiveTurnId")) {
+      const passiveTurnId: any = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+      if (passiveTurnId) {
+        syncEditableMessageMetadata();
+        setPendingPassiveReadThreadId(null);
+        if (!pane.state.historyInitialized || !pane.state.turns.has(passiveTurnId)) {
           scheduleReload();
         }
-        return null;
       }
-      if (method === "remote/sideIdleReleased") {
-        // 持久侧边的延迟重载已由 session-model 的 scheduleReloadIfVisible 统一调度，此处不重复排队。
-        return null;
-      }
-      if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
-        rememberThreadDisplay({ id, goal: pane.state.notifiedGoal });
-      }
-      if (method === "thread/tokenUsage/updated") {
-        const display: any = currentThreadDisplay();
-        rememberThreadDisplay({ ...display, id, tokenUsage: params.tokenUsage }, { persist: !!curThread || !!display?.model });
-      }
-      if (method === "thread/name/updated" && typeof params?.name === "string") {
-        const title: any = typeof document === "undefined" ? null : document.getElementById("thread-title");
-        if (title) title.textContent = curThread?.viewKind === "subagent" ? curThread.agentName || params.name : params.name;
-        rememberThreadDisplay({ id, title: params.name });
-      }
-      if (["thread/readState/updated", "thread/readState/changed"].includes(method) && curThread?.viewKind === "side") {
-        renderSidebar();
-      }
-      if (
-        method === "thread/settings/updated" &&
-        (typeof params?.model === "string" ||
-          typeof params?.reasoningEffort === "string" ||
-          typeof params?.nativeCapabilities?.fork === "boolean" ||
-          typeof params?.nativeCapabilities?.forkHistory === "boolean" ||
-          typeof params?.nativeCapabilities?.side === "boolean")
-      ) {
-        rememberThreadDisplay();
-        if (
-          (typeof params?.nativeCapabilities?.fork === "boolean" || typeof params?.nativeCapabilities?.forkHistory === "boolean") &&
-          pane.state?.historyInitialized
-        ) {
-          scheduleMessages();
+    }
+    if (curThread?.viewKind === "side" && becomingIdle && params?.passiveSettled === true) {
+      renderSidebar();
+    }
+    if (!["active", "inProgress", "running", "pending"].includes(statusType)) {
+      scheduleReload();
+      if (params?.passiveSettled === true && becomingIdle) {
+        if (!curThread || !pane.state.historyInitialized || pane.state.historyError || pane.state.transcriptChecking) {
+          setPendingPassiveReadThreadId(id);
+          if (pane.state) pane.state.passiveReadPending = true;
         }
-        if (typeof params?.nativeCapabilities?.side === "boolean") {
-          sessionTools?.updateContext?.();
-          sessionMenu?.updateContext?.();
-        }
-      }
-      if (method === "thread/status/changed") {
-        const raw: any = params?.status?.status || params?.status;
-        const statusType: any = typeof raw === "string" ? raw : raw?.type;
-        const becomingIdle: any = ["idle", "completed", "failed", "interrupted"].includes(statusType);
-        if (Object.hasOwn(params || {}, "passiveActiveTurnId")) {
-          const passiveTurnId: any = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
-          if (passiveTurnId) {
-            syncEditableMessageMetadata();
-            setPendingPassiveReadThreadId(null);
-            if (!pane.state.historyInitialized || !pane.state.turns.has(passiveTurnId)) {
-              scheduleReload();
-            }
-          }
-        }
-        if (curThread?.viewKind === "side" && becomingIdle && params?.passiveSettled === true) {
-          renderSidebar();
-        }
-        if (!["active", "inProgress", "running", "pending"].includes(statusType)) {
-          scheduleReload();
-          if (params?.passiveSettled === true && becomingIdle) {
-            if (!curThread || !pane.state.historyInitialized || pane.state.historyError || pane.state.transcriptChecking) {
-              setPendingPassiveReadThreadId(id);
-              if (pane.state) pane.state.passiveReadPending = true;
-            }
-            void markVisibleThreadRead().catch((error: any) => {
-              if (error?.name !== "AbortError") notice(error.message, true);
-            });
-          }
-        }
-      }
-      if (method === "turn/started") {
-        const isLate: any =
-          curThread?.lastTurnOutcome?.turnId === params?.turn?.id && ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
-        if (!isLate) {
-          rememberThreadDisplay({ id, lastTurnOutcome: null });
-          syncEditableMessageMetadata();
-          renderSidebar();
-        }
-        // AGY 的手动压缩 turn/started 只含真实压缩项；开始所需正文已齐，不为该轮再触发整页下载。
-        if (!(params?.turn?.items?.length === 1 && params.turn.items[0]?.type === "contextCompaction")) {
-          scheduleReload(params?.turn?.id && !params.turn.items?.length ? { threadId: id, turnId: params.turn.id } : null);
-        }
-      }
-      if (method === "turn/completed") {
-        if (curThread) {
-          rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
-          if (curThread.viewKind === "side") renderSidebar();
-        }
-        rememberTranscript();
-        scheduleReload();
-      }
-      if (nativeError?.terminal && curThread) {
-        rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
-      }
-      const turnId: any = params?.turnId || params?.turn?.id;
-      if (turnId && !pane.state.turns.has(turnId) && !ingestResult?.ingested && !pane.state.historyInitialized && !pane.state.historyAutoFailed) {
-        scheduleReload();
-      }
-      if (turnId && pane.state.turns.has(turnId) && sending?.phase === "syncing") {
-        updateComposer();
-      }
-      if (editHandoff?.matchedEditItem) {
-        const handoff: any = applyAcceptedMessageEdit({
-          threadId: id,
-          turnId: editHandoff.matchedEditPayload?.turnId || editingMessage?.turnId || null,
-          messageId: editHandoff.matchedEditPayload?.messageId || editingMessage?.messageId || null,
-          prompt: editHandoff.matchedEditPayload?.prompt || editingMessage?.text || "",
-          quotes: editHandoff.matchedEditPayload?.quotes ?? editingMessage?.quotes ?? null,
-          clientUserMessageId: editHandoff.activeEditClientId,
-          originalAttachments: editingMessage?.threadId === id ? editingMessage.preservedAttachments : null,
-          result: {
-            ok: true,
-            confirmed: true,
-            deliveryState: "accepted",
-            threadId: id,
-            turnId,
-            clientUserMessageId: editHandoff.activeEditClientId,
-            item: editHandoff.matchedEditItem,
-          },
+        void markVisibleThreadRead().catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
         });
-        if (handoff?.needsFullSelect) {
-          void selectThread(id, { closeSidebar: false, force: true }).catch((error: any) => {
-            if (error?.name !== "AbortError") notice(error.message, true);
-          });
-          return { renderedSync: true };
-        }
-        if (handoff?.rendered) return { renderedSync: true };
       }
-      return null;
-    },
+    }
+  }
+  if (method === "turn/started") {
+    const isLate: any =
+      curThread?.lastTurnOutcome?.turnId === params?.turn?.id && ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
+    if (!isLate) {
+      rememberThreadDisplay({ id, lastTurnOutcome: null });
+      syncEditableMessageMetadata();
+      renderSidebar();
+    }
+    // AGY 的手动压缩 turn/started 只含真实压缩项；开始所需正文已齐，不为该轮再触发整页下载。
+    if (!(params?.turn?.items?.length === 1 && params.turn.items[0]?.type === "contextCompaction")) {
+      scheduleReload(params?.turn?.id && !params.turn.items?.length ? { threadId: id, turnId: params.turn.id } : null);
+    }
+  }
+  if (method === "turn/completed") {
+    if (curThread) {
+      rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
+      if (curThread.viewKind === "side") renderSidebar();
+    }
+    rememberTranscript();
+    scheduleReload();
+  }
+  if (nativeError?.terminal && curThread) {
+    rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
+  }
+  const turnId: any = params?.turnId || params?.turn?.id;
+  if (turnId && !pane.state.turns.has(turnId) && !ingestResult?.ingested && !pane.state.historyInitialized && !pane.state.historyAutoFailed) {
+    scheduleReload();
+  }
+  if (turnId && pane.state.turns.has(turnId) && sending?.phase === "syncing") {
+    updateComposer();
+  }
+  if (editHandoff?.matchedEditItem) {
+    const handoff: any = applyAcceptedMessageEdit({
+      threadId: id,
+      turnId: editHandoff.matchedEditPayload?.turnId || editingMessage?.turnId || null,
+      messageId: editHandoff.matchedEditPayload?.messageId || editingMessage?.messageId || null,
+      prompt: editHandoff.matchedEditPayload?.prompt || editingMessage?.text || "",
+      quotes: editHandoff.matchedEditPayload?.quotes ?? editingMessage?.quotes ?? null,
+      clientUserMessageId: editHandoff.activeEditClientId,
+      originalAttachments: editingMessage?.threadId === id ? editingMessage.preservedAttachments : null,
+      result: {
+        ok: true,
+        confirmed: true,
+        deliveryState: "accepted",
+        threadId: id,
+        turnId,
+        clientUserMessageId: editHandoff.activeEditClientId,
+        item: editHandoff.matchedEditItem,
+      },
+    });
+    if (handoff?.needsFullSelect) {
+      void selectThread(id, { closeSidebar: false, force: true }).catch((error: any) => {
+        if (error?.name !== "AbortError") notice(error.message, true);
+      });
+      return { renderedSync: true };
+    }
+    if (handoff?.rendered) return { renderedSync: true };
+  }
+  return null;
+}
+
+function createMainRealtimeStateCallbacks(): any {
+  return {
+    onEventApplied: (event: any, params: any, detail: any, pane: any) => applyMainPanelRealtimeEvent(event, params, detail, pane),
     onUpdateContextUsage: () => {
       updateContextUsage();
     },
@@ -1506,6 +1517,15 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     onRelatedThreadsChanged: () => {
       scheduleReload();
     },
-    renderPlaceholder: () => historyPlaceholder(),
+  };
+}
+
+// 供 shell.js 挂载主会话 createSessionPanel({ mode: "main" }) 使用的宿主回调集：
+// 把主会话专属的编辑交接、顶栏标题、未读清除、队列联动与离线持久化接到共享 session-reader / session-model 管线。
+export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalog = null }: any = {}): any {
+  return {
+    ...createMainHistoryPaginationCallbacks(),
+    ...createMainThreadRecoveryCallbacks({ ensureAntigravityCommandCatalog }),
+    ...createMainRealtimeStateCallbacks(),
   };
 }

@@ -213,392 +213,428 @@ function readLegacyNewChatChoices(scope: string, storage: LegacyLocalStorageLike
   return result;
 }
 
-export function createSharedSettingsController(options: CreateSharedSettingsControllerOptions): SharedSettingsController {
-  let state: SettingsSharedRuntimeState = createEmptyState();
-  const listeners = new Set<(change: SettingsSharedChangeEvent) => void>();
-  let inflightRefresh: { scope: string; epoch: string; promise: Promise<SettingsSharedRuntimeState | null> } | null = null;
-  let writeQueue: Promise<unknown> = Promise.resolve();
-  let nativeNotifications: Promise<unknown> = Promise.resolve();
-  let notificationsReady = false;
-  let legacyMigrationScope: string | null = null;
+interface SnapshotApplyDetail extends SettingsSharedChangeEvent {
+  readonly preferenceRevision?: number;
+}
 
-  const isAndroid = () => (typeof options.isAndroidContainer === "function" ? options.isAndroidContainer() : Boolean(defaultIsAndroidContainer()));
-  const readAndroidNotifications = () =>
-    typeof options.getAndroidNotificationSettings === "function"
-      ? options.getAndroidNotificationSettings()
-      : (defaultGetAndroidNotificationSettings() as Promise<AndroidNotificationSettingsSnapshot | null>);
-  const writeAndroidNotifications = (nextSettings: Readonly<Record<string, unknown>>) =>
-    typeof options.setAndroidNotificationSettings === "function"
-      ? options.setAndroidNotificationSettings(nextSettings)
-      : defaultSetAndroidNotificationSettings(nextSettings);
+interface SharedSettingsSaveOptions {
+  initialize?: boolean;
+  base?: Record<string, unknown>;
+  expectedRevision?: number;
+}
 
-  // 按 6072e9be6 恢复（LP-0722）：旧位置 assets/harness/features/settings/shared.js:62-74；
-  // Android 容器内串行读取并比对原生通知设置，不一致时同步回原生壳。
-  const synchronizeNativeNotifications = (scope: string): Promise<unknown> => {
-    if (!notificationsReady || !isAndroid()) return Promise.resolve();
-    const notifications = asRecord(state.settings.notifications);
-    if (!notifications) return Promise.resolve();
-    const targetSettings = { ...notifications };
-    const serializedTarget = JSON.stringify(targetSettings);
-    nativeNotifications = nativeNotifications
-      .catch(() => {})
-      .then(async () => {
-        if (state.scope !== scope || JSON.stringify(state.settings.notifications) !== serializedTarget) return;
-        const previous = await readAndroidNotifications();
-        if (state.scope !== scope || !previous?.supported || JSON.stringify(state.settings.notifications) !== serializedTarget) return;
-        if (JSON.stringify(previous.settings) !== serializedTarget) {
-          await writeAndroidNotifications(targetSettings);
-        }
-      });
-    return nativeNotifications;
+interface SharedSettingsControllerContext {
+  readonly options: CreateSharedSettingsControllerOptions;
+  state: SettingsSharedRuntimeState;
+  readonly listeners: Set<(change: SettingsSharedChangeEvent) => void>;
+  inflightRefresh: { scope: string; epoch: string; promise: Promise<SettingsSharedRuntimeState | null> } | null;
+  writeQueue: Promise<unknown>;
+  nativeNotifications: Promise<unknown>;
+  notificationsReady: boolean;
+  legacyMigrationScope: string | null;
+  readonly isAndroid: () => boolean;
+  readonly readAndroidNotifications: () => Promise<AndroidNotificationSettingsSnapshot | null>;
+  readonly writeAndroidNotifications: (nextSettings: Readonly<Record<string, unknown>>) => Promise<unknown>;
+  readonly emit: (change?: SettingsSharedChangeEvent) => void;
+}
+
+// 按 6072e9be6 恢复（LP-0722）：旧位置 assets/harness/features/settings/shared.js:62-74；
+// Android 容器内串行读取并比对原生通知设置，不一致时同步回原生壳。
+function synchronizeSharedNativeNotifications(ctx: SharedSettingsControllerContext, scope: string): Promise<unknown> {
+  if (!ctx.notificationsReady || !ctx.isAndroid()) return Promise.resolve();
+  const notifications = asRecord(ctx.state.settings.notifications);
+  if (!notifications) return Promise.resolve();
+  const targetSettings = { ...notifications };
+  const serializedTarget = JSON.stringify(targetSettings);
+  ctx.nativeNotifications = ctx.nativeNotifications
+    .catch(() => {})
+    .then(async () => {
+      if (ctx.state.scope !== scope || JSON.stringify(ctx.state.settings.notifications) !== serializedTarget) return;
+      const previous = await ctx.readAndroidNotifications();
+      if (ctx.state.scope !== scope || !previous?.supported || JSON.stringify(ctx.state.settings.notifications) !== serializedTarget) return;
+      if (JSON.stringify(previous.settings) !== serializedTarget) {
+        await ctx.writeAndroidNotifications(targetSettings);
+      }
+    });
+  return ctx.nativeNotifications;
+}
+
+function applySharedSettingsRawSnapshot(
+  ctx: SharedSettingsControllerContext,
+  rawSnapshot: unknown,
+  scope: string,
+  detail: SnapshotApplyDetail = {},
+  requestEpoch = ctx.state.epoch,
+): SettingsSharedRuntimeState | null {
+  const snap = checkedSnapshot(rawSnapshot);
+  if (ctx.state.scope !== scope) return null;
+  if (ctx.state.epoch && requestEpoch !== ctx.state.epoch) return null;
+  const nextEpoch = snap.epoch as string;
+  const nextRev = snap.revision as number;
+  const nextInstRev = snap.instanceRevision as number;
+  const initial = !ctx.state.scope || !ctx.state.epoch;
+  const reset = ctx.state.scope !== scope || ctx.state.epoch !== nextEpoch;
+  if (!reset && nextRev < ctx.state.revision) return null;
+  const recovered = !ctx.state.ready;
+  const changed = reset || nextRev !== ctx.state.revision;
+  const prevInstanceRevision = ctx.state.instanceRevision;
+  const nativeChanged = !initial && (reset || nextInstRev > prevInstanceRevision);
+  // 用户要求普通设置操作不重复启动目录探测；只在连续事件明确声明未影响目录时跳过，漏事件仍完整刷新。（LP-0722 按 6072e9be6 恢复）
+  const changedInstance =
+    !reset && typeof detail.instanceRevision === "number" && detail.instanceRevision === nextInstRev && nextInstRev === prevInstanceRevision + 1
+      ? detail.instanceId
+      : undefined;
+  const modelsChanged = nativeChanged ? !changedInstance || detail.modelCatalogChanged !== false : undefined;
+  const skillsChanged = nativeChanged ? !changedInstance || detail.skillCatalogChanged !== false : undefined;
+  const rawSettings = asRecord(snap.settings)!;
+  const rawStored = asRecord(snap.stored)!;
+  const baseDefaults = DEFAULT_SHARED_WORKSPACE_SETTINGS as unknown as Record<string, unknown>;
+  const mergedSettings = deepMergeRecord(baseDefaults, rawSettings);
+  mergedSettings.sendShortcut = rawSettings.sendShortcut === "ctrl_enter" || rawSettings.sendShortcut === "enter" ? rawSettings.sendShortcut : "ctrl_enter";
+  mergedSettings.sessionSendMode = rawSettings.sessionSendMode === "queue" || rawSettings.sessionSendMode === "steer" ? rawSettings.sessionSendMode : "queue";
+  ctx.state = {
+    scope,
+    ready: true,
+    saving: ctx.state.saving,
+    notificationsReady: ctx.notificationsReady,
+    error: recovered ? "" : ctx.state.error,
+    revision: nextRev,
+    epoch: nextEpoch,
+    instanceRevision: Math.max(reset ? -1 : prevInstanceRevision, nextInstRev),
+    settings: mergedSettings,
+    stored: structuredClone(rawStored),
   };
-
-  interface SnapshotApplyDetail extends SettingsSharedChangeEvent {
-    readonly preferenceRevision?: number;
+  if (changed) {
+    // 用户要求：后台自动同步共享通知设置失败时静默处理，不弹强提示。
+    void synchronizeSharedNativeNotifications(ctx, scope).catch(() => {});
   }
+  if (changed || nativeChanged || recovered) {
+    ctx.emit({
+      ...detail,
+      preferences: changed,
+      instance: nativeChanged,
+      instanceId: changedInstance,
+      ...(nativeChanged ? { modelCatalogChanged: modelsChanged, skillCatalogChanged: skillsChanged } : {}),
+      epoch: ctx.state.epoch,
+      instanceRevision: ctx.state.instanceRevision,
+    });
+  }
+  return ctx.state;
+}
 
-  const emit = (change: SettingsSharedChangeEvent = {}) => {
-    for (const listener of listeners) {
-      try {
-        listener(change);
-      } catch {
-        /* 隔离单个订阅方异常 */
-      }
-    }
-  };
-
-  const applyRawSnapshot = (
-    rawSnapshot: unknown,
-    scope: string,
-    detail: SnapshotApplyDetail = {},
-    requestEpoch = state.epoch,
-  ): SettingsSharedRuntimeState | null => {
-    const snap = checkedSnapshot(rawSnapshot);
-    if (state.scope !== scope) return null;
-    if (state.epoch && requestEpoch !== state.epoch) return null;
-    const nextEpoch = snap.epoch as string;
-    const nextRev = snap.revision as number;
-    const nextInstRev = snap.instanceRevision as number;
-    const initial = !state.scope || !state.epoch;
-    const reset = state.scope !== scope || state.epoch !== nextEpoch;
-    if (!reset && nextRev < state.revision) return null;
-    const recovered = !state.ready;
-    const changed = reset || nextRev !== state.revision;
-    const prevInstanceRevision = state.instanceRevision;
-    const nativeChanged = !initial && (reset || nextInstRev > prevInstanceRevision);
-    // 用户要求普通设置操作不重复启动目录探测；只在连续事件明确声明未影响目录时跳过，漏事件仍完整刷新。（LP-0722 按 6072e9be6 恢复）
-    const changedInstance =
-      !reset && typeof detail.instanceRevision === "number" && detail.instanceRevision === nextInstRev && nextInstRev === prevInstanceRevision + 1
-        ? detail.instanceId
-        : undefined;
-    const modelsChanged = nativeChanged ? !changedInstance || detail.modelCatalogChanged !== false : undefined;
-    const skillsChanged = nativeChanged ? !changedInstance || detail.skillCatalogChanged !== false : undefined;
-    const rawSettings = asRecord(snap.settings)!;
-    const rawStored = asRecord(snap.stored)!;
-    const baseDefaults = DEFAULT_SHARED_WORKSPACE_SETTINGS as unknown as Record<string, unknown>;
-    const mergedSettings = deepMergeRecord(baseDefaults, rawSettings);
-    mergedSettings.sendShortcut = rawSettings.sendShortcut === "ctrl_enter" || rawSettings.sendShortcut === "enter" ? rawSettings.sendShortcut : "ctrl_enter";
-    mergedSettings.sessionSendMode = rawSettings.sessionSendMode === "queue" || rawSettings.sessionSendMode === "steer" ? rawSettings.sessionSendMode : "queue";
-    state = {
-      scope,
-      ready: true,
-      saving: state.saving,
-      notificationsReady,
-      error: recovered ? "" : state.error,
-      revision: nextRev,
-      epoch: nextEpoch,
-      instanceRevision: Math.max(reset ? -1 : prevInstanceRevision, nextInstRev),
-      settings: mergedSettings,
-      stored: structuredClone(rawStored),
-    };
-    if (changed) {
-      // 用户要求：后台自动同步共享通知设置失败时静默处理，不弹强提示。
-      void synchronizeNativeNotifications(scope).catch(() => {});
-    }
-    if (changed || nativeChanged || recovered) {
-      emit({
-        ...detail,
-        preferences: changed,
-        instance: nativeChanged,
-        instanceId: changedInstance,
-        ...(nativeChanged ? { modelCatalogChanged: modelsChanged, skillCatalogChanged: skillsChanged } : {}),
-        epoch: state.epoch,
-        instanceRevision: state.instanceRevision,
-      });
-    }
-    return state;
-  };
-
-  const refreshWithDetail = async (detail: SnapshotApplyDetail = {}, force = false): Promise<SettingsSharedRuntimeState | null> => {
-    const scope = state.scope;
-    if (!scope || !options.isSupported()) return state.ready ? state : null;
-    if (!force && inflightRefresh && inflightRefresh.scope === scope) {
-      const prev = await inflightRefresh.promise;
-      if (
-        (typeof detail.instanceRevision === "number" && detail.instanceRevision > state.instanceRevision) ||
-        (typeof detail.preferenceRevision === "number" && detail.preferenceRevision > state.revision)
-      ) {
-        return refreshWithDetail(detail, true);
-      }
-      return prev;
-    }
-    const reqEpoch = state.epoch;
-    const promise = options.transport
-      .request<Record<string, unknown>>("/api/settings/shared", { method: "GET", resourcePriority: "background" })
-      .then(result => {
-        if (!result || result.ok !== true) throw new Error("共享设置读取失败。");
-        return applyRawSnapshot(result.snapshot ?? result, scope, detail, reqEpoch);
-      })
-      .catch(error => {
-        if (state.scope === scope) {
-          state = { ...state, error: error instanceof Error ? error.message : String(error) };
-          emit();
-        }
-        return null;
-      })
-      .finally(() => {
-        if (inflightRefresh?.promise === promise) inflightRefresh = null;
-      });
-    inflightRefresh = { scope, epoch: reqEpoch, promise };
-    return promise;
-  };
-
-  const refreshSharedSettings = (force = false): Promise<SettingsSharedRuntimeState | null> => refreshWithDetail({}, force);
-
-  const saveSharedSettingsNow = async (
-    patch: Record<string, unknown>,
-    saveOptions: { initialize?: boolean; base?: Record<string, unknown>; expectedRevision?: number },
-    requestedScope: string,
-    requestedEpoch: string,
-  ): Promise<Record<string, unknown> | void> => {
-    const initialize = saveOptions.initialize === true;
+async function refreshSharedSettingsWithDetail(
+  ctx: SharedSettingsControllerContext,
+  detail: SnapshotApplyDetail = {},
+  force = false,
+): Promise<SettingsSharedRuntimeState | null> {
+  const scope = ctx.state.scope;
+  if (!scope || !ctx.options.isSupported()) return ctx.state.ready ? ctx.state : null;
+  if (!force && ctx.inflightRefresh && ctx.inflightRefresh.scope === scope) {
+    const prev = await ctx.inflightRefresh.promise;
     if (
-      !requestedScope ||
-      state.scope !== requestedScope ||
-      state.epoch !== requestedEpoch ||
-      !state.ready ||
-      options.isReadOnly() ||
-      (!initialize && !options.isConnected())
+      (typeof detail.instanceRevision === "number" && detail.instanceRevision > ctx.state.instanceRevision) ||
+      (typeof detail.preferenceRevision === "number" && detail.preferenceRevision > ctx.state.revision)
     ) {
-      throw new Error(state.error || "共享设置尚未就绪，或当前访问为只读、未连接。");
+      return refreshSharedSettingsWithDetail(ctx, detail, true);
     }
-    const base = structuredClone(saveOptions.base ?? state.settings);
-    const expectedRevision = saveOptions.expectedRevision ?? state.revision;
-    let confirmed = false;
-    state = { ...state, saving: true, error: "" };
-    emit();
+    return prev;
+  }
+  const reqEpoch = ctx.state.epoch;
+  const promise = ctx.options.transport
+    .request<Record<string, unknown>>("/api/settings/shared", { method: "GET", resourcePriority: "background" })
+    .then(result => {
+      if (!result || result.ok !== true) throw new Error("共享设置读取失败。");
+      return applySharedSettingsRawSnapshot(ctx, result.snapshot ?? result, scope, detail, reqEpoch);
+    })
+    .catch(error => {
+      if (ctx.state.scope === scope) {
+        ctx.state = { ...ctx.state, error: error instanceof Error ? error.message : String(error) };
+        ctx.emit();
+      }
+      return null;
+    })
+    .finally(() => {
+      if (ctx.inflightRefresh?.promise === promise) ctx.inflightRefresh = null;
+    });
+  ctx.inflightRefresh = { scope, epoch: reqEpoch, promise };
+  return promise;
+}
+
+async function saveSharedSettingsNow(
+  ctx: SharedSettingsControllerContext,
+  patch: Record<string, unknown>,
+  saveOptions: SharedSettingsSaveOptions,
+  requestedScope: string,
+  requestedEpoch: string,
+): Promise<Record<string, unknown> | void> {
+  const initialize = saveOptions.initialize === true;
+  if (
+    !requestedScope ||
+    ctx.state.scope !== requestedScope ||
+    ctx.state.epoch !== requestedEpoch ||
+    !ctx.state.ready ||
+    ctx.options.isReadOnly() ||
+    (!initialize && !ctx.options.isConnected())
+  ) {
+    throw new Error(ctx.state.error || "共享设置尚未就绪，或当前访问为只读、未连接。");
+  }
+  const base = structuredClone(saveOptions.base ?? ctx.state.settings);
+  const expectedRevision = saveOptions.expectedRevision ?? ctx.state.revision;
+  let confirmed = false;
+  ctx.state = { ...ctx.state, saving: true, error: "" };
+  ctx.emit();
+  try {
+    const result = await ctx.options.transport.request<Record<string, unknown>>("/api/settings/shared", {
+      method: "POST",
+      body: { operation: initialize ? "initialize" : "save", patch, expectedRevision, base },
+    });
+    if (ctx.state.scope !== requestedScope) return;
+    if (!result || result.ok !== true) throw new Error("共享设置保存结果未确认，请重新读取核对。");
+    const nextSnap = asRecord(result.snapshot) ?? {
+      revision: expectedRevision + 1,
+      epoch: ctx.state.epoch,
+      instanceRevision: ctx.state.instanceRevision,
+      settings: deepMergeRecord(ctx.state.settings, patch),
+      stored: deepMergeRecord(ctx.state.stored, patch),
+    };
+    applySharedSettingsRawSnapshot(ctx, nextSnap, requestedScope, {}, requestedEpoch);
+    confirmed = true;
+    if (patch.notifications && ctx.notificationsReady) await ctx.nativeNotifications;
+    return nextSnap;
+  } catch (error) {
+    if (confirmed && error && typeof error === "object") {
+      (error as { sharedSaved?: boolean }).sharedSaved = true;
+    }
+    if (ctx.state.scope === requestedScope) {
+      const msg = error instanceof Error ? error.message : String(error);
+      ctx.state = { ...ctx.state, error: `${msg} 未重复提交，正在核对服务端设置。` };
+      ctx.emit();
+      void refreshSharedSettingsWithDetail(ctx, {}, true);
+    }
+    throw error;
+  } finally {
+    if (ctx.state.scope === requestedScope) {
+      ctx.state = { ...ctx.state, saving: false };
+      ctx.emit();
+    }
+  }
+}
+
+function enqueueSharedSettingsSave(
+  ctx: SharedSettingsControllerContext,
+  patch: Record<string, unknown>,
+  saveOptions: SharedSettingsSaveOptions = {},
+): Promise<Record<string, unknown> | void> {
+  const scope = ctx.state.scope ?? "";
+  const epoch = ctx.state.epoch;
+  const cloned = structuredClone(patch);
+  const next = ctx.writeQueue.catch(() => {}).then(() => saveSharedSettingsNow(ctx, cloned, saveOptions, scope, epoch));
+  ctx.writeQueue = next;
+  return next;
+}
+
+// 按 6072e9be6 恢复（LP-0003 / LP-0722）：旧位置 assets/harness/features/settings/shared.js:220-274；
+// 首次连接新作用域时迁移 localStorage 中的旧版外观、侧栏偏好、elves-new-chat-settings:/elves-new-chat-model: 与 Android 原生通知设置，
+// 完成后写入 elves-legacy-settings-migrated:${scope}=1，并在就绪后同步 Android 原生通知配置。
+async function initializeLegacySharedSettings(ctx: SharedSettingsControllerContext, scope: string): Promise<void> {
+  const storage = resolveLegacyLocalStorage(ctx.options.storage);
+  let alreadyMigrated = false;
+  try {
+    alreadyMigrated = storage?.getItem(`${LEGACY_SETTINGS_MIGRATED_PREFIX}${scope}`) === "1";
+  } catch {}
+  if (alreadyMigrated) {
+    if (ctx.state.scope === scope) {
+      ctx.notificationsReady = true;
+      ctx.state = { ...ctx.state, notificationsReady: true };
+      ctx.emit();
+      // 用户要求：冷启动后台同步共享通知设置失败时静默处理，不弹强提示。
+      void synchronizeSharedNativeNotifications(ctx, scope).catch(() => {});
+    }
+    return;
+  }
+  const patch = readLegacySharedAppearance(storage);
+  try {
+    if (storage) {
+      const readSidebar = (
+        createSidebarPreferenceStore as unknown as (opts?: { readonly storage?: LegacyLocalStorageLike; readonly prefix?: string }) => {
+          readonly read: (targetScope: string) => Record<string, unknown>;
+        }
+      )({ storage }).read;
+      const sidebar = readSidebar(scope);
+      if (sidebar && Object.keys(sidebar).length > 0) patch.sidebar = sidebar;
+    }
+  } catch {}
+  const newChat = readLegacyNewChatChoices(scope, storage);
+  if (Object.keys(newChat).length > 0) patch.newChat = newChat;
+  let migrationOk = true;
+  if (ctx.isAndroid()) {
     try {
-      const result = await options.transport.request<Record<string, unknown>>("/api/settings/shared", {
-        method: "POST",
-        body: { operation: initialize ? "initialize" : "save", patch, expectedRevision, base },
-      });
-      if (state.scope !== requestedScope) return;
-      if (!result || result.ok !== true) throw new Error("共享设置保存结果未确认，请重新读取核对。");
-      const nextSnap = asRecord(result.snapshot) ?? {
-        revision: expectedRevision + 1,
-        epoch: state.epoch,
-        instanceRevision: state.instanceRevision,
-        settings: deepMergeRecord(state.settings, patch),
-        stored: deepMergeRecord(state.stored, patch),
-      };
-      applyRawSnapshot(nextSnap, requestedScope, {}, requestedEpoch);
-      confirmed = true;
-      if (patch.notifications && notificationsReady) await nativeNotifications;
-      return nextSnap;
+      const legacy = await ctx.readAndroidNotifications();
+      if (legacy?.supported && legacy.settings) patch.notifications = { ...legacy.settings };
+    } catch {
+      // 用户要求：后台读取旧设备通知设置迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
+      migrationOk = false;
+    }
+  }
+  if (ctx.state.scope !== scope) return;
+  if (Object.keys(patch).length > 0 && !ctx.options.isReadOnly()) {
+    try {
+      await enqueueSharedSettingsSave(ctx, patch, { initialize: true });
+    } catch {
+      // 用户要求：后台旧设置初始化迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
+      migrationOk = false;
+    }
+  }
+  // await saveSharedSettings 期间可能发生登出或切号，必须重检当前会话作用域后再写迁移完成标记。（LP-0003 按 6072e9be6 恢复）
+  if (ctx.state.scope !== scope) return;
+  // 迁移成功或确认无旧设置后记入本机完成标记，避免每次冷启动重复扫描 localStorage 与发送冗余 POST /api/settings/shared。（LP-0003 按 6072e9be6 恢复）
+  if (migrationOk && !ctx.options.isReadOnly() && storage) {
+    try {
+      storage.setItem(`${LEGACY_SETTINGS_MIGRATED_PREFIX}${scope}`, "1");
+    } catch {}
+  }
+  if (ctx.state.scope === scope) {
+    ctx.notificationsReady = true;
+    ctx.state = { ...ctx.state, notificationsReady: true };
+    ctx.emit();
+    // 用户要求：旧设置迁移完成后后台同步共享通知设置失败时静默处理，不弹强提示。
+    void synchronizeSharedNativeNotifications(ctx, scope).catch(() => {});
+  }
+}
+
+function applySharedSettingsSessionSnapshot(
+  ctx: SharedSettingsControllerContext,
+  input: { readonly scope: string; readonly snapshot?: Record<string, unknown> | null; readonly supported?: boolean },
+): void {
+  const { scope, snapshot, supported = true } = input;
+  // 按 6072e9be6 恢复（LP-0722）：旧位置 assets/harness/features/settings/shared.js:275-314；
+  // 后端不支持共享设置时置 ready=false、revision=-1 并给出升级提示；快照非法时拒绝进入就绪态。
+  if (!scope || !supported) {
+    ctx.notificationsReady = false;
+    ctx.legacyMigrationScope = null;
+    ctx.state = {
+      ...createEmptyState(),
+      scope: scope || null,
+      revision: -1,
+      instanceRevision: -1,
+      error: scope ? "当前服务不支持共享设置，请更新服务后修改。" : "",
+    };
+    ctx.emit();
+    return;
+  }
+  const scopeChanged = ctx.state.scope !== scope;
+  const incomingEpoch = typeof asRecord(snapshot)?.epoch === "string" ? (asRecord(snapshot)!.epoch as string) : "";
+  if (scopeChanged || (incomingEpoch && ctx.state.epoch && ctx.state.epoch !== incomingEpoch)) {
+    ctx.inflightRefresh = null;
+    ctx.writeQueue = Promise.resolve();
+  }
+  if (scopeChanged) {
+    ctx.notificationsReady = false;
+    ctx.legacyMigrationScope = null;
+    ctx.state = { ...createEmptyState(), scope, revision: -1, instanceRevision: -1 };
+  }
+  if (snapshot !== undefined && snapshot !== null) {
+    try {
+      const applied = applySharedSettingsRawSnapshot(ctx, snapshot, scope, {}, ctx.state.epoch);
+      if (applied && ctx.legacyMigrationScope !== scope) {
+        ctx.legacyMigrationScope = scope;
+        void initializeLegacySharedSettings(ctx, scope);
+      }
     } catch (error) {
-      if (confirmed && error && typeof error === "object") {
-        (error as { sharedSaved?: boolean }).sharedSaved = true;
-      }
-      if (state.scope === requestedScope) {
-        const msg = error instanceof Error ? error.message : String(error);
-        state = { ...state, error: `${msg} 未重复提交，正在核对服务端设置。` };
-        emit();
-        void refreshSharedSettings(true);
-      }
-      throw error;
-    } finally {
-      if (state.scope === requestedScope) {
-        state = { ...state, saving: false };
-        emit();
-      }
+      const msg = error instanceof Error ? error.message : String(error);
+      ctx.state = { ...ctx.state, ready: false, error: msg };
+      ctx.emit();
     }
-  };
+  } else {
+    void refreshSharedSettingsWithDetail(ctx, {}, true).then(refreshed => {
+      if (refreshed && ctx.state.scope === scope && ctx.legacyMigrationScope !== scope) {
+        ctx.legacyMigrationScope = scope;
+        void initializeLegacySharedSettings(ctx, scope);
+      }
+    });
+  }
+}
 
-  const enqueueSave = (
-    patch: Record<string, unknown>,
-    saveOptions: { initialize?: boolean; base?: Record<string, unknown>; expectedRevision?: number } = {},
-  ) => {
-    const scope = state.scope ?? "";
-    const epoch = state.epoch;
-    const cloned = structuredClone(patch);
-    const next = writeQueue.catch(() => {}).then(() => saveSharedSettingsNow(cloned, saveOptions, scope, epoch));
-    writeQueue = next;
-    return next;
-  };
+function handleSharedSettingsEvent(ctx: SharedSettingsControllerContext, params?: Record<string, unknown> | null): void {
+  if (!ctx.state.scope) return;
+  const rec = asRecord(params) ?? {};
+  const kind = typeof rec.kind === "string" ? rec.kind : "";
+  const eventEpoch = typeof rec.epoch === "string" ? rec.epoch : "";
+  if (eventEpoch && ctx.state.epoch && eventEpoch !== ctx.state.epoch) return;
+  if (kind === "mcp") {
+    ctx.emit({ mcpChanged: true, epoch: eventEpoch || ctx.state.epoch });
+    return;
+  }
+  if (kind === "skills") {
+    ctx.emit({ skillsChanged: true, epoch: eventEpoch || ctx.state.epoch });
+    return;
+  }
+  // 用户要求按实际影响刷新；事件入口必须保留服务端的布尔标记，不能在转发时丢失后退回全量探测。（LP-0722 按 6072e9be6 恢复）
+  const detail: SnapshotApplyDetail =
+    kind === "instance"
+      ? {
+          instanceId: typeof rec.instanceId === "string" ? rec.instanceId : undefined,
+          instanceRevision: typeof rec.instanceRevision === "number" ? rec.instanceRevision : undefined,
+          epoch: eventEpoch || undefined,
+          ...(typeof rec.modelCatalogChanged === "boolean" ? { modelCatalogChanged: rec.modelCatalogChanged } : {}),
+          ...(typeof rec.skillCatalogChanged === "boolean" ? { skillCatalogChanged: rec.skillCatalogChanged } : {}),
+          ...(typeof rec.instructionsChanged === "boolean" ? { instructionsChanged: rec.instructionsChanged } : {}),
+          ...(typeof rec.runtimeChanged === "boolean" ? { runtimeChanged: rec.runtimeChanged } : {}),
+        }
+      : { preferenceRevision: typeof rec.revision === "number" ? rec.revision : undefined };
+  void refreshSharedSettingsWithDetail(ctx, detail, false);
+}
 
-  // 按 6072e9be6 恢复（LP-0003 / LP-0722）：旧位置 assets/harness/features/settings/shared.js:220-274；
-  // 首次连接新作用域时迁移 localStorage 中的旧版外观、侧栏偏好、elves-new-chat-settings:/elves-new-chat-model: 与 Android 原生通知设置，
-  // 完成后写入 elves-legacy-settings-migrated:${scope}=1，并在就绪后同步 Android 原生通知配置。
-  const initializeLegacy = async (scope: string): Promise<void> => {
-    const storage = resolveLegacyLocalStorage(options.storage);
-    let alreadyMigrated = false;
-    try {
-      alreadyMigrated = storage?.getItem(`${LEGACY_SETTINGS_MIGRATED_PREFIX}${scope}`) === "1";
-    } catch {}
-    if (alreadyMigrated) {
-      if (state.scope === scope) {
-        notificationsReady = true;
-        state = { ...state, notificationsReady: true };
-        emit();
-        // 用户要求：冷启动后台同步共享通知设置失败时静默处理，不弹强提示。
-        void synchronizeNativeNotifications(scope).catch(() => {});
+export function createSharedSettingsController(options: CreateSharedSettingsControllerOptions): SharedSettingsController {
+  const listeners = new Set<(change: SettingsSharedChangeEvent) => void>();
+  const ctx: SharedSettingsControllerContext = {
+    options,
+    state: createEmptyState(),
+    listeners,
+    inflightRefresh: null,
+    writeQueue: Promise.resolve(),
+    nativeNotifications: Promise.resolve(),
+    notificationsReady: false,
+    legacyMigrationScope: null,
+    isAndroid: () => (typeof options.isAndroidContainer === "function" ? options.isAndroidContainer() : Boolean(defaultIsAndroidContainer())),
+    readAndroidNotifications: () =>
+      typeof options.getAndroidNotificationSettings === "function"
+        ? options.getAndroidNotificationSettings()
+        : (defaultGetAndroidNotificationSettings() as Promise<AndroidNotificationSettingsSnapshot | null>),
+    writeAndroidNotifications: (nextSettings: Readonly<Record<string, unknown>>) =>
+      typeof options.setAndroidNotificationSettings === "function"
+        ? options.setAndroidNotificationSettings(nextSettings)
+        : defaultSetAndroidNotificationSettings(nextSettings),
+    emit: (change: SettingsSharedChangeEvent = {}) => {
+      for (const listener of listeners) {
+        try {
+          listener(change);
+        } catch {
+          /* 隔离单个订阅方异常 */
+        }
       }
-      return;
-    }
-    const patch = readLegacySharedAppearance(storage);
-    try {
-      if (storage) {
-        const readSidebar = (
-          createSidebarPreferenceStore as unknown as (opts?: { readonly storage?: LegacyLocalStorageLike; readonly prefix?: string }) => {
-            readonly read: (targetScope: string) => Record<string, unknown>;
-          }
-        )({ storage }).read;
-        const sidebar = readSidebar(scope);
-        if (sidebar && Object.keys(sidebar).length > 0) patch.sidebar = sidebar;
-      }
-    } catch {}
-    const newChat = readLegacyNewChatChoices(scope, storage);
-    if (Object.keys(newChat).length > 0) patch.newChat = newChat;
-    let migrationOk = true;
-    if (isAndroid()) {
-      try {
-        const legacy = await readAndroidNotifications();
-        if (legacy?.supported && legacy.settings) patch.notifications = { ...legacy.settings };
-      } catch {
-        // 用户要求：后台读取旧设备通知设置迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
-        migrationOk = false;
-      }
-    }
-    if (state.scope !== scope) return;
-    if (Object.keys(patch).length > 0 && !options.isReadOnly()) {
-      try {
-        await enqueueSave(patch, { initialize: true });
-      } catch {
-        // 用户要求：后台旧设置初始化迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
-        migrationOk = false;
-      }
-    }
-    // await saveSharedSettings 期间可能发生登出或切号，必须重检当前会话作用域后再写迁移完成标记。（LP-0003 按 6072e9be6 恢复）
-    if (state.scope !== scope) return;
-    // 迁移成功或确认无旧设置后记入本机完成标记，避免每次冷启动重复扫描 localStorage 与发送冗余 POST /api/settings/shared。（LP-0003 按 6072e9be6 恢复）
-    if (migrationOk && !options.isReadOnly() && storage) {
-      try {
-        storage.setItem(`${LEGACY_SETTINGS_MIGRATED_PREFIX}${scope}`, "1");
-      } catch {}
-    }
-    if (state.scope === scope) {
-      notificationsReady = true;
-      state = { ...state, notificationsReady: true };
-      emit();
-      // 用户要求：旧设置迁移完成后后台同步共享通知设置失败时静默处理，不弹强提示。
-      void synchronizeNativeNotifications(scope).catch(() => {});
-    }
+    },
   };
 
   return {
-    getSnapshot: () => state,
+    getSnapshot: () => ctx.state,
     subscribe: listener => {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    sharedSettingsWritable: () => Boolean(state.scope && state.ready && !state.saving && options.isConnected() && !options.isReadOnly()),
-    refreshSharedSettings,
-    saveSharedSettings: (patch, saveOptions = {}) => enqueueSave(patch, saveOptions),
-    applySessionSnapshot: ({ scope, snapshot, supported = true }) => {
-      // 按 6072e9be6 恢复（LP-0722）：旧位置 assets/harness/features/settings/shared.js:275-314；
-      // 后端不支持共享设置时置 ready=false、revision=-1 并给出升级提示；快照非法时拒绝进入就绪态。
-      if (!scope || !supported) {
-        notificationsReady = false;
-        legacyMigrationScope = null;
-        state = {
-          ...createEmptyState(),
-          scope: scope || null,
-          revision: -1,
-          instanceRevision: -1,
-          error: scope ? "当前服务不支持共享设置，请更新服务后修改。" : "",
-        };
-        emit();
-        return;
-      }
-      const scopeChanged = state.scope !== scope;
-      const incomingEpoch = typeof asRecord(snapshot)?.epoch === "string" ? (asRecord(snapshot)!.epoch as string) : "";
-      if (scopeChanged || (incomingEpoch && state.epoch && state.epoch !== incomingEpoch)) {
-        inflightRefresh = null;
-        writeQueue = Promise.resolve();
-      }
-      if (scopeChanged) {
-        notificationsReady = false;
-        legacyMigrationScope = null;
-        state = { ...createEmptyState(), scope, revision: -1, instanceRevision: -1 };
-      }
-      if (snapshot !== undefined && snapshot !== null) {
-        try {
-          const applied = applyRawSnapshot(snapshot, scope, {}, state.epoch);
-          if (applied && legacyMigrationScope !== scope) {
-            legacyMigrationScope = scope;
-            void initializeLegacy(scope);
-          }
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          state = { ...state, ready: false, error: msg };
-          emit();
-        }
-      } else {
-        void refreshSharedSettings(true).then(refreshed => {
-          if (refreshed && state.scope === scope && legacyMigrationScope !== scope) {
-            legacyMigrationScope = scope;
-            void initializeLegacy(scope);
-          }
-        });
-      }
-    },
-    handleSettingsEvent: params => {
-      if (!state.scope) return;
-      const rec = asRecord(params) ?? {};
-      const kind = typeof rec.kind === "string" ? rec.kind : "";
-      const eventEpoch = typeof rec.epoch === "string" ? rec.epoch : "";
-      if (eventEpoch && state.epoch && eventEpoch !== state.epoch) return;
-      if (kind === "mcp") {
-        emit({ mcpChanged: true, epoch: eventEpoch || state.epoch });
-        return;
-      }
-      if (kind === "skills") {
-        emit({ skillsChanged: true, epoch: eventEpoch || state.epoch });
-        return;
-      }
-      // 用户要求按实际影响刷新；事件入口必须保留服务端的布尔标记，不能在转发时丢失后退回全量探测。（LP-0722 按 6072e9be6 恢复）
-      const detail: SnapshotApplyDetail =
-        kind === "instance"
-          ? {
-              instanceId: typeof rec.instanceId === "string" ? rec.instanceId : undefined,
-              instanceRevision: typeof rec.instanceRevision === "number" ? rec.instanceRevision : undefined,
-              epoch: eventEpoch || undefined,
-              ...(typeof rec.modelCatalogChanged === "boolean" ? { modelCatalogChanged: rec.modelCatalogChanged } : {}),
-              ...(typeof rec.skillCatalogChanged === "boolean" ? { skillCatalogChanged: rec.skillCatalogChanged } : {}),
-              ...(typeof rec.instructionsChanged === "boolean" ? { instructionsChanged: rec.instructionsChanged } : {}),
-              ...(typeof rec.runtimeChanged === "boolean" ? { runtimeChanged: rec.runtimeChanged } : {}),
-            }
-          : { preferenceRevision: typeof rec.revision === "number" ? rec.revision : undefined };
-      void refreshWithDetail(detail, false);
-    },
+    sharedSettingsWritable: () => Boolean(ctx.state.scope && ctx.state.ready && !ctx.state.saving && options.isConnected() && !options.isReadOnly()),
+    refreshSharedSettings: (force = false) => refreshSharedSettingsWithDetail(ctx, {}, force),
+    saveSharedSettings: (patch, saveOptions = {}) => enqueueSharedSettingsSave(ctx, patch, saveOptions),
+    applySessionSnapshot: input => applySharedSettingsSessionSnapshot(ctx, input),
+    handleSettingsEvent: params => handleSharedSettingsEvent(ctx, params),
     reset: () => {
-      inflightRefresh = null;
-      notificationsReady = false;
-      legacyMigrationScope = null;
-      state = createEmptyState();
-      emit({ readOnlyChanged: true });
+      ctx.inflightRefresh = null;
+      ctx.notificationsReady = false;
+      ctx.legacyMigrationScope = null;
+      ctx.state = createEmptyState();
+      ctx.emit({ readOnlyChanged: true });
     },
   };
 }

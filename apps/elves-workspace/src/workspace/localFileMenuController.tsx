@@ -575,6 +575,127 @@ function splitWorkspacePathChunks(paths: readonly string[]): string[][] {
   return chunks;
 }
 
+interface PathsExistBatch {
+  readonly epoch: number;
+  readonly ownerKey: string;
+  readonly mode: "fileOnly" | "withDirs";
+  readonly threadId: string;
+  readonly ownsChecks: Set<() => boolean>;
+  readonly paths: Set<string>;
+  readonly waiters: Map<string, Set<(state: VerifiedFilePathState | null) => void>>;
+  readonly promises: Map<string, Promise<VerifiedFilePathState | null>>;
+  scheduled: boolean;
+}
+
+interface PathsExistFlushContext {
+  readonly batches: Map<string, PathsExistBatch>;
+  readonly inFlight: Map<string, { readonly promise: Promise<VerifiedFilePathState | null>; readonly batch: PathsExistBatch }>;
+  readonly getCacheEpoch: () => number;
+  readonly isSupported: () => boolean;
+  readonly request: (endpoint: string, init: { method: "POST"; body: Record<string, unknown> }) => Promise<unknown>;
+  readonly storeVerified: (ownerKey: string, mode: "fileOnly" | "withDirs", path: string, state: VerifiedFilePathState) => void;
+}
+
+function hasActivePathsExistOwner(batch: PathsExistBatch): boolean {
+  if (!batch.ownsChecks.size) return true;
+  for (const check of batch.ownsChecks) {
+    try {
+      if (check()) return true;
+    } catch {
+      // 单个面板所有权检查异常不阻断其他活跃面板校验。
+    }
+  }
+  return false;
+}
+
+async function requestPathsExistChunk(
+  ctx: PathsExistFlushContext,
+  batch: PathsExistBatch,
+  chunk: readonly string[],
+): Promise<{ readonly raw: unknown; readonly degradedFallback: boolean }> {
+  const basePayload: Record<string, unknown> = {
+    threadId: batch.threadId,
+    pathBase: "cwd",
+    paths: chunk,
+  };
+  if (batch.mode !== "withDirs") {
+    // 普通隐式路径探测严禁携带 includeDirectories，保持后端对 harness_roots 与本机工作区外绝对路径的探测能力。
+    return {
+      raw: await ctx.request("/api/workspace/paths-exist", { method: "POST", body: basePayload }),
+      degradedFallback: false,
+    };
+  }
+  try {
+    return {
+      raw: await ctx.request("/api/workspace/paths-exist", { method: "POST", body: { ...basePayload, includeDirectories: true } }),
+      degradedFallback: false,
+    };
+  } catch (error) {
+    if (!isHttp400Error(error) || batch.epoch !== ctx.getCacheEpoch() || !hasActivePathsExistOwner(batch)) throw error;
+    // 兼容不支持 includeDirectories 字段的旧版服务端：400 时不写负缓存，自动降级为不带 includeDirectories 重试一次，
+    // 且重试结果仅写回本次响应而不污染 withDirs / fileOnly 缓存。
+    return {
+      raw: await ctx.request("/api/workspace/paths-exist", { method: "POST", body: basePayload }),
+      degradedFallback: true,
+    };
+  }
+}
+
+async function flushPathsExistBatch(ctx: PathsExistFlushContext, batchKey: string, batch: PathsExistBatch): Promise<void> {
+  // 严格按 batch 对象引用校验后再出队，避免同轮 invalidate 后旧微任务误删并枪毙新批次。
+  if (ctx.batches.get(batchKey) !== batch) return;
+  ctx.batches.delete(batchKey);
+  const { ownerKey, mode } = batch;
+  const paths = [...batch.paths];
+  const resolveAll = (pathList: readonly string[], mapper: (path: string) => VerifiedFilePathState | null) => {
+    for (const path of pathList) {
+      const value = mapper(path);
+      const waiters = batch.waiters.get(path);
+      if (waiters) {
+        for (const resolve of waiters) resolve(value);
+      }
+      const flightKey = JSON.stringify([ownerKey, mode, path]);
+      // 仅清理属于本批次的 inFlight 记录，绝不误删新 epoch 创建的在途 Promise。
+      if (ctx.inFlight.get(flightKey)?.promise === batch.promises.get(path)) {
+        ctx.inFlight.delete(flightKey);
+      }
+    }
+  };
+  if (batch.epoch !== ctx.getCacheEpoch() || !ctx.isSupported() || !hasActivePathsExistOwner(batch)) {
+    resolveAll(paths, () => null);
+    return;
+  }
+  for (const chunk of splitWorkspacePathChunks(paths)) {
+    if (batch.epoch !== ctx.getCacheEpoch() || !hasActivePathsExistOwner(batch)) {
+      resolveAll(chunk, () => null);
+      continue;
+    }
+    try {
+      const { raw, degradedFallback } = await requestPathsExistChunk(ctx, batch, chunk);
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      const rawResults = rec?.results && typeof rec.results === "object" ? (rec.results as Record<string, unknown>) : null;
+      const rawKinds = rec?.kinds && typeof rec.kinds === "object" ? (rec.kinds as Record<string, unknown>) : null;
+      if (batch.epoch !== ctx.getCacheEpoch() || !hasActivePathsExistOwner(batch) || !rec || rec.ok !== true || !rawResults) {
+        resolveAll(chunk, () => null);
+        continue;
+      }
+      resolveAll(chunk, path => {
+        if (typeof rawResults[path] !== "boolean") return null;
+        const rawKind = rawKinds?.[path];
+        // 向下兼容旧服务端未返回 kinds 时，results[path] === true 视为 "file"。
+        const state: VerifiedFilePathState = !rawResults[path] ? "missing" : rawKind === "directory" ? "directory" : "file";
+        if (!degradedFallback) {
+          ctx.storeVerified(ownerKey, mode, path, state);
+        }
+        return state;
+      });
+    } catch {
+      // 网络失败或超时不写入负缓存，保留原文本/代码展示，避免瞬时抖动永久屏蔽有效本地文件。
+      resolveAll(chunk, () => null);
+    }
+  }
+}
+
 // 按 6072e9be6 恢复（LP-0610）：旧位置 assets/harness/features/local-files.js:250-489；
 // 正文隐式路径与行内 @path 存在性批探活：能力门控、fileOnly/withDirs 双隔离 15s LRU 缓存、
 // 同微任务批合并、64 条/192 KiB 分片、16 KiB 单路径拦截、HTTP 400 自动降级不污染缓存、epoch 失效保护与多面板 owns 共存。
@@ -585,19 +706,6 @@ export function createWorkspacePathsExistController(config: {
 }): WorkspacePathsExistController {
   const getNow = config.now ?? (() => Date.now());
   const cache = new Map<string, { readonly state: VerifiedFilePathState; readonly at: number }>();
-
-  interface PathsExistBatch {
-    readonly epoch: number;
-    readonly ownerKey: string;
-    readonly mode: "fileOnly" | "withDirs";
-    readonly threadId: string;
-    readonly ownsChecks: Set<() => boolean>;
-    readonly paths: Set<string>;
-    readonly waiters: Map<string, Set<(state: VerifiedFilePathState | null) => void>>;
-    readonly promises: Map<string, Promise<VerifiedFilePathState | null>>;
-    scheduled: boolean;
-  }
-
   const batches = new Map<string, PathsExistBatch>();
   const inFlight = new Map<string, { readonly promise: Promise<VerifiedFilePathState | null>; readonly batch: PathsExistBatch }>();
   let cacheEpoch = 0;
@@ -646,100 +754,13 @@ export function createWorkspacePathsExistController(config: {
     }
   };
 
-  const hasActiveOwner = (batch: PathsExistBatch): boolean => {
-    if (!batch.ownsChecks.size) return true;
-    for (const check of batch.ownsChecks) {
-      try {
-        if (check()) return true;
-      } catch {
-        // 单个面板所有权检查异常不阻断其他活跃面板校验。
-      }
-    }
-    return false;
-  };
-
-  const requestChunk = async (batch: PathsExistBatch, chunk: readonly string[]) => {
-    const basePayload: Record<string, unknown> = {
-      threadId: batch.threadId,
-      pathBase: "cwd",
-      paths: chunk,
-    };
-    if (batch.mode !== "withDirs") {
-      // 普通隐式路径探测严禁携带 includeDirectories，保持后端对 harness_roots 与本机工作区外绝对路径的探测能力。
-      return {
-        raw: await config.request("/api/workspace/paths-exist", { method: "POST", body: basePayload }),
-        degradedFallback: false,
-      };
-    }
-    try {
-      return {
-        raw: await config.request("/api/workspace/paths-exist", { method: "POST", body: { ...basePayload, includeDirectories: true } }),
-        degradedFallback: false,
-      };
-    } catch (error) {
-      if (!isHttp400Error(error) || batch.epoch !== cacheEpoch || !hasActiveOwner(batch)) throw error;
-      // 兼容不支持 includeDirectories 字段的旧版服务端：400 时不写负缓存，自动降级为不带 includeDirectories 重试一次，
-      // 且重试结果仅写回本次响应而不污染 withDirs / fileOnly 缓存。
-      return {
-        raw: await config.request("/api/workspace/paths-exist", { method: "POST", body: basePayload }),
-        degradedFallback: true,
-      };
-    }
-  };
-
-  const flushBatch = async (batchKey: string, batch: PathsExistBatch) => {
-    // 严格按 batch 对象引用校验后再出队，避免同轮 invalidate 后旧微任务误删并枪毙新批次。
-    if (batches.get(batchKey) !== batch) return;
-    batches.delete(batchKey);
-    const { ownerKey, mode } = batch;
-    const paths = [...batch.paths];
-    const resolveAll = (pathList: readonly string[], mapper: (path: string) => VerifiedFilePathState | null) => {
-      for (const path of pathList) {
-        const value = mapper(path);
-        const waiters = batch.waiters.get(path);
-        if (waiters) {
-          for (const resolve of waiters) resolve(value);
-        }
-        const flightKey = JSON.stringify([ownerKey, mode, path]);
-        // 仅清理属于本批次的 inFlight 记录，绝不误删新 epoch 创建的在途 Promise。
-        if (inFlight.get(flightKey)?.promise === batch.promises.get(path)) {
-          inFlight.delete(flightKey);
-        }
-      }
-    };
-    if (batch.epoch !== cacheEpoch || !isSupported() || !hasActiveOwner(batch)) {
-      resolveAll(paths, () => null);
-      return;
-    }
-    for (const chunk of splitWorkspacePathChunks(paths)) {
-      if (batch.epoch !== cacheEpoch || !hasActiveOwner(batch)) {
-        resolveAll(chunk, () => null);
-        continue;
-      }
-      try {
-        const { raw, degradedFallback } = await requestChunk(batch, chunk);
-        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-        const rawResults = rec?.results && typeof rec.results === "object" ? (rec.results as Record<string, unknown>) : null;
-        const rawKinds = rec?.kinds && typeof rec.kinds === "object" ? (rec.kinds as Record<string, unknown>) : null;
-        if (batch.epoch !== cacheEpoch || !hasActiveOwner(batch) || !rec || rec.ok !== true || !rawResults) {
-          resolveAll(chunk, () => null);
-          continue;
-        }
-        resolveAll(chunk, path => {
-          if (typeof rawResults[path] !== "boolean") return null;
-          const rawKind = rawKinds?.[path];
-          // 向下兼容旧服务端未返回 kinds 时，results[path] === true 视为 "file"。
-          const state: VerifiedFilePathState = !rawResults[path] ? "missing" : rawKind === "directory" ? "directory" : "file";
-          if (!degradedFallback) {
-            storeVerified(ownerKey, mode, path, state);
-          }
-          return state;
-        });
-      } catch {
-        // 网络失败或超时不写入负缓存，保留原文本/代码展示，避免瞬时抖动永久屏蔽有效本地文件。
-        resolveAll(chunk, () => null);
-      }
-    }
+  const flushCtx: PathsExistFlushContext = {
+    batches,
+    inFlight,
+    getCacheEpoch: () => cacheEpoch,
+    isSupported,
+    request: config.request,
+    storeVerified,
   };
 
   const probe = ({
@@ -810,7 +831,7 @@ export function createWorkspacePathsExistController(config: {
         inFlight.set(flightKey, inFlightEntry);
         if (!batch.scheduled) {
           batch.scheduled = true;
-          Promise.resolve().then(() => void flushBatch(batchKey, batch!));
+          Promise.resolve().then(() => void flushPathsExistBatch(flushCtx, batchKey, batch!));
         }
       } else if (inFlightEntry && typeof owns === "function") {
         // 直接挂到正在 await 的原 batch 上（即便该 batch 已从 pending map 出队），防止原面板关闭连坐后到活跃面板。
@@ -1326,10 +1347,12 @@ export interface LocalFileReferenceThreadLike {
   readonly parentThreadId?: string;
 }
 
-// 用户要求缓存正文恢复后文件菜单正常可用：渲染时只固定授权和所属会话，完整工作区身份在打开菜单或点击时读取。
-// 不能永久捕获尚未返回的 thread，也不能让旧正文借用切换后的会话；每次打开的菜单仍固定自己的完整身份。
-// 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。（LP-0135 按 6072e9be6 恢复）
-export function createLocalFileReferenceActions(config: {
+interface LocalFileReferenceOwner {
+  readonly item: LocalFileReferenceThreadLike;
+  readonly key: string;
+}
+
+interface LocalFileReferenceActionsConfig {
   readonly getScope: () => string | null;
   readonly getMainState: () => { readonly creating: boolean; readonly selectedId: string | null; readonly thread: LocalFileReferenceThreadLike | null };
   readonly getRelatedSessionView?: () => {
@@ -1360,7 +1383,283 @@ export function createLocalFileReferenceActions(config: {
   readonly pathsProber?: WorkspacePathsExistController | null;
   readonly getOwnerWorkspaceRoot?: ((ownerKey: string) => string) | null;
   readonly getParentThreadId?: (() => string | null) | null;
+}
+
+function resolveLocalFileReferenceOwner(params: {
+  readonly scope: string | null;
+  readonly sourceId: string | null;
+  readonly customOwner: boolean;
+  readonly getScope: () => string | null;
+  readonly getPageLeaving: () => boolean;
+  readonly getThreadId: (() => string | null) | null;
+  readonly getThread: (() => LocalFileReferenceThreadLike | null) | null;
+  readonly getMainState: LocalFileReferenceActionsConfig["getMainState"];
+  readonly getRelatedSessionView: NonNullable<LocalFileReferenceActionsConfig["getRelatedSessionView"]>;
+}): LocalFileReferenceOwner | null {
+  const { scope, sourceId, customOwner, getScope, getPageLeaving, getThreadId, getThread, getMainState, getRelatedSessionView } = params;
+  if (!scope || !sourceId || getPageLeaving() || getScope() !== scope) return null;
+  if (customOwner) {
+    const targetId = getThreadId?.() || sourceId;
+    const targetThread = getThread?.() || null;
+    if (!targetId || targetId !== sourceId || targetThread?.id !== sourceId) return null;
+    const item: LocalFileReferenceThreadLike = { ...targetThread, id: targetId };
+    return {
+      item,
+      key: JSON.stringify([
+        scope,
+        sourceId,
+        targetId,
+        targetThread.cwd || "",
+        targetThread.instanceId || "",
+        targetThread.wslDistribution || "",
+        targetThread.wslUser || "",
+      ]),
+    };
+  }
+  const main = getMainState();
+  const related = getRelatedSessionView();
+  const parentThreadId = related?.kind === "side" ? related.openedFromThreadId || related.parentThreadId || null : null;
+  const threadId = !main.creating ? parentThreadId || main.selectedId : null;
+  if (main.creating || main.selectedId !== sourceId || !threadId || main.thread?.id !== main.selectedId) return null;
+  const item: LocalFileReferenceThreadLike = { ...main.thread, id: threadId };
+  return {
+    item,
+    key: JSON.stringify([
+      scope,
+      main.selectedId,
+      threadId,
+      main.thread.cwd || "",
+      main.thread.instanceId || "",
+      main.thread.wslDistribution || "",
+      main.thread.wslUser || "",
+    ]),
+  };
+}
+
+function resolveLocalFilePreviewTarget(
+  path: string,
+  line: number | null,
+  owner: LocalFileReferenceOwner | null,
+  owns: (owner: LocalFileReferenceOwner | null) => boolean,
+): { readonly target: string; readonly line: number | null } | null {
+  if (!owns(owner) || !owner) return null;
+  const reference = resolveActionableFileReference(path);
+  if (!reference) return null;
+  const normalizedPath = reference.path;
+  const cwd = owner.item.cwd?.replaceAll("\\", "/").replace(/\/+$/, "");
+  const target =
+    !/^(?:\/|[a-z]:\/)/i.test(normalizedPath) && cwd
+      ? `${cwd}/${normalizedPath
+          .split("/")
+          .filter((part: string) => part !== ".")
+          .join("/")}`
+      : normalizedPath;
+  return { target, line: line ?? reference.line };
+}
+
+function resolveLocalFileProbeThreadId(owner: LocalFileReferenceOwner | null, getParentThreadId: (() => string | null) | null): string | null {
+  const parentId =
+    (typeof getParentThreadId === "function" ? getParentThreadId() : null) || owner?.item?.openedFromThreadId || owner?.item?.parentThreadId || null;
+  // 侧边会话（含临时/已关闭/空闲释放侧边）与父会话共享工作区；沿用与 currentFileBrowserThreadId 一致的父会话身份探测。（LP-0610 按 6072e9be6 恢复）
+  if (owner?.item?.viewKind === "side" && parentId) return parentId;
+  return owner?.item?.id || null;
+}
+
+function probeLocalFileReferencePaths(params: {
+  readonly paths: readonly string[];
+  readonly options: { readonly includeKinds?: boolean } | null;
+  readonly owner: LocalFileReferenceOwner | null;
+  readonly threadId: string | null;
+  readonly pathsProber: WorkspacePathsExistController | null;
+  readonly owns: (owner: LocalFileReferenceOwner | null) => boolean;
+}): Promise<Map<string, VerifiedFilePathVerdict> | null> {
+  const { paths, options, owner, threadId, pathsProber, owns } = params;
+  if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim() || !pathsProber?.supportsWorkspacePathsExist()) {
+    return Promise.resolve(null);
+  }
+  const includeKinds = options?.includeKinds === true;
+  const rawToNormalized = new Map<string, string | null>();
+  const normalizedPaths: string[] = [];
+  for (const raw of paths || []) {
+    if (typeof raw !== "string" || !raw) continue;
+    const reference = resolveActionableFileReference(raw);
+    if (reference) {
+      rawToNormalized.set(raw, reference.path);
+      normalizedPaths.push(reference.path);
+    } else {
+      rawToNormalized.set(raw, null);
+    }
+  }
+  if (!rawToNormalized.size) return Promise.resolve(new Map());
+  if (!normalizedPaths.length) {
+    const invalidMap = new Map<string, VerifiedFilePathVerdict>();
+    for (const raw of rawToNormalized.keys()) invalidMap.set(raw, false);
+    return Promise.resolve(invalidMap);
+  }
+  return pathsProber
+    .probeWorkspacePathsExist({
+      ownerKey: owner.key,
+      threadId,
+      paths: normalizedPaths,
+      owns: () => owns(owner),
+      includeKinds,
+    })
+    .then(resolved => {
+      const mapped = new Map<string, VerifiedFilePathVerdict>();
+      for (const [raw, normalized] of rawToNormalized) {
+        if (normalized === null) mapped.set(raw, false);
+        else if (resolved?.has(normalized)) mapped.set(raw, resolved.get(normalized)!);
+      }
+      return mapped;
+    });
+}
+
+function buildLocalFileReferenceMenuOptions(params: {
+  readonly path: string;
+  readonly line: number | null;
+  readonly capabilities: Partial<LocalFileCapabilitySnapshot> | null;
+  readonly triggerNode: LocalFileTriggerLike | null;
+  readonly owner: LocalFileReferenceOwner | null;
+  readonly owns: (owner: LocalFileReferenceOwner | null) => boolean;
+  readonly customOwner: boolean;
+  readonly preview: (path: string, line?: number | null, owner?: LocalFileReferenceOwner | null) => void;
+  readonly openFile: LocalFileReferenceActionsConfig["openFile"];
+  readonly openIndependentWindow: LocalFileReferenceActionsConfig["openIndependentWindow"];
+  readonly openBrowser: LocalFileReferenceActionsConfig["openBrowser"];
+  readonly request: LocalFileReferenceActionsConfig["request"];
+  readonly baseHref: LocalFileReferenceActionsConfig["baseHref"];
+  readonly onNotice: LocalFileReferenceActionsConfig["onNotice"];
+  readonly createOpening: LocalFileReferenceActionsConfig["createOpening"];
+  readonly isAndroid: () => boolean;
+  readonly isReadOnly: () => boolean;
+  readonly isDesktop: LocalFileReferenceActionsConfig["isDesktop"];
+  readonly isRemote: LocalFileReferenceActionsConfig["isRemote"];
+  readonly isIndependentWindowAvailable: () => boolean;
+  readonly canQuoteFile: LocalFileReferenceActionsConfig["canQuoteFile"];
+  readonly onQuoteFile: LocalFileReferenceActionsConfig["onQuoteFile"];
+  readonly onCopyText: (value: string) => void;
+  readonly pathsProber: WorkspacePathsExistController | null;
+  readonly getOwnerWorkspaceRoot: LocalFileReferenceActionsConfig["getOwnerWorkspaceRoot"];
 }) {
+  const {
+    path,
+    line,
+    capabilities,
+    triggerNode,
+    owner,
+    owns,
+    customOwner,
+    preview,
+    openFile,
+    openIndependentWindow,
+    openBrowser,
+    request,
+    baseHref,
+    onNotice,
+    createOpening,
+    isAndroid,
+    isReadOnly,
+    isDesktop,
+    isRemote,
+    isIndependentWindowAvailable,
+    canQuoteFile,
+    onQuoteFile,
+    onCopyText,
+    pathsProber,
+    getOwnerWorkspaceRoot,
+  } = params;
+  const isOwned = () => owns(owner);
+  const opening = createOpening ? createOpening(path, { getItem: () => (isOwned() && owner ? owner.item : null) }) : null;
+  const showIndep = isIndependentWindowAvailable();
+  const { fullPath, relativePath } = resolveCopyPaths(path, owner?.item.cwd || "", {
+    linuxCwd: owner?.item.linuxCwd,
+    wslDistribution: owner?.item.wslDistribution,
+    knownRoot: owner?.key ? getOwnerWorkspaceRoot?.(owner.key) || "" : "",
+  });
+  const resolvedPreview = resolveLocalFilePreviewTarget(path, line, owner, owns);
+  // 按 6072e9be6 恢复（LP-0297 / LP-0610）：旧位置 assets/harness/features/local-files.js:896-905；
+  // 兜底阶段（capabilities 为空）优先识别触发节点 data-file-mention-dir="true" 或正文路径探活已落库的目录态，避免目录链接误放行打开项。
+  const verifiedDir =
+    !capabilities && owner?.key && pathsProber
+      ? (() => {
+          const ref = resolveActionableFileReference(path);
+          const verified = ref ? pathsProber.peekVerifiedFilePath(owner.key, ref.path, { includeDirectories: true }) : null;
+          return Boolean(verified && typeof verified === "object" && verified.kind === "directory");
+        })()
+      : false;
+  const isDirectoryTarget = isTriggerDirectoryHint(triggerNode) || verifiedDir || capabilities?.kind === "directory";
+  const quotePath = capabilities?.outsideWorkspace !== true ? capabilities?.workspaceRelativePath || relativePath : "";
+  const allowQuote = Boolean(quotePath) && !isReadOnly() && (typeof canQuoteFile === "function" ? canQuoteFile() : typeof onQuoteFile === "function");
+  const sourceProjectId = owner?.item.projectId || "";
+  return buildLocalFileContextMenuOptions({
+    valid: isOwned(),
+    path,
+    kind: isDirectoryTarget ? "directory" : "file",
+    capabilities,
+    android: isAndroid(),
+    readOnly: isReadOnly(),
+    ...(typeof isDesktop === "function" ? { isDesktop: isDesktop() } : {}),
+    ...(typeof isRemote === "function" ? { isRemote: isRemote() } : {}),
+    canOpenFile: !isDirectoryTarget && typeof openFile === "function",
+    onOpenFile: () => {
+      if (isOwned()) preview(path, line, owner);
+    },
+    showIndependentWindow: showIndep,
+    canOpenIndependentWindow: !isDirectoryTarget && isOwned() && Boolean(resolvedPreview),
+    onOpenIndependentWindow: () => {
+      const resolved = resolveLocalFilePreviewTarget(path, line, owner, owns);
+      if (!resolved || !owner || !isIndependentWindowAvailable()) return;
+      openIndependentWindow?.({
+        kind: "file",
+        path: resolved.target,
+        threadId: owner.item.id,
+        ...(resolved.line ? { line: resolved.line } : {}),
+      });
+    },
+    // 按 6072e9be6 恢复（LP-0311）：旧位置 assets/harness/features/local-files.js:600-635；
+    // 正文浏览器菜单入口不依赖正文预览回调，按 Android/桌面走对应平台入口并在执行前复核所属会话与授权身份。
+    canOpenBrowser: !isDirectoryTarget && isOwned() && Boolean(resolvedPreview),
+    onOpenBrowser: () => {
+      const resolved = resolveLocalFilePreviewTarget(path, line, owner, owns);
+      if (!resolved || !owner) return;
+      const targetPath =
+        isAndroid() && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath ? capabilities.workspaceRelativePath : resolved.target;
+      if (typeof openBrowser === "function") {
+        openBrowser(targetPath, customOwner ? owner.item.id : null);
+        return;
+      }
+      void openLocalFileInBrowser({
+        path: targetPath,
+        isAndroidContainer: isAndroid(),
+        threadId: owner.item.id,
+        capabilities,
+        request,
+        baseHref,
+        onNotice,
+      });
+    },
+    opening,
+    canQuoteFile: allowQuote,
+    onQuoteFile: onQuoteFile
+      ? (relPath, info) => {
+          if (isOwned()) onQuoteFile(relPath, info, sourceProjectId);
+        }
+      : null,
+    fullPath,
+    relativePath,
+    onCopyFullPath: value => {
+      if (isOwned()) onCopyText(value);
+    },
+    onCopyRelativePath: value => {
+      if (isOwned()) onCopyText(value);
+    },
+  });
+}
+
+// 用户要求缓存正文恢复后文件菜单正常可用：渲染时只固定授权和所属会话，完整工作区身份在打开菜单或点击时读取。
+// 不能永久捕获尚未返回的 thread，也不能让旧正文借用切换后的会话；每次打开的菜单仍固定自己的完整身份。
+// 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。（LP-0135 按 6072e9be6 恢复）
+export function createLocalFileReferenceActions(config: LocalFileReferenceActionsConfig) {
   const {
     getScope,
     getMainState,
@@ -1393,86 +1692,25 @@ export function createLocalFileReferenceActions(config: {
   const initialMain = getMainState();
   const sourceId = customOwner ? getThreadId?.() || getThread?.()?.id || null : !initialMain.creating ? initialMain.selectedId : null;
 
-  interface MenuOwner {
-    readonly item: LocalFileReferenceThreadLike;
-    readonly key: string;
-  }
+  const currentOwner = (): LocalFileReferenceOwner | null =>
+    resolveLocalFileReferenceOwner({
+      scope,
+      sourceId,
+      customOwner,
+      getScope,
+      getPageLeaving,
+      getThreadId,
+      getThread,
+      getMainState,
+      getRelatedSessionView,
+    });
 
-  const currentFileBrowserThreadId = (): string | null => {
-    const related = getRelatedSessionView();
-    const parentThreadId = related?.kind === "side" ? related.openedFromThreadId || related.parentThreadId || null : null;
-    const main = getMainState();
-    return !main.creating ? parentThreadId || main.selectedId : null;
-  };
+  const owns = (owner: LocalFileReferenceOwner | null): boolean => Boolean(owner) && currentOwner()?.key === owner?.key;
 
-  const currentOwner = (): MenuOwner | null => {
-    if (!scope || !sourceId || getPageLeaving() || getScope() !== scope) return null;
-    if (customOwner) {
-      const targetId = getThreadId?.() || sourceId;
-      const targetThread = getThread?.() || null;
-      if (!targetId || targetId !== sourceId || targetThread?.id !== sourceId) return null;
-      const item: LocalFileReferenceThreadLike = { ...targetThread, id: targetId };
-      return {
-        item,
-        key: JSON.stringify([
-          scope,
-          sourceId,
-          targetId,
-          targetThread.cwd || "",
-          targetThread.instanceId || "",
-          targetThread.wslDistribution || "",
-          targetThread.wslUser || "",
-        ]),
-      };
-    }
-    const main = getMainState();
-    const threadId = currentFileBrowserThreadId();
-    if (main.creating || main.selectedId !== sourceId || !threadId || main.thread?.id !== main.selectedId) return null;
-    const item: LocalFileReferenceThreadLike = { ...main.thread, id: threadId };
-    return {
-      item,
-      key: JSON.stringify([
-        scope,
-        main.selectedId,
-        threadId,
-        main.thread.cwd || "",
-        main.thread.instanceId || "",
-        main.thread.wslDistribution || "",
-        main.thread.wslUser || "",
-      ]),
-    };
-  };
-
-  const owns = (owner: MenuOwner | null): boolean => Boolean(owner) && currentOwner()?.key === owner?.key;
-
-  const resolvePreviewTarget = (path: string, line: number | null, owner: MenuOwner | null) => {
-    if (!owns(owner) || !owner) return null;
-    const reference = resolveActionableFileReference(path);
-    if (!reference) return null;
-    const normalizedPath = reference.path;
-    const cwd = owner.item.cwd?.replaceAll("\\", "/").replace(/\/+$/, "");
-    const target =
-      !/^(?:\/|[a-z]:\/)/i.test(normalizedPath) && cwd
-        ? `${cwd}/${normalizedPath
-            .split("/")
-            .filter((part: string) => part !== ".")
-            .join("/")}`
-        : normalizedPath;
-    return { target, line: line ?? reference.line };
-  };
-
-  const preview = (path: string, line: number | null = null, owner: MenuOwner | null = currentOwner()) => {
-    const resolved = resolvePreviewTarget(path, line, owner);
+  const preview = (path: string, line: number | null = null, owner: LocalFileReferenceOwner | null = currentOwner()) => {
+    const resolved = resolveLocalFilePreviewTarget(path, line, owner, owns);
     if (!resolved) return;
     openFile?.(resolved.target, resolved.line);
-  };
-
-  const probeThreadIdFor = (owner: MenuOwner | null): string | null => {
-    const parentId =
-      (typeof getParentThreadId === "function" ? getParentThreadId() : null) || owner?.item?.openedFromThreadId || owner?.item?.parentThreadId || null;
-    // 侧边会话（含临时/已关闭/空闲释放侧边）与父会话共享工作区；沿用与 currentFileBrowserThreadId 一致的父会话身份探测。（LP-0610 按 6072e9be6 恢复）
-    if (owner?.item?.viewKind === "side" && parentId) return parentId;
-    return owner?.item?.id || null;
   };
 
   return {
@@ -1496,45 +1734,8 @@ export function createLocalFileReferenceActions(config: {
     },
     probePaths(paths: readonly string[], options: { readonly includeKinds?: boolean } | null = null): Promise<Map<string, VerifiedFilePathVerdict> | null> {
       const owner = currentOwner();
-      const threadId = probeThreadIdFor(owner);
-      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim() || !pathsProber?.supportsWorkspacePathsExist()) {
-        return Promise.resolve(null);
-      }
-      const includeKinds = options?.includeKinds === true;
-      const rawToNormalized = new Map<string, string | null>();
-      const normalizedPaths: string[] = [];
-      for (const raw of paths || []) {
-        if (typeof raw !== "string" || !raw) continue;
-        const reference = resolveActionableFileReference(raw);
-        if (reference) {
-          rawToNormalized.set(raw, reference.path);
-          normalizedPaths.push(reference.path);
-        } else {
-          rawToNormalized.set(raw, null);
-        }
-      }
-      if (!rawToNormalized.size) return Promise.resolve(new Map());
-      if (!normalizedPaths.length) {
-        const invalidMap = new Map<string, VerifiedFilePathVerdict>();
-        for (const raw of rawToNormalized.keys()) invalidMap.set(raw, false);
-        return Promise.resolve(invalidMap);
-      }
-      return pathsProber
-        .probeWorkspacePathsExist({
-          ownerKey: owner.key,
-          threadId,
-          paths: normalizedPaths,
-          owns: () => owns(owner),
-          includeKinds,
-        })
-        .then(resolved => {
-          const mapped = new Map<string, VerifiedFilePathVerdict>();
-          for (const [raw, normalized] of rawToNormalized) {
-            if (normalized === null) mapped.set(raw, false);
-            else if (resolved?.has(normalized)) mapped.set(raw, resolved.get(normalized)!);
-          }
-          return mapped;
-        });
+      const threadId = resolveLocalFileProbeThreadId(owner, getParentThreadId);
+      return probeLocalFileReferencePaths({ paths, options, owner, threadId, pathsProber, owns });
     },
     getMenuOptions(
       path: string,
@@ -1542,94 +1743,32 @@ export function createLocalFileReferenceActions(config: {
       capabilities: Partial<LocalFileCapabilitySnapshot> | null = null,
       triggerNode: LocalFileTriggerLike | null = null,
     ) {
-      const owner = currentOwner();
-      const isOwned = () => owns(owner);
-      const opening = createOpening ? createOpening(path, { getItem: () => (isOwned() && owner ? owner.item : null) }) : null;
-      const showIndep = isIndependentWindowAvailable();
-      const { fullPath, relativePath } = resolveCopyPaths(path, owner?.item.cwd || "", {
-        linuxCwd: owner?.item.linuxCwd,
-        wslDistribution: owner?.item.wslDistribution,
-        knownRoot: owner?.key ? getOwnerWorkspaceRoot?.(owner.key) || "" : "",
-      });
-      const resolvedPreview = resolvePreviewTarget(path, line, owner);
-      // 按 6072e9be6 恢复（LP-0297 / LP-0610）：旧位置 assets/harness/features/local-files.js:896-905；
-      // 兜底阶段（capabilities 为空）优先识别触发节点 data-file-mention-dir="true" 或正文路径探活已落库的目录态，避免目录链接误放行打开项。
-      const verifiedDir =
-        !capabilities && owner?.key && pathsProber
-          ? (() => {
-              const ref = resolveActionableFileReference(path);
-              const verified = ref ? pathsProber.peekVerifiedFilePath(owner.key, ref.path, { includeDirectories: true }) : null;
-              return Boolean(verified && typeof verified === "object" && verified.kind === "directory");
-            })()
-          : false;
-      const isDirectoryTarget = isTriggerDirectoryHint(triggerNode) || verifiedDir || capabilities?.kind === "directory";
-      const quotePath = capabilities?.outsideWorkspace !== true ? capabilities?.workspaceRelativePath || relativePath : "";
-      const allowQuote = Boolean(quotePath) && !isReadOnly() && (typeof canQuoteFile === "function" ? canQuoteFile() : typeof onQuoteFile === "function");
-      const sourceProjectId = owner?.item.projectId || "";
-      return buildLocalFileContextMenuOptions({
-        valid: isOwned(),
+      return buildLocalFileReferenceMenuOptions({
         path,
-        kind: isDirectoryTarget ? "directory" : "file",
+        line,
         capabilities,
-        android: isAndroid(),
-        readOnly: isReadOnly(),
-        ...(typeof isDesktop === "function" ? { isDesktop: isDesktop() } : {}),
-        ...(typeof isRemote === "function" ? { isRemote: isRemote() } : {}),
-        canOpenFile: !isDirectoryTarget && typeof openFile === "function",
-        onOpenFile: () => {
-          if (isOwned()) preview(path, line, owner);
-        },
-        showIndependentWindow: showIndep,
-        canOpenIndependentWindow: !isDirectoryTarget && isOwned() && Boolean(resolvedPreview),
-        onOpenIndependentWindow: () => {
-          const resolved = resolvePreviewTarget(path, line, owner);
-          if (!resolved || !owner || !isIndependentWindowAvailable()) return;
-          openIndependentWindow?.({
-            kind: "file",
-            path: resolved.target,
-            threadId: owner.item.id,
-            ...(resolved.line ? { line: resolved.line } : {}),
-          });
-        },
-        // 按 6072e9be6 恢复（LP-0311）：旧位置 assets/harness/features/local-files.js:600-635；
-        // 正文浏览器菜单入口不依赖正文预览回调，按 Android/桌面走对应平台入口并在执行前复核所属会话与授权身份。
-        canOpenBrowser: !isDirectoryTarget && isOwned() && Boolean(resolvedPreview),
-        onOpenBrowser: () => {
-          const resolved = resolvePreviewTarget(path, line, owner);
-          if (!resolved || !owner) return;
-          const targetPath =
-            isAndroid() && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath
-              ? capabilities.workspaceRelativePath
-              : resolved.target;
-          if (typeof openBrowser === "function") {
-            openBrowser(targetPath, customOwner ? owner.item.id : null);
-            return;
-          }
-          void openLocalFileInBrowser({
-            path: targetPath,
-            isAndroidContainer: isAndroid(),
-            threadId: owner.item.id,
-            capabilities,
-            request,
-            baseHref,
-            onNotice,
-          });
-        },
-        opening,
-        canQuoteFile: allowQuote,
-        onQuoteFile: onQuoteFile
-          ? (relPath, info) => {
-              if (isOwned()) onQuoteFile(relPath, info, sourceProjectId);
-            }
-          : null,
-        fullPath,
-        relativePath,
-        onCopyFullPath: value => {
-          if (isOwned()) onCopyText(value);
-        },
-        onCopyRelativePath: value => {
-          if (isOwned()) onCopyText(value);
-        },
+        triggerNode,
+        owner: currentOwner(),
+        owns,
+        customOwner,
+        preview,
+        openFile,
+        openIndependentWindow,
+        openBrowser,
+        request,
+        baseHref,
+        onNotice,
+        createOpening,
+        isAndroid,
+        isReadOnly,
+        isDesktop,
+        isRemote,
+        isIndependentWindowAvailable,
+        canQuoteFile,
+        onQuoteFile,
+        onCopyText,
+        pathsProber,
+        getOwnerWorkspaceRoot,
       });
     },
   };
@@ -2020,10 +2159,465 @@ function buildOpenInWorkspaceKey(scopeKey: string, readerIdentity: ReaderTargetI
   return JSON.stringify([scopeKey, identity]);
 }
 
-export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
+interface LocalFileMenuOpenListenerContext {
+  readonly isAndroidContainer: boolean;
+  readonly selectedThreadId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly creating: boolean;
+  readonly viewKind: string | null;
+  readonly parentThreadId: string | null;
+  readonly onShowNotice: (message: string, isError?: boolean) => void;
+}
+
+interface LocalFileMenuRuntimeStore {
+  ownerKey: string | null;
+  pathsOwnerKey: string | null;
+  transport: RuntimeTransport;
+  workspaceFileCapabilities: boolean;
+  workspacePathsExist: boolean;
+  activeDeferredHost: DeferredLocalFileMenuHost | null;
+  openListenerCtx: LocalFileMenuOpenListenerContext;
+  mounted: boolean;
+  readonly openInCache: LocalFileOpenInCache;
+  readonly deferredController: ReturnType<typeof createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>>;
+  readonly pathsExistController: WorkspacePathsExistController;
+}
+
+function createLocalFileMenuRuntimeStore(params: {
+  readonly ownerKey: string | null;
+  readonly pathsOwnerKey: string | null;
+  readonly transport: RuntimeTransport;
+  readonly workspaceFileCapabilities: boolean;
+  readonly workspacePathsExist: boolean;
+  readonly skipGlobalOpenListener: boolean;
+  readonly openListenerCtx: LocalFileMenuOpenListenerContext;
+}): LocalFileMenuRuntimeStore {
+  const store: LocalFileMenuRuntimeStore = {
+    ownerKey: params.ownerKey,
+    pathsOwnerKey: params.pathsOwnerKey,
+    transport: params.transport,
+    workspaceFileCapabilities: params.workspaceFileCapabilities,
+    workspacePathsExist: params.workspacePathsExist,
+    activeDeferredHost: null,
+    openListenerCtx: params.openListenerCtx,
+    mounted: true,
+    openInCache: createLocalFileOpenInCache(),
+    deferredController: null as unknown as ReturnType<typeof createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>>,
+    pathsExistController: null as unknown as WorkspacePathsExistController,
+  };
+
+  const deferredController = createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>({
+    // 按 6072e9be6 恢复（LP-0297）：旧位置 assets/harness/features/local-files.js:507,613,634；
+    // 受 session.capabilities.workspaceFileCapabilities 开关控制，未开启时不发 /api/workspace/file-capabilities。
+    canProbe: () => store.workspaceFileCapabilities === true,
+    requestCapabilities: (payload, signal) =>
+      store.transport.request<Record<string, unknown>>("/api/workspace/file-capabilities", {
+        method: "POST",
+        body: payload,
+        signal: signal ?? undefined,
+      }),
+    host: {
+      isActive: () => store.activeDeferredHost?.isActive() ?? false,
+      getActiveTrigger: () => store.activeDeferredHost?.getActiveTrigger() ?? null,
+      isSubmenuOpen: () => store.activeDeferredHost?.isSubmenuOpen() ?? false,
+      open: (trigger, options, position) => store.activeDeferredHost?.open(trigger as HTMLAnchorElement, options, position) ?? false,
+      update: (trigger, options) => store.activeDeferredHost?.update(trigger as HTMLAnchorElement, options) ?? false,
+      close: () => {
+        store.activeDeferredHost?.close();
+      },
+    },
+  });
+
+  // 同传输实例的侧边/子智能体面板（skipGlobalOpenListener: true）共享主宿主的工作区路径控制器，禁止覆盖全局 activePathsExistController。
+  const pathsExistController =
+    params.skipGlobalOpenListener && activePathsExistController && activePathsExistTransport === params.transport
+      ? activePathsExistController
+      : createWorkspacePathsExistController({
+          isSupported: () => store.workspacePathsExist === true,
+          request: (endpoint, init) => store.transport.request(endpoint, init),
+        });
+  if (!params.skipGlobalOpenListener) {
+    activePathsExistController = pathsExistController;
+    activePathsExistTransport = params.transport;
+  }
+
+  return Object.assign(store, { deferredController, pathsExistController });
+}
+
+function syncLocalFileMenuRuntimeStore(
+  store: LocalFileMenuRuntimeStore,
+  snapshot: {
+    readonly ownerKey: string | null;
+    readonly pathsOwnerKey: string | null;
+    readonly transport: RuntimeTransport;
+    readonly workspaceFileCapabilities: boolean;
+    readonly workspacePathsExist: boolean;
+    readonly skipGlobalOpenListener: boolean;
+    readonly openListenerCtx: LocalFileMenuOpenListenerContext;
+  },
+): void {
+  store.ownerKey = snapshot.ownerKey;
+  store.pathsOwnerKey = snapshot.pathsOwnerKey;
+  store.transport = snapshot.transport;
+  store.workspaceFileCapabilities = snapshot.workspaceFileCapabilities;
+  store.workspacePathsExist = snapshot.workspacePathsExist;
+  store.openListenerCtx = snapshot.openListenerCtx;
+  if (!snapshot.skipGlobalOpenListener) {
+    activePathsExistController = store.pathsExistController;
+    activePathsExistTransport = snapshot.transport;
+  }
+}
+
+function buildLocalFileMenuCapabilityPayload(params: {
+  readonly path: string;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly viewKind: string | null;
+  readonly parentThreadId: string | null;
+  readonly extra?: Record<string, unknown>;
+}): Record<string, unknown> | null {
+  const clean = params.path.trim();
+  if (!clean) return null;
+  const resolvedThreadId = resolveEffectiveFileBrowserThreadId({
+    creating: params.creating,
+    selectedThreadId: params.selectedThreadId,
+    viewKind: params.viewKind,
+    parentThreadId: params.parentThreadId,
+  });
+  if (!params.creating && resolvedThreadId) return { threadId: resolvedThreadId, path: clean, ...(params.extra ?? {}) };
+  if (params.creating && params.selectedProjectId) return { projectId: params.selectedProjectId, path: clean, ...(params.extra ?? {}) };
+  return null;
+}
+
+// 按 6072e9be6 恢复（LP-0311）：旧位置 assets/harness/features/local-files.js:612-615；
+// 相对路径结合当前 workspaceCwd 解析为完整路径后再交给平台浏览器入口（Android 仍优先保留工作区相对路径）。
+function openLocalFileMenuBrowser(params: {
+  readonly path: string;
+  readonly capabilities: LocalFileCapabilitySnapshot | null;
+  readonly workspaceCwd: string;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly viewKind: string | null;
+  readonly parentThreadId: string | null;
+  readonly isAndroidContainer: boolean;
+  readonly transport: RuntimeTransport;
+  readonly onShowNotice: (message: string, isError?: boolean) => void;
+}): void {
+  const normalized = params.path.trim().replaceAll("\\", "/");
+  const cleanCwd = params.workspaceCwd.replaceAll("\\", "/").replace(/\/+$/, "");
+  const resolvedPath =
+    !/^(?:\/|[a-z]:\/)/i.test(normalized) && cleanCwd
+      ? `${cleanCwd}/${normalized
+          .split("/")
+          .filter(part => part && part !== ".")
+          .join("/")}`
+      : normalized;
+  const resolvedThreadId = resolveEffectiveFileBrowserThreadId({
+    creating: params.creating,
+    selectedThreadId: params.selectedThreadId,
+    viewKind: params.viewKind,
+    parentThreadId: params.parentThreadId,
+  });
+  void openLocalFileInBrowser({
+    path: resolvedPath || params.path,
+    isAndroidContainer: params.isAndroidContainer,
+    threadId: resolvedThreadId,
+    projectId: params.creating ? params.selectedProjectId : null,
+    capabilities: params.capabilities,
+    request: (endpoint, init) => params.transport.request(endpoint, init),
+    onNotice: params.onShowNotice,
+  });
+}
+
+async function launchVerifiedLocalFileOpenInTarget(params: {
+  readonly reader: ReaderController;
+  readonly readerIdentity: ReaderTargetIdentity;
+  readonly path: string;
+  readonly targetId: string;
+  readonly isStillOwned: () => boolean;
+  readonly onShowNotice: (message: string, isError?: boolean) => void;
+}): Promise<void> {
+  // 按 6072e9be6 恢复（LP-0335）：旧位置 assets/harness/features/session/open-in.js:797-807；
+  // 启动前先强制复核该文件真实可用目标与文件路径一致性，再经持久幂等键发起启动，且不改写工作区首选应用。
+  try {
+    const verified = await params.reader.loadOpenInTargets(params.readerIdentity, params.path, { force: true });
+    if (!params.isStillOwned()) return;
+    const chosen = verified.targets.find(item => item.target === params.targetId);
+    if (!chosen) {
+      throw new Error("该应用已不可用，请重新选择打开方式。");
+    }
+    await params.reader.openInApplication(params.readerIdentity, chosen.target, { path: params.path });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    params.onShowNotice(err instanceof Error ? err.message : "无法打开应用", true);
+  }
+}
+
+function buildLocalFileOpenInSubmenuOptions(params: {
+  readonly path: string;
+  readonly targets: readonly OpenInTargetItem[];
+  readonly capturedOwnerKey: string | null;
+  readonly getLatestOwnerKey: () => string | null;
+  readonly explorerIconFallback: string | null | undefined;
+  readonly reader: ReaderController;
+  readonly readerIdentity: ReaderTargetIdentity;
+  readonly onShowNotice: (message: string, isError?: boolean) => void;
+}): readonly LocalFileMenuOption[] {
+  const { path, targets, capturedOwnerKey, getLatestOwnerKey, explorerIconFallback, reader, readerIdentity, onShowNotice } = params;
+  const visibleTargets = targets.filter(item => item.target !== "fileManager" && item.target !== "explorer");
+  if (visibleTargets.length === 0) {
+    return [{ value: "open-with-empty", label: "未检测到可用应用", disabled: true }];
+  }
+  const isStillOwned = () => Boolean(capturedOwnerKey) && getLatestOwnerKey() === capturedOwnerKey;
+  return visibleTargets.map(target => ({
+    value: `open-with-${target.target}`,
+    label: target.label,
+    iconNode: renderOpenInTargetIcon(target, "size-[1em]", explorerIconFallback),
+    disabled: target.disabled === true,
+    action: () => {
+      if (!isStillOwned()) return;
+      void launchVerifiedLocalFileOpenInTarget({
+        reader,
+        readerIdentity,
+        path,
+        targetId: target.target,
+        isStillOwned,
+        onShowNotice,
+      });
+    },
+  }));
+}
+
+function buildLocalFileMenuOptionsForCapabilities(params: {
+  readonly scopeKey: string | null;
+  readonly path: string;
+  readonly line: number | null;
+  readonly cap: LocalFileCapabilitySnapshot | null;
+  readonly capturedOwnerKey: string | null;
+  readonly triggerNode: LocalFileTriggerLike | null;
+  readonly store: LocalFileMenuRuntimeStore;
+  readonly workspaceCwd: string;
+  readonly workspaceLinuxCwd: string | null;
+  readonly wslDistribution: string | null;
+  readonly sourceProjectId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly isDesktopClient: boolean;
+  readonly isAndroidContainer: boolean;
+  readonly workspaceOpenIn: boolean;
+  readonly readOnly: boolean;
+  readonly creating: boolean;
+  readonly effectiveThreadId: string | null;
+  readonly explorerIconFallback: string | null | undefined;
+  readonly reader: ReaderController;
+  readonly readerIdentity: ReaderTargetIdentity;
+  readonly onOpenFile: (path: string, line?: number | null) => void;
+  readonly onOpenIndependentWindow?: (path: string, line?: number | null) => void;
+  readonly onOpenBrowser: (path: string, cap: LocalFileCapabilitySnapshot | null) => void;
+  readonly onQuoteFileMention: (path: string, isDir: boolean, sourceProjectId?: string) => void;
+  readonly onCopyText: (value: string) => void;
+  readonly onShowNotice: (message: string, isError?: boolean) => void;
+}): readonly LocalFileMenuOption[] {
   const {
     scopeKey,
-    authEpoch,
+    path,
+    line,
+    cap,
+    capturedOwnerKey,
+    triggerNode,
+    store,
+    workspaceCwd,
+    workspaceLinuxCwd,
+    wslDistribution,
+    sourceProjectId,
+    selectedProjectId,
+    isDesktopClient,
+    isAndroidContainer,
+    workspaceOpenIn,
+    readOnly,
+    creating,
+    effectiveThreadId,
+    explorerIconFallback,
+    reader,
+    readerIdentity,
+    onOpenFile,
+    onOpenIndependentWindow,
+    onOpenBrowser,
+    onQuoteFileMention,
+    onCopyText,
+    onShowNotice,
+  } = params;
+  if (!scopeKey || !path.trim()) return [];
+  const isOwned = () => Boolean(capturedOwnerKey) && store.ownerKey === capturedOwnerKey;
+  // 用户要求（UI-005）：按真实文件能力与场景隐藏不适用项，保持固定顺序；
+  // 目录链接禁止误放行「打开文件」或独立文件预览窗口；
+  // 浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。（LP-0608 / LP-0297 按 6072e9be6 恢复）
+  const isDirectory = isTriggerDirectoryHint(triggerNode) || cap?.kind === "directory";
+  const { fullPath, relativePath } = resolveCopyPaths(path, workspaceCwd, {
+    linuxCwd: workspaceLinuxCwd,
+    wslDistribution,
+    knownRoot: capturedOwnerKey ? store.deferredController.getOwnerWorkspaceRoot(capturedOwnerKey) || "" : "",
+  });
+  const quotePath = cap?.outsideWorkspace !== true ? cap?.workspaceRelativePath || relativePath : "";
+  const resolvedSourceProjectId = (sourceProjectId ?? selectedProjectId ?? "").trim() || undefined;
+  const hasDistinctRelative = Boolean(relativePath && relativePath !== fullPath);
+  const allowDesktopHost = isDesktopClient && !isAndroidContainer;
+  const showIndependentWindow = independentWindowAvailable({ isDesktopClient: allowDesktopHost }) && Boolean(onOpenIndependentWindow);
+  const opening =
+    allowDesktopHost && workspaceOpenIn
+      ? {
+          disabled: !isOwned(),
+          revealFile: () => {
+            // 按 6072e9be6 恢复（LP-0135）：旧菜单动作执行前校验当前活动会话/授权身份仍匹配，切回父会话或换授权后立即失效。
+            if (!isOwned()) return;
+            void reader.openInApplication(readerIdentity, "fileManager", { path }).catch(err => {
+              onShowNotice(err instanceof Error ? err.message : "无法在 File Explorer 中打开", true);
+            });
+          },
+        }
+      : null;
+
+  // 按 6072e9be6 恢复（LP-0186 / LP-0135 / LP-0411）：统一经 buildWorkspaceTargetMenuDescriptors 动态裁剪，并绑定所属身份校验。
+  const descriptors = buildLocalFileContextMenuOptions({
+    valid: isOwned(),
+    path,
+    kind: isDirectory ? "directory" : "file",
+    capabilities: cap,
+    android: isAndroidContainer,
+    readOnly,
+    isDesktop: allowDesktopHost,
+    isRemote: !isDesktopClient && !isAndroidContainer,
+    canOpenFile: !isDirectory,
+    onOpenFile: () => {
+      if (isOwned()) onOpenFile(path, line);
+    },
+    showIndependentWindow,
+    canOpenIndependentWindow: !isDirectory && showIndependentWindow && isOwned(),
+    onOpenIndependentWindow: onOpenIndependentWindow
+      ? () => {
+          if (isOwned()) onOpenIndependentWindow(path, line);
+        }
+      : null,
+    // P0-4 安全边界：系统默认浏览器仅允许本机桌面端触发（Android 走内置浏览器），远程网页/PWA 统一收口为 false。
+    canOpenBrowser: !isDirectory && isOwned() && (isAndroidContainer ? !creating && Boolean(effectiveThreadId) : allowDesktopHost && !readOnly),
+    onOpenBrowser: () => {
+      if (isOwned()) onOpenBrowser(path, cap);
+    },
+    opening,
+    canQuoteFile: !readOnly && Boolean(quotePath),
+    onQuoteFile: (relPath, info) => {
+      if (isOwned()) onQuoteFileMention(relPath, info.isDirectory, resolvedSourceProjectId);
+    },
+    fullPath,
+    relativePath: hasDistinctRelative ? relativePath : "",
+    onCopyFullPath: value => {
+      if (isOwned()) onCopyText(value);
+    },
+    onCopyRelativePath: value => {
+      if (isOwned()) onCopyText(value);
+    },
+  });
+
+  return mapDescriptorsToLocalFileMenuOptions({
+    descriptors,
+    scopeKey: scopeKey ?? "",
+    path,
+    explorerIconFallback,
+    openInCache: store.openInCache,
+    reader,
+    readerIdentity,
+    isOwned,
+    mapOpenInTargetsToSubmenu: (targetPath, targets) =>
+      buildLocalFileOpenInSubmenuOptions({
+        path: targetPath,
+        targets,
+        capturedOwnerKey,
+        getLatestOwnerKey: () => store.ownerKey,
+        explorerIconFallback,
+        reader,
+        readerIdentity,
+        onShowNotice,
+      }),
+  });
+}
+
+function useLocalFileMenuLifecycle(params: {
+  readonly scopeKey: string | null;
+  readonly authEpoch: number;
+  readonly skipGlobalOpenListener: boolean;
+  readonly transport: RuntimeTransport;
+  readonly storeRef: { readonly current: LocalFileMenuRuntimeStore | null };
+}): void {
+  const { scopeKey, authEpoch, skipGlobalOpenListener, transport, storeRef } = params;
+
+  useEffect(() => {
+    if (skipGlobalOpenListener) return;
+    return installLocalFileOpenListener({
+      isAndroidContainer: () => storeRef.current?.openListenerCtx.isAndroidContainer ?? false,
+      getSelectedThreadId: () => storeRef.current?.openListenerCtx.selectedThreadId ?? null,
+      getSelectedProjectId: () => storeRef.current?.openListenerCtx.selectedProjectId ?? null,
+      isCreating: () => storeRef.current?.openListenerCtx.creating ?? false,
+      getViewKind: () => storeRef.current?.openListenerCtx.viewKind ?? null,
+      getParentThreadId: () => storeRef.current?.openListenerCtx.parentThreadId ?? null,
+      request: (endpoint, init) => storeRef.current!.transport.request(endpoint, init),
+      onNotice: (message, isError) => storeRef.current?.openListenerCtx.onShowNotice(message, isError),
+    });
+  }, [skipGlobalOpenListener, storeRef]);
+
+  useEffect(() => {
+    const store = storeRef.current;
+    if (!store) return;
+    store.mounted = true;
+    const ownedController = store.pathsExistController;
+    // StrictMode 二次挂载或热更新时重新登记宿主工作区路径控制器，防止 cleanup 置空后侧边面板失联。
+    if (!skipGlobalOpenListener && ownedController) {
+      activePathsExistController = ownedController;
+      activePathsExistTransport = transport;
+    }
+    return () => {
+      store.mounted = false;
+      if (!skipGlobalOpenListener && activePathsExistController === ownedController) {
+        activePathsExistController = null;
+        activePathsExistTransport = null;
+      }
+    };
+  }, [skipGlobalOpenListener, storeRef, transport]);
+
+  // 严格分离「会话标签切换（scopeKey）」与「授权代次变更（authEpoch）」生命周期：
+  // 1) 切换会话仅取消上一会话尚未弹出的右键等待菜单，绝不清空工作区路径缓存（防止父级 useEffect 后于子级 HtmlBlockView 执行时误杀同轮在途探活批次）；
+  // 2) 仅在授权代次真正变化时清空全部能力与路径缓存（跳过首次挂载，避免首帧误递增 epoch）。
+  const prevScopeKeyRef = useRef(scopeKey);
+  useEffect(() => {
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
+    storeRef.current?.deferredController.cancelPending();
+  }, [scopeKey, storeRef]);
+
+  const prevAuthEpochRef = useRef(authEpoch);
+  useEffect(() => {
+    if (prevAuthEpochRef.current === authEpoch) return;
+    prevAuthEpochRef.current = authEpoch;
+    const store = storeRef.current;
+    if (!store) return;
+    store.openInCache.clear();
+    store.deferredController.cancelPending();
+    store.deferredController.invalidateCache();
+    if (!skipGlobalOpenListener || store.pathsExistController !== activePathsExistController) {
+      store.pathsExistController.invalidate();
+    }
+  }, [authEpoch, skipGlobalOpenListener, storeRef]);
+}
+
+function useLocalFileMenuActions(params: {
+  readonly menuParams: UseLocalFileContextMenuParams;
+  readonly effectiveThreadId: string | null;
+  readonly currentOwnerKey: string | null;
+  readonly storeRef: { readonly current: LocalFileMenuRuntimeStore | null };
+}) {
+  const { menuParams, effectiveThreadId, currentOwnerKey, storeRef } = params;
+  const {
+    scopeKey,
     readerIdentity,
     workspaceCwd,
     workspaceLinuxCwd = null,
@@ -2031,8 +2625,6 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     isDesktopClient,
     isAndroidContainer,
     workspaceOpenIn,
-    workspaceFileCapabilities = true,
-    workspacePathsExist = false,
     explorerIconFallback,
     readOnly,
     creating,
@@ -2041,13 +2633,206 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     sourceProjectId = null,
     parentThreadId = null,
     viewKind = null,
-    skipGlobalOpenListener = false,
     transport,
     reader,
     onOpenFile,
     onOpenIndependentWindow,
     onQuoteFileMention,
     onCopyText,
+    onShowNotice,
+  } = menuParams;
+
+  const buildPayload = useCallback(
+    (path: string, extra: Record<string, unknown> = {}): Record<string, unknown> | null =>
+      buildLocalFileMenuCapabilityPayload({ path, creating, selectedThreadId, selectedProjectId, viewKind, parentThreadId, extra }),
+    [creating, parentThreadId, selectedProjectId, selectedThreadId, viewKind],
+  );
+
+  const probeCapabilities = useCallback(
+    async (path: string): Promise<LocalFileCapabilitySnapshot | null> => {
+      const store = storeRef.current;
+      if (!store || !store.workspaceFileCapabilities) return null;
+      const key = `${currentOwnerKey ?? ""}::${path}`;
+      const deferredHit = store.deferredController.peekCache(key);
+      if (deferredHit) return deferredHit;
+      const body = buildPayload(path, { kind: "file", pathBase: "cwd" });
+      if (!body) return null;
+      const prefetchPromise = store.deferredController.prefetch({
+        cacheKey: key,
+        payload: body,
+        ownerKey: currentOwnerKey ?? "",
+        requestedPath: path,
+      });
+      if (!prefetchPromise) return null;
+      return prefetchPromise.catch(() => null);
+    },
+    [buildPayload, currentOwnerKey, storeRef],
+  );
+
+  const prefetchFileContextMenu = useCallback(
+    (path: string) => {
+      if (!scopeKey || !path.trim()) return;
+      void probeCapabilities(path);
+      if (isDesktopClient && workspaceOpenIn) {
+        const workspaceKey = buildOpenInWorkspaceKey(scopeKey, readerIdentity);
+        void storeRef.current?.openInCache.prefetch(scopeKey, workspaceKey, path, () => reader.loadOpenInTargets(readerIdentity, path));
+      }
+    },
+    [isDesktopClient, probeCapabilities, reader, readerIdentity, scopeKey, storeRef, workspaceOpenIn],
+  );
+
+  const openBrowser = useCallback(
+    (path: string, capabilities: LocalFileCapabilitySnapshot | null = null) => {
+      openLocalFileMenuBrowser({
+        path,
+        capabilities,
+        workspaceCwd,
+        creating,
+        selectedThreadId,
+        selectedProjectId,
+        viewKind,
+        parentThreadId,
+        isAndroidContainer,
+        transport,
+        onShowNotice,
+      });
+    },
+    [creating, isAndroidContainer, onShowNotice, parentThreadId, selectedProjectId, selectedThreadId, transport, viewKind, workspaceCwd],
+  );
+
+  const buildMenuOptionsForCapabilities = useCallback(
+    (
+      path: string,
+      line: number | null,
+      cap: LocalFileCapabilitySnapshot | null,
+      capturedOwnerKey: string | null,
+      triggerNode: LocalFileTriggerLike | null = null,
+    ): readonly LocalFileMenuOption[] => {
+      const store = storeRef.current;
+      if (!store) return [];
+      return buildLocalFileMenuOptionsForCapabilities({
+        scopeKey,
+        path,
+        line,
+        cap,
+        capturedOwnerKey,
+        triggerNode,
+        store,
+        workspaceCwd,
+        workspaceLinuxCwd,
+        wslDistribution,
+        sourceProjectId,
+        selectedProjectId,
+        isDesktopClient,
+        isAndroidContainer,
+        workspaceOpenIn,
+        readOnly,
+        creating,
+        effectiveThreadId,
+        explorerIconFallback,
+        reader,
+        readerIdentity,
+        onOpenFile,
+        onOpenIndependentWindow,
+        onOpenBrowser: openBrowser,
+        onQuoteFileMention,
+        onCopyText,
+        onShowNotice,
+      });
+    },
+    [
+      creating,
+      effectiveThreadId,
+      explorerIconFallback,
+      isAndroidContainer,
+      isDesktopClient,
+      onCopyText,
+      onOpenFile,
+      onOpenIndependentWindow,
+      onQuoteFileMention,
+      onShowNotice,
+      openBrowser,
+      readOnly,
+      reader,
+      readerIdentity,
+      scopeKey,
+      selectedProjectId,
+      sourceProjectId,
+      storeRef,
+      workspaceCwd,
+      workspaceLinuxCwd,
+      workspaceOpenIn,
+      wslDistribution,
+    ],
+  );
+
+  const getFileMenuOptions = useCallback(
+    (path: string, line: number | null, triggerNode: LocalFileTriggerLike | null = null): readonly LocalFileMenuOption[] => {
+      if (!scopeKey || !path.trim()) return [];
+      const cacheKey = `${currentOwnerKey ?? ""}::${path}`;
+      const cap = storeRef.current?.deferredController.peekCache(cacheKey) ?? null;
+      return buildMenuOptionsForCapabilities(path, line, cap, currentOwnerKey, triggerNode);
+    },
+    [buildMenuOptionsForCapabilities, currentOwnerKey, scopeKey, storeRef],
+  );
+
+  const openDeferredFileMenu = useCallback(
+    (
+      link: HTMLAnchorElement,
+      path: string,
+      line: number | null,
+      position: { x: number; y: number } | null,
+      host: DeferredLocalFileMenuHost,
+      onOpened?: () => void,
+    ) => {
+      const store = storeRef.current;
+      if (!store || !scopeKey || !path.trim()) return () => {};
+      const capturedOwnerKey = currentOwnerKey;
+      const payload = buildPayload(path, { kind: "file", pathBase: "cwd" });
+      const cacheKey = `${capturedOwnerKey ?? ""}::${path}`;
+      store.activeDeferredHost = host;
+      return openDeferredMenuWithClose(store.deferredController, host, {
+        trigger: link,
+        position,
+        // 遵循 markdown.js 防误关约定：AI 流式输出或图片排版引发 .messages 自动滚屏时不得吞掉正文文件右键菜单。
+        cancelOnScroll: false,
+        owns: () => Boolean(capturedOwnerKey) && store.ownerKey === capturedOwnerKey,
+        buildOptions: capabilities => buildMenuOptionsForCapabilities(path, line, capabilities, capturedOwnerKey, link),
+        probe: payload ? { cacheKey, payload, ownerKey: capturedOwnerKey ?? "", requestedPath: path } : null,
+        onOpen: () => onOpened?.(),
+      });
+    },
+    [buildMenuOptionsForCapabilities, buildPayload, currentOwnerKey, scopeKey, storeRef],
+  );
+
+  const cancelPendingFileContextMenu = useCallback(() => storeRef.current?.deferredController.cancelPending() ?? false, [storeRef]);
+
+  return {
+    getFileMenuOptions,
+    prefetchFileContextMenu,
+    openBrowser,
+    openDeferredFileMenu,
+    cancelPendingFileContextMenu,
+  };
+}
+
+export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
+  const {
+    scopeKey,
+    authEpoch,
+    workspaceCwd,
+    workspaceLinuxCwd = null,
+    wslDistribution = null,
+    isAndroidContainer,
+    workspaceFileCapabilities = true,
+    workspacePathsExist = false,
+    creating,
+    selectedThreadId,
+    selectedProjectId,
+    parentThreadId = null,
+    viewKind = null,
+    skipGlobalOpenListener = false,
+    transport,
     onShowNotice,
   } = params;
 
@@ -2072,32 +2857,9 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     workspaceLinuxCwd,
     wslDistribution,
   });
-  const latestOwnerKeyRef = useRef<string | null>(currentOwnerKey);
-  latestOwnerKeyRef.current = currentOwnerKey;
-  const latestPathsOwnerKeyRef = useRef<string | null>(currentPathsOwnerKey);
-  latestPathsOwnerKeyRef.current = currentPathsOwnerKey;
 
-  const openInCacheRef = useRef<LocalFileOpenInCache | null>(null);
-  if (!openInCacheRef.current) {
-    openInCacheRef.current = createLocalFileOpenInCache();
-  }
-  const activeDeferredHostRef = useRef<DeferredLocalFileMenuHost | null>(null);
-  const transportRef = useRef(transport);
-  transportRef.current = transport;
-  const workspaceFileCapabilitiesRef = useRef(workspaceFileCapabilities);
-  workspaceFileCapabilitiesRef.current = workspaceFileCapabilities;
-  const workspacePathsExistRef = useRef(workspacePathsExist);
-  workspacePathsExistRef.current = workspacePathsExist;
-  const openListenerCtxRef = useRef({
-    isAndroidContainer,
-    selectedThreadId,
-    selectedProjectId,
-    creating,
-    viewKind,
-    parentThreadId,
-    onShowNotice,
-  });
-  openListenerCtxRef.current = {
+  const storeRef = useRef<LocalFileMenuRuntimeStore | null>(null);
+  const nextOpenListenerCtx: LocalFileMenuOpenListenerContext = {
     isAndroidContainer,
     selectedThreadId,
     selectedProjectId,
@@ -2106,415 +2868,83 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     parentThreadId,
     onShowNotice,
   };
-
-  useEffect(() => {
-    if (skipGlobalOpenListener) return;
-    return installLocalFileOpenListener({
-      isAndroidContainer: () => openListenerCtxRef.current.isAndroidContainer,
-      getSelectedThreadId: () => openListenerCtxRef.current.selectedThreadId,
-      getSelectedProjectId: () => openListenerCtxRef.current.selectedProjectId,
-      isCreating: () => openListenerCtxRef.current.creating,
-      getViewKind: () => openListenerCtxRef.current.viewKind,
-      getParentThreadId: () => openListenerCtxRef.current.parentThreadId,
-      request: (endpoint, init) => transportRef.current.request(endpoint, init),
-      onNotice: (message, isError) => openListenerCtxRef.current.onShowNotice(message, isError),
+  if (storeRef.current === null) {
+    storeRef.current = createLocalFileMenuRuntimeStore({
+      ownerKey: currentOwnerKey,
+      pathsOwnerKey: currentPathsOwnerKey,
+      transport,
+      workspaceFileCapabilities,
+      workspacePathsExist,
+      skipGlobalOpenListener,
+      openListenerCtx: nextOpenListenerCtx,
     });
-  }, [skipGlobalOpenListener]);
-
-  const deferredControllerRef = useRef<ReturnType<typeof createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>> | null>(null);
-  if (!deferredControllerRef.current) {
-    deferredControllerRef.current = createDeferredFileMenuController<HTMLElement, LocalFileMenuOption>({
-      // 按 6072e9be6 恢复（LP-0297）：旧位置 assets/harness/features/local-files.js:507,613,634；
-      // 受 session.capabilities.workspaceFileCapabilities 开关控制，未开启时不发 /api/workspace/file-capabilities。
-      canProbe: () => workspaceFileCapabilitiesRef.current === true,
-      requestCapabilities: (payload, signal) =>
-        transportRef.current.request<Record<string, unknown>>("/api/workspace/file-capabilities", {
-          method: "POST",
-          body: payload,
-          signal: signal ?? undefined,
-        }),
-      host: {
-        isActive: () => activeDeferredHostRef.current?.isActive() ?? false,
-        getActiveTrigger: () => activeDeferredHostRef.current?.getActiveTrigger() ?? null,
-        isSubmenuOpen: () => activeDeferredHostRef.current?.isSubmenuOpen() ?? false,
-        open: (trigger, options, position) => activeDeferredHostRef.current?.open(trigger as HTMLAnchorElement, options, position) ?? false,
-        update: (trigger, options) => activeDeferredHostRef.current?.update(trigger as HTMLAnchorElement, options) ?? false,
-        close: () => {
-          activeDeferredHostRef.current?.close();
-        },
-      },
+  } else {
+    // 保持与原渲染期 ref 同步更新一致，确保子组件效应与紧随 commit 的右键/驱动调用立即可见最新身份与传输句柄。
+    syncLocalFileMenuRuntimeStore(storeRef.current, {
+      ownerKey: currentOwnerKey,
+      pathsOwnerKey: currentPathsOwnerKey,
+      transport,
+      workspaceFileCapabilities,
+      workspacePathsExist,
+      skipGlobalOpenListener,
+      openListenerCtx: nextOpenListenerCtx,
     });
   }
 
-  const pathsExistControllerRef = useRef<WorkspacePathsExistController | null>(null);
-  if (!pathsExistControllerRef.current) {
-    // 同传输实例的侧边/子智能体面板（skipGlobalOpenListener: true）共享主宿主的工作区路径控制器，禁止覆盖全局 activePathsExistController。
-    pathsExistControllerRef.current =
-      skipGlobalOpenListener && activePathsExistController && activePathsExistTransport === transport
-        ? activePathsExistController
-        : createWorkspacePathsExistController({
-            isSupported: () => workspacePathsExistRef.current === true,
-            request: (endpoint, init) => transportRef.current.request(endpoint, init),
-          });
-  }
-  if (!skipGlobalOpenListener) {
-    activePathsExistController = pathsExistControllerRef.current;
-    activePathsExistTransport = transport;
-  }
+  useLocalFileMenuLifecycle({
+    scopeKey,
+    authEpoch,
+    skipGlobalOpenListener,
+    transport,
+    storeRef,
+  });
 
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    const ownedController = pathsExistControllerRef.current;
-    // StrictMode 二次挂载或热更新时重新登记宿主工作区路径控制器，防止 cleanup 置空后侧边面板失联。
-    if (!skipGlobalOpenListener && ownedController) {
-      activePathsExistController = ownedController;
-      activePathsExistTransport = transport;
-    }
-    return () => {
-      mountedRef.current = false;
-      if (!skipGlobalOpenListener && activePathsExistController === ownedController) {
-        activePathsExistController = null;
-        activePathsExistTransport = null;
-      }
-    };
-  }, [skipGlobalOpenListener, transport]);
+  const menuActions = useLocalFileMenuActions({
+    menuParams: params,
+    effectiveThreadId,
+    currentOwnerKey,
+    storeRef,
+  });
 
-  // 严格分离「会话标签切换（scopeKey）」与「授权代次变更（authEpoch）」生命周期：
-  // 1) 切换会话仅取消上一会话尚未弹出的右键等待菜单，绝不清空工作区路径缓存（防止父级 useEffect 后于子级 HtmlBlockView 执行时误杀同轮在途探活批次）；
-  // 2) 仅在授权代次真正变化时清空全部能力与路径缓存（跳过首次挂载，避免首帧误递增 epoch）。
-  const prevScopeKeyRef = useRef(scopeKey);
-  useEffect(() => {
-    if (prevScopeKeyRef.current === scopeKey) return;
-    prevScopeKeyRef.current = scopeKey;
-    deferredControllerRef.current?.cancelPending();
-  }, [scopeKey]);
+  registerDeferredLocalFileMenuDriver(menuActions.getFileMenuOptions, menuActions.openDeferredFileMenu);
 
-  const prevAuthEpochRef = useRef(authEpoch);
-  useEffect(() => {
-    if (prevAuthEpochRef.current === authEpoch) return;
-    prevAuthEpochRef.current = authEpoch;
-    openInCacheRef.current?.clear();
-    deferredControllerRef.current?.cancelPending();
-    deferredControllerRef.current?.invalidateCache();
-    if (!skipGlobalOpenListener || pathsExistControllerRef.current !== activePathsExistController) {
-      pathsExistControllerRef.current?.invalidate();
-    }
-  }, [authEpoch, skipGlobalOpenListener]);
-
-  const buildPayload = useCallback(
-    (path: string, extra: Record<string, unknown> = {}): Record<string, unknown> | null => {
-      const clean = path.trim();
-      if (!clean) return null;
-      const resolvedThreadId = resolveEffectiveFileBrowserThreadId({
-        creating,
-        selectedThreadId,
-        viewKind,
-        parentThreadId,
-      });
-      if (!creating && resolvedThreadId) return { threadId: resolvedThreadId, path: clean, ...extra };
-      if (creating && selectedProjectId) return { projectId: selectedProjectId, path: clean, ...extra };
-      return null;
-    },
-    [creating, parentThreadId, selectedProjectId, selectedThreadId, viewKind],
-  );
-
-  const probeCapabilities = useCallback(
-    async (path: string): Promise<LocalFileCapabilitySnapshot | null> => {
-      if (!workspaceFileCapabilitiesRef.current) return null;
-      const key = `${currentOwnerKey ?? ""}::${path}`;
-      const deferredHit = deferredControllerRef.current?.peekCache(key);
-      if (deferredHit) return deferredHit;
-      const body = buildPayload(path, { kind: "file", pathBase: "cwd" });
-      if (!body) return null;
-      const prefetchPromise = deferredControllerRef.current?.prefetch({
-        cacheKey: key,
-        payload: body,
-        ownerKey: currentOwnerKey ?? "",
-        requestedPath: path,
-      });
-      if (!prefetchPromise) return null;
-      return prefetchPromise.catch(() => null);
-    },
-    [buildPayload, currentOwnerKey],
-  );
-
-  const prefetchFileContextMenu = useCallback(
-    (path: string) => {
-      if (!scopeKey || !path.trim()) return;
-      void probeCapabilities(path);
-      if (isDesktopClient && workspaceOpenIn) {
-        const workspaceKey = buildOpenInWorkspaceKey(scopeKey, readerIdentity);
-        void openInCacheRef.current?.prefetch(scopeKey, workspaceKey, path, () => reader.loadOpenInTargets(readerIdentity, path));
-      }
-    },
-    [isDesktopClient, probeCapabilities, reader, readerIdentity, scopeKey, workspaceOpenIn],
-  );
-
-  // 按 6072e9be6 恢复（LP-0311）：旧位置 assets/harness/features/local-files.js:612-615；
-  // 相对路径结合当前 workspaceCwd 解析为完整路径后再交给平台浏览器入口（Android 仍优先保留工作区相对路径）。
-  const openBrowser = useCallback(
-    (path: string, capabilities: LocalFileCapabilitySnapshot | null = null) => {
-      const normalized = path.trim().replaceAll("\\", "/");
-      const cleanCwd = workspaceCwd.replaceAll("\\", "/").replace(/\/+$/, "");
-      const resolvedPath =
-        !/^(?:\/|[a-z]:\/)/i.test(normalized) && cleanCwd
-          ? `${cleanCwd}/${normalized
-              .split("/")
-              .filter(part => part && part !== ".")
-              .join("/")}`
-          : normalized;
-      const resolvedThreadId = resolveEffectiveFileBrowserThreadId({
-        creating,
-        selectedThreadId,
-        viewKind,
-        parentThreadId,
-      });
-      void openLocalFileInBrowser({
-        path: resolvedPath || path,
-        isAndroidContainer,
-        threadId: resolvedThreadId,
-        projectId: creating ? selectedProjectId : null,
-        capabilities,
-        request: (endpoint, init) => transport.request(endpoint, init),
-        onNotice: onShowNotice,
-      });
-    },
-    [creating, isAndroidContainer, onShowNotice, parentThreadId, selectedProjectId, selectedThreadId, transport, viewKind, workspaceCwd],
-  );
-
-  const mapOpenInTargetsToSubmenu = useCallback(
-    (path: string, targets: readonly OpenInTargetItem[], capturedOwnerKey: string | null = null): readonly LocalFileMenuOption[] => {
-      const visibleTargets = targets.filter(item => item.target !== "fileManager" && item.target !== "explorer");
-      if (visibleTargets.length === 0) {
-        return [{ value: "open-with-empty", label: "未检测到可用应用", disabled: true }];
-      }
-      return visibleTargets.map(target => ({
-        value: `open-with-${target.target}`,
-        label: target.label,
-        iconNode: renderOpenInTargetIcon(target, "size-[1em]", explorerIconFallback),
-        disabled: target.disabled === true,
-        action: () => {
-          if (!capturedOwnerKey || latestOwnerKeyRef.current !== capturedOwnerKey) return;
-          // 按 6072e9be6 恢复（LP-0335）：旧位置 assets/harness/features/session/open-in.js:797-807；
-          // 启动前先强制复核该文件真实可用目标与文件路径一致性，再经持久幂等键发起启动，且不改写工作区首选应用。
-          void (async () => {
-            try {
-              const verified = await reader.loadOpenInTargets(readerIdentity, path, { force: true });
-              if (!capturedOwnerKey || latestOwnerKeyRef.current !== capturedOwnerKey) return;
-              const chosen = verified.targets.find(item => item.target === target.target);
-              if (!chosen) {
-                throw new Error("该应用已不可用，请重新选择打开方式。");
-              }
-              await reader.openInApplication(readerIdentity, chosen.target, { path });
-            } catch (err) {
-              if (err instanceof Error && err.name === "AbortError") return;
-              onShowNotice(err instanceof Error ? err.message : "无法打开应用", true);
-            }
-          })();
-        },
-      }));
-    },
-    [explorerIconFallback, onShowNotice, reader, readerIdentity],
-  );
-
-  const buildMenuOptionsForCapabilities = useCallback(
-    (
-      path: string,
-      line: number | null,
-      cap: LocalFileCapabilitySnapshot | null,
-      capturedOwnerKey: string | null,
-      triggerNode: LocalFileTriggerLike | null = null,
-    ): readonly LocalFileMenuOption[] => {
-      if (!scopeKey || !path.trim()) return [];
-      const isOwned = () => Boolean(capturedOwnerKey) && latestOwnerKeyRef.current === capturedOwnerKey;
-      // 用户要求（UI-005）：按真实文件能力与场景隐藏不适用项，保持固定顺序；
-      // 目录链接禁止误放行「打开文件」或独立文件预览窗口；
-      // 浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。（LP-0608 / LP-0297 按 6072e9be6 恢复）
-      const isDirectory = isTriggerDirectoryHint(triggerNode) || cap?.kind === "directory";
-      const { fullPath, relativePath } = resolveCopyPaths(path, workspaceCwd, {
-        linuxCwd: workspaceLinuxCwd,
-        wslDistribution,
-        knownRoot: capturedOwnerKey ? deferredControllerRef.current?.getOwnerWorkspaceRoot(capturedOwnerKey) || "" : "",
-      });
-      const quotePath = cap?.outsideWorkspace !== true ? cap?.workspaceRelativePath || relativePath : "";
-      const resolvedSourceProjectId = (sourceProjectId ?? selectedProjectId ?? "").trim() || undefined;
-      const hasDistinctRelative = Boolean(relativePath && relativePath !== fullPath);
-      const allowDesktopHost = isDesktopClient && !isAndroidContainer;
-      const showIndependentWindow = independentWindowAvailable({ isDesktopClient: allowDesktopHost }) && Boolean(onOpenIndependentWindow);
-      const opening =
-        allowDesktopHost && workspaceOpenIn
-          ? {
-              disabled: !isOwned(),
-              revealFile: () => {
-                // 按 6072e9be6 恢复（LP-0135）：旧菜单动作执行前校验当前活动会话/授权身份仍匹配，切回父会话或换授权后立即失效。
-                if (!isOwned()) return;
-                void reader.openInApplication(readerIdentity, "fileManager", { path }).catch(err => {
-                  onShowNotice(err instanceof Error ? err.message : "无法在 File Explorer 中打开", true);
-                });
-              },
-            }
-          : null;
-
-      // 按 6072e9be6 恢复（LP-0186 / LP-0135 / LP-0411）：统一经 buildWorkspaceTargetMenuDescriptors 动态裁剪，并绑定所属身份校验。
-      const descriptors = buildLocalFileContextMenuOptions({
-        valid: isOwned(),
-        path,
-        kind: isDirectory ? "directory" : "file",
-        capabilities: cap,
-        android: isAndroidContainer,
-        readOnly,
-        isDesktop: allowDesktopHost,
-        isRemote: !isDesktopClient && !isAndroidContainer,
-        canOpenFile: !isDirectory,
-        onOpenFile: () => {
-          if (isOwned()) onOpenFile(path, line);
-        },
-        showIndependentWindow,
-        canOpenIndependentWindow: !isDirectory && showIndependentWindow && isOwned(),
-        onOpenIndependentWindow: onOpenIndependentWindow
-          ? () => {
-              if (isOwned()) onOpenIndependentWindow(path, line);
-            }
-          : null,
-        // P0-4 安全边界：系统默认浏览器仅允许本机桌面端触发（Android 走内置浏览器），远程网页/PWA 统一收口为 false。
-        canOpenBrowser: !isDirectory && isOwned() && (isAndroidContainer ? !creating && Boolean(effectiveThreadId) : allowDesktopHost && !readOnly),
-        onOpenBrowser: () => {
-          if (isOwned()) openBrowser(path, cap);
-        },
-        opening,
-        canQuoteFile: !readOnly && Boolean(quotePath),
-        onQuoteFile: (relPath, info) => {
-          if (isOwned()) onQuoteFileMention(relPath, info.isDirectory, resolvedSourceProjectId);
-        },
-        fullPath,
-        relativePath: hasDistinctRelative ? relativePath : "",
-        onCopyFullPath: value => {
-          if (isOwned()) onCopyText(value);
-        },
-        onCopyRelativePath: value => {
-          if (isOwned()) onCopyText(value);
-        },
-      });
-
-      return mapDescriptorsToLocalFileMenuOptions({
-        descriptors,
-        scopeKey: scopeKey ?? "",
-        path,
-        explorerIconFallback,
-        openInCache: openInCacheRef.current!,
-        reader,
-        readerIdentity,
-        isOwned,
-        mapOpenInTargetsToSubmenu: (targetPath, targets) => mapOpenInTargetsToSubmenu(targetPath, targets, capturedOwnerKey),
-      });
-    },
-    [
-      creating,
-      effectiveThreadId,
-      explorerIconFallback,
-      isAndroidContainer,
-      isDesktopClient,
-      mapOpenInTargetsToSubmenu,
-      onCopyText,
-      onOpenFile,
-      onOpenIndependentWindow,
-      onQuoteFileMention,
-      onShowNotice,
-      openBrowser,
-      readOnly,
-      reader,
-      readerIdentity,
-      scopeKey,
-      selectedProjectId,
-      sourceProjectId,
-      workspaceCwd,
-      workspaceLinuxCwd,
-      workspaceOpenIn,
-      wslDistribution,
-    ],
-  );
-
-  const getFileMenuOptions = useCallback(
-    (path: string, line: number | null, triggerNode: LocalFileTriggerLike | null = null): readonly LocalFileMenuOption[] => {
-      if (!scopeKey || !path.trim()) return [];
-      const cacheKey = `${currentOwnerKey ?? ""}::${path}`;
-      const cap = deferredControllerRef.current?.peekCache(cacheKey) ?? null;
-      return buildMenuOptionsForCapabilities(path, line, cap, currentOwnerKey, triggerNode);
-    },
-    [buildMenuOptionsForCapabilities, currentOwnerKey, scopeKey],
-  );
-
-  const openDeferredFileMenu = useCallback(
-    (
-      link: HTMLAnchorElement,
-      path: string,
-      line: number | null,
-      position: { x: number; y: number } | null,
-      host: DeferredLocalFileMenuHost,
-      onOpened?: () => void,
-    ) => {
-      const controller = deferredControllerRef.current;
-      if (!controller || !scopeKey || !path.trim()) return () => {};
-      const capturedOwnerKey = currentOwnerKey;
-      const payload = buildPayload(path, { kind: "file", pathBase: "cwd" });
-      const cacheKey = `${capturedOwnerKey ?? ""}::${path}`;
-      activeDeferredHostRef.current = host;
-      return openDeferredMenuWithClose(controller, host, {
-        trigger: link,
-        position,
-        // 遵循 markdown.js 防误关约定：AI 流式输出或图片排版引发 .messages 自动滚屏时不得吞掉正文文件右键菜单。
-        cancelOnScroll: false,
-        owns: () => Boolean(capturedOwnerKey) && latestOwnerKeyRef.current === capturedOwnerKey,
-        buildOptions: capabilities => buildMenuOptionsForCapabilities(path, line, capabilities, capturedOwnerKey, link),
-        probe: payload ? { cacheKey, payload, ownerKey: capturedOwnerKey ?? "", requestedPath: path } : null,
-        onOpen: () => onOpened?.(),
-      });
-    },
-    [buildMenuOptionsForCapabilities, buildPayload, currentOwnerKey, scopeKey],
-  );
-
-  registerDeferredLocalFileMenuDriver(getFileMenuOptions, openDeferredFileMenu);
-
-  const cancelPendingFileContextMenu = useCallback(() => deferredControllerRef.current?.cancelPending() ?? false, []);
-
-  const canVerifyPaths = useCallback(() => pathsExistControllerRef.current?.supportsWorkspacePathsExist() === true, []);
+  const canVerifyPaths = useCallback(() => storeRef.current?.pathsExistController.supportsWorkspacePathsExist() === true, []);
   const peekPathExists = useCallback(
     (path: string, options: { readonly includeDirectories?: boolean } | null = null): VerifiedFilePathVerdict | null => {
-      if (!currentOwnerKey || !currentPathsOwnerKey || !pathsExistControllerRef.current) return null;
+      const store = storeRef.current;
+      if (!currentOwnerKey || !currentPathsOwnerKey || !store) return null;
       const reference = resolveActionableFileReference(path);
-      return reference ? pathsExistControllerRef.current.peekVerifiedFilePath(currentPathsOwnerKey, reference.path, options) : false;
+      return reference ? store.pathsExistController.peekVerifiedFilePath(currentPathsOwnerKey, reference.path, options) : false;
     },
     [currentOwnerKey, currentPathsOwnerKey],
   );
   const probePaths = useCallback(
     (paths: readonly string[], options: { readonly includeKinds?: boolean } | null = null): Promise<Map<string, VerifiedFilePathVerdict> | null> => {
-      if (!currentOwnerKey || !currentPathsOwnerKey || !effectiveThreadId || !pathsExistControllerRef.current?.supportsWorkspacePathsExist()) {
+      const store = storeRef.current;
+      if (!currentOwnerKey || !currentPathsOwnerKey || !effectiveThreadId || !store?.pathsExistController.supportsWorkspacePathsExist()) {
         return Promise.resolve(null);
       }
       const capturedPathsOwnerKey = currentPathsOwnerKey;
-      return pathsExistControllerRef.current.probeWorkspacePathsExist({
+      return store.pathsExistController.probeWorkspacePathsExist({
         ownerKey: capturedPathsOwnerKey,
         threadId: effectiveThreadId,
         paths,
-        owns: () => mountedRef.current && latestPathsOwnerKeyRef.current === capturedPathsOwnerKey,
+        owns: () => store.mounted && store.pathsOwnerKey === capturedPathsOwnerKey,
         includeKinds: options?.includeKinds === true,
       });
     },
     [currentOwnerKey, currentPathsOwnerKey, effectiveThreadId],
   );
   const invalidateFileMenuCapabilities = useCallback(() => {
-    openInCacheRef.current?.clear();
-    deferredControllerRef.current?.invalidateCache();
-    pathsExistControllerRef.current?.invalidate();
+    const store = storeRef.current;
+    if (!store) return;
+    store.openInCache.clear();
+    store.deferredController.invalidateCache();
+    store.pathsExistController.invalidate();
   }, []);
 
   return {
-    getFileMenuOptions,
-    prefetchFileContextMenu,
-    openBrowser,
-    openDeferredFileMenu,
-    cancelPendingFileContextMenu,
+    ...menuActions,
     canVerifyPaths,
     peekPathExists,
     probePaths,

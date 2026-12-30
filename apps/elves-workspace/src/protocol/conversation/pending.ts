@@ -1740,6 +1740,489 @@ export async function resolvePending(current: any = pending, nativeEvidence: any
   }
 }
 const checkingReceipts = new WeakMap<any, any>();
+interface ReceiptCheckContext {
+  readonly current: any;
+  readonly deviceId: any;
+  readonly queueAction: boolean;
+  readonly operationScope: any;
+  readonly generation: any;
+  readonly paneQueueReadMeta: Map<any, any>;
+  readonly queueReadVersion: any;
+  readonly notice: (message: any, error?: any) => any;
+  readonly onRefreshError: (error: any) => void;
+  readonly stillCurrent: () => boolean;
+  readonly retry: (delay: any) => any;
+}
+
+function capturePaneQueueReadMeta(targetThreadId: any): Map<any, any> {
+  const paneQueueReadMeta = new Map<any, any>();
+  if (!targetThreadId) return paneQueueReadMeta;
+  for (const pane of getSubscribedConversationPanes(targetThreadId, { includeMain: true })) {
+    if (pane?.state) {
+      paneQueueReadMeta.set(pane, {
+        version: pane.state.queueVersion ?? 0,
+        token: pane.state.bindingToken || "",
+      });
+    }
+  }
+  return paneQueueReadMeta;
+}
+
+async function resolvePendingOrUnknownSendReceipt(
+  ctx: ReceiptCheckContext,
+  initialReceipt: any,
+): Promise<{ readonly handled: boolean; readonly receipt: any }> {
+  const { current, stillCurrent, retry, notice } = ctx;
+  let receipt = initialReceipt;
+  if (!((current.action === "send" || current.action === "editMessage") && ["pending", "unknown"].includes(receipt.state))) {
+    return { handled: false, receipt };
+  }
+  const confirmed: any = await confirmPendingSend(current, receipt.result);
+  if (!stillCurrent()) return { handled: true, receipt };
+  if (confirmed) {
+    receipt = { state: confirmed.ok === false ? "failed" : "completed", result: confirmed };
+    return { handled: false, receipt };
+  }
+  if (receipt.state === "unknown") {
+    // 服务端已按原生证据结案为“没有送达”：与明确失败同样处理，恢复输入并解除锁定，不重发。
+    const abandoned: any = await sendNotDelivered(current).catch(() => false);
+    if (!stillCurrent()) return { handled: true, receipt };
+    if (abandoned) {
+      receipt = {
+        state: "failed",
+        result: { ok: false, notSent: true, code: "not-delivered", message: "消息没有送达，内容已保留，可以恢复后重新发送。" },
+      };
+      return { handled: false, receipt };
+    }
+    markReceiptFeedback(current, "unknown");
+    if (typeof (receipt.result?.clientUserMessageId ?? current.payload?.clientUserMessageId) === "string") retry(5000);
+    else notice("回执缺少客户端消息标识，无法自动核对。请在会话中确认后再解除锁定。", true);
+    updateComposer();
+    return { handled: true, receipt };
+  }
+  return { handled: false, receipt };
+}
+
+async function handleUnknownReceiptState(ctx: ReceiptCheckContext): Promise<void> {
+  const { current, queueAction, stillCurrent, retry, notice } = ctx;
+  markReceiptFeedback(current, "unknown");
+  if (queuedEditActions.has(current.action)) {
+    if (session.capabilities?.queueEditRecovery === true) {
+      const state: any = await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
+      if (stillCurrent() && state?.operationPending) retry(2000);
+    } else notice("队列编辑结果尚未确认，请更新远程服务后核对；不会重复保存或恢复消息。", true);
+  } else if (queueAction || current.action === "withdrawScheduledMessage" || (current.action === "create" && typeof current.agySending === "boolean")) {
+    retry(5000);
+  }
+  updateComposer();
+}
+
+async function handleFailedReceiptRecovery(
+  ctx: ReceiptCheckContext,
+  receipt: any,
+): Promise<{ readonly aborted: boolean; readonly editFailedAfterRevert: boolean; readonly handledAgyOnboardingInline: boolean }> {
+  const { current, notice, retry } = ctx;
+  let editFailedAfterRevert = false;
+  let handledAgyOnboardingInline = false;
+  if (receipt.state !== "failed") {
+    return { aborted: false, editFailedAfterRevert, handledAgyOnboardingInline };
+  }
+  markReceiptFeedback(current, "failed", receipt.result);
+  if (current.action === "editMessage") {
+    const revertRecorded: any = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
+    if (
+      revertRecorded ||
+      (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true) ||
+      /历史已回退/.test(String(receipt.result?.message || ""))
+    ) {
+      current._editRevertedBeforeFail = true;
+    }
+    editFailedAfterRevert = current._editRevertedBeforeFail === true;
+    if (!editFailedAfterRevert && retainsInlineAgyOnboardingEdit(current.action, current.payload, receipt.result?.errorCode)) {
+      // 断线转入待核对回执后确认因首次 CLI 引导失败且原行内编辑器仍在：
+      // 先保留原编辑框且不写入冗余失败恢复横幅，待下方 `savePending(null, current)` 清除 `pending` 后
+      // 再调用 `applyAgyOnboardingFailure` 当场挂载引导区并解锁编辑器。
+      handledAgyOnboardingInline = true;
+    } else if (editingMessage?.threadId === current.payload?.threadId) {
+      cancelMessageEdit({ focus: false });
+    }
+  }
+  if (!handledAgyOnboardingInline) {
+    try {
+      await recoverFailedInput(current);
+    } catch (error: any) {
+      notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
+      retry(5000);
+      updateComposer();
+      return { aborted: true, editFailedAfterRevert, handledAgyOnboardingInline };
+    }
+  }
+  return { aborted: false, editFailedAfterRevert, handledAgyOnboardingInline };
+}
+
+async function settleQueueActionReceipt(ctx: ReceiptCheckContext, receipt: any): Promise<void> {
+  const { current, paneQueueReadMeta, onRefreshError, notice } = ctx;
+  const id: any = current.payload.threadId;
+  if (receipt.state === "completed") {
+    if (current.action === "steerQueued") confirmQueuedSteerDisplay(id, current.payload.messageId, receipt.result);
+    if (current.action === "removeQueued" && current.payload?.returnDraft === true) {
+      applyWithdrawnQueuedMessageDraft(
+        id,
+        { ...receipt.result, messageId: current.payload.messageId },
+        {
+          fallbackDraft: current.draft || null,
+          interactive: false,
+        },
+      );
+    }
+    await dispatchReceiptEvent(id, {
+      kind: "queue_completed",
+      action: current.action,
+      payload: current.payload,
+      result: receipt.result,
+      paneQueueReadMeta,
+      submitSelectionToken: current.selectionToken || null,
+      submitBindingTokens: current.paneBindingTokens || null,
+      confirmSendDisplay: confirmSendDisplay,
+      onRefreshError,
+    });
+  } else {
+    notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
+    // 暂停/恢复回执核对明确失败（如 409 项已升级为系统暂停或已离队）时同步刷新队列，避免滞留过期手动暂停按钮。
+    await dispatchReceiptEvent(id, {
+      kind: "queue_failed",
+      action: current.action,
+      payload: current.payload,
+      result: receipt.result,
+      paneQueueReadMeta,
+      onRefreshError,
+    });
+  }
+  updateComposer();
+}
+
+function settleReorderOrQueuedEditReceipt(ctx: ReceiptCheckContext, receipt: any): boolean {
+  const { current, queueReadVersion, notice } = ctx;
+  if (current.action === "reorderQueued") {
+    if (receipt.state === "completed") {
+      applyQueueReorderResult(
+        current.payload.threadId,
+        receipt.result,
+        current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
+      );
+    } else {
+      const subscribed: any = getSubscribedConversationPanes(current.payload.threadId, { includeMain: true });
+      if (subscribed.length) {
+        for (const targetPane of subscribed)
+          void reloadQueue(targetPane).catch((error: any) => {
+            if (error?.name !== "AbortError") notice(error.message, true);
+          });
+      } else if (readMainSessionState().selectedId === current.payload.threadId) {
+        void reloadQueue().catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
+      }
+      notice(receipt.result?.message || "队列排序未完成，请重新核对顺序", true);
+    }
+    updateComposer();
+    return true;
+  }
+  if (queuedEditActions.has(current.action)) {
+    if (receipt.state === "completed") {
+      completeQueuedEditAction(
+        current.action,
+        current.payload,
+        receipt.result,
+        current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
+      );
+      // 结果已反映在队列或编辑器里，自动恢复不额外发“回执已确认”通知。
+    } else {
+      if (current.action === "beginQueuedEdit") {
+        // 严格按 editId 精确匹配；若目标编辑已不在栈中绝不回退误杀同会话另一条正在编辑的消息。
+        const target: any = queuedEditById(current.payload.threadId, current.payload.editId);
+        if (target) finishQueuedMessageEdit(target);
+      }
+      notice(receipt.result?.message || "队列编辑操作未完成，草稿已保留", true);
+    }
+    updateComposer();
+    return true;
+  }
+  return false;
+}
+
+async function settleSendOrCreateReceipt(
+  ctx: ReceiptCheckContext,
+  receipt: any,
+  state: { readonly editFailedAfterRevert: boolean; readonly handledAgyOnboardingInline: boolean },
+): Promise<void> {
+  const { current, operationScope, queueReadVersion, notice } = ctx;
+  const { editFailedAfterRevert, handledAgyOnboardingInline } = state;
+  const queued: any =
+    receipt.state === "completed" &&
+    current.action === "send" &&
+    applyQueuedSendResult(
+      current.payload.threadId,
+      receipt.result,
+      current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
+      current.payload,
+    );
+  let editHandoff: any = null;
+  if (receipt.state === "completed") {
+    if (["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(current.action)) {
+      clearSettledUnread(current.payload?.threadId, operationScope);
+    }
+    if (current.action === "editMessage") {
+      // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。
+      editHandoff = applyAcceptedMessageEdit({
+        threadId: current.payload.threadId,
+        turnId: current.payload.turnId,
+        messageId: current.payload.messageId,
+        prompt: current.payload.prompt,
+        quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
+        clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
+        result: receipt.result,
+      });
+    } else {
+      // 按当前视图归属（receiptInView）判定是否清空主面板输入框与新建自动跳转，
+      // 使发送中切去其他会话再切回原会话/原新建页等待慢回执结案时，仍能正确清空已发草稿并自动进入新会话。
+      const ownsCurrentView: any = receiptInView(current);
+      clearSubmittedDraft(current.payload, ownsCurrentView);
+    }
+  } else if (!handledAgyOnboardingInline) {
+    notice(receipt.result?.message || "上一条消息未发送", true);
+  }
+  const createdThreadId: any = receipt.result?.threadId || receipt.result?.conversationId || null;
+  // 在途查询回执期间若用户切走又切回原新建页，bindingEpoch/selectionVersion 已自增；
+  // 只要 receiptInView(current) 确认当前仍处于原新建目标，即应照常自动切入已创建会话，避免清完草稿后滞留空白新建页。
+  const stillOnCreatedOrigin: any = receiptInView(current);
+  if (current.action === "create" && createdThreadId && readMainSessionState().creating && stillOnCreatedOrigin) {
+    // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
+    const finishSync: any = (() => {
+      const syncSubmission: any = {
+        payload: { threadId: createdThreadId },
+        phase: "syncing",
+        threadId: createdThreadId,
+        turnId: receipt.result?.turnId || null,
+        clientUserMessageId: current.payload?.clientUserMessageId || null,
+        sendDisplay: null,
+        release: null,
+      };
+      const finish: any = beginReceiptActivity(syncSubmission.payload, "send", syncSubmission);
+      syncSubmission.release = finish;
+      return finish;
+    })();
+    try {
+      await selectCreatedThread(createdThreadId);
+    } finally {
+      finishSync?.();
+      if (readMainSessionState().selectedId === createdThreadId) {
+        scheduleMessages();
+      }
+    }
+  } else if (current.payload?.threadId) {
+    await dispatchReceiptEvent(current.payload.threadId, {
+      kind: "send_settled",
+      action: current.action,
+      completed: receipt.state === "completed",
+      queued,
+      payload: current.payload,
+      result: receipt.result,
+      editHandoff,
+      editFailedAfterRevert,
+      confirmSendDisplay: confirmSendDisplay,
+    });
+  }
+  updateComposer();
+}
+
+async function handleSteerQueued404Confirmation(ctx: ReceiptCheckContext): Promise<boolean> {
+  const { current, paneQueueReadMeta, stillCurrent } = ctx;
+  // 旧引导可能根本未派发；不能凭 404 判断成功，只在原生历史确认已接收且队列已移除后结束等待。
+  // 仅 steerQueued 可按原生历史确认引导落地，pauseQueued/resumeQueued/removeQueued 不得误判为引导成功。
+  if (!(current.action === "steerQueued" && (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId)))) {
+    return false;
+  }
+  const queue: any = await api("/api/read/queue", { threadId: current.payload.threadId }).catch(() => null);
+  if (!stillCurrent()) return true;
+  if (
+    queue?.threadId === current.payload.threadId &&
+    Array.isArray(queue.queuedMessages) &&
+    !queue.queuedMessages.some((message: any) => message.id === current.payload.messageId)
+  ) {
+    const history: any = await api("/api/read/history", { threadId: current.payload.threadId }).catch(() => null);
+    if (!stillCurrent()) return true;
+    const received: any =
+      history?.threadId === current.payload.threadId &&
+      Array.isArray(history.data) &&
+      history.data.some((turn: any) =>
+        turn.items?.some((item: any) => item.type === "userMessage" && item.clientId === current.payload.messageId && !item.remotePendingInput),
+      );
+    if (received) {
+      finishPendingRecord(current);
+      confirmQueuedSteerDisplay(current.payload.threadId, current.payload.messageId, {
+        ok: true,
+        threadId: current.payload.threadId,
+        messageId: current.payload.messageId,
+      });
+      if (pendingSteer?.threadId === current.payload.threadId && pendingSteer.messageId === current.payload.messageId) setPendingSteer(null);
+      await dispatchReceiptEvent(current.payload.threadId, {
+        kind: "steer_404_confirmed",
+        action: current.action,
+        payload: current.payload,
+        result: queue,
+        paneQueueReadMeta,
+        submitSelectionToken: current.selectionToken || null,
+        submitBindingTokens: current.paneBindingTokens || null,
+      });
+      updateComposer();
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleSendOrEdit404Confirmation(ctx: ReceiptCheckContext): Promise<boolean> {
+  const { current, operationScope, queueReadVersion, stillCurrent, retry, notice } = ctx;
+  const isEdit = current.action === "editMessage";
+  const closeInlineEditForRecovery = () => {
+    if (isEdit && editingMessage?.threadId === current.payload?.threadId) cancelMessageEdit({ focus: false });
+  };
+  const confirmed: any = await confirmPendingSend(current).catch(() => null);
+  if (confirmed?.ok === false && stillCurrent()) {
+    if (isEdit) {
+      const revertRecorded: any = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
+      if (
+        revertRecorded ||
+        (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true) ||
+        /历史已回退/.test(String(confirmed.message || ""))
+      ) {
+        current._editRevertedBeforeFail = true;
+      }
+    }
+    const revertedBeforeFail: any = isEdit && current._editRevertedBeforeFail === true;
+    closeInlineEditForRecovery();
+    try {
+      await recoverFailedInput(current);
+    } catch (failure: any) {
+      notice(failure.message, true);
+      retry(5000);
+      return true;
+    }
+    if (!stillCurrent()) return true;
+    finishPendingRecord(current);
+    notice(confirmed.message, true);
+    if (revertedBeforeFail && readMainSessionState().selectedId === current.payload?.threadId) {
+      await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
+    }
+  } else if (confirmed && stillCurrent()) {
+    finishPendingRecord(current);
+    clearSettledUnread(current.payload?.threadId, operationScope);
+    if (isEdit) {
+      const editHandoff: any = applyAcceptedMessageEdit({
+        threadId: current.payload.threadId,
+        turnId: current.payload.turnId,
+        messageId: current.payload.messageId,
+        prompt: current.payload.prompt,
+        quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
+        clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
+        result: confirmed,
+      });
+      if (!editHandoff) {
+        clearSentMessageDisplays(current.payload.threadId, { retire: true });
+        if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+      }
+      updateComposer();
+      if (readMainSessionState().selectedId === current.payload.threadId) {
+        if (!editHandoff || editHandoff.needsFullSelect) {
+          await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
+        } else {
+          await reloadThread();
+        }
+      }
+    } else {
+      applyQueuedSendResult(
+        current.payload.threadId,
+        confirmed,
+        current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
+        current.payload,
+      );
+      clearSubmittedDraft(current.payload, receiptInView(current));
+      updateComposer();
+      await dispatchReceiptEvent(current.payload?.threadId, {
+        kind: "send_404_confirmed",
+        action: current.action,
+        deliveryState: confirmed.deliveryState,
+        payload: current.payload,
+        confirmed,
+        confirmSendDisplay: confirmSendDisplay,
+      });
+    }
+  } else if (stillCurrent()) {
+    // 回执已丢失时同样只认服务端按原生证据的结案；否则继续只读核对。
+    if ((await sendNotDelivered(current).catch(() => false)) && stillCurrent()) {
+      if (isEdit) noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
+      closeInlineEditForRecovery();
+      try {
+        await recoverFailedInput(current);
+      } catch (failure: any) {
+        notice(failure.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
+        retry(5000);
+        updateComposer();
+        return true;
+      }
+      if (!stillCurrent()) return true;
+      finishPendingRecord(current);
+      notice("消息没有送达，内容已保留，可以恢复后重新发送。", true);
+    } else retry(5000);
+  }
+  return false;
+}
+
+async function handleCheckOriginalReceiptError(ctx: ReceiptCheckContext, error: any): Promise<void> {
+  const { current, queueAction, stillCurrent, retry, notice } = ctx;
+  if (!stillCurrent()) return;
+  // 建立写请求和只读恢复可能并行。POST 尚未返回时，读不到回执不能凭空制造“送达未知”。
+  if (postingReceipts.has(current)) {
+    retry(2000);
+    return;
+  }
+  if (!current.receiptMissing) markReceiptFeedback(current, "unknown");
+  if (current.agySending) {
+    current.agySending = false;
+    updateComposer();
+  }
+  if (error.code === 404) {
+    if (goalComposerAction(current.action, current.payload)) {
+      updateGoalComposerPending({ ...current, receiptState: "unknown" });
+      notice("未找到原目标回执。草稿和原请求标识已保留，请在本机核对；不会自动重复设置或重发首条。", true);
+      updateComposer();
+      return;
+    }
+    if (queueAction) {
+      if (await handleSteerQueued404Confirmation(ctx)) return;
+      // 未确认的原请求继续保留为页面内提示，避免每次恢复连接都弹同一条红色错误。
+      if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
+      updateComposer();
+      return;
+    }
+    if (current.action === "withdrawScheduledMessage") {
+      // 定时消息撤回回执 404 无法证明原撤回是否已完成，标记 receiptMissing 以开放横幅“已人工确认”解锁入口。
+      if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
+      updateComposer();
+      return;
+    }
+    if (queuedEditActions.has(current.action) && session.capabilities?.queueEditRecovery === true) {
+      await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
+    } else if (["send", "editMessage"].includes(current.action) && current.payload?.clientUserMessageId) {
+      if (await handleSendOrEdit404Confirmation(ctx)) return;
+    } else notice("未找到上一条消息的回执。不会自动重发；请先检查会话。", true);
+    updateComposer();
+  } else {
+    if (pending === current) updateComposer();
+    retry(5000);
+  }
+}
+
 async function checkOriginalReceipt(current?: any): Promise<any> {
   const notice = (message: any, error: any = false) => receiptNotice(current, message, error);
   if ((current.operationScope || current.recoveryScope) && (current.operationScope || current.recoveryScope) !== privateInputScope(session)) return;
@@ -1758,21 +2241,10 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
     return resolvePending(restored);
   }
   const deviceId: any = session.device.id;
-  const queueAction: any = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(current.action);
+  const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(current.action);
   const operationScope: any = privateInputScope(session),
     generation: any = getRecoveryGeneration();
-  const targetThreadId: any = current.payload?.threadId || null;
-  const paneQueueReadMeta = new Map<any, any>();
-  if (targetThreadId) {
-    for (const pane of getSubscribedConversationPanes(targetThreadId, { includeMain: true })) {
-      if (pane?.state) {
-        paneQueueReadMeta.set(pane, {
-          version: pane.state.queueVersion ?? 0,
-          token: pane.state.bindingToken || "",
-        });
-      }
-    }
-  }
+  const paneQueueReadMeta = capturePaneQueueReadMeta(current.payload?.threadId || null);
   const queueReadVersion: any = readMainSessionState().queueVersion;
   const onRefreshError = (error: any) => {
     if (
@@ -1795,6 +2267,19 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
     operationScope === privateInputScope(session);
   if (!stillCurrent()) return;
   const retry = (delay: any) => retryReceipt(current, delay, resolvePending);
+  const ctx: ReceiptCheckContext = {
+    current,
+    deviceId,
+    queueAction,
+    operationScope,
+    generation,
+    paneQueueReadMeta,
+    queueReadVersion,
+    notice,
+    onRefreshError,
+    stillCurrent,
+    retry,
+  };
   try {
     // 已有明确失败结果时，只重试本地输入恢复。存储/读取失败不能把失败重新解释为“送达未知”。
     let receipt: any = current.receiptState === "failed" ? { state: "failed", result: current.result } : await api(`/api/receipts/${current.id}`);
@@ -1806,28 +2291,9 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
       if (outcome === "pending" && receiptById(current.id)) retry(2000);
       return;
     }
-    if ((current.action === "send" || current.action === "editMessage") && ["pending", "unknown"].includes(receipt.state)) {
-      const confirmed: any = await confirmPendingSend(current, receipt.result);
-      if (!stillCurrent()) return;
-      if (confirmed) receipt = { state: confirmed.ok === false ? "failed" : "completed", result: confirmed };
-      else if (receipt.state === "unknown") {
-        // 服务端已按原生证据结案为“没有送达”：与明确失败同样处理，恢复输入并解除锁定，不重发。
-        const abandoned: any = await sendNotDelivered(current).catch(() => false);
-        if (!stillCurrent()) return;
-        if (abandoned)
-          receipt = {
-            state: "failed",
-            result: { ok: false, notSent: true, code: "not-delivered", message: "消息没有送达，内容已保留，可以恢复后重新发送。" },
-          };
-        else {
-          markReceiptFeedback(current, "unknown");
-          if (typeof (receipt.result?.clientUserMessageId ?? current.payload?.clientUserMessageId) === "string") retry(5000);
-          else notice("回执缺少客户端消息标识，无法自动核对。请在会话中确认后再解除锁定。", true);
-          updateComposer();
-          return;
-        }
-      }
-    }
+    const sendProbe = await resolvePendingOrUnknownSendReceipt(ctx, receipt);
+    if (sendProbe.handled) return;
+    receipt = sendProbe.receipt;
     if (receipt.state === "pending") {
       markReceiptFeedback(current, "pending");
       retry(2000);
@@ -1835,52 +2301,11 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
       return;
     }
     if (receipt.state === "unknown") {
-      markReceiptFeedback(current, "unknown");
-      if (queuedEditActions.has(current.action)) {
-        if (session.capabilities?.queueEditRecovery === true) {
-          const state: any = await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
-          if (stillCurrent() && state?.operationPending) retry(2000);
-        } else notice("队列编辑结果尚未确认，请更新远程服务后核对；不会重复保存或恢复消息。", true);
-      } else if (queueAction || current.action === "withdrawScheduledMessage" || (current.action === "create" && typeof current.agySending === "boolean"))
-        retry(5000);
-      updateComposer();
+      await handleUnknownReceiptState(ctx);
       return;
     }
-    let editFailedAfterRevert: any = false;
-    let handledAgyOnboardingInline: any = false;
-    if (receipt.state === "failed") {
-      markReceiptFeedback(current, "failed", receipt.result);
-      if (current.action === "editMessage") {
-        const revertRecorded: any = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
-        if (
-          revertRecorded ||
-          (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true) ||
-          /历史已回退/.test(String(receipt.result?.message || ""))
-        ) {
-          current._editRevertedBeforeFail = true;
-        }
-        editFailedAfterRevert = current._editRevertedBeforeFail === true;
-        if (!editFailedAfterRevert && retainsInlineAgyOnboardingEdit(current.action, current.payload, receipt.result?.errorCode)) {
-          // 断线转入待核对回执后确认因首次 CLI 引导失败且原行内编辑器仍在：
-          // 先保留原编辑框且不写入冗余失败恢复横幅，待下方 `savePending(null, current)` 清除 `pending` 后
-          // 再调用 `applyAgyOnboardingFailure` 当场挂载引导区并解锁编辑器。
-          handledAgyOnboardingInline = true;
-        } else if (editingMessage?.threadId === current.payload?.threadId) {
-          cancelMessageEdit({ focus: false });
-        }
-      }
-      if (!handledAgyOnboardingInline) {
-        try {
-          await recoverFailedInput(current);
-        } catch (error: any) {
-          notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
-          retry(5000);
-          updateComposer();
-          return;
-        }
-      }
-    }
-    if (!stillCurrent()) return;
+    const failureState = await handleFailedReceiptRecovery(ctx, receipt);
+    if (failureState.aborted || !stillCurrent()) return;
     if (queueAction && receipt.state === "completed") {
       const sameThread = receipt.result?.threadId === current.payload.threadId;
       const sameMessage = receipt.result?.messageId === current.payload.messageId;
@@ -1918,339 +2343,16 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
       return;
     }
     finishPendingRecord(current);
-    if (handledAgyOnboardingInline) {
+    if (failureState.handledAgyOnboardingInline) {
       applyAgyOnboardingFailure(current.payload.threadId, receipt.result);
     }
     if (queueAction) {
-      const id: any = current.payload.threadId;
-      if (receipt.state === "completed") {
-        if (current.action === "steerQueued") confirmQueuedSteerDisplay(id, current.payload.messageId, receipt.result);
-        if (current.action === "removeQueued" && current.payload?.returnDraft === true) {
-          applyWithdrawnQueuedMessageDraft(
-            id,
-            { ...receipt.result, messageId: current.payload.messageId },
-            {
-              fallbackDraft: current.draft || null,
-              interactive: false,
-            },
-          );
-        }
-        await dispatchReceiptEvent(id, {
-          kind: "queue_completed",
-          action: current.action,
-          payload: current.payload,
-          result: receipt.result,
-          paneQueueReadMeta,
-          submitSelectionToken: current.selectionToken || null,
-          submitBindingTokens: current.paneBindingTokens || null,
-          confirmSendDisplay: confirmSendDisplay,
-          onRefreshError,
-        });
-      } else {
-        notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
-        // 暂停/恢复回执核对明确失败（如 409 项已升级为系统暂停或已离队）时同步刷新队列，避免滞留过期手动暂停按钮。
-        await dispatchReceiptEvent(id, {
-          kind: "queue_failed",
-          action: current.action,
-          payload: current.payload,
-          result: receipt.result,
-          paneQueueReadMeta,
-          onRefreshError,
-        });
-      }
-      updateComposer();
+      await settleQueueActionReceipt(ctx, receipt);
       return;
     }
-    if (current.action === "reorderQueued") {
-      if (receipt.state === "completed") {
-        applyQueueReorderResult(
-          current.payload.threadId,
-          receipt.result,
-          current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
-        );
-      } else {
-        const subscribed: any = getSubscribedConversationPanes(current.payload.threadId, { includeMain: true });
-        if (subscribed.length) {
-          for (const targetPane of subscribed)
-            void reloadQueue(targetPane).catch((error: any) => {
-              if (error?.name !== "AbortError") notice(error.message, true);
-            });
-        } else if (readMainSessionState().selectedId === current.payload.threadId) {
-          void reloadQueue().catch((error: any) => {
-            if (error?.name !== "AbortError") notice(error.message, true);
-          });
-        }
-        notice(receipt.result?.message || "队列排序未完成，请重新核对顺序", true);
-      }
-      updateComposer();
-      return;
-    }
-    if (queuedEditActions.has(current.action)) {
-      if (receipt.state === "completed") {
-        completeQueuedEditAction(
-          current.action,
-          current.payload,
-          receipt.result,
-          current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
-        );
-        // 结果已反映在队列或编辑器里，自动恢复不额外发“回执已确认”通知。
-      } else {
-        if (current.action === "beginQueuedEdit") {
-          // 严格按 editId 精确匹配；若目标编辑已不在栈中绝不回退误杀同会话另一条正在编辑的消息。
-          const target: any = queuedEditById(current.payload.threadId, current.payload.editId);
-          if (target) finishQueuedMessageEdit(target);
-        }
-        notice(receipt.result?.message || "队列编辑操作未完成，草稿已保留", true);
-      }
-      updateComposer();
-      return;
-    }
-    const queued: any =
-      receipt.state === "completed" &&
-      current.action === "send" &&
-      applyQueuedSendResult(
-        current.payload.threadId,
-        receipt.result,
-        current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
-        current.payload,
-      );
-    let editHandoff: any = null;
-    if (receipt.state === "completed") {
-      if (["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(current.action)) {
-        clearSettledUnread(current.payload?.threadId, operationScope);
-      }
-      if (current.action === "editMessage") {
-        // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。
-        editHandoff = applyAcceptedMessageEdit({
-          threadId: current.payload.threadId,
-          turnId: current.payload.turnId,
-          messageId: current.payload.messageId,
-          prompt: current.payload.prompt,
-          quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
-          clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
-          result: receipt.result,
-        });
-      } else {
-        // 按当前视图归属（receiptInView）判定是否清空主面板输入框与新建自动跳转，
-        // 使发送中切去其他会话再切回原会话/原新建页等待慢回执结案时，仍能正确清空已发草稿并自动进入新会话。
-        const ownsCurrentView: any = receiptInView(current);
-        clearSubmittedDraft(current.payload, ownsCurrentView);
-      }
-    } else if (!handledAgyOnboardingInline) {
-      notice(receipt.result?.message || "上一条消息未发送", true);
-    }
-    const createdThreadId: any = receipt.result?.threadId || receipt.result?.conversationId || null;
-    // 在途查询回执期间若用户切走又切回原新建页，bindingEpoch/selectionVersion 已自增；
-    // 只要 receiptInView(current) 确认当前仍处于原新建目标，即应照常自动切入已创建会话，避免清完草稿后滞留空白新建页。
-    const stillOnCreatedOrigin: any = receiptInView(current);
-    if (current.action === "create" && createdThreadId && readMainSessionState().creating && stillOnCreatedOrigin) {
-      // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
-      const finishSync: any = (() => {
-        const syncSubmission: any = {
-          payload: { threadId: createdThreadId },
-          phase: "syncing",
-          threadId: createdThreadId,
-          turnId: receipt.result?.turnId || null,
-          clientUserMessageId: current.payload?.clientUserMessageId || null,
-          sendDisplay: null,
-          release: null,
-        };
-        const finish: any = beginReceiptActivity(syncSubmission.payload, "send", syncSubmission);
-        syncSubmission.release = finish;
-        return finish;
-      })();
-      try {
-        await selectCreatedThread(createdThreadId);
-      } finally {
-        finishSync?.();
-        if (readMainSessionState().selectedId === createdThreadId) {
-          scheduleMessages();
-        }
-      }
-    } else if (current.payload?.threadId) {
-      await dispatchReceiptEvent(current.payload.threadId, {
-        kind: "send_settled",
-        action: current.action,
-        completed: receipt.state === "completed",
-        queued,
-        payload: current.payload,
-        result: receipt.result,
-        editHandoff,
-        editFailedAfterRevert,
-        confirmSendDisplay: confirmSendDisplay,
-      });
-    }
-    updateComposer();
+    if (settleReorderOrQueuedEditReceipt(ctx, receipt)) return;
+    await settleSendOrCreateReceipt(ctx, receipt, failureState);
   } catch (error: any) {
-    if (!stillCurrent()) return;
-    // 建立写请求和只读恢复可能并行。POST 尚未返回时，读不到回执不能凭空制造“送达未知”。
-    if (postingReceipts.has(current)) {
-      retry(2000);
-      return;
-    }
-    if (!current.receiptMissing) markReceiptFeedback(current, "unknown");
-    if (current.agySending) {
-      current.agySending = false;
-      updateComposer();
-    }
-    if (error.code === 404) {
-      if (goalComposerAction(current.action, current.payload)) {
-        updateGoalComposerPending({ ...current, receiptState: "unknown" });
-        notice("未找到原目标回执。草稿和原请求标识已保留，请在本机核对；不会自动重复设置或重发首条。", true);
-        updateComposer();
-        return;
-      }
-      if (queueAction) {
-        // 旧引导可能根本未派发；不能凭 404 判断成功，只在原生历史确认已接收且队列已移除后结束等待。
-        // 仅 steerQueued 可按原生历史确认引导落地，pauseQueued/resumeQueued/removeQueued 不得误判为引导成功。
-        if (current.action === "steerQueued" && (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId))) {
-          const queue: any = await api("/api/read/queue", { threadId: current.payload.threadId }).catch(() => null);
-          if (!stillCurrent()) return;
-          if (
-            queue?.threadId === current.payload.threadId &&
-            Array.isArray(queue.queuedMessages) &&
-            !queue.queuedMessages.some((message: any) => message.id === current.payload.messageId)
-          ) {
-            const history: any = await api("/api/read/history", { threadId: current.payload.threadId }).catch(() => null);
-            if (!stillCurrent()) return;
-            const received: any =
-              history?.threadId === current.payload.threadId &&
-              Array.isArray(history.data) &&
-              history.data.some((turn: any) =>
-                turn.items?.some((item: any) => item.type === "userMessage" && item.clientId === current.payload.messageId && !item.remotePendingInput),
-              );
-            if (received) {
-              finishPendingRecord(current);
-              confirmQueuedSteerDisplay(current.payload.threadId, current.payload.messageId, {
-                ok: true,
-                threadId: current.payload.threadId,
-                messageId: current.payload.messageId,
-              });
-              if (pendingSteer?.threadId === current.payload.threadId && pendingSteer.messageId === current.payload.messageId) setPendingSteer(null);
-              await dispatchReceiptEvent(current.payload.threadId, {
-                kind: "steer_404_confirmed",
-                action: current.action,
-                payload: current.payload,
-                result: queue,
-                paneQueueReadMeta,
-                submitSelectionToken: current.selectionToken || null,
-                submitBindingTokens: current.paneBindingTokens || null,
-              });
-              updateComposer();
-              return;
-            }
-          }
-        }
-        // 未确认的原请求继续保留为页面内提示，避免每次恢复连接都弹同一条红色错误。
-        if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
-        updateComposer();
-        return;
-      }
-      if (current.action === "withdrawScheduledMessage") {
-        // 定时消息撤回回执 404 无法证明原撤回是否已完成，标记 receiptMissing 以开放横幅“已人工确认”解锁入口。
-        if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
-        updateComposer();
-        return;
-      }
-      if (queuedEditActions.has(current.action) && session.capabilities?.queueEditRecovery === true)
-        await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
-      else if (["send", "editMessage"].includes(current.action) && current.payload?.clientUserMessageId) {
-        const isEdit = current.action === "editMessage";
-        const closeInlineEditForRecovery = () => {
-          if (isEdit && editingMessage?.threadId === current.payload?.threadId) cancelMessageEdit({ focus: false });
-        };
-        const confirmed: any = await confirmPendingSend(current).catch(() => null);
-        if (confirmed?.ok === false && stillCurrent()) {
-          if (isEdit) {
-            const revertRecorded: any = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
-            if (
-              revertRecorded ||
-              (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true) ||
-              /历史已回退/.test(String(confirmed.message || ""))
-            ) {
-              current._editRevertedBeforeFail = true;
-            }
-          }
-          const revertedBeforeFail: any = isEdit && current._editRevertedBeforeFail === true;
-          closeInlineEditForRecovery();
-          try {
-            await recoverFailedInput(current);
-          } catch (failure: any) {
-            notice(failure.message, true);
-            retry(5000);
-            return;
-          }
-          if (!stillCurrent()) return;
-          finishPendingRecord(current);
-          notice(confirmed.message, true);
-          if (revertedBeforeFail && readMainSessionState().selectedId === current.payload?.threadId)
-            await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
-        } else if (confirmed && stillCurrent()) {
-          finishPendingRecord(current);
-          clearSettledUnread(current.payload?.threadId, operationScope);
-          if (isEdit) {
-            const editHandoff: any = applyAcceptedMessageEdit({
-              threadId: current.payload.threadId,
-              turnId: current.payload.turnId,
-              messageId: current.payload.messageId,
-              prompt: current.payload.prompt,
-              quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
-              clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
-              result: confirmed,
-            });
-            if (!editHandoff) {
-              clearSentMessageDisplays(current.payload.threadId, { retire: true });
-              if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
-            }
-            updateComposer();
-            if (readMainSessionState().selectedId === current.payload.threadId) {
-              if (!editHandoff || editHandoff.needsFullSelect) {
-                await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
-              } else {
-                await reloadThread();
-              }
-            }
-          } else {
-            applyQueuedSendResult(
-              current.payload.threadId,
-              confirmed,
-              current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1,
-              current.payload,
-            );
-            clearSubmittedDraft(current.payload, receiptInView(current));
-            updateComposer();
-            await dispatchReceiptEvent(current.payload?.threadId, {
-              kind: "send_404_confirmed",
-              action: current.action,
-              deliveryState: confirmed.deliveryState,
-              payload: current.payload,
-              confirmed,
-              confirmSendDisplay: confirmSendDisplay,
-            });
-          }
-        } else if (stillCurrent()) {
-          // 回执已丢失时同样只认服务端按原生证据的结案；否则继续只读核对。
-          if ((await sendNotDelivered(current).catch(() => false)) && stillCurrent()) {
-            if (isEdit) noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
-            closeInlineEditForRecovery();
-            try {
-              await recoverFailedInput(current);
-            } catch (failure: any) {
-              notice(failure.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
-              retry(5000);
-              updateComposer();
-              return;
-            }
-            if (!stillCurrent()) return;
-            finishPendingRecord(current);
-            notice("消息没有送达，内容已保留，可以恢复后重新发送。", true);
-          } else retry(5000);
-        }
-      } else notice("未找到上一条消息的回执。不会自动重发；请先检查会话。", true);
-      updateComposer();
-    } else {
-      if (pending === current) updateComposer();
-      retry(5000);
-    }
+    await handleCheckOriginalReceiptError(ctx, error);
   }
 }

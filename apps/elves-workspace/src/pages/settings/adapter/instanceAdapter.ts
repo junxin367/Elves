@@ -408,38 +408,58 @@ function normalizeInstanceApiModelsFetchResult(response: unknown): InstanceApiMo
   };
 }
 
-export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: InstanceCacheOwnerContext = {}): InstanceSettingsAdapter {
+interface InstanceAdapterRuntimeState {
+  readonly persistentCache: SettingsReadCacheBridge;
+  readonly entries: Map<string, MemorySettingsEntry>;
+  readonly knownInstances: Map<string, InstanceFingerprint>;
+  currentOwner: string;
+  envSnapshot: { owner: string; value: EnvironmentsReadResult; loadedAt: number; forcedAt: number } | null;
+  envInflight: { owner: string; force: boolean; promise: Promise<EnvironmentsReadResult> } | null;
+  readonly getScope: () => string;
+  readonly computeOwner: () => string;
+  readonly resetOnOwnerChange: () => string;
+}
+
+function createInstanceAdapterRuntimeState(ctx: InstanceCacheOwnerContext): InstanceAdapterRuntimeState {
   const persistentCache = ctx.readCache ?? createFallbackIdbCache();
   const entries = new Map<string, MemorySettingsEntry>();
   const knownInstances = new Map<string, InstanceFingerprint>();
-  let currentOwner = "";
-  let envSnapshot: { owner: string; value: EnvironmentsReadResult; loadedAt: number; forcedAt: number } | null = null;
-  let envInflight: { owner: string; force: boolean; promise: Promise<EnvironmentsReadResult> } | null = null;
-
   const getScope = () => ctx.getScope?.() ?? "default";
   const computeOwner = () => {
     const scope = getScope();
     if (!scope) return "";
     return JSON.stringify([scope, ctx.getEpoch?.() ?? "", ctx.getNativeConnectionVersion?.() ?? 0, Boolean(ctx.getReadOnly?.())]);
   };
-
-  const resetOnOwnerChange = () => {
-    const owner = computeOwner();
-    if (owner !== currentOwner) {
-      for (const entry of entries.values()) {
-        entry.request?.controller.abort();
+  const state: InstanceAdapterRuntimeState = {
+    persistentCache,
+    entries,
+    knownInstances,
+    currentOwner: "",
+    envSnapshot: null,
+    envInflight: null,
+    getScope,
+    computeOwner,
+    resetOnOwnerChange: () => {
+      const owner = computeOwner();
+      if (owner !== state.currentOwner) {
+        for (const entry of entries.values()) {
+          entry.request?.controller.abort();
+        }
+        entries.clear();
+        state.envSnapshot = null;
+        state.envInflight = null;
+        state.currentOwner = owner;
       }
-      entries.clear();
-      envSnapshot = null;
-      envInflight = null;
-      currentOwner = owner;
-    }
-    return owner;
+      return owner;
+    },
   };
+  return state;
+}
 
+function createInstanceSettingsPersistenceHelper(ctx: InstanceCacheOwnerContext, state: InstanceAdapterRuntimeState) {
   const resolveFingerprint = (instanceId: string, override?: InstanceFingerprint | null): InstanceFingerprint | null => {
     if (override) return override;
-    return ctx.resolveInstance?.(instanceId) ?? knownInstances.get(instanceId) ?? null;
+    return ctx.resolveInstance?.(instanceId) ?? state.knownInstances.get(instanceId) ?? null;
   };
 
   const buildPersistedKey = (instanceId: string, section: InstanceSettingsSection, override?: InstanceFingerprint | null): string => {
@@ -459,7 +479,7 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
   };
 
   const buildEntryKey = (instanceId: string, section: InstanceSettingsSection, override?: InstanceFingerprint | null): string => {
-    const owner = resetOnOwnerChange();
+    const owner = state.resetOnOwnerChange();
     if (!owner || !instanceId) return "";
     const inst = resolveFingerprint(instanceId, override);
     if (inst?.error) return "";
@@ -483,44 +503,44 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
   ): { key: string; entry: MemorySettingsEntry } | null => {
     const key = buildEntryKey(instanceId, section, override);
     if (!key) return null;
-    let entry = entries.get(key);
+    let entry = state.entries.get(key);
     if (!entry) {
       entry = { id: instanceId, section, value: null, signature: "", loadedAt: 0, stale: true, blocked: false, request: null };
-      entries.set(key, entry);
-      if (entries.size > MAX_MEMORY_ENTRIES) {
-        for (const [candidateKey, candidateVal] of entries.entries()) {
+      state.entries.set(key, entry);
+      if (state.entries.size > MAX_MEMORY_ENTRIES) {
+        for (const [candidateKey, candidateVal] of state.entries.entries()) {
           if (candidateKey !== key && !candidateVal.request) {
-            entries.delete(candidateKey);
+            state.entries.delete(candidateKey);
             break;
           }
         }
       }
     } else {
-      entries.delete(key);
-      entries.set(key, entry);
+      state.entries.delete(key);
+      state.entries.set(key, entry);
     }
     return { key, entry };
   };
 
   const persistSnapshot = (instanceId: string, section: InstanceSettingsSection, value: InstanceSettingsPayload, override?: InstanceFingerprint | null) => {
-    const scope = getScope();
+    const scope = state.getScope();
     const key = buildPersistedKey(instanceId, section, override);
     if (!scope || !key) return;
     // 瞬时 updating 中或安装态与目录不一致时绝不写入持久快照。
     if (section === "general" && value.runtime?.updating === true) return;
     const inst = resolveFingerprint(instanceId, override);
     if (section === "general" && inst && value.runtime != null && (inst.installed !== false) !== (value.runtime.installed !== false)) return;
-    void persistentCache.put(scope, "instance-settings", key, value, { maxAge: PERSISTED_SETTINGS_MAX_AGE_MS }).catch(() => {});
+    void state.persistentCache.put(scope, "instance-settings", key, value, { maxAge: PERSISTED_SETTINGS_MAX_AGE_MS }).catch(() => {});
   };
 
   const removePersisted = (instanceId: string, section?: InstanceSettingsSection, override?: InstanceFingerprint | null) => {
-    const scope = getScope();
+    const scope = state.getScope();
     if (!scope) return;
     const targets: InstanceSettingsSection[] = section ? [section] : [...PERSISTED_SECTIONS];
     for (const sec of targets) {
       const key = buildPersistedKey(instanceId, sec, override);
       if (key) {
-        void persistentCache.remove(scope, "instance-settings", key).catch(() => {});
+        void state.persistentCache.remove(scope, "instance-settings", key).catch(() => {});
       }
     }
   };
@@ -549,7 +569,7 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     signal: AbortSignal,
     override?: InstanceFingerprint | null,
   ): Promise<CachedInstanceSettingsHit | null> => {
-    const scope = getScope();
+    const scope = state.getScope();
     const pKey = buildPersistedKey(instanceId, section, override);
     if (!scope || !pKey || signal.aborted) return null;
     if (entry.value) {
@@ -557,12 +577,12 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     }
     let snapshot: unknown = null;
     try {
-      snapshot = await persistentCache.get(scope, "instance-settings", pKey);
+      snapshot = await state.persistentCache.get(scope, "instance-settings", pKey);
     } catch {
       return null;
     }
     if (signal.aborted || !snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
-    if (owner !== computeOwner() || buildEntryKey(instanceId, section, override) !== entryKey || entries.get(entryKey) !== entry) return null;
+    if (owner !== state.computeOwner() || buildEntryKey(instanceId, section, override) !== entryKey || state.entries.get(entryKey) !== entry) return null;
     if (entry.value) {
       return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS };
     }
@@ -577,17 +597,30 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
       entry.blocked = true;
       return { value: validated, blocked: true, fresh: false, persisted: true };
     } catch {
-      void persistentCache.remove(scope, "instance-settings", pKey).catch(() => {});
+      void state.persistentCache.remove(scope, "instance-settings", pKey).catch(() => {});
       return null;
     }
   };
 
+  return {
+    resolveFingerprint,
+    buildEntryKey,
+    getOrCreateEntry,
+    removePersisted,
+    rememberEntry,
+    hydratePersisted,
+  };
+}
+
+type InstanceSettingsPersistenceHelper = ReturnType<typeof createInstanceSettingsPersistenceHelper>;
+
+function createInstanceSettingsCacheLifecycle(ctx: InstanceCacheOwnerContext, state: InstanceAdapterRuntimeState, helpers: InstanceSettingsPersistenceHelper) {
   const invalidateInstanceSettings = (instanceId?: string) => {
-    resetOnOwnerChange();
+    state.resetOnOwnerChange();
     if (!instanceId || instanceId.startsWith("claude:")) {
-      envSnapshot = null;
+      state.envSnapshot = null;
     }
-    for (const entry of entries.values()) {
+    for (const entry of state.entries.values()) {
       if (instanceId && entry.id !== instanceId) continue;
       entry.stale = true;
       entry.blocked = true;
@@ -602,11 +635,11 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
   // 仅当缓存已含同 epoch 且不低于事件 instanceRevision 的快照时跳过，避免自身保存回显引发冗余重读。
   const handleSharedSettingsChange = (change: SharedSettingsCacheChangeEvent) => {
     if (!change?.instance) return;
-    resetOnOwnerChange();
+    state.resetOnOwnerChange();
     const epoch = change.epoch || ctx.getEpoch?.() || "";
     const revision = change.instanceRevision;
     const hasValidRevision = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0;
-    for (const entry of entries.values()) {
+    for (const entry of state.entries.values()) {
       if (change.instanceId && entry.id !== change.instanceId) continue;
       if (
         epoch &&
@@ -626,10 +659,10 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
 
   const purgeInstanceSettings = (instanceId?: string, section?: InstanceSettingsSection) => {
     if (instanceId) {
-      removePersisted(instanceId, section);
+      helpers.removePersisted(instanceId, section);
     }
-    resetOnOwnerChange();
-    for (const [key, entry] of [...entries.entries()]) {
+    state.resetOnOwnerChange();
+    for (const [key, entry] of [...state.entries.entries()]) {
       if (instanceId && entry.id !== instanceId) continue;
       if (section && entry.section !== section) continue;
       entry.request?.controller.abort();
@@ -639,13 +672,13 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
       entry.loadedAt = 0;
       entry.stale = true;
       entry.blocked = true;
-      entries.delete(key);
+      state.entries.delete(key);
     }
   };
 
   const abortInstanceSettingsRead = (instanceId: string, section: InstanceSettingsSection, override?: InstanceFingerprint | null) => {
-    const key = buildEntryKey(instanceId, section, override);
-    const entry = key ? entries.get(key) : null;
+    const key = helpers.buildEntryKey(instanceId, section, override);
+    const entry = key ? state.entries.get(key) : null;
     if (!entry?.request) return;
     entry.request.controller.abort();
     entry.request = null;
@@ -657,68 +690,96 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     value: InstanceSettingsPayload,
     override?: InstanceFingerprint | null,
   ): InstanceSettingsPayload => {
-    const pair = getOrCreateEntry(instanceId, section, override);
+    const pair = helpers.getOrCreateEntry(instanceId, section, override);
     if (!pair) return value;
     pair.entry.request?.controller.abort();
     pair.entry.request = null;
-    return rememberEntry(pair.entry, value, override);
+    return helpers.rememberEntry(pair.entry, value, override);
   };
 
-  const runRuntimeAction = async (
+  const peekInstanceSettings = (
     instanceId: string,
-    operation: "checkUpdate" | "upgrade" | "install",
-    signal?: AbortSignal,
-    override?: InstanceFingerprint | null,
-  ): Promise<InstanceSettingsPayload> => {
-    abortInstanceSettingsRead(instanceId, "general", override);
-    const raw = await client.post("/api/settings/instance", { instanceId, section: "general", operation }, { signal });
-    const inst = resolveFingerprint(instanceId, override);
-    const validated = validateInstanceSettingsResponse(raw, instanceId, inst?.backend, "general");
-    if (operation === "install" && (validated.installResult?.installed === true || validated.runtime?.installed === true)) {
-      removePersisted(instanceId, "general", override);
-      invalidateInstanceSettings(instanceId);
-      envSnapshot = null;
-    }
-    return storeInstanceSettings(instanceId, "general", validated, override);
-  };
-
-  const applyDisplayPrefsToResult = (result: EnvironmentsReadResult, displayPrefs?: InstanceDisplayPreferences): EnvironmentsReadResult => {
-    if (!displayPrefs) return result;
+    section: InstanceSettingsSection,
+    instance?: InstanceFingerprint | null,
+  ): CachedInstanceSettingsHit | null => {
+    const key = helpers.buildEntryKey(instanceId, section, instance);
+    const entry = key ? state.entries.get(key) : null;
+    if (!entry?.value) return null;
     return {
-      ...result,
-      instances: result.instances.map(inst => ({
-        ...inst,
-        displayed: computeInstanceDisplayed(inst, displayPrefs),
-      })),
+      value: entry.value,
+      blocked: entry.blocked,
+      fresh: !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS,
     };
   };
 
+  const clearAllCaches = () => {
+    for (const entry of state.entries.values()) {
+      entry.request?.controller.abort();
+    }
+    state.entries.clear();
+    state.envSnapshot = null;
+    state.envInflight = null;
+  };
+
+  return {
+    getInstanceSettingsIdentity: (instanceId: string, section: InstanceSettingsSection, instance?: InstanceFingerprint | null) =>
+      helpers.buildEntryKey(instanceId, section, instance),
+    peekInstanceSettings,
+    storeInstanceSettings,
+    invalidateInstanceSettings,
+    handleSharedSettingsChange,
+    purgeInstanceSettings,
+    abortInstanceSettingsRead,
+    clearAllCaches,
+  };
+}
+
+type InstanceSettingsCacheLifecycle = ReturnType<typeof createInstanceSettingsCacheLifecycle>;
+
+function applyDisplayPrefsToEnvironments(result: EnvironmentsReadResult, displayPrefs?: InstanceDisplayPreferences): EnvironmentsReadResult {
+  if (!displayPrefs) return result;
+  return {
+    ...result,
+    instances: result.instances.map(inst => ({
+      ...inst,
+      displayed: computeInstanceDisplayed(inst, displayPrefs),
+    })),
+  };
+}
+
+function createInstanceSettingsReadActions(client: SettingsHttpClient, state: InstanceAdapterRuntimeState, helpers: InstanceSettingsPersistenceHelper) {
   // 按 6072e9be6 恢复（LP-0700 / LP-0665）：旧位置 features/settings/instance-settings-cache.js:358-393、features/session/instance-catalog.js:78-107；
   // 携带 displayPrefs 时同样参与同 owner 在途复用与 force=true 排队等待，等待结束后 owner 变更抛 AbortError('实例检测已失效')。
   const readEnvironments: InstanceSettingsAdapter["readEnvironments"] = async (force = false, signal, displayPrefs, options = {}) => {
-    const owner = resetOnOwnerChange();
+    const owner = state.resetOnOwnerChange();
     const quietMaxAgeMs = options.quietMaxAgeMs ?? 0;
-    if (force && quietMaxAgeMs > 0 && envSnapshot?.owner === owner && envSnapshot.forcedAt > 0 && Date.now() - envSnapshot.forcedAt < quietMaxAgeMs) {
-      return applyDisplayPrefsToResult(envSnapshot.value, displayPrefs);
+    if (
+      force &&
+      quietMaxAgeMs > 0 &&
+      state.envSnapshot?.owner === owner &&
+      state.envSnapshot.forcedAt > 0 &&
+      Date.now() - state.envSnapshot.forcedAt < quietMaxAgeMs
+    ) {
+      return applyDisplayPrefsToEnvironments(state.envSnapshot.value, displayPrefs);
     }
-    if (envInflight?.owner === owner) {
-      if (!force || envInflight.force) {
-        return envInflight.promise.then(res => applyDisplayPrefsToResult(res, displayPrefs));
+    if (state.envInflight?.owner === owner) {
+      if (!force || state.envInflight.force) {
+        return state.envInflight.promise.then(res => applyDisplayPrefsToEnvironments(res, displayPrefs));
       }
-      await envInflight.promise.catch(() => {});
-      if (owner !== computeOwner()) {
+      await state.envInflight.promise.catch(() => {});
+      if (owner !== state.computeOwner()) {
         throw new DOMException("实例检测已失效", "AbortError");
       }
       return readEnvironments(true, signal, displayPrefs, options);
     }
-    if (!force && envSnapshot?.owner === owner && Date.now() - envSnapshot.loadedAt < SETTINGS_FRESH_MS) {
-      return applyDisplayPrefsToResult(envSnapshot.value, displayPrefs);
+    if (!force && state.envSnapshot?.owner === owner && Date.now() - state.envSnapshot.loadedAt < SETTINGS_FRESH_MS) {
+      return applyDisplayPrefsToEnvironments(state.envSnapshot.value, displayPrefs);
     }
     const req = { owner, force, promise: null as unknown as Promise<EnvironmentsReadResult> };
     req.promise = client
       .post("/api/settings/environments", { force: Boolean(force) }, { signal })
       .then(response => {
-        if (owner !== computeOwner()) {
+        if (owner !== state.computeOwner()) {
           throw new DOMException("实例检测结果已失效", "AbortError");
         }
         const root = asRecord(response);
@@ -726,7 +787,7 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
         const effectivePrefs = displayPrefs ?? (root.shared ? extractInstanceDisplayPreferences(root.shared) : undefined);
         const instances = normalizeEnvironmentInstances(root.instances, environments, effectivePrefs);
         for (const inst of instances) {
-          knownInstances.set(inst.id, {
+          state.knownInstances.set(inst.id, {
             id: inst.id,
             backend: inst.backend,
             environmentId: inst.environmentId,
@@ -744,226 +805,264 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
           instances,
         };
         const now = Date.now();
-        const prevForcedAt = envSnapshot?.owner === owner ? envSnapshot.forcedAt : 0;
-        envSnapshot = { owner, value: result, loadedAt: now, forcedAt: force ? now : prevForcedAt };
+        const prevForcedAt = state.envSnapshot?.owner === owner ? state.envSnapshot.forcedAt : 0;
+        state.envSnapshot = { owner, value: result, loadedAt: now, forcedAt: force ? now : prevForcedAt };
         return result;
       })
       .finally(() => {
-        if (envInflight === req) envInflight = null;
+        if (state.envInflight === req) state.envInflight = null;
       });
-    envInflight = req;
+    state.envInflight = req;
     return req.promise;
+  };
+
+  const peekEnvironments = () => {
+    const owner = state.resetOnOwnerChange();
+    return state.envSnapshot && state.envSnapshot.owner === owner ? state.envSnapshot.value : null;
+  };
+
+  const readInstanceSettings: InstanceSettingsAdapter["readInstanceSettings"] = async (instanceId, section, options = {}) => {
+    const { force = false, bypassFresh = false, background = false, signal, instance, onHydratedSnapshot } = options;
+    const pair = helpers.getOrCreateEntry(instanceId, section, instance);
+    if (!pair) throw new Error("所选实例暂不可用，请重新检测或明确选择其他实例。");
+    const { key, entry } = pair;
+    const owner = state.currentOwner;
+
+    if (!force && !bypassFresh && entry.value && !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS) {
+      return entry.value;
+    }
+    // 绝不复用已被上一次调用中止的在途请求，避免二次重入（如 HooksSection 初始化选默认实例）复用到 AbortError 死锁在骨架屏。
+    if (entry.request && !entry.request.controller.signal.aborted && (!force || entry.request.force)) {
+      return entry.request.promise;
+    }
+
+    entry.request?.controller.abort();
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+
+    const inst = helpers.resolveFingerprint(instanceId, instance);
+    const reqObj = { force, controller, promise: null as unknown as Promise<InstanceSettingsPayload> };
+    entry.request = reqObj;
+
+    reqObj.promise = client
+      .post(
+        "/api/settings/instance",
+        { instanceId, section, ...(force ? { forceReload: true } : {}) },
+        { signal: controller.signal, resourcePriority: background ? "background" : "foreground" },
+      )
+      .then(raw => {
+        if (
+          controller.signal.aborted ||
+          owner !== state.computeOwner() ||
+          helpers.buildEntryKey(instanceId, section, instance) !== key ||
+          entry.request !== reqObj
+        ) {
+          throw new DOMException("实例设置读取已失效", "AbortError");
+        }
+        const validated = validateInstanceSettingsResponse(raw, instanceId, inst?.backend, section);
+        return helpers.rememberEntry(entry, validated, instance);
+      })
+      .catch(error => {
+        if (entry.request === reqObj && !controller.signal.aborted) {
+          entry.stale = true;
+          entry.blocked = true;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (signal) signal.removeEventListener("abort", onCallerAbort);
+        if (entry.request === reqObj) entry.request = null;
+      });
+
+    // 内存未命中且非强制刷新时，并行启动 60ms IDB 持久快照竞速防闪骨架。
+    if (!force && !entry.value && onHydratedSnapshot && PERSISTED_SECTIONS.has(section)) {
+      reqObj.promise.catch(() => {});
+      const hydrateAbort = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const raced = await Promise.race([
+          helpers.hydratePersisted(instanceId, section, key, entry, owner, hydrateAbort.signal, instance),
+          reqObj.promise.then(
+            () => ({ liveSettled: true as const }),
+            () => ({ liveSettled: true as const }),
+          ),
+          new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), HYDRATE_RACE_MS);
+          }),
+        ]);
+        if (raced && !("liveSettled" in raced) && !controller.signal.aborted) {
+          onHydratedSnapshot(raced);
+        }
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        hydrateAbort.abort();
+      }
+    }
+
+    return reqObj.promise;
   };
 
   return {
     readEnvironments,
-    peekEnvironments: () => {
-      const owner = resetOnOwnerChange();
-      return envSnapshot && envSnapshot.owner === owner ? envSnapshot.value : null;
-    },
+    peekEnvironments,
+    readInstanceSettings,
+  };
+}
 
-    readInstanceSettings: async (instanceId, section, options = {}) => {
-      const { force = false, bypassFresh = false, background = false, signal, instance, onHydratedSnapshot } = options;
-      const pair = getOrCreateEntry(instanceId, section, instance);
-      if (!pair) throw new Error("所选实例暂不可用，请重新检测或明确选择其他实例。");
-      const { key, entry } = pair;
-      const owner = currentOwner;
+function createInstanceAccountMutationActions(
+  client: SettingsHttpClient,
+  state: InstanceAdapterRuntimeState,
+  helpers: InstanceSettingsPersistenceHelper,
+  lifecycle: InstanceSettingsCacheLifecycle,
+) {
+  const runRuntimeAction = async (
+    instanceId: string,
+    operation: "checkUpdate" | "upgrade" | "install",
+    signal?: AbortSignal,
+    override?: InstanceFingerprint | null,
+  ): Promise<InstanceSettingsPayload> => {
+    lifecycle.abortInstanceSettingsRead(instanceId, "general", override);
+    const raw = await client.post("/api/settings/instance", { instanceId, section: "general", operation }, { signal });
+    const inst = helpers.resolveFingerprint(instanceId, override);
+    const validated = validateInstanceSettingsResponse(raw, instanceId, inst?.backend, "general");
+    if (operation === "install" && (validated.installResult?.installed === true || validated.runtime?.installed === true)) {
+      helpers.removePersisted(instanceId, "general", override);
+      lifecycle.invalidateInstanceSettings(instanceId);
+      state.envSnapshot = null;
+    }
+    return lifecycle.storeInstanceSettings(instanceId, "general", validated, override);
+  };
 
-      if (!force && !bypassFresh && entry.value && !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS) {
-        return entry.value;
-      }
-      // 绝不复用已被上一次调用中止的在途请求，避免二次重入（如 HooksSection 初始化选默认实例）复用到 AbortError 死锁在骨架屏。
-      if (entry.request && !entry.request.controller.signal.aborted && (!force || entry.request.force)) {
-        return entry.request.promise;
-      }
+  const saveInstanceSettings: InstanceSettingsAdapter["saveInstanceSettings"] = async (input, signal) => {
+    lifecycle.invalidateInstanceSettings(input.instanceId);
+    const raw = await client.post(
+      "/api/settings/instance",
+      {
+        instanceId: input.instanceId,
+        section: input.section,
+        operation: "save",
+        settings: input.settings,
+        expectedRevision: input.expectedRevision,
+        expectedPreferenceRevision: input.expectedPreferenceRevision,
+      },
+      { signal },
+    );
+    const inst = helpers.resolveFingerprint(input.instanceId, input.instance);
+    const validated = validateInstanceSettingsResponse(raw, input.instanceId, inst?.backend, input.section);
+    return lifecycle.storeInstanceSettings(input.instanceId, input.section, validated, input.instance);
+  };
 
-      entry.request?.controller.abort();
-      const controller = new AbortController();
-      const onCallerAbort = () => controller.abort();
-      if (signal) {
-        if (signal.aborted) controller.abort();
-        else signal.addEventListener("abort", onCallerAbort, { once: true });
-      }
-
-      const inst = resolveFingerprint(instanceId, instance);
-      const reqObj = { force, controller, promise: null as unknown as Promise<InstanceSettingsPayload> };
-      entry.request = reqObj;
-
-      reqObj.promise = client
-        .post(
-          "/api/settings/instance",
-          { instanceId, section, ...(force ? { forceReload: true } : {}) },
-          { signal: controller.signal, resourcePriority: background ? "background" : "foreground" },
-        )
-        .then(raw => {
-          if (controller.signal.aborted || owner !== computeOwner() || buildEntryKey(instanceId, section, instance) !== key || entry.request !== reqObj) {
-            throw new DOMException("实例设置读取已失效", "AbortError");
-          }
-          const validated = validateInstanceSettingsResponse(raw, instanceId, inst?.backend, section);
-          return rememberEntry(entry, validated, instance);
-        })
-        .catch(error => {
-          if (entry.request === reqObj && !controller.signal.aborted) {
-            entry.stale = true;
-            entry.blocked = true;
-          }
-          throw error;
-        })
-        .finally(() => {
-          if (signal) signal.removeEventListener("abort", onCallerAbort);
-          if (entry.request === reqObj) entry.request = null;
-        });
-
-      // 内存未命中且非强制刷新时，并行启动 60ms IDB 持久快照竞速防闪骨架。
-      if (!force && !entry.value && onHydratedSnapshot && PERSISTED_SECTIONS.has(section)) {
-        reqObj.promise.catch(() => {});
-        const hydrateAbort = new AbortController();
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          const raced = await Promise.race([
-            hydratePersisted(instanceId, section, key, entry, owner, hydrateAbort.signal, instance),
-            reqObj.promise.then(
-              () => ({ liveSettled: true as const }),
-              () => ({ liveSettled: true as const }),
-            ),
-            new Promise<null>(resolve => {
-              timer = setTimeout(() => resolve(null), HYDRATE_RACE_MS);
-            }),
-          ]);
-          if (raced && !("liveSettled" in raced) && !controller.signal.aborted) {
-            onHydratedSnapshot(raced);
-          }
-        } finally {
-          if (timer !== null) clearTimeout(timer);
-          hydrateAbort.abort();
-        }
-      }
-
-      return reqObj.promise;
-    },
-
-    saveInstanceSettings: async (input, signal) => {
-      invalidateInstanceSettings(input.instanceId);
-      const raw = await client.post(
-        "/api/settings/instance",
-        {
-          instanceId: input.instanceId,
-          section: input.section,
-          operation: "save",
-          settings: input.settings,
-          expectedRevision: input.expectedRevision,
-          expectedPreferenceRevision: input.expectedPreferenceRevision,
-        },
-        { signal },
-      );
-      const inst = resolveFingerprint(input.instanceId, input.instance);
-      const validated = validateInstanceSettingsResponse(raw, input.instanceId, inst?.backend, input.section);
-      return storeInstanceSettings(input.instanceId, input.section, validated, input.instance);
-    },
-
-    resetInstanceMemories: async (input, signal) => {
-      invalidateInstanceSettings(input.instanceId);
-      const raw = await client.post(
-        "/api/settings/instance",
-        {
-          instanceId: input.instanceId,
-          section: "general",
-          operation: "resetMemories",
-          expectedRevision: input.expectedRevision,
-          expectedPreferenceRevision: input.expectedPreferenceRevision,
-        },
-        { signal },
-      );
-      const inst = resolveFingerprint(input.instanceId, input.instance);
-      const validated = validateInstanceSettingsResponse(raw, input.instanceId, inst?.backend, "general");
-      return storeInstanceSettings(input.instanceId, "general", validated, input.instance);
-    },
-
-    checkInstanceUpdate: (instanceId, signal, instance) => runRuntimeAction(instanceId, "checkUpdate", signal, instance),
-    upgradeInstance: (instanceId, signal, instance) => runRuntimeAction(instanceId, "upgrade", signal, instance),
-    installInstance: (instanceId, signal, instance) => runRuntimeAction(instanceId, "install", signal, instance),
-
-    loginInstance: async (instanceId, options = {}, signal) => {
-      const payload: Record<string, unknown> = {
-        instanceId,
+  const resetInstanceMemories: InstanceSettingsAdapter["resetInstanceMemories"] = async (input, signal) => {
+    lifecycle.invalidateInstanceSettings(input.instanceId);
+    const raw = await client.post(
+      "/api/settings/instance",
+      {
+        instanceId: input.instanceId,
         section: "general",
-        operation: "login",
-        ...(options.confirmOnboarding ? { confirmOnboarding: true } : {}),
-      };
-      const raw = await client.post("/api/settings/instance", payload, { signal });
-      return asRecord(raw) as unknown as InstanceSettingsPayload;
-    },
+        operation: "resetMemories",
+        expectedRevision: input.expectedRevision,
+        expectedPreferenceRevision: input.expectedPreferenceRevision,
+      },
+      { signal },
+    );
+    const inst = helpers.resolveFingerprint(input.instanceId, input.instance);
+    const validated = validateInstanceSettingsResponse(raw, input.instanceId, inst?.backend, "general");
+    return lifecycle.storeInstanceSettings(input.instanceId, "general", validated, input.instance);
+  };
 
-    logoutInstance: async (instanceId, signal) => {
-      const raw = await client.post("/api/settings/instance", { instanceId, section: "general", operation: "logout" }, { signal });
-      // 无论后续刷新是否失败，立即彻底清除内存与 IDB 持久快照，防止闪现已退出账号的邮箱。
-      purgeInstanceSettings(instanceId, "general");
-      invalidateInstanceSettings(instanceId);
-      return asRecord(raw) as unknown as InstanceSettingsPayload;
-    },
+  const loginInstance: InstanceSettingsAdapter["loginInstance"] = async (instanceId, options = {}, signal) => {
+    const payload: Record<string, unknown> = {
+      instanceId,
+      section: "general",
+      operation: "login",
+      ...(options.confirmOnboarding ? { confirmOnboarding: true } : {}),
+    };
+    const raw = await client.post("/api/settings/instance", payload, { signal });
+    return asRecord(raw) as unknown as InstanceSettingsPayload;
+  };
 
-    readInstanceApiSettings: async (instanceId, signal) => {
-      const raw = await client.post("/api/settings/instance-api", { instanceId, operation: "read" }, { signal });
-      return normalizeInstanceApiReadResult(raw);
-    },
+  const logoutInstance: InstanceSettingsAdapter["logoutInstance"] = async (instanceId, signal) => {
+    const raw = await client.post("/api/settings/instance", { instanceId, section: "general", operation: "logout" }, { signal });
+    // 无论后续刷新是否失败，立即彻底清除内存与 IDB 持久快照，防止闪现已退出账号的邮箱。
+    lifecycle.purgeInstanceSettings(instanceId, "general");
+    lifecycle.invalidateInstanceSettings(instanceId);
+    return asRecord(raw) as unknown as InstanceSettingsPayload;
+  };
 
-    fetchInstanceApiModels: async (input, signal) => {
-      const raw = await client.post(
-        "/api/settings/instance-api",
-        {
-          instanceId: input.instanceId,
-          operation: "fetchModels",
-          url: input.url,
-          key: input.key,
-          ...(input.authMode ? { authMode: input.authMode } : {}),
-        },
-        { signal },
-      );
-      return normalizeInstanceApiModelsFetchResult(raw);
-    },
+  return {
+    saveInstanceSettings,
+    resetInstanceMemories,
+    checkInstanceUpdate: (instanceId: string, signal?: AbortSignal, instance?: InstanceFingerprint | null) =>
+      runRuntimeAction(instanceId, "checkUpdate", signal, instance),
+    upgradeInstance: (instanceId: string, signal?: AbortSignal, instance?: InstanceFingerprint | null) =>
+      runRuntimeAction(instanceId, "upgrade", signal, instance),
+    installInstance: (instanceId: string, signal?: AbortSignal, instance?: InstanceFingerprint | null) =>
+      runRuntimeAction(instanceId, "install", signal, instance),
+    loginInstance,
+    logoutInstance,
+  };
+}
 
-    saveInstanceApiSettings: async (input, signal) => {
-      const raw = await client.post(
-        "/api/settings/instance-api",
-        {
-          instanceId: input.instanceId,
-          operation: "save",
-          expectedRevision: input.expectedRevision,
-          expectedPreferenceRevision: input.expectedPreferenceRevision,
-          ...input.payload,
-        },
-        { signal },
-      );
-      invalidateInstanceSettings(input.instanceId);
-      return raw;
-    },
+function createInstanceApiModelActions(client: SettingsHttpClient, lifecycle: InstanceSettingsCacheLifecycle) {
+  const readInstanceApiSettings: InstanceSettingsAdapter["readInstanceApiSettings"] = async (instanceId, signal) => {
+    const raw = await client.post("/api/settings/instance-api", { instanceId, operation: "read" }, { signal });
+    return normalizeInstanceApiReadResult(raw);
+  };
 
-    getInstanceSettingsIdentity: (instanceId, section, instance) => buildEntryKey(instanceId, section, instance),
+  const fetchInstanceApiModels: InstanceSettingsAdapter["fetchInstanceApiModels"] = async (input, signal) => {
+    const raw = await client.post(
+      "/api/settings/instance-api",
+      {
+        instanceId: input.instanceId,
+        operation: "fetchModels",
+        url: input.url,
+        key: input.key,
+        ...(input.authMode ? { authMode: input.authMode } : {}),
+      },
+      { signal },
+    );
+    return normalizeInstanceApiModelsFetchResult(raw);
+  };
 
-    peekInstanceSettings: (instanceId, section, instance) => {
-      const key = buildEntryKey(instanceId, section, instance);
-      const entry = key ? entries.get(key) : null;
-      if (!entry?.value) return null;
-      return {
-        value: entry.value,
-        blocked: entry.blocked,
-        fresh: !entry.stale && Date.now() - entry.loadedAt < SETTINGS_FRESH_MS,
-      };
-    },
+  const saveInstanceApiSettings: InstanceSettingsAdapter["saveInstanceApiSettings"] = async (input, signal) => {
+    const raw = await client.post(
+      "/api/settings/instance-api",
+      {
+        instanceId: input.instanceId,
+        operation: "save",
+        expectedRevision: input.expectedRevision,
+        expectedPreferenceRevision: input.expectedPreferenceRevision,
+        ...input.payload,
+      },
+      { signal },
+    );
+    lifecycle.invalidateInstanceSettings(input.instanceId);
+    return raw;
+  };
 
-    storeInstanceSettings,
-    invalidateInstanceSettings,
-    handleSharedSettingsChange,
-    purgeInstanceSettings,
-    abortInstanceSettingsRead,
+  return {
+    readInstanceApiSettings,
+    fetchInstanceApiModels,
+    saveInstanceApiSettings,
+  };
+}
 
-    clearAllCaches: () => {
-      for (const entry of entries.values()) {
-        entry.request?.controller.abort();
-      }
-      entries.clear();
-      envSnapshot = null;
-      envInflight = null;
-    },
+export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: InstanceCacheOwnerContext = {}): InstanceSettingsAdapter {
+  const state = createInstanceAdapterRuntimeState(ctx);
+  const helpers = createInstanceSettingsPersistenceHelper(ctx, state);
+  const lifecycle = createInstanceSettingsCacheLifecycle(ctx, state, helpers);
+  const readActions = createInstanceSettingsReadActions(client, state, helpers);
+  const mutationActions = createInstanceAccountMutationActions(client, state, helpers, lifecycle);
+  const apiActions = createInstanceApiModelActions(client, lifecycle);
+
+  return {
+    ...readActions,
+    ...mutationActions,
+    ...apiActions,
+    ...lifecycle,
   };
 }
