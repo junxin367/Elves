@@ -44,6 +44,9 @@ const LOGIN_WATCH_TTL: Duration = Duration::from_secs(300);
 /// ACP 返回订阅等级变化（无邮箱）触发后台 TUI 邮箱核对的防抖周期（成功确认 5 分钟，瞬时失败 30 秒退避）。
 const TIER_CHANGE_REPROBE_COOLDOWN: Duration = Duration::from_secs(300);
 const TIER_CHANGE_REPROBE_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+/// AGY-019：真 `cli_incomplete`（`agy usage --json` 退出码 0 返回合法 JSON 但分组为空或损坏）
+/// 触发 ConPTY TUI 兜底的独立冷却周期（5 分钟），严禁随 15s 失败重试高频拉起 ConPTY TUI。
+const CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
@@ -79,6 +82,8 @@ pub(super) struct CachedQuotaUsage {
     /// 记录当前 CLI 版本实测不支持 `agy login --status`（`< 1.5.28`），避免反复冷启失败子进程；
     /// CLI 配置变化或 `agy update` 成功后自动清零重新探测。
     pub(super) cli_login_status_unsupported: bool,
+    /// AGY-019：记录本实例最近一次因真 `cli_incomplete` 尝试 TUI 兜底的时刻，用于 300s 独立退避。
+    pub(super) cli_incomplete_tui_fallback_at: Option<Instant>,
 }
 
 pub(super) struct CachedLocalQuotaMetrics {
@@ -385,6 +390,7 @@ impl Antigravity {
             entry.checked = None;
             entry.failure = Value::Null;
             entry.tier_probe = None;
+            entry.cli_incomplete_tui_fallback_at = None;
         }
         self.auth_failure_cooldowns.lock().await.remove(instance_id);
     }
@@ -709,6 +715,7 @@ impl Antigravity {
                     tier_probe: None,
                     cli_usage_unsupported: false,
                     cli_login_status_unsupported: true,
+                    cli_incomplete_tui_fallback_at: None,
                 },
             );
         }
@@ -841,6 +848,7 @@ impl Antigravity {
                 entry.retained = None;
                 entry.failure = Value::Null;
                 entry.tier_probe = None;
+                entry.cli_incomplete_tui_fallback_at = None;
             }
         }
         self.local_quota_cache.lock().await.remove(&instance);
@@ -999,6 +1007,7 @@ impl Antigravity {
                             tier_probe: Some((scope.clone(), now)),
                             cli_usage_unsupported: false,
                             cli_login_status_unsupported: false,
+                            cli_incomplete_tui_fallback_at: None,
                         },
                     );
                 }
@@ -1093,8 +1102,23 @@ impl Antigravity {
             crate::cache::hit(crate::cache::Kind::AntigravityQuota);
             return previous;
         }
-        let (tier_probe, cli_usage_unsupported, cli_login_status_unsupported, version_epoch) =
-            self.load_quota_probe_cache_state(&instance, config).await;
+        let (
+            tier_probe,
+            cli_usage_unsupported,
+            cli_login_status_unsupported,
+            cli_incomplete_tui_fallback,
+            version_epoch,
+        ) = self
+            .load_quota_probe_cache_state(&instance, config, scope)
+            .await;
+        let has_usable_cache = previous.is_object()
+            || self
+                .quota_snapshots
+                .get(
+                    &crate::quota_snapshot::binding("antigravity", config),
+                    scope,
+                )
+                .is_object();
         let mut session = QuotaProbeSession {
             config,
             instance,
@@ -1102,6 +1126,8 @@ impl Antigravity {
             tier_probe,
             cli_usage_unsupported,
             cli_login_status_unsupported,
+            cli_incomplete_tui_fallback,
+            has_usable_cache,
             tui_email_verified: false,
             failure: Value::Null,
             retain_on_error: true,
@@ -1224,7 +1250,14 @@ impl Antigravity {
         &self,
         instance: &str,
         config: &EnvConfig,
-    ) -> (Option<(String, Instant)>, bool, bool, u64) {
+        scope: &str,
+    ) -> (
+        Option<(String, Instant)>,
+        bool,
+        bool,
+        Option<(String, Instant)>,
+        u64,
+    ) {
         let cache = self.quota_usage_cache.lock().await;
         let epoch = self
             .quota_version_epoch
@@ -1233,14 +1266,19 @@ impl Antigravity {
             .get(instance)
             .filter(|entry| entry.config == *config)
             .map(|entry| {
+                let tui_fallback = (entry.scope == scope)
+                    .then_some(entry.cli_incomplete_tui_fallback_at)
+                    .flatten()
+                    .map(|at| (entry.scope.clone(), at));
                 (
                     entry.tier_probe.clone(),
                     entry.cli_usage_unsupported,
                     entry.cli_login_status_unsupported,
+                    tui_fallback,
                 )
             })
-            .unwrap_or((None, false, false));
-        (state.0, state.1, state.2, epoch)
+            .unwrap_or((None, false, false, None));
+        (state.0, state.1, state.2, state.3, epoch)
     }
 
     /// 1.5.28+ 优化（用户要求 2026-12-10）：当需要核验邮箱/登录态（首次、超 24h、强刷或已登出重探）
@@ -1473,6 +1511,22 @@ impl Antigravity {
             _ => unreachable!(),
         };
         session.expected = next_expected;
+        // 用户要求（AGY-019）：真 `cli_incomplete`（CLI 退出码 0 返回合法 JSON 但分组为空或残缺）严禁随 15s 重试高频拉起 ConPTY TUI；
+        // 按当前已确认 `session.expected` 绑定 300s 独立冷却，仅首次遇到或距上次 TUI 兜底尝试已满 300s 时允许尝试 1 次，
+        // 冷却期内无论有无旧缓存一律跳过 TUI（防止无缓存账号落入 15s ConPTY 风暴）并记录诊断日志。
+        if reason == "cli_incomplete" {
+            let now = Instant::now();
+            let scoped_last = session
+                .cli_incomplete_tui_fallback
+                .as_ref()
+                .filter(|(s, _)| s == &session.expected)
+                .map(|(_, at)| *at);
+            if !allow_cli_incomplete_tui_fallback(scoped_last, now) {
+                record_cli_incomplete_tui_fallback_skipped(session, scoped_last, now);
+                return Some(Value::Null);
+            }
+            session.cli_incomplete_tui_fallback = Some((session.expected.clone(), now));
+        }
         let (trigger_event, success_event, fail_event, primary_err_key) = match secondary {
             QuotaChannel::Tui => (
                 "antigravity.quota_tui_fallback_triggered",
@@ -1650,7 +1704,7 @@ impl Antigravity {
         };
         let mut cache = self.quota_usage_cache.lock().await;
         // 刷新在途期间若发生 `agy update -> invalidate_version_caches`，单调 epoch 会推进，
-        // 此时丢弃本次基于旧 CLI 进程产生的 `cli_usage_unsupported`，避免升级后被永久锁回 TUI 路径。
+        // 此时丢弃本次基于旧 CLI 进程产生的版本不支持标记与 cli_incomplete 300s 冷却，避免升级后锁死新版 CLI。
         let epoch_changed = self
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1665,6 +1719,14 @@ impl Antigravity {
         } else {
             session.cli_login_status_unsupported
         };
+        let effective_cli_incomplete_tui_at = if epoch_changed {
+            None
+        } else {
+            session
+                .cli_incomplete_tui_fallback
+                .filter(|(s, _)| s == &session.expected)
+                .map(|(_, at)| at)
+        };
         cache.insert(
             session.instance,
             CachedQuotaUsage {
@@ -1676,6 +1738,7 @@ impl Antigravity {
                 tier_probe: session.tier_probe,
                 cli_usage_unsupported: effective_cli_unsupported,
                 cli_login_status_unsupported: effective_login_status_unsupported,
+                cli_incomplete_tui_fallback_at: effective_cli_incomplete_tui_at,
             },
         );
         retained
@@ -2652,9 +2715,41 @@ struct QuotaProbeSession<'a> {
     tier_probe: Option<(String, Instant)>,
     cli_usage_unsupported: bool,
     cli_login_status_unsupported: bool,
+    cli_incomplete_tui_fallback: Option<(String, Instant)>,
+    has_usable_cache: bool,
     tui_email_verified: bool,
     failure: Value,
     retain_on_error: bool,
+}
+
+/// AGY-019：判断真 `cli_incomplete` 是否允许触发 ConPTY TUI 兜底：
+/// 仅当尚无兜底记录或距上次尝试已满 300s 时允许尝试 1 次，300s 冷却期内一律跳过。
+fn allow_cli_incomplete_tui_fallback(last_tui_fallback_at: Option<Instant>, now: Instant) -> bool {
+    last_tui_fallback_at
+        .is_none_or(|at| now.saturating_duration_since(at) >= CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN)
+}
+
+fn record_cli_incomplete_tui_fallback_skipped(
+    session: &QuotaProbeSession<'_>,
+    last_tui_fallback_at: Option<Instant>,
+    now: Instant,
+) {
+    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+    let remaining_ms = last_tui_fallback_at
+        .and_then(|at| {
+            CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN.checked_sub(now.saturating_duration_since(at))
+        })
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "antigravity.quota_tui_fallback_skipped",
+        json!({
+            "instanceId": session.instance,
+            "reason": "cli_incomplete",
+            "hasUsableCache": session.has_usable_cache,
+            "cooldownRemainingMs": remaining_ms,
+        }),
+    );
 }
 
 /// 统一记录备选额度通道的不完整/失败降级状态、诊断日志与失败回执（零文案与行为变更）。
@@ -3716,20 +3811,10 @@ fn local_quota_retry_after_ms(cached: &CachedLocalQuotaMetrics) -> Option<u64> {
 }
 
 fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Duration {
+    // 用户要求 5h/7d 窗口首次跨过 `resetsAt` 时立即强制更新（由 `usage_requires_immediate_reset_refresh`
+    // 单次触发）；经用户确认 AGY-019 调整，Antigravity 多分组健康缓存单次重探后恢复 60s 稳态冷却，
+    // 禁止因闲置分组持续返回旧 `resetsAt` 将健康缓存压回 15s 重试循环（Claude 单层快照仍维持原 15s/5s）。
     if cached.failure.is_null() {
-        // 用户要求 5h/7d 窗口到期后立即强制更新数据；若上游短暂延迟仍返回旧周期快照，
-        // 将自动重试冷却由 60 秒缩短为 15 秒（手动展开 5 秒），避免进度条长时间滞后。
-        if cached
-            .retained
-            .as_ref()
-            .is_some_and(|usage| crate::quota_snapshot::usage_has_expired_window(usage, now_ms()))
-        {
-            return if manual_refresh {
-                MANUAL_FAILURE_RETRY
-            } else {
-                FAILURE_RETRY
-            };
-        }
         return USAGE_REFRESH;
     }
     if manual_refresh {

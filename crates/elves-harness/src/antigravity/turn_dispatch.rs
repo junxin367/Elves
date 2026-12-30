@@ -338,6 +338,8 @@ impl Antigravity {
             last_turn_outcome: encode_cached_outcome(Value::Null),
             confirmed_input_steps: BTreeMap::new(),
             pending_steering_records: BTreeMap::new(),
+            last_stream_checkpoint_at_ms: 0,
+            stream_checkpoint_agent_bytes: 0,
             turns: SharedTurns::default(),
         }
     }
@@ -3386,6 +3388,8 @@ impl Antigravity {
             )),
             confirmed_input_steps: BTreeMap::new(),
             pending_steering_records: BTreeMap::new(),
+            last_stream_checkpoint_at_ms: 0,
+            stream_checkpoint_agent_bytes: 0,
             turns: inherited_turns.into(),
         };
         BuiltForkedConversation {

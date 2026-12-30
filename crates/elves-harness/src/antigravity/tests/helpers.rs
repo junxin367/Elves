@@ -106,6 +106,8 @@ pub(in crate::antigravity) fn test_conversation(
         last_turn_outcome: Value::Null,
         confirmed_input_steps: BTreeMap::new(),
         pending_steering_records: BTreeMap::new(),
+        last_stream_checkpoint_at_ms: 0,
+        stream_checkpoint_agent_bytes: 0,
         turns: Vec::new().into(),
     }
 }

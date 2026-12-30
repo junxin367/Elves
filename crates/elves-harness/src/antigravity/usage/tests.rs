@@ -215,6 +215,7 @@ async fn insert_usage_cache(
             tier_probe: None,
             cli_usage_unsupported: false,
             cli_login_status_unsupported: false,
+            cli_incomplete_tui_fallback_at: None,
         },
     );
 }
@@ -1149,6 +1150,7 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
         tier_probe: None,
         cli_usage_unsupported: false,
         cli_login_status_unsupported: false,
+        cli_incomplete_tui_fallback_at: None,
     };
     let healthy = entry(Duration::from_secs(20), Value::Null);
     assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", false).0);
@@ -1226,7 +1228,7 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
     };
     assert!(
         !cached_quota_usage(Some(&crossed_entry), &cfg, "s1", false).0,
-        "AGY 窗口在上次查询（20s 前）后刚跨过重置时刻，须立即绕过 60s 冷却强制刷新"
+        "AGY 窗口在上次查询（20s 前）后刚跨过重置时刻，须立即绕过 60s 冷却触发 1 次强制刷新"
     );
     let still_expired_entry = CachedQuotaUsage {
         retained: Some(expired_agy.clone()),
@@ -1234,15 +1236,48 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
     };
     assert!(
         cached_quota_usage(Some(&still_expired_entry), &cfg, "s1", false).0,
-        "上次查询时窗口已过期且距今仅 1s，应处于 15s 短重试冷却内避免高频轰炸 CLI"
+        "跨过 resetsAt 刷新完成后仅过 1s，应命中 60s 正常缓存"
     );
-    let retry_ready_entry = CachedQuotaUsage {
-        retained: Some(expired_agy.clone()),
+    // AGY-019：跨过 resetsAt 触发 1 次即时重探后，即使上游闲置分组仍原样返回旧 resetsAt（now - 20s），
+    // 16s 后必须仍命中 60s 正常缓存而非落入 15s 重试循环，且 retryAfterMs 反映 60s 周期。
+    let refreshed_with_stale_idle_reset = json!({
+        "source": "antigravity-native-usage",
+        "observedAtMs": now - 16_000,
+        "groups": [
+            {
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 25.0, "resetsAt": now + 3600_000},
+                "sevenDay": {"usedPercentage": 10.0, "resetsAt": now + 5 * 86_400_000}
+            },
+            {
+                "id": "idle-model",
+                "fiveHour": {"usedPercentage": 0.0, "resetsAt": now - 20_000}
+            }
+        ]
+    });
+    let after_single_reprobe = CachedQuotaUsage {
+        retained: Some(refreshed_with_stale_idle_reset.clone()),
         ..entry(Duration::from_secs(16), Value::Null)
     };
     assert!(
-        !cached_quota_usage(Some(&retry_ready_entry), &cfg, "s1", false).0,
-        "持续过期超过 15s 后须自动重拉而非干等 60s"
+        cached_quota_usage(Some(&after_single_reprobe), &cfg, "s1", false).0,
+        "闲置分组已重探 1 次后仍返回旧 resetsAt 时，16s 后必须命中 60s 缓存，禁止触发 15s 重试循环"
+    );
+    assert!(
+        cached_quota_usage(Some(&after_single_reprobe), &cfg, "s1", true).0,
+        "健康多分组缓存（含已到期闲置分组）不受手动展开影响，维持 60s 周期"
+    );
+    assert_eq!(
+        quota_cache_cooldown(&after_single_reprobe, false),
+        USAGE_REFRESH
+    );
+    let after_60s = CachedQuotaUsage {
+        retained: Some(refreshed_with_stale_idle_reset),
+        ..entry(Duration::from_secs(61), Value::Null)
+    };
+    assert!(
+        !cached_quota_usage(Some(&after_60s), &cfg, "s1", false).0,
+        "满 60s 后按正常周期刷新"
     );
     let unauth_expired_entry = CachedQuotaUsage {
         retained: Some(expired_agy),
@@ -2216,7 +2251,7 @@ if ($mode -eq 'unauth') {
   if ($mode -eq 'error') { [Console]::WriteLine('Statusline Error'); return }
   $email = if ($mode -eq 'unauth') { '' } else { 'fallback@example.test' }
   $quota = if ($mode -eq 'incomplete') {
-    @{ 'gemini-5h' = @{ remaining_fraction = 0.8; reset_time = '1970-01-01T00:00:00Z' } }
+    @{ 'ai-credits' = @{ remaining_amount = 42 } }
   } else {
     @{
       'gemini-5h' = @{ remaining_fraction = 0.6; reset_time = '1970-01-01T00:00:00Z' }
@@ -2304,7 +2339,7 @@ if ($mode -eq 'unauth') {
         "TUI 必须禁用自动更新"
     );
 
-    // 1b. TUI 返回不完整额度（缺少 gemini-weekly）时，同样回退 `agy usage --json` 兜底成功。
+    // 1b. TUI 返回不完整额度（仅有非 5h/7d 的 ai-credits、无合法窗口分组）时，同样回退 `agy usage --json` 兜底成功。
     set_tui("incomplete");
     set_p("ok");
     let incomplete_fallback = expire_and_refresh_usage(&service, &cfg, 100).await;
@@ -3525,6 +3560,7 @@ async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe(
             tier_probe: Some(("s1".to_owned(), Instant::now())),
             cli_usage_unsupported: true,
             cli_login_status_unsupported: true,
+            cli_incomplete_tui_fallback_at: None,
         },
     );
     let token1 = service.begin_login_watch(&inst).await;
@@ -3885,5 +3921,475 @@ async fn remember_quota_login_with_email_atomically_persists_email_and_tier() {
             .is_none(),
         "已提供 known_email 时不应误判缺邮箱而排队强探 TUI"
     );
+    service.release().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn agy_019_idle_expired_and_single_window_groups_complete_via_cli_without_tui_fallback_and_hit_60s_cache()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_app_storage_user(root, "agy019@example.test");
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: None,
+            usage_handler: FakeUsageHandler::Script {
+                log_line: ">>\"%~dp0usage-calls.txt\" echo usage",
+            },
+            tui_log_line: Some(">>\"%~dp0tui-starts.txt\" echo tui"),
+            tui_script: "fake-tui.ps1",
+        },
+    );
+    write_fake_acp_fixed(root, "g1-ultra", "Google AI Ultra");
+    write_fake_usage_script(root, "");
+    write_fake_tui_script(
+        root,
+        "fake-tui.ps1",
+        &fixed_tui_publish_body("agy019@example.test", 0.9, 0.9),
+        120,
+        true,
+    );
+
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
+    let service = Antigravity::open_for_test(root).unwrap();
+
+    // 1. 首次走 TUI 确认邮箱并建立基线缓存（10% 已用）。
+    let initial = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert!(initial["cacheStatus"]["error"].is_null());
+    assert_five_hour_pct(&initial, 10.0);
+    let tui_starts_after_init = count_file_lines(root, "tui-starts.txt");
+    let tui_calls_after_init = count_file_lines(root, "calls.txt");
+    assert_eq!(tui_starts_after_init, 1);
+    assert_eq!(tui_calls_after_init, 1);
+
+    // 2. CLI 返回 3 个分组：2 个活跃分组更新百分比（35% 与 60%），1 个闲置单窗口分组 fiveHour.resetsAt 已过期。
+    let now_utc = chrono::Utc::now();
+    let expired_idle_reset = (now_utc - chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let three_groups = cli_usage_doc(
+        vec![
+            cli_usage_group(
+                "Gemini Models",
+                None,
+                vec![
+                    cli_usage_bucket(
+                        "gemini-5h",
+                        "5h",
+                        0.65,
+                        &future_rfc3339(now_utc, chrono::Duration::hours(3)),
+                    ),
+                    cli_usage_bucket(
+                        "gemini-weekly",
+                        "weekly",
+                        0.80,
+                        &future_rfc3339(now_utc, chrono::Duration::days(5)),
+                    ),
+                ],
+            ),
+            cli_usage_group(
+                "Claude and GPT models",
+                None,
+                vec![
+                    cli_usage_bucket(
+                        "3p-5h",
+                        "5h",
+                        0.40,
+                        &future_rfc3339(now_utc, chrono::Duration::hours(2)),
+                    ),
+                    cli_usage_bucket(
+                        "3p-weekly",
+                        "weekly",
+                        0.55,
+                        &future_rfc3339(now_utc, chrono::Duration::days(4)),
+                    ),
+                ],
+            ),
+            cli_usage_group(
+                "Idle Single Window",
+                None,
+                vec![cli_usage_bucket("idle-5h", "5h", 1.0, &expired_idle_reset)],
+            ),
+        ],
+        Some(""),
+    );
+    std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
+    std::fs::write(root.join("usage-reply.json"), three_groups.to_string()).unwrap();
+
+    let refreshed = expire_and_refresh_usage(&service, &cfg, 100).await;
+    assert_eq!(refreshed["refreshing"], false);
+    assert!(
+        refreshed["cacheStatus"]["error"].is_null(),
+        "含已到期闲置分组与单窗口分组的合法 CLI JSON 不得报 incomplete 错误: {refreshed}"
+    );
+    assert_five_hour_pct(&refreshed, 35.0);
+    let groups = refreshed["usage"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3, "全部 3 个分组都应保留在发布快照中");
+    let third_party = groups.iter().find(|g| g["id"] == "thirdParty").unwrap();
+    assert!((third_party["fiveHour"]["usedPercentage"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+    assert_eq!(
+        count_file_lines(root, "usage-calls.txt"),
+        1,
+        "应直接经 agy usage --json 主通道完成刷新"
+    );
+    assert_eq!(
+        count_file_lines(root, "tui-starts.txt"),
+        tui_starts_after_init,
+        "含已到期闲置分组时 TUI 启动增量必须为 0"
+    );
+    assert_eq!(
+        count_file_lines(root, "calls.txt"),
+        tui_calls_after_init,
+        "含已到期闲置分组时 TUI /usage 触发增量必须为 0"
+    );
+
+    // 3. 推进 16s（大于 15s FAILURE_RETRY 但小于 60s USAGE_REFRESH）：必须命中 60s 缓存，不再重探！
+    set_usage_cache_checked(&service, &cfg, Instant::now() - Duration::from_secs(16)).await;
+    let cached_after_16s = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_after_16s["refreshing"], false,
+        "已刷新后闲置分组仍携带旧 resetsAt，16s 后必须直接命中 60s 缓存而非触发 15s 循环: {cached_after_16s}"
+    );
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 1);
+    assert_eq!(count_file_lines(root, "calls.txt"), tui_calls_after_init);
+    assert!(
+        cached_after_16s["cacheStatus"]["retryAfterMs"]
+            .as_u64()
+            .is_some_and(|ms| ms > 30_000 && ms <= 46_000),
+        "retryAfterMs 应反映 60s 正常刷新周期而非 15s 短重试: {cached_after_16s}"
+    );
+
+    // 4. 模拟另一窗口刚刚跨过重置点（checked=20s前，resetsAt=2s前）：触发 1 次即时重探；
+    //    重探完成后即便上游仍返回旧 resetsAt，16s 后立刻回到 60s 缓存命中。
+    let just_crossed_reset = (chrono::Utc::now() - chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let mut cache = service.quota_usage_cache.lock().await;
+        let entry = cache.get_mut(&cfg.instance_id()).unwrap();
+        entry.checked = Some(Instant::now() - Duration::from_secs(20));
+        if let Some(retained) = entry.retained.as_mut() {
+            retained["observedAtMs"] = json!(now_ms().saturating_sub(25_000));
+            if let Some(arr) = retained["groups"].as_array_mut() {
+                arr[2]["fiveHour"]["resetsAt"] = json!(just_crossed_reset);
+            }
+        }
+    }
+    let crossed_kick = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        crossed_kick["refreshing"], true,
+        "首次跨过重置点必须触发 1 次即时重探"
+    );
+    let after_crossed = wait_usage_settled(&service, &cfg, 100).await;
+    assert!(after_crossed["cacheStatus"]["error"].is_null());
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 2);
+    assert_eq!(count_file_lines(root, "calls.txt"), tui_calls_after_init);
+
+    set_usage_cache_checked(&service, &cfg, Instant::now() - Duration::from_secs(16)).await;
+    let steady_again = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        steady_again["refreshing"], false,
+        "跨重置点单次重探后即使闲置分组仍返回旧 resetsAt，16s 后必须直接命中 60s 缓存"
+    );
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 2);
+    assert_eq!(count_file_lines(root, "calls.txt"), tui_calls_after_init);
+
+    // 5. 重启服务后，持久化快照含已到期闲置分组与单窗口分组必须 100% 通过 validate_storage 加载。
+    service.release().await;
+    let restarted = Antigravity::open_for_test(root).unwrap();
+    let loaded = restarted
+        .subscription_usage(cfg.clone(), false, false, false)
+        .await
+        .unwrap();
+    assert!(
+        loaded["cacheStatus"]["error"].is_null(),
+        "重启加载含已到期闲置分组的快照不得报 storage_failed: {loaded}"
+    );
+    assert_eq!(loaded["usage"]["groups"].as_array().unwrap().len(), 3);
+    assert_five_hour_pct(&loaded, 35.0);
+    restarted.release().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn agy_019_true_cli_incomplete_enforces_300s_tui_fallback_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_app_storage_user(root, "cooldown@example.test");
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: None,
+            usage_handler: FakeUsageHandler::Script {
+                log_line: ">>\"%~dp0usage-calls.txt\" echo usage",
+            },
+            tui_log_line: Some(">>\"%~dp0tui-starts.txt\" echo tui"),
+            tui_script: "fake-tui.ps1",
+        },
+    );
+    write_fake_acp_fixed(root, "g1-pro", "Google AI Pro");
+    write_fake_usage_script(root, "");
+    write_fake_tui_script(
+        root,
+        "fake-tui.ps1",
+        r#"  $mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tui-mode.txt'))).Trim()
+  $quota = if ($mode -eq 'incomplete') {
+    @{ 'ai-credits' = @{ remaining_amount = 10 } }
+  } else {
+    @{
+      'gemini-5h' = @{ remaining_fraction = 0.7; reset_time = '1970-01-01T00:00:00Z' }
+      'gemini-weekly' = @{ remaining_fraction = 0.6; reset_time = '1970-01-01T00:00:00Z' }
+    }
+  }
+  $data = @{ email = 'cooldown@example.test'; agent_state = 'idle'; conversation_id = ''; quota = $quota }"#,
+        120,
+        true,
+    );
+    std::fs::write(root.join("tui-mode.txt"), "ok").unwrap();
+    std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
+    let empty_groups_doc = cli_usage_doc(vec![], Some(""));
+    std::fs::write(root.join("usage-reply.json"), empty_groups_doc.to_string()).unwrap();
+
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
+    let service = Antigravity::open_for_test(root).unwrap();
+
+    // 1. 首次走 TUI 建立有效基线快照（30% 已用）并确认邮箱。
+    let initial = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert!(initial["cacheStatus"]["error"].is_null());
+    assert_five_hour_pct(&initial, 30.0);
+    let tui_calls_baseline = count_file_lines(root, "calls.txt");
+    assert_eq!(tui_calls_baseline, 1);
+
+    // 2. 第 1 次真 cli_incomplete（groups 为空）：允许尝试 1 次 TUI 兜底（此处模拟 TUI 亦返回不完整）。
+    std::fs::write(root.join("tui-mode.txt"), "incomplete").unwrap();
+    let first_incomplete = expire_and_refresh_usage(&service, &cfg, 100).await;
+    assert_eq!(
+        first_incomplete["cacheStatus"]["error"]["kind"],
+        "incomplete"
+    );
+    assert_five_hour_pct(&first_incomplete, 30.0);
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 1);
+    assert_eq!(
+        count_file_lines(root, "calls.txt"),
+        tui_calls_baseline + 1,
+        "首次遇到真 cli_incomplete 允许尝试 1 次 TUI 兜底"
+    );
+
+    // 3. 16s 后（FAILURE_RETRY 到期但距上次 TUI 兜底不足 300s）再次遇到真 cli_incomplete：
+    //    必须跳过 ConPTY TUI 回退，不得再次触发 TUI！
+    set_usage_cache_checked(&service, &cfg, Instant::now() - Duration::from_secs(16)).await;
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let second_incomplete = wait_usage_settled(&service, &cfg, 100).await;
+    assert_eq!(
+        second_incomplete["cacheStatus"]["error"]["kind"],
+        "incomplete"
+    );
+    assert_five_hour_pct(&second_incomplete, 30.0);
+    assert_eq!(
+        count_file_lines(root, "usage-calls.txt"),
+        2,
+        "15s 后仍允许轻量 CLI 探活恢复"
+    );
+    assert_eq!(
+        count_file_lines(root, "calls.txt"),
+        tui_calls_baseline + 1,
+        "300s 独立冷却期内再次遇到真 cli_incomplete 必须跳过 ConPTY TUI 回退"
+    );
+
+    // 4. 距上次 TUI 兜底满 300s 后允许再次尝试 1 次 TUI 并恢复正常快照。
+    let base = Instant::now();
+    assert!(allow_cli_incomplete_tui_fallback(None, base));
+    assert!(!allow_cli_incomplete_tui_fallback(
+        Some(base - Duration::from_secs(299)),
+        base
+    ));
+    assert!(allow_cli_incomplete_tui_fallback(
+        Some(base - Duration::from_secs(300)),
+        base
+    ));
+
+    std::fs::write(root.join("tui-mode.txt"), "ok").unwrap();
+    {
+        let mut cache = service.quota_usage_cache.lock().await;
+        let entry = cache.get_mut(&cfg.instance_id()).unwrap();
+        entry.checked = Some(Instant::now() - Duration::from_secs(16));
+        entry.cli_incomplete_tui_fallback_at =
+            Some(Instant::now() - CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN - Duration::from_secs(1));
+    }
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let recovered_after_300s = wait_usage_settled(&service, &cfg, 100).await;
+    assert!(
+        recovered_after_300s["cacheStatus"]["error"].is_null(),
+        "满 300s 后再次触发 TUI 兜底应允许恢复: {recovered_after_300s}"
+    );
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 3);
+    assert_eq!(
+        count_file_lines(root, "calls.txt"),
+        tui_calls_baseline + 2,
+        "满 300s 后必须允许再次尝试 1 次 TUI 兜底"
+    );
+
+    service.release().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn agy_019_coldstart_login_status_scope_change_preserves_300s_cli_incomplete_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = root.join("fake-agy.cmd");
+    let cmd_body = [
+        "@echo off",
+        "if /I \"%~1\"==\"acp\" goto :acp",
+        "if /I \"%~1\"==\"usage\" goto :usage",
+        "if /I \"%~1\"==\"login\" goto :login",
+        ">>\"%~dp0tui-starts.txt\" echo tui",
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"",
+        "exit /b %ERRORLEVEL%",
+        ":login",
+        "echo Logged in as coldstart@example.test",
+        "exit /b 0",
+        ":acp",
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"",
+        "exit /b %ERRORLEVEL%",
+        ":usage",
+        ">>\"%~dp0usage-calls.txt\" echo usage",
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"",
+        "exit /b %ERRORLEVEL%",
+    ]
+    .join("\r\n");
+    std::fs::write(&cli, format!("{cmd_body}\r\n")).unwrap();
+    write_fake_acp_fixed(root, "g1-pro", "Google AI Pro");
+    write_fake_usage_script(root, "");
+    write_fake_tui_script(
+        root,
+        "fake-tui.ps1",
+        r#"  $data = @{ email = 'coldstart@example.test'; agent_state = 'idle'; conversation_id = ''; quota = @{ 'ai-credits' = @{ remaining_amount = 10 } } }"#,
+        120,
+        true,
+    );
+    std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
+    std::fs::write(
+        root.join("usage-reply.json"),
+        cli_usage_doc(vec![], Some("")).to_string(),
+    )
+    .unwrap();
+
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
+    let service = Antigravity::open_for_test(root).unwrap();
+
+    // 1. 1.5.28+ 冷启无缓存：login --status 确认邮箱切换 scope，随后 CLI 空分组触发第 1 次 TUI 兜底并记录冷却。
+    let first = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(first["cacheStatus"]["error"]["kind"], "incomplete");
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 1);
+    assert_eq!(count_file_lines(root, "calls.txt"), 1);
+
+    // 2. 16s 后（FAILURE_RETRY 到期、仍在 300s 冷却期内）：新 scope 下的 300s 冷却不得因首次切换 scope 被清零。
+    set_usage_cache_checked(&service, &cfg, Instant::now() - Duration::from_secs(16)).await;
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let second = wait_usage_settled(&service, &cfg, 100).await;
+    assert_eq!(second["cacheStatus"]["error"]["kind"], "incomplete");
+    assert_eq!(count_file_lines(root, "usage-calls.txt"), 2);
+    assert_eq!(
+        count_file_lines(root, "calls.txt"),
+        1,
+        "冷启经 login --status 切换 scope 后首次 cli_incomplete 的 300s 冷却必须被保留，16s 后不得二次拉起 TUI"
+    );
+
+    // 3. CLI 升级触发 invalidate_version_caches 时同步清零 cli_incomplete_tui_fallback_at。
+    service.invalidate_version_caches(&cfg.instance_id()).await;
+    {
+        let cache = service.quota_usage_cache.lock().await;
+        assert!(
+            cache
+                .get(&cfg.instance_id())
+                .and_then(|e| e.cli_incomplete_tui_fallback_at)
+                .is_none(),
+            "agy update 清理版本缓存时应一并清零 cli_incomplete 冷却"
+        );
+    }
+
+    service.release().await;
+}
+
+#[tokio::test]
+async fn agy_019_rework_epoch_change_clears_inflight_cli_incomplete_tui_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = local_cfg("fake-agy-epoch".to_owned());
+    let service = Antigravity::open_for_test(root).unwrap();
+    let scope = service.quota_identity(&cfg).await.scope;
+    let initial_epoch = service
+        .quota_version_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    // 模拟旧 CLI 探测在途命中真 cli_incomplete 并记录了 300s 冷却，提交前发生 agy update 推进 quota_version_epoch。
+    service.invalidate_version_caches(&cfg.instance_id()).await;
+    let session = QuotaProbeSession {
+        config: &cfg,
+        instance: cfg.instance_id(),
+        expected: scope.clone(),
+        tier_probe: None,
+        cli_usage_unsupported: true,
+        cli_login_status_unsupported: true,
+        cli_incomplete_tui_fallback: Some((scope.clone(), Instant::now())),
+        has_usable_cache: false,
+        tui_email_verified: false,
+        failure: crate::cache::failure("incomplete", "cli_incomplete"),
+        retain_on_error: true,
+    };
+    let _ = service
+        .publish_and_cache_quota_usage(
+            session,
+            Value::Null,
+            Value::Null,
+            QuotaCacheCommitOpts {
+                original_scope: &scope,
+                version_epoch: initial_epoch,
+                tier_conflict_origin: false,
+            },
+        )
+        .await;
+
+    let cache = service.quota_usage_cache.lock().await;
+    let entry = cache
+        .get(&cfg.instance_id())
+        .expect("提交后应写入 quota_usage_cache 缓存项");
+    assert!(
+        !entry.cli_usage_unsupported && !entry.cli_login_status_unsupported,
+        "epoch 变更后旧 CLI 不支持标记必须清零"
+    );
+    assert!(
+        entry.cli_incomplete_tui_fallback_at.is_none(),
+        "探测在途发生 invalidate_version_caches 推进 quota_version_epoch 时，必须同步丢弃旧 CLI 产生的 cli_incomplete 300s 冷却"
+    );
+    drop(cache);
     service.release().await;
 }

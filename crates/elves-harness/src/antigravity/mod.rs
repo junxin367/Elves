@@ -75,7 +75,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 // v18 对齐实时 ACP 流时序：单步 PLANNER_RESPONSE 同时携带回复正文与工具调用时先落位 agentMessage 再落位工具调用项（goalCompleted 哨兵事件仍置于工具项之后）。
 // v19 标记轮内响应波次边界（phase / waveCompleted / waveDurationMs）并回填托管历史轮次，防止前序已完结主回复被后续后台唤醒回执折入用时分组。
 // v20 透传并回填守护命令 commandExecution.isDaemon: true，防止守护进程存活期间的正式状态汇报被误折入等待进度过程组。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 20;
+// v21（AGY-016）为服务重启/中断导致内容残缺的托管轮次按用户消息指纹从原生转录精准幂等回填缺失思考、工具与公开回复。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 21;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -1492,6 +1493,10 @@ impl Antigravity {
                 .is_some_and(|turn| has_lingering_passive_items(turn));
             if interrupted_outcome.is_some() {
                 *metadata_changed = true;
+                // AGY-016：服务重启将活跃/被动轮次收尾为 interrupted 后清零本地转录缓存水位，
+                // 确保重启前最后 4 秒内未赶上检查点但已由 agy CLI 落盘的尾部步骤在首次打开或续聊前必走一次同步回填。
+                conversation.local_transcript_mtime_ms = 0;
+                conversation.local_transcript_len = 0;
                 if let Ok(committed_gen) = session_store.commit_startup_normalized_turns_blocking(
                     conversation.mirror_session_meta(),
                     &loaded,
@@ -2195,6 +2200,7 @@ impl Antigravity {
             if let Some(entry) = cache.get_mut(instance_id) {
                 entry.cli_usage_unsupported = false;
                 entry.cli_login_status_unsupported = false;
+                entry.cli_incomplete_tui_fallback_at = None;
             }
         }
     }
@@ -2632,6 +2638,7 @@ impl Antigravity {
         let prev_snapshot = self.saved.read_snapshot();
         let mut rollback_plans = Vec::new();
         let mut post_meta_delete_ids = Vec::new();
+        let mut checkpoint_flushed_ids: Vec<String> = Vec::new();
         let mut sqlite_pre_committed = 0usize;
         let result = async {
             // 更新本次触碰会话的末轮结果摘要与被动残留标记，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
@@ -2671,11 +2678,13 @@ impl Antigravity {
                 // OPT-055（R2-1）：`UpdateMeta` 不会更新 SQLite `session_meta.content_generation`，
                 // 严禁把纯元数据提交代次写入 `recovery_watermarks`，否则重启后将超前污染代次比较导致同 1ms 崩溃漏检。
                 if !commit.is_meta_only() {
+                    let sid = commit.session_id().to_owned();
                     saved
                         .recovery_watermarks
-                        .entry(commit.session_id().to_owned())
+                        .entry(sid.clone())
                         .or_default()
                         .content_generation = Some(commit.content_generation());
+                    checkpoint_flushed_ids.push(sid);
                 }
             }
             saved.recovery_watermarks.retain(|id, wm| {
@@ -2779,6 +2788,18 @@ impl Antigravity {
             } else if c.turns.has_pinned_view() {
                 // OPT-055：已被驱逐但仍残留 `view_pin` 的未加载会话在提交循环中同步清零。
                 c.turns.clear_view_pin();
+            }
+        }
+        // AGY-016：轮次增量落盘成功后统一刷新检查点节流时间戳并清零待刷字节/标记（覆盖开轮、检查点与收尾落盘），
+        // 在 publish 之前原地写回避免二次快照克隆，且落盘失败回滚时绝不推进检查点水位。
+        let checkpoint_now = now_ms();
+        for sid in checkpoint_flushed_ids
+            .into_iter()
+            .chain(touched_turn_id.map(str::to_owned))
+        {
+            if let Some(c) = saved.conversations.get_mut(&sid) {
+                c.last_stream_checkpoint_at_ms = checkpoint_now;
+                c.stream_checkpoint_agent_bytes = 0;
             }
         }
         // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，

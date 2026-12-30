@@ -5,6 +5,79 @@ use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 use super::*;
 use crate::queue_input::publish_queue_changed;
 
+/// AGY-016：常规托管轮次执行期有界节流检查点最小落盘间隔（4 秒，避免逐 token 刷写 SQLite WAL）。
+const STREAM_CHECKPOINT_INTERVAL_MS: u64 = 4_000;
+/// AGY-016：自上次检查点以来公开 `agentMessage` 累计新增达 1024 字节视为实质步骤进展。
+const STREAM_CHECKPOINT_AGENT_BYTES: usize = 1024;
+
+/// AGY-016：在投影工具更新前只读查询对应工具条目的原状态，避免提前触发 `TurnList` COW 标脏。
+fn tool_status_before_update(turn: &Value, update: &Value) -> Option<Option<String>> {
+    if !matches!(
+        update["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return None;
+    }
+    let call_id = update["toolCallId"].as_str().filter(|s| !s.is_empty())?;
+    let target_id = format!("agy-tool-{call_id}");
+    Some(
+        turn["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|it| it["id"] == target_id))
+            .and_then(|it| it["status"].as_str())
+            .map(str::to_owned),
+    )
+}
+
+/// AGY-016：判定活跃托管轮次流式更新是否构成实质步骤进展并满足 4 秒有界节流落盘条件：
+/// 1) 新增工具调用或工具进入终态；
+/// 2) 思考块结束（`closed_items` 含 `reasoning` 或非分片完整 `agent_thought`）；
+/// 3) 公开 `agentMessage` 自上次检查点累计新增达 1024 字节。
+fn should_checkpoint_active_stream(
+    c: &mut Conversation,
+    update: &Value,
+    prev_tool_status: Option<Option<String>>,
+    closed_items: &[Value],
+    changed_items: &[Value],
+    now: u64,
+) -> bool {
+    if c.compacting()
+        || (c.active_turn_id.is_none() && !c.passive_wakeup.is_active())
+        || (closed_items.is_empty() && changed_items.is_empty())
+    {
+        return false;
+    }
+    let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    let tool_progressed = matches!(kind, "tool_call" | "tool_call_update")
+        && prev_tool_status.is_some_and(|before| {
+            changed_items.iter().any(|item| {
+                let status = item["status"].as_str();
+                let entered_terminal =
+                    matches!(status, Some("completed" | "failed" | "interrupted"))
+                        && before.as_deref() != status;
+                before.is_none() || entered_terminal
+            })
+        });
+    let thought_closed = closed_items.iter().any(|item| item["type"] == "reasoning")
+        || (kind == "agent_thought"
+            && changed_items.iter().any(|item| item["type"] == "reasoning"));
+    if matches!(kind, "agent_message_chunk" | "agent_message")
+        && changed_items
+            .iter()
+            .any(|item| item["type"] == "agentMessage")
+    {
+        let added = projection::extract_content_text(&update["content"]).len();
+        c.stream_checkpoint_agent_bytes = c.stream_checkpoint_agent_bytes.saturating_add(added);
+    }
+    if tool_progressed || thought_closed {
+        c.stream_checkpoint_agent_bytes = c
+            .stream_checkpoint_agent_bytes
+            .max(STREAM_CHECKPOINT_AGENT_BYTES);
+    }
+    c.stream_checkpoint_agent_bytes >= STREAM_CHECKPOINT_AGENT_BYTES
+        && now.saturating_sub(c.last_stream_checkpoint_at_ms) >= STREAM_CHECKPOINT_INTERVAL_MS
+}
+
 fn record_usage_update(turn: &mut Value, update: &Value, model: &str, active: bool, now: u64) {
     let tr = TurnRef::new(turn);
     let previous = tr.acp_usage().unwrap_or(&Value::Null);
@@ -351,6 +424,130 @@ impl Antigravity {
         }
     }
 
+    /// 处理 ACP `current_mode_update` 权限模式变更（严格遵守全局锁序 `saved -> runtimes`）。
+    async fn handle_current_mode_update_for_runtime(
+        &self,
+        thread_id: &str,
+        source_runtime: Option<&Arc<ActiveRuntime>>,
+        update: &Value,
+    ) {
+        let mode = update["currentModeId"]
+            .as_str()
+            .or_else(|| update["modeId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(mode) = mode else {
+            return;
+        };
+        // 严格遵守全局锁序 `saved -> runtimes`；不依赖已有轮次，确保 0 轮新会话同样正确处理权限更新与保护。
+        let mut saved = self.saved.lock().await;
+        let rt_opt = match source_runtime {
+            Some(rt) => Some(rt.clone()),
+            None => self.runtimes.lock().await.get(thread_id).cloned(),
+        };
+        let prev_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
+        if let Some(rt) = &rt_opt {
+            rt.set_active_acp_mode(mode);
+        }
+        let next_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
+        let Some(c) = saved
+            .conversations
+            .get_mut(thread_id)
+            .filter(|c| c.can_accept_runtime_write())
+        else {
+            return;
+        };
+        let runtime_skip = rt_opt
+            .as_ref()
+            .is_some_and(|rt| rt.dangerously_skip_permissions);
+        // 用户要求（P0-4）：`agy acp --dangerously-skip-permissions` 在 ACP modes 中没有 bypassPermissions ID，
+        // 上报 `current_mode_update` 时会报常规模式（如 default/auto）；凡侧边会话、已选无限制会话或无限制运行时，
+        // 严禁覆写 `c.permission_mode`。仅普通模式真实变化时同步更新、递增 `permission_revision` 并广播设置变更。
+        if !c.is_side()
+            && !runtime_skip
+            && c.permission_mode.as_deref() != Some("bypassPermissions")
+            && matches!(mode, "default" | "accept-edits" | "auto")
+            && c.permission_mode.as_deref() != Some(mode)
+        {
+            c.permission_mode = Some(mode.to_owned());
+            c.permission_revision += 1;
+            let rev = c.permission_revision;
+            let instance_id = c.config.instance_id();
+            let (native_settings, _, _) =
+                build_antigravity_native_permission_settings(Some(mode), rt_opt.as_deref());
+            if self.is_accepting()
+                && let Ok(_gate) = self.lifecycle_gate.try_read()
+            {
+                let _ = self.persist_locked(&mut saved, None).await;
+            }
+            saved.publish_now();
+            self.publish(json!({
+                "method": "thread/settings/updated",
+                "params": {
+                    "threadId": thread_id,
+                    "instanceId": instance_id,
+                    "permissionMode": mode,
+                    "permissionRevision": rev,
+                    "appliesTo": "immediate",
+                    "permissionPending": false,
+                    "nativeSettings": native_settings,
+                }
+            }));
+        } else if !c.is_side()
+            && !runtime_skip
+            && c.permission_mode.as_deref() == Some("bypassPermissions")
+            && prev_rt_mode != next_rt_mode
+        {
+            // 待切入无限制（pending）期间若底层旧普通宿主在当轮内主动变更了常规模式，
+            // 保持会话目标权限与 revision 不变，同步刷新待生效原因与挂起审批的顶部同行提示。
+            let rev = c.permission_revision;
+            let instance_id = c.config.instance_id();
+            let (native_settings, is_pending, pending_reason) =
+                build_antigravity_native_permission_settings(
+                    Some("bypassPermissions"),
+                    rt_opt.as_deref(),
+                );
+            drop(saved);
+            let mut pending_requests_updated = false;
+            if let Some(rt) = &rt_opt {
+                let eff = rt.effective_permission_mode();
+                let mut requests = self.requests.lock().await;
+                if let Some(map) = requests.get_mut(thread_id) {
+                    for pending in map.values_mut() {
+                        if let PendingRequestKind::Permission(mapped) = &mut pending.kind
+                            && !mapped.is_user_input
+                            && mapped.refresh_approval_header_hint(
+                                projection::AgyPermissionRequestContext {
+                                    requested_mode: Some("bypassPermissions"),
+                                    runtime_skip_permissions: false,
+                                    runtime_effective_mode: Some(eff.as_str()),
+                                },
+                            )
+                        {
+                            pending_requests_updated = true;
+                        }
+                    }
+                }
+            }
+            if pending_requests_updated {
+                self.requests_changed(thread_id).await;
+            }
+            self.publish(json!({
+                "method": "thread/settings/updated",
+                "params": {
+                    "threadId": thread_id,
+                    "instanceId": instance_id,
+                    "permissionMode": "bypassPermissions",
+                    "permissionRevision": rev,
+                    "appliesTo": if is_pending { "nextTurn" } else { "immediate" },
+                    "permissionPending": is_pending,
+                    "pendingReason": pending_reason,
+                    "nativeSettings": native_settings,
+                }
+            }));
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn handle_session_update(&self, thread_id: &str, update: &Value) {
         self.handle_session_update_for_runtime(thread_id, None, update)
@@ -392,8 +589,10 @@ impl Antigravity {
         let mut usage_context: Option<(String, String, Value)> = None;
         let mut needs_live_subagent_bind = false;
         let mut passive_settle: Option<(u64, PassiveSettleMode)> = None;
+        let mut passive_settle_mode: Option<PassiveSettleMode> = None;
         let mut late_tail_diag: Option<Value> = None;
         let mut wake_steering_turn_id: Option<String> = None;
+        let mut persist_rolled_back = false;
         if update["sessionUpdate"] == "available_commands_update"
             && let Some(list) = update["availableCommands"].as_array()
         {
@@ -404,121 +603,8 @@ impl Antigravity {
             return;
         }
         if update["sessionUpdate"] == "current_mode_update" {
-            let mode = update["currentModeId"]
-                .as_str()
-                .or_else(|| update["modeId"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(mode) = mode else {
-                return;
-            };
-            // 严格遵守全局锁序 `saved -> runtimes`；不依赖已有轮次，确保 0 轮新会话同样正确处理权限更新与保护。
-            let mut saved = self.saved.lock().await;
-            let rt_opt = match source_runtime {
-                Some(rt) => Some(rt.clone()),
-                None => self.runtimes.lock().await.get(thread_id).cloned(),
-            };
-            let prev_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
-            if let Some(rt) = &rt_opt {
-                rt.set_active_acp_mode(mode);
-            }
-            let next_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
-            let Some(c) = saved
-                .conversations
-                .get_mut(thread_id)
-                .filter(|c| c.can_accept_runtime_write())
-            else {
-                return;
-            };
-            let runtime_skip = rt_opt
-                .as_ref()
-                .is_some_and(|rt| rt.dangerously_skip_permissions);
-            // 用户要求（P0-4）：`agy acp --dangerously-skip-permissions` 在 ACP modes 中没有 bypassPermissions ID，
-            // 上报 `current_mode_update` 时会报常规模式（如 default/auto）；凡侧边会话、已选无限制会话或无限制运行时，
-            // 严禁覆写 `c.permission_mode`。仅普通模式真实变化时同步更新、递增 `permission_revision` 并广播设置变更。
-            if !c.is_side()
-                && !runtime_skip
-                && c.permission_mode.as_deref() != Some("bypassPermissions")
-                && matches!(mode, "default" | "accept-edits" | "auto")
-                && c.permission_mode.as_deref() != Some(mode)
-            {
-                c.permission_mode = Some(mode.to_owned());
-                c.permission_revision += 1;
-                let rev = c.permission_revision;
-                let instance_id = c.config.instance_id();
-                let (native_settings, _, _) =
-                    build_antigravity_native_permission_settings(Some(mode), rt_opt.as_deref());
-                if self.is_accepting()
-                    && let Ok(_gate) = self.lifecycle_gate.try_read()
-                {
-                    let _ = self.persist_locked(&mut saved, None).await;
-                }
-                saved.publish_now();
-                self.publish(json!({
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": thread_id,
-                        "instanceId": instance_id,
-                        "permissionMode": mode,
-                        "permissionRevision": rev,
-                        "appliesTo": "immediate",
-                        "permissionPending": false,
-                        "nativeSettings": native_settings,
-                    }
-                }));
-            } else if !c.is_side()
-                && !runtime_skip
-                && c.permission_mode.as_deref() == Some("bypassPermissions")
-                && prev_rt_mode != next_rt_mode
-            {
-                // 待切入无限制（pending）期间若底层旧普通宿主在当轮内主动变更了常规模式，
-                // 保持会话目标权限与 revision 不变，同步刷新待生效原因与挂起审批的顶部同行提示。
-                let rev = c.permission_revision;
-                let instance_id = c.config.instance_id();
-                let (native_settings, is_pending, pending_reason) =
-                    build_antigravity_native_permission_settings(
-                        Some("bypassPermissions"),
-                        rt_opt.as_deref(),
-                    );
-                drop(saved);
-                let mut pending_requests_updated = false;
-                if let Some(rt) = &rt_opt {
-                    let eff = rt.effective_permission_mode();
-                    let mut requests = self.requests.lock().await;
-                    if let Some(map) = requests.get_mut(thread_id) {
-                        for pending in map.values_mut() {
-                            if let PendingRequestKind::Permission(mapped) = &mut pending.kind
-                                && !mapped.is_user_input
-                                && mapped.refresh_approval_header_hint(
-                                    projection::AgyPermissionRequestContext {
-                                        requested_mode: Some("bypassPermissions"),
-                                        runtime_skip_permissions: false,
-                                        runtime_effective_mode: Some(eff.as_str()),
-                                    },
-                                )
-                            {
-                                pending_requests_updated = true;
-                            }
-                        }
-                    }
-                }
-                if pending_requests_updated {
-                    self.requests_changed(thread_id).await;
-                }
-                self.publish(json!({
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": thread_id,
-                        "instanceId": instance_id,
-                        "permissionMode": "bypassPermissions",
-                        "permissionRevision": rev,
-                        "appliesTo": if is_pending { "nextTurn" } else { "immediate" },
-                        "permissionPending": is_pending,
-                        "pendingReason": pending_reason,
-                        "nativeSettings": native_settings,
-                    }
-                }));
-            }
+            self.handle_current_mode_update_for_runtime(thread_id, source_runtime, update)
+                .await;
             return;
         }
         {
@@ -530,6 +616,7 @@ impl Antigravity {
             else {
                 return;
             };
+            let prev_passive_wakeup = c.passive_wakeup.clone();
             let turn_idx = c
                 .effective_active_turn_id()
                 .and_then(|aid| c.turns.iter().position(|t| t["id"] == aid))
@@ -571,6 +658,7 @@ impl Antigravity {
                     "textChars": projection::extract_content_text(&update["content"]).chars().count(),
                 }));
             }
+            let prev_tool_status = tool_status_before_update(&c.turns[idx], update);
             let sealed_prior_wave =
                 seal_prior_completed_wave_before_passive_update(c, idx, in_cooldown);
             let mut effect = if in_cooldown {
@@ -639,9 +727,7 @@ impl Antigravity {
                             let ev =
                                 enter_passive_active_wave(c, thread_id, tid_str, now, Some(idx));
                             passive_generation_invalidated = true;
-                            let settle_gen = self.bump_passive_settle_gen(thread_id);
-                            passive_settle =
-                                Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
+                            passive_settle_mode = Some(PassiveSettleMode::ActivityWatchdog);
                             events.push(ev);
                         }
                     }
@@ -664,14 +750,11 @@ impl Antigravity {
                         if remaining_ms > 0 {
                             let delay =
                                 Duration::from_millis(remaining_ms).min(PASSIVE_STOP_SETTLE_DELAY);
-                            let settle_gen = self.bump_passive_settle_gen(thread_id);
-                            passive_settle =
-                                Some((settle_gen, PassiveSettleMode::AfterStop(delay)));
+                            passive_settle_mode = Some(PassiveSettleMode::AfterStop(delay));
                         }
                     }
                 } else if effect.token_usage.is_some() {
-                    let settle_gen = self.bump_passive_settle_gen(thread_id);
-                    passive_settle = Some((settle_gen, PassiveSettleMode::UsageBoundary));
+                    passive_settle_mode = Some(PassiveSettleMode::UsageBoundary);
                 } else if is_active_passive_update
                     || has_error_chunk
                     || matches!(
@@ -679,8 +762,7 @@ impl Antigravity {
                         Some("tool_call" | "tool_call_update" | "plan" | "plan_update")
                     )
                 {
-                    let settle_gen = self.bump_passive_settle_gen(thread_id);
-                    passive_settle = Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
+                    passive_settle_mode = Some(PassiveSettleMode::ActivityWatchdog);
                 }
             }
             // ACP 空闲后送来的用量边界仅触发现有的历史刷新，不能用它伪造续跑。只核对本会话仍待收尾的后台命令。
@@ -766,6 +848,17 @@ impl Antigravity {
                 && !c.passive_wakeup.is_active()
                 && !c.compacting()
                 && (!effect.closed_items.is_empty() || !effect.changed_items.is_empty());
+            // AGY-016：常规托管轮次执行期有界节流检查点落盘（每 4 秒至多 1 次，仅在实质步骤进展时触发），
+            // 避免长轮次运行数十分钟仅在内存中积累、服务崩溃重启后退化为 1 条 userMessage 空壳。
+            let should_persist_stream_checkpoint = !should_persist_idle_turn
+                && should_checkpoint_active_stream(
+                    c,
+                    update,
+                    prev_tool_status,
+                    &effect.closed_items,
+                    &effect.changed_items,
+                    now,
+                );
             for item in effect.closed_items.into_iter().chain(effect.changed_items) {
                 let item_ref = ItemRef::new(&item);
                 if item_ref.is_type("collabAgentToolCall")
@@ -791,19 +884,45 @@ impl Antigravity {
                     "params": { "threadId": thread_id, "turnId": turn_id, "plan": plan }
                 }));
             }
-            // 空闲态收到的孤立错误帧、迟到工具完成更新、停止冷却期残余条目或被动唤醒首波失效标记，
-            // 此处同步落盘 turns/<id>.json，确保内容及生成计时失效标记跨服务关停/重启不丢失。
-            if (should_persist_idle_turn || passive_generation_invalidated)
+            // 空闲态收到的孤立错误帧、迟到工具完成更新、停止冷却期残余条目、被动唤醒首波失效标记，
+            // 或 AGY-016 执行期满 4s 节流窗的实质步骤检查点，经 TurnDirtyLog 单轮增量落盘 SQLite WAL，
+            // 确保跨服务关停/重启不丢失已产出步骤与生成计时失效标记；
+            // 存储已处于熔断态（storage_failed）时跳过检查点落盘以保持在途实时 SSE 流正常广播，
+            // 若本次写盘/物化真正失败回滚（persist_rolled_back），跳过本帧快照、事件广播及锁外副作用。
+            if (should_persist_idle_turn
+                || passive_generation_invalidated
+                || should_persist_stream_checkpoint)
                 && self.is_accepting()
+                && !self.is_storage_failed()
                 && let Ok(_gate) = self.lifecycle_gate.try_read()
+                && self
+                    .persist_locked(&mut saved, Some(thread_id))
+                    .await
+                    .is_err()
             {
-                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                persist_rolled_back = true;
             }
-            // 在释放 saved 写锁前同步发布快照与状态/条目 SSE 事件，保证与 settle_passive_active / dispatch_turn_releasing 严格按提交序串行。
-            saved.publish_now();
-            for event in events {
-                self.publish(event);
+            if persist_rolled_back {
+                // 回滚时绝不提前 bump passive_settle_gen（保住原有在途看门狗）；同步将本帧对 passive_wakeup
+                // 的未提交修改恢复为原值并发布，避免已发布快照滞留无看门狗的假 active。
+                if let Some(c) = saved.conversations.get_mut(thread_id) {
+                    c.passive_wakeup = prev_passive_wakeup;
+                    saved.publish_now();
+                }
+            } else {
+                if let Some(mode) = passive_settle_mode {
+                    let settle_gen = self.bump_passive_settle_gen(thread_id);
+                    passive_settle = Some((settle_gen, mode));
+                }
+                // 在释放 saved 写锁前同步发布快照与状态/条目 SSE 事件，保证与 settle_passive_active / dispatch_turn_releasing 严格按提交序串行。
+                saved.publish_now();
+                for event in events {
+                    self.publish(event);
+                }
             }
+        }
+        if persist_rolled_back {
+            return;
         }
         if let Some(wake_turn_id) = wake_steering_turn_id {
             self.wake_turn_steering_promoter(&wake_turn_id);

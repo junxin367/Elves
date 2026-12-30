@@ -25,17 +25,16 @@ pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
     if usage.is_null() {
         return Ok(());
     }
-    let valid = |value: &Value| {
+    let valid_claude = |value: &Value| {
         value["observedAtMs"]
             .as_u64()
             .is_some_and(|at| at <= elves_core::now_ms() + 30_000 && pair(value, at))
     };
+    let max_observed = elves_core::now_ms() + 30_000;
     anyhow::ensure!(
         match usage["source"].as_str() {
-            Some("claude-native-usage") => valid(usage),
-            Some("antigravity-native-usage") => usage["groups"]
-                .as_array()
-                .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
+            Some("claude-native-usage") => valid_claude(usage),
+            Some("antigravity-native-usage") => valid_antigravity_usage(usage, Some(max_observed)),
             _ => false,
         },
         "额度快照缺少同次完整窗口或来源无效，未丢弃旧记录"
@@ -44,19 +43,76 @@ pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
 }
 
 pub(crate) fn complete(usage: &Value) -> bool {
-    let valid = |value: &Value| {
-        value["observedAtMs"]
-            .as_u64()
-            .or_else(|| usage["observedAtMs"].as_u64())
-            .is_some_and(|at| pair(value, at))
-    };
+    let max_observed = elves_core::now_ms() + 30_000;
     match usage["source"].as_str() {
-        Some("claude-native-usage") => valid(usage),
-        Some("antigravity-native-usage") => usage["groups"]
-            .as_array()
-            .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
+        Some("claude-native-usage") => usage["observedAtMs"]
+            .as_u64()
+            .is_some_and(|at| pair(usage, at)),
+        Some("antigravity-native-usage") => valid_antigravity_usage(usage, Some(max_observed)),
         _ => false,
     }
+}
+
+fn resolved_observed_at(group: &Value, usage: &Value) -> Option<u64> {
+    match group.get("observedAtMs") {
+        Some(v) if !v.is_null() => v.as_u64(),
+        _ => usage["observedAtMs"].as_u64(),
+    }
+}
+
+// 用户要求（AGY-019）：Antigravity 多模型分组独立结构校验：
+// 允许闲置分组返回已跨过 resetsAt 的正时间戳（0 < resetsAt <= observedAtMs）及仅含单窗口的分组，
+// 避免任一闲置分组跨重置点一票否决整包快照并锁死活跃分组刷新；同时与 merge/validate_storage 共享
+// id 长度（<= 80）与观测时间上界（<= now + 30s）单一口径，严格拒绝空分组、空 id 与损坏字段。
+fn valid_antigravity_group(group: &Value, at: u64) -> bool {
+    if at == 0
+        || !group.is_object()
+        || !group["id"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 80)
+    {
+        return false;
+    }
+    let mut valid_windows = 0usize;
+    for k in WINDOWS {
+        match group.get(k) {
+            None | Some(Value::Null) => continue,
+            Some(b) => {
+                if !b.is_object() {
+                    return false;
+                }
+                let used_ok = b
+                    .get("usedPercentage")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n));
+                let reset_ok = match b.get("resetsAt") {
+                    None | Some(Value::Null) => true,
+                    Some(raw) => reset(raw).is_some_and(|n| n > 0),
+                };
+                if !used_ok || !reset_ok {
+                    return false;
+                }
+                valid_windows += 1;
+            }
+        }
+    }
+    valid_windows > 0
+}
+
+fn valid_antigravity_usage(usage: &Value, max_observed: Option<u64>) -> bool {
+    let within_cap = |at: u64| max_observed.is_none_or(|cap| at <= cap);
+    let top_ok = match usage.get("observedAtMs") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_u64().is_some_and(|at| at > 0 && within_cap(at)),
+    };
+    top_ok
+        && usage["groups"].as_array().is_some_and(|groups| {
+            !groups.is_empty()
+                && groups.iter().all(|group| {
+                    resolved_observed_at(group, usage)
+                        .is_some_and(|at| within_cap(at) && valid_antigravity_group(group, at))
+                })
+        })
 }
 
 pub(crate) fn binding(backend: &str, config: &impl Serialize) -> String {
@@ -144,6 +200,8 @@ pub(crate) fn usage_has_expired_window(usage: &Value, now: u64) -> bool {
     found
 }
 /// 判断完整额度快照中是否有任一 5h/7d 窗口在上次查询之后刚刚跨过重置时间，用于到期立即强制刷新。
+/// AGY-019：以 `checked_wall_ms.max(observed_at)` 为基线，确保跨过 `resetsAt` 触发 1 次即时重探并推进观测时间后，
+/// 即便上游闲置分组仍原样返回旧 `resetsAt <= observedAtMs`，也不会重入即时刷新循环。
 pub(crate) fn usage_requires_immediate_reset_refresh(
     usage: &Value,
     elapsed: std::time::Duration,
@@ -156,9 +214,13 @@ pub(crate) fn usage_requires_immediate_reset_refresh(
         if crossed {
             return;
         }
+        let observed_at = resolved_observed_at(record, usage)
+            .filter(|&at| at <= now)
+            .unwrap_or(0);
+        let baseline_ms = checked_wall_ms.max(observed_at);
         if WINDOWS.iter().any(|k| {
             reset(&record[*k]["resetsAt"])
-                .is_some_and(|t| t > 0 && t as u64 <= now && t as u64 > checked_wall_ms)
+                .is_some_and(|t| t > 0 && t as u64 <= now && t as u64 > baseline_ms)
         }) {
             crossed = true;
         }
@@ -326,9 +388,16 @@ fn merge_group(
     carry_forecast: bool,
 ) -> Value {
     let host_local = new["hostLocal"] == true || old["hostLocal"] == true;
+    // AGY-019：Antigravity 按分组独立结构校验保鲜更新，保留既有 lastForecast 跨周期继承且不为缺失窗口合成残缺对象；
+    // Claude 继续保持原有双窗口 pair 强校验契约不变。
+    let incoming_valid = if source == "antigravity-native-usage" {
+        valid_antigravity_group(new, at)
+    } else {
+        pair(new, at)
+    };
     let mut result = if details {
         old.clone()
-    } else if pair(new, at) && at >= old["observedAtMs"].as_u64().unwrap_or(0) {
+    } else if incoming_valid && at >= old["observedAtMs"].as_u64().unwrap_or(0) {
         let mut v = new.clone();
         v["observedAtMs"] = json!(at);
         v["historical"] = json!(false);
@@ -337,9 +406,11 @@ fn merge_group(
                 obj.remove("metrics");
                 obj.remove("lastForecast");
             }
-            merge_metrics(&mut v, old, key, source, host_local);
-            if carry_forecast {
-                absorb_last_forecast(&mut v, old, key, source, host_local);
+            if v[key].is_object() {
+                merge_metrics(&mut v, old, key, source, host_local);
+                if carry_forecast {
+                    absorb_last_forecast(&mut v, old, key, source, host_local);
+                }
             }
         }
         v
@@ -352,9 +423,11 @@ fn merge_group(
     };
     if result.is_object() {
         for key in WINDOWS {
-            merge_metrics(&mut result, new, key, source, host_local);
-            absorb_last_forecast(&mut result, new, key, source, host_local);
-            update_last_forecast_from_self(&mut result, key, source, host_local);
+            if result[key].is_object() {
+                merge_metrics(&mut result, new, key, source, host_local);
+                absorb_last_forecast(&mut result, new, key, source, host_local);
+                update_last_forecast_from_self(&mut result, key, source, host_local);
+            }
         }
     }
     result
@@ -365,9 +438,10 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
         .as_str()
         .or_else(|| old["source"].as_str())
         .unwrap_or("");
+    let max_observed = elves_core::now_ms() + 30_000;
     let at = new["observedAtMs"]
         .as_u64()
-        .filter(|v| *v <= elves_core::now_ms() + 30_000)
+        .filter(|v| *v <= max_observed)
         .unwrap_or(0);
     let carry_forecast = details || !subscription_tier_changed(old, new);
     if source == "claude-native-usage" {
@@ -381,7 +455,9 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
     let incoming = items(new);
     let mut ids = Vec::new();
     for g in incoming.iter().chain(&previous) {
-        if let Some(id) = g["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 80)
+        if let Some(id) = g["id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 80)
             && !ids.contains(&id)
             && ids.len() < 32
         {
@@ -399,7 +475,10 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
                 .iter()
                 .find(|g| g["id"] == *id)
                 .unwrap_or(&Value::Null);
-            let v = merge_group(o, n, at, source, details, carry_forecast);
+            let group_at = resolved_observed_at(n, new)
+                .filter(|v| *v <= max_observed)
+                .unwrap_or(0);
+            let v = merge_group(o, n, group_at, source, details, carry_forecast);
             v.is_object().then_some(v)
         })
         .collect();
@@ -416,7 +495,11 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
         old.clone()
     };
     for key in WINDOWS {
-        result[key] = primary[key].clone();
+        if primary[key].is_object() {
+            result[key] = primary[key].clone();
+        } else if let Some(obj) = result.as_object_mut() {
+            obj.remove(key);
+        }
     }
     result["observedAtMs"] = json!(
         groups
@@ -813,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_snapshot_agy_publishes_each_model_group_as_an_indivisible_pair() {
+    fn quota_snapshot_agy_updates_valid_groups_independently_and_isolates_corrupted_groups() {
         let now = elves_core::now_ms();
         let payload = |at, groups: Value| json!({"source":"antigravity-native-usage","observedAtMs":at,"groups":groups});
         let group = |name: &str, n| {
@@ -828,20 +911,213 @@ mod tests {
             ),
             false,
         );
-        let later = merge(
+        // AGY-019：损坏分组（如 usedPercentage 越界）仍被独立拦截并保留旧值，不影响同包内合法分组刷新。
+        let corrupted_later = merge(
             &initial,
             &payload(
-                now,
-                json!([{"id":"gemini","sevenDay":{"usedPercentage":42}},group("thirdParty",25)]),
+                now - 100,
+                json!([
+                    {"id":"gemini","fiveHour":{"usedPercentage":-5.0,"resetsAt":null},"sevenDay":{"usedPercentage":42}},
+                    group("thirdParty", 25)
+                ]),
             ),
             false,
         );
-        assert_eq!(later["groups"][0]["observedAtMs"], now - 200);
-        assert_eq!(later["groups"][0]["historical"], true);
-        assert_eq!(later["groups"][0]["sevenDay"]["usedPercentage"], 0);
-        assert_eq!(later["groups"][1]["observedAtMs"], now);
-        assert_eq!(later["groups"][1]["historical"], false);
-        assert_eq!(later["groups"][1]["fiveHour"]["usedPercentage"], 25);
+        assert_eq!(corrupted_later["groups"][0]["observedAtMs"], now - 200);
+        assert_eq!(corrupted_later["groups"][0]["historical"], true);
+        assert_eq!(
+            corrupted_later["groups"][0]["sevenDay"]["usedPercentage"],
+            0
+        );
+        assert_eq!(corrupted_later["groups"][1]["observedAtMs"], now - 100);
+        assert_eq!(corrupted_later["groups"][1]["historical"], false);
+        assert_eq!(
+            corrupted_later["groups"][1]["fiveHour"]["usedPercentage"],
+            25
+        );
+
+        // AGY-019：合法单窗口分组与已跨过 resetsAt 的闲置分组均必须立即更新，不得被锁死在旧值。
+        let valid_later = merge(
+            &corrupted_later,
+            &payload(
+                now,
+                json!([
+                    {"id":"gemini","sevenDay":{"usedPercentage":42,"resetsAt":null}},
+                    {"id":"thirdParty","fiveHour":{"usedPercentage":33,"resetsAt":now - 60_000},"sevenDay":{"usedPercentage":12,"resetsAt":now + 86_400_000}}
+                ]),
+            ),
+            false,
+        );
+        assert_eq!(valid_later["groups"][0]["observedAtMs"], now);
+        assert_eq!(valid_later["groups"][0]["historical"], false);
+        assert_eq!(valid_later["groups"][0]["sevenDay"]["usedPercentage"], 42);
+        assert_eq!(valid_later["groups"][1]["observedAtMs"], now);
+        assert_eq!(valid_later["groups"][1]["historical"], false);
+        assert_eq!(valid_later["groups"][1]["fiveHour"]["usedPercentage"], 33);
+    }
+
+    #[test]
+    fn agy_019_antigravity_multi_group_validation_allows_expired_idle_and_single_window_groups_and_keeps_claude_strict()
+     {
+        let now = elves_core::now_ms();
+        let valid_agy = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now,
+            "groups": [
+                {
+                    "id": "gemini",
+                    "fiveHour": {"usedPercentage": 35.0, "resetsAt": now + 3 * 3600_000},
+                    "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 5 * 86_400_000}
+                },
+                {
+                    "id": "thirdParty",
+                    "fiveHour": {"usedPercentage": 60.0, "resetsAt": now + 2 * 3600_000},
+                    "sevenDay": {"usedPercentage": 45.0, "resetsAt": now + 4 * 86_400_000}
+                },
+                {
+                    "id": "idle-single-window",
+                    "fiveHour": {"usedPercentage": 0.0, "resetsAt": now - 10 * 60_000}
+                }
+            ]
+        });
+        assert!(
+            complete(&valid_agy),
+            "含已跨重置点闲置分组与单窗口分组的 AGY 多分组快照必须判为完整"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Snapshots::new(dir.path());
+        assert!(store.bind("agy-inst", "scope-1", true).is_null());
+        // 先写入一条含 lastForecast 的旧快照，验证按组合并保鲜同时保留跨周期预估且不给单窗口合成残缺窗口。
+        let mut seed = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now - 120_000,
+            "groups": [
+                {
+                    "id": "gemini",
+                    "fiveHour": {
+                        "usedPercentage": 10.0,
+                        "resetsAt": now + 3 * 3600_000,
+                        "lastForecast": {
+                            "source": "antigravity-local-journal",
+                            "tokens": 10_000_000.0,
+                            "observedAtMs": now - 120_000
+                        }
+                    },
+                    "sevenDay": {"usedPercentage": 5.0, "resetsAt": now + 5 * 86_400_000}
+                },
+                {
+                    "id": "idle-single-window",
+                    "fiveHour": {"usedPercentage": 80.0, "resetsAt": now - 10 * 60_000},
+                    "sevenDay": {
+                        "usedPercentage": 50.0,
+                        "resetsAt": now + 86_400_000,
+                        "lastForecast": {
+                            "source": "antigravity-local-journal",
+                            "tokens": 20_000_000.0,
+                            "observedAtMs": now - 120_000
+                        }
+                    }
+                }
+            ]
+        });
+        let _ = store.publish("agy-inst", "scope-1", &seed, false);
+        seed["observedAtMs"] = json!(now);
+        let published = store.publish("agy-inst", "scope-1", &valid_agy, false);
+        assert_eq!(published["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(published["groups"][0]["fiveHour"]["usedPercentage"], 35.0);
+        assert_eq!(
+            published["groups"][0]["fiveHour"]["lastForecast"]["tokens"], 10_000_000.0,
+            "活跃分组刷新时必须保留既有跨周期预估总额度"
+        );
+        assert_eq!(published["groups"][1]["fiveHour"]["usedPercentage"], 60.0);
+        assert_eq!(published["groups"][2]["fiveHour"]["usedPercentage"], 0.0);
+        assert!(
+            published["groups"][2]
+                .get("sevenDay")
+                .is_none_or(Value::is_null),
+            "单窗口分组缺失 sevenDay 时不得由 lastForecast 合成无 usedPercentage 的残缺窗口对象"
+        );
+        assert!(
+            validate_storage(&json!({
+                "binding": "agy-inst",
+                "scope": "scope-1",
+                "usage": valid_agy
+            }))
+            .is_ok(),
+            "validate_storage 必须放行含已到期闲置分组与单窗口分组的合法 AGY 快照"
+        );
+        drop(store);
+        let restarted = Snapshots::new(dir.path());
+        let restored = restarted.bind("agy-inst", "scope-1", true);
+        assert!(restarted.error("agy-inst").is_null());
+        assert_eq!(restored["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(restored["groups"][0]["fiveHour"]["usedPercentage"], 35.0);
+        assert_eq!(restored["groups"][1]["fiveHour"]["usedPercentage"], 60.0);
+        assert_eq!(restored["groups"][2]["id"], "idle-single-window");
+
+        // 损坏数据拒绝边界：空分组、空 id、无任何窗口、窗口非对象、百分比越界/缺失、resetsAt 为 0/负数/非法字符串。
+        for broken in [
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"   ","fiveHour":{"usedPercentage":10.0,"resetsAt":null}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini"}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":null,"sevenDay":null}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":"bad"}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"resetsAt":null}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":-0.1,"resetsAt":null}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":100.1,"resetsAt":null}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":10.0,"resetsAt":0}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":10.0,"resetsAt":-1000}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":10.0,"resetsAt":"1970-01-01T00:00:00Z"}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":10.0,"resetsAt":"not-a-date"}}]}),
+            json!({"source":"antigravity-native-usage","observedAtMs":now,"groups":[{"id":"gemini","fiveHour":{"usedPercentage":10.0,"resetsAt":null},"sevenDay":{"usedPercentage":20.0,"resetsAt":"bad"}}]}),
+        ] {
+            assert!(
+                !complete(&broken),
+                "损坏 AGY 快照必须被 complete 拒绝: {broken}"
+            );
+            assert!(
+                validate_storage(&json!({"binding":"agy-inst","scope":"scope-1","usage":broken}))
+                    .is_err(),
+                "损坏 AGY 快照必须被 validate_storage 拒绝: {broken}"
+            );
+        }
+
+        // Claude 旧契约 100% 保持严格：双窗口缺一不可，且非空 resetsAt 必须严格 > observedAtMs。
+        let claude_ok = json!({
+            "source": "claude-native-usage",
+            "observedAtMs": now,
+            "fiveHour": {"usedPercentage": 10.0, "resetsAt": now + 3600_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+        });
+        assert!(complete(&claude_ok));
+        assert!(
+            validate_storage(&json!({"binding":"claude-inst","scope":"s","usage":claude_ok}))
+                .is_ok()
+        );
+        let claude_expired = json!({
+            "source": "claude-native-usage",
+            "observedAtMs": now,
+            "fiveHour": {"usedPercentage": 10.0, "resetsAt": now - 1_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+        });
+        assert!(
+            !complete(&claude_expired),
+            "Claude 旧规则不得放宽：resetsAt <= observedAtMs 必须仍判为不完整"
+        );
+        assert!(
+            validate_storage(&json!({"binding":"claude-inst","scope":"s","usage":claude_expired}))
+                .is_err()
+        );
+        let claude_single_window = json!({
+            "source": "claude-native-usage",
+            "observedAtMs": now,
+            "fiveHour": {"usedPercentage": 10.0, "resetsAt": now + 3600_000}
+        });
+        assert!(
+            !complete(&claude_single_window),
+            "Claude 旧规则不得放宽：缺失 sevenDay 必须仍判为不完整"
+        );
     }
 
     #[test]
@@ -1056,7 +1332,83 @@ mod tests {
                 std::time::Duration::from_secs(1),
                 now
             ),
-            "上次查询时 7d 已过期，应回落短重试避免死循环"
+            "上次查询时 7d 已过期，应回落正常缓存周期避免死循环"
         );
+
+        // AGY-019：刷新完成后 observedAtMs >= t_reset，即使因时钟微抖 elapsed 略大，
+        // 上游闲置分组仍原样返回旧 resetsAt == t_reset 时绝不重入即时刷新。
+        let t_reset = now - 5_000;
+        let agy_after_refresh = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": t_reset + 200,
+            "groups": [{
+                "id": "idle-group",
+                "fiveHour": {"usedPercentage": 0.0, "resetsAt": t_reset}
+            }]
+        });
+        assert!(
+            !usage_requires_immediate_reset_refresh(
+                &agy_after_refresh,
+                std::time::Duration::from_secs(6),
+                now
+            ),
+            "observedAtMs 已越过 resetsAt 后，闲置分组原样返回旧 resetsAt 绝不得再次触发即时刷新"
+        );
+    }
+
+    #[test]
+    fn agy_019_complete_validate_storage_and_merge_share_consistent_observed_at_and_id_bounds() {
+        let now = elves_core::now_ms();
+        // 1) 顶层缺 observedAtMs、仅分组级带合法 observedAtMs：complete / validate_storage / merge 三处一致通过。
+        let per_group_ts = json!({
+            "source": "antigravity-native-usage",
+            "groups": [{
+                "id": "gemini",
+                "observedAtMs": now,
+                "fiveHour": {"usedPercentage": 18.0, "resetsAt": now + 3_600_000}
+            }]
+        });
+        assert!(complete(&per_group_ts));
+        assert!(
+            validate_storage(&json!({"binding": "b1", "scope": "s1", "usage": per_group_ts}))
+                .is_ok()
+        );
+        let merged = merge(&Value::Null, &per_group_ts, false);
+        assert!(
+            merged.is_object(),
+            "仅分组级带 observedAtMs 的合法 AGY 快照在 merge 中不得静默丢弃"
+        );
+        assert_eq!(merged["observedAtMs"], now);
+        assert_eq!(merged["groups"][0]["fiveHour"]["usedPercentage"], 18.0);
+
+        // 2) 观测时间超前 > 30s 与 id > 80 字节：complete / validate_storage / merge 三处一致拒绝。
+        let future_ts = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now + 120_000,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 10.0, "resetsAt": now + 3_600_000}
+            }]
+        });
+        assert!(!complete(&future_ts));
+        assert!(
+            validate_storage(&json!({"binding": "b1", "scope": "s1", "usage": future_ts})).is_err()
+        );
+        assert!(merge(&Value::Null, &future_ts, false).is_null());
+
+        let overlong_id = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now,
+            "groups": [{
+                "id": "g".repeat(81),
+                "fiveHour": {"usedPercentage": 10.0, "resetsAt": now + 3_600_000}
+            }]
+        });
+        assert!(!complete(&overlong_id));
+        assert!(
+            validate_storage(&json!({"binding": "b1", "scope": "s1", "usage": overlong_id}))
+                .is_err()
+        );
+        assert!(merge(&Value::Null, &overlong_id, false).is_null());
     }
 }

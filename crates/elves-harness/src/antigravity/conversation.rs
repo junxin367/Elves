@@ -267,6 +267,14 @@ pub(crate) struct Conversation {
     /// 阶段 0.6-1 / 0.6-2：已接收但尚未确认生效（`pendingSteering: true`）引导消息的完整恢复元数据（item_id -> record）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) pending_steering_records: BTreeMap<String, PendingSteeringRecord>,
+    /// AGY-016：流式执行期最近一次将活跃轮次增量落盘（检查点）的毫秒时间戳（纯运行态不序列化），
+    /// 配合 4 秒节流窗口避免高频逐 token 刷写 SQLite WAL。
+    #[serde(skip)]
+    pub(super) last_stream_checkpoint_at_ms: u64,
+    /// AGY-016：自上次检查点落盘以来当前活跃轮次累计公开 `agentMessage` 字节数（纯运行态不序列化）；
+    /// 达到 1024 字节或发生新增工具/工具终态/思考块结束（拉齐至阈值）且满 4 秒节流窗即触发增量落盘。
+    #[serde(skip)]
+    pub(super) stream_checkpoint_agent_bytes: usize,
     #[serde(default, skip_serializing)]
     pub(super) turns: SharedTurns,
 }
@@ -1524,8 +1532,15 @@ impl Conversation {
             .rposition(|turn| is_inherited_turn(turn))
             .map_or(0, |idx| idx + 1);
         let mut task_view_changed = false;
+        let mut prefix_backfilled = false;
         if own_prefix_start < protected_len {
             let own_prefix = &mut self.turns.tracked_arcs_mut()[own_prefix_start..protected_len];
+            // AGY-016：先对服务重启/中断导致内容残缺的托管轮次按用户消息指纹保序回填缺失思考、工具与公开回复，
+            // 再执行用量、分叉锚点、问答、子代理、后台任务、波次边界与检查点同步，避免先同步时遗漏新补回条目。
+            if backfill_interrupted_managed_turns_from_transcript(own_prefix, &turns) {
+                prefix_backfilled = true;
+                task_view_changed = true;
+            }
             sync_turn_usage_from_transcript(own_prefix, &turns);
             sync_turn_fork_message_ids_from_transcript(own_prefix, &turns);
             sync_turn_question_answers_from_transcript(own_prefix, &turns);
@@ -1538,16 +1553,21 @@ impl Conversation {
                     .as_deref()
                     .or(self.passive_wakeup.turn_id()),
             );
-            task_view_changed = task_notices::merge_managed(own_prefix, &turns);
+            task_view_changed |= task_notices::merge_managed(own_prefix, &turns);
             if sync_turn_wave_boundaries_from_transcript(own_prefix, &turns) {
                 task_view_changed = true;
             }
             checkpoints::merge(own_prefix, checkpoints);
         }
+        if prefix_backfilled {
+            self.edit_history_head =
+                format!("agy-head-{}-{}", self.turns.len(), uuid::Uuid::new_v4());
+        }
 
         let Some(tail_start) = find_external_tail_start(&self.turns[..protected_len], &turns)
         else {
             return SyncLocalTurnsOutcome {
+                tail_changed: prefix_backfilled,
                 task_view_changed,
                 ..Default::default()
             };
@@ -1561,6 +1581,7 @@ impl Conversation {
                 .all(|(old, new)| old.as_ref() == new);
         if new_tail.is_empty() || new_tail.len() < existing_tail.len() || tail_equal {
             return SyncLocalTurnsOutcome {
+                tail_changed: prefix_backfilled,
                 task_view_changed,
                 ..Default::default()
             };

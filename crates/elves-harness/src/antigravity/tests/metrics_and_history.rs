@@ -3750,3 +3750,494 @@ async fn opt055_rw_review_fixes_agy_cache_expiry_large_transcript_same_updated_a
     );
     assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
 }
+
+#[tokio::test]
+async fn agy_016_stream_checkpoint_persists_after_4s_throttles_fast_deltas_and_survives_restart() {
+    let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let id = AUDIT_THREAD_ID;
+    let start_ms = now_ms();
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.active_turn_id = Some("agy-turn-stream-1".into());
+        c.turns = vec![json!({
+            "id": "agy-turn-stream-1",
+            "status": "inProgress",
+            "turnStartedAtMs": start_ms,
+            "items": [{
+                "id": "agy-turn-stream-1-user",
+                "type": "userMessage",
+                "sentAtMs": start_ms,
+                "content": [{ "type": "text", "text": "执行长任务" }]
+            }]
+        })]
+        .into();
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
+    }
+
+    // 1) 4 秒节流窗内高频 delta 与工具调用不得重复刷写 SQLite。
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": "正在规划第一步" }
+        }),
+    )
+    .await;
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-fast-1",
+            "kind": "read",
+            "title": "Read Cargo.toml",
+            "status": "in_progress",
+            "rawInput": { "Path": "Cargo.toml" }
+        }),
+    )
+    .await;
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-fast-1",
+            "kind": "read",
+            "title": "Read Cargo.toml",
+            "status": "completed",
+            "rawOutput": "ok"
+        }),
+    )
+    .await;
+    for idx in 0..16 {
+        ag.handle_session_update(
+            id,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("分段回复内容-{idx:02}-{}", "x".repeat(80)) }
+            }),
+        )
+        .await;
+    }
+    let reopened_within_4s = reopened_first_turn(dir.path(), id).await;
+    assert_eq!(
+        reopened_within_4s["items"].as_array().unwrap().len(),
+        1,
+        "4 秒节流窗口内的高频 delta 与工具不得立即重复刷盘，SQLite 仍应只含开轮 userMessage"
+    );
+
+    // 2) 跨过 4 秒后产生新工具调用/回复块：自动触发单轮增量检查点落盘。
+    tokio::time::sleep(Duration::from_millis(4_050)).await;
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-after-4s",
+            "kind": "execute",
+            "title": "cargo check",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "cargo check" }
+        }),
+    )
+    .await;
+
+    // 模拟进程突然崩溃重启：重新打开 SQLite 后，已落盘的思考、读文件、回复与命令步骤均不得丢失。
+    let reopened_after_4s = reopened_first_turn(dir.path(), id).await;
+    assert_eq!(reopened_after_4s["id"], "agy-turn-stream-1");
+    assert_eq!(reopened_after_4s["status"], "interrupted");
+    let recovered_items = reopened_after_4s["items"].as_array().unwrap();
+    assert!(
+        recovered_items.len() >= 4,
+        "跨 4s 产生实质进展后必须已增量落盘 SQLite，崩溃重启后不得只剩 userMessage，实际: {recovered_items:?}"
+    );
+    assert!(
+        recovered_items
+            .iter()
+            .any(|it| it["id"] == "agy-tool-call-fast-1"),
+        "首个工具调用必须在检查点落盘后跨重启保留"
+    );
+    assert!(
+        recovered_items
+            .iter()
+            .any(|it| it["id"] == "agy-tool-call-after-4s" && it["status"] == "interrupted"),
+        "重启时未完结工具应被归一化为 interrupted 而非丢失或残留 inProgress"
+    );
+
+    // 3) 刚完成一次检查点落盘后，4 秒内再收高频大块回复不得重复刷盘。
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "y".repeat(1500) }
+        }),
+    )
+    .await;
+    let reopened_throttled_again = reopened_first_turn(dir.path(), id).await;
+    assert!(
+        !reopened_throttled_again["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["text"].as_str().is_some_and(|t| t.contains("yyyyyy"))),
+        "检查点落盘后 4 秒内不得再次刷盘"
+    );
+
+    // 4) 回拨检查点时间戳模拟跨过下一个 4 秒窗口：此前已累计 >= 1024B 公开回复，下一帧即落盘并清零累计字节。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        assert!(c.last_stream_checkpoint_at_ms > 0);
+        assert!(c.stream_checkpoint_agent_bytes >= 1024);
+        c.last_stream_checkpoint_at_ms = now_ms().saturating_sub(4_500);
+    }
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "尾段确认" }
+        }),
+    )
+    .await;
+    let snap_after_bytes_ckpt = ag.conversation(id).await.unwrap();
+    assert_eq!(
+        snap_after_bytes_ckpt.stream_checkpoint_agent_bytes, 0,
+        "检查点落盘成功后必须清零累计公开回复字节数"
+    );
+    let reopened_after_bytes_ckpt = reopened_first_turn(dir.path(), id).await;
+    assert!(
+        reopened_after_bytes_ckpt["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["text"].as_str().is_some_and(|t| t.contains("尾段确认"))),
+        "跨过 4 秒窗口且累计公开回复 >= 1024B 后必须增量落盘 SQLite"
+    );
+
+    // 5) 思考块结束触发检查点（回拨检查点时间戳，发送思考后切入简短正文关闭思考块，即使正文 < 1024B 也应落盘）。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.last_stream_checkpoint_at_ms = now_ms().saturating_sub(4_500);
+    }
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": "第二段独立思考内容" }
+        }),
+    )
+    .await;
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "短回复收口思考" }
+        }),
+    )
+    .await;
+    let reopened_after_thought = reopened_first_turn(dir.path(), id).await;
+    assert!(
+        reopened_after_thought["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("短回复收口思考"))),
+        "思考块结束且满足 4 秒节流窗时，即使公开正文不足 1024B 也必须增量落盘"
+    );
+
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn agy_016_end_to_end_restart_and_transcript_sync_backfills_interrupted_turn_and_resyncs() {
+    let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let id = AUDIT_THREAD_ID;
+    let ts = rfc3339_ms;
+    let t1_ms = ts("2026-12-11T05:03:01Z");
+    let t2_ms = ts("2026-12-11T06:45:55Z");
+
+    let rows = [
+        json!({"step_index":2571,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-11T05:03:01Z","content":"<USER_REQUEST>\n推送并进入下个阶段\n</USER_REQUEST>"}),
+        json!({"step_index":2572,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-11T05:03:06Z","model":"gemini-helium-xhigh","thinking":"核对变更并准备推送","content":"已完成核对，推送完成。"}),
+        json!({"step_index":2726,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-11T06:45:55Z","content":"<USER_REQUEST>\n继续\n</USER_REQUEST>"}),
+        json!({"step_index":2727,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-11T06:46:00Z","model":"gemini-helium-xhigh","content":"继续下一阶段。"}),
+    ];
+    let _path = write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
+    let (_, mtime, len) = local_store::find_local_transcript_file(dir.path(), "audit").unwrap();
+
+    // 模拟重启前仅落盘第 1 轮用户消息空壳 + 旧版已缓存水位（v20），随后用户又发了第 2 轮“继续”。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.discovered = false;
+        c.history_loaded = true;
+        c.local_projection_version = 20;
+        c.local_transcript_mtime_ms = mtime;
+        c.local_transcript_len = len;
+        c.turns = vec![
+            json!({
+                "id": "agy-turn-4265a019",
+                "status": "interrupted",
+                "turnStartedAtMs": t1_ms + 8,
+                "error": {
+                    "source": "antigravity",
+                    "statusCodeSource": "localFallback",
+                    "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
+                },
+                "items": [{
+                    "id": "agy-turn-4265a019-user",
+                    "type": "userMessage",
+                    "sentAtMs": t1_ms + 8,
+                    "content": [{ "type": "text", "text": "推送并进入下个阶段" }]
+                }]
+            }),
+            json!({
+                "id": "agy-turn-959bc1e4",
+                "status": "completed",
+                "turnStartedAtMs": t2_ms + 485,
+                "turnCompletedAtMs": t2_ms + 6000,
+                "items": [
+                    {
+                        "id": "agy-turn-959bc1e4-user",
+                        "type": "userMessage",
+                        "sentAtMs": t2_ms + 485,
+                        "content": [{ "type": "text", "text": "继续" }]
+                    },
+                    {
+                        "id": "agy-turn-959bc1e4-msg",
+                        "type": "agentMessage",
+                        "status": "completed",
+                        "text": "继续下一阶段。"
+                    }
+                ]
+            }),
+        ]
+        .into();
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
+    }
+
+    ag.published_events.lock().unwrap().clear();
+    let c0 = ag.conversation(id).await.unwrap();
+    let synced = ag
+        .sync_local_transcript_from_root(id, c0, dir.path().to_path_buf())
+        .await;
+    assert!(
+        synced,
+        "升级后同步原生转录必须自动回填 AGY-016 残缺中断轮次"
+    );
+
+    let saw_resync = ag
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["method"] == "remote/resync" && ev["params"]["threadId"] == id);
+    assert!(
+        saw_resync,
+        "回填补齐中断轮次后必须发布 remote/resync 通知前端刷新"
+    );
+
+    // 重新从 SQLite 打开验证回填结果已持久化且第 2 轮零串入（history["data"] 按 turns_desc 倒序返回）。
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    let history = reopened
+        .history_authorized(&json!({ "threadId": id }), None)
+        .await
+        .unwrap();
+    let data = history["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["id"], "agy-turn-959bc1e4");
+    assert_eq!(data[0]["items"].as_array().unwrap().len(), 2);
+    let persisted_t1 = &data[1];
+    assert_eq!(persisted_t1["id"], "agy-turn-4265a019");
+    assert_eq!(persisted_t1["status"], "interrupted");
+    let items = persisted_t1["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["type"], "userMessage");
+    assert_eq!(items[1]["type"], "reasoning");
+    assert_eq!(items[2]["type"], "agentMessage");
+    assert_eq!(items[2]["text"], "已完成核对，推送完成。");
+
+    // 二次同步必须直接命中缓存且幂等返回 false。
+    let c1 = ag.conversation(id).await.unwrap();
+    let synced_again = ag
+        .sync_local_transcript_from_root(id, c1, dir.path().to_path_buf())
+        .await;
+    assert!(!synced_again, "已回填完成后二次同步必须幂等返回 false");
+
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn agy_016_rework_storage_failed_preserves_live_sse_events_after_4s_checkpoint() {
+    let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let id = AUDIT_THREAD_ID;
+    let start_ms = now_ms();
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.active_turn_id = Some("agy-turn-sf-1".into());
+        c.last_stream_checkpoint_at_ms = start_ms.saturating_sub(5_000);
+        c.stream_checkpoint_agent_bytes = 0;
+        c.turns = vec![json!({
+            "id": "agy-turn-sf-1",
+            "status": "inProgress",
+            "turnStartedAtMs": start_ms,
+            "items": [{
+                "id": "agy-turn-sf-1-user",
+                "type": "userMessage",
+                "sentAtMs": start_ms,
+                "content": [{ "type": "text", "text": "存储熔断态实时流测试" }]
+            }]
+        })]
+        .into();
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
+    }
+
+    // 模拟全局存储熔断已置位且检查点 4s 节流窗已满：在途流式工具与长文本更新不得被误判为回滚而吞没 SSE 事件。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.last_stream_checkpoint_at_ms = now_ms().saturating_sub(5_000);
+    }
+    ag.storage_failed.store(true, Ordering::Release);
+    ag.published_events.lock().unwrap().clear();
+
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-sf-tool-1",
+            "kind": "execute",
+            "title": "cargo check",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "cargo check" }
+        }),
+    )
+    .await;
+    ag.handle_session_update(
+        id,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "z".repeat(1200) }
+        }),
+    )
+    .await;
+
+    let emitted = ag.published_events.lock().unwrap().clone();
+    assert!(
+        emitted.iter().any(|ev| {
+            ev["method"] == "item/updated"
+                && ev["params"]["threadId"] == id
+                && ev["params"]["item"]["id"] == "agy-tool-call-sf-tool-1"
+        }),
+        "storage_failed 熔断态跨 4s 触发检查点条件时，在途工具 item/updated 事件不得被吞没: {emitted:?}"
+    );
+    assert!(
+        emitted.iter().any(|ev| {
+            ev["method"] == "item/updated"
+                && ev["params"]["threadId"] == id
+                && ev["params"]["item"]["type"] == "agentMessage"
+        }),
+        "storage_failed 熔断态跨 4s 触发检查点条件时，在途正文 item/updated 事件不得被吞没: {emitted:?}"
+    );
+
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn agy_016_rework2_persist_rollback_preserves_passive_settle_gen_and_reverts_passive_wakeup()
+{
+    // 1) 首波进入被动唤醒时，若首次 persist_locked 失败回滚：
+    //    不得滞留已发布 passive_wakeup.is_active()==true，且不得提前 bump passive_settle_gen。
+    let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let id = AUDIT_THREAD_ID;
+    let start_ms = now_ms();
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.active_turn_id = None;
+        c.turns = vec![json!({
+            "id": "agy-turn-pw-1",
+            "status": "completed",
+            "turnStartedAtMs": start_ms.saturating_sub(10_000),
+            "turnCompletedAtMs": start_ms.saturating_sub(5_000),
+            "items": [{
+                "id": "agy-turn-pw-1-user",
+                "type": "userMessage",
+                "sentAtMs": start_ms.saturating_sub(10_000),
+                "content": [{ "type": "text", "text": "后台任务测试" }]
+            }]
+        })]
+        .into();
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
+    }
+
+    let gen_before_wave = ag.current_passive_settle_gen(id);
+    ag.published_events.lock().unwrap().clear();
+    {
+        let _blocked = crate::storage::block_writes_for_tests(dir.path());
+        ag.handle_session_update(
+            id,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "被动唤醒首帧触发写盘失败" }
+            }),
+        )
+        .await;
+    }
+    assert_eq!(
+        ag.current_passive_settle_gen(id),
+        gen_before_wave,
+        "persist_locked 回滚时绝不得提前 bump passive_settle_gen"
+    );
+    let snap_after_first_fail = ag.conversation(id).await.unwrap();
+    assert!(
+        !snap_after_first_fail.passive_wakeup.is_active(),
+        "首波进入被动唤醒写盘回滚后，已发布快照不得滞留无看门狗的 passive_wakeup=active"
+    );
+    assert!(
+        ag.published_events.lock().unwrap().is_empty(),
+        "写盘回滚帧不得广播任何 SSE 事件"
+    );
+
+    // 2) 已在被动唤醒 active 态时触发 4s 检查点写盘失败回滚：
+    //    必须保留原 active 态且绝不提前 bump passive_settle_gen（防废掉在途旧看门狗导致永久卡死 active）。
+    ag.storage_failed.store(false, Ordering::Release);
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.passive_wakeup.turn_id = Some("agy-turn-pw-1".into());
+        c.passive_wakeup.started_at_ms = Some(start_ms.saturating_sub(6_000));
+        c.last_stream_checkpoint_at_ms = start_ms.saturating_sub(5_000);
+        saved.publish_now();
+    }
+    let gen_before_active_fail = ag.bump_passive_settle_gen(id);
+    {
+        let _blocked = crate::storage::block_writes_for_tests(dir.path());
+        ag.handle_session_update(
+            id,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-pw-rb-1",
+                "kind": "execute",
+                "title": "echo hi",
+                "status": "in_progress",
+                "rawInput": { "CommandLine": "echo hi" }
+            }),
+        )
+        .await;
+    }
+    assert_eq!(
+        ag.current_passive_settle_gen(id),
+        gen_before_active_fail,
+        "活跃被动唤醒检查点写盘回滚时绝不得 bump passive_settle_gen 废掉旧看门狗"
+    );
+    let snap_after_active_fail = ag.conversation(id).await.unwrap();
+    assert!(
+        snap_after_active_fail.passive_wakeup.is_active(),
+        "原已处于被动唤醒 active 态的会话回滚后应保留原 active 态由旧看门狗继续守护"
+    );
+
+    rt.client.close().await;
+}

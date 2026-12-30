@@ -1319,3 +1319,73 @@ async fn reclaim_closes_warm_only_host_after_short_warm_idle_and_keeps_used_host
 
     service.acp_pool.shutdown_all(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn agy_016_reclaim_flushes_unmirrored_dirty_turns_before_detaching_idle_runtime() {
+    let (dir, service, _auth, _runtime) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    let id = "antigravity-audit";
+    let start_ms = crate::antigravity::now_ms();
+    {
+        let mut saved = service.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.turns = vec![json!({
+            "id": "agy-turn-reclaim-1",
+            "status": "completed",
+            "turnStartedAtMs": start_ms,
+            "items": [{
+                "id": "u-reclaim-1",
+                "type": "userMessage",
+                "sentAtMs": start_ms,
+                "content": [{ "type": "text", "text": "回收前测试" }]
+            }]
+        })]
+        .into();
+        service.persist_locked(&mut saved, Some(id)).await.unwrap();
+    }
+
+    // 模拟空闲会话内存轮次残留尚未镜像到 SQLite 的尾帧回复（不调用 persist_locked）。
+    {
+        let mut saved = service.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        if let Some(items) = c.turns[0]["items"].as_array_mut() {
+            items.push(json!({
+                "id": "agy-msg-unmirrored-tail",
+                "type": "agentMessage",
+                "status": "completed",
+                "text": "回收前未刷盘的残留尾帧"
+            }));
+        }
+        assert!(
+            c.turns.has_unmirrored_dirty(),
+            "前置条件：内存中必须存在未镜像脏轮次"
+        );
+    }
+
+    let reclaimed = service.reclaim_runtimes(&immediately()).await;
+    assert_eq!(reclaimed, 1, "空闲会话应被正常回收解绑");
+    assert!(
+        !service
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(id)
+            .unwrap()
+            .turns
+            .has_unmirrored_dirty(),
+        "回收解绑前必须刷清未镜像脏轮次"
+    );
+
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    let history = reopened
+        .history_authorized(&json!({ "threadId": id }), None)
+        .await
+        .unwrap();
+    let items = history["data"][0]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|it| it["id"] == "agy-msg-unmirrored-tail"
+                && it["text"] == "回收前未刷盘的残留尾帧"),
+        "重开 SQLite 后必须能读到回收前刷清的残留尾帧，实际: {items:?}"
+    );
+}

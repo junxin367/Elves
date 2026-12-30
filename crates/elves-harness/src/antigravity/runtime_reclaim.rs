@@ -22,7 +22,7 @@
 //! 回收走优雅关闭（先 `session/close`，宿主退出时再关闭 stdin 等原生 CLI 自行落盘退出，超时才强杀整棵进程树），
 //! 因为直接强杀会留下过期的 RUNNING 摘要。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,14 +130,7 @@ impl Antigravity {
                     self.sync_local_transcript_if_available(&id).await;
                 })
                 .await;
-            let waiting: HashSet<String> = self
-                .requests
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, map)| !map.is_empty())
-                .map(|(id, _)| id.clone())
-                .collect();
+            let waiting = self.waiting_request_thread_ids().await;
             let states: HashMap<String, SessionState> =
                 self.saved
                     .read_snapshot()
@@ -435,6 +428,33 @@ impl Antigravity {
         reclaimed
     }
 
+    /// AGY-016：主动回收解绑空闲 ACP 会话/宿主前，若目标会话存在尚未镜像至 SQLite 的脏轮次，
+    /// 执行一次增量 `persist_locked` 刷清残留尾帧，防止解绑退出后丢失内存尾帧。
+    /// 调用方须已持有 `lifecycle_gate` 读锁与目标会话锁。
+    async fn flush_unmirrored_dirty_turns_locked(&self, id: &str) {
+        if !self.is_accepting() {
+            return;
+        }
+        let has_dirty = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(id)
+            .is_some_and(|c| c.turns.has_unmirrored_dirty());
+        if !has_dirty {
+            return;
+        }
+        let mut saved = self.saved.lock().await;
+        if saved.conversations.get(id).is_some_and(|c| {
+            c.can_accept_runtime_write()
+                && !c.active()
+                && !c.compacting()
+                && c.turns.has_unmirrored_dirty()
+        }) {
+            let _ = self.persist_locked(&mut saved, Some(id)).await;
+        }
+    }
+
     /// 在会话锁与存档锁内复核仍然空闲后摘除并关闭；任何一项复核不通过都放弃本次回收。
     /// 锁序遵循 `lifecycle_gate -> thread_lock -> saved -> requests / runtimes`。
     async fn reclaim_one(
@@ -464,6 +484,7 @@ impl Antigravity {
         let Ok(_guard) = lock.try_lock() else {
             return false;
         };
+        self.flush_unmirrored_dirty_turns_locked(id).await;
         // 复核时间戳：从挑选到拿到锁之间进程可能又有了动静（例如被动唤醒推来的帧）。
         let min_idle = match reason {
             ReclaimReason::Idle => policy.idle_after,
