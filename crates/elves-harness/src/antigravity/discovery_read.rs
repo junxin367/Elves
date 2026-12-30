@@ -2074,15 +2074,177 @@ impl Antigravity {
         self.session_metrics_from_root(c, root).await
     }
 
+    /// OPT-055（RW-1）：冷会话经 SQLite 只读轻量查询加载局部临时轮次供统计计算
+    /// （物理零触碰/零解压 `session_item_outputs` 大工具输出表，绝不写回 `TurnSlot` 或污染 `BoundedTurnCache`）；
+    /// 返回 `(working_turns, cacheable)`，仅来自已对齐 SQLite 的可靠结果允许写入冷统计缓存。
+    async fn load_cold_working_turns(&self, id: &str) -> (Vec<Arc<Value>>, bool) {
+        match self
+            .session_store
+            .load_cold_turns_unhydrated_if_fresh(id, || self.export_session_store_snapshot(id))
+            .await
+        {
+            crate::session_store_bridge::ColdTurnsLoadResult::Memory(turns) => {
+                (turns.as_ref().clone(), false)
+            }
+            crate::session_store_bridge::ColdTurnsLoadResult::Sqlite(turns) => {
+                (turns.into_iter().map(Arc::new).collect(), true)
+            }
+            crate::session_store_bridge::ColdTurnsLoadResult::Deleted
+            | crate::session_store_bridge::ColdTurnsLoadResult::Unavailable => (Vec::new(), false),
+        }
+    }
+
+    fn build_cold_metrics_key(
+        c: &Conversation,
+        content_generation: u64,
+        configured_context_window: Option<u64>,
+        root: Option<&PathBuf>,
+        transcript_file: Option<(PathBuf, u64, u64)>,
+    ) -> super::AgyColdMetricsKey {
+        super::AgyColdMetricsKey {
+            native_id: c.native_id.clone(),
+            updated_at: c.updated_at,
+            content_generation,
+            local_transcript_mtime_ms: c.local_transcript_mtime_ms,
+            local_transcript_len: c.local_transcript_len,
+            local_projection_version: c.local_projection_version,
+            history_loaded: c.history_loaded,
+            edit_history_head: c.edit_history_head.clone(),
+            model: c.model.clone(),
+            configured_context_window,
+            rewound_transcript_len: c.rewound_transcript_len,
+            root_path: root.cloned(),
+            transcript_file,
+            token_usage_sig: serde_json::to_string(&c.token_usage).unwrap_or_default(),
+        }
+    }
+
+    fn lookup_cold_metrics_cache(&self, id: &str, key: &super::AgyColdMetricsKey) -> Option<Value> {
+        let mut metrics = self
+            .cold_session_metrics_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .filter(|(cached_key, _)| cached_key == key)
+            .map(|(_, metrics)| metrics.clone())?;
+        // OPT-055（RW-1 / A1+B1）：命中冷缓存后必须按实时墙钟刷新 `cacheRemainingMs`，
+        // 避免 Gemini 15 分钟提示词缓存倒计时在空闲轮询期间永久冻结。
+        if let Some(expires_at) = metrics["cacheExpiresAtMs"].as_u64() {
+            metrics["cacheRemainingMs"] = json!(expires_at.saturating_sub(now_ms()));
+        }
+        Some(metrics)
+    }
+
+    fn store_cold_metrics_cache(&self, id: &str, key: super::AgyColdMetricsKey, metrics: &Value) {
+        let mut cache = self
+            .cold_session_metrics_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 && !cache.contains_key(id) {
+            cache.clear();
+        }
+        cache.insert(id.to_owned(), (key, metrics.clone()));
+    }
+
+    /// OPT-055（RW-1 / A4）：区分“无转录文件”（`Some(None)`）与“瞬时权限/I/O 错误”（`None`），
+    /// 绝不吞错映射为无转录态以免绕过错误上报或误命中旧无转录缓存。
+    pub(super) async fn probe_cold_transcript_meta(
+        &self,
+        root: Option<&PathBuf>,
+        native_id: &str,
+    ) -> Option<Option<(PathBuf, u64, u64)>> {
+        let Some(root_probe) = root.cloned() else {
+            return Some(None);
+        };
+        let native_probe = native_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            local_store::find_metrics_transcript_file_checked(&root_probe, &native_probe)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+    }
+
+    fn cold_metrics_cache_key_if_storable(
+        &self,
+        c: &Conversation,
+        current: &Conversation,
+        start_content_gen: u64,
+        configured_window: Option<u64>,
+        root: Option<&PathBuf>,
+        cold_transcript_file: Option<(PathBuf, u64, u64)>,
+    ) -> Option<super::AgyColdMetricsKey> {
+        if !(current.turns.loaded_arc().is_none()
+            && !current.active()
+            && !current.compacting()
+            && current.passive_wakeup.turn_id().is_none()
+            && current.updated_at == c.updated_at
+            && current.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+            && current.local_transcript_len == c.local_transcript_len
+            && current.local_projection_version == c.local_projection_version
+            && current.history_loaded == c.history_loaded
+            && current.model == c.model
+            && current.rewound_transcript_len == c.rewound_transcript_len
+            && current.token_usage == c.token_usage
+            && self.session_store.expected_content_generation(&c.id) == start_content_gen
+            && self.configured_context_window(&c.config.instance_id()) == configured_window)
+        {
+            return None;
+        }
+        Some(Self::build_cold_metrics_key(
+            current,
+            start_content_gen,
+            configured_window,
+            root,
+            cold_transcript_file,
+        ))
+    }
+
     pub(super) async fn session_metrics_from_root(
         &self,
         mut c: Conversation,
         root: Option<PathBuf>,
     ) -> anyhow::Result<Value> {
         // 与其他实例共用 2 秒刷新：执行中只读当前会话追加的统计记录，不同步正文、不取得发送锁。
-        let requested_turn = c
-            .turns
-            .last()
+        // OPT-055（RW-1）：仅检查已驻留内存的 `loaded_arc()`，绝不调 `c.turns.last()` 唤醒冷会话缓存槽；
+        // 非活跃冷会话先做带错误感知的轻量转录文件 `stat` 并查有界结果缓存，命中时 0 次 SQLite 查询、0 次转录全文解析。
+        let loaded_turns = c.turns.loaded_arc();
+        let configured_window = self.configured_context_window(&c.config.instance_id());
+        let start_content_gen = self.session_store.expected_content_generation(&c.id);
+        let mut cold_eligible = loaded_turns.is_none()
+            && !c.active()
+            && !c.compacting()
+            && c.passive_wakeup.turn_id().is_none();
+        let cold_transcript_file = if cold_eligible {
+            match self
+                .probe_cold_transcript_meta(root.as_ref(), &c.native_id)
+                .await
+            {
+                Some(file_meta) => file_meta,
+                None => {
+                    // 磁盘/WSL 9P 瞬时 I/O 错误：跳过冷缓存，交由下方 `read_persisted` 按原契约上报错误。
+                    cold_eligible = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if cold_eligible {
+            let probe_key = Self::build_cold_metrics_key(
+                &c,
+                start_content_gen,
+                configured_window,
+                root.as_ref(),
+                cold_transcript_file.clone(),
+            );
+            if let Some(cached) = self.lookup_cold_metrics_cache(&c.id, &probe_key) {
+                return Ok(cached);
+            }
+        }
+        let requested_turn = loaded_turns
+            .as_deref()
+            .and_then(|turns| turns.last())
             .and_then(|t| t["id"].as_str())
             .map(str::to_owned);
         // 若刚完成 `/rewind` 且原生转录文件尚未增长超过回退水位，跳过旧尾部统计避免把已回退轮次用量写回。
@@ -2106,12 +2268,19 @@ impl Antigravity {
         } else {
             None
         };
+        // OPT-055（RW-1）：统计计算一律在局部临时 `working_turns` 上进行；冷会话经轻量 `load_session_turns_unhydrated`
+        // 只读加载临时轮次，零解压 `session_item_outputs`、绝不唤醒 `TurnSlot`，且保持热冷指标逐字段一致。
+        let (mut working_turns, cold_turns_cacheable): (Vec<Arc<Value>>, bool) =
+            match loaded_turns.as_deref() {
+                Some(loaded) => (loaded.clone(), false),
+                None => self.load_cold_working_turns(&c.id).await,
+            };
         if let Some(snapshot) = &snapshot {
             // 新建空侧边或尚未完成历史回放的分支会话绝不直接回填原生父历史轮次，防止父会话速度污染侧边统计。
-            if c.turns.is_empty() && !c.is_side() && c.forked_from.is_none() {
-                c.turns = snapshot.turns.clone().into();
-            } else if !c.turns.is_empty() {
-                sync_turn_usage_from_transcript(c.turns.untracked_arcs_mut(), &snapshot.turns);
+            if working_turns.is_empty() && !c.is_side() && c.forked_from.is_none() {
+                working_turns = snapshot.turns.iter().cloned().map(Arc::new).collect();
+            } else if !working_turns.is_empty() {
+                sync_turn_usage_from_transcript(&mut working_turns, &snapshot.turns);
             }
         }
         // 历史编辑/新轮次在读取期间改变身份时丢弃旧快照；前端会按当前轮次立即再读。
@@ -2195,14 +2364,14 @@ impl Antigravity {
         let effective_usage = projection::apply_configured_context_window(
             &c.token_usage,
             &c.model,
-            self.configured_context_window(&c.config.instance_id()),
+            configured_window,
         );
         let passive = c
             .passive_wakeup
             .turn_id()
             .zip(c.passive_wakeup.started_at_ms);
         let mut metrics = projection::compute_session_metrics_with_passive(
-            c.turns.as_arcs(),
+            &working_turns,
             &effective_usage,
             &c.model,
             now_ms(),
@@ -2211,20 +2380,20 @@ impl Antigravity {
         if metrics.is_object() {
             // 本轮第一个已完成请求即可结算，不等待 ACP prompt 结束；只复用已有轮次归属，不扫描其他实例。
             // Windows 下对 WSL 活跃 WAL 会话库经目标 WSL 内无窗口 python3 只读查询，避免跨 9P 无法取 SQLite 锁。
-            if let (Some(root), Some(s)) = (root, snapshot.as_ref()) {
+            if let (Some(root), Some(s)) = (root.as_ref(), snapshot.as_ref()) {
                 let side_fork_guard = c
                     .side
                     .as_ref()
                     .map(|side| (side.fork_parent_latest_turn_ms, side.forked_at_ms));
                 let session = super::request_timing::session_witnesses_with_guard(
-                    c.turns.as_arcs(),
+                    &working_turns,
                     s,
                     side_fork_guard,
                 );
                 if !session.turns.is_empty() {
                     match super::request_timing::read_session_for_config(
                         &c.config,
-                        &root,
+                        root,
                         &c.native_id,
                         &session,
                     )
@@ -2250,7 +2419,7 @@ impl Antigravity {
             let usage = snapshot
                 .as_ref()
                 .filter(|s| s.complete)
-                .map(|s| reconciled_session_usage(&c.turns, s));
+                .map(|s| reconciled_session_usage(&working_turns, s));
             if let Some((usage, total)) =
                 usage.and_then(|u| transcript_metrics::total(&u).map(|n| (u, n)))
             {
@@ -2275,21 +2444,46 @@ impl Antigravity {
             }
         }
         // 本地库读取不持发送锁；读取中若换轮、回退或换原生会话，则不用迟到的结果覆盖新轮。
-        if !self
-            .saved
-            .read_snapshot()
-            .conversations
-            .get(&c.id)
-            .is_some_and(|current| {
+        // OPT-055（RW-1）：改用 `current.turns.loaded_arc()` 避免在收尾校验唤醒冷会话；
+        // 请求首尾均已加载正文时核对末轮 ID，非活跃稳定冷会话校验通过且无瞬态降级时写入有界结果缓存。
+        let cache_key_to_store = {
+            let snap = self.saved.read_snapshot();
+            let Some(current) = snap.conversations.get(&c.id).filter(|current| {
+                let current_loaded = current.turns.loaded_arc();
+                let turn_matches = match (&loaded_turns, &current_loaded) {
+                    (Some(_), Some(cur_turns)) => {
+                        cur_turns.last().and_then(|t| t["id"].as_str()) == requested_turn.as_deref()
+                    }
+                    _ => true,
+                };
                 !current.deleted
                     && current.native_id == c.native_id
                     && current.edit_history_head == c.edit_history_head
                     && current.active_turn_id == c.active_turn_id
-                    && current.turns.last().and_then(|t| t["id"].as_str())
-                        == requested_turn.as_deref()
-            })
-        {
-            return Ok(Value::Null);
+                    && turn_matches
+            }) else {
+                return Ok(Value::Null);
+            };
+            if cold_eligible
+                && cold_turns_cacheable
+                && metrics.is_object()
+                && metrics["requestTimingUnavailable"] != true
+                && snapshot.as_ref().is_none_or(|s| s.complete)
+            {
+                self.cold_metrics_cache_key_if_storable(
+                    &c,
+                    current,
+                    start_content_gen,
+                    configured_window,
+                    root.as_ref(),
+                    cold_transcript_file,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(store_key) = cache_key_to_store {
+            self.store_cold_metrics_cache(&c.id, store_key, &metrics);
         }
         Ok(metrics)
     }
@@ -2523,6 +2717,124 @@ impl Antigravity {
         Ok(state)
     }
 
+    /// 从按时间升序排列的轮次切片中逆序查找指定 `client_id` 的原生送达或拒绝证据（热/冷两分支共用）。
+    fn find_queue_send_evidence<T: std::borrow::Borrow<Value>>(
+        id: &str,
+        client_id: &str,
+        turns: &[T],
+    ) -> (Option<Value>, Option<Value>) {
+        // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
+        let mut rejection = None;
+        let mut delivered_reply: Option<Value> = None;
+        for turn_ref in turns.iter().rev() {
+            let turn = turn_ref.borrow();
+            if let Some(item) = turn["items"].as_array().and_then(|items| {
+                items.iter().find(|i| {
+                    i["type"] == "userMessage"
+                        && i["clientId"] == client_id
+                        && i["remotePendingInput"] != true
+                })
+            }) {
+                let mut reply = json!({
+                    "ok": true,
+                    "threadId": id,
+                    "clientUserMessageId": client_id,
+                    "state": "delivered",
+                    "confirmed": true,
+                    "deliveryState": "accepted",
+                    "turnId": turn["id"],
+                    "messageId": item["id"]
+                });
+                let sent_at = item["sentAtMs"]
+                    .as_u64()
+                    .or_else(|| turn["turnStartedAtMs"].as_u64())
+                    .unwrap_or(0);
+                let pending_steering = item["pendingSteering"] == true;
+                elves_protocol_types::apply_steering_receipt_fields(
+                    &mut reply,
+                    client_id,
+                    turn["id"].as_str(),
+                    sent_at,
+                    pending_steering,
+                );
+                delivered_reply = Some(reply);
+                break;
+            }
+            if elves_protocol_types::TurnRef::new(turn).rejected_input_id() == Some(client_id)
+                && turn["error"]["source"] == "antigravity"
+            {
+                rejection.get_or_insert(turn["error"].clone());
+            }
+        }
+        (delivered_reply, rejection)
+    }
+
+    /// OPT-055（RW-2）：冷会话按 `page.start_index` 分页游标循环从最新轮向第 0 轮回溯查找原生送达/拒绝证据，
+    /// 绝不触碰 `session_item_outputs` 与 `TurnSlot`，并与热会话 `turns.iter().rev()` 保持 100% 逆序语义等价。
+    async fn find_cold_queue_send_evidence(
+        &self,
+        id: &str,
+        client_id: &str,
+    ) -> (Option<Value>, Option<Value>) {
+        match self
+            .session_store
+            .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+            .await
+        {
+            Ok(crate::session_store_bridge::FreshReadSource::Memory(mem)) => {
+                return Self::find_queue_send_evidence(id, client_id, &mem.turns);
+            }
+            Ok(crate::session_store_bridge::FreshReadSource::Sqlite) => {}
+            Ok(crate::session_store_bridge::FreshReadSource::Deleted)
+            | Ok(crate::session_store_bridge::FreshReadSource::Syncing)
+            | Err(_) => return (None, None),
+        }
+        let mut cursor: Option<usize> = None;
+        let mut page_limit = 20usize;
+        let mut retried_out_of_range = false;
+        let mut delivered_reply: Option<Value> = None;
+        let mut rejection: Option<Value> = None;
+        loop {
+            let Ok(page) = self
+                .session_store
+                .query_history_page(id.to_owned(), cursor, page_limit, false)
+                .await
+            else {
+                break;
+            };
+            if page.cursor_out_of_range && !retried_out_of_range {
+                cursor = None;
+                page_limit = 20;
+                retried_out_of_range = true;
+                continue;
+            }
+            if page.turns_desc.is_empty() {
+                break;
+            }
+            let page_asc: Vec<Value> = page
+                .turns_desc
+                .into_iter()
+                .rev()
+                .map(elves_session_store::StoredTurn::into_internal_turn)
+                .collect();
+            let (page_delivered, page_rejection) =
+                Self::find_queue_send_evidence(id, client_id, &page_asc);
+            if let Some(reply) = page_delivered {
+                delivered_reply = Some(reply);
+                break;
+            }
+            if let Some(err) = page_rejection {
+                rejection.get_or_insert(err);
+            }
+            if page.start_index == 0 || cursor.is_some_and(|prev| page.start_index >= prev) {
+                break;
+            }
+            cursor = Some(page.start_index);
+            page_limit = 50;
+        }
+        (delivered_reply, rejection)
+    }
+
     pub(crate) async fn queue_send_state(&self, payload: &Value) -> anyhow::Result<Value> {
         let id = payload["threadId"]
             .as_str()
@@ -2531,90 +2843,45 @@ impl Antigravity {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| error(400, "缺少客户端消息标识"))?;
-        let (delivered_reply, rejection, has_unknown_entry, fallback_state) = {
+        let (loaded_turns, has_unknown_entry, fallback_state) = {
             let saved = self.saved.read_snapshot();
             let c = saved
                 .conversations
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-            // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
-            // OPT-003：当在 turns 中确认到匹配 client_id 的原生送达或拒绝证据时，自动核销残留的 unknown 队列项防死锁。
-            let mut rejection = None;
-            let mut delivered_reply: Option<Value> = None;
-            for turn in c.turns.iter().rev() {
-                if let Some(item) = turn["items"].as_array().and_then(|items| {
-                    items.iter().find(|i| {
-                        i["type"] == "userMessage"
-                            && i["clientId"] == client_id
-                            && i["remotePendingInput"] != true
-                    })
-                }) {
-                    let mut reply = json!({
-                        "ok": true,
-                        "threadId": id,
-                        "clientUserMessageId": client_id,
-                        "state": "delivered",
-                        "confirmed": true,
-                        "deliveryState": "accepted",
-                        "turnId": turn["id"],
-                        "messageId": item["id"]
-                    });
-                    let sent_at = item["sentAtMs"]
-                        .as_u64()
-                        .or_else(|| turn["turnStartedAtMs"].as_u64())
-                        .unwrap_or(0);
-                    let pending_steering = item["pendingSteering"] == true;
-                    elves_protocol_types::apply_steering_receipt_fields(
-                        &mut reply,
-                        client_id,
-                        turn["id"].as_str(),
-                        sent_at,
-                        pending_steering,
-                    );
-                    delivered_reply = Some(reply);
-                    break;
-                }
-                if elves_protocol_types::TurnRef::new(turn).rejected_input_id() == Some(client_id)
-                    && turn["error"]["source"] == "antigravity"
-                {
-                    rejection.get_or_insert(turn["error"].clone());
-                }
-            }
+            let loaded_turns = c.turns.loaded_arc();
             let has_unknown_entry = c
                 .remote_queue
                 .messages
                 .iter()
                 .any(|m| m.id == client_id && m.state == "unknown");
-            let fallback_state = if delivered_reply.is_none() && rejection.is_none() {
-                let queued = c.remote_queue.messages.iter().any(|m| {
-                    !m.compact
-                        && !m.direct
-                        && m.id == client_id
-                        && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing")
-                });
-                let mut state = if queued {
-                    c.remote_queue.snapshot(id, &self.epoch)
-                } else {
-                    json!({"ok":true,"threadId":id})
-                };
-                state["clientUserMessageId"] = json!(client_id);
-                state["confirmed"] = json!(queued);
-                state["deliveryState"] = json!(if queued { "queued" } else { "unknown" });
-                state["state"] = state["deliveryState"].clone();
-                if queued {
-                    state["messageId"] = json!(client_id);
-                }
-                Some(state)
+            let queued = c.remote_queue.messages.iter().any(|m| {
+                !m.compact
+                    && !m.direct
+                    && m.id == client_id
+                    && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing")
+            });
+            let mut state = if queued {
+                c.remote_queue.snapshot(id, &self.epoch)
             } else {
-                None
+                json!({"ok":true,"threadId":id})
             };
-            (
-                delivered_reply,
-                rejection,
-                has_unknown_entry,
-                fallback_state,
-            )
+            state["clientUserMessageId"] = json!(client_id);
+            state["confirmed"] = json!(queued);
+            state["deliveryState"] = json!(if queued { "queued" } else { "unknown" });
+            state["state"] = state["deliveryState"].clone();
+            if queued {
+                state["messageId"] = json!(client_id);
+            }
+            (loaded_turns, has_unknown_entry, state)
+        };
+        // OPT-003 / OPT-055（RW-2）：热会话直接在内存切片查找；冷会话按分页游标从最新轮回溯至第 0 轮，
+        // 绝不唤醒 `TurnSlot` 污染 `BoundedTurnCache`，查到证据后自动核销残留 unknown 队列项防死锁。
+        let (delivered_reply, rejection) = if let Some(loaded) = loaded_turns.as_deref() {
+            Self::find_queue_send_evidence(id, client_id, loaded)
+        } else {
+            self.find_cold_queue_send_evidence(id, client_id).await
         };
         if delivered_reply.is_some() || rejection.is_some() {
             if has_unknown_entry {
@@ -2662,7 +2929,7 @@ impl Antigravity {
                 return Ok(reply);
             }
         }
-        Ok(fallback_state.unwrap())
+        Ok(fallback_state)
     }
 
     /// 定位目标 Antigravity 实例的 `~/.gemini` 本地配置与转录根目录（本机或 WSL UNC）。

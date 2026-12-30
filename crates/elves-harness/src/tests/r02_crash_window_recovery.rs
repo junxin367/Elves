@@ -810,3 +810,566 @@ async fn r21_compensation_failure_pauses_writes_and_logs_diagnostic_until_restar
     )
     .await;
 }
+
+#[tokio::test]
+async fn opt055_pb3_startup_light_index_zero_turn_reads_and_crash_window_fidelity() {
+    // 1. 50 个已同步 completed 会话（25 Claude + 25 AGY，含大载荷）重启对账读取 `session_turns` 次数严格为 0，
+    //    且在物理删除 `session_turns` 表的副本库上启动对账仍 100% 正常（防 list_backend_session_recovery_index 偷偷 JOIN 大表假绿）。
+    let synced_dir = tempfile::tempdir().unwrap();
+    let big_body = "SYNCED-BIG-PAYLOAD-".repeat(256);
+    {
+        let ctrl = HarnessController::new(synced_dir.path().to_path_buf()).unwrap();
+        for idx in 0..25usize {
+            let cl_uuid = format!("77777777-1111-4222-8333-4444444444{idx:02}");
+            let cl_id = format!("claude-{cl_uuid}");
+            ctrl.engines
+                .claude()
+                .test_create_conversation_and_save(
+                    &cl_id,
+                    &cl_uuid,
+                    &format!("已同步 Claude {idx}"),
+                    turn_json(&format!("cl-s-{idx}"), "completed", &big_body),
+                )
+                .await
+                .unwrap();
+
+            let agy_uuid = format!("88888888-1111-4222-8333-4444444444{idx:02}");
+            let agy_id = format!("antigravity-{agy_uuid}");
+            ctrl.engines
+                .antigravity()
+                .test_create_conversation_and_save(
+                    &agy_id,
+                    &agy_uuid,
+                    &format!("已同步 AGY {idx}"),
+                    turn_json(&format!("agy-s-{idx}"), "completed", &big_body),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let restarted_synced = HarnessController::new(synced_dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        restarted_synced
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        0,
+        "50 个常规已同步 completed 会话重启对账读取 session_turns 次数必须严格为 0"
+    );
+    assert_eq!(
+        list_sidebar_ids(&restarted_synced, "claude").await.len(),
+        25
+    );
+    assert_eq!(
+        list_sidebar_ids(&restarted_synced, "antigravity")
+            .await
+            .len(),
+        25
+    );
+    drop(restarted_synced);
+
+    // 物理铁证：拷贝目录后移除 `session_turns` 的 `turn_seq`/`payload_json` 列（仅保留 `init_schema` 所需最小列），
+    // 并清空 1 个已同步会话在 `harness.db` 中的 title，验证 `HarnessController::new` 启动轻索引对账既零错误
+    // 又真实执行了 `session_meta` 轻元数据提升（一旦 `list_backend_session_recovery_index` 重新 JOIN `session_turns` 立即报错拦截）。
+    let dropped_dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(synced_dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dropped_dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let probe_cl_id = "claude-77777777-1111-4222-8333-444444444400";
+    {
+        let db = crate::storage::Database::open(dropped_dir.path()).unwrap();
+        let mut cl_state: Value = db.load(crate::storage::Domain::Claude).unwrap();
+        cl_state["conversations"][probe_cl_id]["title"] = json!("");
+        db.write(crate::storage::Domain::Claude, &cl_state).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(
+            dropped_dir
+                .path()
+                .join(crate::session_store_bridge::SESSION_STORE_DB_FILE),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE session_turns;
+             CREATE TABLE session_turns (
+                 session_id TEXT NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 internal_meta_json TEXT NOT NULL DEFAULT '{}'
+             );",
+        )
+        .unwrap();
+    }
+    let restarted_dropped = HarnessController::new(dropped_dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        restarted_dropped
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        0
+    );
+    assert_eq!(
+        restarted_dropped
+            .engines
+            .session_store()
+            .list_backend_recovery_index_blocking("claude")
+            .expect("轻索引对账绝不得访问 session_turns.turn_seq/payload_json")
+            .len(),
+        25
+    );
+    assert_eq!(
+        restarted_dropped
+            .engines
+            .session_store()
+            .list_backend_recovery_index_blocking("antigravity")
+            .expect("轻索引对账绝不得访问 session_turns.turn_seq/payload_json")
+            .len(),
+        25
+    );
+    let probe_summary = restarted_dropped
+        .engines
+        .claude()
+        .test_read_memory_summary(probe_cl_id)
+        .expect("探针会话应存在");
+    assert_eq!(
+        probe_summary.0, "已同步 Claude 0",
+        "轻索引对账必须真实执行并用 session_meta 补齐缺失 title（防止错误被静默吞掉假绿）"
+    );
+    assert_eq!(
+        list_sidebar_ids(&restarted_dropped, "claude").await.len(),
+        25
+    );
+    assert_eq!(
+        list_sidebar_ids(&restarted_dropped, "antigravity")
+            .await
+            .len(),
+        25
+    );
+    drop(restarted_dropped);
+
+    // 2. 两库崩溃窗口 4 场景全保真恢复：新建未入 harness.db、inProgress 末轮、含残留被动项末轮、删除屏障拦截。
+    let crash_dir = tempfile::tempdir().unwrap();
+    let cl_inprog_uuid = "99999999-1111-4222-8333-444444444401";
+    let cl_inprog_id = format!("claude-{cl_inprog_uuid}");
+    let agy_passive_uuid = "99999999-1111-4222-8333-444444444402";
+    let agy_passive_id = format!("antigravity-{agy_passive_uuid}");
+    let cl_orphan_uuid = "99999999-1111-4222-8333-444444444403";
+    let cl_orphan_id = format!("claude-{cl_orphan_uuid}");
+    let agy_orphan_uuid = "99999999-1111-4222-8333-444444444404";
+    let agy_orphan_id = format!("antigravity-{agy_orphan_uuid}");
+    let agy_barrier_uuid = "99999999-1111-4222-8333-444444444405";
+    let agy_barrier_id = format!("antigravity-{agy_barrier_uuid}");
+
+    {
+        let ctrl = HarnessController::new(crash_dir.path().to_path_buf()).unwrap();
+        ctrl.engines
+            .claude()
+            .test_create_conversation_and_save(
+                &cl_inprog_id,
+                cl_inprog_uuid,
+                "Claude 崩溃前已完成",
+                turn_json("cl-p0", "completed", "已落盘轮"),
+            )
+            .await
+            .unwrap();
+        ctrl.engines
+            .antigravity()
+            .test_create_conversation_and_save(
+                &agy_passive_id,
+                agy_passive_uuid,
+                "AGY 残留被动项会话",
+                turn_json("agy-p0", "completed", "已落盘轮"),
+            )
+            .await
+            .unwrap();
+        // 注册删除屏障后，向 session-store.db 塞入僵尸行验证绝不复活且不读 session_turns。
+        let barrier_store =
+            crate::session_deletion::Store::new(crash_dir.path(), "antigravity").unwrap();
+        barrier_store
+            .save(make_deletion_record(
+                &agy_barrier_id,
+                "antigravity:local",
+                agy_barrier_uuid,
+            ))
+            .unwrap();
+    }
+
+    // 模拟崩溃窗口：仅向 `session-store.db` 写入已提交轮次而 `harness.db` 停留在旧态。
+    {
+        let store = elves_session_store::SessionStore::open(
+            crash_dir
+                .path()
+                .join(crate::session_store_bridge::SESSION_STORE_DB_FILE),
+        )
+        .unwrap();
+        // (a) Claude 新建未入 harness.db
+        let mut meta_cl_orphan = elves_session_store::SessionMeta::new(
+            &cl_orphan_id,
+            "claude",
+            "claude:local",
+            cl_orphan_uuid,
+            "孤儿 Claude 新会话",
+            1_700_000_100_000,
+            1_700_000_200_000,
+        );
+        meta_cl_orphan.turn_count = 1;
+        store.upsert_session_meta(&meta_cl_orphan).unwrap();
+        store
+            .upsert_turn(
+                &cl_orphan_id,
+                0,
+                &turn_json("cl-orphan-t0", "completed", "孤儿 Claude 正文"),
+                1_700_000_200_000,
+            )
+            .unwrap();
+
+        // (b) AGY 新建未入 harness.db
+        let mut meta_agy_orphan = elves_session_store::SessionMeta::new(
+            &agy_orphan_id,
+            "antigravity",
+            "antigravity:local",
+            agy_orphan_uuid,
+            "孤儿 AGY 新会话",
+            1_700_000_100_000,
+            1_700_000_200_000,
+        );
+        meta_agy_orphan.turn_count = 1;
+        store.upsert_session_meta(&meta_agy_orphan).unwrap();
+        store
+            .upsert_turn(
+                &agy_orphan_id,
+                0,
+                &turn_json("agy-orphan-t0", "completed", "孤儿 AGY 正文"),
+                1_700_000_200_000,
+            )
+            .unwrap();
+
+        // (c) Claude 末轮 inProgress 崩溃
+        let mut meta_cl_inprog = store.get_session_meta(&cl_inprog_id).unwrap().unwrap();
+        meta_cl_inprog.updated_at_ms += 50_000;
+        store.upsert_session_meta(&meta_cl_inprog).unwrap();
+        store
+            .upsert_turn(
+                &cl_inprog_id,
+                1,
+                &turn_json("cl-p1-running", "inProgress", "崩溃前进行中轮次"),
+                meta_cl_inprog.updated_at_ms,
+            )
+            .unwrap();
+
+        // (d) AGY 末轮 status=completed 但含残留被动 inProgress 非子代理条目（updated_at 较新）
+        let mut meta_agy_passive = store.get_session_meta(&agy_passive_id).unwrap().unwrap();
+        meta_agy_passive.updated_at_ms += 50_000;
+        store.upsert_session_meta(&meta_agy_passive).unwrap();
+        let lingering_turn = json!({
+            "id": "agy-p1-lingering",
+            "status": "completed",
+            "turnStartedAtMs": meta_agy_passive.updated_at_ms,
+            "items": [
+                {
+                    "id": "agy-lu-1",
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": "残留被动项输入" }]
+                },
+                {
+                    "id": "agy-lcmd-1",
+                    "type": "commandExecution",
+                    "status": "inProgress",
+                    "command": "cargo check"
+                }
+            ]
+        });
+        store
+            .upsert_turn(
+                &agy_passive_id,
+                1,
+                &lingering_turn,
+                meta_agy_passive.updated_at_ms,
+            )
+            .unwrap();
+
+        // (e) 删除屏障拦截会话（虽在 session-store.db 存在，绝不复活）
+        let mut meta_barrier = elves_session_store::SessionMeta::new(
+            &agy_barrier_id,
+            "antigravity",
+            "antigravity:local",
+            agy_barrier_uuid,
+            "已删屏障会话",
+            1_700_000_100_000,
+            1_700_000_300_000,
+        );
+        meta_barrier.turn_count = 1;
+        store.upsert_session_meta(&meta_barrier).unwrap();
+        store
+            .upsert_turn(
+                &agy_barrier_id,
+                0,
+                &turn_json("agy-bar-t0", "completed", "不应复活"),
+                1_700_000_300_000,
+            )
+            .unwrap();
+    }
+
+    let (restarted_crash, auth) = restart_controller_with_auth(crash_dir.path()).await;
+    // 仅对 4 个需恢复会话单点读取，删除屏障会话跳过零读取。
+    assert_eq!(
+        restarted_crash
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        4,
+        "4 个崩溃窗口会话应单点读取恢复，被删除屏障拦截的会话不得读取 session_turns"
+    );
+
+    let cl_sidebar = list_sidebar_ids(&restarted_crash, "claude").await;
+    assert!(
+        cl_sidebar.contains(&cl_orphan_id),
+        "孤儿 Claude 会话必须恢复"
+    );
+    assert!(cl_sidebar.contains(&cl_inprog_id));
+
+    let agy_sidebar = list_sidebar_ids(&restarted_crash, "antigravity").await;
+    assert!(
+        agy_sidebar.contains(&agy_orphan_id),
+        "孤儿 AGY 会话必须恢复"
+    );
+    assert!(agy_sidebar.contains(&agy_passive_id));
+    assert!(
+        !agy_sidebar.contains(&agy_barrier_id),
+        "删除屏障拦截的会话绝不得复活"
+    );
+
+    // 验证 Claude inProgress 崩溃轮次已被标记并恢复可读
+    let cl_inprog_hist = restarted_crash
+        .call_backend(
+            "history",
+            json!({ "threadId": &cl_inprog_id, "limit": 10 }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cl_inprog_hist["turnIds"], json!(["cl-p0", "cl-p1-running"]));
+
+    // 验证 AGY 含残留被动项末轮经 analyze_snap 触发恢复并已收尾（不再残留 inProgress 条目）
+    let agy_passive_hist = restarted_crash
+        .call_backend(
+            "history",
+            json!({ "threadId": &agy_passive_id, "limit": 10 }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agy_passive_hist["turnIds"],
+        json!(["agy-p0", "agy-p1-lingering"])
+    );
+    let recovered_cmd_status = agy_passive_hist["data"][0]["items"][1]["status"].as_str();
+    assert_ne!(
+        recovered_cmd_status,
+        Some("inProgress"),
+        "含残留被动 inProgress 项的 AGY 末轮必须在启动恢复中被归一化收尾"
+    );
+
+    // 3. OPT-055 F-2（Reviewer A/C 反例闭环）：
+    //    (f) AGY 被动唤醒期间含残留 `inProgress` 工具项经正常双库 `persist_locked` 同步落盘（updated_at 完全一致），
+    //        重启后必须由持久化 `has_lingering_passive_items` 触发单点恢复并归一化收尾；
+    //    (g) AGY 同 1ms 单库崩溃窗口（`session-store.db` updated_at_ms 不变、仅 content_generation +1 写入残留被动项），
+    //        重启后必须由 `session_store_content_generation` 代次差触发单点恢复并归一化收尾。
+    let passive_dual_dir = tempfile::tempdir().unwrap();
+    let dual_id = "antigravity-99999999-1111-4222-8333-444444444406";
+    let dual_uuid = "99999999-1111-4222-8333-444444444406";
+    let same_ms_id = "antigravity-99999999-1111-4222-8333-444444444407";
+    let same_ms_uuid = "99999999-1111-4222-8333-444444444407";
+    let lingering_passive_turn = |tid: &str| {
+        json!({
+            "id": tid,
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_010_000i64,
+            "items": [
+                {
+                    "id": format!("{tid}-u"),
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": "被动唤醒残留工具" }]
+                },
+                {
+                    "id": format!("{tid}-cmd"),
+                    "type": "commandExecution",
+                    "status": "inProgress",
+                    "command": "cargo check"
+                }
+            ]
+        })
+    };
+    {
+        let ctrl = HarnessController::new(passive_dual_dir.path().to_path_buf()).unwrap();
+        // (f) 正常双库同步落盘含残留被动项的 completed 末轮（两库 updated_at 完全相等）。
+        ctrl.engines
+            .antigravity()
+            .test_create_conversation_and_save(
+                dual_id,
+                dual_uuid,
+                "双库同步残留被动项",
+                lingering_passive_turn("dual-lingering-t0"),
+            )
+            .await
+            .unwrap();
+        // (g) 先双库落盘干净 completed 末轮，再在同 1ms（updated_at_ms 相同、仅 content_generation +1）
+        //     仅提交 session-store.db 模拟两库间同毫秒崩溃。
+        ctrl.engines
+            .antigravity()
+            .test_create_conversation_and_save(
+                same_ms_id,
+                same_ms_uuid,
+                "同毫秒崩溃残留被动项",
+                turn_json("same-ms-t0", "completed", "干净轮"),
+            )
+            .await
+            .unwrap();
+        let meta = ctrl
+            .engines
+            .session_store()
+            .get_session_meta(same_ms_id.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let next_gen = ctrl.engines.session_store().next_mirror_generation_for(
+            same_ms_id,
+            crate::session_store_bridge::MirrorGenerationKind::Content,
+        );
+        let mut dirty = crate::session_store_bridge::TurnDirtyLog::default();
+        dirty.mark_full();
+        let committed = ctrl
+            .engines
+            .session_store()
+            .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+                content_generation: next_gen,
+                meta: meta.with_content_generation(next_gen),
+                turns: crate::turn_cache::wrap_turns(vec![lingering_passive_turn("same-ms-t0")]),
+                dirty,
+                prev_active_len: None,
+                prev_updated_at_ms: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            committed,
+            "同 1ms 单库崩溃测试写入 session-store.db 必须实际提交"
+        );
+    }
+    let (restarted_dual, auth_dual) = restart_controller_with_auth(passive_dual_dir.path()).await;
+    assert_eq!(
+        restarted_dual
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        2,
+        "OPT-055 F-2：双库同步残留被动项与同 1ms 代次超前会话均必须触发单点读取恢复"
+    );
+    for tid in [dual_id, same_ms_id] {
+        let hist = restarted_dual
+            .call_backend(
+                "history",
+                json!({ "threadId": tid, "limit": 10 }),
+                &auth_dual,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            hist["data"][0]["items"][1]["status"].as_str(),
+            Some("inProgress"),
+            "OPT-055 F-2：{tid} 重启后残留被动 inProgress 工具项必须已被归一化收尾"
+        );
+    }
+
+    // 4. OPT-055 R2-1（Reviewer C 二次反例闭环）：
+    //    正文落盘 -> 纯元数据改标题（UpdateMeta）-> 重启 -> 同 1ms 单库崩溃写残留被动项到 session-store.db -> 再重启，
+    //    验证 UpdateMeta 不污染 `recovery_watermarks.content_generation`，同 1ms 崩溃仍 100% 检出恢复，
+    //    且第 3 次重启收敛后 `recovery_last_turn_loads() == 0` 不再反复单点读。
+    let r21_dir = tempfile::tempdir().unwrap();
+    let r21_id = "antigravity-99999999-1111-4222-8333-444444444408";
+    let r21_uuid = "99999999-1111-4222-8333-444444444408";
+    {
+        let ctrl = HarnessController::new(r21_dir.path().to_path_buf()).unwrap();
+        ctrl.engines
+            .antigravity()
+            .test_create_conversation_and_save(
+                r21_id,
+                r21_uuid,
+                "初始标题",
+                turn_json("r21-t0", "completed", "初始轮"),
+            )
+            .await
+            .unwrap();
+        ctrl.engines
+            .antigravity()
+            .test_persist_metadata_only(r21_id, Some("改标题后"), None, None)
+            .await
+            .unwrap();
+    }
+    {
+        // 第 1 次重启后，在同 1ms 仅写 session-store.db（content_generation +1）模拟崩溃窗口。
+        let ctrl2 = HarnessController::new(r21_dir.path().to_path_buf()).unwrap();
+        assert_eq!(ctrl2.engines.session_store().recovery_last_turn_loads(), 0);
+        let meta = ctrl2
+            .engines
+            .session_store()
+            .get_session_meta(r21_id.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let next_gen = ctrl2.engines.session_store().next_mirror_generation_for(
+            r21_id,
+            crate::session_store_bridge::MirrorGenerationKind::Content,
+        );
+        let mut dirty = crate::session_store_bridge::TurnDirtyLog::default();
+        dirty.mark_full();
+        let ok = ctrl2
+            .engines
+            .session_store()
+            .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+                content_generation: next_gen,
+                meta: meta.with_content_generation(next_gen),
+                turns: crate::turn_cache::wrap_turns(vec![lingering_passive_turn("r21-t0")]),
+                dirty,
+                prev_active_len: None,
+                prev_updated_at_ms: None,
+            })
+            .await
+            .unwrap();
+        assert!(ok);
+    }
+    {
+        // 第 2 次重启必须检出代次超前并归一化收尾残留被动项。
+        let (ctrl3, auth3) = restart_controller_with_auth(r21_dir.path()).await;
+        assert_eq!(
+            ctrl3.engines.session_store().recovery_last_turn_loads(),
+            1,
+            "OPT-055 R2-1：改标题（UpdateMeta）绝不得超前污染 content_generation 导致同 1ms 崩溃漏检"
+        );
+        let hist3 = ctrl3
+            .call_backend(
+                "history",
+                json!({ "threadId": r21_id, "limit": 10 }),
+                &auth3,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            hist3["data"][0]["items"][1]["status"].as_str(),
+            Some("inProgress")
+        );
+    }
+    {
+        // 第 3 次重启：水位已对齐，不再重复单点读。
+        let ctrl4 = HarnessController::new(r21_dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            ctrl4.engines.session_store().recovery_last_turn_loads(),
+            0,
+            "OPT-055 R2-1：修复并落盘对齐水位后再次重启必须回到 0 次读取 session_turns"
+        );
+    }
+}

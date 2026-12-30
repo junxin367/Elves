@@ -1650,3 +1650,286 @@ fn list_backend_session_recovery_snapshots_returns_latest_turn_per_backend_sessi
     assert_eq!(agy_snaps[0].last_turn_id.as_deref(), Some("agy-t-0"));
     assert_eq!(agy_snaps[0].last_turn_status.as_deref(), Some("inProgress"));
 }
+
+#[test]
+fn list_backend_session_recovery_index_reads_zero_session_turns_and_single_turn_load_is_lossless() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("recovery-index.db");
+    let store = SessionStore::open(&db_path).expect("打开会话存储失败");
+
+    // 写入 50 个已完结 completed 会话（含超阈值大输出与私有内部元数据）+ 2 个 inProgress + 2 个 failed + 1 个空轮次会话。
+    let big_output = "R".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 2048);
+    for i in 0..50usize {
+        let sid = format!("claude-00000000-0000-4000-8000-{i:012}");
+        let meta = SessionMeta::new(
+            &sid,
+            "claude",
+            "claude:local",
+            format!("native-done-{i}"),
+            format!("已完结会话 {i}"),
+            1_700_000_000_000 + i as i64,
+            1_700_000_100_000 + i as i64,
+        );
+        store.upsert_session_meta(&meta).unwrap();
+        let turn = json!({
+            "id": format!("turn-done-{i}"),
+            "status": "completed",
+            "_metricsVersion": 4,
+            "_metricsRequests": { format!("req-{i}"): { "inputTokens": 100, "outputTokens": 20 } },
+            "items": [
+                { "id": format!("cmd-{i}"), "type": "commandExecution", "aggregatedOutput": big_output }
+            ]
+        });
+        store
+            .upsert_turn(&sid, 0, &turn, 1_700_000_100_000 + i as i64)
+            .unwrap();
+    }
+    for (idx, status) in ["inProgress", "inProgress", "failed", "failed"]
+        .into_iter()
+        .enumerate()
+    {
+        let sid = format!("claude-11111111-1111-4111-8111-{idx:012}");
+        let meta = SessionMeta::new(
+            &sid,
+            "claude",
+            "claude:local",
+            format!("native-special-{idx}"),
+            format!("异常态会话 {idx}"),
+            1_700_000_200_000 + idx as i64,
+            1_700_000_300_000 + idx as i64,
+        );
+        store.upsert_session_meta(&meta).unwrap();
+        let turn = json!({
+            "id": format!("turn-special-{idx}"),
+            "status": status,
+            "_metricsVersion": 2,
+            "error": if status == "failed" { json!({"message": "boom"}) } else { Value::Null },
+            "items": []
+        });
+        store
+            .upsert_turn(&sid, 0, &turn, 1_700_000_300_000 + idx as i64)
+            .unwrap();
+    }
+    let empty_sid = "claude-22222222-2222-4222-8222-000000000000";
+    store
+        .upsert_session_meta(&SessionMeta::new(
+            empty_sid,
+            "claude",
+            "claude:local",
+            "native-empty",
+            "空会话",
+            1_700_000_400_000,
+            1_700_000_400_000,
+        ))
+        .unwrap();
+
+    // 1. 主连接验证完整 55 行轻索引。
+    let rows = store
+        .list_backend_session_recovery_index("claude")
+        .expect("轻索引查询失败");
+    assert_eq!(rows.len(), 55);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.last_turn_status.as_deref() == Some("completed"))
+            .count(),
+        50
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.last_turn_status.as_deref() == Some("inProgress"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.last_turn_status.as_deref() == Some("failed"))
+            .count(),
+        2
+    );
+    let empty_row = rows
+        .iter()
+        .find(|r| r.meta.session_id == empty_sid)
+        .expect("应包含空轮次会话");
+    assert_eq!(empty_row.last_turn_seq, None);
+    assert_eq!(empty_row.last_turn_id, None);
+    assert_eq!(empty_row.last_turn_status, None);
+    assert!(!empty_row.last_turn_has_deferred_output);
+
+    // 2. 物理零读铁证：在独立副本上彻底 DROP TABLE session_turns 后，轻索引查询仍必须 100% 返回全部 55 行。
+    let copy_path = dir.path().join("recovery-index-no-turns-table.db");
+    store
+        .connection()
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![copy_path.to_string_lossy().as_ref()],
+        )
+        .expect("VACUUM INTO 导出独立副本失败");
+    {
+        let dst = rusqlite::Connection::open(&copy_path).unwrap();
+        dst.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE session_item_outputs;
+             DROP TABLE session_turns;",
+        )
+        .unwrap();
+        let rows_without_turns_table =
+            crate::list_backend_session_recovery_index(&dst, "claude").expect(
+                "DROP TABLE session_turns 后轻索引查询必须仍能 100% 正常返回，物理证明不读/不 JOIN session_turns",
+            );
+        assert_eq!(rows_without_turns_table, rows);
+    }
+
+    // 3. 单点按需读取保真校验（含 internal_meta 与 has_deferred_output），不存在时返回 Ok(None)。
+    let sample_sid = "claude-00000000-0000-4000-8000-000000000007";
+    let loaded = store
+        .load_session_turn_for_recovery(sample_sid, 0)
+        .expect("单点按需读取失败")
+        .expect("目标轮次应存在");
+    assert_eq!(loaded.turn_id, "turn-done-7");
+    assert_eq!(loaded.turn_seq, 0);
+    assert!(
+        loaded.has_deferred_output,
+        "超阈值输出应保留 has_deferred_output=true"
+    );
+    assert_eq!(loaded.internal_meta["turn"]["_metricsVersion"], json!(4));
+    let merged = loaded.into_internal_turn();
+    assert_eq!(merged["_metricsVersion"], json!(4));
+    assert_eq!(
+        merged["_metricsRequests"]["req-7"]["inputTokens"],
+        json!(100)
+    );
+
+    assert!(
+        store
+            .load_session_turn_for_recovery(sample_sid, 99)
+            .unwrap()
+            .is_none(),
+        "不存在的 turn_seq 应返回 Ok(None)"
+    );
+    assert!(
+        store
+            .load_session_turn_for_recovery("claude-missing", 0)
+            .unwrap()
+            .is_none(),
+        "不存在的 session_id 应返回 Ok(None)"
+    );
+}
+
+#[test]
+fn load_session_turns_unhydrated_skips_session_item_outputs_and_preserves_internal_meta() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("unhydrated.db");
+    let store = SessionStore::open(&db_path).expect("打开会话存储失败");
+    let sid = "claude-00000000-0000-4000-8000-000000009999";
+    let meta = SessionMeta::new(
+        sid,
+        "claude",
+        "claude:local",
+        "native-unhydrated",
+        "零解压测试会话",
+        1_700_000_000_000,
+        1_700_000_002_000,
+    );
+    store.upsert_session_meta(&meta).unwrap();
+
+    let big_output = "U".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 4096);
+    for seq in 0..3i64 {
+        let mut turn = json!({
+            "id": format!("t-uh-{seq}"),
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_000_000i64 + seq * 1000,
+            "items": [
+                {
+                    "id": format!("cmd-{seq}"),
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "aggregatedOutput": format!("blob-{seq}-{big_output}"),
+                }
+            ],
+            "_metricsVersion": 4,
+            "_metricsRequests": {
+                format!("req-{seq}"): {
+                    "inputTokens": 100,
+                    "outputTokens": 20,
+                    "billingParts": []
+                }
+            }
+        });
+        let _ = &mut turn;
+        let receipt = store
+            .upsert_turn(sid, seq, &turn, 1_700_000_000_000 + seq * 1000)
+            .unwrap();
+        assert_eq!(receipt.deferred_blob_ids.len(), 1);
+    }
+
+    // 1. 正常状态下：unhydrated 保留 deferOutput 存根与全部 internal_meta，hydrated 完整还原原文。
+    let unhydrated_ok = store
+        .load_session_turns_unhydrated(sid)
+        .unwrap()
+        .expect("会话应存在");
+    assert_eq!(unhydrated_ok.len(), 3);
+    assert!(
+        crate::deferred_stub_blob_id(&unhydrated_ok[0]["items"][0]["aggregatedOutput"]).is_some(),
+        "unhydrated 必须保持 deferOutput 存根，不解压原文"
+    );
+    assert_eq!(unhydrated_ok[0]["_metricsVersion"], json!(4));
+    assert_eq!(
+        unhydrated_ok[2]["_metricsRequests"]["req-2"]["inputTokens"],
+        json!(100)
+    );
+    let hydrated_ok = store
+        .load_session_turns_hydrated(sid)
+        .unwrap()
+        .expect("会话应存在");
+    assert_eq!(
+        hydrated_ok[0]["items"][0]["aggregatedOutput"].as_str(),
+        Some(format!("blob-0-{big_output}").as_str())
+    );
+
+    // 2. 破坏压缩 Blob 为无效字节 X'FF'：hydrated 必须失败，unhydrated 仍 100% 成功。
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET compressed_blob = X'FF'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        store.load_session_turns_hydrated(sid).is_err(),
+        "损坏 Blob 后 load_session_turns_hydrated 必须失败"
+    );
+    let after_corrupt = store
+        .load_session_turns_unhydrated(sid)
+        .expect("损坏 Blob 后 load_session_turns_unhydrated 不得失败")
+        .expect("会话应存在");
+    assert_eq!(after_corrupt, unhydrated_ok);
+
+    // 3. 物理锁死验证：VACUUM INTO 副本并 DROP TABLE session_item_outputs 后，unhydrated 仍正常返回。
+    let copy_path = dir.path().join("unhydrated-dropped-blobs.db");
+    store
+        .connection()
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![copy_path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    {
+        let dst = rusqlite::Connection::open(&copy_path).unwrap();
+        dst.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE session_item_outputs;",
+        )
+        .unwrap();
+        let loaded_without_blob_table = crate::load_session_turns_unhydrated(&dst, sid)
+            .expect("DROP TABLE session_item_outputs 后 load_session_turns_unhydrated 必须仍成功")
+            .expect("会话应存在");
+        assert_eq!(loaded_without_blob_table, unhydrated_ok);
+    }
+
+    assert!(
+        store
+            .load_session_turns_unhydrated("claude-missing")
+            .unwrap()
+            .is_none()
+    );
+}

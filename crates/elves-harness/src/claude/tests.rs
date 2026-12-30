@@ -9701,3 +9701,906 @@ async fn r2_stop_uncertain_cancel_retries_while_cli_alive_and_returns_paused() {
             .is_none()
     );
 }
+
+fn opt055_billed_completed_turn(id: &str, native_uuid: &str, text: &str, started_at: u64) -> Value {
+    json!({
+        "id": id,
+        "status": "completed",
+        "turnStartedAtMs": started_at,
+        "_nativeUserId": native_uuid,
+        "_metricsVersion": 4,
+        "_metricsRequests": {
+            format!("req-{id}"): {
+                "model": "gpt-6.1-sol",
+                "inputTokens": 120,
+                "outputTokens": 45,
+                "steps": 1,
+                "requestDurationMs": 320,
+                "billingParts": [{ "model": "gpt-6.1-sol", "kind": "input", "tokens": 120 }, { "model": "gpt-6.1-sol", "kind": "output", "tokens": 45 }]
+            }
+        },
+        "items": [
+            { "id": format!("u-{id}"), "type": "userMessage", "content": [{ "type": "text", "text": text }] },
+            { "id": format!("a-{id}"), "type": "agentMessage", "text": format!("回复：{text}") }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn opt055_b1_claude_saved_lock_readonly_and_eviction_leaves_zero_pinned_view_bytes() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    c.turns = crate::turn_list::TurnList::from(vec![opt055_billed_completed_turn(
+        "t-pin-1",
+        "u-pin-1",
+        &"P".repeat(4096),
+        1_700_000_001_000,
+    )]);
+    let id = c.id.clone();
+    insert_conversation(&service, &c).await;
+    // 释放测试局部变量 c，避免其自身的 staged 强引用干扰 Weak 归零断言。
+    drop(c);
+
+    // 路径 A：持 saved.lock().await 只读访问 turns（dirty == false）钉住 view_pin，
+    // 在持锁期间触发驱逐（eviction_hook try_lock 拿不到锁），验证释放写锁瞬间 ClaudeSavedGuard::drop 清零权威存档 view_pin。
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    let weak_a = {
+        let saved = service.saved.lock().await;
+        let conv = saved.conversations.get(&id).unwrap();
+        assert_eq!(conv.turns.len(), 1);
+        assert!(conv.turns.has_pinned_view());
+        let weak = Arc::downgrade(conv.turns.items_arc());
+        assert_eq!(service.turn_cache().evict_idle_to_budget(0), 1);
+        assert!(
+            conv.turns.pinned_view_bytes() > 4000,
+            "持锁期间被驱逐且尚未离开写锁时，pinned_view_bytes 应精确暴露悬空强引用字节"
+        );
+        weak
+    };
+    assert!(
+        weak_a.upgrade().is_none(),
+        "ClaudeSavedGuard::drop 退出写锁后，权威存档与读快照两侧的 SharedTurnVec 强引用必须彻底归零"
+    );
+    let stats_a = service.memory_stats().await;
+    assert_eq!(stats_a["pinnedViewSessions"], json!(0));
+    assert_eq!(stats_a["pinnedViewBytes"], json!(0));
+
+    // 路径 B：读快照侧触发只读访问钉住 view_pin 后再驱逐，由 eviction_hook 刷新发布快照彻底释放强引用。
+    let weak_b = {
+        let snap = service.saved.read_snapshot();
+        let conv = snap.get(&id).unwrap();
+        assert_eq!(conv.turns.len(), 1);
+        assert!(conv.turns.has_pinned_view());
+        Arc::downgrade(conv.turns.items_arc())
+    };
+    assert_eq!(service.turn_cache().evict_idle_to_budget(0), 1);
+    assert!(
+        weak_b.upgrade().is_none(),
+        "驱逐钩子刷新读快照后，SharedTurnVec 强引用必须彻底归零"
+    );
+    let stats_b = service.memory_stats().await;
+    assert_eq!(stats_b["pinnedViewSessions"], json!(0));
+    assert_eq!(stats_b["pinnedViewBytes"], json!(0));
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt055_b2_claude_readonly_endpoints_and_queue_send_state_zero_cold_hydration() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    c.native_clients
+        .insert("u-cold-1".into(), "t-cold-1".into());
+    c.native_clients
+        .insert("u-cold-2".into(), "t-cold-2".into());
+    c.turns = crate::turn_list::TurnList::from(vec![
+        opt055_billed_completed_turn("t-cold-1", "u-cold-1", "第一轮问题", 1_700_000_010_000),
+        opt055_billed_completed_turn("t-cold-2", "u-cold-2", "第二轮问题", 1_700_000_020_000),
+    ]);
+    insert_conversation(&service, &c).await;
+
+    // 驱逐全部空闲会话至 0 字节，构造纯冷会话前置态。
+    let evicted = service.turn_cache().evict_idle_to_budget(0);
+    assert!(evicted >= 1);
+    let evictions_before = service.turn_cache().stats().evictions;
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+    assert_eq!(service.test_is_turns_loaded(&c.id), Some(false));
+
+    // 1) /api/read/history（分页 + 单轮 items）不得水合冷会话。
+    let hist = service
+        .history(&json!({ "threadId": c.id, "cursor": Value::Null, "limit": 10 }))
+        .await
+        .unwrap();
+    assert_eq!(hist["data"].as_array().unwrap().len(), 2);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+    let turn_items = service
+        .history(&json!({ "threadId": c.id, "turnId": "t-cold-1", "scope": "items" }))
+        .await
+        .unwrap();
+    assert_eq!(turn_items["turnId"], json!("t-cold-1"));
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    // 2) /api/read/conversation (detail) 不得水合冷会话，且 historyFingerprint 准确。
+    let detail = service.detail(&c.id).await.unwrap();
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["turnCount"],
+        json!(2)
+    );
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["latestTurnId"],
+        json!("t-cold-2")
+    );
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    // 3) /api/read/sessionMetrics 不得水合冷会话，且能从 SQLite 只读算出完整指标。
+    let metrics = service.session_metrics(&c.id).await.unwrap();
+    assert_eq!(
+        metrics["totalTokens"],
+        json!(330),
+        "冷会话只读指标应汇总 SQLite 中的两轮总 token 用量（2*(120+45)=330）：{metrics}"
+    );
+    assert_eq!(metrics["inputTokens"], json!(120));
+    assert_eq!(metrics["outputTokens"], json!(45));
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    // 4) /api/read/queueSendState（已落盘命中 + 未知未命中）均不得水合冷会话。
+    let send_hit = service
+        .queue_send_state(&json!({ "threadId": c.id, "clientUserMessageId": "t-cold-2" }))
+        .await
+        .unwrap();
+    assert_eq!(send_hit["deliveryState"], json!("accepted"));
+    assert_eq!(send_hit["confirmed"], json!(true));
+    assert_eq!(send_hit["sentAtMs"], json!(1_700_000_020_000u64));
+    let send_unknown = service
+        .queue_send_state(&json!({ "threadId": c.id, "clientUserMessageId": "never-sent" }))
+        .await
+        .unwrap();
+    assert_eq!(send_unknown["deliveryState"], json!("unknown"));
+    assert_eq!(send_unknown["confirmed"], json!(false));
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    // 5) 冷会话存在已落盘的 pending_steering 时，prune_confirmed_pending_targets 核销不得水合 TurnSlot。
+    {
+        let mut saved = service.saved.lock().await;
+        let conv = saved.conversations.get_mut_silent(&c.id).unwrap();
+        conv.remote_queue
+            .upsert_pending_steering(remote_queue::PendingSteering {
+                id: "t-cold-2".into(),
+                native_uuid: String::new(),
+                payload: json!({"prompt": "第二轮问题"}),
+                display_content: json!([]),
+                created_at: 1_700_000_020_000,
+                sent_at_ms: 1_700_000_020_000,
+                device_id: "dev-1".into(),
+                key_id: "key-1".into(),
+                restore_before_ids: Vec::new(),
+                verifying_cancel: true,
+                released: false,
+                cancel_requested: false,
+            });
+    }
+    let remaining = service
+        .prune_confirmed_pending_targets(&c.id, &["t-cold-2".into()])
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "冷会话已落盘引导应通过 SQLite 只读核销"
+    );
+    assert_eq!(
+        service.turn_cache().stats().loaded_sessions,
+        0,
+        "全部只读接口与冷会话核销结束后 loaded_sessions 必须严格为 0"
+    );
+    assert_eq!(service.turn_cache().stats().evictions, evictions_before);
+    let stats = service.memory_stats().await;
+    assert_eq!(stats["pinnedViewSessions"], json!(0));
+    assert_eq!(stats["pinnedViewBytes"], json!(0));
+}
+
+#[tokio::test]
+async fn opt055_b2_claude_cold_session_metrics_backfill_does_not_hydrate_turn_slot() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    // 故意不写 _metricsVersion，强制 session_metrics 走 native_fast_reader 回补路径。
+    c.turns = crate::turn_list::TurnList::from(vec![json!({
+        "id": "t-backfill-1",
+        "status": "completed",
+        "items": [
+            { "id": "u-bf-1", "type": "userMessage", "content": [{ "type": "text", "text": "旧轮" }] },
+            { "id": "a-bf-1", "type": "agentMessage", "text": "旧答" }
+        ]
+    })]);
+    insert_conversation(&service, &c).await;
+    let frame = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "messages": [
+            { "type": "user", "uuid": "u-bf-1", "timestampMs": 1_700_000_001_000u64, "message": { "content": "旧轮" } },
+            {
+                "type": "assistant",
+                "uuid": "a-bf-1",
+                "timestampMs": 1_700_000_002_000u64,
+                "message": {
+                    "id": "msg-bf-1",
+                    "model": "gpt-6.1-sol",
+                    "content": [{ "type": "text", "text": "旧答" }],
+                    "usage": { "input_tokens": 333, "output_tokens": 77 }
+                }
+            }
+        ],
+        "clients": { "u-bf-1": "t-backfill-1" },
+        "pending": [],
+        "requests": {}
+    });
+    discovery_fixture(&service, json!([]), frame).await;
+
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    let metrics = service.session_metrics(&c.id).await.unwrap();
+    assert_eq!(metrics["inputTokens"], json!(333));
+    assert_eq!(metrics["outputTokens"], json!(77));
+    assert_eq!(metrics["totalTokens"], json!(410));
+    assert_eq!(
+        service.turn_cache().stats().loaded_sessions,
+        0,
+        "冷会话经 native_fast_reader 回补指标后，持写锁分支绝不得唤醒 TurnSlot"
+    );
+    let stats = service.memory_stats().await;
+    assert_eq!(stats["pinnedViewSessions"], json!(0));
+    assert_eq!(stats["pinnedViewBytes"], json!(0));
+}
+
+#[tokio::test]
+async fn opt055_b3_claude_reconcile_skips_session_turns_load_for_synced_completed_sessions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+
+    let service = Claude::open_for_test(dir.path()).unwrap();
+    let mut synced_ids = Vec::new();
+    for i in 0..5usize {
+        let uuid = format!("33333333-3333-4333-8333-{i:012}");
+        let id = format!("claude-{uuid}");
+        service
+            .test_create_conversation_and_save(
+                &id,
+                &uuid,
+                &format!("已同步完成会话-{i}"),
+                opt055_billed_completed_turn(
+                    &format!("turn-sync-{i}"),
+                    &format!("u-sync-{i}"),
+                    &"S".repeat(2048),
+                    1_700_000_010_000 + i as u64,
+                ),
+            )
+            .await
+            .unwrap();
+        synced_ids.push(id);
+    }
+    drop(service);
+
+    // 1) 常规已同步 completed 共享会话重启对账：读取 session_turns 末轮次数必须严格为 0。
+    let bridge_clean =
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(dir.path()).unwrap());
+    let reopened_clean =
+        Claude::new_with_session_store(dir.path(), Arc::clone(&bridge_clean)).unwrap();
+    assert_eq!(
+        bridge_clean.recovery_last_turn_loads(),
+        0,
+        "常规已同步 completed 共享会话重启对账不得读取任何 session_turns 大 JSON"
+    );
+    for id in &synced_ids {
+        assert_eq!(reopened_clean.test_is_turns_loaded(id), Some(false));
+    }
+    drop(reopened_clean);
+    drop(bridge_clean);
+
+    // 2) 注入 3 类需要按需单点读取 session_turns 的崩溃窗口/异常会话：
+    //    (a) 仅写入 session-store.db、尚未落入 harness.db 的新建会话；
+    //    (b) 已有会话在 harness.db 残留 tempo="active"（需核实终态并清空陈旧活跃态）；
+    //    (c) 已有会话在 session-store.db 中有更新的 inProgress 末轮。
+    let bridge_inject =
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(dir.path()).unwrap());
+    let orphan_id = "claude-44444444-4444-4444-8444-000000000001";
+    let orphan_meta = crate::session_store_bridge::SessionMetaInput::new(
+        orphan_id.to_owned(),
+        "claude",
+        "claude:local",
+        "44444444-4444-4444-8444-000000000001",
+        "崩溃窗口孤儿会话",
+        1_700_000_090_000,
+        1_700_000_095_000,
+    );
+    let mut dirty = crate::session_store_bridge::TurnDirtyLog::default();
+    dirty.mark_full();
+    bridge_inject
+        .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+            content_generation: bridge_inject.next_mirror_generation_for(
+                orphan_id,
+                crate::session_store_bridge::MirrorGenerationKind::Content,
+            ),
+            meta: orphan_meta,
+            turns: crate::turn_cache::wrap_turns(vec![opt055_billed_completed_turn(
+                "turn-orphan-1",
+                "u-orphan-1",
+                "仅落盘 SQLite",
+                1_700_000_095_000,
+            )]),
+            dirty: dirty.clone(),
+            prev_active_len: None,
+            prev_updated_at_ms: None,
+        })
+        .await
+        .unwrap();
+
+    // (b) 篡改 synced_ids[0] 在 harness.db 中的 native_status 为陈旧 active。
+    let mut saved_disk: Saved =
+        crate::storage::load(dir.path(), crate::storage::Domain::Claude).unwrap();
+    saved_disk
+        .conversations
+        .get_mut_silent(&synced_ids[0])
+        .unwrap()
+        .native_status = json!({ "tempo": "active" });
+    crate::storage::save(dir.path(), crate::storage::Domain::Claude, &saved_disk).unwrap();
+
+    // (c) 往 synced_ids[1] 写入一条更新的 inProgress 末轮到 session-store.db（模拟写入 SQLite 后崩溃）。
+    let inprog_meta = crate::session_store_bridge::SessionMetaInput::new(
+        synced_ids[1].clone(),
+        "claude",
+        "claude:local",
+        "33333333-3333-4333-8333-000000000001",
+        "已同步完成会话-1",
+        1_700_000_010_001,
+        1_700_000_999_000,
+    );
+    bridge_inject
+        .commit_incremental_sync(crate::session_store_bridge::IncrementalMirrorInput {
+            content_generation: bridge_inject.next_mirror_generation_for(
+                &synced_ids[1],
+                crate::session_store_bridge::MirrorGenerationKind::Content,
+            ),
+            meta: inprog_meta,
+            turns: crate::turn_cache::wrap_turns(vec![json!({
+                "id": "turn-inprog-1",
+                "status": "inProgress",
+                "items": []
+            })]),
+            dirty,
+            prev_active_len: None,
+            prev_updated_at_ms: None,
+        })
+        .await
+        .unwrap();
+    drop(bridge_inject);
+
+    let bridge_mixed =
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(dir.path()).unwrap());
+    let reopened_mixed =
+        Claude::new_with_session_store(dir.path(), Arc::clone(&bridge_mixed)).unwrap();
+    assert_eq!(
+        bridge_mixed.recovery_last_turn_loads(),
+        3,
+        "仅 3 个异常/未同步会话应按需单点读取 session_turns，其余 3 个常规 completed 会话零读取"
+    );
+    assert!(reopened_mixed.conversation(orphan_id).await.is_ok());
+    assert!(
+        reopened_mixed
+            .conversation(&synced_ids[0])
+            .await
+            .unwrap()
+            .native_status
+            .is_null(),
+        "陈旧活跃态应被单点对账清空"
+    );
+    assert_eq!(
+        reopened_mixed
+            .conversation(&synced_ids[1])
+            .await
+            .unwrap()
+            .last_turn_status,
+        "inProgress"
+    );
+}
+
+#[tokio::test]
+async fn opt055_review_fixes_hot_metrics_staged_evict_cold_backfill_cache_and_deep_queue_send_state()
+ {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    c.turns = crate::turn_list::TurnList::from(vec![json!({
+        "id": "t-hot-bf-1",
+        "status": "completed",
+        "items": [
+            { "id": "u-hbf-1", "type": "userMessage", "content": [{ "type": "text", "text": "热回补" }] },
+            { "id": "a-hbf-1", "type": "agentMessage", "text": "答" }
+        ]
+    })]);
+    insert_conversation(&service, &c).await;
+    let frame = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "messages": [
+            { "type": "user", "uuid": "u-hbf-1", "timestampMs": 1_700_000_001_000u64, "message": { "content": "热回补" } },
+            {
+                "type": "assistant",
+                "uuid": "a-hbf-1",
+                "timestampMs": 1_700_000_002_000u64,
+                "message": {
+                    "id": "msg-hbf-1",
+                    "model": "gpt-6.1-sol",
+                    "content": [{ "type": "text", "text": "答" }],
+                    "usage": { "input_tokens": 210, "output_tokens": 40 }
+                }
+            }
+        ],
+        "clients": { "u-hbf-1": "t-hot-bf-1" },
+        "pending": [],
+        "requests": {}
+    });
+    discovery_fixture(&service, json!([]), frame).await;
+
+    // 1) F-3：热会话经 session_metrics 走 untracked_arcs_mut 回补后，必须 commit_to_slot 归还槽位，
+    //    随后驱逐必须使 Weak 强引用彻底归零且 pinnedViewBytes == 0。
+    let hot_metrics = service.session_metrics(&c.id).await.unwrap();
+    assert_eq!(hot_metrics["totalTokens"], json!(250));
+    let weak_after_hot = {
+        let saved = service.saved.lock().await;
+        let conv = saved.conversations.get(&c.id).unwrap();
+        assert!(
+            !conv.turns.has_staged(),
+            "OPT-055 F-3：热会话 session_metrics 回补后不得遗留未提交 staged"
+        );
+        Arc::downgrade(conv.turns.items_arc())
+    };
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert!(
+        weak_after_hot.upgrade().is_none(),
+        "OPT-055 F-3：热会话回补后驱逐必须彻底释放 SharedTurnVec 强引用"
+    );
+    let mem = service.memory_stats().await;
+    assert_eq!(mem["pinnedViewBytes"], json!(0));
+
+    // 2) F-6：未封顶冷会话连续调用两次 session_metrics，第 2 次必须命中 cold_metrics_backfill_cache，
+    //    即使清空假 fast_reader 也不再跨通道重读 JSONL，且 loaded_sessions == 0。
+    let (_dir2, service2, mut c2) = fixture();
+    c2.shared = true;
+    c2.discovered = false;
+    c2.turns = crate::turn_list::TurnList::from(vec![json!({
+        "id": "t-cold-bf-1",
+        "status": "completed",
+        "items": [
+            { "id": "u-cbf-1", "type": "userMessage", "content": [{ "type": "text", "text": "冷回补" }] },
+            { "id": "a-cbf-1", "type": "agentMessage", "text": "冷答" }
+        ]
+    })]);
+    insert_conversation(&service2, &c2).await;
+    let frame2 = json!({
+        "type": "shared_snapshot",
+        "native_id": c2.native_id,
+        "messages": [
+            { "type": "user", "uuid": "u-cbf-1", "timestampMs": 1_700_000_001_000u64, "message": { "content": "冷回补" } },
+            {
+                "type": "assistant",
+                "uuid": "a-cbf-1",
+                "timestampMs": 1_700_000_002_000u64,
+                "message": {
+                    "id": "msg-cbf-1",
+                    "model": "gpt-6.1-sol",
+                    "content": [{ "type": "text", "text": "冷答" }],
+                    "usage": { "input_tokens": 500, "output_tokens": 50 }
+                }
+            }
+        ],
+        "clients": { "u-cbf-1": "t-cold-bf-1" },
+        "pending": [],
+        "requests": {}
+    });
+    discovery_fixture(&service2, json!([]), frame2).await;
+    assert!(service2.turn_cache().evict_idle_to_budget(0) >= 1);
+    let m1 = service2.session_metrics(&c2.id).await.unwrap();
+    assert_eq!(m1["totalTokens"], json!(550));
+    // OPT-055（R2-2）：在缓存条目写入哨兵 totalTokens=777 与已过期 cacheExpiresAtMs=1000（旧剩余 299000），
+    // 验证：① 第 2 次调用命中缓存（返回哨兵 777，0 重读 JSONL）且按实时 now_ms() 重算 cacheRemainingMs == 0；
+    //       ② 切换 model 后缓存立即失效（重新走 fast_reader 返回真实 550，绝不返回旧缓存 777）。
+    {
+        let mut cache = service2.cold_metrics_backfill_cache.lock().unwrap();
+        let entry = cache.get_mut(&c2.id).expect("冷会话回补结果应已写入缓存");
+        entry.4["totalTokens"] = json!(777u64);
+        entry.4["cacheExpiresAtMs"] = json!(1_000u64);
+        entry.4["cacheRemainingMs"] = json!(299_000u64);
+    }
+    let m2 = service2.session_metrics(&c2.id).await.unwrap();
+    assert_eq!(
+        m2["totalTokens"],
+        json!(777),
+        "OPT-055 F-6：冷会话第 2 次轮询必须命中 cold_metrics_backfill_cache 避免重读风暴"
+    );
+    assert_eq!(
+        m2["cacheRemainingMs"],
+        json!(0),
+        "OPT-055 R2-2：命中冷回补缓存时 cacheRemainingMs 必须按实时墙钟归零，不得冻结为旧正值"
+    );
+    assert_eq!(service2.turn_cache().stats().loaded_sessions, 0);
+    {
+        let mut saved = service2.saved.lock().await;
+        saved.conversations.get_mut_silent(&c2.id).unwrap().model = "claude-opus-4-6".into();
+        saved.conversations.touch();
+    }
+    let m3 = service2.session_metrics(&c2.id).await.unwrap();
+    assert_eq!(
+        m3["totalTokens"],
+        json!(550),
+        "OPT-055 R2-2：切换会话模型后 cold_metrics_backfill_cache 必须立即失效并重算最新统计"
+    );
+    assert_eq!(service2.turn_cache().stats().loaded_sessions, 0);
+
+    // 3) S-1 & S-2：25 轮冷会话查第 0 轮（超过 20 轮窗口）queue_send_state 必须仍返回 accepted；
+    //    且同 ID 已落盘轮次不得被残留 pending_steering 遮蔽。
+    let (_dir3, service3, mut c3) = fixture();
+    c3.shared = true;
+    c3.discovered = false;
+    let turns25: Vec<Value> = (0..25usize)
+        .map(|i| {
+            opt055_billed_completed_turn(
+                &format!("t-deep-{i}"),
+                &format!("u-deep-{i}"),
+                &format!("第 {i} 轮正文"),
+                1_700_000_000_000 + i as u64 * 1000,
+            )
+        })
+        .collect();
+    c3.turns = crate::turn_list::TurnList::from(turns25);
+    insert_conversation(&service3, &c3).await;
+    {
+        let mut saved = service3.saved.lock().await;
+        saved
+            .conversations
+            .get_mut_silent(&c3.id)
+            .unwrap()
+            .remote_queue
+            .upsert_pending_steering(remote_queue::PendingSteering {
+                id: "t-deep-24".into(),
+                native_uuid: String::new(),
+                payload: json!({ "prompt": "陈旧引导壳" }),
+                display_content: json!([]),
+                created_at: 1_700_000_024_000,
+                sent_at_ms: 1_700_000_024_000,
+                device_id: "dev-1".into(),
+                key_id: "key-1".into(),
+                restore_before_ids: Vec::new(),
+                verifying_cancel: false,
+                released: false,
+                cancel_requested: false,
+            });
+    }
+    assert!(service3.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+
+    let deep_qss = service3
+        .queue_send_state(&json!({ "threadId": c3.id, "clientUserMessageId": "t-deep-0" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        deep_qss["deliveryState"],
+        json!("accepted"),
+        "OPT-055 S-2：冷会话超过 20 轮的历史 client_id 应通过全量 turn_ids 索引准确确认"
+    );
+    let item_resp = service3
+        .history(&json!({ "threadId": c3.id, "scope": "items", "turnId": "t-deep-24" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        item_resp["data"].as_array().unwrap().len(),
+        2,
+        "OPT-055 S-1：冷会话查单轮 turnItems 必须返回 SQLite 已落盘完整原生轮，不得被残留 pending_steering 遮蔽"
+    );
+    assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+
+    // 4) R2-3：第 1 遍 `prune_confirmed_pending_targets` 遇 `Syncing` 返回 `Err` 时，
+    //    `reconcile_released_pending_steerings_locked` 必须清零 `verifying_cancel` 并返回 `Ok(false)`，绝不锁死后台重试。
+    let _seen_r23 = fake_process(&service3, &c3.id, json!({ "ok": true })).await;
+    let proc_r23 = service3
+        .processes
+        .lock()
+        .await
+        .get(&c3.id)
+        .cloned()
+        .unwrap();
+    // 推进 SQLite 期望代次但不提交，令冷读进入 `FreshReadSource::Syncing` 触发 pass 1 返回 Err。
+    let _ = service3.session_store.next_mirror_generation_for(
+        &c3.id,
+        crate::session_store_bridge::MirrorGenerationKind::Content,
+    );
+    let settled_r23 = service3
+        .reconcile_released_pending_steerings_locked(
+            &c3.id,
+            &["t-deep-24".to_owned()],
+            Some(&proc_r23),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !settled_r23,
+        "OPT-055 R2-3：第 1 遍遇 Syncing 失败必须返回 Ok(false) 供后台退避重试"
+    );
+    let ps_r23 = service3
+        .conversation(&c3.id)
+        .await
+        .unwrap()
+        .remote_queue
+        .pending_steering("t-deep-24")
+        .cloned()
+        .expect("未核销引导应保留在 pending_steerings 中等待后续重试");
+    assert!(
+        !ps_r23.verifying_cancel,
+        "OPT-055 R2-3：第 1 遍失败退出前必须清零 verifying_cancel，严禁永久锁死后台重试循环"
+    );
+    assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt055_rw1_claude_cold_cache_respects_active_state_and_realtime_expiry() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    let future_ts = now_ms().saturating_sub(1_000);
+    let mut turn =
+        opt055_billed_completed_turn("t-rw1-cl-0", "u-rw1-cl-0", "实时倒计时", future_ts);
+    {
+        let mut tm = elves_protocol_types::TurnMut::new(&mut turn);
+        tm.set_metrics_requests(json!({
+            "req-rw1-ttl": {
+                "inputTokens": 200,
+                "outputTokens": 40,
+                "steps": 1,
+                "cacheCreationTokens": 100,
+                "billingParts": [],
+                "requestDurationMs": 80,
+                "observedAtMs": future_ts,
+                "cacheObservedAtMs": future_ts,
+                "cacheExpiry": {
+                    "observedAtMs": future_ts,
+                    "expiresAtMs": future_ts + 300_000,
+                    "ttlMs": 300_000,
+                    "source": "response"
+                }
+            }
+        }));
+    }
+    c.turns = crate::turn_list::TurnList::from(vec![turn]);
+    let id = c.id.clone();
+    insert_conversation(&service, &c).await;
+    drop(c);
+
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    let loads0 = service.session_store.unhydrated_session_turns_loads();
+    let m1 = service.session_metrics(&id).await.unwrap();
+    let loads1 = service.session_store.unhydrated_session_turns_loads();
+    assert_eq!(loads1 - loads0, 1, "首次冷统计应读 1 次 unhydrated");
+    let rem1 = m1["cacheRemainingMs"].as_u64().unwrap_or(0);
+    assert!(rem1 > 0, "首次冷统计应有正向 cacheRemainingMs，实测：{m1}");
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let m2 = service.session_metrics(&id).await.unwrap();
+    assert_eq!(
+        service.session_store.unhydrated_session_turns_loads(),
+        loads1,
+        "第 2 次非活跃冷统计必须命中冷缓存（+0 次 SQLite 读取）"
+    );
+    let rem2 = m2["cacheRemainingMs"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        rem2 < rem1,
+        "命中冷缓存后 cacheRemainingMs 必须随实时墙钟递减（rem1={rem1}, rem2={rem2}）"
+    );
+
+    // 切入活跃态（shared + tempo == active -> active() == true）后，绝不得误用非活跃冷缓存。
+    {
+        let mut saved = service.saved.lock().await;
+        let conv = saved.conversations.get_mut(&id).unwrap();
+        conv.native_status = json!({ "tempo": "active" });
+        assert!(conv.active());
+    }
+    let _m_active = service.session_metrics(&id).await.unwrap();
+    assert_eq!(
+        service.session_store.unhydrated_session_turns_loads(),
+        loads1 + 1,
+        "活跃态会话必须绕过冷缓存重读，绝不复用非活跃静态基线"
+    );
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt055_rw_review_fixes_claude_synthetic_turn_same_updated_at_and_blocked_active() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    let base_ts = 1_700_200_000_000u64;
+
+    // 1) F-6（B3）：25 轮会话第 0 轮与第 24 轮为无 userMessage 的非用户合成事件轮，第 1 轮为真实用户轮；
+    //    无论近 20 轮还是深历史，冷态 queue_send_state 与热态必须 100% 一致（绝不对合成轮误判 accepted）。
+    let mut turns = Vec::with_capacity(25);
+    for idx in 0..25usize {
+        let ts = base_ts + idx as u64 * 1000;
+        let turn = if idx == 0 || idx == 24 {
+            json!({
+                "id": if idx == 0 { "syn-deep-0" } else { "syn-recent-24" },
+                "status": "completed",
+                "turnStartedAtMs": ts,
+                "items": [{
+                    "id": format!("a-syn-{idx}"),
+                    "type": "agentMessage",
+                    "text": format!("合成事件轮 {idx}")
+                }]
+            })
+        } else {
+            opt055_billed_completed_turn(
+                &format!("real-turn-{idx}"),
+                &format!("u-real-{idx}"),
+                &format!("真实用户消息 {idx}"),
+                ts,
+            )
+        };
+        turns.push(turn);
+    }
+    c.turns = crate::turn_list::TurnList::from(turns);
+    let id = c.id.clone();
+    insert_conversation(&service, &c).await;
+    drop(c);
+
+    // 热态基准 vs 冷态校验。
+    for syn_id in ["syn-deep-0", "syn-recent-24"] {
+        let hot = service
+            .queue_send_state(&json!({ "threadId": id, "clientUserMessageId": syn_id }))
+            .await
+            .unwrap();
+        assert_eq!(hot["deliveryState"], json!("unknown"));
+    }
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    for syn_id in ["syn-deep-0", "syn-recent-24"] {
+        let cold = service
+            .queue_send_state(&json!({ "threadId": id, "clientUserMessageId": syn_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cold["confirmed"],
+            json!(false),
+            "合成事件轮 {syn_id} 冷态绝不得误判 confirmed=true：{cold}"
+        );
+        assert_eq!(
+            cold["deliveryState"],
+            json!("unknown"),
+            "合成事件轮 {syn_id} 冷态必须与热态一致返回 unknown：{cold}"
+        );
+    }
+    let cold_real = service
+        .queue_send_state(&json!({ "threadId": id, "clientUserMessageId": "real-turn-1" }))
+        .await
+        .unwrap();
+    assert_eq!(cold_real["confirmed"], json!(true));
+    assert_eq!(cold_real["deliveryState"], json!("accepted"));
+    assert_eq!(cold_real["sentAtMs"], json!(base_ts + 1000));
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    // 2) F-3（A2+B4）：先写入冷缓存，随后保持 updated_at 不变追加新 500-token 轮并驱逐回冷态，
+    //    content_generation / turns_rev 必须击穿旧缓存反映新总计。
+    let (_dir2, service2, mut c2) = fixture();
+    c2.shared = true;
+    c2.discovered = false;
+    c2.turns = crate::turn_list::TurnList::from(vec![opt055_billed_completed_turn(
+        "t-same-ts-0",
+        "u-same-ts-0",
+        "首轮",
+        base_ts,
+    )]);
+    let id2 = c2.id.clone();
+    insert_conversation(&service2, &c2).await;
+    drop(c2);
+    assert!(service2.turn_cache().evict_idle_to_budget(0) >= 1);
+
+    let m_before = service2.session_metrics(&id2).await.unwrap();
+    let total_before = m_before["totalTokens"].as_u64().unwrap();
+    assert!(total_before > 0);
+    {
+        let mut t_extra =
+            opt055_billed_completed_turn("t-same-ts-1", "u-same-ts-1", "同时间戳新轮", base_ts);
+        elves_protocol_types::TurnMut::new(&mut t_extra).set_metrics_requests(json!({
+            "req-extra-500": {
+                "inputTokens": 400,
+                "outputTokens": 100,
+                "steps": 1,
+                "billingParts": [],
+                "requestDurationMs": 90
+            }
+        }));
+        service2
+            .change(|saved| {
+                let conv = saved.conversations.get_mut(&id2).unwrap();
+                let frozen_ts = conv.updated_at;
+                conv.turns.push(t_extra);
+                conv.updated_at = frozen_ts;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    assert!(service2.turn_cache().evict_idle_to_budget(0) >= 1);
+    let m_after = service2.session_metrics(&id2).await.unwrap();
+    assert_eq!(
+        m_after["totalTokens"].as_u64().unwrap(),
+        total_before + 500,
+        "同 updated_at 下追加轮次必须因内容代次推进击穿冷缓存，实测：{m_after}"
+    );
+
+    // 3) F-4（A3）：共享会话在冷态（turns 未加载）收到外部 tempo == "blocked" 且末轮 inProgress 时，
+    //    绝不得误写入静态冷缓存，且连续两次调用间 durationMs 持续递增不冻结。
+    let (_dir3, service3, mut c3) = fixture();
+    c3.shared = true;
+    c3.discovered = false;
+    c3.native_status = json!({ "tempo": "idle" });
+    c3.last_turn_status = "inProgress".into();
+    let started_ms = now_ms().saturating_sub(2_000);
+    let mut blocked_turn = json!({
+        "id": "t-blocked-live",
+        "status": "inProgress",
+        "turnStartedAtMs": started_ms,
+        "items": [{
+            "id": "u-blocked-live",
+            "type": "userMessage",
+            "content": [{ "type": "text", "text": "等待审批" }]
+        }]
+    });
+    {
+        let mut tm = elves_protocol_types::TurnMut::new(&mut blocked_turn);
+        tm.set_metrics_version(4);
+        tm.set_metrics_requests(json!({
+            "req-blocked": {
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "steps": 1,
+                "billingParts": [],
+                "requestDurationMs": 80
+            }
+        }));
+    }
+    c3.turns = crate::turn_list::TurnList::from(vec![blocked_turn]);
+    let id3 = c3.id.clone();
+    insert_conversation(&service3, &c3).await;
+    drop(c3);
+    assert!(service3.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+    {
+        let mut saved = service3.saved.lock().await;
+        let conv = saved.conversations.get_mut(&id3).unwrap();
+        conv.native_status = json!({ "tempo": "blocked", "needs": "permission prompt" });
+        conv.last_turn_status = "inProgress".into();
+        // 关键前置：冷态下 conv.active() 因 loaded_arc() == None 返回 false，正依赖冷态活跃判定守住不误缓存。
+        assert!(!conv.active());
+    }
+
+    let bl0 = service3.session_store.unhydrated_session_turns_loads();
+    let bm1 = service3.session_metrics(&id3).await.unwrap();
+    let d1 = bm1["durationMs"].as_u64().unwrap_or(0);
+    assert!(d1 >= 1_500, "审批等待冷态应实时计算 durationMs：{bm1}");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let bm2 = service3.session_metrics(&id3).await.unwrap();
+    let d2 = bm2["durationMs"].as_u64().unwrap_or(0);
+    assert!(
+        d2 > d1,
+        "审批等待冷态 durationMs 必须随时间递增不冻结（d1={d1}, d2={d2}）"
+    );
+    assert_eq!(
+        service3.session_store.unhydrated_session_turns_loads() - bl0,
+        2,
+        "tempo==blocked + inProgress 冷态绝不得命中或写入静态冷缓存"
+    );
+    assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+}

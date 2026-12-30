@@ -916,6 +916,27 @@ struct CachedSubagentDiscovery {
     discovery: subagents::ResolvedDiscovery,
 }
 
+/// OPT-055（RW-1）：Antigravity 非活跃冷会话 `sessionMetrics` 有界缓存失效键，
+/// 覆盖身份、更新时间戳、存储内容代次、本地转录同步水位、编辑头、模型、上下文窗口配置、回退水位、
+/// 实际转录文件（路径/修改时间/长度）与用量签名；任意状态变化自动失配重算，稳态 15s 轮询 0 次 SQLite 查询。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AgyColdMetricsKey {
+    pub(super) native_id: String,
+    pub(super) updated_at: u64,
+    pub(super) content_generation: u64,
+    pub(super) local_transcript_mtime_ms: u64,
+    pub(super) local_transcript_len: u64,
+    pub(super) local_projection_version: u8,
+    pub(super) history_loaded: bool,
+    pub(super) edit_history_head: String,
+    pub(super) model: String,
+    pub(super) configured_context_window: Option<u64>,
+    pub(super) rewound_transcript_len: Option<u64>,
+    pub(super) root_path: Option<PathBuf>,
+    pub(super) transcript_file: Option<(PathBuf, u64, u64)>,
+    pub(super) token_usage_sig: String,
+}
+
 pub(crate) struct Antigravity {
     storage: crate::storage::Database,
     storage_failed: AtomicBool,
@@ -996,6 +1017,8 @@ pub(crate) struct Antigravity {
     session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     /// ARCH-R02 阶段 B/C / MEM-001 M1：Antigravity 会话正文按字节上限 LRU 有界缓存（替换不可释放的永久 `OnceLock`）。
     turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
+    /// OPT-055（RW-1）：非活跃冷会话 `sessionMetrics` 有界结果缓存（最多 256 项），消除 15s 空闲轮询重复扫 SQLite 与转录文件。
+    cold_session_metrics_cache: std::sync::Mutex<HashMap<String, (AgyColdMetricsKey, Value)>>,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
     epoch: String,
@@ -1273,27 +1296,74 @@ impl Antigravity {
                     &conv.superseded_native_ids,
                 )
             }
+            fn needs_last_turn_payload(
+                &self,
+                id: &str,
+                index_row: &elves_session_store::SessionRecoveryIndexRow,
+            ) -> bool {
+                let Some(existing) = self.saved.conversations.get(id) else {
+                    return true;
+                };
+                let wm = self.saved.recovery_watermarks.get(id);
+                // OPT-055：活跃态、持久化残留被动项标记、SQLite 内容代次超前（兜底同 1ms/时钟回拨崩溃窗口）、
+                // 旧存档未建 outcome 索引、末轮 ID 不匹配或缓存为失败态时单点读取末轮载荷；
+                // 其余常规已同步 completed 会话直接跳过 `session_turns` 大 JSON 读取。
+                if existing.active_turn_id.is_some()
+                    || wm.is_some_and(|w| {
+                        w.has_lingering_passive_items
+                            || w.content_generation.is_some_and(|saved_gen| {
+                                index_row.meta.content_generation > saved_gen
+                            })
+                    })
+                {
+                    return true;
+                }
+                let Some(outcome) = decode_cached_outcome(&existing.last_turn_outcome) else {
+                    return true;
+                };
+                if let Some(last_turn_id) = index_row.last_turn_id.as_deref() {
+                    outcome.is_null()
+                        || outcome["turnId"].as_str() != Some(last_turn_id)
+                        || crate::service_history::turn_outcome_is_failed(&outcome)
+                } else {
+                    false
+                }
+            }
             fn finish_existing(
                 &mut self,
                 snap: crate::session_store_bridge::ReconcileSnapshotView,
                 meta_newer: bool,
             ) -> bool {
                 let (needs_interrupt_recovery, derived_outcome) = Self::analyze_snap(&snap);
-                let Some(existing) = self.saved.conversations.get_mut(&snap.session_id) else {
+                let content_generation = snap.content_generation;
+                let sid = snap.session_id;
+                let Some(existing) = self.saved.conversations.get_mut(&sid) else {
                     return false;
                 };
                 if needs_interrupt_recovery {
-                    self.recovery_eager_ids.insert(snap.session_id);
+                    self.recovery_eager_ids.insert(sid);
                     false
-                } else if let Some(outcome) = derived_outcome
-                    && (meta_newer
-                        || existing.active_turn_id.is_some()
-                        || existing.last_turn_outcome != outcome)
-                {
-                    existing.last_turn_outcome = outcome;
-                    true
                 } else {
-                    false
+                    let mut changed = false;
+                    if let Some(outcome) = derived_outcome
+                        && (meta_newer
+                            || existing.active_turn_id.is_some()
+                            || existing.last_turn_outcome != outcome)
+                    {
+                        existing.last_turn_outcome = outcome;
+                        changed = true;
+                    }
+                    // OPT-055（R2-1）：非中断单点对账收敛后同步对齐水位，避免下次冷启动重复单点读取 `session_turns`。
+                    let wm = self.saved.recovery_watermarks.entry(sid).or_default();
+                    if wm.has_lingering_passive_items {
+                        wm.has_lingering_passive_items = false;
+                        changed = true;
+                    }
+                    if content_generation > 0 && wm.content_generation != Some(content_generation) {
+                        wm.content_generation = Some(content_generation);
+                        changed = true;
+                    }
+                    changed
                 }
             }
             fn insert_recovered(
@@ -1306,9 +1376,16 @@ impl Antigravity {
                 let created_at = snap.resolved_created_at();
                 let updated_at = snap.updated_at;
                 let turn_count = snap.turn_count;
+                let content_generation = snap.content_generation;
                 let sid = snap.session_id;
                 if needs_interrupt_recovery {
                     self.recovery_eager_ids.insert(sid.clone());
+                } else if content_generation > 0 {
+                    self.saved
+                        .recovery_watermarks
+                        .entry(sid.clone())
+                        .or_default()
+                        .content_generation = Some(content_generation);
                 }
                 // 用户要求（P0-4）：崩溃对账重建的 Antigravity 会话必须沿用所属实例已配置的默认权限模式
                 // （如无限制模式），不得硬编码回退为 default。
@@ -1365,7 +1442,7 @@ impl Antigravity {
         session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         metadata_changed: &mut bool,
         restart_pending_recheck_ids: &mut Vec<(String, bool)>,
-    ) {
+    ) -> Option<conversation::RecoveryWatermark> {
         let native_id = conversation.native_id.clone();
         // 阶段 0.6-1 / 0.6-2（R5 / C4）：重启恢复时先按原生转录核对第 1 遍，严禁不核对直接抹掉 pendingSteering；
         // 第 1 遍未完成（如 WSL 或读盘失败）或仍有未命中项时记录 pass1_completed，交由服务启动后异步按完整 1 秒间隔完成两遍核对。
@@ -1406,21 +1483,31 @@ impl Antigravity {
         }
         // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
         let mut keep_unmirrored = interrupted_outcome.is_some();
+        let mut startup_watermark: Option<conversation::RecoveryWatermark> = None;
         if let Some(loaded) = conversation.turns.loaded_arc() {
             conversation.last_turn_outcome =
                 encode_cached_outcome(crate::service_history::latest_turn_outcome(&loaded, false));
+            let lingering = loaded
+                .last()
+                .is_some_and(|turn| has_lingering_passive_items(turn));
             if interrupted_outcome.is_some() {
                 *metadata_changed = true;
-                if session_store
-                    .commit_startup_normalized_turns_blocking(
-                        conversation.mirror_session_meta(),
-                        &loaded,
-                    )
-                    .is_ok()
-                {
+                if let Ok(committed_gen) = session_store.commit_startup_normalized_turns_blocking(
+                    conversation.mirror_session_meta(),
+                    &loaded,
+                ) {
+                    startup_watermark = Some(conversation::RecoveryWatermark {
+                        has_lingering_passive_items: lingering,
+                        content_generation: Some(committed_gen),
+                    });
                     let _ = conversation.turns.take_mirror_dirty();
                     keep_unmirrored = false;
                 }
+            } else {
+                startup_watermark = Some(conversation::RecoveryWatermark {
+                    has_lingering_passive_items: lingering,
+                    content_generation: None,
+                });
             }
         }
         if !keep_unmirrored {
@@ -1433,6 +1520,7 @@ impl Antigravity {
             .seed_into_slot_with(&id, turn_cache, keep_unmirrored, || {
                 antigravity_turn_loader(id.clone(), turn_file, native_id, session_store)
             });
+        startup_watermark
     }
 
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
@@ -1460,6 +1548,7 @@ impl Antigravity {
         // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃、含排队消息或两库崩溃对账需中断收尾的极少数会话立即加载；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         let mut restart_pending_recheck_ids: Vec<(String, bool)> = Vec::new();
+        let mut startup_watermarks: Vec<(String, conversation::RecoveryWatermark)> = Vec::new();
         let local_gemini_root = directories::BaseDirs::new().map(|d| d.home_dir().join(".gemini"));
         for conversation in saved.conversations.values_mut() {
             // R25-Q2c：与 Claude 一致，启动校验会话 backend 与身份，防止损坏或跨后端记录被改写。
@@ -1514,8 +1603,8 @@ impl Antigravity {
                     );
                 }
             }
-            if conversation.turns.is_loaded() {
-                Self::recover_loaded_conversation_turns_on_startup(
+            if conversation.turns.is_loaded()
+                && let Some(wm) = Self::recover_loaded_conversation_turns_on_startup(
                     conversation,
                     local_gemini_root.as_deref(),
                     turn_file,
@@ -1523,7 +1612,9 @@ impl Antigravity {
                     &session_store,
                     &mut metadata_changed,
                     &mut restart_pending_recheck_ids,
-                );
+                )
+            {
+                startup_watermarks.push((conversation.id.clone(), wm));
             }
             if conversation.active_turn_id.take().is_some() {
                 metadata_changed = true;
@@ -1558,6 +1649,16 @@ impl Antigravity {
                     conversation.unread = false;
                     conversation.remote_queue = queue::AntigravityQueue::default();
                 }
+            }
+        }
+        for (id, wm) in startup_watermarks {
+            let entry = saved.recovery_watermarks.entry(id).or_default();
+            if entry.has_lingering_passive_items != wm.has_lingering_passive_items {
+                entry.has_lingering_passive_items = wm.has_lingering_passive_items;
+                metadata_changed = true;
+            }
+            if let Some(generation) = wm.content_generation {
+                entry.content_generation = Some(generation);
             }
         }
         if metadata_changed {
@@ -1624,6 +1725,7 @@ impl Antigravity {
             diagnostic_logger,
             session_store,
             turn_cache,
+            cold_session_metrics_cache: std::sync::Mutex::new(HashMap::new()),
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
@@ -1658,6 +1760,11 @@ impl Antigravity {
         service.turn_cache.set_eviction_hook(Arc::new(move || {
             if let Some(svc) = weak_for_evict.upgrade() {
                 crate::turn_cache::refresh_published_after_evict(&svc.saved.published);
+                // OPT-055：无环双保险，驱逐时非阻塞清理写侧存档可能残留的 `view_pin`；
+                // 若写锁正被占用则交由对应 `SavedGuard` 释放时清零。
+                if let Ok(mut guard) = svc.saved.write.try_lock() {
+                    guard.clear_all_view_pins();
+                }
             }
         }));
         if !restart_pending_recheck_ids.is_empty() && tokio::runtime::Handle::try_current().is_ok()
@@ -1681,12 +1788,24 @@ impl Antigravity {
         &self.turn_cache
     }
 
-    /// 内存观测统计（MEM-001 M5）：零锁竞争汇报 Antigravity 正文有界缓存字节、上限、已载会话数与驱逐次数。
+    /// 内存观测统计（MEM-001 M5 / OPT-055）：零锁竞争汇报 Antigravity 正文有界缓存与悬空 `view_pin` 统计。
     pub(crate) fn memory_stats(&self) -> Value {
         let cache = self.turn_cache.stats();
         let snap = self.saved.read_snapshot();
         let conversations = snap.conversations.len();
         let active_conversations = snap.conversations.values().filter(|c| !c.deleted).count();
+        let write_guard = self.saved.write.try_lock().ok();
+        let (pinned_view_sessions, pinned_view_bytes) = crate::turn_list::summarize_pinned_views(
+            snap.conversations
+                .iter()
+                .map(|(id, c)| (id.as_str(), &c.turns)),
+            write_guard.as_ref().map(|guard| {
+                guard
+                    .conversations
+                    .iter()
+                    .map(|(id, c)| (id.as_str(), &c.turns))
+            }),
+        );
         json!({
             "conversations": conversations,
             "activeConversations": active_conversations,
@@ -1694,6 +1813,8 @@ impl Antigravity {
             "turnCacheBytes": cache.total_bytes,
             "turnCacheMaxBytes": cache.max_bytes,
             "turnCacheEvictions": cache.evictions,
+            "pinnedViewSessions": pinned_view_sessions,
+            "pinnedViewBytes": pinned_view_bytes,
         })
     }
 
@@ -2513,23 +2634,55 @@ impl Antigravity {
         let mut post_meta_delete_ids = Vec::new();
         let mut sqlite_pre_committed = 0usize;
         let result = async {
-            // 更新本次触碰会话的末轮结果摘要，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
+            // 更新本次触碰会话的末轮结果摘要与被动残留标记，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
             for (id, c) in saved.conversations.iter_mut() {
+                if c.deleted {
+                    saved.recovery_watermarks.remove(id);
+                    continue;
+                }
                 let is_touched = touched_turn_id == Some(id.as_str());
-                if (is_touched || decode_cached_outcome(&c.last_turn_outcome).is_none())
-                    && let Some(loaded) = c.turns.loaded_arc()
-                {
-                    c.last_turn_outcome = encode_cached_outcome(
-                        crate::service_history::latest_turn_outcome(&loaded, false),
-                    );
+                if let Some(loaded) = c.turns.loaded_arc() {
+                    if is_touched || decode_cached_outcome(&c.last_turn_outcome).is_none() {
+                        c.last_turn_outcome = encode_cached_outcome(
+                            crate::service_history::latest_turn_outcome(&loaded, false),
+                        );
+                    }
+                    let lingering = c.passive_wakeup.turn_id.is_some()
+                        || loaded
+                            .last()
+                            .is_some_and(|turn| has_lingering_passive_items(turn));
+                    let entry = saved.recovery_watermarks.entry(id.clone()).or_default();
+                    entry.has_lingering_passive_items = lingering;
+                } else if c.passive_wakeup.turn_id.is_some() {
+                    saved
+                        .recovery_watermarks
+                        .entry(id.clone())
+                        .or_default()
+                        .has_lingering_passive_items = true;
                 }
             }
-            let metadata = serde_json::to_value(&*saved)?;
             // ARCH-R02 / ARCH-R12 / ARCH-R21（D7-A）：
-            // 非删除类正文变更先同步原子提交 `session-store.db` WAL，并在写前捕获修改前纯数据快照（不提前递增代次）；
-            // 删除类 `Delete` 延后至 `harness.db` 元数据写盘成功后再分配代次并提交，避免冷会话删除写盘失败提前毁掉已有正文或污染删除标记。
+            // 先为非删除类正文变更分配单调内容代次并写回 `recovery_watermarks`，再序列化 `harness.db` 元数据；
+            // 从而使两库同步落盘后 `harness.db` 中的内容代次与 `session-store.db` 严格一致，
+            // 一旦在两库写入之间崩溃（哪怕同 1ms），重启轻索引对账立即以代次差 100% 检出。
             let (pre_meta_commits, delete_ids) =
                 self.claim_session_store_commits(&bridge, &prev_snapshot, saved, touched_turn_id);
+            for commit in &pre_meta_commits {
+                // OPT-055（R2-1）：`UpdateMeta` 不会更新 SQLite `session_meta.content_generation`，
+                // 严禁把纯元数据提交代次写入 `recovery_watermarks`，否则重启后将超前污染代次比较导致同 1ms 崩溃漏检。
+                if !commit.is_meta_only() {
+                    saved
+                        .recovery_watermarks
+                        .entry(commit.session_id().to_owned())
+                        .or_default()
+                        .content_generation = Some(commit.content_generation());
+                }
+            }
+            saved.recovery_watermarks.retain(|id, wm| {
+                saved.conversations.get(id).is_some_and(|c| !c.deleted)
+                    && (wm.has_lingering_passive_items || wm.content_generation.is_some())
+            });
+            let metadata = serde_json::to_value(&*saved)?;
             post_meta_delete_ids = delete_ids;
             rollback_plans = crate::session_store_bridge::build_pre_write_rollback_plans(
                 &bridge,
@@ -2623,6 +2776,9 @@ impl Antigravity {
                     )
                 });
                 c.turns.commit_to_slot(active);
+            } else if c.turns.has_pinned_view() {
+                // OPT-055：已被驱逐但仍残留 `view_pin` 的未加载会话在提交循环中同步清零。
+                c.turns.clear_view_pin();
             }
         }
         // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
@@ -2802,6 +2958,30 @@ impl Antigravity {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_gemini_root(&self, root: Option<PathBuf>) {
+        *self.test_gemini_root.lock().unwrap() = root;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_seed_transcript_watermark(
+        &self,
+        id: &str,
+        mtime_ms: u64,
+        file_len: u64,
+    ) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Antigravity 会话不存在")?;
+        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+        c.history_loaded = true;
+        c.local_transcript_mtime_ms = mtime_ms;
+        c.local_transcript_len = file_len;
+        self.persist_locked(&mut saved, None).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn test_persist_metadata_only(
         &self,
         id: &str,
@@ -2862,6 +3042,39 @@ impl Antigravity {
         mutate(turn);
         c.updated_at = c.updated_at.saturating_add(1_000);
         self.persist_locked(&mut saved, Some(id)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_insert_unknown_queue_message(
+        &self,
+        id: &str,
+        client_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Antigravity 会话不存在")?;
+        c.remote_queue.messages.push(queue::QueuedMessage {
+            id: client_id.to_owned(),
+            payload: json!({ "text": format!("unknown-{client_id}") }),
+            compact: false,
+            created_at: 1_700_000_000_000,
+            state: "unknown".into(),
+            reason: "待核对原生回执".into(),
+            manual_paused: false,
+            direct: false,
+        });
+        c.remote_queue.revision += 1;
+        self.persist_locked(&mut saved, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_has_message(&self, id: &str, client_id: &str) -> bool {
+        let snap = self.saved.read_snapshot();
+        snap.conversations
+            .get(id)
+            .is_some_and(|c| c.remote_queue.messages.iter().any(|m| m.id == client_id))
     }
 
     pub(crate) async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
@@ -3234,7 +3447,11 @@ impl Antigravity {
         self.sync_local_transcript_if_available(id).await;
         let mut c = self.conversation(id).await?;
         // 详情接口同样先按需静默回填已受理但未绑 ID 的托管子代理卡片，使 historyFingerprint 反映真实 agentThreadId 与终态。
-        if subagents::turns_have_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
+        // OPT-055：对齐 `history_authorized`，仅检查已加载内存切片，冷会话绝不解引用 `c.turns` 唤醒缓存槽。
+        let should_prefill = c.turns.loaded_arc().is_some_and(|loaded| {
+            subagents::turns_have_unbound_subagent_cards(&loaded, c.effective_active_turn_id())
+        });
+        if should_prefill {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
                 .await;
@@ -3260,6 +3477,29 @@ impl Antigravity {
         let catalog_fork_support = self.cached_fork_support(&c.config).await;
         let catalog_fork_history_support = self.cached_fork_history_support(&c.config).await;
         let catalog_side_support = self.cached_side_support(&c.config).await;
+        // OPT-055：冷会话预先经 SQLite 单页只读（含惰性导入旧侧文件，绝不水合 `TurnSlot`）获取最新 1 轮，
+        // 既避免 `view_with_capabilities` 对未建 `last_turn_outcome` 索引的旧存档冷会话触发同步冷读，
+        // 又复用于后续 `historyFingerprint` 计算（零重复查询）。
+        let cold_detail_page = if c.turns.loaded_arc().is_none() {
+            let page = self.load_cold_detail_page(id).await;
+            if decode_cached_outcome(&c.last_turn_outcome).is_none() {
+                let outcome = match page.as_ref().and_then(|p| p.turns_desc.first()) {
+                    Some(stored) => {
+                        let turn = stored.as_internal_turn();
+                        crate::service_history::latest_turn_outcome(
+                            std::slice::from_ref(&turn),
+                            c.active(),
+                        )
+                    }
+                    None => Value::Null,
+                };
+                // 即使 SQLite 瞬时报错 `page.is_none()` 也在局部副本阻断 `view_with_capabilities` 回退同步冷读 `TurnSlot`。
+                c.last_turn_outcome = encode_cached_outcome(outcome);
+            }
+            page
+        } else {
+            None
+        };
         let mut thread = c.view_with_capabilities(
             has_waiting,
             &self.epoch,
@@ -3305,37 +3545,9 @@ impl Antigravity {
         // 涉及子智能体时增加 800ms 超时护栏：冷扫描慢（如 WSL /proc 探活）时直接回退 null 指纹，
         // 避免 /api/read/thread 慢请求拖垮切会话首屏。
         let allow_edit = !has_waiting && !occupied && !c.is_side();
-        let mut fingerprint_ready = true;
-        let latest_projected = if let Some(last) = c.turns.last() {
-            let mut single = vec![c.displayed_turn_with_edit(last, allow_edit)];
-            if subagents::turns_have_subagent_cards(&single) {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(800),
-                    self.discover_resolved_subagents(&c, None),
-                )
-                .await
-                {
-                    Ok(Ok(discovery)) => {
-                        subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
-                    }
-                    _ => {
-                        fingerprint_ready = false;
-                    }
-                }
-            }
-            single.pop()
-        } else {
-            None
-        };
-        thread["historyFingerprint"] = if fingerprint_ready {
-            crate::service_history::build_history_fingerprint(
-                Some(c.turns.len()),
-                latest_projected.as_ref(),
-                false,
-            )
-        } else {
-            Value::Null
-        };
+        thread["historyFingerprint"] = self
+            .build_detail_history_fingerprint(id, &c, allow_edit, cold_detail_page)
+            .await;
         thread["externalWriter"] = json!(occupied);
         if occupied {
             thread["readOnly"] = json!(true);
@@ -3355,6 +3567,104 @@ impl Antigravity {
             "thread": thread,
             "nativeBridge": "antigravity-acp",
         }))
+    }
+
+    /// OPT-055：冷会话详情只读加载最新 1 轮（含旧侧文件按需惰性导入 SQLite，绝不唤醒 `TurnSlot`）。
+    async fn load_cold_detail_page(
+        &self,
+        id: &str,
+    ) -> Option<crate::session_store_bridge::HistoryPageSnapshot> {
+        let _ = self
+            .session_store
+            .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+            .await
+            .ok()?;
+        self.session_store
+            .query_history_page(id.to_owned(), None, 1, false)
+            .await
+            .ok()
+    }
+
+    /// OPT-055：计算详情接口 `historyFingerprint`。热会话直接复用已加载切片；
+    /// 冷会话复用前置 `session_store.query_history_page` 只读最新 1 轮与总轮次数，绝不唤醒 `TurnSlot`。
+    async fn build_detail_history_fingerprint(
+        &self,
+        id: &str,
+        c: &Conversation,
+        allow_edit: bool,
+        cold_detail_page: Option<crate::session_store_bridge::HistoryPageSnapshot>,
+    ) -> Value {
+        let (turns_len, mut single, is_loaded) = if let Some(loaded) = c.turns.loaded_arc() {
+            let single = loaded
+                .last()
+                .map(Arc::as_ref)
+                .map(|last| vec![c.displayed_turn_with_edit(last, allow_edit)])
+                .unwrap_or_default();
+            (Some(loaded.len()), single, true)
+        } else {
+            let page = match cold_detail_page {
+                Some(p) => p,
+                None => match self.load_cold_detail_page(id).await {
+                    Some(p) => p,
+                    None => return Value::Null,
+                },
+            };
+            let total = page.turn_ids.len();
+            if total == 0 {
+                let legacy_path = self.directory.join(TURNS_DIR).join(format!("{id}.json"));
+                if std::fs::metadata(&legacy_path).is_ok_and(|meta| meta.len() > 2) {
+                    return Value::Null;
+                }
+            }
+            let single = match page.turns_desc.into_iter().next() {
+                Some(stored) => {
+                    let stored_idx = usize::try_from(stored.turn_seq)
+                        .ok()
+                        .unwrap_or_else(|| total.saturating_sub(1));
+                    let mut turn = stored.into_internal_turn();
+                    let editable_targets: Vec<(String, String)> = if allow_edit {
+                        c.editable_last_message_from_turn(stored_idx, &turn)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    project_antigravity_displayed_turn_with_edit(
+                        &c.id,
+                        &c.native_id,
+                        &mut turn,
+                        &editable_targets,
+                    );
+                    vec![turn]
+                }
+                None => Vec::new(),
+            };
+            (Some(total), single, false)
+        };
+        if subagents::turns_have_subagent_cards(&single) {
+            let discovery = if is_loaded {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    self.discover_resolved_subagents(c, None),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    self.discover_resolved_subagents_for_turns(c, &single),
+                )
+                .await
+            };
+            match discovery {
+                Ok(Ok(discovery)) => {
+                    subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+                }
+                _ => {
+                    return Value::Null;
+                }
+            }
+        }
+        crate::service_history::build_history_fingerprint(turns_len, single.last(), false)
     }
 
     /// 方案 B（2026-12-22）：将已结算轮次中旧版“同轮多条已确认用户消息”幂等拆分为独立轮次并落盘。

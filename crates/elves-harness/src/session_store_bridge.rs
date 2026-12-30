@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -53,6 +54,14 @@ pub(crate) enum HistoryStoreReadResult {
     },
     /// 常规历史分页 SQLite 查询结果（已校验游标未越界）。
     Page(HistoryPageSnapshot),
+}
+
+/// OPT-055（RW-1）：冷统计等只读路径经新鲜度核对后的轻量轮次读取结果（零解压 `session_item_outputs`）。
+pub(crate) enum ColdTurnsLoadResult {
+    Deleted,
+    Memory(SharedTurnVec),
+    Sqlite(Vec<Value>),
+    Unavailable,
 }
 
 /// 面向后端镜像写入与惰性导入的会话元数据入参类型别名。
@@ -217,6 +226,10 @@ struct BridgeInner {
     /// 按 `session_id` 维护的冷会话首读惰性导入单飞（singleflight）互斥锁槽位，
     /// 最后一个等待者释放后自动回收，避免并发冷读重复反序列化几十 MB `{id}.json`。
     lazy_import_gates: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// OPT-055：统计启动对账期间按需单点读取 `session_turns` 末轮载荷的次数（常规已同步 `completed` 会话应为 0）。
+    recovery_last_turn_loads: AtomicU64,
+    /// OPT-055（RW-1）：统计冷统计等只读链路调用 `load_session_turns_unhydrated` 读取 `session_turns` 的次数。
+    unhydrated_session_turns_loads: AtomicU64,
     #[cfg(test)]
     last_incremental_reports: Mutex<HashMap<String, IncrementalSyncReport>>,
 }
@@ -284,6 +297,8 @@ impl SessionStoreBridge {
                 deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
                 lazy_import_gates: Mutex::new(HashMap::new()),
+                recovery_last_turn_loads: AtomicU64::new(0),
+                unhydrated_session_turns_loads: AtomicU64::new(0),
                 #[cfg(test)]
                 last_incremental_reports: Mutex::new(HashMap::new()),
             }),
@@ -306,6 +321,8 @@ impl SessionStoreBridge {
                 deferred_dirty: Mutex::new(HashMap::new()),
                 mirror_notify: Arc::new(Notify::new()),
                 lazy_import_gates: Mutex::new(HashMap::new()),
+                recovery_last_turn_loads: AtomicU64::new(0),
+                unhydrated_session_turns_loads: AtomicU64::new(0),
                 #[cfg(test)]
                 last_incremental_reports: Mutex::new(HashMap::new()),
             }),
@@ -561,16 +578,86 @@ impl SessionStoreBridge {
         meta.map(|m| m.turn_count)
     }
 
-    /// ARCH-R02 复核补充：启动期一次性只读查询指定后端全部已提交会话的元信息及最新 1 条轮次快照，
-    /// 用于恢复“正文已提交 `session-store.db`、元数据尚未写入 `harness.db`”之间进程退出造成的不一致，
-    /// 不触发全量正文或 Blob 读取，亦不在后台定时轮询。
-    pub(crate) fn list_backend_recovery_snapshots_blocking(
+    /// OPT-055：启动期只读查询指定后端全部已提交会话的轻量对账索引（仅查 `session_meta` 与 `session_turn_index`，
+    /// 零 `JOIN session_turns`、零末轮大 JSON 读取）。
+    pub(crate) fn list_backend_recovery_index_blocking(
         &self,
         backend: &str,
-    ) -> anyhow::Result<Vec<elves_session_store::SessionRecoverySnapshot>> {
+    ) -> anyhow::Result<Vec<elves_session_store::SessionRecoveryIndexRow>> {
         self.with_reader_blocking(|conn| {
-            elves_session_store::list_backend_session_recovery_snapshots(conn, backend)
+            elves_session_store::list_backend_session_recovery_index(conn, backend)
         })
+    }
+
+    /// OPT-055：启动期按主键单点读取确需恢复/对账的会话末轮记录，并递增按需读取计数供观测与回归测试断言。
+    pub(crate) fn load_session_turn_for_recovery_blocking(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+    ) -> anyhow::Result<Option<elves_session_store::StoredTurnRecord>> {
+        self.inner
+            .recovery_last_turn_loads
+            .fetch_add(1, Ordering::Relaxed);
+        self.with_reader_blocking(|conn| {
+            elves_session_store::load_session_turn_for_recovery(conn, session_id, turn_seq)
+        })
+    }
+
+    /// 返回自本 `SessionStoreBridge` 打开以来，启动对账单点读取 `session_turns` 末轮载荷的累计次数。
+    #[cfg(test)]
+    pub(crate) fn recovery_last_turn_loads(&self) -> u64 {
+        self.inner.recovery_last_turn_loads.load(Ordering::Relaxed)
+    }
+
+    /// OPT-055（RW-1）：异步只读从 SQLite 加载单个会话的全部轻量轮次及 `internal_meta`
+    /// （经 `spawn_blocking`，物理零触碰/零解压 `session_item_outputs` 且绝不唤醒 `TurnSlot`）。
+    pub(crate) async fn load_session_turns_unhydrated(
+        &self,
+        session_id: String,
+    ) -> anyhow::Result<Option<Vec<Value>>> {
+        self.inner
+            .unhydrated_session_turns_loads
+            .fetch_add(1, Ordering::Relaxed);
+        self.with_reader(move |conn| {
+            elves_session_store::load_session_turns_unhydrated(conn, &session_id)
+        })
+        .await
+    }
+
+    /// 返回自本 `SessionStoreBridge` 打开以来，只读链路调用 `load_session_turns_unhydrated` 的累计次数。
+    #[cfg(test)]
+    pub(crate) fn unhydrated_session_turns_loads(&self) -> u64 {
+        self.inner
+            .unhydrated_session_turns_loads
+            .load(Ordering::Relaxed)
+    }
+
+    /// OPT-055（RW-1）：Claude 与 Antigravity 共用的冷会话轻量读入口——先核对新鲜度（兼容旧 `{id}.json` 惰性导入），
+    /// 仅在已对齐 SQLite 时调用 `load_session_turns_unhydrated`（零解压 `session_item_outputs`、绝不唤醒 `TurnSlot`）。
+    pub(crate) async fn load_cold_turns_unhydrated_if_fresh<F, Fut>(
+        &self,
+        session_id: &str,
+        export_snapshot: F,
+    ) -> ColdTurnsLoadResult
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Option<(SessionMetaInput, Value)>>,
+    {
+        match self
+            .resolve_fresh_read_source(session_id, None, export_snapshot)
+            .await
+        {
+            Ok(FreshReadSource::Deleted) => ColdTurnsLoadResult::Deleted,
+            Ok(FreshReadSource::Memory(mem)) => ColdTurnsLoadResult::Memory(mem.turns),
+            Ok(FreshReadSource::Sqlite) => match self
+                .load_session_turns_unhydrated(session_id.to_owned())
+                .await
+            {
+                Ok(Some(turns)) => ColdTurnsLoadResult::Sqlite(turns),
+                _ => ColdTurnsLoadResult::Unavailable,
+            },
+            Ok(FreshReadSource::Syncing) | Err(_) => ColdTurnsLoadResult::Unavailable,
+        }
     }
 
     /// ARCH-R02 复核补充：启动期中断收尾一次性同步提交。
@@ -581,7 +668,7 @@ impl SessionStoreBridge {
         &self,
         meta: SessionMetaInput,
         turns: &SharedTurnVec,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
         let session_id = meta.session_id.clone();
         let generation =
             self.next_mirror_generation_for(&session_id, MirrorGenerationKind::Content);
@@ -599,7 +686,7 @@ impl SessionStoreBridge {
             writer_state.aligned_sessions.insert(session_id.clone());
         }
         self.mark_content_persisted(&session_id, generation, false);
-        Ok(())
+        Ok(generation)
     }
 
     /// ARCH-R02 阶段 B：同步从独立只读连接加载并补水单个会话的全部轮次原文（供 `TurnSlot` 写前按需重加载）；
@@ -1264,6 +1351,13 @@ impl SessionStoreCommit {
     pub(crate) fn is_meta_only(&self) -> bool {
         matches!(self, Self::UpdateMeta { .. })
     }
+
+    pub(crate) fn content_generation(&self) -> u64 {
+        match self {
+            Self::UpdateMeta { generation, .. } => *generation,
+            Self::Incremental(input) => input.content_generation,
+        }
+    }
 }
 
 /// 供 `conversation_meta_mirror_changed` 进行零拷贝元信息比较的 8 字段元组视图。
@@ -1847,6 +1941,7 @@ pub(crate) struct ReconcileSnapshotView {
     pub(crate) turn_count: i64,
     pub(crate) created_at: u64,
     pub(crate) updated_at: u64,
+    pub(crate) content_generation: u64,
     pub(crate) last_turn: Option<Value>,
     pub(crate) last_status: String,
 }
@@ -1933,41 +2028,43 @@ pub(crate) fn collect_existing_instance_configs<'a, C: 'a, K: Clone>(
     conversations.into_iter().map(extract).collect()
 }
 
-/// 遍历指定后端的 `session-store.db` 恢复快照，统一完成 `owns_id` 校验与时间戳/末轮状态提取。
-pub(crate) fn for_each_backend_recovery_snapshot(
-    session_store: &SessionStoreBridge,
-    backend: &str,
-    owns_id: impl Fn(&str) -> bool,
-    mut visit: impl FnMut(ReconcileSnapshotView),
-) {
-    let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking(backend) else {
-        return;
-    };
-    for snap in snapshots {
-        if !owns_id(&snap.meta.session_id) {
-            continue;
-        }
-        let updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
-        let created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
-        let last_turn = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
-        let last_status = last_turn
-            .as_ref()
-            .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
-            .or(snap.last_turn_status.as_deref())
-            .unwrap_or("")
-            .to_owned();
-        visit(ReconcileSnapshotView {
-            session_id: snap.meta.session_id,
-            instance_id: snap.meta.instance_id,
-            native_id: snap.meta.native_id,
-            title: snap.meta.title,
-            turn_count: snap.meta.turn_count,
-            created_at,
-            updated_at,
-            last_turn,
-            last_status,
-        });
+fn build_reconcile_snapshot_view(
+    row: elves_session_store::SessionRecoveryIndexRow,
+    last_turn: Option<Value>,
+) -> ReconcileSnapshotView {
+    let updated_at = u64::try_from(row.meta.updated_at_ms.max(0)).unwrap_or(0);
+    let created_at = u64::try_from(row.meta.created_at_ms.max(0)).unwrap_or(0);
+    let last_status = last_turn
+        .as_ref()
+        .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
+        .or(row.last_turn_status.as_deref())
+        .unwrap_or("")
+        .to_owned();
+    ReconcileSnapshotView {
+        session_id: row.meta.session_id,
+        instance_id: row.meta.instance_id,
+        native_id: row.meta.native_id,
+        title: row.meta.title,
+        turn_count: row.meta.turn_count,
+        created_at,
+        updated_at,
+        content_generation: row.meta.content_generation,
+        last_turn,
+        last_status,
     }
+}
+
+fn load_recovery_last_turn(
+    session_store: &SessionStoreBridge,
+    row: &elves_session_store::SessionRecoveryIndexRow,
+) -> Option<Value> {
+    row.last_turn_seq.and_then(|seq| {
+        session_store
+            .load_session_turn_for_recovery_blocking(&row.meta.session_id, seq)
+            .ok()
+            .flatten()
+            .map(StoredTurn::into_internal_turn)
+    })
 }
 
 /// 后端启动期两库崩溃窗口对账适配器（ARCH-R25 Claude/Antigravity 共用驱动的差异接口）。
@@ -1981,12 +2078,22 @@ pub(crate) trait ReconcileBackend {
     fn fallback_config(&self, instance_id: &str) -> Self::Config;
     fn get_existing_mut(&mut self, id: &str) -> Option<&mut Self::Conv>;
     fn existing_barrier_info(conv: &Self::Conv) -> (bool, String, &str, &[String]);
+    /// OPT-055：对已存在于 `harness.db` 且 `updated_at` 未落后、索引末轮为 `completed` 的会话，
+    /// 由后端判定是否仍需按主键单点读取 `session_turns` 末轮大 JSON（例如处于活跃态、残留被动项、代次超前或缺少 `last_turn_outcome`）。
+    fn needs_last_turn_payload(
+        &self,
+        _id: &str,
+        _index_row: &elves_session_store::SessionRecoveryIndexRow,
+    ) -> bool {
+        true
+    }
     fn finish_existing(&mut self, snap: ReconcileSnapshotView, meta_newer: bool) -> bool;
     fn insert_recovered(&mut self, snap: ReconcileSnapshotView, config: Self::Config);
 }
 
-/// 启动期两库崩溃窗口通用对账驱动（ARCH-R25 Claude/Antigravity 共用唯一实现）：
-/// 统一完成快照遍历、删除屏障拦截、已有会话通用元数据提升与新建会话环境配置回填。
+/// 启动期两库崩溃窗口通用对账驱动（ARCH-R25 / OPT-055 Claude/Antigravity 共用唯一实现）：
+/// 先仅扫描 `session_meta` + `session_turn_index` 轻索引，对常规已同步 `completed` 会话零读取 `session_turns` 大 JSON；
+/// 仅对新建缺失、`updated_at` 更新、末轮非 `completed` 或后端判定需恢复/补全 outcome 的会话单点读取末轮载荷。
 pub(crate) fn reconcile_backend_from_session_store<B: ReconcileBackend>(
     backend_state: &mut B,
     deletions: &crate::session_deletion::Store,
@@ -1994,22 +2101,64 @@ pub(crate) fn reconcile_backend_from_session_store<B: ReconcileBackend>(
 ) -> bool {
     let existing_configs = backend_state.collect_configs();
     let backend_name = backend_state.backend_name();
+    let Ok(index_rows) = session_store.list_backend_recovery_index_blocking(backend_name) else {
+        return false;
+    };
     let mut metadata_changed = false;
-    for_each_backend_recovery_snapshot(session_store, backend_name, B::owns_id, |snap| {
-        if let Some(existing) = backend_state.get_existing_mut(&snap.session_id) {
-            let (deleted, inst_id, native_id, superseded) = B::existing_barrier_info(existing);
-            if deleted || is_blocked_by_deletion_barrier(deletions, &inst_id, native_id, superseded)
-            {
-                return;
+    for row in index_rows {
+        if !B::owns_id(&row.meta.session_id) {
+            continue;
+        }
+        let updated_at = u64::try_from(row.meta.updated_at_ms.max(0)).unwrap_or(0);
+        let existing_check = backend_state
+            .get_existing_mut(&row.meta.session_id)
+            .map(|existing| {
+                let (deleted, inst_id, native_id, superseded) = B::existing_barrier_info(existing);
+                let blocked = deleted
+                    || is_blocked_by_deletion_barrier(deletions, &inst_id, native_id, superseded);
+                let meta_newer_preview =
+                    updated_at > *existing.mirror_reconcile_meta_mut().updated_at;
+                (blocked, meta_newer_preview)
+            });
+        if let Some((blocked, meta_newer_preview)) = existing_check {
+            if blocked {
+                continue;
             }
+            let completed_in_index = row.last_turn_status.as_deref() == Some("completed");
+            let needs_payload = meta_newer_preview
+                || !completed_in_index
+                || backend_state.needs_last_turn_payload(&row.meta.session_id, &row);
+            if !needs_payload {
+                let meta_view = build_reconcile_snapshot_view(row, None);
+                if let Some(existing) = backend_state.get_existing_mut(&meta_view.session_id) {
+                    let (_, promoted) = promote_reconcile_existing_meta(
+                        existing.mirror_reconcile_meta_mut(),
+                        &meta_view,
+                    );
+                    metadata_changed |= promoted;
+                }
+                continue;
+            }
+            let last_turn = load_recovery_last_turn(session_store, &row);
+            let snap = build_reconcile_snapshot_view(row, last_turn);
+            let Some(existing) = backend_state.get_existing_mut(&snap.session_id) else {
+                continue;
+            };
             let (meta_newer, promoted) =
                 promote_reconcile_existing_meta(existing.mirror_reconcile_meta_mut(), &snap);
             metadata_changed |= promoted;
             metadata_changed |= backend_state.finish_existing(snap, meta_newer);
         } else {
-            if is_blocked_by_deletion_barrier(deletions, &snap.instance_id, &snap.native_id, &[]) {
-                return;
+            if is_blocked_by_deletion_barrier(
+                deletions,
+                &row.meta.instance_id,
+                &row.meta.native_id,
+                &[],
+            ) {
+                continue;
             }
+            let last_turn = load_recovery_last_turn(session_store, &row);
+            let snap = build_reconcile_snapshot_view(row, last_turn);
             let config = existing_configs
                 .get(&snap.instance_id)
                 .cloned()
@@ -2017,7 +2166,7 @@ pub(crate) fn reconcile_backend_from_session_store<B: ReconcileBackend>(
             backend_state.insert_recovered(snap, config);
             metadata_changed = true;
         }
-    });
+    }
     metadata_changed
 }
 
@@ -2189,6 +2338,18 @@ macro_rules! impl_backend_store_test_helpers {
                         c.turns.loaded_arc(),
                     )
                 })
+            }
+
+            /// 仅测试用：持 `saved.lock()` 只读访问目标会话（初始化 `view_pin` 并捕获 `Weak`），
+            /// 随后正常释放写锁供外部验证驱逐后强引用彻底归零。
+            pub(crate) async fn test_touch_saved_view_pin_and_downgrade(
+                &self,
+                id: &str,
+            ) -> Option<std::sync::Weak<Vec<std::sync::Arc<serde_json::Value>>>> {
+                let saved = self.saved.lock().await;
+                let conv = saved.conversations.get(id)?;
+                let _ = conv.turns.is_empty();
+                Some(std::sync::Arc::downgrade(conv.turns.items_arc()))
             }
         }
     };

@@ -2,10 +2,34 @@ use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
 
+/// OPT-055：单会话持久化轻索引对账水位（与 `Conversation` 结构解耦，100% 向后兼容旧存档）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RecoveryWatermark {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) has_lingering_passive_items: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) content_generation: Option<u64>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct SavedStore {
     pub(super) conversations: BTreeMap<String, Conversation>,
+    /// OPT-055：持久化每会话残留被动 `inProgress` 项标记与 `session-store.db` 单调内容代次，
+    /// 彻底兜底 `passive_wakeup` 跳序列化与同 1ms/时钟回拨崩溃窗口。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) recovery_watermarks: BTreeMap<String, RecoveryWatermark>,
+}
+
+impl SavedStore {
+    /// OPT-055：清零权威存档内全部会话的局部只读视图强引用（`view_pin`），
+    /// 防止持 `saved.lock()` 只读访问或缓存驱逐后在写侧永久滞留 `SharedTurnVec`。
+    pub(super) fn clear_all_view_pins(&mut self) {
+        for conv in self.conversations.values_mut() {
+            conv.turns.clear_view_pin();
+        }
+    }
 }
 
 /// Antigravity 存档双层锁（Publish-After-Commit）：
@@ -84,7 +108,9 @@ impl std::ops::DerefMut for SavedGuard<'_> {
 impl SavedGuard<'_> {
     /// 在释放 `saved` 写锁前主动将当前内存态发布给只读快照（尊重 `suppress_drop_publish` 且清除 `dirty` 避免 Drop 重复克隆），
     /// 以便随后的同步 SSE 广播与 `saved` 提交顺序完全一致且读者立即看到最新状态。
+    /// OPT-055：无论 `dirty` 为真或假，先清零权威存档中的瞬态 `view_pin`，杜绝只读访问滞留强引用。
     pub(super) fn publish_now(&mut self) {
+        self.guard.clear_all_view_pins();
         if self.dirty && !self.slot.suppress_drop_publish.load(Ordering::Acquire) {
             self.slot.publish(&self.guard);
             self.dirty = false;
@@ -94,6 +120,9 @@ impl SavedGuard<'_> {
 
 impl Drop for SavedGuard<'_> {
     fn drop(&mut self) {
+        // OPT-055：无论本次持锁是否走过 `DerefMut`（`dirty` 为真或假），释放写锁前必须清零全部 `view_pin`，
+        // 确保权威存档 `SavedStore` 绝不持有逃逸 `BoundedTurnCache` 驱逐的强引用。
+        self.guard.clear_all_view_pins();
         if self.dirty
             && !self
                 .slot
@@ -870,7 +899,22 @@ impl Conversation {
         events: &[checkpoints::Checkpoint],
     ) -> Option<Vec<Value>> {
         let latest = events.last()?;
-        if self.discovered && !self.turns.iter().any(|t| is_agy_conversation_turn(t)) {
+        // OPT-055：冷会话未驻留内存时绝不解引用 `self.turns` 触发同步水合或留下未提交 `staged`；
+        // 仅刚发现且尚未加载历史的外部会话按检查点签名触发一次补读。
+        let Some(loaded) = self.turns.loaded_arc() else {
+            if self.discovered && !self.history_loaded {
+                let signature = latest.signature();
+                if self
+                    .observed_checkpoint_step
+                    .is_none_or(|previous| previous < signature)
+                {
+                    self.observed_checkpoint_step = Some(signature);
+                    return Some(vec![]);
+                }
+            }
+            return None;
+        };
+        if self.discovered && !loaded.iter().any(|t| is_agy_conversation_turn(t)) {
             // 原版 App 正在写入的只读会话可能刚开始新轮，旧页面还没有锚点；每个新边界只唤起一次所属历史读取。
             let signature = latest.signature();
             if self
@@ -882,8 +926,21 @@ impl Conversation {
             }
             return None;
         }
-        let updates = checkpoints::recent_updates(self.turns.tracked_arcs_mut(), events);
-        (!updates.is_empty()).then_some(updates)
+        let mut candidate: Vec<Arc<Value>> = (*loaded).clone();
+        drop(loaded);
+        let updates = checkpoints::recent_updates(&mut candidate, events);
+        if updates.is_empty() {
+            return None;
+        }
+        // OPT-055：仅在确有新增检查点展示更新时才写回内存，且空闲已入槽会话立即归还缓存槽（绝不置 `slot.dirty = true`
+        // 永久钉死缓存槽拒绝 LRU 驱逐；原本已在写暂存态的活跃轮次保持原 `staged` 状态）。
+        let had_staged = self.turns.has_staged();
+        let has_slot = self.turns.has_slot();
+        *self.turns.untracked_arcs_mut() = candidate;
+        if !had_staged && has_slot {
+            self.turns.commit_to_slot(self.active());
+        }
+        Some(updates)
     }
 
     #[cfg(test)]

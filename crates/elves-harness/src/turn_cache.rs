@@ -692,4 +692,50 @@ mod tests {
         assert_eq!(original[9]["status"], Value::Null);
         assert_eq!(modified[9]["status"], "completed");
     }
+
+    #[test]
+    fn eviction_hook_and_write_side_view_pin_cleanup_drop_shared_turn_vec() {
+        let payload = "Y".repeat(4096);
+        let cache = BoundedTurnCache::new(64 * 1024);
+        let loader = Arc::new(CountingLoader {
+            turns: vec![json!({ "id": "evict-pin-0", "output": payload })],
+            loads: AtomicUsize::new(0),
+        });
+        let slot = TurnSlot::new("sess-evict-pin".into(), Arc::clone(&cache), loader);
+
+        let write_list: crate::turn_list::TurnList =
+            crate::turn_list::TurnList::unloaded_with_slot(slot);
+        let published = Arc::new(RwLock::new(Arc::new(write_list.clone())));
+        let write_side = Arc::new(Mutex::new(write_list));
+
+        // 模拟读快照与权威写存档两侧均做过只读访问并初始化 view_pin。
+        let weak_from_write = {
+            let guard = write_side.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            Arc::downgrade(guard.items_arc())
+        };
+        {
+            let snap = published.read().unwrap().clone();
+            assert_eq!(snap.len(), 1);
+            assert!(snap.has_pinned_view());
+        }
+
+        // 绑定驱逐回调：刷新发布快照（Clone 清零读侧 view_pin）并尝试非阻塞清零写侧 view_pin。
+        let pub_for_hook = Arc::clone(&published);
+        let write_for_hook = Arc::clone(&write_side);
+        cache.set_eviction_hook(Arc::new(move || {
+            refresh_published_after_evict(&pub_for_hook);
+            if let Ok(mut guard) = write_for_hook.try_lock() {
+                guard.clear_view_pin();
+            }
+        }));
+
+        assert_eq!(cache.evict_idle_to_budget(0), 1);
+        assert!(
+            weak_from_write.upgrade().is_none(),
+            "驱逐钩子刷新读快照并清理写侧 view_pin 后，SharedTurnVec 强引用必须归零"
+        );
+        assert_eq!(published.read().unwrap().pinned_view_bytes(), 0);
+        assert_eq!(write_side.lock().unwrap().pinned_view_bytes(), 0);
+    }
 }

@@ -221,6 +221,16 @@ impl<P: TurnListPolicy> TurnList<P> {
         self.staged.as_ref().is_some_and(|arc| !arc.is_empty())
     }
 
+    /// 是否处于未提交内存暂存态（`staged.is_some()`）；用于纯内存无脏回补后归还缓存槽避免 `staged` 逃逸驱逐。
+    pub(crate) fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// 是否已挂载有界缓存槽（`TurnSlot`）。
+    pub(crate) fn has_slot(&self) -> bool {
+        self.slot.is_some()
+    }
+
     pub(crate) fn attach_unloaded_slot(&mut self, slot: Arc<TurnSlot>) {
         self.staged = None;
         self.slot = Some(slot);
@@ -261,7 +271,7 @@ impl<P: TurnListPolicy> TurnList<P> {
         }
     }
 
-    /// 写入提交落盘成功后将最新 `SharedTurnVec` 交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用。
+    /// 写入提交落盘成功后将最新 `SharedTurnVec` 交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用与残留 `view_pin`。
     pub(crate) fn commit_to_slot(&mut self, active: bool) {
         if let Some(slot) = self.slot.as_ref() {
             if let Some(arc) = self.staged.take() {
@@ -270,8 +280,31 @@ impl<P: TurnListPolicy> TurnList<P> {
                 slot.set_dirty(false);
                 slot.set_active(active);
             }
+        }
+        self.clear_view_pin();
+    }
+
+    /// 显式清零局部只读视图强引用（`view_pin`），杜绝持写锁只读访问或缓存驱逐后在权威存档中永久滞留 `SharedTurnVec`。
+    pub(crate) fn clear_view_pin(&mut self) {
+        if self.view_pin.get().is_some() {
             self.view_pin = OnceLock::new();
         }
+    }
+
+    /// 当前是否持有已初始化的局部只读视图强引用 `view_pin`。
+    pub(crate) fn has_pinned_view(&self) -> bool {
+        self.view_pin.get().is_some()
+    }
+
+    /// 量化逃逸 `TurnSlot` 管辖的悬空 `view_pin` 强引用估算字节：
+    /// 仅当 `staged.is_none()` 且底层缓存槽已被驱逐（`!slot.is_loaded()`）却仍滞留 `view_pin` 时返回估算字节，否则返回 `0`。
+    pub(crate) fn pinned_view_bytes(&self) -> usize {
+        if self.staged.is_some() || self.slot.as_ref().is_none_or(|slot| slot.is_loaded()) {
+            return 0;
+        }
+        self.view_pin
+            .get()
+            .map_or(0, |arc| crate::turn_cache::estimate_turns_bytes(arc))
     }
 
     pub(crate) fn sync_slot_active(&self, active: bool) {
@@ -420,11 +453,12 @@ impl<P: TurnListPolicy> TurnList<P> {
         self.policy.on_mutate();
     }
 
-    /// 落盘确认删除成功后释放旧有界缓存槽强引用。
+    /// 落盘确认删除成功后释放旧有界缓存槽强引用并清零残留 `view_pin`。
     pub(crate) fn clear_slot_after_commit(&mut self) {
         if let Some(slot) = self.slot.as_ref() {
             slot.clear_and_unregister();
         }
+        self.clear_view_pin();
     }
 
     /// 固有追加方法：O(1) 仅将新增轮次下标标脏，其余既有轮次保持原 `Arc` 指针零拷贝。
@@ -631,6 +665,33 @@ impl<P: TurnListPolicy> TurnList<P> {
     pub(crate) fn items_arc(&self) -> &SharedTurnVec {
         self.current_arc()
     }
+}
+
+/// 汇总已发布读快照与可选权威写存档两侧逃逸 `TurnSlot` 的悬空 `view_pin` 会话数与总字节数
+/// （按会话 ID 去重取较大值；稳态全为 `0` 时零堆分配）。
+pub(crate) fn summarize_pinned_views<'a, 'b, P: TurnListPolicy + 'a + 'b>(
+    snap_iter: impl IntoIterator<Item = (&'a str, &'a TurnList<P>)>,
+    write_iter: Option<impl IntoIterator<Item = (&'b str, &'b TurnList<P>)>>,
+) -> (usize, usize) {
+    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (id, turns) in snap_iter {
+        let bytes = turns.pinned_view_bytes();
+        if bytes > 0 {
+            by_id.insert(id.to_owned(), bytes);
+        }
+    }
+    if let Some(write_iter) = write_iter {
+        for (id, turns) in write_iter {
+            let bytes = turns.pinned_view_bytes();
+            if bytes > 0 {
+                by_id
+                    .entry(id.to_owned())
+                    .and_modify(|prev| *prev = (*prev).max(bytes))
+                    .or_insert(bytes);
+            }
+        }
+    }
+    (by_id.len(), by_id.values().copied().sum())
 }
 
 impl<P: TurnListPolicy> From<Vec<Value>> for TurnList<P> {
@@ -892,6 +953,89 @@ mod tests {
                     assert!(dirty.is_empty(), "case {name}");
                 }
             }
+        }
+    }
+
+    struct StaticLoader(Vec<Value>);
+
+    impl TurnLoader for StaticLoader {
+        fn load_turns(&self) -> Result<TurnLoadOutcome, ()> {
+            Ok(TurnLoadOutcome {
+                turns: self.0.clone(),
+                corrupt: false,
+            })
+        }
+    }
+
+    #[test]
+    fn view_pin_eviction_is_detected_and_cleared_by_clear_commit_and_slot_drop() {
+        let payload = "Z".repeat(4096);
+        let sample = vec![json!({ "id": "t-pin-1", "output": payload })];
+
+        for mode in [
+            "clear_view_pin",
+            "commit_to_slot",
+            "clear_slot_after_commit",
+        ] {
+            let cache = BoundedTurnCache::new(64 * 1024);
+            let slot = TurnSlot::new(
+                format!("sess-{mode}"),
+                Arc::clone(&cache),
+                Arc::new(StaticLoader(sample.clone())),
+            );
+            let mut list: TurnList<CountingPolicy> = TurnList::unloaded_with_slot(slot);
+
+            // 通过 &TurnList 只读访问触发冷加载并初始化局部 view_pin。
+            assert_eq!(list.len(), 1);
+            assert!(
+                list.has_pinned_view(),
+                "mode {mode}: 只读访问后应初始化 view_pin"
+            );
+            let weak = Arc::downgrade(list.items_arc());
+            // 槽位仍驻留缓存时，view_pin 尚未逃逸 TurnSlot 管辖，pinned_view_bytes 应为 0。
+            assert_eq!(list.pinned_view_bytes(), 0, "mode {mode}");
+
+            // 驱逐全部空闲槽位后，TurnSlot 释放强引用，但未清理的 view_pin 仍钉住整份 SharedTurnVec。
+            assert_eq!(cache.evict_idle_to_budget(0), 1, "mode {mode}");
+            assert!(!list.is_loaded(), "mode {mode}");
+            assert!(list.has_pinned_view(), "mode {mode}");
+            let leaked_bytes = list.pinned_view_bytes();
+            assert!(
+                leaked_bytes > 4000,
+                "mode {mode}: 驱逐后残留 view_pin 应精确上报逃逸字节，actual={leaked_bytes}"
+            );
+            assert!(
+                weak.upgrade().is_some(),
+                "mode {mode}: 未清理 view_pin 时底层 SharedTurnVec 仍被强引用滞留"
+            );
+
+            // 验证 summarize_pinned_views 对双侧去重并准确汇总。
+            let (sessions, bytes) = summarize_pinned_views([("s1", &list)], Some([("s1", &list)]));
+            assert_eq!((sessions, bytes), (1, leaked_bytes), "mode {mode}");
+
+            match mode {
+                "clear_view_pin" => list.clear_view_pin(),
+                "commit_to_slot" => list.commit_to_slot(false),
+                "clear_slot_after_commit" => list.clear_slot_after_commit(),
+                _ => unreachable!(),
+            }
+
+            assert!(
+                !list.has_pinned_view(),
+                "mode {mode}: 清理后 has_pinned_view 必须为 false"
+            );
+            assert_eq!(
+                list.pinned_view_bytes(),
+                0,
+                "mode {mode}: 清理后 pinned_view_bytes 必须归零"
+            );
+            assert!(
+                weak.upgrade().is_none(),
+                "mode {mode}: 清理后 SharedTurnVec 强引用计数必须彻底归零释放"
+            );
+            let (after_sessions, after_bytes) =
+                summarize_pinned_views([("s1", &list)], Some([("s1", &list)]));
+            assert_eq!((after_sessions, after_bytes), (0, 0), "mode {mode}");
         }
     }
 }

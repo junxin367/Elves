@@ -226,6 +226,13 @@ impl Conversations {
         self.map.values_mut()
     }
 
+    /// OPT-055：清零全部会话在权威存档中的瞬态只读视图强引用（`view_pin`），绝不递增 `rev` 或记入回滚日志。
+    pub(super) fn clear_all_view_pins(&mut self) {
+        for conversation in self.map.values_mut() {
+            conversation.turns.clear_view_pin();
+        }
+    }
+
     /// 启动归一化专用：不记入改动，归一化每次加载都会重复执行，不需要因此重写存档。
     pub(super) fn values_mut_untracked(&mut self) -> impl Iterator<Item = &mut Conversation> {
         self.map.values_mut()
@@ -476,12 +483,13 @@ impl Saved {
         }
         if written {
             // 同步全部会话的活跃态标记，确保仅发生状态切换（active → idle）未改正文时也能立即允许 LRU 驱逐；
-            // 已确认删除落盘的会话同步注销旧缓存槽。
+            // 已确认删除落盘的会话同步注销旧缓存槽；未删会话同步清零残留 `view_pin`（即便 `!is_loaded()`）。
             for conversation in self.conversations.map.values_mut() {
                 if conversation.deleted {
                     conversation.turns.clear_slot_after_commit();
                 } else {
                     conversation.turns.sync_slot_active(conversation.active());
+                    conversation.turns.clear_view_pin();
                 }
             }
         }

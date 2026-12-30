@@ -1534,6 +1534,143 @@ impl Claude {
         Ok(response)
     }
 
+    /// OPT-055：锁外异步只读冷会话最近 N 轮（先经 `resolve_fresh_read_source` 兼容未入库旧 `{id}.json` 且绝不吞错），
+    /// 返回 `(最近 N 轮, 全量 turn_ids, 最新 plan)`，绝不触碰 `TurnSlot`。
+    async fn load_cold_recent_page(
+        &self,
+        id: &str,
+        limit: usize,
+        include_latest_plan: bool,
+    ) -> anyhow::Result<(Vec<Value>, Vec<String>, Value)> {
+        match self
+            .session_store
+            .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+            .await?
+        {
+            crate::session_store_bridge::FreshReadSource::Syncing => {
+                anyhow::bail!("Claude 会话 {id} 存储同步中，暂不执行冷态核对");
+            }
+            crate::session_store_bridge::FreshReadSource::Deleted => {
+                return Ok((Vec::new(), Vec::new(), json!([])));
+            }
+            crate::session_store_bridge::FreshReadSource::Memory(mem) => {
+                let turn_ids = mem
+                    .turns
+                    .iter()
+                    .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                    .collect();
+                let turns = mem
+                    .turns
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .map(|t| (**t).clone())
+                    .collect();
+                let plan = if include_latest_plan {
+                    mem.turns
+                        .iter()
+                        .rev()
+                        .find_map(|t| t.get("plan").filter(|p| p.is_array()).cloned())
+                        .unwrap_or_else(|| json!([]))
+                } else {
+                    json!([])
+                };
+                return Ok((turns, turn_ids, plan));
+            }
+            crate::session_store_bridge::FreshReadSource::Sqlite => {}
+        }
+        let page = self
+            .session_store
+            .query_history_page(id.to_owned(), None, limit, include_latest_plan)
+            .await?;
+        let turns = page
+            .turns_desc
+            .into_iter()
+            .map(elves_session_store::StoredTurn::into_internal_turn)
+            .collect();
+        Ok((
+            turns,
+            page.turn_ids,
+            page.latest_plan.unwrap_or_else(|| json!([])),
+        ))
+    }
+
+    /// 仅当目标会话当前未驻留内存且确有命中 `targets` 的待核销 `pending_steerings` 时，
+    /// 在持有 `self.saved.lock()` 之前异步只读最近 20 轮，避免锁内同步冷读或水合空闲冷会话；
+    /// 读库失败或同步中时返回 `Err`，绝不以空切片误判 `NotFound`。
+    async fn load_cold_recent_page_if_pending(
+        &self,
+        id: &str,
+        targets: &[String],
+    ) -> anyhow::Result<Option<(Vec<Value>, Vec<String>, Value)>> {
+        let needs_cold_read = {
+            let snap = self.saved.read_snapshot();
+            snap.get(id).is_some_and(|c| {
+                c.turns.loaded_arc().is_none()
+                    && targets
+                        .iter()
+                        .any(|tid| c.remote_queue.pending_steering(tid).is_some())
+            })
+        };
+        if !needs_cold_read {
+            return Ok(None);
+        }
+        Ok(Some(self.load_cold_recent_page(id, 20, true).await?))
+    }
+
+    fn match_pending_steering_in_turns(
+        ps: &PendingSteering,
+        expected_text: Option<&str>,
+        loaded: Option<&crate::turn_cache::SharedTurnVec>,
+        cold_page: Option<&(Vec<Value>, Vec<String>, Value)>,
+        native_clients: &BTreeMap<String, String>,
+    ) -> NativeMessageMatch {
+        let uuid = (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str());
+        if let Some(loaded) = loaded {
+            find_native_claude_message(
+                &ps.id,
+                uuid,
+                expected_text,
+                ps.sent_at_ms,
+                loaded,
+                native_clients,
+                None,
+            )
+        } else {
+            let cold_turns = cold_page.map_or(&[][..], |p| p.0.as_slice());
+            find_native_claude_message(
+                &ps.id,
+                uuid,
+                expected_text,
+                ps.sent_at_ms,
+                cold_turns,
+                native_clients,
+                None,
+            )
+        }
+    }
+
+    fn build_steering_history_update_params(
+        &self,
+        cur: &Conversation,
+        loaded_present: bool,
+        cold_page: Option<&(Vec<Value>, Vec<String>, Value)>,
+    ) -> Value {
+        if loaded_present {
+            cur.build_history_update_params(&self.epoch, now_ms(), true, &[], false)
+        } else {
+            let (turn_ids, plan) =
+                cold_page.map_or((&[][..], &Value::Null), |p| (p.1.as_slice(), &p.2));
+            let empty_plan = json!([]);
+            cur.build_history_update_params_from_cold_page(
+                &self.epoch,
+                now_ms(),
+                turn_ids,
+                if plan.is_array() { plan } else { &empty_plan },
+            )
+        }
+    }
+
     pub(crate) async fn queue_send_state(&self, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
         let client = required(payload, "clientUserMessageId")?;
@@ -1542,16 +1679,90 @@ impl Claude {
         // 已接收由原生身份确认，明确拒绝由失败回执结案，读取本身不解除未知消息保护。
         let message = c.remote_queue.messages.iter().find(|m| m.id == client);
         let pending_steering = c.remote_queue.pending_steering(client);
-        let confirmed_native = find_native_claude_message(
-            client,
-            pending_steering
-                .and_then(|ps| (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str())),
-            None,
-            0,
-            c.turns.as_arcs(),
-            &c.native_clients,
-            None,
-        ) == NativeMessageMatch::Confirmed;
+        let pending_uuid = pending_steering
+            .and_then(|ps| (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()));
+        let loaded_turns = c.turns.loaded_arc();
+        // OPT-055（RW-2 / B3+A建议2）：热会话沿用内存轮次；冷会话当无待核销引导时经 `(session_id, turn_id)`
+        // 索引单点查询目标轮次，并严格走 `find_native_claude_message`（要求 `is_confirmed_native_user_turn`）
+        // 同时复用真实 `turnStartedAtMs`——既杜绝合成事件轮假阳性，又覆盖任意深度历史且零水合 `TurnSlot`。
+        let (confirmed_native, cold_matched_sent_at_ms) = if let Some(ref loaded) = loaded_turns {
+            let found = find_native_claude_message(
+                client,
+                pending_uuid,
+                None,
+                0,
+                loaded,
+                &c.native_clients,
+                None,
+            ) == NativeMessageMatch::Confirmed;
+            (found, None)
+        } else {
+            let mem_native = find_native_claude_message(
+                client,
+                pending_uuid,
+                None,
+                0,
+                &[] as &[Value],
+                &c.native_clients,
+                None,
+            ) == NativeMessageMatch::Confirmed;
+            if pending_steering.is_some() {
+                (mem_native, None)
+            } else {
+                match self
+                    .session_store
+                    .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+                    .await
+                {
+                    Ok(crate::session_store_bridge::FreshReadSource::Memory(mem)) => {
+                        let found = mem_native
+                            || find_native_claude_message(
+                                client,
+                                pending_uuid,
+                                None,
+                                0,
+                                &mem.turns,
+                                &c.native_clients,
+                                None,
+                            ) == NativeMessageMatch::Confirmed;
+                        let ts = mem
+                            .turns
+                            .iter()
+                            .find(|t| t["id"] == client)
+                            .and_then(|t| t["turnStartedAtMs"].as_u64());
+                        (found, ts)
+                    }
+                    Ok(crate::session_store_bridge::FreshReadSource::Sqlite) => {
+                        let target_turn = self
+                            .session_store
+                            .query_turns_around_id(id.to_owned(), client.to_owned(), 0, 0)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|win| win.turns.into_iter().next())
+                            .map(elves_session_store::StoredTurn::into_internal_turn)
+                            .filter(|t| t["id"].as_str() == Some(client));
+                        let found = mem_native
+                            || target_turn.as_ref().is_some_and(|turn| {
+                                find_native_claude_message(
+                                    client,
+                                    pending_uuid,
+                                    None,
+                                    0,
+                                    std::slice::from_ref(turn),
+                                    &c.native_clients,
+                                    None,
+                                ) == NativeMessageMatch::Confirmed
+                            });
+                        let ts = target_turn
+                            .as_ref()
+                            .and_then(|t| t["turnStartedAtMs"].as_u64());
+                        (found, ts)
+                    }
+                    _ => (mem_native, None),
+                }
+            }
+        };
         let accepted = c.remote_queue.accepted.contains_key(client)
             || pending_steering.is_some()
             || confirmed_native
@@ -1581,12 +1792,15 @@ impl Claude {
                 true,
             );
         } else if accepted {
-            let native_sent_at_ms = c
-                .turns
-                .iter()
-                .find(|t| t["id"] == client)
-                .and_then(|t| t["turnStartedAtMs"].as_u64())
-                .unwrap_or(0);
+            let native_sent_at_ms = if let Some(ref loaded) = loaded_turns {
+                loaded
+                    .iter()
+                    .find(|t| t["id"] == client)
+                    .and_then(|t| t["turnStartedAtMs"].as_u64())
+                    .unwrap_or(0)
+            } else {
+                cold_matched_sent_at_ms.unwrap_or(0)
+            };
             elves_protocol_types::apply_steering_receipt_fields(
                 &mut result,
                 client,
@@ -2852,9 +3066,18 @@ impl Claude {
             self.clear_verifying_cancel_flags(id, &active_targets).await;
             return Ok(false);
         }
-        let remaining = self
+        let remaining = match self
             .prune_confirmed_pending_targets(id, &active_targets)
-            .await?;
+            .await
+        {
+            Ok(rem) => rem,
+            Err(_) => {
+                // OPT-055（R2-3）：第 1 遍遇 Syncing 或瞬时读库失败时必须清零 `verifying_cancel` 互斥标记并返回 `Ok(false)`，
+                // 严禁 `?` 提前退出导致 `verifying_cancel` 永久锁死为 true 阻断外层后台重试循环。
+                self.clear_verifying_cancel_flags(id, &active_targets).await;
+                return Ok(false);
+            }
+        };
         if remaining.is_empty() {
             return Ok(true);
         }
@@ -2864,57 +3087,102 @@ impl Claude {
             self.clear_verifying_cancel_flags(id, &remaining).await;
             return Ok(false);
         }
-        let (history_push, abandoned_uuids) = self
-            .change(|saved| {
-                let Some(cur) = saved.conversations.get_mut(id) else {
-                    return Ok((None, Vec::new()));
-                };
-                let mut changed = false;
-                let mut abandoned_uuids = Vec::new();
-                for tid in &remaining {
-                    let Some(ps) = cur.remote_queue.pending_steering(tid).cloned() else {
-                        continue;
-                    };
-                    let expected_text = ps.payload["prompt"].as_str().unwrap_or("");
-                    let verdict = find_native_claude_message(
-                        &ps.id,
-                        (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()),
-                        Some(expected_text),
-                        ps.sent_at_ms,
-                        cur.turns.as_arcs(),
-                        &cur.native_clients,
-                        None,
-                    );
-                    match verdict {
-                        NativeMessageMatch::Confirmed => {
-                            cur.remote_queue
-                                .pending_steerings
-                                .retain(|entry| entry.id != ps.id);
-                            cur.remote_queue.revision += 1;
-                            changed = true;
+        let mut cold_page = match self.load_cold_recent_page_if_pending(id, &remaining).await {
+            Ok(page) => page,
+            Err(_) => {
+                // 无法读取权威历史时严禁基于空切片误退已生效引导或广播空 `turnIds: []`。
+                self.clear_verifying_cancel_flags(id, &remaining).await;
+                return Ok(false);
+            }
+        };
+        let mut history_push = None;
+        let mut abandoned_uuids = Vec::new();
+        for attempt in 0..2 {
+            let outcome = self
+                .change(|saved| {
+                    // 先经只读引用检测热转冷 TOCTOU，避免无变更重试白增 `Conversations.rev`。
+                    if let Some(cur_ro) = saved.conversations.get(id) {
+                        let loaded = cur_ro.turns.loaded_arc();
+                        let has_pending = remaining
+                            .iter()
+                            .any(|tid| cur_ro.remote_queue.pending_steering(tid).is_some());
+                        if loaded.is_none() && cold_page.is_none() && has_pending {
+                            return Ok(None);
                         }
-                        NativeMessageMatch::Ambiguous | NativeMessageMatch::NotFound => {
-                            let ambiguous = verdict == NativeMessageMatch::Ambiguous;
-                            if let Some(removed) = cur
-                                .remote_queue
-                                .return_pending_steering_to_queue(&ps.id, ambiguous)
-                            {
-                                cur.queued_messages
-                                    .retain(|m| m["clientUserMessageId"] != removed.id);
-                                if !removed.native_uuid.is_empty() {
-                                    abandoned_uuids.push(removed.native_uuid);
-                                }
+                    } else {
+                        return Ok(Some((None, Vec::new())));
+                    }
+                    let Some(cur) = saved.conversations.get_mut(id) else {
+                        return Ok(Some((None, Vec::new())));
+                    };
+                    let loaded = cur.turns.loaded_arc();
+                    let mut changed = false;
+                    let mut abandoned = Vec::new();
+                    for tid in &remaining {
+                        let Some(ps) = cur.remote_queue.pending_steering(tid).cloned() else {
+                            continue;
+                        };
+                        let expected_text = ps.payload["prompt"].as_str().unwrap_or("");
+                        let verdict = Self::match_pending_steering_in_turns(
+                            &ps,
+                            Some(expected_text),
+                            loaded.as_ref(),
+                            cold_page.as_ref(),
+                            &cur.native_clients,
+                        );
+                        match verdict {
+                            NativeMessageMatch::Confirmed => {
+                                cur.remote_queue
+                                    .pending_steerings
+                                    .retain(|entry| entry.id != ps.id);
+                                cur.remote_queue.revision += 1;
                                 changed = true;
+                            }
+                            NativeMessageMatch::Ambiguous | NativeMessageMatch::NotFound => {
+                                let ambiguous = verdict == NativeMessageMatch::Ambiguous;
+                                if let Some(removed) = cur
+                                    .remote_queue
+                                    .return_pending_steering_to_queue(&ps.id, ambiguous)
+                                {
+                                    cur.queued_messages
+                                        .retain(|m| m["clientUserMessageId"] != removed.id);
+                                    if !removed.native_uuid.is_empty() {
+                                        abandoned.push(removed.native_uuid);
+                                    }
+                                    changed = true;
+                                }
                             }
                         }
                     }
+                    let push = changed.then(|| {
+                        self.build_steering_history_update_params(
+                            cur,
+                            loaded.is_some(),
+                            cold_page.as_ref(),
+                        )
+                    });
+                    Ok(Some((push, abandoned)))
+                })
+                .await?;
+            match outcome {
+                Some((push, abandoned)) => {
+                    history_push = push;
+                    abandoned_uuids = abandoned;
+                    break;
                 }
-                let push = changed.then(|| {
-                    cur.build_history_update_params(&self.epoch, now_ms(), true, &[], false)
-                });
-                Ok((push, abandoned_uuids))
-            })
-            .await?;
+                None if attempt == 0 => match self.load_cold_recent_page(id, 20, true).await {
+                    Ok(page) => cold_page = Some(page),
+                    Err(_) => {
+                        self.clear_verifying_cancel_flags(id, &remaining).await;
+                        return Ok(false);
+                    }
+                },
+                None => {
+                    self.clear_verifying_cancel_flags(id, &remaining).await;
+                    return Ok(false);
+                }
+            }
+        }
         for uuid in abandoned_uuids {
             if let Some(proc) = process.filter(|p| p.channel.live.load(Ordering::Acquire)) {
                 let _ = proc
@@ -2944,49 +3212,79 @@ impl Claude {
             .await;
     }
 
-    async fn prune_confirmed_pending_targets(
+    pub(super) async fn prune_confirmed_pending_targets(
         &self,
         id: &str,
         targets: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let (remaining, history_push) = self
-            .change(|saved| {
-                let Some(cur) = saved.conversations.get_mut(id) else {
-                    return Ok((Vec::new(), None));
-                };
-                let mut remaining = Vec::new();
-                let mut confirmed_ids = Vec::new();
-                for tid in targets {
-                    let Some(ps) = cur.remote_queue.pending_steering(tid) else {
-                        continue;
-                    };
-                    let matched = find_native_claude_message(
-                        &ps.id,
-                        (!ps.native_uuid.is_empty()).then_some(ps.native_uuid.as_str()),
-                        None,
-                        ps.sent_at_ms,
-                        cur.turns.as_arcs(),
-                        &cur.native_clients,
-                        None,
-                    ) == NativeMessageMatch::Confirmed;
-                    if matched {
-                        confirmed_ids.push(tid.clone());
+        let mut cold_page = self.load_cold_recent_page_if_pending(id, targets).await?;
+        let mut remaining = Vec::new();
+        let mut history_push = None;
+        for attempt in 0..2 {
+            let outcome = self
+                .change(|saved| {
+                    if let Some(cur_ro) = saved.conversations.get(id) {
+                        let loaded = cur_ro.turns.loaded_arc();
+                        let has_pending = targets
+                            .iter()
+                            .any(|tid| cur_ro.remote_queue.pending_steering(tid).is_some());
+                        if loaded.is_none() && cold_page.is_none() && has_pending {
+                            return Ok(None);
+                        }
                     } else {
-                        remaining.push(tid.clone());
+                        return Ok(Some((Vec::new(), None)));
                     }
+                    let Some(cur) = saved.conversations.get_mut(id) else {
+                        return Ok(Some((Vec::new(), None)));
+                    };
+                    let loaded = cur.turns.loaded_arc();
+                    let mut rem = Vec::new();
+                    let mut confirmed_ids = Vec::new();
+                    for tid in targets {
+                        let Some(ps) = cur.remote_queue.pending_steering(tid) else {
+                            continue;
+                        };
+                        let matched = Self::match_pending_steering_in_turns(
+                            ps,
+                            None,
+                            loaded.as_ref(),
+                            cold_page.as_ref(),
+                            &cur.native_clients,
+                        ) == NativeMessageMatch::Confirmed;
+                        if matched {
+                            confirmed_ids.push(tid.clone());
+                        } else {
+                            rem.push(tid.clone());
+                        }
+                    }
+                    let push = if !confirmed_ids.is_empty() {
+                        cur.remote_queue
+                            .pending_steerings
+                            .retain(|ps| !confirmed_ids.iter().any(|cid| cid == &ps.id));
+                        cur.remote_queue.revision += 1;
+                        Some(self.build_steering_history_update_params(
+                            cur,
+                            loaded.is_some(),
+                            cold_page.as_ref(),
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok(Some((rem, push)))
+                })
+                .await?;
+            match outcome {
+                Some((rem, push)) => {
+                    remaining = rem;
+                    history_push = push;
+                    break;
                 }
-                let push = if !confirmed_ids.is_empty() {
-                    cur.remote_queue
-                        .pending_steerings
-                        .retain(|ps| !confirmed_ids.iter().any(|cid| cid == &ps.id));
-                    cur.remote_queue.revision += 1;
-                    Some(cur.build_history_update_params(&self.epoch, now_ms(), true, &[], false))
-                } else {
-                    None
-                };
-                Ok((remaining, push))
-            })
-            .await?;
+                None if attempt == 0 => {
+                    cold_page = Some(self.load_cold_recent_page(id, 20, true).await?);
+                }
+                None => anyhow::bail!("Claude 会话 {id} 核销待生效引导期间并发驱逐重试耗尽"),
+            }
+        }
         if let Some(params) = history_push {
             self.publish(json!({"method": "claude/history/updated", "params": params}));
         }

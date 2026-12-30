@@ -1070,3 +1070,80 @@ async fn r02_phase_c_stops_writing_legacy_json_and_recovers_eager_from_sqlite() 
         "重启收尾必须将崩溃前进行中的第 2 轮标记为 interrupted"
     );
 }
+
+#[tokio::test]
+async fn opt055_pb1_view_pin_eviction_releases_strong_refs_and_zeroes_pinned_view_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cl_uuid = "dddddddd-1111-4222-8333-444444444401";
+    let cl_id = format!("claude-{cl_uuid}");
+    let agy_id = "antigravity-opt055-pb1-01";
+    let agy_native = "native-opt055-pb1-01";
+    let payload = "PIN-CHECK-".repeat(2_048);
+
+    let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    ctrl.engines
+        .claude()
+        .test_create_conversation_and_save(
+            &cl_id,
+            cl_uuid,
+            "Claude view_pin 回归",
+            make_claude_turn("cl-pin-t0", "测试 view_pin", &payload),
+        )
+        .await
+        .unwrap();
+    ctrl.engines
+        .antigravity()
+        .test_create_conversation_and_save(
+            agy_id,
+            agy_native,
+            "AGY view_pin 回归",
+            make_agy_turn("agy-pin-t0", "测试 AGY view_pin", &payload),
+        )
+        .await
+        .unwrap();
+
+    // 模拟在持 `saved.lock()` 期间对权威存档做只读访问（初始化 `view_pin`），释放写锁后触发有界缓存全量驱逐。
+    let cl_weak = ctrl
+        .engines
+        .claude()
+        .test_touch_saved_view_pin_and_downgrade(&cl_id)
+        .await
+        .expect("Claude 会话应已挂载缓存槽");
+    let agy_weak = ctrl
+        .engines
+        .antigravity()
+        .test_touch_saved_view_pin_and_downgrade(agy_id)
+        .await
+        .expect("AGY 会话应已挂载缓存槽");
+
+    assert_eq!(
+        ctrl.engines.claude().turn_cache().evict_idle_to_budget(0),
+        1
+    );
+    assert_eq!(
+        ctrl.engines
+            .antigravity()
+            .turn_cache()
+            .evict_idle_to_budget(0),
+        1
+    );
+
+    assert!(
+        cl_weak.upgrade().is_none(),
+        "Claude 驱逐后权威存档与读快照两侧的 SharedTurnVec 强引用必须彻底归零"
+    );
+    assert!(
+        agy_weak.upgrade().is_none(),
+        "AGY 驱逐后权威存档与读快照两侧的 SharedTurnVec 强引用必须彻底归零"
+    );
+
+    let cl_mem = ctrl.engines.claude().memory_stats().await;
+    assert_eq!(cl_mem["pinnedViewSessions"], json!(0));
+    assert_eq!(cl_mem["pinnedViewBytes"], json!(0));
+    assert_eq!(cl_mem["turnCacheBytes"], json!(0));
+
+    let agy_mem = ctrl.engines.antigravity().memory_stats();
+    assert_eq!(agy_mem["pinnedViewSessions"], json!(0));
+    assert_eq!(agy_mem["pinnedViewBytes"], json!(0));
+    assert_eq!(agy_mem["turnCacheBytes"], json!(0));
+}

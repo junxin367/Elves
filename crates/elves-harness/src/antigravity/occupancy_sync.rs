@@ -576,11 +576,17 @@ impl Antigravity {
         {
             return false;
         }
+        // OPT-055：先做纯内存比较，再经 `has_any_content_with_legacy` 按需查内存或 O(1) SQLite `turn_count`，
+        // 文件时间戳与长度未变且已有内容时零读盘、零唤醒 `TurnSlot`。
         let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION
             || !c.history_loaded
-            || c.turns.is_empty()
             || mtime_ms != c.local_transcript_mtime_ms
-            || file_len != c.local_transcript_len;
+            || file_len != c.local_transcript_len
+            || !c.turns.has_any_content_with_legacy(
+                id,
+                &self.session_store,
+                Some(self.directory.join(TURNS_DIR).join(format!("{id}.json"))),
+            );
         if !needs_read {
             // 内存缺少 `last_known_tail`（服务重启后，或脏态等待清脏自愈，例如 `editMessage` 预同步推进水位后 409、
             // 或 `transcript_full.jsonl` 先落盘而 `transcript.jsonl` 随后补全）时执行 O(1) 有界尾读，

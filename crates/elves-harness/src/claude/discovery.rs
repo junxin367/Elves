@@ -434,6 +434,18 @@ impl Claude {
         Ok(wanted && !self.has_live_process(id).await)
     }
 
+    /// OPT-055：异步轻量判断会话是否已有正文内容，绝不调用 `c.turns.is_empty()` 唤醒冷会话 `TurnSlot`。
+    async fn conversation_has_any_content_async(&self, c: &Conversation, id: &str) -> bool {
+        if let Some(loaded) = c.turns.loaded_arc() {
+            return !loaded.is_empty();
+        }
+        if let Ok(Some(meta)) = self.session_store.get_session_meta(id.to_owned()).await {
+            return meta.turn_count > 0;
+        }
+        store::turns_path(&self.directory, id)
+            .is_some_and(|path| std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2))
+    }
+
     pub(super) async fn sync_discovered(
         self: &Arc<Self>,
         id: &str,
@@ -464,9 +476,10 @@ impl Claude {
         }
         // 切换会话时前端并发请求 /api/read/thread 与 /api/read/history，两者会在 self.lock(id) 上先后进入此处；
         // 1500ms 内刚成功同步且无待确认原生控制指令时直接复用最新快照，避免对同一大 JSONL 连做两次全量传输与投影。
+        let has_existing_content = self.conversation_has_any_content_async(&c, id).await;
         if !bypass_recent_dedup
             && !pending_control
-            && !c.turns.is_empty()
+            && has_existing_content
             && self
                 .discovered_synced_at
                 .lock()
@@ -513,7 +526,7 @@ impl Claude {
         let service = self.clone();
         let id_owned = id.to_owned();
         let generation = format!("native-history-{}", c.native_id);
-        let track_unread = !c.turns.is_empty();
+        let track_unread = has_existing_content;
         tokio::spawn(async move {
             let _guard = guard;
             let applied = service
@@ -970,6 +983,29 @@ impl Claude {
         self.detail_authorized(id, None).await
     }
 
+    fn project_detail_latest_turn(
+        pending_last: Option<&Value>,
+        native_last: Option<&Value>,
+        live_preview: Option<&super::SharedPreview>,
+    ) -> Option<Value> {
+        if let Some(pending) = pending_last {
+            let mut filtered = pending.clone();
+            if let Some(items) = filtered["items"].as_array_mut() {
+                items.retain(is_displayed_claude_item);
+            }
+            Some(filtered)
+        } else {
+            native_last.map(|turn| {
+                let mut filtered = turn.clone();
+                if let Some(items) = filtered["items"].as_array_mut() {
+                    items.retain(is_displayed_claude_item);
+                }
+                super::append_unsettled_live_preview_items(&mut filtered, live_preview);
+                filtered
+            })
+        }
+    }
+
     pub async fn detail_authorized(
         self: &Arc<Self>,
         id: &str,
@@ -980,25 +1016,45 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
-        // 本请求必生成 historyFingerprint（需读取 c.turns.last() 与 len()），
-        // 提前在 c.view() 前解引用触发冷会话懒加载，零额外 I/O 且保证首次打开返回完整 lastTurnOutcome 与 active 状态。
-        let pending_turns = c.remote_queue.pending_steering_turns(c.turns.as_arcs());
-        let turns_len = c.turns.len() + pending_turns.len();
-        let latest_projected = if let Some(pending) = pending_turns.last() {
-            let mut filtered = pending.clone();
-            if let Some(items) = filtered["items"].as_array_mut() {
-                items.retain(is_displayed_claude_item);
-            }
-            Some(filtered)
+        // OPT-055：热会话沿用内存计算；冷会话（`loaded_arc()` 为 None）绝不调用 `c.turns.as_arcs()`/`len()`/`last()`
+        // 水合 `TurnSlot`，改经 SQLite 只读单页查询获取总轮次数与最新 1 轮构造 `historyFingerprint`。
+        let (turns_len, latest_projected) = if let Some(loaded) = c.turns.loaded_arc() {
+            let pending_turns = c.remote_queue.pending_steering_turns(&loaded);
+            let turns_len = loaded.len() + pending_turns.len();
+            let latest = Self::project_detail_latest_turn(
+                pending_turns.last(),
+                loaded.last().map(Arc::as_ref),
+                c.live_preview.as_ref(),
+            );
+            (turns_len, latest)
         } else {
-            c.turns.last().map(|turn| {
-                let mut filtered = turn.clone();
-                if let Some(items) = filtered["items"].as_array_mut() {
-                    items.retain(is_displayed_claude_item);
-                }
-                super::append_unsettled_live_preview_items(&mut filtered, c.live_preview.as_ref());
-                filtered
-            })
+            let _ = self
+                .session_store
+                .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+                .await?;
+            let page = self
+                .session_store
+                .query_history_page(id.to_owned(), None, 1, false)
+                .await?;
+            let pending_turns: Vec<Value> = c
+                .remote_queue
+                .pending_steerings
+                .iter()
+                .filter(|ps| !page.turn_ids.iter().any(|tid| tid == &ps.id))
+                .map(super::remote_queue::PendingSteering::to_turn)
+                .collect();
+            let turns_len = page.turn_ids.len() + pending_turns.len();
+            let latest_stored = page
+                .turns_desc
+                .into_iter()
+                .next()
+                .map(elves_session_store::StoredTurn::into_internal_turn);
+            let latest = Self::project_detail_latest_turn(
+                pending_turns.last(),
+                latest_stored.as_ref(),
+                c.live_preview.as_ref(),
+            );
+            (turns_len, latest)
         };
         let mut thread = c.view();
         for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
@@ -1050,14 +1106,137 @@ impl Claude {
         Ok(json!({"ok":true,"thread":thread,"nativeBridge":"claude"}))
     }
 
+    fn turns_need_metrics_backfill<T: std::borrow::Borrow<Value>>(
+        c: &Conversation,
+        turns: &[T],
+        missing_spent_empty: bool,
+    ) -> bool {
+        // 空 turns 场景（如已发现但尚未打开历史，或 sidecar 缺失/损坏）不能因 `.all(...)` 空真直接跳过补读。
+        c.shared
+            && !c.native_id.is_empty()
+            && (!missing_spent_empty
+                || turns.is_empty()
+                || !turns
+                    .iter()
+                    .all(|t| crate::session_metrics::claude_billing_checked(t.borrow())))
+    }
+
+    /// OPT-055（RW-1 / A2+B4）：构建冷统计缓存状态签名，覆盖存储内容代次、内存修订号、末轮状态与退役用量，
+    /// 确保同 `updated_at` 下的轮次修订或历史补写立即失效旧缓存，无需改动 `Claude` 结构体定义。
+    fn cold_metrics_state_sig(&self, id: &str, c: &Conversation) -> String {
+        let content_gen = self.session_store.expected_content_generation(id);
+        let turns_rev = c.turns.policy().rev;
+        let spent_sig = serde_json::to_string(&c.spent_requests).unwrap_or_default();
+        format!(
+            "{content_gen}:{turns_rev}:{}:{spent_sig}",
+            c.last_turn_status
+        )
+    }
+
+    /// OPT-055（RW-1 / A3）：冷会话活跃/审批阻塞态判定——避免 `loaded_arc() == None` 时 `c.active()`
+    /// 误判 `tempo == "blocked"` 或末轮 `inProgress` 为非活跃从而写入静态冷缓存冻结 `durationMs`。
+    fn is_cold_active_for_metrics(c: &Conversation, turns: Option<&[Value]>) -> bool {
+        if c.active() {
+            return true;
+        }
+        let last_in_progress =
+            |ts: &[Value]| ts.last().is_some_and(|t| t["status"] == "inProgress");
+        if c.shared {
+            c.native_status["tempo"] == "blocked"
+                && turns.map_or_else(
+                    || c.last_turn_status.is_empty() || c.last_turn_status == "inProgress",
+                    last_in_progress,
+                )
+        } else {
+            turns.map_or_else(|| c.last_turn_status == "inProgress", last_in_progress)
+        }
+    }
+
+    /// 冷会话统计基线计算：当冷态处于审批阻塞/进行中但 `c.active()` 因未加载正文返回 false 时，
+    /// 仍向 `claude_at` 传入实时 `Some(now_ms())`，防止等待审批期间 `durationMs` 冻结。
+    fn metrics_base_for_cold_turns(c: &Conversation, turns: &[Value], live_active: bool) -> Value {
+        if !live_active || c.active() {
+            return c.metrics_base_from_turns(turns);
+        }
+        let live_now = Some(now_ms());
+        if c.spent_requests.is_empty() {
+            return crate::session_metrics::claude_at(turns, live_now);
+        }
+        let mut combined: Vec<std::borrow::Cow<'_, Value>> = Vec::with_capacity(turns.len() + 1);
+        combined.extend(turns.iter().map(std::borrow::Cow::Borrowed));
+        let mut retired = json!({});
+        let mut rm = TurnMut::new(&mut retired);
+        rm.set_metrics_retired(true);
+        rm.set_metrics_requests(json!(c.spent_requests));
+        combined.push(std::borrow::Cow::Owned(retired));
+        crate::session_metrics::claude_at(&combined, live_now)
+    }
+
+    /// OPT-055（RW-1）：查询非活跃冷会话有界基线缓存，命中时按实时墙钟重算 `cacheRemainingMs` 并叠加 `with_cache_expiry`。
+    fn lookup_cold_metrics_base(
+        &self,
+        id: &str,
+        c: &Conversation,
+        state_sig: &str,
+    ) -> Option<Value> {
+        if Self::is_cold_active_for_metrics(c, None) {
+            return None;
+        }
+        let mut base = self
+            .cold_metrics_backfill_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .filter(|(nid, updated_at, model, sig, _)| {
+                *nid == c.native_id
+                    && *updated_at == c.updated_at
+                    && *model == c.model
+                    && sig == state_sig
+            })
+            .map(|(_, _, _, _, metrics)| metrics.clone())?;
+        // OPT-055（R2-2）：命中基线缓存后必须按实时墙钟刷新 `cacheRemainingMs` 并叠加 `with_cache_expiry`，
+        // 杜绝前端提示词缓存倒计时永久冻结在首次查询时的假剩余值。
+        if let Some(expires_at) = base["cacheExpiresAtMs"].as_u64() {
+            base["cacheRemainingMs"] = json!(expires_at.saturating_sub(now_ms()));
+        }
+        Some(crate::session_metrics::with_cache_expiry(
+            base,
+            &c.native_id,
+        ))
+    }
+
+    /// OPT-055（RW-1）：将非活跃冷会话的统计基线结果写入有界内存缓存（上限 256 项），
+    /// 供已封顶与回补完成两条只读冷路径复用，避免 15s 空闲轮询重复扫描 SQLite 或 JSONL。
+    fn store_cold_metrics_base(&self, id: &str, c: &Conversation, state_sig: String, base: &Value) {
+        if Self::is_cold_active_for_metrics(c, None) {
+            return;
+        }
+        let mut cache = self
+            .cold_metrics_backfill_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 && !cache.contains_key(id) {
+            cache.clear();
+        }
+        cache.insert(
+            id.to_owned(),
+            (
+                c.native_id.clone(),
+                c.updated_at,
+                c.model.clone(),
+                state_sig,
+                base.clone(),
+            ),
+        );
+    }
+
     pub async fn session_metrics(self: &Arc<Self>, id: &str) -> anyhow::Result<Value> {
-        let backfill = {
+        let (c_snapshot, loaded_turns, missing_spent) = {
             let conversations = self.saved.read_snapshot();
             let c = conversations
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在"))?;
-            // 空 turns 场景（如已发现但尚未打开历史，或 sidecar 缺失/损坏）不能因 `.all(...)` 空真直接跳过补读。
             let missing_spent: Vec<_> = c
                 .spent_requests
                 .iter()
@@ -1070,25 +1249,78 @@ impl Claude {
                     )
                 })
                 .collect();
-            let needs_backfill = c.shared
-                && !c.native_id.is_empty()
-                && (!missing_spent.is_empty()
-                    || c.turns.is_empty()
-                    || !c
-                        .turns
-                        .iter()
-                        .all(crate::session_metrics::claude_billing_checked));
-            if !needs_backfill {
-                return Ok(c.metrics());
-            }
-            (
-                c.config.clone(),
-                c.native_id.clone(),
-                c.native_clients.clone(),
-                c.model.clone(),
-                missing_spent,
-            )
+            (c.clone(), c.turns.loaded_arc(), missing_spent)
         };
+        // OPT-055（RW-1）：热会话沿用内存轮次检查与统计；冷会话（`loaded_turns` 为 None）先查有界基线缓存，
+        // 未命中再锁外异步只读轻量 `session_turns`（零触碰/零解压 `session_item_outputs`），
+        // 已封顶非活跃冷会话首次读取后同样写入有界缓存，使第 2 次及后续 15s 空闲轮询 0 次 SQLite 查询。
+        if let Some(loaded) = loaded_turns {
+            if !Self::turns_need_metrics_backfill(&c_snapshot, &loaded, missing_spent.is_empty()) {
+                return Ok(c_snapshot.metrics_from_turns(&loaded));
+            }
+        } else {
+            let start_sig = self.cold_metrics_state_sig(id, &c_snapshot);
+            if let Some(cached) = self.lookup_cold_metrics_base(id, &c_snapshot, &start_sig) {
+                return Ok(cached);
+            }
+            let (readonly_turns, cacheable) = match self
+                .session_store
+                .load_cold_turns_unhydrated_if_fresh(id, || self.export_session_store_snapshot(id))
+                .await
+            {
+                crate::session_store_bridge::ColdTurnsLoadResult::Deleted => {
+                    return Err(error(404, "Claude 会话不存在"));
+                }
+                crate::session_store_bridge::ColdTurnsLoadResult::Memory(turns) => {
+                    (turns.iter().map(|t| (**t).clone()).collect(), false)
+                }
+                crate::session_store_bridge::ColdTurnsLoadResult::Sqlite(turns) => (turns, true),
+                crate::session_store_bridge::ColdTurnsLoadResult::Unavailable => {
+                    (Vec::new(), false)
+                }
+            };
+            if !Self::turns_need_metrics_backfill(
+                &c_snapshot,
+                &readonly_turns,
+                missing_spent.is_empty(),
+            ) {
+                let last_in_progress = readonly_turns
+                    .last()
+                    .is_some_and(|t| t["status"] == "inProgress");
+                let cold_live_active =
+                    Self::is_cold_active_for_metrics(&c_snapshot, Some(&readonly_turns));
+                let base = Self::metrics_base_for_cold_turns(
+                    &c_snapshot,
+                    &readonly_turns,
+                    cold_live_active,
+                );
+                if cacheable
+                    && !cold_live_active
+                    && !last_in_progress
+                    && self.saved.read_snapshot().get(id).is_some_and(|cur| {
+                        !cur.deleted
+                            && !Self::is_cold_active_for_metrics(cur, None)
+                            && cur.native_id == c_snapshot.native_id
+                            && cur.updated_at == c_snapshot.updated_at
+                            && cur.model == c_snapshot.model
+                            && self.cold_metrics_state_sig(id, cur) == start_sig
+                    })
+                {
+                    self.store_cold_metrics_base(id, &c_snapshot, start_sig, &base);
+                }
+                return Ok(crate::session_metrics::with_cache_expiry(
+                    base,
+                    &c_snapshot.native_id,
+                ));
+            }
+        }
+        let backfill = (
+            c_snapshot.config,
+            c_snapshot.native_id,
+            c_snapshot.native_clients,
+            c_snapshot.model,
+            missing_spent,
+        );
         // 旧存档只在独立统计请求中按需补读一次当前 JSONL；不进入 thread/send 路径，不取得发送锁、不启动 Claude。
         let reader = self.native_fast_reader(&backfill.0).await?;
         let frame = reader
@@ -1136,14 +1368,16 @@ impl Claude {
             .get_mut_silent(id)
             .filter(|c| !c.deleted && c.native_id == backfill.1)
             .ok_or_else(|| error(404, "Claude 会话不存在"))?;
+        let loaded_in_lock = c.turns.loaded_arc();
         // 补读期间原生快照或另一页可能已补齐数字，不能让较早的只读结果覆盖新统计。
-        if backfill.4.is_empty()
-            && !c.turns.is_empty()
-            && c.turns
+        if let Some(ref loaded) = loaded_in_lock
+            && backfill.4.is_empty()
+            && !loaded.is_empty()
+            && loaded
                 .iter()
-                .all(crate::session_metrics::claude_billing_checked)
+                .all(|t| crate::session_metrics::claude_billing_checked(t))
         {
-            return Ok(c.metrics());
+            return Ok(c.metrics_from_turns(loaded));
         }
         // 同步吸收本次只读补读中的 retired_usage 到内存 spent_requests（仅补全缺失或更大值，不改动正文与未读状态）。
         if let Some(retired) = retired_requests.as_ref().and_then(Value::as_object) {
@@ -1169,24 +1403,27 @@ impl Claude {
                 req["billingParts"] = Value::Null;
             }
         }
-        if c.turns.is_empty() {
-            // 正文尚未加载进内存时，直接基于只读投影与退役账本返回统计，不改写正文、未读或回执状态。
-            let mut readonly_turns = projected;
-            if !c.spent_requests.is_empty() {
-                let mut retired = json!({});
-                {
-                    let mut retired_mut = TurnMut::new(&mut retired);
-                    retired_mut.set_metrics_retired(true);
-                    retired_mut.set_metrics_requests(json!(c.spent_requests));
-                }
-                readonly_turns.push(retired);
+        // OPT-055：冷会话（`loaded_in_lock` 为 None）或内存轮次为空时，直接基于只读投影与退役账本返回统计，
+        // 绝不调用 `c.turns.is_empty()` / `untracked_arcs_mut()` 唤醒 `TurnSlot` 或钉死 `view_pin`；
+        // 对非活跃冷会话将本次只读回补结果记入有界内存缓存，杜绝未封顶历史旧轮次触发 2s/15s 重读风暴。
+        let Some(loaded_in_lock) = loaded_in_lock.filter(|loaded| !loaded.is_empty()) else {
+            let last_in_progress = projected
+                .last()
+                .is_some_and(|t| t["status"] == "inProgress");
+            let cold_live_active = Self::is_cold_active_for_metrics(c, Some(&projected));
+            let base = Self::metrics_base_for_cold_turns(c, &projected, cold_live_active);
+            if !cold_live_active && !last_in_progress {
+                let sig = self.cold_metrics_state_sig(id, c);
+                self.store_cold_metrics_base(id, c, sig, &base);
             }
             return Ok(crate::session_metrics::with_cache_expiry(
-                crate::session_metrics::claude_at(&readonly_turns, c.active().then(now_ms)),
+                base,
                 &c.native_id,
             ));
-        }
-        let last_index = c.turns.len().saturating_sub(1);
+        };
+        let last_index = loaded_in_lock.len().saturating_sub(1);
+        let had_staged = c.turns.has_staged();
+        let has_slot = c.turns.has_slot();
         for (idx, turn_arc) in c.turns.untracked_arcs_mut().iter_mut().enumerate() {
             // 已确认过费用来源与逐请求耗时的轮次直接跳过，避免滞后磁盘快照覆写实时统计或触发无谓单轮 COW。
             if crate::session_metrics::claude_billing_checked(turn_arc) {
@@ -1224,8 +1461,14 @@ impl Claude {
                 }
             }
         }
+        let metrics = c.metrics();
+        // OPT-055：热会话经 `untracked_arcs_mut()` 补全纯内存统计字段后，若原本无待落盘 `staged` 且已挂 `TurnSlot`，
+        // 立即归还缓存槽并清零 `staged`，杜绝非脏 `staged` 逃逸后续 `BoundedTurnCache` 驱逐造成隐形永久强引用泄漏。
+        if !had_staged && has_slot {
+            c.turns.commit_to_slot(c.active());
+        }
         // 只补内存数字，不持久化整份正文、不发布历史更新，也不改变未读、执行或回执状态。
-        Ok(c.metrics())
+        Ok(metrics)
     }
 
     #[cfg(test)]
@@ -1246,10 +1489,13 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
-        // 阶段 0.6（0.6-3）：若请求单轮 items 恰好命中尚未落盘的待生效引导，直接按同一投影规范返回。
-        if let Some(turn_id) =
-            crate::session_store_bridge::parse_history_turn_items_request(payload, "Claude")?
-            && !c.turns.iter().any(|t| t["id"] == turn_id)
+        // 阶段 0.6（0.6-3）/ OPT-055：热会话先检查内存切片，未命中原生轮次时返回待生效引导；
+        // 冷会话先走 SQLite 查单轮（防止残留待生效引导遮蔽 SQLite 中已落盘的原生完整轮次），仅确认 404 时再回退。
+        let requested_turn_items_id =
+            crate::session_store_bridge::parse_history_turn_items_request(payload, "Claude")?;
+        if let Some(turn_id) = requested_turn_items_id
+            && let Some(loaded) = c.turns.loaded_arc()
+            && !loaded.iter().any(|t| t["id"] == turn_id)
             && let Some(ps) = c.remote_queue.pending_steering(turn_id)
         {
             let mut turn = ps.to_turn();
@@ -1263,7 +1509,7 @@ impl Claude {
         // ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
         // 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
         // `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
-        match crate::session_store_bridge::read_history_from_session_store(
+        let read_result = crate::session_store_bridge::read_history_from_session_store(
             &self.session_store,
             id,
             payload,
@@ -1272,8 +1518,32 @@ impl Claude {
             true,
             "Claude",
         )
-        .await?
-        {
+        .await;
+        let read_result = match read_result {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(turn_id) = requested_turn_items_id
+                    && err
+                        .downcast_ref::<crate::api_error::ApiError>()
+                        .is_some_and(|api| api.status_code() == 404)
+                    && let Some(ps) = c.remote_queue.pending_steering(turn_id)
+                {
+                    let mut turn = ps.to_turn();
+                    super::project_claude_displayed_turn(
+                        &mut turn,
+                        c.shared,
+                        c.live_preview.as_ref(),
+                    );
+                    return Ok(
+                        crate::session_store_bridge::build_history_turn_items_response(
+                            id, turn_id, turn, "claude",
+                        ),
+                    );
+                }
+                return Err(err);
+            }
+        };
+        match read_result {
             crate::session_store_bridge::HistoryStoreReadResult::Memory(mem) => {
                 if c.remote_queue.has_pending_steerings() {
                     let pending = c.remote_queue.pending_steering_turns(&mem.turns);
@@ -1551,5 +1821,16 @@ impl Claude {
         }
         let conversation = self.conversation(id).await?;
         Ok(conversation.queue_snapshot(&self.epoch))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_set_model(&self, id: &str, model: &str) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Claude 会话不存在")?;
+        c.model = model.to_owned();
+        self.persist_locked(&mut saved).await
     }
 }

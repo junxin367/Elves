@@ -2859,3 +2859,894 @@ async fn mark_unread_persists_broadcasts_rejects_side_and_active() {
         409
     );
 }
+
+#[tokio::test]
+async fn opt055_cold_session_readonly_endpoints_zero_hydration() {
+    let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = AUDIT_THREAD_ID;
+    let gemini_root = dir.path().join("gemini-opt055-readonly");
+    let _logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit");
+    let rows = [
+        json!({"type":"USER_INPUT","step_index":0,"status":"DONE","created_at":"1970-01-01T00:00:01Z","content":"问题 1"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"1970-01-01T00:00:02Z","content":"回复 1","input_tokens":120,"cache_read_tokens":20,"output_tokens":30}),
+        json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":2,"created_at":"1970-01-01T00:00:03Z"}),
+        json!({"type":"USER_INPUT","step_index":3,"status":"DONE","created_at":"1970-01-01T00:00:05Z","content":"问题 2"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":4,"status":"DONE","created_at":"1970-01-01T00:00:06Z","content":"回复 2","input_tokens":200,"cache_read_tokens":40,"output_tokens":50}),
+    ];
+    write_transcript_rows(&gemini_root, "audit", "transcript_full.jsonl", &rows);
+    let (_, mtime_ms, file_len) =
+        local_store::find_local_transcript_file(&gemini_root, "audit").unwrap();
+    let tail_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+    let turns = vec![
+        json!({
+            "id": "agy-cold-turn-1",
+            "status": "completed",
+            "turnStartedAtMs": 1_000,
+            "items": [
+                {
+                    "id": "u-cold-1",
+                    "type": "userMessage",
+                    "clientId": "client-cold-1",
+                    "status": "completed",
+                    "sentAtMs": 1_000,
+                    "content": [{ "type": "text", "text": "问题 1" }]
+                },
+                {
+                    "id": "a-cold-1",
+                    "type": "agentMessage",
+                    "status": "completed",
+                    "text": "回复 1"
+                }
+            ]
+        }),
+        json!({
+            "id": "agy-cold-turn-2",
+            "status": "completed",
+            "turnStartedAtMs": 5_000,
+            "items": [
+                {
+                    "id": "u-cold-2",
+                    "type": "userMessage",
+                    "clientId": "client-cold-2",
+                    "status": "completed",
+                    "sentAtMs": 5_000,
+                    "content": [{ "type": "text", "text": "问题 2" }]
+                },
+                {
+                    "id": "a-cold-2",
+                    "type": "agentMessage",
+                    "status": "completed",
+                    "text": "回复 2"
+                }
+            ]
+        }),
+    ];
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.active_turn_id = None;
+        c.turns = turns.into();
+        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+        c.history_loaded = true;
+        c.local_transcript_mtime_ms = mtime_ms;
+        c.local_transcript_len = file_len;
+        c.passive_wakeup.reset_all();
+        c.passive_wakeup.last_known_tail = Some(tail_snap.cursor());
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+
+    ag.turn_cache().evict_idle_to_budget(0);
+    let before = ag.turn_cache().stats();
+    assert_eq!(before.loaded_sessions, 0);
+
+    // 1) sync_local_transcript_from_root
+    let snap_conv = ag.conversation(tid).await.unwrap();
+    let changed = ag
+        .sync_local_transcript_from_root(tid, snap_conv, gemini_root.clone())
+        .await;
+    assert!(!changed);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 2) history_authorized
+    let history = ag
+        .history_authorized(&json!({ "threadId": tid, "cursor": Value::Null }), None)
+        .await
+        .unwrap();
+    assert_eq!(history["data"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        history["turnIds"],
+        json!(["agy-cold-turn-1", "agy-cold-turn-2"])
+    );
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 3) detail_authorized
+    let detail = ag.detail_authorized(tid, None).await.unwrap();
+    let fp = &detail["thread"]["historyFingerprint"];
+    assert_eq!(fp["turnCount"], 2);
+    assert_eq!(fp["latestTurnId"], "agy-cold-turn-2");
+    assert_eq!(fp["latestTurnStatus"], "completed");
+    assert_eq!(fp["latestItemId"], "a-cold-2");
+    assert_eq!(fp["latestItemContentLen"], "回复 2".encode_utf16().count());
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 4) session_metrics_from_root（有本地转录 + 无本地转录均保留托管 turnId 且 0 水合）
+    let cold_conv = ag.conversation(tid).await.unwrap();
+    let metrics = ag
+        .session_metrics_from_root(cold_conv.clone(), Some(gemini_root.clone()))
+        .await
+        .unwrap();
+    assert!(metrics.is_object(), "冷会话指标应返回有效对象: {metrics}");
+    assert_eq!(
+        metrics["turnId"], "agy-cold-turn-2",
+        "冷主会话 sessionMetrics 必须保留真实托管 turnId，不得漂移为 agy-local-turn-*"
+    );
+    assert_eq!(metrics["totalTokens"], 460);
+    // inputTokens 含 cache_read_tokens：(120+20) + (200+40) = 380；cachedInputTokens = 20+40 = 60。
+    assert_eq!(metrics["sessionTokens"]["inputTokens"], 380);
+    assert_eq!(metrics["sessionTokens"]["cachedInputTokens"], 60);
+    assert_eq!(metrics["sessionTokens"]["outputTokens"], 80);
+    let metrics_no_root = ag.session_metrics_from_root(cold_conv, None).await.unwrap();
+    assert!(
+        metrics_no_root.is_object(),
+        "无本地转录时冷会话指标仍须基于 SQLite 轮次返回有效对象"
+    );
+    assert_eq!(metrics_no_root["turnId"], "agy-cold-turn-2");
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 5) queue_send_state（命中历史送达回执 + 未命中未知 ID）
+    let delivered = ag
+        .queue_send_state(&json!({ "threadId": tid, "clientUserMessageId": "client-cold-2" }))
+        .await
+        .unwrap();
+    assert_eq!(delivered["deliveryState"], "accepted");
+    assert_eq!(delivered["confirmed"], true);
+    assert_eq!(delivered["turnId"], "agy-cold-turn-2");
+    let unknown = ag
+        .queue_send_state(&json!({ "threadId": tid, "clientUserMessageId": "missing-client-id" }))
+        .await
+        .unwrap();
+    assert_eq!(unknown["deliveryState"], "unknown");
+    assert_eq!(unknown["confirmed"], false);
+
+    let after = ag.turn_cache().stats();
+    assert_eq!(
+        after.loaded_sessions, 0,
+        "OPT-055：五类只读路径连续访问冷会话后 loaded_sessions 必须保持为 0"
+    );
+    assert_eq!(
+        after.evictions, before.evictions,
+        "OPT-055：冷会话只读路径不得触发额外驱逐"
+    );
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn opt055_saved_guard_readonly_and_eviction_clears_view_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let tid = "antigravity-opt055-pin";
+    let mut conv = test_conversation(
+        tid,
+        "33333333-3333-4333-8333-333333333333",
+        default_local_env_config(),
+    );
+    conv.cwd = dir.path().to_string_lossy().into_owned();
+    conv.turns = vec![simple_completed_turn(
+        "agy-pin-1",
+        "u-pin-1",
+        "大正文".repeat(128).as_str(),
+    )]
+    .into();
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(tid.to_owned(), conv);
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+
+    // 1) 持 `saved.lock().await` 仅做只读访问（不走 DerefMut，dirty == false）钉住 view_pin，
+    //    释放锁后触发驱逐，权威存档与读快照均不得残留任何强引用。
+    let weak = {
+        let saved = ag.saved.lock().await;
+        let c = saved.conversations.get(tid).unwrap();
+        assert_eq!(c.turns.len(), 1);
+        Arc::downgrade(c.turns.items_arc())
+    };
+    ag.turn_cache().evict_idle_to_budget(0);
+    assert!(
+        weak.upgrade().is_none(),
+        "OPT-055：SavedGuard 只读释放后驱逐必须彻底释放 SharedTurnVec 强引用"
+    );
+    let stats = ag.memory_stats();
+    assert_eq!(stats["pinnedViewSessions"], 0);
+    assert_eq!(stats["pinnedViewBytes"], 0);
+
+    // 2) 驱逐钩子双保险：绕过 SavedGuard 直接持底层 write 锁钉住 view_pin，释放后驱逐必须经钩子清零。
+    let weak_from_raw_write = {
+        let guard = ag.saved.write.lock().await;
+        let c = guard.conversations.get(tid).unwrap();
+        assert_eq!(c.turns.len(), 1);
+        Arc::downgrade(c.turns.items_arc())
+    };
+    ag.turn_cache().evict_idle_to_budget(0);
+    assert!(
+        weak_from_raw_write.upgrade().is_none(),
+        "OPT-055：eviction_hook 必须通过 write.try_lock() 清零残留 view_pin"
+    );
+    let stats_after_hook = ag.memory_stats();
+    assert_eq!(stats_after_hook["pinnedViewSessions"], 0);
+    assert_eq!(stats_after_hook["pinnedViewBytes"], 0);
+
+    // 3) SavedGuard::publish_now 在 dirty == false 时也必须清零 view_pin；
+    //    persist_locked 对已被驱逐但仍残留 view_pin 的未加载会话同样必须清零。
+    let weak_after_publish_now = {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get(tid).unwrap();
+        assert_eq!(c.turns.len(), 1);
+        let weak = Arc::downgrade(c.turns.items_arc());
+        saved.publish_now();
+        assert!(
+            !saved
+                .conversations
+                .get(tid)
+                .unwrap()
+                .turns
+                .has_pinned_view()
+        );
+        weak
+    };
+    ag.turn_cache().evict_idle_to_budget(0);
+    assert!(
+        weak_after_publish_now.upgrade().is_none(),
+        "OPT-055：SavedGuard::publish_now 在 dirty=false 路径下必须清零 view_pin"
+    );
+
+    let weak_after_persist_unloaded = {
+        // 裸持写锁期间触发驱逐（eviction_hook 的 try_lock 跳过），制造未加载但写侧残留 view_pin 的故障现场，
+        // 同步自检 memory_stats() 确实能准确观测到 pinnedViewSessions == 1 且 pinnedViewBytes > 0。
+        let weak = {
+            let guard = ag.saved.write.lock().await;
+            let c = guard.conversations.get(tid).unwrap();
+            assert_eq!(c.turns.len(), 1);
+            let weak = Arc::downgrade(c.turns.items_arc());
+            ag.turn_cache().evict_idle_to_budget(0);
+            weak
+        };
+        let leaked_stats = ag.memory_stats();
+        assert_eq!(
+            leaked_stats["pinnedViewSessions"], 1,
+            "OPT-055：memory_stats 必须真实探测到逃逸 TurnSlot 的悬空 view_pin"
+        );
+        assert!(
+            leaked_stats["pinnedViewBytes"].as_u64().unwrap_or(0) > 0,
+            "OPT-055：memory_stats 悬空 view_pin 字节数必须大于 0"
+        );
+        let mut saved = ag.saved.lock().await;
+        assert!(!saved.conversations.get(tid).unwrap().turns.is_loaded());
+        assert!(
+            saved
+                .conversations
+                .get(tid)
+                .unwrap()
+                .turns
+                .has_pinned_view()
+        );
+        ag.persist_locked(&mut saved, None).await.unwrap();
+        assert!(
+            !saved
+                .conversations
+                .get(tid)
+                .unwrap()
+                .turns
+                .has_pinned_view(),
+            "OPT-055：persist_locked 提交循环必须清零未加载会话残留的 view_pin"
+        );
+        weak
+    };
+    assert!(
+        weak_after_persist_unloaded.upgrade().is_none(),
+        "OPT-055：persist_locked 清零未加载会话 view_pin 后强引用必须彻底释放"
+    );
+    let final_stats = ag.memory_stats();
+    assert_eq!(final_stats["pinnedViewSessions"], 0);
+    assert_eq!(final_stats["pinnedViewBytes"], 0);
+}
+
+#[tokio::test]
+async fn opt055_startup_reconcile_skips_session_turns_for_synced_completed_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let session_count = 10usize;
+    {
+        let mut saved = ag.saved.lock().await;
+        for i in 0..session_count {
+            let tid = format!("antigravity-opt055-reconcile-{i}");
+            let native_id = format!("44444444-4444-4444-8444-{i:012}");
+            let mut conv = test_conversation(&tid, &native_id, default_local_env_config());
+            conv.cwd = dir.path().to_string_lossy().into_owned();
+            conv.updated_at = 1_700_000_000_000 + i as u64;
+            conv.turns = vec![simple_completed_turn(
+                &format!("agy-rec-turn-{i}"),
+                &format!("u-rec-{i}"),
+                &format!("已同步完成消息 {i}"),
+            )]
+            .into();
+            saved.conversations.insert(tid.clone(), conv);
+            ag.persist_locked(&mut saved, Some(&tid)).await.unwrap();
+        }
+    }
+    drop(ag);
+
+    // 1) 常规已同步 completed 会话重启对账：零读取 `session_turns` 大 JSON。
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    assert_eq!(
+        reopened.session_store.recovery_last_turn_loads(),
+        0,
+        "OPT-055：常规已同步 completed 会话启动对账必须零读取 session_turns"
+    );
+    assert_eq!(reopened.turn_cache().stats().loaded_sessions, 0);
+
+    // 2) 仅对缺失 `last_turn_outcome` 或存在活跃轮次的会话按需单点读取末轮载荷。
+    {
+        let mut saved = reopened.saved.lock().await;
+        saved
+            .conversations
+            .get_mut("antigravity-opt055-reconcile-0")
+            .unwrap()
+            .last_turn_outcome = Value::Null;
+        saved
+            .conversations
+            .get_mut("antigravity-opt055-reconcile-1")
+            .unwrap()
+            .active_turn_id = Some("agy-rec-turn-1".into());
+        // 直接落盘 harness.db 元数据（不重算 outcome），模拟旧存档缺 outcome 与异常残留 active_turn_id。
+        reopened
+            .storage
+            .write(crate::storage::Domain::Antigravity, &*saved)
+            .unwrap();
+    }
+    drop(reopened);
+
+    let reopened_need_check = Antigravity::open_for_test(dir.path()).unwrap();
+    assert_eq!(
+        reopened_need_check.session_store.recovery_last_turn_loads(),
+        2,
+        "OPT-055：仅应按需读取缺失 outcome 与残留 active_turn_id 的 2 个会话"
+    );
+    let fixed_0 = reopened_need_check
+        .conversation("antigravity-opt055-reconcile-0")
+        .await
+        .unwrap();
+    assert_eq!(fixed_0.last_turn_outcome["turnId"], "agy-rec-turn-0");
+    let fixed_1 = reopened_need_check
+        .conversation("antigravity-opt055-reconcile-1")
+        .await
+        .unwrap();
+    assert!(fixed_1.active_turn_id.is_none());
+}
+
+#[tokio::test]
+async fn opt055_review_fixes_cold_side_fork_metrics_hot_ckpt_evict_and_legacy_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("gemini-review-fixes");
+
+    let make_billed_turn = |turn_id: &str, text: &str, tokens: u64| {
+        json!({
+            "id": turn_id,
+            "status": "completed",
+            "turnStartedAtMs": 1_000,
+            "turnCompletedAtMs": 3_500,
+            "items": [
+                {
+                    "id": format!("u-{turn_id}"),
+                    "type": "userMessage",
+                    "sentAtMs": 1_000,
+                    "content": [{ "type": "text", "text": text }]
+                },
+                {
+                    "id": format!("a-{turn_id}"),
+                    "type": "agentMessage",
+                    "text": format!("答：{text}")
+                }
+            ],
+            "_acpUsage": {
+                "inputTokens": tokens,
+                "cachedReadTokens": 0,
+                "outputTokens": 20,
+                "totalTokens": tokens + 20,
+                "source": "usage-update"
+            }
+        })
+    };
+
+    // 1) F-1 & F-4：准备带 CHECKPOINT 的主会话、侧边会话与分支会话，验证热态 observe_checkpoints 不钉死驱逐，
+    //    驱逐后侧边/分支/无转录冷会话的 sessionMetrics 仍返回完整托管指标且 loaded_sessions == 0。
+    let main_id = "antigravity-rf-main";
+    let side_id = "antigravity-rf-side";
+    let fork_id = "antigravity-rf-fork";
+    let _ = bind_gemini_logs_dir(&ag, gemini_root.clone(), "rf-main-native");
+    write_transcript_rows(
+        &gemini_root,
+        "rf-main-native",
+        "transcript_full.jsonl",
+        &[
+            json!({"type":"USER_INPUT","step_index":0,"status":"DONE","created_at":"1970-01-01T00:00:01Z","content":"主问题"}),
+            json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":1,"created_at":"1970-01-01T00:00:02Z"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":2,"status":"DONE","created_at":"1970-01-01T00:00:03Z","content":"主答","input_tokens":100,"cache_read_tokens":0,"output_tokens":20}),
+        ],
+    );
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut main_c = test_conversation(main_id, "rf-main-native", default_local_env_config());
+        main_c.turns = vec![make_billed_turn("rf-main-t1", "主问题", 100)].into();
+        saved.conversations.insert(main_id.into(), main_c);
+        ag.persist_locked(&mut saved, Some(main_id)).await.unwrap();
+
+        let mut side_c = test_conversation(side_id, "rf-side-native", default_local_env_config());
+        side_c.side = Some(
+            serde_json::from_value(json!({
+                "parentId": main_id,
+                "ephemeral": false,
+                "forkedAtMs": 1_000
+            }))
+            .unwrap(),
+        );
+        side_c.turns = vec![make_billed_turn("rf-side-t1", "侧边问题", 140)].into();
+        saved.conversations.insert(side_id.into(), side_c);
+        ag.persist_locked(&mut saved, Some(side_id)).await.unwrap();
+
+        let mut fork_c = test_conversation(fork_id, "rf-fork-native", default_local_env_config());
+        fork_c.forked_from = Some(json!({ "threadId": main_id }));
+        fork_c.turns = vec![make_billed_turn("rf-fork-t1", "分支问题", 220)].into();
+        saved.conversations.insert(fork_id.into(), fork_c);
+        ag.persist_locked(&mut saved, Some(fork_id)).await.unwrap();
+    }
+
+    // 热态含 CHECKPOINT 轮询 session_metrics（两次，检验首次合入与重复空轮询都不置 slot.dirty 永久钉死缓存槽）。
+    for _ in 0..2 {
+        let hot_main = ag.conversation(main_id).await.unwrap();
+        let m = ag
+            .session_metrics_from_root(hot_main, Some(gemini_root.clone()))
+            .await
+            .unwrap();
+        assert_eq!(m["turnId"], "rf-main-t1");
+    }
+    let evicted = ag.turn_cache().evict_idle_to_budget(0);
+    assert_eq!(
+        evicted, 3,
+        "OPT-055 F-4：含 CHECKPOINT 的热空闲会话经 sessionMetrics 后必须仍可 100% 驱逐"
+    );
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 冷态验证侧边 / 分支 / 无转录主会话 sessionMetrics 均非 null 且保留真实 turnId、turnTokens、durationMs。
+    for (tid, expected_turn, expected_tokens) in [
+        (side_id, "rf-side-t1", 160u64),
+        (fork_id, "rf-fork-t1", 240u64),
+        (main_id, "rf-main-t1", 120u64),
+    ] {
+        let cold_c = ag.conversation(tid).await.unwrap();
+        let m = ag.session_metrics_from_root(cold_c, None).await.unwrap();
+        assert!(m.is_object(), "OPT-055 F-1：{tid} 冷态指标不得退化为 null");
+        assert_eq!(m["turnId"], expected_turn);
+        assert_eq!(m["turnTokens"], expected_tokens);
+        assert_eq!(m["durationMs"], 2_500);
+    }
+    assert_eq!(
+        ag.turn_cache().stats().loaded_sessions,
+        0,
+        "OPT-055 F-1：冷态读取侧边/分支/主会话指标必须保持 0 水合"
+    );
+
+    // 2) F-7：尚未迁入 SQLite 且 last_turn_outcome == Null 的旧 `{id}.json` 冷会话调 detail_authorized，
+    //    必须零水合 TurnSlot 同时保留红三角 failed outcome。
+    let legacy_id = "antigravity-rf-legacy-null-outcome";
+    let legacy_dir = dir.path().join(TURNS_DIR);
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_turns = vec![json!({
+        "id": "legacy-fail-t1",
+        "status": "failed",
+        "error": { "message": "upstream 500" },
+        "items": [
+            { "id": "u-lf-1", "type": "userMessage", "content": [{ "type": "text", "text": "旧失败轮" }] }
+        ]
+    })];
+    std::fs::write(
+        legacy_dir.join(format!("{legacy_id}.json")),
+        serde_json::to_vec(&legacy_turns).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut legacy_c =
+            test_conversation(legacy_id, "rf-legacy-native", default_local_env_config());
+        legacy_c.last_turn_outcome = Value::Null;
+        legacy_c.turns = unloaded_turns_with_cache(
+            legacy_id.into(),
+            legacy_dir.join(format!("{legacy_id}.json")),
+            "rf-legacy-native".into(),
+            ag.turn_cache(),
+            &ag.session_store,
+        );
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(legacy_id.into(), legacy_c);
+        saved.publish_now();
+    }
+    let detail = ag.detail_authorized(legacy_id, None).await.unwrap();
+    assert_eq!(
+        detail["thread"]["lastTurnOutcome"]["status"], "failed",
+        "OPT-055 F-7：旧未建索引冷会话 detail 必须保留红三角 failed outcome"
+    );
+    assert_eq!(
+        ag.turn_cache().stats().loaded_sessions,
+        0,
+        "OPT-055 F-7：旧未建索引冷会话 detail 绝不得水合 TurnSlot"
+    );
+}
+
+#[tokio::test]
+async fn opt055_rw2_cold_queue_send_state_exact_20_turn_boundary_and_multipage_rejection_precedence()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+
+    let make_user_turn = |idx: usize, client_id: &str| -> Value {
+        let ts = 1_700_000_000_000u64 + idx as u64 * 1000;
+        json!({
+            "id": format!("t-bnd-{idx}"),
+            "status": "completed",
+            "turnStartedAtMs": ts,
+            "items": [{
+                "id": format!("u-bnd-{idx}"),
+                "type": "userMessage",
+                "clientId": client_id,
+                "status": "completed",
+                "sentAtMs": ts,
+                "content": [{ "type": "text", "text": format!("边界轮 {idx}") }]
+            }]
+        })
+    };
+    let make_rejected_turn = |idx: usize, client_id: &str, msg: &str| -> Value {
+        let mut turn = json!({
+            "id": format!("t-rej-{idx}"),
+            "status": "failed",
+            "turnStartedAtMs": 1_700_000_000_000u64 + idx as u64 * 1000,
+            "error": {
+                "source": "antigravity",
+                "statusCode": 429,
+                "nativeMessage": msg
+            },
+            "items": []
+        });
+        elves_protocol_types::TurnMut::new(&mut turn).set_rejected_input_id(json!(client_id));
+        turn
+    };
+
+    // 1) 空会话（0 轮）：冷态安全返回 unknown，不死循环不水合。
+    let empty_id = "antigravity-rw2-empty";
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(
+            empty_id.into(),
+            test_conversation(empty_id, "rw2-empty-native", default_local_env_config()),
+        );
+        ag.persist_locked(&mut saved, Some(empty_id)).await.unwrap();
+    }
+    let _ = ag.turn_cache().evict_idle_to_budget(0);
+    let empty_res = ag
+        .queue_send_state(&json!({ "threadId": empty_id, "clientUserMessageId": "missing" }))
+        .await
+        .unwrap();
+    assert_eq!(empty_res["confirmed"], json!(false));
+    assert_eq!(empty_res["deliveryState"], json!("unknown"));
+
+    // 2) 恰好 20 轮整页边界：第 0 轮单页即命中。
+    let exact20_id = "antigravity-rw2-exact20";
+    ag.test_create_conversation_and_save(
+        exact20_id,
+        "rw2-exact20-native",
+        "20 轮整页边界",
+        make_user_turn(0, "c-exact-0"),
+    )
+    .await
+    .unwrap();
+    for idx in 1..20usize {
+        ag.test_push_turn_and_save(exact20_id, make_user_turn(idx, &format!("c-exact-{idx}")))
+            .await
+            .unwrap();
+    }
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+    let exact20_res = ag
+        .queue_send_state(&json!({ "threadId": exact20_id, "clientUserMessageId": "c-exact-0" }))
+        .await
+        .unwrap();
+    assert_eq!(exact20_res["confirmed"], json!(true));
+    assert_eq!(exact20_res["deliveryState"], json!("accepted"));
+    assert_eq!(exact20_res["sentAtMs"], json!(1_700_000_000_000u64));
+
+    // 3) 25 轮多页混合：
+    //    - msg-mix：第 2 轮已送达、第 22 轮有拒绝 -> 必须与热态一致，送达优先返回 accepted；
+    //    - msg-dual-rej：第 1 轮旧拒绝 "older-err"、第 23 轮新拒绝 "newer-err"（无送达）
+    //      -> 必须与热态逆序一致返回 "newer-err"，并自动核销残留 unknown 队列项。
+    let mixed_id = "antigravity-rw2-mixed25";
+    ag.test_create_conversation_and_save(
+        mixed_id,
+        "rw2-mixed25-native",
+        "25 轮多页优先级",
+        make_user_turn(0, "c-pad-0"),
+    )
+    .await
+    .unwrap();
+    for idx in 1..25usize {
+        let turn = match idx {
+            1 => make_rejected_turn(idx, "msg-dual-rej", "older-err"),
+            2 => make_user_turn(idx, "msg-mix"),
+            22 => make_rejected_turn(idx, "msg-mix", "late-rej-should-not-override-delivered"),
+            23 => make_rejected_turn(idx, "msg-dual-rej", "newer-err"),
+            _ => make_user_turn(idx, &format!("c-pad-{idx}")),
+        };
+        ag.test_push_turn_and_save(mixed_id, turn).await.unwrap();
+    }
+    ag.test_insert_unknown_queue_message(mixed_id, "msg-dual-rej")
+        .await
+        .unwrap();
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    let mix_res = ag
+        .queue_send_state(&json!({ "threadId": mixed_id, "clientUserMessageId": "msg-mix" }))
+        .await
+        .unwrap();
+    assert_eq!(mix_res["confirmed"], json!(true));
+    assert_eq!(mix_res["deliveryState"], json!("accepted"));
+    assert_eq!(mix_res["turnId"], json!("t-bnd-2"));
+
+    let dual_rej_res = ag
+        .queue_send_state(&json!({ "threadId": mixed_id, "clientUserMessageId": "msg-dual-rej" }))
+        .await
+        .unwrap();
+    assert_eq!(dual_rej_res["confirmed"], json!(false));
+    assert_eq!(dual_rej_res["deliveryState"], json!("failed"));
+    assert_eq!(dual_rej_res["message"], json!("newer-err"));
+    assert!(
+        !ag.test_queue_has_message(mixed_id, "msg-dual-rej"),
+        "跨页查获原生拒绝证据后同样必须自动核销残留 unknown 队列项"
+    );
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt055_rw_review_fixes_agy_cache_expiry_large_transcript_same_updated_at_and_io_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("gemini-rw-fixes");
+
+    // 1) F-1（A1+B1）：AGY 冷统计命中缓存时必须按实时墙钟刷新 `cacheRemainingMs`（不冻结），同时保持 0 SQLite 读。
+    let ttl_id = "antigravity-rw-ttl";
+    let ttl_native = "44444444-1111-4222-8333-444444444401";
+    let recent_completed_ms = now_ms().saturating_sub(1_000);
+    let mut ttl_turn = json!({
+        "id": "t-ttl-0",
+        "status": "completed",
+        "turnStartedAtMs": recent_completed_ms.saturating_sub(1_000),
+        "turnCompletedAtMs": recent_completed_ms,
+        "items": [{
+            "id": "u-ttl-0",
+            "type": "userMessage",
+            "content": [{ "type": "text", "text": "TTL 倒计时测试" }]
+        }]
+    });
+    elves_protocol_types::TurnMut::new(&mut ttl_turn).set_acp_usage(json!({
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "cachedReadTokens": 40,
+        "model": "gemini-2.5-pro"
+    }));
+    ag.test_create_conversation_and_save(ttl_id, ttl_native, "AGY TTL 倒计时", ttl_turn)
+        .await
+        .unwrap();
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(ttl_id).unwrap();
+        conv.model = "gemini-2.5-pro".into();
+        ag.persist_locked(&mut saved, None).await.unwrap();
+    }
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+
+    let loads0 = ag.session_store.unhydrated_session_turns_loads();
+    let c1 = ag.conversation(ttl_id).await.unwrap();
+    let m1 = ag.session_metrics_from_root(c1, None).await.unwrap();
+    let loads1 = ag.session_store.unhydrated_session_turns_loads();
+    assert_eq!(loads1 - loads0, 1);
+    let rem1 = m1["cacheRemainingMs"].as_u64().unwrap_or(0);
+    assert!(rem1 > 0, "AGY 首次冷统计应产出正向 cacheRemainingMs：{m1}");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let c2 = ag.conversation(ttl_id).await.unwrap();
+    let m2 = ag.session_metrics_from_root(c2, None).await.unwrap();
+    assert_eq!(
+        ag.session_store.unhydrated_session_turns_loads(),
+        loads1,
+        "第 2 次冷统计应命中缓存 +0 SQLite 读"
+    );
+    let rem2 = m2["cacheRemainingMs"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        rem2 < rem1,
+        "AGY 冷缓存命中后 cacheRemainingMs 必须随墙钟递减（rem1={rem1}, rem2={rem2}）"
+    );
+
+    // 2) F-3（A2+B4）：保持 `updated_at` 完全不变向 SQLite 写入新 400-token 轮次并驱逐回冷态，
+    //    `content_generation` 推进必须立即击穿旧缓存，绝不返回旧值 120。
+    {
+        let mut turn2 = json!({
+            "id": "t-ttl-1",
+            "status": "completed",
+            "turnStartedAtMs": recent_completed_ms,
+            "turnCompletedAtMs": recent_completed_ms + 500,
+            "items": [{
+                "id": "u-ttl-1",
+                "type": "userMessage",
+                "content": [{ "type": "text", "text": "同时间戳追加轮" }]
+            }]
+        });
+        elves_protocol_types::TurnMut::new(&mut turn2).set_acp_usage(json!({
+            "inputTokens": 320,
+            "cachedReadTokens": 0,
+            "outputTokens": 80,
+            "totalTokens": 400,
+            "source": "usage-update",
+            "model": "gemini-2.5-pro"
+        }));
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(ttl_id).unwrap();
+        let frozen_updated_at = conv.updated_at;
+        conv.turns.push(turn2);
+        conv.updated_at = frozen_updated_at;
+        ag.persist_locked(&mut saved, Some(ttl_id)).await.unwrap();
+    }
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+    let c3 = ag.conversation(ttl_id).await.unwrap();
+    let m3 = ag.session_metrics_from_root(c3, None).await.unwrap();
+    assert_eq!(
+        m3["turnTokens"],
+        json!(400),
+        "同 updated_at 下内容代次推进必须击穿旧缓存返回新 turnTokens=400，实测：{m3}"
+    );
+
+    // 3) F-2（B2）：> 8 MiB 大转录冷会话首次 `!snapshot.complete` 返回 totalIncomplete=true 且绝不入缓存，
+    //    第 2 次不改转录文件即可续扫完成返回 totalTokens=330，第 3 次命中冷缓存 +0。
+    let big_id = "antigravity-rw-big-transcript";
+    let big_native = "44444444-2222-4333-8444-555555555502";
+    let big_logs_dir = gemini_root
+        .join("antigravity")
+        .join("brain")
+        .join(big_native)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&big_logs_dir).unwrap();
+    let pad_chunk = "P".repeat(100 * 1024);
+    let mut big_rows = format!(
+        "{}\n{}\n",
+        json!({"type":"USER_INPUT","step_index":0,"status":"DONE","created_at":"1970-01-01T00:00:01Z","content":"问题1"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"1970-01-01T00:00:02Z","content":"回复1","input_tokens":100,"cache_read_tokens":0,"output_tokens":10}),
+    );
+    for idx in 0..90usize {
+        big_rows.push_str(&format!(
+            "{}\n",
+            json!({"type":"TOOL_OUTPUT","step_index":2 + idx,"status":"DONE","created_at":"1970-01-01T00:00:03Z","content":pad_chunk}),
+        ));
+    }
+    big_rows.push_str(&format!(
+        "{}\n{}\n",
+        json!({"type":"USER_INPUT","step_index":92,"status":"DONE","created_at":"1970-01-01T00:00:04Z","content":"问题2"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":93,"status":"DONE","created_at":"1970-01-01T00:00:05Z","content":"回复2","input_tokens":200,"cache_read_tokens":0,"output_tokens":20}),
+    ));
+    std::fs::write(
+        big_logs_dir.join("transcript_full.jsonl"),
+        big_rows.as_bytes(),
+    )
+    .unwrap();
+    ag.test_create_conversation_and_save(
+        big_id,
+        big_native,
+        "大于 8MiB 大转录续扫",
+        json!({
+            "id": "t-big-0",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_000_000u64,
+            "items": [{ "id": "u-big-0", "type": "userMessage", "content": [{ "type": "text", "text": "问题1" }] }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+
+    let big_loads0 = ag.session_store.unhydrated_session_turns_loads();
+    let big_m1 = ag
+        .session_metrics_from_root(
+            ag.conversation(big_id).await.unwrap(),
+            Some(gemini_root.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        big_m1["totalTokens"],
+        Value::Null,
+        "首次 8MiB 部分扫描应为 totalTokens=null：{big_m1}"
+    );
+    assert_eq!(big_m1["totalIncomplete"], json!(true));
+    let big_loads1 = ag.session_store.unhydrated_session_turns_loads();
+    assert_eq!(big_loads1 - big_loads0, 1);
+
+    // 不修改转录文件，第 2 次必须绕过缓存续扫完成返回 330。
+    let big_m2 = ag
+        .session_metrics_from_root(
+            ag.conversation(big_id).await.unwrap(),
+            Some(gemini_root.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        big_m2["totalTokens"],
+        json!(330),
+        "第 2 次不改文件必须续扫完成并产出 totalTokens=330，绝不得卡死在部分扫描缓存：{big_m2}"
+    );
+    let big_loads2 = ag.session_store.unhydrated_session_turns_loads();
+    assert_eq!(big_loads2 - big_loads1, 1);
+
+    // 完成后第 3 次命中冷缓存 +0。
+    let big_m3 = ag
+        .session_metrics_from_root(
+            ag.conversation(big_id).await.unwrap(),
+            Some(gemini_root.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_m3["totalTokens"], json!(330));
+    assert_eq!(
+        ag.session_store.unhydrated_session_turns_loads(),
+        big_loads2,
+        "大转录续扫完成后第 3 次轮询必须命中冷缓存 +0"
+    );
+
+    // 4) F-5（A4）：`probe_cold_transcript_meta` 必须透传非 NotFound I/O 错误（返回 None 阻断误命中旧无转录缓存），
+    //    且在 `transcript.jsonl` 切换为 `transcript_full.jsonl` 时由键内路径字段触发失效。
+    let io_id = "antigravity-rw-io-probe";
+    let io_native = "44444444-3333-4444-8555-666666666603";
+    ag.test_create_conversation_and_save(
+        io_id,
+        io_native,
+        "I/O 探针隔离",
+        json!({
+            "id": "t-io-0",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_000_000u64,
+            "items": [{ "id": "u-io-0", "type": "userMessage", "content": [{ "type": "text", "text": "无转录" }] }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ag.turn_cache().evict_idle_to_budget(0) >= 1);
+    let _io_m1 = ag
+        .session_metrics_from_root(
+            ag.conversation(io_id).await.unwrap(),
+            Some(gemini_root.clone()),
+        )
+        .await
+        .unwrap();
+    // 构造 Windows 非法目录名根路径触发 `canonicalize` 返回非 NotFound 系统 I/O 错误，验证绝不静默吞错为无转录态。
+    let invalid_root = dir.path().join("invalid<root>");
+    let probe_err = ag
+        .probe_cold_transcript_meta(Some(&invalid_root), io_native)
+        .await;
+    assert!(
+        probe_err.is_none(),
+        "磁盘/路径非 NotFound 错误时 probe_cold_transcript_meta 必须返回 None 以阻断误命中旧无转录缓存"
+    );
+    let err_res = ag
+        .session_metrics_from_root(ag.conversation(io_id).await.unwrap(), Some(invalid_root))
+        .await;
+    assert!(
+        err_res.is_err(),
+        "遇非 NotFound 路径 I/O 错误时 session_metrics_from_root 必须透传报错，不得静默降级"
+    );
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+}

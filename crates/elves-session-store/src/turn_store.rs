@@ -216,6 +216,20 @@ impl DeleteSessionReport {
     }
 }
 
+/// 启动期两库崩溃窗口对账的轻量索引行（仅查 `session_meta` 与 `session_turn_index`，
+/// 零 `JOIN session_turns`、零大 JSON 读取与反序列化）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRecoveryIndexRow {
+    pub meta: SessionMeta,
+    pub last_turn_seq: Option<i64>,
+    pub last_turn_id: Option<String>,
+    pub last_turn_status: Option<String>,
+    pub last_turn_has_deferred_output: bool,
+}
+
+/// 单轮恢复读取记录别名（与 [`StoredTurn`] 同构，便于跨层按需对账调用）。
+pub type StoredTurnRecord = StoredTurn;
+
 /// 启动期两库崩溃窗口对账轻量快照（ARCH-R02 复核补充）：
 /// 仅包含 `session_meta` 与最新 1 条活跃轮次元数据/载荷，不加载整会话历史与大输出 Blob。
 #[derive(Clone, Debug, PartialEq)]
@@ -338,12 +352,12 @@ pub fn get_session_meta(
     .with_context(|| format!("查询会话元数据失败：{session_id}"))
 }
 
-/// ARCH-R02 复核补充：一次性读取指定后端在 `session-store.db` 中的全部会话元信息及各自最新 1 条轮次快照，
-/// 供进程重启期对账“SQLite 已提交、元数据 `harness.db` 未写”的崩溃窗口（不触碰历史轮次与大输出 Blob）。
-pub fn list_backend_session_recovery_snapshots(
+/// OPT-055：启动期两库崩溃窗口对账的轻量索引查询（只读 `session_meta` 与 `session_turn_index` 末轮索引，
+/// 严禁 `JOIN session_turns`，避免冷启动全表反序列化数百条末轮大 JSON 推高进程堆水位）。
+pub fn list_backend_session_recovery_index(
     conn: &Connection,
     backend: &str,
-) -> anyhow::Result<Vec<SessionRecoverySnapshot>> {
+) -> anyhow::Result<Vec<SessionRecoveryIndexRow>> {
     let mut stmt = conn.prepare(
         "SELECT
             m.session_id,
@@ -360,9 +374,6 @@ pub fn list_backend_session_recovery_snapshots(
             idx.turn_seq,
             idx.turn_id,
             idx.status,
-            t.payload_json,
-            t.internal_meta_json,
-            t.updated_at_ms,
             idx.has_deferred_output
          FROM session_meta m
          LEFT JOIN session_turn_index idx
@@ -372,9 +383,6 @@ pub fn list_backend_session_recovery_snapshots(
               FROM session_turn_index i2
               WHERE i2.session_id = m.session_id
           )
-         LEFT JOIN session_turns t
-           ON t.session_id = idx.session_id
-          AND t.turn_seq = idx.turn_seq
          WHERE m.backend = ?1
          ORDER BY m.session_id ASC",
     )?;
@@ -396,64 +404,100 @@ pub fn list_backend_session_recovery_snapshots(
         let last_turn_seq: Option<i64> = row.get(11)?;
         let last_turn_id: Option<String> = row.get(12)?;
         let last_turn_status: Option<String> = row.get(13)?;
-        let payload_json: Option<String> = row.get(14)?;
-        let internal_meta_json: Option<String> = row.get(15)?;
-        let turn_updated_at: Option<i64> = row.get(16)?;
-        let has_deferred: Option<i64> = row.get(17)?;
-        Ok((
+        let has_deferred: Option<i64> = row.get(14)?;
+        Ok(SessionRecoveryIndexRow {
             meta,
             last_turn_seq,
             last_turn_id,
             last_turn_status,
-            payload_json,
-            internal_meta_json,
-            turn_updated_at,
-            has_deferred,
-        ))
+            last_turn_has_deferred_output: has_deferred.unwrap_or(0) != 0,
+        })
     })?;
-
     let mut out = Vec::new();
     for row in rows {
-        let (
-            meta,
-            last_turn_seq,
-            last_turn_id,
-            last_turn_status,
-            payload_json,
-            internal_meta_json,
-            turn_updated_at,
-            has_deferred,
-        ) = row?;
-        let last_turn = match (
-            last_turn_seq,
-            last_turn_id.as_ref(),
-            payload_json.as_deref(),
-        ) {
-            (Some(turn_seq), Some(turn_id), Some(raw_payload)) => {
-                if let Ok(payload) = serde_json::from_str::<Value>(raw_payload) {
-                    let internal_meta = internal_meta_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                        .unwrap_or(Value::Null);
-                    Some(StoredTurn {
-                        session_id: meta.session_id.clone(),
-                        turn_seq,
-                        turn_id: turn_id.clone(),
-                        payload,
-                        internal_meta,
-                        updated_at_ms: turn_updated_at.unwrap_or(meta.updated_at_ms),
-                        has_deferred_output: has_deferred.unwrap_or(0) != 0,
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// OPT-055：单会话末轮按主键按需读取（仅在轻索引判定需要恢复新建/未同步/非终态/活跃态会话时调用）。
+pub fn load_session_turn_for_recovery(
+    conn: &Connection,
+    session_id: &str,
+    turn_seq: i64,
+) -> anyhow::Result<Option<StoredTurnRecord>> {
+    let row = conn
+        .query_row(
+            "SELECT
+                idx.turn_id,
+                t.payload_json,
+                t.internal_meta_json,
+                t.updated_at_ms,
+                idx.has_deferred_output
+             FROM session_turns t
+             LEFT JOIN session_turn_index idx
+               ON idx.session_id = t.session_id
+              AND idx.turn_seq = t.turn_seq
+             WHERE t.session_id = ?1 AND t.turn_seq = ?2",
+            params![session_id, turn_seq],
+            |row| {
+                let turn_id: Option<String> = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                let internal_meta_json: Option<String> = row.get(2)?;
+                let updated_at_ms: i64 = row.get(3)?;
+                let has_deferred: Option<i64> = row.get(4)?;
+                Ok((
+                    turn_id,
+                    payload_json,
+                    internal_meta_json,
+                    updated_at_ms,
+                    has_deferred,
+                ))
+            },
+        )
+        .optional()
+        .with_context(|| format!("按需读取恢复末轮失败：{session_id}#{turn_seq}"))?;
+    let Some((turn_id, raw_payload, internal_meta_json, updated_at_ms, has_deferred)) = row else {
+        return Ok(None);
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) else {
+        return Ok(None);
+    };
+    let resolved_turn_id = turn_id
+        .or_else(|| payload["id"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let internal_meta = internal_meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
+    Ok(Some(StoredTurn {
+        session_id: session_id.to_owned(),
+        turn_seq,
+        turn_id: resolved_turn_id,
+        payload,
+        internal_meta,
+        updated_at_ms,
+        has_deferred_output: has_deferred.unwrap_or(0) != 0,
+    }))
+}
+
+/// ARCH-R02 复核补充：一次性读取指定后端在 `session-store.db` 中的全部会话元信息及各自最新 1 条轮次快照，
+/// 供兼容调用与既有单测使用；内部复用轻索引查询与单点按需读，消除重复 SQL。
+pub fn list_backend_session_recovery_snapshots(
+    conn: &Connection,
+    backend: &str,
+) -> anyhow::Result<Vec<SessionRecoverySnapshot>> {
+    let index_rows = list_backend_session_recovery_index(conn, backend)?;
+    let mut out = Vec::with_capacity(index_rows.len());
+    for row in index_rows {
+        let last_turn = match row.last_turn_seq {
+            Some(turn_seq) => load_session_turn_for_recovery(conn, &row.meta.session_id, turn_seq)?,
+            None => None,
         };
         out.push(SessionRecoverySnapshot {
-            meta,
-            last_turn_id,
-            last_turn_status,
+            meta: row.meta,
+            last_turn_id: row.last_turn_id,
+            last_turn_status: row.last_turn_status,
             last_turn,
         });
     }
@@ -1060,6 +1104,24 @@ pub fn load_session_turns_hydrated(
     conn: &Connection,
     session_id: &str,
 ) -> anyhow::Result<Option<Vec<Value>>> {
+    load_session_turns_inner(conn, session_id, true)
+}
+
+/// OPT-055（RW-1）：在单一 WAL 只读快照内从 SQLite 主存储加载会话全部轮次及 `internal_meta`，
+/// 物理零触碰、零解压 `session_item_outputs` 大工具输出表（供冷统计等不读取工具输出正文的只读路径使用）。
+/// 若 `session_meta` 中尚无该会话记录，返回 `Ok(None)`。
+pub fn load_session_turns_unhydrated(
+    conn: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<Vec<Value>>> {
+    load_session_turns_inner(conn, session_id, false)
+}
+
+fn load_session_turns_inner(
+    conn: &Connection,
+    session_id: &str,
+    hydrate_blobs: bool,
+) -> anyhow::Result<Option<Vec<Value>>> {
     with_readonly_snapshot(conn, |tx| {
         let exists: Option<i64> = tx
             .query_row(
@@ -1082,7 +1144,7 @@ pub fn load_session_turns_hydrated(
                  WHERE t.session_id = ?1
                  ORDER BY t.turn_seq ASC",
             )
-            .context("预编译 load_session_turns_hydrated 轮次 SQL 失败")?;
+            .context("预编译 load_session_turns 轮次 SQL 失败")?;
         let rows: Vec<(String, String, i64)> = stmt
             .query_map(params![session_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1100,13 +1162,13 @@ pub fn load_session_turns_hydrated(
                     .with_context(|| format!("反序列化 SQLite 内部状态元数据失败：{session_id}"))?;
                 merge_turn_internal_meta(&mut turn, &internal_meta);
             }
-            if has_deferred != 0 {
+            if hydrate_blobs && has_deferred != 0 {
                 needs_blobs = true;
             }
             turns.push(turn);
         }
 
-        if needs_blobs {
+        if hydrate_blobs && needs_blobs {
             let mut blob_stmt = tx
                 .prepare(
                     "SELECT blob_id, codec, compressed_blob

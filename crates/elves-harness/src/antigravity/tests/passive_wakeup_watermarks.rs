@@ -1235,3 +1235,57 @@ async fn passive_wakeup_round12_regressions_dirty_canonical_no_resurrect_and_edi
         "被 409 拒绝的过期编辑同步绝不得覆写已清零的 local_transcript_mtime_ms/len"
     );
 }
+
+#[tokio::test]
+async fn opt055_sync_local_transcript_cold_session_zero_hydration() {
+    let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = AUDIT_THREAD_ID;
+    let gemini_root = dir.path().join("gemini-opt055-cold-sync");
+    let transcript_path =
+        bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit").join("transcript_full.jsonl");
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"冷会话第一轮"}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"冷会话第一轮完成"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let (_, mtime_ms, file_len) =
+        local_store::find_local_transcript_file(&gemini_root, "audit").unwrap();
+    let snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.turns = vec![simple_completed_turn(
+            "agy-cold-sync-1",
+            "u-1",
+            "冷会话第一轮",
+        )]
+        .into();
+        c.active_turn_id = None;
+        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+        c.history_loaded = true;
+        c.local_transcript_mtime_ms = mtime_ms;
+        c.local_transcript_len = file_len;
+        c.passive_wakeup.reset_all();
+        c.passive_wakeup.last_known_tail = Some(snap.cursor());
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+
+    ag.turn_cache().evict_idle_to_budget(0);
+    let before = ag.turn_cache().stats();
+    assert_eq!(before.loaded_sessions, 0, "驱逐后冷会话不应驻留有界缓存");
+
+    let (changed, _) = sync_with_root(&ag, tid, &gemini_root).await;
+    assert!(!changed, "转录文件未变时不应触发全量重读");
+    let after = ag.turn_cache().stats();
+    assert_eq!(
+        after.loaded_sessions, 0,
+        "OPT-055：sync_local_transcript_from_root 访问未变更冷会话时必须零水合"
+    );
+    assert_eq!(after.evictions, before.evictions);
+    rt.client.close().await;
+}

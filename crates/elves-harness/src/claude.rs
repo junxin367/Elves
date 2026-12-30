@@ -496,14 +496,20 @@ impl Conversation {
         value
     }
 
-    fn metrics(&self) -> Value {
+    /// 热/冷会话共用的统计基线计算入口（未叠加实时 `with_cache_expiry`，供冷回补缓存实时刷新倒计时）。
+    pub(super) fn metrics_base_from_turns<T: std::borrow::Borrow<Value>>(
+        &self,
+        turns: &[T],
+    ) -> Value {
         // 共享 Claude 会话在审批/提问等待态（tempo == "blocked"）仍属于活跃轮次；
         // 使用 self.active() 而非 running_for_send()，避免等待审批时 durationMs 倒退冻结。
         let live_now = self.active().then(now_ms);
-        let metrics = if self.spent_requests.is_empty() {
-            super::session_metrics::claude_at(&self.turns, live_now)
+        if self.spent_requests.is_empty() {
+            super::session_metrics::claude_at(turns, live_now)
         } else {
-            let mut turns: Vec<Arc<Value>> = self.turns.as_arcs().to_vec();
+            let mut combined: Vec<std::borrow::Cow<'_, Value>> =
+                Vec::with_capacity(turns.len() + 1);
+            combined.extend(turns.iter().map(|t| std::borrow::Cow::Borrowed(t.borrow())));
             // 标记为已退役伪轮次：计入总消费去重，但不参与活跃分支缓存倒计时。
             let mut retired = json!({});
             {
@@ -511,10 +517,21 @@ impl Conversation {
                 retired_mut.set_metrics_retired(true);
                 retired_mut.set_metrics_requests(json!(self.spent_requests));
             }
-            turns.push(Arc::new(retired));
-            super::session_metrics::claude_at(&turns, live_now)
-        };
-        super::session_metrics::with_cache_expiry(metrics, &self.native_id)
+            combined.push(std::borrow::Cow::Owned(retired));
+            super::session_metrics::claude_at(&combined, live_now)
+        }
+    }
+
+    /// 热/冷会话共用的统计计算入口：直接基于调用方提供的轮次切片计算，绝不隐式触发 `TurnSlot` 冷读。
+    pub(super) fn metrics_from_turns<T: std::borrow::Borrow<Value>>(&self, turns: &[T]) -> Value {
+        super::session_metrics::with_cache_expiry(
+            self.metrics_base_from_turns(turns),
+            &self.native_id,
+        )
+    }
+
+    fn metrics(&self) -> Value {
+        self.metrics_from_turns(self.turns.as_arcs())
     }
 
     fn running_for_send(&self) -> bool {
@@ -622,6 +639,33 @@ impl Conversation {
             params["sessionPlan"] = tools::session_plan(&self.turns);
             params["completed"] = json!(completed);
         }
+        params
+    }
+
+    /// OPT-055：冷会话核销待生效引导时复用锁外只读 SQLite 分页元信息构造 `claude/history/updated` 推送载荷，
+    /// 与 `build_history_update_params(..., true, &[], false)` 字段完全同构，绝不唤醒 `TurnSlot`。
+    pub(super) fn build_history_update_params_from_cold_page(
+        &self,
+        epoch: &str,
+        view_time: u64,
+        cold_turn_ids: &[String],
+        cold_plan: &Value,
+    ) -> Value {
+        let mut params = self.build_history_update_params(epoch, view_time, false, &[], false);
+        params["metadataOnly"] = json!(false);
+        let mut turn_ids: Vec<Value> = cold_turn_ids.iter().map(|tid| json!(tid)).collect();
+        let mut turns = Vec::new();
+        for ps in &self.remote_queue.pending_steerings {
+            if !cold_turn_ids.iter().any(|tid| tid == &ps.id) {
+                let pending = ps.to_turn();
+                turn_ids.push(pending["id"].clone());
+                turns.push(self.displayed_turn(&pending));
+            }
+        }
+        params["turns"] = json!(turns);
+        params["turnIds"] = json!(turn_ids);
+        params["sessionPlan"] = cold_plan.clone();
+        params["completed"] = json!(false);
         params
     }
 
@@ -1162,6 +1206,9 @@ impl std::ops::DerefMut for ClaudeSavedGuard<'_> {
 
 impl Drop for ClaudeSavedGuard<'_> {
     fn drop(&mut self) {
+        // OPT-055：无论本次持锁是否写入（`dirty` 为真或假），释放写锁前必须清零权威存档残留的 `view_pin`，
+        // 防止持锁只读访问提前返回后在缓存驱逐时永久滞留 `SharedTurnVec` 强引用。
+        self.guard.conversations.clear_all_view_pins();
         if self.dirty && !self.suppress_drop_publish.swap(false, Ordering::AcqRel) {
             let prev = self
                 .published
@@ -1257,6 +1304,11 @@ pub(super) struct Claude {
     /// 阶段 0.6（2.1 / 0.6-2）：撤回或 CLI 退出后核对两遍原生记录的间隔（毫秒，默认 1000ms），
     /// 作为普通运行时字段开放给测试注入短间隔，避免引入 `cfg(test)` 生产分叉。
     pub(super) steering_recheck_interval_ms: AtomicU64,
+    /// OPT-055（R2-2）：冷会话 `session_metrics` 完成一次只读回补后的有界基线结果缓存（最多 256 项），
+    /// 键覆盖 `(native_id, updated_at, model, spent_requests_json)`，命中后按实时 `now_ms()` 重算 `cacheRemainingMs`
+    /// 并叠加 `with_cache_expiry`，既杜绝跨 WSL 全量 JSONL 重读风暴又不冻结提示词缓存倒计时。
+    pub(super) cold_metrics_backfill_cache:
+        std::sync::Mutex<HashMap<String, (String, u64, String, String, Value)>>,
 }
 
 // 用户要求缩短操作等待：来自原生快照的内容（正文、状态、用量）可由原生日志重建，不必每次快照都写盘；
@@ -1354,6 +1406,25 @@ impl Claude {
                     &conv.native_id,
                     &[],
                 )
+            }
+            fn needs_last_turn_payload(
+                &self,
+                id: &str,
+                index_row: &elves_session_store::SessionRecoveryIndexRow,
+            ) -> bool {
+                let Some(existing) = self.saved.conversations.get(id) else {
+                    return true;
+                };
+                // OPT-055：常规已同步 `completed` 共享会话直接跳过读取 `session_turns` 大 JSON；
+                // 仅在残留活跃/等待态、非共享内联正文、末轮状态/outcome 缺失或与轻索引末轮 ID 不一致时单点按需读取。
+                existing.native_status["tempo"] == "active"
+                    || existing.native_status["sessionStatus"] == "waiting"
+                    || !existing.shared
+                    || existing.last_turn_status != "completed"
+                    || existing.last_turn_outcome.is_null()
+                    || index_row.last_turn_id.as_deref().is_some_and(|tid| {
+                        existing.last_turn_outcome["turnId"].as_str() != Some(tid)
+                    })
             }
             fn finish_existing(
                 &mut self,
@@ -1607,11 +1678,17 @@ impl Claude {
             diagnostic_logger,
             storage_failed: AtomicBool::new(false),
             steering_recheck_interval_ms: AtomicU64::new(1_000),
+            cold_metrics_backfill_cache: std::sync::Mutex::new(HashMap::new()),
         });
         let weak_evict = Arc::downgrade(&service);
         turn_cache.set_eviction_hook(Arc::new(move || {
             if let Some(svc) = weak_evict.upgrade() {
                 crate::turn_cache::refresh_published_after_evict(&svc.saved.published);
+                // OPT-055：无环双保险——非阻塞尝试清理权威写存档中可能残留的 `view_pin`；
+                // 若写锁正被持有则由 `ClaudeSavedGuard::drop` 在释放前清零。
+                if let Ok(mut guard) = svc.saved.write.try_lock() {
+                    guard.conversations.clear_all_view_pins();
+                }
             }
         }));
         Ok(service)
@@ -2009,11 +2086,22 @@ impl Claude {
                     .sum::<usize>();
             }
         }
+        let write_guard = self.saved.write.try_lock().ok();
+        let (pinned_view_sessions, pinned_view_bytes) = crate::turn_list::summarize_pinned_views(
+            conversations.iter().map(|(id, c)| (id.as_str(), &c.turns)),
+            write_guard.as_ref().map(|guard| {
+                guard
+                    .conversations
+                    .iter()
+                    .map(|(id, c)| (id.as_str(), &c.turns))
+            }),
+        );
         let cache = self.turn_cache.stats();
         json!({"conversations":conversations.len(),"loadedTurnsConversations":loaded_conversations,
             "shared":shared,"deleted":deleted,"turns":turns,"turnItems":items,
             "turnCacheBytes":cache.total_bytes,"turnCacheMaxBytes":cache.max_bytes,
-            "turnCacheEvictions":cache.evictions})
+            "turnCacheEvictions":cache.evictions,
+            "pinnedViewSessions":pinned_view_sessions,"pinnedViewBytes":pinned_view_bytes})
     }
 
     async fn shutdown_process(&self, process: &Arc<Process>) -> anyhow::Result<Value> {

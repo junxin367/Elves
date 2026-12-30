@@ -34,11 +34,13 @@ pub use schema::{
     REQUIRED_TABLES, SCHEMA_VERSION, configure_connection, init_schema, verify_schema,
 };
 pub use turn_store::{
-    DeleteSessionReport, HistoryPageSnapshot, SessionMeta, SessionRecoverySnapshot, StoredTurn,
-    TurnIndexEntry, TurnWindow, UpsertTurnOptions, UpsertTurnReceipt, build_user_index_from_turns,
-    collapse_whitespace_text, delete_session, empty_turn_window, get_max_content_generation,
-    get_session_meta, hydrate_output, list_backend_session_recovery_snapshots, list_user_index,
-    load_session_turns_hydrated, query_history_page, query_latest_turn_plan, query_turns_around,
+    DeleteSessionReport, HistoryPageSnapshot, SessionMeta, SessionRecoveryIndexRow,
+    SessionRecoverySnapshot, StoredTurn, StoredTurnRecord, TurnIndexEntry, TurnWindow,
+    UpsertTurnOptions, UpsertTurnReceipt, build_user_index_from_turns, collapse_whitespace_text,
+    delete_session, empty_turn_window, get_max_content_generation, get_session_meta,
+    hydrate_output, list_backend_session_recovery_index, list_backend_session_recovery_snapshots,
+    list_user_index, load_session_turn_for_recovery, load_session_turns_hydrated,
+    load_session_turns_unhydrated, query_history_page, query_latest_turn_plan, query_turns_around,
     query_turns_around_from_turns, query_turns_around_id, update_existing_session_meta,
     upsert_session_meta, upsert_turn,
 };
@@ -176,6 +178,28 @@ impl SessionStore {
         session_id: &str,
     ) -> anyhow::Result<Option<Vec<Value>>> {
         load_session_turns_hydrated(&self.conn, session_id)
+    }
+
+    pub fn load_session_turns_unhydrated(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<Vec<Value>>> {
+        load_session_turns_unhydrated(&self.conn, session_id)
+    }
+
+    pub fn list_backend_session_recovery_index(
+        &self,
+        backend: &str,
+    ) -> anyhow::Result<Vec<SessionRecoveryIndexRow>> {
+        list_backend_session_recovery_index(&self.conn, backend)
+    }
+
+    pub fn load_session_turn_for_recovery(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+    ) -> anyhow::Result<Option<StoredTurnRecord>> {
+        load_session_turn_for_recovery(&self.conn, session_id, turn_seq)
     }
 
     pub fn delete_session(&self, session_id: &str) -> anyhow::Result<DeleteSessionReport> {
