@@ -27,6 +27,7 @@ import {
   resolveSubagentCardState,
 } from "./ConversationMessageRowParts";
 import type { TranscriptMediaAsset } from "./conversationModel";
+import { buildPaneMarkdownWrapPrefix, buildPaneMarkdownWrapScope } from "./conversationPaneModel";
 import { MessageMediaStrip } from "./MediaLightbox";
 import { MessageEditInline } from "./MessageEditInline";
 import { CompactionDivider, EditedFilesSummaryCard, ReconnectingStatusNotice, SubagentCard, ToolCallDetailCard, TurnErrorNotice } from "./MessageItemViews";
@@ -118,7 +119,7 @@ function CommentaryMarkdownEntry({
           onCopyCode={props.onCopyCode}
           renderMermaidBlock={props.renderMermaidBlock}
           onMermaidModeToggle={props.onToggleActivity}
-          wrapScopeKey={entry.id ? `${props.retryOwnerKey ?? ""}::${entry.id}` : undefined}
+          wrapScopeKey={buildPaneMarkdownWrapScope(props.pane, entryTurnId, entry.id)}
         />
       </div>
     </article>
@@ -177,6 +178,7 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         reserveTrailingWorkSlot={item.activityReserveTrailingWorkSlot === true}
         summaryOnly={item.activitySummaryOnly === true}
         paneActive={props.paneActive !== false}
+        wrapScopePrefix={buildPaneMarkdownWrapPrefix(props.pane, item.turnId)}
         historyLoad={item.activityHistoryLoad ?? null}
         anyHistoryLoading={props.anyHistoryLoading === true}
         isLoadingOlder={props.isLoadingOlder === true}

@@ -19,6 +19,7 @@ import {
   playPreparedRecording,
   prepareRecording,
   resolveFixturePath,
+  switchThreadInApp,
 } from "../replay.mjs";
 import { finishExperienceScenarioCli, loadExperienceScenarioCliContext } from "./e21.mjs";
 
@@ -281,8 +282,26 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
   const largeDoc = buildLargeMarkdownDoc();
   const sessionMd = buildSessionConversationMarkdown();
 
+  const dupCodeMd = ["同 item.id 跨轮折行隔离检查：", "", "```text", LONG_CODE_TOP_1, "```"].join("\n");
+
   const baseHistory = [
     ...buildHistory(24),
+    {
+      id: "turn-e29-dup-1",
+      status: "completed",
+      items: [
+        { id: "e29-dup-u-1", type: "userMessage", text: "跨轮同 item.id 隔离验证 1" },
+        { id: "agy-msg-2", type: "agentMessage", status: "completed", phase: "final_answer", text: dupCodeMd },
+      ],
+    },
+    {
+      id: "turn-e29-dup-2",
+      status: "completed",
+      items: [
+        { id: "e29-dup-u-2", type: "userMessage", text: "跨轮同 item.id 隔离验证 2" },
+        { id: "agy-msg-2", type: "agentMessage", status: "completed", phase: "final_answer", text: dupCodeMd },
+      ],
+    },
     {
       id: "turn-e29-history",
       status: "completed",
@@ -301,7 +320,7 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
 
   const app = await openWorkspaceApp({
     assetRoot,
-    history: { [THREAD_ID]: baseHistory },
+    history: { [THREAD_ID]: baseHistory, "th-tools": buildHistory(4, { prefix: "e29tools" }) },
     startThread: THREAD_ID,
     mobile: false,
     desktop: true,
@@ -348,8 +367,37 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       filterNested: true,
     });
 
-    // 2.5) R36-2：顶层与嵌套各开启一块「换行」→ 滚远触发虚拟列表卸载（确认节点不在 DOM）→ 滚回重挂，
-    //      断言两块仍保持 is-wrapped & aria-pressed="true" 且重挂前后行高差 ≤ 1px
+    // 2.4) B1 + Carbon #4：同会话不同 turnId 复用相同 item.id（agy-msg-2）的折行隔离检查：
+    //      分离“节点定位就绪（ready）”与“点击后业务隔离断言（initialIsolationFailures）”，防止当场串台误判为 exit=2（没测到）。
+    const dupTurnSetup = await cdp.eval(`(async () => {
+      const s = window.__ux.scroller();
+      if (!s) return { ready: false, initialIsolationFailures: 0 };
+      const row2 = s.querySelector('[data-turn-id="turn-e29-dup-2"][data-row-id="agy-msg-2"]');
+      const row1 = s.querySelector('[data-turn-id="turn-e29-dup-1"][data-row-id="agy-msg-2"]');
+      if (!row1 || !row2) return { ready: false, initialIsolationFailures: 0 };
+      const blk1 = row1.querySelector(${JSON.stringify(blockSelector)});
+      const blk2 = row2.querySelector(${JSON.stringify(blockSelector)});
+      const btn1 = blk1?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+      const btn2 = blk2?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+      if (!blk1 || !blk2 || !btn1 || !btn2) return { ready: false, initialIsolationFailures: 0 };
+      if (blk1.classList.contains("is-wrapped")) btn1.click();
+      if (!blk2.classList.contains("is-wrapped")) btn2.click();
+      await new Promise(r => setTimeout(r, 120));
+      let initialIsolationFailures = 0;
+      if (!blk2.classList.contains("is-wrapped") || btn2.getAttribute("aria-pressed") !== "true") initialIsolationFailures += 1;
+      if (blk1.classList.contains("is-wrapped") || btn1.getAttribute("aria-pressed") === "true") initialIsolationFailures += 1;
+      return { ready: true, initialIsolationFailures };
+    })()`);
+    let dupTurnIsolationAudit = {
+      ready: Boolean(dupTurnSetup?.ready),
+      isolationFailures: dupTurnSetup?.initialIsolationFailures ?? 0,
+    };
+
+    // 2.5) R36-2 + B1 + Neon P1 + Carbon #4：
+    //      ① 先在 e29-a-1 同时开启顶层与嵌套代码块「换行」；
+    //      ② 先切到另一会话（th-tools，递增 selectionEpoch）再切回主会话，核对热切保持；
+    //      ③ 再在 selectionEpoch 已递增状态下滚到顶部，强制确认 e29-a-1、turn-e29-dup-1、turn-e29-dup-2 三行全部脱离虚拟列表 DOM 后滚回底部重挂，
+    //         同时验证：顶层与嵌套（HtmlBlockView）在 selectionEpoch 自增后重挂仍保持 is-wrapped 且行高差 <= 1px，且 dup-1 未与 dup-2 发生 LRU 撞键串台。
     const beforeUnmount = await cdp.eval(`(async () => {
       const s = window.__ux.scroller();
       const row = s?.querySelector('[data-row-id="e29-a-1"]');
@@ -377,6 +425,66 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       };
     })()`);
 
+    let switchPersistAudit = {
+      ready: Boolean(beforeUnmount?.ready),
+      switched: false,
+      persistenceFailures: 0,
+      rowHeightDiffPx: 999,
+      topHeightDiffPx: 999,
+      nestedHeightDiffPx: 999,
+    };
+    if (beforeUnmount?.ready) {
+      await switchThreadInApp(cdp, "th-tools", 180);
+      await switchThreadInApp(cdp, THREAD_ID, 220);
+      const returnedReady = await waitForPageCondition(
+        cdp,
+        `Boolean(window.__ux?.scroller?.()?.querySelector('[data-row-id="e29-a-1"] ' + ${JSON.stringify(blockSelector)}))`,
+        { timeoutMs: 8000, intervalMs: 30 },
+      )
+        .then(() => true)
+        .catch(() => false);
+      await sleep(150);
+      const afterSwitch = returnedReady
+        ? await cdp.eval(`(() => {
+            const s = window.__ux.scroller();
+            const row = s?.querySelector('[data-row-id="e29-a-1"]');
+            if (!s || !row) return null;
+            const allBlocks = [...row.querySelectorAll(${JSON.stringify(blockSelector)})].filter(
+              el => !el.classList.contains("mermaid-block") && window.__ux.visible(el),
+            );
+            const topBlock = allBlocks.find(el => !el.closest("li, blockquote")) ?? null;
+            const nestedBlock = allBlocks.find(el => Boolean(el.closest("li, blockquote"))) ?? null;
+            const topBtn = topBlock?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+            const nestedBtn = nestedBlock?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+            if (!topBlock || !nestedBlock || !topBtn || !nestedBtn) return null;
+            return {
+              topWrapped: topBlock.classList.contains("is-wrapped") && topBtn.getAttribute("aria-pressed") === "true",
+              nestedWrapped: nestedBlock.classList.contains("is-wrapped") && nestedBtn.getAttribute("aria-pressed") === "true",
+              rowHeightAfter: +row.getBoundingClientRect().height.toFixed(1),
+              topHeightAfter: +topBlock.getBoundingClientRect().height.toFixed(1),
+              nestedHeightAfter: +nestedBlock.getBoundingClientRect().height.toFixed(1),
+            };
+          })()`)
+        : null;
+      if (returnedReady && afterSwitch) {
+        const rowHeightDiffPx = round1(Math.abs(afterSwitch.rowHeightAfter - beforeUnmount.rowHeightBefore));
+        const topHeightDiffPx = round1(Math.abs(afterSwitch.topHeightAfter - beforeUnmount.topHeightBefore));
+        const nestedHeightDiffPx = round1(Math.abs(afterSwitch.nestedHeightAfter - beforeUnmount.nestedHeightBefore));
+        let persistenceFailures = 0;
+        if (!afterSwitch.topWrapped) persistenceFailures += 1;
+        if (!afterSwitch.nestedWrapped) persistenceFailures += 1;
+        if (rowHeightDiffPx > 1 || topHeightDiffPx > 1 || nestedHeightDiffPx > 1) persistenceFailures += 1;
+        switchPersistAudit = {
+          ready: true,
+          switched: true,
+          persistenceFailures,
+          rowHeightDiffPx,
+          topHeightDiffPx,
+          nestedHeightDiffPx,
+        };
+      }
+    }
+
     let unmountPersistAudit = {
       ready: Boolean(beforeUnmount?.ready),
       unmounted: false,
@@ -386,8 +494,8 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       topHeightDiffPx: 999,
       nestedHeightDiffPx: 999,
     };
-    if (beforeUnmount?.ready) {
-      // 先通过真实滚轮手势退出 autoFollow，再连续上滚至顶部触发虚拟列表真正卸载末尾 e29-a-1
+    if (beforeUnmount?.ready && switchPersistAudit.switched) {
+      // 先通过真实滚轮手势退出 autoFollow，再滚至顶部确认 e29-a-1、turn-e29-dup-1、turn-e29-dup-2 三行全部脱离 DOM（Neon P1 + Carbon #4）
       const scrollerBox = await cdp.eval(`(() => {
         const s = window.__ux.scroller();
         if (!s) return null;
@@ -395,33 +503,65 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
         return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
       })()`);
       if (scrollerBox) {
+        // 先大步上滚越过 dup-1/dup-2 避免虚拟列表锚点钉住 turn-e29-dup-1，再置顶并补发顶部滚轮刷新锚点使三行全部脱离 DOM
         for (let step = 0; step < 3; step += 1) {
           await cdp.send("Input.dispatchMouseEvent", {
             type: "mouseWheel",
             x: scrollerBox.x,
             y: scrollerBox.y,
             deltaX: 0,
-            deltaY: -400,
+            deltaY: -4000,
           });
           await sleep(40);
         }
-        await cdp.eval(`(() => {
-          const s = window.__ux.scroller();
-          if (!s) return 0;
-          s.scrollTop = 0;
-          s.dispatchEvent(new Event("scroll"));
-          return 1;
-        })()`);
+        await sleep(80);
+        for (let tries = 0; tries < 5; tries += 1) {
+          await cdp.eval(`(() => {
+            const s = window.__ux.scroller();
+            if (!s) return 0;
+            s.scrollTop = 0;
+            s.dispatchEvent(new Event("scroll"));
+            return 1;
+          })()`);
+          await cdp.send("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: scrollerBox.x,
+            y: scrollerBox.y,
+            deltaX: 0,
+            deltaY: -200,
+          });
+          await sleep(100);
+          const atTop = await cdp.eval(`(() => {
+            const s = window.__ux.scroller();
+            if (!s) return false;
+            return (
+              s.scrollTop <= 2 &&
+              !s.querySelector('[data-row-id="e29-a-1"]') &&
+              !s.querySelector('[data-turn-id="turn-e29-dup-1"][data-row-id="agy-msg-2"]') &&
+              !s.querySelector('[data-turn-id="turn-e29-dup-2"][data-row-id="agy-msg-2"]')
+            );
+          })()`);
+          if (atTop) break;
+        }
       }
-      const unmounted = await waitForPageCondition(cdp, `!window.__ux?.scroller?.()?.querySelector('[data-row-id="e29-a-1"]')`, {
-        timeoutMs: 6000,
-        intervalMs: 30,
-      })
+      const unmounted = await waitForPageCondition(
+        cdp,
+        `(() => {
+          const s = window.__ux?.scroller?.();
+          if (!s) return false;
+          return (
+            !s.querySelector('[data-row-id="e29-a-1"]') &&
+            !s.querySelector('[data-turn-id="turn-e29-dup-1"][data-row-id="agy-msg-2"]') &&
+            !s.querySelector('[data-turn-id="turn-e29-dup-2"][data-row-id="agy-msg-2"]')
+          );
+        })()`,
+        { timeoutMs: 6000, intervalMs: 30 },
+      )
         .then(() => true)
         .catch(() => false);
       await sleep(120);
 
-      // 滚回底部触发虚拟列表重新挂载 e29-a-1
+      // 滚回底部触发虚拟列表重新挂载 e29-a-1 及 dup-1/dup-2
       await cdp.eval(`(() => {
         const btn = document.querySelector(".scroll-to-bottom");
         if (btn instanceof HTMLElement && window.__ux.visible(btn)) {
@@ -436,7 +576,15 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       })()`);
       const remounted = await waitForPageCondition(
         cdp,
-        `Boolean(window.__ux?.scroller?.()?.querySelector('[data-row-id="e29-a-1"] ' + ${JSON.stringify(blockSelector)}))`,
+        `(() => {
+          const s = window.__ux?.scroller?.();
+          if (!s) return false;
+          return Boolean(
+            s.querySelector('[data-row-id="e29-a-1"] ' + ${JSON.stringify(blockSelector)}) &&
+            s.querySelector('[data-turn-id="turn-e29-dup-1"][data-row-id="agy-msg-2"] ' + ${JSON.stringify(blockSelector)}) &&
+            s.querySelector('[data-turn-id="turn-e29-dup-2"][data-row-id="agy-msg-2"] ' + ${JSON.stringify(blockSelector)})
+          );
+        })()`,
         { timeoutMs: 6000, intervalMs: 30 },
       )
         .then(() => true)
@@ -461,15 +609,33 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
             const rowHeightAfter = +row.getBoundingClientRect().height.toFixed(1);
             const topHeightAfter = +topBlock.getBoundingClientRect().height.toFixed(1);
             const nestedHeightAfter = +nestedBlock.getBoundingClientRect().height.toFixed(1);
-            // 还原两块折行态，保持后续用例洁净
+            // B1 + Neon P1：检查三行全部卸载重挂后的同 item.id 跨轮代码块隔离（dup-2 仍折行且 dup-1 未被污染）
+            const dupRow1 = s.querySelector('[data-turn-id="turn-e29-dup-1"][data-row-id="agy-msg-2"]');
+            const dupRow2 = s.querySelector('[data-turn-id="turn-e29-dup-2"][data-row-id="agy-msg-2"]');
+            const dupBlk1 = dupRow1?.querySelector(${JSON.stringify(blockSelector)}) ?? null;
+            const dupBlk2 = dupRow2?.querySelector(${JSON.stringify(blockSelector)}) ?? null;
+            const dupBtn1 = dupBlk1?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+            const dupBtn2 = dupBlk2?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+            let dupIsolationFailures = 0;
+            const dupReady = Boolean(dupBlk1 && dupBlk2 && dupBtn1 && dupBtn2);
+            if (dupReady) {
+              if (!dupBlk2.classList.contains("is-wrapped") || dupBtn2.getAttribute("aria-pressed") !== "true") dupIsolationFailures += 1;
+              if (dupBlk1.classList.contains("is-wrapped") || dupBtn1.getAttribute("aria-pressed") === "true") dupIsolationFailures += 1;
+              if (dupBlk2.classList.contains("is-wrapped")) dupBtn2.click();
+              if (dupBlk1.classList.contains("is-wrapped")) dupBtn1.click();
+            }
             if (topBlock.classList.contains("is-wrapped")) topBtn.click();
             if (nestedBlock.classList.contains("is-wrapped")) nestedBtn.click();
             await new Promise(r => setTimeout(r, 80));
-            return { topWrapped, nestedWrapped, rowHeightAfter, topHeightAfter, nestedHeightAfter };
+            return { topWrapped, nestedWrapped, rowHeightAfter, topHeightAfter, nestedHeightAfter, dupReady, dupIsolationFailures };
           })()`)
         : null;
 
       if (unmounted && remounted && afterRemount) {
+        dupTurnIsolationAudit = {
+          ready: Boolean(dupTurnSetup?.ready && afterRemount.dupReady),
+          isolationFailures: (dupTurnSetup?.initialIsolationFailures ?? 0) + afterRemount.dupIsolationFailures,
+        };
         const rowHeightDiffPx = round1(Math.abs(afterRemount.rowHeightAfter - beforeUnmount.rowHeightBefore));
         const topHeightDiffPx = round1(Math.abs(afterRemount.topHeightAfter - beforeUnmount.topHeightBefore));
         const nestedHeightDiffPx = round1(Math.abs(afterRemount.nestedHeightAfter - beforeUnmount.nestedHeightBefore));
@@ -615,9 +781,12 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
     if (topAudit.found < 2) reasons.push(`主会话顶层非 Mermaid 代码块仅找到 ${topAudit.found} 个（要求 ≥ 2，选择器=${blockSelector}）`);
     if (nestedAudit.found < 2) reasons.push(`主会话列表/引用嵌套代码块仅找到 ${nestedAudit.found} 个（要求 ≥ 2，选择器=${blockSelector}）`);
     if (topAudit.found >= 2 && nestedAudit.found >= 2 && topAudit.missingWrap === 0 && nestedAudit.missingWrap === 0) {
+      if (!dupTurnIsolationAudit?.ready) reasons.push("未能同时定位同 item.id（agy-msg-2）的跨轮代码块用于隔离验证");
       if (!unmountPersistAudit.ready) reasons.push("虚拟列表卸载重挂前未能同时开启顶层与嵌套代码块折行");
-      else if (!unmountPersistAudit.unmounted) reasons.push("滚至顶部后目标行 e29-a-1 未从虚拟列表 DOM 卸载，无法验证重挂折行保持");
-      else if (!unmountPersistAudit.remounted) reasons.push("滚回底部后目标行 e29-a-1 未重新挂载");
+      else if (!switchPersistAudit.switched) reasons.push("切到 th-tools 再切回主会话后未能重新定位目标行 e29-a-1");
+      else if (!unmountPersistAudit.unmounted)
+        reasons.push("滚至顶部后目标行 e29-a-1 / turn-e29-dup-1 / turn-e29-dup-2 未全部从虚拟列表 DOM 卸载，无法验证重挂折行保持与跨轮隔离");
+      else if (!unmountPersistAudit.remounted) reasons.push("滚回底部后目标行 e29-a-1 / turn-e29-dup-1 / turn-e29-dup-2 未全部重新挂载");
     }
     if (smallMdAudit.found < 2) reasons.push(`普通 MD 文档预览代码块仅找到 ${smallMdAudit.found} 个（要求 ≥ 2，选择器=${blockSelector}）`);
     if (largeMdAudit.found < 2) reasons.push(`>32KB 大 MD 文档预览代码块仅找到 ${largeMdAudit.found} 个（要求 ≥ 2，选择器=${blockSelector}）`);
@@ -630,7 +799,9 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
       nestedAudit.isolationFailures +
       smallMdAudit.isolationFailures +
       largeMdAudit.isolationFailures +
-      unmountPersistAudit.persistenceFailures;
+      (dupTurnIsolationAudit?.isolationFailures ?? 0) +
+      unmountPersistAudit.persistenceFailures +
+      switchPersistAudit.persistenceFailures;
     const copyMismatches = topAudit.copyMismatches + nestedAudit.copyMismatches + smallMdAudit.copyMismatches + largeMdAudit.copyMismatches;
     const shrinkBlankPx = round1(streamShrinkAudit.shrinkBlankPx ?? 0);
 
@@ -669,12 +840,17 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
           streamShrankPx: streamShrinkAudit.shrankPx,
           unmountPersistUnmounted: unmountPersistAudit.unmounted,
           unmountPersistRemounted: unmountPersistAudit.remounted,
+          dupTurnIsolationReady: Boolean(dupTurnIsolationAudit?.ready),
+          switchPersistSwitched: switchPersistAudit.switched,
         },
         value: {
           missingWrapButtons,
           wrapIsolationFailures,
+          dupTurnIsolationFailures: dupTurnIsolationAudit?.isolationFailures ?? 0,
           unmountPersistFailures: unmountPersistAudit.persistenceFailures,
           unmountRowHeightDiffPx: unmountPersistAudit.rowHeightDiffPx,
+          switchPersistFailures: switchPersistAudit.persistenceFailures,
+          switchRowHeightDiffPx: switchPersistAudit.rowHeightDiffPx,
           copyMismatches,
           shrinkBlankPx,
         },
@@ -685,7 +861,7 @@ export async function runE29({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, li
           shrinkBlankPx: limShrink,
         },
         summary:
-          `缺换行按钮 ${missingWrapButtons}、隔离/重挂失败 ${wrapIsolationFailures}（重挂行高差 ${unmountPersistAudit.rowHeightDiffPx}px）、复制不符 ${copyMismatches}、流式关折行多出空白 ${shrinkBlankPx}px` +
+          `缺换行按钮 ${missingWrapButtons}、隔离/重挂/切回失败 ${wrapIsolationFailures}（重挂差 ${unmountPersistAudit.rowHeightDiffPx}px / 切回差 ${switchPersistAudit.rowHeightDiffPx}px）、复制不符 ${copyMismatches}、流式关折行多出空白 ${shrinkBlankPx}px` +
           `（上限 ${limMissing}/${limIsolation}/${limCopy}/${limShrink}px）`,
         rerunCmd: "npm run experience:check -- --only E29",
       }),

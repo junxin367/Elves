@@ -2895,7 +2895,7 @@ function useTranscriptSessionEffects({
         pendingRestoreRef.current = null;
         reactivatedRestorePendingRef.current = false;
         anchorExecutor.syncBaseline();
-      } else {
+      } else if ((savedItemSizesRef.current?.size ?? 0) > 0) {
         reactivatedRestorePendingRef.current = true;
       }
       return;

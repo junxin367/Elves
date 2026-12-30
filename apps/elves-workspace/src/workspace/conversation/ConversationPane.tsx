@@ -29,6 +29,7 @@ import {
 import { formatReasoningEffortLabel } from "./conversationModel";
 import {
   bindConversationPaneFocusTracking,
+  buildPaneMarkdownWrapScope,
   detachAutoFollowBeforeScrollNavigate,
   executeCopyTranscriptItem,
   handleConversationPaneNativeCopy,
@@ -204,7 +205,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
           onMermaidModeToggle={rowProps.onToggleActivity}
-          wrapScopeKey={item.id ? `${rowProps.retryOwnerKey ?? ""}::${item.id}` : undefined}
+          wrapScopeKey={buildPaneMarkdownWrapScope(rowProps.pane, item.turnId, item.id)}
         />
       ) : null}
       {isUser ? <MessageVersionPager item={item} onSwitchMessageEditVersion={rowProps.onSwitchMessageEditVersion} /> : null}

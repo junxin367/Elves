@@ -657,3 +657,22 @@ export function filterVisibleTranscriptItems(items: readonly TranscriptItem[], b
     retryChainSummary.suppressedErrorItemIds.size > 0 ? confirmed.filter(item => !retryChainSummary.suppressedErrorItemIds.has(item.id)) : confirmed;
   return { visibleItems, retryChainSummary };
 }
+
+/**
+ * 阶段 3.6 补修（B1 / OPT-047）：为会话消息生成脱离 selectionEpoch 的稳定折行作用域键：
+ * - 按 paneId + threadId + turnId + itemId 隔离 main/side/subagent 三类面板与同 itemId 跨轮（如 AGY 复用 agy-msg-2）；
+ * - 切会话返回（selectionEpoch 自增）不改变键名，防止代码块折行态被冲掉；
+ * - 无 threadId 或 itemId（如裸单测）返回 undefined，不污染全局 LRU。
+ */
+export function buildPaneMarkdownWrapPrefix(pane: { readonly paneId: string; readonly threadId: string | null }, turnId?: string | null): string | undefined {
+  return pane.threadId ? `pane:${pane.paneId}:${pane.threadId}::${turnId ?? ""}` : undefined;
+}
+
+export function buildPaneMarkdownWrapScope(
+  pane: { readonly paneId: string; readonly threadId: string | null },
+  turnId?: string | null,
+  itemId?: string | null,
+): string | undefined {
+  const prefix = buildPaneMarkdownWrapPrefix(pane, turnId);
+  return prefix && itemId ? `${prefix}::${itemId}` : undefined;
+}

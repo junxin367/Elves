@@ -357,6 +357,8 @@ export interface ActivityGroupProps {
   readonly summaryOnly?: boolean;
   /** 所属会话面板当前是否前台可见；供展开态流式思考透传给平滑出字，后台隐藏槽自动停跑 */
   readonly paneActive?: boolean;
+  /** 阶段 3.6 补修（B1）：含面板/会话/轮次的折行作用域前缀，供第 3 层步骤内代码块跨会话隔离 */
+  readonly wrapScopePrefix?: string;
   readonly historyLoad?: ActivityHistoryLoadMeta | null;
   readonly anyHistoryLoading?: boolean;
   readonly isLoadingOlder?: boolean;

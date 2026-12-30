@@ -398,6 +398,7 @@ export function ActivityGroup({
   reserveTrailingWorkSlot = false,
   summaryOnly = false,
   paneActive = true,
+  wrapScopePrefix,
   historyLoad = null,
   anyHistoryLoading = false,
   isLoadingOlder = false,
@@ -492,6 +493,7 @@ export function ActivityGroup({
     onHydrateToolOutput,
     onOpenMediaImage,
     paneActive,
+    wrapScopePrefix,
     onToggleStep: detailToggleHandler,
   };
   const firstCommandGroupIdx = renderBlocks.findIndex(block => block.kind === "command-group");

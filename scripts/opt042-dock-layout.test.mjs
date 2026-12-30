@@ -525,18 +525,19 @@ test("阶段 3.5+3.6 联合返工（R35-1 / S35-1）：scrollTranscriptElementIn
   const convPaneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
   assert.match(convPaneSrc, /usePaneDockOverlaySync\(\{[\s\S]{0,260}sessionKey,/, "R35-1：ConversationPane 必须向 usePaneDockOverlaySync 传入 sessionKey");
 
-  // 验收加固（Carbon #4 / Neon P4）：超 K=4 驱逐重挂回草稿变短的离底会话时，若 applyDetachedScrollRestore 首次未 settle，
-  // 须置 reactivatedRestorePendingRef.current = true 供同帧 reconcileTranscriptDockChange 清理残留 pendingRestoreRef，且依赖数组须列入 reactivatedRestorePendingRef。
+  // 验收加固（Carbon #4 / Neon P4）+ 阶段 3.6 补修（B4）：超 K=4 驱逐重挂回草稿变短的离底会话时，仅在已缓存真实 itemSizes
+  //（(savedItemSizesRef.current?.size ?? 0) > 0）且首帧未 settle 时置 reactivatedRestorePendingRef.current = true，
+  // 既让同帧 reconcileTranscriptDockChange 清理残留 pendingRestoreRef，又避免无 itemSizes 外部初始快照首帧被提前误清。
   const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
   const sessionEffectsStart = vtSrc.indexOf("function useTranscriptSessionEffects(");
   assert.ok(sessionEffectsStart > 0, "VirtualizedTranscript.tsx 必须定义 useTranscriptSessionEffects");
   const sessionEffectsSlice = vtSrc.slice(sessionEffectsStart, sessionEffectsStart + 5600);
   assert.equal(
-    /if\s*\(settled\)\s*\{\s*pendingRestoreRef\.current\s*=\s*null;\s*reactivatedRestorePendingRef\.current\s*=\s*false;\s*anchorExecutor\.syncBaseline\(\);\s*\}\s*else\s*\{\s*reactivatedRestorePendingRef\.current\s*=\s*true;\s*\}/.test(
+    /if\s*\(settled\)\s*\{\s*pendingRestoreRef\.current\s*=\s*null;\s*reactivatedRestorePendingRef\.current\s*=\s*false;\s*anchorExecutor\.syncBaseline\(\);\s*\}\s*else\s+if\s*\(\(savedItemSizesRef\.current\?\.size\s*\?\?\s*0\)\s*>\s*0\)\s*\{\s*reactivatedRestorePendingRef\.current\s*=\s*true;\s*\}/.test(
       sessionEffectsSlice,
     ),
     true,
-    "Carbon #4：驱逐重挂或 sessionChanged 后若首帧未 settle，须标记 reactivatedRestorePendingRef=true 交由同帧 dock reconciler 清理残留 pendingRestoreRef",
+    "B4：仅当 (savedItemSizesRef.current?.size ?? 0) > 0 且首帧未 settle 时才标记 reactivatedRestorePendingRef=true，保护无 itemSizes 冷快照",
   );
   const restorePos = sessionEffectsSlice.indexOf("applyDetachedScrollRestore");
   assert.ok(restorePos > 0, "useTranscriptSessionEffects 必须调用 applyDetachedScrollRestore");
@@ -544,9 +545,9 @@ test("阶段 3.5+3.6 联合返工（R35-1 / S35-1）：scrollTranscriptElementIn
   assert.ok(depsStart > 0, "useTranscriptSessionEffects 必须有会话恢复 useLayoutEffect 依赖数组");
   const depsSlice = sessionEffectsSlice.slice(depsStart, depsStart + 600);
   assert.equal(
-    depsSlice.includes("reactivatedRestorePendingRef"),
+    depsSlice.includes("reactivatedRestorePendingRef") && depsSlice.includes("savedItemSizesRef"),
     true,
-    "Neon P4：useTranscriptSessionEffects 的 useLayoutEffect 依赖数组须包含 reactivatedRestorePendingRef",
+    "Neon P4 / B4：useTranscriptSessionEffects 的 useLayoutEffect 依赖数组须同时包含 reactivatedRestorePendingRef 与 savedItemSizesRef",
   );
 
   // R35-2 实测根修回归：流式拆包/虚拟行卸载导致 touchend 丢失时，点击“回到底部”恢复跟随（!prevAutoFollow && nextState.autoFollow）

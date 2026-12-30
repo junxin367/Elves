@@ -574,8 +574,8 @@ function sanitizeStoredTurnValue(v) {
 }
 
 const STORED_PIPE_TABLE_RE = /\|[^\n]*\|.*\n[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)/;
-const STORED_ITEM_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "completedAtMs"];
-const STORED_META_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "completedAtMs"];
+const STORED_ITEM_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "toolResultAtMs", "completedAtMs"];
+const STORED_META_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "toolResultAtMs", "completedAtMs"];
 const STORED_ISO_OR_MS_KEYS = ["startedAt", "completedAt", "createdAt"];
 
 function parseStoredEpochMs(value) {
@@ -607,16 +607,12 @@ function shiftStoredField(obj, key, deltaMs, { preserveIsoString = false } = {})
 }
 
 function extractStoredTurnBounds(turn, items) {
-  let origStartMs =
-    parseStoredEpochMs(turn?.turnStartedAtMs) ??
-    parseStoredEpochMs(turn?.startedAtMs) ??
-    parseStoredEpochMs(turn?.startedAt) ??
-    parseStoredEpochMs(turn?.createdAtMs) ??
-    parseStoredEpochMs(turn?.createdAt);
+  // B3：顶层优先仅取明确执行起点，不把排队入库时的 turn.createdAtMs/createdAt 排在首个非 userMessage 执行条目之前。
+  let origStartMs = parseStoredEpochMs(turn?.turnStartedAtMs) ?? parseStoredEpochMs(turn?.startedAtMs) ?? parseStoredEpochMs(turn?.startedAt);
   let origEndMs = parseStoredEpochMs(turn?.turnCompletedAtMs) ?? parseStoredEpochMs(turn?.completedAtMs) ?? parseStoredEpochMs(turn?.completedAt);
 
-  // S36-1：若 turn 顶层缺执行起点，优先取首个非 userMessage 执行条目时间作 origStartMs，
-  // 防止排队提前发出的 userMessage.sentAtMs 拉低起点、把后续波次工具平移到未来导致秒表卡 0 秒。
+  // S36-1 / B3：若 turn 顶层缺明确执行起点，优先取首个非 userMessage 执行条目时间作 origStartMs，
+  // 防止排队提前发出的 turn.createdAtMs / userMessage.sentAtMs 拉低起点、把后续波次工具平移到未来导致秒表卡 0 秒。
   let firstNonUserStartMs = null;
   let firstAnyStartMs = null;
   for (const item of items) {
@@ -636,7 +632,7 @@ function extractStoredTurnBounds(turn, items) {
     }
   }
   if (origStartMs === null) {
-    origStartMs = firstNonUserStartMs ?? firstAnyStartMs;
+    origStartMs = firstNonUserStartMs ?? parseStoredEpochMs(turn?.createdAtMs) ?? parseStoredEpochMs(turn?.createdAt) ?? firstAnyStartMs;
   }
   return { origStartMs, origEndMs };
 }
@@ -665,6 +661,21 @@ function clampStreamingItemTimestamps(item, maxTsMs) {
     copy.messageMetadata = metaCopy;
   }
   return copy;
+}
+
+function stripRunningCompletionTimestamps(item) {
+  if (!item || typeof item !== "object") return item;
+  delete item.completedAtMs;
+  delete item.completedAt;
+  delete item.toolResultAtMs;
+  if (item.messageMetadata && typeof item.messageMetadata === "object") {
+    const metaCopy = { ...item.messageMetadata };
+    delete metaCopy.completedAtMs;
+    delete metaCopy.completedAt;
+    delete metaCopy.toolResultAtMs;
+    item.messageMetadata = metaCopy;
+  }
+  return item;
 }
 
 function rebaseStoredItem(item, deltaMs) {
@@ -725,15 +736,18 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
       for (let c = 1; c <= chunks; c += 1) {
         cursorMs += stepMs;
         const sliceLen = c === chunks ? fullText.length : Math.max(1, Math.round((fullText.length * c) / chunks));
-        let streamingItem = {
-          ...item,
-          type: "agentMessage",
-          status: c < chunks ? "inProgress" : item.status || "completed",
-          text: fullText.slice(0, sliceLen),
-        };
+        // B3：流式循环内全部非 userMessage 帧（含 c === chunks 波次完成帧）统一对发出副本夹紧未来时间戳，严禁改动原 items 数组。
+        const streamingItem = clampStreamingItemTimestamps(
+          {
+            ...item,
+            type: "agentMessage",
+            status: c < chunks ? "inProgress" : item.status || "completed",
+            text: fullText.slice(0, sliceLen),
+          },
+          baseStartMs + cursorMs,
+        );
         if (c < chunks) {
-          streamingItem = clampStreamingItemTimestamps(streamingItem, baseStartMs + cursorMs);
-          delete streamingItem.completedAtMs;
+          stripRunningCompletionTimestamps(streamingItem);
           delete streamingItem.sentAtMs;
           if (backend !== "codex") {
             delete streamingItem.phase;
@@ -748,11 +762,11 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
       }
       continue;
     }
-    const runningCopy = clampStreamingItemTimestamps({ ...item, status: "inProgress" }, baseStartMs + cursorMs);
-    delete runningCopy.completedAtMs;
+    const runningCopy = stripRunningCompletionTimestamps(clampStreamingItemTimestamps({ ...item, status: "inProgress" }, baseStartMs + cursorMs));
     events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: runningCopy } }]);
     cursorMs += 90;
-    events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: { ...item, status: item.status || "completed" } } }]);
+    const completedCopy = clampStreamingItemTimestamps({ ...item, status: item.status || "completed" }, baseStartMs + cursorMs);
+    events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: completedCopy } }]);
   }
 
   cursorMs += 160;

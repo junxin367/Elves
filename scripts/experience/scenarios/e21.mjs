@@ -145,12 +145,18 @@ export function buildE21SampleRowFnSource(tableSelector = ".table-scroll") {
           const curColWidths = [...curEl.querySelectorAll("thead th")].map(th => +th.getBoundingClientRect().width.toFixed(1));
           const containerW = curEl.clientWidth || curEl.getBoundingClientRect().width || 0;
           const tableW = rawTableNode ? rawTableNode.getBoundingClientRect().width : 0;
+          const activeTrNode = rawTableNode?.querySelector('tbody tr[data-table-active-row="true"]') ?? null;
+          const activeTds = activeTrNode ? activeTrNode.querySelectorAll("td") : null;
+          const activeRowTrailingFilled = Boolean(activeTds && activeTds.length > 0 && (activeTds[activeTds.length - 1].textContent || "").trim().length > 0);
           tables.push({
             bodyRows: bodyRows.length,
             colWidths: curColWidths,
             hasColLock: Boolean(rawTableNode?.querySelector("colgroup[data-stream-col-lock]")),
-            hasActiveRow: Boolean(rawTableNode?.querySelector('tbody tr[data-table-active-row="true"]')),
+            hasActiveRow: Boolean(activeTrNode),
+            activeRowTrailingFilled,
             widthRatio: containerW > 0 ? +(tableW / containerW).toFixed(3) : 0,
+            tableWidth: +tableW.toFixed(2),
+            containerWidth: +containerW.toFixed(2),
           });
           if (ti === 0) {
             colWidths = curColWidths;
@@ -345,35 +351,95 @@ export function analyzeE21Frames(frames) {
     }
   }
 
-  const trackTableCols = (tableIdx, bodyRows, curWidths, hasActiveRow) => {
+  const everLockedByTable = new Map();
+  const trackTableCols = (
+    tableIdx,
+    bodyRows,
+    curWidths,
+    hasActiveRow,
+    activeRowTrailingFilled = false,
+    tableWidth = 0,
+    containerWidth = 0,
+    hasColLock = true,
+  ) => {
     if (hasActiveRow === false) {
       tableTrackers.delete(tableIdx);
       return;
     }
     if (!(bodyRows >= 2 && Array.isArray(curWidths) && curWidths.length >= 2)) return;
+    if (hasColLock === false && everLockedByTable.get(tableIdx) === true) {
+      activeRowColReversals += 1;
+    }
     let st = tableTrackers.get(tableIdx);
     if (!st || bodyRows !== st.trackedRowCount || st.maxColWidths.length !== curWidths.length) {
       tableTrackers.set(tableIdx, {
         trackedRowCount: bodyRows,
+        minColWidths: [...curWidths],
         maxColWidths: [...curWidths],
+        rebalanceBaseWidths: [...curWidths],
+        dirs: curWidths.map(() => 0),
+        fullRowRebalanceCount: 0,
       });
       return;
     }
     activeRowFrames += 1;
-    // 验收修复（Carbon #2）：活跃行期间各列宽必须单调不减（Δ >= 0），同时拦截单向列宽缩窄（cur < max - 1.5px）与往返拉锯，防漏报。
+    // 阶段 3.6 补修（B2 用户选定方案 A + Carbon #2 + Neon P2）：
+    // - 必须持有列宽锁（hasColLock === true）且已满宽且全列已填满时，才允许最多 1 次容器内单向终态重平衡；
+    // - 全程使用极值基准 minColWidths / maxColWidths 与阈值基准 rebalanceBaseWidths（严禁逐帧滑动覆写），
+    //   100% 拦住每帧 <= 1.5px 慢漂移累积涨缩、先慢涨后暴缩往返拉锯、多次缩列及活跃行非法拆锁。
+    const isFullWidthInContainer = containerWidth > 0 && tableWidth >= containerWidth - 2 && tableWidth <= containerWidth + 2;
+    const allowFullWidthRebalance = hasColLock === true && activeRowTrailingFilled === true && isFullWidthInContainer;
+    if (!allowFullWidthRebalance) {
+      for (let c = 0; c < curWidths.length; c += 1) {
+        const cur = curWidths[c];
+        if (cur < st.maxColWidths[c] - 1.5) {
+          activeRowColReversals += 1;
+          st.maxColWidths[c] = cur;
+          st.rebalanceBaseWidths[c] = cur;
+        }
+        if (cur > st.maxColWidths[c]) st.maxColWidths[c] = cur;
+        if (cur < st.minColWidths[c]) st.minColWidths[c] = cur;
+        if (cur > st.minColWidths[c] + 1.5) st.dirs[c] = 1;
+      }
+      return;
+    }
+
+    let frameHasShrink = false;
     for (let c = 0; c < curWidths.length; c += 1) {
       const cur = curWidths[c];
-      const maxW = st.maxColWidths[c];
-      if (cur > maxW) {
-        st.maxColWidths[c] = cur;
-      } else if (cur < maxW - 1.5) {
+      if (st.dirs[c] === 1 && cur < st.maxColWidths[c] - 1.5) {
         activeRowColReversals += 1;
+        st.dirs[c] = -1;
+        st.minColWidths[c] = cur;
+        st.rebalanceBaseWidths[c] = cur;
+      } else if (st.dirs[c] === -1 && cur > st.minColWidths[c] + 1.5) {
+        activeRowColReversals += 1;
+        st.dirs[c] = 1;
         st.maxColWidths[c] = cur;
+      } else if (cur < st.rebalanceBaseWidths[c] - 1.5) {
+        frameHasShrink = true;
+        st.dirs[c] = -1;
+        st.rebalanceBaseWidths[c] = cur;
+      } else if (cur > st.minColWidths[c] + 1.5 && st.dirs[c] === 0) {
+        st.dirs[c] = 1;
+      }
+      if (cur < st.minColWidths[c]) st.minColWidths[c] = cur;
+      if (cur > st.maxColWidths[c]) st.maxColWidths[c] = cur;
+    }
+    if (frameHasShrink) {
+      st.fullRowRebalanceCount += 1;
+      if (st.fullRowRebalanceCount > 1) {
+        activeRowColReversals += 1;
       }
     }
   };
 
   const firstCommittedRatioByTable = new Map();
+  // 阶段 3.6 补修（B2 + Carbon #3）：跨行持续追踪锁宽期超容器峰值及溢出/回缩次数，并在循环结束后结合任意未锁帧（含首行提交前与拆锁终态）回溯判定是否为可折行表，
+  // 彻底堵死“首行换行提交与第 2 行超容器撑宽落在同一采样帧”导致的漏报。
+  const isWrappableTableByTable = new Map();
+  const peakLockedTableWidthByTable = new Map();
+  const pendingOverflowReversalsByTable = new Map();
 
   for (let i = 0; i < samples.length; i += 1) {
     const s = samples[i];
@@ -417,18 +483,39 @@ export function analyzeE21Frames(frames) {
       if (Array.isArray(s.tables) && s.tables.length > 0) {
         for (let ti = 0; ti < s.tables.length; ti += 1) {
           const t = s.tables[ti];
-          trackTableCols(ti, t.bodyRows, t.colWidths, t.hasActiveRow);
+          if (t.hasColLock === true) everLockedByTable.set(ti, true);
+          trackTableCols(ti, t.bodyRows, t.colWidths, t.hasActiveRow, t.activeRowTrailingFilled, t.tableWidth, t.containerWidth, t.hasColLock);
           // 仅在已进入第 2 行或第 1 行已挂锁（首行已提交）时采样该表的首行占比基准，避免把表头或首行半截宽误当提交宽
-          if ((t.bodyRows >= 2 || (t.bodyRows === 1 && t.hasColLock)) && !firstCommittedRatioByTable.has(ti) && t.widthRatio > 0) {
-            firstCommittedRatioByTable.set(ti, t.widthRatio);
-            if (t.widthRatio >= 0.65 && t.widthRatio <= 0.95) {
+          const effectiveWidthRatio =
+            t.widthRatio > 0 ? t.widthRatio : t.containerWidth > 0 && t.tableWidth > 0 ? +(t.tableWidth / t.containerWidth).toFixed(3) : 0;
+          if ((t.bodyRows >= 2 || (t.bodyRows === 1 && t.hasColLock)) && !firstCommittedRatioByTable.has(ti) && effectiveWidthRatio > 0) {
+            firstCommittedRatioByTable.set(ti, effectiveWidthRatio);
+            if (effectiveWidthRatio >= 0.65 && effectiveWidthRatio <= 0.95) {
               sawMidWidthTable = true;
-              if (midWidthFirstRatio === null) midWidthFirstRatio = t.widthRatio;
+              if (midWidthFirstRatio === null) midWidthFirstRatio = effectiveWidthRatio;
+            }
+          }
+          if (effectiveWidthRatio > 0 && effectiveWidthRatio <= 1.01 && (t.hasColLock === false || firstCommittedRatioByTable.get(ti) <= 1.01)) {
+            isWrappableTableByTable.set(ti, true);
+          }
+          // B2 + Carbon #3：无条件采集锁宽期超容器溢出与跨行/拆锁峰值回缩事件，循环结束后按 isWrappableTableByTable 统一合算。
+          if (t.containerWidth > 0 && t.tableWidth > 0) {
+            const prevPeak = peakLockedTableWidthByTable.get(ti) ?? 0;
+            if (t.hasColLock === true) {
+              if (t.tableWidth > prevPeak) peakLockedTableWidthByTable.set(ti, t.tableWidth);
+              if (t.tableWidth > t.containerWidth + 2) {
+                pendingOverflowReversalsByTable.set(ti, (pendingOverflowReversalsByTable.get(ti) ?? 0) + 1);
+              }
+            }
+            const curPeak = peakLockedTableWidthByTable.get(ti) ?? 0;
+            if (curPeak > t.containerWidth + 2 && t.tableWidth < curPeak - 2) {
+              pendingOverflowReversalsByTable.set(ti, (pendingOverflowReversalsByTable.get(ti) ?? 0) + 1);
+              peakLockedTableWidthByTable.set(ti, t.tableWidth);
             }
           }
           // 仅在当前表真实存在流式活跃行（hasActiveRow === true）且已进入第 2+ 行活跃吐字时核验必须已挂载列宽锁，避免把已冻结拆锁的表误计未锁
           if (t.hasActiveRow && t.bodyRows >= 2) {
-            const firstRatio = firstCommittedRatioByTable.get(ti) ?? t.widthRatio;
+            const firstRatio = firstCommittedRatioByTable.get(ti) ?? effectiveWidthRatio;
             if (firstRatio >= 0.65 && firstRatio <= 0.95 && !t.hasColLock) {
               midBandUnlockedFrames += 1;
             }
@@ -440,6 +527,11 @@ export function analyzeE21Frames(frames) {
     } else if (sawTable) {
       tableDisappearedFrames += 1;
       tableJumpCount += 1;
+    }
+  }
+  for (const [ti, count] of pendingOverflowReversalsByTable.entries()) {
+    if (isWrappableTableByTable.get(ti) === true) {
+      activeRowColReversals += count;
     }
   }
 

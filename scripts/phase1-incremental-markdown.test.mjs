@@ -4839,6 +4839,7 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
     };
   };
   let curTableWidth = 600; // 75% of 800px container
+  let curTableHeight = 140;
   let curColWidths = [100, 260, 140, 100];
   let activeRowHeight = 36;
   let installedColGroup = null;
@@ -4892,6 +4893,7 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
     },
     getBoundingClientRect: () => ({
       width: installedColGroup ? Number.parseFloat(tableStyle.getPropertyValue("width")) : curTableWidth,
+      height: curTableHeight,
     }),
     setAttribute(k, v) {
       attrs.set(k, v);
@@ -4916,8 +4918,10 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
     const totalW = updatedCols.reduce((a, b) => a + b, 0);
     assert.ok(totalW <= 800.1, `R36-1：单调扩宽后总宽不得超过容器 800px，实测 ${totalW}`);
 
-    // 验收复验（Carbon #1 / Neon P3）：已满宽表（prev.tableWidth === containerWidth）在活跃行末列填满且折行（lockedHeight > 44 && autoHeight < lockedHeight - 1）时，
-    // 仍必须严格遵守活跃行期间任意列宽 Δ >= 0 绝不缩小，不得用非单调 auto 自然宽覆盖旧锁宽把前序已锁定列压窄。
+    // 阶段 3.6 补修（B2 用户选定方案 A）：
+    // 1) 已满宽表（800 === container.clientWidth）在半行空列期（trailingCellFilled=false）必须直接保持原列锁且不超容器；
+    // 2) 全列已填满（trailingCellFilled=true）但解锁后整表总高未变矮时，同样保持原列锁不扰动；
+    // 3) 全列已填满且解锁后活跃行与整表总高均确实变矮时，在容器宽内重平衡为自然列宽 [120, 220, 240, 220]，严禁撑超 containerWidth 800px。
     tableLockMod.unlockStreamingTableColumns(table);
     curColWidths = [120, 360, 220, 100];
     curTableWidth = 800;
@@ -4927,14 +4931,94 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
     let heightCalls = 0;
     activeTr.getBoundingClientRect = () => {
       heightCalls += 1;
-      return { height: heightCalls === 1 ? 72 : 36 };
+      return { height: heightCalls % 2 === 1 ? 72 : 36 };
+    };
+    table.getBoundingClientRect = () => ({
+      width: installedColGroup ? Number.parseFloat(tableStyle.getPropertyValue("width")) : curTableWidth,
+      height: curTableHeight,
+    });
+
+    // (1) 半行空列（trailingCellFilled=false）：严禁缩列且严禁超容器
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, false);
+    assert.deepEqual(
+      installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width"))),
+      [120, 360, 220, 100],
+      "B2 方案 A：已满宽表半行空列期各列宽必须保持不变",
+    );
+    assert.equal(Number.parseFloat(tableStyle.getPropertyValue("width")) <= 800.1, true, "B2 方案 A：半行空列期总表宽不得超 800px");
+
+    let removeCalls = 0;
+    const mkColGroup = () => {
+      const children = [];
+      const elAttrs = new Map();
+      return {
+        tagName: "COLGROUP",
+        style: makeStyle(),
+        children,
+        setAttribute(k, v) {
+          elAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return elAttrs.get(k) ?? null;
+        },
+        appendChild(child) {
+          children.push(child);
+          return child;
+        },
+        remove() {
+          removeCalls += 1;
+          if (installedColGroup === this) installedColGroup = null;
+        },
+      };
+    };
+    const prevCreate = globalThis.document.createElement;
+    globalThis.document.createElement = tag => (String(tag).toLowerCase() === "colgroup" ? mkColGroup() : prevCreate(tag));
+
+    // (2) 全列填满但整表高度不降（lockedTableHeight === autoTableHeight = 251.5）：不扰动原锁宽，且同高下一帧零冗余拆装重排（Carbon #1 / Neon P5）
+    curTableHeight = 251.5;
+    heightCalls = 0;
+    removeCalls = 0;
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, true);
+    assert.deepEqual(
+      installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width"))),
+      [120, 360, 220, 100],
+      "B2 方案 A：整表高度未变矮时不得扰动满宽列锁",
+    );
+    assert.equal(Number.parseFloat(tableStyle.getPropertyValue("width")) <= 800.1, true, "B2 方案 A：总表宽不得超 800px");
+    const removesAfterFirstProbe = removeCalls;
+    heightCalls = 0;
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, true);
+    assert.equal(removeCalls, removesAfterFirstProbe, "Carbon #1 / Neon P5：同活跃行同高下重复调用不得再次拆装 colgroup 触发同步重排");
+
+    // (3) 全列填满且活跃行与整表总高均变矮（271 -> 251.5）：在容器 800px 内一次性重平衡，绝不撑超 800px，且同活跃行最多重平衡 1 次（Carbon #1）
+    const activeTrRebalance = {
+      style: makeStyle(),
+      getBoundingClientRect: () => ({ height: installedColGroup ? 72 : 36 }),
+    };
+    tbody.querySelector = sel => (sel.includes("data-table-active-row") ? activeTrRebalance : null);
+    table.getBoundingClientRect = () => {
+      const locked = Boolean(installedColGroup);
+      return {
+        width: locked ? Number.parseFloat(tableStyle.getPropertyValue("width")) : curTableWidth,
+        height: locked ? 271 : 251.5,
+      };
     };
     tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, true);
     const fullWidthCols = installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width")));
-    assert.ok(fullWidthCols[1] >= 360, `Carbon #1：已满宽表活跃行期间第 2 列绝不得从 360px 缩窄，实测 ${fullWidthCols[1]}`);
-    assert.ok(
-      fullWidthCols[0] >= 120 && fullWidthCols[2] >= 220 && fullWidthCols[3] >= 100,
-      `Carbon #1：已满宽表活跃行期间所有列宽须 Δ>=0，实测 ${JSON.stringify(fullWidthCols)}`,
+    const lockedFullTableW = Number.parseFloat(tableStyle.getPropertyValue("width"));
+    assert.deepEqual(fullWidthCols, [120, 220, 240, 220], `B2 方案 A：全列填满且整表确会变矮时须在容器内重平衡列宽，实测 ${JSON.stringify(fullWidthCols)}`);
+    assert.equal(lockedFullTableW <= 800.1, true, `B2 方案 A：已满宽表重平衡后锁定总表宽绝不得撑超容器 800px，实测 ${lockedFullTableW}`);
+
+    // Carbon #1：同一活跃行已完成 1 次重平衡后，即使后续帧继续折行增高且原生列宽进一步变化，也严禁二次缩列与拆装 colgroup
+    const removesAfterRebalance = removeCalls;
+    curColWidths = [100, 180, 220, 300];
+    activeTrRebalance.getBoundingClientRect = () => ({ height: installedColGroup ? 108 : 54 });
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, true);
+    assert.equal(removeCalls, removesAfterRebalance, "Carbon #1：已重平衡的同一活跃行后续帧不得再拆装 colgroup");
+    assert.deepEqual(
+      installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width"))),
+      [120, 220, 240, 220],
+      "Carbon #1：同一活跃行严禁发生第 2 次缩列重平衡",
     );
   } finally {
     if (prevDocument === undefined) delete globalThis.document;
@@ -5017,6 +5101,60 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
   assert.equal(delegationMod.isCodeBlockWrapped("lru::519"), true);
   delegationMod.clearWrappedCodeBlocks();
   assert.equal(typeof delegationMod.enhanceHtmlBlockCodeWrapButtons, "function");
+
+  // 阶段 3.6 补修（B1）：代码块折行 wrapScopeKey 脱离 selectionEpoch/retryOwnerKey、按 paneId+threadId+turnId+itemId 隔离三类面板与同 itemId 跨轮，并在换授权时清空 LRU
+  {
+    const ssr = await getMarkdownSsr();
+    try {
+      const paneModelMod = await ssr.ssrLoadModule("/src/workspace/conversation/conversationPaneModel.ts");
+      assert.equal(typeof paneModelMod.buildPaneMarkdownWrapScope, "function", "B1：conversationPaneModel.ts 必须导出 buildPaneMarkdownWrapScope");
+      const mainTurn1 = paneModelMod.buildPaneMarkdownWrapScope({ paneId: "main", threadId: "th-1" }, "turn-1", "agy-msg-2");
+      const mainTurn2 = paneModelMod.buildPaneMarkdownWrapScope({ paneId: "main", threadId: "th-1" }, "turn-2", "agy-msg-2");
+      const sideTurn1 = paneModelMod.buildPaneMarkdownWrapScope({ paneId: "side:th-1", threadId: "th-1" }, "turn-1", "agy-msg-2");
+      const subTurn1 = paneModelMod.buildPaneMarkdownWrapScope({ paneId: "subagent:th-1", threadId: "th-1" }, "turn-1", "agy-msg-2");
+      assert.equal(mainTurn1, "pane:main:th-1::turn-1::agy-msg-2", "B1：主面板折行作用域键必须包含 paneId、threadId、turnId 与 itemId");
+      assert.notEqual(mainTurn1, mainTurn2, "B1：同会话不同 turnId 复用相同 itemId（如 agy-msg-2）必须生成独立折行作用域键");
+      assert.notEqual(mainTurn1, sideTurn1, "B1：主面板与侧边会话面板必须独立隔离");
+      assert.notEqual(sideTurn1, subTurn1, "B1：侧边会话与子智能体会话面板必须独立隔离");
+      assert.equal(
+        paneModelMod.buildPaneMarkdownWrapScope({ paneId: "main", threadId: null }, "turn-1", "agy-msg-2"),
+        undefined,
+        "B1：无 threadId 时必须返回 undefined 不污染全局 LRU",
+      );
+      assert.equal(
+        paneModelMod.buildPaneMarkdownWrapScope({ paneId: "main", threadId: "th-1" }, "turn-1", ""),
+        undefined,
+        "B1：无 itemId 时必须返回 undefined",
+      );
+    } finally {
+      await closeMarkdownSsr();
+    }
+
+    const convPaneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+    const msgRowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+    const stepDetailsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityStepItemDetails.tsx"), "utf8");
+    const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.equal(
+      /wrapScopeKey=\{buildPaneMarkdownWrapScope\(rowProps\.pane,\s*item\.turnId,\s*item\.id\)\}/.test(convPaneSrc),
+      true,
+      "B1：ConversationPane 必须通过 buildPaneMarkdownWrapScope 生成 wrapScopeKey，禁止复用含 selectionEpoch 的 retryOwnerKey",
+    );
+    assert.equal(
+      /wrapScopeKey=\{buildPaneMarkdownWrapScope\(props\.pane,\s*entryTurnId,\s*entry\.id\)\}/.test(msgRowSrc),
+      true,
+      "B1：CommentaryMarkdownEntry 必须通过 buildPaneMarkdownWrapScope 生成 wrapScopeKey",
+    );
+    assert.equal(
+      /wrapScopePrefix=\{buildPaneMarkdownWrapPrefix\(props\.pane,\s*item\.turnId\)\}/.test(msgRowSrc) && /handlers\.wrapScopePrefix/.test(stepDetailsSrc),
+      true,
+      "B1 / Carbon #5/#8：活动组与第 3 层步骤详情必须经单源 buildPaneMarkdownWrapPrefix 透传前缀且不含 retryOwnerKey",
+    );
+    assert.equal(
+      /if\s*\(shouldResetMainDraftForAuthChange\(prev,\s*next\)\)\s*\{[\s\S]{0,220}clearWrappedCodeBlocks\(\)/.test(rootAppSrc),
+      true,
+      "B1：WorkspaceRootApp 必须在 shouldResetMainDraftForAuthChange 为真时调用 clearWrappedCodeBlocks() 清空折行记忆",
+    );
+  }
 
   // S36-3：前文出现带反引号文案的已注册视频链接（linkDepth === 0 命中 videoPreviewMarkup 不进入 codespan）时，尾部未闭合路径仍必须挂起
   const { createDOMPurify } = createCapturingDOMPurify();

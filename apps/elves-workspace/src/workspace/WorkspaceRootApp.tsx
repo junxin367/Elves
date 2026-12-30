@@ -5,7 +5,7 @@ import { createWorkspaceCopyCommands } from "./clipboard/workspaceCopyCommands";
 import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
 import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
-import type { MarkdownViewProps } from "../engines/markdown";
+import { type MarkdownViewProps, clearWrappedCodeBlocks } from "../engines/markdown";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import {
   REMOTE_ACCESS_DESKTOP_ONLY_MESSAGE,
@@ -3484,6 +3484,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     prevAuthDraftGateRef.current = next;
     if (shouldResetMainDraftForAuthChange(prev, next)) {
       mainSessionRevealGate.reset();
+      clearWrappedCodeBlocks();
       resetMainDraftImmediate();
     }
   }, [authState.authenticated, authState.authEpoch, resetMainDraftImmediate]);

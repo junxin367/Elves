@@ -9,7 +9,10 @@ import { ActivityFoldChevron, ActivityStepStateGlyph } from "./MessageItemViews"
 import { CommandShellBlock, GenericToolOutputBody, PaginatedMarkdownOutputBody, ReasoningOutputBody } from "./ToolOutputViews";
 import { resolveBackendTruncatedNote, TOOL_OUTPUT_PAGE_CHARS } from "./toolPresentationModel";
 
-export type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage" | "paneActive"> & {
+export type ActivityStepHandlers = Pick<
+  ActivityGroupProps,
+  "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage" | "paneActive" | "wrapScopePrefix"
+> & {
   readonly onToggleStep?: (open: boolean) => void;
 };
 
@@ -35,6 +38,7 @@ export function ActivityStepItemDetails({
     }
   }, [groupId, open]);
   const meta = useMemo(() => resolveActivityStepDisplayMeta(step, formatBackgroundCommandLabel(step.backgroundStatus)), [step]);
+  const stepWrapScope = handlers.wrapScopePrefix ? `${handlers.wrapScopePrefix}::step:${groupId}::${step.id}` : undefined;
 
   return (
     <details
@@ -137,7 +141,7 @@ export function ActivityStepItemDetails({
             streaming={meta.isRunning}
             resetKey={step.id}
             pacerKey={`reasoning:${groupId}:${step.id}`}
-            wrapScopeKey={`step:${groupId}::${step.id}`}
+            wrapScopeKey={stepWrapScope}
             paneActive={handlers.paneActive}
             onOpenFileLink={handlers.onOpenFileLink}
             onCopyCode={handlers.onCopyCode}
@@ -151,7 +155,7 @@ export function ActivityStepItemDetails({
               text={step.detail}
               streaming={meta.isRunning}
               resetKey={step.id}
-              wrapScopeKey={`step:${groupId}::${step.id}`}
+              wrapScopeKey={stepWrapScope}
               backendTruncated={step.backendTruncated}
               outputSummary={step.outputSummary}
               onOpenFileLink={handlers.onOpenFileLink}
@@ -170,7 +174,7 @@ export function ActivityStepItemDetails({
                   onOpenFileLink={handlers.onOpenFileLink}
                   onCopyCode={handlers.onCopyCode}
                   onMermaidModeToggle={handlers.onToggleStep ? () => handlers.onToggleStep!(true) : undefined}
-                  wrapScopeKey={`step:${groupId}::${step.id}`}
+                  wrapScopeKey={stepWrapScope}
                 />
               ) : (
                 <p className="m-0 text-muted">{meta.isRunning ? "执行中…" : "无额外输出内容。"}</p>

@@ -740,6 +740,8 @@ test("阶段 3.5+3.6 联合返工（S35-3 / S36-1）：probe 透传 hasComposerA
     {
       id: "turn-s36-1",
       status: "completed",
+      // B3：排队入库时的 turn.createdAtMs 早于执行起点 300s，extractStoredTurnBounds 不得用它拉低 origStartMs
+      createdAtMs: queuedUserSentMs,
       durationMs: 280_000,
       items: [
         {
@@ -756,8 +758,23 @@ test("阶段 3.5+3.6 联合返工（S35-3 / S36-1）：probe 透传 hasComposerA
           command: "echo w1",
           status: "completed",
           startedAtMs: execStartMs,
+          startedAt: new Date(execStartMs).toISOString(),
           toolCallAtMs: execStartMs,
+          toolResultAtMs: execStartMs + 4200,
           completedAtMs: execStartMs + 5000,
+          completedAt: new Date(execStartMs + 5000).toISOString(),
+          messageMetadata: { toolCallAtMs: execStartMs, toolResultAtMs: execStartMs + 4200, completedAtMs: execStartMs + 5000 },
+        },
+        {
+          id: "a-wave1",
+          type: "agentMessage",
+          status: "completed",
+          waveCompleted: true,
+          startedAtMs: execStartMs + 6000,
+          startedAt: new Date(execStartMs + 6000).toISOString(),
+          completedAtMs: execStartMs + 12_000,
+          completedAt: new Date(execStartMs + 12_000).toISOString(),
+          text: "第 1 波说明消息内容用于验证波次完成帧时间戳同样受流式回放夹紧。",
         },
         {
           id: "cmd-wave2",
@@ -765,9 +782,18 @@ test("阶段 3.5+3.6 联合返工（S35-3 / S36-1）：probe 透传 hasComposerA
           command: "echo w2",
           status: "completed",
           startedAtMs: wave2ToolStartMs,
+          startedAt: new Date(wave2ToolStartMs).toISOString(),
           toolCallAtMs: wave2ToolStartMs,
+          toolResultAtMs: wave2ToolStartMs + 7500,
           completedAtMs: wave2ToolStartMs + 8000,
-          messageMetadata: { startedAtMs: wave2ToolStartMs, createdAtMs: wave2ToolStartMs },
+          completedAt: new Date(wave2ToolStartMs + 8000).toISOString(),
+          messageMetadata: {
+            startedAtMs: wave2ToolStartMs,
+            createdAtMs: wave2ToolStartMs,
+            toolCallAtMs: wave2ToolStartMs,
+            toolResultAtMs: wave2ToolStartMs + 7500,
+            completedAtMs: wave2ToolStartMs + 8000,
+          },
         },
         {
           id: "a-final",
@@ -784,38 +810,87 @@ test("阶段 3.5+3.6 联合返工（S35-3 / S36-1）：probe 透传 hasComposerA
   );
   const startedEv = synth.events.find(([, ev]) => ev.method === "turn/started")?.[1];
   const baseStartMs = startedEv.params.startedAtMs;
-  // 1) cmd-wave1 必须对齐 baseStartMs（未被提前 300s 的 userMessage 拉成 +300s）
+  // 1) cmd-wave1 必须对齐 baseStartMs（未被提前 300s 的 turn.createdAtMs / userMessage.sentAtMs 拉成 +300s）
   const histCmd1 = synth.history.data[0].items.find(it => it.id === "cmd-wave1");
-  assert.equal(histCmd1.startedAtMs, baseStartMs, "S36-1：origStartMs 应优先取非 userMessage 执行起点，而非排队 userMessage.sentAtMs");
+  assert.equal(histCmd1.startedAtMs, baseStartMs, "S36-1 / B3：origStartMs 应优先取非 userMessage 执行起点，而非排队 turn.createdAtMs / userMessage.sentAtMs");
+  assert.equal(histCmd1.toolResultAtMs - histCmd1.toolCallAtMs, 4200, "B3：toolResultAtMs 必须随 toolCallAtMs 同步平移保持耗时差恒定");
+  assert.equal(
+    histCmd1.messageMetadata.toolResultAtMs - histCmd1.messageMetadata.toolCallAtMs,
+    4200,
+    "B3：messageMetadata.toolResultAtMs 必须随 toolCallAtMs 同步平移",
+  );
 
-  // 2) cmd-wave2 的流式 runningCopy 事件时间戳必须被夹紧至 <= baseStartMs + cursorMs
-  const runningWave2Entry = synth.events.find(
-    ([, ev]) => ev.method === ITEM_UPDATED_EVENT && ev.params?.item?.id === "cmd-wave2" && ev.params?.item?.status === "inProgress",
-  );
-  assert.ok(runningWave2Entry, "应包含 cmd-wave2 的 runningCopy 流式事件");
-  const [runningCursorMs, runningEv] = runningWave2Entry;
-  assert.ok(
-    runningEv.params.item.startedAtMs <= baseStartMs + runningCursorMs,
-    `S36-1：流式 runningCopy startedAtMs 不得超前当前帧（${runningEv.params.item.startedAtMs} > ${baseStartMs + runningCursorMs}）`,
-  );
-  assert.ok(
-    runningEv.params.item.messageMetadata.startedAtMs <= baseStartMs + runningCursorMs,
-    "S36-1：流式 runningCopy messageMetadata.startedAtMs 不得超前当前帧",
-  );
+  // 2) B3 / Carbon #7/#8：流式循环发出的全部非 userMessage 流式条目更新事件（含 status==="completed" 完成帧）数字与 ISO 时间戳均必须 <= baseStartMs + cursorMs，
+  //    且 status==="inProgress" 运行中帧不得残留 completedAt/completedAtMs/toolResultAtMs。
+  const tsFields = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "toolResultAtMs", "completedAtMs"];
+  const isoFields = ["startedAt", "completedAt", "createdAt"];
+  const streamNonUserUpdates = synth.events.filter(([, ev]) => ev.method === ITEM_UPDATED_EVENT && ev.params?.item && ev.params.item.type !== "userMessage");
+  assert.ok(streamNonUserUpdates.length >= 6, `应包含多波次流式与完成帧更新事件（实测 ${streamNonUserUpdates.length}）`);
+  for (const [evCursorMs, ev] of streamNonUserUpdates) {
+    const it = ev.params.item;
+    const capMs = baseStartMs + evCursorMs;
+    if (it.status === "inProgress") {
+      assert.equal(it.completedAtMs, undefined, `Carbon #7：运行中流式帧 ${it.id} 不得保留 completedAtMs`);
+      assert.equal(it.completedAt, undefined, `Carbon #7：运行中流式帧 ${it.id} 不得保留 completedAt`);
+      assert.equal(it.toolResultAtMs, undefined, `Carbon #7：运行中流式帧 ${it.id} 不得保留 toolResultAtMs`);
+      if (it.messageMetadata) {
+        assert.equal(it.messageMetadata.completedAtMs, undefined, `Carbon #7：运行中流式帧 ${it.id} messageMetadata 不得保留 completedAtMs`);
+        assert.equal(it.messageMetadata.toolResultAtMs, undefined, `Carbon #7：运行中流式帧 ${it.id} messageMetadata 不得保留 toolResultAtMs`);
+      }
+    }
+    for (const k of tsFields) {
+      if (typeof it[k] === "number") {
+        assert.equal(it[k] <= capMs, true, `B3：流式事件 ${it.id}(${it.status}).${k}=${it[k]} 不得超前当前帧 ${capMs}`);
+      }
+      if (it.messageMetadata && typeof it.messageMetadata[k] === "number") {
+        assert.equal(
+          it.messageMetadata[k] <= capMs,
+          true,
+          `B3：流式事件 ${it.id}(${it.status}).messageMetadata.${k}=${it.messageMetadata[k]} 不得超前当前帧 ${capMs}`,
+        );
+      }
+    }
+    for (const k of isoFields) {
+      if (typeof it[k] === "string") {
+        const parsedIso = Date.parse(it[k]);
+        assert.equal(Number.isFinite(parsedIso) && parsedIso <= capMs, true, `Carbon #8：流式事件 ${it.id}(${it.status}).${k}=${it[k]} 不得超前 ${capMs}`);
+      }
+    }
+  }
 
   // 3) 终态 history.data[0] 中的 cmd-wave2 仍保留原平移后的真实波次时间（未被流式夹紧篡改引用）
   const histCmd2 = synth.history.data[0].items.find(it => it.id === "cmd-wave2");
   assert.equal(histCmd2.startedAtMs, baseStartMs + 250_000, "S36-1：夹紧流式中间帧不得篡改终态 items 引用");
+  assert.equal(histCmd2.toolResultAtMs - histCmd2.toolCallAtMs, 7500, "B3：终态 cmd-wave2 toolResultAtMs 差值须保持 7500ms");
   assert.equal(histCmd2.messageMetadata.startedAtMs, baseStartMs + 250_000, "S36-1：夹紧流式中间帧不得篡改终态 messageMetadata 引用");
+  assert.equal(
+    histCmd2.messageMetadata.toolResultAtMs - histCmd2.messageMetadata.toolCallAtMs,
+    7500,
+    "B3：终态 cmd-wave2 messageMetadata.toolResultAtMs 差值须保持 7500ms",
+  );
 });
 
-test("验收修复（Carbon #2）：analyzeE21Frames 必须检出活跃行期间单向列宽缩窄（Δ < -1.5px），不得仅在二次反向摆动时才计入违规", () => {
-  const mkTableFrame = (t, colWidths, chars) => ({
+test("验收修复（Carbon #2 + 阶段 3.6 补修 B2）：analyzeE21Frames 必须检出活跃行单向列宽缩窄及满宽表超容器溢出回缩", () => {
+  const mkTableFrame = (t, colWidths, chars, extra = {}) => ({
     t,
     hits: [],
     scannedTextChars: chars,
-    table: [100, 140, 0, 2],
-    tables: [{ top: 100, height: 140, emptyRows: 0, bodyRows: 2, colWidths, tableWidth: 720, containerWidth: 800, hasColLock: true, hasActiveRow: true }],
+    table: [100, 140, 0, extra.bodyRows ?? 2],
+    tables: [
+      {
+        top: 100,
+        height: 140,
+        emptyRows: 0,
+        bodyRows: extra.bodyRows ?? 2,
+        colWidths,
+        tableWidth: extra.tableWidth ?? 720,
+        containerWidth: extra.containerWidth ?? 800,
+        widthRatio: extra.widthRatio ?? (extra.tableWidth ?? 720) / (extra.containerWidth ?? 800),
+        hasColLock: extra.hasColLock ?? true,
+        hasActiveRow: extra.hasActiveRow ?? true,
+        activeRowTrailingFilled: extra.activeRowTrailingFilled ?? false,
+      },
+    ],
     inlineCodeCount: 0,
     rawEmphasisHits: [],
     tableNodeSwitches: 0,
@@ -832,4 +907,152 @@ test("验收修复（Carbon #2）：analyzeE21Frames 必须检出活跃行期间
     m.activeRowColReversals >= 1,
     `Carbon #2：活跃行期间第 2 列从 490.5px 单向暴缩至 221.97px 必须计入 activeRowColReversals（实测 ${m.activeRowColReversals}）`,
   );
+
+  // B2：首行满宽表（930/930）锁宽期撑超容器至 1019.22px，随后在换行提交/拆锁时暴缩回 930px，必须被 activeRowColReversals 拦截
+  const overflowMetrics = analyzeE21Frames([
+    mkTableFrame(100, [120, 410, 260, 140], 200, { bodyRows: 1, tableWidth: 930, containerWidth: 930, hasColLock: true, hasActiveRow: false }),
+    mkTableFrame(116, [120, 410, 260, 140], 240, { bodyRows: 2, tableWidth: 930, containerWidth: 930, hasColLock: true, hasActiveRow: true }),
+    mkTableFrame(132, [120, 410, 300, 189.22], 280, {
+      bodyRows: 2,
+      tableWidth: 1019.22,
+      containerWidth: 930,
+      hasColLock: true,
+      hasActiveRow: true,
+      activeRowTrailingFilled: true,
+    }),
+    mkTableFrame(148, [120, 380, 290, 140], 320, { bodyRows: 3, tableWidth: 930, containerWidth: 930, hasColLock: true, hasActiveRow: false }),
+  ]);
+  assert.equal(
+    overflowMetrics.activeRowColReversals >= 1,
+    true,
+    `B2：满宽表 930 -> 1019.22 -> 930（containerWidth=930）溢出回缩必须触发 activeRowColReversals >= 1（实测 ${overflowMetrics.activeRowColReversals}）`,
+  );
+
+  // B2 方案 A：已满宽表全列填满（activeRowTrailingFilled=true）后在容器宽 354px 内单次单向重平衡放行；
+  // 但若半行空列期缩列、或全列填满后发生往返拉锯/二次缩列抖动，仍必须硬拦截。
+  const cleanRebalance = analyzeE21Frames([
+    mkTableFrame(100, [116.7, 105.3, 71.2, 59.8], 200, { bodyRows: 3, tableWidth: 354, containerWidth: 354, hasActiveRow: false }),
+    mkTableFrame(116, [116.7, 105.3, 71.2, 59.8], 220, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasActiveRow: true,
+      activeRowTrailingFilled: false,
+    }),
+    mkTableFrame(132, [108.8, 98.5, 67.8, 78], 250, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: true }),
+    mkTableFrame(148, [108.8, 98.5, 67.8, 78], 260, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: false }),
+  ]);
+  assert.equal(cleanRebalance.activeRowColReversals, 0, "B2 方案 A：满宽表全列填满在容器内单次单向终态重平衡不应误报");
+
+  const bounceBack = analyzeE21Frames([
+    mkTableFrame(100, [116.7, 105.3, 71.2, 59.8], 200, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasActiveRow: true,
+      activeRowTrailingFilled: false,
+    }),
+    mkTableFrame(116, [108.8, 98.5, 67.8, 78], 220, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: true }),
+    mkTableFrame(132, [115, 98.5, 67.8, 71.8], 240, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: true }),
+  ]);
+  assert.equal(bounceBack.activeRowColReversals >= 1, true, "B2 方案 A：满宽表全列填满后往返拉锯必须被拦截");
+
+  const doubleShrink = analyzeE21Frames([
+    mkTableFrame(100, [116.7, 105.3, 71.2, 59.8], 200, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasActiveRow: true,
+      activeRowTrailingFilled: false,
+    }),
+    mkTableFrame(116, [108.8, 98.5, 67.8, 78], 220, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: true }),
+    mkTableFrame(132, [102, 95, 67.8, 88.2], 240, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: true }),
+  ]);
+  assert.equal(doubleShrink.activeRowColReversals >= 1, true, "B2 方案 A：同活跃行连续二次缩列抖动必须被拦截");
+
+  // Carbon #2：单帧变化 <= 1.5px 的慢漂移累积（半行慢涨 +15px 后末列暴缩、或全列期每帧慢缩 -1px）绝不得因滑动基准漏报
+  const slowGrowThenShrinkFrames = [];
+  for (let k = 0; k <= 15; k += 1) {
+    slowGrowThenShrinkFrames.push(
+      mkTableFrame(100 + k * 16, [110 + k, 100, 70, 59], 200 + k * 5, {
+        bodyRows: 4,
+        tableWidth: 339 + k,
+        containerWidth: 354,
+        hasActiveRow: true,
+        activeRowTrailingFilled: false,
+      }),
+    );
+  }
+  slowGrowThenShrinkFrames.push(
+    mkTableFrame(400, [108, 98, 68, 80], 300, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasActiveRow: true,
+      activeRowTrailingFilled: true,
+    }),
+  );
+  assert.equal(
+    analyzeE21Frames(slowGrowThenShrinkFrames).activeRowColReversals >= 1,
+    true,
+    "Carbon #2：半行期每帧慢涨 <=1.5px 累计 +15px 后末列暴缩反向拉锯必须被拦截",
+  );
+
+  const slowDriftShrinkFrames = [
+    mkTableFrame(100, [120, 100, 70, 64], 200, { bodyRows: 4, tableWidth: 354, containerWidth: 354, hasActiveRow: true, activeRowTrailingFilled: false }),
+  ];
+  for (let k = 1; k <= 10; k += 1) {
+    slowDriftShrinkFrames.push(
+      mkTableFrame(100 + k * 16, [120 - k, 100, 70, 64 + k], 200 + k * 5, {
+        bodyRows: 4,
+        tableWidth: 354,
+        containerWidth: 354,
+        hasActiveRow: true,
+        activeRowTrailingFilled: true,
+      }),
+    );
+  }
+  assert.equal(analyzeE21Frames(slowDriftShrinkFrames).activeRowColReversals >= 1, true, "Carbon #2：全列填满期每帧慢缩 <=1.5px 连续累计缩列必须被拦截");
+
+  // Carbon #3：首行换行提交与第 2 行超容器撑宽落在同一采样帧（首帧已 1019.22/930 > 1.01），拆锁终态回落 930/930 时仍必须拦截
+  const sameFrameOverflow = analyzeE21Frames([
+    mkTableFrame(100, [120, 410, 300, 189.22], 240, {
+      bodyRows: 2,
+      tableWidth: 1019.22,
+      containerWidth: 930,
+      hasColLock: true,
+      hasActiveRow: true,
+      activeRowTrailingFilled: true,
+    }),
+    mkTableFrame(116, [120, 380, 290, 140], 300, {
+      bodyRows: 2,
+      tableWidth: 930,
+      containerWidth: 930,
+      hasColLock: false,
+      hasActiveRow: false,
+      activeRowTrailingFilled: false,
+    }),
+  ]);
+  assert.equal(sameFrameOverflow.activeRowColReversals >= 1, true, "Carbon #3：同帧首行提交+第 2 行超容器撑宽并回落至容器宽必须被拦截");
+
+  // Neon P2：满宽表在全列填满期非法移除 colgroup 拆锁（hasColLock=false）必须立即被拦截
+  const illegalUnlock = analyzeE21Frames([
+    mkTableFrame(100, [116.7, 105.3, 71.2, 59.8], 200, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasColLock: true,
+      hasActiveRow: true,
+      activeRowTrailingFilled: false,
+    }),
+    mkTableFrame(116, [108.8, 98.5, 67.8, 78], 230, {
+      bodyRows: 4,
+      tableWidth: 354,
+      containerWidth: 354,
+      hasColLock: false,
+      hasActiveRow: true,
+      activeRowTrailingFilled: true,
+    }),
+  ]);
+  assert.equal(illegalUnlock.activeRowColReversals >= 1, true, "Neon P2：活跃行期间非法移除列宽锁（hasColLock=false）必须被拦截");
 });
