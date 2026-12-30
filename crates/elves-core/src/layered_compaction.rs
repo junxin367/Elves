@@ -3013,6 +3013,26 @@ fn build_responses_sse_base_response(
     })
 }
 
+/// 初始化标准 Responses SSE 的前导事件（`response.created` 与 `response.in_progress`）。
+fn init_responses_sse_prelude(response_object: &Value) -> (String, u64) {
+    let mut sequence = 0u64;
+    let mut output = String::new();
+    let base = build_responses_sse_base_response(response_object, "in_progress", json!([]));
+    push_event(
+        &mut output,
+        "response.created",
+        json!({ "type": "response.created", "response": base.clone() }),
+        &mut sequence,
+    );
+    push_event(
+        &mut output,
+        "response.in_progress",
+        json!({ "type": "response.in_progress", "response": base }),
+        &mut sequence,
+    );
+    (output, sequence)
+}
+
 /// 以终止响应对象为骨架，重建一条只含单个 assistant message 的完整 Responses SSE。
 fn build_responses_sse_for_message(response_object: &Value, message_text: &str) -> String {
     let response_id = response_object
@@ -3024,27 +3044,7 @@ fn build_responses_sse_for_message(response_object: &Value, message_text: &str) 
         .and_then(|id| crate::protocol_proxy::normalize_responses_message_item_id(&id))
         .unwrap_or_else(|| crate::protocol_proxy::response_message_item_id(response_id));
 
-    let mut sequence = 0u64;
-    let mut output = String::new();
-
-    push_event(
-        &mut output,
-        "response.created",
-        json!({
-            "type": "response.created",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
-    push_event(
-        &mut output,
-        "response.in_progress",
-        json!({
-            "type": "response.in_progress",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
+    let (mut output, mut sequence) = init_responses_sse_prelude(response_object);
     push_event(
         &mut output,
         "response.output_item.added",
@@ -3152,27 +3152,7 @@ fn build_responses_sse_for_compaction(response_object: &Value) -> String {
         .cloned()
         .unwrap_or_else(|| synthetic_remote_compaction_item(""));
 
-    let mut sequence = 0u64;
-    let mut output = String::new();
-
-    push_event(
-        &mut output,
-        "response.created",
-        json!({
-            "type": "response.created",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
-    push_event(
-        &mut output,
-        "response.in_progress",
-        json!({
-            "type": "response.in_progress",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
+    let (mut output, mut sequence) = init_responses_sse_prelude(response_object);
     push_event(
         &mut output,
         "response.output_item.added",
@@ -3234,27 +3214,7 @@ fn build_responses_sse_for_empty_completed(response_object: &Value) -> String {
 }
 
 fn build_responses_sse_for_remote_compaction_failure(response_object: &Value) -> String {
-    let mut sequence = 0u64;
-    let mut output = String::new();
-
-    push_event(
-        &mut output,
-        "response.created",
-        json!({
-            "type": "response.created",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
-    push_event(
-        &mut output,
-        "response.in_progress",
-        json!({
-            "type": "response.in_progress",
-            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
-        }),
-        &mut sequence,
-    );
+    let (mut output, mut sequence) = init_responses_sse_prelude(response_object);
     push_event(
         &mut output,
         "response.failed",

@@ -79,11 +79,14 @@ pub struct RelayRotationSelector {
     weighted_member_index: usize,
     weighted_requests_served: u32,
     conversation_assignments: HashMap<String, String>,
+    member_failures: HashMap<String, u32>,
+    member_successes: HashMap<String, u32>,
 }
 
 #[derive(Debug, Default)]
 pub struct RelayRotationRegistry {
-    selector: Mutex<Option<RelayRotationSelector>>,
+    /// 按聚合组 ID 独立维护轮换选择器，避免配置热切换或在途流收尾时跨聚合组互相覆盖状态。
+    selectors: Mutex<HashMap<String, RelayRotationSelector>>,
 }
 
 static GLOBAL_REGISTRY: OnceLock<RelayRotationRegistry> = OnceLock::new();
@@ -114,17 +117,18 @@ impl RelayRotationRegistry {
         let effective = effective_usable_aggregate(settings)?;
 
         let mut guard = self
-            .selector
+            .selectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let needs_new_selector = guard
-            .as_ref()
+            .get(&effective.id)
             .map(|selector| should_rebuild(selector, &effective))
             .unwrap_or(true);
         if needs_new_selector {
-            *guard = Some(RelayRotationSelector::from_settings(settings)?);
+            let selector = RelayRotationSelector::from_settings(settings)?;
+            guard.insert(effective.id.clone(), selector);
         }
-        action(guard.as_mut().expect("selector initialized"))
+        action(guard.get_mut(&effective.id).expect("selector initialized"))
     }
 
     pub fn select_for_request(
@@ -167,15 +171,29 @@ impl RelayRotationRegistry {
             return;
         };
         let mut guard = self
-            .selector
+            .selectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(selector) = guard
-            .as_mut()
-            .filter(|selector| selector.aggregate.id == effective.id)
-        {
+        if let Some(selector) = guard.get_mut(&effective.id) {
             let _ = selector.sync_usable_members(settings);
             selector.record_event_for(failed_relay_id, event);
+        }
+    }
+
+    /// 供在途异步流收尾时按聚合组 ID 直接记录事件，不持有也不回灌旧 `BackendSettings` 快照，
+    /// 防止流运行期间热更新聚合组成员或策略后被旧流收尾回滚覆盖。
+    pub fn record_request_event_by_aggregate_id(
+        &self,
+        aggregate_id: &str,
+        relay_id: &str,
+        event: RotationEvent,
+    ) {
+        let mut guard = self
+            .selectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(selector) = guard.get_mut(aggregate_id) {
+            selector.record_event_for(Some(relay_id), event);
         }
     }
 
@@ -187,12 +205,39 @@ impl RelayRotationRegistry {
         self.record_request_event_for(settings, Some(failed_relay_id), RotationEvent::Failure);
     }
 
-    fn clear(&self) {
-        let mut guard = self
-            .selector
+    pub fn record_request_success_for(&self, settings: &BackendSettings, relay_id: &str) {
+        self.record_request_event_for(settings, Some(relay_id), RotationEvent::Success);
+    }
+
+    fn query_active_selector<T>(
+        &self,
+        settings: &BackendSettings,
+        query: impl FnOnce(&RelayRotationSelector) -> T,
+    ) -> Option<T> {
+        let effective = effective_usable_aggregate(settings).ok()?;
+        let guard = self
+            .selectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
+        guard.get(&effective.id).map(query)
+    }
+
+    pub fn member_failure_count(&self, settings: &BackendSettings, relay_id: &str) -> u32 {
+        self.query_active_selector(settings, |s| s.member_failure_count(relay_id))
+            .unwrap_or(0)
+    }
+
+    pub fn member_success_count(&self, settings: &BackendSettings, relay_id: &str) -> u32 {
+        self.query_active_selector(settings, |s| s.member_success_count(relay_id))
+            .unwrap_or(0)
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .selectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
     }
 }
 
@@ -206,6 +251,8 @@ impl RelayRotationSelector {
             weighted_member_index: 0,
             weighted_requests_served: 0,
             conversation_assignments: HashMap::new(),
+            member_failures: HashMap::new(),
+            member_successes: HashMap::new(),
         })
     }
 
@@ -250,19 +297,73 @@ impl RelayRotationSelector {
         self.record_event_for(None, event);
     }
 
-    pub fn record_event_for(&mut self, failed_relay_id: Option<&str>, event: RotationEvent) {
-        if event == RotationEvent::Failure
-            && self.aggregate.strategy == AggregateRelayStrategy::Failover
-            && !self.aggregate.members.is_empty()
+    pub fn record_event_for(&mut self, relay_id: Option<&str>, event: RotationEvent) {
+        if self.aggregate.members.is_empty() {
+            return;
+        }
+        let target_id = relay_id
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.member_id_at(self.failover_index));
+        if !self
+            .aggregate
+            .members
+            .iter()
+            .any(|m| m.relay_id == target_id)
         {
-            if let Some(failed_id) = failed_relay_id {
-                let current_id = self.member_id_at(self.failover_index);
-                if current_id != failed_id {
-                    return;
+            return;
+        }
+        match event {
+            RotationEvent::Failure => {
+                *self.member_failures.entry(target_id.clone()).or_insert(0) += 1;
+                let member_count = self.aggregate.members.len();
+                match self.aggregate.strategy {
+                    AggregateRelayStrategy::Failover => {
+                        if let Some(failed_id) = relay_id {
+                            let current_id = self.member_id_at(self.failover_index);
+                            if current_id != failed_id {
+                                return;
+                            }
+                        }
+                        self.failover_index = (self.failover_index + 1) % member_count;
+                    }
+                    AggregateRelayStrategy::ConversationRoundRobin => {
+                        if member_count > 1 {
+                            self.conversation_assignments
+                                .retain(|_, assigned| assigned != &target_id);
+                            if self.member_id_at(self.request_index) == target_id {
+                                self.request_index = (self.request_index + 1) % member_count;
+                            }
+                        }
+                    }
+                    AggregateRelayStrategy::RequestRoundRobin => {
+                        if member_count > 1 && self.member_id_at(self.request_index) == target_id {
+                            self.request_index = (self.request_index + 1) % member_count;
+                        }
+                    }
+                    AggregateRelayStrategy::WeightedRoundRobin => {
+                        if member_count > 1
+                            && self.member_id_at(self.weighted_member_index) == target_id
+                        {
+                            self.weighted_requests_served = 0;
+                            self.weighted_member_index =
+                                (self.weighted_member_index + 1) % member_count;
+                        }
+                    }
                 }
             }
-            self.failover_index = (self.failover_index + 1) % self.aggregate.members.len();
+            RotationEvent::Success => {
+                self.member_failures.insert(target_id.clone(), 0);
+                *self.member_successes.entry(target_id).or_insert(0) += 1;
+            }
         }
+    }
+
+    pub fn member_failure_count(&self, relay_id: &str) -> u32 {
+        self.member_failures.get(relay_id).copied().unwrap_or(0)
+    }
+
+    pub fn member_success_count(&self, relay_id: &str) -> u32 {
+        self.member_successes.get(relay_id).copied().unwrap_or(0)
     }
 
     fn sync_usable_members(&mut self, settings: &BackendSettings) -> Result<(), SelectionError> {
@@ -275,6 +376,10 @@ impl RelayRotationSelector {
                 .collect();
             self.conversation_assignments
                 .retain(|_, v| valid_ids.contains(v.as_str()));
+            self.member_failures
+                .retain(|k, _| valid_ids.contains(k.as_str()));
+            self.member_successes
+                .retain(|k, _| valid_ids.contains(k.as_str()));
             self.aggregate = effective;
             let len = self.aggregate.members.len();
             self.failover_index %= len;
@@ -389,6 +494,26 @@ pub fn record_relay_request_failure_for(settings: &BackendSettings, failed_relay
     global_registry().record_request_failure_for(settings, failed_relay_id);
 }
 
+pub fn record_relay_request_success_for(settings: &BackendSettings, relay_id: &str) {
+    global_registry().record_request_success_for(settings, relay_id);
+}
+
+pub fn record_relay_request_event_by_aggregate_id(
+    aggregate_id: &str,
+    relay_id: &str,
+    event: RotationEvent,
+) {
+    global_registry().record_request_event_by_aggregate_id(aggregate_id, relay_id, event);
+}
+
+pub fn relay_member_failure_count(settings: &BackendSettings, relay_id: &str) -> u32 {
+    global_registry().member_failure_count(settings, relay_id)
+}
+
+pub fn relay_member_success_count(settings: &BackendSettings, relay_id: &str) -> u32 {
+    global_registry().member_success_count(settings, relay_id)
+}
+
 fn active_aggregate(settings: &BackendSettings) -> Result<&AggregateRelayProfile, SelectionError> {
     let active_id = settings
         .active_aggregate_relay_profile()
@@ -497,6 +622,8 @@ mod tests {
             weighted_member_index: 0,
             weighted_requests_served: u32::MAX - 1,
             conversation_assignments: HashMap::new(),
+            member_failures: HashMap::new(),
+            member_successes: HashMap::new(),
         };
         assert_eq!(selector.select_next_weighted(), "a");
         assert_eq!(selector.select_next_weighted(), "b");
@@ -504,9 +631,8 @@ mod tests {
         assert_eq!(selector.weighted_requests_served, 1);
     }
 
-    #[test]
-    fn with_active_selector_table_covers_fallback_rebuild_and_actions() {
-        let make_relay = |id: &str, enabled: bool| RelayProfile {
+    fn make_test_relay(id: &str, enabled: bool) -> RelayProfile {
+        RelayProfile {
             id: id.to_string(),
             name: id.to_string(),
             base_url: format!("https://{id}.example/v1"),
@@ -514,30 +640,44 @@ mod tests {
             enabled,
             weight: 1,
             ..RelayProfile::default()
-        };
-        let make_aggregate = |members: Vec<&str>| AggregateRelayProfile {
-            id: "agg-1".to_string(),
-            name: "agg".to_string(),
-            strategy: AggregateRelayStrategy::RequestRoundRobin,
+        }
+    }
+
+    fn make_test_aggregate(
+        id: &str,
+        strategy: AggregateRelayStrategy,
+        members: &[&str],
+    ) -> AggregateRelayProfile {
+        AggregateRelayProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            strategy,
             members: members
-                .into_iter()
-                .map(|id| AggregateRelayMember {
-                    relay_id: id.to_string(),
+                .iter()
+                .map(|m| AggregateRelayMember {
+                    relay_id: (*m).to_string(),
                     weight: 1,
                 })
                 .collect(),
-        };
+        }
+    }
 
+    #[test]
+    fn with_active_selector_table_covers_fallback_rebuild_and_actions() {
         let registry = RelayRotationRegistry::default();
 
         // 1. 聚合激活：先选一次把 request_index 推进到 1，随后成员列表变化。
         let initial_settings = BackendSettings {
             relay_profiles: vec![
-                make_relay("a", true),
-                make_relay("b", true),
-                make_relay("c", true),
+                make_test_relay("a", true),
+                make_test_relay("b", true),
+                make_test_relay("c", true),
             ],
-            aggregate_relay_profiles: vec![make_aggregate(vec!["a", "b", "c"])],
+            aggregate_relay_profiles: vec![make_test_aggregate(
+                "agg-1",
+                AggregateRelayStrategy::RequestRoundRobin,
+                &["a", "b", "c"],
+            )],
             active_aggregate_relay_id: "agg-1".to_string(),
             ..BackendSettings::default()
         };
@@ -550,7 +690,11 @@ mod tests {
         );
 
         let mut updated_members = initial_settings.clone();
-        updated_members.aggregate_relay_profiles = vec![make_aggregate(vec!["a", "b"])];
+        updated_members.aggregate_relay_profiles = vec![make_test_aggregate(
+            "agg-1",
+            AggregateRelayStrategy::RequestRoundRobin,
+            &["a", "b"],
+        )];
 
         // 差异 1：仅 id/strategy 变化重建（select_for_request 语义）保留 request_index=1 -> 选中 "b"。
         let kept = registry
@@ -574,12 +718,12 @@ mod tests {
 
         // 3. 无聚合回退：有可用单中继返回该中继且清空选择器；无可用单中继返回 NoActiveRelay。
         let single_ok = BackendSettings {
-            relay_profiles: vec![make_relay("solo", true)],
+            relay_profiles: vec![make_test_relay("solo", true)],
             active_relay_id: "solo".to_string(),
             ..BackendSettings::default()
         };
         let single_disabled = BackendSettings {
-            relay_profiles: vec![make_relay("solo", false)],
+            relay_profiles: vec![make_test_relay("solo", false)],
             active_relay_id: "solo".to_string(),
             ..BackendSettings::default()
         };
@@ -590,7 +734,7 @@ mod tests {
                 .id,
             "solo"
         );
-        assert!(registry.selector.lock().unwrap().is_none());
+        assert!(registry.selectors.lock().unwrap().is_empty());
         assert_eq!(
             registry.with_active_selector(
                 &single_disabled,
@@ -598,6 +742,110 @@ mod tests {
                 |s| s.peek(&single_disabled),
             ),
             Err(SelectionError::NoActiveRelay)
+        );
+    }
+
+    #[test]
+    fn member_failure_and_success_counts_are_scoped_per_member_without_clearing_other_failures() {
+        let settings = BackendSettings {
+            relay_profiles: vec![
+                make_test_relay("relay-a", true),
+                make_test_relay("relay-b", true),
+            ],
+            aggregate_relay_profiles: vec![make_test_aggregate(
+                "agg-counts",
+                AggregateRelayStrategy::Failover,
+                &["relay-a", "relay-b"],
+            )],
+            active_aggregate_relay_id: "agg-counts".to_string(),
+            ..BackendSettings::default()
+        };
+
+        let registry = RelayRotationRegistry::default();
+        assert_eq!(
+            registry
+                .select_for_request(&settings, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        registry.record_request_failure_for(&settings, "relay-a");
+        assert_eq!(registry.member_failure_count(&settings, "relay-a"), 1);
+        assert_eq!(registry.member_success_count(&settings, "relay-b"), 0);
+        assert_eq!(registry.select_for_probe(&settings).unwrap().id, "relay-b");
+
+        // 备节点 relay-b 终态成功后，只递增 relay-b 的成功计数，绝不误清零 relay-a 的失败计数。
+        registry.record_request_success_for(&settings, "relay-b");
+        assert_eq!(registry.member_failure_count(&settings, "relay-a"), 1);
+        assert_eq!(registry.member_failure_count(&settings, "relay-b"), 0);
+        assert_eq!(registry.member_success_count(&settings, "relay-b"), 1);
+
+        // 仅当 relay-a 自身后续恢复成功时，才清零 relay-a 的连续失败计数。
+        registry.record_request_success_for(&settings, "relay-a");
+        assert_eq!(registry.member_failure_count(&settings, "relay-a"), 0);
+        assert_eq!(registry.member_success_count(&settings, "relay-a"), 1);
+
+        // 热更新加入 relay-c 后，旧流按 aggregate_id 回调绝不回滚成员列表也不误清 relay-c 统计。
+        let mut hot_reloaded = settings.clone();
+        hot_reloaded
+            .relay_profiles
+            .push(make_test_relay("relay-c", true));
+        hot_reloaded.aggregate_relay_profiles = vec![make_test_aggregate(
+            "agg-counts",
+            AggregateRelayStrategy::Failover,
+            &["relay-a", "relay-b", "relay-c"],
+        )];
+        let _ = registry
+            .select_for_request(&hot_reloaded, RotationContext::default())
+            .unwrap();
+        registry.record_request_failure_for(&hot_reloaded, "relay-b");
+        assert_eq!(
+            registry.select_for_probe(&hot_reloaded).unwrap().id,
+            "relay-c"
+        );
+        registry.record_request_event_by_aggregate_id(
+            "agg-counts",
+            "relay-a",
+            RotationEvent::Failure,
+        );
+        assert_eq!(
+            registry.select_for_probe(&hot_reloaded).unwrap().id,
+            "relay-c",
+            "旧流按 aggregate_id 回调绝不能把热更新后的 relay-c 回滚覆盖"
+        );
+
+        // ConversationRoundRobin 下故障节点被解绑，下一轮同会话不再死锁在坏节点。
+        let conv_settings = BackendSettings {
+            relay_profiles: vec![
+                make_test_relay("relay-a", true),
+                make_test_relay("relay-b", true),
+            ],
+            aggregate_relay_profiles: vec![make_test_aggregate(
+                "agg-conv-fail",
+                AggregateRelayStrategy::ConversationRoundRobin,
+                &["relay-a", "relay-b"],
+            )],
+            active_aggregate_relay_id: "agg-conv-fail".to_string(),
+            ..BackendSettings::default()
+        };
+        assert_eq!(
+            registry
+                .select_for_request(&conv_settings, RotationContext::for_conversation("conv-1"))
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        registry.record_request_event_by_aggregate_id(
+            "agg-conv-fail",
+            "relay-a",
+            RotationEvent::Failure,
+        );
+        assert_eq!(
+            registry
+                .select_for_request(&conv_settings, RotationContext::for_conversation("conv-1"))
+                .unwrap()
+                .id,
+            "relay-b"
         );
     }
 }

@@ -2864,6 +2864,8 @@ pub struct SseParser {
 pub struct SseFrame {
     pub event: Option<String>,
     pub data: String,
+    /// 该帧是否由无 `data:` 前缀的裸 JSON 错误行兼容解析而来；直通流据此判断是否须补发合规 SSE `error` 帧。
+    pub from_bare_json: bool,
 }
 
 impl SseParser {
@@ -2899,6 +2901,8 @@ impl SseParser {
     }
 
     fn process_line(&mut self, line: &str, frames: &mut Vec<SseFrame>) {
+        // 按 SSE UTF-8 流规范剥离行首 BOM，避免 `\u{feff}data:` / `\u{feff}event:` 被当成未知字段静默丢弃。
+        let line = line.trim_start_matches('\u{feff}');
         if line.is_empty() {
             self.flush_frame(frames);
             return;
@@ -2907,16 +2911,21 @@ impl SseParser {
             return;
         }
         // 兼容部分上游/Gemini 在 200 SSE 流里直接输出无 `data:` 前缀的裸 JSON 错误对象。
-        let trimmed = line.trim_start_matches('\u{feff}').trim();
-        if trimmed.starts_with('{') && self.data_lines.is_empty() && self.event_name.is_none() {
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                if val.get("error").is_some() {
-                    frames.push(SseFrame {
-                        event: Some("error".to_string()),
-                        data: trimmed.to_string(),
-                    });
-                    return;
-                }
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && self.data_lines.is_empty()
+            && self.event_name.is_none()
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            let has_non_null_error = val.get("error").is_some_and(|e| !e.is_null())
+                || val.pointer("/response/error").is_some_and(|e| !e.is_null());
+            if has_non_null_error {
+                frames.push(SseFrame {
+                    event: Some("error".to_string()),
+                    data: trimmed.to_string(),
+                    from_bare_json: true,
+                });
+                return;
             }
         }
         let (field, raw_value) = match line.split_once(':') {
@@ -2942,7 +2951,11 @@ impl SseParser {
         let event = self.event_name.take();
         let data = std::mem::take(&mut self.data_lines).join("\n");
         if !data.is_empty() || event.is_some() {
-            frames.push(SseFrame { event, data });
+            frames.push(SseFrame {
+                event,
+                data,
+                from_bare_json: false,
+            });
         }
     }
 }
@@ -2976,12 +2989,29 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].event.as_deref(), Some("message_start"));
         assert_eq!(frames[0].data, "{\"id\":\"1\"}");
+        assert!(!frames[0].from_bare_json);
         assert_eq!(frames[1].event, None);
         assert_eq!(frames[1].data, "[DONE]");
+        assert!(!frames[1].from_bare_json);
 
         let bare = parser.push(b"{\"error\":{\"message\":\"boom\"}}\n");
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].event.as_deref(), Some("error"));
+        assert!(bare[0].from_bare_json);
+
+        let mut bom_parser = SseParser::default();
+        let bom_frames = bom_parser.push(
+            "\u{feff}data: {\"error\":{\"code\":429,\"message\":\"bom 429\"}}\r\n\r\n\u{feff}event: response.failed\r\ndata: {\"error\":null}\r\n\r\n"
+                .as_bytes(),
+        );
+        assert_eq!(
+            bom_frames.len(),
+            2,
+            "行首 UTF-8 BOM 不得导致 data:/event: 被丢弃"
+        );
+        assert!(!bom_frames[0].from_bare_json);
+        assert!(bom_frames[0].data.contains("bom 429"));
+        assert_eq!(bom_frames[1].event.as_deref(), Some("response.failed"));
     }
 
     #[test]

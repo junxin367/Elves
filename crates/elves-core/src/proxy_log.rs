@@ -171,150 +171,114 @@ impl ProxyRequestAudit {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProxyRequestRecord {
-    pub id: String,
-    #[serde(flatten, default)]
-    pub audit: ProxyRequestAudit,
-    #[serde(default = "default_proxy_request_state")]
-    pub state: ProxyRequestState,
-    #[serde(default = "default_proxy_request_transport")]
-    pub transport: ProxyRequestTransport,
-    pub timestamp_ms: u64,
-    pub method: String,
-    pub path: String,
-    pub remote_addr: Option<String>,
-    pub model: Option<String>,
-    #[serde(default)]
-    pub upstream_request_model: Option<String>,
-    #[serde(default)]
-    pub upstream_response_model: Option<String>,
-    #[serde(default, alias = "cacheMissCompactionModel")]
-    pub independent_compaction_model: Option<String>,
-    #[serde(default)]
-    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
-    #[serde(default)]
-    pub reasoning_tokens: Option<u64>,
-    pub reasoning_effort: Option<String>,
-    pub reasoning_source: Option<String>,
-    // 旧日志未记录判定结果。新日志的 false 也必须保留，不能用不含 HTTP 请求头的正文重新推断。
-    #[serde(default)]
-    pub compaction_requested: Option<bool>,
-    #[serde(default)]
-    pub layered_compaction_triggered: bool,
-    #[serde(default)]
-    pub layered_compaction_retain_tokens: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_items: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_chars: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_before_response_body: Option<String>,
-    pub service_tier: Option<String>,
-    pub relay_id: Option<String>,
-    pub relay_name: Option<String>,
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub inbound_protocol: Option<String>,
-    #[serde(default)]
-    pub outbound_protocol: Option<String>,
-    #[serde(default)]
-    pub passthrough: Option<bool>,
-    #[serde(default)]
-    pub upstream_transport: Option<String>,
-    #[serde(default)]
-    pub fallback_count: Option<u32>,
-    pub response_protocol: Option<String>,
-    #[serde(default)]
-    pub status_code: Option<u16>,
-    #[serde(default)]
-    pub first_token_ms: Option<u64>,
-    #[serde(default)]
-    pub duration_ms: Option<u64>,
-    pub stream: bool,
-    pub request_bytes: usize,
-    #[serde(default)]
-    pub response_bytes: Option<usize>,
-    #[serde(default)]
-    pub response_captured_bytes: Option<usize>,
-    #[serde(default)]
-    pub response_truncated: bool,
-    pub request_body: String,
-    pub response_body: String,
-    pub error: Option<String>,
+/// 统一声明 `ProxyRequestRecord` 与 `ProxyRequestSummary` 的共享字段，保持全部公开字段名、
+/// 类型与 `serde` JSON 序列化布局完全不变，同时避免两份结构体维护重复字段样板。
+macro_rules! define_proxy_request_struct {
+    (
+        pub struct $name:ident {
+            after_reasoning: { $($after_reasoning:tt)* },
+            after_compaction_chars: { $($after_compaction_chars:tt)* },
+            tail: { $($tail:tt)* },
+        }
+    ) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct $name {
+            pub id: String,
+            #[serde(flatten, default)]
+            pub audit: ProxyRequestAudit,
+            #[serde(default = "default_proxy_request_state")]
+            pub state: ProxyRequestState,
+            #[serde(default = "default_proxy_request_transport")]
+            pub transport: ProxyRequestTransport,
+            pub timestamp_ms: u64,
+            pub method: String,
+            pub path: String,
+            pub remote_addr: Option<String>,
+            pub model: Option<String>,
+            #[serde(default)]
+            pub upstream_request_model: Option<String>,
+            #[serde(default)]
+            pub upstream_response_model: Option<String>,
+            #[serde(default, alias = "cacheMissCompactionModel")]
+            pub independent_compaction_model: Option<String>,
+            #[serde(default)]
+            pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
+            #[serde(default)]
+            pub reasoning_tokens: Option<u64>,
+            $($after_reasoning)*
+            pub reasoning_effort: Option<String>,
+            pub reasoning_source: Option<String>,
+            // 旧日志未记录判定结果；新日志的 false 也必须保留，不能用不含 HTTP 请求头的正文重新推断。
+            #[serde(default)]
+            pub compaction_requested: Option<bool>,
+            #[serde(default)]
+            pub layered_compaction_triggered: bool,
+            #[serde(default)]
+            pub layered_compaction_retain_tokens: Option<u32>,
+            #[serde(default)]
+            pub layered_compaction_retained_items: Option<u32>,
+            #[serde(default)]
+            pub layered_compaction_retained_chars: Option<u32>,
+            $($after_compaction_chars)*
+            pub service_tier: Option<String>,
+            pub relay_id: Option<String>,
+            pub relay_name: Option<String>,
+            pub endpoint: Option<String>,
+            #[serde(default)]
+            pub inbound_protocol: Option<String>,
+            #[serde(default)]
+            pub outbound_protocol: Option<String>,
+            #[serde(default)]
+            pub passthrough: Option<bool>,
+            #[serde(default)]
+            pub upstream_transport: Option<String>,
+            #[serde(default)]
+            pub fallback_count: Option<u32>,
+            pub response_protocol: Option<String>,
+            #[serde(default)]
+            pub status_code: Option<u16>,
+            #[serde(default)]
+            pub first_token_ms: Option<u64>,
+            #[serde(default)]
+            pub duration_ms: Option<u64>,
+            pub stream: bool,
+            pub request_bytes: usize,
+            #[serde(default)]
+            pub response_bytes: Option<usize>,
+            #[serde(default)]
+            pub response_captured_bytes: Option<usize>,
+            #[serde(default)]
+            pub response_truncated: bool,
+            $($tail)*
+            pub error: Option<String>,
+        }
+    };
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProxyRequestSummary {
-    pub id: String,
-    #[serde(flatten, default)]
-    pub audit: ProxyRequestAudit,
-    #[serde(default = "default_proxy_request_state")]
-    pub state: ProxyRequestState,
-    #[serde(default = "default_proxy_request_transport")]
-    pub transport: ProxyRequestTransport,
-    pub timestamp_ms: u64,
-    pub method: String,
-    pub path: String,
-    pub remote_addr: Option<String>,
-    pub model: Option<String>,
-    #[serde(default)]
-    pub upstream_request_model: Option<String>,
-    #[serde(default)]
-    pub upstream_response_model: Option<String>,
-    #[serde(default, alias = "cacheMissCompactionModel")]
-    pub independent_compaction_model: Option<String>,
-    #[serde(default)]
-    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
-    #[serde(default)]
-    pub reasoning_tokens: Option<u64>,
-    #[serde(default)]
-    pub output_tokens: Option<u64>,
-    pub reasoning_effort: Option<String>,
-    pub reasoning_source: Option<String>,
-    // None identifies indexes written before request-level compaction tracking.
-    #[serde(default)]
-    pub compaction_requested: Option<bool>,
-    #[serde(default)]
-    pub layered_compaction_triggered: bool,
-    #[serde(default)]
-    pub layered_compaction_retain_tokens: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_items: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_chars: Option<u32>,
-    pub service_tier: Option<String>,
-    pub relay_id: Option<String>,
-    pub relay_name: Option<String>,
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub inbound_protocol: Option<String>,
-    #[serde(default)]
-    pub outbound_protocol: Option<String>,
-    #[serde(default)]
-    pub passthrough: Option<bool>,
-    #[serde(default)]
-    pub upstream_transport: Option<String>,
-    #[serde(default)]
-    pub fallback_count: Option<u32>,
-    pub response_protocol: Option<String>,
-    #[serde(default)]
-    pub status_code: Option<u16>,
-    #[serde(default)]
-    pub first_token_ms: Option<u64>,
-    #[serde(default)]
-    pub duration_ms: Option<u64>,
-    pub stream: bool,
-    pub request_bytes: usize,
-    #[serde(default)]
-    pub response_bytes: Option<usize>,
-    #[serde(default)]
-    pub response_captured_bytes: Option<usize>,
-    #[serde(default)]
-    pub response_truncated: bool,
-    pub error: Option<String>,
+define_proxy_request_struct! {
+    pub struct ProxyRequestRecord {
+        after_reasoning: {},
+        after_compaction_chars: {
+            #[serde(default)]
+            pub layered_compaction_before_response_body: Option<String>,
+        },
+        tail: {
+            pub request_body: String,
+            pub response_body: String,
+        },
+    }
+}
+
+define_proxy_request_struct! {
+    pub struct ProxyRequestSummary {
+        after_reasoning: {
+            #[serde(default)]
+            pub output_tokens: Option<u64>,
+        },
+        after_compaction_chars: {},
+        tail: {},
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,7 +563,9 @@ fn request_result(record: &ProxyRequestRecord) -> (ProxyRequestAudit, Option<Str
     // response_body 可能已为客户端改写型号。历史摘要只保留传输层亲自观察到的同帧证据。
     audit.confirmed_response_model = record.audit.confirmed_response_model.clone();
     audit.outcome = observer.outcome.or(audit.outcome);
-    audit.error_code = observer.error_code.clone().or(audit.error_code);
+    // 已由网关/传输层显式写入的语义 error_code（如 upstream_timeout / incomplete_upstream_stream）优先保留，
+    // 避免从本地合成 SSE 错误帧重扫出的通用 api_error / server_error 反向覆盖。
+    audit.error_code = audit.error_code.or_else(|| observer.error_code.clone());
     let error = record.error.clone().or(observer.error).or_else(|| {
         (audit.outcome == Some(ProxyRequestOutcome::Failed))
             .then(|| {
@@ -1514,42 +1480,60 @@ fn read_summaries_at_path(path: &Path, limit: usize) -> std::io::Result<Vec<Prox
     Ok(summaries)
 }
 
-fn backfill_legacy_request_result(path: &Path, summaries: &mut [ProxyRequestSummary]) {
-    if !summaries.iter().any(needs_legacy_request_result) {
-        return;
-    }
-    let cache = LEGACY_REQUEST_RESULT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+fn with_legacy_path_cache<V, F>(
+    store: &'static OnceLock<Mutex<HashMap<PathBuf, HashMap<String, V>>>>,
+    path: &Path,
+    retain_ids: &HashSet<String>,
+    f: F,
+) where
+    F: FnOnce(&mut HashMap<String, V>),
+{
+    let cache = store.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap();
     if cache.len() > 4 && !cache.contains_key(path) {
         cache.clear();
     }
     let path_cache = cache.entry(path.to_path_buf()).or_default();
-    let completed_ids: HashSet<_> = summaries
+    path_cache.retain(|id, _| retain_ids.contains(id));
+    f(path_cache);
+}
+
+fn backfill_legacy_request_result(path: &Path, summaries: &mut [ProxyRequestSummary]) {
+    if !summaries.iter().any(needs_legacy_request_result) {
+        return;
+    }
+    let completed_ids: HashSet<String> = summaries
         .iter()
         .filter(|summary| summary.state == ProxyRequestState::Completed)
-        .map(|summary| summary.id.as_str())
+        .map(|summary| summary.id.clone())
         .collect();
-    path_cache.retain(|id, _| completed_ids.contains(id.as_str()));
-    for summary in summaries
-        .iter_mut()
-        .filter(|summary| needs_legacy_request_result(summary))
-    {
-        let result = if let Some(cached) = path_cache.get(&summary.id) {
-            cached.clone()
-        } else {
-            let Ok(Some(record)) = read_detail_record_at_path(path, &summary.id) else {
-                continue;
-            };
-            let result = ProxyRequestSummary::from(&record);
-            if summary.state == ProxyRequestState::Completed {
-                path_cache.insert(summary.id.clone(), result.clone());
+    with_legacy_path_cache(
+        &LEGACY_REQUEST_RESULT_CACHE,
+        path,
+        &completed_ids,
+        |path_cache| {
+            for summary in summaries
+                .iter_mut()
+                .filter(|summary| needs_legacy_request_result(summary))
+            {
+                let result = if let Some(cached) = path_cache.get(&summary.id) {
+                    cached.clone()
+                } else {
+                    let Ok(Some(record)) = read_detail_record_at_path(path, &summary.id) else {
+                        continue;
+                    };
+                    let result = ProxyRequestSummary::from(&record);
+                    if summary.state == ProxyRequestState::Completed {
+                        path_cache.insert(summary.id.clone(), result.clone());
+                    }
+                    result
+                };
+                summary.compaction_requested = result.compaction_requested;
+                summary.audit = result.audit;
+                summary.error = result.error;
             }
-            result
-        };
-        summary.compaction_requested = result.compaction_requested;
-        summary.audit = result.audit;
-        summary.error = result.error;
-    }
+        },
+    );
 }
 
 fn needs_legacy_request_result(summary: &ProxyRequestSummary) -> bool {
@@ -1561,38 +1545,36 @@ fn backfill_legacy_output_tokens(path: &Path, summaries: &mut [ProxyRequestSumma
     if !summaries.iter().any(needs_legacy_output_tokens) {
         return;
     }
-    let cache = LEGACY_OUTPUT_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache.lock().unwrap();
-    if cache.len() > 4 && !cache.contains_key(path) {
-        cache.clear();
-    }
-    let path_cache = cache.entry(path.to_path_buf()).or_default();
-    let visible_ids: HashSet<_> = summaries
-        .iter()
-        .map(|summary| summary.id.as_str())
-        .collect();
-    path_cache.retain(|id, _| visible_ids.contains(id.as_str()));
-
-    for summary in summaries
-        .iter_mut()
-        .filter(|summary| needs_legacy_output_tokens(summary))
-    {
-        if let Some(tokens) = path_cache.get(&summary.id) {
-            summary.output_tokens = *tokens;
-            continue;
-        }
-        if let Ok(record) = read_detail_record_at_path(path, &summary.id) {
-            let tokens = record.and_then(|record| {
-                (record.state == ProxyRequestState::Completed)
-                    .then(|| {
-                        extract_output_tokens_from_response_body(record.response_body.as_bytes())
-                    })
-                    .flatten()
-            });
-            path_cache.insert(summary.id.clone(), tokens);
-            summary.output_tokens = tokens;
-        }
-    }
+    let visible_ids: HashSet<String> = summaries.iter().map(|summary| summary.id.clone()).collect();
+    with_legacy_path_cache(
+        &LEGACY_OUTPUT_TOKEN_CACHE,
+        path,
+        &visible_ids,
+        |path_cache| {
+            for summary in summaries
+                .iter_mut()
+                .filter(|summary| needs_legacy_output_tokens(summary))
+            {
+                if let Some(tokens) = path_cache.get(&summary.id) {
+                    summary.output_tokens = *tokens;
+                    continue;
+                }
+                if let Ok(record) = read_detail_record_at_path(path, &summary.id) {
+                    let tokens = record.and_then(|record| {
+                        (record.state == ProxyRequestState::Completed)
+                            .then(|| {
+                                extract_output_tokens_from_response_body(
+                                    record.response_body.as_bytes(),
+                                )
+                            })
+                            .flatten()
+                    });
+                    path_cache.insert(summary.id.clone(), tokens);
+                    summary.output_tokens = tokens;
+                }
+            }
+        },
+    );
 }
 
 fn needs_legacy_output_tokens(summary: &ProxyRequestSummary) -> bool {

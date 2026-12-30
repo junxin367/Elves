@@ -814,8 +814,10 @@ impl UpstreamWsPool {
                         continue;
                     }
 
-                    // 错误帧处理。
-                    if matches!(event_type.as_deref(), Some("error" | "response.failed")) {
+                    // 错误帧处理（含 response.completed 内嵌 status == "failed" 或非空 response.error）。
+                    if matches!(event_type.as_deref(), Some("error" | "response.failed"))
+                        || ws_event_is_embedded_failure(parsed.as_ref())
+                    {
                         let _ = socket.close(None).await;
                         return Err(classify_ws_prelude_error(
                             parsed.as_ref(),
@@ -864,6 +866,7 @@ impl UpstreamWsPool {
                                     | "response.done"
                                     | "response.incomplete"
                                     | "response.cancelled"
+                                    | "response.canceled"
                             )
                         );
                     prelude.frames.push((event_type, text));
@@ -919,6 +922,11 @@ impl TurnPrelude {
                 }
             }
         }
+        if ws_event_is_embedded_failure(parsed) {
+            self.completed_id = None;
+            self.output_digests_valid = false;
+            return;
+        }
         if matches!(event_type, Some("response.completed" | "response.done")) {
             self.completed_id = parsed
                 .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
@@ -936,6 +944,14 @@ impl TurnPrelude {
     }
 }
 
+fn ws_event_is_embedded_failure(parsed: Option<&Value>) -> bool {
+    let Some(val) = parsed else {
+        return false;
+    };
+    val.pointer("/response/status").and_then(Value::as_str) == Some("failed")
+        || super::stream_guard::non_null_response_error(val).is_some()
+}
+
 fn classify_ws_prelude_error(
     parsed: Option<&Value>,
     raw_text: &str,
@@ -946,11 +962,7 @@ fn classify_ws_prelude_error(
     let raw_status = parsed.and_then(extract_ws_error_status);
     let status = raw_status.unwrap_or(502);
     let code = parsed
-        .and_then(|v| {
-            v.pointer("/error/code")
-                .or_else(|| v.pointer("/response/error/code"))
-                .and_then(Value::as_str)
-        })
+        .and_then(super::stream_guard::extract_sse_error_code)
         .unwrap_or_default();
 
     // 复用连接首字节前收到任意错误帧，直接放弃旧连接并整包新建重发（对齐 Magpie `codex_socket.go`）。
@@ -962,7 +974,7 @@ fn classify_ws_prelude_error(
 
     // 连接上限错误无论新旧连接均静默回退 HTTP POST。
     if matches!(
-        code,
+        code.as_str(),
         "websocket_connection_limit_reached" | "connection_limit_exceeded"
     ) {
         return TurnAttempt::FallbackHttp {
@@ -1119,40 +1131,20 @@ fn is_terminal_ws_event(event: Option<&str>) -> bool {
                 | "response.incomplete"
                 | "response.failed"
                 | "response.cancelled"
+                | "response.canceled"
                 | "error"
         )
     )
 }
 
 fn extract_ws_error_status(val: &Value) -> Option<u16> {
-    val.get("status")
-        .or_else(|| val.get("status_code"))
-        .or_else(|| val.pointer("/error/status"))
-        .or_else(|| val.pointer("/error/status_code"))
-        .and_then(Value::as_u64)
-        .and_then(|s| u16::try_from(s).ok())
-        .filter(|s| (400..600).contains(s))
+    super::stream_guard::extract_explicit_numeric_error_status(val).or_else(|| {
+        (super::stream_guard::extract_structured_kind_error_status(val) == Some(429)).then_some(429)
+    })
 }
 
 fn extract_ws_error_headers(val: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for source in [val.get("headers"), val.pointer("/error/headers")] {
-        let Some(map) = source.and_then(Value::as_object) else {
-            continue;
-        };
-        for (k, v) in map {
-            let lower = k.to_ascii_lowercase();
-            let text = match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => continue,
-            };
-            if !text.is_empty() && !out.iter().any(|(ek, _)| ek == &lower) {
-                out.push((lower, text));
-            }
-        }
-    }
-    out
+    super::stream_guard::merge_sse_error_headers(&[], Some(val))
 }
 
 fn unwrap_ws_error_body(parsed: Option<&Value>, raw_text: &str) -> Vec<u8> {
@@ -1608,5 +1600,103 @@ fn canonical_json(value: &Value) -> String {
             out
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_embedded_failure_handles_null_top_level_error_and_american_canceled_terminal() {
+        let payload = json!({
+            "type": "response.completed",
+            "error": null,
+            "response": {
+                "id": "resp_bad_inner",
+                "status": "completed",
+                "error": {
+                    "code": "server_error",
+                    "message": "inner ws boom"
+                }
+            }
+        });
+        assert!(
+            ws_event_is_embedded_failure(Some(&payload)),
+            "顶层 error: null 绝不能短路漏检内层 /response/error"
+        );
+
+        let mut prelude = TurnPrelude::new();
+        prelude.track_event(Some("response.completed"), Some(&payload));
+        assert!(
+            prelude.completed_id.is_none(),
+            "包含内层 /response/error 的连接绝不能保留 completed_id 放回 UpstreamWsPool"
+        );
+
+        assert!(
+            is_terminal_ws_event(Some("response.canceled")),
+            "必须支持 OpenAI Responses 美式拼写 response.canceled 终态"
+        );
+        assert!(is_terminal_ws_event(Some("response.cancelled")));
+    }
+
+    #[test]
+    fn ws_prelude_error_classifier_preserves_nested_429_headers_and_non_null_code() {
+        let rl_payload = json!({
+            "type": "response.failed",
+            "status": null,
+            "error": null,
+            "response": {
+                "status": "failed",
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "message": "ws nested 429",
+                    "retry-after": 19,
+                    "headers": {
+                        "x-ratelimit-remaining": "0",
+                        "set-cookie": "bad=1"
+                    }
+                }
+            }
+        });
+        let raw = serde_json::to_string(&rl_payload).unwrap();
+        match classify_ws_prelude_error(Some(&rl_payload), &raw, "relay.example", false, false) {
+            TurnAttempt::Ready(UpstreamWsOutcome::UpstreamError {
+                status,
+                headers,
+                body,
+            }) => {
+                assert_eq!(status, 429);
+                assert!(
+                    headers.iter().any(|(k, v)| k == "retry-after" && v == "19"),
+                    "必须保留 /response/error/retry-after，实际：{headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "x-ratelimit-remaining" && v == "0")
+                );
+                assert!(!headers.iter().any(|(k, _)| k == "set-cookie"));
+                assert!(String::from_utf8_lossy(&body).contains("ws nested 429"));
+            }
+            _ => panic!("WS 首帧内嵌 429 必须原样透传 429，绝不能回退 HTTP 或冷却宿主"),
+        }
+
+        let limit_payload = json!({
+            "type": "error",
+            "error": { "code": null },
+            "response": {
+                "error": { "code": "websocket_connection_limit_reached" }
+            }
+        });
+        match classify_ws_prelude_error(Some(&limit_payload), "{}", "relay.example", false, false) {
+            TurnAttempt::FallbackHttp {
+                shun_relay_host: None,
+                ..
+            } => {}
+            _ => panic!(
+                "error.code 为 null 时必须穿透 /response/error/code 识别连接上限且不冷却宿主"
+            ),
+        }
     }
 }

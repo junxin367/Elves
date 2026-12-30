@@ -17,6 +17,7 @@ pub mod downstream_ws;
 pub mod gemini;
 pub mod ir;
 pub mod responses;
+mod stream_guard;
 pub mod upstream_ws;
 
 use std::collections::{HashMap, HashSet};
@@ -56,7 +57,8 @@ use crate::proxy_log::{
     enqueue_record_nonblocking,
 };
 use crate::relay_rotation::{
-    RotationContext, RotationEvent, fallback_relays_after, record_relay_request_event,
+    RotationContext, RotationEvent, fallback_relays_after,
+    record_relay_request_event_by_aggregate_id, record_relay_request_event_for,
     select_relay_for_request,
 };
 use crate::request_headers::{RequestContext, ResponsesRequestOperation, UpstreamHeaderRoute};
@@ -763,7 +765,7 @@ impl Gateway {
         mut dispatch_track: Option<&mut DispatchTrack>,
     ) -> GatewayResponse {
         if is_aggregate {
-            record_relay_request_event(settings, RotationEvent::Success);
+            record_relay_request_event_for(settings, Some(&upstream.id), RotationEvent::Success);
         }
         audit.record_attempt(model, Some(status), None);
         if should_log {
@@ -1589,6 +1591,15 @@ impl OutboundDecoder {
         }
     }
 
+    fn protocol(&self) -> RelayProtocol {
+        match self {
+            Self::Responses(_) => RelayProtocol::Responses,
+            Self::Chat(_) => RelayProtocol::ChatCompletions,
+            Self::Anthropic(_) => RelayProtocol::Anthropic,
+            Self::Gemini(_) => RelayProtocol::Gemini,
+        }
+    }
+
     fn decode_frame(&mut self, event: Option<&str>, data: &str) -> Vec<IrEvent> {
         match self {
             Self::Responses(d) => d.decode_frame(event, data),
@@ -1694,6 +1705,12 @@ fn format_inbound_sse_error(inbound_protocol: RelayProtocol, message: &str) -> V
     }
 }
 
+pub(super) struct StreamRotationContext {
+    pub(super) aggregate_id: String,
+    pub(super) relay_id: String,
+    pub(super) allow_failover_advance: bool,
+}
+
 struct StreamLogContext {
     enabled: bool,
     record_id: String,
@@ -1720,6 +1737,7 @@ struct StreamLogContext {
     request_body: String,
     audit: ProxyRequestAudit,
     cache_observer: Option<CacheResponseObserver>,
+    rotation: Option<StreamRotationContext>,
 }
 
 impl StreamLogContext {
@@ -1742,6 +1760,7 @@ impl StreamLogContext {
         request_body: String,
         audit: ProxyRequestAudit,
         cache_observer: Option<CacheResponseObserver>,
+        rotation: Option<StreamRotationContext>,
     ) -> Self {
         Self {
             enabled,
@@ -1769,6 +1788,7 @@ impl StreamLogContext {
             request_body,
             audit,
             cache_observer,
+            rotation,
         }
     }
 }
@@ -1779,6 +1799,7 @@ struct SseRelayState {
     truncated: bool,
     observer: UpstreamResponseModelObserver,
     log_proto: RelayProtocol,
+    tail_newline: stream_guard::TailNewlineTracker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1786,6 +1807,24 @@ enum IrForwardStatus {
     Continue,
     Terminal,
     ClientDisconnected,
+}
+
+fn apply_ir_forward_status(
+    status: IrForwardStatus,
+    done_emitted: &mut bool,
+    client_disconnected: &mut bool,
+) -> bool {
+    match status {
+        IrForwardStatus::Continue => false,
+        IrForwardStatus::Terminal => {
+            *done_emitted = true;
+            true
+        }
+        IrForwardStatus::ClientDisconnected => {
+            *client_disconnected = true;
+            true
+        }
+    }
 }
 
 async fn emit_sse_relay_chunk(
@@ -1798,7 +1837,149 @@ async fn emit_sse_relay_chunk(
         state.truncated = true;
     }
     state.observer.observe_sse_chunk(&chunk, state.log_proto);
+    state.tail_newline.observe(&chunk);
     tx.send(Ok(chunk)).await.is_ok()
+}
+
+async fn emit_synthetic_sse_error_frame(
+    tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    state: &mut SseRelayState,
+    inbound_protocol: RelayProtocol,
+    message: &str,
+) {
+    let prefix = state.tail_newline.separator_before_error_frame();
+    let err_frame = format_inbound_sse_error(inbound_protocol, message);
+    let payload = if prefix.is_empty() {
+        err_frame
+    } else {
+        let mut combined = Vec::with_capacity(prefix.len() + err_frame.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(&err_frame);
+        combined
+    };
+    let chunk = Bytes::from(payload);
+    // 本地合成错误帧不喂给 UpstreamResponseModelObserver，避免合成字段覆盖真实 error_code（如 upstream_timeout）。
+    state.total_bytes = state.total_bytes.saturating_add(chunk.len());
+    if append_capture(&mut state.captured, &chunk) {
+        state.truncated = true;
+    }
+    state.tail_newline.observe(&chunk);
+    let _ = tx.send(Ok(chunk)).await;
+}
+
+fn finalize_stream_rotation(
+    rotation: Option<StreamRotationContext>,
+    stream_error: Option<&stream_guard::ObservedStreamError>,
+    saw_success_terminal: bool,
+) {
+    let Some(rotation) = rotation else {
+        return;
+    };
+    if let Some(err) = stream_error {
+        if err.count_as_upstream_failure && rotation.allow_failover_advance {
+            record_relay_request_event_by_aggregate_id(
+                &rotation.aggregate_id,
+                &rotation.relay_id,
+                RotationEvent::Failure,
+            );
+        }
+    } else if saw_success_terminal && rotation.allow_failover_advance {
+        record_relay_request_event_by_aggregate_id(
+            &rotation.aggregate_id,
+            &rotation.relay_id,
+            RotationEvent::Success,
+        );
+    }
+}
+
+fn finalize_stream_log_record(
+    mut log_ctx: StreamLogContext,
+    mut relay: SseRelayState,
+    first_token_ms: Option<u64>,
+    stream_error: Option<stream_guard::ObservedStreamError>,
+    stream_timed_out: bool,
+) {
+    if !log_ctx.enabled {
+        return;
+    }
+    relay.observer.finish_sse(relay.log_proto);
+    log_ctx.audit.observe_response(&relay.observer);
+    let status_code = if let Some(err) = stream_error.as_ref() {
+        log_ctx.audit.outcome = Some(ProxyRequestOutcome::Failed);
+        log_ctx.audit.confirmed_response_model = None;
+        if stream_timed_out {
+            log_ctx.audit.error_code = Some("upstream_timeout".to_string());
+        } else if log_ctx.audit.error_code.is_none() {
+            log_ctx.audit.error_code = err
+                .error_code
+                .clone()
+                .or_else(|| Some("upstream_stream_error".to_string()));
+        }
+        if let Some(attempt) = log_ctx.audit.upstream_attempts.last_mut() {
+            attempt.outcome = Some(ProxyRequestOutcome::Failed);
+            if stream_timed_out || attempt.error_code.is_none() {
+                attempt.error_code = log_ctx.audit.error_code.clone();
+            }
+            if attempt.error.is_none() {
+                attempt.error = Some(err.message.clone());
+            }
+        }
+        if stream_timed_out {
+            504
+        } else {
+            err.status_code
+        }
+    } else {
+        200
+    };
+    let record = ProxyRequestRecord {
+        id: log_ctx.record_id,
+        audit: log_ctx.audit,
+        state: ProxyRequestState::Completed,
+        transport: log_ctx.transport,
+        timestamp_ms: log_ctx.timestamp_ms,
+        method: log_ctx.method,
+        path: log_ctx.path,
+        remote_addr: log_ctx.remote_addr,
+        model: (!log_ctx.model.is_empty()).then_some(log_ctx.model.clone()),
+        upstream_request_model: (!log_ctx.model.is_empty()).then_some(log_ctx.model),
+        upstream_response_model: relay.observer.model(),
+        independent_compaction_model: None,
+        independent_compaction_usage: None,
+        reasoning_tokens: crate::proxy_log::extract_reasoning_tokens_from_response_body(
+            &relay.captured,
+        ),
+        reasoning_effort: log_ctx.reasoning_effort,
+        reasoning_source: log_ctx.reasoning_source,
+        compaction_requested: Some(log_ctx.compaction_requested),
+        layered_compaction_triggered: false,
+        layered_compaction_retain_tokens: None,
+        layered_compaction_retained_items: None,
+        layered_compaction_retained_chars: None,
+        layered_compaction_before_response_body: None,
+        service_tier: log_ctx.service_tier,
+        relay_id: Some(log_ctx.relay_id),
+        relay_name: Some(log_ctx.relay_name),
+        endpoint: Some(log_ctx.endpoint),
+        inbound_protocol: Some(log_ctx.inbound_protocol.as_str().to_string()),
+        outbound_protocol: Some(log_ctx.outbound_protocol.as_str().to_string()),
+        passthrough: Some(log_ctx.passthrough),
+        upstream_transport: Some(log_ctx.upstream_transport.as_str().to_string()),
+        fallback_count: Some(log_ctx.fallback_count),
+        response_protocol: Some(log_ctx.outbound_protocol.as_str().to_string()),
+        status_code: Some(status_code),
+        first_token_ms,
+        duration_ms: Some(log_ctx.started_at.elapsed().as_millis() as u64),
+        stream: true,
+        request_bytes: log_ctx.request_bytes,
+        response_bytes: Some(relay.total_bytes),
+        response_captured_bytes: Some(relay.captured.len()),
+        response_truncated: relay.truncated,
+        request_body: log_ctx.request_body,
+        response_body: String::from_utf8_lossy(&relay.captured).to_string(),
+        error: stream_error.map(|err| err.message),
+    };
+    let _ = enqueue_record_nonblocking(&record);
 }
 
 async fn forward_decoded_ir_events(
@@ -1806,12 +1987,55 @@ async fn forward_decoded_ir_events(
     encoder: &mut InboundEncoder,
     tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
     state: &mut SseRelayState,
-    mut stream_error: Option<&mut Option<String>>,
+    stream_error: Option<&mut Option<stream_guard::ObservedStreamError>>,
 ) -> IrForwardStatus {
+    forward_decoded_ir_events_with_raw_hint(events, encoder, tx, state, stream_error, None).await
+}
+
+async fn decode_and_forward_sse_frame(
+    frame: &ir::SseFrame,
+    dec: &mut OutboundDecoder,
+    enc: &mut InboundEncoder,
+    tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    relay: &mut SseRelayState,
+    stream_error: &mut Option<stream_guard::ObservedStreamError>,
+) -> IrForwardStatus {
+    let outbound_protocol = dec.protocol();
+    let events = dec.decode_frame(frame.event.as_deref(), &frame.data);
+    let raw_hint = events
+        .iter()
+        .any(|ev| matches!(ev, IrEvent::Error { .. }))
+        .then(|| {
+            stream_guard::classify_raw_frame_stream_error(
+                outbound_protocol,
+                frame.event.as_deref(),
+                &frame.data,
+            )
+        })
+        .flatten();
+    forward_decoded_ir_events_with_raw_hint(events, enc, tx, relay, Some(stream_error), raw_hint)
+        .await
+}
+
+async fn forward_decoded_ir_events_with_raw_hint(
+    events: impl IntoIterator<Item = IrEvent>,
+    encoder: &mut InboundEncoder,
+    tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    state: &mut SseRelayState,
+    mut stream_error: Option<&mut Option<stream_guard::ObservedStreamError>>,
+    raw_frame_error: Option<stream_guard::ObservedStreamError>,
+) -> IrForwardStatus {
+    let mut raw_hint = raw_frame_error;
     for ev in events {
         let is_terminal = if let Some(err_slot) = stream_error.as_deref_mut() {
-            if let IrEvent::Error { ref message, .. } = ev {
-                *err_slot = Some(message.clone());
+            if let IrEvent::Error {
+                ref code,
+                ref message,
+            } = ev
+            {
+                *err_slot = Some(raw_hint.take().unwrap_or_else(|| {
+                    stream_guard::classify_ir_stream_error(code.as_deref(), message)
+                }));
             }
             matches!(ev, IrEvent::Done { .. } | IrEvent::Error { .. })
         } else {
@@ -1829,6 +2053,21 @@ async fn forward_decoded_ir_events(
     IrForwardStatus::Continue
 }
 
+fn observe_passthrough_frames(
+    guard: &mut stream_guard::PassthroughSseGuard,
+    inbound_protocol: RelayProtocol,
+    frames: Vec<ir::SseFrame>,
+    stream_error: &mut Option<stream_guard::ObservedStreamError>,
+) {
+    for frame in frames {
+        if let Some(err_info) = guard.observe_frame(inbound_protocol, &frame)
+            && stream_error.is_none()
+        {
+            *stream_error = Some(err_info);
+        }
+    }
+}
+
 fn build_streaming_gateway_response(
     mut upstream_stream: Pin<Box<dyn Stream<Item = Result<Bytes, anyhow::Error>> + Send>>,
     headers: Vec<(String, String)>,
@@ -1843,7 +2082,9 @@ fn build_streaming_gateway_response(
 
     tokio::spawn(async move {
         let mut cache_observer = log_ctx.cache_observer.take();
+        let rotation = log_ctx.rotation.take();
         let mut sse_parser = SseParser::default();
+        let mut passthrough_guard = stream_guard::PassthroughSseGuard::default();
         let mut decoder = if passthrough {
             None
         } else {
@@ -1868,9 +2109,11 @@ fn build_streaming_gateway_response(
             truncated: false,
             observer: UpstreamResponseModelObserver::default(),
             log_proto: inbound_protocol,
+            tail_newline: stream_guard::TailNewlineTracker::default(),
         };
         let mut first_token_ms: Option<u64> = None;
-        let mut stream_error: Option<String> = None;
+        let mut stream_error: Option<stream_guard::ObservedStreamError> = None;
+        let mut stream_timed_out = false;
         let mut client_disconnected = false;
         let mut done_emitted = false;
 
@@ -1884,10 +2127,13 @@ fn build_streaming_gateway_response(
                 timed = tokio::time::timeout(idle_timeout, upstream_stream.next()) => {
                     match timed {
                         Ok(item) => item,
-                        Err(_) => Some(Err(anyhow::anyhow!(
-                            "上游流超过空闲超时（{}s）无新数据",
-                            idle_timeout.as_secs()
-                        ))),
+                        Err(_) => {
+                            stream_timed_out = true;
+                            Some(Err(anyhow::anyhow!(
+                                "上游流超过空闲超时（{}s）无新数据",
+                                idle_timeout.as_secs()
+                            )))
+                        }
                     }
                 }
             };
@@ -1904,64 +2150,141 @@ fn build_streaming_gateway_response(
                         first_token_ms = Some(log_ctx.started_at.elapsed().as_millis() as u64);
                     }
                     if passthrough {
+                        // 在向 tx 转发前单遍观测直通 SSE 终态与流内错误帧，确保错误发生早于下游断链时
+                        // 仍能准确触发聚合降权，且正常终态后下游 WS 立即关闭 rx 时仍能记为成功。
+                        observe_passthrough_frames(
+                            &mut passthrough_guard,
+                            inbound_protocol,
+                            sse_parser.push(&chunk),
+                            &mut stream_error,
+                        );
                         if !emit_sse_relay_chunk(&tx, &mut relay, chunk).await {
                             client_disconnected = true;
+                            break 'stream_loop;
+                        }
+                        if let Some(err_info) = stream_error.as_ref() {
+                            if !err_info.already_protocol_compliant {
+                                emit_synthetic_sse_error_frame(
+                                    &tx,
+                                    &mut relay,
+                                    inbound_protocol,
+                                    &err_info.message,
+                                )
+                                .await;
+                            }
                             break 'stream_loop;
                         }
                     } else {
                         let dec = decoder.as_mut().expect("decoder");
                         let enc = encoder.as_mut().expect("encoder");
                         for frame in sse_parser.push(&chunk) {
-                            let events = dec.decode_frame(frame.event.as_deref(), &frame.data);
-                            match forward_decoded_ir_events(
-                                events,
+                            let status = decode_and_forward_sse_frame(
+                                &frame,
+                                dec,
                                 enc,
                                 &tx,
                                 &mut relay,
-                                Some(&mut stream_error),
+                                &mut stream_error,
                             )
-                            .await
-                            {
-                                IrForwardStatus::Continue => {}
-                                IrForwardStatus::Terminal => {
-                                    done_emitted = true;
-                                    break 'stream_loop;
-                                }
-                                IrForwardStatus::ClientDisconnected => {
-                                    client_disconnected = true;
-                                    break 'stream_loop;
-                                }
+                            .await;
+                            if apply_ir_forward_status(
+                                status,
+                                &mut done_emitted,
+                                &mut client_disconnected,
+                            ) {
+                                break 'stream_loop;
                             }
                         }
                     }
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    stream_error = Some(msg.clone());
-                    let err_frame = format_inbound_sse_error(inbound_protocol, &msg);
-                    relay.total_bytes = relay.total_bytes.saturating_add(err_frame.len());
-                    if append_capture(&mut relay.captured, &err_frame) {
-                        relay.truncated = true;
-                    }
-                    let _ = tx.send(Ok(Bytes::from(err_frame))).await;
+                    stream_error = Some(stream_guard::ObservedStreamError {
+                        message: msg.clone(),
+                        status_code: if stream_timed_out { 504 } else { 502 },
+                        error_code: Some(if stream_timed_out {
+                            "upstream_timeout".to_string()
+                        } else {
+                            "upstream_stream_error".to_string()
+                        }),
+                        count_as_upstream_failure: true,
+                        already_protocol_compliant: true,
+                    });
+                    emit_synthetic_sse_error_frame(&tx, &mut relay, inbound_protocol, &msg).await;
                     break 'stream_loop;
                 }
             }
         }
 
-        if !passthrough && !client_disconnected && !done_emitted && stream_error.is_none() {
+        if passthrough && !client_disconnected && stream_error.is_none() {
+            observe_passthrough_frames(
+                &mut passthrough_guard,
+                inbound_protocol,
+                sse_parser.finish(),
+                &mut stream_error,
+            );
+            if stream_error.is_none() {
+                stream_error = passthrough_guard.take_error();
+            }
+            if let Some(err_info) = stream_error.as_ref() {
+                if !err_info.already_protocol_compliant {
+                    emit_synthetic_sse_error_frame(
+                        &tx,
+                        &mut relay,
+                        inbound_protocol,
+                        &err_info.message,
+                    )
+                    .await;
+                }
+            } else if !passthrough_guard.saw_terminal {
+                let msg = "上游直通流在收到终态事件前意外中断".to_string();
+                stream_error = Some(stream_guard::ObservedStreamError {
+                    message: msg.clone(),
+                    status_code: 502,
+                    error_code: Some("incomplete_upstream_stream".to_string()),
+                    count_as_upstream_failure: true,
+                    already_protocol_compliant: true,
+                });
+                emit_synthetic_sse_error_frame(&tx, &mut relay, inbound_protocol, &msg).await;
+            }
+        } else if !passthrough && !client_disconnected && !done_emitted && stream_error.is_none() {
             let dec = decoder.as_mut().expect("decoder");
             let enc = encoder.as_mut().expect("encoder");
             for frame in sse_parser.finish() {
-                let events = dec.decode_frame(frame.event.as_deref(), &frame.data);
-                if forward_decoded_ir_events(events, enc, &tx, &mut relay, None).await
-                    == IrForwardStatus::ClientDisconnected
-                {
+                let status = decode_and_forward_sse_frame(
+                    &frame,
+                    dec,
+                    enc,
+                    &tx,
+                    &mut relay,
+                    &mut stream_error,
+                )
+                .await;
+                if apply_ir_forward_status(status, &mut done_emitted, &mut client_disconnected) {
                     break;
                 }
             }
-            let _ = forward_decoded_ir_events(dec.finish(), enc, &tx, &mut relay, None).await;
+            if !client_disconnected && !done_emitted && stream_error.is_none() {
+                let status = forward_decoded_ir_events(
+                    dec.finish(),
+                    enc,
+                    &tx,
+                    &mut relay,
+                    Some(&mut stream_error),
+                )
+                .await;
+                if status == IrForwardStatus::Terminal {
+                    done_emitted = true;
+                }
+            }
         }
+
+        let saw_success_terminal = if passthrough {
+            passthrough_guard.saw_terminal
+        } else {
+            done_emitted
+        } && stream_error.is_none();
+        finalize_stream_rotation(rotation, stream_error.as_ref(), saw_success_terminal);
 
         if let Some(obs) = cache_observer.take() {
             // 下游 WS 收到 response.completed 后会立即关闭 rx 触发 biased select 置 client_disconnected = true；
@@ -1971,58 +2294,13 @@ fn build_streaming_gateway_response(
             }
         }
 
-        if log_ctx.enabled {
-            relay.observer.finish_sse(relay.log_proto);
-            log_ctx.audit.observe_response(&relay.observer);
-            let record = ProxyRequestRecord {
-                id: log_ctx.record_id,
-                audit: log_ctx.audit,
-                state: ProxyRequestState::Completed,
-                transport: log_ctx.transport,
-                timestamp_ms: log_ctx.timestamp_ms,
-                method: log_ctx.method,
-                path: log_ctx.path,
-                remote_addr: log_ctx.remote_addr,
-                model: (!log_ctx.model.is_empty()).then_some(log_ctx.model.clone()),
-                upstream_request_model: (!log_ctx.model.is_empty()).then_some(log_ctx.model),
-                upstream_response_model: relay.observer.model(),
-                independent_compaction_model: None,
-                independent_compaction_usage: None,
-                reasoning_tokens: crate::proxy_log::extract_reasoning_tokens_from_response_body(
-                    &relay.captured,
-                ),
-                reasoning_effort: log_ctx.reasoning_effort,
-                reasoning_source: log_ctx.reasoning_source,
-                compaction_requested: Some(log_ctx.compaction_requested),
-                layered_compaction_triggered: false,
-                layered_compaction_retain_tokens: None,
-                layered_compaction_retained_items: None,
-                layered_compaction_retained_chars: None,
-                layered_compaction_before_response_body: None,
-                service_tier: log_ctx.service_tier,
-                relay_id: Some(log_ctx.relay_id),
-                relay_name: Some(log_ctx.relay_name),
-                endpoint: Some(log_ctx.endpoint),
-                inbound_protocol: Some(log_ctx.inbound_protocol.as_str().to_string()),
-                outbound_protocol: Some(log_ctx.outbound_protocol.as_str().to_string()),
-                passthrough: Some(log_ctx.passthrough),
-                upstream_transport: Some(log_ctx.upstream_transport.as_str().to_string()),
-                fallback_count: Some(log_ctx.fallback_count),
-                response_protocol: Some(log_ctx.outbound_protocol.as_str().to_string()),
-                status_code: Some(if stream_error.is_some() { 502 } else { 200 }),
-                first_token_ms,
-                duration_ms: Some(log_ctx.started_at.elapsed().as_millis() as u64),
-                stream: true,
-                request_bytes: log_ctx.request_bytes,
-                response_bytes: Some(relay.total_bytes),
-                response_captured_bytes: Some(relay.captured.len()),
-                response_truncated: relay.truncated,
-                request_body: log_ctx.request_body,
-                response_body: String::from_utf8_lossy(&relay.captured).to_string(),
-                error: stream_error,
-            };
-            let _ = enqueue_record_nonblocking(&record);
-        }
+        finalize_stream_log_record(
+            log_ctx,
+            relay,
+            first_token_ms,
+            stream_error,
+            stream_timed_out,
+        );
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -2122,7 +2400,8 @@ pub(crate) fn choices_has_finish_reason(payload: &Value) -> bool {
             choices.iter().any(|choice| {
                 choice
                     .get("finish_reason")
-                    .is_some_and(|reason| !reason.is_null())
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| !reason.trim().is_empty())
             })
         })
 }
@@ -2144,8 +2423,804 @@ pub fn json_error_response(status: u16, code: &str, message: &str) -> GatewayRes
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::proxy_log::find_record;
+    use crate::relay_rotation::{
+        RotationContext, select_relay_for_probe, select_relay_for_request,
+    };
+    use crate::settings::{AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy};
+
+    pub(super) async fn lock_gateway_global_test_state() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
+    struct ScopedTestProxyLogPath {
+        prev: Option<std::path::PathBuf>,
+    }
+
+    impl ScopedTestProxyLogPath {
+        fn new(path: std::path::PathBuf) -> Self {
+            let prev = crate::paths::set_proxy_log_path_for_tests(Some(path));
+            Self { prev }
+        }
+    }
+
+    impl Drop for ScopedTestProxyLogPath {
+        fn drop(&mut self) {
+            let _ = crate::paths::set_proxy_log_path_for_tests(self.prev.take());
+        }
+    }
+
+    pub(super) fn test_failover_settings_with_origins(
+        agg_id: &str,
+        primary_origin: &str,
+        backup_origin: &str,
+        detected_proto: Option<RelayProtocol>,
+    ) -> BackendSettings {
+        use crate::settings::DetectedProtocolEndpoint;
+        let make_relay = |id: &str, origin: &str| {
+            let detected_protocols = detected_proto
+                .map(|proto| {
+                    let base = match proto {
+                        RelayProtocol::Anthropic => origin.to_string(),
+                        RelayProtocol::Gemini => format!("{origin}/v1beta"),
+                        RelayProtocol::Responses | RelayProtocol::ChatCompletions => {
+                            format!("{origin}/v1")
+                        }
+                    };
+                    vec![DetectedProtocolEndpoint {
+                        protocol: proto,
+                        supported: true,
+                        base_url: base,
+                        status_code: Some(200),
+                        latency_ms: Some(5),
+                        message: String::new(),
+                    }]
+                })
+                .unwrap_or_default();
+            RelayProfile {
+                id: id.to_string(),
+                name: id.to_string(),
+                base_url: origin.to_string(),
+                api_key: format!("sk-{id}"),
+                enabled: true,
+                weight: 1,
+                detected_protocols,
+                ..RelayProfile::default()
+            }
+        };
+        BackendSettings {
+            relay_profiles_enabled: true,
+            relay_profiles: vec![
+                make_relay("relay-a", primary_origin),
+                make_relay("relay-b", backup_origin),
+            ],
+            aggregate_relay_profiles: vec![AggregateRelayProfile {
+                id: agg_id.to_string(),
+                name: "test-agg".to_string(),
+                strategy: AggregateRelayStrategy::Failover,
+                members: vec![
+                    AggregateRelayMember {
+                        relay_id: "relay-a".to_string(),
+                        weight: 1,
+                    },
+                    AggregateRelayMember {
+                        relay_id: "relay-b".to_string(),
+                        weight: 1,
+                    },
+                ],
+            }],
+            active_relay_id: String::new(),
+            active_aggregate_relay_id: agg_id.to_string(),
+            ..BackendSettings::default()
+        }
+    }
+
+    fn test_failover_settings(agg_id: &str) -> BackendSettings {
+        test_failover_settings_with_origins(
+            agg_id,
+            "http://127.0.0.1:9/relay-a",
+            "http://127.0.0.1:9/relay-b",
+            None,
+        )
+    }
+
+    fn test_stream_log_ctx_with_rotation(
+        record_id: &str,
+        inbound: RelayProtocol,
+        outbound: RelayProtocol,
+        passthrough: bool,
+        rotation: Option<StreamRotationContext>,
+    ) -> StreamLogContext {
+        let req = InboundGatewayRequest {
+            inbound_protocol: inbound,
+            responses_operation: ResponsesRequestOperation::Create,
+            is_count_tokens: false,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"{}"),
+            remote_addr: None,
+            transport: ProxyRequestTransport::Http,
+        };
+        let upstream = RelayProfile {
+            id: "relay-a".into(),
+            name: "relay-a".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: "sk-a".into(),
+            enabled: true,
+            ..RelayProfile::default()
+        };
+        let mut audit = ProxyRequestAudit::default();
+        audit.record_attempt("claude-sonnet-4-6", Some(200), None);
+        StreamLogContext::from_dispatch(
+            true,
+            record_id.to_string(),
+            crate::now_ms(),
+            Instant::now(),
+            &req,
+            crate::proxy_log::extract_request_metadata_with_context(
+                None,
+                &RequestContext::from_headers(HeaderMap::new()),
+            ),
+            "claude-sonnet-4-6".into(),
+            &upstream,
+            "http://127.0.0.1:9/v1/messages",
+            outbound,
+            passthrough,
+            UpstreamTransportKind::Http,
+            0,
+            2,
+            "{}".into(),
+            audit,
+            None,
+            rotation,
+        )
+    }
+
+    async fn drain_stream_response(resp: GatewayResponse) -> String {
+        let GatewayResponse::Stream { mut stream, .. } = resp else {
+            panic!("expected GatewayResponse::Stream");
+        };
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    async fn wait_for_logged_record(record_id: &str) -> ProxyRequestRecord {
+        for _ in 0..100 {
+            if let Ok(Some(rec)) = find_record(record_id) {
+                return rec;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for logged record {record_id}");
+    }
+
+    #[tokio::test]
+    async fn passthrough_premature_eof_emits_sse_error_and_logs_502_failed() {
+        let _guard = lock_gateway_global_test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _log_guard = ScopedTestProxyLogPath::new(dir.path().join("proxy-requests.jsonl"));
+
+        let cases = [
+            (
+                "anthropic",
+                RelayProtocol::Anthropic,
+                concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"halfway\"}}"
+                ),
+                "event: error",
+                "message_stop",
+            ),
+            (
+                "responses",
+                RelayProtocol::Responses,
+                concat!(
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"halfway\"}\n\n"
+                ),
+                "event: error",
+                "response.completed",
+            ),
+            (
+                "chat",
+                RelayProtocol::ChatCompletions,
+                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"halfway\"},\"finish_reason\":\"\"}]}\n\n",
+                "\"error\"",
+                "\"finish_reason\":\"stop\"",
+            ),
+            (
+                "gemini",
+                RelayProtocol::Gemini,
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"halfway\"}]}}]}\n\n",
+                "\"error\"",
+                "finishReason",
+            ),
+        ];
+
+        for (label, proto, partial, expected_err_marker, forbidden_terminal) in cases {
+            let agg_id = format!("agg-pass-eof-{label}");
+            let record_id = format!("rec-pass-eof-{label}");
+            let settings = test_failover_settings(&agg_id);
+            assert_eq!(
+                select_relay_for_request(&settings, RotationContext::default())
+                    .unwrap()
+                    .id,
+                "relay-a"
+            );
+
+            let upstream = futures_util::stream::iter(vec![Ok::<Bytes, anyhow::Error>(
+                Bytes::from_static(partial.as_bytes()),
+            )]);
+            let rotation = Some(StreamRotationContext {
+                aggregate_id: agg_id.clone(),
+                relay_id: "relay-a".to_string(),
+                allow_failover_advance: true,
+            });
+            let resp = build_streaming_gateway_response(
+                Box::pin(upstream),
+                Vec::new(),
+                proto,
+                proto,
+                true,
+                ProtocolCodecContext::default(),
+                Duration::from_secs(2),
+                test_stream_log_ctx_with_rotation(&record_id, proto, proto, true, rotation),
+            );
+
+            let text = drain_stream_response(resp).await;
+            assert!(text.contains("halfway"), "{label}: {text}");
+            assert!(
+                text.contains(expected_err_marker),
+                "{label}: 直通流提前 EOF 必须补发协议级 SSE error，实际：{text}"
+            );
+            assert!(
+                !text.contains(forbidden_terminal),
+                "{label}: 绝不能在半截断流时伪造正常终态 {forbidden_terminal}，实际：{text}"
+            );
+            // 验证补发的 error 帧可被标准 SseParser 干净解析（即使上游在行中无换行截断）。
+            let mut parser = SseParser::default();
+            let mut parsed_frames = parser.push(text.as_bytes());
+            parsed_frames.extend(parser.finish());
+            assert!(
+                parsed_frames.iter().any(|f| {
+                    f.event.as_deref() == Some("error")
+                        || serde_json::from_str::<Value>(&f.data)
+                            .ok()
+                            .and_then(|v| v.get("error").cloned())
+                            .is_some()
+                }),
+                "{label}: 补发的错误帧必须能被 SSE 解析器独立解析，frames={parsed_frames:?}"
+            );
+
+            let record = wait_for_logged_record(&record_id).await;
+            assert_eq!(record.status_code, Some(502), "{label}");
+            assert_eq!(
+                record.audit.outcome,
+                Some(ProxyRequestOutcome::Failed),
+                "{label}"
+            );
+            assert!(record.error.is_some(), "{label}");
+            assert_eq!(
+                crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+                1,
+                "{label}: 直通半截 EOF 必须记该上游失败 1 次"
+            );
+            assert_eq!(
+                select_relay_for_probe(&settings).unwrap().id,
+                "relay-b",
+                "{label}: 失败后聚合 failover 指针应切往 relay-b"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_chat_to_anthropic_premature_eof_logs_502_and_failed_audit() {
+        let _guard = lock_gateway_global_test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _log_guard = ScopedTestProxyLogPath::new(dir.path().join("proxy-requests.jsonl"));
+
+        // 1) 跨协议半截 EOF -> dec.finish() 捕获 incomplete_upstream_stream -> 502 + Failed + 失败计数 +1
+        let settings_eof = test_failover_settings("agg-trans-eof");
+        assert_eq!(
+            select_relay_for_request(&settings_eof, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let partial = "data: {\"id\":\"chat_1\",\"model\":\"claude-sonnet-4-6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\n";
+        let upstream = futures_util::stream::iter(vec![Ok::<Bytes, anyhow::Error>(
+            Bytes::from_static(partial.as_bytes()),
+        )]);
+        let resp = build_streaming_gateway_response(
+            Box::pin(upstream),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::ChatCompletions,
+            false,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-trans-eof",
+                RelayProtocol::Anthropic,
+                RelayProtocol::ChatCompletions,
+                false,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-trans-eof".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+
+        let text = drain_stream_response(resp).await;
+        assert!(text.contains("event: error"), "实际：{text}");
+        let record = wait_for_logged_record("rec-trans-eof").await;
+        assert_eq!(
+            record.status_code,
+            Some(502),
+            "跨协议 dec.finish() 检出半截断流后状态码应为 502"
+        );
+        assert_eq!(record.audit.outcome, Some(ProxyRequestOutcome::Failed));
+        assert!(
+            record.error.is_some(),
+            "跨协议半截断流必须记录 stream_error"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_eof, "relay-a"),
+            1
+        );
+        assert_eq!(select_relay_for_probe(&settings_eof).unwrap().id, "relay-b");
+
+        // 2) 跨协议流空闲超时 -> 504 + Failed + 失败计数 +1
+        let settings_timeout = test_failover_settings("agg-trans-timeout");
+        assert_eq!(
+            select_relay_for_request(&settings_timeout, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let stalled = futures_util::stream::once(async {
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(partial.as_bytes()))
+        })
+        .chain(futures_util::stream::pending::<Result<Bytes, anyhow::Error>>());
+        let resp_timeout = build_streaming_gateway_response(
+            Box::pin(stalled),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::ChatCompletions,
+            false,
+            ProtocolCodecContext::default(),
+            Duration::from_millis(40),
+            test_stream_log_ctx_with_rotation(
+                "rec-trans-timeout",
+                RelayProtocol::Anthropic,
+                RelayProtocol::ChatCompletions,
+                false,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-trans-timeout".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+
+        let timeout_text = drain_stream_response(resp_timeout).await;
+        assert!(
+            timeout_text.contains("event: error"),
+            "实际：{timeout_text}"
+        );
+        let rec_timeout = wait_for_logged_record("rec-trans-timeout").await;
+        assert_eq!(
+            rec_timeout.status_code,
+            Some(504),
+            "流式空闲超时后状态码应为 504"
+        );
+        assert_eq!(rec_timeout.audit.outcome, Some(ProxyRequestOutcome::Failed));
+        assert_eq!(
+            rec_timeout.audit.error_code.as_deref(),
+            Some("upstream_timeout"),
+            "流式空闲超时必须准确写入 error_code=upstream_timeout，不可被合成错误帧覆盖"
+        );
+        assert!(rec_timeout.error.is_some());
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_timeout, "relay-a"),
+            1
+        );
+        assert_eq!(
+            select_relay_for_probe(&settings_timeout).unwrap().id,
+            "relay-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_client_disconnect_does_not_penalize_upstream_but_mid_stream_error_does() {
+        let _guard = lock_gateway_global_test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _log_guard = ScopedTestProxyLogPath::new(dir.path().join("proxy-requests.jsonl"));
+
+        // 1) 下游主动断开 rx（用户点击停止）-> 绝不误记上游渠道失败。
+        let settings_cancel = test_failover_settings("agg-client-cancel");
+        assert_eq!(
+            select_relay_for_request(&settings_cancel, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let first_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+        let slow_stream = futures_util::stream::once(async {
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(first_delta.as_bytes()))
+        })
+        .chain(futures_util::stream::pending::<Result<Bytes, anyhow::Error>>());
+        let resp = build_streaming_gateway_response(
+            Box::pin(slow_stream),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::Anthropic,
+            true,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(5),
+            test_stream_log_ctx_with_rotation(
+                "rec-client-cancel",
+                RelayProtocol::Anthropic,
+                RelayProtocol::Anthropic,
+                true,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-client-cancel".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+        let GatewayResponse::Stream { mut stream, .. } = resp else {
+            panic!("expected stream");
+        };
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("hi"));
+        // 模拟客户端主动断开连接。
+        drop(stream);
+        let _ = wait_for_logged_record("rec-client-cancel").await;
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_cancel, "relay-a"),
+            0,
+            "下游主动断开连接绝不能误记上游渠道失败"
+        );
+        assert_eq!(
+            select_relay_for_probe(&settings_cancel).unwrap().id,
+            "relay-a"
+        );
+
+        // 2) 上游流内发出 error 帧后下游立刻关闭 rx（错误早于下游断开）-> 仍须记上游失败 + 502 Failed。
+        let settings_err = test_failover_settings("agg-mid-err");
+        assert_eq!(
+            select_relay_for_request(&settings_err, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let mid_err_chunks = vec![
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(first_delta.as_bytes())),
+            Ok(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"mid-stream boom\"}}\n\n",
+            )),
+        ];
+        let resp_err = build_streaming_gateway_response(
+            Box::pin(futures_util::stream::iter(mid_err_chunks)),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::Anthropic,
+            true,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-mid-err",
+                RelayProtocol::Anthropic,
+                RelayProtocol::Anthropic,
+                true,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-mid-err".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+        let GatewayResponse::Stream {
+            stream: mut err_stream,
+            ..
+        } = resp_err
+        else {
+            panic!("expected stream");
+        };
+        let mut seen_err_frames = 0usize;
+        while let Some(chunk) = err_stream.next().await {
+            let chunk = chunk.unwrap();
+            if String::from_utf8_lossy(&chunk).contains("event: error") {
+                seen_err_frames += 1;
+                break;
+            }
+        }
+        drop(err_stream);
+        assert_eq!(seen_err_frames, 1);
+        let rec_err = wait_for_logged_record("rec-mid-err").await;
+        assert_eq!(rec_err.status_code, Some(502));
+        assert_eq!(rec_err.audit.outcome, Some(ProxyRequestOutcome::Failed));
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_err, "relay-a"),
+            1
+        );
+        assert_eq!(select_relay_for_probe(&settings_err).unwrap().id, "relay-b");
+
+        // 3) 直通流收到合法终态后下游 WS 立即断开 rx -> 仍准确记录 Success。
+        let settings_ok = test_failover_settings("agg-ws-close-after-terminal");
+        assert_eq!(
+            select_relay_for_request(&settings_ok, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let completed_chunk = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_ok\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_ok\",\"status\":\"completed\",\"output\":[]}}\n\n"
+        );
+        let ok_stream = futures_util::stream::once(async {
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(completed_chunk.as_bytes()))
+        })
+        .chain(futures_util::stream::pending::<Result<Bytes, anyhow::Error>>());
+        let resp_ok = build_streaming_gateway_response(
+            Box::pin(ok_stream),
+            Vec::new(),
+            RelayProtocol::Responses,
+            RelayProtocol::Responses,
+            true,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-ws-close-after-terminal",
+                RelayProtocol::Responses,
+                RelayProtocol::Responses,
+                true,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-ws-close-after-terminal".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+        let GatewayResponse::Stream {
+            stream: mut ok_rx, ..
+        } = resp_ok
+        else {
+            panic!("expected stream");
+        };
+        let got = ok_rx.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&got).contains("response.completed"));
+        drop(ok_rx);
+        let rec_ok = wait_for_logged_record("rec-ws-close-after-terminal").await;
+        assert_eq!(rec_ok.status_code, Some(200));
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings_ok, "relay-a"),
+            1
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_ok, "relay-a"),
+            0
+        );
+
+        // 4) 流中途收到 429 限流错误帧：遵循 2026-11-29 规则绝不扣分不推进 failover，且审计保留 429。
+        let settings_429 = test_failover_settings("agg-mid-429");
+        assert_eq!(
+            select_relay_for_request(&settings_429, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let mid_429 = vec![
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(first_delta.as_bytes())),
+            Ok(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"status\":429,\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\"}}\n\n",
+            )),
+        ];
+        let resp_429 = build_streaming_gateway_response(
+            Box::pin(futures_util::stream::iter(mid_429)),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::Anthropic,
+            true,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-mid-429",
+                RelayProtocol::Anthropic,
+                RelayProtocol::Anthropic,
+                true,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-mid-429".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+        let _ = drain_stream_response(resp_429).await;
+        let rec_429 = wait_for_logged_record("rec-mid-429").await;
+        assert_eq!(rec_429.status_code, Some(429));
+        assert_eq!(rec_429.audit.outcome, Some(ProxyRequestOutcome::Failed));
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_429, "relay-a"),
+            0,
+            "流中途 429 限流绝不能扣分或推进 failover"
+        );
+        assert_eq!(select_relay_for_probe(&settings_429).unwrap().id, "relay-a");
+
+        // 5) 跨协议 Chat -> Anthropic 流中途数字 code=429：仍须保留 429 且绝不扣分不推进 failover。
+        let settings_x429 = test_failover_settings("agg-xproto-429");
+        assert_eq!(
+            select_relay_for_request(&settings_x429, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        let x429_chunks = vec![
+            Ok::<Bytes, anyhow::Error>(Bytes::from_static(
+                b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"error\":{\"code\":429,\"type\":\"rate_limit_error\",\"message\":\"xproto rl\"}}\n\n",
+            )),
+        ];
+        let resp_x429 = build_streaming_gateway_response(
+            Box::pin(futures_util::stream::iter(x429_chunks)),
+            Vec::new(),
+            RelayProtocol::Anthropic,
+            RelayProtocol::ChatCompletions,
+            false,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-xproto-429",
+                RelayProtocol::Anthropic,
+                RelayProtocol::ChatCompletions,
+                false,
+                Some(StreamRotationContext {
+                    aggregate_id: "agg-xproto-429".to_string(),
+                    relay_id: "relay-a".to_string(),
+                    allow_failover_advance: true,
+                }),
+            ),
+        );
+        let _ = drain_stream_response(resp_x429).await;
+        let rec_x429 = wait_for_logged_record("rec-xproto-429").await;
+        assert_eq!(rec_x429.status_code, Some(429));
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_x429, "relay-a"),
+            0,
+            "跨协议 Chat 流中途数字 code=429 绝不能误扣分或推进 failover"
+        );
+        assert_eq!(
+            select_relay_for_probe(&settings_x429).unwrap().id,
+            "relay-a"
+        );
+
+        // 6) Chat 直通同 chunk 多帧（正常 data: 帧 + 紧跟无 data: 裸 JSON 错误行）必补发合规带 data: 的 SSE error 帧。
+        let same_chunk_bare = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "{\"error\":{\"type\":\"api_error\",\"message\":\"same chunk bare\"}}\n"
+        );
+        let resp_bare = build_streaming_gateway_response(
+            Box::pin(futures_util::stream::iter(vec![
+                Ok::<Bytes, anyhow::Error>(Bytes::from_static(same_chunk_bare.as_bytes())),
+            ])),
+            Vec::new(),
+            RelayProtocol::ChatCompletions,
+            RelayProtocol::ChatCompletions,
+            true,
+            ProtocolCodecContext::default(),
+            Duration::from_secs(2),
+            test_stream_log_ctx_with_rotation(
+                "rec-same-chunk-bare",
+                RelayProtocol::ChatCompletions,
+                RelayProtocol::ChatCompletions,
+                true,
+                None,
+            ),
+        );
+        let bare_text = drain_stream_response(resp_bare).await;
+        assert!(
+            bare_text.contains("data: {\"error\":") && bare_text.contains("data: [DONE]"),
+            "同 chunk 裸 JSON 错误行必须补发带 data: 前缀的标准 SSE 错误帧，实际：{bare_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_oversized_bare_json_error_and_disabled_failover_advance_guard() {
+        let _guard = lock_gateway_global_test_state().await;
+        let big_msg = "m".repeat(70 * 1024);
+
+        // 1) Anthropic / Responses / Chat 直通流中出现 >64 KiB 无 data: 裸 JSON 错误行时，下游必收到合规 SSE error 帧。
+        let cases = [
+            (
+                RelayProtocol::Anthropic,
+                "rec-oversized-anthropic",
+                format!(
+                    "{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{big_msg}\"}}}}\n"
+                ),
+                "event: error\ndata: {\"type\":\"error\",",
+            ),
+            (
+                RelayProtocol::Responses,
+                "rec-oversized-responses",
+                format!(
+                    "{{\"type\":\"error\",\"error\":{{\"type\":\"server_error\",\"message\":\"{big_msg}\"}}}}\n"
+                ),
+                "event: error\ndata: {\"type\":\"error\",",
+            ),
+            (
+                RelayProtocol::ChatCompletions,
+                "rec-oversized-chat",
+                format!("{{\"error\":{{\"type\":\"api_error\",\"message\":\"{big_msg}\"}}}}\n"),
+                "data: {\"error\":",
+            ),
+        ];
+        for (proto, rec_id, bare_line, expected_marker) in cases {
+            let resp = build_streaming_gateway_response(
+                Box::pin(futures_util::stream::iter(vec![
+                    Ok::<Bytes, anyhow::Error>(Bytes::from(bare_line)),
+                ])),
+                Vec::new(),
+                proto,
+                proto,
+                true,
+                ProtocolCodecContext::default(),
+                Duration::from_secs(2),
+                test_stream_log_ctx_with_rotation(rec_id, proto, proto, true, None),
+            );
+            let body = drain_stream_response(resp).await;
+            assert!(
+                body.contains(expected_marker),
+                "{proto:?}: 超 64 KiB 裸 JSON 错误行直通后下游必须收到合规 SSE 错误帧"
+            );
+        }
+
+        // 2) allow_failover_advance == false（如独立压缩模型）成功终态绝不误清零主聚合组节点失败计数。
+        let settings = test_failover_settings("agg-no-advance-success");
+        assert_eq!(
+            select_relay_for_request(&settings, RotationContext::default())
+                .unwrap()
+                .id,
+            "relay-a"
+        );
+        crate::relay_rotation::record_relay_request_failure_for(&settings, "relay-a");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1
+        );
+        finalize_stream_rotation(
+            Some(StreamRotationContext {
+                aggregate_id: "agg-no-advance-success".to_string(),
+                relay_id: "relay-a".to_string(),
+                allow_failover_advance: false,
+            }),
+            None,
+            true,
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1,
+            "allow_failover_advance == false 的流式成功绝不能清零主聚合组 member_failures"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings, "relay-a"),
+            0,
+            "allow_failover_advance == false 的流式成功绝不能计入主聚合组 member_successes"
+        );
+    }
 
     #[tokio::test]
     async fn forward_decoded_ir_events_handles_terminal_tracking_and_disconnect() {
@@ -2224,8 +3299,9 @@ mod tests {
                 truncated: false,
                 observer: UpstreamResponseModelObserver::default(),
                 log_proto: RelayProtocol::ChatCompletions,
+                tail_newline: stream_guard::TailNewlineTracker::default(),
             };
-            let mut stream_error: Option<String> = None;
+            let mut stream_error: Option<stream_guard::ObservedStreamError> = None;
             let status = forward_decoded_ir_events(
                 events,
                 &mut encoder,
@@ -2235,7 +3311,11 @@ mod tests {
             )
             .await;
             assert_eq!(status, expected_status, "{label}");
-            assert_eq!(stream_error.as_deref(), expected_error, "{label}");
+            assert_eq!(
+                stream_error.as_ref().map(|e| e.message.as_str()),
+                expected_error,
+                "{label}"
+            );
             assert!(state.total_bytes > 0, "{label}");
             assert!(!state.captured.is_empty(), "{label}");
         }

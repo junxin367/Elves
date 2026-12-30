@@ -37,21 +37,23 @@ use crate::proxy_log::{
     ProxyRequestAudit, ProxyRequestTransport, RequestMetadata,
     extract_request_metadata_with_context,
 };
-use crate::relay_rotation::{
-    RotationEvent, record_relay_request_event, record_relay_request_failure_for,
-};
+use crate::relay_rotation::record_relay_request_failure_for;
 use crate::request_headers::{RequestContext, ResponsesRequestOperation, UpstreamHeaderRoute};
 use crate::settings::{BackendSettings, RelayProfile, RelayProtocol};
 
+use super::stream_guard::{
+    PreludeUpstreamError, StreamPreludeOutcome, detect_buffered_json_error,
+    probe_http_stream_prelude,
+};
 use super::{
     DispatchTrack, ErrorAction, Gateway, GatewayResponse, InboundGatewayRequest, LastFailureRecord,
-    RequestDispatchMode, StreamLogContext, apply_chat_token_field_swap, apply_outbound_headers,
-    build_deepseek_chat_reasoning_replay_request, build_streaming_gateway_response,
-    clamp_passthrough_responses_effort, collect_forwardable_response_headers,
-    collect_sse_or_json_to_inbound_json, decode_inbound_ir, effective_user_agent,
-    encode_outbound_from_ir, fill_dispatch_track, handle_error_classification, json_error_response,
-    outbound_endpoint_url, path_has_beta_query, single_sse_stream_response,
-    strip_anthropic_thinking_blocks, translate_non_streaming_response,
+    RequestDispatchMode, StreamLogContext, StreamRotationContext, apply_chat_token_field_swap,
+    apply_outbound_headers, build_deepseek_chat_reasoning_replay_request,
+    build_streaming_gateway_response, clamp_passthrough_responses_effort,
+    collect_forwardable_response_headers, collect_sse_or_json_to_inbound_json, decode_inbound_ir,
+    effective_user_agent, encode_outbound_from_ir, fill_dispatch_track,
+    handle_error_classification, json_error_response, outbound_endpoint_url, path_has_beta_query,
+    single_sse_stream_response, strip_anthropic_thinking_blocks, translate_non_streaming_response,
 };
 
 struct DispatchContext<'a> {
@@ -106,6 +108,14 @@ impl DispatchState<'_> {
             body,
         });
     }
+}
+
+struct SyntheticFailureSpec<'a> {
+    observed_status: Option<u16>,
+    synthetic_status: u16,
+    error_code: &'a str,
+    message: String,
+    non_aggregate_disposition: AttemptDisposition,
 }
 
 enum BufferedDecodeMode {
@@ -241,6 +251,11 @@ enum HttpAttemptOutcome {
     },
     NetworkError(String),
     Fatal(GatewayResponse),
+}
+
+enum SuccessResponseOutcome {
+    Done(AttemptDisposition),
+    RetrySelfHealed,
 }
 
 struct HttpSelfHealState {
@@ -806,51 +821,55 @@ impl Gateway {
 
         // 2) HTTP POST 出站转发（无总时长硬杀，改为按思考深度分档的响应头+chunk 空闲超时；含鉴权/流式/字段/签名/effort 自愈）。
         let mut heal_state = HttpSelfHealState::new(self, target);
-        let http_resp = match self
-            .execute_http_with_self_healing(ctx, target, state, &mut heal_state)
-            .await
-        {
-            HttpAttemptOutcome::Success(resp) => {
-                if target.outbound_proto == RelayProtocol::Anthropic
-                    && !heal_state.tried_auth_fallbacks.is_empty()
-                {
-                    self.remember_anthropic_auth(&target.upstream.id, heal_state.anthropic_auth);
-                }
-                if let Some(shun_host) = ws_shun_host_on_http_ok.take() {
-                    self.upstream_ws.mark_relay_shunned(&shun_host);
-                }
-                resp
-            }
-            HttpAttemptOutcome::Error {
-                status,
-                content_type,
-                resp_headers,
-                err_bytes,
-            } => {
-                state.audit.record_attempt(
-                    &ctx.model,
-                    Some(status),
-                    Some(summarize_error_body(&err_bytes)),
-                );
-                return self.apply_upstream_error_action(
-                    ctx,
-                    target,
-                    state,
-                    UpstreamTransportKind::Http,
+        loop {
+            let http_resp = match self
+                .execute_http_with_self_healing(ctx, target, state, &mut heal_state)
+                .await
+            {
+                HttpAttemptOutcome::Success(resp) => resp,
+                HttpAttemptOutcome::Error {
                     status,
                     content_type,
                     resp_headers,
                     err_bytes,
-                );
-            }
-            HttpAttemptOutcome::NetworkError(err) => {
-                return self.handle_http_network_failure(ctx, target, state, &err);
-            }
-            HttpAttemptOutcome::Fatal(resp) => return AttemptDisposition::Respond(resp),
-        };
+                } => {
+                    state.audit.record_attempt(
+                        &ctx.model,
+                        Some(status),
+                        Some(summarize_error_body(&err_bytes)),
+                    );
+                    return self.apply_upstream_error_action(
+                        ctx,
+                        target,
+                        state,
+                        UpstreamTransportKind::Http,
+                        status,
+                        content_type,
+                        resp_headers,
+                        err_bytes,
+                    );
+                }
+                HttpAttemptOutcome::NetworkError(err) => {
+                    return self.handle_http_network_failure(ctx, target, state, &err);
+                }
+                HttpAttemptOutcome::Fatal(resp) => return AttemptDisposition::Respond(resp),
+            };
 
-        self.handle_http_success_response(ctx, target, state, http_resp)
-            .await
+            match self
+                .handle_http_success_response(
+                    ctx,
+                    target,
+                    state,
+                    &mut heal_state,
+                    &mut ws_shun_host_on_http_ok,
+                    http_resp,
+                )
+                .await
+            {
+                SuccessResponseOutcome::Done(disposition) => return disposition,
+                SuccessResponseOutcome::RetrySelfHealed => continue,
+            }
+        }
     }
 
     /// 尝试经上游 WebSocket 连接池发送流式 Responses 请求。
@@ -881,9 +900,7 @@ impl Gateway {
                 transport,
                 stream: ws_sse_stream,
             } => {
-                if ctx.is_aggregate {
-                    record_relay_request_event(ctx.settings, RotationEvent::Success);
-                }
+                // 流式路径不在首包到达时提前提交 RotationEvent::Success，由流终态观测统一提交成功或失败降权。
                 state.audit.record_attempt_with_transport(
                     &ctx.model,
                     ProxyRequestTransport::Ws,
@@ -1211,39 +1228,90 @@ impl Gateway {
         err: &str,
     ) -> AttemptDisposition {
         // 单渠道网络不可达时直接跳出当前成员循环避免重复空等；聚合渠道切往下一成员。
-        self.record_synthetic_json_failure(
+        self.record_synthetic_status_failure(
             ctx,
             target,
             state,
-            None,
-            "upstream_network_error",
-            format!("连接上游失败：{err}"),
-            AttemptDisposition::StopCurrentMember,
+            SyntheticFailureSpec {
+                observed_status: None,
+                synthetic_status: 502,
+                error_code: "upstream_network_error",
+                message: format!("连接上游失败：{err}"),
+                non_aggregate_disposition: AttemptDisposition::StopCurrentMember,
+            },
         )
     }
 
-    /// 阶段 7：分流处理 HTTP 2xx 响应（HTML 假成功拦截、透明流收集、流式转发、非流式 JSON）。
+    /// 仅在 HTTP 响应真实通过 HTML/空流/首帧错误预检确认可用后再提交鉴权记忆与 WS 宿主冷却，
+    /// 避免假 `200` 错误响应污染后续鉴权头缓存或误封健康 WS 宿主 6 小时。
+    fn commit_http_transport_learning(
+        &self,
+        target: &AttemptTarget<'_>,
+        heal: &HttpSelfHealState,
+        ws_shun_host_on_http_ok: &mut Option<String>,
+    ) {
+        if target.outbound_proto == RelayProtocol::Anthropic
+            && !heal.tried_auth_fallbacks.is_empty()
+        {
+            self.remember_anthropic_auth(&target.upstream.id, heal.anthropic_auth);
+        }
+        if let Some(shun_host) = ws_shun_host_on_http_ok.take() {
+            self.upstream_ws.mark_relay_shunned(&shun_host);
+        }
+    }
+
+    fn handle_prelude_upstream_error(
+        &self,
+        ctx: &mut DispatchContext<'_>,
+        target: &mut AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        heal: &mut HttpSelfHealState,
+        err: PreludeUpstreamError,
+    ) -> SuccessResponseOutcome {
+        if self.try_self_heal_http_error(ctx, target, state, heal, err.status, &err.body) {
+            return SuccessResponseOutcome::RetrySelfHealed;
+        }
+        state.audit.record_attempt(
+            &ctx.model,
+            Some(err.status),
+            Some(summarize_error_body(&err.body)),
+        );
+        SuccessResponseOutcome::Done(self.apply_upstream_error_action(
+            ctx,
+            target,
+            state,
+            UpstreamTransportKind::Http,
+            err.status,
+            "application/json; charset=utf-8".to_string(),
+            err.headers,
+            err.body,
+        ))
+    }
+
+    /// 阶段 7：分流处理 HTTP 2xx 响应（HTML 假成功拦截、透明流收集、流式首帧预检转发、非流式 JSON）。
     async fn handle_http_success_response(
         &self,
         ctx: &mut DispatchContext<'_>,
-        target: &AttemptTarget<'_>,
+        target: &mut AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
+        heal: &mut HttpSelfHealState,
+        ws_shun_host_on_http_ok: &mut Option<String>,
         http_resp: reqwest::Response,
-    ) -> AttemptDisposition {
+    ) -> SuccessResponseOutcome {
         let status = http_resp.status().as_u16();
         let (resp_headers, content_type) = extract_http_response_meta(&http_resp);
 
         // 2xx HTML 假成功页（含 Cloudflare/WAF 拦截页）：当作 502 临时故障，不污染 30 分钟 unfit！
         if content_type.to_ascii_lowercase().contains("text/html") {
             let _ = http_resp.bytes().await;
-            return self.record_synthetic_bad_gateway_failure(
+            return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
                 ctx,
                 target,
                 state,
                 status,
                 "invalid_upstream_html",
                 "上游返回了 HTML 页面而非模型接口响应".to_string(),
-            );
+            ));
         }
 
         let http = HttpSuccessResponse {
@@ -1255,7 +1323,7 @@ impl Gateway {
 
         // 若是非流式调用因 StreamRequired 走透明流收集：读取全部 SSE 并拼装为目标协议的单条 JSON 响应。
         if target.force_stream_collect {
-            return self
+            let disp = self
                 .handle_buffered_http_response(
                     ctx,
                     target,
@@ -1268,28 +1336,56 @@ impl Gateway {
                     },
                 )
                 .await;
+            if matches!(
+                disp,
+                AttemptDisposition::Respond(GatewayResponse::Buffered {
+                    status: 200..300,
+                    ..
+                })
+            ) {
+                self.commit_http_transport_learning(target, heal, ws_shun_host_on_http_ok);
+            }
+            return SuccessResponseOutcome::Done(disp);
         }
 
         // 仅在客户端显式要求流式响应时走流式转发；若客户端请求非流式（含内部压缩强制 stream: false）
         // 但上游无视参数返回 `200 text/event-stream`，则落入下方非流式读取分支并聚合成目标协议单 JSON。
         if ctx.stream {
             return self
-                .handle_streaming_http_response(ctx, target, state, http)
+                .handle_streaming_http_response(
+                    ctx,
+                    target,
+                    state,
+                    heal,
+                    ws_shun_host_on_http_ok,
+                    http,
+                )
                 .await;
         }
 
-        self.handle_buffered_http_response(
-            ctx,
-            target,
-            state,
-            http,
-            BufferedHttpResponseSpec {
-                read_label: "响应体",
-                invalid_html_message: "上游返回了空响应或 HTML 页面而非 JSON 响应",
-                always_collect_sse_or_json: false,
-            },
-        )
-        .await
+        let disp = self
+            .handle_buffered_http_response(
+                ctx,
+                target,
+                state,
+                http,
+                BufferedHttpResponseSpec {
+                    read_label: "响应体",
+                    invalid_html_message: "上游返回了空响应或 HTML 页面而非 JSON 响应",
+                    always_collect_sse_or_json: false,
+                },
+            )
+            .await;
+        if matches!(
+            disp,
+            AttemptDisposition::Respond(GatewayResponse::Buffered {
+                status: 200..300,
+                ..
+            })
+        ) {
+            self.commit_http_transport_learning(target, heal, ws_shun_host_on_http_ok);
+        }
+        SuccessResponseOutcome::Done(disp)
     }
 
     async fn handle_buffered_http_response(
@@ -1348,10 +1444,12 @@ impl Gateway {
     async fn handle_streaming_http_response(
         &self,
         ctx: &mut DispatchContext<'_>,
-        target: &AttemptTarget<'_>,
+        target: &mut AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
+        heal: &mut HttpSelfHealState,
+        ws_shun_host_on_http_ok: &mut Option<String>,
         http: HttpSuccessResponse,
-    ) -> AttemptDisposition {
+    ) -> SuccessResponseOutcome {
         let HttpSuccessResponse {
             resp: http_resp,
             status,
@@ -1360,56 +1458,61 @@ impl Gateway {
         } = http;
         // 预读首块嗅探（受空闲超时保护）：拦截未标 text/html 的 HTML 假 200 / 空流，避免发出假 200 后才出错。
         let mut raw_stream = http_resp.bytes_stream();
-        let first_chunk: Result<Option<Bytes>, String> = loop {
+        let first_chunk: Result<Option<Bytes>, StreamCollectError> = loop {
             match tokio::time::timeout(ctx.idle_timeout, raw_stream.next()).await {
                 Ok(Some(Ok(chunk))) if chunk.is_empty() => continue,
                 Ok(Some(Ok(chunk))) => break Ok(Some(chunk)),
-                Ok(Some(Err(err))) => break Err(err.to_string()),
+                Ok(Some(Err(err))) => break Err(StreamCollectError::Read(err.to_string())),
                 Ok(None) => break Ok(None),
-                Err(_) => {
-                    break Err(format!(
-                        "等待上游流首包超过空闲超时（{}s）",
-                        ctx.idle_timeout.as_secs()
-                    ));
-                }
+                Err(_) => break Err(StreamCollectError::Timeout(ctx.idle_timeout)),
             }
         };
         let first_bytes = match first_chunk {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
-                return self.record_synthetic_bad_gateway_failure(
+                return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
                     ctx,
                     target,
                     state,
                     status,
                     "empty_upstream_stream",
                     "上游返回了空的流式响应".to_string(),
-                );
+                ));
             }
-            Err(err) => {
-                return self.record_synthetic_bad_gateway_failure(
+            Err(StreamCollectError::Read(err)) => {
+                return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
                     ctx,
                     target,
                     state,
                     status,
                     "upstream_read_error",
                     format!("读取上游流首包失败：{err}"),
-                );
+                ));
+            }
+            Err(StreamCollectError::Timeout(timeout)) => {
+                return SuccessResponseOutcome::Done(self.record_synthetic_timeout_failure(
+                    ctx,
+                    target,
+                    state,
+                    status,
+                    format!("等待上游流首包超过空闲超时（{}s）", timeout.as_secs()),
+                ));
             }
         };
 
         if looks_like_html(&first_bytes) {
-            return self.record_synthetic_bad_gateway_failure(
+            return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
                 ctx,
                 target,
                 state,
                 status,
                 "invalid_upstream_html",
                 "上游返回了 HTML 页面而非 SSE 模型流".to_string(),
-            );
+            ));
         }
 
-        // 上游无视 stream: true 直接返回了完整 JSON（非 SSE），自动转为单响应返回。
+        // 上游无视 stream: true 直接返回了完整 JSON（非 SSE）：
+        // 先检查是否为 200 application/json 假成功错误体并转入自愈/failover，确认正常再转为单响应返回。
         let ct_is_json = content_type
             .to_ascii_lowercase()
             .contains("application/json");
@@ -1420,20 +1523,34 @@ impl Gateway {
                 {
                     Ok(bytes) => bytes,
                     Err(StreamCollectError::Read(err)) => {
-                        return AttemptDisposition::Respond(json_error_response(
-                            502,
-                            "upstream_read_error",
-                            &format!("读取上游响应体失败：{err}"),
-                        ));
+                        return SuccessResponseOutcome::Done(
+                            self.record_synthetic_bad_gateway_failure(
+                                ctx,
+                                target,
+                                state,
+                                status,
+                                "upstream_read_error",
+                                format!("读取上游响应体失败：{err}"),
+                            ),
+                        );
                     }
                     Err(StreamCollectError::Timeout(timeout)) => {
-                        return AttemptDisposition::Respond(json_error_response(
-                            504,
-                            "upstream_timeout",
-                            &format!("读取上游响应体超过空闲超时（{}s）", timeout.as_secs()),
-                        ));
+                        return SuccessResponseOutcome::Done(
+                            self.record_synthetic_timeout_failure(
+                                ctx,
+                                target,
+                                state,
+                                status,
+                                format!("读取上游响应体超过空闲超时（{}s）", timeout.as_secs()),
+                            ),
+                        );
                     }
                 };
+            if let Some(json_err) =
+                detect_buffered_json_error(target.outbound_proto, &full, &resp_headers)
+            {
+                return self.handle_prelude_upstream_error(ctx, target, state, heal, json_err);
+            }
             let final_bytes = match decode_buffered_outbound_body(
                 ctx,
                 target,
@@ -1441,9 +1558,12 @@ impl Gateway {
                 BufferedDecodeMode::NonStreaming,
             ) {
                 Ok(bytes) => bytes,
-                Err(resp) => return AttemptDisposition::Respond(resp),
+                Err(resp) => {
+                    return SuccessResponseOutcome::Done(AttemptDisposition::Respond(resp));
+                }
             };
-            return self.finish_buffered_attempt(
+            self.commit_http_transport_learning(target, heal, ws_shun_host_on_http_ok);
+            return SuccessResponseOutcome::Done(self.finish_buffered_attempt(
                 ctx,
                 target,
                 state,
@@ -1452,23 +1572,79 @@ impl Gateway {
                 final_bytes,
                 &full,
                 false,
-            );
+            ));
         }
 
-        if ctx.is_aggregate {
-            record_relay_request_event(ctx.settings, RotationEvent::Success);
-        }
+        // 有界首帧 SSE 错误探针（最多累计读取 16 KiB，遇首个有效内容/终态立即无损放行）：
+        // 在产出任何模型内容前拦截 HTTP 200 SSE 错误帧并转入既有自愈与聚合 failover 管线。
+        let buffered_chunks = match probe_http_stream_prelude(
+            first_bytes,
+            &mut raw_stream,
+            target.outbound_proto,
+            &resp_headers,
+            ctx.idle_timeout,
+        )
+        .await
+        {
+            StreamPreludeOutcome::Ready { buffered_chunks } => buffered_chunks,
+            StreamPreludeOutcome::UpstreamError(err) => {
+                return self.handle_prelude_upstream_error(ctx, target, state, heal, err);
+            }
+            StreamPreludeOutcome::PrematureEof { empty } => {
+                let (code, message) = if empty {
+                    ("empty_upstream_stream", "上游返回了空的流式响应")
+                } else {
+                    (
+                        "incomplete_upstream_stream",
+                        "上游流在产出有效内容前意外中断",
+                    )
+                };
+                return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
+                    ctx,
+                    target,
+                    state,
+                    status,
+                    code,
+                    message.to_string(),
+                ));
+            }
+            StreamPreludeOutcome::ReadError(err) => {
+                return SuccessResponseOutcome::Done(self.record_synthetic_bad_gateway_failure(
+                    ctx,
+                    target,
+                    state,
+                    status,
+                    "upstream_read_error",
+                    format!("读取上游流首包失败：{err}"),
+                ));
+            }
+            StreamPreludeOutcome::Timeout => {
+                return SuccessResponseOutcome::Done(self.record_synthetic_timeout_failure(
+                    ctx,
+                    target,
+                    state,
+                    status,
+                    format!(
+                        "等待上游流首包超过空闲超时（{}s）",
+                        ctx.idle_timeout.as_secs()
+                    ),
+                ));
+            }
+        };
+
+        self.commit_http_transport_learning(target, heal, ws_shun_host_on_http_ok);
+        // 不在首包到达时提前记录 RotationEvent::Success，延后至流观测到合法协议终态且无错误后再提交。
         state.audit.record_attempt(&ctx.model, Some(status), None);
-        let prepended = futures_util::stream::once(async move { Ok(first_bytes) })
+        let prepended = futures_util::stream::iter(buffered_chunks.into_iter().map(Ok))
             .chain(raw_stream.map(|item| item.map_err(|e| anyhow::anyhow!("读取上游流失败：{e}"))));
-        self.finalize_streaming_success(
+        SuccessResponseOutcome::Done(self.finalize_streaming_success(
             ctx,
             target,
             state,
             UpstreamTransportKind::Http,
             Box::pin(prepended),
             resp_headers,
-        )
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1500,7 +1676,7 @@ impl Gateway {
         }
         AttemptDisposition::Respond(self.finish_buffered_success(
             ctx.settings,
-            ctx.is_aggregate,
+            ctx.is_aggregate && ctx.allow_failover_advance,
             ctx.should_log,
             &ctx.req_id,
             ctx.timestamp_ms,
@@ -1548,6 +1724,14 @@ impl Gateway {
                 )
             })
             .flatten();
+        let rotation =
+            ctx.settings
+                .active_aggregate_relay_profile()
+                .map(|agg| StreamRotationContext {
+                    aggregate_id: agg.id,
+                    relay_id: target.upstream.id.clone(),
+                    allow_failover_advance: ctx.allow_failover_advance,
+                });
         let log_ctx = StreamLogContext::from_dispatch(
             ctx.should_log,
             ctx.req_id.clone(),
@@ -1566,6 +1750,7 @@ impl Gateway {
             std::mem::take(&mut ctx.request_body_text),
             std::mem::take(&mut state.audit),
             cache_observer,
+            rotation,
         );
         fill_dispatch_track(
             state.dispatch_track.as_deref_mut(),
@@ -1599,39 +1784,61 @@ impl Gateway {
         error_code: &str,
         message: String,
     ) -> AttemptDisposition {
-        self.record_synthetic_json_failure(
+        self.record_synthetic_status_failure(
             ctx,
             target,
             state,
-            Some(observed_status),
-            error_code,
-            message,
-            AttemptDisposition::TryNextProtocol,
+            SyntheticFailureSpec {
+                observed_status: Some(observed_status),
+                synthetic_status: 502,
+                error_code,
+                message,
+                non_aggregate_disposition: AttemptDisposition::TryNextProtocol,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_synthetic_json_failure(
+    /// 统一记录流式首包/响应体读取空闲超时对应的 504 临时故障。
+    fn record_synthetic_timeout_failure(
         &self,
         ctx: &DispatchContext<'_>,
         target: &AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
-        observed_status: Option<u16>,
-        error_code: &str,
+        observed_status: u16,
         message: String,
-        non_aggregate_disposition: AttemptDisposition,
+    ) -> AttemptDisposition {
+        self.record_synthetic_status_failure(
+            ctx,
+            target,
+            state,
+            SyntheticFailureSpec {
+                observed_status: Some(observed_status),
+                synthetic_status: 504,
+                error_code: "upstream_timeout",
+                message,
+                non_aggregate_disposition: AttemptDisposition::TryNextProtocol,
+            },
+        )
+    }
+
+    fn record_synthetic_status_failure(
+        &self,
+        ctx: &DispatchContext<'_>,
+        target: &AttemptTarget<'_>,
+        state: &mut DispatchState<'_>,
+        spec: SyntheticFailureSpec<'_>,
     ) -> AttemptDisposition {
         state
             .audit
-            .record_attempt(&ctx.model, observed_status, Some(message.clone()));
+            .record_attempt(&ctx.model, spec.observed_status, Some(spec.message.clone()));
         let body = serde_json::to_vec(&json!({
-            "error": {"code": error_code, "message": message}
+            "error": {"code": spec.error_code, "message": spec.message}
         }))
         .unwrap_or_default();
         state.record_last_failure(
             target,
             UpstreamTransportKind::Http,
-            502,
+            spec.synthetic_status,
             "application/json; charset=utf-8".to_string(),
             Vec::new(),
             body,
@@ -1642,7 +1849,7 @@ impl Gateway {
             }
             return AttemptDisposition::TryNextMember;
         }
-        non_aggregate_disposition
+        spec.non_aggregate_disposition
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1967,5 +2174,772 @@ mod collect_stream_tests {
                 _ => panic!("expected Buffered response"),
             }
         }
+    }
+
+    async fn spawn_local_mock_http_server(
+        router: axum::Router,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn make_failover_settings(
+        agg_id: &str,
+        primary_origin: &str,
+        backup_origin: &str,
+        proto: RelayProtocol,
+    ) -> BackendSettings {
+        super::super::tests::test_failover_settings_with_origins(
+            agg_id,
+            primary_origin,
+            backup_origin,
+            Some(proto),
+        )
+    }
+
+    fn make_test_gateway() -> (tempfile::TempDir, Arc<Gateway>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let gateway = Gateway::with_config(
+            store,
+            crate::gateway::upstream_ws::UpstreamWsConfig::default(),
+            false,
+        );
+        (dir, gateway)
+    }
+
+    fn make_stream_request(
+        inbound_protocol: RelayProtocol,
+        path: &str,
+        payload: Value,
+    ) -> InboundGatewayRequest {
+        InboundGatewayRequest {
+            inbound_protocol,
+            responses_operation: ResponsesRequestOperation::Create,
+            is_count_tokens: false,
+            method: "POST".into(),
+            path: path.into(),
+            headers: axum::http::HeaderMap::new(),
+            body: Bytes::from(serde_json::to_vec(&payload).unwrap()),
+            remote_addr: None,
+            transport: ProxyRequestTransport::Http,
+        }
+    }
+
+    fn make_anthropic_stream_request() -> InboundGatewayRequest {
+        make_stream_request(
+            RelayProtocol::Anthropic,
+            "/v1/messages",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+    }
+
+    fn assert_buffered_retry_after_error(
+        resp: GatewayResponse,
+        expected_status: u16,
+        expected_retry_after: &str,
+        expected_body_substr: &str,
+    ) {
+        let GatewayResponse::Buffered {
+            status,
+            headers,
+            body,
+            ..
+        } = resp
+        else {
+            panic!("expected Buffered error response with status {expected_status}");
+        };
+        assert_eq!(status, expected_status);
+        assert!(
+            headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("retry-after") && v == expected_retry_after
+            }),
+            "期望保留 Retry-After={expected_retry_after}，实际 headers={headers:?}"
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(expected_body_substr),
+            "期望 body 包含 {expected_body_substr}，实际 body={text}"
+        );
+    }
+
+    async fn collect_gateway_stream_text(resp: GatewayResponse) -> (u16, String) {
+        match resp {
+            GatewayResponse::Stream {
+                status, mut stream, ..
+            } => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    buf.extend_from_slice(&chunk.unwrap());
+                }
+                (status, String::from_utf8_lossy(&buf).to_string())
+            }
+            GatewayResponse::Buffered { status, body, .. } => {
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_http_200_prelude_sse_error_fails_over_to_backup_member() {
+        let _guard = super::super::tests::lock_gateway_global_test_state().await;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let release_tail = Arc::new(tokio::sync::Notify::new());
+        let release_tail_srv = Arc::clone(&release_tail);
+
+        let primary_router = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    ": keep-alive\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let backup_router = axum::Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let release_tail_srv = Arc::clone(&release_tail_srv);
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let head = concat!(
+                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello from B\"}}\n\n"
+                        );
+                        let _ = tx.send(Ok(Bytes::from_static(head.as_bytes()))).await;
+                        release_tail_srv.notified().await;
+                        let tail = concat!(
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                        );
+                        let _ = tx.send(Ok(Bytes::from_static(tail.as_bytes()))).await;
+                    });
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|item| (item, rx))
+                    });
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let (p_origin, p_task) = spawn_local_mock_http_server(primary_router).await;
+        let (b_origin, b_task) = spawn_local_mock_http_server(backup_router).await;
+        let settings = make_failover_settings(
+            "agg-prelude-failover",
+            &p_origin,
+            &b_origin,
+            RelayProtocol::Anthropic,
+        );
+
+        let (_dir, gateway) = make_test_gateway();
+        let resp = gateway
+            .dispatch_model_request(
+                &settings,
+                make_anthropic_stream_request(),
+                None,
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        let GatewayResponse::Stream {
+            status, mut stream, ..
+        } = resp
+        else {
+            panic!("主节点首帧报错 failover 到备节点 B 后应返回流式响应");
+        };
+        assert_eq!(status, 200);
+
+        // 备节点首段有效内容必须零延迟推流到达（严禁缓冲整段流），且在终态到达前绝不能提前记 Success！
+        let mut received = Vec::new();
+        let first_piece = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("等待备节点首段流式数据超时（疑似过度缓冲）")
+            .expect("流意外提前结束")
+            .unwrap();
+        received.extend_from_slice(&first_piece);
+        let head_text = String::from_utf8_lossy(&received);
+        assert!(
+            head_text.contains("hello from B"),
+            "备节点首段流应立即放行，实际：{head_text}"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1,
+            "主节点首帧错误必须记失败 +1"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings, "relay-b"),
+            0,
+            "备节点尚未发出 message_stop 终态，绝不能提前记录 RotationEvent::Success"
+        );
+
+        // 放行备节点终态帧并消费完毕：此时才提交 relay-b Success，且 relay-a 失败计数保持 1 不被清零。
+        release_tail.notify_one();
+        while let Some(chunk) = stream.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        let full_text = String::from_utf8_lossy(&received);
+        assert!(full_text.contains("message_stop"), "实际收到：{full_text}");
+
+        for _ in 0..50 {
+            if crate::relay_rotation::relay_member_success_count(&settings, "relay-b") == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings, "relay-b"),
+            1,
+            "备节点终态完成后必须提交 RotationEvent::Success"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1,
+            "备节点成功绝不能误清零主节点 relay-a 的失败计数"
+        );
+        assert_eq!(
+            crate::relay_rotation::select_relay_for_probe(&settings)
+                .unwrap()
+                .id,
+            "relay-b",
+            "主节点首帧错误后聚合 failover 指针应切往 relay-b"
+        );
+
+        p_task.abort();
+        b_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_http_200_prelude_rate_limit_and_all_failed_preserve_retry_after() {
+        let _guard = super::super::tests::lock_gateway_global_test_state().await;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        // 1) 首帧 SSE 报 429 限流：按用户规则原样透传 429 与 Retry-After，不吞提示也不误切节点。
+        let rate_limited_router = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    ": ping\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"status\":429,\"headers\":{\"retry-after\":\"17\"},\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\"}}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let unused_backup = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "should not be called") }),
+        );
+        let (p1, t1) = spawn_local_mock_http_server(rate_limited_router).await;
+        let (b1, t2) = spawn_local_mock_http_server(unused_backup).await;
+        let settings_429 =
+            make_failover_settings("agg-prelude-429", &p1, &b1, RelayProtocol::Anthropic);
+
+        let (_dir, gateway) = make_test_gateway();
+        let resp_429 = gateway
+            .dispatch_model_request(
+                &settings_429,
+                make_anthropic_stream_request(),
+                None,
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        assert_buffered_retry_after_error(resp_429, 429, "17", "rate limited");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_429, "relay-a"),
+            0
+        );
+        t1.abort();
+        t2.abort();
+
+        // 2) 全部候选渠道均在 200 SSE 首帧报 503：按 last_failure 返回最终 503 与 Retry-After，绝不返回假 200。
+        let fail_a = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"A overloaded\"}}\n\n";
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let fail_b = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = "event: error\ndata: {\"type\":\"error\",\"status\":503,\"error\":{\"type\":\"api_error\",\"message\":\"B unavailable\"}}\n\n";
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/event-stream; charset=utf-8"),
+                        ("retry-after", "9"),
+                    ],
+                    sse,
+                )
+            }),
+        );
+        let (p2, t3) = spawn_local_mock_http_server(fail_a).await;
+        let (b2, t4) = spawn_local_mock_http_server(fail_b).await;
+        let settings_all =
+            make_failover_settings("agg-prelude-all-fail", &p2, &b2, RelayProtocol::Anthropic);
+        let resp_all = gateway
+            .dispatch_model_request(
+                &settings_all,
+                make_anthropic_stream_request(),
+                None,
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        assert_buffered_retry_after_error(resp_all, 503, "9", "B unavailable");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_all, "relay-a"),
+            1
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_all, "relay-b"),
+            1
+        );
+        t3.abort();
+        t4.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_http_200_prelude_error_failover_covers_responses_and_chat_protocols() {
+        let _guard = super::super::tests::lock_gateway_global_test_state().await;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let (_dir, gateway) = make_test_gateway();
+
+        async fn assert_prelude_failover_case(
+            gateway: &Arc<Gateway>,
+            agg_id: &str,
+            outbound_proto: RelayProtocol,
+            primary: axum::Router,
+            backup: axum::Router,
+            req: InboundGatewayRequest,
+            expected_substr: &str,
+        ) -> BackendSettings {
+            let (p_origin, p_task) = spawn_local_mock_http_server(primary).await;
+            let (b_origin, b_task) = spawn_local_mock_http_server(backup).await;
+            let settings = make_failover_settings(agg_id, &p_origin, &b_origin, outbound_proto);
+            let resp = gateway
+                .dispatch_model_request(&settings, req, None, RequestDispatchMode::Normal)
+                .await;
+            let (status, text) = collect_gateway_stream_text(resp).await;
+            p_task.abort();
+            b_task.abort();
+            assert_eq!(status, 200, "{agg_id}: {text}");
+            assert!(text.contains(expected_substr), "{agg_id}: 实际：{text}");
+            assert_eq!(
+                crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+                1,
+                "{agg_id}: 主节点失败计数应为 1"
+            );
+            settings
+        }
+
+        // 1) Responses 协议：节点 A 先发 response.created 再发 response.failed -> failover 到节点 B。
+        let resp_a = axum::Router::new().route(
+            "/v1/responses",
+            post(|| async {
+                let sse = concat!(
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_a\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_a\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream boom\"}}}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let resp_b = axum::Router::new().route(
+            "/v1/responses",
+            post(|| async {
+                let sse = concat!(
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_b\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"resp-ok\"}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_b\",\"status\":\"completed\",\"output\":[]}}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let _ = assert_prelude_failover_case(
+            &gateway,
+            "agg-resp-prelude",
+            RelayProtocol::Responses,
+            resp_a,
+            resp_b,
+            make_stream_request(
+                RelayProtocol::Responses,
+                "/v1/responses",
+                json!({ "model": "gpt-5.4", "stream": true, "input": "hi" }),
+            ),
+            "resp-ok",
+        )
+        .await;
+
+        // 2) Chat Completions 协议：节点 A 先发空 role delta 再发顶层 error -> failover 到节点 B。
+        let chat_a = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"id\":\"c_a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"error\":{\"code\":503,\"message\":\"channel busy\"}}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let chat_b = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"id\":\"c_b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chat-ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c_b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let _ = assert_prelude_failover_case(
+            &gateway,
+            "agg-chat-prelude",
+            RelayProtocol::ChatCompletions,
+            chat_a,
+            chat_b,
+            make_stream_request(
+                RelayProtocol::ChatCompletions,
+                "/v1/chat/completions",
+                json!({
+                    "model": "qwen-coder",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            "chat-ok",
+        )
+        .await;
+
+        // 3) Gemini 协议：节点 A 首帧顶层 error (503 UNAVAILABLE) -> failover 到节点 B（经跨协议 Chat 入站转 Gemini 出站）。
+        let gem_a = axum::Router::new().route(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            post(|| async {
+                let sse = "data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"gemini overloaded\"}}\n\n";
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let gem_b = axum::Router::new().route(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem-ok\"}]}}]}\n\n",
+                    "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let _ = assert_prelude_failover_case(
+            &gateway,
+            "agg-gem-prelude",
+            RelayProtocol::Gemini,
+            gem_a,
+            gem_b,
+            make_stream_request(
+                RelayProtocol::ChatCompletions,
+                "/v1/chat/completions",
+                json!({
+                    "model": "gemini-2.5-flash",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            "gem-ok",
+        )
+        .await;
+
+        // 4) 流式请求收到 HTTP 200 + Content-Type: application/json 错误体 -> 拦截 failover，不误记主节点 Success！
+        let json_err_a = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json; charset=utf-8")],
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"json overloaded"}}"#,
+                )
+            }),
+        );
+        let ok_b = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"json-err-backup-ok\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let settings_json_err = assert_prelude_failover_case(
+            &gateway,
+            "agg-json-200-err",
+            RelayProtocol::Anthropic,
+            json_err_a,
+            ok_b,
+            make_anthropic_stream_request(),
+            "json-err-backup-ok",
+        )
+        .await;
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings_json_err, "relay-a"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_http_200_leading_sse_comments_before_multiline_bare_json_errors() {
+        let _guard = super::super::tests::lock_gateway_global_test_state().await;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let (_dir, gateway) = make_test_gateway();
+
+        // 1) 前导多条 SSE 注释心跳 + CRLF 空行 + 多行缩进裸 JSON 429 + Retry-After: 30 -> 透传 429 与 Retry-After，零扣分。
+        let rl_primary = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let body = concat!(
+                    ": keep-alive\r\n\r\n",
+                    ": ping\n\n",
+                    "{\n  \"error\": {\n    \"type\": \"rate_limit_error\",\n    \"message\": \"comment bare 429\"\n  }\n}\n"
+                );
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/event-stream; charset=utf-8"),
+                        ("retry-after", "30"),
+                    ],
+                    body,
+                )
+            }),
+        );
+        let untouched_backup = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "must not failover on 429",
+                )
+            }),
+        );
+        let (p1, t1) = spawn_local_mock_http_server(rl_primary).await;
+        let (b1, t2) = spawn_local_mock_http_server(untouched_backup).await;
+        let settings_429 =
+            make_failover_settings("agg-comment-bare-429", &p1, &b1, RelayProtocol::Anthropic);
+        let resp_429 = gateway
+            .dispatch_model_request(
+                &settings_429,
+                make_anthropic_stream_request(),
+                None,
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        assert_buffered_retry_after_error(resp_429, 429, "30", "comment bare 429");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_429, "relay-a"),
+            0,
+            "前导注释后多行裸 JSON 429 绝不能扣分或推进 failover"
+        );
+        t1.abort();
+        t2.abort();
+
+        // 2) 前导 : keep-alive + 多行缩进裸 JSON 503 -> 主节点失败 +1 并无缝 failover 到备节点 B。
+        let fail_primary = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let body = concat!(
+                    ": keep-alive\n\n",
+                    "{\n  \"error\": {\n    \"type\": \"service_unavailable\",\n    \"message\": \"comment bare 503\"\n  }\n}\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    body,
+                )
+            }),
+        );
+        let ok_backup = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"comment-503-backup-ok\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream; charset=utf-8")],
+                    sse,
+                )
+            }),
+        );
+        let (p2, t3) = spawn_local_mock_http_server(fail_primary).await;
+        let (b2, t4) = spawn_local_mock_http_server(ok_backup).await;
+        let settings_503 =
+            make_failover_settings("agg-comment-bare-503", &p2, &b2, RelayProtocol::Anthropic);
+        let resp_503 = gateway
+            .dispatch_model_request(
+                &settings_503,
+                make_anthropic_stream_request(),
+                None,
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        let (status, text) = collect_gateway_stream_text(resp_503).await;
+        t3.abort();
+        t4.abort();
+        assert_eq!(
+            status, 200,
+            "前导注释后多行裸 JSON 503 应 failover 到备节点：{text}"
+        );
+        assert!(text.contains("comment-503-backup-ok"), "实际：{text}");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings_503, "relay-a"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_compaction_buffered_success_does_not_reset_primary_member_failures() {
+        let _guard = super::super::tests::lock_gateway_global_test_state().await;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let ok_primary = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json; charset=utf-8")],
+                    r#"{"id":"msg_compact","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"summary"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                )
+            }),
+        );
+        let unused_backup = axum::Router::new().route(
+            "/v1/messages",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "unused backup") }),
+        );
+        let (p_origin, p_task) = spawn_local_mock_http_server(ok_primary).await;
+        let (b_origin, b_task) = spawn_local_mock_http_server(unused_backup).await;
+        let settings = make_failover_settings(
+            "agg-compact-buffered-no-reset",
+            &p_origin,
+            &b_origin,
+            RelayProtocol::Anthropic,
+        );
+        assert_eq!(
+            crate::relay_rotation::select_relay_for_request(
+                &settings,
+                crate::relay_rotation::RotationContext::default(),
+            )
+            .unwrap()
+            .id,
+            "relay-a"
+        );
+        // 轮流各记 1 次失败使主指针回落到 relay-a 且 relay-a 保持 failure_count == 1。
+        crate::relay_rotation::record_relay_request_failure_for(&settings, "relay-a");
+        crate::relay_rotation::record_relay_request_failure_for(&settings, "relay-b");
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1
+        );
+
+        let (_dir, gateway) = make_test_gateway();
+        let req = make_stream_request(
+            RelayProtocol::Anthropic,
+            "/v1/messages",
+            json!({
+                "model": "claude-haiku-4-5",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{"role": "user", "content": "summarize"}]
+            }),
+        );
+        let resp = gateway
+            .dispatch_model_request(
+                &settings,
+                req,
+                None,
+                RequestDispatchMode::InternalCompaction {
+                    uses_independent_model: true,
+                    override_candidates: None,
+                    skip_responses_for_relay_id: None,
+                },
+            )
+            .await;
+        p_task.abort();
+        b_task.abort();
+        let GatewayResponse::Buffered { status, .. } = resp else {
+            panic!("非流式独立压缩请求应返回 Buffered 200");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(
+            crate::relay_rotation::relay_member_failure_count(&settings, "relay-a"),
+            1,
+            "独立压缩模型非流式成功绝不能清零主聚合组节点失败计数"
+        );
+        assert_eq!(
+            crate::relay_rotation::relay_member_success_count(&settings, "relay-a"),
+            0,
+            "独立压缩模型非流式成功绝不能递增主聚合组节点成功计数"
+        );
     }
 }
