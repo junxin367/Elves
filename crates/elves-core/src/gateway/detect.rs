@@ -1567,20 +1567,60 @@ async fn fetch_models_from_endpoint(
         resp.status().as_u16()
     );
     let value: Value = resp.json().await?;
+    Ok(parse_models_response_items(&value).unwrap_or_default())
+}
+
+const MAX_API_MODEL_CONTEXT_WINDOW: u64 = 10_000_000;
+const MAX_ANTHROPIC_MODELS_PAGES: usize = 5;
+
+/// 从上游 API 地址拉取到的单条模型候选项（含按上游声明或已知模型表推导的上下文窗口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedApiModel {
+    pub model: String,
+    pub context_window: Option<u64>,
+}
+
+/// 从上游 API 地址拉取模型列表的成功结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiModelsFetchOutcome {
+    pub endpoint: String,
+    pub models: Vec<FetchedApiModel>,
+}
+
+/// 从上游 API 地址拉取模型列表的失败原因（绝不包含 API Key 明文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiModelsFetchError {
+    pub message: String,
+    pub is_timeout: bool,
+}
+
+impl std::fmt::Display for ApiModelsFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiModelsFetchError {}
+
+/// 解析 OpenAI / Anthropic / Gemini / 数组结构的模型列表 JSON；非模型列表结构返回 `None`。
+fn parse_models_response_items(value: &Value) -> Option<(Vec<String>, Vec<Value>)> {
     let items = value
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| value.get("models").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
+        .or_else(|| value.as_array())?;
 
     let mut ids = Vec::new();
     let mut normalized_items = Vec::new();
     for item in items {
         let id = item
-            .get("id")
-            .or_else(|| item.get("name"))
-            .and_then(Value::as_str)
+            .as_str()
+            .or_else(|| {
+                item.get("id")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string());
@@ -1588,7 +1628,7 @@ async fn fetch_models_from_endpoint(
             if !ids.contains(&id) {
                 ids.push(id.clone());
                 let mut obj = if item.is_object() {
-                    item
+                    item.clone()
                 } else {
                     json!({ "id": id, "object": "model" })
                 };
@@ -1601,7 +1641,355 @@ async fn fetch_models_from_endpoint(
             }
         }
     }
-    Ok((ids, normalized_items))
+    Some((ids, normalized_items))
+}
+
+fn extract_fetched_model_context_window(id: &str, item: &Value) -> Option<u64> {
+    for key in [
+        "context_window",
+        "context_length",
+        "max_context_length",
+        "input_token_limit",
+        "max_input_tokens",
+    ] {
+        if let Some(val) = item.get(key).and_then(Value::as_u64) {
+            if (1..=MAX_API_MODEL_CONTEXT_WINDOW).contains(&val) {
+                return Some(val);
+            }
+        }
+    }
+    crate::model_capabilities::known_model_context_window(id)
+}
+
+fn strip_anthropic_compat_tail(base: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(base).ok()?;
+    let segments: Vec<String> = parsed
+        .path_segments()
+        .map(|s| {
+            s.filter(|seg| !seg.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let last = segments.last()?;
+    if !last.eq_ignore_ascii_case("anthropic") && !last.eq_ignore_ascii_case("claude") {
+        return None;
+    }
+    let parent_path = if segments.len() <= 1 {
+        String::new()
+    } else {
+        format!("/{}", segments[..segments.len() - 1].join("/"))
+    };
+    parsed.set_path(&parent_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
+/// 按实例后端与用户填写的 API 请求地址生成有序的模型列表探测端点（同域安全回退）。
+/// 用户要求（2026-12-30）：本机实例 API 设置的模型下拉必须从用户填写的 API 请求地址拉取，不使用内置静态候选。
+pub fn api_models_candidate_urls(backend: &str, raw_base_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if backend == "claude" {
+        let base = detect_base(raw_base_url, RelayProtocol::Anthropic);
+        if base.is_empty() {
+            return out;
+        }
+        push_unique_candidate(&mut out, format!("{base}/v1/models"));
+        push_unique_candidate(&mut out, format!("{base}/models"));
+        if let Some(parent) = strip_anthropic_compat_tail(&base) {
+            if !is_versioned_path(&parent) {
+                push_unique_candidate(&mut out, format!("{parent}/v1/models"));
+            }
+            push_unique_candidate(&mut out, format!("{parent}/models"));
+        }
+    } else {
+        let base = detect_base(raw_base_url, RelayProtocol::Responses);
+        if base.is_empty() {
+            return out;
+        }
+        push_unique_candidate(&mut out, format!("{base}/models"));
+        if base.to_ascii_lowercase().ends_with("/v1") {
+            let parent = base[..base.len() - 3].trim_end_matches('/');
+            if reqwest::Url::parse(parent)
+                .ok()
+                .and_then(|u| u.host_str().map(|_| ()))
+                .is_some()
+            {
+                push_unique_candidate(&mut out, format!("{parent}/models"));
+            }
+        }
+        if !is_versioned_path(&base) {
+            push_unique_candidate(&mut out, format!("{base}/v1/models"));
+        }
+    }
+    out
+}
+
+enum SingleEndpointFetch {
+    Ok {
+        models: Vec<FetchedApiModel>,
+        next_after_id: Option<String>,
+    },
+    AuthFailed(u16),
+    Fallback(String),
+    Fatal(ApiModelsFetchError),
+}
+
+fn build_api_models_request(
+    client: &reqwest::Client,
+    url: &str,
+    backend: &str,
+    key: &str,
+    claude_style: AnthropicAuthStyle,
+) -> reqwest::RequestBuilder {
+    let req = client.get(url).header("accept", "application/json");
+    if backend == "claude" {
+        let req = req.header("anthropic-version", ANTHROPIC_VERSION);
+        super::apply_anthropic_auth_headers(req, key, claude_style)
+    } else if !key.is_empty() {
+        req.header("authorization", format!("Bearer {key}"))
+    } else {
+        req
+    }
+}
+
+async fn request_single_models_page(
+    client: &reqwest::Client,
+    url: &str,
+    backend: &str,
+    key: &str,
+    claude_style: AnthropicAuthStyle,
+) -> SingleEndpointFetch {
+    let resp = match build_api_models_request(client, url, backend, key, claude_style)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            let is_timeout = err.is_timeout();
+            let message = if is_timeout {
+                "请求 API 模型列表超时，请检查网络或 API 地址".to_string()
+            } else if err.is_connect() {
+                "无法连接到该 API 请求地址，请检查地址与网络设置".to_string()
+            } else {
+                "请求 API 模型列表失败，请检查地址与网络设置".to_string()
+            };
+            return SingleEndpointFetch::Fatal(ApiModelsFetchError {
+                message,
+                is_timeout,
+            });
+        }
+    };
+
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return SingleEndpointFetch::AuthFailed(status);
+    }
+    if matches!(status, 404 | 405 | 501) {
+        return SingleEndpointFetch::Fallback(format!("上游接口返回 HTTP {status}"));
+    }
+    if !resp.status().is_success() {
+        return SingleEndpointFetch::Fatal(ApiModelsFetchError {
+            message: format!("上游接口返回 HTTP {status}"),
+            is_timeout: false,
+        });
+    }
+
+    let Ok(value) = resp.json::<Value>().await else {
+        return SingleEndpointFetch::Fallback("上游返回非 JSON 模型列表响应".to_string());
+    };
+    let Some((ids, items)) = parse_models_response_items(&value) else {
+        return SingleEndpointFetch::Fallback("上游响应未包含标准模型列表字段".to_string());
+    };
+
+    let models = ids
+        .into_iter()
+        .zip(items)
+        .map(|(model, item)| {
+            let context_window = extract_fetched_model_context_window(&model, &item);
+            FetchedApiModel {
+                model,
+                context_window,
+            }
+        })
+        .collect();
+    let has_more = value
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next_after_id = if backend == "claude" && has_more {
+        value
+            .get("last_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    SingleEndpointFetch::Ok {
+        models,
+        next_after_id,
+    }
+}
+
+/// 从用户填写的 API 请求地址实时拉取上游模型列表（供本机实例 API 设置页使用）。
+pub async fn fetch_api_models_for_endpoint(
+    backend: &str,
+    raw_base_url: &str,
+    api_key: &str,
+    claude_auth_mode: Option<&str>,
+) -> Result<ApiModelsFetchOutcome, ApiModelsFetchError> {
+    let client = crate::http_client::proxied_client_for_url_with_timeout(
+        raw_base_url,
+        "",
+        MODELS_FETCH_TIMEOUT,
+    )
+    .map_err(|_| ApiModelsFetchError {
+        message: "初始化 HTTP 客户端失败".to_string(),
+        is_timeout: false,
+    })?;
+    fetch_api_models_for_endpoint_with_client(
+        &client,
+        backend,
+        raw_base_url,
+        api_key,
+        claude_auth_mode,
+    )
+    .await
+}
+
+/// 使用调用方提供的 `reqwest::Client` 拉取上游模型列表（便于隔离单测复用）。
+pub async fn fetch_api_models_for_endpoint_with_client(
+    client: &reqwest::Client,
+    backend: &str,
+    raw_base_url: &str,
+    api_key: &str,
+    claude_auth_mode: Option<&str>,
+) -> Result<ApiModelsFetchOutcome, ApiModelsFetchError> {
+    let candidates = api_models_candidate_urls(backend, raw_base_url);
+    if candidates.is_empty() {
+        return Err(ApiModelsFetchError {
+            message: "请输入有效的 API 请求地址".to_string(),
+            is_timeout: false,
+        });
+    }
+
+    let key = api_key.trim();
+    let preferred_claude_style = match claude_auth_mode {
+        Some("api_key") => AnthropicAuthStyle::ApiKeyOnly,
+        _ => AnthropicAuthStyle::BearerOnly,
+    };
+    let mut last_fallback: Option<String> = None;
+
+    for endpoint in candidates {
+        let mut active_style = if backend == "claude" && anthropic_prefers_api_key_only(&endpoint) {
+            AnthropicAuthStyle::ApiKeyOnly
+        } else {
+            preferred_claude_style
+        };
+        let mut first =
+            request_single_models_page(client, &endpoint, backend, key, active_style).await;
+
+        // Claude 兼容网关（如 DeepSeek/中转站）常见消息接口用 x-api-key 而 /models 仅认 Bearer（或反之）；
+        // 仅在非官方 Anthropic 宿主且首次 401/403 时切换另一种单头重试一次，避免触发双头拒绝。
+        if matches!(first, SingleEndpointFetch::AuthFailed(_))
+            && backend == "claude"
+            && !key.is_empty()
+            && !anthropic_prefers_api_key_only(&endpoint)
+        {
+            let alt_style = match active_style {
+                AnthropicAuthStyle::ApiKeyOnly => AnthropicAuthStyle::BearerOnly,
+                AnthropicAuthStyle::BearerOnly | AnthropicAuthStyle::Dual => {
+                    AnthropicAuthStyle::ApiKeyOnly
+                }
+            };
+            active_style = alt_style;
+            first = request_single_models_page(client, &endpoint, backend, key, active_style).await;
+        }
+
+        match first {
+            SingleEndpointFetch::Ok {
+                mut models,
+                mut next_after_id,
+            } => {
+                let mut seen: HashSet<String> = models
+                    .iter()
+                    .map(|item| item.model.to_ascii_lowercase())
+                    .collect();
+                let mut pages = 1usize;
+                while let Some(after_id) = next_after_id.take() {
+                    if pages >= MAX_ANTHROPIC_MODELS_PAGES {
+                        break;
+                    }
+                    pages += 1;
+                    let Ok(mut page_url) = reqwest::Url::parse(&endpoint) else {
+                        break;
+                    };
+                    page_url
+                        .query_pairs_mut()
+                        .append_pair("after_id", &after_id);
+                    match request_single_models_page(
+                        client,
+                        page_url.as_str(),
+                        backend,
+                        key,
+                        active_style,
+                    )
+                    .await
+                    {
+                        SingleEndpointFetch::Ok {
+                            models: page_models,
+                            next_after_id: next_cursor,
+                        } => {
+                            let mut added = 0usize;
+                            for entry in page_models {
+                                if seen.insert(entry.model.to_ascii_lowercase()) {
+                                    models.push(entry);
+                                    added += 1;
+                                }
+                            }
+                            if added == 0 {
+                                break;
+                            }
+                            next_after_id = next_cursor;
+                        }
+                        _ => break,
+                    }
+                }
+                return Ok(ApiModelsFetchOutcome { endpoint, models });
+            }
+            SingleEndpointFetch::AuthFailed(status) => {
+                return Err(ApiModelsFetchError {
+                    message: format!(
+                        "上游接口鉴权失败（HTTP {status}），请检查 API Key 或鉴权方式"
+                    ),
+                    is_timeout: false,
+                });
+            }
+            SingleEndpointFetch::Fallback(reason) => {
+                last_fallback = Some(reason);
+            }
+            SingleEndpointFetch::Fatal(err) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Err(ApiModelsFetchError {
+        message: last_fallback
+            .map(|reason| format!("{reason}（未找到可用的模型列表接口）"))
+            .unwrap_or_else(|| "未能从该 API 地址获取模型列表".to_string()),
+        is_timeout: false,
+    })
 }
 
 #[cfg(test)]
@@ -1830,5 +2218,204 @@ mod tests {
             );
             assert_eq!(actual_auth, expected_auth, "style={style:?} key={key}");
         }
+    }
+
+    #[test]
+    fn api_models_candidate_urls_cover_codex_and_claude_compat_paths() {
+        assert_eq!(
+            api_models_candidate_urls("codex", "https://api.openai.com/v1"),
+            vec![
+                "https://api.openai.com/v1/models",
+                "https://api.openai.com/models",
+            ]
+        );
+        assert_eq!(
+            api_models_candidate_urls("codex", "https://open.bigmodel.cn/api/paas/v4"),
+            vec!["https://open.bigmodel.cn/api/paas/v4/models"]
+        );
+        assert_eq!(
+            api_models_candidate_urls("codex", "https://gateway.example.com/openai"),
+            vec![
+                "https://gateway.example.com/openai/models",
+                "https://gateway.example.com/openai/v1/models",
+            ]
+        );
+        assert_eq!(
+            api_models_candidate_urls("claude", "https://api.deepseek.com/anthropic"),
+            vec![
+                "https://api.deepseek.com/anthropic/v1/models",
+                "https://api.deepseek.com/anthropic/models",
+                "https://api.deepseek.com/v1/models",
+                "https://api.deepseek.com/models",
+            ]
+        );
+        assert_eq!(
+            api_models_candidate_urls("claude", "https://api.anthropic.com/v1/messages"),
+            vec![
+                "https://api.anthropic.com/v1/models",
+                "https://api.anthropic.com/models",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_api_models_supports_deepseek_anthropic_fallback_auth_switch_and_context() {
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+
+        let app = Router::new()
+            .route(
+                "/models",
+                get(|headers: HeaderMap| async move {
+                    // 仅接受 Bearer，模拟 DeepSeek /models 端点对 x-api-key 返回 401
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != "Bearer sk-deepseek-secret" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error": "bad key"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "data": [
+                                { "id": "deepseek-v4-pro" },
+                                { "id": "custom-upstream-model", "context_length": 65536 }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/anthropic/v1/models",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route("/anthropic/models", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/v1/models", get(|| async { StatusCode::NOT_FOUND }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let outcome = fetch_api_models_for_endpoint_with_client(
+            &client,
+            "claude",
+            &format!("http://{addr}/anthropic"),
+            "sk-deepseek-secret",
+            Some("api_key"),
+        )
+        .await
+        .expect("应自动从 /anthropic 回退到 /models 并切换 Bearer 鉴权");
+
+        assert_eq!(outcome.endpoint, format!("http://{addr}/models"));
+        assert_eq!(
+            outcome.models,
+            vec![
+                FetchedApiModel {
+                    model: "deepseek-v4-pro".to_string(),
+                    context_window: Some(1_000_000),
+                },
+                FetchedApiModel {
+                    model: "custom-upstream-model".to_string(),
+                    context_window: Some(65_536),
+                },
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_api_models_supports_anthropic_cursor_pagination_and_never_leaks_key() {
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap, uri: Uri| async move {
+                let key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if key != "sk-secret-value-never-leak" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({"error": "invalid"})),
+                    );
+                }
+                if uri.query().unwrap_or_default().contains("after_id=model-a") {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "data": [
+                                { "id": "model-b", "context_window": 200000 }
+                            ],
+                            "has_more": false,
+                            "last_id": "model-b"
+                        })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "data": [{ "id": "model-a" }],
+                        "has_more": true,
+                        "last_id": "model-a"
+                    })),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok_res = fetch_api_models_for_endpoint_with_client(
+            &client,
+            "claude",
+            &format!("http://{addr}"),
+            "sk-secret-value-never-leak",
+            Some("api_key"),
+        )
+        .await
+        .expect("分页拉取应成功");
+        assert_eq!(
+            ok_res.models,
+            vec![
+                FetchedApiModel {
+                    model: "model-a".to_string(),
+                    context_window: None,
+                },
+                FetchedApiModel {
+                    model: "model-b".to_string(),
+                    context_window: Some(200_000),
+                },
+            ]
+        );
+
+        let bad_key = "sk-wrong-secret-token-xyz";
+        let err = fetch_api_models_for_endpoint_with_client(
+            &client,
+            "codex",
+            &format!("http://{addr}/v1"),
+            bad_key,
+            None,
+        )
+        .await
+        .expect_err("错误密钥应返回鉴权失败");
+        assert!(err.message.contains("401"), "err={}", err.message);
+        assert!(!err.message.contains(bad_key), "错误消息绝不能包含 API Key");
+
+        server.abort();
     }
 }

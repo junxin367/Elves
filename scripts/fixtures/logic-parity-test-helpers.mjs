@@ -605,6 +605,7 @@ export function createModelVisibilityPickerGlobals(instModelMod, exportName, ove
     PopoverTrigger: Symbol.for("elves.test.PopoverTrigger"),
     PopoverContent: Symbol.for("elves.test.PopoverContent"),
     SearchInput: Symbol.for("elves.test.SearchInput"),
+    Spinner: Symbol.for("elves.test.Spinner"),
     MODEL_MENU_MAX_WIDTH: 360,
     MODEL_MENU_MIN_WIDTH: 240,
     shouldShowMenuSearch: () => false,

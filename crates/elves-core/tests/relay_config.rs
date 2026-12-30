@@ -1,8 +1,8 @@
 use base64::Engine;
 use elves_core::relay_config::{
     INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, chatgpt_account_identity_from_home,
-    default_api_model_choices, read_instance_model_catalog_specs,
-    sync_instance_model_catalog_websockets_in_home, write_instance_model_catalog_to_home,
+    read_instance_model_catalog_specs, sync_instance_model_catalog_websockets_in_home,
+    write_instance_model_catalog_to_home,
 };
 use serde_json::{Value, json};
 
@@ -69,6 +69,4 @@ fn reads_chatgpt_account_identity_from_auth_json_jwt() {
     let (email, plan) = chatgpt_account_identity_from_home(dir.path()).unwrap();
     assert_eq!(email.as_deref(), Some("dev@example.com"));
     assert_eq!(plan.as_deref(), Some("Pro"));
-    assert!(!default_api_model_choices("codex").is_empty());
-    assert!(!default_api_model_choices("claude").is_empty());
 }

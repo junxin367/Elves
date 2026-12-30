@@ -2209,3 +2209,110 @@ fn claude_instance_connection_mode_distinguishes_api_and_account() {
         "account"
     );
 }
+
+#[tokio::test]
+async fn fetch_instance_api_models_validates_inputs_and_fetches_live_upstream_models() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    // 1) 参数校验：非法 URL、空 Key、非法 Claude authMode 均返回 400
+    let bad_url = api_config::fetch_instance_api_models_payload(
+        "codex:local",
+        "codex",
+        &json!({ "url": "ftp://invalid.example.com", "key": "sk-test" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_url.status_code(), 400);
+
+    let empty_key = api_config::fetch_instance_api_models_payload(
+        "codex:local",
+        "codex",
+        &json!({ "url": "https://api.example.com/v1", "key": "   " }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(empty_key.status_code(), 400);
+
+    let bad_auth = api_config::fetch_instance_api_models_payload(
+        "claude:local",
+        "claude",
+        &json!({ "url": "https://api.example.com", "key": "sk-test", "authMode": "basic" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_auth.status_code(), 400);
+
+    // 2) 真实 HTTP 上游拉取（Codex Bearer + Claude /anthropic 回退 /models）
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth != "Bearer sk-live-secret" {
+                    return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "data": [
+                            { "id": "gpt-5.4" },
+                            { "id": "custom-codex-model", "context_window": 32768 }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/anthropic/v1/models",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route("/anthropic/models", get(|| async { StatusCode::NOT_FOUND }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let res = api_config::fetch_instance_api_models_payload(
+        "claude:local",
+        "claude",
+        &json!({
+            "url": format!("http://{addr}/anthropic"),
+            "key": "sk-live-secret",
+            "authMode": "api_key"
+        }),
+    )
+    .await
+    .expect("应成功从模拟上游拉取模型列表");
+
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["backend"], "claude");
+    assert_eq!(res["endpoint"], format!("http://{addr}/v1/models"));
+    assert_eq!(
+        res["models"],
+        json!([
+            { "model": "gpt-5.4", "context": 1_000_000 },
+            { "model": "custom-codex-model", "context": 32_768 }
+        ])
+    );
+
+    // 3) 鉴权失败返回 502 且不泄露 API Key 明文
+    let secret = "sk-never-leak-in-error";
+    let err = api_config::fetch_instance_api_models_payload(
+        "codex:local",
+        "codex",
+        &json!({ "url": format!("http://{addr}/v1"), "key": secret }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status_code(), 502);
+    assert!(!err.message.contains(secret));
+
+    server.abort();
+}

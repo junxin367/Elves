@@ -4950,8 +4950,98 @@ test("LP-0697：ModelRequestCombobox 经 Portal 挂载到 body、支持底部不
     assert.equal(mdPrevented, true);
     assert.deepEqual(picked, ["deepseek-reasoner"]);
     assert.equal(openState, false);
+
+    // 2) 远端模型拉取五态：加载中、未填凭证、拉取失败（带阻止失焦的重试按钮）、上游空列表、搜索无匹配
+    openState = true;
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, { ...baseProps(), loading: true }));
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.match(collectTreeText(listbox), /正在从 API 地址拉取模型/);
+    assert.equal(findTreeNodes(listbox, n => n.props?.role === "option").length, 0, "加载中不得展示旧选项");
+
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, { ...baseProps(), choices: [], unconfigured: true }));
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.match(collectTreeText(listbox), /请先填写有效的 API 请求地址和 API Key/);
+
+    let retried = 0;
+    tree = expandTree(
+      comboHarness.render(comboHarness.mod.ModelRequestCombobox, {
+        ...baseProps(),
+        choices: [],
+        loadError: "上游接口鉴权失败（HTTP 401）",
+        onRetryFetch: () => {
+          retried += 1;
+        },
+      }),
+    );
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.match(collectTreeText(listbox), /拉取模型失败：上游接口鉴权失败（HTTP 401）/);
+    const retryBtn = findTreeNodes(listbox, n => n.type === "button" && collectTreeText(n).includes("重试"))[0];
+    assert.ok(retryBtn, "拉取失败时下拉内应提供重试按钮");
+    let retryPrevented = false;
+    retryBtn.props.onMouseDown({
+      preventDefault: () => {
+        retryPrevented = true;
+      },
+    });
+    assert.equal(retryPrevented, true, "重试按钮 mousedown 须阻止默认行为避免触发输入框失焦关闭下拉");
+    assert.equal(retried, 1);
+
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, { ...baseProps(), choices: [] }));
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.match(collectTreeText(listbox), /该 API 地址未返回模型，可直接手动输入/);
+
+    tree = expandTree(comboHarness.render(comboHarness.mod.ModelRequestCombobox, { ...baseProps(), value: "no-such-model" }));
+    listbox = findTreeNodes(tree, n => n.props?.role === "listbox")[0];
+    assert.match(collectTreeText(listbox), /无匹配模型，可直接使用当前输入值/);
+
     comboHarness.unmount();
     assert.ok(removedListeners.some(l => l.type === "resize") && removedListeners.some(l => l.type === "scroll" && l.capture === true));
+
+    // 3) 校验 canFetchInstanceApiModels 与 instanceAdapter.fetchInstanceApiModels 契约
+    assert.equal(apiModelMod.canFetchInstanceApiModels("https://api.deepseek.com/anthropic", "sk-test"), true);
+    assert.equal(apiModelMod.canFetchInstanceApiModels("ftp://invalid", "sk-test"), false);
+    assert.equal(apiModelMod.canFetchInstanceApiModels("https://api.deepseek.com/anthropic", "   "), false);
+
+    const fetchCalls = [];
+    const instAdapter = instAdapterMod.createInstanceSettingsAdapter(
+      httpClientMod.createSettingsHttpClient({
+        request: async (apiPath, options) => {
+          fetchCalls.push({ apiPath, body: options?.body });
+          return {
+            ok: true,
+            endpoint: "https://api.deepseek.com/models",
+            models: [
+              { model: "deepseek-v4-pro", context: 1000000 },
+              { model: "deepseek-v4-pro", context: 1000000 },
+              { model: "deepseek-v4-flash", context: 1000000 },
+            ],
+          };
+        },
+      }),
+    );
+    const fetched = await instAdapter.fetchInstanceApiModels({
+      instanceId: "claude:local",
+      url: "https://api.deepseek.com/anthropic",
+      key: "sk-ds-key",
+      authMode: "auth_token",
+    });
+    assert.deepEqual(fetchCalls, [
+      {
+        apiPath: "/api/settings/instance-api",
+        body: {
+          instanceId: "claude:local",
+          operation: "fetchModels",
+          url: "https://api.deepseek.com/anthropic",
+          key: "sk-ds-key",
+          authMode: "auth_token",
+        },
+      },
+    ]);
+    assert.equal(fetched.endpoint, "https://api.deepseek.com/models");
+    assert.deepEqual(fetched.models, [
+      { model: "deepseek-v4-pro", context: 1000000 },
+      { model: "deepseek-v4-flash", context: 1000000 },
+    ]);
   } finally {
     restoreComboGlobals();
   }

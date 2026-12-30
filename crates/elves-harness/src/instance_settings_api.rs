@@ -16,8 +16,8 @@ use super::{
     set_toml, toml_output,
 };
 use elves_core::relay_config::{
-    INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, default_api_model_choices,
-    read_instance_model_catalog_specs, write_instance_model_catalog_to_home,
+    INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, read_instance_model_catalog_specs,
+    write_instance_model_catalog_to_home,
 };
 
 const MAX_API_NAME_CHARS: usize = 100;
@@ -757,11 +757,7 @@ fn format_claude_model_with_1m(base: &str, supports_1m: bool) -> String {
     }
 }
 
-fn validate_common_api_fields(payload: &Value) -> Result<(String, String, String), ApiError> {
-    let name = payload["name"].as_str().map(str::trim).unwrap_or_default();
-    if name.chars().count() > MAX_API_NAME_CHARS || name.chars().any(char::is_control) {
-        return Err(ApiError::new(400, "名称最多 100 个字符且不能包含控制字符"));
-    }
+fn validate_api_url_and_key(payload: &Value) -> Result<(String, String), ApiError> {
     let url = normalize_api_url(payload["url"].as_str().unwrap_or_default())?;
     let key = payload["key"].as_str().map(str::trim).unwrap_or_default();
     if key.is_empty()
@@ -770,7 +766,27 @@ fn validate_common_api_fields(payload: &Value) -> Result<(String, String, String
     {
         return Err(ApiError::new(400, "请输入有效的 API Key"));
     }
-    Ok((name.to_owned(), url, key.to_owned()))
+    Ok((url, key.to_owned()))
+}
+
+fn validate_claude_auth_mode(payload: &Value) -> Result<String, ApiError> {
+    match payload["authMode"].as_str().unwrap_or("auth_token") {
+        "auth_token" => Ok("auth_token".to_owned()),
+        "api_key" => Ok("api_key".to_owned()),
+        _ => Err(ApiError::new(
+            400,
+            "Claude 鉴权方式仅支持 auth_token 或 api_key",
+        )),
+    }
+}
+
+fn validate_common_api_fields(payload: &Value) -> Result<(String, String, String), ApiError> {
+    let name = payload["name"].as_str().map(str::trim).unwrap_or_default();
+    if name.chars().count() > MAX_API_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(ApiError::new(400, "名称最多 100 个字符且不能包含控制字符"));
+    }
+    let (url, key) = validate_api_url_and_key(payload)?;
+    Ok((name.to_owned(), url, key))
 }
 
 fn validate_api_payload(
@@ -788,16 +804,7 @@ fn validate_claude_api_payload(
     payload: &Value,
 ) -> Result<(String, ClaudeApiConfigPayload), ApiError> {
     let (name, url, key) = validate_common_api_fields(payload)?;
-    let auth_mode = match payload["authMode"].as_str().unwrap_or("auth_token") {
-        "auth_token" => "auth_token".to_owned(),
-        "api_key" => "api_key".to_owned(),
-        _ => {
-            return Err(ApiError::new(
-                400,
-                "Claude 鉴权方式仅支持 auth_token 或 api_key",
-            ));
-        }
-    };
+    let auth_mode = validate_claude_auth_mode(payload)?;
     let rows = payload["mappings"]
         .as_array()
         .filter(|rows| rows.len() >= CLAUDE_FIXED_ROLES.len() && rows.len() <= MAX_API_MODELS)
@@ -1412,6 +1419,52 @@ pub(super) fn update_claude_api_config_text(
     Ok(elves_core::format_json_preserving_style(text, &document))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiSettingsOperation {
+    Read,
+    Save,
+    FetchModels,
+}
+
+/// 从用户当前填写的 API 请求地址实时拉取上游模型列表（仅本机桌面端可调用，不落盘、不泄露 API Key）。
+/// 用户要求（2026-12-30）：会话实例 API 设置页的请求模型下拉必须从 API 地址拉取，而非内置静态预设。
+pub(super) async fn fetch_instance_api_models_payload(
+    instance: &str,
+    backend: &str,
+    payload: &Value,
+) -> Result<Value, ApiError> {
+    let (url, key) = validate_api_url_and_key(payload)?;
+    let auth_mode = if backend == "claude" {
+        Some(validate_claude_auth_mode(payload)?)
+    } else {
+        None
+    };
+    let outcome = elves_core::gateway::detect::fetch_api_models_for_endpoint(
+        backend,
+        &url,
+        &key,
+        auth_mode.as_deref(),
+    )
+    .await
+    .map_err(|err| ApiError::new(if err.is_timeout { 504 } else { 502 }, err.message))?;
+
+    let models = outcome
+        .models
+        .into_iter()
+        .map(|item| match item.context_window {
+            Some(context) => json!({ "model": item.model, "context": context }),
+            None => json!({ "model": item.model }),
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "ok": true,
+        "instanceId": instance,
+        "backend": backend,
+        "endpoint": outcome.endpoint,
+        "models": models
+    }))
+}
+
 async fn api_settings_inner(
     state: &WebState,
     device: crate::Device,
@@ -1428,15 +1481,17 @@ async fn api_settings_inner(
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 160)
         .ok_or_else(|| ApiError::new(400, "请选择会话实例"))?;
-    let write = match payload["operation"].as_str().unwrap_or("read") {
-        "read" => false,
-        "save" => true,
+    let operation = match payload["operation"].as_str().unwrap_or("read") {
+        "read" => ApiSettingsOperation::Read,
+        "save" => ApiSettingsOperation::Save,
+        "fetchModels" => ApiSettingsOperation::FetchModels,
         _ => return Err(ApiError::new(400, "API 设置操作无效")),
     };
-    if write && read_only_channel {
-        return Err(ApiError::new(400, "只读通道不支持修改 API 设置"));
+    let write = operation == ApiSettingsOperation::Save;
+    if operation != ApiSettingsOperation::Read && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持此 API 设置操作"));
     }
-    if write && state.settings.read_only {
+    if operation != ApiSettingsOperation::Read && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
     let authorization = state
@@ -1459,6 +1514,19 @@ async fn api_settings_inner(
             409,
             "该 Codex 实例的独立执行适配器尚未接入，暂不支持修改 API 设置",
         ));
+    }
+    if operation == ApiSettingsOperation::FetchModels {
+        authorization
+            .check()
+            .await
+            .map_err(crate::authorization_error)?;
+        let response =
+            fetch_instance_api_models_payload(instance, &target.backend, &payload).await?;
+        authorization
+            .check()
+            .await
+            .map_err(crate::authorization_error)?;
+        return Ok(response);
     }
 
     let _serial = permissions::config_lock_for(instance, write).await;
@@ -1663,10 +1731,9 @@ async fn api_settings_inner(
             claude_mappings_to_json(&mappings),
         )
     };
-    let choices = default_api_model_choices(&target.backend)
-        .into_iter()
-        .map(|(model, context)| json!({"model": model, "context": context}))
-        .collect::<Vec<_>>();
+    // 用户要求（2026-12-30）：API 设置页模型候选改由前端按 API 请求地址实时调用 fetchModels 拉取，
+    // read 响应不再返回内置写死的默认候选模型列表。
+    let choices: Vec<Value> = Vec::new();
     let connection = connection_view(
         state,
         instance,

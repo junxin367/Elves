@@ -22,12 +22,15 @@ import {
   DEFAULT_INSTANCE_API_CONTEXT_WINDOW,
   type InstanceApiDraft,
   type InstanceApiModelChoice,
+  type InstanceApiModelsFetchStatus,
   type InstanceApiValidationErrors,
   MAX_INSTANCE_API_CONTEXT_WINDOW,
+  canFetchInstanceApiModels,
+  isValidInstanceApiKey,
+  isValidInstanceApiUrl,
   moveListItem,
   normalizeClaudeMappings,
   serializeInstanceApiDraft,
-  strip1mSuffix,
   validateInstanceApiDraft,
 } from "../model/instanceSettingsModel";
 import type { SettingsCapabilities } from "../model/sharedSettingsModel";
@@ -121,7 +124,10 @@ function ApiFormSkeleton({ isClaude }: { isClaude: boolean }) {
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <SkeletonLine width={64} variant="title" />
-          <SkeletonBox width={76} height={36} rounded="control" />
+          <div className="flex items-center gap-2">
+            <SkeletonBox width={88} height={36} rounded="control" />
+            <SkeletonBox width={88} height={36} rounded="control" />
+          </div>
         </div>
         <div className="flex flex-col gap-2 rounded-[10px] border border-line bg-card p-3" data-workspace-surface="card">
           {Array.from({ length: isClaude ? 5 : 4 }, (_, idx) => (
@@ -146,7 +152,23 @@ interface CodexModelsTableProps extends SharedApiModelTableProps {
 }
 
 function CodexModelsTable(props: CodexModelsTableProps) {
-  const { models, choices, knownContextMap, errors, disabled, openComboRow, onOpenComboRowChange, onUpdateRow, onMoveRow, onRemoveRow, setFieldRef } = props;
+  const {
+    models,
+    choices,
+    choicesLoading,
+    choicesError,
+    choicesUnconfigured,
+    onRetryFetchChoices,
+    knownContextMap,
+    errors,
+    disabled,
+    openComboRow,
+    onOpenComboRowChange,
+    onUpdateRow,
+    onMoveRow,
+    onRemoveRow,
+    setFieldRef,
+  } = props;
   const [dragIndex, setDragIndex] = useState(-1);
   const [dropTargetIndex, setDropTargetIndex] = useState(-1);
   const dragHandleRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -239,8 +261,12 @@ function CodexModelsTable(props: CodexModelsTableProps) {
               invalid={errors.modelRowIndex === index && errors.modelField === "request"}
               disabled={disabled}
               choices={choices}
+              loading={choicesLoading}
+              loadError={choicesError}
+              unconfigured={choicesUnconfigured}
+              onRetryFetch={onRetryFetchChoices}
               isOpen={openComboRow === index}
-              onOpenChange={open => onOpenComboRowChange(open ? index : -1)}
+              onOpenChange={open => onOpenComboRowChange(index, open)}
               onInputChange={val => onUpdateRow(index, prev => applyRequestChange(prev, val))}
               onPickModel={modelId => onUpdateRow(index, prev => applyRequestChange(prev, modelId))}
             />
@@ -377,12 +403,25 @@ interface ApiFormParams {
   controllerRef?: RefObject<InstanceApiSubpageHandle | null>;
 }
 
+function serializeApiCredentialKey(url: string, key: string, backend: "codex" | "claude", authMode: ClaudeAuthMode): string {
+  return JSON.stringify([url.trim(), key.trim(), backend === "claude" ? authMode : ""]);
+}
+
+interface RemoteModelsState {
+  status: InstanceApiModelsFetchStatus;
+  choices: InstanceApiModelChoice[];
+  error: string;
+}
+
+const INITIAL_REMOTE_MODELS: RemoteModelsState = Object.freeze({ status: "idle", choices: [], error: "" });
+
 function useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapter, onBack, onSaved, controllerRef }: ApiFormParams) {
   const [io, setIo] = useState({ loading: true, saving: false, loadError: "", statusMessage: "" });
   const [openComboRow, setOpenComboRow] = useState(-1);
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false);
   const [errors, setErrors] = useState<InstanceApiValidationErrors>(EMPTY_ERRORS);
-  const [modelChoices, setModelChoices] = useState<InstanceApiModelChoice[]>([]);
+  // 用户要求（2026-12-30）：请求模型下拉列表严格来自当前 API 请求地址的实时拉取结果，不展示内置静态模型。
+  const [remoteModels, setRemoteModels] = useState<RemoteModelsState>(INITIAL_REMOTE_MODELS);
   const [draft, setDraft] = useState<InstanceApiDraft>(() => ({
     name: "",
     url: "",
@@ -396,7 +435,60 @@ function useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapt
   const prefRevRef = useRef("");
   const snapshotRef = useRef("");
   const loadGenRef = useRef(0);
+  const fetchGenRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const credentialKeyRef = useRef("");
   const closeResolverRef = useRef<((closed: boolean) => void) | null>(null);
+
+  const abortRemoteModelsFetch = useCallback(() => {
+    fetchGenRef.current += 1;
+    fetchAbortRef.current?.abort();
+    fetchAbortRef.current = null;
+  }, []);
+
+  const fetchRemoteModels = useCallback(
+    async (params: { url: string; key: string; authMode: ClaudeAuthMode }, options: { notifyResult?: boolean } = {}): Promise<void> => {
+      if (!desktopAllowed) return;
+      const trimmedUrl = params.url.trim();
+      const trimmedKey = params.key.trim();
+      if (!canFetchInstanceApiModels(trimmedUrl, trimmedKey)) return;
+      const reqKey = serializeApiCredentialKey(trimmedUrl, trimmedKey, backend, params.authMode);
+      abortRemoteModelsFetch();
+      const gen = fetchGenRef.current;
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      credentialKeyRef.current = reqKey;
+      setRemoteModels(prev => ({ status: "loading", choices: prev.choices, error: "" }));
+      try {
+        const result = await instanceAdapter.fetchInstanceApiModels(
+          {
+            instanceId,
+            url: trimmedUrl,
+            key: trimmedKey,
+            ...(backend === "claude" ? { authMode: params.authMode } : {}),
+          },
+          controller.signal,
+        );
+        if (gen !== fetchGenRef.current || credentialKeyRef.current !== reqKey) return;
+        fetchAbortRef.current = null;
+        setRemoteModels({ status: "ready", choices: result.models, error: "" });
+        if (options.notifyResult) {
+          showToast(result.models.length > 0 ? `已拉取 ${result.models.length} 个模型` : "该 API 地址未返回模型，可手动输入", {
+            variant: result.models.length > 0 ? "success" : "info",
+          });
+        }
+      } catch (error) {
+        if (gen !== fetchGenRef.current || isAbortError(error) || credentialKeyRef.current !== reqKey) return;
+        fetchAbortRef.current = null;
+        const message = toSettingsApiError(error, "无法从该 API 地址拉取模型列表").message;
+        setRemoteModels({ status: "error", choices: [], error: message });
+        if (options.notifyResult) {
+          showToast(`拉取模型失败：${message}`, { variant: "error" });
+        }
+      }
+    },
+    [abortRemoteModelsFetch, backend, desktopAllowed, instanceAdapter, instanceId],
+  );
 
   const isDirty = useCallback(
     () => !io.loading && !io.loadError && serializeInstanceApiDraft(draft, backend) !== snapshotRef.current,
@@ -406,6 +498,9 @@ function useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapt
   const loadApiSettings = useCallback(async () => {
     if (!desktopAllowed) return;
     const gen = ++loadGenRef.current;
+    abortRemoteModelsFetch();
+    credentialKeyRef.current = "";
+    setRemoteModels(INITIAL_REMOTE_MODELS);
     setIo({ loading: true, saving: false, loadError: "", statusMessage: "" });
     setErrors(EMPTY_ERRORS);
     setOpenComboRow(-1);
@@ -414,23 +509,71 @@ function useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapt
       if (gen !== loadGenRef.current) return;
       revisionRef.current = res.revision;
       prefRevRef.current = res.preferenceRevision;
-      setModelChoices(res.modelChoices);
       const next: InstanceApiDraft = { name: res.name, url: res.url, key: res.key, authMode: res.authMode, models: res.models, mappings: res.mappings };
+      credentialKeyRef.current = serializeApiCredentialKey(next.url, next.key, backend, next.authMode);
       setDraft(next);
       snapshotRef.current = serializeInstanceApiDraft(next, backend);
       setIo(prev => ({ ...prev, loading: false }));
+      if (canFetchInstanceApiModels(next.url, next.key)) {
+        void fetchRemoteModels({ url: next.url, key: next.key, authMode: next.authMode });
+      }
     } catch (error) {
       if (gen !== loadGenRef.current || isAbortError(error)) return;
       setIo(prev => ({ ...prev, loading: false, loadError: toSettingsApiError(error, "无法读取当前实例 API 设置。").message }));
     }
-  }, [desktopAllowed, instanceAdapter, instanceId, backend]);
+  }, [abortRemoteModelsFetch, desktopAllowed, fetchRemoteModels, instanceAdapter, instanceId, backend]);
 
   useEffect(() => {
     void loadApiSettings();
     return () => {
       loadGenRef.current += 1;
+      abortRemoteModelsFetch();
     };
-  }, [loadApiSettings]);
+  }, [abortRemoteModelsFetch, loadApiSettings]);
+
+  // 当用户编辑 API 请求地址、API Key 或 Claude 鉴权方式时，立即清空旧地址对应的模型结果并取消在途请求。
+  useEffect(() => {
+    if (io.loading) return;
+    const nextKey = serializeApiCredentialKey(draft.url, draft.key, backend, draft.authMode);
+    if (nextKey === credentialKeyRef.current) return;
+    credentialKeyRef.current = nextKey;
+    abortRemoteModelsFetch();
+    setOpenComboRow(-1);
+    setRemoteModels(INITIAL_REMOTE_MODELS);
+  }, [abortRemoteModelsFetch, backend, draft.authMode, draft.key, draft.url, io.loading]);
+
+  // 仅当关闭来源仍是当前打开行时才收起，避免快速切换组合框行时旧行 120ms 失焦定时器误关新打开行的下拉。
+  const handleOpenComboRowChange = useCallback(
+    (rowIndex: number, open: boolean) => {
+      if (open) {
+        setOpenComboRow(rowIndex);
+        if (remoteModels.status === "idle" && canFetchInstanceApiModels(draft.url, draft.key)) {
+          void fetchRemoteModels({ url: draft.url, key: draft.key, authMode: draft.authMode });
+        }
+      } else {
+        setOpenComboRow(prev => (prev === rowIndex ? -1 : prev));
+      }
+    },
+    [draft.authMode, draft.key, draft.url, fetchRemoteModels, remoteModels.status],
+  );
+
+  const requestRefreshModels = useCallback(
+    (focusField: (key: string, options?: FocusOptions) => boolean, notifyResult: boolean) => {
+      const urlValid = isValidInstanceApiUrl(draft.url);
+      const keyValid = isValidInstanceApiKey(draft.key);
+      if (!urlValid || !keyValid) {
+        setErrors(prev => ({
+          ...prev,
+          url: urlValid ? prev.url : "请输入有效的 http 或 https API 请求地址。",
+          key: keyValid ? prev.key : "请输入有效的 API Key。",
+        }));
+        focusField(!urlValid ? "url" : "key");
+        return;
+      }
+      void fetchRemoteModels({ url: draft.url, key: draft.key, authMode: draft.authMode }, { notifyResult });
+    },
+    [draft.authMode, draft.key, draft.url, fetchRemoteModels],
+  );
 
   const requestClose = useCallback(async (): Promise<boolean> => {
     if (io.saving) return false;
@@ -514,17 +657,21 @@ function useInstanceApiForm({ instanceId, backend, desktopAllowed, instanceAdapt
     resolver?.(confirmed);
   };
 
+  const closeCombo = useCallback(() => setOpenComboRow(-1), []);
+
   return {
     ...io,
     openComboRow,
-    setOpenComboRow,
+    setOpenComboRow: handleOpenComboRowChange,
+    closeCombo,
     discardDialogOpen,
     errors,
     setErrors,
-    modelChoices,
+    remoteModels,
     draft,
     setDraft,
     loadApiSettings,
+    requestRefreshModels,
     requestClose,
     saveDraft,
     confirmDiscard: () => settleDiscard(true),
@@ -555,31 +702,23 @@ function ApiModelsSection({
       focusField("add-model", { preventScroll: true });
     }
   }, [form.draft.mappings.length, focusField]);
+
   const knownContextMap = useMemo(() => {
     const map = new Map<string, number>();
-    for (const item of form.modelChoices) {
+    for (const item of form.remoteModels.choices) {
       if (item.model && typeof item.context === "number" && Number.isSafeInteger(item.context)) {
         map.set(item.model.toLowerCase(), item.context);
       }
     }
     return map;
-  }, [form.modelChoices]);
+  }, [form.remoteModels.choices]);
 
-  const mergedChoices = useMemo<InstanceApiModelChoice[]>(() => {
-    const seen = new Set(form.modelChoices.map(item => item.model.toLowerCase()));
-    const result: InstanceApiModelChoice[] = [...form.modelChoices];
-    for (const item of isClaude ? form.draft.mappings : form.draft.models) {
-      const base = strip1mSuffix(item.request).base;
-      if (base && !seen.has(base.toLowerCase())) {
-        seen.add(base.toLowerCase());
-        result.push({
-          model: base,
-          context: "context" in item ? Number(item.context) || DEFAULT_INSTANCE_API_CONTEXT_WINDOW : DEFAULT_INSTANCE_API_CONTEXT_WINDOW,
-        });
-      }
-    }
-    return result;
-  }, [form.modelChoices, isClaude, form.draft.mappings, form.draft.models]);
+  const choicesUnconfigured = !canFetchInstanceApiModels(form.draft.url, form.draft.key);
+  const choicesLoading = form.remoteModels.status === "loading";
+  const choicesError = form.remoteModels.status === "error" ? form.remoteModels.error : "";
+  const handleRetryFetchChoices = useCallback(() => {
+    form.requestRefreshModels(focusField, false);
+  }, [focusField, form]);
 
   const clearModelError = () => {
     if (form.errors.model) form.setErrors(prev => ({ ...prev, model: "", modelRowIndex: -1, modelField: "" }));
@@ -598,7 +737,7 @@ function ApiModelsSection({
 
   return (
     <div className="flex flex-col gap-2.5">
-      {/* 用户要求去除模型映射标题下方的描述信息，仅保留标题、手动添加按钮与表格主体。 */}
+      {/* 用户要求去除模型映射标题下方的描述信息，仅保留标题、操作按钮与表格主体；拉取模型按钮与手动添加同行等高（36px）锁宽。 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h4 className="m-0 text-[length:var(--control-font-size-lg,14px)] font-semibold text-fg">{isClaude ? "模型映射" : "模型列表"}</h4>
@@ -606,21 +745,38 @@ function ApiModelsSection({
             {isClaude ? form.draft.mappings.length : form.draft.models.length}
           </Badge>
         </div>
-        <Button
-          ref={node => setFieldRef("add-model", node)}
-          variant="secondary"
-          size="md"
-          leadingIcon={<Icon name="plus" size="1em" />}
-          disabled={busy}
-          onClick={handleAddRow}
-        >
-          手动添加
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            ref={node => setFieldRef("fetch-models", node)}
+            variant="secondary"
+            size="md"
+            leadingIcon={<Icon name="refresh" size="1em" />}
+            loading={choicesLoading}
+            disabled={busy}
+            onClick={() => form.requestRefreshModels(focusField, true)}
+          >
+            拉取模型
+          </Button>
+          <Button
+            ref={node => setFieldRef("add-model", node)}
+            variant="secondary"
+            size="md"
+            leadingIcon={<Icon name="plus" size="1em" />}
+            disabled={busy}
+            onClick={handleAddRow}
+          >
+            手动添加
+          </Button>
+        </div>
       </div>
       {isClaude ? (
         <ClaudeMappingsTable
           mappings={form.draft.mappings}
-          choices={mergedChoices}
+          choices={form.remoteModels.choices}
+          choicesLoading={choicesLoading}
+          choicesError={choicesError}
+          choicesUnconfigured={choicesUnconfigured}
+          onRetryFetchChoices={handleRetryFetchChoices}
           errors={form.errors}
           disabled={busy}
           openComboRow={form.openComboRow}
@@ -636,7 +792,7 @@ function ApiModelsSection({
             const nextLen = form.draft.mappings.length - 1;
             const remainingCustom = nextLen - fixedCount;
             pendingRemoveFocusKeyRef.current = remainingCustom > 0 ? `remove-${Math.min(idx, nextLen - 1)}` : "add-model";
-            form.setOpenComboRow(-1);
+            form.closeCombo();
             clearModelError();
             form.setDraft(prev => ({ ...prev, mappings: prev.mappings.filter((_, i) => i !== idx) }));
           }}
@@ -645,7 +801,11 @@ function ApiModelsSection({
       ) : (
         <CodexModelsTable
           models={form.draft.models}
-          choices={mergedChoices}
+          choices={form.remoteModels.choices}
+          choicesLoading={choicesLoading}
+          choicesError={choicesError}
+          choicesUnconfigured={choicesUnconfigured}
+          onRetryFetchChoices={handleRetryFetchChoices}
           knownContextMap={knownContextMap}
           errors={form.errors}
           disabled={busy}
@@ -656,13 +816,13 @@ function ApiModelsSection({
             clearModelError();
           }}
           onMoveRow={(from, to) => {
-            form.setOpenComboRow(-1);
+            form.closeCombo();
             form.setDraft(prev => ({ ...prev, models: moveListItem(prev.models, from, to) }));
           }}
           // 按 6072e9be6 恢复（LP-0699）：旧位置 assets/harness/features/settings/instance-api-settings.js:929-934；
           // 删除 Codex 模型行时同步清除 modelError，避免删除非法行后错误提示残留。
           onRemoveRow={idx => {
-            form.setOpenComboRow(-1);
+            form.closeCombo();
             clearModelError();
             form.setDraft(prev => ({ ...prev, models: prev.models.filter((_, i) => i !== idx) }));
           }}

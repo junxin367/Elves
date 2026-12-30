@@ -1,4 +1,4 @@
-import { Badge, Button, Checkbox, Icon, Input, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
+import { Badge, Button, Checkbox, Icon, Input, PopoverMenu, type PopoverMenuItem, Spinner, cn } from "@elves/ui";
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type ClaudeApiMappingRow, type InstanceApiModelChoice, type InstanceApiValidationErrors, getClaudeRoleLabel } from "../model/instanceSettingsModel";
@@ -248,6 +248,10 @@ export interface ModelRequestComboboxProps {
   invalid: boolean;
   disabled: boolean;
   choices: readonly InstanceApiModelChoice[];
+  loading?: boolean;
+  loadError?: string;
+  unconfigured?: boolean;
+  onRetryFetch?: () => void;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
   onInputChange: (nextValue: string) => void;
@@ -294,9 +298,25 @@ export function computeComboMenuPosition(
   };
 }
 
-/** 可输入且带预设过滤下拉列表的模型 ID 组合框（供实例 API 设置表格复用）。 */
+/** 可输入且带远端拉取模型过滤下拉列表的模型 ID 组合框（供实例 API 设置表格复用）。 */
 export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
-  const { value, placeholder, ariaLabel, invalid, disabled, choices, isOpen, onOpenChange, onInputChange, onPickModel, inputRef } = props;
+  const {
+    value,
+    placeholder,
+    ariaLabel,
+    invalid,
+    disabled,
+    choices,
+    loading = false,
+    loadError = "",
+    unconfigured = false,
+    onRetryFetch,
+    isOpen,
+    onOpenChange,
+    onInputChange,
+    onPickModel,
+    inputRef,
+  } = props;
   const [highlighted, setHighlighted] = useState(-1);
   const [menuPos, setMenuPos] = useState<ComboMenuPosition | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -343,7 +363,15 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
   }, [isOpen, repositionMenu]);
 
   const query = value.trim().toLowerCase();
-  const filtered = useMemo(() => choices.filter(item => !query || item.model.toLowerCase().includes(query)), [choices, query]);
+  const showOptions = !loading && !unconfigured && !loadError;
+  const filtered = useMemo(
+    () => (showOptions ? choices.filter(item => !query || item.model.toLowerCase().includes(query)) : []),
+    [showOptions, choices, query],
+  );
+
+  useEffect(() => {
+    if (isOpen) repositionMenu();
+  }, [isOpen, loading, loadError, unconfigured, filtered.length, repositionMenu]);
 
   useEffect(() => {
     if (highlighted >= filtered.length) {
@@ -404,8 +432,35 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
       }}
       className="elves-menu-popup fixed z-50 flex flex-col overflow-y-auto overscroll-contain p-1"
     >
-      {filtered.length === 0 ? (
-        <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] text-muted">无预设匹配，可直接使用当前输入值</div>
+      {loading ? (
+        <div role="status" aria-live="polite" className="flex items-center gap-2 px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] text-muted">
+          <Spinner size={14} className="shrink-0" />
+          <span>正在从 API 地址拉取模型…</span>
+        </div>
+      ) : unconfigured ? (
+        <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.45] text-muted">
+          请先填写有效的 API 请求地址和 API Key，或直接手动输入
+        </div>
+      ) : loadError ? (
+        <div className="flex items-start justify-between gap-2 px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.45]">
+          <span className="min-w-0 flex-1 break-words text-danger-text">拉取模型失败：{loadError}（可直接手动输入）</span>
+          {onRetryFetch ? (
+            <button
+              type="button"
+              onMouseDown={event => {
+                event.preventDefault();
+                onRetryFetch();
+              }}
+              className="elves-focus-ring shrink-0 rounded-[6px] border border-line bg-transparent px-2 py-0.5 text-[length:var(--menu-description-font-size,11px)] text-fg cursor-pointer"
+            >
+              重试
+            </button>
+          ) : null}
+        </div>
+      ) : choices.length === 0 ? (
+        <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.45] text-muted">该 API 地址未返回模型，可直接手动输入</div>
+      ) : filtered.length === 0 ? (
+        <div className="px-2.5 py-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.45] text-muted">无匹配模型，可直接使用当前输入值</div>
       ) : (
         filtered.map((choice, idx) => {
           const selected = choice.model.toLowerCase() === query;
@@ -520,10 +575,14 @@ export function ApiModelTableShell(props: {
 
 export interface SharedApiModelTableProps {
   choices: readonly InstanceApiModelChoice[];
+  choicesLoading: boolean;
+  choicesError: string;
+  choicesUnconfigured: boolean;
+  onRetryFetchChoices: () => void;
   errors: InstanceApiValidationErrors;
   disabled: boolean;
   openComboRow: number;
-  onOpenComboRowChange: (rowIndex: number) => void;
+  onOpenComboRowChange: (rowIndex: number, open: boolean) => void;
   onRemoveRow: (index: number) => void;
   setFieldRef: (key: string, node: HTMLElement | null) => void;
 }
@@ -535,7 +594,21 @@ export interface ClaudeMappingsTableProps extends SharedApiModelTableProps {
 
 /** Claude 单实例 API 模型映射表（固定 4 角色 + 可增删自定义行，含 1M 上下文复选）。 */
 export function ClaudeMappingsTable(props: ClaudeMappingsTableProps) {
-  const { mappings, choices, errors, disabled, openComboRow, onOpenComboRowChange, onUpdateRow, onRemoveRow, setFieldRef } = props;
+  const {
+    mappings,
+    choices,
+    choicesLoading,
+    choicesError,
+    choicesUnconfigured,
+    onRetryFetchChoices,
+    errors,
+    disabled,
+    openComboRow,
+    onOpenComboRowChange,
+    onUpdateRow,
+    onRemoveRow,
+    setFieldRef,
+  } = props;
   const firstCustomIdx = mappings.findIndex(item => item.role === "custom");
 
   return (
@@ -572,8 +645,12 @@ export function ClaudeMappingsTable(props: ClaudeMappingsTableProps) {
                 invalid={errors.modelRowIndex === index && errors.modelField === "request"}
                 disabled={disabled}
                 choices={choices}
+                loading={choicesLoading}
+                loadError={choicesError}
+                unconfigured={choicesUnconfigured}
+                onRetryFetch={onRetryFetchChoices}
                 isOpen={openComboRow === index}
-                onOpenChange={open => onOpenComboRowChange(open ? index : -1)}
+                onOpenChange={open => onOpenComboRowChange(index, open)}
                 onInputChange={val => onUpdateRow(index, prev => ({ ...prev, request: val }))}
                 onPickModel={modelId =>
                   onUpdateRow(index, prev => {

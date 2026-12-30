@@ -8,6 +8,8 @@ import type { ExtensionBackend } from "../model/extensionMatrixModel";
 import {
   type ClaudeAuthMode,
   type InstanceApiModelChoice,
+  type InstanceApiModelsFetchInput,
+  type InstanceApiModelsFetchResult,
   type InstanceApiReadResult,
   type InstanceApiValidatedClaudePayload,
   type InstanceApiValidatedCodexPayload,
@@ -121,6 +123,7 @@ export interface InstanceSettingsAdapter {
   loginInstance: (instanceId: string, options?: { confirmOnboarding?: boolean }, signal?: AbortSignal) => Promise<InstanceSettingsPayload>;
   logoutInstance: (instanceId: string, signal?: AbortSignal) => Promise<InstanceSettingsPayload>;
   readInstanceApiSettings: (instanceId: string, signal?: AbortSignal) => Promise<InstanceApiReadResult>;
+  fetchInstanceApiModels: (input: InstanceApiModelsFetchInput, signal?: AbortSignal) => Promise<InstanceApiModelsFetchResult>;
   saveInstanceApiSettings: (input: SaveInstanceApiInput, signal?: AbortSignal) => Promise<unknown>;
   getInstanceSettingsIdentity: (instanceId: string, section: InstanceSettingsSection, instance?: InstanceFingerprint | null) => string;
   peekInstanceSettings: (instanceId: string, section: InstanceSettingsSection, instance?: InstanceFingerprint | null) => CachedInstanceSettingsHit | null;
@@ -362,20 +365,28 @@ function computeSettingsSignature(value: InstanceSettingsPayload): string {
   return JSON.stringify(content);
 }
 
+function parseInstanceApiModelChoices(rawList: unknown): InstanceApiModelChoice[] {
+  const list = Array.isArray(rawList) ? rawList : [];
+  const seen = new Set<string>();
+  const choices: InstanceApiModelChoice[] = [];
+  for (const item of list) {
+    const rec = asRecord(item);
+    const model = typeof item === "string" ? item.trim() : typeof rec.model === "string" ? rec.model.trim() : "";
+    if (!model) continue;
+    const key = model.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    choices.push({
+      model,
+      context: typeof rec.context === "number" && Number.isSafeInteger(rec.context) && rec.context > 0 ? rec.context : undefined,
+    });
+  }
+  return choices;
+}
+
 function normalizeInstanceApiReadResult(response: unknown): InstanceApiReadResult {
   const root = asRecord(response);
   const authMode: ClaudeAuthMode = root.authMode === "api_key" ? "api_key" : "auth_token";
-  const rawChoices = Array.isArray(root.modelChoices) ? root.modelChoices : [];
-  const modelChoices: InstanceApiModelChoice[] = [];
-  for (const item of rawChoices) {
-    const rec = asRecord(item);
-    const model = typeof rec.model === "string" ? rec.model.trim() : "";
-    if (!model) continue;
-    modelChoices.push({
-      model,
-      context: typeof rec.context === "number" && Number.isSafeInteger(rec.context) ? rec.context : undefined,
-    });
-  }
   return {
     revision: typeof root.revision === "string" ? root.revision : "",
     preferenceRevision: typeof root.preferenceRevision === "string" ? root.preferenceRevision : "",
@@ -385,7 +396,15 @@ function normalizeInstanceApiReadResult(response: unknown): InstanceApiReadResul
     authMode,
     models: normalizeCodexModelRows(root.models),
     mappings: normalizeClaudeMappings(root.mappings),
-    modelChoices,
+    modelChoices: parseInstanceApiModelChoices(root.modelChoices),
+  };
+}
+
+function normalizeInstanceApiModelsFetchResult(response: unknown): InstanceApiModelsFetchResult {
+  const root = asRecord(response);
+  return {
+    endpoint: typeof root.endpoint === "string" ? root.endpoint : "",
+    models: parseInstanceApiModelChoices(root.models),
   };
 }
 
@@ -886,6 +905,21 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     readInstanceApiSettings: async (instanceId, signal) => {
       const raw = await client.post("/api/settings/instance-api", { instanceId, operation: "read" }, { signal });
       return normalizeInstanceApiReadResult(raw);
+    },
+
+    fetchInstanceApiModels: async (input, signal) => {
+      const raw = await client.post(
+        "/api/settings/instance-api",
+        {
+          instanceId: input.instanceId,
+          operation: "fetchModels",
+          url: input.url,
+          key: input.key,
+          ...(input.authMode ? { authMode: input.authMode } : {}),
+        },
+        { signal },
+      );
+      return normalizeInstanceApiModelsFetchResult(raw);
     },
 
     saveInstanceApiSettings: async (input, signal) => {

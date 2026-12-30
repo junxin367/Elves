@@ -32,6 +32,20 @@ export interface InstanceApiModelChoice {
   context?: number;
 }
 
+export interface InstanceApiModelsFetchInput {
+  instanceId: string;
+  url: string;
+  key: string;
+  authMode?: ClaudeAuthMode;
+}
+
+export interface InstanceApiModelsFetchResult {
+  endpoint: string;
+  models: InstanceApiModelChoice[];
+}
+
+export type InstanceApiModelsFetchStatus = "idle" | "loading" | "ready" | "error";
+
 export interface InstanceApiDraft {
   name: string;
   url: string;
@@ -176,6 +190,27 @@ export function serializeInstanceApiDraft(draft: InstanceApiDraft, backend: "cod
   });
 }
 
+export function isValidInstanceApiUrl(rawUrl: string): boolean {
+  const url = String(rawUrl ?? "").trim();
+  if (!url || /[\u0000-\u001f\u007f]/u.test(url)) return false;
+  try {
+    const parsed = new URL(url.replace(/#+$/u, ""));
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidInstanceApiKey(rawKey: string): boolean {
+  const key = String(rawKey ?? "").trim();
+  return Boolean(key) && !/[\u0000-\u001f\u007f]/u.test(key);
+}
+
+/** 校验当前填写的 API 请求地址与 API Key 是否满足从上游拉取模型列表的前置条件。 */
+export function canFetchInstanceApiModels(rawUrl: string, rawKey: string): boolean {
+  return isValidInstanceApiUrl(rawUrl) && isValidInstanceApiKey(rawKey);
+}
+
 function validateCommonApiFields(draft: InstanceApiDraft, errors: InstanceApiValidationErrors): { name: string; url: string; key: string } {
   const name = draft.name.trim();
   if (Array.from(name).length > 100 || /[\u0000-\u001f\u007f]/u.test(name)) {
@@ -183,21 +218,12 @@ function validateCommonApiFields(draft: InstanceApiDraft, errors: InstanceApiVal
   }
 
   const url = draft.url.trim();
-  let urlValid = false;
-  if (url && !/[\u0000-\u001f\u007f]/u.test(url)) {
-    try {
-      const parsed = new URL(url.replace(/#+$/u, ""));
-      urlValid = (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
-    } catch {
-      urlValid = false;
-    }
-  }
-  if (!urlValid) {
+  if (!isValidInstanceApiUrl(url)) {
     errors.url = "请输入有效的 http 或 https API 请求地址。";
   }
 
   const key = draft.key.trim();
-  if (!key || /[\u0000-\u001f\u007f]/u.test(key)) {
+  if (!isValidInstanceApiKey(key)) {
     errors.key = "请输入有效的 API Key。";
   }
 

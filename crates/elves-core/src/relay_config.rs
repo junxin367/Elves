@@ -341,47 +341,6 @@ pub fn sync_instance_model_catalog_websockets_in_home(
     Ok(true)
 }
 
-/// 提供本机 API 设置页「实际请求模型」组合框的常用候选模型与默认上下文窗口。
-pub fn default_api_model_choices(backend: &str) -> Vec<(String, u64)> {
-    const CODEX_CHOICES: &[&str] = &[
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "gpt-5.3-codex",
-        "gpt-5.2",
-        "o4-mini",
-        "o3",
-        "gpt-4.1",
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-        "deepseek-reasoner",
-        "qwen3-coder-plus",
-    ];
-    const CLAUDE_CHOICES: &[&str] = &[
-        "claude-opus-4-7",
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-        "claude-fable-5",
-        "claude-opus-4-5",
-        "claude-sonnet-4-5",
-        "claude-haiku-4-5",
-        "gpt-5.4",
-        "deepseek-reasoner",
-        "qwen3-coder-plus",
-    ];
-    let list = if backend == "claude" {
-        CLAUDE_CHOICES
-    } else {
-        CODEX_CHOICES
-    };
-    list.iter()
-        .map(|model| {
-            let window =
-                crate::model_capabilities::known_model_context_window(model).unwrap_or(1_000_000);
-            ((*model).to_string(), window)
-        })
-        .collect()
-}
-
 fn write_generated_model_catalog_if_changed(home: &Path, catalog: &Value) -> anyhow::Result<()> {
     let path = home.join(INSTANCE_MODEL_CATALOG_FILENAME);
     let next_bytes = serde_json::to_vec_pretty(catalog)?;

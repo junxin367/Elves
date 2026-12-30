@@ -407,12 +407,13 @@ test("React 扩展设置页公共能力：环境分组图标、表单槽位 SPAN
   await new Promise(r => setTimeout(r, 50));
 });
 
-async function openInstanceApiSubpageInBrowser(browser, { instanceId, backend, label, apiReadPayload }) {
+async function openInstanceApiSubpageInBrowser(browser, { instanceId, backend, label, apiReadPayload, fetchedModels = [], fetchModelsHandlerSource = null }) {
   const envInstance = { id: instanceId, backend, label, name: label, installed: true, ready: true, displayed: true };
   const generalSettings =
     backend === "codex"
       ? { todo: true, memories: true, multiAgent: false, goals: true, hiddenModelIds: [] }
       : { awaySummaryEnabled: null, promptSuggestionEnabled: null, hiddenModelIds: [] };
+  const defaultFetchHandler = `async (body) => ({ ok: true, endpoint: (body.url || "") + "/models", models: ${JSON.stringify(fetchedModels)} })`;
   await mountSettingsIslandInBrowser(browser, {
     initialPage: "instances",
     desktop: true,
@@ -432,10 +433,17 @@ async function openInstanceApiSubpageInBrowser(browser, { instanceId, backend, l
         };
       }
       if (path === "/api/settings/instance-api" && body?.operation === "read") return ${JSON.stringify(apiReadPayload)};
+      if (path === "/api/settings/instance-api" && body?.operation === "fetchModels") {
+        window.__FETCH_MODELS_CALLS__ = window.__FETCH_MODELS_CALLS__ || [];
+        window.__FETCH_MODELS_CALLS__.push({ instanceId: body.instanceId, url: body.url, key: body.key, authMode: body.authMode });
+        const fn = ${fetchModelsHandlerSource || defaultFetchHandler};
+        return await fn(body);
+      }
       return { ok: true };
     }`,
   });
   await browser.waitFor(`Boolean(document.querySelector('button[aria-label="打开 API 设置"]'))`);
+  await browser.cdp.eval(`window.__FETCH_MODELS_CALLS__ = []; window.__FAIL_ATTEMPTS__ = 0;`);
   await browser.cdp.eval(`document.querySelector('button[aria-label="打开 API 设置"]').click()`);
   await browser.waitFor(`Boolean(document.querySelector('section[aria-label="API 设置"] table'))`);
 }
@@ -866,12 +874,14 @@ test("[LP-0698] Claude API 模型映射表删除自定义行清错与焦点恢�
         { role: "fable", alias: "", request: "", supports1m: false },
         { role: "haiku", alias: "", request: "", supports1m: false },
       ],
-      modelChoices: [
-        { model: "claude-sonnet", context: 1000000 },
-        { model: "deepseek-reasoner", context: 128000 },
-      ],
+      modelChoices: [],
     },
+    fetchedModels: [
+      { model: "claude-sonnet", context: 1000000 },
+      { model: "deepseek-reasoner", context: 128000 },
+    ],
   });
+  await sharedBrowser.waitFor(`(window.__FETCH_MODELS_CALLS__?.length || 0) >= 1`);
 
   // 1) 组合框键盘高亮同步 aria-activedescendant 与 scrollIntoView({ block: "nearest" })
   await sharedBrowser.cdp.eval(`(() => {
@@ -947,8 +957,9 @@ test("[LP-0699] Codex API 模型表删行清错与 0 模型提交校验聚焦手
         { request: "gpt-5.4", alias: "GPT 5.4", context: 1000000 },
         { request: "gpt-5.4", alias: "重复行", context: 1000000 },
       ],
-      modelChoices: [{ model: "gpt-5.4", context: 1000000 }],
+      modelChoices: [],
     },
+    fetchedModels: [{ model: "gpt-5.4", context: 1000000 }],
   });
 
   // 1) 提交触发重复模型校验错，点击删除第 2 行后必须立即清除 modelError
@@ -980,4 +991,148 @@ test("[LP-0699] Codex API 模型表删行清错与 0 模型提交校验聚焦手
   await new Promise(r => setTimeout(r, 30));
   const focusedText = await sharedBrowser.cdp.eval(`(document.activeElement?.textContent || "").trim()`);
   assert.ok(focusedText.includes("手动添加"), `Codex 0 模型校验失败必须聚焦「手动添加」按钮，实际=${focusedText}`);
+});
+
+test("API 设置页从 API 请求地址实时拉取模型列表，不显示内置模型，支持变更地址重拉、失败重试与上下文补填", async () => {
+  await openInstanceApiSubpageInBrowser(sharedBrowser, {
+    instanceId: "claude:local",
+    backend: "claude",
+    label: "Claude",
+    apiReadPayload: {
+      ok: true,
+      instanceId: "claude:local",
+      backend: "claude",
+      revision: "rev-1",
+      preferenceRevision: "pref-1",
+      name: "",
+      url: "https://api.deepseek.com/anthropic",
+      key: "sk-ds-live",
+      authMode: "auth_token",
+      mappings: [
+        { role: "sonnet", alias: "deepseek-v4-flash", request: "deepseek-v4-flash", supports1m: true },
+        { role: "opus", alias: "deepseek-v4-pro", request: "deepseek-v4-pro", supports1m: true },
+        { role: "fable", alias: "", request: "", supports1m: false },
+        { role: "haiku", alias: "", request: "", supports1m: false },
+      ],
+      modelChoices: [],
+    },
+    fetchModelsHandlerSource: `async (body) => {
+      if (body.url.includes("fail.example.com")) {
+        window.__FAIL_ATTEMPTS__ = (window.__FAIL_ATTEMPTS__ || 0) + 1;
+        if (window.__FAIL_ATTEMPTS__ === 1) {
+          throw Object.assign(new Error("上游接口鉴权失败（HTTP 401）"), { status: 502 });
+        }
+        return { ok: true, endpoint: "https://fail.example.com/v1/models", models: [{ model: "recovered-remote-model", context: 256000 }] };
+      }
+      return {
+        ok: true,
+        endpoint: "https://api.deepseek.com/models",
+        models: [
+          { model: "deepseek-v4-pro", context: 1000000 },
+          { model: "deepseek-v4-flash", context: 1000000 },
+        ],
+      };
+    }`,
+  });
+
+  // 1) 首屏自动拉取远端模型，点开 Fable 实际请求模型下拉只显示远端模型，绝不出现内置 claude-opus-4-7
+  await sharedBrowser.waitFor(`(window.__FETCH_MODELS_CALLS__?.length || 0) === 1`);
+  await sharedBrowser.cdp.eval(`document.querySelector('input[aria-label="Fable实际请求模型"]').focus()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('#instance-api-model-listbox [role="option"]'))`);
+  const initialOptions = await sharedBrowser.cdp.eval(
+    `[...document.querySelectorAll('#instance-api-model-listbox [role="option"]')].map(el => (el.textContent || "").trim())`,
+  );
+  assert.deepEqual(initialOptions, ["deepseek-v4-pro", "deepseek-v4-flash"]);
+  assert.ok(!initialOptions.includes("claude-opus-4-7"), "严禁再展示内置静态模型");
+
+  // 2) 修改 API 请求地址为失败端点：先聚焦并修改 URL（触发清空旧模型与收起旧下拉），再聚焦下拉触发新拉取并展示错误与重试按钮
+  await sharedBrowser.cdp.eval(`(() => {
+    const urlInput = document.querySelector('#instance-api-url');
+    urlInput.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(urlInput, 'https://fail.example.com');
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sharedBrowser.waitFor(`!document.querySelector('#instance-api-model-listbox')`);
+  await sharedBrowser.cdp.eval(`document.querySelector('input[aria-label="Fable实际请求模型"]').focus()`);
+  await sharedBrowser.waitFor(`(document.querySelector('#instance-api-model-listbox')?.textContent || "").includes("拉取模型失败")`);
+  const errOptions = await sharedBrowser.cdp.eval(`document.querySelectorAll('#instance-api-model-listbox [role="option"]').length`);
+  assert.equal(errOptions, 0, "新地址拉取失败时不得残留旧地址的模型选项");
+
+  await sharedBrowser.cdp.eval(`(() => {
+    const retryBtn = [...document.querySelectorAll('#instance-api-model-listbox button')].find(b => (b.textContent || "").includes("重试"));
+    retryBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  })()`);
+  await sharedBrowser.waitFor(
+    `[...document.querySelectorAll('#instance-api-model-listbox [role="option"]')].some(el => (el.textContent || "").includes("recovered-remote-model"))`,
+  );
+
+  // 3) 校验拉取模型按钮与手动添加按钮同行等高（36px），并验证宽屏/窄屏及深浅主题下无溢出且无横向滚动条
+  for (const theme of ["dark", "light"]) {
+    await sharedBrowser.cdp.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    for (const width of [1280, 520, 390]) {
+      await sharedBrowser.cdp.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height: 820,
+        deviceScaleFactor: 1,
+        mobile: width <= 520,
+      });
+      await new Promise(r => setTimeout(r, 40));
+      const layoutMetrics = await sharedBrowser.cdp.eval(`(() => {
+        const section = document.querySelector('section[aria-label="API 设置"]');
+        const btns = [...section.querySelectorAll('button')];
+        const fetchBtn = btns.find(b => (b.textContent || "").includes("拉取模型"));
+        const addBtn = btns.find(b => (b.textContent || "").includes("手动添加"));
+        const fetchRect = fetchBtn ? fetchBtn.getBoundingClientRect() : null;
+        const addRect = addBtn ? addBtn.getBoundingClientRect() : null;
+        return {
+          fetchH: fetchRect ? Math.round(fetchRect.height) : 0,
+          addH: addRect ? Math.round(addRect.height) : 0,
+          fetchW: fetchRect ? Math.round(fetchRect.width) : 0,
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.equal(layoutMetrics.fetchH, layoutMetrics.addH, `[${theme}@${width}px] 拉取模型与手动添加按钮须等高：${JSON.stringify(layoutMetrics)}`);
+      assert.ok(layoutMetrics.fetchW >= Math.round(layoutMetrics.fetchH * 1.5), `[${theme}@${width}px] 按钮宽大于高约束：${JSON.stringify(layoutMetrics)}`);
+      assert.ok(layoutMetrics.overflowX <= 1, `[${theme}@${width}px] 页面不得出现整体横向溢出：${JSON.stringify(layoutMetrics)}`);
+    }
+  }
+  await sharedBrowser.cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 820,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await sharedBrowser.cdp.eval(`document.documentElement.dataset.theme = "dark"`);
+
+  // 4) Codex 实例：选中拉取返回的模型自动补填上下文窗口（不覆盖手动值）
+  await openInstanceApiSubpageInBrowser(sharedBrowser, {
+    instanceId: "codex:local",
+    backend: "codex",
+    label: "Codex",
+    apiReadPayload: {
+      ok: true,
+      instanceId: "codex:local",
+      backend: "codex",
+      revision: "rev-2",
+      preferenceRevision: "pref-2",
+      name: "Codex Gateway",
+      url: "https://api.example.com/v1",
+      key: "sk-codex-live",
+      models: [{ request: "", alias: "", context: "1000000" }],
+      modelChoices: [],
+    },
+    fetchedModels: [
+      { model: "upstream-mini-272k", context: 272000 },
+      { model: "upstream-custom-64k", context: 64000 },
+    ],
+  });
+  await sharedBrowser.waitFor(`(window.__FETCH_MODELS_CALLS__?.length || 0) >= 1`);
+  await sharedBrowser.cdp.eval(`document.querySelector('input[aria-label="第 1 行实际请求模型"]').focus()`);
+  await sharedBrowser.waitFor(`Boolean(document.querySelector('#instance-api-model-listbox [role="option"]'))`);
+  await sharedBrowser.cdp.eval(`(() => {
+    const opt = [...document.querySelectorAll('#instance-api-model-listbox [role="option"]')].find(el => (el.textContent || "").includes("upstream-mini-272k"));
+    opt.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  })()`);
+  await sharedBrowser.waitFor(`document.querySelector('input[aria-label="第 1 行上下文窗口"]')?.value === "272000"`);
 });
