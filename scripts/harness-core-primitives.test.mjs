@@ -39,6 +39,14 @@ import { localFileReference, normalizeWorkspaceRelativePath } from "../assets/ha
 import { escapeHtml, formatDurationMs } from "../assets/harness/format.js";
 import { sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { canonicalSkillPathKey, decodeLocalSkillUri, isOpenableSkillPath, normalizeSkillFilePath } from "../assets/harness/skill-path.js";
+import {
+  WORKSPACE_APP_TOTAL_BYTES_BUDGET,
+  WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES,
+  findTopLevelDomHostAccesses,
+  validateNoDuplicatedHostRuntimeModules,
+  validateWorkspaceAppBuildBudgets,
+  validateWorkspaceAppRelativeImportsAndWorkers,
+} from "./check-harness-assets.mjs";
 import { findJsxOpenings, getJsxClassTokens, getJsxStaticAttrText, parseTsxFile } from "./harness-ast.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
@@ -6323,4 +6331,85 @@ test("[LP-0397] cache-recovery.js 前端交互：waitForVersion 状态流转、3
       assert.equal(s.getManifestCalls(), 0);
     });
   }
+});
+
+test("OPT-054 防退化门禁：总体积/入口闭包预算、/app/ 相对导入与 Web Worker DOM 边界及宿主去重校验", async () => {
+  // 1) validateWorkspaceAppBuildBudgets：拦截总体积 > 8,192,000 B 与 workspace-islands.js 静态闭包 > 1,310,720 B
+  const okBudgets = validateWorkspaceAppBuildBudgets({
+    appFileSizes: {
+      "app/workspace-islands.js": 6_000,
+      "app/chunks/core.js": 800_000,
+      "app/chunks/lazy-only.js": 2_000_000,
+    },
+    sources: {
+      "app/workspace-islands.js": `import "./chunks/core.js"; export const load = () => import("./chunks/lazy-only.js");`,
+      "app/chunks/core.js": `import "../../core/request-scheduler.js"; export const ok = 1;`,
+      "app/chunks/lazy-only.js": `export const lazy = 2;`,
+    },
+  });
+  assert.deepEqual(okBudgets.findings, []);
+  assert.equal(okBudgets.totalBytes, 2_806_000);
+  assert.equal(okBudgets.closureBytes, 806_000);
+
+  const overBudgets = validateWorkspaceAppBuildBudgets({
+    appFileSizes: {
+      "app/workspace-islands.js": 10_000,
+      "app/chunks/huge-static.js": WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES + 1,
+      "app/chunks/extra.js": WORKSPACE_APP_TOTAL_BYTES_BUDGET,
+    },
+    sources: {
+      "app/workspace-islands.js": `import "./chunks/huge-static.js";`,
+      "app/chunks/huge-static.js": `export const x = 1;`,
+      "app/chunks/extra.js": `export const y = 2;`,
+    },
+  });
+  assert.ok(overBudgets.findings.some(msg => msg.includes("全部构建产物总字节数") && msg.includes("超出预算上限")));
+  assert.ok(overBudgets.findings.some(msg => msg.includes("静态导入递归闭包") && msg.includes("超出上限")));
+
+  // 3) validateWorkspaceAppRelativeImportsAndWorkers：拦截悬空相对导入与 Worker 闭包引用顶层 DOM 宿主模块
+  const workerFindings = validateWorkspaceAppRelativeImportsAndWorkers({
+    sources: {
+      "app/document-worker.js": `import "./chunks/doc-helper.js";`,
+      "app/image-worker.js": `export {};`,
+      "app/highlight-worker.js": `import "../format.js";`,
+      "app/pierre-diff-worker.js": `export const ok = 1;`,
+      "app/chunks/doc-helper.js": `import "../../pwa.js"; import("./missing-lazy.js");`,
+      "format.js": `export const fmt = x => String(x);`,
+      "pwa.js": `window.addEventListener("load", () => document.title);`,
+    },
+    resourceFileSet: new Set([
+      "app/document-worker.js",
+      "app/image-worker.js",
+      "app/highlight-worker.js",
+      "app/pierre-diff-worker.js",
+      "app/chunks/doc-helper.js",
+      "format.js",
+      "pwa.js",
+    ]),
+  });
+  assert.ok(workerFindings.some(msg => msg.includes("missing-lazy.js") && msg.includes("不存在")));
+  assert.ok(workerFindings.some(msg => msg.includes("app/document-worker.js") && msg.includes("assets/harness/pwa.js")));
+  assert.equal(
+    workerFindings.some(msg => msg.includes("app/highlight-worker.js")),
+    false,
+    "纯无 DOM 宿主模块 format.js 应允许被 Worker 静态引用",
+  );
+  assert.deepEqual(findTopLevelDomHostAccesses("clean.js", `export function later() { return window.location.href; }`), []);
+  assert.deepEqual(findTopLevelDomHostAccesses("bad.js", `const init = () => document.body; init();`), ["document"]);
+  assert.deepEqual(findTopLevelDomHostAccesses("bad-static.js", `class A { static { document.title = "x"; } static v = localStorage.getItem("k"); }`), [
+    "document",
+    "localStorage",
+  ]);
+
+  // 4) validateNoDuplicatedHostRuntimeModules：覆盖新去重的宿主共享模块（含 core/request-scheduler.js 单例）
+  const dupFindings = validateNoDuplicatedHostRuntimeModules({
+    "app/chunks/bad-dup.js": `const c = { sideAuxActive: 0 }; const m = "elves-has-remote-background-v1";`,
+    "app/chunks/clean-ext.js": `import { runScheduledRequest } from "../../core/request-scheduler.js"; export { runScheduledRequest };`,
+  });
+  assert.ok(dupFindings.some(msg => msg.includes("core/request-scheduler.js")));
+  assert.ok(dupFindings.some(msg => msg.includes("features/appearance/theme.js")));
+  assert.equal(
+    dupFindings.some(msg => msg.includes("clean-ext.js")),
+    false,
+  );
 });

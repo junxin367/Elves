@@ -101,7 +101,6 @@ export {
   formatQuoteBlockMarkdown,
   formatQuotesForCopy,
   formatTokenCount,
-  isCodexPayloadSkill,
   isCommandSkillPath,
   isGoalSlashPrompt,
   isInlineQuoteCandidate,

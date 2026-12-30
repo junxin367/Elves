@@ -1,6 +1,7 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { dirname, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseSync } from "oxc-parser";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { checkHarnessCoreTypes } from "./check-harness-core-types.mjs";
 import { checkWorkspaceStoreInvariants } from "./check-workspace-store-invariants.mjs";
@@ -439,8 +440,9 @@ export function validateIconSpacingRules(sources, sheetOrCss, tsOverride = null)
   return findings;
 }
 
-// 静态架构门禁：禁止 Vite/Rolldown 构建把顶层宿主共享运行时单例（由 app.js / workspace-preview.js / events-client.js 加载）
-// 再次打包内联进 assets/harness/app/**/*.js，否则双份 channels.js / diagnostics.js 会在远程冷启动时造成状态分裂并误杀在途请求。
+// 静态架构门禁：禁止 Vite/Rolldown 构建把顶层及共享宿主 ESM 模块（由 app.js / workspace-preview.js / events-client.js
+// 或资产目录直接提供）再次打包内联进 assets/harness/app/**/*.js，否则双份 channels.js / diagnostics.js / core/request-scheduler.js
+// 会在冷启动时造成状态/请求调度器单例分裂并白白膨胀 8 MiB 内嵌资源预算（OPT-054）。
 export const HOST_RUNTIME_SINGLETON_SIGNATURES = Object.freeze([
   Object.freeze({ module: "channels.js", marker: "第二通道发现暂不可用" }),
   Object.freeze({ module: "diagnostics.js", marker: "diagnostics-snapshot" }),
@@ -448,7 +450,331 @@ export const HOST_RUNTIME_SINGLETON_SIGNATURES = Object.freeze([
   Object.freeze({ module: "platform.js", marker: "ambient-light-subscribe" }),
   Object.freeze({ module: "pwa.js", marker: "elves-pwa-state" }),
   Object.freeze({ module: "recovery-store.js", marker: "elves-input-recovery-v1" }),
+  Object.freeze({ module: "core/request-scheduler.js", marker: "sideAuxActive" }),
+  Object.freeze({ module: "core/object-capabilities.js", marker: "目标归属已失效，请重新打开菜单" }),
+  Object.freeze({ module: "core/action-guards.js", marker: "owned_elsewhere" }),
+  Object.freeze({ module: "features/appearance/theme.js", marker: "elves-has-remote-background-v1" }),
+  Object.freeze({ module: "features/quotes/model.js", marker: "所选内容为空或不支持引用" }),
+  Object.freeze({ module: "session-status.js", marker: "侧边会话执行异常" }),
+  Object.freeze({ module: "background-tasks.js", marker: "后台命令仍在运行" }),
 ]);
+
+// 用户/架构硬门禁（OPT-054）：
+// 1. assets/harness/app 全部产物总字节 <= 8,192,000 B（相对 build-workspace.mjs 的 8 MiB 硬上限至少保留 >= 192 KiB 余量）；
+// 2. assets/harness/app/workspace-islands.js 在 /app/ 内的静态 import 递归闭包总字节 <= 1,310,720 B（1.25 MiB），确保独立预览页与首屏入口轻量按需分包。
+export const WORKSPACE_APP_TOTAL_BYTES_BUDGET = 8_192_000;
+export const WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES = 1_310_720;
+export const WORKSPACE_WORKER_ENTRIES = Object.freeze([
+  "app/document-worker.js",
+  "app/image-worker.js",
+  "app/highlight-worker.js",
+  "app/pierre-diff-worker.js",
+]);
+
+export function extractAstModuleImportSpecifiers(fileName, sourceText) {
+  const parsed = parseSync(fileName, sourceText, { sourceType: "module" });
+  if (parsed.errors.length > 0) {
+    throw new Error(`${fileName}: ES module 语法解析失败：${parsed.errors[0].message}`);
+  }
+  const staticSpecifiers = new Set();
+  for (const imp of parsed.module.staticImports) {
+    const spec = imp.moduleRequest?.value;
+    if (typeof spec === "string" && spec) staticSpecifiers.add(spec);
+  }
+  for (const exp of parsed.module.staticExports) {
+    for (const entry of exp.entries) {
+      const spec = entry.moduleRequest?.value;
+      if (typeof spec === "string" && spec) staticSpecifiers.add(spec);
+    }
+  }
+  const dynamicSpecifiers = new Set();
+  walkAst(parsed.program, node => {
+    if (node.type === "ImportExpression") {
+      const spec = readStaticString(node.source);
+      if (spec) dynamicSpecifiers.add(spec);
+    }
+  });
+  return {
+    staticSpecifiers: [...staticSpecifiers],
+    dynamicSpecifiers: [...dynamicSpecifiers],
+  };
+}
+
+export function findTopLevelDomHostAccesses(fileName, sourceText) {
+  const parsed = parseSync(fileName, sourceText, { sourceType: "module" });
+  if (parsed.errors.length > 0) {
+    throw new Error(`${fileName}: ES module 语法解析失败：${parsed.errors[0].message}`);
+  }
+  const domGlobals = new Set(["window", "document", "localStorage", "sessionStorage"]);
+  const localFns = new Map();
+  const collectDecl = stmt => {
+    if (!stmt) return;
+    if (stmt.type === "FunctionDeclaration" && stmt.id?.name) {
+      localFns.set(stmt.id.name, stmt.body);
+    } else if (stmt.type === "VariableDeclaration") {
+      for (const decl of stmt.declarations || []) {
+        if (decl.id?.type === "Identifier" && decl.init && (decl.init.type === "FunctionExpression" || decl.init.type === "ArrowFunctionExpression")) {
+          localFns.set(decl.id.name, decl.init.body);
+        }
+      }
+    } else if (stmt.type === "ExportNamedDeclaration" && stmt.declaration) {
+      collectDecl(stmt.declaration);
+    } else if (stmt.type === "ExportDefaultDeclaration" && stmt.declaration?.type === "FunctionDeclaration" && stmt.declaration.id?.name) {
+      localFns.set(stmt.declaration.id.name, stmt.declaration.body);
+    }
+  };
+  for (const stmt of parsed.program.body || []) {
+    collectDecl(stmt);
+  }
+  const hits = new Set();
+  const visitedFns = new Set();
+  const walkTopLevel = (node, parent) => {
+    if (!node || typeof node !== "object" || typeof node.type !== "string") return;
+    if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
+      return;
+    }
+    if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
+      if (node.superClass) walkTopLevel(node.superClass, node);
+      for (const member of node.body?.body || []) {
+        if (member.type === "StaticBlock") {
+          for (const stmt of member.body || []) walkTopLevel(stmt, member);
+        } else if (member.type === "PropertyDefinition" && member.static) {
+          if (member.computed && member.key) walkTopLevel(member.key, member);
+          if (member.value) walkTopLevel(member.value, member);
+        } else if (member.computed && member.key) {
+          walkTopLevel(member.key, member);
+        }
+      }
+      return;
+    }
+    if (node.type === "UnaryExpression" && node.operator === "typeof") {
+      return;
+    }
+    if (node.type === "CallExpression") {
+      const callee = unwrapParens(node.callee);
+      if (callee && (callee.type === "FunctionExpression" || callee.type === "ArrowFunctionExpression")) {
+        walkTopLevel(callee.body, callee);
+      } else if (callee?.type === "Identifier" && localFns.has(callee.name) && !visitedFns.has(callee.name)) {
+        visitedFns.add(callee.name);
+        walkTopLevel(localFns.get(callee.name), null);
+      }
+    }
+    if (node.type === "MemberExpression" && !node.computed) {
+      const obj = unwrapParens(node.object);
+      if (obj?.type === "Identifier" && obj.name === "globalThis" && node.property?.type === "Identifier" && domGlobals.has(node.property.name)) {
+        hits.add(`globalThis.${node.property.name}`);
+      }
+    }
+    if (node.type === "Identifier" && domGlobals.has(node.name)) {
+      const isNonValueRef =
+        parent &&
+        ((parent.type === "MemberExpression" && !parent.computed && parent.property === node) ||
+          (parent.type === "Property" && !parent.computed && parent.key === node) ||
+          (parent.type === "MethodDefinition" && !parent.computed && parent.key === node) ||
+          (parent.type === "VariableDeclarator" && parent.id === node));
+      if (!isNonValueRef) {
+        hits.add(node.name);
+      }
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === "type" || key === "start" || key === "end") continue;
+      const child = node[key];
+      if (!child || typeof child !== "object") continue;
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (item && typeof item === "object" && typeof item.type === "string") {
+            walkTopLevel(item, node);
+          }
+        }
+      } else if (typeof child.type === "string") {
+        walkTopLevel(child, node);
+      }
+    }
+  };
+  walkTopLevel(parsed.program, null);
+  return [...hits].sort();
+}
+
+export function validateWorkspaceAppBuildBudgets({
+  appFileSizes,
+  sources,
+  maxTotalBytes = WORKSPACE_APP_TOTAL_BYTES_BUDGET,
+  maxIslandsStaticClosureBytes = WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES,
+}) {
+  const findings = [];
+  const sizesMap = appFileSizes instanceof Map ? appFileSizes : new Map(Object.entries(appFileSizes || {}));
+  const sourcesMap = sources instanceof Map ? sources : new Map(Object.entries(sources || {}));
+
+  let totalBytes = 0;
+  let appFileCount = 0;
+  for (const [rawRel, size] of sizesMap.entries()) {
+    const rel = String(rawRel).replaceAll("\\", "/");
+    if (!isBuiltWorkspaceAppFile(rel)) continue;
+    appFileCount++;
+    totalBytes += Number(size) || 0;
+  }
+
+  if (appFileCount === 0) {
+    findings.push("assets/harness/app/: 未发现任何工作区构建产物文件，请先执行 npm run workspace:build");
+    return { findings, totalBytes: 0, closureBytes: 0, closureFiles: [] };
+  }
+  if (totalBytes > maxTotalBytes) {
+    findings.push(
+      `assets/harness/app/: 全部构建产物总字节数 ${totalBytes} B 超出预算上限 ${maxTotalBytes} B（超出 ${totalBytes - maxTotalBytes} B，距 8 MiB 硬上限安全余量不足 192 KiB）`,
+    );
+  }
+
+  const entryFile = "app/workspace-islands.js";
+  if (!sizesMap.has(entryFile) || !sourcesMap.has(entryFile)) {
+    findings.push(`assets/harness/${entryFile}: 缺少工作区入口文件，无法校验静态导入闭包预算`);
+    return { findings, totalBytes, closureBytes: 0, closureFiles: [] };
+  }
+
+  const visited = new Set();
+  const closureFiles = [];
+  let closureBytes = 0;
+
+  const visit = rel => {
+    if (visited.has(rel) || !isBuiltWorkspaceAppFile(rel)) return;
+    visited.add(rel);
+    if (!sizesMap.has(rel) || !sourcesMap.has(rel)) {
+      findings.push(`assets/harness/${rel}: workspace-islands.js 静态闭包引用了缺失的 /app/ 产物模块`);
+      return;
+    }
+    const size = Number(sizesMap.get(rel)) || 0;
+    closureBytes += size;
+    closureFiles.push({ file: rel, bytes: size });
+    let specifiers;
+    try {
+      specifiers = extractAstModuleImportSpecifiers(rel, sourcesMap.get(rel)).staticSpecifiers;
+    } catch (error) {
+      findings.push(`assets/harness/${rel}: ${error?.message || String(error)}`);
+      return;
+    }
+    for (const spec of specifiers) {
+      if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
+      const target = posix.normalize(posix.join(posix.dirname(rel), spec));
+      if (isBuiltWorkspaceAppFile(target)) {
+        visit(target);
+      }
+    }
+  };
+
+  visit(entryFile);
+
+  if (closureBytes > maxIslandsStaticClosureBytes) {
+    const topContributors = [...closureFiles]
+      .sort((a, b) => b.bytes - a.bytes)
+      .slice(0, 5)
+      .map(item => `${item.file} (${item.bytes} B)`)
+      .join("、");
+    findings.push(
+      `assets/harness/${entryFile}: 在 /app/ 内的静态导入递归闭包达 ${closureBytes} B（${closureFiles.length} 个文件），超出上限 ${maxIslandsStaticClosureBytes} B（1.25 MiB）；最大贡献项：${topContributors}`,
+    );
+  }
+
+  return { findings, totalBytes, closureBytes, closureFiles };
+}
+
+export function validateWorkspaceAppRelativeImportsAndWorkers({ sources, resourceFileSet, workerEntries = WORKSPACE_WORKER_ENTRIES }) {
+  const findings = [];
+  const sourcesMap = sources instanceof Map ? sources : new Map(Object.entries(sources || {}));
+  const resourcesSet = resourceFileSet instanceof Set ? resourceFileSet : new Set(resourceFileSet || []);
+  const astSpecCache = new Map();
+
+  const readSpecifiers = rel => {
+    if (astSpecCache.has(rel)) return astSpecCache.get(rel);
+    const code = sourcesMap.get(rel);
+    if (typeof code !== "string") return { staticSpecifiers: [], dynamicSpecifiers: [] };
+    const result = extractAstModuleImportSpecifiers(rel, code);
+    astSpecCache.set(rel, result);
+    return result;
+  };
+
+  const resolveRelTarget = (fromRel, specifier) => {
+    const normalized = posix.normalize(posix.join(posix.dirname(fromRel), specifier));
+    if (normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/")) {
+      return null;
+    }
+    return normalized;
+  };
+
+  // 1. 遍历 assets/harness/app/**/*.js 的全部静态与动态相对导入目标，确认目标文件在资源集合与磁盘上 100% 存在。
+  for (const [rawRel, code] of sourcesMap.entries()) {
+    const rel = String(rawRel).replaceAll("\\", "/");
+    if (!isBuiltWorkspaceAppFile(rel) || (!rel.endsWith(".js") && !rel.endsWith(".mjs")) || typeof code !== "string") continue;
+    let parsedSpecs;
+    try {
+      parsedSpecs = readSpecifiers(rel);
+    } catch (error) {
+      findings.push(`assets/harness/${rel}: ${error?.message || String(error)}`);
+      continue;
+    }
+    for (const [kind, list] of [
+      ["静态", parsedSpecs.staticSpecifiers],
+      ["动态", parsedSpecs.dynamicSpecifiers],
+    ]) {
+      for (const spec of list) {
+        if (!spec.startsWith("./") && !spec.startsWith("../")) {
+          findings.push(`assets/harness/${rel}: ${kind} import 包含非相对路径引用 "${spec}"，违反 /app/ 离线同源契约`);
+          continue;
+        }
+        const targetRel = resolveRelTarget(rel, spec);
+        if (!targetRel) {
+          findings.push(`assets/harness/${rel}: ${kind} import 越过 assets/harness 目录边界：${spec}`);
+          continue;
+        }
+        if (!resourcesSet.has(targetRel)) {
+          findings.push(`assets/harness/${rel}: ${kind} import 目标在磁盘/网页资源清单中不存在：${spec}（解析为 assets/harness/${targetRel}）`);
+        }
+      }
+    }
+  }
+
+  // 2. Web Worker 边界校验：4 个 Worker 入口的静态导入闭包不得引用顶层访问 window/document 的宿主模块。
+  const topLevelDomCache = new Map();
+  for (const workerEntry of workerEntries) {
+    if (!sourcesMap.has(workerEntry)) {
+      findings.push(`assets/harness/${workerEntry}: 缺少必需的 Web Worker 构建入口，无法执行 Worker 边界校验`);
+      continue;
+    }
+    const visited = new Set();
+    const walkWorkerClosure = rel => {
+      if (visited.has(rel) || !sourcesMap.has(rel)) return;
+      visited.add(rel);
+      if (!isBuiltWorkspaceAppFile(rel)) {
+        let domHits = topLevelDomCache.get(rel);
+        if (!domHits) {
+          try {
+            domHits = findTopLevelDomHostAccesses(rel, sourcesMap.get(rel));
+          } catch (error) {
+            findings.push(`assets/harness/${rel}: Worker 边界静态分析失败：${error?.message || String(error)}`);
+            domHits = [];
+          }
+          topLevelDomCache.set(rel, domHits);
+        }
+        if (domHits.length > 0) {
+          findings.push(`assets/harness/${workerEntry}: Web Worker 静态导入闭包违规引用了顶层访问 ${domHits.join("/")} 的宿主模块 assets/harness/${rel}`);
+        }
+      }
+      let specs;
+      try {
+        specs = readSpecifiers(rel).staticSpecifiers;
+      } catch {
+        return;
+      }
+      for (const spec of specs) {
+        if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
+        const targetRel = resolveRelTarget(rel, spec);
+        if (targetRel) walkWorkerClosure(targetRel);
+      }
+    };
+    walkWorkerClosure(workerEntry);
+  }
+
+  return findings;
+}
 
 export function validateNoDuplicatedHostRuntimeModules(sources) {
   const findings = [];
@@ -853,7 +1179,7 @@ async function runCheckHarnessAssets() {
   // 模块分层：ui 为通用组件，不依赖会话业务；core 为跨领域状态与基础设施，不依赖功能模块；
   // features 为业务功能模块；app.js 为入口。根目录的既有独立模块不得反向依赖上述分层。
   function layer(file) {
-    if (file === "app.js") return "entry";
+    if (file === "app.js" || file === "workspace-preview.js") return "entry";
     const top = file.split("/")[0];
     return ["ui", "core", "features", "app"].includes(top) ? top : "root";
   }
@@ -862,7 +1188,8 @@ async function runCheckHarnessAssets() {
     ui: ["core", "features", "entry"],
     core: ["features", "entry"],
     features: ["entry"],
-    app: ["core", "features", "entry"],
+    // assets/harness/app/ 为工作区 React/TS 编译产物，外部引用 root/core/features 宿主共享唯一真源（OPT-054），仅禁止反向依赖入口 app.js。
+    app: ["entry"],
     entry: [],
   };
 
@@ -1357,6 +1684,37 @@ async function runCheckHarnessAssets() {
       errors.push(msg);
     }
     for (const msg of validateNoDuplicatedHostRuntimeModules(sources)) {
+      errors.push(msg);
+    }
+    // OPT-054 硬门禁：校验 assets/harness/app 总产物预算、workspace-islands.js 静态闭包上限、
+    // 全部 /app/ 静态与动态相对导入目标存在性，以及 4 个 Web Worker 静态闭包不引用顶层访问 window/document 的宿主模块。
+    const appFileSizes = new Map();
+    const walkAppDirSizes = async currentDir => {
+      let entries = [];
+      try {
+        entries = await readdir(currentDir, { withFileTypes: true });
+      } catch (error) {
+        if (error?.code === "ENOENT") return;
+        throw error;
+      }
+      for (const entry of entries) {
+        const fullPath = resolve(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          await walkAppDirSizes(fullPath);
+        } else if (entry.isFile()) {
+          const rel = relative(assetRoot, fullPath).split(sep).join("/");
+          const info = await stat(fullPath);
+          appFileSizes.set(rel, info.size);
+        }
+      }
+    };
+    await walkAppDirSizes(resolve(assetRoot, "app"));
+    const resourceFileSet = new Set(resources.map(resource => resource.file));
+    const budgetCheck = validateWorkspaceAppBuildBudgets({ appFileSizes, sources });
+    for (const msg of budgetCheck.findings) {
+      errors.push(msg);
+    }
+    for (const msg of validateWorkspaceAppRelativeImportsAndWorkers({ sources, resourceFileSet })) {
       errors.push(msg);
     }
     if (loadedTs) {

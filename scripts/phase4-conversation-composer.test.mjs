@@ -22407,3 +22407,41 @@ test("回归（UI-040 侧边空壳防回归 C-P1）：侧边会话 activeGoal �
   assert.doesNotMatch(stageHtml, /data-role="composer-context"/, "C-P1：侧边会话 goalBannerSlot=null 且无排队/定时时，严禁渲染空壳 .composer-context");
   assert.doesNotMatch(stageHtml, /is-qa-overlap/, "C-P1：无底部附属内容时问答层不得误加 is-qa-overlap");
 });
+
+test("OPT-054 契约防退化：composerFileMentions 不再重导出 isCodexPayloadSkill，entry.ts 移除静态编辑器导入且 WorkspaceRootApp 内置默认回退", async () => {
+  const mentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  const mentionsAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
+  const editDraftAst = parseTsxAst("apps/elves-workspace/src/workspace/conversation/messageEditDraftModel.ts");
+  const entryAst = parseTsxAst("apps/elves-workspace/src/islands/entry.ts");
+  const rootAst = parseTsxAst("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+
+  assert.equal("isCodexPayloadSkill" in mentionsMod, false, "composerFileMentions.ts 严禁重导出 isCodexPayloadSkill");
+  assert.equal(hasExportName(mentionsAst, "isCodexPayloadSkill"), false, "AST 确认 composerFileMentions.ts 不导出 isCodexPayloadSkill");
+  assert.equal(
+    hasImportName(editDraftAst, "../../../../../assets/harness/skill-path.js", "isCodexPayloadSkill"),
+    true,
+    "messageEditDraftModel.ts 必须直接从唯一真源 assets/harness/skill-path.js 导入 isCodexPayloadSkill",
+  );
+  assert.equal(
+    hasExportName(entryAst, "createProseMirrorPromptEditor"),
+    false,
+    "islands/entry.ts 不得顶层静态导出 createProseMirrorPromptEditor",
+  );
+  assert.equal(
+    hasImportName(rootAst, "./conversation/prosemirrorPromptBridge", "createProseMirrorPromptEditor"),
+    true,
+    "WorkspaceRootApp.tsx 必须导入 createProseMirrorPromptEditor 作为默认回退",
+  );
+  assert.ok(
+    hasAstNode(
+      rootAst.program,
+      n =>
+        n.type === "LogicalExpression" &&
+        n.operator === "??" &&
+        getMemberPath(n.left) === "hostDeps.createPromptEditor" &&
+        n.right?.type === "Identifier" &&
+        n.right.name === "createProseMirrorPromptEditor",
+    ),
+    "WorkspaceRootApp.tsx 必须通过 hostDeps.createPromptEditor ?? createProseMirrorPromptEditor 兼容宿主调用与单测注入",
+  );
+});

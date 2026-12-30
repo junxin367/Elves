@@ -1,15 +1,12 @@
 import { SkeletonLine, ToastProvider, ToastViewport, TooltipProvider } from "@elves/ui";
 import { type ComponentType, type ReactNode, Suspense, lazy } from "react";
 import { type Root, createRoot } from "react-dom/client";
-import { VirtualizedDiffView } from "../engines/diff/index";
-import { MarkdownView } from "../engines/markdown/index";
 import { workspaceStores } from "../stores/index";
 import type { FilePreviewStandaloneAppProps } from "../workspace/FilePreviewStandaloneApp";
 import type { WorkspaceHostDeps } from "../workspace/runtime/useWorkspaceRuntime";
 import { createDeferredLazyComponent } from "../workspace/lazyModuleLoader";
 import { WorkspaceErrorBoundary } from "../workspace/WorkspaceErrorBoundary";
 import type { WorkspaceRootAppProps } from "../workspace/WorkspaceRootApp";
-import { SmokeProbeIsland } from "./SmokeProbeIsland";
 
 function PageIslandFallback() {
   return (
@@ -35,6 +32,9 @@ const LazySettingsPage = createDeferredLazyComponent({
   pickComponent: mod => mod.SettingsPage,
   loadingFallback: <PageIslandFallback />,
 });
+const LazySmokeProbeIsland = lazy(() => import("./SmokeProbeIsland").then(mod => ({ default: mod.SmokeProbeIsland })));
+const LazyMarkdownView = lazy(() => import("../engines/markdown/index").then(mod => ({ default: mod.MarkdownView })));
+const LazyVirtualizedDiffView = lazy(() => import("../engines/diff/index").then(mod => ({ default: mod.VirtualizedDiffView })));
 const LazyWorkspaceSidebar = lazy(() => import("../workspace/shell/index").then(mod => ({ default: mod.WorkspaceSidebar })));
 const LazyConversationPane = lazy(() => import("../workspace/conversation/index").then(mod => ({ default: mod.ConversationPane })));
 const LazyWorkspaceReader = lazy(() => import("../workspace/reader/index").then(mod => ({ default: mod.WorkspaceReader })));
@@ -235,9 +235,9 @@ export function mountFilePreviewStandalone(container: Element, hostDeps?: Worksp
 }
 
 // 默认注册 Phase 0 冒烟验证、Phase 1 专业渲染引擎、Phase 3 懒加载功能页、Phase 4 核心工作区与全功能根应用
-registerIsland("smoke-probe", SmokeProbeIsland);
-registerIsland("markdown-view", MarkdownView);
-registerIsland("diff-view", VirtualizedDiffView);
+registerIsland("smoke-probe", LazySmokeProbeIsland);
+registerIsland("markdown-view", LazyMarkdownView);
+registerIsland("diff-view", LazyVirtualizedDiffView);
 registerIsland("remote-access-page", LazyRemoteAccessPage);
 registerIsland("settings-page", LazySettingsPage);
 registerIsland("workspace-sidebar", LazyWorkspaceSidebar);

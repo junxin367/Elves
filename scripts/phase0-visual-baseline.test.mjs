@@ -121,9 +121,10 @@ window.__PHASE0__ = {
 };
 `;
 
-async function startStrictCspServer() {
+async function startStrictCspServer({ onRequest = null } = {}) {
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    onRequest?.(pathname);
     const headers = { "Content-Security-Policy": STRICT_CSP, "Cache-Control": "no-store" };
     if (pathname === "/__phase0_probe.html") {
       res.writeHead(200, { ...headers, "Content-Type": "text/html; charset=utf-8" });
@@ -133,6 +134,52 @@ async function startStrictCspServer() {
     if (pathname === "/__phase0_probe.js") {
       res.writeHead(200, { ...headers, "Content-Type": "application/javascript; charset=utf-8" });
       res.end(PROBE_JS);
+      return;
+    }
+    if (pathname === "/api/session") {
+      res.writeHead(200, { ...headers, "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          authenticated: true,
+          transport: "desktop",
+          device: { id: "dev-preview" },
+          capabilities: { workspaceFilePreview: true, workspaceFilesLive: true, workspaceChangesLive: true },
+        }),
+      );
+      return;
+    }
+    if (pathname === "/api/workspace/preview" || pathname === "/api/workspace/file") {
+      res.writeHead(200, { ...headers, "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          root: "E:/repo",
+          path: "demo.ts",
+          kind: "text",
+          format: "code",
+          text: "export const answer: number = 42;\n",
+          size: 34,
+          truncated: false,
+          revision: "rev-1",
+        }),
+      );
+      return;
+    }
+    if (pathname === "/api/workspace/change") {
+      res.writeHead(200, { ...headers, "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          root: "E:/repo",
+          path: "demo.ts",
+          section: "unstaged",
+          repository: "",
+          kind: "text",
+          diff: "--- a/demo.ts\n+++ b/demo.ts\n@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;\n",
+          truncated: false,
+          revision: "rev-1",
+        }),
+      );
       return;
     }
     res.setHeader("Content-Security-Policy", STRICT_CSP);
@@ -239,6 +286,112 @@ test("Phase 0 黄金基线：严格 CSP 下 React 19 Island 零报错、零样�
       } finally {
         await session.close();
       }
+    }
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("OPT-054 入口真按需分包回归：/file-preview.html 零加载 composer-dock，markdown-view/diff-view 懒加载挂载且请求调度器单例不分裂", async () => {
+  const exePath = await findHeadlessBrowserExecutable();
+  assert.ok(exePath, "需要可用的无头 Chromium 执行独立预览页与按需分包验证");
+
+  const requestedPaths = [];
+  const server = await startStrictCspServer({ onRequest: pathname => requestedPaths.push(pathname) });
+  const browser = await launchHeadlessBrowser(exePath, { prefix: "elves-phase0-opt054-", windowSize: "1366,768" });
+
+  try {
+    // 1) 在本机客户端 ready 态分别打开独立文件预览（kind=file）与变更 Diff 预览（kind=change），
+    //    确认真正渲染 FileDetailView 与 DiffDetailView 后仍零加载 composer-dock-*.js，且共享外部 /core/request-scheduler.js
+    const previewFileSession = await browser.openIsolatedPage({ width: 1366, height: 768, mobile: false });
+    try {
+      const { cdp } = previewFileSession;
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.__ELVES_CLIENT__ = { openPreview() {} };`,
+      });
+      await cdp.send("Page.navigate", { url: `${server.origin}/file-preview.html?kind=file&path=demo.ts&threadId=t_preview_1` });
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-slot="elves-file-preview-standalone"]')) && (document.body.textContent || "").includes("answer")`,
+      );
+      assert.deepEqual(cdp.exceptions, [], "/file-preview.html (kind=file) 不得出现未捕获异常");
+    } finally {
+      await previewFileSession.close();
+    }
+
+    const previewDiffSession = await browser.openIsolatedPage({ width: 1366, height: 768, mobile: false });
+    try {
+      const { cdp } = previewDiffSession;
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.__ELVES_CLIENT__ = { openPreview() {} };`,
+      });
+      await cdp.send("Page.navigate", { url: `${server.origin}/file-preview.html?kind=change&path=demo.ts&section=unstaged&threadId=t_preview_1` });
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-slot="elves-file-preview-standalone"] .elves-pierre-diff-scroller .elves-pierre-diff-content'))`,
+      );
+      const uniquePaths = [...new Set(requestedPaths)];
+      assert.ok(uniquePaths.includes("/app/workspace-islands.js"), "/file-preview.html 必须加载 /app/workspace-islands.js");
+      assert.ok(
+        uniquePaths.some(p => /^\/app\/chunks\/FilePreviewStandaloneApp-.*\.js$/.test(p)),
+        "/file-preview.html 必须按需加载 FilePreviewStandaloneApp 分包",
+      );
+      assert.ok(uniquePaths.includes("/core/request-scheduler.js"), "/app/ 产物必须通过外部相对引用共享宿主唯一 /core/request-scheduler.js 单例");
+      assert.ok(uniquePaths.includes("/api/workspace/preview"), "/file-preview.html (kind=file) 必须真实进入 ready 态并加载文件内容");
+      assert.ok(uniquePaths.includes("/api/workspace/change"), "/file-preview.html (kind=change) 必须真实进入 ready 态并加载 Diff 内容");
+      assert.deepEqual(
+        uniquePaths.filter(p => p.includes("composer-dock")),
+        [],
+        "/file-preview.html 渲染 FileDetailView 与 DiffDetailView 全程严禁加载编辑器分包 composer-dock-*.js",
+      );
+      assert.deepEqual(cdp.exceptions, [], "/file-preview.html (kind=change) 不得出现未捕获异常");
+    } finally {
+      await previewDiffSession.close();
+    }
+
+    // 2) 在严格 CSP 探针页验证 markdown-view 与 diff-view 懒加载 Island 均可按需挂载且 0 CSP/运行时错误
+    const probeSession = await browser.openIsolatedPage({ width: 1366, height: 768, mobile: false });
+    try {
+      const { cdp } = probeSession;
+      await cdp.send("Page.navigate", { url: `${server.origin}/__phase0_probe.html` });
+      await waitForPageCondition(cdp, "Boolean(window.__PHASE0__)");
+      const registeredIds = await cdp.eval(`(async () => {
+        const mod = await import("/app/workspace-islands.js");
+        window.__OPT054_MOD__ = mod;
+        return mod.getRegisteredIslandIds();
+      })()`);
+      assert.ok(registeredIds.includes("smoke-probe") && registeredIds.includes("markdown-view") && registeredIds.includes("diff-view"));
+      assert.equal(
+        await cdp.eval(`"createProseMirrorPromptEditor" in window.__OPT054_MOD__`),
+        false,
+        "workspace-islands.js 不应再顶层导出 createProseMirrorPromptEditor",
+      );
+
+      await cdp.eval(`(() => {
+        const host = document.getElementById("island-host");
+        window.__OPT054_MD__ = window.__OPT054_MOD__.mountIsland(host, "markdown-view", { text: "# Lazy Markdown OK\\n\\n正文段落" });
+      })()`);
+      await waitForPageCondition(cdp, `document.querySelector('#island-host h1')?.textContent?.includes('Lazy Markdown OK')`);
+      await cdp.eval(`window.__OPT054_MD__.unmount()`);
+
+      await cdp.eval(`(() => {
+        const host = document.getElementById("island-host");
+        window.__OPT054_DIFF__ = window.__OPT054_MOD__.mountIsland(host, "diff-view", {
+          filePath: "demo.ts",
+          diffText: "--- a/demo.ts\\n+++ b/demo.ts\\n@@ -1,1 +1,1 @@\\n-const a = 1;\\n+const a = 2;\\n",
+          themeType: "light",
+        });
+      })()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#island-host .elves-pierre-diff-scroller .elves-pierre-diff-content'))`);
+      await cdp.eval(`window.__OPT054_DIFF__.unmount()`);
+
+      const health = await cdp.eval("({ csp: window.__PHASE0__.cspViolations, errors: window.__PHASE0__.runtimeErrors })");
+      assert.deepEqual(health.csp, [], "懒加载 markdown-view/diff-view 不得触发 CSP 违规");
+      assert.deepEqual(health.errors, [], "懒加载 markdown-view/diff-view 不得触发运行时错误");
+      assert.deepEqual(cdp.exceptions, [], "懒加载 markdown-view/diff-view 不得触发未捕获异常");
+    } finally {
+      await probeSession.close();
     }
   } finally {
     await browser.close();

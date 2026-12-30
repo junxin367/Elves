@@ -9,7 +9,6 @@
 import {
   MAX_FILE_MENTIONS,
   formatInlineQuoteToken,
-  isCodexPayloadSkill,
   isCommandSkillPath,
   normalizeMentionPathForCompare,
   normalizeQuoteNewlines,
@@ -18,7 +17,7 @@ import {
 } from "./composerFileMentions";
 import { matchesWorkspaceRelativeMentionPath } from "../../../../../assets/harness/features/quotes/model.js";
 import { countChar } from "../../../../../assets/harness/format.js";
-import { canonicalSkillPathKey, skillIdentity } from "../../../../../assets/harness/skill-path.js";
+import { canonicalSkillPathKey, isCodexPayloadSkill, skillIdentity } from "../../../../../assets/harness/skill-path.js";
 import { serializeComposerPromptParts } from "../../protocol/composer/prompt-serializer";
 import { type ResolvedMessageSkillDescriptor, type ResolvedUserMessageSkillOptions, resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard, TranscriptItem } from "./conversationCoreModel";

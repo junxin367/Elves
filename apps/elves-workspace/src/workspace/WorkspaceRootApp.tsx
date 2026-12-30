@@ -101,6 +101,7 @@ import {
 import {
   applyScheduledPromptSpacing,
   createPromptEndFocusController,
+  createProseMirrorPromptEditor,
   focusPromptEditorAtEnd,
   registerPromptEndFocusSyncListener,
 } from "./conversation/prosemirrorPromptBridge";
@@ -3255,6 +3256,8 @@ function evaluateMainPromptSubmitPreflight(input: {
  */
 export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppProps) {
   const runtime = useWorkspaceRuntime(hostDeps);
+  // 入口 entry.ts 已移除顶层静态导入 createProseMirrorPromptEditor（OPT-054），在按需加载的根应用内默认回退以兼容宿主 app.js 与单测显式注入。
+  const effectiveCreatePromptEditor = hostDeps.createPromptEditor ?? createProseMirrorPromptEditor;
   const { controllers, authState, bootRestoreState, isDesktopClient, isAndroidContainer, platform, osPlatform, isSessionWindow, showNotice } = runtime;
   const { auth, sidebar, scheduledMessages: scheduledMsgCtrl, conversation, composer, approval, reader, transport } = controllers;
   // 按 6072e9be6 恢复（Wave 2：LP-0103 / LP-0123 / LP-0126 / LP-0478 / LP-0531 / LP-0850 / LP-0866 C5-0030）：
@@ -8849,7 +8852,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               editingQueued: aux.editingQueued,
             }),
           ),
-          createPromptEditor: hostDeps.createPromptEditor,
+          createPromptEditor: effectiveCreatePromptEditor,
           creating,
           projects: sidebarProjects,
           selectedProjectId,
@@ -9699,7 +9702,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               sidePresence={controllers.sidePresence}
               authState={authState}
               scheduledMessages={scheduledMsgCtrl}
-              createPromptEditor={hostDeps.createPromptEditor}
+              createPromptEditor={effectiveCreatePromptEditor}
               copyCommands={copyCommands}
               onOpenIndependentWindow={openRelatedIndependentWindow(ctx.threadId)}
               onSyncSideState={handleSyncSideState}
