@@ -1934,10 +1934,17 @@ impl CodexHarness {
                 return Ok(json!({"ok":true,"threadId":id,"parentThreadId":parent,"closed":true}));
             }
             if side.expired {
-                return permit.commit(|| {
+                drop(projection);
+                let (_, side_candidates) = self.collect_side_staged_candidates(id).await;
+                let mut projection = self.projection.write().await;
+                let committed = permit.commit(|| {
                     projection.close_side(id);
                     Ok(json!({"ok":true,"threadId":id,"parentThreadId":parent,"closed":true}))
-                });
+                })?;
+                drop(projection);
+                self.finalize_closed_side_staged_purge(id, parent, &side_candidates)
+                    .await;
+                return Ok(committed);
             }
         }
         let generation = self.side_generation(id).await?;
@@ -2017,6 +2024,13 @@ impl CodexHarness {
                 Ok(response)
             }
             CommandAction::Stop | CommandAction::CloseSideThread => {
+                // OPT-058 MUST-2：必须在设 `side.closing = true` 与发起 `thread/unsubscribe` 之前采集侧边暂存候选，
+                // 防止后台事件循环收到 `thread/closed`/`thread/unloaded` 抢先清空 `side.turns`/`queue`/`pending_steerings` 导致漏采。
+                let pre_close_staged = if action == CommandAction::CloseSideThread {
+                    Some(self.collect_side_staged_candidates(id).await)
+                } else {
+                    None
+                };
                 // 用户主动停止只结束当前任务；尚未派发的侧边消息保持暂停，不能被迟到完成事件自动续发。
                 let permit = authorization.prepare_dispatch().await?;
                 let mut projection = self.projection.write().await;
@@ -2063,7 +2077,8 @@ impl CodexHarness {
                         .await;
                 }
                 if action == CommandAction::CloseSideThread {
-                    let response = self
+                    let (pre_parent, mut side_candidates) = pre_close_staged.unwrap_or_default();
+                    let response_res = self
                         .runtime
                         .request_in_generation(
                             &generation,
@@ -2071,17 +2086,51 @@ impl CodexHarness {
                             json!({"threadId":id}),
                             authorization,
                         )
-                        .await?;
-                    if !matches!(
-                        response["status"].as_str(),
+                        .await;
+                    let unsubscribed_ok = matches!(
+                        response_res
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r["status"].as_str()),
                         Some("unsubscribed" | "notLoaded" | "notSubscribed")
-                    ) {
+                    );
+                    if !unsubscribed_ok {
+                        // 若 `thread/closed` 通知已先到并关闭了侧边，即便 RPC 回执异常也必须立即完成暂存擦除或写入父侧表兜底。
+                        if self
+                            .projection
+                            .read()
+                            .await
+                            .sides
+                            .threads
+                            .get(id)
+                            .is_some_and(|s| s.closed)
+                        {
+                            let parent_id = pre_parent.unwrap_or_else(|| {
+                                payload["parentThreadId"].as_str().unwrap_or("").to_owned()
+                            });
+                            self.finalize_closed_side_staged_purge(
+                                id,
+                                &parent_id,
+                                &side_candidates,
+                            )
+                            .await;
+                        }
+                        let _response = response_res?;
                         return Err(ApiError::new(503, "侧边会话关闭结果未确认，请查询原回执")
                             .with_outcome_unknown(true)
                             .into());
                     }
+                    // 关闭前再补采一次并入候选集，覆盖 `pre_close_staged` 到 `close_side` 窗口内残余状态。
+                    let (post_parent, post_candidates) =
+                        self.collect_side_staged_candidates(id).await;
+                    side_candidates.extend(post_candidates);
                     self.projection.write().await.close_side(id);
                     self.loaded.lock().await.remove(id);
+                    let parent_id = pre_parent.or(post_parent).unwrap_or_else(|| {
+                        payload["parentThreadId"].as_str().unwrap_or("").to_owned()
+                    });
+                    self.finalize_closed_side_staged_purge(id, &parent_id, &side_candidates)
+                        .await;
                     return Ok(
                         json!({"ok":true,"threadId":id,"parentThreadId":payload["parentThreadId"],"closed":true}),
                     );

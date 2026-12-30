@@ -1682,3 +1682,129 @@ async fn session_capabilities_remain_enabled_when_codex_service_is_disconnected(
         );
     }
 }
+
+#[tokio::test]
+async fn antigravity_immediate_deletion_purges_staged_media_and_evicts_caches_with_fork_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    let agy = controller.engines.antigravity().clone();
+
+    let png = crate::tests::encode_solid_rgb_png(64, 64);
+    let src_png = dir.path().join("agy-e2e.png");
+    let src_doc = dir.path().join("agy-e2e.txt");
+    std::fs::write(&src_png, &png).unwrap();
+    std::fs::write(&src_doc, b"agy-doc-body").unwrap();
+    let staged = input_files::stage_desktop_files(
+        dir.path(),
+        "agy-e2e-dev",
+        json!([
+            {
+                "kind": "file",
+                "name": "agy-e2e.png",
+                "size": png.len(),
+                "directories": [],
+                "files": [{ "path": "agy-e2e.png", "size": png.len() }]
+            },
+            {
+                "kind": "file",
+                "name": "agy-e2e.txt",
+                "size": 12,
+                "directories": [],
+                "files": [{ "path": "agy-e2e.txt", "size": 12 }]
+            }
+        ]),
+        vec![
+            std::fs::File::open(&src_png).unwrap(),
+            std::fs::File::open(&src_doc).unwrap(),
+        ],
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&src_png);
+    let _ = std::fs::remove_file(&src_doc);
+    let batch_id = staged[0]["staged"]["id"].as_str().unwrap().to_owned();
+    let batch_dir = dir
+        .path()
+        .join("desktop-input-files")
+        .join(elves_core::sha256_hex("agy-e2e-dev"))
+        .join(&batch_id);
+    let img_path = batch_dir.join("0").join("agy-e2e.png");
+    let doc_path = batch_dir.join("1").join("agy-e2e.txt");
+
+    let nid_a = uuid::Uuid::new_v4().to_string();
+    let nid_b = uuid::Uuid::new_v4().to_string();
+    let tid_a = format!("antigravity-{nid_a}");
+    let tid_b = format!("antigravity-{nid_b}");
+    let shared_turn = json!({
+        "id": "turn-shared",
+        "status": "completed",
+        "items": [{
+            "id": "u-shared",
+            "type": "userMessage",
+            "content": [
+                { "type": "localImage", "path": img_path.to_string_lossy() },
+                { "type": "mention", "kind": "file", "name": "agy-e2e.txt", "path": doc_path.to_string_lossy(), "acpMedia": true }
+            ]
+        }]
+    });
+    agy.test_create_conversation_and_save(&tid_a, &nid_a, "agy-parent", shared_turn.clone())
+        .await
+        .unwrap();
+    agy.test_create_conversation_and_save(&tid_b, &nid_b, "agy-fork", shared_turn)
+        .await
+        .unwrap();
+    let reg_id = controller
+        .workspace
+        .register_image_for_test(img_path.clone());
+    controller.workspace.store_staged_image_preview(
+        [42u8; 32],
+        img_path.clone(),
+        Some(LoadedImage {
+            bytes: vec![4, 2],
+            mime: "image/webp",
+        }),
+    );
+
+    let make_agy_record = |tid: &str, nid: &str| session_deletion::Record {
+        thread_id: tid.to_owned(),
+        instance_id: instances::id("antigravity", "", ""),
+        thread_ids: vec![tid.to_owned()],
+        native_ids: vec![nid.to_owned()],
+        device_id: "agy-e2e-dev".into(),
+        request_id: Some(format!("req-{nid}")),
+        state: "deleted".into(),
+        plan: Value::Null,
+        environment: json!({"distribution":"","user":"","executable":"C:/bin/agy.exe"}),
+        payload_hash: "a".repeat(64),
+        deferred_at_ms: None,
+        deferred_blocked_logged: false,
+        root_native_ids: Vec::new(),
+        deferred_step_counts: std::collections::BTreeMap::new(),
+    };
+
+    // 1) 删除父会话 A：分支 B 仍在引用同一批次，暂存目录与缓存保留。
+    assert!(
+        <antigravity::Antigravity as session_deletion::Backend>::clean_local(
+            agy.as_ref(),
+            &make_agy_record(&tid_a, &nid_a),
+        )
+        .await
+    );
+    assert!(batch_dir.exists(), "分支会话 B 仍在引用时不得误删暂存批次");
+    assert!(controller.workspace.registered_image(&reg_id).is_some());
+    assert_eq!(controller.workspace.image_preview_stats_for_test().0, 1);
+
+    // 2) 删除分支会话 B：磁盘批次、ImageRegistry 与 PreviewCache 同步物理擦除。
+    assert!(
+        <antigravity::Antigravity as session_deletion::Backend>::clean_local(
+            agy.as_ref(),
+            &make_agy_record(&tid_b, &nid_b),
+        )
+        .await
+    );
+    assert!(
+        !batch_dir.exists(),
+        "所有引用删除后暂存批次目录必须物理消失"
+    );
+    assert!(controller.workspace.registered_image(&reg_id).is_none());
+    assert_eq!(controller.workspace.image_preview_stats_for_test().0, 0);
+}

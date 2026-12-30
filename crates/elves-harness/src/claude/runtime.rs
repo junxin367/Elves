@@ -934,6 +934,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            staged_batches: Vec::new(),
             last_turn_outcome: Value::Null,
         };
         // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
@@ -1193,6 +1194,12 @@ impl Claude {
             c.unread = false;
             // 发送前持久保存原生会话身份和派发意图；成功写入后不再因另一次落盘失败误报“未发送”。
             c.resumed = true;
+            // OPT-058 MUST-1：非共享直发在落盘新轮次时同步记录受管暂存批次（出站 Base64 后正文不含磁盘路径）。
+            c.record_staged_batches_from_payload(
+                &self.directory,
+                payload,
+                Some(authorization.device.id.as_str()),
+            );
             Ok(())
         })
         .await?;
@@ -1627,7 +1634,9 @@ impl Claude {
                     &pending,
                     raw_messages,
                 );
-                let pending_steerings_changed = c.remote_queue.reconcile(
+                let pending_steerings_changed = c.remote_queue.reconcile_with_staged(
+                    &self.directory,
+                    &mut c.staged_batches,
                     &mut projected,
                     &c.native_clients,
                     &pending,

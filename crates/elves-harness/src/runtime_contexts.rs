@@ -30,13 +30,13 @@
 //! | `TunnelRuntime::send_timing_tracker` | `entries: std::sync::Mutex<...>` | 首包发送耗时追踪表 | `channels.rs`、`command_receipts.rs` | 独立短临界区叶锁 | 无 IO、无 `.await` |
 //! | `WorkspaceRuntime` | `images: std::sync::RwLock<ImageRegistry>` | 会话与队列登记的本机/内联图片索引 | `attach_item_images`、`attach_queue_message_images`、`registered_image`、`memory_usage_snapshot` | 独立短临界区叶锁 | 无 IO、无 `.await` |
 //! | `WorkspaceRuntime` | `videos: std::sync::RwLock<video::Registry>` | 会话登记的本机视频索引 | `attach_video_sources`、`registered_video` | 独立短临界区叶锁 | 无 IO、无 `.await` |
-//! | `WorkspaceRuntime` | `image_previews: std::sync::Mutex<image_preview::PreviewCache>` | 图片缩略图内存 LRU 缓存 | `lookup_image_preview`、`store_image_preview`、`memory_usage_snapshot` | 独立短临界区叶锁 | 无 IO、无 `.await` |
+//! | `WorkspaceRuntime` | `image_previews: std::sync::Mutex<TrackedPreviewCache>` | 图片缩略图内存 LRU 缓存及暂存路径索引 | `lookup_image_preview`、`store_image_preview`、`store_staged_image_preview`、`evict_staged_media`、`memory_usage_snapshot` | 独立短临界区叶锁 | 无 IO、无 `.await` |
 //! | `WorkspaceRuntime` | `*_slots: Arc<tokio::sync::Semaphore>` | 图片预览（2）、文件预览（4）、路径探测（4）、提及索引（4）并发槽位 | `acquire_*_slot` / `try_acquire_*_slot` | 无锁嵌套 | 许可移交 `spawn_blocking` 保护重型 IO/解码 |
 //! | `WorkspaceRuntime` 子组件 | `workspace_previews(Mutex)`、`workspace_changes(Mutex/StdMutex)`、`workspace_mention_index(StdMutex)`、`browser_tunnels(StdMutex)` | 工作区预览租约、Git 变更监听缓存、提及索引、浏览器隧道槽位 | `workspace/*`、`browser.rs` | 各组件内部独立封口，不与 `AuthRuntime`/`TunnelRuntime` 锁嵌套 | 同步互斥锁均无 IO/`.await` |
 //! | `EngineRegistry` | 仅持有 `harness_connected: AtomicBool` 及各引擎 `Arc` | 原生引擎与会话协作服务引用 | 全仓路由与生命周期协调 | 自身无额外互斥锁；各引擎内部锁遵循各自模块锁序 | 释放引擎时均在 `tunnel.live` 锁外 `.await` |
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path as FsPath;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path as FsPath, PathBuf};
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +243,15 @@ impl TunnelRuntime {
 // 3. WorkspaceRuntime：工作区预览、媒体注册表、提及索引与浏览器隧道
 // ============================================================================
 
+#[derive(Default)]
+struct TrackedPreviewCache {
+    cache: image_preview::PreviewCache,
+    /// 记录 `PreviewCache` 写入键及可选暂存原图路径，供永久删除与孤儿清扫精确驱逐（与缓存同锁，不新增锁）。
+    entries: VecDeque<([u8; 32], Option<PathBuf>)>,
+}
+
+const MAX_TRACKED_PREVIEW_KEYS: usize = 256;
+
 /// 工作区预览、媒体注册表、提及索引与浏览器隧道子上下文。
 ///
 /// 全部生产字段私有；图片/视频注册表与缩略图缓存/并发槽位均封装为清晰领域方法，
@@ -257,7 +266,7 @@ pub(crate) struct WorkspaceRuntime {
     workspace_paths_exist_slots: Arc<Semaphore>,
     workspace_mention_search_slots: Arc<Semaphore>,
     workspace_path_index: workspace::WorkspaceIndexService,
-    image_previews: std::sync::Mutex<image_preview::PreviewCache>,
+    image_previews: std::sync::Mutex<TrackedPreviewCache>,
     image_preview_slots: Arc<Semaphore>,
     browser_tunnels: browser::Registry,
 }
@@ -274,7 +283,7 @@ impl WorkspaceRuntime {
             workspace_paths_exist_slots: Arc::new(Semaphore::new(4)),
             workspace_mention_search_slots: Arc::new(Semaphore::new(4)),
             workspace_path_index: Default::default(),
-            image_previews: std::sync::Mutex::new(image_preview::PreviewCache::default()),
+            image_previews: std::sync::Mutex::new(TrackedPreviewCache::default()),
             image_preview_slots: Arc::new(Semaphore::new(2)),
             browser_tunnels: browser::Registry::new(),
         }
@@ -341,6 +350,107 @@ impl WorkspaceRuntime {
             .cloned()
     }
 
+    /// 只读导出当前 `ImageRegistry` 中已登记的本机文件路径，供后台孤儿暂存清扫构建保护集。
+    pub(crate) fn registered_image_paths(&self) -> Vec<PathBuf> {
+        self.images
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .images
+            .values()
+            .filter_map(|image| match &image.source {
+                crate::RegisteredImageSource::Path(path) => Some(path.clone()),
+                crate::RegisteredImageSource::Inline { .. } => None,
+            })
+            .collect()
+    }
+
+    /// 永久删除或孤儿回收物理擦除暂存批次后，同步从 `ImageRegistry` 与 `PreviewCache` 驱逐对应条目，
+    /// 防止已删除隐私原图或派生缩略图继续停留在内存中并被旧 `/api/images/{id}` 命中。
+    pub(crate) fn evict_staged_media(
+        &self,
+        state_dir: &FsPath,
+        removed_files: &HashSet<PathBuf>,
+        removed_batches: &HashSet<crate::input_files::StagedBatchKey>,
+    ) -> (usize, usize) {
+        if removed_files.is_empty() && removed_batches.is_empty() {
+            return (0, 0);
+        }
+        let removed_file_keys: HashSet<String> = removed_files
+            .iter()
+            .map(|path| crate::input_files::comparable_staged_path_key(path))
+            .collect();
+        let matches_removed = |path: &FsPath| {
+            removed_file_keys.contains(&crate::input_files::comparable_staged_path_key(path))
+                || crate::input_files::staged_batch_key_from_path(
+                    state_dir,
+                    &path.to_string_lossy(),
+                )
+                .is_some_and(|key| removed_batches.contains(&key))
+        };
+
+        let mut evicted_images = 0usize;
+        {
+            let mut registry = self
+                .images
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let victims: Vec<(String, PathBuf)> = registry
+                .images
+                .iter()
+                .filter_map(|(id, image)| match &image.source {
+                    crate::RegisteredImageSource::Path(path) if matches_removed(path) => {
+                        Some((id.clone(), path.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !victims.is_empty() {
+                let mut victim_ids = HashSet::with_capacity(victims.len());
+                for (id, path) in victims {
+                    registry.images.remove(&id);
+                    registry.paths.remove(&path);
+                    victim_ids.insert(id);
+                    evicted_images += 1;
+                }
+                registry.order.retain(|entry| !victim_ids.contains(entry));
+            }
+        }
+
+        let mut evicted_previews = 0usize;
+        {
+            let mut tracked = self
+                .image_previews
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // 暂存视频封面、remote-input-files 及未附带路径的媒体预览缩略图在 PreviewCache 中以 `path == None` 存盘；
+            // 一旦物理擦除任意暂存批次，同步驱逐命中路径与 `path == None` 条目（保留其他存活会话已登记路径的缩略图）。
+            let evict_untracked = !removed_batches.is_empty();
+            let needs_rebuild = tracked.entries.iter().any(|(_, path)| {
+                path.as_deref().is_some_and(&matches_removed) || (evict_untracked && path.is_none())
+            });
+            if needs_rebuild {
+                let mut rebuilt = image_preview::PreviewCache::default();
+                let mut kept = VecDeque::new();
+                let old_entries = std::mem::take(&mut tracked.entries);
+                for (key, path) in old_entries {
+                    let should_evict = path.as_deref().is_some_and(&matches_removed)
+                        || (evict_untracked && path.is_none());
+                    if should_evict {
+                        evicted_previews += 1;
+                        continue;
+                    }
+                    if let Some(value) = tracked.cache.get(&key) {
+                        rebuilt.insert(key, value);
+                        kept.push_back((key, path));
+                    }
+                }
+                tracked.cache = rebuilt;
+                tracked.entries = kept;
+            }
+        }
+        (evicted_images, evicted_previews)
+    }
+
     pub(crate) fn with_videos_write<R>(&self, f: impl FnOnce(&mut video::Registry) -> R) -> R {
         let mut registry = self
             .videos
@@ -372,17 +482,52 @@ impl WorkspaceRuntime {
     }
 
     pub(crate) fn lookup_image_preview(&self, key: &[u8; 32]) -> Option<Option<LoadedImage>> {
-        self.image_previews
+        let mut tracked = self
+            .image_previews
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(key)
+            .unwrap_or_else(|error| error.into_inner());
+        let hit = tracked.cache.get(key)?;
+        // 与 PreviewCache::get 的 LRU 保活保持同序，防止热点暂存缩略图在 >256 次写入后脱离追踪队列而漏驱逐。
+        if let Some(pos) = tracked
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == key)
+            && let Some(entry) = tracked.entries.remove(pos)
+        {
+            tracked.entries.push_back(entry);
+        }
+        Some(hit)
+    }
+
+    fn store_image_preview_with_path(
+        &self,
+        key: [u8; 32],
+        path: Option<PathBuf>,
+        preview: Option<LoadedImage>,
+    ) {
+        let mut tracked = self
+            .image_previews
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tracked.cache.insert(key, preview);
+        tracked.entries.retain(|(existing, _)| existing != &key);
+        tracked.entries.push_back((key, path));
+        while tracked.entries.len() > MAX_TRACKED_PREVIEW_KEYS {
+            tracked.entries.pop_front();
+        }
     }
 
     pub(crate) fn store_image_preview(&self, key: [u8; 32], preview: Option<LoadedImage>) {
-        self.image_previews
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, preview);
+        self.store_image_preview_with_path(key, None, preview);
+    }
+
+    pub(crate) fn store_staged_image_preview(
+        &self,
+        key: [u8; 32],
+        path: PathBuf,
+        preview: Option<LoadedImage>,
+    ) {
+        self.store_image_preview_with_path(key, Some(path), preview);
     }
 
     pub(crate) fn try_acquire_workspace_preview_slot(
@@ -422,8 +567,8 @@ impl WorkspaceRuntime {
         let image_previews = self
             .image_previews
             .lock()
-            .map(|cache| {
-                let (entries, bytes) = cache.stats();
+            .map(|tracked| {
+                let (entries, bytes) = tracked.cache.stats();
                 json!({"entries": entries, "bytes": bytes})
             })
             .unwrap_or(Value::Null);
@@ -462,7 +607,7 @@ impl WorkspaceRuntime {
 
     #[cfg(test)]
     pub(crate) fn image_preview_stats_for_test(&self) -> (usize, usize) {
-        self.image_previews.lock().unwrap().stats()
+        self.image_previews.lock().unwrap().cache.stats()
     }
 
     #[cfg(test)]

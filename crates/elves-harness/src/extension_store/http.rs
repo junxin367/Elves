@@ -12,13 +12,47 @@ use serde_json::{Value, json};
 use super::{
     EXTENSION_SNAPSHOT_FRESH_TTL, ExtensionStoreCoordinator, PatchableLiveState, sorted_sidebar_key,
 };
-use crate::{ApiError, Device, RejectReason, WebState, authorized};
+use crate::{ApiError, Device, HarnessAuthorization, RejectReason, WebState, authorized};
 
 pub(crate) struct ExtensionRequestCtx {
     pub state: WebState,
     pub device: Device,
     pub is_desktop: bool,
     pub read_only: bool,
+}
+
+impl ExtensionRequestCtx {
+    pub(crate) fn require_writable(&self, message: &'static str) -> Result<(), ExtensionError> {
+        if self.read_only {
+            return Err(ExtensionError::new(403, message));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_desktop_management(
+        &self,
+        message: &'static str,
+    ) -> Result<(), ExtensionError> {
+        if !desktop_management_allowed(&self.state, &self.device, self.read_only) {
+            return Err(ExtensionError::new(403, message));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_authorization(
+        &self,
+        scope: &'static str,
+    ) -> Result<HarnessAuthorization, ExtensionError> {
+        let authorization = self
+            .state
+            .controller
+            .authorization(self.device.clone(), Some(scope));
+        authorization
+            .check()
+            .await
+            .map_err(crate::authorization_error)?;
+        Ok(authorization)
+    }
 }
 
 /// 跨实例扩展矩阵（MCP 与 Skills 共用）的统一错误类型：

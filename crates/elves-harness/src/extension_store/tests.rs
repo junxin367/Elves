@@ -473,3 +473,69 @@ fn extension_error_and_wsl_write_error_mapping_preserve_codes_and_messages() {
     assert_eq!(write_status.status_code(), 422);
     assert_eq!(write_status.message, "格式无效");
 }
+
+#[test]
+fn actions_helpers_parse_upsert_meta_and_format_columns_and_reports() {
+    use super::actions::{
+        SyncReport, build_instance_column_json, build_post_commit_response, parse_upsert_mode,
+        parse_upsert_target_meta,
+    };
+
+    assert_eq!(parse_upsert_mode(&json!({})).unwrap(), "create");
+    assert_eq!(
+        parse_upsert_mode(&json!({"mode": "update"})).unwrap(),
+        "update"
+    );
+    assert_eq!(
+        parse_upsert_mode(&json!({"mode": "patch"}))
+            .unwrap_err()
+            .status_code(),
+        400
+    );
+
+    let payload = json!({
+        "expectedRegistryRevision": "rev-7",
+        "expectedInstanceRevisions": { "codex:local": "r1" },
+        "enabledInstances": ["codex:local", 123, "claude:local"]
+    });
+    let meta = parse_upsert_target_meta(&payload, "missing rev").unwrap();
+    assert_eq!(meta.expected_registry_rev, "rev-7");
+    assert_eq!(
+        meta.expected_instance_revs
+            .get("codex:local")
+            .map(String::as_str),
+        Some("r1")
+    );
+    assert_eq!(
+        meta.requested_instances,
+        Some(vec!["codex:local".into(), "claude:local".into()])
+    );
+
+    let target = local_target("codex", "Codex", ());
+    let col = build_instance_column_json(&target, false, Some("offline"), "rev-0", 0);
+    assert_eq!(col["id"], "codex:local");
+    assert_eq!(col["available"], false);
+    assert_eq!(col["error"], "offline");
+    assert_eq!(col["enabledCount"], 0);
+
+    let ok_col = build_instance_column_json(&target, true, None, "rev-1", 3);
+    assert!(ok_col.get("error").is_none());
+    assert_eq!(ok_col["enabledCount"], 3);
+
+    let resp = build_post_commit_response(
+        json!({"ok": true}),
+        Some(2),
+        Some(SyncReport {
+            synced: vec!["codex:local".into()],
+            skipped_offline: vec![],
+            failed: vec![],
+        }),
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}

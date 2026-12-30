@@ -1,5 +1,115 @@
 use super::*;
 
+const UNAUTHORIZED_FRAME: &str = r#"{"method":"remote/unauthorized"}"#;
+const DISCONNECTED_FRAME: &str = r#"{"method":"remote/disconnected"}"#;
+
+enum StreamGate {
+    Active,
+    Unauthorized,
+    Disconnected,
+}
+
+impl StreamGate {
+    fn terminal_notice(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Active => None,
+            Self::Unauthorized => Some((UNAUTHORIZED_FRAME, "authorization_inactive")),
+            Self::Disconnected => Some((DISCONNECTED_FRAME, "server_stopped")),
+        }
+    }
+
+    fn terminal_event(self) -> Option<(Value, &'static str)> {
+        match self {
+            Self::Active => None,
+            Self::Unauthorized => Some((
+                json!({"method":"remote/unauthorized"}),
+                "authorization_inactive",
+            )),
+            Self::Disconnected => Some((json!({"method":"remote/disconnected"}), "server_stopped")),
+        }
+    }
+}
+
+async fn check_stream_gate(controller: &HarnessController, device_id: &str) -> StreamGate {
+    if !controller.device_active(device_id).await {
+        StreamGate::Unauthorized
+    } else if !controller.accepting_requests() {
+        StreamGate::Disconnected
+    } else {
+        StreamGate::Active
+    }
+}
+
+fn record_ws_close(
+    diagnostic: &mut Option<WebSocketConnectionDiagnostic>,
+    reason: &'static str,
+    code: Option<u16>,
+) {
+    if let Some(diag) = diagnostic.as_mut() {
+        diag.close_reason = reason;
+        diag.close_code = code;
+    }
+}
+
+async fn close_ws_with_notice(
+    socket: &mut WebSocket,
+    diagnostic: &mut Option<WebSocketConnectionDiagnostic>,
+    notice_json: &'static str,
+    reason: &'static str,
+) {
+    let _ = socket
+        .send(WebSocketMessage::Text(notice_json.into()))
+        .await;
+    record_ws_close(diagnostic, reason, None);
+    let _ = socket.close().await;
+}
+
+/// 核验设备授权与可选服务接收状态；失效时下发对应终止通知、写入诊断原因并关闭套接字，返回 `false`。
+async fn ensure_ws_active(
+    socket: &mut WebSocket,
+    controller: &HarnessController,
+    device_id: &str,
+    diagnostic: &mut Option<WebSocketConnectionDiagnostic>,
+    check_accepting: bool,
+) -> bool {
+    if !controller.device_active(device_id).await {
+        close_ws_with_notice(
+            socket,
+            diagnostic,
+            UNAUTHORIZED_FRAME,
+            "authorization_inactive",
+        )
+        .await;
+        return false;
+    }
+    if check_accepting && !controller.accepting_requests() {
+        close_ws_with_notice(socket, diagnostic, DISCONNECTED_FRAME, "server_stopped").await;
+        return false;
+    }
+    true
+}
+
+async fn encode_ws_event_frame(text: String, allow_binary_gzip: bool) -> WsOutboundFrame {
+    if allow_binary_gzip && text.len() >= WS_GZIP_THRESHOLD_BYTES {
+        let fallback = text.clone();
+        tokio::task::spawn_blocking(move || encode_ws_json_frame(text, true))
+            .await
+            .unwrap_or(WsOutboundFrame::Text(fallback))
+    } else {
+        WsOutboundFrame::Text(text)
+    }
+}
+
+fn rpc_error_reply_text(req_id: &str, status: u16, message: &str) -> String {
+    json!({
+        "method": "remote/rpcResult",
+        "id": req_id,
+        "status": status,
+        "body": { "ok": false, "message": message, "notSent": true }
+    })
+    .to_string()
+}
+
 pub(crate) async fn events(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -29,18 +139,11 @@ pub(crate) async fn events(
             }
             // 仅首轮尚未核验时在阻塞等待前检查一次；后续每条事件在发送前已核验，避免连续流式 delta 重复触发 2 次鉴权 IO。
             if !verified {
-                let active = controller.device_active(&id).await;
-                if !active {
+                if let Some((notice, _)) =
+                    check_stream_gate(&controller, &id).await.terminal_notice()
+                {
                     return Some((
-                        Ok::<_, Infallible>(
-                            Event::default().data(r#"{"method":"remote/unauthorized"}"#),
-                        ),
-                        (receiver, controller, id, true, true, heartbeat),
-                    ));
-                }
-                if !controller.accepting_requests() {
-                    return Some((
-                        Ok(Event::default().data(r#"{"method":"remote/disconnected"}"#)),
+                        Ok::<_, Infallible>(Event::default().data(notice)),
                         (receiver, controller, id, true, true, heartbeat),
                     ));
                 }
@@ -77,13 +180,13 @@ pub(crate) async fn events(
                 heartbeat = tokio::time::Instant::now() + Duration::from_secs(15);
                 break event;
             };
-            let authorized = controller.device_active(&id).await;
-            let done = !authorized || !controller.accepting_requests();
-            if !authorized {
-                event = json!({"method":"remote/unauthorized"});
-            } else if done {
-                event = json!({"method":"remote/disconnected"});
-            }
+            let done = match check_stream_gate(&controller, &id).await.terminal_event() {
+                Some((terminal, _)) => {
+                    event = terminal;
+                    true
+                }
+                None => false,
+            };
             Some((
                 Ok(Event::default().data(serde_json::to_string(&event).unwrap())),
                 (receiver, controller, id, done, true, heartbeat),
@@ -158,6 +261,323 @@ pub(crate) async fn events_ws(
         .into_response())
 }
 
+struct WsSessionCtx {
+    state: WebState,
+    controller: Arc<HarnessController>,
+    device: Device,
+    secondary_channel: bool,
+    allow_binary_gzip: bool,
+    diagnostic: Option<WebSocketConnectionDiagnostic>,
+    inflight_rpc: AbortMapGuard,
+    next_rpc_seq: u64,
+    last_ping_at: Option<tokio::time::Instant>,
+    rpc_tx: tokio::sync::mpsc::Sender<(String, u64, WsOutboundFrame)>,
+}
+
+/// 将已完成的单条 Read-Over-WS RPC 结果写回套接字；
+/// 返回 `false` 表示连接已关闭或发送失败，调用方应终止主循环。
+async fn deliver_ws_rpc_result(
+    socket: &mut WebSocket,
+    ws: &mut WsSessionCtx,
+    done_id: String,
+    done_seq: u64,
+    frame: WsOutboundFrame,
+) -> bool {
+    let matched = ws
+        .inflight_rpc
+        .0
+        .get(&done_id)
+        .is_some_and(|(seq, _, _)| *seq == done_seq);
+    if !matched {
+        // 旧请求已被 rpcCancel 并被同名 req_id 复用：静默丢弃过期结果，绝不误删新句柄或串包。
+        return true;
+    }
+    ws.inflight_rpc.0.remove(&done_id);
+    if !ensure_ws_active(
+        socket,
+        &ws.controller,
+        &ws.device.id,
+        &mut ws.diagnostic,
+        true,
+    )
+    .await
+    {
+        return false;
+    }
+    if socket.send(frame.into_ws_message()).await.is_err() {
+        record_ws_close(&mut ws.diagnostic, "send_failed", None);
+        return false;
+    }
+    true
+}
+
+fn spawn_ws_rpc_task(ws: &mut WsSessionCtx, req_id: String, action: String, payload: Value) {
+    ws.next_rpc_seq = ws.next_rpc_seq.wrapping_add(1);
+    let seq = ws.next_rpc_seq;
+    let rpc_state = ws.state.clone();
+    let dev = ws.device.clone();
+    let secondary_channel = ws.secondary_channel;
+    let allow_binary_gzip = ws.allow_binary_gzip;
+    let tx = ws.rpc_tx.clone();
+    let task_id = req_id.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let task_cancelled = cancelled.clone();
+    let handle = tokio::spawn(async move {
+        struct RpcSlotReleaseGuard {
+            sent: bool,
+            cancelled: Arc<AtomicBool>,
+            task_id: String,
+            seq: u64,
+            tx: tokio::sync::mpsc::Sender<(String, u64, WsOutboundFrame)>,
+        }
+        impl Drop for RpcSlotReleaseGuard {
+            fn drop(&mut self) {
+                if !self.sent && !self.cancelled.load(Ordering::Acquire) {
+                    // 仅未主动取消的任务异常 panic/编码失败时补发 503 归还槽位，
+                    // 严格保证活跃消息 <= MAX_WS_INFLIGHT_RPCS(32) < 通道容量(64)。
+                    let fallback = rpc_error_reply_text(&self.task_id, 503, "读取任务异常中断");
+                    let _ = self.tx.try_send((
+                        self.task_id.clone(),
+                        self.seq,
+                        WsOutboundFrame::Text(fallback),
+                    ));
+                }
+            }
+        }
+        let mut slot_guard = RpcSlotReleaseGuard {
+            sent: false,
+            cancelled: task_cancelled,
+            task_id: task_id.clone(),
+            seq,
+            tx: tx.clone(),
+        };
+        let reply =
+            match execute_ws_rpc_value(rpc_state, dev, secondary_channel, action, payload).await {
+                Ok((value, timing)) => json!({
+                    "method": "remote/rpcResult",
+                    "id": task_id,
+                    "status": 200,
+                    "body": value,
+                    "serverTiming": timing
+                }),
+                Err(err) => {
+                    let err_body = err.error_payload(false);
+                    json!({
+                        "method": "remote/rpcResult",
+                        "id": task_id,
+                        "status": err.status_code(),
+                        "body": err_body
+                    })
+                }
+            };
+        let fallback_id = task_id.clone();
+        // JSON 序列化与 fast gzip 放入 blocking 池避免阻塞 Tokio worker；
+        // 压缩后超 1 MiB（或明文超 8 MiB / 未开启压缩超 256 KiB）回 413 引导前端改走 HTTP。
+        let encoded = tokio::task::spawn_blocking(move || {
+            encode_ws_rpc_frame(&reply, &fallback_id, allow_binary_gzip)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(encoded) = encoded
+            && !slot_guard.cancelled.load(Ordering::Acquire)
+        {
+            slot_guard.sent = true;
+            let _ = tx.send((task_id, seq, encoded)).await;
+        }
+    })
+    .abort_handle();
+    ws.inflight_rpc.0.insert(req_id, (seq, handle, cancelled));
+}
+
+async fn handle_ws_ping(
+    socket: &mut WebSocket,
+    ws: &mut WsSessionCtx,
+    frame: &Value,
+    heartbeat: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+) -> bool {
+    // 手机端 Wi-Fi 切换或半开静默探测：轻量应用层 ping 立即回复 remote/pong 并校验授权状态，
+    // 不进入事件序号或日志、不阻塞业务锁；单连接按 250ms 最小间隔节流（前端另有 1000ms 间隔/延迟补发留 4 倍余量），
+    // 既防止高频 ping 放大磁盘 stat 与全局 auth 锁争用，又杜绝节流误杀健康探测。
+    let now = tokio::time::Instant::now();
+    if ws
+        .last_ping_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250))
+    {
+        return true;
+    }
+    ws.last_ping_at = Some(now);
+    if !ensure_ws_active(
+        socket,
+        &ws.controller,
+        &ws.device.id,
+        &mut ws.diagnostic,
+        true,
+    )
+    .await
+    {
+        return false;
+    }
+    let ping_id = frame["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()));
+    let pong = match ping_id {
+        Some(pid) => json!({ "method": "remote/pong", "id": pid }),
+        None => json!({ "method": "remote/pong" }),
+    };
+    if socket
+        .send(WebSocketMessage::Text(pong.to_string().into()))
+        .await
+        .is_err()
+    {
+        record_ws_close(&mut ws.diagnostic, "send_failed", None);
+        return false;
+    }
+    heartbeat
+        .as_mut()
+        .reset(tokio::time::Instant::now() + Duration::from_secs(15));
+    true
+}
+
+async fn handle_ws_rpc_frame(
+    socket: &mut WebSocket,
+    ws: &mut WsSessionCtx,
+    rpc_rx: &mut tokio::sync::mpsc::Receiver<(String, u64, WsOutboundFrame)>,
+    frame: &Value,
+) -> bool {
+    let req_id = frame["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64);
+    let action = frame["action"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64);
+    let (Some(req_id), Some(action)) = (req_id, action) else {
+        return true;
+    };
+    let req_id = req_id.to_owned();
+    let action = action.to_owned();
+    // 接收新 rpc 前先非阻塞排空已完成结果并回收槽位，既保留公平 select! 不饿死事件流，又防假 429 与堆积。
+    for _ in 0..64 {
+        let Ok((done_id, done_seq, done_frame)) = rpc_rx.try_recv() else {
+            break;
+        };
+        if !deliver_ws_rpc_result(socket, ws, done_id, done_seq, done_frame).await {
+            return false;
+        }
+    }
+    if !ws.controller.device_active(&ws.device.id).await {
+        let reply = rpc_error_reply_text(&req_id, 401, "访问授权已失效，请重新连接");
+        let _ = socket.send(WebSocketMessage::Text(reply.into())).await;
+        close_ws_with_notice(
+            socket,
+            &mut ws.diagnostic,
+            UNAUTHORIZED_FRAME,
+            "authorization_inactive",
+        )
+        .await;
+        return false;
+    }
+    if !ws.controller.accepting_requests() {
+        let reply = rpc_error_reply_text(&req_id, 503, "服务正在关闭，请稍后重试");
+        if socket
+            .send(WebSocketMessage::Text(reply.into()))
+            .await
+            .is_err()
+        {
+            record_ws_close(&mut ws.diagnostic, "send_failed", None);
+            return false;
+        }
+        return true;
+    }
+    if ws.inflight_rpc.0.len() >= MAX_WS_INFLIGHT_RPCS || ws.inflight_rpc.0.contains_key(&req_id) {
+        let reply = rpc_error_reply_text(&req_id, 429, "并发读取请求过多，请稍后重试");
+        if socket
+            .send(WebSocketMessage::Text(reply.into()))
+            .await
+            .is_err()
+        {
+            record_ws_close(&mut ws.diagnostic, "send_failed", None);
+            return false;
+        }
+        return true;
+    }
+    let payload = if frame["payload"].is_object() {
+        frame["payload"].clone()
+    } else {
+        json!({})
+    };
+    spawn_ws_rpc_task(ws, req_id, action, payload);
+    true
+}
+
+async fn handle_ws_incoming(
+    socket: &mut WebSocket,
+    ws: &mut WsSessionCtx,
+    rpc_rx: &mut tokio::sync::mpsc::Receiver<(String, u64, WsOutboundFrame)>,
+    heartbeat: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    incoming: Option<Result<WebSocketMessage, axum::Error>>,
+) -> bool {
+    match incoming {
+        Some(Ok(WebSocketMessage::Close(frame))) => {
+            record_ws_close(&mut ws.diagnostic, "peer_close", frame.map(|f| f.code));
+            let _ = socket.close().await;
+            false
+        }
+        Some(Ok(WebSocketMessage::Ping(_))) => {
+            if !ensure_ws_active(
+                socket,
+                &ws.controller,
+                &ws.device.id,
+                &mut ws.diagnostic,
+                false,
+            )
+            .await
+            {
+                return false;
+            }
+            if socket.flush().await.is_err() {
+                record_ws_close(&mut ws.diagnostic, "flush_failed", None);
+                return false;
+            }
+            true
+        }
+        Some(Ok(WebSocketMessage::Text(text))) => {
+            if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                match frame["type"].as_str() {
+                    Some("ping") => return handle_ws_ping(socket, ws, &frame, heartbeat).await,
+                    Some("rpcCancel") => {
+                        if let Some(req_id) = frame["id"].as_str()
+                            && let Some((_, handle, cancelled)) = ws.inflight_rpc.0.remove(req_id)
+                        {
+                            // 先标取消再 abort，防止被主动取消的任务向有界 rpc_tx 注入无意义 503 垃圾帧。
+                            cancelled.store(true, Ordering::Release);
+                            handle.abort();
+                        }
+                    }
+                    Some("rpc") => return handle_ws_rpc_frame(socket, ws, rpc_rx, &frame).await,
+                    _ => {}
+                }
+            }
+            true
+        }
+        Some(Ok(_)) => true,
+        Some(Err(error)) => {
+            record_ws_close(&mut ws.diagnostic, "receive_failed", None);
+            if let Some(diag) = ws.diagnostic.as_mut() {
+                diag.close_detail = Some(super::request_diag::sanitize_diag_text(
+                    &error.to_string(),
+                    super::request_diag::MAX_DIAG_CLOSE_DETAIL_CHARS,
+                ));
+            }
+            false
+        }
+        None => {
+            record_ws_close(&mut ws.diagnostic, "peer_eof", None);
+            false
+        }
+    }
+}
+
 pub(crate) async fn stream_websocket_events(
     mut socket: WebSocket,
     state: WebState,
@@ -168,410 +588,52 @@ pub(crate) async fn stream_websocket_events(
 ) {
     let controller = state.controller.clone();
     let allow_binary_gzip = ws_accepts_binary_gzip(&uri) && !ws_gzip_disabled();
-    let id = device.id.clone();
     let mut diagnostic = diagnostic.map(WebSocketConnectionDiagnostic::start);
-    let mut close = |reason, code| {
-        if let Some(diagnostic) = &mut diagnostic {
-            diagnostic.close_reason = reason;
-            diagnostic.close_code = code;
-        }
-    };
     let mut receiver = controller.tunnel.subscribe_events();
     let ready = controller
-        .replay_for_device(&id, channels::replay(&controller, &uri))
+        .replay_for_device(&device.id, channels::replay(&controller, &uri))
         .await;
-    if !controller.device_active(&id).await || !controller.accepting_requests() {
-        close("inactive_at_upgrade", None);
+    if !controller.device_active(&device.id).await || !controller.accepting_requests() {
+        record_ws_close(&mut diagnostic, "inactive_at_upgrade", None);
         let _ = socket.close().await;
         return;
     }
-    let ready_text = ready.to_string();
-    let ready_frame = if allow_binary_gzip && ready_text.len() >= WS_GZIP_THRESHOLD_BYTES {
-        tokio::task::spawn_blocking(move || encode_ws_json_frame(ready_text, true))
-            .await
-            .unwrap_or_else(|_| WsOutboundFrame::Text(ready.to_string()))
-    } else {
-        WsOutboundFrame::Text(ready_text)
-    };
+    let ready_frame = encode_ws_event_frame(ready.to_string(), allow_binary_gzip).await;
     if socket.send(ready_frame.into_ws_message()).await.is_err() {
-        close("initial_send_failed", None);
+        record_ws_close(&mut diagnostic, "initial_send_failed", None);
         return;
     }
     // 复用既有 /api/events/ws 双向通道承载白名单只读 JSON 查询（Read-Over-WS）：
     // 突破浏览器 HTTP/1.1 同源 6 连接限制并支持 rpcCancel 穿透取消后端任务；
     // 通过单调 seq 隔离同名 req_id 复用防串包，有界通道防内存堆积，>=4 KiB 支持 6 字节头二进制 gzip，超限回 413 引导改走 HTTP。
-    let mut inflight_rpc = AbortMapGuard(HashMap::new());
-    let mut next_rpc_seq: u64 = 0;
-    let mut last_ping_at: Option<tokio::time::Instant> = None;
     let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(String, u64, WsOutboundFrame)>(64);
+    let mut ws = WsSessionCtx {
+        state,
+        controller,
+        device,
+        secondary_channel,
+        allow_binary_gzip,
+        diagnostic,
+        inflight_rpc: AbortMapGuard(HashMap::new()),
+        next_rpc_seq: 0,
+        last_ping_at: None,
+        rpc_tx,
+    };
     let heartbeat = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(heartbeat);
-    'ws_loop: loop {
+    loop {
         // 升级时与每帧下发前均执行 device_active 核验，去掉循环顶部的紧邻重复检查以将热路径开销减半。
         // 保持 Tokio select! 默认公平随机调度，避免高频 RPC 饿死实时事件流或 15s 心跳/撤销检查。
         let mut event = tokio::select! {
             Some((done_id, done_seq, frame)) = rpc_rx.recv() => {
-                let matched = inflight_rpc
-                    .0
-                    .get(&done_id)
-                    .is_some_and(|(seq, _, _)| *seq == done_seq);
-                if !matched {
-                    // 旧请求已被 rpcCancel 并被同名 req_id 复用：静默丢弃过期结果，绝不误删新句柄或串包。
-                    continue;
-                }
-                inflight_rpc.0.remove(&done_id);
-                let authorized = controller.device_active(&id).await;
-                if !authorized {
-                    let _ = socket
-                        .send(WebSocketMessage::Text(
-                            r#"{"method":"remote/unauthorized"}"#.into(),
-                        ))
-                        .await;
-                    close("authorization_inactive", None);
-                    let _ = socket.close().await;
-                    break;
-                }
-                if !controller.accepting_requests() {
-                    let _ = socket
-                        .send(WebSocketMessage::Text(
-                            r#"{"method":"remote/disconnected"}"#.into(),
-                        ))
-                        .await;
-                    close("server_stopped", None);
-                    let _ = socket.close().await;
-                    break;
-                }
-                if socket
-                    .send(frame.into_ws_message())
-                    .await
-                    .is_err()
-                {
-                    close("send_failed", None);
+                if !deliver_ws_rpc_result(&mut socket, &mut ws, done_id, done_seq, frame).await {
                     break;
                 }
                 continue;
             }
             incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(WebSocketMessage::Close(frame))) => {
-                        close("peer_close", frame.map(|frame| frame.code));
-                        let _ = socket.close().await;
-                        break;
-                    }
-                    Some(Ok(WebSocketMessage::Ping(_))) => {
-                        if !controller.device_active(&id).await {
-                            let _ = socket
-                                .send(WebSocketMessage::Text(
-                                    r#"{"method":"remote/unauthorized"}"#.into(),
-                                ))
-                                .await;
-                            close("authorization_inactive", None);
-                            let _ = socket.close().await;
-                            break;
-                        }
-                        if socket.flush().await.is_err() {
-                            close("flush_failed", None);
-                            break;
-                        }
-                    }
-                    Some(Ok(WebSocketMessage::Text(text))) => {
-                        if let Ok(frame) = serde_json::from_str::<Value>(&text) {
-                            match frame["type"].as_str() {
-                                Some("ping") => {
-                                    // 手机端 Wi-Fi 切换或半开静默探测：轻量应用层 ping 立即回复 remote/pong 并校验授权状态，
-                                    // 不进入事件序号或日志、不阻塞业务锁；单连接按 250ms 最小间隔节流（前端另有 1000ms 间隔/延迟补发留 4 倍余量），
-                                    // 既防止高频 ping 放大磁盘 stat 与全局 auth 锁争用，又杜绝节流误杀健康探测。
-                                    let now = tokio::time::Instant::now();
-                                    if last_ping_at.is_some_and(|prev| {
-                                        now.saturating_duration_since(prev)
-                                            < Duration::from_millis(250)
-                                    }) {
-                                        continue 'ws_loop;
-                                    }
-                                    last_ping_at = Some(now);
-                                    if !controller.device_active(&id).await {
-                                        let _ = socket
-                                            .send(WebSocketMessage::Text(
-                                                r#"{"method":"remote/unauthorized"}"#.into(),
-                                            ))
-                                            .await;
-                                        close("authorization_inactive", None);
-                                        let _ = socket.close().await;
-                                        break 'ws_loop;
-                                    }
-                                    if !controller.accepting_requests() {
-                                        let _ = socket
-                                            .send(WebSocketMessage::Text(
-                                                r#"{"method":"remote/disconnected"}"#.into(),
-                                            ))
-                                            .await;
-                                        close("server_stopped", None);
-                                        let _ = socket.close().await;
-                                        break 'ws_loop;
-                                    }
-                                    let ping_id = frame["id"]
-                                        .as_str()
-                                        .filter(|s| {
-                                            !s.is_empty()
-                                                && s.len() <= 64
-                                                && s.bytes().all(|b| b.is_ascii_graphic())
-                                        });
-                                    let pong = match ping_id {
-                                        Some(pid) => json!({ "method": "remote/pong", "id": pid }),
-                                        None => json!({ "method": "remote/pong" }),
-                                    };
-                                    if socket
-                                        .send(WebSocketMessage::Text(pong.to_string().into()))
-                                        .await
-                                        .is_err()
-                                    {
-                                        close("send_failed", None);
-                                        break 'ws_loop;
-                                    }
-                                    heartbeat.as_mut().reset(
-                                        tokio::time::Instant::now() + Duration::from_secs(15),
-                                    );
-                                }
-                                Some("rpcCancel") => {
-                                    if let Some(req_id) = frame["id"].as_str()
-                                        && let Some((_, handle, cancelled)) =
-                                            inflight_rpc.0.remove(req_id)
-                                    {
-                                        // 先标取消再 abort，防止被主动取消的任务向有界 rpc_tx 注入无意义 503 垃圾帧。
-                                        cancelled.store(true, Ordering::Release);
-                                        handle.abort();
-                                    }
-                                }
-                                Some("rpc") => {
-                                    let req_id = frame["id"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty() && s.len() <= 64);
-                                    let action = frame["action"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty() && s.len() <= 64);
-                                    if let (Some(req_id), Some(action)) = (req_id, action) {
-                                        let req_id = req_id.to_owned();
-                                        let action = action.to_owned();
-                                        // 接收新 rpc 前先非阻塞排空已完成结果并回收槽位，既保留公平 select! 不饿死事件流，又防假 429 与堆积。
-                                        for _ in 0..64 {
-                                            let Ok((done_id, done_seq, done_frame)) = rpc_rx.try_recv() else {
-                                                break;
-                                            };
-                                            if !inflight_rpc
-                                                .0
-                                                .get(&done_id)
-                                                .is_some_and(|(seq, _, _)| *seq == done_seq)
-                                            {
-                                                continue;
-                                            }
-                                            inflight_rpc.0.remove(&done_id);
-                                            if !controller.device_active(&id).await {
-                                                let _ = socket
-                                                    .send(WebSocketMessage::Text(
-                                                        r#"{"method":"remote/unauthorized"}"#.into(),
-                                                    ))
-                                                    .await;
-                                                close("authorization_inactive", None);
-                                                let _ = socket.close().await;
-                                                break 'ws_loop;
-                                            }
-                                            if !controller.accepting_requests() {
-                                                let _ = socket
-                                                    .send(WebSocketMessage::Text(
-                                                        r#"{"method":"remote/disconnected"}"#.into(),
-                                                    ))
-                                                    .await;
-                                                close("server_stopped", None);
-                                                let _ = socket.close().await;
-                                                break 'ws_loop;
-                                            }
-                                            if socket
-                                                .send(done_frame.into_ws_message())
-                                                .await
-                                                .is_err()
-                                            {
-                                                close("send_failed", None);
-                                                break 'ws_loop;
-                                            }
-                                        }
-                                        if !controller.device_active(&id).await {
-                                            let reply = json!({
-                                                "method": "remote/rpcResult",
-                                                "id": req_id,
-                                                "status": 401,
-                                                "body": { "ok": false, "message": "访问授权已失效，请重新连接", "notSent": true }
-                                            });
-                                            let _ = socket
-                                                .send(WebSocketMessage::Text(reply.to_string().into()))
-                                                .await;
-                                            let _ = socket
-                                                .send(WebSocketMessage::Text(
-                                                    r#"{"method":"remote/unauthorized"}"#.into(),
-                                                ))
-                                                .await;
-                                            close("authorization_inactive", None);
-                                            let _ = socket.close().await;
-                                            break;
-                                        }
-                                        if !controller.accepting_requests() {
-                                            let reply = json!({
-                                                "method": "remote/rpcResult",
-                                                "id": req_id,
-                                                "status": 503,
-                                                "body": { "ok": false, "message": "服务正在关闭，请稍后重试", "notSent": true }
-                                            });
-                                            if socket
-                                                .send(WebSocketMessage::Text(reply.to_string().into()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                close("send_failed", None);
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        if inflight_rpc.0.len() >= MAX_WS_INFLIGHT_RPCS
-                                            || inflight_rpc.0.contains_key(&req_id)
-                                        {
-                                            let reply = json!({
-                                                "method": "remote/rpcResult",
-                                                "id": req_id,
-                                                "status": 429,
-                                                "body": { "ok": false, "message": "并发读取请求过多，请稍后重试", "notSent": true }
-                                            });
-                                            if socket
-                                                .send(WebSocketMessage::Text(reply.to_string().into()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                close("send_failed", None);
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        let payload = if frame["payload"].is_object() {
-                                            frame["payload"].clone()
-                                        } else {
-                                            json!({})
-                                        };
-                                        next_rpc_seq = next_rpc_seq.wrapping_add(1);
-                                        let seq = next_rpc_seq;
-                                        let rpc_state = state.clone();
-                                        let dev = device.clone();
-                                        let tx = rpc_tx.clone();
-                                        let task_id = req_id.clone();
-                                        let cancelled = Arc::new(AtomicBool::new(false));
-                                        let task_cancelled = cancelled.clone();
-                                        let handle = tokio::spawn(async move {
-                                            struct RpcSlotReleaseGuard {
-                                                sent: bool,
-                                                cancelled: Arc<AtomicBool>,
-                                                task_id: String,
-                                                seq: u64,
-                                                tx: tokio::sync::mpsc::Sender<(
-                                                    String,
-                                                    u64,
-                                                    WsOutboundFrame,
-                                                )>,
-                                            }
-                                            impl Drop for RpcSlotReleaseGuard {
-                                                fn drop(&mut self) {
-                                                    if !self.sent
-                                                        && !self.cancelled.load(Ordering::Acquire)
-                                                    {
-                                                        // 仅未主动取消的任务异常 panic/编码失败时补发 503 归还槽位，
-                                                        // 严格保证活跃消息 <= MAX_WS_INFLIGHT_RPCS(32) < 通道容量(64)。
-                                                        let fallback = json!({
-                                                            "method": "remote/rpcResult",
-                                                            "id": self.task_id,
-                                                            "status": 503,
-                                                            "body": { "ok": false, "message": "读取任务异常中断", "notSent": true }
-                                                        })
-                                                        .to_string();
-                                                        let _ = self.tx.try_send((
-                                                            self.task_id.clone(),
-                                                            self.seq,
-                                                            WsOutboundFrame::Text(fallback),
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                            let mut slot_guard = RpcSlotReleaseGuard {
-                                                sent: false,
-                                                cancelled: task_cancelled,
-                                                task_id: task_id.clone(),
-                                                seq,
-                                                tx: tx.clone(),
-                                            };
-                                            let reply = match execute_ws_rpc_value(
-                                                rpc_state,
-                                                dev,
-                                                secondary_channel,
-                                                action,
-                                                payload,
-                                            )
-                                            .await
-                                            {
-                                                Ok((value, timing)) => json!({
-                                                    "method": "remote/rpcResult",
-                                                    "id": task_id,
-                                                    "status": 200,
-                                                    "body": value,
-                                                    "serverTiming": timing
-                                                }),
-                                                Err(err) => {
-                                                    let err_body = err.error_payload(false);
-                                                    json!({
-                                                        "method": "remote/rpcResult",
-                                                        "id": task_id,
-                                                        "status": err.status_code(),
-                                                        "body": err_body
-                                                    })
-                                                }
-                                            };
-                                            let fallback_id = task_id.clone();
-                                            // JSON 序列化与 fast gzip 放入 blocking 池避免阻塞 Tokio worker；
-                                            // 压缩后超 1 MiB（或明文超 8 MiB / 未开启压缩超 256 KiB）回 413 引导前端改走 HTTP。
-                                            let encoded = tokio::task::spawn_blocking(move || {
-                                                encode_ws_rpc_frame(
-                                                    &reply,
-                                                    &fallback_id,
-                                                    allow_binary_gzip,
-                                                )
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten();
-                                            if let Some(encoded) = encoded
-                                                && !slot_guard.cancelled.load(Ordering::Acquire)
-                                            {
-                                                slot_guard.sent = true;
-                                                let _ = tx.send((task_id, seq, encoded)).await;
-                                            }
-                                        })
-                                        .abort_handle();
-                                        inflight_rpc.0.insert(req_id, (seq, handle, cancelled));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        close("receive_failed", None);
-                        if let Some(diagnostic) = &mut diagnostic {
-                            diagnostic.close_detail = Some(super::request_diag::sanitize_diag_text(
-                                &error.to_string(),
-                                super::request_diag::MAX_DIAG_CLOSE_DETAIL_CHARS,
-                            ));
-                        }
-                        break;
-                    }
-                    None => {
-                        close("peer_eof", None);
-                        break;
-                    }
+                if !handle_ws_incoming(&mut socket, &mut ws, &mut rpc_rx, &mut heartbeat, incoming).await {
+                    break;
                 }
                 continue;
             }
@@ -581,7 +643,7 @@ pub(crate) async fn stream_websocket_events(
                     json!({"method":"remote/resync"})
                 }
                 Err(_) => {
-                    close("event_channel_closed", None);
+                    record_ws_close(&mut ws.diagnostic, "event_channel_closed", None);
                     break;
                 }
             },
@@ -592,39 +654,28 @@ pub(crate) async fn stream_websocket_events(
                 json!({"method":"remote/heartbeat"})
             }
         };
-        event = controller.event_for_device(&id, event).await;
-        let authorized = controller.device_active(&id).await;
-        let done = !authorized || !controller.accepting_requests();
-        if !authorized {
-            event = json!({"method":"remote/unauthorized"});
-        } else if done {
-            event = json!({"method":"remote/disconnected"});
-        }
+        event = ws.controller.event_for_device(&ws.device.id, event).await;
+        let terminal_reason = match check_stream_gate(&ws.controller, &ws.device.id)
+            .await
+            .terminal_event()
+        {
+            Some((terminal, reason)) => {
+                event = terminal;
+                Some(reason)
+            }
+            None => None,
+        };
         let Ok(text) = serde_json::to_string(&event) else {
-            close("serialization_failed", None);
+            record_ws_close(&mut ws.diagnostic, "serialization_failed", None);
             break;
         };
-        let outbound = if allow_binary_gzip && text.len() >= WS_GZIP_THRESHOLD_BYTES {
-            let text_for_fallback = text.clone();
-            tokio::task::spawn_blocking(move || encode_ws_json_frame(text, true))
-                .await
-                .unwrap_or(WsOutboundFrame::Text(text_for_fallback))
-        } else {
-            WsOutboundFrame::Text(text)
-        };
+        let outbound = encode_ws_event_frame(text, ws.allow_binary_gzip).await;
         if socket.send(outbound.into_ws_message()).await.is_err() {
-            close("send_failed", None);
+            record_ws_close(&mut ws.diagnostic, "send_failed", None);
             break;
         }
-        if done {
-            close(
-                if authorized {
-                    "server_stopped"
-                } else {
-                    "authorization_inactive"
-                },
-                None,
-            );
+        if let Some(reason) = terminal_reason {
+            record_ws_close(&mut ws.diagnostic, reason, None);
             let _ = socket.close().await;
             break;
         }

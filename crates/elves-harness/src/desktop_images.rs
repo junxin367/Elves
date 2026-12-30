@@ -361,7 +361,10 @@ async fn response_for_owner_hash(
         let _permit = permit;
         let (path, size) =
             input_files::staged_image_file_by_owner_hash(&directory, &owner_hash, &id, index)?;
-        if expected_path.is_some_and(|expected| expected != path) {
+        if expected_path.is_some_and(|expected| {
+            input_files::comparable_staged_path_key(&expected)
+                != input_files::comparable_staged_path_key(&path)
+        }) {
             return Err(invalid("暂存图片已变化，请重新添加"));
         }
         let (mime, format, mut file, metadata) = inspect_original(&path)?;
@@ -373,9 +376,11 @@ async fn response_for_owner_hash(
                 hit
             } else {
                 let generated = super::image_preview::file_thumbnail(&file, format, size);
-                controller
-                    .workspace
-                    .store_image_preview(key, generated.clone());
+                controller.workspace.store_staged_image_preview(
+                    key,
+                    path.clone(),
+                    generated.clone(),
+                );
                 generated
             }
         } else {

@@ -235,7 +235,9 @@ Antigravity 会话只剩残留时仍允许永久删除。“只剩残留”指�
 
 删除前持久保存目标实例、原生 ID 范围和原请求身份；保护覆盖关联会话写入、自动队列以及服务重启。确定尚未开始删除的失败保留记录并解除本次保护；可能已经部分删除时保留记录和原回执，只读核对原删除范围，不自动重发或扩大范围。原生历史确认删除后再清理 Elves 缓存，缓存清理失败明确显示部分完成，并允许核对原回执补清理缓存。已确认删除的会话不得被迟到通知、旧索引或重新扫描恢复。
 
-Claude 会话的原生 `<id>.jsonl` 已被外部清理、Elves 里仍有记录时，同样允许永久删除：`projects` 目录必须存在且可读，所有项目目录下都找不到该 jsonl 时，只清理各项目目录下的 `<id>` 子代理目录，`tasks`、`file-history`、`session-env`、`debug`、`todos` 中该 ID 的残留，确实记录了该 ID 的项目 `sessions-index.json` 条目和 `history.jsonl` 条目，并移除 Elves 记录；`projects` 目录不存在或不可读、多个项目目录下出现同名 jsonl、原生进程登记显示仍被持有时继续拒绝。
+Claude 会话的原生 `<id>.jsonl` 已被外部清理、Elves 里仍有记录时，同样允许永久删除：`projects` 目录必须存在且可读，所有项目目录下都找不到该 jsonl 时，只清理各项目目录下的 `<id>` 子代理目录，`tasks`、`file-history`、`session-env`、`debug`、`todos` 中该 ID 的残留，确实记录了该 ID 的项目 `sessions-index.json` 条目和 `history.jsonl` 条目，并移除 Elves 记录；`projects` 目录不存在或不可读、多个项目目录下出现同名 jsonl、原生进程登记显示仍被持有时继续拒绝。本地清理确认落盘后，同步安全移除该会话残留的非链接 `claude-session-turns/{id}.json` 侧文件。
+
+三后端（Codex、Claude、Antigravity，含级联删除的侧边会话及 Antigravity 路线 2 延迟补删完成分支）确认永久删除后，同步核对跨会话存活引用集（覆盖三后端未删会话正文、排队/编辑/引导、待发定时消息及未完成延迟补删会话；Claude 与 Antigravity 只读扫描 SQLite 与已加载轮次，绝不唤醒冷会话缓存）：仅对不再被任何存活会话或草稿/队列/定时消息引用的受管 `desktop-input-files` / `remote-input-files` 暂存原图与文件批次，逐级校验非符号链接与非 Windows NTFS Junction 后物理擦除（父归属目录变空时一并清理），并同步驱逐内存 `ImageRegistry` 与 `PreviewCache` 缩略图缓存；Antigravity 路线 2 进入 `deferred` 逻辑隐藏阶段时先保留暂存批次，待宿主退出确认原生删盘完成后再执行物理擦除。服务后台另在启动延迟 90 秒后及每 6 小时执行一次低优孤儿批次清扫，严格保留最新修改时间在 24 小时以内的活跃草稿与在途 `.upload-*` 目录及全部存活引用，仅回收超时无引用孤儿批次与过期 `.upload-*` 临时目录；任一必需存活数据源不可读时保守中止正式批次删除，绝不误删。
 
 实现约束：Claude 与 Antigravity 共用 `session_deletion` 的删除事务骨架（落盘意图、应答分类、状态推进、对账、回执恢复），各后端只实现原生删除、原生核对和本地清理三件事；新增实例必须接入该骨架，不得再复制一份。Codex 使用原生 `thread/delete` 与独立保护记录，只在 `HarnessController` 的受保护回执和回执恢复两个入口登记。本机（Rust）与 WSL（Python）两套原生清理实现必须对 `scripts/fixtures/session-deletion/` 下的同一份夹具给出相同的计划与拒绝原因，修改任一套的计划规则时同步修改另一套并更新夹具；WSL 删除器测试在 CI 的独立 Ubuntu 任务中运行。
 

@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::model::{NativeSkillsSnapshot, SkillEntry, SkillRegistryDocument, validate_skill_id};
+use crate::extension_store::actions::build_instance_column_json;
+
+use super::model::{
+    NativeSkillEntry, NativeSkillsSnapshot, SkillEntry, SkillRegistryDocument, validate_skill_id,
+};
 
 /// 合并 `~/.agents/skills/` 唯一源目录与全部实例的实时快照，生成最终接口响应。
 ///
@@ -34,29 +38,17 @@ pub(crate) fn build_matrix_response(
                     .filter(|id| snap.entries.get(*id).is_some_and(|entry| entry.enabled))
                     .count()
             };
-            let mut obj = Map::new();
-            obj.insert("id".into(), json!(snap.target.id));
-            obj.insert("backend".into(), json!(snap.target.backend));
-            obj.insert("name".into(), json!(snap.target.name));
-            obj.insert("label".into(), json!(snap.target.label));
-            obj.insert("environmentId".into(), json!(snap.target.environment_id));
-            obj.insert("distribution".into(), json!(snap.target.distribution));
-            obj.insert("user".into(), json!(snap.target.user));
-            obj.insert("isWsl".into(), json!(snap.target.is_wsl));
-            obj.insert(
-                "hiddenInSidebar".into(),
-                json!(snap.target.hidden_in_sidebar),
+            let mut obj = build_instance_column_json(
+                &snap.target,
+                snap.available,
+                snap.error.as_deref(),
+                &snap.revision,
+                enabled_count,
             );
             // 用户要求（2026-12-09）：即使实例直接读取 ~/.agents/skills/（如本机 Codex、本机 Antigravity
             // 及共享宿主机 .agents 的 WSL Antigravity），也必须允许在矩阵中独立开关，绝不锁定控件。
             // 下发 readsAgentsSkills 仅用于说明启停方式（原生配置文件 vs 目录软链接），不再锁定操作。
             obj.insert("readsAgentsSkills".into(), json!(snap.reads_agents_skills));
-            obj.insert("available".into(), json!(snap.available));
-            if let Some(error) = &snap.error {
-                obj.insert("error".into(), json!(error));
-            }
-            obj.insert("revision".into(), json!(snap.revision));
-            obj.insert("enabledCount".into(), json!(enabled_count));
             if !redact_sensitive {
                 obj.insert(
                     "skillsDirPath".into(),
@@ -139,25 +131,90 @@ pub(crate) fn build_matrix_response(
     Value::Object(response)
 }
 
+struct CandidateAcc<'a> {
+    id: String,
+    primary_instance_id: String,
+    primary_name: &'a str,
+    primary_desc: &'a str,
+    primary_file_count: usize,
+    primary_total_bytes: u64,
+    primary_is_local: bool,
+    primary_enabled: bool,
+    sources: Vec<String>,
+    enabled_in: Vec<String>,
+    conflict: bool,
+    conflict_note: String,
+}
+
+impl<'a> CandidateAcc<'a> {
+    fn from_entry(
+        id: &str,
+        snap: &NativeSkillsSnapshot,
+        entry: &'a NativeSkillEntry,
+        conflict: bool,
+        conflict_note: String,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            primary_instance_id: snap.target.id.clone(),
+            primary_name: entry.name.as_str(),
+            primary_desc: entry.description.as_str(),
+            primary_file_count: entry.file_count,
+            primary_total_bytes: entry.total_bytes,
+            primary_is_local: !snap.target.is_wsl,
+            primary_enabled: entry.enabled,
+            sources: vec![snap.target.id.clone()],
+            enabled_in: if entry.enabled {
+                vec![snap.target.id.clone()]
+            } else {
+                Vec::new()
+            },
+            conflict,
+            conflict_note,
+        }
+    }
+
+    fn record_source(&mut self, instance_id: &str, enabled: bool) {
+        if !self.sources.iter().any(|existing| existing == instance_id) {
+            self.sources.push(instance_id.to_owned());
+        }
+        if enabled
+            && !self
+                .enabled_in
+                .iter()
+                .any(|existing| existing == instance_id)
+        {
+            self.enabled_in.push(instance_id.to_owned());
+        }
+    }
+
+    fn promote_if_preferred(
+        &mut self,
+        id: &str,
+        snap: &NativeSkillsSnapshot,
+        entry: &'a NativeSkillEntry,
+    ) {
+        let prefer_new = (!self.primary_enabled && entry.enabled)
+            || (self.primary_enabled == entry.enabled
+                && !self.primary_is_local
+                && !snap.target.is_wsl);
+        if prefer_new {
+            self.id = id.to_owned();
+            self.primary_instance_id = snap.target.id.clone();
+            self.primary_name = entry.name.as_str();
+            self.primary_desc = entry.description.as_str();
+            self.primary_file_count = entry.file_count;
+            self.primary_total_bytes = entry.total_bytes;
+            self.primary_is_local = !snap.target.is_wsl;
+            self.primary_enabled = entry.enabled;
+        }
+    }
+}
+
 fn build_discovered_candidates(
     registry: &SkillRegistryDocument,
     snapshots: &[NativeSkillsSnapshot],
 ) -> Vec<Value> {
-    struct CandidateAcc<'a> {
-        id: String,
-        primary_instance_id: String,
-        primary_name: &'a str,
-        primary_desc: &'a str,
-        primary_file_count: usize,
-        primary_total_bytes: u64,
-        primary_is_local: bool,
-        primary_enabled: bool,
-        sources: Vec<String>,
-        enabled_in: Vec<String>,
-        conflict: bool,
-        conflict_note: String,
-    }
-
     let managed_lower: BTreeMap<String, (&String, &SkillEntry)> = registry
         .skills
         .iter()
@@ -178,89 +235,38 @@ fn build_discovered_candidates(
                 continue;
             }
             let lower_id = id.to_ascii_lowercase();
-            if let Some((managed_key, managed)) = managed_lower.get(&lower_id) {
+            let (is_conflict, conflict_note) = if let Some((managed_key, managed)) =
+                managed_lower.get(&lower_id)
+            {
                 // 源目录中已存在仅大小写不同的条目时，跨大小写导入会被 409 拦截，不列为可导入候选。
-                if managed_key.as_str() != id {
+                if managed_key.as_str() != id
+                    || !entry.enabled
+                    || entry.content_hash == managed.content_hash
+                {
                     continue;
                 }
-                if !entry.enabled || entry.content_hash == managed.content_hash {
-                    continue;
-                }
-                acc_map
-                    .entry(lower_id)
-                    .and_modify(|acc| {
-                        if !acc.sources.contains(&snap.target.id) {
-                            acc.sources.push(snap.target.id.clone());
-                        }
-                        if entry.enabled && !acc.enabled_in.contains(&snap.target.id) {
-                            acc.enabled_in.push(snap.target.id.clone());
-                        }
-                    })
-                    .or_insert_with(|| CandidateAcc {
-                        id: id.clone(),
-                        primary_instance_id: snap.target.id.clone(),
-                        primary_name: entry.name.as_str(),
-                        primary_desc: entry.description.as_str(),
-                        primary_file_count: entry.file_count,
-                        primary_total_bytes: entry.total_bytes,
-                        primary_is_local: !snap.target.is_wsl,
-                        primary_enabled: entry.enabled,
-                        sources: vec![snap.target.id.clone()],
-                        enabled_in: if entry.enabled {
-                            vec![snap.target.id.clone()]
-                        } else {
-                            Vec::new()
-                        },
-                        conflict: true,
-                        conflict_note: format!(
-                            "~/.agents/skills 已有同名 Skill，勾选后将以 {} 中的最新目录覆盖源目录，并收敛原实例中的独立副本。",
-                            snap.target.label
-                        ),
-                    });
+                (
+                    true,
+                    format!(
+                        "~/.agents/skills 已有同名 Skill，勾选后将以 {} 中的最新目录覆盖源目录，并收敛原实例中的独立副本。",
+                        snap.target.label
+                    ),
+                )
             } else {
-                acc_map
-                    .entry(lower_id)
-                    .and_modify(|acc| {
-                        if !acc.sources.contains(&snap.target.id) {
-                            acc.sources.push(snap.target.id.clone());
-                        }
-                        if entry.enabled && !acc.enabled_in.contains(&snap.target.id) {
-                            acc.enabled_in.push(snap.target.id.clone());
-                        }
-                        let prefer_new = (!acc.primary_enabled && entry.enabled)
-                            || (acc.primary_enabled == entry.enabled
-                                && !acc.primary_is_local
-                                && !snap.target.is_wsl);
-                        if prefer_new {
-                            acc.id = id.clone();
-                            acc.primary_instance_id = snap.target.id.clone();
-                            acc.primary_name = entry.name.as_str();
-                            acc.primary_desc = entry.description.as_str();
-                            acc.primary_file_count = entry.file_count;
-                            acc.primary_total_bytes = entry.total_bytes;
-                            acc.primary_is_local = !snap.target.is_wsl;
-                            acc.primary_enabled = entry.enabled;
-                        }
-                    })
-                    .or_insert_with(|| CandidateAcc {
-                        id: id.clone(),
-                        primary_instance_id: snap.target.id.clone(),
-                        primary_name: entry.name.as_str(),
-                        primary_desc: entry.description.as_str(),
-                        primary_file_count: entry.file_count,
-                        primary_total_bytes: entry.total_bytes,
-                        primary_is_local: !snap.target.is_wsl,
-                        primary_enabled: entry.enabled,
-                        sources: vec![snap.target.id.clone()],
-                        enabled_in: if entry.enabled {
-                            vec![snap.target.id.clone()]
-                        } else {
-                            Vec::new()
-                        },
-                        conflict: false,
-                        conflict_note: String::new(),
-                    });
-            }
+                (false, String::new())
+            };
+
+            acc_map
+                .entry(lower_id)
+                .and_modify(|acc| {
+                    acc.record_source(&snap.target.id, entry.enabled);
+                    if !is_conflict {
+                        acc.promote_if_preferred(id, snap, entry);
+                    }
+                })
+                .or_insert_with(|| {
+                    CandidateAcc::from_entry(id, snap, entry, is_conflict, conflict_note)
+                });
         }
     }
 

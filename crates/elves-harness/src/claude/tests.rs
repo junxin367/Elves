@@ -402,6 +402,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
         native_history_head: String::new(),
         spent_requests: BTreeMap::new(),
         compaction_model_restore: None,
+        staged_batches: Vec::new(),
         last_turn_outcome: Value::Null,
         turns: vec![
             json!({"id":"turn-1","_process":"new-process","status":"inProgress","items":[]}),

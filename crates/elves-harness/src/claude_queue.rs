@@ -1090,6 +1090,35 @@ impl RemoteQueue {
         pending: &[Value],
         raw_messages: Option<&[Value]>,
     ) -> bool {
+        self.reconcile_inner(None, turns, clients, pending, raw_messages)
+    }
+
+    pub(super) fn reconcile_with_staged(
+        &mut self,
+        state_dir: &Path,
+        staged_batches: &mut Vec<crate::input_files::StagedBatchKey>,
+        turns: &mut [Value],
+        clients: &BTreeMap<String, String>,
+        pending: &[Value],
+        raw_messages: Option<&[Value]>,
+    ) -> bool {
+        self.reconcile_inner(
+            Some((state_dir, staged_batches)),
+            turns,
+            clients,
+            pending,
+            raw_messages,
+        )
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        mut staged_sink: Option<(&Path, &mut Vec<crate::input_files::StagedBatchKey>)>,
+        turns: &mut [Value],
+        clients: &BTreeMap<String, String>,
+        pending: &[Value],
+        raw_messages: Option<&[Value]>,
+    ) -> bool {
         let before = self.messages.len();
         let mut promoted_steerings: Vec<PendingSteering> = Vec::new();
         self.messages.retain(|message| {
@@ -1118,11 +1147,23 @@ impl RemoteQueue {
                     .insert(client.into(), fingerprint(&message.payload));
                 // 阶段 0.6（0.6-3）：引导已被 CLI 确认接收但尚未落盘原生记录时，在快照合入当帧立刻转入待生效层，
                 // 避免在 dispatch_remote 返回前闪现于可见排队区造成 P12。
-                if !confirmed_native
+                // OPT-058 第 2 轮 MUST-1：转入 PendingSteering 的未落盘引导由持久化 `c.remote_queue` 保护，
+                // 推迟到原生记录 Confirmed 接替后再固化进 `c.staged_batches`，避免停止退回并取回草稿后删会话误删。
+                let promote_to_pending_steering = !confirmed_native
                     && message.steer
                     && !message.compact
-                    && message.native_edit.is_none()
+                    && message.native_edit.is_none();
+                if !promote_to_pending_steering
+                    && let Some((state_dir, staged_batches)) = staged_sink.as_mut()
                 {
+                    merge_staged_batches_from_payload(
+                        state_dir,
+                        &message.payload,
+                        Some(message.device_id.as_str()),
+                        staged_batches,
+                    );
+                }
+                if promote_to_pending_steering {
                     let native_uuid = pending_entry
                         .and_then(|p| elves_protocol_types::LocalIntentRef::new(p).native_uuid())
                         .or(intent_uuid)
@@ -1174,6 +1215,16 @@ impl RemoteQueue {
                 raw_messages,
             ) == NativeMessageMatch::Confirmed;
             if matched {
+                // OPT-058 第 2 轮 MUST-1（出口 ①）：待生效引导已确认落盘原生记录并移出 `pending_steerings`，
+                // 此时固化其受管暂存批次至 `c.staged_batches` 以供后续永久删除擦除与孤儿清扫保护。
+                if let Some((state_dir, staged_batches)) = staged_sink.as_mut() {
+                    merge_staged_batches_from_payload(
+                        state_dir,
+                        &ps.payload,
+                        Some(ps.device_id.as_str()),
+                        staged_batches,
+                    );
+                }
                 // 原生记录到达接替：确保去掉任何残留 pendingSteering 并在原生缺少时间戳时保留交付时刻。
                 if let Some(turn_idx) = turns.iter().position(|t| {
                     t["id"] == ps.id
@@ -2081,6 +2132,8 @@ impl Claude {
                 }
                 if !direct {
                     // 用户要求（OPT-017）：排队消息确认入队落盘时自动清除已留存的未读标记。
+                    // 排队驻留期由持久化 `c.remote_queue.messages` 保护暂存批次；仅在派发确认离队
+                    // 或原生对账接替时固化进 `c.staged_batches`，防止取消/取回排队项后永久残留未发绑定。
                     c.unread = false;
                 }
                 c.remote_queue.revision += 1;
@@ -2387,6 +2440,7 @@ impl Claude {
                 let outcome = apply_dispatch_result_to_conversation(
                     c,
                     DispatchOutcomeContext {
+                        state_dir: &self.directory,
                         epoch: &self.epoch,
                         message: &message,
                         steer,
@@ -3132,6 +3186,12 @@ impl Claude {
                         );
                         match verdict {
                             NativeMessageMatch::Confirmed => {
+                                // OPT-058 第 2 轮 MUST-1（出口 ②）：释放核对确认原生已落盘，固化暂存批次至 `staged_batches`。
+                                cur.record_staged_batches_from_payload(
+                                    &self.directory,
+                                    &ps.payload,
+                                    Some(ps.device_id.as_str()),
+                                );
                                 cur.remote_queue
                                     .pending_steerings
                                     .retain(|entry| entry.id != ps.id);
@@ -3258,6 +3318,21 @@ impl Claude {
                         }
                     }
                     let push = if !confirmed_ids.is_empty() {
+                        // OPT-058 第 2 轮 MUST-1（出口 ③）：定向核销已确认原生引导前，先将其暂存批次固化至 `staged_batches`。
+                        let confirmed_payloads: Vec<(Value, String)> = cur
+                            .remote_queue
+                            .pending_steerings
+                            .iter()
+                            .filter(|ps| confirmed_ids.iter().any(|cid| cid == &ps.id))
+                            .map(|ps| (ps.payload.clone(), ps.device_id.clone()))
+                            .collect();
+                        for (payload, device_id) in &confirmed_payloads {
+                            cur.record_staged_batches_from_payload(
+                                &self.directory,
+                                payload,
+                                Some(device_id.as_str()),
+                            );
+                        }
                         cur.remote_queue
                             .pending_steerings
                             .retain(|ps| !confirmed_ids.iter().any(|cid| cid == &ps.id));
@@ -3941,6 +4016,7 @@ fn capture_steer_restore_before_ids(
 }
 
 struct DispatchOutcomeContext<'a> {
+    state_dir: &'a Path,
     epoch: &'a str,
     message: &'a Message,
     steer: bool,
@@ -3963,6 +4039,7 @@ fn apply_dispatch_result_to_conversation(
     ctx: DispatchOutcomeContext<'_>,
 ) -> (Option<Value>, u64, bool) {
     let DispatchOutcomeContext {
+        state_dir,
         epoch,
         message,
         steer,
@@ -4115,6 +4192,15 @@ fn apply_dispatch_result_to_conversation(
                 }
             }
         }
+        // OPT-058 第 2 轮 MUST-1：普通非引导消息或已命中原生记录的引导立即固化进 `c.staged_batches`；
+        // 转入 `PendingSteering` 的引导驻留期已由持久化 `c.remote_queue` 保护，推迟到原生 Confirmed 接替再写入。
+        if !is_pending_steering {
+            c.record_staged_batches_from_payload(
+                state_dir,
+                &message.payload,
+                Some(message.device_id.as_str()),
+            );
+        }
     } else if not_sent && remove_if_unsent {
         // 明确未投递的新消息回到原输入框；已有待发消息的重试失败和送达未知仍保留原有核对机制。
         c.remote_queue.messages.retain(|m| m.id != message.id);
@@ -4159,6 +4245,444 @@ fn apply_dispatch_result_to_conversation(
         receipt_sent_at_ms,
         is_pending_steering,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn apply_dispatch_result_to_conversation_for_test(
+    state_dir: &Path,
+    c: &mut Conversation,
+    message: &Message,
+    result: &anyhow::Result<Value>,
+) -> (Option<Value>, u64, bool) {
+    let not_sent = result
+        .as_ref()
+        .err()
+        .is_some_and(crate::service_transport::is_confirmed_not_sent);
+    apply_dispatch_result_to_conversation(
+        c,
+        DispatchOutcomeContext {
+            state_dir,
+            epoch: "test-epoch",
+            message,
+            steer: message.steer,
+            remove_if_unsent: message.direct,
+            deferred: false,
+            manual_version_recovery: false,
+            not_sent,
+            restricted_steer_reject: false,
+            steer_rollback: None,
+            edit_settings: None,
+            prepared_display_content: &Value::Null,
+            dispatched_at_ms: 1,
+            result,
+        },
+    )
+}
+
+#[cfg(test)]
+mod staged_steering_tests {
+    use super::*;
+    use crate::session_deletion::{self as permanent, Record};
+
+    async fn resolve_staged_image_payload(
+        dir: &Path,
+        auth: &HarnessAuthorization,
+        file_name: &str,
+        prompt: &str,
+    ) -> (
+        crate::input_files::StagedBatchKey,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Value,
+    ) {
+        let png = crate::tests::encode_solid_rgb_png(24, 24);
+        let (key, batch_dir, img_path) =
+            crate::input_files::stage_file_batch_for_test(dir, &auth.device.id, file_name, &png);
+        let mut payload = json!({
+            "clientUserMessageId": uuid::Uuid::new_v4().to_string(),
+            "prompt": prompt,
+            "images": [{
+                "name": file_name,
+                "mime": "image/png",
+                "size": png.len(),
+                "staged": { "id": key.batch_id, "index": 0, "entries": 1 }
+            }]
+        });
+        crate::desktop_images::resolve(dir.to_path_buf(), &mut payload, auth)
+            .await
+            .unwrap();
+        (key, batch_dir, img_path, payload)
+    }
+
+    fn make_delete_record(tid: &str, nid: &str) -> Record {
+        let cfg = WslConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: "C:/bin/claude.exe".into(),
+        };
+        Record {
+            thread_id: tid.to_owned(),
+            instance_id: cfg.instance_id(),
+            thread_ids: vec![tid.to_owned()],
+            native_ids: vec![nid.to_owned()],
+            device_id: "dev".into(),
+            request_id: Some("req-steer-staged".into()),
+            state: "deleted".into(),
+            plan: Value::Null,
+            environment: serde_json::to_value(&cfg).unwrap(),
+            payload_hash: "0".repeat(64),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: vec![nid.to_owned()],
+            deferred_step_counts: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_steering_recalled_to_draft_before_native_confirm_preserves_staged_on_delete() {
+        let (dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let controller = auth.controller.clone();
+        let claude = controller.engines.claude().clone();
+        let device_id = auth.device.id.clone();
+
+        let (batch_key, batch_dir, img_path, payload) =
+            resolve_staged_image_payload(dir.path(), &auth, "steer-draft.png", "引导待撤回截图")
+                .await;
+        let msg_id = payload["clientUserMessageId"].as_str().unwrap().to_owned();
+        let nid = uuid::Uuid::new_v4().to_string();
+        let tid = format!("claude-{nid}");
+        claude
+            .test_create_conversation_and_save(
+                &tid,
+                &nid,
+                "claude-steer-recall",
+                json!({"id": "t0", "status": "completed", "items": []}),
+            )
+            .await
+            .unwrap();
+
+        let steer_msg: Message = serde_json::from_value(json!({
+            "id": msg_id,
+            "payload": payload,
+            "createdAt": 10,
+            "deviceId": device_id,
+            "keyId": "k1",
+            "state": "sending",
+            "direct": true,
+            "steer": true
+        }))
+        .unwrap();
+        let ok_reply: anyhow::Result<Value> =
+            Ok(json!({"nativeUuid": "u-steer-pending-1", "sentAtMs": 20}));
+
+        // 1) 引导被 CLI 缓冲接收但尚未落盘原生（!already_native）：进入 PendingSteering，绝不得提前写入 c.staged_batches。
+        claude
+            .change(|saved| {
+                let c = saved.conversations.get_mut(&tid).unwrap();
+                c.shared = true;
+                c.remote_queue.messages.push(steer_msg.clone());
+                let (_, _, is_pending) = apply_dispatch_result_to_conversation_for_test(
+                    dir.path(),
+                    c,
+                    &steer_msg,
+                    &ok_reply,
+                );
+                assert!(is_pending, "尚未落盘原生的引导必须转入 PendingSteering");
+                assert!(
+                    c.staged_batches.is_empty(),
+                    "未落盘原生的 PendingSteering 绝不得提前固化进 c.staged_batches"
+                );
+                assert!(c.remote_queue.pending_steering(&msg_id).is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 2) PendingSteering 驻留期间仍受 c.remote_queue 保护，超 24h 孤儿清扫不得误删。
+        let fake_now = std::time::SystemTime::now() + std::time::Duration::from_secs(48 * 3600);
+        let sweep = crate::input_files::sweep_expired_orphan_staged_batches(
+            &controller,
+            std::time::Duration::from_secs(24 * 3600),
+            fake_now,
+        )
+        .await;
+        assert!(sweep.aborted_reason.is_none());
+        assert!(
+            batch_dir.exists(),
+            "PendingSteering 驻留期间批次必须受 c.remote_queue 保护"
+        );
+
+        // 3) 停止撤回退回排队区 -> 同设备 restage_queued_draft 原地复用同一 batch_S 并移出队列 -> 永久删除原会话。
+        let recalled_payload = claude
+            .change(|saved| {
+                let c = saved.conversations.get_mut(&tid).unwrap();
+                assert!(
+                    c.remote_queue
+                        .return_pending_steering_to_queue(&msg_id, false)
+                        .is_some()
+                );
+                let queued = c.remote_queue.messages.remove(0);
+                Ok(queued.payload)
+            })
+            .await
+            .unwrap();
+        let restaged =
+            crate::input_files::restage_queued_draft(dir.path(), &device_id, &recalled_payload)
+                .unwrap();
+        assert_eq!(
+            restaged.draft["images"][0]["staged"]["id"].as_str(),
+            Some(batch_key.batch_id.as_str()),
+            "同设备取回草稿原地复用原 batch_S"
+        );
+        assert!(
+            claude
+                .saved
+                .read_snapshot()
+                .get(&tid)
+                .unwrap()
+                .staged_batches
+                .is_empty()
+        );
+
+        let rec = make_delete_record(&tid, &nid);
+        assert!(<Claude as permanent::Backend>::clean_local(claude.as_ref(), &rec).await);
+        assert!(
+            img_path.is_file() && batch_dir.exists(),
+            "引导撤回并取回草稿后永久删除原会话，编辑框草稿复用的 <batch_S> 磁盘原图必须 100% 保留不误删"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_steering_confirmed_by_native_via_all_three_exits_purges_staged_on_delete() {
+        let (dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let controller = auth.controller.clone();
+        let claude = controller.engines.claude().clone();
+        let device_id = auth.device.id.clone();
+
+        let (k1, dir1, _, p1) =
+            resolve_staged_image_payload(dir.path(), &auth, "steer-e1.png", "出口一接替").await;
+        let (k2, dir2, _, p2) =
+            resolve_staged_image_payload(dir.path(), &auth, "steer-e2.png", "出口二接替").await;
+        let (k3, dir3, _, p3) =
+            resolve_staged_image_payload(dir.path(), &auth, "steer-e3.png", "出口三接替").await;
+
+        let id1 = p1["clientUserMessageId"].as_str().unwrap().to_owned();
+        let id2 = p2["clientUserMessageId"].as_str().unwrap().to_owned();
+        let id3 = p3["clientUserMessageId"].as_str().unwrap().to_owned();
+        let nid = uuid::Uuid::new_v4().to_string();
+        let tid = format!("claude-{nid}");
+        claude
+            .test_create_conversation_and_save(
+                &tid,
+                &nid,
+                "claude-steer-confirmed",
+                json!({"id": "t0", "status": "completed", "items": []}),
+            )
+            .await
+            .unwrap();
+
+        // 1) 出口 ①：先经 apply_shared_snapshot 将发送中引导转入 PendingSteering（未固化），
+        //    再经原生 JSONL 到达由 reconcile_inner 出口 ① 确认接替并固化 k1。
+        let m1: Message = serde_json::from_value(json!({
+            "id": id1,
+            "payload": p1,
+            "createdAt": 1,
+            "deviceId": device_id,
+            "keyId": "k1",
+            "state": "sending",
+            "direct": true,
+            "steer": true
+        }))
+        .unwrap();
+        claude
+            .change(|saved| {
+                let c = saved.conversations.get_mut(&tid).unwrap();
+                c.shared = true;
+                c.remote_queue.messages.push(m1.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let snap_pending = json!({
+            "type": "shared_snapshot",
+            "native_id": nid,
+            "job_id": "",
+            "clients": {},
+            "native_status": { "tempo": "running" },
+            "pending": [{
+                "clientUserMessageId": id1,
+                "deliveryConfirmed": true,
+                "nativeUuid": "u-native-e1",
+                "content": [{ "type": "text", "text": "出口一接替" }]
+            }],
+            "messages": []
+        });
+        claude
+            .apply_shared_snapshot(&tid, "gen-e1-a", &snap_pending, json!({}), false)
+            .await
+            .unwrap();
+        assert!(
+            claude
+                .saved
+                .read_snapshot()
+                .get(&tid)
+                .unwrap()
+                .staged_batches
+                .is_empty(),
+            "reconcile_inner 转入 PendingSteering 时绝不得提前写入 c.staged_batches"
+        );
+        let snap_confirmed = json!({
+            "type": "shared_snapshot",
+            "native_id": nid,
+            "job_id": "",
+            "clients": { "u-native-e1": id1 },
+            "native_status": { "tempo": "idle" },
+            "pending": [],
+            "messages": [{
+                "uuid": "u-native-e1",
+                "type": "user",
+                "message": { "role": "user", "content": [{ "type": "text", "text": "出口一接替" }] }
+            }]
+        });
+        claude
+            .apply_shared_snapshot(&tid, "gen-e1-b", &snap_confirmed, json!({}), false)
+            .await
+            .unwrap();
+        assert!(
+            claude
+                .saved
+                .read_snapshot()
+                .get(&tid)
+                .unwrap()
+                .staged_batches
+                .contains(&k1),
+            "出口 ①（reconcile_inner Confirmed）必须将 k1 固化进 staged_batches"
+        );
+
+        // 2) 出口 ②（reconcile_released_pending_steerings_locked 第 2 遍晚到确认）
+        //    与出口 ③（prune_confirmed_pending_targets 直接核销），两条出口互不遮挡、各自独立命中。
+        let make_ps = |id: &str, nuuid: &str, payload: &Value| PendingSteering {
+            id: id.to_owned(),
+            native_uuid: nuuid.to_owned(),
+            payload: payload.clone(),
+            display_content: json!([]),
+            created_at: 2,
+            sent_at_ms: 2,
+            device_id: device_id.clone(),
+            key_id: "k1".into(),
+            restore_before_ids: Vec::new(),
+            verifying_cancel: false,
+            released: true,
+            cancel_requested: false,
+        };
+        claude
+            .change(|saved| {
+                let c = saved.conversations.get_mut(&tid).unwrap();
+                // 仅提前让 id3 命中原生以单独测出口 ③；id2 等第 2 次 shared_sync 才写入 native_clients 以精准命中出口 ②。
+                c.native_clients.insert("u-native-e3".into(), id3.clone());
+                c.turns.push(json!({
+                    "id": id3,
+                    "status": "completed",
+                    "items": [{ "id": "u-native-e3", "type": "userMessage", "content": [{"type":"text","text":"出口三接替"}] }]
+                }));
+                let _ = c
+                    .remote_queue
+                    .upsert_pending_steering(make_ps(&id2, "u-native-e2", &p2));
+                let _ = c
+                    .remote_queue
+                    .upsert_pending_steering(make_ps(&id3, "u-native-e3", &p3));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let channel = Arc::new(Channel {
+            live: AtomicBool::new(true),
+            generation: "gen-e2".into(),
+            pending: Mutex::new(HashMap::new()),
+        });
+        let (pipe_in, pipe_out) = tokio::io::duplex(64 * 1024);
+        let (writer, _) = spawn_writer(pipe_in, WRITE_TIMEOUT);
+        let mock_proc = Arc::new(Process {
+            _child: Mutex::new(None),
+            writer,
+            channel: channel.clone(),
+            initialization: json!({}),
+            shared: true,
+            stateless_reader: false,
+            catalog_epoch: 0,
+        });
+        let claude_bg = claude.clone();
+        let tid_bg = tid.clone();
+        let id2_bg = id2.clone();
+        let ch_bg = channel.clone();
+        let responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(pipe_out).lines();
+            let mut sync_count = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let req_id = frame["request_id"].as_str().unwrap_or("").to_owned();
+                if frame["request"]["subtype"] == "shared_sync" {
+                    sync_count += 1;
+                    if sync_count == 2 {
+                        let _ = claude_bg
+                            .change(|saved| {
+                                let c = saved.conversations.get_mut(&tid_bg).unwrap();
+                                c.native_clients.insert("u-native-e2".into(), id2_bg.clone());
+                                c.turns.push(json!({
+                                    "id": id2_bg,
+                                    "status": "completed",
+                                    "items": [{ "id": "u-native-e2", "type": "userMessage", "content": [{"type":"text","text":"出口二接替"}] }]
+                                }));
+                                Ok(())
+                            })
+                            .await;
+                    }
+                }
+                if let Some(tx) = ch_bg.pending.lock().await.remove(&req_id) {
+                    let _ = tx.send(Ok(json!({})));
+                }
+            }
+        });
+
+        assert!(
+            claude
+                .reconcile_released_pending_steerings_locked(&tid, &[id2.clone()], Some(&mock_proc))
+                .await
+                .unwrap()
+        );
+        drop(mock_proc);
+        let _ = responder.await;
+        assert!(
+            claude
+                .saved
+                .read_snapshot()
+                .get(&tid)
+                .unwrap()
+                .staged_batches
+                .contains(&k2),
+            "出口 ②（reconcile_released_pending_steerings_locked 第 2 遍 Confirmed）必须将 k2 固化进 staged_batches"
+        );
+
+        let remaining = claude
+            .prune_confirmed_pending_targets(&tid, &[id3.clone()])
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+        {
+            let snap = claude.saved.read_snapshot();
+            let batches = &snap.get(&tid).unwrap().staged_batches;
+            assert!(batches.contains(&k1) && batches.contains(&k2) && batches.contains(&k3));
+        }
+
+        // 3) 永久删除会话后，三出口确认接替的暂存批次必须全部物理擦除。
+        let rec = make_delete_record(&tid, &nid);
+        assert!(<Claude as permanent::Backend>::clean_local(claude.as_ref(), &rec).await);
+        assert!(
+            !dir1.exists() && !dir2.exists() && !dir3.exists(),
+            "原生确认接替后的全部引导暂存批次在永久删除会话后必须彻底物理擦除"
+        );
+    }
 }
 
 #[cfg(test)]

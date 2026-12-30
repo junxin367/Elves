@@ -1,100 +1,45 @@
 //! 统一 Skills 管理启停开关动作处理（`toggle`、`toggleBatch`）。
-use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use axum::response::Response;
-use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::HarnessAuthorization;
-
-use crate::extension_store::http::{
-    ExtensionRequestCtx, ExtensionToggleHandler, enabled_sidebar_ids, no_store,
-    require_registry_revision,
-};
-use crate::extension_store::transport::WrittenInstanceSnapshot;
 use crate::extension_store::{
-    ToggleBatchSummary, dedup_toggle_batch_targets, sorted_sidebar_key,
-    summarize_toggle_batch_outcomes,
+    ExtensionStoreCoordinator, actions, http, sorted_sidebar_key,
+    transport::WrittenInstanceSnapshot,
 };
-use crate::{WebState, preferences};
+use crate::{HarnessAuthorization, WebState, preferences};
 
 use super::model::{
-    NativeSkillsSnapshot, SkillError, SkillRegistryDocument, SkillTarget, validate_skill_id,
+    NativeSkillsSnapshot, SkillError, SkillTarget, SkillTargetMeta, validate_skill_id,
 };
 use super::registry;
 use super::transport::{CanonicalScanHint, SkillSyncAction, resolve_targets, write_instance_skill};
 use super::{
-    SkillsEndpoint, build_matrix_json, finalize_mutated_matrix_response, load_live_state,
-    post_commit_read_error, skills_store,
+    LiveSkillsState, SkillsEndpoint, build_matrix_json, finalize_mutated_matrix_response,
+    load_live_state, post_commit_read_error, skills_store,
 };
 
-const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
-
-impl ExtensionToggleHandler for SkillsEndpoint {
+impl http::ExtensionToggleHandler for SkillsEndpoint {
     async fn handle_toggle(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, SkillError> {
-        handle_toggle(ctx, payload).await
+        actions::execute_toggle::<Self>(ctx, payload).await
     }
 
     async fn handle_toggle_batch(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, SkillError> {
-        handle_toggle_batch(ctx, payload).await
+        actions::execute_toggle_batch::<Self>(ctx, payload).await
     }
 }
 
-struct ToggleCanonicalContext {
-    canonical_root: PathBuf,
-    doc: SkillRegistryDocument,
-    current_registry_rev: String,
-    resolved_paths: BTreeMap<String, PathBuf>,
+pub(crate) struct SkillToggleDomain {
+    canonical_hint: CanonicalScanHint,
+    canonical_skill_dir: PathBuf,
     skill_name: String,
-    sidebar_key: Option<Vec<String>>,
-    targets: Vec<SkillTarget>,
-}
-
-async fn load_canonical_for_toggle(
-    state: &WebState,
-    id: &str,
-    expected_registry_rev: &str,
-) -> Result<ToggleCanonicalContext, SkillError> {
-    let environments = preferences::detect(&state.controller.state_dir, false).await;
-    let canonical_root = registry::canonical_skills_root(&environments)?;
-    let canonical_for_scan = canonical_root.clone();
-    let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
-        registry::scan_canonical_store_with_paths(&canonical_for_scan)
-    })
-    .await
-    .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
-    if current_registry_rev != expected_registry_rev {
-        return Err(SkillError::revision_conflict(
-            None,
-            "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
-        ));
-    }
-    let Some(entry) = doc.skills.get(id) else {
-        return Err(SkillError::new(
-            404,
-            "该 Skill 已不在 ~/.agents/skills 中，请重新读取",
-        ));
-    };
-    let skill_name = entry.name.clone();
-    let sidebar_ids = enabled_sidebar_ids(state).await;
-    let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-    let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
-    Ok(ToggleCanonicalContext {
-        canonical_root,
-        doc,
-        current_registry_rev,
-        resolved_paths,
-        skill_name,
-        sidebar_key,
-        targets,
-    })
 }
 
 fn build_toggle_sync_action<'a>(
@@ -117,242 +62,122 @@ fn build_toggle_sync_action<'a>(
     }
 }
 
-async fn handle_toggle(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if read_only {
-        return Err(SkillError::new(403, "当前为只读访问，无法修改 Skill 开关"));
+impl actions::ToggleExtensionOps for SkillsEndpoint {
+    type Live = LiveSkillsState;
+    type TargetExtra = SkillTargetMeta;
+    type Domain = SkillToggleDomain;
+    type Snapshot = NativeSkillsSnapshot;
+
+    const CONFIG: actions::ToggleActionConfig = actions::ToggleActionConfig {
+        scope: "skillsSettings",
+        read_only_message: "当前为只读访问，无法修改 Skill 开关",
+        missing_registry_rev_message: "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试",
+        missing_instance_rev_message: "缺少目标实例 Skills 目录版本号",
+        missing_batch_rev_message: "批量开关项缺少目标实例 Skills 目录版本号",
+    };
+
+    fn store() -> &'static ExtensionStoreCoordinator<Self::Live, SkillError> {
+        skills_store()
     }
-    let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
-    validate_skill_id(id)?;
-    let instance_id = payload["instanceId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SkillError::new(400, "缺少目标会话实例 ID"))?;
-    let enabled = payload["enabled"]
-        .as_bool()
-        .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_rev = payload["expectedInstanceRevision"]
-        .as_str()
-        .ok_or_else(|| SkillError::new(400, "缺少目标实例 Skills 目录版本号"))?;
 
-    // 只读源目录、仅写入目标单个实例：持读锁 + 目标实例级互斥锁，不同实例完全并发。
-    let _registry_guard = skills_store().read_registry().await;
-    let inst_lock = skills_store().instance_lock(instance_id);
-    let _inst_guard = inst_lock.lock().await;
-    let authorization = state
-        .controller
-        .authorization(device, Some("skillsSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let ToggleCanonicalContext {
-        canonical_root,
-        doc,
-        current_registry_rev,
-        resolved_paths,
-        skill_name,
-        sidebar_key,
-        targets,
-    } = load_canonical_for_toggle(&state, id, expected_registry_rev).await?;
-    let target = targets
-        .iter()
-        .find(|t| t.id == instance_id)
-        .ok_or_else(|| SkillError::new(404, "目标会话实例当前不可用，请重新读取"))?;
-
-    let canonical_skill_dir = registry::skill_dir(&canonical_root, id);
-    let sync_action = build_toggle_sync_action(enabled, &canonical_skill_dir, &skill_name);
-    let canonical_hint = CanonicalScanHint {
-        canonical_root,
-        doc,
-        resolved_paths,
-    };
-
-    let written = match write_instance_skill(
-        target,
-        id,
-        sync_action,
-        expected_instance_rev,
-        &authorization,
-        Some(&canonical_hint),
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(err) => {
-            if err.error_code == Some("revisionConflict") || err.outcome_unknown {
-                skills_store().invalidate(&state.controller.state_dir);
-            }
-            return Err(err);
-        }
-    };
-
-    let body_json = finalize_mutated_matrix_response(
-        &state,
-        sidebar_key.as_ref(),
-        &current_registry_rev,
-        written.snapshot.map(|snap| vec![snap]),
-        is_desktop,
-        read_only,
-    )
-    .await?;
-    Ok(no_store(body_json))
-}
-
-struct ToggleWriteSpec<'a> {
-    id: &'a str,
-    enabled: bool,
-    skill_name: &'a str,
-}
-
-async fn execute_toggle_batch_writes(
-    spec: ToggleWriteSpec<'_>,
-    canonical_hint: &CanonicalScanHint,
-    resolved_targets: &[SkillTarget],
-    dedup_targets: Vec<(String, String)>,
-    authorization: &HarnessAuthorization,
-) -> Vec<(
-    String,
-    String,
-    Result<WrittenInstanceSnapshot<NativeSkillsSnapshot>, SkillError>,
-)> {
-    let target_by_id: HashMap<&str, &SkillTarget> = resolved_targets
-        .iter()
-        .map(|t| (t.id.as_str(), t))
-        .collect();
-    let canonical_skill_dir = registry::skill_dir(&canonical_hint.canonical_root, spec.id);
-    let canonical_dir_ref = &canonical_skill_dir;
-
-    join_all(dedup_targets.into_iter().map(|(inst_id, expected_rev)| {
-        let target_opt = target_by_id.get(inst_id.as_str()).copied();
-        let id = spec.id;
-        let enabled = spec.enabled;
-        let skill_name = spec.skill_name;
-        async move {
-            let Some(target) = target_opt else {
-                return (
-                    inst_id.clone(),
-                    inst_id,
-                    Err(SkillError::new(404, "目标会话实例当前不可用，请重新读取")),
-                );
-            };
-            let inst_lock = skills_store().instance_lock(&target.id);
-            let _inst_guard = inst_lock.lock().await;
-            let sync_action = build_toggle_sync_action(enabled, canonical_dir_ref, skill_name);
-            let res = write_instance_skill(
-                target,
-                id,
-                sync_action,
-                &expected_rev,
-                authorization,
-                Some(canonical_hint),
-            )
-            .await;
-            (target.id.clone(), target.label.clone(), res)
-        }
-    }))
-    .await
-}
-
-async fn handle_toggle_batch(
-    ctx: ExtensionRequestCtx,
-    payload: &Value,
-) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if read_only {
-        return Err(SkillError::new(403, "当前为只读访问，无法修改 Skill 开关"));
+    fn validate_id(id: &str) -> Result<(), SkillError> {
+        validate_skill_id(id)
     }
-    let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
-    validate_skill_id(id)?;
-    let enabled = payload["enabled"]
-        .as_bool()
-        .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let dedup_targets =
-        dedup_toggle_batch_targets(payload, "批量开关项缺少目标实例 Skills 目录版本号")
-            .map_err(|(code, msg)| SkillError::new(code, msg))?;
 
-    // 批量跨实例并发切换：持源目录读锁，各实例独立加单实例锁后经 join_all 并发执行，
-    // 全部完成后仅执行一次缓存补丁/刷新与技能目录失效通知。
-    let _registry_guard = skills_store().read_registry().await;
-    let authorization = state
-        .controller
-        .authorization(device, Some("skillsSettings"));
-    authorization
-        .check()
+    async fn load_context(
+        state: &WebState,
+        id: &str,
+        expected_registry_rev: &str,
+    ) -> Result<actions::ToggleLoadedContext<Self::TargetExtra, Self::Domain>, SkillError> {
+        let environments = preferences::detect(&state.controller.state_dir, false).await;
+        let canonical_root = registry::canonical_skills_root(&environments)?;
+        let canonical_for_scan = canonical_root.clone();
+        let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
+            registry::scan_canonical_store_with_paths(&canonical_for_scan)
+        })
         .await
-        .map_err(super::super::authorization_error)?;
+        .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
+        if current_registry_rev != expected_registry_rev {
+            return Err(SkillError::revision_conflict(
+                None,
+                "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
+            ));
+        }
+        let Some(entry) = doc.skills.get(id) else {
+            return Err(SkillError::new(
+                404,
+                "该 Skill 已不在 ~/.agents/skills 中，请重新读取",
+            ));
+        };
+        let skill_name = entry.name.clone();
+        let sidebar_ids = http::enabled_sidebar_ids(state).await;
+        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+        let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
+        let canonical_skill_dir = registry::skill_dir(&canonical_root, id);
+        let canonical_hint = CanonicalScanHint {
+            canonical_root,
+            doc,
+            resolved_paths,
+        };
+        Ok(actions::ToggleLoadedContext {
+            current_registry_rev,
+            sidebar_key,
+            targets,
+            domain: SkillToggleDomain {
+                canonical_hint,
+                canonical_skill_dir,
+                skill_name,
+            },
+        })
+    }
 
-    let ToggleCanonicalContext {
-        canonical_root,
-        doc,
-        current_registry_rev,
-        resolved_paths,
-        skill_name,
-        sidebar_key,
-        targets: resolved_targets,
-    } = load_canonical_for_toggle(&state, id, expected_registry_rev).await?;
-
-    let canonical_hint = CanonicalScanHint {
-        canonical_root,
-        doc,
-        resolved_paths,
-    };
-
-    let outcomes = execute_toggle_batch_writes(
-        ToggleWriteSpec {
+    async fn write_target(
+        target: &SkillTarget,
+        domain: &Self::Domain,
+        id: &str,
+        enabled: bool,
+        expected_instance_rev: &str,
+        authorization: &HarnessAuthorization,
+    ) -> Result<WrittenInstanceSnapshot<Self::Snapshot>, SkillError> {
+        let sync_action =
+            build_toggle_sync_action(enabled, &domain.canonical_skill_dir, &domain.skill_name);
+        write_instance_skill(
+            target,
             id,
-            enabled,
-            skill_name: &skill_name,
-        },
-        &canonical_hint,
-        &resolved_targets,
-        dedup_targets,
-        &authorization,
-    )
-    .await;
-
-    let ToggleBatchSummary {
-        succeeded,
-        failed,
-        patch_snapshots,
-    } = summarize_toggle_batch_outcomes(outcomes);
-
-    let mut body_json = if !succeeded.is_empty() {
-        finalize_mutated_matrix_response(
-            &state,
-            sidebar_key.as_ref(),
-            &current_registry_rev,
-            patch_snapshots,
-            is_desktop,
-            read_only,
+            sync_action,
+            expected_instance_rev,
+            authorization,
+            Some(&domain.canonical_hint),
         )
-        .await?
-    } else {
-        // 全部失败时先失效缓存并实时重扫，避免 revisionConflict / outcomeUnknown 返回写入前的陈旧缓存。
-        skills_store().invalidate(&state.controller.state_dir);
-        let (live_after, seq) = load_live_state(&state, false)
+        .await
+    }
+
+    async fn finalize_matrix(
+        ctx: &http::ExtensionRequestCtx,
+        sidebar_key: Option<&Vec<String>>,
+        current_registry_rev: &str,
+        updated_snapshots: Option<Vec<Self::Snapshot>>,
+    ) -> Result<Value, SkillError> {
+        finalize_mutated_matrix_response(
+            &ctx.state,
+            sidebar_key,
+            current_registry_rev,
+            updated_snapshots,
+            ctx.is_desktop,
+            ctx.read_only,
+        )
+        .await
+    }
+
+    async fn reload_after_all_failed(ctx: &http::ExtensionRequestCtx) -> Result<Value, SkillError> {
+        let (live_after, seq) = load_live_state(&ctx.state, false)
             .await
             .map_err(post_commit_read_error)?;
-        build_matrix_json(&live_after, seq, is_desktop, read_only)
-    };
-
-    body_json["batchReport"] = json!({
-        "succeeded": succeeded,
-        "failed": failed,
-    });
-    Ok(no_store(body_json))
+        Ok(build_matrix_json(
+            &live_after,
+            seq,
+            ctx.is_desktop,
+            ctx.read_only,
+        ))
+    }
 }

@@ -2,18 +2,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use axum::response::Response;
-use serde_json::{Value, json};
+use serde_json::Value;
+use tokio::sync::RwLockWriteGuard;
 
 use crate::HarnessAuthorization;
-
-use crate::extension_store::http::{
-    ExtensionManageHandler, ExtensionRequestCtx, check_instance_revision_conflict,
-    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
-    parse_expected_instance_revisions, require_registry_revision,
-};
+use crate::extension_store::{actions, http};
 
 use super::model::{
-    McpError, McpServer, NativeInstanceSnapshot, parse_server_input, validate_server_id,
+    McpError, McpServer, NativeInstanceSnapshot, RegistryDocument, parse_server_input,
+    validate_server_id,
 };
 use super::reconcile::preflight_mcp_target_snapshot;
 use super::registry;
@@ -24,21 +21,71 @@ use super::{
 };
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
+const REGISTRY_CONFLICT_MSG: &str = "统一 MCP 仓库已被其他窗口更新，请重新读取核对";
 
-impl ExtensionManageHandler for McpEndpoint {
+impl http::ExtensionManageHandler for McpEndpoint {
     async fn handle_upsert(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, McpError> {
         handle_upsert(ctx, payload).await
     }
 
     async fn handle_delete(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, McpError> {
         handle_delete(ctx, payload).await
     }
+}
+
+pub(super) type McpWriteBaseline = (RegistryDocument, String, Vec<NativeInstanceSnapshot>, u64);
+
+pub(super) async fn acquire_mcp_write_baseline(
+    ctx: &http::ExtensionRequestCtx,
+    expected_registry_rev: &str,
+) -> Result<
+    (
+        RwLockWriteGuard<'static, ()>,
+        HarnessAuthorization,
+        McpWriteBaseline,
+    ),
+    McpError,
+> {
+    actions::acquire_write_baseline(
+        mcp_store(),
+        ctx,
+        "mcpSettings",
+        expected_registry_rev,
+        REGISTRY_CONFLICT_MSG,
+        load_live_state(&ctx.state, false, false),
+        |(_, rev, _, _)| rev.as_str(),
+    )
+    .await
+}
+
+pub(super) async fn finish_mcp_mutation(
+    ctx: &http::ExtensionRequestCtx,
+    imported_count: Option<usize>,
+    sync_report: Option<actions::SyncReport>,
+) -> Result<Response, McpError> {
+    notify_mcp_mutated(&ctx.state, true);
+    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&ctx.state, false, true)
+        .await
+        .map_err(post_commit_read_error)?;
+    let body = build_matrix_json(
+        &doc_after,
+        &rev_after,
+        &snapshots_after,
+        seq,
+        ctx.is_desktop,
+        ctx.read_only,
+    );
+    Ok(actions::build_post_commit_response(
+        body,
+        imported_count,
+        sync_report,
+    ))
 }
 
 fn plan_upsert_targets(
@@ -108,56 +155,31 @@ async fn run_manage_instance_writes<'a>(
     for (inst_id, label, res) in results {
         match res {
             Ok(_) => succeeded.push(inst_id),
-            Err(err) => failed.push(failed_instance_item(inst_id, label, err.message.clone())),
+            Err(err) => failed.push(http::failed_instance_item(
+                inst_id,
+                label,
+                err.message.clone(),
+            )),
         }
     }
     (succeeded, failed)
 }
 
-async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(McpError::new(
-            403,
-            "仅 Elves 本机可写端支持新增或编辑 MCP 服务",
-        ));
-    }
-    let mode = payload["mode"].as_str().unwrap_or("create");
-    if !matches!(mode, "create" | "update") {
-        return Err(McpError::new(400, "保存模式仅支持 create 或 update"));
-    }
+async fn handle_upsert(
+    ctx: http::ExtensionRequestCtx,
+    payload: &Value,
+) -> Result<Response, McpError> {
+    ctx.require_desktop_management("仅 Elves 本机可写端支持新增或编辑 MCP 服务")?;
+    let mode = actions::parse_upsert_mode(payload)?;
     let mut server = parse_server_input(&payload["server"])?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_revs = parse_expected_instance_revisions(payload);
-    let requested_instances = payload
-        .get("enabledInstances")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        });
+    let actions::UpsertTargetMeta {
+        expected_registry_rev,
+        expected_instance_revs,
+        requested_instances,
+    } = actions::parse_upsert_target_meta(payload, MISSING_REGISTRY_REV_MSG)?;
 
-    let _write_guard = mcp_store().write_registry().await;
-    let authorization = state.controller.authorization(device, Some("mcpSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
-    if existing_rev != expected_registry_rev {
-        return Err(McpError::revision_conflict(
-            None,
-            "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
+        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
     if mode == "create" && existing_doc.servers.contains_key(&server.id) {
         return Err(McpError::new(
             409,
@@ -187,10 +209,10 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )?;
 
     // 开始提交统一仓库与并发同步前先失效热缓存，防止窗口期内并发只读命中旧快照。
-    mcp_store().invalidate(&state.controller.state_dir);
+    mcp_store().invalidate(&ctx.state.controller.state_dir);
     let server_clone = server.clone();
     registry::mutate_checked(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &existing_rev,
         &authorization,
         move |doc| {
@@ -200,29 +222,20 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )
     .await?;
 
-    let (synced_instances, failed_instances) =
+    let (synced, failed) =
         run_manage_instance_writes(&online_targets, &server.id, Some(&server), &authorization)
             .await;
 
-    notify_mcp_mutated(&state, true);
-
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body = build_matrix_json(
-        &doc_after,
-        &rev_after,
-        &snapshots_after,
-        seq,
-        is_desktop,
-        read_only,
-    );
-    body["syncReport"] = json!({
-        "synced": synced_instances,
-        "skippedOffline": skipped_offline,
-        "failed": failed_instances,
-    });
-    Ok(no_store(body))
+    finish_mcp_mutation(
+        &ctx,
+        None,
+        Some(actions::SyncReport {
+            synced,
+            skipped_offline,
+            failed,
+        }),
+    )
+    .await
 }
 
 fn plan_delete_targets<'a>(
@@ -236,7 +249,7 @@ fn plan_delete_targets<'a>(
     let mut skipped_offline = Vec::new();
     for snap in snapshots {
         if !snap.available {
-            skipped_offline.push(offline_skip_item(
+            skipped_offline.push(http::offline_skip_item(
                 &snap.target.id,
                 &snap.target.label,
                 snap.error.as_deref(),
@@ -246,7 +259,7 @@ fn plan_delete_targets<'a>(
         if !snap.entries.contains_key(id) {
             continue;
         }
-        check_instance_revision_conflict::<McpError>(
+        http::check_instance_revision_conflict::<McpError>(
             &snap.target.id,
             &snap.target.label,
             &snap.revision,
@@ -259,35 +272,18 @@ fn plan_delete_targets<'a>(
     Ok((to_clean, skipped_offline))
 }
 
-async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(McpError::new(403, "仅 Elves 本机可写端支持删除 MCP 服务"));
-    }
+async fn handle_delete(
+    ctx: http::ExtensionRequestCtx,
+    payload: &Value,
+) -> Result<Response, McpError> {
+    ctx.require_desktop_management("仅 Elves 本机可写端支持删除 MCP 服务")?;
     let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
     validate_server_id(id)?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_revs = parse_expected_instance_revisions(payload);
+    let expected_registry_rev = http::require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
+    let expected_instance_revs = http::parse_expected_instance_revisions(payload);
 
-    let _write_guard = mcp_store().write_registry().await;
-    let authorization = state.controller.authorization(device, Some("mcpSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
-    if existing_rev != expected_registry_rev {
-        return Err(McpError::revision_conflict(
-            None,
-            "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
+        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
     if !existing_doc.servers.contains_key(id) {
         return Err(McpError::new(404, "该 MCP 服务已不存在，请重新读取"));
     }
@@ -295,10 +291,10 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     let (to_clean, skipped_offline) = plan_delete_targets(id, &snapshots, &expected_instance_revs)?;
 
     // 开始删除统一仓库条目与清理实例前先失效热缓存。
-    mcp_store().invalidate(&state.controller.state_dir);
+    mcp_store().invalidate(&ctx.state.controller.state_dir);
     let id_owned = id.to_owned();
     registry::mutate_checked(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &existing_rev,
         &authorization,
         move |doc| {
@@ -308,25 +304,16 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )
     .await?;
 
-    let (cleaned, failed) = run_manage_instance_writes(to_clean, id, None, &authorization).await;
+    let (synced, failed) = run_manage_instance_writes(to_clean, id, None, &authorization).await;
 
-    notify_mcp_mutated(&state, true);
-
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body = build_matrix_json(
-        &doc_after,
-        &rev_after,
-        &snapshots_after,
-        seq,
-        is_desktop,
-        read_only,
-    );
-    body["syncReport"] = json!({
-        "synced": cleaned,
-        "skippedOffline": skipped_offline,
-        "failed": failed,
-    });
-    Ok(no_store(body))
+    finish_mcp_mutation(
+        &ctx,
+        None,
+        Some(actions::SyncReport {
+            synced,
+            skipped_offline,
+            failed,
+        }),
+    )
+    .await
 }

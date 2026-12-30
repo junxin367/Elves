@@ -1,18 +1,15 @@
 //! 统一 Skills 管理新增/编辑与删除动作处理（`upsert`、`delete`）。
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::response::Response;
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
+use tokio::sync::RwLockWriteGuard;
 
 use crate::HarnessAuthorization;
-
-use crate::extension_store::http::{
-    ExtensionManageHandler, ExtensionRequestCtx, check_instance_revision_conflict,
-    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
-    parse_expected_instance_revisions, require_registry_revision,
-};
+use crate::extension_store::{actions, http};
 
 use super::frontmatter::update_skill_md_fields;
 use super::model::{
@@ -29,21 +26,62 @@ use super::{
 };
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
+const REGISTRY_CONFLICT_MSG: &str = "~/.agents/skills 源目录已被其他操作更新，请重新读取核对";
 
-impl ExtensionManageHandler for SkillsEndpoint {
+impl http::ExtensionManageHandler for SkillsEndpoint {
     async fn handle_upsert(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, SkillError> {
         handle_upsert(ctx, payload).await
     }
 
     async fn handle_delete(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, SkillError> {
         handle_delete(ctx, payload).await
     }
+}
+
+pub(super) async fn acquire_skills_write_baseline(
+    ctx: &http::ExtensionRequestCtx,
+    expected_registry_rev: &str,
+) -> Result<
+    (
+        RwLockWriteGuard<'static, ()>,
+        HarnessAuthorization,
+        Arc<LiveSkillsState>,
+    ),
+    SkillError,
+> {
+    actions::acquire_write_baseline(
+        skills_store(),
+        ctx,
+        "skillsSettings",
+        expected_registry_rev,
+        REGISTRY_CONFLICT_MSG,
+        load_live_state_for_write(&ctx.state),
+        |live| live.rev.as_str(),
+    )
+    .await
+}
+
+pub(super) async fn finish_skills_mutation(
+    ctx: &http::ExtensionRequestCtx,
+    imported_count: Option<usize>,
+    sync_report: Option<actions::SyncReport>,
+) -> Result<Response, SkillError> {
+    notify_skills_mutated(&ctx.state, true).await;
+    let (live_after, seq) = load_live_state(&ctx.state, false)
+        .await
+        .map_err(post_commit_read_error)?;
+    let body_json = build_matrix_json(&live_after, seq, ctx.is_desktop, ctx.read_only);
+    Ok(actions::build_post_commit_response(
+        body_json,
+        imported_count,
+        sync_report,
+    ))
 }
 
 struct UpsertRequest<'a> {
@@ -65,10 +103,7 @@ struct UpsertSyncPlan {
 }
 
 fn parse_upsert_request(payload: &Value) -> Result<UpsertRequest<'_>, SkillError> {
-    let mode = payload["mode"].as_str().unwrap_or("create");
-    if !matches!(mode, "create" | "update") {
-        return Err(SkillError::new(400, "保存模式仅支持 create 或 update"));
-    }
+    let mode = actions::parse_upsert_mode(payload)?;
     let skill_obj = payload
         .get("skill")
         .and_then(Value::as_object)
@@ -108,17 +143,11 @@ fn parse_upsert_request(payload: &Value) -> Result<UpsertRequest<'_>, SkillError
         return Err(SkillError::new(400, "请输入 Skill 指令正文内容"));
     }
 
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_revs = parse_expected_instance_revisions(payload);
-    let requested_instances = payload
-        .get("enabledInstances")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        });
+    let actions::UpsertTargetMeta {
+        expected_registry_rev,
+        expected_instance_revs,
+        requested_instances,
+    } = actions::parse_upsert_target_meta(payload, MISSING_REGISTRY_REV_MSG)?;
 
     Ok(UpsertRequest {
         mode,
@@ -193,7 +222,7 @@ fn plan_upsert_targets(
                 let wants_on = selected_set.contains(&snap.target.id);
                 if !snap.available {
                     if wants_on {
-                        skipped_offline.push(offline_skip_item(
+                        skipped_offline.push(http::offline_skip_item(
                             &snap.target.id,
                             &snap.target.label,
                             snap.error.as_deref(),
@@ -202,7 +231,7 @@ fn plan_upsert_targets(
                     continue;
                 }
                 if wants_on || snap.reads_agents_skills {
-                    check_instance_revision_conflict::<SkillError>(
+                    http::check_instance_revision_conflict::<SkillError>(
                         &snap.target.id,
                         &snap.target.label,
                         &snap.revision,
@@ -223,7 +252,7 @@ fn plan_upsert_targets(
         _ => {
             for snap in &live.snapshots {
                 if !snap.available {
-                    skipped_offline.push(offline_skip_item(
+                    skipped_offline.push(http::offline_skip_item(
                         &snap.target.id,
                         &snap.target.label,
                         snap.error.as_deref(),
@@ -243,7 +272,7 @@ fn plan_upsert_targets(
                     already_linked_instances.push(snap.target.id.clone());
                     continue;
                 }
-                check_instance_revision_conflict::<SkillError>(
+                http::check_instance_revision_conflict::<SkillError>(
                     &snap.target.id,
                     &snap.target.label,
                     &snap.revision,
@@ -280,6 +309,35 @@ async fn effective_post_write_revision(
     }
 }
 
+async fn write_upsert_target_batch<'a, F>(
+    targets: &'a [NativeSkillsSnapshot],
+    id: &'a str,
+    post_write_hint: &'a CanonicalScanHint,
+    authorization: &'a HarnessAuthorization,
+    make_action: F,
+) -> Vec<(String, String, Result<(), SkillError>)>
+where
+    F: Fn() -> SkillSyncAction<'a> + Copy,
+{
+    join_all(targets.iter().map(|snap| async move {
+        let inst_lock = skills_store().instance_lock(&snap.target.id);
+        let _inst_guard = inst_lock.lock().await;
+        let effective_rev = effective_post_write_revision(snap, post_write_hint).await;
+        let res = write_instance_skill(
+            &snap.target,
+            id,
+            make_action(),
+            &effective_rev,
+            authorization,
+            Some(post_write_hint),
+        )
+        .await
+        .map(|_| ());
+        (snap.target.id.clone(), snap.target.label.clone(), res)
+    }))
+    .await
+}
+
 async fn sync_upsert_instances(
     mode: &str,
     id: &str,
@@ -297,96 +355,58 @@ async fn sync_upsert_instances(
         mut already_linked_instances,
     } = plan;
     let mut failed_instances = Vec::new();
+    let converge_local_copy = mode == "update";
 
-    let link_outcomes = join_all(link_targets.iter().map(|snap| async move {
-        let inst_lock = skills_store().instance_lock(&snap.target.id);
-        let _inst_guard = inst_lock.lock().await;
-        let effective_rev = effective_post_write_revision(snap, post_write_hint).await;
-        let res = write_instance_skill(
-            &snap.target,
-            id,
+    let link_outcomes =
+        write_upsert_target_batch(&link_targets, id, post_write_hint, authorization, || {
             SkillSyncAction::Link {
                 canonical_dir: canonical_skill_dir,
                 skill_name: name,
-                converge_local_copy: mode == "update",
-            },
-            &effective_rev,
-            authorization,
-            Some(post_write_hint),
-        )
-        .await;
-        (snap.target.id.clone(), snap.target.label.clone(), res)
-    }));
-
-    let disable_outcomes = join_all(disable_targets.iter().map(|snap| async move {
-        let inst_lock = skills_store().instance_lock(&snap.target.id);
-        let _inst_guard = inst_lock.lock().await;
-        let effective_rev = effective_post_write_revision(snap, post_write_hint).await;
-        let res = write_instance_skill(
-            &snap.target,
-            id,
+                converge_local_copy,
+            }
+        });
+    let disable_outcomes =
+        write_upsert_target_batch(&disable_targets, id, post_write_hint, authorization, || {
             SkillSyncAction::Disable {
                 canonical_dir: Some(canonical_skill_dir),
                 skill_name: Some(name),
                 write_disable_override: true,
-            },
-            &effective_rev,
-            authorization,
-            Some(post_write_hint),
-        )
-        .await;
-        (snap.target.id.clone(), snap.target.label.clone(), res)
-    }));
+            }
+        });
 
     let (link_results, disable_results) = tokio::join!(link_outcomes, disable_outcomes);
     for (inst_id, label, res) in link_results {
         match res {
-            Ok(_) => already_linked_instances.push(inst_id),
-            Err(err) => {
-                failed_instances.push(failed_instance_item(inst_id, label, err.message.clone()))
-            }
+            Ok(()) => already_linked_instances.push(inst_id),
+            Err(err) => failed_instances.push(http::failed_instance_item(
+                inst_id,
+                label,
+                err.message.clone(),
+            )),
         }
     }
     for (inst_id, label, res) in disable_results {
         if let Err(err) = res {
-            failed_instances.push(failed_instance_item(inst_id, label, err.message.clone()));
+            failed_instances.push(http::failed_instance_item(
+                inst_id,
+                label,
+                err.message.clone(),
+            ));
         }
     }
 
     (already_linked_instances, skipped_offline, failed_instances)
 }
 
-async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(SkillError::new(
-            403,
-            "仅 Elves 本机可写端支持新增或编辑 Skill",
-        ));
-    }
+async fn handle_upsert(
+    ctx: http::ExtensionRequestCtx,
+    payload: &Value,
+) -> Result<Response, SkillError> {
+    ctx.require_desktop_management("仅 Elves 本机可写端支持新增或编辑 Skill")?;
     let req = parse_upsert_request(payload)?;
 
-    let _write_guard = skills_store().write_registry().await;
-    let authorization = state
-        .controller
-        .authorization(device, Some("skillsSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let live = load_live_state_for_write(&state).await?;
-    if live.rev != req.expected_registry_rev {
-        return Err(SkillError::revision_conflict(
-            None,
-            "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, live) =
+        acquire_skills_write_baseline(&ctx, req.expected_registry_rev).await?;
     if req.mode == "create"
         && live
             .doc
@@ -427,12 +447,12 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )?;
 
     // 开始落盘前先失效热缓存，避免多步写入窗口期内并发只读命中变更前快照。
-    skills_store().invalidate(&state.controller.state_dir);
+    skills_store().invalidate(&ctx.state.controller.state_dir);
     // 原子写入唯一源目录 ~/.agents/skills/<id>
     let id_for_write = req.id.to_owned();
     let bundle_for_write = next_bundle.clone();
     let (_, doc_written, _) = registry::mutate_canonical_checked(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &live.canonical_root,
         &live.rev,
         &authorization,
@@ -468,7 +488,7 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         })
         .flatten();
 
-    let (synced_instances, skipped_offline, failed_instances) = sync_upsert_instances(
+    let (synced, skipped_offline, failed) = sync_upsert_instances(
         req.mode,
         req.id,
         req.name,
@@ -482,24 +502,22 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     // OPT-015：编辑（update）直读型 Skill 等未进入 `write_instance_skill` 的本机写路径，顺带执行幂等对账（无差异零写盘）。
     if let Some(agy_target) = agy_local_reconcile_target {
         super::antigravity_junction::reconcile_local_antigravity_under_registry_lock(
-            &state.controller.state_dir,
+            &ctx.state.controller.state_dir,
             &agy_target,
         )
         .await;
     }
 
-    notify_skills_mutated(&state, true).await;
-
-    let (live_after, seq) = load_live_state(&state, false)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body_json = build_matrix_json(&live_after, seq, is_desktop, read_only);
-    body_json["syncReport"] = json!({
-        "synced": synced_instances,
-        "skippedOffline": skipped_offline,
-        "failed": failed_instances,
-    });
-    Ok(no_store(body_json))
+    finish_skills_mutation(
+        &ctx,
+        None,
+        Some(actions::SyncReport {
+            synced,
+            skipped_offline,
+            failed,
+        }),
+    )
+    .await
 }
 
 fn plan_delete_targets<'a>(
@@ -512,7 +530,7 @@ fn plan_delete_targets<'a>(
     let mut skipped_offline = Vec::new();
     for snap in &live.snapshots {
         if !snap.available {
-            skipped_offline.push(offline_skip_item(
+            skipped_offline.push(http::offline_skip_item(
                 &snap.target.id,
                 &snap.target.label,
                 snap.error.as_deref(),
@@ -523,7 +541,7 @@ fn plan_delete_targets<'a>(
         if !needs_clean {
             continue;
         }
-        check_instance_revision_conflict::<SkillError>(
+        http::check_instance_revision_conflict::<SkillError>(
             &snap.target.id,
             &snap.target.label,
             &snap.revision,
@@ -570,43 +588,28 @@ async fn clean_delete_instances(
     for (inst_id, label, res) in clean_results {
         match res {
             Ok(_) => cleaned.push(inst_id),
-            Err(err) => failed.push(failed_instance_item(inst_id, label, err.message.clone())),
+            Err(err) => failed.push(http::failed_instance_item(
+                inst_id,
+                label,
+                err.message.clone(),
+            )),
         }
     }
     (cleaned, failed)
 }
 
-async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(SkillError::new(403, "仅 Elves 本机可写端支持删除 Skill"));
-    }
+async fn handle_delete(
+    ctx: http::ExtensionRequestCtx,
+    payload: &Value,
+) -> Result<Response, SkillError> {
+    ctx.require_desktop_management("仅 Elves 本机可写端支持删除 Skill")?;
     let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
     validate_skill_id(id)?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_revs = parse_expected_instance_revisions(payload);
+    let expected_registry_rev = http::require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
+    let expected_instance_revs = http::parse_expected_instance_revisions(payload);
 
-    let _write_guard = skills_store().write_registry().await;
-    let authorization = state
-        .controller
-        .authorization(device, Some("skillsSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let live = load_live_state_for_write(&state).await?;
-    if live.rev != expected_registry_rev {
-        return Err(SkillError::revision_conflict(
-            None,
-            "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, live) =
+        acquire_skills_write_baseline(&ctx, expected_registry_rev).await?;
     let Some(delete_entry) = live.doc.skills.get(id) else {
         return Err(SkillError::new(404, "该 Skill 已不存在，请重新读取"));
     };
@@ -615,7 +618,7 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     let (to_clean, skipped_offline) = plan_delete_targets(id, &live, &expected_instance_revs)?;
 
     // 开始清理实例与源目录前先失效热缓存，避免窗口期内并发只读命中删前快照。
-    skills_store().invalidate(&state.controller.state_dir);
+    skills_store().invalidate(&ctx.state.controller.state_dir);
     let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
     let delete_hint = live.canonical_hint();
     let (cleaned, failed) = clean_delete_instances(
@@ -629,10 +632,10 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     .await;
 
     // 开始修改源目录与实例前先失效热缓存，避免多步写入窗口期内并发只读命中变更前快照。
-    skills_store().invalidate(&state.controller.state_dir);
+    skills_store().invalidate(&ctx.state.controller.state_dir);
     let id_for_rm = id.to_owned();
     if let Err(err) = registry::mutate_canonical_checked(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &live.canonical_root,
         &live.rev,
         &authorization,
@@ -641,23 +644,21 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     .await
     {
         if !cleaned.is_empty() {
-            notify_skills_mutated(&state, true).await;
+            notify_skills_mutated(&ctx.state, true).await;
         } else {
-            skills_store().invalidate(&state.controller.state_dir);
+            skills_store().invalidate(&ctx.state.controller.state_dir);
         }
         return Err(err);
     }
 
-    notify_skills_mutated(&state, true).await;
-
-    let (live_after, seq) = load_live_state(&state, false)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body_json = build_matrix_json(&live_after, seq, is_desktop, read_only);
-    body_json["syncReport"] = json!({
-        "synced": cleaned,
-        "skippedOffline": skipped_offline,
-        "failed": failed,
-    });
-    Ok(no_store(body_json))
+    finish_skills_mutation(
+        &ctx,
+        None,
+        Some(actions::SyncReport {
+            synced: cleaned,
+            skipped_offline,
+            failed,
+        }),
+    )
+    .await
 }

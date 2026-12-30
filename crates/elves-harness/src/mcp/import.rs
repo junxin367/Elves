@@ -3,27 +3,24 @@ use std::collections::{BTreeMap, HashSet};
 
 use axum::response::Response;
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::HarnessAuthorization;
-
+use crate::extension_store::actions::SyncReport;
 use crate::extension_store::find_import_source_snapshot;
 use crate::extension_store::http::{
     ExtensionImportHandler, ExtensionRequestCtx, check_instance_revision_conflict,
-    desktop_management_allowed, failed_instance_item, no_store, parse_expected_instance_revisions,
-    require_registry_revision,
+    failed_instance_item, parse_expected_instance_revisions, require_registry_revision,
 };
 
+use super::manage::{acquire_mcp_write_baseline, finish_mcp_mutation};
 use super::model::{
     self, McpError, McpServer, NativeInstanceSnapshot, RegistryDocument, validate_server_id,
 };
 use super::reconcile::{entry_drifted_from_registry, preflight_mcp_target_snapshot};
 use super::registry;
 use super::transport::write_instance_entry;
-use super::{
-    McpEndpoint, build_matrix_json, load_live_state, mcp_store, merge_missing_backend_extras,
-    notify_mcp_mutated, post_commit_read_error,
-};
+use super::{McpEndpoint, mcp_store, merge_missing_backend_extras};
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
 
@@ -204,18 +201,7 @@ async fn execute_import_sync_tasks(
 }
 
 async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(McpError::new(
-            403,
-            "仅 Elves 本机可写端支持从实例导入 MCP 服务",
-        ));
-    }
+    ctx.require_desktop_management("仅 Elves 本机可写端支持从实例导入 MCP 服务")?;
     let items = payload["items"]
         .as_array()
         .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SERVERS)
@@ -223,20 +209,8 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
-    let _write_guard = mcp_store().write_registry().await;
-    let authorization = state.controller.authorization(device, Some("mcpSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
-    if existing_rev != expected_registry_rev {
-        return Err(McpError::revision_conflict(
-            None,
-            "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
+        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
 
     let imported =
         collect_imported_servers(items, &existing_doc, &snapshots, &expected_instance_revs)?;
@@ -244,11 +218,11 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         plan_import_sync_tasks(&imported, &snapshots, &expected_instance_revs)?;
 
     // 开始提交导入与并发同步覆盖前先失效热缓存。
-    mcp_store().invalidate(&state.controller.state_dir);
+    mcp_store().invalidate(&ctx.state.controller.state_dir);
     let imported_count = imported.len();
     let imported_for_registry = imported.clone();
     registry::mutate_checked(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &existing_rev,
         &authorization,
         move |doc| {
@@ -260,27 +234,17 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )
     .await?;
 
-    let (synced_instances, failed_instances) =
+    let (synced, failed) =
         execute_import_sync_tasks(&imported, &snapshots, sync_tasks, &authorization).await;
 
-    notify_mcp_mutated(&state, true);
-
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body = build_matrix_json(
-        &doc_after,
-        &rev_after,
-        &snapshots_after,
-        seq,
-        is_desktop,
-        read_only,
-    );
-    body["importedCount"] = json!(imported_count);
-    body["syncReport"] = json!({
-        "synced": synced_instances,
-        "skippedOffline": skipped_offline,
-        "failed": failed_instances,
-    });
-    Ok(no_store(body))
+    finish_mcp_mutation(
+        &ctx,
+        Some(imported_count),
+        Some(SyncReport {
+            synced,
+            skipped_offline,
+            failed,
+        }),
+    )
+    .await
 }

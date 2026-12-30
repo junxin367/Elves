@@ -361,6 +361,7 @@ impl Claude {
                 native_history_head: String::new(),
                 spent_requests: BTreeMap::new(),
                 compaction_model_restore: None,
+                staged_batches: Vec::new(),
                 last_turn_outcome: Value::Null,
             };
             saved.conversations.insert(c.id.clone(), c);

@@ -4,17 +4,16 @@ use std::path::{Path, PathBuf};
 
 use axum::response::Response;
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::HarnessAuthorization;
-
 use crate::extension_store::find_import_source_snapshot;
 use crate::extension_store::http::{
-    ExtensionImportHandler, ExtensionRequestCtx, desktop_management_allowed, no_store,
-    require_registry_revision,
+    ExtensionImportHandler, ExtensionRequestCtx, require_registry_revision,
 };
 
 use super::frontmatter;
+use super::manage::{acquire_skills_write_baseline, finish_skills_mutation};
 use super::model::{
     self, SkillBundle, SkillError, SkillRegistryDocument, SkillTarget, validate_skill_id,
 };
@@ -23,10 +22,7 @@ use super::transport::{
     CanonicalScanHint, SkillSyncAction, export_instance_skill, refresh_instance_revision,
     write_instance_skill,
 };
-use super::{
-    LiveSkillsState, SkillsEndpoint, build_matrix_json, load_live_state, load_live_state_for_write,
-    notify_skills_mutated, post_commit_read_error, skills_store,
-};
+use super::{LiveSkillsState, SkillsEndpoint, skills_store};
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试";
 
@@ -248,40 +244,15 @@ async fn converge_imported_instances(
 }
 
 async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if !desktop_management_allowed(&state, &device, read_only) {
-        return Err(SkillError::new(
-            403,
-            "仅 Elves 本机可写端支持从实例导入 Skill",
-        ));
-    }
+    ctx.require_desktop_management("仅 Elves 本机可写端支持从实例导入 Skill")?;
     let items = payload["items"]
         .as_array()
         .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SKILLS)
         .ok_or_else(|| SkillError::new(400, "请选择至少 1 个待导入的 Skill"))?;
     let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
 
-    let _write_guard = skills_store().write_registry().await;
-    let authorization = state
-        .controller
-        .authorization(device, Some("skillsSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let live = load_live_state_for_write(&state).await?;
-    if live.rev != expected_registry_rev {
-        return Err(SkillError::revision_conflict(
-            None,
-            "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
-        ));
-    }
+    let (_write_guard, authorization, live) =
+        acquire_skills_write_baseline(&ctx, expected_registry_rev).await?;
 
     let export_jobs = collect_import_export_jobs(items, &live)?;
     let prepared = export_and_prepare_bundles(export_jobs).await?;
@@ -292,9 +263,9 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         .collect();
 
     // 开始落盘导入前先失效热缓存，避免多步写入窗口期内并发只读命中导入前快照。
-    skills_store().invalidate(&state.controller.state_dir);
+    skills_store().invalidate(&ctx.state.controller.state_dir);
     let doc_imported = write_imported_bundles_atomic(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &live,
         pairs_for_write,
         &authorization,
@@ -302,7 +273,7 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     .await?;
 
     converge_imported_instances(
-        &state.controller.state_dir,
+        &ctx.state.controller.state_dir,
         &live,
         &prepared,
         doc_imported,
@@ -310,12 +281,5 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )
     .await;
 
-    notify_skills_mutated(&state, true).await;
-
-    let (live_after, seq) = load_live_state(&state, false)
-        .await
-        .map_err(post_commit_read_error)?;
-    let mut body_json = build_matrix_json(&live_after, seq, is_desktop, read_only);
-    body_json["importedCount"] = json!(imported_count);
-    Ok(no_store(body_json))
+    finish_skills_mutation(&ctx, Some(imported_count), None).await
 }

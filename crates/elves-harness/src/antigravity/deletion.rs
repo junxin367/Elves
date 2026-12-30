@@ -1,5 +1,36 @@
 use super::*;
+use crate::input_files::{
+    StagedBatchKey, collect_active_map_staged_batches,
+    collect_referenced_staged_batches_from_value, collect_session_disk_staged_candidates,
+    list_deferred_staged_thread_ids, purge_deleted_session_staged_batches_with_opt_controller,
+    read_deferred_staged_entry_for_thread, record_deferred_staged_batches_with_affected,
+    remove_deferred_staged_batches, remove_non_link_file_in_dir,
+    session_store_has_any_rows_for_ids,
+};
 use crate::session_deletion::{self as permanent, Record};
+
+fn collect_agy_conversation_memory_batches(
+    state_dir: &Path,
+    c: &Conversation,
+    out: &mut HashSet<StagedBatchKey>,
+) {
+    // 严格使用 `loaded_arc()` 只读已加载轮次，绝不调用 `c.turns.iter()` 唤醒冷会话 `TurnSlot`。
+    if let Some(turns) = c.turns.loaded_arc() {
+        for turn in turns.iter() {
+            collect_referenced_staged_batches_from_value(state_dir, turn.as_ref(), out);
+        }
+    }
+    for message in &c.remote_queue.messages {
+        collect_referenced_staged_batches_from_value(state_dir, &message.payload, out);
+    }
+    for edit in c.remote_queue.edits.values() {
+        collect_referenced_staged_batches_from_value(state_dir, &edit.original.payload, out);
+        collect_referenced_staged_batches_from_value(state_dir, &edit.result, out);
+    }
+    for pending in c.pending_steering_records.values() {
+        collect_referenced_staged_batches_from_value(state_dir, &pending.payload, out);
+    }
+}
 
 #[cfg(test)]
 fn test_discover_lock_waiters()
@@ -92,6 +123,278 @@ impl DeletionSideSnapshot {
 }
 
 impl Antigravity {
+    /// 只读采集当前所有存活 Antigravity 会话在内存中的暂存批次引用，并返回所有已删除会话 ID 集合；
+    /// 全程使用无锁发布快照与 `loaded_arc()`，绝不唤醒冷会话 `TurnSlot`。
+    pub(crate) fn collect_active_staged_batches(
+        &self,
+        excluded_ids: &HashSet<String>,
+        out: &mut HashSet<StagedBatchKey>,
+    ) -> HashSet<String> {
+        let snap = self.saved.read_snapshot();
+        collect_active_map_staged_batches(
+            snap.conversations.iter(),
+            excluded_ids,
+            |conv| conv.deleted,
+            |conv, acc| collect_agy_conversation_memory_batches(&self.directory, conv, acc),
+            out,
+        )
+    }
+
+    /// 返回当前仍处于路线 2 `state == "deferred"`（原生 `.db` 尚未删盘）的会话 ID 集合，
+    /// 供 `collect_retained_staged_batches` 精确区分活跃延迟记录与已完成删盘的待补清侧表条目。
+    pub(crate) fn active_deferred_deletion_thread_ids(&self) -> HashSet<String> {
+        self.deletions
+            .deferred_records()
+            .into_iter()
+            .map(|record| record.thread_id)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_cache_loaded_sessions_for_test(&self) -> usize {
+        self.turn_cache.stats().loaded_sessions
+    }
+
+    async fn collect_candidates_for_ids(
+        &self,
+        ids: &[String],
+        mut candidates: HashSet<StagedBatchKey>,
+    ) -> Result<HashSet<StagedBatchKey>, &'static str> {
+        let disk_found =
+            collect_session_disk_staged_candidates(self.directory.clone(), TURNS_DIR, ids).await?;
+        candidates.extend(disk_found);
+        Ok(candidates)
+    }
+
+    /// 合并延迟表内待擦除批次与受影响 ID、执行跨会话引用保护擦除并在成功后移除延迟表条目（路线 1 与路线 2 共用）。
+    /// 返回 `true` 表示本次擦除与延迟表清理均成功完成（无需继续重试）。
+    async fn purge_and_clear_deferred_staged(
+        &self,
+        thread_id: &str,
+        ids: &[String],
+        mut candidates: HashSet<StagedBatchKey>,
+        require_deferred_read: bool,
+    ) -> bool {
+        let mut all_ids_set: HashSet<String> = ids.iter().cloned().collect();
+        all_ids_set.insert(thread_id.to_owned());
+        let state_dir = self.directory.clone();
+        let tid_read = thread_id.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            read_deferred_staged_entry_for_thread(&state_dir, &tid_read)
+        })
+        .await
+        {
+            Ok(Ok(entry)) => {
+                all_ids_set.extend(entry.affected_ids);
+                candidates.extend(entry.batches);
+            }
+            _ if require_deferred_read => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.staged_purge_skipped",
+                    json!({ "backend": "antigravity", "code": "deferred_state_unreadable" }),
+                );
+                return false;
+            }
+            _ => {}
+        }
+        let all_ids: Vec<String> = all_ids_set.into_iter().collect();
+        let purged = purge_deleted_session_staged_batches_with_opt_controller(
+            self.controller.get().and_then(Weak::upgrade),
+            &self.directory,
+            &all_ids,
+            Some(thread_id),
+            &candidates,
+            |excluded, out| self.collect_active_staged_batches(excluded, out),
+        )
+        .await;
+        match purged {
+            Ok(_) => {
+                let state_dir = self.directory.clone();
+                let tid_rm = thread_id.to_owned();
+                let removed = tokio::task::spawn_blocking(move || {
+                    remove_deferred_staged_batches(&state_dir, &tid_rm)
+                })
+                .await
+                .is_ok_and(|res| res.is_ok());
+                if !removed {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "harness.staged_purge_skipped",
+                        json!({ "backend": "antigravity", "code": "deferred_state_remove_failed" }),
+                    );
+                }
+                removed
+            }
+            Err(code) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.staged_purge_skipped",
+                    json!({ "backend": "antigravity", "code": code }),
+                );
+                false
+            }
+        }
+    }
+
+    /// 路线 2 延迟删盘完成时读取进入 `deferred` 前持久化的待清理暂存批次并执行跨会话共享保护物理擦除。
+    async fn finalize_deferred_staged_purge(&self, record: &Record) -> bool {
+        let mut ids = record.thread_ids.clone();
+        if !ids.contains(&record.thread_id) {
+            ids.push(record.thread_id.clone());
+        }
+        self.purge_and_clear_deferred_staged(&record.thread_id, &ids, HashSet::new(), true)
+            .await
+    }
+
+    /// 单一真源判定 Antigravity 会话是否仍存在待清本地状态（零唤醒冷 `TurnSlot`、零 `view_pin`），
+    /// 同时供 `clean_local` 与 `is_local_cleanup_complete_for_record` 复用，杜绝两处门禁口径漂移。
+    /// 注意：`antigravity/mod.rs` 重启遍历所有会话时会统一把 `compaction` 置为 `{"state":"idle"}`，
+    /// 因此 `Null` 与默认空闲态 `{"state":"idle"}` 均视为无待清活跃压缩，避免重启后永久阻塞 `retry_stale_deferred_staged_batches`。
+    fn conversation_needs_local_cleanup(c: &Conversation) -> bool {
+        let has_active_compaction = !c.compaction.is_null()
+            && c.compaction.as_object().is_none_or(|map| {
+                !(map.len() == 1 && map.get("state").and_then(Value::as_str) == Some("idle"))
+            });
+        !c.deleted
+            || c.turns.loaded_arc().is_some_and(|t| !t.is_empty())
+            || !c.superseded_native_ids.is_empty()
+            || c.rewound_transcript_len.is_some()
+            || !c.remote_queue.messages.is_empty()
+            || !c.remote_queue.edits.is_empty()
+            || !c.pending_steering_records.is_empty()
+            || !c.goal.is_null()
+            || c.active_turn_id.is_some()
+            || has_active_compaction
+            || c.side.as_ref().is_some_and(|s| !s.closed)
+    }
+
+    /// 核实指定删除记录的本地内存、旧侧文件与 `session-store.db` 均已全部清理完成（零唤醒冷会话 `TurnSlot`），
+    /// 供 `retry_stale_deferred_staged_batches` 严守 `local_cleaned` 门禁。
+    async fn is_local_cleanup_complete_for_record(
+        &self,
+        record: &Record,
+        all_ids: &HashSet<String>,
+    ) -> bool {
+        // 存储进入失败保护态时严禁误判本地已清净并强推终态。
+        if self.is_storage_failed() {
+            return false;
+        }
+        let snap = self.saved.read_snapshot();
+        for c in snap.conversations.values() {
+            if c.config.instance_id() != record.instance_id {
+                continue;
+            }
+            let matches = all_ids.contains(&c.id)
+                || c.side_parent_id() == Some(record.thread_id.as_str())
+                || record.native_ids.contains(&c.native_id)
+                || c.superseded_native_ids
+                    .iter()
+                    .any(|old_id| record.native_ids.contains(old_id));
+            if !matches {
+                continue;
+            }
+            if Self::conversation_needs_local_cleanup(c) {
+                return false;
+            }
+        }
+        drop(snap);
+        let state_dir = self.directory.clone();
+        let legacy_dir = self.directory.join(TURNS_DIR);
+        let check_ids: Vec<String> = all_ids.iter().cloned().collect();
+        let non_subagent_ids: Vec<String> = all_ids
+            .iter()
+            .filter(|id| !Self::is_subagent_id(id))
+            .cloned()
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            // 与 `remove_non_link_file_in_dir` 同口径：先核验父目录 `antigravity-session-turns` 本身非链接且为目录，
+            // 防止父目录被换成符号链接/Junction 且目标下无 `{id}.json` 时绕过门禁误推进为 cleaned。
+            match std::fs::symlink_metadata(&legacy_dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if !elves_core::is_link_metadata(&meta) && meta.is_dir() => {
+                    for id in &check_ids {
+                        let path = legacy_dir.join(format!("{id}.json"));
+                        match std::fs::symlink_metadata(&path) {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+            // OPT-058 第 2 轮 MUST-2：核实 `session-store.db` 中已无任何残留行，防止 `persist_locked`
+            // 仅写完 `harness.db` 就崩溃/失败时提前推进为 `cleaned`。
+            if !non_subagent_ids.is_empty()
+                && !matches!(
+                    session_store_has_any_rows_for_ids(&state_dir, &non_subagent_ids),
+                    Ok(false)
+                )
+            {
+                return false;
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// 补清因暂态数据源故障未能即时清理的延迟侧表条目（OPT-058 MUST-4 / 第 2 轮 MUST-2）：
+    /// 仅当持 `deletions.serial`、`self.deletions.get(&tid)` 明确存在且状态为 `"deleted"` 或 `"cleaned"`，
+    /// 且本地存档、旧侧文件与 `session-store.db` 均已确认清空时才允许执行擦除并推进为 `"cleaned"`。
+    async fn retry_stale_deferred_staged_batches(&self) {
+        let state_dir = self.directory.clone();
+        let Ok(Ok(thread_ids)) =
+            tokio::task::spawn_blocking(move || list_deferred_staged_thread_ids(&state_dir)).await
+        else {
+            return;
+        };
+        if thread_ids.is_empty() {
+            return;
+        }
+        for tid in thread_ids {
+            if !self.is_accepting() {
+                break;
+            }
+            // 先获取 `deletions.serial`（遵循 `lifecycle_gate -> deletions.serial` 锁序），
+            // 避免先删侧表后因锁忙漏推进 `state = "cleaned"`。
+            let Ok(_serial) = self.deletions.serial.try_lock() else {
+                break;
+            };
+            let Some(record) = self.deletions.get(&tid) else {
+                continue;
+            };
+            if !matches!(record.state.as_str(), "deleted" | "cleaned") {
+                continue;
+            }
+            let state_dir = self.directory.clone();
+            let tid_read = tid.clone();
+            let Ok(Ok(entry)) = tokio::task::spawn_blocking(move || {
+                read_deferred_staged_entry_for_thread(&state_dir, &tid_read)
+            })
+            .await
+            else {
+                continue;
+            };
+            let mut all_ids: HashSet<String> = record.thread_ids.iter().cloned().collect();
+            all_ids.insert(tid.clone());
+            all_ids.extend(entry.affected_ids);
+            if !self
+                .is_local_cleanup_complete_for_record(&record, &all_ids)
+                .await
+            {
+                continue;
+            }
+            let ids_vec: Vec<String> = all_ids.into_iter().collect();
+            if self
+                .purge_and_clear_deferred_staged(&tid, &ids_vec, HashSet::new(), true)
+                .await
+                && let Some(mut rec) = self.deletions.get(&tid)
+                && rec.state == "deleted"
+            {
+                rec.state = "cleaned".into();
+                let _ = self.deletions.save_async(rec).await;
+            }
+        }
+    }
+
     pub(super) async fn check_permanent_deletion(&self, id: &str) -> anyhow::Result<()> {
         let saved = self.saved.lock().await;
         let c = saved
@@ -901,6 +1204,7 @@ impl Antigravity {
         };
         let pending = self.deletions.deferred_records();
         if pending.is_empty() {
+            self.retry_stale_deferred_staged_batches().await;
             return 0;
         }
         let mut completed = 0usize;
@@ -1130,10 +1434,17 @@ impl Antigravity {
                 .map(|ts| now_ms().saturating_sub(ts))
                 .unwrap_or(0);
             let local_cleaned = <Self as permanent::Backend>::clean_local(self, &latest).await;
-            latest.state = if local_cleaned {
+            // 路线 2 原生删盘已确认完成：取出进入 deferred 前记录的待擦除暂存批次，核对跨会话引用后物理擦除并驱逐缓存；
+            // 若暂存擦除遇暂态故障，保持 `state = "deleted"` 并在后续补扫重试清理，绝不提前标记 `cleaned` 钉死侧表。
+            let staged_cleaned = if local_cleaned {
+                self.finalize_deferred_staged_purge(&latest).await
+            } else {
+                false
+            };
+            latest.state = if local_cleaned && staged_cleaned {
                 "cleaned".into()
             } else {
-                // 本地缓存/turns 清理失败时降级为 deleted 而非 cleaned，保留原回执继续对账补清。
+                // 本地缓存/turns 或暂存擦除失败时降级为 deleted 而非 cleaned，保留原回执与延迟补扫继续补清。
                 "deleted".into()
             };
             latest.plan = Value::Null;
@@ -1147,10 +1458,12 @@ impl Antigravity {
                         "nativeIdCount": latest.native_ids.len(),
                         "deferredMs": deferred_ms,
                         "localCleaned": local_cleaned,
+                        "stagedCleaned": staged_cleaned,
                     }),
                 );
             }
         }
+        self.retry_stale_deferred_staged_batches().await;
         completed
     }
 
@@ -1211,6 +1524,7 @@ impl permanent::Backend for Antigravity {
             .filter(|c| {
                 c.config.instance_id() == record.instance_id
                     && (c.id == record.thread_id
+                        || record.thread_ids.contains(&c.id)
                         || c.side_parent_id() == Some(record.thread_id.as_str())
                         || record.native_ids.contains(&c.native_id)
                         || c.superseded_native_ids
@@ -1219,6 +1533,44 @@ impl permanent::Backend for Antigravity {
             })
             .map(|c| c.id.clone())
             .collect();
+        // 在清空本地正文与队列之前提取内存与磁盘待擦除暂存批次（冷会话只读 SQLite / 旧侧文件，绝不唤醒 TurnSlot）。
+        let mut memory_candidates = HashSet::new();
+        for id in &ids {
+            if let Some(conv) = saved.conversations.get(id) {
+                collect_agy_conversation_memory_batches(
+                    &self.directory,
+                    conv,
+                    &mut memory_candidates,
+                );
+            }
+        }
+        let Ok(candidates) = self
+            .collect_candidates_for_ids(&ids, memory_candidates)
+            .await
+        else {
+            return false;
+        };
+        // OPT-058 MUST-4：路线 1 与路线 2 均必须在修改 `saved` / 清空 `session-store.db` 前先将非空候选批次
+        // 原子持久化至 `deferred-staged-batches.json`；写侧表失败立即返回 false 中止，绝不先清空正文。
+        if !candidates.is_empty() {
+            let state_dir = self.directory.clone();
+            let thread_id = record.thread_id.clone();
+            let affected_ids = ids.clone();
+            let to_record = candidates.clone();
+            if tokio::task::spawn_blocking(move || {
+                record_deferred_staged_batches_with_affected(
+                    &state_dir,
+                    &thread_id,
+                    &affected_ids,
+                    &to_record,
+                )
+            })
+            .await
+            .map_or(true, |res| res.is_err())
+            {
+                return false;
+            }
+        }
         let mut closed_sides_by_parent: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         let mut newly_deleted_ids: Vec<String> = Vec::new();
@@ -1226,16 +1578,8 @@ impl permanent::Backend for Antigravity {
         for id in &ids {
             let c = saved.conversations.get_mut(id).unwrap();
             let was_deleted = c.deleted;
-            let needs_mutation = !was_deleted
-                || !c.turns.is_empty()
-                || !c.superseded_native_ids.is_empty()
-                || c.rewound_transcript_len.is_some()
-                || !c.remote_queue.messages.is_empty()
-                || !c.remote_queue.edits.is_empty()
-                || !c.goal.is_null()
-                || c.active_turn_id.is_some()
-                || !c.compaction.is_null()
-                || c.side.as_ref().is_some_and(|s| !s.closed);
+            // OPT-058 MUST-5：复用单一真源 `conversation_needs_local_cleanup`（严禁调用 `c.turns.is_empty()`）。
+            let needs_mutation = Self::conversation_needs_local_cleanup(c);
             if !needs_mutation {
                 continue;
             }
@@ -1262,28 +1606,60 @@ impl permanent::Backend for Antigravity {
             c.superseded_native_ids.clear();
             c.rewound_transcript_len = None;
             c.remote_queue = queue::AntigravityQueue::default();
+            c.pending_steering_records.clear();
             c.goal = Value::Null;
             c.active_turn_id = None;
             c.compaction = Value::Null;
         }
+        let mut partial = false;
         // 幂等优化：路线 2 延迟补删完成时二次调用 clean_local，若内存与存档均已清理完毕，跳过冗余整库写盘与重复广播。
-        let mut partial = if mutated_saved {
-            self.persist_locked(&mut saved, None).await.is_err()
-        } else {
-            false
-        };
+        if mutated_saved && self.persist_locked(&mut saved, None).await.is_err() {
+            partial = true;
+        }
         drop(saved);
+        // OPT-058 第 2 轮 MUST-2：当 `harness.db` 已落盘 `deleted = true`（`mutated_saved == false`）但上次
+        // `commit_post_meta_deletes_sync` 失败或崩溃导致 `session-store.db` 仍残留历史行时，显式幂等补删。
+        if !partial && !mutated_saved {
+            if self.is_storage_failed() {
+                partial = true;
+            } else {
+                let mut non_subagent_set: HashSet<String> = ids
+                    .iter()
+                    .chain(record.thread_ids.iter())
+                    .chain(std::iter::once(&record.thread_id))
+                    .filter(|id| !Self::is_subagent_id(id))
+                    .cloned()
+                    .collect();
+                let non_subagent_ids: Vec<String> = non_subagent_set.drain().collect();
+                if !non_subagent_ids.is_empty() {
+                    let state_dir = self.directory.clone();
+                    let check_ids = non_subagent_ids.clone();
+                    let needs_sqlite_delete = tokio::task::spawn_blocking(move || {
+                        session_store_has_any_rows_for_ids(&state_dir, &check_ids)
+                    })
+                    .await
+                    .map_or(true, |res| !matches!(res, Ok(false)));
+                    if needs_sqlite_delete
+                        && self
+                            .session_store
+                            .commit_post_meta_deletes_sync(non_subagent_ids)
+                            .await
+                            .is_err()
+                    {
+                        partial = true;
+                    }
+                }
+            }
+        }
+        let legacy_dir = self.directory.join(TURNS_DIR);
         for id in &ids {
             // ARCH-R21（D7-A）：仅在 `harness.db` 元数据确认落盘删除成功后才移除旧侧文件，
             // 防止元数据写入失败时提前销毁冷会话仅存的历史正文。
-            if !partial {
-                match std::fs::remove_file(
-                    self.directory.join(TURNS_DIR).join(format!("{id}.json")),
-                ) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => partial = true,
-                }
+            if !partial
+                && remove_non_link_file_in_dir(&legacy_dir, &legacy_dir.join(format!("{id}.json")))
+                    .is_err()
+            {
+                partial = true;
             }
             let removed_rt = {
                 let mut runtimes = self.runtimes.lock().await;
@@ -1335,6 +1711,16 @@ impl permanent::Backend for Antigravity {
         }
         for id in &newly_deleted_ids {
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
+        }
+        // 路线 1 立即删除或 reconcile 确认删盘完成（state != "deferred"）时，立即物理擦除无共享引用的暂存批次并驱逐缓存；
+        // 仅当擦除与侧表移除均成功时才返回 true，否则保持 state = "deleted" 留待 reconcile 重试。
+        if !partial
+            && record.state != "deferred"
+            && !self
+                .purge_and_clear_deferred_staged(&record.thread_id, &ids, candidates, true)
+                .await
+        {
+            partial = true;
         }
         !partial
     }
@@ -2133,5 +2519,599 @@ mod tests {
             "409 拒绝后新侧边 .db 不得成为孤儿或被误删"
         );
         assert!(!fx.service.saved.read_snapshot().conversations[&tid_side].deleted);
+    }
+
+    #[tokio::test]
+    async fn deferred_deletion_purges_staged_attachments_only_after_sweep_completes() {
+        let (_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let controller = auth.controller.clone();
+        let service = controller.engines.antigravity().clone();
+
+        let gemini_dir = tempfile::tempdir().unwrap();
+        let gemini_root = gemini_dir.path().join(".gemini");
+        let nid_del = uuid::Uuid::new_v4().to_string();
+        let nid_busy = uuid::Uuid::new_v4().to_string();
+        seed_local_agy_store(&gemini_root, &[nid_del.as_str(), nid_busy.as_str()]);
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        let state_dir = service.directory.clone();
+        let png = crate::tests::encode_solid_rgb_png(64, 64);
+        let (_batch_key, batch_dir, img_path) = crate::input_files::stage_file_batch_for_test(
+            &state_dir,
+            "agy-deferred-dev",
+            "agy-deferred-seed.png",
+            &png,
+        );
+        let reg_id = controller
+            .workspace
+            .register_image_for_test(img_path.clone());
+        controller.workspace.store_staged_image_preview(
+            [0x55u8; 32],
+            img_path.clone(),
+            Some(crate::LoadedImage {
+                bytes: vec![5, 4, 3],
+                mime: "image/webp",
+            }),
+        );
+
+        service
+            .test_create_conversation_and_save(
+                "antigravity-audit",
+                &uuid::Uuid::new_v4().to_string(),
+                "audit-template",
+                json!({"id":"t-audit","status":"completed","items":[]}),
+            )
+            .await
+            .unwrap();
+        let db_del = gemini_root
+            .join("antigravity-cli")
+            .join("conversations")
+            .join(format!("{nid_del}.db"));
+        let host = spawn_db_holding_shared_host(
+            &db_del,
+            &service,
+            "e:\\deferred-staged-proj",
+            &[(&nid_del, false), (&nid_busy, true)],
+        )
+        .await;
+        let tid_del = format!("antigravity-{nid_del}");
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut(&tid_del).unwrap();
+            conv.turns.set(vec![json!({
+                "id": "turn-agy-staged",
+                "status": "completed",
+                "items": [{
+                    "id": "u-agy-staged",
+                    "type": "userMessage",
+                    "content": [{ "type": "localImage", "path": img_path.to_string_lossy() }]
+                }]
+            })]);
+            service
+                .persist_locked(&mut saved, Some(&tid_del))
+                .await
+                .unwrap();
+        }
+
+        // 1) 进入路线 2 deferred 时原生 .db 尚未删除，暂存批次与内存缓存不得提前删除。
+        let conv_del = service.conversation(&tid_del).await.unwrap();
+        let res = service
+            .delete_permanently(
+                &conv_del,
+                &json!({"threadId": tid_del, "permanent": true}),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["deferredNativeCleanup"], true);
+        assert!(
+            batch_dir.exists(),
+            "路线 2 尚未完成原生补删前不得提前删除暂存批次"
+        );
+        assert!(controller.workspace.registered_image(&reg_id).is_some());
+
+        // 2) 同宿主忙会话退出后先注入暂态数据源故障：原生删盘完成后不得提前标记 cleaned，且保留待补清侧表。
+        service.acp_pool.detach_session(&host, &nid_busy);
+        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
+        let sched_path = state_dir.join("harness-scheduled-messages.json");
+        std::fs::write(&sched_path, b"{corrupt-transient").unwrap();
+        let swept = service.sweep_deferred_deletions().await;
+        assert_eq!(swept, 1);
+        assert_eq!(
+            service.deletions.get(&tid_del).unwrap().state,
+            "deleted",
+            "暂存擦除遇暂态故障时必须保持 deleted 而非提前标 cleaned 钉死侧表"
+        );
+        assert!(batch_dir.exists(), "暂态故障保守中止时批次仍保留在盘面");
+
+        // 3) 暂态故障恢复后下轮补扫自动重试补清：物理擦除批次、驱逐 ImageRegistry 与 PreviewCache、清理侧表并推进为 cleaned。
+        let _ = std::fs::remove_file(&sched_path);
+        let _ = service.sweep_deferred_deletions().await;
+        assert_eq!(
+            service.deletions.get(&tid_del).unwrap().state,
+            "cleaned",
+            "暂态故障恢复后重试补清必须将记录推进为 cleaned"
+        );
+        assert!(
+            !batch_dir.exists(),
+            "AGY 路线 2 延迟补删完成后必须同步物理擦除关联暂存批次"
+        );
+        assert!(
+            controller.workspace.registered_image(&reg_id).is_none(),
+            "AGY 路线 2 延迟补删完成后必须驱逐 ImageRegistry"
+        );
+        assert_eq!(
+            controller.workspace.image_preview_stats_for_test().0,
+            0,
+            "AGY 路线 2 延迟补删完成后必须驱逐 PreviewCache"
+        );
+        assert!(
+            crate::input_files::list_deferred_staged_thread_ids(&state_dir)
+                .unwrap()
+                .is_empty(),
+            "延迟擦除完成后 deferred-staged-batches.json 侧表必须清空"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_local_reentry_on_cold_deleted_session_keeps_turn_cache_cold_and_clears_steering()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let nid = uuid::Uuid::new_v4().to_string();
+        let tid = format!("antigravity-{nid}");
+        {
+            let controller = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+            let agy = controller.engines.antigravity();
+            agy.test_create_conversation_and_save(
+                &tid,
+                &nid,
+                "cold-reentry",
+                json!({"id":"t1","status":"completed","items":[]}),
+            )
+            .await
+            .unwrap();
+            let mut saved = agy.saved.lock().await;
+            let conv = saved.conversations.get_mut(&tid).unwrap();
+            conv.deleted = true;
+            conv.pending_steering_records.insert(
+                "steer-1".into(),
+                super::conversation::PendingSteeringRecord {
+                    item_id: "steer-item-1".into(),
+                    turn_id: "turn-1".into(),
+                    message_id: "steer-1".into(),
+                    payload: json!({"prompt":"残留引导"}),
+                    compact: false,
+                    queued_created_at: 1,
+                    dispatched_at_ms: 2,
+                    before_ids: Vec::new(),
+                    after_ids: Vec::new(),
+                    direct: true,
+                    expected_text: Some("残留引导".into()),
+                    media_count: 0,
+                    injected_side_boundary: false,
+                },
+            );
+            agy.persist_locked(&mut saved, None).await.unwrap();
+        }
+        // 重启后 conv 为已删冷会话（未加载 TurnSlot 且残留 pending_steering_records）。
+        let restarted = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let agy = restarted.engines.antigravity();
+        assert_eq!(agy.turn_cache_loaded_sessions_for_test(), 0);
+        let rec = Record {
+            thread_id: tid.clone(),
+            instance_id: crate::instances::id("antigravity", "", ""),
+            thread_ids: vec![tid.clone()],
+            native_ids: vec![nid.clone()],
+            device_id: "dev".into(),
+            request_id: Some("req-cold-reentry".into()),
+            state: "deleted".into(),
+            plan: Value::Null,
+            environment: json!({"distribution":"","user":"","executable":"C:/bin/agy.exe"}),
+            payload_hash: "0".repeat(64),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: vec![nid],
+            deferred_step_counts: std::collections::BTreeMap::new(),
+        };
+        assert!(<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await);
+        assert_eq!(
+            agy.turn_cache_loaded_sessions_for_test(),
+            0,
+            "重入 clean_local 不得唤醒已删冷会话 TurnSlot"
+        );
+        let snap = agy.saved.read_snapshot();
+        let conv = snap.conversations.get(&tid).unwrap();
+        assert!(
+            !conv.turns.has_pinned_view(),
+            "重入 clean_local 不得在冷会话上驻留 view_pin"
+        );
+        assert!(
+            conv.pending_steering_records.is_empty(),
+            "clean_local 必须同步清空残留 pending_steering_records"
+        );
+        drop(snap);
+
+        // 模拟真实路线 2 延迟补删：首次 clean_local 已将 compaction 置 Null 并提交后，
+        // 经 LRU 驱逐变为冷 TurnSlot；延迟补删完成再次幂等重入 clean_local 时，
+        // 若误用 `!c.turns.is_empty()` 会同步读盘唤醒冷槽并在权威存档上永久驻留 view_pin。
+        let _ = agy.turn_cache().evict_idle_to_budget(0);
+        assert_eq!(agy.turn_cache_loaded_sessions_for_test(), 0);
+        assert!(<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await);
+        assert_eq!(
+            agy.turn_cache_loaded_sessions_for_test(),
+            0,
+            "纯已删冷会话幂等重入 clean_local 绝不得唤醒 TurnSlot"
+        );
+        {
+            let saved_guard = agy.saved.lock().await;
+            let conv_live = saved_guard.conversations.get(&tid).unwrap();
+            assert!(
+                !conv_live.turns.has_pinned_view(),
+                "纯已删冷会话幂等重入 clean_local 绝不得在权威存档驻留 view_pin"
+            );
+        }
+
+        // 同时验证重启后自然冷槽状态（antigravity/mod.rs 会将 compaction 置为 {"state":"idle"}）
+        // 直接重入 clean_local 同样零唤醒、零 view_pin，不会误判 needs_mutation。
+        let restarted_again = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let agy2 = restarted_again.engines.antigravity();
+        assert_eq!(agy2.turn_cache_loaded_sessions_for_test(), 0);
+        assert!(<Antigravity as permanent::Backend>::clean_local(agy2.as_ref(), &rec).await);
+        assert_eq!(
+            agy2.turn_cache_loaded_sessions_for_test(),
+            0,
+            "重启后纯已删冷会话重入 clean_local 绝不得唤醒 TurnSlot"
+        );
+        {
+            let saved_guard = agy2.saved.lock().await;
+            let conv2 = saved_guard.conversations.get(&tid).unwrap();
+            assert!(
+                !conv2.turns.has_pinned_view(),
+                "重启后纯已删冷会话重入 clean_local 绝不得驻留 view_pin"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_local_sidecar_failure_aborts_and_route1_purge_failure_recovers_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let agy = controller.engines.antigravity().clone();
+        let png = crate::tests::encode_solid_rgb_png(16, 16);
+        let (_, batch_dir, img_path) =
+            crate::input_files::stage_file_batch_for_test(dir.path(), "agy-r1-dev", "r1.png", &png);
+        let nid = uuid::Uuid::new_v4().to_string();
+        let tid = format!("antigravity-{nid}");
+        agy.test_create_conversation_and_save(
+            &tid,
+            &nid,
+            "agy-r1-retry",
+            json!({
+                "id": "t-r1",
+                "status": "completed",
+                "items": [{
+                    "id": "u-r1",
+                    "type": "userMessage",
+                    "content": [{ "type": "localImage", "path": img_path.to_string_lossy() }]
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+        let rec = Record {
+            thread_id: tid.clone(),
+            instance_id: crate::instances::id("antigravity", "", ""),
+            thread_ids: vec![tid.clone()],
+            native_ids: vec![nid.clone()],
+            device_id: "dev".into(),
+            request_id: Some("req-r1-retry".into()),
+            state: "deleted".into(),
+            plan: Value::Null,
+            environment: json!({"distribution":"","user":"","executable":"C:/bin/agy.exe"}),
+            payload_hash: "0".repeat(64),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: vec![nid],
+            deferred_step_counts: std::collections::BTreeMap::new(),
+        };
+
+        // 0) 磁盘候选提取阶段遇定时消息损坏：绝不得吞错返回空候选，须中止且保留会话正文。
+        let sched_path = dir.path().join("harness-scheduled-messages.json");
+        std::fs::write(&sched_path, b"{bad").unwrap();
+        assert!(
+            !<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await,
+            "磁盘候选读取失败时 clean_local 必须中止返回 false"
+        );
+        assert!(
+            !agy.saved.read_snapshot().conversations[&tid].deleted,
+            "磁盘候选读取失败绝不得提前清空正文"
+        );
+        std::fs::remove_file(&sched_path).unwrap();
+
+        // 1) 将 deferred-staged-batches.json 占为目录模拟侧表写入失败：clean_local 必须立即返回 false 且不得清空正文。
+        let sidecar_path = dir.path().join("deferred-staged-batches.json");
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        assert!(
+            !<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await,
+            "写待擦除侧表失败时 clean_local 必须返回 false"
+        );
+        assert!(
+            !agy.saved.read_snapshot().conversations[&tid].deleted,
+            "写侧表失败不得提前将本地会话标为 deleted 或清空正文"
+        );
+        assert!(batch_dir.exists());
+        std::fs::remove_dir(&sidecar_path).unwrap();
+
+        // 2) 放开侧表写入，但注入无关 Claude 旧目录损坏使首次 purge 失败（候选已成功写入侧表且本地已清）：
+        //    clean_local 须返回 false 留待重试；故障解除后二次调用 clean_local 必须从侧表读回批次并彻底擦除。
+        let claude_turns_blocker = dir.path().join("claude-session-turns");
+        std::fs::write(&claude_turns_blocker, b"not-a-dir").unwrap();
+        assert!(
+            !<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await,
+            "路线 1 暂态 purge 失败时 clean_local 必须返回 false 保持 state=deleted"
+        );
+        assert!(agy.saved.read_snapshot().conversations[&tid].deleted);
+        assert!(sidecar_path.is_file(), "purge 失败后延迟侧表必须保留");
+        assert!(batch_dir.exists());
+        std::fs::remove_file(&claude_turns_blocker).unwrap();
+        assert!(
+            <Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await,
+            "故障解除后 reconcile 重试 clean_local 必须成功擦除并清理侧表"
+        );
+        assert!(!batch_dir.exists(), "重试后暂存批次必须物理擦除");
+        assert!(!sidecar_path.exists(), "擦除成功后延迟侧表必须移除");
+    }
+
+    #[tokio::test]
+    async fn sweep_deferred_does_not_promote_to_cleaned_when_clean_local_fails() {
+        let (_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let controller = auth.controller.clone();
+        let service = controller.engines.antigravity().clone();
+        let gemini_dir = tempfile::tempdir().unwrap();
+        let gemini_root = gemini_dir.path().join(".gemini");
+        let nid_del = uuid::Uuid::new_v4().to_string();
+        let nid_busy = uuid::Uuid::new_v4().to_string();
+        seed_local_agy_store(&gemini_root, &[nid_del.as_str(), nid_busy.as_str()]);
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        let state_dir = service.directory.clone();
+        let png = crate::tests::encode_solid_rgb_png(32, 32);
+        let (_, batch_dir, img_path) = crate::input_files::stage_file_batch_for_test(
+            &state_dir,
+            "agy-guard-dev",
+            "guard.png",
+            &png,
+        );
+        service
+            .test_create_conversation_and_save(
+                "antigravity-audit",
+                &uuid::Uuid::new_v4().to_string(),
+                "audit-template",
+                json!({"id":"t-audit","status":"completed","items":[]}),
+            )
+            .await
+            .unwrap();
+        let db_del = gemini_root
+            .join("antigravity-cli")
+            .join("conversations")
+            .join(format!("{nid_del}.db"));
+        let host = spawn_db_holding_shared_host(
+            &db_del,
+            &service,
+            "e:\\deferred-guard-proj",
+            &[(&nid_del, false), (&nid_busy, true)],
+        )
+        .await;
+        let tid_del = format!("antigravity-{nid_del}");
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut(&tid_del).unwrap();
+            conv.turns.set(vec![json!({
+                "id": "turn-guard",
+                "status": "completed",
+                "items": [{
+                    "id": "u-guard",
+                    "type": "userMessage",
+                    "content": [{ "type": "localImage", "path": img_path.to_string_lossy() }]
+                }]
+            })]);
+            service
+                .persist_locked(&mut saved, Some(&tid_del))
+                .await
+                .unwrap();
+        }
+        let conv_del = service.conversation(&tid_del).await.unwrap();
+        let res = service
+            .delete_permanently(
+                &conv_del,
+                &json!({"threadId": tid_del, "permanent": true}),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["deferredNativeCleanup"], true);
+        service.acp_pool.detach_session(&host, &nid_busy);
+        wait_host_exited(&host, "Draining 宿主应退出").await;
+
+        // 在 antigravity-session-turns/{tid_del}.json 位置放一个目录，导致同轮 clean_local 移除旧侧文件返回 false。
+        let legacy_blocker = state_dir.join(TURNS_DIR).join(format!("{tid_del}.json"));
+        std::fs::create_dir_all(&legacy_blocker).unwrap();
+        let swept = service.sweep_deferred_deletions().await;
+        assert_eq!(swept, 1);
+        assert_eq!(
+            service.deletions.get(&tid_del).unwrap().state,
+            "deleted",
+            "同轮 clean_local 失败时 retry_stale_deferred_staged_batches 绝不得绕过门禁强行推进为 cleaned"
+        );
+        assert!(batch_dir.exists(), "本地清理尚未完成时不得提前擦除暂存批次");
+        std::fs::remove_dir(&legacy_blocker).unwrap();
+
+        // 将 antigravity-session-turns 父目录本身替换为指向空外部目录的链接：
+        // clean_local 的 remove_non_link_file_in_dir 会拒绝父目录链接返回 false，
+        // retry_stale_deferred_staged_batches 必须同口径拒绝，严禁跟随链接误判 NotFound 强行推进为 cleaned。
+        let legacy_dir = state_dir.join(TURNS_DIR);
+        if legacy_dir.exists() {
+            std::fs::remove_dir_all(&legacy_dir).unwrap();
+        }
+        let outside_empty = state_dir.join("outside-empty-turns");
+        std::fs::create_dir_all(&outside_empty).unwrap();
+        assert!(crate::input_files::create_test_dir_link(
+            &legacy_dir,
+            &outside_empty
+        ));
+        let _ = service.sweep_deferred_deletions().await;
+        assert_eq!(
+            service.deletions.get(&tid_del).unwrap().state,
+            "deleted",
+            "父目录 antigravity-session-turns 为符号链接/Junction 时绝不得绕过门禁强行推进为 cleaned"
+        );
+        assert!(batch_dir.exists());
+        let _ = std::fs::remove_dir(&legacy_dir);
+
+        // 移除父目录链接障碍并模拟服务真实重启（antigravity/mod.rs 会把已删会话 compaction 置为 {"state":"idle"}）：
+        // 重启后 sweep_deferred_deletions -> retry_stale_deferred_staged_batches 仍须推进为 cleaned 并擦除批次，不被 idle 卡死。
+        let restarted = crate::HarnessController::new(state_dir.clone()).unwrap();
+        let restarted_service = restarted.engines.antigravity();
+        let _ = restarted_service.sweep_deferred_deletions().await;
+        assert_eq!(
+            restarted_service.deletions.get(&tid_del).unwrap().state,
+            "cleaned",
+            "重启后 compaction 为默认 idle 时 retry_stale_deferred_staged_batches 绝不得卡死"
+        );
+        assert!(!batch_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn clean_local_reentry_repairs_residual_session_store_rows_and_blocks_premature_cleaned()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let png = crate::tests::encode_solid_rgb_png(16, 16);
+        let (batch_key, batch_dir, img_path) = crate::input_files::stage_file_batch_for_test(
+            &state_dir,
+            "agy-r2-sql",
+            "sql.png",
+            &png,
+        );
+        let nid = uuid::Uuid::new_v4().to_string();
+        let tid = format!("antigravity-{nid}");
+        let rec = Record {
+            thread_id: tid.clone(),
+            instance_id: crate::instances::id("antigravity", "", ""),
+            thread_ids: vec![tid.clone()],
+            native_ids: vec![nid.clone()],
+            device_id: "dev".into(),
+            request_id: Some("req-sql-residual".into()),
+            state: "deleted".into(),
+            plan: Value::Null,
+            environment: json!({"distribution":"","user":"","executable":"C:/bin/agy.exe"}),
+            payload_hash: "0".repeat(64),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: vec![nid.clone()],
+            deferred_step_counts: std::collections::BTreeMap::new(),
+        };
+
+        // 1) 创建含暂存图轮次的会话（同时写入 harness.db 与 session-store.db），
+        //    再仅将 harness.db 中该会话标为 deleted=true 而故意保留 session-store.db 轮次行，
+        //    模拟 persist_locked 在写完 harness.db 后、commit_post_meta_deletes_sync 前崩溃或失败的残留态。
+        {
+            let controller = crate::HarnessController::new(state_dir.clone()).unwrap();
+            let agy = controller.engines.antigravity();
+            agy.test_create_conversation_and_save(
+                &tid,
+                &nid,
+                "agy-sql-residual",
+                json!({
+                    "id": "t-sql-1",
+                    "status": "completed",
+                    "items": [{
+                        "id": "u-sql-1",
+                        "type": "userMessage",
+                        "content": [{ "type": "localImage", "path": img_path.to_string_lossy() }]
+                    }]
+                }),
+            )
+            .await
+            .unwrap();
+            let mut raw: Value = serde_json::from_slice(
+                &crate::storage::test_read(&state_dir, crate::storage::Domain::Antigravity)
+                    .unwrap(),
+            )
+            .unwrap();
+            raw["conversations"][&tid]["deleted"] = json!(true);
+            raw["conversations"][&tid]["compaction"] = Value::Null;
+            crate::storage::test_write(
+                &state_dir,
+                crate::storage::Domain::Antigravity,
+                serde_json::to_string(&raw).unwrap(),
+            )
+            .unwrap();
+            agy.deletions.save_async(rec.clone()).await.unwrap();
+            record_deferred_staged_batches_with_affected(
+                &state_dir,
+                &tid,
+                std::slice::from_ref(&tid),
+                &HashSet::from([batch_key.clone()]),
+            )
+            .unwrap();
+        }
+
+        // 2) 重启后该会话在 harness.db 中已 deleted=true（冷会话 loaded_arc() == None），
+        //    但 session-store.db 仍残留行：is_local_cleanup_complete_for_record 必须返回 false，
+        //    retry_stale_deferred_staged_batches 绝不得误推进为 cleaned 或提前擦除批次。
+        assert_eq!(
+            session_store_has_any_rows_for_ids(&state_dir, std::slice::from_ref(&tid)),
+            Ok(true)
+        );
+        let restarted = crate::HarnessController::new(state_dir.clone()).unwrap();
+        let agy = restarted.engines.antigravity().clone();
+        assert_eq!(agy.turn_cache_loaded_sessions_for_test(), 0);
+        let all_ids = HashSet::from([tid.clone()]);
+        assert!(
+            !agy.is_local_cleanup_complete_for_record(&rec, &all_ids)
+                .await,
+            "session-store.db 仍残留历史行时 is_local_cleanup_complete_for_record 必须返回 false"
+        );
+        let _ = agy.sweep_deferred_deletions().await;
+        assert_eq!(
+            agy.deletions.get(&tid).unwrap().state,
+            "deleted",
+            "session-store.db 残留行未清前 retry_stale_deferred_staged_batches 绝不得强推 cleaned"
+        );
+        assert!(batch_dir.exists());
+
+        // 3) 模拟 storage_failed == true 时，clean_local 与 is_local_cleanup_complete_for_record 均须拒绝放行。
+        agy.storage_failed.store(true, Ordering::Release);
+        assert!(
+            !agy.is_local_cleanup_complete_for_record(&rec, &all_ids)
+                .await,
+            "storage_failed=true 时绝不得判为本地清理完成"
+        );
+        assert!(
+            !<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await,
+            "storage_failed=true 时重入 clean_local 必须返回 false"
+        );
+        agy.storage_failed.store(false, Ordering::Release);
+
+        // 4) 重入 Antigravity::clean_local：即便 mutated_saved == false，仍须幂等补删 session-store.db 残留行、
+        //    物理擦除暂存批次并移除侧表；随后 is_local_cleanup_complete_for_record 返回 true 且全程零唤醒冷槽。
+        assert!(<Antigravity as permanent::Backend>::clean_local(agy.as_ref(), &rec).await);
+        assert_eq!(
+            session_store_has_any_rows_for_ids(&state_dir, std::slice::from_ref(&tid)),
+            Ok(false),
+            "重入 clean_local 必须幂等清净 session-store.db 中的残留行"
+        );
+        assert!(!batch_dir.exists(), "重入 clean_local 必须擦除暂存批次");
+        assert!(
+            !state_dir.join("deferred-staged-batches.json").exists(),
+            "重入 clean_local 成功后必须移除延迟侧表"
+        );
+        assert!(
+            agy.is_local_cleanup_complete_for_record(&rec, &all_ids)
+                .await,
+            "session-store.db 与本地全清净后 is_local_cleanup_complete_for_record 应返回 true"
+        );
+        assert_eq!(agy.turn_cache_loaded_sessions_for_test(), 0);
     }
 }

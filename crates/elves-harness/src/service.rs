@@ -25,6 +25,9 @@ const LOCK_FILE: &str = "harness-service.lock";
 const PROTOCOL_VERSION: u32 = 13;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+const STAGED_ORPHAN_INITIAL_DELAY: Duration = Duration::from_secs(90);
+const STAGED_ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const STAGED_ORPHAN_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 struct ProcessJob(std::os::windows::io::OwnedHandle);
 
@@ -1788,6 +1791,77 @@ async fn save_frp(
     admin(state, RoutePath("saveFrp".into()), headers, payload).await
 }
 
+struct StagedOrphanSweeper {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StagedOrphanSweeper {
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let mut task = self.task;
+        if tokio::time::timeout(STAGED_ORPHAN_SHUTDOWN_WAIT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+/// 后台低优孤儿暂存批次与过期 `.upload-*` 清扫循环（OPT-058 F-2）：
+/// 启动延迟 90 秒后首次清扫，之后每 6 小时执行一次；日志仅记汇总计数，严禁写入文件路径或用户隐私。
+fn spawn_staged_orphan_sweeper(
+    controller: std::sync::Arc<super::HarnessController>,
+) -> StagedOrphanSweeper {
+    let (shutdown, mut receiver) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut receiver => return,
+            _ = tokio::time::sleep(STAGED_ORPHAN_INITIAL_DELAY) => {}
+        }
+        loop {
+            if controller.tunnel.is_closing() {
+                break;
+            }
+            let report = crate::input_files::sweep_expired_orphan_staged_batches(
+                &controller,
+                crate::input_files::ORPHAN_STAGED_MIN_AGE,
+                std::time::SystemTime::now(),
+            )
+            .await;
+            if !report.removed_batches.is_empty()
+                || report.removed_upload_dirs > 0
+                || report.skipped_unsafe_links > 0
+                || report.aborted_reason.is_some()
+            {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.staged_orphan_sweep",
+                    json!({
+                        "removedBatches": report.removed_batches.len(),
+                        "removedUploadDirs": report.removed_upload_dirs,
+                        "freedBytes": report.freed_bytes,
+                        "skippedUnsafeLinks": report.skipped_unsafe_links,
+                        "aborted": report.aborted_reason.is_some(),
+                        "abortedCode": report.aborted_reason,
+                    }),
+                );
+            }
+            tokio::select! {
+                _ = &mut receiver => break,
+                _ = tokio::time::sleep(STAGED_ORPHAN_SWEEP_INTERVAL) => {}
+            }
+        }
+    });
+    StagedOrphanSweeper {
+        shutdown: Some(shutdown),
+        task,
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let directory = crate::paths::default_app_state_dir();
     let Some(_lock) = acquire_service_lock(&directory)? else {
@@ -1830,7 +1904,9 @@ pub async fn run() -> anyhow::Result<()> {
         &serde_json::to_vec(&endpoint)?,
     )?;
     let monitor = super::start_monitor()?;
+    let orphan_sweeper = spawn_staged_orphan_sweeper(controller.clone());
     let result = server.await;
+    orphan_sweeper.shutdown().await;
     let shutdown = tokio::time::timeout(SHUTDOWN_TIMEOUT, monitor.shutdown()).await;
     std::fs::remove_file(directory.join(ENDPOINT_FILE))
         .context("无法清理已停止的Harness 后台状态")?;

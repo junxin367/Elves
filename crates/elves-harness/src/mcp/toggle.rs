@@ -1,284 +1,137 @@
 //! 统一 MCP 管理启停开关动作处理（`toggle`、`toggleBatch`）。
-use std::collections::HashMap;
-
 use axum::response::Response;
-use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::HarnessAuthorization;
-
-use crate::extension_store::http::{
-    ExtensionRequestCtx, ExtensionToggleHandler, enabled_sidebar_ids, no_store,
-    require_registry_revision,
-};
-use crate::extension_store::transport::WrittenInstanceSnapshot;
 use crate::extension_store::{
-    ToggleBatchSummary, dedup_toggle_batch_targets, sorted_sidebar_key,
-    summarize_toggle_batch_outcomes,
+    ExtensionStoreCoordinator, actions, http, sorted_sidebar_key,
+    transport::WrittenInstanceSnapshot,
 };
-use crate::{WebState, preferences};
+use crate::{HarnessAuthorization, WebState, preferences};
 
 use super::model::{
-    InstanceTarget, McpError, McpServer, NativeInstanceSnapshot, validate_server_id,
+    InstanceTarget, McpError, McpServer, McpTargetMeta, NativeInstanceSnapshot, validate_server_id,
 };
 use super::registry;
 use super::transport::{resolve_targets, write_instance_entry};
 use super::{
-    McpEndpoint, build_matrix_json, finalize_mutated_matrix_response, load_live_state, mcp_store,
-    post_commit_read_error,
+    LiveMcpState, McpEndpoint, build_matrix_json, finalize_mutated_matrix_response,
+    load_live_state, mcp_store, post_commit_read_error,
 };
 
-const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
-
-impl ExtensionToggleHandler for McpEndpoint {
+impl http::ExtensionToggleHandler for McpEndpoint {
     async fn handle_toggle(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, McpError> {
-        handle_toggle(ctx, payload).await
+        actions::execute_toggle::<Self>(ctx, payload).await
     }
 
     async fn handle_toggle_batch(
-        ctx: ExtensionRequestCtx,
+        ctx: http::ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, McpError> {
-        handle_toggle_batch(ctx, payload).await
+        actions::execute_toggle_batch::<Self>(ctx, payload).await
     }
 }
 
-struct ToggleRegistryContext {
-    server: McpServer,
-    current_registry_rev: String,
-    sidebar_key: Option<Vec<String>>,
-    targets: Vec<InstanceTarget>,
-}
+impl actions::ToggleExtensionOps for McpEndpoint {
+    type Live = LiveMcpState;
+    type TargetExtra = McpTargetMeta;
+    type Domain = McpServer;
+    type Snapshot = NativeInstanceSnapshot;
 
-async fn load_registry_for_toggle(
-    state: &WebState,
-    id: &str,
-    expected_registry_rev: &str,
-) -> Result<ToggleRegistryContext, McpError> {
-    let (doc, current_registry_rev) = registry::read(&state.controller.state_dir)?;
-    if current_registry_rev != expected_registry_rev {
-        return Err(McpError::revision_conflict(
-            None,
-            "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
-        ));
-    }
-    let server = doc
-        .servers
-        .get(id)
-        .cloned()
-        .ok_or_else(|| McpError::new(404, "该 MCP 服务已不在统一列表中，请重新读取"))?;
-
-    let environments = preferences::detect(&state.controller.state_dir, false).await;
-    let sidebar_ids = enabled_sidebar_ids(state).await;
-    let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-    let targets = resolve_targets(&environments, sidebar_ids.as_ref());
-    Ok(ToggleRegistryContext {
-        server,
-        current_registry_rev,
-        sidebar_key,
-        targets,
-    })
-}
-
-async fn handle_toggle(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if read_only {
-        return Err(McpError::new(403, "当前为只读访问，无法修改 MCP 开关"));
-    }
-    let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
-    validate_server_id(id)?;
-    let instance_id = payload["instanceId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| McpError::new(400, "缺少目标会话实例 ID"))?;
-    let enabled = payload["enabled"]
-        .as_bool()
-        .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let expected_instance_rev = payload["expectedInstanceRevision"]
-        .as_str()
-        .ok_or_else(|| McpError::new(400, "缺少目标实例配置文件版本号"))?;
-
-    // 只读统一仓库、仅写入目标单个实例：持读锁 + 目标实例级互斥锁，不同实例完全并发。
-    let _registry_guard = mcp_store().read_registry().await;
-    let inst_lock = mcp_store().instance_lock(instance_id);
-    let _inst_guard = inst_lock.lock().await;
-    let authorization = state.controller.authorization(device, Some("mcpSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
-
-    let ToggleRegistryContext {
-        server,
-        current_registry_rev,
-        sidebar_key,
-        targets,
-    } = load_registry_for_toggle(&state, id, expected_registry_rev).await?;
-    let target = targets
-        .iter()
-        .find(|t| t.id == instance_id)
-        .ok_or_else(|| McpError::new(404, "目标会话实例当前不可用，请重新读取"))?;
-
-    let written = match write_instance_entry(
-        target,
-        id,
-        enabled.then_some(&server),
-        expected_instance_rev,
-        &authorization,
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(err) => {
-            if err.error_code == Some("revisionConflict") || err.outcome_unknown {
-                mcp_store().invalidate(&state.controller.state_dir);
-            }
-            return Err(err);
-        }
+    const CONFIG: actions::ToggleActionConfig = actions::ToggleActionConfig {
+        scope: "mcpSettings",
+        read_only_message: "当前为只读访问，无法修改 MCP 开关",
+        missing_registry_rev_message: "缺少统一 MCP 仓库版本号，请重新读取后重试",
+        missing_instance_rev_message: "缺少目标实例配置文件版本号",
+        missing_batch_rev_message: "批量开关项缺少目标实例配置文件版本号",
     };
 
-    let body = finalize_mutated_matrix_response(
-        &state,
-        sidebar_key.as_ref(),
-        &current_registry_rev,
-        written.snapshot.map(|snap| vec![snap]),
-        is_desktop,
-        read_only,
-    )
-    .await?;
-    Ok(no_store(body))
-}
-
-async fn execute_toggle_batch_writes(
-    id: &str,
-    enabled: bool,
-    server: &McpServer,
-    resolved_targets: &[InstanceTarget],
-    dedup_targets: Vec<(String, String)>,
-    authorization: &HarnessAuthorization,
-) -> Vec<(
-    String,
-    String,
-    Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError>,
-)> {
-    let target_by_id: HashMap<&str, &InstanceTarget> = resolved_targets
-        .iter()
-        .map(|t| (t.id.as_str(), t))
-        .collect();
-
-    join_all(dedup_targets.into_iter().map(|(inst_id, expected_rev)| {
-        let target_opt = target_by_id.get(inst_id.as_str()).copied();
-        let server_opt = enabled.then_some(server);
-        async move {
-            let Some(target) = target_opt else {
-                return (
-                    inst_id.clone(),
-                    inst_id,
-                    Err(McpError::new(404, "目标会话实例当前不可用，请重新读取")),
-                );
-            };
-            let inst_lock = mcp_store().instance_lock(&target.id);
-            let _inst_guard = inst_lock.lock().await;
-            let res =
-                write_instance_entry(target, id, server_opt, &expected_rev, authorization).await;
-            (target.id.clone(), target.label.clone(), res)
-        }
-    }))
-    .await
-}
-
-async fn handle_toggle_batch(
-    ctx: ExtensionRequestCtx,
-    payload: &Value,
-) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    if read_only {
-        return Err(McpError::new(403, "当前为只读访问，无法修改 MCP 开关"));
+    fn store() -> &'static ExtensionStoreCoordinator<Self::Live, McpError> {
+        mcp_store()
     }
-    let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
-    validate_server_id(id)?;
-    let enabled = payload["enabled"]
-        .as_bool()
-        .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
-    let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
-    let dedup_targets = dedup_toggle_batch_targets(payload, "批量开关项缺少目标实例配置文件版本号")
-        .map_err(|(code, msg)| McpError::new(code, msg))?;
 
-    // 批量跨实例并发切换：持统一仓库读锁，各实例独立加单实例锁后经 join_all 并发执行。
-    let _registry_guard = mcp_store().read_registry().await;
-    let authorization = state.controller.authorization(device, Some("mcpSettings"));
-    authorization
-        .check()
-        .await
-        .map_err(super::super::authorization_error)?;
+    fn validate_id(id: &str) -> Result<(), McpError> {
+        validate_server_id(id)
+    }
 
-    let ToggleRegistryContext {
-        server,
-        current_registry_rev,
-        sidebar_key,
-        targets: resolved_targets,
-    } = load_registry_for_toggle(&state, id, expected_registry_rev).await?;
+    async fn load_context(
+        state: &WebState,
+        id: &str,
+        expected_registry_rev: &str,
+    ) -> Result<actions::ToggleLoadedContext<Self::TargetExtra, Self::Domain>, McpError> {
+        let (doc, current_registry_rev) = registry::read(&state.controller.state_dir)?;
+        if current_registry_rev != expected_registry_rev {
+            return Err(McpError::revision_conflict(
+                None,
+                "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+            ));
+        }
+        let server = doc
+            .servers
+            .get(id)
+            .cloned()
+            .ok_or_else(|| McpError::new(404, "该 MCP 服务已不在统一列表中，请重新读取"))?;
 
-    let outcomes = execute_toggle_batch_writes(
-        id,
-        enabled,
-        &server,
-        &resolved_targets,
-        dedup_targets,
-        &authorization,
-    )
-    .await;
+        let environments = preferences::detect(&state.controller.state_dir, false).await;
+        let sidebar_ids = http::enabled_sidebar_ids(state).await;
+        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+        let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+        Ok(actions::ToggleLoadedContext {
+            current_registry_rev,
+            sidebar_key,
+            targets,
+            domain: server,
+        })
+    }
 
-    let ToggleBatchSummary {
-        succeeded,
-        failed,
-        patch_snapshots,
-    } = summarize_toggle_batch_outcomes(outcomes);
-
-    let mut body_json = if !succeeded.is_empty() {
-        finalize_mutated_matrix_response(
-            &state,
-            sidebar_key.as_ref(),
-            &current_registry_rev,
-            patch_snapshots,
-            is_desktop,
-            read_only,
+    async fn write_target(
+        target: &InstanceTarget,
+        server: &Self::Domain,
+        id: &str,
+        enabled: bool,
+        expected_instance_rev: &str,
+        authorization: &HarnessAuthorization,
+    ) -> Result<WrittenInstanceSnapshot<Self::Snapshot>, McpError> {
+        write_instance_entry(
+            target,
+            id,
+            enabled.then_some(server),
+            expected_instance_rev,
+            authorization,
         )
-        .await?
-    } else {
-        // 全部失败时先失效缓存并实时重扫，避免 revisionConflict / outcomeUnknown 返回陈旧缓存。
-        mcp_store().invalidate(&state.controller.state_dir);
-        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
+        .await
+    }
+
+    async fn finalize_matrix(
+        ctx: &http::ExtensionRequestCtx,
+        sidebar_key: Option<&Vec<String>>,
+        current_registry_rev: &str,
+        updated_snapshots: Option<Vec<Self::Snapshot>>,
+    ) -> Result<Value, McpError> {
+        finalize_mutated_matrix_response(
+            &ctx.state,
+            sidebar_key,
+            current_registry_rev,
+            updated_snapshots,
+            ctx.is_desktop,
+            ctx.read_only,
+        )
+        .await
+    }
+
+    async fn reload_after_all_failed(ctx: &http::ExtensionRequestCtx) -> Result<Value, McpError> {
+        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&ctx.state, false, true)
             .await
             .map_err(post_commit_read_error)?;
-        build_matrix_json(
+        Ok(build_matrix_json(
             &doc_after,
             &rev_after,
             &snapshots_after,
             seq,
-            is_desktop,
-            read_only,
-        )
-    };
-
-    body_json["batchReport"] = json!({
-        "succeeded": succeeded,
-        "failed": failed,
-    });
-    Ok(no_store(body_json))
+            ctx.is_desktop,
+            ctx.read_only,
+        ))
+    }
 }

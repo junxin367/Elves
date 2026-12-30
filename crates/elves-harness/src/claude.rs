@@ -235,6 +235,52 @@ pub(crate) struct Conversation {
     spent_requests: BTreeMap<String, Value>,
     #[serde(default)]
     compaction_model_restore: Option<CompactionModelRestore>,
+    /// 本会话已发送/入队消息引用的受管暂存原图与文件批次（OPT-058 MUST-1）：
+    /// Claude 出站将暂存原图转 Base64/data: URL 后，原生 JSONL 与 `session-store.db` 均不保留磁盘路径；
+    /// 随会话头信息持久化于 `harness.db`，重启冷会话常驻 `self.saved` 零唤醒 `TurnSlot`，且不被 `shared_sync` 冲掉。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged_batches: Vec<crate::input_files::StagedBatchKey>,
+}
+
+impl Conversation {
+    /// 提取消息载荷引用的受管暂存批次并去重排序并入 `self.staged_batches`。
+    pub(crate) fn record_staged_batches_from_payload(
+        &mut self,
+        state_dir: &Path,
+        payload: &Value,
+        owner_device_id: Option<&str>,
+    ) {
+        merge_staged_batches_from_payload(
+            state_dir,
+            payload,
+            owner_device_id,
+            &mut self.staged_batches,
+        );
+    }
+}
+
+pub(crate) fn merge_staged_batches_from_payload(
+    state_dir: &Path,
+    payload: &Value,
+    owner_device_id: Option<&str>,
+    staged_batches: &mut Vec<crate::input_files::StagedBatchKey>,
+) {
+    let mut found = std::collections::HashSet::new();
+    crate::input_files::collect_referenced_staged_batches_from_value_with_owner(
+        state_dir,
+        payload,
+        owner_device_id,
+        &mut found,
+    );
+    if found.is_empty() {
+        return;
+    }
+    let mut merged: std::collections::HashSet<crate::input_files::StagedBatchKey> =
+        staged_batches.iter().cloned().collect();
+    merged.extend(found);
+    let mut sorted: Vec<_> = merged.into_iter().collect();
+    sorted.sort();
+    *staged_batches = sorted;
 }
 
 crate::session_store_bridge::impl_mirror_conversation!(Conversation, "claude");
