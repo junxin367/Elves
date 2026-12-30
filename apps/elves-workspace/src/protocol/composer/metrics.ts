@@ -5,6 +5,8 @@ import { activeBackend, privateInputScope } from "../session/capabilities";
 import { activeInstanceId } from "../session/instances";
 import { currentThreadDisplay } from "../session/thread-cache";
 
+export const COMPOSER_METRICS_SPEED_MISS_LIMIT = 3;
+
 export let contextUsageTip: any = null;
 let contextUsageHover: any = null;
 export let composerMetricsState: any = null;
@@ -104,51 +106,70 @@ export function normalizeComposerMetrics(value?: any, previous: any = null): any
   if (result.tokensPerSecond == null) {
     result.requestDurationMs = result.timedRequests = result.timedOutputTokens = result.avgFirstTokenMs = null;
   }
+  result.speedMissCount = 0;
   // 用户要求（2026-12-10）：保留后端按会话内各有效轮次输出速度算术平均计算出的平均速度与参与轮数（单轮有效时同样显示；排除 0 速度）。
   const avgSpeedTurns: any = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0 ? value.avgSpeedTurns : null;
   result.avgTokensPerSecond =
     avgSpeedTurns != null && isValidNonNegativeNumber(value.avgTokensPerSecond) && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
   result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
-  // 后端瞬态读库失败（如 WAL/SHM 切换瞬间、跨提交放弃或 WSL 探针超时）不等于“已确认无计时”：
-  // 仅当后端显式标记 requestTimingUnavailable、同来源同轮次且未发生步数/用量回退时，沿用上次已确认的速度与耗时，
-  // 避免速度在瞬态波动期闪隐；新轮次、回退或后端已确认空计时（无该标记）均不沿用。
-  if (value.requestTimingUnavailable === true && previous?.source === result.source && result.turnId && previous.turnId === result.turnId) {
-    const noTurnRewind: any =
-      (result.steps == null || previous.steps == null || result.steps >= previous.steps) &&
-      (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens) &&
-      (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
-    if (noTurnRewind) {
-      if (
-        result.tokensPerSecond == null &&
-        isValidNonNegativeNumber(previous.tokensPerSecond) &&
-        previous.requestDurationMs > 0 &&
-        previous.timedRequests > 0 &&
-        previous.timedOutputTokens != null
-      ) {
-        result.tokensPerSecond = previous.tokensPerSecond;
-        result.requestDurationMs = previous.requestDurationMs;
-        result.timedRequests = previous.timedRequests;
-        result.timedOutputTokens = previous.timedOutputTokens;
-        if (isValidNonNegativeNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
-        if (isCodex && previous.requestTimingSource) {
-          result.requestTimingSource = previous.requestTimingSource;
-          if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
-        }
-      }
-      if (
-        result.avgTokensPerSecond == null &&
-        result.totalIncomplete !== true &&
-        isValidNonNegativeNumber(previous.avgTokensPerSecond) &&
-        previous.avgTokensPerSecond > 0 &&
-        Number.isSafeInteger(previous.avgSpeedTurns) &&
-        previous.avgSpeedTurns > 0 &&
-        Number.isSafeInteger(result.totalTokens) &&
-        Number.isSafeInteger(previous.totalTokens) &&
-        result.totalTokens >= previous.totalTokens
-      ) {
-        result.avgTokensPerSecond = previous.avgTokensPerSecond;
-        result.avgSpeedTurns = previous.avgSpeedTurns;
-      }
+
+  const sameSourceAndTurn = Boolean(previous?.source === result.source && result.turnId && previous.turnId === result.turnId);
+  const noTurnRewind: any =
+    sameSourceAndTurn &&
+    (result.steps == null || previous.steps == null || result.steps >= previous.steps) &&
+    (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens) &&
+    (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
+  const hasPreviousValidSpeed =
+    isValidNonNegativeNumber(previous?.tokensPerSecond) && previous.requestDurationMs > 0 && previous.timedRequests > 0 && previous.timedOutputTokens != null;
+  const hasIncomingEvidence =
+    value.requestTimingUnavailable === true ||
+    isValidNonNegativeNumber(result.steps) ||
+    isValidNonNegativeNumber(result.turnTokens) ||
+    isValidNonNegativeNumber(result.totalTokens) ||
+    isValidNonNegativeNumber(result.inputTokens) ||
+    isValidNonNegativeNumber(result.outputTokens);
+
+  const carryPreviousSpeed = () => {
+    result.tokensPerSecond = previous.tokensPerSecond;
+    result.requestDurationMs = previous.requestDurationMs;
+    result.timedRequests = previous.timedRequests;
+    result.timedOutputTokens = previous.timedOutputTokens;
+    if (isValidNonNegativeNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
+    if (isCodex && previous.requestTimingSource) {
+      result.requestTimingSource = previous.requestTimingSource;
+      if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
+    }
+  };
+
+  // 用户要求（TOKEN-004）：同一轮中偶尔单步读不到配对速度时不得立即清空闪烁，
+  // 须按同 source、同 turnId 且累计 Token 未回退维护连续缺失计数 speedMissCount，连续满 N=3 步才隐藏实时速度（不显 —tk/s），重获有效速度后归零；
+  // 后端显式标记 requestTimingUnavailable（瞬态读库失败）继续沿用原速度且不消耗缺失次数；换轮、回退或 totalIncomplete 时立即置 null。
+  if (value.requestTimingUnavailable === true && noTurnRewind && result.totalIncomplete !== true) {
+    if (result.tokensPerSecond == null && hasPreviousValidSpeed) {
+      carryPreviousSpeed();
+      result.speedMissCount = Number.isSafeInteger(previous?.speedMissCount) && previous.speedMissCount >= 0 ? previous.speedMissCount : 0;
+    }
+    if (
+      result.avgTokensPerSecond == null &&
+      isValidNonNegativeNumber(previous.avgTokensPerSecond) &&
+      previous.avgTokensPerSecond > 0 &&
+      Number.isSafeInteger(previous.avgSpeedTurns) &&
+      previous.avgSpeedTurns > 0 &&
+      Number.isSafeInteger(result.totalTokens) &&
+      Number.isSafeInteger(previous.totalTokens) &&
+      result.totalTokens >= previous.totalTokens
+    ) {
+      result.avgTokensPerSecond = previous.avgTokensPerSecond;
+      result.avgSpeedTurns = previous.avgSpeedTurns;
+    }
+  } else if (result.tokensPerSecond == null && hasPreviousValidSpeed && hasIncomingEvidence && noTurnRewind && result.totalIncomplete !== true) {
+    const prevMissCount = Number.isSafeInteger(previous?.speedMissCount) && previous.speedMissCount >= 0 ? previous.speedMissCount : 0;
+    const nextMissCount = prevMissCount + 1;
+    if (nextMissCount < COMPOSER_METRICS_SPEED_MISS_LIMIT) {
+      carryPreviousSpeed();
+      result.speedMissCount = nextMissCount;
+    } else {
+      result.speedMissCount = nextMissCount;
     }
   }
   result.cacheHitRate = isValidNonNegativeNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;

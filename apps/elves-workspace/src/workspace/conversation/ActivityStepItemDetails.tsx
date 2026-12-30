@@ -137,9 +137,11 @@ export function ActivityStepItemDetails({
             streaming={meta.isRunning}
             resetKey={step.id}
             pacerKey={`reasoning:${groupId}:${step.id}`}
+            wrapScopeKey={`step:${groupId}::${step.id}`}
             paneActive={handlers.paneActive}
             onOpenFileLink={handlers.onOpenFileLink}
             onCopyCode={handlers.onCopyCode}
+            onMermaidModeToggle={handlers.onToggleStep ? () => handlers.onToggleStep!(true) : undefined}
           />
         ) : meta.kind === "fileChange" && !(step.outputDeferred && !step.detail) ? (
           // 用户明确要求（2026-12-18 15:38）：fileChange diff 保留新版效果（带 diff 顶栏、复制按钮与语法高亮的 MarkdownView 代码块）；
@@ -149,10 +151,12 @@ export function ActivityStepItemDetails({
               text={step.detail}
               streaming={meta.isRunning}
               resetKey={step.id}
+              wrapScopeKey={`step:${groupId}::${step.id}`}
               backendTruncated={step.backendTruncated}
               outputSummary={step.outputSummary}
               onOpenFileLink={handlers.onOpenFileLink}
               onCopyCode={handlers.onCopyCode}
+              onMermaidModeToggle={handlers.onToggleStep ? () => handlers.onToggleStep!(true) : undefined}
             />
           ) : (
             <div
@@ -160,7 +164,14 @@ export function ActivityStepItemDetails({
               className="tool-body generic-tool-body mt-1.5 flex flex-col gap-1.5 text-fg-secondary select-text [&_.code-block]:my-0"
             >
               {step.detail ? (
-                <MarkdownView text={step.detail} streaming={meta.isRunning} onOpenFileLink={handlers.onOpenFileLink} onCopyCode={handlers.onCopyCode} />
+                <MarkdownView
+                  text={step.detail}
+                  streaming={meta.isRunning}
+                  onOpenFileLink={handlers.onOpenFileLink}
+                  onCopyCode={handlers.onCopyCode}
+                  onMermaidModeToggle={handlers.onToggleStep ? () => handlers.onToggleStep!(true) : undefined}
+                  wrapScopeKey={`step:${groupId}::${step.id}`}
+                />
               ) : (
                 <p className="m-0 text-muted">{meta.isRunning ? "执行中…" : "无额外输出内容。"}</p>
               )}

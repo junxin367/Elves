@@ -1151,7 +1151,7 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
     computeVirtualSourceHeightPx: (count, lineH, pad = 16) => Math.max(0, count * lineH + pad),
     computeVirtualSourceRowTranslateY: rowStart => rowStart,
     mapDomScrollTopToVirtual: top => top,
-    DirectoryPreviewBody: (
+    ...(
       await loadWorkspaceTsxInNode(
         "apps/elves-workspace/src/workspace/reader/ReaderContentViewsParts.tsx",
         {
@@ -1162,14 +1162,29 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
           StateStage: tag("StateStage"),
           cn: (...a) => a.filter(Boolean).join(" "),
           FileEntryTrailingMeta: tag("FileEntryTrailingMeta"),
+          getHighlightedLineTokens: () => null,
+          renderSourceLineWithSearchHits: ({ lineText }) => lineText,
+          computeVirtualSourceHeightPx: (count, lineH, pad = 16) => Math.max(0, count * lineH + pad),
+          computeVirtualSourceRowTranslateY: rowStart => rowStart,
+          useWorkspaceRowGesture: () => ({
+            shouldSuppressClick: () => false,
+            onContextMenu() {},
+            onKeyDown() {},
+            onPointerDown() {},
+            onPointerMove() {},
+            onPointerUp() {},
+            onPointerCancel() {},
+            syncCallbacks() {},
+            dispose() {},
+          }),
           ...readerStoreMod,
           ...readerStoreHelpersMod,
           __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
           __Frag: Symbol("Fr"),
         },
-        ["DirectoryPreviewBody"],
+        ["DirectoryPreviewBody", "renderVirtualSourceCodeView"],
       )
-    ).exports.DirectoryPreviewBody,
+    ).exports,
     useFileLineHeight: () => 20,
     VirtualizedDiffView: tag("VirtualizedDiffView"),
     countPierreDiffStats,
@@ -2432,12 +2447,16 @@ test("LP-0761: 工作区列表右键/鼠标悬停/右键按下预热/ContextMenu
   assert.equal(longDocView.text.includes("1–100 / 120 行"), true, "文档长表必须保留分页范围提示");
   assert.equal(longDocView.text.includes("下一页"), true, "文档长表必须保留翻页控件");
 
-  // 3) ReaderContentViews FileDetailView 必须接入 createPreviewControlsScrollController 渐进收展（含 focusin 展开与短文件/缩放/内层滚动保护）
+  // 3) ReaderContentViews FileDetailView 与 DiffDetailView 必须接入 createPreviewControlsScrollController 渐进收展，
+  // 且 isActive 必须用 !shell.parentElement?.closest("[inert]") 避开 shell.inert=true 收起后自锁（UI-041）
   const contentViewsSrc = readFileSync(path.join(READER_SRC_DIR, "ReaderContentViews.tsx"), "utf8");
+  const diffViewSrc = readFileSync(path.join(READER_SRC_DIR, "DiffDetailView.tsx"), "utf8");
   assert.match(contentViewsSrc, /createPreviewControlsScrollController/, "FileDetailView 必须复用 createPreviewControlsScrollController 渐进收展");
   assert.match(contentViewsSrc, /session-preview-controls/, "FileDetailView 必须包裹 session-preview-controls 渐进收展容器");
+  assert.match(contentViewsSrc, /!shell\.parentElement\?\.closest\("\[inert\]"\)/, "FileDetailView 须检查父级 inert 防止收起自锁");
+  assert.match(diffViewSrc, /!shell\.parentElement\?\.closest\("\[inert\]"\)/, "DiffDetailView 须检查父级 inert 防止收起自锁");
 
-  // 搬运旧用例 04-permissions-composer-theme.case.mjs:4959-5019 全断言验证 createPreviewControlsScrollController
+  // 搬运旧用例 04-permissions-composer-theme.case.mjs:4959-5019 并叠加 UI-041 touchstart 缓存边界 + touchmove 零回流单飞 rAF 与收起后恢复验证
   const makeTarget = (extra = {}) => {
     const listeners = new Map();
     return {
@@ -2457,8 +2476,13 @@ test("LP-0761: 工作区列表右键/鼠标悬停/右键按下预热/ContextMenu
     };
   };
   const propsMap = new Map();
+  let ancestorInert = false;
   const shell = {
     inert: false,
+    parentElement: {
+      closest: selector => (selector === "[inert]" && ancestorInert ? { inert: true } : null),
+    },
+    closest: selector => (selector === "[inert]" && (shell.inert || ancestorInert) ? shell : null),
     style: {
       pointerEvents: "",
       setProperty: (k, v) => propsMap.set(k, v),
@@ -2466,55 +2490,168 @@ test("LP-0761: 工作区列表右键/鼠标悬停/右键按下预热/ContextMenu
       getPropertyValue: k => propsMap.get(k) || "",
     },
   };
-  const body = makeTarget({ scrollHeight: 2000, clientHeight: 600, scrollTop: 0 });
-  const controls = makeTarget({ hidden: false, scrollHeight: 40 });
+  let bodyScrollHeight = 2000;
+  let bodyClientHeight = 600;
+  let bodyScrollTop = 0;
+  let controlsScrollHeight = 40;
+  let layoutReadCount = 0;
+  const body = makeTarget({});
+  Object.defineProperties(body, {
+    scrollHeight: {
+      get: () => {
+        layoutReadCount += 1;
+        return bodyScrollHeight;
+      },
+      set: v => {
+        bodyScrollHeight = v;
+      },
+    },
+    clientHeight: {
+      get: () => {
+        layoutReadCount += 1;
+        return bodyClientHeight;
+      },
+      set: v => {
+        bodyClientHeight = v;
+      },
+    },
+    scrollTop: {
+      get: () => {
+        layoutReadCount += 1;
+        return bodyScrollTop;
+      },
+      set: v => {
+        bodyScrollTop = v;
+      },
+    },
+  });
+  const controls = makeTarget({ hidden: false });
+  Object.defineProperty(controls, "scrollHeight", {
+    get: () => {
+      layoutReadCount += 1;
+      return controlsScrollHeight;
+    },
+    set: v => {
+      controlsScrollHeight = v;
+    },
+  });
   let active = true;
   const reveal = () => Number(shell.style.getPropertyValue("--preview-controls-reveal") || 1);
-  const scrollCtrl = sideMenuHooksMod.createPreviewControlsScrollController({ shell, body, controls, isActive: () => active });
-  body.dispatchEvent({ type: "wheel", deltaY: 40, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 0.5);
-  body.dispatchEvent({ type: "wheel", deltaY: 120, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 0);
-  assert.equal(shell.inert, true);
-  body.dispatchEvent({ type: "wheel", deltaY: -80, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 1);
-  assert.equal(shell.inert, false);
-  body.dispatchEvent({ type: "wheel", deltaY: 80, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 0);
-  controls.dispatchEvent("focusin");
-  assert.equal(reveal(), 1);
-  assert.equal(shell.style.getPropertyValue("--preview-controls-rows"), "");
-  body.dispatchEvent({ type: "wheel", deltaY: 500, deltaX: 0, deltaMode: 0, target: body });
-  scrollCtrl.reset();
-  assert.equal(reveal(), 1);
-  // 短文件、横向滚动、ctrlKey 缩放、非活跃、触屏手势、程序恢复 scrollTop
-  body.scrollHeight = 600;
-  body.dispatchEvent({ type: "wheel", deltaY: 100, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 1);
-  body.scrollHeight = 2000;
-  body.dispatchEvent({ type: "wheel", deltaX: 200, deltaY: 50, deltaMode: 0, target: body });
-  body.dispatchEvent({ type: "wheel", ctrlKey: true, deltaY: 200, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 1);
-  active = false;
-  body.dispatchEvent({ type: "wheel", deltaY: 200, deltaX: 0, deltaMode: 0, target: body });
-  assert.equal(reveal(), 1);
-  active = true;
-  body.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 300 }] });
-  body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 260 }], target: body });
-  assert.equal(reveal(), 0.5);
-  body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 200, clientY: 250 }], target: body });
-  assert.equal(reveal(), 0.5);
-  body.scrollTop = 800;
-  assert.equal(reveal(), 0.5, "恢复滚动位置不应改变工具行展开比例");
-  scrollCtrl.dispose();
-  assert.equal(
-    [...body._listeners.values()].reduce((acc, s) => acc + s.size, 0),
-    0,
-  );
-  assert.equal(
-    [...controls._listeners.values()].reduce((acc, s) => acc + s.size, 0),
-    0,
-  );
+  const rafQueue = new Map();
+  let rafSeq = 0;
+  let rafScheduledCount = 0;
+  let rafCancelledCount = 0;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = cb => {
+    rafSeq += 1;
+    rafScheduledCount += 1;
+    rafQueue.set(rafSeq, cb);
+    return rafSeq;
+  };
+  globalThis.cancelAnimationFrame = id => {
+    if (rafQueue.delete(id)) rafCancelledCount += 1;
+  };
+  const flushRaf = () => {
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(16);
+  };
+  try {
+    const scrollCtrl = sideMenuHooksMod.createPreviewControlsScrollController({
+      shell,
+      body,
+      controls,
+      isActive: () => active && !shell.parentElement?.closest("[inert]"),
+    });
+    body.dispatchEvent({ type: "wheel", deltaY: 40, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 0.5);
+    body.dispatchEvent({ type: "wheel", deltaY: 120, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 0);
+    assert.equal(shell.inert, true);
+    body.dispatchEvent({ type: "wheel", deltaY: -80, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 1);
+    assert.equal(shell.inert, false);
+    body.dispatchEvent({ type: "wheel", deltaY: 80, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 0);
+    controls.dispatchEvent("focusin");
+    assert.equal(reveal(), 1);
+    assert.equal(shell.style.getPropertyValue("--preview-controls-rows"), "");
+    body.dispatchEvent({ type: "wheel", deltaY: 500, deltaX: 0, deltaMode: 0, target: body });
+    scrollCtrl.reset();
+    assert.equal(reveal(), 1);
+    // 短文件、横向滚动、ctrlKey 缩放、非活跃
+    body.scrollHeight = 600;
+    body.dispatchEvent({ type: "wheel", deltaY: 100, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 1);
+    body.scrollHeight = 2000;
+    body.dispatchEvent({ type: "wheel", deltaX: 200, deltaY: 50, deltaMode: 0, target: body });
+    body.dispatchEvent({ type: "wheel", ctrlKey: true, deltaY: 200, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 1);
+    active = false;
+    body.dispatchEvent({ type: "wheel", deltaY: 200, deltaX: 0, deltaMode: 0, target: body });
+    assert.equal(reveal(), 1);
+    active = true;
+
+    // UI-041：touchstart 缓存高度与滚动边界，连续 touchmove 零同步布局读取且仅排 1 次单飞 rAF
+    rafScheduledCount = 0;
+    body.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 300 }], target: body });
+    const readsAfterTouchStart = layoutReadCount;
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 280 }], target: body });
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 260 }], target: body });
+    assert.equal(layoutReadCount, readsAfterTouchStart, "touchmove 热路径不得触发任何同步布局读取");
+    assert.equal(rafScheduledCount, 1, "同一帧内连续多次 touchmove 须合并为单飞 rAF");
+    assert.equal(reveal(), 1, "rAF 未冲刷前 touchmove 不得同步写 --preview-controls-rows");
+    flushRaf();
+    assert.equal(reveal(), 0.5, "单飞 rAF 冲刷后应累加全部触屏位移并更新展开比例");
+    assert.equal(shell.style.getPropertyValue("--preview-controls-rows"), "0.5fr");
+
+    // 横向滑动与程序恢复 scrollTop 不改变展开比例
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 200, clientY: 250 }], target: body });
+    flushRaf();
+    assert.equal(reveal(), 0.5);
+    body.scrollTop = 800;
+    assert.equal(reveal(), 0.5, "恢复滚动位置不应改变工具行展开比例");
+
+    // 继续上滑完全收起（shell.inert=true），松手后再次下滑必须可恢复显示（无自锁）
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 200, clientY: 170 }], target: body });
+    flushRaf();
+    assert.equal(reveal(), 0);
+    assert.equal(shell.inert, true);
+    body.dispatchEvent({ type: "touchend" });
+
+    body.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 150 }], target: body });
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 250 }], target: body });
+    flushRaf();
+    assert.equal(reveal(), 1, "收起后下滑必须恢复显示第二行操作栏");
+    assert.equal(shell.inert, false);
+    body.dispatchEvent({ type: "touchend" });
+
+    // 祖先容器 inert（后台隐藏保活槽）时仍禁止响应手势
+    ancestorInert = true;
+    body.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 300 }], target: body });
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 180 }], target: body });
+    flushRaf();
+    assert.equal(reveal(), 1, "祖先容器 inert 时不得响应滑动收起");
+    ancestorInert = false;
+
+    // dispose 取消在途 rAF 并移除全部监听
+    body.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 300 }], target: body });
+    body.dispatchEvent({ type: "touchmove", touches: [{ clientX: 100, clientY: 260 }], target: body });
+    scrollCtrl.dispose();
+    assert.equal(rafCancelledCount, 1, "dispose 须取消挂起的单飞 rAF");
+    assert.equal(
+      [...body._listeners.values()].reduce((acc, s) => acc + s.size, 0),
+      0,
+    );
+    assert.equal(
+      [...controls._listeners.values()].reduce((acc, s) => acc + s.size, 0),
+      0,
+    );
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+  }
 });
 
 // 覆盖旧实现：assets/harness/session-files.js:1765-1815,2175-2207,2367-2382

@@ -5,7 +5,7 @@
 // 3. 完整保留 6072e9be6 交互：原始代码复制、图片/Mermaid 右键菜单（@elves/ui ContextMenu）、Mermaid 放大预览（@elves/ui Dialog）与源码切换、
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
-import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
+import { Button, ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
 import { copyText } from "@elves/ui/lib/clipboard";
 import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeFileMentionDisplayMap } from "../../../../../assets/harness/features/composer/file-mentions.js";
@@ -37,7 +37,13 @@ import {
 import "../highlight/highlight.css";
 import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteImagePattern, remoteVideoPattern } from "./attachments";
 import { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler } from "./frameScheduler";
-import { bindHtmlBlockCodeCopyDelegation } from "./htmlBlockCopyDelegation";
+import { bindHtmlBlockCodeCopyDelegation, enhanceHtmlBlockCodeWrapButtons, isCodeBlockWrapped, setCodeBlockWrapped } from "./htmlBlockCopyDelegation";
+import {
+  expandTableLockForOverflowingActiveRow,
+  isActiveRowTrailingCellFilled,
+  lockStreamingTableColumns,
+  unlockStreamingTableColumns,
+} from "./tableColumnLock";
 import { createIncrementalMarkdownEngine } from "./incrementalEngine";
 import {
   type DeferredLocalFileMenuHost,
@@ -166,6 +172,8 @@ export interface MarkdownViewProps {
   readonly fileDocument?: boolean;
   readonly fileDocumentPath?: string;
   readonly fileDocumentThreadId?: string;
+  /** R36-2（OPT-047）：按会话条目或文档路径隔离的单块代码折行记忆作用域键（空字符串时不读写全局集合，防裸单测串扰） */
+  readonly wrapScopeKey?: string;
   readonly documentTarget?: ComputeTarget;
   readonly documentVisible?: boolean;
   readonly onDocumentReady?: () => void;
@@ -233,6 +241,7 @@ type MarkdownSharedCallbackProps = Pick<
 
 interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly fileDocument: boolean;
+  readonly wrapScopeKey: string;
   readonly documentVisible: boolean;
   readonly isDocumentVisible: () => boolean;
   readonly frameBudgetMs: number;
@@ -801,15 +810,21 @@ const CodeBlockView = memo(function CodeBlockView({
   readonly callbacks: MarkdownInteractionCallbacks;
 }) {
   const blockRef = useRef<HTMLDivElement | null>(null);
+  const wrapKey = callbacks.wrapScopeKey ? `${callbacks.wrapScopeKey}::code::${block.id}` : "";
+  const [wrap, setWrap] = useState(() => (wrapKey ? isCodeBlockWrapped(wrapKey) : false));
   const latestCallbacksRef = useRef(callbacks);
   useIsomorphicLayoutEffect(() => {
     latestCallbacksRef.current = callbacks;
   });
+  useIsomorphicLayoutEffect(() => {
+    setWrap(wrapKey ? isCodeBlockWrapped(wrapKey) : false);
+  }, [wrapKey]);
   const renderMermaidBlock = callbacks.renderMermaidBlock;
   const hasCustomMermaidRenderer = Boolean(renderMermaidBlock);
   const fileDocument = callbacks.fileDocument;
   const getLatestFromCallbacks = callbacks.getLatestCallbacks;
   const fallbackOnCopyCode = callbacks.onCopyCode;
+  const fallbackOnMermaidModeToggle = callbacks.onMermaidModeToggle;
 
   const handleCopy = useCallback(() => {
     const codeText = block.codeText;
@@ -820,6 +835,18 @@ const CodeBlockView = memo(function CodeBlockView({
       void copyText(codeText);
     }
   }, [block.codeText, block.rawLanguage, fallbackOnCopyCode, getLatestFromCallbacks]);
+
+  // 用户要求（2026-12-29，OPT-047 & R36-2）：会话正文与 Markdown 文档中的非 Mermaid 围栏代码块在复制按钮左侧提供单块「换行」开关，
+  // 切换折行同步持久化至 512 容量 LRU 记忆（跨虚拟列表卸载重挂不丢失）并复用 onMermaidModeToggle 通知非吸收收缩，绝不改原文与复制结果。
+  const handleToggleWrap = useCallback(() => {
+    setWrap(prev => {
+      const next = !prev;
+      if (wrapKey) setCodeBlockWrapped(wrapKey, next);
+      return next;
+    });
+    const onMermaidModeToggle = getLatestFromCallbacks?.()?.onMermaidModeToggle ?? fallbackOnMermaidModeToggle;
+    onMermaidModeToggle?.();
+  }, [fallbackOnMermaidModeToggle, getLatestFromCallbacks, wrapKey]);
 
   // 按 6072e9be6 恢复（LP-0342）：闭合的 Mermaid 块按各自滚动容器（消息区/文件预览区）独立复用 IntersectionObserver，
   // 监听 data-theme / prefers-color-scheme 自动重绘，文件预览使用自身滚动区布局事务（withStableMessageLayout）。
@@ -971,13 +998,36 @@ const CodeBlockView = memo(function CodeBlockView({
     );
   }
 
+  const isMermaidFence = block.language.toLowerCase() === "mermaid";
+
   return (
-    <div ref={blockRef} className="code-block" data-code-lang={langAttr}>
+    <div ref={blockRef} className={!isMermaidFence && wrap ? "code-block is-wrapped" : "code-block"} data-code-lang={langAttr}>
       <div className="code-header">
         <span>{block.language}</span>
-        <button className="copy-code" type="button" onClick={handleCopy}>
-          复制
-        </button>
+        {isMermaidFence ? (
+          <button className="copy-code" type="button" onClick={handleCopy}>
+            复制
+          </button>
+        ) : (
+          <div className="code-header-actions">
+            <Button
+              variant={wrap ? "accent" : "secondary"}
+              size="sm"
+              compact
+              aria-label="自动换行"
+              title="自动换行"
+              aria-pressed={wrap}
+              leadingIcon={<Icon name="wrapText" size="1em" />}
+              onClick={handleToggleWrap}
+              className="code-wrap-toggle h-7 min-h-7 min-w-0 px-2"
+            >
+              换行
+            </Button>
+            <button className="copy-code" type="button" onClick={handleCopy}>
+              复制
+            </button>
+          </div>
+        )}
       </div>
       <CodePreBucketsView block={block} frameBudgetMs={callbacks.frameBudgetMs} />
     </div>
@@ -990,11 +1040,13 @@ const CodeBlockView = memo(function CodeBlockView({
 const TableRowView = memo(function TableRowView({
   row,
   streamingActive = false,
+  isActiveRow = false,
   fadeOnMount = false,
   fadeLedger,
 }: {
   readonly row: TableRowBlock;
   readonly streamingActive?: boolean;
+  readonly isActiveRow?: boolean;
   readonly fadeOnMount?: boolean;
   readonly fadeLedger?: StreamFadeLedger;
 }) {
@@ -1031,7 +1083,14 @@ const TableRowView = memo(function TableRowView({
   }, [firstHtml, row.trInnerHtml, streamingActive]);
 
   // 仅允许来自 markdownRenderer.ts DOMPurify 净化后的单元格 HTML
-  return <tr ref={rowRef} data-streaming-active-block={streamingActive ? "true" : undefined} dangerouslySetInnerHTML={{ __html: firstHtml }} />;
+  return (
+    <tr
+      ref={rowRef}
+      data-streaming-active-block={streamingActive ? "true" : undefined}
+      data-table-active-row={isActiveRow ? "true" : undefined}
+      dangerouslySetInnerHTML={{ __html: firstHtml }}
+    />
+  );
 });
 
 const TableBlockView = memo(function TableBlockView({
@@ -1050,7 +1109,10 @@ const TableBlockView = memo(function TableBlockView({
   readonly fadeLedger?: StreamFadeLedger;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const tableRef = useRef<HTMLTableElement | null>(null);
   const theadRef = useRef<HTMLTableSectionElement | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const lastLockedWidthRef = useRef<number>(0);
   const [firstTheadHtml] = useState(block.theadInnerHtml);
   const appliedTheadHtmlRef = useRef<string | null>(null);
   const hadTableFadeRef = useRef<boolean>(fadeActive || fadeOnMount);
@@ -1091,6 +1153,7 @@ const TableBlockView = memo(function TableBlockView({
   // 表格首次挂载（含新诞生表格与换组件接力）统一处理表头与首帧行的渐显；卸载切换为 HtmlBlockView 时交出仍在播的渐显区间，防止已全显表格字重新变淡。
   useIsomorphicLayoutEffect(() => {
     const el = rootRef.current;
+    const tbl = tableRef.current;
     if (el && initialFadeOnMountRef.current && fadeActive) {
       applyStreamMountFade(el, true, fadeLedgerRef.current);
     }
@@ -1098,8 +1161,45 @@ const TableBlockView = memo(function TableBlockView({
       if (el && hadTableFadeRef.current) {
         recordRetiredStreamFade(fadeLedgerRef.current, captureRetiredStreamFade(el));
       }
+      unlockStreamingTableColumns(tbl);
     };
   }, []);
+
+  // UI-043 & R36-1（陷阱 P2 防护）：只要流式活跃且已有 >=1 行已提交完整行（禁加 activeRow !== null 防换行空窗拆锁），
+  // 无论表宽占比如何一律挂 <colgroup data-stream-col-lock> 锁死已完成列宽；活跃行有内容期间单调扩宽且绝不缩小任意列；流式结束归还原生 auto。
+  const colLockActive = streamingActive && block.committedRows.length >= 1;
+  const activeRowHtml = colLockActive ? (block.activeRow?.trInnerHtml ?? "") : "";
+  const activeRowAllCellsFilled = Boolean(activeRowHtml && isActiveRowTrailingCellFilled(activeRowHtml));
+
+  useIsomorphicLayoutEffect(() => {
+    if (!colLockActive) {
+      unlockStreamingTableColumns(tableRef.current);
+      lastLockedWidthRef.current = 0;
+      return;
+    }
+    const measuredWidth = lockStreamingTableColumns(rootRef.current, tableRef.current, theadRef.current, tbodyRef.current);
+    if (measuredWidth !== null) {
+      lastLockedWidthRef.current = measuredWidth;
+    }
+  }, [colLockActive, block.committedRows.length, block.theadInnerHtml]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!colLockActive || !activeRowHtml) return;
+    expandTableLockForOverflowingActiveRow(rootRef.current, tableRef.current, theadRef.current, tbodyRef.current, activeRowAllCellsFilled);
+  }, [colLockActive, activeRowHtml, activeRowAllCellsFilled]);
+
+  useEffect(() => {
+    const container = rootRef.current;
+    if (!colLockActive || !container || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = container.clientWidth;
+      if (!(nextWidth > 0) || Math.abs(nextWidth - lastLockedWidthRef.current) < 1) return;
+      const measured = lockStreamingTableColumns(container, tableRef.current, theadRef.current, tbodyRef.current);
+      if (measured !== null) lastLockedWidthRef.current = measured;
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [colLockActive]);
 
   // F7：表格行上的 data-streaming-active-block 与路径校验副作用统一使用同一条件（fadeActive），
   // 防止表格先于正文进入 settledBlocks（streamingActive 先变 false 但 fadeActive 仍为 true）后，渐显结束时漏补路径校验。
@@ -1138,11 +1238,12 @@ const TableBlockView = memo(function TableBlockView({
   ]);
 
   const allRows = block.activeRow ? [...block.committedRows, block.activeRow] : block.committedRows;
+  const activeRowId = block.activeRow?.id ?? null;
   const hasBody = allRows.length > 0;
 
   return (
     <div ref={rootRef} className="table-scroll">
-      <table>
+      <table ref={tableRef}>
         {/* 仅允许来自 markdownRenderer.ts DOMPurify 净化后的表头 HTML */}
         <thead
           ref={theadRef}
@@ -1150,13 +1251,14 @@ const TableBlockView = memo(function TableBlockView({
           dangerouslySetInnerHTML={{ __html: firstTheadHtml }}
         />
         {hasBody ? (
-          <tbody>
+          <tbody ref={tbodyRef}>
             {/* 将 committedRows 与 activeRow 合并在同一子数组渲染，确保行提交时沿用相同 row.id 原位复用 <tr> 与增量补丁，绝不卸载重挂闪暗。 */}
             {allRows.map(row => (
               <TableRowView
                 key={row.id}
                 row={row}
                 streamingActive={tableStreamingGuardActive && !initialCommittedRowIds.has(row.id)}
+                isActiveRow={activeRowId !== null && row.id === activeRowId}
                 fadeOnMount={!initialRowIds.has(row.id)}
                 fadeLedger={fadeLedger}
               />
@@ -1716,6 +1818,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
   const fadeActiveRef = useRef<boolean>(fadeActive);
   const initialFadeOnMountRef = useRef<boolean>(fadeOnMount);
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
+  const blockIdRef = useRef<string>(block.id);
   const mediaCleanupsRef = useRef<Map<Element, () => void>>(new Map());
   const appliedHtmlRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
@@ -1723,6 +1826,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
   useIsomorphicLayoutEffect(() => {
     fadeLedgerRef.current = fadeLedger;
     latestCallbacksRef.current = callbacks;
+    blockIdRef.current = block.id;
   });
 
   const nextHasMedia = blockHtmlContainsPreservableMedia(block.html);
@@ -1831,7 +1935,16 @@ const HtmlBlockView = memo(function HtmlBlockView({
       }
     };
 
-    const unbindCodeCopy = bindHtmlBlockCodeCopyDelegation(el, () => getLatestCallbacks().onCopyCode);
+    const getLatestHtmlWrapPrefix = () => {
+      const scope = getLatestCallbacks().wrapScopeKey;
+      return scope ? `${scope}::html::${blockIdRef.current}` : "";
+    };
+    const unbindCodeCopy = bindHtmlBlockCodeCopyDelegation(
+      el,
+      () => getLatestCallbacks().onCopyCode,
+      () => getLatestCallbacks().onMermaidModeToggle,
+      getLatestHtmlWrapPrefix,
+    );
     el.addEventListener("click", handleClick);
     el.addEventListener("contextmenu", handleContextMenu);
     return () => {
@@ -1880,6 +1993,13 @@ const HtmlBlockView = memo(function HtmlBlockView({
 
     if (html.includes("data-local-file-path")) {
       bindLocalFileReferences(el, createLocalFileBindOptions(initialCallbacks));
+    }
+    if (html.includes("code-wrap-toggle")) {
+      const getLatestHtmlWrapPrefix = () => {
+        const scope = getLatestCallbacks().wrapScopeKey;
+        return scope ? `${scope}::html::${blockIdRef.current}` : "";
+      };
+      enhanceHtmlBlockCodeWrapButtons(el, getLatestHtmlWrapPrefix);
     }
 
     const cleanups: Array<() => void> = [];
@@ -2071,29 +2191,28 @@ const ViewportMountedBlock = memo(function ViewportMountedBlock({
   return <div ref={slotRef} className="md-viewport-slot md-viewport-placeholder" data-block-id={block.id} />;
 });
 
+function joinSigList<T>(list: readonly T[] | undefined, fmt: (item: T) => string): string {
+  return list && list.length > 0 ? list.map(fmt).join("\u001E") : "";
+}
+
 function serializeSkillsSignature(skills: readonly SkillDescriptorLike[] | undefined): string {
-  if (!skills || skills.length === 0) return "";
-  return skills.map(item => `${item.name}\u001F${item.command ?? ""}\u001F${item.displayName ?? ""}\u001F${item.path}`).join("\u001E");
+  return joinSigList(skills, item => `${item.name}\u001F${item.command ?? ""}\u001F${item.displayName ?? ""}\u001F${item.path}`);
 }
 
 function serializeInlineQuotesSignature(inlineQuotes: readonly InlineQuoteInputLike[] | undefined): string {
-  if (!inlineQuotes || inlineQuotes.length === 0) return "";
-  return inlineQuotes
-    .map(
-      item =>
-        `${item.placement ?? ""}\u001F${item.promptRange?.[0] ?? ""},${item.promptRange?.[1] ?? ""}\u001F${item.kind ?? ""}\u001F${item.role ?? ""}\u001F${item.preview ?? ""}\u001F${item.text ?? ""}`,
-    )
-    .join("\u001E");
+  return joinSigList(
+    inlineQuotes,
+    item =>
+      `${item.placement ?? ""}\u001F${item.promptRange?.[0] ?? ""},${item.promptRange?.[1] ?? ""}\u001F${item.kind ?? ""}\u001F${item.role ?? ""}\u001F${item.preview ?? ""}\u001F${item.text ?? ""}`,
+  );
 }
 
 function serializeRemoteImagesSignature(images: readonly RemoteImageAssetLike[] | undefined): string {
-  if (!images || images.length === 0) return "";
-  return images.map(img => `${img.source ?? ""}\u001F${img.url ?? ""}\u001F${img.name ?? ""}\u001F${img.mime ?? ""}`).join("\u001E");
+  return joinSigList(images, img => `${img.source ?? ""}\u001F${img.url ?? ""}\u001F${img.name ?? ""}\u001F${img.mime ?? ""}`);
 }
 
 function serializeRemoteVideosSignature(videos: readonly RemoteVideoAssetLike[] | undefined): string {
-  if (!videos || videos.length === 0) return "";
-  return videos.map(v => `${v.source ?? ""}\u001F${v.url ?? ""}\u001F${v.poster ?? ""}\u001F${v.name ?? ""}`).join("\u001E");
+  return joinSigList(videos, v => `${v.source ?? ""}\u001F${v.url ?? ""}\u001F${v.poster ?? ""}\u001F${v.name ?? ""}`);
 }
 
 function serializeRegisteredImagesSignature(registeredImages: ReadonlyMap<string, string> | undefined): string {
@@ -2330,6 +2449,7 @@ function useMarkdownContent({
         inlineQuotes,
         verifyImplicitFileRefs,
         resolveImplicitFileRef,
+        deferUnclosedCodeFileLink: true,
       }),
     [
       userMessage,
@@ -2730,9 +2850,13 @@ export function MarkdownView(props: MarkdownViewProps) {
   const isDocumentVisible = useCallback(() => MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.documentVisible ?? true, [bridgeToken]);
   const getLatestCallbacks = useCallback(() => MARKDOWN_LATEST_BRIDGES.get(bridgeToken)?.latestCallbacks ?? null, [bridgeToken]);
   const hasImplicitFileRefProber = Boolean(implicitFileRefProber);
+  const effectiveWrapScopeKey =
+    props.wrapScopeKey ||
+    (fileDocument && (props.fileDocumentThreadId || props.fileDocumentPath) ? `doc:${props.fileDocumentThreadId ?? ""}::${props.fileDocumentPath ?? ""}` : "");
 
   const latestCallbacks: MarkdownInteractionCallbacks = {
     fileDocument,
+    wrapScopeKey: effectiveWrapScopeKey,
     documentVisible,
     isDocumentVisible,
     frameBudgetMs,
@@ -2773,6 +2897,7 @@ export function MarkdownView(props: MarkdownViewProps) {
   const callbacks = useMemo<MarkdownInteractionCallbacks>(
     () => ({
       fileDocument,
+      wrapScopeKey: effectiveWrapScopeKey,
       documentVisible,
       isDocumentVisible,
       frameBudgetMs,
@@ -2793,6 +2918,7 @@ export function MarkdownView(props: MarkdownViewProps) {
     [
       deferredFileMenuHost,
       documentVisible,
+      effectiveWrapScopeKey,
       fileDocument,
       frameBudgetMs,
       getLatestCallbacks,

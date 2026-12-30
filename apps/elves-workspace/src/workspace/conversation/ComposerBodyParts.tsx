@@ -1,7 +1,8 @@
 import { cn } from "@elves/ui";
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useThemeStore } from "../../stores/themeStore";
-import { GoalStatusBar, ScheduledMessagesListBar } from "./ComposerAuxBars";
+import { ScheduledMessagesListBar } from "./ComposerAuxBars";
+import { GoalBannerCard } from "./GoalBannerCard";
 import {
   ExternalOwnershipBanner,
   NewChatCreationBar,
@@ -202,15 +203,25 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
             onEditScheduled={props.onEditScheduledMessage}
             onCancelScheduled={props.onCancelScheduledMessage}
           />
-          <GoalStatusBar
-            goal={props.activeGoal}
-            disabled={isDisabled}
-            embedded
-            onPause={props.onPauseGoal}
-            onResume={props.onResumeGoal}
-            onEdit={props.onEditGoal}
-            onCancel={props.onCancelGoal}
-          />
+          {props.activeGoal ? (
+            <div
+              role="region"
+              aria-label="会话目标"
+              className={cn("w-full min-w-0", (props.scheduledMessages?.length ?? 0) > 0 && "shadow-[inset_0_1px_var(--line)]")}
+            >
+              <GoalBannerCard
+                paneId={props.paneId ?? "composer"}
+                goal={props.activeGoal}
+                backend={props.backend}
+                online={props.connected !== false}
+                readOnly={props.capabilities.readOnly || isDisabled}
+                onPause={props.onPauseGoal}
+                onResume={props.onResumeGoal}
+                onEdit={props.onEditGoal}
+                onCancel={props.onCancelGoal}
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
 

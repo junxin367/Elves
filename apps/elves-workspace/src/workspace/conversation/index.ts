@@ -6,13 +6,11 @@ export { ComposerAttachmentsBar, type ComposerAttachmentsBarProps } from "./Comp
 export { ComposerAutocompleteMenu, type ComposerAutocompleteMenuProps } from "./ComposerAutocompleteMenu";
 export {
   FastModeToggle,
-  GoalStatusBar,
   InstanceQuotaIndicator,
   PromptOptimizationControls,
   ScheduledMessagesListBar,
   ScheduledSendDialog,
   type FastModeToggleProps,
-  type GoalStatusBarProps,
   type InstanceQuotaIndicatorProps,
   type PromptOptimizationControlsProps,
   type ScheduledMessagesListBarProps,

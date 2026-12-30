@@ -18,6 +18,7 @@ import { measureE13AfterPlayback } from "./e13.mjs";
 import { E16_SAMPLE_ANSWER_OPACITY_FN, analyzeE16FadeFrames, buildE16Result } from "./e16.mjs";
 import { buildE18PlainResult } from "./e18.mjs";
 import { E21_SAMPLE_ROW_FN_SOURCE, buildE21Result } from "./e21.mjs";
+import { beginA4MobileStreamWatch, finishA4MobileStreamWatch } from "./e22.mjs";
 
 async function runSinglePlayback({
   fixtureName,
@@ -30,6 +31,7 @@ async function runSinglePlayback({
   trackRawSymbols = false,
   trackFade = false,
   extraHistory = null,
+  beforePlay = null,
   afterStop = null,
   speed = 1,
   speedScope = "all-before-end",
@@ -41,6 +43,7 @@ async function runSinglePlayback({
     assetRoot,
     fixturesDir,
     extraHistory,
+    beforePlay,
     afterStop,
     prepareOpts: { noThought, text: plainText ? PLAIN_ANSWER : null },
     playOpts: { speed, speedScope, stopAtEnd: plainText },
@@ -203,6 +206,8 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
   const trackRawSymbols = want("E21") && fixtureName.endsWith("-plain");
   const trackFade = want("E16") && device === "电脑" && fixtureName.endsWith("-plain");
   const wantE13 = want("E13") && fixtureName.endsWith("-plain");
+  const wantE22A4 = Boolean(wantIds?.has("E22_A4")) && device === "手机" && fixtureName === "agy-plain";
+  let a4Watch = null;
   const { metrics, frames, marks, errors, afterStopResult } = await runSinglePlayback({
     fixtureName,
     device,
@@ -212,20 +217,42 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
     trackRawSymbols,
     trackFade,
     extraHistory: wantE13 ? { "th-tools": buildHistory(3, { prefix: "b" }) } : null,
-    afterStop: wantE13
-      ? ({ app, prepared, baseHistory, threadId }) =>
-          measureE13AfterPlayback({
-            app,
-            prepared,
-            baseHistory,
-            threadId,
-            otherThreadId: "th-tools",
-            fixtureName,
-            device,
-            limits,
-            expandViewportTo3000: true,
-          })
+    beforePlay: wantE22A4
+      ? async ({ app }) => {
+          a4Watch = await beginA4MobileStreamWatch({ cdp: app.cdp, limits });
+        }
       : null,
+    afterStop:
+      wantE22A4 || wantE13
+        ? async ({ app, prepared, baseHistory, threadId }) => {
+            // R35-2：先在 390×844 原视口完成 A4 采样，再执行会扩高 3000px 与 Page.reload 的 measureE13AfterPlayback
+            const a4Result = wantE22A4
+              ? await finishA4MobileStreamWatch({
+                  cdp: app.cdp,
+                  before: a4Watch?.before ?? null,
+                  reasons: a4Watch?.reasons ?? ["未启动 E22 A4 流式监听"],
+                  answerIds: prepared.ids,
+                  expectedAnswer: prepared.answer,
+                  limits,
+                  waitMs: 0,
+                })
+              : null;
+            const e13Result = wantE13
+              ? await measureE13AfterPlayback({
+                  app,
+                  prepared,
+                  baseHistory,
+                  threadId,
+                  otherThreadId: "th-tools",
+                  fixtureName,
+                  device,
+                  limits,
+                  expandViewportTo3000: true,
+                })
+              : null;
+            return { a4Result, e13Result };
+          }
+        : null,
     stallGapFrames: limits["E1.stallGapFrames"],
   });
 
@@ -356,8 +383,12 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
     out.push(buildStreamNoFlickerResult({ fixtureName, device, metrics, errors, limits }));
   }
 
-  if (wantE13 && afterStopResult) {
-    out.push(afterStopResult);
+  if (wantE22A4 && afterStopResult?.a4Result) {
+    out.push(afterStopResult.a4Result);
+  }
+
+  if (wantE13 && afterStopResult?.e13Result) {
+    out.push(afterStopResult.e13Result);
   }
 
   return out;

@@ -2100,9 +2100,7 @@ function SceneLpkRootPane02() {
             activeGoal={goalState.activeGoal}
             {...({
               goalRecovery: goalState.recovery,
-              onCheckGoalReceipt: () => goalActionLogRef.current.push("check"),
               onReloadGoal: () => goalActionLogRef.current.push("reload"),
-              onManualUnlockGoal: () => goalActionLogRef.current.push("unlock"),
             } as any)}
             showUserMessageNavRail={false}
           />
@@ -2249,8 +2247,6 @@ function SceneLpkPaneGoal01() {
               {...(sideCfg.useCustomCallbacks
                 ? {
                     onCancelGoal: () => sideActionLogRef.current.push("cancel"),
-                    onCheckGoalReceipt: () => sideActionLogRef.current.push("check"),
-                    onManualUnlockGoal: () => sideActionLogRef.current.push("unlock"),
                   }
                 : {})}
               showUserMessageNavRail={false}
@@ -2272,8 +2268,6 @@ function SceneLpkPaneGoal01() {
                 hasReceiptRequest: sideCfg.hasReceiptRequest,
               } as any)}
               onCancel={() => sideActionLogRef.current.push("card-cancel")}
-              onCheckReceipt={() => sideActionLogRef.current.push("card-check")}
-              onManualUnlock={() => sideActionLogRef.current.push("card-unlock")}
             />
           </div>
         </div>
@@ -7484,32 +7478,34 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
     );
   });
 
-  // 源自旧代码：assets/harness/features/goal/status.js:716-749,883-907
-  test("LP-0386: 无活跃目标时 GoalBannerCard 仍渲染 .goal-recovery-row 并接入查回执/人工解锁与 recovery 构造", async () => {
+  // 源自旧代码：assets/harness/features/goal/status.js:716-749,883-907（按 UI-040 更新：移除恢复行查回执/人工解锁按钮，保留状态提示与重新读取）
+  test("LP-0386: 无活跃目标时 GoalBannerCard 仍渲染 .goal-recovery-row，按 UI-040 移除查回执/人工解锁并保留重新读取与 recovery 构造", async () => {
     await setViewport(1280, 860, false);
     await openSubScene("lp0386_0449");
 
-    // 1) 无 activeGoal 但存在 goalRecovery 时，ConversationPane 必须渲染 GoalBannerCard 与 .goal-recovery-row
+    // 1) 无 activeGoal 但存在 goalRecovery 时，ConversationPane 必须渲染 GoalBannerCard 与 .goal-recovery-row，且仅保留状态文案与「重新读取」
     await waitForPageCondition(cdp, `Boolean(document.querySelector('#lp0386-host [data-role="goal-recovery-row"]'))`, { timeoutMs: 2000 });
     const rowCheck = await cdp.eval(`(() => {
       window.__lpkRootPane02.lp0386.resetActions();
       const row = document.querySelector('#lp0386-host [data-role="goal-recovery-row"]');
       const buttons = Array.from(row.querySelectorAll('button'));
       const checkBtn = buttons.find(b => b.textContent?.includes('查回执'));
-      const unlockBtn = buttons.find(b => b.textContent?.includes('已人工确认'));
-      checkBtn?.click();
-      unlockBtn?.click();
+      const unlockBtn = buttons.find(b => b.textContent?.includes('已人工确认') || b.textContent?.includes('解除锁定'));
+      const reloadBtn = buttons.find(b => b.textContent?.includes('重新读取'));
+      reloadBtn?.click();
       return {
         text: row.textContent || '',
         hasCheck: Boolean(checkBtn),
         hasUnlock: Boolean(unlockBtn),
+        hasReload: Boolean(reloadBtn),
         actions: window.__lpkRootPane02.lp0386.getActions(),
       };
     })()`);
     assert.match(rowCheck.text, /正在确认目标操作结果/);
-    assert.equal(rowCheck.hasCheck, true, "恢复行必须渲染「查回执」按钮");
-    assert.equal(rowCheck.hasUnlock, true, "恢复行必须渲染「已人工确认」按钮");
-    assert.deepEqual(rowCheck.actions, ["check", "unlock"]);
+    assert.equal(rowCheck.hasCheck, false, "UI-040：恢复行不得再渲染「查回执」按钮");
+    assert.equal(rowCheck.hasUnlock, false, "UI-040：恢复行不得再渲染「已人工确认 / 解除锁定」按钮");
+    assert.equal(rowCheck.hasReload, true, "恢复行必须保留「重新读取」按钮");
+    assert.deepEqual(rowCheck.actions, ["reload"]);
 
     // 2) 校验 buildActiveGoalRecoveryNotice 分支（unknown 同设备 / 旧设备 / 普通在途 / goalComposerRecoveries）
     const noticeCheck = await cdp.eval(`(() => {
@@ -7548,10 +7544,12 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
       };
     })()`);
     assert.equal(noticeCheck.missingFn, false, "WorkspaceRootApp 必须导出 buildActiveGoalRecoveryNotice");
-    assert.equal(noticeCheck.sameDeviceUnknown?.canCheckReceipt, true);
-    assert.equal(noticeCheck.sameDeviceUnknown?.canUnlock, true);
+    assert.equal(noticeCheck.sameDeviceUnknown?.canCheckReceipt, false);
+    assert.equal(noticeCheck.sameDeviceUnknown?.canUnlock, false);
+    assert.equal(noticeCheck.sameDeviceUnknown?.canReload, true);
     assert.equal(noticeCheck.oldDevice?.canCheckReceipt, false);
-    assert.equal(noticeCheck.oldDevice?.canUnlock, true);
+    assert.equal(noticeCheck.oldDevice?.canUnlock, false);
+    assert.equal(noticeCheck.oldDevice?.canReload, true);
     assert.match(noticeCheck.oldDevice?.text ?? "", /旧设备/);
     assert.equal(noticeCheck.normalPending, null, "普通在途未就绪回执不得提前展示恢复行");
     assert.equal(noticeCheck.composerOnly?.text, "创建目标待核对回执");
@@ -7745,8 +7743,8 @@ describe("LPK-pane-goal-01", () => {
     await session?.close?.();
   });
 
-  // 源自旧位置：assets/harness/features/goal/status.js:511-534,609-684,716-809 & scripts/goal-completed-event.test.mjs:393
-  test("LP-0605: 目标编辑弹窗状态提示、侧边紧凑目标条 goalClear/停止目标事务与待确认回执（查回执/解除锁定）", async () => {
+  // 源自旧位置：assets/harness/features/goal/status.js:511-534,609-684,716-809 & scripts/goal-completed-event.test.mjs:393（按 UI-040 更新：移除查回执/解除锁定按钮，保留同行提示与停止禁用态）
+  test("LP-0605: 目标编辑弹窗状态提示、侧边紧凑目标条 goalClear/停止目标事务与待确认回执（按 UI-040 移除查回执/解除锁定）", async () => {
     await session.setViewport(1280, 860, false);
     await openSubScene("lp0605");
 
@@ -7841,10 +7839,14 @@ describe("LPK-pane-goal-01", () => {
       };
     })()`);
 
-    assert.equal(protoCheck.sOldDev.statusText, "回执属于旧设备授权，已锁定重复提交");
+    assert.equal(protoCheck.sOldDev.statusText, "目标操作待确认，请稍后刷新状态。");
     assert.equal(protoCheck.sOldDev.inputDisabled, true);
     assert.equal(protoCheck.sOldDev.saveDisabled, true);
+    assert.equal(protoCheck.sOldDev.checkHidden, true);
+    assert.equal(protoCheck.sOldDev.unlockHidden, true);
     assert.equal(protoCheck.sReady.statusText, "正在确认目标操作结果。");
+    assert.equal(protoCheck.sReady.checkHidden, true);
+    assert.equal(protoCheck.sReady.unlockHidden, true);
     assert.equal(protoCheck.sBusy.statusText, "正在处理目标操作…");
     assert.equal(protoCheck.sChanged.statusText, "原生目标已发生变化，当前草稿未丢失；请取消后重新打开编辑。");
     assert.equal(protoCheck.sChanged.saveDisabled, true);
@@ -7909,35 +7911,35 @@ describe("LPK-pane-goal-01", () => {
       await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({ ...prev, stopping: false, goalClear: false }))`);
       await waitForPageCondition(session.cdp, `!document.querySelector('#lp0605-pane-box [aria-label="停止当前目标模式"]')`, { timeoutMs: 2000 });
 
-      // 有目标 + 同设备就绪待核对回执：卡内显示「查回执」和「解除锁定」，停止按钮禁用
+      // 有目标 + 同设备就绪待核对回执：按 UI-040 不再渲染「查回执」和「解除锁定」，保持停止按钮禁用
       await session.cdp.eval(`window.__lpkPaneGoal01.lp0605.setSideCfg(prev => ({
         ...prev,
         goalClear: true,
         pendingRecord: { id: "rec-same", deviceId: "dev-1", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "side-goal-t1", operation: "delete", objective: "侧边紧凑目标测试", expectedCreatedAt: 1700000000, expectedObjective: "侧边紧凑目标测试", expectedStatus: "active" } },
       }))`);
-      await waitForPageCondition(
-        session.cdp,
-        `Array.from(document.querySelectorAll('#lp0605-card-box button')).some(b => b.textContent?.trim() === "解除锁定")`,
-        { timeoutMs: 2000 },
-      );
+      await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0605-card-box [aria-label="停止当前目标模式"]')?.disabled)`, {
+        timeoutMs: 2000,
+      });
       const withPending = await session.cdp.eval(`(() => {
         const btns = Array.from(document.querySelectorAll('#lp0605-card-box button')).map(b => ({ text: b.textContent?.trim(), label: b.getAttribute('aria-label'), disabled: b.disabled }));
         return { btns };
       })()`);
-      assert.ok(
-        withPending.btns.some(b => b.text === "查回执" && !b.disabled),
-        "同设备待核对回执应显示可用「查回执」",
+      assert.equal(
+        withPending.btns.some(b => b.text === "查回执"),
+        false,
+        "UI-040：同设备待核对回执不得再渲染「查回执」",
       );
-      assert.ok(
+      assert.equal(
         withPending.btns.some(b => b.text === "解除锁定"),
-        "紧凑条解锁按钮文案必须为「解除锁定」",
+        false,
+        "UI-040：紧凑条不得再渲染「解除锁定」",
       );
       assert.ok(
         withPending.btns.some(b => b.text === "停止目标" && b.disabled),
         "存在待核对回执锁时必须禁用停止按钮",
       );
 
-      // 空目标 + 旧设备待核对回执：渲染 .goal-recovery-row，文案「目标操作回执属于旧设备授权。」，仅「解除锁定」无「查回执」
+      // 空目标 + 旧设备待核对回执：渲染 .goal-recovery-row，保留状态提示，不再渲染「解除锁定」或「查回执」
       await session.cdp.eval(`(() => {
         const { GoalStateMod } = window.__lpkPaneGoal01.mods;
         GoalStateMod.setGoalEditPendingFor("side-goal-t1", { id: "rec-old-dev", deviceId: "dev-other", state: "unknown", time: Date.now() - 10_000, payload: { threadId: "side-goal-t1", operation: "delete", objective: "旧目标", expectedCreatedAt: 1700000000, expectedObjective: "旧目标", expectedStatus: "active" } });
@@ -7955,7 +7957,7 @@ describe("LPK-pane-goal-01", () => {
         return { text: row?.textContent || '', texts, hasPaneRow: Boolean(paneRow) };
       })()`);
       assert.match(oldDevDom.text, /目标操作回执属于旧设备授权。/);
-      assert.deepEqual(oldDevDom.texts, ["解除锁定"], "旧设备授权恢复行仅允许「解除锁定」，不得显示「查回执」");
+      assert.deepEqual(oldDevDom.texts, [], "UI-040：侧边旧设备授权恢复行不得再渲染「解除锁定」或「查回执」");
       assert.equal(oldDevDom.hasPaneRow, true, "ConversationPane 侧边面板空目标存在待核对回执时不得被 activeGoal 短路，必须渲染 .goal-recovery-row");
 
       await session.cdp.eval(`window.__lpkPaneGoal01.mods.GoalStateMod.clearAllGoalEditState()`);

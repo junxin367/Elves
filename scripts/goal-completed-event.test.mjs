@@ -299,79 +299,10 @@ test("[LP-0601] updateGoalLiveView 覆盖 Codex 无上限、剩余 Token、精�
   assert.equal(domAgy.metrics.hidden, true);
 });
 
-/* ---------- LP-0130：旧用例 priority-sort.test.mjs:2354 ---------- */
-test("[LP-0130] confirmUnlockGoalEditPending 覆盖弹窗确认、并发重验、状态清空与可选局部刷新回调", async () => {
+/* ---------- LP-0130（按 UI-040 更新）：移除目标解锁确认流程，保留 GoalEditDialog 禁遮罩关闭守卫 ---------- */
+test("[LP-0130] UI-040 移除 confirmUnlockGoalEditPending 并保持 GoalEditDialog 禁遮罩关闭", async () => {
   const goalStatusMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/status.ts");
-  assert.equal(typeof goalStatusMod.confirmUnlockGoalEditPending, "function");
-  const { confirmUnlockGoalEditPending } = goalStatusMod;
-  const cases = [
-    {
-      threadId: "thread-goal-1",
-      confirmResult: false,
-      mutatePending: false,
-      withCallback: true,
-      expected: false,
-      expectedEvents: [],
-      checkPrompt: true,
-    },
-    {
-      threadId: "thread-goal-2",
-      confirmResult: true,
-      mutatePending: true,
-      withCallback: true,
-      expected: false,
-      expectedEvents: [],
-    },
-    {
-      threadId: "thread-goal-3",
-      confirmResult: true,
-      mutatePending: false,
-      withCallback: false,
-      expected: true,
-      expectedEvents: [
-        ["setPending", "thread-goal-3", null],
-        ["setDraft", "thread-goal-3", null],
-        ["notifyChanged", "thread-goal-3"],
-      ],
-    },
-    {
-      threadId: "thread-goal-4",
-      confirmResult: true,
-      mutatePending: false,
-      withCallback: true,
-      expected: true,
-      expectedEvents: [["setPending", "thread-goal-4", null], ["setDraft", "thread-goal-4", null], ["notifyChanged", "thread-goal-4"], ["onUnlocked"]],
-    },
-  ];
-  for (const tc of cases) {
-    const confirmCalls = [];
-    const events = [];
-    let livePending = { id: `rec-${tc.threadId}` };
-    const result = await confirmUnlockGoalEditPending(tc.threadId, {
-      confirm: async (title, message, okLabel, danger) => {
-        confirmCalls.push({ title, message, okLabel, danger });
-        if (tc.mutatePending) livePending = { id: `mutated-${tc.threadId}` };
-        return tc.confirmResult;
-      },
-      getPending: () => livePending,
-      setPending: (...args) => events.push(["setPending", ...args]),
-      setDraft: (...args) => events.push(["setDraft", ...args]),
-      notifyChanged: id => events.push(["notifyChanged", id]),
-      ...(tc.withCallback ? { onUnlocked: () => events.push(["onUnlocked"]) } : {}),
-    });
-    assert.equal(result, tc.expected);
-    assert.deepEqual(events, tc.expectedEvents);
-    if (tc.checkPrompt) {
-      assert.deepEqual(confirmCalls, [
-        {
-          title: "解除目标操作锁定",
-          message: "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-          okLabel: "已核对，解除锁定",
-          danger: true,
-        },
-      ]);
-    }
-  }
+  assert.equal("confirmUnlockGoalEditPending" in goalStatusMod, false, "UI-040：protocol/goal/status.ts 必须移除 confirmUnlockGoalEditPending");
   // LP-0130：GoalEditDialog 表单弹窗须禁用遮罩关闭（closeOnBackdropClick={false}），避免点击嵌套 ConfirmDialog 取消时误关外层编辑弹窗
   const goalEditDialogSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/GoalEditDialog.tsx"), "utf8");
   assert.doesNotMatch(
@@ -1163,7 +1094,7 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
   const goalCardMod = await server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx");
   const { GoalBannerCard, resolveGoalBannerControlState } = goalCardMod;
 
-  // 1) 编辑按钮全状态矩阵（待核对回执 / 编辑中 / 已完成 / 只读 / 离线 / 未就绪 / 正常）
+  // 1) 编辑按钮全状态矩阵（UI-040 移除核对回执后：待确认锁定编辑 / 编辑中 / 已完成 / 只读 / 离线 / 未就绪 / 正常）
   const pendingCtrl = resolveGoalBannerControlState({
     goal: { status: "active", objective: "目标" },
     ready: true,
@@ -1171,9 +1102,9 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
     online: false,
     readOnly: false,
   });
-  assert.equal(pendingCtrl.editDisabled, false, "存在 pendingRecord 且 ready 时编辑按钮必须保持可点以便核对回执");
-  assert.equal(pendingCtrl.editLabel, "核对目标操作回执");
-  assert.equal(pendingCtrl.editTitle, "目标操作待确认，点击核对回执");
+  assert.equal(pendingCtrl.editDisabled, true, "UI-040：存在 pendingRecord 时编辑按钮锁定，不再引导核对回执");
+  assert.equal(pendingCtrl.editLabel, "编辑目标");
+  assert.equal(pendingCtrl.editTitle, "正在确认目标操作结果");
   assert.equal(pendingCtrl.toggleDisabled, true);
   assert.equal(pendingCtrl.deleteDisabled, true);
 
@@ -1246,6 +1177,8 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
   assert.match(budgetHtml, /aria-label="删除目标"/);
   assert.match(budgetHtml, /goal-edit-button/);
   assert.match(budgetHtml, /goal-delete-button/);
+  assert.match(budgetHtml, />预算受限的目标</, "UI-040：主目标卡标题必须使用 statusInfo.title");
+  assert.match(budgetHtml, /#b7791f/, "UI-040：budgetLimited 靶心图标必须使用 #b7791f 着色");
 
   const usageHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {
@@ -1262,6 +1195,7 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
   assert.match(usageHtml, /aria-label="开始目标"/, "usageLimited 必须渲染为「开始目标」");
   assert.doesNotMatch(usageHtml, /aria-label="暂停目标"/, "usageLimited 不得错误渲染「暂停目标」");
   assert.match(usageHtml, /title="当前用量受限"/);
+  assert.match(usageHtml, />用量受限的目标</, "UI-040：usageLimited 标题必须使用 statusInfo.title");
 
   const completeHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {
@@ -1276,6 +1210,7 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
     }),
   );
   assert.match(completeHtml, /title="已完成目标不能编辑"/);
+  assert.match(completeHtml, />已完成的目标</);
 
   const offlineHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {
@@ -1290,6 +1225,50 @@ test("[LP-0607] GoalBannerCard 主目标卡完整对齐编辑/暂停开始/删�
     }),
   );
   assert.match(offlineHtml, /title="本机连接中断"/);
+  assert.match(offlineHtml, />进行中的目标</);
+});
+
+test("回归（UI-040）：GoalEditDialog 移除回执核对与解锁并合入同行 .goal-edit-meta-row，ConfirmDialog 支持手机 2 等分 40px 按钮且不误撑关闭钮", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getGoalSsrServer();
+  const [dialogMod, rootMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/GoalEditDialog.tsx"),
+    server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx"),
+  ]);
+
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const dialogCode = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/GoalEditDialog.tsx"), "utf8"));
+  assert.doesNotMatch(dialogCode, /goal-edit-receipt-actions/, "UI-040：GoalEditDialog 必须移除 .goal-edit-receipt-actions");
+  assert.doesNotMatch(dialogCode, /confirmUnlockGoalEditPending/, "UI-040：GoalEditDialog 必须移除解除锁定确认流程");
+  assert.doesNotMatch(dialogCode, /已在桌面核对|查回执/, "UI-040：GoalEditDialog 不得残留核对回执或解锁按钮文案");
+  assert.match(dialogCode, /goal-edit-meta-row/, "UI-040：.goal-edit-status 必须并入字数行左侧组成 .goal-edit-meta-row");
+  assert.match(dialogCode, /grid-cols-\[repeat\(3,76px\)\]/, "UI-040：PC 端底部 3 按钮必须为 3×76px");
+  assert.match(dialogCode, /max-\[760px\]:min-h-\[52px\]/, "UI-040：手机 375px 编辑框头须为 min-height: 52px");
+  assert.match(dialogCode, /max-\[760px\]:p-3/, "UI-040：手机 375px 编辑框内容内边距须为 12px");
+
+  // ConfirmDialog 支持 mobileEqualActions（手机宽 calc(100%-16px) + 底栏 2 等分 40px 按钮，禁 [&_button] 误撑右上 h-7 关闭钮）
+  const uiDialogCode = stripComments(readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Dialog.tsx"), "utf8"));
+  assert.match(uiDialogCode, /mobileEqualActions/, "UI-040：ConfirmDialog 必须支持 mobileEqualActions prop");
+  assert.match(uiDialogCode, /max-\[760px\]:w-\[calc\(100%-16px\)\]/, "UI-040：ConfirmDialog 手机端宽度须支持 calc(100% - 16px)");
+  assert.match(uiDialogCode, /max-\[760px\]:grid-cols-2/, "UI-040：ConfirmDialog 手机端底栏须支持 2 等分网格");
+  assert.match(uiDialogCode, /max-\[760px\]:h-10 max-\[760px\]:w-full/, "UI-040：ConfirmDialog 手机端操作按钮须为 40px 等宽");
+  assert.doesNotMatch(uiDialogCode, /\[&_button\]/, "UI-040：禁止使用 [&_button] 选择器误撑右上角 h-7 关闭按钮");
+
+  // WorkspaceRootApp 删除目标确认弹窗启用 mobileEqualActions 且移除 onManualUnlockGoal
+  const rootCode = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8"));
+  assert.doesNotMatch(rootCode, /onManualUnlockGoal\s*:/, "UI-040：WorkspaceRootApp 必须移除目标解锁确认流程 onManualUnlockGoal");
+  const goalConfirm = rootMod.resolveRootConfirmDialogContent({
+    kind: "protocol",
+    title: "删除目标",
+    body: "删除当前目标？会话消息会保留。",
+    confirmLabel: "删除目标",
+    danger: true,
+    className: "goal",
+  });
+  assert.equal(goalConfirm.mobileEqualActions, true, "UI-040：删除目标确认弹窗必须启用 mobileEqualActions");
+  assert.equal(typeof dialogMod.GoalEditDialog, "function");
+  assert.equal(typeof renderToStaticMarkup, "function");
 });
 
 // 搬运并补全旧用例：scripts/goal-completed-event.test.mjs:179,393,661,788
@@ -1774,10 +1753,10 @@ test("[LP-0840] shouldSuppressReadReport 遵守 autoFollow=false 抑制自动已
   assert.equal(paneMod.shouldSuppressPaneAutoRead({ windowMode: "live_tail", isReadOnly: false, autoFollow: false }), true);
   assert.equal(paneMod.shouldSuppressPaneAutoRead({ windowMode: "live_tail", isReadOnly: false, autoFollow: true }), false);
 
-  // 核对 ConversationPane 真实透传 GoalBannerCard / UserMessageNavRail / autoFollow 有效接线（OPT-035 已移除 syncErrorMessage/onRetrySync 同步警告卡透传）
+  // 核对 ConversationPane 真实透传 UserMessageNavRail / autoFollow 有效接线（UI-040 已移除核对回执 onCheckReceipt 与手工解除锁定 onManualUnlock）
   const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(paneSrc, /onCheckReceipt=/, "ConversationPane 必须透传 GoalBannerCardProps.onCheckReceipt");
-  assert.match(paneSrc, /onManualUnlock=/, "ConversationPane 必须透传 GoalBannerCardProps.onManualUnlock");
+  assert.doesNotMatch(paneSrc, /onCheckReceipt=/, "UI-040：ConversationPane 不得残留已移除的 onCheckReceipt");
+  assert.doesNotMatch(paneSrc, /onManualUnlock=/, "UI-040：ConversationPane 不得残留已移除的 onManualUnlock");
   assert.match(paneSrc, /onJumpToRemoteTurn=\{props\.onJumpToRemoteTurn\}/, "ConversationPane 必须透传 UserMessageNavRailProps.onJumpToRemoteTurn");
   assert.match(paneSrc, /onScrollToVirtualTurn=\{handleScrollToVirtualTurn\}/, "ConversationPane 必须透传 UserMessageNavRailProps.onScrollToVirtualTurn");
   assert.match(paneSrc, /autoFollow/, "ConversationPane 必须透传 autoFollow 给已读抑制判定");

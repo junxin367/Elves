@@ -233,9 +233,7 @@ export interface GoalBannerCardProps {
   readonly onResume?: () => void;
   readonly onEdit?: () => void;
   readonly onCancel?: () => void;
-  readonly onCheckReceipt?: () => void;
   readonly onReload?: () => void;
-  readonly onManualUnlock?: () => void;
   readonly className?: string;
 }
 
@@ -294,11 +292,12 @@ export function resolveGoalBannerControlState(params: {
   const toggleAllowedStatus = status === "active" || status === "paused" || status === "blocked";
   const toggleCapAllowed = running ? caps?.goalPause !== false : caps?.goalResume !== false;
   // 按 threadId 完全隔离：只锁定当前会话的待确认目标操作或未提交草稿，不同会话之间互不阻塞。（LP-0607 按 6072e9be6 恢复）
+  // 用户要求（UI-040）：移除目标核对回执交互，存在待确认操作时直接锁定编辑按钮。
   const locked = !ready || hasPending || editing || !online || readOnly || isAgy || params.stopping === true;
-  const editDisabled = !ready || isAgy || (!hasPending && (!editable || readOnly || !online || params.stopping === true));
-  const editLabel = hasPending ? "核对目标操作回执" : editing ? "继续编辑目标" : "编辑目标";
+  const editDisabled = !ready || isAgy || hasPending || !editable || readOnly || !online || params.stopping === true;
+  const editLabel = editing ? "继续编辑目标" : "编辑目标";
   const editTitle = hasPending
-    ? "目标操作待确认，点击核对回执"
+    ? "正在确认目标操作结果"
     : editing
       ? "继续编辑目标"
       : !editable
@@ -328,6 +327,14 @@ export function resolveGoalBannerControlState(params: {
   };
 }
 
+/** 用户要求（UI-040）：靶心图标按 5 态着色（active/complete 绿、paused/budgetLimited/usageLimited #b7791f、blocked --danger）。 */
+function resolveGoalStatusIconClass(tone: string | undefined): string {
+  if (tone === "active" || tone === "complete") return "text-green";
+  if (tone === "paused" || tone === "budgetLimited" || tone === "usageLimited") return "text-[#b7791f] [:root[data-theme=dark]_&]:text-[#f4bb4f]";
+  if (tone === "blocked") return "text-danger";
+  return "text-muted";
+}
+
 function GoalBannerMetrics({
   liveMetrics,
   effectiveDuration,
@@ -336,7 +343,7 @@ function GoalBannerMetrics({
   readonly effectiveDuration: string | null;
 }) {
   return (
-    <dl className="goal-metrics m-0 flex flex-wrap gap-x-4 gap-y-1.5 text-[length:var(--menu-description-font-size,11px)] text-muted">
+    <dl className="goal-metrics m-0 flex flex-wrap gap-x-4 gap-y-[7px] text-[10.5px] text-muted max-[760px]:grid max-[760px]:grid-cols-2 max-[760px]:gap-x-2.5">
       {liveMetrics.tokensUsed !== null ? (
         <div className="goal-metric goal-metric-tokens-used flex gap-1.5">
           <dt>已用 Token</dt>
@@ -404,9 +411,7 @@ export function GoalBannerCard({
   onResume,
   onEdit,
   onCancel,
-  onCheckReceipt,
   onReload,
-  onManualUnlock,
   className,
 }: GoalBannerCardProps) {
   const normalizedGoal = useMemo(() => normalizeGoalForProtocol(goal, backend), [goal, backend]);
@@ -467,27 +472,18 @@ export function GoalBannerCard({
     if (compact && compactState?.showRecoveryRow) {
       return {
         text: compactState.recoveryText,
-        canCheckReceipt: compactState.canCheckReceipt,
-        checkReceiptDisabled: compactState.checkReceiptDisabled,
-        checkReceiptAriaLabel: compactState.checkReceiptAriaLabel,
-        canUnlock: compactState.canUnlock,
-        unlockLabel: compactState.unlockLabel,
-        unlockAriaLabel: compactState.unlockAriaLabel,
       };
     }
     if (recovery) return recovery;
-    // 按 6072e9be6 恢复（LP-0606）：旧位置 assets/harness/features/goal/status.js:891-907；
-    // 主会话无当前未完成目标但存在待确认目标操作回执时，展示 .goal-recovery-row 与「核对」入口。
+    // 用户要求（UI-040）：主会话无当前未完成目标但存在待确认目标操作回执时，保留状态提示与重新读取，不再展示核对回执/解锁按钮。
     if (!compact && !displayGoal && pendingRecord) {
       return {
         text: "正在确认目标操作结果。",
-        canCheckReceipt: true,
-        checkReceiptLabel: "核对",
-        checkReceiptAriaLabel: "核对目标操作回执",
+        canReload: online,
       };
     }
     return null;
-  }, [compact, compactState, displayGoal, pendingRecord, recovery]);
+  }, [compact, compactState, displayGoal, online, pendingRecord, recovery]);
 
   if (!displayGoal && !effectiveRecovery) return null;
 
@@ -506,9 +502,7 @@ export function GoalBannerCard({
     stopping,
     goalClearAllowed,
   });
-  const showCompactControls = Boolean(
-    compact && compactState && displayGoal && ((compactState.canStop && onCancel) || compactState.canCheckReceipt || compactState.canUnlock),
-  );
+  const showCompactControls = Boolean(compact && compactState && displayGoal && compactState.canStop && onCancel);
   const showFullControls = Boolean(
     displayGoal &&
       controlState.showControls &&
@@ -532,9 +526,6 @@ export function GoalBannerCard({
     : displayGoal?.source === "claude" && typeof displayGoal.reason === "string"
       ? displayGoal.reason.trim()
       : "";
-  // 按 6072e9be6 恢复（LP-0606 / LP-0386）：主会话无活跃目标但存在待确认编辑回执（pendingRecord）时「核对」优先打开 GoalEditDialog；
-  // 仅存在目标创建恢复（composerRecovery）时继续走 onCheckReceipt 直接查询回执。
-  const recoveryCheckHandler = !compact && !displayGoal && pendingRecord && onEdit ? onEdit : (onCheckReceipt ?? (!compact ? onEdit : undefined));
 
   return (
     <div
@@ -543,34 +534,58 @@ export function GoalBannerCard({
       data-pane-id={paneId}
       data-goal-status={displayGoal?.status ?? "recovery"}
       data-goal-compact={compact ? "true" : undefined}
-      className={cn("goal-area rounded-[10px] border border-line bg-side text-fg", className)}
+      // 用户要求（UI-040）：主会话目标卡融合进单层 .composer-context（零外框套盒），侧边保持独立紧凑条。
+      className={cn("goal-area text-fg", compact ? "rounded-[10px] border border-line bg-control" : "bg-transparent", className)}
     >
       {displayGoal ? (
-        <div className="goal-card-shell flex items-start justify-between gap-2 px-2.5 py-1.5">
-          <details className="goal-card min-w-0 flex-1" open={detailsOpen} onToggle={ev => setDetailsOpen((ev.currentTarget as HTMLDetailsElement).open)}>
-            {/* 按 6072e9be6 恢复（LP-0606）：旧位置 assets/harness/features/goal/status.js:914 */}
+        <div
+          className={cn(
+            "goal-card-shell min-w-0",
+            compact
+              ? "flex items-start justify-between gap-2 px-2.5 py-1.5"
+              : cn("grid items-start", showControls ? "grid-cols-[minmax(0,1fr)_34px]" : "grid-cols-1"),
+          )}
+        >
+          <details
+            className={cn("goal-card min-w-0 border-0 bg-transparent", compact && "flex-1", statusInfo?.tone && `goal-${statusInfo.tone}`)}
+            open={detailsOpen}
+            onToggle={ev => setDetailsOpen((ev.currentTarget as HTMLDetailsElement).open)}
+          >
+            {/* 用户要求（UI-040）：使用 target 靶心图标按 5 态着色，标题使用 statusInfo.title，摘要行高度对齐 --composer-context-row-height */}
             <summary
               title="查看目标详情"
-              className="goal-summary flex cursor-pointer list-none items-center gap-2 text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none]"
+              className={cn(
+                "goal-summary flex cursor-pointer list-none items-center gap-2 select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+                compact
+                  ? "text-[length:var(--control-font-size-md,13px)]"
+                  : "min-h-[var(--composer-context-row-height,34px)] max-[760px]:min-h-[36px] px-2.5 py-1 text-[length:var(--font-size,14px)]",
+              )}
             >
               <span className="goal-heading inline-flex shrink-0 items-center gap-1.5">
-                <Icon name="sparkles" size={14} className="text-accent-text" />
-                <strong className="font-semibold">{statusInfo?.label || "目标"}</strong>
+                <Icon name="target" size={14} className={resolveGoalStatusIconClass(statusInfo?.tone)} />
+                <strong className="font-semibold whitespace-nowrap text-fg">{statusInfo?.title || "目标"}</strong>
               </span>
-              <span className="goal-preview min-w-0 flex-1 truncate text-muted">{displayGoal.objective}</span>
+              <span className="goal-preview block min-w-0 flex-1 truncate leading-[1.4] text-muted">{displayGoal.objective}</span>
               {liveDurationText ? (
-                <span data-role="goal-duration" className="goal-duration shrink-0 text-[length:var(--control-font-size-sm,12px)] tabular-nums text-muted">
+                <span data-role="goal-duration" className="goal-duration shrink-0 text-[12px] tabular-nums whitespace-nowrap text-muted">
                   {liveDurationText}
                 </span>
               ) : null}
             </summary>
 
-            <div className="goal-body mt-1.5 max-h-[min(30dvh,240px)] overflow-auto border-t border-line pt-2 text-[length:var(--control-font-size-sm,12px)] select-text">
-              <p className="goal-objective m-0 mb-2 whitespace-pre-wrap break-words leading-[1.6] text-fg">{displayGoal.objective}</p>
+            <div
+              className={cn(
+                "goal-body min-w-0 max-h-[min(30dvh,240px)] overflow-auto border-t border-line text-[12px] select-text",
+                compact ? "mt-1.5 pt-2" : "px-3 pb-2.5",
+              )}
+            >
+              <p className="goal-objective my-2.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-[1.6] text-fg">{displayGoal.objective}</p>
               {/* 按 6072e9be6 恢复（LP-0606）：旧位置 assets/harness/features/goal/status.js:923-924 */}
-              {claudeGoalReason ? <p className="goal-reason m-0 mb-2 whitespace-pre-wrap break-words leading-[1.5] text-muted">{claudeGoalReason}</p> : null}
+              {claudeGoalReason ? (
+                <p className="goal-reason m-0 mb-2.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-[1.5] text-muted">{claudeGoalReason}</p>
+              ) : null}
               {isAgyReadOnly ? (
-                <p className="goal-agy-note m-0 mb-2 whitespace-pre-wrap break-words leading-[1.5] text-muted">
+                <p className="goal-agy-note m-0 mb-2.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-[1.5] text-muted">
                   当前轮次由 Antigravity 原生 /goal 执行。如需停止，请先点击停止中断本轮，再发消息告知停止追求该目标。
                 </p>
               ) : null}
@@ -588,26 +603,17 @@ export function GoalBannerCard({
               onResume={onResume}
               onEdit={onEdit}
               onCancel={onCancel}
-              onCheckReceipt={onCheckReceipt}
-              onManualUnlock={onManualUnlock}
             />
           ) : null}
         </div>
       ) : null}
 
-      {effectiveRecovery ? (
-        <GoalBannerRecoveryRow
-          effectiveRecovery={effectiveRecovery}
-          recoveryCheckHandler={recoveryCheckHandler}
-          onReload={onReload}
-          onManualUnlock={onManualUnlock}
-        />
-      ) : null}
+      {effectiveRecovery ? <GoalBannerRecoveryRow effectiveRecovery={effectiveRecovery} onReload={onReload} /> : null}
     </div>
   );
 }
 
-type GoalBannerControlsProps = Pick<GoalBannerCardProps, "onPause" | "onResume" | "onEdit" | "onCancel" | "onCheckReceipt" | "onManualUnlock"> & {
+type GoalBannerControlsProps = Pick<GoalBannerCardProps, "onPause" | "onResume" | "onEdit" | "onCancel"> & {
   readonly compact: boolean;
   readonly compactState: ReturnType<typeof evaluateCompactGoalState> | null;
   readonly controlState: GoalBannerControlState;
@@ -615,32 +621,21 @@ type GoalBannerControlsProps = Pick<GoalBannerCardProps, "onPause" | "onResume" 
 };
 
 function GoalBannerControls(props: GoalBannerControlsProps) {
-  const { compact, compactState, controlState, detailsOpen, onPause, onResume, onEdit, onCancel, onCheckReceipt, onManualUnlock } = props;
+  const { compact, compactState, controlState, detailsOpen, onPause, onResume, onEdit, onCancel } = props;
   return (
-    <div data-role="goal-controls" className={cn("goal-controls flex shrink-0 items-center gap-1", !compact && "flex-col")}>
+    <div
+      data-role="goal-controls"
+      className={cn(
+        "goal-controls flex shrink-0 items-center gap-1",
+        !compact && "flex-col pt-[calc((var(--composer-context-row-height,34px)-var(--control-inline-size,28px))/2)] pb-1",
+      )}
+    >
       {compact && compactState ? (
         <>
-          {/* 按 6072e9be6 恢复（LP-0605）：旧位置 assets/harness/features/goal/status.js:796-809 */}
+          {/* 用户要求（UI-040）：侧边紧凑条仅保留停止目标按钮，移除核对回执与解除锁定按钮 */}
           {compactState.canStop && onCancel ? (
             <Button variant="secondary" size="sm" compact disabled={compactState.stopDisabled} aria-label={compactState.stopAriaLabel} onClick={onCancel}>
               {compactState.stopLabel}
-            </Button>
-          ) : null}
-          {compactState.canCheckReceipt && onCheckReceipt ? (
-            <Button
-              variant="text"
-              size="sm"
-              compact
-              disabled={compactState.checkReceiptDisabled}
-              aria-label={compactState.checkReceiptAriaLabel}
-              onClick={onCheckReceipt}
-            >
-              查回执
-            </Button>
-          ) : null}
-          {compactState.canUnlock && onManualUnlock ? (
-            <Button variant="text" size="sm" compact aria-label={compactState.unlockAriaLabel} onClick={onManualUnlock}>
-              {compactState.unlockLabel}
             </Button>
           ) : null}
         </>
@@ -698,12 +693,11 @@ function GoalBannerControls(props: GoalBannerControlsProps) {
   );
 }
 
-type GoalBannerRecoveryRowProps = Pick<GoalBannerCardProps, "onReload" | "onManualUnlock"> & {
+type GoalBannerRecoveryRowProps = Pick<GoalBannerCardProps, "onReload"> & {
   readonly effectiveRecovery: GoalRecoveryNotice;
-  readonly recoveryCheckHandler?: () => void;
 };
 
-function GoalBannerRecoveryRow({ effectiveRecovery, recoveryCheckHandler, onReload, onManualUnlock }: GoalBannerRecoveryRowProps) {
+function GoalBannerRecoveryRow({ effectiveRecovery, onReload }: GoalBannerRecoveryRowProps) {
   return (
     <div
       data-role="goal-recovery-row"
@@ -711,26 +705,9 @@ function GoalBannerRecoveryRow({ effectiveRecovery, recoveryCheckHandler, onRelo
     >
       <span className="min-w-0 flex-1 break-words select-text">{effectiveRecovery.text}</span>
       <div className="flex shrink-0 items-center gap-1">
-        {effectiveRecovery.canCheckReceipt && recoveryCheckHandler ? (
-          <Button
-            variant="text"
-            size="sm"
-            compact
-            disabled={effectiveRecovery.checkReceiptDisabled}
-            aria-label={effectiveRecovery.checkReceiptAriaLabel || "核对目标操作回执"}
-            onClick={recoveryCheckHandler}
-          >
-            {effectiveRecovery.checkReceiptLabel || "查回执"}
-          </Button>
-        ) : null}
         {effectiveRecovery.canReload && onReload ? (
           <Button variant="text" size="sm" compact onClick={onReload}>
             重新读取
-          </Button>
-        ) : null}
-        {effectiveRecovery.canUnlock && onManualUnlock ? (
-          <Button variant="text" size="sm" compact aria-label={effectiveRecovery.unlockAriaLabel} onClick={onManualUnlock}>
-            {effectiveRecovery.unlockLabel || "已人工确认"}
           </Button>
         ) : null}
       </div>

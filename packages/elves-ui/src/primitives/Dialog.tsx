@@ -549,6 +549,8 @@ export interface ConfirmDialogProps {
   onCancel?: () => void;
   actionsRef?: RefObject<BaseDialog.Root.Actions | null>;
   className?: string;
+  /** 用户要求（UI-040）：手机端（<=760px）支持弹窗宽 calc(100% - 16px) 且底栏两个按钮 2 等分 40px 高，且绝不使用 [&_button] 误撑右上角 h-7 关闭钮。 */
+  mobileEqualActions?: boolean;
 }
 
 /*
@@ -576,6 +578,7 @@ export function ConfirmDialog({
   onCancel,
   actionsRef,
   className,
+  mobileEqualActions = false,
 }: ConfirmDialogProps) {
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const display = useRetainedDialogDisplay(open, {
@@ -588,6 +591,7 @@ export function ConfirmDialog({
     confirmDisabled,
     closeLabel,
     className,
+    mobileEqualActions,
   });
   // 交互锁控必须使用实时 tone 与 closeOnBackdropClick；视觉危险样式使用退场期快照 display.tone，避免关闭瞬间徽章/按钮变色。
   const isDanger = tone === "danger";
@@ -615,10 +619,14 @@ export function ConfirmDialog({
       {trigger && isValidElement(trigger) ? <BaseDialog.Trigger render={trigger} /> : null}
       <BaseDialog.Portal>
         <DialogBackdrop />
-        <DialogViewport>
+        <DialogViewport className={display.mobileEqualActions ? "max-[760px]:px-0" : undefined}>
           <DialogPopup
             initialFocus={cancelButtonRef}
-            className={cn("w-[min(420px,calc(100vw-32px))] max-h-[var(--popup-max-height,80dvh)] overflow-y-auto px-5 pt-5 pb-[18px]", display.className)}
+            className={cn(
+              "w-[min(420px,calc(100vw-32px))] max-h-[var(--popup-max-height,80dvh)] overflow-y-auto px-5 pt-5 pb-[18px]",
+              display.mobileEqualActions && "max-[760px]:w-[calc(100%-16px)] max-[760px]:px-4 max-[760px]:pt-[18px] max-[760px]:pb-4",
+              display.className,
+            )}
           >
             <BaseDialog.Close
               aria-label={display.closeLabel}
@@ -662,10 +670,23 @@ export function ConfirmDialog({
               </div>
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            <div
+              data-role="confirm-dialog-actions"
+              className={cn(
+                "mt-5 flex flex-wrap items-center justify-end gap-2",
+                display.mobileEqualActions && "max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-2 max-[760px]:gap-2",
+              )}
+            >
               <BaseDialog.Close
                 render={
-                  <Button ref={cancelButtonRef} variant="secondary" size="md" disabled={confirmLoading} onClick={() => onCancel?.()}>
+                  <Button
+                    ref={cancelButtonRef}
+                    variant="secondary"
+                    size="md"
+                    disabled={confirmLoading}
+                    onClick={() => onCancel?.()}
+                    className={display.mobileEqualActions ? "max-[760px]:h-10 max-[760px]:w-full" : undefined}
+                  >
                     {display.cancelLabel}
                   </Button>
                 }
@@ -679,6 +700,7 @@ export function ConfirmDialog({
                   if (open === false || confirmLoading) return;
                   void onConfirm();
                 }}
+                className={display.mobileEqualActions ? "max-[760px]:h-10 max-[760px]:w-full" : undefined}
               >
                 {display.confirmLabel}
               </Button>

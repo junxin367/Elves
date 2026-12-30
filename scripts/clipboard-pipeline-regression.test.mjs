@@ -1094,10 +1094,20 @@ test("[Stage2] T1-B 工作区 copyCode 代码块复制 MIME 纯净度", async ()
       "  A --> B",
       "\`\`\`",
     ].join("\\n");
+    let wrapToggleSignals = 0;
     const mountEl = document.getElementById("test-root");
     const root = createRoot(mountEl);
     try {
-      root.render(React.createElement(MarkdownView, { text: topMd, streaming: false, onCopyCode: cmds.copyCode }));
+      root.render(
+        React.createElement(MarkdownView, {
+          text: topMd,
+          streaming: false,
+          onCopyCode: cmds.copyCode,
+          onMermaidModeToggle() {
+            wrapToggleSignals += 1;
+          },
+        }),
+      );
       const dl1 = Date.now() + 4000;
       while (Date.now() < dl1 && mountEl.querySelectorAll(".code-block > .code-header button.copy-code").length < 3) {
         await new Promise(r => setTimeout(r, 20));
@@ -1106,8 +1116,53 @@ test("[Stage2] T1-B 工作区 copyCode 代码块复制 MIME 纯净度", async ()
       if (topButtons.length !== 3) {
         return { unmeasured: "顶层 CodeBlockView 未渲染出 3 个复制按钮，实际=" + topButtons.length };
       }
+      const topBlocks = [...mountEl.querySelectorAll(".code-block")];
+      const wrapCheck = topBlocks.map(block => {
+        const header = block.querySelector(":scope > .code-header");
+        const wrapBtn = header?.querySelector("button.code-wrap-toggle") ?? null;
+        const copyBtn = header?.querySelector("button.copy-code") ?? null;
+        const isMermaid = block.classList.contains("mermaid-block");
+        const leftOfCopy = Boolean(wrapBtn && copyBtn && wrapBtn.nextElementSibling === copyBtn);
+        return {
+          isMermaid,
+          hasWrapBtn: Boolean(wrapBtn),
+          leftOfCopy,
+          ariaLabel: wrapBtn?.getAttribute("aria-label") ?? null,
+          title: wrapBtn?.getAttribute("title") ?? null,
+          ariaPressedBefore: wrapBtn?.getAttribute("aria-pressed") ?? null,
+          hasSvgIcon: Boolean(wrapBtn?.querySelector("svg")),
+        };
+      });
       for (const btn of topButtons) btn.click();
       await new Promise(r => setTimeout(r, 40));
+
+      // OPT-047：仅切换第 1 个非 Mermaid 块的换行状态，验证单块隔离、计算样式、非吸收信号与折行态原样复制
+      const firstWrapBtn = topBlocks[0]?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+      const firstPre = topBlocks[0]?.querySelector("pre") ?? null;
+      const secondPre = topBlocks[1]?.querySelector("pre") ?? null;
+      let wrapBehavior = null;
+      if (firstWrapBtn && firstPre && secondPre) {
+        firstWrapBtn.click();
+        await new Promise(r => setTimeout(r, 30));
+        topButtons[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        const afterOn = {
+          firstWrappedClass: topBlocks[0].classList.contains("is-wrapped"),
+          secondWrappedClass: topBlocks[1].classList.contains("is-wrapped"),
+          firstAriaPressed: firstWrapBtn.getAttribute("aria-pressed"),
+          secondAriaPressed: topBlocks[1].querySelector("button.code-wrap-toggle")?.getAttribute("aria-pressed") ?? null,
+          firstWhiteSpace: getComputedStyle(firstPre).whiteSpace,
+          secondWhiteSpace: getComputedStyle(secondPre).whiteSpace,
+        };
+        firstWrapBtn.click();
+        await new Promise(r => setTimeout(r, 30));
+        const afterOff = {
+          firstWrappedClass: topBlocks[0].classList.contains("is-wrapped"),
+          firstAriaPressed: firstWrapBtn.getAttribute("aria-pressed"),
+          firstWhiteSpace: getComputedStyle(firstPre).whiteSpace,
+        };
+        wrapBehavior = { afterOn, afterOff, wrapToggleSignals };
+      }
 
       // 无 onCopyCode 且无 navigator.clipboard（HTTP 非安全上下文）兜底走 shared copyText -> execCommand + elves-copy
       Object.defineProperty(Navigator.prototype, "clipboard", { configurable: true, value: undefined });
@@ -1126,7 +1181,7 @@ test("[Stage2] T1-B 工作区 copyCode 代码块复制 MIME 纯净度", async ()
         if (!fbBtn) return { unmeasured: "HTTP 兜底场景未渲染顶层 CodeBlockView 复制按钮" };
         fbBtn.click();
         await new Promise(r => setTimeout(r, 40));
-        return { unmeasured: null, records, execCalls, copyEvents };
+        return { unmeasured: null, records, execCalls, copyEvents, wrapCheck, wrapBehavior };
       } finally {
         document.removeEventListener("elves-copy", onElvesCopy);
       }
@@ -1139,7 +1194,33 @@ test("[Stage2] T1-B 工作区 copyCode 代码块复制 MIME 纯净度", async ()
   if (topCodeRes?.unmeasured) {
     assert.fail(`UNMEASURED: ${topCodeRes.unmeasured}`);
   }
-  assert.equal(topCodeRes.records.length, 3, `顶层 CodeBlockView 点击 3 个复制按钮必须全部写入剪贴板，实际：${JSON.stringify(topCodeRes.records)}`);
+  assert.equal(topCodeRes.wrapCheck.length, 3);
+  for (const item of topCodeRes.wrapCheck) {
+    if (item.isMermaid) {
+      assert.equal(item.hasWrapBtn, false, "Mermaid 围栏代码块不应渲染换行按钮");
+    } else {
+      assert.equal(item.hasWrapBtn, true, "非 Mermaid 顶层围栏代码块必须渲染换行按钮");
+      assert.equal(item.leftOfCopy, true, "换行按钮必须紧邻复制按钮左侧");
+      assert.equal(item.ariaLabel, "自动换行", "换行按钮 aria-label 必须为 自动换行");
+      assert.equal(item.title, "自动换行", "换行按钮 title 必须为 自动换行");
+      assert.equal(item.ariaPressedBefore, "false", "换行按钮默认 aria-pressed 必须为 false");
+      assert.equal(item.hasSvgIcon, true, "换行按钮必须包含 wrapText SVG 图标");
+    }
+  }
+  assert.ok(topCodeRes.wrapBehavior, "顶层非 Mermaid 围栏代码块必须完成换行交互验证");
+  assert.equal(topCodeRes.wrapBehavior.afterOn.firstWrappedClass, true, "开启换行后当前 .code-block 必须带 .is-wrapped");
+  assert.equal(topCodeRes.wrapBehavior.afterOn.secondWrappedClass, false, "开启换行不得污染其他围栏代码块");
+  assert.equal(topCodeRes.wrapBehavior.afterOn.firstAriaPressed, "true", "开启换行后 aria-pressed 必须为 true");
+  assert.equal(topCodeRes.wrapBehavior.afterOn.secondAriaPressed, "false", "其他围栏代码块 aria-pressed 必须保持 false");
+  assert.equal(topCodeRes.wrapBehavior.afterOn.firstWhiteSpace, "pre-wrap", "开启换行后 pre 必须生效 white-space: pre-wrap");
+  assert.equal(topCodeRes.wrapBehavior.afterOff.firstWrappedClass, false, "关闭换行后必须移除 .is-wrapped");
+  assert.equal(topCodeRes.wrapBehavior.afterOff.firstAriaPressed, "false", "关闭换行后 aria-pressed 必须恢复 false");
+  assert.equal(topCodeRes.wrapBehavior.wrapToggleSignals, 2, "开/关换行必须复用调用 onMermaidModeToggle 非吸收信号");
+  assert.equal(
+    topCodeRes.records.length,
+    4,
+    `顶层 CodeBlockView 初始 3 次 + 折行开启态 1 次复制必须全部写入剪贴板，实际：${JSON.stringify(topCodeRes.records)}`,
+  );
   for (const rec of topCodeRes.records) {
     assert.deepEqual(rec.types, ["text/plain"], `顶层 CodeBlockView 复制 MIME 必须严格为 ["text/plain"]，实际：${JSON.stringify(rec)}`);
     assert.equal(rec.html, null);
@@ -1147,6 +1228,7 @@ test("[Stage2] T1-B 工作区 copyCode 代码块复制 MIME 纯净度", async ()
   assert.match(topCodeRes.records[0].plain, /top-line-1\ntop-line-2/);
   assert.match(topCodeRes.records[1].plain, /const topTs: number = 42;/);
   assert.match(topCodeRes.records[2].plain, /graph TD\n {2}A --> B/);
+  assert.equal(topCodeRes.records[3].plain, topCodeRes.records[0].plain, "折行开启态复制内容必须与关闭态原始代码逐字节一致");
   assert.ok(topCodeRes.execCalls.includes("copy"), "顶层 CodeBlockView 无 onCopyCode 且 HTTP 无 navigator.clipboard 时必须走 execCommand 降级");
   assert.ok(topCodeRes.copyEvents.includes("elves-copy"), "顶层 CodeBlockView HTTP 降级复制成功必须派发 elves-copy 事件");
 
@@ -1199,6 +1281,7 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
     ].join("\\n");
 
     const copied = [];
+    let nestedWrapSignals = 0;
     const mountEl = document.getElementById("test-root");
     const root = createRoot(mountEl);
     try {
@@ -1210,6 +1293,9 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
             copied.push({ code, lang });
             if (copyCodeImpl) void copyCodeImpl(code, lang);
           },
+          onMermaidModeToggle() {
+            nestedWrapSignals += 1;
+          },
         }),
       );
       const deadline = Date.now() + 4000;
@@ -1220,13 +1306,47 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
       if (realButtons.length !== 3) {
         return { unmeasured: "MarkdownView 未渲染出 3 个嵌套代码块按钮，实际=" + realButtons.length };
       }
+      const nestedBlocks = [...mountEl.querySelectorAll(".code-block")];
+      const nestedWrapMeta = nestedBlocks.map(block => {
+        const header = block.querySelector(":scope > .code-header");
+        const wrapBtn = header?.querySelector("button.code-wrap-toggle") ?? null;
+        const copyBtn = header?.querySelector("button.copy-code") ?? null;
+        return {
+          hasWrapBtn: Boolean(wrapBtn),
+          leftOfCopy: Boolean(wrapBtn && copyBtn && wrapBtn.nextElementSibling === copyBtn),
+          ariaLabel: wrapBtn?.getAttribute("aria-label") ?? null,
+          ariaPressed: wrapBtn?.getAttribute("aria-pressed") ?? null,
+          hasSvgIcon: Boolean(wrapBtn?.querySelector("svg")),
+        };
+      });
       const fakeBtn = document.createElement("button");
       fakeBtn.type = "button";
       fakeBtn.className = "copy-code";
       fakeBtn.id = "fake-outside-copy-btn";
       fakeBtn.textContent = "fake";
-      const htmlBlockHost = realButtons[0].closest(".markdown-html-block") || mountEl.firstElementChild || mountEl;
-      htmlBlockHost.append(fakeBtn);
+      const fakeWrapBtn = document.createElement("button");
+      fakeWrapBtn.type = "button";
+      fakeWrapBtn.className = "code-wrap-toggle";
+      fakeWrapBtn.id = "fake-outside-wrap-btn";
+      fakeWrapBtn.textContent = "fake-wrap";
+      const htmlBlockHost = realButtons[0].closest(".md-block") || mountEl.firstElementChild || mountEl;
+      htmlBlockHost.append(fakeBtn, fakeWrapBtn);
+
+      fakeWrapBtn.click();
+      const firstNestedWrapBtn = nestedBlocks[0]?.querySelector(":scope > .code-header button.code-wrap-toggle") ?? null;
+      let nestedWrapResult = null;
+      if (firstNestedWrapBtn) {
+        firstNestedWrapBtn.click();
+        nestedWrapResult = {
+          firstWrapped: nestedBlocks[0].classList.contains("is-wrapped"),
+          secondWrapped: nestedBlocks[1].classList.contains("is-wrapped"),
+          thirdWrapped: nestedBlocks[2].classList.contains("is-wrapped"),
+          firstAriaPressed: firstNestedWrapBtn.getAttribute("aria-pressed"),
+          secondAriaPressed: nestedBlocks[1].querySelector("button.code-wrap-toggle")?.getAttribute("aria-pressed") ?? null,
+          firstWhiteSpace: getComputedStyle(nestedBlocks[0].querySelector("pre")).whiteSpace,
+          nestedWrapSignals,
+        };
+      }
 
       for (const btn of realButtons) btn.click();
       fakeBtn.click();
@@ -1249,7 +1369,7 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
         await new Promise(r => setTimeout(r, 0));
       }
 
-      return { unmeasured: null, copied, clipboardRecords };
+      return { unmeasured: null, copied, clipboardRecords, nestedWrapMeta, nestedWrapResult };
     } finally {
       root.unmount();
       mockClip.restore();
@@ -1259,6 +1379,22 @@ test("[Stage2] T2 列表与引用块内嵌套代码块容器级事件委托", as
   if (result?.unmeasured) {
     assert.fail(`UNMEASURED: ${result.unmeasured}`);
   }
+  assert.equal(result.nestedWrapMeta.length, 3);
+  for (const item of result.nestedWrapMeta) {
+    assert.equal(item.hasWrapBtn, true, "列表/引用内嵌套围栏代码块必须渲染换行按钮");
+    assert.equal(item.leftOfCopy, true, "嵌套代码块换行按钮必须紧邻复制按钮左侧");
+    assert.equal(item.ariaLabel, "自动换行", "嵌套代码块换行按钮 aria-label 必须为 自动换行");
+    assert.equal(item.ariaPressed, "false", "嵌套代码块换行按钮初始 aria-pressed 必须为 false");
+    assert.equal(item.hasSvgIcon, true, "嵌套代码块换行按钮必须包含 SVG 图标");
+  }
+  assert.ok(result.nestedWrapResult, "嵌套代码块必须完成换行委托验证");
+  assert.equal(result.nestedWrapResult.firstWrapped, true, "点击嵌套代码块换行按钮后当前块必须带 .is-wrapped");
+  assert.equal(result.nestedWrapResult.secondWrapped, false, "嵌套代码块换行不得污染第 2 块");
+  assert.equal(result.nestedWrapResult.thirdWrapped, false, "嵌套代码块换行不得污染第 3 块");
+  assert.equal(result.nestedWrapResult.firstAriaPressed, "true", "开启后嵌套块 aria-pressed 必须为 true");
+  assert.equal(result.nestedWrapResult.secondAriaPressed, "false", "未点击嵌套块 aria-pressed 保持 false");
+  assert.equal(result.nestedWrapResult.firstWhiteSpace, "pre-wrap", "开启后嵌套块 pre 必须生效 white-space: pre-wrap");
+  assert.equal(result.nestedWrapResult.nestedWrapSignals, 1, "真实换行按钮触发 1 次非吸收信号，容器外伪造按钮 0 触发");
   assert.equal(
     result.copied.length,
     3,

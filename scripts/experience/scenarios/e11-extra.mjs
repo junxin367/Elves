@@ -1,13 +1,18 @@
 // E11 补充场景：打 20 个字重算组件数（单次提交中位 + 每次按键合计中位）；首次打开会话 1200ms 内重算组件总数与根组件重算次数。
 
+import { waitForPageCondition } from "../../harness-browser-cdp.mjs";
 import { makeCheckResult, pct, sleep } from "../probe.mjs";
-import { buildHistory, clickElement, openWorkspaceApp, readActiveThreadId } from "../replay.mjs";
+import { buildHistory, clickElement, openWorkspaceApp, readActiveThreadId, switchThreadInApp } from "../replay.mjs";
+import { buildDividerHistory, measureE14InApp } from "./e14.mjs";
 import { measureE17InApp } from "./e17.mjs";
+import { measureE18ComposerInApp } from "./e18.mjs";
 import { measureE7InApp } from "./e7.mjs";
 
 const THREAD_A = "th-conv-rich";
 const THREAD_B = "th-tools";
 const THREAD_C = "th-queued";
+const THREAD_E18 = "th-empty";
+const THREAD_E14 = "th-e14-dividers";
 const COLD_OPEN_WINDOW_MS = 1200;
 
 async function measureE11TypingInApp(cdp, limits) {
@@ -203,39 +208,94 @@ export async function runE11ColdOpen({ assetRoot, limits }) {
   }
 }
 
-/** 验收修复（Neon P2 / 阶段 1 返工 F12）：同一次 1440×1000 静态桌面浏览器依次测 E17、E11（cold-open/typing）与 E7，省去重复冷启且互不污染。 */
+/** 验收修复（Neon P2 / 阶段 1 返工 F12 / 阶段 3.5+3.6 R35-2）：同一次 1440×1000 静态桌面浏览器依次测 E17、E11、E7、E18③ 与末步 E14，省去重复冷启且互不污染。 */
 export async function runE11DesktopBundle({ assetRoot, limits, wantIds = null }) {
   const want = id => !wantIds || wantIds.has(id);
+  const wantE17 = want("E17");
+  const wantE11 = want("E11");
+  const wantE7 = want("E7");
+  const wantE18 = Boolean(wantIds?.has("E18③"));
+  const wantE14 = Boolean(wantIds?.has("E14"));
+  const startOnE14 = !wantE17 && !wantE11 && !wantE7 && !wantE18 && wantE14;
+  const startOnE18 = !wantE17 && !wantE11 && !wantE7 && wantE18;
+  const startThread = startOnE14 ? THREAD_E14 : startOnE18 ? THREAD_E18 : THREAD_A;
   const app = await openWorkspaceApp({
     assetRoot,
     history: {
       [THREAD_A]: buildHistory(30),
       [THREAD_B]: buildHistory(30, { prefix: "b" }),
       [THREAD_C]: buildHistory(12, { prefix: "c" }),
+      [THREAD_E18]: buildHistory(12, { prefix: "e18" }),
+      [THREAD_E14]: buildDividerHistory(),
     },
-    startThread: THREAD_A,
+    startThread,
     width: 1440,
-    height: 1000,
-    patchState: base => ({
-      threads: Object.fromEntries(
+    height: startOnE14 ? 4200 : 1000,
+    patchState: base => {
+      const idleThreads = Object.fromEntries(
         Object.entries(base.threads || {}).map(([id, t]) => [
           id,
           { ...t, status: { type: "idle" }, active: false, running: false, busy: false, pendingRequests: [], backgroundTasks: [] },
         ]),
-      ),
-      approvalMode: "none",
-    }),
+      );
+      const baseMeta = idleThreads[THREAD_A] ?? Object.values(idleThreads)[0] ?? {};
+      const nowSec = Math.floor(Date.now() / 1000);
+      return {
+        threads: {
+          ...idleThreads,
+          [THREAD_E18]: {
+            ...baseMeta,
+            id: THREAD_E18,
+            title: "E18③ 桌面输入区增高",
+            preview: "E18③ 独立空草稿主会话",
+            updatedAt: nowSec - 10,
+          },
+          [THREAD_E14]: {
+            ...baseMeta,
+            id: THREAD_E14,
+            title: "E14 桌面三种横线间距",
+            preview: "E14 独立横线主会话",
+            updatedAt: nowSec - 20,
+          },
+        },
+        approvalMode: "none",
+      };
+    },
   });
   try {
     const out = [];
-    if (want("E17")) out.push(await measureE17InApp(app.cdp, limits));
-    if (want("E11")) {
+    if (wantE17) out.push(await measureE17InApp(app.cdp, limits));
+    if (wantE11) {
       out.push(await measureE11ColdOpenInApp(app.cdp, limits));
       out.push(await measureE11TypingInApp(app.cdp, limits));
     }
-    if (want("E7")) {
+    if (wantE7) {
       // E7 使用未写过草稿的 THREAD_C（写 8 行草稿）与未写过草稿的 THREAD_A（空草稿）互切，彻底避免受 E11 typing 残留草稿干扰
       out.push(await measureE7InApp(app.cdp, limits, { threadA: THREAD_C, threadB: THREAD_A }));
+    }
+    if (wantE18) {
+      if (!startOnE18) {
+        await clickElement(app.cdp, [`#sidebar-content [data-thread-id="${THREAD_E18}"]`, `[data-thread-id="${THREAD_E18}"]`]);
+        await waitForPageCondition(
+          app.cdp,
+          `(() => {
+            const s = window.__ux?.scroller?.();
+            const p = s?.closest?.(".conversation-pane");
+            const ed = document.querySelector(".ProseMirror, .prompt-editor");
+            const textLen = (ed?.innerText || "").replace(/\\u200b/g, "").trim().length;
+            const off = s ? s.scrollHeight - s.clientHeight - s.scrollTop : 999;
+            return Boolean(s && p?.getAttribute("data-thread-id") === ${JSON.stringify(THREAD_E18)} && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2 && textLen === 0 && off <= 2);
+          })()`,
+          { timeoutMs: 15000 },
+        );
+        await sleep(250);
+      }
+      out.push(await measureE18ComposerInApp({ cdp: app.cdp, device: "电脑", limits }));
+    }
+    if (wantE14) {
+      // R35-2：E14 固定放在该浏览器末步，切到独立 buildDividerHistory() 会话并扩高 4200px，同时保留 ≥ 1700ms 异常窗
+      if (!startOnE14) await switchThreadInApp(app.cdp, THREAD_E14, 300);
+      out.push(await measureE14InApp({ cdp: app.cdp, device: "电脑", limits, expandHeight: !startOnE14 }));
     }
     return out;
   } finally {

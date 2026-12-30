@@ -479,7 +479,10 @@ export const PROBE_SOURCE = `(() => {
       }
     }
     const lastRow = listShown ? [...rowNodes].filter(el => visible(el, rowBoundary)).at(-1) : null;
-    const composerArea = s.closest('.conversation-pane')?.querySelector('[data-role="composer-area"]');
+    const paneEl = s.closest('.conversation-pane');
+    const isSubagentPane = paneEl?.getAttribute("data-pane-kind") === "subagent";
+    const composerArea = paneEl?.querySelector('[data-role="composer-area"]');
+    const hasComposerArea = isSubagentPane ? true : Boolean(composerArea && visible(composerArea));
     const bottomRef = composerArea && visible(composerArea) ? composerArea.getBoundingClientRect().top : box.bottom;
     const blankPx = lastRow ? +(bottomRef - lastRow.getBoundingClientRect().bottom).toFixed(1) : 0;
     const shrinkBuf = parseFloat(getComputedStyle(s).getPropertyValue("--messages-shrink-buffer")) || 0;
@@ -494,6 +497,7 @@ export const PROBE_SOURCE = `(() => {
       thinking: listShown && P.hasThinkingRow(s),
       off: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2),
       blankPx,
+      hasComposerArea,
       shrinkBuf: +shrinkBuf.toFixed(1),
     };
   };
@@ -903,8 +907,9 @@ export function analyzeTurnReplay({
   const settledFinalTurn = settledFrames.at(-1)?.turn ?? null;
   const postEnd1sHasAnswerBlock = Boolean(settledFinalTurn?.blocks?.some(b => b[1] === 1));
   const finalTurn = settledFinalTurn ?? ending.at(-1)?.turn ?? prevTurn;
-  // 验收修复（Neon #2 复验）：保留负 blankPx 不钳零，避免叠层留白同步失效时末行被输入框遮挡（blankPx < 0）在 E2b 漏报通过。
+  // 验收修复（Neon #2 复验 & S35-3）：保留负 blankPx 不钳零，并透传 hasComposerArea（旧合成帧未填时兼容 true）防缺失输入区静默回退 box.bottom 假绿。
   const endSettledBlankPx = finalTurn ? finalTurn.blankPx : 0;
+  const endSettledHasComposerArea = finalTurn ? finalTurn.hasComposerArea !== false : true;
   const endSettledOffPx = finalTurn ? Math.max(0, finalTurn.off) : 0;
   const endSettledBufPx = finalTurn ? Math.max(0, finalTurn.shrinkBuf) : 0;
 
@@ -973,6 +978,7 @@ export function analyzeTurnReplay({
     postEnd1sHasAnswerBlock,
     endMatchedAnswerBlockFrames,
     endSettledBlankPx: round1(endSettledBlankPx),
+    endSettledHasComposerArea,
     endSettledOffPx: round1(endSettledOffPx),
     endSettledBufPx: round1(endSettledBufPx),
     endRebuiltBlocks,

@@ -1291,7 +1291,7 @@ test("[LP-0129] 跨会话发送：每个会话独立编辑目标与回执隔离�
 });
 
 // 对应旧实现：assets/harness/features/goal/status.js:406-498 (renderGoalEditor)
-test("[LP-0603] 目标编辑与回执核对弹窗接入 WorkspaceRootApp 与 GoalEditDialog 全量交互分支", async () => {
+test("[LP-0603] 目标编辑弹窗接入 WorkspaceRootApp 与 GoalEditDialog 全量交互分支（UI-040 已移除核对回执与解锁确认）", async () => {
   const goalStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/state.ts");
   const goalStatusMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/goal/status.ts");
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
@@ -1303,10 +1303,10 @@ test("[LP-0603] 目标编辑与回执核对弹窗接入 WorkspaceRootApp 与 Goa
   assert.match(rootSrc, /onPauseGoal\s*:/, "WorkspaceRootApp 必须向 ConversationPane 传递 onPauseGoal");
   assert.match(rootSrc, /onResumeGoal\s*:/, "WorkspaceRootApp 必须向 ConversationPane 传递 onResumeGoal");
   assert.match(rootSrc, /onCancelGoal\s*:/, "WorkspaceRootApp 必须向 ConversationPane 传递 onCancelGoal");
-  assert.match(`${rootSrc}\n${dialogSrc}`, /查询目标操作回执失败：/, "目标编辑弹窗查回执失败必须按 6072e9be6 提示「查询目标操作回执失败：」");
   assert.match(dialogSrc, /goal-edit-button/, "关闭/取消目标编辑弹窗后须尝试回焦 .goal-edit-button");
+  assert.match(dialogSrc, /goal-edit-meta-row/, "UI-040：目标编辑弹窗须将提示合并至输入框字数行左侧");
 
-  // 行为验证：beginGoalEdit / cancelGoalEdit 清理草稿但不解除未知回执锁定
+  // 行为验证：beginGoalEdit / cancelGoalEdit 清理草稿且不解除未知回执锁定
   assert.equal(typeof goalStatusMod.beginGoalEdit, "function", "protocol/goal/status.ts 必须导出 beginGoalEdit");
   assert.equal(typeof goalStatusMod.cancelGoalEdit, "function", "protocol/goal/status.ts 必须导出 cancelGoalEdit");
   goalStateMod.clearAllGoalEditState();
@@ -1343,10 +1343,10 @@ test("[LP-0603] 目标编辑与回执核对弹窗接入 WorkspaceRootApp 与 Goa
           onNotice: (m, e) => notices.push({ m, e }),
           onChanged: () => {},
         });
-        assert.equal(started, true, "存在待核对回执时允许打开核对弹窗");
+        assert.equal(started, true, "存在待核对回执时允许创建编辑草稿");
         assert.ok(goalStateMod.goalEditDraftFor("t-goal"), "beginGoalEdit 须创建该会话编辑草稿");
 
-        // 控制操作待核对态：标题为「核对目标操作」，隐藏还原与保存，显示查回执与已在桌面核对
+        // UI-040：目标编辑弹窗移除核对回执与解锁按钮，标题恒为「编辑目标」、保留 3 按钮结构（待确认期间禁用）
         const snap = goalStatusMod.evaluateGoalEditorState({
           value: "原始目标",
           baseline,
@@ -1358,11 +1358,13 @@ test("[LP-0603] 目标编辑与回执核对弹窗接入 WorkspaceRootApp 与 Goa
           currentDeviceId: "dev-1",
           hasReceiptRequest: false,
         });
-        assert.equal(snap.title, "核对目标操作");
-        assert.equal(snap.revertHidden, true);
-        assert.equal(snap.saveHidden, true);
-        assert.equal(snap.checkHidden, false);
-        assert.equal(snap.unlockHidden, false);
+        assert.equal(snap.title, "编辑目标");
+        assert.equal(snap.revertHidden, false);
+        assert.equal(snap.saveHidden, false);
+        assert.equal(snap.revertDisabled, true);
+        assert.equal(snap.saveDisabled, true);
+        assert.equal(snap.checkHidden, true);
+        assert.equal(snap.unlockHidden, true);
 
         // 取消弹窗只清理草稿，不解除未知回执锁定
         goalStatusMod.cancelGoalEdit("t-goal", { onChanged: () => {} });

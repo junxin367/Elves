@@ -94,8 +94,10 @@ export function resolvePaneDockContentFlags(params: {
   const { pane } = props;
   const queuedCount = props.queuedMessages?.length ?? 0;
   const showRecovery = Boolean(props.queuedEditRecovery);
-  const hasComposerContextContent = queuedCount > 0 || showRecovery || scheduledCount > 0 || Boolean(props.activeGoal);
-  const hasAuxBars = hasComposerContextContent || hasGoalBannerSlot;
+  // 验收修复（C-P1）：侧边面板顶部独立渲染紧凑目标条且 goalBannerSlot=null，此处必须以 hasGoalBannerSlot 而非 activeGoal 判定底部 .composer-context 显隐；
+  // 同时 hasAuxBars 保留 activeGoal（OPT-042 A9/A13），确保 pc/side 存在目标条时按契约切回上下排列（data-dock-overlay="false"）。
+  const hasComposerContextContent = queuedCount > 0 || showRecovery || scheduledCount > 0 || hasGoalBannerSlot;
+  const hasAuxBars = hasComposerContextContent || Boolean(props.activeGoal);
 
   const compactionModel = resolveCompactionBannerState(props.compactionState, {
     showInProgressBanner: props.showCompactionInProgressBanner === true,
@@ -374,9 +376,11 @@ export function usePaneDockOverlaySync(params: {
   readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
   readonly overlay: boolean;
   readonly dockStageEl: HTMLDivElement | null;
+  readonly sessionKey: string;
 }) {
-  const { paneRootRef, transcriptHostRef, composerDockRef, localScrollAnchorRef, overlay, dockStageEl } = params;
+  const { paneRootRef, transcriptHostRef, composerDockRef, localScrollAnchorRef, overlay, dockStageEl, sessionKey } = params;
   const overlayRef = useRef(overlay);
+  const prevSessionKeyRef = useRef(sessionKey);
 
   const syncForScrollElement = useCallback(
     (targetScrollEl?: HTMLElement | null) => {
@@ -392,7 +396,7 @@ export function usePaneDockOverlaySync(params: {
   );
 
   const syncAndReconcileFollow = useCallback(
-    (targetScrollEl?: HTMLElement | null) => {
+    (targetScrollEl?: HTMLElement | null, forceReconcile = false) => {
       const res = syncPaneDockOverlayMetrics({
         paneEl: paneRootRef.current,
         messagesEl: transcriptHostRef.current,
@@ -401,10 +405,11 @@ export function usePaneDockOverlaySync(params: {
         overlay: resolveCommittedOverlay(paneRootRef.current, overlayRef.current),
       });
       const scrollEl = res.scrollEl;
-      if (!scrollEl || (!res.cutChanged && !res.reserveChanged)) return;
+      if (!scrollEl || (!forceReconcile && !res.cutChanged && !res.reserveChanged)) return;
       if (reconcileTranscriptDockChange(scrollEl, { cutChanged: res.cutChanged, reserveChanged: res.reserveChanged })) {
         return;
       }
+      if (!res.cutChanged && !res.reserveChanged) return;
       const controller = localScrollAnchorRef.current;
       if (!controller) return;
       if (controller.getState().autoFollow) {
@@ -428,8 +433,11 @@ export function usePaneDockOverlaySync(params: {
 
   useLayoutEffect(() => {
     overlayRef.current = overlay;
-    syncAndReconcileFollow();
-  }, [overlay, dockStageEl, syncAndReconcileFollow]);
+    const sessionChanged = prevSessionKeyRef.current !== sessionKey;
+    prevSessionKeyRef.current = sessionKey;
+    // R35-1：切换 sessionKey 当帧即使草稿同高（!cutChanged && !reserveChanged），也必调 reconcileTranscriptDockChange 防止残留 pendingRestoreRef。
+    syncAndReconcileFollow(undefined, sessionChanged);
+  }, [overlay, dockStageEl, sessionKey, syncAndReconcileFollow]);
 
   useLayoutEffect(() => {
     if (!dockStageEl || typeof ResizeObserver === "undefined") return;

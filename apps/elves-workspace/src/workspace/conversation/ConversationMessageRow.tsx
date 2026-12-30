@@ -118,6 +118,7 @@ function CommentaryMarkdownEntry({
           onCopyCode={props.onCopyCode}
           renderMermaidBlock={props.renderMermaidBlock}
           onMermaidModeToggle={props.onToggleActivity}
+          wrapScopeKey={entry.id ? `${props.retryOwnerKey ?? ""}::${entry.id}` : undefined}
         />
       </div>
     </article>

@@ -699,13 +699,23 @@ test("1. 语义与安全不变量：markdownRenderer.ts / markdown.ts / attachme
     assertParityCorpusSemantics(item.name, nextHtml, { goalStripped: false });
   }
 
-  // 1a-2. 未闭合围栏代码块须自动闭合生成 <pre><code>
+  // 1a-2. 未闭合围栏代码块须自动闭合生成 <pre><code>；非 Mermaid 块顶栏包含紧邻复制按钮左侧的换行按钮，fileDocument 模式保留该类名
   const unclosedFenceHtml = next.instance.markdown("前文\n\n```ts\nconst x = 1;", [], {});
-  assert.match(
-    unclosedFenceHtml,
-    /<div class="code-block" data-code-lang="ts">[\s\S]*<pre><code>const x = 1;<\/code><\/pre><\/div>/,
-    "未闭合代码块围栏必须正确生成 <pre><code>",
+  assert.ok(
+    /<div class="code-block" data-code-lang="ts"><div class="code-header"><span>ts<\/span><div class="code-header-actions"><button class="code-wrap-toggle" type="button" title="自动换行">换行<\/button><button class="copy-code" type="button">复制<\/button><\/div><\/div><pre><code>const x = 1;<\/code><\/pre><\/div>/.test(
+      unclosedFenceHtml,
+    ),
+    `未闭合非 Mermaid 围栏代码块必须包含紧邻复制左侧的换行按钮并生成 <pre><code>，实际：${unclosedFenceHtml}`,
   );
+  const fileDocFenceHtml = next.instance.markdown("```md\n# hello\n```", [], { fileDocument: true });
+  assert.ok(
+    /<div class="code-header-actions"><button class="code-wrap-toggle" type="button" title="自动换行">换行<\/button><button class="copy-code" type="button">复制<\/button><\/div>/.test(
+      fileDocFenceHtml,
+    ),
+    `fileDocument 模式下 DOMPurify 白名单必须保留 code-header-actions 与 code-wrap-toggle，实际：${fileDocFenceHtml}`,
+  );
+  const mermaidFenceHtml = next.instance.markdown("```mermaid\ngraph TD\nA-->B\n```", [], {});
+  assert.equal(/code-wrap-toggle/.test(mermaidFenceHtml), false, `Mermaid 围栏代码块不得渲染 code-wrap-toggle，实际：${mermaidFenceHtml}`);
 
   // 1b. inlineQuotes、remoteImages、remoteVideos、inline、verifyImplicitFileRefs 固定语义断言
   const remoteImages = [{ source: "shot.png", url: "/api/images/abc12345678901234567890", name: "shot.png", mime: "image/png" }];
@@ -951,6 +961,17 @@ test("1. 语义与安全不变量：markdownRenderer.ts / markdown.ts / attachme
     ["竖线后没有空格的表头，等到短横线才算表格", "|a|b|\n|--", "|a|b|\n| -- | --- |"],
     ["正文行只写了竖线，先不显示", "| a | b |\n| --- | --- |\n| ", "| a | b |\n| --- | --- |\n"],
     ["表格正文行不改", "| a | b |\n| --- | --- |\n| 1 | 2", "| a | b |\n| --- | --- |\n| 1 | 2"],
+    // UI-043：表格单元格开头纯定界符裁剪（位于 completeStreamingTableHead 之前）
+    ["表头首格纯粗体定界符暂隐", "| **", ""],
+    ["前文后表头首格纯粗体定界符暂隐", "前文\n\n| **", "前文\n\n"],
+    ["表头次格纯粗体定界符裁回竖线空格", "| **编号** | **", "| **编号** | \n| --- |"],
+    ["表体首格纯粗体定界符整行暂隐", "| a | b |\n| --- | --- |\n| **", "| a | b |\n| --- | --- |\n"],
+    ["表体次格纯粗体定界符裁回竖线空格", "| a | b |\n| --- | --- |\n| **L1** | **", "| a | b |\n| --- | --- |\n| **L1** | "],
+    ["表体次格纯删除线定界符裁回竖线空格", "| a | b |\n| --- | --- |\n| **L1** | ~~", "| a | b |\n| --- | --- |\n| **L1** | "],
+    ["表体单元格文字后空格紧跟未起字删除线暂隐", "| a | b |\n| --- | --- |\n| **L1** | 补充 ~~", "| a | b |\n| --- | --- |\n| **L1** | 补充 "],
+    ["表体单元格半个闭合波浪号合并补全", "| a | b |\n| --- | --- |\n| **L1** | 补充 ~~旧路径~", "| a | b |\n| --- | --- |\n| **L1** | 补充 ~~旧路径~~"],
+    ["表内紧贴转义竖线后不误当新列裁剪", "| a \\|**", "| a \\|**\n| --- |"],
+    ["非表头绝对值表达式不误裁", "|x| *", "|x| *"],
   ];
   for (const [name, sample, expected] of liveSamples) assert.strictEqual(stabilizeStreamingMarkdown(sample), expected, name);
 
@@ -1530,6 +1551,8 @@ test("7. 源码与清理守卫：零 WASM、零行内 style=、已删自写模�
     path.join(MARKDOWN_ENGINE_DIR, "attachments.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "codeFence.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "tablePrefix.ts"),
+    path.join(MARKDOWN_ENGINE_DIR, "tableColumnLock.ts"),
+    path.join(MARKDOWN_ENGINE_DIR, "htmlBlockCopyDelegation.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "incrementalEngine.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "mediaActions.ts"),
     path.join(MARKDOWN_ENGINE_DIR, "streamFadePatch.ts"),
@@ -3845,8 +3868,9 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
       "F7：表格内升级后的路径链接点击必须触发 onOpenFileLink",
     );
 
-    // D. 回归（F12 升级 E16 单调不降）：流式表格表头跨列扩展并从 HtmlBlockView 切换到 TableBlockView 期间，
-    //    表头已淡入字符的不透明度必须单调不降、绝不归 0 重播，且播完后无残留 .stream-token-fade。
+    // D. 回归（UI-043 升级：首字直出 TableBlockView 零换壳 + 表头跨列扩展不透明度单调不降）：
+    //    表头首字到达即直接走 TableBlockView（isTableBlockView === true），全程 <table> DOM 引用零更换，
+    //    表头跨列扩展与收到真实分隔行期间不透明度严格单调不降，播完无残留 .stream-token-fade。
     await cdp.eval(`window.__mdRework.resetView("说明段落。", true)`);
     await waitForPageCondition(
       cdp,
@@ -3856,8 +3880,18 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     await cdp.eval(`(() => {
       window.__hdrFrames = [];
       window.__hdrOn = true;
+      window.__hdrFirstTable = null;
+      window.__hdrTableSwitches = 0;
       const sample = () => {
         if (!window.__hdrOn) return;
+        const tableEl = document.querySelector("#keepalive-slot table");
+        if (tableEl) {
+          if (!window.__hdrFirstTable) window.__hdrFirstTable = tableEl;
+          else if (window.__hdrFirstTable !== tableEl) {
+            window.__hdrTableSwitches += 1;
+            window.__hdrFirstTable = tableEl;
+          }
+        }
         const ths = [...document.querySelectorAll("#keepalive-slot thead th")];
         const chars = [];
         for (const th of ths) {
@@ -3870,8 +3904,9 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
             for (const ch of txt) chars.push([ch, Number.isFinite(op) ? +op.toFixed(3) : 1]);
           }
         }
-        const isTableBlockView = Boolean(document.querySelector('#keepalive-slot thead[data-streaming-active-block="true"]'));
-        window.__hdrFrames.push({ t: Math.round(performance.now()), isTableBlockView, chars });
+        const isTableBlockView = Boolean(tableEl && !tableEl.closest(".md-block"));
+        const hasStreamingHead = Boolean(document.querySelector('#keepalive-slot thead[data-streaming-active-block="true"]'));
+        window.__hdrFrames.push({ t: Math.round(performance.now()), isTableBlockView, hasStreamingHead, chars });
         requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
@@ -3880,20 +3915,19 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
     const hdrSteps = [
       {
         text: "说明段落。\n\n| 写入方",
-        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 3)`,
+        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.hasStreamingHead && f.chars.length >= 3)`,
       },
       {
         text: "说明段落。\n\n| 写入方 | 触发时机",
-        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 7)`,
+        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.hasStreamingHead && f.chars.length >= 7)`,
       },
       {
         text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响",
-        // 按 rAF 等到切换前 HtmlBlockView 中出现半透明渐显帧后再推进分隔行切换，避免慢机错过 350ms 动画窗口
-        readyExpr: `(window.__hdrFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 13 && f.chars.some(c => c[1] > 0.1 && c[1] < 0.95))`,
+        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.hasStreamingHead && f.chars.length >= 13 && f.chars.some(c => c[1] > 0.1 && c[1] < 0.95))`,
       },
       {
         text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n",
-        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.chars.length >= 13)`,
+        readyExpr: `(window.__hdrFrames || []).some(f => f.isTableBlockView && f.hasStreamingHead && f.chars.length >= 13)`,
       },
       {
         text: "说明段落。\n\n| 写入方 | 触发时机 | 是否同帧 | 影响 |\n| --- | --- | --- | --- |\n| 引擎 | 渲染前 | 是 | 低 |\n",
@@ -3912,15 +3946,15 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
       const frames = window.__hdrFrames || [];
       let sawHtmlTable = false;
       let sawTableBlockView = false;
-      let sawMidFadeBeforeSwitch = false;
+      let sawMidFade = false;
       const maxOpByIdx = [];
       const drops = [];
       for (const f of frames) {
-        if (f.chars.length > 0 && !f.isTableBlockView) {
-          sawHtmlTable = true;
-          if (f.chars.some(c => c[1] > 0.1 && c[1] < 0.95)) sawMidFadeBeforeSwitch = true;
+        if (f.chars.length > 0 && !f.isTableBlockView) sawHtmlTable = true;
+        if (f.chars.length > 0 && f.isTableBlockView) {
+          sawTableBlockView = true;
+          if (f.chars.some(c => c[1] > 0.1 && c[1] < 0.95)) sawMidFade = true;
         }
-        if (f.chars.length > 0 && f.isTableBlockView) sawTableBlockView = true;
         for (let i = 0; i < f.chars.length; i += 1) {
           const [ch, op] = f.chars[i];
           const prevMax = maxOpByIdx[i] ?? -1;
@@ -3934,22 +3968,167 @@ createRoot(document.getElementById("root")!).render(<F7TableHarness />);
         frameCount: frames.length,
         sawHtmlTable,
         sawTableBlockView,
-        sawMidFadeBeforeSwitch,
+        sawMidFade,
+        tableNodeSwitches: window.__hdrTableSwitches ?? -1,
         headerCharsCount: frames.at(-1)?.chars.length ?? 0,
         drops,
         remainingFadeSpans: document.querySelectorAll("#keepalive-slot .stream-token-fade").length,
       };
     })()`);
-    assert.equal(hdrAudit.sawHtmlTable, true, "表头未闭合分隔行前应先经 HtmlBlockView 渲染");
-    assert.equal(hdrAudit.sawTableBlockView, true, "分隔行闭合后应切换为 TableBlockView 渲染");
-    assert.equal(hdrAudit.sawMidFadeBeforeSwitch, true, "切换前表头应已进入半透明渐显态（0.1 < opacity < 0.95）");
+    assert.equal(hdrAudit.sawHtmlTable, false, "UI-043：流式表格首字到达即应直出 TableBlockView，不得先走 HtmlBlockView 换壳");
+    assert.equal(hdrAudit.sawTableBlockView, true, "流式表格全程必须由 TableBlockView 渲染");
+    assert.equal(hdrAudit.tableNodeSwitches, 0, "UI-043：表头扩展到分隔行与数据行期间 <table> DOM 引用更换次数必须为 0");
+    assert.equal(hdrAudit.sawMidFade, true, "表头扩展期间应观测到半透明渐显态（0.1 < opacity < 0.95）");
     assert.equal(hdrAudit.headerCharsCount, 13, "表头最终应包含全部 13 个非空白字符");
-    assert.deepEqual(
-      hdrAudit.drops,
-      [],
-      `表头跨列扩展与 HtmlBlockView -> TableBlockView 切换期间不透明度严禁回退：${JSON.stringify(hdrAudit.drops.slice(0, 6))}`,
-    );
+    assert.deepEqual(hdrAudit.drops, [], `表头跨列扩展与分隔行到达期间不透明度严禁回退：${JSON.stringify(hdrAudit.drops.slice(0, 6))}`);
     assert.equal(hdrAudit.remainingFadeSpans, 0, "流式结束 600ms 后不得残留 .stream-token-fade 包裹层");
+
+    // D-2. 回归（fadeLedger 换组件接力）：表后无空行紧接懒惰行触发 TableBlockView -> HtmlBlockView 回退时，
+    //      表格既有文字不透明度仍单调不降、不归 0 重播。
+    await cdp.eval(`window.__mdRework.resetView("懒惰行测试。", true)`);
+    await waitForPageCondition(
+      cdp,
+      `(document.querySelector('#keepalive-slot')?.textContent || '').trim() === '懒惰行测试。' && !document.querySelector('#keepalive-slot table')`,
+      { timeoutMs: 5000 },
+    );
+    await cdp.eval(`(() => {
+      window.__lazyFrames = [];
+      window.__lazyOn = true;
+      const sample = () => {
+        if (!window.__lazyOn) return;
+        const tbl = document.querySelector("#keepalive-slot table");
+        const chars = [];
+        if (tbl) {
+          const walker = document.createTreeWalker(tbl, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const txt = (node.data || "").replace(/\\s+/g, "");
+            if (!txt) continue;
+            const op = Number(getComputedStyle(node.parentElement).opacity);
+            for (const ch of txt) chars.push([ch, Number.isFinite(op) ? +op.toFixed(3) : 1]);
+          }
+        }
+        const isTableBlockView = Boolean(document.querySelector('#keepalive-slot thead[data-streaming-active-block="true"]'));
+        window.__lazyFrames.push({ t: Math.round(performance.now()), isTableBlockView, chars });
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    })()`);
+    const lazyBase = "懒惰行测试。\n\n| 甲列 | 乙列 |\n| --- | --- |\n| 一号 | 二号 |\n";
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(lazyBase)}, true, true)`);
+    await waitForPageCondition(
+      cdp,
+      `(window.__lazyFrames || []).some(f => f.isTableBlockView && f.chars.length >= 8 && f.chars.some(c => c[1] > 0.1 && c[1] < 0.95))`,
+      { timeoutMs: 5000, intervalMs: 10 },
+    );
+    const lazyFallback = `${lazyBase}无空行紧接懒惰行`;
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(lazyFallback)}, true, true)`);
+    await waitForPageCondition(cdp, `(window.__lazyFrames || []).some(f => !f.isTableBlockView && f.chars.length >= 8)`, { timeoutMs: 5000, intervalMs: 10 });
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(lazyFallback)}, false, true)`);
+    await waitForPageCondition(cdp, `document.querySelectorAll("#keepalive-slot .stream-token-fade").length === 0`, { timeoutMs: 5000 });
+    const lazyAudit = await cdp.eval(`(() => {
+      window.__lazyOn = false;
+      const frames = window.__lazyFrames || [];
+      let sawTableView = false;
+      let sawHtmlFallback = false;
+      const maxOpByIdx = [];
+      const drops = [];
+      for (const f of frames) {
+        if (f.chars.length >= 8 && f.isTableBlockView) sawTableView = true;
+        if (f.chars.length >= 8 && !f.isTableBlockView) sawHtmlFallback = true;
+        for (let i = 0; i < Math.min(8, f.chars.length); i += 1) {
+          const [ch, op] = f.chars[i];
+          const prevMax = maxOpByIdx[i] ?? -1;
+          if (prevMax > 0.08 && op < prevMax - 0.03) {
+            drops.push({ idx: i, ch, prevMax, op, isTableBlockView: f.isTableBlockView });
+          }
+          if (op > prevMax) maxOpByIdx[i] = op;
+        }
+      }
+      return { sawTableView, sawHtmlFallback, drops };
+    })()`);
+    assert.equal(lazyAudit.sawTableView, true, "懒惰行到达前应先走 TableBlockView");
+    assert.equal(lazyAudit.sawHtmlFallback, true, "表后无空行紧接懒惰行应回退为 HtmlBlockView");
+    assert.deepEqual(lazyAudit.drops, [], `fadeLedger 换组件接力后不透明度严禁回退：${JSON.stringify(lazyAudit.drops.slice(0, 6))}`);
+
+    // E. 回归（UI-043 ④ & 陷阱 P2）：流式复杂多列折行表已提交行列宽锁定、行间空窗保锁、行内吐字期零列宽反向摆动，
+    //    且流式结束后移除 <colgroup data-stream-col-lock> 归还原生 auto（终态与冷重载一致）。
+    const lockPrefix = "列宽锁实测。\n\n| 级别 | 检查项 | 长说明与路径 | 结论 |\n| --- | --- | --- | --- |\n";
+    const lockRow1 =
+      "| **L1** | **首页布局与多列折行稳定性专项检查项** | 这是首行较长折行说明文字用于自然撑满整行容器宽度并确立各列基准比例，完整覆盖流式输出期间已提交行与未完成半行并发渲染时的列宽分配与 `src/a.ts` 文件路径对照验证说明 | 通过 |\n";
+    const lockRow2Prefix = `${lockPrefix}${lockRow1}`;
+    await cdp.eval(`window.__mdRework.resetView("列宽锁实测。", true)`);
+    await waitForPageCondition(cdp, `(document.querySelector('#keepalive-slot')?.textContent || '').trim() === '列宽锁实测。'`, { timeoutMs: 5000 });
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(lockRow2Prefix)}, true, true)`);
+    await waitForPageCondition(cdp, `document.querySelectorAll('#keepalive-slot table tbody tr').length === 1`, { timeoutMs: 5000 });
+    const afterRow1Lock = await cdp.eval(`(() => {
+      const tbl = document.querySelector("#keepalive-slot table");
+      const ths = [...document.querySelectorAll("#keepalive-slot thead th")].map(th => +th.getBoundingClientRect().width.toFixed(1));
+      return {
+        hasColGroup: Boolean(tbl?.querySelector("colgroup[data-stream-col-lock]")),
+        tableLayout: tbl ? getComputedStyle(tbl).tableLayout : "",
+        ths,
+      };
+    })()`);
+    assert.equal(afterRow1Lock.hasColGroup, true, "UI-043：第 1 行提交后流式态必须挂载 <colgroup data-stream-col-lock>");
+    assert.equal(afterRow1Lock.tableLayout, "fixed", "UI-043：第 1 行提交后流式态必须切为 table-layout: fixed");
+
+    // 陷阱 P2：换行空窗期（| ** 被裁为空，activeRow === null）不得拆锁
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(`${lockRow2Prefix}| **`)}, true, true)`);
+    await new Promise(r => setTimeout(r, 40));
+    const gapLock = await cdp.eval(`(() => {
+      const tbl = document.querySelector("#keepalive-slot table");
+      return {
+        hasColGroup: Boolean(tbl?.querySelector("colgroup[data-stream-col-lock]")),
+        tableLayout: tbl ? getComputedStyle(tbl).tableLayout : "",
+      };
+    })()`);
+    assert.equal(gapLock.hasColGroup, true, "陷阱 P2：行间空窗期（activeRow === null）严禁拆除列宽锁 <colgroup>");
+    assert.equal(gapLock.tableLayout, "fixed", "陷阱 P2：行间空窗期严禁退回 table-layout: auto");
+
+    // 第 2 行前 3 列逐段吐字（右侧仍有空 <td>）：先写第 2 列超长文字，再写第 3 列超长文字，全程 thead th 宽度须保持锁死 0 变化
+    const halfRowChunks = [
+      "| **L2** | **这是一段非常非常非常长会在第二列反复折行的详细校验项标题内容用来测试未锁列宽时的严重拉锯**",
+      "| **L2** | **这是一段非常非常非常长会在第二列反复折行的详细校验项标题内容用来测试未锁列宽时的严重拉锯** | 随后第三列也输入非常非常长的一整段详细文字用来验证是否引发反向拉锯",
+    ];
+    for (const chunk of halfRowChunks) {
+      await cdp.eval(`window.__mdRework.setState(${JSON.stringify(`${lockRow2Prefix}${chunk}`)}, true, true)`);
+      await new Promise(r => setTimeout(r, 30));
+      const w = await cdp.eval(`[...document.querySelectorAll("#keepalive-slot thead th")].map(th => +th.getBoundingClientRect().width.toFixed(1))`);
+      assert.deepEqual(
+        w,
+        afterRow1Lock.ths,
+        `UI-043：半行右侧含空 <td> 吐字期间列宽必须保持锁定不变，基准=${JSON.stringify(afterRow1Lock.ths)} 实际=${JSON.stringify(w)}`,
+      );
+    }
+
+    // 写到末列后完整收尾：流式结束移除 <colgroup data-stream-col-lock> 并归还原生 table-layout: auto
+    const finalLockDoc = `${lockRow2Prefix}${halfRowChunks.at(-1)} | 待确认 |\n`;
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(finalLockDoc)}, true, true)`);
+    await new Promise(r => setTimeout(r, 30));
+    await cdp.eval(`window.__mdRework.setState(${JSON.stringify(finalLockDoc)}, false, true)`);
+    await new Promise(r => setTimeout(r, 60));
+    const unlockedState = await cdp.eval(`(() => {
+      const tbl = document.querySelector("#keepalive-slot table");
+      const ths = [...document.querySelectorAll("#keepalive-slot thead th")].map(th => +th.getBoundingClientRect().width.toFixed(1));
+      return {
+        hasColGroup: Boolean(tbl?.querySelector("colgroup[data-stream-col-lock]")),
+        inlineLayout: tbl?.style?.tableLayout ?? "",
+        inlineWidth: tbl?.style?.width ?? "",
+        ths,
+      };
+    })()`);
+    assert.equal(unlockedState.hasColGroup, false, "UI-043：流式结束后必须移除 <colgroup data-stream-col-lock>");
+    assert.equal(unlockedState.inlineLayout, "", "UI-043：流式结束后必须清空内联 table-layout");
+    assert.equal(unlockedState.inlineWidth, "", "UI-043：流式结束后必须清空内联 width");
+
+    // 冷重载同文对照：终态列宽与冷重载逐像素一致（差 <= 1px）
+    await cdp.eval(`window.__mdRework.resetView(${JSON.stringify(finalLockDoc)}, false)`);
+    await waitForPageCondition(cdp, `document.querySelectorAll('#keepalive-slot table tbody tr').length === 2`, { timeoutMs: 5000 });
+    const coldThs = await cdp.eval(`[...document.querySelectorAll("#keepalive-slot thead th")].map(th => +th.getBoundingClientRect().width.toFixed(1))`);
+    for (let i = 0; i < coldThs.length; i += 1) {
+      assert.ok(Math.abs(unlockedState.ths[i] - coldThs[i]) <= 1, `UI-043：终态第 ${i + 1} 列宽 ${unlockedState.ths[i]}px 与冷重载 ${coldThs[i]}px 差超过 1px`);
+    }
   } finally {
     if (cdp) {
       try {
@@ -4367,16 +4546,21 @@ test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防
   try {
     const fadeMod = await import(`${markdownDirUrl}/streamFadePatch.ts?behavior-rework-test=1`);
 
-    // 1) 列表含 <pre>：流式增量补丁保留原有 ul/li/pre/code 节点引用，仅对 <pre> 外部新增文字包 .stream-token-fade，对 <pre> 内部跳过淡入
+    // 1) 列表含 <pre>：流式增量补丁保留原有 ul/li/pre/code 节点引用，仅对 <pre> 外部新增文字包 .stream-token-fade，对 <pre> 与 .code-wrap-toggle 内部跳过淡入
     const listRoot = miniDoc.createElement("div");
     miniBody.appendChild(listRoot);
-    listRoot.innerHTML = '<ul class="mb-0"><li>说明前缀 <pre><code>const a = 1;</code></pre> 尾部</li></ul>';
+    listRoot.innerHTML =
+      '<ul class="mb-0"><li>说明前缀 <div class="code-block"><div class="code-header"><span>ts</span><div class="code-header-actions"><button class="code-wrap-toggle" type="button" title="自动换行">换行</button><button class="copy-code" type="button">复制</button></div></div><pre><code>const a = 1;</code></pre></div> 尾部</li></ul>';
     const origUl = listRoot.querySelector("ul");
     const origLi = listRoot.querySelector("li");
     const origPre = listRoot.querySelector("pre");
     const origCode = listRoot.querySelector("code");
 
-    fadeMod.patchStreamingHtml(listRoot, '<ul class="my-0"><li>说明前缀新增 <pre><code>const a = 1;\nconst b = 2;</code></pre> 尾部追加</li></ul>', true);
+    fadeMod.patchStreamingHtml(
+      listRoot,
+      '<ul class="my-0"><li>说明前缀新增 <div class="code-block"><div class="code-header"><span>ts</span><div class="code-header-actions"><button class="code-wrap-toggle" type="button" title="自动换行">换行</button><button class="copy-code" type="button">复制</button></div></div><pre><code>const a = 1;\nconst b = 2;</code></pre></div> 尾部追加</li></ul>',
+      true,
+    );
     assert.equal(listRoot.querySelector("ul"), origUl, "列表含 <pre> 时必须原位复用 <ul> 节点，不得整块重写");
     assert.equal(listRoot.querySelector("ul").className, "my-0", "外层列表 class 应就地同步更新");
     assert.equal(listRoot.querySelector("li"), origLi, "列表含 <pre> 时必须原位复用 <li> 节点");
@@ -4384,6 +4568,7 @@ test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防
     assert.equal(listRoot.querySelector("code"), origCode, "列表内 <code> 节点必须原位保留不重建");
     assert.equal(origCode.textContent, "const a = 1;\nconst b = 2;", "<pre><code> 内容必须同步更新");
     assert.equal(listRoot.querySelectorAll("pre .stream-token-fade").length, 0, "<pre> 内部不得生成 .stream-token-fade");
+    assert.equal(listRoot.querySelectorAll(".code-wrap-toggle .stream-token-fade").length, 0, ".code-wrap-toggle 内部不得生成 .stream-token-fade");
     const listFadeSpans = listRoot.querySelectorAll(".stream-token-fade");
     assert.deepEqual(
       listFadeSpans.map(s => s.textContent),
@@ -4421,7 +4606,7 @@ test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防
     miniDoc.dispatchEvent({ type: "pointerup", button: 0, pointerType: "mouse" });
     assert.equal(listRoot.querySelectorAll(".stream-token-fade").length, 0, "松手 pointerup 必须立即拆净暂存的 .stream-token-fade");
     assert.equal(normalizeCalls.includes(origLi), false, "活跃非折叠选区覆盖父节点时不得调用 parent.normalize()");
-    assert.equal(listRoot.textContent, "说明前缀新增 const a = 1;\nconst b = 2; 尾部追加");
+    assert.equal(listRoot.textContent, "说明前缀新增 ts换行复制const a = 1;\nconst b = 2; 尾部追加");
 
     selectionState = { rangeCount: 0, isCollapsed: true, touchedParent: null };
     miniDoc.dispatchEvent({ type: "selectionchange" });
@@ -4442,4 +4627,416 @@ test("阶段 1 返工跨组联调与建议 2：主按键划词期暂缓拆包防
     if (prevMatchMediaDesc) Object.defineProperty(globalThis, "matchMedia", prevMatchMediaDesc);
     else delete globalThis.matchMedia;
   }
+});
+
+test("阶段 3.6（UI-043）：流式表格单元格裸定界符裁剪、未闭合反引号挂起隐式链接、首字直出 TableMarkdownBlock 零换壳", () => {
+  const renderer = makeNewRenderer().instance;
+
+  // 1) 未闭合反引号挂起隐式链接（deferUnclosedCodeFileLink: true）：
+  //    流式敲出 `task/preset-draft.json` 期间，.js -> .jso -> .json 在闭合反引号前始终保持 <code>，
+  //    同时同行已闭合的 `src/a.ts` 正常为 <a>；收到真实闭合反引号或 streaming: false 时立即定态升级为 <a>。
+  const engine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+  const doc = [
+    "## 三、验收汇总",
+    "",
+    "| 编号 | 说明 | 关联路径 | 状态 |",
+    "| --- | --- | --- | --- |",
+    "| **L1** | **首行检查** | 参照 `src/a.ts` 与 `task/preset-draft.json` 完成校验 | 通过 |",
+    "| **L2** | **次行检查** | 补充 ~~旧路径~~ 与 `docs/spec.json` 说明 | 通过 |",
+    "",
+    "收尾说明。",
+  ].join("\n");
+
+  let firstTableId = null;
+  let tableSwitches = 0;
+  let sawHtmlTable = false;
+  let rawEmphasisLeaks = 0;
+  let sawPresetLink = false;
+  let presetLinkFlips = 0;
+  let checkedPresetUnclosedJs = false;
+  let checkedPresetClosedJson = false;
+
+  for (let i = 1; i <= doc.length; i += 1) {
+    const prefix = doc.slice(0, i);
+    const snap = engine.update(prefix, { streaming: true });
+    const html = renderDocumentHtml(snap);
+
+    // 表格首字出现起就必须是 TableMarkdownBlock，且整张表存在期间 block.id 永不更换
+    const tableBlocks = snap.blocks.filter(b => b.tokenType === "table");
+    if (tableBlocks.length > 0) {
+      const tb = tableBlocks[0];
+      if (tb.kind !== "table") sawHtmlTable = true;
+      if (firstTableId === null) firstTableId = tb.id;
+      else if (firstTableId !== tb.id) {
+        tableSwitches += 1;
+        firstTableId = tb.id;
+      }
+    }
+
+    // 剔除 <code>...</code> 后表格内不得出现裸 ** 或 ~~
+    const tableMatches = html.match(/<table[\s\S]*?<\/table>/gu) ?? [];
+    for (const tableHtml of tableMatches) {
+      const noCodeText = tableHtml.replace(/<code[\s\S]*?<\/code>/giu, "").replace(/<[^>]+>/gu, "");
+      if (/\*\*|~~/.test(noCodeText)) {
+        rawEmphasisLeaks += 1;
+      }
+    }
+
+    // 追踪 `task/preset-draft.json` 的 .js -> .jso -> .json 与闭合前后状态
+    if (prefix.endsWith("`task/preset-draft.js")) {
+      checkedPresetUnclosedJs = true;
+      assert.equal(/data-local-file-path="task\/preset-draft\.js"/.test(html), false, "未闭合反引号 `task/preset-draft.js 不得提前升级为 <a> 文件链接");
+      assert.ok(html.includes("<code>task/preset-draft.js</code>"), "未闭合反引号应保持普通 <code>");
+      assert.ok(/data-local-file-path="src\/a\.ts"/.test(html), "同行前序已闭合的 `src/a.ts` 必须保持正常文件链接，不得受尾部未闭合反引号误伤");
+    }
+    if (prefix.endsWith("`task/preset-draft.json`")) {
+      checkedPresetClosedJson = true;
+      assert.ok(/data-local-file-path="task\/preset-draft\.json"/.test(html), "收到真实闭合反引号 `task/preset-draft.json` 后必须立即定态升级为文件链接");
+    }
+    if (prefix.includes("`task/preset-draft.j") && !prefix.includes("`task/preset-draft.json`")) {
+      const hasLinkNow = /data-local-file-path="task\/preset-draft\.[^"]*"/.test(html);
+      if (hasLinkNow) sawPresetLink = true;
+      else if (sawPresetLink) presetLinkFlips += 1;
+    }
+  }
+
+  // 验证真实分隔行 \n 到达前不提前冻结空表头（表后出现“收尾说明。”后表格才应进入 settledBlocks）
+  const finalSnap = engine.update(doc, { streaming: false });
+  assert.equal(sawHtmlTable, false, "UI-043：表格首字到达即应产出 TableMarkdownBlock，不得出现 1 步 HtmlMarkdownBlock");
+  assert.equal(tableSwitches, 0, "UI-043：表格全程 block.id 更换次数必须为 0");
+  assert.equal(rawEmphasisLeaks, 0, "UI-043：表格代码外流式全程裸 ** / ~~ 闪现次数必须为 0");
+  assert.equal(checkedPresetUnclosedJs, true);
+  assert.equal(checkedPresetClosedJson, true);
+  assert.equal(sawPresetLink, false, "未闭合反引号 `task/preset-draft.j... 期间不得提前生成文件链接");
+  assert.equal(presetLinkFlips, 0, "行内路径不得发生 <a> -> <code> 回退翻转");
+  assert.ok(
+    finalSnap.settledBlocks.some(b => b.kind === "table"),
+    "表后跟空行与新段后表格应正常冻结进 settledBlocks",
+  );
+
+  // 2) 未闭合反引号在 streaming: false（流式异常提前结束）时也能定态升级
+  const abruptEngine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+  const mid = abruptEngine.update("见 `task/preset-draft.js", { streaming: true });
+  assert.equal(/data-local-file-path="task\/preset-draft\.js"/.test(renderDocumentHtml(mid)), false, "流式未闭合时保持 <code>");
+  const ended = abruptEngine.update("见 `task/preset-draft.js`", { streaming: false });
+  assert.ok(/data-local-file-path="task\/preset-draft\.js"/.test(renderDocumentHtml(ended)), "streaming:false 定态升级为 <a>");
+
+  // 3) 陷阱 P1（Defect 1/2）：未收到真实分隔行 \n 前绝不持久锁存检查点；收到真实 \n 后正确锁存并继续解析数据行
+  const p1Engine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+  const s1 = p1Engine.update("## 标题\n\n| 甲", { streaming: true });
+  const s2 = p1Engine.update("## 标题\n\n| 甲 | 乙", { streaming: true });
+  const s3 = p1Engine.update("## 标题\n\n| 甲 | 乙 |\n", { streaming: true });
+  const s4 = p1Engine.update("## 标题\n\n| 甲 | 乙 |\n| --- | --- |\n", { streaming: true });
+  const s5 = p1Engine.update("## 标题\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n", { streaming: true });
+  const t1 = s1.blocks.find(b => b.tokenType === "table");
+  const t2 = s2.blocks.find(b => b.tokenType === "table");
+  const t3 = s3.blocks.find(b => b.tokenType === "table");
+  const t4 = s4.blocks.find(b => b.tokenType === "table");
+  const t5 = s5.blocks.find(b => b.tokenType === "table");
+  assert.equal(t1?.kind, "table", "首字直出 TableMarkdownBlock");
+  assert.equal(t2?.kind, "table");
+  assert.equal(t3?.kind, "table");
+  assert.equal(t4?.kind, "table");
+  assert.equal(t5?.kind, "table");
+  assert.equal(t1.id, t2.id, "表头扩展复用同一 block.id");
+  assert.equal(t2.id, t3.id, "表头换行复用同一 block.id");
+  assert.equal(t3.id, t4.id, "真实分隔行到达复用同一 block.id");
+  assert.equal(t4.id, t5.id, "首行数据到达复用同一 block.id");
+  assert.equal(
+    s4.settledBlocks.some(b => b.tokenType === "table"),
+    false,
+    "收到真实分隔行 \\n 时不得误判表后空行提前冻结空表头",
+  );
+  assert.equal(t5.committedRows.length, 1, "真实分隔行 \\n 后的数据行必须被 TablePrefix 正确解析入 committedRows");
+
+  // 4) 验收回归（C-P3）：前文图片 alt 含反引号时 countCodespanTokens 必须跳过 image.tokens，不得虚增计数使尾部未闭合路径挂起失效
+  const imgAltEngine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+  const imgUnclosed = imgAltEngine.update("![示意 `a.png`](https://example.com/a.png) 参考 `task/preset-draft.js", { streaming: true });
+  const imgUnclosedHtml = renderDocumentHtml(imgUnclosed);
+  assert.equal(
+    /data-local-file-path="task\/preset-draft\.js"/.test(imgUnclosedHtml),
+    false,
+    "C-P3：前文图片 alt 含反引号时，尾部未闭合反引号路径仍必须保持普通 <code> 不得提前升级为 <a>",
+  );
+  assert.ok(imgUnclosedHtml.includes("<code>task/preset-draft.js</code>"), "C-P3：尾部未闭合路径应渲染为普通 <code>");
+  const imgClosed = imgAltEngine.update("![示意 `a.png`](https://example.com/a.png) 参考 `task/preset-draft.json`", { streaming: true });
+  assert.ok(/data-local-file-path="task\/preset-draft\.json"/.test(renderDocumentHtml(imgClosed)), "C-P3：收到真实闭合反引号后应立即升级为 <a>");
+
+  // 5) 验收回归（C-P4）：带前导空行的流式表头（尚未收到表头行尾 \n）内未闭合反引号路径必须挂起
+  const leadNlEngine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+  const leadNlUnclosed = leadNlEngine.update("\n| 字段 | 配置文件 `task/preset-draft.js", { streaming: true });
+  const leadNlHtml = renderDocumentHtml(leadNlUnclosed);
+  assert.equal(
+    /data-local-file-path="task\/preset-draft\.js"/.test(leadNlHtml),
+    false,
+    "C-P4：表头前存在前导换行且表头行本身尚未换行时，表头内未闭合路径不得提前升级为 <a>",
+  );
+  assert.ok(leadNlHtml.includes("<code>task/preset-draft.js</code>"), "C-P4：表头内未闭合路径应保持普通 <code>");
+  const leadNlClosed = leadNlEngine.update("\n| 字段 | 配置文件 `task/preset-draft.json` |\n| --- | --- |\n", { streaming: true });
+  assert.ok(/data-local-file-path="task\/preset-draft\.json"/.test(renderDocumentHtml(leadNlClosed)), "C-P4：表头路径闭合后应正常升级为 <a>");
+
+  // 6) 验收回归（#R1-1）：trimTrailingTableCellDelimiter 必须先于 autoCloseLineDelimiter 且按非代码定界符奇偶校验，
+  //    严禁误裁 `**已提交...：` 自动闭合符或原文已闭合 `**注意：**`，同时继续裁剪标点后刚起头的奇数未配对 `**` / `~~`
+  const r1Cases = [
+    {
+      name: "表内未闭合粗体经过中文冒号应由 autoClose 补齐闭合而非被误裁裸露",
+      input: "| 编号 | 标题 |\n| --- | --- |\n| **L4** | **已提交行列宽锁定与零拉锯验证：",
+      mustContain: "<strong>已提交行列宽锁定与零拉锯验证：</strong>",
+      mustNotContain: "**",
+    },
+    {
+      name: "表内原文已闭合且以标点结尾的粗体不得被截坏",
+      input: "| 编号 | 标题 |\n| --- | --- |\n| **L4** | **注意：**",
+      mustContain: "<strong>注意：</strong>",
+      mustNotContain: "**",
+    },
+    {
+      name: "表内前序粗体闭合后紧跟冒号刚起头的奇数 ** 必须裁剪",
+      input: "| 编号 | 标题 |\n| --- | --- |\n| **L4** | **重点**：**",
+      mustContain: "<strong>重点</strong>：",
+      mustNotContain: "**",
+    },
+    {
+      name: "表内行内代码含 ** 不干扰代码外奇数起头 ** 裁剪",
+      input: "| 编号 | 标题 |\n| --- | --- |\n| **L4** | `a**b`：**",
+      mustContain: "<code>a**b</code>：",
+      mustNotContain: "：**",
+    },
+  ];
+  for (const tc of r1Cases) {
+    const r1Engine = createIncrementalMarkdownEngine({ renderer, deferUnclosedCodeFileLink: true });
+    const r1Html = renderDocumentHtml(r1Engine.update(tc.input, { streaming: true }));
+    assert.ok(r1Html.includes(tc.mustContain), `#R1-1 ${tc.name}：期望包含 ${tc.mustContain}，实际 ${r1Html}`);
+    const noCodeHtml = r1Html.replace(/<code[\s\S]*?<\/code>/giu, "");
+    assert.equal(noCodeHtml.includes(tc.mustNotContain), false, `#R1-1 ${tc.name}：代码外不得残留 ${tc.mustNotContain}，实际 ${r1Html}`);
+  }
+});
+
+test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间单调表格列宽锁、代码块折行 LRU 记忆及视频链接 codespan 计数修正", async () => {
+  const [tableLockMod, delegationMod, rendererMod, engineMod] = await Promise.all([
+    import(pathToFileURL(path.join(MARKDOWN_ENGINE_DIR, "tableColumnLock.ts")).href),
+    import(pathToFileURL(path.join(MARKDOWN_ENGINE_DIR, "htmlBlockCopyDelegation.ts")).href),
+    import(pathToFileURL(path.join(MARKDOWN_ENGINE_DIR, "markdownRenderer.ts")).href),
+    import(pathToFileURL(path.join(MARKDOWN_ENGINE_DIR, "incrementalEngine.ts")).href),
+  ]);
+  const mdIndexSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "index.ts"), "utf8");
+
+  // R36-1：首行占宽 75%（原 inFreeGrowthBand 区间）时必须挂载 <colgroup data-stream-col-lock> 与 table-layout: fixed；
+  // 活跃行扩宽时各列宽严格单调不减（Δ >= 0），总宽不超过 containerWidth
+  const prevDocument = globalThis.document;
+  const makeStyle = () => {
+    const map = new Map();
+    return {
+      setProperty(k, v) {
+        map.set(k, String(v));
+      },
+      removeProperty(k) {
+        map.delete(k);
+      },
+      getPropertyValue(k) {
+        return map.get(k) ?? "";
+      },
+    };
+  };
+  let curTableWidth = 600; // 75% of 800px container
+  let curColWidths = [100, 260, 140, 100];
+  let activeRowHeight = 36;
+  let installedColGroup = null;
+  const attrs = new Map();
+  globalThis.document = {
+    createElement(tag) {
+      const children = [];
+      const elAttrs = new Map();
+      return {
+        tagName: tag.toUpperCase(),
+        style: makeStyle(),
+        children,
+        setAttribute(k, v) {
+          elAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return elAttrs.get(k) ?? null;
+        },
+        appendChild(child) {
+          children.push(child);
+          return child;
+        },
+        remove() {
+          if (installedColGroup === this) installedColGroup = null;
+        },
+      };
+    },
+  };
+  const mkTh = idx => ({
+    getBoundingClientRect: () => ({
+      width: installedColGroup ? Number.parseFloat(installedColGroup.children[idx].style.getPropertyValue("width")) : curColWidths[idx],
+    }),
+  });
+  const thead = {
+    querySelectorAll: sel => (sel.includes("th") ? [mkTh(0), mkTh(1), mkTh(2), mkTh(3)] : []),
+  };
+  const activeTr = {
+    style: makeStyle(),
+    getBoundingClientRect: () => ({ height: activeRowHeight }),
+  };
+  const tbody = {
+    querySelector: sel => (sel.includes("data-table-active-row") ? activeTr : null),
+  };
+  const tableStyle = makeStyle();
+  const table = {
+    style: tableStyle,
+    querySelector: sel => (sel.includes("colgroup") ? installedColGroup : null),
+    insertBefore(cg) {
+      installedColGroup = cg;
+      return cg;
+    },
+    getBoundingClientRect: () => ({
+      width: installedColGroup ? Number.parseFloat(tableStyle.getPropertyValue("width")) : curTableWidth,
+    }),
+    setAttribute(k, v) {
+      attrs.set(k, v);
+    },
+  };
+  const container = { clientWidth: 800 };
+
+  try {
+    tableLockMod.lockStreamingTableColumns(container, table, thead, tbody);
+    assert.ok(installedColGroup, "R36-1：首行占宽 75%（600/800）也必须立即挂 <colgroup data-stream-col-lock>，严禁 inFreeGrowthBand 早退");
+    assert.equal(tableStyle.getPropertyValue("table-layout"), "fixed");
+
+    // 模拟第 2 行流式写出：自然测量时第 2 列想缩到 180、第 3 列想扩到 380（总需 +240 > 剩余预算 200）
+    curColWidths = [100, 180, 380, 100];
+    curTableWidth = 760;
+    activeRowHeight = 36;
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, false);
+    const updatedCols = installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width")));
+    assert.equal(updatedCols.length, 4);
+    assert.ok(updatedCols[1] >= 260, `R36-1：活跃行期间第 2 列绝不得从 260px 缩小，实测 ${updatedCols[1]}`);
+    assert.ok(updatedCols[2] > 140, `R36-1：第 3 列在有容器余量时应单调增宽，实测 ${updatedCols[2]}`);
+    const totalW = updatedCols.reduce((a, b) => a + b, 0);
+    assert.ok(totalW <= 800.1, `R36-1：单调扩宽后总宽不得超过容器 800px，实测 ${totalW}`);
+
+    // 验收复验（Carbon #1 / Neon P3）：已满宽表（prev.tableWidth === containerWidth）在活跃行末列填满且折行（lockedHeight > 44 && autoHeight < lockedHeight - 1）时，
+    // 仍必须严格遵守活跃行期间任意列宽 Δ >= 0 绝不缩小，不得用非单调 auto 自然宽覆盖旧锁宽把前序已锁定列压窄。
+    tableLockMod.unlockStreamingTableColumns(table);
+    curColWidths = [120, 360, 220, 100];
+    curTableWidth = 800;
+    tableLockMod.lockStreamingTableColumns(container, table, thead, tbody);
+    curColWidths = [120, 220, 240, 220];
+    curTableWidth = 800;
+    let heightCalls = 0;
+    activeTr.getBoundingClientRect = () => {
+      heightCalls += 1;
+      return { height: heightCalls === 1 ? 72 : 36 };
+    };
+    tableLockMod.expandTableLockForOverflowingActiveRow(container, table, thead, tbody, true);
+    const fullWidthCols = installedColGroup.children.map(c => Number.parseFloat(c.style.getPropertyValue("width")));
+    assert.ok(fullWidthCols[1] >= 360, `Carbon #1：已满宽表活跃行期间第 2 列绝不得从 360px 缩窄，实测 ${fullWidthCols[1]}`);
+    assert.ok(
+      fullWidthCols[0] >= 120 && fullWidthCols[2] >= 220 && fullWidthCols[3] >= 100,
+      `Carbon #1：已满宽表活跃行期间所有列宽须 Δ>=0，实测 ${JSON.stringify(fullWidthCols)}`,
+    );
+  } finally {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  }
+
+  // 验收加固（Neon 第六节 #1）：含有效媒体（nextHasMedia=true）的 HtmlBlockView 经 reconcileHtmlBlockPreservingMedia 刷新后，
+  // 必须经 enhanceHtmlBlockCodeWrapButtons 从 LRU 立即恢复嵌套代码块折行状态。
+  {
+    delegationMod.clearWrappedCodeBlocks();
+    delegationMod.setCodeBlockWrapped("media-scope::html::blk-1::0", true);
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      createElement: () => ({ textContent: "", setAttribute() {}, appendChild() {} }),
+      createElementNS: () => ({ setAttribute() {}, appendChild() {} }),
+    };
+    try {
+      const clsSet = new Set(["code-block"]);
+      const wrapBtnAttrs = new Map([["aria-pressed", "false"]]);
+      const codeBlock = {
+        classList: {
+          contains: c => clsSet.has(c),
+          toggle: (c, force) => (force ? clsSet.add(c) : clsSet.delete(c)),
+        },
+      };
+      const header = {
+        parentElement: codeBlock,
+        closest: sel => (sel === ".code-block" ? codeBlock : null),
+      };
+      const wrapBtn = {
+        dataset: { wrapEnhanced: "true" },
+        textContent: "换行",
+        closest: sel => (sel === ".code-header" ? header : sel === ".code-block" ? codeBlock : null),
+        setAttribute(k, v) {
+          wrapBtnAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return wrapBtnAttrs.get(k) ?? null;
+        },
+        querySelector: sel => (sel === ".code-wrap-icon" ? {} : null),
+        replaceChildren() {},
+      };
+      const rootEl = {
+        contains: node => node === header || node === codeBlock || node === wrapBtn,
+        querySelectorAll: sel => (sel.includes("code-wrap-toggle") ? [wrapBtn] : []),
+      };
+      delegationMod.enhanceHtmlBlockCodeWrapButtons(rootEl, () => "media-scope::html::blk-1");
+      assert.equal(clsSet.has("is-wrapped"), true, "含媒体块刷新后嵌套代码块必须从 LRU 恢复 is-wrapped 类名");
+      assert.equal(wrapBtnAttrs.get("aria-pressed"), "true", "含媒体块刷新后嵌套代码块按钮必须恢复 aria-pressed=true");
+      assert.equal(wrapBtn.dataset.variant, "accent", "含媒体块刷新后嵌套代码块按钮必须恢复 accent 态");
+    } finally {
+      delegationMod.clearWrappedCodeBlocks();
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+    const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+    assert.equal(
+      /reconcileHtmlBlockPreservingMedia\(el,\s*fresh,[\s\S]{0,1400}enhanceHtmlBlockCodeWrapButtons\(el,\s*getLatestHtmlWrapPrefix\)/.test(mdViewSrc),
+      true,
+      "HtmlBlockView 在 nextHasMedia=true 经 reconcileHtmlBlockPreservingMedia 刷新后必须在同 effect 同步调用 enhanceHtmlBlockCodeWrapButtons 恢复折行",
+    );
+  }
+
+  // R36-2：engines/markdown/index.ts 与 htmlBlockCopyDelegation.ts 导出 LRU 折行记忆 API，支持 512 容量淘汰与重置
+  assert.match(mdIndexSrc, /isCodeBlockWrapped/, "R36-2：engines/markdown/index.ts 必须重导出 isCodeBlockWrapped");
+  assert.match(mdIndexSrc, /setCodeBlockWrapped/, "R36-2：engines/markdown/index.ts 必须重导出 setCodeBlockWrapped");
+  assert.match(mdIndexSrc, /clearWrappedCodeBlocks/, "R36-2：engines/markdown/index.ts 必须重导出 clearWrappedCodeBlocks");
+  assert.equal(typeof delegationMod.isCodeBlockWrapped, "function", "R36-2：必须导出 isCodeBlockWrapped");
+  assert.equal(typeof delegationMod.setCodeBlockWrapped, "function", "R36-2：必须导出 setCodeBlockWrapped");
+  assert.equal(typeof delegationMod.clearWrappedCodeBlocks, "function", "R36-2：必须导出 clearWrappedCodeBlocks");
+  delegationMod.clearWrappedCodeBlocks();
+  delegationMod.setCodeBlockWrapped("scope-a::code::b1", true);
+  assert.equal(delegationMod.isCodeBlockWrapped("scope-a::code::b1"), true);
+  delegationMod.setCodeBlockWrapped("scope-a::code::b1", false);
+  assert.equal(delegationMod.isCodeBlockWrapped("scope-a::code::b1"), false);
+  for (let i = 0; i < 520; i += 1) {
+    delegationMod.setCodeBlockWrapped(`lru::${i}`, true);
+  }
+  assert.equal(delegationMod.isCodeBlockWrapped("lru::0"), false, "R36-2：超 512 容量后最老键必须被 LRU 淘汰");
+  assert.equal(delegationMod.isCodeBlockWrapped("lru::519"), true);
+  delegationMod.clearWrappedCodeBlocks();
+  assert.equal(typeof delegationMod.enhanceHtmlBlockCodeWrapButtons, "function");
+
+  // S36-3：前文出现带反引号文案的已注册视频链接（linkDepth === 0 命中 videoPreviewMarkup 不进入 codespan）时，尾部未闭合路径仍必须挂起
+  const { createDOMPurify } = createCapturingDOMPurify();
+  const renderer = rendererMod.createMarkdownRenderer({
+    Marked,
+    Renderer,
+    marked,
+    createDOMPurify,
+  });
+  const videoEngine = engineMod.createIncrementalMarkdownEngine({
+    renderer,
+    deferUnclosedCodeFileLink: true,
+    remoteVideos: [{ source: "demo.mp4", url: "/api/media/demo-video", name: "demo.mp4" }],
+  });
+  const vSnap = videoEngine.update("[预览 `clip.mp4`](demo.mp4) 参考 `task/preset-draft.js", { streaming: true });
+  const vHtml = engineMod.renderDocumentHtml(vSnap);
+  assert.equal(
+    /data-local-file-path="task\/preset-draft\.js"/.test(vHtml),
+    false,
+    `S36-3：视频链接内含反引号文案时不得虚增 codespan 计数导致尾部未闭合路径误升链：${vHtml}`,
+  );
+  assert.ok(vHtml.includes("<code>task/preset-draft.js</code>"), "S36-3：尾部未闭合路径应保持普通 <code>");
 });

@@ -10,21 +10,18 @@ import {
   PopoverRoot,
   PopoverTrigger,
   Segmented,
-  Spinner,
   cn,
 } from "@elves/ui";
 import { type ComponentProps, useMemo, useState } from "react";
 import {
-  buildGoalActionSpecs,
   buildScheduledMessageActionSpecs,
   formatAuxCompactDateTime,
   formatAuxResetTime,
-  resolveGoalStatusText,
   resolveQuotaIndicatorView,
   resolveScheduledMessageStatusLabel,
   useScheduledSendDialogState,
 } from "../useWorkspaceRootAux";
-import { type ActiveGoalSnapshot, type InstanceQuotaSummary, type ScheduledMessageItem, maxScheduledAtMs, minScheduledAtMs } from "./composerModel";
+import { type InstanceQuotaSummary, type ScheduledMessageItem, maxScheduledAtMs, minScheduledAtMs } from "./composerModel";
 
 /* ---------- 1. 定时发送时间选择弹窗（复用 @elves/ui DateTimePicker）与定时消息列表 ---------- */
 
@@ -216,57 +213,7 @@ export function ScheduledMessagesListBar({
   );
 }
 
-/* ---------- 2. /goal 会话目标状态栏 ---------- */
-
-export interface GoalStatusBarProps {
-  readonly goal: ActiveGoalSnapshot | null | undefined;
-  readonly disabled?: boolean;
-  /** 嵌入 `.composer-context` 统一面板时采用无套盒平铺条样式（Q-01） */
-  readonly embedded?: boolean;
-  readonly onPause?: () => void;
-  readonly onResume?: () => void;
-  readonly onEdit?: () => void;
-  readonly onCancel?: () => void;
-  readonly className?: string;
-}
-
-export function GoalStatusBar({ goal, disabled = false, embedded = false, onPause, onResume, onEdit, onCancel, className }: GoalStatusBarProps) {
-  if (!goal) return null;
-  const statusText = resolveGoalStatusText(goal.status);
-  const actions = buildGoalActionSpecs(goal.status, { onPause, onResume, onEdit, onCancel });
-
-  return (
-    <section
-      data-role="goal-status-bar"
-      data-goal-status={goal.status}
-      aria-label="持续目标状态"
-      className={cn(
-        "goal-area goal-status flex min-h-[34px] max-[760px]:min-h-[36px] w-full flex-wrap items-center justify-between gap-2 pr-[7px] pl-[10px] py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg",
-        embedded ? "shadow-[inset_0_1px_var(--line)]" : "rounded-[10px] border border-line bg-control",
-        className,
-      )}
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        {goal.status === "running" ? <Spinner size={13} data-icon="sessionActive" /> : <Icon name="target" size={14} className="shrink-0 text-accent-text" />}
-        <span className="shrink-0 font-semibold text-fg">{statusText}</span>
-        <span className="min-w-0 flex-1 truncate text-muted">{goal.title || goal.prompt}</span>
-        {typeof goal.iterationCount === "number" && goal.iterationCount > 0 ? (
-          <span className="shrink-0 text-[0.78571rem] tabular-nums text-muted">第 {goal.iterationCount} 轮</span>
-        ) : null}
-      </div>
-
-      <div className="flex shrink-0 items-center gap-1">
-        {actions.map(act => (
-          <Button key={act.key} variant="text" size="sm" compact disabled={disabled} onClick={act.onClick}>
-            {act.label}
-          </Button>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/* ---------- 3. Claude / Antigravity 5h/7d 独立额度复用入口 ---------- */
+/* ---------- 2. Claude / Antigravity 5h/7d 独立额度复用入口 ---------- */
 
 export interface InstanceQuotaIndicatorProps {
   readonly quota: InstanceQuotaSummary | null | undefined;

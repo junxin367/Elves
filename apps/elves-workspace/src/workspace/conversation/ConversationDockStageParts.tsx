@@ -1,11 +1,12 @@
 import { cn } from "@elves/ui";
-import { useCallback, useMemo } from "react";
+import { type ReactNode, useCallback, useMemo } from "react";
 import { compactUsageDescription, contextUsage } from "../../protocol/composer/metrics";
 import { handleOverlayEscape, registerOverlay } from "../../protocol/core/overlay-coordinator";
 import type { RelatedOperationBannerItem, RelatedOperationRecord } from "../runtime/relatedOperationController";
 import type { ClaudeGoalNoticeBannerModel } from "../workspaceViewProjectors";
 import type { PairedElicitationEntry } from "./approvalElicitationModel";
-import { type GoalComposerRecoveryBannerProps, GoalStatusBar, ScheduledMessagesListBar } from "./ComposerAuxBars";
+import { type GoalComposerRecoveryBannerProps, ScheduledMessagesListBar } from "./ComposerAuxBars";
+import { GoalBannerCard } from "./GoalBannerCard";
 import { type PromptEditorApprovalElement, blurPromptForApproval } from "./ComposerBanners";
 import type { ComposerMetricsSnapshot, ContextWindowUsageInput } from "./ComposerFooterBar";
 import { type SlashAutocompleteItem, buildBuiltinSlashCommandItems } from "./composerAutocompleteModel";
@@ -580,6 +581,7 @@ export function DockComposerContextBar({
   hasQueueRegion,
   waitingForForm,
   composerDisabled,
+  goalBannerSlot,
 }: {
   readonly props: ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>;
   readonly queuedItems: readonly QueueDisplayItem[];
@@ -587,8 +589,28 @@ export function DockComposerContextBar({
   readonly hasQueueRegion: boolean;
   readonly waitingForForm: boolean;
   readonly composerDisabled: boolean;
+  readonly goalBannerSlot?: ReactNode;
 }) {
   const { pane } = props;
+  const resolvedGoalNode =
+    goalBannerSlot !== undefined ? (
+      goalBannerSlot
+    ) : props.activeGoal && pane.paneKind !== "side" ? (
+      <GoalBannerCard
+        paneId={pane.paneId}
+        goal={props.activeGoal}
+        backend={pane.backend}
+        threadCapabilities={props.threadCapabilities ?? null}
+        online={props.connected !== false}
+        readOnly={pane.capabilities.readOnly}
+        recovery={props.goalRecovery ?? null}
+        onPause={props.onPauseGoal}
+        onResume={props.onResumeGoal}
+        onEdit={props.onEditGoal}
+        onCancel={props.onCancelGoal}
+        onReload={props.onReloadGoal}
+      />
+    ) : null;
   return (
     /* 用户要求（OPT-042 5.6）：手机竖屏主会话叠层态由 workspace-app.css 同步调整为 mx 6px / -mb 6px / pb 5px 以齐平正文列并垫入输入卡片圆角后方；
      * 非叠层（上下排列）沿用此处 mx-[12px] -mb-[1px] max-[760px]:mx-[8px]。需与 ComposerBodyParts.tsx 同步核对。 */
@@ -636,17 +658,14 @@ export function DockComposerContextBar({
         onCancelScheduled={props.onCancelScheduledMessage}
       />
 
-      {props.activeGoal ? (
-        <div role="region" aria-label="会话目标" className="w-full min-w-0">
-          <GoalStatusBar
-            goal={props.activeGoal}
-            disabled={composerDisabled}
-            embedded
-            onPause={props.onPauseGoal}
-            onResume={props.onResumeGoal}
-            onEdit={props.onEditGoal}
-            onCancel={props.onCancelGoal}
-          />
+      {/* 用户要求（UI-040）：主会话目标卡融合进单层 .composer-context，移除旧 GoalStatusBar 双层重复条 */}
+      {resolvedGoalNode ? (
+        <div
+          role="region"
+          aria-label="会话目标"
+          className={cn("w-full min-w-0", (hasQueueRegion || scheduledItems.length > 0) && "shadow-[inset_0_1px_var(--line)]")}
+        >
+          {resolvedGoalNode}
         </div>
       ) : null}
     </div>

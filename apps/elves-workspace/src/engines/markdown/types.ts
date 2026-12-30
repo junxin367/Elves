@@ -129,6 +129,8 @@ export type MarkdownBlock = HtmlMarkdownBlock | CodeMarkdownBlock | TableMarkdow
 export interface IncrementalMarkdownEngineOptions extends MarkdownRenderOptions {
   readonly remoteImages?: readonly RemoteImageAssetLike[];
   readonly remoteVideos?: readonly RemoteVideoAssetLike[];
+  /** UI-043：流式态未闭合反引号挂起隐式文件链接升级（MarkdownView 传 true，默认 false 保持旧单测逐字节一致） */
+  readonly deferUnclosedCodeFileLink?: boolean;
   /** 可选外部注入渲染器实例（用于单测或复用共享渲染器） */
   readonly renderer?: MarkdownRendererInstance;
   /** 可选外部注入 DOMPurify 工厂（用于 Node 单元测试校验 hook） */

@@ -238,9 +238,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onResumeGoal?: () => void;
   readonly onEditGoal?: () => void;
   readonly onCancelGoal?: () => void;
-  readonly onCheckGoalReceipt?: () => void;
   readonly onReloadGoal?: () => void;
-  readonly onManualUnlockGoal?: () => void;
   readonly promptOptimization?: PromptOptimizationState | null;
   readonly onTriggerPromptOptimization?: () => void;
   readonly onCancelPromptOptimization?: () => void;

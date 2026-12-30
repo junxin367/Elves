@@ -4,6 +4,7 @@
 // 按 [ownerScope, draftKey, queuedEditId] 独立追踪每个草稿的优化任务，并与活动输入区宿主解耦同步。（LP-0507 按 6072e9be6 恢复）
 
 import { createIdempotencyKey } from "../runtime/authController";
+import { consumePendingSlashPromptOptimizationText } from "./composerAutocompleteModel";
 import { type FileMentionChip, type InlineQuoteChip, NEW_CHAT_DRAFT_KEY, type SkillChip } from "./conversationModel";
 import {
   DEFAULT_PROMPT_OPTIMIZATION_INSTANCE_ID,
@@ -566,6 +567,7 @@ export interface PanePromptOptimizationContext {
     readonly inlineQuotes: readonly InlineQuoteChip[];
   };
   readonly turns?: readonly unknown[] | null;
+  readonly onConsumePendingSlashText?: (nextText: string) => void;
   readonly applyDraft: (next: PromptOptimizationDraftSnapshot) => void;
   readonly loadDraft: (threadId: string | null) => Promise<PromptOptimizationDraftSnapshot | null>;
   readonly saveDraft: (threadId: string | null, next: PromptOptimizationDraftSnapshot) => Promise<unknown>;
@@ -584,6 +586,25 @@ export interface PanePromptOptimizationContext {
 // 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/session-composer.js:159 & session-send-controller.js:589-1091；
 // 为主/侧边会话面板提供统一、零抢焦的提示词优化运行器（含前置校验、recentContext、后台草稿同步与双面板焦点/选区保护）。
 export function createPanePromptOptimizationRunner(getContext: () => PanePromptOptimizationContext) {
+  // 对齐 useWorkspaceRootAux（UI-042③）：消费 `/` 菜单移除 `/query` 后的待优化正文，避免旧闭包在同帧或下一帧 syncView 误判改稿自取消。
+  let pendingSlashSync: { readonly staleText: string; readonly nextText: string } | null = null;
+  const readEffectiveDraft = (): PromptOptimizationDraftSnapshot => {
+    const ctx = getContext();
+    const slashText = consumePendingSlashPromptOptimizationText();
+    if (slashText !== null) {
+      ctx.onConsumePendingSlashText?.(slashText);
+      const refreshed = getContext().draft;
+      pendingSlashSync = refreshed.text === slashText ? null : { staleText: refreshed.text, nextText: slashText };
+      return { ...refreshed, text: slashText, skills: refreshed.skills, fileMentions: refreshed.fileMentions, inlineQuotes: refreshed.inlineQuotes };
+    }
+    const d = ctx.draft;
+    if (pendingSlashSync) {
+      if (d.text !== pendingSlashSync.staleText) pendingSlashSync = null;
+      else return { ...d, text: pendingSlashSync.nextText, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes };
+    }
+    return { ...d, text: d.text, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes };
+  };
+
   const runner = createPromptOptimizationRunner({
     paneKind: getContext().paneKind,
     paneId: getContext().paneId,
@@ -621,11 +642,11 @@ export function createPanePromptOptimizationRunner(getContext: () => PanePromptO
       if (!ctx.draftKey || ctx.draftKey === NEW_CHAT_DRAFT_KEY) return null;
       return extractRecentPromptOptimizationContext(ctx.turns);
     },
-    getActiveDraft: () => {
-      const d = getContext().draft;
-      return { ...d, text: d.text, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes };
+    getActiveDraft: readEffectiveDraft,
+    applyActiveDraft: next => {
+      pendingSlashSync = null;
+      getContext().applyDraft(next);
     },
-    applyActiveDraft: next => getContext().applyDraft(next),
     persistActiveDraft: async draft => {
       const ctx = getContext();
       const targetId = ctx.draftKey === NEW_CHAT_DRAFT_KEY ? null : ctx.draftKey;
@@ -678,11 +699,14 @@ export function createPanePromptOptimizationRunner(getContext: () => PanePromptO
   const triggerWithValidation = (): Promise<void> | undefined => {
     const ctx = getContext();
     if (!ctx.supported || ctx.readOnly) return;
-    if (!ctx.draft.text.trim()) {
+    const effectiveDraft = readEffectiveDraft();
+    if (!effectiveDraft.text.trim()) {
+      pendingSlashSync = null;
       ctx.showNotice("请先输入需要优化的提示词");
       return;
     }
-    if (Array.from(ctx.draft.text).length > 100_000) {
+    if (Array.from(effectiveDraft.text).length > 100_000) {
+      pendingSlashSync = null;
       ctx.showNotice("提示词过长，无法优化", true);
       return;
     }

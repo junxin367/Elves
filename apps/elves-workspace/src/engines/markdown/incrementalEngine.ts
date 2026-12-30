@@ -10,11 +10,16 @@
 // ⑤ CodeParts + parseLong：256/16/tail 代码行分桶 + 大 Markdown 文件（OPT-029 fileDocument:true）分段前缀解析。
 
 import type { Token, Tokens } from "marked";
-import { escapeHtml } from "../../../../../assets/harness/format.js";
 import type { RemoteImageAssetLike } from "./attachments";
 import { type CodePrefixCheckpoint, advanceCodePrefixCheckpoint, bucketCodeLines, resolveSafeDataCodeLang, tryCreateCodePrefixCheckpoint } from "./codeFence";
-import { stabilizeStreamingMarkdown, stripGoalSentinelForDisplay } from "./markdown";
-import { type InlineQuoteSlotTable, type MarkdownRenderOptions, type MarkdownRendererInstance, createMarkdownRenderer } from "./markdownRenderer";
+import { extractUnclosedTailInlineCode, stabilizeStreamingMarkdown, stripGoalSentinelForDisplay } from "./markdown";
+import {
+  type InlineQuoteSlotTable,
+  type MarkdownRenderOptions,
+  type MarkdownRendererInstance,
+  buildCodeBlockHtml,
+  createMarkdownRenderer,
+} from "./markdownRenderer";
 import { type TablePrefixCheckpoint, advanceTablePrefixCheckpoint, buildTableRawHtml, tryCreateTablePrefixCheckpoint } from "./tablePrefix";
 import type {
   CodeFenceState,
@@ -331,8 +336,14 @@ function isFencedCodeTokenClosed(token: Tokens.Code): boolean {
 }
 
 function buildCodeBlockFromFenceState(id: string, state: CodeFenceState): CodeMarkdownBlock {
-  const langAttr = state.safeDataCodeLang ? ` data-code-lang="${escapeHtml(state.safeDataCodeLang)}"` : "";
-  const rawHtml = `<div class="code-block${state.isMermaid ? " mermaid-block" : ""}"${langAttr}><div class="code-header"><span>${escapeHtml(state.language)}</span><button class="copy-code" type="button">复制</button></div><pre><code>${escapeHtml(state.codeText)}</code></pre></div>\n`;
+  const isMermaidFence = state.language.toLowerCase() === "mermaid";
+  const rawHtml = buildCodeBlockHtml({
+    language: state.language,
+    dataCodeLang: state.safeDataCodeLang,
+    isMermaid: state.isMermaid,
+    isMermaidFence,
+    codeText: state.codeText,
+  });
   return Object.freeze({
     id,
     kind: "code",
@@ -502,10 +513,12 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   const userMessage = Boolean(options.userMessage);
   const fileDocument = Boolean(options.fileDocument);
   const allowGoalStrip = !userMessage && !fileDocument;
+  const deferUnclosedCodeFileLink = Boolean(options.deferUnclosedCodeFileLink) && allowGoalStrip;
   const hasInlineQuotes = userMessage && !fileDocument && Array.isArray(options.inlineQuotes) && options.inlineQuotes.length > 0;
 
   let prevSource = "";
   let prevStreaming = false;
+  let prevTailDeferredText: string | null = null;
   let initialized = false;
   let boundary = 0;
   let settledBlocks: readonly MarkdownBlock[] = EMPTY_BLOCKS;
@@ -581,6 +594,27 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     return stripGoalSentinelForDisplay(rawTail, { streaming: false });
   }
 
+  function resolveDeferredTailCodespan(rawSegment: string, streaming: boolean): string | null {
+    if (!deferUnclosedCodeFileLink || !streaming || !rawSegment || !rawSegment.includes("`")) return null;
+    return extractUnclosedTailInlineCode(rawSegment);
+  }
+
+  function renderOptionsWithDeferred(deferredText: string | null): MarkdownRenderOptions {
+    return deferredText != null ? { ...renderOptions, deferredTailCodespanText: deferredText } : renderOptions;
+  }
+
+  /**
+   * UI-043（陷阱 P1 防护）：仅当原始文本在表头与分隔行处均已收到真实 `\n` 时才允许持久锁存 `tablePrefixCheckpoint`，
+   * 避免合成分隔行阶段提前锁存导致真实 `\n` 到达时误判表后空行并提前冻结空表头。
+   */
+  function hasRealTableDelimNewline(rawText: string, checkpoint: TablePrefixCheckpoint): boolean {
+    const firstNl = rawText.indexOf("\n", checkpoint.startOffset);
+    if (firstNl < 0) return false;
+    const secondNl = rawText.indexOf("\n", firstNl + 1);
+    if (secondNl < 0) return false;
+    return rawText.slice(checkpoint.startOffset, secondNl + 1) === `${checkpoint.headerLine}\n${checkpoint.delimLine}\n`;
+  }
+
   const allowListItemSplit = !userMessage && !fileDocument;
 
   function renderSingleListItemLiHtml(
@@ -588,9 +622,10 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     item: Tokens.ListItem,
     links: Record<string, { href: string | null; title: string | null }>,
     inlineQuoteSlots: InlineQuoteSlotTable | null,
+    deferredText: string | null = null,
   ): string | null {
     const singleToken: Tokens.List = { ...listTok, items: [item] };
-    const html = renderer.renderTokenListRawHtml([singleToken], links, remoteImages, renderOptions, inlineQuoteSlots);
+    const html = renderer.renderTokenListRawHtml([singleToken], links, remoteImages, renderOptionsWithDeferred(deferredText), inlineQuoteSlots);
     return extractSingleListItemLiHtml(html, Boolean(listTok.ordered));
   }
 
@@ -600,12 +635,24 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     allowObjectReuse: boolean,
     links: Record<string, { href: string | null; title: string | null }>,
     inlineQuoteSlots: InlineQuoteSlotTable | null,
+    deferredTailText: string | null = null,
   ): { readonly blocks: MarkdownBlock[]; readonly tokenBlockCounts: readonly number[] } {
     const built: MarkdownBlock[] = [];
     const tokenBlockCounts: number[] = new Array(tokens.length).fill(0);
+    let lastContentTokenIdx = -1;
+    for (let i = tokens.length - 1; i >= 0; i -= 1) {
+      const t = tokens[i]!;
+      if (t.type !== "space" && t.type !== "def") {
+        lastContentTokenIdx = i;
+        break;
+      }
+    }
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
       if (tok.type === "space" || tok.type === "def") continue;
+      const isLastContentToken = i === lastContentTokenIdx;
+      const tokenDeferred = isLastContentToken ? deferredTailText : null;
+      const deferredChanged = isLastContentToken && prevTailDeferredText !== deferredTailText;
       if (allowListItemSplit && tok.type === "list") {
         const listTok = tok as Tokens.List;
         if (Array.isArray(listTok.items) && listTok.items.length > 0) {
@@ -616,7 +663,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
           let failed = false;
           for (let itemIdx = 0; itemIdx < totalItems; itemIdx++) {
             const item = listTok.items[itemIdx]!;
-            const liHtml = renderSingleListItemLiHtml(listTok, item, links, inlineQuoteSlots);
+            const isLastItem = isLastContentToken && itemIdx === totalItems - 1;
+            const liHtml = renderSingleListItemLiHtml(listTok, item, links, inlineQuoteSlots, isLastItem ? tokenDeferred : null);
             if (liHtml === null) {
               failed = true;
               break;
@@ -625,7 +673,14 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
             const sameSlot = Boolean(prev && prev.kind === "html" && prev.tokenType === "list");
             const blockId = sameSlot ? prev!.id : nextBlockId("list");
             const nextBlock = buildListItemHtmlBlock(blockId, item.raw, liHtml, ordered, startNum, itemIdx, listPositionForIndex(itemIdx, totalItems));
-            if (allowObjectReuse && sameSlot && prev!.raw === nextBlock.raw && prev!.rawHtml === nextBlock.rawHtml && prev!.html === nextBlock.html) {
+            if (
+              allowObjectReuse &&
+              !(isLastItem && deferredChanged) &&
+              sameSlot &&
+              prev!.raw === nextBlock.raw &&
+              prev!.rawHtml === nextBlock.rawHtml &&
+              prev!.html === nextBlock.html
+            ) {
               expanded.push(prev as HtmlMarkdownBlock);
             } else {
               expanded.push(nextBlock);
@@ -642,15 +697,58 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       const prev = prevPool[built.length];
       const targetKind = tok.type === "code" ? "code" : "html";
       const sameSlot = Boolean(prev && prev.kind === targetKind && prev.tokenType === tok.type);
-      if (allowObjectReuse && sameSlot && prev!.raw === tok.raw) {
+      if (allowObjectReuse && !deferredChanged && sameSlot && prev!.raw === tok.raw) {
         built.push(prev!);
       } else {
         const blockId = sameSlot ? prev!.id : nextBlockId(tok.type);
-        built.push(buildBlockFromMarkedToken(blockId, tok, links, renderer, remoteImages, renderOptions, inlineQuoteSlots));
+        built.push(buildBlockFromMarkedToken(blockId, tok, links, renderer, remoteImages, renderOptionsWithDeferred(tokenDeferred), inlineQuoteSlots));
       }
       tokenBlockCounts[i] = 1;
     }
     return { blocks: built, tokenBlockCounts };
+  }
+
+  /**
+   * UI-043（陷阱 P1 收口）：当通用分词并推进 boundary 后尾部仅剩单个顶层严格管道表时，
+   * 当帧立即升级为 TableMarkdownBlock（复用同一 block.id），确保表格从第一个字起直出 TableBlockView 零换壳。
+   */
+  function tryPromoteSingleTailTableBlock(rawText: string, streaming: boolean): void {
+    if (hasDefinitions || hasInlineQuotes || rawText.includes("\r") || rawText.includes("\uE200")) return;
+    if (tailBlocks.length !== 1) return;
+    const onlyTail = tailBlocks[0]!;
+    if (onlyTail.tokenType !== "table" || onlyTail.kind === "table") return;
+    const rawTailAfter = rawText.slice(boundary);
+    const effectiveTailAfter = computeEffectiveTail(rawTailAfter, streaming);
+    if (!effectiveTailAfter.trimStart().startsWith("|")) return;
+
+    const effectiveForTable = `${rawText.slice(0, boundary)}${effectiveTailAfter}`;
+    // 验收修复（C-P4）：跳过表头前的前导空白/空行后再判断表头行本身是否已换行，避免前导 \n 误判导致表头未闭合路径挂起失效
+    const rawHasHeaderNl = rawTailAfter.trimStart().includes("\n");
+    const headerDeferred = !rawHasHeaderNl ? resolveDeferredTailCodespan(rawTailAfter, streaming) : null;
+    const seeded = tryCreateTablePrefixCheckpoint(effectiveForTable, boundary, renderer, remoteImages, renderOptionsWithDeferred(headerDeferred), null);
+    totalLexedChars += seeded.lexedChars;
+    lastUpdateLexedChars += seeded.lexedChars;
+    if (!seeded.checkpoint) return;
+
+    const persistCheckpoint = hasRealTableDelimNewline(rawText, seeded.checkpoint);
+    const activeDeferred = persistCheckpoint ? resolveTableActiveLineDeferred(rawText, seeded.checkpoint.committedEndOffset, streaming) : null;
+    const res = advanceTablePrefixCheckpoint(effectiveForTable, seeded.checkpoint, renderer, remoteImages, renderOptions, null, streaming, activeDeferred);
+    totalLexedChars += res.lexedChars;
+    lastUpdateLexedChars += res.lexedChars;
+    if (res.kind === "matched" && res.checkpoint && res.state) {
+      tablePrefixCheckpoint = persistCheckpoint ? res.checkpoint : null;
+      tablePrefixHits += 1;
+      tailBlocks = Object.freeze([buildTableBlockFromPrefixState(onlyTail.id, res.state, !streaming, userMessage)]);
+    }
+  }
+
+  function resolveTableActiveLineDeferred(rawText: string, committedEndOffset: number, streaming: boolean): string | null {
+    if (!deferUnclosedCodeFileLink || !streaming || committedEndOffset >= rawText.length) return null;
+    const rest = rawText.slice(committedEndOffset);
+    const lastNl = rest.lastIndexOf("\n");
+    const rawActiveLine = lastNl >= 0 ? rest.slice(lastNl + 1) : rest;
+    if (!rawActiveLine) return null;
+    return resolveDeferredTailCodespan(rawActiveLine, streaming);
   }
 
   function fullReparse(rawText: string, streaming: boolean): IncrementalMarkdownSnapshot {
@@ -663,6 +761,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     listPrefixCheckpoint = null;
 
     const effective = computeEffectiveTail(rawText, streaming);
+    const deferredTailText = resolveDeferredTailCodespan(rawText, streaming);
     const prepared = renderer.prepareInput(effective, renderOptions);
     const tokens = renderer.lexTokens(prepared.cleaned, renderOptions, prepared.inlineQuoteSlots);
     totalLexedChars += prepared.cleaned.length;
@@ -671,17 +770,26 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     const links = (tokens.links || {}) as Record<string, { href: string | null; title: string | null }>;
     hasDefinitions = Object.keys(links).length > 0;
     const allowObjectReuse = !hasDefinitions && !hasInlineQuotes && !rawText.includes("\uE200");
-    const { blocks: built, tokenBlockCounts } = buildOrReuseTokenBlocks(tokens, prevBlocks, allowObjectReuse, links, prepared.inlineQuoteSlots);
+    const { blocks: built, tokenBlockCounts } = buildOrReuseTokenBlocks(
+      tokens,
+      prevBlocks,
+      allowObjectReuse,
+      links,
+      prepared.inlineQuoteSlots,
+      deferredTailText,
+    );
 
     // 若本次不含链接定义、无 \r 且无行内短引用，则尝试推进安全前沿边界供后续增量复用
     if (!hasDefinitions && !hasInlineQuotes && !rawText.includes("\r") && !rawText.includes("\uE200")) {
       tryAdvanceBoundaryFromTokens(rawText, effective, tokens, built, tokenBlockCounts);
+      tryPromoteSingleTailTableBlock(rawText, streaming);
     } else {
       tailBlocks = Object.freeze(built);
     }
 
     prevSource = rawText;
     prevStreaming = streaming;
+    prevTailDeferredText = deferredTailText;
     initialized = true;
     const allBlocks = settledBlocks.length === 0 ? tailBlocks : tailBlocks.length === 0 ? settledBlocks : Object.freeze([...settledBlocks, ...tailBlocks]);
     currentSnapshot = Object.freeze({
@@ -799,7 +907,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   }
 
   function resolveSingleTailBlockId(kind: "code" | "table"): string {
-    const prevBlock = tailBlocks.length === 1 && tailBlocks[0]?.kind === kind ? tailBlocks[0] : null;
+    const prevBlock =
+      tailBlocks.length === 1 && (tailBlocks[0]?.kind === kind || (kind === "table" && tailBlocks[0]?.tokenType === "table")) ? tailBlocks[0] : null;
     return prevBlock ? prevBlock.id : nextBlockId(kind);
   }
 
@@ -840,12 +949,15 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   }
 
   function tryAdvanceTableCheckpoint(effectiveForTable: string, nextText: string, checkpoint: TablePrefixCheckpoint, streaming: boolean) {
-    const res = advanceTablePrefixCheckpoint(effectiveForTable, checkpoint, renderer, remoteImages, renderOptions, null, streaming);
+    const persistCheckpoint = hasRealTableDelimNewline(nextText, checkpoint);
+    const activeDeferred = persistCheckpoint ? resolveTableActiveLineDeferred(nextText, checkpoint.committedEndOffset, streaming) : null;
+    const res = advanceTablePrefixCheckpoint(effectiveForTable, checkpoint, renderer, remoteImages, renderOptions, null, streaming, activeDeferred);
     totalLexedChars += res.lexedChars;
     lastUpdateLexedChars += res.lexedChars;
     if (res.kind === "matched" && res.checkpoint && res.state) {
-      tablePrefixCheckpoint = res.checkpoint;
+      tablePrefixCheckpoint = persistCheckpoint ? res.checkpoint : null;
       tablePrefixHits++;
+      prevTailDeferredText = activeDeferred;
       const nextBlock = buildTableBlockFromPrefixState(resolveSingleTailBlockId("table"), res.state, !streaming, userMessage);
       return { snapshot: commitSingleTailBlockSnapshot(nextBlock, nextText, effectiveForTable, streaming), res };
     }
@@ -906,6 +1018,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     if (!rawActive) return { kind: "fallback" };
     const effectiveActive = computeEffectiveTail(rawActive, streaming);
     if (!effectiveActive) return { kind: "fallback" };
+    const deferredActiveText = resolveDeferredTailCodespan(rawActive, streaming);
 
     const dummyPrefix = checkpoint.loose ? listDummyLoosePrefix(checkpoint.ordered, checkpoint.marker) : "";
     const lexInput = dummyPrefix ? `${dummyPrefix}${effectiveActive}` : effectiveActive;
@@ -965,8 +1078,14 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     }
 
     const totalListItems = nextCommitted.length + activeItems.length;
-    const renderActiveBlock = (item: Tokens.ListItem, localIdx: number, globalIdx: number, total: number): HtmlMarkdownBlock | null => {
-      const liHtml = renderSingleListItemLiHtml(listTok, item, {}, prepared.inlineQuoteSlots);
+    const renderActiveBlock = (
+      item: Tokens.ListItem,
+      localIdx: number,
+      globalIdx: number,
+      total: number,
+      deferredText: string | null = null,
+    ): HtmlMarkdownBlock | null => {
+      const liHtml = renderSingleListItemLiHtml(listTok, item, {}, prepared.inlineQuoteSlots, deferredText);
       if (liHtml === null) return null;
       const prev = tailBlocks[localIdx];
       const sameSlot = Boolean(prev && prev.kind === "html" && prev.tokenType === "list");
@@ -1045,7 +1164,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       // 列表后的块尚未构成安全屏障（如 "1. a\n\n2" 后续可能补 ". " 合并回列表）：保留检查点与已冻结项，尾部连同后续块一起渲染
       const trailingTokens = tokens.slice(nextNonSpaceIdx);
       const prevTrailing = tailBlocks.slice(activeItems.length);
-      const { blocks: trailingBlocks } = buildOrReuseTokenBlocks(trailingTokens, prevTrailing, true, {}, prepared.inlineQuoteSlots);
+      const { blocks: trailingBlocks } = buildOrReuseTokenBlocks(trailingTokens, prevTrailing, true, {}, prepared.inlineQuoteSlots, deferredActiveText);
+      prevTailDeferredText = deferredActiveText;
       return commitListPrefixSnapshot(
         nextSettled,
         Object.freeze([...finalActiveBlocks, ...trailingBlocks]),
@@ -1088,10 +1208,12 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     const nextActiveBlocks: HtmlMarkdownBlock[] = [];
     for (let r = commitCount; r < activeItems.length; r++) {
       const globalIdx = nextCommitted.length + r;
-      const blk = renderActiveBlock(activeItems[r]!, r, globalIdx, totalListItems);
+      const isLastActiveItem = r === activeItems.length - 1;
+      const blk = renderActiveBlock(activeItems[r]!, r, globalIdx, totalListItems, isLastActiveItem ? deferredActiveText : null);
       if (!blk) return { kind: "fallback" };
       nextActiveBlocks.push(blk);
     }
+    prevTailDeferredText = deferredActiveText;
 
     const mergedCommitted = newlyCommittedItems.length === 0 ? nextCommitted : Object.freeze([...nextCommitted, ...newlyCommittedItems]);
     const mergedSettled =
@@ -1199,10 +1321,12 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       }
     }
 
-    // 2) 尝试进入 TablePrefix（仅当尾部从无缩进 `|` 表头 + 分隔行开头）
+    // 2) 尝试进入 TablePrefix（仅当尾部从无缩进 `|` 表头 + 分隔行开头，含预补全合成无 \n 分隔行）
     if (!codePrefixCheckpoint && !tablePrefixCheckpoint && !listPrefixCheckpoint && effectiveTail.trimStart().startsWith("|")) {
       const effectiveForTable = `${nextText.slice(0, boundary)}${effectiveTail}`;
-      const seeded = tryCreateTablePrefixCheckpoint(effectiveForTable, boundary, renderer, remoteImages, renderOptions, null);
+      const rawHasHeaderNl = rawTail.trimStart().includes("\n");
+      const headerDeferred = !rawHasHeaderNl ? resolveDeferredTailCodespan(rawTail, streaming) : null;
+      const seeded = tryCreateTablePrefixCheckpoint(effectiveForTable, boundary, renderer, remoteImages, renderOptionsWithDeferred(headerDeferred), null);
       totalLexedChars += seeded.lexedChars;
       lastUpdateLexedChars += seeded.lexedChars;
       if (seeded.checkpoint) {
@@ -1254,18 +1378,22 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       return fullReparse(nextText, streaming);
     }
 
+    const deferredTailText = resolveDeferredTailCodespan(rawTail, streaming);
     const { blocks: builtTail, tokenBlockCounts: tailBlockCounts } = buildOrReuseTokenBlocks(
       tailTokens,
       tailBlocks,
       true,
       tailLinks,
       preparedTail.inlineQuoteSlots,
+      deferredTailText,
     );
 
     tryAdvanceBoundaryFromTokens(rawTail, effectiveTail, tailTokens, builtTail, tailBlockCounts);
+    tryPromoteSingleTailTableBlock(nextText, streaming);
 
     prevSource = nextText;
     prevStreaming = streaming;
+    prevTailDeferredText = deferredTailText;
     initialized = true;
     const allBlocks = settledBlocks.length === 0 ? tailBlocks : tailBlocks.length === 0 ? settledBlocks : Object.freeze([...settledBlocks, ...tailBlocks]);
     const effectiveFull = boundary > 0 ? `${nextText.slice(0, boundary)}${effectiveTail}` : effectiveTail;
@@ -1352,6 +1480,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
   function reset(): void {
     prevSource = "";
     prevStreaming = false;
+    prevTailDeferredText = null;
     initialized = false;
     boundary = 0;
     settledBlocks = EMPTY_BLOCKS;

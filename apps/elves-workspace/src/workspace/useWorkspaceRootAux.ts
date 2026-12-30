@@ -37,6 +37,12 @@ import type { ComposerMetricsSnapshot } from "./conversation/ComposerFooterBar";
 import { resolveActiveTurnDurationInfo } from "./conversation/conversationCoreModelHelpers";
 import { runAfterMainFirstReveal } from "./sessionSwitchCoordinator";
 import {
+  buildFastModeControllerDeps,
+  buildSkillThreadMeta,
+  formatSkillCatalogLoadError,
+  mapSkillCatalogEntriesToSlashItems,
+} from "./conversation/composerCatalogHelpers";
+import {
   type RawSelectionQuoteInput,
   type RoutedComposerQuoteResult,
   canAddQuoteToComposer,
@@ -481,24 +487,12 @@ export function createPermissionCatalogController(options: PermissionCatalogCont
 }
 
 const PERMISSION_CATALOG_TTL_MS = 60_000;
+const getAuxStoreState = () => useWorkspaceAuxStore.getState();
 const QUOTA_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 const QUOTA_FUTURE_SKEW_MS = 30_000;
 const QUOTA_LOCAL_SOURCES = new Set(["claude-wsl-local-journal", "claude-local-journal", "antigravity-local-journal"]);
 
-function mapSkillCatalogToSlashItems(skills: readonly SkillCatalogEntry[], fallbackBackend: ConversationBackend): SlashAutocompleteItem[] {
-  return skills
-    .filter(skill => typeof skill?.name === "string" && skill.name.trim().length > 0 && typeof skill?.path === "string" && skill.path.trim().length > 0)
-    .map(skill => ({
-      id: `skill:${skill.name}:${skill.path}`,
-      kind: "skill",
-      name: skill.name,
-      displayName: typeof skill.displayName === "string" && skill.displayName.trim() ? skill.displayName.trim() : undefined,
-      description: typeof skill.description === "string" ? skill.description : "",
-      argumentHint: typeof skill.argumentHint === "string" && skill.argumentHint.trim() ? skill.argumentHint.trim() : undefined,
-      path: skill.path,
-      backend: skill.backend === "codex" || skill.backend === "claude" || skill.backend === "antigravity" ? skill.backend : fallbackBackend,
-    }));
-}
+export const mapSkillCatalogToSlashItems = mapSkillCatalogEntriesToSlashItems;
 
 interface QuotaWindowMetricsRecord {
   source: string;
@@ -1130,15 +1124,26 @@ export function resolveComposerFastModeView(input: {
   const disabled =
     (!policy.supported && !policy.canDisable) || busy || input.busySending === true || input.hasPendingReceipt === true || !input.connected || input.readOnly;
   const label = pressed || policy.canDisable ? "关闭本会话 Fast" : "开启本会话 Fast";
+  // 用户要求（UI-017 / DESIGN.md 46.1）：禁用或加载态 Fast 必须提供来源明确的业务原因，绝不误报“点击开启”或无反馈静默忽略。
   const reason = input.writing
     ? "正在保存 Fast 设置…"
-    : policy.supported
-      ? pressed
-        ? "本会话 Fast 已开启，点击关闭"
-        : "本会话 Fast 已关闭，点击开启"
-      : policy.canDisable
-        ? `${policy.reason ? `${policy.reason}；` : ""}点击关闭本会话 Fast`
-        : policy.reason || label;
+    : !input.connected
+      ? "本机连接中断，暂不可切换 Fast"
+      : input.readOnly
+        ? "当前为只读访问，不能切换 Fast"
+        : input.busySending === true
+          ? "消息发送中，暂不可切换 Fast"
+          : input.hasPendingReceipt === true
+            ? "有待确认回执，暂不可切换 Fast"
+            : loadingNow
+              ? policy.reason || (!directoryReady ? "正在读取模型与 Fast 可用状态…" : "正在读取当前会话 Fast 状态…")
+              : policy.supported
+                ? pressed
+                  ? "本会话 Fast 已开启，点击关闭"
+                  : "本会话 Fast 已关闭，点击开启"
+                : policy.canDisable
+                  ? `${policy.reason ? `${policy.reason}；` : ""}点击关闭本会话 Fast`
+                  : policy.reason || "当前模型或账号暂不支持 Fast";
   return {
     // 按 6072e9be6 修复（LP-0207）：区分目录加载中（loading）与实际写入保存中（saving），防止冷启动目录加载态锁死新建发送按钮。
     state: { visible: true, enabled: pressed, loading: busy, saving: input.writing, disabled, reason },
@@ -1349,23 +1354,6 @@ export const PROMPT_OPT_STYLE_OPTIONS = PROMPT_OPTIMIZATION_STYLES.map(s => ({ v
 
 export function resolveScheduledMessageStatusLabel(status: string | undefined): string {
   return status === "running" ? "发送中" : status === "error" ? "发送失败" : status === "unknown" ? "结果待确认" : "";
-}
-
-export function resolveGoalStatusText(status: string | undefined): string {
-  return status === "running" ? "目标推进中" : status === "paused" ? "目标已暂停" : status === "completed" ? "目标已完成" : "目标已取消";
-}
-
-export function buildGoalActionSpecs(
-  status: string,
-  handlers: { readonly onPause?: () => void; readonly onResume?: () => void; readonly onEdit?: () => void; readonly onCancel?: () => void },
-): Array<{ readonly key: string; readonly label: string; readonly onClick: () => void }> {
-  const active = status === "running" || status === "paused";
-  const list: Array<{ readonly key: string; readonly label: string; readonly onClick: () => void }> = [];
-  if (status === "running" && handlers.onPause) list.push({ key: "pause", label: "暂停", onClick: handlers.onPause });
-  if (status === "paused" && handlers.onResume) list.push({ key: "resume", label: "继续", onClick: handlers.onResume });
-  if (active && handlers.onEdit) list.push({ key: "edit", label: "编辑目标", onClick: handlers.onEdit });
-  if (active && handlers.onCancel) list.push({ key: "cancel", label: "结束", onClick: handlers.onCancel });
-  return list;
 }
 
 // 按 6072e9be6 恢复（LP-0537）：旧位置 assets/harness/features/composer/session-send-controller.js:743,757,774,793
@@ -2022,6 +2010,14 @@ async function loadPromptOptInstanceModels(
   }
 }
 
+function checkPromptOptBaseEpochStale(ctx: PromptOptDialogCtx, snap: { readonly epoch: string }, emit: () => void): boolean {
+  if (ctx.baseEpoch === snap.epoch) return false;
+  ctx.needsReload = true;
+  setPromptOptDialogStatus(ctx, "服务已重新连接，请点击“重新读取”核对最新设置。", true);
+  emit();
+  return true;
+}
+
 async function persistPromptOptDialog(
   ctx: PromptOptDialogCtx,
   deps: PromptOptimizationDialogEngineDeps,
@@ -2030,19 +2026,18 @@ async function persistPromptOptDialog(
   explicitEffort?: string,
 ): Promise<void> {
   if (!ctx.open || ctx.saving || ctx.reloading || ctx.loadingModels || ctx.phase !== "ready" || !ctx.base) return;
+  const getSnap = () => deps.sharedSettings.getSnapshot();
+  const failStatus = (msg: string) => {
+    setPromptOptDialogStatus(ctx, msg, true);
+    emit();
+  };
   ctx.readOnly = Boolean(deps.getReadOnly());
   if (ctx.readOnly) {
-    setPromptOptDialogStatus(ctx, PROMPT_OPTIMIZATION_READ_ONLY_STATUS, true);
-    emit();
+    failStatus(PROMPT_OPTIMIZATION_READ_ONLY_STATUS);
     return;
   }
-  const snap = deps.sharedSettings.getSnapshot();
-  if (ctx.baseEpoch !== snap.epoch) {
-    ctx.needsReload = true;
-    setPromptOptDialogStatus(ctx, "服务已重新连接，请点击“重新读取”核对最新设置。", true);
-    emit();
-    return;
-  }
+  const snap = getSnap();
+  if (checkPromptOptBaseEpochStale(ctx, snap, emit)) return;
   const viewNow = computePromptOptDialogView(ctx, deps);
   const resolvedModel = viewNow.modelSelection.value.trim();
   const resolvedEffort = (explicitEffort ?? viewNow.effortSelection.value).trim();
@@ -2053,8 +2048,7 @@ async function persistPromptOptDialog(
     prompts: ctx.draft.prompts,
   });
   if (!validation.ok) {
-    setPromptOptDialogStatus(ctx, validation.error, true);
-    emit();
+    failStatus(validation.error);
     return;
   }
   const nextSettings = {
@@ -2069,8 +2063,7 @@ async function persistPromptOptDialog(
   if (Object.keys(patch).length === 0) {
     if (JSON.stringify(ctx.base.promptOptimization) !== JSON.stringify(snap.settings?.promptOptimization)) {
       ctx.needsReload = true;
-      setPromptOptDialogStatus(ctx, "设置已在其他客户端更新，请点击“重新读取”核对后再修改。", true);
-      emit();
+      failStatus("设置已在其他客户端更新，请点击“重新读取”核对后再修改。");
       return;
     }
     closeDialog();
@@ -2083,7 +2076,7 @@ async function persistPromptOptDialog(
   try {
     const savedSnapshot = await deps.sharedSettings.saveSharedSettings({ promptOptimization: patch }, { base: ctx.base, expectedRevision: ctx.baseRevision });
     if (!ctx.open) return;
-    if (!savedSnapshot || deps.sharedSettings.getSnapshot().epoch !== ctx.baseEpoch) {
+    if (!savedSnapshot || getSnap().epoch !== ctx.baseEpoch) {
       ctx.needsReload = true;
       setPromptOptDialogStatus(ctx, "服务已重新连接，保存结果未确认，请点击“重新读取”核对最新设置。", true);
       return;
@@ -2095,7 +2088,7 @@ async function persistPromptOptDialog(
   } catch (error) {
     if (!ctx.open) return;
     const errCode = error && typeof error === "object" && "code" in error ? (error as { readonly code?: unknown }).code : undefined;
-    if (errCode === 409 || deps.sharedSettings.getSnapshot().epoch !== ctx.baseEpoch) ctx.needsReload = true;
+    if (errCode === 409 || getSnap().epoch !== ctx.baseEpoch) ctx.needsReload = true;
     setPromptOptDialogStatus(ctx, error instanceof Error && error.message ? error.message : "保存失败，修改内容已保留", true);
   } finally {
     ctx.saving = false;
@@ -2144,6 +2137,7 @@ export function createPromptOptimizationDialogEngine(deps: PromptOptimizationDia
   };
 
   let currentView = computePromptOptDialogView(ctx, deps);
+  const getSnap = () => deps.sharedSettings.getSnapshot();
   const emit = () => {
     if (ctx.readOnly) {
       if (!ctx.statusText) setPromptOptDialogStatus(ctx, PROMPT_OPTIMIZATION_READ_ONLY_STATUS, true);
@@ -2176,13 +2170,8 @@ export function createPromptOptimizationDialogEngine(deps: PromptOptimizationDia
       emit();
       return;
     }
-    const snap = deps.sharedSettings.getSnapshot();
-    if (ctx.baseEpoch !== snap.epoch) {
-      ctx.needsReload = true;
-      setPromptOptDialogStatus(ctx, "服务已重新连接，请点击“重新读取”核对最新设置。", true);
-      emit();
-      return;
-    }
+    const snap = getSnap();
+    if (checkPromptOptBaseEpochStale(ctx, snap, emit)) return;
     if (JSON.stringify(ctx.base.promptOptimization) === JSON.stringify(snap.settings?.promptOptimization)) {
       emit();
       return;
@@ -2218,12 +2207,12 @@ export function createPromptOptimizationDialogEngine(deps: PromptOptimizationDia
     setPromptOptDialogStatus(ctx, "", false);
     emit();
     try {
-      const snapBefore = deps.sharedSettings.getSnapshot();
+      const snapBefore = getSnap();
       const [rawDefaults] = await Promise.all([deps.fetchDefaults(), !snapBefore.ready ? deps.sharedSettings.refreshSharedSettings() : Promise.resolve()]);
       if (!ctx.open || loadToken !== ctx.loadEpoch) return;
       const parsedDefaults = parsePromptOptimizationDefaults(rawDefaults);
       if (!parsedDefaults) throw new Error("提示词优化默认模板返回无效");
-      const snap = deps.sharedSettings.getSnapshot();
+      const snap = getSnap();
       if (!snap.ready) throw new Error(snap.error || "共享设置尚未就绪，请重试");
       ctx.defaults = parsedDefaults;
       ctx.base = structuredClone(snap.settings as Record<string, unknown>);
@@ -2257,7 +2246,7 @@ export function createPromptOptimizationDialogEngine(deps: PromptOptimizationDia
     emit();
     try {
       const refreshed = await deps.sharedSettings.refreshSharedSettings(true);
-      const snap = deps.sharedSettings.getSnapshot();
+      const snap = getSnap();
       if (!refreshed && snap.error) throw new Error(snap.error);
     } catch (error) {
       ctx.reloading = false;
@@ -2414,6 +2403,7 @@ export function usePromptOptimizationDialogController(params: {
   const paramsRef = useRef(params);
   paramsRef.current = params;
 
+  const getState = () => paramsRef.current.state;
   const fallbackSharedAdapterRef = useRef<PromptOptimizationSharedSettingsAdapter | null>(null);
   if (!fallbackSharedAdapterRef.current) {
     const fallbackListeners = new Set<(change?: unknown) => void>();
@@ -2423,7 +2413,7 @@ export function usePromptOptimizationDialogController(params: {
         error: "",
         revision: 0,
         epoch: "",
-        settings: { promptOptimization: paramsRef.current.state.settings ?? {} },
+        settings: { promptOptimization: getState().settings ?? {} },
       }),
       subscribe: listener => {
         fallbackListeners.add(listener);
@@ -2432,12 +2422,12 @@ export function usePromptOptimizationDialogController(params: {
         };
       },
       refreshSharedSettings: async () => {
-        await paramsRef.current.state.onEnsureLoaded?.();
+        await getState().onEnsureLoaded?.();
         return { ok: true };
       },
       saveSharedSettings: async patch => {
         const nextOpt = asRecord(patch.promptOptimization) ?? {};
-        const merged = { ...(paramsRef.current.state.settings ?? {}), ...nextOpt } as PromptOptimizationSettingsWithTemplates;
+        const merged = { ...(getState().settings ?? {}), ...nextOpt } as PromptOptimizationSettingsWithTemplates;
         if (paramsRef.current.onSaveSettings) await paramsRef.current.onSaveSettings(merged);
         else paramsRef.current.onUpdateSettings?.(merged);
         return { ok: true };
@@ -2450,14 +2440,15 @@ export function usePromptOptimizationDialogController(params: {
     const engine = createPromptOptimizationDialogEngine({
       sharedSettings: state.sharedSettings ?? fallbackSharedAdapterRef.current!,
       getInstances: () => paramsRef.current.allInstances,
-      getReadOnly: () => Boolean(paramsRef.current.state.readOnly),
-      getSettingsSupported: () => paramsRef.current.state.settingsSupported !== false,
-      getIsAndroidContainer: () => Boolean(paramsRef.current.state.isAndroidContainer),
+      getReadOnly: () => Boolean(getState().readOnly),
+      getSettingsSupported: () => getState().settingsSupported !== false,
+      getIsAndroidContainer: () => Boolean(getState().isAndroidContainer),
       getDefaultSystemPrompt: () => paramsRef.current.defaultSystemPrompt,
       fetchDefaults: async () => {
-        if (paramsRef.current.state.fetchDefaults) return paramsRef.current.state.fetchDefaults();
-        await paramsRef.current.state.onEnsureLoaded?.();
-        const defPrompts = paramsRef.current.state.defaultPrompts ?? {
+        const curState = getState();
+        if (curState.fetchDefaults) return curState.fetchDefaults();
+        await curState.onEnsureLoaded?.();
+        const defPrompts = getState().defaultPrompts ?? {
           concise: paramsRef.current.defaultSystemPrompt || "默认简洁系统提示词",
           structured: paramsRef.current.defaultSystemPrompt || "默认结构化系统提示词",
           coding: paramsRef.current.defaultSystemPrompt || "默认编程系统提示词",
@@ -2473,17 +2464,10 @@ export function usePromptOptimizationDialogController(params: {
           },
         };
       },
-      readCachedModels: async (instanceId, backend) => {
-        if (!paramsRef.current.state.readCachedModelsForInstance) return null;
-        return paramsRef.current.state.readCachedModelsForInstance(instanceId, backend);
-      },
-      fetchModelsFromServer: async (instanceId, backend) => {
-        if (!paramsRef.current.state.loadModelsForInstance) {
-          return { models: paramsRef.current.fallbackModels, defaultModel: "", allowUltra: true };
-        }
-        return paramsRef.current.state.loadModelsForInstance(instanceId, backend);
-      },
-      showNotice: (msg, isErr) => paramsRef.current.state.onShowNotice?.(msg, isErr),
+      readCachedModels: async (instanceId, backend) => getState().readCachedModelsForInstance?.(instanceId, backend) ?? null,
+      fetchModelsFromServer: async (instanceId, backend) =>
+        getState().loadModelsForInstance?.(instanceId, backend) ?? { models: paramsRef.current.fallbackModels, defaultModel: "", allowUltra: true },
+      showNotice: (msg, isErr) => getState().onShowNotice?.(msg, isErr),
       onChange: next => setViewState(next),
     });
     engineRef.current = engine;
@@ -2523,50 +2507,55 @@ export function usePromptOptimizationDialogController(params: {
     }
   }, [viewState.loadingModels, viewState.open, viewState.phase]);
 
-  const openSettings = useCallback((opts?: { readonly initialStatus?: string; readonly pointerType?: string }) => {
-    void engineRef.current?.open(opts);
-  }, []);
-  const setSettingsOpen = useCallback((nextOpen: boolean) => {
-    if (nextOpen) void engineRef.current?.open();
-    else engineRef.current?.close();
-  }, []);
-  const retryLoad = useCallback(() => {
-    void engineRef.current?.retryLoad();
-  }, []);
-  const requestReload = useCallback(() => {
-    void engineRef.current?.requestReload();
-  }, []);
-  const confirmReload = useCallback(() => {
-    void engineRef.current?.confirmReload();
-  }, []);
-  const cancelReloadConfirm = useCallback(() => {
-    engineRef.current?.cancelReloadConfirm();
-  }, []);
-  const selectInstance = useCallback((val: string) => {
-    void engineRef.current?.selectInstance(val);
-  }, []);
-  const selectModel = useCallback((val: string) => {
-    engineRef.current?.selectModel(val);
-  }, []);
-  const selectEffort = useCallback((val: string) => {
-    engineRef.current?.selectEffort(val);
-  }, []);
-  const selectStyle = useCallback((val: string) => {
-    engineRef.current?.selectStyle(val);
-  }, []);
-  const setIncludeContext = useCallback((checked: boolean) => {
-    engineRef.current?.setIncludeContext(checked);
-  }, []);
-  const setPromptText = useCallback((nextText: string) => {
-    engineRef.current?.setPromptText(nextText);
-  }, []);
-  const resetDefaultPrompt = useCallback(() => {
-    engineRef.current?.resetDefaultPrompt();
-    // 按 6072e9be6 恢复（LP-0512）：旧位置 assets/harness/features/composer/prompt-optimization.js:798
-    focusPromptOptimizationTextarea(textareaRef.current);
-  }, []);
-  const saveDraft = useCallback(async (resolvedEffort?: string) => {
-    await engineRef.current?.save(resolvedEffort);
+  const dialogActions = useMemo(() => {
+    const eng = () => engineRef.current;
+    return {
+      openSettings: (opts?: { readonly initialStatus?: string; readonly pointerType?: string }) => {
+        void eng()?.open(opts);
+      },
+      setSettingsOpen: (nextOpen: boolean) => {
+        if (nextOpen) void eng()?.open();
+        else eng()?.close();
+      },
+      retryLoad: () => {
+        void eng()?.retryLoad();
+      },
+      requestReload: () => {
+        void eng()?.requestReload();
+      },
+      confirmReload: () => {
+        void eng()?.confirmReload();
+      },
+      cancelReloadConfirm: () => {
+        eng()?.cancelReloadConfirm();
+      },
+      selectInstance: (val: string) => {
+        void eng()?.selectInstance(val);
+      },
+      selectModel: (val: string) => {
+        eng()?.selectModel(val);
+      },
+      selectEffort: (val: string) => {
+        eng()?.selectEffort(val);
+      },
+      selectStyle: (val: string) => {
+        eng()?.selectStyle(val);
+      },
+      setIncludeContext: (checked: boolean) => {
+        eng()?.setIncludeContext(checked);
+      },
+      setPromptText: (nextText: string) => {
+        eng()?.setPromptText(nextText);
+      },
+      resetDefaultPrompt: () => {
+        eng()?.resetDefaultPrompt();
+        // 按 6072e9be6 恢复（LP-0512）：旧位置 assets/harness/features/composer/prompt-optimization.js:798
+        focusPromptOptimizationTextarea(textareaRef.current);
+      },
+      saveDraft: async (resolvedEffort?: string) => {
+        await eng()?.save(resolvedEffort);
+      },
+    };
   }, []);
 
   void allInstances;
@@ -2578,20 +2567,7 @@ export function usePromptOptimizationDialogController(params: {
     ...viewState,
     textareaRef,
     settingsOpen: viewState.open,
-    openSettings,
-    setSettingsOpen,
-    retryLoad,
-    requestReload,
-    confirmReload,
-    cancelReloadConfirm,
-    selectInstance,
-    selectModel,
-    selectEffort,
-    selectStyle,
-    setIncludeContext,
-    setPromptText,
-    resetDefaultPrompt,
-    saveDraft,
+    ...dialogActions,
   };
 }
 
@@ -2875,13 +2851,14 @@ export function createSessionMetricsController(options: SessionMetricsController
             value?.totalTokens !== previous.totalTokens);
         // 原生用量可以先于请求计时入库，或单次读库因 WAL 切换瞬态不可用；每个用量信号最多再补读一次，不按输出字符或轮询时钟更新速度。
         const timingUnavailable = rawMetrics?.requestTimingUnavailable === true;
+        const speedCarried = Number((value as Record<string, unknown> | null)?.speedMissCount ?? 0) > 0;
         if (
           active &&
           context.source !== "claude-native" &&
           state.usageSignalAt > 0 &&
           state.requestTimingRetry !== state.usageSignalAt &&
           value?.turnId === latestTurnId &&
-          ((typeof value.steps === "number" && value.steps > (value.timedRequests || 0)) || timingUnavailable)
+          ((typeof value.steps === "number" && value.steps > (value.timedRequests || 0)) || timingUnavailable || speedCarried)
         ) {
           state.requestTimingRetry = state.usageSignalAt;
           state.refreshAt = now() + 300;
@@ -2896,6 +2873,7 @@ export function createSessionMetricsController(options: SessionMetricsController
             composerMetricsHasTurn(value) &&
             !waitingUsageFlush &&
             !timingUnavailable &&
+            !speedCarried &&
             (context.source === "claude-native" || value.steps <= (value.timedRequests || 0));
           if (settled) {
             state.settleTurnId = "";
@@ -2993,7 +2971,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
         onSnapshot: (value, meta) => {
           const targetId = meta?.threadId ?? latestInputRef.current?.selectedThreadId ?? null;
           // 阶段 2-3：指标直接写入独立 useWorkspaceAuxStore，不再更新根组件 state 或回写 liveStore.thread 触发整页重算。
-          useWorkspaceAuxStore.getState().setComposerMetrics(targetId, value);
+          getAuxStoreState().setComposerMetrics(targetId, value);
           if (value && meta?.threadId) {
             const scope = latestInputRef.current?.authScope || "local";
             cachedByScopeThreadRef.current.set(`${scope}:${meta.threadId}`, value);
@@ -3777,7 +3755,7 @@ function useInstanceQuotaSummary(params: WorkspaceRootAuxParams) {
             resourcePriority: "background",
           }),
         // 阶段 2-3：外部额度写入独立 useWorkspaceAuxStore，仅更新底部统计栏自身。
-        onChange: summary => useWorkspaceAuxStore.getState().setQuotaSummary(summary),
+        onChange: summary => getAuxStoreState().setQuotaSummary(summary),
       });
     }
     return controllerRef.current;
@@ -4196,22 +4174,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     Boolean(explicitDraftPermissionMode) ||
     Boolean(rememberedNewChat?.permissionMode && isKnownPermissionMode(activeBackend, rememberedNewChat.permissionMode));
 
-  const permissionContextRef = useRef({
-    authScope,
-    backend: activeBackend,
-    instanceId: activeInstanceId,
-    creating,
-    threadId: selectedThreadId,
-    currentMode: permissionMode,
-    threadPermissionRevision: rawThreadPermRev,
-    hasExplicitNewChatChoice: hasExplicitNewChatPermissionChoice,
-    getDraft: getLiveDraft,
-    updateDraft,
-    composer,
-    onRememberNewChat,
-    showNotice,
-  });
-  permissionContextRef.current = {
+  const permissionContext = {
     authScope,
     backend: activeBackend,
     instanceId: activeInstanceId,
@@ -4226,18 +4189,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     onRememberNewChat,
     showNotice,
   };
+  const permissionContextRef = useRef(permissionContext);
+  permissionContextRef.current = permissionContext;
   const permissionCtrlRef = useRef<ReturnType<typeof createPermissionModeController> | null>(null);
   if (!permissionCtrlRef.current) {
     permissionCtrlRef.current = createPermissionModeController({
-      getContext: () => ({
-        authScope: permissionContextRef.current.authScope,
-        backend: permissionContextRef.current.backend,
-        instanceId: permissionContextRef.current.instanceId,
-        creating: permissionContextRef.current.creating,
-        threadId: permissionContextRef.current.threadId,
-        currentMode: permissionContextRef.current.currentMode,
-        hasExplicitNewChatChoice: permissionContextRef.current.hasExplicitNewChatChoice,
-      }),
+      getContext: () => permissionContextRef.current,
       persistNewChatDraftPermission: patch => {
         const cur = permissionContextRef.current;
         const choiceKey = resolveDraftPermissionChoiceKey({ scope: cur.authScope, backend: cur.backend, instanceId: cur.instanceId });
@@ -4346,17 +4303,27 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
   // 用户要求修复 POST /api/read/skills 返回 400（UIP-0067 / UIP-0238 / UIP-0301）：
   // 仅在目标上下文满足后端契约且归属实例确认后请求 Skills 目录；Codex 无项目新建态复用同授权域已缓存全局 Skills。
-  const threadMetaId = readNonEmptyString(threadMeta?.id) ?? "";
-  const threadMetaInstanceId = readNonEmptyString(threadMeta?.instanceId) ?? "";
-  const threadMetaCwd = readNonEmptyString(threadMeta?.cwd) ?? "";
-  const threadMetaViewKind = readNonEmptyString(threadMeta?.viewKind) ?? "";
-  const threadMetaSideClosed = threadMeta?.sideThreadClosed === true;
-  const threadMetaSideExpired = threadMeta?.sideThreadExpired === true;
-  const threadMetaSideIdleReleased = threadMeta?.sideIdleReleased === true;
   // 按 6072e9be6 恢复（LP-0162）：透传 threadMeta.ephemeral，避免持久侧边（ephemeral === false）被误判过期阻断 Skills 加载。
-  const threadMetaEphemeral = typeof threadMeta?.ephemeral === "boolean" ? threadMeta.ephemeral : undefined;
+  const skillThreadMeta = buildSkillThreadMeta(threadMeta);
+  const threadMetaEphemeral = skillThreadMeta?.ephemeral;
+  const threadMetaCwd = readNonEmptyString(threadMeta?.cwd) ?? "";
   const claudeSessionsCap = capabilities.claudeSessions === true;
   const antigravitySessionsCap = capabilities.antigravitySessions === true;
+  const skillSyncKey = JSON.stringify([
+    authenticated,
+    creating,
+    authScope,
+    selectedThreadId,
+    selectedProjectId,
+    activeBackend,
+    activeInstanceId,
+    claudeSessionsCap,
+    antigravitySessionsCap,
+    threadMissing,
+    threadMissingChecking,
+    threadMetaCwd,
+    skillThreadMeta,
+  ]);
 
   // 按 6072e9be6 恢复（LP-0006 / LP-0722）：订阅 __invalidated__ 失效通知，触发当前会话强制重拉 /api/read/skills。
   const [skillInvalidationRev, setSkillInvalidationRev] = useState(0);
@@ -4381,24 +4348,14 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       activeInstanceId,
       capabilities: { claudeSessions: claudeSessionsCap, antigravitySessions: antigravitySessionsCap },
       // 按 6072e9be6 恢复（LP-0027）：已找不到或核查缺失中的会话禁止后台预热 Skills。
-      threadMissing: threadMissing,
-      threadMissingChecking: threadMissingChecking,
-      threadMeta: threadMetaId
-        ? {
-            id: threadMetaId,
-            instanceId: threadMetaInstanceId || undefined,
-            viewKind: threadMetaViewKind || undefined,
-            ephemeral: threadMetaEphemeral,
-            sideThreadClosed: threadMetaSideClosed,
-            sideThreadExpired: threadMetaSideExpired,
-            sideIdleReleased: threadMetaSideIdleReleased,
-          }
-        : null,
+      threadMissing: params.threadMissing,
+      threadMissingChecking: params.threadMissingChecking,
+      threadMeta: skillThreadMeta ? { ...skillThreadMeta, ephemeral: threadMetaEphemeral } : null,
     });
     if (!baseTarget) {
       const isCodexProjectlessCreate = authenticated && creating && !readNonEmptyString(selectedProjectId) && activeBackend === "codex";
       const nextItems = isCodexProjectlessCreate && codexGlobalSkillsRef.current.scope === authScope ? codexGlobalSkillsRef.current.items : [];
-      useWorkspaceAuxStore.getState().setSkills({ loading: false, errorMessage: "", items: nextItems });
+      getAuxStoreState().setSkills({ loading: false, errorMessage: "", items: nextItems });
       return;
     }
     const forceFromInvalidation = skillInvalidationRev !== lastLoadedInvalidationRevRef.current;
@@ -4412,7 +4369,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     // 阶段 2-3：技能列表写入独立 useWorkspaceAuxStore，冷切首屏期间待正文落位后再拉取，彻底消除技能加载引起的根组件重算。
     const cancelDeferred = runAfterMainFirstReveal(creating ? null : selectedThreadId, () => {
       if (cancelled) return;
-      useWorkspaceAuxStore.getState().setSkills({ loading: true, errorMessage: "" });
+      getAuxStoreState().setSkills({ loading: true, errorMessage: "" });
       void composer
         .loadSkills(target)
         .then(snap => {
@@ -4421,47 +4378,26 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           if (target.backend === "codex") {
             codexGlobalSkillsRef.current = { scope: authScope, items: mapSkillCatalogToSlashItems(extractCodexGlobalSkills(rawSkills), "codex") };
           }
-          useWorkspaceAuxStore.getState().setSkills({ items: mapSkillCatalogToSlashItems(rawSkills, target.backend), errorMessage: "" });
+          getAuxStoreState().setSkills({ items: mapSkillCatalogToSlashItems(rawSkills, target.backend), errorMessage: "" });
         })
         .catch(error => {
           if (!cancelled) {
             // 按 6072e9be6 恢复（LP-0210）：旧位置 session-menu-controller.js:1839，Skill 读取失败时保留错误文案供斜杠菜单顶部提示，不隐藏底部内置命令。
             useWorkspaceAuxStore.getState().setSkills({
               items: [],
-              errorMessage: error instanceof Error && error.message ? error.message : "读取 Skill 列表失败",
+              errorMessage: formatSkillCatalogLoadError(error),
             });
           }
         })
         .finally(() => {
-          if (!cancelled) useWorkspaceAuxStore.getState().setSkills({ loading: false });
+          if (!cancelled) getAuxStoreState().setSkills({ loading: false });
         });
     });
     return () => {
       cancelled = true;
       cancelDeferred();
     };
-  }, [
-    activeBackend,
-    activeInstanceId,
-    antigravitySessionsCap,
-    authScope,
-    authenticated,
-    claudeSessionsCap,
-    composer,
-    creating,
-    selectedProjectId,
-    selectedThreadId,
-    skillInvalidationRev,
-    threadMetaCwd,
-    threadMetaId,
-    threadMetaInstanceId,
-    threadMetaSideClosed,
-    threadMetaSideExpired,
-    threadMetaSideIdleReleased,
-    threadMetaViewKind,
-    threadMissing,
-    threadMissingChecking,
-  ]);
+  }, [activeInstanceId, authScope, composer, skillInvalidationRev, skillSyncKey]);
 
   // UI-026：按当前会话或新建目标键隔离读取活动态与待确认回执，防止后台其他会话在途写令牌串锁当前视图 Fast 开关。
   const auxTargetKey = useMemo(
@@ -4476,24 +4412,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const fastBusySending = Boolean(auxTargetActivity.sending || auxTargetActivity.busy);
   const fastHasPendingReceipt = Boolean(auxTargetPending && auxTargetPending.state !== "failed");
 
-  const fastContextRef = useRef({
-    authScope,
-    backend: activeBackend,
-    instanceId: activeInstanceId,
-    creating,
-    threadId: selectedThreadId,
-    modelId: selectedModelId,
-    selectionVersion,
-    nativeConnectionVersion,
-    busySending: fastBusySending,
-    hasPendingReceipt: fastHasPendingReceipt,
-    getDraft: getLiveDraft,
-    updateDraft,
-    composer,
-    onReloadThread,
-    showNotice,
-  });
-  fastContextRef.current = {
+  const fastContext = {
     authScope,
     backend: activeBackend,
     instanceId: activeInstanceId,
@@ -4510,43 +4429,28 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     onReloadThread,
     showNotice,
   };
+  const fastContextRef = useRef(fastContext);
+  fastContextRef.current = fastContext;
   const fastCtrlRef = useRef<ReturnType<typeof createFastModeController> | null>(null);
   if (!fastCtrlRef.current) {
-    fastCtrlRef.current = createFastModeController({
-      getContext: () => ({
-        authScope: fastContextRef.current.authScope,
-        backend: fastContextRef.current.backend,
-        instanceId: fastContextRef.current.instanceId,
-        creating: fastContextRef.current.creating,
-        threadId: fastContextRef.current.threadId,
-        modelId: fastContextRef.current.modelId,
-        nativeConnectionVersion: fastContextRef.current.nativeConnectionVersion,
-        busySending: fastContextRef.current.busySending,
-        hasPendingReceipt: fastContextRef.current.hasPendingReceipt,
+    fastCtrlRef.current = createFastModeController(
+      buildFastModeControllerDeps({
+        getContext: () => fastContextRef.current,
+        getComposer: () => fastContextRef.current.composer,
+        onPersistDraftFast: enabled => {
+          const cur = fastContextRef.current;
+          setDraftFastEnabled(enabled);
+          cur.updateDraft(prev => ({ ...prev, draftFastMode: enabled }));
+          void cur.composer.saveDraft(null, { ...cur.getDraft(), draftFastMode: enabled }).catch(() => {});
+        },
+        onApplyThreadFast: (threadId, enabled) => setThreadFastOverride({ scope: fastContextRef.current.authScope, threadId, enabled }),
+        onReloadThread: async threadId => {
+          await fastContextRef.current.onReloadThread?.(threadId);
+        },
+        onWritingChange: () => setFastWriteTick(v => v + 1),
+        showNotice: (msg, isErr) => fastContextRef.current.showNotice(msg, isErr),
       }),
-      setFastMode: (threadId, enabled, extra) => fastContextRef.current.composer.setFastMode(threadId, enabled, extra),
-      onPersistDraftFast: enabled => {
-        const cur = fastContextRef.current;
-        setDraftFastEnabled(enabled);
-        cur.updateDraft(prev => ({ ...prev, draftFastMode: enabled }));
-        void cur.composer.saveDraft(null, { ...cur.getDraft(), draftFastMode: enabled }).catch(() => {});
-      },
-      onApplyThreadFast: (threadId, enabled) => setThreadFastOverride({ scope: fastContextRef.current.authScope, threadId, enabled }),
-      onReloadModels: async forceReload => {
-        const cur = fastContextRef.current;
-        await cur.composer.loadModels({
-          backend: cur.backend,
-          instanceId: cur.instanceId,
-          threadId: cur.creating ? undefined : (cur.threadId ?? undefined),
-          forceReload,
-        });
-      },
-      onReloadThread: async threadId => {
-        await fastContextRef.current.onReloadThread?.(threadId);
-      },
-      onWritingChange: () => setFastWriteTick(v => v + 1),
-      showNotice: (msg, isErr) => fastContextRef.current.showNotice(msg, isErr),
-    });
+    );
   }
 
   const effectiveFastPreference = creating
@@ -4610,34 +4514,11 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
   const [editingQueuedId, setEditingQueuedId] = useState<string | null>(null);
   const applyingPromptOptDraftRef = useRef(false);
-  const promptOptContextRef = useRef({
+  const promptOptContext = {
     authScope,
     authenticated,
     composerEditorHandleRef,
     isDraftRebinding: params.isDraftRebinding,
-    creating,
-    selectedThreadId,
-    editingQueuedId,
-    draft: getLiveDraft(),
-    updateDraft,
-    composer,
-    readOnly,
-    deviceReadOnly: params.deviceReadOnly,
-    deviceId: params.deviceId,
-    isThreadDeleted: params.isThreadDeleted,
-    isThreadReadOnly: params.isThreadReadOnly,
-    hasPendingReceiptForThread: params.hasPendingReceiptForThread,
-    getActiveTargetKey: params.getActiveTargetKey,
-    isAndroidContainer,
-    supported: capabilities.promptOptimization === true,
-    settingsSupported: capabilities.promptOptimizationSettings === true,
-    showNotice,
-  });
-  promptOptContextRef.current = {
-    authenticated,
-    composerEditorHandleRef,
-    isDraftRebinding: params.isDraftRebinding,
-    authScope,
     creating,
     selectedThreadId,
     editingQueuedId,
@@ -4656,122 +4537,100 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     settingsSupported: capabilities.promptOptimizationSettings === true,
     showNotice,
   };
+  const promptOptContextRef = useRef(promptOptContext);
+  promptOptContextRef.current = promptOptContext;
 
   const promptOptRunnerRef = useRef<ReturnType<typeof createPromptOptimizationRunner> | null>(null);
   if (!promptOptRunnerRef.current) {
+    const readOptCtx = () => promptOptContextRef.current;
+    const activeDraftKeyOf = (c: typeof promptOptContext) => (c.creating ? NEW_CHAT_DRAFT_KEY : (c.selectedThreadId ?? null));
+    const pickDraftCore = (d: {
+      readonly text: string;
+      readonly skills: ComposerDraftPayload["skills"];
+      readonly fileMentions: ComposerDraftPayload["fileMentions"];
+      readonly inlineQuotes: ComposerDraftPayload["inlineQuotes"];
+    }) => ({ text: d.text, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes });
     promptOptRunnerRef.current = createPromptOptimizationRunner({
       // 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/session-composer.js:159 & session-send-controller.js:313-320,832-835；
       // 主面板提示词优化显式透传 paneKind/paneId 与 canTakeFocus，双面板同屏异步优化完成绝不抢走侧边输入框焦点与非折叠选区。
       paneKind: "main",
       paneId: "main-pane",
-      isPaneVisible: () => promptOptContextRef.current.authenticated && isWorkspaceVisible() === true,
-      isSurfaceVisible: () =>
-        promptOptContextRef.current.authenticated && isWorkspaceVisible() === true && (typeof document === "undefined" || !document.hidden),
+      isPaneVisible: () => readOptCtx().authenticated && isWorkspaceVisible() === true,
+      isSurfaceVisible: () => readOptCtx().authenticated && isWorkspaceVisible() === true && (typeof document === "undefined" || !document.hidden),
       canTakeFocus: () =>
         canMainPromptOptimizationTakeFocus({
-          authenticated: promptOptContextRef.current.authenticated,
-          promptElement: promptOptContextRef.current.composerEditorHandleRef?.current ?? getMainConversationPane()?.refs?.prompt ?? null,
+          authenticated: readOptCtx().authenticated,
+          promptElement: readOptCtx().composerEditorHandleRef?.current ?? getMainConversationPane()?.refs?.prompt ?? null,
         }),
       onAfterApplied: ({ focus }) => {
         // 按 6072e9be6 恢复（LP-0107）：应用优化或恢复原文后广播通知输入区清除旧斜杠抑制状态。
+        const cur = readOptCtx();
         if (typeof window !== "undefined" && typeof CustomEvent === "function") {
-          window.dispatchEvent(new CustomEvent("elves:prompt-optimization-applied", { detail: { text: promptOptContextRef.current.draft.text } }));
+          window.dispatchEvent(new CustomEvent("elves:prompt-optimization-applied", { detail: { text: cur.draft.text } }));
         }
         if (!focus) return;
-        const editor = promptOptContextRef.current.composerEditorHandleRef?.current;
-        if (editor && typeof editor.focus === "function") {
-          editor.focus();
-        }
+        const editor = cur.composerEditorHandleRef?.current;
+        if (editor && typeof editor.focus === "function") editor.focus();
       },
-      getOwnerScope: () => promptOptContextRef.current.authScope,
-      getDeviceId: () => promptOptContextRef.current.deviceId ?? null,
-      getActiveDraftKey: () => (promptOptContextRef.current.creating ? NEW_CHAT_DRAFT_KEY : (promptOptContextRef.current.selectedThreadId ?? null)),
-      getActiveQueuedEditId: () => promptOptContextRef.current.editingQueuedId,
-      isRebinding: () =>
-        promptOptContextRef.current.isDraftRebinding?.() === true ||
-        (typeof promptOptContextRef.current.getActiveTargetKey === "function" &&
-          (promptOptContextRef.current.creating ? NEW_CHAT_DRAFT_KEY : (promptOptContextRef.current.selectedThreadId ?? null)) !==
-            promptOptContextRef.current.getActiveTargetKey()),
-      canOptimize: () => promptOptContextRef.current.supported && !promptOptContextRef.current.readOnly,
+      getOwnerScope: () => readOptCtx().authScope,
+      getDeviceId: () => readOptCtx().deviceId ?? null,
+      getActiveDraftKey: () => activeDraftKeyOf(readOptCtx()),
+      getActiveQueuedEditId: () => readOptCtx().editingQueuedId,
+      isRebinding: () => {
+        const cur = readOptCtx();
+        return (
+          promptOptContextRef.current.isDraftRebinding?.() === true ||
+          (typeof cur.getActiveTargetKey === "function" && activeDraftKeyOf(cur) !== cur.getActiveTargetKey())
+        );
+      },
+      canOptimize: () => readOptCtx().supported && !readOptCtx().readOnly,
       // 用户要求切到只读会话不中断原可写会话的在途优化：后台结案仅检查设备级能力与设备级只读，原会话状态由下方回调独立核对。
       canOptimizeBackground: () => {
-        const cur = promptOptContextRef.current;
+        const cur = readOptCtx();
         return cur.supported && (cur.deviceReadOnly !== undefined ? !cur.deviceReadOnly : !cur.readOnly);
       },
-      isThreadDeleted: tid => Boolean(promptOptContextRef.current.isThreadDeleted?.(tid)),
-      isThreadReadOnly: tid => Boolean(promptOptContextRef.current.isThreadReadOnly?.(tid)),
-      hasPendingReceiptForThread: tid => Boolean(promptOptContextRef.current.hasPendingReceiptForThread?.(tid)),
+      isThreadDeleted: tid => Boolean(readOptCtx().isThreadDeleted?.(tid)),
+      isThreadReadOnly: tid => Boolean(readOptCtx().isThreadReadOnly?.(tid)),
+      hasPendingReceiptForThread: tid => Boolean(readOptCtx().hasPendingReceiptForThread?.(tid)),
       // 按 6072e9be6 恢复（LP-0246）：旧位置 assets/harness/features/composer/session-send-controller.js:906-921；
       // 发起优化时携带当前会话最近一轮完整问答作为 recentContext，新建会话传 null。
       getRecentContext: () => {
-        const cur = promptOptContextRef.current;
+        const cur = readOptCtx();
         if (cur.creating || !cur.selectedThreadId) return null;
-        const turns = useThreadLiveStore.getState().byThreadId[cur.selectedThreadId]?.turns;
-        return extractRecentPromptOptimizationContext(turns);
+        return extractRecentPromptOptimizationContext(useThreadLiveStore.getState().byThreadId[cur.selectedThreadId]?.turns);
       },
       getActiveDraft: () => {
         // 按 6072e9be6 恢复（LP-0247）：优先消费斜杠菜单移除 `/query` 后的同步剩余正文，避免旧闭包拿到含 `/optimize` 的文本；
         // 消费时同步刷新 promptOptContextRef.current.draft，防止同帧 notifyPromptOptimizationHosts() 读回含命令旧稿误触发自取消。
         const slashTextOverride = consumePendingSlashPromptOptimizationText();
         if (slashTextOverride !== null) {
-          promptOptContextRef.current = {
-            ...promptOptContextRef.current,
-            draft: {
-              ...promptOptContextRef.current.draft,
-              text: slashTextOverride,
-            },
-          };
+          const cur = readOptCtx();
+          promptOptContextRef.current = { ...cur, draft: { ...cur.draft, text: slashTextOverride } };
         }
-        return {
-          ...promptOptContextRef.current.draft,
-          text: promptOptContextRef.current.draft.text,
-          skills: promptOptContextRef.current.draft.skills,
-          fileMentions: promptOptContextRef.current.draft.fileMentions,
-          inlineQuotes: promptOptContextRef.current.draft.inlineQuotes,
-        };
+        const curDraft = readOptCtx().draft;
+        return { ...curDraft, ...pickDraftCore(curDraft) };
       },
       persistActiveDraft: async activeDraft => {
-        const cur = promptOptContextRef.current;
+        const cur = readOptCtx();
         const targetId = cur.creating ? null : (cur.selectedThreadId ?? null);
         if (!cur.creating && !targetId) return;
-        await cur.composer.saveDraft(targetId, {
-          ...cur.draft,
-          text: activeDraft.text,
-          skills: activeDraft.skills,
-          fileMentions: activeDraft.fileMentions,
-          inlineQuotes: activeDraft.inlineQuotes,
-        } as unknown as ComposerDraftPayload);
+        await cur.composer.saveDraft(targetId, { ...cur.draft, ...pickDraftCore(activeDraft) } as unknown as ComposerDraftPayload);
       },
       applyActiveDraft: next => {
         // 按 6072e9be6 恢复（LP-0107 / LP-0507）：同步更新 promptOptContextRef.current.draft，
         // 避免同帧紧随其后的 registry.notifyHosts() 在 React 重渲染前读到旧文本将 optimized 状态误判改稿并重置为 idle。
-        const mergedDraft = {
-          ...promptOptContextRef.current.draft,
-          text: next.text,
-          skills: next.skills,
-          fileMentions: next.fileMentions,
-          inlineQuotes: next.inlineQuotes,
-        };
-        promptOptContextRef.current = {
-          ...promptOptContextRef.current,
-          draft: mergedDraft,
-        };
+        const cur = readOptCtx();
+        const patch = pickDraftCore(next);
+        promptOptContextRef.current = { ...cur, draft: { ...cur.draft, ...patch } };
         applyingPromptOptDraftRef.current = true;
         try {
-          promptOptContextRef.current.updateDraft(prev => ({
-            ...prev,
-            text: next.text,
-            skills: next.skills,
-            fileMentions: next.fileMentions,
-            inlineQuotes: next.inlineQuotes,
-          }));
+          cur.updateDraft(prev => ({ ...prev, ...patch }));
         } finally {
           applyingPromptOptDraftRef.current = false;
         }
       },
       loadBackgroundDraft: async draftKey => {
-        const targetId = draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey;
-        const loaded = await promptOptContextRef.current.composer.loadDraft(targetId);
+        const loaded = await readOptCtx().composer.loadDraft(draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey);
         if (!loaded) return null;
         return {
           ...loaded,
@@ -4782,17 +4641,16 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         };
       },
       saveBackgroundDraft: async (draftKey, next) => {
-        const targetId = draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey;
-        await promptOptContextRef.current.composer.saveDraft(targetId, next as unknown as ComposerDraftPayload);
+        await readOptCtx().composer.saveDraft(draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey, next as unknown as ComposerDraftPayload);
       },
       onApplied: info => {
         // 按 6072e9be6 恢复（LP-0246）：由单次优化结果独立携带 mode 与 totalTokens 触发通知，消除并发优化单 ref 串写。
-        promptOptContextRef.current.showNotice(formatPromptOptimizationAppliedNotice(info.mode, info.totalTokens));
+        readOptCtx().showNotice(formatPromptOptimizationAppliedNotice(info.mode, info.totalTokens));
       },
       optimizePrompt: async ({ input, recentContext, requestId, threadId, signal }) => {
-        const origin = promptOptContextRef.current;
-        const originDraftKey = origin.creating ? NEW_CHAT_DRAFT_KEY : (origin.selectedThreadId ?? null);
-        const originScopeKey = JSON.stringify([origin.authScope, originDraftKey ?? "", origin.editingQueuedId ?? ""]);
+        const origin = readOptCtx();
+        const scopeOf = (c: typeof promptOptContext) => JSON.stringify([c.authScope, activeDraftKeyOf(c) ?? "", c.editingQueuedId ?? ""]);
+        const originScopeKey = scopeOf(origin);
         const outcome = await origin.composer.optimizePrompt({
           input,
           ...(recentContext ? { recentContext } : {}),
@@ -4801,29 +4659,27 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           signal,
         });
         if (outcome.status === "failed") {
-          const live = promptOptContextRef.current;
-          const liveDraftKey = live.creating ? NEW_CHAT_DRAFT_KEY : (live.selectedThreadId ?? null);
-          const liveScopeKey = JSON.stringify([live.authScope, liveDraftKey ?? "", live.editingQueuedId ?? ""]);
-          const isForeground = liveScopeKey === originScopeKey && (typeof document === "undefined" || !document.hidden);
+          const isForeground = scopeOf(readOptCtx()) === originScopeKey && (typeof document === "undefined" || !document.hidden);
           return { ...outcome, message: formatPromptOptimizationFailureNotice(outcome.message, { isForeground }) };
         }
         return outcome;
       },
-      cancelPromptOptimization: requestId => promptOptContextRef.current.composer.cancelPromptOptimization(requestId),
+      cancelPromptOptimization: requestId => readOptCtx().composer.cancelPromptOptimization(requestId),
       onModelRequired: message => {
+        const cur = readOptCtx();
         handlePromptOptimizationModelRequired({
-          isAndroidContainer: promptOptContextRef.current.isAndroidContainer,
-          readOnly: promptOptContextRef.current.readOnly,
-          settingsSupported: promptOptContextRef.current.settingsSupported,
+          isAndroidContainer: cur.isAndroidContainer,
+          readOnly: cur.readOnly,
+          settingsSupported: cur.settingsSupported,
           message,
           onOpenSettings: initialStatus => {
             promptOptOpenSeqRef.current += 1;
             setPromptOptOpenRequest({ seq: promptOptOpenSeqRef.current, initialStatus });
           },
-          showNotice: promptOptContextRef.current.showNotice,
+          showNotice: cur.showNotice,
         });
       },
-      showNotice: (msg, isErr) => promptOptContextRef.current.showNotice(msg, isErr),
+      showNotice: (msg, isErr) => readOptCtx().showNotice(msg, isErr),
       onViewChange: nextView => setOptViewState(nextView),
     });
   }
@@ -4875,27 +4731,30 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     [],
   );
 
-  const onTriggerPromptOptimization = useCallback(() => {
-    const cur = promptOptContextRef.current;
-    if (!cur.supported || cur.readOnly) return;
-    if (!cur.draft.text.trim()) {
-      cur.showNotice("请先输入需要优化的提示词");
-      return;
-    }
-    if (Array.from(cur.draft.text).length > 100_000) {
-      cur.showNotice("提示词过长，无法优化", true);
-      return;
-    }
-    void promptOptRunnerRef.current?.trigger();
-  }, []);
-
-  const onCancelPromptOptimization = useCallback(() => {
-    promptOptRunnerRef.current?.cancel();
-  }, []);
-
-  const onUndoPromptOptimization = useCallback(() => {
-    promptOptRunnerRef.current?.undo();
-  }, []);
+  const { onTriggerPromptOptimization, onCancelPromptOptimization, onUndoPromptOptimization } = useMemo(
+    () => ({
+      onTriggerPromptOptimization: () => {
+        const cur = promptOptContextRef.current;
+        if (!cur.supported || cur.readOnly) return;
+        if (!cur.draft.text.trim()) {
+          cur.showNotice("请先输入需要优化的提示词");
+          return;
+        }
+        if (Array.from(cur.draft.text).length > 100_000) {
+          cur.showNotice("提示词过长，无法优化", true);
+          return;
+        }
+        void promptOptRunnerRef.current?.trigger();
+      },
+      onCancelPromptOptimization: () => {
+        promptOptRunnerRef.current?.cancel();
+      },
+      onUndoPromptOptimization: () => {
+        promptOptRunnerRef.current?.undo();
+      },
+    }),
+    [],
+  );
 
   const activePromptOptDefaults = promptOptDefaultsState?.scope === authScope ? promptOptDefaultsState.defaults : null;
   const mergedPromptOptSettings = useMemo(
@@ -4987,20 +4846,15 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     [mergedPromptOptSettings, saveSharedSettings, showNotice],
   );
 
-  const sharedSettingsRef = useRef({
-    ready: sharedSettingsReady,
-    promptOptimization: sharedPromptOptimization,
-    refreshSharedSettings,
-    saveSharedSettings,
-    mergedPromptOptSettings,
-  });
-  sharedSettingsRef.current = {
+  const sharedSettingsState = {
     ready: sharedSettingsReady,
     promptOptimization: sharedPromptOptimization,
     refreshSharedSettings,
     saveSharedSettings,
     mergedPromptOptSettings,
   };
+  const sharedSettingsRef = useRef(sharedSettingsState);
+  sharedSettingsRef.current = sharedSettingsState;
   const fallbackSharedListenersRef = useRef<Set<(change?: unknown) => void>>(new Set());
   useEffect(() => {
     for (const listener of fallbackSharedListenersRef.current) listener({ preferences: true });
@@ -5112,7 +4966,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   // 统一所有消息与 Reader 代码/Diff/文件引用经 canAddQuote + routeQuoteForComposer 校验，成功后展开折叠输入区/审批紧凑态并回焦编辑框。
   const canAddQuoteNow = canAddQuoteToComposer({
     readOnly,
-    disabled: threadMetaSideClosed || threadMetaSideExpired || threadMetaSideIdleReleased,
+    disabled: Boolean(skillThreadMeta?.sideThreadClosed || skillThreadMeta?.sideThreadExpired || skillThreadMeta?.sideIdleReleased),
     creating,
     threadId: selectedThreadId,
   });
@@ -5157,37 +5011,41 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     [runUnifiedQuote, selectedThreadId],
   );
 
+  const buildReaderQuoteCard = useCallback(
+    (
+      kind: "file" | "diff",
+      quote: {
+        readonly text: string;
+        readonly filePath: string;
+        readonly startLine?: number | null;
+        readonly endLine?: number | null;
+        readonly lineRangeLabel?: string | null;
+      },
+    ) => ({
+      kind,
+      text: quote.text,
+      sourcePath: quote.filePath,
+      sourceThreadId: selectedThreadId ?? undefined,
+      sourceProjectId: creating ? (selectedProjectId ?? undefined) : undefined,
+      lineStart: quote.startLine ?? undefined,
+      lineEnd: quote.endLine ?? undefined,
+      lineRange: quote.lineRangeLabel || undefined,
+    }),
+    [creating, selectedProjectId, selectedThreadId],
+  );
+
   const handleQuoteReaderCode = useCallback(
     (quote: ReaderCodeQuotePayload) => {
-      runUnifiedQuote({
-        kind: "file",
-        text: quote.text,
-        sourcePath: quote.filePath,
-        sourceThreadId: selectedThreadId ?? undefined,
-        sourceProjectId: creating ? (selectedProjectId ?? undefined) : undefined,
-        lineStart: quote.startLine,
-        lineEnd: quote.endLine,
-        lineRange: quote.lineRangeLabel,
-      });
+      runUnifiedQuote(buildReaderQuoteCard("file", quote));
     },
-    [creating, runUnifiedQuote, selectedProjectId, selectedThreadId],
+    [buildReaderQuoteCard, runUnifiedQuote],
   );
 
   const handleQuoteReaderDiff = useCallback(
     (quote: DiffSelectionQuotePayload | null) => {
-      if (!quote?.text) return;
-      runUnifiedQuote({
-        kind: "diff",
-        text: quote.text,
-        sourcePath: quote.filePath,
-        sourceThreadId: selectedThreadId ?? undefined,
-        sourceProjectId: creating ? (selectedProjectId ?? undefined) : undefined,
-        lineStart: quote.startLine ?? undefined,
-        lineEnd: quote.endLine ?? undefined,
-        lineRange: quote.lineRangeLabel || undefined,
-      });
+      if (quote?.text) runUnifiedQuote(buildReaderQuoteCard("diff", quote));
     },
-    [creating, runUnifiedQuote, selectedProjectId, selectedThreadId],
+    [buildReaderQuoteCard, runUnifiedQuote],
   );
 
   // 按 6072e9be6 恢复（LP-0611）：旧位置 assets/harness/features/local-files.js:730-774；
@@ -5259,7 +5117,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
   return {
     gitBranch,
-    slashItems: useWorkspaceAuxStore.getState().skills.items,
+    slashItems: getAuxStoreState().skills.items,
     loadingSkills: false,
     slashErrorMessage: "",
     fastMode,
@@ -5521,28 +5379,36 @@ export function useExternalOwnershipActions(options: UseExternalOwnershipActions
     setOp(null);
   }, [authScope, contextKey, creating, threadId]);
 
-  const handleRetry = useCallback(() => {
-    const startTarget = readLiveTarget();
-    if (startTarget.creating || !startTarget.threadId || !connected || opRef.current) return;
-    const nextOp = { action: "retry" as const, id: startTarget.threadId };
+  const runExclusiveOp = useCallback((action: "retry" | "release", id: string, task: Promise<unknown>) => {
+    const nextOp = { action, id };
     opRef.current = nextOp;
     setOp(nextOp);
-    void runExternalOwnershipRetry({
-      startTarget,
-      getCurrentTarget: readLiveTarget,
-      connected,
-      reloadThread,
-      getLatestThread,
-      isReadOnly: () => targetRef.current.readOnly,
-      showNotice,
-      onReleasedFocus,
-    }).finally(() => {
+    void task.finally(() => {
       if (opRef.current === nextOp) {
         opRef.current = null;
         setOp(null);
       }
     });
-  }, [connected, getLatestThread, onReleasedFocus, readLiveTarget, reloadThread, showNotice]);
+  }, []);
+
+  const handleRetry = useCallback(() => {
+    const startTarget = readLiveTarget();
+    if (startTarget.creating || !startTarget.threadId || !connected || opRef.current) return;
+    runExclusiveOp(
+      "retry",
+      startTarget.threadId,
+      runExternalOwnershipRetry({
+        startTarget,
+        getCurrentTarget: readLiveTarget,
+        connected,
+        reloadThread,
+        getLatestThread,
+        isReadOnly: () => targetRef.current.readOnly,
+        showNotice,
+        onReleasedFocus,
+      }),
+    );
+  }, [connected, getLatestThread, onReleasedFocus, readLiveTarget, reloadThread, runExclusiveOp, showNotice]);
 
   const handleRelease = useCallback(
     (expectedStartTarget?: ExternalOwnershipTargetSnapshot) => {
@@ -5551,28 +5417,24 @@ export function useExternalOwnershipActions(options: UseExternalOwnershipActions
       if (!isSameExternalOwnershipTarget(startTarget, readLiveTarget())) return;
       const currentLatest = getLatestThread(startTarget.threadId) ?? effectiveThread;
       if (!isThreadReleasableElsewhere(currentLatest, sessionSnapshot)) return;
-      const nextOp = { action: "release" as const, id: startTarget.threadId };
-      opRef.current = nextOp;
-      setOp(nextOp);
-      void runExternalOwnershipRelease({
-        startTarget,
-        getCurrentTarget: readLiveTarget,
-        connected,
-        sessionSnapshot,
-        getLatestThread,
-        fallbackThread: effectiveThread,
-        reloadThread,
-        transport,
-        showNotice,
-        onReleasedFocus,
-      }).finally(() => {
-        if (opRef.current === nextOp) {
-          opRef.current = null;
-          setOp(null);
-        }
-      });
+      runExclusiveOp(
+        "release",
+        startTarget.threadId,
+        runExternalOwnershipRelease({
+          startTarget,
+          getCurrentTarget: readLiveTarget,
+          connected,
+          sessionSnapshot,
+          getLatestThread,
+          fallbackThread: effectiveThread,
+          reloadThread,
+          transport,
+          showNotice,
+          onReleasedFocus,
+        }),
+      );
     },
-    [connected, effectiveThread, getLatestThread, onReleasedFocus, readLiveTarget, reloadThread, sessionSnapshot, showNotice, transport],
+    [connected, effectiveThread, getLatestThread, onReleasedFocus, readLiveTarget, reloadThread, runExclusiveOp, sessionSnapshot, showNotice, transport],
   );
 
   return {
@@ -5717,7 +5579,7 @@ export function pickEffortOnModelSwitch(targetModel: ComposerModelCapability | n
   return efforts.includes("medium") ? "medium" : (efforts[0] ?? "");
 }
 
-function modelIdentityEquals(
+export function modelIdentityEquals(
   left: string | undefined,
   right: string | undefined,
   models: readonly ComposerModelCapability[],
@@ -5847,6 +5709,7 @@ export interface FastModeControllerDeps {
 // 提交失败或回执字段未确认后强制 loadModels(true) 并对原会话触发 reloadThread() 同步真实状态。
 export function createFastModeController(deps: FastModeControllerDeps) {
   const remoteFastWrites = new Map<string, { readonly key: string; readonly threadId: string }>();
+  const getCtx = () => deps.getContext();
   const ownerOf = (ctx: ReturnType<FastModeControllerDeps["getContext"]>) => JSON.stringify([ctx.authScope, ctx.instanceId, ctx.nativeConnectionVersion]);
   const prefKeyOf = (ctx: ReturnType<FastModeControllerDeps["getContext"]>) =>
     !ctx.creating && ctx.threadId ? JSON.stringify([ownerOf(ctx), ctx.threadId]) : "";
@@ -5854,11 +5717,11 @@ export function createFastModeController(deps: FastModeControllerDeps) {
   return {
     isWriting: (prefKey: string) => Boolean(prefKey && remoteFastWrites.has(prefKey)),
     isWritingForCurrent: () => {
-      const key = prefKeyOf(deps.getContext());
+      const key = prefKeyOf(getCtx());
       return Boolean(key && remoteFastWrites.has(key));
     },
     toggle: async ({ nextEnabled, supported, canDisable }: { readonly nextEnabled: boolean; readonly supported: boolean; readonly canDisable: boolean }) => {
-      const start = deps.getContext();
+      const start = getCtx();
       // 按 6072e9be6 恢复（LP-0060 C2-0223 / LP-0093）：实际提交与回执待确认期间锁定 Fast 切换，不发写请求。
       if (start.busySending === true || start.hasPendingReceipt === true) return;
       if (start.creating) {
@@ -5874,7 +5737,7 @@ export function createFastModeController(deps: FastModeControllerDeps) {
       const op = { key: prefKey, threadId: start.threadId };
       remoteFastWrites.set(prefKey, op);
       deps.onWritingChange?.();
-      const sameOwner = () => ownerOf(deps.getContext()) === startOwner;
+      const sameOwner = () => ownerOf(getCtx()) === startOwner;
       try {
         const result = await deps.setFastMode(start.threadId, nextEnabled, {
           backend: start.backend,
@@ -5891,7 +5754,7 @@ export function createFastModeController(deps: FastModeControllerDeps) {
         if (sameOwner()) {
           deps.showNotice(error instanceof Error ? error.message : "Fast 设置保存失败", true);
           void deps.onReloadModels(true).catch(() => {});
-          if (deps.getContext().threadId === start.threadId) {
+          if (getCtx().threadId === start.threadId) {
             void deps.onReloadThread(start.threadId).catch(() => {});
           }
         }

@@ -11,6 +11,7 @@ import {
   StateBlock,
   Switch,
   cn,
+  showToast,
 } from "@elves/ui";
 import { useMemo } from "react";
 import {
@@ -34,13 +35,8 @@ import type { NewChatInstanceOption } from "./ComposerBanners";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import { type ComposerModelCapability, resolveComposerReasoningEffortOptions } from "./composerModel";
 
-export { GoalStatusBar, InstanceQuotaIndicator, ScheduledMessagesListBar, ScheduledSendDialog } from "./ComposerAuxBarsParts";
-export type {
-  GoalStatusBarProps,
-  InstanceQuotaIndicatorProps,
-  ScheduledMessagesListBarProps,
-  ScheduledSendDialogProps,
-} from "./ComposerAuxBarsParts";
+export { InstanceQuotaIndicator, ScheduledMessagesListBar, ScheduledSendDialog } from "./ComposerAuxBarsParts";
+export type { InstanceQuotaIndicatorProps, ScheduledMessagesListBarProps, ScheduledSendDialogProps } from "./ComposerAuxBarsParts";
 
 /* ---------- 1. 提示词优化纯 ✨️ 按钮 + 右键 600px 设置 Dialog（C-13） ---------- */
 
@@ -428,14 +424,25 @@ export interface FastModeToggleProps {
   readonly onToggle: (nextEnabled: boolean) => void;
 }
 
+/** 用户要求（UI-017 / DESIGN.md 46.1）：计算禁用/加载态 Fast 按钮点击时的明确原因反馈，优先透传已验证业务原因，不猜测未知原因。 */
+export function resolveFastToggleBlockedReason(params: { readonly disabled?: boolean; readonly loading?: boolean; readonly reason?: string }): string {
+  const explicit = typeof params.reason === "string" ? params.reason.trim() : "";
+  if (explicit) return explicit;
+  if (params.loading) return "正在读取 Fast 可用状态，请稍候";
+  return params.disabled ? "当前暂不可切换 Fast" : "";
+}
+
 /**
  * 输入区 Fast 闪电按钮（C-13，按 v0.1.3 基线还原 UIP-0109 / style.css:1361-1373 与 session-send-controller.js:1073-1086）：
  * - 28×28px（手机 max-width:760px 及触屏 pointer:coarse 下 32×36px）纯闪电图标按钮，禁用态 opacity: 0.45 / cursor: not-allowed；
- * - 悬停底色限定在 (hover:hover) and (pointer:fine)，避免触屏残留 hover 态；
+ * - 悬停底色限定在 (hover:hover) and (pointer:fine) 且非禁用态，避免触屏残留 hover 态或禁用态悬停高亮；
+ * - 用户要求（UI-017 / DESIGN.md 46.1）：禁用/加载态使用 aria-disabled 保留禁用样式并响应点击展示明确原因提示，绝不静默无反应或触发切换；
  * - 桌面端工具栏内通过 `.fast-button + .model-button` 负外边距 `-6px` 紧贴模型名称左侧（手机 <=760px 归零避免重叠）。
  */
 export function FastModeToggle({ enabled, loading = false, disabled = false, reason, onToggle }: FastModeToggleProps) {
-  const fastTitle = reason || (enabled ? "本会话 Fast 已开启，点击关闭" : "本会话 Fast 已关闭，点击开启");
+  const isBlocked = disabled || loading;
+  const blockedReason = isBlocked ? resolveFastToggleBlockedReason({ disabled, loading, reason }) : "";
+  const fastTitle = (isBlocked ? blockedReason : reason) || (enabled ? "本会话 Fast 已开启，点击关闭" : "本会话 Fast 已关闭，点击开启");
   return (
     // 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；Fast 开关改用主题化 300ms 提示层并支持异步状态实时刷新。
     <ComposerHoverTooltip
@@ -447,16 +454,22 @@ export function FastModeToggle({ enabled, loading = false, disabled = false, rea
         data-role="composer-fast-toggle"
         aria-pressed={enabled}
         aria-busy={loading}
+        aria-disabled={isBlocked || undefined}
         aria-label={enabled ? "关闭本会话 Fast" : "开启本会话 Fast"}
         title={fastTitle}
-        disabled={disabled || loading}
-        onClick={() => onToggle(!enabled)}
+        onClick={() => {
+          if (isBlocked) {
+            if (blockedReason) showToast(blockedReason, { variant: "info" });
+            return;
+          }
+          onToggle(!enabled);
+        }}
         className={cn(
           // 按 v0.1.3 基线还原（UIP-0236 / UIP-0116 / UIP-0209，baseline-src style.css:536, 1361-1373）：
           // 沿用 .icon-button 的 20px 字号与 1 倍行高（20px），键盘聚焦态附加输入框悬停底色，focus-visible 偏移 -1px 由 .elves-focus-ring 统一治理；
           // Base UI Popover 展开时会在 .model-button 前插入 focus-guard，改用通用兄弟选择器 ~ 使桌面端闭/展态均保持 margin-left:-6px（手机 <=760px 同步归零 0px）。
           "fast-button elves-focus-ring grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-[20px] leading-none text-muted select-none",
-          "[@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45",
+          "[@media(hover:hover)_and_(pointer:fine)]:hover:not([aria-disabled=true]):bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-disabled:cursor-not-allowed aria-disabled:opacity-45",
           "max-[760px]:h-9 max-[760px]:w-8 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-8 [&:not([hidden])~.model-button]:-ml-1.5 max-[760px]:[&:not([hidden])~.model-button]:ml-0",
         )}
       >

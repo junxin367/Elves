@@ -887,12 +887,18 @@ function useTranscriptScrollListeners({
         touchDir,
       });
     // 监听状态机恢复跟随（点击“回到底部”、发送消息、切回 LIVE_TAIL 或回底重附着），
-    // 在任何后续 scroll 到达前同步清掉向上的触屏方向，避免尚未收到中间 scroll 就遭遇排版收缩而被误判为用户上翻。
+    // 在任何后续 scroll 到达前同步清掉向上的触屏方向与陈旧触屏残态：若流式拆包或虚拟行卸载导致 touchstart.target 脱离 DOM，
+    // touchend 不会冒泡到滚动容器，不清理会导致 isTouchActiveRef && touchMovedVertically && touchDir<=0 永久阻断 scrollFollowToEnd。
     let prevAutoFollow = controller.getState().autoFollow;
     const unsubscribeFollow = controller.subscribe(nextState => {
       if (!prevAutoFollow && nextState.autoFollow) {
-        if (touchDir < 0) {
+        if (touchDir <= 0) {
           touchDir = 0;
+          isTouchActiveRef.current = false;
+          touchMovedVertically = false;
+          touchPointRef.current = null;
+          touchTrack.dir = 0;
+          touchTrack.reversalAccumPx = 0;
         }
         interactionTracker.clearOnAutoFollowResumed();
       }
@@ -1761,7 +1767,10 @@ function JumpToBottomButton({
       {isRunning ? (
         <span
           aria-hidden="true"
-          className={cn("scroll-working-dots inline-flex items-center gap-[3.5px] text-fg-secondary", reducedMotion && "[&>span]:!animate-none")}
+          className={cn(
+            "scroll-working-dots pointer-events-none inline-flex items-center gap-[3.5px] text-fg-secondary",
+            reducedMotion && "[&>span]:!animate-none",
+          )}
         >
           <span className="h-[3.5px] w-[3.5px] rounded-full bg-current motion-reduce:!animate-none" />
           <span className="h-[3.5px] w-[3.5px] rounded-full bg-current motion-reduce:!animate-none" />
@@ -1790,7 +1799,7 @@ function JumpBottomArrowIcon() {
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
-      className="shrink-0"
+      className="pointer-events-none shrink-0"
     >
       <path d="M12 5v14m6-6-6 6-6-6" />
     </svg>
@@ -2151,6 +2160,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const touchPointRef = useRef<{ x: number; y: number } | null>(null);
   const isTouchActiveRef = useRef<boolean>(false);
   const pendingRestoreRef = useRef<TranscriptScrollSnapshot | null>(hasInitialDetachedRestore ? resolvedInitialSnapshot : null);
+  const reactivatedRestorePendingRef = useRef<boolean>(false);
   const savedItemSizesRef = useRef<ReadonlyMap<string, number> | null>(resolvedInitialSnapshot?.itemSizes ?? null);
   const didInitialPositionRef = useRef<boolean>(false);
   const onScrollSnapshotChangeRef = useRef(onScrollSnapshotChange);
@@ -2291,34 +2301,6 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     }
   });
 
-  useLayoutEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return undefined;
-    const unregSync = registerDockReserveSync(el, () => onSyncDockReserveRef.current?.(el));
-    const unregReconcile = registerTranscriptDockReconciler(el, info => {
-      if (anchorExecutor.isInLayoutMotion()) return;
-      followGlide.cancel();
-      if (controller.getState().autoFollow) {
-        if (info.cutChanged) {
-          applyShrinkBufferCssVar(el, 0);
-        }
-        scrollFollowToEnd();
-        anchorExecutor.syncBaseline();
-      } else {
-        controller.syncJumpToBottomVisibility({
-          scrollTop: el.scrollTop,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
-        });
-        anchorExecutor.syncBaseline();
-      }
-    });
-    return () => {
-      unregSync();
-      unregReconcile();
-    };
-  }, [anchorExecutor, controller, followGlide, scrollFollowToEnd]);
-
   useTranscriptAnchorRefAndObserverEffects({
     active,
     scrollContainerRef,
@@ -2331,7 +2313,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     onSelectionPinChange: handleSelectionPinChange,
   });
 
-  // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
+  // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子与 dock reconciler 注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
   useLayoutEffect(() => {
     const syncState = (nextState: ScrollAnchorState) => {
       syncFollowActive(nextState.autoFollow);
@@ -2355,6 +2337,44 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     syncState(controller.getState());
     return unsubscribe;
   }, [controller, syncFollowActive]);
+
+  // R35-1：dock reconciler 必须位于 controller.subscribe(syncState) 之后；跨草稿切回离底会话时在最终留白写完的同帧重试恢复原 scrollTop，防前序小留白钳低偏移。
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return undefined;
+    const unregSync = registerDockReserveSync(el, () => onSyncDockReserveRef.current?.(el));
+    const unregReconcile = registerTranscriptDockReconciler(el, info => {
+      if (anchorExecutor.isInLayoutMotion()) return;
+      followGlide.cancel();
+      if (controller.getState().autoFollow) {
+        if (info.cutChanged) {
+          applyShrinkBufferCssVar(el, 0);
+        }
+        scrollFollowToEnd();
+        anchorExecutor.syncBaseline();
+      } else {
+        if (pendingRestoreRef.current && runtimeItemsRef.current.length > 0) {
+          const settled = applyDetachedScrollRestore(el, controller, pendingRestoreRef.current.scrollTop, top => syncVirtualizerOffsetRef.current(top));
+          if (settled || reactivatedRestorePendingRef.current) {
+            pendingRestoreRef.current = null;
+            reactivatedRestorePendingRef.current = false;
+          }
+        } else if (reactivatedRestorePendingRef.current) {
+          reactivatedRestorePendingRef.current = false;
+        }
+        controller.syncJumpToBottomVisibility({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        });
+        anchorExecutor.syncBaseline();
+      }
+    });
+    return () => {
+      unregSync();
+      unregReconcile();
+    };
+  }, [anchorExecutor, controller, followGlide, scrollFollowToEnd]);
 
   useTranscriptScrollTargetEffects({
     active,
@@ -2423,6 +2443,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     olderLoadInFlightRef,
     didInitialPositionRef,
     pendingRestoreRef,
+    reactivatedRestorePendingRef,
     cancelPendingJumpRef,
     savedItemSizesRef,
     latestSnapshotCtxRef,
@@ -2438,6 +2459,29 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     },
     [persistCurrentSnapshot],
   );
+  const clearReactivatedRestore = useCallback(() => {
+    reactivatedRestorePendingRef.current = false;
+  }, []);
+  const restoreDetachedOnReactivate = useCallback(
+    (targetSessionKey: string | null, el: HTMLElement) => {
+      const storageKey = normalizeTranscriptScrollSnapshotKey(targetSessionKey);
+      const snap = storageKey ? latestSnapshotCtxRef.current.scrollSnapshotStore.get(storageKey) : null;
+      if (!snap || snap.autoFollow) {
+        reactivatedRestorePendingRef.current = false;
+        return;
+      }
+      pendingRestoreRef.current = snap;
+      reactivatedRestorePendingRef.current = true;
+      if (runtimeItemsRef.current.length > 0) {
+        const settled = applyDetachedScrollRestore(el, controller, snap.scrollTop, top => syncVirtualizerOffsetRef.current(top));
+        if (settled) {
+          pendingRestoreRef.current = null;
+          reactivatedRestorePendingRef.current = false;
+        }
+      }
+    },
+    [controller],
+  );
 
   useKeepAliveSlotActivationEffects({
     active,
@@ -2450,6 +2494,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     persistCurrentSnapshot: persistSnapshotBeforeDeactivate,
     scrollFollowToEnd,
     clearShrinkBuffer,
+    onDeactivateClearReactivatedRestore: clearReactivatedRestore,
+    onReactivateRestoreDetached: restoreDetachedOnReactivate,
     onReactivatedAutoFollowSync: handleReactivatedAutoFollowSync,
   });
 
@@ -2774,6 +2820,7 @@ function useTranscriptSessionEffects({
   olderLoadInFlightRef,
   didInitialPositionRef,
   pendingRestoreRef,
+  reactivatedRestorePendingRef,
   cancelPendingJumpRef,
   savedItemSizesRef,
   latestSnapshotCtxRef,
@@ -2801,6 +2848,7 @@ function useTranscriptSessionEffects({
   readonly olderLoadInFlightRef: { current: boolean };
   readonly didInitialPositionRef: { current: boolean };
   readonly pendingRestoreRef: { current: TranscriptScrollSnapshot | null };
+  readonly reactivatedRestorePendingRef: { current: boolean };
   // 用户要求修复发送消息后整页卸载白屏：顶层副作用钩子必须显式接收 cancelPendingJumpRef，避免 userSendSignal 递增触发 ReferenceError 卸载 #root
   readonly cancelPendingJumpRef: { readonly current: (() => void) | null };
   readonly savedItemSizesRef: { current: ReadonlyMap<string, number> | null };
@@ -2827,6 +2875,7 @@ function useTranscriptSessionEffects({
       prevIsDetachedRef.current = isDetached;
       olderLoadInFlightRef.current = false;
       didInitialPositionRef.current = false;
+      reactivatedRestorePendingRef.current = false;
       cancelPendingJumpRef.current?.();
       const nextStorageKey = normalizeTranscriptScrollSnapshotKey(sessionKey);
       const incoming = initialScrollSnapshot ?? (nextStorageKey ? scrollSnapshotStore.get(nextStorageKey) : null);
@@ -2844,7 +2893,10 @@ function useTranscriptSessionEffects({
       const settled = applyDetachedScrollRestore(el, controller, pendingRestoreRef.current.scrollTop, top => syncVirtualizerScrollOffset(virtualizer, top));
       if (settled) {
         pendingRestoreRef.current = null;
+        reactivatedRestorePendingRef.current = false;
         anchorExecutor.syncBaseline();
+      } else {
+        reactivatedRestorePendingRef.current = true;
       }
       return;
     }
@@ -2863,6 +2915,7 @@ function useTranscriptSessionEffects({
     itemsCount,
     olderLoadInFlightRef,
     pendingRestoreRef,
+    reactivatedRestorePendingRef,
     persistCurrentSnapshot,
     scrollFollowToEnd,
     prevSessionKeyRef,

@@ -889,6 +889,23 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
   });
   assert.equal(mermaidToggleInGuard, true, "Mermaid 源码/图表手动切换须触发 onMermaidModeToggle 非吸收信号");
 
+  // OPT-047：围栏代码块单块换行切换复用既有 onMermaidModeToggle（禁增新 prop），覆盖顶层 CodeBlockView 与嵌套 HtmlBlockView
+  let codeWrapToggleWired = false;
+  let htmlDelegationPassesWrapToggle = false;
+  walkAst(markdownViewAst, node => {
+    if (node.type === "JSXOpeningElement" && getJsxTagName(node) === "Button") {
+      const hasWrapClass = node.attributes?.some(
+        attr => attr.type === "JSXAttribute" && attr.name?.name === "className" && String(attr.value?.value ?? "").includes("code-wrap-toggle"),
+      );
+      if (hasWrapClass) codeWrapToggleWired = true;
+    }
+    if (node.type === "CallExpression" && node.callee?.type === "Identifier" && node.callee.name === "bindHtmlBlockCodeCopyDelegation") {
+      if (node.arguments.length >= 3) htmlDelegationPassesWrapToggle = true;
+    }
+  });
+  assert.equal(codeWrapToggleWired, true, "CodeBlockView 须渲染 code-wrap-toggle 换行按钮");
+  assert.equal(htmlDelegationPassesWrapToggle, true, "HtmlBlockView 嵌套代码块委托须透传 onMermaidModeToggle 换行非吸收回调");
+
   let paneMarkdownWired = false;
   walkAst(paneAst, node => {
     if (
@@ -3424,4 +3441,34 @@ test("阶段 3 & 3.1 返工回归（R7/S3）与 OPT-042 A20：taskPlanScroll 交
     /restorePendingFollowHoldBeforeDeactivateRef\.current\?\.\(\)[\s\S]{0,200}persistCurrentSnapshot\(/,
     "S3: 保活槽失活保存快照前必须先同步恢复未上滚的左键暂挂跟随状态",
   );
+});
+
+test("阶段 3.5+3.6 联合返工（R35-1 / R35-2）：保活槽重激活恢复快照顺序、registerTranscriptDockReconciler 位于 subscribe 之后及回底按钮子节点穿透", async () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const vtSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+
+  // R35-1①：VirtualizedTranscriptCore 建 reactivatedRestorePendingRef 并在重激活非跟随时从 scrollSnapshotStore 恢复快照
+  assert.match(vtSource, /reactivatedRestorePendingRef\s*=\s*useRef/, "R35-1：VirtualizedTranscriptCore 必须声明 reactivatedRestorePendingRef");
+
+  // R35-1③：registerTranscriptDockReconciler 所在 useLayoutEffect 必须位于 controller.subscribe(syncState) 之后（restoreIdx > subIdx）
+  const subIdx = vtSource.indexOf("controller.subscribe(syncState)");
+  const reconcileIdx = vtSource.indexOf("registerTranscriptDockReconciler(el");
+  assert.ok(subIdx > 0 && reconcileIdx > 0, "R35-1：应定位到 controller.subscribe 与 registerTranscriptDockReconciler");
+  assert.ok(reconcileIdx > subIdx, `R35-1：registerTranscriptDockReconciler(${reconcileIdx}) 必须位于 controller.subscribe(${subIdx}) 之后`);
+
+  // R35-1③：!autoFollow 分支使用 runtimeItemsRef.current.length 重试 applyDetachedScrollRestore（禁读闭包 items.length）
+  const reconcileSlice = vtSource.slice(reconcileIdx, reconcileIdx + 1200);
+  assert.match(reconcileSlice, /runtimeItemsRef\.current\.length\s*>\s*0/, "R35-1：dock reconciler 必须使用 runtimeItemsRef.current.length 守卫重试恢复");
+  assert.match(reconcileSlice, /applyDetachedScrollRestore\(/, "R35-1：dock reconciler 在 !autoFollow 分支必须重试 applyDetachedScrollRestore");
+
+  // R35-2①：JumpToBottomButton 内部动画点与箭头 SVG 必须带 pointer-events-none，防手机端点击偏移命中弹跳子节点
+  const dotsIdx = vtSource.indexOf("scroll-working-dots");
+  assert.ok(dotsIdx > 0);
+  const btnSlice = vtSource.slice(dotsIdx - 60, dotsIdx + 900);
+  assert.match(
+    btnSlice,
+    /scroll-working-dots[^"]*pointer-events-none|pointer-events-none[^"]*scroll-working-dots/,
+    "R35-2：.scroll-working-dots 必须带 pointer-events-none",
+  );
+  assert.match(btnSlice, /function JumpBottomArrowIcon[\s\S]{0,420}pointer-events-none/, "R35-2：JumpBottomArrowIcon <svg> 必须带 pointer-events-none");
 });

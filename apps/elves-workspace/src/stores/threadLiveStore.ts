@@ -339,6 +339,11 @@ export interface ThreadLiveStoreState {
   readonly ingestThreadMeta: (threadId: string, patch: IngestThreadMetaInput) => boolean;
   readonly ingestQueueSnapshot: (threadId: string, snapshot: IngestQueueSnapshotInput) => IngestQueueSnapshotResult;
   readonly ingestStatus: (threadId: string, input: ThreadStatusValue | IngestStatusInput) => boolean;
+  /** 用户要求（UI-039）：停止回执确认本轮已结束或空闲终态时，同步收敛本地残留 inProgress 轮次/条目、复位被动唤醒并标 stale。 */
+  readonly convergeIdleTurns: (
+    threadId: string,
+    options?: { readonly updatedAt?: number; readonly terminalStatus?: "completed" | "interrupted"; readonly markStale?: boolean },
+  ) => boolean;
   readonly setWindowMode: (threadId: string, input: SetWindowModeInput) => boolean;
   readonly setTranscriptChecking: (threadId: string, checking: boolean) => boolean;
   readonly applyAnchoredCompactions: (threadId: string, entries: readonly AnchoredCompactionEntry[]) => AnchoredCompactionsResult;
@@ -1200,6 +1205,76 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
           // 严格只递增 statusRev，保持 turns / thread / queue 引用与 turnsRev / metaRev / queueRev 不变
           statusRev: nextStatusRev,
           revisions: buildRevisions(base.turnsRev, base.metaRev, base.queueRev, nextStatusRev),
+        };
+        markLru(threadId);
+        commitSlice(threadId, nextSlice);
+        return true;
+      },
+
+      convergeIdleTurns: (rawThreadId, options = {}) => {
+        const threadId = normalizeOptionalId(rawThreadId);
+        if (!threadId) return false;
+        const currentMap = get().byThreadId;
+        const existing = currentMap[threadId];
+        if (!existing) return false;
+        const terminalStatus = options.terminalStatus ?? "completed";
+        const markStale = options.markStale !== false;
+        let turnsChanged = false;
+        const nextTurns = existing.turns.map(turn => {
+          const turnInProgress = turn?.status === "inProgress";
+          const items = Array.isArray(turn?.items) ? turn.items : null;
+          let itemsChanged = false;
+          const nextItems = items
+            ? items.map(item => {
+                if (item?.status !== "inProgress") return item;
+                itemsChanged = true;
+                return { ...item, status: terminalStatus };
+              })
+            : turn?.items;
+          if (!turnInProgress && !itemsChanged) return turn;
+          turnsChanged = true;
+          return {
+            ...turn,
+            ...(turnInProgress ? { status: terminalStatus } : {}),
+            ...(itemsChanged ? { items: nextItems } : {}),
+          };
+        });
+        const nextStatus: ThreadStatusValue = { type: "idle" };
+        const statusChanged = !statusValuesEqual(existing.status, nextStatus);
+        const nextThread = existing.thread
+          ? {
+              ...existing.thread,
+              status: nextStatus,
+              passiveActiveTurnId: null,
+              passiveStartedAtMs: null,
+            }
+          : existing.thread;
+        const metaChanged = Boolean(
+          existing.thread &&
+            (existing.thread.passiveActiveTurnId !== null ||
+              existing.thread.passiveStartedAtMs !== null ||
+              !statusValuesEqual(existing.thread.status ?? null, nextStatus)),
+        );
+        const nextSyncState: ThreadSyncState = markStale ? "stale" : existing.syncState;
+        const syncChanged = nextSyncState !== existing.syncState;
+        if (!turnsChanged && !statusChanged && !metaChanged && !syncChanged) {
+          markLru(threadId);
+          return false;
+        }
+        const nextTurnsRev = turnsChanged ? existing.turnsRev + 1 : existing.turnsRev;
+        const nextMetaRev = metaChanged ? existing.metaRev + 1 : existing.metaRev;
+        const nextStatusRev = statusChanged || syncChanged ? existing.statusRev + 1 : existing.statusRev;
+        const nextSlice: ThreadLiveSlice = {
+          ...existing,
+          thread: nextThread,
+          turns: turnsChanged ? nextTurns : existing.turns,
+          status: nextStatus,
+          syncState: nextSyncState,
+          updatedAt: typeof options.updatedAt === "number" && Number.isFinite(options.updatedAt) ? options.updatedAt : now(),
+          turnsRev: nextTurnsRev,
+          metaRev: nextMetaRev,
+          statusRev: nextStatusRev,
+          revisions: buildRevisions(nextTurnsRev, nextMetaRev, existing.queueRev, nextStatusRev),
         };
         markLru(threadId);
         commitSlice(threadId, nextSlice);

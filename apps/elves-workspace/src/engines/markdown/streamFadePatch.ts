@@ -9,7 +9,7 @@ import { nowMs, prefersReducedMotion } from "../../../../../packages/elves-ui/sr
 export const STREAM_FADE_DURATION_MS = 350;
 const STREAM_FADE_ANIMATION_NAME = "stream-token-fade-in";
 const STREAM_FADE_CLASS = "stream-token-fade";
-const STREAM_FADE_SKIP_SELECTOR = "pre, button, .copy-code, .code-block, .code-header";
+const STREAM_FADE_SKIP_SELECTOR = "pre, button, .copy-code, .code-wrap-toggle, .code-header-actions, .code-block, .code-header";
 const STREAM_ATOMIC_CLASS_RE = /(?:^|\s)(?:message-|local-file)/u;
 const WHITESPACE_CHAR_RE = /\s/u;
 
@@ -140,6 +140,8 @@ function isFadeSkippedElement(el: Element): boolean {
     el.nodeName === "PRE" ||
     el.nodeName === "BUTTON" ||
     el.classList.contains("copy-code") ||
+    el.classList.contains("code-wrap-toggle") ||
+    el.classList.contains("code-header-actions") ||
     el.classList.contains("code-block") ||
     el.classList.contains("code-header")
   );

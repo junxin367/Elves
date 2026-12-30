@@ -277,6 +277,11 @@ export function ReaderTabContentDispatcher({
           onCopyText={onCopyText}
           onCopyCode={onCopyCode}
           onQuoteCode={onQuoteFileCode}
+          // 用户要求（UI-009）：会话链接打开的目录标签页透传右键与预取回调，使目录条目复用工作区右键菜单。
+          onItemContextMenu={onItemContextMenu}
+          onItemHoverPrefetch={onItemHoverPrefetch}
+          onItemImmediatePrefetch={onItemImmediatePrefetch}
+          onItemHoverCancel={onItemHoverCancel}
           onRefresh={hasFileLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
           onScrollTopChange={scrollTop => store.getState().setTabScrollTop(tab.id, scrollTop, scopeKey)}
         />

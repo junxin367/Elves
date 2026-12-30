@@ -24,11 +24,15 @@ import {
   resolveFixturePath,
   switchThreadInApp,
 } from "../replay.mjs";
+import { buildDividerHistory, measureE14InApp } from "./e14.mjs";
+import { measureE18ComposerInApp } from "./e18.mjs";
 
 const MAIN_THREAD_ID = "th-conv-rich";
 const NARROW_THREAD_ID = "th-tools";
 const SIDE_THREAD_ID = "th-e22-side";
 const MOBILE_SIDE_THREAD_ID = "th-e22-mobile-side";
+const MOBILE_E18_THREAD_ID = "th-e22-mobile-e18";
+const MOBILE_E14_THREAD_ID = "th-e22-mobile-e14";
 const CUTLINE_TARGET_PX = 24;
 const SAFE_AREA_STEPS = ["34px", "0px", "20px"];
 const A8_WHEEL_STEPS = [-120, -120, -120, 120];
@@ -207,9 +211,12 @@ async function measureA11Cutline({ cdp, device, limits }) {
   });
 }
 
-/** A4：手机竖屏停在底部不碰屏幕，播放 AGY 真实录制（agy-plain.json.gz），输入框高度不变、末行间距稳定零遮挡且保持跟底。 */
-async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) {
-  const { cdp, mock } = app;
+/**
+ * 启动 A4（手机 AGY 流式输出期输入框不收起、末行间距稳定）前置检查与逐帧监听。
+ * S35-2：开测前先 blur 并硬核对 dockOverlay===true && scrollCollapse==="enabled" && !composerFocused && !hasBlockingPopup，
+ * 防止收放功能失效/锁定或聚焦弹层干扰导致假通过。供独立 runE22Mobile 与 turn-plain 复用路径共用。
+ */
+export async function beginA4MobileStreamWatch({ cdp, limits }) {
   const limHeightDrift = resolveLimit(limits, "E22.a4InputHeightDriftPx");
   const limGapDrift = resolveLimit(limits, "E22.a4GapDriftPx");
   const limOverlap = resolveLimit(limits, "E22.a4MaxOverlapPx");
@@ -218,6 +225,8 @@ async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) 
     reasons.push("缺少有效的上限配置 E22.a4InputHeightDriftPx / E22.a4GapDriftPx / E22.a4MaxOverlapPx");
   }
 
+  await cdp.eval(`(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); return 1; })()`);
+  await sleep(100);
   const before = await readPaneMetrics(cdp, "main");
   if (!before?.ready) {
     reasons.push("流式开始前未找到可见的正文滚动区或输入卡片");
@@ -226,15 +235,13 @@ async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) 
     if (before.distFromBottom > 2 || !before.autoFollow) {
       reasons.push(`流式开始前未停在底部跟底（离底 ${before.distFromBottom}px，follow=${before.autoFollow}）`);
     }
+    if (!before.dockOverlay) reasons.push("流式开始前手机主会话未处于叠层模式（data-dock-overlay !== true）");
+    if (before.scrollCollapse !== "enabled") {
+      reasons.push(`流式开始前手机滚动收放未启用（data-scroll-collapse=${before.scrollCollapse || "空"}，要求 enabled）`);
+    }
+    if (before.composerFocused) reasons.push("流式开始前编辑框仍聚焦，无法排除聚焦态保护干扰");
+    if (before.hasBlockingPopup) reasons.push("流式开始前存在未关闭的弹层或菜单，无法排除弹层保护干扰");
   }
-
-  const raw = loadRecording(resolveFixturePath(fixturesDir, "agy-plain"));
-  const turn = { id: "live-e22-a4", status: "inProgress", items: [] };
-  const prepared = prepareRecording(raw, {
-    threadId: MAIN_THREAD_ID,
-    turn,
-    historyIds: baseHistory.map(t => t.id),
-  });
 
   await cdp.eval(`(() => {
     window.__e22A4 = { on: true, heights: [], missing: 0 };
@@ -250,37 +257,36 @@ async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) 
     return 1;
   })()`);
 
-  await playPreparedRecording({
-    prepared,
-    mock,
-    cdp,
-    threadId: MAIN_THREAD_ID,
-    turn,
-    baseHistory,
-    speed: 1,
-    speedScope: "all-before-end",
-    skipPageOffset: true,
-  });
-  await sleep(450);
+  return { before, reasons };
+}
+
+/** 结束 A4 逐帧监听并组装 E22 A4-stream-agy 标准结果（必须在 390×844 原视口、任何 reload/扩高操作之前调用）。 */
+export async function finishA4MobileStreamWatch({ cdp, before, reasons = [], answerIds, expectedAnswer, limits, waitMs = 450 }) {
+  if (waitMs > 0) await sleep(waitMs);
+  const limHeightDrift = resolveLimit(limits, "E22.a4InputHeightDriftPx");
+  const limGapDrift = resolveLimit(limits, "E22.a4GapDriftPx");
+  const limOverlap = resolveLimit(limits, "E22.a4MaxOverlapPx");
+  const allReasons = [...reasons];
 
   const sampled = await cdp.eval(`(() => {
+    if (!window.__e22A4) return { heights: [], missing: 1 };
     window.__e22A4.on = false;
     return { heights: window.__e22A4.heights, missing: window.__e22A4.missing };
   })()`);
-  const finalVisibleAnswerChars = await cdp.eval(`window.__ux.finalVisibleAnswerChars(${JSON.stringify(prepared.ids)})`);
-  const expectedVisibleAnswerChars = expectedVisibleMarkdownChars(prepared.answer);
+  const finalVisibleAnswerChars = await cdp.eval(`window.__ux.finalVisibleAnswerChars(${JSON.stringify(answerIds)})`);
+  const expectedVisibleAnswerChars = expectedVisibleMarkdownChars(expectedAnswer);
   const after = await readPaneMetrics(cdp, "main");
   const errors = await readErrors(cdp);
 
   const minChars = Math.ceil(expectedVisibleAnswerChars * 0.95);
   if (minChars <= 0 || finalVisibleAnswerChars < minChars) {
-    reasons.push(`真实 AGY 录制正文仅画出 ${finalVisibleAnswerChars} 字 < 应有字数的 95%（${minChars}）`);
+    allReasons.push(`真实 AGY 录制正文仅画出 ${finalVisibleAnswerChars} 字 < 应有字数的 95%（${minChars}）`);
   }
   if (sampled.heights.length < 20) {
-    reasons.push(`流式输出期间仅采到 ${sampled.heights.length} 帧输入框高度（要求 ≥ 20 帧）`);
+    allReasons.push(`流式输出期间仅采到 ${sampled.heights.length} 帧输入框高度（要求 ≥ 20 帧）`);
   }
   if (!after?.ready) {
-    reasons.push("流式结束后正文滚动区或输入卡片不可见");
+    allReasons.push("流式结束后正文滚动区或输入卡片不可见");
   }
 
   const baseHeight = before?.inputHeight ?? 0;
@@ -307,11 +313,15 @@ async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) 
     device: "手机",
     passed,
     errors,
-    unmeasuredReasons: reasons,
+    unmeasuredReasons: allReasons,
     preconditions: {
       recording: "agy-plain.json.gz",
       beforeInputHeight: baseHeight,
       beforeOffPx: before?.distFromBottom ?? null,
+      beforeDockOverlay: Boolean(before?.dockOverlay),
+      beforeScrollCollapse: before?.scrollCollapse ?? "",
+      beforeComposerFocused: Boolean(before?.composerFocused),
+      beforeHasBlockingPopup: Boolean(before?.hasBlockingPopup),
       sampledFrames: sampled.heights.length,
       finalVisibleAnswerChars,
       expectedVisibleAnswerChars,
@@ -330,6 +340,42 @@ async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) 
     limit: { inputHeightDriftPx: limHeightDrift, gapDriftPx: limGapDrift, maxOverlapPx: limOverlap, missingInputFrames: 0 },
     summary: `AGY 流式输出期间输入框高 [${minHeight}, ${maxHeight}]px（基准 ${baseHeight}px，变化 ${heightDriftPx}px，上限 ${limHeightDrift}px），间距变化 ${gapDriftPx}px（上限 ${limGapDrift}px），末行遮挡 ${maxOverlapPx}px（上限 ${limOverlap}px），跟底=${autoFollowAfter}`,
     rerunCmd: RERUN_CMD,
+  });
+}
+
+/** A4：手机竖屏停在底部不碰屏幕，播放 AGY 真实录制（agy-plain.json.gz），输入框高度不变、末行间距稳定零遮挡且保持跟底。 */
+async function measureA4MobileStream({ app, fixturesDir, baseHistory, limits }) {
+  const { cdp, mock } = app;
+  const watch = await beginA4MobileStreamWatch({ cdp, limits });
+
+  const raw = loadRecording(resolveFixturePath(fixturesDir, "agy-plain"));
+  const turn = { id: "live-e22-a4", status: "inProgress", items: [] };
+  const prepared = prepareRecording(raw, {
+    threadId: MAIN_THREAD_ID,
+    turn,
+    historyIds: baseHistory.map(t => t.id),
+  });
+
+  await playPreparedRecording({
+    prepared,
+    mock,
+    cdp,
+    threadId: MAIN_THREAD_ID,
+    turn,
+    baseHistory,
+    speed: 1,
+    speedScope: "all-before-end",
+    skipPageOffset: true,
+  });
+
+  return finishA4MobileStreamWatch({
+    cdp,
+    before: watch.before,
+    reasons: watch.reasons,
+    answerIds: prepared.ids,
+    expectedAnswer: prepared.answer,
+    limits,
+    waitMs: 450,
   });
 }
 
@@ -678,23 +724,33 @@ async function measureA8MobileSideLocked({ cdp, limits }) {
   });
 }
 
-/** 手机竖屏主会话一次浏览器串联验收 A11（裁切线）、A4（AGY 真实录制流式）、A2（连续上滑收起不回弹）与 A8（手机整页侧边会话锁定）。 */
-export async function runE22Mobile({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, limits = E22_DEFAULT_LIMITS }) {
+/** 手机竖屏主会话一次浏览器串联验收 E22（A11/可选 A4/A2/A8-mobile-side），按 wantIds 复用合跑 E18③ 手机与末步 E14 手机（R35-2）。 */
+export async function runE22Mobile({ assetRoot, fixturesDir = DEFAULT_FIXTURES_DIR, limits = E22_DEFAULT_LIMITS, includeA4 = true, wantIds = null }) {
+  const wantE22 = !wantIds || wantIds.has("E22");
+  const wantE18 = Boolean(wantIds?.has("E18③"));
+  const wantE14 = Boolean(wantIds?.has("E14"));
+  const startOnE14 = !wantE22 && !wantE18 && wantE14;
+  const startOnE18 = !wantE22 && wantE18;
+  const startThread = startOnE14 ? MOBILE_E14_THREAD_ID : startOnE18 ? MOBILE_E18_THREAD_ID : MAIN_THREAD_ID;
   const baseHistory = buildHistory(20);
   const app = await openWorkspaceApp({
     assetRoot,
     history: {
       [MAIN_THREAD_ID]: baseHistory,
       [MOBILE_SIDE_THREAD_ID]: buildHistory(20, { prefix: "ms" }),
+      [MOBILE_E18_THREAD_ID]: buildHistory(12, { prefix: "me18" }),
+      [MOBILE_E14_THREAD_ID]: buildDividerHistory(),
     },
-    startThread: MAIN_THREAD_ID,
+    startThread,
     mobile: true,
     desktop: false,
     width: 390,
-    height: 844,
+    height: startOnE14 ? 4200 : 844,
     cpu: 1,
     patchState: base => {
       const patched = patchThreadBackend(MAIN_THREAD_ID, "antigravity")(base);
+      const cwd = patched.threads[MAIN_THREAD_ID]?.cwd || "E:/code/demo";
+      const nowSec = Math.floor(Date.now() / 1000);
       return {
         ...patched,
         threads: {
@@ -708,9 +764,29 @@ export async function runE22Mobile({ assetRoot, fixturesDir = DEFAULT_FIXTURES_D
             viewKind: "side",
             ephemeral: false,
             parentThreadId: MAIN_THREAD_ID,
-            cwd: patched.threads[MAIN_THREAD_ID]?.cwd || "E:/code/demo",
+            cwd,
             status: { type: "idle" },
-            updatedAt: Math.floor(Date.now() / 1000),
+            updatedAt: nowSec,
+          },
+          [MOBILE_E18_THREAD_ID]: {
+            id: MOBILE_E18_THREAD_ID,
+            title: "E18③ 手机输入区增高",
+            preview: "E18③ 手机独立空草稿主会话",
+            backend: "antigravity",
+            instanceId: "antigravity:local",
+            cwd,
+            status: { type: "idle" },
+            updatedAt: nowSec - 10,
+          },
+          [MOBILE_E14_THREAD_ID]: {
+            id: MOBILE_E14_THREAD_ID,
+            title: "E14 手机三种横线间距",
+            preview: "E14 手机独立横线主会话",
+            backend: "antigravity",
+            instanceId: "antigravity:local",
+            cwd,
+            status: { type: "idle" },
+            updatedAt: nowSec - 20,
           },
         },
       };
@@ -718,11 +794,25 @@ export async function runE22Mobile({ assetRoot, fixturesDir = DEFAULT_FIXTURES_D
   });
 
   try {
-    const a11 = await measureA11Cutline({ cdp: app.cdp, device: "手机", limits });
-    const a4 = await measureA4MobileStream({ app, fixturesDir, baseHistory, limits });
-    const a2 = await measureA2MobileCollapse({ cdp: app.cdp, limits });
-    const a8MobileSide = await measureA8MobileSideLocked({ cdp: app.cdp, limits });
-    return [a11, a4, a2, a8MobileSide];
+    const out = [];
+    if (wantE22) {
+      out.push(await measureA11Cutline({ cdp: app.cdp, device: "手机", limits }));
+      if (includeA4) {
+        out.push(await measureA4MobileStream({ app, fixturesDir, baseHistory, limits }));
+      }
+      out.push(await measureA2MobileCollapse({ cdp: app.cdp, limits }));
+      out.push(await measureA8MobileSideLocked({ cdp: app.cdp, limits }));
+    }
+    if (wantE18) {
+      if (!startOnE18) await switchThreadInApp(app.cdp, MOBILE_E18_THREAD_ID, 300);
+      out.push(await measureE18ComposerInApp({ cdp: app.cdp, device: "手机", limits }));
+    }
+    if (wantE14) {
+      // R35-2：E14 固定放该浏览器末步，切到独立 buildDividerHistory() 会话并扩高 4200px，同时保留 ≥ 1700ms 异常窗
+      if (!startOnE14) await switchThreadInApp(app.cdp, MOBILE_E14_THREAD_ID, 300);
+      out.push(await measureE14InApp({ cdp: app.cdp, device: "手机", limits, expandHeight: !startOnE14 }));
+    }
+    return out;
   } finally {
     await app.close();
   }

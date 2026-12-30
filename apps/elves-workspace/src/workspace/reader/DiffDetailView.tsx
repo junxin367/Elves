@@ -332,7 +332,8 @@ function useDiffDetailRefreshAndScroll({
       shell,
       body,
       controls,
-      isActive: () => visibleRef.current && !isSearchingRef.current && !shell.closest("[inert]"),
+      // 用户要求（UI-041）：收起后 shell 自身会置 inert=true，须只检测父级容器是否处于后台 inert，避免命中自身导致下滑无法恢复操作栏。
+      isActive: () => visibleRef.current && !isSearchingRef.current && !shell.parentElement?.closest("[inert]"),
     });
     controlsScrollRef.current = ctrl;
     return () => {

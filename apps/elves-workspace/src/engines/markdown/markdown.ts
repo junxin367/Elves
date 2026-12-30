@@ -424,6 +424,14 @@ function countStandaloneSingleStars(segment: string): number {
   return count;
 }
 
+function stepLineInlineCode(line: string, index: number, inlineLength: number | null): { readonly nextIndex: number; readonly inlineLength: number | null } {
+  if (inlineLength == null && isEscapedAt(line, index)) {
+    return { nextIndex: index, inlineLength };
+  }
+  const next = advanceInlineCode(line, index, inlineLength);
+  return { nextIndex: next.end - 1, inlineLength: next.openLength };
+}
+
 function autoCloseLineDelimiter(text: string, delim: string, initialInlineLength: number | null = null): string {
   const lineStart = text.lastIndexOf("\n") + 1;
   const line = text.slice(lineStart);
@@ -434,10 +442,9 @@ function autoCloseLineDelimiter(text: string, delim: string, initialInlineLength
   let multipleUnclosed = false;
   for (let i = 0; i < line.length; i++) {
     if (line[i] === "`") {
-      if (inlineLength == null && isEscapedAt(line, i)) continue;
-      const next = advanceInlineCode(line, i, inlineLength);
-      inlineLength = next.openLength;
-      i = next.end - 1;
+      const stepped = stepLineInlineCode(line, i, inlineLength);
+      inlineLength = stepped.inlineLength;
+      i = stepped.nextIndex;
       continue;
     }
     if (inlineLength != null) continue;
@@ -513,7 +520,14 @@ function autoCloseLineDelimiter(text: string, delim: string, initialInlineLength
     singleStarCount % 2 === 1;
   // 若尾段内部存在未闭合的独立单 *（如“这里有 **ptr 和 *r”）且非末尾半星，禁止强行补 ** 以防错配出 *<em>...</em>*。
   if (delim === "**" && !canMergeHalfStar && singleStarCount % 2 === 1) return text;
-  const suffix = canMergeHalfStar ? "*" : delim;
+  const canMergeHalfTilde =
+    delim === "~~" &&
+    trimmed.length >= 2 &&
+    trimmed.endsWith("~") &&
+    (!trimmed.endsWith("~~") || isEscapedAt(trimmed, trimmed.length - 2)) &&
+    !/\s/u.test(trimmed[trimmed.length - 2] || "") &&
+    !isEscapedAt(trimmed, trimmed.length - 1);
+  const suffix = canMergeHalfStar ? "*" : canMergeHalfTilde ? "~" : delim;
   return `${trimmed}${suffix}${text.slice(trimmed.length)}`;
 }
 
@@ -671,6 +685,106 @@ function trimTrailingMarkerOnlyLine(text: string): string {
   return STREAM_TRAILING_MARKER_ONLY_LINE_RE.test(line) ? text.slice(0, lineStart) : text;
 }
 
+function countUnescapedDelimiterOutsideCode(segment: string, delim: "**" | "~~"): number {
+  let inlineLength: number | null = null;
+  let count = 0;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (ch === "`") {
+      const stepped = stepLineInlineCode(segment, i, inlineLength);
+      inlineLength = stepped.inlineLength;
+      i = stepped.nextIndex;
+      continue;
+    }
+    if (inlineLength != null) continue;
+    if (segment.startsWith(delim, i) && !isEscapedAt(segment, i)) {
+      count += 1;
+      i += delim.length - 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * UI-043：裁剪表格行末尾未转义管道符后的纯强调/删除线定界符（如 `| **`、`| **L1** | **`、`| L1 | ~~`），
+ * 必须在 `autoCloseLineDelimiter` 与 `completeStreamingTableHead` 之前执行：
+ * - 防止误裁 `autoCloseLineDelimiter` 刚补齐的闭合符或原文已闭合的 `**注意：**`（标点/空格后裁剪分支按非代码定界符奇数配对判定）；
+ * - 防止表头首格 `| **` 先补分隔行逃逸导致单元格闪现裸 `**`；
+ * - 裁后仅剩 `^ *\|\s*$` 时整行暂隐，且忽略行内代码内部与转义竖线 `\|`。
+ */
+function trimTrailingTableCellDelimiter(text: string): string {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  const above = lineAbove(text, lineStart);
+  const inTable = STREAM_TABLE_ROW_RE.test(above.line) ? STREAM_TABLE_ROW_RE.test(line) : STREAM_TABLE_HEADER_RE.test(line);
+  if (!inTable) return text;
+
+  let inlineLength: number | null = null;
+  let lastPipe = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "`") {
+      const stepped = stepLineInlineCode(line, i, inlineLength);
+      inlineLength = stepped.inlineLength;
+      i = stepped.nextIndex;
+      continue;
+    }
+    if (inlineLength != null) continue;
+    if (ch === "|" && !isEscapedAt(line, i)) lastPipe = i;
+  }
+  if (inlineLength != null || lastPipe < 0) return text;
+  const afterPipe = line.slice(lastPipe + 1);
+  if (/^[ \t]*[*~_]+[ \t]*$/u.test(afterPipe)) {
+    const trimmedLine = `${line.slice(0, lastPipe + 1)} `;
+    if (/^ *\|\s*$/u.test(trimmedLine)) return text.slice(0, lineStart);
+    return `${text.slice(0, lineStart)}${trimmedLine}`;
+  }
+  // 单元格内已有前序文字后，空白或中文标点紧跟刚起头且非代码计数为奇数（未配对）的 `**` / `~~` 时暂隐，绝不误裁偶数闭合符
+  const trailingOpenMatch = /([ \t\u3000：:（(【「『])(\*\*|~~)[ \t]*$/u.exec(afterPipe);
+  if (trailingOpenMatch) {
+    const marker = trailingOpenMatch[2] as "**" | "~~";
+    if (countUnescapedDelimiterOutsideCode(afterPipe, marker) % 2 === 1) {
+      const cutLen = trailingOpenMatch[0].length - trailingOpenMatch[1]!.length;
+      return text.slice(0, text.length - cutLen);
+    }
+  }
+  return text;
+}
+
+/**
+ * UI-043：检测未经 `stabilizeStreamingMarkdown` 补反引号的原始尾部片段是否在最后一行存在未闭合行内反引号；
+ * 若存在且会被 `closeStreamingInlineCode` 临时补齐，则返回其 CommonMark 归一化代码文本，
+ * 供渲染器仅对这一个活跃尾 `codespan` 挂起隐式文件链接升级，消除 `.js -> .jso -> .json` 的 `<code> <-> <a>` 乒乓。
+ */
+export function extractUnclosedTailInlineCode(rawText: unknown): string | null {
+  const source = stripGoalSentinelForDisplay(rawText, { streaming: true });
+  if (!source) return null;
+  const cleaned = source.replace(STREAM_INCOMPLETE_CITATION_RE, "");
+  if (!cleaned) return null;
+  const state = scanCodeState(cleaned);
+  if (state.openFence != null || state.inlineLength == null || state.lastLineInitialInlineLength != null) return null;
+  if (state.inlineOpenAt < 0 || isIndentedCodeTail(cleaned)) return null;
+
+  // 若未闭合反引号之前存在未闭合链接 `[`，trimUnclosedLinkTail 会把整个尾段裁掉，此时不应挂起前序已闭合的 codespan
+  const prefixBeforeOpen = cleaned.slice(0, state.inlineOpenAt);
+  if (trimUnclosedLinkTail(prefixBeforeOpen, state.lastLineInitialInlineLength).length < state.inlineOpenAt) {
+    return null;
+  }
+
+  const trimmed = trimTrailingIncompletePathLineSuffix(cleaned);
+  const body = trimmed.slice(state.inlineOpenAt + state.inlineLength);
+  if (!body.trim()) return null;
+  if (state.inlineLength === 1 && /^\s/u.test(body)) return null;
+  const closing = body.length - body.replace(/`+$/u, "").length;
+  if (closing > state.inlineLength) return null;
+
+  let codeText = closing > 0 ? body.slice(0, body.length - closing) : body;
+  if (codeText.length >= 2 && codeText.startsWith(" ") && codeText.endsWith(" ") && /[^ ]/u.test(codeText)) {
+    codeText = codeText.slice(1, -1);
+  }
+  return codeText || null;
+}
+
 export function stabilizeStreamingMarkdown(text: unknown): string {
   const source = stripGoalSentinelForDisplay(text, { streaming: true });
   if (!source) return "";
@@ -685,6 +799,7 @@ export function stabilizeStreamingMarkdown(text: unknown): string {
   if (out.includes("![")) out = out.replace(STREAM_TRAILING_IMAGE_RE, (_m, lead: string) => lead);
   out = trimUnclosedLinkTail(out, state.lastLineInitialInlineLength);
   out = trimTrailingIncompletePathLineSuffix(out);
+  out = trimTrailingTableCellDelimiter(out);
   out = autoCloseLineDelimiter(out, "**", state.lastLineInitialInlineLength);
   out = autoCloseLineDelimiter(out, "~~", state.lastLineInitialInlineLength);
   out = completeStreamingTableHead(out);
@@ -1661,6 +1776,34 @@ function resolveLocalFileLinkReference(link: Element | null, rawPath: string | u
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
 
+const LINEAR_SVG_NS = "http://www.w3.org/2000/svg";
+const LINEAR_SVG_ATTRS: ReadonlyArray<readonly [string, string]> = [
+  ["viewBox", "0 0 24 24"],
+  ["width", "1em"],
+  ["height", "1em"],
+  ["fill", "none"],
+  ["stroke", "currentColor"],
+  ["stroke-width", "1.6"],
+  ["stroke-linecap", "round"],
+  ["stroke-linejoin", "round"],
+];
+
+/** 构造统一 24×24、1.6 线宽的 1em 线性 SVG 节点，供文件引用图标与嵌套代码块换行按钮图标共享复用。 */
+export function createLinearSvgElement(paths: readonly string[], ariaHidden = false): SVGSVGElement | null {
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") return null;
+  const svg = document.createElementNS(LINEAR_SVG_NS, "svg");
+  for (const [name, value] of LINEAR_SVG_ATTRS) {
+    svg.setAttribute(name, value);
+  }
+  if (ariaHidden) svg.setAttribute("aria-hidden", "true");
+  for (const d of paths) {
+    const pathEl = document.createElementNS(LINEAR_SVG_NS, "path");
+    pathEl.setAttribute("d", d);
+    svg.appendChild(pathEl);
+  }
+  return svg;
+}
+
 function createLocalFileDocumentIcon(): HTMLSpanElement | null {
   if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
   const node = document.createElement("span");
@@ -1668,23 +1811,8 @@ function createLocalFileDocumentIcon(): HTMLSpanElement | null {
   node.className = "ui-icon";
   node.setAttribute("aria-hidden", "true");
   node.dataset.icon = "document";
-  const svgNS = "http://www.w3.org/2000/svg";
-  if (typeof document.createElementNS === "function" && typeof node.appendChild === "function") {
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("width", "1em");
-    svg.setAttribute("height", "1em");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.6");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    const outline = document.createElementNS(svgNS, "path");
-    outline.setAttribute("d", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z");
-    const fold = document.createElementNS(svgNS, "path");
-    fold.setAttribute("d", "M14 2v6h6");
-    svg.appendChild(outline);
-    svg.appendChild(fold);
+  const svg = createLinearSvgElement(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z", "M14 2v6h6"]);
+  if (svg && typeof node.appendChild === "function") {
     node.appendChild(svg);
   } else {
     node.innerHTML =

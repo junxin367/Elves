@@ -1087,6 +1087,24 @@ function isPureAtomSpan(doc, start, end) {
   return atomCount > 0 && !hasNonAtomInline;
 }
 
+function isDomSelectionBackward(domSel, range, view) {
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = domSel;
+  if (anchorNode === focusNode) return anchorOffset > focusOffset;
+  if (anchorNode === range.endContainer && anchorOffset === range.endOffset && focusNode === range.startContainer && focusOffset === range.startOffset) {
+    return true;
+  }
+  if (anchorNode === range.startContainer && anchorOffset === range.startOffset && focusNode === range.endContainer && focusOffset === range.endOffset) {
+    return false;
+  }
+  if (typeof anchorNode.compareDocumentPosition === "function") {
+    const pos = anchorNode.compareDocumentPosition(focusNode);
+    // R36-3：仅当节点无 DISCONNECTED(1) / CONTAINS(8) / CONTAINED_BY(16)（即 (pos & 25) === 0）时才用位 2 判前后；
+    // 父子关系（如 <p>.compareDocumentPosition(textChild) === 20）落入 resolveDomPointToPmPos 精确比较。
+    if ((pos & 25) === 0) return Boolean(pos & 2);
+  }
+  return resolveDomPointToPmPos(view, anchorNode, anchorOffset, "collapsed") > resolveDomPointToPmPos(view, focusNode, focusOffset, "collapsed");
+}
+
 export function syncDomSelectionToView(view, prompt) {
   if (!view || view.isDestroyed || view.composing || typeof window === "undefined") return;
   const ctrl = getPromptPmView(prompt);
@@ -1104,18 +1122,33 @@ export function syncDomSelectionToView(view, prompt) {
     if (!cur.empty && range.collapsed && isPureAtomSpan(doc, cur.from, cur.to)) {
       return;
     }
-    const rawA = resolveDomPointToPmPos(view, range.startContainer, range.startOffset, range.collapsed ? "collapsed" : "start");
-    const rawB = range.collapsed ? rawA : resolveDomPointToPmPos(view, range.endContainer, range.endOffset, "end");
+    // 用户要求（UI-042①）：主/侧编辑区支持连续 Shift+ArrowLeft/Right 双向扩缩选（含跨原子芯片）。
+    // DOM Range 恒为正序，必须优先按 domSel.anchorNode/focusNode 保留真实选区方向并用 anchor/head 守卫同步，
+    // 防止 selectionchange 把反向选区翻回正向；无 anchorNode 的测试 mock 回退 getRangeAt(0)。
+    const hasDirectedDom = domSel.anchorNode != null && domSel.focusNode != null && prompt.contains(domSel.anchorNode) && prompt.contains(domSel.focusNode);
+    const isBackward = !range.collapsed && hasDirectedDom && isDomSelectionBackward(domSel, range, view);
+    const startContainer = hasDirectedDom ? (isBackward ? domSel.focusNode : domSel.anchorNode) : range.startContainer;
+    const startOffset = hasDirectedDom ? (isBackward ? domSel.focusOffset : domSel.anchorOffset) : range.startOffset;
+    const endContainer = hasDirectedDom ? (isBackward ? domSel.anchorNode : domSel.focusNode) : range.endContainer;
+    const endOffset = hasDirectedDom ? (isBackward ? domSel.anchorOffset : domSel.focusOffset) : range.endOffset;
+    const rawA = resolveDomPointToPmPos(view, startContainer, startOffset, range.collapsed ? "collapsed" : "start");
+    const rawB = range.collapsed ? rawA : resolveDomPointToPmPos(view, endContainer, endOffset, "end");
     const lo = Math.min(rawA, rawB);
     const hi = Math.max(rawA, rawB);
     let from = clampInlinePos(doc, lo, 1);
     let to = lo === hi ? from : Math.max(from, clampInlinePos(doc, hi, -1));
     if (!cur.empty && !range.collapsed) {
-      if (cur.from < from && isPureAtomSpan(doc, cur.from, from)) from = cur.from;
-      if (cur.to > to && isPureAtomSpan(doc, to, cur.to)) to = cur.to;
+      // 仅保护非活动 anchor 端与 Ctrl+A 全选首尾原子，避免反向 Shift+Right 或正向 Shift+Left 跨芯片缩选时被强行拉回；
+      // R36-3：focusNode 落在文本节点时允许 Ctrl+A 后 Shift+ArrowLeft 缩选吐出末尾无 leafText 原子芯片，同时兼容无 focusNode 的复制 mock。
+      const curIsFullDocSelection = cur.from <= 1 && cur.to >= doc.content.size - 1;
+      const focusInText = hasDirectedDom && domSel.focusNode?.nodeType === 3;
+      if (!isBackward && cur.from < from && isPureAtomSpan(doc, cur.from, from)) from = cur.from;
+      if ((isBackward || (curIsFullDocSelection && !focusInText)) && cur.to > to && isPureAtomSpan(doc, to, cur.to)) to = cur.to;
     }
-    const nextSel = TextSelection.create(doc, from, to);
-    if (cur.from !== nextSel.from || cur.to !== nextSel.to) {
+    const anchorPos = isBackward ? to : from;
+    const headPos = isBackward ? from : to;
+    const nextSel = TextSelection.create(doc, anchorPos, headPos);
+    if (cur.anchor !== nextSel.anchor || cur.head !== nextSel.head) {
       view.updateState(view.state.apply(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")));
     }
   } catch {}

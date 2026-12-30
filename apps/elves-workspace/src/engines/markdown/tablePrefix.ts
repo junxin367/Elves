@@ -19,6 +19,7 @@ export interface TablePrefixCheckpoint {
   readonly committedEndOffset: number;
   readonly committedRows: readonly TableRowBlock[];
   readonly activeRow: TableRowBlock | null;
+  readonly activeRowDeferredText?: string | null;
 }
 
 export interface TablePrefixAdvanceResult {
@@ -69,7 +70,8 @@ function isStrictPipeTableBodyLine(line: string): boolean {
 
 /**
  * 尝试在 boundaryOffset 处初始化顶层严格 GFM 管道表检查点：
- * - 表头行与分隔行均必须无缩进且以 `|` 开头，分隔行必须已收到 `\n`；
+ * - 表头行与分隔行均必须无缩进且以 `|` 开头；UI-043 允许接受末尾无 `\n` 的合成预补全分隔行以实现首字直出 TableBlockView 零换壳，
+ *   调用方须仅在原始文本已包含真实分隔行 `\n` 时持久锁存检查点；
  * - 交给 marked 完整校验一次（确保表头列数、对齐与全部扩展 100% 一致）。
  */
 export function tryCreateTablePrefixCheckpoint(
@@ -105,9 +107,9 @@ export function tryCreateTablePrefixCheckpoint(
   }
 
   const delimStart = firstNl + 1;
+  if (delimStart >= sourceText.length) return { checkpoint: null, lexedChars: 0 };
   const secondNl = sourceText.indexOf("\n", delimStart);
-  if (secondNl < 0) return { checkpoint: null, lexedChars: 0 };
-  const delimLine = sourceText.slice(delimStart, secondNl);
+  const delimLine = secondNl >= 0 ? sourceText.slice(delimStart, secondNl) : sourceText.slice(delimStart);
   if (!delimLine.startsWith("|") || !delimLine.includes("-") || delimLine.includes("<!") || delimLine.includes("\uE200")) {
     return { checkpoint: null, lexedChars: 0 };
   }
@@ -143,9 +145,10 @@ export function tryCreateTablePrefixCheckpoint(
     stubPrefix,
     theadInnerHtml: thead.theadInnerHtml,
     theadHtml: thead.theadHtml,
-    committedEndOffset: secondNl + 1,
+    committedEndOffset: secondNl >= 0 ? secondNl + 1 : sourceText.length,
     committedRows: Object.freeze([]),
     activeRow: null,
+    activeRowDeferredText: null,
   });
 
   return { checkpoint, lexedChars };
@@ -232,6 +235,7 @@ export function advanceTablePrefixCheckpoint(
   renderOptions: MarkdownRenderOptions,
   inlineQuoteSlots: InlineQuoteSlotTable | null,
   streaming: boolean,
+  activeRowDeferredText: string | null = null,
 ): TablePrefixAdvanceResult {
   let pos = checkpoint.committedEndOffset;
   let committedEndOffset = pos;
@@ -304,6 +308,7 @@ export function advanceTablePrefixCheckpoint(
   let lexedChars = 0;
   let nextCommittedRows = checkpoint.committedRows;
   if (newCompleteLines.length > 0) {
+    const committedRenderOptions = renderOptions.deferredTailCodespanText != null ? { ...renderOptions, deferredTailCodespanText: null } : renderOptions;
     const parsedNew = parseRowsViaMarked(
       newCompleteLines,
       checkpoint.committedRows.length,
@@ -311,7 +316,7 @@ export function advanceTablePrefixCheckpoint(
       checkpoint,
       renderer,
       remoteImages,
-      renderOptions,
+      committedRenderOptions,
       inlineQuoteSlots,
     );
     lexedChars += parsedNew.lexedChars;
@@ -322,11 +327,22 @@ export function advanceTablePrefixCheckpoint(
   }
 
   let nextActiveRow: TableRowBlock | null = null;
+  let nextActiveDeferredText: string | null = null;
   if (activeLine !== null) {
     const activeId = `row:${checkpoint.startOffset}:${nextCommittedRows.length}`;
-    if (checkpoint.activeRow && checkpoint.activeRow.raw === activeLine && checkpoint.activeRow.id === activeId) {
+    nextActiveDeferredText = activeRowDeferredText;
+    if (
+      checkpoint.activeRow &&
+      checkpoint.activeRow.raw === activeLine &&
+      checkpoint.activeRow.id === activeId &&
+      (checkpoint.activeRowDeferredText ?? null) === activeRowDeferredText
+    ) {
       nextActiveRow = checkpoint.activeRow;
     } else {
+      const activeRenderOptions =
+        activeRowDeferredText != null || renderOptions.deferredTailCodespanText != null
+          ? { ...renderOptions, deferredTailCodespanText: activeRowDeferredText }
+          : renderOptions;
       const parsedActive = parseRowsViaMarked(
         [activeLine],
         nextCommittedRows.length,
@@ -334,7 +350,7 @@ export function advanceTablePrefixCheckpoint(
         checkpoint,
         renderer,
         remoteImages,
-        renderOptions,
+        activeRenderOptions,
         inlineQuoteSlots,
       );
       lexedChars += parsedActive.lexedChars;
@@ -350,6 +366,7 @@ export function advanceTablePrefixCheckpoint(
     committedEndOffset,
     committedRows: nextCommittedRows,
     activeRow: nextActiveRow,
+    activeRowDeferredText: nextActiveDeferredText,
   });
 
   const endOffset = sawBlankAfterTable ? committedEndOffset : sourceText.length;

@@ -20,6 +20,7 @@ import { formatScheduledTime } from "../../../../../assets/harness/format.js";
 import { isGoalSlashPrompt, reconcileInlineQuotesForPlainEdit } from "../../../../../assets/harness/features/quotes/model.js";
 import { permissionModeKnown } from "../../../../../assets/harness/permissions.js";
 import { recoveryStorageMessage } from "../../../../../assets/harness/recovery-store.js";
+import { statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { isCodexPayloadSkill } from "../../../../../assets/harness/skill-path.js";
 import { stagedImageUrl } from "../../../../../assets/harness/local-inputs.js";
 import { classifyInlineSendFailure, resolveTypedGoalPrefix } from "../../protocol/composer/composer-rules";
@@ -5428,11 +5429,20 @@ class ComposerControllerRuntime {
     try {
       const raw = await this.deps.callJson<
         Record<string, unknown> & {
-          readonly result?: { readonly cleanupPending?: boolean; readonly message?: string; readonly forced?: boolean; readonly stopped?: boolean };
+          readonly result?: {
+            readonly cleanupPending?: boolean;
+            readonly message?: string;
+            readonly forced?: boolean;
+            readonly stopped?: boolean;
+            readonly status?: unknown;
+            readonly thread?: { readonly status?: unknown } | null;
+          };
           readonly cleanupPending?: boolean;
           readonly message?: string;
           readonly forced?: boolean;
           readonly stopped?: boolean;
+          readonly status?: unknown;
+          readonly thread?: { readonly status?: unknown } | null;
         }
       >("/api/action/stop", { threadId: id }, { idempotencyKey: createIdempotencyKey(this.deps.transport) });
       const result = raw && typeof raw === "object" && raw.result && typeof raw.result === "object" ? raw.result : raw;
@@ -5454,14 +5464,24 @@ class ComposerControllerRuntime {
                 ? "已停止"
                 : "已请求停止并清理此会话的后台终端";
         options.onNotice?.(noticeText, false);
-        if (isSameBinding() && (!options.getCurrentThreadId || options.getCurrentThreadId() === id)) {
-          // 用户要求（UI-023）：服务端明确返回 stopped=true（会话本已空闲/停止）时，立即复位前端本地活跃态与被动唤醒残留，避免重读跳过或合并时界面继续卡在停止按钮。
-          if (result?.stopped === true) {
-            const nowMs = this.deps.now();
-            const live = this.deps.liveStore.getState();
+        // 用户要求（UI-023 / UI-039）：服务端明确返回 stopped=true、forced=true 或空闲终态（status=idle）时，
+        // 同步收敛本地 slice.turns 残留 inProgress 轮次与被动唤醒，并将切片标为 stale 待后续权威重读校准，避免界面继续卡在停止按钮。
+        const confirmedIdleTerminal =
+          result?.stopped === true || result?.forced === true || statusTypeOf(result?.status) === "idle" || statusTypeOf(result?.thread?.status) === "idle";
+        if (confirmedIdleTerminal) {
+          const nowMs = this.deps.now();
+          const live = this.deps.liveStore.getState();
+          const converged = live.convergeIdleTurns(id, {
+            updatedAt: nowMs,
+            terminalStatus: result?.forced === true ? "interrupted" : "completed",
+            markStale: true,
+          });
+          if (!converged) {
             live.ingestThreadMeta(id, { passiveActiveTurnId: null, passiveStartedAtMs: null, updatedAt: nowMs });
-            live.ingestStatus(id, { status: { type: "idle" }, updatedAt: nowMs });
+            live.ingestStatus(id, { status: { type: "idle" }, syncState: "stale", updatedAt: nowMs });
           }
+        }
+        if (isSameBinding() && (!options.getCurrentThreadId || options.getCurrentThreadId() === id)) {
           await options.reloadThread?.(id).catch(() => {});
         }
       }

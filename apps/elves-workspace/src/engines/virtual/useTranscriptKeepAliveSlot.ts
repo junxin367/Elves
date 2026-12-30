@@ -166,6 +166,8 @@ export function useKeepAliveSlotActivationEffects(params: {
   readonly persistCurrentSnapshot: (targetSessionKey: string | null, el: HTMLElement | null) => void;
   readonly scrollFollowToEnd: () => void;
   readonly clearShrinkBuffer: (el: HTMLElement | null) => void;
+  readonly onDeactivateClearReactivatedRestore?: () => void;
+  readonly onReactivateRestoreDetached?: (targetSessionKey: string | null, el: HTMLElement) => void;
   readonly onReactivatedAutoFollowSync?: (autoFollow: boolean) => void;
 }): void {
   const {
@@ -179,6 +181,8 @@ export function useKeepAliveSlotActivationEffects(params: {
     persistCurrentSnapshot,
     scrollFollowToEnd,
     clearShrinkBuffer,
+    onDeactivateClearReactivatedRestore,
+    onReactivateRestoreDetached,
     onReactivatedAutoFollowSync,
   } = params;
   const wasActiveRef = useRef<boolean>(active);
@@ -195,6 +199,7 @@ export function useKeepAliveSlotActivationEffects(params: {
       // 导致的 clientHeight 往返变化（如 594→694→594）派发一次 W1 回调完成精确贴底。
       anchorExecutor.detach();
       needsReactivatedBottomPinRef.current = false;
+      onDeactivateClearReactivatedRestore?.();
       return;
     }
 
@@ -214,6 +219,8 @@ export function useKeepAliveSlotActivationEffects(params: {
           needsReactivatedBottomPinRef.current = true;
         }
       } else if (el) {
+        // R35-1：切回离底保活槽时唯一从 scrollSnapshotStore 恢复原阅读位置（跨草稿高度留白随后在同帧 dock reconciler 中复算不钳低）。
+        onReactivateRestoreDetached?.(sessionKey, el);
         anchorExecutor.syncBaseline();
       }
       return;
@@ -233,6 +240,8 @@ export function useKeepAliveSlotActivationEffects(params: {
     clearShrinkBuffer,
     controller,
     itemsCount,
+    onDeactivateClearReactivatedRestore,
+    onReactivateRestoreDetached,
     onReactivatedAutoFollowSync,
     persistCurrentSnapshot,
     scrollFollowToEnd,

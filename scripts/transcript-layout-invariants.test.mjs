@@ -1789,39 +1789,48 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
             const form = pane.querySelector("form.composer");
             const scroller = pane.querySelector('[role="log"]');
             const ctx = pane.querySelector('[data-role="composer-area"] .composer-context');
-            const goal = pane.querySelector(".goal-dock-slot");
-            const goalChild = goal?.firstElementChild;
+            // 阶段 3.6（UI-040）：已移除独立 .goal-dock-slot，主会话目标卡融合进单层 .composer-context 内。
+            const legacyGoalSlot = pane.querySelector(".goal-dock-slot");
+            const goalRegion = ctx?.querySelector('[role="region"][aria-label="会话目标"]') ?? null;
+            const goalCard = ctx?.querySelector('[data-role="goal-banner-card"]') ?? null;
+            const prevBar = goalRegion?.previousElementSibling ?? null;
             const pr = pane.getBoundingClientRect();
             const fr = form.getBoundingClientRect();
             const sStyle = getComputedStyle(scroller);
             const bodyLeft = pr.left + (parseFloat(sStyle.paddingLeft) || 18);
             const bodyRight = pr.right - (parseFloat(sStyle.paddingRight) || 18);
-            const bars = [ctx, goal].filter(Boolean).map(el => el.getBoundingClientRect());
-            const lowestBottom = Math.max(...bars.map(r => r.bottom));
-            const maxLeft = Math.max(...bars.map(r => r.left));
-            const minRight = Math.min(...bars.map(r => r.right));
-            const goalStyle = goalChild ? getComputedStyle(goalChild) : null;
+            const ctxRect = ctx ? ctx.getBoundingClientRect() : null;
+            const goalStyle = goalCard ? getComputedStyle(goalCard) : null;
             return {
               overlay: pane.dataset.dockOverlay ?? "",
               collapse: pane.dataset.scrollCollapse ?? "",
+              hasLegacyGoalSlot: Boolean(legacyGoalSlot),
+              hasGoalCardInContext: Boolean(goalCard),
               bodyLeft: Math.round(bodyLeft),
               bodyRight: Math.round(bodyRight),
-              maxLeft: Math.round(maxLeft),
-              minRight: Math.round(minRight),
-              overlapIntoCardPx: Math.round((lowestBottom - fr.top) * 10) / 10,
-              seamGapPx: ctx && goal ? Math.round((goal.getBoundingClientRect().top - ctx.getBoundingClientRect().bottom) * 10) / 10 : 0,
+              maxLeft: ctxRect ? Math.round(ctxRect.left) : 9999,
+              minRight: ctxRect ? Math.round(ctxRect.right) : 0,
+              overlapIntoCardPx: ctxRect ? Math.round((ctxRect.bottom - fr.top) * 10) / 10 : -999,
+              seamGapPx:
+                prevBar && goalRegion
+                  ? Math.round((goalRegion.getBoundingClientRect().top - prevBar.getBoundingClientRect().bottom) * 10) / 10
+                  : 0,
               goalTopRadius: goalStyle ? [goalStyle.borderTopLeftRadius, goalStyle.borderTopRightRadius] : null,
             };
           })()`);
           out.push({ label, ...geom });
           assert.equal(geom.overlay, "true", `A12 手机竖屏主会话 [${label}] 必须保持叠层`);
           assert.equal(geom.collapse, "enabled", `A12 手机竖屏主会话 [${label}] 必须保持可收放`);
+          assert.equal(geom.hasLegacyGoalSlot, false, `A12 [${label}] UI-040 后不得再渲染已移除的 .goal-dock-slot`);
+          if (label.includes("目标")) {
+            assert.equal(geom.hasGoalCardInContext, true, `A12 [${label}] 目标卡必须融合进单层 .composer-context`);
+          }
           assert.ok(geom.maxLeft <= geom.bodyLeft + 0.5, `A12 [${label}] 附属条左缘 (${geom.maxLeft}) 必须覆盖正文左缘 (${geom.bodyLeft})`);
           assert.ok(geom.minRight >= geom.bodyRight - 0.5, `A12 [${label}] 附属条右缘 (${geom.minRight}) 必须覆盖正文右缘 (${geom.bodyRight})`);
           assert.ok(geom.overlapIntoCardPx >= 4, `A12 [${label}] 附属条底边须伸入输入卡片后方 >=4px 填平圆角缝隙，实测 ${geom.overlapIntoCardPx}px`);
           if (label === "排队+定时+目标") {
-            assert.ok(geom.seamGapPx <= 1, `A12 排队条与目标卡之间不得留缝隙，实测 ${geom.seamGapPx}px`);
-            assert.deepEqual(geom.goalTopRadius, ["0px", "0px"], "A12 上方有排队条时目标卡上两角必须改为直角");
+            assert.ok(geom.seamGapPx <= 1, `A12 排队/定时条与单层融合目标卡之间不得留缝隙，实测 ${geom.seamGapPx}px`);
+            assert.deepEqual(geom.goalTopRadius, ["0px", "0px"], "A12 单层融合目标卡上两角必须保持直角无缝衔接");
           }
         }
         console.log(`[T1] A12-opt042-mobile-aux: ${JSON.stringify(out)}`);

@@ -257,6 +257,9 @@ function buildE2bVariantResults({ variant, fixtureName, device, metrics, frames,
       const limMidShift = variant === "E2b②" ? limits["E2b2.midShiftPx"] : null;
       const limMidStyle = variant === "E2b②" ? limits["E2b2.midStyleChanges"] : null;
       const midGap = variant === "E2b②" ? metrics.midGap : null;
+      if (metrics.endSettledHasComposerArea === false) {
+        reasons.push('缺少可见的 [data-role="composer-area"] 输入区参照，无法验证末行到输入区空白');
+      }
       if (midGap?.unmeasured) reasons.push(midGap.unmeasured);
       if (variant === "E2b②" && (typeof limMidShift !== "number" || typeof limMidStyle !== "number")) {
         reasons.push("缺少有效的上限配置 E2b2.midShiftPx / E2b2.midStyleChanges");

@@ -2000,16 +2000,18 @@ test("文件查看精简工具栏（无复制/复制路径/行号/沙盒预览/�
       ),
     "FileDetailView 须按最大行号长度并在分窗非起始段（windowNav.enabled && !windowNav.isAtStart）补偿 +1 槽宽",
   );
-  const gutterTrackEl = findAstNodes(fileView.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("session-tools-line-gutter-track"))[0];
+  const fileViewParts = parseSourceAst(path.join(READER_DIR, "ReaderContentViewsParts.tsx"));
+  const gutterTrackEl =
+    findAstNodes(fileView.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("session-tools-line-gutter-track"))[0] ??
+    findAstNodes(fileViewParts.program, n => n.type === "JSXOpeningElement" && getJsxClassTokens(n).has("session-tools-line-gutter-track"))[0];
   assert.ok(gutterTrackEl, "FileDetailView 须渲染 .session-tools-line-gutter-track 全高贯通行号背景轨");
   assert.ok(
     hasAllTokens(getJsxClassTokens(gutterTrackEl), ["border-r", "border-line", "bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"]),
     "行号列配色与右边框必须对齐 v0.1.3 基线并全高贯通",
   );
-  const lineNumberSpan = findAstNodes(
-    fileView.program,
-    n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "span" && Boolean(getJsxAttr(n, "data-file-line-number")),
-  )[0];
+  const lineNumberSpan =
+    findAstNodes(fileView.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "span" && Boolean(getJsxAttr(n, "data-file-line-number")))[0] ??
+    findAstNodes(fileViewParts.program, n => n.type === "JSXOpeningElement" && jsxNameOf(n) === "span" && Boolean(getJsxAttr(n, "data-file-line-number")))[0];
   assert.ok(lineNumberSpan && getJsxAttr(lineNumberSpan, "style"), "行号列必须绑定固定 width/flex style 避免 +9/+10 错位");
   const lineStyleObj = unwrapTsExpr(getJsxAttr(lineNumberSpan, "style").value?.expression);
   assert.ok(getObjectProp(lineStyleObj, "width") && getObjectProp(lineStyleObj, "flex"), "行号列 style 必须同时锁定 width 与 flex");
@@ -4518,6 +4520,7 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     useCallback: hooks.useCallback,
     useMemo: hooks.useMemo,
     useEffect: hooks.useEffect,
+    useLayoutEffect: hooks.useEffect,
     formatByteSize: formatMod.formatByteSize,
     formatMediaTime: formatMod.formatMediaTime,
     formatDiffLineRangeLabel: (start, end) => (start === end ? `L${start}` : `L${start}-L${end}`),
@@ -9364,4 +9367,617 @@ test("阶段 1 返工 F10：侧边会话与子智能体滑开期间即发起读�
   assert.match(extSrc, /deferContentMount\??\s*:\s*boolean/, "SessionSlotView 与 ReaderSessionSlotContext 须透传 deferContentMount");
   assert.match(sideSrc, /if\s*\(deferContentMount\)\s*\{\s*return null;/, "SideSessionView 滑开预取期发起请求后须跳过正文挂载");
   assert.match(subSrc, /if\s*\(deferContentMount\)\s*\{\s*return null;/, "SubagentSessionView 滑开预取期发起请求后须跳过正文挂载");
+});
+
+async function createSideHooksHarness(exportNames, extraScope = {}) {
+  const [optStateMod, catalogMod, auxMod, catalogHelpersMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerCatalogHelpers.ts"),
+  ]);
+  const harness = await createTsxHarness("SideSessionViewHooks.tsx", exportNames, {
+    resolveSkillCatalogCacheKey: catalogMod.resolveSkillCatalogCacheKey,
+    resolveWorkspaceSkillsLoadParams: catalogMod.resolveWorkspaceSkillsLoadParams,
+    readNonEmptyString: value => (typeof value === "string" && value.trim() ? value.trim() : undefined),
+    buildPanePromptOptimizationViewProps: optStateMod.buildPanePromptOptimizationViewProps,
+    createPanePromptOptimizationRunner: optStateMod.createPanePromptOptimizationRunner,
+    EMPTY_SLASH_AUTOCOMPLETE_ITEMS: catalogHelpersMod.EMPTY_SLASH_AUTOCOMPLETE_ITEMS,
+    buildComposerModelCatalogMeta: catalogHelpersMod.buildComposerModelCatalogMeta,
+    buildFastModeControllerDeps: catalogHelpersMod.buildFastModeControllerDeps,
+    formatSkillCatalogLoadError: catalogHelpersMod.formatSkillCatalogLoadError,
+    isFastModeCapabilitiesEnabled: catalogHelpersMod.isFastModeCapabilitiesEnabled,
+    makeSkillCatalogUiState: catalogHelpersMod.makeSkillCatalogUiState,
+    mapSkillCatalogEntriesToSlashItems: catalogHelpersMod.mapSkillCatalogEntriesToSlashItems,
+    peekInstanceModelCatalog: catalogHelpersMod.peekInstanceModelCatalog,
+    peekMappedSkillCatalogItems: catalogHelpersMod.peekMappedSkillCatalogItems,
+    resolveSideSkillsScope: catalogHelpersMod.resolveSideSkillsScope,
+    runInstanceFastCatalogLoad: catalogHelpersMod.runInstanceFastCatalogLoad,
+    runSideSkillsLoad: catalogHelpersMod.runSideSkillsLoad,
+    subscribeInstanceModelCatalog: catalogHelpersMod.subscribeInstanceModelCatalog,
+    subscribeSkillCatalogScopeUpdates: catalogHelpersMod.subscribeSkillCatalogScopeUpdates,
+    mapSkillCatalogToSlashItems: auxMod.mapSkillCatalogToSlashItems,
+    createFastModeController: auxMod.createFastModeController,
+    resolveComposerFastModeView: auxMod.resolveComposerFastModeView,
+    resolveScopedThreadFastOverride: auxMod.resolveScopedThreadFastOverride,
+    coreStateStore: { subscribe: () => () => {} },
+    getNativeConnectionVersion: () => 0,
+    workspaceStores: {},
+    useReceiptStore: () => null,
+    buildReceiptTargetKey: () => "",
+    buildReceiptTargetViewSlice: () => undefined,
+    isReceiptSending: () => false,
+    sideReceiptOwnerKey: id => `side:${id}`,
+    resolveThreadCompactionControlState: () => ({}),
+    areDraftContentsEqual: () => false,
+    canRestoreFailedRecovery: () => false,
+    isComposerDraftEmpty: () => true,
+    isMatchingSubmittedPendingDraft: () => false,
+    buildSideSessionMetricsInput: () => null,
+    createSessionMetricsController: () => ({ sync() {}, dispose() {} }),
+    formatPromptOptimizationAppliedNotice: () => "",
+    formatPromptOptimizationFailureNotice: () => "",
+    isPromptOptimizationThreadReadOnly: () => false,
+    useExternalOwnershipActions: () => ({}),
+    EMPTY_COMPOSER_DRAFT: { text: "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [] },
+    createSideCompactionHandlers: () => ({}),
+    projectSideCompactionState: () => ({ compacting: false, compactionState: null }),
+    ...extraScope,
+  });
+  const invokeHook = (name, params) => {
+    let out = harness.render(name, params);
+    harness.flushEffects();
+    for (let i = 0; i < 4 && harness.isDirty(); i += 1) {
+      out = harness.render(name, params);
+      harness.flushEffects();
+    }
+    return out;
+  };
+  return { harness, invokeHook };
+}
+
+test("[UI-042②③] 侧边会话 `/` Skill 目录按 (backend, instanceId, cwd) 订阅预热透传，且 `/` 提示词优化消费待优化正文不自取消", async () => {
+  const [optStateMod, autoModelMod, catalogMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts"),
+  ]);
+
+  // 1) 核对 SideSessionView.tsx 向 SideConversationPane 透传 slashItems / loadingSkills / slashErrorMessage / onRefreshAntigravityCatalog
+  const sideAst = parseSourceAst(path.join(READER_DIR, "SideSessionView.tsx"));
+  const sidePaneEl = findAstNodes(sideAst.program, n => n.type === "JSXOpeningElement" && jsxNameOfNode(n.name) === "SideConversationPane")[0];
+  assert.ok(sidePaneEl, "SideSessionView 必须渲染 SideConversationPane");
+  for (const propName of ["slashItems", "loadingSkills", "slashErrorMessage", "onRefreshAntigravityCatalog"]) {
+    assert.ok(getJsxOpeningAttr(sidePaneEl, propName), `SideSessionView 必须向 SideConversationPane 透传 ${propName}`);
+  }
+
+  // 2) 运行时验证 useSideSkillsCatalog（缓存优先、paneScope 预热、__invalidated__ 保留旧列表强刷、AGY 刷新与跨目录隔离）
+  const { harness: hooksHarness, invokeHook: invokeSkillsHook } = await createSideHooksHarness(["useSideSkillsCatalog"]);
+  assert.equal(typeof hooksHarness.exports.useSideSkillsCatalog, "function", "SideSessionViewHooks 必须导出 useSideSkillsCatalog");
+
+  const skillListeners = new Set();
+  const cachedByScope = new Map();
+  const loadCalls = [];
+  let resolveNextLoad = null;
+  let rejectNextLoad = null;
+  const mockComposer = {
+    catalog: {
+      subscribeSkillCatalog: fn => {
+        skillListeners.add(fn);
+        return () => skillListeners.delete(fn);
+      },
+      peekCachedSkillCatalog: key => cachedByScope.get(key) ?? null,
+    },
+    loadSkills: params => {
+      loadCalls.push(params);
+      return new Promise((resolve, reject) => {
+        resolveNextLoad = resolve;
+        rejectNextLoad = reject;
+      });
+    },
+  };
+
+  const baseSkillParams = {
+    composer: mockComposer,
+    authenticated: true,
+    authScope: "scope-ui042",
+    capabilities: { claudeSessions: true, antigravitySessions: true },
+    backend: "antigravity",
+    instanceId: "agy:local",
+    threadId: "side-agy-1",
+    cwd: "E:/repo-a",
+    visible: true,
+    paneOnline: true,
+    isReadOnly: false,
+    isEphemeral: true,
+    isClosed: false,
+    sideExpiredMode: null,
+    missing: false,
+    missingChecking: false,
+    rawThread: { id: "side-agy-1", instanceId: "agy:local", cwd: "E:/repo-a", ephemeral: true },
+  };
+  const renderSkillsHook = params => invokeSkillsHook("useSideSkillsCatalog", params);
+
+  // 2a) 首次冷加载进入 loadingSkills=true，回包后填充 slashItems 并关闭 loadingSkills
+  let skillView = renderSkillsHook(baseSkillParams);
+  assert.equal(skillView.loadingSkills, true, "无缓存首次冷加载时 loadingSkills 必须为 true");
+  assert.equal(loadCalls.length, 1);
+  assert.equal(loadCalls[0].paneScope, true, "侧边 Skill 预热必须标记 paneScope: true 防止主会话切项目误中止");
+  assert.equal(loadCalls[0].cwd, "E:/repo-a");
+  const initialSkills = [
+    { name: "grill-me", displayName: "Grill Me", description: "质询方案", path: "E:/repo-a/.agents/skills/grill-me/SKILL.md", backend: "antigravity" },
+  ];
+  const agyKey = catalogMod.resolveSkillCatalogCacheKey({ backend: "antigravity", instanceId: "agy:local", threadId: "side-agy-1", cwd: "E:/repo-a" });
+  cachedByScope.set(agyKey, { scopeKey: agyKey, skills: initialSkills, loadedAt: Date.now(), cwd: "E:/repo-a" });
+  resolveNextLoad({ scopeKey: agyKey, skills: initialSkills, loadedAt: Date.now(), cwd: "E:/repo-a" });
+  await Promise.resolve();
+  await Promise.resolve();
+  skillView = renderSkillsHook(baseSkillParams);
+  assert.equal(skillView.loadingSkills, false);
+  assert.equal(skillView.slashErrorMessage, "");
+  assert.equal(skillView.slashItems.length, 1);
+  assert.equal(skillView.slashItems[0].name, "grill-me");
+
+  // 2b) skills/changed 发出 __invalidated__：保留旧列表不清空，以 forceReload=true 刷新
+  for (const fn of skillListeners) fn({ scopeKey: "__invalidated__", snapshot: { scopeKey: "__invalidated__", skills: [], loadedAt: 0 }, paneScope: false });
+  skillView = renderSkillsHook(baseSkillParams);
+  assert.equal(skillView.slashItems.length, 1, "失效刷新期间必须保留旧 Skill 列表");
+  assert.equal(skillView.loadingSkills, false, "已有缓存目录的后台/失效刷新不得闪现加载态");
+  assert.equal(loadCalls.length, 2);
+  assert.equal(loadCalls[1].forceReload, true);
+  rejectNextLoad(new Error("临时刷新失败"));
+  await Promise.resolve();
+  await Promise.resolve();
+  skillView = renderSkillsHook(baseSkillParams);
+  assert.equal(skillView.slashItems.length, 1, "已有缓存目录刷新失败后必须保留上次成功列表");
+
+  // 2c) 点击刷新 Antigravity 目录回调
+  skillView.onRefreshAntigravityCatalog();
+  assert.equal(loadCalls.length, 3);
+  assert.equal(loadCalls[2].interactive, true);
+  assert.equal(loadCalls[2].forceReload, true);
+  assert.equal(loadCalls[2].paneScope, true);
+  resolveNextLoad({
+    scopeKey: agyKey,
+    skills: [...initialSkills, { name: "plan", description: "制定计划", path: "E:/repo-a/.agents/skills/plan/SKILL.md", backend: "antigravity" }],
+    loadedAt: Date.now(),
+    cwd: "E:/repo-a",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  skillView = renderSkillsHook(baseSkillParams);
+  assert.equal(skillView.slashItems.length, 2);
+
+  // 2d) 切换到另一目录/实例时严格隔离，不泄漏上一目录列表
+  const otherParams = {
+    ...baseSkillParams,
+    threadId: "side-agy-2",
+    cwd: "E:/repo-b",
+    rawThread: { id: "side-agy-2", instanceId: "agy:local", cwd: "E:/repo-b", ephemeral: true },
+  };
+  skillView = renderSkillsHook(otherParams);
+  assert.equal(skillView.slashItems.length, 0, "切换目录后不得残留旧目录 Skill");
+  resolveNextLoad({ scopeKey: "other", skills: [], loadedAt: Date.now(), cwd: "E:/repo-b" });
+  await Promise.resolve();
+  hooksHarness.unmount();
+
+  // 3) 运行时验证侧边 `/` 提示词优化消费 PendingSlashPromptOptimizationText 且不自取消，结案后保留恢复原提示词态
+  optStateMod.clearPromptOptimizations({ notifyServer: false });
+  autoModelMod.setPendingSlashPromptOptimizationText(null);
+  const optRequests = [];
+  const cancelCalls = [];
+  const savedDrafts = [];
+  const notices = [];
+  let resolveOpt = null;
+  let sideDraft = { text: "帮我优化这段话 /optimize", skills: [], fileMentions: [], inlineQuotes: [] };
+
+  const { harness: optHarness, invokeHook: invokeOptHook } = await createSideHooksHarness(["useSidePromptOptimization"]);
+
+  const makeOptCtx = () => ({
+    paneKind: "side",
+    paneId: "side-pane-ui042",
+    ownerScope: "scope-ui042",
+    deviceId: "dev-ui042",
+    draftKey: "side-opt-1",
+    supported: true,
+    settingsSupported: true,
+    readOnly: false,
+    blocked: false,
+    visible: true,
+    draft: sideDraft,
+    applyDraft: next => {
+      // 故意不在此处同步重渲染 React，模拟真实 React 异步批处理：验证 useSidePromptOptimization 内部已同步刷新 ctxRef.current.draft
+      sideDraft = { ...sideDraft, text: next.text, skills: next.skills, fileMentions: next.fileMentions, inlineQuotes: next.inlineQuotes };
+    },
+    loadDraft: async () => sideDraft,
+    saveDraft: async (_tid, next) => {
+      savedDrafts.push(next.text);
+    },
+    optimizePrompt: params => {
+      optRequests.push(params);
+      return new Promise(resolve => {
+        resolveOpt = resolve;
+      });
+    },
+    cancelPromptOptimization: async id => {
+      cancelCalls.push(id);
+    },
+    showNotice: (msg, isErr) => notices.push({ msg, isErr }),
+  });
+
+  const renderOptHook = () => invokeOptHook("useSidePromptOptimization", makeOptCtx());
+
+  // 3a) 仅输入 `/optimize` 移除后为空：应提示先输入，不得发起优化请求
+  sideDraft = { text: "/optimize", skills: [], fileMentions: [], inlineQuotes: [] };
+  let optView = renderOptHook();
+  autoModelMod.setPendingSlashPromptOptimizationText("");
+  optView.onTriggerPromptOptimization();
+  await Promise.resolve();
+  assert.equal(optRequests.length, 0, "移除 /optimize 后正文为空不得发送优化请求");
+  assert.ok(
+    notices.some(n => n.msg.includes("请先输入需要优化的提示词")),
+    "空正文应提示先输入需要优化的提示词",
+  );
+
+  // 3b) 正文含 `/optimize`：消费待优化正文，触发后下一帧 draft 提交为移除后的文本不得自取消
+  sideDraft = { text: "帮我优化这段话 /optimize", skills: [], fileMentions: [], inlineQuotes: [] };
+  optView = renderOptHook();
+  autoModelMod.setPendingSlashPromptOptimizationText("帮我优化这段话");
+  optView.onTriggerPromptOptimization();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(optRequests.length, 1, "应立即发起提示词优化请求");
+  assert.equal(optRequests[0].input, "帮我优化这段话", "发送到服务端的正文必须已移除 /optimize");
+  assert.equal(savedDrafts.at(-1), "帮我优化这段话", "落盘草稿必须为移除 /optimize 后的正文");
+  assert.equal(cancelCalls.length, 0, "同帧不得误触发自取消");
+
+  // 模拟下一帧 React 提交新 draft（已移除 /optimize），触发 syncView()
+  sideDraft = { ...sideDraft, text: "帮我优化这段话" };
+  optView = renderOptHook();
+  assert.equal(cancelCalls.length, 0, "下一帧 syncView 不得因旧签名残留误取消在途优化");
+  assert.equal(optView.promptOptimization.status, "loading", "在途优化状态必须保持 loading");
+
+  // 3c) 优化完成：applyDraft 同步刷新 ctxRef.current.draft，在 React 重渲染前 notifyHosts 不得误判改稿清空 applied/canUndo 态
+  resolveOpt({ status: "completed", text: "请优化这段话并补充示例", totalTokens: 36 });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(sideDraft.text, "请优化这段话并补充示例");
+  optView = renderOptHook();
+  assert.equal(optView.promptOptimization.status, "applied", "优化完成后必须保留 applied 态");
+  assert.equal(optView.promptOptimization.canUndo, true, "优化完成后必须保留可恢复原提示词态");
+
+  optHarness.unmount();
+  optStateMod.clearPromptOptimizations({ notifyServer: false });
+  autoModelMod.setPendingSlashPromptOptimizationText(null);
+});
+
+test("[UI-017] 侧边会话接入 fastMode 与 onToggleFastMode：Codex GPT 模型可切换、失败核对重载、非 Codex 或不支持模型隐藏", async () => {
+  // 1) 核对 SideSessionView.tsx 向 SideConversationPane 透传 fastMode 与 onToggleFastMode
+  const sideAst = parseSourceAst(path.join(READER_DIR, "SideSessionView.tsx"));
+  const sidePaneEl = findAstNodes(sideAst.program, n => n.type === "JSXOpeningElement" && jsxNameOfNode(n.name) === "SideConversationPane")[0];
+  assert.ok(sidePaneEl, "SideSessionView 必须渲染 SideConversationPane");
+  for (const propName of ["fastMode", "onToggleFastMode"]) {
+    assert.ok(getJsxOpeningAttr(sidePaneEl, propName), `SideSessionView 必须向 SideConversationPane 透传 ${propName}`);
+  }
+
+  // 2) 运行时验证 useSideFastMode
+  const ingestedMeta = [];
+  let mockNativeConnectionVersion = 0;
+  const connListeners = new Set();
+  const { harness: fastHarness, invokeHook: invokeFastHook } = await createSideHooksHarness(["useSideFastMode"], {
+    coreStateStore: {
+      subscribe: fn => {
+        connListeners.add(fn);
+        return () => connListeners.delete(fn);
+      },
+    },
+    getNativeConnectionVersion: () => mockNativeConnectionVersion,
+    workspaceStores: {
+      threadLive: {
+        getState: () => ({
+          ingestThreadMeta: (tid, patch) => ingestedMeta.push({ tid, patch }),
+        }),
+      },
+    },
+  });
+  assert.equal(typeof fastHarness.exports.useSideFastMode, "function", "SideSessionViewHooks 必须导出 useSideFastMode");
+
+  const gptModels = [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4", supportsFastMode: true }];
+  const makeCodexSnap = (overrides = {}) => ({
+    instanceId: "codex:local",
+    backend: "codex",
+    models: gptModels,
+    defaultModel: "gpt-5.4",
+    defaultReasoningEffort: "medium",
+    ultraReasoningEnabled: true,
+    fastModeAvailability: { available: true, reason: "" },
+    fastModelAliases: null,
+    loadedAt: Date.now(),
+    ...overrides,
+  });
+  let cachedSnap = makeCodexSnap();
+  const modelListeners = new Set();
+  const loadModelsCalls = [];
+  const setFastCalls = [];
+  const reloadThreadCalls = [];
+  const notices = [];
+  let resolveSetFast = null;
+  let rejectSetFast = null;
+  let resolveLoadModels = null;
+
+  const mockComposer = {
+    catalog: {
+      peekCachedModels: () => cachedSnap,
+      subscribeModelHydrated: () => () => {},
+    },
+    subscribeModelCatalog: fn => {
+      modelListeners.add(fn);
+      return () => modelListeners.delete(fn);
+    },
+    getModelLoadError: () => "",
+    loadModels: params => {
+      loadModelsCalls.push(params);
+      return new Promise(resolve => {
+        resolveLoadModels = resolve;
+      });
+    },
+    setFastMode: (tid, enabled, extra) => {
+      setFastCalls.push({ tid, enabled, extra });
+      return new Promise((resolve, reject) => {
+        resolveSetFast = resolve;
+        rejectSetFast = reject;
+      });
+    },
+  };
+
+  const baseParams = {
+    composer: mockComposer,
+    authScope: "scope-ui017",
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    instanceId: "codex:local",
+    threadId: "side-codex-1",
+    selectedModelId: "gpt-5.4",
+    models: gptModels,
+    threadFastMode: false,
+    visible: true,
+    connected: true,
+    readOnly: false,
+    busySending: false,
+    hasPendingReceipt: false,
+    onReloadThread: async tid => {
+      reloadThreadCalls.push(tid);
+    },
+    onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+  };
+
+  // 2a) Codex GPT 模型就绪态：可见、未开启、可切换，提交中置 saving/loading/disabled，成功后写回状态与 threadLiveStore
+  let view = invokeFastHook("useSideFastMode", baseParams);
+  assert.ok(view.fastMode, "Codex GPT 侧边会话必须展示 Fast 开关");
+  assert.equal(view.fastMode.visible, true);
+  assert.equal(view.fastMode.enabled, false);
+  assert.equal(view.fastMode.disabled, false);
+
+  view.onToggleFastMode(true);
+  assert.equal(setFastCalls.length, 1);
+  assert.deepEqual(setFastCalls[0], {
+    tid: "side-codex-1",
+    enabled: true,
+    extra: { backend: "codex", instanceId: "codex:local", model: "gpt-5.4", enabled: true },
+  });
+  view = invokeFastHook("useSideFastMode", baseParams);
+  assert.equal(view.fastMode.saving, true, "写入期间 fastMode.saving 必须为 true");
+  assert.equal(view.fastMode.disabled, true, "写入期间按钮必须禁用防连点");
+
+  resolveSetFast({ threadId: "side-codex-1", model: "gpt-5.4", supported: true, enabled: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  view = invokeFastHook("useSideFastMode", baseParams);
+  assert.equal(view.fastMode.enabled, true, "保存成功后侧边 Fast 状态必须切换为开启");
+  assert.equal(view.fastMode.saving, false);
+  assert.equal(view.fastMode.disabled, false);
+  assert.deepEqual(ingestedMeta.at(-1), { tid: "side-codex-1", patch: { fastMode: true } });
+
+  // 2b) 切换失败：提示错误原因，强刷模型目录并重载当前侧边会话，不假切状态
+  view.onToggleFastMode(false);
+  rejectSetFast(new Error("当前账号不支持 Fast"));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  view = invokeFastHook("useSideFastMode", baseParams);
+  assert.equal(view.fastMode.enabled, true, "切换失败后不得假切换为关闭");
+  assert.ok(notices.some(n => n.isErr && n.msg.includes("当前账号不支持 Fast")));
+  assert.equal(
+    loadModelsCalls.some(c => c.forceReload === true),
+    true,
+    "切换失败后须强刷模型目录",
+  );
+  assert.deepEqual(reloadThreadCalls, ["side-codex-1"], "切换失败后须重载当前侧边会话");
+  resolveLoadModels?.(cachedSnap);
+  await Promise.resolve();
+
+  // 2c) 目录声明不可用时：已开启态仍允许关闭（canDisable），未开启态禁用并展示原因且点击不发请求
+  cachedSnap = { ...cachedSnap, fastModeAvailability: { available: false, reason: "仅限受支持订阅账号" } };
+  for (const fn of modelListeners) fn("codex:local", false);
+  view = invokeFastHook("useSideFastMode", baseParams);
+  assert.equal(view.fastMode.disabled, false, "Fast 已开启但账号不可用时仍应允许点击关闭");
+  assert.ok(view.fastMode.reason.includes("仅限受支持订阅账号"));
+  const unavailOffView = invokeFastHook("useSideFastMode", { ...baseParams, threadId: "side-codex-unavail", threadFastMode: false });
+  assert.equal(unavailOffView.fastMode.disabled, true, "未开启且目录不可用时按钮必须禁用");
+  assert.ok(unavailOffView.fastMode.reason.includes("仅限受支持订阅账号"));
+  const beforeCount = setFastCalls.length;
+  unavailOffView.onToggleFastMode(true);
+  assert.equal(setFastCalls.length, beforeCount, "不可用禁用态点击不得发出 setFastMode");
+
+  // 2d) 非 Codex 或不支持模型隐藏 Fast
+  const claudeView = invokeFastHook("useSideFastMode", { ...baseParams, backend: "claude", instanceId: "claude:local" });
+  assert.equal(claudeView.fastMode, null, "Claude 侧边会话必须隐藏 Fast");
+
+  // 2e) 冷缓存（peekCachedModels 为 null）时触发 loadModels 补拉并水合
+  cachedSnap = null;
+  const coldLoadStart = loadModelsCalls.length;
+  const coldParams = { ...baseParams, threadId: "side-codex-2", threadFastMode: false };
+  view = invokeFastHook("useSideFastMode", coldParams);
+  assert.equal(loadModelsCalls.length, coldLoadStart + 1, "侧边 Codex 冷缓存须主动拉取模型目录以确定 Fast 可用性");
+  assert.equal(view.fastMode.loading, true);
+  const loadedSnap = makeCodexSnap();
+  cachedSnap = loadedSnap;
+  resolveLoadModels(loadedSnap);
+  await Promise.resolve();
+  await Promise.resolve();
+  view = invokeFastHook("useSideFastMode", coldParams);
+  assert.equal(view.fastMode.loading, false);
+  assert.equal(view.fastMode.disabled, false);
+
+  // 2f) 验收回归（C-P6）：连接重连后 nativeConnectionVersion > 0 且快照带新连接代次 fastModeOwner 时，侧边 Fast 不得因硬编码 0 卡死加载态
+  mockNativeConnectionVersion = 3;
+  cachedSnap = makeCodexSnap({
+    fastModeOwner: JSON.stringify(["scope-ui017", "codex:local", 3]),
+  });
+  for (const fn of connListeners) fn();
+  for (const fn of modelListeners) fn("codex:local", false);
+  view = invokeFastHook("useSideFastMode", baseParams);
+  assert.equal(view.fastMode.loading, false, "C-P6：连接重连代次非 0 且快照 owner 匹配时，不得卡在加载禁用态");
+  assert.equal(view.fastMode.disabled, false, "C-P6：连接重连代次匹配时侧边 Fast 必须可点击");
+
+  fastHarness.unmount();
+});
+
+test("[UI-041 / UI-009] MD/Diff 顶栏父级 inert 检查防自锁，目录标签页透传右键/菜单键/长按菜单且排除上级目录", async () => {
+  // 1) 核对 ReaderContentViews / DiffDetailView 使用 !shell.parentElement?.closest("[inert]")，不得命中自身 inert
+  const contentSrc = readFileSync(path.join(READER_DIR, "ReaderContentViews.tsx"), "utf8");
+  const diffSrc = readFileSync(path.join(READER_DIR, "DiffDetailView.tsx"), "utf8");
+  assert.match(contentSrc, /!shell\.parentElement\?\.closest\("\[inert\]"\)/);
+  assert.doesNotMatch(contentSrc, /!shell\.closest\("\[inert\]"\)/);
+  assert.match(diffSrc, /!shell\.parentElement\?\.closest\("\[inert\]"\)/);
+  assert.doesNotMatch(diffSrc, /!shell\.closest\("\[inert\]"\)/);
+
+  // 2) 核对 ReaderTabContentDispatcher -> FileDetailView -> DirectoryPreviewBody 全链路透传右键与预取回调
+  const dispatcherAst = parseSourceAst(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"));
+  const fileDetailEl = findAstNodes(dispatcherAst.program, n => n.type === "JSXOpeningElement" && jsxNameOfNode(n.name) === "FileDetailView")[0];
+  assert.ok(fileDetailEl, "ReaderTabContentDispatcher 必须渲染 FileDetailView");
+  for (const propName of ["onItemContextMenu", "onItemHoverPrefetch", "onItemImmediatePrefetch", "onItemHoverCancel"]) {
+    assert.ok(getJsxOpeningAttr(fileDetailEl, propName), `ReaderTabContentDispatcher 必须向 FileDetailView 透传 ${propName}`);
+  }
+  const contentAst = parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx"));
+  const dirBodyEl = findAstNodes(contentAst.program, n => n.type === "JSXOpeningElement" && jsxNameOfNode(n.name) === "DirectoryPreviewBody")[0];
+  assert.ok(dirBodyEl, "FileDetailView 必须渲染 DirectoryPreviewBody");
+  for (const propName of ["onItemContextMenu", "onItemHoverPrefetch", "onItemImmediatePrefetch", "onItemHoverCancel", "sourceThreadId", "sourceProjectId"]) {
+    assert.ok(getJsxOpeningAttr(dirBodyEl, propName), `FileDetailView 必须向 DirectoryPreviewBody 透传 ${propName}`);
+  }
+
+  // 3) 渲染真实 DirectoryPreviewBody + createWorkspaceRowContextGesture 验证右键/菜单键/长按/悬停预取，并排除 `..` 与 unsupported
+  const [readerCtrlMod, storeHelpersMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts"),
+  ]);
+  const dirHarness = await createTsxHarness("ReaderContentViewsParts.tsx", ["DirectoryPreviewBody"], {
+    ...readerStoreMod,
+    ...storeHelpersMod,
+    parseFileWindowRequestError: readerCtrlMod.parseFileWindowRequestError,
+    FileIcon: Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" }),
+    FileEntryTrailingMeta: Object.assign(props => ({ type: "FileEntryTrailingMeta", props }), { displayName: "FileEntryTrailingMeta" }),
+    useWorkspaceRowGesture: callbacks => readerCtrlMod.createWorkspaceRowContextGesture(callbacks),
+  });
+
+  const contextMenus = [];
+  const hoverPrefetches = [];
+  const immediatePrefetches = [];
+  let hoverCancels = 0;
+  const openedLinks = [];
+  const tree = dirHarness.render("DirectoryPreviewBody", {
+    fileData: {
+      path: "dist/release",
+      root: "E:/workspace/external-repo",
+      previewKind: "directory",
+      directoryEntries: [
+        { path: "dist/release/win-unpacked", name: "win-unpacked", isDirectory: true, kind: "directory" },
+        { path: "dist/release/setup.exe", name: "setup.exe", isDirectory: false, kind: "file", size: 4096 },
+        { path: "dist/release/pipe.sock", name: "pipe.sock", isDirectory: false, kind: "unsupported" },
+      ],
+    },
+    tabPath: "E:/workspace/external-repo/dist/release",
+    sourceThreadId: "t-ui009",
+    sourceProjectId: "p-ui009",
+    onOpenFileLink: p => openedLinks.push(p),
+    onItemContextMenu: (_ev, target) => contextMenus.push(target),
+    onItemHoverPrefetch: target => hoverPrefetches.push(target),
+    onItemImmediatePrefetch: target => immediatePrefetches.push(target),
+    onItemHoverCancel: () => {
+      hoverCancels += 1;
+    },
+  });
+  dirHarness.flushEffects();
+
+  const buttons = dirHarness.findAll(tree, n => n.type === "button");
+  const parentBtn = buttons.find(b => dirHarness.textOf(b).includes(".."));
+  const subDirBtn = buttons.find(b => dirHarness.textOf(b).includes("win-unpacked"));
+  const fileBtn = buttons.find(b => dirHarness.textOf(b).includes("setup.exe"));
+  const unsupportedBtn = buttons.find(b => dirHarness.textOf(b).includes("pipe.sock"));
+  assert.ok(parentBtn && subDirBtn && fileBtn && unsupportedBtn, "应渲染上级目录、子目录、文件与不支持项");
+
+  // `..` 与 unsupported 不绑上下文菜单与手势
+  assert.equal(parentBtn.props.onContextMenu, undefined, "上级目录 `..` 不得绑定右键菜单");
+  assert.equal(parentBtn.props.onKeyDown, undefined, "上级目录 `..` 不得绑定菜单键手势");
+  assert.equal(parentBtn.props.onPointerDown, undefined, "上级目录 `..` 不得绑定长按手势");
+  assert.equal(unsupportedBtn.props.onContextMenu, undefined, "unsupported 条目不得绑定右键菜单");
+
+  // 右键子目录与文件（R36-4：外部 fileData.root 下 ctxTarget.path 必须与左键 targetPath 同源，不丢 root）
+  let prevented = 0;
+  const fakeEvent = extra => ({
+    clientX: 120,
+    clientY: 220,
+    button: 2,
+    pointerType: "mouse",
+    currentTarget: { getBoundingClientRect: () => ({ left: 100, bottom: 200 }) },
+    preventDefault: () => {
+      prevented += 1;
+    },
+    stopPropagation: () => {},
+    ...extra,
+  });
+  subDirBtn.props.onContextMenu(fakeEvent());
+  fileBtn.props.onContextMenu(fakeEvent());
+  assert.equal(contextMenus.length, 2, "子目录与文件右键均必须触发 onItemContextMenu");
+  assert.deepEqual(contextMenus[0], {
+    kind: "directory",
+    path: "E:/workspace/external-repo/dist/release/win-unpacked",
+    absolutePath: "E:/workspace/external-repo/dist/release/win-unpacked",
+    sourceThreadId: "t-ui009",
+    sourceProjectId: "p-ui009",
+  });
+  assert.deepEqual(contextMenus[1], {
+    kind: "file",
+    path: "E:/workspace/external-repo/dist/release/setup.exe",
+    absolutePath: "E:/workspace/external-repo/dist/release/setup.exe",
+    sourceThreadId: "t-ui009",
+    sourceProjectId: "p-ui009",
+    size: 4096,
+  });
+
+  // 键盘菜单键（ContextMenu / Shift+F10）
+  fileBtn.props.onKeyDown(fakeEvent({ key: "ContextMenu" }));
+  subDirBtn.props.onKeyDown(fakeEvent({ key: "F10", shiftKey: true }));
+  assert.equal(contextMenus.length, 4, "ContextMenu 与 Shift+F10 必须触发目录项上下文菜单");
+  assert.ok(prevented >= 2);
+
+  // 悬停预取与右键按下即时预取（仅文件，不对目录发文件应用预取，且路径携带外部 root）
+  hoverCancels = 0;
+  fileBtn.props.onPointerEnter(fakeEvent({ pointerType: "mouse" }));
+  subDirBtn.props.onPointerEnter(fakeEvent({ pointerType: "mouse" }));
+  fileBtn.props.onPointerLeave();
+  assert.equal(hoverPrefetches.length, 1);
+  assert.equal(hoverPrefetches[0].path, "E:/workspace/external-repo/dist/release/setup.exe");
+  assert.equal(hoverCancels, 1);
+  fileBtn.props.onPointerDown(fakeEvent({ pointerType: "mouse", button: 2 }));
+  subDirBtn.props.onPointerDown(fakeEvent({ pointerType: "mouse", button: 2 }));
+  assert.equal(immediatePrefetches.length, 1);
+  assert.equal(immediatePrefetches[0].path, "E:/workspace/external-repo/dist/release/setup.exe");
+
+  // 正常点击仍按真实根目录路径打开文件与子目录
+  fileBtn.props.onClick(fakeEvent({ button: 0 }));
+  assert.deepEqual(openedLinks, ["E:/workspace/external-repo/dist/release/setup.exe"]);
+
+  dirHarness.unmount();
 });

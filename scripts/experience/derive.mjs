@@ -573,23 +573,140 @@ function sanitizeStoredTurnValue(v) {
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "user@example.com");
 }
 
+const STORED_PIPE_TABLE_RE = /\|[^\n]*\|.*\n[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)/;
+const STORED_ITEM_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "completedAtMs"];
+const STORED_META_TS_KEYS = ["sentAtMs", "createdAtMs", "startedAtMs", "toolCallAtMs", "completedAtMs"];
+const STORED_ISO_OR_MS_KEYS = ["startedAt", "completedAt", "createdAt"];
+
+function parseStoredEpochMs(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e11 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        return num < 1e11 ? Math.round(num * 1000) : Math.round(num);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+  }
+  return null;
+}
+
+function shiftStoredField(obj, key, deltaMs, { preserveIsoString = false } = {}) {
+  if (!obj || typeof obj !== "object" || !(key in obj)) return;
+  const raw = obj[key];
+  const ms = parseStoredEpochMs(raw);
+  if (ms === null) return;
+  const shifted = ms + deltaMs;
+  obj[key] = preserveIsoString && typeof raw === "string" && !/^\d+(?:\.\d+)?$/.test(raw.trim()) ? new Date(shifted).toISOString() : shifted;
+}
+
+function extractStoredTurnBounds(turn, items) {
+  let origStartMs =
+    parseStoredEpochMs(turn?.turnStartedAtMs) ??
+    parseStoredEpochMs(turn?.startedAtMs) ??
+    parseStoredEpochMs(turn?.startedAt) ??
+    parseStoredEpochMs(turn?.createdAtMs) ??
+    parseStoredEpochMs(turn?.createdAt);
+  let origEndMs = parseStoredEpochMs(turn?.turnCompletedAtMs) ?? parseStoredEpochMs(turn?.completedAtMs) ?? parseStoredEpochMs(turn?.completedAt);
+
+  // S36-1：若 turn 顶层缺执行起点，优先取首个非 userMessage 执行条目时间作 origStartMs，
+  // 防止排队提前发出的 userMessage.sentAtMs 拉低起点、把后续波次工具平移到未来导致秒表卡 0 秒。
+  let firstNonUserStartMs = null;
+  let firstAnyStartMs = null;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const isUser = item.type === "userMessage";
+    const candidates = [];
+    for (const k of STORED_ITEM_TS_KEYS) candidates.push(parseStoredEpochMs(item[k]));
+    for (const k of STORED_ISO_OR_MS_KEYS) candidates.push(parseStoredEpochMs(item[k]));
+    if (item.messageMetadata && typeof item.messageMetadata === "object") {
+      for (const k of STORED_META_TS_KEYS) candidates.push(parseStoredEpochMs(item.messageMetadata[k]));
+    }
+    for (const ts of candidates) {
+      if (ts === null) continue;
+      if (firstAnyStartMs === null || ts < firstAnyStartMs) firstAnyStartMs = ts;
+      if (!isUser && (firstNonUserStartMs === null || ts < firstNonUserStartMs)) firstNonUserStartMs = ts;
+      if (origEndMs === null || ts > origEndMs) origEndMs = ts;
+    }
+  }
+  if (origStartMs === null) {
+    origStartMs = firstNonUserStartMs ?? firstAnyStartMs;
+  }
+  return { origStartMs, origEndMs };
+}
+
+function clampStreamingItemTimestamps(item, maxTsMs) {
+  if (!item || typeof item !== "object") return item;
+  const copy = { ...item };
+  for (const k of STORED_ITEM_TS_KEYS) {
+    const ms = parseStoredEpochMs(copy[k]);
+    if (ms !== null && ms > maxTsMs) copy[k] = maxTsMs;
+  }
+  for (const k of STORED_ISO_OR_MS_KEYS) {
+    const raw = copy[k];
+    const ms = parseStoredEpochMs(raw);
+    if (ms !== null && ms > maxTsMs) {
+      copy[k] = typeof raw === "string" && !/^\d+(?:\.\d+)?$/.test(raw.trim()) ? new Date(maxTsMs).toISOString() : maxTsMs;
+    }
+  }
+  // S36-1：修改 messageMetadata 前必须先浅拷，严禁就地改写终态 items 引用。
+  if (copy.messageMetadata && typeof copy.messageMetadata === "object") {
+    const metaCopy = { ...copy.messageMetadata };
+    for (const k of STORED_META_TS_KEYS) {
+      const ms = parseStoredEpochMs(metaCopy[k]);
+      if (ms !== null && ms > maxTsMs) metaCopy[k] = maxTsMs;
+    }
+    copy.messageMetadata = metaCopy;
+  }
+  return copy;
+}
+
+function rebaseStoredItem(item, deltaMs) {
+  if (!item || typeof item !== "object") return item;
+  const copy = structuredClone(item);
+  for (const k of STORED_ITEM_TS_KEYS) shiftStoredField(copy, k, deltaMs);
+  for (const k of STORED_ISO_OR_MS_KEYS) shiftStoredField(copy, k, deltaMs, { preserveIsoString: true });
+  if (copy.messageMetadata && typeof copy.messageMetadata === "object") {
+    for (const k of STORED_META_TS_KEYS) shiftStoredField(copy.messageMetadata, k, deltaMs);
+  }
+  return copy;
+}
+
 /**
  * 8. 从已落盘的 session-store.db 历史轮次合成标准流式回放事件序列（补齐 OPT-043 Debug 回放已执行真实会话的能力）：
  * 将静态 items 字段级安全脱敏后拆解为按时间推进的启动、工具运行/完成、正文分批流式更新及终态收尾事件（不做全局 JSON 字符串替换，防短用户消息破坏 JSON）。
+ * 阶段 3.6（3.6-8⑤ / UI-043 & 3.6-9① / OPT-049 P-3）：含管道表时按 18～24 字/块（上限 360 块，间隔 24ms）细切片，
+ * 并将轮次及条目/messageMetadata 历史时间戳归一化为毫秒后统一重定基至当前时刻，避免回放出现跨天伪耗时跳变。
  */
 export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigravity", threadId = "" } = {}) {
   const sanitizedTurn = sanitizeStoredTurnValue(structuredClone(turnRecord ?? {}));
   const turnId = String(sanitizedTurn?.id || "stored-turn-1");
   const safeSuffix = turnId.replace(/[^a-zA-Z0-9_-]/g, "") || "1";
   const effectiveThreadId = threadId || `${backend}-stored-${safeSuffix}`;
-  const items = Array.isArray(sanitizedTurn?.items) ? structuredClone(sanitizedTurn.items) : [];
+  const rawItems = Array.isArray(sanitizedTurn?.items) ? structuredClone(sanitizedTurn.items) : [];
+  const baseStartMs = Date.now();
+  const { origStartMs, origEndMs } = extractStoredTurnBounds(sanitizedTurn, rawItems);
+  const deltaMs = origStartMs !== null ? baseStartMs - origStartMs : 0;
+  const items = origStartMs !== null ? rawItems.map(item => rebaseStoredItem(item, deltaMs)) : rawItems;
+
   const events = [];
   let cursorMs = 100;
   events.push([
     cursorMs,
     {
       method: "turn/started",
-      params: { threadId: effectiveThreadId, turnId, startedAtMs: 1797400000000, turn: { id: turnId, status: "inProgress", items: [] } },
+      params: {
+        threadId: effectiveThreadId,
+        turnId,
+        startedAtMs: baseStartMs,
+        turn: { id: turnId, status: "inProgress", turnStartedAtMs: baseStartMs, items: [] },
+      },
     },
   ]);
 
@@ -602,19 +719,26 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
     }
     if (item.type === "agentMessage" || item.type === "assistantMessage") {
       const fullText = typeof item.text === "string" ? item.text : "";
-      const chunks = Math.max(1, Math.min(16, Math.ceil(fullText.length / 80)));
+      const hasPipeTable = STORED_PIPE_TABLE_RE.test(fullText);
+      const chunks = hasPipeTable ? Math.max(1, Math.min(360, Math.ceil(fullText.length / 20))) : Math.max(1, Math.min(16, Math.ceil(fullText.length / 80)));
+      const stepMs = hasPipeTable ? 24 : 45;
       for (let c = 1; c <= chunks; c += 1) {
-        cursorMs += 45;
+        cursorMs += stepMs;
         const sliceLen = c === chunks ? fullText.length : Math.max(1, Math.round((fullText.length * c) / chunks));
-        const streamingItem = {
+        let streamingItem = {
           ...item,
           type: "agentMessage",
           status: c < chunks ? "inProgress" : item.status || "completed",
           text: fullText.slice(0, sliceLen),
         };
-        if (c < chunks && backend !== "codex") {
-          delete streamingItem.phase;
-          delete streamingItem.waveCompleted;
+        if (c < chunks) {
+          streamingItem = clampStreamingItemTimestamps(streamingItem, baseStartMs + cursorMs);
+          delete streamingItem.completedAtMs;
+          delete streamingItem.sentAtMs;
+          if (backend !== "codex") {
+            delete streamingItem.phase;
+            delete streamingItem.waveCompleted;
+          }
         }
         events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: streamingItem } }]);
       }
@@ -624,13 +748,48 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
       }
       continue;
     }
-    const runningCopy = { ...item, status: "inProgress" };
+    const runningCopy = clampStreamingItemTimestamps({ ...item, status: "inProgress" }, baseStartMs + cursorMs);
+    delete runningCopy.completedAtMs;
     events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: runningCopy } }]);
     cursorMs += 90;
     events.push([cursorMs, { method: "item/updated", params: { threadId: effectiveThreadId, turnId, item: { ...item, status: item.status || "completed" } } }]);
   }
 
   cursorMs += 160;
+  const rawDurationMs =
+    typeof sanitizedTurn?.durationMs === "number" && Number.isFinite(sanitizedTurn.durationMs) && sanitizedTurn.durationMs >= 0
+      ? Math.round(sanitizedTurn.durationMs)
+      : null;
+  const actualDurationMs =
+    rawDurationMs !== null ? rawDurationMs : origStartMs !== null && origEndMs !== null && origEndMs > origStartMs ? origEndMs - origStartMs : cursorMs;
+  const rebasedCompletedAtMs = baseStartMs + actualDurationMs;
+
+  const rebasedTurn = structuredClone(sanitizedTurn);
+  rebasedTurn.id = turnId;
+  rebasedTurn.status = sanitizedTurn?.status && sanitizedTurn.status !== "inProgress" ? sanitizedTurn.status : "completed";
+  rebasedTurn.turnStartedAtMs = baseStartMs;
+  rebasedTurn.turnCompletedAtMs = rebasedCompletedAtMs;
+  rebasedTurn.durationMs = actualDurationMs;
+  if ("startedAtMs" in rebasedTurn) rebasedTurn.startedAtMs = baseStartMs;
+  if ("completedAtMs" in rebasedTurn) rebasedTurn.completedAtMs = rebasedCompletedAtMs;
+  if ("startedAt" in rebasedTurn) {
+    rebasedTurn.startedAt =
+      typeof sanitizedTurn.startedAt === "string" && !/^\d+(?:\.\d+)?$/.test(sanitizedTurn.startedAt.trim())
+        ? new Date(baseStartMs).toISOString()
+        : baseStartMs;
+  }
+  if ("completedAt" in rebasedTurn) {
+    rebasedTurn.completedAt =
+      typeof sanitizedTurn.completedAt === "string" && !/^\d+(?:\.\d+)?$/.test(sanitizedTurn.completedAt.trim())
+        ? new Date(rebasedCompletedAtMs).toISOString()
+        : rebasedCompletedAtMs;
+  }
+  if (origStartMs !== null) {
+    shiftStoredField(rebasedTurn, "createdAtMs", deltaMs);
+    shiftStoredField(rebasedTurn, "createdAt", deltaMs, { preserveIsoString: true });
+  }
+  rebasedTurn.items = items;
+
   events.push([
     cursorMs,
     {
@@ -638,13 +797,9 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
       params: {
         threadId: effectiveThreadId,
         turnId,
-        completedAtMs: 1797400030000,
-        turn: {
-          ...structuredClone(sanitizedTurn),
-          id: turnId,
-          status: sanitizedTurn?.status && sanitizedTurn.status !== "inProgress" ? sanitizedTurn.status : "completed",
-          items,
-        },
+        startedAtMs: baseStartMs,
+        completedAtMs: rebasedCompletedAtMs,
+        turn: structuredClone(rebasedTurn),
       },
     },
   ]);
@@ -655,7 +810,7 @@ export function synthesizeStreamFromStoredTurn(turnRecord, { backend = "antigrav
     threadId: effectiveThreadId,
     kind: "stored",
     events,
-    history: { data: [{ ...structuredClone(sanitizedTurn), id: turnId, items }] },
+    history: { data: [structuredClone(rebasedTurn)] },
   };
 }
 
@@ -844,12 +999,18 @@ export function synthesizeStreamFromCodexRolloutJsonl(jsonlText, { turnSeq = nul
   const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "codex1";
   const effectiveThreadId = threadId || `codex-stored-${safeId}`;
   const turnId = chosen.id;
+  const baseStartMs = Date.now();
   const events = [
     [
       100,
       {
         method: "turn/started",
-        params: { threadId: effectiveThreadId, turnId, startedAtMs: 1797400000000, turn: { id: turnId, status: "inProgress", items: [] } },
+        params: {
+          threadId: effectiveThreadId,
+          turnId,
+          startedAtMs: baseStartMs,
+          turn: { id: turnId, status: "inProgress", turnStartedAtMs: baseStartMs, items: [] },
+        },
       },
     ],
   ];
@@ -902,6 +1063,13 @@ export function synthesizeStreamFromCodexRolloutJsonl(jsonlText, { turnSeq = nul
 
   cursorMs += 220;
   const lastReply = [...chosen.items].reverse().find(it => it.type === "agentMessage");
+  const completedAtMs = baseStartMs + cursorMs;
+  const rebasedChosen = {
+    ...structuredClone(chosen),
+    turnStartedAtMs: baseStartMs,
+    turnCompletedAtMs: completedAtMs,
+    durationMs: cursorMs,
+  };
   events.push([
     cursorMs,
     {
@@ -909,10 +1077,14 @@ export function synthesizeStreamFromCodexRolloutJsonl(jsonlText, { turnSeq = nul
       params: {
         threadId: effectiveThreadId,
         turnId,
-        completedAtMs: 1797400351000,
+        startedAtMs: baseStartMs,
+        completedAtMs,
         turn: {
           id: turnId,
           status: "completed",
+          turnStartedAtMs: baseStartMs,
+          turnCompletedAtMs: completedAtMs,
+          durationMs: cursorMs,
           itemsView: "summary",
           items: lastReply ? [lastReply] : [],
         },
@@ -929,7 +1101,7 @@ export function synthesizeStreamFromCodexRolloutJsonl(jsonlText, { turnSeq = nul
     turnSeq: chosenIdx + 1,
     totalItems: chosen.items.length,
     events,
-    history: { data: [structuredClone(chosen)] },
+    history: { data: [rebasedChosen] },
   };
 }
 

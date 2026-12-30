@@ -1,11 +1,14 @@
 import { FileIcon, StateBlock, StateStage, cn } from "@elves/ui";
-import type { Virtualizer } from "@tanstack/react-virtual";
-import type { MutableRefObject, RefObject } from "react";
+import type { VirtualItem, Virtualizer } from "@tanstack/react-virtual";
+import type { MouseEvent, MutableRefObject, RefObject } from "react";
+import { type FileCodeHighlightSnapshot, getHighlightedLineTokens } from "../../engines/highlight/sharedHighlighter";
 import { type FileWindowLocalError, parseFileWindowRequestError } from "../runtime/readerController";
 import type { ReaderCodeQuotePayload } from "./MediaLightboxDialogs";
 import { FileEntryTrailingMeta } from "./ReaderListViews";
+import { useWorkspaceRowGesture } from "./ReaderListViewsParts";
 import {
   type ReaderFileContent,
+  type ReaderFileContextTarget,
   type ReaderFileFormatRequest,
   type ReaderFileViewMode,
   type ReaderFileWindowRequest,
@@ -13,6 +16,7 @@ import {
   type TextWindowNavigationState,
   displayWorkspaceName,
   displayWorkspacePath,
+  normalizeReaderPath,
 } from "./readerStore";
 import {
   type PendingTextWindowScrollComp,
@@ -25,6 +29,8 @@ import {
   sortDirectoryPreviewEntries,
 } from "./readerStoreHelpers";
 import type { TabSearchStoreHook } from "./tabSearchStore";
+import { renderSourceLineWithSearchHits } from "./useFileDetailTabSearch";
+import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY } from "./virtualSourceLayout";
 
 // 用户要求：超过 4 MiB 大文本（含超大 HTML 源码与大日志）改为滚动自动加载，去掉分窗按钮条与 4 MiB 提示条；
 // 距上下边界 240px 内自动请求相邻 256 KiB 分段，并与 2 MiB 滑动窗口配合执行顶部滚动位置补偿。
@@ -55,6 +61,10 @@ export interface FileDetailViewProps {
   onCopyText?: (value: string) => void;
   onCopyCode?: (code: string, language?: string) => void;
   onQuoteCode?: (quote: ReaderCodeQuotePayload) => void;
+  onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
+  onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
+  onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
+  onItemHoverCancel?: () => void;
   onRefresh?: () => void;
   onScrollTopChange: (scrollTop: number) => void;
 }
@@ -241,17 +251,60 @@ export function maybeAutofillShortTextViewport(params: {
   triggerNext();
 }
 
+function buildDirectoryRowGestureHandlers(params: {
+  readonly disabled: boolean;
+  readonly isDirectory: boolean;
+  readonly target: ReaderFileContextTarget;
+  readonly rowGesture: ReturnType<typeof useWorkspaceRowGesture>;
+  readonly onHoverPrefetch?: (target: ReaderFileContextTarget) => void;
+  readonly onHoverCancel?: () => void;
+}) {
+  if (params.disabled) return {};
+  const { isDirectory, target, rowGesture, onHoverPrefetch, onHoverCancel } = params;
+  return {
+    onContextMenu: (event: MouseEvent<HTMLElement>) => rowGesture.onContextMenu(event, target),
+    onKeyDown: (event: Parameters<typeof rowGesture.onKeyDown>[0]) => rowGesture.onKeyDown(event, target),
+    onPointerDown: (event: Parameters<typeof rowGesture.onPointerDown>[0]) => rowGesture.onPointerDown(event, target, !isDirectory),
+    onPointerMove: rowGesture.onPointerMove,
+    onPointerUp: rowGesture.onPointerUp,
+    onPointerCancel: rowGesture.onPointerCancel,
+    onPointerEnter: (event: { readonly pointerType: string }) => {
+      if (event.pointerType === "mouse" && !isDirectory) onHoverPrefetch?.(target);
+    },
+    onPointerLeave: () => onHoverCancel?.(),
+  };
+}
+
 // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表；沿用文件树排序、图标与条目样式，
 // 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。（LP-0765 按 6072e9be6 恢复）
+// 用户要求（UI-009）：目录标签页内文件与子目录项（排除 `..`）绑定 useWorkspaceRowGesture 复用工作区右键/菜单键/长按菜单。
 export function DirectoryPreviewBody({
   fileData,
   tabPath,
+  sourceThreadId,
+  sourceProjectId,
   onOpenFileLink,
+  onItemContextMenu,
+  onItemHoverPrefetch,
+  onItemImmediatePrefetch,
+  onItemHoverCancel,
 }: {
   readonly fileData: ReaderFileContent;
   readonly tabPath: string;
+  readonly sourceThreadId?: string;
+  readonly sourceProjectId?: string;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onItemContextMenu?: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
+  readonly onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
+  readonly onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
+  readonly onItemHoverCancel?: () => void;
 }) {
+  const rowGesture = useWorkspaceRowGesture({
+    onItemContextMenu,
+    onItemHoverPrefetch,
+    onItemImmediatePrefetch,
+    onItemHoverCancel,
+  });
   const directoryPath = fileData.path || tabPath || "";
   const parentDir = getParentDirectoryPath(directoryPath);
   const sortedEntries = sortDirectoryPreviewEntries(fileData.directoryEntries);
@@ -277,14 +330,40 @@ export function DirectoryPreviewBody({
         ) : (
           sortedEntries.map(entry => {
             const targetPath = resolveDirectoryPreviewTarget(entry.path || entry.name, fileData.root);
-            const isUnsupported = entry.kind === "unsupported";
+            const normalizedEntryPath = normalizeReaderPath(entry.path || entry.name);
+            const isUnsupported = !entry.isDirectory && entry.kind === "unsupported";
+            const ctxTarget = {
+              kind: entry.isDirectory ? "directory" : "file",
+              // R36-4：外部 fileData.root 下右键与预取必须与左键 targetPath 同源，避免丢失外部根目录触发 404。
+              path: targetPath || normalizedEntryPath,
+              absolutePath: entry.absolutePath || (fileData.root ? targetPath : undefined),
+              sourceThreadId,
+              sourceProjectId,
+              ...(typeof entry.size === "number" ? { size: entry.size } : {}),
+            } as ReaderFileContextTarget;
+            const gestureHandlers = buildDirectoryRowGestureHandlers({
+              disabled: isUnsupported,
+              isDirectory: entry.isDirectory,
+              target: ctxTarget,
+              rowGesture,
+              onHoverPrefetch: onItemHoverPrefetch,
+              onHoverCancel: onItemHoverCancel,
+            });
             return (
               <button
                 key={entry.path}
                 type="button"
                 title={displayWorkspacePath(entry.path)}
                 disabled={isUnsupported}
-                onClick={() => onOpenFileLink?.(targetPath)}
+                onClick={event => {
+                  if (rowGesture.shouldSuppressClick(ctxTarget)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    return;
+                  }
+                  onOpenFileLink?.(targetPath);
+                }}
+                {...gestureHandlers}
                 className={cn(
                   "elves-focus-ring flex h-8 w-full items-center gap-2 border-0 bg-transparent px-3 text-left text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover",
                   isUnsupported ? "cursor-not-allowed opacity-60" : "cursor-pointer",
@@ -303,6 +382,162 @@ export function DirectoryPreviewBody({
           </p>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+export function renderVirtualSourceCodeView({
+  codeRootRef,
+  scrollRef,
+  codeLineVirtualizer,
+  virtualCodeRows,
+  lines,
+  wrapLines,
+  showLineNumbers,
+  gutterWidthCss,
+  widestLineText,
+  autoLoadingDir,
+  highlightSnapshot,
+  codeHighlightKey,
+  targetLine,
+  windowNavIsAtStart,
+  windowNavEnabled,
+  cappedDomScrollTop,
+  isSearching,
+  matchesByRow,
+  clampedActiveIndex,
+  onInspectSelection,
+}: {
+  readonly codeRootRef: RefObject<HTMLDivElement | null>;
+  readonly scrollRef: RefObject<HTMLDivElement | null>;
+  readonly codeLineVirtualizer: Virtualizer<HTMLDivElement, Element>;
+  readonly virtualCodeRows: readonly VirtualItem[];
+  readonly lines: { readonly get: (idx: number) => string; readonly lineNumber?: (idx: number) => number };
+  readonly wrapLines: boolean;
+  readonly showLineNumbers: boolean;
+  readonly gutterWidthCss: string;
+  readonly widestLineText: string;
+  readonly autoLoadingDir: "prev" | "next" | null;
+  readonly highlightSnapshot: FileCodeHighlightSnapshot | null;
+  readonly codeHighlightKey: string;
+  readonly targetLine: number | null | undefined;
+  readonly windowNavIsAtStart: boolean;
+  readonly windowNavEnabled: boolean;
+  readonly cappedDomScrollTop: number;
+  readonly isSearching: boolean;
+  readonly matchesByRow: ReadonlyMap<number, NonNullable<Parameters<typeof renderSourceLineWithSearchHits>[0]["rowHits"]>> | undefined;
+  readonly clampedActiveIndex: number;
+  readonly onInspectSelection: () => void;
+}) {
+  return (
+    <div
+      ref={codeRootRef}
+      // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2149-2150
+      tabIndex={0}
+      aria-label="文件源码，可横向滚动"
+      onMouseUp={onInspectSelection}
+      onKeyUp={onInspectSelection}
+      style={{
+        // 按 6072e9be6 恢复（LP-0744）：旧位置 assets/harness/file-preview.js:72，限制海量短行虚拟源码总高度 <= 8,000,000px。
+        height: `${computeVirtualSourceHeightPx(codeLineVirtualizer.getTotalSize(), 16)}px`,
+        minHeight: "100%",
+        minWidth: "100%",
+        width: !wrapLines ? "max-content" : "100%",
+        position: "relative",
+      }}
+      className="py-2 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6] text-fg"
+    >
+      {/* 用户要求：行号列宽度自适应全文件保持一致，行号区域颜色与右边框对齐 v0.1.3 基线并全高贯通（短文件底部不截断）。 */}
+      {showLineNumbers ? (
+        <div
+          aria-hidden="true"
+          data-no-quote="true"
+          data-file-line-gutter-track="true"
+          style={{ width: gutterWidthCss }}
+          className="session-tools-line-gutter-track pointer-events-none absolute inset-y-0 left-0 border-r border-line bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"
+        />
+      ) : null}
+      {!wrapLines && widestLineText ? (
+        <div
+          aria-hidden="true"
+          data-no-quote="true"
+          className="pointer-events-none invisible flex h-0 select-none overflow-hidden font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6]"
+        >
+          {showLineNumbers ? <span style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }} className="shrink-0 px-[1ch]" /> : null}
+          <code className="whitespace-pre px-3">{widestLineText}</code>
+        </div>
+      ) : null}
+      {autoLoadingDir === "prev" ? (
+        <div
+          data-text-window-autoloading="prev"
+          className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
+        >
+          正在加载更早内容…
+        </div>
+      ) : null}
+      {virtualCodeRows.map(virtualRow => {
+        const lineNo = lines.lineNumber ? lines.lineNumber(virtualRow.index) : virtualRow.index + 1;
+        const prevLineNo = virtualRow.index > 0 ? (lines.lineNumber ? lines.lineNumber(virtualRow.index - 1) : virtualRow.index) : 0;
+        const isLineHead = virtualRow.index === 0 || prevLineNo !== lineNo;
+        const lineText = lines.get(virtualRow.index);
+        const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
+        const isTargetLine = targetLine === lineNo && windowNavIsAtStart;
+        const linePrefix = isLineHead ? (windowNavEnabled && !windowNavIsAtStart ? `+${lineNo}` : String(lineNo)) : "";
+        const rowTranslateY = computeVirtualSourceRowTranslateY({
+          rowStart: virtualRow.start,
+          rawContentHeight: codeLineVirtualizer.getTotalSize(),
+          domScrollTop: cappedDomScrollTop,
+          viewportHeight: scrollRef.current?.clientHeight ?? 600,
+        });
+        return (
+          <div
+            key={virtualRow.key}
+            data-index={virtualRow.index}
+            data-file-line={lineNo}
+            ref={codeLineVirtualizer.measureElement}
+            style={{
+              position: "absolute",
+              top: 8,
+              left: 0,
+              minWidth: "100%",
+              width: !wrapLines ? "max-content" : "100%",
+              transform: `translateY(${rowTranslateY}px)`,
+            }}
+            className={cn("flex items-stretch", isTargetLine && "bg-[color-mix(in_srgb,var(--accent-solid,var(--primary-bg))_14%,transparent)]")}
+          >
+            {showLineNumbers ? (
+              <span
+                aria-hidden="true"
+                data-no-quote="true"
+                data-file-line-number="true"
+                style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }}
+                className={cn(
+                  "session-tools-line-number shrink-0 select-none px-[1ch] text-right tabular-nums",
+                  isTargetLine ? "text-fg-secondary" : "text-muted",
+                )}
+              >
+                {linePrefix}
+              </span>
+            ) : null}
+            <code className={cn("flex-1 select-text px-3", wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>
+              {renderSourceLineWithSearchHits({
+                renderTokens,
+                lineText,
+                rowHits: isSearching ? matchesByRow?.get(virtualRow.index) : undefined,
+                activeIndex: clampedActiveIndex,
+              })}
+            </code>
+          </div>
+        );
+      })}
+      {autoLoadingDir === "next" ? (
+        <div
+          data-text-window-autoloading="next"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
+        >
+          正在加载后续内容…
+        </div>
+      ) : null}
     </div>
   );
 }

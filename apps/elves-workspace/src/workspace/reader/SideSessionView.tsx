@@ -1,12 +1,10 @@
 import { type ComponentType, type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ScrollAnchorController } from "../../engines/virtual/index";
-import { type ReceiptTargetViewSlice, buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
+import { buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../../stores/threadLiveStore";
 import { useThreadStructure } from "../../stores/threadStructure";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
-import { applyScheduledPromptSpacing } from "../conversation/prosemirrorPromptBridge";
-import { useSyncAcceptedQueueMessages } from "../conversation/useSyncAcceptedQueueMessages";
 import {
   type ApprovalDockMode,
   ConversationPane,
@@ -16,36 +14,44 @@ import {
   type QueueDisplayItem,
   createConversationPaneIdentity,
 } from "../conversation/index";
+import { applyScheduledPromptSpacing } from "../conversation/prosemirrorPromptBridge";
+import { useSyncAcceptedQueueMessages } from "../conversation/useSyncAcceptedQueueMessages";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
 import type { ComposerDraftPayload } from "../runtime/composerController";
-import { type ConversationController, createConversationController } from "../runtime/conversationController";
 import type { RuntimeServerEvent } from "../runtime/runtimeTransport";
 import { executeQueuedMessageWithdrawToDraft } from "../useWorkspaceRootAux";
 import {
   EMPTY_COMPOSER_DRAFT,
-  inferConversationBackend,
   projectDockEntries,
   projectPendingReceipts,
   projectQueuedMessages,
   projectSideTranscriptItems,
-  readNonEmptyString,
   resolveApprovalsAllowed,
 } from "../workspaceViewProjectors";
-import { type SessionSlidePreloadHandle, createSessionSlidePreloadHandle } from "./sessionSlidePreload";
+import { createSessionSlidePreloadHandle } from "./sessionSlidePreload";
+import {
+  type SharedSideSlideRuntime,
+  type SideReceiptOwner,
+  type SideSessionMeta,
+  type SideThreadSlice,
+  buildSideFastInput,
+  buildSidePaneBaseProps,
+  buildSideSkillsInput,
+  createSideControllerBridge,
+  createSideSlideController,
+} from "./sideSessionControllerHelpers";
+import { useSideFastMode, useSideReceiptOwner, useSideSkillsCatalog } from "./SideSessionViewHooks";
 import {
   type SideSessionViewProps,
   buildSidePromptOptContext,
   buildSideTabStateSyncPayload,
   clearTopQuotesOnlyFromDraft,
-  createReaderControllerTransport,
-  createSideCompactionHandlers,
   createSideDockActionHandlers,
   createSideDraftAndFileHandlers,
   findSideHydrateToolTarget,
   maybeReturnSideDetachedToLiveTail,
   notifySideQueueOutcome,
-  openSideFullPageWithFocusPolicy,
   projectSideCompactionState,
   resolveSideCanQuote,
   resolveSideQueuePanelProps,
@@ -64,7 +70,6 @@ import {
   useSideSubmittedDraftClear,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
-import { useSideReceiptOwner } from "./SideSessionViewHooks";
 import { useSideQuoteMessageHandler, useSideScheduledAndFileBindings, useSideSessionOverlayState } from "./useSideSessionBindings";
 
 export {
@@ -93,112 +98,128 @@ export interface SidePaneRuntimeHandle {
   readonly reloadThread?: () => Promise<unknown>;
 }
 
-type SideThreadSlice = ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
-type SideReceiptOwner = ReceiptTargetViewSlice | undefined;
-type SideSessionMeta = ReturnType<typeof useSideSessionMeta>;
+const SideConversationPane = ConversationPane as ComponentType<ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>>;
 
-interface SideControllerBridge {
-  readonly getPaneOnline: () => boolean;
-  readonly getIsReadOnly: () => boolean;
-  readonly getAuthScope: () => string;
-  readonly getScopeKey: () => string;
-  readonly syncRuntimeFlags: (paneOnline: boolean, isReadOnly: boolean) => void;
-  readonly syncOuterProps: (next: {
-    readonly authScope: string;
-    readonly scopeKey: string;
-    readonly onSyncSideState?: SideSessionViewProps["onSyncSideState"];
-    readonly onHistoryCommitted?: SideSessionViewProps["onHistoryCommitted"];
-    readonly deferContentMount: boolean;
-    readonly transportConnected: boolean;
-    readonly authReadOnly: boolean;
-  }) => void;
-  readonly emitThreadRead: (threadId: string) => void;
-  readonly emitHistoryCommitted: (threadId: string) => boolean;
-}
-
-function createSideControllerBridge(initial: {
-  readonly paneOnline: boolean;
-  readonly isReadOnly: boolean;
-  readonly authScope: string;
-  readonly scopeKey: string;
-  readonly onSyncSideState?: SideSessionViewProps["onSyncSideState"];
-  readonly onHistoryCommitted?: SideSessionViewProps["onHistoryCommitted"];
-}): SideControllerBridge {
-  let paneOnline = initial.paneOnline;
-  let isReadOnly = initial.isReadOnly;
-  let authScope = initial.authScope;
-  let scopeKey = initial.scopeKey;
-  let onSyncSideState = initial.onSyncSideState;
-  let onHistoryCommitted = initial.onHistoryCommitted;
-  return {
-    getPaneOnline: () => paneOnline,
-    getIsReadOnly: () => isReadOnly,
-    getAuthScope: () => authScope,
-    getScopeKey: () => scopeKey,
-    syncRuntimeFlags: (nextOnline, nextReadOnly) => {
-      paneOnline = nextOnline;
-      isReadOnly = nextReadOnly;
-    },
-    syncOuterProps: next => {
-      authScope = next.authScope;
-      scopeKey = next.scopeKey;
-      onSyncSideState = next.onSyncSideState;
-      onHistoryCommitted = next.onHistoryCommitted;
-      if (next.deferContentMount) {
-        paneOnline = next.transportConnected;
-        isReadOnly = next.authReadOnly;
-      }
-    },
-    emitThreadRead: tid => {
-      onSyncSideState?.(tid, { unread: false, hasUnreadTurn: false }, "pane", scopeKey);
-    },
-    emitHistoryCommitted: tid => onHistoryCommitted?.(tid) ?? false,
-  };
-}
-
-function createSideSlideController(params: {
-  readonly transport: SideSessionViewProps["transport"];
+/** 侧边会话核心投影数据（面板身份、正文、队列、审批、压缩横幅与工具输出补载）Hook。 */
+function useSideSessionProjections(params: {
   readonly paneId: string;
   readonly threadId: string;
-  readonly authReadOnly: boolean;
-  readonly fallbackBackend: SideSessionViewProps["fallbackBackend"];
-  readonly fallbackInstanceId: string;
-  readonly sideEphemeral?: boolean;
-  readonly bridge: SideControllerBridge;
-}): ConversationController {
-  const { transport, paneId, threadId, authReadOnly, fallbackBackend, fallbackInstanceId, sideEphemeral, bridge } = params;
-  const initialRaw = threadId ? (workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined) : undefined;
-  const rawKind = readNonEmptyString(initialRaw?.backend) ?? readNonEmptyString(initialRaw?.sessionType);
-  const initialBackend = rawKind ? inferConversationBackend(rawKind, threadId) : fallbackBackend;
-  const initialInstanceId = readNonEmptyString(initialRaw?.instanceId) ?? fallbackInstanceId;
-  const isEphemeral = initialRaw?.ephemeral !== false && sideEphemeral !== false;
-  return createConversationController({
-    transport: createReaderControllerTransport(transport, {
-      isReadOnly: bridge.getIsReadOnly,
-      getAuthScope: bridge.getAuthScope,
-    }),
-    paneKind: "side",
-    paneId,
-    initialThreadId: threadId || null,
-    backend: initialBackend,
-    instanceId: initialInstanceId,
-    // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
-    ephemeral: isEphemeral,
-    capabilityOverrides: { readOnly: authReadOnly },
-    // 按 6072e9be6 恢复（LP-0028）：旧位置 assets/harness/features/messages/user-content.js:363,407；
-    // 侧边控制器内部已读上报按当前侧边面板所属后端独立判活，且成功后同步清除侧边标签未读状态。
-    isBackendOnline: bridge.getPaneOnline,
-    onThreadRead: bridge.emitThreadRead,
-    onHistoryCommitted: bridge.emitHistoryCommitted,
+  readonly visible: boolean;
+  readonly externalWriter: boolean;
+  readonly isRunning: boolean;
+  readonly meta: SideSessionMeta;
+  readonly threadSlice: SideThreadSlice;
+  readonly receiptOwner: SideReceiptOwner;
+  readonly authState: AuthControllerState;
+  readonly approval: ApprovalController;
+  readonly runtime: ReturnType<typeof useSideSessionRuntime>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}) {
+  const { paneId, threadId, visible, externalWriter, isRunning, meta, threadSlice, receiptOwner, authState, approval, runtime, onNotice } = params;
+  const { backend, instanceId, isEphemeral, isReadOnly, threadCwd } = meta;
+  const isMissing = runtime.missingState.missing || runtime.missingState.checking;
+  // 按 6072e9be6 恢复（LP-0242）：侧边会话审批权限严格按侧边会话自身后端独立判定，不借用主会话权限。
+  const sideCanApprove =
+    !isReadOnly && !isMissing && resolveApprovalsAllowed(threadSlice?.thread ?? { id: threadId, backend }, { session: authState.sessionSnapshot ?? null });
+  // 用户要求（2026-12-22）：侧边会话划选与右键引用仅在当前可见且可写时启用，隐藏或不可写标签卸载工具条并关闭右键引用入口。
+  const canSideQuote = resolveSideCanQuote({
+    readOnly: isReadOnly,
+    missing: isMissing,
+    sideExpiredMode: meta.sideExpiredMode,
+    externalWriter,
+    threadId,
+    visible,
   });
-}
-
-interface SharedSideSlideRuntime {
-  readonly paneId: string;
-  readonly sideController: ConversationController;
-  readonly preloadHandle: SessionSlidePreloadHandle;
-  readonly loadSideThread: (force?: boolean) => Promise<void>;
-  readonly bridge: SideControllerBridge;
+  const pane = useMemo(
+    () =>
+      createConversationPaneIdentity({
+        paneId,
+        paneKind: "side",
+        threadId: threadId || null,
+        backend,
+        instanceId,
+        // 按 6072e9be6 恢复（LP-0121 / LP-0085 / LP-0242）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
+        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批与后台任务提示按本面板所属会话独立判定。
+        capabilityOverrides: {
+          readOnly: isReadOnly || isMissing,
+          canUseGoalAndSchedule: !isEphemeral,
+          canApprove: sideCanApprove,
+          canQuote: canSideQuote,
+          backgroundTasksIndicator: true,
+        },
+      }),
+    [backend, canSideQuote, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
+  );
+  const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
+  const items = useMemo(
+    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd, threadRunning: isRunning }),
+    [backend, isRunning, sideConfirmed, threadCwd, threadId, threadSlice],
+  );
+  // 用户要求（2026-12-23）：侧边会话与主会话一致，透传 threadId、activeReceipt 与 confirmedMessages，
+  // 使已受理并进入侧边正文的 Claude 引导立即从排队区移除。
+  const queuedMessages = useMemo(
+    () =>
+      projectQueuedMessages(threadSlice?.queue.messages, {
+        threadId,
+        activeReceipt: receiptOwner?.pending ?? null,
+        confirmedMessages: receiptOwner?.confirmedMessages,
+      }),
+    [receiptOwner?.confirmedMessages, receiptOwner?.pending, threadId, threadSlice?.queue.messages],
+  );
+  const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
+    () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
+    [receiptOwner?.approvals, receiptOwner?.questions],
+  );
+  const pendingReceipts = useMemo(() => projectPendingReceipts(receiptOwner?.pending), [receiptOwner?.pending]);
+  const queuedIds = queuedMessages.map(m => m.id);
+  const queuedEditRecovery = threadId && !isMissing ? approval.getQueuedEditRecoveryState(threadId) : null;
+  const sideQueueProps = resolveSideQueuePanelProps({
+    isMissing,
+    queuedMessages,
+    queuedEditRecovery,
+    queueSendNowSupported: authState.capabilities.queueSendNow === true,
+  });
+  const { sideCompaction, sideCompactionControl, sideCompactionHandlers } = useSideCompactionControls({
+    authState,
+    threadSlice,
+    backend,
+    instanceId,
+    threadId,
+    readOnly: isReadOnly || isMissing || Boolean(meta.sideExpiredMode) || externalWriter,
+    paneOnline: meta.paneOnline,
+    isRunning,
+    receiptOwner,
+    hasPendingReceipts: pendingReceipts.length > 0,
+    sideController: runtime.sideController,
+    loadSideThread: runtime.loadSideThread,
+    onNotice,
+  });
+  const handleHydrateToolOutput = useCallback(
+    (itemId: string) => {
+      if (!threadId) return;
+      const target = findSideHydrateToolTarget(items, itemId);
+      if (target) {
+        return runtime.sideController.hydrateToolOutput(threadId, { blobId: target.blobId, itemId, turnId: target.turnId }).then(() => undefined);
+      }
+    },
+    [items, runtime.sideController, threadId],
+  );
+  return {
+    pane,
+    canSideQuote,
+    items,
+    queuedIds,
+    approvals,
+    questions,
+    elicitations,
+    dockRequestOrder,
+    pendingReceipts,
+    sideQueueProps,
+    sideCompaction,
+    sideCompactionControl,
+    sideCompactionHandlers,
+    handleHydrateToolOutput,
+  };
 }
 
 /** 侧边会话控制器、独立草稿、在线租约、自动已读与状态同步生命周期 Hook。 */
@@ -237,10 +258,6 @@ function useSideSessionRuntime(params: {
   useEffect(() => {
     lastTabStateSignatureRef.current = "";
   }, [threadId]);
-
-  useEffect(() => {
-    sideController.syncPaneBackend(meta.backend, meta.instanceId, isEphemeral);
-  }, [isEphemeral, meta.backend, meta.instanceId, sideController]);
 
   const { draft, draftDirtyRef, updateDraft, clearDraft, flushDraftNow, setDraftComposing } = useSideSessionDraft(composer, threadId);
   const { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing } = useSideThreadLoader({
@@ -462,6 +479,7 @@ function useSideComposerActions(params: {
       onNotice,
       ownerKey,
       paneOnline,
+      props.scheduledMessages,
       rawThread?.quotaLimited,
       runtime,
       threadId,
@@ -532,10 +550,7 @@ function useSideComposerActions(params: {
       const threadCaps = (rawThread?.capabilities as { readonly remoteQueue?: boolean } | undefined) ?? null;
       const last = selectSideRecallableQueuedMessage(
         (liveQueue.length > 0 ? liveQueue : fallbackQueuedMessages) as readonly Readonly<Record<string, unknown>>[],
-        {
-          backend,
-          remoteQueue: threadCaps?.remoteQueue === true,
-        },
+        { backend, remoteQueue: threadCaps?.remoteQueue === true },
       );
       if (last) void handleWithdrawQueuedToDraft(last as unknown as QueueDisplayItem);
     },
@@ -555,182 +570,9 @@ function useSideComposerActions(params: {
   return { handleSubmitPrompt, handleStopRun, queueActionHandlers };
 }
 
-/** 侧边会话投影数据（面板身份、正文、队列、审批、回执、压缩横幅与工具输出补载）Hook。 */
-function useSideSessionProjections(params: {
-  readonly paneId: string;
-  readonly threadId: string;
-  readonly visible: boolean;
-  readonly externalWriter: boolean;
-  readonly isRunning: boolean;
-  readonly meta: SideSessionMeta;
-  readonly threadSlice: SideThreadSlice;
-  readonly receiptOwner: SideReceiptOwner;
-  readonly authState: AuthControllerState;
-  readonly approval: ApprovalController;
-  readonly runtime: ReturnType<typeof useSideSessionRuntime>;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
-}) {
-  const { paneId, threadId, visible, externalWriter, isRunning, meta, threadSlice, receiptOwner, authState, approval, runtime, onNotice } = params;
-  const { backend, instanceId, isEphemeral, isReadOnly, threadCwd } = meta;
-  const isMissing = runtime.missingState.missing || runtime.missingState.checking;
-  // 按 6072e9be6 恢复（LP-0242）：侧边会话审批权限严格按侧边会话自身后端独立判定，不借用主会话权限。
-  const sideCanApprove =
-    !isReadOnly && !isMissing && resolveApprovalsAllowed(threadSlice?.thread ?? { id: threadId, backend }, { session: authState.sessionSnapshot ?? null });
-  // 用户要求（2026-12-22）：侧边会话划选与右键引用仅在当前可见且可写时启用，隐藏或不可写标签卸载工具条并关闭右键引用入口。
-  const canSideQuote = resolveSideCanQuote({
-    readOnly: isReadOnly,
-    missing: isMissing,
-    sideExpiredMode: meta.sideExpiredMode,
-    externalWriter,
-    threadId,
-    visible,
-  });
-  const pane = useMemo(
-    () =>
-      createConversationPaneIdentity({
-        paneId,
-        paneKind: "side",
-        threadId: threadId || null,
-        backend,
-        instanceId,
-        // 按 6072e9be6 恢复（LP-0121 / LP-0085 / LP-0242）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
-        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批与后台任务提示按本面板所属会话独立判定。
-        capabilityOverrides: {
-          readOnly: isReadOnly || isMissing,
-          canUseGoalAndSchedule: !isEphemeral,
-          canApprove: sideCanApprove,
-          canQuote: canSideQuote,
-          backgroundTasksIndicator: true,
-        },
-      }),
-    [backend, canSideQuote, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
-  );
-  const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
-  const items = useMemo(
-    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd, threadRunning: isRunning }),
-    [backend, isRunning, sideConfirmed, threadCwd, threadId, threadSlice],
-  );
-  // 用户要求（2026-12-23）：侧边会话与主会话一致，透传 threadId、activeReceipt 与 confirmedMessages，
-  // 使已受理并进入侧边正文的 Claude 引导立即从排队区移除。
-  const queuedMessages = useMemo(
-    () =>
-      projectQueuedMessages(threadSlice?.queue.messages, {
-        threadId,
-        activeReceipt: receiptOwner?.pending ?? null,
-        confirmedMessages: receiptOwner?.confirmedMessages,
-      }),
-    [receiptOwner?.confirmedMessages, receiptOwner?.pending, threadId, threadSlice?.queue.messages],
-  );
-  const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
-    () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
-    [receiptOwner?.approvals, receiptOwner?.questions],
-  );
-  const pendingReceipts = useMemo(() => projectPendingReceipts(receiptOwner?.pending), [receiptOwner?.pending]);
-  const queuedIds = queuedMessages.map(m => m.id);
-  const queuedEditRecovery = threadId && !isMissing ? approval.getQueuedEditRecoveryState(threadId) : null;
-  const sideQueueProps = resolveSideQueuePanelProps({
-    isMissing,
-    queuedMessages,
-    queuedEditRecovery,
-    queueSendNowSupported: authState.capabilities.queueSendNow === true,
-  });
-  const { sideCompaction, sideCompactionControl, sideCompactionHandlers } = useSideCompactionControls({
-    authState,
-    threadSlice,
-    backend,
-    instanceId,
-    threadId,
-    readOnly: isReadOnly || isMissing || Boolean(meta.sideExpiredMode) || externalWriter,
-    paneOnline: meta.paneOnline,
-    isRunning,
-    receiptOwner,
-    hasPendingReceipts: pendingReceipts.length > 0,
-    sideController: runtime.sideController,
-    loadSideThread: runtime.loadSideThread,
-    onNotice,
-  });
-  const handleHydrateToolOutput = useCallback(
-    (itemId: string) => {
-      if (!threadId) return;
-      const target = findSideHydrateToolTarget(items, itemId);
-      if (target) {
-        return runtime.sideController.hydrateToolOutput(threadId, { blobId: target.blobId, itemId, turnId: target.turnId }).then(() => undefined);
-      }
-    },
-    [items, runtime.sideController, threadId],
-  );
-
-  return {
-    pane,
-    canSideQuote,
-    items,
-    queuedIds,
-    approvals,
-    questions,
-    elicitations,
-    dockRequestOrder,
-    pendingReceipts,
-    sideQueueProps,
-    sideCompaction,
-    sideCompactionControl,
-    sideCompactionHandlers,
-    handleHydrateToolOutput,
-  };
-}
-
-const SideConversationPane = ConversationPane as ComponentType<ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>>;
-
 /**
  * 右侧多标签面板同文档可写侧边会话视图（按 6072e9be6 恢复 LP-0023 / LP-0024 / LP-0025 / LP-0026 / LP-0028 / LP-0029 / LP-0684）。
  */
-function useSideSessionCoreState({
-  props,
-  shared,
-  threadId,
-  rawThread,
-  threadSlice,
-  tokenUsageVersion,
-  scrollAnchorRef,
-  editorHandleRef,
-}: {
-  readonly props: SideSessionViewProps;
-  readonly shared: SharedSideSlideRuntime;
-  readonly threadId: string;
-  readonly rawThread: Record<string, unknown> | undefined;
-  readonly threadSlice: ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
-  readonly tokenUsageVersion: number;
-  readonly scrollAnchorRef: { current: ScrollAnchorController | null };
-  readonly editorHandleRef: { current: PromptEditorHandle | null };
-}) {
-  const { authState, transportConnected, context } = props;
-  const { tab } = context;
-  const meta = useSideSessionMeta({
-    threadId,
-    rawThread,
-    sideSessionData: tab.sideSessionData,
-    authState,
-    transportConnected,
-    fallbackBackend: props.fallbackBackend,
-    fallbackInstanceId: props.fallbackInstanceId,
-    fallbackInstanceLabel: props.fallbackInstanceLabel,
-    fallbackModelId: props.fallbackModelId,
-    fallbackReasoningEffort: props.fallbackReasoningEffort,
-  });
-  const isRunning = isThreadSliceActive(threadSlice);
-  const runtime = useSideSessionRuntime({ props, shared, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef });
-  const { sideOwnership, composerMetrics } = useSideAuxiliaryControllers({
-    props,
-    meta,
-    threadSlice,
-    rawThread,
-    isRunning,
-    tokenUsageVersion,
-    runtime,
-    editorHandleRef,
-  });
-  return { meta, isRunning, runtime, sideOwnership, composerMetrics };
-}
-
 export function SideSessionView(props: SideSessionViewProps) {
   const { context, transport, authState, transportConnected, fallbackBackend, fallbackInstanceId, onSyncSideState, onHistoryCommitted } = props;
   const { scopeKey, threadId, visible, tab, deferContentMount = false } = context;
@@ -764,20 +606,21 @@ export function SideSessionView(props: SideSessionViewProps) {
     });
   }, [authState.authScope, authState.readOnly, bridge, deferContentMount, onHistoryCommitted, onSyncSideState, scopeKey, transportConnected]);
 
-  const sideController = useMemo(
-    () =>
-      createSideSlideController({
-        transport,
-        paneId,
-        threadId,
-        authReadOnly: authState.readOnly,
-        fallbackBackend: initialDefaults.backend,
-        fallbackInstanceId: initialDefaults.instanceId,
-        sideEphemeral: initialDefaults.ephemeral,
-        bridge,
-      }),
-    [authState.readOnly, bridge, initialDefaults, paneId, threadId, transport],
-  );
+  const sideController = useMemo(() => {
+    const initialRaw = threadId ? (workspaceStores.threadLive.getState().byThreadId[threadId]?.thread as Record<string, unknown> | undefined) : undefined;
+    const isEphemeral = initialRaw?.ephemeral !== false && initialDefaults.ephemeral !== false;
+    return createSideSlideController({
+      transport,
+      paneId,
+      threadId,
+      authReadOnly: authState.readOnly,
+      fallbackBackend: initialDefaults.backend,
+      fallbackInstanceId: initialDefaults.instanceId,
+      // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
+      ephemeral: isEphemeral,
+      bridge,
+    });
+  }, [authState.readOnly, bridge, initialDefaults, paneId, threadId, transport]);
 
   useEffect(() => () => sideController.dispose(), [sideController]);
 
@@ -798,8 +641,7 @@ export function SideSessionView(props: SideSessionViewProps) {
 }
 
 function SideSessionBody({ props, shared }: { readonly props: SideSessionViewProps; readonly shared: SharedSideSlideRuntime }) {
-  const { context, composer, approval, authState, models, isDesktopClient = false, isAndroidContainer = false } = props;
-  const { createPromptEditor, copyCommands, onNotice } = props;
+  const { context, composer, approval, authState, copyCommands, onNotice } = props;
   const { threadId, tab, onOpenFile } = context;
   const { paneId } = shared;
   const ownerKey = useMemo(() => sideReceiptOwnerKey(threadId || tab.id), [tab.id, threadId]);
@@ -820,17 +662,33 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
   }, []);
 
   const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
-  const { meta, isRunning, runtime, sideOwnership, composerMetrics } = useSideSessionCoreState({
-    props,
-    shared,
+  const meta = useSideSessionMeta({
     threadId,
     rawThread,
+    sideSessionData: context.tab.sideSessionData,
+    authState,
+    transportConnected: props.transportConnected,
+    fallbackBackend: props.fallbackBackend,
+    fallbackInstanceId: props.fallbackInstanceId,
+    fallbackInstanceLabel: props.fallbackInstanceLabel,
+    fallbackModelId: props.fallbackModelId,
+    fallbackReasoningEffort: props.fallbackReasoningEffort,
+  });
+  const isRunning = isThreadSliceActive(threadSlice);
+  useEffect(() => {
+    shared.sideController.syncPaneBackend(meta.backend, meta.instanceId, meta.isEphemeral);
+  }, [meta.backend, meta.instanceId, meta.isEphemeral, shared.sideController]);
+  const runtime = useSideSessionRuntime({ props, shared, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef });
+  const { sideOwnership, composerMetrics } = useSideAuxiliaryControllers({
+    props,
+    meta,
     threadSlice,
+    rawThread,
+    isRunning,
     tokenUsageVersion,
-    scrollAnchorRef,
+    runtime,
     editorHandleRef,
   });
-  sideDraftRef.current = runtime.draft;
   const sidePromptOpt = useSidePromptOptimization(
     buildSidePromptOptContext({
       props,
@@ -844,23 +702,13 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
       editorHandleRef,
     }),
   );
+  const sideSkills = useSideSkillsCatalog(buildSideSkillsInput(props, meta, runtime.missingState, rawThread));
+  const sideFast = useSideFastMode(
+    buildSideFastInput(props, meta, runtime.missingState, rawThread, receiptOwner, id => runtime.sideController.reloadThread(id)),
+  );
+  sideDraftRef.current = runtime.draft;
 
-  const {
-    pane,
-    canSideQuote,
-    items,
-    queuedIds,
-    approvals,
-    questions,
-    elicitations,
-    dockRequestOrder,
-    pendingReceipts,
-    sideQueueProps,
-    sideCompaction,
-    sideCompactionControl,
-    sideCompactionHandlers,
-    handleHydrateToolOutput,
-  } = useSideSessionProjections({
+  const proj = useSideSessionProjections({
     paneId,
     threadId,
     visible: context.visible,
@@ -874,45 +722,32 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
     runtime,
     onNotice,
   });
+  const { sideCompaction, sideCompactionControl, sideCompactionHandlers } = proj;
 
-  // 在审批/问答投影完成后再执行 PC 右侧侧边面板首次聚焦判定，确保存在待处理审批/问答时不抢焦。
   useSidePaneInitialFocus({
     visible: context.visible,
     isReadOnly: meta.isReadOnly,
-    hasActiveDock: approvals.length > 0 || questions.length > 0 || elicitations.length > 0,
+    hasActiveDock: proj.approvals.length > 0 || proj.questions.length > 0 || proj.elicitations.length > 0,
     editorHandleRef,
   });
-
   // 用户要求（2026-12-22）：将侧边会话划词浮动条与右键引用接入侧边自身草稿与编辑器，避免缺少 onQuoteMessage 导致无引用菜单。
   const handleSideQuoteMessage = useSideQuoteMessageHandler({
     threadId,
     isReadOnly: meta.isReadOnly,
-    canSideQuote,
+    canSideQuote: proj.canSideQuote,
     sideDraftRef,
     editorHandleRef,
     expandComposerForQuoteRef,
     updateDraft: runtime.updateDraft,
     onNotice,
   });
-
-  const { handleSubmitPrompt, handleStopRun, queueActionHandlers } = useSideComposerActions({
-    props,
-    ownerKey,
-    meta,
-    rawThread,
-    runtime,
-    sideDraftRef,
-    queuedIds,
-    fallbackQueuedMessages: sideQueueProps.queuedMessages,
-  });
-
   const dockActionHandlers = createSideDockActionHandlers({
     approval,
     ownerKey,
     threadId,
     receiptOwner,
-    questions,
-    elicitations,
+    questions: proj.questions,
+    elicitations: proj.elicitations,
     paneOnline: meta.paneOnline,
     onReloadSide: () => runtime.loadSideThread(true),
   });
@@ -923,20 +758,18 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
     onNotice,
     onOpenFile,
   });
-  const { sideLocalFileMenu, sideSupportsScheduled, sideScheduledItems, handleToggleGoalMode, handleCancelScheduledMessage, handleEditScheduledMessage } =
-    useSideScheduledAndFileBindings({
-      props,
-      threadId,
-      rawThread,
-      meta,
-      missing: runtime.missingState.missing,
-      sideDraftRef,
-      editorHandleRef,
-      updateDraft: runtime.updateDraft,
-      onOpenFile,
-      onNotice,
-    });
-
+  const scheduledAndFile = useSideScheduledAndFileBindings({
+    props,
+    threadId,
+    rawThread,
+    meta,
+    missing: runtime.missingState.missing,
+    sideDraftRef,
+    editorHandleRef,
+    updateDraft: runtime.updateDraft,
+    onOpenFile,
+    onNotice,
+  });
   const { sideSending, sideSendStatusText } = useSideSendingState({
     composer,
     receiptOwner,
@@ -945,7 +778,6 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
     isRunning,
     threadSlice,
   });
-
   const combinedSidePendingReceipts = useSideCombinedPendingReceipts({
     composer,
     threadId,
@@ -953,15 +785,12 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
     readOnly: meta.isReadOnly,
     sending: sideSending,
     busy: receiptOwner?.activities.busy === true,
-    pendingReceipts,
+    pendingReceipts: proj.pendingReceipts,
     currentDraft: runtime.draft,
     onApplyDraft: nextDraft => runtime.updateDraft(() => nextDraft),
     onNotice,
   });
-  const resolvedHistoryError = runtime.errorMessage || (threadSlice?.historyError ? threadSlice.historyError : null);
-  const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);
-
-  const { sideActiveGoal, sideThreadCapabilities, sideHasBackgroundTasks } = useSideSessionOverlayState({
+  const overlayState = useSideSessionOverlayState({
     missing: runtime.missingState.missing,
     checking: runtime.missingState.checking,
     sideExpiredMode: meta.sideExpiredMode,
@@ -970,80 +799,73 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
     rawThread,
     sessionCapabilities: authState.capabilities,
   });
+  const { handleSubmitPrompt, handleStopRun, queueActionHandlers } = useSideComposerActions({
+    props,
+    ownerKey,
+    meta,
+    rawThread,
+    runtime,
+    sideDraftRef,
+    queuedIds: proj.queuedIds,
+    fallbackQueuedMessages: proj.sideQueueProps.queuedMessages,
+  });
+  const paneBaseProps = buildSidePaneBaseProps(
+    props,
+    meta,
+    threadSlice,
+    isRunning,
+    ownerKey,
+    sideTargetKey,
+    runtime,
+    proj,
+    editorHandleRef,
+    dockActionHandlers,
+    draftAndFileHandlers,
+    scheduledAndFile,
+    sideSending,
+    sideSendStatusText,
+    combinedSidePendingReceipts,
+    overlayState.sideHasBackgroundTasks,
+    sideOwnership,
+  );
 
   return (
     <SideConversationPane
-      pane={pane}
-      contentVisible={context.contentVisible !== false}
-      items={items}
-      hasBackgroundTasks={sideHasBackgroundTasks}
-      activeGoal={sideActiveGoal}
-      threadCapabilities={sideThreadCapabilities}
+      {...paneBaseProps}
+      activeGoal={overlayState.sideActiveGoal}
+      threadCapabilities={overlayState.sideThreadCapabilities}
       onReloadGoal={() => void runtime.loadSideThread(true)}
-      scrollAnchorRef={scrollAnchorRef}
-      windowMode={threadSlice?.windowMode ?? "live_tail"}
-      onReturnToLatest={() => void runtime.sideController.returnToLiveTail(threadId)}
-      onMarkRead={() => void runtime.reportSideRead()}
-      onHydrateToolOutput={handleHydrateToolOutput}
-      confirmedRunning={isRunning}
-      isStreaming={isRunning}
-      sending={sideSending}
-      sendStatusText={sideSendStatusText}
-      hasOlderItems={threadSlice?.hasOlder === true}
-      onAtTopLoadOlder={() => (threadId ? runtime.sideController.loadOlderHistory(threadId).then(() => undefined) : undefined)}
+      onToggleGoalMode={scheduledAndFile.handleToggleGoalMode}
+      historyLoading={runtime.loading && proj.items.length === 0}
       onLoadOlderTurnItems={(turnId, cursor) =>
         threadId ? runtime.sideController.loadOlderTurnItems(threadId, turnId, cursor).then(() => undefined) : undefined
       }
-      historyLoading={runtime.loading && items.length === 0}
-      historyError={items.length === 0 ? resolvedHistoryError : null}
-      historyErrorCode={items.length === 0 ? resolvedHistoryErrorCode : null}
-      onRetryHistory={() => void runtime.loadSideThread(true)}
-      missingThreadError={items.length === 0 && runtime.missingState.missing ? runtime.missingState.reason : null}
-      missingThreadChecking={runtime.missingState.checking}
-      onRecheckMissingThread={() => void runtime.handleRecheckMissing()}
-      queuedMessages={sideQueueProps.queuedMessages}
-      queuedEditRecovery={sideQueueProps.queuedEditRecovery}
-      supportsRemoteQueue
-      queueSendNowSupported={sideQueueProps.queueSendNowSupported}
-      {...queueActionHandlers}
-      approvals={approvals}
-      questions={questions}
-      elicitations={elicitations}
-      dockRequestOrder={dockRequestOrder}
+      scrollAnchorRef={scrollAnchorRef}
       dockMode={dockMode}
       onDockModeChange={setDockMode}
-      onCheckBlockingStatus={() => runtime.loadSideThread(true)}
-      onToggleGoalMode={handleToggleGoalMode}
-      onClearGoalMode={() => runtime.updateDraft(p => ({ ...p, goalMode: false }))}
-      supportsScheduled={sideSupportsScheduled}
-      scheduledMessages={sideScheduledItems}
-      onCancelScheduledMessage={handleCancelScheduledMessage}
-      onEditScheduledMessage={handleEditScheduledMessage}
-      {...dockActionHandlers}
-      {...runtime.draft}
-      {...draftAndFileHandlers}
-      onOpenBrowser={isDesktopClient || isAndroidContainer ? path => sideLocalFileMenu.openBrowser(path) : undefined}
-      getFileMenuOptions={sideLocalFileMenu.getFileMenuOptions}
-      prefetchFileContextMenu={sideLocalFileMenu.prefetchFileContextMenu}
-      {...sideLocalFileMenu.implicitFileRefProps}
-      composerText={runtime.draft.text}
-      onComposerBlur={() => runtime.flushDraftNow({ resetComposing: true })}
-      onComposerCompositionChange={runtime.setDraftComposing}
-      composerEditorHandleRef={editorHandleRef}
       onQuoteMessage={handleSideQuoteMessage}
       onRegisterExpandComposerForQuote={handleRegisterExpandComposerForQuote}
       onCopySelection={copyCommands?.copySelection}
+      onCopyMessageText={copyCommands?.copyMessage}
+      onCopyCode={copyCommands?.copyCode}
+      queuedEditRecovery={proj.sideQueueProps.queuedEditRecovery}
+      queueSendNowSupported={proj.sideQueueProps.queueSendNowSupported}
+      {...queueActionHandlers}
+      slashItems={sideSkills.slashItems}
+      loadingSkills={sideSkills.loadingSkills}
+      slashErrorMessage={sideSkills.slashErrorMessage}
+      onRefreshAntigravityCatalog={sideSkills.onRefreshAntigravityCatalog}
       promptOptimization={sidePromptOpt.promptOptimization}
       onTriggerPromptOptimization={sidePromptOpt.onTriggerPromptOptimization}
       onCancelPromptOptimization={sidePromptOpt.onCancelPromptOptimization}
       onUndoPromptOptimization={sidePromptOpt.onUndoPromptOptimization}
       // 按 6072e9be6 恢复（LP-0120）：仅清空顶部引用栏 quotes，绝不误删上传附件与正文行内短引用 inlineQuotes。
       onClearAllQuotes={() => runtime.updateDraft(clearTopQuotesOnlyFromDraft)}
-      compacting={sideCompaction.compacting}
+      {...sideCompactionControl}
       compactionState={sideCompaction.compactionState}
+      compacting={sideCompaction.compacting}
       canCompact={sideCompactionControl.canCompact}
       compactionDisabled={sideCompactionControl.compactionDisabled}
-      scheduledCompactionDisabled={sideCompactionControl.scheduledCompactionDisabled}
       onToggleCompactMode={() =>
         runtime.updateDraft(p => {
           if (!p.scheduledAtMs) return p;
@@ -1057,37 +879,14 @@ function SideSessionBody({ props, shared }: { readonly props: SideSessionViewPro
       onCheckCompactionReceipt={sideCompactionHandlers.onCheckCompactionReceipt}
       onReloadCompaction={sideCompactionHandlers.onReloadCompaction}
       onManualUnlockCompaction={sideCompactionHandlers.onManualUnlockCompaction}
-      connected={meta.paneOnline}
-      sideExpiredMode={meta.sideExpiredMode}
-      externalWriter={threadSlice?.externalWriter === true}
-      externalWriterDescription={sideOwnership.description}
-      canReleaseExternalWriter={sideOwnership.canRelease}
-      externalWriterReleaseConfirmDescription={sideOwnership.releaseConfirmDescription}
-      externalWriterRetrying={sideOwnership.retrying}
-      externalWriterReleasing={sideOwnership.releasing}
       onRetryExternalWriter={sideOwnership.onRetry}
-      onReleaseExternalWriter={sideOwnership.onRelease}
-      pendingReceipts={combinedSidePendingReceipts}
-      onCheckPendingReceipt={r => void composer.pollPendingReceipt(ownerKey, r.id, { threadId })}
-      onGiveUpPendingReceipt={() => void composer.abandonPendingReceipt(ownerKey, { targetKey: sideTargetKey, threadId })}
       // 按 6072e9be6 基线对齐（composer-view-model.js:842）：向侧边会话上下文圆环及「+」/「/」压缩菜单透传当前侧边线程 tokenUsage，避免显示空态 "—"。
       contextWindowInfo={(rawThread?.tokenUsage as ContextWindowUsageInput | null | undefined) ?? null}
       composerMetrics={composerMetrics}
-      instanceDisplayName={meta.instanceDisplayName}
-      models={models}
-      selectedModelId={meta.selectedModelId}
-      onModelChange={meta.setSelectedModelId}
-      reasoningEffort={meta.reasoningEffort}
-      onReasoningEffortChange={meta.setReasoningEffort}
+      fastMode={sideFast.fastMode}
+      onToggleFastMode={sideFast.onToggleFastMode}
       onSubmitPrompt={payload => void handleSubmitPrompt(payload)}
       onStopRun={handleStopRun}
-      createPromptEditor={createPromptEditor}
-      showUserMessageNavRail={false}
-      onCopyMessageText={copyCommands?.copyMessage}
-      onCopyCode={copyCommands?.copyCode}
-      isDesktopClient={isDesktopClient}
-      isAndroidContainer={isAndroidContainer}
-      className="min-h-0 min-w-0 flex-1"
     />
   );
 }

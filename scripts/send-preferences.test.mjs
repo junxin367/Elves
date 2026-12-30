@@ -2767,3 +2767,15 @@ test("定时发送叠加「压缩」标签后去除编辑区后方占位描述�
   assert.match(hiddenPmHostHtml, /aria-placeholder=""/, "ProseMirror 宿主在定时压缩态应清空 aria-placeholder");
   assert.match(hiddenPmHostHtml, new RegExp(`data-placeholder="${placeholder}"`), "ProseMirror 宿主应保留 data-placeholder 供删标签同帧恢复");
 });
+
+test("UI-040 同步：workspace/conversation/index.ts 与 ComposerAuxBarsParts 已移除旧 GoalStatusBar 导出并保留 ScheduledMessagesListBar", async () => {
+  const [indexMod, auxMod, auxPartsMod] = await Promise.all([
+    loadWorkspaceSsrModule("/src/workspace/conversation/index.ts"),
+    loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBars.tsx"),
+    loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx"),
+  ]);
+  assert.equal("GoalStatusBar" in indexMod, false, "index.ts 不得继续导出旧 GoalStatusBar");
+  assert.equal("GoalStatusBar" in auxMod, false, "ComposerAuxBars.tsx 不得继续导出旧 GoalStatusBar");
+  assert.equal("GoalStatusBar" in auxPartsMod, false, "ComposerAuxBarsParts.tsx 须删除旧 GoalStatusBar 实现");
+  assert.equal(typeof auxPartsMod.ScheduledMessagesListBar, "function");
+});

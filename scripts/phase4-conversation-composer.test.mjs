@@ -3209,8 +3209,8 @@ test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留�
   assert.match(activitySrc, /<GenericToolOutputBody[\s\S]*?parts=\{step\.resultParts\}/, "ActivityGroup 通用工具展开必须走 GenericToolOutputBody");
   assert.match(
     activitySrc,
-    /kind === "fileChange"[\s\S]*?<MarkdownView text=\{step\.detail\}/,
-    "ActivityGroup 必须保留 fileChange 新版 MarkdownView diff 效果",
+    /kind === "fileChange"[\s\S]*?<MarkdownView\s+text=\{step\.detail\}[\s\S]*?onMermaidModeToggle=/,
+    "ActivityGroup 必须保留 fileChange 新版 MarkdownView diff 效果并透传 onMermaidModeToggle",
   );
   assert.match(toolOutputsSrc, /tool-result-label[\s\S]*?纯文本/, "GenericToolOutputBody 必须渲染基线「纯文本」顶栏");
   assert.match(toolOutputsSrc, /显示更多输出/, "CommandShellBlock 与 GenericToolOutputBody 必须支持 20,000 字分页按钮");
@@ -15750,30 +15750,33 @@ test("[LP-0287] Codex/Claude 历史消息逐条开放编辑、AGY 末条门控�
   assert.match(onboardingHtml, /message-editor-onboarding-actions flex flex-wrap items-center gap-2/, "引导按钮区须使用 8px 间距");
 });
 
-// 旧位置：assets/harness/features/goal/status.js:883-962
-test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情标题、Claude reason / AGY 说明、5 项指标与能力开关按钮", async () => {
+// 旧位置：assets/harness/features/goal/status.js:883-962（UI-040 更新：移除双层 .goal-dock-slot 与解锁/核对回执，对齐单层融合条与 5 态靶心图标）
+test("[LP-0606] 主会话目标卡单层融合进 .composer-context、5 态靶心图标与标题、Claude reason / AGY 说明、5 项指标与能力开关按钮", async () => {
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
   const server = await getComposerSsrServer();
-  const goalCardMod = await server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx");
+  const [goalCardMod, dockPartsMod, convIndexMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/GoalBannerCard.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationDockStageParts.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/index.ts"),
+  ]);
   const { GoalBannerCard, resolveGoalBannerControlState } = goalCardMod;
 
-  // 1) 主会话无活跃目标但存在待确认回执：渲染 .goal-recovery-row + 「正在确认目标操作结果。」 + 「核对」按钮
+  // 1) UI-040：主会话无活跃目标但存在待确认回执时展示 .goal-recovery-row 提示与重新读取，不再渲染核对回执或解锁确认按钮
   const emptyRecoveryHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {
       paneId: "main-lp0606-recovery",
       goal: null,
       backend: "codex",
       pendingRecord: { id: "g-rec-1", deviceId: "d1", payload: { threadId: "t1", objective: "目标" }, state: "pending" },
-      onEdit: () => {},
+      onReload: () => {},
     }),
   );
-  assert.match(emptyRecoveryHtml, /goal-recovery-row/, "无目标存在待确认回执时必须渲染 .goal-recovery-row");
+  assert.match(emptyRecoveryHtml, /goal-recovery-row/, "无目标存在待确认回执时保留 .goal-recovery-row 状态提示");
   assert.ok(emptyRecoveryHtml.includes("正在确认目标操作结果。"));
-  assert.match(emptyRecoveryHtml, /aria-label="核对目标操作回执"/);
-  assert.match(emptyRecoveryHtml, />核对</, "主会话空目标待确认回执按钮文案必须为「核对」");
+  assert.doesNotMatch(emptyRecoveryHtml, /已人工确认|解除锁定|核对目标操作回执/, "UI-040：主目标卡恢复行不得残留核对回执或解锁确认按钮");
 
-  // 2) 主会话 Claude 目标：summary title="查看目标详情"、展示 goal.reason 与全部 5 项指标，且隐藏暂停/开始按钮
+  // 2) 主会话 Claude 目标：target 靶心图标、statusInfo.title（进行中的目标）、summary title="查看目标详情"、goal.reason 与 5 项指标，隐藏暂停/开始
   const claudeHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {
       paneId: "main-lp0606-claude",
@@ -15796,11 +15799,43 @@ test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情�
     }),
   );
   assert.match(claudeHtml, /<summary[^>]*title="查看目标详情"/, "主会话目标卡 summary 必须带 title='查看目标详情'");
+  assert.match(claudeHtml, />进行中的目标</, "UI-040：主目标卡标题必须使用 statusInfo.title");
+  assert.match(claudeHtml, /grid-cols-\[minmax\(0,1fr\)_34px\]/, "UI-040：主目标卡右侧操作列必须为 34px 轨道");
+  assert.match(claudeHtml, /goal-active/, "UI-040：details.goal-card 必须携带状态类名 goal-active");
+  assert.match(claudeHtml, /text-green/, "UI-040：active 靶心图标必须着绿色");
   assert.ok(claudeHtml.includes("正在评估第 2 轮进度"), "主会话 Claude 目标展开体必须展示 goal.reason");
   for (const metricLabel of ["已用 Token", "Token 预算", "剩余 Token", "运行时间", "执行轮次"]) {
     assert.ok(claudeHtml.includes(metricLabel), `目标详情须包含指标「${metricLabel}」`);
   }
   assert.doesNotMatch(claudeHtml, /aria-label="暂停目标"|aria-label="开始目标"/, "Claude 目标不得渲染暂停/开始按钮");
+
+  // 2b) blocked 状态靶心图标使用危险红 --danger 与「已阻塞的目标」标题；paused 使用 #b7791f 与「已暂停的目标」
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(GoalBannerCard, {
+      paneId: "main-ui040-blocked",
+      backend: "codex",
+      online: true,
+      goal: { objective: "阻塞目标", status: "blocked", source: "codex" },
+      onEdit: () => {},
+      onResume: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(blockedHtml, />已阻塞的目标</);
+  assert.match(blockedHtml, /text-danger/);
+  const pausedHtml = renderToStaticMarkup(
+    React.createElement(GoalBannerCard, {
+      paneId: "main-ui040-paused",
+      backend: "codex",
+      online: true,
+      goal: { objective: "暂停目标", status: "paused", source: "codex" },
+      onEdit: () => {},
+      onResume: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(pausedHtml, />已暂停的目标</);
+  assert.match(pausedHtml, /#b7791f/);
 
   // 3) 主会话 Antigravity 目标：展示原生 /goal 提示说明并隐藏全部控制按钮
   const agyHtml = renderToStaticMarkup(
@@ -15820,7 +15855,7 @@ test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情�
   );
   assert.doesNotMatch(agyHtml, /data-role="goal-controls"/, "Antigravity 目标必须隐藏全部控制按钮");
 
-  // 4) 能力开关 goalEdit/goalPause/goalResume 与编辑/待确认回执文案
+  // 4) 能力开关 goalEdit/goalPause/goalResume 与待确认锁定态
   const noCaps = resolveGoalBannerControlState({
     goal: { status: "active", source: "codex" },
     threadCapabilities: { goalEdit: false, goalPause: false, goalResume: false, goalClear: false },
@@ -15832,21 +15867,40 @@ test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情�
     goal: { status: "active", source: "codex" },
     pendingRecord: { id: "p1", deviceId: "d1", payload: { threadId: "t1" }, state: "pending" },
   });
-  assert.equal(pendingCtrl.editTitle, "目标操作待确认，点击核对回执");
+  assert.equal(pendingCtrl.editDisabled, true);
+  assert.equal(pendingCtrl.editTitle, "正在确认目标操作结果");
 
-  // LP-0606：主会话 GoalBannerCard 须经 ConversationDockStage 渲染在队列下方、输入框上方，且仅存在待核对编辑回执时恢复行按钮为「核对」
-  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
-  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
-  assert.match(dockSrc, /goalBannerSlot/, "LP-0606：ConversationDockStage 须在队列下方、输入框上方承接主会话目标卡 goalBannerSlot");
-  const editRecovery = rootMod.buildActiveGoalRecoveryNotice({
-    pendingRecord: { id: "rec-606", deviceId: "dev-606", state: "unknown", payload: { threadId: "t-606" } },
-    composerRecovery: null,
-    currentDeviceId: "dev-606",
-    online: true,
-    hasReceiptRequest: false,
-  });
-  assert.equal(editRecovery?.checkReceiptLabel, "核对", "LP-0606：无活跃目标但有待确认编辑回执时恢复行按钮文案须为「核对」");
-  assert.equal(editRecovery?.checkReceiptAriaLabel, "核对目标操作回执");
+  // 5) UI-040：移除 .goal-dock-slot 重复渲染与旧 GoalStatusBar，主会话目标卡融合进单层 .composer-context（-mb-[1px] 贴合 .composer）
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const dockCode = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8"));
+  const bannerCode = stripComments(readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/GoalBannerCard.tsx"), "utf8"));
+  assert.doesNotMatch(dockCode, /goal-dock-slot/, "UI-040：ConversationDockStage 必须移除 .goal-dock-slot 重复渲染");
+  assert.match(dockCode, /goalBannerSlot/, "UI-040：ConversationDockStage 须将 goalBannerSlot 透传入单层 .composer-context");
+  assert.doesNotMatch(bannerCode, /name="sparkles"/, "UI-040：GoalBannerCard 必须换为 target 靶心图标而非 sparkles");
+  assert.equal("GoalStatusBar" in convIndexMod, false, "UI-040：workspace/conversation/index.ts 必须移除旧 GoalStatusBar 导出");
+
+  const contextHtml = renderToStaticMarkup(
+    React.createElement(dockPartsMod.DockComposerContextBar, {
+      props: {
+        pane: { paneId: "main", paneKind: "main", threadId: "t1", backend: "codex", capabilities: { readOnly: false, canSend: true } },
+        activeGoal: { id: "g1", status: "active", objective: "单层融合目标", source: "codex" },
+      },
+      queuedItems: [],
+      scheduledItems: [],
+      hasQueueRegion: false,
+      waitingForForm: false,
+      composerDisabled: false,
+      goalBannerSlot: React.createElement(GoalBannerCard, {
+        paneId: "main",
+        goal: { id: "g1", status: "active", objective: "单层融合目标", source: "codex" },
+        backend: "codex",
+        onEdit: () => {},
+      }),
+    }),
+  );
+  assert.match(contextHtml, /composer-context[^"]*-mb-\[1px\]/, "UI-040：主会话目标卡必须融合在 -mb-[1px] 单层 .composer-context 内");
+  assert.match(contextHtml, /data-role="goal-banner-card"/, "UI-040：.composer-context 内必须渲染 GoalBannerCard");
+  assert.doesNotMatch(contextHtml, /data-role="goal-status-bar"/, "UI-040：不得同时渲染旧 GoalStatusBar 造成双层目标条");
 });
 
 // 旧位置：assets/harness/attachments.js:1717, 1749, 1837-2095
@@ -22016,4 +22070,340 @@ test("阶段 2-2：主会话草稿移出根组件、新建页刷新恢复 $new �
   assert.ok(findCalls(composerAst, c => getMemberPath(c.callee) === "isMainComposerDraftHandleRef" && getMemberPath(c.arguments[0]) === "outerProps.editorHandleRef").length > 0, "PromptComposer 须按主面板 handleRef 直接订阅草稿 Store");
   assert.ok(findJsxOpenings(composerAst, el => getMemberPath(el.name) === "MemoComposerToolbarRow").length > 0, "PromptComposer 须缓存工具栏，避免普通打字触发整个工具栏子树重算");
   assert.ok(findCalls(partsAst, c => getMemberPath(c.callee) === "useCallback" && hasAncestor(partsAst, c, a => a.type === "VariableDeclarator" && a.id?.name === "handleDeduplicatedSelectionChanged")).length > 0, "PromptComposerParts 须对同值选区回调去重，消除单次按键双提交");
+});
+
+test("回归（TOKEN-004）：normalizeComposerMetrics 同源同轮缺配对计时连续 N=3 步才隐藏实时输出速度，重获归零且换轮/回退/不完整立即置 null", async () => {
+  const { normalizeComposerMetrics, COMPOSER_METRICS_SPEED_MISS_LIMIT } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/metrics.ts");
+  assert.equal(COMPOSER_METRICS_SPEED_MISS_LIMIT, 3, "TOKEN-004：连续缺配对计时阈值 N 必须为 3");
+
+  const base = normalizeComposerMetrics({
+    source: "antigravity-acp",
+    turnId: "turn-token-004",
+    steps: 2,
+    turnTokens: 5_000,
+    totalTokens: 50_000,
+    requestDurationMs: 2_000,
+    timedRequests: 2,
+    timedOutputTokens: 200,
+    avgTokensPerSecond: 63,
+    avgSpeedTurns: 3,
+    avgFirstTokenMs: 320,
+  });
+  assert.equal(base?.tokensPerSecond, 100);
+  assert.equal(base?.speedMissCount, 0);
+
+  // 第 1 次非 requestTimingUnavailable 缺配对计时：沿用原值，speedMissCount = 1
+  const miss1 = normalizeComposerMetrics(
+    {
+      source: "antigravity-acp",
+      turnId: "turn-token-004",
+      steps: 3,
+      turnTokens: 6_200,
+      totalTokens: 51_200,
+      avgTokensPerSecond: 63,
+      avgSpeedTurns: 3,
+    },
+    base,
+  );
+  assert.equal(miss1?.tokensPerSecond, 100, "第 1 次缺配对计时须沿用原实时速度防闪隐");
+  assert.equal(miss1?.speedMissCount, 1);
+  assert.equal(miss1?.requestDurationMs, 2_000);
+  assert.equal(miss1?.timedRequests, 2);
+
+  // 第 2 次连续缺配对计时：仍沿用原值，speedMissCount = 2
+  const miss2 = normalizeComposerMetrics(
+    {
+      source: "antigravity-acp",
+      turnId: "turn-token-004",
+      steps: 3,
+      turnTokens: 7_000,
+      totalTokens: 52_000,
+      avgTokensPerSecond: 63,
+      avgSpeedTurns: 3,
+    },
+    miss1,
+  );
+  assert.equal(miss2?.tokensPerSecond, 100, "第 2 次缺配对计时（< 3）仍须沿用原速度");
+  assert.equal(miss2?.speedMissCount, 2);
+
+  // 中途重获有效配对速度：立即更新并归零 speedMissCount
+  const recovered = normalizeComposerMetrics(
+    {
+      source: "antigravity-acp",
+      turnId: "turn-token-004",
+      steps: 4,
+      turnTokens: 8_000,
+      totalTokens: 53_000,
+      requestDurationMs: 2_500,
+      timedRequests: 3,
+      timedOutputTokens: 300,
+      avgTokensPerSecond: 65,
+      avgSpeedTurns: 3,
+    },
+    miss2,
+  );
+  assert.equal(recovered?.tokensPerSecond, 120, "重获有效配对速度须立即更新");
+  assert.equal(recovered?.speedMissCount, 0, "重获有效速度后 speedMissCount 必须归零");
+
+  // 重新连续缺失 3 次：前 2 次沿用 120，第 3 次（满 N=3）置 null 隐藏
+  const afterRec1 = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-004", steps: 4, turnTokens: 8_100, totalTokens: 53_100 }, recovered);
+  const afterRec2 = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-004", steps: 4, turnTokens: 8_200, totalTokens: 53_200 }, afterRec1);
+  const afterRec3 = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-004", steps: 4, turnTokens: 8_300, totalTokens: 53_300 }, afterRec2);
+  assert.equal(afterRec1?.tokensPerSecond, 120);
+  assert.equal(afterRec2?.tokensPerSecond, 120);
+  assert.equal(afterRec3?.tokensPerSecond, null, "连续满 3 次缺配对计时必须置 null 隐藏实时速度");
+  assert.equal(afterRec3?.requestDurationMs, null);
+
+  // 换轮、累计 Token 回退、totalIncomplete 均立即置 null，不沿用旧速度
+  const nextTurn = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-005", steps: 1, turnTokens: 300, totalTokens: 53_600 }, recovered);
+  assert.equal(nextTurn?.tokensPerSecond, null, "换轮不得沿用上一轮实时速度");
+
+  const rewound = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-004", steps: 4, turnTokens: 8_000, totalTokens: 40_000 }, recovered);
+  assert.equal(rewound?.tokensPerSecond, null, "累计 Token 回退必须立即置 null");
+
+  const incomplete = normalizeComposerMetrics(
+    { source: "antigravity-acp", turnId: "turn-token-004", steps: null, turnTokens: null, totalTokens: null, totalIncomplete: true },
+    recovered,
+  );
+  assert.equal(incomplete?.tokensPerSecond, null, "totalIncomplete 必须立即清空旧实时速度");
+
+  // 空壳快照仅带 turnId 无任何实测指标时仍返回 null，不得因沿用旧速度而伪造有效快照
+  const emptyShell = normalizeComposerMetrics({ source: "antigravity-acp", turnId: "turn-token-004" }, recovered);
+  assert.equal(emptyShell, null, "仅含 turnId 的空快照不得沿用旧速度伪造底栏数据");
+});
+
+test("回归（UI-039）：stopGeneration 收到 stopped=true 或空闲终态时同步收敛本地 slice.turns 残留 inProgress 并标 stale", async () => {
+  const [{ createComposerController }, { createThreadLiveStore, isThreadSliceActive }, { createReceiptStore }, { useSessionStore }] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts"),
+  ]);
+
+  const makeFixture = stopResponse => {
+    const threadLiveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    const notices = [];
+    const threadId = "antigravity-ui039-1";
+    threadLiveStore.getState().ingestThreadMeta(threadId, {
+      id: threadId,
+      backend: "antigravity",
+      status: { type: "active" },
+      passiveActiveTurnId: "turn-stuck-1",
+      passiveStartedAtMs: 1_000,
+    });
+    threadLiveStore.getState().ingestStatus(threadId, { status: { type: "active" } });
+    threadLiveStore.getState().ingestTurnsPatch(threadId, {
+      turns: [
+        {
+          id: "turn-stuck-1",
+          status: "inProgress",
+          items: [{ id: "item-stuck-1", type: "agentMessage", status: "inProgress", text: "已经结束的正文" }],
+        },
+      ],
+    });
+    const composer = createComposerController({
+      transport: {
+        requestJson: async () => stopResponse,
+        request: async () => stopResponse,
+        isReadOnly: () => false,
+      },
+      threadLiveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      now: () => 2_000,
+    });
+    return { liveStore: threadLiveStore, receiptStore, composer, notices, threadId };
+  };
+
+  // 1) stopped: true 时即使 reloadThread 失败，也必须立即收敛残留 inProgress turn 并标 stale，isThreadSliceActive 立刻变 false
+  const fx1 = makeFixture({ ok: true, stopped: true });
+  assert.equal(isThreadSliceActive(fx1.liveStore.getState().byThreadId[fx1.threadId]), true);
+  await fx1.composer.stopGeneration("main", fx1.threadId, {
+    backend: "antigravity",
+    onNotice: msg => fx1.notices.push(msg),
+    reloadThread: async () => {
+      throw new Error("模拟重读失败");
+    },
+  });
+  const sliceAfterStopped = fx1.liveStore.getState().byThreadId[fx1.threadId];
+  assert.equal(fx1.notices[0], "本轮已结束");
+  assert.equal(isThreadSliceActive(sliceAfterStopped), false, "UI-039：stopped=true 后 isThreadSliceActive 必须立即收敛为 false");
+  assert.notEqual(sliceAfterStopped.turns[0]?.status, "inProgress", "UI-039：stopped=true 后本地残留 inProgress turn 必须收敛为终态");
+  assert.notEqual(sliceAfterStopped.turns[0]?.items?.[0]?.status, "inProgress", "UI-039：残留 inProgress item 须同步收敛");
+  assert.equal(sliceAfterStopped.syncState, "stale", "UI-039：收敛后须标 syncState='stale' 待后续权威补读校准");
+
+  // 2) 空闲终态 status={ type: "idle" } 回执同样收敛本地残留 inProgress
+  const fx2 = makeFixture({ ok: true, status: { type: "idle" } });
+  await fx2.composer.stopGeneration("main", fx2.threadId, {
+    backend: "antigravity",
+    onNotice: msg => fx2.notices.push(msg),
+  });
+  const sliceAfterIdle = fx2.liveStore.getState().byThreadId[fx2.threadId];
+  assert.equal(isThreadSliceActive(sliceAfterIdle), false, "UI-039：空闲终态回执后 isThreadSliceActive 必须收敛为 false");
+  assert.equal(sliceAfterIdle.syncState, "stale");
+
+  // 3) 反向保护：仅返回 { ok: true }（未确认已停止/空闲）时，绝不提前改写本地活跃状态或 turns
+  const fx3 = makeFixture({ ok: true });
+  await fx3.composer.stopGeneration("main", fx3.threadId, {
+    backend: "antigravity",
+    onNotice: msg => fx3.notices.push(msg),
+  });
+  const sliceAfterPendingStop = fx3.liveStore.getState().byThreadId[fx3.threadId];
+  assert.equal(isThreadSliceActive(sliceAfterPendingStop), true, "普通停止请求未确认结束前不得提前清空活跃态");
+  assert.equal(sliceAfterPendingStop.turns[0]?.status, "inProgress");
+});
+
+test("回归（UI-017 主会话）：resolveComposerFastModeView 禁用/加载态给出准确业务原因，FastModeToggle 点击禁用态提供反馈且不触发 onToggle", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [auxMod, auxBarsMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/ComposerAuxBars.tsx"),
+  ]);
+
+  const baseInput = {
+    capabilities: { fastMode: true, serviceFastMode: true },
+    backend: "codex",
+    creating: false,
+    selectedThreadId: "t-fast-ui017",
+    selectedModelId: "gpt-5.4",
+    modelCatalog: {
+      models: [{ id: "gpt-5.4" }],
+      loadedAt: Date.now(),
+      ready: true,
+      fastModeAvailability: { available: true },
+      fastModeOwner: "owner-ui017",
+    },
+    fastOwner: "owner-ui017",
+    preference: false,
+    writing: false,
+    connected: true,
+    readOnly: false,
+  };
+
+  // 1) DESIGN.md 46.1：断连/只读/发送中/待确认/加载中禁用时，reason 必须说明真实阻断原因，绝不误报“点击开启”
+  const offlineView = auxMod.resolveComposerFastModeView({ ...baseInput, connected: false });
+  assert.equal(offlineView.state?.disabled, true);
+  assert.match(offlineView.state?.reason || "", /连接中断|离线/, "离线禁用 Fast 必须说明连接中断原因");
+  assert.doesNotMatch(offlineView.state?.reason || "", /点击开启/, "禁用态不得误导为可点击开启");
+
+  const readOnlyView = auxMod.resolveComposerFastModeView({ ...baseInput, readOnly: true });
+  assert.equal(readOnlyView.state?.disabled, true);
+  assert.match(readOnlyView.state?.reason || "", /只读/, "只读禁用 Fast 必须说明只读原因");
+
+  const sendingView = auxMod.resolveComposerFastModeView({ ...baseInput, busySending: true });
+  assert.equal(sendingView.state?.disabled, true);
+  assert.match(sendingView.state?.reason || "", /发送中/, "发送中禁用 Fast 必须说明原因");
+
+  const pendingView = auxMod.resolveComposerFastModeView({ ...baseInput, hasPendingReceipt: true });
+  assert.equal(pendingView.state?.disabled, true);
+  assert.match(pendingView.state?.reason || "", /待确认|回执/, "回执待确认禁用 Fast 必须说明原因");
+
+  const loadingView = auxMod.resolveComposerFastModeView({
+    ...baseInput,
+    modelCatalog: { ...baseInput.modelCatalog, ready: false },
+  });
+  assert.equal(loadingView.state?.disabled, true);
+  assert.equal(loadingView.state?.loading, true);
+  assert.match(loadingView.state?.reason || "", /读取|加载/, "目录加载中禁用 Fast 必须说明正在读取原因");
+
+  // 2) FastModeToggle 禁用/加载态使用 aria-disabled 保留禁用样式并支持点击反馈原因而不调用 onToggle
+  assert.equal(typeof auxBarsMod.resolveFastToggleBlockedReason, "function", "ComposerAuxBars 须导出 resolveFastToggleBlockedReason");
+  assert.equal(
+    auxBarsMod.resolveFastToggleBlockedReason({ disabled: true, loading: false, reason: "当前账号暂不支持 Fast" }),
+    "当前账号暂不支持 Fast",
+  );
+  assert.match(auxBarsMod.resolveFastToggleBlockedReason({ disabled: true, loading: true, reason: "" }), /读取|稍候/);
+
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(auxBarsMod.FastModeToggle, {
+      enabled: false,
+      disabled: true,
+      reason: "当前账号暂不支持 Fast",
+      onToggle: () => {},
+    }),
+  );
+  assert.match(disabledHtml, /aria-disabled="true"/, "UI-017：禁用态 Fast 按钮须用 aria-disabled 以承接点击原因反馈");
+  assert.doesNotMatch(disabledHtml, /<button[^>]*\sdisabled(?:=|[\s>])/, "UI-017：不得用原生 disabled 静默吞掉禁用原因提示点击");
+  assert.match(disabledHtml, /title="当前账号暂不支持 Fast"/);
+});
+
+test("回归（UI-040 侧边空壳防回归 C-P1）：侧边会话 activeGoal 在顶部渲染且 goalBannerSlot=null 时，底部不挂载空壳 .composer-context 也不误置 isQaOverlap", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [dockLayoutMod, dockStageMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/paneDockLayout.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx"),
+  ]);
+
+  const sideProps = {
+    pane: {
+      paneKind: "side",
+      backend: "codex",
+      instanceId: "codex:local",
+      threadId: "side-goal-1",
+      capabilities: { readOnly: false, canApprove: true, canSend: true, canEditMessages: true, canDelete: true },
+    },
+    activeGoal: {
+      goalId: "goal-side-1",
+      text: "侧边会话测试目标",
+      status: "active",
+      paused: false,
+    },
+    queuedMessages: [],
+    queuedEditRecovery: null,
+    compactionState: null,
+    connected: true,
+    deleting: false,
+    creating: false,
+    confirmedRunning: false,
+    compacting: false,
+    sending: false,
+  };
+
+  // 1) resolvePaneDockContentFlags：侧边面板 hasGoalBannerSlot=false 且无排队/定时消息时，hasComposerContextContent 必须为 false
+  const sideFlags = dockLayoutMod.resolvePaneDockContentFlags({
+    props: sideProps,
+    scheduledCount: 0,
+    hasGoalBannerSlot: false,
+  });
+  assert.equal(sideFlags.hasComposerContextContent, false, "C-P1：侧边会话无队列/定时且顶部独立渲染目标条时，hasComposerContextContent 必须为 false");
+  assert.equal(sideFlags.hasAuxBars, true, "OPT-042 A9/A13：侧边会话含 activeGoal 时 hasAuxBars 保持为 true，使 pc/side 切回上下排列");
+
+  // 主会话 hasGoalBannerSlot=true 时仍保持为 true（单层 .composer-context 融合目标卡）
+  const mainFlags = dockLayoutMod.resolvePaneDockContentFlags({
+    props: { ...sideProps, pane: { ...sideProps.pane, paneKind: "main" } },
+    scheduledCount: 0,
+    hasGoalBannerSlot: true,
+  });
+  assert.equal(mainFlags.hasComposerContextContent, true, "主会话融合目标卡时 hasComposerContextContent 必须为 true");
+
+  // 2) ConversationDockStage 回退分支（未传 resolvedHasComposerContextContent）同样不挂载空壳 .composer-context
+  const stageHtml = renderToStaticMarkup(
+    React.createElement(dockStageMod.ConversationDockStage, {
+      props: {
+        ...sideProps,
+        composerDraft: { text: "", attachments: [], quotes: [], inlineQuotes: [], fileMentions: [], skills: [], goalMode: false, scheduledAtMs: null },
+        onComposerDraftChange: () => {},
+        onCancelEdit: () => {},
+        onStopTurn: () => {},
+      },
+      resolvedScheduledMessages: [],
+      currentDockMode: "card",
+      updateDockMode: () => {},
+      dispatchDockEvent: () => {},
+      effectiveApprovals: [],
+      effectiveQuestions: [{ id: "q-side-1", method: "item/tool/requestUserInput", prompt: "请选择", questions: [] }],
+      effectiveElicitations: [],
+      hasActiveDock: false,
+      compactComposerForDock: false,
+      onSubmitPrompt: () => {},
+      goalBannerSlot: null,
+    }),
+  );
+  assert.doesNotMatch(stageHtml, /data-role="composer-context"/, "C-P1：侧边会话 goalBannerSlot=null 且无排队/定时时，严禁渲染空壳 .composer-context");
+  assert.doesNotMatch(stageHtml, /is-qa-overlap/, "C-P1：无底部附属内容时问答层不得误加 is-qa-overlap");
 });

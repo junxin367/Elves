@@ -2,12 +2,7 @@ import { Badge, Button, FileIcon, Icon, Segmented, StateBlock, StateStage, cn } 
 import { copyText as copyClipboardText } from "@elves/ui/lib/clipboard";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  type FileCodeHighlightSnapshot,
-  buildFileCodeHighlightKey,
-  createFileCodeHighlightDriver,
-  getHighlightedLineTokens,
-} from "../../engines/highlight/sharedHighlighter";
+import { type FileCodeHighlightSnapshot, buildFileCodeHighlightKey, createFileCodeHighlightDriver } from "../../engines/highlight/sharedHighlighter";
 import { MarkdownView } from "../../engines/markdown";
 import { useTextIndex } from "../../workers/document/useTextIndex";
 import {
@@ -27,6 +22,7 @@ import {
   applyTextWindowLayoutSync,
   executeTextWindowAutoLoad,
   maybeAutofillShortTextViewport,
+  renderVirtualSourceCodeView,
 } from "./ReaderContentViewsParts";
 import { useRestoredScrollTop } from "./ReaderListViews";
 import {
@@ -54,9 +50,9 @@ import {
 import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
 import { MatchTickRail, TabSearchD1Layer } from "./TabSearchMorphBar";
 import { useTabSearchStore } from "./tabSearchStore";
-import { renderSourceLineWithSearchHits, useFileDetailTabSearch } from "./useFileDetailTabSearch";
+import { useFileDetailTabSearch } from "./useFileDetailTabSearch";
 import { useFileLineHeight } from "./useReaderHooks";
-import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY, isVirtualSourceHeightCapped, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
+import { isVirtualSourceHeightCapped, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
 
 export { DiffDetailView, type DiffDetailViewProps } from "./DiffDetailView";
 export { HtmlPreviewView, type HtmlPreviewViewProps } from "./HtmlPreviewView";
@@ -109,6 +105,10 @@ export function FileDetailView({
   onCopyText,
   onCopyCode,
   onQuoteCode,
+  onItemContextMenu,
+  onItemHoverPrefetch,
+  onItemImmediatePrefetch,
+  onItemHoverCancel,
   onRefresh,
   onScrollTopChange,
 }: FileDetailViewProps) {
@@ -203,7 +203,8 @@ export function FileDetailView({
       shell,
       body,
       controls,
-      isActive: () => visibleRef.current && !isStaticMediaPreviewRef.current && !isSearchingRef.current && !shell.closest("[inert]"),
+      // 用户要求（UI-041）：收起后 shell 自身会置 inert=true，须只检测父级容器是否处于后台 inert，避免命中自身导致下滑无法恢复操作栏。
+      isActive: () => visibleRef.current && !isStaticMediaPreviewRef.current && !isSearchingRef.current && !shell.parentElement?.closest("[inert]"),
     });
     controlsScrollRef.current = ctrl;
     return () => {
@@ -749,7 +750,17 @@ export function FileDetailView({
         </StateStage>
       ) : previewKind === "directory" ? (
         <div ref={previewBodyRef} className="relative flex min-h-0 flex-1 flex-col">
-          <DirectoryPreviewBody fileData={fileData} tabPath={tab.path} onOpenFileLink={onOpenFileLink} />
+          <DirectoryPreviewBody
+            fileData={fileData}
+            tabPath={tab.path}
+            sourceThreadId={tab.sourceThreadId}
+            sourceProjectId={tab.sourceProjectId}
+            onOpenFileLink={onOpenFileLink}
+            onItemContextMenu={onItemContextMenu}
+            onItemHoverPrefetch={onItemHoverPrefetch}
+            onItemImmediatePrefetch={onItemImmediatePrefetch}
+            onItemHoverCancel={onItemHoverCancel}
+          />
           <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
         </div>
       ) : previewKind === "image" ? (
@@ -842,115 +853,28 @@ export function FileDetailView({
                 onCopyCode={onCopyCode ?? (code => (onCopyText ? onCopyText(code) : void copyClipboardText(code)))}
               />
             ) : (
-              <div
-                ref={codeRootRef}
-                // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2149-2150
-                tabIndex={0}
-                aria-label="文件源码，可横向滚动"
-                onMouseUp={inspectCodeSelection}
-                onKeyUp={inspectCodeSelection}
-                style={{
-                  // 按 6072e9be6 恢复（LP-0744）：旧位置 assets/harness/file-preview.js:72，限制海量短行虚拟源码总高度 <= 8,000,000px。
-                  height: `${computeVirtualSourceHeightPx(codeLineVirtualizer.getTotalSize(), 16)}px`,
-                  minHeight: "100%",
-                  minWidth: "100%",
-                  width: !tab.wrapLines ? "max-content" : "100%",
-                  position: "relative",
-                }}
-                className="py-2 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6] text-fg"
-              >
-                {/* 用户要求：行号列宽度自适应全文件保持一致，行号区域颜色与右边框对齐 v0.1.3 基线并全高贯通（短文件底部不截断）。 */}
-                {showLineNumbers ? (
-                  <div
-                    aria-hidden="true"
-                    data-no-quote="true"
-                    data-file-line-gutter-track="true"
-                    style={{ width: gutterWidthCss }}
-                    className="session-tools-line-gutter-track pointer-events-none absolute inset-y-0 left-0 border-r border-line bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"
-                  />
-                ) : null}
-                {!tab.wrapLines && widestLineText ? (
-                  <div
-                    aria-hidden="true"
-                    data-no-quote="true"
-                    className="pointer-events-none invisible flex h-0 select-none overflow-hidden font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6]"
-                  >
-                    {showLineNumbers ? <span style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }} className="shrink-0 px-[1ch]" /> : null}
-                    <code className="whitespace-pre px-3">{widestLineText}</code>
-                  </div>
-                ) : null}
-                {autoLoadingDir === "prev" ? (
-                  <div
-                    data-text-window-autoloading="prev"
-                    className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
-                  >
-                    正在加载更早内容…
-                  </div>
-                ) : null}
-                {virtualCodeRows.map(virtualRow => {
-                  const lineNo = lines.lineNumber ? lines.lineNumber(virtualRow.index) : virtualRow.index + 1;
-                  const prevLineNo = virtualRow.index > 0 ? (lines.lineNumber ? lines.lineNumber(virtualRow.index - 1) : virtualRow.index) : 0;
-                  const isLineHead = virtualRow.index === 0 || prevLineNo !== lineNo;
-                  const lineText = lines.get(virtualRow.index);
-                  const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
-                  const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
-                  const linePrefix = isLineHead ? (windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo)) : "";
-                  const rowTranslateY = computeVirtualSourceRowTranslateY({
-                    rowStart: virtualRow.start,
-                    rawContentHeight: codeLineVirtualizer.getTotalSize(),
-                    domScrollTop: cappedDomScrollTop,
-                    viewportHeight: scrollRef.current?.clientHeight ?? 600,
-                  });
-                  return (
-                    <div
-                      key={virtualRow.key}
-                      data-index={virtualRow.index}
-                      data-file-line={lineNo}
-                      ref={codeLineVirtualizer.measureElement}
-                      style={{
-                        position: "absolute",
-                        top: 8,
-                        left: 0,
-                        minWidth: "100%",
-                        width: !tab.wrapLines ? "max-content" : "100%",
-                        transform: `translateY(${rowTranslateY}px)`,
-                      }}
-                      className={cn("flex items-stretch", isTargetLine && "bg-[color-mix(in_srgb,var(--accent-solid,var(--primary-bg))_14%,transparent)]")}
-                    >
-                      {showLineNumbers ? (
-                        <span
-                          aria-hidden="true"
-                          data-no-quote="true"
-                          data-file-line-number="true"
-                          style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }}
-                          className={cn(
-                            "session-tools-line-number shrink-0 select-none px-[1ch] text-right tabular-nums",
-                            isTargetLine ? "text-fg-secondary" : "text-muted",
-                          )}
-                        >
-                          {linePrefix}
-                        </span>
-                      ) : null}
-                      <code className={cn("flex-1 select-text px-3", tab.wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>
-                        {renderSourceLineWithSearchHits({
-                          renderTokens,
-                          lineText,
-                          rowHits: fileSearch.isSearching ? fileSearch.lineSearchResult?.matchesByRow.get(virtualRow.index) : undefined,
-                          activeIndex: fileSearch.clampedActiveIndex,
-                        })}
-                      </code>
-                    </div>
-                  );
-                })}
-                {autoLoadingDir === "next" ? (
-                  <div
-                    data-text-window-autoloading="next"
-                    className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
-                  >
-                    正在加载后续内容…
-                  </div>
-                ) : null}
-              </div>
+              renderVirtualSourceCodeView({
+                codeRootRef,
+                scrollRef,
+                codeLineVirtualizer,
+                virtualCodeRows,
+                lines,
+                wrapLines: tab.wrapLines,
+                showLineNumbers,
+                gutterWidthCss,
+                widestLineText,
+                autoLoadingDir,
+                highlightSnapshot,
+                codeHighlightKey,
+                targetLine: tab.line,
+                windowNavIsAtStart: windowNav.isAtStart,
+                windowNavEnabled: windowNav.enabled,
+                cappedDomScrollTop,
+                isSearching: fileSearch.isSearching,
+                matchesByRow: fileSearch.lineSearchResult?.matchesByRow,
+                clampedActiveIndex: fileSearch.clampedActiveIndex,
+                onInspectSelection: inspectCodeSelection,
+              })
             )}
           </div>
           <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />

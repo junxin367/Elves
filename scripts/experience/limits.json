@@ -72,6 +72,10 @@
     "E21.tableTopMovePx": 1,
     "E21.tableShrinkPx": 1,
     "E21.tableDisappearedFrames": 0,
+    "E21.rawEmphasisFrames": 0,
+    "E21.inlineCodeLinkFlips": 0,
+    "E21.tableNodeSwitches": 0,
+    "E21.activeRowColReversals": 0,
     "E22.a2ReboundPx": 0,
     "E22.a2CollapsedHeightPx": 0,
     "E22.a2RatioErrorPx": 1,
@@ -111,7 +115,11 @@
     "E28.commentaryEscapes": 0,
     "E28.contentDrops": 0,
     "E28.unexpectedShifts": 0,
-    "E28.reloadParityMismatches": 0
+    "E28.reloadParityMismatches": 0,
+    "E29.missingWrapButtons": 0,
+    "E29.wrapIsolationFailures": 0,
+    "E29.copyMismatches": 0,
+    "E29.shrinkBlankPx": 2
   },
   "allowedFailures": {}
 }

@@ -8,14 +8,11 @@ import { SESSION_STORE_SYNCING_ERROR_CODE } from "../../protocol/core/store";
 import { goalEditDraftFor, goalEditPendingFor, goalEditReceiptRequestFor } from "../../protocol/goal/state";
 import {
   type GoalEditPendingRecord,
-  confirmUnlockGoalEditPending,
   deleteCompactGoal,
   evaluateCompactGoalState,
   maybeResumePendingGoalEditReceipt,
-  resolveGoalEditReceipt,
   subscribeGoalStatusChanged,
 } from "../../protocol/goal/status";
-import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useThreadSkillInstanceId } from "../../stores/threadStructure";
 import { MessageRowContentLayers, type MessageRowProps, hasVisibleUserMessageBody } from "./ConversationMessageRow";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
@@ -535,34 +532,6 @@ export function usePaneGoalController(props: ConversationPaneProps) {
     });
   }, [activeGoal, pane.capabilities.readOnly, pane.threadId, props]);
 
-  const handleCompactCheckGoalReceipt = useCallback(() => {
-    if (props.onCheckGoalReceipt) {
-      props.onCheckGoalReceipt();
-      return;
-    }
-    if (!pane.threadId) return;
-    void resolveGoalEditReceipt(pane.threadId, {
-      reloadThread: props.onReloadGoal ? () => props.onReloadGoal?.() : undefined,
-      onChanged: () => setCompactGoalRev(prev => prev + 1),
-    })
-      .catch(error => {
-        const msg = error instanceof Error && error.message ? error.message : String(error || "未知错误");
-        protocolNotice(`查询目标操作回执失败：${msg}`, true);
-      })
-      .finally(() => setCompactGoalRev(prev => prev + 1));
-  }, [pane.threadId, props]);
-
-  const handleCompactUnlockGoal = useCallback(() => {
-    if (props.onManualUnlockGoal) {
-      props.onManualUnlockGoal();
-      return;
-    }
-    if (!pane.threadId) return;
-    void confirmUnlockGoalEditPending(pane.threadId, {
-      onUnlocked: () => setCompactGoalRev(prev => prev + 1),
-    });
-  }, [pane.threadId, props]);
-
   return {
     isCompactGoalPane,
     compactGoalStopping,
@@ -573,8 +542,6 @@ export function usePaneGoalController(props: ConversationPaneProps) {
     compactHasReceiptRequest,
     compactGoalState,
     handleCompactCancelGoal,
-    handleCompactCheckGoalReceipt,
-    handleCompactUnlockGoal,
   };
 }
 
@@ -739,9 +706,7 @@ export function ConversationPaneGoalBanner({
       onResume={props.onResumeGoal}
       onEdit={props.onEditGoal}
       onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
-      onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
       onReload={props.onReloadGoal}
-      onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
     />
   );
 }

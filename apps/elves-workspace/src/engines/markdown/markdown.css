@@ -280,6 +280,68 @@
   color: var(--muted);
 }
 
+/* 用户要求（2026-12-29，OPT-047）：会话正文与 Markdown 文档中非 Mermaid 围栏代码块在复制按钮左侧统一提供单块「换行」开关，
+ * 外观与开关反馈对齐后台任务详情（ReaderExtensionViews.tsx），折行仅作用于当前 .code-block 的展示层，绝不改写原文或剪贴板内容。 */
+.code-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.code-header-actions .copy-code {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  min-height: 28px;
+}
+
+.code-wrap-toggle:not(.elves-focus-ring) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--control);
+  color: var(--text);
+  font-size: var(--control-font-size-sm, 12px);
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  user-select: none;
+  cursor: pointer;
+}
+
+.code-wrap-toggle:not(.elves-focus-ring)[aria-pressed="true"] {
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  border-color: var(--accent-solid);
+}
+
+.code-wrap-toggle:not(.elves-focus-ring):focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.code-wrap-icon {
+  display: inline-flex;
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.code-wrap-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .copy-code {
   border: 0;
   padding: 2px 5px;
@@ -293,10 +355,17 @@
   margin: 0;
   padding: 16px;
   overflow: auto;
+  white-space: pre;
   font-family: var(--code-font-family, "JetBrains Mono", Consolas, monospace);
   font-size: var(--code-font-size, 12px);
   font-weight: var(--code-font-weight, 400);
   line-height: 1.65;
+}
+
+.code-block.is-wrapped pre,
+.code-block.is-wrapped pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .code-block pre code {

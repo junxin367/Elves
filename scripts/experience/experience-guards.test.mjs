@@ -7,12 +7,13 @@ import path from "node:path";
 import test from "node:test";
 import { getMemberPath, hasAstNode, parseTsxFile, unwrapTsExpr } from "../harness-ast.mjs";
 import { isExperienceTriggerPath } from "./check.mjs";
-import { REPO_ROOT } from "./replay.mjs";
+import { synthesizeStreamFromStoredTurn } from "./derive.mjs";
+import { ITEM_UPDATED_EVENT, REPO_ROOT } from "./replay.mjs";
 import { analyzeE16FadeFrames } from "./scenarios/e16.mjs";
 import { analyzeTurnReplay } from "./probe.mjs";
 import { evaluateE2bSettledBlank } from "./scenarios/e2b.mjs";
 import { analyzeE18Collapse, analyzeE18Plain, buildE18CollapseResult, buildE18ComposerResult, buildE18PlainResult } from "./scenarios/e18.mjs";
-import { buildE21Result } from "./scenarios/e21.mjs";
+import { analyzeE21Frames, buildE21Result } from "./scenarios/e21.mjs";
 import { analyzeE25Samples } from "./scenarios/e25.mjs";
 import { isUnexpectedScrollUpJumpToTop } from "./scenarios/e5.mjs";
 import { buildStorageSeedScript } from "../parity/page-determinism.mjs";
@@ -550,4 +551,285 @@ test("验收修复（Neon #2 复验）：analyzeTurnReplay 保留负 blankPx 不
   assert.match(bad.summary, /被输入区遮挡 84\.2px/, "E2b 负 blankPx 摘要必须标明遮挡像素");
   const ok = evaluateE2bSettledBlank(26, 30);
   assert.equal(ok.ok, true, "正常正空白应通过");
+});
+
+test("阶段 3.6（3.6-8⑤ / UI-043）：synthesizeStreamFromStoredTurn 含管道表时按 18~24 字/块、24ms 间隔细切片（上限 360 块）", () => {
+  const rows = Array.from(
+    { length: 12 },
+    (_, idx) => `| **L${idx + 1}** | 单元格说明文本内容验证列宽稳定性 ${idx + 1} | \`task/preset-draft-${idx + 1}.json\` | 状态通过 |`,
+  );
+  const tableMd = `## 验收表\n\n| 编号 | 说明 | 路径 | 状态 |\n| --- | --- | --- | --- |\n${rows.join("\n")}`;
+  assert.ok(tableMd.length > 800, "测试夹具应超过 800 字以区分 16 块粗切片");
+  const synth = synthesizeStreamFromStoredTurn(
+    {
+      id: "turn-table-1",
+      status: "completed",
+      items: [
+        { id: "u1", type: "userMessage", text: "测试表格" },
+        { id: "a1", type: "agentMessage", status: "completed", text: tableMd },
+      ],
+    },
+    { backend: "antigravity" },
+  );
+  const answerEvents = synth.events.filter(([, ev]) => ev.method === ITEM_UPDATED_EVENT && ev.params?.item?.id === "a1");
+  assert.ok(answerEvents.length > 25, `含管道表回复应细切片，实际仅 ${answerEvents.length} 块`);
+  assert.ok(answerEvents.length <= 360, `切片数不应超过上限 360，实际 ${answerEvents.length}`);
+  const avgChars = tableMd.length / answerEvents.length;
+  assert.ok(avgChars >= 16 && avgChars <= 26, `平均块字数应在 18~24 附近，实际 ${avgChars.toFixed(1)}`);
+  const gapMs = answerEvents[1][0] - answerEvents[0][0];
+  assert.equal(gapMs, 24, `含管道表回复切片间隔应为 24ms，实际 ${gapMs}ms`);
+});
+
+test("阶段 3.6（3.6-9① / OPT-049 P-3）：synthesizeStreamFromStoredTurn 归一化秒级时间戳、重定基至当前时刻并平移条目及 messageMetadata 时间", () => {
+  const beforeNow = Date.now();
+  const origStartSec = 1766000000; // 秒级（< 1e11）
+  const origStartMs = origStartSec * 1000;
+  const origDurationMs = 498000; // 8m18s
+  const origEndSec = origStartSec + 498;
+  const synth = synthesizeStreamFromStoredTurn(
+    {
+      id: "turn-rebase-1",
+      status: "completed",
+      startedAt: origStartSec,
+      completedAt: origEndSec,
+      turnStartedAtMs: origStartSec,
+      turnCompletedAtMs: origEndSec,
+      durationMs: origDurationMs,
+      items: [
+        {
+          id: "u1",
+          type: "userMessage",
+          text: "请排查",
+          sentAtMs: origStartMs,
+          createdAtMs: origStartSec,
+          messageMetadata: { sentAtMs: origStartMs, createdAtMs: origStartSec },
+        },
+        {
+          id: "cmd1",
+          type: "commandExecution",
+          command: "echo ok",
+          status: "completed",
+          startedAtMs: origStartMs + 5000,
+          toolCallAtMs: origStartMs + 5000,
+          completedAtMs: origStartMs + 12000,
+        },
+        {
+          id: "a1",
+          type: "agentMessage",
+          status: "completed",
+          phase: "final_answer",
+          waveCompleted: true,
+          startedAtMs: origStartMs + 15000,
+          completedAtMs: origStartMs + origDurationMs,
+          sentAtMs: origStartMs + origDurationMs,
+          text: "已排查完毕。",
+        },
+      ],
+    },
+    { backend: "antigravity" },
+  );
+  const afterNow = Date.now();
+
+  const startedEv = synth.events.find(([, ev]) => ev.method === "turn/started")?.[1];
+  const completedEv = synth.events.find(([, ev]) => ev.method === "turn/completed")?.[1];
+  assert.ok(startedEv && completedEv, "应包含 turn/started 与 turn/completed");
+  const baseStartMs = startedEv.params.startedAtMs;
+  assert.ok(baseStartMs >= beforeNow - 10 && baseStartMs <= afterNow + 10, `turn/started.startedAtMs 应重定基到 Date.now()，实际 ${baseStartMs}`);
+  assert.equal(completedEv.params.completedAtMs, baseStartMs + origDurationMs, "turn/completed.completedAtMs 应等于 baseStartMs + actualDurationMs");
+  assert.equal(completedEv.params.turn.turnStartedAtMs, baseStartMs);
+  assert.equal(completedEv.params.turn.turnCompletedAtMs, baseStartMs + origDurationMs);
+  assert.equal(completedEv.params.turn.durationMs, origDurationMs);
+
+  const histTurn = synth.history.data[0];
+  assert.equal(histTurn.turnStartedAtMs, baseStartMs);
+  assert.equal(histTurn.turnCompletedAtMs, baseStartMs + origDurationMs);
+  assert.equal(histTurn.durationMs, origDurationMs);
+
+  const uItem = histTurn.items.find(it => it.id === "u1");
+  const cmdItem = histTurn.items.find(it => it.id === "cmd1");
+  const aItem = histTurn.items.find(it => it.id === "a1");
+  assert.equal(uItem.sentAtMs, baseStartMs);
+  assert.equal(uItem.createdAtMs, baseStartMs);
+  assert.equal(uItem.messageMetadata.sentAtMs, baseStartMs);
+  assert.equal(uItem.messageMetadata.createdAtMs, baseStartMs);
+  assert.equal(cmdItem.startedAtMs, baseStartMs + 5000);
+  assert.equal(cmdItem.toolCallAtMs, baseStartMs + 5000);
+  assert.equal(cmdItem.completedAtMs, baseStartMs + 12000);
+  assert.equal(aItem.startedAtMs, baseStartMs + 15000);
+  assert.equal(aItem.completedAtMs, baseStartMs + origDurationMs);
+  assert.equal(aItem.sentAtMs, baseStartMs + origDurationMs);
+
+  // 无 durationMs 时次选 origEndMs - origStartMs 正值，全无时间时回退 cursorMs
+  const noDurSynth = synthesizeStreamFromStoredTurn(
+    {
+      id: "turn-nodur",
+      status: "completed",
+      startedAt: origStartSec,
+      completedAt: origStartSec + 42,
+      items: [{ id: "a2", type: "agentMessage", status: "completed", text: "ok" }],
+    },
+    { backend: "antigravity" },
+  );
+  const noDurStart = noDurSynth.events.find(([, ev]) => ev.method === "turn/started")[1].params.startedAtMs;
+  const noDurEnd = noDurSynth.events.find(([, ev]) => ev.method === "turn/completed")[1].params.completedAtMs;
+  assert.equal(noDurEnd - noDurStart, 42000, "缺少 durationMs 时应取 origEndMs - origStartMs 正值");
+
+  const fallbackSynth = synthesizeStreamFromStoredTurn(
+    {
+      id: "turn-fallback",
+      status: "completed",
+      items: [{ id: "a3", type: "agentMessage", status: "completed", text: "hello" }],
+    },
+    { backend: "antigravity" },
+  );
+  const fbStart = fallbackSynth.events.find(([, ev]) => ev.method === "turn/started")[1].params.startedAtMs;
+  const fbDoneEv = fallbackSynth.events.find(([, ev]) => ev.method === "turn/completed");
+  assert.equal(fbDoneEv[1].params.completedAtMs - fbStart, fbDoneEv[0], "无原时间戳时应回退 cursorMs");
+});
+
+test("阶段 3.5+3.6 联合返工（S35-3 / S36-1）：probe 透传 hasComposerArea 防缺输入区假绿，derive 不被排队 userMessage 拉低起点且夹紧流式未来时间戳", () => {
+  // S35-3：hasComposerArea 缺失时 endSettledHasComposerArea 为 false，旧合成帧未填时兼容 true
+  const mkFrameWithComposer = (t, hasComposerArea) => ({
+    t,
+    now: t,
+    contentShown: true,
+    turn: {
+      blocks: [["b1", 1, 200, 40, 100]],
+      rows: [],
+      answer: 100,
+      blankPx: 24,
+      off: 0,
+      shrinkBuf: 0,
+      colored: 0,
+      codeLines: 0,
+      rawSymbols: 0,
+      thinking: false,
+      ...(hasComposerArea !== undefined ? { hasComposerArea } : {}),
+    },
+  });
+  const missingComposer = analyzeTurnReplay({
+    marks: [
+      ["出字", 1000],
+      ["结束", 2000],
+    ],
+    frames: [mkFrameWithComposer(1500, false), mkFrameWithComposer(3100, false)],
+    arrivals: [],
+    bigGapWindows: [],
+    commits: [],
+    answerLength: 100,
+  });
+  assert.equal(missingComposer.endSettledHasComposerArea, false, "S35-3：缺失 composer-area 时必须输出 endSettledHasComposerArea=false");
+  const legacyFrame = analyzeTurnReplay({
+    marks: [
+      ["出字", 1000],
+      ["结束", 2000],
+    ],
+    frames: [mkFrameWithComposer(1500, undefined), mkFrameWithComposer(3100, undefined)],
+    arrivals: [],
+    bigGapWindows: [],
+    commits: [],
+    answerLength: 100,
+  });
+  assert.equal(legacyFrame.endSettledHasComposerArea, true, "S35-3：旧合成帧无该字段时默认兼容 true");
+
+  // S36-1：排队 userMessage 提前 300s 发送时不得拉低 origStartMs，且流式中间帧不出现超前 baseStartMs + cursorMs 的未来时间戳、终态 items 保持完整
+  const execStartMs = 1766000300000;
+  const queuedUserSentMs = execStartMs - 300_000;
+  const wave2ToolStartMs = execStartMs + 250_000;
+  const synth = synthesizeStreamFromStoredTurn(
+    {
+      id: "turn-s36-1",
+      status: "completed",
+      durationMs: 280_000,
+      items: [
+        {
+          id: "u-queued",
+          type: "userMessage",
+          text: "排队发送的消息",
+          sentAtMs: queuedUserSentMs,
+          createdAtMs: queuedUserSentMs,
+          messageMetadata: { sentAtMs: queuedUserSentMs, createdAtMs: queuedUserSentMs },
+        },
+        {
+          id: "cmd-wave1",
+          type: "commandExecution",
+          command: "echo w1",
+          status: "completed",
+          startedAtMs: execStartMs,
+          toolCallAtMs: execStartMs,
+          completedAtMs: execStartMs + 5000,
+        },
+        {
+          id: "cmd-wave2",
+          type: "commandExecution",
+          command: "echo w2",
+          status: "completed",
+          startedAtMs: wave2ToolStartMs,
+          toolCallAtMs: wave2ToolStartMs,
+          completedAtMs: wave2ToolStartMs + 8000,
+          messageMetadata: { startedAtMs: wave2ToolStartMs, createdAtMs: wave2ToolStartMs },
+        },
+        {
+          id: "a-final",
+          type: "agentMessage",
+          status: "completed",
+          phase: "final_answer",
+          startedAtMs: wave2ToolStartMs + 10_000,
+          completedAtMs: execStartMs + 280_000,
+          text: "这是最终回答正文用于验证流式中间帧未来时间夹紧而不污染终态历史记录。",
+        },
+      ],
+    },
+    { backend: "antigravity" },
+  );
+  const startedEv = synth.events.find(([, ev]) => ev.method === "turn/started")?.[1];
+  const baseStartMs = startedEv.params.startedAtMs;
+  // 1) cmd-wave1 必须对齐 baseStartMs（未被提前 300s 的 userMessage 拉成 +300s）
+  const histCmd1 = synth.history.data[0].items.find(it => it.id === "cmd-wave1");
+  assert.equal(histCmd1.startedAtMs, baseStartMs, "S36-1：origStartMs 应优先取非 userMessage 执行起点，而非排队 userMessage.sentAtMs");
+
+  // 2) cmd-wave2 的流式 runningCopy 事件时间戳必须被夹紧至 <= baseStartMs + cursorMs
+  const runningWave2Entry = synth.events.find(
+    ([, ev]) => ev.method === ITEM_UPDATED_EVENT && ev.params?.item?.id === "cmd-wave2" && ev.params?.item?.status === "inProgress",
+  );
+  assert.ok(runningWave2Entry, "应包含 cmd-wave2 的 runningCopy 流式事件");
+  const [runningCursorMs, runningEv] = runningWave2Entry;
+  assert.ok(
+    runningEv.params.item.startedAtMs <= baseStartMs + runningCursorMs,
+    `S36-1：流式 runningCopy startedAtMs 不得超前当前帧（${runningEv.params.item.startedAtMs} > ${baseStartMs + runningCursorMs}）`,
+  );
+  assert.ok(
+    runningEv.params.item.messageMetadata.startedAtMs <= baseStartMs + runningCursorMs,
+    "S36-1：流式 runningCopy messageMetadata.startedAtMs 不得超前当前帧",
+  );
+
+  // 3) 终态 history.data[0] 中的 cmd-wave2 仍保留原平移后的真实波次时间（未被流式夹紧篡改引用）
+  const histCmd2 = synth.history.data[0].items.find(it => it.id === "cmd-wave2");
+  assert.equal(histCmd2.startedAtMs, baseStartMs + 250_000, "S36-1：夹紧流式中间帧不得篡改终态 items 引用");
+  assert.equal(histCmd2.messageMetadata.startedAtMs, baseStartMs + 250_000, "S36-1：夹紧流式中间帧不得篡改终态 messageMetadata 引用");
+});
+
+test("验收修复（Carbon #2）：analyzeE21Frames 必须检出活跃行期间单向列宽缩窄（Δ < -1.5px），不得仅在二次反向摆动时才计入违规", () => {
+  const mkTableFrame = (t, colWidths, chars) => ({
+    t,
+    hits: [],
+    scannedTextChars: chars,
+    table: [100, 140, 0, 2],
+    tables: [{ top: 100, height: 140, emptyRows: 0, bodyRows: 2, colWidths, tableWidth: 720, containerWidth: 800, hasColLock: true, hasActiveRow: true }],
+    inlineCodeCount: 0,
+    rawEmphasisHits: [],
+    tableNodeSwitches: 0,
+    colWidths,
+    cellCodeStates: [],
+  });
+  const m = analyzeE21Frames([
+    mkTableFrame(100, [100, 490.5, 110, 100], 200),
+    mkTableFrame(116, [100, 490.5, 110, 100], 230),
+    mkTableFrame(132, [100, 221.97, 300, 100], 260),
+    mkTableFrame(148, [100, 221.97, 300, 100], 290),
+  ]);
+  assert.ok(
+    m.activeRowColReversals >= 1,
+    `Carbon #2：活跃行期间第 2 列从 490.5px 单向暴缩至 221.97px 必须计入 activeRowColReversals（实测 ${m.activeRowColReversals}）`,
+  );
 });

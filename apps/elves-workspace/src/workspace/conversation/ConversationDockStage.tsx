@@ -606,10 +606,11 @@ export function ConversationDockStage({
   // 按 6072e9be6 恢复（LP-0647）：旧位置 assets/harness/features/queue/queued-edit-recovery.js:231-232
   // editState 为 committed 或 canceled 时不隐藏恢复横幅，继续展示已完成编辑核对提醒。
   const showRecovery = Boolean(props.queuedEditRecovery);
+  const hasGoalContext = goalBannerSlot !== undefined ? Boolean(goalBannerSlot) : pane.paneKind !== "side" && Boolean(props.activeGoal);
   const hasComposerContextContent =
-    resolvedHasComposerContextContent !== undefined
+    (resolvedHasComposerContextContent !== undefined
       ? resolvedHasComposerContextContent
-      : queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || Boolean(props.activeGoal);
+      : queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || hasGoalContext) || Boolean(goalBannerSlot);
   const approvalReadOnly = pane.capabilities.readOnly || !pane.capabilities.canApprove;
   // 用户要求问答与审核弹窗迁移至底部文档流避免遮挡正文，且问答（展开与收起）叠在消息队列上方、审核避让消息队列；（LP-0467 按 6072e9be6 恢复）
   const hasQuestionLayer = effectiveQuestions.length > 0 || effectiveElicitations.length > 0;
@@ -768,6 +769,7 @@ export function ConversationDockStage({
             </div>
           ) : null}
 
+          {/* 用户要求（UI-040）：移除 .goal-dock-slot 重复渲染，主会话目标卡融合进单层 .composer-context（-mb-[1px] 贴合 .composer），保持 --composer-dock-reserve border-box 零偏差。 */}
           {hasComposerContextContent ? (
             <DockComposerContextBar
               props={props}
@@ -776,11 +778,9 @@ export function ConversationDockStage({
               hasQueueRegion={hasQueueRegion}
               waitingForForm={waitingForForm}
               composerDisabled={composerDisabled}
+              goalBannerSlot={goalBannerSlot}
             />
           ) : null}
-
-          {/* 按 6072e9be6 恢复（LP-0606）：主面板目标卡（含空目标恢复行）位于队列区下方、输入框上方。 */}
-          {goalBannerSlot ? <div className="goal-dock-slot mx-[12px] mb-1.5 max-[760px]:mx-[8px]">{goalBannerSlot}</div> : null}
         </div>
 
         {/* 按 6072e9be6 恢复（LP-0085 / LP-0508 / LP-0509）：非 subagent 只读态、过期只读态与 externalWriter 态仍挂载 PromptComposer（内部按 readOnly 禁用发送），保留只读态提示词优化右键提示与设置弹窗不卸载。 */}

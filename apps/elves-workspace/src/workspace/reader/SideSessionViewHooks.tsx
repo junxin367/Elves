@@ -1,4 +1,5 @@
-import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { coreStateStore, getNativeConnectionVersion } from "../../protocol/core/state";
 import { workspaceStores } from "../../stores";
 import {
   type ReceiptTargetViewSlice,
@@ -9,9 +10,28 @@ import {
   useReceiptStore,
 } from "../../stores/receiptStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
+import type { SlashAutocompleteItem } from "../conversation/composerAutocompleteModel";
+import {
+  EMPTY_SLASH_AUTOCOMPLETE_ITEMS,
+  type InstanceModelCatalogEntry,
+  type SideSkillsCatalogParams,
+  type SkillCatalogUiState,
+  buildComposerModelCatalogMeta,
+  buildFastModeControllerDeps,
+  isFastModeCapabilitiesEnabled,
+  makeSkillCatalogUiState,
+  mapSkillCatalogEntriesToSlashItems,
+  peekInstanceModelCatalog,
+  peekMappedSkillCatalogItems,
+  resolveSideSkillsScope,
+  runInstanceFastCatalogLoad,
+  runSideSkillsLoad,
+  subscribeInstanceModelCatalog,
+  subscribeSkillCatalogScopeUpdates,
+} from "../conversation/composerCatalogHelpers";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import { areDraftContentsEqual } from "../conversation/composerModel";
-import type { ConversationBackend, PendingReceiptItem, PromptEditorHandle } from "../conversation/index";
+import type { ComposerModelCapability, ConversationBackend, PendingReceiptItem, PromptComposerFastModeState, PromptEditorHandle } from "../conversation/index";
 import {
   type PanePromptOptimizationContext,
   type PromptOptimizationRunnerViewState,
@@ -30,20 +50,45 @@ import {
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import { buildSideSessionMetricsInput } from "../runtime/sidePresenceManager";
 import {
+  createFastModeController,
   createSessionMetricsController,
   formatPromptOptimizationAppliedNotice,
   formatPromptOptimizationFailureNotice,
   isPromptOptimizationThreadReadOnly,
+  resolveComposerFastModeView,
+  resolveScopedThreadFastOverride,
   useExternalOwnershipActions,
 } from "../useWorkspaceRootAux";
 import { EMPTY_COMPOSER_DRAFT } from "../workspaceViewProjectors";
 import { type SideSessionViewProps, createSideCompactionHandlers, projectSideCompactionState, type useSideSessionMeta } from "./SideSessionViewParts";
 
-/** 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/session-composer.js:159 & session-send-controller.js:589-1091；侧边会话独立提示词优化与零抢焦守卫。 */
+/** 按 6072e9be6 恢复（LP-0113）并补齐 UI-042③：侧边会话独立提示词优化与零抢焦守卫，消费 `/` 待优化正文并在 applyDraft 同步刷新 ctxRef.current.draft。 */
 export function useSidePromptOptimization(ctx: PanePromptOptimizationContext) {
   const [view, setView] = useState<PromptOptimizationRunnerViewState>({ status: "idle", canUndo: false });
   const ctxRef = useRef<PanePromptOptimizationContext>(ctx);
-  ctxRef.current = { ...ctx, onViewChange: setView };
+  ctxRef.current = {
+    ...ctx,
+    onConsumePendingSlashText: nextText => {
+      ctxRef.current = {
+        ...ctxRef.current,
+        draft: { ...ctxRef.current.draft, text: nextText },
+      };
+    },
+    applyDraft: next => {
+      ctxRef.current = {
+        ...ctxRef.current,
+        draft: {
+          ...ctxRef.current.draft,
+          text: next.text,
+          skills: next.skills,
+          fileMentions: next.fileMentions,
+          inlineQuotes: next.inlineQuotes,
+        },
+      };
+      ctx.applyDraft(next);
+    },
+    onViewChange: setView,
+  };
   const runnerRef = useRef<ReturnType<typeof createPanePromptOptimizationRunner> | null>(null);
   if (!runnerRef.current) runnerRef.current = createPanePromptOptimizationRunner(() => ctxRef.current);
 
@@ -571,4 +616,218 @@ export function useSideReceiptOwner(
     [ownerKey, rawReceiptOwner, sideTargetActivity, sideTargetPending, threadId],
   );
   return { sideTargetKey, receiptOwner };
+}
+
+/**
+ * 用户要求（UI-042②）：侧边会话输入 `/` 时展示当前会话所属实例与工作目录可用 Skill，
+ * 按 (backend, instanceId, cwd) 复用并静默预热共享 Skill 缓存（paneScope: true），更新与失败期间保留已有目录。
+ */
+export function useSideSkillsCatalog(params: SideSkillsCatalogParams): {
+  readonly slashItems: readonly SlashAutocompleteItem[];
+  readonly loadingSkills: boolean;
+  readonly slashErrorMessage: string;
+  readonly onRefreshAntigravityCatalog: () => void;
+} {
+  const scope = resolveSideSkillsScope(params);
+  const { primaryKey, fallbackKey, syncKey } = scope;
+  const [skillState, setSkillState] = useState<SkillCatalogUiState>(() =>
+    makeSkillCatalogUiState(
+      primaryKey,
+      peekMappedSkillCatalogItems(params.composer, primaryKey, fallbackKey, params.backend) ?? EMPTY_SLASH_AUTOCOMPLETE_ITEMS,
+    ),
+  );
+  const [invalidationRev, setInvalidationRev] = useState(0);
+  const lastInvalidationRevRef = useRef(0);
+  const latestRef = useRef({ params, scope });
+
+  useLayoutEffect(() => {
+    latestRef.current = { params, scope };
+  }, [params, scope]);
+
+  useEffect(
+    () =>
+      subscribeSkillCatalogScopeUpdates(
+        params.composer,
+        primaryKey,
+        fallbackKey,
+        () => latestRef.current.params.backend,
+        () => setInvalidationRev(v => v + 1),
+        setSkillState,
+      ),
+    [params.composer, fallbackKey, primaryKey],
+  );
+
+  useEffect(() => {
+    const force = invalidationRev !== lastInvalidationRevRef.current;
+    lastInvalidationRevRef.current = invalidationRev;
+    return runSideSkillsLoad(latestRef.current.params, latestRef.current.scope, force, setSkillState);
+  }, [params.composer, syncKey, invalidationRev]);
+
+  const onRefreshAntigravityCatalog = useCallback(() => {
+    const { params: cur, scope: curScope } = latestRef.current;
+    const loadSkillsFn = cur.composer?.loadSkills;
+    if (cur.backend !== "antigravity" || !cur.paneOnline || cur.isReadOnly || !cur.threadId || typeof loadSkillsFn !== "function") return;
+    void loadSkillsFn({
+      backend: "antigravity",
+      instanceId: cur.instanceId,
+      threadId: cur.threadId,
+      ...(curScope.effectiveCwd ? { cwd: curScope.effectiveCwd } : {}),
+      paneScope: true,
+      interactive: true,
+      background: false,
+      forceReload: true,
+    })
+      .then(snap => {
+        const mapped = mapSkillCatalogEntriesToSlashItems(snap.skills ?? [], "antigravity");
+        setSkillState(prev => (prev.scopeKey === curScope.primaryKey ? makeSkillCatalogUiState(curScope.primaryKey, mapped) : prev));
+      })
+      .catch(() => {});
+  }, []);
+
+  const scopeMatches = skillState.scopeKey === primaryKey;
+  return {
+    slashItems: scopeMatches ? skillState.items : EMPTY_SLASH_AUTOCOMPLETE_ITEMS,
+    loadingSkills: scopeMatches ? skillState.loading : false,
+    slashErrorMessage: scopeMatches ? skillState.errorMessage : "",
+    onRefreshAntigravityCatalog,
+  };
+}
+
+interface SideFastModeParams {
+  readonly composer: ComposerController;
+  readonly authScope: string;
+  readonly capabilities: AuthControllerState["capabilities"];
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly threadId: string;
+  readonly selectedModelId: string;
+  readonly models: readonly ComposerModelCapability[];
+  readonly threadFastMode: boolean | undefined;
+  readonly visible: boolean;
+  readonly connected: boolean;
+  readonly readOnly: boolean;
+  readonly busySending: boolean;
+  readonly hasPendingReceipt: boolean;
+  readonly onReloadThread: (threadId: string) => Promise<unknown>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}
+
+/**
+ * 用户要求（UI-017）：侧边 Codex 会话接入与主会话一致的 Fast 模式开关与原因反馈，
+ * 复用 resolveComposerFastModeView 与 createFastModeController，隔离侧边写入锁与线程状态。
+ */
+export function useSideFastMode(params: SideFastModeParams): {
+  readonly fastMode: PromptComposerFastModeState | null;
+  readonly onToggleFastMode: (nextEnabled: boolean) => void;
+} {
+  const fastSupported = isFastModeCapabilitiesEnabled(params.backend, params.capabilities);
+  const [catalogState, setCatalogState] = useState<InstanceModelCatalogEntry>(() =>
+    peekInstanceModelCatalog(params.composer, params.instanceId, params.backend, fastSupported),
+  );
+  const [catalogRev, setCatalogRev] = useState(0);
+  const [threadFastOverride, setThreadFastOverride] = useState<{ readonly scope: string; readonly threadId: string; readonly enabled: boolean } | null>(null);
+  const [fastLoading, setFastLoading] = useState(false);
+  const [connVer, setConnVer] = useState<number>(() => getNativeConnectionVersion());
+  const fastContextRef = useRef<SideFastModeParams>(params);
+  const fastCtrlRef = useRef<ReturnType<typeof createFastModeController> | null>(null);
+
+  useLayoutEffect(() => {
+    fastContextRef.current = params;
+    if (!fastCtrlRef.current) {
+      let ctrl!: ReturnType<typeof createFastModeController>;
+      ctrl = createFastModeController(
+        buildFastModeControllerDeps({
+          getContext: () => {
+            const cur = fastContextRef.current;
+            return {
+              authScope: cur.authScope,
+              backend: cur.backend,
+              instanceId: cur.instanceId,
+              creating: false,
+              threadId: cur.threadId || null,
+              modelId: cur.selectedModelId,
+              nativeConnectionVersion: getNativeConnectionVersion(),
+              busySending: cur.busySending,
+              hasPendingReceipt: cur.hasPendingReceipt,
+            };
+          },
+          getComposer: () => fastContextRef.current.composer,
+          onApplyThreadFast: (tid, enabled) => {
+            setThreadFastOverride({ scope: fastContextRef.current.authScope, threadId: tid, enabled });
+            workspaceStores.threadLive.getState().ingestThreadMeta(tid, { fastMode: enabled });
+          },
+          onReloadThread: tid => fastContextRef.current.onReloadThread(tid),
+          onWritingChange: () => setFastLoading(ctrl.isWritingForCurrent()),
+          showNotice: (msg, isErr) => fastContextRef.current.onNotice?.(msg, isErr),
+        }),
+      );
+      fastCtrlRef.current = ctrl;
+    }
+  }, [params]);
+
+  const resetKey = `${params.authScope}|${params.instanceId}|${params.threadId}|${String(params.threadFastMode)}`;
+  useEffect(() => {
+    setThreadFastOverride(null);
+    setFastLoading(Boolean(fastCtrlRef.current?.isWritingForCurrent()));
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (!fastSupported || !params.instanceId) return;
+    return subscribeInstanceModelCatalog(params.composer, params.instanceId, () => setCatalogRev(v => v + 1));
+  }, [params.composer, fastSupported, params.instanceId]);
+
+  const loadKey = `${fastSupported ? 1 : 0}|${params.authScope}|${params.backend}|${params.instanceId}|${params.threadId}|${params.visible ? 1 : 0}|${params.connected ? 1 : 0}`;
+  useEffect(() => {
+    const cur = fastContextRef.current;
+    return runInstanceFastCatalogLoad({
+      composer: cur.composer,
+      backend: cur.backend,
+      instanceId: cur.instanceId,
+      threadId: cur.threadId,
+      visible: cur.visible,
+      connected: cur.connected,
+      fastSupported,
+      setCatalogState,
+    });
+  }, [params.composer, fastSupported, loadKey, catalogRev]);
+
+  useEffect(() => {
+    const syncConnVer = () => setConnVer(getNativeConnectionVersion());
+    syncConnVer();
+    return coreStateStore.subscribe(syncConnVer);
+  }, []);
+
+  const matched = catalogState.instanceId === params.instanceId;
+  const modelCatalog = buildComposerModelCatalogMeta(matched ? catalogState.snap : null, params.models, matched ? catalogState.error : "");
+  const preference = resolveScopedThreadFastOverride({
+    authScope: params.authScope,
+    selectedThreadId: params.threadId || null,
+    override: threadFastOverride,
+    fallback: params.threadFastMode,
+  });
+  const fastView = resolveComposerFastModeView({
+    capabilities: params.capabilities,
+    backend: params.backend,
+    creating: false,
+    selectedThreadId: params.threadId || null,
+    selectedModelId: params.selectedModelId,
+    modelCatalog,
+    fastOwner: JSON.stringify([params.authScope, params.instanceId, connVer]),
+    preference,
+    writing: fastLoading,
+    connected: params.connected,
+    readOnly: params.readOnly,
+    busySending: params.busySending,
+    hasPendingReceipt: params.hasPendingReceipt,
+  });
+
+  const onToggleFastMode = useCallback(
+    (nextEnabled: boolean) => {
+      if (!fastView.state || fastView.state.disabled || fastLoading) return;
+      void fastCtrlRef.current?.toggle({ nextEnabled, supported: fastView.supported, canDisable: fastView.canDisable });
+    },
+    [fastLoading, fastView],
+  );
+
+  return { fastMode: fastView.state, onToggleFastMode };
 }

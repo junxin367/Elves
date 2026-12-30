@@ -408,17 +408,21 @@ export function ReasoningOutputBody({
   streaming,
   resetKey,
   pacerKey,
+  wrapScopeKey,
   paneActive = true,
   onOpenFileLink,
   onCopyCode,
+  onMermaidModeToggle,
 }: {
   readonly text: string;
   readonly streaming: boolean;
   readonly resetKey: string;
   readonly pacerKey?: string | null;
+  readonly wrapScopeKey?: string;
   readonly paneActive?: boolean;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
+  readonly onMermaidModeToggle?: () => void;
 }) {
   const outputRef = useRef<HTMLDivElement | null>(null);
   const pacedText = useOnDemandStreamPacedText(pacerKey ?? `reasoning:${resetKey}`, text, streaming, { active: paneActive !== false });
@@ -432,7 +436,14 @@ export function ReasoningOutputBody({
       {pacedText ? (
         <>
           <div ref={outputRef} className="tool-output reasoning-output markdown">
-            <MarkdownView text={visibleText} streaming={effectiveStreaming} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
+            <MarkdownView
+              text={visibleText}
+              streaming={effectiveStreaming}
+              wrapScopeKey={wrapScopeKey}
+              onOpenFileLink={onOpenFileLink}
+              onCopyCode={onCopyCode}
+              onMermaidModeToggle={onMermaidModeToggle}
+            />
           </div>
           {hasMore ? (
             <div className="mt-1">
@@ -456,18 +467,22 @@ export function PaginatedMarkdownOutputBody({
   text,
   streaming,
   resetKey,
+  wrapScopeKey,
   backendTruncated = false,
   outputSummary,
   onOpenFileLink,
   onCopyCode,
+  onMermaidModeToggle,
 }: {
   readonly text?: string;
   readonly streaming: boolean;
   readonly resetKey: string;
+  readonly wrapScopeKey?: string;
   readonly backendTruncated?: boolean;
   readonly outputSummary?: string;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
+  readonly onMermaidModeToggle?: () => void;
 }) {
   const { shownChars, showMore } = usePaginatedShownChars(resetKey);
   const raw = text ?? "";
@@ -481,7 +496,14 @@ export function PaginatedMarkdownOutputBody({
     >
       {raw ? (
         <>
-          <MarkdownView text={visibleText} streaming={streaming} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
+          <MarkdownView
+            text={visibleText}
+            streaming={streaming}
+            wrapScopeKey={wrapScopeKey}
+            onOpenFileLink={onOpenFileLink}
+            onCopyCode={onCopyCode}
+            onMermaidModeToggle={onMermaidModeToggle}
+          />
           {hasMore ? (
             <div>
               <Button variant="text" size="sm" aria-label="显示更多输出" onClick={showMore} className="text-[0.85714rem]">

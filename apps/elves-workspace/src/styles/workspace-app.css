@@ -587,22 +587,6 @@
     margin: 0 6px -6px;
     padding-bottom: 5px;
   }
-
-  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .goal-dock-slot {
-    margin: 0 6px -6px;
-  }
-
-  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .goal-dock-slot > * {
-    border-bottom: 0;
-    border-bottom-left-radius: 0;
-    border-bottom-right-radius: 0;
-    padding-bottom: 11px;
-  }
-
-  .conversation-pane[data-pane-kind="main"][data-dock-overlay="true"] .composer-context + .goal-dock-slot > * {
-    border-top-left-radius: 0;
-    border-top-right-radius: 0;
-  }
 }
 
 .conversation-pane > [data-role="composer-dock-stage"] > .scroll-to-bottom {
@@ -1662,7 +1646,8 @@
   animation: fast-flow calc(2s / 1.5) linear 1.5 forwards;
   pointer-events: none;
 }
-.composer-toolbar .fast-button:disabled .fast-bolt::after {
+.composer-toolbar .fast-button:disabled .fast-bolt::after,
+.composer-toolbar .fast-button[aria-disabled="true"] .fast-bolt::after {
   animation-play-state: paused;
 }
 @keyframes fast-flow {

@@ -7168,14 +7168,21 @@ test("2026-12-22 回归：侧边会话透传 contextWindowInfo 上下文用量�
   });
   assert.equal(agyUnsupported.compactionDisabled, true);
 
-  // Codex 执行中保持禁用（对齐基线 6072e9be6 session-menu-controller.js:806）
+  // 用户要求（UI-016 / OPT-003）：Codex 执行中允许手动压缩入队（仅 thread.capabilities.compact === false 时禁用）
   const codexRunning = compactionMod.resolveThreadCompactionControlState({
     ...baseParams,
     activeBackend: "codex",
     thread: { id: "side-t1", capabilities: { compact: true } },
   });
   assert.equal(codexRunning.canCompact, true);
-  assert.equal(codexRunning.compactionDisabled, true);
+  assert.equal(codexRunning.compactionDisabled, false, "UI-016：Codex 会话执行中允许手动压缩入队");
+
+  const codexUnsupportedRunning = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "codex",
+    thread: { id: "side-t1", capabilities: { compact: false } },
+  });
+  assert.equal(codexUnsupportedRunning.compactionDisabled, true, "UI-016：Codex 显式关闭 compact 能力时仍须禁用");
 
   // Claude 执行中仅在 remoteQueue / nativeQueue 可用时放行
   const claudeNoQueue = compactionMod.resolveThreadCompactionControlState({
@@ -8337,5 +8344,217 @@ test("阶段 3 返工回归（R8）：跨面板引用定位到主面板时自动
     unregActive();
     globalThis.document = prevDocument;
     globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});
+
+test("回归（UI-042①）：syncDomSelectionToView 保留反向选区支持连续 Shift+ArrowLeft/Right 跨芯片双向扩缩选", async () => {
+  const [pmApi, pmVendor] = await Promise.all([
+    import("../assets/harness/features/composer/prosemirror-prompt.js"),
+    import("../assets/harness/vendor/prosemirror.esm.js"),
+  ]);
+
+  // 文档结构：<p>"ab" [fileMention] "cd"</p>
+  // pos: 1..3 = "ab", 3..4 = fileMention(nodeSize=1), 4..6 = "cd"
+  const doc = pmApi.buildDocFromParts("abcd", [], false, null, [{ path: "src/app.ts", isDir: false, _offset: 2, _order: 0 }], []);
+  let currentState = pmVendor.EditorState.create({
+    doc,
+    selection: pmVendor.TextSelection.create(doc, 6, 6),
+  });
+
+  const textLeft = { nodeType: 3, data: "ab" };
+  const textRight = { nodeType: 3, data: "cd" };
+  // 模拟 DOM 节点文档序比较：textLeft 在 textRight 前面
+  textLeft.compareDocumentPosition = other => (other === textRight ? 4 : 0);
+  textRight.compareDocumentPosition = other => (other === textLeft ? 2 : 0);
+
+  const fakePrompt = {
+    contains: n => n === textLeft || n === textRight,
+  };
+  let updateCount = 0;
+  const fakeView = {
+    isDestroyed: false,
+    composing: false,
+    dom: fakePrompt,
+    get state() {
+      return currentState;
+    },
+    posAtDOM: (node, offset) => {
+      if (node === textLeft) return 1 + offset;
+      if (node === textRight) return 4 + offset;
+      return 1;
+    },
+    updateState(next) {
+      updateCount += 1;
+      currentState = next;
+    },
+  };
+
+  let mockDomSel = null;
+  const origWin = globalThis.window;
+  globalThis.window = {
+    getSelection: () => mockDomSel,
+  };
+
+  const setDomSelection = (anchorNode, anchorOffset, focusNode, focusOffset) => {
+    const anchorPos = fakeView.posAtDOM(anchorNode, anchorOffset);
+    const focusPos = fakeView.posAtDOM(focusNode, focusOffset);
+    const backward = anchorPos > focusPos;
+    const startContainer = backward ? focusNode : anchorNode;
+    const startOffset = backward ? focusOffset : anchorOffset;
+    const endContainer = backward ? anchorNode : focusNode;
+    const endOffset = backward ? anchorOffset : focusOffset;
+    mockDomSel = {
+      rangeCount: 1,
+      anchorNode,
+      anchorOffset,
+      focusNode,
+      focusOffset,
+      isCollapsed: anchorPos === focusPos,
+      getRangeAt: () => ({
+        collapsed: anchorPos === focusPos,
+        startContainer,
+        startOffset,
+        endContainer,
+        endOffset,
+      }),
+    };
+  };
+
+  try {
+    // 1) 从末尾 (pos=6) 连续 Shift+ArrowLeft 向左扩选文字并跨越原子芯片
+    setDomSelection(textRight, 2, textRight, 1);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6, "第 1 次 Shift+Left 后 anchor 必须停在 6");
+    assert.equal(currentState.selection.head, 5, "第 1 次 Shift+Left 后 head 必须左移到 5");
+
+    // 同一选区重复触发 selectionchange 不得重复 updateState
+    const countBeforeDup = updateCount;
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(updateCount, countBeforeDup, "anchor 与 head 未变化时不得重复调用 updateState");
+
+    // 第 2 次 Shift+Left：选中 "cd"
+    setDomSelection(textRight, 2, textRight, 0);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 4);
+
+    // 第 3 次 Shift+Left：跨越 fileMention 芯片到 textLeft 末尾 (pos=3)
+    setDomSelection(textRight, 2, textLeft, 2);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 3);
+
+    // 第 4 次 Shift+Left：继续选中 'b' (pos=2)
+    setDomSelection(textRight, 2, textLeft, 1);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 2);
+
+    // 2) 反向选区下按 Shift+ArrowRight 向右缩选（含跨过芯片吐出 fileMention）
+    setDomSelection(textRight, 2, textLeft, 2);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 3);
+
+    setDomSelection(textRight, 2, textRight, 0);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 4, "反向选区按 Shift+Right 缩选跨过原子芯片时不得被边缘保护卡死回拉");
+
+    // 3) 同区间从正向翻转为反向时必须更新选区方向
+    currentState = currentState.apply(currentState.tr.setSelection(pmVendor.TextSelection.create(doc, 4, 6)));
+    const countBeforeFlip = updateCount;
+    setDomSelection(textRight, 2, textRight, 0);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(updateCount, countBeforeFlip + 1, "from/to 相同但方向由正转反时必须更新 state");
+    assert.equal(currentState.selection.anchor, 6);
+    assert.equal(currentState.selection.head, 4);
+
+    // 4) 正向跨芯片扩选后按 Shift+ArrowLeft 向左缩选吐出芯片
+    currentState = currentState.apply(currentState.tr.setSelection(pmVendor.TextSelection.create(doc, 1, 4)));
+    setDomSelection(textLeft, 0, textLeft, 2);
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentState.selection.anchor, 1);
+    assert.equal(currentState.selection.head, 3, "正向非全选选区按 Shift+Left 缩选跨过原子芯片时不得被边缘保护回拉");
+
+    // 5) 阶段 3.5+3.6 联合返工（R36-3）：父元素 <p> 与子文本节点 compareDocumentPosition 返回 20（CONTAINED_BY|FOLLOWING）时
+    //    不得因 (20 & 2) === 0 误判为正向，必须落入 resolveDomPointToPmPos 正确识别反向选区
+    const fakeParagraph = {
+      nodeType: 1,
+      compareDocumentPosition: other => (other === textRight ? 20 : 0),
+    };
+    const fakeViewWithParent = {
+      ...fakeView,
+      posAtDOM: (node, offset) => {
+        if (node === fakeParagraph) return offset === 3 ? 6 : 1;
+        return fakeView.posAtDOM(node, offset);
+      },
+    };
+    const fakePromptWithParent = {
+      contains: n => n === fakeParagraph || n === textLeft || n === textRight,
+    };
+    currentState = currentState.apply(currentState.tr.setSelection(pmVendor.TextSelection.create(doc, 6, 6)));
+    // Range 为 (textRight, 1) -> (textRight, 2)，而 DOM Selection anchor 落在父 <p> offset=3（pos=6）、focus 落在 textRight offset=1（pos=5）
+    mockDomSel = {
+      rangeCount: 1,
+      anchorNode: fakeParagraph,
+      anchorOffset: 3,
+      focusNode: textRight,
+      focusOffset: 1,
+      isCollapsed: false,
+      getRangeAt: () => ({
+        collapsed: false,
+        startContainer: textRight,
+        startOffset: 1,
+        endContainer: textRight,
+        endOffset: 2,
+      }),
+    };
+    pmApi.syncDomSelectionToView(fakeViewWithParent, fakePromptWithParent);
+    assert.equal(currentState.selection.anchor, 6, "R36-3：父 <p> compareDocumentPosition(textChild)=20 时反向选区 anchor 必须停在 6");
+    assert.equal(currentState.selection.head, 5, "R36-3：父 <p> compareDocumentPosition(textChild)=20 时反向选区 head 必须左移到 5");
+
+    // 6) R36-3：<p>"ab"[compactBadge]</p>（末尾无 leafText 原子芯片）在 Ctrl+A 全选后按 Shift+ArrowLeft 缩选进入纯文本节点时，
+    //    不得被 curIsFullDocSelection 边缘保护拉回末尾芯片
+    const docTrailingAtom = pmApi.buildDocFromParts("ab", [], false, null, [], [{ id: "iq-tail", kind: "message", text: "引用", _offset: 2, _order: 0 }]);
+    let tailState = pmVendor.EditorState.create({
+      doc: docTrailingAtom,
+      selection: pmVendor.TextSelection.create(docTrailingAtom, 1, docTrailingAtom.content.size - 1),
+    });
+    const textAb = { nodeType: 3, data: "ab" };
+    const tailPrompt = { contains: n => n === textAb };
+    const tailView = {
+      isDestroyed: false,
+      composing: false,
+      dom: tailPrompt,
+      get state() {
+        return tailState;
+      },
+      posAtDOM: (node, offset) => (node === textAb ? 1 + offset : 1),
+      updateState(next) {
+        tailState = next;
+      },
+    };
+    mockDomSel = {
+      rangeCount: 1,
+      anchorNode: textAb,
+      anchorOffset: 0,
+      focusNode: textAb,
+      focusOffset: 2,
+      isCollapsed: false,
+      getRangeAt: () => ({
+        collapsed: false,
+        startContainer: textAb,
+        startOffset: 0,
+        endContainer: textAb,
+        endOffset: 2,
+      }),
+    };
+    pmApi.syncDomSelectionToView(tailView, tailPrompt);
+    assert.equal(tailState.selection.anchor, 1, "R36-3：Ctrl+A 后 Shift+ArrowLeft 退回文本末尾时 anchor 保持 1");
+    assert.equal(tailState.selection.head, 3, "R36-3：focusNode 为文本节点时不得把 head 拉回末尾原子芯片（pos=4）");
+  } finally {
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
   }
 });

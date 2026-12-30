@@ -415,6 +415,121 @@ export function buildE18ComposerResult({ device, initial, peakLines, peakAreaHei
   });
 }
 
+/** 在已打开的空草稿独立会话页面内执行 E18③（供独立 runE18Composer 与桌面/手机静态合包共用）。 */
+export async function measureE18ComposerInApp({ cdp, device, limits }) {
+  const readComposerMetrics = () =>
+    cdp.eval(`(() => {
+      const area = document.querySelector('[data-role="composer-area"]');
+      const ed = document.querySelector(".ProseMirror, .prompt-editor");
+      const s = window.__ux?.scroller?.();
+      const pane = document.querySelector('.conversation-pane[data-pane-kind="main"]');
+      // 阶段 3.6（3.6-9② / OPT-049 P-4a）：多保活槽并存时限定查询激活保活槽，防止命中第 0 号隐藏槽。
+      const activeHost =
+        pane?.querySelector('[data-engine="virtual-transcript"][data-keepalive-active="true"]') ||
+        pane?.querySelector('[role="log"]')?.closest?.('[data-engine="virtual-transcript"]') ||
+        null;
+      const clipEl = activeHost?.querySelector('[data-role="virtual-transcript-clip"]') || null;
+      const clipOverflowY = clipEl ? getComputedStyle(clipEl).overflowY : null;
+      const cleaned = (ed?.innerText || "").replace(/\\u200b/g, "");
+      const lines = cleaned.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean).length;
+      const off = s ? +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1) : 999;
+      return {
+        areaHeight: area ? Math.round(area.getBoundingClientRect().height * 10) / 10 : 0,
+        lines,
+        off,
+        hasClipHost: Boolean(clipEl),
+        clipOverflowY,
+      };
+    })()`);
+
+  const initial = await readComposerMetrics();
+
+  // 参照 OPT-042 checks.mjs A9：仅记录真正画到屏幕上的帧，跳过绘制后取样前组件再次修改的中间状态
+  await cdp.eval(`(() => {
+    const pane = document.querySelector('.conversation-pane[data-pane-kind="main"]');
+    window.__e18GapActive = true;
+    window.__e18Gaps = [];
+    window.__e18Skipped = 0;
+    window.__e18Missing = 0;
+    window.__e18ChangedAfterFrame = false;
+    const mo = new MutationObserver(() => { window.__e18ChangedAfterFrame = true; });
+    if (pane) mo.observe(pane, { childList: true, characterData: true, subtree: true });
+    window.__e18Mo = mo;
+    const measure = () => {
+      const s = window.__ux?.scroller?.();
+      const area = document.querySelector('[data-role="composer-area"]');
+      if (!s || !area) return NaN;
+      const rows = [...s.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]')].filter(el => window.__ux.visible(el, s));
+      if (!rows.length) return NaN;
+      const last = rows.reduce((m, e) => (Number(e.dataset.index) > Number(m.dataset.index) ? e : m));
+      return area.getBoundingClientRect().top - last.getBoundingClientRect().bottom;
+    };
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      if (!window.__e18GapActive) return;
+      if (window.__e18ChangedAfterFrame) {
+        window.__e18Skipped += 1;
+        return;
+      }
+      const v = measure();
+      if (!Number.isFinite(v)) {
+        window.__e18Missing += 1;
+        return;
+      }
+      window.__e18Gaps.push(Math.round(v * 10) / 10);
+    };
+    const loop = () => {
+      if (!window.__e18GapActive) return;
+      window.__e18ChangedAfterFrame = false;
+      ch.port2.postMessage(0);
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+    return 1;
+  })()`);
+
+  await sleep(160);
+  await clickElement(cdp, [".ProseMirror", ".prompt-editor"]);
+  await sleep(120);
+
+  let peakLines = 0;
+  let peakAreaHeight = initial.areaHeight;
+  let clearedState = initial;
+
+  for (let round = 0; round < 2; round += 1) {
+    for (let i = 0; i < 8; i += 1) {
+      await cdp.send("Input.insertText", { text: `第 ${i + 1} 行内容：验证输入区增高不播放平滑上移` });
+      if (i < 7) {
+        await sendComposerShortcut(cdp, { downType: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
+      }
+      await sleep(30);
+    }
+    await sleep(320);
+    const grown = await readComposerMetrics();
+    if (grown.lines > peakLines) peakLines = grown.lines;
+    if (grown.areaHeight > peakAreaHeight) peakAreaHeight = grown.areaHeight;
+
+    // 全选清空回 1 行
+    await sendComposerShortcut(cdp, { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
+    await sendComposerShortcut(cdp, { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    await sleep(320);
+    clearedState = await readComposerMetrics();
+  }
+
+  const sampled = await cdp.eval(`(() => {
+    window.__e18GapActive = false;
+    window.__e18Mo?.disconnect?.();
+    return {
+      gaps: window.__e18Gaps || [],
+      skipped: window.__e18Skipped || 0,
+      missing: window.__e18Missing || 0,
+      errors: window.__ux?.errors || [],
+    };
+  })()`);
+
+  return buildE18ComposerResult({ device, initial, peakLines, peakAreaHeight, clearedState, sampled, limits });
+}
+
 /**
  * E18③：电脑和手机，会话空闲、停在底部，输入框换行到 8 行再清空，
  * 参照 OPT-042 checks.mjs A9 的绘制后取样法，逐帧核验最后一条消息到 [data-role="composer-area"] 顶边距离变化 ≤ 1.5px。
@@ -433,113 +548,7 @@ export async function runE18Composer({ device, assetRoot, limits }) {
   });
 
   try {
-    const { cdp } = app;
-    const readComposerMetrics = () =>
-      cdp.eval(`(() => {
-        const area = document.querySelector('[data-role="composer-area"]');
-        const ed = document.querySelector(".ProseMirror, .prompt-editor");
-        const s = window.__ux?.scroller?.();
-        const pane = document.querySelector('.conversation-pane[data-pane-kind="main"]');
-        const clipEl = pane?.querySelector('[data-role="virtual-transcript-clip"]') || null;
-        const clipOverflowY = clipEl ? getComputedStyle(clipEl).overflowY : null;
-        const cleaned = (ed?.innerText || "").replace(/\\u200b/g, "");
-        const lines = cleaned.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean).length;
-        const off = s ? +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1) : 999;
-        return {
-          areaHeight: area ? Math.round(area.getBoundingClientRect().height * 10) / 10 : 0,
-          lines,
-          off,
-          hasClipHost: Boolean(clipEl),
-          clipOverflowY,
-        };
-      })()`);
-
-    const initial = await readComposerMetrics();
-
-    // 参照 OPT-042 checks.mjs A9：仅记录真正画到屏幕上的帧，跳过绘制后取样前组件再次修改的中间状态
-    await cdp.eval(`(() => {
-      const pane = document.querySelector('.conversation-pane[data-pane-kind="main"]');
-      window.__e18GapActive = true;
-      window.__e18Gaps = [];
-      window.__e18Skipped = 0;
-      window.__e18Missing = 0;
-      window.__e18ChangedAfterFrame = false;
-      const mo = new MutationObserver(() => { window.__e18ChangedAfterFrame = true; });
-      if (pane) mo.observe(pane, { childList: true, characterData: true, subtree: true });
-      window.__e18Mo = mo;
-      const measure = () => {
-        const s = window.__ux?.scroller?.();
-        const area = document.querySelector('[data-role="composer-area"]');
-        if (!s || !area) return NaN;
-        const rows = [...s.querySelectorAll('[data-role="virtual-transcript-list"] > [data-index]')].filter(el => window.__ux.visible(el, s));
-        if (!rows.length) return NaN;
-        const last = rows.reduce((m, e) => (Number(e.dataset.index) > Number(m.dataset.index) ? e : m));
-        return area.getBoundingClientRect().top - last.getBoundingClientRect().bottom;
-      };
-      const ch = new MessageChannel();
-      ch.port1.onmessage = () => {
-        if (!window.__e18GapActive) return;
-        if (window.__e18ChangedAfterFrame) {
-          window.__e18Skipped += 1;
-          return;
-        }
-        const v = measure();
-        if (!Number.isFinite(v)) {
-          window.__e18Missing += 1;
-          return;
-        }
-        window.__e18Gaps.push(Math.round(v * 10) / 10);
-      };
-      const loop = () => {
-        if (!window.__e18GapActive) return;
-        window.__e18ChangedAfterFrame = false;
-        ch.port2.postMessage(0);
-        requestAnimationFrame(loop);
-      };
-      requestAnimationFrame(loop);
-      return 1;
-    })()`);
-
-    await sleep(160);
-    await clickElement(cdp, [".ProseMirror", ".prompt-editor"]);
-    await sleep(120);
-
-    let peakLines = 0;
-    let peakAreaHeight = initial.areaHeight;
-    let clearedState = initial;
-
-    for (let round = 0; round < 2; round += 1) {
-      for (let i = 0; i < 8; i += 1) {
-        await cdp.send("Input.insertText", { text: `第 ${i + 1} 行内容：验证输入区增高不播放平滑上移` });
-        if (i < 7) {
-          await sendComposerShortcut(cdp, { downType: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
-        }
-        await sleep(30);
-      }
-      await sleep(320);
-      const grown = await readComposerMetrics();
-      if (grown.lines > peakLines) peakLines = grown.lines;
-      if (grown.areaHeight > peakAreaHeight) peakAreaHeight = grown.areaHeight;
-
-      // 全选清空回 1 行
-      await sendComposerShortcut(cdp, { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
-      await sendComposerShortcut(cdp, { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
-      await sleep(320);
-      clearedState = await readComposerMetrics();
-    }
-
-    const sampled = await cdp.eval(`(() => {
-      window.__e18GapActive = false;
-      window.__e18Mo?.disconnect?.();
-      return {
-        gaps: window.__e18Gaps || [],
-        skipped: window.__e18Skipped || 0,
-        missing: window.__e18Missing || 0,
-        errors: window.__ux?.errors || [],
-      };
-    })()`);
-
-    return [buildE18ComposerResult({ device, initial, peakLines, peakAreaHeight, clearedState, sampled, limits })];
+    return [await measureE18ComposerInApp({ cdp: app.cdp, device, limits })];
   } finally {
     await app.close();
   }

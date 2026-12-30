@@ -204,6 +204,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
           onMermaidModeToggle={rowProps.onToggleActivity}
+          wrapScopeKey={item.id ? `${rowProps.retryOwnerKey ?? ""}::${item.id}` : undefined}
         />
       ) : null}
       {isUser ? <MessageVersionPager item={item} onSwitchMessageEditVersion={rowProps.onSwitchMessageEditVersion} /> : null}
@@ -489,6 +490,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     localScrollAnchorRef,
     overlay: dockLayout.overlay,
     dockStageEl,
+    sessionKey,
   });
 
   const scrollCtrl = usePaneComposerScroll({

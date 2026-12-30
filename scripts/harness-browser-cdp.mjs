@@ -183,6 +183,9 @@ export class CdpClient {
       const text = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Runtime error";
       throw new Error(`Browser eval failed: ${text}`);
     }
+    if (result.result?.value === undefined && result.result?.unserializableValue === "-0") {
+      return 0;
+    }
     return result.result?.value;
   }
 

@@ -38,6 +38,7 @@ export {
   type ParsedFenceOpen,
 } from "./codeFence";
 export { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler, type FrameBudgetSchedulerOptions } from "./frameScheduler";
+export { clearWrappedCodeBlocks, isCodeBlockWrapped, setCodeBlockWrapped } from "./htmlBlockCopyDelegation";
 export {
   createIncrementalMarkdownEngine,
   mayDefineLinkReference,

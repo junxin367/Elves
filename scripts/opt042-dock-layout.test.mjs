@@ -357,11 +357,23 @@ test("OPT-042 5.5 / 5.6：resolvePaneDockLayout 全端设备、面板、停靠�
   assert.equal(phoneSideViewWithAux.scrollCollapseAttr, "locked");
 
   // 5) 验收回归（Carbon #3）：子组件 useLayoutEffect 先于父组件运行时，以 DOM 已提交的 data-dock-overlay 为真相源，不读陈旧 overlayRef
-  const { resolveCommittedOverlay } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/paneDockLayout.ts");
+  const { resolveCommittedOverlay, resolvePaneDockContentFlags } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/conversation/paneDockLayout.ts",
+  );
   assert.equal(typeof resolveCommittedOverlay, "function", "paneDockLayout 必须导出 resolveCommittedOverlay");
   assert.equal(resolveCommittedOverlay({ dataset: { dockOverlay: "true" } }, false), true, "DOM 已提交 data-dock-overlay=true 时不得回读旧 fallback false");
   assert.equal(resolveCommittedOverlay({ dataset: { dockOverlay: "false" } }, true), false, "DOM 已提交 data-dock-overlay=false 时不得回读旧 fallback true");
   assert.equal(resolveCommittedOverlay(null, true), true, "无 DOM 节点时回退 fallbackOverlay");
+
+  // 6) 阶段 3.5+3.6 联合返工（A9/A13 pc/side 回归）：侧边会话含 activeGoal 时底部 .composer-context 仍不渲染（C-P1），
+  // 但 hasAuxBars 必须为 true，确保 pc/side 按 OPT-042 契约切回上下排列（data-dock-overlay="false"）。
+  const sideGoalFlags = resolvePaneDockContentFlags({
+    props: { pane: { paneKind: "side", backend: "codex" }, activeGoal: { id: "g1", status: "active" } },
+    scheduledCount: 0,
+    hasGoalBannerSlot: false,
+  });
+  assert.equal(sideGoalFlags.hasComposerContextContent, false, "侧边仅 activeGoal 时不得凭空撑开底部 .composer-context");
+  assert.equal(sideGoalFlags.hasAuxBars, true, "侧边含 activeGoal 时 hasAuxBars 必须为 true 以切回上下排列");
 });
 
 test("OPT-042 5.4 & 5.8：第 3 种变量写法、@property 不继承声明与迁移自旧手势挂件的点击聚焦/跨断点恢复", async () => {
@@ -469,4 +481,82 @@ test("OPT-042 5.4 & 5.8：第 3 种变量写法、@property 不继承声明与�
       assert.equal(prop.declarations.get("initial-value"), "0px", "--composer-dock-reserve 必须声明 initial-value: 0px");
     }
   }
+});
+
+test("阶段 3.5+3.6 联合返工（R35-1 / S35-1）：scrollTranscriptElementIntoView 先同步留白再量矩形，usePaneDockOverlaySync 支持 sessionKey 同高强制对齐", async () => {
+  const [writerMod, dockReserveMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptScrollWriter.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/engines/virtual/dockReserve.ts"),
+  ]);
+
+  // S35-1：syncDockReserveForScrollElement 必须早于 getBoundingClientRect 执行，避免旧留白污染定位矩形
+  const callOrder = [];
+  const scrollEl = makeScrollElement({ scrollTop: 300, scrollHeight: 2400, clientHeight: 600 });
+  scrollEl.getBoundingClientRect = () => {
+    callOrder.push("boxRect");
+    return { top: 0, height: 600 };
+  };
+  const targetEl = {
+    getBoundingClientRect: () => {
+      callOrder.push("nodeRect");
+      return { top: 450, height: 60 };
+    },
+  };
+  const unreg = dockReserveMod.registerDockReserveSync(scrollEl, () => {
+    callOrder.push("syncDockReserve");
+    dockReserveMod.writeDockReservePx(scrollEl, 120);
+  });
+  try {
+    writerMod.scrollTranscriptElementIntoView(scrollEl, targetEl, { block: "center" });
+    assert.equal(callOrder[0], "syncDockReserve", `S35-1：syncDockReserve 必须早于 getBoundingClientRect 执行，实际顺序：${callOrder.join(" -> ")}`);
+    assert.ok(callOrder.indexOf("nodeRect") > 0 && callOrder.indexOf("boxRect") > 0);
+  } finally {
+    unreg();
+  }
+
+  // R35-1：usePaneDockOverlaySync 必须接收 sessionKey 并在 sessionKey 切换同帧（即便 cutChanged/reserveChanged 均为 false）强制触发 reconcileTranscriptDockChange
+  const dockLayoutSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/paneDockLayout.ts"), "utf8");
+  assert.match(dockLayoutSrc, /readonly sessionKey:\s*string/, "R35-1：usePaneDockOverlaySync 必须接收 readonly sessionKey: string");
+  assert.match(
+    dockLayoutSrc,
+    /reconcileTranscriptDockChange\(scrollEl,\s*\{\s*cutChanged:\s*res\.cutChanged,\s*reserveChanged:\s*res\.reserveChanged\s*\}\)/,
+    "R35-1：usePaneDockOverlaySync 必须调用 reconcileTranscriptDockChange",
+  );
+  const convPaneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(convPaneSrc, /usePaneDockOverlaySync\(\{[\s\S]{0,260}sessionKey,/, "R35-1：ConversationPane 必须向 usePaneDockOverlaySync 传入 sessionKey");
+
+  // 验收加固（Carbon #4 / Neon P4）：超 K=4 驱逐重挂回草稿变短的离底会话时，若 applyDetachedScrollRestore 首次未 settle，
+  // 须置 reactivatedRestorePendingRef.current = true 供同帧 reconcileTranscriptDockChange 清理残留 pendingRestoreRef，且依赖数组须列入 reactivatedRestorePendingRef。
+  const vtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const sessionEffectsStart = vtSrc.indexOf("function useTranscriptSessionEffects(");
+  assert.ok(sessionEffectsStart > 0, "VirtualizedTranscript.tsx 必须定义 useTranscriptSessionEffects");
+  const sessionEffectsSlice = vtSrc.slice(sessionEffectsStart, sessionEffectsStart + 5600);
+  assert.equal(
+    /if\s*\(settled\)\s*\{\s*pendingRestoreRef\.current\s*=\s*null;\s*reactivatedRestorePendingRef\.current\s*=\s*false;\s*anchorExecutor\.syncBaseline\(\);\s*\}\s*else\s*\{\s*reactivatedRestorePendingRef\.current\s*=\s*true;\s*\}/.test(
+      sessionEffectsSlice,
+    ),
+    true,
+    "Carbon #4：驱逐重挂或 sessionChanged 后若首帧未 settle，须标记 reactivatedRestorePendingRef=true 交由同帧 dock reconciler 清理残留 pendingRestoreRef",
+  );
+  const restorePos = sessionEffectsSlice.indexOf("applyDetachedScrollRestore");
+  assert.ok(restorePos > 0, "useTranscriptSessionEffects 必须调用 applyDetachedScrollRestore");
+  const depsStart = sessionEffectsSlice.indexOf("}, [", restorePos);
+  assert.ok(depsStart > 0, "useTranscriptSessionEffects 必须有会话恢复 useLayoutEffect 依赖数组");
+  const depsSlice = sessionEffectsSlice.slice(depsStart, depsStart + 600);
+  assert.equal(
+    depsSlice.includes("reactivatedRestorePendingRef"),
+    true,
+    "Neon P4：useTranscriptSessionEffects 的 useLayoutEffect 依赖数组须包含 reactivatedRestorePendingRef",
+  );
+
+  // R35-2 实测根修回归：流式拆包/虚拟行卸载导致 touchend 丢失时，点击“回到底部”恢复跟随（!prevAutoFollow && nextState.autoFollow）
+  // 在 touchDir <= 0 分支必须同步清空 isTouchActiveRef/touchMovedVertically，避免永久阻断 scrollFollowToEnd 卡在 follow=true 且离底 >1000px。
+  const unsubPos = vtSrc.indexOf("const unsubscribeFollow = controller.subscribe(");
+  assert.ok(unsubPos > 0, "VirtualizedTranscript.tsx 必须定义 unsubscribeFollow");
+  const unsubSlice = vtSrc.slice(unsubPos, unsubPos + 700);
+  assert.equal(
+    /if\s*\(touchDir\s*<=\s*0\)\s*\{[\s\S]{0,220}isTouchActiveRef\.current\s*=\s*false;[\s\S]{0,120}touchMovedVertically\s*=\s*false;/.test(unsubSlice),
+    true,
+    "R35-2：恢复跟随时若 touchDir <= 0 必须同步清理陈旧 isTouchActiveRef 与 touchMovedVertically",
+  );
 });

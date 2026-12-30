@@ -64,6 +64,8 @@ export interface MarkdownRenderOptions {
   readonly verifyImplicitFileRefs?: boolean;
   readonly resolveImplicitFileRef?: ((path: string, opts?: { includeDirectories?: boolean }) => ImplicitFileVerdict) | null;
   readonly inlineQuotes?: readonly InlineQuoteInputLike[];
+  /** UI-043 内部透传：流式活跃尾反引号未闭合时，仅跳过本次渲染最后一个匹配该文本的 codespan 的隐式文件链接升级 */
+  readonly deferredTailCodespanText?: string | null;
 }
 
 export interface DOMPurifyHookData {
@@ -286,6 +288,82 @@ export function stripUserMessageInterBlockNewlines(html: string): string {
   }
 
   return parts.join("");
+}
+
+function countCodespanTokens(tokens: readonly Token[] | undefined, registeredVideos?: ReadonlyMap<string, RemoteVideoAssetLike>, linkDepth = 0): number {
+  if (!Array.isArray(tokens) || tokens.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] as Token & {
+      readonly href?: string;
+      readonly text?: string;
+      readonly tokens?: readonly Token[];
+      readonly items?: ReadonlyArray<{ readonly tokens?: readonly Token[] }>;
+      readonly header?: ReadonlyArray<{ readonly tokens?: readonly Token[] }>;
+      readonly rows?: ReadonlyArray<ReadonlyArray<{ readonly tokens?: readonly Token[] }>>;
+    };
+    if (!tok) continue;
+    // 验收修复（C-P3）：renderer.image 直接读取 token.text 不进入 parseInline/renderer.codespan，必须跳过 image.tokens 防止 alt 含反引号虚增计数
+    if (tok.type === "image") continue;
+    if (tok.type === "codespan") {
+      total += 1;
+      continue;
+    }
+    if (tok.type === "link") {
+      // S36-3：仅顶层（linkDepth === 0）且命中 videoPreviewMarkup 的已注册视频链接不会进入 inlineContent/renderer.codespan，必须跳过其 tokens。
+      if (linkDepth === 0 && registeredVideos && typeof tok.href === "string" && videoPreviewMarkup(registeredVideos.get(tok.href), tok.text)) {
+        continue;
+      }
+      if (Array.isArray(tok.tokens)) total += countCodespanTokens(tok.tokens, registeredVideos, linkDepth + 1);
+      continue;
+    }
+    if (Array.isArray(tok.tokens)) total += countCodespanTokens(tok.tokens, registeredVideos, linkDepth);
+    if (Array.isArray(tok.items)) {
+      for (let j = 0; j < tok.items.length; j += 1) {
+        total += countCodespanTokens(tok.items[j]?.tokens, registeredVideos, linkDepth);
+      }
+    }
+    if (Array.isArray(tok.header)) {
+      for (let j = 0; j < tok.header.length; j += 1) {
+        total += countCodespanTokens(tok.header[j]?.tokens, registeredVideos, linkDepth);
+      }
+    }
+    if (Array.isArray(tok.rows)) {
+      for (let r = 0; r < tok.rows.length; r += 1) {
+        const row = tok.rows[r];
+        if (!Array.isArray(row)) continue;
+        for (let c = 0; c < row.length; c += 1) {
+          total += countCodespanTokens(row[c]?.tokens, registeredVideos, linkDepth);
+        }
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * 统一构造围栏代码块静态 HTML（OPT-047：非 Mermaid 围栏代码块在复制按钮紧左侧输出单块「换行」按钮）：
+ * - 由 `markdownRenderer.ts` 与 `incrementalEngine.ts` 共同复用，确保逐字节自洽且零重复实现；
+ * - 静态 HTML 仅携带 DOMPurify 白名单允许的 `class`、`type`、`title`，无障碍属性与 SVG 图标在挂载后由 DOM 增强写入。
+ */
+export function buildCodeBlockHtml({
+  language,
+  dataCodeLang,
+  isMermaid,
+  isMermaidFence,
+  codeText,
+}: {
+  readonly language: string;
+  readonly dataCodeLang: string;
+  readonly isMermaid: boolean;
+  readonly isMermaidFence: boolean;
+  readonly codeText: string;
+}): string {
+  const langAttr = dataCodeLang ? ` data-code-lang="${escapeHtml(dataCodeLang)}"` : "";
+  const actionsHtml = isMermaidFence
+    ? '<button class="copy-code" type="button">复制</button>'
+    : '<div class="code-header-actions"><button class="code-wrap-toggle" type="button" title="自动换行">换行</button><button class="copy-code" type="button">复制</button></div>';
+  return `<div class="code-block${isMermaid ? " mermaid-block" : ""}"${langAttr}><div class="code-header"><span>${escapeHtml(language)}</span>${actionsHtml}</div><pre><code>${escapeHtml(codeText)}</code></pre></div>\n`;
 }
 
 const noopImageContextMenuBinder: ImageContextMenuBinder = () => {};
@@ -717,6 +795,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     "code-block",
     "mermaid-block",
     "code-header",
+    "code-header-actions",
+    "code-wrap-toggle",
     "copy-code",
     "table-scroll",
     "local-file-reference",
@@ -820,7 +900,12 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       verifyImplicitFileRefs = false,
       resolveImplicitFileRef = null,
       inlineQuoteSlots = null,
-    }: MarkdownRenderOptions & { readonly inlineQuoteSlots?: InlineQuoteSlotTable | null } = {},
+      deferredTailCodespanText = null,
+      deferredTailCodespanTargetIndex = 0,
+    }: MarkdownRenderOptions & {
+      readonly inlineQuoteSlots?: InlineQuoteSlotTable | null;
+      readonly deferredTailCodespanTargetIndex?: number;
+    } = {},
   ) => {
     const registeredVideos = new Map<string, RemoteVideoAssetLike>(
       (Array.isArray(remoteVideos) ? remoteVideos : [])
@@ -1095,8 +1180,18 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       // 仅在 MarkedCtor 不可用的降级路径下保留 renderInlineFileMentionsAndPaths(token.text)。
       return typeof MarkedCtor === "function" ? renderPathsWithInlineQuotes(token.text) : renderInlineFileMentionsAndPaths(token.text);
     };
+    let seenCodespans = 0;
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token: Tokens.Codespan) {
+      seenCodespans += 1;
+      if (
+        deferredTailCodespanText != null &&
+        deferredTailCodespanTargetIndex > 0 &&
+        seenCodespans === deferredTailCodespanTargetIndex &&
+        token.text === deferredTailCodespanText
+      ) {
+        return renderCodespan.call(this, token);
+      }
       const reference = !linkDepth && localFileReference(token.text, false, fileDocument);
       if (!reference) return renderCodespan.call(this, token);
       return implicitFileLink(reference, token.text, true, () => renderCodespan.call(this, token));
@@ -1110,9 +1205,14 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       const language = rawLanguage || "代码";
       const fence = raw?.match(/^ {0,3}(`{3,}|~{3,})/u)?.[1];
       const closed = Boolean(fence && new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*(?:\\n)?$`, "u").test(raw));
-      const diagram = language.toLowerCase() === "mermaid" && closed;
-      const langAttr = rawLanguage ? ` data-code-lang="${escapeHtml(rawLanguage)}"` : "";
-      return `<div class="code-block${diagram ? " mermaid-block" : ""}"${langAttr}><div class="code-header"><span>${escapeHtml(language)}</span><button class="copy-code" type="button">复制</button></div><pre><code>${escapeHtml(text)}</code></pre></div>\n`;
+      const isMermaidFence = language.toLowerCase() === "mermaid";
+      return buildCodeBlockHtml({
+        language,
+        dataCodeLang: rawLanguage,
+        isMermaid: isMermaidFence && closed,
+        isMermaidFence,
+        codeText: text,
+      });
     };
 
     // 用户要求会话表格等内容中的标准 GFM <br>/<br/> 正常渲染为换行而非原样文本；
@@ -1553,6 +1653,15 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
   ): string {
     const userMessage = Boolean(options.userMessage);
     const engine = selectEngine(options);
+    const registeredVideos =
+      options.deferredTailCodespanText != null && Array.isArray(options.remoteVideos) && options.remoteVideos.length > 0
+        ? new Map<string, RemoteVideoAssetLike>(
+            options.remoteVideos
+              .filter((video): video is RemoteVideoAssetLike & { source: string } => typeof video?.source === "string")
+              .map(video => [video.source, video]),
+          )
+        : undefined;
+    const deferredTailCodespanTargetIndex = options.deferredTailCodespanText != null ? countCodespanTokens(tokens, registeredVideos) : 0;
     const parseOptions = {
       ...(engine.defaults || {}),
       async: false as const,
@@ -1562,6 +1671,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       renderer: createRenderer(remoteImages, {
         ...options,
         inlineQuoteSlots,
+        deferredTailCodespanTargetIndex,
       }),
     };
     const slice = tokens.slice() as Token[] & { links?: Record<string, { href: string | null; title: string | null }> };

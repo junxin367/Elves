@@ -31,9 +31,9 @@ export interface ThreadCompactionControlState {
 }
 
 /**
- * 主会话与侧边会话共用的上下文压缩门禁计算（单源真源，对齐 6072e9be6 session-menu-controller.js:798-845）：
+ * 主会话与侧边会话共用的上下文压缩门禁计算（单源真源，对齐 6072e9be6 session-menu-controller.js:798-845 与 UI-016）：
  * - 区分压缩锁定态（compactionLocked: recordState !== "idle"，驱动恢复横幅与禁用重复压缩）与压缩进行态（compacting: 仅认已确认状态，Claude 仅认 running）；
- * - 执行中允许压缩的后端规则与基线一致：Antigravity（threadCaps.compact !== false）与支持原生排队的 Claude 允许执行中压缩，Codex 执行中禁用。
+ * - 执行中允许压缩入队：Codex 与 Antigravity 按 threadCaps.compact !== false 放行，Claude 按支持原生排队放行。
  */
 export function resolveThreadCompactionControlState(params: ThreadCompactionControlParams): ThreadCompactionControlState {
   const rawCaps = params.thread?.capabilities;
@@ -68,10 +68,11 @@ export function resolveThreadCompactionControlState(params: ThreadCompactionCont
     (params.activeBackend === "claude"
       ? Boolean(claudeCompactMenuVisible({ creating: params.creating, instanceId: params.instanceId, thread: params.thread }))
       : params.creating || threadCaps?.compact !== false);
+  // 用户要求（UI-016 / OPT-003）：Codex 会话执行中允许点击手动压缩进入排队（按 threadCaps?.compact !== false 放行），无需先停止当前轮次。
   const runningCompactAllowed =
     params.activeBackend === "claude"
       ? threadCaps?.remoteQueue === true || threadCaps?.nativeQueue === true
-      : params.activeBackend === "antigravity"
+      : params.activeBackend === "antigravity" || params.activeBackend === "codex"
         ? threadCaps?.compact !== false
         : false;
   const baseDisabled =

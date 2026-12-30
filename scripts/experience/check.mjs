@@ -27,12 +27,14 @@ import { runE15 } from "./scenarios/e15.mjs";
 import { runE16Reduced } from "./scenarios/e16.mjs";
 import { runE17 } from "./scenarios/e17.mjs";
 import { runE18Composer } from "./scenarios/e18.mjs";
+import { runE21ComplexTable } from "./scenarios/e21.mjs";
 import { runE22Desktop, runE22Mobile } from "./scenarios/e22.mjs";
 import { runE24 } from "./scenarios/e24.mjs";
 import { runE25 } from "./scenarios/e25.mjs";
 import { runE26 } from "./scenarios/e26.mjs";
 import { runE27 } from "./scenarios/e27.mjs";
 import { runE28 } from "./scenarios/e28.mjs";
+import { runE29 } from "./scenarios/e29.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -80,6 +82,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E26",
   "E27",
   "E28",
+  "E29",
 ]);
 
 function parseArgs(argv) {
@@ -338,6 +341,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   const want = id => matchOnly(only, id);
 
   const bundledE13Keys = new Set();
+  let bundledE22A4 = false;
   if (["E1", "E2a", "E3", "E11", "E16", "E18①", "E21", "E23"].some(want)) {
     for (const fixtureName of plainFixtures) {
       for (const device of devices) {
@@ -380,6 +384,12 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
           expectedItems.push({ id: "E23", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E23" });
         }
         if (wantIds.size === 0) continue;
+        // R35-2：同一次 agy-plain 手机 390×844 回放复用测 E22 A4-stream-agy（--only E22 独立运行时仍由 runE22Mobile 执行）
+        if (want("E22") && device === "手机" && fixtureName === "agy-plain") {
+          wantIds.add("E22_A4");
+          expectedItems.push({ id: "E22", target: "A4-stream-agy", device: "手机", rerunCmd: "npm run experience:check -- --only E22" });
+          bundledE22A4 = true;
+        }
         // 验收修复（Neon P2）：同一次 *-plain 回放结束后顺手测 E13（切走切回与重载），省掉 6 个重复播放浏览器，不减任何检查项
         if (want("E13") && !(staged && device === "手机")) {
           wantIds.add("E13");
@@ -388,7 +398,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         }
         tasks.push({
           // LPT 第 3 梯队（~22s）：plainBundle 排在重负载（E5/E8+E27/E12/E2b/E24）之后，避免 CPU 争抢导致 E1 重跑
-          weight: 76,
+          weight: wantIds.has("E22_A4") ? 78 : 76,
           expectedItems,
           run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }),
         });
@@ -509,7 +519,7 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       run: () => runE6({ assetRoot, fixturesDir, limits }),
     });
   }
-  const wantStaticBundle = want("E17") || want("E11") || want("E7");
+  const wantStaticBundle = want("E17") || want("E11") || want("E7") || want("E18③") || want("E14");
   if (wantStaticBundle) {
     const staticWantIds = new Set();
     const expectedItems = [];
@@ -526,15 +536,27 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       staticWantIds.add("E7");
       expectedItems.push({ id: "E7", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E7" });
     }
+    if (want("E18③")) {
+      staticWantIds.add("E18③");
+      expectedItems.push({ id: "E18③", target: "composer-8lines", device: "电脑", rerunCmd: "npm run experience:check -- --only E18" });
+    }
+    if (want("E14")) {
+      staticWantIds.add("E14");
+      expectedItems.push({ id: "E14", target: "dividers", device: "电脑", rerunCmd: "npm run experience:check -- --only E14" });
+    }
     tasks.push({
-      weight: staticWantIds.size > 1 ? 58 : 26,
+      weight: staticWantIds.size > 1 ? 86 : staticWantIds.has("E14") ? 10 : 26,
       expectedItems,
       run: () =>
         staticWantIds.size === 1 && staticWantIds.has("E7")
           ? runE7({ assetRoot, limits })
           : staticWantIds.size === 1 && staticWantIds.has("E17")
             ? runE17({ assetRoot, limits })
-            : runE11DesktopBundle({ assetRoot, limits, wantIds: staticWantIds }),
+            : staticWantIds.size === 1 && staticWantIds.has("E14")
+              ? runE14({ device: "电脑", assetRoot, limits })
+              : staticWantIds.size === 1 && staticWantIds.has("E18③")
+                ? runE18Composer({ device: "电脑", assetRoot, limits })
+                : runE11DesktopBundle({ assetRoot, limits, wantIds: staticWantIds }),
     });
   }
   const bundledE27InE8 = (want("E8") || want("E23")) && want("E27");
@@ -595,36 +617,43 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       }
     }
   }
-  if (want("E14")) {
-    for (const device of staged ? ["电脑"] : devices) {
-      tasks.push({
-        weight: 10,
-        expectedItems: [{ id: "E14", target: "dividers", device, rerunCmd: "npm run experience:check -- --only E14" }],
-        run: () => runE14({ device, assetRoot, limits }),
-      });
-    }
+  if (want("E21")) {
+    // 阶段 3.6（UI-043）：基于 agy-plain 派生复杂多列折行验收表流式防闪检查（不改 fixtures/*.json.gz）
+    tasks.push({
+      weight: 56,
+      expectedItems: [{ id: "E21", target: "agy-complex-table", device: "电脑", rerunCmd: "npm run experience:check -- --only E21" }],
+      run: () => runE21ComplexTable({ assetRoot, fixturesDir, limits }),
+    });
   }
-  if (want("E18③")) {
-    for (const device of devices) {
-      tasks.push({
-        weight: 22,
-        expectedItems: [{ id: "E18③", target: "composer-8lines", device, rerunCmd: "npm run experience:check -- --only E18" }],
-        run: () => runE18Composer({ device, assetRoot, limits }),
-      });
+  const wantMobileStaticBundle = want("E22") || want("E18③") || (!staged && want("E14"));
+  if (wantMobileStaticBundle) {
+    // R35-2：手机静态包合入 E22（A4 已复用 agy-plain 手机时 includeA4=false）、E18③ 手机与非 staged 的末步 E14 手机
+    const mobileWantIds = new Set();
+    const expectedItems = [];
+    if (want("E22")) {
+      mobileWantIds.add("E22");
+      expectedItems.push({ id: "E22", target: "A11-cutline", device: "手机", rerunCmd: "npm run experience:check -- --only E22" });
+      if (!bundledE22A4) {
+        expectedItems.push({ id: "E22", target: "A4-stream-agy", device: "手机", rerunCmd: "npm run experience:check -- --only E22" });
+      }
+      expectedItems.push({ id: "E22", target: "A2-collapse", device: "手机", rerunCmd: "npm run experience:check -- --only E22" });
+      expectedItems.push({ id: "E22", target: "A8-mobile-side", device: "手机", rerunCmd: "npm run experience:check -- --only E22" });
     }
+    if (want("E18③")) {
+      mobileWantIds.add("E18③");
+      expectedItems.push({ id: "E18③", target: "composer-8lines", device: "手机", rerunCmd: "npm run experience:check -- --only E18" });
+    }
+    if (!staged && want("E14")) {
+      mobileWantIds.add("E14");
+      expectedItems.push({ id: "E14", target: "dividers", device: "手机", rerunCmd: "npm run experience:check -- --only E14" });
+    }
+    tasks.push({
+      weight: mobileWantIds.has("E22") ? (bundledE22A4 ? 84 : 90) : mobileWantIds.has("E18③") ? 22 : 10,
+      expectedItems,
+      run: () => runE22Mobile({ assetRoot, fixturesDir, limits, includeA4: !bundledE22A4, wantIds: mobileWantIds }),
+    });
   }
   if (want("E22")) {
-    // 阶段 3.5 / E22：拆分为手机与电脑两个并行任务（A2/A4/A8/A11），并入浏览器池不拖长总耗时
-    tasks.push({
-      weight: 54,
-      expectedItems: [
-        { id: "E22", target: "A11-cutline", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
-        { id: "E22", target: "A4-stream-agy", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
-        { id: "E22", target: "A2-collapse", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
-        { id: "E22", target: "A8-mobile-side", device: "手机", rerunCmd: "npm run experience:check -- --only E22" },
-      ],
-      run: () => runE22Mobile({ assetRoot, fixturesDir, limits }),
-    });
     tasks.push({
       weight: 36,
       expectedItems: [
@@ -671,6 +700,14 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         rerunCmd: "npm run experience:check -- --only E28",
       })),
       run: () => runE28({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E29")) {
+    // 阶段 3.6（OPT-047）：围栏代码块单块「换行」按钮交互与流式非吸收收缩检查
+    tasks.push({
+      weight: 42,
+      expectedItems: [{ id: "E29", target: "code-wrap", device: "电脑", rerunCmd: "npm run experience:check -- --only E29" }],
+      run: () => runE29({ assetRoot, fixturesDir, limits }),
     });
   }
 

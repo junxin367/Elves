@@ -280,13 +280,14 @@ export function scrollTranscriptElementIntoView(
     options.controller?.clearProgrammaticNavigation();
     return { requestedTop: 0, clampedTop: 0, actualTop: 0, wrote: false, seq: writeSeq };
   }
+  // S35-1：先同步滚动容器叠层留白（--composer-dock-reserve），再读取目标与容器矩形，防旧留白污染定位落点。
+  syncDockReserveForScrollElement(scrollEl);
   const nodeRect = targetEl.getBoundingClientRect();
   const boxRect = scrollEl.getBoundingClientRect();
   if (!Number.isFinite(nodeRect.top) || !Number.isFinite(boxRect.top)) {
     options.controller?.clearProgrammaticNavigation();
     return { requestedTop: 0, clampedTop: 0, actualTop: 0, wrote: false, seq: writeSeq };
   }
-  syncDockReserveForScrollElement(scrollEl);
   const currentTop = Math.max(0, readSafeFinite(scrollEl.scrollTop));
   const clientHeight = Math.max(0, readSafeFinite(scrollEl.clientHeight));
   const visibleHeight = Math.max(0, clientHeight - readDockReservePx(scrollEl));

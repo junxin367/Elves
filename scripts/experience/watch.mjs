@@ -726,7 +726,8 @@ async function main() {
     const s = mock.getState();
     const templateThread = s.threads[THREAD_ID];
     mock.setState({
-      extraCapabilities: { messageEditHistory: true },
+      workspacePathsExist: true,
+      extraCapabilities: { messageEditHistory: true, workspacePathsExist: true },
       readOverrideHandler: async (action, reqBody) => {
         if (reqBody?.threadId && reqBody.threadId !== activeThreadId) {
           return null;

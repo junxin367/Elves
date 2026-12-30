@@ -65,12 +65,12 @@ const sendSwipe = async (cdp, box, dist, { steps = 8, stepMs = 12, holdMs = 40 }
 
 const tapSelector = async (cdp, selector, mobile) => {
   const p = await cdp.eval(
-    `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+    `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`,
   );
   if (!p) return false;
   if (mobile) {
+    // R35-2：保留真实触摸坐标，移除 touchStart/touchEnd 间 sleep(40) 防止高负载下因弹跳或延迟被取消点击。
     await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p] });
-    await sleep(40);
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   } else {
     await clickPoint(cdp, p.x, p.y);
@@ -369,15 +369,33 @@ const MOBILE_GESTURES = [
     up: false,
     run: async c => {
       await sendSwipe(c.cdp, c.box, 260, { steps: 5, stepMs: 8, holdMs: 0 });
-      // 对齐 user-scroll.mjs：等待快速一甩的惯性滚停后再点回底按钮；高并发下若首下触摸仅用于刹停惯性则补点直到真正回到贴底。
-      await sleep(900);
-      for (let i = 0; i < 12; i += 1) {
-        const st = await readScrollState(c.cdp);
-        if (st.follow === "true" && st.off <= 30) break;
-        if (i % 3 === 0) await tapSelector(c.cdp, JUMP_BTN, true);
-        await sleep(150);
+      // 对齐 user-scroll.mjs：先等待快速一甩的惯性完全滚停（连续两帧采样 top 稳定），避免高并发下首下触摸仅用于刹停惯性而不触发按钮点击。
+      await sleep(700);
+      let prevTop = (await readScrollState(c.cdp)).top;
+      for (let w = 0; w < 8; w += 1) {
+        await sleep(120);
+        const curTop = (await readScrollState(c.cdp)).top;
+        if (Math.abs(curTop - prevTop) <= 1) break;
+        prevTop = curTop;
       }
-      c.beforeClamp = await readScrollState(c.cdp);
+      let settled = await readScrollState(c.cdp);
+      for (let i = 0; i < 20; i += 1) {
+        settled = await readScrollState(c.cdp);
+        if (settled.follow === "true" && settled.off <= 30) break;
+        if (settled.follow !== "true" && i % 4 === 0) {
+          await tapSelector(c.cdp, JUMP_BTN, true);
+        }
+        await sleep(120);
+      }
+      c.beforeClamp = settled;
+      if (!(settled.follow === "true" && settled.off <= 30)) {
+        c.beforeClampDiag = await c.cdp.eval(`(() => {
+          const b = document.querySelector(${JSON.stringify(JUMP_BTN)});
+          const r = b ? b.getBoundingClientRect() : null;
+          const hit = r && r.width > 0 ? document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)) : null;
+          return { hasBtn: Boolean(b), rect: r ? [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)] : null, hit: hit ? hit.tagName + "." + String(hit.className).slice(0, 24) : null };
+        })()`);
+      }
       return layoutClamp(c.cdp);
     },
   },
@@ -455,7 +473,10 @@ async function runGestureSuite({ cdp, mobile, stream }) {
         const clamped = info && info.after < info.before - 20;
         const follows = last.follow === "true" && last.off <= 30;
         if (!ready || !clamped) {
-          attemptResult = { verdict: "没测到", detail: `${item.name}：${!ready ? "动作前未贴底跟随" : "未能把位置挤小"}` };
+          const diag = !ready
+            ? `（follow=${ref?.follow ?? "?"}, off=${ref?.off ?? "?"}, top=${ref?.top ?? "?"}${ctx.beforeClampDiag ? `, btn=${JSON.stringify(ctx.beforeClampDiag)}` : ""}）`
+            : "";
+          attemptResult = { verdict: "没测到", detail: `${item.name}：${!ready ? `动作前未贴底跟随${diag}` : "未能把位置挤小"}` };
         } else if (follows) {
           attemptResult = { verdict: "符合" };
         } else {

@@ -1,6 +1,6 @@
 // 目标状态协议辅助（LP-0129 / LP-0130 / LP-0603 / LP-0604）：
 // - 恢复按 threadId 独立隔离的目标编辑、状态控制、回执核对与 2s 轮询续查闭环；
-// - 恢复 confirmUnlockGoalEditPending（确认弹窗、并发重验、状态清空与可选局部刷新回调）；
+// 阶段 3.6（UI-040）：已移除 confirmUnlockGoalEditPending 解锁确认流程；
 // - 恢复目标编辑弹窗状态计算（evaluateGoalEditorState）与快捷键裁决（handleGoalEditorKeyDown）。
 
 import { api, operationErrorState, receiptResultState } from "../api";
@@ -80,15 +80,6 @@ export interface GoalOperationRuntimeDeps {
 }
 
 type GoalReceiptRequestPromise = Promise<string | null> & { _recordId?: string };
-
-export interface ConfirmUnlockGoalEditPendingOptions {
-  readonly onUnlocked?: (() => void) | null;
-  readonly confirm?: (title: string, message: string, okLabel: string, danger: boolean) => Promise<boolean>;
-  readonly getPending?: (threadId: string) => unknown;
-  readonly setPending?: (threadId: string, value: unknown) => unknown;
-  readonly setDraft?: (threadId: string, value: unknown) => unknown;
-  readonly notifyChanged?: (threadId: string) => unknown;
-}
 
 const goalStatusListeners = new Set<(threadId: string | null) => void>();
 
@@ -557,37 +548,6 @@ export async function changeGoalState(
   await submitGoalUpdate(payload, deps);
 }
 
-// 按 6072e9be6 恢复（LP-0130）：旧位置 assets/harness/features/goal/status.js:248-276
-export async function confirmUnlockGoalEditPending(
-  threadId: string,
-  {
-    onUnlocked = null,
-    confirm = confirmAction,
-    getPending = goalEditPendingFor,
-    setPending = setGoalEditPendingFor,
-    setDraft = setGoalEditDraftFor,
-    notifyChanged = notifyGoalStatusChanged,
-  }: ConfirmUnlockGoalEditPendingOptions = {},
-): Promise<boolean> {
-  const current = getPending(threadId);
-  if (
-    !(await confirm(
-      "解除目标操作锁定",
-      "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-      "已核对，解除锁定",
-      true,
-    )) ||
-    getPending(threadId) !== current
-  ) {
-    return false;
-  }
-  setPending(threadId, null);
-  setDraft(threadId, null);
-  notifyChanged(threadId);
-  if (typeof onUnlocked === "function") onUnlocked();
-  return true;
-}
-
 export interface EvaluateGoalEditorStateInput {
   readonly value: string;
   readonly baseline: GoalEditBaseline;
@@ -622,14 +582,15 @@ export interface GoalEditorStateSnapshot {
   readonly baselineChanged: boolean;
 }
 
-// 按 6072e9be6 恢复（LP-0604）：旧位置 assets/harness/features/goal/status.js:499-535
+// 用户要求（UI-040）：目标编辑弹窗已移除核对回执与解锁确认设计，状态提示并入字数行左侧（同行零跳高），
+// PC 与手机端底栏始终保留 3 按钮结构（还原/取消/保存）。
 export function evaluateGoalEditorState(input: EvaluateGoalEditorStateInput): GoalEditorStateSnapshot {
   const trimmed = input.value.trim();
   const bytes = new TextEncoder().encode(trimmed).byteLength;
   const charCount = trimmed.length;
   const record = input.pendingRecord;
-  const controlPending = Boolean(record && (record.payload.operation ?? "edit") !== "edit");
-  const title = controlPending ? "核对目标操作" : "编辑目标";
+  const controlPending = false;
+  const title = "编辑目标";
   const unavailable = Boolean(record && record.deviceId !== input.currentDeviceId);
   const charLimited = input.isClaude;
   const maxLength = charLimited ? GOAL_EDIT_CLAUDE_MAX_CHARS : GOAL_EDIT_CODEX_MAX_BYTES;
@@ -639,18 +600,19 @@ export function evaluateGoalEditorState(input: EvaluateGoalEditorStateInput): Go
   const feedbackReady = Boolean(record && pendingFeedbackReady(record));
   const statusText = record
     ? unavailable
-      ? "回执属于旧设备授权，已锁定重复提交"
+      ? "目标操作待确认，请稍后刷新状态。"
       : feedbackReady
         ? "正在确认目标操作结果。"
         : "正在处理目标操作…"
     : baselineChanged
       ? "原生目标已发生变化，当前草稿未丢失；请取消后重新打开编辑。"
-      : "";
-  const statusIsError = unavailable || (baselineChanged && !record);
+      : tooLong
+        ? `内容超出 ${maxLength.toLocaleString("zh-CN")} ${charLimited ? "字符" : "B"} 上限，请精简后再保存。`
+        : !trimmed
+          ? "目标内容不能为空。"
+          : "Enter 换行，Ctrl / ⌘ + Enter 保存。";
+  const statusIsError = unavailable || (!record && (baselineChanged || tooLong || !trimmed));
   const hasRecord = Boolean(record);
-  const checkHidden = !hasRecord || unavailable || !feedbackReady;
-  const checkDisabled = !input.online || input.hasReceiptRequest;
-  const unlockHidden = !hasRecord || (!unavailable && !feedbackReady);
   const saveDisabled = hasRecord || input.readOnly || !input.online || !trimmed || tooLong || trimmed === input.baseline.objective || baselineChanged;
 
   return {
@@ -662,14 +624,14 @@ export function evaluateGoalEditorState(input: EvaluateGoalEditorStateInput): Go
     tooLong,
     countText,
     statusText,
-    statusHidden: !statusText,
+    statusHidden: false,
     statusIsError,
-    checkHidden,
-    checkDisabled,
-    unlockHidden,
-    revertHidden: controlPending,
-    revertDisabled: hasRecord,
-    saveHidden: controlPending,
+    checkHidden: true,
+    checkDisabled: true,
+    unlockHidden: true,
+    revertHidden: false,
+    revertDisabled: hasRecord || input.value === input.baseline.objective,
+    saveHidden: false,
     saveDisabled,
     inputDisabled: hasRecord,
     baselineChanged,
@@ -766,12 +728,13 @@ export function evaluateCompactGoalState(input: CompactGoalStateInput): CompactG
     feedbackReady,
     showRecoveryRow: !hasCurrentGoal && pendingVisible,
     recoveryText: unavailable ? "目标操作回执属于旧设备授权。" : "正在确认目标操作结果。",
-    canCheckReceipt: pendingVisible && !unavailable && feedbackReady,
-    checkReceiptDisabled: !input.online || input.hasReceiptRequest,
-    checkReceiptAriaLabel: "只查询目标操作回执，不会重复提交",
-    canUnlock: pendingVisible && (unavailable || feedbackReady),
-    unlockLabel: "解除锁定",
-    unlockAriaLabel: "确认在桌面核对后解除目标操作锁定",
+    // 用户要求（UI-040）：移除目标核对回执与解除锁定交互按钮。
+    canCheckReceipt: false,
+    checkReceiptDisabled: true,
+    checkReceiptAriaLabel: "",
+    canUnlock: false,
+    unlockLabel: "",
+    unlockAriaLabel: "",
     claudeReason,
   };
 }

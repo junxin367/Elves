@@ -97,7 +97,8 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
       const s = window.__ux.scroller();
       const b = s.getBoundingClientRect();
       const composerArea = s.closest('.conversation-pane')?.querySelector('[data-role="composer-area"]');
-      const bottomRef = composerArea && window.__ux.visible(composerArea) ? composerArea.getBoundingClientRect().top : b.bottom;
+      const hasComposerArea = Boolean(composerArea && window.__ux.visible(composerArea));
+      const bottomRef = hasComposerArea ? composerArea.getBoundingClientRect().top : b.bottom;
       const visibleRows = [...s.querySelectorAll("[data-index]")].filter(window.__ux.visible);
       const last = visibleRows.at(-1);
       const blankPx = last ? +(bottomRef - last.getBoundingClientRect().bottom).toFixed(1) : 999;
@@ -115,6 +116,7 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
       const hasSecondThought = Boolean(matchedThoughtEl) && window.__ux.hasThinkingRow(s);
       return {
         blankPx,
+        hasComposerArea,
         buf: +buf.toFixed(1),
         readerWidth,
         visibleTabs,
@@ -123,6 +125,9 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
       };
     })()`);
 
+    if (!measured.hasComposerArea) {
+      reasons.push('缺少可见的 [data-role="composer-area"] 输入区参照，无法验证末行到输入区空白');
+    }
     if (!(measured.readerWidth > 50 && measured.visibleTabs > 0)) {
       reasons.push(`标签页未打开（面板宽 ${measured.readerWidth}px，可见标签 ${measured.visibleTabs}）`);
     }
