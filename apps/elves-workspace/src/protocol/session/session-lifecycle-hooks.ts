@@ -418,6 +418,8 @@ function createWorkspaceInputAndDraftLifecycleHooks(deps: WorkspaceSessionLifecy
 
   const promptSelectionHook = (prompt: any = getMainPaneRef("prompt")) => {
     if (!prompt) return null;
+    // 富文本宿主只提供只读 selectionStart/End；由 ProseMirror 自身维护带方向的选区及行内芯片位置。
+    if (typeof prompt.focusForContextMenu === "function") return null;
     const value = typeof prompt.value === "string" ? prompt.value : typeof prompt.textContent === "string" ? prompt.textContent : "";
     const length = value.length;
     if (Number.isInteger(prompt.selectionStart) || Number.isInteger(prompt.selectionEnd)) {
@@ -442,7 +444,18 @@ function createWorkspaceInputAndDraftLifecycleHooks(deps: WorkspaceSessionLifecy
     const activeMain = getMainConversationPane();
     const allowed = typeof options?.canTakeFocus === "function" ? options.canTakeFocus(prompt) : activeMain ? canMainPaneTakeFocus(prompt) : true;
     if (!allowed) return false;
-    if (typeof prompt.focus === "function") prompt.focus({ preventScroll: true });
+    if (typeof prompt.focusForContextMenu === "function") {
+      if (!prompt.focusForContextMenu({ intent: options.intent })) return false;
+    } else if (typeof prompt.focus === "function") {
+      prompt.focus({ preventScroll: true });
+    } else {
+      return false;
+    }
+    // 用户要求切回后能直接输入：WebView2 的页面获焦可能早于编辑器，真实获焦前不得消费选区。
+    if (options.requireActiveAfterFocus) {
+      const active = document.activeElement;
+      if (document.hasFocus?.() === false || (active !== prompt && !(active && prompt.contains?.(active)))) return false;
+    }
     const sel = options?.selection;
     if (sel && typeof prompt.setSelectionRange === "function" && Number.isInteger(sel.start)) {
       const end = Number.isInteger(sel.end) ? sel.end : sel.start;

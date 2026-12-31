@@ -13,6 +13,7 @@ use tauri::{Manager, PhysicalPosition, WebviewUrl, WindowEvent};
 use url::Url;
 
 mod accelerators;
+mod content_focus;
 
 use crate::app_bar;
 use crate::appearance::{BarStatusTone, ThemeSnapshot, TitlebarTheme};
@@ -1156,7 +1157,6 @@ fn show_window(app: &tauri::AppHandle) {
             let _ = window.show();
         }
         let _ = window.set_focus();
-        restore_content_focus(&window);
         // 收进托盘期间可能已更新未读数；重新显示任务栏按钮时恢复最后确认的角标。
         let count = *app.state::<ClientState>().unread_badge.lock().unwrap();
         if let Some(count) = count
@@ -2973,35 +2973,6 @@ unsafe fn register_clipboard_read_permission(
     }
 }
 
-fn restore_content_focus(window: &tauri::Window) {
-    let Ok(parent) = window.hwnd() else { return };
-    let parent = parent.0 as isize;
-    let Some(content) = window
-        .app_handle()
-        .get_webview(&content_label(window.label()))
-    else {
-        return;
-    };
-    // 用户要求切换程序后恢复编辑与粘贴：add_child 模式不会继承 Wry 普通窗口的 WM_SETFOCUS 转发。
-    // 在实际执行的 UI 回调内确认前台窗口及焦点，只有焦点停在父窗口时才交还 WebView；
-    // 已聚焦的网页控件、原生菜单按钮及其他程序都不能被覆盖，主窗口与独立会话窗口共用此边界。
-    let _ = content.with_webview(move |view| unsafe {
-        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let parent = parent as windows_sys::Win32::Foundation::HWND;
-        if GetForegroundWindow() != parent || GetFocus() != parent {
-            return;
-        }
-        if let Err(error) = view
-            .controller()
-            .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-        {
-            eprintln!("恢复会话页面键盘焦点失败：{error}");
-        }
-    });
-}
-
 fn create_client_window(
     app: &tauri::AppHandle,
     label: &str,
@@ -3147,6 +3118,7 @@ fn create_client_window(
     // 与主窗口 SharedWebviewEnvironment 保存合并为单次 with_webview 回调，减少建窗期 COM 派发。
     let permission_app = app.clone();
     let permission_window = label.to_owned();
+    let parent = window.hwnd()?.0 as isize;
     content.with_webview(move |webview| unsafe {
         if main {
             *permission_app
@@ -3157,6 +3129,9 @@ fn create_client_window(
             schedule_about_window_prewarm(&permission_app);
         }
         let controller = webview.controller();
+        if let Err(error) = content_focus::install(parent as _, &controller) {
+            eprintln!("注册会话页面键盘焦点移交失败：{error}");
+        }
         if let Err(error) = accelerators::register(&controller) {
             eprintln!("配置 WebView2 浏览器快捷键策略失败：{error}");
         }
@@ -3236,7 +3211,6 @@ fn create_client_window(
                 {
                     sync_content_webview_visibility(&event_window, true);
                 }
-                restore_content_focus(&event_window);
             }
         }
         WindowEvent::ThemeChanged(theme) => {

@@ -10048,11 +10048,11 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       ssrCoreState.setSession({ device: { id: "dev-1", createdAtMs: 1 } });
       paneRegistry.notifyAllPanesWorkspaceVisibility(true);
       paneRegistry.registerMainConversationPane(mainPaneAdapter);
+      const productionHooks = lifecycleHooks.createWorkspaceSessionLifecycleHostHooks();
       lifecycleHooks.registerSessionLifecycleHooks({
         promptSelection: () => initialSelection,
         focusPromptEditor: (el, options = {}) => {
-          el.focus({ preventScroll: true });
-          if (options.requireActiveAfterFocus && documentMock.activeElement !== el) return false;
+          if (!productionHooks.focusPromptEditor(el, options)) return false;
           if (options.selection) restores.push([el, options.selection.start, options.selection.end, options.selection]);
           return true;
         },
@@ -10114,6 +10114,18 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       assert.equal(restores[0][2], 9);
       emit(winListeners, "focus");
       assert.equal(prompt.focusCalls, 1, "多个前台事件不能重复改写选区");
+
+      // WebView2 切回时页面可能比编辑器先获得焦点，不能因为调用过 focus() 就丢失选区。
+      emit(winListeners, "blur");
+      documentMock.activeElement = body;
+      focusEffective = false;
+      emit(winListeners, "focus");
+      assert.equal(restores.length, 1, "编辑器没有真正获焦，不可消费快照");
+      focusEffective = true;
+      emit(winListeners, "focus");
+      assert.equal(documentMock.activeElement, prompt);
+      assert.equal(restores.length, 2);
+      assert.deepEqual(restores.at(-1).slice(1, 3), [4, 9]);
 
       // 4) refs.prompt 为 null 时 resolveMainPromptElement 须回退查询 DOM #prompt/.prompt-editor
       domFallbackNode = {

@@ -2025,6 +2025,14 @@ test("LP-0014：registerSessionLifecycleHooks 生产登记第 1 组 15 个回调
     assert.equal(focused, true);
     assert.deepEqual(selRange, [1, 4]);
 
+    const passive = { intent: "passive-restore", requireActiveAfterFocus: true, selection: sel };
+    fakeDoc.activeElement = null;
+    assert.equal(hooks.focusPromptEditor(fakePrompt, passive), false, "未实际获焦不能消费前台恢复快照");
+    assert.deepEqual(selRange, [1, 4], "聚焦失败不能改写选区");
+    fakeDoc.activeElement = fakePrompt;
+    assert.equal(hooks.focusPromptEditor(fakePrompt, passive), true);
+    assert.deepEqual(selRange, [2, 5]);
+
     hasOpenDialog = true;
     assert.equal(hooks.focusPromptEditor(fakePrompt), false, "存在打开模态弹窗时 focusPromptEditor 必须返回 false");
   });

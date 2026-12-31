@@ -976,6 +976,74 @@ async function openTrackedPage(browser, { injectDesktop = false, viewport = { wi
   };
 }
 
+async function verifyComposerInputFocus(t, standalone) {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到可用无头 Chromium/Edge，跳过编辑器组字验证");
+    return;
+  }
+  const mock = await startMockHarnessServer();
+  const browser = await launchHeadlessBrowserProcess({ executablePath: executable, prefix: "elves-composer-ime-" });
+  try {
+    const ctx = await openTrackedPage(browser, { injectDesktop: true, viewport: standalone ? { width: 520, height: 520 } : { width: 1366, height: 768 } });
+    const { cdp } = ctx;
+    try {
+      await cdp.navigateAndWaitLoad(`${mock.baseUrl}/${standalone ? "?sessionWindow=1#thread=th-e2e-1" : ""}`);
+      await waitFor(
+        cdp,
+        `!!document.querySelector('#prompt.ProseMirror[contenteditable=true]') && document.hasFocus() &&
+        !document.querySelector('[data-slot="elves-boot-overlay"]:not([aria-hidden="true"])')`,
+        { label: "主编辑器就绪" },
+      );
+      assert.equal(await cdp.eval(`document.documentElement.dataset.sessionWindow === 'true'`), standalone);
+      await cdp.clickSelector("#prompt");
+      await waitFor(cdp, `document.activeElement?.id==='prompt'`);
+      await cdp.send("Input.insertText", { text: "前文替换后文" });
+      await waitFor(cdp, `document.querySelector('#prompt').textContent==='前文替换后文'`);
+      await cdp.eval(`(() => {
+        const text = document.createTreeWalker(document.querySelector('#prompt'), NodeFilter.SHOW_TEXT).nextNode();
+        getSelection().setBaseAndExtent(text, 4, text, 2);
+      })()`);
+      await waitFor(cdp, `document.querySelector('#prompt').selectionStart===2 && document.querySelector('#prompt').selectionEnd===4`);
+      const result = await cdp.eval(`(() => {
+        const editor = document.querySelector('#prompt');
+        window.dispatchEvent(new Event('blur'));
+        editor.blur();
+        const left = document.activeElement !== editor;
+        getSelection().removeAllRanges();
+        window.dispatchEvent(new Event('focus'));
+        const selection = getSelection();
+        return [left, document.activeElement === editor, selection.anchorOffset, selection.focusOffset, selection.toString()];
+      })()`);
+      assert.deepEqual(result, [true, true, 4, 2, "替换"]);
+      await cdp.send("Input.imeSetComposition", { text: "pin", selectionStart: 3, selectionEnd: 3 });
+      await waitFor(cdp, `document.querySelector('#prompt').textContent==='前文pin后文'`, { label: "拼音在原选区内显示" });
+      await cdp.send("Input.insertText", { text: "拼" });
+      await waitFor(cdp, `document.querySelector('#prompt').textContent==='前文拼后文'`);
+      assert.equal(
+        await cdp.eval(`(() => {
+        const button = [...document.querySelectorAll('.composer button:enabled')].find(el => el.offsetWidth > 0);
+        button.focus();
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(new Event('focus'));
+        return document.activeElement === button;
+      })()`),
+        true,
+        "切回不得抢走其他控件的焦点",
+      );
+      ctx.errors.assertZeroErrors("编辑器恢复与中文组字");
+    } finally {
+      await ctx.close();
+    }
+  } finally {
+    await browser.close();
+    await mock.close();
+  }
+}
+
+test("Windows 输入焦点：切回主会话后保留 ProseMirror 选区并原位组字", t => verifyComposerInputFocus(t, false));
+test("Windows 输入焦点：切回窄屏独立会话后保留 ProseMirror 选区并原位组字", t => verifyComposerInputFocus(t, true));
+
 test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、端到端主工作区流与独立预览页", async t => {
   const executable = await findHeadlessBrowserExecutable();
   if (!executable) {

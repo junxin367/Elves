@@ -10,13 +10,7 @@ import { usePromptOptimizationSlashReset } from "./PromptComposerControls";
 import { buildEscapedMenuSuppressionEntry } from "./composerAutocompleteModel";
 import { buildPromptComposerRuntimeView, withBackgroundTaskPlaceholder } from "./composerViewModel";
 import type { SendDisposition } from "./conversationModel";
-import {
-  type PromptComposerSendControls,
-  type PromptFocusSnapshotElement,
-  createPromptFocusSnapshotController,
-  evaluatePromptComposerPreSubmitGuard,
-  resolvePromptComposerSendControls,
-} from "./promptComposerGuards";
+import { type PromptComposerSendControls, evaluatePromptComposerPreSubmitGuard, resolvePromptComposerSendControls } from "./promptComposerGuards";
 import {
   type ComposerApprovalFocusContext,
   type ComposerApprovalFocusPromptLike,
@@ -447,18 +441,15 @@ export function usePromptComposerApprovalFocusContext(params: {
   );
 }
 
-/** 挂载后台焦点快照控制器、审批紧凑态主动踢焦与禁用恢复后的末尾聚焦同步 */
-export function usePromptComposerFocusSnapshotEffect(params: {
-  readonly isSidePane?: boolean;
-  readonly connected?: boolean;
-  readonly creating?: boolean;
+/** 后台焦点由 page-lifecycle 统一管理，这里只处理审批与切会话的显式聚焦。 */
+function usePromptComposerFocusEffect(params: {
   readonly compactForDock: boolean;
   readonly isPromptDisabled: boolean;
   readonly pmMounted: boolean;
   readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
   readonly composerContainerRef: React.RefObject<HTMLFormElement | null>;
 }) {
-  const { isSidePane, connected, creating, compactForDock, isPromptDisabled, pmMounted, pmHostRef, composerContainerRef } = params;
+  const { compactForDock, isPromptDisabled, pmMounted, pmHostRef, composerContainerRef } = params;
 
   // 按 6072e9be6 恢复（LP-0575）：输入框从禁用恢复或编辑器就绪时同步等待中的切会话末尾聚焦请求。
   useEffect(() => {
@@ -478,66 +469,6 @@ export function usePromptComposerFocusSnapshotEffect(params: {
       container.querySelector<HTMLElement>('[data-role="prompt-textarea"]');
     blurPromptForApproval(editorEl as unknown as PromptEditorApprovalElement | null);
   }, [compactForDock, composerContainerRef, pmHostRef]);
-
-  // 按 6072e9be6 恢复（LP-0317）：主面板挂载后台焦点快照控制器，切会话/换授权/弹窗/禁用/主动聚焦他处后立即失效，不抢焦点。
-  useEffect(() => {
-    if (isSidePane || typeof document === "undefined" || typeof window === "undefined") return;
-    const getEditorEl = (): HTMLElement | null =>
-      pmHostRef.current?.querySelector<HTMLElement>('[contenteditable="true"]') ??
-      composerContainerRef.current?.querySelector<HTMLElement>('[data-role="prompt-textarea"]') ??
-      null;
-    const ctrl = createPromptFocusSnapshotController({
-      doc: document,
-      win: window,
-      isAuthenticated: () => Boolean(coreSession || connected !== false),
-      getPromptElement: () => getEditorEl() as PromptFocusSnapshotElement | null,
-      getContextKey: () => {
-        const st = useSessionStore.getState();
-        const device = (coreSession as { readonly device?: { readonly id?: string; readonly createdAtMs?: number } } | null)?.device;
-        return {
-          threadId: st.selectedThreadId ?? null,
-          selectionToken: creating ? "$new" : (st.selectedThreadId ?? ""),
-          scope: `${device?.id ?? "local"}:${device?.createdAtMs ?? 0}`,
-        };
-      },
-      readSelection: el => {
-        const textarea = el as unknown as HTMLTextAreaElement;
-        if (typeof textarea.selectionStart === "number" && typeof textarea.selectionEnd === "number") {
-          return { start: textarea.selectionStart, end: textarea.selectionEnd };
-        }
-        // 按 6072e9be6 恢复（LP-0254）：contenteditable / ProseMirror 编辑器切后台前克隆 DOM Range，切回前台原样恢复。
-        const domSel = window.getSelection?.();
-        if (domSel && domSel.rangeCount > 0) {
-          const range = domSel.getRangeAt(0);
-          const node = el as unknown as Node;
-          if (node.contains?.(range.startContainer) && node.contains?.(range.endContainer)) {
-            return { range: range.cloneRange() };
-          }
-        }
-        return null;
-      },
-      focusEditor: (el, opts) => {
-        el.focus?.({ preventScroll: true });
-        const active = document.activeElement;
-        const node = el as unknown as Element;
-        const isActiveInside = active === node || (Boolean(active) && typeof node.contains === "function" && node.contains(active));
-        if (opts.requireActiveAfterFocus && !isActiveInside) return false;
-        const sel = opts.selection as { readonly start?: number; readonly end?: number; readonly range?: Range } | null;
-        const textarea = el as unknown as HTMLTextAreaElement;
-        if (sel && typeof sel.start === "number" && typeof sel.end === "number" && typeof textarea.setSelectionRange === "function") {
-          textarea.setSelectionRange(sel.start, sel.end);
-        } else if (sel?.range && node.contains?.(sel.range.startContainer) && node.contains?.(sel.range.endContainer)) {
-          const domSel = window.getSelection?.();
-          if (domSel) {
-            domSel.removeAllRanges();
-            domSel.addRange(sel.range.cloneRange());
-          }
-        }
-        return true;
-      },
-    });
-    return () => ctrl.dispose();
-  }, [composerContainerRef, connected, creating, isSidePane, pmHostRef, pmMounted]);
 }
 
 /** 编排编辑器生命周期、互斥补全关闭、焦点恢复、右键粘贴绑定与后台焦点快照 */
@@ -743,10 +674,7 @@ export function usePromptComposerEditorRuntime(params: {
     restoreEditorFocus,
   });
 
-  usePromptComposerFocusSnapshotEffect({
-    isSidePane: props.isSidePane,
-    connected: props.connected,
-    creating: props.creating,
+  usePromptComposerFocusEffect({
     compactForDock,
     isPromptDisabled,
     pmMounted,

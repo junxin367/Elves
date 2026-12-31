@@ -56,15 +56,17 @@ export {
   type PromptComposerPreSubmitGuardResult,
   type PromptComposerSendControls,
   type PromptComposerSendControlsInput,
+  evaluatePromptComposerPreSubmitGuard,
+  resolvePromptComposerSendControls,
+} from "./promptComposerGuards";
+export {
   type PromptFocusSnapshotContextKey,
   type PromptFocusSnapshotControllerOptions,
   type PromptFocusSnapshotDocLike,
   type PromptFocusSnapshotElement,
   type PromptFocusSnapshotWinLike,
   createPromptFocusSnapshotController,
-  evaluatePromptComposerPreSubmitGuard,
-  resolvePromptComposerSendControls,
-} from "./promptComposerGuards";
+} from "../../protocol/session/prompt-focus";
 export {
   COMPOSER_APPROVAL_CONTROL_BTN_SELECTOR,
   COMPOSER_APPROVAL_EXEMPT_SELECTOR,

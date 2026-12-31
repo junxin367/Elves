@@ -5,6 +5,7 @@ import { isElvesClient, notice } from "../ui/host-hooks";
 import { selectThread, showWelcome } from "../core/actions";
 import { canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState } from "../core/pane-registry";
 import { getPageLeaving, session, setPageLeaving } from "../core/state";
+import { createPromptFocusSnapshotController, isTouchOrAndroidNoPassiveFocusRestoreEnv } from "./prompt-focus";
 import { recoverQuestionReceipts } from "../approval-requests";
 import { stopCatalogRefresh } from "../composer/skill-catalog";
 import { refreshCachedCatalogs } from "../composer/skills";
@@ -114,28 +115,6 @@ function notifyPageLifecycleResumed(detail: PageLifecycleResumeDetail): void {
   }
 }
 
-let promptFocusSnapshot: any = null;
-let suppressNextFocusOutSnapshot = false;
-
-/**
- * 判定当前是否属于禁止“锁屏/切后台回来被动抢回编辑框焦点”的移动端环境（Android App 容器或纯触屏粗指针网页）。
- * 用户反馈（2026-12-28）：手机端焦点不在编辑框时锁屏再亮屏会弹出系统「复制 / 分享 / 全选」浮层（粘贴为空）。
- * 后台焦点快照恢复仅服务 PC 桌面端（Windows 独立客户端 Alt+Tab 续写，见 docs/product-standards/clients/windows-workspace.md）；
- * Android App 与纯触屏移动网页禁止被动回焦空编辑框，避免非手势 focus() 与 ProseMirror 选区同步在系统层诱发异常浮层。
- */
-export function isTouchOrAndroidNoPassiveFocusRestoreEnv(win: any = typeof window !== "undefined" ? window : undefined): boolean {
-  const targetWin = win;
-  if (!targetWin) return false;
-  if (typeof targetWin.__ELVES_CLIENT__?.open === "function") return false;
-  if (targetWin.ElvesAndroid && typeof targetWin.ElvesAndroid.postMessage === "function") return true;
-  if (typeof targetWin.matchMedia === "function") {
-    try {
-      if (targetWin.matchMedia("(hover: none) and (pointer: coarse)")?.matches === true) return true;
-    } catch {}
-  }
-  return false;
-}
-
 function isEditableActiveElement(el: any): boolean {
   if (!el || typeof el !== "object") return false;
   const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
@@ -193,126 +172,22 @@ function resolveMainPromptElement(promptRef: any = getMainPaneRef("prompt")): an
   }
   return isPromptDomNode(promptRef) ? promptRef : null;
 }
-function isTargetInsidePrompt(promptNode: any, target: any): boolean {
-  if (!promptNode || !target) return false;
-  if (target === promptNode) return true;
-  if (typeof promptNode.contains !== "function") return false;
-  if (typeof Node === "function" && promptNode instanceof Node && !(target instanceof Node)) return false;
-  return Boolean(promptNode.contains(target));
-}
-function rememberPromptFocus(target: any = document.activeElement): any {
-  if (!session || isTouchOrAndroidNoPassiveFocusRestoreEnv()) {
-    promptFocusSnapshot = null;
-    return;
-  }
-  const prompt: any = resolveMainPromptElement();
-  if (!prompt) return;
-  // 审批/问答状态机主动踢焦（_approvalBlurring）或输入区已进入两行紧凑态时，绝不写入后台焦点快照，
-  // 避免切回窗口后把光标强塞进 24px 紧凑框或在键盘模式下静默压扁正在展开的审批/问答卡。
-  if (prompt._approvalBlurring || prompt.closest?.(".composer.is-compact-for-approval")) {
-    promptFocusSnapshot = null;
-    return;
-  }
-  if (isTargetInsidePrompt(prompt, target))
-    promptFocusSnapshot = {
-      prompt,
-      selection: promptSelection(prompt),
-      threadId: readMainSessionState().selectedId,
-      selectionToken: readMainSessionState().selectionToken,
-      scope: privateInputScope(session),
-    };
-}
-function restorePromptFocus(): any {
-  if (isTouchOrAndroidNoPassiveFocusRestoreEnv()) {
-    promptFocusSnapshot = null;
-    return;
-  }
-  const snapshot: any = promptFocusSnapshot;
-  if (!snapshot || document.hidden || document.hasFocus?.() === false) return;
-  const prompt: any = resolveMainPromptElement();
-  const active: any = document.activeElement;
-  if (
-    !session ||
-    snapshot.prompt !== prompt ||
-    snapshot.threadId !== readMainSessionState().selectedId ||
-    snapshot.selectionToken !== readMainSessionState().selectionToken ||
-    snapshot.scope !== privateInputScope(session) ||
-    !prompt?.isConnected ||
-    prompt.disabled ||
-    prompt.closest?.(".composer.is-compact-for-approval") ||
-    prompt.closest?.("[inert]") ||
-    document.querySelector?.("dialog[open]") ||
-    !canMainPaneTakeFocus(prompt) ||
-    (active && !isTargetInsidePrompt(prompt, active) && active !== document.body && active !== document.documentElement)
-  ) {
-    promptFocusSnapshot = null;
-    return;
-  }
-  // 用户要求独立客户端切回前台后继续编辑；经单一焦点门面以 passive-restore 恢复焦点与选区，
-  // WebView 尚未拿到原生键盘焦点时 requireActiveAfterFocus 返回 false，保留快照等待后续真实聚焦。
-  if (
-    !focusPromptEditor(prompt, {
-      intent: "passive-restore",
-      selection: snapshot.selection,
-      requireActiveAfterFocus: true,
-    })
-  )
-    return;
-  promptFocusSnapshot = null;
-}
-function installPromptFocusTracking(): any {
-  suppressNextFocusOutSnapshot = false;
-  // 用户反馈 Alt+Tab、系统复制后无法续写：编辑框 focusout 可能早于 window.blur，须在目标丢失前保存选区；
-  // 但若紧邻前一步用户刚在编辑框外空白区触发 pointerdown 主动失焦（relatedTarget 为 null），不得把已失焦编辑框重新写回快照。
-  bindLifecycleListener(
-    document,
-    "focusout",
-    (event: any) => {
-      if (!isTargetInsidePrompt(resolveMainPromptElement(), event.target)) return;
-      if (suppressNextFocusOutSnapshot) {
-        suppressNextFocusOutSnapshot = false;
-        promptFocusSnapshot = null;
-        return;
-      }
-      if (event.relatedTarget) promptFocusSnapshot = null;
-      else rememberPromptFocus(event.target);
+function installPromptFocusTracking(): void {
+  // ProseMirror 直接挂在主面板的宿主节点；用已登记的编辑器和切会话版本，避免重复监听或选中后台面板。
+  const controller = createPromptFocusSnapshotController({
+    doc: document,
+    win: window,
+    isAuthenticated: () => Boolean(session),
+    getPromptElement: resolveMainPromptElement,
+    getContextKey: () => {
+      const { selectedId, selectionToken } = readMainSessionState();
+      return { threadId: selectedId, selectionToken, scope: privateInputScope(session) };
     },
-    true,
-  );
-  bindLifecycleListener(
-    document,
-    "focusin",
-    (event: any) => {
-      suppressNextFocusOutSnapshot = false;
-      const prompt: any = resolveMainPromptElement();
-      if (!isTargetInsidePrompt(prompt, event.target) && event.target !== document.body && event.target !== document.documentElement) {
-        promptFocusSnapshot = null;
-      }
-    },
-    true,
-  );
-  // 主动点击页面其他位置属于新的焦点意图，不能让旧的后台快照在稍后重新抢回编辑框。
-  bindLifecycleListener(
-    document,
-    "pointerdown",
-    (event: any) => {
-      const prompt: any = resolveMainPromptElement();
-      if (!isTargetInsidePrompt(prompt, event?.target)) {
-        promptFocusSnapshot = null;
-        suppressNextFocusOutSnapshot = isTargetInsidePrompt(prompt, document.activeElement);
-      } else {
-        suppressNextFocusOutSnapshot = false;
-      }
-    },
-    true,
-  );
-  // 若外部 pointerdown 未引发失焦（如发送按钮 preventDefault 保焦），在指针结束或按键时复位抑制标记，不影响后续桌面 Alt+Tab。
-  const resetSuppress = () => {
-    suppressNextFocusOutSnapshot = false;
-  };
-  bindLifecycleListener(document, "pointerup", resetSuppress, true);
-  bindLifecycleListener(document, "pointercancel", resetSuppress, true);
-  bindLifecycleListener(document, "keydown", resetSuppress, true);
+    readSelection: promptSelection,
+    canTakeFocus: canMainPaneTakeFocus,
+    focusEditor: focusPromptEditor,
+  });
+  pageLifecycleCleanups.push(controller.dispose);
 }
 let resumedFromLeaveVisible: any = false;
 function resumePage({ fromVisibility = false }: any = {}): any {
@@ -621,9 +496,7 @@ export function installPageLifecycle(): () => void {
     syncPageHiddenAttribute();
     if (document.hidden) {
       resumedFromLeaveVisible = false;
-      suppressNextFocusOutSnapshot = false;
       stopCatalogRefresh();
-      rememberPromptFocus();
       clearDanglingSelectionOnMobileHide(document, window);
       resetClaudeUsage();
       resetComposerMetrics();
@@ -655,7 +528,6 @@ export function installPageLifecycle(): () => void {
       return;
     }
     recordRuntimeDiagnostic("page.visible");
-    restorePromptFocus();
     if (getPageLeaving()) {
       resumedFromLeaveVisible = false;
       resumePage({ fromVisibility: true });
@@ -696,12 +568,7 @@ export function installPageLifecycle(): () => void {
     syncPageHiddenAttribute(true);
     suspendPage();
   });
-  bindLifecycleListener(window, "blur", () => {
-    suppressNextFocusOutSnapshot = false;
-    rememberPromptFocus();
-    finishQueueDrag();
-  });
-  bindLifecycleListener(window, "focus", restorePromptFocus);
+  bindLifecycleListener(window, "blur", () => finishQueueDrag());
   bindLifecycleListener(window, "beforeunload", () => {
     recordRuntimeDiagnostic("page.beforeunload");
     // 导航可能被取消或交给 App 内置浏览器；只有 pagehide 才表示当前文档真正离开。
