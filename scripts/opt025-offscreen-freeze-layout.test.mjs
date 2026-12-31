@@ -443,7 +443,9 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
   assert.doesNotMatch(appSource, /data-slot="sidebar-toggle-floater"/);
   assert.match(appSource, /id="open-sidebar"/);
   assert.match(appSource, /const showHeaderSidebarButton = !navigation\.isSessionWindow;/);
-  assert.match(appSource, /data-slot="workspace-reader-toggle-pinned"/);
+  const bridgeSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceReaderStageBridge.tsx"), "utf8");
+  assert.match(appSource, /ConnectedPinnedReaderToggle/);
+  assert.match(bridgeSource, /data-slot="workspace-reader-toggle-pinned"/);
   assert.match(appSource, /propertyName === "--workspace-reader-track"/);
   assert.match(appSource, /propertyName === "--sidebar-layout-width"/);
 

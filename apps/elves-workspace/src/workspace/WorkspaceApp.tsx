@@ -2,7 +2,7 @@ import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, showToa
 import { type ClipboardHtml, copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { type AnimationEvent, type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../engines/diff/diffQuoteSelection";
-import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushControllerState, createPanelMotionAnchorOrchestrator } from "../engines/panel/index";
+import { DEFAULT_LEFT_PANEL_WIDTH_PX, createPanelMotionAnchorOrchestrator } from "../engines/panel/index";
 import { createPanelPushController } from "../engines/panel/panelPushController";
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
@@ -18,15 +18,15 @@ import { notifyQuoteAdded } from "./conversation/QuoteSelectionToolbar";
 import { installQuoteOverflowObserver } from "./conversation/quoteOverflowObserver";
 import type { ReaderCodeQuotePayload } from "./reader/ReaderContentViews";
 import { focusWorkspaceReaderToggle } from "./reader/readerInteractionModels";
+import { SideSessionMenu, type SideSessionMenuProps, WorkspaceReader, type WorkspaceReaderProps, useReaderStore } from "./reader/index";
 import {
-  READER_DEFAULT_WIDTH,
-  SideSessionMenu,
-  type SideSessionMenuProps,
-  WorkspaceReader,
-  type WorkspaceReaderProps,
-  resolveEffectiveReaderWidth,
-  useReaderStore,
-} from "./reader/index";
+  ConnectedHeaderSessionToolsTrigger,
+  ConnectedPinnedReaderToggle,
+  WorkspaceStageMotionSync,
+  computeWorkspaceStageMotionAttrs,
+  selectSuspendedSubagentsTab,
+  selectWorkspaceAppMobileReaderOpen,
+} from "./WorkspaceReaderStageBridge";
 import {
   ConnectionStateButton,
   InstanceBackendIcon,
@@ -34,7 +34,6 @@ import {
   MainNavigation,
   RelatedSessionHeaderExtras,
   WorkspaceOpenInControl,
-  WorkspaceSessionToolsTrigger,
   WorkspaceSidebar,
   getMainNavigationPlan,
   resolveSafeNavRoute,
@@ -769,7 +768,7 @@ export function WorkspaceApp({
   const [internalRoute, setInternalRoute] = useState<MainNavRouteId>("sessions");
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(!sidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [readerResizing, setReaderResizing] = useState(false);
+  const readerResizingRef = useRef(false);
   const [initialRelatedPrepared, setInitialRelatedPrepared] = useState(() => Boolean(relatedHeader));
   const [relatedEntered, setRelatedEntered] = useState(() => Boolean(relatedHeader));
   const settingsStage = useSettingsStageTransition();
@@ -808,9 +807,6 @@ export function WorkspaceApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const panelPushController = panelMotionBundle.controller;
-  const [pushState, setPushState] = useState<PanelPushControllerState>(() => panelPushController.getState());
-
-  useEffect(() => panelPushController.subscribe(setPushState), [panelPushController]);
 
   const externalConversationAnchorRef = conversation.scrollAnchorRef;
   const handleConversationScrollAnchorRef = useCallback(
@@ -847,15 +843,21 @@ export function WorkspaceApp({
   const sidebarExpandedWidthPx = sidebar.sidebarWidthPx ?? DEFAULT_LEFT_PANEL_WIDTH_PX;
   const readerStoreHook = reader?.store ?? useReaderStore;
   const activeScopeKey = reader?.sessionScopeKey ?? null;
-  const readerOpen = readerStoreHook(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
-  const rawReaderWidth = readerStoreHook(s => (activeScopeKey ? (s.sessions[activeScopeKey]?.width ?? s.preferredWidth) : s.preferredWidth));
+  const isMobileMenuMode = useMobileBottomNav || useSidebarDrawer || navigation.platform === "android";
+  // 阶段 3.7（空载热点 #1）：桌面端不再在 WorkspaceApp 外壳订阅 readerOpen / rawReaderWidth / pushState，
+  // 仅移动端菜单遮罩门控订阅 mobileReaderOpen，避免开关推栏带动外壳、侧栏与主会话 465～561 组件同步重渲染。
+  const mobileReaderOpen = readerStoreHook(s => selectWorkspaceAppMobileReaderOpen(s, activeScopeKey, isMobileMenuMode));
   const isDesktopReaderMode = !useSidebarDrawer && !useMobileBottomNav && navigation.platform !== "android" && reader?.isMobile !== true;
   const availableMainAndReaderWidth =
     workspaceStageWidth > 0
       ? Math.max(0, workspaceStageWidth - (isDesktopGrid && !navigation.isSessionWindow && desktopSidebarOpen ? sidebarExpandedWidthPx : 0))
       : 0;
   const computedReaderMaxWidth = availableMainAndReaderWidth > 0 ? Math.max(320, Math.floor(availableMainAndReaderWidth - 360)) : undefined;
-  const effectiveReaderWidth = resolveEffectiveReaderWidth(rawReaderWidth ?? READER_DEFAULT_WIDTH, reader?.maxAvailableWidth ?? computedReaderMaxWidth);
+  const resolvedReaderMaxWidth = reader?.maxAvailableWidth ?? computedReaderMaxWidth;
+  const handleReaderResizingChange = useCallback((next: boolean) => {
+    readerResizingRef.current = next;
+    workspaceStageRef.current?.setAttribute("data-reader-resizing", next ? "true" : "false");
+  }, []);
 
   useEffect(() => {
     if (!useSidebarDrawer) {
@@ -1159,50 +1161,23 @@ export function WorkspaceApp({
   // 侧栏顶栏右侧仅保留实例筛选、视图切换与搜索 3 枚图标（不再渲染悬浮开关 sidebar-toggle-floater）；独立会话窗口隐藏侧栏开关入口。
   const showHeaderSidebarButton = !navigation.isSessionWindow;
 
-  const leftPushSnap = pushState.left;
-  const rightPushSnap = pushState.right;
   const syncedReaderScopeRef = useRef<string | null>(activeScopeKey);
   useLayoutEffect(() => {
     syncedReaderScopeRef.current = activeScopeKey;
   }, [activeScopeKey]);
   const isReaderScopeSwitching = syncedReaderScopeRef.current !== activeScopeKey;
 
-  const isLeftVisuallyCollapsed =
-    navigation.isSessionWindow === true ? true : isDesktopGrid ? (leftPushSnap.isPreparing ? leftPushSnap.open : !leftPushSnap.open) : false;
-  const isLeftEntering = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "entering";
-  const isLeftClosing = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "closing";
-
-  const isRightEntering = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.phase === "entering";
-  const isRightClosingActive = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.phase === "closing" && !rightPushSnap.isPreparing;
-  const isRightVisuallyOpen =
-    isDesktopReaderMode && (isReaderScopeSwitching ? readerOpen : rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open);
-  const isDesktopReaderTransitioning = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.isTransitioning;
-
-  // T-08 + OPT-025 + 按 v0.1.3 基线还原（UIP-0038 / UIP-0105 / session-tools.js:521）：界面上永远只留唯一一个阅读器显隐开关；
-  // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏（含无项目新建会话页 `new:`）、推栏过渡期间由工作区右上角固定钉住零漂移；移动端保持隐藏。
-  const showPinnedReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderTransitioning;
-  const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen && !showPinnedReaderToggle;
-  // 按 6072e9be6 恢复（LP-0789 / LP-0772）：Esc 收起右侧阅读面板或点击空面板显隐开关打开 launcher 时，
-  // 开关按钮在主顶栏 / 过渡期 pinned / 面板顶栏间卸载移交会把焦点跌回 BODY；
-  // 过渡进入/收尾及常驻开关就位时若焦点已落回 BODY 或仍在旧显隐开关，立即交还焦点给当前可见显隐开关。
-  const prevShowPinnedReaderToggleRef = useRef(showPinnedReaderToggle);
-  useLayoutEffect(() => {
-    const wasPinned = prevShowPinnedReaderToggleRef.current;
-    prevShowPinnedReaderToggleRef.current = showPinnedReaderToggle;
-    const escCloseSettled = wasPinned && !showPinnedReaderToggle && showHeaderReaderToggle;
-    const toggleHandoffActive = readerToggleFocusHandoffUntilRef.current > Date.now();
-    if (!escCloseSettled && !toggleHandoffActive) return;
-    if (typeof document === "undefined") return;
-    const active = document.activeElement;
-    const lostToBody = !active || active === document.body || active === document.documentElement;
-    const onToggle = active instanceof HTMLElement && active.classList.contains("workspace-reader-toggle");
-    if (lostToBody || (toggleHandoffActive && onToggle)) {
-      focusWorkspaceReaderToggle(document);
-    }
-    if (toggleHandoffActive && wasPinned && !showPinnedReaderToggle) {
-      readerToggleFocusHandoffUntilRef.current = 0;
-    }
-  }, [readerOpen, showPinnedReaderToggle, showHeaderReaderToggle]);
+  const stageMotionAttrs = computeWorkspaceStageMotionAttrs({
+    readerState: readerStoreHook.getState(),
+    pushState: panelPushController.getState(),
+    activeScopeKey,
+    isReaderScopeSwitching,
+    isDesktopGrid,
+    isDesktopReaderMode,
+    isSessionWindow: navigation.isSessionWindow === true,
+    maxAvailableWidth: resolvedReaderMaxWidth,
+    resizing: false,
+  });
 
   const handleWorkspaceGridTransitionEnd = useCallback(
     (event: TransitionEvent<HTMLDivElement>) => {
@@ -1227,10 +1202,10 @@ export function WorkspaceApp({
   const desktopWorkspaceStyle = useMemo<CSSProperties | undefined>(() => {
     if (!isDesktopGrid) return undefined;
     return {
-      "--workspace-reader-width": `${effectiveReaderWidth}px`,
+      "--workspace-reader-width": `${stageMotionAttrs.effectiveReaderWidth}px`,
       "--sidebar-expanded-width": `${sidebarExpandedWidthPx}px`,
     } as CSSProperties;
-  }, [effectiveReaderWidth, isDesktopGrid, sidebarExpandedWidthPx]);
+  }, [isDesktopGrid, sidebarExpandedWidthPx, stageMotionAttrs.effectiveReaderWidth]);
 
   // 合并会话菜单回调：欢迎页按旧基线 shell.js:164 保持 #open-session-tools 可见，仅在关联会话整页（relatedHeader）隐藏。
   const effectiveSessionTools: WorkspaceSessionToolsState | undefined = useMemo(() => {
@@ -1354,7 +1329,7 @@ export function WorkspaceApp({
 
   // 按 6072e9be6 恢复（LP-0726 / LP-0681）：旧位置 assets/harness/features/shell.js:181 与 features/session/related.js:176-185；
   // 关联会话顶栏返回按钮异步期间置 disabled 防连点，异步失败时统一捕获并弹出危险提示；子智能体整页自动推导是否返回挂起的子智能体列表。
-  const hasSuspendedSubagentsTab = readerStoreHook(s => Boolean(activeScopeKey && s.sessions?.[activeScopeKey]?.tabs?.some(tab => tab.kind === "subagents")));
+  const hasSuspendedSubagentsTab = readerStoreHook(s => selectSuspendedSubagentsTab(s, activeScopeKey, relatedHeader?.kind));
   const effectiveRelatedHeader = useMemo<RelatedSessionHeaderState | null | undefined>(() => {
     if (!relatedHeader) return relatedHeader;
     const returnsToSubagentList = relatedHeader.returnsToSubagentList ?? (relatedHeader.kind === "subagent" && hasSuspendedSubagentsTab);
@@ -1405,13 +1380,12 @@ export function WorkspaceApp({
   const resolveContextIsDesktopClient = useCallback(() => quoteContextRef.current.platform === "desktop", []);
   const resolveContextIsAndroidContainer = useCallback(() => quoteContextRef.current.platform === "android", []);
 
-  const isMobileMenuMode = useMobileBottomNav || useSidebarDrawer || navigation.platform === "android";
   const sideMenuRender = resolveWorkspaceSideMenuRenderState({
     hasSideSessionMenu: Boolean(sideSessionMenu),
     relatedHeader,
     sideMenuCovered: sideSessionMenu?.covered,
     isMobileMenuMode,
-    readerOpen,
+    readerOpen: mobileReaderOpen,
   });
 
   // 按 6072e9be6 恢复（LP-0168）：关联整页覆盖下层会话菜单时同步置 inert=true，禁止点击与键盘焦点穿透，返回后恢复可交互。
@@ -1484,21 +1458,32 @@ export function WorkspaceApp({
           Boolean(relatedHeader) && relatedEntered && "related-session-entered",
           relatedHeader?.kind === "subagent" && "related-session-readonly",
           isDesktopGrid && "workspace-desktop-grid",
-          isDesktopGrid && isLeftVisuallyCollapsed && "sidebar-collapsed",
-          isLeftEntering && "sidebar-entering",
-          isLeftClosing && "sidebar-closing",
+          isDesktopGrid && stageMotionAttrs.isLeftVisuallyCollapsed && "sidebar-collapsed",
+          stageMotionAttrs.isLeftEntering && "sidebar-entering",
+          stageMotionAttrs.isLeftClosing && "sidebar-closing",
           useSidebarDrawer && mobileDrawerOpen && !relatedHeader && "sidebar-open",
-          isRightVisuallyOpen && "workspace-reader-open",
-          isRightEntering && "workspace-reader-entering",
-          isRightClosingActive && "workspace-reader-closing",
+          stageMotionAttrs.isRightVisuallyOpen && "workspace-reader-open",
+          stageMotionAttrs.isRightEntering && "workspace-reader-entering",
+          stageMotionAttrs.isRightClosingActive && "workspace-reader-closing",
           showSessionsStageVisually ? "flex" : "hidden",
         )}
         data-slot="workspace-sessions-stage"
         data-session-window={navigation.isSessionWindow ? "true" : undefined}
         data-sidebar-open={useSidebarDrawer ? (mobileDrawerOpen ? "true" : "false") : desktopSidebarOpen ? "true" : "false"}
-        data-reader-open={isDesktopReaderMode && readerOpen ? "true" : "false"}
-        data-reader-resizing={readerResizing ? "true" : "false"}
+        data-reader-open={stageMotionAttrs.dataReaderOpen}
+        data-reader-resizing={stageMotionAttrs.dataReaderResizing}
       >
+        <WorkspaceStageMotionSync
+          stageRef={workspaceStageRef}
+          resizingRef={readerResizingRef}
+          readerStoreHook={readerStoreHook}
+          panelPushController={panelPushController}
+          activeScopeKey={activeScopeKey}
+          isDesktopGrid={isDesktopGrid}
+          isDesktopReaderMode={isDesktopReaderMode}
+          isSessionWindow={navigation.isSessionWindow === true}
+          maxAvailableWidth={resolvedReaderMaxWidth}
+        />
         {useSidebarDrawer ? (
           <div
             role="presentation"
@@ -1681,12 +1666,16 @@ export function WorkspaceApp({
                       );
                     })()
                   : null}
-                <WorkspaceSessionToolsTrigger
+                <ConnectedHeaderSessionToolsTrigger
+                  readerStoreHook={readerStoreHook}
+                  panelPushController={panelPushController}
+                  activeScopeKey={activeScopeKey}
+                  isReaderScopeSwitching={isReaderScopeSwitching}
+                  hasReader={Boolean(reader)}
+                  isDesktopReaderMode={isDesktopReaderMode}
                   state={sideMenuRender.mountSideSessionMenu ? { ...effectiveSessionTools, hidden: true } : effectiveSessionTools}
                   onOpenReaderFiles={reader && activeScopeKey ? () => handleOpenReaderKind("files") : undefined}
                   onOpenReaderChanges={reader && activeScopeKey ? () => handleOpenReaderKind("changes") : undefined}
-                  readerOpen={readerOpen}
-                  showReaderToggle={showHeaderReaderToggle}
                   showEmptyTrigger={!relatedHeader}
                   onToggleReader={handleToggleReader}
                 />
@@ -1713,9 +1702,8 @@ export function WorkspaceApp({
             onReturnToConversation={handleReturnFromMobileQuoteScreen}
             isMobile={reader.isMobile ?? !isDesktopReaderMode}
             desktopGridManaged={isDesktopGrid && isDesktopReaderMode}
-            toggleDetached={showPinnedReaderToggle}
-            onResizingChange={setReaderResizing}
-            maxAvailableWidth={reader.maxAvailableWidth ?? computedReaderMaxWidth}
+            onResizingChange={handleReaderResizingChange}
+            maxAvailableWidth={resolvedReaderMaxWidth}
             isAndroidContainer={reader.isAndroidContainer ?? navigation.platform === "android"}
             isDesktopClient={reader.isDesktopClient ?? navigation.platform === "desktop"}
             panelPushController={panelPushController}
@@ -1723,24 +1711,16 @@ export function WorkspaceApp({
         ) : null}
 
         {/* OPT-025：右侧标签页推栏过渡期将唯一显隐开关固定钉在窗口右上角（right:24px, top:10px），避免随轨道漂移或出现双按钮 */}
-        {showPinnedReaderToggle ? (
-          <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
-            <Button
-              type="button"
-              variant="plain"
-              size="sm"
-              iconOnly
-              data-action="toggle-reader"
-              data-slot="workspace-reader-toggle-pinned"
-              aria-label={readerOpen ? "隐藏标签页" : "打开标签页"}
-              aria-expanded={readerOpen}
-              onClick={handleToggleReader}
-              className="workspace-reader-toggle workspace-reader-toggle-pinned size-8 shrink-0 border-0 text-muted hover:text-fg"
-            >
-              <Icon name={readerOpen ? "readerToggleExpanded" : "readerToggle"} size={18} />
-            </Button>
-          </Tooltip>
-        ) : null}
+        <ConnectedPinnedReaderToggle
+          readerStoreHook={readerStoreHook}
+          panelPushController={panelPushController}
+          activeScopeKey={activeScopeKey}
+          isReaderScopeSwitching={isReaderScopeSwitching}
+          hasReader={Boolean(reader)}
+          isDesktopReaderMode={isDesktopReaderMode}
+          focusHandoffUntilRef={readerToggleFocusHandoffUntilRef}
+          onToggleReader={handleToggleReader}
+        />
       </div>
 
       {!isSessionsActive ? (

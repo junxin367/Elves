@@ -4,7 +4,7 @@
 //   --staged             导出暂存区至 temp/experience-staged-<pid>/，构建并测暂存区产物；同内容指纹命中则直接放行
 //   --assets <目录>      不构建，直接测指定 assets/harness
 //   --only <编号,编号>   只跑这几项（如 E1,E2b,E6,E20）
-//   --jobs <N>           同时最多开几个浏览器，默认 6
+//   --jobs <N>           同时最多开几个浏览器，默认 8（对齐检查项.md 第 3 节）
 //   --fps [--debug]      只测帧率（单场景串行 3 轮取中位；--debug 在 Elves Debug 窗口里量）
 //   --limits-base <文件> 指定和哪份 limits.json 比较，默认 HEAD 里的 limits.json
 //   --fixtures <目录>    指定录制文件目录，默认 scripts/experience/fixtures
@@ -35,6 +35,7 @@ import { runE26 } from "./scenarios/e26.mjs";
 import { runE27 } from "./scenarios/e27.mjs";
 import { runE28 } from "./scenarios/e28.mjs";
 import { runE29 } from "./scenarios/e29.mjs";
+import { runE32 } from "./scenarios/e32.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -44,7 +45,7 @@ import { runE8 } from "./scenarios/e8.mjs";
 import { runE9 } from "./scenarios/e9.mjs";
 import { evaluateE1, runAgyNoThoughtE2a, runPlainBundle, runPlainLagBundle, runPlainLagE1 } from "./scenarios/turn-plain.mjs";
 
-const DEFAULT_JOBS = 6;
+const DEFAULT_JOBS = 8;
 const KNOWN_ONLY_IDS = new Set([
   "E1",
   "E2a",
@@ -83,6 +84,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E27",
   "E28",
   "E29",
+  "E32",
 ]);
 
 function parseArgs(argv) {
@@ -692,7 +694,8 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
   }
   if (want("E28")) {
     tasks.push({
-      weight: 64,
+      // LPT 第 1 梯队：单任务内串行执行三端故障回放与冷重载（约 40s），提前启动消除池尾长尾
+      weight: 102,
       expectedItems: ["agy-steps-fault", "claude-steps-fault", "codex-steps-fault"].map(target => ({
         id: "E28",
         target,
@@ -887,7 +890,8 @@ async function main() {
   const needE15 = matchOnly(args.only, "E15");
   const needE20 = matchOnly(args.only, "E20");
   const needE26 = matchOnly(args.only, "E26");
-  const needBuild = !args.assets && (browserTasks.length > 0 || needE26);
+  const needE32 = matchOnly(args.only, "E32");
+  const needBuild = !args.assets && (browserTasks.length > 0 || needE26 || needE32);
 
   const allResults = [];
 
@@ -925,7 +929,7 @@ async function main() {
   allResults.push(...e15Results);
 
   const allowed = limitsConfig.allowedFailures || {};
-  if (browserTasks.length > 0 || needE26) {
+  if (browserTasks.length > 0 || needE26 || needE32) {
     if (!fs.existsSync(path.join(assetRoot, "app", "workspace-islands.js"))) {
       console.error(`[环境错误] 找不到构建产物：${path.join(assetRoot, "app", "workspace-islands.js")}`);
       process.exit(2);
@@ -938,6 +942,15 @@ async function main() {
         rawResults.push(...reconcileExpectedResults(await runE26({ assetRoot, limits: limitsConfig.limits }), e26Expected));
       } catch (err) {
         rawResults.push(...exceptionToUnmeasured(e26Expected, err));
+      }
+    }
+    // 阶段 3.7 / E32 校验流式输出下重负载文件/变更/Diff 首次打开、二次重开与隐藏展开帧间隔 ≤50ms，与 E26 一致在并发池结束后单独低载执行，避免多浏览器争抢 CPU 引发假掉帧。
+    if (needE32) {
+      const e32Expected = [{ id: "E32", target: "heavy-reader-stream", device: "电脑", rerunCmd: "npm run experience:check -- --only E32" }];
+      try {
+        rawResults.push(...reconcileExpectedResults(await runE32({ assetRoot, fixturesDir, limits: limitsConfig.limits }), e32Expected));
+      } catch (err) {
+        rawResults.push(...exceptionToUnmeasured(e32Expected, err));
       }
     }
     const paceMap = new Map();

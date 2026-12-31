@@ -8,7 +8,7 @@
 //    直接挂载在 @pierre/diffs 宿主元素上，并通过 Selection.getComposedRanges 支持 Shadow DOM 与超出视口 OPT-011 选区引用。
 
 import { DIFFS_TAG_NAME, type FileDiffMetadata, VirtualizedFileDiff, Virtualizer } from "@pierre/diffs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type DiffQuoteSection,
   type DiffSelectionAnchor,
@@ -20,6 +20,7 @@ import {
 import type { PierreDiffSearchResult } from "../../workspace/reader/tabSearchEngine";
 import { ELVES_PIERRE_DIFF_METRICS, buildPierreUnifiedDiffView, createElvesPierreDiffOptions, parsePierreFileDiff } from "./pierreDiff";
 import { usePierreDiffSearchSync } from "./pierreDiffSearch";
+import { guardPierreVirtualizerWhileHidden } from "./pierreVirtualizerGuard";
 import { acquirePierrePool } from "./pierreWorkerPool";
 import "./pierreDiff.css";
 
@@ -113,6 +114,100 @@ function syncQuoteDatasetAttributes(
   else delete hostEl.dataset.quoteSourceThreadId;
 }
 
+function usePierreDiffSelectionQuote(params: {
+  readonly diffsHostRef: RefObject<HTMLElement | null>;
+  readonly selectionAnchorRef: MutableRefObject<DiffSelectionAnchor | null>;
+  readonly ensureLazyDiffView: () => ReturnType<typeof buildPierreUnifiedDiffView> | null;
+  readonly onQuoteSelection?: (payload: DiffSelectionQuotePayload | null) => void;
+  readonly filePath: string;
+  readonly section: DiffQuoteSection;
+  readonly repository?: string;
+  readonly sourceThreadId?: string;
+}) {
+  const { diffsHostRef, selectionAnchorRef, ensureLazyDiffView, onQuoteSelection, filePath, section, repository, sourceThreadId } = params;
+  const pointerDownInsideRef = useRef(false);
+  const pointerUpEmittedRef = useRef(false);
+
+  const emitSelectionQuote = useCallback(() => {
+    if (!onQuoteSelection || typeof window === "undefined") return;
+    const hostEl = diffsHostRef.current;
+    if (!hostEl) return;
+    const selection = window.getSelection?.() ?? null;
+    if (!selection || (selection.isCollapsed && !selectionAnchorRef.current)) {
+      onQuoteSelection(null);
+      return;
+    }
+    const composed = getComposedSelectionRange(selection, hostEl.shadowRoot ?? null);
+    if (!composed && !selectionAnchorRef.current) {
+      onQuoteSelection(null);
+      return;
+    }
+    const currentView = ensureLazyDiffView();
+    if (!currentView) return;
+    const payload = extractDiffSelectionQuote(selection, hostEl, currentView, { filePath, section, repository, sourceThreadId }, selectionAnchorRef.current);
+    onQuoteSelection(payload);
+  }, [diffsHostRef, ensureLazyDiffView, filePath, onQuoteSelection, repository, section, selectionAnchorRef, sourceThreadId]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const handleSelectionChange = () => {
+      const hostEl = diffsHostRef.current;
+      if (!hostEl || typeof window === "undefined") return;
+      const selection = window.getSelection?.();
+      if (!selection) return;
+      const composed = getComposedSelectionRange(selection, hostEl.shadowRoot ?? null);
+      if (!composed) {
+        if (selection.isCollapsed) selectionAnchorRef.current = null;
+        return;
+      }
+      const currentView = ensureLazyDiffView();
+      if (!currentView) return;
+      if (composed.collapsed) {
+        const anchor = resolveShadowSelectionAnchor(composed.startContainer, composed.startOffset, currentView);
+        if (anchor) selectionAnchorRef.current = anchor;
+        return;
+      }
+      if (!selectionAnchorRef.current) {
+        const startAnchor = resolveShadowSelectionAnchor(composed.startContainer, composed.startOffset, currentView);
+        if (startAnchor) selectionAnchorRef.current = startAnchor;
+      }
+    };
+    const handleDocumentPointerUp = (event: PointerEvent) => {
+      if (!pointerDownInsideRef.current) return;
+      pointerDownInsideRef.current = false;
+      if (event.pointerType === "touch") return;
+      pointerUpEmittedRef.current = true;
+      emitSelectionQuote();
+      queueMicrotask(() => {
+        pointerUpEmittedRef.current = false;
+      });
+    };
+    const handleDocumentPointerCancel = () => {
+      pointerDownInsideRef.current = false;
+    };
+    document.addEventListener("selectionchange", handleSelectionChange);
+    document.addEventListener("pointerup", handleDocumentPointerUp);
+    document.addEventListener("pointercancel", handleDocumentPointerCancel);
+    return () => {
+      document.removeEventListener("selectionchange", handleSelectionChange);
+      document.removeEventListener("pointerup", handleDocumentPointerUp);
+      document.removeEventListener("pointercancel", handleDocumentPointerCancel);
+    };
+  }, [diffsHostRef, emitSelectionQuote, ensureLazyDiffView, selectionAnchorRef]);
+
+  const handlePointerDown = useCallback(() => {
+    pointerDownInsideRef.current = true;
+    selectionAnchorRef.current = null;
+  }, [selectionAnchorRef]);
+
+  const handleMouseUp = useCallback(() => {
+    if (pointerUpEmittedRef.current) return;
+    emitSelectionQuote();
+  }, [emitSelectionQuote]);
+
+  return { emitSelectionQuote, handlePointerDown, handleMouseUp };
+}
+
 /**
  * 基于 @pierre/diffs@1.7.3 VirtualizedFileDiff + Virtualizer 的单栏虚拟化 Git Diff 视图：
  * - 零自写行解析/词级 Diff/语法高亮，零外层重复虚拟列表封装；
@@ -149,8 +244,6 @@ export function VirtualizedDiffView({
   const diffsHostRef = useRef<HTMLElement | null>(null);
   const virtualizerRef = useRef<Virtualizer | null>(null);
   const instanceRef = useRef<VirtualizedFileDiff<undefined, undefined> | null>(null);
-  const pointerDownInsideRef = useRef(false);
-  const pointerUpEmittedRef = useRef(false);
   const selectionAnchorRef = useRef<DiffSelectionAnchor | null>(null);
 
   const themeType = useResolvedElvesThemeType(explicitThemeType);
@@ -160,19 +253,51 @@ export function VirtualizedDiffView({
     [diffText, filePath, providedFileDiff],
   );
 
-  const diffView = useMemo(
-    () => (resolvedFileDiff && resolvedFileDiff.hunks.length > 0 ? buildPierreUnifiedDiffView(resolvedFileDiff) : null),
-    [resolvedFileDiff],
+  // 阶段 3.7 [MUST-6]：移除挂载帧无条件同步 buildPierreUnifiedDiffView；
+  // 仅在开启搜索或检测到 diffsHostRef 内实际选区时按需惰性构建并复用 pierreDiffCache，避免首开 1,500 行 Diff 主线程长任务 >50ms。
+  const searchDiffView = useMemo(
+    () => (searchOpen && resolvedFileDiff && resolvedFileDiff.hunks.length > 0 ? buildPierreUnifiedDiffView(resolvedFileDiff) : null),
+    [resolvedFileDiff, searchOpen],
   );
 
   const pierreOptions = useMemo(() => createElvesPierreDiffOptions({ wrapLines, themeType }), [themeType, wrapLines]);
 
-  const diffViewRef = useRef(diffView);
-  diffViewRef.current = diffView;
+  const resolvedFileDiffRef = useRef(resolvedFileDiff);
+  const searchDiffViewRef = useRef(searchDiffView);
+  const lazyDiffViewRef = useRef<{ fileDiff: FileDiffMetadata | null; view: ReturnType<typeof buildPierreUnifiedDiffView> | null }>({
+    fileDiff: null,
+    view: null,
+  });
   const latestOptionsRef = useRef(pierreOptions);
-  latestOptionsRef.current = pierreOptions;
+  const appliedOptionsRef = useRef<ReturnType<typeof createElvesPierreDiffOptions> | null>(null);
   const latestQuoteMetaRef = useRef({ filePath, section, repository, sourceThreadId });
-  latestQuoteMetaRef.current = { filePath, section, repository, sourceThreadId };
+  const lastScrollTopRef = useRef(0);
+  const lastVisibleHeightRef = useRef(0);
+  const prevVisibleRef = useRef(visible);
+
+  useLayoutEffect(() => {
+    resolvedFileDiffRef.current = resolvedFileDiff;
+    searchDiffViewRef.current = searchDiffView;
+    if (lazyDiffViewRef.current.fileDiff !== resolvedFileDiff) {
+      lazyDiffViewRef.current = { fileDiff: resolvedFileDiff, view: searchDiffView };
+    } else if (searchDiffView) {
+      lazyDiffViewRef.current.view = searchDiffView;
+    }
+    latestOptionsRef.current = pierreOptions;
+    latestQuoteMetaRef.current = { filePath, section, repository, sourceThreadId };
+  }, [filePath, pierreOptions, repository, resolvedFileDiff, searchDiffView, section, sourceThreadId]);
+
+  const ensureLazyDiffView = useCallback(() => {
+    if (searchDiffViewRef.current) return searchDiffViewRef.current;
+    const fileDiff = resolvedFileDiffRef.current;
+    if (!fileDiff || fileDiff.hunks.length === 0) return null;
+    if (lazyDiffViewRef.current.fileDiff === fileDiff && lazyDiffViewRef.current.view) {
+      return lazyDiffViewRef.current.view;
+    }
+    const built = buildPierreUnifiedDiffView(fileDiff);
+    lazyDiffViewRef.current = { fileDiff, view: built };
+    return built;
+  }, []);
 
   const hasRenderableDiff = Boolean(resolvedFileDiff && resolvedFileDiff.hunks.length > 0);
   const fileIdentityKey = hasRenderableDiff ? `${repository}\0${section}\0${filePath}` : "";
@@ -183,12 +308,25 @@ export function VirtualizedDiffView({
       return;
     }
     let active = true;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
     const lease = acquirePierrePool();
+    // 阶段 3.7 [MUST-6]：预热池已就绪时 lease.ready 会在 Frame 2 的同一微任务里立即 setPool，
+    // 若放到 rAF 回调也会与 BeginMainFrame 的 UpdateLayoutTree/Layout 粘在同一帧超 50ms；
+    // 浏览器环境经独立 setTimeout(0) 宏任务提交 setPool 拆离实例初始化与首绘帧，Node 无 rAF 环境保持微任务兼容。
     void lease.ready.then(result => {
-      if (active) setPool(result);
+      if (!active) return;
+      if (typeof requestAnimationFrame === "function") {
+        timerId = setTimeout(() => {
+          timerId = null;
+          if (active) setPool(result);
+        }, 0);
+      } else {
+        setPool(result);
+      }
     });
     return () => {
       active = false;
+      if (timerId !== null) clearTimeout(timerId);
       lease.release();
     };
   }, [hasRenderableDiff]);
@@ -201,6 +339,7 @@ export function VirtualizedDiffView({
     const content = contentRef.current;
     if (!scroller || !content) return;
 
+    lastScrollTopRef.current = 0;
     scroller.scrollTop = 0;
     scroller.scrollLeft = 0;
 
@@ -210,21 +349,29 @@ export function VirtualizedDiffView({
     content.replaceChildren(hostEl);
     diffsHostRef.current = hostEl;
 
-    // 12,000 行大 Diff 虚拟化预算（F6 / 6.2）：上下预渲染边界收紧至 500px（约 44 行），兼顾 60fps 滚动流畅与极低挂载行开销
-    const virtualizer = new Virtualizer({
-      overscrollSize: 500,
-      intersectionObserverMargin: 500,
-      resizeDebugging: false,
-    });
+    // 12,000 行大 Diff 虚拟化预算（F6 / 6.2 & 阶段 3.7 空载热点 #2）：
+    // 1) 配合 hunkLineCount=8 将 overscrollSize 收紧至 64px，削减首帧 Shadow DOM 节点数与同步布局耗时；
+    // 2) 在 setup() 前接入隐藏态守卫，防止保活切后台或推栏收起销毁 Shadow DOM 及展开中间帧强排 3,000+ 节点。
+    const virtualizer = guardPierreVirtualizerWhileHidden(
+      new Virtualizer({
+        overscrollSize: 64,
+        intersectionObserverMargin: 64,
+        resizeDebugging: false,
+      }),
+      () => scrollerRef.current,
+    );
     virtualizer.setup(scroller, content);
     virtualizerRef.current = virtualizer;
 
-    const instance = new VirtualizedFileDiff(latestOptionsRef.current, virtualizer, ELVES_PIERRE_DIFF_METRICS, pool);
+    const initialOptions = latestOptionsRef.current;
+    appliedOptionsRef.current = initialOptions;
+    const instance = new VirtualizedFileDiff(initialOptions, virtualizer, ELVES_PIERRE_DIFF_METRICS, pool);
     instanceRef.current = instance;
 
     return () => {
       instance.cleanUp();
       instanceRef.current = null;
+      appliedOptionsRef.current = null;
       virtualizer.cleanUp();
       virtualizerRef.current = null;
       hostEl.remove();
@@ -233,6 +380,45 @@ export function VirtualizedDiffView({
     };
   }, [fileIdentityKey, pool]);
 
+  // 仅在可见且容器已参与布局（clientHeight > 0）时记录最近阅读位置，避免保活槽切 display:none 产生的 0 滚动覆盖记忆。
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || !visible) return;
+    const handleScroll = () => {
+      if (scroller.clientHeight > 0 && !scroller.closest?.("[hidden]")) {
+        lastScrollTopRef.current = scroller.scrollTop;
+      }
+    };
+    scroller.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", handleScroll);
+    };
+  }, [fileIdentityKey, visible]);
+
+  // 保活槽从隐藏切回可见时，仅当存在非零阅读位置或容器高度真实变化时才标脏 Virtualizer 尺寸缓存，
+  // 配合隐藏态守卫保留既有 Shadow DOM，避免同尺寸切回或面板展开触发冗余重排与 Shadow DOM 重建。
+  useLayoutEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    const scroller = scrollerRef.current;
+    if (visible && scroller && scroller.clientHeight > 0) {
+      const prevHeight = lastVisibleHeightRef.current;
+      const nextHeight = scroller.clientHeight;
+      lastVisibleHeightRef.current = nextHeight;
+      if (!wasVisible) {
+        const virtualizer = virtualizerRef.current;
+        if (!virtualizer) return;
+        const heightChanged = prevHeight > 0 && Math.abs(nextHeight - prevHeight) > 1;
+        if (lastScrollTopRef.current > 0) {
+          virtualizer.markDOMDirty();
+          virtualizer.scrollTo({ top: lastScrollTopRef.current, behavior: "instant" });
+        } else if (heightChanged) {
+          virtualizer.markDOMDirty();
+        }
+      }
+    }
+  }, [visible]);
+
   // 同步宿主元素上的 OPT-011 引用元数据属性，绝不丢失或串位
   useEffect(() => {
     const hostEl = diffsHostRef.current;
@@ -240,14 +426,17 @@ export function VirtualizedDiffView({
     syncQuoteDatasetAttributes(hostEl, { filePath, section, repository, sourceThreadId });
   }, [filePath, repository, section, sourceThreadId]);
 
-  // 选项（自动换行 / 深浅主题）或 Diff 数据变化时增量驱动 VirtualizedFileDiff 渲染
+  // 选项（自动换行 / 深浅主题）或 Diff 数据变化时增量驱动 VirtualizedFileDiff 渲染；首挂载已传入构造选项时跳过冗余 setOptions。
   useEffect(() => {
     const instance = instanceRef.current;
     const hostEl = diffsHostRef.current;
     if (!fileIdentityKey || !instance || !hostEl || !resolvedFileDiff || resolvedFileDiff.hunks.length === 0) return;
 
     selectionAnchorRef.current = null;
-    instance.setOptions(pierreOptions);
+    if (appliedOptionsRef.current !== pierreOptions) {
+      appliedOptionsRef.current = pierreOptions;
+      instance.setOptions(pierreOptions);
+    }
     instance.render({
       fileDiff: resolvedFileDiff,
       fileContainer: hostEl,
@@ -267,7 +456,7 @@ export function VirtualizedDiffView({
     hostRef: diffsHostRef,
     scrollerRef,
     instanceRef,
-    diffView,
+    diffView: searchDiffView,
     visible,
     open: searchOpen,
     searchResult,
@@ -275,78 +464,16 @@ export function VirtualizedDiffView({
     revealSeq: searchRevealSeq,
   });
 
-  const emitSelectionQuote = useCallback(() => {
-    if (!onQuoteSelection || typeof window === "undefined") return;
-    const hostEl = diffsHostRef.current;
-    const currentView = diffViewRef.current;
-    if (!hostEl || !currentView) return;
-    const selection = window.getSelection?.() ?? null;
-    const payload = extractDiffSelectionQuote(selection, hostEl, currentView, { filePath, section, repository, sourceThreadId }, selectionAnchorRef.current);
-    onQuoteSelection(payload);
-  }, [filePath, onQuoteSelection, repository, section, sourceThreadId]);
-
-  // 追踪 Shadow DOM 内选区锚点（供超出虚拟化视口滚动拖选时无损恢复）与 PC 跨容器松手提取
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-
-    const handleSelectionChange = () => {
-      const hostEl = diffsHostRef.current;
-      const currentView = diffViewRef.current;
-      if (!hostEl || !currentView || typeof window === "undefined") return;
-      const selection = window.getSelection?.();
-      if (!selection) return;
-      const composed = getComposedSelectionRange(selection, hostEl.shadowRoot ?? null);
-      if (!composed) {
-        if (selection.isCollapsed) selectionAnchorRef.current = null;
-        return;
-      }
-      if (composed.collapsed) {
-        const anchor = resolveShadowSelectionAnchor(composed.startContainer, composed.startOffset, currentView);
-        if (anchor) selectionAnchorRef.current = anchor;
-        return;
-      }
-      // 一旦非空选区建立且尚无锚点，立即锁定其仍在视口内的起点逻辑坐标
-      if (!selectionAnchorRef.current) {
-        const startAnchor = resolveShadowSelectionAnchor(composed.startContainer, composed.startOffset, currentView);
-        if (startAnchor) selectionAnchorRef.current = startAnchor;
-      }
-    };
-
-    const handleDocumentPointerUp = (event: PointerEvent) => {
-      if (!pointerDownInsideRef.current) return;
-      pointerDownInsideRef.current = false;
-      // 手机与 Android 触屏保持系统原生选字气泡，不在 touchend/pointerup 抢占浮动引用回调
-      if (event.pointerType === "touch") return;
-      pointerUpEmittedRef.current = true;
-      emitSelectionQuote();
-      queueMicrotask(() => {
-        pointerUpEmittedRef.current = false;
-      });
-    };
-
-    const handleDocumentPointerCancel = () => {
-      pointerDownInsideRef.current = false;
-    };
-
-    document.addEventListener("selectionchange", handleSelectionChange);
-    document.addEventListener("pointerup", handleDocumentPointerUp);
-    document.addEventListener("pointercancel", handleDocumentPointerCancel);
-    return () => {
-      document.removeEventListener("selectionchange", handleSelectionChange);
-      document.removeEventListener("pointerup", handleDocumentPointerUp);
-      document.removeEventListener("pointercancel", handleDocumentPointerCancel);
-    };
-  }, [emitSelectionQuote]);
-
-  const handlePointerDown = useCallback(() => {
-    pointerDownInsideRef.current = true;
-    selectionAnchorRef.current = null;
-  }, []);
-
-  const handleMouseUp = useCallback(() => {
-    if (pointerUpEmittedRef.current) return;
-    emitSelectionQuote();
-  }, [emitSelectionQuote]);
+  const { emitSelectionQuote, handlePointerDown, handleMouseUp } = usePierreDiffSelectionQuote({
+    diffsHostRef,
+    selectionAnchorRef,
+    ensureLazyDiffView,
+    onQuoteSelection,
+    filePath,
+    section,
+    repository,
+    sourceThreadId,
+  });
 
   if (!hasRenderableDiff) {
     return (

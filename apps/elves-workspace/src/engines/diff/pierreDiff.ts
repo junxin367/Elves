@@ -8,13 +8,21 @@
 
 import { type FileDiffMetadata, type FileDiffOptions, type VirtualFileMetrics, parsePatchFiles } from "@pierre/diffs";
 import { ELVES_SHIKI_THEMES } from "../highlight/themePalette";
+import {
+  buildPierreDiffCacheKeyPrefix,
+  estimatePierrePatchBytes,
+  peekCachedPierrePatchFiles,
+  peekCachedPierreUnifiedDiffView,
+  storeCachedPierrePatchFiles,
+  storeCachedPierreUnifiedDiffView,
+} from "./pierreDiffCache";
 
 export const ELVES_PIERRE_DIFF_THEMES = ELVES_SHIKI_THEMES;
 
-/** 与 6072e9be6 .session-tools-diff（默认 13px × 1.75 ≈ 22.75px）对齐的虚拟化估算指标 */
+/** 与 6072e9be6 .session-tools-diff（默认 13px × 1.75 ≈ 22.75px）对齐的虚拟化估算指标（阶段 3.7：hunkLineCount=8 削减首开 Shadow DOM 量化溢出防 >50ms 长任务） */
 export const ELVES_PIERRE_DIFF_METRICS: Readonly<Partial<VirtualFileMetrics>> = Object.freeze({
   lineHeight: 23,
-  hunkLineCount: 50,
+  hunkLineCount: 8,
   diffHeaderHeight: 0,
   hunkSeparatorHeight: 32,
   spacing: 8,
@@ -208,7 +216,12 @@ export function preparePatchTextForPierre(diffText: string, filePath?: string): 
 export function parsePierrePatchFiles(diffText: string, filePath?: string): FileDiffMetadata[] {
   const prepared = preparePatchTextForPierre(diffText, filePath);
   if (!prepared) return [];
-  const patches = parsePatchFiles(prepared, { disableLineMatching: true });
+  const normalizedPath = normalizeDisplayPath(filePath);
+  const cacheKeyPrefix = buildPierreDiffCacheKeyPrefix(prepared, normalizedPath);
+  const cached = peekCachedPierrePatchFiles(cacheKeyPrefix);
+  if (cached) return [...cached];
+
+  const patches = parsePatchFiles(prepared, { disableLineMatching: true, cacheKeyPrefix });
   const files: FileDiffMetadata[] = [];
   for (const patch of patches) {
     for (const file of patch.files) {
@@ -218,10 +231,11 @@ export function parsePierrePatchFiles(diffText: string, filePath?: string): File
   if (files.length === 1 && filePath) {
     const single = files[0];
     if (single && (!single.name || single.name === "/dev/null" || single.name === "diff.txt")) {
-      single.name = normalizeDisplayPath(filePath);
+      single.name = normalizedPath;
     }
   }
-  return files;
+  storeCachedPierrePatchFiles(cacheKeyPrefix, files, estimatePierrePatchBytes(prepared.length));
+  return [...files];
 }
 
 export function parsePierreFileDiff(diffText: string, filePath?: string): FileDiffMetadata | null {
@@ -234,6 +248,9 @@ export function parsePierreFileDiff(diffText: string, filePath?: string): FileDi
  * 供 OPT-011 Shadow DOM 选区引用（含跨差异块、超出虚拟化视口选区）与 Elves 头部增删计数使用。
  */
 export function buildPierreUnifiedDiffView(fileDiff: FileDiffMetadata): PierreUnifiedDiffView {
+  const cached = peekCachedPierreUnifiedDiffView(fileDiff);
+  if (cached) return cached;
+
   const lines: PierreDiffLineRecord[] = [];
   const lineByUnifiedIndex = new Map<number, PierreDiffLineRecord>();
   let additions = 0;
@@ -331,13 +348,15 @@ export function buildPierreUnifiedDiffView(fileDiff: FileDiffMetadata): PierreUn
     }
   }
 
-  return {
+  const view: PierreUnifiedDiffView = {
     fileDiff,
     lines,
     lineByUnifiedIndex,
     additions,
     deletions,
   };
+  storeCachedPierreUnifiedDiffView(fileDiff, view);
+  return view;
 }
 
 /**

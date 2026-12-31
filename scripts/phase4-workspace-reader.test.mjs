@@ -106,6 +106,8 @@ function createReaderListStubGlobals(fileIconStub = Object.assign(props => ({ ty
       getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
       measureElement: () => {},
     }),
+    createVisibleVirtualizerGuards: h => ({ measureElement: () => h, observeElementRect: () => {}, observeElementOffset: () => {} }),
+    useDeferredOverscan: (_active, _resetKey, _initial, expanded) => expanded,
   };
 }
 
@@ -116,6 +118,83 @@ function createReaderHooksHarness(exportsList) {
     createReaderResizeSessionController: () => ({}),
     useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
     ...readerStoreMod,
+  });
+}
+
+async function createFileDetailViewHarness(extraScope = {}) {
+  const [readerHelpersMod, readerCtrlMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts"),
+  ]);
+  return createTsxHarness("ReaderContentViews.tsx", ["FileDetailView"], {
+    ...readerStoreMod,
+    ...readerHelpersMod,
+    ...readerCtrlMod,
+    ...createStubComponents([
+      "Segmented",
+      "FileIcon",
+      "MarkdownView",
+      "FileEntryTrailingMeta",
+      "ArchiveHeaderActions",
+      "ArchiveHeaderMeta",
+      "ArchiveTreePreviewer",
+      "ImageFilePreviewer",
+      "MediaFilePreviewer",
+      "RichDocumentHeaderActions",
+      "RichDocumentHeaderMeta",
+      "RichDocumentPreviewer",
+      "SpreadsheetPreviewer",
+      "DirectoryPreviewBody",
+      "TabSearchD1Layer",
+      "MatchTickRail",
+      "SharedImageLightbox",
+    ]),
+    ...createNoopFunctions([
+      "useLayoutEffect",
+      "applyTextWindowLayoutSync",
+      "maybeAutofillShortTextViewport",
+      "observeVisibleVirtualRect",
+      "observeVisibleVirtualOffset",
+    ]),
+    measureVisibleCodeRowElement: (_el, h) => h,
+    createVisibleVirtualizerGuards: h => ({ measureElement: () => h, observeElementRect: () => {}, observeElementOffset: () => {} }),
+    createCappedVisibleVirtualOffsetObserver: () => () => {},
+    useDeferredOverscan: (_active, _resetKey, _initial, expanded) => expanded,
+    copyClipboardText: () => Promise.resolve(),
+    useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [], measure() {}, measureElement() {}, scrollToIndex() {} }),
+    buildFileCodeHighlightKey: () => "",
+    createFileCodeHighlightDriver: () => ({ subscribe: () => () => {}, sync() {} }),
+    getHighlightedLineTokens: () => null,
+    useTextIndex: () => ({ length: 0, widest: 0, pending: false, get: () => "" }),
+    extractCodeSelectionQuote: () => null,
+    TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX: 240,
+    executeTextWindowAutoLoad: () => false,
+    useRestoredScrollTop: () => ({ ref: { current: null }, handleScroll() {} }),
+    computeArchiveHeaderState: () => null,
+    computeRichDocumentHeaderState: () => null,
+    createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
+    useFileLineHeight: () => 20,
+    computeVirtualSourceHeightPx: h => h + 16,
+    computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
+    isVirtualSourceHeightCapped: () => false,
+    mapDomScrollTopToVirtual: top => top,
+    useTabSearchStore: { getState: () => ({ stepMatch: () => {} }) },
+    useFileDetailTabSearch: () => ({
+      isSearching: false,
+      canSearch: false,
+      entry: { open: false, query: "", revealSeq: 0 },
+      total: 0,
+      error: null,
+      placeholder: "",
+      scopeAction: null,
+      ticks: [],
+      clampedActiveIndex: 0,
+      spreadsheetSearchResult: null,
+      lineSearchResult: null,
+      onClose: () => {},
+    }),
+    renderSourceLineWithSearchHits: ({ line, lineText }) => line ?? lineText,
+    ...extraScope,
   });
 }
 
@@ -4515,6 +4594,7 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
     StateBlock: stub("StateBlock"),
     StateStage: stub("StateStage"),
     cn: (...parts) => parts.filter(Boolean).join(" "),
+    memo: fn => fn,
     useState: hooks.useState,
     useRef: hooks.useRef,
     useCallback: hooks.useCallback,
@@ -6712,65 +6792,7 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
       return true;
     },
   };
-  const h = await createTsxHarness("ReaderContentViews.tsx", ["FileDetailView"], {
-    ...readerStoreMod,
-    ...readerHelpersMod,
-    ...readerCtrlMod,
-    ...createStubComponents([
-      "Segmented",
-      "FileIcon",
-      "MarkdownView",
-      "FileEntryTrailingMeta",
-      "ArchiveHeaderActions",
-      "ArchiveHeaderMeta",
-      "ArchiveTreePreviewer",
-      "ImageFilePreviewer",
-      "MediaFilePreviewer",
-      "RichDocumentHeaderActions",
-      "RichDocumentHeaderMeta",
-      "RichDocumentPreviewer",
-      "SpreadsheetPreviewer",
-      "DirectoryPreviewBody",
-      "TabSearchD1Layer",
-      "MatchTickRail",
-    ]),
-    ...createNoopFunctions(["useLayoutEffect", "applyTextWindowLayoutSync", "maybeAutofillShortTextViewport"]),
-    window: fakeWin,
-    copyClipboardText: () => Promise.resolve(),
-    useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [], measure() {}, measureElement() {}, scrollToIndex() {} }),
-    buildFileCodeHighlightKey: () => "",
-    createFileCodeHighlightDriver: () => ({ subscribe: () => () => {}, sync() {} }),
-    getHighlightedLineTokens: () => null,
-    useTextIndex: () => ({ length: 0, widest: 0, pending: false, get: () => "" }),
-    extractCodeSelectionQuote: () => null,
-    TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX: 240,
-    executeTextWindowAutoLoad: () => false,
-    useRestoredScrollTop: () => ({ ref: { current: null }, handleScroll() {} }),
-    computeArchiveHeaderState: () => null,
-    computeRichDocumentHeaderState: () => null,
-    createPreviewControlsScrollController: () => ({ reset() {}, dispose() {} }),
-    useFileLineHeight: () => 20,
-    computeVirtualSourceHeightPx: h => h + 16,
-    computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
-    isVirtualSourceHeightCapped: () => false,
-    mapDomScrollTopToVirtual: top => top,
-    useTabSearchStore: { getState: () => ({ stepMatch: () => {} }) },
-    useFileDetailTabSearch: () => ({
-      isSearching: false,
-      canSearch: false,
-      entry: { open: false, query: "", revealSeq: 0 },
-      total: 0,
-      error: null,
-      placeholder: "",
-      scopeAction: null,
-      ticks: [],
-      clampedActiveIndex: 0,
-      spreadsheetSearchResult: null,
-      lineSearchResult: null,
-      onClose: () => {},
-    }),
-    renderSourceLineWithSearchHits: ({ line }) => line,
-  });
+  const h = await createFileDetailViewHarness({ window: fakeWin });
   const baseTab = {
     id: "tab-md-lp0609",
     kind: "file",
@@ -7318,6 +7340,10 @@ test("[LP-0726] WorkspaceApp 渲染 relatedHeader 关联会话顶栏返回按钮
   const stub = name => Object.assign(props => ({ type: name, props }), { displayName: name });
   const toasts = [];
   const idleSide = { open: false, isPreparing: false, isTransitioning: false, isEntering: false, isClosing: false, anchorToken: 0 };
+  const mockReaderStore = Object.assign(selector => selector({ sessions: {}, activeScopeKey: null, preferredWidth: 480 }), {
+    getState: () => ({ sessions: {}, activeScopeKey: null, preferredWidth: 480 }),
+    subscribe: () => () => {},
+  });
   const wsH = await createTsxHarness("../WorkspaceApp.tsx", ["WorkspaceApp"], {
     useLayoutEffect: () => {},
     GlobalTextContextMenu: stub("GlobalTextContextMenu"),
@@ -7344,7 +7370,23 @@ test("[LP-0726] WorkspaceApp 渲染 relatedHeader 关联会话顶栏返回按钮
     SideSessionMenu: stub("SideSessionMenu"),
     WorkspaceReader: stub("WorkspaceReader"),
     resolveEffectiveReaderWidth: () => 480,
-    useReaderStore: selector => selector({ sessions: {}, activeScopeKey: null }),
+    useReaderStore: mockReaderStore,
+    ConnectedHeaderSessionToolsTrigger: stub("WorkspaceSessionToolsTrigger"),
+    ConnectedPinnedReaderToggle: stub("ConnectedPinnedReaderToggle"),
+    WorkspaceStageMotionSync: stub("WorkspaceStageMotionSync"),
+    selectWorkspaceAppMobileReaderOpen: () => false,
+    selectSuspendedSubagentsTab: () => false,
+    computeWorkspaceStageMotionAttrs: () => ({
+      isLeftVisuallyCollapsed: false,
+      isLeftEntering: false,
+      isLeftClosing: false,
+      isRightVisuallyOpen: false,
+      isRightEntering: false,
+      isRightClosingActive: false,
+      dataReaderOpen: "false",
+      dataReaderResizing: "false",
+      effectiveReaderWidth: 480,
+    }),
     ConnectionStateButton: stub("ConnectionStateButton"),
     InstanceBackendIcon: stub("InstanceBackendIcon"),
     MOBILE_NAV_BREAKPOINT_PX: 760,
@@ -9980,4 +10022,793 @@ test("[UI-041 / UI-009] MD/Diff 顶栏父级 inert 检查防自锁，目录标�
   assert.deepEqual(openedLinks, ["E:/workspace/external-repo/dist/release/setup.exe"]);
 
   dirHarness.unmount();
+});
+
+test("阶段 3.7（3.7-1）：readerStageMachine 解耦外壳挂载与非空重载荷分帧，修复异步到达/缓存回填旁路失效并支持关签与减动效清理", async () => {
+  const stageModPath = path.join(READER_DIR, "readerStageMachine.ts");
+  const stageSrc = readFileSync(stageModPath, "utf8");
+  assert.ok(stageSrc.split("\n").length < 300, `readerStageMachine.ts 必须严格 < 300 行，实际 ${stageSrc.split("\n").length}`);
+
+  const stageMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStageMachine.ts");
+  const { createReaderStageMachine, pruneStageTokenSet, resolveHeavyPayloadSignature } = stageMod;
+
+  const heavyText = "const x = 1;\n".repeat(1800);
+  const heavyDiff = "+const a = 1;\n-const a = 0;\n".repeat(700);
+  const heavyChanges = Array.from({ length: 150 }, (_, i) => ({
+    path: `src/f-${i}.ts`,
+    section: "unstaged",
+    status: "M",
+  }));
+  const makeFileTab = (id, fileData, loadState = fileData ? "ready" : "loading") => ({
+    id,
+    kind: "file",
+    scopeKey: "thread:s37",
+    path: "src/heavy.ts",
+    title: "heavy.ts",
+    loadState,
+    fileData,
+  });
+  const makeDiffTab = (id, diffData) => ({
+    id,
+    kind: "diff",
+    scopeKey: "thread:s37",
+    path: "src/heavy.ts",
+    section: "unstaged",
+    title: "heavy.ts",
+    loadState: diffData ? "ready" : "loading",
+    diffData,
+  });
+  const makeChangesTab = (id, changesData) => ({
+    id,
+    kind: "changes",
+    scopeKey: "thread:s37",
+    path: "",
+    title: "变更",
+    loadState: changesData ? "ready" : "loading",
+    changesData,
+  });
+
+  const machine = createReaderStageMachine();
+  let committed = new Set();
+  const runPlan = (tabs, activeTabId, { slide = false, reducedMotion = false } = {}) =>
+    machine.planDesktopContent({
+      entries: tabs.map(tab => ({ scopeKey: "thread:s37", tab })),
+      activeScopeKey: "thread:s37",
+      activeTabId,
+      isDesktopOpeningSlide: slide,
+      reducedMotion,
+      canUseRaf: true,
+      committedStageTokens: committed,
+    });
+
+  // 1) 面板已开（非滑入）：首帧 fileData=null 只挂外壳，不得标为已挂载重载荷；异步 20 KiB 数据到达时首帧走骨架、次帧走全量
+  const f1Empty = makeFileTab("tab-f1", null, "loading");
+  const p0 = runPlan([f1Empty], "tab-f1");
+  assert.equal(p0.entries.length, 1);
+  assert.equal(p0.entries[0].staged, false);
+  assert.equal(p0.pendingStageTokens.length, 0);
+
+  const f1Ready = makeFileTab("tab-f1", { path: "src/heavy.ts", text: heavyText, revision: "rev-1" });
+  assert.ok(resolveHeavyPayloadSignature(f1Ready), "≥16 KiB 文件必须返回非空重载荷签名");
+  const p1 = runPlan([f1Ready], "tab-f1");
+  assert.equal(p1.entries[0].staged, true, "异步重载荷首次到达必须先进入第 1 帧骨架态");
+  assert.equal(p1.entries[0].tab.fileData, null, "第 1 帧骨架态不得挂载重型 fileData");
+  assert.equal(p1.entries[0].tab.loadState, "loading");
+  assert.equal(p1.pendingStageTokens.length, 1);
+
+  // 模拟次帧 rAF 提交令牌
+  committed = new Set([...committed, ...p1.pendingStageTokens]);
+  const p2 = runPlan([f1Ready], "tab-f1");
+  assert.equal(p2.entries[0].staged, false, "次帧 rAF 到达后必须直出完整载荷");
+  assert.equal(p2.entries[0].tab.fileData?.text.length, heavyText.length);
+
+  // 已挂载重载荷后的静默更新/增量分页不得退回骨架闪烁
+  const f1Updated = makeFileTab("tab-f1", { path: "src/heavy.ts", text: `${heavyText}// extra\n`, revision: "rev-2" });
+  const p3 = runPlan([f1Updated], "tab-f1");
+  assert.equal(p3.entries[0].staged, false, "已挂载重载荷后的增量/静默更新不得退回骨架");
+  assert.equal(p3.entries[0].tab.fileData?.revision, "rev-2");
+
+  // 2) 桌面滑入期间新标签不挂内容，仅显加载占位；已保活的 tab-f1 面板重开滑入时不卸载
+  const c1Ready = makeChangesTab("tab-c1", heavyChanges);
+  const pSlide = runPlan([f1Updated, c1Ready], "tab-c1", { slide: true });
+  assert.equal(pSlide.showSlideLoadingPlaceholder, true, "滑入期间新标签必须仅展示加载占位");
+  assert.deepEqual(
+    pSlide.entries.map(e => e.tab.id),
+    ["tab-f1"],
+    "滑入期间已保活标签保留、未挂新标签延后",
+  );
+
+  // 滑入落地后，150 项变更首帧挂页头/控制栏/骨架（changesData=undefined），次帧挂全量
+  const pLand = runPlan([f1Updated, c1Ready], "tab-c1");
+  const c1Land = pLand.entries.find(e => e.tab.id === "tab-c1");
+  assert.equal(c1Land?.staged, true);
+  assert.equal(c1Land?.tab.changesData, undefined, "重型变更列表第 1 帧须先挂骨架不挂 150 项");
+  assert.equal(c1Land?.tab.loadState, "loading");
+
+  // 3) 关签清理后，即使同 ID 或缓存同步回填（如 ChangesLruCache 命中 Diff）重开，仍走两帧分帧
+  const d1 = makeDiffTab("tab-d1", { path: "src/heavy.ts", section: "unstaged", diffText: heavyDiff, revision: "rev-d1" });
+  const pD1 = runPlan([d1], "tab-d1");
+  assert.equal(pD1.entries[0].staged, true);
+  committed = new Set([...committed, ...pD1.pendingStageTokens]);
+  const pD2 = runPlan([d1], "tab-d1");
+  assert.equal(pD2.entries[0].staged, false);
+
+  // 关签：liveKeys 不含 tab-d1
+  const liveAfterClose = new Set(["thread:s37::tab-f1"]);
+  machine.pruneContentKeys(liveAfterClose);
+  committed = pruneStageTokenSet(committed, liveAfterClose, false);
+  const pDReopen = runPlan([d1], "tab-d1");
+  assert.equal(pDReopen.entries[0].staged, true, "关签清理后缓存同步回填重开必须重新分帧");
+
+  // 4) prefers-reduced-motion: reduce 立即直出且清空待提交令牌；authEpoch 变化清空状态机
+  const pReduced = runPlan([d1], "tab-d1", { reducedMotion: true });
+  assert.equal(pReduced.entries[0].staged, false, "减动效模式下必须直接挂载完整载荷");
+  assert.equal(pruneStageTokenSet(new Set(["thread:s37::tab-f1\0sig"]), liveAfterClose, true).size, 0, "减动效须同步清空阶段令牌");
+  assert.equal(machine.syncAuthEpoch(2), true);
+  assert.equal(machine.syncAuthEpoch(2), false);
+
+  // 5) 核对 WorkspaceReader.tsx 已接入 createReaderStageMachine、推栏展开前延迟显隐防强排，且行数不升（<= 1226）
+  assert.equal(
+    typeof stageMod.shouldDeferDesktopVisibleBeforeLayoutTransition,
+    "function",
+    "readerStageMachine 须导出 shouldDeferDesktopVisibleBeforeLayoutTransition",
+  );
+  assert.equal(
+    stageMod.shouldDeferDesktopVisibleBeforeLayoutTransition({
+      hasWindow: true,
+      effectiveIsMobile: false,
+      isScopeSwitching: false,
+      sessionOpen: true,
+      prevSessionOpen: false,
+      panelOpen: false,
+      panelTransitioning: false,
+    }),
+    true,
+    "浏览器桌面端同会话展开（false -> true）在 useLayoutEffect 写入过渡前须延迟显隐避免触发 onLockAnchor 同步重排",
+  );
+  assert.equal(
+    stageMod.shouldDeferDesktopVisibleBeforeLayoutTransition({
+      hasWindow: false,
+      effectiveIsMobile: false,
+      isScopeSwitching: false,
+      sessionOpen: true,
+      prevSessionOpen: false,
+      panelOpen: false,
+      panelTransitioning: false,
+    }),
+    false,
+    "SSR/无 window 环境不得延迟显隐",
+  );
+  assert.equal(
+    stageMod.shouldDeferDesktopVisibleBeforeLayoutTransition({
+      hasWindow: true,
+      effectiveIsMobile: false,
+      isScopeSwitching: false,
+      sessionOpen: true,
+      prevSessionOpen: false,
+      panelOpen: true,
+      panelTransitioning: true,
+    }),
+    false,
+    "useLayoutEffect 提交 panelSnapshot 后必须立即显隐",
+  );
+  const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
+  assert.match(readerSrc, /\bcreateReaderStageMachine\b/, "WorkspaceReader.tsx 必须接入 createReaderStageMachine");
+  assert.doesNotMatch(readerSrc, /\bmountedContentKeysRef\b/, "WorkspaceReader.tsx 须删除旧合并式 mountedContentKeysRef 旁路");
+  assert.ok(readerSrc.split("\n").length <= 1226, `WorkspaceReader.tsx 行数只降不升（<= 1226），实际 ${readerSrc.split("\n").length}`);
+});
+
+test("阶段 3.7（3.7-4）：KeepAliveContentTabSlot 真 display:none 与恢复滚动、FileDetailView useLayoutEffect 同步上色与隐藏态防 0 回写、readerLiveRefresh 260ms 推栏避让与 claude/history/updated 过滤", async t => {
+  // 1) KeepAliveContentTabSlot：!visible 去掉 .flex 与 absolute inset-0 改为 hidden contain-layout，切回恢复包含 .elves-pierre-diff-scroller 在内的滚动容器
+  const dispatcherSrc = readFileSync(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"), "utf8");
+  assert.ok(dispatcherSrc.split("\n").length <= 900, `ReaderTabContentDispatcher.tsx 须 <= 900 行，实际 ${dispatcherSrc.split("\n").length}`);
+  const layoutEffects = [];
+  const slotRefObj = { current: null };
+  let refIdx = 0;
+  const refs = [slotRefObj, { current: false }];
+  const slotH = await createTsxHarness("ReaderTabContentDispatcher.tsx", ["KeepAliveContentTabSlot", "areKeepAliveContentEntryPropsEqual"], {
+    cn: (...args) => args.filter(Boolean).join(" "),
+    memo: fn => fn,
+    useRef: init => {
+      const r = refs[refIdx] ?? { current: init };
+      refs[refIdx] = r;
+      refIdx += 1;
+      return r;
+    },
+    useLayoutEffect: fn => {
+      layoutEffects.push(fn);
+    },
+  });
+  const { KeepAliveContentTabSlot, areKeepAliveContentEntryPropsEqual } = slotH.exports;
+  const baseEntry = { entryKey: "k1", scopeKey: "thread:s37", tab: { id: "t1" }, visible: false, active: false, onCloseTab: () => {} };
+  assert.equal(areKeepAliveContentEntryPropsEqual(baseEntry, { ...baseEntry, onCloseTab: () => {} }), true, "隐藏态保活标签回调引用变动时仍须跳过重渲染");
+  assert.equal(
+    areKeepAliveContentEntryPropsEqual({ ...baseEntry, visible: true, active: true }, { ...baseEntry, visible: true, active: true }),
+    true,
+    "可见且属性与回调稳定时过渡结束须跳过重渲染",
+  );
+  assert.equal(areKeepAliveContentEntryPropsEqual(baseEntry, { ...baseEntry, visible: true }), false, "可见性变化时必须触发重渲染");
+  refIdx = 0;
+  const hiddenTree = KeepAliveContentTabSlot({ scopeKey: "thread:s37", tabId: "t-diff", scrollTop: 240, visible: false, children: null });
+  const hiddenTokens = classTokensFromText(hiddenTree.props.className);
+  assert.equal(hiddenTree.props.hidden, true);
+  assert.equal(hiddenTokens.has("hidden"), true, "隐藏保活槽必须带 hidden 类（display:none）");
+  assert.equal(hiddenTokens.has("contain-layout"), true, "隐藏保活槽必须带 contain-layout");
+  assert.equal(hiddenTokens.has("flex"), false, "隐藏保活槽不得保留 .flex 覆盖 hidden");
+  assert.equal(hiddenTokens.has("absolute"), false, "隐藏保活槽不得保留 absolute");
+  assert.equal(hiddenTokens.has("inset-0"), false, "隐藏保活槽不得保留 inset-0");
+
+  // 模拟 visible: false -> true，验证恢复选择器覆盖 .elves-pierre-diff-scroller
+  const fakeDiffScroller = { scrollTop: 0 };
+  let queriedSelector = "";
+  slotRefObj.current = {
+    querySelector: sel => {
+      queriedSelector = sel;
+      return sel.includes(".elves-pierre-diff-scroller") ? fakeDiffScroller : null;
+    },
+  };
+  layoutEffects.length = 0;
+  refIdx = 0;
+  KeepAliveContentTabSlot({ scopeKey: "thread:s37", tabId: "t-diff", scrollTop: 240, visible: true, children: null });
+  for (const fn of layoutEffects) fn();
+  assert.ok(queriedSelector.includes(".elves-pierre-diff-scroller"), "恢复滚动选择器必须包含 .elves-pierre-diff-scroller");
+  assert.equal(fakeDiffScroller.scrollTop, 240, "visible: false -> true 时必须精准恢复 scrollTop");
+
+  // 1b) workspace-app.css：推栏控制变量须声明 @property { inherits: false } 防止加减过渡类时全树重算样式
+  const workspaceSheet = loadHarnessCss();
+  for (const prop of ["--workspace-reader-width", "--reader-track-duration", "--reader-track-ease", "--sidebar-track-duration", "--sidebar-track-ease"]) {
+    assert.ok(
+      workspaceSheet.getProperties(prop).some(entry => entry.declarations.get("inherits") === "false"),
+      `${prop} 须注册为 inherits: false`,
+    );
+  }
+
+  // 2) ReaderContentViews.tsx：highlightDriver.subscribe 与 highlightDriver.sync 必须改用 useLayoutEffect；隐藏态滚动忽略 0 回写；行数 <= 899
+  const contentParsed = parseSourceAst(path.join(READER_DIR, "ReaderContentViews.tsx"));
+  assert.ok(contentParsed.lineCount <= 899, `ReaderContentViews.tsx 行数必须 <= 899，实际 ${contentParsed.lineCount}`);
+  const highlightSyncHooks = findAstNodes(
+    contentParsed.program,
+    n =>
+      n.type === "CallExpression" &&
+      n.callee?.type === "Identifier" &&
+      (n.callee.name === "useEffect" || n.callee.name === "useLayoutEffect") &&
+      hasAstNode(
+        n,
+        c =>
+          c.type === "CallExpression" &&
+          c.callee?.type === "MemberExpression" &&
+          c.callee.object?.name === "highlightDriver" &&
+          (c.callee.property?.name === "subscribe" || c.callee.property?.name === "sync"),
+      ),
+  );
+  assert.equal(highlightSyncHooks.length, 2, "ReaderContentViews.tsx 须包含 subscribe 与 sync 两处 highlightDriver 钩子");
+  assert.ok(
+    highlightSyncHooks.every(n => n.callee.name === "useLayoutEffect"),
+    "highlightDriver.subscribe 与 highlightDriver.sync 必须使用 useLayoutEffect 在首帧绘制前同步上色",
+  );
+
+  // 验证 FileDetailView 隐藏态滚动（clientHeight === 0 或 closest('[hidden]')）绝不回写 0
+  const scrollWrites = [];
+  const fakeScrollEl = { scrollTop: 0, clientHeight: 0, scrollHeight: 1200, closest: () => null };
+  const fileViewH = await createFileDetailViewHarness({
+    useVirtualizer: () => ({ getTotalSize: () => 200, getVirtualItems: () => [], measure() {}, measureElement() {}, scrollToIndex() {} }),
+    useTextIndex: () => ({ length: 10, widest: 0, pending: false, get: () => "line" }),
+    useRestoredScrollTop: (_id, _top, onChange) => ({ ref: { current: fakeScrollEl }, handleScroll: () => onChange(fakeScrollEl.scrollTop) }),
+    renderVirtualSourceCodeView: () => ({ type: "div", props: {} }),
+  });
+  const tree = fileViewH.render("FileDetailView", {
+    tab: {
+      id: "tab-file-s37",
+      kind: "file",
+      scopeKey: "thread:s37",
+      path: "src/app.ts",
+      title: "app.ts",
+      loadState: "ready",
+      scrollTop: 320,
+      viewMode: "source",
+      wrapLines: false,
+      fileData: { path: "src/app.ts", text: "const a = 1;\n".repeat(10) },
+    },
+    visible: false,
+    onChangeViewMode: () => {},
+    onToggleWrapLines: () => {},
+    onScrollTopChange: top => scrollWrites.push(top),
+  });
+  const scrollContainer = fileViewH.find(tree, n => typeof n?.props?.onScroll === "function");
+  assert.ok(scrollContainer, "FileDetailView 必须渲染带 onScroll 的滚动容器");
+  // clientHeight === 0 时忽略 0 回写
+  fakeScrollEl.scrollTop = 0;
+  fakeScrollEl.clientHeight = 0;
+  scrollContainer.props.onScroll();
+  assert.deepEqual(scrollWrites, [], "隐藏态 clientHeight === 0 时不得回写 scrollTop=0");
+  // closest('[hidden]') 非空时同样忽略
+  fakeScrollEl.clientHeight = 500;
+  fakeScrollEl.closest = sel => (sel === "[hidden]" ? {} : null);
+  scrollContainer.props.onScroll();
+  assert.deepEqual(scrollWrites, [], "处于 [hidden] 祖先下时不得回写 scrollTop");
+  // 可见态正常回写
+  fakeScrollEl.closest = () => null;
+  fakeScrollEl.scrollTop = 320;
+  scrollContainer.props.onScroll();
+  assert.deepEqual(scrollWrites, [320], "可见态滚动必须正常回写 scrollTop");
+  fileViewH.unmount();
+
+  // 3) readerLiveRefresh.ts：< 300 行、展开推栏 260ms 窗口避让 + claude/history/updated 载荷精准过滤
+  const liveRefreshPath = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/readerLiveRefresh.ts");
+  const liveRefreshSrc = readFileSync(liveRefreshPath, "utf8");
+  assert.ok(liveRefreshSrc.split("\n").length < 300, `readerLiveRefresh.ts 必须严格 < 300 行，实际 ${liveRefreshSrc.split("\n").length}`);
+  const { createReaderLiveRefresh } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerLiveRefresh.ts");
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    const store = readerStoreMod.createReaderStore({ storage: null });
+    store.getState().setActiveSessionScope("thread:cl-1");
+    const { tab } = store.getState().openTab({
+      kind: "changes",
+      loadState: "ready",
+      changesData: [{ path: "src/a.ts", section: "unstaged", status: "M" }],
+    });
+    store.getState().setPanelOpen(false, "thread:cl-1");
+
+    const readCalls = [];
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const live = createReaderLiveRefresh(store, async (_scope, targetTab, _signal, fresh) => {
+      readCalls.push({ tabId: targetTab.id, fresh, at: Date.now() });
+    });
+    live.start();
+    try {
+      // A) 展开面板：260ms 推栏窗口内（含原 250ms 处）不得触发静默核对，窗口结束后合并核对 1 次
+      store.getState().setPanelOpen(true, "thread:cl-1");
+      t.mock.timers.tick(255);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 0, "展开推栏 260ms 窗口内（255ms 处）不得触发静默核对");
+      t.mock.timers.tick(300);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 1, "展开推栏窗口结束后必须补齐 1 次静默核对");
+      assert.equal(readCalls[0].tabId, tab.id);
+
+      // B) claude/history/updated 过滤：metadataOnly=true 跳过、纯文本流式不刷、mutatingItems 指纹变化/状态变化/completed 必刷
+      const pushClaude = async (items, { statusType = "active", metadataOnly = false, completed = false, tickMs = 260 } = {}) => {
+        live.notify({
+          method: "claude/history/updated",
+          params: { threadId: "cl-1", metadataOnly, completed, thread: { status: { type: statusType } }, turns: items ? [{ id: "turn-1", items }] : [] },
+        });
+        t.mock.timers.tick(tickMs);
+        await flushMicrotasks();
+      };
+      readCalls.length = 0;
+      await pushClaude(null, { statusType: "idle", metadataOnly: true, completed: true, tickMs: 300 });
+      assert.equal(readCalls.length, 0, "metadataOnly: true 的 claude/history/updated 必须跳过");
+
+      for (const text of ["你", "你好", "你好世界"]) {
+        live.notify({
+          method: "claude/history/updated",
+          params: {
+            threadId: "cl-1",
+            metadataOnly: false,
+            completed: false,
+            thread: { status: { type: "active" } },
+            turns: [{ id: "turn-1", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text }] }],
+          },
+        });
+      }
+      t.mock.timers.tick(300);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 0, "纯文本流式 claude/history/updated 不得触发变更列表重读");
+
+      await pushClaude([
+        { id: "c1", type: "commandExecution", status: "inProgress" },
+        { id: "m1", type: "agentMessage", status: "inProgress", text: "执行中" },
+      ]);
+      assert.equal(readCalls.length, 1, "turns 内 mutatingItems 新增时必须触发静默核对");
+
+      await pushClaude(
+        [
+          { id: "c1", type: "commandExecution", status: "inProgress" },
+          { id: "m1", type: "agentMessage", status: "inProgress", text: "执行中续写" },
+        ],
+        { tickMs: 300 },
+      );
+      assert.equal(readCalls.length, 1, "mutatingItems 指纹未变化时不得重复刷新");
+
+      await pushClaude([{ id: "c1", type: "commandExecution", status: "completed" }]);
+      assert.equal(readCalls.length, 2, "mutatingItems 状态变化时必须触发静默核对");
+
+      await pushClaude([{ id: "c1", type: "commandExecution", status: "completed" }], { statusType: "idle" });
+      assert.equal(readCalls.length, 3, "thread.status.type 变化时必须触发静默核对");
+
+      await pushClaude([{ id: "c1", type: "commandExecution", status: "completed" }], { statusType: "idle", completed: true });
+      assert.equal(readCalls.length, 4, "completed: true 时必须触发静默核对");
+
+      // C) 其余事件（如 workspace/changed、turn/diff/updated、turn/completed）保持 250ms 原实时性
+      live.notify({ method: "workspace/changed", params: {} });
+      t.mock.timers.tick(260);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 5, "workspace/changed 必须保持原实时性");
+
+      // D) 阶段 3.7 [MUST-5]：含历史已完成工具轮次的 Claude 会话切签后首帧收到纯文本 claude/history/updated，绝不误触发变更列表重读
+      store.getState().setActiveSessionScope("thread:cl-hist");
+      store.getState().openTab({ kind: "changes", loadState: "ready", changesData: [{ path: "src/b.ts", section: "unstaged", status: "M" }] });
+      t.mock.timers.tick(300);
+      await flushMicrotasks();
+      readCalls.length = 0;
+      const oldCompletedTurn = {
+        id: "turn-old-cmd",
+        status: "completed",
+        items: [{ id: "cmd-old", type: "commandExecution", status: "completed" }],
+      };
+      live.notify({
+        method: "claude/history/updated",
+        params: {
+          threadId: "cl-hist",
+          metadataOnly: false,
+          completed: false,
+          thread: { status: { type: "active" } },
+          turns: [
+            oldCompletedTurn,
+            { id: "turn-live", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "你好" }] },
+          ],
+        },
+      });
+      t.mock.timers.tick(300);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 0, "[MUST-5] 含历史已完成工具轮次的 Claude 会话首帧纯文本不得误触发重读");
+
+      // E) 阶段 3.7 [MUST-5]：后端增量 changed_turns 分片交替推送（纯文本轮次与历史已完成轮次交替），不得因指纹翻转连续误刷
+      for (const deltaTurns of [
+        [{ id: "turn-live", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "你好，继续" }] }],
+        [oldCompletedTurn],
+        [{ id: "turn-live", status: "inProgress", items: [{ id: "msg-1", type: "agentMessage", status: "inProgress", text: "你好，继续输出" }] }],
+        [oldCompletedTurn],
+      ]) {
+        live.notify({
+          method: "claude/history/updated",
+          params: { threadId: "cl-hist", metadataOnly: false, completed: false, thread: { status: { type: "active" } }, turns: deltaTurns },
+        });
+        t.mock.timers.tick(260);
+        await flushMicrotasks();
+      }
+      assert.equal(readCalls.length, 0, "[MUST-5] 增量 changed_turns 交替分片不得引发指纹翻转误触发重读");
+
+      // 只有新活跃轮次真实新增 mutatingItems 时才触发核对
+      live.notify({
+        method: "claude/history/updated",
+        params: {
+          threadId: "cl-hist",
+          metadataOnly: false,
+          completed: false,
+          thread: { status: { type: "active" } },
+          turns: [{ id: "turn-live", status: "inProgress", items: [{ id: "fc-new", type: "fileChange", status: "inProgress" }] }],
+        },
+      });
+      t.mock.timers.tick(260);
+      await flushMicrotasks();
+      assert.equal(readCalls.length, 1, "[MUST-5] 新活跃轮次新增 fileChange 时必须触发静默核对");
+    } finally {
+      live.stop();
+    }
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("阶段 3.7（3.7-5）：E32 共享重负载夹具规格与 mock-harness-server workspaceChanges/workspaceDiffs 扩展验证", async () => {
+  const e32Mod = await import("./experience/scenarios/e32.mjs");
+  const { buildHeavyChangesFixture, buildHeavyCodeFileFixture, buildHeavyDiffFixture, buildHeavyMarkdownFixture, runE32 } = e32Mod;
+  const { startMockHarnessServer } = await import("./parity/mock-harness-server.mjs");
+
+  const changes = buildHeavyChangesFixture();
+  assert.equal(changes.files.length, 150, "buildHeavyChangesFixture 必须返回 150 项变更");
+  const sections = new Set(changes.files.map(f => f.section));
+  assert.ok(sections.has("unstaged") && sections.has("staged") && sections.has("untracked"), "变更夹具须覆盖多分区的 unstaged/staged/untracked");
+
+  const diffText = buildHeavyDiffFixture();
+  const diffLines = diffText.split("\n");
+  assert.ok(diffLines.length >= 1500, `buildHeavyDiffFixture 须至少 1,500 行，实际 ${diffLines.length}`);
+  assert.ok((diffText.match(/^@@ /gm) || []).length >= 10, "Diff 夹具须包含多 Hunk");
+  const parsedDiff = pierreDiffMod.parsePierreFileDiff(diffText, "src/heavy/engine-001.ts");
+  assert.ok(parsedDiff && parsedDiff.hunks.length >= 10, "Diff 夹具必须能被 parsePierreFileDiff 完整解析");
+
+  const codeText = buildHeavyCodeFileFixture();
+  assert.equal(codeText.split("\n").length, 2000, "buildHeavyCodeFileFixture 须为 2,000 行 TS 代码");
+  assert.ok(Buffer.byteLength(codeText, "utf8") >= 16 * 1024);
+
+  const mdText = buildHeavyMarkdownFixture();
+  assert.ok(Buffer.byteLength(mdText, "utf8") >= 40 * 1024, "buildHeavyMarkdownFixture 须 >= 40 KiB");
+
+  // forceUnmeasured=true 必须返回 status=unmeasured（退出码 2 契约）
+  const unmeasuredRes = await runE32({ assetRoot: path.join(REPO_ROOT, "assets/harness"), forceUnmeasured: true });
+  assert.equal(unmeasuredRes.length, 1);
+  assert.equal(unmeasuredRes[0].id, "E32");
+  assert.equal(unmeasuredRes[0].status, "unmeasured");
+
+  // 阶段 3.7 三模型复验（A-02）：measureWindowFrameGap 须识别 <2 帧采样失灵且不得遗漏跨 startT 边界的首个长帧间隔
+  assert.equal(typeof e32Mod.measureWindowFrameGap, "function", "e32.mjs 须导出 measureWindowFrameGap");
+  const missingGap = e32Mod.measureWindowFrameGap([{ t: 10 }, { t: 26 }, { t: 42 }], 200, 400);
+  assert.equal(missingGap.frameCount, 0, "窗口外帧不得计入当前阶段帧数");
+  assert.equal(missingGap.maxGapMs, null, "采样帧数 < 2 时必须返回 null 触发 unmeasured，严禁静默返 0 假通过");
+  const crossBoundaryGap = e32Mod.measureWindowFrameGap([{ t: 100 }, { t: 190 }, { t: 206 }], 120, 220);
+  assert.equal(crossBoundaryGap.frameCount, 2);
+  assert.equal(crossBoundaryGap.maxGapMs, 90, "跨越 startT 边界的首个 90ms 长帧间隔必须计入 maxGapMs");
+
+  // 阶段 3.7 三模型复验（A-05）：resolveWatchLoopText 仅对 antigravity 推栏场景启用循环续流，Codex/Claude 返 null 防崩溃与收尾掉字
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-diff", "antigravity", "AB"), "ABAB");
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-file", "antigravity", "AB"), "ABAB");
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-diff", "codex", "AB"), null, "Codex 不得启用 AGY 专属 loopText 派生");
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-diff", "claude", "AB"), null, "Claude 不得启用 AGY 专属 loopText 派生");
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-file", "codex", "AB"), null);
+  assert.equal(e32Mod.resolveWatchLoopText("toggle-file", "claude", "AB"), null);
+  assert.equal(e32Mod.resolveWatchLoopText("plain", "antigravity", "AB"), null);
+
+  // mock-harness-server：支持 workspaceChanges / workspaceDiffs，缺省回退默认 2 条
+  const mock = await startMockHarnessServer({ assetRoot: path.join(REPO_ROOT, "assets/harness") });
+  const postJson = (apiPath, payload) =>
+    fetch(`${mock.baseUrl}${apiPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then(r => r.json());
+  try {
+    const defaultChangesRes = await postJson("/api/workspace/changes", { threadId: "th-conv-rich" });
+    assert.equal(defaultChangesRes.files.length, 2, "缺省 workspaceChanges 须回退默认 2 条");
+
+    mock.setState({
+      workspaceChanges: changes,
+      workspaceDiffs: { "src/heavy/engine-001.ts": diffText },
+    });
+    const heavyChangesRes = await postJson("/api/workspace/changes", { threadId: "th-conv-rich" });
+    assert.equal(heavyChangesRes.files.length, 150, "注入 workspaceChanges 后须返回 150 项");
+
+    const heavyDiffRes = await postJson("/api/workspace/change", {
+      threadId: "th-conv-rich",
+      path: "src/heavy/engine-001.ts",
+      section: "unstaged",
+    });
+    assert.equal(heavyDiffRes.diff, diffText, "注入 workspaceDiffs 后须返回 1,500 行自定义 Diff");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("阶段 3.7（空载热点 #4）：ReaderTabBar 按标签头元数据 memo 化，推栏滑入期间 loadTabData 更新载荷不触发 E9 中间帧 30 组件重算", async () => {
+  const { createWorkspaceSsrLoader } = await import("./fixtures/logic-parity-test-helpers.mjs");
+  const { getSsr, closeSsr } = createWorkspaceSsrLoader(REPO_ROOT);
+  let tabBarMod;
+  try {
+    const ssr = await getSsr();
+    tabBarMod = await ssr.ssrLoadModule("/src/workspace/reader/ReaderTabBar.tsx");
+  } finally {
+    await closeSsr();
+  }
+  assert.equal(typeof tabBarMod.areReaderTabBarPropsEqual, "function", "ReaderTabBar.tsx 必须导出 areReaderTabBarPropsEqual 比较器");
+  assert.equal(
+    tabBarMod.ReaderTabBar?.$$typeof,
+    Symbol.for("react.memo"),
+    "ReaderTabBar 必须经 React.memo 包装以阻断推栏滑入期 loadState/filesData 回写引发的 15×2=30 组件重渲染",
+  );
+
+  const baseTab = {
+    id: "tab-files-1",
+    scopeKey: "thread:1",
+    kind: "files",
+    title: "文件",
+    path: "",
+    loadState: "idle",
+    filesData: undefined,
+    changesData: undefined,
+    fileData: null,
+    diffData: null,
+    scrollTop: 0,
+  };
+  const noop = () => {};
+  const propsIdle = {
+    scopeKey: "thread:1",
+    tabs: [baseTab],
+    activeTabId: "tab-files-1",
+    tabBarScrollLeft: 0,
+    isDesktopClient: true,
+    isAndroidContainer: false,
+    toggleDetached: true,
+    panelOpen: true,
+    onSelectTab: noop,
+    onCloseTab: noop,
+    onCloseOtherTabs: noop,
+    onCloseTabsToLeft: noop,
+    onCloseTabsToRight: noop,
+    onCloseAllTabs: noop,
+    onHidePanel: noop,
+    onScrollLeftChange: noop,
+    onOpenLauncher: noop,
+  };
+  const propsLoading = {
+    ...propsIdle,
+    tabs: [{ ...baseTab, loadState: "loading" }],
+  };
+  const propsReady = {
+    ...propsIdle,
+    tabs: [{ ...baseTab, loadState: "ready", filesData: [{ name: "a.ts", path: "a.ts", kind: "file", size: 120 }] }],
+  };
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(propsIdle, propsLoading),
+    true,
+    "loadState 从 idle 切至 loading 时标签头视觉不变，areReaderTabBarPropsEqual 必须返回 true 跳过重渲染",
+  );
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(propsLoading, propsReady),
+    true,
+    "filesData 异步返回写入 ready 时标签头视觉不变，areReaderTabBarPropsEqual 必须返回 true 跳过重渲染",
+  );
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(propsReady, { ...propsReady, tabs: [{ ...baseTab, title: "新标题" }] }),
+    false,
+    "标签标题变化时必须返回 false 触发更新",
+  );
+  assert.equal(tabBarMod.areReaderTabBarPropsEqual(propsReady, { ...propsReady, activeTabId: "tab-other" }), false, "激活标签切换时必须返回 false 触发更新");
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(propsReady, { ...propsReady, toggleDetached: false }),
+    false,
+    "toggleDetached 变化时必须返回 false 触发更新",
+  );
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(propsReady, {
+      ...propsReady,
+      tabs: [{ ...baseTab, kind: "side", sideSessionData: { status: "running", waiting: false } }],
+    }),
+    false,
+    "侧边会话状态徽标变化时必须返回 false 触发更新",
+  );
+});
+
+test("阶段 3.7（MUST-R2-1）：areReaderTabBarPropsEqual 感知 task/subagent/side 标签头状态跳变，同时继续忽略正文载荷与 scrollTop 变化", async () => {
+  const { createWorkspaceSsrLoader } = await import("./fixtures/logic-parity-test-helpers.mjs");
+  const { getSsr, closeSsr } = createWorkspaceSsrLoader(REPO_ROOT);
+  let tabBarMod;
+  try {
+    const ssr = await getSsr();
+    tabBarMod = await ssr.ssrLoadModule("/src/workspace/reader/ReaderTabBar.tsx");
+  } finally {
+    await closeSsr();
+  }
+
+  const noop = () => {};
+  const makeProps = tabs => ({
+    scopeKey: "thread:1",
+    tabs,
+    activeTabId: tabs[0]?.id ?? null,
+    tabBarScrollLeft: 0,
+    isDesktopClient: true,
+    isAndroidContainer: false,
+    toggleDetached: false,
+    panelOpen: true,
+    onSelectTab: noop,
+    onCloseTab: noop,
+    onCloseOtherTabs: noop,
+    onCloseTabsToLeft: noop,
+    onCloseTabsToRight: noop,
+    onCloseAllTabs: noop,
+    onHidePanel: noop,
+    onScrollLeftChange: noop,
+    onPersistSideThread: noop,
+    onOpenLauncher: noop,
+  });
+
+  // 1) 后台任务详情标签：taskDetailData.status running -> completed 须触发重渲染，避免顶栏图标永久卡在旋转 Spinner
+  const taskRunningTab = {
+    id: "tab-task-1",
+    scopeKey: "thread:1",
+    kind: "task",
+    title: "任务详情",
+    path: "",
+    loadState: "ready",
+    taskDetailData: { id: "tk-1", name: "cargo check", command: "cargo check", status: "running" },
+    scrollTop: 0,
+  };
+  const taskCompletedTab = {
+    ...taskRunningTab,
+    taskDetailData: { ...taskRunningTab.taskDetailData, status: "completed" },
+  };
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([taskRunningTab]), makeProps([taskCompletedTab])),
+    false,
+    "taskDetailData.status 从 running 变为 completed 时必须返回 false 更新标签图标",
+  );
+
+  // 2) 子智能体标签：subagentData.status active -> completed 与 colorToken 变化均须触发重渲染
+  const subagentActiveTab = {
+    id: "tab-subagent-1",
+    scopeKey: "thread:1",
+    kind: "subagent",
+    title: "Code Auditor",
+    path: "",
+    loadState: "ready",
+    subagentData: { id: "sa-1", status: "active", colorToken: "#3b82f6" },
+    scrollTop: 0,
+  };
+  const subagentCompletedTab = {
+    ...subagentActiveTab,
+    subagentData: { ...subagentActiveTab.subagentData, status: "completed" },
+  };
+  const subagentRecoloredTab = {
+    ...subagentCompletedTab,
+    subagentData: { ...subagentCompletedTab.subagentData, colorToken: "#10b981" },
+  };
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([subagentActiveTab]), makeProps([subagentCompletedTab])),
+    false,
+    "subagentData.status 从 active 变为 completed 时必须返回 false 更新子智能体图标",
+  );
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([subagentCompletedTab]), makeProps([subagentRecoloredTab])),
+    false,
+    "subagentData.colorToken 变化时必须返回 false 更新子智能体图标颜色",
+  );
+
+  // 3) 侧边会话标签：临时侧边升级持久侧边（ephemeral: true -> false）与关闭（closed: false -> true）均须刷新右键菜单
+  const sideEphemeralTab = {
+    id: "tab-side-1",
+    scopeKey: "thread:1",
+    kind: "side",
+    title: "侧边排查",
+    path: "",
+    loadState: "ready",
+    sideSessionData: {
+      threadId: "side-1",
+      status: "idle",
+      waiting: false,
+      canPersist: true,
+      ephemeral: true,
+      closed: false,
+    },
+    scrollTop: 0,
+  };
+  const sidePersistedTab = {
+    ...sideEphemeralTab,
+    sideSessionData: { ...sideEphemeralTab.sideSessionData, ephemeral: false },
+  };
+  const sideClosedTab = {
+    ...sideEphemeralTab,
+    sideSessionData: { ...sideEphemeralTab.sideSessionData, closed: true },
+  };
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([sideEphemeralTab]), makeProps([sidePersistedTab])),
+    false,
+    "sideSessionData.ephemeral 从 true 变为 false 后必须返回 false，清除右键菜单过期「转为持久侧边」项",
+  );
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([sideEphemeralTab]), makeProps([sideClosedTab])),
+    false,
+    "sideSessionData.closed 从 false 变为 true 后必须返回 false，避免右键菜单持有过期项",
+  );
+
+  // 4) 仅正文载荷（loadState/filesData/changesData/fileData/diffData/scrollTop）变化仍须返回 true，零损 E9 推栏帧预算
+  const payloadBefore = {
+    id: "tab-file-1",
+    scopeKey: "thread:1",
+    kind: "file",
+    title: "app.ts",
+    path: "src/app.ts",
+    loadState: "loading",
+    filesData: undefined,
+    changesData: undefined,
+    fileData: null,
+    diffData: null,
+    scrollTop: 0,
+  };
+  const payloadAfter = {
+    ...payloadBefore,
+    loadState: "ready",
+    filesData: [{ name: "app.ts", path: "src/app.ts", kind: "file", size: 1024 }],
+    changesData: { repos: [{ path: "", files: [] }] },
+    fileData: { path: "src/app.ts", content: "export const x = 1;" },
+    diffData: { path: "src/app.ts", diff: "@@ -1 +1 @@\n-a\n+b\n" },
+    scrollTop: 480,
+  };
+  assert.equal(
+    tabBarMod.areReaderTabBarPropsEqual(makeProps([payloadBefore]), makeProps([payloadAfter])),
+    true,
+    "正文载荷与 scrollTop 变化不影响标签头，areReaderTabBarPropsEqual 仍必须返回 true",
+  );
 });

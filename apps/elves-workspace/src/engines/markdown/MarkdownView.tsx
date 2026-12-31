@@ -27,14 +27,18 @@ import {
   type ShikiCodeHighlightState,
   type ShikiTokenizedLine,
   advanceIncrementalShikiHighlight,
+  buildShikiHighlightCacheKey,
   ensureHighlightAdoptedStyleSheet,
   ensureShikiLanguageLoaded,
   getSharedShikiHighlighterIfReady,
   isShikiLanguageLoaded,
   normalizeShikiLanguage,
+  peekCachedShikiHighlightState,
   shikiTokenToClassName,
+  storeCachedShikiHighlightState,
 } from "../highlight/index";
 import "../highlight/highlight.css";
+import "../highlight/shikiHighlightCache";
 import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteImagePattern, remoteVideoPattern } from "./attachments";
 import { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler } from "./frameScheduler";
 import { bindHtmlBlockCodeCopyDelegation, enhanceHtmlBlockCodeWrapButtons, isCodeBlockWrapped, setCodeBlockWrapped } from "./htmlBlockCopyDelegation";
@@ -101,9 +105,17 @@ import type {
   TableRowBlock,
 } from "./types";
 
-const LONG_FILE_PARSE_THRESHOLD_CHARS = 32 * 1024;
-const VIEWPORT_EAGER_BLOCKS = 30;
+// 阶段 3.7 [MUST-6]：文件预览启用 WorkerDocument 的阈值与 readerStageMachine 重文件门槛（16 KiB）对齐，
+// 让 40 KiB UTF-8 中文 Markdown（约 21K~24.5K UTF-16 字符）直接进 WorkerDocument 离线程分页，避免主线程同步解析长任务 >50ms；
+// 8K~16K 中等文档走冷挂载 2 KiB 分帧步进解析，完成后回写 settledSnapshotCache。
+const LONG_FILE_PARSE_THRESHOLD_CHARS = 16 * 1024;
+const CHUNKED_FILE_PARSE_THRESHOLD_CHARS = 8 * 1024;
+const CHUNKED_FILE_PARSE_SLICE_CHARS = 2 * 1024;
+const FILE_DOCUMENT_EAGER_BLOCKS = 12;
+const WORKER_DOCUMENT_PAGE_SIZE = 8;
+const SHARED_VIEWPORT_MAX_MOUNTS_PER_FRAME = 5;
 const VIEWPORT_OBSERVER_ROOT_MARGIN = "600px 0px";
+const WORKER_DOCUMENT_OBSERVER_ROOT_MARGIN = "320px 0px";
 const EMPTY_BLOCK_ID_SET: ReadonlySet<string> = new Set();
 
 // 对齐 6072e9be6 media.js:899-906 同步 bindMarkdownSubtree 时序：浏览器环境下在绘制前同步完成图标前置与链接增强，SSR 环境安全回退 useEffect。
@@ -242,7 +254,6 @@ type MarkdownSharedCallbackProps = Pick<
 interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly fileDocument: boolean;
   readonly wrapScopeKey: string;
-  readonly documentVisible: boolean;
   readonly isDocumentVisible: () => boolean;
   readonly frameBudgetMs: number;
   readonly verifyImplicitFileRefs: boolean;
@@ -537,12 +548,140 @@ function nextHighlightSequence(): string {
   return String(highlightSequence);
 }
 
-const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudgetMs }: { readonly block: CodeMarkdownBlock; readonly frameBudgetMs: number }) {
+function isCodeHighlightSynced(state: ShikiCodeHighlightState | null, shikiLang: string | null, committedLines: readonly string[]): boolean {
+  return (
+    state !== null &&
+    state.lang === shikiLang &&
+    state.complete &&
+    state.lines.length === committedLines.length &&
+    (committedLines.length === 0 ||
+      (state.lines[0]?.raw === committedLines[0] && state.lines[committedLines.length - 1]?.raw === committedLines[committedLines.length - 1]))
+  );
+}
+
+interface CodeBucketRenderKeys {
+  major: { buckets: readonly CodeLineBucket[] | null; hlCovered: number };
+  minor: { buckets: readonly CodeLineBucket[] | null; hasMajor: boolean; hlCovered: number };
+  tail: { tailLines: readonly string[] | null; hasPrev: boolean; hlCovered: number };
+  partial: { partial: string | null; colored: boolean; hasPrev: boolean };
+}
+
+function createInitialCodeBucketRenderKeys(): CodeBucketRenderKeys {
+  return {
+    major: { buckets: null, hlCovered: -1 },
+    minor: { buckets: null, hasMajor: false, hlCovered: -1 },
+    tail: { tailLines: null, hasPrev: false, hlCovered: -1 },
+    partial: { partial: null, colored: false, hasPrev: false },
+  };
+}
+
+function syncCodeBucketsToDom(
+  block: CodeMarkdownBlock,
+  shikiLang: string | null,
+  effectiveHl: ShikiCodeHighlightState | null,
+  nodes: {
+    readonly codeEl: HTMLElement | null;
+    readonly majorSpan: HTMLSpanElement;
+    readonly minorSpan: HTMLSpanElement;
+    readonly tailSpan: HTMLSpanElement;
+    readonly partialSpan: HTMLSpanElement;
+  },
+  keys: CodeBucketRenderKeys,
+): void {
+  const { codeEl, majorSpan, minorSpan, tailSpan, partialSpan } = nodes;
+  if (codeEl) {
+    if (shikiLang) {
+      const desiredComplete = effectiveHl?.complete ? "true" : "false";
+      if (codeEl.dataset.highlightComplete !== desiredComplete) {
+        codeEl.dataset.highlightComplete = desiredComplete;
+      }
+    } else if ("highlightComplete" in codeEl.dataset) {
+      delete codeEl.dataset.highlightComplete;
+    }
+  }
+
+  const { majorBuckets, minorBuckets, tailLines } = block.codeParts;
+  const hlLines = effectiveHl ? effectiveHl.lines : null;
+  const hlCount = hlLines ? hlLines.length : 0;
+
+  const majorLineCount = majorBuckets.reduce((sum, bucket) => sum + bucket.lines.length, 0);
+  const minorStartLine = majorLineCount;
+  const minorLineCount = minorBuckets.reduce((sum, bucket) => sum + bucket.lines.length, 0);
+  const tailStartLine = majorLineCount + minorLineCount;
+
+  const majorHlCovered = Math.min(hlCount, majorLineCount);
+  if (keys.major.buckets !== majorBuckets || keys.major.hlCovered !== majorHlCovered) {
+    if (majorLineCount === 0) majorSpan.replaceChildren();
+    else renderLinesRangeIntoBucketSpan(majorSpan, flattenBucketsLines(majorBuckets), hlLines, 0, false, null);
+    keys.major = { buckets: majorBuckets, hlCovered: majorHlCovered };
+  }
+
+  const hasMajor = majorLineCount > 0;
+  const minorHlCovered = Math.max(0, Math.min(hlCount - minorStartLine, minorLineCount));
+  if (keys.minor.buckets !== minorBuckets || keys.minor.hasMajor !== hasMajor || keys.minor.hlCovered !== minorHlCovered) {
+    if (minorLineCount === 0) minorSpan.replaceChildren();
+    else renderLinesRangeIntoBucketSpan(minorSpan, flattenBucketsLines(minorBuckets), hlLines, minorStartLine, hasMajor, null);
+    keys.minor = { buckets: minorBuckets, hasMajor, hlCovered: minorHlCovered };
+  }
+
+  const hasPrev = majorLineCount > 0 || minorLineCount > 0;
+  const tailHlCovered = Math.max(0, Math.min(hlCount - tailStartLine, tailLines.length));
+  if (keys.tail.tailLines !== tailLines || keys.tail.hasPrev !== hasPrev || keys.tail.hlCovered !== tailHlCovered) {
+    if (tailLines.length === 0) tailSpan.replaceChildren();
+    else renderLinesRangeIntoBucketSpan(tailSpan, tailLines, hlLines, tailStartLine, hasPrev, null);
+    keys.tail = { tailLines, hasPrev, hlCovered: tailHlCovered };
+  }
+
+  const hasPrevForPartial = hasPrev || tailLines.length > 0;
+  const canColorPartial =
+    block.partialTailLine !== null &&
+    block.partialTailLine.length > 0 &&
+    Boolean(shikiLang) &&
+    isShikiLanguageLoaded(block.rawLanguage) &&
+    (block.committedLines.length === 0 || hlCount >= block.committedLines.length);
+  const partialPrevGrammarState =
+    canColorPartial && block.committedLines.length > 0 && hlLines ? hlLines[block.committedLines.length - 1]?.stateOut : undefined;
+  const partialTokens = canColorPartial ? tokenizePartialCodeLine(block.partialTailLine!, shikiLang, partialPrevGrammarState) : null;
+  const partialColored = Boolean(partialTokens && partialTokens.length > 0);
+  if (keys.partial.partial !== block.partialTailLine || keys.partial.colored !== partialColored || keys.partial.hasPrev !== hasPrevForPartial) {
+    if (block.partialTailLine === null) {
+      partialSpan.replaceChildren();
+    } else {
+      const fragment = document.createDocumentFragment();
+      if (hasPrevForPartial) fragment.appendChild(document.createTextNode("\n"));
+      if (block.partialTailLine) {
+        appendTokenizedLineToFragment(fragment, block.partialTailLine, partialTokens);
+      }
+      partialSpan.replaceChildren(fragment);
+    }
+    keys.partial = { partial: block.partialTailLine, colored: partialColored, hasPrev: hasPrevForPartial };
+  }
+}
+
+const CodePreBucketsView = memo(function CodePreBucketsView({
+  block,
+  frameBudgetMs,
+  fileDocument = false,
+}: {
+  readonly block: CodeMarkdownBlock;
+  readonly frameBudgetMs: number;
+  readonly fileDocument?: boolean;
+}) {
   const shikiLang = useMemo(() => normalizeShikiLanguage(block.rawLanguage), [block.rawLanguage]);
-  const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(null);
+  // 阶段 3.7：Markdown 文件详情（fileDocument）的闭合代码块先查共享 Shiki LRU，未命中则交给 highlight-worker 离线程着色并回写缓存，
+  // 避免冷文档首开在主线程同步编译大语言正则阻塞 >50ms，同时保持聊天流式块（fileDocument=false）原 0 帧延迟路径不变。
+  const cacheKey = fileDocument && block.closed && block.partialTailLine === null && shikiLang ? buildShikiHighlightCacheKey(shikiLang, block.codeText) : "";
+  const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(() => {
+    if (!cacheKey) return null;
+    const hit = peekCachedShikiHighlightState(cacheKey);
+    return isCodeHighlightSynced(hit, shikiLang, block.committedLines) ? hit : null;
+  });
   const [langReady, setLangReady] = useState<boolean>(() => Boolean(shikiLang && isShikiLanguageLoaded(block.rawLanguage)));
-  // 至少一个完整的 256 行大桶才值得冷启动；流式已有语法状态时继续增量，不重做前缀。
-  const workerLines = block.closed && block.codeParts.majorBuckets.length && typeof Worker === "function" ? block.committedLines : null;
+  // 聊天正文仅对 >=256 行大桶启 Worker；fileDocument 闭合代码块（未命中共享缓存时）统一离线程高亮防主线程编译语法卡顿。
+  const workerLines =
+    block.closed && (block.codeParts.majorBuckets.length > 0 || (fileDocument && block.committedLines.length > 0)) && typeof Worker === "function"
+      ? block.committedLines
+      : null;
 
   const codeElRef = useRef<HTMLElement | null>(null);
   const majorSpanRef = useRef<HTMLSpanElement | null>(null);
@@ -552,30 +691,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
 
   const hlStateRef = useRef<ShikiCodeHighlightState | null>(null);
   const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
-  const majorRenderKeyRef = useRef<{ buckets: readonly CodeLineBucket[] | null; hlCovered: number }>({ buckets: null, hlCovered: -1 });
-  const minorRenderKeyRef = useRef<{ buckets: readonly CodeLineBucket[] | null; hasMajor: boolean; hlCovered: number }>({
-    buckets: null,
-    hasMajor: false,
-    hlCovered: -1,
-  });
-  const tailRenderKeyRef = useRef<{
-    tailLines: readonly string[] | null;
-    hasPrev: boolean;
-    hlCovered: number;
-  }>({
-    tailLines: null,
-    hasPrev: false,
-    hlCovered: -1,
-  });
-  const partialRenderKeyRef = useRef<{
-    partial: string | null;
-    colored: boolean;
-    hasPrev: boolean;
-  }>({
-    partial: null,
-    colored: false,
-    hasPrev: false,
-  });
+  const bucketRenderKeysRef = useRef<CodeBucketRenderKeys | null>(null);
 
   // 语言按需动态 import()：仅对写了语言且 Shiki 支持的代码块触发，无代码块或不支持语言时零下载。
   useEffect(() => {
@@ -587,6 +703,15 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       return;
     }
     ensureHighlightAdoptedStyleSheet();
+    if (isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) return;
+    if (cacheKey) {
+      const cached = peekCachedShikiHighlightState(cacheKey);
+      if (isCodeHighlightSynced(cached, shikiLang, block.committedLines)) {
+        hlStateRef.current = cached;
+        setHighlightState(cached);
+        return;
+      }
+    }
     const controller = new AbortController();
     const loadLocal = () => {
       if (isShikiLanguageLoaded(block.rawLanguage)) {
@@ -598,12 +723,15 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
         setLangReady(Boolean(loaded));
       });
     };
-    if (workerLines && !hlStateRef.current) {
+    if (workerLines) {
       const target = { authEpoch: workerRuntime.authEpoch, scopeKey: "code", targetId: nextHighlightSequence(), revision: block.id };
       setLangReady(false);
       setHighlightState(null);
       void workerRuntime.run<ShikiCodeHighlightState>("highlight", target, 1, { lines: workerLines, language: shikiLang }, controller.signal).then(
         result => {
+          if (cacheKey && result.highlightedCount > 0) {
+            storeCachedShikiHighlightState(cacheKey, result);
+          }
           if (active) {
             hlStateRef.current = result;
             setHighlightState(result);
@@ -618,7 +746,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       active = false;
       controller.abort();
     };
-  }, [block.rawLanguage, shikiLang, workerLines, block.id]);
+  }, [block.committedLines, block.id, block.rawLanguage, cacheKey, shikiLang, workerLines]);
 
   // 增量 Shiki 分词（单帧同步推进超预算时经 rAF 续跑补完大代码块）
   useEffect(() => {
@@ -635,6 +763,9 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       if (!next) return;
       if (next !== hlStateRef.current) {
         hlStateRef.current = next;
+        if (cacheKey && next.complete && next.highlightedCount > 0) {
+          storeCachedShikiHighlightState(cacheKey, next);
+        }
         setHighlightState(next);
       }
       if (!next.complete) {
@@ -642,20 +773,13 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
       }
     };
 
-    const current = hlStateRef.current;
-    const synced =
-      current !== null &&
-      current.lang === shikiLang &&
-      current.complete &&
-      current.lines.length === block.committedLines.length &&
-      (block.committedLines.length === 0 || current.lines[block.committedLines.length - 1]?.raw === block.committedLines[block.committedLines.length - 1]);
-    if (!synced) {
+    if (!isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) {
       scheduler.schedule(runStep, `shiki-hl:${block.id}`);
     }
     return () => {
       active = false;
     };
-  }, [block.committedLines, block.id, block.rawLanguage, frameBudgetMs, langReady, shikiLang]);
+  }, [block.committedLines, block.id, block.rawLanguage, cacheKey, frameBudgetMs, langReady, shikiLang]);
 
   // 将 256 行 / 16 行 / 尾部余行 / 正在写的末尾半行在绘制前增量写入独立分桶 <span>（纯 DOM API，仅触碰变更段，避免代码块首挂载空帧闪烁与每字重建前 15 行）
   useIsomorphicLayoutEffect(() => {
@@ -665,18 +789,17 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     const partialSpan = partialSpanRef.current;
     if (!majorSpan || !minorSpan || !tailSpan || !partialSpan) return;
 
+    if (!hlStateRef.current && highlightState && highlightState.lang === shikiLang) {
+      ensureHighlightAdoptedStyleSheet();
+      hlStateRef.current = highlightState;
+    }
+
     // 阶段 1-3：语言已同步就绪时，绘制前直接同步推进新增完整行的 Shiki 高亮，实现 0 帧延迟上色；
     // 流式新增少量行（<= 16 行）不受 2ms 预算截断，避免刚从 partialTailLine 换行固化的行短暂退回无色。
     if (shikiLang && !workerLines && isShikiLanguageLoaded(block.rawLanguage)) {
       ensureHighlightAdoptedStyleSheet();
       const cur = hlStateRef.current;
-      const alreadySynced =
-        cur !== null &&
-        cur.lang === shikiLang &&
-        cur.complete &&
-        cur.lines.length === block.committedLines.length &&
-        (block.committedLines.length === 0 || cur.lines[block.committedLines.length - 1]?.raw === block.committedLines[block.committedLines.length - 1]);
-      if (!alreadySynced) {
+      if (!isCodeHighlightSynced(cur, shikiLang, block.committedLines)) {
         const pendingNewLines = cur && cur.lang === shikiLang ? Math.max(0, block.committedLines.length - cur.lines.length) : block.committedLines.length;
         const next = advanceIncrementalShikiHighlight(block.committedLines, block.rawLanguage, cur, {
           budgetMs: pendingNewLines <= 16 ? Number.POSITIVE_INFINITY : frameBudgetMs,
@@ -691,103 +814,15 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
         : highlightState && highlightState.lang === shikiLang
           ? highlightState
           : null;
-    if (codeElRef.current) {
-      if (shikiLang) {
-        const desiredComplete = effectiveHl?.complete ? "true" : "false";
-        if (codeElRef.current.dataset.highlightComplete !== desiredComplete) {
-          codeElRef.current.dataset.highlightComplete = desiredComplete;
-        }
-      } else if ("highlightComplete" in codeElRef.current.dataset) {
-        delete codeElRef.current.dataset.highlightComplete;
-      }
-    }
-
-    const { majorBuckets, minorBuckets, tailLines } = block.codeParts;
-    const hlLines = effectiveHl ? effectiveHl.lines : null;
-    const hlCount = hlLines ? hlLines.length : 0;
-
-    const majorLineCount = majorBuckets.reduce((sum, bucket) => sum + bucket.lines.length, 0);
-    const minorStartLine = majorLineCount;
-    const minorLineCount = minorBuckets.reduce((sum, bucket) => sum + bucket.lines.length, 0);
-    const tailStartLine = majorLineCount + minorLineCount;
-
-    const majorHlCovered = Math.min(hlCount, majorLineCount);
-    if (majorRenderKeyRef.current.buckets !== majorBuckets || majorRenderKeyRef.current.hlCovered !== majorHlCovered) {
-      if (majorLineCount === 0) {
-        majorSpan.replaceChildren();
-      } else {
-        renderLinesRangeIntoBucketSpan(majorSpan, flattenBucketsLines(majorBuckets), hlLines, 0, false, null);
-      }
-      majorRenderKeyRef.current = { buckets: majorBuckets, hlCovered: majorHlCovered };
-    }
-
-    const hasMajor = majorLineCount > 0;
-    const minorHlCovered = Math.max(0, Math.min(hlCount - minorStartLine, minorLineCount));
-    if (
-      minorRenderKeyRef.current.buckets !== minorBuckets ||
-      minorRenderKeyRef.current.hasMajor !== hasMajor ||
-      minorRenderKeyRef.current.hlCovered !== minorHlCovered
-    ) {
-      if (minorLineCount === 0) {
-        minorSpan.replaceChildren();
-      } else {
-        renderLinesRangeIntoBucketSpan(minorSpan, flattenBucketsLines(minorBuckets), hlLines, minorStartLine, hasMajor, null);
-      }
-      minorRenderKeyRef.current = { buckets: minorBuckets, hasMajor, hlCovered: minorHlCovered };
-    }
-
-    const hasPrev = majorLineCount > 0 || minorLineCount > 0;
-    const tailHlCovered = Math.max(0, Math.min(hlCount - tailStartLine, tailLines.length));
-    if (
-      tailRenderKeyRef.current.tailLines !== tailLines ||
-      tailRenderKeyRef.current.hasPrev !== hasPrev ||
-      tailRenderKeyRef.current.hlCovered !== tailHlCovered
-    ) {
-      if (tailLines.length === 0) {
-        tailSpan.replaceChildren();
-      } else {
-        renderLinesRangeIntoBucketSpan(tailSpan, tailLines, hlLines, tailStartLine, hasPrev, null);
-      }
-      tailRenderKeyRef.current = {
-        tailLines,
-        hasPrev,
-        hlCovered: tailHlCovered,
-      };
-    }
-
-    const hasPrevForPartial = hasPrev || tailLines.length > 0;
-    const canColorPartial =
-      block.partialTailLine !== null &&
-      block.partialTailLine.length > 0 &&
-      Boolean(shikiLang) &&
-      isShikiLanguageLoaded(block.rawLanguage) &&
-      (block.committedLines.length === 0 || hlCount >= block.committedLines.length);
-    const partialPrevGrammarState =
-      canColorPartial && block.committedLines.length > 0 && hlLines ? hlLines[block.committedLines.length - 1]?.stateOut : undefined;
-    const partialTokens = canColorPartial ? tokenizePartialCodeLine(block.partialTailLine!, shikiLang, partialPrevGrammarState) : null;
-    const partialColored = Boolean(partialTokens && partialTokens.length > 0);
-    if (
-      partialRenderKeyRef.current.partial !== block.partialTailLine ||
-      partialRenderKeyRef.current.colored !== partialColored ||
-      partialRenderKeyRef.current.hasPrev !== hasPrevForPartial
-    ) {
-      if (block.partialTailLine === null) {
-        partialSpan.replaceChildren();
-      } else {
-        const fragment = document.createDocumentFragment();
-        if (hasPrevForPartial) fragment.appendChild(document.createTextNode("\n"));
-        if (block.partialTailLine) {
-          appendTokenizedLineToFragment(fragment, block.partialTailLine, partialTokens);
-        }
-        partialSpan.replaceChildren(fragment);
-      }
-      partialRenderKeyRef.current = {
-        partial: block.partialTailLine,
-        colored: partialColored,
-        hasPrev: hasPrevForPartial,
-      };
-    }
-  }, [block.codeParts, block.committedLines, block.partialTailLine, block.rawLanguage, frameBudgetMs, highlightState, langReady, shikiLang, workerLines]);
+    if (!bucketRenderKeysRef.current) bucketRenderKeysRef.current = createInitialCodeBucketRenderKeys();
+    syncCodeBucketsToDom(
+      block,
+      shikiLang,
+      effectiveHl,
+      { codeEl: codeElRef.current, majorSpan, minorSpan, tailSpan, partialSpan },
+      bucketRenderKeysRef.current,
+    );
+  }, [block, frameBudgetMs, highlightState, langReady, shikiLang, workerLines]);
 
   return (
     <pre>
@@ -1029,7 +1064,7 @@ const CodeBlockView = memo(function CodeBlockView({
           </div>
         )}
       </div>
-      <CodePreBucketsView block={block} frameBudgetMs={callbacks.frameBudgetMs} />
+      <CodePreBucketsView block={block} frameBudgetMs={callbacks.frameBudgetMs} fileDocument={fileDocument} />
     </div>
   );
 });
@@ -2139,6 +2174,89 @@ const MarkdownBlockView = memo(function MarkdownBlockView({
   }
 });
 
+// 阶段 3.7（含 [MUST-6]）：所有非首屏 ViewportMountedBlock 共享单一视口 IntersectionObserver，
+// 且回调内按每帧上限（5 块）分批激活挂载、剩余经 rAF 续批，避免 600px rootMargin 单帧同步批量挂出 20+ 块形成 >50ms 主线程长任务。
+let sharedViewportObserver: IntersectionObserver | null = null;
+let sharedViewportObserverCtor: typeof IntersectionObserver | null = null;
+const sharedViewportCallbacks = new WeakMap<Element, () => void>();
+let sharedViewportObservedCount = 0;
+const sharedViewportPendingQueue: Array<{ cancelled: boolean; readonly run: () => void }> = [];
+let sharedViewportDrainRaf: number | null = null;
+
+function flushSharedViewportQueue(): void {
+  let activated = 0;
+  while (sharedViewportPendingQueue.length > 0 && activated < SHARED_VIEWPORT_MAX_MOUNTS_PER_FRAME) {
+    const task = sharedViewportPendingQueue.shift()!;
+    if (task.cancelled) continue;
+    activated += 1;
+    task.run();
+  }
+  if (sharedViewportPendingQueue.length > 0 && sharedViewportDrainRaf === null && typeof requestAnimationFrame === "function") {
+    sharedViewportDrainRaf = requestAnimationFrame(() => {
+      sharedViewportDrainRaf = null;
+      flushSharedViewportQueue();
+    });
+  }
+}
+
+function observeSharedViewportSlot(node: Element, onVisible: () => void): () => void {
+  const Ctor = typeof IntersectionObserver === "function" ? IntersectionObserver : null;
+  if (!Ctor) return () => {};
+  let pendingTask: { cancelled: boolean; readonly run: () => void } | null = null;
+  if (!sharedViewportObserver || sharedViewportObserverCtor !== Ctor) {
+    sharedViewportObserver?.disconnect();
+    sharedViewportObservedCount = 0;
+    sharedViewportObserverCtor = Ctor;
+    sharedViewportObserver = new Ctor(
+      entries => {
+        let enqueued = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i]!;
+          if (!entry.isIntersecting) continue;
+          const cb = sharedViewportCallbacks.get(entry.target);
+          if (cb) {
+            sharedViewportCallbacks.delete(entry.target);
+            sharedViewportObserver?.unobserve(entry.target);
+            sharedViewportObservedCount = Math.max(0, sharedViewportObservedCount - 1);
+            enqueued = true;
+            cb();
+          }
+        }
+        if (enqueued && sharedViewportDrainRaf === null) {
+          flushSharedViewportQueue();
+        }
+        if (sharedViewportObservedCount === 0 && sharedViewportObserver) {
+          sharedViewportObserver.disconnect();
+          sharedViewportObserver = null;
+        }
+      },
+      { rootMargin: VIEWPORT_OBSERVER_ROOT_MARGIN },
+    );
+  }
+  const activeObserver = sharedViewportObserver;
+  sharedViewportCallbacks.set(node, () => {
+    if (typeof requestAnimationFrame !== "function") {
+      onVisible();
+      return;
+    }
+    pendingTask = { cancelled: false, run: onVisible };
+    sharedViewportPendingQueue.push(pendingTask);
+  });
+  sharedViewportObservedCount += 1;
+  activeObserver.observe(node);
+  return () => {
+    if (pendingTask) pendingTask.cancelled = true;
+    if (sharedViewportCallbacks.delete(node)) {
+      activeObserver.unobserve(node);
+      sharedViewportObservedCount = Math.max(0, sharedViewportObservedCount - 1);
+      if (sharedViewportObservedCount === 0 && sharedViewportObserver === activeObserver) {
+        activeObserver.disconnect();
+        sharedViewportObserver = null;
+      }
+    }
+  };
+}
+
 /**
  * 大 Markdown 文件（OPT-029 fileDocument:true）按视口挂载包装器：
  * 进入近视口（600px 提前量）前仅占位，进入后挂载真实块并保持常驻防回滚闪烁。
@@ -2167,17 +2285,7 @@ const ViewportMountedBlock = memo(function ViewportMountedBlock({
     }
     const node = slotRef.current;
     if (!node) return;
-    const observer = new IntersectionObserver(
-      entries => {
-        if (entries.some(entry => entry.isIntersecting)) {
-          setMounted(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: VIEWPORT_OBSERVER_ROOT_MARGIN },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
+    return observeSharedViewportSlot(node, () => setMounted(true));
   }, [eager, mounted]);
 
   if (mounted) {
@@ -2271,10 +2379,33 @@ interface MarkdownIncrementalSession {
   cacheKey: string | null;
   engine: IncrementalMarkdownEngine | null;
   snapshot: IncrementalMarkdownSnapshot;
+  /** 记录当前活引擎正在分片解析的目标全文，防止同实例静默追加更新时误复用旧文本分片。 */
+  longParseTargetText: string | null;
+  /** 阶段 3.7 [MUST-4]：记录该实例是否已提交过完整文档快照；已完整提交后同文件刷新走活引擎增量 update，避免 beginLongParse reset 塌缩 scrollHeight。 */
+  hasCommittedFullDocument: boolean;
 }
 
 // 按组件令牌持有同配置单引擎增量会话：命中已定态 LRU 缓存时零引擎构造，流式推进时复用同一活引擎保持块 ID 不变（防 E3 重建/掉色）。
 const MARKDOWN_SESSIONS_BY_TOKEN = new WeakMap<object, MarkdownIncrementalSession>();
+
+function shouldUseChunkedColdParse(
+  token: object,
+  configSignature: string,
+  useDocumentWorker: boolean,
+  fileDocument: boolean,
+  streaming: boolean,
+  hasSettledCacheHit: boolean,
+  textLength: number,
+): boolean {
+  if (useDocumentWorker || !fileDocument || streaming || hasSettledCacheHit || textLength <= CHUNKED_FILE_PARSE_THRESHOLD_CHARS) {
+    return false;
+  }
+  const existing = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
+  if (existing && existing.engineSignature === configSignature && existing.hasCommittedFullDocument && existing.longParseTargetText === null) {
+    return false;
+  }
+  return true;
+}
 
 function getOrCreateMarkdownSession(
   token: object,
@@ -2285,32 +2416,61 @@ function getOrCreateMarkdownSession(
   streaming: boolean,
   fileDocument: boolean,
   useDocumentWorker: boolean,
+  isLongFile: boolean,
 ): MarkdownIncrementalSession {
   const existing = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
   if (existing) return existing;
   if (!useDocumentWorker) {
     const cached = peekSettledMarkdownSnapshot(settledCacheKey);
     if (cached) {
-      const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached };
+      const created: MarkdownIncrementalSession = {
+        engineSignature: configSignature,
+        cacheKey: settledCacheKey,
+        engine: null,
+        snapshot: cached,
+        longParseTargetText: null,
+        hasCommittedFullDocument: true,
+      };
       MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
       return created;
     }
   }
   const engine = createEngine();
   if (useDocumentWorker) {
-    const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot() };
+    const created: MarkdownIncrementalSession = {
+      engineSignature: configSignature,
+      cacheKey: null,
+      engine,
+      snapshot: engine.getSnapshot(),
+      longParseTargetText: null,
+      hasCommittedFullDocument: false,
+    };
     MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
     return created;
   }
-  if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
-    const progress = engine.beginLongParse(text);
-    const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: null, engine, snapshot: progress.snapshot };
+  if (isLongFile) {
+    const progress = engine.beginLongParse(text, CHUNKED_FILE_PARSE_SLICE_CHARS);
+    const created: MarkdownIncrementalSession = {
+      engineSignature: configSignature,
+      cacheKey: progress.done ? settledCacheKey : null,
+      engine,
+      snapshot: progress.snapshot,
+      longParseTargetText: progress.done ? null : text,
+      hasCommittedFullDocument: progress.done,
+    };
     MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
     return created;
   }
   const firstSnapshot = engine.update(text, { streaming });
   storeSettledMarkdownSnapshot(settledCacheKey, firstSnapshot);
-  const created: MarkdownIncrementalSession = { engineSignature: configSignature, cacheKey: settledCacheKey, engine, snapshot: firstSnapshot };
+  const created: MarkdownIncrementalSession = {
+    engineSignature: configSignature,
+    cacheKey: settledCacheKey,
+    engine,
+    snapshot: firstSnapshot,
+    longParseTargetText: null,
+    hasCommittedFullDocument: true,
+  };
   MARKDOWN_SESSIONS_BY_TOKEN.set(token, created);
   return created;
 }
@@ -2327,7 +2487,17 @@ function resolveMarkdownSyncSnapshot(
   isLongFile: boolean,
   longSnapshot: IncrementalMarkdownSnapshot,
 ): IncrementalMarkdownSnapshot {
-  const session = getOrCreateMarkdownSession(token, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker);
+  const session = getOrCreateMarkdownSession(
+    token,
+    configSignature,
+    settledCacheKey,
+    createEngine,
+    text,
+    streaming,
+    fileDocument,
+    useDocumentWorker,
+    isLongFile,
+  );
   if (isLongFile) {
     session.snapshot = longSnapshot;
     return longSnapshot;
@@ -2361,6 +2531,8 @@ function resolveMarkdownSyncSnapshot(
       session.cacheKey = settledCacheKey;
     }
     session.snapshot = resolved;
+    session.longParseTargetText = null;
+    session.hasCommittedFullDocument = true;
   }
   return session.snapshot;
 }
@@ -2386,6 +2558,7 @@ function useMarkdownContent({
   fileDocument = false,
   fileDocumentPath,
   fileDocumentThreadId,
+  documentTarget,
   skills,
   slashSkills,
   skillLink,
@@ -2398,6 +2571,7 @@ function useMarkdownContent({
   registeredImages,
   frameBudgetMs = DEFAULT_FRAME_BUDGET_MS,
   viewportMount,
+  onDocumentReady,
 }: MarkdownViewProps) {
   const mergedRemoteImages = useMemo(() => mergeRemoteImages(remoteImages, registeredImages), [remoteImages, registeredImages]);
 
@@ -2471,6 +2645,8 @@ function useMarkdownContent({
     text,
     streaming,
     fileDocument,
+    fileDocumentPath,
+    documentTarget,
     configSignature,
     verifyImplicitFileRefs,
     implicitFileRefCacheKey,
@@ -2489,12 +2665,22 @@ function useMarkdownContent({
     !workerFailed &&
     typeof Worker === "function";
 
+  const hasSettledCacheHit = !useDocumentWorker && Boolean(peekSettledMarkdownSnapshot(settledCacheKey));
   const [sessionToken] = useState<object>(() => ({}));
+  const isLongFile = shouldUseChunkedColdParse(sessionToken, configSignature, useDocumentWorker, fileDocument, streaming, hasSettledCacheHit, text.length);
+  const [chunkedReadySeq, setChunkedReadySeq] = useState(0);
+  const onDocumentReadyRef = useRef(onDocumentReady);
+  useIsomorphicLayoutEffect(() => {
+    onDocumentReadyRef.current = onDocumentReady;
+  });
+  useIsomorphicLayoutEffect(() => {
+    if (chunkedReadySeq > 0) onDocumentReadyRef.current?.();
+  }, [chunkedReadySeq]);
   const [longSnapshot, setLongSnapshot] = useState<IncrementalMarkdownSnapshot>(
-    () => getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker).snapshot,
+    () =>
+      getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker, isLongFile)
+        .snapshot,
   );
-
-  const isLongFile = !useDocumentWorker && fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
   const fileEngine = useMemo(
     () => (useDocumentWorker ? resolveMarkdownWorkerEngine(sessionToken, configSignature, createEngine) : null),
     [configSignature, createEngine, sessionToken, useDocumentWorker],
@@ -2526,7 +2712,17 @@ function useMarkdownContent({
     if (useDocumentWorker || !isLongFile) return;
 
     let active = true;
-    const session = getOrCreateMarkdownSession(sessionToken, configSignature, settledCacheKey, createEngine, text, streaming, fileDocument, useDocumentWorker);
+    const session = getOrCreateMarkdownSession(
+      sessionToken,
+      configSignature,
+      settledCacheKey,
+      createEngine,
+      text,
+      streaming,
+      fileDocument,
+      useDocumentWorker,
+      isLongFile,
+    );
     const sameConfig = session.engineSignature === configSignature;
     let engine = session.engine;
     if (!engine || !sameConfig) {
@@ -2536,17 +2732,44 @@ function useMarkdownContent({
       session.cacheKey = null;
     }
 
-    // 大 Markdown 文件预览（OPT-029）：按安全空行分片，每帧在预算内步进解析，避免长文首屏卡主线程。
+    // 大 Markdown 文件预览（OPT-029 & 阶段 3.7）：按 2 KiB 安全空行分片，每帧在预算内步进解析，完成后回写定态缓存供二次重开零耗时命中。
+    // 仅当初始化阶段已由同一引擎针对同一目标原文（longParseTargetText === text）切出首片前缀时才续步，
+    // 避免同实例末尾静默追加更新 textA -> textB 时误跳过 beginLongParse(textB) 吞掉新内容或污染 textB 缓存键。
     let rafId: number | null = null;
-    const startProgress = engine.beginLongParse(text);
-    session.cacheKey = null;
-    session.snapshot = startProgress.snapshot;
-    setLongSnapshot(startProgress.snapshot);
-    if (!startProgress.done) {
+    const reuseInitialChunk =
+      sameConfig &&
+      session.engine === engine &&
+      session.longParseTargetText === text &&
+      session.snapshot.blocks.length > 0 &&
+      session.snapshot.source.length > 0 &&
+      session.snapshot.source.length < text.length &&
+      text.startsWith(session.snapshot.source);
+    const startProgress = reuseInitialChunk ? null : engine.beginLongParse(text, CHUNKED_FILE_PARSE_SLICE_CHARS);
+    if (startProgress) {
+      session.longParseTargetText = startProgress.done ? null : text;
+      session.hasCommittedFullDocument = startProgress.done;
+      session.cacheKey = startProgress.done && startProgress.snapshot.source === text ? settledCacheKey : null;
+      session.snapshot = startProgress.snapshot;
+      if (startProgress.done && startProgress.snapshot.source === text) {
+        storeSettledMarkdownSnapshot(settledCacheKey, startProgress.snapshot);
+        setChunkedReadySeq(seq => seq + 1);
+      }
+      setLongSnapshot(startProgress.snapshot);
+    }
+    if (reuseInitialChunk || (startProgress && !startProgress.done)) {
       const pump = () => {
         if (!active) return;
         const step = engine!.stepLongParse(frameBudgetMs);
         session.snapshot = step.snapshot;
+        if (step.done) {
+          session.longParseTargetText = null;
+          session.hasCommittedFullDocument = true;
+          if (step.snapshot.source === text) {
+            session.cacheKey = settledCacheKey;
+            storeSettledMarkdownSnapshot(settledCacheKey, step.snapshot);
+          }
+          setChunkedReadySeq(seq => seq + 1);
+        }
         setLongSnapshot(step.snapshot);
         if (!step.done) {
           rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
@@ -2857,7 +3080,6 @@ export function MarkdownView(props: MarkdownViewProps) {
   const latestCallbacks: MarkdownInteractionCallbacks = {
     fileDocument,
     wrapScopeKey: effectiveWrapScopeKey,
-    documentVisible,
     isDocumentVisible,
     frameBudgetMs,
     onCopyCode,
@@ -2892,13 +3114,12 @@ export function MarkdownView(props: MarkdownViewProps) {
     getLatestCallbacks,
   };
 
-  // 阶段 1（E11）：各块视图的交互回调均通过 getLatestCallbacks() 读取最新闭包函数，
-  // 仅在真正影响渲染或 DOM 副作用的配置键变化时更新 callbacks 引用，使静态/历史块在打字与流式期间命中 memo 跳过重算。
+  // 阶段 1（E11）& 阶段 3.7：各块视图的交互回调均通过 getLatestCallbacks() / isDocumentVisible() 读取最新桥接状态，
+  // 不将 documentVisible 放入 callbacks 依赖，避免右侧阅读器面板隐藏/展开瞬间击穿全文档上百个块的 memo 引发整树重渲染。
   const callbacks = useMemo<MarkdownInteractionCallbacks>(
     () => ({
       fileDocument,
       wrapScopeKey: effectiveWrapScopeKey,
-      documentVisible,
       isDocumentVisible,
       frameBudgetMs,
       inlineQuotes,
@@ -2917,7 +3138,6 @@ export function MarkdownView(props: MarkdownViewProps) {
     }),
     [
       deferredFileMenuHost,
-      documentVisible,
       effectiveWrapScopeKey,
       fileDocument,
       frameBudgetMs,
@@ -2961,7 +3181,15 @@ export function MarkdownView(props: MarkdownViewProps) {
     if (everStreamed) syncStreamFadeCommitState(rootRef.current, fadeLedger, text.length);
   }, [everStreamed, fadeLedger, streaming, text]);
 
-  const useViewportMounting = viewportMount ?? (fileDocument && snapshot.blocks.length > VIEWPORT_EAGER_BLOCKS);
+  const renderWorkerBlock = useCallback(
+    (block: MarkdownBlock) => <ViewportMountedBlock key={block.id} block={block} eager callbacks={callbacks} />,
+    [callbacks],
+  );
+
+  // 阶段 3.7：>8 KiB 长 Markdown 文件从首帧即稳定启用 ViewportMountedBlock，避免分片步进跨过首屏阈值时翻转组件类型引发整树卸载重建；
+  // 非 Worker 路径首屏只急迫挂载 12 块（覆盖完整可视区），其余块交由共享 IntersectionObserver 按需挂出防单帧重排。
+  const useViewportMounting =
+    viewportMount ?? (fileDocument && (snapshot.blocks.length > FILE_DOCUMENT_EAGER_BLOCKS || text.length > CHUNKED_FILE_PARSE_THRESHOLD_CHARS));
   const rootClassName = className ? `markdown ${className}` : fileDocument ? "markdown session-files-markdown" : "markdown";
 
   return (
@@ -2972,17 +3200,17 @@ export function MarkdownView(props: MarkdownViewProps) {
           target={documentTarget}
           visible={documentVisible}
           engine={fileEngine}
-          pageSize={VIEWPORT_EAGER_BLOCKS}
-          margin={VIEWPORT_OBSERVER_ROOT_MARGIN}
+          pageSize={WORKER_DOCUMENT_PAGE_SIZE}
+          margin={WORKER_DOCUMENT_OBSERVER_ROOT_MARGIN}
           onFailure={failDocument}
           onReady={onDocumentReady}
-          renderBlock={block => <ViewportMountedBlock key={block.id} block={block} eager callbacks={callbacks} />}
+          renderBlock={renderWorkerBlock}
         />
       ) : (
         snapshot.blocks.map((block, index) => {
           const isInitialBlock = initialMountedBlockIds.has(block.id);
           return useViewportMounting ? (
-            <ViewportMountedBlock key={block.id} block={block} eager={index < VIEWPORT_EAGER_BLOCKS} callbacks={callbacks} />
+            <ViewportMountedBlock key={block.id} block={block} eager={index < FILE_DOCUMENT_EAGER_BLOCKS} callbacks={callbacks} />
           ) : (
             <MarkdownBlockView
               key={block.id}

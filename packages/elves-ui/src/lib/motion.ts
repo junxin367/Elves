@@ -171,10 +171,14 @@ const pendingEnteringPulses = new WeakMap<HTMLElement, MotionEndHandle>();
  */
 export function pulseEnteringAttribute(element: HTMLElement | null | undefined, fallbackMs: number): void {
   if (!element || !canAnimateMotion(element)) return;
+  const wasEntering = element.hasAttribute("data-entering");
   pendingEnteringPulses.get(element)?.cancel();
-  element.removeAttribute("data-entering");
-  // 强制回流：同名动画在同一元素上连续触发时才会重新开始。
-  void element.getBoundingClientRect();
+  if (wasEntering) {
+    element.removeAttribute("data-entering");
+    // 强制回流：仅同名动画在同一元素上尚未结束、连续重播时才需要回流重启关键帧；
+    // 首次入场或上次动画已结束时直接写入 data-entering 即可播放，避免在重型标签挂载/切签提交帧触发 13~18ms 同步全树重排。
+    void element.getBoundingClientRect();
+  }
   element.setAttribute("data-entering", "true");
   const handle = waitForMotionEnd(element, {
     type: "animation",

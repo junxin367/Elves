@@ -17,6 +17,16 @@ export {
   type ShikiTokenizedLine,
 } from "./sharedHighlighter";
 export {
+  MAX_SHIKI_HIGHLIGHT_CACHE_BYTES,
+  buildShikiHighlightCacheKey,
+  clearCachedShikiHighlightStates,
+  estimateShikiHighlightStateBytes,
+  getCachedShikiHighlightStats,
+  peekCachedShikiHighlightState,
+  storeCachedShikiHighlightState,
+  type ShikiHighlightCacheStats,
+} from "./shikiHighlightCache";
+export {
   computeWcagContrastRatio,
   DARK_THEME_COLOR_CLASS_MAP,
   ELVES_CODE_SURFACE_BACKGROUNDS,

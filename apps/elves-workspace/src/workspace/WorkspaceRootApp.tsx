@@ -1410,6 +1410,20 @@ export function resolveSideSessionMenuCovered(params: {
   return Boolean((params.isMobileLayout || params.isAndroidContainer) && (params.readerOpen || params.mobileSideCreationOpen));
 }
 
+/**
+ * 阶段 3.7（A-06）：WorkspaceRootApp 两处下游（isMenuCoveredForRefresh / resolveSideSessionMenuCovered）均仅在移动端或 Android 容器下消费 readerOpen；
+ * 桌面端恒返回 false，避免每次开关右侧推栏触发 6,659 行未优化 WorkspaceRootApp 整棵应用树 30ms+ 同步重渲染。
+ */
+export function selectMobileReaderOpenForMenuCover(
+  state: { readonly sessions: Readonly<Record<string, { readonly open?: boolean } | undefined>> },
+  activeScopeKey: string | null | undefined,
+  isMobileLayout: boolean,
+  isAndroidContainer: boolean,
+): boolean {
+  if ((!isMobileLayout && !isAndroidContainer) || !activeScopeKey) return false;
+  return state.sessions[activeScopeKey]?.open === true;
+}
+
 export interface WorkspaceFileMentionSearchState {
   readonly list: readonly WorkspaceFileCandidate[];
   readonly loading: boolean;
@@ -6418,7 +6432,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const sideMenuOwnerThreadIdRef = useRef<string | null>(sideMenuOwnerThreadId);
   sideMenuOwnerThreadIdRef.current = sideMenuOwnerThreadId;
   const sideMenuOwnerIdentityRef = useRef<{ authKey: string; threadId: string | null }>({ authKey: "", threadId: null });
-  const readerOpen = useReaderStore(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
+  const readerOpen = useReaderStore(s => selectMobileReaderOpenForMenuCover(s, activeScopeKey, effectiveIsMobile, isAndroidContainer));
   const isRelatedFullPageCoveringMenu = Boolean(
     !creating &&
       selectedThreadId &&

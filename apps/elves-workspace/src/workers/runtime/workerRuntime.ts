@@ -58,13 +58,10 @@ export class WorkerRuntime {
   }
 
   reserveDiffPool() {
-    if (!this.active.has("highlight")) this.drop("highlight");
+    // 桌面端高亮配额为 2（limit=4）：Diff 池占用 1 槽，保留 1 槽供 highlight-worker 并行处理冷文件 Shiki 语法编译，互不驱逐缓存。
+    if (this.budget.highlightAvailable < 1 && !this.active.has("highlight")) this.drop("highlight");
     if (!this.budget.available) this.evictIdle();
-    return this.budget.acquire(2, true);
-  }
-
-  discardDocument(id: number) {
-    this.lanes.get("document")?.worker.postMessage({ input: { kind: "discard", id } });
+    return this.budget.acquire(1, true);
   }
 
   run<T>(type: Kind, target: ComputeTarget, priority: Priority, input: unknown, signal: AbortSignal): Promise<T> {
@@ -127,6 +124,15 @@ export class WorkerRuntime {
     });
   }
 
+  /** 仅移除尚未派发到 Worker 线程的排队任务，避免旧文档迟到分片在卸载后继续执行或反刷 LRU，同时绝不终止活跃线程。 */
+  cancelQueued(type: Kind, target: ComputeTarget) {
+    for (const job of [...this.queue]) {
+      if (job.type === type && job.authEpoch === target.authEpoch && job.scopeKey === target.scopeKey && job.targetId === target.targetId) {
+        job.finish(abortError("文档已卸载"));
+      }
+    }
+  }
+
   private schedule() {
     if (this.scheduled) return;
     this.scheduled = true;
@@ -151,7 +157,7 @@ export class WorkerRuntime {
     try {
       let lane = this.lanes.get(type);
       if (!lane) {
-        if (type === "highlight" || !this.budget.available) this.releaseUnusedPool?.();
+        if (!this.budget.available || (type === "highlight" && this.budget.highlightAvailable < 1)) this.releaseUnusedPool?.();
         const lease = await this.budget.acquire(1, type === "highlight");
         if (!lease) throw new Error("计算线程预算不足");
         if (this.active.get(type) !== job) {

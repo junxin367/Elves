@@ -24,6 +24,33 @@
   initial-value: 280px;
 }
 
+/* 阶段 3.7（实窗 CDP Tracing 根因定位）：以下 5 个推栏控制变量仅由 .workspace 自身网格轨道消费、无子元素继承，
+ * 显式设 inherits: false，避免每次加减 .workspace-reader-entering/.closing（或侧栏过渡类）时向下级联重算全树样式（28～48ms UpdateLayoutTree）。 */
+@property --workspace-reader-width {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --reader-track-duration {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --reader-track-ease {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --sidebar-track-duration {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --sidebar-track-ease {
+  syntax: "*";
+  inherits: false;
+}
+
 /* 用户要求（OPT-042 / 2026-12-25 选定第 3 种变量写法）：
  * 输入区收放与叠层留白的 4 个 CSS 自定义属性注册为 inherits: false，且只写入真正消费它的元素上，
  * 避免滑动收放或留白变化时向下级联触发整个表单或消息列表大面积样式重算；旧浏览器自然回退普通继承。 */

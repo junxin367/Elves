@@ -1,6 +1,7 @@
 import { cn } from "@elves/ui";
-import { type MouseEvent, type ReactNode, useLayoutEffect, useRef } from "react";
+import { type MouseEvent, type ReactNode, memo, useLayoutEffect, useRef } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
+import { WorkspaceErrorBoundary } from "../WorkspaceErrorBoundary";
 import {
   type ReaderTargetIdentity,
   loadWorkspaceDirectoryChildren,
@@ -56,7 +57,7 @@ export function KeepAliveContentTabSlot({
     if (!becameVisible || scrollTop <= 0) return;
     const host = slotRef.current;
     if (!host) return;
-    const scrollTarget = host.querySelector<HTMLElement>('[role="tree"], [data-reader-scroll], .overflow-auto, .overflow-y-auto');
+    const scrollTarget = host.querySelector<HTMLElement>('[role="tree"], [data-reader-scroll], .elves-pierre-diff-scroller, .overflow-auto, .overflow-y-auto');
     if (scrollTarget && scrollTarget.scrollTop !== scrollTop) {
       scrollTarget.scrollTop = scrollTop;
     }
@@ -71,13 +72,83 @@ export function KeepAliveContentTabSlot({
       hidden={!visible}
       aria-hidden={!visible ? "true" : undefined}
       inert={!visible}
-      // 保持隐藏保活标签几何尺寸不被 display:none 归零，避免虚拟滚动 ResizeObserver 误测 0px 导致切回时 scrollTop 漂移，同时通过 visibility/pointer-events/inert 彻底隔离可见性与焦点。
-      className={cn("min-h-0 flex-1 flex-col", visible ? "relative flex" : "pointer-events-none invisible absolute inset-0 -z-10 flex")}
+      // 用户要求（阶段 3.7 / 3.7-4）：非激活保活标签彻底退布局（hidden + contain-layout，display:none），避免后台标签参与流式/推栏重排；切回可见时在 useLayoutEffect 恢复 scrollTop。
+      className={cn("min-h-0 flex-1 flex-col", visible ? "relative flex" : "hidden contain-layout")}
     >
+      {/* 阶段 3.7：桌面保活槽配合 MemoizedKeepAliveContentEntry 在隐藏态跳过无效重渲染，切回可见时同步恢复 scrollTop */}
       {children}
     </div>
   );
 }
+
+export interface KeepAliveContentTabEntryProps extends Omit<ReaderTabContentDispatcherProps, "visible" | "hideDetailHeader" | "onStopBackgroundTask"> {
+  readonly entryKey: string;
+  readonly visible: boolean;
+  readonly active: boolean;
+  readonly onCloseTab: (scopeKey: string, tabId: string) => void;
+  readonly onStopTask?: (scopeKey: string, tab: ReaderTab, task: ReaderBackgroundTaskItem) => void;
+}
+
+const KEEP_ALIVE_DATA_KEYS: ReadonlyArray<keyof KeepAliveContentTabEntryProps> = [
+  "entryKey",
+  "scopeKey",
+  "tab",
+  "visible",
+  "active",
+  "store",
+  "isDesktopClient",
+  "isAndroidContainer",
+  "connected",
+  "readOnly",
+  "allowHtmlPreview",
+  "hasFilesLoader",
+  "hasChangesLoader",
+  "hasFileLoader",
+  "hasDiffLoader",
+  "hasSubagentsLoader",
+  "hasTaskRecordsLoader",
+  "hasTaskDetailLoader",
+  "launcherCapabilities",
+];
+
+/** 隐藏态保活标签处于 display:none + inert，不接收交互事件；推栏开关与过渡结束时跳过后台及未变更视图重渲染。 */
+export function areKeepAliveContentEntryPropsEqual(prev: KeepAliveContentTabEntryProps, next: KeepAliveContentTabEntryProps): boolean {
+  for (let i = 0; i < KEEP_ALIVE_DATA_KEYS.length; i += 1) {
+    const key = KEEP_ALIVE_DATA_KEYS[i]!;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  if (!prev.visible && !next.visible && !prev.active && !next.active) return true;
+  const nextKeys = Object.keys(next) as Array<keyof KeepAliveContentTabEntryProps>;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const key = nextKeys[i]!;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+
+function KeepAliveContentTabEntry({ entryKey, visible, active, onCloseTab, onStopTask, ...dispatcherProps }: KeepAliveContentTabEntryProps) {
+  const { scopeKey, tab } = dispatcherProps;
+  return (
+    <KeepAliveContentTabSlot scopeKey={scopeKey} tabId={tab.id} scrollTop={tab.scrollTop} visible={visible}>
+      <WorkspaceErrorBoundary
+        resetKey={entryKey}
+        scopeLabel={`reader-content:${tab.kind}`}
+        title="标签页渲染异常"
+        description="当前标签页遇到未预期的渲染错误，主会话与其他标签未受影响。可点击重新加载恢复。"
+        onClose={() => onCloseTab(scopeKey, tab.id)}
+        closeLabel="关闭标签"
+      >
+        <ReaderTabContentDispatcher
+          {...dispatcherProps}
+          visible={active}
+          onStopBackgroundTask={onStopTask ? task => onStopTask(scopeKey, tab, task) : undefined}
+        />
+      </WorkspaceErrorBoundary>
+    </KeepAliveContentTabSlot>
+  );
+}
+
+export const MemoizedKeepAliveContentEntry = memo(KeepAliveContentTabEntry, areKeepAliveContentEntryPropsEqual);
 
 export interface ReaderTabContentDispatcherProps {
   readonly store: ReaderStoreHook;
@@ -388,68 +459,74 @@ export function ReaderTabContentDispatcher({
  * - 仅桌面态挂载（移动端由 MobileReaderOverlay 独占渲染），165ms 收起过渡期保持可见不首帧瞬隐；
  * - 按 6072e9be6 恢复（LP-0347）：超出 3 槽 LRU 淘汰的隐藏标签卸载 iframe 并保留挂起占位 DOM，切回自动重建。
  */
-export function HtmlPreviewKeepAliveLayer({
-  allHtmlPreviewTabs,
-  keptAliveHtmlKeys,
-  isDesktopVisible,
-  activeScopeKey,
-  activeTabId,
-  onSwitchToSource,
-  onOpenExternalHtml,
-  onReloadTab,
-  onCloseTab,
-}: {
-  readonly allHtmlPreviewTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
-  readonly keptAliveHtmlKeys: ReadonlySet<string>;
-  readonly isDesktopVisible: boolean;
-  readonly activeScopeKey: string | null;
-  readonly activeTabId: string | null;
-  readonly onSwitchToSource: (scopeKey: string, tab: ReaderTab) => void;
-  readonly onOpenExternalHtml?: (
-    path: string,
-    previewUrl?: string,
-    source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
-  ) => void;
-  readonly onReloadTab?: (scopeKey: string, tab: ReaderTab) => void;
-  readonly onCloseTab: (scopeKey: string, tabId: string) => void;
-}) {
-  return (
-    <>
-      {allHtmlPreviewTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-        const entryKey = `${ownerScopeKey}::${tab.id}`;
-        const isKeptAlive = keptAliveHtmlKeys.has(entryKey);
-        const isCurrentHtmlVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
-        return (
-          <div
-            key={entryKey}
-            data-html-keepalive-scope={ownerScopeKey}
-            data-html-keepalive-tab={tab.id}
-            data-html-suspended={isKeptAlive ? "false" : "true"}
-            data-keepalive-visible={isCurrentHtmlVisible ? "true" : "false"}
-            hidden={!isCurrentHtmlVisible}
-            aria-hidden={!isCurrentHtmlVisible ? "true" : undefined}
-            className={cn("min-h-0 flex-1 flex-col", isCurrentHtmlVisible ? "flex" : "hidden")}
-          >
-            {isKeptAlive ? (
-              <HtmlPreviewView
-                tab={tab}
-                visible={isCurrentHtmlVisible}
-                onOpenSource={() => onSwitchToSource(ownerScopeKey, tab)}
-                onOpenExternal={
-                  onOpenExternalHtml
-                    ? (filePath, previewUrl) =>
-                        onOpenExternalHtml(filePath, previewUrl, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })
-                    : undefined
-                }
-                onReload={onReloadTab ? () => onReloadTab(ownerScopeKey, tab) : undefined}
-                onClose={() => onCloseTab(ownerScopeKey, tab.id)}
-              />
-            ) : (
-              <div className="file-preview-status flex min-h-0 flex-1 items-center justify-center px-4 text-sm text-muted">标签已挂起，切回时自动恢复预览…</div>
-            )}
-          </div>
-        );
-      })}
-    </>
-  );
-}
+// 阶段 3.7（空载热点 #4）：无 HTML 预览标签时跳过重渲染，避免 E9 推栏滑入期 loadTabData 触发无关层重算。
+export const HtmlPreviewKeepAliveLayer = memo(
+  function HtmlPreviewKeepAliveLayer({
+    allHtmlPreviewTabs,
+    keptAliveHtmlKeys,
+    isDesktopVisible,
+    activeScopeKey,
+    activeTabId,
+    onSwitchToSource,
+    onOpenExternalHtml,
+    onReloadTab,
+    onCloseTab,
+  }: {
+    readonly allHtmlPreviewTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+    readonly keptAliveHtmlKeys: ReadonlySet<string>;
+    readonly isDesktopVisible: boolean;
+    readonly activeScopeKey: string | null;
+    readonly activeTabId: string | null;
+    readonly onSwitchToSource: (scopeKey: string, tab: ReaderTab) => void;
+    readonly onOpenExternalHtml?: (
+      path: string,
+      previewUrl?: string,
+      source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
+    ) => void;
+    readonly onReloadTab?: (scopeKey: string, tab: ReaderTab) => void;
+    readonly onCloseTab: (scopeKey: string, tabId: string) => void;
+  }) {
+    return (
+      <>
+        {allHtmlPreviewTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
+          const entryKey = `${ownerScopeKey}::${tab.id}`;
+          const isKeptAlive = keptAliveHtmlKeys.has(entryKey);
+          const isCurrentHtmlVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+          return (
+            <div
+              key={entryKey}
+              data-html-keepalive-scope={ownerScopeKey}
+              data-html-keepalive-tab={tab.id}
+              data-html-suspended={isKeptAlive ? "false" : "true"}
+              data-keepalive-visible={isCurrentHtmlVisible ? "true" : "false"}
+              hidden={!isCurrentHtmlVisible}
+              aria-hidden={!isCurrentHtmlVisible ? "true" : undefined}
+              className={cn("min-h-0 flex-1 flex-col", isCurrentHtmlVisible ? "flex" : "hidden")}
+            >
+              {isKeptAlive ? (
+                <HtmlPreviewView
+                  tab={tab}
+                  visible={isCurrentHtmlVisible}
+                  onOpenSource={() => onSwitchToSource(ownerScopeKey, tab)}
+                  onOpenExternal={
+                    onOpenExternalHtml
+                      ? (filePath, previewUrl) =>
+                          onOpenExternalHtml(filePath, previewUrl, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })
+                      : undefined
+                  }
+                  onReload={onReloadTab ? () => onReloadTab(ownerScopeKey, tab) : undefined}
+                  onClose={() => onCloseTab(ownerScopeKey, tab.id)}
+                />
+              ) : (
+                <div className="file-preview-status flex min-h-0 flex-1 items-center justify-center px-4 text-sm text-muted">
+                  标签已挂起，切回时自动恢复预览…
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </>
+    );
+  },
+  (prev, next) => prev.allHtmlPreviewTabs.length === 0 && next.allHtmlPreviewTabs.length === 0,
+);

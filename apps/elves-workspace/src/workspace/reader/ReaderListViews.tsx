@@ -2,9 +2,11 @@ import { Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type FlattenedFileTreeRow, type WorkspaceRowContextGestureController, flattenVisibleFileTree } from "../runtime/readerController";
+import { createVisibleVirtualizerGuards, useDeferredOverscan } from "./ReaderContentViewsParts";
 import {
   ChangesListEmptyOrErrorState,
   ChangesRepoGroupSection,
+  type ChangesVirtualRow,
   FilesSearchIgnoredToggle,
   FilesTreeCacheErrorBanner,
   FilesTreeEmptyOrErrorState,
@@ -15,6 +17,7 @@ import {
 } from "./ReaderListViewsParts";
 import { getParentDirectoryPath } from "./readerStoreHelpers";
 import {
+  type ChangesRepositoryGroup,
   HTML_PREVIEW_MAX_BYTES,
   type ReaderChangeEntry,
   type ReaderFileContextTarget,
@@ -22,6 +25,7 @@ import {
   type ReaderFilesPayload,
   type ReaderGitBranchInfo,
   type ReaderTab,
+  buildChangesGroupKey,
   displayWorkspaceName,
   displayWorkspacePath,
   formatChangesSummaryLine,
@@ -447,6 +451,7 @@ export function FilesTreeView({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => FILE_TREE_ROW_HEIGHT_PX,
     getItemKey: idx => flatRows[idx]?.normalizedPath ?? idx,
+    ...createVisibleVirtualizerGuards(FILE_TREE_ROW_HEIGHT_PX),
     overscan: 12,
   });
 
@@ -618,6 +623,60 @@ export function FilesTreeView({
   );
 }
 
+/** 在存在变更或悬停变更行时按需异步拉起并空闲温热 Diff Worker 池，避免首屏静态拖入 @pierre/diffs/worker。 */
+function schedulePierrePoolPrewarm(): void {
+  if (typeof Worker !== "function") return;
+  void import("../../engines/diff/pierreWorkerPool").then(mod => mod.prewarmPierrePoolOnIdle()).catch(() => {});
+}
+
+export function buildChangesVirtualRows(
+  repoGroups: ReadonlyArray<ChangesRepositoryGroup>,
+  needle: string,
+  collapsedMap: Readonly<Record<string, boolean>>,
+): ChangesVirtualRow[] {
+  const rows: ChangesVirtualRow[] = [];
+  for (const repo of repoGroups) {
+    const isRepoCollapsed = !needle && collapsedMap[`repo:${repo.key}`] === true;
+    if (repo.useRepoHeader) {
+      rows.push({ kind: "repo-header", key: `repo-hdr::${repo.key}`, repo, isRepoCollapsed, estimatedHeight: 36 });
+    }
+    if (isRepoCollapsed) continue;
+    if (repo.error) {
+      rows.push({ kind: "repo-notice", key: `repo-err::${repo.key}`, repo, noticeKind: "error", text: repo.error, estimatedHeight: 36 });
+    }
+    if (repo.truncated) {
+      rows.push({ kind: "repo-notice", key: `repo-trunc::${repo.key}`, repo, noticeKind: "truncated", text: "此仓库仅显示部分变更。", estimatedHeight: 28 });
+    }
+    for (const group of repo.sections) {
+      const sectionKey = buildChangesGroupKey(repo.path, group.section);
+      const isSecCollapsed = !needle && collapsedMap[sectionKey] === true;
+      rows.push({
+        kind: "section-header",
+        key: `sec-hdr::${sectionKey}`,
+        repo,
+        sectionKey,
+        sectionLabel: group.label,
+        itemCount: group.items.length,
+        isSecCollapsed,
+        estimatedHeight: 32,
+      });
+      if (isSecCollapsed) continue;
+      for (const item of group.items) {
+        const hasDirLine = item.path.includes("/") || Boolean(item.oldPath);
+        rows.push({
+          kind: "change-file",
+          key: `chg::${item.repository ?? ""}::${item.section}::${item.path}`,
+          repo,
+          sectionLabel: group.label,
+          item,
+          estimatedHeight: hasDirLine ? 48 : 34,
+        });
+      }
+    }
+  }
+  return rows;
+}
+
 export interface ChangesListViewProps {
   tab: ReaderTab;
   /** 移动端由 MobileReaderOverlay 独立渲染 48px 整页顶栏时隐藏桌面 52px 页头，避免双页头叠加 */
@@ -673,6 +732,17 @@ export function ChangesListView({
   }, [collapseScopeKey]);
 
   const entries = tab.changesData ?? [];
+  const hasChanges = entries.length > 0;
+  useEffect(() => {
+    if (hasChanges) schedulePierrePoolPrewarm();
+  }, [hasChanges]);
+  const handleChangeHoverPrefetch = useCallback(
+    (target: ReaderFileContextTarget) => {
+      schedulePierrePoolPrewarm();
+      onItemHoverPrefetch?.(target);
+    },
+    [onItemHoverPrefetch],
+  );
   const meta = tab.changesMeta;
   const needle = tab.filterQuery.trim();
   const changesHeaderPath = meta?.root || "当前会话工作目录";
@@ -680,6 +750,18 @@ export function ChangesListView({
 
   const repoGroups = useMemo(() => groupChangesByRepository(entries, meta, tab.filterQuery), [entries, meta, tab.filterQuery]);
   const totalVisibleFiles = useMemo(() => repoGroups.reduce((sum, repo) => sum + repo.fileCount, 0), [repoGroups]);
+  const changeRows = useMemo(() => buildChangesVirtualRows(repoGroups, needle, collapsedMap), [collapsedMap, needle, repoGroups]);
+  const changesOverscan = useDeferredOverscan(changeRows.length > 0, tab.id, 2, 10);
+  const changesVirtualizer = useVirtualizer({
+    count: changeRows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: idx => changeRows[idx]?.estimatedHeight ?? 44,
+    getItemKey: idx => changeRows[idx]?.key ?? idx,
+    ...createVisibleVirtualizerGuards(44),
+    initialRect: { width: 480, height: 720 },
+    overscan: changesOverscan,
+  });
+  const virtualChangeRows = changesVirtualizer.getVirtualItems();
 
   const toggleCollapsedKey = useCallback(
     (storageKey: string) => {
@@ -782,24 +864,32 @@ export function ChangesListView({
               onClearFilter={() => onFilterChange("")}
             />
           ) : (
-            <div className="divide-y divide-line">
-              {repoGroups.map(repo => (
-                <ChangesRepoGroupSection
-                  key={repo.key}
-                  repo={repo}
-                  needle={needle}
-                  isRepoCollapsed={!needle && collapsedMap[`repo:${repo.key}`] === true}
-                  collapsedMap={collapsedMap}
-                  sourceThreadId={tab.sourceThreadId}
-                  sourceProjectId={tab.sourceProjectId}
-                  rowGesture={rowGesture}
-                  onToggleRepo={toggleRepo}
-                  onToggleSection={toggleSection}
-                  onOpenDiff={onOpenDiff}
-                  onItemHoverPrefetch={onItemHoverPrefetch}
-                  onItemHoverCancel={onItemHoverCancel}
-                />
-              ))}
+            <div className="relative w-full" style={{ height: `${changesVirtualizer.getTotalSize()}px` }}>
+              {virtualChangeRows.map(virtualRow => {
+                const row = changeRows[virtualRow.index];
+                if (!row) return null;
+                return (
+                  <div
+                    key={virtualRow.key}
+                    data-index={virtualRow.index}
+                    ref={changesVirtualizer.measureElement}
+                    className="absolute top-0 left-0 w-full"
+                    style={{ transform: `translateY(${virtualRow.start}px)` }}
+                  >
+                    <ChangesRepoGroupSection
+                      row={row}
+                      sourceThreadId={tab.sourceThreadId}
+                      sourceProjectId={tab.sourceProjectId}
+                      rowGesture={rowGesture}
+                      onToggleRepo={toggleRepo}
+                      onToggleSection={toggleSection}
+                      onOpenDiff={onOpenDiff}
+                      onItemHoverPrefetch={handleChangeHoverPrefetch}
+                      onItemHoverCancel={onItemHoverCancel}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

@@ -1957,10 +1957,14 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   const readerHooksSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/useReaderHooks.ts"), "utf8");
   const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
 
+  const stageMotionSrc = readFileSync(path.join(PHASE1_REPO_ROOT, "apps/elves-workspace/src/workspace/workspaceStageMotion.ts"), "utf8");
   assert.match(appSrc, /const isReaderScopeSwitching = syncedReaderScopeRef\.current !== activeScopeKey;/);
-  assert.match(appSrc, /isReaderScopeSwitching \? readerOpen : rightPushSnap\.isPreparing \? !rightPushSnap\.open : rightPushSnap\.open/);
+  assert.match(stageMotionSrc, /isReaderScopeSwitching \? readerOpen : rightSnap\.isPreparing \? !rightSnap\.open : rightSnap\.open/);
   assert.match(readerSrc, /const activeScopeKey = sessionScopeKey !== undefined \? sessionScopeKey : storeActiveScopeKey;/);
-  assert.match(readerSrc, /isScopeSwitching \? sessionOpen : sessionOpen \|\| panelSnapshot\.open \|\| panelSnapshot\.isTransitioning/);
+  assert.match(
+    readerSrc,
+    /isScopeSwitching \? sessionOpen : \(!isOpeningBeforeLayoutTransition && sessionOpen\) \|\| panelSnapshot\.open \|\| panelSnapshot\.isTransitioning/,
+  );
   assert.match(readerHooksSrc, /sessionWidthRef\.current = sessionWidth;/);
   assert.match(rootAppSrc, /useLayoutEffect\(\(\) => \{\s*if \(useReaderStore\.getState\(\)\.activeScopeKey !== activeScopeKey\)/);
   assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*if \(!active\) return;\s*anchorExecutor\.attach\(\);\s*\}, \[active, anchorExecutor, itemsLength\]\);/);

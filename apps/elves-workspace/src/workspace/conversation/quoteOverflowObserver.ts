@@ -191,12 +191,13 @@ export function installQuoteOverflowObserver(root: HTMLElement): () => void {
           }
         }
       }
-      for (const label of revealedLabels) dirty.add(label);
-      if (dirty.size === 0) return;
-      const result = syncQuoteLabelsBatch(dirty);
-      if (revealedLabels.size > 0 && result.hasZeroWidth) {
+      // 阶段 3.7（A-06）：可见性恢复（hidden/keepalive 切换）统一走 scheduleRevealSync 延后至 rAF 批测，
+      // 避免推栏展开/切签瞬间在微任务里插入整页强制同步布局（24ms+）；新增文本/芯片仍保持同步判定防闪现。
+      if (revealedLabels.size > 0) {
         scheduleRevealSync(revealedLabels);
       }
+      if (dirty.size === 0) return;
+      syncQuoteLabelsBatch(dirty);
     });
     mutationObserver.observe(root, {
       childList: true,

@@ -35,6 +35,10 @@ export class WorkerBudget {
     return this.limit - this.used;
   }
 
+  get highlightAvailable() {
+    return Math.max(0, Math.min(this.available, Math.floor(this.limit / 2) - this.highlights));
+  }
+
   async acquire(requested = 1, highlight = false): Promise<WorkerLease | null> {
     const count = Math.min(requested, this.available, highlight ? this.limit / 2 - this.highlights : this.limit);
     if (count < 1) return null;

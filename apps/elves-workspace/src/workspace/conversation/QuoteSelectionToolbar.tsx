@@ -1,6 +1,7 @@
 import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
-import { Icon, cn } from "@elves/ui";
+import { Icon, cn, useOverlayLayer } from "@elves/ui";
 import { type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { handleOverlayEscape, pathContainsNode, registerOverlay } from "../../protocol/core/overlay-coordinator";
 import {
   type ExtractedSelectionQuoteCandidate,
@@ -457,17 +458,22 @@ export function QuoteSelectionToolbar({
     refreshSelection,
   });
 
+  const { inModal } = useOverlayLayer();
+  const elevatedLayer = inModal || inMobileFullScreen;
   const showMobileDock = Boolean(
     enabled && isTouchOrMobileEnvironment(isAndroidContainer) && inMobileFullScreen && !mobileCandidate && collectedQuoteCount > 0,
   );
 
-  return (
+  if (!desktopBar && !mobileCandidate && !showMobileDock) return null;
+
+  const overlay = (
     <>
       {desktopBar ? (
         <DesktopSelectionToolbarView
           desktopBar={desktopBar}
           desktopClosing={desktopClosing}
           desktopToolbarRef={desktopToolbarRef}
+          elevatedLayer={elevatedLayer}
           onTransitionEnd={handleDesktopToolbarTransitionEnd}
           onQuote={applyCandidate}
           onCopy={raw => {
@@ -479,7 +485,7 @@ export function QuoteSelectionToolbar({
         />
       ) : null}
 
-      {/* D-Quote：手机端全宽吸底操作条（left-3 right-3），避免居中悬浮窄条遮挡底部模型按钮 */}
+      {/* D-Quote：手机端全宽吸底操作条（left-3 right-3），避免居中悬浮窄条遮挡底部模型按钮；处于 MobileScreen/Dialog 模态层内时提层高于 --z-modal(500/501) 防遮挡 */}
       {mobileCandidate ? (
         <div
           ref={mobileBarRef}
@@ -487,7 +493,8 @@ export function QuoteSelectionToolbar({
           aria-label="引用所选内容"
           data-role="quote-mobile-bar"
           className={cn(
-            "quote-mobile-bar fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 z-[345] flex items-center justify-center rounded-[12px] border border-line bg-control px-3 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none",
+            "quote-mobile-bar fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 flex items-center justify-center rounded-[12px] border border-line bg-control px-3 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none",
+            elevatedLayer ? "z-[calc(var(--z-modal,500)+35)]" : "z-[345]",
             mobileCandidate.inMobileFullScreen && "in-fullscreen-screen",
           )}
         >
@@ -511,7 +518,10 @@ export function QuoteSelectionToolbar({
       {showMobileDock ? (
         <div
           data-role="quote-mobile-dock"
-          className="quote-mobile-dock fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 z-[340] flex items-center justify-between gap-2.5 rounded-[12px] border border-line bg-control px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none"
+          className={cn(
+            "quote-mobile-dock fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 flex items-center justify-between gap-2.5 rounded-[12px] border border-line bg-control px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none",
+            elevatedLayer ? "z-[calc(var(--z-modal,500)+30)]" : "z-[340]",
+          )}
         >
           <span className="quote-mobile-dock-count font-medium text-fg">已引用 {collectedQuoteCount} 处</span>
           <button
@@ -532,6 +542,10 @@ export function QuoteSelectionToolbar({
       ) : null}
     </>
   );
+
+  // 阶段 3.7 [MUST-1]：.workspace-reader-view 启用 contain: strict 会形成 position: fixed 包含块，
+  // 浏览器环境统一经 createPortal(..., document.body) 挂出防侧边/子智能体划词条二次偏移与裁切；无 document.body 的假 DOM 单测安全回退原地渲染。
+  return typeof document !== "undefined" && document.body ? createPortal(overlay, document.body) : overlay;
 }
 
 export interface MessageQuotesBarProps {

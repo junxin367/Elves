@@ -36,6 +36,44 @@ export interface IncrementalShikiHighlightOptions {
   readonly knownUnchangedPrefixLines?: number;
 }
 
+export interface ShikiHighlightCacheBridge {
+  readonly peek: (cacheKey: string) => ShikiCodeHighlightState | null;
+  readonly store: (cacheKey: string, state: ShikiCodeHighlightState) => void;
+  readonly clear: () => void;
+  readonly tokenizeOffThread?: (
+    lines: readonly string[],
+    lang: string,
+    target: { readonly scopeKey: string; readonly targetId: string; readonly revision: string },
+    signal: AbortSignal,
+  ) => Promise<ShikiCodeHighlightState | null>;
+}
+
+let shikiHighlightCacheBridge: ShikiHighlightCacheBridge | null = null;
+let shikiHighlightCacheWarmupPromise: Promise<void> | null = null;
+
+function isDedicatedWorkerThread(): boolean {
+  const g = globalThis as { readonly WorkerGlobalScope?: unknown };
+  return (
+    typeof g.WorkerGlobalScope === "function" && typeof self !== "undefined" && self instanceof (g.WorkerGlobalScope as new (...args: unknown[]) => unknown)
+  );
+}
+
+export function registerShikiHighlightCacheBridge(bridge: ShikiHighlightCacheBridge): void {
+  shikiHighlightCacheBridge = bridge;
+}
+
+function ensureShikiHighlightCacheBridgeAsync(): Promise<void> | null {
+  if (shikiHighlightCacheBridge || isDedicatedWorkerThread()) return null;
+  if (!shikiHighlightCacheWarmupPromise) {
+    shikiHighlightCacheWarmupPromise = import("./shikiHighlightCache")
+      .then(() => undefined)
+      .catch(() => {
+        shikiHighlightCacheWarmupPromise = null;
+      });
+  }
+  return shikiHighlightCacheWarmupPromise;
+}
+
 // 明确排除纯文本与 Mermaid（Mermaid 块仍由 markdownRenderer.ts::renderDiagram 按需渲染图表，不走 Shiki 着色）。
 const NON_HIGHLIGHT_LANGUAGES = new Set(["", "plain", "plaintext", "text", "txt", "mermaid", "none", "nohighlight"]);
 
@@ -343,6 +381,7 @@ export async function ensureShikiLanguageLoaded(rawLanguage: string | null | und
 
   const task = (async () => {
     try {
+      const bridgeWarmup = ensureShikiHighlightCacheBridgeAsync();
       const highlighter = await getSharedShikiHighlighter();
       await ensureThemesLoaded(highlighter);
       if (!loadedLanguageSet.has(lang)) {
@@ -358,6 +397,7 @@ export async function ensureShikiLanguageLoaded(rawLanguage: string | null | und
         }
         loadedLanguageSet.add(lang);
       }
+      if (bridgeWarmup) await bridgeWarmup;
       return lang;
     } catch {
       failedLanguageSet.add(lang);
@@ -529,9 +569,28 @@ const FILE_HIGHLIGHT_LOOKAHEAD_LINES = 120;
 const FILE_HIGHLIGHT_STEP_LINES = 120;
 const FILE_HIGHLIGHT_MAX_LINES = 20_000;
 const FILE_HIGHLIGHT_MAX_LINE_LENGTH = 8_192;
+// 阶段 3.7 [MUST-3]：常规源码离线程单次完成整文件分词，既保证关签后任意 targetLine 首帧同步命中，又消除向下滚动 O(N²) 重复 Worker 分词。
+const FILE_HIGHLIGHT_FULL_WORKER_MAX_LINES = 4_000;
+const FILE_HIGHLIGHT_FULL_WORKER_MAX_CHARS = 128 * 1024;
 // 阶段 1（A1-2）：单块高亮预算控制在 8ms 内，防止与首次挂载/布局叠加形成 >50ms 长任务。
 const FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS = 8;
 const FILE_HIGHLIGHT_FRAME_BUDGET_MS = 8;
+
+function normalizeFileHighlightState(state: ShikiCodeHighlightState, totalFileLines: number): ShikiCodeHighlightState {
+  const isFullFile = totalFileLines > 0 && state.lines.length >= totalFileLines && state.highlightedCount >= totalFileLines;
+  return state.complete === isFullFile ? state : Object.freeze({ ...state, complete: isFullFile });
+}
+
+function buildWorkerHighlightLineSnapshot(input: FileCodeHighlightSyncInput, bufferedLines: readonly string[], targetLines: number): string[] {
+  const canFullWorker = input.lineCount <= FILE_HIGHLIGHT_FULL_WORKER_MAX_LINES && input.sourceText.length <= FILE_HIGHLIGHT_FULL_WORKER_MAX_CHARS;
+  const workerLines = canFullWorker ? Math.min(input.lineCount, FILE_HIGHLIGHT_MAX_LINES) : targetLines;
+  const snapshot = bufferedLines.slice(0, workerLines);
+  for (let i = snapshot.length; i < workerLines; i += 1) {
+    const rawLine = input.getLine(i);
+    snapshot.push(rawLine.length <= FILE_HIGHLIGHT_MAX_LINE_LENGTH ? rawLine : "");
+  }
+  return snapshot;
+}
 
 export function buildFileCodeHighlightKey(enabled: boolean, tabId: string, filePath: string, explicitLanguage: string | undefined, sourceText: string): string {
   if (!enabled) return "";
@@ -557,16 +616,32 @@ export function getHighlightedLineTokens(
  * - 超过单行保护长度的超长压缩行自动跳过着色，由视图校验 raw === lineText 安全降级为原文。
  */
 export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
+  void ensureShikiHighlightCacheBridgeAsync();
   let listener: ((snapshot: FileCodeHighlightSnapshot | null) => void) | null = null;
   let disposed = false;
   let activeSourceKey = "";
+  let activeCacheKey = "";
   let activeLang: string | null = null;
+  let activeFileLineCount = 0;
   let bufferedLines: string[] = [];
   let hlState: ShikiCodeHighlightState | null = null;
+  let fallbackPreservedLines: readonly ShikiTokenizedLine[] | null = null;
   let latestSnapshot: FileCodeHighlightSnapshot | null = null;
   let rafId: number | null = null;
   let chunkSeq = 0;
   let loadSeq = 0;
+  let workerAbort: AbortController | null = null;
+  let workerInFlightKey = "";
+  let workerInFlightLines = 0;
+
+  const cancelWorkerJob = () => {
+    if (workerAbort) {
+      workerAbort.abort();
+      workerAbort = null;
+    }
+    workerInFlightKey = "";
+    workerInFlightLines = 0;
+  };
 
   const cancelScheduledFrame = () => {
     chunkSeq++;
@@ -583,33 +658,59 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
 
   const resetState = () => {
     cancelScheduledFrame();
+    cancelWorkerJob();
     activeSourceKey = "";
+    activeCacheKey = "";
     activeLang = null;
+    activeFileLineCount = 0;
     bufferedLines = [];
     hlState = null;
+    fallbackPreservedLines = null;
     emit(null);
   };
 
-  const runChunk = (expectedKey: string, lang: string, expectedChunkSeq: number) => {
+  const runChunk = (expectedKey: string, expectedCacheKey: string, lang: string, expectedChunkSeq: number) => {
     if (disposed || !listener || expectedChunkSeq !== chunkSeq || activeSourceKey !== expectedKey || activeLang !== lang) return;
     const isInitialChunk = hlState === null;
-    const next = advanceIncrementalShikiHighlight(bufferedLines, lang, hlState, {
+    // 若先前由 highlight-worker 产出了无 grammarState 的缓存态，回退主线程补色时从头重建以保证跨行词法状态正确；
+    // 同时暂存旧已着色行供中间预算截断帧兜底展示，避免已上色前序行瞬间退回无色（灰白闪烁）。
+    const needsRebuildFromZero = Boolean(hlState && hlState.lines.length > 0 && !hlState.lines[hlState.lines.length - 1]?.stateOut);
+    if (needsRebuildFromZero && hlState) {
+      fallbackPreservedLines = hlState.lines;
+    }
+    const reusablePrev = needsRebuildFromZero ? null : hlState;
+    const next = advanceIncrementalShikiHighlight(bufferedLines, lang, reusablePrev, {
       budgetMs: isInitialChunk ? FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS : FILE_HIGHLIGHT_FRAME_BUDGET_MS,
-      knownUnchangedPrefixLines: hlState?.highlightedCount ?? 0,
+      knownUnchangedPrefixLines: reusablePrev?.highlightedCount ?? 0,
     });
     if (!next) return;
     if (next !== hlState) {
       hlState = next;
-      emit({ sourceKey: expectedKey, lang, lines: next.lines });
+      let emittedLines = next.lines;
+      if (fallbackPreservedLines && next.lines.length < fallbackPreservedLines.length) {
+        const merged = next.lines.slice();
+        for (let i = next.lines.length; i < fallbackPreservedLines.length && i < bufferedLines.length; i += 1) {
+          const prevLine = fallbackPreservedLines[i];
+          if (!prevLine || prevLine.raw !== bufferedLines[i]) break;
+          merged.push(prevLine);
+        }
+        emittedLines = merged;
+      } else if (next.complete || (fallbackPreservedLines && next.lines.length >= fallbackPreservedLines.length)) {
+        fallbackPreservedLines = null;
+      }
+      if (expectedCacheKey && next.highlightedCount > 0 && (!fallbackPreservedLines || next.lines.length >= fallbackPreservedLines.length)) {
+        shikiHighlightCacheBridge?.store(expectedCacheKey, normalizeFileHighlightState(next, activeFileLineCount));
+      }
+      emit({ sourceKey: expectedKey, lang, lines: emittedLines });
     }
     if (!next.complete) {
       if (typeof requestAnimationFrame === "function") {
         rafId = requestAnimationFrame(() => {
           rafId = null;
-          runChunk(expectedKey, lang, expectedChunkSeq);
+          runChunk(expectedKey, expectedCacheKey, lang, expectedChunkSeq);
         });
       } else {
-        queueMicrotask(() => runChunk(expectedKey, lang, expectedChunkSeq));
+        queueMicrotask(() => runChunk(expectedKey, expectedCacheKey, lang, expectedChunkSeq));
       }
     }
   };
@@ -621,6 +722,7 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
       if (latestSnapshot) nextListener(latestSnapshot);
       return () => {
         cancelScheduledFrame();
+        cancelWorkerJob();
         if (listener === nextListener) listener = null;
       };
     },
@@ -634,6 +736,7 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
       if (!input.visible || input.linesPending || input.lineCount <= 0) return;
 
       const sourceKey = `${input.tabId}\0${lang}\0${input.sourceText}`;
+      const cacheKey = `${lang}\0${input.sourceText}`;
       const rawTarget = Math.max(
         FILE_HIGHLIGHT_INITIAL_LINES,
         input.lastVisibleRowIndex + FILE_HIGHLIGHT_LOOKAHEAD_LINES,
@@ -642,18 +745,51 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
       const targetLines = Math.min(input.lineCount, FILE_HIGHLIGHT_MAX_LINES, Math.ceil(rawTarget / FILE_HIGHLIGHT_STEP_LINES) * FILE_HIGHLIGHT_STEP_LINES);
       if (targetLines <= 0) return;
 
-      if (activeSourceKey !== sourceKey) {
+      activeFileLineCount = input.lineCount;
+      const sourceChanged = activeSourceKey !== sourceKey;
+      if (sourceChanged) {
         cancelScheduledFrame();
+        cancelWorkerJob();
         activeSourceKey = sourceKey;
+        activeCacheKey = cacheKey;
         activeLang = lang;
         bufferedLines = [];
         hlState = null;
+        fallbackPreservedLines = null;
       }
       while (bufferedLines.length < targetLines) {
         const rawLine = input.getLine(bufferedLines.length);
         bufferedLines.push(rawLine.length <= FILE_HIGHLIGHT_MAX_LINE_LENGTH ? rawLine : "");
       }
-      if (hlState && hlState.lang === lang && hlState.highlightedCount >= bufferedLines.length && hlState.complete) {
+      if (sourceChanged) {
+        const cachedRaw = shikiHighlightCacheBridge?.peek(cacheKey) ?? null;
+        const cached = cachedRaw ? normalizeFileHighlightState(cachedRaw, input.lineCount) : null;
+        const firstMatches = bufferedLines.length === 0 || cached?.lines[0]?.raw === bufferedLines[0];
+        const checkEnd = cached ? Math.min(cached.lines.length, bufferedLines.length) - 1 : -1;
+        const endMatches = checkEnd < 0 || cached?.lines[checkEnd]?.raw === bufferedLines[checkEnd];
+        if (cached && cached.lang === lang && cached.highlightedCount > 0 && firstMatches && endMatches) {
+          let initial = cached;
+          const visibleNeed = Math.max(input.targetLine ?? 0, input.lastVisibleRowIndex + 1);
+          // 阶段 3.7 [MUST-3]：超大文件命中局部前缀缓存但目标行超出已覆盖范围时，语言已就绪且保留词法状态则在首块 8ms 预算内同步补齐。
+          if (initial.highlightedCount < visibleNeed && isShikiLanguageLoaded(lang) && initial.lines[initial.lines.length - 1]?.stateOut) {
+            const advanced = advanceIncrementalShikiHighlight(bufferedLines, lang, initial, {
+              budgetMs: FILE_HIGHLIGHT_FIRST_CHUNK_BUDGET_MS,
+              knownUnchangedPrefixLines: initial.highlightedCount,
+            });
+            if (advanced && advanced.highlightedCount > initial.highlightedCount) {
+              initial = normalizeFileHighlightState(advanced, input.lineCount);
+              shikiHighlightCacheBridge?.store(cacheKey, initial);
+            }
+          }
+          hlState = initial;
+          ensureHighlightAdoptedStyleSheet();
+          emit({ sourceKey, lang, lines: initial.lines });
+        }
+      }
+      if (hlState && hlState.lang === lang && hlState.highlightedCount >= bufferedLines.length) {
+        return;
+      }
+      if (workerAbort && workerInFlightKey === sourceKey && workerInFlightLines >= bufferedLines.length) {
         return;
       }
 
@@ -665,26 +801,95 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
           // 阶段 1（A1-2）：将首块高亮错开至挂载后的下一帧执行，避免与文件视图首次挂载和虚拟列表测量挤在同一帧产生 >50ms 停顿。
           rafId = requestAnimationFrame(() => {
             rafId = null;
-            runChunk(sourceKey, targetLang, expectedSeq);
+            runChunk(sourceKey, activeCacheKey, targetLang, expectedSeq);
           });
         } else {
-          runChunk(sourceKey, targetLang, expectedSeq);
+          runChunk(sourceKey, activeCacheKey, targetLang, expectedSeq);
         }
       };
-      if (isShikiLanguageLoaded(lang)) {
-        scheduleStart(lang);
-        return;
+
+      const startMainThreadFallback = () => {
+        if (disposed || !listener || activeSourceKey !== sourceKey) return;
+        if (isShikiLanguageLoaded(lang)) {
+          scheduleStart(lang);
+          return;
+        }
+        const token = ++loadSeq;
+        void ensureShikiLanguageLoaded(lang).then(loaded => {
+          if (disposed || !listener || token !== loadSeq || !loaded || activeSourceKey !== sourceKey) return;
+          scheduleStart(loaded);
+        });
+      };
+
+      // 阶段 3.7：冷代码文件在浏览器环境优先经 highlight-worker 离主线程完成 Shiki 语法编译与分词，避免首次主线程正则编译阻塞 80~110ms。
+      const dispatchOffThread = () => {
+        loadSeq += 1;
+        const tokenizeOffThread = shikiHighlightCacheBridge?.tokenizeOffThread;
+        if (!tokenizeOffThread || typeof Worker !== "function") {
+          startMainThreadFallback();
+          return;
+        }
+        cancelWorkerJob();
+        const controller = new AbortController();
+        const linesSnapshot = buildWorkerHighlightLineSnapshot(input, bufferedLines, targetLines);
+        workerAbort = controller;
+        workerInFlightKey = sourceKey;
+        workerInFlightLines = linesSnapshot.length;
+        const targetRevision = `${lang}:${linesSnapshot.length}:${input.sourceText.length}`;
+        void tokenizeOffThread(
+          linesSnapshot,
+          lang,
+          { scopeKey: "file-code", targetId: input.tabId || input.filePath, revision: targetRevision },
+          controller.signal,
+        ).then(result => {
+          if (workerAbort === controller) {
+            workerAbort = null;
+            workerInFlightKey = "";
+            workerInFlightLines = 0;
+          }
+          if (disposed || !listener || controller.signal.aborted || activeSourceKey !== sourceKey) return;
+          if (result && result.highlightedCount > 0) {
+            const normalized = normalizeFileHighlightState(result, input.lineCount);
+            hlState = normalized;
+            fallbackPreservedLines = null;
+            ensureHighlightAdoptedStyleSheet();
+            if (activeCacheKey) shikiHighlightCacheBridge?.store(activeCacheKey, normalized);
+            emit({ sourceKey, lang, lines: normalized.lines });
+            return;
+          }
+          startMainThreadFallback();
+        });
+      };
+
+      if (typeof Worker === "function" && !isDedicatedWorkerThread()) {
+        if (shikiHighlightCacheBridge?.tokenizeOffThread) {
+          dispatchOffThread();
+          return;
+        }
+        const warmup = ensureShikiHighlightCacheBridgeAsync();
+        if (warmup) {
+          const token = ++loadSeq;
+          void warmup.then(() => {
+            if (disposed || !listener || token !== loadSeq || activeSourceKey !== sourceKey) return;
+            const cachedAfterWarmup = shikiHighlightCacheBridge?.peek(cacheKey) ?? null;
+            if (cachedAfterWarmup && cachedAfterWarmup.lang === lang && cachedAfterWarmup.highlightedCount >= bufferedLines.length) {
+              hlState = cachedAfterWarmup;
+              emit({ sourceKey, lang, lines: cachedAfterWarmup.lines });
+              return;
+            }
+            dispatchOffThread();
+          });
+          return;
+        }
       }
 
-      const token = ++loadSeq;
-      void ensureShikiLanguageLoaded(lang).then(loaded => {
-        if (disposed || !listener || token !== loadSeq || !loaded || activeSourceKey !== sourceKey) return;
-        scheduleStart(loaded);
-      });
+      startMainThreadFallback();
     },
     dispose: () => {
       disposed = true;
       cancelScheduledFrame();
+      cancelWorkerJob();
+      activeCacheKey = "";
       listener = null;
       bufferedLines = [];
       hlState = null;
@@ -697,6 +902,7 @@ export function createFileCodeHighlightDriver(): FileCodeHighlightDriver {
  * 仅用于自动化测试重置共享单例状态，验证无代码块会话首屏零语言下载。
  */
 export function resetSharedShikiHighlighterForTests(): void {
+  shikiHighlightCacheBridge?.clear();
   if (sharedHighlighter) {
     try {
       sharedHighlighter.dispose();

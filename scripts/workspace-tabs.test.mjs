@@ -109,6 +109,8 @@ import {
 } from "@/workspace/reader/index";
 import * as localFileMenuMod from "@/workspace/localFileMenuController";
 import * as readerFileContextMenuMod from "@/workspace/reader/ReaderFileContextMenu";
+import { QuoteSelectionToolbar } from "@/workspace/conversation/QuoteSelectionToolbar";
+import { handleOverlayEscape } from "@/protocol/core/overlay-coordinator";
 import {
   PREVIEW_APPEARANCE_KEY,
   PREVIEW_COLOR_TOKENS,
@@ -122,13 +124,20 @@ import {
 function ProbeSessionPane({
   ctx,
   kind,
+  isAndroid = false,
+  inMobileFullScreen = false,
+  collectedQuoteCount = 0,
   onEvent,
 }: {
   ctx: ReaderSessionSlotContext;
   kind: "side" | "subagent";
+  isAndroid?: boolean;
+  inMobileFullScreen?: boolean;
+  collectedQuoteCount?: number;
   onEvent: (ev: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const paneRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
@@ -145,7 +154,7 @@ function ProbeSessionPane({
   }, [ctx.scopeKey, ctx.threadId, ctx.visible, kind]);
 
   return (
-    <div data-probe-pane={kind} data-probe-thread={ctx.threadId} data-probe-visible={String(ctx.visible)}>
+    <div ref={paneRef} data-probe-pane={kind} data-probe-thread={ctx.threadId} data-probe-visible={String(ctx.visible)}>
       <div style={{ display: "flex", gap: 6, padding: 6 }}>
         <textarea
           data-probe-draft={ctx.threadId}
@@ -168,6 +177,20 @@ function ProbeSessionPane({
           打开跨项目文件
         </button>
       </div>
+      <div className="msg-body" data-probe-quote-text={ctx.threadId} style={{ padding: "8px 12px" }}>
+        侧边会话可划词验证片段-{ctx.threadId}
+      </div>
+      <QuoteSelectionToolbar
+        containerRef={paneRef}
+        sessionKey={ctx.threadId}
+        enabled={ctx.visible}
+        isAndroidContainer={isAndroid}
+        inMobileFullScreen={inMobileFullScreen}
+        collectedQuoteCount={collectedQuoteCount}
+        onQuoteSelection={payload => {
+          onEventRef.current({ type: "quote", kind, threadId: ctx.threadId, text: payload.text });
+        }}
+      />
       <div
         ref={scrollRef}
         data-probe-scroll={ctx.threadId}
@@ -299,6 +322,7 @@ function WorkspaceTabsFixtureApp() {
         logsRef.current.createSideCalls = 0;
       },
       closeActiveMediaPreviews,
+      handleOverlayEscape,
       computeSideMenuBounds,
       resolveVisibleBackgroundTasks,
       localFileMenuMod,
@@ -364,6 +388,10 @@ function WorkspaceTabsFixtureApp() {
           isMobile={isMobile}
           isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroid}
+          collectedQuoteCount={isMobile && isAndroid ? 2 : 0}
+          onQuoteSelection={payload => {
+            logsRef.current.paneEvents.push({ type: "reader-quote", text: payload.text });
+          }}
           maxAvailableWidth={maxAvailableWidth}
           sideMenuConnected={connected}
           sideMenuReadOnly={readOnly}
@@ -408,7 +436,14 @@ function WorkspaceTabsFixtureApp() {
             };
           }}
           renderSideSession={ctx => (
-            <ProbeSessionPane ctx={ctx} kind="side" onEvent={ev => logsRef.current.paneEvents.push(ev)} />
+            <ProbeSessionPane
+              ctx={ctx}
+              kind="side"
+              isAndroid={isAndroid}
+              inMobileFullScreen={isMobile}
+              collectedQuoteCount={isMobile && isAndroid ? 2 : 0}
+              onEvent={ev => logsRef.current.paneEvents.push(ev)}
+            />
           )}
           renderSubagent={ctx => (
             <ProbeSessionPane ctx={ctx} kind="subagent" onEvent={ev => logsRef.current.paneEvents.push(ev)} />
@@ -2127,9 +2162,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const tDiff = fx.store.getState().openTab({ kind: "diff", path: "src/app.ts", section: "unstaged", repository: "" }, "thread:keep-a");
       await new Promise(r => setTimeout(r, 100));
 
-      // 断言 4 个普通标签均在保活层中挂载，非激活项隐藏而非卸载
+      // 断言 4 个普通标签均在保活层中挂载，非激活项真 display:none 隐藏而非卸载
       const keepAliveNodesA = [...document.querySelectorAll('[data-tab-keepalive-scope="thread:keep-a"]')];
-      const filesKeepWrapperHiddenWhenInactive = document.querySelector(\`[data-tab-keepalive-tab="\${tFiles.tab.id}"]\`)?.hidden ?? null;
+      const filesKeepWrapper = document.querySelector(\`[data-tab-keepalive-tab="\${tFiles.tab.id}"]\`);
+      const filesKeepWrapperHiddenWhenInactive = filesKeepWrapper?.hidden ?? null;
+      const filesKeepWrapperDisplayWhenInactive = filesKeepWrapper ? getComputedStyle(filesKeepWrapper).display : null;
       const loadsBeforeRoundTrip = fx.getLogs().loadCalls.length;
 
       // 折叠面板 -> 切会话 thread:keep-b -> 再切回 thread:keep-a 并展开 -> 切回 files 标签
@@ -2159,6 +2196,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       return {
         keepAliveCountA: keepAliveNodesA.length,
         filesKeepWrapperHiddenWhenInactive,
+        filesKeepWrapperDisplayWhenInactive,
         sameDomNode,
         restoredDomScrollTop,
         loadsForScopeABeforeRoundTrip,
@@ -2170,6 +2208,7 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
 
     assert.equal(res.keepAliveCountA, 4, "4 个普通标签（files/file/changes/diff）必须全部留在桌面保活层");
     assert.equal(res.filesKeepWrapperHiddenWhenInactive, true, "切走后原普通标签须隐藏保活而不卸载");
+    assert.equal(res.filesKeepWrapperDisplayWhenInactive, "none", "阶段 3.7（3.7-4）：非激活保活标签计算样式必须为 display:none 彻底退出布局树");
     assert.equal(res.sameDomNode, true, "折叠面板并跨会话切回后必须复用原 DOM 节点不卸载重建");
     assert.equal(res.restoredDomScrollTop, 125, "切回后实际滚动容器 scrollTop 必须精准恢复为 125");
     assert.equal(res.loadsForScopeAAfterRoundTrip, res.loadsForScopeABeforeRoundTrip, "重新展开与切回不得重新初始化读取");
@@ -3524,6 +3563,138 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.match(rootSrc, /createBackgroundTaskWatcher\(/, "WorkspaceRootApp 必须挂载 createBackgroundTaskWatcher");
     assert.match(rootSrc, /subscribeReaderEvent\(/, "WorkspaceRootApp 必须订阅 reader.subscribeReaderEvent 驱动 watcher.observe");
     assert.doesNotMatch(rootSrc, /tasks\.length > 0 \? tasks : related\.backgroundTasks/, "明确空列表必须覆盖旧后台任务摘要，不得回退 related.backgroundTasks");
+  });
+
+  test("阶段 3.7 [MUST-1]：桌面 [contain:strict] 右侧侧边会话内划词浮层经 Portal 挂至 document.body，视口坐标不叠加 readerViewLeft 且 Esc 单层关闭", async () => {
+    await resetBrowserFixture();
+    await sharedCdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    try {
+      const res = await evalPage(`(async () => {
+        const fx = window.__readerFixture;
+        fx.setIsMobile(false);
+        fx.store.getState().setActiveSessionScope("thread:main-portal");
+        fx.store.getState().openTab({ kind: "side", threadId: "side-portal-1", title: "侧边划词" }, "thread:main-portal");
+        const deadline = Date.now() + 4000;
+        let textEl = null;
+        while (Date.now() < deadline) {
+          textEl = document.querySelector('[data-probe-quote-text="side-portal-1"]');
+          if (textEl && textEl.getBoundingClientRect().left > 800) break;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        if (!textEl) return { error: "未挂载侧边划词节点" };
+        const readerView = document.querySelector(".workspace-reader-view");
+        const readerRect = readerView ? readerView.getBoundingClientRect() : { left: 0 };
+        const readerContain = readerView ? getComputedStyle(readerView).contain : "";
+        const selectAndOpen = async () => {
+          const range = document.createRange();
+          range.selectNodeContents(textEl);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          textEl.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerType: "mouse", button: 0 }));
+          const dl = Date.now() + 2000;
+          while (Date.now() < dl) {
+            const tb = document.querySelector('[data-role="quote-selection-toolbar"]');
+            if (tb) return { tb, rangeRect: range.getBoundingClientRect() };
+            await new Promise(r => setTimeout(r, 20));
+          }
+          return { tb: null, rangeRect: range.getBoundingClientRect() };
+        };
+        const first = await selectAndOpen();
+        if (!first.tb) return { error: "首次划词未弹出 quote-selection-toolbar" };
+        const tbRect = first.tb.getBoundingClientRect();
+        const inBody = first.tb.parentElement === document.body;
+        const tbPosition = getComputedStyle(first.tb).position;
+        // 点击引用按钮验证 onQuoteSelection 正常送达并收起浮层
+        const quoteBtn = first.tb.querySelector('[data-role="quote-selection-quote-btn"]');
+        quoteBtn?.click();
+        await new Promise(r => setTimeout(r, 80));
+        const quoteEventCount = fx.getLogs().paneEvents.filter(e => e.type === "quote" && e.threadId === "side-portal-1").length;
+        // 再次划词并按 Escape 验证 overlay-coordinator 单层关闭
+        const second = await selectAndOpen();
+        const reopened = Boolean(second.tb);
+        const escConsumed = typeof fx.handleOverlayEscape === "function" ? fx.handleOverlayEscape("escape") : false;
+        await new Promise(r => setTimeout(r, 200));
+        const closedAfterEsc = !document.querySelector('[data-role="quote-selection-toolbar"]');
+        return {
+          error: null,
+          readerLeft: Math.round(readerRect.left),
+          readerContain,
+          inBody,
+          tbPosition,
+          tbLeft: Math.round(tbRect.left),
+          tbRight: Math.round(tbRect.right),
+          rangeLeft: Math.round(first.rangeRect.left),
+          innerWidth: window.innerWidth,
+          quoteEventCount,
+          reopened,
+          escConsumed,
+          closedAfterEsc,
+        };
+      })()`);
+      assert.equal(res.error, null, res.error ?? "");
+      assert.ok(res.readerLeft >= 900, `右侧阅读器必须位于右侧（实际 readerLeft=${res.readerLeft}）`);
+      assert.match(res.readerContain, /strict|layout/, `阅读器应保持 contain 隔离（实际=${res.readerContain}）`);
+      assert.equal(res.inBody, true, "QuoteSelectionToolbar 桌面浮层必须经 createPortal 挂载到 document.body");
+      assert.equal(res.tbPosition, "fixed");
+      assert.ok(
+        res.tbLeft >= 0 && res.tbRight <= res.innerWidth,
+        `浮层必须位于视口内且不被 readerViewLeft 二次偏移（tbLeft=${res.tbLeft}, tbRight=${res.tbRight}, vw=${res.innerWidth}, readerLeft=${res.readerLeft}）`,
+      );
+      assert.ok(
+        Math.abs(res.tbLeft - res.rangeLeft) < 260,
+        `浮层 left 须对齐选区视口坐标而非叠加 readerViewLeft（tbLeft=${res.tbLeft}, rangeLeft=${res.rangeLeft}, readerLeft=${res.readerLeft}）`,
+      );
+      assert.equal(res.quoteEventCount, 1, "点击引用按钮必须正常回调 onQuoteSelection");
+      assert.equal(res.reopened, true);
+      assert.equal(res.escConsumed, true, "overlay-coordinator 必须接管 Escape 单层关闭");
+      assert.equal(res.closedAfterEsc, true, "按 Escape 后划词浮层必须彻底关闭");
+
+      // 回归反证 R-01：手机全屏 MobileReaderOverlay（MobileScreen z-500/501 + OverlayLayerProvider inModal）内，
+      // Portal 至 document.body 的 quote-mobile-dock 不得被 MobileScreen 遮挡（elementFromPoint 必须真实命中 dock）
+      await resetBrowserFixture();
+      await sharedCdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+      const mobileOverlayRes = await evalPage(`(async () => {
+        const fx = window.__readerFixture;
+        fx.setIsMobile(true);
+        fx.setIsAndroid(true);
+        await new Promise(r => setTimeout(r, 30));
+        fx.store.getState().setActiveSessionScope("thread:mobile-portal");
+        fx.store.getState().openTab({ kind: "file", path: "docs/mobile.md" }, "thread:mobile-portal");
+        const dl = Date.now() + 4000;
+        let dock = null;
+        while (Date.now() < dl) {
+          dock = document.querySelector('[data-role="quote-mobile-dock"]');
+          if (dock && dock.getBoundingClientRect().height > 0) break;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        if (!dock) return { error: "未挂载 quote-mobile-dock" };
+        const screen = document.querySelector('[role="dialog"], .mobile-screen, [data-mobile-screen]') || dock.previousElementSibling;
+        const rect = dock.getBoundingClientRect();
+        const hitEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return {
+          error: null,
+          inBody: dock.parentElement === document.body,
+          dockZ: Number(getComputedStyle(dock).zIndex) || 0,
+          screenZ: screen ? Number(getComputedStyle(screen).zIndex) || 0 : 0,
+          hitInsideDock: Boolean(hitEl && dock.contains(hitEl)),
+          hitRole: hitEl?.getAttribute?.("data-role") || hitEl?.className || "",
+        };
+      })()`);
+      assert.equal(mobileOverlayRes.error, null, mobileOverlayRes.error ?? "");
+      assert.equal(mobileOverlayRes.inBody, true);
+      assert.ok(
+        mobileOverlayRes.dockZ > 501,
+        `[R-01] 手机全屏 MobileScreen 内 Portal 浮层 z-index 必须高于二级页 501（实际 dockZ=${mobileOverlayRes.dockZ}, screenZ=${mobileOverlayRes.screenZ}）`,
+      );
+      assert.equal(
+        mobileOverlayRes.hitInsideDock,
+        true,
+        `[R-01] elementFromPoint 必须直接命中 quote-mobile-dock 而非被 MobileScreen 遮挡（实际命中=${mobileOverlayRes.hitRole}）`,
+      );
+    } finally {
+      await sharedCdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    }
   });
 });
 
@@ -7487,5 +7658,250 @@ describe("LPK-reader-p1-07: 任务身份守卫、标签右键菜单、并发无�
     handlers.onOpenFileMention("cross-secret.txt", { isDir: false, projectId: "lpv-proj-other" });
     handlers.onOpenFileMention("dir-entry", { isDir: true, projectId: "lpv-proj-other" });
     assert.deepEqual(calls, [{ filePath: "cross-secret.txt", line: null, sourceProjectId: "lpv-proj-other" }]);
+  });
+
+  test("阶段 3.7（A-06）：pulseEnteringAttribute 首次触发零强制回流，仅进行中重播触发回流", () => {
+    const prevWin = globalThis.window;
+    const prevGcs = globalThis.getComputedStyle;
+    const attrs = new Map();
+    const listeners = new Map();
+    let reflowCount = 0;
+    globalThis.window = {
+      matchMedia: () => ({ matches: false }),
+      getComputedStyle: () => ({ animationName: "workspace-reader-view-in", animationDuration: "140ms" }),
+    };
+    globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+    try {
+      const fakeEl = {
+        hasAttribute: k => attrs.has(k),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: k => attrs.delete(k),
+        getBoundingClientRect: () => {
+          reflowCount += 1;
+          return { width: 100, height: 100 };
+        },
+        addEventListener: (t, fn) => listeners.set(t, fn),
+        removeEventListener: t => listeners.delete(t),
+      };
+      motionMod.pulseEnteringAttribute(fakeEl, 180);
+      assert.equal(attrs.get("data-entering"), "true", "首次触发应写入 data-entering 属性启动动画");
+      assert.equal(reflowCount, 0, "元素当前无 data-entering 属性时严禁调用 getBoundingClientRect 强制整页同步回流");
+      motionMod.pulseEnteringAttribute(fakeEl, 180);
+      assert.equal(reflowCount, 1, "同一元素动画尚未结束再次触发重播时才应强制回流重启关键帧");
+      listeners.get("animationend")?.({ target: fakeEl });
+      assert.equal(attrs.has("data-entering"), false, "动画结束后应清理 data-entering 属性");
+      motionMod.pulseEnteringAttribute(fakeEl, 180);
+      assert.equal(reflowCount, 1, "上次动画已正常结束清理后再触发不得再次强制回流");
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevGcs === undefined) delete globalThis.getComputedStyle;
+      else globalThis.getComputedStyle = prevGcs;
+    }
+  });
+
+  test("阶段 3.7（A-06）：selectMobileReaderOpenForMenuCover 桌面端恒返 false 零订阅推栏开关，移动端/Android 如实返回", async () => {
+    const ssr = await getSsr();
+    const rootMod = await ssr.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+    assert.equal(typeof rootMod.selectMobileReaderOpenForMenuCover, "function", "WorkspaceRootApp 须导出 selectMobileReaderOpenForMenuCover");
+    const openState = { sessions: { "thread:1": { open: true } } };
+    const closedState = { sessions: { "thread:1": { open: false } } };
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(openState, "thread:1", false, false), false, "桌面端不得响应 readerOpen=true 触发根组件重渲染");
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(closedState, "thread:1", false, false), false, "桌面端关闭态同样恒返 false");
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(openState, "thread:1", true, false), true, "移动端须如实反映 readerOpen=true");
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(closedState, "thread:1", true, false), false, "移动端须如实反映 readerOpen=false");
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(openState, "thread:1", false, true), true, "Android 容器须如实反映 readerOpen=true");
+    assert.equal(rootMod.selectMobileReaderOpenForMenuCover(openState, null, true, true), false, "无 activeScopeKey 时返 false");
+  });
+
+  test("阶段 3.7（空载热点 #1）：WorkspaceApp 外壳零订阅桌面推栏开关/调宽/过渡态，且叶子同步器精准驱动 .workspace DOM 与显隐按钮", async () => {
+    const appSrc = await readFile(path.join(WORKSPACE_SRC_ROOT, "workspace", "WorkspaceApp.tsx"), "utf8");
+    const appBody = appSrc.slice(appSrc.indexOf("export function WorkspaceApp("));
+    assert.equal(
+      /useState<PanelPushControllerState>/.test(appBody),
+      false,
+      "WorkspaceApp 外壳严禁直接 useState 订阅 panelPushController 全量状态导致每次推栏整壳重渲染 465+ 组件",
+    );
+    assert.equal(/const rawReaderWidth\s*=\s*readerStoreHook\(/.test(appBody), false, "WorkspaceApp 外壳严禁直接订阅 rawReaderWidth");
+    assert.equal(
+      /const readerOpen\s*=\s*readerStoreHook\(/.test(appBody),
+      false,
+      "WorkspaceApp 外壳严禁直接订阅全端 readerOpen，须下沉至移动端菜单门控与叶子开关组件",
+    );
+
+    const ssr = await getSsr();
+    const bridgeMod = await ssr.ssrLoadModule("/src/workspace/WorkspaceReaderStageBridge.tsx");
+    const { selectWorkspaceAppMobileReaderOpen, selectSuspendedSubagentsTab, computeWorkspaceStageMotionAttrs, applyWorkspaceStageMotionDom } = bridgeMod;
+
+    // 1) 选择器门控：桌面端与非子智能体整页恒返 false
+    const storeState = {
+      preferredWidth: 520,
+      sessions: {
+        "thread:1": { open: true, width: 610, tabs: [{ id: "t1", kind: "subagents" }] },
+      },
+    };
+    assert.equal(selectWorkspaceAppMobileReaderOpen(storeState, "thread:1", false), false, "桌面端不得订阅 readerOpen");
+    assert.equal(selectWorkspaceAppMobileReaderOpen(storeState, "thread:1", true), true, "移动端菜单遮罩须如实反映 readerOpen");
+    assert.equal(selectSuspendedSubagentsTab(storeState, "thread:1", undefined), false, "主会话无 relatedHeader 时恒返 false");
+    assert.equal(selectSuspendedSubagentsTab(storeState, "thread:1", "side"), false, "侧边关联整页恒返 false");
+    assert.equal(selectSuspendedSubagentsTab(storeState, "thread:1", "subagent"), true, "子智能体整页须如实检测挂起子智能体列表");
+
+    // 2) DOM 同步器：零 React 重渲染直接驱动 .workspace 类名、属性与 --workspace-reader-width
+    const controller = panelPushMod.createPanelPushController({
+      initialLeftOpen: true,
+      initialRightOpen: false,
+      initialRightWidthPx: 480,
+      prefersReducedMotion: () => false,
+    });
+    const classSet = new Set(["workspace", "workspace-desktop-grid"]);
+    const attrMap = new Map();
+    const styleMap = new Map();
+    const fakeStageEl = {
+      classList: {
+        toggle: (cls, force) => {
+          if (force) classSet.add(cls);
+          else classSet.delete(cls);
+        },
+        contains: cls => classSet.has(cls),
+      },
+      getAttribute: k => attrMap.get(k) ?? null,
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      style: {
+        getPropertyValue: k => styleMap.get(k) ?? "",
+        setProperty: (k, v) => styleMap.set(k, String(v)),
+        removeProperty: k => styleMap.delete(k),
+      },
+    };
+
+    const snapEntering = controller.transition({ side: "right", open: true, widthPx: 610, reason: "toggle", twoPhase: true });
+    assert.equal(snapEntering.isPreparing, true);
+    const attrsPreparing = computeWorkspaceStageMotionAttrs({
+      readerState: storeState,
+      pushState: controller.getState(),
+      activeScopeKey: "thread:1",
+      isReaderScopeSwitching: false,
+      isDesktopGrid: true,
+      isDesktopReaderMode: true,
+      isSessionWindow: false,
+      maxAvailableWidth: 960,
+      resizing: false,
+    });
+    applyWorkspaceStageMotionDom(fakeStageEl, attrsPreparing);
+    assert.equal(classSet.has("workspace-reader-entering"), true);
+    assert.equal(classSet.has("workspace-reader-open"), false, "twoPhase 首帧准备态须保持 0px 起点");
+    assert.equal(attrMap.get("data-reader-open"), "true");
+    assert.equal(styleMap.get("--workspace-reader-width"), "610px");
+
+    controller.commitTransitionFrame("right", snapEntering.anchorToken);
+    applyWorkspaceStageMotionDom(
+      fakeStageEl,
+      computeWorkspaceStageMotionAttrs({
+        readerState: storeState,
+        pushState: controller.getState(),
+        activeScopeKey: "thread:1",
+        isReaderScopeSwitching: false,
+        isDesktopGrid: true,
+        isDesktopReaderMode: true,
+        isSessionWindow: false,
+        maxAvailableWidth: 960,
+        resizing: false,
+      }),
+    );
+    assert.equal(classSet.has("workspace-reader-open"), true, "commitTransitionFrame 后必须加上 workspace-reader-open 驱动 220ms 推栏");
+    assert.equal(classSet.has("workspace-reader-entering"), true);
+
+    controller.completeTransition("right", snapEntering.anchorToken);
+    const closing = controller.transition({ side: "right", open: false, widthPx: 610, reason: "toggle", twoPhase: false });
+    applyWorkspaceStageMotionDom(
+      fakeStageEl,
+      computeWorkspaceStageMotionAttrs({
+        readerState: { ...storeState, sessions: { "thread:1": { open: false, width: 610, tabs: [] } } },
+        pushState: controller.getState(),
+        activeScopeKey: "thread:1",
+        isReaderScopeSwitching: false,
+        isDesktopGrid: true,
+        isDesktopReaderMode: true,
+        isSessionWindow: false,
+        maxAvailableWidth: 960,
+        resizing: true,
+      }),
+    );
+    assert.equal(classSet.has("workspace-reader-closing"), true, "收起须写入 workspace-reader-closing 驱动 165ms 退场");
+    assert.equal(classSet.has("workspace-reader-open"), false);
+    assert.equal(attrMap.get("data-reader-open"), "false");
+    assert.equal(attrMap.get("data-reader-resizing"), "true");
+    controller.completeTransition("right", closing.anchorToken);
+    controller.dispose();
+  });
+
+  test("阶段 3.7（#311 回归）：生产打包产物真实浏览器首屏与多轮推栏开关零 ErrorBoundary、零 React error #311", async () => {
+    const exe = await findHeadlessBrowserExecutable();
+    assert.ok(exe, "缺少无头浏览器，无法执行生产产物多轮渲染回归校验");
+    const { openIsolatedCdpPage } = await import("./harness-browser-cdp.mjs");
+    const { startMockHarnessServer } = await import("./parity/mock-harness-server.mjs");
+    const mock = await startMockHarnessServer({ assetRoot: path.join(REPO_ROOT, "assets/harness") });
+    let browser = null;
+    let session = null;
+    try {
+      browser = await launchHeadlessBrowserProcess({
+        executablePath: exe,
+        prefix: "elves-r311-reg-",
+        windowSize: "1440,900",
+      });
+      session = await openIsolatedCdpPage(browser, { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      const { cdp } = session;
+      await cdp.send("Runtime.enable");
+      const consoleErrors = [];
+      const runtimeExceptions = [];
+      cdp.on("Runtime.consoleAPICalled", ev => {
+        if (ev.type === "error") {
+          consoleErrors.push(ev.args.map(a => a.value ?? a.description ?? "").join(" "));
+        }
+      });
+      cdp.on("Runtime.exceptionThrown", ev => {
+        runtimeExceptions.push(ev.exceptionDetails?.exception?.description || ev.exceptionDetails?.text || "unknown");
+      });
+
+      await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=th-conv-rich`);
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('.conversation-pane[data-thread-id="th-conv-rich"]') || document.querySelector('[data-slot="workspace-error-boundary-fallback"]'))`,
+        { timeoutMs: 12000, intervalMs: 50 },
+      );
+
+      const initialBoundaryText = await cdp.eval(`document.querySelector('[data-slot="workspace-error-boundary-fallback"]')?.innerText || ""`);
+      assert.equal(initialBoundaryText, "", `生产打包产物首屏不得触发 ErrorBoundary 崩溃（实际：${initialBoundaryText.slice(0, 200)}）`);
+      assert.equal(
+        consoleErrors.some(msg => msg.includes("Minified React error #311") || msg.includes("ErrorBoundary")),
+        false,
+        `生产打包产物首屏不得抛出 React #311 或 ErrorBoundary 错误：${consoleErrors.join(" | ")}`,
+      );
+      assert.deepEqual(runtimeExceptions, [], `首屏不得出现未捕获异常：${runtimeExceptions.join(" | ")}`);
+
+      // 多轮点击阅读器开关触发 ConnectedHeaderSessionToolsTrigger / ConnectedPinnedReaderToggle 编译后重复渲染
+      for (let round = 0; round < 3; round += 1) {
+        const clicked = await cdp.eval(`(() => {
+          const btn = document.querySelector('button[data-action="toggle-reader"]');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`);
+        assert.equal(clicked, true, `第 ${round + 1} 轮应找到并点击阅读器显隐开关`);
+        await new Promise(resolve => setTimeout(resolve, 260));
+      }
+
+      const afterToggleBoundary = await cdp.eval(`document.querySelector('[data-slot="workspace-error-boundary-fallback"]')?.innerText || ""`);
+      assert.equal(afterToggleBoundary, "", `多轮推栏开关后不得触发 ErrorBoundary 崩溃（实际：${afterToggleBoundary.slice(0, 200)}）`);
+      assert.equal(
+        consoleErrors.some(msg => msg.includes("Minified React error #311") || msg.includes("ErrorBoundary")),
+        false,
+        `多轮推栏开关后不得抛出 React #311 或 ErrorBoundary 错误：${consoleErrors.join(" | ")}`,
+      );
+      assert.deepEqual(runtimeExceptions, [], `多轮推栏开关后不得出现未捕获异常：${runtimeExceptions.join(" | ")}`);
+    } finally {
+      await session?.close().catch(() => {});
+      await browser?.close().catch(() => {});
+      await mock.close().catch(() => {});
+    }
   });
 });

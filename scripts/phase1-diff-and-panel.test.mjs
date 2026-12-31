@@ -1046,6 +1046,45 @@ const { createReaderController } = readerControllerMod;
 const { sidebarReadRefreshSuppressions } = sidebarListStateMod;
 const READER_SRC_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader");
 
+function createMiniHookBindings() {
+  const stateSlots = [];
+  const refSlots = [];
+  const memoSlots = [];
+  let sIdx = 0;
+  let rIdx = 0;
+  let mIdx = 0;
+  return {
+    resetIndices() {
+      sIdx = 0;
+      rIdx = 0;
+      mIdx = 0;
+    },
+    hooks: {
+      __el: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+      __Fr: Symbol("Fr"),
+      useState: init => {
+        const i = sIdx++;
+        if (!(i in stateSlots)) stateSlots[i] = typeof init === "function" ? init() : init;
+        return [stateSlots[i], v => (stateSlots[i] = typeof v === "function" ? v(stateSlots[i]) : v)];
+      },
+      useRef: init => {
+        const i = rIdx++;
+        if (!(i in refSlots)) refSlots[i] = { current: init };
+        return refSlots[i];
+      },
+      useCallback: fn => fn,
+      useMemo: (fn, deps) => {
+        const i = mIdx++;
+        const prev = memoSlots[i];
+        if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+          memoSlots[i] = { deps: deps ? [...deps] : [], value: fn() };
+        }
+        return memoSlots[i].value;
+      },
+    },
+  };
+}
+
 async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
   const { transformWithOxc } = await import("vite");
   const compileTsxBody = async targetFileName => {
@@ -1062,35 +1101,10 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
       : fileName === "RichFilePreviewers.tsx"
         ? `${await compileTsxBody("spreadsheetLayout.ts")}\n${await compileTsxBody(fileName)}`
         : await compileTsxBody(fileName);
-  const stateSlots = [];
-  const refSlots = [];
-  const memoSlots = [];
-  let sIdx = 0;
-  let rIdx = 0;
-  let mIdx = 0;
+  const hookRuntime = createMiniHookBindings();
   const tag = name => Object.assign(props => ({ type: name, props }), { displayName: name });
   const bindings = {
-    __el: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
-    __Fr: Symbol("Fr"),
-    useState: init => {
-      const i = sIdx++;
-      if (!(i in stateSlots)) stateSlots[i] = typeof init === "function" ? init() : init;
-      return [stateSlots[i], v => (stateSlots[i] = typeof v === "function" ? v(stateSlots[i]) : v)];
-    },
-    useRef: init => {
-      const i = rIdx++;
-      if (!(i in refSlots)) refSlots[i] = { current: init };
-      return refSlots[i];
-    },
-    useCallback: fn => fn,
-    useMemo: (fn, deps) => {
-      const i = mIdx++;
-      const prev = memoSlots[i];
-      if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
-        memoSlots[i] = { deps: deps ? [...deps] : [], value: fn() };
-      }
-      return memoSlots[i].value;
-    },
+    ...hookRuntime.hooks,
     useEffect: () => {},
     useLayoutEffect: () => {},
     cn: (...parts) => parts.filter(Boolean).join(" "),
@@ -1166,6 +1180,7 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
           renderSourceLineWithSearchHits: ({ lineText }) => lineText,
           computeVirtualSourceHeightPx: (count, lineH, pad = 16) => Math.max(0, count * lineH + pad),
           computeVirtualSourceRowTranslateY: rowStart => rowStart,
+          mapDomScrollTopToVirtual: (...args) => (extraBindings.mapDomScrollTopToVirtual ?? (top => top))(...args),
           useWorkspaceRowGesture: () => ({
             shouldSuppressClick: () => false,
             onContextMenu() {},
@@ -1177,12 +1192,23 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
             syncCallbacks() {},
             dispose() {},
           }),
+          useEffect: () => {},
+          useState: hookRuntime.hooks.useState,
           ...readerStoreMod,
           ...readerStoreHelpersMod,
           __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
           __Frag: Symbol("Fr"),
         },
-        ["DirectoryPreviewBody", "renderVirtualSourceCodeView"],
+        [
+          "DirectoryPreviewBody",
+          "createCappedVisibleVirtualOffsetObserver",
+          "createVisibleVirtualizerGuards",
+          "measureVisibleCodeRowElement",
+          "observeVisibleVirtualOffset",
+          "observeVisibleVirtualRect",
+          "renderVirtualSourceCodeView",
+          "useDeferredOverscan",
+        ],
       )
     ).exports,
     useFileLineHeight: () => 20,
@@ -1241,6 +1267,7 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
       lineSearchResult: null,
       onClose: () => {},
     }),
+    memo: fn => fn,
     renderSourceLineWithSearchHits: ({ line }) => line,
     ...readerStoreMod,
     ...readerStoreHelpersMod,
@@ -1275,9 +1302,7 @@ async function mountTsxComponent(fileName, exportName, extraBindings = {}) {
   return {
     component: comp,
     render(props) {
-      sIdx = 0;
-      rIdx = 0;
-      mIdx = 0;
+      hookRuntime.resetIndices();
       const tree = comp(props);
       return { tree, nodes: flatten(tree), text: textOf(tree) };
     },
@@ -4084,4 +4109,703 @@ test("LP-0404: runtimeTransport、readerController 与 authController 经 isNetw
   assert.equal(/failed|fetch/i.test(authWrapped.getState().errorMessage), false);
   auth.dispose();
   authWrapped.dispose();
+});
+
+test("阶段 3.7-2①：变更列表 buildChangesVirtualRows 展平、ChangesListView 虚拟化窗口与 useRestoredScrollTop 隐藏态零值防护", async () => {
+  const changesModelsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/changesModels.ts");
+  const buildRowsHost = await mountTsxComponent("ReaderListViews.tsx", "(typeof buildChangesVirtualRows === 'function' ? buildChangesVirtualRows : null)", {
+    ...changesModelsMod,
+    ...readerControllerMod,
+  });
+  assert.equal(typeof buildRowsHost.component, "function", "ReaderListViews.tsx 必须定义并导出 buildChangesVirtualRows");
+
+  const multiRepoGroups = changesModelsMod.groupChangesByRepository(
+    [
+      { repository: "web/alpha", path: "src/a.ts", section: "staged", status: "M", additions: 3, deletions: 1 },
+      { repository: "web/alpha", path: "src/b.ts", section: "unstaged", status: "A", additions: 10, deletions: 0 },
+      { repository: "web/beta", path: "index.ts", section: "untracked", status: "?" },
+    ],
+    {
+      root: "D:/workspace",
+      repositories: [
+        { path: "web/alpha", root: "D:/workspace/web/alpha", truncated: true, error: "git 部分失败", git: { branch: "main", detachedHead: null } },
+        { path: "web/beta", root: "D:/workspace/web/beta", git: { branch: "dev", detachedHead: null } },
+      ],
+    },
+  );
+  const expandedRows = buildRowsHost.component(multiRepoGroups, "", {});
+  assert.deepEqual(
+    expandedRows.map(r => r.kind),
+    [
+      "repo-header",
+      "repo-notice",
+      "repo-notice",
+      "section-header",
+      "change-file",
+      "section-header",
+      "change-file",
+      "repo-header",
+      "section-header",
+      "change-file",
+    ],
+    "展平序列须依次包含 repo-header / repo-notice(error+truncated) / section-header / change-file",
+  );
+  const collapsedRepoRows = buildRowsHost.component(multiRepoGroups, "", { [`repo:${multiRepoGroups[0].key}`]: true });
+  assert.deepEqual(
+    collapsedRepoRows.map(r => r.kind),
+    ["repo-header", "repo-header", "section-header", "change-file"],
+    "折叠仓库时仅保留该仓库 repo-header，隐藏其 notice/section/file 行",
+  );
+
+  // 150 项变更接入 useVirtualizer（initialRect: 480×720, overscan: 10），实际渲染按钮数 <= 70 且保留兼容 DOM 选择器结构
+  const virtualizerCalls = [];
+  const changesHost = await mountTsxComponent("ReaderListViews.tsx", "ChangesListView", {
+    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
+    ...changesModelsMod,
+    ...readerControllerMod,
+    useVirtualizer: opts => {
+      virtualizerCalls.push(opts);
+      const visibleCount = Math.min(opts.count, 32);
+      return {
+        getTotalSize: () => opts.count * 44,
+        getVirtualItems: () =>
+          Array.from({ length: visibleCount }, (_, index) => ({
+            index,
+            key: opts.getItemKey ? opts.getItemKey(index) : index,
+            start: index * 44,
+          })),
+        measureElement: () => {},
+        scrollToIndex: () => {},
+      };
+    },
+  });
+  const heavyEntries = Array.from({ length: 150 }, (_, idx) => ({
+    repository: idx < 75 ? "web/alpha" : "web/beta",
+    path: `src/module-${idx % 10}/file-${idx}.ts`,
+    section: idx % 3 === 0 ? "staged" : idx % 3 === 1 ? "unstaged" : "untracked",
+    status: "M",
+    additions: 2,
+    deletions: 1,
+  }));
+  const heavyView = changesHost.render({
+    tab: {
+      id: "changes-virtual-150",
+      kind: "changes",
+      scopeKey: "thread:virtual-150",
+      dedupeKey: "changes::thread:virtual-150",
+      title: "变更",
+      path: "",
+      scrollTop: 0,
+      viewMode: "preview",
+      wrapLines: false,
+      filterQuery: "",
+      expandedDirs: [],
+      loadState: "ready",
+      errorMessage: null,
+      changesData: heavyEntries,
+      changesMeta: {
+        root: "D:/workspace",
+        repositories: [
+          { path: "web/alpha", root: "D:/workspace/web/alpha", git: { branch: "main", detachedHead: null } },
+          { path: "web/beta", root: "D:/workspace/web/beta", git: { branch: "dev", detachedHead: null } },
+        ],
+      },
+      createdAt: 1,
+      lastActiveAt: 1,
+    },
+    onFilterChange() {},
+    onOpenDiff() {},
+    onScrollTopChange() {},
+  });
+  assert.equal(virtualizerCalls.length, 1, "ChangesListView 必须调用 useVirtualizer");
+  assert.deepEqual(virtualizerCalls[0].initialRect, { width: 480, height: 720 }, "ChangesListView 虚拟器须设置 initialRect { width: 480, height: 720 }");
+  assert.equal(virtualizerCalls[0].overscan, 10, "ChangesListView 虚拟器须设置 overscan: 10");
+  assert.ok(virtualizerCalls[0].count > 150, "展平总行数须包含 150 文件及分组头");
+  const renderedFileButtons = heavyView.nodes.filter(
+    n => n.type === "button" && typeof n.props?.title === "string" && n.props?.["aria-label"]?.includes("/file-"),
+  );
+  assert.ok(renderedFileButtons.length > 0 && renderedFileButtons.length <= 70, `150 项变更仅应挂载窗口按钮（<=70），实际 ${renderedFileButtons.length}`);
+  // 校验 repo-header 外层为 <div data-change-repo><button aria-expanded> 且 change-file 外层为 <div data-change-repo><section><button title>
+  const repoDivs = heavyView.nodes.filter(n => n.type === "div" && typeof n.props?.["data-change-repo"] === "string");
+  assert.ok(
+    repoDivs.some(d => d.props.children?.some?.(c => c?.type === "button" && "aria-expanded" in (c.props || {}))),
+    "repo-header 行须保持 <div data-change-repo><button aria-expanded> 结构兼容既有选择器",
+  );
+  assert.ok(
+    repoDivs.some(d => d.props.children?.some?.(c => c?.type === "section" && typeof c.props?.["aria-label"] === "string")),
+    "change-file 行须保持 <div data-change-repo><section aria-label> 结构兼容既有选择器",
+  );
+
+  // useRestoredScrollTop 忽略隐藏态（clientHeight === 0 或祖先 [hidden]）的 0 回写
+  const scrollHookHost = await mountTsxComponent("ReaderListViewsParts.tsx", "useRestoredScrollTop", { ...changesModelsMod, ...readerControllerMod });
+  const reportedScrolls = [];
+  const hookRes = scrollHookHost.component("tab-scroll-guard", 120, top => reportedScrolls.push(top));
+  hookRes.ref.current = { scrollTop: 0, clientHeight: 0, closest: () => null };
+  hookRes.handleScroll();
+  hookRes.ref.current = { scrollTop: 0, clientHeight: 400, closest: sel => (sel === "[hidden]" ? {} : null) };
+  hookRes.handleScroll();
+  assert.deepEqual(reportedScrolls, [], "隐藏态（clientHeight===0 或位于 [hidden] 内）触发滚动不得回写 0");
+  hookRes.ref.current = { scrollTop: 240, clientHeight: 400, closest: () => null };
+  hookRes.handleScroll();
+  assert.deepEqual(reportedScrolls, [240], "可见态滚动必须正常上报 scrollTop");
+});
+
+test("阶段 3.7-2②：pierreDiffCache（16 槽 / 8 MiB LRU + authEpoch 清空）与 parsePierrePatchFiles / buildPierreUnifiedDiffView 缓存打通", async () => {
+  const diffCacheMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreDiffCache.ts");
+  const { workerRuntime } = await importWorkspaceModule("apps/elves-workspace/src/workers/runtime/workerRuntime.ts");
+
+  assert.equal(diffCacheMod.PIERRE_DIFF_CACHE_MAX_ENTRIES, 16, "pierreDiffCache 槽位上限必须为 16");
+  assert.equal(diffCacheMod.PIERRE_DIFF_CACHE_MAX_BYTES, 8 * 1024 * 1024, "pierreDiffCache 字节上限必须为 8 MiB");
+  assert.equal(typeof diffCacheMod.getPierreDiffCacheStats, "function");
+  assert.equal(typeof diffCacheMod.clearPierreDiffCache, "function");
+  const diffIndexSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/diff/index.ts"), "utf8");
+  assert.match(diffIndexSrc, /from "\.\/pierreDiffCache"/, "engines/diff/index.ts 须转出 pierreDiffCache 导出项");
+
+  diffCacheMod.clearPierreDiffCache();
+  const sampleA = buildFallbackSyntheticDiff("src/cache-a.ts", 2);
+  const sampleB = sampleA.replace("旧值_0", "旧值_变更");
+
+  // 1) 确定性 cacheKeyPrefix 传入 parsePatchFiles，命中复用 FileDiffMetadata 与 PierreUnifiedDiffView
+  const parsedA1 = parsePierreFileDiff(sampleA, "src\\cache-a.ts");
+  const parsedA2 = parsePierreFileDiff(sampleA, "/src/cache-a.ts");
+  const parsedB = parsePierreFileDiff(sampleB, "src/cache-a.ts");
+  assert.ok(parsedA1?.cacheKey && parsedA1.cacheKey.length > 0, "parsePierreFileDiff 必须生成非空 fileDiff.cacheKey 以命中 WorkerPoolManager.diffCache");
+  assert.equal(parsedA1.cacheKey, parsedA2?.cacheKey, "相同内容与规范化路径须生成确定性 cacheKey");
+  assert.equal(parsedA1, parsedA2, "命中 pierreDiffCache 须直接复用同一 FileDiffMetadata 实例");
+  assert.notEqual(parsedA1.cacheKey, parsedB?.cacheKey, "内容变化必须生成不同 cacheKey");
+
+  const viewA1 = buildPierreUnifiedDiffView(parsedA1);
+  const viewA2 = buildPierreUnifiedDiffView(parsedA2);
+  assert.equal(viewA1, viewA2, "buildPierreUnifiedDiffView 命中缓存须复用同一视图对象");
+
+  // 2) 16 槽 LRU 驱逐（刷新首项访问序后淘汰最久未用的第 2 项）
+  diffCacheMod.clearPierreDiffCache();
+  const firstDiff = buildFallbackSyntheticDiff("src/lru-0.ts", 1);
+  const secondDiff = buildFallbackSyntheticDiff("src/lru-1.ts", 1);
+  const firstMeta = parsePierreFileDiff(firstDiff, "src/lru-0.ts");
+  const secondMeta = parsePierreFileDiff(secondDiff, "src/lru-1.ts");
+  for (let i = 2; i < 16; i++) {
+    parsePierreFileDiff(buildFallbackSyntheticDiff(`src/lru-${i}.ts`, 1), `src/lru-${i}.ts`);
+  }
+  assert.equal(diffCacheMod.getPierreDiffCacheStats().entries, 16);
+  // 刷新 lru-0，使 lru-1 成为最久未用
+  assert.equal(parsePierreFileDiff(firstDiff, "src/lru-0.ts"), firstMeta);
+  parsePierreFileDiff(buildFallbackSyntheticDiff("src/lru-16.ts", 1), "src/lru-16.ts");
+  assert.equal(diffCacheMod.getPierreDiffCacheStats().entries, 16, "超出 16 槽后须按 LRU 驱逐保持 <= 16 槽");
+  assert.equal(parsePierreFileDiff(firstDiff, "src/lru-0.ts"), firstMeta, "刚访问过的条目应保留在缓存中");
+  assert.notEqual(parsePierreFileDiff(secondDiff, "src/lru-1.ts"), secondMeta, "最久未用条目应已被驱逐");
+
+  // 3) 8 MiB 字节上限 LRU 驱逐（每份 ~1.5 MiB，UTF-16 估算 >= 3 MiB，写入 4 份须触发字节驱逐且总字节 <= 8 MiB）
+  diffCacheMod.clearPierreDiffCache();
+  const bigLine = "x".repeat(512);
+  const makeLargeDiff = id => {
+    const lines = [`diff --git a/big-${id}.ts b/big-${id}.ts`, `--- a/big-${id}.ts`, `+++ b/big-${id}.ts`, "@@ -0,0 +1,1600 @@"];
+    for (let i = 0; i < 1600; i++) lines.push(`+const big_${id}_${i} = "${bigLine}";`);
+    return `${lines.join("\n")}\n`;
+  };
+  const large0 = makeLargeDiff(0);
+  const large0Meta = parsePierreFileDiff(large0, "big-0.ts");
+  for (let i = 1; i <= 4; i++) {
+    parsePierreFileDiff(makeLargeDiff(i), `big-${i}.ts`);
+  }
+  const byteStats = diffCacheMod.getPierreDiffCacheStats();
+  assert.ok(byteStats.bytes <= 8 * 1024 * 1024, `缓存字节数须严格 <= 8 MiB，实际 ${byteStats.bytes}`);
+  assert.ok(byteStats.entries < 5, `总字节超 8 MiB 时必须提前触发 LRU 驱逐，当前槽数 ${byteStats.entries}`);
+  assert.notEqual(parsePierreFileDiff(large0, "big-0.ts"), large0Meta, "最早写入的大 Diff 应已被字节上限驱逐");
+
+  // 4) authEpoch 变更（workerRuntime.reset）后所有入口立即清空缓存
+  const beforeReset = parsePierreFileDiff(sampleA, "src/cache-a.ts");
+  assert.ok(diffCacheMod.getPierreDiffCacheStats().entries > 0);
+  workerRuntime.reset();
+  const statsAfterReset = diffCacheMod.getPierreDiffCacheStats();
+  assert.equal(statsAfterReset.entries, 0, "workerRuntime.reset() 后查询统计入口须立即同步清空缓存");
+  assert.equal(statsAfterReset.bytes, 0, "workerRuntime.reset() 后缓存字节计数须归零");
+  const afterReset = parsePierreFileDiff(sampleA, "src/cache-a.ts");
+  assert.notEqual(afterReset, beforeReset, "切换授权代次后不得复用旧代次 FileDiffMetadata");
+  assert.notEqual(afterReset?.cacheKey, beforeReset?.cacheKey, "切换授权代次后须生成新代次 cacheKey");
+});
+
+test("阶段 3.7-2③：DiffDetailView 按需建行表、VirtualizedDiffView 隐藏恢复滚动闭环与 pierreWorkerPool 空闲预热即归还", async () => {
+  // 1) DiffDetailView 未开启搜索时不得调用 buildPierreUnifiedDiffView，开启搜索后才构建
+  let buildViewCalls = 0;
+  let searchOpenFlag = false;
+  const diffHost = await mountTsxComponent("DiffDetailView.tsx", "DiffDetailView", {
+    buildPierreUnifiedDiffView: fileDiff => {
+      buildViewCalls += 1;
+      return buildPierreUnifiedDiffView(fileDiff);
+    },
+    useScopedTabSearchEntry: () => ({
+      open: searchOpenFlag,
+      query: searchOpenFlag ? "newVal" : "",
+      caseSensitive: false,
+      wholeWord: false,
+      regex: false,
+      diffScope: "all",
+      revealSeq: 0,
+      activeIndex: 0,
+    }),
+  });
+  const sampleDiffText = buildFallbackSyntheticDiff("src/single-pass.ts", 1);
+  const diffTab = {
+    id: "diff-single-pass",
+    kind: "diff",
+    scopeKey: "thread:single-pass",
+    dedupeKey: "diff::unstaged::src/single-pass.ts",
+    title: "single-pass.ts",
+    path: "src/single-pass.ts",
+    section: "unstaged",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: false,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    diffData: { path: "src/single-pass.ts", section: "unstaged", kind: "text", diffText: sampleDiffText },
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+  diffHost.render({ tab: diffTab, visible: true, onToggleWrapLines() {} });
+  assert.equal(buildViewCalls, 0, "未打开 Diff 搜索时 DiffDetailView 不得调用 buildPierreUnifiedDiffView");
+  searchOpenFlag = true;
+  diffHost.render({ tab: diffTab, visible: true, onToggleWrapLines() {} });
+  assert.equal(buildViewCalls, 1, "打开 Diff 搜索时 DiffDetailView 才按需调用 buildPierreUnifiedDiffView");
+
+  // 2) VirtualizedDiffView 隐藏态忽略 clientHeight===0 的 0 回写，切回可见时 useLayoutEffect 调 markDOMDirty + scrollTo(instant)
+  const virtSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/diff/VirtualizedDiffView.tsx"), "utf8");
+  const { transformWithOxc } = await import("vite");
+  const virtCompiled = stripModuleSyntaxWithAst(
+    (
+      await transformWithOxc(virtSrc, "VirtualizedDiffView.tsx", {
+        lang: "tsx",
+        jsx: { runtime: "classic", pragma: "__el", pragmaFrag: "__Fr" },
+      })
+    ).code,
+    "VirtualizedDiffView.tsx",
+  ).code;
+  const virtCalls = [];
+  const scrollListeners = new Map();
+  const fakeScroller = {
+    clientHeight: 500,
+    scrollTop: 0,
+    scrollLeft: 0,
+    closest: () => null,
+    addEventListener(type, fn) {
+      scrollListeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (scrollListeners.get(type) === fn) scrollListeners.delete(type);
+    },
+  };
+  const fakeContent = { replaceChildren() {} };
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  globalThis.document = {
+    documentElement: { dataset: { theme: "light" } },
+    createElement: () => ({ className: "", dataset: {}, remove() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { matchMedia: () => ({ matches: false }) };
+  try {
+    const hookRuntime = createMiniHookBindings();
+    let pendingEffects = [];
+    let pendingLayoutEffects = [];
+    const cleanups = [];
+    class FakeVirtualizer {
+      setup() {}
+      cleanUp() {}
+      markDOMDirty() {
+        virtCalls.push({ kind: "markDOMDirty" });
+      }
+      scrollTo(opts) {
+        virtCalls.push({ kind: "scrollTo", opts });
+      }
+    }
+    class FakeVirtualizedFileDiff {
+      setOptions() {}
+      render() {}
+      cleanUp() {}
+      scrollToLine() {}
+    }
+    let diffViewBuildCount = 0;
+    const bindings = {
+      ...hookRuntime.hooks,
+      DIFFS_TAG_NAME: "diffs-container",
+      Virtualizer: FakeVirtualizer,
+      VirtualizedFileDiff: FakeVirtualizedFileDiff,
+      useEffect: (fn, deps) => pendingEffects.push({ fn, deps, key: `e:${pendingEffects.length}` }),
+      useLayoutEffect: (fn, deps) => pendingLayoutEffects.push({ fn, deps, key: `l:${pendingLayoutEffects.length}` }),
+      ELVES_PIERRE_DIFF_METRICS: {},
+      buildPierreUnifiedDiffView: (...args) => {
+        diffViewBuildCount += 1;
+        return buildPierreUnifiedDiffView(...args);
+      },
+      createElvesPierreDiffOptions,
+      parsePierreFileDiff,
+      usePierreDiffSearchSync: () => {},
+      guardPierreVirtualizerWhileHidden: (v, _getScroller) => v,
+      acquirePierrePool: () => ({ ready: Promise.resolve(undefined), release() {} }),
+      extractDiffSelectionQuote: () => null,
+      getComposedSelectionRange: () => null,
+      resolveShadowSelectionAnchor: () => null,
+    };
+    const keys = Object.keys(bindings);
+    const VirtualizedDiffViewComp = new Function(...keys, `${virtCompiled}\nreturn VirtualizedDiffView;`)(...keys.map(k => bindings[k]));
+    const prevDeps = new Map();
+    const runEffectBatch = list => {
+      for (const item of list) {
+        const old = prevDeps.get(item.key);
+        if (!old || !item.deps || old.length !== item.deps.length || item.deps.some((d, idx) => !Object.is(d, old[idx]))) {
+          prevDeps.set(item.key, item.deps ? [...item.deps] : []);
+          const cleanup = item.fn();
+          if (typeof cleanup === "function") cleanups.push(cleanup);
+        }
+      }
+    };
+    const renderVirt = (visible, searchOpen = false) => {
+      hookRuntime.resetIndices();
+      pendingEffects = [];
+      pendingLayoutEffects = [];
+      const tree = VirtualizedDiffViewComp({ filePath: "src/single-pass.ts", diffText: sampleDiffText, visible, searchOpen });
+      if (typeof tree.props.ref === "function") tree.props.ref(fakeScroller);
+      const inner = tree.props.children?.[0];
+      if (inner?.props?.ref) inner.props.ref.current = fakeContent;
+      runEffectBatch(pendingLayoutEffects);
+      runEffectBatch(pendingEffects);
+    };
+
+    renderVirt(true);
+    assert.equal(diffViewBuildCount, 0, "[MUST-6] VirtualizedDiffView 未开启搜索且无选区时挂载帧不得同步调用 buildPierreUnifiedDiffView");
+    await Promise.resolve();
+    renderVirt(true);
+    assert.equal(diffViewBuildCount, 0, "[MUST-6] Worker 池就绪渲染帧仍不得在未开搜索/无选区时构建行表");
+    renderVirt(true, true);
+    assert.equal(diffViewBuildCount, 1, "[MUST-6] 开启搜索时才按需惰性构建并缓存 PierreUnifiedDiffView");
+    renderVirt(true, false);
+    fakeScroller.clientHeight = 500;
+    fakeScroller.scrollTop = 320;
+    scrollListeners.get("scroll")?.();
+    renderVirt(false);
+    fakeScroller.clientHeight = 0;
+    fakeScroller.scrollTop = 0;
+    scrollListeners.get("scroll")?.();
+    virtCalls.length = 0;
+    fakeScroller.clientHeight = 500;
+    renderVirt(true);
+    assert.deepEqual(
+      virtCalls,
+      [{ kind: "markDOMDirty" }, { kind: "scrollTo", opts: { top: 320, behavior: "instant" } }],
+      "VirtualizedDiffView 从 hidden 切回 visible 时须调 markDOMDirty() 并以 instant 恢复上次有效 scrollTop",
+    );
+    // scrollTop 为 0 且容器高度未变时，配合隐藏态守卫无需冗余 markDOMDirty() 或 scrollTo(0)；高度变化时才标脏重测
+    fakeScroller.scrollTop = 0;
+    scrollListeners.get("scroll")?.();
+    renderVirt(false);
+    virtCalls.length = 0;
+    renderVirt(true);
+    assert.deepEqual(virtCalls, [], "scrollTop=0 且同尺寸切回可见时不应触发冗余 markDOMDirty 或 scrollTo(0)");
+    renderVirt(false);
+    virtCalls.length = 0;
+    fakeScroller.clientHeight = 640;
+    renderVirt(true);
+    assert.deepEqual(virtCalls, [{ kind: "markDOMDirty" }], "scrollTop=0 但容器高度变化后切回可见须调 markDOMDirty() 重测");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+
+  // 3) pierreWorkerPool.prewarmPierrePoolOnIdle：空闲内触发并在 ready 完成后立即归还 lease（consumers === 0），不占满 highlight 预算
+  const poolMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreWorkerPool.ts");
+  assert.equal(typeof poolMod.prewarmPierrePoolOnIdle, "function", "pierreWorkerPool 必须导出 prewarmPierrePoolOnIdle");
+  assert.equal(typeof poolMod.getPierrePoolStatus, "function", "pierreWorkerPool 必须导出 getPierrePoolStatus");
+
+  const origWorker = globalThis.Worker;
+  const origRic = globalThis.requestIdleCallback;
+  const origCic = globalThis.cancelIdleCallback;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+  const idleQueue = [];
+  const pendingRafs = new Set();
+  globalThis.Worker = class FakeWorker {
+    terminate() {}
+    postMessage() {}
+    addEventListener() {}
+    removeEventListener() {}
+  };
+  globalThis.requestIdleCallback = cb => {
+    idleQueue.push(cb);
+    return idleQueue.length;
+  };
+  globalThis.cancelIdleCallback = () => {};
+  globalThis.requestAnimationFrame = cb => {
+    const id = setTimeout(() => {
+      pendingRafs.delete(id);
+      cb(performance.now());
+    }, 0);
+    pendingRafs.add(id);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = id => {
+    pendingRafs.delete(id);
+    clearTimeout(id);
+  };
+  try {
+    const { workerRuntime } = await importWorkspaceModule("apps/elves-workspace/src/workers/runtime/workerRuntime.ts");
+    workerRuntime.reset();
+    const initialBudget = workerRuntime.budget.available;
+    poolMod.prewarmPierrePoolOnIdle();
+    assert.equal(idleQueue.length, 1, "prewarmPierrePoolOnIdle 须通过空闲回调延后执行，不阻塞当前帧");
+    assert.equal(poolMod.getPierrePoolStatus().consumers, 0, "空闲回调尚未执行前 consumers 必须为 0");
+    poolMod.prewarmPierrePoolOnIdle();
+    assert.equal(idleQueue.length, 1, "重复调用 prewarmPierrePoolOnIdle 须去重防重入");
+    idleQueue.shift()();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(poolMod.getPierrePoolStatus().consumers, 0, "预热完成后必须立即归还 lease 使 consumers 回到 0，严禁常驻占满 highlight 预算");
+    // 模拟 highlight 任务到来触发 releaseUnusedPool，空闲池须立即让位归还全部预算
+    const highlightLease = await workerRuntime.budget.acquire(1, true);
+    if (highlightLease) highlightLease.release();
+    workerRuntime.reset();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(workerRuntime.budget.available, initialBudget, "reset 后 Diff Worker 池预算必须完全释放归位");
+  } finally {
+    for (const id of pendingRafs) clearTimeout(id);
+    pendingRafs.clear();
+    globalThis.Worker = origWorker;
+    globalThis.requestIdleCallback = origRic;
+    globalThis.cancelIdleCallback = origCic;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+  }
+});
+
+test("阶段 3.7 验收复现（M1）：ChangesListView 与 FilesTreeView 接入隐藏态虚拟化防塌缩守卫，display:none 报 0×0/0px 不清零行高与滚动偏移", async () => {
+  const capturedCalls = [];
+  const captureVirtualizer = opts => {
+    capturedCalls.push(opts);
+    return {
+      getTotalSize: () => opts.count * 44,
+      getVirtualItems: () => Array.from({ length: Math.min(opts.count, 10) }, (_, index) => ({ index, key: `r-${index}`, start: index * 44 })),
+      measure: () => {},
+      measureElement: () => {},
+      scrollToIndex: () => {},
+    };
+  };
+  const noop = () => null;
+  const partsMod = (
+    await loadWorkspaceTsxInNode(
+      "apps/elves-workspace/src/workspace/reader/ReaderContentViewsParts.tsx",
+      {
+        Button: noop,
+        FileIcon: noop,
+        Icon: noop,
+        StateBlock: noop,
+        StateStage: noop,
+        cn: (...a) => a.join(" "),
+        FileEntryTrailingMeta: noop,
+        getHighlightedLineTokens: noop,
+        renderSourceLineWithSearchHits: () => "",
+        computeVirtualSourceHeightPx: () => 0,
+        computeVirtualSourceRowTranslateY: () => 0,
+        useWorkspaceRowGesture: () => ({}),
+        __h: noop,
+        __Frag: Symbol("Fr"),
+      },
+      ["measureVisibleCodeRowElement", "observeVisibleVirtualRect", "observeVisibleVirtualOffset"],
+    )
+  ).exports;
+  assert.equal(typeof partsMod.observeVisibleVirtualOffset, "function", "ReaderContentViewsParts 须导出 observeVisibleVirtualOffset");
+  assert.equal(typeof partsMod.measureVisibleCodeRowElement, "function", "ReaderContentViewsParts 须导出 measureVisibleCodeRowElement");
+
+  // 1) measureVisibleCodeRowElement：隐藏态 blockSize=0 时优先返回 itemSizeCache 已测高度，不得写回 0 导致 totalH 塌缩
+  const fakeInstance = {
+    indexFromElement: () => 19,
+    itemSizeCache: new Map([["row-19", 58]]),
+    options: { getItemKey: i => `row-${i}`, estimateSize: () => 44 },
+  };
+  const zeroEl = { offsetHeight: 0, getBoundingClientRect: () => ({ height: 0 }) };
+  const measuredHidden = partsMod.measureVisibleCodeRowElement(zeroEl, 44, { borderBoxSize: [{ blockSize: 0 }] }, fakeInstance);
+  assert.equal(measuredHidden, 58, "隐藏态 blockSize=0 必须保留原缓存行高 58px，不得塌缩为 0 或回退估算高");
+
+  // 2) observeVisibleVirtualOffset：隐藏态（clientHeight=0 或祖先 [hidden]）触发 scroll=0 时不得回写 0 覆盖偏移
+  const scrollListeners = new Map();
+  const fakeScrollEl = {
+    scrollTop: 900,
+    clientHeight: 720,
+    closest: () => null,
+    addEventListener(ev, fn) {
+      scrollListeners.set(ev, fn);
+    },
+    removeEventListener(ev) {
+      scrollListeners.delete(ev);
+    },
+  };
+  const observedOffsets = [];
+  const stopObs = partsMod.observeVisibleVirtualOffset({ scrollElement: fakeScrollEl }, offset => observedOffsets.push(offset));
+  assert.deepEqual(observedOffsets, [900], "可见态初始化应上报有效 scrollTop=900");
+  fakeScrollEl.clientHeight = 0;
+  fakeScrollEl.scrollTop = 0;
+  scrollListeners.get("scroll")?.();
+  assert.deepEqual(observedOffsets, [900], "display:none 隐藏态产生的 scrollTop=0 必须被忽略");
+  stopObs?.();
+
+  // 3) ChangesListView 与 FilesTreeView 均须向 useVirtualizer 注入 observeElementRect / observeElementOffset / measureElement
+  const searchStub = props => ({ type: "SearchInput", props });
+  const changesHost = await mountTsxComponent("ReaderListViews.tsx", "ChangesListView", {
+    SearchInput: searchStub,
+    useVirtualizer: captureVirtualizer,
+  });
+  changesHost.render({
+    tab: {
+      id: "tab-c",
+      scopeKey: "s",
+      kind: "changes",
+      path: "",
+      loadState: "ready",
+      filterQuery: "",
+      scrollTop: 0,
+      changesData: [{ path: "a.ts", section: "staged", status: "M", additions: 1, deletions: 0 }],
+    },
+    onFilterChange: () => {},
+    onOpenDiff: () => {},
+    onScrollTopChange: () => {},
+  });
+  const changesOpts = capturedCalls.at(-1);
+  assert.equal(typeof changesOpts?.observeElementRect, "function", "ChangesListView 须注入 observeElementRect 防 0×0 塌缩");
+  assert.equal(typeof changesOpts?.observeElementOffset, "function", "ChangesListView 须注入 observeElementOffset 防隐藏态 scrollTop=0 污染");
+  assert.equal(typeof changesOpts?.measureElement, "function", "ChangesListView 须注入隐藏态安全 measureElement");
+
+  const filesHost = await mountTsxComponent("ReaderListViews.tsx", "FilesTreeView", {
+    SearchInput: searchStub,
+    useVirtualizer: captureVirtualizer,
+  });
+  filesHost.render({
+    tab: {
+      id: "tab-f",
+      scopeKey: "s",
+      kind: "files",
+      path: "",
+      loadState: "ready",
+      filterQuery: "",
+      scrollTop: 0,
+      filesData: [{ name: "a.ts", path: "a.ts", kind: "file", size: 10 }],
+    },
+    onFilterChange: () => {},
+    onToggleDir: () => {},
+    onOpenFile: () => {},
+    onScrollTopChange: () => {},
+  });
+  const filesOpts = capturedCalls.at(-1);
+  assert.equal(typeof filesOpts?.observeElementRect, "function", "FilesTreeView 须注入 observeElementRect 防 0×0 塌缩");
+  assert.equal(typeof filesOpts?.observeElementOffset, "function", "FilesTreeView 须注入 observeElementOffset 防隐藏态 scrollTop=0 污染");
+  assert.equal(typeof filesOpts?.measureElement, "function", "FilesTreeView 须注入隐藏态安全 measureElement");
+
+  // 4) 阶段 3.7 [MUST-2]：FileDetailView 普通分支与 isHeightCapped 分支均须保留折行缓存行高且忽略隐藏态 scrollTop=0
+  const sampleFileTab = {
+    id: "tab-code-wrap",
+    scopeKey: "s",
+    kind: "file",
+    path: "src/wrap.ts",
+    loadState: "ready",
+    wrapLines: true,
+    scrollTop: 0,
+    fileData: { path: "src/wrap.ts", text: Array.from({ length: 40 }, (_, i) => `const line_${i} = "${"x".repeat(80)}";`).join("\n"), size: 4000 },
+  };
+  for (const capped of [false, true]) {
+    const fileHost = await mountTsxComponent("ReaderContentViews.tsx", "FileDetailView", {
+      useVirtualizer: captureVirtualizer,
+      isVirtualSourceHeightCapped: () => capped,
+      mapDomScrollTopToVirtual: top => top * 2,
+    });
+    fileHost.render({
+      tab: sampleFileTab,
+      visible: true,
+      onChangeViewMode() {},
+      onToggleWrapLines() {},
+      onScrollTopChange() {},
+    });
+    const codeOpts = capturedCalls.at(-1);
+    assert.equal(typeof codeOpts?.observeElementOffset, "function", `FileDetailView(capped=${capped}) 必须注入 observeElementOffset 防隐藏态 0 偏移污染`);
+    const measuredWrapHidden = codeOpts.measureElement(zeroEl, { borderBoxSize: [{ blockSize: 0 }] }, fakeInstance);
+    assert.equal(measuredWrapHidden, 58, `FileDetailView(capped=${capped}) measureElement 必须透传 instance 保留折行缓存行高 58px`);
+    const capOffsets = [];
+    const capListeners = new Map();
+    const capEl = {
+      scrollTop: 600,
+      clientHeight: 700,
+      closest: () => null,
+      addEventListener: (ev, fn) => capListeners.set(ev, fn),
+      removeEventListener: ev => capListeners.delete(ev),
+    };
+    const stopCap = codeOpts.observeElementOffset({ scrollElement: capEl }, off => capOffsets.push(off));
+    assert.deepEqual(capOffsets, [capped ? 1200 : 600], `FileDetailView(capped=${capped}) 可见态须上报有效偏移`);
+    capEl.clientHeight = 0;
+    capEl.scrollTop = 0;
+    capListeners.get("scroll")?.();
+    capEl.clientHeight = 700;
+    capEl.closest = sel => (sel === "[hidden]" ? {} : null);
+    capListeners.get("scroll")?.();
+    assert.deepEqual(capOffsets, [capped ? 1200 : 600], `FileDetailView(capped=${capped}) 隐藏态 clientHeight=0 或 [hidden] 下不得回调 0 偏移`);
+    stopCap?.();
+  }
+});
+
+test("阶段 3.7（空载热点 #2）：@pierre/diffs Virtualizer 隐藏态防销毁/防强排守卫与首帧行数收紧", async () => {
+  const guardMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreVirtualizerGuard.ts");
+  const pierreDiffMod = await importWorkspaceModule("apps/elves-workspace/src/engines/diff/pierreDiff.ts");
+  assert.equal(typeof guardMod.guardPierreVirtualizerWhileHidden, "function", "必须导出 guardPierreVirtualizerWhileHidden");
+  assert.equal(pierreDiffMod.ELVES_PIERRE_DIFF_METRICS.hunkLineCount, 8, "hunkLineCount 须收紧至 8 以削减首开 Shadow DOM 量化溢出");
+
+  let resizeCalls = 0;
+  let ioCalls = 0;
+  let emitCalls = 0;
+  const fakeVirtualizer = {
+    handleContainerResize: () => {
+      resizeCalls += 1;
+    },
+    handleIntersectionChange: () => {
+      ioCalls += 1;
+    },
+    computeRenderRangeAndEmit: () => {
+      emitCalls += 1;
+    },
+  };
+  const fakeScroller = {
+    isConnected: true,
+    clientHeight: 820,
+    closest: () => null,
+  };
+
+  guardMod.guardPierreVirtualizerWhileHidden(fakeVirtualizer, () => fakeScroller);
+
+  // 可见态正常放行
+  fakeVirtualizer.handleContainerResize([]);
+  fakeVirtualizer.handleIntersectionChange([]);
+  fakeVirtualizer.computeRenderRangeAndEmit();
+  assert.equal(resizeCalls, 1);
+  assert.equal(ioCalls, 1);
+  assert.equal(emitCalls, 1);
+
+  // 切入 display:none（clientHeight=0）或祖先 [hidden]（推栏收起/保活隐藏）：必须拦截，防止销毁 Diff Shadow DOM 与推栏中强排 3067 节点
+  fakeScroller.clientHeight = 0;
+  fakeVirtualizer.handleContainerResize([]);
+  fakeVirtualizer.handleIntersectionChange([]);
+  fakeVirtualizer.computeRenderRangeAndEmit();
+  fakeScroller.clientHeight = 820;
+  fakeScroller.closest = sel => (sel === "[hidden]" ? {} : null);
+  fakeVirtualizer.handleContainerResize([]);
+  fakeVirtualizer.handleIntersectionChange([]);
+  fakeVirtualizer.computeRenderRangeAndEmit();
+  assert.equal(resizeCalls, 1, "隐藏态不得触发 handleContainerResize 污染 height=0");
+  assert.equal(ioCalls, 1, "隐藏态不得触发 handleIntersectionChange 调用 setVisibility(false) 销毁 Shadow DOM");
+  assert.equal(emitCalls, 1, "隐藏态不得执行 computeRenderRangeAndEmit (fn=Je) 触发整页强排");
+
+  // 恢复可见态重新放行
+  fakeScroller.closest = () => null;
+  fakeVirtualizer.computeRenderRangeAndEmit();
+  assert.equal(emitCalls, 2, "恢复可见后 computeRenderRangeAndEmit 须正常放行");
+
+  const { readFileSync } = await import("node:fs");
+  const diffViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/diff/VirtualizedDiffView.tsx"), "utf8");
+  assert.ok(diffViewSrc.includes("guardPierreVirtualizerWhileHidden"), "VirtualizedDiffView 必须接入 guardPierreVirtualizerWhileHidden");
 });

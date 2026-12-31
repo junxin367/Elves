@@ -1,5 +1,17 @@
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn, pulseEnteringAttribute } from "@elves/ui";
-import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+  type WheelEvent,
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { syncQuoteOverflowInRoot } from "../conversation/quoteOverflowObserver";
 import { resolveReaderTabKeyAction, resolveSideThreadStatusBadge } from "./changesModels";
 import type { ReaderSessionDisplayState, ReaderSideSessionData, ReaderTab, ReaderTabKind } from "./readerStore";
@@ -428,7 +440,117 @@ function ReaderTabBarTrailingControls({
   );
 }
 
-export function ReaderTabBar({
+function useTabBarQuoteOverflowSync(tablistRef: RefObject<HTMLDivElement | null>, tabs: readonly ReaderTab[], scopeKey: string, panelOpen: boolean) {
+  // 用户要求（2026-12-24）：标签标题增删、改名或随右侧面板拖宽收缩时同步更新尾部 16px 渐隐标记，短标题保持实色不渐隐；
+  // 阶段 3.7（A-06）：浏览器端统一尾防抖延至推栏动画后测量，避免在 220ms/165ms 推栏帧内反复触发整页强制重排（29ms+）。
+  useEffect(() => {
+    const el = tablistRef.current;
+    if (!el) return undefined;
+    if (typeof requestAnimationFrame !== "function") {
+      syncQuoteOverflowInRoot(el);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      syncQuoteOverflowInRoot(el);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [tablistRef, tabs, scopeKey, panelOpen]);
+
+  useEffect(() => {
+    const el = tablistRef.current;
+    if (!el || typeof ResizeObserver !== "function") return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const observer = new ResizeObserver(() => {
+      if (timer !== null) clearTimeout(timer);
+      if (typeof requestAnimationFrame === "function") {
+        timer = setTimeout(() => {
+          timer = null;
+          syncQuoteOverflowInRoot(el);
+        }, 120);
+      } else {
+        syncQuoteOverflowInRoot(el);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [tablistRef]);
+}
+
+/**
+ * 阶段 3.7（空载热点 #4 & MUST-R2-1）：标签栏仅依赖标签头展示与右键菜单元数据（id/kind/title/path/task/subagent/side 状态等），
+ * 刻意忽略 loadState/filesData/changesData/fileData/diffData/scrollTop 等正文载荷变化，
+ * 避免 220ms 推栏滑入期间 loadTabData 回写状态引发 ReaderTabBar + 子按钮 15×2=30 组件重算命中 E9 中间帧。
+ */
+function isReaderTabHeaderEqual(a: ReaderTab, b: ReaderTab): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.kind !== b.kind ||
+    a.title !== b.title ||
+    a.path !== b.path ||
+    a.repository !== b.repository ||
+    a.section !== b.section ||
+    a.sourceThreadId !== b.sourceThreadId ||
+    a.sourceProjectId !== b.sourceProjectId ||
+    a.taskDetailData?.name !== b.taskDetailData?.name ||
+    a.taskDetailData?.command !== b.taskDetailData?.command ||
+    a.taskDetailData?.status !== b.taskDetailData?.status ||
+    a.subagentData?.status !== b.subagentData?.status ||
+    a.subagentData?.colorToken !== b.subagentData?.colorToken
+  ) {
+    return false;
+  }
+  if (a.sideSessionData !== b.sideSessionData) {
+    const ba = a.sideSessionData ? resolveSideThreadStatusBadge(a.sideSessionData) : null;
+    const bb = b.sideSessionData ? resolveSideThreadStatusBadge(b.sideSessionData) : null;
+    if (
+      ba?.state !== bb?.state ||
+      ba?.label !== bb?.label ||
+      a.sideSessionData?.threadId !== b.sideSessionData?.threadId ||
+      Boolean(a.sideSessionData?.canPersist) !== Boolean(b.sideSessionData?.canPersist) ||
+      (a.sideSessionData?.ephemeral !== false) !== (b.sideSessionData?.ephemeral !== false) ||
+      Boolean(a.sideSessionData?.closed) !== Boolean(b.sideSessionData?.closed)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areReaderTabBarPropsEqual(prev: ReaderTabBarProps, next: ReaderTabBarProps): boolean {
+  if (
+    prev.scopeKey !== next.scopeKey ||
+    prev.activeTabId !== next.activeTabId ||
+    prev.tabBarScrollLeft !== next.tabBarScrollLeft ||
+    prev.isDesktopClient !== next.isDesktopClient ||
+    prev.isAndroidContainer !== next.isAndroidContainer ||
+    prev.toggleDetached !== next.toggleDetached ||
+    prev.panelOpen !== next.panelOpen ||
+    prev.headerExtra !== next.headerExtra ||
+    prev.onSelectTab !== next.onSelectTab ||
+    prev.onCloseTab !== next.onCloseTab ||
+    prev.onCloseOtherTabs !== next.onCloseOtherTabs ||
+    prev.onCloseTabsToLeft !== next.onCloseTabsToLeft ||
+    prev.onCloseTabsToRight !== next.onCloseTabsToRight ||
+    prev.onCloseAllTabs !== next.onCloseAllTabs ||
+    prev.onHidePanel !== next.onHidePanel ||
+    prev.onScrollLeftChange !== next.onScrollLeftChange ||
+    prev.onPersistSideThread !== next.onPersistSideThread ||
+    prev.onOpenLauncher !== next.onOpenLauncher ||
+    prev.tabs.length !== next.tabs.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.tabs.length; i += 1) {
+    if (!isReaderTabHeaderEqual(prev.tabs[i]!, next.tabs[i]!)) return false;
+  }
+  return true;
+}
+
+export const ReaderTabBar = memo(function ReaderTabBar({
   scopeKey,
   tabs,
   activeTabId,
@@ -472,34 +594,7 @@ export function ReaderTabBar({
     }
   }, [scopeKey, tabs, panelOpen]);
 
-  // 用户要求（2026-12-24）：标签标题增删、改名或随右侧面板拖宽收缩时同步更新尾部 16px 渐隐标记，短标题保持实色不渐隐。
-  useLayoutEffect(() => {
-    syncQuoteOverflowInRoot(tablistRef.current);
-  }, [tabs, scopeKey, panelOpen]);
-
-  useEffect(() => {
-    const el = tablistRef.current;
-    if (!el || typeof ResizeObserver !== "function") return undefined;
-    let rafId: number | null = null;
-    const observer = new ResizeObserver(() => {
-      if (rafId !== null) return;
-      if (typeof requestAnimationFrame === "function") {
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          syncQuoteOverflowInRoot(el);
-        });
-      } else {
-        syncQuoteOverflowInRoot(el);
-      }
-    });
-    observer.observe(el);
-    return () => {
-      if (rafId !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafId);
-      }
-      observer.disconnect();
-    };
-  }, []);
+  useTabBarQuoteOverflowSync(tablistRef, tabs, scopeKey, panelOpen);
 
   // 切回会话时原地恢复该会话标签栏的横向滚动位置
   useEffect(() => {
@@ -718,4 +813,4 @@ export function ReaderTabBar({
       />
     </header>
   );
-}
+}, areReaderTabBarPropsEqual);

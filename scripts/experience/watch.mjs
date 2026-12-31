@@ -39,6 +39,13 @@ import {
   syncMockTurn,
 } from "./replay.mjs";
 import { ACTIVITY_LTL_MONITOR_INIT_SOURCE, syncFaultEventToMock, verifyStreamVsColdReloadParity } from "./scenarios/e28.mjs";
+import {
+  buildHeavyChangesFixture,
+  buildHeavyCodeFileFixture,
+  buildHeavyDiffFixture,
+  buildHeavyMarkdownFixture,
+  resolveWatchLoopText,
+} from "./scenarios/e32.mjs";
 
 const THREAD_ID = "th-conv-rich";
 const INSTANCES = ["antigravity", "claude", "codex"];
@@ -46,6 +53,8 @@ const BASE_SCENARIOS = [
   { id: "plain", label: "直接回答" },
   { id: "steps", label: "带过程步骤" },
   { id: "toggle", label: "输出中开关标签页" },
+  { id: "toggle-diff", label: "输出中开关变更/Diff" },
+  { id: "toggle-file", label: "输出中开关大文件" },
   { id: "fault", label: "收尾临界点故障" },
 ];
 
@@ -145,30 +154,66 @@ function buildOverlayScript(scenarios) {
   pauseBtn.onclick = () => post(state.paused ? "resume" : "pause").then(render);
   speedBtn.onclick = () => post("speed", { speed: state.speed === 1 ? 4 : state.speed === 4 ? 0.25 : 1 }).then(render);
 
-  // 实时角标：滑动窗口计算当前帧率、离底距离与活动组 LTL 扑动次数；并在 toggle 场景自动触发开关右侧标签页
+  // 实时角标：滑动窗口计算当前帧率、离底距离与活动组 LTL 扑动次数；并在 toggle / toggle-diff / toggle-file 场景自动触发开关右侧标签页
   const times = [];
   let toggleTimer = null;
-  const triggerToggleLoop = active => {
+  let toggleTimers = [];
+  const clearToggleTimers = () => {
     if (toggleTimer) {
       clearInterval(toggleTimer);
       toggleTimer = null;
     }
-    if (!active) return;
+    for (const id of toggleTimers) clearTimeout(id);
+    toggleTimers = [];
+  };
+  const triggerToggleLoop = mode => {
+    clearToggleTimers();
+    if (!mode) return;
     const clickToggle = () => {
       const btn = document.querySelector(".workspace-reader-toggle, button[aria-label='隐藏标签页'], button[aria-label='显示标签页'], button[aria-label='展开标签页'], button[aria-label='打开标签页']");
       if (btn) btn.click();
     };
-    setTimeout(() => {
+    const openMenuByLabel = label => {
       const menu = document.querySelector("#open-session-tools, button[aria-label='会话菜单']");
-      if (menu && !document.querySelector(".workspace-reader [role='tab']")) {
-        menu.click();
-        setTimeout(() => {
-          const item = [...document.querySelectorAll("[role='menuitem']")].find(e => (e.textContent || "").trim() === "文件");
-          if (item) item.click();
-        }, 250);
+      if (!menu) return;
+      if (menu.getAttribute("aria-expanded") !== "true") menu.click();
+      toggleTimers.push(setTimeout(() => {
+        const item = [...document.querySelectorAll("[role='menuitem'], .session-related-menu-item")].find(e => (e.textContent || "").trim() === label);
+        if (item) item.click();
+      }, 260));
+    };
+    toggleTimers.push(setTimeout(() => {
+      if (mode === "toggle-diff") {
+        openMenuByLabel("变更");
+        toggleTimers.push(setTimeout(() => {
+          const firstChange = document.querySelector('[data-reader-view="changes"] [data-change-repo] section button:not(.session-tools-section-header):not(.session-tools-repo-header)');
+          if (firstChange) firstChange.click();
+          toggleTimers.push(setTimeout(() => {
+            toggleTimer = setInterval(clickToggle, 1100);
+          }, 700));
+        }, 700));
+        return;
+      }
+      if (mode === "toggle-file") {
+        openMenuByLabel("文件");
+        toggleTimers.push(setTimeout(() => {
+          const srcRow = [...document.querySelectorAll('[data-reader-view="files"] [role="treeitem"]')].find(e => (e.textContent || "").includes("src"));
+          if (srcRow && srcRow.getAttribute("aria-expanded") !== "true") srcRow.click();
+          toggleTimers.push(setTimeout(() => {
+            const appRow = [...document.querySelectorAll('[data-reader-view="files"] [role="treeitem"]')].find(e => (e.textContent || "").includes("app.ts"));
+            if (appRow) appRow.click();
+            toggleTimers.push(setTimeout(() => {
+              toggleTimer = setInterval(clickToggle, 1100);
+            }, 700));
+          }, 420));
+        }, 700));
+        return;
+      }
+      if (!document.querySelector(".workspace-reader [role='tab']")) {
+        openMenuByLabel("文件");
       }
       toggleTimer = setInterval(clickToggle, 900);
-    }, 800);
+    }, 800));
   };
 
   const findScroller = () => {
@@ -214,10 +259,11 @@ function buildOverlayScript(scenarios) {
       .then(r => r.json())
       .then(s => {
         render(s);
-        const key = s.scenario === "toggle" && s.running && !s.paused ? String(s.runId) : "";
+        const toggleMode = s.scenario === "toggle" || s.scenario === "toggle-diff" || s.scenario === "toggle-file" ? s.scenario : "";
+        const key = toggleMode && s.running && !s.paused ? String(s.runId) + ":" + toggleMode : "";
         if (key !== lastToggleKey) {
           lastToggleKey = key;
-          triggerToggleLoop(Boolean(key));
+          triggerToggleLoop(key ? toggleMode : "");
         }
       })
       .catch(() => {});
@@ -654,6 +700,7 @@ async function main() {
     void shutdown(1);
   });
 
+  let defaultWatchWorkspaceFiles = null;
   const startPlayback = async ({ instance, scenario, speed } = {}) => {
     if (instance && INSTANCES.includes(instance)) controller.instance = instance;
     if (scenario && scenarios.some(s => s.id === scenario)) controller.scenario = scenario;
@@ -681,11 +728,12 @@ async function main() {
     }
     const baseHistory = raw?.kind === "flight" ? [] : buildHistory(12, { prefix: `w${myRunId}` });
     const turn = { id: `watch-live-${myRunId}`, status: "inProgress", items: [] };
+    const isHeavyToggle = controller.scenario === "toggle-diff" || controller.scenario === "toggle-file";
     const prepared = prepareRecording(raw, {
       threadId: activeThreadId,
       turn,
       historyIds: baseHistory.map(t => t.id),
-      loopText: controller.scenario === "toggle" && controller.instance === "antigravity" ? LONG_ANSWER.repeat(2) : null,
+      loopText: resolveWatchLoopText(controller.scenario, controller.instance, LONG_ANSWER),
     });
     const playbackEvents =
       controller.scenario === "fault" ? injectEndBoundaryFlappingFault(prepared.events, prepared, prepared.backend, activeThreadId) : prepared.events;
@@ -724,8 +772,28 @@ async function main() {
     }
 
     const s = mock.getState();
+    if (!defaultWatchWorkspaceFiles) defaultWatchWorkspaceFiles = { ...(s.workspaceFiles || {}) };
     const templateThread = s.threads[THREAD_ID];
+    const heavyChangesPatch = isHeavyToggle
+      ? {
+          workspaceChanges: buildHeavyChangesFixture(),
+          workspaceDiffs: {
+            "src/heavy/engine-001.ts": buildHeavyDiffFixture("src/heavy/engine-001.ts"),
+            "*": buildHeavyDiffFixture("src/heavy/engine-001.ts"),
+          },
+          workspaceFiles: {
+            ...defaultWatchWorkspaceFiles,
+            "src/app.ts": buildHeavyCodeFileFixture(),
+            "README.md": buildHeavyMarkdownFixture(),
+          },
+        }
+      : {
+          workspaceChanges: null,
+          workspaceDiffs: null,
+          workspaceFiles: { ...defaultWatchWorkspaceFiles },
+        };
     mock.setState({
+      ...heavyChangesPatch,
       workspacePathsExist: true,
       extraCapabilities: { messageEditHistory: true, workspacePathsExist: true },
       readOverrideHandler: async (action, reqBody) => {

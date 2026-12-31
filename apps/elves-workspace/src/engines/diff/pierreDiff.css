@@ -15,6 +15,7 @@
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
+  contain: layout style paint;
   background-color: var(--code, #f7f7f7);
   color: var(--text);
   outline: none;

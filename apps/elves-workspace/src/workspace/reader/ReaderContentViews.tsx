@@ -17,12 +17,16 @@ import {
   DirectoryPreviewBody,
   type FileDetailViewProps,
   type InFlightTextWindowState,
+  type MarkdownLightboxState,
   type ShortViewportAutofillState,
   TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX,
   applyTextWindowLayoutSync,
+  createCappedVisibleVirtualOffsetObserver,
+  createVisibleVirtualizerGuards,
   executeTextWindowAutoLoad,
   maybeAutofillShortTextViewport,
   renderVirtualSourceCodeView,
+  useDeferredOverscan,
 } from "./ReaderContentViewsParts";
 import { useRestoredScrollTop } from "./ReaderListViews";
 import {
@@ -52,7 +56,7 @@ import { MatchTickRail, TabSearchD1Layer } from "./TabSearchMorphBar";
 import { useTabSearchStore } from "./tabSearchStore";
 import { useFileDetailTabSearch } from "./useFileDetailTabSearch";
 import { useFileLineHeight } from "./useReaderHooks";
-import { isVirtualSourceHeightCapped, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
+import { isVirtualSourceHeightCapped } from "./virtualSourceLayout";
 
 export { DiffDetailView, type DiffDetailViewProps } from "./DiffDetailView";
 export { HtmlPreviewView, type HtmlPreviewViewProps } from "./HtmlPreviewView";
@@ -68,13 +72,7 @@ export {
 
 export type { FileDetailViewProps, ReaderCodeQuotePayload };
 
-const INITIAL_MARKDOWN_LIGHTBOX: {
-  readonly open: boolean;
-  readonly src: string;
-  readonly alt: string;
-  readonly isDiagram: boolean;
-  readonly trigger: HTMLElement | null;
-} = { open: false, src: "", alt: "", isDiagram: false, trigger: null };
+const INITIAL_MARKDOWN_LIGHTBOX: MarkdownLightboxState = { open: false, src: "", alt: "", isDiagram: false, trigger: null };
 
 /**
  * 全格式文件只读详情视图（file）：
@@ -289,11 +287,11 @@ export function FileDetailView({
     [fileData?.fileVersion, isTextLike, lines.pending, onLoadTextWindow, scrollRef, showMarkdownPreview, tab.id, visible, windowNav],
   );
 
-  // 大文本滚动至距顶部/底部阈值内时自动请求上一段/下一段，不展示手动分窗按钮条。
+  // 大文本滚动至阈值内自动请求相邻分段；隐藏保活态（display:none）忽略 0 回写保留原阅读位置（阶段 3.7 / 3.7-4）。
   const handleReaderScroll = useCallback(() => {
-    handleScroll();
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || el.clientHeight === 0 || el.closest("[hidden]")) return;
+    handleScroll();
     setCappedDomScrollTop(prev => (prev === el.scrollTop ? prev : el.scrollTop));
     if (!suppressAutoLoadRef.current && isTextLike && !showMarkdownPreview) {
       const nextDir = computeTextWindowAutoLoadDirection(el, windowNav, TEXT_WINDOW_AUTOLOAD_THRESHOLD_PX);
@@ -345,38 +343,15 @@ export function FileDetailView({
   const estimatedRawHeight = (!isTextLike || showMarkdownPreview ? 0 : lines.length) * lineHeight;
   const isHeightCapped = isVirtualSourceHeightCapped(estimatedRawHeight, 16);
   // 阶段 1（A1-2）：首次打开大代码文件时首帧先按最小 overscan 渲染视口行，下一帧再扩至 20，避免首次挂载与行测量形成 >50ms 停顿。
-  const [codeOverscanExpanded, setCodeOverscanExpanded] = useState(false);
-  useEffect(() => {
-    if (!visible || !isTextLike || showMarkdownPreview || lines.pending || lines.length <= 0) {
-      setCodeOverscanExpanded(false);
-      return;
-    }
-    if (typeof requestAnimationFrame !== "function") {
-      setCodeOverscanExpanded(true);
-      return;
-    }
-    const raf = requestAnimationFrame(() => setCodeOverscanExpanded(true));
-    return () => cancelAnimationFrame(raf);
-  }, [isTextLike, lines.length, lines.pending, showMarkdownPreview, tab.id, visible]);
+  const codeOverscan = useDeferredOverscan(Boolean(visible && isTextLike && !showMarkdownPreview && !lines.pending && lines.length > 0), tab.id, 2, 20);
   const codeLineVirtualizer = useVirtualizer<HTMLDivElement, Element>({
     count: !isTextLike || showMarkdownPreview ? 0 : lines.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => lineHeight,
+    ...createVisibleVirtualizerGuards(lineHeight),
     getItemKey: idx => `${tab.id}:L${idx + 1}`,
-    overscan: codeOverscanExpanded ? 20 : 2,
-    ...(isHeightCapped
-      ? {
-          observeElementOffset: (instance, cb) => {
-            const el = instance.scrollElement;
-            if (!el) return;
-            const emit = (isScrolling: boolean) => cb(mapDomScrollTopToVirtual(el.scrollTop, estimatedRawHeight, el.clientHeight, 16), isScrolling);
-            emit(false);
-            const onScroll = () => emit(true);
-            el.addEventListener("scroll", onScroll, { passive: true });
-            return () => el.removeEventListener("scroll", onScroll);
-          },
-        }
-      : {}),
+    overscan: codeOverscan,
+    ...(isHeightCapped ? { observeElementOffset: createCappedVisibleVirtualOffsetObserver(estimatedRawHeight, 16) } : {}),
   });
 
   const fileSearch = useFileDetailTabSearch({
@@ -414,15 +389,15 @@ export function FileDetailView({
 
   const virtualCodeRows = codeLineVirtualizer.getVirtualItems();
   const lastVisibleRowIndex = virtualCodeRows.length > 0 ? (virtualCodeRows[virtualCodeRows.length - 1]?.index ?? 0) : 0;
-  // 按 v0.1.3 基线还原（UIP-0332）：接入共享 Shiki 增量高亮驱动器，覆盖桌面端、独立预览窗与手机端单文件代码预览。
+  // 按 v0.1.3 基线还原（UIP-0332）& 阶段 3.7（3.7-4）：接入共享 Shiki 增量高亮驱动器，并以 useLayoutEffect 同步订阅/驱动，缓存命中时首帧绘制前即完成着色。
   const [highlightDriver] = useState(() => createFileCodeHighlightDriver());
   const [highlightSnapshot, setHighlightSnapshot] = useState<FileCodeHighlightSnapshot | null>(null);
   const linesGetRef = useRef(lines.get);
   linesGetRef.current = lines.get;
   const codeHighlightKey = buildFileCodeHighlightKey(isTextLike && !showMarkdownPreview, tab.id, tab.path, fileData?.language, fileData?.text ?? "");
 
-  useEffect(() => highlightDriver.subscribe(setHighlightSnapshot), [highlightDriver]);
-  useEffect(() => {
+  useLayoutEffect(() => highlightDriver.subscribe(setHighlightSnapshot), [highlightDriver]);
+  useLayoutEffect(() => {
     highlightDriver.sync({
       enabled: Boolean(codeHighlightKey),
       visible,

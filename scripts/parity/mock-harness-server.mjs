@@ -201,6 +201,8 @@ function createInitialState() {
     historyByThread: buildHistoryFixture(),
     queuesByThread: {},
     workspaceFiles: buildWorkspaceFilesFixture(),
+    workspaceChanges: null,
+    workspaceDiffs: null,
     sharedSettings: buildSharedSettingsFixture(),
     apiLog: [],
   };
@@ -622,14 +624,24 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       };
     }
     if (pathname === "/api/workspace/changes") {
+      const custom = state.workspaceChanges;
+      const baseData = {
+        ok: true,
+        root: WORKSPACE_ROOT_ALPHA,
+        revision: PARITY_HEX_REV_CHANGES,
+        truncated: false,
+        git: { branch: "main", dirty: true },
+      };
+      if (Array.isArray(custom)) {
+        return { status: 200, data: { ...baseData, files: custom } };
+      }
+      if (custom && typeof custom === "object") {
+        return { status: 200, data: { ...baseData, ...custom } };
+      }
       return {
         status: 200,
         data: {
-          ok: true,
-          root: WORKSPACE_ROOT_ALPHA,
-          revision: PARITY_HEX_REV_CHANGES,
-          truncated: false,
-          git: { branch: "main", dirty: true },
+          ...baseData,
           files: [
             { section: "unstaged", path: "src/app.ts", status: "M", additions: 4, deletions: 2 },
             { section: "staged", path: "README.md", status: "M", additions: 2, deletions: 0 },
@@ -640,20 +652,37 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
     if (pathname === "/api/workspace/change") {
       const targetPath = String(body.path || "src/app.ts");
       const section = String(body.section || "unstaged");
-      return {
-        status: 200,
-        data: {
-          ok: true,
-          root: WORKSPACE_ROOT_ALPHA,
-          revision: PARITY_HEX_REV_CHANGE,
-          path: targetPath,
-          section,
-          kind: "text",
-          truncated: false,
-          diff: PARITY_WORKSPACE_DIFF_TEXT,
-          git: { branch: "main", dirty: true },
-        },
+      const repository = typeof body.repository === "string" ? body.repository : "";
+      const diffs = state.workspaceDiffs;
+      let matched = null;
+      if (typeof diffs === "function") {
+        matched = diffs({ path: targetPath, section, repository, body });
+      } else if (diffs && typeof diffs === "object") {
+        matched = diffs[`${repository}::${section}::${targetPath}`] ?? diffs[`${section}::${targetPath}`] ?? diffs[targetPath] ?? diffs["*"] ?? null;
+      }
+      const effectiveRoot =
+        state.workspaceChanges && !Array.isArray(state.workspaceChanges) && typeof state.workspaceChanges.root === "string"
+          ? state.workspaceChanges.root
+          : WORKSPACE_ROOT_ALPHA;
+      const baseData = {
+        ok: true,
+        root: effectiveRoot,
+        revision: PARITY_HEX_REV_CHANGE,
+        path: targetPath,
+        section,
+        ...(repository ? { repository } : {}),
+        kind: "text",
+        truncated: false,
+        diff: PARITY_WORKSPACE_DIFF_TEXT,
+        git: { branch: "main", dirty: true },
       };
+      if (typeof matched === "string") {
+        return { status: 200, data: { ...baseData, diff: matched } };
+      }
+      if (matched && typeof matched === "object") {
+        return { status: 200, data: { ...baseData, ...matched, path: targetPath, section } };
+      }
+      return { status: 200, data: baseData };
     }
     if (pathname === "/api/workspace/paths-exist") {
       const paths = Array.isArray(body.paths) ? body.paths : [];

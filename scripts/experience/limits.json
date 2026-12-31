@@ -119,7 +119,17 @@
     "E29.missingWrapButtons": 0,
     "E29.wrapIsolationFailures": 0,
     "E29.copyMismatches": 0,
-    "E29.shrinkBlankPx": 2
+    "E29.shrinkBlankPx": 2,
+    "E32.maxOffPx": 2,
+    "E32.preSlideNodes": 60,
+    "E32.changesDomButtons": 70,
+    "E32.inactiveLayoutTabs": 0,
+    "E32.firstOpenMaxFrameMs": 50,
+    "E32.reopenMaxFrameMs": 50,
+    "E32.toggleHeavyMaxFrameMs": 50,
+    "E32.reopenMissingHighlight": 0,
+    "E32.keepAliveScrollDriftPx": 2,
+    "E32.keepAliveHeightCollapsePx": 2
   },
   "allowedFailures": {}
 }

@@ -1,6 +1,6 @@
 import { FileIcon, StateBlock, StateStage, cn } from "@elves/ui";
 import type { VirtualItem, Virtualizer } from "@tanstack/react-virtual";
-import type { MouseEvent, MutableRefObject, RefObject } from "react";
+import { type MouseEvent, type MutableRefObject, type RefObject, useEffect, useState } from "react";
 import { type FileCodeHighlightSnapshot, getHighlightedLineTokens } from "../../engines/highlight/sharedHighlighter";
 import { type FileWindowLocalError, parseFileWindowRequestError } from "../runtime/readerController";
 import type { ReaderCodeQuotePayload } from "./MediaLightboxDialogs";
@@ -30,7 +30,7 @@ import {
 } from "./readerStoreHelpers";
 import type { TabSearchStoreHook } from "./tabSearchStore";
 import { renderSourceLineWithSearchHits } from "./useFileDetailTabSearch";
-import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY } from "./virtualSourceLayout";
+import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
 
 // 用户要求：超过 4 MiB 大文本（含超大 HTML 源码与大日志）改为滚动自动加载，去掉分窗按钮条与 4 MiB 提示条；
 // 距上下边界 240px 内自动请求相邻 256 KiB 分段，并与 2 MiB 滑动窗口配合执行顶部滚动位置补偿。
@@ -79,6 +79,135 @@ export interface ShortViewportAutofillState {
   tabId: string;
   count: number;
   lastEnd: number;
+}
+
+export interface MarkdownLightboxState {
+  readonly open: boolean;
+  readonly src: string;
+  readonly alt: string;
+  readonly isDiagram: boolean;
+  readonly trigger: HTMLElement | null;
+}
+
+// 阶段 3.7（3.7-4 & 验收 M1）：非激活保活标签退布局（display:none）期间，忽略 0px 行高、0×0 容器尺寸与 0 滚动偏移，
+// 防止 FilesTreeView / ChangesListView / FileDetailView 虚拟列表总高塌缩与切回时 scrollTop 钳位跳项；
+// 对齐 @tanstack/virtual-core 原生 Math.round 整数像素口径，杜绝亚像素触发 scrollWithAdjustments 漂移。
+export function measureVisibleCodeRowElement(
+  el: Element,
+  fallbackHeight: number,
+  entry?: ResizeObserverEntry,
+  instance?: {
+    readonly indexFromElement?: (element: Element) => number;
+    readonly itemSizeCache?: ReadonlyMap<unknown, number>;
+    readonly options?: { readonly getItemKey?: (index: number) => unknown; readonly estimateSize?: (index: number) => number };
+  },
+): number {
+  const boxBlock = entry?.borderBoxSize?.[0]?.blockSize;
+  const raw = typeof boxBlock === "number" ? Math.round(boxBlock) : (el as HTMLElement).offsetHeight || Math.round(el.getBoundingClientRect().height);
+  if (raw > 0) return raw;
+  if (instance?.indexFromElement && instance.itemSizeCache && instance.options?.getItemKey) {
+    const idx = instance.indexFromElement(el);
+    const cached = instance.itemSizeCache.get(instance.options.getItemKey(idx));
+    if (typeof cached === "number" && cached > 0) return cached;
+    const estimated = instance.options.estimateSize?.(idx);
+    if (typeof estimated === "number" && estimated > 0) return estimated;
+  }
+  return fallbackHeight;
+}
+
+export function observeVisibleVirtualRect(
+  instance: { readonly scrollElement: HTMLDivElement | null },
+  cb: (rect: { width: number; height: number }) => void,
+): void | (() => void) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const emitIfVisible = (width: number, height: number) => {
+    const w = Math.round(width);
+    const h = Math.round(height);
+    if (w > 0 && h > 0) cb({ width: w, height: h });
+  };
+  const initial = el.getBoundingClientRect();
+  emitIfVisible(initial.width, initial.height);
+  if (typeof ResizeObserver !== "function") return;
+  const ro = new ResizeObserver(entries => {
+    const box = entries[0]?.borderBoxSize?.[0];
+    if (box) emitIfVisible(box.inlineSize, box.blockSize);
+    else {
+      const rect = el.getBoundingClientRect();
+      emitIfVisible(rect.width, rect.height);
+    }
+  });
+  ro.observe(el);
+  return () => ro.disconnect();
+}
+
+export function observeVisibleVirtualOffset(
+  instance: { readonly scrollElement: HTMLDivElement | null },
+  cb: (offset: number, isScrolling: boolean) => void,
+): void | (() => void) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const emitIfVisible = (isScrolling: boolean) => {
+    if (el.clientHeight <= 0 || el.closest?.("[hidden]")) return;
+    cb(el.scrollTop, isScrolling);
+  };
+  emitIfVisible(false);
+  const onScroll = () => emitIfVisible(true);
+  const onScrollEnd = () => emitIfVisible(false);
+  el.addEventListener("scroll", onScroll, { passive: true });
+  el.addEventListener("scrollend", onScrollEnd, { passive: true });
+  return () => {
+    el.removeEventListener("scroll", onScroll);
+    el.removeEventListener("scrollend", onScrollEnd);
+  };
+}
+
+export function createVisibleVirtualizerGuards(fallbackHeight: number) {
+  return {
+    measureElement: (el: Element, entry?: ResizeObserverEntry, instance?: Parameters<typeof measureVisibleCodeRowElement>[3]) =>
+      measureVisibleCodeRowElement(el, fallbackHeight, entry, instance),
+    observeElementRect: observeVisibleVirtualRect,
+    observeElementOffset: observeVisibleVirtualOffset,
+  };
+}
+
+// 阶段 3.7 [MUST-2]：超长文件限高压缩模式（isHeightCapped）同步复用隐藏态防 0 守卫，
+// 避免保活隐藏（display:none）期间回写 0 偏移导致切回后跳行。
+export function useDeferredOverscan(active: boolean, resetKey: string, initialOverscan: number, expandedOverscan: number): number {
+  const [expanded, setExpanded] = useState(() => active && typeof requestAnimationFrame !== "function");
+  useEffect(() => {
+    if (!active) {
+      setExpanded(false);
+      return;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      setExpanded(true);
+      return;
+    }
+    const raf = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(raf);
+  }, [active, resetKey]);
+  return expanded ? expandedOverscan : initialOverscan;
+}
+
+export function createCappedVisibleVirtualOffsetObserver(estimatedRawHeight: number, paddingBottom: number) {
+  return (instance: { readonly scrollElement: HTMLDivElement | null }, cb: (offset: number, isScrolling: boolean) => void): void | (() => void) => {
+    const el = instance.scrollElement;
+    if (!el) return;
+    const emitIfVisible = (isScrolling: boolean) => {
+      if (el.clientHeight <= 0 || el.closest?.("[hidden]")) return;
+      cb(mapDomScrollTopToVirtual(el.scrollTop, estimatedRawHeight, el.clientHeight, paddingBottom), isScrolling);
+    };
+    emitIfVisible(false);
+    const onScroll = () => emitIfVisible(true);
+    const onScrollEnd = () => emitIfVisible(false);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("scrollend", onScrollEnd, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scrollend", onScrollEnd);
+    };
+  };
 }
 
 export function executeTextWindowAutoLoad(params: {
@@ -494,7 +623,9 @@ export function renderVirtualSourceCodeView({
             key={virtualRow.key}
             data-index={virtualRow.index}
             data-file-line={lineNo}
-            ref={codeLineVirtualizer.measureElement}
+            // 阶段 3.7（A-06）：非换行模式（whitespace-pre）每行严格等高，跳过逐行 ref 测量避免首开 2,000 行代码 45 次同步 offsetHeight 强制重排（35ms+）；
+            // 开启自动换行时保持 measureElement 挂载与隐藏态 itemSizeCache 防塌缩守卫。
+            ref={wrapLines ? codeLineVirtualizer.measureElement : undefined}
             style={{
               position: "absolute",
               top: 8,

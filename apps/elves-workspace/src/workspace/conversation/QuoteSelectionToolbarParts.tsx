@@ -267,6 +267,7 @@ export function DesktopSelectionToolbarView({
   desktopBar,
   desktopClosing,
   desktopToolbarRef,
+  elevatedLayer = false,
   onTransitionEnd,
   onQuote,
   onCopy,
@@ -274,6 +275,7 @@ export function DesktopSelectionToolbarView({
   readonly desktopBar: FloatingBarPosition;
   readonly desktopClosing: boolean;
   readonly desktopToolbarRef: RefObject<HTMLDivElement | null>;
+  readonly elevatedLayer?: boolean;
   readonly onTransitionEnd: (event: TransitionEvent<HTMLDivElement>) => void;
   readonly onQuote: (candidate: ExtractedSelectionQuoteCandidate) => void;
   readonly onCopy: (rawText: string) => void;
@@ -287,7 +289,8 @@ export function DesktopSelectionToolbarView({
       style={{ left: `${desktopBar.left}px`, top: `${desktopBar.top}px` }}
       onTransitionEnd={onTransitionEnd}
       className={cn(
-        "quote-selection-toolbar fixed z-[345] inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none",
+        "quote-selection-toolbar fixed inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none",
+        elevatedLayer ? "z-[calc(var(--z-modal,500)+35)]" : "z-[345]",
         desktopClosing && "is-closing",
       )}
     >

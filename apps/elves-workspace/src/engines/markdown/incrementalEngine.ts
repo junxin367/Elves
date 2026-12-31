@@ -1419,7 +1419,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     const fullText = String(fullTextInput ?? "");
     reset();
     longParseText = fullText;
-    longParseChunkChars = Math.max(4096, chunkSizeChars);
+    longParseChunkChars = Math.max(1024, chunkSizeChars);
     if (fullText.length <= longParseChunkChars) {
       const snapshot = update(fullText, { streaming: false });
       longParseCursor = fullText.length;

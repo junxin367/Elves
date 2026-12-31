@@ -30,4 +30,18 @@ export {
   preparePatchTextForPierre,
   stripDiffFileHeaders,
 } from "./pierreDiff";
+export {
+  PIERRE_DIFF_CACHE_MAX_BYTES,
+  PIERRE_DIFF_CACHE_MAX_ENTRIES,
+  type PierreDiffCacheStats,
+  buildPierreDiffCacheKeyPrefix,
+  clearPierreDiffCache,
+  estimatePierrePatchBytes,
+  getPierreDiffCacheStats,
+  peekCachedPierrePatchFiles,
+  peekCachedPierreUnifiedDiffView,
+  storeCachedPierrePatchFiles,
+  storeCachedPierreUnifiedDiffView,
+} from "./pierreDiffCache";
+export { acquirePierrePool, getPierrePoolStatus, prewarmPierrePoolOnIdle } from "./pierreWorkerPool";
 export { VirtualizedDiffView, type VirtualizedDiffViewProps } from "./VirtualizedDiffView";

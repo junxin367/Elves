@@ -1,5 +1,5 @@
 import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn } from "@elves/ui";
-import { type KeyboardEvent, type MouseEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type FlattenedFileTreeRow,
   type ProjectFileSearchDriver,
@@ -18,7 +18,6 @@ import {
   type ReaderGitBranchInfo,
   type ReaderStoreHook,
   type ReaderTab,
-  buildChangesGroupKey,
   displayWorkspaceName,
   displayWorkspacePath,
   filterFileTree,
@@ -430,6 +429,7 @@ export function useRestoredScrollTop(tabId: string, scrollTop: number, onScrollT
   const handleScroll = useCallback(() => {
     const el = ref.current;
     if (!el) return;
+    if (el.clientHeight === 0 || Boolean(el.closest?.("[hidden]"))) return;
     onScrollTopChange(el.scrollTop);
   }, [onScrollTopChange]);
 
@@ -715,11 +715,43 @@ export function ChangesListEmptyOrErrorState({
   );
 }
 
-export function ChangesRepoGroupSection({
-  repo,
-  needle,
-  isRepoCollapsed,
-  collapsedMap,
+export type ChangesVirtualRow =
+  | {
+      readonly kind: "repo-header";
+      readonly key: string;
+      readonly repo: ChangesRepositoryGroup;
+      readonly isRepoCollapsed: boolean;
+      readonly estimatedHeight: number;
+    }
+  | {
+      readonly kind: "repo-notice";
+      readonly key: string;
+      readonly repo: ChangesRepositoryGroup;
+      readonly noticeKind: "error" | "truncated";
+      readonly text: string;
+      readonly estimatedHeight: number;
+    }
+  | {
+      readonly kind: "section-header";
+      readonly key: string;
+      readonly repo: ChangesRepositoryGroup;
+      readonly sectionKey: string;
+      readonly sectionLabel: string;
+      readonly itemCount: number;
+      readonly isSecCollapsed: boolean;
+      readonly estimatedHeight: number;
+    }
+  | {
+      readonly kind: "change-file";
+      readonly key: string;
+      readonly repo: ChangesRepositoryGroup;
+      readonly sectionLabel: string;
+      readonly item: ReaderChangeEntry;
+      readonly estimatedHeight: number;
+    };
+
+export const ChangesRepoGroupSection = memo(function ChangesRepoGroupSection({
+  row,
   sourceThreadId,
   sourceProjectId,
   rowGesture,
@@ -729,10 +761,7 @@ export function ChangesRepoGroupSection({
   onItemHoverPrefetch,
   onItemHoverCancel,
 }: {
-  readonly repo: ChangesRepositoryGroup;
-  readonly needle: string;
-  readonly isRepoCollapsed: boolean;
-  readonly collapsedMap: Readonly<Record<string, boolean>>;
+  readonly row: ChangesVirtualRow;
   readonly sourceThreadId?: string;
   readonly sourceProjectId?: string;
   readonly rowGesture: WorkspaceRowContextGestureController;
@@ -742,12 +771,15 @@ export function ChangesRepoGroupSection({
   readonly onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
   readonly onItemHoverCancel?: () => void;
 }) {
-  return (
-    <div data-change-repo={repo.path || "root"} className="flex flex-col">
-      {repo.useRepoHeader ? (
+  const { repo } = row;
+  const repoAttr = repo.path || "root";
+
+  if (row.kind === "repo-header") {
+    return (
+      <div data-change-repo={repoAttr} className="flex flex-col">
         <button
           type="button"
-          aria-expanded={!isRepoCollapsed}
+          aria-expanded={!row.isRepoCollapsed}
           title={displayWorkspacePath(repo.root) || repo.label}
           onClick={() => onToggleRepo(repo.key)}
           className={cn(
@@ -756,7 +788,7 @@ export function ChangesRepoGroupSection({
           )}
         >
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
-            <Icon name={isRepoCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
+            <Icon name={row.isRepoCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
             <span className="session-tools-repository-label min-w-0 flex-[0_1_auto] truncate text-[0.85714rem] font-semibold text-fg">
               {`${repo.label} · ${repo.fileCount}`}
             </span>
@@ -779,71 +811,69 @@ export function ChangesRepoGroupSection({
             </span>
           ) : null}
         </button>
-      ) : null}
+      </div>
+    );
+  }
 
-      {!isRepoCollapsed ? (
-        <div className="divide-y divide-line/60">
-          {repo.error ? (
-            <p role="status" className="m-0 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-danger-text">
-              {repo.error}
-            </p>
-          ) : null}
-          {repo.truncated ? (
-            <p role="status" className="m-0 bg-side/40 px-3 py-1.5 text-[length:var(--menu-description-font-size,11px)] text-warning-text">
-              此仓库仅显示部分变更。
-            </p>
-          ) : null}
+  if (row.kind === "repo-notice") {
+    return (
+      <div data-change-repo={repoAttr} className="flex flex-col">
+        <p
+          role="status"
+          className={
+            row.noticeKind === "error"
+              ? "m-0 border-b border-line/60 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-danger-text"
+              : "m-0 border-b border-line/60 bg-side/40 px-3 py-1.5 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
+          }
+        >
+          {row.text}
+        </p>
+      </div>
+    );
+  }
 
-          {repo.sections.map(group => {
-            const secKey = buildChangesGroupKey(repo.path, group.section);
-            const isSecCollapsed = !needle && collapsedMap[secKey] === true;
-            return (
-              <section key={secKey} aria-label={`${repo.label} ${group.label}`}>
-                <button
-                  type="button"
-                  aria-expanded={!isSecCollapsed}
-                  onClick={() => onToggleSection(secKey)}
-                  className={cn(
-                    "session-tools-section-header elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
-                    "text-[0.78571rem] font-medium text-fg-secondary cursor-pointer hover:bg-hover",
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Icon name={isSecCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
-                    <span className="truncate">{group.label}</span>
-                  </span>
-                  <Badge variant="neutral" size="sm" className="h-[18px] text-[0.71429rem]">
-                    {group.items.length}
-                  </Badge>
-                </button>
+  if (row.kind === "section-header") {
+    return (
+      <div data-change-repo={repoAttr} className="flex flex-col">
+        <section aria-label={`${repo.label} ${row.sectionLabel}`}>
+          <button
+            type="button"
+            aria-expanded={!row.isSecCollapsed}
+            onClick={() => onToggleSection(row.sectionKey)}
+            className={cn(
+              "session-tools-section-header elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 border-b border-line/60 bg-side/50 px-3 text-left",
+              "text-[0.78571rem] font-medium text-fg-secondary cursor-pointer hover:bg-hover",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Icon name={row.isSecCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
+              <span className="truncate">{row.sectionLabel}</span>
+            </span>
+            <Badge variant="neutral" size="sm" className="h-[18px] text-[0.71429rem]">
+              {row.itemCount}
+            </Badge>
+          </button>
+        </section>
+      </div>
+    );
+  }
 
-                {!isSecCollapsed ? (
-                  <div className="py-1">
-                    {group.items.map(item => {
-                      const directoryLine = formatChangeDirectoryLine(item.path, item.oldPath);
-                      const rowKey = `${item.repository ?? ""}::${item.section}::${item.path}`;
-                      return (
-                        <ChangesSectionItemButton
-                          key={rowKey}
-                          item={item}
-                          directoryLine={directoryLine}
-                          useRepoHeader={repo.useRepoHeader}
-                          sourceThreadId={sourceThreadId}
-                          sourceProjectId={sourceProjectId}
-                          rowGesture={rowGesture}
-                          onOpenDiff={onOpenDiff}
-                          onItemHoverPrefetch={onItemHoverPrefetch}
-                          onItemHoverCancel={onItemHoverCancel}
-                        />
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-        </div>
-      ) : null}
+  const directoryLine = formatChangeDirectoryLine(row.item.path, row.item.oldPath);
+  return (
+    <div data-change-repo={repoAttr} className="flex flex-col">
+      <section aria-label={`${repo.label} ${row.sectionLabel}`} className="py-0.5">
+        <ChangesSectionItemButton
+          item={row.item}
+          directoryLine={directoryLine}
+          useRepoHeader={repo.useRepoHeader}
+          sourceThreadId={sourceThreadId}
+          sourceProjectId={sourceProjectId}
+          rowGesture={rowGesture}
+          onOpenDiff={onOpenDiff}
+          onItemHoverPrefetch={onItemHoverPrefetch}
+          onItemHoverCancel={onItemHoverCancel}
+        />
+      </section>
     </div>
   );
-}
+});

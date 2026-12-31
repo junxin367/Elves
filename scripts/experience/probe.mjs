@@ -143,12 +143,7 @@ export function makeCheckResult({
   };
 }
 
-export function frameStats(frames) {
-  const diffs = [];
-  for (let i = 1; i < frames.length; i += 1) {
-    const dt = frames[i].t - frames[i - 1].t;
-    if (dt > 0) diffs.push(dt);
-  }
+export function frameStatsFromDiffs(diffs) {
   if (!diffs.length) {
     return { frames: 0, avgFps: 0, medianMs: 0, p95Ms: 0, maxMs: 0, slowFramePct: 0, over50MsCount: 0 };
   }
@@ -162,6 +157,22 @@ export function frameStats(frames) {
     slowFramePct: round1((100 * diffs.filter(x => x > 20).length) / diffs.length),
     over50MsCount: diffs.filter(x => x > 50).length,
   };
+}
+
+export function mergeFrameStats(windows) {
+  const diffs = [];
+  for (const frames of windows) {
+    if (!Array.isArray(frames)) continue;
+    for (let i = 1; i < frames.length; i += 1) {
+      const dt = frames[i].t - frames[i - 1].t;
+      if (dt > 0) diffs.push(dt);
+    }
+  }
+  return frameStatsFromDiffs(diffs);
+}
+
+export function frameStats(frames) {
+  return mergeFrameStats([frames]);
 }
 
 /**

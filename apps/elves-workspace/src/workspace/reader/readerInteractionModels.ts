@@ -459,6 +459,7 @@ export function focusWorkspaceReaderToggle(doc?: Document | null): boolean {
   const anyPermanent = outsidePermanent ?? candidates.find(el => !isPinned(el) && isUsable(el));
   const chosen = anyPermanent ?? candidates.find(el => !el.closest(".workspace-reader") && isUsable(el)) ?? candidates.find(isUsable) ?? candidates[0] ?? null;
   if (!chosen || typeof chosen.focus !== "function") return false;
+  if (targetDoc.activeElement === chosen) return true;
   chosen.focus({ preventScroll: true });
   return true;
 }
@@ -740,5 +741,101 @@ export function createMobileReaderHistoryController(options: MobileReaderHistory
       setBackPending(false);
       clearRoute();
     },
+  };
+}
+
+/** 阶段 3.7（A-06）：调度待挂载重型载荷令牌的次帧提交；含重型 Diff 时经独立宏任务预热补丁解析缓存后再进次帧 rAF。 */
+export function scheduleStagedTokensCommit(params: {
+  readonly tokensToCommit: ReadonlyArray<string>;
+  readonly hasDiffPrewarm: boolean;
+  readonly onPrewarmDiffs: () => void;
+  readonly onCommit: (updater: (prev: ReadonlySet<string>) => ReadonlySet<string>) => void;
+}): () => void {
+  const { tokensToCommit, hasDiffPrewarm, onPrewarmDiffs, onCommit } = params;
+  let rafId: number | null = null;
+  let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+  const commitTokens = () => {
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      onCommit(prev => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const token of tokensToCommit) {
+          if (!next.has(token)) {
+            next.add(token);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+  };
+  if (hasDiffPrewarm) {
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = null;
+      onPrewarmDiffs();
+      commitTokens();
+    }, 0);
+  } else {
+    commitTokens();
+  }
+  return () => {
+    if (prewarmTimer !== null) clearTimeout(prewarmTimer);
+    if (rafId !== null) cancelAnimationFrame(rafId);
+  };
+}
+
+export interface ReaderTabBarHandlerStoreLike<TLauncher = never> {
+  getState: () => {
+    selectTab: (tabId: string, scopeKey?: string) => void;
+    closeTab: (tabId: string, scopeKey?: string) => void;
+    closeOtherTabs: (tabId: string, scopeKey?: string) => void;
+    closeTabsToLeft: (tabId: string, scopeKey?: string) => void;
+    closeTabsToRight: (tabId: string, scopeKey?: string) => void;
+    closeAllTabs: (scopeKey?: string) => void;
+    setPanelOpen: (open: boolean, scopeKey?: string) => void;
+    setTabBarScrollLeft: (scrollLeft: number, scopeKey?: string) => void;
+    openTab: (input: { kind: "launcher"; launcherData?: TLauncher | null }, scopeKey?: string) => unknown;
+  };
+}
+
+/** 构造稳定引用的 ReaderTabBar 事件处理器集合，配合 ReaderTabBar memo 防止推栏滑入期载荷更新重算标签栏。 */
+export function createReaderTabBarHandlers<TLauncher>(params: {
+  readonly activeScopeKey: string | null;
+  readonly store: ReaderTabBarHandlerStoreLike<TLauncher>;
+  readonly runTabBarClose: (scopeKey: string, action: () => void) => void;
+  readonly showLauncherButton: boolean;
+  readonly launcherCapabilities?: TLauncher | null;
+}) {
+  const { activeScopeKey, store, runTabBarClose, showLauncherButton, launcherCapabilities } = params;
+  return {
+    onSelectTab: (tabId: string) => {
+      if (activeScopeKey) store.getState().selectTab(tabId, activeScopeKey);
+    },
+    onCloseTab: (tabId: string) => {
+      if (activeScopeKey) runTabBarClose(activeScopeKey, () => store.getState().closeTab(tabId, activeScopeKey));
+    },
+    onCloseOtherTabs: (tabId: string) => {
+      if (activeScopeKey) runTabBarClose(activeScopeKey, () => store.getState().closeOtherTabs(tabId, activeScopeKey));
+    },
+    onCloseTabsToLeft: (tabId: string) => {
+      if (activeScopeKey) runTabBarClose(activeScopeKey, () => store.getState().closeTabsToLeft(tabId, activeScopeKey));
+    },
+    onCloseTabsToRight: (tabId: string) => {
+      if (activeScopeKey) runTabBarClose(activeScopeKey, () => store.getState().closeTabsToRight(tabId, activeScopeKey));
+    },
+    onCloseAllTabs: () => {
+      if (activeScopeKey) runTabBarClose(activeScopeKey, () => store.getState().closeAllTabs(activeScopeKey));
+    },
+    onHidePanel: () => {
+      if (activeScopeKey) store.getState().setPanelOpen(false, activeScopeKey);
+    },
+    onScrollLeftChange: (scrollLeft: number) => {
+      if (activeScopeKey) store.getState().setTabBarScrollLeft(scrollLeft, activeScopeKey);
+    },
+    onOpenLauncher:
+      showLauncherButton && activeScopeKey
+        ? () => store.getState().openTab({ kind: "launcher", launcherData: launcherCapabilities ?? null }, activeScopeKey)
+        : undefined,
   };
 }

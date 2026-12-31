@@ -1,5 +1,5 @@
 import { Badge, Button, Icon, StateBlock, StateStage, cn } from "@elves/ui";
-import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type DiffSelectionQuotePayload,
   type PierreUnifiedDiffView,
@@ -203,8 +203,8 @@ function useDiffTabSearchBinding(params: {
   const { tab, visible, canSearchDiff, firstFile, rootRef, diffScrollerEl, searchStore } = params;
   const searchEntry = useScopedTabSearchEntry(tab.scopeKey, tab.id, searchStore);
   const diffView: PierreUnifiedDiffView | null = useMemo(
-    () => (canSearchDiff && firstFile && firstFile.hunks.length > 0 ? buildPierreUnifiedDiffView(firstFile) : null),
-    [canSearchDiff, firstFile],
+    () => (searchEntry.open && canSearchDiff && firstFile && firstFile.hunks.length > 0 ? buildPierreUnifiedDiffView(firstFile) : null),
+    [canSearchDiff, firstFile, searchEntry.open],
   );
   const compiled = useMemo(
     () =>
@@ -222,7 +222,9 @@ function useDiffTabSearchBinding(params: {
   );
   const total = searchResult?.total ?? 0;
   const scrollerFocusRef = useRef<HTMLElement | null>(null);
-  scrollerFocusRef.current = diffScrollerEl;
+  useLayoutEffect(() => {
+    scrollerFocusRef.current = diffScrollerEl;
+  }, [diffScrollerEl]);
 
   const openSearch = useCallback((sel?: string) => searchStore.getState().openSearch(tab.scopeKey, tab.id, sel), [searchStore, tab.id, tab.scopeKey]);
   const closeSearch = useCallback(() => {
@@ -296,9 +298,11 @@ function useDiffDetailRefreshAndScroll({
   readonly onRefresh?: () => void | Promise<unknown>;
 }) {
   const isSearchingRef = useRef(isSearching);
-  isSearchingRef.current = isSearching;
   const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  useLayoutEffect(() => {
+    isSearchingRef.current = isSearching;
+    visibleRef.current = visible;
+  }, [isSearching, visible]);
   const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
   // 按 6072e9be6 恢复（LP-0271）：仅用户手动点击刷新期间禁用刷新按钮并标记 aria-busy 防重入，后台静默更新不禁用。
   const [manualRefreshing, setManualRefreshing] = useState(false);

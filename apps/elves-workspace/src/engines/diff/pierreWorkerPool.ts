@@ -16,8 +16,22 @@ let consumers = 0;
 let current: Promise<WorkerPoolManager | undefined> | undefined;
 let allocation: WorkerLease | undefined;
 let idle: ReturnType<typeof setTimeout> | undefined;
+let prewarmScheduled = false;
+let prewarmCancel: (() => void) | undefined;
+
+function cancelScheduledPrewarm() {
+  if (!prewarmCancel) {
+    prewarmScheduled = false;
+    return;
+  }
+  const cancel = prewarmCancel;
+  prewarmCancel = undefined;
+  prewarmScheduled = false;
+  cancel();
+}
 
 function disposePool() {
+  cancelScheduledPrewarm();
   clearTimeout(idle);
   current = undefined;
   terminateWorkerPoolSingleton();
@@ -63,6 +77,7 @@ async function createPool(signal: AbortSignal): Promise<WorkerPoolManager | unde
 }
 
 export function acquirePierrePool() {
+  cancelScheduledPrewarm();
   clearTimeout(idle);
   consumers++;
   const ready = (current ??= createPool(workerRuntime.signal));
@@ -77,8 +92,55 @@ export function acquirePierrePool() {
         void ready.then(pool => {
           if (!pool && current === ready) current = undefined;
         });
-        idle = setTimeout(disposePool, 60_000);
+        if (current === ready) {
+          idle = setTimeout(disposePool, 60_000);
+        }
       }
     },
+  };
+}
+
+/**
+ * 浏览器空闲时提前温热 @pierre/diffs Worker 池以消除首次打开 Diff 的脚本与 Shiki 冷启动延迟；
+ * 就绪后立即归还 lease（使 consumers 回 0），既保留 60 秒空闲温热窗口又允许 highlight 任务随时按预算回收让位。
+ */
+export function prewarmPierrePoolOnIdle(): void {
+  // 低预算/移动端（limit <= 2、highlightCap = 1）不在仅看变更列表时预拉 Diff Worker，避免后台抢占唯一高亮槽位或无谓下载 Shiki chunk。
+  if (typeof Worker !== "function" || workerRuntime.signal.aborted || workerRuntime.budget.limit <= 2) return;
+  if (consumers > 0 || current || prewarmScheduled) return;
+  prewarmScheduled = true;
+
+  const run = () => {
+    prewarmScheduled = false;
+    prewarmCancel = undefined;
+    if (workerRuntime.signal.aborted || consumers > 0 || current) return;
+    const lease = acquirePierrePool();
+    void lease.ready.finally(() => {
+      lease.release();
+    });
+  };
+
+  const idleGlobal = globalThis as {
+    requestIdleCallback?: (callback: () => void, options?: { readonly timeout?: number }) => number;
+    cancelIdleCallback?: (handle: number) => void;
+  };
+  if (typeof idleGlobal.requestIdleCallback === "function") {
+    const handle = idleGlobal.requestIdleCallback(run, { timeout: 600 });
+    prewarmCancel = () => {
+      if (typeof idleGlobal.cancelIdleCallback === "function") {
+        idleGlobal.cancelIdleCallback(handle);
+      }
+    };
+    return;
+  }
+  const timer = setTimeout(run, 120);
+  prewarmCancel = () => clearTimeout(timer);
+}
+
+export function getPierrePoolStatus(): { readonly consumers: number; readonly hasPool: boolean; readonly prewarmPending: boolean } {
+  return {
+    consumers,
+    hasPool: Boolean(current),
+    prewarmPending: prewarmScheduled,
   };
 }

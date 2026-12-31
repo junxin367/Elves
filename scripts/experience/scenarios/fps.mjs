@@ -2,10 +2,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CdpClient } from "../../harness-browser-cdp.mjs";
+import { CdpClient, waitForPageCondition } from "../../harness-browser-cdp.mjs";
 import { launchElvesDebugProcess } from "../../harness-browser-launcher.mjs";
 import { startMockHarnessServer } from "../../parity/mock-harness-server.mjs";
-import { frameStats, pct, round1, sleep } from "../probe.mjs";
+import { frameStats, mergeFrameStats, pct, round1, sleep } from "../probe.mjs";
 import {
   LONG_LIST_TEXT,
   LONG_PARA_TEXT,
@@ -20,8 +20,21 @@ import {
   playPreparedRecording,
   prepareRecording,
   resolveFixturePath,
+  startRecordedAgyStream,
+  switchThreadInApp,
+  waitStreamAnswerVisible,
 } from "../replay.mjs";
 import { buildFileLinkHistoryMap, buildTwoThousandLineFile, clickMessageFileLink } from "./e10.mjs";
+import {
+  HEAVY_CHANGES_BUTTON_SELECTOR,
+  buildHeavyWorkspaceStatePatch,
+  openFileFromFilesTree,
+  openMenuEntry,
+  waitClickableChangesButton,
+  waitDiffRenderedLines,
+  waitFilesTreeReady,
+  waitMarkdownReadyChars,
+} from "./e32.mjs";
 
 const THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued", "th-approvals"];
 
@@ -116,6 +129,24 @@ async function measurePlainFps(opts) {
   return measureRecordedStreamFps({ ...opts, historyTurns: 12, endWaitMs: 300 });
 }
 
+async function measureReaderToggleWindow(cdp, contextLabel) {
+  const w0 = await cdp.eval("window.__ux.readerWidth()");
+  if (w0 <= 50) throw new Error(`右侧标签页初始未展开（w0=${w0}px，${contextLabel}）`);
+  await cdp.eval("window.__ux.start({ light: true }); 1");
+  await sleep(60);
+  await clickElement(cdp, READER_TOGGLE_SELECTORS);
+  await sleep(450);
+  const w1 = await cdp.eval("window.__ux.readerWidth()");
+  await clickElement(cdp, READER_TOGGLE_SELECTORS);
+  await sleep(450);
+  const data = await cdp.eval("window.__ux.stop()");
+  const w2 = await cdp.eval("window.__ux.readerWidth()");
+  if (w1 > 5 || w2 <= 50) {
+    throw new Error(`右侧标签页切换未真实生效（宽 ${w0}→${w1}→${w2}，${contextLabel}）`);
+  }
+  return frameStats(data.frames);
+}
+
 async function measureToggleFps({ width, streaming, assetRoot, fixturesDir, externalCdp, sharedMock }) {
   const setup = await openFourThreadToggleSetup({
     threadIds: THREAD_IDS,
@@ -130,24 +161,7 @@ async function measureToggleFps({ width, streaming, assetRoot, fixturesDir, exte
     sharedMock,
   });
   try {
-    const { cdp } = setup;
-    const w0 = await cdp.eval("window.__ux.readerWidth()");
-    if (w0 <= 50) {
-      throw new Error(`右侧标签页初始未展开（w0=${w0}px，width=${width}，streaming=${streaming}）`);
-    }
-    await cdp.eval("window.__ux.start({ light: true }); 1");
-    await sleep(60);
-    await clickElement(cdp, READER_TOGGLE_SELECTORS);
-    await sleep(450);
-    const w1 = await cdp.eval("window.__ux.readerWidth()");
-    await clickElement(cdp, READER_TOGGLE_SELECTORS);
-    await sleep(450);
-    const data = await cdp.eval("window.__ux.stop()");
-    const w2 = await cdp.eval("window.__ux.readerWidth()");
-    if (w1 > 5 || w2 <= 50) {
-      throw new Error(`右侧标签页切换未真实生效（宽 ${w0}→${w1}→${w2}，width=${width}，streaming=${streaming}）`);
-    }
-    return frameStats(data.frames);
+    return await measureReaderToggleWindow(setup.cdp, `width=${width}，streaming=${streaming}`);
   } finally {
     await setup.close();
   }
@@ -246,6 +260,180 @@ async function measureOpenFileFps({ secondTime, assetRoot, externalCdp, sharedMo
   }
 }
 
+async function runWithHeavyStreamWorkspace(opts, body) {
+  const tid = THREAD_IDS[0];
+  const ids = opts.fourThreads ? THREAD_IDS : [tid];
+  const historyMap = opts.withFileLinks
+    ? buildFileLinkHistoryMap(ids)
+    : Object.fromEntries(ids.map((id, idx) => [id, buildHistory(18, { prefix: `hf${idx}` })]));
+
+  const app = await openWorkspaceApp({
+    assetRoot: opts.assetRoot,
+    history: historyMap,
+    startThread: tid,
+    width: 1440,
+    height: 1000,
+    externalCdp: opts.externalCdp,
+    sharedMock: opts.sharedMock,
+    patchState: buildHeavyWorkspaceStatePatch(tid),
+  });
+  let stream = null;
+  try {
+    if (opts.fourThreads) {
+      for (const id of [...THREAD_IDS.slice(1), tid]) await switchThreadInApp(app.cdp, id, 200);
+    }
+    stream = startRecordedAgyStream({ fixturesDir: opts.fixturesDir, mock: app.mock, threadId: tid, baseHistory: historyMap[tid], repeats: 8 });
+    await stream.textStarted;
+    await waitStreamAnswerVisible(app.cdp, stream.answerIds);
+    await sleep(opts.afterVisibleSleepMs ?? 350);
+    return await body(app.cdp, stream.answerIds);
+  } finally {
+    stream?.stop();
+    await app.close();
+  }
+}
+
+async function readStreamAnswerChars(cdp, answerIds) {
+  return cdp.eval(`(() => {
+    const s = window.__ux?.scroller?.();
+    return s ? ${JSON.stringify(answerIds)}.reduce((sum, id) => sum + (s.querySelector('[data-row-id="' + id + '"]')?.textContent?.length ?? 0), 0) : 0;
+  })()`);
+}
+
+async function measureStreamChangesDiffFps({ secondTime, assetRoot, fixturesDir, externalCdp, sharedMock }) {
+  return runWithHeavyStreamWorkspace({ assetRoot, fixturesDir, externalCdp, sharedMock, fourThreads: true }, async (cdp, answerIds) => {
+    if (secondTime) {
+      await openMenuEntry(cdp, "变更");
+      await waitClickableChangesButton(cdp, HEAVY_CHANGES_BUTTON_SELECTOR);
+      await clickElement(cdp, [HEAVY_CHANGES_BUTTON_SELECTOR]);
+      await waitDiffRenderedLines(cdp);
+      await sleep(250);
+      await cdp.eval(`(() => {
+        const diffTab = document.querySelector('.workspace-reader [data-reader-tab-kind="diff"] button[aria-label^="关闭"]');
+        if (diffTab) diffTab.click();
+        return 1;
+      })()`);
+      await sleep(250);
+      await waitClickableChangesButton(cdp, HEAVY_CHANGES_BUTTON_SELECTOR);
+    }
+
+    const charsBefore = await readStreamAnswerChars(cdp, answerIds);
+    await cdp.eval("window.__ux.start({ light: true }); 1");
+    await sleep(60);
+    if (!secondTime) {
+      await openMenuEntry(cdp, "变更");
+      await waitClickableChangesButton(cdp, HEAVY_CHANGES_BUTTON_SELECTOR);
+      await sleep(120);
+    }
+    await clickElement(cdp, [HEAVY_CHANGES_BUTTON_SELECTOR]);
+    const diffLines = await waitDiffRenderedLines(cdp);
+    await sleep(220);
+    const data = await cdp.eval("window.__ux.stop()");
+    const charsAfter = await readStreamAnswerChars(cdp, answerIds);
+    if (diffLines < 1) {
+      throw new Error(`流式打开变更与Diff未渲染差异行（secondTime=${secondTime}）`);
+    }
+    if (charsAfter <= charsBefore) {
+      throw new Error(`流式打开变更与Diff测量窗口内正文未继续增长（secondTime=${secondTime}，${charsBefore} → ${charsAfter}），已退化为静态打开`);
+    }
+    return frameStats(data.frames);
+  });
+}
+
+async function measureHeavyDiffToggleFps({ assetRoot, fixturesDir, externalCdp, sharedMock }) {
+  return runWithHeavyStreamWorkspace({ assetRoot, fixturesDir, externalCdp, sharedMock, fourThreads: true }, async (cdp, answerIds) => {
+    // 同时保活 4 个重型标签（变更列表 + 1,500 行 Diff + 2,000 行代码 + 40 KiB Markdown），并以 Diff 为当前激活页执行推栏开关
+    await openMenuEntry(cdp, "变更");
+    const changesReady = await waitClickableChangesButton(cdp, HEAVY_CHANGES_BUTTON_SELECTOR);
+    if (!changesReady) throw new Error("重型Diff推栏前置失败：变更列表未就绪");
+    await clickElement(cdp, [HEAVY_CHANGES_BUTTON_SELECTOR]);
+    const diffLines = await waitDiffRenderedLines(cdp);
+    if (diffLines < 1) throw new Error(`重型Diff推栏前置失败：1,500 行 Diff 未渲染（lines=${diffLines}）`);
+    await openMenuEntry(cdp, "文件");
+    const filesReady = await waitFilesTreeReady(cdp);
+    if (!filesReady) throw new Error("重型Diff推栏前置失败：文件树未就绪");
+    await openFileFromFilesTree(cdp, "src/app.ts");
+    await waitForPageCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-tab-keepalive-tab][data-keepalive-visible="true"] [data-reader-view="file"][data-file-path="src/app.ts"] [data-file-line]'))`,
+      { timeoutMs: 8000, intervalMs: 25 },
+    );
+    await openMenuEntry(cdp, "文件");
+    const filesReadyForMd = await waitFilesTreeReady(cdp);
+    if (!filesReadyForMd) throw new Error("重型Diff推栏前置失败：打开 MD 前文件树未就绪");
+    await clickElement(cdp, ['[data-tab-keepalive-tab][data-keepalive-visible="true"] [data-reader-view="files"] [role="treeitem"]'], "README.md", false);
+    const mdChars = await waitMarkdownReadyChars(cdp);
+    if (mdChars < 100) throw new Error(`重型Diff推栏前置失败：40 KiB Markdown 未就绪（chars=${mdChars}）`);
+    // 切回 Diff 标签作为当前激活页，确保推栏直接重排重型 Diff 且其余 3 个后台保活标签静默隐藏
+    await clickElement(cdp, ['.workspace-reader [data-reader-tab-kind="diff"] button[role="tab"]']);
+    const finalDiffLines = await waitDiffRenderedLines(cdp);
+    const keepAliveCount = await cdp.eval(`document.querySelectorAll('[data-tab-keepalive-tab]').length`);
+    if (finalDiffLines < 1 || keepAliveCount < 4) {
+      throw new Error(`重型Diff推栏前置失败：切回 Diff 失败或保活标签不足（diffLines=${finalDiffLines}, keepAlive=${keepAliveCount}）`);
+    }
+    await sleep(250);
+
+    const charsBefore = await readStreamAnswerChars(cdp, answerIds);
+    const stats = await measureReaderToggleWindow(cdp, "重型Diff面板-1440");
+    const charsAfter = await readStreamAnswerChars(cdp, answerIds);
+    if (charsAfter <= charsBefore) {
+      throw new Error(`重型Diff推栏测量窗口内流式正文未继续增长（${charsBefore} → ${charsAfter}），已退化为静态开关`);
+    }
+    return stats;
+  });
+}
+
+async function measureStreamHeavyFileFirstAndSecondFps({ assetRoot, fixturesDir, externalCdp, sharedMock }) {
+  return runWithHeavyStreamWorkspace({ assetRoot, fixturesDir, externalCdp, sharedMock, fourThreads: false }, async (cdp, answerIds) => {
+    const waitCodeReady = () =>
+      waitForPageCondition(
+        cdp,
+        `(() => {
+          const view = document.querySelector('[data-tab-keepalive-tab][data-keepalive-visible="true"] [data-reader-view="file"][data-file-path="src/app.ts"]');
+          return Boolean(view && view.querySelectorAll('[data-file-line]').length > 0 && view.querySelectorAll('[data-file-line] span[class*="elves-hl-"]').length > 0);
+        })()`,
+        { timeoutMs: 8000, intervalMs: 25 },
+      );
+
+    // 阶段 3.7 [MUST-8]：将首次打开与关签后二次重开拆为两段纯打开采样窗口并合并帧间隔，
+    // 彻底剔除中间 4 次关签循环与收起等待静止帧对慢帧占比分母的稀释，并双窗强校验流式正文增长。
+    const sampleOpenFileWindow = async label => {
+      const charsBefore = await readStreamAnswerChars(cdp, answerIds);
+      await cdp.eval("window.__ux.start({ light: true }); 1");
+      await sleep(40);
+      await openMenuEntry(cdp, "文件");
+      await waitFilesTreeReady(cdp);
+      await openFileFromFilesTree(cdp, "src/app.ts");
+      await waitCodeReady();
+      await sleep(120);
+      const sampled = await cdp.eval("window.__ux.stop()");
+      const charsAfter = await readStreamAnswerChars(cdp, answerIds);
+      if (charsAfter <= charsBefore) {
+        throw new Error(`流式${label}大文件窗口内正文未继续增长（${charsBefore} → ${charsAfter}），已退化为静态打开`);
+      }
+      return sampled.frames;
+    };
+    const firstFrames = await sampleOpenFileWindow("首次打开");
+
+    // 中间关签与收起面板（不计入打开窗口帧采样）
+    for (let i = 0; i < 4; i += 1) {
+      const closed = await cdp.eval(`(() => {
+        const btn = document.querySelector(".workspace-reader button[aria-label^='关闭']");
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      if (!closed) break;
+      await sleep(90);
+    }
+    await waitForPageCondition(cdp, `window.__ux.readerWidth() <= 5`, { timeoutMs: 4000, intervalMs: 25 });
+    await sleep(180);
+
+    const secondFrames = await sampleOpenFileWindow("二次重开");
+    return mergeFrameStats([firstFrames, secondFrames]);
+  });
+}
+
 async function measureLongTextFps({ kind, assetRoot, fixturesDir }) {
   return measureRecordedStreamFps({
     fixtureName: "agy-plain",
@@ -341,6 +529,22 @@ export async function runFpsSuite({ assetRoot, fixturesDir, debug = false, outRo
     { name: "电脑/首次打开会话", run: () => measureSwitchFps({ mode: "cold", cpu: 1, assetRoot, externalCdp, sharedMock }) },
     { name: "电脑/点文件打开-首次", run: () => measureOpenFileFps({ secondTime: false, assetRoot, externalCdp, sharedMock }) },
     { name: "电脑/点文件打开-再次", run: () => measureOpenFileFps({ secondTime: true, assetRoot, externalCdp, sharedMock }) },
+    {
+      name: "电脑/输出中打开变更与Diff-首次",
+      run: () => measureStreamChangesDiffFps({ secondTime: false, assetRoot, fixturesDir, externalCdp, sharedMock }),
+    },
+    {
+      name: "电脑/输出中打开变更与Diff-再次",
+      run: () => measureStreamChangesDiffFps({ secondTime: true, assetRoot, fixturesDir, externalCdp, sharedMock }),
+    },
+    {
+      name: "电脑/输出中开关重型Diff面板-1440",
+      run: () => measureHeavyDiffToggleFps({ assetRoot, fixturesDir, externalCdp, sharedMock }),
+    },
+    {
+      name: "电脑/输出中打开大文件-首次与再次",
+      run: () => measureStreamHeavyFileFirstAndSecondFps({ assetRoot, fixturesDir, externalCdp, sharedMock }),
+    },
   ];
 
   const mobileScenarios = debug

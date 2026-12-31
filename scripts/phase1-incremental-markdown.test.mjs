@@ -1327,9 +1327,10 @@ test("5. 文件预览（OPT-029）：大 Markdown 文件分段解析与一次性
     renderer: makeNewRenderer().instance,
   });
 
-  // 首片切分（每片 2 KiB，确保多步推进）
+  // 首片切分（每片 2 KiB，确保多步推进且不被静默抬高回 4 KiB）
   let progress = engine.beginLongParse(bigMarkdown, 2048);
   assert.equal(progress.done, false, "大文件首帧分段后应未完成，先展示首屏块");
+  assert.ok(progress.cursor < 4096, `2 KiB 分片首片游标应 < 4096，实际=${progress.cursor}`);
   assert.ok(progress.snapshot.blocks.length > 0, "首屏应立即产出可渲染块");
 
   let stepCount = 1;
@@ -5177,4 +5178,512 @@ test("阶段 3.5+3.6 联合返工（R36-1 / R36-2 / S36-3）：全宽度区间�
     `S36-3：视频链接内含反引号文案时不得虚增 codespan 计数导致尾部未闭合路径误升链：${vHtml}`,
   );
   assert.ok(vHtml.includes("<code>task/preset-draft.js</code>"), "S36-3：尾部未闭合路径应保持普通 <code>");
+});
+
+test("3.7-3: 共享 Shiki 分词 LRU（12 MiB 封顶、authEpoch 清空、reset 联动与关签重开同步首帧命中）", async () => {
+  const { workerRuntime } = await import(`${pathToFileURL(WORKSPACE_SRC_DIR).href}/workers/runtime/workerRuntime.ts`);
+  assert.equal(typeof highlightMod.peekCachedShikiHighlightState, "function", "engines/highlight/index.ts 必须导出 peekCachedShikiHighlightState");
+  assert.equal(typeof highlightMod.storeCachedShikiHighlightState, "function", "engines/highlight/index.ts 必须导出 storeCachedShikiHighlightState");
+  assert.equal(typeof highlightMod.clearCachedShikiHighlightStates, "function", "engines/highlight/index.ts 必须导出 clearCachedShikiHighlightStates");
+  assert.equal(typeof highlightMod.getCachedShikiHighlightStats, "function", "engines/highlight/index.ts 必须导出 getCachedShikiHighlightStats");
+  assert.equal(highlightMod.MAX_SHIKI_HIGHLIGHT_CACHE_BYTES, 12 * 1024 * 1024, "Shiki 分词 LRU 字节上限须为 12 MiB");
+
+  highlightMod.clearCachedShikiHighlightStates();
+  const makeBigState = (tag, lineCount, lineChars = 8000) => {
+    const pad = tag.repeat(Math.ceil(lineChars / tag.length)).slice(0, lineChars);
+    const lines = Array.from({ length: lineCount }, (_, idx) => {
+      const raw = `${idx}:${pad}`;
+      return Object.freeze({
+        raw,
+        tokens: Object.freeze([Object.freeze({ text: raw, className: "elves-hl-d-addcff" })]),
+        stateOut: undefined,
+      });
+    });
+    return Object.freeze({
+      lang: "typescript",
+      lines: Object.freeze(lines),
+      highlightedCount: lineCount,
+      complete: true,
+      totalProcessedLines: lineCount,
+    });
+  };
+
+  // 1) 12 MiB 字节上限 LRU 淘汰与热点保留（每条约 4.5 MiB：存入 A、B，命中 A 刷新热度后存入 C，应淘汰 B 保留 A 与 C）
+  const stateA = makeBigState("a", 150);
+  const stateB = makeBigState("b", 150);
+  const stateC = makeBigState("c", 150);
+  highlightMod.storeCachedShikiHighlightState("typescript\0A", stateA);
+  highlightMod.storeCachedShikiHighlightState("typescript\0B", stateB);
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0A"), stateA, "命中 A 刷新其 LRU 热度");
+  highlightMod.storeCachedShikiHighlightState("typescript\0C", stateC);
+  const statsAfterEvict = highlightMod.getCachedShikiHighlightStats();
+  assert.ok(statsAfterEvict.totalBytes <= 12 * 1024 * 1024, `Shiki LRU 总字节不得超过 12 MiB，实际=${statsAfterEvict.totalBytes}`);
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0A"), stateA, "最近命中的 A 必须保留");
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0B"), null, "最久未用的 B 必须被字节上限驱逐");
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0C"), stateC, "新写入的 C 必须命中");
+
+  // 2) 防降级：同一键已有更完整状态时不得被较短高亮状态覆盖退化
+  const longerState = makeBigState("x", 10, 64);
+  const shorterState = makeBigState("x", 3, 64);
+  highlightMod.storeCachedShikiHighlightState("typescript\0X", longerState);
+  highlightMod.storeCachedShikiHighlightState("typescript\0X", shorterState);
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0X"), longerState, "较短状态不得覆盖已缓存的更完整高亮状态");
+
+  // 3) authEpoch 变化时 peek / stats / store 入口立即清空
+  workerRuntime.reset();
+  assert.equal(highlightMod.getCachedShikiHighlightStats().entries, 0, "authEpoch 变更后统计查询须先同步清空");
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0A"), null, "authEpoch 变更后旧授权缓存必须立即清空");
+
+  // 4) resetSharedShikiHighlighterForTests 联动清空
+  highlightMod.storeCachedShikiHighlightState("typescript\0R", shorterState);
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0R"), shorterState);
+  resetSharedShikiHighlighterForTests();
+  assert.equal(highlightMod.peekCachedShikiHighlightState("typescript\0R"), null, "resetSharedShikiHighlighterForTests 须同步清空 Shiki LRU");
+
+  // 5) createFileCodeHighlightDriver：关签重开（不同 tabId，相同 lang+sourceText）同步 emit 快照并跳过首块 rAF
+  const sharedHlMod = await import(`${highlightDirUrl}/sharedHighlighter.ts`);
+  const loadedLang = await ensureShikiLanguageLoaded("typescript");
+  assert.equal(loadedLang, "typescript");
+
+  const sampleLines = ["export const alpha = 1;", "export function greet(name: string) {", "  return `hi ${name}`;", "}"];
+  const sampleText = sampleLines.join("\n");
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const pendingRafs = new Map();
+  let nextRafId = 1;
+  let rafScheduleCount = 0;
+  globalThis.requestAnimationFrame = cb => {
+    rafScheduleCount += 1;
+    const id = nextRafId++;
+    pendingRafs.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = id => {
+    pendingRafs.delete(id);
+  };
+  const flushRafs = () => {
+    while (pendingRafs.size > 0) {
+      const entries = [...pendingRafs.entries()];
+      pendingRafs.clear();
+      for (const [, cb] of entries) cb(0);
+    }
+  };
+
+  try {
+    const syncForTab = (driver, tabId) =>
+      driver.sync({
+        enabled: true,
+        visible: true,
+        tabId,
+        filePath: "src/demo.ts",
+        sourceText: sampleText,
+        linesPending: false,
+        lineCount: sampleLines.length,
+        getLine: idx => sampleLines[idx] ?? "",
+        lastVisibleRowIndex: sampleLines.length - 1,
+        targetLine: null,
+      });
+
+    // 首次打开 tab-open-1：冷缓存走 rAF 错帧高亮并写入共享 LRU
+    const driver1 = sharedHlMod.createFileCodeHighlightDriver();
+    const snaps1 = [];
+    driver1.subscribe(snap => {
+      if (snap) snaps1.push(snap);
+    });
+    syncForTab(driver1, "tab-open-1");
+    assert.equal(snaps1.length, 0, "冷缓存首次打开应走首块 rAF 错帧，不在同步阶段阻塞");
+    assert.equal(rafScheduleCount, 1, "冷缓存首次打开应调度 1 次首块 rAF");
+    flushRafs();
+    assert.ok(snaps1.length >= 1, "首次打开 rAF 推进后应产出高亮快照");
+    const lastSnap1 = snaps1.at(-1);
+    assert.equal(lastSnap1.lines.length, sampleLines.length, "首次打开完成后应覆盖全部代码行");
+    const key1 = sharedHlMod.buildFileCodeHighlightKey(true, "tab-open-1", "src/demo.ts", undefined, sampleText);
+    assert.ok(sharedHlMod.getHighlightedLineTokens(lastSnap1, key1, 0, sampleLines[0])?.some(tok => tok.className.includes("elves-hl-")));
+    driver1.dispose();
+
+    // 二次重开 tab-open-2（不同 tabId）：命中共享 LRU，同步 emit 且 0 新增 rAF
+    const rafBeforeReopen = rafScheduleCount;
+    const driver2 = sharedHlMod.createFileCodeHighlightDriver();
+    const snaps2 = [];
+    driver2.subscribe(snap => {
+      if (snap) snaps2.push(snap);
+    });
+    syncForTab(driver2, "tab-open-2");
+    assert.equal(rafScheduleCount, rafBeforeReopen, "命中共享 Shiki LRU 重开必须跳过首块 rAF");
+    assert.equal(snaps2.length, 1, "命中共享 Shiki LRU 重开必须在 sync() 内同步 emit 快照");
+    const key2 = sharedHlMod.buildFileCodeHighlightKey(true, "tab-open-2", "src/demo.ts", undefined, sampleText);
+    assert.equal(snaps2[0].sourceKey, key2, "重开快照的 sourceKey 必须绑定新 tabId 兼容 ReaderContentViews");
+    assert.ok(
+      sharedHlMod.getHighlightedLineTokens(snaps2[0], key2, 0, sampleLines[0])?.some(tok => tok.className.includes("elves-hl-")),
+      "重开首帧同步快照必须携带完整 Shiki 着色 token",
+    );
+    driver2.dispose();
+
+    // 切换授权代次后重开 tab-open-3：缓存必须清空，重新走 rAF
+    workerRuntime.reset();
+    const rafBeforeAuthReset = rafScheduleCount;
+    const driver3 = sharedHlMod.createFileCodeHighlightDriver();
+    const snaps3 = [];
+    driver3.subscribe(snap => {
+      if (snap) snaps3.push(snap);
+    });
+    syncForTab(driver3, "tab-open-3");
+    assert.equal(snaps3.length, 0, "authEpoch 变化后缓存清空，重开不得命中旧授权快照");
+    assert.equal(rafScheduleCount, rafBeforeAuthReset + 1, "authEpoch 变化后应重新走 rAF 着色");
+    flushRafs();
+    assert.ok(snaps3.length >= 1 && snaps3.at(-1).lines.length === sampleLines.length);
+    driver3.dispose();
+  } finally {
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = origRaf;
+    if (origCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = origCancelRaf;
+    highlightMod.clearCachedShikiHighlightStates();
+  }
+});
+
+test("3.7-3: settledSnapshotCache 开放受控 fileDocument(<=32KiB) 缓存与 authEpoch 联动清空", async () => {
+  const settledCacheMod = await import(`${markdownDirUrl}/settledSnapshotCache.ts`);
+  const { workerRuntime } = await import(`${pathToFileURL(WORKSPACE_SRC_DIR).href}/workers/runtime/workerRuntime.ts`);
+  settledCacheMod.clearSettledMarkdownSnapshots();
+
+  assert.equal(typeof settledCacheMod.getSettledMarkdownCacheStats, "function", "settledSnapshotCache 必须导出 getSettledMarkdownCacheStats");
+
+  const validTarget = { authEpoch: 1, scopeKey: "thread:doc-a", targetId: "tab-1", revision: "rev-1" };
+  const fileBase = {
+    text: "# 标题\n\n```ts\nconst x = 1;\n```",
+    streaming: false,
+    fileDocument: true,
+    fileDocumentPath: "docs/guide.md",
+    documentTarget: validTarget,
+    configSignature: "cfg-doc-1",
+    verifyImplicitFileRefs: false,
+  };
+
+  // 1) 缺省或非法参数一律返回 null（严格兼容旧测试）
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, documentTarget: undefined }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, documentTarget: { authEpoch: Number.NaN, scopeKey: "thread:a" } }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, documentTarget: { authEpoch: 1.5, scopeKey: "thread:a" } }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, documentTarget: { authEpoch: 1, scopeKey: "   " } }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, fileDocumentPath: "" }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, fileDocumentPath: "   " }), null);
+  assert.equal(
+    settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, text: "a".repeat(32 * 1024 + 1) }),
+    null,
+    "超过 32768 字符的文件 MD 走 WorkerDocument，不得入定态缓存",
+  );
+
+  // 2) 合法 <=32768 字符 fileDocument 返回缓存键，关签重开换 targetId 命中同键，跨 scopeKey/authEpoch/path 隔离
+  const keyOpen1 = settledCacheMod.buildSettledMarkdownCacheKey(fileBase);
+  const keyReopen = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...fileBase,
+    documentTarget: { ...validTarget, targetId: "tab-reopened-99" },
+  });
+  const keyBoundary32k = settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, text: "x".repeat(32 * 1024) });
+  const keyOtherScope = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...fileBase,
+    documentTarget: { ...validTarget, scopeKey: "thread:doc-b" },
+  });
+  const keyOtherEpoch = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...fileBase,
+    documentTarget: { ...validTarget, authEpoch: 2 },
+  });
+  const keyOtherPath = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...fileBase,
+    fileDocumentPath: "docs/other.md",
+  });
+  assert.ok(keyOpen1, "合法 <=32KiB fileDocument 必须生成定态缓存键");
+  assert.ok(keyBoundary32k, "恰好 32768 字符的 fileDocument 必须允许缓存");
+  assert.equal(keyOpen1, keyReopen, "关签重开仅改变 tab targetId 时必须命中同一缓存键");
+  assert.notEqual(keyOpen1, keyOtherScope, "不同 scopeKey 必须隔离");
+  assert.notEqual(keyOpen1, keyOtherEpoch, "不同 target.authEpoch 必须隔离");
+  assert.notEqual(keyOpen1, keyOtherPath, "不同 fileDocumentPath 必须隔离");
+
+  // 3) 实际文件 MD 引擎产物写入并复用，保留阶段 3.6 OPT-047 嵌套代码块换行按钮类名，且随 workerRuntime.authEpoch 变化自动清空
+  const { createDOMPurify } = createCapturingDOMPurify();
+  const mdRenderer = createMarkdownRenderer({ Marked, Renderer, marked, createDOMPurify });
+  const mdEngine = createIncrementalMarkdownEngine({
+    renderer: mdRenderer,
+    fileDocument: true,
+    fileDocumentPath: "docs/guide.md",
+  });
+  const docText = "# 文档\n\n- 列表内代码块：\n\n  ```ts\n  const answer = 42;\n  ```\n";
+  const docKey = settledCacheMod.buildSettledMarkdownCacheKey({ ...fileBase, text: docText });
+  const docSnap = mdEngine.update(docText, { streaming: false });
+  settledCacheMod.storeSettledMarkdownSnapshot(docKey, docSnap);
+  const hit = settledCacheMod.peekSettledMarkdownSnapshot(docKey);
+  assert.equal(hit, docSnap, "文件 MD 定态快照关签重开必须按 === 引用命中");
+  assert.match(renderDocumentHtml(hit), /code-wrap-toggle/, "缓存的文件 MD 快照必须保留阶段 3.6 OPT-047 换行类名");
+  assert.ok(settledCacheMod.getSettledMarkdownCacheStats().entries >= 1);
+
+  workerRuntime.reset();
+  assert.equal(settledCacheMod.getSettledMarkdownCacheStats().entries, 0, "workerRuntime.authEpoch 变化后统计查询须立即清空 settledSnapshotCache");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(docKey), null, "workerRuntime.authEpoch 变化后旧授权文件 MD 快照不得命中");
+
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  assert.equal(
+    /buildSettledMarkdownCacheKey\(\{[\s\S]{0,400}fileDocumentPath[\s\S]{0,200}documentTarget/.test(mdViewSrc) ||
+      /buildSettledMarkdownCacheKey\(\{[\s\S]{0,400}documentTarget[\s\S]{0,200}fileDocumentPath/.test(mdViewSrc),
+    true,
+    "MarkdownView.tsx 必须向 buildSettledMarkdownCacheKey 透传 fileDocumentPath 与 documentTarget",
+  );
+  settledCacheMod.clearSettledMarkdownSnapshots();
+});
+
+test("3.7-3/收口: 表格锁宽测量期间锁定容器 min-height 防回夹、冷代码离线程高亮桥接与 8K-32K 文档分片写回缓存", async () => {
+  // 1) tableColumnLock：同步测量列宽隐藏 activeTr 时必须锁定外层容器 min-height 防止主会话 scrollHeight 瞬态缩短触发回夹，测完立即清理
+  const tableLockMod = await import(`${markdownDirUrl}/tableColumnLock.ts`);
+  const prevDoc = globalThis.document;
+  const styleBag = () => {
+    const map = new Map();
+    return {
+      getPropertyValue: k => map.get(k) ?? "",
+      setProperty: (k, v) => map.set(k, String(v)),
+      removeProperty: k => map.delete(k),
+      _map: map,
+    };
+  };
+  let minHeightDuringMeasure = "";
+  const container = {
+    clientWidth: 600,
+    style: styleBag(),
+    getBoundingClientRect: () => ({ width: 600, height: 180 }),
+  };
+  const activeTr = { style: styleBag(), getBoundingClientRect: () => ({ width: 600, height: 22 }) };
+  const thA = {
+    getBoundingClientRect: () => {
+      minHeightDuringMeasure = container.style.getPropertyValue("min-height");
+      return { width: 220, height: 28 };
+    },
+  };
+  const thB = { getBoundingClientRect: () => ({ width: 240, height: 28 }) };
+  const thead = { querySelectorAll: () => [thA, thB] };
+  const tbody = { querySelector: () => activeTr };
+  const table = {
+    style: styleBag(),
+    children: [],
+    querySelector: () => null,
+    insertBefore(node) {
+      this.children.push(node);
+    },
+    getBoundingClientRect: () => ({ width: 460, height: 180 }),
+  };
+  globalThis.document = {
+    createElement: tag => ({
+      tag,
+      attrs: {},
+      style: styleBag(),
+      children: [],
+      setAttribute(k, v) {
+        this.attrs[k] = v;
+      },
+      appendChild(c) {
+        this.children.push(c);
+      },
+    }),
+  };
+  try {
+    const measuredW = tableLockMod.lockStreamingTableColumns(container, table, thead, tbody);
+    assert.equal(measuredW, 600);
+    assert.equal(minHeightDuringMeasure, "180.00px", "同步列宽测量期间外层容器必须锁定 min-height 防回夹");
+    assert.equal(container.style.getPropertyValue("min-height"), "", "测量结束后必须清除临时 min-height");
+    assert.equal(activeTr.style.getPropertyValue("display"), "", "测量结束后必须还原 activeTr display");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 2) createFileCodeHighlightDriver：浏览器 Worker 可用时冷代码走 tokenizeOffThread 离主线程并回写缓存，二次重开同步命中
+  const shMod = await import(`${pathToFileURL(WORKSPACE_SRC_DIR).href}/engines/highlight/sharedHighlighter.ts`);
+  const cacheMod = await import(`${pathToFileURL(WORKSPACE_SRC_DIR).href}/engines/highlight/shikiHighlightCache.ts`);
+  cacheMod.clearCachedShikiHighlightStates();
+  const prevWorker = globalThis.Worker;
+  let offThreadCalls = 0;
+  let allowWorker = true;
+  globalThis.Worker = class FakeWorker {};
+  shMod.registerShikiHighlightCacheBridge({
+    peek: cacheMod.peekCachedShikiHighlightState,
+    store: cacheMod.storeCachedShikiHighlightState,
+    clear: cacheMod.clearCachedShikiHighlightStates,
+    tokenizeOffThread: async (lines, lang) => {
+      offThreadCalls += 1;
+      if (!allowWorker) return null;
+      return Object.freeze({
+        lang,
+        lines: Object.freeze(
+          lines.map(raw => Object.freeze({ raw, tokens: Object.freeze([Object.freeze({ text: raw, className: "elves-hl-k" })]), stateOut: undefined })),
+        ),
+        highlightedCount: lines.length,
+        complete: true,
+        totalProcessedLines: lines.length,
+      });
+    },
+  });
+  try {
+    const codeLines = Array.from({ length: 120 }, (_, i) => `export const v${i} = ${i};`);
+    const sourceText = codeLines.join("\n");
+    const driver1 = shMod.createFileCodeHighlightDriver();
+    const snaps1 = [];
+    driver1.subscribe(s => {
+      if (s) snaps1.push(s);
+    });
+    driver1.sync({
+      enabled: true,
+      visible: true,
+      tabId: "tab-cold",
+      filePath: "src/cold.ts",
+      sourceText,
+      linesPending: false,
+      lineCount: codeLines.length,
+      getLine: i => codeLines[i] ?? "",
+      lastVisibleRowIndex: 30,
+    });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(offThreadCalls, 1, "冷代码文件首次打开必须经 tokenizeOffThread 离主线程分词");
+    assert.equal(snaps1.at(-1)?.lines.length, 120);
+    driver1.dispose();
+
+    const driver2 = shMod.createFileCodeHighlightDriver();
+    const snaps2 = [];
+    driver2.subscribe(s => {
+      if (s) snaps2.push(s);
+    });
+    driver2.sync({
+      enabled: true,
+      visible: true,
+      tabId: "tab-reopen",
+      filePath: "src/cold.ts",
+      sourceText,
+      linesPending: false,
+      lineCount: codeLines.length,
+      getLine: i => codeLines[i] ?? "",
+      lastVisibleRowIndex: 30,
+    });
+    assert.equal(offThreadCalls, 1, "二次重开命中共享缓存时不得重复派发 Worker 任务");
+    assert.equal(snaps2.length, 1, "二次重开必须同步 emit 首帧高亮快照");
+    driver2.dispose();
+
+    // 3) 阶段 3.7 [MUST-3]：2,000 行常规源码首次顶部打开经 Worker 完整分词并缓存 complete=true；
+    //    关签后带 targetLine=800 重开首帧同步拿到第 800 行高亮 token（>0）且不重复派发 Worker，滚屏至第 1600 行 0 次重复分词
+    cacheMod.clearCachedShikiHighlightStates();
+    offThreadCalls = 0;
+    allowWorker = true;
+    const lines2000 = Array.from({ length: 2000 }, (_, i) => `export const appLine_${i}: number = ${i} * 2;`);
+    const source2000 = lines2000.join("\n");
+    const syncApp2000 = (driver, tabId, lastVisibleRowIndex, targetLine) =>
+      driver.sync({
+        enabled: true,
+        visible: true,
+        tabId,
+        filePath: "src/app.ts",
+        sourceText: source2000,
+        linesPending: false,
+        lineCount: lines2000.length,
+        getLine: i => lines2000[i] ?? "",
+        lastVisibleRowIndex,
+        ...(targetLine ? { targetLine } : {}),
+      });
+    const appDriver1 = shMod.createFileCodeHighlightDriver();
+    const appSnaps1 = [];
+    appDriver1.subscribe(s => {
+      if (s) appSnaps1.push(s);
+    });
+    syncApp2000(appDriver1, "tab-app-1", 30);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(offThreadCalls, 1, "2,000 行常规代码文件首开仅派发 1 次离线程完整分词");
+    assert.equal(appSnaps1.at(-1)?.lines.length, 2000, "2,000 行常规代码文件单次离线程任务应完整着色全部 2,000 行");
+    syncApp2000(appDriver1, "tab-app-1", 1600);
+    assert.equal(offThreadCalls, 1, "已完整分词的 2,000 行代码向下滚至 1600 行不得重复派发 Worker");
+    appDriver1.dispose();
+
+    const appDriver2 = shMod.createFileCodeHighlightDriver();
+    const appSnaps2 = [];
+    appDriver2.subscribe(s => {
+      if (s) appSnaps2.push(s);
+    });
+    syncApp2000(appDriver2, "tab-app-2", 800, 800);
+    assert.equal(offThreadCalls, 1, "关签后带 targetLine=800 重开命中完整缓存不得重复派发 Worker");
+    assert.equal(appSnaps2.length, 1, "带 targetLine=800 重开必须首帧同步 emit 高亮快照");
+    assert.ok((appSnaps2[0]?.lines[799]?.tokens?.length ?? 0) > 0, "带 targetLine=800 重开首帧第 800 行必须已有高亮 token");
+    appDriver2.dispose();
+
+    // 4) 超大文件（>4,000 行）局部前缀入缓存 complete 必须规范化为 false、不得覆盖更长缓存，且滚动扩容回退主线程保留前 240 行防灰白闪烁
+    await shMod.ensureShikiLanguageLoaded("typescript");
+    cacheMod.clearCachedShikiHighlightStates();
+    allowWorker = true;
+    const bigLines = Array.from({ length: 4200 }, (_, i) => `export const fallbackLine_${i}: number = ${i} + Math.max(${i}, ${i + 1});`);
+    const bigSource = bigLines.join("\n");
+    const bigCacheKey = cacheMod.buildShikiHighlightCacheKey("typescript", bigSource);
+    const driver3 = shMod.createFileCodeHighlightDriver();
+    const emitted3 = [];
+    driver3.subscribe(s => {
+      if (s) emitted3.push(s);
+    });
+    driver3.sync({
+      enabled: true,
+      visible: true,
+      tabId: "tab-fb",
+      filePath: "src/fallback.ts",
+      sourceText: bigSource,
+      linesPending: false,
+      lineCount: bigLines.length,
+      getLine: i => bigLines[i] ?? "",
+      lastVisibleRowIndex: 30,
+    });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(emitted3.at(-1)?.lines.length, 240, "超大文件首屏 Worker 应先着色前 240 行");
+    assert.equal(cacheMod.peekCachedShikiHighlightState(bigCacheKey)?.complete, false, "局部前缀入共享缓存时 complete 必须规范化为 false");
+    allowWorker = false;
+    // 人为制造单帧预算快速超限，迫使 runChunk 在前 240 行尚未重算完时即先发出中间快照
+    const origPerfNow = performance.now.bind(performance);
+    let fakeTick = 0;
+    performance.now = () => {
+      fakeTick += 5;
+      return fakeTick;
+    };
+    try {
+      driver3.sync({
+        enabled: true,
+        visible: true,
+        tabId: "tab-fb",
+        filePath: "src/fallback.ts",
+        sourceText: bigSource,
+        linesPending: false,
+        lineCount: bigLines.length,
+        getLine: i => bigLines[i] ?? "",
+        lastVisibleRowIndex: 340,
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+    } finally {
+      performance.now = origPerfNow;
+      driver3.dispose();
+    }
+    assert.ok(emitted3.length >= 2, "回退主线程分片应产出后续快照");
+    for (let sIdx = 1; sIdx < emitted3.length; sIdx += 1) {
+      const snap = emitted3[sIdx];
+      assert.ok(snap.lines.length >= 240, `回退主线程第 ${sIdx} 次快照行数不得倒退缩水（实际=${snap.lines.length}，原已有 240 行）`);
+      assert.ok(snap.lines[239]?.tokens?.length > 0, `回退主线程第 ${sIdx} 次快照第 239 行不得退回无色`);
+    }
+    // 验证单调缓存保护：不得用 240 行短前缀覆盖更长的已缓存前缀
+    const cachedBeforeShort = cacheMod.peekCachedShikiHighlightState(bigCacheKey);
+    assert.ok((cachedBeforeShort?.highlightedCount ?? 0) >= 240);
+    cacheMod.storeCachedShikiHighlightState(bigCacheKey, {
+      ...cachedBeforeShort,
+      lines: cachedBeforeShort.lines.slice(0, 100),
+      highlightedCount: 100,
+      complete: false,
+    });
+    assert.equal(
+      cacheMod.peekCachedShikiHighlightState(bigCacheKey)?.highlightedCount,
+      cachedBeforeShort.highlightedCount,
+      "共享缓存写入必须严格单调递增，禁止短前缀覆盖长前缀",
+    );
+  } finally {
+    globalThis.Worker = prevWorker;
+    shMod.registerShikiHighlightCacheBridge({
+      peek: cacheMod.peekCachedShikiHighlightState,
+      store: cacheMod.storeCachedShikiHighlightState,
+      clear: cacheMod.clearCachedShikiHighlightStates,
+    });
+    cacheMod.clearCachedShikiHighlightStates();
+  }
 });

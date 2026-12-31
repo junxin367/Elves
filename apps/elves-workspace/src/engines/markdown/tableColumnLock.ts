@@ -66,6 +66,22 @@ function measureTableColumns(table: HTMLTableElement, thead: HTMLTableSectionEle
  *    - 同高帧跳过避免冗余拆装重排；仅当全列已填满且旧窄锁宽导致活跃行与整张表均显著增高（`lockedHeight > 44 && autoHeight < lockedHeight - 1 && autoTableHeight < lockedTableHeight - 1`）
  *      且原生自然宽未超容器（`nextW <= containerWidth + 1`）时，于容器宽内一次性重平衡列宽，绝不撑超 `containerWidth` 闪出横向滚动条。
  */
+function withLockedContainerHeight<T>(container: HTMLDivElement, run: () => T): T {
+  if (typeof container.getBoundingClientRect !== "function" || !container.style) return run();
+  const lockedHeight = rectHeight(container);
+  const prevMinHeight = container.style.getPropertyValue("min-height");
+  if (lockedHeight > 0) {
+    // 同步测量列宽时会临时解锁表格或隐藏活跃行，锁定外层滚动容器最小高度防止总 scrollHeight 瞬态缩短触发浏览器回夹主会话 scrollTop。
+    container.style.setProperty("min-height", `${lockedHeight.toFixed(2)}px`);
+  }
+  try {
+    return run();
+  } finally {
+    if (prevMinHeight) container.style.setProperty("min-height", prevMinHeight);
+    else container.style.removeProperty("min-height");
+  }
+}
+
 export function expandTableLockForOverflowingActiveRow(
   container: HTMLDivElement | null,
   table: HTMLTableElement | null,
@@ -94,48 +110,50 @@ export function expandTableLockForOverflowingActiveRow(
   const lockedTableHeight = !isUnderContainer ? rectHeight(table) : 0;
   const restore = () => applyColumnLockSnapshot(table, thead, prevCols, prevW);
 
-  unlockStreamingTableColumns(table);
-  const autoHeight = !isUnderContainer ? rectHeight(activeTr) : 0;
-  const autoTableHeight = !isUnderContainer ? rectHeight(table) : 0;
-  const next = measureTableColumns(table, thead);
-  if (!next || next[0].length !== prevCols.length) {
-    restore();
-    return;
-  }
-  const [nextCols, nextW] = next;
-
-  let sumPositiveDelta = 0;
-  let hasSignificantGrowth = false;
-  const positiveDeltas = prevCols.map((w, i) => {
-    const delta = Math.max(0, nextCols[i]! - w);
-    if (delta > 1) hasSignificantGrowth = true;
-    sumPositiveDelta += delta;
-    return delta;
-  });
-
-  if (!isUnderContainer) {
-    if (hasSignificantGrowth && autoHeight < lockedHeight - 1 && autoTableHeight < lockedTableHeight - 1 && nextW <= containerWidth + 1) {
-      activeRowRebalanceState.set(activeTr, -1);
-      applyColumnLockSnapshot(table, thead, nextCols, Math.min(containerWidth, nextW));
-    } else {
+  withLockedContainerHeight(container, () => {
+    unlockStreamingTableColumns(table);
+    const autoHeight = !isUnderContainer ? rectHeight(activeTr) : 0;
+    const autoTableHeight = !isUnderContainer ? rectHeight(table) : 0;
+    const next = measureTableColumns(table, thead);
+    if (!next || next[0].length !== prevCols.length) {
       restore();
+      return;
     }
-    return;
-  }
+    const [nextCols, nextW] = next;
 
-  const tableGrowthBudget = Math.min(Math.max(0, containerWidth - prevW), Math.max(0, nextW - prevW));
-  if (!hasSignificantGrowth || !(sumPositiveDelta > 0) || !(tableGrowthBudget > 1)) {
-    restore();
-    return;
-  }
+    let sumPositiveDelta = 0;
+    let hasSignificantGrowth = false;
+    const positiveDeltas = prevCols.map((w, i) => {
+      const delta = Math.max(0, nextCols[i]! - w);
+      if (delta > 1) hasSignificantGrowth = true;
+      sumPositiveDelta += delta;
+      return delta;
+    });
 
-  const scale = Math.min(1, tableGrowthBudget / sumPositiveDelta);
-  applyColumnLockSnapshot(
-    table,
-    thead,
-    prevCols.map((w, i) => w + positiveDeltas[i]! * scale),
-    Math.min(containerWidth, prevW + sumPositiveDelta * scale),
-  );
+    if (!isUnderContainer) {
+      if (hasSignificantGrowth && autoHeight < lockedHeight - 1 && autoTableHeight < lockedTableHeight - 1 && nextW <= containerWidth + 1) {
+        activeRowRebalanceState.set(activeTr, -1);
+        applyColumnLockSnapshot(table, thead, nextCols, Math.min(containerWidth, nextW));
+      } else {
+        restore();
+      }
+      return;
+    }
+
+    const tableGrowthBudget = Math.min(Math.max(0, containerWidth - prevW), Math.max(0, nextW - prevW));
+    if (!hasSignificantGrowth || !(sumPositiveDelta > 0) || !(tableGrowthBudget > 1)) {
+      restore();
+      return;
+    }
+
+    const scale = Math.min(1, tableGrowthBudget / sumPositiveDelta);
+    applyColumnLockSnapshot(
+      table,
+      thead,
+      prevCols.map((w, i) => w + positiveDeltas[i]! * scale),
+      Math.min(containerWidth, prevW + sumPositiveDelta * scale),
+    );
+  });
 }
 
 /**
@@ -151,24 +169,26 @@ export function lockStreamingTableColumns(
   const containerWidth = container.clientWidth;
   if (!(containerWidth > 0)) return null;
 
-  const activeTr = queryActiveRow(tbody);
-  const prevActiveDisplay = activeTr ? activeTr.style.getPropertyValue("display") : "";
-  if (activeTr) {
-    activeTr.style.setProperty("display", "none");
-  }
-
-  try {
-    unlockStreamingTableColumns(table);
-    const measured = measureTableColumns(table, thead);
-    if (!measured) return containerWidth;
-    // R36-1（UI-043）：首行提交后无论表格当前占比多少（含 65%～95% 区间），一律挂 <colgroup data-stream-col-lock> 与 table-layout: fixed，
-    // 防止后续行半截输出引发单列大幅暴缩；容器余量内增长交由 expandTableLockForOverflowingActiveRow 单调上调。
-    applyColumnLockSnapshot(table, thead, measured[0], measured[1]);
-    return containerWidth;
-  } finally {
+  return withLockedContainerHeight(container, () => {
+    const activeTr = queryActiveRow(tbody);
+    const prevActiveDisplay = activeTr ? activeTr.style.getPropertyValue("display") : "";
     if (activeTr) {
-      if (prevActiveDisplay) activeTr.style.setProperty("display", prevActiveDisplay);
-      else activeTr.style.removeProperty("display");
+      activeTr.style.setProperty("display", "none");
     }
-  }
+
+    try {
+      unlockStreamingTableColumns(table);
+      const measured = measureTableColumns(table, thead);
+      if (!measured) return containerWidth;
+      // R36-1（UI-043）：首行提交后无论表格当前占比多少（含 65%～95% 区间），一律挂 <colgroup data-stream-col-lock> 与 table-layout: fixed，
+      // 防止后续行半截输出引发单列大幅暴缩；容器余量内增长交由 expandTableLockForOverflowingActiveRow 单调上调。
+      applyColumnLockSnapshot(table, thead, measured[0], measured[1]);
+      return containerWidth;
+    } finally {
+      if (activeTr) {
+        if (prevActiveDisplay) activeTr.style.setProperty("display", prevActiveDisplay);
+        else activeTr.style.removeProperty("display");
+      }
+    }
+  });
 }

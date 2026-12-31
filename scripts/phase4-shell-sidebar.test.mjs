@@ -986,8 +986,11 @@ test("源码合规守卫：严禁 OPT-016 / OPT-020 / 代理管理器泄露 / �
     "WorkspaceApp 顶栏必须恢复网络延迟探测指示器（#connection-state）",
   );
   assert.ok(findJsxOpenings(appAst, el => getJsxTagName(el) === "WorkspaceOpenInControl").length > 0, "WorkspaceApp 顶栏必须恢复 Open in 拆分按钮组");
+  const stageBridgeAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceReaderStageBridge.tsx").program;
   assert.ok(
-    findJsxOpenings(appAst, el => getJsxTagName(el) === "WorkspaceSessionToolsTrigger").length > 0,
+    findJsxOpenings(appAst, el => getJsxTagName(el) === "WorkspaceSessionToolsTrigger").length > 0 ||
+      (findJsxOpenings(appAst, el => getJsxTagName(el) === "ConnectedHeaderSessionToolsTrigger").length > 0 &&
+        findJsxOpenings(stageBridgeAst, el => getJsxTagName(el) === "WorkspaceSessionToolsTrigger").length > 0),
     "WorkspaceApp 顶栏必须恢复会话菜单触发器（#open-session-tools）",
   );
   const guardInit = getVarInit(appAst, "MOBILE_SIDEBAR_BACKDROP_GUARD_MS");
@@ -3337,6 +3340,7 @@ test("2026-12-18 回归：Button plain 变体与壳层/侧栏纯图标按钮悬�
 
   // 2) AST 精准核验各图标按钮变体与类名（无字符窗口偏移耦合）
   const appAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceApp.tsx").program;
+  const stageBridgeAst = loadPhase4Ast("apps/elves-workspace/src/workspace/WorkspaceReaderStageBridge.tsx").program;
   const sidebarAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx").program;
   const recentAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx").program;
   const badgesAst = loadPhase4Ast("apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx").program;
@@ -3370,7 +3374,7 @@ test("2026-12-18 回归：Button plain 变体与壳层/侧栏纯图标按钮悬�
   };
 
   assertPlainNoHover(appAst, "主顶栏 #open-sidebar", el => getJsxAttrString(el, "id") === "open-sidebar");
-  assertPlainNoHover(appAst, "推栏钉住态阅读器开关", el => getJsxAttrString(el, "data-slot") === "workspace-reader-toggle-pinned");
+  assertPlainNoHover(stageBridgeAst, "推栏钉住态阅读器开关", el => getJsxAttrString(el, "data-slot") === "workspace-reader-toggle-pinned");
   assertPlainNoHover(headerAst, "顶栏阅读器开关", el => getJsxAttrString(el, "data-action") === "toggle-reader");
   assertNoHover(headerAst, "顶栏回退会话菜单按钮", el => getJsxAttrString(el, "data-action") === "open-session-tools");
   assertPlainNoHover(sidebarAst, "侧栏实例筛选", el => getJsxAttrString(el, "data-sidebar-instance-filter") === "true");
