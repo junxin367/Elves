@@ -121,8 +121,10 @@ struct RowScanState<'a> {
     local_claimed: &'a mut HashSet<u64>,
     matched_ids: &'a mut HashSet<String>,
     matched_out: &'a mut Vec<MatchedInput>,
+    skipped_initial_step: &'a mut Option<u64>,
     suspected_map: &'a mut HashMap<String, u64>,
     full_rescan_from_since: bool,
+    min_step_exclusive: Option<u64>,
     timing: Option<&'a Collector>,
 }
 
@@ -148,6 +150,8 @@ pub(super) struct TranscriptLookupOutcome {
     pub io_error: bool,
     /// 本次是否完整读取至文件末尾且未遇到截断/损坏半行（供 2.1 两次完整复核判定“没生效”使用）。
     pub read_complete: bool,
+    /// 本次扫描通过 `skip_initial_user_once` 跳过的初始 `USER_INPUT` 原生步号（便于调用方立即认领绑定首条受管消息）。
+    pub skipped_initial_step: Option<u64>,
 }
 
 /// 原生转录步骤摘要（供 0.6-1 待生效引导归位对齐参照，复用 `turn_sync` 的按文本顺序对齐思路）。
@@ -448,6 +452,50 @@ fn read_anchor_at(file: &mut File, end_offset: u64) -> std::io::Result<Vec<u8>> 
     Ok(buf)
 }
 
+/// OPT-061（第 3 轮 MUST-4 / 复验 Carbon #2 + Neon P3）：轻量检测原生转录在到达或经过同轮前序步号 `floor_step` 之后，
+/// 是否发生过 `/rewind` 导致的 `USER_INPUT` `step_index` 倒退或文件截断低于 `floor_step`：
+/// 早年历史轮次在到达 `floor_step` 之前发生过的 `/rewind` 绝不误关后续正常轮次的下界保护。
+fn transcript_has_user_input_step_reset(file: &mut File, floor_step: u64) -> std::io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut reached_floor = false;
+    let mut prev_user_step: Option<u64> = None;
+    let mut last_user_step: Option<u64> = None;
+    loop {
+        match read_next_bounded_line(&mut reader)? {
+            BoundedLineRead::Eof | BoundedLineRead::PartialTail => break,
+            BoundedLineRead::SkippedOversize { .. } => continue,
+            BoundedLineRead::Line(line) => {
+                if !line
+                    .windows(b"\"USER_INPUT\"".len())
+                    .any(|w| w == b"\"USER_INPUT\"")
+                {
+                    continue;
+                }
+                let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                if row["type"] != "USER_INPUT" {
+                    continue;
+                }
+                if let Some(step) = row["step_index"].as_u64() {
+                    if reached_floor
+                        && (step < floor_step || prev_user_step.is_some_and(|prev| step <= prev))
+                    {
+                        return Ok(true);
+                    }
+                    if step >= floor_step {
+                        reached_floor = true;
+                    }
+                    prev_user_step = Some(step);
+                    last_user_step = Some(step);
+                }
+            }
+        }
+    }
+    Ok(last_user_step.is_some_and(|last| last < floor_step))
+}
+
 enum BoundedLineRead {
     Eof,
     PartialTail,
@@ -596,6 +644,7 @@ impl Source {
                     allow_rewind_step_reset,
                     allow_nonzero_first_step: allow_nonzero_when_empty,
                     skip_initial_user_once: None,
+                    allow_skip_initial_on_nonempty: false,
                 });
             }
             Err(e) => return Err(e.kind()),
@@ -609,6 +658,7 @@ impl Source {
                 allow_rewind_step_reset,
                 allow_nonzero_first_step: allow_nonzero_when_empty,
                 skip_initial_user_once: None,
+                allow_skip_initial_on_nonempty: false,
             });
         }
         let cutoff_sec = since_ms.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS * 1000) / 1000;
@@ -640,6 +690,7 @@ impl Source {
                             allow_rewind_step_reset,
                             allow_nonzero_first_step: true,
                             skip_initial_user_once: None,
+                            allow_skip_initial_on_nonempty: false,
                         });
                     }
                     row_end = row_start;
@@ -654,6 +705,7 @@ impl Source {
                     allow_rewind_step_reset,
                     allow_nonzero_first_step: true,
                     skip_initial_user_once: None,
+                    allow_skip_initial_on_nonempty: false,
                 });
             }
             window = window.saturating_mul(4);
@@ -758,6 +810,7 @@ impl Source {
                     allow_rewind_step_reset,
                     allow_nonzero_first_step,
                     skip_initial_user_once: None,
+                    allow_skip_initial_on_nonempty: false,
                 })
             }),
         )
@@ -914,6 +967,44 @@ impl Source {
         targets: &[InputLookupTarget],
         opts: LookupOptions<'_>,
     ) -> TranscriptLookupOutcome {
+        self.lookup_inputs_inner(cursor, targets, opts, false, None, None)
+    }
+
+    /// OPT-061（第 3 轮 MUST-4）：无内存 `turn_baseline_cursor` 时执行全量回扫并按同轮前序已绑最大步号设置下界；
+    /// 若流式检测到原生转录中 `USER_INPUT` `step_index` 发生倒退（`/rewind`）或文件截断低于该下界，
+    /// 自动解除数值下界（仅靠精确单点 `claimed_steps` 去重），避免误杀 `/rewind` 新分支已落盘引导。
+    pub(super) fn lookup_inputs_with_same_turn_floor(
+        &self,
+        cursor: &mut Option<Cursor>,
+        targets: &[InputLookupTarget],
+        opts: LookupOptions<'_>,
+        same_turn_prior_max_step: Option<u64>,
+    ) -> TranscriptLookupOutcome {
+        self.lookup_inputs_inner(cursor, targets, opts, false, None, same_turn_prior_max_step)
+    }
+
+    /// OPT-061（MUST-3 / 复验 #3）：允许在同步核实本轮首条受管 `userMessage` 尚未落盘时，
+    /// 对非空既有历史游标（含回扫重建游标）同样精确武装一次 `skip_initial_user_once`，
+    /// 并将 `initial_skip_since_ms` 纳入游标回退锚点防止相隔 >60s 时越过首条 A 误吞引导 B。
+    pub(super) fn lookup_inputs_allowing_nonempty_initial_skip(
+        &self,
+        cursor: &mut Option<Cursor>,
+        targets: &[InputLookupTarget],
+        opts: LookupOptions<'_>,
+        initial_skip_since_ms: Option<u64>,
+    ) -> TranscriptLookupOutcome {
+        self.lookup_inputs_inner(cursor, targets, opts, true, initial_skip_since_ms, None)
+    }
+
+    fn lookup_inputs_inner(
+        &self,
+        cursor: &mut Option<Cursor>,
+        targets: &[InputLookupTarget],
+        opts: LookupOptions<'_>,
+        allow_nonempty_initial_skip: bool,
+        initial_skip_since_ms: Option<u64>,
+        same_turn_prior_max_step: Option<u64>,
+    ) -> TranscriptLookupOutcome {
         if targets.is_empty() {
             return TranscriptLookupOutcome {
                 read_complete: true,
@@ -921,8 +1012,22 @@ impl Source {
             };
         }
         let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
-        let mut active_cursor = match self.resolve_lookup_cursor(cursor.as_ref(), min_since, &opts)
-        {
+        let cursor_rebuild_since = match (allow_nonempty_initial_skip, initial_skip_since_ms) {
+            (true, Some(initial_ms)) if initial_ms > 0 => {
+                if min_since > 0 {
+                    min_since.min(initial_ms)
+                } else {
+                    initial_ms
+                }
+            }
+            _ => min_since,
+        };
+        let mut active_cursor = match self.resolve_lookup_cursor(
+            cursor.as_ref(),
+            cursor_rebuild_since,
+            &opts,
+            allow_nonempty_initial_skip,
+        ) {
             ResolveCursor::Ready(cur) => cur,
             ResolveCursor::IoError => {
                 return TranscriptLookupOutcome {
@@ -973,10 +1078,16 @@ impl Source {
         }
         // 文件截断或锚点变化（例如外部重写/回退）：不停止查找，自动回扫重建起点继续找。
         if !self.verify_cursor_anchor(&mut file, &active_cursor, end) {
-            match self.cursor_before(min_since, opts.origin, opts.expect_existing_transcript) {
+            let preserve_nonempty_skip =
+                allow_nonempty_initial_skip || active_cursor.allow_skip_initial_on_nonempty;
+            match self.cursor_before(
+                cursor_rebuild_since,
+                opts.origin,
+                opts.expect_existing_transcript,
+            ) {
                 Ok(mut rebuilt) => {
-                    if rebuilt.is_uninitialized_empty() {
-                        rebuilt.allow_skip_initial_turn_user_once(opts.initial_skip.cloned());
+                    if rebuilt.is_uninitialized_empty() || preserve_nonempty_skip {
+                        rebuilt.arm_skip_initial_turn_user_once(opts.initial_skip.cloned());
                     }
                     active_cursor = rebuilt;
                 }
@@ -1000,6 +1111,23 @@ impl Source {
                 }),
             );
         }
+        let effective_min_step_exclusive = if opts.full_rescan_from_since
+            && let Some(floor_step) = same_turn_prior_max_step
+        {
+            match transcript_has_user_input_step_reset(&mut file, floor_step) {
+                Ok(true) => None,
+                Ok(false) => Some(floor_step),
+                Err(_) => {
+                    return TranscriptLookupOutcome {
+                        io_error: true,
+                        read_complete: false,
+                        ..TranscriptLookupOutcome::default()
+                    };
+                }
+            }
+        } else {
+            None
+        };
         if file.seek(SeekFrom::Start(active_cursor.offset)).is_err() {
             return TranscriptLookupOutcome {
                 io_error: true,
@@ -1013,6 +1141,7 @@ impl Source {
             targets,
             opts.claimed_steps,
             opts.full_rescan_from_since,
+            effective_min_step_exclusive,
             opts.timing,
         );
         if !opts.full_rescan_from_since {
@@ -1026,6 +1155,7 @@ impl Source {
         existing: Option<&Cursor>,
         min_since: u64,
         opts: &LookupOptions<'_>,
+        allow_nonempty_initial_skip: bool,
     ) -> ResolveCursor {
         if !opts.full_rescan_from_since
             && let Some(cur) = existing
@@ -1034,8 +1164,8 @@ impl Source {
         }
         match self.cursor_before(min_since, opts.origin, opts.expect_existing_transcript) {
             Ok(mut cur) => {
-                if cur.is_uninitialized_empty() {
-                    cur.allow_skip_initial_turn_user_once(opts.initial_skip.cloned());
+                if cur.is_uninitialized_empty() || allow_nonempty_initial_skip {
+                    cur.arm_skip_initial_turn_user_once(opts.initial_skip.cloned());
                 }
                 ResolveCursor::Ready(cur)
             }
@@ -1067,6 +1197,7 @@ impl Source {
         targets: &[InputLookupTarget],
         claimed_steps: &HashSet<u64>,
         full_rescan_from_since: bool,
+        min_step_exclusive: Option<u64>,
         timing: Option<&Collector>,
     ) -> TranscriptLookupOutcome {
         let mut reader = BufReader::new(file);
@@ -1118,8 +1249,10 @@ impl Source {
                         local_claimed: &mut local_claimed,
                         matched_ids: &mut matched_ids,
                         matched_out: &mut outcome.matched,
+                        skipped_initial_step: &mut outcome.skipped_initial_step,
                         suspected_map: &mut suspected_map,
                         full_rescan_from_since,
+                        min_step_exclusive,
                         timing,
                     };
                     self.process_scanned_row(&row, &line, step, &mut scan_state);
@@ -1171,7 +1304,9 @@ impl Source {
             state.cur.advance_line(line, step);
             return;
         }
-        if state.local_claimed.contains(&step) {
+        if state.local_claimed.contains(&step)
+            || state.min_step_exclusive.is_some_and(|floor| step <= floor)
+        {
             state.cur.advance_line(line, step);
             return;
         }
@@ -1179,6 +1314,10 @@ impl Source {
             && self.matches_initial_turn_user_row(row, initial)
         {
             state.cur.skip_initial_user_once = None;
+            state.cur.allow_skip_initial_on_nonempty = false;
+            if state.skipped_initial_step.is_none() {
+                *state.skipped_initial_step = Some(step);
+            }
             state.cur.advance_line(line, step);
             return;
         }
@@ -1437,6 +1576,7 @@ pub(super) struct Cursor {
     allow_rewind_step_reset: bool,
     allow_nonzero_first_step: bool,
     skip_initial_user_once: Option<InitialTurnInput>,
+    allow_skip_initial_on_nonempty: bool,
 }
 
 impl Cursor {
@@ -1446,10 +1586,24 @@ impl Cursor {
 
     pub(super) fn allow_skip_initial_turn_user_once(&mut self, initial: Option<InitialTurnInput>) {
         if self.is_uninitialized_empty() {
-            self.skip_initial_user_once = initial.filter(|info| {
-                info.text.as_deref().is_some_and(|s| !s.is_empty()) || info.media_count > 0
-            });
+            self.arm_skip_initial_turn_user_once(initial);
         }
+    }
+
+    /// OPT-061（MUST-3）：无条件武装首条初始 `userMessage` 的一次性跳过凭据（支持非空既有历史游标，
+    /// 用于前序消息走 `acp_pipe_written` 软确认尚未刷盘时紧接派发同文引导，防止抢认前序步号）。
+    pub(super) fn arm_skip_initial_turn_user_once(&mut self, initial: Option<InitialTurnInput>) {
+        let filtered = initial.filter(|info| {
+            info.text.as_deref().is_some_and(|s| !s.is_empty()) || info.media_count > 0
+        });
+        self.allow_skip_initial_on_nonempty = filtered.is_some() && !self.is_uninitialized_empty();
+        self.skip_initial_user_once = filtered;
+    }
+
+    /// 前序首条受管消息已被 `confirmed_input_steps` 认领绑定后立即解除跳过凭据，避免误跳过后续同文引导。
+    pub(super) fn clear_skip_initial_turn_user_once(&mut self) {
+        self.skip_initial_user_once = None;
+        self.allow_skip_initial_on_nonempty = false;
     }
 
     fn advance_line(&mut self, line: &[u8], step: u64) {

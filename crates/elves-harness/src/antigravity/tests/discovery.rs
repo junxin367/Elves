@@ -1738,3 +1738,2490 @@ async fn discovery_blocks_new_non_main_sessions_while_preserving_already_importe
         .expect("真实主会话应正常导入");
     assert_eq!(real_main.title, "新创建的真实主会话");
 }
+
+#[tokio::test]
+async fn opt061_skills_in_persisted_instance_commands_across_restart_and_cwd_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let sample_models = json!({
+        "data": [
+            { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon" }
+        ]
+    });
+    let persisted_cmds = vec![json!({
+        "name": "review",
+        "command": "review",
+        "path": "antigravity-skill:review",
+        "description": "Built-in review command",
+        "argumentHint": "",
+        "backend": "antigravity",
+        "source": "antigravity"
+    })];
+    let initial_account = ag.quota_identity(&cfg).await;
+    let initial_scope_hash = Antigravity::hash_account_scope(&initial_account.scope);
+    let record = crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+        &inst_id,
+        "antigravity",
+        &sample_models,
+        crate::model_catalog_cache::PersistedCatalogExtras {
+            tier: None,
+            agent_info: json!({ "name": "antigravity", "version": "1.6.0" }),
+            supports_session_fork: Some(true),
+            supports_side_threads: Some(true),
+        },
+    )
+    .unwrap()
+    .with_commands(persisted_cmds.clone(), Some(true), Some(initial_scope_hash));
+    crate::model_catalog_cache::save(&ag.storage, &record);
+    assert!(
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").is_some(),
+        "持久化命令目录应经写栅栏可读"
+    );
+    drop(ag);
+
+    // 1) 模拟服务重启并切换到全新 cwd_b（含本地 .agents/skills）：0 次拉起 agy acp，毫秒级返回内置命令 + cwd_b 技能。
+    let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("fake-gemini-skills");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag_restarted.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+    let cwd_b = dir.path().join("workspace-b");
+    let skill_b_dir = cwd_b.join(".agents").join("skills").join("ws-local-skill");
+    std::fs::create_dir_all(&skill_b_dir).unwrap();
+    std::fs::write(
+        skill_b_dir.join("SKILL.md"),
+        "---\nname: ws-local-skill\ndescription: Workspace B local skill\n---\nbody\n",
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let res_b = ag_restarted
+        .skills_in(cfg.clone(), &cwd_b.to_string_lossy(), false)
+        .await
+        .expect("跨重启与跨工作区命中磁盘实例级命令快照不得尝试冷启假 executable");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "命中磁盘实例级快照应毫秒级返回，实际 {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        ag_restarted.catalog_probe_attempts(),
+        0,
+        "新鲜实例级快照跨目录切换必须 0 次拉起 agy acp"
+    );
+    assert_eq!(res_b["nativeCapabilities"]["goal"], true);
+    let names_b: Vec<&str> = res_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(
+        names_b.contains(&"review") && names_b.contains(&"ws-local-skill"),
+        "应合并返回持久化内置命令与 cwd_b 本地技能，实际: {names_b:?}"
+    );
+    // 复核 M-3：重启零探测恢复后，cached_goal_support 与 command_names() 同步可见，消除同屏撕裂与引用漏转义。
+    assert_eq!(
+        ag_restarted
+            .cached_goal_support(&cfg, &cwd_b.to_string_lossy())
+            .await,
+        Some(true),
+        "新工作区 cwd_b 的 cached_goal_support 应回退命中实例级新鲜快照，与 skills_in 一致"
+    );
+    let escaped_review = ag_restarted
+        .command_names()
+        .await
+        .escape("请参考 /review 规范");
+    assert_eq!(
+        escaped_review.as_deref(),
+        Some("请参考 `/review` 规范"),
+        "重启零探测恢复后 command_names() 必须已包含磁盘恢复的动态命令 /review"
+    );
+    // 若某工作区存在同名自定义 goal 技能，skills_in 必须自动关闭原生 goal 入口防止重名冲突。
+    let cwd_custom_goal = dir.path().join("workspace-custom-goal");
+    let custom_goal_dir = cwd_custom_goal.join(".agents").join("skills").join("goal");
+    std::fs::create_dir_all(&custom_goal_dir).unwrap();
+    std::fs::write(
+        custom_goal_dir.join("SKILL.md"),
+        "---\nname: goal\ndescription: Custom goal override\n---\nbody\n",
+    )
+    .unwrap();
+    let res_custom_goal = ag_restarted
+        .skills_in(cfg.clone(), &cwd_custom_goal.to_string_lossy(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        res_custom_goal["nativeCapabilities"]["goal"], false,
+        "工作区存在同名自定义 goal 技能时必须自动关闭原生 goal"
+    );
+    drop(ag_restarted);
+
+    // 2) 模拟快照已超过 5 分钟 TTL 后重启并切换到全新 cwd_c：仍毫秒级返回（不阻塞等待假 executable），后台单飞刷新。
+    {
+        let ag_seed_expired = Antigravity::open_for_test(dir.path()).unwrap();
+        let mut expired_record = record.clone();
+        expired_record.collected_at_ms = now_ms().saturating_sub(10 * 60 * 1000);
+        crate::model_catalog_cache::save(&ag_seed_expired.storage, &expired_record);
+        assert!(
+            crate::model_catalog_cache::load(&ag_seed_expired.storage, &inst_id, "antigravity")
+                .is_some()
+        );
+    }
+    let ag_expired = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag_expired.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    let cwd_c = dir.path().join("workspace-c");
+    let skill_c_dir = cwd_c.join(".agents").join("skills").join("ws-c-skill");
+    std::fs::create_dir_all(&skill_c_dir).unwrap();
+    std::fs::write(
+        skill_c_dir.join("SKILL.md"),
+        "---\nname: ws-c-skill\ndescription: Workspace C local skill\n---\nbody\n",
+    )
+    .unwrap();
+    let cwd_c_str = cwd_c.to_string_lossy().into_owned();
+    let started_exp = Instant::now();
+    let (res_c1, res_c2) = tokio::join!(
+        ag_expired.skills_in(cfg.clone(), &cwd_c_str, false),
+        ag_expired.skills_in(cfg.clone(), &cwd_c_str, false),
+    );
+    let res_c1 = res_c1.expect("过期快照 SWR 必须秒返，不得同步等待假 executable 报错");
+    let res_c2 = res_c2.expect("并发第二次过期快照 SWR 也必须秒返");
+    assert!(
+        started_exp.elapsed() < Duration::from_millis(500),
+        "过期快照 SWR 必须毫秒级返回，实际 {:?}",
+        started_exp.elapsed()
+    );
+    for res in [&res_c1, &res_c2] {
+        let names: Vec<&str> = res["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"review") && names.contains(&"ws-c-skill"),
+            "过期 SWR 返回应含内置命令与 cwd_c 本地技能，实际: {names:?}"
+        );
+    }
+    // 复核 M-5：轮询确认后台单飞 SWR 刷新确实已触发恰好 1 次（防 0 <= 1 漏报），并静置复核不再增至 2 次。
+    let probe_deadline = Instant::now() + Duration::from_secs(2);
+    while ag_expired.catalog_probe_attempts() < 1 && Instant::now() < probe_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        ag_expired.catalog_probe_attempts(),
+        1,
+        "过期快照 SWR 必须真实触发恰好 1 次后台刷新，不能为 0 漏报"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        ag_expired.catalog_probe_attempts(),
+        1,
+        "并发过期 SWR 后台刷新必须按 inst_id 单飞去重保持严格 1 次"
+    );
+
+    // 3) model_catalog_cache::save 同版本继承命令快照；CLI 版本变更、缺版本号（Null）及超 256 KiB 降级、残缺命令帧边界核验。
+    // 3a) M-2：残缺快照（空命令 + Some(false) 或 非空命令 + None）绝不被 has_usable_snapshot / with_commands 接受。
+    let empty_cmds_cached = CachedCommands {
+        at: Instant::now(),
+        commands: Vec::new(),
+        supports_native_goal: Some(false),
+    };
+    assert!(
+        !empty_cmds_cached.has_usable_snapshot(),
+        "空命令列表不得被视为可用内置命令快照"
+    );
+    let none_goal_cached = CachedCommands {
+        at: Instant::now(),
+        commands: persisted_cmds.clone(),
+        supports_native_goal: None,
+    };
+    assert!(
+        !none_goal_cached.has_usable_snapshot(),
+        "未观测到 supports_native_goal 的半截帧不得被视为可用内置命令快照"
+    );
+    let partial_persisted = build_opt061_persisted_catalog(&inst_id, &sample_models, Some("1.6.0"))
+        .with_commands(Vec::new(), Some(false), Some(initial_scope_hash));
+    assert!(
+        !partial_persisted.has_usable_commands()
+            && partial_persisted.commands.is_empty()
+            && partial_persisted.supports_native_goal.is_none(),
+        "with_commands 不得落盘空命令残缺快照"
+    );
+
+    // 3b) 同非空版本号仅更新模型目录的 save 自动继承命令快照；版本号缺失（Null）或升级版本绝不继承。
+    crate::model_catalog_cache::save(&ag_expired.storage, &record);
+    let same_ver_models_only =
+        build_opt061_persisted_catalog(&inst_id, &sample_models, Some("1.6.0"))
+            .with_account_scope_hash(Some(initial_scope_hash));
+    crate::model_catalog_cache::save(&ag_expired.storage, &same_ver_models_only);
+    let after_same_ver =
+        crate::model_catalog_cache::load(&ag_expired.storage, &inst_id, "antigravity").unwrap();
+    assert_eq!(
+        after_same_ver.commands.len(),
+        1,
+        "同 CLI 版本仅更新模型目录的 save 必须自动继承旧盘命令快照"
+    );
+    assert_eq!(after_same_ver.supports_native_goal, Some(true));
+
+    let missing_ver_models_only = build_opt061_persisted_catalog(&inst_id, &sample_models, None);
+    crate::model_catalog_cache::save(&ag_expired.storage, &missing_ver_models_only);
+    let after_missing_ver =
+        crate::model_catalog_cache::load(&ag_expired.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        after_missing_ver.commands.is_empty(),
+        "缺失版本号（Null）时绝不得因 Null==Null 误继承旧盘命令快照"
+    );
+
+    crate::model_catalog_cache::save(&ag_expired.storage, &record);
+    let next_ver_models_only =
+        build_opt061_persisted_catalog(&inst_id, &sample_models, Some("1.7.0"));
+    crate::model_catalog_cache::save(&ag_expired.storage, &next_ver_models_only);
+    let after_next_ver =
+        crate::model_catalog_cache::load(&ag_expired.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        after_next_ver.commands.is_empty(),
+        "CLI 版本升级后仅更新模型目录的 save 不得继承旧版本命令快照"
+    );
+    assert_eq!(after_next_ver.supports_native_goal, None);
+
+    // 3c) 携带超 256 KiB 命令时降级剥离命令并保留模型目录持久化。
+    let huge_cmds = vec![json!({
+        "name": "huge",
+        "description": "X".repeat(300 * 1024),
+    })];
+    let oversized = build_opt061_persisted_catalog(&inst_id, &sample_models, Some("1.8.0"))
+        .with_commands(huge_cmds, Some(true), Some(initial_scope_hash));
+    crate::model_catalog_cache::save(&ag_expired.storage, &oversized);
+    let after_oversized =
+        crate::model_catalog_cache::load(&ag_expired.storage, &inst_id, "antigravity").unwrap();
+    assert_eq!(after_oversized.agent_info["version"], json!("1.8.0"));
+    assert!(
+        after_oversized.commands.is_empty(),
+        "命令超 256 KiB 应降级剥离命令但保留最新模型目录"
+    );
+}
+
+fn build_opt061_persisted_catalog(
+    inst_id: &str,
+    models: &Value,
+    ver: Option<&str>,
+) -> crate::model_catalog_cache::PersistedModelCatalog {
+    let agent_info = match ver {
+        Some(v) => json!({ "name": "antigravity", "version": v }),
+        None => json!({ "name": "antigravity" }),
+    };
+    crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+        inst_id,
+        "antigravity",
+        models,
+        crate::model_catalog_cache::PersistedCatalogExtras {
+            tier: None,
+            agent_info,
+            supports_session_fork: Some(true),
+            supports_side_threads: Some(true),
+        },
+    )
+    .unwrap()
+}
+
+fn seed_opt061_persisted_catalog(
+    svc: &Antigravity,
+    inst_id: &str,
+    models: &Value,
+    cmds: &[Value],
+    ver: &str,
+    scope_hash: u64,
+    expired: bool,
+) {
+    let mut record = build_opt061_persisted_catalog(inst_id, models, Some(ver)).with_commands(
+        cmds.to_vec(),
+        Some(true),
+        Some(scope_hash),
+    );
+    if expired {
+        let expired_at = now_ms().saturating_sub(600_000);
+        record.collected_at_ms = expired_at;
+        record.commands_collected_at_ms = Some(expired_at);
+    }
+    crate::model_catalog_cache::save(&svc.storage, &record);
+}
+
+#[tokio::test]
+async fn opt061_skills_in_invalidation_blocks_stale_disk_resurrection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("fake-gemini-invalidation");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let cwd = dir.path().join("ws-invalidation");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let sample_models = json!({
+        "data": [{ "id": "gemini-4-neon", "displayName": "Gemini 4 Neon" }]
+    });
+    let persisted_cmds = vec![json!({
+        "name": "boost",
+        "command": "boost",
+        "path": "antigravity-skill:boost",
+        "description": "Account-specific command",
+        "argumentHint": "",
+        "backend": "antigravity",
+        "source": "antigravity"
+    })];
+    let seed_fresh = |svc: &Antigravity, scope_hash: u64| {
+        seed_opt061_persisted_catalog(
+            svc,
+            &inst_id,
+            &sample_models,
+            &persisted_cmds,
+            "1.6.0",
+            scope_hash,
+            false,
+        );
+    };
+
+    let account_a = ag.quota_identity(&cfg).await;
+    let scope_a_hash = Antigravity::hash_account_scope(&account_a.scope);
+
+    // 1) CLI 升级软失效（invalidate_version_caches）后，skills_in 绝不得从磁盘复活旧命令。
+    seed_fresh(&ag, scope_a_hash);
+    assert!(ag.skills_in(cfg.clone(), &cwd_str, false).await.is_ok());
+    let before_upgrade_probes = ag.catalog_probe_attempts();
+    ag.invalidate_version_caches(&inst_id).await;
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_str, false).await.is_err(),
+        "CLI 升级软失效后 skills_in 必须重新探测，绝不能从磁盘复活旧命令"
+    );
+    assert!(ag.catalog_probe_attempts() > before_upgrade_probes);
+
+    // 2) 技能变更通知（notify_skills_changed）后 5 分钟内，skills_in 绝不得从磁盘复活旧快照。
+    seed_fresh(&ag, scope_a_hash);
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_fresh(&ag, scope_a_hash);
+    assert!(ag.skills_in(cfg.clone(), &cwd_str, false).await.is_ok());
+    let before_skills_probes = ag.catalog_probe_attempts();
+    ag.notify_skills_changed().await;
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_str, false).await.is_err(),
+        "notify_skills_changed 清空磁盘命令快照后 skills_in 不得复活旧快照"
+    );
+    assert!(ag.catalog_probe_attempts() > before_skills_probes);
+
+    // 3) 外部换号（account_scope 改变）时，即使磁盘记录未过期且未标脏，skills_in 绝不得跨号串用旧命令。
+    seed_fresh(&ag, scope_a_hash ^ 0x1234_5678);
+    ag.instance_command_catalogs.lock().await.clear();
+    ag.command_catalogs.lock().await.clear();
+    let before_switch_probes = ag.catalog_probe_attempts();
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_str, false).await.is_err(),
+        "账号 scope 指纹不匹配时 skills_in 必须拒绝跨账号复用旧命令快照"
+    );
+    assert!(ag.catalog_probe_attempts() > before_switch_probes);
+
+    // 4) 已登出态（signed_out=true）下即使存在旧盘快照，skills_in 绝不得返回 ok:true 旧账号命令。
+    seed_fresh(&ag, scope_a_hash);
+    ag.instance_command_catalogs.lock().await.clear();
+    ag.command_catalogs.lock().await.clear();
+    let cur = ag.quota_identity(&cfg).await;
+    let _ = ag
+        .update_quota_identity(&cfg, Some((cur.scope.as_str(), None, None, true)))
+        .await;
+    let before_logout_probes = ag.catalog_probe_attempts();
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_str, false).await.is_err(),
+        "已登出态下 skills_in 绝不能返回旧账号命令快照"
+    );
+    assert!(ag.catalog_probe_attempts() > before_logout_probes);
+}
+
+#[tokio::test]
+async fn opt061_read_preflight_soft_wait_nonblocking_and_empty_discovered_stays_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = default_local_env_config();
+
+    // 1) 构造已有历史轮次的冷会话。
+    let tid = "antigravity-opt061-soft-wait";
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut conv = test_conversation(tid, "77777777-7777-4777-8777-000000000001", cfg.clone());
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.history_loaded = true;
+        conv.turns = vec![simple_completed_turn("t-init-1", "u-init-1", "既有历史 1")].into();
+        saved.conversations.insert(tid.to_owned(), conv);
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+    ag.turn_cache().evict_idle_to_budget(0);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 注入延迟 3s 的慢转录同步（写入第 2 轮并返回 true）与延迟 3s 的慢外部占用探测（返回 true）。
+    let ag_for_sync = ag.clone();
+    let slow_transcript_hook: ReadTranscriptSyncHook = Arc::new(move |thread_id: String| {
+        let svc = ag_for_sync.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut saved = svc.saved.lock().await;
+            if let Some(c) = saved.conversations.get_mut(&thread_id) {
+                c.turns.push(simple_completed_turn(
+                    "t-sync-2",
+                    "u-sync-2",
+                    "后台补齐轮次 2",
+                ));
+                let _ = svc.persist_locked(&mut saved, Some(&thread_id)).await;
+                return true;
+            }
+            false
+        })
+    });
+    let slow_occupancy_hook: ReadOccupancyProbeHook = Arc::new(move |_c, _source| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ExternalOccupancy::Occupied
+        })
+    });
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(slow_transcript_hook),
+        occupancy_probe: Some(slow_occupancy_hook),
+        after_history_preflight: None,
+    });
+    ag.published_events.lock().unwrap().clear();
+
+    // 并发发起首屏 detail_authorized 与 history_authorized：必须在 < 400ms 内返回 SQLite 既有快照。
+    let history_payload = json!({ "threadId": tid, "cursor": Value::Null });
+    let started = Instant::now();
+    let (detail_res, history_res) = tokio::join!(
+        ag.detail_authorized(tid, None),
+        ag.history_authorized(&history_payload, None),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "OPT-061：已有历史会话首屏只读接口不得被 3s 慢转录/慢占用阻塞，实际耗时 {elapsed:?}"
+    );
+    let detail = detail_res.unwrap();
+    let history = history_res.unwrap();
+    assert_eq!(detail["thread"]["historyFingerprint"]["turnCount"], 1);
+    assert_eq!(detail["thread"]["externalWriter"], false);
+    assert_eq!(history["data"].as_array().unwrap().len(), 1);
+
+    // 等待后台 3s 慢任务完成，验证准确广播一次转录同步 resync 与一次占用更新 resync。
+    let wait_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let (has_sync, has_occ) = {
+            let events = ag.published_events.lock().unwrap();
+            let s = events.iter().any(|ev| {
+                ev["method"] == "remote/resync"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["reason"] == "antigravity_external_turns_synced"
+            });
+            let o = events.iter().any(|ev| {
+                ev["method"] == "remote/resync"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["reason"] == "antigravity_occupancy_updated"
+                    && ev["params"]["externalOccupied"] == true
+            });
+            (s, o)
+        };
+        if has_sync && has_occ {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "后台慢任务完成后必须广播转录同步与占用更新 remote/resync 事件，当前事件: {:?}",
+            ag.published_events.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let events = ag.published_events.lock().unwrap();
+        let sync_count = events
+            .iter()
+            .filter(|ev| {
+                ev["method"] == "remote/resync"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["reason"] == "antigravity_external_turns_synced"
+            })
+            .count();
+        let occ_count = events
+            .iter()
+            .filter(|ev| {
+                ev["method"] == "remote/resync"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["reason"] == "antigravity_occupancy_updated"
+            })
+            .count();
+        assert_eq!(
+            sync_count, 1,
+            "并发 detail+history 后台转录同步必须单飞仅广播 1 次"
+        );
+        assert_eq!(
+            occ_count, 1,
+            "并发 detail+history 后台占用探测必须单飞仅广播 1 次"
+        );
+    }
+
+    // 收到 resync 后前端首次重读 detail_authorized：命中一次性 1500ms 交接票据返回 externalWriter=true，不回旧值。
+    let refreshed_start = Instant::now();
+    let refreshed_detail = ag.detail_authorized(tid, None).await.unwrap();
+    assert!(refreshed_start.elapsed() < Duration::from_millis(400));
+    assert_eq!(
+        refreshed_detail["thread"]["externalWriter"], true,
+        "收到 remote/resync 后首次重读 detail 应命中一次性交接票据返回真实 externalWriter=true"
+    );
+    assert_eq!(
+        refreshed_detail["thread"]["historyFingerprint"]["turnCount"],
+        2
+    );
+
+    // 复核 M-4：本机 Windows 严禁 2 秒常驻缓存——一次性交接消费后，外部 CLI 释放（返回 Free），
+    // 紧接着第二次重读 detail 必须立刻实时恢复 externalWriter=false（绝不被 2s 缓存锁死）。
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(|_c, _source| {
+            Box::pin(async { ExternalOccupancy::Free })
+        })),
+        after_history_preflight: None,
+    });
+    let live_freed_detail = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(
+        live_freed_detail["thread"]["externalWriter"], false,
+        "本机 Windows 一次性交接消费后不得被 2s 缓存锁死，应实时看到 Free"
+    );
+
+    // 复核 M-4：ExternalOccupancy::Unknown 绝不写入缓存、也不触发虚假反转 remote/resync。
+    ag.published_events.lock().unwrap().clear();
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(|_c, _source| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                ExternalOccupancy::Unknown
+            })
+        })),
+        after_history_preflight: None,
+    });
+    let unknown_detail = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(unknown_detail["thread"]["externalWriter"], false);
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert!(
+        !ag.published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["params"]["reason"] == "antigravity_occupancy_updated"),
+        "ExternalOccupancy::Unknown 绝不得触发 occupancy_updated 广播"
+    );
+    assert!(
+        ag.soft_occupancy_recent.lock().unwrap().is_empty(),
+        "ExternalOccupancy::Unknown 绝不得写入 soft_occupancy_recent"
+    );
+
+    // 2) 空壳无轮次的 discovered 会话：必须保持同步等待首次转录同步，防首开闪空页。
+    let empty_tid = "antigravity-opt061-empty-discovered";
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut conv = test_conversation(
+            empty_tid,
+            "77777777-7777-4777-8777-000000000002",
+            cfg.clone(),
+        );
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.discovered = true;
+        conv.history_loaded = false;
+        conv.turns = Vec::new().into();
+        saved.conversations.insert(empty_tid.to_owned(), conv);
+        ag.persist_locked(&mut saved, Some(empty_tid))
+            .await
+            .unwrap();
+    }
+    let ag_for_empty = ag.clone();
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(move |thread_id: String| {
+            let svc = ag_for_empty.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut saved = svc.saved.lock().await;
+                if let Some(c) = saved.conversations.get_mut(&thread_id) {
+                    c.history_loaded = true;
+                    c.turns.push(simple_completed_turn(
+                        "t-empty-first",
+                        "u-empty-first",
+                        "首次同步轮次",
+                    ));
+                    let _ = svc.persist_locked(&mut saved, Some(&thread_id)).await;
+                    return true;
+                }
+                false
+            })
+        })),
+        occupancy_probe: Some(Arc::new(|_c, _source| {
+            Box::pin(async { ExternalOccupancy::Free })
+        })),
+        after_history_preflight: None,
+    });
+    let empty_started = Instant::now();
+    let empty_detail = ag.detail_authorized(empty_tid, None).await.unwrap();
+    assert!(
+        empty_started.elapsed() >= Duration::from_millis(250),
+        "空壳无轮次 discovered 会话不得跳过首次同步等待"
+    );
+    assert_eq!(
+        empty_detail["thread"]["historyFingerprint"]["turnCount"], 1,
+        "空壳 discovered 会话首次 detail 应携带同步后的首轮，不闪空页"
+    );
+}
+
+#[tokio::test]
+async fn opt061_must2_command_cache_invalidation_timeout_and_workspace_goal_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("fake-gemini-must2");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let cwd_a = dir.path().join("workspace-custom-goal");
+    let cwd_b = dir.path().join("workspace-clean");
+    std::fs::create_dir_all(cwd_a.join(".agents").join("skills").join("goal")).unwrap();
+    std::fs::write(
+        cwd_a
+            .join(".agents")
+            .join("skills")
+            .join("goal")
+            .join("SKILL.md"),
+        "---\nname: goal\ndescription: Custom workspace goal\n---\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&cwd_b).unwrap();
+    let cwd_a_str = cwd_a.to_string_lossy().into_owned();
+    let cwd_b_str = cwd_b.to_string_lossy().into_owned();
+
+    let sample_models = json!({
+        "data": [{ "id": "gemini-4-neon", "displayName": "Gemini 4 Neon" }]
+    });
+    let persisted_cmds = vec![
+        json!({
+            "name": "boost",
+            "command": "boost",
+            "path": "antigravity-skill:boost",
+            "description": "Built-in boost",
+            "argumentHint": "",
+            "backend": "antigravity",
+            "source": "antigravity"
+        }),
+        json!({
+            "name": "goal",
+            "command": "goal",
+            "path": "antigravity-skill:goal",
+            "description": "Built-in goal",
+            "argumentHint": "",
+            "backend": "antigravity",
+            "source": "antigravity"
+        }),
+    ];
+
+    let account = ag.quota_identity(&cfg).await;
+    let scope_hash = Antigravity::hash_account_scope(&account.scope);
+
+    let seed_all = |svc: &Antigravity, ver: &str, scope: u64, expired: bool| {
+        seed_opt061_persisted_catalog(
+            svc,
+            &inst_id,
+            &sample_models,
+            &persisted_cmds,
+            ver,
+            scope,
+            expired,
+        );
+    };
+
+    // 1) force=true 显式强刷必须同步清理内存与磁盘旧命令，且 without_command_inheritance 禁继承旧盘 prev.commands。
+    seed_all(&ag, "1.6.0", scope_hash, false);
+    assert!(ag.skills_in(cfg.clone(), &cwd_b_str, false).await.is_ok());
+    assert!(
+        ag.instance_command_catalogs
+            .lock()
+            .await
+            .contains_key(&inst_id)
+    );
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_b_str, true).await.is_err(),
+        "force=true 且探测失败时不得复活旧内存/旧盘命令"
+    );
+    assert!(
+        !ag.instance_command_catalogs
+            .lock()
+            .await
+            .contains_key(&inst_id),
+        "force=true 必须清空内存 instance_command_catalogs"
+    );
+    let disk_after_force =
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        disk_after_force.commands.is_empty() && disk_after_force.supports_native_goal.is_none(),
+        "force=true 必须清空磁盘命令快照"
+    );
+    // 验证 model_catalog_cache::save 在 without_command_inheritance() 下绝不继承旧盘 prev.commands。
+    seed_all(&ag, "1.6.0", scope_hash, false);
+    let no_inherit = build_opt061_persisted_catalog(&inst_id, &sample_models, Some("1.6.0"))
+        .with_account_scope_hash(Some(scope_hash))
+        .without_command_inheritance();
+    crate::model_catalog_cache::save(&ag.storage, &no_inherit);
+    let after_no_inherit =
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        after_no_inherit.commands.is_empty() && after_no_inherit.supports_native_goal.is_none(),
+        "force=true 命令帧超时落盘必须禁继承旧盘 prev.commands"
+    );
+
+    // 2) 后台 SWR 超时空帧（commands=[] / supports_native_goal=None）绝不遮蔽已有有效实例快照。
+    seed_all(&ag, "1.6.0", scope_hash, false);
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_all(&ag, "1.6.0", scope_hash, false);
+    let fresh_res = ag.skills_in(cfg.clone(), &cwd_b_str, false).await.unwrap();
+    assert_eq!(fresh_res["nativeCapabilities"]["goal"], true);
+    let cwd_b_key = (
+        inst_id.clone(),
+        Antigravity::command_catalog_cwd_key(&cfg, &cwd_b_str),
+    );
+    ag.command_catalogs.lock().await.insert(
+        cwd_b_key.clone(),
+        CachedCommands {
+            at: Instant::now(),
+            commands: Vec::new(),
+            supports_native_goal: None,
+        },
+    );
+    let after_empty_frame = ag.skills_in(cfg.clone(), &cwd_b_str, false).await.unwrap();
+    assert_eq!(
+        after_empty_frame["nativeCapabilities"]["goal"], true,
+        "超时空帧不得遮蔽已有有效实例命令快照"
+    );
+    assert!(
+        after_empty_frame["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["name"] == "boost"),
+        "超时空帧不得清空内置命令列表"
+    );
+    ag.command_catalogs.lock().await.remove(&cwd_b_key);
+
+    // 3) 外部换号（observe_quota_identity_detailed 变更 scope）、外部登出与外部升级 CLI 版本后立即隔离并清除旧命令。
+    assert!(
+        ag.instance_command_catalogs
+            .lock()
+            .await
+            .contains_key(&inst_id)
+    );
+    let prev_scope = account.scope.clone();
+    let switched_outcome = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((
+                prev_scope.as_str(),
+                Some("switched-account@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
+            false,
+        )
+        .await;
+    assert_ne!(switched_outcome.account.scope, prev_scope);
+    assert!(
+        !ag.instance_command_catalogs
+            .lock()
+            .await
+            .contains_key(&inst_id),
+        "外部换号经 observe_quota_identity_detailed 必须立即清理内存命令缓存"
+    );
+    assert!(
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity")
+            .is_some_and(|r| r.commands.is_empty()),
+        "外部换号经 observe_quota_identity_detailed 必须立即清理磁盘命令缓存"
+    );
+    // 进一步模拟外部账号登出，必须触发 invalidate_instance_command_caches。
+    let switched_account = ag.quota_identity(&cfg).await;
+    let switched_hash = Antigravity::hash_account_scope(&switched_account.scope);
+    seed_all(&ag, "1.6.0", switched_hash, false);
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_all(&ag, "1.6.0", switched_hash, false);
+    assert!(ag.skills_in(cfg.clone(), &cwd_b_str, false).await.is_ok());
+    let _ = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((switched_account.scope.as_str(), None, None, true)),
+            false,
+        )
+        .await;
+    assert!(
+        !ag.instance_command_catalogs
+            .lock()
+            .await
+            .contains_key(&inst_id),
+        "外部登出经 observe_quota_identity_detailed 必须立即清理内存命令缓存"
+    );
+    assert!(
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity")
+            .is_some_and(|r| r.commands.is_empty()),
+        "外部登出经 observe_quota_identity_detailed 必须立即清理磁盘命令缓存"
+    );
+    // 用当前登出态 scope 恢复登录态，并测试外部升级 CLI 版本（catalog_store 更新至 1.9.0，内存旧命令仍为 1.6.0）后立即隔离。
+    let signed_out_acc = ag.quota_identity(&cfg).await;
+    assert!(signed_out_acc.signed_out);
+    let _ = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((
+                signed_out_acc.scope.as_str(),
+                Some("switched-account@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
+            false,
+        )
+        .await;
+    let logged_in_acc = ag.quota_identity(&cfg).await;
+    assert!(
+        !logged_in_acc.signed_out,
+        "恢复登录后应解除 signed_out 状态"
+    );
+    let logged_in_hash = Antigravity::hash_account_scope(&logged_in_acc.scope);
+    seed_all(&ag, "1.6.0", logged_in_hash, false);
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_all(&ag, "1.6.0", logged_in_hash, false);
+    assert!(ag.skills_in(cfg.clone(), &cwd_b_str, false).await.is_ok());
+    let ver_epoch = ag.catalog_store.epoch();
+    ag.catalog_store
+        .commit_fresh(
+            &inst_id,
+            ver_epoch,
+            CachedCatalog {
+                models: sample_models.clone(),
+                tier: None,
+                agent_info: json!({ "name": "antigravity", "version": "1.9.0" }),
+                supports_session_fork: true,
+                supports_fork_history: true,
+                supports_side_threads: true,
+            },
+            |_| None,
+        )
+        .await;
+    assert_eq!(
+        ag.cached_goal_support(&cfg, &cwd_b_str).await,
+        None,
+        "CLI 版本从 1.6.0 升至 1.9.0 后 cached_goal_support 必须拒绝旧版本命令快照"
+    );
+    assert!(
+        ag.skills_in(cfg.clone(), &cwd_b_str, false).await.is_err(),
+        "CLI 版本升级后 skills_in 必须拒绝旧版本命令快照并重探"
+    );
+
+    // 4) cwd_A（含 .agents/skills/goal/SKILL.md）与干净 cwd_B 双向隔离 + 重启后过期磁盘快照同屏一致。
+    let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag_restarted.test_gemini_root.lock().unwrap() = Some(dir.path().join("fake-gemini-must2"));
+    let restarted_acc = ag_restarted.quota_identity(&cfg).await;
+    let restarted_hash = Antigravity::hash_account_scope(&restarted_acc.scope);
+    // 写入一条已自然过 5 分钟 TTL 但未标脏（stale=false）、同账号、同版本的磁盘命令快照。
+    seed_all(&ag_restarted, "1.9.0", restarted_hash, true);
+
+    // 在 cwd_A 与 cwd_B 各建一条会话，检验重启后冷态下侧栏 list / detail / cached_goal_support / skills_in / native_goal_supported 全入口同屏一致。
+    let tid_a = "antigravity-must2-cwd-a";
+    let tid_b = "antigravity-must2-cwd-b";
+    {
+        let mut saved = ag_restarted.saved.lock().await;
+        let mut ca = test_conversation(tid_a, "88888888-8888-4888-8888-00000000000a", cfg.clone());
+        ca.cwd = cwd_a_str.clone();
+        ca.history_loaded = true;
+        ca.supports_native_goal = Some(true);
+        ca.turns = vec![simple_completed_turn("ta-1", "ua-1", "A")].into();
+        saved.conversations.insert(tid_a.to_owned(), ca);
+
+        let mut cb = test_conversation(tid_b, "88888888-8888-4888-8888-00000000000b", cfg.clone());
+        cb.cwd = cwd_b_str.clone();
+        cb.history_loaded = true;
+        cb.turns = vec![simple_completed_turn("tb-1", "ub-1", "B")].into();
+        saved.conversations.insert(tid_b.to_owned(), cb);
+        ag_restarted.persist_locked(&mut saved, None).await.unwrap();
+    }
+    ag_restarted.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(|_c, _src| {
+            Box::pin(async { ExternalOccupancy::Free })
+        })),
+        after_history_preflight: None,
+    });
+
+    // 即使 cwd_A 的工作区实时缓存记为 supports_native_goal: Some(false)，也绝不污染全局实例快照或 cwd_B。
+    let cwd_a_key = (
+        inst_id.clone(),
+        Antigravity::command_catalog_cwd_key(&cfg, &cwd_a_str),
+    );
+    let cwd_a_at = Instant::now();
+    ag_restarted.command_catalogs.lock().await.insert(
+        cwd_a_key.clone(),
+        CachedCommands {
+            at: cwd_a_at,
+            commands: persisted_cmds.clone(),
+            supports_native_goal: Some(false),
+        },
+    );
+    ag_restarted.command_catalog_meta.lock().await.insert(
+        cwd_a_key,
+        CommandCatalogMeta {
+            recorded_at: cwd_a_at,
+            command_epoch: ag_restarted.current_command_epoch(&inst_id),
+            agent_version: Some("1.9.0".into()),
+            account_scope_hash: Some(restarted_hash),
+        },
+    );
+
+    // 侧栏 list 在重启冷态（过期未标脏磁盘快照）下应给出：cwd_A 为 false、cwd_B 为 true。
+    let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    ag_restarted
+        .merge_sidebar_instances(&mut sidebar, None)
+        .await;
+    let rows = sidebar["recent"].as_array().unwrap();
+    let row_a = rows.iter().find(|r| r["id"] == tid_a).unwrap();
+    let row_b = rows.iter().find(|r| r["id"] == tid_b).unwrap();
+    assert_eq!(
+        row_a["capabilities"]["goalComposer"], false,
+        "cwd_A 含自定义 goal 技能时侧栏 goalComposer 必须为 false"
+    );
+    assert_eq!(
+        row_b["capabilities"]["goalComposer"], true,
+        "干净 cwd_B 在重启过期未标脏磁盘快照恢复后侧栏 goalComposer 必须为 true，不得因 TTL 过滤为 None/false"
+    );
+
+    // cached_goal_support / detail_authorized / native_goal_supported / skills_in 全入口同屏一致。
+    assert_eq!(
+        ag_restarted.cached_goal_support(&cfg, &cwd_a_str).await,
+        Some(false)
+    );
+    assert_eq!(
+        ag_restarted.cached_goal_support(&cfg, &cwd_b_str).await,
+        Some(true)
+    );
+    assert!(
+        !ag_restarted
+            .native_goal_supported(&cfg, &cwd_a_str, Some(true))
+            .await
+    );
+    assert!(
+        ag_restarted
+            .native_goal_supported(&cfg, &cwd_b_str, None)
+            .await
+    );
+
+    let detail_a = ag_restarted.detail_authorized(tid_a, None).await.unwrap();
+    let detail_b = ag_restarted.detail_authorized(tid_b, None).await.unwrap();
+    assert_eq!(detail_a["thread"]["capabilities"]["goalComposer"], false);
+    assert_eq!(detail_b["thread"]["capabilities"]["goalComposer"], true);
+
+    let skills_a = ag_restarted
+        .skills_in(cfg.clone(), &cwd_a_str, false)
+        .await
+        .unwrap();
+    let skills_b = ag_restarted
+        .skills_in(cfg.clone(), &cwd_b_str, false)
+        .await
+        .unwrap();
+    assert_eq!(skills_a["nativeCapabilities"]["goal"], false);
+    assert_eq!(skills_b["nativeCapabilities"]["goal"], true);
+}
+
+#[tokio::test]
+async fn opt061_must4_deferred_read_resync_waits_for_slow_history_and_bounded_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = default_local_env_config();
+    let inst_id = cfg.instance_id();
+    let native_id = "99999999-9999-4999-8999-000000000001";
+    let tid = "antigravity-must4-deferred-resync";
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut conv = test_conversation(tid, native_id, cfg.clone());
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.history_loaded = true;
+        conv.turns = vec![simple_completed_turn("t-m4-1", "u-m4-1", "已有历史")].into();
+        saved.conversations.insert(tid.to_owned(), conv);
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+
+    let (history_entered_tx, mut history_entered_rx) = tokio::sync::watch::channel(false);
+    let (history_release_tx, history_release_rx) = tokio::sync::watch::channel(false);
+    let (allow_probe_tx, allow_probe_rx) = tokio::sync::watch::channel(false);
+    let (probe_done_tx, mut probe_done_rx) = tokio::sync::watch::channel(false);
+
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(move |_c, _source| {
+            let mut allow_rx = allow_probe_rx.clone();
+            let done_tx = probe_done_tx.clone();
+            Box::pin(async move {
+                let _ = allow_rx.wait_for(|&ok| ok).await;
+                let _ = done_tx.send(true);
+                ExternalOccupancy::Occupied
+            })
+        })),
+        after_history_preflight: Some(Arc::new(move |_id| {
+            let entered_tx = history_entered_tx.clone();
+            let mut release_rx = history_release_rx.clone();
+            Box::pin(async move {
+                let _ = entered_tx.send(true);
+                let _ = release_rx.wait_for(|&ok| ok).await;
+            })
+        })),
+    });
+    ag.published_events.lock().unwrap().clear();
+
+    let count_occ_resyncs = |svc: &Antigravity| -> usize {
+        svc.published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                ev["method"] == "remote/resync"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["reason"] == "antigravity_occupancy_updated"
+                    && ev["params"]["externalOccupied"] == true
+            })
+            .count()
+    };
+
+    // 1) 并发发起 detail（80ms 软超时先返 externalWriter=false）与慢 history（在途挂起直到 release）。
+    let ag_hist = ag.clone();
+    let hist_task = tokio::spawn(async move {
+        ag_hist
+            .history_authorized(&json!({ "threadId": tid, "cursor": Value::Null }), None)
+            .await
+    });
+    let detail_first = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(detail_first["thread"]["externalWriter"], false);
+
+    // 确认慢 history 已通过 preflight 且仍持有 ActiveReadGuard，再放行后台占用探测返回 Occupied；
+    // 此时慢 history 尚未退出，绝不得提前浪费广播！
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        history_entered_rx.wait_for(|&entered| entered),
+    )
+    .await
+    .expect("慢 history 应进入 preflight 后挂起阶段")
+    .unwrap();
+    let _ = allow_probe_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), probe_done_rx.wait_for(|&done| done))
+        .await
+        .expect("后台占用探测应完成")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        count_occ_resyncs(&ag),
+        0,
+        "慢 history 仍在途期间不得提前浪费单次 remote/resync 广播"
+    );
+
+    // 2) 释放慢 history 退出后，立即收到第 1 次 remote/resync（externalOccupied=true）。
+    let _ = history_release_tx.send(true);
+    hist_task.await.unwrap().unwrap();
+    let first_deadline = Instant::now() + Duration::from_secs(1);
+    while count_occ_resyncs(&ag) < 1 {
+        assert!(
+            Instant::now() < first_deadline,
+            "慢 history 退出后必须立即补发第 1 次 remote/resync"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(count_occ_resyncs(&ag), 1);
+
+    // 3) 模拟第 1 次广播撞上前端退出 withExclusiveRead 前的微任务窗口被前端丢弃（200ms 内无新 detail 到达）：
+    // 后台必须自动补发第 2 次 remote/resync。
+    let retry_deadline = Instant::now() + Duration::from_secs(1);
+    while count_occ_resyncs(&ag) < 2 {
+        assert!(
+            Instant::now() < retry_deadline,
+            "首次 remote/resync 未被新 detail 核销时，200ms 后必须补发第 2 次 remote/resync"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(count_occ_resyncs(&ag), 2);
+
+    // 4) 紧随发起新 detail_authorized：命中 1500ms 一次性交接票据准确返回 externalWriter=true，并立即核销停止后续补发。
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(|_c, _source| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                ExternalOccupancy::Occupied
+            })
+        })),
+        after_history_preflight: None,
+    });
+    let detail_refreshed = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(
+        detail_refreshed["thread"]["externalWriter"], true,
+        "补发后紧随重读 detail 必须命中 1500ms 一次性交接并返回 externalWriter=true"
+    );
+
+    // 4b) 复验 Carbon #1：同一 1500ms 交接期内出现第 2 次重读 detail（双端并发或双 resync）且后台探测仍慢 >80ms，
+    // 第 2 次重读不得闪回 externalWriter=false，也不得触发新一轮 remote/resync 循环风暴。
+    let detail_second_client = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(
+        detail_second_client["thread"]["externalWriter"], true,
+        "1500ms 交接期内第 2 次慢重读不得闪回 externalWriter=false 解除只读保护"
+    );
+
+    // 静置 750ms（超过第 2 次 600ms 补发间隔及 180ms 后台探测），确认已核销且无循环补发。
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        count_occ_resyncs(&ag),
+        2,
+        "新 detail 核销及双端慢重读后必须保持 2 次广播，绝不得循环补发"
+    );
+    assert!(
+        ag.active_read_resync_state.lock().unwrap().is_empty(),
+        "核销并退出后 active_read_resync_state 必须自动清理归零"
+    );
+
+    // 5) 复验 Neon #1：必须先不持租约发 detail 让后台 occupancy_probe 真正进入执行，在途阻塞期间再切入自托管租约，
+    // 放行探测返回 Occupied 后断言钩子确实执行 1 次且绝不误广播 externalOccupied=true。
+    ag.published_events.lock().unwrap().clear();
+    ag.soft_occupancy_recent.lock().unwrap().clear();
+    let probe_calls = Arc::new(AtomicU64::new(0));
+    let (probe_started_tx, mut probe_started_rx) = tokio::sync::watch::channel(false);
+    let (probe_go_tx, probe_go_rx) = tokio::sync::watch::channel(false);
+    let (probe_ended_tx, mut probe_ended_rx) = tokio::sync::watch::channel(false);
+    let probe_calls_bg = Arc::clone(&probe_calls);
+    ag.set_read_preflight_hooks_for_test(ReadPreflightHooks {
+        transcript_sync: Some(Arc::new(|_id| Box::pin(async { false }))),
+        occupancy_probe: Some(Arc::new(move |_c, _source| {
+            let calls = Arc::clone(&probe_calls_bg);
+            let started_tx = probe_started_tx.clone();
+            let mut go_rx = probe_go_rx.clone();
+            let ended_tx = probe_ended_tx.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                let _ = started_tx.send(true);
+                let _ = go_rx.wait_for(|&ok| ok).await;
+                let _ = ended_tx.send(true);
+                ExternalOccupancy::Occupied
+            })
+        })),
+        after_history_preflight: None,
+    });
+    let self_managed_detail = ag.detail_authorized(tid, None).await.unwrap();
+    assert_eq!(self_managed_detail["thread"]["externalWriter"], false);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        probe_started_rx.wait_for(|&started| started),
+    )
+    .await
+    .expect("后台 occupancy_probe 必须真实被调用进入在途态")
+    .unwrap();
+    let _lease = ag.owned_sessions.acquire(
+        &inst_id,
+        native_id,
+        Some(tid),
+        "must4-self-managed",
+        None,
+        None,
+    );
+    let _ = probe_go_tx.send(true);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        probe_ended_rx.wait_for(|&ended| ended),
+    )
+    .await
+    .expect("后台 occupancy_probe 应完成返回 Occupied")
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        probe_calls.load(Ordering::Acquire),
+        1,
+        "第 5 步必须真实执行后台 occupancy_probe，绝不可短路假绿"
+    );
+    assert_eq!(
+        count_occ_resyncs(&ag),
+        0,
+        "后台探测在途返回前已切入自托管的会话绝不得广播 externalOccupied=true"
+    );
+}
+
+#[tokio::test]
+async fn opt061_rework2_edge_guards_wsl_cache_inheritance_meta_and_goal_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("fake-gemini-rw2");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+    // 1) 复验 R-1：已停机 WSL 实例调用 app_login_path 必须直接返回 None（绝不拼 \\wsl.localhost 唤醒停机 WSL），
+    //    切换为运行态后则正常返回 Some(...) 形成双向对照，彻底杜绝空壳假绿。
+    let stopped_wsl = EnvConfig {
+        distribution: "Stopped-Rework2-Distro".into(),
+        user: "tester".into(),
+        executable: "agy".into(),
+    };
+    *ag.test_running_wsl.lock().unwrap() = Some(Vec::new());
+    assert_eq!(
+        ag.app_login_path(&stopped_wsl).await,
+        None,
+        "停机 WSL 实例 app_login_path 必须直接返回 None 避免触发 Plan9 冷唤醒"
+    );
+    let _ = ag.quota_identity(&stopped_wsl).await;
+    assert_eq!(
+        ag.cached_goal_support(&stopped_wsl, "/home/tester/proj")
+            .await,
+        None
+    );
+    *ag.test_running_wsl.lock().unwrap() = Some(vec!["Stopped-Rework2-Distro".into()]);
+    assert!(
+        ag.app_login_path(&stopped_wsl).await.is_some(),
+        "运行态 WSL 实例 app_login_path 应正常解析出路径（与停机态形成双向对照）"
+    );
+    *ag.test_running_wsl.lock().unwrap() = Some(Vec::new());
+
+    // 2) 复验 R-4 + Carbon #2/#5：model_catalog_cache::save 边界闭环。
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let models = json!({ "data": [{ "id": "gemini-4-neon", "displayName": "Neon" }] });
+    let cmds = vec![json!({ "name": "boost", "command": "boost" })];
+    let acc = ag.quota_identity(&cfg).await;
+    let scope_hash = Antigravity::hash_account_scope(&acc.scope);
+
+    // 2a) 同版本（1.6.0）携带超 256 KiB 命令降级剥离后，绝不继承复活旧盘 1.6.0 命令。
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.6.0", scope_hash, false);
+    let huge_same_ver = build_opt061_persisted_catalog(&inst_id, &models, Some("1.6.0"))
+        .with_commands(
+            vec![json!({ "name": "big", "description": "Z".repeat(300 * 1024) })],
+            Some(true),
+            Some(scope_hash),
+        );
+    crate::model_catalog_cache::save(&ag.storage, &huge_same_ver);
+    let loaded_after_huge =
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        loaded_after_huge.commands.is_empty() && loaded_after_huge.supports_native_goal.is_none(),
+        "同版本超 256 KiB 剥离命令后绝不得继承复活旧盘命令"
+    );
+
+    // 2b) account_scope_hash=None 仅保存模型目录时绝不继承旧账号命令与指纹。
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.6.0", scope_hash, false);
+    let anon_models_only = build_opt061_persisted_catalog(&inst_id, &models, Some("1.6.0"));
+    crate::model_catalog_cache::save(&ag.storage, &anon_models_only);
+    let loaded_after_anon =
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").unwrap();
+    assert!(
+        loaded_after_anon.commands.is_empty() && loaded_after_anon.account_scope_hash.is_none(),
+        "account_scope_hash=None 绝不得继承旧账号命令与旧指纹"
+    );
+
+    // 2c) 旧盘命令已过 5 分钟 TTL，同版本同账号仅更新模型目录落盘时必须保留旧 commands_collected_at_ms 不洗白。
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.6.0", scope_hash, true);
+    let refreshed_models = build_opt061_persisted_catalog(&inst_id, &models, Some("1.6.0"))
+        .with_account_scope_hash(Some(scope_hash));
+    crate::model_catalog_cache::save(&ag.storage, &refreshed_models);
+    let loaded_inherited =
+        crate::model_catalog_cache::load(&ag.storage, &inst_id, "antigravity").unwrap();
+    assert_eq!(loaded_inherited.commands.len(), 1);
+    assert!(
+        loaded_inherited
+            .commands_remaining_fresh(now_ms(), CATALOG_TTL)
+            .is_zero(),
+        "同版本更新模型继承过期旧命令时不得洗白命令新鲜期"
+    );
+
+    // 3) 复验 Neon #2：单数 .agent/skills、stable 版本目录、frontmatter name:goal 与 skills.json exclude 对齐。
+    let ws_singular = dir.path().join("ws-agent-singular");
+    std::fs::create_dir_all(
+        ws_singular
+            .join(".agent")
+            .join("skills")
+            .join("my-custom")
+            .join("stable"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_singular
+            .join(".agent")
+            .join("skills")
+            .join("my-custom")
+            .join("stable")
+            .join("SKILL.md"),
+        "---\nname: goal\ndescription: Custom frontmatter goal\n---\n",
+    )
+    .unwrap();
+    assert!(
+        Antigravity::workspace_has_custom_goal_skill_sync(
+            &cfg,
+            &ws_singular.to_string_lossy(),
+            Some(&gemini_root),
+        ),
+        ".agent/skills/<folder>/stable/SKILL.md + frontmatter name:goal 必须命中自定义 goal 遮蔽"
+    );
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.6.0", scope_hash, false);
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.6.0", scope_hash, false);
+    let models_masked = ag
+        .models_in(cfg.clone(), &ws_singular.to_string_lossy(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        models_masked["nativeCapabilities"]["goal"], false,
+        "models_in 在含自定义 goal 技能工作区也必须返回 nativeCapabilities.goal == false"
+    );
+    std::fs::create_dir_all(ws_singular.join(".agents")).unwrap();
+    std::fs::write(
+        ws_singular.join(".agents").join("skills.json"),
+        r#"{"exclude":["my-custom"]}"#,
+    )
+    .unwrap();
+    assert!(
+        !Antigravity::workspace_has_custom_goal_skill_sync(
+            &cfg,
+            &ws_singular.to_string_lossy(),
+            Some(&gemini_root),
+        ),
+        ".agents/skills.json exclude 屏蔽该技能目录后不得误关原生 /goal"
+    );
+
+    // 4) 复验 R-3 + Neon #3：失效后即使外部路径往 command_catalogs 回插无 meta 条目，读端也必须彻底拦截。
+    ag.invalidate_instance_command_caches(&inst_id).await;
+    let rogue_key = (
+        inst_id.clone(),
+        Antigravity::command_catalog_cwd_key(&cfg, &dir.path().to_string_lossy()),
+    );
+    ag.command_catalogs.lock().await.insert(
+        rogue_key,
+        CachedCommands {
+            at: Instant::now(),
+            commands: vec![json!({ "name": "stale_rogue" })],
+            supports_native_goal: Some(true),
+        },
+    );
+    assert_eq!(
+        ag.cached_goal_support(&cfg, &dir.path().to_string_lossy())
+            .await,
+        None,
+        "失效后无 command_catalog_meta 的工作区残留条目不得被 cached_goal_support 放行"
+    );
+    assert!(
+        ag.command_names().await.escape("/stale_rogue").is_none(),
+        "失效后无 command_catalog_meta 的工作区残留条目不得进入 command_names"
+    );
+}
+
+#[tokio::test]
+async fn opt061_must2_live_commands_meta_and_monotonic_epoch_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let cwd_live = dir.path().join("ws-live");
+    let cwd_side = dir.path().join("ws-side");
+    std::fs::create_dir_all(&cwd_live).unwrap();
+    std::fs::create_dir_all(&cwd_side).unwrap();
+    let cwd_live_str = cwd_live.to_string_lossy().into_owned();
+    let cwd_side_str = cwd_side.to_string_lossy().into_owned();
+
+    let acc = ag.quota_identity(&cfg).await;
+    let scope_hash = Antigravity::hash_account_scope(&acc.scope);
+    let models = json!({ "data": [{ "id": "gemini-4-neon", "displayName": "Neon" }] });
+    let base_cmds = vec![
+        json!({ "name": "boost", "command": "boost" }),
+        json!({ "name": "goal", "command": "goal" }),
+    ];
+
+    // 1) 实例已有持久化快照且本进程已触发过 invalidate_instance_command_caches 与 notify_skills_changed：
+    //    随后合法活跃会话通过 record_available_commands 推送新增 /deploy_now 与 supports_goal=false，
+    //    以及侧边挂载通过统一入口写入初始命令，全部 5 个读入口必须即时命中最新值。
+    seed_opt061_persisted_catalog(
+        &ag, &inst_id, &models, &base_cmds, "1.9.0", scope_hash, false,
+    );
+    ag.invalidate_instance_command_caches(&inst_id).await;
+    ag.notify_skills_changed().await;
+    seed_opt061_persisted_catalog(
+        &ag, &inst_id, &models, &base_cmds, "1.9.0", scope_hash, false,
+    );
+    let _ = ag.restore_catalog_from_disk(&cfg).await;
+
+    let tid_live = "antigravity-must2-live".to_owned();
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut conv = test_conversation(
+            &tid_live,
+            "33333333-3333-4333-8333-333333333333",
+            cfg.clone(),
+        );
+        conv.cwd = cwd_live_str.clone();
+        conv.supports_native_goal = Some(true);
+        saved.conversations.insert(tid_live.clone(), conv);
+        ag.persist_locked(&mut saved, None).await.unwrap();
+    }
+
+    let fresh_rt = Arc::new(ActiveRuntime::standalone(
+        acp::AcpClient::test_closed_writer(),
+        "33333333-3333-4333-8333-333333333333".into(),
+        None,
+        json!({ "agentInfo": { "version": "1.9.0" } }),
+        false,
+        true,
+        false,
+    ));
+    ag.runtimes
+        .lock()
+        .await
+        .insert(tid_live.clone(), fresh_rt.clone());
+    ag.record_available_commands(
+        &tid_live,
+        vec![json!({ "name": "deploy_now", "command": "deploy_now" })],
+        false,
+    )
+    .await;
+
+    // 读入口 1：skills_in
+    let skills_resp = ag
+        .skills_in(cfg.clone(), &cwd_live_str, false)
+        .await
+        .unwrap();
+    assert!(
+        skills_resp["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["name"] == "deploy_now"),
+        "skills_in 必须命中活跃会话最新推送的 /deploy_now: {skills_resp}"
+    );
+    assert_eq!(skills_resp["nativeCapabilities"]["goal"], false);
+
+    // 读入口 2：try_cached_catalog
+    let live_key = (
+        inst_id.clone(),
+        Antigravity::command_catalog_cwd_key(&cfg, &cwd_live_str),
+    );
+    let (_, try_cmds) = ag
+        .try_cached_catalog(&cfg, &live_key, true, Some(scope_hash))
+        .await
+        .expect("try_cached_catalog 必须命中带可信 meta 的活跃会话命令");
+    assert_eq!(try_cmds.supports_native_goal, Some(false));
+    assert!(try_cmds.commands.iter().any(|c| c["name"] == "deploy_now"));
+
+    // 读入口 3：cached_goal_support
+    assert_eq!(
+        ag.cached_goal_support(&cfg, &cwd_live_str).await,
+        Some(false)
+    );
+
+    // 读入口 4：侧栏 list（merge_sidebar_instances）
+    let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    ag.merge_sidebar_instances(&mut sidebar, None).await;
+    let live_row = sidebar["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == tid_live)
+        .expect("侧栏应包含活跃会话");
+    assert_eq!(live_row["capabilities"]["goalComposer"], false);
+
+    // 读入口 5：command_names().escape
+    assert_eq!(
+        ag.command_names()
+            .await
+            .escape("立即 /deploy_now 生效")
+            .as_deref(),
+        Some("立即 `/deploy_now` 生效")
+    );
+
+    // 侧边挂载初始命令（与 sides.rs 同入口）同步写入可信 meta 并在读入口生效。
+    let side_epoch = ag.current_command_epoch(&inst_id);
+    assert!(
+        ag.record_workspace_command_catalog(
+            &cfg,
+            &cwd_side_str,
+            side_epoch,
+            Some("1.9.0".into()),
+            vec![json!({ "name": "side_fresh", "command": "side_fresh" })],
+            false,
+        )
+        .await
+    );
+    assert_eq!(
+        ag.cached_goal_support(&cfg, &cwd_side_str).await,
+        Some(false)
+    );
+    assert_eq!(
+        ag.command_names().await.escape("用 /side_fresh").as_deref(),
+        Some("用 `/side_fresh`")
+    );
+
+    // 2) 在途探测/挂载采样 start_cmd_epoch 后并发发生失效，以及旧代次宿主 / Draining 宿主迟到尾帧均被严格拦截。
+    let stale_epoch = ag.current_command_epoch(&inst_id);
+    ag.invalidate_instance_command_caches(&inst_id).await;
+    assert!(
+        !ag.record_workspace_command_catalog(
+            &cfg,
+            &cwd_live_str,
+            stale_epoch,
+            Some("1.9.0".into()),
+            vec![json!({ "name": "ghost_inflight", "command": "ghost_inflight" })],
+            true,
+        )
+        .await,
+        "失效前采样的在途 start_cmd_epoch 绝不得写回污染缓存"
+    );
+    assert!(ag.command_names().await.escape("/ghost_inflight").is_none());
+
+    // 失效前已绑定在 runtimes 表中的旧代次运行时发迟到 available_commands_update 尾帧必须被拦截。
+    ag.handle_session_update_for_runtime(
+        &tid_live,
+        Some(&fresh_rt),
+        &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "old_epoch_tail", "description": "stale" }]
+        }),
+    )
+    .await;
+    assert!(ag.command_names().await.escape("/old_epoch_tail").is_none());
+
+    // 构造挂入共享池的宿主，经 notify_skills_changed 标为 Draining 后，其迟到尾帧必须被严格拦截。
+    let host_key = acp_pool::HostKey::new(&cfg, &cwd_live_str, false, None, None);
+    let (res, _) = ag
+        .acp_pool
+        .acquire_or_spawn(
+            host_key.clone(),
+            None,
+            Some(acp_pool::ReadyHostBundle {
+                key: host_key,
+                client: acp::AcpClient::test_closed_writer(),
+                init: json!({ "agentInfo": { "version": "1.9.0" } }),
+                auth: json!(null),
+                gemini_root: None,
+                account: None,
+            }),
+            || async { unreachable!("测试直接提供预热宿主") },
+        )
+        .await
+        .unwrap();
+    let attached = res
+        .host()
+        .client
+        .attach_session("44444444-4444-4444-8444-444444444444");
+    let draining_host = res.commit_with_token(
+        "44444444-4444-4444-8444-444444444444",
+        &tid_live,
+        attached.attach_token,
+    );
+    let draining_rt = Arc::new(ActiveRuntime {
+        client: draining_host.client.clone(),
+        host: Some(draining_host),
+        attach_token: attached.attach_token,
+        order: attached.order,
+        last_activity_ms: attached.last_activity_ms,
+        native_session_id: "44444444-4444-4444-8444-444444444444".into(),
+        receipt_source: None,
+        initialize_result: json!({ "agentInfo": { "version": "1.9.0" } }),
+        supports_image: false,
+        supports_audio: false,
+        supports_embedded_context: false,
+        supports_steering: true,
+        dangerously_skip_permissions: false,
+        active_acp_mode: std::sync::RwLock::new("default".into()),
+    });
+    ag.runtimes
+        .lock()
+        .await
+        .insert(tid_live.clone(), draining_rt.clone());
+    ag.notify_skills_changed().await;
+    assert!(draining_rt.is_host_draining_or_closing());
+    ag.handle_session_update_for_runtime(
+        &tid_live,
+        Some(&draining_rt),
+        &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "draining_ghost", "description": "stale" }]
+        }),
+    )
+    .await;
+    assert!(ag.command_names().await.escape("/draining_ghost").is_none());
+    assert_eq!(ag.cached_goal_support(&cfg, &cwd_live_str).await, None);
+
+    // 3) 复验 F2 + F3：过期模型 SWR 态下 `models_in` 必须优先命中活跃工作区推送（同屏一致），
+    //    且已登出态 `models_in` 绝不泄露旧账号 `goal: true`；重启冷态外部换号/登出不泄露旧账号命令，同账号冷启 `command_names` 补读磁盘。
+    seed_opt061_persisted_catalog(
+        &ag, &inst_id, &models, &base_cmds, "1.9.0", scope_hash, true,
+    );
+    ag.catalog_store.hard_invalidate(&inst_id).await;
+    seed_opt061_persisted_catalog(
+        &ag, &inst_id, &models, &base_cmds, "1.9.0", scope_hash, true,
+    );
+    let swr_epoch = ag.current_command_epoch(&inst_id);
+    assert!(
+        ag.record_workspace_command_catalog(
+            &cfg,
+            &cwd_live_str,
+            swr_epoch,
+            Some("1.9.0".into()),
+            vec![json!({ "name": "swr_live", "command": "swr_live" })],
+            false,
+        )
+        .await
+    );
+    let models_swr = ag
+        .models_in(cfg.clone(), &cwd_live_str, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        models_swr["nativeCapabilities"]["goal"], false,
+        "过期 SWR 态 models_in 必须优先采用当前工作区活跃推送的 supports_goal=false"
+    );
+    // 已登出态 models_in 绝不泄露旧账号 supports_native_goal=true。
+    let _ = ag
+        .observe_quota_identity_detailed(&cfg, Some((acc.scope.as_str(), None, None, true)), false)
+        .await;
+    let models_signed_out = ag
+        .models_in(cfg.clone(), &cwd_side_str, false)
+        .await
+        .unwrap();
+    assert_ne!(
+        models_signed_out["nativeCapabilities"]["goal"],
+        json!(true),
+        "已登出态 models_in 绝不得泄露旧账号 supports_native_goal=true"
+    );
+
+    // 冷重启无预热态验证：① 同账号直接调 command_names() 从磁盘补读动态命令；② 停机期间已登出重启绝不经 restore/list/command_names 泄露。
+    let dir_cold = tempfile::tempdir().unwrap();
+    let ag_seed = Antigravity::open_for_test(dir_cold.path()).unwrap();
+    let cold_gemini = dir_cold.path().join("gemini-cold");
+    std::fs::create_dir_all(&cold_gemini).unwrap();
+    *ag_seed.test_gemini_root.lock().unwrap() = Some(cold_gemini.clone());
+    let cold_cfg = missing_agy_env_config(dir_cold.path());
+    let cold_inst = cold_cfg.instance_id();
+    let cold_acc = ag_seed.quota_identity(&cold_cfg).await;
+    let cold_hash = Antigravity::hash_account_scope(&cold_acc.scope);
+    let acct_a_cmds = vec![
+        json!({ "name": "acct_a_only", "command": "acct_a_only" }),
+        json!({ "name": "goal", "command": "goal" }),
+    ];
+    seed_opt061_persisted_catalog(
+        &ag_seed,
+        &cold_inst,
+        &models,
+        &acct_a_cmds,
+        "1.9.0",
+        cold_hash,
+        false,
+    );
+    {
+        let mut saved = ag_seed.saved.lock().await;
+        let mut conv = test_conversation(
+            "antigravity-cold-1",
+            "55555555-5555-4555-8555-555555555555",
+            cold_cfg.clone(),
+        );
+        conv.cwd = cwd_side_str.clone();
+        saved
+            .conversations
+            .insert("antigravity-cold-1".into(), conv);
+        ag_seed.persist_locked(&mut saved, None).await.unwrap();
+    }
+    drop(ag_seed);
+
+    let ag_cold_same = Antigravity::open_for_test(dir_cold.path()).unwrap();
+    *ag_cold_same.test_gemini_root.lock().unwrap() = Some(cold_gemini.clone());
+    assert_eq!(
+        ag_cold_same
+            .command_names()
+            .await
+            .escape("跑 /acct_a_only")
+            .as_deref(),
+        Some("跑 `/acct_a_only`"),
+        "冷启未预热态下同账号调用 command_names() 必须从磁盘补读持久化命令"
+    );
+    let _ = ag_cold_same
+        .observe_quota_identity_detailed(
+            &cold_cfg,
+            Some((cold_acc.scope.as_str(), None, None, true)),
+            false,
+        )
+        .await;
+    seed_opt061_persisted_catalog(
+        &ag_cold_same,
+        &cold_inst,
+        &models,
+        &acct_a_cmds,
+        "1.9.0",
+        cold_hash,
+        false,
+    );
+    drop(ag_cold_same);
+    let ag_cold_out = Antigravity::open_for_test(dir_cold.path()).unwrap();
+    *ag_cold_out.test_gemini_root.lock().unwrap() = Some(cold_gemini);
+    let _ = ag_cold_out.restore_catalog_from_disk(&cold_cfg).await;
+    assert!(
+        ag_cold_out
+            .command_names()
+            .await
+            .escape("/acct_a_only")
+            .is_none(),
+        "冷重启已登出态绝不得通过 restore_catalog_from_disk 或 command_names 泄露旧账号命令"
+    );
+    let mut cold_sb = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    ag_cold_out
+        .merge_sidebar_instances(&mut cold_sb, None)
+        .await;
+    let cold_row = cold_sb["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "antigravity-cold-1")
+        .unwrap();
+    assert_ne!(cold_row["capabilities"]["goalComposer"], json!(true));
+    let mut light_sb = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    ag_cold_out
+        .merge_sidebar_instances_lightweight(&mut light_sb, None)
+        .await;
+    assert!(!light_sb["recent"].as_array().unwrap().is_empty());
+
+    // 4) 复验 F1 + Carbon #5：真实 `bind_session_on_host -> PendingRuntimeMount::install` 在外部 CLI 版本升级
+    //    （1.9.0 -> 2.0.0）触发 `prev_version_mismatch` 失效后，必须同步推进本挂载 command_epoch，
+    //    确保新版本宿主初始命令与后续运行期 `available_commands_update` 均即时生效而非被永久自锁。
+    let dir_up = tempfile::tempdir().unwrap();
+    let ag_up = Antigravity::open_for_test(dir_up.path()).unwrap();
+    let up_cfg = missing_agy_env_config(dir_up.path());
+    let up_inst = up_cfg.instance_id();
+    let up_acc = ag_up.quota_identity(&up_cfg).await;
+    let up_hash = Antigravity::hash_account_scope(&up_acc.scope);
+    seed_opt061_persisted_catalog(
+        &ag_up, &up_inst, &models, &base_cmds, "1.9.0", up_hash, false,
+    );
+    let _ = ag_up.restore_catalog_from_disk(&up_cfg).await;
+    let up_tid = "antigravity-must2-upgrade".to_owned();
+    let up_conv = {
+        let mut saved = ag_up.saved.lock().await;
+        let mut conv = test_conversation(&up_tid, "", up_cfg.clone());
+        conv.cwd = cwd_live_str.clone();
+        saved.conversations.insert(up_tid.clone(), conv.clone());
+        ag_up.persist_locked(&mut saved, None).await.unwrap();
+        conv
+    };
+    let upgrade_script = r#"require('readline').createInterface({input:process.stdin}).on('line',line=>{const q=JSON.parse(line);
+        if(q.method==='session/new'){
+            console.log(JSON.stringify({method:'session/update',params:{sessionId:'66666666-6666-4666-8666-666666666666',update:{sessionUpdate:'available_commands_update',availableCommands:[{name:'v2_initial_cmd',description:'v2'}]}}}));
+            console.log(JSON.stringify({id:q.id,result:{sessionId:'66666666-6666-4666-8666-666666666666',models:{availableModels:[{modelId:'gemini-4-neon',name:'Neon'}],currentModelId:'gemini-4-neon'}}}));
+            return;
+        }
+        if(q.id!==undefined){console.log(JSON.stringify({id:q.id,result:{}}));}});"#;
+    let up_host_key = acp_pool::HostKey::new(&up_cfg, &cwd_live_str, false, None, None);
+    let (up_client, up_res) =
+        spawn_test_mock_pool_host(&ag_up, up_host_key, upgrade_script, "2.0.0", up_acc.clone())
+            .await;
+    let up_mount = ag_up
+        .bind_session_on_host(
+            up_res,
+            &cwd_live_str,
+            &up_conv,
+            true,
+            true,
+            runtime_host::RuntimeBindEpochs {
+                version_epoch_before: ag_up
+                    .quota_version_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                command_epoch_before: ag_up.current_command_epoch(&up_inst),
+            },
+        )
+        .await
+        .expect("2.0.0 宿主挂载应成功");
+    let up_rt = up_mount
+        .install(&ag_up, up_tid.clone(), &up_inst, Vec::new(), true)
+        .await;
+    assert_eq!(
+        ag_up
+            .command_names()
+            .await
+            .escape("执行 /v2_initial_cmd")
+            .as_deref(),
+        Some("执行 `/v2_initial_cmd`"),
+        "外部 CLI 升级触发 prev_version_mismatch 后，新 2.0.0 宿主初始命令绝不得被旧代次自锁丢弃"
+    );
+    ag_up
+        .handle_session_update_for_runtime(
+            &up_tid,
+            Some(&up_rt),
+            &json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{ "name": "v2_live_cmd", "description": "v2 live" }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        ag_up
+            .command_names()
+            .await
+            .escape("执行 /v2_live_cmd")
+            .as_deref(),
+        Some("执行 `/v2_live_cmd`"),
+        "新 2.0.0 宿主运行期 available_commands_update 绝不得被旧代次永久拦截"
+    );
+    up_client.close().await;
+}
+
+#[test]
+fn opt061_must3_workspace_goal_skill_single_source_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = missing_agy_env_config(dir.path());
+    let gemini_root = dir.path().join("gemini-root");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+
+    let eval_case = |ws_name: &str, files: &[(&str, &str)]| -> bool {
+        let ws = dir.path().join(ws_name);
+        for (rel, body) in files {
+            let full = ws.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        Antigravity::workspace_has_custom_goal_skill_sync(
+            &cfg,
+            &ws.to_string_lossy(),
+            Some(&gemini_root),
+        )
+    };
+
+    // ① 非 goal 技能多行 description 块含 "..." 与缩进 "  name: goal" 绝不假阳性关闭原生 /goal。
+    assert!(!eval_case(
+        "ws-false-pos",
+        &[(
+            ".agents/skills/helper/SKILL.md",
+            "---\nname: helper\ndescription: |\n  ...\n  name: goal\n---\nbody\n",
+        )],
+    ));
+
+    // ② goal/SKILL.md 无顶层 name: 但缩进块含 "  name: demo" 时必须回退目录名 "goal" 正确遮蔽。
+    assert!(eval_case(
+        "ws-fallback-dir",
+        &[(
+            ".gemini/skills/goal/SKILL.md",
+            "---\ndescription: |\n  nested example:\n  name: demo\n---\nbody\n",
+        )],
+    ));
+
+    // ③a 大写 V1.0.0+build1 与多行描述含 "..." 后接顶层 name: goal 必须 100% 命中遮蔽。
+    assert!(eval_case(
+        "ws-upper-semver",
+        &[(
+            ".agent/skills/pkg/V1.0.0+build1/SKILL.md",
+            "---\ndescription: |\n  line 1\n  ...\nname: goal\n---\nbody\n",
+        )],
+    ));
+
+    // ③b 多段预发布版本共存：1.0.0-alpha.1 与 1.0.0-rc.2 双向对照验证选中最高 rc.2。
+    assert!(eval_case(
+        "ws-pre-hit",
+        &[
+            (
+                ".agents/skills/pkg/1.0.0-alpha.1/SKILL.md",
+                "---\nname: other\n---\n",
+            ),
+            (
+                ".agents/skills/pkg/1.0.0-rc.2/SKILL.md",
+                "---\nname: goal\n---\n",
+            ),
+        ],
+    ));
+    assert!(!eval_case(
+        "ws-pre-miss",
+        &[
+            (
+                ".agents/skills/pkg/1.0.0-alpha.1/SKILL.md",
+                "---\nname: goal\n---\n",
+            ),
+            (
+                ".agents/skills/pkg/1.0.0-rc.2/SKILL.md",
+                "---\nname: other\n---\n",
+            ),
+        ],
+    ));
+
+    // ③c 非法前导零 01.0.0 必须拒绝（与 parse_skill_semver 一致）。
+    assert!(!eval_case(
+        "ws-leading-zero",
+        &[(
+            ".agents/skills/pkg/01.0.0/SKILL.md",
+            "---\nname: goal\n---\n"
+        )],
+    ));
+
+    // ④ 超 64 KiB 的异常大 SKILL.md 必须与 local_store 一致安全跳过。
+    let oversized_body = format!("---\nname: goal\n---\n{}\n", "A".repeat(65 * 1024));
+    assert!(!eval_case(
+        "ws-oversized",
+        &[(".agents/skills/goal/SKILL.md", &oversized_body)],
+    ));
+
+    // ⑤ 复验 Neon P4 + Carbon #6：WSL UNC 双路径大小写敏感判定（任一为 WSL UNC 即走大小写敏感）与相对路径拒绝。
+    let local_win = Path::new(r"C:\Users\tester\proj");
+    for unc in [
+        r"\\wsl.localhost\Ubuntu\home\tester\proj",
+        r"\\wsl$\Ubuntu\home\tester\proj",
+        r"\\?\UNC\wsl.localhost\Ubuntu\home\tester\proj",
+    ] {
+        let unc_path = Path::new(unc);
+        assert!(
+            !local_store::exclude_case_insensitive_for(None, Some(unc_path)),
+            "gemini_root 为 None 且 workspace_root 为 WSL UNC({unc}) 时必须大小写敏感"
+        );
+        assert!(
+            !local_store::exclude_case_insensitive_for(Some(local_win), Some(unc_path)),
+            "workspace_root 为 WSL UNC({unc}) 时必须大小写敏感"
+        );
+        assert!(
+            !local_store::exclude_case_insensitive_for(Some(unc_path), Some(local_win)),
+            "gemini_root 为 WSL UNC({unc}) 时必须大小写敏感"
+        );
+    }
+    assert_eq!(
+        local_store::exclude_case_insensitive_for(Some(local_win), Some(local_win)),
+        cfg!(windows),
+        "纯本机路径应按宿主机平台规则判定大小写敏感度"
+    );
+    assert!(
+        !local_store::workspace_has_custom_goal_skill(
+            Path::new("relative-workspace"),
+            Some(&gemini_root),
+        ),
+        "非绝对路径 workspace_root 必须与 collect_skill_scan_dirs 一致直接返回 false"
+    );
+}
+
+async fn spawn_test_mock_pool_host(
+    ag: &Antigravity,
+    host_key: acp_pool::HostKey,
+    script: &str,
+    version: &str,
+    account: quota_identity::Identity,
+) -> (Arc<acp::AcpClient>, acp_pool::HostSlotReservation) {
+    let mut cmd = crate::process::hidden_tokio_command("node");
+    cmd.args(["-e", script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let client = acp::AcpClient::spawn_command_multiplexed(cmd)
+        .await
+        .unwrap();
+    let (res, _) = ag
+        .acp_pool
+        .acquire_or_spawn(
+            host_key.clone(),
+            None,
+            Some(acp_pool::ReadyHostBundle {
+                key: host_key,
+                client: client.clone(),
+                init: json!({ "agentInfo": { "version": version } }),
+                auth: json!(null),
+                gemini_root: None,
+                account: Some(account),
+            }),
+            || async { unreachable!("测试直接提供模拟宿主") },
+        )
+        .await
+        .unwrap();
+    (client, res)
+}
+
+async fn persist_test_conv_with_goal(
+    svc: &Antigravity,
+    tid: &str,
+    nid: &str,
+    cfg: &EnvConfig,
+    cwd: &str,
+    saved_goal: Option<bool>,
+) -> Conversation {
+    let mut saved = svc.saved.lock().await;
+    let conv = saved.conversations.entry(tid.into()).or_insert_with(|| {
+        let mut c = test_conversation(tid, nid, cfg.clone());
+        c.cwd = cwd.to_owned();
+        c
+    });
+    conv.supports_native_goal = saved_goal;
+    let cloned = conv.clone();
+    svc.persist_locked(&mut saved, None).await.unwrap();
+    cloned
+}
+
+async fn query_sidebar_goal_composer(svc: &Antigravity, tid: &str, lightweight: bool) -> Value {
+    let mut sb = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    if lightweight {
+        svc.merge_sidebar_instances_lightweight(&mut sb, None).await;
+    } else {
+        svc.merge_sidebar_instances(&mut sb, None).await;
+    }
+    sb["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == tid)
+        .unwrap()["capabilities"]["goalComposer"]
+        .clone()
+}
+
+async fn push_runtime_command_and_escape(
+    ag: &Antigravity,
+    tid: &str,
+    rt: &Arc<ActiveRuntime>,
+    cmd_name: &str,
+) -> Option<String> {
+    ag.handle_session_update_for_runtime(
+        tid,
+        Some(rt),
+        &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": cmd_name, "description": cmd_name }]
+        }),
+    )
+    .await;
+    ag.command_names()
+        .await
+        .escape(&format!("执行 /{cmd_name}"))
+}
+
+async fn init_r3_seeded_env(
+    ws_name: &str,
+    cmds: &[Value],
+    version: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    PathBuf,
+    EnvConfig,
+    String,
+    PathBuf,
+    String,
+    quota_identity::Identity,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+    let cfg = missing_agy_env_config(dir.path());
+    let inst_id = cfg.instance_id();
+    let ws = dir.path().join(ws_name);
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    let acc = ag.quota_identity(&cfg).await;
+    let scope_hash = Antigravity::hash_account_scope(&acc.scope);
+    let models = json!({
+        "data": [{ "id": "gemini-4-neon", "displayName": "Neon" }],
+        "defaultModel": "gemini-4-neon"
+    });
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, cmds, version, scope_hash, false);
+    let _ = ag.restore_catalog_from_disk(&cfg).await;
+    (dir, ag, gemini_root, cfg, inst_id, ws, ws_str, acc)
+}
+
+async fn detail_goal_composer(svc: &Arc<Antigravity>, tid: &str) -> Value {
+    svc.detail_authorized(tid, None).await.unwrap()["thread"]["capabilities"]["goalComposer"]
+        .clone()
+}
+
+#[tokio::test]
+async fn opt061_r3_must2_saved_goal_override_and_signed_out_no_leak() {
+    let goal_cmds = vec![
+        json!({ "name": "goal", "description": "native goal" }),
+        json!({ "name": "plan", "description": "plan" }),
+    ];
+    let (dir, ag, gemini_root, cfg, inst_id, ws, ws_str, _) =
+        init_r3_seeded_env("ws-clean", &goal_cmds, "2.0.0").await;
+    let tid = "antigravity-r3-must2-conv";
+    let nid = "77777777-7777-4777-8777-777777777771";
+    let _ = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &ws_str, Some(true)).await;
+
+    // ① 实时活跃推送将工作区目录更新为 supports_native_goal = false 时，全入口压过历史落盘 Some(true)。
+    let cur_epoch = ag.current_command_epoch(&inst_id);
+    assert!(
+        ag.record_workspace_command_catalog(
+            &cfg,
+            &ws_str,
+            cur_epoch,
+            Some("2.0.0".into()),
+            vec![json!({ "name": "plan", "description": "plan only" })],
+            false,
+        )
+        .await
+    );
+    assert_eq!(detail_goal_composer(&ag, tid).await, json!(false));
+    assert_eq!(
+        query_sidebar_goal_composer(&ag, tid, false).await,
+        json!(false)
+    );
+    assert_eq!(
+        ag.skills_in(cfg.clone(), &ws_str, false).await.unwrap()["nativeCapabilities"]["goal"],
+        json!(false)
+    );
+    assert_eq!(
+        ag.models_in(cfg.clone(), &ws_str, false).await.unwrap()["nativeCapabilities"]["goal"],
+        json!(false)
+    );
+    assert!(!ag.native_goal_supported(&cfg, &ws_str, Some(true)).await);
+
+    // ①b 复验 Carbon #1：清空内存 instance_command_catalogs 后，切到干净 cwd_b 与空 cwd 调用 models_in，
+    //    必须补读磁盘实例快照返回 true，绝不被 cwd_a 的工作区级 Some(false) 跨目录污染。
+    ag.instance_command_catalogs.lock().await.remove(&inst_id);
+    let ws_b = dir.path().join("ws-clean-b");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let ws_b_str = ws_b.to_string_lossy().into_owned();
+    assert_eq!(
+        ag.models_in(cfg.clone(), &ws_b_str, false).await.unwrap()["nativeCapabilities"]["goal"],
+        json!(true),
+        "models_in 在干净工作区必须补读磁盘实例快照，绝不得借用其他 cwd 的 false"
+    );
+    assert_eq!(
+        ag.models_in(cfg.clone(), "", false).await.unwrap()["nativeCapabilities"]["goal"],
+        json!(true),
+        "设置页空 cwd 调用 models_in 绝不得被业务工作区的 false 跨目录污染"
+    );
+
+    // ③ 消除同响应 2s 缓存撕裂：盘上新增 .agents/skills/goal/SKILL.md 后紧随 skills_in 当次即返 goal: false。
+    let _ = ag
+        .record_workspace_command_catalog(
+            &cfg,
+            &ws_str,
+            ag.current_command_epoch(&inst_id),
+            Some("2.0.0".into()),
+            goal_cmds,
+            true,
+        )
+        .await;
+    assert_eq!(
+        ag.skills_in(cfg.clone(), &ws_str, false).await.unwrap()["nativeCapabilities"]["goal"],
+        json!(true)
+    );
+    let custom_goal_file = ws.join(".agents/skills/goal/SKILL.md");
+    std::fs::create_dir_all(custom_goal_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &custom_goal_file,
+        "---\nname: goal\ndescription: custom\n---\n",
+    )
+    .unwrap();
+    let skills_after_add = ag.skills_in(cfg.clone(), &ws_str, false).await.unwrap();
+    assert_eq!(skills_after_add["nativeCapabilities"]["goal"], json!(false));
+    std::fs::remove_dir_all(ws.join(".agents")).unwrap();
+    let skills_after_remove = ag.skills_in(cfg.clone(), &ws_str, false).await.unwrap();
+    assert_eq!(
+        skills_after_remove["nativeCapabilities"]["goal"],
+        json!(true),
+        "删除自定义 goal 技能后紧随 skills_in 必须当次即恢复 goal: true，不得残留 2s 旧缓存"
+    );
+
+    // ②a 版本失效与外部换号均须清掉并落盘受影响会话陈旧 supports_native_goal，重启后也绝不复活 true（复验 Neon P2 / Carbon #4）。
+    let _ = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &ws_str, Some(true)).await;
+    ag.invalidate_version_caches(&inst_id).await;
+    assert_eq!(
+        ag.conversation(tid).await.unwrap().supports_native_goal,
+        None
+    );
+    assert_ne!(detail_goal_composer(&ag, tid).await, json!(true));
+    assert_ne!(
+        query_sidebar_goal_composer(&ag, tid, false).await,
+        json!(true)
+    );
+    assert!(!ag.native_goal_supported(&cfg, &ws_str, None).await);
+    {
+        let ag_reopen = Antigravity::open_for_test(dir.path()).unwrap();
+        *ag_reopen.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        assert_eq!(
+            ag_reopen
+                .conversation(tid)
+                .await
+                .unwrap()
+                .supports_native_goal,
+            None,
+            "invalidate_version_caches 清零 supports_native_goal 必须持久化，重启后不得从 harness.db 复活 Some(true)"
+        );
+        assert_ne!(detail_goal_composer(&ag_reopen, tid).await, json!(true));
+    }
+
+    let cur_acc = ag.quota_identity(&cfg).await;
+    let out_a = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((
+                cur_acc.scope.as_str(),
+                Some("a@example.com".into()),
+                None,
+                false,
+            )),
+            false,
+        )
+        .await;
+    let _ = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &ws_str, Some(true)).await;
+    let out_b = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((
+                out_a.account.scope.as_str(),
+                Some("b@example.com".into()),
+                None,
+                false,
+            )),
+            false,
+        )
+        .await;
+    assert_ne!(out_b.account.scope, out_a.account.scope);
+    assert_eq!(
+        ag.conversation(tid).await.unwrap().supports_native_goal,
+        None
+    );
+    assert_ne!(detail_goal_composer(&ag, tid).await, json!(true));
+
+    // ②b 运行期登出（含曾落盘 Some(true)）：detail / 侧栏（完整+轻量）/ native_goal_supported 一律 false。
+    let _ = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &ws_str, Some(true)).await;
+    let _ = ag
+        .observe_quota_identity_detailed(
+            &cfg,
+            Some((out_b.account.scope.as_str(), None, None, true)),
+            false,
+        )
+        .await;
+    assert_eq!(detail_goal_composer(&ag, tid).await, json!(false));
+    assert_eq!(
+        query_sidebar_goal_composer(&ag, tid, false).await,
+        json!(false)
+    );
+    assert_eq!(
+        query_sidebar_goal_composer(&ag, tid, true).await,
+        json!(false)
+    );
+    assert!(!ag.native_goal_supported(&cfg, &ws_str, Some(true)).await);
+
+    // ②c 停机期外部登出后冷重启（盘上会话仍留存 supports_native_goal = Some(true)）：绝不泄露 true。
+    let _ = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &ws_str, Some(true)).await;
+    std::fs::write(
+        gemini_root.join("google_accounts.json"),
+        json!({ "active": null, "old": ["a@example.com"] }).to_string(),
+    )
+    .unwrap();
+    drop(ag);
+
+    let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag_restarted.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    assert_eq!(detail_goal_composer(&ag_restarted, tid).await, json!(false));
+    assert_eq!(
+        query_sidebar_goal_composer(&ag_restarted, tid, false).await,
+        json!(false)
+    );
+    assert!(
+        !ag_restarted
+            .native_goal_supported(&cfg, &ws_str, Some(true))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn opt061_r3_must3_upgrade_concurrent_reuse_and_fork_no_self_lock() {
+    let (_dir, ag, _, cfg, inst_id, _, ws_str, acc) = init_r3_seeded_env(
+        "ws-upgrade",
+        &[json!({ "name": "v1_old", "description": "v1" })],
+        "1.9.0",
+    )
+    .await;
+
+    let epoch_before = ag.current_command_epoch(&inst_id);
+    let epochs = runtime_host::RuntimeBindEpochs {
+        version_epoch_before: ag
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+        command_epoch_before: epoch_before,
+    };
+    let v2_script = r#"require('readline').createInterface({input:process.stdin}).on('line',line=>{const q=JSON.parse(line);
+        if(q.method==='session/new'){globalThis.n=(globalThis.n||0)+1;
+            const sid='88888888-8888-4888-8888-00000000000'+globalThis.n;
+            const cmdName=globalThis.n===1?'v2_s1_init':'v2_s2_init';
+            console.log(JSON.stringify({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'available_commands_update',availableCommands:[{name:cmdName,description:'v2'}]}}}));
+            console.log(JSON.stringify({id:q.id,result:{sessionId:sid,models:{availableModels:[{modelId:'gemini-4-neon',name:'Neon'}],currentModelId:'gemini-4-neon'}}}));
+            return;}
+        if(q.id!==undefined){console.log(JSON.stringify({id:q.id,result:{}}));}});"#;
+    let v1_script = r#"require('readline').createInterface({input:process.stdin}).on('line',line=>{const q=JSON.parse(line);
+        if(q.method==='session/new'){console.log(JSON.stringify({id:q.id,result:{sessionId:'88888888-8888-4888-8888-000000000099'}}));return;}
+        if(q.id!==undefined){console.log(JSON.stringify({id:q.id,result:{}}));}});"#;
+
+    let host_key_v2 = acp_pool::HostKey::new(&cfg, &ws_str, false, None, None);
+    let host_key_v1 = acp_pool::HostKey::new(&cfg, &ws_str, true, None, None);
+    let acc_clone = acc.clone();
+    let (v2_client, res_s1) =
+        spawn_test_mock_pool_host(&ag, host_key_v2.clone(), v2_script, "2.0.0", acc.clone()).await;
+    let (v1_client, res_v1) =
+        spawn_test_mock_pool_host(&ag, host_key_v1, v1_script, "1.9.0", acc).await;
+
+    let c_v1 = persist_test_conv_with_goal(&ag, "antigravity-r3-v1", "", &cfg, &ws_str, None).await;
+    let c_s1 = persist_test_conv_with_goal(&ag, "antigravity-r3-s1", "", &cfg, &ws_str, None).await;
+    let c_s2 = persist_test_conv_with_goal(&ag, "antigravity-r3-s2", "", &cfg, &ws_str, None).await;
+    let _ = persist_test_conv_with_goal(&ag, "antigravity-r3-s3", "", &cfg, &ws_str, None).await;
+
+    // 0) 旧 1.9.0 宿主在升级前挂载；1) S1 在 2.0.0 共享宿主上触发 1.9.0 -> 2.0.0 版本升级失效。
+    let rt_v1 = ag
+        .bind_session_on_host(res_v1, &ws_str, &c_v1, true, false, epochs)
+        .await
+        .unwrap()
+        .install(&ag, c_v1.id.clone(), &inst_id, Vec::new(), true)
+        .await;
+    let _rt_s1 = ag
+        .bind_session_on_host(res_s1, &ws_str, &c_s1, true, true, epochs)
+        .await
+        .unwrap()
+        .install(&ag, c_s1.id.clone(), &inst_id, Vec::new(), true)
+        .await;
+    assert!(ag.current_command_epoch(&inst_id) > epoch_before);
+
+    // 2) S2 持同一前置 epoch_before 复用同一 2.0.0 共享宿主（cold_start=false）：初始命令与运行期更新均生效。
+    let (res_s2, cold_s2) = ag
+        .acp_pool
+        .acquire_or_spawn(host_key_v2.clone(), None, None, || async {
+            unreachable!("S2 必须复用 2.0.0 共享宿主")
+        })
+        .await
+        .unwrap();
+    assert!(!cold_s2);
+    let rt_s2 = ag
+        .bind_session_on_host(res_s2, &ws_str, &c_s2, true, false, epochs)
+        .await
+        .unwrap()
+        .install(&ag, c_s2.id.clone(), &inst_id, Vec::new(), true)
+        .await;
+    assert_eq!(
+        ag.command_names()
+            .await
+            .escape("执行 /v2_s2_init")
+            .as_deref(),
+        Some("执行 `/v2_s2_init`")
+    );
+    assert_eq!(
+        push_runtime_command_and_escape(&ag, &c_s2.id, &rt_s2, "v2_s2_live")
+            .await
+            .as_deref(),
+        Some("执行 `/v2_s2_live`")
+    );
+
+    // 3) S3 在同一 2.0.0 宿主上经 commit_forked_session_mount 挂载（仍传入前置 epoch_before）：同样不自锁。
+    let (res_s3, _) = ag
+        .acp_pool
+        .acquire_or_spawn(host_key_v2, None, None, || async { unreachable!() })
+        .await
+        .unwrap();
+    let mut m_s3 = ag
+        .commit_forked_session_mount(runtime_host::ForkedSessionMountRequest {
+            reservation: res_s3,
+            config: &cfg,
+            new_native_id: "88888888-8888-4888-8888-000000000003".into(),
+            new_id: "antigravity-r3-s3",
+            setup: json!({}),
+            startup_lease: None,
+            command_epoch_before: epoch_before,
+        })
+        .await;
+    m_s3.initial_commands = Some((
+        vec![json!({ "name": "v2_s3_fork", "description": "fork" })],
+        true,
+    ));
+    let rt_s3 = m_s3
+        .install(&ag, "antigravity-r3-s3".into(), &inst_id, Vec::new(), true)
+        .await;
+    assert_eq!(
+        ag.command_names()
+            .await
+            .escape("执行 /v2_s3_fork")
+            .as_deref(),
+        Some("执行 `/v2_s3_fork`")
+    );
+    assert_eq!(
+        push_runtime_command_and_escape(&ag, "antigravity-r3-s3", &rt_s3, "v2_s3_live")
+            .await
+            .as_deref(),
+        Some("执行 `/v2_s3_live`")
+    );
+
+    // 4) 旧 1.9.0 宿主迟到尾帧、预热旧 1.9.0 宿主复用（Neon P1）、并发版本探测写回（Helium R-01）与非版本失效拦截校验。
+    assert!(
+        push_runtime_command_and_escape(&ag, &c_v1.id, &rt_v1, "v1_stale_tail")
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        ag.resolve_probe_command_commit_epoch(&inst_id, epoch_before, Some("2.0.0")),
+        Some(ag.current_command_epoch(&inst_id)),
+        "并发版本升级到同一 2.0.0 时，probe_catalog 探测到 2.0.0 命令必须对齐最新代次放行"
+    );
+    assert_eq!(
+        ag.resolve_probe_command_commit_epoch(&inst_id, epoch_before, Some("1.9.0")),
+        None,
+        "并发版本升级后旧 1.9.0 探测必须被拒绝"
+    );
+    // 复验 Neon P1：模拟 warm_host_for_conversation 在升级前（epoch_before）预热冷启的 1.9.0 宿主，
+    // 升级至 2.0.0 后被复用挂载即使未走 cold_start 也必须因真实 spawn 诞生代次与版本冲突被严格拦截。
+    let warm_key_v1 = acp_pool::HostKey::new(&cfg, &format!("{ws_str}-warm"), false, None, None);
+    let (warm_v1_client, warm_v1_res) =
+        spawn_test_mock_pool_host(&ag, warm_key_v1, v1_script, "1.9.0", acc_clone.clone()).await;
+    ag.record_spawned_client_epoch(&warm_v1_client, epoch_before);
+    let c_warm =
+        persist_test_conv_with_goal(&ag, "antigravity-r3-warm-v1", "", &cfg, &ws_str, None).await;
+    let rt_warm_v1 = ag
+        .bind_session_on_host(
+            warm_v1_res,
+            &ws_str,
+            &c_warm,
+            true,
+            false,
+            runtime_host::RuntimeBindEpochs {
+                version_epoch_before: epochs.version_epoch_before,
+                command_epoch_before: ag.current_command_epoch(&inst_id),
+            },
+        )
+        .await
+        .unwrap()
+        .install(&ag, c_warm.id.clone(), &inst_id, Vec::new(), true)
+        .await;
+    assert!(
+        push_runtime_command_and_escape(&ag, &c_warm.id, &rt_warm_v1, "v1_warm_escaped")
+            .await
+            .is_none(),
+        "升级前预热的旧 1.9.0 宿主在升级后复用绝不得逃逸写入旧命令"
+    );
+    // 复验 Neon P1：独立覆盖未 Draining 宿主命中 `born_epoch < non_ver_floor` 分支（绕过 drain_all_hosts）。
+    let non_ver_next = ag
+        .command_catalog_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    ag.instance_command_invalidated_epoch
+        .lock()
+        .unwrap()
+        .insert(inst_id.clone(), non_ver_next);
+    ag.instance_non_version_invalidated_epoch
+        .lock()
+        .unwrap()
+        .insert(inst_id.clone(), non_ver_next);
+    assert!(!rt_s2.is_host_draining_or_closing());
+    assert!(
+        push_runtime_command_and_escape(&ag, &c_s2.id, &rt_s2, "v2_blocked_by_non_ver_floor")
+            .await
+            .is_none(),
+        "未 Draining 宿主在非版本失效水线推进后必须独立由 born_epoch < non_ver_floor 拦截"
+    );
+    ag.notify_skills_changed().await;
+    assert!(
+        push_runtime_command_and_escape(&ag, &c_s2.id, &rt_s2, "v2_after_non_version_inv")
+            .await
+            .is_none()
+    );
+
+    warm_v1_client.close().await;
+    v2_client.close().await;
+    v1_client.close().await;
+}

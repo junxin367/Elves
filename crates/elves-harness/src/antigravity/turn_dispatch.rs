@@ -371,18 +371,26 @@ impl Antigravity {
             .await;
         }
         if let Some((commands, supports_goal)) = mount.initial_commands.take() {
-            let cache_key = (
-                config.instance_id(),
-                Self::command_catalog_cwd_key(config, resolved_cwd),
-            );
-            self.command_catalogs.lock().await.insert(
-                cache_key,
-                CachedCommands {
-                    at: Instant::now(),
-                    commands,
-                    supports_native_goal: Some(supports_goal),
-                },
-            );
+            // OPT-061（MUST-2 / 第 3 轮 MUST-3）：业务工作区挂载收到的初始命令仅更新该 `(inst_id, cwd_key)` 实时观测，
+            // 按物理宿主真实诞生代次解析有效命令代次，绝不事后查 `catalog_store` 错贴版本或反写污染全局 `instance_command_catalogs`。
+            let inst_id = config.instance_id();
+            if let Some(effective_epoch) = self.resolve_effective_command_epoch_for_host(
+                &inst_id,
+                mount.runtime.host.as_deref(),
+                &mount.runtime,
+                mount.command_epoch,
+            ) {
+                let _ = self
+                    .record_workspace_command_catalog(
+                        config,
+                        resolved_cwd,
+                        effective_epoch,
+                        mount.runtime.agent_version(),
+                        commands,
+                        supports_goal,
+                    )
+                    .await;
+            }
             *confirmed_goal_support = Some(supports_goal);
         }
         buffered_updates
@@ -726,11 +734,13 @@ impl Antigravity {
             .receipt_source
             .clone()
             .filter(|_| native_at_start == runtime.native_session_id);
+        // OPT-061（复验 R-2）：只要存在本地转录源，无论 `expected_input` 是否为 `None`（如前序外部同文、纯媒体或斜杠命令），
+        // 均在派发前拍下精确 `baseline_cursor`，供后台 `backfill` 与同文引导同步回扫严守增量起点、杜绝 60s 容差误绑外部旧消息。
         let baseline_cursor = {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
-            match (&receipt_source, &expected_input) {
-                (Some(source), Some(_)) => source.clone().baseline(transcript_origin).await,
-                _ => None,
+            match &receipt_source {
+                Some(source) => source.clone().baseline(transcript_origin).await,
+                None => None,
             }
         };
         crate::send_timing::checkpoint(
@@ -750,7 +760,7 @@ impl Antigravity {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn commit_dispatched_turn(
+    pub(super) async fn commit_dispatched_turn(
         &self,
         thread_id: &str,
         turn_id: &str,
@@ -919,7 +929,7 @@ impl Antigravity {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn await_dispatch_confirmation(
+    pub(super) async fn await_dispatch_confirmation(
         self: &Arc<Self>,
         thread_id: &str,
         turn_id: &str,
@@ -935,14 +945,25 @@ impl Antigravity {
         dispatched_at: u64,
         mut received: oneshot::Receiver<Result<&'static str, ApiError>>,
     ) -> anyhow::Result<()> {
-        // 阶段 0.6-1（R4）：直接发送与引导共用唯一查找函数，取消 15 秒上限；
-        // 发出前 baseline 读取失败时（baseline_cursor == None）仍由唯一查找自动回扫补建起点，
-        // 原生记录写入后立刻确认，不再被迫干等模型首段输出。
+        // 阶段 0.6-1（R4）+ OPT-061（H-5）：
+        // 直接发送与引导共用唯一查找函数；同时将 `write_observed` 桥接为转录监听与软超时双通知：
+        // 仅当 JSON-RPC 请求已完整写入存活 ACP 管道且 `received` 未报错/未断连、超过可配置软确认预算（默认 2500ms）时，
+        // 按 `acp_pipe_written` 释放 HTTP `send` 回执并在后台继续经 `spawn_backfill_input_step_index` 补齐精确 `step_index`；
+        // 管道写入前失败、连接异常断开或收到原生错误时绝不伪造确认，严格按错误或 `outcome_unknown = true` 返回。
+        let (verify_written_tx, verify_written_rx) = oneshot::channel::<()>();
+        let (soft_written_tx, soft_written_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if write_observed.await.is_ok() {
+                let _ = verify_written_tx.send(());
+                let _ = soft_written_tx.send(());
+            }
+        });
         let direct_target = expected_input.map(|expected| input_receipt::InputLookupTarget {
             item_id: item_id.to_owned(),
             matcher: input_receipt::InputMatcher::Exact(expected),
             dispatched_at,
         });
+        let soft_baseline_cursor = baseline_cursor.clone();
         let verify = input_receipt::observe_input_if_runtime_alive(
             input_receipt::ObserveInputRequest {
                 source: receipt_source.clone(),
@@ -951,42 +972,120 @@ impl Antigravity {
                 claimed_steps,
                 origin: transcript_origin,
                 initial_skip: None,
-                written: Some(write_observed),
+                written: Some(verify_written_rx),
             },
             &self.runtimes,
             thread_id,
             runtime,
         );
+        let soft_timeout_ms = self
+            .dispatch_soft_confirm_timeout_ms
+            .load(Ordering::Relaxed);
+        let soft_confirm_ready = async move {
+            if soft_timeout_ms == 0 || soft_written_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(soft_timeout_ms)).await;
+        };
+        let mut verify = Box::pin(verify);
+        let mut verify_active = true;
+        let mut soft_confirm = Box::pin(soft_confirm_ready);
+        let mut soft_active = true;
         let mut confirmed_by_transcript = false;
+        enum WaitOutcome {
+            Received(Result<&'static str, ApiError>),
+            Closed,
+        }
         let outcome = {
             let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
-            tokio::select! {
-                biased;
-                result = &mut received => result,
-                matched = verify => {
-                    if let Some(hit) = matched {
-                        confirmed_by_transcript = true;
-                        self.confirm_matching_turn_message_with_step(
-                            thread_id,
-                            turn_id,
-                            Some(&runtime.native_session_id),
-                            "transcript_receipt",
-                            Some(hit.step_index),
-                        )
-                        .await;
-                    }
-                    received.await
-                },
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut received => break match result {
+                        Ok(inner) => WaitOutcome::Received(inner),
+                        Err(_) => WaitOutcome::Closed,
+                    },
+                    matched = &mut verify, if verify_active => {
+                        verify_active = false;
+                        if let Some(hit) = matched {
+                            confirmed_by_transcript = true;
+                            self.confirm_matching_turn_message_with_step(
+                                thread_id,
+                                turn_id,
+                                Some(&runtime.native_session_id),
+                                "transcript_receipt",
+                                Some(hit.step_index),
+                            )
+                            .await;
+                            break match received.await {
+                                Ok(inner) => WaitOutcome::Received(inner),
+                                Err(_) => WaitOutcome::Closed,
+                            };
+                        }
+                    },
+                    _ = &mut soft_confirm, if soft_active => {
+                        soft_active = false;
+                        match received.try_recv() {
+                            Ok(result) => break WaitOutcome::Received(result),
+                            Err(oneshot::error::TryRecvError::Closed) => break WaitOutcome::Closed,
+                            Err(oneshot::error::TryRecvError::Empty) => {}
+                        }
+                        let runtime_still_bound_and_live = runtime.client.is_healthy_for_pool()
+                            && self
+                                .runtimes
+                                .lock()
+                                .await
+                                .get(thread_id)
+                                .is_some_and(|current| Arc::ptr_eq(current, runtime));
+                        if runtime_still_bound_and_live {
+                            // OPT-061（MUST-3 / 复验 R-2 / #3 / R-7）：在释放 `acp_pipe_written` 软超时确认前先登记未绑定步号状态
+                            // 及派发前基线游标，确保紧随其后派发的同文引导能零缝隙隔离历史 60s 内外部同文消息并跨 >60s 安全跳过。
+                            self.mark_soft_confirmed_unbound(
+                                turn_id,
+                                item_id,
+                                dispatched_at,
+                                soft_baseline_cursor.clone(),
+                            );
+                            self.confirm_matching_turn_message_with_step(
+                                thread_id,
+                                turn_id,
+                                Some(&runtime.native_session_id),
+                                "acp_pipe_written",
+                                None,
+                            )
+                            .await;
+                            match received.try_recv() {
+                                Ok(result) => break WaitOutcome::Received(result),
+                                Err(oneshot::error::TryRecvError::Closed) => break WaitOutcome::Closed,
+                                Err(oneshot::error::TryRecvError::Empty) => {}
+                            }
+                        }
+                    },
+                }
             }
         };
         match outcome {
-            Ok(Ok(confirm_by)) => {
-                // 阶段 0.6-1：若由模型输出或 RPC 完成先确认而尚未拿到 step_index，后台静默补记。
+            WaitOutcome::Received(Ok(confirm_by)) => {
+                if confirmed_by_transcript || confirm_by != "acp_pipe_written" {
+                    let turn_still_active = self
+                        .saved
+                        .read_snapshot()
+                        .conversations
+                        .get(thread_id)
+                        .is_some_and(|c| c.active_turn_id.as_deref() == Some(turn_id));
+                    if turn_still_active {
+                        self.clear_soft_confirmed_unbound_item(Some(turn_id), item_id);
+                    } else {
+                        self.clear_soft_confirmed_unbound_turn(turn_id);
+                    }
+                }
+                // 阶段 0.6-1：若由模型输出、RPC 完成或存活管道软超时先确认而尚未拿到 step_index，后台静默补记。
                 if !confirmed_by_transcript && receipt_source.is_some() {
                     self.spawn_backfill_input_step_index(
                         thread_id.to_owned(),
                         runtime.native_session_id.clone(),
                         receipt_source,
+                        soft_baseline_cursor,
                         input_receipt::InputLookupTarget {
                             item_id: item_id.to_owned(),
                             matcher: fallback_matcher,
@@ -1002,11 +1101,13 @@ impl Antigravity {
                 );
                 Ok(())
             }
-            Ok(Err(err)) => {
+            WaitOutcome::Received(Err(err)) => {
+                self.clear_soft_confirmed_unbound_turn(turn_id);
                 crate::send_timing::set_confirm_by("error");
                 Err(err.into())
             }
-            Err(_) => {
+            WaitOutcome::Closed => {
+                self.clear_soft_confirmed_unbound_turn(turn_id);
                 crate::send_timing::set_confirm_by("channel_closed");
                 let mut failure = ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
                 failure.outcome_unknown = true;
@@ -1228,7 +1329,7 @@ impl Antigravity {
         else {
             return false;
         };
-        self.clear_turn_steering_signals(turn_id);
+        self.stop_turn_steering_promoters(turn_id);
         let ended = result.is_err()
             || result.as_ref().is_ok_and(|value| {
                 matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled"))
@@ -2205,17 +2306,36 @@ impl Antigravity {
         let runtime_source = prep_ctx.runtime.receipt_source.clone();
         let (dispatched_steering_blocks, prep) =
             if prep_ctx.inject_side_boundary && !active_commit.steering_boundary_valid {
-                // 基线探测窗口内若已有其他轮次先一步完成边界注入，则退回不带前缀的普通引导并清除过期凭据。
+                // OPT-061（复验 #4）：基线探测窗口内若已有其他轮次先一步完成边界注入，则退回不带前缀的普通引导，
+                // 但完整保留原 `receipt_prep` 中已算好的游标、已认领步号、首条软超时跳过凭据与派发基线，绝不归零丢失。
+                let preserved = prep_ctx.receipt_prep;
                 (
                     blocks.clone(),
                     steering::SteeringReceiptPrep {
-                        source: runtime_source,
-                        cursor: None,
+                        source: preserved
+                            .as_ref()
+                            .and_then(|p| p.source.clone())
+                            .or(runtime_source),
+                        cursor: preserved.as_ref().and_then(|p| p.cursor.clone()),
                         exact_expected: None,
                         promotion_matcher: input_receipt::input_matcher_for_blocks(&blocks, None),
-                        origin: input_receipt::TranscriptOrigin::Existing,
-                        initial_skip: None,
-                        claimed_steps: HashSet::new(),
+                        origin: preserved
+                            .as_ref()
+                            .map_or(input_receipt::TranscriptOrigin::Existing, |p| p.origin),
+                        initial_skip: preserved.as_ref().and_then(|p| p.initial_skip.clone()),
+                        initial_user_item_id: preserved
+                            .as_ref()
+                            .and_then(|p| p.initial_user_item_id.clone()),
+                        initial_dispatched_at_ms: preserved
+                            .as_ref()
+                            .and_then(|p| p.initial_dispatched_at_ms),
+                        initial_baseline_cursor: preserved
+                            .as_ref()
+                            .and_then(|p| p.initial_baseline_cursor.clone()),
+                        skip_initial_even_nonempty: preserved
+                            .as_ref()
+                            .is_some_and(|p| p.skip_initial_even_nonempty),
+                        claimed_steps: preserved.map(|p| p.claimed_steps).unwrap_or_default(),
                     },
                 )
             } else {
@@ -2231,6 +2351,10 @@ impl Antigravity {
                         ),
                         origin: input_receipt::TranscriptOrigin::Existing,
                         initial_skip: None,
+                        initial_user_item_id: None,
+                        initial_dispatched_at_ms: None,
+                        initial_baseline_cursor: None,
+                        skip_initial_even_nonempty: false,
                         claimed_steps: HashSet::new(),
                     });
                 (prep_ctx.steering_blocks, prep)
@@ -2888,6 +3012,7 @@ impl Antigravity {
         // 用户要求（AGY-018）：按源会话完整忙态（含 has_pending_native_wait 与活跃后台任务）分流宿主：
         // - 源会话完全空闲且无挂起后台任务时复用共享 Active 宿主；
         // - 源会话存在挂起后台等待/活跃后台任务或活跃/审批态时开辟独立附属分叉宿主，不污染且不降级原 Active 宿主。
+        let start_cmd_epoch = self.current_command_epoch(&c.config.instance_id());
         let mut source_busy = self.fork_source_requires_isolated_host(&c).await;
         let (initial_reservation, mut effective_cwd, _) =
             Box::pin(self.acquire_shared_host(&c, HostAcquireIntent::for_fork(source_busy), None))
@@ -3067,16 +3192,19 @@ impl Antigravity {
             }));
         }
         let mut mount = self
-            .commit_forked_session_mount(
+            .commit_forked_session_mount(runtime_host::ForkedSessionMountRequest {
                 reservation,
-                &c.config,
-                new_native_id.clone(),
-                &new_id,
+                config: &c.config,
+                new_native_id: new_native_id.clone(),
+                new_id: &new_id,
                 setup,
-                fork_lease,
-            )
+                startup_lease: fork_lease,
+                command_epoch_before: start_cmd_epoch,
+            })
             .await;
 
+        let (parent_catalog_goal, parent_signed_out) =
+            self.cached_goal_support_with_auth(&c.config, &c.cwd).await;
         let mut built = self.build_forked_conversation(
             id,
             &c,
@@ -3087,6 +3215,8 @@ impl Antigravity {
             is_truncated_fork,
             confirmed_fork_history_support,
             &mount,
+            parent_catalog_goal,
+            parent_signed_out,
         );
         let (keep_runtime, warnings) = Self::sync_forked_acp_options(
             &c,
@@ -3097,18 +3227,26 @@ impl Antigravity {
         )
         .await;
         if let Some((commands, supports_goal)) = mount.initial_commands.take() {
-            let cache_key = (
-                c.config.instance_id(),
-                Self::command_catalog_cwd_key(&c.config, &c.cwd),
-            );
-            self.command_catalogs.lock().await.insert(
-                cache_key,
-                CachedCommands {
-                    at: Instant::now(),
-                    commands,
-                    supports_native_goal: Some(supports_goal),
-                },
-            );
+            // OPT-061（MUST-2 / 第 3 轮 MUST-3）：分叉业务工作区挂载收到的初始命令仅更新该 `(inst_id, cwd_key)` 实时观测，
+            // 按物理宿主真实诞生代次解析有效命令代次，绝不反写污染全局 `instance_command_catalogs`。
+            let inst_id = c.config.instance_id();
+            if let Some(effective_epoch) = self.resolve_effective_command_epoch_for_host(
+                &inst_id,
+                mount.runtime.host.as_deref(),
+                &mount.runtime,
+                mount.command_epoch,
+            ) {
+                let _ = self
+                    .record_workspace_command_catalog(
+                        &c.config,
+                        &c.cwd,
+                        effective_epoch,
+                        mount.runtime.agent_version(),
+                        commands,
+                        supports_goal,
+                    )
+                    .await;
+            }
         }
         if let Err(unknown_resp) = self
             .persist_forked_conversation(&new_id, &built.base_title, &mut built.conv)
@@ -3264,6 +3402,8 @@ impl Antigravity {
         is_truncated_fork: bool,
         confirmed_fork_history_support: bool,
         mount: &PendingRuntimeMount,
+        catalog_goal_support: Option<bool>,
+        signed_out: bool,
     ) -> BuiltForkedConversation {
         let source_title = {
             let trimmed = c.title.trim();
@@ -3334,7 +3474,13 @@ impl Antigravity {
             .initial_commands
             .as_ref()
             .map(|(_, supports_goal)| *supports_goal)
-            .or(c.supports_native_goal);
+            .or_else(|| {
+                Self::resolve_effective_goal_support(
+                    c.supports_native_goal,
+                    catalog_goal_support,
+                    signed_out,
+                )
+            });
         let confirmed_side_support =
             projection::supports_side_threads(&mount.runtime.initialize_result);
         let conv = Conversation {
@@ -3524,10 +3670,10 @@ impl Antigravity {
                 )
                 .await;
         }
-        let catalog_goal_support = self
-            .cached_goal_support(&new_conv.config, &new_conv.cwd)
+        let (catalog_goal_support, signed_out) = self
+            .cached_goal_support_with_auth(&new_conv.config, &new_conv.cwd)
             .await;
-        let thread_view = new_conv.view_with_capabilities(
+        let mut thread_view = new_conv.view_with_capabilities(
             false,
             &self.epoch,
             self.configured_context_window(&new_conv.config.instance_id()),
@@ -3535,6 +3681,13 @@ impl Antigravity {
             Some(true),
             Some(confirmed_fork_history_support),
             Some(confirmed_side_support),
+        );
+        Self::apply_resolved_goal_capability_to_view(
+            &mut thread_view,
+            new_conv.supports_native_goal,
+            catalog_goal_support,
+            signed_out,
+            new_conv.side_ephemeral() == Some(true),
         );
         self.publish(json!({
             "method": "thread/started",

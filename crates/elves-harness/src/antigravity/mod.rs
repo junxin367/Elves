@@ -98,6 +98,21 @@ const WSL_DISCOVERY_TTL: Duration = Duration::from_secs(60);
 const WSL_STOPPED_DISCOVERY_RECHECK_TTL: Duration = Duration::from_secs(30);
 const DISCOVERY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const USAGE_TTL: Duration = Duration::from_secs(60);
+// OPT-061（H-5）：已有历史会话首屏只读软等待预算（本机占用 80ms / WSL 占用 150ms / 转录同步 150ms）
+// 与 send 存活管道软超时确认预算（2500ms）；均存为普通原子字段供单测注入，零 cfg(test) 生产分叉。
+const READ_TRANSCRIPT_SOFT_WAIT_MS: u64 = 150;
+const READ_LOCAL_OCCUPANCY_SOFT_WAIT_MS: u64 = 80;
+const READ_WSL_OCCUPANCY_SOFT_WAIT_MS: u64 = 150;
+// OPT-061（复验 R-6）：WSL 过期只读占用缓存作软超时临时回退时的最大陈旧窗口（30 秒），
+// 防止数十分钟前的陈旧占用在慢 WSL 探测期间误闪只读保护。
+const READ_OCCUPANCY_STALE_FALLBACK_MAX: Duration = Duration::from_secs(30);
+// OPT-061（MUST-4 / 复验 #1）：本机 Windows 一次性按端交接窗口（1500ms）同步覆盖“等待在途读退出 + 200ms/600ms 有界补发”确认周期；
+// 第 1 次按端快返消费后继续走实时探测（外部释放返 Free 立即实时恢复并清票），仅在 1500ms 内再次软超时时保留上次确认值防双端闪回循环。
+const LOCAL_OCCUPANCY_HANDOFF_TTL: Duration = Duration::from_millis(1_500);
+const READ_RESYNC_RETRY_DELAYS: &[Duration] =
+    &[Duration::from_millis(200), Duration::from_millis(600)];
+const READ_RESYNC_INFLIGHT_WAIT_MAX: Duration = Duration::from_secs(5);
+const DISPATCH_SOFT_CONFIRM_TIMEOUT_MS: u64 = 2_500;
 // 用户要求最小化兼容 Antigravity 原生异步唤醒（后台任务/子代理回信在主 session/prompt 返回后继续推送）：
 // `usage_update` 触发短防抖只读转录尾行收敛，用户点停止后经短静默收敛，看门狗兜底防止无转录时永久卡死执行中。
 #[cfg(not(test))]
@@ -233,6 +248,21 @@ impl ActiveRuntime {
         }
     }
 
+    /// 返回当前运行宿主自身 ACP `initialize` 握手宣告的真实 CLI 版本，禁止事后从全局 `catalog_store` 错贴新版本给旧宿主。
+    pub(super) fn agent_version(&self) -> Option<String> {
+        self.initialize_result["agentInfo"]["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// 共享宿主已进入需迁移退场的 `Draining`（如 `skills_changed` / `context_settings_changed`）或 `Closing` 态。
+    pub(super) fn is_host_draining_or_closing(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|h| h.requires_idle_migration())
+    }
+
     /// 构造无共享宿主的独立运行时（仅限单元测试夹具，保持全部既有单测与旧单进程关闭语义兼容）。
     #[cfg(test)]
     fn standalone(
@@ -315,6 +345,7 @@ impl<T> Drop for AbortOnDrop<T> {
 struct PrewarmedAcpClient {
     bundle: acp_pool::ReadyHostBundle,
     effective_cwd: String,
+    born_epoch: u64,
 }
 
 /// 等待 `/rewind` 后台 PTY 完成 `openpty` 就绪通知后再启动并行预热；
@@ -452,7 +483,119 @@ impl CachedCommands {
     }
 
     fn has_usable_snapshot(&self) -> bool {
-        self.supports_native_goal.is_some() || !self.commands.is_empty()
+        !self.commands.is_empty() && self.supports_native_goal.is_some()
+    }
+}
+
+/// OPT-061（H-4 / MUST-2）：按 `instance_id` 索引的纯净实例级内置命令快照：
+/// - 使用 `fresh_until: Instant` 精确对齐 `InstanceCatalogStore`，避免系统启动不足 301s 时 `checked_sub` 回退成新鲜态；
+/// - 严格按“且”要求 `commands` 非空且 `supports_native_goal.is_some()` 才视为可用快照；
+/// - 携带非空 `agent_version` 与不可逆 `account_scope_hash`，登出、换号或外部升级 CLI 后立即隔离旧快照。
+#[derive(Clone)]
+struct InstanceCachedCommands {
+    commands: Vec<Value>,
+    supports_native_goal: Option<bool>,
+    fresh_until: Instant,
+    agent_version: Option<String>,
+    account_scope_hash: Option<u64>,
+    command_epoch: u64,
+}
+
+impl InstanceCachedCommands {
+    fn from_fresh(
+        commands: Vec<Value>,
+        supports_native_goal: Option<bool>,
+        agent_version: Option<String>,
+        account_scope_hash: Option<u64>,
+        command_epoch: u64,
+    ) -> Self {
+        let ttl = if supports_native_goal.is_some() {
+            CATALOG_TTL
+        } else {
+            COMMAND_TIMEOUT_TTL
+        };
+        Self {
+            commands,
+            supports_native_goal,
+            fresh_until: Instant::now() + ttl,
+            agent_version: agent_version.filter(|v| !v.is_empty()),
+            account_scope_hash,
+            command_epoch,
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        Instant::now() < self.fresh_until
+    }
+
+    fn has_usable_snapshot(&self) -> bool {
+        !self.commands.is_empty() && self.supports_native_goal.is_some()
+    }
+
+    fn matches_account(&self, scope_hash: u64) -> bool {
+        self.account_scope_hash.is_none_or(|h| h == scope_hash)
+    }
+
+    fn matches_version(&self, expected_version: Option<&str>) -> bool {
+        match expected_version.filter(|v| !v.is_empty()) {
+            Some(ver) => self.agent_version.as_deref() == Some(ver),
+            None => true,
+        }
+    }
+
+    fn matches_epoch(&self, min_valid_epoch: u64) -> bool {
+        self.command_epoch >= min_valid_epoch
+    }
+
+    fn to_cached_commands(&self) -> CachedCommands {
+        let remaining = self.fresh_until.saturating_duration_since(Instant::now());
+        let at = if !remaining.is_zero() {
+            Instant::now()
+                .checked_sub(CATALOG_TTL.saturating_sub(remaining))
+                .unwrap_or_else(Instant::now)
+        } else {
+            Instant::now()
+        };
+        CachedCommands {
+            at,
+            commands: self.commands.clone(),
+            supports_native_goal: self.supports_native_goal,
+        }
+    }
+}
+
+/// 伴随 `command_catalogs` 的工作区级元数据（不改动 `CachedCommands` 既有字段以保持跨模块兼容），
+/// 绑定对应 `CachedCommands.at`（`recorded_at`）、单调失效代次 `command_epoch`、宿主真实 CLI 版本与账号指纹，
+/// 供 5 个命令读入口精准放行合法活跃/侧边更新并阻断过期/裸写/旧宿主复活。
+#[derive(Clone, Debug)]
+struct CommandCatalogMeta {
+    recorded_at: Instant,
+    command_epoch: u64,
+    agent_version: Option<String>,
+    account_scope_hash: Option<u64>,
+}
+
+/// OPT-061（第 3 轮 MUST-3）：按物理共享宿主 `AcpHost.id` 记录其真实冷启诞生时刻的命令代次、
+/// 非版本失效水线及自身握手 `agent_version`，用于区分“非版本失效”与“CLI 版本升级失效”：
+/// 同版本新升级存活宿主（含并发冷启、复用及分叉/侧边挂载）对齐最新升级代次不自锁，
+/// 旧版本在途宿主或早于非版本失效诞生的旧宿主仍严格拦截。
+#[derive(Clone, Debug)]
+struct HostCommandEpochRecord {
+    born_epoch: u64,
+    agent_version: Option<String>,
+}
+
+impl CommandCatalogMeta {
+    fn matches(&self, expected_version: Option<&str>, expected_scope_hash: Option<u64>) -> bool {
+        let version_ok = match expected_version.filter(|v| !v.is_empty()) {
+            Some(ver) => self.agent_version.as_deref().is_none_or(|v| v == ver),
+            None => true,
+        };
+        let scope_ok = match expected_scope_hash {
+            Some(hash) => self.account_scope_hash.is_none_or(|h| h == hash),
+            None => true,
+        };
+        version_ok && scope_ok
     }
 }
 
@@ -679,6 +822,8 @@ struct PendingRuntimeMount {
     setup: Value,
     channels: AcpChannels,
     initial_commands: Option<(Vec<Value>, bool)>,
+    /// 启动/获取宿主前采样的单调命令失效代次，用于写回初始命令与后续运行期尾帧代次校验。
+    command_epoch: u64,
     commit_guard: acp_pool::CommittedSessionGuard,
 }
 
@@ -700,11 +845,26 @@ impl PendingRuntimeMount {
             && let Some((commands, supports_goal)) = self.initial_commands.take()
         {
             service
-                .record_available_commands(&thread_id, commands, supports_goal)
+                .record_available_commands_for_mount(
+                    &thread_id,
+                    &self.runtime,
+                    self.command_epoch,
+                    commands,
+                    supports_goal,
+                )
                 .await;
         }
+        let effective_epoch = service
+            .resolve_effective_command_epoch_for_host(
+                inst_id,
+                self.runtime.host.as_deref(),
+                &self.runtime,
+                self.command_epoch,
+            )
+            .unwrap_or(self.command_epoch);
         let replaced_dead = {
             let mut runtimes = service.runtimes.lock().await;
+            service.register_runtime_command_epoch(&thread_id, &self.runtime, effective_epoch);
             runtimes
                 .insert(thread_id.clone(), self.runtime.clone())
                 .filter(|prev| !prev.client.is_live())
@@ -938,6 +1098,150 @@ pub(super) struct AgyColdMetricsKey {
     pub(super) token_usage_sig: String,
 }
 
+/// OPT-060（H-3）：`account_usage` 实例级冷会话统计专用缓存键（跳过继承历史前缀，与含本地转录的
+/// `AgyColdMetricsKey` 物理隔离，绝不串味）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct AgyColdAccountUsageKey {
+    pub(super) content_generation: u64,
+    pub(super) updated_at: u64,
+    pub(super) model: String,
+    pub(super) configured_context_window: Option<u64>,
+    pub(super) token_usage_sig: String,
+}
+
+type ReadPreflightFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+type ReadOccupancyFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ExternalOccupancy> + Send>>;
+type ReadUnitFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type ReadTranscriptSyncHook = Arc<dyn Fn(String) -> ReadPreflightFuture + Send + Sync>;
+type ReadOccupancyProbeHook =
+    Arc<dyn Fn(Conversation, &'static str) -> ReadOccupancyFuture + Send + Sync>;
+type ReadAfterHistoryPreflightHook = Arc<dyn Fn(String) -> ReadUnitFuture + Send + Sync>;
+
+/// OPT-061（H-5 / MUST-4）：首屏只读前置异步探测与在途读延迟可注入钩子（生产默认全为 `None`，零 `#[cfg(not(test))]` 分叉）。
+#[derive(Clone, Default)]
+struct ReadPreflightHooks {
+    transcript_sync: Option<ReadTranscriptSyncHook>,
+    occupancy_probe: Option<ReadOccupancyProbeHook>,
+    after_history_preflight: Option<ReadAfterHistoryPreflightHook>,
+}
+
+/// OPT-061（MUST-4）：按会话记录待确认的软超时 `remote/resync` 广播条目（按 `reason` 去重，最多 2 条）。
+#[derive(Clone, Debug)]
+struct PendingReadResyncReason {
+    change_gen: u64,
+    reason: &'static str,
+    external_occupied: Option<bool>,
+    occupancy_check_key: Option<(String, String)>,
+    /// 已发送次数：`0` 待首次发送，`1` 待 200ms 第 1 次补发，`2` 待 600ms 第 2 次补发。
+    sent_count: u8,
+    next_send_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct ThreadReadResyncInner {
+    in_flight_reads: usize,
+    latest_change_gen: u64,
+    acked_detail_gen: u64,
+    pending_reasons: Vec<PendingReadResyncReason>,
+    resync_task_running: bool,
+}
+
+#[derive(Default)]
+struct ThreadReadResyncState {
+    inner: std::sync::Mutex<ThreadReadResyncInner>,
+    notify: tokio::sync::Notify,
+}
+
+/// OPT-061（MUST-4）：RAII 在途只读请求守卫，包裹 `detail_authorized` 与 `history_authorized` 全程；
+/// 退出时递减 `in_flight_reads`，归零即唤醒延迟的 `remote/resync` 调度器，并按启动代次核销已读变更。
+struct ActiveReadGuard {
+    service: Arc<Antigravity>,
+    thread_id: String,
+    state: Arc<ThreadReadResyncState>,
+    gen_at_read_start: u64,
+}
+
+impl ActiveReadGuard {
+    /// 仅在 `detail_authorized` 成功拿到并即将返回最新快照前调用：
+    /// 核销本次进入读取前已发生的变更代次（绝不误核销读取期间新产生的更高代次）。
+    fn ack_detail_read(&self) {
+        let should_notify = {
+            let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.gen_at_read_start > inner.acked_detail_gen {
+                inner.acked_detail_gen = self.gen_at_read_start;
+            }
+            let acked = inner.acked_detail_gen;
+            let prev_len = inner.pending_reasons.len();
+            inner.pending_reasons.retain(|r| r.change_gen > acked);
+            inner.pending_reasons.len() != prev_len
+        };
+        if should_notify {
+            self.state.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for ActiveReadGuard {
+    fn drop(&mut self) {
+        let (notify_waiters, can_prune) = {
+            let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight_reads = inner.in_flight_reads.saturating_sub(1);
+            let zero = inner.in_flight_reads == 0;
+            let prune = zero && inner.pending_reasons.is_empty() && !inner.resync_task_running;
+            (zero, prune)
+        };
+        if notify_waiters {
+            self.state.notify.notify_waiters();
+        }
+        if can_prune {
+            self.service
+                .prune_read_resync_state_if_idle(&self.thread_id, &self.state);
+        }
+    }
+}
+
+struct SoftTranscriptNotifyState {
+    finished: bool,
+    notify_on_change: bool,
+}
+
+struct SoftTranscriptSyncEntry {
+    done_rx: tokio::sync::watch::Receiver<Option<bool>>,
+    notify_state: Arc<std::sync::Mutex<SoftTranscriptNotifyState>>,
+}
+
+struct SoftOccupancyNotifyState {
+    finished: bool,
+    timed_out_fallbacks: Vec<bool>,
+}
+
+struct SoftOccupancyInflightEntry {
+    done_rx: tokio::sync::watch::Receiver<Option<ExternalOccupancy>>,
+    notify_state: Arc<std::sync::Mutex<SoftOccupancyNotifyState>>,
+}
+
+/// OPT-061（MUST-3 / 复验 R-2 / #3）：记录单条经 `acp_pipe_written` 软超时确认释放但尚未绑定 `step_index` 的受管 `userMessage`，
+/// 携带派发时刻与派发前精确转录基线游标，同步回扫与游标重建时彻底隔离前序 60s 内外部同文消息并支持跨 >60s 间隔准确跳过。
+#[derive(Clone)]
+struct SoftConfirmedUnboundItem {
+    item_id: String,
+    dispatched_at_ms: u64,
+    baseline_cursor: Option<input_receipt::Cursor>,
+}
+
+/// 本机 Windows 超时发生真实状态反转并发出 `remote/resync` 后的一次性短窗口（1500ms）交接票据：
+/// 允许随后的 `detail` / `history` 各 1 次快速直返；快返消费后后续请求恢复实时探测（释放即秒变 Free），
+/// 仅在交接窗口内再次命中 80ms 软超时时作为超时回退值防止双端并发/双 `remote/resync` 闪回循环。
+#[derive(Clone, Copy)]
+struct SoftLocalOccupancyHandoff {
+    at: Instant,
+    epoch: u64,
+    occupied: bool,
+    detail_pending: bool,
+    history_pending: bool,
+}
+
 pub(crate) struct Antigravity {
     storage: crate::storage::Database,
     storage_failed: AtomicBool,
@@ -956,6 +1260,35 @@ pub(crate) struct Antigravity {
     /// 统一实例模型目录三层 SWR 协调器（托管 L1 内存、精确 `fresh_until`、L2 持久化、`epoch` 与 RAII 单飞刷新）。
     catalog_store: crate::model_catalog_cache::InstanceCatalogStore<CachedCatalog>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
+    /// OPT-061（MUST-2）：与 `command_catalogs` 伴随维护的时刻、代次、宿主 CLI 版本与账号指纹元数据，
+    /// 统一锁序为 `command_catalogs -> command_catalog_meta`。
+    command_catalog_meta: Mutex<HashMap<(String, String), CommandCatalogMeta>>,
+    /// OPT-061（MUST-2）：单调递增的命令目录失效代次（初始为 1），
+    /// 每次实例失效、技能变更或版本升级时原子递增，阻断失效前启动的在途探测/挂载/旧 `Draining` 宿主复活旧命令。
+    command_catalog_epoch: AtomicU64,
+    /// 全局命令失效水线（`notify_skills_changed` 推进为最新 `command_catalog_epoch`，初始 0）。
+    global_command_invalidated_epoch: AtomicU64,
+    /// 按 `instance_id` 记录的实例级命令失效水线（初始为空）。
+    instance_command_invalidated_epoch: std::sync::Mutex<HashMap<String, u64>>,
+    /// 按 `instance_id` 记录的最近一次非版本失效水线（`force=true`/登出/换号/技能变更，不含 CLI 版本升级失效）。
+    instance_non_version_invalidated_epoch: std::sync::Mutex<HashMap<String, u64>>,
+    /// 按 `instance_id` 记录最近一次仅由 CLI 版本升级触发的 `(new_agent_version, upgraded_epoch)`。
+    instance_latest_version_epoch: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    /// 按物理共享宿主 `AcpHost.id` 登记冷启诞生代次与握手版本（不改动 `acp_pool.rs` 结构）。
+    host_command_epochs: std::sync::Mutex<HashMap<u64, HostCommandEpochRecord>>,
+    /// 按真实拉起进程时刻的 `Arc::as_ptr(&AcpClient) as usize` 暂存 `born_epoch`，
+    /// 覆盖 `warm_host_for_conversation`、singleflight 并发排队与 `/rewind` 预热全部冷启路径且零改动 `acp_pool.rs`。
+    spawned_client_epochs: std::sync::Mutex<HashMap<usize, u64>>,
+    /// 按 `thread_id` 记录已绑定运行时对应的 `(Arc::as_ptr(&runtime) as usize, command_epoch)`，
+    /// 无需改动 `ActiveRuntime` 结构体布局即可精确识别已被失效代次淘汰的旧运行时尾帧。
+    runtime_command_epochs: std::sync::Mutex<HashMap<String, (usize, u64)>>,
+    /// OPT-061（复验 RF-3）：工作区自定义 `goal` 技能检查短 TTL（2s）缓存，
+    /// 避免 `detail_authorized` 等热路径高频重复扫盘/穿透 WSL Plan9，技能变更或实例失效时即时清空。
+    workspace_goal_override_cache: std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>,
+    /// OPT-061（H-4）：按 `instance_id` 索引的纯净实例级内置命令快照（跨工作区共享，随 `model_catalog_cache` 持久化与恢复）。
+    instance_command_catalogs: Mutex<HashMap<String, InstanceCachedCommands>>,
+    /// 统计实际进入启动 `agy acp` 辅助探测的次数（生产零开销，供测试验证跨目录/跨重启 0 次冷启）。
+    catalog_probe_attempts: AtomicU64,
     auth_failure_cooldowns: Mutex<HashMap<String, AuthFailureCooldown>>,
     /// 用户主动触发终端登录（`agy acp --login`）后的短期等待窗口（5 分钟，带代次 token 防多次点击互相清理）：
     /// 期间采用 3 秒短认证冷却并避免未登录态 30 秒 TUI 阻塞，确保登录完成后秒级识别。
@@ -969,7 +1302,8 @@ pub(crate) struct Antigravity {
     /// 展开弹层请求遇到后台官方刷新在途（`refreshing=true`）时登记的本地转录补扫标记：
     /// 后台新官方快照发布成功并释放 `quota-usage` 锁后立即顺手补扫并落盘，避免弹层继续空等下一轮轮询。
     pending_local_quota_scans: std::sync::Mutex<HashSet<String>>,
-    skills_refresh_inflight: std::sync::Mutex<HashSet<(String, String)>>,
+    /// OPT-061（H-4）：按 `instance_id` 收敛的技能/命令后台刷新单飞去重集合。
+    skills_refresh_inflight: std::sync::Mutex<HashSet<String>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否支持历史按轮分叉（`sessionCapabilities.fork` 且 `agy >= 1.5.28`）。
@@ -1020,6 +1354,24 @@ pub(crate) struct Antigravity {
     turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
     /// OPT-055（RW-1）：非活跃冷会话 `sessionMetrics` 有界结果缓存（最多 256 项），消除 15s 空闲轮询重复扫 SQLite 与转录文件。
     cold_session_metrics_cache: std::sync::Mutex<HashMap<String, (AgyColdMetricsKey, Value)>>,
+    /// OPT-060（H-3）：`account_usage` 实例级冷会话无继承轮次指标有界缓存（最多 2048 项；`None` 为纯继承分支跳过哨兵）。
+    cold_account_usage_metrics_cache:
+        std::sync::Mutex<HashMap<String, (AgyColdAccountUsageKey, Option<Value>)>>,
+    /// OPT-060（H-3）：全冷会话实例级 `account_usage` 聚合指纹缓存（`(fingerprint, token_stats)`），无变化时 O(1) 复用。
+    account_usage_token_stats_cache: std::sync::Mutex<HashMap<String, (u64, Value)>>,
+    /// OPT-061（H-5）：已有历史会话首屏只读前置转录/占用软等待预算、单飞协调与短期回读状态。
+    read_transcript_soft_wait_ms: AtomicU64,
+    read_local_occupancy_soft_wait_ms: AtomicU64,
+    read_wsl_occupancy_soft_wait_ms: AtomicU64,
+    soft_transcript_sync_inflight: std::sync::Mutex<HashMap<String, SoftTranscriptSyncEntry>>,
+    soft_occupancy_inflight:
+        std::sync::Mutex<HashMap<(String, String, String), SoftOccupancyInflightEntry>>,
+    soft_occupancy_recent: std::sync::Mutex<HashMap<(String, String), SoftLocalOccupancyHandoff>>,
+    /// OPT-061（MUST-4）：按会话跟踪前台在途 `detail`/`history` 读计数与延迟/有界退避补发 `remote/resync` 状态。
+    active_read_resync_state: std::sync::Mutex<HashMap<String, Arc<ThreadReadResyncState>>>,
+    read_preflight_hooks: std::sync::Mutex<ReadPreflightHooks>,
+    /// OPT-061（H-5）：`send` 存活 ACP 管道已写入后的有界软确认超时预算（默认 2500ms）。
+    dispatch_soft_confirm_timeout_ms: AtomicU64,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
     epoch: String,
@@ -1040,6 +1392,13 @@ pub(crate) struct Antigravity {
     turn_superseded_prompts: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
     /// 按轮次持有的后台待生效引导晋升器（收到 `usage_update` 或新步骤边界时立即唤醒扫盘晋升）。
     turn_steering_promoters: std::sync::Mutex<HashMap<String, steering::TurnSteeringPromoter>>,
+    /// OPT-061（MUST-3）：记录经 `acp_pipe_written` 软超时确认释放但尚未绑定 `step_index` 的受管 `userMessage`（按 `turn_id -> items`），
+    /// 仅对真实软超时未刷盘前序消息启用基线受限回扫与非空游标一次性跳过，绝不误判既有普通活跃轮次。
+    soft_confirmed_unbound_items: std::sync::Mutex<HashMap<String, Vec<SoftConfirmedUnboundItem>>>,
+    /// OPT-061（MUST-1 复验 F4）：按 `turn_id` 持久留存本轮首次软超时派发前的转录基线游标（已清跳过凭据），
+    /// 即使前序消息 A 提前被后台 `backfill` / 晋升器认领清出 `soft_confirmed_unbound_items`，仍保留至整轮终态两遍核对结案再清理，
+    /// 彻底封死未刷盘同文引导 B 在 `stop` 时退回 60s 全量回扫抢认外部历史同文。
+    turn_baseline_cursors: std::sync::Mutex<HashMap<String, input_receipt::Cursor>>,
     /// 前序 prompt 让位后引导防误判微窗时长（毫秒），默认取生产常量 `STEERING_SUPERSEDED_SETTLE_DELAY`（25ms）。
     steering_superseded_settle_delay_ms: AtomicU64,
     /// 阶段 0.6-2：停止/失败/CLI 退出/正常结束时两次核对原生记录的间隔（毫秒），默认 1000ms，测试可注入短间隔。
@@ -1306,10 +1665,16 @@ impl Antigravity {
                     return true;
                 };
                 let wm = self.saved.recovery_watermarks.get(id);
-                // OPT-055：活跃态、持久化残留被动项标记、SQLite 内容代次超前（兜底同 1ms/时钟回拨崩溃窗口）、
-                // 旧存档未建 outcome 索引、末轮 ID 不匹配或缓存为失败态时单点读取末轮载荷；
-                // 其余常规已同步 completed 会话直接跳过 `session_turns` 大 JSON 读取。
+                let index_updated_at =
+                    u64::try_from(index_row.meta.updated_at_ms.max(0)).unwrap_or(0);
+                // OPT-055 / OPT-060（H-3）：活跃态、持久化残留被动项标记、SQLite 内容代次或更新时间超前、
+                // 轻索引末轮状态非 `completed`、旧存档未建 outcome 索引（`Value::Null`）、或非空 outcome 对象
+                // `turnId` 不匹配/为失败态时才单点读取末轮载荷；常规已同步 `completed` 且持久化无失败摘要
+                // （`Value::Bool(false)` -> `Some(Value::Null)`）直接跳过 `session_turns` 读取。
                 if existing.active_turn_id.is_some()
+                    || index_updated_at > existing.updated_at
+                    || (index_row.last_turn_seq.is_some()
+                        && index_row.last_turn_status.as_deref() != Some("completed"))
                     || wm.is_some_and(|w| {
                         w.has_lingering_passive_items
                             || w.content_generation.is_some_and(|saved_gen| {
@@ -1322,13 +1687,14 @@ impl Antigravity {
                 let Some(outcome) = decode_cached_outcome(&existing.last_turn_outcome) else {
                     return true;
                 };
-                if let Some(last_turn_id) = index_row.last_turn_id.as_deref() {
-                    outcome.is_null()
-                        || outcome["turnId"].as_str() != Some(last_turn_id)
-                        || crate::service_history::turn_outcome_is_failed(&outcome)
-                } else {
-                    false
+                if outcome.is_null() {
+                    return false;
                 }
+                index_row
+                    .last_turn_id
+                    .as_deref()
+                    .is_some_and(|last_turn_id| outcome["turnId"].as_str() != Some(last_turn_id))
+                    || crate::service_history::turn_outcome_is_failed(&outcome)
             }
             fn finish_existing(
                 &mut self,
@@ -1691,6 +2057,18 @@ impl Antigravity {
             requests: Mutex::new(HashMap::new()),
             catalog_store,
             command_catalogs: Mutex::new(HashMap::new()),
+            command_catalog_meta: Mutex::new(HashMap::new()),
+            command_catalog_epoch: AtomicU64::new(1),
+            global_command_invalidated_epoch: AtomicU64::new(0),
+            instance_command_invalidated_epoch: std::sync::Mutex::new(HashMap::new()),
+            instance_non_version_invalidated_epoch: std::sync::Mutex::new(HashMap::new()),
+            instance_latest_version_epoch: std::sync::Mutex::new(HashMap::new()),
+            host_command_epochs: std::sync::Mutex::new(HashMap::new()),
+            spawned_client_epochs: std::sync::Mutex::new(HashMap::new()),
+            runtime_command_epochs: std::sync::Mutex::new(HashMap::new()),
+            workspace_goal_override_cache: std::sync::Mutex::new(HashMap::new()),
+            instance_command_catalogs: Mutex::new(HashMap::new()),
+            catalog_probe_attempts: AtomicU64::new(0),
             auth_failure_cooldowns: Mutex::new(HashMap::new()),
             login_watch_until: std::sync::Mutex::new(HashMap::new()),
             login_watch_seq: AtomicU64::new(0),
@@ -1731,6 +2109,17 @@ impl Antigravity {
             session_store,
             turn_cache,
             cold_session_metrics_cache: std::sync::Mutex::new(HashMap::new()),
+            cold_account_usage_metrics_cache: std::sync::Mutex::new(HashMap::new()),
+            account_usage_token_stats_cache: std::sync::Mutex::new(HashMap::new()),
+            read_transcript_soft_wait_ms: AtomicU64::new(READ_TRANSCRIPT_SOFT_WAIT_MS),
+            read_local_occupancy_soft_wait_ms: AtomicU64::new(READ_LOCAL_OCCUPANCY_SOFT_WAIT_MS),
+            read_wsl_occupancy_soft_wait_ms: AtomicU64::new(READ_WSL_OCCUPANCY_SOFT_WAIT_MS),
+            soft_transcript_sync_inflight: std::sync::Mutex::new(HashMap::new()),
+            soft_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
+            soft_occupancy_recent: std::sync::Mutex::new(HashMap::new()),
+            active_read_resync_state: std::sync::Mutex::new(HashMap::new()),
+            read_preflight_hooks: std::sync::Mutex::new(ReadPreflightHooks::default()),
+            dispatch_soft_confirm_timeout_ms: AtomicU64::new(DISPATCH_SOFT_CONFIRM_TIMEOUT_MS),
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
@@ -1739,6 +2128,8 @@ impl Antigravity {
             passive_settle_gen: std::sync::Mutex::new(HashMap::new()),
             turn_superseded_prompts: std::sync::Mutex::new(HashMap::new()),
             turn_steering_promoters: std::sync::Mutex::new(HashMap::new()),
+            soft_confirmed_unbound_items: std::sync::Mutex::new(HashMap::new()),
+            turn_baseline_cursors: std::sync::Mutex::new(HashMap::new()),
             steering_superseded_settle_delay_ms: AtomicU64::new(
                 steering::STEERING_SUPERSEDED_SETTLE_DELAY.as_millis() as u64,
             ),
@@ -2151,11 +2542,7 @@ impl Antigravity {
                 if service.catalog_store.get_fresh(&inst_id).await.is_some() {
                     continue;
                 }
-                if let Some((_, true)) = service
-                    .catalog_store
-                    .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
-                    .await
-                {
+                if let Some((_, true)) = service.restore_catalog_from_disk(&config).await {
                     continue;
                 }
                 let Some(_refresh_guard) = service.catalog_store.try_begin_refresh(inst_id) else {
@@ -2168,6 +2555,528 @@ impl Antigravity {
         });
     }
 
+    fn min_valid_command_epoch(&self, instance_id: &str) -> u64 {
+        let global = self
+            .global_command_invalidated_epoch
+            .load(Ordering::Acquire);
+        let inst = self
+            .instance_command_invalidated_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .copied()
+            .unwrap_or(0);
+        global.max(inst)
+    }
+
+    /// 返回该实例当前的有效命令目录单调代次（未失效过为 `1`，每次针对该实例或全局的失效均严格递增）。
+    pub(super) fn current_command_epoch(&self, instance_id: &str) -> u64 {
+        self.min_valid_command_epoch(instance_id).max(1)
+    }
+
+    /// 返回该实例最近一次非版本失效水线（`force=true` / 登出 / 换号 / `notify_skills_changed`）。
+    pub(super) fn non_version_command_epoch(&self, instance_id: &str) -> u64 {
+        let global = self
+            .global_command_invalidated_epoch
+            .load(Ordering::Acquire);
+        let inst = self
+            .instance_non_version_invalidated_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .copied()
+            .unwrap_or(0);
+        global.max(inst)
+    }
+
+    /// 在 `spawn_ready_host_bundle` 真正冷启拉起 `AcpClient` 进程后立即绑定其 spawn 前采样的真实诞生代次。
+    fn record_spawned_client_epoch(&self, client: &Arc<AcpClient>, born_epoch: u64) {
+        let mut map = self
+            .spawned_client_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 128 {
+            let current_floor = self
+                .global_command_invalidated_epoch
+                .load(Ordering::Acquire);
+            map.retain(|_, ep| *ep >= current_floor);
+        }
+        map.insert(Arc::as_ptr(client) as usize, born_epoch);
+    }
+
+    /// 首次登记物理共享宿主 `AcpHost.id` 的真实冷启诞生代次与握手版本（复用同一宿主时保留其真实冷启诞生代次）。
+    /// 在 `host_command_epochs` 锁内原子读取并移除 `spawned_client_epochs`（若存在），消除两锁分离并发窗口。
+    fn register_host_command_epoch_if_absent(
+        &self,
+        host: &acp_pool::AcpHost,
+        fallback_born_epoch: u64,
+    ) {
+        let client_ptr = Arc::as_ptr(&host.client) as usize;
+        let agent_version = host.init["agentInfo"]["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        self.host_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(host.id)
+            .or_insert_with(|| {
+                let born_epoch = self
+                    .spawned_client_epochs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&client_ptr)
+                    .unwrap_or(fallback_born_epoch);
+                HostCommandEpochRecord {
+                    born_epoch,
+                    agent_version,
+                }
+            });
+    }
+
+    /// 判断目录探测写回是否允许提交命令快照：
+    /// - 未发生并发失效（`current == start_cmd_epoch`）直接放行；
+    /// - 期间仅发生针对同一 `probed_version` 的 CLI 版本升级失效（非版本失效水线未超 `start_cmd_epoch`）同样对齐最新代次放行。
+    pub(super) fn resolve_probe_command_commit_epoch(
+        &self,
+        instance_id: &str,
+        start_cmd_epoch: u64,
+        probed_version: Option<&str>,
+    ) -> Option<u64> {
+        let min_valid = self.current_command_epoch(instance_id);
+        let non_ver_floor = self.non_version_command_epoch(instance_id);
+        let latest_ver_entry = self
+            .instance_latest_version_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .cloned();
+        if start_cmd_epoch >= min_valid {
+            if let Some((latest_ver, ver_epoch)) = latest_ver_entry.as_ref()
+                && *ver_epoch == min_valid
+                && probed_version.is_some_and(|v| !v.is_empty() && v != latest_ver)
+            {
+                return None;
+            }
+            return Some(min_valid);
+        }
+        if start_cmd_epoch < non_ver_floor {
+            return None;
+        }
+        latest_ver_entry
+            .is_some_and(|(latest_ver, ver_epoch)| {
+                ver_epoch == min_valid && probed_version == Some(latest_ver.as_str())
+            })
+            .then_some(min_valid)
+    }
+
+    /// OPT-061（第 3 轮 MUST-3）：解析物理宿主 / 运行时当前是否仍处于有效命令代次并返回可写代次：
+    /// - 已退场/关闭宿主（`is_host_draining_or_closing()`）或账号不匹配/已登出一律返回 `None`；
+    /// - 优先按 `host.id`（及 `spawned_client_epochs` 真实 spawn 诞生记录）读取真实 `born_epoch`；
+    /// - 诞生于最近一次非版本失效之前的旧宿主、或与最新升级 CLI 版本冲突的旧版本宿主一律返回 `None`；
+    /// - 若期间仅发生 CLI 版本升级失效，且该存活宿主握手 `agent_version` 精确等于最新升级版本，
+    ///   则自动对齐最新升级代次（避免并发冷启、复用新宿主或分叉/侧边挂载被前置 `command_epoch_before` 永久自锁）。
+    fn resolve_effective_command_epoch_for_host(
+        &self,
+        instance_id: &str,
+        host: Option<&acp_pool::AcpHost>,
+        runtime: &ActiveRuntime,
+        fallback_epoch: u64,
+    ) -> Option<u64> {
+        if runtime.is_host_draining_or_closing() {
+            return None;
+        }
+        if let Some(h) = host
+            && let Some(host_acc) = h.account.as_ref()
+        {
+            if host_acc.signed_out {
+                return None;
+            }
+            if let Ok(identities) = self.quota_identities.try_lock()
+                && let Some(cur_acc) = identities.get(instance_id)
+                && (cur_acc.signed_out || cur_acc.scope != host_acc.scope)
+            {
+                return None;
+            }
+        }
+        let min_valid = self.current_command_epoch(instance_id);
+        let non_ver_floor = self.non_version_command_epoch(instance_id);
+        let (born_epoch, host_ver) = if let Some(h) = host {
+            let rec = self
+                .host_command_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&h.id)
+                .cloned();
+            match rec {
+                Some(r) => (
+                    r.born_epoch,
+                    r.agent_version.or_else(|| runtime.agent_version()),
+                ),
+                None => {
+                    let spawned = self
+                        .spawned_client_epochs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(Arc::as_ptr(&h.client) as usize))
+                        .copied();
+                    let ep = spawned.unwrap_or(fallback_epoch);
+                    (ep, runtime.agent_version())
+                }
+            }
+        } else {
+            (fallback_epoch, runtime.agent_version())
+        };
+        let latest_ver_entry = self
+            .instance_latest_version_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(instance_id)
+            .cloned();
+        if born_epoch < non_ver_floor {
+            return None;
+        }
+        if let Some((latest_ver, ver_epoch)) = latest_ver_entry.as_ref()
+            && *ver_epoch == min_valid
+            && host_ver.as_deref().is_some_and(|v| v != latest_ver)
+        {
+            return None;
+        }
+        if born_epoch >= min_valid {
+            return Some(min_valid);
+        }
+        latest_ver_entry
+            .is_some_and(|(latest_ver, ver_epoch)| {
+                ver_epoch == min_valid && host_ver.as_deref() == Some(latest_ver.as_str())
+            })
+            .then_some(min_valid)
+    }
+
+    /// OPT-061（第 3 轮 MUST-2）：单一真源目标能力裁决：
+    /// - 已登出态一律返回 `Some(false)`，阻断运行期登出或冷重启回退会话历史落盘 `Some(true)`；
+    /// - 未登出时实时目录/工作区观测（`catalog_goal`）永远优先于历史落盘值（`conv_saved`），
+    ///   仅实时目录未知 `None` 时回退 `conv_saved`（兼容 `fork_and_sides` 侧边转持久既有语义）。
+    pub(super) fn resolve_effective_goal_support(
+        conv_saved: Option<bool>,
+        catalog_goal: Option<bool>,
+        signed_out: bool,
+    ) -> Option<bool> {
+        if signed_out {
+            Some(false)
+        } else {
+            catalog_goal.or(conv_saved)
+        }
+    }
+
+    /// 将单一真源目标能力裁决结果应用到已构建的线程视图 JSON（不改动 `conversation.rs`）。
+    pub(super) fn apply_resolved_goal_capability_to_view(
+        view: &mut Value,
+        conv_saved: Option<bool>,
+        catalog_goal: Option<bool>,
+        signed_out: bool,
+        is_ephemeral_side: bool,
+    ) {
+        if is_ephemeral_side {
+            view["capabilities"]["goalComposer"] = json!(false);
+            return;
+        }
+        if let Some(effective) =
+            Self::resolve_effective_goal_support(conv_saved, catalog_goal, signed_out)
+        {
+            view["capabilities"]["goalComposer"] = json!(effective);
+        }
+    }
+
+    fn register_runtime_command_epoch(
+        &self,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        command_epoch: u64,
+    ) {
+        self.runtime_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                thread_id.to_owned(),
+                (Arc::as_ptr(runtime) as usize, command_epoch),
+            );
+    }
+
+    fn runtime_command_epoch_for(
+        &self,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        instance_id: &str,
+    ) -> u64 {
+        let ptr = Arc::as_ptr(runtime) as usize;
+        if let Some(&(recorded_ptr, ep)) = self
+            .runtime_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            && recorded_ptr == ptr
+        {
+            return ep;
+        }
+        self.current_command_epoch(instance_id)
+    }
+
+    /// 在命令失效推进水线前，为所有当前已在 `runtimes` 表中但尚未登记代次的运行时钉住旧水线，
+    /// 防止直接插入 `runtimes` 的旧连接或老代次宿主在失效后发出的迟到尾帧伪装成新代次。
+    fn pin_active_runtimes_before_invalidation(
+        &self,
+        instance_filter: Option<&str>,
+        keep_version: Option<&str>,
+        rts: &HashMap<String, Arc<ActiveRuntime>>,
+    ) {
+        if rts.is_empty() {
+            return;
+        }
+        let target_threads: Option<HashSet<String>> = instance_filter.map(|inst_id| {
+            self.saved
+                .read_snapshot()
+                .conversations
+                .values()
+                .filter(|c| c.config.instance_id() == inst_id)
+                .map(|c| c.id.clone())
+                .collect()
+        });
+        let fallback_epoch = match instance_filter {
+            Some(inst_id) => self.current_command_epoch(inst_id),
+            None => self.command_catalog_epoch.load(Ordering::Acquire),
+        };
+        let mut epochs = self
+            .runtime_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (tid, rt) in rts {
+            if let Some(allowed) = &target_threads
+                && !allowed.contains(tid)
+            {
+                continue;
+            }
+            if let Some(want_ver) = keep_version
+                && rt.agent_version().as_deref() == Some(want_ver)
+            {
+                continue;
+            }
+            let ptr = Arc::as_ptr(rt) as usize;
+            match epochs.get(tid) {
+                Some(&(recorded_ptr, _)) if recorded_ptr == ptr => {}
+                _ => {
+                    epochs.insert(tid.clone(), (ptr, fallback_epoch));
+                }
+            }
+        }
+    }
+
+    /// OPT-061（MUST-2）：单源写入工作区级 `command_catalogs` 及其 `CommandCatalogMeta`：
+    /// 在固定锁序 `command_catalogs -> command_catalog_meta` 临界区内原子复核单调代次与未登出/账号未漂移，
+    /// 绑定同一 `at: Instant`、宿主真实 `agent_version`、`account_scope_hash` 与 `command_epoch`，
+    /// 严禁事后从 `catalog_store` 现查新版本错贴给旧宿主，亦绝不反写全局 `instance_command_catalogs`。
+    pub(super) async fn record_workspace_command_catalog(
+        &self,
+        config: &EnvConfig,
+        cwd: &str,
+        start_cmd_epoch: u64,
+        runtime_version: Option<String>,
+        commands: Vec<Value>,
+        supports_goal: bool,
+    ) -> bool {
+        let inst_id = config.instance_id();
+        if self.current_command_epoch(&inst_id) != start_cmd_epoch {
+            return false;
+        }
+        let account = self.quota_identity(config).await;
+        if account.signed_out {
+            return false;
+        }
+        let scope_hash = Self::hash_account_scope(&account.scope);
+        let cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(config, cwd));
+        let mut catalogs = self.command_catalogs.lock().await;
+        let mut meta = self.command_catalog_meta.lock().await;
+        if self.current_command_epoch(&inst_id) != start_cmd_epoch {
+            return false;
+        }
+        if let Ok(identities) = self.quota_identities.try_lock()
+            && let Some(latest) = identities.get(&inst_id)
+            && (latest.signed_out || Self::hash_account_scope(&latest.scope) != scope_hash)
+        {
+            return false;
+        }
+        let at = Instant::now();
+        catalogs.insert(
+            cache_key.clone(),
+            CachedCommands {
+                at,
+                commands,
+                supports_native_goal: Some(supports_goal),
+            },
+        );
+        meta.insert(
+            cache_key,
+            CommandCatalogMeta {
+                recorded_at: at,
+                command_epoch: start_cmd_epoch,
+                agent_version: runtime_version.filter(|v| !v.is_empty()),
+                account_scope_hash: Some(scope_hash),
+            },
+        );
+        true
+    }
+
+    /// OPT-061（MUST-2 / 第 3 轮 MUST-3）：统一失效单个实例的全部内存与磁盘内置命令缓存（登出、换号、`force=true` 强刷等非版本失效共用），
+    /// 同步推进非版本失效水线并清空受影响会话内存中的陈旧 `supports_native_goal`。
+    pub(super) async fn invalidate_instance_command_caches(&self, instance_id: &str) {
+        self.invalidate_instance_command_caches_inner(instance_id, None)
+            .await;
+    }
+
+    /// OPT-061（第 3 轮 MUST-3）：仅因观测到外部 CLI 升级为 `upgraded_version` 触发的实例命令缓存失效：
+    /// 递增实例失效水线并登记 `(upgraded_version, next_epoch)`，不推进非版本失效水线，
+    /// 使同实例存活的 `upgraded_version` 共享宿主（含并发冷启、复用与分叉/侧边挂载）自动对齐最新代次不自锁，
+    /// 同时彻底作废所有旧版本缓存与旧版本在途宿主尾帧。
+    pub(super) async fn invalidate_instance_command_caches_for_version_upgrade(
+        &self,
+        instance_id: &str,
+        upgraded_version: &str,
+    ) {
+        let trimmed = upgraded_version.trim();
+        let ver = (!trimmed.is_empty()).then_some(trimmed);
+        self.invalidate_instance_command_caches_inner(instance_id, ver)
+            .await;
+    }
+
+    async fn invalidate_instance_command_caches_inner(
+        &self,
+        instance_id: &str,
+        upgraded_version: Option<&str>,
+    ) {
+        {
+            let rts = self.runtimes.lock().await;
+            self.pin_active_runtimes_before_invalidation(Some(instance_id), upgraded_version, &rts);
+            let next_epoch = self.command_catalog_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.instance_command_invalidated_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(instance_id.to_owned(), next_epoch);
+            if let Some(new_ver) = upgraded_version {
+                self.instance_latest_version_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(instance_id.to_owned(), (new_ver.to_owned(), next_epoch));
+            } else {
+                self.instance_non_version_invalidated_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(instance_id.to_owned(), next_epoch);
+                self.instance_latest_version_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(instance_id);
+            }
+        }
+        crate::model_catalog_cache::clear_commands(&self.storage, instance_id, "antigravity");
+        self.instance_command_catalogs
+            .lock()
+            .await
+            .remove(instance_id);
+        {
+            let mut catalogs = self.command_catalogs.lock().await;
+            let mut meta = self.command_catalog_meta.lock().await;
+            catalogs.retain(|(instance, _), _| instance != instance_id);
+            meta.retain(|(instance, _), _| instance != instance_id);
+        }
+        self.workspace_goal_override_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(instance, _), _| instance != instance_id);
+        {
+            // OPT-061（第 3 轮 MUST-2 / 复验 P2）：失效命令目录时同步重置并持久化受影响会话的陈旧 `supports_native_goal`，
+            // 防止登出、换号、版本变更或强刷后重启服务从 `harness.db` 复活旧 `Some(true)`。
+            let mut saved = self.saved.lock().await;
+            let mut changed = false;
+            for conv in saved.conversations.values_mut() {
+                if !conv.deleted
+                    && conv.config.instance_id() == instance_id
+                    && conv.supports_native_goal.is_some()
+                {
+                    conv.supports_native_goal = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.persist_locked(&mut saved, None).await;
+            }
+        }
+        self.prune_stale_runtime_command_epochs().await;
+        if upgraded_version.is_none() {
+            // 复验 R-01 / P1：非版本失效（登出/换号/force 强刷）温和将旧共享与空载预热宿主标为 Draining，
+            // 不打断活跃轮次，空载预热宿主立即优雅退休，后续会话冷启新宿主绝不永久拉黑。
+            self.acp_pool
+                .drain_hosts_by_instance(instance_id, None, "command_catalog_invalidated");
+        }
+    }
+
+    async fn prune_stale_runtime_command_epochs(&self) {
+        let (live_ptrs, live_host_ids): (HashMap<String, usize>, HashSet<u64>) = {
+            let rts = self.runtimes.lock().await;
+            let ptrs = rts
+                .iter()
+                .map(|(tid, rt)| (tid.clone(), Arc::as_ptr(rt) as usize))
+                .collect();
+            let host_ids = rts
+                .values()
+                .filter_map(|rt| rt.host.as_ref().map(|h| h.id))
+                .collect();
+            (ptrs, host_ids)
+        };
+        self.runtime_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|tid, (ptr, _)| live_ptrs.get(tid) == Some(ptr));
+        let mut host_epochs = self
+            .host_command_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if host_epochs.len() > 64 {
+            let current_floor = self
+                .global_command_invalidated_epoch
+                .load(Ordering::Acquire);
+            host_epochs
+                .retain(|hid, rec| live_host_ids.contains(hid) || rec.born_epoch >= current_floor);
+        }
+    }
+
+    /// OPT-061（MUST-2）：统一校验工作区级 `command_catalogs` 条目可信度：
+    /// - 存在 `command_catalog_meta` 时严格校验 `recorded_at == entry.at`、`command_epoch >= min_valid_epoch`、
+    ///   宿主 CLI 版本与账号指纹；
+    /// - 缺失 `meta` 的裸写条目仅在冷态无已知版本、无实例级有效快照且从未触发失效时作为旧测试兜底，
+    ///   一旦获知 CLI 版本、存在已校验实例快照或发生过登出/换号/升级/技能失效，一律拦截防越权复活。
+    fn is_workspace_command_entry_trusted(
+        &self,
+        instance_id: &str,
+        entry: &CachedCommands,
+        entry_meta: Option<&CommandCatalogMeta>,
+        expected_version: Option<&str>,
+        account_scope_hash: Option<u64>,
+        has_usable_instance_snapshot: bool,
+    ) -> bool {
+        let min_valid_epoch = self.current_command_epoch(instance_id);
+        if let Some(meta) = entry_meta {
+            return meta.recorded_at == entry.at
+                && meta.command_epoch >= min_valid_epoch
+                && meta.matches(expected_version, account_scope_hash);
+        }
+        if expected_version.is_some()
+            || has_usable_instance_snapshot
+            || self.min_valid_command_epoch(instance_id) > 0
+        {
+            return false;
+        }
+        true
+    }
+
     /// agy 更新成功后，通过统一 `catalog_store` 在持 L1 锁内同步推进目录代次与版本代次、对模型目录做软失效
     /// （保留旧列表供立即展示并强制后台重探），同时作废命令清单、分支/侧边能力与 `agy usage` 子命令支持标记。
     async fn invalidate_version_caches(&self, instance_id: &str) {
@@ -2177,22 +3086,31 @@ impl Antigravity {
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             })
             .await;
-        self.command_catalogs
-            .lock()
-            .await
-            .retain(|(instance, _), _| instance != instance_id);
+        self.invalidate_instance_command_caches(instance_id).await;
         self.auth_failure_cooldowns.lock().await.remove(instance_id);
         self.fork_support.lock().await.remove(instance_id);
         self.fork_history_support.lock().await.remove(instance_id);
         self.side_support.lock().await.remove(instance_id);
         {
             let mut saved = self.saved.lock().await;
+            let mut changed = false;
             for conv in saved.conversations.values_mut() {
                 if !conv.deleted && conv.config.instance_id() == instance_id {
+                    if conv.supports_native_goal.is_some()
+                        || conv.supports_native_fork.is_some()
+                        || conv.supports_native_fork_history.is_some()
+                        || conv.supports_native_side.is_some()
+                    {
+                        changed = true;
+                    }
+                    conv.supports_native_goal = None;
                     conv.supports_native_fork = None;
                     conv.supports_native_fork_history = None;
                     conv.supports_native_side = None;
                 }
+            }
+            if changed {
+                let _ = self.persist_locked(&mut saved, None).await;
             }
         }
         {
@@ -2540,10 +3458,47 @@ impl Antigravity {
         }
     }
 
-    /// 用户要求（2026-12-08，方案 A）：设置页变更 Skills 后失效 AGY 命令目录缓存，
+    /// 用户要求（2026-12-08，方案 A）：设置页变更 Skills 后失效 AGY 命令目录缓存并推进全局单调失效代次，
     /// 并温和 `Draining` 现有共享宿主（不打断运行中会话，跑完空置自动退场，后续新会话/分叉启用最新宿主）。
     pub(crate) async fn notify_skills_changed(&self) {
-        self.command_catalogs.lock().await.clear();
+        {
+            let rts = self.runtimes.lock().await;
+            self.pin_active_runtimes_before_invalidation(None, None, &rts);
+            let next_epoch = self.command_catalog_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.global_command_invalidated_epoch
+                .store(next_epoch, Ordering::Release);
+            self.instance_latest_version_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        // OPT-061（H-4 / 复验 RF-4）：先投递磁盘清理再清内存与工作区目标缓存，避免窗口期并发读盘把旧命令贴上新代次回填 L1。
+        crate::model_catalog_cache::clear_all_commands_for_backend(&self.storage, "antigravity");
+        {
+            let mut catalogs = self.command_catalogs.lock().await;
+            let mut meta = self.command_catalog_meta.lock().await;
+            catalogs.clear();
+            meta.clear();
+        }
+        self.instance_command_catalogs.lock().await.clear();
+        self.workspace_goal_override_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let mut saved = self.saved.lock().await;
+            let mut changed = false;
+            for conv in saved.conversations.values_mut() {
+                if !conv.deleted && conv.supports_native_goal.is_some() {
+                    conv.supports_native_goal = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.persist_locked(&mut saved, None).await;
+            }
+        }
+        self.prune_stale_runtime_command_epochs().await;
         self.acp_pool.drain_all_hosts("skills_changed");
     }
 
@@ -2981,6 +3936,25 @@ impl Antigravity {
     #[cfg(test)]
     pub(crate) fn test_set_gemini_root(&self, root: Option<PathBuf>) {
         *self.test_gemini_root.lock().unwrap() = root;
+    }
+
+    #[cfg(test)]
+    pub(super) fn catalog_probe_attempts(&self) -> u64 {
+        self.catalog_probe_attempts.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_read_preflight_hooks_for_test(&self, hooks: ReadPreflightHooks) {
+        *self
+            .read_preflight_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hooks;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_dispatch_soft_confirm_timeout_ms_for_test(&self, timeout_ms: u64) {
+        self.dispatch_soft_confirm_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -3457,18 +4431,792 @@ impl Antigravity {
         Ok(updated_any)
     }
 
-    pub(crate) async fn detail_authorized(
+    fn session_turns_path(&self, id: &str) -> PathBuf {
+        self.directory.join(TURNS_DIR).join(format!("{id}.json"))
+    }
+
+    async fn run_read_preflight_transcript_sync(&self, id: &str) -> bool {
+        let hook = self
+            .read_preflight_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transcript_sync
+            .clone();
+        if let Some(hook) = hook {
+            hook(id.to_owned()).await
+        } else {
+            self.sync_local_transcript_if_available(id).await
+        }
+    }
+
+    async fn run_read_preflight_occupancy_probe(
+        &self,
+        c: &Conversation,
+        source: &'static str,
+    ) -> ExternalOccupancy {
+        let hook = self
+            .read_preflight_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .occupancy_probe
+            .clone();
+        if let Some(hook) = hook {
+            hook(c.clone(), source).await
+        } else {
+            self.probe_external_occupancy(Some(&c.id), &c.config, &c.native_id, true, source)
+                .await
+        }
+    }
+
+    fn mark_soft_confirmed_unbound(
+        &self,
+        turn_id: &str,
+        item_id: &str,
+        dispatched_at_ms: u64,
+        baseline_cursor: Option<input_receipt::Cursor>,
+    ) {
+        if let Some(mut cur) = baseline_cursor.clone() {
+            cur.clear_skip_initial_turn_user_once();
+            self.turn_baseline_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(turn_id.to_owned())
+                .or_insert(cur);
+        }
+        let mut map = self
+            .soft_confirmed_unbound_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(turn_id.to_owned()).or_default();
+        list.retain(|it| it.item_id != item_id);
+        list.push(SoftConfirmedUnboundItem {
+            item_id: item_id.to_owned(),
+            dispatched_at_ms,
+            baseline_cursor,
+        });
+    }
+
+    fn turn_baseline_cursor(&self, turn_id: &str) -> Option<input_receipt::Cursor> {
+        self.turn_baseline_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(turn_id)
+            .cloned()
+    }
+
+    fn clear_soft_confirmed_unbound_item(&self, turn_id: Option<&str>, item_id: &str) {
+        let mut map = self
+            .soft_confirmed_unbound_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tid) = turn_id {
+            if let Some(list) = map.get_mut(tid) {
+                list.retain(|it| it.item_id != item_id);
+                if list.is_empty() {
+                    map.remove(tid);
+                }
+            }
+        } else {
+            map.retain(|_, list| {
+                list.retain(|it| it.item_id != item_id);
+                !list.is_empty()
+            });
+        }
+    }
+
+    fn clear_soft_confirmed_unbound_turn(&self, turn_id: &str) {
+        self.soft_confirmed_unbound_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id);
+        self.turn_baseline_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id);
+    }
+
+    /// 清理指定会话已加载轮次及活跃轮次关联的全部引导信号、软确认记录与 `turn_baseline_cursors`（严禁水合冷会话）。
+    pub(super) fn clear_steering_state_for_conversation(&self, c: &Conversation) {
+        if let Some(active_tid) = c.active_turn_id.as_deref() {
+            self.clear_turn_steering_signals(active_tid);
+        }
+        if let Some(loaded) = c.turns.loaded_arc() {
+            for turn in loaded.iter() {
+                if let Some(tid) = turn["id"].as_str() {
+                    self.clear_turn_steering_signals(tid);
+                }
+            }
+        }
+    }
+
+    fn soft_confirmed_unbound_items_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> Vec<SoftConfirmedUnboundItem> {
+        self.soft_confirmed_unbound_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(turn_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn has_read_occupancy_probe_hook(&self) -> bool {
+        self.read_preflight_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .occupancy_probe
+            .is_some()
+    }
+
+    async fn run_after_history_preflight_hook(&self, id: &str) {
+        let hook = self
+            .read_preflight_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .after_history_preflight
+            .clone();
+        if let Some(hook) = hook {
+            hook(id.to_owned()).await;
+        }
+    }
+
+    fn enter_active_read(self: &Arc<Self>, thread_id: &str) -> ActiveReadGuard {
+        let state = {
+            let mut map = self
+                .active_read_resync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(thread_id.to_owned())
+                    .or_insert_with(|| Arc::new(ThreadReadResyncState::default())),
+            )
+        };
+        let gen_at_read_start = {
+            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight_reads = inner.in_flight_reads.saturating_add(1);
+            inner.latest_change_gen
+        };
+        ActiveReadGuard {
+            service: Arc::clone(self),
+            thread_id: thread_id.to_owned(),
+            state,
+            gen_at_read_start,
+        }
+    }
+
+    fn prune_read_resync_state_if_idle(&self, thread_id: &str, state: &Arc<ThreadReadResyncState>) {
+        let mut map = self
+            .active_read_resync_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_remove = map.get(thread_id).is_some_and(|existing| {
+            Arc::ptr_eq(existing, state) && {
+                let inner = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.in_flight_reads == 0
+                    && inner.pending_reasons.is_empty()
+                    && !inner.resync_task_running
+            }
+        });
+        if should_remove {
+            map.remove(thread_id);
+        }
+    }
+
+    /// OPT-061（MUST-4）：后台软超时任务确认真实变更后的延迟首播与有界退避补发调度器。
+    /// - 若该会话仍有在途 `detail`/`history` 读请求未返回，先等全部在途读退出（最多 5s）再发第 1 次 `remote/resync`，
+    ///   防止前端在 `withExclusiveRead("thread")` 锁内丢弃唯一广播；
+    /// - 首播后若 `200ms` / `600ms` 内无变更后新发起的 `detail_authorized` 核销，则最多补发 2 次；
+    /// - 一旦被新 `detail_authorized` 核销、会话被删除、服务停止或占用已切入自托管，立即终止且零常驻轮询。
+    fn schedule_deferred_read_resync(
+        self: &Arc<Self>,
+        thread_id: String,
+        reason: &'static str,
+        external_occupied: Option<bool>,
+        occupancy_check_key: Option<(String, String)>,
+    ) {
+        let state = {
+            let mut map = self
+                .active_read_resync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(thread_id.clone())
+                    .or_insert_with(|| Arc::new(ThreadReadResyncState::default())),
+            )
+        };
+        let spawn_worker = {
+            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.latest_change_gen = inner.latest_change_gen.saturating_add(1);
+            let change_gen = inner.latest_change_gen;
+            inner.pending_reasons.retain(|r| r.reason != reason);
+            inner.pending_reasons.push(PendingReadResyncReason {
+                change_gen,
+                reason,
+                external_occupied,
+                occupancy_check_key,
+                sent_count: 0,
+                next_send_at: None,
+            });
+            if inner.resync_task_running {
+                false
+            } else {
+                inner.resync_task_running = true;
+                true
+            }
+        };
+        state.notify.notify_waiters();
+        if !spawn_worker {
+            return;
+        }
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut inflight_wait_deadline: Option<Instant> = None;
+            loop {
+                if !service.is_accepting() {
+                    break;
+                }
+                let thread_alive = service
+                    .saved
+                    .read_snapshot()
+                    .conversations
+                    .get(&thread_id)
+                    .is_some_and(|c| !c.deleted);
+                if !thread_alive {
+                    break;
+                }
+
+                let notified = state.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                enum Step {
+                    Exit,
+                    WaitInFlight(Instant),
+                    SleepUntil(Instant),
+                    Emit(Vec<PendingReadResyncReason>),
+                }
+
+                let step = {
+                    let now = Instant::now();
+                    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let acked = inner.acked_detail_gen;
+                    inner.pending_reasons.retain(|r| r.change_gen > acked);
+                    if inner.pending_reasons.is_empty() {
+                        inner.resync_task_running = false;
+                        Step::Exit
+                    } else if inner.in_flight_reads > 0 {
+                        let deadline = *inflight_wait_deadline
+                            .get_or_insert(now + READ_RESYNC_INFLIGHT_WAIT_MAX);
+                        if now < deadline {
+                            Step::WaitInFlight(deadline)
+                        } else {
+                            // 极端卡死保底：超过 5s 安全上限仍放行一次广播，避免永久无广播。
+                            inflight_wait_deadline = None;
+                            let mut due = Vec::new();
+                            let max_sends = 1 + READ_RESYNC_RETRY_DELAYS.len() as u8;
+                            for entry in &mut inner.pending_reasons {
+                                let is_due = entry.sent_count == 0
+                                    || entry.next_send_at.is_some_and(|at| now >= at);
+                                if is_due {
+                                    due.push(entry.clone());
+                                    entry.sent_count = entry.sent_count.saturating_add(1);
+                                    let retry_idx = (entry.sent_count - 1) as usize;
+                                    entry.next_send_at =
+                                        READ_RESYNC_RETRY_DELAYS.get(retry_idx).map(|d| now + *d);
+                                }
+                            }
+                            inner.pending_reasons.retain(|r| r.sent_count < max_sends);
+                            if due.is_empty() {
+                                inner.resync_task_running = false;
+                                Step::Exit
+                            } else {
+                                Step::Emit(due)
+                            }
+                        }
+                    } else {
+                        inflight_wait_deadline = None;
+                        let mut due = Vec::new();
+                        let mut earliest_next: Option<Instant> = None;
+                        let max_sends = 1 + READ_RESYNC_RETRY_DELAYS.len() as u8;
+                        for entry in &mut inner.pending_reasons {
+                            let is_due = entry.sent_count == 0
+                                || entry.next_send_at.is_some_and(|at| now >= at);
+                            if is_due {
+                                due.push(entry.clone());
+                                entry.sent_count = entry.sent_count.saturating_add(1);
+                                let retry_idx = (entry.sent_count - 1) as usize;
+                                entry.next_send_at =
+                                    READ_RESYNC_RETRY_DELAYS.get(retry_idx).map(|d| now + *d);
+                            } else if let Some(next_at) = entry.next_send_at {
+                                earliest_next =
+                                    Some(earliest_next.map_or(next_at, |cur| cur.min(next_at)));
+                            }
+                        }
+                        inner.pending_reasons.retain(|r| r.sent_count < max_sends);
+                        if !due.is_empty() {
+                            Step::Emit(due)
+                        } else if let Some(next_at) = earliest_next {
+                            Step::SleepUntil(next_at)
+                        } else {
+                            inner.resync_task_running = false;
+                            Step::Exit
+                        }
+                    }
+                };
+
+                match step {
+                    Step::Exit => {
+                        service.prune_read_resync_state_if_idle(&thread_id, &state);
+                        return;
+                    }
+                    Step::WaitInFlight(deadline) | Step::SleepUntil(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        let _ = tokio::time::timeout(wait, notified).await;
+                    }
+                    Step::Emit(due_list) => {
+                        for item in due_list {
+                            if !service.is_accepting() {
+                                break;
+                            }
+                            if item.external_occupied == Some(true)
+                                && let Some((inst_id, native_id)) =
+                                    item.occupancy_check_key.as_ref()
+                                && service
+                                    .check_self_managed_occupancy(None, inst_id, native_id)
+                                    .await
+                                    .is_some()
+                            {
+                                // 已切入自托管，撤销该占用广播并移除待补发条目，绝不误闪只读横幅。
+                                let mut inner =
+                                    state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                inner.pending_reasons.retain(|r| {
+                                    r.reason != item.reason || r.change_gen > item.change_gen
+                                });
+                                continue;
+                            }
+                            let mut params = json!({
+                                "threadId": thread_id,
+                                "reason": item.reason,
+                            });
+                            if let Some(occ) = item.external_occupied {
+                                params["externalOccupied"] = json!(occ);
+                            }
+                            service.publish(json!({
+                                "method": "remote/resync",
+                                "params": params,
+                            }));
+                        }
+                    }
+                }
+            }
+            {
+                let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.pending_reasons.clear();
+                inner.resync_task_running = false;
+            }
+            service.prune_read_resync_state_if_idle(&thread_id, &state);
+        });
+    }
+
+    /// OPT-061（H-5）：已有历史轮次会话首屏只读转录同步软等待（默认 150ms）。
+    /// 后台单飞执行完整转录同步（不可取消）；预算内完成直接由调用方读取最新快照，
+    /// 超时立即放行首屏返回 SQLite 既有快照，后台发现外部变更后经延迟补发调度器广播 `remote/resync`。
+    async fn sync_local_transcript_with_soft_budget(self: &Arc<Self>, id: &str) {
+        let (mut done_rx, notify_state) = {
+            let mut inflight = self
+                .soft_transcript_sync_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inflight.get(id) {
+                (existing.done_rx.clone(), Arc::clone(&existing.notify_state))
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let notify_state = Arc::new(std::sync::Mutex::new(SoftTranscriptNotifyState {
+                    finished: false,
+                    notify_on_change: false,
+                }));
+                inflight.insert(
+                    id.to_owned(),
+                    SoftTranscriptSyncEntry {
+                        done_rx: rx.clone(),
+                        notify_state: Arc::clone(&notify_state),
+                    },
+                );
+                let service = self.clone();
+                let thread_id = id.to_owned();
+                let bg_notify = Arc::clone(&notify_state);
+                tokio::spawn(async move {
+                    struct Guard {
+                        service: Arc<Antigravity>,
+                        key: String,
+                    }
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.service
+                                .soft_transcript_sync_inflight
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&self.key);
+                        }
+                    }
+                    let guard = Guard {
+                        service: service.clone(),
+                        key: thread_id.clone(),
+                    };
+                    let changed = service.run_read_preflight_transcript_sync(&thread_id).await;
+                    let _ = tx.send(Some(changed));
+                    drop(guard);
+                    let should_notify = {
+                        let mut st = bg_notify.lock().unwrap_or_else(|e| e.into_inner());
+                        st.finished = true;
+                        st.notify_on_change
+                    };
+                    if changed && should_notify {
+                        service.schedule_deferred_read_resync(
+                            thread_id,
+                            "antigravity_external_turns_synced",
+                            None,
+                            None,
+                        );
+                    }
+                });
+                (rx, notify_state)
+            }
+        };
+        let budget =
+            Duration::from_millis(self.read_transcript_soft_wait_ms.load(Ordering::Relaxed));
+        let wait_fut = async {
+            loop {
+                if done_rx.borrow().is_some() {
+                    return;
+                }
+                if done_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        if tokio::time::timeout(budget, wait_fut).await.is_err() {
+            let mut st = notify_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.finished {
+                st.notify_on_change = true;
+            }
+        }
+    }
+
+    /// OPT-061（H-5 / MUST-4 / 复验 #1）：已有历史轮次会话首屏只读外部占用软等待（本机 80ms / WSL 150ms）。
+    /// - 实时自托管态永远优先于缓存；
+    /// - WSL 严守 `occupancy_sync.rs` 契约：仅确定 `Free | Occupied` 写入 `read_occupancy_cache`（2s TTL），`Unknown` 永不缓存；
+    /// - 本机 Windows 严守禁止 2 秒缓存契约：仅当发生软超时且后台探测确认真实状态反转并广播 `remote/resync` 时，
+    ///   写入 1500ms 一次性按端（`detail` / `history` 各 1 次）交接票据供紧随重读快返；快返消费后后续请求恢复实时探测
+    ///   （外部释放返 Free 秒级恢复），仅在 1500ms 交接窗内再次软超时时保留上次确认值作为超时回退，杜绝双端闪回循环。
+    async fn read_external_occupancy_with_soft_budget(
+        self: &Arc<Self>,
+        c: &Conversation,
+        source: &'static str,
+    ) -> bool {
+        if !local_store::valid_native_id(&c.native_id) {
+            return false;
+        }
+        let inst_id = c.config.instance_id();
+        if let Some((state, hit_kind)) = self
+            .check_self_managed_occupancy(Some(&c.id), &inst_id, &c.native_id)
+            .await
+        {
+            if state == ExternalOccupancy::Occupied
+                && let Some(kind) = hit_kind
+            {
+                self.record_external_occupancy_hit(
+                    source,
+                    Some(&c.id),
+                    &inst_id,
+                    &c.native_id,
+                    kind,
+                    None,
+                );
+            }
+            return matches!(state, ExternalOccupancy::Occupied);
+        }
+        let cache_key = (inst_id.clone(), c.native_id.clone());
+        let current_epoch = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+        let is_wsl = !c.config.is_local();
+        let mut fallback_occupied = false;
+        if is_wsl {
+            if let Some((at, occupied)) = self
+                .read_occupancy_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .copied()
+            {
+                let age = at.elapsed();
+                if age < READ_OCCUPANCY_CACHE_TTL {
+                    return occupied;
+                }
+                if age < READ_OCCUPANCY_STALE_FALLBACK_MAX {
+                    fallback_occupied = occupied;
+                }
+            }
+        } else {
+            // Windows 本机严禁 2 秒常驻缓存：首次按端消费 1500ms 交接票据快返后不短路，
+            // 后续请求一律走实时探测，仅借交接窗内已确认值作为再次软超时的回退值防双端闪回循环。
+            let mut recent = self
+                .soft_occupancy_recent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut handed_off = None;
+            let mut remove_entry = false;
+            if let Some(entry) = recent.get_mut(&cache_key) {
+                if entry.epoch != current_epoch || entry.at.elapsed() >= LOCAL_OCCUPANCY_HANDOFF_TTL
+                {
+                    remove_entry = true;
+                } else {
+                    let pending_slot = match source {
+                        "detail" => &mut entry.detail_pending,
+                        "history" => &mut entry.history_pending,
+                        _ => &mut entry.detail_pending,
+                    };
+                    if *pending_slot {
+                        *pending_slot = false;
+                        handed_off = Some(entry.occupied);
+                    } else {
+                        fallback_occupied = entry.occupied;
+                    }
+                }
+            }
+            if remove_entry {
+                recent.remove(&cache_key);
+            }
+            if let Some(occupied) = handed_off {
+                return occupied;
+            }
+        }
+        let inflight_key = (inst_id.clone(), c.native_id.clone(), c.id.clone());
+        let (mut done_rx, notify_state) = {
+            let mut inflight = self
+                .soft_occupancy_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inflight.get(&inflight_key) {
+                (existing.done_rx.clone(), Arc::clone(&existing.notify_state))
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let notify_state = Arc::new(std::sync::Mutex::new(SoftOccupancyNotifyState {
+                    finished: false,
+                    timed_out_fallbacks: Vec::new(),
+                }));
+                inflight.insert(
+                    inflight_key.clone(),
+                    SoftOccupancyInflightEntry {
+                        done_rx: rx.clone(),
+                        notify_state: Arc::clone(&notify_state),
+                    },
+                );
+                let service = self.clone();
+                let c_owned = c.clone();
+                let key_bg = inflight_key.clone();
+                let cache_key_bg = cache_key.clone();
+                let bg_notify = Arc::clone(&notify_state);
+                tokio::spawn(async move {
+                    struct Guard {
+                        service: Arc<Antigravity>,
+                        key: (String, String, String),
+                    }
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.service
+                                .soft_occupancy_inflight
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&self.key);
+                        }
+                    }
+                    let guard = Guard {
+                        service: service.clone(),
+                        key: key_bg,
+                    };
+                    let epoch_before = service.read_occupancy_cache_epoch.load(Ordering::Acquire);
+                    let actual_state = service
+                        .run_read_preflight_occupancy_probe(&c_owned, source)
+                        .await;
+                    let _ = tx.send(Some(actual_state));
+                    drop(guard);
+                    let timed_out_fallbacks = {
+                        let mut st = bg_notify.lock().unwrap_or_else(|e| e.into_inner());
+                        st.finished = true;
+                        std::mem::take(&mut st.timed_out_fallbacks)
+                    };
+                    // 严格过滤 ExternalOccupancy::Unknown：不确定结果绝不写缓存，也不广播虚假状态反转。
+                    let actual = match actual_state {
+                        ExternalOccupancy::Free => false,
+                        ExternalOccupancy::Occupied => true,
+                        ExternalOccupancy::Unknown => return,
+                    };
+                    let state_changed = timed_out_fallbacks.iter().any(|&fb| fb != actual);
+                    let is_wsl_bg = !c_owned.config.is_local();
+                    let still_unmanaged = service
+                        .read_occupancy_cache_epoch
+                        .load(Ordering::Acquire)
+                        == epoch_before
+                        && service
+                            .check_self_managed_occupancy(None, &cache_key_bg.0, &cache_key_bg.1)
+                            .await
+                            .is_none();
+                    if is_wsl_bg {
+                        if still_unmanaged {
+                            let mut cache = service
+                                .read_occupancy_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if service.read_occupancy_cache_epoch.load(Ordering::Acquire)
+                                == epoch_before
+                            {
+                                if cache.len() >= 128 && !cache.contains_key(&cache_key_bg) {
+                                    cache.retain(|_, (at, _)| {
+                                        at.elapsed() < READ_OCCUPANCY_CACHE_TTL
+                                    });
+                                    if cache.len() >= 128 {
+                                        cache.clear();
+                                    }
+                                }
+                                cache.insert(cache_key_bg.clone(), (Instant::now(), actual));
+                            }
+                        }
+                    } else if state_changed && still_unmanaged {
+                        let mut recent = service
+                            .soft_occupancy_recent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if service.read_occupancy_cache_epoch.load(Ordering::Acquire)
+                            == epoch_before
+                        {
+                            if recent.len() >= 128 && !recent.contains_key(&cache_key_bg) {
+                                recent.retain(|_, entry| {
+                                    entry.at.elapsed() < LOCAL_OCCUPANCY_HANDOFF_TTL
+                                });
+                                if recent.len() >= 128 {
+                                    recent.clear();
+                                }
+                            }
+                            recent.insert(
+                                cache_key_bg.clone(),
+                                SoftLocalOccupancyHandoff {
+                                    at: Instant::now(),
+                                    epoch: epoch_before,
+                                    occupied: actual,
+                                    detail_pending: true,
+                                    history_pending: true,
+                                },
+                            );
+                        }
+                    } else {
+                        // 本机实时探测已拿到最新确定状态且未发生超时反转：清除可能残留的旧交接票据，
+                        // 避免另一端（detail/history）在交接窗口内误消费过时状态。
+                        service
+                            .soft_occupancy_recent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&cache_key_bg);
+                    }
+                    // OPT-061（MUST-4）：广播前确认尚未切入自托管（防止自托管接管后误闪 `externalOccupied: true`），
+                    // 并经在途读延迟与有界退避补发调度器投递 `remote/resync`。
+                    if state_changed && (!actual || still_unmanaged) {
+                        service.schedule_deferred_read_resync(
+                            c_owned.id,
+                            "antigravity_occupancy_updated",
+                            Some(actual),
+                            Some(cache_key_bg),
+                        );
+                    }
+                });
+                (rx, notify_state)
+            }
+        };
+        let budget_ms = if is_wsl {
+            self.read_wsl_occupancy_soft_wait_ms.load(Ordering::Relaxed)
+        } else {
+            self.read_local_occupancy_soft_wait_ms
+                .load(Ordering::Relaxed)
+        };
+        let wait_fut = async {
+            loop {
+                if let Some(state) = *done_rx.borrow() {
+                    return Some(state);
+                }
+                if done_rx.changed().await.is_err() {
+                    return *done_rx.borrow();
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_millis(budget_ms), wait_fut).await {
+            Ok(Some(state)) => matches!(state, ExternalOccupancy::Occupied),
+            _ => {
+                let mut st = notify_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.finished {
+                    done_rx
+                        .borrow()
+                        .map(|s| matches!(s, ExternalOccupancy::Occupied))
+                        .unwrap_or(fallback_occupied)
+                } else {
+                    st.timed_out_fallbacks.push(fallback_occupied);
+                    fallback_occupied
+                }
+            }
+        }
+    }
+
+    /// OPT-061（H-5）：统一执行 `detail_authorized` / `history_authorized` 的前置转录同步与占用探测：
+    /// - 冷会话已有轮次判定走 `spawn_blocking` 避免阻塞 Tokio 异步线程；
+    /// - 已有历史轮次会话并发（`tokio::join!`）执行转录软等待（150ms）与外部占用软等待（本机 80ms / WSL 150ms），
+    ///   将最坏慢 WSL 耗时压在 150ms 内并在两段结束后再读最新 `Conversation` 消除乱序窗口；
+    /// - 空壳首次打开会话维持同步等待防首开闪空页。
+    async fn prepare_read_conversation(
         self: &Arc<Self>,
         id: &str,
-        _authorization: Option<&HarnessAuthorization>,
-    ) -> anyhow::Result<Value> {
-        if Self::is_subagent_id(id) {
-            return self.subagent_detail_impl(id, None).await;
-        }
-        self.sync_local_transcript_if_available(id).await;
+        source: &'static str,
+    ) -> anyhow::Result<(Conversation, bool)> {
+        let initial_conv = self.conversation(id).await?;
+        let has_existing_turns = match initial_conv.turns.loaded_is_empty() {
+            Some(empty) => !empty,
+            None => {
+                let session_store = Arc::clone(&self.session_store);
+                let tid = id.to_owned();
+                let legacy_path = self.session_turns_path(id);
+                tokio::task::spawn_blocking(move || {
+                    if let Some(turn_count) = session_store.session_turn_count_blocking(&tid) {
+                        return turn_count > 0;
+                    }
+                    std::fs::metadata(&legacy_path).is_ok_and(|meta| meta.len() > 2)
+                })
+                .await
+                .unwrap_or(false)
+            }
+        };
+        // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
+        let occupied = if has_existing_turns {
+            let ((), occ) = tokio::join!(
+                self.sync_local_transcript_with_soft_budget(id),
+                self.read_external_occupancy_with_soft_budget(&initial_conv, source),
+            );
+            occ
+        } else {
+            self.run_read_preflight_transcript_sync(id).await;
+            let refreshed_for_occ = self.conversation(id).await.unwrap_or(initial_conv);
+            if self.has_read_occupancy_probe_hook() {
+                matches!(
+                    self.run_read_preflight_occupancy_probe(&refreshed_for_occ, source)
+                        .await,
+                    ExternalOccupancy::Occupied
+                )
+            } else {
+                // OPT-061（MUST-4）：空壳首次打开会话未注入测试钩子时继续走 `is_externally_occupied_for_read`，
+                // 保留并发 `detail + history` 首开的 singleflight 合并能力。
+                self.is_externally_occupied_for_read(&refreshed_for_occ, source)
+                    .await
+            }
+        };
         let mut c = self.conversation(id).await?;
-        // 详情接口同样先按需静默回填已受理但未绑 ID 的托管子代理卡片，使 historyFingerprint 反映真实 agentThreadId 与终态。
-        // OPT-055：对齐 `history_authorized`，仅检查已加载内存切片，冷会话绝不解引用 `c.turns` 唤醒缓存槽。
+        // 详情与历史接口均先按需静默回填已受理但未绑 ID 的托管子代理卡片，仅检查已加载内存切片，绝不唤醒冷会话缓存槽。
         let should_prefill = c.turns.loaded_arc().is_some_and(|loaded| {
             subagents::turns_have_unbound_subagent_cards(&loaded, c.effective_active_turn_id())
         });
@@ -3480,11 +5228,22 @@ impl Antigravity {
                 c = refreshed;
             }
         }
-        // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
-        let occupied = self.is_externally_occupied_for_read(&c, "detail").await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
+        Ok((c, occupied))
+    }
+
+    pub(crate) async fn detail_authorized(
+        self: &Arc<Self>,
+        id: &str,
+        _authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return self.subagent_detail_impl(id, None).await;
+        }
+        let read_guard = self.enter_active_read(id);
+        let (mut c, occupied) = self.prepare_read_conversation(id, "detail").await?;
         // 克隆后立即释放 self.requests 锁，避免跨越 cached_goal_support().await 嵌套持锁。
         let req_list: Vec<Value> = {
             let requests = self.requests.lock().await;
@@ -3494,7 +5253,8 @@ impl Antigravity {
                 .unwrap_or_default()
         };
         let has_waiting = !req_list.is_empty();
-        let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
+        let (catalog_goal_support, signed_out) =
+            self.cached_goal_support_with_auth(&c.config, &c.cwd).await;
         let catalog_fork_support = self.cached_fork_support(&c.config).await;
         let catalog_fork_history_support = self.cached_fork_history_support(&c.config).await;
         let catalog_side_support = self.cached_side_support(&c.config).await;
@@ -3529,6 +5289,13 @@ impl Antigravity {
             catalog_fork_support,
             catalog_fork_history_support,
             catalog_side_support,
+        );
+        Self::apply_resolved_goal_capability_to_view(
+            &mut thread,
+            c.supports_native_goal,
+            catalog_goal_support,
+            signed_out,
+            c.side_ephemeral() == Some(true),
         );
         // OPT-003：仅当该会话存在存活且连接活跃（is_live）的 ACP 运行时时向前端透出已知的 supportsSteering 能力，
         // 避免低版本 agy (< 1.5.0) 提前误显示引导图标/文案；未启动或已关闭运行时不透出过期能力值。
@@ -3583,6 +5350,7 @@ impl Antigravity {
         } else {
             thread["readOnly"] = json!(false);
         }
+        read_guard.ack_detail_read();
         Ok(json!({
             "ok": true,
             "thread": thread,
@@ -3781,27 +5549,9 @@ impl Antigravity {
         if Self::is_subagent_id(id) {
             return self.subagent_history_impl(payload, None).await;
         }
-        self.sync_local_transcript_if_available(id).await;
-        let mut c = self.conversation(id).await?;
-        // 活跃轮次跳过整段本地转录同步，或旧缓存卡片尚未回填 ID 时，按需只读本地转录静默补齐子代理身份，
-        // 避免在 reconcile_turn_subagent_cards 核对真实终态前经 SSE 抢发 active 事件；紧接着随本次 HTTP 响应返回真实终态。
-        // ARCH-R02 阶段 A / ARCH-R12：走唯一 SQLite 读路径，会话为冷会话时绝不在此处解引用 `c.turns` 唤醒缓存槽，
-        // 改由 SQLite 读出本页后按需检测本页是否存在未绑定子代理卡片再回填。
-        let should_prefill_subagents = c.turns.loaded_arc().is_some_and(|loaded| {
-            subagents::turns_have_unbound_subagent_cards(&loaded, c.effective_active_turn_id())
-        });
-        if should_prefill_subagents {
-            let _ = self
-                .backfill_unbound_subagents_from_transcript(id, None, false, false)
-                .await;
-            if let Ok(refreshed) = self.conversation(id).await {
-                c = refreshed;
-            }
-        }
-        let occupied = self.is_externally_occupied_for_read(&c, "history").await;
-        if c.discovered && !c.history_loaded && !occupied {
-            self.spawn_background_acp_sync(id).await;
-        }
+        let _read_guard = self.enter_active_read(id);
+        let (mut c, occupied) = self.prepare_read_conversation(id, "history").await?;
+        self.run_after_history_preflight_hook(id).await;
         let has_waiting = self
             .requests
             .lock()

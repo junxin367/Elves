@@ -253,8 +253,10 @@ impl Antigravity {
             && c.compaction.as_object().is_none_or(|map| {
                 !(map.len() == 1 && map.get("state").and_then(Value::as_str) == Some("idle"))
             });
+        // OPT-060：复用 `TurnList::loaded_is_empty()` 零唤醒判定内存非空轮次，免去多余 `Arc::clone`，
+        // 冷会话（返回 `None`）继续由后续 `session-store.db` 行检查与旧侧文件清理路径覆盖。
         !c.deleted
-            || c.turns.loaded_arc().is_some_and(|t| !t.is_empty())
+            || c.turns.loaded_is_empty() == Some(false)
             || !c.superseded_native_ids.is_empty()
             || c.rewound_transcript_len.is_some()
             || !c.remote_queue.messages.is_empty()
@@ -1577,6 +1579,9 @@ impl permanent::Backend for Antigravity {
         let mut mutated_saved = false;
         for id in &ids {
             let c = saved.conversations.get_mut(id).unwrap();
+            // OPT-061（第 3 轮 MUST-4）：在清空活跃轮次与内存轮次前同步清理该会话关联的 `turn_baseline_cursors`
+            // 与引导信号（零水合冷会话），避免会话永久删除后残留内存游标。
+            self.clear_steering_state_for_conversation(c);
             let was_deleted = c.deleted;
             // OPT-058 MUST-5：复用单一真源 `conversation_needs_local_cleanup`（严禁调用 `c.turns.is_empty()`）。
             let needs_mutation = Self::conversation_needs_local_cleanup(c);

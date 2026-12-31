@@ -1461,16 +1461,32 @@ impl Claude {
                 let Some(existing) = self.saved.conversations.get(id) else {
                     return true;
                 };
-                // OPT-055：常规已同步 `completed` 共享会话直接跳过读取 `session_turns` 大 JSON；
-                // 仅在残留活跃/等待态、非共享内联正文、末轮状态/outcome 缺失或与轻索引末轮 ID 不一致时单点按需读取。
-                existing.native_status["tempo"] == "active"
+                let index_updated_at =
+                    u64::try_from(index_row.meta.updated_at_ms.max(0)).unwrap_or(0);
+                // OPT-060：常规已同步 `completed` 共享 Claude 会话在 `harness.db` 中 `last_turn_outcome`
+                // 通常为 `Value::Null`（无失败摘要），不应因此退化单点读取 `session_turns` 大 JSON；
+                // 仅当残留活跃/等待态、非共享内联正文、本地或轻索引末轮非 `completed`、SQLite `updated_at` 领先，
+                // 或已有非空 `last_turn_outcome` 对象的 `turnId` 与轻索引末轮 ID 不一致时才单点按需读取。
+                if existing.native_status["tempo"] == "active"
                     || existing.native_status["sessionStatus"] == "waiting"
                     || !existing.shared
                     || existing.last_turn_status != "completed"
-                    || existing.last_turn_outcome.is_null()
-                    || index_row.last_turn_id.as_deref().is_some_and(|tid| {
-                        existing.last_turn_outcome["turnId"].as_str() != Some(tid)
-                    })
+                    || index_updated_at > existing.updated_at
+                    || (index_row.last_turn_seq.is_some()
+                        && index_row.last_turn_status.as_deref() != Some("completed"))
+                {
+                    return true;
+                }
+                if existing.last_turn_outcome.is_null() {
+                    return false;
+                }
+                if !existing.last_turn_outcome.is_object() {
+                    return true;
+                }
+                index_row
+                    .last_turn_id
+                    .as_deref()
+                    .is_some_and(|tid| existing.last_turn_outcome["turnId"].as_str() != Some(tid))
             }
             fn finish_existing(
                 &mut self,

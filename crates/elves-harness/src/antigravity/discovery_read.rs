@@ -29,6 +29,179 @@ pub(super) async fn wait_for_available_commands(
     None
 }
 
+#[derive(Default)]
+struct SidebarGoalSupportMaps {
+    command_goal_support: HashMap<(String, String), bool>,
+    instance_goal_support: HashMap<String, bool>,
+    workspace_goal_overrides: HashMap<(String, String), bool>,
+    signed_out_instances: HashSet<String>,
+}
+
+const WORKSPACE_GOAL_OVERRIDE_CACHE_TTL: Duration = Duration::from_secs(2);
+const WSL_GOAL_OVERRIDE_SOFT_BUDGET: Duration = Duration::from_millis(120);
+
+impl Antigravity {
+    /// OPT-061（MUST-2 / 复验 F3）：聚合侧栏原生 `/goal` 能力快照与工作区自定义 `goal` 技能遮蔽表；
+    /// 先为所有可见实例补齐真实 `quota_identity`（停机 WSL 零冷唤醒），杜绝重启冷态 `quota_identities` 为空时跳过登出/换号校验；
+    /// 实例级快照允许命中未标脏/同账号/同版本的自然过期磁盘恢复快照，并与各可见工作区遮蔽检查统一收口。
+    async fn collect_sidebar_goal_support_maps(
+        &self,
+        enabled: Option<&[String]>,
+    ) -> SidebarGoalSupportMaps {
+        let (unique_goal_check_cwds, visible_inst_cfgs): (
+            Vec<((String, String), EnvConfig, String)>,
+            Vec<(String, EnvConfig)>,
+        ) = {
+            let saved = self.saved.read_snapshot();
+            let mut seen_cwds = HashSet::new();
+            let mut seen_insts = HashSet::new();
+            let mut out_cwds = Vec::new();
+            let mut out_insts = Vec::new();
+            for c in saved.conversations.values().filter(|c| {
+                c.side.is_none()
+                    && crate::session_deletion::is_visible_conversation(
+                        &self.deletions,
+                        c.deleted,
+                        &c.config.instance_id(),
+                        &c.native_id,
+                        enabled,
+                    )
+            }) {
+                let inst_id = c.config.instance_id();
+                if seen_insts.insert(inst_id.clone()) {
+                    out_insts.push((inst_id.clone(), c.config.clone()));
+                }
+                let key = (inst_id, Self::command_catalog_cwd_key(&c.config, &c.cwd));
+                if !c.cwd.trim().is_empty() && seen_cwds.insert(key.clone()) {
+                    out_cwds.push((key, c.config.clone(), c.cwd.clone()));
+                }
+            }
+            (out_cwds, out_insts)
+        };
+        let mut identities = self.quota_identities.lock().await.clone();
+        for (inst_id, cfg) in &visible_inst_cfgs {
+            if !identities.contains_key(inst_id) {
+                let acc = self.quota_identity(cfg).await;
+                identities.insert(inst_id.clone(), acc);
+            }
+        }
+        let catalog_versions = self
+            .catalog_store
+            .collect_non_stale_map(|cat| {
+                cat.agent_info["version"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+            .await;
+        let mut instance_goal_support: HashMap<String, bool> = self
+            .instance_command_catalogs
+            .lock()
+            .await
+            .iter()
+            .filter(|(inst, cmds)| {
+                if !cmds.has_usable_snapshot()
+                    || !cmds.matches_epoch(self.current_command_epoch(inst))
+                {
+                    return false;
+                }
+                match identities.get(*inst) {
+                    Some(identity) => {
+                        if identity.signed_out
+                            || !cmds.matches_account(Self::hash_account_scope(&identity.scope))
+                        {
+                            return false;
+                        }
+                    }
+                    None if cmds.account_scope_hash.is_some() => return false,
+                    None => {}
+                }
+                let expected_ver = catalog_versions.get(*inst).and_then(Option::as_deref);
+                cmds.matches_version(expected_ver)
+            })
+            .filter_map(|(inst, cmds)| cmds.supports_native_goal.map(|val| (inst.clone(), val)))
+            .collect();
+        let command_goal_support: HashMap<(String, String), bool> = {
+            let catalogs = self.command_catalogs.lock().await;
+            let meta = self.command_catalog_meta.lock().await;
+            catalogs
+                .iter()
+                .filter(|(key, cmds)| {
+                    if cmds.at.elapsed() >= CATALOG_TTL {
+                        return false;
+                    }
+                    let entry_meta = meta.get(*key);
+                    let scope_hash = match identities.get(&key.0) {
+                        Some(identity) => {
+                            if identity.signed_out {
+                                return false;
+                            }
+                            Some(Self::hash_account_scope(&identity.scope))
+                        }
+                        None if entry_meta.is_some_and(|m| m.account_scope_hash.is_some()) => {
+                            return false;
+                        }
+                        None => None,
+                    };
+                    let expected_ver = catalog_versions.get(&key.0).and_then(Option::as_deref);
+                    self.is_workspace_command_entry_trusted(
+                        &key.0,
+                        cmds,
+                        entry_meta,
+                        expected_ver,
+                        scope_hash,
+                        instance_goal_support.contains_key(&key.0),
+                    )
+                })
+                .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
+                .collect()
+        };
+        for (inst_id, cfg) in visible_inst_cfgs {
+            if instance_goal_support.contains_key(&inst_id) {
+                continue;
+            }
+            let Some(account) = identities.get(&inst_id) else {
+                continue;
+            };
+            if account.signed_out {
+                continue;
+            }
+            let scope_hash = Self::hash_account_scope(&account.scope);
+            let expected_ver_val = catalog_versions
+                .get(&inst_id)
+                .and_then(Option::as_deref)
+                .map(|v| json!(v));
+            let _ = &cfg;
+            if let Some(restored) = self
+                .restore_instance_commands_from_disk(
+                    &inst_id,
+                    expected_ver_val.as_ref(),
+                    Some(scope_hash),
+                )
+                .await
+                && let Some(supported) = restored.supports_native_goal
+            {
+                instance_goal_support.insert(inst_id, supported);
+            }
+        }
+        let mut workspace_goal_overrides: HashMap<(String, String), bool> = HashMap::new();
+        for (key, cfg, cwd_val) in unique_goal_check_cwds {
+            let overridden = self.workspace_has_custom_goal_skill(&cfg, &cwd_val).await;
+            workspace_goal_overrides.insert(key, overridden);
+        }
+        let signed_out_instances: HashSet<String> = identities
+            .iter()
+            .filter_map(|(inst, acc)| acc.signed_out.then(|| inst.clone()))
+            .collect();
+        SidebarGoalSupportMaps {
+            command_goal_support,
+            instance_goal_support,
+            workspace_goal_overrides,
+            signed_out_instances,
+        }
+    }
+}
+
 impl Antigravity {
     /// 记录实例配置解析或只读发现失败并写入 60s 退避冷却，避免侧栏热路径在实例不可用时反复触发环境探测。
     pub(crate) async fn record_discovery_error(&self, instance_id: &str, message: String) {
@@ -599,14 +772,30 @@ impl Antigravity {
         let configured_windows =
             crate::instance_settings::antigravity_context_window_map(&self.directory)
                 .unwrap_or_default();
-        let command_goal_support: HashMap<(String, String), bool> = self
-            .command_catalogs
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, cmds)| cmds.at.elapsed() < CATALOG_TTL)
-            .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
-            .collect();
+        // 复验 RF-2 / 第 3 轮 MUST-2：`merge_sidebar_instances_lightweight`（`include_occupancy == false`）供托盘未读角标轮询使用，
+        // 必须保持纯内存零磁盘/零 WSL Plan9 I/O；仅无阻塞读取内存已知 `signed_out` 集合防止托盘轻投影泄露已登出能力。
+        let SidebarGoalSupportMaps {
+            command_goal_support,
+            instance_goal_support,
+            workspace_goal_overrides,
+            signed_out_instances,
+        } = if include_occupancy {
+            self.collect_sidebar_goal_support_maps(enabled).await
+        } else {
+            let signed_out_instances = self
+                .quota_identities
+                .try_lock()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(inst, acc)| acc.signed_out.then(|| inst.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            SidebarGoalSupportMaps {
+                signed_out_instances,
+                ..SidebarGoalSupportMaps::default()
+            }
+        };
         let instance_fork_support: HashMap<String, bool> = {
             let mut map = self
                 .catalog_store
@@ -691,14 +880,35 @@ impl Antigravity {
                 Self::command_catalog_cwd_key(&c.config, &c.cwd),
             );
             let has_live_rt = matched_live_rt.is_some();
+            let has_goal_override = workspace_goal_overrides
+                .get(&cmd_key)
+                .copied()
+                .unwrap_or(false);
+            let resolved_goal_support = if has_goal_override {
+                Some(false)
+            } else {
+                command_goal_support
+                    .get(&cmd_key)
+                    .copied()
+                    .or_else(|| instance_goal_support.get(&inst_id).copied())
+            };
             let mut view = c.view_with_capabilities(
                 waiting.contains_key(&c.id),
                 &self.epoch,
                 configured_windows.get(&inst_id).copied(),
-                command_goal_support.get(&cmd_key).copied(),
+                resolved_goal_support,
                 instance_fork_support.get(&inst_id).copied(),
                 instance_fork_history_support.get(&inst_id).copied(),
                 instance_side_support.get(&inst_id).copied(),
+            );
+            // OPT-061（第 3 轮 MUST-2）：统一经单源目标能力裁决，确保实时目录 `Some(false)`、工作区自定义 `goal` 技能
+            // 以及已登出态一律压过会话历史落盘的 `c.supports_native_goal = Some(true)`，彻底消除侧栏同屏撕裂与登出泄露。
+            Self::apply_resolved_goal_capability_to_view(
+                &mut view,
+                c.supports_native_goal,
+                resolved_goal_support,
+                signed_out_instances.contains(&inst_id),
+                c.side_ephemeral() == Some(true),
             );
             let (native_settings, _, _) = build_antigravity_native_permission_settings(
                 c.permission_mode.as_deref(),
@@ -1156,47 +1366,386 @@ impl Antigravity {
             .await
     }
 
-    /// 仅需模型/能力目录（`!need_commands` 或 SWR 回退）时，复用同实例任意未过期命令缓存中的
-    /// `supports_native_goal` 构造空命令列表兜底快照。
-    async fn fallback_cached_commands_for_instance(&self, inst_id: &str) -> CachedCommands {
-        let fallback_goal = self
-            .command_catalogs
-            .lock()
+    /// 生成不可逆 64 位 FNV-1a 账号范围指纹（仅用于同实例换号隔离，绝不落盘明文邮箱）。
+    pub(super) fn hash_account_scope(scope: &str) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in scope.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// OPT-061（MUST-2 / 复验 #2）：单一真源检查目标工作区 `cwd` 是否存在有效自定义 `goal` 技能，
+    /// 1:1 对齐 `local_store/extensions.rs` 规则：扫描 `.gemini/skills`、`.agents/skills` 与 `.agent/skills`
+    /// （支持软链/Junction 目录、直接 `SKILL.md` / `stable/SKILL.md` / 最高 SemVer `<ver>/SKILL.md` 及 YAML frontmatter `name: goal`），
+    /// 并读取 `~/.gemini/config/skills.json` 与 `.agents/skills.json` 顶层 `exclude` 清单防误杀。
+    pub(super) fn workspace_has_custom_goal_skill_sync(
+        config: &EnvConfig,
+        cwd: &str,
+        gemini_root: Option<&Path>,
+    ) -> bool {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let host_dir = if config.is_local() {
+            PathBuf::from(trimmed)
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with(r"\\wsl.localhost\") || lower.starts_with(r"\\wsl$\") {
+                PathBuf::from(trimmed)
+            } else if trimmed.starts_with('/') {
+                match crate::preferences::wsl_path(&config.distribution, trimmed) {
+                    Ok(path) => path,
+                    Err(_) => return false,
+                }
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+        local_store::workspace_has_custom_goal_skill(&host_dir, gemini_root)
+    }
+
+    async fn workspace_has_custom_goal_skill(&self, config: &EnvConfig, cwd: &str) -> bool {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
+            return false;
+        }
+        let cache_key = (
+            config.instance_id(),
+            Self::command_catalog_cwd_key(config, trimmed),
+        );
+        let stale_cached = {
+            let guard = self
+                .workspace_goal_override_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(at, val)) = guard.get(&cache_key) {
+                if at.elapsed() < WORKSPACE_GOAL_OVERRIDE_CACHE_TTL {
+                    return val;
+                }
+                Some(val)
+            } else {
+                None
+            }
+        };
+        let gemini_root = self.resolve_gemini_root(config).await;
+        let cfg = config.clone();
+        let cwd_owned = trimmed.to_owned();
+        if config.is_local() {
+            let val = tokio::task::spawn_blocking(move || {
+                Self::workspace_has_custom_goal_skill_sync(&cfg, &cwd_owned, gemini_root.as_deref())
+            })
             .await
-            .iter()
-            .find(|((id, _), c)| id == inst_id && c.is_fresh() && c.supports_native_goal.is_some())
-            .and_then(|(_, c)| c.supports_native_goal);
-        CachedCommands {
-            at: Instant::now(),
-            commands: Vec::new(),
-            supports_native_goal: fallback_goal,
+            .unwrap_or(false);
+            self.workspace_goal_override_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, (Instant::now(), val));
+            return val;
+        }
+        // OPT-061（复验 RF-3）：Running WSL 下对 Plan9 工作区技能扫描施加 120ms 软等待，
+        // 避免慢 WSL 击穿 `detail_authorized` 首屏软预算；超时先返旧缓存/false 并在后台完成后静默校正。
+        let fallback_val = stale_cached.unwrap_or(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let weak = self.weak.clone();
+        let cache_key_bg = cache_key.clone();
+        tokio::spawn(async move {
+            let val = tokio::task::spawn_blocking(move || {
+                Self::workspace_has_custom_goal_skill_sync(&cfg, &cwd_owned, gemini_root.as_deref())
+            })
+            .await
+            .unwrap_or(false);
+            if let Some(svc) = weak.upgrade() {
+                svc.workspace_goal_override_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key_bg, (Instant::now(), val));
+                if tx.send(val).is_err() && val != fallback_val {
+                    svc.publish(json!({
+                        "method": "remote/sidebarChanged"
+                    }));
+                }
+            } else {
+                let _ = tx.send(val);
+            }
+        });
+        match tokio::time::timeout(WSL_GOAL_OVERRIDE_SOFT_BUDGET, rx).await {
+            Ok(Ok(val)) => val,
+            _ => fallback_val,
         }
     }
 
-    async fn try_cached_catalog(
+    /// OPT-061（H-4 / MUST-2 / 复验 #2）：将磁盘持久化记录中的实例级内置命令快照还原为内存 `InstanceCachedCommands`。
+    /// - 显式标脏记录（`record.stale == true`，如登出或 CLI 升级软失效）绝不允许复活旧命令；
+    /// - 严格按“且”要求 `commands` 非空且 `supports_native_goal.is_some()`；
+    /// - 按独立命令采集时间戳 `commands_remaining_fresh` 精确继承剩余新鲜期，杜绝仅更新模型时洗白过期命令。
+    fn persisted_commands_to_cached(
+        record: &crate::model_catalog_cache::PersistedModelCatalog,
+        command_epoch: u64,
+    ) -> Option<InstanceCachedCommands> {
+        if record.stale || !record.has_usable_commands() {
+            return None;
+        }
+        let remaining = record.commands_remaining_fresh(now_ms(), CATALOG_TTL);
+        let agent_version = record.agent_info["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        Some(InstanceCachedCommands {
+            commands: record.commands.clone(),
+            supports_native_goal: record.supports_native_goal,
+            fresh_until: Instant::now() + remaining,
+            agent_version,
+            account_scope_hash: record.account_scope_hash,
+            command_epoch,
+        })
+    }
+
+    /// OPT-061（H-4 / MUST-2 / 复验 F3）：从 L2 磁盘恢复实例模型目录的同时，经 `quota_identity(config)` 核对真实登录态
+    /// 与不可逆账号指纹，仅在未登出、账号一致且单调代次未变时同步按原始剩余新鲜期回填 `instance_command_catalogs`。
+    pub(super) async fn restore_catalog_from_disk(
+        &self,
+        config: &EnvConfig,
+    ) -> Option<(CachedCatalog, bool)> {
+        let inst_id = config.instance_id();
+        let start_epoch = self.catalog_store.epoch();
+        let start_cmd_epoch = self.current_command_epoch(&inst_id);
+        let mut restored_cmds: Option<InstanceCachedCommands> = None;
+        let restored = self
+            .catalog_store
+            .restore_from_disk(&inst_id, |record| {
+                restored_cmds = Self::persisted_commands_to_cached(&record, start_cmd_epoch);
+                CachedCatalog::from_persisted(record)
+            })
+            .await?;
+        if let Some(cmds) = restored_cmds {
+            let account = self.quota_identity(config).await;
+            let scope_hash = Self::hash_account_scope(&account.scope);
+            if !account.signed_out && cmds.matches_account(scope_hash) {
+                let mut inst_map = self.instance_command_catalogs.lock().await;
+                if self.catalog_store.epoch() == start_epoch
+                    && self.current_command_epoch(&inst_id) == start_cmd_epoch
+                {
+                    inst_map.entry(inst_id).or_insert(cmds);
+                }
+            }
+        }
+        Some(restored)
+    }
+
+    /// 当 L1 模型目录已由活跃宿主等路径回填但 `instance_command_catalogs` 尚空时，
+    /// 按 `epoch`、单调命令代次、未标脏、非空 `agent_info["version"]` 与账号指纹一致性从磁盘补读实例级内置命令快照。
+    pub(super) async fn restore_instance_commands_from_disk(
         &self,
         inst_id: &str,
-        cmd_cache_key: &(String, String),
-        need_commands: bool,
-    ) -> Option<(CachedCatalog, CachedCommands)> {
-        let cached = self.catalog_store.get_fresh(inst_id).await?;
-        if let Some(cmds) = self
-            .command_catalogs
+        expected_agent_version: Option<&Value>,
+        expected_account_scope_hash: Option<u64>,
+    ) -> Option<InstanceCachedCommands> {
+        let start_epoch = self.catalog_store.epoch();
+        let start_cmd_epoch = self.current_command_epoch(inst_id);
+        let record = crate::model_catalog_cache::load(&self.storage, inst_id, "antigravity")?;
+        if record.stale {
+            return None;
+        }
+        if let Some(expected_ver) = expected_agent_version {
+            let expected_str = expected_ver.as_str().filter(|v| !v.is_empty());
+            let record_str = record.agent_info["version"]
+                .as_str()
+                .filter(|v| !v.is_empty());
+            if expected_str.is_none() || expected_str != record_str {
+                return None;
+            }
+        }
+        let cmds = Self::persisted_commands_to_cached(&record, start_cmd_epoch)?;
+        if let Some(scope_hash) = expected_account_scope_hash
+            && !cmds.matches_account(scope_hash)
+        {
+            return None;
+        }
+        let signed_out = self
+            .quota_identities
             .lock()
             .await
-            .get(cmd_cache_key)
-            .filter(|c| c.is_fresh())
-            .cloned()
+            .get(inst_id)
+            .is_some_and(|id| id.signed_out);
+        if signed_out {
+            return None;
+        }
+        let mut inst_map = self.instance_command_catalogs.lock().await;
+        if self.catalog_store.epoch() != start_epoch
+            || self.current_command_epoch(inst_id) != start_cmd_epoch
         {
+            return None;
+        }
+        if let Some(existing) = inst_map.get(inst_id) {
+            return Some(existing.clone());
+        }
+        inst_map.insert(inst_id.to_owned(), cmds.clone());
+        Some(cmds)
+    }
+
+    /// 仅需模型/能力目录（`!need_commands` 或 SWR 回退）时：
+    /// - 已登出或缺少账号指纹（`account_scope_hash == None`）严禁读取任何命令快照；
+    /// - 优先命中目标工作区 `preferred_cwd_key` 的新鲜可信实时观测，再回退实例级快照（内存未命中时补读磁盘持久化实例快照），
+    ///   保证 `models_in` 过期 SWR 态与 `skills_in` / `cached_goal_support` / 侧栏 `list` 同屏一致，
+    ///   严禁跨目录借用同实例其他工作区的 `supports_native_goal`。
+    async fn fallback_cached_commands_for_instance(
+        &self,
+        config: &EnvConfig,
+        preferred_cwd_key: Option<&(String, String)>,
+        expected_version: Option<&str>,
+        account_scope_hash: Option<u64>,
+    ) -> CachedCommands {
+        let inst_id = config.instance_id();
+        let Some(scope_hash) = account_scope_hash else {
+            return CachedCommands {
+                at: Instant::now(),
+                commands: Vec::new(),
+                supports_native_goal: None,
+            };
+        };
+        let min_valid_epoch = self.current_command_epoch(&inst_id);
+        let mut inst_goal = self
+            .instance_command_catalogs
+            .lock()
+            .await
+            .get(&inst_id)
+            .filter(|c| {
+                c.has_usable_snapshot()
+                    && c.matches_epoch(min_valid_epoch)
+                    && c.matches_version(expected_version)
+                    && c.matches_account(scope_hash)
+            })
+            .and_then(|c| c.supports_native_goal);
+        if inst_goal.is_none() {
+            let expected_ver_val = expected_version.map(|v| Value::String(v.to_owned()));
+            inst_goal = self
+                .restore_instance_commands_from_disk(
+                    &inst_id,
+                    expected_ver_val.as_ref(),
+                    Some(scope_hash),
+                )
+                .await
+                .filter(|c| {
+                    c.has_usable_snapshot()
+                        && c.matches_epoch(min_valid_epoch)
+                        && c.matches_version(expected_version)
+                        && c.matches_account(scope_hash)
+                })
+                .and_then(|c| c.supports_native_goal);
+        }
+        let preferred_cwd_goal = if let Some(cwd_key) = preferred_cwd_key {
+            let catalogs = self.command_catalogs.lock().await;
+            let meta = self.command_catalog_meta.lock().await;
+            catalogs
+                .get(cwd_key)
+                .filter(|c| {
+                    c.is_fresh()
+                        && c.supports_native_goal.is_some()
+                        && self.is_workspace_command_entry_trusted(
+                            &inst_id,
+                            c,
+                            meta.get(cwd_key),
+                            expected_version,
+                            Some(scope_hash),
+                            inst_goal.is_some(),
+                        )
+                })
+                .and_then(|c| c.supports_native_goal)
+        } else {
+            None
+        };
+        CachedCommands {
+            at: Instant::now(),
+            commands: Vec::new(),
+            supports_native_goal: preferred_cwd_goal.or(inst_goal),
+        }
+    }
+
+    pub(super) async fn try_cached_catalog(
+        &self,
+        config: &EnvConfig,
+        cmd_cache_key: &(String, String),
+        need_commands: bool,
+        account_scope_hash: Option<u64>,
+    ) -> Option<(CachedCatalog, CachedCommands)> {
+        let inst_id = config.instance_id();
+        let cached = self.catalog_store.get_fresh(&inst_id).await?;
+        let Some(scope_hash) = account_scope_hash else {
+            if need_commands {
+                return None;
+            }
+            return Some((
+                cached,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands: Vec::new(),
+                    supports_native_goal: None,
+                },
+            ));
+        };
+        let expected_version = cached.agent_info["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let min_valid_epoch = self.current_command_epoch(&inst_id);
+        let fresh_inst_cmds = self
+            .instance_command_catalogs
+            .lock()
+            .await
+            .get(&inst_id)
+            .filter(|c| {
+                c.is_fresh()
+                    && c.has_usable_snapshot()
+                    && c.matches_epoch(min_valid_epoch)
+                    && c.matches_version(expected_version.as_deref())
+                    && c.matches_account(scope_hash)
+            })
+            .map(InstanceCachedCommands::to_cached_commands);
+        // OPT-061（MUST-2 / 复验 R-3）：校验工作区命令缓存时同步核对非空可用性、代次、账号指纹、CLI 版本与无元数据防护。
+        let cwd_hit = {
+            let catalogs = self.command_catalogs.lock().await;
+            let meta = self.command_catalog_meta.lock().await;
+            catalogs
+                .get(cmd_cache_key)
+                .filter(|c| {
+                    c.is_fresh()
+                        && (!need_commands || c.has_usable_snapshot())
+                        && self.is_workspace_command_entry_trusted(
+                            &inst_id,
+                            c,
+                            meta.get(cmd_cache_key),
+                            expected_version.as_deref(),
+                            Some(scope_hash),
+                            fresh_inst_cmds.is_some(),
+                        )
+                })
+                .cloned()
+        };
+        if let Some(cmds) = cwd_hit {
+            return Some((cached, cmds));
+        }
+        // OPT-061（H-4 / MUST-2）：内置斜杠命令仅取决于实例、CLI 版本与账号，跨工作区共享实例级新鲜完整命令快照。
+        if let Some(cmds) = fresh_inst_cmds {
             return Some((cached, cmds));
         }
         if !need_commands {
             // 用户要求提升设置页切换实例读取速度：仅需模型/能力目录（如设置页或额度视图，cwd 常为空）时，
             // 只要 `self.catalogs` 在 5 分钟有效期内就直接命中，不再因 `(inst_id, "")` 缺少斜杠命令缓存而穿透重起 ACP。
-            return Some((
-                cached,
-                self.fallback_cached_commands_for_instance(inst_id).await,
-            ));
+            let fallback = self
+                .fallback_cached_commands_for_instance(
+                    config,
+                    Some(cmd_cache_key),
+                    expected_version.as_deref(),
+                    Some(scope_hash),
+                )
+                .await;
+            return Some((cached, fallback));
         }
         None
     }
@@ -1236,29 +1785,38 @@ impl Antigravity {
         let inst_id = config.instance_id();
         let cwd_key = Self::command_catalog_cwd_key(config, cwd);
         let cmd_cache_key = (inst_id.clone(), cwd_key.clone());
+        let pre_account = self.quota_identity(config).await;
+        let pre_scope_hash =
+            (!pre_account.signed_out).then(|| Self::hash_account_scope(&pre_account.scope));
         if !force
+            && !(need_commands && pre_account.signed_out)
             && let Some(hit) = self
-                .try_cached_catalog(&inst_id, &cmd_cache_key, need_commands)
+                .try_cached_catalog(config, &cmd_cache_key, need_commands, pre_scope_hash)
                 .await
         {
             return Ok(hit);
         }
         let gate = self.lock(&format!("catalog:{inst_id}")).await;
         let guard = gate.lock_owned().await;
+        let account = self.quota_identity(config).await;
+        let account_scope_hash = Self::hash_account_scope(&account.scope);
+        let active_scope_hash = (!account.signed_out).then_some(account_scope_hash);
         if !force
+            && !(need_commands && account.signed_out)
             && let Some(hit) = self
-                .try_cached_catalog(&inst_id, &cmd_cache_key, need_commands)
+                .try_cached_catalog(config, &cmd_cache_key, need_commands, active_scope_hash)
                 .await
         {
             return Ok(hit);
         }
 
-        // 仅拉取实例模型目录（`!need_commands`）时固定工作目录为空（目标用户 Home），
-        // 避免历史会话的原项目目录已被删除导致整实例 WSL 模型探测失败。
-        let trimmed_cwd = if need_commands { cwd.trim() } else { "" };
-        let probe_cwd = if !trimmed_cwd.is_empty() {
-            trimmed_cwd.to_owned()
-        } else if config.is_local() {
+        if force {
+            // OPT-061（MUST-2）：显式强刷时立即清理该实例内存与磁盘旧命令缓存，防止未重探或超时后旧命令复活。
+            self.invalidate_instance_command_caches(&inst_id).await;
+        }
+        // OPT-061（MUST-2）：无论 `need_commands` 为何值，实例级目录探测一律固定在目标用户 Home 目录执行，
+        // 绝不把业务工作区 `cwd` 传入临时 `agy acp` 会话，彻底杜绝单工作区自定义 `goal`/技能污染全局实例快照。
+        let probe_cwd = if config.is_local() {
             directories::BaseDirs::new()
                 .map(|d| d.home_dir().to_string_lossy().into_owned())
                 .unwrap_or_else(|| ".".into())
@@ -1298,7 +1856,6 @@ impl Antigravity {
             linux_cwd.clone()
         };
 
-        let account = self.quota_identity(config).await;
         let in_login_watch = self.is_in_login_watch(&inst_id);
         // 终端登录等待期内采用 3 秒短冷却代替 60 秒长冷却，既不锁死登录后秒级复核，也防止窗口取消后并发狂刷 ACP。
         let auth_cooldown_ttl = if in_login_watch {
@@ -1318,6 +1875,50 @@ impl Antigravity {
             self.auth_failure_cooldowns.lock().await.remove(&inst_id);
         }
         let catalog_epoch = self.catalog_store.epoch();
+        let start_cmd_epoch = self.current_command_epoch(&inst_id);
+        // OPT-061（H-4）：当该实例在内存与磁盘均无匹配当前账号、未标脏且完整的内置命令快照时，即使本次以
+        // `need_commands == false`（如首次 `models_in`）进入，也在同一次 `session_new` 中一并等待
+        // `available_commands_update`（最多 1200ms，收到即提前结束）并落盘，消除 models 与 skills 双重探测排队。
+        let expected_version = self
+            .catalog_store
+            .get_any(&inst_id)
+            .await
+            .and_then(|(cat, _)| {
+                cat.agent_info["version"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
+        let has_usable_instance_commands = self
+            .instance_command_catalogs
+            .lock()
+            .await
+            .get(&inst_id)
+            .is_some_and(|c| {
+                c.is_fresh()
+                    && c.has_usable_snapshot()
+                    && c.matches_epoch(start_cmd_epoch)
+                    && c.matches_account(account_scope_hash)
+                    && c.matches_version(expected_version.as_deref())
+            })
+            || crate::model_catalog_cache::load(&self.storage, &inst_id, "antigravity")
+                .is_some_and(|record| {
+                    !record.stale
+                        && record.has_usable_commands()
+                        && !record
+                            .commands_remaining_fresh(now_ms(), CATALOG_TTL)
+                            .is_zero()
+                        && record
+                            .account_scope_hash
+                            .is_none_or(|h| h == account_scope_hash)
+                        && expected_version.as_deref().is_none_or(|expected| {
+                            record.agent_info["version"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                == Some(expected)
+                        })
+                });
+        let should_wait_commands = need_commands || !has_usable_instance_commands;
         let service = self.clone();
         let config_owned = config.clone();
         let known_email_owned = known_email.map(str::to_owned);
@@ -1326,6 +1927,9 @@ impl Antigravity {
         // 彻底避免磁盘残留空白会话并复用本次探测缓存。
         tokio::spawn(async move {
             let _guard = guard;
+            service
+                .catalog_probe_attempts
+                .fetch_add(1, Ordering::Relaxed);
             let (client, mut channels) =
                 AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, None, false, None)
                     .await?;
@@ -1352,7 +1956,7 @@ impl Antigravity {
                 }
                 let mut commands = Vec::new();
                 let mut supports_native_goal: Option<bool> = None;
-                let parsed_commands = if need_commands {
+                let parsed_commands = if should_wait_commands {
                     // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
                     // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
                     wait_for_available_commands(
@@ -1362,7 +1966,7 @@ impl Antigravity {
                     )
                     .await
                 } else {
-                    // 仅需模型/能力目录时不干等 1200ms 斜杠命令帧，仅非阻塞顺带吸收已到达的命令更新。
+                    // 仅需模型/能力目录且已有可用命令快照时不干等 1200ms 斜杠命令帧，仅非阻塞顺带吸收已到达的命令更新。
                     runtime_host::drain_available_commands_updates(&mut channels.updates, true)
                 };
                 if let Some((parsed, native_goal)) = parsed_commands {
@@ -1457,7 +2061,12 @@ impl Antigravity {
                     pair
                 }
                 Err(err) => {
-                    spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
+                    spawn_cleanup(
+                        client,
+                        temp_session_id,
+                        service.clone(),
+                        config_owned.clone(),
+                    );
                     return Err(err);
                 }
             };
@@ -1470,25 +2079,104 @@ impl Antigravity {
                     known_email_owned.as_deref(),
                 )
                 .await;
-            spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
+            spawn_cleanup(
+                client,
+                temp_session_id,
+                service.clone(),
+                config_owned.clone(),
+            );
             let probed_fork_support = catalog.supports_session_fork;
             let probed_fork_history_support = catalog.supports_fork_history();
             let probed_side_support = catalog.supports_side_threads;
-            // 通过统一 `catalog_store` 原子复核 `epoch` 并提交 L1+L2，随后在各派生能力锁内独立复核 `epoch` 防止覆盖软失效。
+            let probed_agent_version = catalog.agent_info["version"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            // OPT-061（MUST-2）：若本次探测观测到外部 CLI 版本变化，先清空旧版本内存与磁盘命令缓存。
+            let version_changed = {
+                let prev_cat_ver =
+                    service
+                        .catalog_store
+                        .get_any(&inst_id)
+                        .await
+                        .and_then(|(cat, _)| {
+                            cat.agent_info["version"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        });
+                let prev_cmd_ver = service
+                    .instance_command_catalogs
+                    .lock()
+                    .await
+                    .get(&inst_id)
+                    .and_then(|c| c.agent_version.clone());
+                probed_agent_version.as_deref().is_some_and(|new_ver| {
+                    prev_cat_ver.as_deref().is_some_and(|old| old != new_ver)
+                        || prev_cmd_ver.as_deref().is_some_and(|old| old != new_ver)
+                })
+            };
+            // OPT-061（MUST-2 / 复验 R-01）：写回前核对探测期间未发生非版本失效、登出或换号；
+            // 若并发仅发生了同一 `probed_agent_version` 的版本升级失效，则对齐最新代次放行新鲜命令落盘，不白丢新版本命令。
+            let latest_account = service.quota_identity(&config_owned).await;
+            let resolved_commit_epoch = (!latest_account.signed_out
+                && Self::hash_account_scope(&latest_account.scope) == account_scope_hash)
+                .then(|| {
+                    service.resolve_probe_command_commit_epoch(
+                        &inst_id,
+                        start_cmd_epoch,
+                        probed_agent_version.as_deref(),
+                    )
+                })
+                .flatten();
+            let allow_command_commit = resolved_commit_epoch.is_some();
+            let commit_cmd_epoch = if let Some(base_epoch) = resolved_commit_epoch {
+                if version_changed {
+                    if let Some(new_ver) = probed_agent_version.as_deref() {
+                        service
+                            .invalidate_instance_command_caches_for_version_upgrade(
+                                &inst_id, new_ver,
+                            )
+                            .await;
+                    } else {
+                        service.invalidate_instance_command_caches(&inst_id).await;
+                    }
+                    service.current_command_epoch(&inst_id)
+                } else {
+                    base_epoch
+                }
+            } else {
+                start_cmd_epoch
+            };
+            // 通过统一 `catalog_store` 原子复核 `epoch` 并提交 L1+L2（含纯净实例级内置命令快照），随后在各派生能力锁内独立复核 `epoch` 防止覆盖软失效。
             service
                 .catalog_store
                 .commit_fresh(&inst_id, catalog_epoch, catalog.clone(), |cat| {
-                    crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
-                        &inst_id,
-                        "antigravity",
-                        &cat.models,
-                        crate::model_catalog_cache::PersistedCatalogExtras {
-                            tier: cat.tier.clone(),
-                            agent_info: cat.agent_info.clone(),
-                            supports_session_fork: Some(cat.supports_session_fork),
-                            supports_side_threads: Some(cat.supports_side_threads),
-                        },
-                    )
+                    let record =
+                        crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                            &inst_id,
+                            "antigravity",
+                            &cat.models,
+                            crate::model_catalog_cache::PersistedCatalogExtras {
+                                tier: cat.tier.clone(),
+                                agent_info: cat.agent_info.clone(),
+                                supports_session_fork: Some(cat.supports_session_fork),
+                                supports_side_threads: Some(cat.supports_side_threads),
+                            },
+                        )?
+                        .with_account_scope_hash(Some(account_scope_hash));
+                    if allow_command_commit && cmds.has_usable_snapshot() {
+                        Some(record.with_commands(
+                            cmds.commands.clone(),
+                            cmds.supports_native_goal,
+                            Some(account_scope_hash),
+                        ))
+                    } else if !allow_command_commit || force || version_changed {
+                        // 在途失效/换号、force=true 强刷或 CLI 版本升级且本次命令帧超时：严禁继承旧盘 `prev.commands` 复活旧命令。
+                        Some(record.without_command_inheritance())
+                    } else {
+                        Some(record)
+                    }
                 })
                 .await;
             {
@@ -1509,12 +2197,24 @@ impl Antigravity {
                     side_map.insert(inst_id.clone(), probed_side_support);
                 }
             }
-            if need_commands || cmds.supports_native_goal.is_some() {
-                let mut cmd_map = service.command_catalogs.lock().await;
-                if service.catalog_store.epoch() == catalog_epoch {
-                    cmd_map.insert(cmd_cache_key, cmds.clone());
+            // OPT-061（MUST-2）：仅当本次未在探测期失效、未换号且拿到完整可用命令快照时才写入
+            // `instance_command_catalogs`；后台 SWR 1200ms 超时的空帧绝不写入 `command_catalogs` 遮蔽已有有效快照。
+            if allow_command_commit && cmds.has_usable_snapshot() {
+                let inst_cmds = InstanceCachedCommands::from_fresh(
+                    cmds.commands.clone(),
+                    cmds.supports_native_goal,
+                    probed_agent_version,
+                    Some(account_scope_hash),
+                    commit_cmd_epoch,
+                );
+                let mut inst_cmd_map = service.instance_command_catalogs.lock().await;
+                if service.catalog_store.epoch() == catalog_epoch
+                    && service.current_command_epoch(&inst_id) == commit_cmd_epoch
+                {
+                    inst_cmd_map.insert(inst_id.clone(), inst_cmds);
                 }
             }
+            let _ = cmd_cache_key;
             // 同步更新同实例已加载会话的内存能力标记，避免手动升级 CLI 后旧落盘的 Some(false) 继续压制分支或侧边入口。
             {
                 let mut saved = service.saved.lock().await;
@@ -1535,16 +2235,86 @@ impl Antigravity {
     }
 
     pub(super) async fn cached_goal_support(&self, config: &EnvConfig, cwd: &str) -> Option<bool> {
-        let key = (
-            config.instance_id(),
-            Self::command_catalog_cwd_key(config, cwd),
-        );
-        self.command_catalogs
+        self.cached_goal_support_with_auth(config, cwd).await.0
+    }
+
+    /// 返回 `(实时目标能力快照, 实例当前是否已登出)`，供 `detail_authorized`、`native_goal_supported`、
+    /// `sides.rs` 与 `turn_dispatch.rs` 配合 `resolve_effective_goal_support` 一次完成单源裁决。
+    pub(super) async fn cached_goal_support_with_auth(
+        &self,
+        config: &EnvConfig,
+        cwd: &str,
+    ) -> (Option<bool>, bool) {
+        let inst_id = config.instance_id();
+        let account = self.quota_identity(config).await;
+        if account.signed_out {
+            return (None, true);
+        }
+        // OPT-061（MUST-2）：单一真源工作区自定义 `goal` 技能遮蔽检查永远优先于全局/缓存能力。
+        if self.workspace_has_custom_goal_skill(config, cwd).await {
+            return (Some(false), false);
+        }
+        let scope_hash = Self::hash_account_scope(&account.scope);
+        let expected_version = self
+            .catalog_store
+            .get_any(&inst_id)
+            .await
+            .and_then(|(cat, _)| {
+                cat.agent_info["version"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
+        let min_valid_epoch = self.current_command_epoch(&inst_id);
+        let inst_goal_val = self
+            .instance_command_catalogs
             .lock()
             .await
-            .get(&key)
-            .filter(|c| c.at.elapsed() < CATALOG_TTL)
-            .and_then(|c| c.supports_native_goal)
+            .get(&inst_id)
+            .filter(|c| {
+                c.has_usable_snapshot()
+                    && c.matches_epoch(min_valid_epoch)
+                    && c.matches_account(scope_hash)
+                    && c.matches_version(expected_version.as_deref())
+            })
+            .and_then(|c| c.supports_native_goal);
+        let key = (inst_id.clone(), Self::command_catalog_cwd_key(config, cwd));
+        {
+            let catalogs = self.command_catalogs.lock().await;
+            let meta = self.command_catalog_meta.lock().await;
+            if let Some(val) = catalogs
+                .get(&key)
+                .filter(|c| {
+                    c.at.elapsed() < CATALOG_TTL
+                        && self.is_workspace_command_entry_trusted(
+                            &inst_id,
+                            c,
+                            meta.get(&key),
+                            expected_version.as_deref(),
+                            Some(scope_hash),
+                            inst_goal_val.is_some(),
+                        )
+                })
+                .and_then(|c| c.supports_native_goal)
+            {
+                return (Some(val), false);
+            }
+        }
+        // OPT-061（H-4 / MUST-2）：工作区未单独覆盖时回退实例级有效快照（不因自然过 5 分钟 TTL 返回 None，
+        // 若 L1 尚空则顺手尝试从磁盘恢复未标脏有效快照），确保与 `/api/read/skills` SWR 同屏能力完全一致。
+        if let Some(val) = inst_goal_val {
+            return (Some(val), false);
+        }
+        let expected_ver_val = expected_version.as_deref().map(|v| json!(v));
+        let disk_val = self
+            .restore_instance_commands_from_disk(
+                &inst_id,
+                expected_ver_val.as_ref(),
+                Some(scope_hash),
+            )
+            .await
+            .and_then(|c| c.supports_native_goal);
+        (disk_val, false)
     }
 
     pub(super) async fn cached_fork_support(&self, config: &EnvConfig) -> Option<bool> {
@@ -1655,18 +2425,19 @@ impl Antigravity {
     }
 
     /// 判定目标实例在指定工作区 `cwd` 下是否确认支持原生 `/goal`：
-    /// 优先使用当前会话 ACP 上报，其次读 `(instance_id, cwd)` 命令缓存，必要时触发一次探测。
+    /// 经单源 `resolve_effective_goal_support` 裁决：已登出必为 `false`，工作区自定义 `goal` 技能与实时目录观测永远优先于历史落盘 `conv_support`，
+    /// 仅未登出且缓存与历史均未知时触发一次目录探测。
     pub(super) async fn native_goal_supported(
         self: &Arc<Self>,
         config: &EnvConfig,
         cwd: &str,
         conv_support: Option<bool>,
     ) -> bool {
-        if let Some(known) = conv_support {
-            return known;
-        }
-        if let Some(cached) = self.cached_goal_support(config, cwd).await {
-            return cached;
+        let (catalog_goal, signed_out) = self.cached_goal_support_with_auth(config, cwd).await;
+        if let Some(effective) =
+            Self::resolve_effective_goal_support(conv_support, catalog_goal, signed_out)
+        {
+            return effective;
         }
         self.probe_catalog(config, cwd, false)
             .await
@@ -1701,18 +2472,20 @@ impl Antigravity {
         let inst_id = config.instance_id();
         let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
         let (catalog, cmds) = if !force {
+            let account = self.quota_identity(&config).await;
+            let scope_hash =
+                (!account.signed_out).then(|| Self::hash_account_scope(&account.scope));
             if let Some(hit) = self
-                .try_cached_catalog(&inst_id, &cmd_cache_key, false)
+                .try_cached_catalog(&config, &cmd_cache_key, false, scope_hash)
                 .await
             {
                 hit
             } else {
-                // 三层 SWR：经统一 `catalog_store` 先查 L1 过期/软失效条目，再查 L2 持久化盘回退（内部带 epoch 线性化）。
+                // 三层 SWR：经统一 `catalog_store` 先查 L1 过期/软失效条目，再查 L2 持久化盘回退（内部带 epoch 线性化并同步回填实例级命令目录）。
                 let stale_or_disk = match self.catalog_store.get_any(&inst_id).await {
                     Some((cat, fresh)) => Some((cat, !fresh)),
                     None => self
-                        .catalog_store
-                        .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
+                        .restore_catalog_from_disk(&config)
                         .await
                         .map(|(cat, fresh)| (cat, !fresh)),
                 };
@@ -1720,27 +2493,42 @@ impl Antigravity {
                     if needs_refresh {
                         self.refresh_models_in_background(&config);
                     }
-                    (
-                        cat,
-                        self.fallback_cached_commands_for_instance(&inst_id).await,
-                    )
+                    let expected_ver = cat.agent_info["version"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                    let fallback = self
+                        .fallback_cached_commands_for_instance(
+                            &config,
+                            Some(&cmd_cache_key),
+                            expected_ver.as_deref(),
+                            scope_hash,
+                        )
+                        .await;
+                    (cat, fallback)
                 } else {
                     self.probe_catalog_with_options(&config, cwd, false, false)
                         .await?
                 }
             }
         } else {
+            self.invalidate_instance_command_caches(&inst_id).await;
             self.probe_catalog_with_options(&config, cwd, true, false)
                 .await?
         };
         let supports_fork_history = catalog.supports_fork_history();
+        let effective_goal = if self.workspace_has_custom_goal_skill(&config, cwd).await {
+            Some(false)
+        } else {
+            cmds.supports_native_goal
+        };
         let mut decorated = crate::instance_settings::decorate_model_visibility(
             &self.directory,
             &inst_id,
             catalog.models,
         )?;
         decorated["nativeCapabilities"] = json!({
-            "goal": cmds.supports_native_goal,
+            "goal": effective_goal,
             "compact": true,
             "fork": catalog.supports_session_fork,
             "forkHistory": supports_fork_history,
@@ -1762,28 +2550,25 @@ impl Antigravity {
         self.models_in(c.config, &c.cwd, force).await
     }
 
-    /// 后台 SWR 刷新指定 `(instance_id, cwd)` 的 Antigravity 命令/Skill 目录，
-    /// 通过 `skills_refresh_inflight` RAII 单飞去重，避免多端并发触发重复冷启 `agy acp`。
-    fn refresh_skills_in_background(self: &Arc<Self>, config: &EnvConfig, cwd: &str) {
+    /// OPT-061（H-4）：后台按 `instance_id` 单飞 SWR 刷新 Antigravity 实例级内置命令/模型目录，
+    /// 固定在目标 Home 目录探测，避免切项目或服务重启后多端并发重复冷启 `agy acp`。
+    fn refresh_skills_in_background(self: &Arc<Self>, config: &EnvConfig) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let key = (
-            config.instance_id(),
-            Self::command_catalog_cwd_key(config, cwd),
-        );
+        let inst_id = config.instance_id();
         {
             let mut inflight = self
                 .skills_refresh_inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !inflight.insert(key.clone()) {
+            if !inflight.insert(inst_id.clone()) {
                 return;
             }
         }
         struct InflightGuard {
             service: Arc<Antigravity>,
-            key: (String, String),
+            key: String,
         }
         impl Drop for InflightGuard {
             fn drop(&mut self) {
@@ -1796,15 +2581,14 @@ impl Antigravity {
         }
         let guard = InflightGuard {
             service: self.clone(),
-            key,
+            key: inst_id,
         };
         let service = self.clone();
         let cfg = config.clone();
-        let cwd_owned = cwd.to_owned();
         runtime.spawn(async move {
             let _guard = guard;
             let _ = service
-                .probe_catalog_with_options(&cfg, &cwd_owned, false, true)
+                .probe_catalog_with_options(&cfg, "", false, true)
                 .await;
         });
     }
@@ -1818,58 +2602,148 @@ impl Antigravity {
         let inst_id = config.instance_id();
         let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
         let (catalog, cmds) = if !force {
-            if let Some(hit) = self
-                .try_cached_catalog(&inst_id, &cmd_cache_key, true)
+            let account = self.quota_identity(&config).await;
+            let scope_hash = Self::hash_account_scope(&account.scope);
+            if account.signed_out {
+                // OPT-061（H-4）：已登出实例绝不从内存或磁盘复活旧账号内置命令快照，走正常探测/鉴权冷却路径。
+                self.probe_catalog(&config, cwd, false).await?
+            } else if let Some(hit) = self
+                .try_cached_catalog(&config, &cmd_cache_key, true, Some(scope_hash))
                 .await
             {
                 hit
             } else {
-                // SWR 回退：命令缓存超过 5 分钟 TTL 但已有可用快照时，立即返回快照+实时本地 Skill，
-                // 并在后台单飞刷新 ACP 命令目录，避免每次手机重连都同步阻塞 4~5s 等临时 ACP 会话。
-                let stale_cmds = self
-                    .command_catalogs
+                // OPT-061（H-4 / MUST-2）：三层 SWR（L1 过期 -> L2 未标脏磁盘恢复）；
+                // 仅复用同账号、同 CLI 版本、未显式作废且完整（commands 非空 && supports_native_goal.is_some()）的内置命令快照，
+                // 工作区级实时观测覆盖优先于实例级共享快照；自然过 TTL 时毫秒级返回并按 `instance_id` 后台单飞刷新。
+                let catalog_entry = match self.catalog_store.get_any(&inst_id).await {
+                    Some(hit) => Some(hit),
+                    None => self.restore_catalog_from_disk(&config).await,
+                };
+                let expected_version = catalog_entry.as_ref().and_then(|(cat, _)| {
+                    cat.agent_info["version"].as_str().filter(|v| !v.is_empty())
+                });
+                let min_valid_epoch = self.current_command_epoch(&inst_id);
+                let mem_inst_cmds = self
+                    .instance_command_catalogs
                     .lock()
                     .await
-                    .get(&cmd_cache_key)
-                    .filter(|c| c.has_usable_snapshot())
+                    .get(&inst_id)
+                    .filter(|c| {
+                        c.has_usable_snapshot()
+                            && c.matches_epoch(min_valid_epoch)
+                            && c.matches_account(scope_hash)
+                            && c.matches_version(expected_version)
+                    })
                     .cloned();
-                let stale_catalog = if stale_cmds.is_some() {
-                    match self.catalog_store.get_any(&inst_id).await {
-                        Some((cat, _)) => Some(cat),
-                        None => self
-                            .catalog_store
-                            .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
-                            .await
-                            .map(|(cat, _)| cat),
-                    }
-                } else {
-                    None
+                let cwd_cmds = {
+                    let catalogs = self.command_catalogs.lock().await;
+                    let meta = self.command_catalog_meta.lock().await;
+                    catalogs
+                        .get(&cmd_cache_key)
+                        .filter(|c| {
+                            c.has_usable_snapshot()
+                                && self.is_workspace_command_entry_trusted(
+                                    &inst_id,
+                                    c,
+                                    meta.get(&cmd_cache_key),
+                                    expected_version,
+                                    Some(scope_hash),
+                                    mem_inst_cmds.is_some(),
+                                )
+                        })
+                        .cloned()
                 };
-                if let (Some(cat), Some(cmds)) = (stale_catalog, stale_cmds) {
-                    self.refresh_skills_in_background(&config, cwd);
+                let (usable_cmds, cmds_fresh) = if let Some(cmds) = cwd_cmds {
+                    let fresh = cmds.is_fresh();
+                    (Some(cmds), fresh)
+                } else {
+                    let inst_cmds = match mem_inst_cmds {
+                        Some(cmds) => Some(cmds),
+                        None => match catalog_entry {
+                            Some((ref cat, _)) => {
+                                self.restore_instance_commands_from_disk(
+                                    &inst_id,
+                                    Some(&cat.agent_info["version"]),
+                                    Some(scope_hash),
+                                )
+                                .await
+                            }
+                            None => None,
+                        },
+                    };
+                    match inst_cmds {
+                        Some(cmds) => {
+                            let fresh = cmds.is_fresh();
+                            (Some(cmds.to_cached_commands()), fresh)
+                        }
+                        None => (None, false),
+                    }
+                };
+                if let (Some((cat, cat_fresh)), Some(cmds)) = (catalog_entry, usable_cmds) {
+                    if !cat_fresh || !cmds_fresh {
+                        self.refresh_skills_in_background(&config);
+                    }
                     (cat, cmds)
                 } else {
                     self.probe_catalog(&config, cwd, false).await?
                 }
             }
         } else {
+            self.invalidate_instance_command_caches(&inst_id).await;
             self.probe_catalog(&config, cwd, true).await?
         };
         let gemini_root = self.resolve_gemini_root(&config).await;
         let trimmed_cwd = cwd.trim();
         let workspace_path = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
-        let local_skills = if let Some(root) = gemini_root {
-            let user_home = root.parent().map(Path::to_path_buf);
-            let ws = workspace_path.clone();
-            tokio::task::spawn_blocking(move || {
-                local_store::scan_slash_skills(&root, user_home.as_deref(), ws.as_deref())
+        let wsl_running_or_local =
+            config.is_local() || self.is_wsl_running(&config.distribution).await;
+        let (local_skills, has_local_goal_override) = if wsl_running_or_local {
+            let cfg_scan = config.clone();
+            let cwd_scan = trimmed_cwd.to_owned();
+            let root_for_scan = gemini_root.clone();
+            let ws_for_scan = workspace_path.clone();
+            let (skills, overridden) = tokio::task::spawn_blocking(move || {
+                let skills = if let Some(ref root) = root_for_scan {
+                    let user_home = root.parent().map(Path::to_path_buf);
+                    local_store::scan_slash_skills(
+                        root,
+                        user_home.as_deref(),
+                        ws_for_scan.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                // OPT-061（第 3 轮 MUST-2）：与同一次 `local_skills` 直扫盘同步计算 `has_local_goal_override`
+                // 并刷新短 TTL 缓存，杜绝同一次 `/api/read/skills` 响应内 2s 缓存自相矛盾。
+                let overridden = if cwd_scan.is_empty() {
+                    false
+                } else {
+                    Self::workspace_has_custom_goal_skill_sync(
+                        &cfg_scan,
+                        &cwd_scan,
+                        root_for_scan.as_deref(),
+                    )
+                };
+                (skills, overridden)
             })
             .await
-            .unwrap_or_default()
+            .unwrap_or((Vec::new(), false));
+            if !trimmed_cwd.is_empty() {
+                self.workspace_goal_override_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cmd_cache_key.clone(), (Instant::now(), overridden));
+            }
+            (skills, overridden)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
-        let supports_native_goal = cmds.supports_native_goal;
+        let supports_native_goal = if has_local_goal_override {
+            Some(false)
+        } else {
+            cmds.supports_native_goal
+        };
         let mut seen = std::collections::BTreeSet::new();
         let mut merged = Vec::new();
         for item in cmds.commands.into_iter().chain(local_skills) {
@@ -1897,6 +2771,285 @@ impl Antigravity {
         }))
     }
 
+    fn lookup_cold_account_usage_cache(
+        &self,
+        id: &str,
+        key: &super::AgyColdAccountUsageKey,
+    ) -> Option<Option<Value>> {
+        self.cold_account_usage_metrics_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .filter(|(cached_key, _)| cached_key == key)
+            .map(|(_, metrics)| metrics.clone())
+    }
+
+    fn store_cold_account_usage_cache(
+        &self,
+        id: &str,
+        key: super::AgyColdAccountUsageKey,
+        metrics: Option<Value>,
+    ) {
+        let mut cache = self
+            .cold_account_usage_metrics_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 2048 && !cache.contains_key(id) {
+            // 复验 #8：超上限时仅按较旧更新时间淘汰 512 项而非清空全表，防止 >2048 会话实例触发全量重读雪崩。
+            let mut by_age: Vec<(u64, String)> = cache
+                .iter()
+                .map(|(k, (entry_key, _))| (entry_key.updated_at, k.clone()))
+                .collect();
+            by_age.sort_by_key(|(updated, _)| *updated);
+            for (_, old_id) in by_age.into_iter().take(512) {
+                cache.remove(&old_id);
+            }
+        }
+        cache.insert(id.to_owned(), (key, metrics));
+    }
+
+    /// 计算全冷会话实例级 `account_usage` 确定性聚合指纹，仅覆盖未驻留内存的冷会话集合；
+    /// 任一会话增删、内容代次、更新时间、模型、上下文窗口或 `token_usage` 变动均会改变指纹。
+    fn compute_cold_account_usage_fingerprint<'a>(
+        configured_window: Option<u64>,
+        entries: impl IntoIterator<Item = (&'a str, &'a super::AgyColdAccountUsageKey)>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        configured_window.hash(&mut hasher);
+        for (id, key) in entries {
+            id.hash(&mut hasher);
+            key.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// OPT-060（H-3）：零冷读计算实例级 ACP Token 统计。
+    /// - 严禁对未加载会话调用 `c.turns.iter()` / `c.turns.is_empty()`；
+    /// - 已驻留内存的热会话直接基于 `loaded_arc()` 计算；
+    /// - 未驻留冷会话先查专属 `cold_account_usage_metrics_cache`（与含本地转录的 `cold_session_metrics_cache` 隔离），
+    ///   未命中时仅经 `load_cold_working_turns`（`load_session_turns_unhydrated`，物理 0 次触碰 `session_item_outputs`、
+    ///   0 次写入 `TurnSlot`）算完轻量指标后立即丢弃临时轮次并写入缓存；
+    /// - 全冷会话且指纹一致时 O(1) 复用 `account_usage_token_stats_cache`。
+    async fn compute_instance_account_usage_tokens(
+        &self,
+        inst_id: &str,
+        configured_window: Option<u64>,
+    ) -> Value {
+        struct SessionUsageWork {
+            id: String,
+            loaded: Option<crate::turn_cache::SharedTurnVec>,
+            updated_at: u64,
+            model: String,
+            token_usage: Value,
+            cold_key: super::AgyColdAccountUsageKey,
+        }
+        let mut items: Vec<SessionUsageWork> = {
+            let saved = self.saved.read_snapshot();
+            saved
+                .conversations
+                .values()
+                .filter(|c| !c.deleted && c.config.instance_id() == inst_id)
+                .map(|c| {
+                    let content_generation = self.session_store.expected_content_generation(&c.id);
+                    let token_usage_sig = serde_json::to_string(&c.token_usage).unwrap_or_default();
+                    SessionUsageWork {
+                        id: c.id.clone(),
+                        loaded: c.turns.loaded_arc(),
+                        updated_at: c.updated_at,
+                        model: c.model.clone(),
+                        token_usage: c.token_usage.clone(),
+                        cold_key: super::AgyColdAccountUsageKey {
+                            content_generation,
+                            updated_at: c.updated_at,
+                            model: c.model.clone(),
+                            configured_context_window: configured_window,
+                            token_usage_sig,
+                        },
+                    }
+                })
+                .collect()
+        };
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let all_cold = items.iter().all(|it| it.loaded.is_none());
+        let start_fp = all_cold.then(|| {
+            Self::compute_cold_account_usage_fingerprint(
+                configured_window,
+                items.iter().map(|it| (it.id.as_str(), &it.cold_key)),
+            )
+        });
+        if let Some(fp) = start_fp
+            && let Some(cached) = self
+                .account_usage_token_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(inst_id)
+                .filter(|(cached_fp, _)| *cached_fp == fp)
+                .map(|(_, stats)| stats.clone())
+        {
+            return cached;
+        }
+
+        let mut per_session = BTreeMap::new();
+        let mut all_cold_storable = all_cold;
+        for item in &items {
+            if let Some(loaded) = &item.loaded {
+                // 实例级累计统计跳过 `_agyInheritedHistory` 继承前缀，避免源会话历史 Token 在每个分支会话中被重复累计；
+                // 尚未产生自有新轮次的分支会话（全部轮次均为继承历史）直接跳过，避免 `Value::Null` 污染整个实例的 `totalIncomplete`。
+                let own_turns: Vec<&Value> = loaded
+                    .iter()
+                    .map(Arc::as_ref)
+                    .filter(|t| !is_inherited_turn(t))
+                    .collect();
+                if own_turns.is_empty() && !loaded.is_empty() {
+                    continue;
+                }
+                let effective_usage = projection::apply_configured_context_window(
+                    &item.token_usage,
+                    &item.model,
+                    configured_window,
+                );
+                let metrics = projection::compute_session_metrics(
+                    &own_turns,
+                    &effective_usage,
+                    &item.model,
+                    now_ms(),
+                );
+                per_session.insert(item.id.clone(), metrics);
+                continue;
+            }
+
+            if let Some(cached_opt) = self.lookup_cold_account_usage_cache(&item.id, &item.cold_key)
+            {
+                if let Some(metrics) = cached_opt {
+                    per_session.insert(item.id.clone(), metrics);
+                }
+                continue;
+            }
+
+            let (working_turns, cacheable) = self.load_cold_working_turns(&item.id).await;
+            if !cacheable
+                && working_turns.is_empty()
+                && self
+                    .saved
+                    .read_snapshot()
+                    .conversations
+                    .get(&item.id)
+                    .is_none_or(|c| c.deleted)
+            {
+                all_cold_storable = false;
+                continue;
+            }
+            let computed = {
+                let own_turns: Vec<&Value> = working_turns
+                    .iter()
+                    .map(Arc::as_ref)
+                    .filter(|t| !is_inherited_turn(t))
+                    .collect();
+                if own_turns.is_empty() && !working_turns.is_empty() {
+                    None
+                } else {
+                    let effective_usage = projection::apply_configured_context_window(
+                        &item.token_usage,
+                        &item.model,
+                        configured_window,
+                    );
+                    Some(projection::compute_session_metrics(
+                        &own_turns,
+                        &effective_usage,
+                        &item.model,
+                        now_ms(),
+                    ))
+                }
+            };
+            drop(working_turns);
+
+            let storable = cacheable
+                && self
+                    .saved
+                    .read_snapshot()
+                    .conversations
+                    .get(&item.id)
+                    .is_some_and(|cur| {
+                        !cur.deleted
+                            && cur.turns.loaded_arc().is_none()
+                            && !cur.active()
+                            && !cur.compacting()
+                            && cur.updated_at == item.updated_at
+                            && cur.model == item.model
+                            && cur.token_usage == item.token_usage
+                    })
+                && self.session_store.expected_content_generation(&item.id)
+                    == item.cold_key.content_generation
+                && self.configured_context_window(inst_id) == configured_window;
+            if storable {
+                self.store_cold_account_usage_cache(
+                    &item.id,
+                    item.cold_key.clone(),
+                    computed.clone(),
+                );
+            } else {
+                all_cold_storable = false;
+            }
+            if let Some(metrics) = computed {
+                per_session.insert(item.id.clone(), metrics);
+            }
+        }
+
+        let token_stats = projection::aggregate_instance_acp_tokens(&per_session);
+        if let Some(fp) = start_fp.filter(|_| all_cold_storable) {
+            let current_matches = {
+                let saved = self.saved.read_snapshot();
+                let mut current_keys: Vec<(String, super::AgyColdAccountUsageKey)> = Vec::new();
+                let mut still_all_cold = true;
+                for c in saved
+                    .conversations
+                    .values()
+                    .filter(|c| !c.deleted && c.config.instance_id() == inst_id)
+                {
+                    if c.turns.loaded_arc().is_some() || c.active() || c.compacting() {
+                        still_all_cold = false;
+                        break;
+                    }
+                    current_keys.push((
+                        c.id.clone(),
+                        super::AgyColdAccountUsageKey {
+                            content_generation: self
+                                .session_store
+                                .expected_content_generation(&c.id),
+                            updated_at: c.updated_at,
+                            model: c.model.clone(),
+                            configured_context_window: configured_window,
+                            token_usage_sig: serde_json::to_string(&c.token_usage)
+                                .unwrap_or_default(),
+                        },
+                    ));
+                }
+                if still_all_cold && self.configured_context_window(inst_id) == configured_window {
+                    current_keys.sort_by(|a, b| a.0.cmp(&b.0));
+                    Self::compute_cold_account_usage_fingerprint(
+                        configured_window,
+                        current_keys.iter().map(|(id, k)| (id.as_str(), k)),
+                    ) == fp
+                } else {
+                    false
+                }
+            };
+            if current_matches {
+                let mut cache = self
+                    .account_usage_token_stats_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 64 && !cache.contains_key(inst_id) {
+                    cache.clear();
+                }
+                cache.insert(inst_id.to_owned(), (fp, token_stats.clone()));
+            }
+        }
+        token_stats
+    }
+
     /// 严格通过 ACP 获取 Antigravity 实例的官方订阅等级、CLI 版本、认证状态与 ACP 会话 Token 统计。
     ///
     /// 重要约束：官方 `agy acp` 协议不提供 5h/7d 剩余额度百分比、重置时间及 Google 账号邮箱，
@@ -1910,46 +3063,29 @@ impl Antigravity {
         let inst_id = config.instance_id();
         let inst_label = crate::instances::label("antigravity", &config.distribution, &config.user);
 
-        // 聚合该实例所有会话通过 ACP usage_update / PromptResponse 采集的真实 Token 统计。
-        let configured_window = self.configured_context_window(&inst_id);
-        let token_stats = {
-            let saved = self.saved.read_snapshot();
-            let mut per_session = BTreeMap::new();
-            for c in saved
-                .conversations
-                .values()
-                .filter(|c| !c.deleted && c.config.instance_id() == inst_id)
-            {
-                let effective_usage = projection::apply_configured_context_window(
-                    &c.token_usage,
-                    &c.model,
-                    configured_window,
-                );
-                // 实例级累计统计跳过 `_agyInheritedHistory` 继承前缀，避免源会话历史 Token 在每个分支会话中被重复累计；
-                // 尚未产生自有新轮次的分支会话（全部轮次均为继承历史）直接跳过，避免 `Value::Null` 污染整个实例的 `totalIncomplete`。
-                let own_turns: Vec<Value> = c
-                    .turns
-                    .iter()
-                    .filter(|t| !is_inherited_turn(t))
-                    .cloned()
-                    .collect();
-                if own_turns.is_empty() && !c.turns.is_empty() {
-                    continue;
-                }
-                let metrics = projection::compute_session_metrics(
-                    &own_turns,
-                    &effective_usage,
-                    &c.model,
-                    now_ms(),
-                );
-                per_session.insert(c.id.clone(), metrics);
-            }
-            projection::aggregate_instance_acp_tokens(&per_session)
-        };
+        let cached_usage = self
+            .usage_cache
+            .lock()
+            .await
+            .get(&inst_id)
+            .filter(|entry| entry.at.elapsed() < USAGE_TTL)
+            .cloned();
+        if cached_usage.is_none() && !allow_probe {
+            return Ok(json!({
+                "ok": true,
+                "backend": "antigravity",
+                "instanceId": inst_id,
+                "usage": Value::Null,
+            }));
+        }
 
-        if let Some(cached) = self.usage_cache.lock().await.get(&inst_id).cloned()
-            && cached.at.elapsed() < USAGE_TTL
-        {
+        // 聚合该实例所有会话通过 ACP usage_update / PromptResponse 采集的真实 Token 统计（OPT-060：冷会话零解压零水合）。
+        let configured_window = self.configured_context_window(&inst_id);
+        let token_stats = self
+            .compute_instance_account_usage_tokens(&inst_id, configured_window)
+            .await;
+
+        if let Some(cached) = cached_usage {
             let mut response = cached.response;
             response["usage"]["sessionTokens"] = json!({
                 "sessionCount": token_stats["sessions"],
@@ -1961,15 +3097,6 @@ impl Antigravity {
             });
             response["usage"]["acpSessionTokens"] = token_stats;
             return Ok(response);
-        }
-
-        if !allow_probe {
-            return Ok(json!({
-                "ok": true,
-                "backend": "antigravity",
-                "instanceId": inst_id,
-                "usage": Value::Null,
-            }));
         }
 
         let probe_result = self

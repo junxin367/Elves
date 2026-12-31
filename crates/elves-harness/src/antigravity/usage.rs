@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -48,6 +49,8 @@ const TIER_CHANGE_REPROBE_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 /// 触发 ConPTY TUI 兜底的独立冷却周期（5 分钟），严禁随 15s 失败重试高频拉起 ConPTY TUI。
 const CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// OPT-060：7 天本地转录单文件增量解析缓存严格 LRU 上限（仅存轻量步骤摘要，严禁存原始 JSON 行）。
+const TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY: usize = 1_024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
 const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
@@ -854,6 +857,8 @@ impl Antigravity {
         self.local_quota_cache.lock().await.remove(&instance);
         self.converge_quota_identity_signed_out(config).await;
         self.catalog_store.soft_invalidate(&instance, || {}).await;
+        // OPT-061（H-4 / MUST-2）：登出时经统一失效入口清理内存与磁盘命令快照，防止旧账号命令从磁盘复活。
+        self.invalidate_instance_command_caches(&instance).await;
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller
                 .engines
@@ -4022,11 +4027,546 @@ fn scan_local_transcript_windows(
     scan_local_transcript_windows_detailed(gemini_root, specs, prices, observed_at_ms).metrics
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TranscriptUsageFingerprint {
+    mtime_ms: u64,
+    file_len: u64,
+    prices_fingerprint: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedObservedCall {
+    ts_ms: u64,
+    group_id: &'static str,
+    step_tokens: u64,
+    step_cost: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StepObservationKind {
+    Valid {
+        group_id: &'static str,
+        step_tokens: u64,
+        step_cost: Option<f64>,
+    },
+    Invalid,
+}
+
+/// 同一步出现多行刷新时的紧凑观测记录（零原始 JSON 字符串），
+/// 聚合阶段按当次 `[earliest_start, max_allowed_ts]` 过滤后再运行与原全量扫描完全一致的单步状态机。
+#[derive(Clone, Copy, Debug)]
+struct StepObservation {
+    ts_ms: u64,
+    kind: StepObservationKind,
+}
+
+/// OPT-060：单文件轻量用量摘要（严禁缓存原始 JSON 行或大文本）。
+/// - 仅出现 1 次观测的常规步骤进入紧凑单次快表（`single_calls` / `single_invalids`）；
+/// - 同一 `(branch_generation, step_index)` 出现多行刷新的步骤保留按原文件顺序的紧凑观测小列表（`multi_obs_steps`）；
+/// - 窗口聚合阶段先按当次 `[earliest_start, observed_at_ms + 30s]` 过滤再折叠，数学上与原逐行扫描 100% 逐字节等价。
+#[derive(Clone, Debug)]
+struct CachedTranscriptUsageFile {
+    fingerprint: TranscriptUsageFingerprint,
+    single_calls: Vec<CachedObservedCall>,
+    single_invalids: Vec<u64>,
+    multi_obs_steps: Vec<Vec<StepObservation>>,
+    file_bad_at_ms: u64,
+    had_trailing_incomplete: bool,
+}
+
+struct TranscriptUsageCacheEntry {
+    value: Arc<CachedTranscriptUsageFile>,
+    seq: u64,
+}
+
+/// 线程安全托管的有界 LRU 转录单文件用量缓存（上限严格 `1,024` 个文件条目）。
+struct TranscriptUsageFileCache {
+    capacity: usize,
+    next_seq: u64,
+    entries: HashMap<PathBuf, TranscriptUsageCacheEntry>,
+    lru_order: BTreeMap<u64, PathBuf>,
+}
+
+impl TranscriptUsageFileCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            next_seq: 0,
+            entries: HashMap::new(),
+            lru_order: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn get(
+        &mut self,
+        key: &Path,
+        expected: TranscriptUsageFingerprint,
+    ) -> Option<Arc<CachedTranscriptUsageFile>> {
+        let matches = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.value.fingerprint == expected);
+        if !matches {
+            return None;
+        }
+        let new_seq = self.alloc_seq();
+        let entry = self.entries.get_mut(key)?;
+        self.lru_order.remove(&entry.seq);
+        entry.seq = new_seq;
+        self.lru_order.insert(new_seq, key.to_path_buf());
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert(&mut self, key: PathBuf, value: Arc<CachedTranscriptUsageFile>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let new_seq = self.alloc_seq();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.lru_order.remove(&existing.seq);
+            existing.value = value;
+            existing.seq = new_seq;
+            self.lru_order.insert(new_seq, key);
+            return;
+        }
+        self.lru_order.insert(new_seq, key.clone());
+        self.entries.insert(
+            key,
+            TranscriptUsageCacheEntry {
+                value,
+                seq: new_seq,
+            },
+        );
+        while self.entries.len() > self.capacity {
+            let Some((_, oldest_key)) = self.lru_order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+        self.next_seq = 0;
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &Path) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+struct TranscriptUsageCountersRef<'a> {
+    hits: &'a AtomicU64,
+    misses: &'a AtomicU64,
+    file_parses: &'a AtomicU64,
+}
+
+static TRANSCRIPT_USAGE_FILE_CACHE: OnceLock<StdMutex<TranscriptUsageFileCache>> = OnceLock::new();
+static TRANSCRIPT_USAGE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static TRANSCRIPT_USAGE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static TRANSCRIPT_USAGE_FILE_PARSES: AtomicU64 = AtomicU64::new(0);
+
+const GLOBAL_TRANSCRIPT_USAGE_COUNTERS: TranscriptUsageCountersRef<'static> =
+    TranscriptUsageCountersRef {
+        hits: &TRANSCRIPT_USAGE_CACHE_HITS,
+        misses: &TRANSCRIPT_USAGE_CACHE_MISSES,
+        file_parses: &TRANSCRIPT_USAGE_FILE_PARSES,
+    };
+
+fn transcript_usage_file_cache() -> &'static StdMutex<TranscriptUsageFileCache> {
+    TRANSCRIPT_USAGE_FILE_CACHE.get_or_init(|| {
+        StdMutex::new(TranscriptUsageFileCache::new(
+            TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY,
+        ))
+    })
+}
+
+#[cfg(test)]
+fn transcript_usage_cache_stats_for_test() -> (u64, u64, u64, usize) {
+    let len = transcript_usage_file_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .len();
+    (
+        TRANSCRIPT_USAGE_CACHE_HITS.load(Ordering::Relaxed),
+        TRANSCRIPT_USAGE_CACHE_MISSES.load(Ordering::Relaxed),
+        TRANSCRIPT_USAGE_FILE_PARSES.load(Ordering::Relaxed),
+        len,
+    )
+}
+
+#[cfg(test)]
+fn clear_transcript_usage_cache_for_test() {
+    transcript_usage_file_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+    TRANSCRIPT_USAGE_CACHE_HITS.store(0, Ordering::Relaxed);
+    TRANSCRIPT_USAGE_CACHE_MISSES.store(0, Ordering::Relaxed);
+    TRANSCRIPT_USAGE_FILE_PARSES.store(0, Ordering::Relaxed);
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn hash_json_value_deterministic(value: &Value, hash: &mut u64) {
+    match value {
+        Value::Null => fnv1a_update(hash, &[0x00]),
+        Value::Bool(flag) => fnv1a_update(hash, &[0x01, u8::from(*flag)]),
+        Value::Number(num) => {
+            if let Some(u) = num.as_u64() {
+                fnv1a_update(hash, &[0x02]);
+                fnv1a_update(hash, &u.to_le_bytes());
+            } else if let Some(i) = num.as_i64() {
+                fnv1a_update(hash, &[0x03]);
+                fnv1a_update(hash, &i.to_le_bytes());
+            } else if let Some(f) = num.as_f64() {
+                let normalized = if f == 0.0 { 0.0f64 } else { f };
+                fnv1a_update(hash, &[0x04]);
+                fnv1a_update(hash, &normalized.to_bits().to_le_bytes());
+            } else {
+                let text = num.to_string();
+                fnv1a_update(hash, &[0x05]);
+                fnv1a_update(hash, &(text.len() as u64).to_le_bytes());
+                fnv1a_update(hash, text.as_bytes());
+            }
+        }
+        Value::String(text) => {
+            fnv1a_update(hash, &[0x06]);
+            fnv1a_update(hash, &(text.len() as u64).to_le_bytes());
+            fnv1a_update(hash, text.as_bytes());
+        }
+        Value::Array(items) => {
+            fnv1a_update(hash, &[0x07]);
+            fnv1a_update(hash, &(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_json_value_deterministic(item, hash);
+            }
+        }
+        Value::Object(map) => {
+            fnv1a_update(hash, &[0x08]);
+            fnv1a_update(hash, &(map.len() as u64).to_le_bytes());
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in entries {
+                fnv1a_update(hash, &(k.len() as u64).to_le_bytes());
+                fnv1a_update(hash, k.as_bytes());
+                hash_json_value_deterministic(v, hash);
+            }
+        }
+    }
+}
+
+/// 对公开价格表 JSON 生成确定性 64 位 FNV-1a 指纹（与字段顺序无关），确保价格表任意变更立即失效重算。
+fn compute_prices_fingerprint(prices: &Value) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_json_value_deterministic(prices, &mut hash);
+    hash
+}
+
+/// 纯内存规范化转录文件绝对路径作为缓存键（统一路径分隔符、折叠 `.`，零额外磁盘 stat）。
+fn normalize_transcript_cache_key(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// 读取并解析单个转录文件的全量去重计费步骤摘要（不按当次窗口截断）；
+/// 仅当打开句柄在读完后仍与打开前 `(mtime_ms, file_len)` 一致时标记可入缓存，防止并发半写入污染缓存。
+fn parse_transcript_file_usage(
+    path: &Path,
+    fingerprint: TranscriptUsageFingerprint,
+    prices: &Value,
+    line_buf: &mut Vec<u8>,
+) -> Result<(CachedTranscriptUsageFile, bool), &'static str> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Err("transcript_open_failed");
+    };
+    let mut reader = BufReader::new(file);
+    // 同一会话内按 (branch_generation, step_index) 收集每步的紧凑观测序列：
+    // - 发生 /rewind 时推进 branch_generation，保留回退前已实际消耗的物理 API 调用且不与新分支复用步号碰撞；
+    // - 损坏行或超长行按时间上界 file_bad_at_ms 仅隔离受影响窗口，不让历史旧坏行毒化今日活跃 5h 窗口；
+    // - 仅出现 1 次观测的步骤存入紧凑快表，多行刷新步骤在聚合阶段按当次滑窗过滤后执行与基线一致的状态机折叠。
+    let mut active_steps: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    let mut branch_generation = 0u64;
+    let mut step_observations: BTreeMap<(u64, u64), Vec<StepObservation>> = BTreeMap::new();
+    let mut unkeyed_calls: Vec<CachedObservedCall> = Vec::new();
+    let mut unkeyed_invalid_timestamps: Vec<u64> = Vec::new();
+    let mut bad_pending = false;
+    let mut file_bad_at_ms = 0u64;
+    loop {
+        let too_long = match read_bounded_jsonl_line(&mut reader, line_buf) {
+            Ok(Some(too_long)) => too_long,
+            Ok(None) => break,
+            Err(_) => return Err("transcript_read_failed"),
+        };
+        let contains_bytes = |needle: &[u8]| line_buf.windows(needle.len()).any(|w| w == needle);
+        if too_long {
+            // 在完整已读缓冲内检查：若超长行属于 PLANNER_RESPONSE / CHECKPOINT / USER_INPUT（或无法排除），
+            // 标记坏行待结算时间上界，避免漏算用量或破坏 /rewind 分支切分。
+            let is_benign_non_usage = !contains_bytes(b"PLANNER_RESPONSE")
+                && !contains_bytes(b"CHECKPOINT")
+                && !contains_bytes(b"USER_INPUT")
+                && (contains_bytes(b"\"GENERIC\"") || contains_bytes(b"\"SYSTEM_MESSAGE\""));
+            if !is_benign_non_usage {
+                bad_pending = true;
+            }
+            continue;
+        }
+        let has_user = contains_bytes(b"USER_INPUT");
+        let has_planner = contains_bytes(b"PLANNER_RESPONSE");
+        let has_checkpoint = contains_bytes(b"CHECKPOINT");
+        if !has_user && !has_planner && !has_checkpoint {
+            if bad_pending
+                && contains_bytes(b"created_at")
+                && let Ok(row) = serde_json::from_slice::<Value>(line_buf)
+                && let Some(ts) = row["created_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                    .filter(|&ms| ms > 0)
+            {
+                file_bad_at_ms = file_bad_at_ms.max(ts);
+                bad_pending = false;
+            }
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line_buf) else {
+            if has_planner || has_checkpoint || has_user {
+                bad_pending = true;
+            }
+            continue;
+        };
+        let parsed_ts_ms = row["created_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .filter(|&ms| ms > 0);
+        if bad_pending && let Some(ts) = parsed_ts_ms {
+            file_bad_at_ms = file_bad_at_ms.max(ts);
+            bad_pending = false;
+        }
+        let row_type = row["type"].as_str().unwrap_or("");
+        if row_type == "USER_INPUT" {
+            let Some(step) = row["step_index"].as_u64() else {
+                continue;
+            };
+            if let Some((_, &existing_ts)) = active_steps.range(step..).next()
+                && local_store::is_user_input_rewind(step, existing_ts, parsed_ts_ms)
+            {
+                branch_generation += 1;
+                active_steps.split_off(&step);
+            }
+            active_steps.insert(step, parsed_ts_ms);
+            continue;
+        }
+        let is_billable_checkpoint =
+            row_type == "CHECKPOINT" && row["status"].as_str() == Some("DONE");
+        if row_type != "PLANNER_RESPONSE" && !is_billable_checkpoint {
+            continue;
+        }
+        if let Some(step) = row["step_index"].as_u64() {
+            active_steps.entry(step).or_insert(parsed_ts_ms);
+        }
+        let has_any_token_field = row.get("input_tokens").is_some()
+            || row.get("cache_read_tokens").is_some()
+            || row.get("output_tokens").is_some();
+        if !has_any_token_field {
+            continue;
+        }
+        // 携带计费 token 字段却缺失或为零纪元占位 created_at 时不得静默丢弃，标记坏行待结算时间上界。
+        let Some(ts_ms) = parsed_ts_ms else {
+            bad_pending = true;
+            continue;
+        };
+        // 一旦出现用量字段，要求 input_tokens 与 output_tokens 为合法非负整数（cache_read_tokens 允许省略/null 视为 0），
+        // 缺失或非法类型若带 step_index 则按同 key 暂记为 Invalid（可被后续同 step_index 完整行治愈），
+        // 无 step_index 无法去重时记入 invalid_timestamps，在聚合阶段按当次窗口与时钟上限合并，绝不静默补零。
+        let parse_opt_zero = |key: &str| -> Option<u64> {
+            match row.get(key) {
+                None | Some(Value::Null) => Some(0),
+                Some(v) => v.as_u64(),
+            }
+        };
+        let step_index_opt = row["step_index"].as_u64();
+        let (Some(uncached_in), Some(cache_read), Some(out)) = (
+            row.get("input_tokens").and_then(Value::as_u64),
+            parse_opt_zero("cache_read_tokens"),
+            row.get("output_tokens").and_then(Value::as_u64),
+        ) else {
+            if let Some(step) = step_index_opt {
+                step_observations
+                    .entry((branch_generation, step))
+                    .or_default()
+                    .push(StepObservation {
+                        ts_ms,
+                        kind: StepObservationKind::Invalid,
+                    });
+            } else {
+                unkeyed_invalid_timestamps.push(ts_ms);
+            }
+            continue;
+        };
+        let step_tokens = uncached_in.saturating_add(cache_read).saturating_add(out);
+        if step_tokens == 0 {
+            continue;
+        }
+        let model_raw = row["model"].as_str().unwrap_or("");
+        let (base_model, _) = local_store::split_model_effort(model_raw.trim());
+        let Some(group_id) = classify_model_group(&base_model) else {
+            continue;
+        };
+        let reasoning = row
+            .get("thinking_tokens")
+            .or_else(|| row.get("thought_tokens"))
+            .and_then(Value::as_u64);
+        let step_cost =
+            estimate_step_cost_usd(prices, &base_model, uncached_in, cache_read, out, reasoning);
+        if let Some(step) = step_index_opt {
+            step_observations
+                .entry((branch_generation, step))
+                .or_default()
+                .push(StepObservation {
+                    ts_ms,
+                    kind: StepObservationKind::Valid {
+                        group_id,
+                        step_tokens,
+                        step_cost,
+                    },
+                });
+        } else {
+            unkeyed_calls.push(CachedObservedCall {
+                ts_ms,
+                group_id,
+                step_tokens,
+                step_cost,
+            });
+        }
+    }
+    let cacheable = reader.into_inner().metadata().is_ok_and(|post_meta| {
+        let post_mtime_ms = post_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        post_meta.len() == fingerprint.file_len && post_mtime_ms == fingerprint.mtime_ms
+    });
+    let mut single_calls = unkeyed_calls;
+    let mut single_invalids = unkeyed_invalid_timestamps;
+    let mut multi_obs_steps: Vec<Vec<StepObservation>> = Vec::new();
+    for obs_list in step_observations.into_values() {
+        if obs_list.len() == 1 {
+            let obs = obs_list[0];
+            match obs.kind {
+                StepObservationKind::Valid {
+                    group_id,
+                    step_tokens,
+                    step_cost,
+                } => single_calls.push(CachedObservedCall {
+                    ts_ms: obs.ts_ms,
+                    group_id,
+                    step_tokens,
+                    step_cost,
+                }),
+                StepObservationKind::Invalid => single_invalids.push(obs.ts_ms),
+            }
+        } else if !obs_list.is_empty() {
+            multi_obs_steps.push(obs_list);
+        }
+    }
+    Ok((
+        CachedTranscriptUsageFile {
+            fingerprint,
+            single_calls,
+            single_invalids,
+            multi_obs_steps,
+            file_bad_at_ms,
+            had_trailing_incomplete: bad_pending,
+        },
+        cacheable,
+    ))
+}
+
+/// 按与原逐行扫描完全一致的单步覆盖状态机，仅在 `[earliest_start, max_allowed_ts]` 有效观测点上折叠同一步多行刷新。
+fn fold_multi_step_observations_in_window(
+    observations: &[StepObservation],
+    earliest_start: u64,
+    max_allowed_ts: u64,
+) -> Option<StepObservation> {
+    let mut folded: Option<StepObservation> = None;
+    for &obs in observations {
+        if obs.ts_ms < earliest_start || obs.ts_ms > max_allowed_ts {
+            continue;
+        }
+        let replace = match folded {
+            None => true,
+            Some(prev) => match (prev.kind, obs.kind) {
+                (StepObservationKind::Invalid, StepObservationKind::Invalid) => {
+                    obs.ts_ms >= prev.ts_ms
+                }
+                (StepObservationKind::Valid { .. }, StepObservationKind::Invalid) => {
+                    obs.ts_ms > prev.ts_ms
+                }
+                (StepObservationKind::Invalid, StepObservationKind::Valid { .. }) => true,
+                (
+                    StepObservationKind::Valid {
+                        step_tokens: prev_tokens,
+                        ..
+                    },
+                    StepObservationKind::Valid { step_tokens, .. },
+                ) => {
+                    obs.ts_ms > prev.ts_ms
+                        || (obs.ts_ms == prev.ts_ms && step_tokens >= prev_tokens)
+                }
+            },
+        };
+        if replace {
+            folded = Some(obs);
+        }
+    }
+    folded
+}
+
 fn scan_local_transcript_windows_detailed(
     gemini_root: &Path,
     specs: &[ActiveWindowSpec],
     prices: &Value,
     observed_at_ms: u64,
+) -> LocalScanOutcome {
+    scan_local_transcript_windows_detailed_with_cache(
+        gemini_root,
+        specs,
+        prices,
+        observed_at_ms,
+        transcript_usage_file_cache(),
+        &GLOBAL_TRANSCRIPT_USAGE_COUNTERS,
+    )
+}
+
+fn scan_local_transcript_windows_detailed_with_cache(
+    gemini_root: &Path,
+    specs: &[ActiveWindowSpec],
+    prices: &Value,
+    observed_at_ms: u64,
+    file_cache: &StdMutex<TranscriptUsageFileCache>,
+    counters: &TranscriptUsageCountersRef<'_>,
 ) -> LocalScanOutcome {
     if !gemini_root.is_absolute()
         || specs.is_empty()
@@ -4043,11 +4583,14 @@ fn scan_local_transcript_windows_detailed(
         };
     }
     let earliest_start = specs.iter().map(|s| s.scan_start_ms).min().unwrap_or(0);
+    let max_allowed_ts = observed_at_ms.saturating_add(30_000);
+    let prices_fingerprint = compute_prices_fingerprint(prices);
 
     // 1. 先跨三个产品目录按 conv_id 选出最新有效转录文件，再统一扫描：
     //    避免旧/空的 antigravity 目录提前抢注 seen_convs 导致活跃 antigravity-cli 转录被丢弃；
-    //    全程核对中间目录与文件均非符号链接或 Windows Junction，严格区分 NotFound 与 I/O 错误，绝不伪造 0。
-    let mut best_files: HashMap<String, (PathBuf, u64)> = HashMap::new();
+    //    全程核对中间目录与文件均非符号链接或 Windows Junction，严格区分 NotFound 与 I/O 错误，绝不伪造 0；
+    //    顺带记录 symlink_metadata.len() 作为缓存指纹，避免额外磁盘 stat。
+    let mut best_files: HashMap<String, (PathBuf, u64, u64)> = HashMap::new();
     let mut had_io_error = false;
     for product_dir in ["antigravity", "antigravity-cli", "antigravity-ide"] {
         let product_path = gemini_root.join(product_dir);
@@ -4122,9 +4665,10 @@ fn scan_local_transcript_windows_detailed(
                         continue;
                     }
                 };
+                let file_len = meta.len();
                 if meta.file_type().is_symlink()
                     || !meta.is_file()
-                    || meta.len() == 0
+                    || file_len == 0
                     || crate::claude::local::is_reparse_or_symlink(&candidate)
                 {
                     continue;
@@ -4138,9 +4682,9 @@ fn scan_local_transcript_windows_detailed(
                 // 同目录优先 transcript_full.jsonl；跨目录取最新 mtime，避免旧副本盖住活跃转录。
                 let replace = best_files
                     .get(&conv_id)
-                    .is_none_or(|(_, prev_mtime)| mtime_ms > *prev_mtime);
+                    .is_none_or(|(_, prev_mtime, _)| mtime_ms > *prev_mtime);
                 if replace {
-                    best_files.insert(conv_id.clone(), (candidate, mtime_ms));
+                    best_files.insert(conv_id.clone(), (candidate, mtime_ms, file_len));
                 }
                 break;
             }
@@ -4162,249 +4706,114 @@ fn scan_local_transcript_windows_detailed(
         incomplete: bool,
     }
 
-    struct ObservedCall {
-        ts_ms: u64,
-        group_id: &'static str,
-        step_tokens: u64,
-        step_cost: Option<f64>,
-    }
-
-    enum CallEntry {
-        Valid(ObservedCall),
-        Invalid { ts_ms: u64 },
-    }
-
     let mut acc: Vec<Accumulator> = specs.iter().map(|_| Accumulator::default()).collect();
     let mut line_buf = Vec::new();
-    for (path, mtime_ms) in best_files.into_values() {
+    for (path, mtime_ms, file_len) in best_files.into_values() {
         // 文件最后修改时间早于最早活跃窗口起点时直接跳过，不读取正文。
         if mtime_ms > 0 && mtime_ms < earliest_start {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
-            return LocalScanOutcome {
-                metrics: Value::Null,
-                failure_reason: Some("transcript_open_failed"),
-                incomplete_windows: Vec::new(),
-            };
+        let cache_key = normalize_transcript_cache_key(&path);
+        let fingerprint = TranscriptUsageFingerprint {
+            mtime_ms,
+            file_len,
+            prices_fingerprint,
         };
-        let mut reader = BufReader::new(file);
-        // 同一会话内按 (branch_generation, step_index) 去重：
-        // - 同分支重复写出的同一步（流式补全/状态刷新）仅按更新时间戳/更大值覆盖，绝不双算，
-        //   且先落盘的不完整流式半行可被同 step_index 后续完整行治愈，不再误杀整个活跃窗口；
-        // - 发生 /rewind 时推进 branch_generation，保留回退前已实际消耗的物理 API 调用且不与新分支复用步号碰撞；
-        // - 损坏行或超长行按时间上界 file_bad_at_ms 仅隔离受影响窗口，不让历史旧坏行毒化今日活跃 5h 窗口。
-        let mut active_steps: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-        let mut branch_generation = 0u64;
-        let mut calls: BTreeMap<(u64, u64), CallEntry> = BTreeMap::new();
-        let mut line_idx = 0u64;
-        let mut bad_pending = false;
-        let mut file_bad_at_ms = 0u64;
-        loop {
-            let too_long = match read_bounded_jsonl_line(&mut reader, &mut line_buf) {
-                Ok(Some(too_long)) => too_long,
-                Ok(None) => break,
-                Err(_) => {
-                    return LocalScanOutcome {
-                        metrics: Value::Null,
-                        failure_reason: Some("transcript_read_failed"),
-                        incomplete_windows: Vec::new(),
-                    };
-                }
-            };
-            line_idx += 1;
-            let contains_bytes =
-                |needle: &[u8]| line_buf.windows(needle.len()).any(|w| w == needle);
-            if too_long {
-                // 在完整已读缓冲内检查：若超长行属于 PLANNER_RESPONSE / CHECKPOINT / USER_INPUT（或无法排除），
-                // 标记坏行待结算时间上界，避免漏算用量或破坏 /rewind 分支切分。
-                let is_benign_non_usage = !contains_bytes(b"PLANNER_RESPONSE")
-                    && !contains_bytes(b"CHECKPOINT")
-                    && !contains_bytes(b"USER_INPUT")
-                    && (contains_bytes(b"\"GENERIC\"") || contains_bytes(b"\"SYSTEM_MESSAGE\""));
-                if !is_benign_non_usage {
-                    bad_pending = true;
-                }
-                continue;
-            }
-            let has_user = contains_bytes(b"USER_INPUT");
-            let has_planner = contains_bytes(b"PLANNER_RESPONSE");
-            let has_checkpoint = contains_bytes(b"CHECKPOINT");
-            if !has_user && !has_planner && !has_checkpoint {
-                if bad_pending
-                    && contains_bytes(b"created_at")
-                    && let Ok(row) = serde_json::from_slice::<Value>(&line_buf)
-                    && let Some(ts) = row["created_at"]
-                        .as_str()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                        .filter(|&ms| ms > 0)
-                {
-                    file_bad_at_ms = file_bad_at_ms.max(ts);
-                    bad_pending = false;
-                }
-                continue;
-            }
-            let Ok(row) = serde_json::from_slice::<Value>(&line_buf) else {
-                if has_planner || has_checkpoint || has_user {
-                    bad_pending = true;
-                }
-                continue;
-            };
-            let parsed_ts_ms = row["created_at"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                .filter(|&ms| ms > 0);
-            if bad_pending && let Some(ts) = parsed_ts_ms {
-                file_bad_at_ms = file_bad_at_ms.max(ts);
-                bad_pending = false;
-            }
-            let row_type = row["type"].as_str().unwrap_or("");
-            if row_type == "USER_INPUT" {
-                let Some(step) = row["step_index"].as_u64() else {
-                    continue;
-                };
-                if let Some((_, &existing_ts)) = active_steps.range(step..).next()
-                    && local_store::is_user_input_rewind(step, existing_ts, parsed_ts_ms)
-                {
-                    branch_generation += 1;
-                    active_steps.split_off(&step);
-                }
-                active_steps.insert(step, parsed_ts_ms);
-                continue;
-            }
-            let is_billable_checkpoint =
-                row_type == "CHECKPOINT" && row["status"].as_str() == Some("DONE");
-            if row_type != "PLANNER_RESPONSE" && !is_billable_checkpoint {
-                continue;
-            }
-            if let Some(step) = row["step_index"].as_u64() {
-                active_steps.entry(step).or_insert(parsed_ts_ms);
-            }
-            let has_any_token_field = row.get("input_tokens").is_some()
-                || row.get("cache_read_tokens").is_some()
-                || row.get("output_tokens").is_some();
-            if !has_any_token_field {
-                continue;
-            }
-            // 携带计费 token 字段却缺失或为零纪元占位 created_at 时不得静默丢弃，标记坏行待结算时间上界。
-            let Some(ts_ms) = parsed_ts_ms else {
-                bad_pending = true;
-                continue;
-            };
-            if ts_ms < earliest_start || ts_ms > observed_at_ms.saturating_add(30_000) {
-                continue;
-            }
-            // 一旦出现用量字段，要求 input_tokens 与 output_tokens 为合法非负整数（cache_read_tokens 允许省略/null 视为 0），
-            // 缺失或非法类型若带 step_index 则按同 key 暂记为 Invalid（可被后续同 step_index 完整行治愈），
-            // 无 step_index 无法去重时直接推进 file_bad_at_ms，绝不静默补零。
-            let parse_opt_zero = |key: &str| -> Option<u64> {
-                match row.get(key) {
-                    None | Some(Value::Null) => Some(0),
-                    Some(v) => v.as_u64(),
-                }
-            };
-            let step_index_opt = row["step_index"].as_u64();
-            let (Some(uncached_in), Some(cache_read), Some(out)) = (
-                row.get("input_tokens").and_then(Value::as_u64),
-                parse_opt_zero("cache_read_tokens"),
-                row.get("output_tokens").and_then(Value::as_u64),
-            ) else {
-                if let Some(step) = step_index_opt {
-                    let call_key = (branch_generation, step);
-                    let should_mark_invalid = match calls.get(&call_key) {
-                        None => true,
-                        Some(CallEntry::Invalid { ts_ms: prev_ts }) => ts_ms >= *prev_ts,
-                        Some(CallEntry::Valid(prev)) => ts_ms > prev.ts_ms,
-                    };
-                    if should_mark_invalid {
-                        calls.insert(call_key, CallEntry::Invalid { ts_ms });
+        // OPT-060：命中单文件 (mtime_ms, file_len, prices_fingerprint) 缓存时 0 次 File::open、0 次 JSON 解析；
+        // 未命中时解析全文件轻量步骤摘要并写回有界 LRU（上限 1,024）。
+        let cached_opt = {
+            let mut guard = file_cache.lock().unwrap_or_else(|err| err.into_inner());
+            guard.get(&cache_key, fingerprint)
+        };
+        let cached = if let Some(hit) = cached_opt {
+            counters.hits.fetch_add(1, Ordering::Relaxed);
+            hit
+        } else {
+            counters.misses.fetch_add(1, Ordering::Relaxed);
+            counters.file_parses.fetch_add(1, Ordering::Relaxed);
+            let (parsed, cacheable) =
+                match parse_transcript_file_usage(&path, fingerprint, prices, &mut line_buf) {
+                    Ok(result) => result,
+                    Err(reason) => {
+                        return LocalScanOutcome {
+                            metrics: Value::Null,
+                            failure_reason: Some(reason),
+                            incomplete_windows: Vec::new(),
+                        };
                     }
-                } else {
-                    file_bad_at_ms = file_bad_at_ms.max(ts_ms);
-                }
-                continue;
-            };
-            let step_tokens = uncached_in.saturating_add(cache_read).saturating_add(out);
-            if step_tokens == 0 {
-                continue;
+                };
+            let arc = Arc::new(parsed);
+            if cacheable {
+                let mut guard = file_cache.lock().unwrap_or_else(|err| err.into_inner());
+                guard.insert(cache_key, Arc::clone(&arc));
             }
-            let model_raw = row["model"].as_str().unwrap_or("");
-            let (base_model, _) = local_store::split_model_effort(model_raw.trim());
-            let Some(group_id) = classify_model_group(&base_model) else {
-                continue;
-            };
-            let reasoning = row
-                .get("thinking_tokens")
-                .or_else(|| row.get("thought_tokens"))
-                .and_then(Value::as_u64);
-            let step_cost = estimate_step_cost_usd(
-                prices,
-                &base_model,
-                uncached_in,
-                cache_read,
-                out,
-                reasoning,
-            );
-            let call_key = match step_index_opt {
-                Some(step) => (branch_generation, step),
-                None => (u64::MAX, line_idx),
-            };
-            let replace_call = match calls.get(&call_key) {
-                None => true,
-                Some(CallEntry::Invalid { .. }) => true,
-                Some(CallEntry::Valid(prev)) => {
-                    ts_ms > prev.ts_ms || (ts_ms == prev.ts_ms && step_tokens >= prev.step_tokens)
-                }
-            };
-            if replace_call {
-                calls.insert(
-                    call_key,
-                    CallEntry::Valid(ObservedCall {
-                        ts_ms,
-                        group_id,
-                        step_tokens,
-                        step_cost,
-                    }),
-                );
-            }
-        }
-        if bad_pending {
-            file_bad_at_ms = file_bad_at_ms.max(if mtime_ms > 0 {
+            arc
+        };
+
+        let mut effective_bad_at_ms = cached.file_bad_at_ms;
+        if cached.had_trailing_incomplete {
+            effective_bad_at_ms = effective_bad_at_ms.max(if mtime_ms > 0 {
                 mtime_ms
             } else {
                 observed_at_ms
             });
         }
-        for entry in calls.values() {
-            if let CallEntry::Invalid { ts_ms } = entry {
-                file_bad_at_ms = file_bad_at_ms.max(*ts_ms);
+        for &ts_ms in &cached.single_invalids {
+            if ts_ms >= earliest_start && ts_ms <= max_allowed_ts {
+                effective_bad_at_ms = effective_bad_at_ms.max(ts_ms);
             }
         }
-        if file_bad_at_ms > 0 {
+        let accumulate_valid = |acc: &mut [Accumulator],
+                                ts_ms: u64,
+                                group_id: &'static str,
+                                step_tokens: u64,
+                                step_cost: Option<f64>| {
             for (idx, spec) in specs.iter().enumerate() {
-                if spec.scan_start_ms <= file_bad_at_ms {
-                    acc[idx].incomplete = true;
-                }
-            }
-        }
-        for entry in calls.into_values() {
-            let CallEntry::Valid(call) = entry else {
-                continue;
-            };
-            for (idx, spec) in specs.iter().enumerate() {
-                if spec.group_id == call.group_id
-                    && call.ts_ms >= spec.scan_start_ms
-                    && call.ts_ms <= spec.end_ms
+                if spec.group_id == group_id && ts_ms >= spec.scan_start_ms && ts_ms <= spec.end_ms
                 {
-                    acc[idx].tokens = acc[idx].tokens.saturating_add(call.step_tokens);
-                    match call.step_cost {
+                    acc[idx].tokens = acc[idx].tokens.saturating_add(step_tokens);
+                    match step_cost {
                         Some(cost) => acc[idx].cost_usd += cost,
                         None => acc[idx].missing_price = true,
                     }
                 }
             }
+        };
+        for step_obs in &cached.multi_obs_steps {
+            let Some(folded) =
+                fold_multi_step_observations_in_window(step_obs, earliest_start, max_allowed_ts)
+            else {
+                continue;
+            };
+            match folded.kind {
+                StepObservationKind::Invalid => {
+                    effective_bad_at_ms = effective_bad_at_ms.max(folded.ts_ms);
+                }
+                StepObservationKind::Valid {
+                    group_id,
+                    step_tokens,
+                    step_cost,
+                } => accumulate_valid(&mut acc, folded.ts_ms, group_id, step_tokens, step_cost),
+            }
+        }
+        if effective_bad_at_ms > 0 {
+            for (idx, spec) in specs.iter().enumerate() {
+                if spec.scan_start_ms <= effective_bad_at_ms {
+                    acc[idx].incomplete = true;
+                }
+            }
+        }
+        for call in &cached.single_calls {
+            if call.ts_ms < earliest_start || call.ts_ms > max_allowed_ts {
+                continue;
+            }
+            accumulate_valid(
+                &mut acc,
+                call.ts_ms,
+                call.group_id,
+                call.step_tokens,
+                call.step_cost,
+            );
         }
     }
 

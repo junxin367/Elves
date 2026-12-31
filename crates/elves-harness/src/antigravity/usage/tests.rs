@@ -4393,3 +4393,769 @@ async fn agy_019_rework_epoch_change_clears_inflight_cli_incomplete_tui_cooldown
     drop(cache);
     service.release().await;
 }
+
+fn global_transcript_cache_test_lock() -> &'static StdMutex<()> {
+    static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+#[test]
+fn opt060_h2_production_scan_skips_unchanged_files_without_reopening() {
+    let _global_cache_guard = global_transcript_cache_test_lock()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
+    let specs = vec![five_hour_spec("gemini", end_ms)];
+    let prices = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 3e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "output_cost_per_token": 1.5e-5
+        }
+    });
+
+    // 构造 10 个独立转录文件，每个文件贡献 1000 + 200 = 1200 Token。
+    let mut paths = Vec::new();
+    for i in 0..10usize {
+        let line = format!(
+            r#"{{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:0{i}:00Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":200}}"#
+        );
+        let path = write_transcript_lines(
+            &gemini,
+            "antigravity-cli",
+            &format!("cache-prod-{i:02}"),
+            &[&line],
+        );
+        set_file_mtime_ms(&path, now);
+        paths.push(path);
+    }
+
+    let first = scan_local_transcript_windows_detailed(&gemini, &specs, &prices, now);
+    assert!(first.failure_reason.is_none());
+    assert!(first.incomplete_windows.is_empty());
+    assert_eq!(first.metrics["gemini:fiveHour"]["usedTokens"], 10 * 1200);
+
+    // 保持前 9 个文件的 (mtime_ms, file_len) 完全不变，但把磁盘内容等长篡改为损坏 JSON：
+    // 若二次扫描未命中单文件缓存而再次 File::open / 解析，则会立即把 5h 窗口标为 incomplete。
+    for path in &paths[..9] {
+        let orig_len = std::fs::metadata(path).unwrap().len() as usize;
+        let prefix = r#"{"type":"PLANNER_RESPONSE", corrupted"#;
+        assert!(orig_len >= prefix.len() + 1);
+        let mut tampered = String::with_capacity(orig_len);
+        tampered.push_str(prefix);
+        for _ in 0..(orig_len - prefix.len() - 1) {
+            tampered.push(' ');
+        }
+        tampered.push('\n');
+        assert_eq!(tampered.len(), orig_len);
+        std::fs::write(path, tampered).unwrap();
+        set_file_mtime_ms(path, now);
+    }
+
+    // 修改第 10 个文件，追加一条新计费行（300 + 50 = 350 Token），并推进 mtime。
+    let changed_line_1 = r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:09:00Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":200}"#;
+    let changed_line_2 = r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T14:15:00Z","model":"gemini-4-neon-high","input_tokens":300,"cache_read_tokens":0,"output_tokens":50}"#;
+    let changed_path = write_transcript_lines(
+        &gemini,
+        "antigravity-cli",
+        "cache-prod-09",
+        &[changed_line_1, changed_line_2],
+    );
+    set_file_mtime_ms(&changed_path, now + 1_000);
+
+    let second = scan_local_transcript_windows_detailed(&gemini, &specs, &prices, now + 1_000);
+    assert!(
+        second.failure_reason.is_none(),
+        "未变 9 文件命中缓存后不得报读盘错误: {:?}",
+        second.failure_reason
+    );
+    assert!(
+        second.incomplete_windows.is_empty(),
+        "OPT-060 H-2：未变 9 文件命中缓存时必须 0 次重开解析（未触碰篡改内容）: {:?}",
+        second.incomplete_windows
+    );
+    assert_eq!(
+        second.metrics["gemini:fiveHour"]["usedTokens"],
+        10 * 1200 + 350,
+        "二次扫描应合并 9 个缓存文件与 1 个重读修改文件的精确增量 Token"
+    );
+}
+
+#[test]
+fn opt060_h2_file_cache_incremental_counts_and_full_rescan_equivalence() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
+    let specs = vec![
+        five_hour_spec("gemini", end_ms),
+        five_hour_spec("thirdParty", end_ms),
+    ];
+    let prices = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 3e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "output_cost_per_token": 1.5e-5
+        },
+        "claude-sonnet-4-5": {
+            "input_cost_per_token": 3e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "output_cost_per_token": 1.5e-5
+        }
+    });
+
+    for i in 0..10usize {
+        let model = if i % 2 == 0 {
+            "gemini-4-neon-high"
+        } else {
+            "claude-sonnet-4-5-high"
+        };
+        let line = format!(
+            r#"{{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:0{i}:00Z","model":"{model}","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100}}"#
+        );
+        let path = write_transcript_lines(
+            &gemini,
+            "antigravity-cli",
+            &format!("cache-cnt-{i:02}"),
+            &[&line],
+        );
+        set_file_mtime_ms(&path, now);
+    }
+
+    let cache = StdMutex::new(TranscriptUsageFileCache::new(
+        TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY,
+    ));
+    let hits = AtomicU64::new(0);
+    let misses = AtomicU64::new(0);
+    let parses = AtomicU64::new(0);
+    let counters = TranscriptUsageCountersRef {
+        hits: &hits,
+        misses: &misses,
+        file_parses: &parses,
+    };
+
+    // 1. 首次扫描 10 个文件：全部未命中并解析 10 次。
+    let first = scan_local_transcript_windows_detailed_with_cache(
+        &gemini, &specs, &prices, now, &cache, &counters,
+    );
+    assert!(first.failure_reason.is_none());
+    assert!(first.incomplete_windows.is_empty());
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    assert_eq!(misses.load(Ordering::Relaxed), 10);
+    assert_eq!(parses.load(Ordering::Relaxed), 10);
+    assert_eq!(cache.lock().unwrap().len(), 10);
+
+    // 2. 仅修改第 3 个文件，其余 9 个保持不变：二次扫描解析增量严格 == 1，命中增量严格 == 9。
+    let line_orig = r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:03:00Z","model":"claude-sonnet-4-5-high","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100}"#;
+    let line_added = r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T14:30:00Z","model":"claude-sonnet-4-5-high","input_tokens":500,"cache_read_tokens":1000,"output_tokens":50}"#;
+    let modified_path = write_transcript_lines(
+        &gemini,
+        "antigravity-cli",
+        "cache-cnt-03",
+        &[line_orig, line_added],
+    );
+    set_file_mtime_ms(&modified_path, now + 5_000);
+
+    let second = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        &specs,
+        &prices,
+        now + 5_000,
+        &cache,
+        &counters,
+    );
+    assert!(second.failure_reason.is_none());
+    assert!(second.incomplete_windows.is_empty());
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        9,
+        "未变 9 个文件必须全部命中缓存"
+    );
+    assert_eq!(
+        misses.load(Ordering::Relaxed),
+        11,
+        "仅修改的 1 个文件应触发 cache miss"
+    );
+    assert_eq!(
+        parses.load(Ordering::Relaxed),
+        11,
+        "OPT-060 H-2：修改 1 个文件后解析计数增量必须严格为 1"
+    );
+
+    // 3. 清空缓存做全量重扫：两份结果必须 100% 逐字段等价。
+    cache.lock().unwrap().clear();
+    let full_rescan = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        &specs,
+        &prices,
+        now + 5_000,
+        &cache,
+        &counters,
+    );
+    assert_eq!(second.failure_reason, full_rescan.failure_reason);
+    assert_eq!(second.incomplete_windows, full_rescan.incomplete_windows);
+    assert_eq!(second.metrics, full_rescan.metrics);
+    assert_eq!(parses.load(Ordering::Relaxed), 21);
+}
+
+#[test]
+fn opt060_h2_file_cache_preserves_rewind_healing_price_invalidation_and_5h_to_7d_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let end_5h = rfc3339_ms("2026-11-26T17:00:00Z");
+    let end_7d = end_5h + 3 * 24 * 3600 * 1000;
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
+
+    let spec_5h = five_hour_spec("gemini", end_5h);
+    let spec_7d = ActiveWindowSpec {
+        group_id: "gemini".into(),
+        window_key: "sevenDay".into(),
+        start_ms: end_7d - 7 * 24 * 3600 * 1000,
+        end_ms: end_7d,
+        scan_start_ms: end_7d - 7 * 24 * 3600 * 1000,
+    };
+
+    // 单文件同时包含：
+    // - 2 天前（在 7d 内、5h 外）的调用：800 + 200 = 1000 Token
+    // - 5h 内先坏后好治愈的 step 1：1000 + 2000 + 100 = 3100 Token
+    // - /rewind 后新分支 step 1：500 + 0 + 50 = 550 Token
+    // - 未来时钟越界（> now + 30s）的异常行与有效行：两者都必须在聚合阶段被忽略，不得污染结果
+    let rows = [
+        r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-11-24T10:00:00Z","content":"old day"}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-24T10:01:00Z","model":"gemini-4-neon-high","input_tokens":800,"cache_read_tokens":0,"output_tokens":200}"#,
+        r#"{"type":"USER_INPUT","step_index":2,"created_at":"2026-11-26T14:00:00Z","content":"today"}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-26T14:00:01Z","model":"gemini-4-neon-high","input_tokens":1000}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-26T14:00:03Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100}"#,
+        r#"{"type":"USER_INPUT","step_index":2,"created_at":"2026-11-26T14:05:00Z","content":"rewind today"}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-26T14:05:02Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":50}"#,
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T16:00:00Z","model":"gemini-4-neon-high","input_tokens":999}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":9,"created_at":"2026-11-26T16:01:00Z","model":"gemini-4-neon-high","input_tokens":9999,"cache_read_tokens":0,"output_tokens":1}"#,
+    ];
+    let path = write_transcript_lines(&gemini, "antigravity-cli", "sess-5h-7d", &rows);
+    set_file_mtime_ms(&path, now);
+
+    let prices_v1 = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 3e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "output_cost_per_token": 1.5e-5
+        }
+    });
+    let prices_v2 = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 6e-6,
+            "cache_read_input_token_cost": 6e-7,
+            "output_cost_per_token": 3e-5
+        }
+    });
+
+    let cache = StdMutex::new(TranscriptUsageFileCache::new(
+        TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY,
+    ));
+    let hits = AtomicU64::new(0);
+    let misses = AtomicU64::new(0);
+    let parses = AtomicU64::new(0);
+    let counters = TranscriptUsageCountersRef {
+        hits: &hits,
+        misses: &misses,
+        file_parses: &parses,
+    };
+
+    // 1. 先扫 5h 窗口（仅 1 次解析，但缓存必须完整保留 2 天前的调用记录）。
+    let out_5h = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        std::slice::from_ref(&spec_5h),
+        &prices_v1,
+        now,
+        &cache,
+        &counters,
+    );
+    assert!(out_5h.incomplete_windows.is_empty());
+    assert_eq!(out_5h.metrics["gemini:fiveHour"]["usedTokens"], 3100 + 550);
+    assert_eq!(parses.load(Ordering::Relaxed), 1);
+
+    // 2. 再扫 5h + 7d 窗口：必须命中缓存（0 次重读），且 7d 精确包含 2 天前的 1000 Token！
+    let out_both_cached = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        &[spec_5h.clone(), spec_7d.clone()],
+        &prices_v1,
+        now,
+        &cache,
+        &counters,
+    );
+    assert!(out_both_cached.incomplete_windows.is_empty());
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert_eq!(parses.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        out_both_cached.metrics["gemini:fiveHour"]["usedTokens"],
+        3100 + 550
+    );
+    assert_eq!(
+        out_both_cached.metrics["gemini:sevenDay"]["usedTokens"],
+        1000 + 3100 + 550,
+        "先扫 5h 入缓存后再扫 7d 绝不得漏算 2 天前的 1000 Token"
+    );
+
+    // 3. 价格表变化（单价翻倍）必须立即击穿缓存重算费用，且与清空缓存全量重扫完全一致。
+    let cost_v1 = out_both_cached.metrics["gemini:sevenDay"]["usedCostUsd"]
+        .as_f64()
+        .unwrap();
+    let out_v2 = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        &[spec_5h.clone(), spec_7d.clone()],
+        &prices_v2,
+        now,
+        &cache,
+        &counters,
+    );
+    assert_eq!(
+        parses.load(Ordering::Relaxed),
+        2,
+        "价格表变化必须击穿单文件缓存重新解析计费"
+    );
+    let cost_v2 = out_v2.metrics["gemini:sevenDay"]["usedCostUsd"]
+        .as_f64()
+        .unwrap();
+    assert!((cost_v2 - cost_v1 * 2.0).abs() < 1e-12);
+
+    cache.lock().unwrap().clear();
+    let out_v2_fresh = scan_local_transcript_windows_detailed_with_cache(
+        &gemini,
+        &[spec_5h, spec_7d],
+        &prices_v2,
+        now,
+        &cache,
+        &counters,
+    );
+    assert_eq!(out_v2.metrics, out_v2_fresh.metrics);
+    assert_eq!(out_v2.incomplete_windows, out_v2_fresh.incomplete_windows);
+
+    // 4. 未治愈的 Invalid（2 天前，5h 外、7d 内）：先扫 5h 不被毒化，再命中缓存扫 5h+7d 时 5h 正常、7d 精确 incomplete。
+    let dir_inv = tempfile::tempdir().unwrap();
+    let gemini_inv = dir_inv.path().join(".gemini");
+    let inv_rows = [
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-24T10:01:00Z","model":"gemini-4-neon-high","input_tokens":800}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":400,"cache_read_tokens":0,"output_tokens":100}"#,
+    ];
+    let inv_path =
+        write_transcript_lines(&gemini_inv, "antigravity-cli", "sess-inv-window", &inv_rows);
+    set_file_mtime_ms(&inv_path, now);
+    let parses_before_inv = parses.load(Ordering::Relaxed);
+    let inv_5h = scan_local_transcript_windows_detailed_with_cache(
+        &gemini_inv,
+        &[five_hour_spec("gemini", end_5h)],
+        &prices_v1,
+        now,
+        &cache,
+        &counters,
+    );
+    assert!(inv_5h.incomplete_windows.is_empty());
+    assert_eq!(inv_5h.metrics["gemini:fiveHour"]["usedTokens"], 500);
+    assert_eq!(parses.load(Ordering::Relaxed), parses_before_inv + 1);
+
+    let inv_both = scan_local_transcript_windows_detailed_with_cache(
+        &gemini_inv,
+        &[
+            five_hour_spec("gemini", end_5h),
+            ActiveWindowSpec {
+                group_id: "gemini".into(),
+                window_key: "sevenDay".into(),
+                start_ms: end_7d - 7 * 24 * 3600 * 1000,
+                end_ms: end_7d,
+                scan_start_ms: end_7d - 7 * 24 * 3600 * 1000,
+            },
+        ],
+        &prices_v1,
+        now,
+        &cache,
+        &counters,
+    );
+    assert_eq!(
+        parses.load(Ordering::Relaxed),
+        parses_before_inv + 1,
+        "二次扫 5h+7d 必须命中缓存 0 次重读"
+    );
+    assert_eq!(inv_both.metrics["gemini:fiveHour"]["usedTokens"], 500);
+    assert!(inv_both.metrics["gemini:sevenDay"].is_null());
+    assert_eq!(inv_both.incomplete_windows, vec!["gemini:sevenDay"]);
+
+    // 5. 复核 S-2：同 step_index 先有窗口内合法 Valid 行，后被未来时钟（> observed_at_ms + 30s）的 Valid 或 Invalid 覆盖时，
+    //    聚合阶段忽略未来覆盖行并准确恢复启用原合法 Valid 行（与旧版全量扫描 100% 等价）。
+    let dir_fut = tempfile::tempdir().unwrap();
+    let gemini_fut = dir_fut.path().join(".gemini");
+    let fut_rows = [
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:20:00Z","model":"gemini-4-neon-high","input_tokens":700,"cache_read_tokens":0,"output_tokens":100}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T16:30:00Z","model":"gemini-4-neon-high","input_tokens":9000,"cache_read_tokens":0,"output_tokens":1000}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T14:25:00Z","model":"gemini-4-neon-high","input_tokens":300,"cache_read_tokens":0,"output_tokens":50}"#,
+        r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T16:35:00Z","model":"gemini-4-neon-high","input_tokens":9999}"#,
+    ];
+    let fut_path = write_transcript_lines(
+        &gemini_fut,
+        "antigravity-cli",
+        "sess-future-override",
+        &fut_rows,
+    );
+    set_file_mtime_ms(&fut_path, now);
+    let fut_out = scan_local_transcript_windows_detailed_with_cache(
+        &gemini_fut,
+        &[five_hour_spec("gemini", end_5h)],
+        &prices_v1,
+        now,
+        &cache,
+        &counters,
+    );
+    assert!(
+        fut_out.incomplete_windows.is_empty(),
+        "未来时钟越界的 Invalid 覆盖行不得毒化当前活跃 5h 窗口"
+    );
+    assert_eq!(
+        fut_out.metrics["gemini:fiveHour"]["usedTokens"],
+        800 + 350,
+        "未来时钟行覆盖同 step_index 时必须保留原窗口内合法调用的 Token"
+    );
+}
+
+#[test]
+fn opt060_h2_file_cache_enforces_bounded_1024_lru_eviction() {
+    let _global_cache_guard = global_transcript_cache_test_lock()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    assert_eq!(TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY, 1_024);
+    let mut cache = TranscriptUsageFileCache::new(TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY);
+    let mk_fp = |idx: u64| TranscriptUsageFingerprint {
+        mtime_ms: 1_700_000_000_000 + idx,
+        file_len: 128 + idx,
+        prices_fingerprint: 0xdead_beef,
+    };
+    let mk_val = |idx: u64| {
+        Arc::new(CachedTranscriptUsageFile {
+            fingerprint: mk_fp(idx),
+            single_calls: Vec::new(),
+            single_invalids: Vec::new(),
+            multi_obs_steps: Vec::new(),
+            file_bad_at_ms: 0,
+            had_trailing_incomplete: false,
+        })
+    };
+
+    for idx in 0..1_024u64 {
+        let key = PathBuf::from(format!("/fake/transcript-{idx}.jsonl"));
+        cache.insert(key, mk_val(idx));
+    }
+    assert_eq!(cache.len(), 1_024);
+
+    // 命中访问最早插入的 key_0，刷新其 LRU 访问序。
+    let key_0 = PathBuf::from("/fake/transcript-0.jsonl");
+    let key_1 = PathBuf::from("/fake/transcript-1.jsonl");
+    assert!(cache.get(&key_0, mk_fp(0)).is_some());
+
+    // 插入第 1,025 个条目：必须严格淘汰最久未访问的 key_1，保留刚访问的 key_0。
+    let key_1024 = PathBuf::from("/fake/transcript-1024.jsonl");
+    cache.insert(key_1024.clone(), mk_val(1_024));
+    assert_eq!(cache.len(), 1_024);
+    assert!(
+        cache.contains_key(&key_0),
+        "刚命中访问的条目不得被淘汰（必须是真正 LRU）"
+    );
+    assert!(
+        !cache.contains_key(&key_1),
+        "最久未访问的 key_1 必须被 LRU 淘汰"
+    );
+    assert!(cache.contains_key(&key_1024));
+
+    // 继续写入超过上限的条目，总条目数恒定封顶 1,024。
+    for idx in 1_025..1_100u64 {
+        let key = PathBuf::from(format!("/fake/transcript-{idx}.jsonl"));
+        cache.insert(key, mk_val(idx));
+        assert_eq!(cache.len(), 1_024);
+    }
+
+    // 确认全局测试辅助接口可正常读写与清空（防止未使用警告并覆盖全局托管路径）。
+    let _ = transcript_usage_cache_stats_for_test();
+    clear_transcript_usage_cache_for_test();
+}
+
+#[test]
+fn opt060_h2_file_cache_multi_observation_step_window_equivalence() {
+    let end_5h = rfc3339_ms("2026-11-26T17:00:00Z");
+    let end_7d = end_5h + 3 * 24 * 3600 * 1000;
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
+    let spec_5h = five_hour_spec("gemini", end_5h);
+    let spec_7d = ActiveWindowSpec {
+        group_id: "gemini".into(),
+        window_key: "sevenDay".into(),
+        start_ms: end_7d - 7 * 24 * 3600 * 1000,
+        end_ms: end_7d,
+        scan_start_ms: end_7d - 7 * 24 * 3600 * 1000,
+    };
+    let prices = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 3e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "output_cost_per_token": 1.5e-5
+        }
+    });
+
+    // 独立逐行无缓存基线扫描函数（严格等价于原始全量逐行解析实现），用于数学等价性逐字节对照。
+    let baseline_uncached_scan = |rows: &[&str], specs: &[ActiveWindowSpec]| -> LocalScanOutcome {
+        #[derive(Default, Clone)]
+        struct Acc {
+            tokens: u64,
+            cost_usd: f64,
+            missing_price: bool,
+            incomplete: bool,
+        }
+        let earliest_start = specs.iter().map(|s| s.scan_start_ms).min().unwrap_or(0);
+        let max_allowed_ts = now.saturating_add(30_000);
+        let mut acc = vec![Acc::default(); specs.len()];
+        let mut file_calls: HashMap<(u64, u64), (u64, &'static str, u64, Option<f64>)> =
+            HashMap::new();
+        let mut invalid_calls: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut unkeyed_invalids: Vec<u64> = Vec::new();
+        let mut branch_generation = 0u64;
+        let mut prev_step: Option<u64> = None;
+
+        for line in rows {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let step_index = row.get("step_index").and_then(Value::as_u64);
+            if let Some(step) = step_index {
+                if prev_step.is_some_and(|prev| step < prev) {
+                    branch_generation = branch_generation.saturating_add(1);
+                }
+                prev_step = Some(step);
+            }
+            if row["type"] != "PLANNER_RESPONSE" {
+                continue;
+            }
+            let Some(ts_ms) = row
+                .get("created_at")
+                .and_then(Value::as_str)
+                .map(rfc3339_ms)
+            else {
+                continue;
+            };
+            if ts_ms < earliest_start || ts_ms > max_allowed_ts {
+                continue;
+            }
+            let input_opt = row.get("input_tokens").and_then(Value::as_u64);
+            let output_opt = row.get("output_tokens").and_then(Value::as_u64);
+            let cache_read = match row.get("cache_read_tokens") {
+                None | Some(Value::Null) => Some(0),
+                Some(v) => v.as_u64(),
+            };
+            let (Some(input), Some(cache_read), Some(output)) = (input_opt, cache_read, output_opt)
+            else {
+                if input_opt.is_some() || output_opt.is_some() {
+                    if let Some(step) = step_index {
+                        let key = (branch_generation, step);
+                        if file_calls
+                            .get(&key)
+                            .is_none_or(|(prev_ts, _, _, _)| ts_ms > *prev_ts)
+                        {
+                            file_calls.remove(&key);
+                            invalid_calls.insert(key, ts_ms);
+                        }
+                    } else {
+                        unkeyed_invalids.push(ts_ms);
+                    }
+                }
+                continue;
+            };
+            let step_tokens = input.saturating_add(cache_read).saturating_add(output);
+            if step_tokens == 0 {
+                continue;
+            }
+            let model_raw = row["model"].as_str().unwrap_or("");
+            let (base_model, _) = local_store::split_model_effort(model_raw.trim());
+            let Some(group_id) = classify_model_group(&base_model) else {
+                continue;
+            };
+            let step_cost =
+                estimate_step_cost_usd(&prices, &base_model, input, cache_read, output, None);
+            if let Some(step) = step_index {
+                let key = (branch_generation, step);
+                invalid_calls.remove(&key);
+                file_calls.insert(key, (ts_ms, group_id, step_tokens, step_cost));
+            }
+        }
+        let mut bad_at_ms = 0u64;
+        for ts_ms in invalid_calls.into_values().chain(unkeyed_invalids) {
+            bad_at_ms = bad_at_ms.max(ts_ms);
+        }
+        if bad_at_ms > 0 {
+            for (idx, spec) in specs.iter().enumerate() {
+                if spec.scan_start_ms <= bad_at_ms {
+                    acc[idx].incomplete = true;
+                }
+            }
+        }
+        for (_, (ts_ms, group_id, tokens, cost)) in file_calls {
+            for (idx, spec) in specs.iter().enumerate() {
+                if spec.group_id == group_id && ts_ms >= spec.scan_start_ms && ts_ms <= spec.end_ms
+                {
+                    acc[idx].tokens = acc[idx].tokens.saturating_add(tokens);
+                    match cost {
+                        Some(c) => acc[idx].cost_usd += c,
+                        None => acc[idx].missing_price = true,
+                    }
+                }
+            }
+        }
+        let mut out = serde_json::Map::new();
+        let mut incomplete_windows = Vec::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            let item = &acc[idx];
+            if item.incomplete {
+                incomplete_windows.push(format!("{}:{}", spec.group_id, spec.window_key));
+                continue;
+            }
+            let cost_val = if item.tokens == 0 {
+                Some(0.0)
+            } else if !item.missing_price && item.cost_usd.is_finite() && item.cost_usd >= 0.0 {
+                Some(item.cost_usd)
+            } else {
+                None
+            };
+            let mut metric = json!({
+                "source": "antigravity-local-journal",
+                "observedAtMs": now,
+                "tokensObservedAtMs": now,
+                "windowStartMs": spec.start_ms,
+                "windowEndMs": spec.end_ms,
+                "usedTokens": item.tokens,
+            });
+            if let Some(cost) = cost_val {
+                metric["usedCostUsd"] = json!(cost);
+                metric["costObservedAtMs"] = json!(now);
+            }
+            out.insert(format!("{}:{}", spec.group_id, spec.window_key), metric);
+        }
+        LocalScanOutcome {
+            metrics: Value::Object(out),
+            failure_reason: None,
+            incomplete_windows,
+        }
+    };
+
+    let run_cached_and_check =
+        |name: &str, rows: &[&str], specs: &[ActiveWindowSpec]| -> LocalScanOutcome {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini = dir.path().join(".gemini");
+            let path = write_transcript_lines(&gemini, "antigravity-cli", name, rows);
+            set_file_mtime_ms(&path, now);
+            let cache = StdMutex::new(TranscriptUsageFileCache::new(
+                TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY,
+            ));
+            let hits = AtomicU64::new(0);
+            let misses = AtomicU64::new(0);
+            let parses = AtomicU64::new(0);
+            let counters = TranscriptUsageCountersRef {
+                hits: &hits,
+                misses: &misses,
+                file_parses: &parses,
+            };
+            let first = scan_local_transcript_windows_detailed_with_cache(
+                &gemini, specs, &prices, now, &cache, &counters,
+            );
+            let second = scan_local_transcript_windows_detailed_with_cache(
+                &gemini, specs, &prices, now, &cache, &counters,
+            );
+            let expected_uncached = baseline_uncached_scan(rows, specs);
+            assert_eq!(
+                parses.load(Ordering::Relaxed),
+                1,
+                "{name} 二次扫描应命中缓存"
+            );
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                first.metrics, expected_uncached.metrics,
+                "{name} 首次扫描必须与逐行无缓存基线完全相等"
+            );
+            assert_eq!(
+                first.incomplete_windows, expected_uncached.incomplete_windows,
+                "{name} 首次扫描 incomplete_windows 必须与逐行无缓存基线完全相等"
+            );
+            assert_eq!(first.metrics, second.metrics);
+            assert_eq!(first.incomplete_windows, second.incomplete_windows);
+            first
+        };
+
+    // 1) Invalid(T1 in 5h) -> Invalid(T2 > observed + 30s)：5h 必须保持 incomplete，严禁伪造 usedTokens=0。
+    let seq1 = run_cached_and_check(
+        "sess-inv-future-inv",
+        &[
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":500}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T16:30:00Z","model":"gemini-4-neon-high","input_tokens":900}"#,
+        ],
+        std::slice::from_ref(&spec_5h),
+    );
+    assert_eq!(seq1.incomplete_windows, vec!["gemini:fiveHour"]);
+    assert!(
+        seq1.metrics["gemini:fiveHour"].is_null(),
+        "窗口内 Invalid 后接未来越界 Invalid 时 5h 必须标 incomplete 不得伪造 0: {}",
+        seq1.metrics
+    );
+
+    // 2) Invalid(T1 in 5h) -> 乱序窗口外 Valid(T0 < earliest_start)：5h 必须保持 incomplete，且 7d 窗口下 T0 合法治愈为 600tk。
+    let seq2_5h = run_cached_and_check(
+        "sess-inv-oow-valid",
+        &[
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":500}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-24T10:00:00Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":100}"#,
+        ],
+        std::slice::from_ref(&spec_5h),
+    );
+    assert_eq!(seq2_5h.incomplete_windows, vec!["gemini:fiveHour"]);
+    assert!(
+        seq2_5h.metrics["gemini:fiveHour"].is_null(),
+        "窗口外旧 Valid 行不得跨窗治愈 5h 内的 Invalid: {}",
+        seq2_5h.metrics
+    );
+    let seq2_7d = run_cached_and_check(
+        "sess-inv-oow-valid-7d",
+        &[
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":500}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-24T10:00:00Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":100}"#,
+        ],
+        &[spec_5h.clone(), spec_7d.clone()],
+    );
+    assert!(seq2_7d.incomplete_windows.is_empty());
+    assert_eq!(seq2_7d.metrics["gemini:sevenDay"]["usedTokens"], 600);
+
+    // 3) 三行夹心 Valid(14:10, 100tk) -> Invalid(16:30 未来越界) -> Valid(14:20, 200tk)：精确为 200tk，不得双算 300tk。
+    let seq3 = run_cached_and_check(
+        "sess-valid-future-inv-valid",
+        &[
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":80,"cache_read_tokens":0,"output_tokens":20}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T16:30:00Z","model":"gemini-4-neon-high","input_tokens":999}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:20:00Z","model":"gemini-4-neon-high","input_tokens":160,"cache_read_tokens":0,"output_tokens":40}"#,
+        ],
+        std::slice::from_ref(&spec_5h),
+    );
+    assert!(seq3.incomplete_windows.is_empty());
+    assert_eq!(
+        seq3.metrics["gemini:fiveHour"]["usedTokens"], 200,
+        "Valid->future Invalid->Valid 三行夹心必须精确覆盖为 200tk 不得双算 300tk: {}",
+        seq3.metrics
+    );
+
+    // 4) 三行夹心 Valid(14:10, 100tk) -> Valid(16:30 未来越界, 999tk) -> Valid(14:15, 200tk)：精确为 200tk，不得退回 100tk。
+    let seq4 = run_cached_and_check(
+        "sess-valid-future-valid-valid",
+        &[
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:10:00Z","model":"gemini-4-neon-high","input_tokens":80,"cache_read_tokens":0,"output_tokens":20}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T16:30:00Z","model":"gemini-4-neon-high","input_tokens":900,"cache_read_tokens":0,"output_tokens":99}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:15:00Z","model":"gemini-4-neon-high","input_tokens":160,"cache_read_tokens":0,"output_tokens":40}"#,
+        ],
+        std::slice::from_ref(&spec_5h),
+    );
+    assert!(seq4.incomplete_windows.is_empty());
+    assert_eq!(
+        seq4.metrics["gemini:fiveHour"]["usedTokens"], 200,
+        "Valid->future Valid->Valid 三行夹心必须精确更新为 200tk 不得退回 100tk: {}",
+        seq4.metrics
+    );
+}

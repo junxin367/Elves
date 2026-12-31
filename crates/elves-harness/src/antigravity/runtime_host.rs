@@ -2,6 +2,22 @@
 
 use super::*;
 
+pub(super) struct ForkedSessionMountRequest<'a> {
+    pub(super) reservation: acp_pool::HostSlotReservation,
+    pub(super) config: &'a EnvConfig,
+    pub(super) new_native_id: String,
+    pub(super) new_id: &'a str,
+    pub(super) setup: Value,
+    pub(super) startup_lease: Option<OwnedSessionLease>,
+    pub(super) command_epoch_before: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RuntimeBindEpochs {
+    pub(super) version_epoch_before: u64,
+    pub(super) command_epoch_before: u64,
+}
+
 /// 用户要求（2026-12-10）：冷启动握手发生超时时自动杀旧进程并静默重建重试 1 次（总计最多 2 次尝试），
 /// 避免 Google 上游 `loadCodeAssist` 单连接偶发挂起直接导致新建/恢复会话失败；未登录等非超时错误绝不重试。
 const HANDSHAKE_MAX_ATTEMPTS: usize = 2;
@@ -186,9 +202,10 @@ impl Antigravity {
         auto_compact_override: Option<String>,
     ) -> anyhow::Result<acp_pool::ReadyHostBundle> {
         // 真正触发冷启动拉起新 `agy acp` 进程时即刻标记 coldStart=true，
-        // 确保即使 spawn / initialize / authenticate 中途失败，诊断日志仍能准确区分冷启动与复用宿主。
+        // 并在进程拉起前采样该物理宿主真实的命令诞生代次（覆盖 acquire/warm/prewarm/isolated 全部冷启路径）。
         crate::send_timing::set_cold_start(true);
         let instance_id = c.config.instance_id();
+        let spawn_born_epoch = self.current_command_epoch(&instance_id);
         let handshake = spawn_and_handshake_with_retry(
             &instance_id,
             acp::HANDSHAKE_RPC_TIMEOUT,
@@ -237,6 +254,7 @@ impl Antigravity {
                     supports_side,
                 )
                 .await;
+                self.record_spawned_client_epoch(&client, spawn_born_epoch);
                 Ok(acp_pool::ReadyHostBundle {
                     key,
                     client,
@@ -362,6 +380,8 @@ impl Antigravity {
         .await;
         self.remove_legacy_timeout_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
+        let inst_id = c.config.instance_id();
+        let born_epoch = self.current_command_epoch(&inst_id);
         let bundle = self
             .spawn_ready_host_bundle(
                 c,
@@ -376,6 +396,7 @@ impl Antigravity {
         Ok(PrewarmedAcpClient {
             bundle,
             effective_cwd: spec.effective_cwd,
+            born_epoch,
         })
     }
 
@@ -713,6 +734,7 @@ impl Antigravity {
         let (spec, skills_mcp_fingerprint) = self
             .prepare_host_key_and_fingerprint(c, intent.create_new(), !isolated_aux)
             .await?;
+        let prewarmed_epoch = prewarmed.as_ref().map(|p| p.born_epoch);
         let prewarmed_bundle = prewarmed.map(|p| p.bundle);
         let (reservation, cold_start) = if isolated_aux {
             if let Some(bundle) = prewarmed_bundle {
@@ -733,6 +755,16 @@ impl Antigravity {
             ))
             .await?
         };
+        // OPT-061（复验 Carbon #3 / Neon P1）：仅真实冷启创建者（或已记录 `spawned_client_epochs`）才落位 `host_command_epochs`，
+        // `cold_start == false` 复用的 follower 绝不用外层新代次覆盖或洗白旧宿主。
+        if cold_start {
+            let fallback_epoch = if !isolated_aux && let Some(pw_epoch) = prewarmed_epoch {
+                pw_epoch
+            } else {
+                self.current_command_epoch(&c.config.instance_id())
+            };
+            self.register_host_command_epoch_if_absent(reservation.host(), fallback_epoch);
+        }
         if !skills_mcp_fingerprint.is_empty() {
             reservation
                 .host()
@@ -751,9 +783,15 @@ impl Antigravity {
         c: &Conversation,
         create_new: bool,
         cold_start: bool,
-        version_epoch_before: u64,
+        epochs: RuntimeBindEpochs,
     ) -> anyhow::Result<PendingRuntimeMount> {
+        let RuntimeBindEpochs {
+            version_epoch_before,
+            command_epoch_before,
+        } = epochs;
         let host = reservation.host().clone();
+        // 优先从 `spawned_client_epochs` 落位物理进程真实冷启诞生代次；仅单测直接注入绕过 spawn 时以 `command_epoch_before` 兜底。
+        self.register_host_command_epoch_if_absent(&host, command_epoch_before);
         let client = host.client.clone();
         let init = host.init.clone();
         let auth = host.auth.clone();
@@ -1036,6 +1074,44 @@ impl Antigravity {
                     let supports_session_fork = projection::supports_session_fork(&init);
                     let supports_fork_history = projection::supports_session_fork_at_turn(&init);
                     let supports_side_threads = projection::supports_side_threads(&init);
+                    let new_agent_version = init["agentInfo"]["version"]
+                        .as_str()
+                        .filter(|v| !v.is_empty());
+                    // OPT-061（MUST-2）：活跃宿主启动观测到外部升级 CLI 版本变更时，立即清理旧版本内存与磁盘命令缓存。
+                    let prev_version_mismatch = {
+                        let cat_prev =
+                            self.catalog_store
+                                .get_any(&inst_id)
+                                .await
+                                .and_then(|(c, _)| {
+                                    c.agent_info["version"]
+                                        .as_str()
+                                        .filter(|v| !v.is_empty())
+                                        .map(str::to_owned)
+                                });
+                        let cmd_prev = self
+                            .instance_command_catalogs
+                            .lock()
+                            .await
+                            .get(&inst_id)
+                            .and_then(|c| c.agent_version.clone());
+                        new_agent_version.is_some_and(|new_ver| {
+                            cat_prev.as_deref().is_some_and(|old| old != new_ver)
+                                || cmd_prev.as_deref().is_some_and(|old| old != new_ver)
+                        })
+                    };
+                    if prev_version_mismatch && let Some(new_ver) = new_agent_version {
+                        // OPT-061（第 3 轮 MUST-3）：观测到外部升级 CLI 版本变更时走版本升级失效通道，
+                        // 仅推进版本水线不推进非版本水线，允许所有存活的同版本新宿主（含并发冷启、复用与分叉/侧边）自动对齐不自锁。
+                        self.invalidate_instance_command_caches_for_version_upgrade(
+                            &inst_id, new_ver,
+                        )
+                        .await;
+                    }
+                    let account_scope_hash = account
+                        .as_ref()
+                        .filter(|acc| !acc.signed_out)
+                        .map(|acc| Self::hash_account_scope(&acc.scope));
                     let cached = CachedCatalog {
                         models,
                         tier: tier.clone(),
@@ -1065,6 +1141,14 @@ impl Antigravity {
                                         supports_side_threads: Some(cat.supports_side_threads),
                                     },
                                 )
+                                .map(|rec| {
+                                    let rec = rec.with_account_scope_hash(account_scope_hash);
+                                    if prev_version_mismatch {
+                                        rec.without_command_inheritance()
+                                    } else {
+                                        rec
+                                    }
+                                })
                             },
                         )
                         .await;
@@ -1142,11 +1226,20 @@ impl Antigravity {
             dangerously_skip_permissions,
             active_acp_mode: std::sync::RwLock::new(initial_acp_mode),
         });
+        let effective_command_epoch = self
+            .resolve_effective_command_epoch_for_host(
+                &inst_id,
+                Some(&host),
+                &runtime,
+                command_epoch_before,
+            )
+            .unwrap_or(command_epoch_before);
         Ok(PendingRuntimeMount {
             runtime,
             setup,
             channels,
             initial_commands,
+            command_epoch: effective_command_epoch,
             commit_guard,
         })
     }
@@ -1155,14 +1248,20 @@ impl Antigravity {
     /// 统一登记到共享宿主并封装为 `PendingRuntimeMount` 事务，避免在多处手写 `attach + commit_guarded + ActiveRuntime`。
     pub(super) async fn commit_forked_session_mount(
         self: &Arc<Self>,
-        reservation: acp_pool::HostSlotReservation,
-        config: &EnvConfig,
-        new_native_id: String,
-        new_id: &str,
-        setup: Value,
-        startup_lease: Option<OwnedSessionLease>,
+        req: ForkedSessionMountRequest<'_>,
     ) -> PendingRuntimeMount {
+        let ForkedSessionMountRequest {
+            reservation,
+            config,
+            new_native_id,
+            new_id,
+            setup,
+            startup_lease,
+            command_epoch_before,
+        } = req;
+        let inst_id = config.instance_id();
         let host = reservation.host().clone();
+        self.register_host_command_epoch_if_absent(&host, command_epoch_before);
         let client = host.client.clone();
         let init = host.init.clone();
         let auth = host.auth.clone();
@@ -1220,11 +1319,20 @@ impl Antigravity {
             dangerously_skip_permissions,
             active_acp_mode: std::sync::RwLock::new(initial_acp_mode),
         });
+        let effective_command_epoch = self
+            .resolve_effective_command_epoch_for_host(
+                &inst_id,
+                Some(&host),
+                &runtime,
+                command_epoch_before,
+            )
+            .unwrap_or(command_epoch_before);
         PendingRuntimeMount {
             runtime,
             setup,
             channels,
             initial_commands,
+            command_epoch: effective_command_epoch,
             commit_guard,
         }
     }
@@ -1241,6 +1349,7 @@ impl Antigravity {
         let version_epoch_before = self
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire);
+        let command_epoch_before = self.current_command_epoch(&c.config.instance_id());
         let intent = HostAcquireIntent::from_bind(c, create_new, prewarmed.is_some());
         let (reservation, effective_cwd, cold_start) =
             self.acquire_shared_host(c, intent, prewarmed).await?;
@@ -1251,7 +1360,10 @@ impl Antigravity {
             c,
             create_new,
             cold_start,
-            version_epoch_before,
+            RuntimeBindEpochs {
+                version_epoch_before,
+                command_epoch_before,
+            },
         )
         .await
     }
@@ -1446,6 +1558,7 @@ impl Antigravity {
         let version_epoch_before = self
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire);
+        let command_epoch_before = self.current_command_epoch(&c.config.instance_id());
         let intent = HostAcquireIntent::from_bind(c, create_new, force_fresh_host);
         let (reservation, effective_cwd, cold_start) = self
             .acquire_shared_host(c, intent, compatible_prewarm)
@@ -1458,7 +1571,10 @@ impl Antigravity {
                 c,
                 create_new,
                 cold_start,
-                version_epoch_before,
+                RuntimeBindEpochs {
+                    version_epoch_before,
+                    command_epoch_before,
+                },
             )
             .await?;
         if c.native_id.is_empty() && !mount.runtime.native_session_id.is_empty() {

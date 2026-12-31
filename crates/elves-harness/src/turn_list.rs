@@ -581,6 +581,24 @@ impl<P: TurnListPolicy> TurnList<P> {
         self.slot.as_ref().and_then(|slot| slot.get_if_loaded())
     }
 
+    /// OPT-060：显式非唤醒只读长度查询。
+    /// 仅检查 `staged` 与 `TurnSlot::get_if_loaded()`，绝不调用 `try_get_or_load` / `current_arc`，
+    /// 绝不写入 `view_pin`；冷态返回 `None`，供只读诊断与清理路径安全回退到 SQLite 轻元数据。
+    pub(crate) fn loaded_len(&self) -> Option<usize> {
+        if let Some(ref staged) = self.staged {
+            return Some(staged.len());
+        }
+        self.slot
+            .as_ref()
+            .and_then(|slot| slot.get_if_loaded())
+            .map(|arc| arc.len())
+    }
+
+    /// OPT-060：显式非唤醒只读判空查询，语义与 `loaded_len()` 一致，绝不唤醒冷槽或写入 `view_pin`。
+    pub(crate) fn loaded_is_empty(&self) -> Option<bool> {
+        self.loaded_len().map(|len| len == 0)
+    }
+
     /// 是否存在尚未被镜像/提交领走的内存轮次改动。
     pub(crate) fn has_unmirrored_dirty(&self) -> bool {
         !self.mirror_dirty.is_empty()
@@ -1037,5 +1055,91 @@ mod tests {
                 summarize_pinned_views([("s1", &list)], Some([("s1", &list)]));
             assert_eq!((after_sessions, after_bytes), (0, 0), "mode {mode}");
         }
+    }
+
+    #[test]
+    fn opt060_h1_loaded_len_and_is_empty_never_wake_cold_slot_or_pin_view() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingLoader {
+            turns: Vec<Value>,
+            loads: Arc<AtomicUsize>,
+        }
+
+        impl TurnLoader for CountingLoader {
+            fn load_turns(&self) -> Result<TurnLoadOutcome, ()> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                Ok(TurnLoadOutcome {
+                    turns: self.turns.clone(),
+                    corrupt: false,
+                })
+            }
+        }
+
+        // 1. 冷态 TurnList：loaded_len/loaded_is_empty 返回 None，0 次触发 TurnLoader，且不置 view_pin。
+        let cache = BoundedTurnCache::new(64 * 1024);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let slot = TurnSlot::new(
+            "sess-cold".to_owned(),
+            Arc::clone(&cache),
+            Arc::new(CountingLoader {
+                turns: vec![json!({ "id": "t-1" }), json!({ "id": "t-2" })],
+                loads: Arc::clone(&loads),
+            }),
+        );
+        let cold_list: TurnList<CountingPolicy> = TurnList::unloaded_with_slot(slot);
+        assert_eq!(cold_list.loaded_len(), None);
+        assert_eq!(cold_list.loaded_is_empty(), None);
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert!(!cold_list.is_loaded());
+        assert!(!cold_list.has_pinned_view());
+
+        // 2. staged 态（空与非空）：直接返回精确 Some(len) / Some(is_empty)，且不置 view_pin。
+        let empty_staged: TurnList<CountingPolicy> = TurnList::default();
+        assert_eq!(empty_staged.loaded_len(), Some(0));
+        assert_eq!(empty_staged.loaded_is_empty(), Some(true));
+        assert!(!empty_staged.has_pinned_view());
+
+        let mut hot_list: TurnList<CountingPolicy> =
+            TurnList::from(vec![json!({ "id": "t-a" }), json!({ "id": "t-b" })]);
+        assert_eq!(hot_list.loaded_len(), Some(2));
+        assert_eq!(hot_list.loaded_is_empty(), Some(false));
+        assert!(!hot_list.has_pinned_view());
+
+        // 3. 交回热态 TurnSlot（staged=None、slot 在缓存内）：精确返回 Some(2) / Some(false)，0 次 view_pin。
+        let hot_loads = Arc::new(AtomicUsize::new(0));
+        hot_list.seed_into_slot_with("sess-hot", &cache, false, || {
+            Arc::new(CountingLoader {
+                turns: vec![json!({ "id": "t-a" }), json!({ "id": "t-b" })],
+                loads: Arc::clone(&hot_loads),
+            })
+        });
+        assert!(!hot_list.has_staged());
+        assert!(hot_list.is_loaded());
+        assert_eq!(hot_list.loaded_len(), Some(2));
+        assert_eq!(hot_list.loaded_is_empty(), Some(false));
+        assert_eq!(hot_loads.load(Ordering::Relaxed), 0);
+        assert!(!hot_list.has_pinned_view());
+
+        // 4. 空热态 TurnSlot：精确返回 Some(0) / Some(true)。
+        let mut empty_hot: TurnList<CountingPolicy> = TurnList::from(Vec::new());
+        empty_hot.seed_into_slot_with("sess-hot-empty", &cache, false, || {
+            Arc::new(CountingLoader {
+                turns: Vec::new(),
+                loads: Arc::new(AtomicUsize::new(0)),
+            })
+        });
+        assert!(!empty_hot.has_staged());
+        assert_eq!(empty_hot.loaded_len(), Some(0));
+        assert_eq!(empty_hot.loaded_is_empty(), Some(true));
+        assert!(!empty_hot.has_pinned_view());
+
+        // 5. LRU 驱逐回冷态后：loaded_len/loaded_is_empty 再次返回 None，0 次重新加载、0 次 view_pin。
+        assert!(cache.evict_idle_to_budget(0) >= 1);
+        assert!(!hot_list.is_loaded());
+        assert_eq!(hot_list.loaded_len(), None);
+        assert_eq!(hot_list.loaded_is_empty(), None);
+        assert_eq!(hot_loads.load(Ordering::Relaxed), 0);
+        assert!(!hot_list.has_pinned_view());
     }
 }

@@ -218,8 +218,13 @@ fn is_wsl_unc_path(path: &Path) -> bool {
         || lower.starts_with(r"\\?\unc\wsl$\")
 }
 
-fn exclude_case_insensitive(gemini_root: &Path) -> bool {
-    cfg!(windows) && !is_wsl_unc_path(gemini_root)
+pub(crate) fn exclude_case_insensitive_for(
+    gemini_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> bool {
+    cfg!(windows)
+        && gemini_root.is_none_or(|p| !is_wsl_unc_path(p))
+        && workspace_root.is_none_or(|p| !is_wsl_unc_path(p))
 }
 
 fn skill_exclude_key(raw: &str, case_insensitive: bool) -> String {
@@ -268,14 +273,17 @@ pub(super) fn read_skills_json_excludes(
     gemini_root: &Path,
     workspace_root: Option<&Path>,
 ) -> std::collections::HashSet<String> {
+    read_skills_json_excludes_opt(Some(gemini_root), workspace_root)
+}
+
+fn read_skills_json_excludes_opt(
+    gemini_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    let case_insensitive = exclude_case_insensitive(gemini_root);
-    if gemini_root.is_absolute() {
-        collect_excludes_from_manifest(
-            &skills_config_path(gemini_root),
-            case_insensitive,
-            &mut out,
-        );
+    let case_insensitive = exclude_case_insensitive_for(gemini_root, workspace_root);
+    if let Some(root) = gemini_root.filter(|p| p.is_absolute()) {
+        collect_excludes_from_manifest(&skills_config_path(root), case_insensitive, &mut out);
     }
     if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
         collect_excludes_from_manifest(
@@ -285,6 +293,61 @@ pub(super) fn read_skills_json_excludes(
         );
     }
     out
+}
+
+/// OPT-061（MUST-2 / MUST-3）：单一真源检查目标工作区是否存在有效自定义 `goal` 技能，
+/// 直接复用 `valid_skill_file`（64 KiB 门禁）、`parse_skill_semver`、`resolve_skill_folder_entry`、
+/// `read_skills_json_excludes_opt` 与 `parse_skill_frontmatter`，消除多处手写解析分叉；
+/// 当 `gemini_root` 或 `workspace_root` 任一为 WSL UNC 路径时自动按大小写敏感匹配 `exclude`。
+pub(crate) fn workspace_has_custom_goal_skill(
+    workspace_root: &Path,
+    gemini_root: Option<&Path>,
+) -> bool {
+    if !workspace_root.is_absolute() {
+        return false;
+    }
+    let case_insensitive = exclude_case_insensitive_for(gemini_root, Some(workspace_root));
+    let excludes = read_skills_json_excludes_opt(gemini_root, Some(workspace_root));
+    let scan_dirs = [
+        workspace_root.join(".gemini").join("skills"),
+        workspace_root.join(".agents").join("skills"),
+        workspace_root.join(".agent").join("skills"),
+    ];
+    for dir in scan_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(MAX_CANDIDATE_SCAN_ENTRIES) {
+            let folder_name = entry.file_name().to_string_lossy().into_owned();
+            if !excludes.is_empty()
+                && excludes.contains(&skill_exclude_key(&folder_name, case_insensitive))
+            {
+                continue;
+            }
+            let Some(skill_file) = resolve_skill_folder_entry(&entry.path()) else {
+                continue;
+            };
+            let Ok(bytes) = elves_core::read_bytes_with_lock_retry(&skill_file) else {
+                continue;
+            };
+            if bytes.len() as u64 > MAX_SKILL_BYTES {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let (parsed_name, _) = parse_skill_frontmatter(&text);
+            let effective_name = if parsed_name.is_empty() {
+                folder_name.as_str()
+            } else {
+                parsed_name.as_str()
+            };
+            if effective_name.eq_ignore_ascii_case("goal") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn resolve_skill_folder_entry(folder: &Path) -> Option<PathBuf> {
@@ -335,7 +398,7 @@ fn scan_skill_entries(
     mut accept: impl FnMut(&str, &str) -> bool,
 ) -> Vec<ScannedSkillEntry> {
     let dirs = collect_skill_scan_dirs(gemini_root, user_home_root, workspace_root);
-    let case_insensitive = exclude_case_insensitive(gemini_root);
+    let case_insensitive = exclude_case_insensitive_for(Some(gemini_root), workspace_root);
     let excludes = read_skills_json_excludes(gemini_root, workspace_root);
     let mut seen = BTreeSet::new();
     let mut rows: Vec<(String, ScannedSkillEntry)> = Vec::new();
@@ -524,7 +587,7 @@ pub(super) fn parse_skill_frontmatter(text: &str) -> (String, String) {
     let mut summary_lines: Vec<String> = Vec::new();
     for line in rest.lines() {
         let stripped = line.trim_end_matches('\r');
-        if stripped.trim() == "---" {
+        if !stripped.starts_with(' ') && !stripped.starts_with('\t') && stripped.trim() == "---" {
             break;
         }
         if let Some(target) = multiline_target {
@@ -546,7 +609,7 @@ pub(super) fn parse_skill_frontmatter(text: &str) -> (String, String) {
             name = unquote_yaml_scalar(val);
         } else if let Some(val) = stripped.strip_prefix("description:") {
             let trimmed_val = val.trim();
-            if matches!(trimmed_val, ">" | ">-" | "|" | "|-") {
+            if matches!(trimmed_val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
                 multiline_target = Some("description");
             } else {
                 description = unquote_yaml_scalar(trimmed_val);
@@ -554,7 +617,7 @@ pub(super) fn parse_skill_frontmatter(text: &str) -> (String, String) {
         } else if let Some(val) = stripped.strip_prefix("summary:") {
             // 对齐 agy 1.5.23：支持 frontmatter `summary` 字段作为缺失 `description` 时的摘要回退。
             let trimmed_val = val.trim();
-            if matches!(trimmed_val, ">" | ">-" | "|" | "|-") {
+            if matches!(trimmed_val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
                 multiline_target = Some("summary");
             } else {
                 summary = unquote_yaml_scalar(trimmed_val);

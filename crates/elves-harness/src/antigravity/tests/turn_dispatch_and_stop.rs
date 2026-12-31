@@ -1605,3 +1605,1209 @@ async fn agy_streaming_push_contract_preserves_ids_isolates_item_and_grows_monot
     }
     assert_eq!(final_agent["text"], "第一段完整正文，结束");
 }
+
+#[tokio::test]
+async fn opt061_send_soft_confirm_on_live_pipe_and_backfills_step_index() {
+    // 场景 A：转录延迟 5s 才落盘，ACP 管道已写入且进程存活，send 须在软超时窗口（150ms）即返回 accepted
+    // 且 confirmBy == "acp_pipe_written"，随后后台 spawn_backfill_input_step_index 自动补齐 confirmed_input_steps。
+    let script = r#"if(q.method==='fixture/path'){globalThis.path=q.params.path;console.log(JSON.stringify({id:q.id,result:{}}));}
+            else if(q.method==='session/prompt'){globalThis.promptId=q.id;
+                const text=q.params.prompt[0].text;
+                setTimeout(()=>{
+                    require('fs').appendFileSync(globalThis.path,JSON.stringify({type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',
+                        created_at:new Date().toISOString(),step_index:9,content:'<USER_REQUEST>\n'+text+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>'})+'\n');
+                }, 5000);}
+            else if(q.id!==undefined){console.log(JSON.stringify({id:q.id,result:{}}));}"#;
+    let (dir, ag, auth, rt) = audit_fixture(script, false, false).await;
+    seed_audit_transcript_path(dir.path(), &rt).await;
+    ag.set_dispatch_soft_confirm_timeout_ms_for_test(150);
+
+    let log_path = dir.path().join("soft-confirm-timing.log");
+    let logger = crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone());
+    let payload = json!({
+        "threadId": AUDIT_THREAD_ID,
+        "clientUserMessageId": "client-soft-confirm-1",
+        "prompt": "软超时送达验证消息"
+    });
+    let collector = crate::send_timing::Collector::new_with_logger(
+        "req-soft-confirm-1".into(),
+        "send".into(),
+        "dev-test".into(),
+        true,
+        &payload,
+        Instant::now(),
+        logger,
+    );
+
+    let started = Instant::now();
+    let result = crate::send_timing::scope(collector.clone(), async {
+        ag.command("send", &payload, &auth).await
+    })
+    .await
+    .expect("存活管道已写入后应在软超时窗口成功返回 accepted");
+    let elapsed = started.elapsed();
+    collector.emit();
+
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "send 应在软超时窗口及时返回，不得苦等 5s 转录刷盘，实际耗时 {elapsed:?}"
+    );
+    assert_eq!(result["confirmed"], true);
+    assert_eq!(result["deliveryState"], "accepted");
+    let item_id = result["item"]["id"]
+        .as_str()
+        .expect("send 回执必须携带 item.id")
+        .to_owned();
+
+    let raw_log = std::fs::read_to_string(&log_path).expect("读取 send_timing 日志");
+    let confirm_by_pipe = raw_log.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|row| {
+            row["detail"]["confirmBy"] == "acp_pipe_written"
+                || (row["event"] == "send_timing.checkpoint"
+                    && row["detail"]["phase"] == "agy_delivery_confirmed"
+                    && row["detail"]["confirmBy"] == "acp_pipe_written")
+        })
+    });
+    assert!(
+        confirm_by_pipe,
+        "send_timing 日志必须记录 confirmBy == acp_pipe_written，实际日志:\n{raw_log}"
+    );
+
+    // 后台 spawn_backfill_input_step_index 应在 5s 转录落盘后自动补齐 step_index == 9。
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let step = ag
+            .conversation(AUDIT_THREAD_ID)
+            .await
+            .unwrap()
+            .confirmed_input_steps
+            .get(&item_id)
+            .copied();
+        if step == Some(9) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "后台应在转录延迟落盘后补齐 confirmed_input_steps[{}] = 9，实际 {:?}",
+            item_id,
+            step
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn opt061_send_soft_confirm_never_fakes_success_on_unwritten_or_dead_pipe() {
+    // 场景 B1：write_observed 未写入完成即丢弃/失败时，绝不触发软超时伪造确认，必须返回错误/outcome_unknown=true。
+    {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
+        ag.set_dispatch_soft_confirm_timeout_ms_for_test(80);
+        let turn_id = "agy-turn-unwritten-guard";
+        let item_id = format!("{turn_id}-user");
+        let user_item = json!({
+            "id": item_id,
+            "type": "userMessage",
+            "clientId": "client-unwritten-guard",
+            "content": [{ "type": "text", "text": "未写入管道保护" }]
+        });
+        let mut turn = json!({
+            "id": turn_id,
+            "status": "inProgress",
+            "turnStartedAtMs": now_ms(),
+            "items": []
+        });
+        elves_protocol_types::TurnMut::new(&mut turn).set_pending_user_item(user_item);
+        elves_protocol_types::TurnMut::new(&mut turn).set_pending_prompts(1);
+        let (confirmation_tx, received) = oneshot::channel();
+        ag.commit_dispatched_turn(
+            AUDIT_THREAD_ID,
+            turn_id,
+            &turn,
+            None,
+            &rt.native_session_id,
+            false,
+            now_ms(),
+            confirmation_tx,
+        )
+        .await
+        .unwrap();
+
+        let (written_tx, write_observed) = oneshot::channel::<()>();
+        drop(written_tx); // 模拟写入管道前失败/未完成
+        let ag_close = ag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            // 超过 80ms 软超时窗口后，移除确认槽模拟通道关闭（outcome_unknown=true）。
+            let _ = ag_close.prompt_confirmations.lock().await.remove(turn_id);
+        });
+
+        let started = Instant::now();
+        let err = ag
+            .await_dispatch_confirmation(
+                AUDIT_THREAD_ID,
+                turn_id,
+                &item_id,
+                &rt,
+                None,
+                None,
+                None,
+                input_receipt::InputMatcher::Fallback {
+                    expected_text: Some("未写入管道保护".into()),
+                    media_count: 0,
+                },
+                input_receipt::TranscriptOrigin::FreshNew,
+                HashSet::new(),
+                write_observed,
+                now_ms(),
+                received,
+            )
+            .await
+            .expect_err("write_observed 未就绪时绝不得伪造确认成功");
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "不得在 80ms 软超时提前返回，实际 {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.downcast_ref::<ApiError>()
+                .is_some_and(|e| e.outcome_unknown),
+            "未写入即断连必须返回 outcome_unknown=true: {err:?}"
+        );
+        rt.client.close().await;
+    }
+
+    // 场景 B2：write_observed 已完成，但在软超时到期前 runtime.client.is_live() 变为 false，绝不得伪造确认成功。
+    {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
+        ag.set_dispatch_soft_confirm_timeout_ms_for_test(160);
+        let turn_id = "agy-turn-dead-pipe-guard";
+        let item_id = format!("{turn_id}-user");
+        let user_item = json!({
+            "id": item_id,
+            "type": "userMessage",
+            "clientId": "client-dead-pipe-guard",
+            "content": [{ "type": "text", "text": "断连保护" }]
+        });
+        let mut turn = json!({
+            "id": turn_id,
+            "status": "inProgress",
+            "turnStartedAtMs": now_ms(),
+            "items": []
+        });
+        elves_protocol_types::TurnMut::new(&mut turn).set_pending_user_item(user_item);
+        elves_protocol_types::TurnMut::new(&mut turn).set_pending_prompts(1);
+        let (confirmation_tx, received) = oneshot::channel();
+        ag.commit_dispatched_turn(
+            AUDIT_THREAD_ID,
+            turn_id,
+            &turn,
+            None,
+            &rt.native_session_id,
+            false,
+            now_ms(),
+            confirmation_tx,
+        )
+        .await
+        .unwrap();
+
+        let (written_tx, write_observed) = oneshot::channel::<()>();
+        written_tx.send(()).unwrap();
+        let rt_close = rt.clone();
+        let ag_close = ag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            rt_close.client.close().await;
+            tokio::time::sleep(Duration::from_millis(240)).await;
+            let _ = ag_close.prompt_confirmations.lock().await.remove(turn_id);
+        });
+
+        let err = ag
+            .await_dispatch_confirmation(
+                AUDIT_THREAD_ID,
+                turn_id,
+                &item_id,
+                &rt,
+                None,
+                None,
+                None,
+                input_receipt::InputMatcher::Fallback {
+                    expected_text: Some("断连保护".into()),
+                    media_count: 0,
+                },
+                input_receipt::TranscriptOrigin::FreshNew,
+                HashSet::new(),
+                write_observed,
+                now_ms(),
+                received,
+            )
+            .await
+            .expect_err("软超时前连接断开（is_live=false）绝不得伪造确认成功");
+        assert!(
+            err.downcast_ref::<ApiError>()
+                .is_some_and(|e| e.outcome_unknown),
+            "连接断开后应返回 outcome_unknown=true: {err:?}"
+        );
+    }
+}
+
+async fn seed_soft_steering_existing_history(
+    dir: &Path,
+    ag: &Arc<Antigravity>,
+    rt: &Arc<ActiveRuntime>,
+) -> PathBuf {
+    let path = transcript_logs_dir(dir, "audit").join("transcript_full.jsonl");
+    let existing_lines = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "created_at": "2026-11-26T10:00:00Z",
+            "step_index": 0,
+            "content": "<USER_REQUEST>\n历史首轮问题\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>"
+        }),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-11-26T10:00:05Z",
+            "step_index": 1,
+            "content": "历史首轮回复"
+        })
+    );
+    std::fs::write(&path, existing_lines).unwrap();
+    rt.client
+        .request_with_timeout(
+            "fixture/path",
+            json!({ "path": &path }),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
+        .await
+        .unwrap();
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+    c.history_loaded = true;
+    c.turns = vec![json!({
+        "id": "turn-hist-0",
+        "status": "completed",
+        "items": [
+            {
+                "id": "u-hist-0",
+                "type": "userMessage",
+                "content": [{ "type": "text", "text": "历史首轮问题" }]
+            },
+            {
+                "id": "a-hist-0",
+                "type": "agentMessage",
+                "text": "历史首轮回复"
+            }
+        ]
+    })]
+    .into();
+    c.confirmed_input_steps.insert("u-hist-0".into(), 0);
+    ag.persist_locked(&mut saved, Some(AUDIT_THREAD_ID))
+        .await
+        .unwrap();
+    path
+}
+
+async fn flush_soft_steering_row(rt: &ActiveRuntime, step: u64, text: &str) {
+    rt.client
+        .request_with_timeout(
+            "fixture/flushRow",
+            json!({ "step": step, "text": text }),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
+        .await
+        .unwrap();
+}
+
+fn append_recent_external_continue_row(path: &Path, step_index: u64) {
+    use std::io::Write as _;
+    let recent_ext = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    let ext_row = format!(
+        "{}\n",
+        json!({
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "created_at": recent_ext,
+            "step_index": step_index,
+            "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>"
+        })
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(ext_row.as_bytes())
+        .unwrap();
+}
+
+async fn send_soft_continue_message(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    client_id: &str,
+) -> (Value, String, String) {
+    ag.set_dispatch_soft_confirm_timeout_ms_for_test(120);
+    let send_a = ag
+        .command(
+            "send",
+            &json!({
+                "threadId": AUDIT_THREAD_ID,
+                "clientUserMessageId": client_id,
+                "prompt": "继续"
+            }),
+            auth,
+        )
+        .await
+        .expect("消息 A 应经 acp_pipe_written 软超时返回 accepted");
+    let item_a_id = send_a["item"]["id"].as_str().unwrap().to_owned();
+    let active_turn_id = ag
+        .conversation(AUDIT_THREAD_ID)
+        .await
+        .unwrap()
+        .active_turn_id
+        .clone()
+        .expect("活跃轮次 ID");
+    (send_a, item_a_id, active_turn_id)
+}
+
+async fn steer_same_text_and_locate_item(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    turn_id: &str,
+    client_id: &str,
+) -> String {
+    enqueue_audit_message(
+        ag,
+        AUDIT_THREAD_ID,
+        json!({ "clientUserMessageId": client_id, "prompt": "继续" }),
+        1,
+    )
+    .await;
+    let resp = ag
+        .command(
+            "steerQueued",
+            &json!({ "threadId": AUDIT_THREAD_ID, "messageId": client_id }),
+            auth,
+        )
+        .await
+        .expect("同文引导 B 应经 prompt_superseded 进入 pendingSteering");
+    assert_eq!(
+        resp["pendingSteering"], true,
+        "前序同文 A 约束下 B 必须先入待生效层: {resp}"
+    );
+    let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    let turn = conv.turns.iter().find(|t| t["id"] == turn_id).unwrap();
+    turn["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["clientId"] == client_id)
+        .and_then(|it| it["id"].as_str())
+        .expect("活跃轮次应包含已受理的待生效引导 B")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn opt061_must3_soft_confirmed_initial_message_same_text_steer_never_steals_step_index() {
+    let build_script = || {
+        r#"if(q.method==='fixture/path'){globalThis.path=q.params.path;console.log(JSON.stringify({id:q.id,result:{}}));}
+        else if(q.method==='session/prompt'){
+            globalThis.prompts=(globalThis.prompts||0)+1;
+            if(globalThis.prompts===1){globalThis.firstPromptId=q.id;}
+            else if(globalThis.prompts===2){
+                if(globalThis.firstPromptId!==undefined){
+                    console.log(JSON.stringify({id:globalThis.firstPromptId,result:{stopReason:'end_turn'}}));
+                    globalThis.firstPromptId=undefined;
+                }
+                globalThis.secondPromptId=q.id;
+            }
+        }
+        else if(q.method==='fixture/flushRow'){
+            require('fs').appendFileSync(globalThis.path,JSON.stringify({
+                type:'USER_INPUT',
+                source:'USER_EXPLICIT',
+                status:'DONE',
+                created_at:new Date().toISOString(),
+                step_index:q.params.step,
+                content:'<USER_REQUEST>\n'+q.params.text+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>'
+            })+'\n');
+            console.log(JSON.stringify({id:q.id,result:{}}));
+        }
+        else if(q.id!==undefined){console.log(JSON.stringify({id:q.id,result:{}}));}"#
+    };
+
+    async fn wait_bound_step(
+        ag: &Antigravity,
+        turn_id: &str,
+        item_id: &str,
+        want_step: u64,
+        require_promoted: bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ag.wake_turn_steering_promoter(turn_id);
+            let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+            if conv.confirmed_input_steps.get(item_id).copied() == Some(want_step) {
+                if !require_promoted {
+                    return;
+                }
+                let turn = conv.turns.iter().find(|t| t["id"] == turn_id).unwrap();
+                let item = turn["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|it| it["id"] == item_id)
+                    .unwrap();
+                if item["pendingSteering"] != true {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {item_id} 绑定 step={want_step} 超时，当前 confirmed_input_steps={:?}",
+                conv.confirmed_input_steps
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    // 分支 1（采样后 A 才刷盘）：A 走 acp_pipe_written 软确认 -> 紧发同文引导 B -> 仅刷盘 A(step=2) 时 B 绝不抢认假转正 -> 再刷盘 B(step=3) 后 A=2、B=3。
+    {
+        let (dir, ag, auth, rt) = audit_fixture(build_script(), false, true).await;
+        let _ = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        let (send_a, item_a_id, active_turn_id) =
+            send_soft_continue_message(&ag, &auth, "must3-a-1").await;
+        assert_eq!(send_a["confirmed"], true);
+        assert!(
+            !ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .contains_key(&item_a_id),
+            "软超时刚返回时 A 尚未落盘，confirmed_input_steps 尚无 A"
+        );
+
+        let item_b_id =
+            steer_same_text_and_locate_item(&ag, &auth, &active_turn_id, "must3-b-1").await;
+
+        // 仅刷盘 A（step_index: 2），等待晋升器扫描并断言 B 绝未抢认 step=2 假转正。
+        flush_soft_steering_row(&rt, 2, "继续").await;
+        wait_bound_step(&ag, &active_turn_id, &item_a_id, 2, false).await;
+        for _ in 0..5 {
+            ag.wake_turn_steering_promoter(&active_turn_id);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+            assert_eq!(conv.confirmed_input_steps.get(&item_a_id).copied(), Some(2));
+            assert_eq!(
+                conv.confirmed_input_steps.get(&item_b_id).copied(),
+                None,
+                "仅刷盘 A 时 B 绝不得抢认 A 的 step_index=2"
+            );
+            let turn = conv
+                .turns
+                .iter()
+                .find(|t| t["id"] == active_turn_id)
+                .unwrap();
+            let b_item = turn["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|it| it["id"] == item_b_id)
+                .unwrap();
+            assert_eq!(
+                b_item["pendingSteering"], true,
+                "仅刷盘 A 时 B 必须继续保持 pendingSteering=true，绝不假转正"
+            );
+        }
+
+        // 再刷盘 B（step_index: 3）：B 必须精确绑定 step=3 并转正，A 保持 2。
+        flush_soft_steering_row(&rt, 3, "继续").await;
+        wait_bound_step(&ag, &active_turn_id, &item_b_id, 3, true).await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .get(&item_a_id)
+                .copied(),
+            Some(2)
+        );
+        rt.client.close().await;
+    }
+
+    // 分支 2（A 在 B 派发前刚刷盘但后台 backfill 尚未跑）：steering_receipt 同步回扫当场绑定 A=2，
+    // 随后 B 不会抢认 2 也不会被误跳过，刷盘 B(step=3) 后精确绑定 B=3。
+    {
+        let (dir, ag, auth, rt) = audit_fixture(build_script(), false, true).await;
+        let _ = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        let (_, item_a_id, active_turn_id) =
+            send_soft_continue_message(&ag, &auth, "must3-a-2").await;
+
+        // 在派发 B 前刷盘 A(step=2)，并模拟 backfill 尚在休眠期（confirmed_input_steps 未含 A）。
+        flush_soft_steering_row(&rt, 2, "继续").await;
+        {
+            let mut saved = ag.saved.lock().await;
+            if let Some(c) = saved.conversations.get_mut(AUDIT_THREAD_ID) {
+                c.confirmed_input_steps.remove(&item_a_id);
+                ag.persist_locked(&mut saved, None).await.unwrap();
+            }
+        }
+        ag.mark_soft_confirmed_unbound(&active_turn_id, &item_a_id, now_ms(), None);
+
+        let item_b_id =
+            steer_same_text_and_locate_item(&ag, &auth, &active_turn_id, "must3-b-2").await;
+
+        // 派发 B 的同步回扫必须已当场把 A 绑定进 confirmed_input_steps=2，且 B 未抢认 2。
+        {
+            let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+            assert_eq!(
+                conv.confirmed_input_steps.get(&item_a_id).copied(),
+                Some(2),
+                "A 在 B 派发前已刷盘时，steering_receipt 同步回扫必须当场绑定 A=2"
+            );
+            assert_eq!(
+                conv.confirmed_input_steps.get(&item_b_id).copied(),
+                None,
+                "B 尚未刷盘时绝不得抢认已绑定给 A 的 step=2"
+            );
+        }
+
+        // 刷盘 B(step=3)：因 A 已同步绑定且未武装多余跳过，B 必须精确绑定 3 且不被误跳过。
+        flush_soft_steering_row(&rt, 3, "继续").await;
+        wait_bound_step(&ag, &active_turn_id, &item_b_id, 3, true).await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .get(&item_a_id)
+                .copied(),
+            Some(2)
+        );
+        rt.client.close().await;
+    }
+
+    // 分支 3（复验 Helium R-2）：前 10s 内已有外部 CLI 落盘的同文 "继续"（step=2，未登记进 confirmed_input_steps），
+    // 本轮 A("继续") 走软超时确认且尚未刷盘，紧接发同文引导 B("继续") 时同步回扫与后台 backfill 必须受 A 的 baseline_cursor 约束，
+    // 绝不得把外部旧 step=2 错绑给 A，随后刷盘 A=3 与 B=4 严格绑定 A=3、B=4。
+    {
+        let (dir, ag, auth, rt) = audit_fixture(build_script(), false, true).await;
+        let path = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        append_recent_external_continue_row(&path, 2);
+        let (_, item_a_id, active_turn_id) =
+            send_soft_continue_message(&ag, &auth, "must3-a-3").await;
+        let item_b_id =
+            steer_same_text_and_locate_item(&ag, &auth, &active_turn_id, "must3-b-3").await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .get(&item_a_id)
+                .copied(),
+            None,
+            "前 10s 外部同文 step=2 绝不得被同步回扫或后台 backfill 错绑给尚未刷盘的本轮 A"
+        );
+        flush_soft_steering_row(&rt, 3, "继续").await;
+        wait_bound_step(&ag, &active_turn_id, &item_a_id, 3, false).await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .get(&item_b_id)
+                .copied(),
+            None
+        );
+        flush_soft_steering_row(&rt, 4, "继续").await;
+        wait_bound_step(&ag, &active_turn_id, &item_b_id, 4, true).await;
+        assert_eq!(
+            ag.conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .confirmed_input_steps
+                .get(&item_a_id)
+                .copied(),
+            Some(3)
+        );
+        rt.client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn opt061_must1_soft_timeout_same_text_steering_stop_and_cancel_no_false_promote() {
+    async fn spawn_stop_cancel_fixture(
+        flush_a_on_cancel: bool,
+        cancel_second_early: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Antigravity>,
+        HarnessAuthorization,
+        Arc<ActiveRuntime>,
+    ) {
+        let flush_js = r#"require('fs').appendFileSync(globalThis.path,JSON.stringify({type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',created_at:new Date().toISOString(),step_index:2,content:'<USER_REQUEST>\n继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>'})+'\n');"#;
+        let second_branch = if cancel_second_early {
+            format!(
+                "{flush_js}console.log(JSON.stringify({{id:q.id,result:{{stopReason:'cancelled'}}}}));"
+            )
+        } else {
+            "if(globalThis.firstPromptId!==undefined){console.log(JSON.stringify({id:globalThis.firstPromptId,result:{stopReason:'end_turn'}}));globalThis.firstPromptId=undefined;}globalThis.secondPromptId=q.id;".to_owned()
+        };
+        let cancel_flush = if flush_a_on_cancel { flush_js } else { "" };
+        let script = format!(
+            "require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);\
+            if(q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}\
+            if(q.method==='fixture/path'){{globalThis.path=q.params.path;console.log(JSON.stringify({{id:q.id,result:{{}}}}));}}\
+            else if(q.method==='session/prompt'){{globalThis.prompts=(globalThis.prompts||0)+1;if(globalThis.prompts===1){{globalThis.firstPromptId=q.id;}}else if(globalThis.prompts===2){{{second_branch}}}}}\
+            else if(q.method==='session/cancel'){{{cancel_flush}if(globalThis.secondPromptId!==undefined){{console.log(JSON.stringify({{id:globalThis.secondPromptId,result:{{stopReason:'cancelled'}}}}));globalThis.secondPromptId=undefined;}}}}\
+            else if(q.id!==undefined){{console.log(JSON.stringify({{id:q.id,result:{{}}}}));}}}});"
+        );
+        audit_fixture_with_dir_script(
+            move |_| script,
+            AUDIT_THREAD_ID,
+            "audit",
+            "隔离协议验证",
+            Vec::new(),
+            None,
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn start_soft_a(
+        ag: &Arc<Antigravity>,
+        auth: &HarnessAuthorization,
+        client_id: &str,
+    ) -> (String, String) {
+        ag.set_steering_recheck_interval(Duration::from_millis(25));
+        let (_, item_a_id, active_turn_id) = send_soft_continue_message(ag, auth, client_id).await;
+        (item_a_id, active_turn_id)
+    }
+
+    async fn assert_returned_b(
+        ag: &Antigravity,
+        item_a_id: &str,
+        expected_a_step: Option<u64>,
+        item_b_id: Option<&str>,
+        b_client_id: &str,
+        wait_idle: bool,
+    ) {
+        if wait_idle {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ag
+                .conversation(AUDIT_THREAD_ID)
+                .await
+                .unwrap()
+                .active_turn_id
+                .is_some()
+            {
+                assert!(Instant::now() < deadline, "等待轮次结束超时");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+        assert_eq!(
+            conv.confirmed_input_steps.get(item_a_id).copied(),
+            expected_a_step
+        );
+        if let Some(bid) = item_b_id {
+            assert_eq!(conv.confirmed_input_steps.get(bid).copied(), None);
+        }
+        let has_b_in_turns = conv.turns.iter().any(|t| {
+            t["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|it| it["clientId"] == b_client_id)
+        });
+        assert!(
+            !has_b_in_turns,
+            "未生效同文引导 {b_client_id} 绝不得留在正文中"
+        );
+        assert!(
+            conv.remote_queue
+                .messages
+                .iter()
+                .any(|m| m.id == b_client_id),
+            "未生效同文引导 {b_client_id} 必须退回排队区"
+        );
+    }
+
+    // 场景 ①：A 软超时 + 同文引导 B 入 pendingSteering + 停止瞬间仅刷盘 A(step=2) -> A=2，B 退回排队区且正文无 B。
+    {
+        let (dir, ag, auth, rt) = spawn_stop_cancel_fixture(true, false).await;
+        let _ = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        let (item_a_id, turn_id) = start_soft_a(&ag, &auth, "must1-a-1").await;
+        let item_b_id = steer_same_text_and_locate_item(&ag, &auth, &turn_id, "must1-b-1").await;
+        ag.command("stop", &json!({ "threadId": AUDIT_THREAD_ID }), &auth)
+            .await
+            .unwrap();
+        assert_returned_b(
+            &ag,
+            &item_a_id,
+            Some(2),
+            Some(&item_b_id),
+            "must1-b-1",
+            true,
+        )
+        .await;
+        rt.client.close().await;
+    }
+
+    // 场景 ②：早认窗口内（B 尚未入 pendingSteering）仅刷盘 A(step=2) 即收到 cancelled -> A=2，B 退回排队区绝不假转正。
+    {
+        let (dir, ag, auth, rt) = spawn_stop_cancel_fixture(false, true).await;
+        let _ = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        let (item_a_id, _) = start_soft_a(&ag, &auth, "must1-a-2").await;
+        enqueue_audit_message(
+            &ag,
+            AUDIT_THREAD_ID,
+            json!({ "clientUserMessageId": "must1-b-2", "prompt": "继续" }),
+            1,
+        )
+        .await;
+        let steer_err = ag
+            .command(
+                "steerQueued",
+                &json!({ "threadId": AUDIT_THREAD_ID, "messageId": "must1-b-2" }),
+                &auth,
+            )
+            .await
+            .expect_err("早认窗口中断且仅刷盘 A 时，未刷盘的 B 必须退回排队区并返回暂停错误");
+        assert!(
+            steer_err.to_string().contains("未生效的引导已退回排队区"),
+            "错误文案应说明未生效引导已退回排队区: {steer_err}"
+        );
+        assert_returned_b(&ag, &item_a_id, Some(2), None, "must1-b-2", false).await;
+        rt.client.close().await;
+    }
+
+    // 场景 ③：前 10s 存在外部同文 step=2，本轮 A 软超时未刷盘 + B 未刷盘即 stop -> A/B 均不误绑外部 step=2，B 退回排队区。
+    {
+        let (dir, ag, auth, rt) = spawn_stop_cancel_fixture(false, false).await;
+        let path = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        append_recent_external_continue_row(&path, 2);
+        let (item_a_id, turn_id) = start_soft_a(&ag, &auth, "must1-a-3").await;
+        let item_b_id = steer_same_text_and_locate_item(&ag, &auth, &turn_id, "must1-b-3").await;
+        ag.command("stop", &json!({ "threadId": AUDIT_THREAD_ID }), &auth)
+            .await
+            .unwrap();
+        assert_returned_b(&ag, &item_a_id, None, Some(&item_b_id), "must1-b-3", true).await;
+        rt.client.close().await;
+    }
+
+    // 场景 ④（复验 F4）：前 10s 存在外部同文 step=2，本轮 A 软超时确认 + B 入 pendingSteering，
+    // 在点 stop 前 A 先刷盘到 step=3 且被后台认领清出 soft_confirmed_unbound_items（B 未刷盘）：
+    // 持久留存的 turn_baseline_cursor 与前序步号下界双防线必须阻止 B 抢认外部 step=2 假转正。
+    {
+        let (dir, ag, auth, rt) = spawn_stop_cancel_fixture(false, false).await;
+        let path = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        append_recent_external_continue_row(&path, 2);
+        let (item_a_id, turn_id) = start_soft_a(&ag, &auth, "must1-a-4").await;
+        let item_b_id = steer_same_text_and_locate_item(&ag, &auth, &turn_id, "must1-b-4").await;
+        // 模拟 A 刷盘 step=3 且已被后台 backfill 认领进 confirmed_input_steps 并删空 soft_confirmed_unbound_items。
+        append_recent_external_continue_row(&path, 3);
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+            c.confirmed_input_steps.insert(item_a_id.clone(), 3);
+            ag.persist_locked(&mut saved, None).await.unwrap();
+        }
+        ag.clear_soft_confirmed_unbound_item(Some(&turn_id), &item_a_id);
+        ag.command("stop", &json!({ "threadId": AUDIT_THREAD_ID }), &auth)
+            .await
+            .unwrap();
+        assert_returned_b(
+            &ag,
+            &item_a_id,
+            Some(3),
+            Some(&item_b_id),
+            "must1-b-4",
+            true,
+        )
+        .await;
+        rt.client.close().await;
+    }
+
+    // 场景 ⑤（复验 Neon P3）：同步回扫期间遭遇瞬态读盘失败（io_error -> rescan_cursor == None）时，
+    // prepare_steering_receipt 在 skip_initial_even_nonempty == true 下必须优先回退到发 A 前的 initial_baseline_cursor。
+    {
+        let (dir, ag, auth, rt) = spawn_stop_cancel_fixture(false, false).await;
+        let path = seed_soft_steering_existing_history(dir.path(), &ag, &rt).await;
+        let base_cur = rt
+            .receipt_source
+            .clone()
+            .unwrap()
+            .baseline(input_receipt::TranscriptOrigin::Existing)
+            .await
+            .expect("已有历史文件应能读取基线游标");
+        let (item_a_id, turn_id) = start_soft_a(&ag, &auth, "must1-a-5").await;
+        ag.mark_soft_confirmed_unbound(&turn_id, &item_a_id, now_ms(), Some(base_cur.clone()));
+        // 模拟同步回扫瞬间文件暂不可读触发 io_error，随后验证 cursor 精确回退到 initial_baseline_cursor。
+        let bak_path = path.with_extension("jsonl.bak");
+        std::fs::rename(&path, &bak_path).unwrap();
+        let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+        let blocks = vec![json!({ "type": "text", "text": "继续" })];
+        let mut prep = ag.steering_receipt(&conv, &rt, &blocks, "must1-b-5").await;
+        std::fs::rename(&bak_path, &path).unwrap();
+        assert!(prep.skip_initial_even_nonempty);
+        assert!(
+            prep.cursor.is_some(),
+            "同步回扫瞬态 I/O 失败时必须回退至 initial_baseline_cursor 而非返回 None"
+        );
+        // 进一步端到端验证该回退游标确实位于 A 之前且武装了跳过凭据：追加 A(step=2) 与 B(step=3) 后精确跳过 A 命中 B(step=3)。
+        append_recent_external_continue_row(&path, 2);
+        append_recent_external_continue_row(&path, 3);
+        let target_b = input_receipt::InputLookupTarget {
+            item_id: "item-b-5".into(),
+            matcher: prep.promotion_matcher.clone(),
+            dispatched_at: now_ms(),
+        };
+        let lookup = rt
+            .receipt_source
+            .as_ref()
+            .unwrap()
+            .lookup_inputs_allowing_nonempty_initial_skip(
+                &mut prep.cursor,
+                std::slice::from_ref(&target_b),
+                input_receipt::LookupOptions {
+                    claimed_steps: &prep.claimed_steps,
+                    origin: prep.origin,
+                    initial_skip: prep.initial_skip.as_ref(),
+                    full_rescan_from_since: false,
+                    expect_existing_transcript: true,
+                    timing: None,
+                },
+                prep.initial_dispatched_at_ms,
+            );
+        assert_eq!(
+            lookup.matched.first().map(|m| m.step_index),
+            Some(3),
+            "回退到 initial_baseline_cursor 后必须精确跳过刚落盘的 A(step=2) 并命中 B(step=3)"
+        );
+        rt.client.close().await;
+    }
+}
+
+async fn setup_r3_must4_reconcile_case(
+    tid: &str,
+    nid: &str,
+    rows: &[(u64, &str, i64)],
+    turns: Vec<Value>,
+    confirmed_steps: &[(&str, u64)],
+    pending: &[(&str, &str, &str, &str, u64)],
+) -> (tempfile::TempDir, Arc<Antigravity>) {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    ag.set_steering_recheck_interval(Duration::from_millis(20));
+    let gemini_root = dir.path().join("gemini-root");
+    let log_path = gemini_root
+        .join("antigravity-cli")
+        .join("brain")
+        .join(nid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&log_path).unwrap();
+        for &(step, text, age_secs) in rows {
+            let ts = (chrono::Utc::now() - chrono::Duration::seconds(age_secs)).to_rfc3339();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "status": "DONE",
+                    "created_at": ts,
+                    "step_index": step,
+                    "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>")
+                })
+            )
+            .unwrap();
+        }
+    }
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut c = test_conversation(tid, nid, default_local_env_config());
+        c.turns = turns.into();
+        for &(iid, step) in confirmed_steps {
+            c.confirmed_input_steps.insert(iid.into(), step);
+        }
+        for &(turn_id, item_id, msg_id, text, ts) in pending {
+            c.pending_steering_records.insert(
+                item_id.into(),
+                PendingSteeringRecord {
+                    item_id: item_id.into(),
+                    turn_id: turn_id.into(),
+                    message_id: msg_id.into(),
+                    payload: json!({ "clientUserMessageId": msg_id, "prompt": text }),
+                    compact: false,
+                    queued_created_at: ts,
+                    dispatched_at_ms: ts,
+                    before_ids: Vec::new(),
+                    after_ids: Vec::new(),
+                    direct: false,
+                    expected_text: Some(text.into()),
+                    media_count: 0,
+                    injected_side_boundary: false,
+                },
+            );
+        }
+        saved.conversations.insert(tid.into(), c);
+        ag.persist_locked(&mut saved, None).await.unwrap();
+    }
+    (dir, ag)
+}
+
+#[tokio::test]
+async fn opt061_r3_must4_cross_turn_restart_and_rewind_no_false_reject() {
+    let u_item = |id: &str, cid: &str, text: &str, pending: bool, ts: u64| {
+        json!({
+            "id": id, "clientId": cid, "type": "userMessage", "status": "completed",
+            "pendingSteering": pending, "sentAtMs": ts,
+            "content": [{ "type": "text", "text": text }]
+        })
+    };
+    let now = now_ms();
+
+    // ① 跨轮重启恢复：turn-1 含已落盘 step=22 的 B1，turn-2 含 bound_step=50 的 X 与未落盘 B2：
+    //    B1 必须精确命中 step=22 转正保留在正文，B2 判 Ineffective 退回排队区。
+    let (_d1, ag1) = setup_r3_must4_reconcile_case(
+        "antigravity-r3-must4-cross-turn",
+        "99999999-9999-4999-8999-000000000001",
+        &[(20, "首轮初始", 25), (22, "首轮引导B1", 20), (50, "次轮初始X", 5)],
+        vec![
+            json!({ "id": "turn-1", "status": "completed", "turnStartedAtMs": now - 25_000, "items": [
+                u_item("t1-u0", "t1-c0", "首轮初始", false, now - 25_000),
+                u_item("t1-b1", "t1-cb1", "首轮引导B1", true, now - 20_000),
+            ]}),
+            json!({ "id": "turn-2", "status": "completed", "turnStartedAtMs": now - 5_000, "items": [
+                u_item("t2-x", "t2-cx", "次轮初始X", false, now - 5_000),
+                u_item("t2-b2", "t2-cb2", "次轮未落盘B2", true, now - 2_000),
+            ]}),
+        ],
+        &[("t1-u0", 20), ("t2-x", 50)],
+        &[
+            ("turn-1", "t1-b1", "t1-cb1", "首轮引导B1", now - 20_000),
+            ("turn-2", "t2-b2", "t2-cb2", "次轮未落盘B2", now - 2_000),
+        ],
+    )
+    .await;
+    let st1 = ag1
+        .reconcile_pending_steerings_once(
+            "antigravity-r3-must4-cross-turn",
+            None,
+            true,
+            true,
+            false,
+            2,
+        )
+        .await;
+    assert!(matches!(st1, steering::ReconcileOnceStatus::Settled));
+    let c1 = ag1
+        .conversation("antigravity-r3-must4-cross-turn")
+        .await
+        .unwrap();
+    assert_eq!(c1.confirmed_input_steps.get("t1-b1").copied(), Some(22));
+    assert!(c1.turns.iter().any(|t| {
+        t["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|it| it["id"] == "t1-b1" && it["pendingSteering"] != true)
+    }));
+    assert!(!c1.turns.iter().any(|t| {
+        t["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|it| it["id"] == "t2-b2")
+    }));
+    assert!(c1.remote_queue.messages.iter().any(|m| m.id == "t2-cb2"));
+
+    // ② /rewind 步号从 50 倒退回 20 后的新分支已落盘引导 step=22 不得被前序 bound_step=50 误杀。
+    let (_d2, ag2) = setup_r3_must4_reconcile_case(
+        "antigravity-r3-must4-rewind",
+        "99999999-9999-4999-8999-000000000002",
+        &[
+            (50, "回退前旧主干", 15),
+            (20, "回退后首条", 8),
+            (22, "回退后新分支引导", 3),
+        ],
+        vec![json!({ "id": "turn-rw", "status": "completed", "turnStartedAtMs": now - 15_000, "items": [
+            u_item("rw-old", "rw-cold", "回退前旧主干", false, now - 15_000),
+            u_item("rw-b", "rw-cb", "回退后新分支引导", true, now - 3_000),
+        ]})],
+        &[("rw-old", 50)],
+        &[("turn-rw", "rw-b", "rw-cb", "回退后新分支引导", now - 3_000)],
+    )
+    .await;
+    let st2 = ag2
+        .reconcile_pending_steerings_once(
+            "antigravity-r3-must4-rewind",
+            Some("turn-rw"),
+            true,
+            false,
+            false,
+            2,
+        )
+        .await;
+    assert!(matches!(st2, steering::ReconcileOnceStatus::Settled));
+    let c2 = ag2
+        .conversation("antigravity-r3-must4-rewind")
+        .await
+        .unwrap();
+    assert_eq!(c2.confirmed_input_steps.get("rw-b").copied(), Some(22));
+    assert!(c2.remote_queue.messages.is_empty());
+
+    // ③ 无 /rewind 跨重启（无内存 turn_baseline_cursor）：前 10s 外部同文 step=2 + 本轮 A 绑 step=3，
+    //    未落盘同文 B 仍被同轮下界拦截，绝不倒退抢认 step=2，且会话清理时同步清除 turn_baseline_cursors。
+    let (d3, ag3) = setup_r3_must4_reconcile_case(
+        "antigravity-r3-must4-floor-no-rewind",
+        "99999999-9999-4999-8999-000000000003",
+        &[(2, "继续", 12), (3, "继续", 4)],
+        vec![json!({ "id": "turn-fl", "status": "completed", "turnStartedAtMs": now - 5_000, "items": [
+            u_item("fl-a", "fl-ca", "继续", false, now - 4_000),
+            u_item("fl-b", "fl-cb", "继续", true, now - 2_000),
+        ]})],
+        &[("fl-a", 3)],
+        &[("turn-fl", "fl-b", "fl-cb", "继续", now - 2_000)],
+    )
+    .await;
+    let st3 = ag3
+        .reconcile_pending_steerings_once(
+            "antigravity-r3-must4-floor-no-rewind",
+            Some("turn-fl"),
+            true,
+            false,
+            false,
+            2,
+        )
+        .await;
+    assert!(matches!(st3, steering::ReconcileOnceStatus::Settled));
+    let c3 = ag3
+        .conversation("antigravity-r3-must4-floor-no-rewind")
+        .await
+        .unwrap();
+    assert_eq!(c3.confirmed_input_steps.get("fl-b").copied(), None);
+    assert!(c3.remote_queue.messages.iter().any(|m| m.id == "fl-cb"));
+
+    let src = input_receipt::Source::detect_from_root(
+        d3.path().join("gemini-root"),
+        "99999999-9999-4999-8999-000000000003",
+        true,
+    )
+    .unwrap();
+    let cur = src
+        .baseline(input_receipt::TranscriptOrigin::Existing)
+        .await;
+    ag3.mark_soft_confirmed_unbound("turn-fl", "fl-a", now, cur);
+    assert!(ag3.turn_baseline_cursor("turn-fl").is_some());
+    ag3.clear_steering_state_for_conversation(&c3);
+    assert!(ag3.turn_baseline_cursor("turn-fl").is_none());
+
+    // ④ 复验 Carbon #2 / Neon P3：转录开头早年历史第 1 轮做过 /rewind（step=5 -> step=2），
+    //    后续正常推进到第 5 轮（外部同文 step=100、本轮 A 绑 step=101、B 未落盘）：早年回退绝不瘫痪本轮下界。
+    let (_d4, ag4) = setup_r3_must4_reconcile_case(
+        "antigravity-r3-must4-early-rewind-floor",
+        "99999999-9999-4999-8999-000000000004",
+        &[
+            (1, "历史起手", 300),
+            (5, "早年分支", 280),
+            (2, "早年回退后", 260),
+            (100, "继续", 12),
+            (101, "继续", 4),
+        ],
+        vec![json!({ "id": "turn-5", "status": "completed", "turnStartedAtMs": now - 5_000, "items": [
+            u_item("t5-a", "t5-ca", "继续", false, now - 4_000),
+            u_item("t5-b", "t5-cb", "继续", true, now - 2_000),
+        ]})],
+        &[("t5-a", 101)],
+        &[("turn-5", "t5-b", "t5-cb", "继续", now - 2_000)],
+    )
+    .await;
+    let st4 = ag4
+        .reconcile_pending_steerings_once(
+            "antigravity-r3-must4-early-rewind-floor",
+            Some("turn-5"),
+            true,
+            false,
+            false,
+            2,
+        )
+        .await;
+    assert!(matches!(st4, steering::ReconcileOnceStatus::Settled));
+    let c4 = ag4
+        .conversation("antigravity-r3-must4-early-rewind-floor")
+        .await
+        .unwrap();
+    assert_eq!(
+        c4.confirmed_input_steps.get("t5-b").copied(),
+        None,
+        "早年历史 /rewind 绝不得解除第 5 轮同轮下界导致 B 抢认外部 step=100"
+    );
+    assert!(c4.remote_queue.messages.iter().any(|m| m.id == "t5-cb"));
+
+    // ⑤ 复验 Helium R-03：同轮后发引导 B2 已先转正（step=25），前序待核对引导 B1（真实落盘 step=20）
+    //    在无内存游标跨重启核对（启动 Pass 1 与终态核对）下绝不得被后发 B2 拉高下界误杀。
+    let (d5, ag5) = setup_r3_must4_reconcile_case(
+        "antigravity-r3-must4-out-of-order-promote",
+        "99999999-9999-4999-8999-000000000005",
+        &[(10, "首条A", 20), (20, "前序引导B1", 10), (25, "后发引导B2", 5)],
+        vec![json!({ "id": "turn-oo", "status": "completed", "turnStartedAtMs": now - 20_000, "items": [
+            u_item("oo-a", "oo-ca", "首条A", false, now - 20_000),
+            u_item("oo-b1", "oo-cb1", "前序引导B1", true, now - 10_000),
+            u_item("oo-b2", "oo-cb2", "后发引导B2", false, now - 5_000),
+        ]})],
+        &[("oo-a", 10), ("oo-b2", 25)],
+        &[("turn-oo", "oo-b1", "oo-cb1", "前序引导B1", now - 10_000)],
+    )
+    .await;
+    // 先验证启动同步 Pass 1 不误杀 B1（克隆一份 conv 独立测启动 Pass 1）。
+    let mut c5_startup = ag5
+        .conversation("antigravity-r3-must4-out-of-order-promote")
+        .await
+        .unwrap();
+    let pass1 = steering::reconcile_pending_steerings_on_startup_pass1(
+        &mut c5_startup,
+        Some(&d5.path().join("gemini-root")),
+    );
+    assert!(pass1.pass1_completed);
+    assert_eq!(
+        c5_startup.confirmed_input_steps.get("oo-b1").copied(),
+        Some(20)
+    );
+    // 再验证后台两遍核对不误杀 B1。
+    let st5 = ag5
+        .reconcile_pending_steerings_once(
+            "antigravity-r3-must4-out-of-order-promote",
+            Some("turn-oo"),
+            true,
+            false,
+            false,
+            2,
+        )
+        .await;
+    assert!(matches!(st5, steering::ReconcileOnceStatus::Settled));
+    let c5 = ag5
+        .conversation("antigravity-r3-must4-out-of-order-promote")
+        .await
+        .unwrap();
+    assert_eq!(
+        c5.confirmed_input_steps.get("oo-b1").copied(),
+        Some(20),
+        "后发已转正引导 B2(step=25) 绝不得拉高同轮下界误杀前序引导 B1(step=20)"
+    );
+    assert!(c5.remote_queue.messages.is_empty());
+}

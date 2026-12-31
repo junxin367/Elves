@@ -4241,3 +4241,329 @@ async fn agy_016_rework2_persist_rollback_preserves_passive_settle_gen_and_rever
 
     rt.client.close().await;
 }
+
+#[tokio::test]
+async fn opt060_account_usage_cold_sessions_zero_blob_hydration_and_cache_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = default_local_env_config();
+    let inst_id = cfg.instance_id();
+    let big_output = "A".repeat(48 * 1024);
+
+    let make_own_turn = |turn_id: &str, idx: usize, input: u64, output: u64| {
+        json!({
+            "id": turn_id,
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_000_000u64 + idx as u64 * 1000,
+            "turnCompletedAtMs": 1_700_000_000_500u64 + idx as u64 * 1000,
+            "_acpUsage": {
+                "inputTokens": input,
+                "outputTokens": output,
+                "cachedReadTokens": 10,
+                "thoughtTokens": 5,
+                "totalTokens": input + 10 + output
+            },
+            "items": [
+                {
+                    "id": format!("{turn_id}-u"),
+                    "type": "userMessage",
+                    "status": "completed",
+                    "content": [{ "type": "text", "text": format!("冷会话问题 {idx}") }]
+                },
+                {
+                    "id": format!("{turn_id}-cmd"),
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "command": "echo big",
+                    "aggregatedOutput": format!("blob-{idx}-{big_output}")
+                },
+                {
+                    "id": format!("{turn_id}-a"),
+                    "type": "agentMessage",
+                    "status": "completed",
+                    "text": format!("冷会话回复 {idx}")
+                }
+            ]
+        })
+    };
+
+    // 1) 写入 10 个含大输出存根的冷会话 + 1 个纯继承历史分支冷会话（不应计入统计也不得污染 totalIncomplete）。
+    {
+        let mut saved = ag.saved.lock().await;
+        for i in 0..10usize {
+            let tid = format!("antigravity-opt060-cold-{i}");
+            let native_id = format!("55555555-5555-4555-8555-{i:012}");
+            let mut conv = test_conversation(&tid, &native_id, cfg.clone());
+            conv.cwd = dir.path().to_string_lossy().into_owned();
+            conv.updated_at = 1_700_000_000_000 + i as u64 * 1000;
+            // 同时混入 1 轮继承历史 + 1 轮自有轮次，验证继承前缀在冷路径同样被准确跳过。
+            let mut inherited = make_own_turn(&format!("cold-{i}-inh"), i, 9999, 999);
+            inherited["_agyInheritedHistory"] = json!(true);
+            let own = make_own_turn(&format!("cold-{i}-own"), i, 100, 20);
+            conv.turns = vec![inherited, own].into();
+            saved.conversations.insert(tid.clone(), conv);
+            ag.persist_locked(&mut saved, Some(&tid)).await.unwrap();
+        }
+        let pure_inherited_tid = "antigravity-opt060-cold-inherited-only";
+        let mut pure_inherited = test_conversation(
+            pure_inherited_tid,
+            "55555555-5555-4555-8555-999999999999",
+            cfg.clone(),
+        );
+        pure_inherited.cwd = dir.path().to_string_lossy().into_owned();
+        pure_inherited.updated_at = 1_700_000_099_000;
+        let mut inh_only = make_own_turn("pure-inh-0", 99, 7777, 777);
+        inh_only["_agyInheritedHistory"] = json!(true);
+        pure_inherited.turns = vec![inh_only].into();
+        saved
+            .conversations
+            .insert(pure_inherited_tid.to_owned(), pure_inherited);
+        ag.persist_locked(&mut saved, Some(pure_inherited_tid))
+            .await
+            .unwrap();
+    }
+
+    // 驱逐全部内存轮次，确认全部冷会话未加载进内存。
+    ag.turn_cache().evict_idle_to_budget(0);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 预置新鲜 usage_cache（覆盖 USAGE_TTL 命中路径）。
+    ag.usage_cache.lock().await.insert(
+        inst_id.clone(),
+        CachedUsage {
+            at: Instant::now(),
+            response: json!({
+                "ok": true,
+                "backend": "antigravity",
+                "instanceId": inst_id,
+                "usage": { "source": "antigravity-acp" }
+            }),
+        },
+    );
+
+    // 1.5) 第 3 轮 MUST-1：在破坏 compressed_blob 之前，先对“未损坏压缩 Blob 的完好冷库”实测一次 account_usage，
+    //      确保单测尺子能真实拦截 `c.turns.len()` 等隐式水合回归（完好库若误水合会立即抬高 loaded_sessions 与 has_pinned_view）。
+    let res_intact = ag.account_usage(cfg.clone(), false).await.unwrap();
+    assert_eq!(res_intact["ok"], true);
+    assert_eq!(res_intact["usage"]["acpSessionTokens"]["sessions"], 10);
+    assert_eq!(res_intact["usage"]["acpSessionTokens"]["totalTokens"], 1300);
+    assert_eq!(
+        ag.turn_cache().stats().loaded_sessions,
+        0,
+        "OPT-060（MUST-1）：完好冷库执行 account_usage 后 loaded_sessions 必须严格为 0"
+    );
+    assert!(
+        ag.saved
+            .read_snapshot()
+            .conversations
+            .values()
+            .all(|c| !c.turns.has_pinned_view()),
+        "OPT-060（MUST-1）：完好冷库执行 account_usage 后全部冷会话不得持有 pinned_view"
+    );
+
+    // 清空冷会话与实例统计缓存，再破坏 SQLite session_item_outputs.compressed_blob 为非法损坏字节 X'FF'，
+    // 验证 unhydrated 冷路径物理零读取/零解压 Blob 且二次调用零重复查库。
+    ag.cold_account_usage_metrics_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    ag.account_usage_token_stats_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("session-store.db")).unwrap();
+        let blob_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_item_outputs", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            blob_count >= 10,
+            "10 个冷会话应至少拆出 10 条大输出 Blob，实际 {blob_count}"
+        );
+        conn.execute(
+            "UPDATE session_item_outputs SET compressed_blob = X'FF'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2) 第 1 次 account_usage：物理零解压 session_item_outputs、零唤醒 TurnSlot，精确聚合 10 个冷会话自有轮次。
+    let loads_before_first = ag.session_store.unhydrated_session_turns_loads();
+    let res1 = ag.account_usage(cfg.clone(), false).await.unwrap();
+    let loads_after_first = ag.session_store.unhydrated_session_turns_loads();
+    assert_eq!(res1["ok"], true);
+    assert_eq!(res1["usage"]["acpSessionTokens"]["totalIncomplete"], false);
+    assert_eq!(res1["usage"]["acpSessionTokens"]["sessions"], 10);
+    // transcript_metrics::input 包含 cachedReadTokens：每轮 input = 100 + 10 = 110，output = 20。
+    assert_eq!(res1["usage"]["acpSessionTokens"]["inputTokens"], 1100);
+    assert_eq!(res1["usage"]["acpSessionTokens"]["outputTokens"], 200);
+    assert_eq!(res1["usage"]["acpSessionTokens"]["totalTokens"], 1300);
+    assert_eq!(
+        ag.turn_cache().stats().loaded_sessions,
+        0,
+        "OPT-060：account_usage 后冷会话 loaded_sessions 必须保持为 0"
+    );
+    assert!(
+        loads_after_first > loads_before_first,
+        "首次冷态 account_usage 应走 unhydrated 只读路径"
+    );
+
+    // 3) 第 2 次 account_usage：命中实例指纹与冷会话缓存，unhydrated_session_turns_loads 增量为 0。
+    let res2 = ag.account_usage(cfg.clone(), false).await.unwrap();
+    assert_eq!(
+        ag.session_store.unhydrated_session_turns_loads(),
+        loads_after_first,
+        "OPT-060：第二次调用 account_usage 不得重复查询 session_turns"
+    );
+    assert_eq!(res2["usage"]["acpSessionTokens"]["totalTokens"], 1300);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+
+    // 4) 混入 1 个驻留内存的热会话：验证热会话实时计入、10 个冷会话仍命中单会话冷缓存（+0 次 unhydrated 读取），
+    //    且单会话 session_metrics_from_root 与 account_usage 缓存口径隔离无串味。
+    let hot_tid = "antigravity-opt060-hot-1";
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut hot =
+            test_conversation(hot_tid, "55555555-5555-4555-8555-888888888888", cfg.clone());
+        hot.cwd = dir.path().to_string_lossy().into_owned();
+        hot.updated_at = 1_700_000_200_000;
+        hot.turns = vec![make_own_turn("hot-own-0", 200, 300, 50)].into();
+        saved.conversations.insert(hot_tid.to_owned(), hot);
+        saved.publish_now();
+    }
+    let res3 = ag.account_usage(cfg.clone(), false).await.unwrap();
+    assert_eq!(
+        ag.session_store.unhydrated_session_turns_loads(),
+        loads_after_first,
+        "OPT-060：新增热会话后既有 10 个冷会话仍应命中单会话冷缓存，unhydrated 读取增量为 0"
+    );
+    assert_eq!(res3["usage"]["acpSessionTokens"]["sessions"], 11);
+    assert_eq!(res3["usage"]["acpSessionTokens"]["inputTokens"], 1410);
+    assert_eq!(res3["usage"]["acpSessionTokens"]["outputTokens"], 250);
+    assert_eq!(res3["usage"]["acpSessionTokens"]["totalTokens"], 1660);
+
+    // 验证纯继承历史冷会话经 session_metrics_from_root 单独读取时不会串用 account_usage 的跳过哨兵：
+    // account_usage 已跳过它并缓存 None 哨兵，但 session_metrics_from_root 仍应返回其本轮有效指标。
+    let pure_inh_conv = ag
+        .conversation("antigravity-opt060-cold-inherited-only")
+        .await
+        .unwrap();
+    let single_metrics = ag
+        .session_metrics_from_root(pure_inh_conv, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        single_metrics["turnId"], "pure-inh-0",
+        "session_metrics_from_root 绝不能与 account_usage 的纯继承跳过缓存串味: {single_metrics}"
+    );
+    assert_eq!(single_metrics["turnTokens"], 7777 + 10 + 777);
+    assert_eq!(ag.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt060_startup_reconcile_bool_false_outcome_zero_last_turn_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = default_local_env_config();
+
+    let tid_ok = "antigravity-opt060-rec-bool-false";
+    let tid_non_completed = "antigravity-opt060-rec-non-completed";
+    let tid_stale_updated = "antigravity-opt060-rec-stale-updated";
+    {
+        let mut saved = ag.saved.lock().await;
+        for (idx, tid) in [tid_ok, tid_non_completed, tid_stale_updated]
+            .iter()
+            .enumerate()
+        {
+            let native_id = format!("66666666-6666-4666-8666-{idx:012}");
+            let mut conv = test_conversation(*tid, &native_id, cfg.clone());
+            conv.cwd = dir.path().to_string_lossy().into_owned();
+            conv.updated_at = 1_700_000_010_000 + idx as u64 * 1000;
+            let status = if *tid == tid_non_completed {
+                "failed"
+            } else {
+                "completed"
+            };
+            let mut turn = simple_completed_turn(
+                &format!("opt060-rec-turn-{idx}"),
+                &format!("u-opt060-rec-{idx}"),
+                "常规对账轮次",
+            );
+            turn["status"] = json!(status);
+            if status == "failed" {
+                turn["error"] = json!({ "message": "boom" });
+            }
+            conv.turns = vec![turn].into();
+            saved.conversations.insert((*tid).to_owned(), conv);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        // 明确将常规 completed 会话持久化为 Value::Bool(false)（即 decode_cached_outcome -> Some(Value::Null) 无失败摘要）。
+        saved
+            .conversations
+            .get_mut(tid_ok)
+            .unwrap()
+            .last_turn_outcome = Value::Bool(false);
+        // 也将另外两个测试对照组设为 Value::Bool(false)，并人为令 tid_stale_updated 的 updated_at 落后于 SQLite。
+        saved
+            .conversations
+            .get_mut(tid_non_completed)
+            .unwrap()
+            .last_turn_outcome = Value::Bool(false);
+        let stale_conv = saved.conversations.get_mut(tid_stale_updated).unwrap();
+        stale_conv.last_turn_outcome = Value::Bool(false);
+        stale_conv.updated_at = stale_conv.updated_at.saturating_sub(5_000);
+        ag.storage
+            .write(crate::storage::Domain::Antigravity, &*saved)
+            .unwrap();
+    }
+    drop(ag);
+
+    // 1) 重启对账：tid_ok（completed + Bool(false) + 时间代次一致）必须 0 次读取 session_turns，
+    //    而 tid_non_completed（末轮非 completed）与 tid_stale_updated（updated_at_ms 超前）共触发 2 次单点读取。
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    assert_eq!(
+        reopened.session_store.recovery_last_turn_loads(),
+        2,
+        "OPT-060：仅末轮非 completed 与 updated_at 超前的 2 个会话应触发单点读取，常规 Bool(false) completed 会话必须跳过"
+    );
+
+    // 2) 仅保留常规 Bool(false) completed 会话再次重启：recovery_last_turn_loads 必须严格为 0。
+    {
+        let mut saved = reopened.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(tid_ok)
+            .unwrap()
+            .last_turn_outcome = Value::Bool(false);
+        saved.conversations.remove(tid_non_completed);
+        saved.conversations.remove(tid_stale_updated);
+        reopened
+            .storage
+            .write(crate::storage::Domain::Antigravity, &*saved)
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("session-store.db")).unwrap();
+        for tid in [tid_non_completed, tid_stale_updated] {
+            conn.execute("DELETE FROM session_meta WHERE session_id = ?1", [tid])
+                .unwrap();
+            conn.execute("DELETE FROM session_turns WHERE session_id = ?1", [tid])
+                .unwrap();
+            conn.execute(
+                "DELETE FROM session_turn_index WHERE session_id = ?1",
+                [tid],
+            )
+            .unwrap();
+        }
+    }
+    drop(reopened);
+
+    let reopened_clean = Antigravity::open_for_test(dir.path()).unwrap();
+    assert_eq!(
+        reopened_clean.session_store.recovery_last_turn_loads(),
+        0,
+        "OPT-060：常规已同步 completed 且 last_turn_outcome=Bool(false) 会话启动对账必须零读 session_turns"
+    );
+}

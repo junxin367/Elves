@@ -44,6 +44,21 @@ pub(crate) struct PersistedModelCatalog {
     pub(crate) supports_session_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) supports_side_threads: Option<bool>,
+    /// OPT-061：按实例持久化内置斜杠命令快照与原生 `/goal` 能力，向后兼容旧版磁盘记录。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) commands: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_native_goal: Option<bool>,
+    /// OPT-061（复验 #2）：独立记录内置命令快照的真实采集时间戳，防止仅更新模型目录继承旧盘命令时
+    /// 被新的 `collected_at_ms` 洗白为新鲜态并跳过后台 SWR 刷新（向后兼容旧盘：缺失时回退 `collected_at_ms`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commands_collected_at_ms: Option<u64>,
+    /// OPT-061：不可逆 64 位账号范围指纹（绝不存明文邮箱），用于换号时立即隔离旧账号命令快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account_scope_hash: Option<u64>,
+    /// 仅运行期落盘控制标记（不序列化）：`force=true` 强刷且本次未拿到有效命令帧时禁止继承旧盘 `prev.commands`。
+    #[serde(skip)]
+    pub(crate) skip_command_inheritance: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,7 +91,50 @@ impl PersistedModelCatalog {
                 agent_info: extras.agent_info,
                 supports_session_fork: extras.supports_session_fork,
                 supports_side_threads: extras.supports_side_threads,
+                commands: Vec::new(),
+                supports_native_goal: None,
+                commands_collected_at_ms: None,
+                account_scope_hash: None,
+                skip_command_inheritance: false,
             })
+    }
+
+    /// OPT-061（MUST-2）：显式禁止 `save` 继承旧盘 `prev.commands`（供 `force=true` 强刷命令帧超时场景使用）。
+    pub(crate) fn without_command_inheritance(mut self) -> Self {
+        self.skip_command_inheritance = true;
+        self
+    }
+
+    /// OPT-061（H-4）：严格按“且”判定持久化内置命令快照是否完整可用（非空命令列表且明确观测到 `supports_native_goal`）。
+    pub(crate) fn has_usable_commands(&self) -> bool {
+        !self.commands.is_empty() && self.supports_native_goal.is_some()
+    }
+
+    /// OPT-061：附加不可逆账号范围指纹（仅更新模型目录时同样携带，供继承旧盘命令前核对是否换号）。
+    pub(crate) fn with_account_scope_hash(mut self, account_scope_hash: Option<u64>) -> Self {
+        self.account_scope_hash = account_scope_hash;
+        self
+    }
+
+    /// OPT-061：附加同一次探测获取的实例级内置斜杠命令快照、原生 `/goal` 能力与账号范围指纹；
+    /// 仅当命令非空且 `supports_native_goal.is_some()` 时写入，防止空帧或半截超时帧落盘污染。
+    pub(crate) fn with_commands(
+        mut self,
+        commands: Vec<Value>,
+        supports_native_goal: Option<bool>,
+        account_scope_hash: Option<u64>,
+    ) -> Self {
+        self.account_scope_hash = account_scope_hash;
+        if !commands.is_empty() && supports_native_goal.is_some() {
+            self.commands = commands;
+            self.supports_native_goal = supports_native_goal;
+            self.commands_collected_at_ms = Some(self.collected_at_ms);
+        } else {
+            self.commands.clear();
+            self.supports_native_goal = None;
+            self.commands_collected_at_ms = None;
+        }
+        self
     }
 
     pub(crate) fn is_usable(&self, now_ms: u64) -> bool {
@@ -102,6 +160,21 @@ impl PersistedModelCatalog {
             return Duration::ZERO;
         }
         let elapsed = Duration::from_millis(now_ms.saturating_sub(self.collected_at_ms));
+        fresh_ttl.saturating_sub(elapsed)
+    }
+
+    /// OPT-061（复验 #2）：按内置命令独立的真实采集时间戳计算剩余新鲜时长，防止仅更新模型目录时把过期命令洗白。
+    pub(crate) fn commands_remaining_fresh(&self, now_ms: u64, fresh_ttl: Duration) -> Duration {
+        if self.stale || !self.has_usable_commands() || !self.is_usable(now_ms) {
+            return Duration::ZERO;
+        }
+        let cmd_collected = self
+            .commands_collected_at_ms
+            .unwrap_or(self.collected_at_ms);
+        if cmd_collected == 0 || cmd_collected > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+            return Duration::ZERO;
+        }
+        let elapsed = Duration::from_millis(now_ms.saturating_sub(cmd_collected));
         fresh_ttl.saturating_sub(elapsed)
     }
 }
@@ -219,6 +292,20 @@ impl<T: Clone> InstanceCatalogStore<T> {
             .await
             .iter()
             .filter(|(_, entry)| entry.is_fresh())
+            .map(|(k, entry)| (k.clone(), project(&entry.value)))
+            .collect()
+    }
+
+    /// 收集当前 L1 中全部未标脏条目的投影映射（供侧栏与缓存核对当前 `agent_version`，涵盖自然过期但可 SWR 复用的条目）。
+    pub(crate) async fn collect_non_stale_map<R>(
+        &self,
+        project: impl Fn(&T) -> R,
+    ) -> HashMap<String, R> {
+        self.entries
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| !entry.stale)
             .map(|(k, entry)| (k.clone(), project(&entry.value)))
             .collect()
     }
@@ -438,18 +525,123 @@ pub(crate) fn load(
 }
 
 /// 异步持久化某实例最新采集的原生模型目录；超限或失败静默跳过，绝不阻塞主请求。
+///
+/// OPT-061：
+/// - 若携带完整可用命令快照但总字节超过 `MAX_RECORD_BYTES`（256 KiB），降级剥离命令仅保存模型目录，绝不连带丢弃模型列表；
+/// - 当本次保存仅更新模型目录（未携带完整可用命令）时，经 `submit_record_transform` 在单写事务内核对旧盘同实例、同后端、
+///   未标脏、未过期、非空 `agent_info["version"]` 严格相等、且账号指纹一致的有效完整命令快照予以继承；
+///   CLI 版本变化、版本号缺失（`Null`）或换号时不继承使其自然失效。
 pub(crate) fn save(db: &Database, record: &PersistedModelCatalog) {
-    let Ok(value) = serde_json::to_value(record) else {
+    let mut sanitized = record.clone();
+    if !sanitized.has_usable_commands() {
+        sanitized.commands.clear();
+        sanitized.supports_native_goal = None;
+        sanitized.commands_collected_at_ms = None;
+    }
+    let validated_full = serde_json::to_value(&sanitized)
+        .ok()
+        .filter(|value| validate_record(&sanitized.instance_id, value).is_ok());
+    if sanitized.has_usable_commands() {
+        if let Some(value) = validated_full {
+            let _ = db.submit_record(
+                Domain::ModelCatalogCache,
+                sanitized.instance_id.clone(),
+                Some(value),
+            );
+            return;
+        }
+        // 携带命令后超过 256 KiB 上限：降级剥离命令仅持久化模型目录，同时禁止回退继承旧盘同版本过时命令复活。
+        sanitized.commands.clear();
+        sanitized.supports_native_goal = None;
+        sanitized.commands_collected_at_ms = None;
+        sanitized.skip_command_inheritance = true;
+    }
+    let Ok(models_only_value) = serde_json::to_value(&sanitized) else {
         return;
     };
-    if validate_record(&record.instance_id, &value).is_err() {
+    if validate_record(&sanitized.instance_id, &models_only_value).is_err() {
         return;
     }
-    let _ = db.submit_record(
-        Domain::ModelCatalogCache,
-        record.instance_id.clone(),
-        Some(value),
-    );
+    if sanitized.skip_command_inheritance {
+        let _ = db.submit_record(
+            Domain::ModelCatalogCache,
+            sanitized.instance_id.clone(),
+            Some(models_only_value),
+        );
+        return;
+    }
+    let inst = sanitized.instance_id.clone();
+    let next_base = sanitized;
+    let _ = db.submit_record_transform(Domain::ModelCatalogCache, inst.clone(), move |current| {
+        let mut next = next_base;
+        let next_ver = next.agent_info["version"]
+            .as_str()
+            .filter(|v| !v.is_empty());
+        // OPT-061（复验 R-4 / #2 / #5）：仅当当前落盘明确带已登录账号指纹且与旧盘账号及非空 CLI 版本严格一致时，
+        // 才继承旧盘有效命令快照，且保留旧盘命令的原始采集时间戳（严禁被本次 `collected_at_ms` 洗白为新鲜态）。
+        if let Some(raw) = current
+            && let Ok(prev) = validate_record(&inst, &raw)
+            && prev.backend == next.backend
+            && !prev.stale
+            && prev.is_usable(elves_core::now_ms())
+            && prev.has_usable_commands()
+            && next_ver.is_some_and(|ver| prev.agent_info["version"].as_str() == Some(ver))
+            && next.account_scope_hash.is_some()
+            && prev.account_scope_hash == next.account_scope_hash
+        {
+            next.commands = prev.commands;
+            next.supports_native_goal = prev.supports_native_goal;
+            next.commands_collected_at_ms =
+                prev.commands_collected_at_ms.or(Some(prev.collected_at_ms));
+        }
+        if let Ok(merged) = serde_json::to_value(&next)
+            && validate_record(&inst, &merged).is_ok()
+        {
+            return Some(Some(merged));
+        }
+        Some(Some(models_only_value))
+    });
+}
+
+/// OPT-061：非阻塞原子清空指定实例磁盘缓存中的内置命令快照（保留模型列表供过渡展示），
+/// 用于登出、CLI 升级与技能变更后阻断已作废命令快照从磁盘复活。
+pub(crate) fn clear_commands(db: &Database, instance_id: &str, expected_backend: &str) {
+    if instance_id.is_empty() {
+        return;
+    }
+    let inst = instance_id.to_owned();
+    let backend = expected_backend.to_owned();
+    let _ = db.submit_record_transform(Domain::ModelCatalogCache, inst.clone(), move |current| {
+        let raw = current?;
+        let mut record = validate_record(&inst, &raw).ok()?;
+        if record.backend != backend
+            || (record.commands.is_empty()
+                && record.supports_native_goal.is_none()
+                && record.commands_collected_at_ms.is_none()
+                && record.account_scope_hash.is_none())
+        {
+            return None;
+        }
+        record.commands.clear();
+        record.supports_native_goal = None;
+        record.commands_collected_at_ms = None;
+        record.account_scope_hash = None;
+        let next = serde_json::to_value(&record).ok()?;
+        validate_record(&inst, &next).ok()?;
+        Some(Some(next))
+    });
+}
+
+/// OPT-061：清空指定后端全部实例的磁盘内置命令快照（用于统一技能增删改后阻断 5 分钟内旧快照复活）。
+pub(crate) fn clear_all_commands_for_backend(db: &Database, expected_backend: &str) {
+    let Ok(all_records) = db.load::<HashMap<String, Value>>(Domain::ModelCatalogCache) else {
+        return;
+    };
+    for (inst_id, raw) in all_records {
+        if raw.get("backend").and_then(Value::as_str) == Some(expected_backend) {
+            clear_commands(db, &inst_id, expected_backend);
+        }
+    }
 }
 
 /// 非阻塞原子软失效：投递到单一写线程事务内执行 `SELECT -> stale = true -> UPDATE`，

@@ -1373,3 +1373,208 @@ async fn opt055_pb3_startup_light_index_zero_turn_reads_and_crash_window_fidelit
         );
     }
 }
+
+#[tokio::test]
+async fn opt060_h1_claude_startup_reconcile_skips_null_outcome_and_catches_real_drift() {
+    // 1. 常规已同步 completed 共享 Claude 会话在 harness.db 中 last_turn_outcome 为 Value::Null
+    //    （模拟实机 96.2% 存量正常成功会话），重启对账读取 session_turns 次数必须严格为 0。
+    let dir = tempfile::tempdir().unwrap();
+    let uuids = [
+        "12121212-1111-4222-8333-444444444401",
+        "12121212-1111-4222-8333-444444444402",
+        "12121212-1111-4222-8333-444444444403",
+        "12121212-1111-4222-8333-444444444404",
+    ];
+    let ids: Vec<String> = uuids.iter().map(|u| format!("claude-{u}")).collect();
+    {
+        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+        for (idx, (id, uuid)) in ids.iter().zip(uuids.iter()).enumerate() {
+            ctrl.engines
+                .claude()
+                .test_create_conversation_and_save(
+                    id,
+                    uuid,
+                    &format!("Claude Null Outcome {idx}"),
+                    turn_json(&format!("cl-null-t{idx}"), "completed", "正常完成正文"),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    // 将 harness.db 中 4 个会话的 lastTurnOutcome 全部显式置为 Value::Null。
+    {
+        let db = crate::storage::Database::open(dir.path()).unwrap();
+        let mut cl_state: Value = db.load(crate::storage::Domain::Claude).unwrap();
+        for id in &ids {
+            assert!(
+                cl_state["conversations"][id].is_object(),
+                "会话 {id} 必须存在于 harness.db 中"
+            );
+            cl_state["conversations"][id]["lastTurnOutcome"] = Value::Null;
+        }
+        db.write(crate::storage::Domain::Claude, &cl_state).unwrap();
+    }
+
+    let restarted_clean = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        restarted_clean
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        0,
+        "OPT-060 H-1：常规已同步 completed 且 last_turn_outcome=Null 的共享 Claude 会话重启对账必须 0 次读 session_turns"
+    );
+    for id in &ids {
+        assert_eq!(
+            restarted_clean.engines.claude().test_is_turns_loaded(id),
+            Some(false)
+        );
+    }
+    drop(restarted_clean);
+
+    // 2. 反向守护：当存在真实偏差时，仍必须准确触发单点读取：
+    //    (a) ids[0]：last_turn_outcome 为非空对象但 turnId 与轻索引末轮不匹配；
+    //    (b) ids[1]：last_turn_outcome 为 Null，但 session-store.db 的 updated_at_ms 领先于 harness.db；
+    //    (c) ids[2]：last_turn_outcome 为 Null 且 updated_at 相同，但 SQLite 末轮状态为 failed；
+    //    (d) ids[3]：last_turn_outcome 为 Null 且 updated_at 相同，但 SQLite 末轮状态为 inProgress。
+    {
+        let db = crate::storage::Database::open(dir.path()).unwrap();
+        let mut cl_state: Value = db.load(crate::storage::Domain::Claude).unwrap();
+        cl_state["conversations"][&ids[0]]["lastTurnOutcome"] = json!({
+            "turnId": "stale-old-turn",
+            "status": "failed",
+            "kind": "failed",
+            "error": { "message": "旧失败摘要" }
+        });
+        db.write(crate::storage::Domain::Claude, &cl_state).unwrap();
+    }
+    {
+        let store = elves_session_store::SessionStore::open(
+            dir.path()
+                .join(crate::session_store_bridge::SESSION_STORE_DB_FILE),
+        )
+        .unwrap();
+
+        // (b) updated_at_ms 领先 + 写入新 completed 轮次
+        let mut meta_newer = store.get_session_meta(&ids[1]).unwrap().unwrap();
+        meta_newer.updated_at_ms += 10_000;
+        store.upsert_session_meta(&meta_newer).unwrap();
+        store
+            .upsert_turn(
+                &ids[1],
+                1,
+                &turn_json("cl-null-t1-newer", "completed", "SQLite 较新轮次"),
+                meta_newer.updated_at_ms,
+            )
+            .unwrap();
+
+        // (c) 同 updated_at_ms，但末轮状态为 failed
+        let meta_failed = store.get_session_meta(&ids[2]).unwrap().unwrap();
+        let failed_turn = json!({
+            "id": "cl-null-t2",
+            "status": "failed",
+            "error": { "message": "单库崩溃窗口失败" },
+            "items": [
+                {
+                    "id": "cl-null-t2-u",
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": "失败轮" }]
+                }
+            ]
+        });
+        store
+            .upsert_turn(&ids[2], 0, &failed_turn, meta_failed.updated_at_ms)
+            .unwrap();
+
+        // (d) 同 updated_at_ms，但末轮状态为 inProgress
+        let meta_inprog = store.get_session_meta(&ids[3]).unwrap().unwrap();
+        store
+            .upsert_turn(
+                &ids[3],
+                0,
+                &turn_json("cl-null-t3", "inProgress", "进行中轮次"),
+                meta_inprog.updated_at_ms,
+            )
+            .unwrap();
+    }
+
+    let (restarted_drift, auth) = restart_controller_with_auth(dir.path()).await;
+    assert_eq!(
+        restarted_drift
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        4,
+        "OPT-060 H-1：turnId 不匹配 / updated_at 落后 / SQLite 末轮 failed 或 inProgress 均必须准确触发单点读取"
+    );
+
+    // 验证 ids[1] 较新轮次可读、ids[2] 失败状态已同步、ids[0] 陈旧失败摘要已被覆盖清理。
+    assert_eq!(
+        read_history_texts(&restarted_drift, &auth, &ids[1])
+            .await
+            .unwrap(),
+        vec!["正常完成正文".to_owned(), "SQLite 较新轮次".to_owned()]
+    );
+    let db_after = crate::storage::Database::open(dir.path()).unwrap();
+    let cl_after: Value = db_after.load(crate::storage::Domain::Claude).unwrap();
+    assert_eq!(
+        cl_after["conversations"][&ids[0]]["lastTurnOutcome"]["turnId"],
+        json!("cl-null-t0"),
+        "turnId 不匹配时必须覆盖修复陈旧的 lastTurnOutcome"
+    );
+    assert_eq!(
+        cl_after["conversations"][&ids[2]]["lastTurnStatus"],
+        json!("failed"),
+        "SQLite 末轮 failed 必须同步至 harness.db"
+    );
+
+    // 3. 复核 S-3：非 null 非 object 的损坏 lastTurnOutcome 值（如数字 123）必须触发单点读取修复，修复后再次重启回落为 0。
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    let corrupt_uuid = "12121212-1111-4222-8333-444444444499";
+    let corrupt_id = format!("claude-{corrupt_uuid}");
+    {
+        let ctrl = HarnessController::new(corrupt_dir.path().to_path_buf()).unwrap();
+        ctrl.engines
+            .claude()
+            .test_create_conversation_and_save(
+                &corrupt_id,
+                corrupt_uuid,
+                "Claude Corrupt Outcome",
+                turn_json("cl-corrupt-t0", "completed", "正常完成正文"),
+            )
+            .await
+            .unwrap();
+    }
+    {
+        let db = crate::storage::Database::open(corrupt_dir.path()).unwrap();
+        let mut cl_state: Value = db.load(crate::storage::Domain::Claude).unwrap();
+        cl_state["conversations"][&corrupt_id]["lastTurnOutcome"] = json!(123);
+        db.write(crate::storage::Domain::Claude, &cl_state).unwrap();
+    }
+    let restarted_corrupt = HarnessController::new(corrupt_dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        restarted_corrupt
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        1,
+        "损坏的非 null 非 object lastTurnOutcome 必须触发单点对账修复"
+    );
+    drop(restarted_corrupt);
+    let db_repaired = crate::storage::Database::open(corrupt_dir.path()).unwrap();
+    let cl_repaired: Value = db_repaired.load(crate::storage::Domain::Claude).unwrap();
+    assert_eq!(
+        cl_repaired["conversations"][&corrupt_id]["lastTurnOutcome"]["turnId"],
+        json!("cl-corrupt-t0"),
+        "损坏 lastTurnOutcome 应已被修复为有效对象"
+    );
+    let restarted_repaired = HarnessController::new(corrupt_dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        restarted_repaired
+            .engines
+            .session_store()
+            .recovery_last_turn_loads(),
+        0,
+        "修复后再次重启必须回到 0 次读取"
+    );
+}

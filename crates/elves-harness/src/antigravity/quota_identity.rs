@@ -646,7 +646,7 @@ impl Antigravity {
                 .await;
         }
     }
-    async fn app_login_path(&self, config: &EnvConfig) -> Option<PathBuf> {
+    pub(super) async fn app_login_path(&self, config: &EnvConfig) -> Option<PathBuf> {
         #[cfg(test)]
         if config.is_local() && self.directory.join("fixture-agy").is_dir() {
             return Some(self.directory.join("fixture-agy/app_storage.json"));
@@ -657,6 +657,11 @@ impl Antigravity {
                     .config_dir()
                     .join("antigravity/app_storage.json"),
             );
+        }
+        // OPT-061（复验 R-1）：已停机 WSL 发行版绝不拼接 `\\wsl.localhost\...` 路径触发 Plan9 冷唤醒，
+        // 直接返回 `None` 仅读取本机 `account_profiles` SQLite 存档记录。
+        if !self.is_wsl_running(&config.distribution).await {
+            return None;
         }
         // WSL 从本发行版、本用户的 Home 读取；无桌面缓存的纯 CLI 实例只用自己的原生认证信息。
         let root = self.quota_gemini_root(config).await?;
@@ -717,6 +722,8 @@ impl Antigravity {
             healed_legacy_changed_at,
             previous_profile,
             prev_pending_profile_id,
+            prev_scope_before_reconcile,
+            was_signed_out_before_reconcile,
         ) = tokio::task::spawn_blocking({
             let dir = dir.clone();
             let id_read = id.clone();
@@ -770,6 +777,9 @@ impl Antigravity {
                     Some(identity)
                 });
                 let previous_profile = previous.as_ref().map(format_account_profile);
+                let prev_scope_before_reconcile = previous.as_ref().map(|prev| prev.scope.clone());
+                let was_signed_out_before_reconcile =
+                    previous.as_ref().is_some_and(|prev| prev.signed_out);
                 let prev_pending_id = previous.as_ref().and_then(|prev| {
                     prev.email.is_none().then(|| {
                         let scope = antigravity_account_scope(&cfg, prev);
@@ -838,11 +848,23 @@ impl Antigravity {
                     healed_legacy_changed_at,
                     previous_profile,
                     prev_pending_id,
+                    prev_scope_before_reconcile,
+                    was_signed_out_before_reconcile,
                 )
             }
         })
         .await
-        .unwrap_or_else(|_| (Identity::new(config, None), false, false, None, None));
+        .unwrap_or_else(|_| {
+            (
+                Identity::new(config, None),
+                false,
+                false,
+                None,
+                None,
+                None,
+                false,
+            )
+        });
         let prev_scope_before_observe = account.scope.clone();
         let was_signed_out = account.signed_out;
         let scope_matched = observation
@@ -975,6 +997,16 @@ impl Antigravity {
             .lock()
             .await
             .insert(id.clone(), account.clone());
+        // OPT-061（MUST-2）：桌面 App 或外部 CLI 切号/登出导致账号范围变化或进入登出态时，
+        // 立即通过统一失效入口清理该实例内存与磁盘命令缓存，杜绝跨账号命令泄露。
+        let account_switched_or_signed_out = prev_scope_before_reconcile
+            .as_deref()
+            .is_some_and(|prev| prev != account.scope)
+            || account.scope != prev_scope_before_observe
+            || (account.signed_out && (!was_signed_out || !was_signed_out_before_reconcile));
+        if account_switched_or_signed_out {
+            self.invalidate_instance_command_caches(&id).await;
+        }
         // 当展示的账号邮箱或版本标签发生实质变化时，广播实例设置刷新事件，让多端已打开的设置页原地更新。
         if (changed || updated)
             && previous_profile.as_ref() != Some(&current_profile)

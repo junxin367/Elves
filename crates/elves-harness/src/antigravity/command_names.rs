@@ -61,14 +61,135 @@ impl CommandNames {
 impl Antigravity {
     /// 各实例公布过的命令名加上内置兜底名单，AGY 更新后新增的命令也能覆盖。
     /// 公布的清单里还有技能；技能只在消息开头生效，多套一层反引号不影响含义。
+    /// OPT-061（MUST-2）：同时纳入经 `model_catalog_cache` 持久化恢复的有效实例级内置命令，
+    /// 并过滤已登出或与当前账号/CLI 版本失配的陈旧缓存条目。
     pub(crate) async fn command_names(&self) -> CommandNames {
-        let catalogs = self.command_catalogs.lock().await;
-        CommandNames::new(
-            catalogs
-                .values()
-                .flat_map(|catalog| &catalog.commands)
-                .filter_map(|command| command["name"].as_str()),
-        )
+        let visible_inst_cfgs: Vec<(String, super::acp::EnvConfig)> = {
+            let saved = self.saved.read_snapshot();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for c in saved.conversations.values().filter(|c| !c.deleted) {
+                let inst_id = c.config.instance_id();
+                if seen.insert(inst_id.clone()) {
+                    out.push((inst_id, c.config.clone()));
+                }
+            }
+            out
+        };
+        let mut identities = self.quota_identities.lock().await.clone();
+        for (inst_id, cfg) in &visible_inst_cfgs {
+            if !identities.contains_key(inst_id) {
+                let acc = self.quota_identity(cfg).await;
+                identities.insert(inst_id.clone(), acc);
+            }
+        }
+        let catalog_versions = self
+            .catalog_store
+            .collect_non_stale_map(|cat| {
+                cat.agent_info["version"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+            .await;
+        // OPT-061（复验 F3）：冷启动预热尚未覆盖的已登录可见实例，按当前账号与版本尝试从磁盘补读持久化命令快照。
+        for (inst_id, _) in &visible_inst_cfgs {
+            let Some(identity) = identities.get(inst_id) else {
+                continue;
+            };
+            if identity.signed_out {
+                continue;
+            }
+            let has_mem = self
+                .instance_command_catalogs
+                .lock()
+                .await
+                .contains_key(inst_id);
+            if !has_mem {
+                let scope_hash = Self::hash_account_scope(&identity.scope);
+                let expected_ver_val = catalog_versions
+                    .get(inst_id)
+                    .and_then(Option::as_deref)
+                    .map(|v| serde_json::json!(v));
+                let _ = self
+                    .restore_instance_commands_from_disk(
+                        inst_id,
+                        expected_ver_val.as_ref(),
+                        Some(scope_hash),
+                    )
+                    .await;
+            }
+        }
+        let mut names: Vec<String> = Vec::new();
+        let usable_instances: std::collections::HashSet<String> = {
+            let inst_catalogs = self.instance_command_catalogs.lock().await;
+            let mut usable = std::collections::HashSet::new();
+            for (inst_id, catalog) in inst_catalogs.iter() {
+                if !catalog.has_usable_snapshot()
+                    || !catalog.matches_epoch(self.current_command_epoch(inst_id))
+                {
+                    continue;
+                }
+                match identities.get(inst_id) {
+                    Some(identity) => {
+                        if identity.signed_out
+                            || !catalog.matches_account(Self::hash_account_scope(&identity.scope))
+                        {
+                            continue;
+                        }
+                    }
+                    None if catalog.account_scope_hash.is_some() => continue,
+                    None => {}
+                }
+                let expected_ver = catalog_versions.get(inst_id).and_then(Option::as_deref);
+                if !catalog.matches_version(expected_ver) {
+                    continue;
+                }
+                usable.insert(inst_id.clone());
+                for command in &catalog.commands {
+                    if let Some(name) = command["name"].as_str() {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+            usable
+        };
+        {
+            let catalogs = self.command_catalogs.lock().await;
+            let meta = self.command_catalog_meta.lock().await;
+            for (key, catalog) in catalogs.iter() {
+                let entry_meta = meta.get(key);
+                let scope_hash = match identities.get(&key.0) {
+                    Some(identity) => {
+                        if identity.signed_out {
+                            continue;
+                        }
+                        Some(Self::hash_account_scope(&identity.scope))
+                    }
+                    None if entry_meta.is_some_and(|m| m.account_scope_hash.is_some()) => {
+                        continue;
+                    }
+                    None => None,
+                };
+                let expected_ver = catalog_versions.get(&key.0).and_then(Option::as_deref);
+                if !self.is_workspace_command_entry_trusted(
+                    &key.0,
+                    catalog,
+                    entry_meta,
+                    expected_ver,
+                    scope_hash,
+                    usable_instances.contains(&key.0),
+                ) {
+                    continue;
+                }
+                for command in &catalog.commands {
+                    if let Some(name) = command["name"].as_str() {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        CommandNames::new(names.iter().map(String::as_str))
     }
 }
 

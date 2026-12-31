@@ -374,6 +374,125 @@ impl Antigravity {
         commands: Vec<Value>,
         supports_goal: bool,
     ) {
+        self.record_available_commands_for_runtime(thread_id, None, commands, supports_goal)
+            .await;
+    }
+
+    /// 供 `PendingRuntimeMount::install` 在入表前登记挂载期初始命令：
+    /// 校验该宿主未进入退场/关闭态且自挂载启动以来未发生命令失效，再同步写入可信 `CommandCatalogMeta`。
+    pub(super) async fn record_available_commands_for_mount(
+        &self,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        mount_command_epoch: u64,
+        commands: Vec<Value>,
+        supports_goal: bool,
+    ) {
+        let Some(inst_id) = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .filter(|c| c.can_accept_runtime_write())
+            .map(|c| c.config.instance_id())
+        else {
+            return;
+        };
+        let Some(effective_epoch) = self.resolve_effective_command_epoch_for_host(
+            &inst_id,
+            runtime.host.as_deref(),
+            runtime,
+            mount_command_epoch,
+        ) else {
+            return;
+        };
+        self.apply_available_commands_write(
+            thread_id,
+            effective_epoch,
+            runtime.agent_version(),
+            commands,
+            supports_goal,
+        )
+        .await;
+    }
+
+    /// 供运行期通知泵与单测共用：核对来源运行时仍为当前绑定活跃运行时、未处于退场 `Draining`/`Closing` 态
+    /// 且未被失效代次淘汰，再以宿主真实 `agent_version` 与当前代次原子写入 `command_catalogs` + `command_catalog_meta`。
+    async fn record_available_commands_for_runtime(
+        &self,
+        thread_id: &str,
+        source_runtime: Option<&Arc<ActiveRuntime>>,
+        commands: Vec<Value>,
+        supports_goal: bool,
+    ) {
+        let bound_rt = self.runtimes.lock().await.get(thread_id).cloned();
+        let effective_rt = match source_runtime {
+            Some(src_rt) => {
+                if !bound_rt
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, src_rt))
+                {
+                    return;
+                }
+                if src_rt.is_host_draining_or_closing() {
+                    return;
+                }
+                Some(src_rt.clone())
+            }
+            None => {
+                if bound_rt
+                    .as_ref()
+                    .is_some_and(|rt| rt.is_host_draining_or_closing())
+                {
+                    return;
+                }
+                bound_rt
+            }
+        };
+        let Some(inst_id) = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .filter(|c| c.can_accept_runtime_write())
+            .map(|c| c.config.instance_id())
+        else {
+            return;
+        };
+        let min_valid_epoch = self.current_command_epoch(&inst_id);
+        let write_epoch = if let Some(rt) = &effective_rt {
+            let rt_epoch = self.runtime_command_epoch_for(thread_id, rt, &inst_id);
+            let Some(effective_epoch) = self.resolve_effective_command_epoch_for_host(
+                &inst_id,
+                rt.host.as_deref(),
+                rt,
+                rt_epoch,
+            ) else {
+                return;
+            };
+            effective_epoch
+        } else {
+            min_valid_epoch
+        };
+        let runtime_version = effective_rt.as_ref().and_then(|rt| rt.agent_version());
+        self.apply_available_commands_write(
+            thread_id,
+            write_epoch,
+            runtime_version,
+            commands,
+            supports_goal,
+        )
+        .await;
+    }
+
+    async fn apply_available_commands_write(
+        &self,
+        thread_id: &str,
+        command_epoch: u64,
+        runtime_version: Option<String>,
+        commands: Vec<Value>,
+        supports_goal: bool,
+    ) {
         let updated = {
             let mut saved = self.saved.lock().await;
             if let Some(c) = saved
@@ -381,6 +500,10 @@ impl Antigravity {
                 .get_mut(thread_id)
                 .filter(|c| c.can_accept_runtime_write())
             {
+                let inst_id = c.config.instance_id();
+                if self.current_command_epoch(&inst_id) != command_epoch {
+                    return;
+                }
                 let is_ephemeral_side = c.side_ephemeral() == Some(true);
                 let effective_goal = if is_ephemeral_side {
                     false
@@ -391,24 +514,22 @@ impl Antigravity {
                 // 底层始终记录真实探测到的原生 /goal 能力（临时侧边对外视图由 decorate_side_view 统一压为 false 且不发开启广播），
                 // 确保临时侧边后续转为持久侧边并重启服务（内存 command_catalogs 清空）后，冷态首屏仍保留真实目标能力。
                 c.supports_native_goal = Some(supports_goal);
-                let cache_key = (
-                    c.config.instance_id(),
-                    Self::command_catalog_cwd_key(&c.config, &c.cwd),
-                );
-                Some((cache_key, changed, effective_goal))
+                Some((c.config.clone(), c.cwd.clone(), changed, effective_goal))
             } else {
                 None
             }
         };
-        if let Some((cache_key, changed, effective_goal)) = updated {
-            self.command_catalogs.lock().await.insert(
-                cache_key,
-                CachedCommands {
-                    at: Instant::now(),
+        if let Some((config, cwd, changed, effective_goal)) = updated {
+            let _ = self
+                .record_workspace_command_catalog(
+                    &config,
+                    &cwd,
+                    command_epoch,
+                    runtime_version,
                     commands,
-                    supports_native_goal: Some(supports_goal),
-                },
-            );
+                    supports_goal,
+                )
+                .await;
             if changed {
                 self.publish(json!({
                     "method": "thread/settings/updated",
@@ -598,8 +719,13 @@ impl Antigravity {
         {
             let supports_goal = projection::has_native_goal_command(list);
             let normalized = projection::normalize_available_commands(list);
-            self.record_available_commands(thread_id, normalized, supports_goal)
-                .await;
+            self.record_available_commands_for_runtime(
+                thread_id,
+                source_runtime,
+                normalized,
+                supports_goal,
+            )
+            .await;
             return;
         }
         if update["sessionUpdate"] == "current_mode_update" {

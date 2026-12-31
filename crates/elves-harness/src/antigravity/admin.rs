@@ -76,17 +76,28 @@ impl Antigravity {
             ExternalOccupancy::Unknown => Value::Null,
         };
 
+        let loaded_turns_count = c.turns.loaded_len();
         let storage = self.storage.clone();
+        let session_store = self.session_store.clone();
         let tid_for_db = thread_id.to_owned();
-        let disk_record = tokio::task::spawn_blocking(move || {
-            storage
+        let (disk_record, turns_count) = tokio::task::spawn_blocking(move || {
+            let disk = storage
                 .load::<SavedStore>(crate::storage::Domain::Antigravity)
                 .ok()
-                .and_then(|store| store.conversations.get(&tid_for_db).cloned())
+                .and_then(|store| store.conversations.get(&tid_for_db).cloned());
+            // OPT-060：只读诊断严禁调用 `c.turns.len()` 唤醒冷会话 `TurnSlot` 或驻留 `view_pin`；
+            // 优先使用内存 `loaded_len()`，冷态回退查 SQLite 轻元数据 `session_meta.turn_count`，
+            // SQLite 无记录时保守返回 0 而不读盘解析大 JSON。
+            let turns_count = loaded_turns_count.unwrap_or_else(|| {
+                session_store
+                    .session_turn_count_blocking(&tid_for_db)
+                    .and_then(|count| usize::try_from(count).ok())
+                    .unwrap_or(0)
+            });
+            (disk, turns_count)
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((None, loaded_turns_count.unwrap_or(0)));
         let memory_matches_disk = disk_record.as_ref().is_some_and(|disk| {
             disk.native_id == c.native_id
                 && disk.deleted == c.deleted
@@ -189,7 +200,7 @@ impl Antigravity {
                 "compacting": c.compacting(),
                 "goal": c.goal,
                 "supportsNativeGoal": c.supports_native_goal,
-                "turnsCount": c.turns.len(),
+                "turnsCount": turns_count,
                 "queueCount": c.remote_queue.messages.len(),
                 "queuePaused": c.remote_queue.paused,
                 "localTranscriptLen": c.local_transcript_len,
@@ -785,5 +796,127 @@ impl Antigravity {
             "localTranscriptLen": file_len,
             "localTranscriptMtimeMs": mtime_ms,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_turn(turn_id: &str, text: &str) -> Value {
+        json!({
+            "id": turn_id,
+            "status": "completed",
+            "items": [
+                {
+                    "id": format!("{turn_id}-u"),
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": text }]
+                },
+                {
+                    "id": format!("{turn_id}-a"),
+                    "type": "agentMessage",
+                    "text": format!("回复：{text}")
+                }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn opt060_h1_admin_inspect_thread_cold_session_zero_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gemini = tempfile::tempdir().unwrap();
+        let nid = "a060a060-1111-4222-8333-444444444401";
+        let tid = format!("antigravity-{nid}");
+
+        {
+            let ctrl = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+            let agy = ctrl.engines.antigravity();
+            agy.test_create_conversation_and_save(
+                &tid,
+                nid,
+                "OPT-060 冷会话诊断",
+                sample_turn("t-0", "第一轮"),
+            )
+            .await
+            .unwrap();
+            agy.test_push_turn_and_save(&tid, sample_turn("t-1", "第二轮"))
+                .await
+                .unwrap();
+        }
+
+        // 重启后该会话处于未加载冷态（TurnSlot 未唤醒、session-store.db 有 2 轮元数据）。
+        let restarted = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let agy = restarted.engines.antigravity();
+        *agy.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+        assert_eq!(agy.turn_cache.stats().loaded_sessions, 0);
+        assert_eq!(agy.test_is_turns_loaded(&tid), Some(false));
+
+        let inspected = agy.admin_inspect_thread(&tid).await.unwrap();
+        assert_eq!(
+            inspected["memory"]["turnsCount"],
+            json!(2),
+            "冷会话 inspect_thread 必须通过 SQLite 轻元数据返回精确 turnsCount"
+        );
+        assert_eq!(
+            agy.turn_cache.stats().loaded_sessions,
+            0,
+            "OPT-060 H-1：只读 admin_inspect_thread 绝不得唤醒冷会话 TurnSlot"
+        );
+        {
+            let snap = agy.saved.read_snapshot();
+            let conv = snap.conversations.get(&tid).unwrap();
+            assert!(!conv.turns.has_pinned_view(), "读快照上绝不得驻留 view_pin");
+            let saved = agy.saved.lock().await;
+            let live_conv = saved.conversations.get(&tid).unwrap();
+            assert!(
+                !live_conv.turns.has_pinned_view(),
+                "权威存档上绝不得驻留 view_pin"
+            );
+        }
+
+        // SQLite 无 session_meta 记录的冷会话保守返回 0，同样零唤醒、零 view_pin。
+        {
+            let conn = rusqlite::Connection::open(
+                dir.path()
+                    .join(crate::session_store_bridge::SESSION_STORE_DB_FILE),
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM session_meta WHERE session_id = ?1",
+                rusqlite::params![&tid],
+            )
+            .unwrap();
+        }
+        let inspected_missing_meta = agy.admin_inspect_thread(&tid).await.unwrap();
+        assert_eq!(
+            inspected_missing_meta["memory"]["turnsCount"],
+            json!(0),
+            "SQLite 无记录的冷会话应保守返回 0 而不读盘解析"
+        );
+        assert_eq!(agy.turn_cache.stats().loaded_sessions, 0);
+        assert!(
+            !agy.saved
+                .read_snapshot()
+                .conversations
+                .get(&tid)
+                .unwrap()
+                .turns
+                .has_pinned_view()
+        );
+
+        // 热态（内存中已加载 3 轮）时直接读取 loaded_len()，返回最新内存轮数。
+        {
+            let mut saved = agy.saved.lock().await;
+            let conv = saved.conversations.get_mut(&tid).unwrap();
+            conv.turns = vec![
+                sample_turn("t-hot-0", "热一"),
+                sample_turn("t-hot-1", "热二"),
+                sample_turn("t-hot-2", "热三"),
+            ]
+            .into();
+        }
+        let inspected_hot = agy.admin_inspect_thread(&tid).await.unwrap();
+        assert_eq!(inspected_hot["memory"]["turnsCount"], json!(3));
     }
 }

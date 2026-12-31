@@ -1166,6 +1166,17 @@ impl Antigravity {
         self: &Arc<Self>,
         parent_id: &str,
         payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        // 用户/回归门禁（R-00）：经 Box::pin 将大状态机移至堆上，避免放大外层 `Antigravity::command()` Future 栈帧
+        // 触发 Windows debug 默认 2MB 线程栈溢出。
+        Box::pin(self.create_side_thread_inner(parent_id, payload, authorization)).await
+    }
+
+    async fn create_side_thread_inner(
+        self: &Arc<Self>,
+        parent_id: &str,
+        payload: &Value,
         _authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let parent = self.conversation(parent_id).await?;
@@ -1208,6 +1219,7 @@ impl Antigravity {
         // - 父会话完全空闲且无挂起后台任务时复用匹配 HostKey 的共享 Active 宿主；
         // - 父会话活跃、压缩中、待审批或持有挂起后台任务/等待时开辟独立附属分叉宿主，
         //   绝不在父会话所在宿主进程内直接调用 session/fork，且绝不降级原 Active 宿主。
+        let start_cmd_epoch = self.current_command_epoch(&inst_id);
         let mut source_busy = self.fork_source_requires_isolated_host(&parent).await;
         let (initial_reservation, mut effective_cwd, _) = Box::pin(self.acquire_shared_host(
             &parent,
@@ -1351,14 +1363,15 @@ impl Antigravity {
             }));
         }
         let mut mount = self
-            .commit_forked_session_mount(
+            .commit_forked_session_mount(runtime_host::ForkedSessionMountRequest {
                 reservation,
-                &parent.config,
-                new_native_id.clone(),
-                &new_id,
+                config: &parent.config,
+                new_native_id: new_native_id.clone(),
+                new_id: &new_id,
                 setup,
-                side_fork_lease,
-            )
+                startup_lease: side_fork_lease,
+                command_epoch_before: start_cmd_epoch,
+            })
             .await;
 
         let models_view = projection::normalize_models_from_setup(&mount.setup);
@@ -1396,11 +1409,20 @@ impl Antigravity {
         };
 
         let now = now_ms();
+        let (parent_catalog_goal, parent_signed_out) = self
+            .cached_goal_support_with_auth(&parent.config, &parent.cwd)
+            .await;
         let confirmed_goal_support = mount
             .initial_commands
             .as_ref()
             .map(|(_, supports_goal)| *supports_goal)
-            .or(parent.supports_native_goal);
+            .or_else(|| {
+                Self::resolve_effective_goal_support(
+                    parent.supports_native_goal,
+                    parent_catalog_goal,
+                    parent_signed_out,
+                )
+            });
         let mut new_conv = Conversation {
             backend: antigravity_backend(),
             id: new_id.clone(),
@@ -1513,18 +1535,24 @@ impl Antigravity {
         }
 
         if let Some((commands, supports_goal)) = mount.initial_commands.take() {
-            let cache_key = (
-                inst_id.clone(),
-                Self::command_catalog_cwd_key(&parent.config, &parent.cwd),
-            );
-            self.command_catalogs.lock().await.insert(
-                cache_key,
-                CachedCommands {
-                    at: Instant::now(),
-                    commands,
-                    supports_native_goal: Some(supports_goal),
-                },
-            );
+            // OPT-061（MUST-2 / 第 3 轮 MUST-3）：侧边挂载收到的初始命令经物理宿主代次解析后写入可信 `CommandCatalogMeta`。
+            if let Some(effective_epoch) = self.resolve_effective_command_epoch_for_host(
+                &inst_id,
+                mount.runtime.host.as_deref(),
+                &mount.runtime,
+                mount.command_epoch,
+            ) {
+                let _ = self
+                    .record_workspace_command_catalog(
+                        &parent.config,
+                        &parent.cwd,
+                        effective_epoch,
+                        mount.runtime.agent_version(),
+                        commands,
+                        supports_goal,
+                    )
+                    .await;
+            }
         }
 
         {
@@ -1593,10 +1621,31 @@ impl Antigravity {
             }
         }
         drop(_discovery_guard);
+        Box::pin(self.finalize_created_side_thread_publish(
+            parent_id,
+            &inst_id,
+            new_conv,
+            keep_runtime,
+            warnings,
+            mount,
+        ))
+        .await
+    }
 
+    /// 侧边会话落盘后收尾：按需挂载运行时、应用单一真源目标能力裁决构造视图并广播侧边与侧栏更新。
+    async fn finalize_created_side_thread_publish(
+        self: &Arc<Self>,
+        parent_id: &str,
+        inst_id: &str,
+        new_conv: Conversation,
+        keep_runtime: bool,
+        warnings: Vec<String>,
+        mount: super::PendingRuntimeMount,
+    ) -> anyhow::Result<Value> {
+        let new_id = new_conv.id.clone();
         if keep_runtime {
             let _ = mount
-                .install(self, new_id.clone(), &inst_id, Vec::new(), false)
+                .install(self, new_id.clone(), inst_id, Vec::new(), false)
                 .await;
         } else {
             mount
@@ -1607,17 +1656,24 @@ impl Antigravity {
                 .await;
         }
 
-        let catalog_goal_support = self
-            .cached_goal_support(&new_conv.config, &new_conv.cwd)
+        let (catalog_goal_support, signed_out) = self
+            .cached_goal_support_with_auth(&new_conv.config, &new_conv.cwd)
             .await;
         let mut thread_view = new_conv.view_with_capabilities(
             false,
             &self.epoch,
-            self.configured_context_window(&inst_id),
+            self.configured_context_window(inst_id),
             catalog_goal_support,
             Some(true),
             Some(false),
             Some(true),
+        );
+        Self::apply_resolved_goal_capability_to_view(
+            &mut thread_view,
+            new_conv.supports_native_goal,
+            catalog_goal_support,
+            signed_out,
+            new_conv.side_ephemeral() == Some(true),
         );
         thread_view["requests"] = json!([]);
         thread_view["requestsKnown"] = json!(true);
@@ -1790,6 +1846,16 @@ impl Antigravity {
         id: &str,
         payload: &Value,
     ) -> anyhow::Result<Value> {
+        // 回归门禁（R-00）：经 Box::pin 将大状态机移至堆上，避免放大外层 `Antigravity::command()` Future 栈帧
+        // 在 Windows debug 2MB 线程栈下触发 STATUS_STACK_OVERFLOW。
+        Box::pin(self.persist_side_thread_inner(id, payload)).await
+    }
+
+    async fn persist_side_thread_inner(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
         let parent_id = payload["parentThreadId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1856,7 +1922,8 @@ impl Antigravity {
             }
         }
 
-        let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
+        let (catalog_goal_support, signed_out) =
+            self.cached_goal_support_with_auth(&c.config, &c.cwd).await;
         let updated_conv = {
             let mut saved = self.saved.lock().await;
             let parent_ok = saved
@@ -1906,17 +1973,22 @@ impl Antigravity {
                 .unwrap_or_default()
         };
         let has_waiting = !req_list.is_empty();
-        let catalog_goal_support = catalog_goal_support.or(self
-            .cached_goal_support(&updated_conv.config, &updated_conv.cwd)
-            .await);
+        let (latest_catalog_goal, latest_signed_out) = (catalog_goal_support, signed_out);
         let mut thread_view = updated_conv.view_with_capabilities(
             has_waiting,
             &self.epoch,
             self.configured_context_window(&inst_id),
-            catalog_goal_support,
+            latest_catalog_goal,
             Some(true),
             Some(false),
             Some(true),
+        );
+        Self::apply_resolved_goal_capability_to_view(
+            &mut thread_view,
+            updated_conv.supports_native_goal,
+            latest_catalog_goal,
+            latest_signed_out,
+            updated_conv.side_ephemeral() == Some(true),
         );
         if let Some(rt) = self
             .runtimes

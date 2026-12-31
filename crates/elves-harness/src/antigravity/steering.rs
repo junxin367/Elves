@@ -102,6 +102,10 @@ struct RegisterPromotionRequest<'a> {
     cursor: Option<input_receipt::Cursor>,
     origin: input_receipt::TranscriptOrigin,
     initial_skip: Option<input_receipt::InitialTurnInput>,
+    initial_user_item_id: Option<String>,
+    initial_dispatched_at_ms: Option<u64>,
+    initial_baseline_cursor: Option<input_receipt::Cursor>,
+    skip_initial_even_nonempty: bool,
     target: input_receipt::InputLookupTarget,
 }
 
@@ -124,6 +128,10 @@ struct UnacceptedSteeringReceipt {
     promotion_matcher: Option<input_receipt::InputMatcher>,
     origin: input_receipt::TranscriptOrigin,
     initial_skip: Option<input_receipt::InitialTurnInput>,
+    initial_user_item_id: Option<String>,
+    initial_dispatched_at_ms: Option<u64>,
+    initial_baseline_cursor: Option<input_receipt::Cursor>,
+    skip_initial_even_nonempty: bool,
     claimed_steps: HashSet<u64>,
 }
 
@@ -138,8 +146,16 @@ pub(super) struct SteeringReceiptPrep {
     pub promotion_matcher: input_receipt::InputMatcher,
     /// 当前会话基线来源（控制新会话首行步号与回退规则）。
     pub origin: input_receipt::TranscriptOrigin,
-    /// 首轮未建盘即引导时的首条初始输入跳过凭据。
+    /// 首轮未建盘或首条受管消息尚在软确认未落盘时的首条初始输入跳过凭据。
     pub initial_skip: Option<input_receipt::InitialTurnInput>,
+    /// 当前活跃轮次首条受管 `userMessage` 的 `item_id`，供后台晋升器核对是否已被认领并按需解除跳过凭据。
+    pub initial_user_item_id: Option<String>,
+    /// 首条软超时未绑步号前序消息的派发时刻（毫秒），游标重建时纳入回退锚点防跨 >60s 误吞引导。
+    pub initial_dispatched_at_ms: Option<u64>,
+    /// 首条软超时未绑步号前序消息派发前的精确转录基线游标。
+    pub initial_baseline_cursor: Option<input_receipt::Cursor>,
+    /// 同步核实首条初始 `userMessage` 确实尚未落盘时置位，放开非空历史游标的一次性初始跳过并禁用引导 `direct_target` 抢认。
+    pub skip_initial_even_nonempty: bool,
     /// 当前已归属给其他消息的原生 `step_index` 集合快照。
     pub claimed_steps: HashSet<u64>,
 }
@@ -151,6 +167,10 @@ pub(super) struct TurnSteeringPromoter {
     runtime: Arc<ActiveRuntime>,
     origin: input_receipt::TranscriptOrigin,
     initial_skip: Option<input_receipt::InitialTurnInput>,
+    initial_user_item_id: Option<String>,
+    initial_dispatched_at_ms: Option<u64>,
+    initial_baseline_cursor: Option<input_receipt::Cursor>,
+    skip_initial_even_nonempty: bool,
     wake: Arc<tokio::sync::Notify>,
     targets: Arc<std::sync::Mutex<Vec<input_receipt::InputLookupTarget>>>,
     last_sync_probe_ms: Arc<AtomicU64>,
@@ -370,36 +390,64 @@ fn apply_promoted_item_aligned(
     Some((reordered_middle, emitted))
 }
 
-/// 阶段 0.6-1 / 0.6-2（M5）：单遍原生核对遇临时读盘失败（`io_error` / `PartialTail`）时按 350ms -> 5s 退避重试，
-/// 严禁把单次读盘失败误判为“疑似相似输入”并提前结束确认。
-async fn scan_targets_pass_with_backoff(
-    source: &input_receipt::Source,
-    targets: &[input_receipt::InputLookupTarget],
-    claimed_steps: &HashSet<u64>,
+/// 阶段 0.6-1 / 0.6-2（M5）：单遍原生核对入参。
+struct ScanTargetsPassRequest<'a> {
+    source: &'a input_receipt::Source,
+    targets: &'a [input_receipt::InputLookupTarget],
+    claimed_steps: &'a HashSet<u64>,
     origin: input_receipt::TranscriptOrigin,
     expect_existing_transcript: bool,
+    baseline_cursor: Option<&'a input_receipt::Cursor>,
+    same_turn_prior_max_step: Option<u64>,
     max_attempts: usize,
     backoff_cap: Duration,
+}
+
+/// 阶段 0.6-1 / 0.6-2（M5）：单遍原生核对遇临时读盘失败（`io_error` / `PartialTail`）时按 350ms -> 5s 退避重试，
+/// 严禁把单次读盘失败误判为“疑似相似输入”并提前结束确认。
+/// 当传入 `baseline_cursor` 时严守增量扫描（`full_rescan_from_since: false`），物理隔离派发前 60s 内的外部同文历史消息；
+/// 无内存游标回退全量扫描时传入 `same_turn_prior_max_step`，在未发生 `/rewind` 步号倒退时禁止倒退抢认同轮前序旧步号。
+async fn scan_targets_pass_with_backoff(
+    req: ScanTargetsPassRequest<'_>,
 ) -> Option<input_receipt::TranscriptLookupOutcome> {
+    let ScanTargetsPassRequest {
+        source,
+        targets,
+        claimed_steps,
+        origin,
+        expect_existing_transcript,
+        baseline_cursor,
+        same_turn_prior_max_step,
+        max_attempts,
+        backoff_cap,
+    } = req;
     let mut backoff = Duration::from_millis(350).min(backoff_cap);
     for attempt in 0..max_attempts.max(1) {
         let src = source.clone();
         let pass_targets = targets.to_vec();
         let pass_claimed = claimed_steps.clone();
+        let pass_cursor = baseline_cursor.cloned();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut no_cursor = None;
-            src.lookup_inputs(
-                &mut no_cursor,
-                &pass_targets,
-                input_receipt::LookupOptions {
-                    claimed_steps: &pass_claimed,
-                    origin,
-                    initial_skip: None,
-                    full_rescan_from_since: true,
-                    expect_existing_transcript,
-                    timing: None,
-                },
-            )
+            let mut cursor = pass_cursor;
+            let use_full_rescan = cursor.is_none();
+            let opts = input_receipt::LookupOptions {
+                claimed_steps: &pass_claimed,
+                origin,
+                initial_skip: None,
+                full_rescan_from_since: use_full_rescan,
+                expect_existing_transcript,
+                timing: None,
+            };
+            if use_full_rescan {
+                src.lookup_inputs_with_same_turn_floor(
+                    &mut cursor,
+                    &pass_targets,
+                    opts,
+                    same_turn_prior_max_step,
+                )
+            } else {
+                src.lookup_inputs(&mut cursor, &pass_targets, opts)
+            }
         })
         .await
         .unwrap_or(input_receipt::TranscriptLookupOutcome {
@@ -418,7 +466,7 @@ async fn scan_targets_pass_with_backoff(
     None
 }
 
-enum ReconcileOnceStatus {
+pub(super) enum ReconcileOnceStatus {
     NoPending,
     Settled,
     RetryLater,
@@ -436,6 +484,34 @@ enum VerifyTwiceOutcome {
     },
 }
 
+/// OPT-061（MUST-1）：终态与早认中断两遍核对前序未绑步号受管用户消息的预认领上下文，
+/// 防止软超时未刷盘的前序消息 A 稍后落盘时被同文引导 B 抢认假转正。
+struct PriorPreclaimContext {
+    thread_id: String,
+    native_id: String,
+    turn_ids: Vec<String>,
+    target_item_ids: HashSet<String>,
+    min_target_dispatched_at: u64,
+    fallback_soft_items: Vec<SoftConfirmedUnboundItem>,
+}
+
+struct VerifyReconcileEntriesRequest<'a> {
+    thread_id: &'a str,
+    native_id: &'a str,
+    turn_filter: Option<&'a str>,
+    source: Option<input_receipt::Source>,
+    entries: &'a [(
+        String,
+        PendingSteeringRecord,
+        input_receipt::InputLookupTarget,
+    )],
+    initial_claimed_steps: HashSet<u64>,
+    origin: input_receipt::TranscriptOrigin,
+    expect_existing_transcript: bool,
+    already_did_pass1: bool,
+    max_pass_attempts: usize,
+}
+
 struct VerifyTwiceRequest {
     source: Option<input_receipt::Source>,
     targets: Vec<input_receipt::InputLookupTarget>,
@@ -445,133 +521,423 @@ struct VerifyTwiceRequest {
     recheck_interval: Duration,
     already_did_pass1: bool,
     max_pass_attempts: usize,
+    turn_baseline_cursor: Option<input_receipt::Cursor>,
+    prior_preclaim: Option<PriorPreclaimContext>,
 }
 
 /// 按 2.1 核对一组待确认目标两次（中间间隔 `recheck_interval`）：
 /// - `already_did_pass1 == true` 时（如本机重启同步期已做完第 1 遍）直接做第 2 遍核对；
+/// - 每一遍扫描待核对引导目标前，先预认领同轮早于待核对引导、已进正文但未绑定 `confirmed_input_steps` 的前序受管用户消息，
+///   防止前序消息 A 刚刷盘被同文引导 B 抢认假转正；
 /// - 读盘失败先按 `max_pass_attempts` 退避重试，仍失败则返回 `NeedsRetry` 交由后台按 350ms -> 5s 持续确认；
 /// - 仅当两遍均完整读完（`read_complete && !io_error`）后，才按 2.1 给出 `Effective` / `Suspected` / `Ineffective`。
-async fn verify_targets_twice(req: VerifyTwiceRequest) -> VerifyTwiceOutcome {
-    let VerifyTwiceRequest {
-        source,
-        targets,
-        mut claimed_steps,
-        origin,
-        expect_existing_transcript,
-        recheck_interval,
-        already_did_pass1,
-        max_pass_attempts,
-    } = req;
-    let mut verdicts: HashMap<String, ReconcileVerdict> = HashMap::new();
-    if targets.is_empty() {
-        return VerifyTwiceOutcome::Settled {
-            verdicts,
-            alignment: None,
-        };
+impl Antigravity {
+    fn resolve_turn_baseline_cursor_for_reconcile(
+        &self,
+        turn_ids: &[String],
+        fallback_soft_items: &[SoftConfirmedUnboundItem],
+        fallback_cursor: Option<input_receipt::Cursor>,
+    ) -> Option<input_receipt::Cursor> {
+        if turn_ids.len() != 1 {
+            return None;
+        }
+        // OPT-061（MUST-1 复验 F4）：优先取本轮持久留存的 `turn_baseline_cursors`，
+        // 即使前序软超时消息 A 已被后台 `backfill` / 晋升器提前认领清出 `soft_confirmed_unbound_items`，
+        // 仍保证终态核对物理隔离派发 A 前 60s 内的外部同文历史消息。
+        if let Some(mut cur) = self.turn_baseline_cursor(&turn_ids[0]) {
+            cur.clear_skip_initial_turn_user_once();
+            return Some(cur);
+        }
+        let mut combined = self.soft_confirmed_unbound_items_for_turn(&turn_ids[0]);
+        for fb in fallback_soft_items {
+            if !combined.iter().any(|it| it.item_id == fb.item_id) {
+                combined.push(fb.clone());
+            }
+        }
+        let chosen = combined
+            .into_iter()
+            .min_by_key(|it| it.dispatched_at_ms)
+            .and_then(|it| it.baseline_cursor)
+            .or(fallback_cursor);
+        chosen.map(|mut cur| {
+            cur.clear_skip_initial_turn_user_once();
+            cur
+        })
     }
-    let Some(source) = source else {
-        return VerifyTwiceOutcome::NeedsRetry {
-            partial_effective: verdicts,
-            alignment: None,
-        };
-    };
-    let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
-    let backoff_cap = recheck_interval.max(Duration::from_millis(5_000));
-    let mut ever_suspected: HashSet<String> = HashSet::new();
 
-    if !already_did_pass1 {
-        let Some(pass1) = scan_targets_pass_with_backoff(
-            &source,
-            &targets,
-            &claimed_steps,
+    /// 在两遍终态/早认中断核对的每一遍开始前，预认领本轮早于待核对引导、已进 `turn["items"]`
+    /// （`pendingSteering != true`）但尚未绑定 `confirmed_input_steps` 的前序受管用户消息：
+    /// - 持有 `SoftConfirmedUnboundItem.baseline_cursor` 时走 `full_rescan_from_since: false` 物理隔离前 60s 外部同文；
+    /// - 跨重启无内存游标时按本轮先后顺序与 `sentAtMs` 先于待核对引导优先认领；
+    /// - 命中立即写入 `c.confirmed_input_steps`、仅将精确认领的单个 `step_index` 并入 `claimed_steps` 并清理软确认记录；
+    /// - 严禁向 `claimed_steps` 塞入伪造步号区间；改返回 `Some(same_turn_prior_max_step)`（本轮前序已绑最大步号，
+    ///   供单轮无内存游标扫描在无 `/rewind` 步号倒退时使用），读盘失败返回 `None` 交由外层按 `NeedsRetry` 延后。
+    async fn preclaim_unbound_prior_turn_user_messages(
+        &self,
+        ctx: &PriorPreclaimContext,
+        source: &input_receipt::Source,
+        origin: input_receipt::TranscriptOrigin,
+        expect_existing_transcript: bool,
+        max_pass_attempts: usize,
+        backoff_cap: Duration,
+        claimed_steps: &mut HashSet<u64>,
+    ) -> Option<Option<u64>> {
+        let mut same_turn_prior_max_step: Option<u64> = None;
+        let single_turn_floor_enabled = ctx.turn_ids.len() == 1;
+        let candidates: Vec<(
+            String,
+            input_receipt::InputLookupTarget,
+            Option<input_receipt::Cursor>,
+        )> = {
+            let saved = self.saved.read_snapshot();
+            let Some(c) = saved
+                .conversations
+                .get(&ctx.thread_id)
+                .filter(|c| c.native_id == ctx.native_id)
+            else {
+                return Some(None);
+            };
+            claimed_steps.extend(c.claimed_input_steps());
+            let mut out = Vec::new();
+            let mut seen_ids = HashSet::new();
+            for tid in &ctx.turn_ids {
+                let Some(turn) = c
+                    .turns
+                    .iter()
+                    .find(|t| t["id"] == tid.as_str() && !is_inherited_turn(t))
+                else {
+                    continue;
+                };
+                let mut soft_map: HashMap<String, SoftConfirmedUnboundItem> = ctx
+                    .fallback_soft_items
+                    .iter()
+                    .map(|it| (it.item_id.clone(), it.clone()))
+                    .collect();
+                for rec in self.soft_confirmed_unbound_items_for_turn(tid) {
+                    soft_map.insert(rec.item_id.clone(), rec);
+                }
+                let turn_started_ms = turn["turnStartedAtMs"]
+                    .as_u64()
+                    .filter(|&ms| ms > 0)
+                    .or_else(|| turn["startedAt"].as_u64().filter(|&ms| ms > 0))
+                    .unwrap_or(0);
+                let items_slice = turn["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let first_target_pos = items_slice.iter().position(|it| {
+                    it["id"]
+                        .as_str()
+                        .is_some_and(|id| ctx.target_item_ids.contains(id))
+                });
+                let turn_items_iter = items_slice
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, it)| (Some(idx), it))
+                    .chain(TurnRef::new(turn).pending_user_item().map(|it| (None, it)));
+                for (item_pos, item) in turn_items_iter {
+                    if item["type"] != "userMessage" || item["pendingSteering"] == true {
+                        continue;
+                    }
+                    let Some(item_id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if ctx.target_item_ids.contains(item_id) {
+                        continue;
+                    }
+                    let item_sent_at = item["sentAtMs"].as_u64().filter(|&ms| ms > 0);
+                    // 复验 R-03：仅将排在首个待核对引导之前且发送不晚于最早待核对目标的前序受管用户消息纳入下界，
+                    // 严禁把同轮后发乱序提前转正的引导计入 `same_turn_prior_max_step` 误杀前序引导。
+                    let is_strictly_prior = match (item_pos, first_target_pos) {
+                        (Some(pos), Some(target_pos)) if pos >= target_pos => false,
+                        _ => item_sent_at.is_none_or(|ms| {
+                            ctx.min_target_dispatched_at == 0 || ms <= ctx.min_target_dispatched_at
+                        }),
+                    };
+                    // OPT-061（第 3 轮 MUST-4）：严禁向 `claimed_steps` 塞入伪造步号区间；
+                    // 仅记入精确认领单点并统计本轮前序已绑最大步号 `same_turn_prior_max_step`（仅用于单轮无游标扫描且 `/rewind` 自动解除）。
+                    if let Some(&bound_step) = c.confirmed_input_steps.get(item_id) {
+                        claimed_steps.insert(bound_step);
+                        if single_turn_floor_enabled && is_strictly_prior {
+                            same_turn_prior_max_step = Some(
+                                same_turn_prior_max_step.map_or(bound_step, |m| m.max(bound_step)),
+                            );
+                        }
+                        continue;
+                    }
+                    if !seen_ids.insert(item_id.to_owned()) {
+                        continue;
+                    }
+                    let (dispatched_at, cursor) = if let Some(soft_rec) = soft_map.get(item_id) {
+                        let cur = soft_rec.baseline_cursor.clone().map(|mut cur| {
+                            cur.clear_skip_initial_turn_user_once();
+                            cur
+                        });
+                        (soft_rec.dispatched_at_ms, cur)
+                    } else {
+                        let sent_at = item["sentAtMs"]
+                            .as_u64()
+                            .filter(|&ms| ms > 0)
+                            .or_else(|| (turn_started_ms > 0).then_some(turn_started_ms))
+                            .unwrap_or(ctx.min_target_dispatched_at);
+                        if ctx.min_target_dispatched_at > 0
+                            && sent_at > ctx.min_target_dispatched_at
+                        {
+                            continue;
+                        }
+                        (sent_at, None)
+                    };
+                    out.push((
+                        tid.clone(),
+                        input_receipt::InputLookupTarget {
+                            item_id: item_id.to_owned(),
+                            matcher: input_receipt::fallback_matcher_for_item(item),
+                            dispatched_at,
+                        },
+                        cursor,
+                    ));
+                }
+            }
+            out
+        };
+        if candidates.is_empty() {
+            return Some(same_turn_prior_max_step);
+        }
+        let mut newly_bound: Vec<(String, String, u64)> = Vec::new();
+        for (tid, target, cursor) in candidates {
+            let Some(pass) = scan_targets_pass_with_backoff(ScanTargetsPassRequest {
+                source,
+                targets: std::slice::from_ref(&target),
+                claimed_steps,
+                origin,
+                expect_existing_transcript,
+                baseline_cursor: cursor.as_ref(),
+                same_turn_prior_max_step: None,
+                max_attempts: max_pass_attempts,
+                backoff_cap,
+            })
+            .await
+            else {
+                return None;
+            };
+            for hit in pass.matched {
+                claimed_steps.insert(hit.step_index);
+                if single_turn_floor_enabled {
+                    same_turn_prior_max_step = Some(
+                        same_turn_prior_max_step.map_or(hit.step_index, |m| m.max(hit.step_index)),
+                    );
+                }
+                newly_bound.push((tid.clone(), hit.item_id, hit.step_index));
+            }
+        }
+        if !newly_bound.is_empty() {
+            {
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(&ctx.thread_id)
+                    .filter(|c| c.can_accept_runtime_write() && c.native_id == ctx.native_id)
+                {
+                    let mut changed = false;
+                    for (_, item_id, step_index) in &newly_bound {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            c.confirmed_input_steps.entry(item_id.clone())
+                        {
+                            slot.insert(*step_index);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                }
+            }
+            for (tid, item_id, _) in &newly_bound {
+                self.clear_soft_confirmed_unbound_item(Some(tid), item_id);
+            }
+        }
+        Some(same_turn_prior_max_step)
+    }
+
+    async fn verify_targets_twice(&self, req: VerifyTwiceRequest) -> VerifyTwiceOutcome {
+        let VerifyTwiceRequest {
+            source,
+            targets,
+            mut claimed_steps,
             origin,
             expect_existing_transcript,
+            recheck_interval,
+            already_did_pass1,
             max_pass_attempts,
-            backoff_cap,
-        )
-        .await
-        else {
+            turn_baseline_cursor,
+            prior_preclaim,
+        } = req;
+        let mut verdicts: HashMap<String, ReconcileVerdict> = HashMap::new();
+        if targets.is_empty() {
+            return VerifyTwiceOutcome::Settled {
+                verdicts,
+                alignment: None,
+            };
+        }
+        let Some(source) = source else {
             return VerifyTwiceOutcome::NeedsRetry {
                 partial_effective: verdicts,
                 alignment: None,
             };
         };
-        for hit in pass1.matched {
-            claimed_steps.insert(hit.step_index);
-            verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
-        }
-        for (id, _) in pass1.suspected {
-            ever_suspected.insert(id);
-        }
-    }
+        let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+        let backoff_cap = recheck_interval.max(Duration::from_millis(5_000));
+        let mut ever_suspected: HashSet<String> = HashSet::new();
 
-    let remaining: Vec<input_receipt::InputLookupTarget> = targets
-        .iter()
-        .filter(|t| !verdicts.contains_key(&t.item_id))
-        .cloned()
-        .collect();
-    let mut read_failed_pass2 = false;
-    if !remaining.is_empty() {
         if !already_did_pass1 {
-            tokio::time::sleep(recheck_interval).await;
-        }
-        match scan_targets_pass_with_backoff(
-            &source,
-            &remaining,
-            &claimed_steps,
-            origin,
-            expect_existing_transcript,
-            max_pass_attempts,
-            backoff_cap,
-        )
-        .await
-        {
-            Some(pass2) => {
-                for hit in pass2.matched {
-                    claimed_steps.insert(hit.step_index);
-                    verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
-                }
-                for (id, _) in pass2.suspected {
-                    ever_suspected.insert(id);
-                }
-                for target in remaining {
-                    if verdicts.contains_key(&target.item_id) {
-                        continue;
-                    }
-                    if ever_suspected.contains(&target.item_id) {
-                        verdicts.insert(target.item_id, ReconcileVerdict::Suspected);
-                    } else {
-                        verdicts.insert(target.item_id, ReconcileVerdict::Ineffective);
-                    }
-                }
-            }
-            None => {
-                read_failed_pass2 = true;
-            }
-        }
-    }
-
-    let has_effective = verdicts
-        .values()
-        .any(|v| matches!(v, ReconcileVerdict::Effective(_)));
-    let alignment = if has_effective {
-        let align_src = source.clone();
-        tokio::task::spawn_blocking(move || align_src.read_alignment_rows(min_since))
+            let pass1_floor = if let Some(prior_ctx) = prior_preclaim.as_ref() {
+                let Some(floor) = self
+                    .preclaim_unbound_prior_turn_user_messages(
+                        prior_ctx,
+                        &source,
+                        origin,
+                        expect_existing_transcript,
+                        max_pass_attempts,
+                        backoff_cap,
+                        &mut claimed_steps,
+                    )
+                    .await
+                else {
+                    return VerifyTwiceOutcome::NeedsRetry {
+                        partial_effective: verdicts,
+                        alignment: None,
+                    };
+                };
+                floor
+            } else {
+                None
+            };
+            let Some(pass1) = scan_targets_pass_with_backoff(ScanTargetsPassRequest {
+                source: &source,
+                targets: &targets,
+                claimed_steps: &claimed_steps,
+                origin,
+                expect_existing_transcript,
+                baseline_cursor: turn_baseline_cursor.as_ref(),
+                same_turn_prior_max_step: pass1_floor,
+                max_attempts: max_pass_attempts,
+                backoff_cap,
+            })
             .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    if read_failed_pass2 {
-        VerifyTwiceOutcome::NeedsRetry {
-            partial_effective: verdicts,
-            alignment,
+            else {
+                return VerifyTwiceOutcome::NeedsRetry {
+                    partial_effective: verdicts,
+                    alignment: None,
+                };
+            };
+            for hit in pass1.matched {
+                claimed_steps.insert(hit.step_index);
+                verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
+            }
+            for (id, _) in pass1.suspected {
+                ever_suspected.insert(id);
+            }
         }
-    } else {
-        VerifyTwiceOutcome::Settled {
-            verdicts,
-            alignment,
+
+        let remaining: Vec<input_receipt::InputLookupTarget> = targets
+            .iter()
+            .filter(|t| !verdicts.contains_key(&t.item_id))
+            .cloned()
+            .collect();
+        let mut read_failed_pass2 = false;
+        if !remaining.is_empty() {
+            if !already_did_pass1 {
+                tokio::time::sleep(recheck_interval).await;
+            }
+            let pass2_floor_opt = if let Some(prior_ctx) = prior_preclaim.as_ref() {
+                self.preclaim_unbound_prior_turn_user_messages(
+                    prior_ctx,
+                    &source,
+                    origin,
+                    expect_existing_transcript,
+                    max_pass_attempts,
+                    backoff_cap,
+                    &mut claimed_steps,
+                )
+                .await
+            } else {
+                Some(None)
+            };
+            let Some(pass2_floor) = pass2_floor_opt else {
+                let has_effective = verdicts
+                    .values()
+                    .any(|v| matches!(v, ReconcileVerdict::Effective(_)));
+                let alignment = if has_effective {
+                    let align_src = source.clone();
+                    tokio::task::spawn_blocking(move || align_src.read_alignment_rows(min_since))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                return VerifyTwiceOutcome::NeedsRetry {
+                    partial_effective: verdicts,
+                    alignment,
+                };
+            };
+            match scan_targets_pass_with_backoff(ScanTargetsPassRequest {
+                source: &source,
+                targets: &remaining,
+                claimed_steps: &claimed_steps,
+                origin,
+                expect_existing_transcript,
+                baseline_cursor: turn_baseline_cursor.as_ref(),
+                same_turn_prior_max_step: pass2_floor,
+                max_attempts: max_pass_attempts,
+                backoff_cap,
+            })
+            .await
+            {
+                Some(pass2) => {
+                    for hit in pass2.matched {
+                        claimed_steps.insert(hit.step_index);
+                        verdicts.insert(hit.item_id.clone(), ReconcileVerdict::Effective(hit));
+                    }
+                    for (id, _) in pass2.suspected {
+                        ever_suspected.insert(id);
+                    }
+                    for target in remaining {
+                        if verdicts.contains_key(&target.item_id) {
+                            continue;
+                        }
+                        if ever_suspected.contains(&target.item_id) {
+                            verdicts.insert(target.item_id, ReconcileVerdict::Suspected);
+                        } else {
+                            verdicts.insert(target.item_id, ReconcileVerdict::Ineffective);
+                        }
+                    }
+                }
+                None => {
+                    read_failed_pass2 = true;
+                }
+            }
+        }
+
+        let has_effective = verdicts
+            .values()
+            .any(|v| matches!(v, ReconcileVerdict::Effective(_)));
+        let alignment = if has_effective {
+            let align_src = source.clone();
+            tokio::task::spawn_blocking(move || align_src.read_alignment_rows(min_since))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if read_failed_pass2 {
+            VerifyTwiceOutcome::NeedsRetry {
+                partial_effective: verdicts,
+                alignment,
+            }
+        } else {
+            VerifyTwiceOutcome::Settled {
+                verdicts,
+                alignment,
+            }
         }
     }
 }
@@ -837,53 +1203,103 @@ pub(super) fn reconcile_pending_steerings_on_startup_pass1(
             pass1_completed: false,
         };
     };
-    let targets: Vec<input_receipt::InputLookupTarget> = pending_items
-        .iter()
-        .map(|(_, tid, iid, item)| {
-            let rec = conv
-                .pending_steering_records
-                .get(iid)
-                .cloned()
-                .unwrap_or_else(|| fallback_record_from_item(tid, item));
-            input_receipt::InputLookupTarget {
-                item_id: iid.clone(),
-                matcher: input_receipt::matcher_for_pending_record(&rec, Some(item)),
-                dispatched_at: rec.dispatched_at_ms,
-            }
-        })
-        .collect();
-    let claimed: HashSet<u64> = conv.claimed_input_steps();
+    let mut claimed: HashSet<u64> = conv.claimed_input_steps();
     let expect_existing = conv.expect_existing_transcript_for_turn(None);
-    let mut no_cursor = None;
-    let outcome = source.lookup_inputs(
-        &mut no_cursor,
-        &targets,
-        input_receipt::LookupOptions {
-            claimed_steps: &claimed,
-            origin: conv.transcript_origin(false, 1),
-            initial_skip: None,
-            full_rescan_from_since: true,
-            expect_existing_transcript: expect_existing,
-            timing: None,
-        },
-    );
-    if outcome.io_error || !outcome.read_complete {
-        return StartupPendingSteeringPass1 {
-            needs_recheck: true,
-            pass1_completed: false,
+    let origin = conv.transcript_origin(false, 1);
+    // OPT-061（第 3 轮 MUST-4）：启动 Pass 1 按 `turn_id` 分组核对并分别计算同轮前序已绑最大步号，
+    // 既避免跨轮互相干扰（`turn-2` 的 `bound_step=50` 绝不影响 `turn-1`），又与后台两遍核对保持同口径下界防护。
+    let mut grouped: Vec<(String, Vec<input_receipt::InputLookupTarget>)> = Vec::new();
+    for (_, tid, iid, item) in &pending_items {
+        let rec = conv
+            .pending_steering_records
+            .get(iid)
+            .cloned()
+            .unwrap_or_else(|| fallback_record_from_item(tid, item));
+        let target = input_receipt::InputLookupTarget {
+            item_id: iid.clone(),
+            matcher: input_receipt::matcher_for_pending_record(&rec, Some(item)),
+            dispatched_at: rec.dispatched_at_ms,
         };
+        if let Some((_, list)) = grouped.iter_mut().find(|(g_tid, _)| g_tid == tid) {
+            list.push(target);
+        } else {
+            grouped.push((tid.clone(), vec![target]));
+        }
     }
-    let min_since = targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
-    let alignment = if outcome.matched.is_empty() {
+    let mut matched_map: HashMap<String, u64> = HashMap::new();
+    let mut min_since = u64::MAX;
+    for (tid, group_targets) in &grouped {
+        for t in group_targets {
+            min_since = min_since.min(t.dispatched_at);
+        }
+        let target_ids: HashSet<&str> = group_targets.iter().map(|t| t.item_id.as_str()).collect();
+        let group_min_dispatched = group_targets
+            .iter()
+            .map(|t| t.dispatched_at)
+            .min()
+            .unwrap_or(0);
+        let same_turn_floor =
+            conv.turns
+                .iter()
+                .find(|t| t["id"] == tid.as_str() && !is_inherited_turn(t))
+                .and_then(|turn| {
+                    let items_slice = turn["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let first_target_pos = items_slice
+                        .iter()
+                        .position(|it| it["id"].as_str().is_some_and(|id| target_ids.contains(id)));
+                    items_slice
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, it)| (Some(idx), it))
+                        .chain(TurnRef::new(turn).pending_user_item().map(|it| (None, it)))
+                        .filter(|(pos, it)| {
+                            it["type"] == "userMessage"
+                                && it["pendingSteering"] != true
+                                && match (pos, first_target_pos) {
+                                    (Some(p), Some(tp)) if *p >= tp => false,
+                                    _ => it["sentAtMs"].as_u64().filter(|&ms| ms > 0).is_none_or(
+                                        |ms| {
+                                            group_min_dispatched == 0 || ms <= group_min_dispatched
+                                        },
+                                    ),
+                                }
+                        })
+                        .filter_map(|(_, it)| {
+                            it["id"].as_str().filter(|id| !target_ids.contains(id))
+                        })
+                        .filter_map(|id| conv.confirmed_input_steps.get(id).copied())
+                        .max()
+                });
+        let mut no_cursor = None;
+        let outcome = source.lookup_inputs_with_same_turn_floor(
+            &mut no_cursor,
+            group_targets,
+            input_receipt::LookupOptions {
+                claimed_steps: &claimed,
+                origin,
+                initial_skip: None,
+                full_rescan_from_since: true,
+                expect_existing_transcript: expect_existing,
+                timing: None,
+            },
+            same_turn_floor,
+        );
+        if outcome.io_error || !outcome.read_complete {
+            return StartupPendingSteeringPass1 {
+                needs_recheck: true,
+                pass1_completed: false,
+            };
+        }
+        for hit in outcome.matched {
+            claimed.insert(hit.step_index);
+            matched_map.insert(hit.item_id, hit.step_index);
+        }
+    }
+    let alignment = if matched_map.is_empty() {
         None
     } else {
-        source.read_alignment_rows(min_since)
+        source.read_alignment_rows(if min_since == u64::MAX { 0 } else { min_since })
     };
-    let matched_map: HashMap<String, u64> = outcome
-        .matched
-        .into_iter()
-        .map(|m| (m.item_id, m.step_index))
-        .collect();
     for (t_idx, _, iid, _) in &pending_items {
         if let Some(&step) = matched_map.get(iid) {
             if let Some(turn) = conv.turns.get_mut(*t_idx)
@@ -1070,7 +1486,9 @@ impl Antigravity {
         }
     }
 
-    pub(super) fn clear_turn_steering_signals(&self, turn_id: &str) {
+    /// 停止并清理本轮的让位订阅与后台引导晋升任务，但保留 `soft_confirmed_unbound_items[turn_id]`，
+    /// 供紧随其后的终态两遍核对在结算前先预认领前序软超时消息。
+    pub(super) fn stop_turn_steering_promoters(&self, turn_id: &str) {
         self.turn_superseded_prompts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1086,12 +1504,19 @@ impl Antigravity {
         }
     }
 
-    /// 阶段 0.6-1：对通过模型输出确认或旧版本留下的用户消息，在后台使用唯一查找函数静默补记原生 `step_index`。
+    pub(super) fn clear_turn_steering_signals(&self, turn_id: &str) {
+        self.clear_soft_confirmed_unbound_turn(turn_id);
+        self.stop_turn_steering_promoters(turn_id);
+    }
+
+    /// 阶段 0.6-1 + OPT-061（复验 R-2）：对通过模型输出或软超时确认的用户消息，在后台使用唯一查找函数静默补记原生 `step_index`；
+    /// 持有派发前精确 `baseline_cursor` 时严守增量扫描（`full_rescan_from_since: false`），彻底隔离派发前 60s 内的外部同文历史消息。
     pub(super) fn spawn_backfill_input_step_index(
         self: &Arc<Self>,
         thread_id: String,
         native_id: String,
         source: Option<input_receipt::Source>,
+        baseline_cursor: Option<input_receipt::Cursor>,
         target: input_receipt::InputLookupTarget,
         origin: input_receipt::TranscriptOrigin,
     ) {
@@ -1100,7 +1525,8 @@ impl Antigravity {
         };
         let service = self.clone();
         tokio::spawn(async move {
-            let mut cursor: Option<input_receipt::Cursor> = None;
+            let mut cursor: Option<input_receipt::Cursor> = baseline_cursor;
+            let use_full_rescan = cursor.is_none();
             let mut failures = 0u32;
             for _ in 0..8 {
                 let already_recorded = {
@@ -1111,6 +1537,7 @@ impl Antigravity {
                     })
                 };
                 if already_recorded {
+                    service.clear_soft_confirmed_unbound_item(None, &target.item_id);
                     return;
                 }
                 let claimed: HashSet<u64> = service
@@ -1131,7 +1558,7 @@ impl Antigravity {
                             claimed_steps: &claimed,
                             origin,
                             initial_skip: None,
-                            full_rescan_from_since: true,
+                            full_rescan_from_since: use_full_rescan,
                             expect_existing_transcript: true,
                             timing: None,
                         },
@@ -1144,6 +1571,7 @@ impl Antigravity {
                 };
                 cursor = next_cur;
                 if let Some(hit) = outcome.matched.into_iter().next() {
+                    let item_id_done = hit.item_id.clone();
                     let mut saved = service.saved.lock().await;
                     if let Some(c) = saved
                         .conversations
@@ -1155,6 +1583,8 @@ impl Antigravity {
                             .or_insert(hit.step_index);
                         let _ = service.persist_locked(&mut saved, None).await;
                     }
+                    drop(saved);
+                    service.clear_soft_confirmed_unbound_item(None, &item_id_done);
                     return;
                 }
                 failures = failures.saturating_add(1);
@@ -1177,6 +1607,16 @@ impl Antigravity {
             let Some(c) = saved.conversations.get(thread_id) else {
                 return;
             };
+            let soft_unbound_ids: HashSet<String> = c
+                .active_turn_id
+                .as_deref()
+                .map(|tid| {
+                    self.soft_confirmed_unbound_items_for_turn(tid)
+                        .into_iter()
+                        .map(|it| it.item_id)
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut targets = Vec::new();
             for turn in c.turns.iter() {
                 for item in turn["items"].as_array().into_iter().flatten() {
@@ -1186,7 +1626,9 @@ impl Antigravity {
                     let Some(iid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
                         continue;
                     };
-                    if c.confirmed_input_steps.contains_key(iid) {
+                    // OPT-061（复验 R-2）：活跃轮次中刚经 `acp_pipe_written` 软超时释放、尚未落盘的受管消息
+                    // 由自带派发前精确 `baseline_cursor` 的专用回填/晋升器追踪，严禁被旧历史全量回扫误绑前 60s 外部同文。
+                    if c.confirmed_input_steps.contains_key(iid) || soft_unbound_ids.contains(iid) {
                         continue;
                     }
                     targets.push(input_receipt::InputLookupTarget {
@@ -1334,9 +1776,12 @@ impl Antigravity {
                 }
             }
         }
+        if let Some(tid) = turn_id.as_deref() {
+            self.clear_soft_confirmed_unbound_turn(tid);
+        }
     }
 
-    async fn reconcile_pending_steerings_once(
+    pub(super) async fn reconcile_pending_steerings_once(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -1378,19 +1823,20 @@ impl Antigravity {
                 .await
                 .and_then(|root| input_receipt::Source::detect_from_root(root, &native_id, true)),
         };
-        let targets: Vec<input_receipt::InputLookupTarget> =
-            entries.iter().map(|(_, _, t)| t.clone()).collect();
-        let outcome = verify_targets_twice(VerifyTwiceRequest {
-            source,
-            targets,
-            claimed_steps,
-            origin,
-            expect_existing_transcript,
-            recheck_interval: self.steering_recheck_interval(),
-            already_did_pass1,
-            max_pass_attempts,
-        })
-        .await;
+        let outcome = self
+            .verify_reconcile_entries_by_turn(VerifyReconcileEntriesRequest {
+                thread_id,
+                native_id: &native_id,
+                turn_filter: turn_id,
+                source,
+                entries: &entries,
+                initial_claimed_steps: claimed_steps,
+                origin,
+                expect_existing_transcript,
+                already_did_pass1,
+                max_pass_attempts,
+            })
+            .await;
         match outcome {
             VerifyTwiceOutcome::Settled {
                 verdicts,
@@ -1483,6 +1929,157 @@ impl Antigravity {
         }
     }
 
+    /// OPT-061（第 3 轮 MUST-4）：按 `turn_id` 分组独立执行两遍核对（`turn_id.is_none()` 跨轮重启恢复时
+    /// 彻底隔离不同轮次的前序步号下界，确保 `turn-2` 的 `bound_step=50` 绝不误杀 `turn-1` 已落盘引导 `step=22`）。
+    async fn verify_reconcile_entries_by_turn(
+        &self,
+        req: VerifyReconcileEntriesRequest<'_>,
+    ) -> VerifyTwiceOutcome {
+        let VerifyReconcileEntriesRequest {
+            thread_id,
+            native_id,
+            turn_filter,
+            source,
+            entries,
+            initial_claimed_steps,
+            origin,
+            expect_existing_transcript,
+            already_did_pass1,
+            max_pass_attempts,
+        } = req;
+        let mut groups: Vec<(String, Vec<input_receipt::InputLookupTarget>)> = Vec::new();
+        if let Some(tid) = turn_filter {
+            groups.push((
+                tid.to_owned(),
+                entries.iter().map(|(_, _, t)| t.clone()).collect(),
+            ));
+        } else {
+            for (tid, _, target) in entries {
+                if let Some((_, list)) = groups.iter_mut().find(|(g_tid, _)| g_tid == tid) {
+                    list.push(target.clone());
+                } else {
+                    groups.push((tid.clone(), vec![target.clone()]));
+                }
+            }
+        }
+        if groups.len() <= 1 {
+            let (group_tid, targets) = groups.into_iter().next().unwrap_or_default();
+            let prior_turn_ids = (!group_tid.is_empty())
+                .then_some(group_tid)
+                .into_iter()
+                .collect::<Vec<_>>();
+            let target_item_ids: HashSet<String> =
+                targets.iter().map(|t| t.item_id.clone()).collect();
+            let min_target_dispatched_at =
+                targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+            let turn_baseline_cursor =
+                self.resolve_turn_baseline_cursor_for_reconcile(&prior_turn_ids, &[], None);
+            return self
+                .verify_targets_twice(VerifyTwiceRequest {
+                    source,
+                    targets,
+                    claimed_steps: initial_claimed_steps,
+                    origin,
+                    expect_existing_transcript,
+                    recheck_interval: self.steering_recheck_interval(),
+                    already_did_pass1,
+                    max_pass_attempts,
+                    turn_baseline_cursor,
+                    prior_preclaim: Some(PriorPreclaimContext {
+                        thread_id: thread_id.to_owned(),
+                        native_id: native_id.to_owned(),
+                        turn_ids: prior_turn_ids,
+                        target_item_ids,
+                        min_target_dispatched_at,
+                        fallback_soft_items: Vec::new(),
+                    }),
+                })
+                .await;
+        }
+        let mut running_claimed = initial_claimed_steps;
+        let mut merged_verdicts: HashMap<String, ReconcileVerdict> = HashMap::new();
+        let mut any_needs_retry = false;
+        let min_since = entries
+            .iter()
+            .map(|(_, _, t)| t.dispatched_at)
+            .min()
+            .unwrap_or(0);
+        for (group_tid, targets) in groups {
+            let prior_turn_ids = vec![group_tid];
+            let target_item_ids: HashSet<String> =
+                targets.iter().map(|t| t.item_id.clone()).collect();
+            let min_target_dispatched_at =
+                targets.iter().map(|t| t.dispatched_at).min().unwrap_or(0);
+            let turn_baseline_cursor =
+                self.resolve_turn_baseline_cursor_for_reconcile(&prior_turn_ids, &[], None);
+            let group_outcome = self
+                .verify_targets_twice(VerifyTwiceRequest {
+                    source: source.clone(),
+                    targets,
+                    claimed_steps: running_claimed.clone(),
+                    origin,
+                    expect_existing_transcript,
+                    recheck_interval: self.steering_recheck_interval(),
+                    already_did_pass1,
+                    max_pass_attempts,
+                    turn_baseline_cursor,
+                    prior_preclaim: Some(PriorPreclaimContext {
+                        thread_id: thread_id.to_owned(),
+                        native_id: native_id.to_owned(),
+                        turn_ids: prior_turn_ids,
+                        target_item_ids,
+                        min_target_dispatched_at,
+                        fallback_soft_items: Vec::new(),
+                    }),
+                })
+                .await;
+            match group_outcome {
+                VerifyTwiceOutcome::Settled { verdicts, .. } => {
+                    for (id, verdict) in verdicts {
+                        if let ReconcileVerdict::Effective(ref hit) = verdict {
+                            running_claimed.insert(hit.step_index);
+                        }
+                        merged_verdicts.insert(id, verdict);
+                    }
+                }
+                VerifyTwiceOutcome::NeedsRetry {
+                    partial_effective, ..
+                } => {
+                    any_needs_retry = true;
+                    for (id, verdict) in partial_effective {
+                        if let ReconcileVerdict::Effective(ref hit) = verdict {
+                            running_claimed.insert(hit.step_index);
+                        }
+                        merged_verdicts.insert(id, verdict);
+                    }
+                }
+            }
+        }
+        let has_effective = merged_verdicts
+            .values()
+            .any(|v| matches!(v, ReconcileVerdict::Effective(_)));
+        let alignment = if has_effective && let Some(align_src) = source {
+            tokio::task::spawn_blocking(move || align_src.read_alignment_rows(min_since))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if any_needs_retry {
+            merged_verdicts.retain(|_, v| matches!(v, ReconcileVerdict::Effective(_)));
+            VerifyTwiceOutcome::NeedsRetry {
+                partial_effective: merged_verdicts,
+                alignment,
+            }
+        } else {
+            VerifyTwiceOutcome::Settled {
+                verdicts: merged_verdicts,
+                alignment,
+            }
+        }
+    }
+
     async fn commit_reconcile_verdicts(
         &self,
         req: CommitReconcileRequest<'_>,
@@ -1535,16 +2132,20 @@ impl Antigravity {
             )
             .await,
             ReconcileOnceStatus::RetryLater
-        ) && let Some(service) = self.weak.upgrade()
-        {
-            let tid = thread_id.to_owned();
-            let turn = turn_id.to_owned();
-            tokio::spawn(async move {
-                service
-                    .run_reconcile_until_settled(tid, Some(turn), is_abnormal_end, true, false)
-                    .await;
-            });
+        ) {
+            if let Some(service) = self.weak.upgrade() {
+                let tid = thread_id.to_owned();
+                let turn = turn_id.to_owned();
+                tokio::spawn(async move {
+                    service
+                        .run_reconcile_until_settled(tid, Some(turn), is_abnormal_end, true, false)
+                        .await;
+                });
+                return;
+            }
         }
+        // OPT-061（MUST-1）：仅当终态两遍核对已结案（或无待核对引导、或服务不可升级后台任务）时，才清理本轮软确认未绑记录。
+        self.clear_soft_confirmed_unbound_turn(turn_id);
     }
 
     /// 在 `handle_session_update` 进入 `saved` 写锁投影新内容之前执行可安全取消的有界同步晋升屏障：
@@ -1624,7 +2225,7 @@ impl Antigravity {
             .receipt_source
             .clone()
             .filter(|_| c.native_id == runtime.native_session_id);
-        let exact_expected = source
+        let mut exact_expected = source
             .as_ref()
             .and_then(|_| input_receipt::matchable_input(blocks, &c.turns))
             .filter(|expected| {
@@ -1634,18 +2235,26 @@ impl Antigravity {
         let promotion_matcher =
             input_receipt::input_matcher_for_blocks(blocks, exact_expected.as_ref());
         let origin = c.transcript_origin(false, 1);
-        let initial_skip = c
+        let active_turn = c
             .active_turn_id
             .as_deref()
-            .and_then(|tid| c.turns.iter().find(|t| t["id"].as_str() == Some(tid)))
-            .and_then(|turn| {
-                turn["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .chain(TurnRef::new(turn).pending_user_item())
-                    .find(|item| item["type"] == "userMessage")
-            })
+            .and_then(|tid| c.turns.iter().find(|t| t["id"].as_str() == Some(tid)));
+        let active_turn_started_ms = active_turn
+            .and_then(|turn| turn["turnStartedAtMs"].as_u64())
+            .unwrap_or(0);
+        let initial_user_item = active_turn.and_then(|turn| {
+            turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(TurnRef::new(turn).pending_user_item())
+                .find(|item| item["type"] == "userMessage")
+        });
+        let initial_user_item_id = initial_user_item
+            .and_then(|item| item["id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let initial_skip = initial_user_item
             .and_then(|item| item["content"].as_array())
             .map(|parts| {
                 let text = parts
@@ -1668,16 +2277,192 @@ impl Antigravity {
                     strip_side_boundary: c.is_side(),
                 }
             });
-        let mut cursor = match source.clone() {
-            Some(src) => src.baseline(origin).await,
-            None => None,
-        };
-        if let Some(cur) = cursor.as_mut()
-            && cur.is_uninitialized_empty()
+
+        let mut claimed_steps = c.claimed_input_steps();
+        // OPT-061（MUST-3 / 复验 R-2 / #3）：仅针对当前活跃轮次中真实经 `acp_pipe_written` 软超时释放且尚未绑定
+        // `confirmed_input_steps` 的前序受管 `userMessage` 执行受控同步回扫；
+        // 优先使用派发 A 前记录的精确 `baseline_cursor` 增量扫描（`full_rescan_from_since: false`），
+        // 物理隔离前 60s 内未记录步号的外部 CLI 同文历史消息，并在 A 仍未落盘时零缝隙接力游标。
+        let soft_unbound_list = c
+            .active_turn_id
+            .as_deref()
+            .map(|tid| self.soft_confirmed_unbound_items_for_turn(tid))
+            .unwrap_or_default();
+        let soft_unbound_map: HashMap<&str, &SoftConfirmedUnboundItem> = soft_unbound_list
+            .iter()
+            .map(|it| (it.item_id.as_str(), it))
+            .collect();
+        let initial_soft_record = initial_user_item_id
+            .as_deref()
+            .and_then(|iid| soft_unbound_map.get(iid).copied())
+            .cloned();
+        let initial_dispatched_at_ms = initial_soft_record
+            .as_ref()
+            .map(|r| r.dispatched_at_ms)
+            .or_else(|| (active_turn_started_ms > 0).then_some(active_turn_started_ms));
+        let initial_baseline_cursor = initial_soft_record
+            .as_ref()
+            .and_then(|r| r.baseline_cursor.clone());
+        let mut unbound_prior: Vec<(String, input_receipt::InputLookupTarget, Option<String>)> =
+            if soft_unbound_map.is_empty() {
+                Vec::new()
+            } else {
+                active_turn
+                    .into_iter()
+                    .flat_map(|turn| {
+                        turn["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .chain(TurnRef::new(turn).pending_user_item())
+                    })
+                    .filter(|item| {
+                        item["type"] == "userMessage"
+                            && item["pendingSteering"] != true
+                            && item["clientId"].as_str() != Some(message_id)
+                    })
+                    .filter_map(|item| {
+                        let item_id = item["id"].as_str().filter(|s| !s.is_empty())?;
+                        let soft_rec = soft_unbound_map.get(item_id).copied()?;
+                        if c.confirmed_input_steps.contains_key(item_id) {
+                            return None;
+                        }
+                        let dispatched_at = soft_rec.dispatched_at_ms;
+                        let norm_text = item["content"]
+                            .as_array()
+                            .and_then(|parts| {
+                                parts
+                                    .iter()
+                                    .find(|p| p["type"] == "text")
+                                    .and_then(|p| p["text"].as_str())
+                            })
+                            .map(|t| t.trim().to_owned())
+                            .filter(|t| !t.is_empty());
+                        Some((
+                            item_id.to_owned(),
+                            input_receipt::InputLookupTarget {
+                                item_id: item_id.to_owned(),
+                                matcher: input_receipt::fallback_matcher_for_item(item),
+                                dispatched_at,
+                            },
+                            norm_text,
+                        ))
+                    })
+                    .collect()
+            };
+
+        let mut rescan_cursor: Option<input_receipt::Cursor> = None;
+        if !unbound_prior.is_empty()
+            && let Some(src) = source.clone()
         {
-            cur.allow_skip_initial_turn_user_once(initial_skip.clone());
+            let prior_targets: Vec<input_receipt::InputLookupTarget> = unbound_prior
+                .iter()
+                .map(|(_, target, _)| target.clone())
+                .collect();
+            let scan_claimed = claimed_steps.clone();
+            let expect_existing =
+                c.expect_existing_transcript_for_turn(c.active_turn_id.as_deref());
+            let initial_scan_cursor = initial_baseline_cursor.clone().or_else(|| {
+                soft_unbound_list
+                    .iter()
+                    .find_map(|rec| rec.baseline_cursor.clone())
+            });
+            let use_full_rescan = initial_scan_cursor.is_none();
+            if let Ok((scanned_cursor, outcome)) = tokio::task::spawn_blocking(move || {
+                let mut cur = initial_scan_cursor;
+                let out = src.lookup_inputs(
+                    &mut cur,
+                    &prior_targets,
+                    input_receipt::LookupOptions {
+                        claimed_steps: &scan_claimed,
+                        origin,
+                        initial_skip: None,
+                        full_rescan_from_since: use_full_rescan,
+                        expect_existing_transcript: expect_existing,
+                        timing: None,
+                    },
+                );
+                (cur, out)
+            })
+            .await
+            {
+                if !outcome.io_error {
+                    rescan_cursor = scanned_cursor;
+                }
+                if !outcome.matched.is_empty() {
+                    let mut matched_ids: HashSet<String> = HashSet::new();
+                    {
+                        let mut saved = self.saved.lock().await;
+                        if let Some(conv) = saved.conversations.get_mut(&c.id).filter(|conv| {
+                            conv.can_accept_runtime_write()
+                                && conv.native_id == runtime.native_session_id
+                        }) {
+                            let mut changed = false;
+                            for hit in &outcome.matched {
+                                claimed_steps.insert(hit.step_index);
+                                matched_ids.insert(hit.item_id.clone());
+                                if let std::collections::btree_map::Entry::Vacant(slot) =
+                                    conv.confirmed_input_steps.entry(hit.item_id.clone())
+                                {
+                                    slot.insert(hit.step_index);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                        }
+                    }
+                    for id_done in &matched_ids {
+                        self.clear_soft_confirmed_unbound_item(
+                            c.active_turn_id.as_deref(),
+                            id_done,
+                        );
+                    }
+                    unbound_prior.retain(|(item_id, _, _)| !matched_ids.contains(item_id));
+                }
+            }
         }
-        let claimed_steps = c.claimed_input_steps();
+
+        let initial_still_unbound = initial_user_item_id
+            .as_deref()
+            .is_some_and(|iid| unbound_prior.iter().any(|(id, _, _)| id == iid));
+        if let Some(expected) = exact_expected.as_ref() {
+            let expected_norm = expected.text.trim();
+            let conflicts_unbound = unbound_prior.iter().any(|(_, _, prior_text)| {
+                prior_text.as_deref() == Some(expected_norm) || expected_norm.is_empty()
+            });
+            if conflicts_unbound || initial_still_unbound {
+                exact_expected = None;
+            }
+        }
+
+        let skip_initial_even_nonempty = initial_still_unbound && initial_skip.is_some();
+        // OPT-061（MUST-1 / MUST-3）：当同步回扫确认首条受管消息仍未落盘时，优先沿用同步回扫结束处游标，
+        // 若同步回扫遇瞬态 I/O 失败则回退到发 A 前的 `initial_baseline_cursor`，仅两者皆为空时才新调 `source.baseline`，
+        // 避免越过刚落盘的 A 并携跳过凭据误吞后续同文引导 B。
+        let mut cursor = if skip_initial_even_nonempty {
+            match rescan_cursor.or_else(|| initial_baseline_cursor.clone()) {
+                Some(cur) => Some(cur),
+                None => match source.clone() {
+                    Some(src) => src.baseline(origin).await,
+                    None => None,
+                },
+            }
+        } else {
+            match source.clone() {
+                Some(src) => src.baseline(origin).await,
+                None => None,
+            }
+        };
+        if let Some(cur) = cursor.as_mut() {
+            cur.clear_skip_initial_turn_user_once();
+            if skip_initial_even_nonempty {
+                cur.arm_skip_initial_turn_user_once(initial_skip.clone());
+            } else if cur.is_uninitialized_empty() {
+                cur.allow_skip_initial_turn_user_once(initial_skip.clone());
+            }
+        }
         SteeringReceiptPrep {
             source,
             cursor,
@@ -1685,6 +2470,10 @@ impl Antigravity {
             promotion_matcher,
             origin,
             initial_skip,
+            initial_user_item_id,
+            initial_dispatched_at_ms,
+            initial_baseline_cursor,
+            skip_initial_even_nonempty,
             claimed_steps,
         }
     }
@@ -1803,7 +2592,7 @@ impl Antigravity {
             self.remove_promoter_if_same(turn_id, &promoter.wake);
             return PromotionStepOutcome::Done;
         };
-        let live_state: Option<(HashSet<String>, HashSet<u64>, bool)> = {
+        let live_state: Option<(HashSet<String>, HashSet<u64>, bool, bool)> = {
             let saved = self.saved.read_snapshot();
             saved
                 .conversations
@@ -1822,10 +2611,20 @@ impl Antigravity {
                         .collect();
                     let claimed = c.claimed_input_steps();
                     let expect_existing = c.expect_existing_transcript_for_turn(Some(turn_id));
-                    Some((ids, claimed, expect_existing))
+                    let initial_already_claimed = promoter
+                        .initial_user_item_id
+                        .as_deref()
+                        .is_some_and(|iid| c.confirmed_input_steps.contains_key(iid));
+                    Some((ids, claimed, expect_existing, initial_already_claimed))
                 })
         };
-        let Some((live_pending_ids, claimed_steps, expect_existing_transcript)) = live_state else {
+        let Some((
+            live_pending_ids,
+            claimed_steps,
+            expect_existing_transcript,
+            initial_already_claimed,
+        )) = live_state
+        else {
             self.remove_promoter_if_same(turn_id, &promoter.wake);
             return PromotionStepOutcome::Done;
         };
@@ -1841,25 +2640,53 @@ impl Antigravity {
         }
         let mut local_cursor = cursor.clone();
         let origin = promoter.origin;
-        let initial_skip = promoter.initial_skip.clone();
+        // 若首条受管消息已被后台 backfill 认领进 `confirmed_input_steps`，立即解除跳过凭据防误吞后续同文引导。
+        let (initial_skip, allow_nonempty_skip, initial_skip_since_ms) = if initial_already_claimed
+        {
+            if let Some(cur) = local_cursor.as_mut() {
+                cur.clear_skip_initial_turn_user_once();
+            }
+            (None, false, None)
+        } else {
+            // OPT-061（复验 #3）：游标缺失或被重置且首条软超时前序消息 A 仍未绑定步号时，
+            // 优先回退到派发 A 前的精确基线游标并武装跳过，避免 `cursor_before(T_B)` 在相隔 >60s 时越过 A 误吞 B。
+            if local_cursor.is_none()
+                && promoter.skip_initial_even_nonempty
+                && let Some(mut base_cur) = promoter.initial_baseline_cursor.clone()
+            {
+                base_cur.arm_skip_initial_turn_user_once(promoter.initial_skip.clone());
+                local_cursor = Some(base_cur);
+            }
+            (
+                promoter.initial_skip.clone(),
+                promoter.skip_initial_even_nonempty,
+                promoter.initial_dispatched_at_ms,
+            )
+        };
         let min_since = snapshot_targets
             .iter()
             .map(|t| t.dispatched_at)
             .min()
             .unwrap_or_else(now_ms);
         let Ok((next_cursor, outcome, alignment_rows)) = tokio::task::spawn_blocking(move || {
-            let result = source.lookup_inputs(
-                &mut local_cursor,
-                &snapshot_targets,
-                input_receipt::LookupOptions {
-                    claimed_steps: &claimed_steps,
-                    origin,
-                    initial_skip: initial_skip.as_ref(),
-                    full_rescan_from_since: false,
-                    expect_existing_transcript,
-                    timing: None,
-                },
-            );
+            let opts = input_receipt::LookupOptions {
+                claimed_steps: &claimed_steps,
+                origin,
+                initial_skip: initial_skip.as_ref(),
+                full_rescan_from_since: false,
+                expect_existing_transcript,
+                timing: None,
+            };
+            let result = if allow_nonempty_skip {
+                source.lookup_inputs_allowing_nonempty_initial_skip(
+                    &mut local_cursor,
+                    &snapshot_targets,
+                    opts,
+                    initial_skip_since_ms,
+                )
+            } else {
+                source.lookup_inputs(&mut local_cursor, &snapshot_targets, opts)
+            };
             let align = if result.matched.is_empty() {
                 None
             } else {
@@ -1872,6 +2699,29 @@ impl Antigravity {
             return PromotionStepOutcome::IoErrorRetry;
         };
         *cursor = next_cursor;
+        // OPT-061（MUST-3）：后台晋升器跳过刚落盘的首条初始 `USER_INPUT` 时顺手将其 `step_index`
+        // 认领写入 `confirmed_input_steps`，确保首条消息立刻绑定正确步号、即使其独立 backfill 尚在休眠。
+        if let (Some(initial_step), Some(initial_item_id)) = (
+            outcome.skipped_initial_step,
+            promoter.initial_user_item_id.as_deref(),
+        ) {
+            let mut saved = self.saved.lock().await;
+            if let Some(c) = saved
+                .conversations
+                .get_mut(&promoter.thread_id)
+                .filter(|c| {
+                    c.can_accept_runtime_write()
+                        && c.native_id == promoter.native_id
+                        && !c.confirmed_input_steps.contains_key(initial_item_id)
+                })
+            {
+                c.confirmed_input_steps
+                    .insert(initial_item_id.to_owned(), initial_step);
+                let _ = self.persist_locked(&mut saved, None).await;
+            }
+            drop(saved);
+            self.clear_soft_confirmed_unbound_item(Some(turn_id), initial_item_id);
+        }
         if !outcome.matched.is_empty() {
             self.promote_pending_steering_items(
                 &promoter.thread_id,
@@ -1960,6 +2810,10 @@ impl Antigravity {
             mut cursor,
             origin,
             initial_skip,
+            initial_user_item_id,
+            initial_dispatched_at_ms,
+            initial_baseline_cursor,
+            skip_initial_even_nonempty,
             target,
         } = req;
         // 阶段 0.6-1（R1）：即使发出前读取起点失败（cursor == None），只要运行时存在本地转录源，
@@ -2011,6 +2865,10 @@ impl Antigravity {
             runtime: runtime.clone(),
             origin,
             initial_skip,
+            initial_user_item_id,
+            initial_dispatched_at_ms,
+            initial_baseline_cursor,
+            skip_initial_even_nonempty,
             wake: wake.clone(),
             targets: Arc::new(std::sync::Mutex::new(initial_targets)),
             last_sync_probe_ms: Arc::new(AtomicU64::new(0)),
@@ -2142,23 +3000,61 @@ impl Antigravity {
             matcher,
             dispatched_at: ctx.dispatched_at,
         };
-        let expect_existing_transcript = self
+        let (expect_existing_transcript, latest_claimed) = self
             .saved
             .read_snapshot()
             .conversations
             .get(ctx.id)
-            .is_some_and(|c| c.expect_existing_transcript_for_turn(Some(ctx.turn_id)));
-        let (verdicts, needs_retry) = match verify_targets_twice(VerifyTwiceRequest {
-            source: receipt.source,
-            targets: vec![target],
-            claimed_steps: receipt.claimed_steps,
-            origin: receipt.origin,
-            expect_existing_transcript,
-            recheck_interval: self.steering_recheck_interval(),
-            already_did_pass1: false,
-            max_pass_attempts: 3,
-        })
-        .await
+            .map(|c| {
+                (
+                    c.expect_existing_transcript_for_turn(Some(ctx.turn_id)),
+                    c.claimed_input_steps(),
+                )
+            })
+            .unwrap_or((false, HashSet::new()));
+        let mut claimed_steps = receipt.claimed_steps;
+        claimed_steps.extend(latest_claimed);
+        let fallback_soft_items: Vec<SoftConfirmedUnboundItem> = receipt
+            .initial_user_item_id
+            .clone()
+            .map(|iid| SoftConfirmedUnboundItem {
+                item_id: iid,
+                dispatched_at_ms: receipt
+                    .initial_dispatched_at_ms
+                    .unwrap_or(ctx.dispatched_at),
+                baseline_cursor: receipt.initial_baseline_cursor.clone(),
+            })
+            .into_iter()
+            .collect();
+        let prior_turn_ids = vec![ctx.turn_id.to_owned()];
+        let turn_baseline_cursor = self.resolve_turn_baseline_cursor_for_reconcile(
+            &prior_turn_ids,
+            &fallback_soft_items,
+            receipt.initial_baseline_cursor.clone(),
+        );
+        let mut target_item_ids = HashSet::new();
+        target_item_ids.insert(item_id.clone());
+        let (verdicts, needs_retry) = match self
+            .verify_targets_twice(VerifyTwiceRequest {
+                source: receipt.source,
+                targets: vec![target],
+                claimed_steps,
+                origin: receipt.origin,
+                expect_existing_transcript,
+                recheck_interval: self.steering_recheck_interval(),
+                already_did_pass1: false,
+                max_pass_attempts: 3,
+                turn_baseline_cursor,
+                prior_preclaim: Some(PriorPreclaimContext {
+                    thread_id: ctx.id.to_owned(),
+                    native_id: ctx.runtime.native_session_id.clone(),
+                    turn_ids: prior_turn_ids,
+                    target_item_ids,
+                    min_target_dispatched_at: ctx.dispatched_at,
+                    fallback_soft_items,
+                }),
+            })
+            .await
         {
             VerifyTwiceOutcome::Settled { verdicts, .. } => (verdicts, false),
             VerifyTwiceOutcome::NeedsRetry {
@@ -2356,6 +3252,10 @@ impl Antigravity {
                         cursor: receipt.cursor,
                         origin: receipt.origin,
                         initial_skip: receipt.initial_skip,
+                        initial_user_item_id: receipt.initial_user_item_id,
+                        initial_dispatched_at_ms: receipt.initial_dispatched_at_ms,
+                        initial_baseline_cursor: receipt.initial_baseline_cursor,
+                        skip_initial_even_nonempty: receipt.skip_initial_even_nonempty,
                         target: input_receipt::InputLookupTarget {
                             item_id: ctx.item_id.to_owned(),
                             matcher,
@@ -2367,6 +3267,7 @@ impl Antigravity {
                         ctx.id.to_owned(),
                         ctx.runtime.native_session_id.clone(),
                         receipt.source,
+                        receipt.cursor,
                         input_receipt::InputLookupTarget {
                             item_id: ctx.item_id.to_owned(),
                             matcher,
@@ -2447,14 +3348,19 @@ impl Antigravity {
                 promotion_matcher,
                 origin,
                 initial_skip,
+                initial_user_item_id,
+                initial_dispatched_at_ms,
+                initial_baseline_cursor,
+                skip_initial_even_nonempty,
                 claimed_steps,
             } = receipt_prep;
             let item_id = format!("{turn_id}-steer-{}", message.id);
             let direct_target = exact_expected.and_then(|expected| {
-                // 首轮未建盘空游标不走早期直认，避免首轮尚未落盘时越序；仍交由 Superseded 后台晋升处理。
-                if cursor
-                    .as_ref()
-                    .is_some_and(input_receipt::Cursor::is_uninitialized_empty)
+                // 首轮未建盘空游标或前序首条受管消息尚未落盘时不走早期直认，避免越序抢认；交由 Superseded 后台晋升处理。
+                if skip_initial_even_nonempty
+                    || cursor
+                        .as_ref()
+                        .is_some_and(input_receipt::Cursor::is_uninitialized_empty)
                 {
                     return None;
                 }
@@ -2578,6 +3484,11 @@ impl Antigravity {
                                                 cursor: cursor.take(),
                                                 origin,
                                                 initial_skip: initial_skip.clone(),
+                                                initial_user_item_id: initial_user_item_id.clone(),
+                                                initial_dispatched_at_ms,
+                                                initial_baseline_cursor: initial_baseline_cursor
+                                                    .clone(),
+                                                skip_initial_even_nonempty,
                                                 target: input_receipt::InputLookupTarget {
                                                     item_id: item_id.clone(),
                                                     matcher,
@@ -2623,6 +3534,10 @@ impl Antigravity {
                     promotion_matcher: promotion_matcher.take(),
                     origin,
                     initial_skip,
+                    initial_user_item_id,
+                    initial_dispatched_at_ms,
+                    initial_baseline_cursor,
+                    skip_initial_even_nonempty,
                     claimed_steps,
                 };
                 let (result, finish) = service
