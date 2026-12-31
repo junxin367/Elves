@@ -661,11 +661,11 @@ async fn wait_started_and_idle(service: &ConversationNaming, started: &tokio::sy
     wait_idle(service).await;
 }
 
-fn drain_naming_events(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<Value> {
+fn drain_naming_events(events: &mut tokio::sync::broadcast::Receiver<Arc<Value>>) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(event) = events.try_recv() {
         if event["method"] == "remote/conversationNaming" {
-            out.push(event);
+            out.push(Arc::unwrap_or_clone(event));
         }
     }
     out
@@ -2665,5 +2665,1287 @@ fn is_default_side_title_covers_empty_fallbacks_and_quote_matches() {
             expected,
             "title={title:?}, trim_empty={trim_empty}"
         );
+    }
+}
+
+fn count_naming_failed_logs(log_path: &std::path::Path, thread_id: &str) -> usize {
+    let content = std::fs::read_to_string(log_path).unwrap_or_default();
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["event"] == "remote_access.conversation_naming.failed"
+                && entry["detail"]["threadId"] == thread_id
+        })
+        .count()
+}
+
+fn completed_user_settled_turn(turn_id: &str, prompt: &str) -> SettledTurn {
+    SettledTurn::from_turn(
+        &json!({
+            "id": turn_id,
+            "status": "completed",
+            "items": [
+                { "type": "userMessage", "text": prompt },
+                { "type": "agentMessage", "text": "已完成" }
+            ]
+        }),
+        None,
+    )
+}
+
+fn accept_claude_input(
+    service: &Arc<ConversationNaming>,
+    action: &str,
+    thread_id: &str,
+    prompt: &str,
+    client_msg_id: &str,
+    device_id: &str,
+) {
+    let payload = if action == "send" {
+        json!({ "threadId": thread_id, "prompt": prompt })
+    } else {
+        json!({ "prompt": prompt })
+    };
+    service.accepted(
+        action,
+        &payload,
+        &json!({
+            "ok": true,
+            "conversationId": thread_id,
+            "clientUserMessageId": client_msg_id
+        }),
+        device_id,
+    );
+}
+
+async fn wait_generated_title(
+    service: &ConversationNaming,
+    thread_id: &str,
+    expected_title: &str,
+    budget: Duration,
+    msg: &str,
+) {
+    tokio::time::timeout(budget, async {
+        loop {
+            let done = {
+                let state = service.runtime.lock().unwrap();
+                state.pending.is_empty()
+                    && state.saved.records[thread_id].generated_title.as_deref()
+                        == Some(expected_title)
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(msg);
+}
+
+fn arm_context_barrier(
+    service: &ConversationNaming,
+    thread_id: &str,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *service.test_context_barrier.lock().unwrap() = Some(TestContextBarrier {
+        thread_id: thread_id.to_owned(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    (entered, release)
+}
+
+async fn enter_retry_context_barrier(
+    service: &Arc<ConversationNaming>,
+    thread_id: &str,
+    prompt: &str,
+    client_msg_id: &str,
+    device_id: &str,
+) -> Arc<tokio::sync::Notify> {
+    accept_claude_input(
+        service,
+        "create",
+        thread_id,
+        prompt,
+        client_msg_id,
+        device_id,
+    );
+    wait_initial_sync_retry(service, thread_id).await;
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[thread_id].initial_sync_wait_count,
+        1
+    );
+    let (entered, release) = arm_context_barrier(service, thread_id);
+    {
+        let mut state = service.runtime.lock().unwrap();
+        state.saved.records.get_mut(thread_id).unwrap().retry_at = Some(0);
+    }
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("retry run() 应命中 context 同步栅栏");
+    release
+}
+
+#[tokio::test]
+async fn conversation_naming_initial_sync_wait_avoids_failed_log_preserves_retry_quota_and_bounds_empty_session()
+ {
+    let id_empty = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_sync = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_turn_wake = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_msg_wake = format!("claude-{}", uuid::Uuid::new_v4());
+    let (dir, _log_dir, log_path, controller, auth, generation) = setup_opt050_claude_fixture(
+        &[
+            id_empty.clone(),
+            id_sync.clone(),
+            id_turn_wake.clone(),
+            id_msg_wake.clone(),
+        ],
+        r#"{"decision":"switch","title":"梳理 OPT-050 命名日志降噪","description":"OPT-050 命名降噪"}"#,
+    )
+    .await;
+    let service = controller.engines.conversation_naming();
+
+    let preset_status = json!({
+        "state": "completed",
+        "threadId": "other-completed-thread",
+        "title": "已有成功标题",
+        "updatedAt": 1
+    });
+    {
+        let mut state = service.runtime.lock().unwrap();
+        state.saved.status = preset_status.clone();
+        service.persist(&state).unwrap();
+    }
+    let mut events = controller.tunnel.subscribe_events();
+
+    // 1) 空壳新建 Claude 会话：6 次短退避（5s/10s/20s/30s/60s/120s）均不写 .failed 日志、
+    //    不改写全局 saved.status["state"]、不扣减正式 retry_count；第 7 次静默收敛停止轮询。
+    let expected_delays_ms: [u64; 6] = [5_000, 10_000, 20_000, 30_000, 60_000, 120_000];
+    let before_first = elves_core::now_ms();
+    accept_claude_input(
+        service,
+        "create",
+        &id_empty,
+        "整理后端日志体系并降噪",
+        "opt050-empty-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_empty).await;
+
+    for (idx, expected_delay) in expected_delays_ms.iter().enumerate() {
+        let before = if idx == 0 {
+            before_first
+        } else {
+            let t = elves_core::now_ms();
+            trigger_retry_now(service, &id_empty).await;
+            t
+        };
+        let after = elves_core::now_ms();
+        {
+            let state = service.runtime.lock().unwrap();
+            let rec = &state.saved.records[&id_empty];
+            assert_eq!(rec.phase, "retry", "第 {} 次未同步应保持 retry", idx + 1);
+            assert_eq!(
+                rec.initial_sync_wait_count,
+                idx + 1,
+                "第 {} 次未同步应递增独立前置等待计数",
+                idx + 1
+            );
+            assert_eq!(
+                rec.retry_count,
+                0,
+                "第 {} 次未同步前置等待绝不得扣减正式 retry_count",
+                idx + 1
+            );
+            assert!(
+                rec.error.is_none(),
+                "第 {} 次未同步前置等待不应写入错误文案",
+                idx + 1
+            );
+            let retry_at = rec.retry_at.expect("前置等待必须设置 retry_at");
+            assert!(
+                retry_at >= before + expected_delay.saturating_sub(2_000)
+                    && retry_at <= after + expected_delay + 4_000,
+                "第 {} 次退避应接近 {}ms，实际 retry_at-before={}ms",
+                idx + 1,
+                expected_delay,
+                retry_at.saturating_sub(before)
+            );
+            assert_eq!(
+                state.saved.status,
+                preset_status,
+                "第 {} 次未同步前置等待不得把全局 saved.status 置为 failed",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            count_naming_failed_logs(&log_path, &id_empty),
+            0,
+            "第 {} 次未同步前置等待不得写出 remote_access.conversation_naming.failed 日志",
+            idx + 1
+        );
+        assert!(drain_naming_events(&mut events).is_empty());
+    }
+
+    // 第 7 次仍未同步：静默收敛为 idle 停止轮询，不写 .failed 日志；
+    // 无论普通偏好变更还是修改命名配置字段（如切换 refreshEnabled / maxTitleChars），均不得让已收敛空壳死灰复燃。
+    trigger_retry_now(service, &id_empty).await;
+    {
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_empty];
+        assert_eq!(
+            rec.phase, "idle",
+            "超过 6 次上限的空壳会话应静默收敛为 idle"
+        );
+        assert!(rec.retry_at.is_none());
+        assert_eq!(rec.retry_count, 0);
+        assert_eq!(rec.initial_sync_wait_count, 6);
+        assert!(rec.error.is_none());
+        assert_eq!(state.saved.status, preset_status);
+    }
+    notify_preferences_and_wait(service).await;
+    let mut changed_settings = fixture_settings(true, false);
+    changed_settings.max_title_chars = 28;
+    write_naming_settings(dir.path(), 2, changed_settings);
+    notify_preferences_and_wait(service).await;
+    {
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_empty];
+        assert_eq!(
+            rec.phase, "idle",
+            "修改命名配置字段也不得重新唤醒已静默收敛的空壳会话"
+        );
+        assert_eq!(rec.initial_sync_wait_count, 6);
+        assert!(rec.retry_at.is_none());
+    }
+    write_naming_settings(dir.path(), 3, fixture_settings(true, true));
+    notify_preferences_and_wait(service).await;
+    assert_eq!(
+        count_naming_failed_logs(&log_path, &id_empty),
+        0,
+        "空壳会话静默收敛全过程不得产生 .failed 错误日志"
+    );
+
+    // 用户手动触发重新生成（record.force == true）：即使空壳仍应即时返回明确失败提示。
+    controller
+        .call_authorized(
+            "nameConversation",
+            json!({ "threadId": id_empty, "mode": "regenerate" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    wait_idle(service).await;
+    let manual_events = drain_naming_events(&mut events);
+    assert_eq!(manual_events.len(), 1);
+    assert_eq!(manual_events[0]["params"]["state"], "failed");
+    assert_eq!(manual_events[0]["params"]["manual"], true);
+    assert_eq!(
+        manual_events[0]["params"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("当前会话没有可用于命名的用户文字")),
+        true,
+        "手动重命名空壳会话应即时给出明确提示，实际: {:?}",
+        manual_events[0]
+    );
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[&id_empty].initial_sync_wait_count,
+        0,
+        "request() 显式重生成后应同步清零 initial_sync_wait_count"
+    );
+
+    // 2) 真实同步恢复会话：先经历 2 次未同步等待后首条文字落盘，
+    //    随后正式 LLM 连续失败 3 次均享有完整 RETRY_DELAYS 配额，第 4 次恢复合法 JSON 命名成功。
+    let first_text = "梳理 OPT-050 自动命名日志降噪方案";
+    accept_claude_input(
+        service,
+        "create",
+        &id_sync,
+        first_text,
+        "opt050-sync-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_sync).await;
+    trigger_retry_now(service, &id_sync).await;
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[&id_sync].retry_count,
+        0
+    );
+    assert_eq!(count_naming_failed_logs(&log_path, &id_sync), 0);
+
+    // 模拟首条用户文字同步落盘并匹配默认预览标题（eligible == true）
+    sync_claude_first_turn(&controller, &id_sync, "turn-opt050-1", first_text, false).await;
+
+    // 正式 LLM 连续失败 3 次，确认 3 次正式重试配额完好无损（全部进入 retry 而非提前 failed）
+    set_generation_text(service, &generation, "not-valid-json");
+    for expected_retry_count in 1..=3usize {
+        trigger_retry_now(service, &id_sync).await;
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_sync];
+        assert_eq!(rec.retry_count, expected_retry_count);
+        assert_eq!(
+            rec.initial_sync_wait_count, 0,
+            "进入正式生成阶段后应已清零 initial_sync_wait_count"
+        );
+        assert_eq!(
+            rec.phase, "retry",
+            "前 3 次正式 LLM 失败均应进入 retry，第 {expected_retry_count} 次提前耗尽配额"
+        );
+        assert!(rec.retry_at.is_some());
+    }
+    assert_eq!(
+        count_naming_failed_logs(&log_path, &id_sync),
+        3,
+        "真实 LLM 失败仍须照常记录 .failed 诊断日志"
+    );
+
+    // 第 4 次重试（对应第 3 次正式退避到期）恢复有效输出，命名成功
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"decision":"switch","title":"梳理 OPT-050 命名日志降噪","description":"OPT-050 命名降噪"}"#,
+    );
+    trigger_retry_now(service, &id_sync).await;
+    let ctx = controller
+        .engines
+        .claude()
+        .naming_context(&id_sync, false, false)
+        .await
+        .unwrap();
+    assert_eq!(ctx["title"], "梳理 OPT-050 命名日志降噪");
+    {
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_sync];
+        assert_eq!(rec.phase, "idle");
+        assert_eq!(rec.retry_count, 0);
+        assert_eq!(rec.initial_sync_wait_count, 0);
+        assert!(rec.retry_at.is_none());
+    }
+
+    // 3) 在途前置同步等待（phase == "retry", initial_sync_waiting == true, retry_at 尚未到期）期间：
+    //    3a) 首轮正常结算落盘触发 on_turn_settled，必须立即清除旧 retry_at 完成首命名；
+    //    3b) 用户发出第 2 条新消息触发 accepted，必须立即清除旧 retry_at 重新核对并完成首命名。
+    let wake_title_turn = "回合结算立即唤醒首命名";
+    let turn_wake_prompt = "测试前置等待期间回合落盘即时唤醒";
+    set_generation_text(
+        service,
+        &generation,
+        &format!(r#"{{"decision":"switch","title":"{wake_title_turn}","description":"即时唤醒"}}"#),
+    );
+    accept_claude_input(
+        service,
+        "create",
+        &id_turn_wake,
+        turn_wake_prompt,
+        "opt050-turn-wake-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_turn_wake).await;
+    assert!(
+        service.runtime.lock().unwrap().saved.records[&id_turn_wake]
+            .retry_at
+            .is_some_and(|at| at > elves_core::now_ms() + 1_000)
+    );
+    sync_claude_first_turn(
+        &controller,
+        &id_turn_wake,
+        "turn-wake-1",
+        turn_wake_prompt,
+        true,
+    )
+    .await;
+    service.on_turn_settled(
+        &id_turn_wake,
+        completed_user_settled_turn("turn-wake-1", turn_wake_prompt),
+    );
+    wait_generated_title(
+        service,
+        &id_turn_wake,
+        wake_title_turn,
+        Duration::from_secs(2),
+        "前置等待期首轮结算必须立即唤醒完成首命名，不得干等 retry_at 到期",
+    )
+    .await;
+    assert_eq!(count_naming_failed_logs(&log_path, &id_turn_wake), 0);
+
+    let wake_title_msg = "新消息立即唤醒首命名";
+    let msg_wake_prompt = "测试前置等待期间新消息即时唤醒";
+    set_generation_text(
+        service,
+        &generation,
+        &format!(
+            r#"{{"decision":"switch","title":"{wake_title_msg}","description":"新消息唤醒"}}"#
+        ),
+    );
+    accept_claude_input(
+        service,
+        "create",
+        &id_msg_wake,
+        msg_wake_prompt,
+        "opt050-msg-wake-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_msg_wake).await;
+    assert!(
+        service.runtime.lock().unwrap().saved.records[&id_msg_wake]
+            .retry_at
+            .is_some_and(|at| at > elves_core::now_ms() + 1_000)
+    );
+    sync_claude_first_turn(
+        &controller,
+        &id_msg_wake,
+        "msg-wake-1",
+        msg_wake_prompt,
+        false,
+    )
+    .await;
+    accept_claude_input(
+        service,
+        "send",
+        &id_msg_wake,
+        "补充一条上下文说明",
+        "opt050-msg-wake-2",
+        &auth.device.id,
+    );
+    wait_generated_title(
+        service,
+        &id_msg_wake,
+        wake_title_msg,
+        Duration::from_secs(2),
+        "前置等待期收到新消息必须立即清除旧 retry_at 完成首命名，不得干等退避到期",
+    )
+    .await;
+    assert_eq!(count_naming_failed_logs(&log_path, &id_msg_wake), 0);
+
+    // 旧存档不含 initialSyncWaitCount / initialSyncWaiting 字段仍须兼容反序列化。
+    assert!(
+        validate_storage(&json!({
+            "records": {"legacy-opt050": {"owner": "d1", "phase": "retry", "retryCount": 1}},
+            "status": {}
+        }))
+        .is_ok()
+    );
+}
+
+async fn setup_opt050_claude_fixture(
+    thread_ids: &[String],
+    initial_gen_json: &str,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Arc<HarnessController>,
+    super::super::HarnessAuthorization,
+    TestGeneration,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("naming-opt050-rework.log");
+    let now = elves_core::now_ms();
+    let mut conversations = serde_json::Map::new();
+    for id in thread_ids {
+        conversations.insert(
+            id.clone(),
+            json!({
+                "backend": "claude",
+                "id": id,
+                "nativeId": uuid::Uuid::new_v4().to_string(),
+                "projectId": "project-a",
+                "cwd": "E:\\fixture",
+                "linuxCwd": "/mnt/e/fixture",
+                "config": { "distribution": "", "user": "", "executable": "" },
+                "title": "待同步临时预览标题",
+                "model": "test-model",
+                "effort": "low",
+                "createdAt": now,
+                "updatedAt": now,
+                "pinned": false,
+                "unread": false,
+                "deleted": false,
+                "resumed": true,
+                "turns": [],
+                "shared": false,
+                "discovered": false,
+                "nativeTitle": ""
+            }),
+        );
+    }
+    crate::storage::test_write(
+        dir.path(),
+        crate::storage::Domain::Claude,
+        serde_json::to_vec(&json!({ "conversations": conversations })).unwrap(),
+    )
+    .unwrap();
+    write_naming_settings(dir.path(), 1, fixture_settings(true, true));
+    crate::configure_access_key(dir.path(), "opt050-rework-access-key-0123456789").unwrap();
+
+    let controller = HarnessController::new(dir.path().to_owned()).unwrap();
+    controller.publish_access_policy(&crate::RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    controller.tunnel.set_running(true);
+    let device = {
+        let mut auth = controller.auth.lock_state().await;
+        let device = crate::Device {
+            id: "opt050-rework-device".into(),
+            name: "OPT-050 返工测试设备".into(),
+            token_hash: elves_core::sha256_hex("opt050-rework-token"),
+            client_id_hash: String::new(),
+            key_id: auth.access_key.as_ref().unwrap().id.clone(),
+            created_at_ms: now,
+            expires_at_ms: now + 3_600_000,
+            last_seen_at_ms: now,
+            public_origin: None,
+        };
+        auth.devices.push(device.clone());
+        device
+    };
+    let auth = controller.authorization(device, Some("send"));
+    let service = controller.engines.conversation_naming();
+    service.diagnostic_logger.set_path(Some(log_path.clone()));
+    let generation = make_generation(initial_gen_json, false);
+    *service.test_generation.lock().unwrap() = Some(generation.clone());
+    (dir, log_dir, log_path, controller, auth, generation)
+}
+
+async fn sync_claude_first_turn(
+    controller: &HarnessController,
+    thread_id: &str,
+    turn_id: &str,
+    prompt: &str,
+    completed: bool,
+) {
+    let mut items = vec![json!({ "type": "userMessage", "text": prompt })];
+    if completed {
+        items.push(json!({ "type": "agentMessage", "text": "已完成" }));
+    }
+    controller
+        .engines
+        .claude()
+        .test_push_turn_and_save(
+            thread_id,
+            json!({
+                "id": turn_id,
+                "status": if completed { "completed" } else { "inProgress" },
+                "items": items
+            }),
+        )
+        .await
+        .unwrap();
+    controller
+        .engines
+        .claude()
+        .test_change_conversation_title(thread_id, &compact_title_preview(prompt, 30))
+        .await
+        .unwrap();
+}
+
+async fn wait_initial_sync_retry(service: &ConversationNaming, thread_id: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ready = {
+                let state = service.runtime.lock().unwrap();
+                state.pending.is_empty()
+                    && state
+                        .saved
+                        .records
+                        .get(thread_id)
+                        .is_some_and(|r| r.phase == "retry")
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("首次未同步应进入 retry 前置等待态");
+}
+
+#[tokio::test]
+async fn conversation_naming_must1_explicit_sync_waiting_flag_isolates_transient_retry_from_llm_backoff_and_revives_exhausted()
+ {
+    let id_turn = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_msg = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_llm_backoff = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_revive_msg = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_revive_turn = format!("claude-{}", uuid::Uuid::new_v4());
+    let (_dir, _log_dir, _log_path, controller, auth, generation) = setup_opt050_claude_fixture(
+        &[
+            id_turn.clone(),
+            id_msg.clone(),
+            id_llm_backoff.clone(),
+            id_revive_msg.clone(),
+            id_revive_turn.clone(),
+        ],
+        r#"{"decision":"switch","title":"MUST1 混态唤醒成功","description":"混态唤醒"}"#,
+    )
+    .await;
+    let service = controller.engines.conversation_naming();
+
+    // 1) A1: 先遇前置瞬时错误使 retry_count = 1，随后进入第 5 次前置同步长退避（60s），
+    //    在 retry_at 远未到期时收到 on_turn_settled，必须 < 2s 立即唤醒并保留剩余 2 次正式 LLM 重试配额。
+    let prompt_turn = "验证混态瞬时错误后回合结算唤醒";
+    accept_claude_input(
+        service,
+        "create",
+        &id_turn,
+        prompt_turn,
+        "m1-turn-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_turn).await;
+    service.failed_for_revision(
+        &controller,
+        &id_turn,
+        None,
+        &anyhow::anyhow!("transient pre-sync io"),
+        false,
+    );
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[&id_turn].retry_count,
+        1
+    );
+    for expected_wait in 2..=5usize {
+        trigger_retry_now(service, &id_turn).await;
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_turn];
+        assert_eq!(rec.phase, "retry");
+        assert_eq!(rec.retry_count, 1);
+        assert_eq!(rec.initial_sync_wait_count, expected_wait);
+        assert!(
+            rec.initial_sync_waiting,
+            "前置同步等待退避必须置 initial_sync_waiting = true"
+        );
+    }
+    assert!(
+        service.runtime.lock().unwrap().saved.records[&id_turn]
+            .retry_at
+            .is_some_and(|at| at > elves_core::now_ms() + 30_000),
+        "第 5 次前置退避应处于 60s 长等待窗"
+    );
+
+    sync_claude_first_turn(&controller, &id_turn, "t-m1-turn", prompt_turn, true).await;
+    set_generation_text(service, &generation, "invalid-json-once");
+    service.on_turn_settled(
+        &id_turn,
+        completed_user_settled_turn("t-m1-turn", prompt_turn),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let hit = {
+                let state = service.runtime.lock().unwrap();
+                state.pending.is_empty() && state.saved.records[&id_turn].retry_count >= 2
+            };
+            if hit {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retry_count=1 但处于前置同步长退避时，on_turn_settled 必须 < 2s 立即唤醒且保留既有 retry_count");
+    {
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_turn];
+        assert_eq!(
+            rec.retry_count, 2,
+            "唤醒前置等待不得误清零既有正式 retry_count"
+        );
+        assert_eq!(
+            rec.phase, "retry",
+            "应仍保有剩余正式重试配额（第 2 次退避）"
+        );
+        assert!(
+            !rec.initial_sync_waiting,
+            "正式 LLM 失败退避必须将 initial_sync_waiting 置为 false"
+        );
+    }
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"decision":"switch","title":"混态回合唤醒成功","description":"成功"}"#,
+    );
+    trigger_retry_now(service, &id_turn).await;
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[&id_turn]
+            .generated_title
+            .as_deref(),
+        Some("混态回合唤醒成功")
+    );
+
+    // 2) A2: 同样 retry_count = 1 且处于第 5 次前置长退避期间，accepted("send") 必须 < 2s 立即清除 retry_at 完成首命名。
+    let prompt_msg = "验证混态新消息唤醒";
+    accept_claude_input(
+        service,
+        "create",
+        &id_msg,
+        prompt_msg,
+        "m1-msg-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_msg).await;
+    service.failed_for_revision(
+        &controller,
+        &id_msg,
+        None,
+        &anyhow::anyhow!("transient pre-sync io 2"),
+        false,
+    );
+    for _ in 2..=5 {
+        trigger_retry_now(service, &id_msg).await;
+    }
+    assert!(
+        service.runtime.lock().unwrap().saved.records[&id_msg]
+            .retry_at
+            .is_some_and(|at| at > elves_core::now_ms() + 30_000)
+    );
+    sync_claude_first_turn(&controller, &id_msg, "t-m1-msg", prompt_msg, false).await;
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"decision":"switch","title":"混态新消息唤醒成功","description":"新消息唤醒"}"#,
+    );
+    accept_claude_input(
+        service,
+        "send",
+        &id_msg,
+        "补充新消息立即触发同步复核",
+        "m1-msg-2",
+        &auth.device.id,
+    );
+    wait_generated_title(
+        service,
+        &id_msg,
+        "混态新消息唤醒成功",
+        Duration::from_secs(2),
+        "retry_count=1 但处于前置同步长退避时，accepted(send) 必须 < 2s 立即清除 retry_at 完成首命名",
+    )
+    .await;
+
+    // 3) A3: 处于 failed_for_revision 产生的正式错误退避时，收到新消息或 on_turn_settled 绝不得打断 retry_at，
+    //    也绝不得在未清除 retry_at 的情况下无条件清零既有 initial_sync_wait_count。
+    accept_claude_input(
+        service,
+        "create",
+        &id_llm_backoff,
+        "验证正式错误退避不撕裂前置等待计数",
+        "m1-llm-1",
+        &auth.device.id,
+    );
+    wait_initial_sync_retry(service, &id_llm_backoff).await;
+    trigger_retry_now(service, &id_llm_backoff).await;
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[&id_llm_backoff].initial_sync_wait_count,
+        2
+    );
+    service.failed_for_revision(
+        &controller,
+        &id_llm_backoff,
+        None,
+        &anyhow::anyhow!("real formal failure"),
+        false,
+    );
+    let formal_retry_at = service.runtime.lock().unwrap().saved.records[&id_llm_backoff]
+        .retry_at
+        .expect("正式失败必须设置 30s 退避 retry_at");
+    assert!(formal_retry_at > elves_core::now_ms() + 20_000);
+    accept_claude_input(
+        service,
+        "send",
+        &id_llm_backoff,
+        "退避期补充输入",
+        "m1-llm-2",
+        &auth.device.id,
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = {
+                let state = service.runtime.lock().unwrap();
+                state.pending.is_empty() && state.saved.records[&id_llm_backoff].messages == 2
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.on_turn_settled(
+        &id_llm_backoff,
+        completed_user_settled_turn("t-m1-llm", "验证正式错误退避不撕裂前置等待计数"),
+    );
+    wait_idle(service).await;
+    {
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[&id_llm_backoff];
+        assert_eq!(rec.phase, "retry", "正式错误退避不得被新消息或回合结算打断");
+        assert!(
+            !rec.initial_sync_waiting,
+            "正式错误退避的 initial_sync_waiting 必须为 false"
+        );
+        assert_eq!(
+            rec.retry_at,
+            Some(formal_retry_at),
+            "正式错误退避的 retry_at 必须原样保留"
+        );
+        assert_eq!(
+            rec.initial_sync_wait_count, 2,
+            "正式错误退避期收到新消息不得撕裂既有 initial_sync_wait_count（破坏 6 次有界收敛）"
+        );
+    }
+
+    // 4) A4: 6 次耗尽收敛为 idle 后，经 accepted("send") 与 on_turn_settled 均能正常复活完成首命名。
+    for (idx, tid) in [&id_revive_msg, &id_revive_turn].iter().enumerate() {
+        accept_claude_input(
+            service,
+            "create",
+            tid,
+            &format!("耗尽复活场景 {idx}"),
+            &format!("m1-rev-{idx}-1"),
+            &auth.device.id,
+        );
+        wait_initial_sync_retry(service, tid).await;
+        for _ in 2..=7 {
+            trigger_retry_now(service, tid).await;
+        }
+        let state = service.runtime.lock().unwrap();
+        let rec = &state.saved.records[tid.as_str()];
+        assert_eq!(rec.phase, "idle");
+        assert_eq!(rec.initial_sync_wait_count, 6);
+        assert!(
+            !rec.initial_sync_waiting,
+            "超 6 次静默收敛为 idle 时必须置 initial_sync_waiting = false"
+        );
+        assert!(rec.retry_at.is_none());
+    }
+
+    sync_claude_first_turn(
+        &controller,
+        &id_revive_msg,
+        "t-rev-m",
+        "耗尽复活场景 0",
+        false,
+    )
+    .await;
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"decision":"switch","title":"耗尽新消息复活成功","description":"复活"}"#,
+    );
+    accept_claude_input(
+        service,
+        "send",
+        &id_revive_msg,
+        "空壳耗尽后发送新消息",
+        "m1-rev-0-2",
+        &auth.device.id,
+    );
+    wait_generated_title(
+        service,
+        &id_revive_msg,
+        "耗尽新消息复活成功",
+        Duration::from_secs(2),
+        "6 次耗尽 idle 态收到新消息应正常复活完成首命名",
+    )
+    .await;
+
+    sync_claude_first_turn(
+        &controller,
+        &id_revive_turn,
+        "t-rev-t",
+        "耗尽复活场景 1",
+        true,
+    )
+    .await;
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"decision":"switch","title":"耗尽回合复活成功","description":"复活"}"#,
+    );
+    service.on_turn_settled(
+        &id_revive_turn,
+        completed_user_settled_turn("t-rev-t", "耗尽复活场景 1"),
+    );
+    wait_generated_title(
+        service,
+        &id_revive_turn,
+        "耗尽回合复活成功",
+        Duration::from_secs(2),
+        "6 次耗尽 idle 态收到带文字回合结算应正常复活完成首命名",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn conversation_naming_must2_concurrent_turn_or_message_during_context_read_never_overwrites_retry_at()
+ {
+    let id_first_turn = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_retry_turn = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_retry_msg = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_fail_retry = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_fail_terminal = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_idle_queued = format!("claude-{}", uuid::Uuid::new_v4());
+    let id_reopen_idle = format!("claude-{}", uuid::Uuid::new_v4());
+    let (dir, _log_dir, _log_path, controller, auth, generation) = setup_opt050_claude_fixture(
+        &[
+            id_first_turn.clone(),
+            id_retry_turn.clone(),
+            id_retry_msg.clone(),
+            id_fail_retry.clone(),
+            id_fail_terminal.clone(),
+            id_idle_queued.clone(),
+            id_reopen_idle.clone(),
+        ],
+        r#"{"decision":"switch","title":"在途并发零延迟命名","description":"并发重查"}"#,
+    )
+    .await;
+    let service = controller.engines.conversation_naming();
+
+    // 1) B1: 首次 run()（phase == "queued", initial_sync_wait_count == 0）在途读取陈旧空 context 期间，
+    //    并发完成首轮落盘 + on_turn_settled，必须先由 on_turn_settled 自身置 pending[id] = true，
+    //    放行后绝不得覆写 retry_at = now + 5s，必须在退避窗前（< 3s）立即重跑生成标题。
+    {
+        let (entered, release) = arm_context_barrier(service, &id_first_turn);
+        let prompt = "首次在途读取并发回合结算";
+        accept_claude_input(
+            service,
+            "create",
+            &id_first_turn,
+            prompt,
+            "m2-b1-1",
+            &auth.device.id,
+        );
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("首次 run() 应命中 context 同步栅栏");
+
+        sync_claude_first_turn(&controller, &id_first_turn, "t-m2-b1", prompt, true).await;
+        service.on_turn_settled(
+            &id_first_turn,
+            completed_user_settled_turn("t-m2-b1", prompt),
+        );
+        assert_eq!(
+            service
+                .runtime
+                .lock()
+                .unwrap()
+                .pending
+                .get(&id_first_turn)
+                .copied(),
+            Some(true),
+            "首次 queued 在途收到 on_turn_settled 时必须在放行旧 context() 前将 pending[id] 标为 true"
+        );
+        release.notify_one();
+
+        wait_generated_title(
+            service,
+            &id_first_turn,
+            "在途并发零延迟命名",
+            Duration::from_secs(3),
+            "首次 queued 在途读陈旧 context 期间发生 on_turn_settled，绝不得写入 5s 退避，必须立即重跑生成标题",
+        )
+        .await;
+        let rec = &service.runtime.lock().unwrap().saved.records[&id_first_turn];
+        assert_eq!(rec.initial_sync_wait_count, 0);
+        assert!(!rec.initial_sync_waiting);
+        assert!(rec.retry_at.is_none());
+    }
+
+    // 2) B2: retry run() 在途读取陈旧空 context 期间，并发落盘 + on_turn_settled，
+    //    陈旧 defer_initial_sync_wait 绝不得把外部置好的 queued 覆写回 retry + retry_at。
+    {
+        let prompt = "retry 在途读取并发回合结算";
+        set_generation_text(
+            service,
+            &generation,
+            r#"{"decision":"switch","title":"retry并发回合零延迟","description":"并发重查"}"#,
+        );
+        let release = enter_retry_context_barrier(
+            service,
+            &id_retry_turn,
+            prompt,
+            "m2-b2-1",
+            &auth.device.id,
+        )
+        .await;
+
+        sync_claude_first_turn(&controller, &id_retry_turn, "t-m2-b2", prompt, true).await;
+        service.on_turn_settled(
+            &id_retry_turn,
+            completed_user_settled_turn("t-m2-b2", prompt),
+        );
+        release.notify_one();
+
+        wait_generated_title(
+            service,
+            &id_retry_turn,
+            "retry并发回合零延迟",
+            Duration::from_secs(3),
+            "retry 在途读陈旧 context 期间发生 on_turn_settled，绝不得覆写 retry_at，必须立即重跑生成标题",
+        )
+        .await;
+        let rec = &service.runtime.lock().unwrap().saved.records[&id_retry_turn];
+        assert_eq!(rec.initial_sync_wait_count, 0);
+        assert!(!rec.initial_sync_waiting);
+        assert!(rec.retry_at.is_none());
+    }
+
+    // 3) B3: retry run() 在途读取陈旧空 context 期间，并发落盘 + accepted("send")，
+    //    陈旧 defer_initial_sync_wait 绝不得覆写 retry_at，worker 必须立即重跑生成正式标题。
+    {
+        let prompt = "retry 在途读取并发新消息";
+        set_generation_text(
+            service,
+            &generation,
+            r#"{"decision":"switch","title":"retry并发新消息零延迟","description":"并发重查"}"#,
+        );
+        let release =
+            enter_retry_context_barrier(service, &id_retry_msg, prompt, "m2-b3-1", &auth.device.id)
+                .await;
+
+        sync_claude_first_turn(&controller, &id_retry_msg, "t-m2-b3", prompt, false).await;
+        accept_claude_input(
+            service,
+            "send",
+            &id_retry_msg,
+            "在途期间补充新消息",
+            "m2-b3-2",
+            &auth.device.id,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if service.runtime.lock().unwrap().saved.records[&id_retry_msg].messages == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        release.notify_one();
+
+        wait_generated_title(
+            service,
+            &id_retry_msg,
+            "retry并发新消息零延迟",
+            Duration::from_secs(3),
+            "retry 在途读陈旧 context 期间发生 accepted(send)，绝不得覆写 retry_at，必须立即重跑生成标题",
+        )
+        .await;
+        let rec = &service.runtime.lock().unwrap().saved.records[&id_retry_msg];
+        assert_eq!(rec.initial_sync_wait_count, 0);
+        assert!(!rec.initial_sync_waiting);
+        assert!(rec.retry_at.is_none());
+    }
+
+    // 4) B4: run() 在途读取陈旧空 context 期间并发触发 failed_for_revision（正式错误退避与终态 failed），
+    //    滞后返回的 defer_initial_sync_wait 绝不得清空 error、把 30s~600s 退避缩回 5s 或复活终态 failed。
+    for (tid, seed_retry, expect_phase) in [
+        (&id_fail_retry, 0usize, "retry"),
+        (&id_fail_terminal, 3usize, "failed"),
+    ] {
+        let (entered, release) = arm_context_barrier(service, tid);
+        accept_claude_input(
+            service,
+            "create",
+            tid,
+            "并发失败防覆写",
+            "m2-b4-1",
+            &auth.device.id,
+        );
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("B4 run() 应命中 context 同步栅栏");
+        if seed_retry > 0 {
+            service
+                .runtime
+                .lock()
+                .unwrap()
+                .saved
+                .records
+                .get_mut(tid)
+                .unwrap()
+                .retry_count = seed_retry;
+        }
+        service.failed_for_revision(
+            &controller,
+            tid,
+            None,
+            &anyhow::anyhow!("concurrent accepted settings io"),
+            false,
+        );
+        let before = service.runtime.lock().unwrap().saved.records[tid].clone();
+        assert_eq!(before.phase, expect_phase);
+        assert!(!before.initial_sync_waiting);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if service.runtime.lock().unwrap().pending.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("滞后 worker 应尽快退出");
+        let after = service.runtime.lock().unwrap().saved.records[tid].clone();
+        assert_eq!(
+            after.phase, expect_phase,
+            "滞后 defer_initial_sync_wait 不得篡改相态或复活终态"
+        );
+        assert!(
+            !after.initial_sync_waiting,
+            "滞后 defer_initial_sync_wait 不得将正式错误态错置为 initial_sync_waiting"
+        );
+        assert_eq!(after.retry_count, before.retry_count);
+        assert_eq!(after.initial_sync_wait_count, 0);
+        assert_eq!(
+            after.retry_at, before.retry_at,
+            "滞后 defer_initial_sync_wait 不得将正式错误退避改写为 5s 短退避"
+        );
+        assert!(
+            after.error.is_some(),
+            "滞后 defer_initial_sync_wait 不得清空并发 failed_for_revision 的 error"
+        );
+    }
+
+    // 5) B5: 无活跃 worker（pending 为空，例如重启恢复窗口）但 phase == "queued" 的记录，
+    //    落盘首轮文字后收到 on_turn_settled 必须由 on_turn_settled 自身立即调度唤醒（不等 5s start_recovery）。
+    {
+        let prompt = "无活跃 worker 的 queued 记录回合唤醒";
+        set_generation_text(
+            service,
+            &generation,
+            r#"{"decision":"switch","title":"空闲queued回合立即唤醒","description":"唤醒"}"#,
+        );
+        {
+            let mut state = service.runtime.lock().unwrap();
+            let rec = state
+                .saved
+                .records
+                .entry(id_idle_queued.clone())
+                .or_default();
+            rec.owner = auth.device.id.clone();
+            rec.phase = "queued".into();
+            rec.first_prompt = Some(prompt.into());
+            rec.messages = 1;
+            service.persist(&state).unwrap();
+            assert!(state.pending.is_empty());
+        }
+        sync_claude_first_turn(&controller, &id_idle_queued, "t-m2-b5", prompt, true).await;
+        service.on_turn_settled(
+            &id_idle_queued,
+            completed_user_settled_turn("t-m2-b5", prompt),
+        );
+        assert!(
+            service
+                .runtime
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key(&id_idle_queued)
+                || service.runtime.lock().unwrap().saved.records[&id_idle_queued]
+                    .generated_title
+                    .is_some(),
+            "无活跃 worker 的 queued 态收到 on_turn_settled 必须立即调度 worker"
+        );
+        wait_generated_title(
+            service,
+            &id_idle_queued,
+            "空闲queued回合立即唤醒",
+            Duration::from_secs(3),
+            "无活跃 worker 的 queued 态收到 on_turn_settled 必须立即唤醒生成标题（不得等 5s 恢复轮询）",
+        )
+        .await;
+    }
+
+    // 6) B6: 同配置关闭再重开自动命名时，run() 必须先将合法唤醒的 idle 规范化为 queued，
+    //    避免被 defer_initial_sync_wait 的 idle 守卫误拦；同时验证在途并发停用置 idle 仍被守卫阻断不复活。
+    {
+        accept_claude_input(
+            service,
+            "create",
+            &id_reopen_idle,
+            "同配置关再开恢复退避链",
+            "m2-b6-1",
+            &auth.device.id,
+        );
+        wait_initial_sync_retry(service, &id_reopen_idle).await;
+
+        write_naming_settings(dir.path(), 2, fixture_settings(false, true));
+        notify_preferences_and_wait(service).await;
+        {
+            let rec = &service.runtime.lock().unwrap().saved.records[&id_reopen_idle];
+            assert_eq!(rec.phase, "idle");
+            assert!(!rec.initial_sync_waiting);
+            assert_eq!(rec.initial_sync_wait_count, 0);
+        }
+
+        // 以完全相同的配置重开自动命名（record.configuration == config），不得永久卡死在 idle。
+        write_naming_settings(dir.path(), 3, fixture_settings(true, true));
+        notify_preferences_and_wait(service).await;
+        {
+            let rec = &service.runtime.lock().unwrap().saved.records[&id_reopen_idle];
+            assert_eq!(
+                rec.phase, "retry",
+                "同配置重开自动命名后未同步会话必须恢复前置等待 retry 退避链，不得卡死在 idle"
+            );
+            assert!(rec.initial_sync_waiting);
+            assert_eq!(rec.initial_sync_wait_count, 1);
+            assert!(rec.retry_at.is_some());
+        }
+
+        // 在途读陈旧空 context 期间并发关闭自动命名（置 phase = "idle"），放行后绝不得复活为 retry。
+        let (entered, release) = arm_context_barrier(service, &id_reopen_idle);
+        {
+            let mut state = service.runtime.lock().unwrap();
+            state
+                .saved
+                .records
+                .get_mut(&id_reopen_idle)
+                .unwrap()
+                .retry_at = Some(0);
+        }
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("B6b run() 应命中 context 同步栅栏");
+        write_naming_settings(dir.path(), 4, fixture_settings(false, true));
+        accept_claude_input(
+            service,
+            "send",
+            &id_reopen_idle,
+            "停用后消息触发清理",
+            "m2-b6-2",
+            &auth.device.id,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if service.runtime.lock().unwrap().saved.records[&id_reopen_idle].phase == "idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("停用自动命名后记录应收敛为 idle");
+        release.notify_one();
+        wait_idle(service).await;
+        let rec = &service.runtime.lock().unwrap().saved.records[&id_reopen_idle];
+        assert_eq!(
+            rec.phase, "idle",
+            "在途并发停用后滞后退避绝不得复活为 retry"
+        );
+        assert!(!rec.initial_sync_waiting);
+        assert_eq!(rec.initial_sync_wait_count, 0);
+        assert!(rec.retry_at.is_none());
     }
 }

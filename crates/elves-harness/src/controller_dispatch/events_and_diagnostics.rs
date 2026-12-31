@@ -501,12 +501,12 @@ impl HarnessController {
         self.publish_event(event);
     }
 
-    pub(crate) async fn event_for_device(&self, device_id: &str, mut event: Value) -> Value {
-        let suppressed = FrameRef::new(&event)
+    pub(crate) async fn event_for_device(&self, device_id: &str, event: Arc<Value>) -> Value {
+        let suppressed = FrameRef::new(event.as_ref())
             .target_device()
             .is_some_and(|id| id != device_id);
         if suppressed {
-            // 设备定向事件仍保留连续序号；屏蔽其他设备的内容时用空心跳占位。
+            // 设备定向事件仍保留连续序号；屏蔽其他设备的内容时用空心跳占位，且不克隆原载荷。
             return json!({"method":"remote/heartbeat","channelEpoch":event["channelEpoch"],
                 "channelSequence":event["channelSequence"]});
         }
@@ -528,6 +528,7 @@ impl HarnessController {
         } else {
             crate::public_sanitize::SanitizeProfile::Strict
         };
+        let mut event = Arc::unwrap_or_clone(event);
         crate::public_sanitize::sanitize_public_frame_with_profile(&mut event, profile);
         event
     }
@@ -535,7 +536,8 @@ impl HarnessController {
     pub(crate) async fn replay_for_device(&self, device_id: &str, mut replay: Value) -> Value {
         if let Some(events) = replay["events"].as_array_mut() {
             for event in events {
-                *event = self.event_for_device(device_id, event.clone()).await;
+                let owned = std::mem::take(event);
+                *event = self.event_for_device(device_id, Arc::new(owned)).await;
             }
         }
         replay

@@ -76,7 +76,7 @@ pub(crate) struct TunnelRuntime {
     closing: AtomicBool,
     shutdown_complete: AtomicBool,
     shutdown_serial: Mutex<()>,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     public_origin: Arc<RwLock<Option<String>>>,
     primary: primary_route::Primary,
     channels: channels::Channels,
@@ -204,13 +204,13 @@ impl TunnelRuntime {
             })
     }
 
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Value> {
+    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Arc<Value>> {
         self.events.subscribe()
     }
 
-    pub(crate) fn broadcast_event(&self, payload: &Value) {
+    pub(crate) fn broadcast_event(&self, payload: &Arc<Value>) {
         if self.events.receiver_count() > 0 {
-            let _ = self.events.send(payload.clone());
+            let _ = self.events.send(Arc::clone(payload));
         }
     }
 
@@ -661,7 +661,7 @@ impl EngineRegistry {
         let antigravity = antigravity::Antigravity::new_with_session_store_and_logger(
             state_dir,
             session_store.clone(),
-            diagnostic_logger,
+            diagnostic_logger.clone(),
         )?;
         let permissions = permissions::SessionPermissions::open(state_dir)?;
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
@@ -678,7 +678,10 @@ impl EngineRegistry {
             scheduled_messages: Arc::new(scheduled_messages::ScheduledMessages::new(state_dir)?),
             quote_refs,
             session_store,
-            conversation_naming: conversation_naming::ConversationNaming::new(state_dir)?,
+            conversation_naming: conversation_naming::ConversationNaming::new_with_logger(
+                state_dir,
+                diagnostic_logger,
+            )?,
             prompt_optimization: Arc::new(prompt_optimization::RemotePromptOptimization::default()),
             harness_connected: AtomicBool::new(false),
         })

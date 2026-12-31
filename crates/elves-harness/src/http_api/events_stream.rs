@@ -162,21 +162,25 @@ pub(crate) async fn events(
                 let event = match received {
                     Some(Ok(event)) => event,
                     Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        json!({"method":"remote/resync"})
+                        Arc::new(json!({"method":"remote/resync"}))
                     }
                     Some(Err(_)) => return None,
                     None => {
                         heartbeat = tokio::time::Instant::now() + Duration::from_secs(15);
-                        json!({"method":"remote/heartbeat"})
+                        Arc::new(json!({"method":"remote/heartbeat"}))
                     }
                 };
-                let event = controller.event_for_device(&id, event).await;
                 if notifications_only {
-                    let Some(event) = notification_stream_event(&event) else {
+                    let Some(event) = filter_notification_stream_event(&id, event, |ev| {
+                        controller.event_for_device(&id, ev)
+                    })
+                    .await
+                    else {
                         continue;
                     };
                     break event;
                 }
+                let event = controller.event_for_device(&id, event).await;
                 heartbeat = tokio::time::Instant::now() + Duration::from_secs(15);
                 break event;
             };
@@ -201,6 +205,48 @@ pub(crate) async fn events(
         )],
         Sse::new(stream).keep_alive(KeepAlive::default()),
     ))
+}
+
+/// OPT-053：通知专用 SSE（`notifications=true`）在进入 `event_for_device` 公开清洗前于 `&Value` 上做 O(1) 零分配预判。
+/// 仅当 `method` 属于 `notification_stream_event` 允许的通知/生命周期方法，或发给其他设备的 `targetDevice`
+/// （将被 `event_for_device` 替换为保留序号的 `remote/heartbeat`）时才继续向下游传递。
+pub(crate) fn notification_stream_may_emit(event: &Value, device_id: &str) -> bool {
+    if crate::item_ref::FrameRef::new(event)
+        .target_device()
+        .is_some_and(|id| id != device_id)
+    {
+        return true;
+    }
+    matches!(
+        event["method"].as_str(),
+        Some(
+            "remote/notification"
+                | "remote/heartbeat"
+                | "remote/resync"
+                | "remote/reconnected"
+                | "remote/disconnected"
+                | "remote/authorizationChanged"
+                | "remote/unauthorized"
+                | "remote/settingsChanged"
+                | "thread/deleted"
+        )
+    )
+}
+
+pub(crate) async fn filter_notification_stream_event<F, Fut>(
+    device_id: &str,
+    event: Arc<Value>,
+    sanitize: F,
+) -> Option<Value>
+where
+    F: FnOnce(Arc<Value>) -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    if !notification_stream_may_emit(event.as_ref(), device_id) {
+        return None;
+    }
+    let sanitized = sanitize(event).await;
+    notification_stream_event(&sanitized)
 }
 
 pub(crate) fn notification_stream_event(event: &Value) -> Option<Value> {
@@ -624,7 +670,7 @@ pub(crate) async fn stream_websocket_events(
     loop {
         // 升级时与每帧下发前均执行 device_active 核验，去掉循环顶部的紧邻重复检查以将热路径开销减半。
         // 保持 Tokio select! 默认公平随机调度，避免高频 RPC 饿死实时事件流或 15s 心跳/撤销检查。
-        let mut event = tokio::select! {
+        let raw_event = tokio::select! {
             Some((done_id, done_seq, frame)) = rpc_rx.recv() => {
                 if !deliver_ws_rpc_result(&mut socket, &mut ws, done_id, done_seq, frame).await {
                     break;
@@ -640,7 +686,7 @@ pub(crate) async fn stream_websocket_events(
             received = receiver.recv() => match received {
                 Ok(event) => event,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    json!({"method":"remote/resync"})
+                    Arc::new(json!({"method":"remote/resync"}))
                 }
                 Err(_) => {
                     record_ws_close(&mut ws.diagnostic, "event_channel_closed", None);
@@ -651,10 +697,13 @@ pub(crate) async fn stream_websocket_events(
                 heartbeat.as_mut().reset(
                     tokio::time::Instant::now() + Duration::from_secs(15)
                 );
-                json!({"method":"remote/heartbeat"})
+                Arc::new(json!({"method":"remote/heartbeat"}))
             }
         };
-        event = ws.controller.event_for_device(&ws.device.id, event).await;
+        let mut event = ws
+            .controller
+            .event_for_device(&ws.device.id, raw_event)
+            .await;
         let terminal_reason = match check_stream_gate(&ws.controller, &ws.device.id)
             .await
             .terminal_event()

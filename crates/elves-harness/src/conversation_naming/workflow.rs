@@ -16,6 +16,21 @@ use elves_core::now_ms;
 
 // 用户确认明确失败最多补试三次，间隔为 30 秒、2 分钟、10 分钟；值为毫秒，未知结果不进入此重试。
 const RETRY_DELAYS: [u64; 3] = [30_000, 120_000, 600_000];
+// OPT-050：首轮首条文字尚未同步落盘属可预期前置等待，使用独立有界短退避（共 6 次），
+// 不写入 remote_access.conversation_naming.failed 日志，也不预消耗正式 LLM 失败的 RETRY_DELAYS 配额。
+const INITIAL_SYNC_WAIT_DELAYS: [u64; 6] = [5_000, 10_000, 20_000, 30_000, 60_000, 120_000];
+
+/// `run()` 释放 `runtime` 锁异步读取 `context()` 前采集的并发活动快照，
+/// 用于防止陈旧未同步 `context` 返回后覆写并发到来的新消息、回合终态或外部唤醒状态。
+struct InitialSyncSnapshot {
+    revision: u64,
+    retry_count: usize,
+    messages: u64,
+    turn_ended_at: u64,
+    first_turn_settled: bool,
+    last_observed_turn_id: String,
+    was_waiting: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -170,6 +185,8 @@ impl ConversationNaming {
             record.defer_initial_to_turn_end = false;
             record.notify_manual_failure = false;
             record.attempt = None;
+            record.initial_sync_wait_count = 0;
+            record.initial_sync_waiting = false;
             record.retry_at = None;
             record.updated_at = now_ms();
             Ok(())
@@ -271,10 +288,34 @@ impl ConversationNaming {
                             if matches!(record.phase.as_str(), "" | "idle" | "failed" | "retry") {
                                 record.phase = "queued".into();
                                 record.retry_count = 0;
+                                record.initial_sync_wait_count = 0;
+                                record.initial_sync_waiting = false;
                                 record.retry_at = None;
                                 record.error = None;
                             }
                             trigger_schedule = true;
+                        }
+                    } else if record.generated_title.is_none()
+                        && !record.manual
+                        && record.title_source != "external"
+                        && record.first_prompt.is_some()
+                        && !settled.user_messages.is_empty()
+                        && (record.phase == "queued"
+                            || (record.phase == "retry" && record.initial_sync_waiting)
+                            || (record.phase == "idle"
+                                && record.initial_sync_wait_count
+                                    >= INITIAL_SYNC_WAIT_DELAYS.len()))
+                    {
+                        // 首条文字同步在途（queued）、前置等待退避（initial_sync_waiting）或超限静默收敛（idle）期间
+                        // 收到带用户文字的终态轮次时，立即清零前置等待与旧 retry_at 唤醒首命名（保留既有正式 retry_count）。
+                        if enabled {
+                            record.phase = "queued".into();
+                            record.initial_sync_waiting = false;
+                            record.initial_sync_wait_count = 0;
+                            record.retry_at = None;
+                            record.error = None;
+                            trigger_schedule = true;
+                            dirty = true;
                         }
                     } else if !record.side
                         && record.generated_title.is_some()
@@ -382,6 +423,8 @@ impl ConversationNaming {
                                 {
                                     record.phase = "queued".into();
                                     record.retry_count = 0;
+                                    record.initial_sync_wait_count = 0;
+                                    record.initial_sync_waiting = false;
                                     record.retry_at = None;
                                     record.error = None;
                                 }
@@ -685,6 +728,22 @@ impl ConversationNaming {
                             if let Some((_, identity, text)) = input {
                                 let was_first = record.first_prompt.is_none();
                                 let is_new = record.receive_at(identity, &text, received_at);
+                                if is_new && record.generated_title.is_none() {
+                                    if record.phase == "retry" && record.initial_sync_waiting {
+                                        // 当前 retry_at 明确源自前置同步等待：立即清除退避唤醒复核，并保留既有正式 retry_count。
+                                        record.phase = "queued".into();
+                                        record.initial_sync_waiting = false;
+                                        record.initial_sync_wait_count = 0;
+                                        record.retry_at = None;
+                                        record.error = None;
+                                    } else if record.phase != "retry" {
+                                        // 非正式错误退避（含首条 ""、在途 queued 或 6 次耗尽 idle 复活）允许清零前置等待计数；
+                                        // 若处于 failed_for_revision 产生的正式错误退避（phase == "retry" && !initial_sync_waiting），
+                                        // 既不打断 retry_at，也不误清零既有 initial_sync_wait_count。
+                                        record.initial_sync_waiting = false;
+                                        record.initial_sync_wait_count = 0;
+                                    }
+                                }
                                 let already_settled = turn_id
                                     .as_deref()
                                     .is_some_and(|tid| record.last_observed_turn_id == tid);
@@ -698,7 +757,12 @@ impl ConversationNaming {
                             // 关闭自动命名时不写入输入，并清理残留待命名/边界状态，避免日后开开关批量误命名。
                             clear_pending_naming_state(record, true, false);
                         }
-                        let ready = settings.enabled && due(record, &settings);
+                        let sync_wait_exhausted = record.generated_title.is_none()
+                            && !record.force
+                            && record.phase == "idle"
+                            && record.initial_sync_wait_count >= INITIAL_SYNC_WAIT_DELAYS.len();
+                        let ready =
+                            settings.enabled && due(record, &settings) && !sync_wait_exhausted;
                         if ready && matches!(record.phase.as_str(), "" | "idle") {
                             record.phase = "queued".into();
                         }
@@ -961,11 +1025,26 @@ impl ConversationNaming {
                 }
             }
         }
+        #[cfg(test)]
+        {
+            let barrier = {
+                let mut slot = self.test_context_barrier.lock().unwrap();
+                if slot.as_ref().is_some_and(|b| b.thread_id == id) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(barrier) = barrier {
+                barrier.entered.notify_one();
+                barrier.release.notified().await;
+            }
+        }
         Ok(ctx)
     }
 
     async fn run(
-        &self,
+        self: &Arc<Self>,
         controller: &Arc<HarnessController>,
         id: &str,
         captured_revision: &mut Option<u64>,
@@ -1029,6 +1108,8 @@ impl ConversationNaming {
                 if matches!(record.phase.as_str(), "queued" | "retry") {
                     record.phase = "idle".into();
                     record.retry_count = 0;
+                    record.initial_sync_wait_count = 0;
+                    record.initial_sync_waiting = false;
                     record.retry_at = None;
                     record.error = None;
                     changed = true;
@@ -1047,9 +1128,20 @@ impl ConversationNaming {
             {
                 return Ok(());
             }
+            // 已超限静默收敛的空壳/无首条文字会话不因命名设置字段变更死灰复燃重跑 6 轮无效轮询；
+            // 仅在后续真正收到新消息、带文字回合终态结算或用户显式手动触发 request() 时重新激活。
+            let sync_wait_exhausted = record.generated_title.is_none()
+                && !record.force
+                && record.phase == "idle"
+                && record.initial_sync_wait_count >= INITIAL_SYNC_WAIT_DELAYS.len();
+            if sync_wait_exhausted {
+                return Ok(());
+            }
             if record.configuration != config && record.phase != "unknown" {
                 record.configuration = config.clone();
                 record.retry_count = 0;
+                record.initial_sync_wait_count = 0;
+                record.initial_sync_waiting = false;
                 record.retry_at = None;
                 record.notify_manual_failure = false;
                 record.phase = "queued".into();
@@ -1057,6 +1149,11 @@ impl ConversationNaming {
             }
             if record.phase == "failed" || record.retry_at.is_some_and(|at| at > now_ms()) {
                 return Ok(());
+            }
+            // 同配置关闭再重开自动命名（record.configuration == config）等合法唤醒场景，
+            // 需先将 "" / "idle" 规范化为 "queued" 再释放锁读取上下文，避免被 defer_initial_sync_wait 的 "idle" 守卫误拦。
+            if matches!(record.phase.as_str(), "" | "idle") {
+                record.phase = "queued".into();
             }
             let result = record.clone();
             self.persist(&state)?;
@@ -1103,7 +1200,18 @@ impl ConversationNaming {
         }
         let title = context["title"].as_str().unwrap_or("");
         if initial && context["eligible"] != true && context["titleSource"] == "unknown" {
-            anyhow::bail!("会话首条文字尚未同步，稍后重新核对命名");
+            return self.defer_initial_sync_wait(
+                id,
+                InitialSyncSnapshot {
+                    revision: record.revision,
+                    retry_count: record.retry_count,
+                    messages: record.messages,
+                    turn_ended_at: record.turn_ended_at,
+                    first_turn_settled: record.first_turn_settled,
+                    last_observed_turn_id: record.last_observed_turn_id.clone(),
+                    was_waiting: record.initial_sync_waiting,
+                },
+            );
         }
         if !record.force
             && (record
@@ -1122,6 +1230,9 @@ impl ConversationNaming {
             {
                 current.title_source = "external".into();
                 current.phase = "protected".into();
+                current.initial_sync_wait_count = 0;
+                current.initial_sync_waiting = false;
+                current.retry_at = None;
                 current.notify_manual_failure = false;
                 self.persist(&state)?;
             }
@@ -1265,6 +1376,9 @@ impl ConversationNaming {
                 return Ok(());
             };
             current.phase = "generating".into();
+            current.initial_sync_wait_count = 0;
+            current.initial_sync_waiting = false;
+            current.retry_at = None;
             current.attempt = Some(attempt.clone());
             current.attempted = true;
             self.persist(&state)?;
@@ -1384,10 +1498,9 @@ impl ConversationNaming {
                 "elapsedMs": run_started.elapsed().as_millis() as u64,
             })
         };
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "remote_access.conversation_naming.completed",
-            log_payload,
-        );
+        let _ = self
+            .diagnostic_logger
+            .append("remote_access.conversation_naming.completed", log_payload);
         Ok(())
     }
 
@@ -1465,12 +1578,110 @@ impl ConversationNaming {
             }
             record.notify_manual_failure = false;
             record.retry_count = 0;
+            record.initial_sync_wait_count = 0;
+            record.initial_sync_waiting = false;
             record.retry_at = None;
             record.error = None;
             state.saved.status = status.clone();
             self.persist(&state)?;
         }
         controller.publish_event(json!({"method":"remote/conversationNaming","params":status}));
+        Ok(())
+    }
+
+    /// OPT-050：后台首次自动命名遇到首条文字尚未同步落盘时，走独立有界短退避等待：
+    /// 不调用 `log_failure`、不改写全局 `saved.status`、不扣减正式 LLM 生成的 `retry_count`；
+    /// 若异步读取 `context()` 期间已并发收到新消息、回合终态落盘或外部唤醒排队，严禁覆写 `retry_at`
+    /// 或推进 `initial_sync_wait_count`，立即保持 `queued` 并触发零延迟重查最新上下文；
+    /// 超过 `INITIAL_SYNC_WAIT_DELAYS` 上限仍无首条文字的空壳会话静默收敛为 `idle` 停止轮询。
+    fn defer_initial_sync_wait(
+        self: &Arc<Self>,
+        id: &str,
+        snapshot: InitialSyncSnapshot,
+    ) -> anyhow::Result<()> {
+        let needs_external_schedule = {
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            // 仅当记录仍处于同版本、未生成标题、未发生并发正式失败（retry_count 未变）且未转入终态/停用/生成态时
+            // 才允许推进前置同步等待，避免滞后返回的陈旧空上下文覆写并发 failed_for_revision 退避或复活终态。
+            let Some(previous) = state
+                .saved
+                .records
+                .get(id)
+                .filter(|r| {
+                    r.revision == snapshot.revision
+                        && !r.force
+                        && !r.manual
+                        && r.title_source != "external"
+                        && r.generated_title.is_none()
+                        && r.retry_count == snapshot.retry_count
+                        && !matches!(
+                            r.phase.as_str(),
+                            "idle"
+                                | "failed"
+                                | "unknown"
+                                | "unresolved"
+                                | "generating"
+                                | "applying"
+                        )
+                })
+                .cloned()
+            else {
+                return Ok(());
+            };
+            let concurrent_activity = previous.messages != snapshot.messages
+                || previous.turn_ended_at != snapshot.turn_ended_at
+                || previous.first_turn_settled != snapshot.first_turn_settled
+                || previous.last_observed_turn_id != snapshot.last_observed_turn_id
+                || (previous.phase == "queued"
+                    && !previous.initial_sync_waiting
+                    && snapshot.was_waiting);
+            if concurrent_activity {
+                if let Some(current) = state.saved.records.get_mut(id) {
+                    current.attempt = None;
+                    current.notify_manual_failure = false;
+                    current.error = None;
+                    current.phase = "queued".into();
+                    current.initial_sync_waiting = false;
+                    current.retry_at = None;
+                }
+                if let Err(error) = self.persist(&state) {
+                    state.saved.records.insert(id.to_owned(), previous);
+                    return Err(error);
+                }
+                if let Some(again) = state.pending.get_mut(id) {
+                    *again = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                if let Some(current) = state.saved.records.get_mut(id) {
+                    current.attempt = None;
+                    current.notify_manual_failure = false;
+                    current.error = None;
+                    if let Some(delay) =
+                        INITIAL_SYNC_WAIT_DELAYS.get(current.initial_sync_wait_count)
+                    {
+                        current.initial_sync_wait_count += 1;
+                        current.initial_sync_waiting = true;
+                        current.phase = "retry".into();
+                        current.retry_at = Some(now_ms() + delay);
+                    } else {
+                        current.initial_sync_waiting = false;
+                        current.phase = "idle".into();
+                        current.retry_at = None;
+                    }
+                }
+                if let Err(error) = self.persist(&state) {
+                    state.saved.records.insert(id.to_owned(), previous);
+                    return Err(error);
+                }
+                false
+            }
+        };
+        if needs_external_schedule {
+            self.schedule(id.to_owned());
+        }
         Ok(())
     }
 
@@ -1519,6 +1730,7 @@ impl ConversationNaming {
                     status["message"] = json!(format!("重新生成标题未完成：{error}"));
                 }
                 record.error = Some(error.to_string());
+                record.initial_sync_waiting = false;
                 if unknown {
                     record.phase = if reconciling { "unresolved" } else { "unknown" }.into();
                     record.retry_at = None;
@@ -1604,6 +1816,8 @@ impl ConversationNaming {
                 record.phase = "queued".into();
                 record.attempt = None;
                 record.retry_count = 0;
+                record.initial_sync_wait_count = 0;
+                record.initial_sync_waiting = false;
                 record.retry_at = None;
                 record.error = None;
                 record.configuration = configuration(&settings);
@@ -1681,6 +1895,8 @@ fn clear_pending_naming_state(
     {
         record.phase = "idle".into();
         record.retry_count = 0;
+        record.initial_sync_wait_count = 0;
+        record.initial_sync_waiting = false;
         record.retry_at = None;
         record.error = None;
     }
@@ -1719,6 +1935,8 @@ mod tests {
                 generated_title: title.map(str::to_owned),
                 phase: phase.into(),
                 retry_count: 2,
+                initial_sync_wait_count: 4,
+                initial_sync_waiting: true,
                 retry_at: Some(99),
                 error: Some("err".into()),
                 ..Default::default()
@@ -1732,6 +1950,8 @@ mod tests {
             assert_eq!(record.substantive_since_check, expect_substantive);
             assert_eq!(record.phase, expect_phase);
             assert_eq!(record.retry_count == 0, expect_retry_cleared);
+            assert_eq!(record.initial_sync_wait_count == 0, expect_retry_cleared);
+            assert_eq!(!record.initial_sync_waiting, expect_retry_cleared);
             assert_eq!(record.retry_at.is_none(), expect_retry_cleared);
             assert_eq!(record.error.is_none(), expect_retry_cleared);
         }

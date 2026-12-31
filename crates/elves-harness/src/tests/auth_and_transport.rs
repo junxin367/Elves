@@ -2271,3 +2271,228 @@ impl TestRemoteBackend for CountingSendTestBackend {
         Ok(json!({"ok": true, "status": "ok"}))
     }
 }
+
+#[tokio::test]
+async fn notification_stream_skips_sanitization_for_streaming_events_and_preserves_target_device_and_allowlist()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_directory, controller, _cookie) =
+        setup_connected_device_fixture("notif-filter-device", "notif-filter-token").await;
+    let sanitize_calls = Arc::new(AtomicUsize::new(0));
+
+    // 1) 高频流式与非通知事件（含发给本设备的非通知定向帧）必须前置短路，0 克隆 0 清洗。
+    for frame in [
+        json!({"method": "item/updated", "params": {"threadId": "t-1", "text": "x".repeat(2048)}}),
+        json!({"method": "item/agentMessage/delta", "params": {"delta": "hello"}}),
+        json!({"method": "claude/history/updated", "params": {"threadId": "claude-1"}}),
+        json!({"method": "turn/started", "params": {"threadId": "t-1"}}),
+        json!({"method": "thread/status/changed", "params": {"threadId": "t-1"}}),
+        json!({
+            "method": "item/updated",
+            "_targetDevice": "notif-filter-device",
+            "params": {"threadId": "t-1"}
+        }),
+    ] {
+        let shared = Arc::new(frame);
+        let calls = sanitize_calls.clone();
+        let ctrl = controller.clone();
+        let out = filter_notification_stream_event("notif-filter-device", shared, move |ev| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { ctrl.event_for_device("notif-filter-device", ev).await }
+        })
+        .await;
+        assert!(out.is_none(), "非通知流式帧必须被通知流丢弃");
+    }
+    assert_eq!(
+        sanitize_calls.load(Ordering::SeqCst),
+        0,
+        "notifications=true 遇到普通流式帧必须前置跳过，禁止进入 event_for_device 公开清洗"
+    );
+
+    // 2) 发给其他设备的 _targetDevice 事件须保留原有行为：进入 event_for_device 零克隆抑制为 remote/heartbeat。
+    let other_target = Arc::new(json!({
+        "method": "item/updated",
+        "_targetDevice": "other-device",
+        "channelEpoch": "ep-1",
+        "channelSequence": 7,
+        "params": {"secret": "must-not-leak"}
+    }));
+    let calls = sanitize_calls.clone();
+    let ctrl = controller.clone();
+    let suppressed_out = filter_notification_stream_event(
+        "notif-filter-device",
+        Arc::clone(&other_target),
+        move |ev| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { ctrl.event_for_device("notif-filter-device", ev).await }
+        },
+    )
+    .await;
+    assert_eq!(suppressed_out, Some(json!({"method": "remote/heartbeat"})));
+    assert_eq!(sanitize_calls.load(Ordering::SeqCst), 1);
+
+    // 3) 全部 9 种通知/生命周期允许方法均正常清洗下发，其中 remote/notification 剥离内部键后通过校验。
+    let notif_epoch = "11111111-1111-4111-8111-111111111111";
+    let notif_id = format!("{notif_epoch}:1");
+    let allow_cases = vec![
+        (
+            json!({
+                "method": "remote/notification",
+                "params": {
+                    "epoch": notif_epoch,
+                    "sequence": 1,
+                    "id": notif_id,
+                    "threadId": "thread-notif-1",
+                    "kind": "completed",
+                    "title": "任务已完成",
+                    "createdAtMs": 1_700_000_000_000u64,
+                    "action": "notify",
+                    "notificationId": notif_id,
+                    "_runtimeSource": "internal-stripped-by-sanitize"
+                }
+            }),
+            "remote/notification",
+        ),
+        (json!({"method": "remote/heartbeat"}), "remote/heartbeat"),
+        (json!({"method": "remote/resync"}), "remote/resync"),
+        (
+            json!({"method": "remote/reconnected"}),
+            "remote/reconnected",
+        ),
+        (
+            json!({"method": "remote/disconnected"}),
+            "remote/disconnected",
+        ),
+        (
+            json!({"method": "remote/authorizationChanged"}),
+            "remote/authorizationChanged",
+        ),
+        (
+            json!({"method": "remote/unauthorized"}),
+            "remote/unauthorized",
+        ),
+        (
+            json!({"method": "remote/settingsChanged"}),
+            "remote/settingsChanged",
+        ),
+        (
+            json!({"method": "thread/deleted", "params": {"threadId": "thread-del-1"}}),
+            "thread/deleted",
+        ),
+    ];
+    for (frame, expected_method) in allow_cases {
+        let calls = sanitize_calls.clone();
+        let ctrl = controller.clone();
+        let out =
+            filter_notification_stream_event("notif-filter-device", Arc::new(frame), move |ev| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { ctrl.event_for_device("notif-filter-device", ev).await }
+            })
+            .await
+            .expect("允许名单内的通知/生命周期事件必须正常下发");
+        assert_eq!(out["method"], expected_method);
+        if expected_method == "remote/notification" {
+            assert!(
+                out["params"].get("_runtimeSource").is_none(),
+                "remote/notification 必须经 event_for_device 剥离内部字段"
+            );
+            assert_eq!(out["params"]["title"], "任务已完成");
+        }
+    }
+    assert_eq!(sanitize_calls.load(Ordering::SeqCst), 10);
+}
+
+#[tokio::test]
+async fn notification_sse_endpoint_filters_streaming_frames_end_to_end() {
+    use futures_util::StreamExt;
+
+    let (_directory, controller, cookie) =
+        setup_connected_device_fixture("notif-sse-device", "notif-sse-token").await;
+    let server = spawn_test_web_server(
+        controller.clone(),
+        RemoteAccessSettings {
+            enabled: true,
+            ..RemoteAccessSettings::default()
+        },
+        false,
+    )
+    .await;
+    let client = local_no_proxy_client();
+    let response = client
+        .get(format!("{}/api/events?notifications=true", server.origin))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // 连续发布普通流式事件，随后发布合法 remote/notification 与 thread/deleted。
+    let notif_epoch = "22222222-2222-4222-8222-222222222222";
+    let notif_id = format!("{notif_epoch}:1");
+    let ctrl_pub = controller.clone();
+    tokio::spawn(async move {
+        // 等待 SSE 流完成订阅注册（最多短暂等待确保订阅者就绪）
+        for _ in 0..50 {
+            ctrl_pub.publish_event(json!({
+                "method": "item/updated",
+                "params": { "threadId": "t-stream", "text": "stream-secret-body" }
+            }));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ctrl_pub.publish_event(json!({
+            "method": "remote/notification",
+            "params": {
+                "epoch": notif_epoch,
+                "sequence": 1,
+                "id": notif_id,
+                "threadId": "thread-sse-1",
+                "kind": "completed",
+                "title": "SSE 通知已送达",
+                "createdAtMs": 1_700_000_000_001u64,
+                "action": "notify",
+                "notificationId": notif_id
+            }
+        }));
+        ctrl_pub.publish_event(json!({
+            "method": "thread/deleted",
+            "params": { "threadId": "thread-sse-1" }
+        }));
+    });
+
+    let mut body = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut received: Vec<Value> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received.len() < 2 {
+            let chunk = body.next().await.expect("SSE 流不应提前结束").unwrap();
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buffer.find("\n\n") {
+                let raw_event = buffer[..pos].to_owned();
+                buffer.drain(..pos + 2);
+                for line in raw_event.lines() {
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let parsed: Value = serde_json::from_str(data.trim()).unwrap();
+                        if parsed["method"] != "remote/heartbeat" {
+                            received.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("notifications=true SSE 应收到通知与删除事件");
+
+    assert_eq!(received[0]["method"], "remote/notification");
+    assert_eq!(received[0]["params"]["title"], "SSE 通知已送达");
+    assert_eq!(received[1]["method"], "thread/deleted");
+    assert_eq!(received[1]["params"]["threadId"], "thread-sse-1");
+    assert!(
+        !serde_json::to_string(&received)
+            .unwrap()
+            .contains("stream-secret-body"),
+        "普通流式帧绝不得出现在 notifications=true SSE 输出中"
+    );
+    server.shutdown().await;
+}

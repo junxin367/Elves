@@ -423,6 +423,12 @@ struct Record {
     phase: String,
     attempt: Option<Attempt>,
     retry_count: usize,
+    // OPT-050：首条用户文字尚未同步落盘的独立有界前置等待计数，与正式 LLM 失败重试配额（retry_count）隔离。
+    initial_sync_wait_count: usize,
+    // OPT-050：显式标识当前 phase == "retry" 的 retry_at 是否源自前置同步等待（defer_initial_sync_wait），
+    // 与 failed_for_revision 产生的正式错误退避严格隔离，不再用 retry_count == 0 代理猜测。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial_sync_waiting: bool,
     retry_at: Option<u64>,
     configuration: String,
     force: bool,
@@ -492,6 +498,7 @@ struct Runtime {
 
 pub(super) struct ConversationNaming {
     storage: crate::storage::Database,
+    diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     runtime: Mutex<Runtime>,
     controller: OnceLock<Weak<HarnessController>>,
     pub(crate) locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -499,6 +506,8 @@ pub(super) struct ConversationNaming {
     pub configuration: tokio::sync::RwLock<()>,
     #[cfg(test)]
     test_generation: Mutex<Option<TestGeneration>>,
+    #[cfg(test)]
+    test_context_barrier: Mutex<Option<TestContextBarrier>>,
 }
 
 #[cfg(test)]
@@ -510,8 +519,27 @@ struct TestGeneration {
     inputs: Arc<Mutex<Vec<Value>>>,
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct TestContextBarrier {
+    thread_id: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 impl ConversationNaming {
+    #[cfg(test)]
     pub fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_logger(
+            directory,
+            crate::diagnostic_log::DiagnosticLogger::default(),
+        )
+    }
+
+    pub(crate) fn new_with_logger(
+        directory: &Path,
+        diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
+    ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: Saved = storage.load(crate::storage::Domain::Naming)?;
         for record in saved.records.values_mut() {
@@ -527,6 +555,7 @@ impl ConversationNaming {
         }
         Ok(Arc::new(Self {
             storage,
+            diagnostic_logger,
             runtime: Mutex::new(Runtime {
                 saved,
                 ..Default::default()
@@ -537,6 +566,8 @@ impl ConversationNaming {
             configuration: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             test_generation: Mutex::new(None),
+            #[cfg(test)]
+            test_context_barrier: Mutex::new(None),
         }))
     }
 
@@ -661,7 +692,7 @@ impl ConversationNaming {
     }
 
     fn log_failure(&self, id: &str, error: &anyhow::Error) {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
+        let _ = self.diagnostic_logger.append(
             "remote_access.conversation_naming.failed",
             json!({"threadId":id,"error":error.to_string()}),
         );

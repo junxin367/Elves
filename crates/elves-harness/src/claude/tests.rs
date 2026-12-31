@@ -322,7 +322,7 @@ async fn subscribed_fixture() -> (
     Arc<Claude>,
     Conversation,
     HarnessAuthorization,
-    tokio::sync::broadcast::Receiver<Value>,
+    tokio::sync::broadcast::Receiver<Arc<Value>>,
 ) {
     let (directory, service, c) = fixture();
     let (auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
@@ -2388,16 +2388,17 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         assert_eq!(items[1]["text"], expected_text, "{reason}");
     };
     assert_reply0("partial response", "首次预览应展示 reply-0 正文").await;
-    let assert_preview_ignored =
-        async |rx: &mut tokio::sync::broadcast::Receiver<Value>, frames: &[Value], reason: &str| {
-            for frame in frames {
-                service
-                    .ingest_shared_preview(&c.id, "preview-fixture", frame)
-                    .await
-                    .unwrap();
-            }
-            assert!(rx.try_recv().is_err(), "{reason}");
-        };
+    let assert_preview_ignored = async |rx: &mut tokio::sync::broadcast::Receiver<Arc<Value>>,
+                                        frames: &[Value],
+                                        reason: &str| {
+        for frame in frames {
+            service
+                .ingest_shared_preview(&c.id, "preview-fixture", frame)
+                .await
+                .unwrap();
+        }
+        assert!(rx.try_recv().is_err(), "{reason}");
+    };
     // 变短或内容不同的迟到帧必须忽略，不产生倒退推送。
     assert_preview_ignored(
         &mut rx,
@@ -2555,8 +2556,9 @@ async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pend
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,"native_status":{"tempo":"idle"},
         "messages":rows,"compaction_anchor":"done19","clients":{},"pending":[],"requests":{},
         "native_control":{"compaction":{"state":"idle"},"commands":[],"compactionEvents":[]}});
-    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<Value>| {
-        std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>()
+    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<Arc<Value>>| {
+        std::iter::from_fn(|| receiver.try_recv().ok().map(Arc::unwrap_or_clone))
+            .collect::<Vec<_>>()
     };
     service
         .ingest_shared(&c.id, generation, &frame)
@@ -6230,11 +6232,11 @@ async fn apply_shared_snapshot_broadcasts_related_threads_changed_only_on_subage
     insert_conversation(&service, &c).await;
     while events.try_recv().is_ok() {}
 
-    let drain_related_events = |rx: &mut tokio::sync::broadcast::Receiver<Value>| {
+    let drain_related_events = |rx: &mut tokio::sync::broadcast::Receiver<Arc<Value>>| {
         let mut hit = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             if ev["method"] == "remote/relatedThreadsChanged" {
-                hit.push(ev);
+                hit.push(Arc::unwrap_or_clone(ev));
             }
         }
         hit
@@ -6494,7 +6496,7 @@ async fn subscribed_shared_idle_fixture() -> (
     Arc<Claude>,
     Conversation,
     HarnessAuthorization,
-    tokio::sync::broadcast::Receiver<Value>,
+    tokio::sync::broadcast::Receiver<Arc<Value>>,
 ) {
     let (directory, auth_dir, service, mut c, auth, events) = subscribed_fixture().await;
     c.shared = true;
@@ -7217,7 +7219,7 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
 
     // 模拟真实 Claude CLI 帧序列：先思考（block 0），再写两段正文（block 1、block 2）。
     async fn recv_until_item_updated(
-        rx: &mut tokio::sync::broadcast::Receiver<Value>,
+        rx: &mut tokio::sync::broadcast::Receiver<Arc<Value>>,
         collected: &mut Vec<Value>,
         expected_turn_id: &str,
         expected_item_id: &str,
@@ -7230,7 +7232,7 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
                     && ev["params"]["turnId"] == expected_turn_id
                     && ev["params"]["item"]["id"] == expected_item_id
                     && ev["params"]["item"]["text"] == expected_text;
-                collected.push(ev);
+                collected.push(Arc::unwrap_or_clone(ev));
                 if matched {
                     break;
                 }
@@ -7330,7 +7332,7 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
 
     // 顺带收入当下已到达通道的伴随事件，用于下方检验“出字阶段不含 preview=true 整轮快照”。
     while let Ok(ev) = rx.try_recv() {
-        streaming_events.push(ev);
+        streaming_events.push(Arc::unwrap_or_clone(ev));
     }
 
     // 本轮结束：CLI 发出 result + idle，读取器发出带 apiBlockIndex 的正式落盘快照。
@@ -7415,7 +7417,7 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
     )
     .await;
     while let Ok(ev) = rx.try_recv() {
-        steer_events.push(ev);
+        steer_events.push(Arc::unwrap_or_clone(ev));
     }
     let steer_updates: Vec<_> = steer_events
         .into_iter()
@@ -7960,7 +7962,7 @@ struct SteeringChainHarness {
     service: Arc<Claude>,
     c: Conversation,
     auth: HarnessAuthorization,
-    events: tokio::sync::broadcast::Receiver<Value>,
+    events: tokio::sync::broadcast::Receiver<Arc<Value>>,
     state: Arc<std::sync::Mutex<SteeringMockState>>,
     backend: Arc<SteeringChainBackend>,
 }
@@ -8044,7 +8046,7 @@ impl SteeringChainHarness {
     }
 
     fn drain_events(&mut self) -> Vec<Value> {
-        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        std::iter::from_fn(|| self.events.try_recv().ok().map(Arc::unwrap_or_clone)).collect()
     }
 
     async fn steer_direct(&self, client_id: &str, prompt: &str) -> Value {

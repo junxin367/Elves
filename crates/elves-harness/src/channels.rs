@@ -385,7 +385,7 @@ impl HarnessController {
                 .unwrap_or_else(|e| e.into_inner());
             let payload = journal.push(&self.tunnel.channels().epoch, event);
             // Send under the same lock so all subscribers see one canonical order.
-            // 无活跃订阅者时跳过向 broadcast::Sender 深拷贝事件负载。
+            // 无活跃订阅者时跳过投递；有订阅者时共享 Arc<Value> 零深拷贝广播。
             self.tunnel.broadcast_event(&payload);
             payload
         };
@@ -658,5 +658,64 @@ mod tests {
         assert_eq!(journal.entries.len(), 1);
         assert_eq!(journal.entries[0].sequence, 7);
         assert_eq!(journal.total_bytes, journal.entries[0].approx_bytes);
+    }
+
+    #[test]
+    fn publish_event_broadcasts_shared_arc_with_journal_without_deep_clone() {
+        let directory = tempfile::tempdir().unwrap();
+        let controller = HarnessController::new(directory.path().to_owned()).unwrap();
+        let mut rx1 = controller.tunnel.subscribe_events();
+        let mut rx2 = controller.tunnel.subscribe_events();
+
+        controller.publish_event(json!({
+            "method": "item/updated",
+            "params": { "threadId": "t-arc", "text": "x".repeat(4096) }
+        }));
+
+        let ev1 = rx1.try_recv().expect("订阅者 1 应收到广播事件");
+        let ev2 = rx2.try_recv().expect("订阅者 2 应收到广播事件");
+        let (latest, reset, replayed) = controller
+            .tunnel
+            .channels()
+            .journal
+            .lock()
+            .unwrap()
+            .replay_snapshot(true, Some(0));
+        assert_eq!(latest, 1);
+        assert!(!reset);
+        assert_eq!(replayed.len(), 1);
+
+        assert!(
+            Arc::ptr_eq(&ev1, &ev2),
+            "多订阅者收到的广播事件必须共享同一 Arc<Value> 堆分配（0 深拷贝）"
+        );
+        assert!(
+            Arc::ptr_eq(&ev1, &replayed[0]),
+            "实时广播事件与 Journal 回放缓存必须共享同一 Arc<Value> 堆分配"
+        );
+        assert_eq!(ev1["channelEpoch"], controller.tunnel.channels().epoch);
+        assert_eq!(ev1["channelSequence"], 1);
+
+        // 释放全部订阅者后再发布事件，仅 Journal 持有条目，不留无效广播引用。
+        drop(rx1);
+        drop(rx2);
+        drop(ev1);
+        drop(ev2);
+        drop(replayed);
+        controller.publish_event(json!({
+            "method": "item/updated",
+            "params": { "threadId": "t-arc", "text": "no-subscriber" }
+        }));
+        let (latest_after, reset_after, replayed_after) = controller
+            .tunnel
+            .channels()
+            .journal
+            .lock()
+            .unwrap()
+            .replay_snapshot(true, Some(1));
+        assert_eq!(latest_after, 2);
+        assert!(!reset_after);
+        assert_eq!(replayed_after.len(), 1);
+        assert_eq!(Arc::strong_count(&replayed_after[0]), 2);
     }
 }

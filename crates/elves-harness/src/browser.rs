@@ -307,17 +307,65 @@ pub(super) async fn tunnel(
         .into_response())
 }
 
+/// OPT-053：浏览器端口隧道仅在鉴权/连接生命周期事件或通道滞后/关闭时立即复查授权，
+/// 忽略高频普通流式帧以避免每帧克隆事件并唤醒 `authorization.check()`。
+fn should_recheck_authorization(
+    received: &Result<Arc<Value>, tokio::sync::broadcast::error::RecvError>,
+) -> bool {
+    match received {
+        Ok(event) => matches!(
+            event["method"].as_str(),
+            Some(
+                "remote/authorizationChanged"
+                    | "remote/unauthorized"
+                    | "remote/disconnected"
+                    | "remote/settingsChanged"
+                    | "remote/channelsChanged"
+            )
+        ),
+        Err(
+            tokio::sync::broadcast::error::RecvError::Lagged(_)
+            | tokio::sync::broadcast::error::RecvError::Closed,
+        ) => true,
+    }
+}
+
 async fn authorization_lost(authorization: &HarnessAuthorization) -> ApiError {
-    let mut events = authorization.controller.tunnel.subscribe_events();
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    authorization_lost_with_checker(
+        authorization.controller.tunnel.subscribe_events(),
+        Duration::from_secs(1),
+        || async { authorization.check().await.map_err(authorization_error) },
+    )
+    .await
+}
+
+async fn authorization_lost_with_checker<F, Fut>(
+    mut events: tokio::sync::broadcast::Receiver<Arc<Value>>,
+    poll_interval: Duration,
+    mut check: F,
+) -> ApiError
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ApiError>>,
+{
+    let mut interval = tokio::time::interval(poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut events_closed = false;
     loop {
-        tokio::select! {
-            _ = interval.tick() => {},
-            _ = events.recv() => {},
+        let should_check = tokio::select! {
+            _ = interval.tick() => true,
+            received = events.recv(), if !events_closed => {
+                if matches!(received, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    events_closed = true;
+                }
+                should_recheck_authorization(&received)
+            }
+        };
+        if !should_check {
+            continue;
         }
-        if let Err(error) = authorization.check().await {
-            return authorization_error(error);
+        if let Err(error) = check().await {
+            return error;
         }
     }
 }
@@ -957,5 +1005,178 @@ mod tests {
         );
         accept_task.await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn authorization_lost_skips_streaming_frames_and_wakes_on_auth_lagged_or_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1) 普通流式事件零唤醒，全部 5 类鉴权/连接生命周期事件各自毫秒级唤醒并断连。
+        for wake_method in [
+            "remote/authorizationChanged",
+            "remote/unauthorized",
+            "remote/disconnected",
+            "remote/settingsChanged",
+            "remote/channelsChanged",
+        ] {
+            let (tx, rx) = tokio::sync::broadcast::channel::<Arc<Value>>(64);
+            let checks = Arc::new(AtomicUsize::new(0));
+            let streaming_wakes = Arc::new(AtomicUsize::new(0));
+            let first_checked = Arc::new(tokio::sync::Notify::new());
+            let in_streaming_phase = Arc::new(AtomicBool::new(false));
+            let fail_now = Arc::new(AtomicBool::new(false));
+
+            let task = tokio::spawn({
+                let checks = checks.clone();
+                let streaming_wakes = streaming_wakes.clone();
+                let first_checked = first_checked.clone();
+                let in_streaming_phase = in_streaming_phase.clone();
+                let fail_now = fail_now.clone();
+                async move {
+                    authorization_lost_with_checker(rx, Duration::from_secs(60), move || {
+                        let checks = checks.clone();
+                        let streaming_wakes = streaming_wakes.clone();
+                        let first_checked = first_checked.clone();
+                        let in_streaming_phase = in_streaming_phase.clone();
+                        let fail_now = fail_now.clone();
+                        async move {
+                            let n = checks.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                first_checked.notify_one();
+                            }
+                            if in_streaming_phase.load(Ordering::SeqCst) {
+                                streaming_wakes.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if fail_now.load(Ordering::SeqCst) {
+                                Err(ApiError::new(403, "revoked"))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    })
+                    .await
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), first_checked.notified())
+                .await
+                .unwrap();
+            assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+            in_streaming_phase.store(true, Ordering::SeqCst);
+            for method in [
+                "item/updated",
+                "item/agentMessage/delta",
+                "claude/history/updated",
+                "turn/started",
+                "turn/completed",
+                "thread/status/changed",
+                "remote/sidebarChanged",
+                "remote/notification",
+            ] {
+                for seq in 0..3 {
+                    let _ = tx.send(Arc::new(json!({
+                        "method": method,
+                        "params": { "seq": seq, "text": "streaming-delta" }
+                    })));
+                }
+            }
+            // 在 fail_now 仍为 false 且远小于 60s 定时器周期的窗口内，先确认广播队列已被消费者全部取空再短暂让出调度；
+            // 若实现未过滤流式事件，此处必然累加 streaming_wakes 并在下方变红失败，彻底消除高负载调度竞态。
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while tx.len() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("后台监听任务应及时消费完普通流式帧");
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert_eq!(
+                streaming_wakes.load(Ordering::SeqCst),
+                0,
+                "普通流式帧期间绝不得唤醒 authorization.check()"
+            );
+
+            in_streaming_phase.store(false, Ordering::SeqCst);
+            fail_now.store(true, Ordering::SeqCst);
+            let _ = tx.send(Arc::new(json!({ "method": wake_method })));
+
+            let err = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("生命周期事件应立即唤醒 authorization_lost")
+                .unwrap();
+            assert_eq!(err.status_code(), 403);
+            assert_eq!(
+                checks.load(Ordering::SeqCst),
+                2,
+                "普通流式帧不得唤醒 authorization.check()（仅初始 1 次 + {wake_method} 1 次）"
+            );
+        }
+
+        // 2) RecvError::Lagged 必须立即唤醒 authorization.check()。
+        {
+            let (tx, rx) = tokio::sync::broadcast::channel::<Arc<Value>>(2);
+            for i in 0..6 {
+                let _ = tx.send(Arc::new(json!({ "method": "item/updated", "seq": i })));
+            }
+            let checks = Arc::new(AtomicUsize::new(0));
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                authorization_lost_with_checker(rx, Duration::from_secs(60), || {
+                    let checks = checks.clone();
+                    async move {
+                        if checks.fetch_add(1, Ordering::SeqCst) >= 1 {
+                            Err(ApiError::new(403, "lagged-recheck"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }),
+            )
+            .await
+            .expect("Lagged 必须立即触发授权复查");
+            assert_eq!(err.status_code(), 403);
+            assert_eq!(checks.load(Ordering::SeqCst), 2);
+        }
+
+        // 3) RecvError::Closed 立即唤醒且若首次复查仍 Ok 不得陷入 busy-spin。
+        {
+            let (tx, rx) = tokio::sync::broadcast::channel::<Arc<Value>>(4);
+            let checks = Arc::new(AtomicUsize::new(0));
+            let first_checked = Arc::new(tokio::sync::Notify::new());
+            let task = tokio::spawn({
+                let checks = checks.clone();
+                let first_checked = first_checked.clone();
+                async move {
+                    authorization_lost_with_checker(rx, Duration::from_millis(80), move || {
+                        let checks = checks.clone();
+                        let first_checked = first_checked.clone();
+                        async move {
+                            let n = checks.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                first_checked.notify_one();
+                            }
+                            if n >= 3 {
+                                Err(ApiError::new(403, "closed-then-tick"))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    })
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), first_checked.notified())
+                .await
+                .unwrap();
+            drop(tx);
+            let err = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("Closed 后应通过 interval 正常收敛且不忙等")
+                .unwrap();
+            assert_eq!(err.status_code(), 403);
+            assert_eq!(checks.load(Ordering::SeqCst), 3);
+        }
     }
 }
