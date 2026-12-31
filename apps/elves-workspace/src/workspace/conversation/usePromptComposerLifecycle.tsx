@@ -1,4 +1,4 @@
-import { Button, Icon, cn, showToast } from "@elves/ui";
+import { Button, Icon, cn, isMobileUiSurface, showToast } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
@@ -21,7 +21,6 @@ import {
   createPromptContextMenuPasteHandler,
   handleProseMirrorEditorFocus,
   handleProseMirrorInlineChipClick,
-  isTouchShortcutDevice,
   resolveComposerPromptAriaLabel,
   serializePromptDocSignature,
   validatePromptComposerSubmission,
@@ -39,7 +38,6 @@ export {
   createPromptContextMenuPasteHandler,
   handleProseMirrorEditorFocus,
   handleProseMirrorInlineChipClick,
-  isTouchShortcutDevice,
   resolveComposerPromptAriaLabel,
   serializePromptDocSignature,
 };
@@ -85,8 +83,7 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
     // 按 6072e9be6 恢复（LP-0550）：旧位置 assets/harness/features/conversation/conversation-pane.js:342-344, composer-view-model.js:622-629
     // OPT-010：侧边会话空闲占位提示按当前 sendShortcut 与触屏/Android 环境动态生成，不再写死文案。
     const shortcutLabels = formatSendShortcutLabels(props.sendShortcut);
-    const isAndroid = typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
-    base = isAndroid || isTouchShortcutDevice() ? shortcutLabels.touchSidePlaceholder : shortcutLabels.sidePlaceholder;
+    base = isMobileUiSurface() ? shortcutLabels.touchSidePlaceholder : shortcutLabels.sidePlaceholder;
   } else {
     // 用户要求（2026-12-23）：Codex、Claude、Antigravity 三个实例的默认输入占位文案统一模板，不再各写一套后缀。
     const backendLabel = backend === "claude" ? "Claude" : backend === "antigravity" ? "Antigravity" : "Codex";

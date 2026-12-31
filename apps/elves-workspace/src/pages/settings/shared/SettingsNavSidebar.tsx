@@ -139,7 +139,7 @@ export function SettingsNavSidebar({
                     active
                       ? "bg-selected text-fg"
                       : // 用户要求（2026-12-22）：设置导航项彼此紧挨、没有分界，按 DESIGN.md 第 43.1 条恢复悬停底色，标出当前指向哪一项；
-                        // 只作用于未选中且可用的项，选中项保持 bg-selected，触屏不显示（Tailwind hover 变体仅在 hover: hover 设备生效）。
+                        // 只作用于未选中且可用的项，选中项保持 bg-selected，移动端不显示（Tailwind hover 变体由 :root:not([data-ui-surface="mobile"]) 单一真源控制）。
                         "bg-transparent text-fg hover:enabled:bg-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
                     navDisabled && "cursor-not-allowed opacity-45",
                   )}

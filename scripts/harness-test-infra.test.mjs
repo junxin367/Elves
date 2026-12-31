@@ -395,6 +395,13 @@ test("harness-css-helper：合成 CSS 覆盖 @layer/@media/@supports/@container/
   assert.ok(stripped.includes("keep /* not comment */ ; ok"), "引号内 /* 不得被当成注释剥离");
   assert.ok(stripped.includes("url(data:image/svg+xml;utf8,<svg>/*raw*/</svg>)"), "未加引号 url() 内 /* 不得被误剥离");
 
+  // 阶段 3.8 复验 R1：Tailwind 转义引号类名（如 .font-\[\'Segoe_UI\'\,sans-serif\]）不得使 stripCssComments 词法失步而漏剥后续注释
+  const escapedSelectorCss = `.font-\\[\\'Segoe_UI\\'\\,sans-serif\\]{font-family:'Segoe UI',sans-serif}/* @media (hover: none) and (pointer: coarse) { .fake { opacity: 1; } } */.tail{color:red}/*$vite$:1*/`;
+  const strippedEscaped = stripCssComments(escapedSelectorCss);
+  assert.doesNotMatch(strippedEscaped, /@media\s*\(hover:\s*none\)/, "转义引号类名之后的块注释必须被完整剥离");
+  assert.doesNotMatch(strippedEscaped, /\$vite\$/i, "转义引号类名之后的末尾注释必须被完整剥离");
+  assert.ok(strippedEscaped.includes(".tail{color:red}"), "剥离注释后后续真实规则不得丢失");
+
   const sheet = parseCss(sampleCss, { source: "synthetic.css" });
 
   // ARCH-007 免疫：即使所有规则被包在 @layer 内，默认查询仍可直接命中
@@ -527,10 +534,14 @@ test("harness-css-helper：真实解析 assets/harness 入口样式表零畸形�
   const reducedRules = sheet.findRules(null, { media: "prefers-reduced-motion: reduce" });
   assert.ok(reducedRules.length > 10, `应解析出 @media (prefers-reduced-motion: reduce) 规则，实得 ${reducedRules.length}`);
 
-  // 移动端 760px 断点规则：同时覆盖传统 max-width: 760px 与 Tailwind v4 range 写法（width<=760px / not all and (width>=760px)）
-  const legacyMobileRules = sheet.findRules(null, { media: "max-width: 760px" });
+  // UI-045 移动端单一真源与 760px 断点规则：覆盖 tokens.css 的 :root[data-ui-surface="mobile"] 控件档位与 Tailwind v4 760px 布局断点
+  const mobileSurfaceDecls = sheet.getDeclarations(':root[data-ui-surface="mobile"]');
   const tailwindMobileRules = sheet.allRules.filter(rule => (rule.media || []).some(m => /760px/.test(m)));
-  assert.ok(legacyMobileRules.length >= 1, `应解析出 tokens.css max-width: 760px 规则，实得 ${legacyMobileRules.length}`);
+  assert.equal(
+    mobileSurfaceDecls.get("--control-inline-size"),
+    "32px",
+    `应解析出 tokens.css :root[data-ui-surface="mobile"] 控件档位规则，实得 ${mobileSurfaceDecls.get("--control-inline-size")}`,
+  );
   assert.ok(tailwindMobileRules.length >= 40, `应解析出全部 760px 移动端断点规则，实得 ${tailwindMobileRules.length}`);
 
   const keyframes = sheet.getKeyframes();

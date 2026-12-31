@@ -243,8 +243,8 @@ export function WorkspaceReader({
   panelPushController: externalController,
   changesCache,
   isMobile: isMobileProp,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览，仅服务端声明 workspaceHtmlPreview === true 时开启。
   allowHtmlPreview = false,
   disposeOnPageHide = DEFAULT_DISPOSE_ON_PAGE_HIDE,
@@ -298,7 +298,9 @@ export function WorkspaceReader({
   onUnlockScrollAnchor,
   className,
 }: WorkspaceReaderProps) {
-  const effectiveIsMobile = useEffectiveMobile(isMobileProp, isAndroidContainer);
+  const resolvedDesktopClient = isDesktopClient === true;
+  const resolvedAndroidContainer = isAndroidContainer === true;
+  const effectiveIsMobile = useEffectiveMobile(isMobileProp, isAndroidContainer, isDesktopClient);
   const storeActiveScopeKey = store(state => state.activeScopeKey);
   const activeScopeKey = sessionScopeKey !== undefined ? sessionScopeKey : storeActiveScopeKey;
   const preferredWidth = store(state => state.preferredWidth);
@@ -325,7 +327,7 @@ export function WorkspaceReader({
   });
 
   const openInPrefetch = useOpenInAppsPrefetch({
-    enabled: isDesktopClient && !isAndroidContainer && Boolean(onLoadOpenInApps),
+    enabled: resolvedDesktopClient && !resolvedAndroidContainer && Boolean(onLoadOpenInApps),
     onLoadOpenInApps,
     onPeekOpenInApps,
     authEpoch,
@@ -944,8 +946,8 @@ export function WorkspaceReader({
 
   const sharedDispatcherProps = {
     store,
-    isDesktopClient,
-    isAndroidContainer,
+    isDesktopClient: resolvedDesktopClient,
+    isAndroidContainer: resolvedAndroidContainer,
     connected: sideMenuConnected,
     readOnly: sideMenuReadOnly,
     allowHtmlPreview,
@@ -1078,8 +1080,8 @@ export function WorkspaceReader({
                 tabs={renderedTabBarTabs}
                 activeTabId={renderedActiveTabId}
                 tabBarScrollLeft={activeSession?.tabBarScrollLeft ?? 0}
-                isDesktopClient={isDesktopClient}
-                isAndroidContainer={isAndroidContainer}
+                isDesktopClient={resolvedDesktopClient}
+                isAndroidContainer={resolvedAndroidContainer}
                 toggleDetached={effectiveToggleDetached}
                 panelOpen={sessionOpen}
                 onPersistSideThread={sideMenuConnected && !sideMenuReadOnly ? onPersistSideThread : undefined}
@@ -1156,6 +1158,7 @@ export function WorkspaceReader({
           parentListTab={mobileParentListTab}
           backPending={mobileBackPending}
           restoreFocusTo={mobileRestoreFocusTarget}
+          isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
           collectedQuoteCount={collectedQuoteCount}
           onQuoteSelection={onQuoteSelection}
@@ -1196,8 +1199,8 @@ export function WorkspaceReader({
         store={store}
         activeScopeKey={activeScopeKey}
         activeTabId={activeTabId ?? null}
-        isDesktopClient={isDesktopClient}
-        isAndroidContainer={isAndroidContainer}
+        isDesktopClient={resolvedDesktopClient}
+        isAndroidContainer={resolvedAndroidContainer}
         allowHtmlPreview={allowHtmlPreview}
         readOnly={sideMenuReadOnly}
         openInApps={openInApps}

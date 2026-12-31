@@ -907,6 +907,78 @@ function isConfirmedRecordAllowedInTranscript(record: ConfirmedMessageRecord): b
   return record.confirmed !== false;
 }
 
+function promoteConfirmedRecordItem(item: ThreadTurnItem | undefined): ThreadTurnItem | undefined {
+  if (!item) return undefined;
+  const hasPendingSteering = Object.hasOwn(item, "pendingSteering") && item.pendingSteering !== undefined;
+  const needsPendingInputFalse = item.remotePendingInput !== false;
+  if (!hasPendingSteering && !needsPendingInputFalse) return item;
+  const { pendingSteering: _dropPendingSteering, ...rest } = item;
+  return {
+    ...rest,
+    remotePendingInput: false,
+  };
+}
+
+function hasNonEmptyArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value) && value.length > 0;
+}
+
+function readValidSentAtMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+// MUST-R2-1：互补合并原生正式身份与迟到/既有富字段，防止 SSE 裸 userMessage 先晋升后丢弃附件、引用胶囊、技能或时间戳
+function mergeConfirmedRecordItems(params: {
+  readonly existingRecord: ConfirmedMessageRecord | undefined;
+  readonly incomingRecord: ConfirmedMessageRecord;
+  readonly alreadyNativeMatched: boolean;
+}): ThreadTurnItem | undefined {
+  const { existingRecord, incomingRecord, alreadyNativeMatched } = params;
+  const existingItem = existingRecord?.item;
+  const incomingItem = incomingRecord.item;
+  const useExistingNativeAsBase = Boolean(alreadyNativeMatched && existingRecord?.nativeMatched === true && existingItem);
+  const baseItem = useExistingNativeAsBase ? existingItem : (incomingItem ?? existingItem);
+  const otherItem = useExistingNativeAsBase ? incomingItem : existingItem;
+  if (!baseItem) return undefined;
+
+  const baseRec = baseItem as Record<string, unknown>;
+  const otherRec = (otherItem ?? {}) as Record<string, unknown>;
+  const fallbackContent = hasNonEmptyArray(otherRec.content)
+    ? otherRec.content
+    : hasNonEmptyArray(incomingRecord.content)
+      ? incomingRecord.content
+      : hasNonEmptyArray(existingRecord?.content)
+        ? existingRecord.content
+        : undefined;
+  const fallbackSentAtMs = readValidSentAtMs(otherRec.sentAtMs) ?? readValidSentAtMs(incomingRecord.sentAtMs) ?? readValidSentAtMs(existingRecord?.sentAtMs);
+
+  const merged: ThreadTurnItem = {
+    ...baseItem,
+    ...(!hasNonEmptyArray(baseRec.content) && fallbackContent ? { content: fallbackContent } : {}),
+    ...(!hasNonEmptyArray(baseRec.remoteImages) && hasNonEmptyArray(otherRec.remoteImages) ? { remoteImages: otherRec.remoteImages } : {}),
+    ...(!hasNonEmptyArray(baseRec.remoteVideos) && hasNonEmptyArray(otherRec.remoteVideos) ? { remoteVideos: otherRec.remoteVideos } : {}),
+    // 对齐 sent-display.ts:387 与后端显式清空契约：仅当基底省略 fileAttachments 字段时回填旧附件，显式 [] 绝不复活脏附件
+    ...(!Object.hasOwn(baseRec, "fileAttachments") && hasNonEmptyArray(otherRec.fileAttachments) ? { fileAttachments: otherRec.fileAttachments } : {}),
+    ...(!hasNonEmptyArray(baseRec.quotedReferences) && hasNonEmptyArray(otherRec.quotedReferences)
+      ? {
+          quotedReferences: otherRec.quotedReferences,
+          quotePromptText:
+            typeof baseRec.quotePromptText === "string" && baseRec.quotePromptText
+              ? baseRec.quotePromptText
+              : typeof otherRec.quotePromptText === "string"
+                ? otherRec.quotePromptText
+                : "",
+        }
+      : typeof baseRec.quotePromptText !== "string" && typeof otherRec.quotePromptText === "string"
+        ? { quotePromptText: otherRec.quotePromptText }
+        : {}),
+    ...(!hasNonEmptyArray(baseRec.quotes) && hasNonEmptyArray(otherRec.quotes) ? { quotes: otherRec.quotes } : {}),
+    ...(!hasNonEmptyArray(baseRec.skills) && hasNonEmptyArray(otherRec.skills) ? { skills: otherRec.skills } : {}),
+    ...(readValidSentAtMs(baseRec.sentAtMs) === undefined && fallbackSentAtMs !== undefined ? { sentAtMs: fallbackSentAtMs } : {}),
+  };
+  return alreadyNativeMatched ? promoteConfirmedRecordItem(merged) : merged;
+}
+
 /**
  * 已发送消息防消失守卫：
  * 用户要求：对齐线上效果，协议规则以旧模块为准；Store 不自写对账、去重、顺序补插或 AGY-010 窗口退出规则，
@@ -992,7 +1064,9 @@ export function reconcileConfirmedMessages(
           : typeof itemSentAtMs === "number" && Number.isFinite(itemSentAtMs) && itemSentAtMs > 0
             ? itemSentAtMs
             : undefined;
-      const recordPendingSteering = record.pendingSteering === true || record.item?.pendingSteering === true;
+      // 用户要求（UI-046 / 阶段 3.8-4）：已被原生正式 userMessage 接替的记录禁止复活 pendingSteering，
+      // 防止内嵌 item.pendingSteering 残留击穿跨轮滑出守卫导致历史引导全部沉底。
+      const recordPendingSteering = record.nativeMatched === true ? false : record.pendingSteering === true || record.item?.pendingSteering === true;
       const payload = {
         threadId: targetThreadId,
         clientUserMessageId: record.clientMessageId,
@@ -1022,15 +1096,17 @@ export function reconcileConfirmedMessages(
       const initialNativeMarker = record.nativeMatched === true ? { id: record.nativeId || record.clientMessageId } : null;
       if (initialNativeMarker) entry.nativeItem = initialNativeMarker;
       if (record.item) {
+        const { pendingSteering: _dropStalePendingSteering, ...recordItemWithoutPendingSteering } = record.item;
         entry.item = {
-          ...record.item,
+          ...(recordPendingSteering ? record.item : recordItemWithoutPendingSteering),
           id: record.item.id || `remote-confirmed-input:${record.clientMessageId}`,
           type: record.item.type || "userMessage",
           clientId: record.item.clientId ?? record.clientMessageId,
           clientMessageId: record.clientMessageId,
-          remotePendingInput: record.item.remotePendingInput ?? true,
+          remotePendingInput: record.nativeMatched === true ? false : (record.item.remotePendingInput ?? true),
           remoteConfirmedInput: true,
           ...(recordPendingSteering ? { pendingSteering: true } : {}),
+          ...(!hasNonEmptyArray(record.item.content) && hasNonEmptyArray(record.content) ? { content: record.content } : {}),
           ...(recordSentAtMs !== undefined && typeof (record.item as { readonly sentAtMs?: unknown }).sentAtMs !== "number"
             ? { sentAtMs: recordSentAtMs }
             : {}),
@@ -1055,6 +1131,37 @@ export function reconcileConfirmedMessages(
       }
     }
 
+    const queuePromotedUpdate = (
+      record: ConfirmedMessageRecord,
+      entry: { readonly nativeTurnTerminal?: unknown; readonly nativeTurnSeq?: unknown },
+      nextTurnId: string | null,
+      nextNativeId: string | null,
+    ) => {
+      const nextTurnTerminal = entry.nativeTurnTerminal === true ? true : record.nativeTurnTerminal;
+      const nextTurnSeq = typeof entry.nativeTurnSeq === "number" ? entry.nativeTurnSeq : record.nativeTurnSeq;
+      const nextItem = promoteConfirmedRecordItem(record.item);
+      if (
+        record.nativeMatched !== true ||
+        nextTurnId !== (record.turnId ?? null) ||
+        nextNativeId !== (record.nativeId ?? null) ||
+        nextTurnTerminal !== record.nativeTurnTerminal ||
+        nextTurnSeq !== record.nativeTurnSeq ||
+        record.pendingSteering !== undefined ||
+        nextItem !== record.item
+      ) {
+        matchedUpdatesByClientId.set(record.clientMessageId, {
+          ...record,
+          ...(nextItem !== undefined ? { item: nextItem } : {}),
+          nativeMatched: true,
+          turnId: nextTurnId,
+          nativeId: nextNativeId,
+          pendingSteering: undefined,
+          nativeTurnTerminal: nextTurnTerminal,
+          nativeTurnSeq: nextTurnSeq,
+        });
+      }
+    };
+
     for (const { record, entry, initialNativeMarker } of trackedEntries) {
       const acceptedLiveItem = acceptedSendItem(displayedItems, record.clientMessageId) as ThreadTurnItem | null;
       const matchedPendingOnly = Boolean(acceptedLiveItem && acceptedLiveItem.pendingSteering === true);
@@ -1066,29 +1173,13 @@ export function reconcileConfirmedMessages(
         const rawNativeId =
           typeof (entry.nativeItem as { readonly id?: unknown } | null)?.id === "string" ? (entry.nativeItem as { readonly id: string }).id : null;
         const nextNativeId = rawNativeId && !rawNativeId.startsWith("remote-confirmed-input:") ? rawNativeId : (record.nativeId ?? null);
-        const nextTurnTerminal = entry.nativeTurnTerminal === true ? true : record.nativeTurnTerminal;
-        const nextTurnSeq = typeof entry.nativeTurnSeq === "number" ? entry.nativeTurnSeq : record.nativeTurnSeq;
-        const nextPendingSteering = entry.item?.pendingSteering === true ? true : undefined;
-        if (
-          record.nativeMatched !== true ||
-          nextTurnId !== (record.turnId ?? null) ||
-          nextNativeId !== (record.nativeId ?? null) ||
-          nextTurnTerminal !== record.nativeTurnTerminal ||
-          nextTurnSeq !== record.nativeTurnSeq ||
-          nextPendingSteering !== record.pendingSteering
-        ) {
-          matchedUpdatesByClientId.set(record.clientMessageId, {
-            ...record,
-            nativeMatched: true,
-            turnId: nextTurnId,
-            nativeId: nextNativeId,
-            pendingSteering: nextPendingSteering,
-            nativeTurnTerminal: nextTurnTerminal,
-            nativeTurnSeq: nextTurnSeq,
-          });
-        }
+        queuePromotedUpdate(record, entry, nextTurnId, nextNativeId);
       } else if (entry.item && displayedItemSet.has(entry.item)) {
         preservedClientMessageIds.push(record.clientMessageId);
+      } else if (record.nativeMatched === true) {
+        // 断网重连错过实时 turn/completed 后直接读到终态分页空洞摘要（itemsComplete: false）时，
+        // 虽未再次命中 turn.items，仍须回写终态元数据并清洗任何残留的 pendingSteering / 未晋升 item 标记，维护单向不可逆不变量。
+        queuePromotedUpdate(record, entry, record.turnId ?? null, record.nativeId ?? null);
       }
     }
 
@@ -2774,16 +2865,60 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             : typeof existingRecord?.confirmationOrder === "number"
               ? existingRecord.confirmationOrder
               : base.confirmedMessages.reduce((max, item) => Math.max(max, item.confirmationOrder ?? 0), 0) + 1;
+        const existingWasNativeMatched = existingRecord?.nativeMatched === true;
+        const alreadyNativeMatched = existingWasNativeMatched || record.nativeMatched === true;
+        const hasExistingRealTurn =
+          typeof existingRecord?.turnId === "string" && existingRecord.turnId.length > 0 && !existingRecord.turnId.startsWith("remote-confirmed-turn:");
+        const hasIncomingRealTurn = typeof record.turnId === "string" && record.turnId.length > 0 && !record.turnId.startsWith("remote-confirmed-turn:");
+        const resolvedTurnId =
+          existingWasNativeMatched && hasExistingRealTurn
+            ? existingRecord.turnId
+            : hasIncomingRealTurn
+              ? record.turnId
+              : (existingRecord?.turnId ?? record.turnId ?? null);
+        const hasExistingRealNativeId =
+          typeof existingRecord?.nativeId === "string" && existingRecord.nativeId.length > 0 && !existingRecord.nativeId.startsWith("remote-confirmed-input:");
+        const resolvedNativeId =
+          existingWasNativeMatched && hasExistingRealNativeId ? existingRecord.nativeId : (record.nativeId ?? existingRecord?.nativeId ?? null);
+        const resolvedTurnTerminal =
+          existingRecord?.nativeTurnTerminal === true || record.nativeTurnTerminal === true
+            ? true
+            : (record.nativeTurnTerminal ?? existingRecord?.nativeTurnTerminal);
+        const resolvedTurnSeq =
+          typeof existingRecord?.nativeTurnSeq === "number"
+            ? existingRecord.nativeTurnSeq
+            : typeof record.nativeTurnSeq === "number"
+              ? record.nativeTurnSeq
+              : undefined;
+        // MUST-4 / MUST-R2-1：互补合并原生正式身份与富字段，并维持 nativeMatched=true 后单向不可逆清除 pendingSteering
+        const resolvedItem = mergeConfirmedRecordItems({ existingRecord, incomingRecord: record, alreadyNativeMatched });
+        const resolvedContent = hasNonEmptyArray(record.content)
+          ? record.content
+          : hasNonEmptyArray(existingRecord?.content)
+            ? existingRecord.content
+            : record.content;
+        const resolvedSentAtMs = readValidSentAtMs(record.sentAtMs) ?? readValidSentAtMs(existingRecord?.sentAtMs);
         const normalized: ConfirmedMessageRecord = {
           ...(existingRecord ?? {}),
           ...record,
           clientMessageId: existingRecord?.clientMessageId || record.clientMessageId,
-          turnId: record.turnId ?? existingRecord?.turnId ?? null,
+          turnId: resolvedTurnId,
           messageId: record.messageId ?? existingRecord?.messageId ?? null,
-          nativeId: record.nativeId ?? existingRecord?.nativeId ?? null,
+          nativeId: resolvedNativeId,
           text: record.text !== undefined ? record.text : existingRecord?.text,
+          ...(resolvedContent !== undefined ? { content: resolvedContent } : {}),
+          ...(resolvedSentAtMs !== undefined ? { sentAtMs: resolvedSentAtMs } : {}),
+          ...(resolvedItem !== undefined ? { item: resolvedItem } : {}),
           confirmationOrder: nextOrder,
           confirmed: true,
+          ...(alreadyNativeMatched
+            ? {
+                nativeMatched: true,
+                pendingSteering: undefined,
+                ...(resolvedTurnTerminal !== undefined ? { nativeTurnTerminal: resolvedTurnTerminal } : {}),
+                ...(resolvedTurnSeq !== undefined ? { nativeTurnSeq: resolvedTurnSeq } : {}),
+              }
+            : {}),
         };
 
         if (index >= 0) {
@@ -2844,7 +2979,8 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!existing || existing.confirmedMessages.length === 0) return returnedIds;
         const remaining = existing.confirmedMessages.filter(record => {
           if (record.threadId && record.threadId !== threadId) return true;
-          const isUnpromoted = record.pendingSteering === true || record.item?.pendingSteering === true || record.nativeMatched !== true;
+          // MUST-4：已原生晋升（nativeMatched=true）的正式记录单向不可逆，绝不得被迟到退回排队信号误删
+          const isUnpromoted = record.nativeMatched !== true;
           if (!isUnpromoted) return true;
           return !collectConfirmedRecordIdentities(record).some(id => returnedIdSet.has(id));
         });

@@ -53,8 +53,10 @@ export interface ApprovalDockProps {
   readonly onSubmitElicitation?: (payload: ElicitationSubmissionPayload) => void;
   /** 按 6072e9be6 恢复（LP-0235）：阻塞审批未知态「核对状态」回调，缺省时复用主会话 reloadThread */
   readonly onCheckBlockingStatus?: () => void | Promise<void>;
-  /** 允许调用方在测试或移动端容器内显式覆写窄屏判定（默认监听 <= 760px） */
+  /** 允许调用方在测试或移动端容器内显式覆写窄屏判定（默认委托 deviceSurface.ts 单一真源） */
   readonly isMobileViewport?: boolean;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
   readonly readOnly?: boolean;
   readonly backendOnline?: boolean;
   readonly className?: string;
@@ -745,12 +747,14 @@ export function ApprovalDock({
   onSubmitElicitation,
   onCheckBlockingStatus,
   isMobileViewport,
+  isDesktopClient,
+  isAndroidContainer,
   readOnly = false,
   backendOnline = true,
   className,
 }: ApprovalDockProps) {
   const reducedMotion = useThemeStore(state => state.reducedMotion);
-  const isMobile = useIsMobileViewport(isMobileViewport);
+  const isMobile = useIsMobileViewport(isMobileViewport, { isDesktopClient, isAndroidContainer });
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
   const [questionProgressMap, setQuestionProgressMap] = useState<Readonly<Record<string, { answered: number; total: number }>>>({});
 

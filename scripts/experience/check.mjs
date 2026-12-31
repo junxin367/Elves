@@ -36,6 +36,8 @@ import { runE27 } from "./scenarios/e27.mjs";
 import { runE28 } from "./scenarios/e28.mjs";
 import { runE29 } from "./scenarios/e29.mjs";
 import { runE32 } from "./scenarios/e32.mjs";
+import { runE34 } from "./scenarios/e34.mjs";
+import { runE35 } from "./scenarios/e35.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -85,6 +87,8 @@ const KNOWN_ONLY_IDS = new Set([
   "E28",
   "E29",
   "E32",
+  "E34",
+  "E35",
 ]);
 
 function parseArgs(argv) {
@@ -711,6 +715,22 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       weight: 42,
       expectedItems: [{ id: "E29", target: "code-wrap", device: "电脑", rerunCmd: "npm run experience:check -- --only E29" }],
       run: () => runE29({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E34")) {
+    // 阶段 3.8（UI-045）：粗指针无悬停主机下桌面客户端/宽屏 PC 网页隔离与 390×844 手机回退检查
+    tasks.push({
+      weight: 48,
+      expectedItems: [{ id: "E34", target: "coarse-surface-isolation", device: "电脑", rerunCmd: "npm run experience:check -- --only E34" }],
+      run: () => runE34({ assetRoot, limits }),
+    });
+  }
+  if (want("E35")) {
+    // 阶段 3.8（UI-046）：中间引导完结后跨轮滑出、单轮 >40 步截断重读、驱逐切回与跳转回尾零沉底检查
+    tasks.push({
+      weight: 46,
+      expectedItems: [{ id: "E35", target: "codex-steer-pagination", device: "电脑", rerunCmd: "npm run experience:check -- --only E35" }],
+      run: () => runE35({ assetRoot, limits }),
     });
   }
 

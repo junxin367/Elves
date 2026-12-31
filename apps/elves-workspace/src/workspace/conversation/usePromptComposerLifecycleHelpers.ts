@@ -67,11 +67,6 @@ export function serializePromptDocSignature(snapshot: PromptEditorDocSnapshot): 
   return `${snapshot.text}\u001D${snapshot.hasGoal ? "1" : "0"}\u001D${snapshot.scheduledAtMs ?? ""}\u001D${snapshot.hasCompact ? "1" : "0"}\u001D${skillsSig}\u001D${filesSig}\u001D${quotesSig}`;
 }
 
-export function isTouchShortcutDevice(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
-}
-
 // 用户要求（2026-12-08）：侧边会话排队消息效果、拖拽/键盘排序、按钮/更多菜单及排队编辑全部对齐主会话逻辑，
 // 并按主/侧边会话区分输入框无障碍标签与动态快捷键占位文案（LP-0550 按 6072e9be6 恢复：旧位置 assets/harness/features/conversation/conversation-pane.js:331,341-344）。
 export function resolveComposerPromptAriaLabel(isSidePane = false): string {

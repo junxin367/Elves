@@ -5,6 +5,8 @@
  * 以及视口四边防溢出自动翻转定位计算。
  */
 
+import { readCurrentDeviceSurface, type UiSurface } from "../lib/deviceSurface";
+
 export const CONTEXT_MENU_MIN_WIDTH = 176;
 // 用户选定右键/复制菜单方案 B：紧凑上下文菜单（图片复制、纯文本复制等）按内容自适应下限 112px，消除 4 字文案右侧空白。
 export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
@@ -77,23 +79,28 @@ export interface NativeTouchMenuCheck {
   isAndroidContainer?: boolean;
   pointerType?: string | null;
   isDesktopClient?: boolean;
+  uiSurface?: UiSurface;
+  /** @deprecated UI-045：保留可选签名仅作向后兼容，静态粗指针不再吞掉桌面鼠标右键。 */
   coarseNoHover?: boolean;
 }
 
 /**
  * 手机 / Android / 触屏环境退让给系统原生长按选字与复制粘贴气泡，避免干扰移动端原生文本选择。
- * 对齐 assets/harness/ui/text-context-menu.js 中 isTouchOnlyContext 的优先级判定。
+ * 用户要求（UI-045）：仅当统一表面为 mobile 或实时事件 pointerType === "touch" 时退让；
+ * desktop 表面且非 touch 指针恒不退让（不因静态 coarseNoHover 吞掉桌面鼠标右键）。
  */
-export function shouldYieldToNativeTouchMenu({
-  isAndroidContainer = false,
-  pointerType = null,
-  isDesktopClient = false,
-  coarseNoHover = false,
-}: NativeTouchMenuCheck = {}): boolean {
-  if (isAndroidContainer) return true;
+export function shouldYieldToNativeTouchMenu({ isAndroidContainer, pointerType = null, isDesktopClient, uiSurface }: NativeTouchMenuCheck = {}): boolean {
+  if (isAndroidContainer === true) return true;
   if (pointerType === "touch") return true;
-  if (isDesktopClient) return false;
-  return Boolean(coarseNoHover);
+  if (uiSurface === "mobile") return true;
+  if (uiSurface === "desktop") return false;
+  const resolved = readCurrentDeviceSurface({
+    ...(typeof isDesktopClient === "boolean" ? { isDesktopClient } : {}),
+    ...(typeof isAndroidContainer === "boolean" ? { isAndroidContainer } : {}),
+  });
+  if (resolved.isAndroidContainer) return true;
+  if (isDesktopClient === true) return false;
+  return resolved.uiSurface === "mobile";
 }
 
 export interface ContextMenuPositionParams {

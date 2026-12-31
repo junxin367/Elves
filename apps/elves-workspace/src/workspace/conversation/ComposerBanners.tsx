@@ -1,4 +1,4 @@
-import { Button, ConfirmDialog, Icon, Select, type SelectOption, cn } from "@elves/ui";
+import { Button, ConfirmDialog, Icon, Select, type SelectOption, cn, isDesktopUiSurface } from "@elves/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildWorkspaceProjectOptions } from "../../protocol/composer/creation-state";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
@@ -60,14 +60,9 @@ export interface NewChatProjectOption {
   readonly synthetic?: boolean;
 }
 
-// 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。（LP-0467 按 6072e9be6 恢复）
+// 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与移动端继续聚焦选项。（UI-045 单一真源收口）
 export function shouldFocusProjectSearchOnOpen(): boolean {
-  const isAndroid =
-    typeof globalThis !== "undefined" && typeof (globalThis as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage === "function";
-  if (isAndroid) return false;
-  if (isElvesClient()) return true;
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  return isDesktopUiSurface({ isDesktopClient: isElvesClient() });
 }
 
 // 按 6072e9be6 恢复（LP-0490）：旧位置 assets/harness/features/composer/creation-state.js:31-63

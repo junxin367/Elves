@@ -643,7 +643,7 @@ export function MessageRowContentLayers({
         <div
           data-role="pending-steering-indicator"
           role="status"
-          className="mt-1 flex min-h-[32px] w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none max-[760px]:min-h-[38px] [@media(hover:none)]:min-h-[38px] [@media(pointer:coarse)]:min-h-[38px]"
+          className="mt-1 flex min-h-[32px] w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none surface-mobile:min-h-[38px]"
         >
           <Spinner size={13} data-icon="sessionActive" />
           <span>正在思考…</span>

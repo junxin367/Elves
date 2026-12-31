@@ -707,8 +707,8 @@ export function ContextMenu({
   onOpenChange,
   onSelect,
   children,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   ariaLabel = "上下文菜单",
   width,
   minWidth = CONTEXT_MENU_MIN_WIDTH,
@@ -1241,10 +1241,9 @@ export function ContextMenu({
 
   const handleTriggerContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (disabled || event.defaultPrevented) return;
-    const coarseNoHover = typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
     const pointerType = (event.nativeEvent as unknown as { pointerType?: string }).pointerType ?? null;
-    // 手机 / Android / 触屏环境退让给系统原生长按选字与复制粘贴气泡
-    if (shouldYieldToNativeTouchMenu({ isAndroidContainer, pointerType, isDesktopClient, coarseNoHover })) return;
+    // 手机 / Android / 触屏环境退让给系统原生长按选字与复制粘贴气泡（UI-045：按单一真源 uiSurface 与实时 pointerType 判定）
+    if (shouldYieldToNativeTouchMenu({ isAndroidContainer, pointerType, isDesktopClient })) return;
 
     event.preventDefault();
     const isKeyboard = isKeyboardContextMenuTrigger(event);

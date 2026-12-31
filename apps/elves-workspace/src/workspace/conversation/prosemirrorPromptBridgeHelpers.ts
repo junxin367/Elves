@@ -1,3 +1,4 @@
+import { isDesktopUiSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import type { PromptEditorHandle } from "./PromptComposer";
 import type { MountedProseMirrorRuntime, PromptFileMentionHostContext, PromptInputMetaRecord, ProseMirrorPromptController } from "./prosemirrorPromptHelpers";
 
@@ -28,20 +29,27 @@ export function notifyPromptEndFocusSync(): void {
 export interface AutoFocusEnvOptions {
   readonly isAndroidContainer?: boolean;
   readonly isDesktopClient?: boolean;
+  readonly viewportWidth?: number | null;
+  readonly userAgent?: string;
+  readonly userAgentDataMobile?: boolean | null;
   readonly matchMedia?: ((query: string) => { readonly matches: boolean } | null | undefined) | null;
 }
 
 /**
  * 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；
- * 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；
+ * 遵循项目跨端焦点规范（UI-045 单一真源收口）：PC 端（Elves 客户端与宽屏 PC 网页）自动聚焦，Android App 与移动端表面不因空输入框自动唤起软键盘；
  * 右侧同文档侧边会话面板拥有独立的编辑器实例与焦点调度，此处只控制主会话编辑区。（LP-0575 按 6072e9be6 恢复）
  */
 export function shouldAutoFocusEmptyPrompt(options: AutoFocusEnvOptions = {}): boolean {
   if (options.isAndroidContainer === true) return false;
   if (options.isDesktopClient === true) return true;
-  const mm = options.matchMedia !== undefined ? options.matchMedia : typeof matchMedia === "function" ? matchMedia : null;
-  if (typeof mm !== "function") return true;
-  return !mm("(hover: none) and (pointer: coarse)")?.matches;
+  return isDesktopUiSurface({
+    isAndroidContainer: options.isAndroidContainer,
+    isDesktopClient: options.isDesktopClient,
+    ...(options.viewportWidth !== undefined ? { viewportWidth: options.viewportWidth } : {}),
+    ...(options.userAgent !== undefined ? { userAgent: options.userAgent } : {}),
+    ...(options.userAgentDataMobile !== undefined ? { userAgentDataMobile: options.userAgentDataMobile } : {}),
+  });
 }
 
 export function canAutoFocusPrompt(
@@ -252,6 +260,9 @@ export function createPromptEndFocusController(
         allowEmpty: true,
         isAndroidContainer: params.isAndroidContainer,
         isDesktopClient: params.isDesktopClient,
+        viewportWidth: params.viewportWidth,
+        userAgent: params.userAgent,
+        userAgentDataMobile: params.userAgentDataMobile,
         matchMedia: params.matchMedia,
       })
     ) {
@@ -277,6 +288,9 @@ export function createPromptEndFocusController(
         allowEmpty: true,
         isAndroidContainer: params.isAndroidContainer,
         isDesktopClient: params.isDesktopClient,
+        viewportWidth: params.viewportWidth,
+        userAgent: params.userAgent,
+        userAgentDataMobile: params.userAgentDataMobile,
         matchMedia: params.matchMedia,
       })
     ) {

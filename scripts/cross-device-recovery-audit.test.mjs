@@ -1857,21 +1857,25 @@ test("LP-0467：项目搜索聚焦按平台分支判定、清除项目归焦、�
     globalThis.window = { ElvesAndroid: globalThis.ElvesAndroid, matchMedia: () => ({ matches: true }) };
     assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), false, "Android 容器必须禁止项目选择器自动聚焦搜索框");
 
-    // 2) 纯触屏手机网页禁止自动聚焦搜索框
+    // 2) 移动 OS 网页与窄屏手机网页禁止自动聚焦搜索框（UI-045 单一真源）
     delete globalThis.ElvesAndroid;
     delete globalThis.__ELVES_CLIENT__;
-    globalThis.window = { matchMedia: () => ({ matches: false }) };
-    assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), false, "纯触屏手机必须禁止项目选择器自动聚焦搜索框");
+    globalThis.window = {
+      innerWidth: 390,
+      navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile" },
+      matchMedia: () => ({ matches: false }),
+    };
+    assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), false, "移动端网页必须禁止项目选择器自动聚焦搜索框");
 
-    // 3) Elves Windows 客户端允许自动聚焦搜索框
+    // 3) Elves Windows 客户端允许自动聚焦搜索框（即使主机上报粗指针）
     globalThis.__ELVES_CLIENT__ = { open: noop };
-    globalThis.window = { matchMedia: () => ({ matches: false }) };
+    globalThis.window = { innerWidth: 1440, matchMedia: () => ({ matches: true }) };
     assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), true, "Elves 本机客户端必须允许项目选择器自动聚焦搜索框");
 
-    // 4) 桌面细指针浏览器允许自动聚焦搜索框
+    // 4) 宽屏桌面浏览器允许自动聚焦搜索框（即使主机上报粗指针）
     delete globalThis.__ELVES_CLIENT__;
-    globalThis.window = { matchMedia: query => ({ matches: query === "(hover: hover) and (pointer: fine)" }) };
-    assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), true, "桌面细指针浏览器必须允许项目选择器自动聚焦搜索框");
+    globalThis.window = { innerWidth: 1440, navigator: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, matchMedia: () => ({ matches: true }) };
+    assert.equal(bannersMod.shouldFocusProjectSearchOnOpen(), true, "宽屏桌面浏览器必须允许项目选择器自动聚焦搜索框");
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;

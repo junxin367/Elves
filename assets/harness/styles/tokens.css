@@ -204,10 +204,10 @@
       --settings-frame-bg: var(--composer-hover);
     }
 
-    @media (hover: hover) and (pointer: fine) {
-      html.theme-transition :is(.appearance-screen, [data-testid="settings-page"]) :is(.select-trigger, button[aria-haspopup="listbox"]):hover:not(:disabled) {
-        --settings-frame-bg: var(--composer-hover);
-      }
+    html.theme-transition:not([data-ui-surface="mobile"])
+      :is(.appearance-screen, [data-testid="settings-page"])
+      :is(.select-trigger, button[aria-haspopup="listbox"]):hover:not(:disabled) {
+      --settings-frame-bg: var(--composer-hover);
     }
 
     html.theme-transition .appearance-screen,
@@ -492,12 +492,11 @@
     --file-mention-text: #5eead4;
   }
 
-  @media (hover: none), (pointer: coarse), (max-width: 760px) {
-    :root {
-      --control-inline-size: 32px;
-      --control-toolbar-size: 36px;
-      --control-menu-height: 44px;
-    }
+  /* 用户要求（UI-045）：移动端大号控件档位由单一真源 data-ui-surface="mobile" 驱动，桌面端（含粗指针与窄窗）保持紧凑桌面档。 */
+  :root[data-ui-surface="mobile"] {
+    --control-inline-size: 32px;
+    --control-toolbar-size: 36px;
+    --control-menu-height: 44px;
   }
 
   body {

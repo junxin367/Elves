@@ -1,0 +1,105 @@
+# 全站宿主平台与交互表面形态单一真源（UI-045 / 阶段 3.8），唯一实现位于 packages/elves-ui/src/lib/deviceSurface.ts。
+# 同步锁定 7 个公开函数禁重定义/重导出，并禁止业务 JS/TS/TSX 手写裸 hover/pointer 媒体查询字面量。
+id: js-lock-ui-device-surface
+language: JavaScript
+severity: error
+message: 宿主平台与表面形态判定已收敛至唯一实现（packages/elves-ui/src/lib/deviceSurface.ts），不得重定义、重导出或手写裸 hover/pointer 媒体查询。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  严禁在业务模块直接消费 `(hover: none)`、`(hover: hover)`、`(pointer: coarse)` 或 `(pointer: fine)`，
+  请统一导入 `@elves/ui` 的 deviceSurface 单一真源或使用 Tailwind `surface-mobile:*` / `surface-desktop:*` 变体。
+files:
+  - "assets/harness/**/*.js"
+  - "apps/elves/web/**/*.js"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/deviceSurface.ts"
+rule:
+  any:
+    - matches: js-function-definition
+      has:
+        field: name
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+    - kind: string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"
+    - kind: template_string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"
+---
+id: ts-lock-ui-device-surface
+language: TypeScript
+severity: error
+message: 宿主平台与表面形态判定已收敛至唯一实现（packages/elves-ui/src/lib/deviceSurface.ts），不得在 TypeScript 模块重定义、重导出或手写裸 hover/pointer 媒体查询。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  严禁在业务模块直接消费 `(hover: none)`、`(hover: hover)`、`(pointer: coarse)` 或 `(pointer: fine)`，
+  请统一导入 `@elves/ui` 的 deviceSurface 单一真源或使用 Tailwind `surface-mobile:*` / `surface-desktop:*` 变体。
+files:
+  - "apps/elves-workspace/src/**/*.ts"
+  - "packages/elves-ui/src/**/*.ts"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/deviceSurface.ts"
+rule:
+  any:
+    - matches: ts-function-definition
+      has:
+        field: name
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+    - kind: string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"
+    - kind: template_string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"
+---
+id: tsx-lock-ui-device-surface
+language: Tsx
+severity: error
+message: 宿主平台与表面形态判定已收敛至唯一实现（packages/elves-ui/src/lib/deviceSurface.ts），不得在 Tsx 模块重定义、重导出或手写裸 hover/pointer 媒体查询。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  严禁在业务模块直接消费 `(hover: none)`、`(hover: hover)`、`(pointer: coarse)` 或 `(pointer: fine)`，
+  请统一导入 `@elves/ui` 的 deviceSurface 单一真源或使用 Tailwind `surface-mobile:*` / `surface-desktop:*` 变体。
+files:
+  - "apps/elves-workspace/src/**/*.tsx"
+  - "packages/elves-ui/src/**/*.tsx"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "packages/elves-ui/src/lib/deviceSurface.ts"
+rule:
+  any:
+    - matches: tsx-function-definition
+      has:
+        field: name
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(resolveDeviceSurfaceSnapshot|readCurrentDeviceSurface|syncRootDeviceSurface|subscribeDeviceSurface|useDeviceSurface|isMobileUiSurface|isDesktopUiSurface)$
+      not:
+        any:
+          - regex: "^type\\s"
+          - inside:
+              stopBy: end
+              kind: export_statement
+              regex: "^export\\s+type\\b"
+    - kind: string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"
+    - kind: template_string
+      regex: "(?i)(?:(?:any-)?(?:hover[\\s_]*:[\\s_]*(?:none|hover)|pointer[\\s_]*:[\\s_]*(?:coarse|fine))|\\([\\s_]*(?:any-)?(?:hover|pointer)[\\s_]*\\))"

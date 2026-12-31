@@ -1,0 +1,55 @@
+id: js-lock-ui-device-surface
+valid:
+  - 'import { readCurrentDeviceSurface, isMobileUiSurface } from "./canonical";'
+  - 'const mobile = isMobileUiSurface();'
+  - 'const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;'
+  - 'const narrow = window.matchMedia("(max-width: 760px)").matches;'
+  - 'function syncInitialBootDeviceSurface() { return true; }'
+invalid:
+  - 'function resolveDeviceSurfaceSnapshot(v) { return v; }'
+  - 'export { readCurrentDeviceSurface } from "./other.js";'
+  - 'export { alias as isMobileUiSurface };'
+  - 'const coarse = window.matchMedia("(hover: none) and (pointer: coarse)").matches;'
+  - 'const fine = window.matchMedia("(hover: hover) and (pointer: fine)").matches;'
+  - 'const upper = window.matchMedia("(HOVER: NONE) AND (ANY-POINTER: COARSE)").matches;'
+  - 'const boolHover = window.matchMedia("(hover)").matches;'
+  - 'const tpl = `(max-width: 760px), (pointer: coarse)`;'
+---
+id: ts-lock-ui-device-surface
+valid:
+  - 'import { resolveDeviceSurfaceSnapshot, isDesktopUiSurface, useDeviceSurface } from "@elves/ui";'
+  - 'export * from "./lib/deviceSurface";'
+  - 'export type { DeviceSurfaceSnapshot } from "./lib/deviceSurface";'
+  - 'export { type UiSurface } from "./lib/deviceSurface";'
+  - 'const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;'
+  - 'const narrow = window.matchMedia("(max-width: 760px)").matches;'
+invalid:
+  - 'export function resolveDeviceSurfaceSnapshot(v: unknown): unknown { return v; }'
+  - 'const isDesktopUiSurface = () => true;'
+  - 'export { useDeviceSurface } from "./other";'
+  - 'export { alias as syncRootDeviceSurface };'
+  - 'export function subscribeDeviceSurface(fn: () => void) { return fn; }'
+  - 'const mq = window.matchMedia("(hover: none) and (pointer: coarse)");'
+  - 'const mqFine = window.matchMedia("(hover: hover) and (pointer: fine)");'
+  - 'const mqAny = window.matchMedia("(ANY-HOVER: NONE)");'
+  - 'const mqBool = window.matchMedia("(any-pointer)");'
+  - 'const media = `(max-width: ${760}px), (pointer: coarse)`;'
+---
+id: tsx-lock-ui-device-surface
+valid:
+  - 'import { useDeviceSurface } from "@elves/ui";'
+  - 'export function Demo() { const s = useDeviceSurface(); return <div className="surface-mobile:opacity-100 surface-desktop:hover:text-fg">{s.uiSurface}</div>; }'
+  - 'export type { UiSurface } from "./types";'
+invalid:
+  - 'export function isMobileUiSurface() { return true; }'
+  - 'export const useDeviceSurface = () => ({});'
+  - 'export { isMobileUiSurface } from "./other";'
+  - 'export { alias as isDesktopUiSurface };'
+  - 'export function BadHover() { return <div className="[@media(hover:none)]:opacity-100" />; }'
+  - 'export function BadPointer() { return <div className="[@media(pointer:coarse)]:w-8" />; }'
+  - 'const bad = window.matchMedia("(hover: hover) and (pointer: fine)").matches;'
+  - 'const badUpper = window.matchMedia("(POINTER: COARSE)").matches;'
+  - 'export function BadBoolHover() { return <div className="[@media(hover)]:opacity-100" />; }'
+  - 'export function BadTwUnderscoreHover() { return <div className="[@media(hover:_none)]:opacity-100" />; }'
+  - 'export function BadTwUnderscorePointer() { return <div className="[@media(pointer:_coarse)]:w-8" />; }'
+  - 'export function BadTwUnderscoreBool() { return <div className="[@media(_hover_)]:opacity-100" />; }'

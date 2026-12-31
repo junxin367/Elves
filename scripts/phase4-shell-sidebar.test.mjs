@@ -281,11 +281,12 @@ test("移动端底部双按钮导航切换规则：桌面端永不切换，Andro
   assert.equal(shouldUseMobileBottomNav("android", { viewportWidth: 1440, isCoarseNoHover: false }), true);
   assert.equal(shouldUseMobileBottomNav("android", { viewportWidth: 390, isCoarseNoHover: true }), true);
 
-  // Web / PWA 响应式断点：<= 760px 或无悬停粗指针切入移动端底栏
+  // Web / PWA 响应式断点（UI-045 单一真源）：桌面 OS 宽屏粗指针保持桌面主导航，仅 <= 760px 或移动 OS（含横屏）切入移动端底栏
   for (const webPlatform of ["web", "pwa"]) {
     assert.equal(shouldUseMobileBottomNav(webPlatform, { viewportWidth: 760, isCoarseNoHover: false }), true);
     assert.equal(shouldUseMobileBottomNav(webPlatform, { viewportWidth: 761, isCoarseNoHover: false }), false);
-    assert.equal(shouldUseMobileBottomNav(webPlatform, { viewportWidth: 1024, isCoarseNoHover: true }), true);
+    assert.equal(shouldUseMobileBottomNav(webPlatform, { viewportWidth: 1024, isCoarseNoHover: true }), false);
+    assert.equal(shouldUseMobileBottomNav(webPlatform, { viewportWidth: 1024, isMobileOs: true }), true);
   }
 });
 
@@ -10185,13 +10186,16 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
           mockSelState.text = "";
         },
       });
-      for (const mode of ["android", "touch-web"]) {
+      for (const mode of ["android", "mobile-web"]) {
         delete windowMock.ElvesAndroid;
         delete windowMock.matchMedia;
+        delete windowMock.navigator;
+        delete windowMock.innerWidth;
         if (mode === "android") {
           windowMock.ElvesAndroid = { postMessage() {} };
         } else {
-          windowMock.matchMedia = q => ({ matches: String(q).includes("pointer: coarse") });
+          windowMock.navigator = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile" };
+          windowMock.innerWidth = 390;
         }
         prompt.focusCalls = 0;
         mockSelState = { rangeCount: 1, isCollapsed: true, text: "", removeCalls: 0 };
@@ -10216,6 +10220,8 @@ test("[LP-0143] 切回前台经 page-lifecycle 与 pane-registry 恢复编辑框
       }
       delete windowMock.ElvesAndroid;
       delete windowMock.matchMedia;
+      delete windowMock.navigator;
+      delete windowMock.innerWidth;
       delete windowMock.getSelection;
 
       // 5) 搬运 C2-0901（10-workspace-metrics-prosemirror.case.mjs:3799）：编辑器被动刷新保留手动滚动位置，仅实际末尾输入跟随底部

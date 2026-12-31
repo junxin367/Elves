@@ -54,8 +54,8 @@ export interface MessageRowProps {
   readonly anyHistoryLoading?: boolean;
   readonly isLoadingOlder?: boolean;
   readonly loadingTurnId?: string;
-  readonly isDesktopClient: boolean;
-  readonly isAndroidContainer: boolean;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
   readonly isHighlighted: boolean;
   readonly isEditing: boolean;
   readonly editingSubmitting: boolean;
@@ -407,8 +407,8 @@ export function buildMessageRowProps({
     forkHistorySupported: props.forkHistorySupported,
     onNotice: props.onQuoteNotice,
     onLoadOlderTurnItems: onLoadOlderTurnItems ?? props.onLoadOlderTurnItems,
-    isDesktopClient: props.isDesktopClient === true,
-    isAndroidContainer: props.isAndroidContainer === true,
+    isDesktopClient: props.isDesktopClient,
+    isAndroidContainer: props.isAndroidContainer,
     isHighlighted: interactions.highlightedMessageId === item.id,
     isEditing: props.editingMessageId === item.id,
     editingSubmitting: Boolean(props.editingSubmitting),

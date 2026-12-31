@@ -1,4 +1,4 @@
-import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, showToast } from "@elves/ui";
+import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, showToast, useDeviceSurface } from "@elves/ui";
 import { type ClipboardHtml, copyRichContent, copyText } from "@elves/ui/lib/clipboard";
 import { type AnimationEvent, type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../engines/diff/diffQuoteSelection";
@@ -30,12 +30,10 @@ import {
 import {
   ConnectionStateButton,
   InstanceBackendIcon,
-  MOBILE_NAV_BREAKPOINT_PX,
   MainNavigation,
   RelatedSessionHeaderExtras,
   WorkspaceOpenInControl,
   WorkspaceSidebar,
-  getMainNavigationPlan,
   resolveSafeNavRoute,
   useShellGlobalInput,
   type MainNavRouteId,
@@ -550,51 +548,23 @@ export function resolveWorkspaceSideMenuRenderState(params: {
 }
 
 /**
- * 响应式壳层模式检测（严格解耦移动端底部导航与窄窗侧栏抽屉）：
- * - `useMobileBottomNav`：仅非桌面端在 <= 760px / Android / 粗指针无悬停时隐藏 52px 左主导航并在侧栏底栏渲染设置/退出；
- * - `useSidebarDrawer`：所有平台（含 desktop 窄窗 <= 760px）均切入侧栏抽屉模式，防止 390px 桌面正文被挤成窄竖条。
+ * 响应式壳层模式检测（UI-045 单一真源收口，严格解耦移动端底部导航与窄窗侧栏抽屉）：
+ * - `useMobileBottomNav`：仅非桌面端在 Android / 移动 OS 网页 / 桌面网页 <= 760px 时隐藏 52px 左主导航并在侧栏底栏渲染设置/退出；
+ * - `useSidebarDrawer`：所有平台（含 desktop 窄窗 <= 760px）均切入侧栏抽屉模式，防止窄窗桌面正文被挤成窄竖条。
  */
 function useWorkspaceResponsiveModes(navigation: WorkspaceAppProps["navigation"]): WorkspaceResponsiveModes {
   const autoSwitch = navigation.autoSwitchMobile !== false;
-  // 桌面端同样需要观测 <= 760px 视口断点以触发侧栏抽屉模式，绝不能因 platform === "desktop" 跳过监听。
-  const shouldWatch = autoSwitch && navigation.viewportWidth === undefined;
-  const [mediaState, setMediaState] = useState<{ viewportWidth: number | undefined; isCoarseNoHover: boolean }>(() => {
-    if (!shouldWatch || typeof window === "undefined") {
-      return { viewportWidth: undefined, isCoarseNoHover: false };
-    }
-    const coarse = window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
-    return { viewportWidth: window.innerWidth, isCoarseNoHover: coarse };
+  const surface = useDeviceSurface({
+    isDesktopClient: navigation.platform === "desktop",
+    isAndroidContainer: navigation.platform === "android",
+    viewportWidth: navigation.viewportWidth,
+    ...(typeof navigation.isMobileOs === "boolean" ? { userAgentDataMobile: navigation.isMobileOs } : {}),
   });
-
-  useEffect(() => {
-    if (!shouldWatch || typeof window === "undefined") return;
-    const media = window.matchMedia?.(`(max-width: ${MOBILE_NAV_BREAKPOINT_PX}px), (hover: none) and (pointer: coarse)`);
-    const coarseMedia = window.matchMedia?.("(hover: none) and (pointer: coarse)");
-    const sync = () => {
-      setMediaState({
-        viewportWidth: window.innerWidth,
-        isCoarseNoHover: coarseMedia?.matches === true,
-      });
-    };
-    sync();
-    media?.addEventListener?.("change", sync);
-    window.addEventListener("resize", sync, { passive: true });
-    return () => {
-      media?.removeEventListener?.("change", sync);
-      window.removeEventListener("resize", sync);
-    };
-  }, [shouldWatch]);
 
   if (!autoSwitch) return { useMobileBottomNav: false, useSidebarDrawer: false };
-  const plan = getMainNavigationPlan(navigation.platform, {
-    desktopRemoteAccess: navigation.desktopRemoteAccess,
-    isSessionWindow: navigation.isSessionWindow,
-    viewportWidth: navigation.viewportWidth ?? mediaState.viewportWidth,
-    isCoarseNoHover: navigation.isCoarseNoHover ?? mediaState.isCoarseNoHover,
-  });
   return {
-    useMobileBottomNav: plan.useMobileBottomNav,
-    useSidebarDrawer: plan.useSidebarDrawer,
+    useMobileBottomNav: surface.useMobileBottomNav,
+    useSidebarDrawer: surface.useSidebarDrawer,
   };
 }
 

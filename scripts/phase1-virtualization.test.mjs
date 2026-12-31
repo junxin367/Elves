@@ -838,8 +838,8 @@ test("UIP-0092 / UIP-0093 回归：项目视图每组 5 条分页（project-load
   );
   assert.match(
     sidebarListSource,
-    /data-row-kind="project-load-more"[\s\S]*?data-project-expand-more=\{item\.projectId\}[\s\S]*?max-\[760px\]:min-h-\[40px\] \[@media\(hover:none\)\]:min-h-\[40px\]/,
-    "项目查看更多须保留独立行类与手机 40px 触控高度",
+    /data-row-kind="project-load-more"[\s\S]*?data-project-expand-more=\{item\.projectId\}[\s\S]*?surface-mobile:min-h-\[40px\]/,
+    "项目查看更多须保留独立行类与移动端 40px 触控高度（UI-045 surface-mobile 单一真源）",
   );
 });
 

@@ -824,7 +824,7 @@ export function VirtualizedSidebarList({
                   onFocus={() => setFocusedKey(item.key)}
                   onClick={() => onExpandProjectLimit?.(item.projectId, item.totalCount)}
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
-                  className="load-more project-load-more elves-focus-ring m-0 block w-full cursor-pointer select-none [-webkit-user-select:none] rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1 pr-2 pl-8 text-left text-[0.85714rem] font-normal leading-normal text-muted max-[760px]:min-h-[40px] [@media(hover:none)]:min-h-[40px]"
+                  className="load-more project-load-more elves-focus-ring m-0 block w-full cursor-pointer select-none [-webkit-user-select:none] rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1 pr-2 pl-8 text-left text-[0.85714rem] font-normal leading-normal text-muted surface-mobile:min-h-[40px]"
                 >
                   查看更多
                 </button>

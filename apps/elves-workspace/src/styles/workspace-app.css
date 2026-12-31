@@ -427,11 +427,9 @@
   padding-bottom: 20px;
 }
 
-@media (hover: none), (pointer: coarse), (max-width: 760px) {
-  [data-role="compaction-row"][data-compaction-pad-top="action-bar"],
-  [data-role="transcript-event-row"][data-compaction-pad-top="action-bar"] {
-    padding-top: 8px;
-  }
+:root[data-ui-surface="mobile"] [data-role="compaction-row"][data-compaction-pad-top="action-bar"],
+:root[data-ui-surface="mobile"] [data-role="transcript-event-row"][data-compaction-pad-top="action-bar"] {
+  padding-top: 8px;
 }
 
 /* 压缩行位于当前行下方：仅归零当前行底侧外围留白（收起/展开活动组与内联 editedFiles 一并对齐，不影响操作栏高度与内容） */
@@ -670,7 +668,7 @@
 /* 用户要求（2026-12-21）：重新设计阅读器标签页选中与 hover 效果，统一适配浅/深色、自定义主题配色与背景图透明度。
  * - 设计原则：Selected = 抬升实感胶囊（固定 1px 描边 + 轻投影/内高光）；Hover = 轻盈半透预览层；Selected 优先级高于 Hover，切换零尺寸跳动。
  * - 修正旧版在 72% / 36% --bg 顶栏上用 --bg 叠 --bg 导致反差消失的问题；全部颜色由 --bg / --text / --line-heavy 语义变量派生，兼容任意自定义主题。
- * - 注意：hover 仅在 @media (hover: hover) and (pointer: fine) 生效，避免触屏点按后残留粘滞悬停态；与 ReaderTabBar.tsx 的 .workspace-reader-tab 联动。 */
+ * - 注意：hover 仅在桌面表面（:root:not([data-ui-surface="mobile"])）生效，避免移动端粘滞悬停态；与 ReaderTabBar.tsx 的 .workspace-reader-tab 联动。 */
 :root {
   --reader-tab-hover-bg: color-mix(in srgb, var(--text) 6%, transparent);
   --reader-tab-hover-border: transparent;
@@ -739,20 +737,18 @@
   color: var(--text);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .workspace-reader-tab:not(.selected):hover {
-    border-color: var(--reader-tab-hover-border);
-    background-color: var(--reader-tab-hover-bg);
-    color: var(--text);
-  }
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab:not(.selected):hover {
+  border-color: var(--reader-tab-hover-border);
+  background-color: var(--reader-tab-hover-bg);
+  color: var(--text);
 }
 
 /* 用户要求（2026-12-24）：右侧标签标题取消 "..." 省略号，
  * 静止态仅在水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时右缘应用 16px → transparent 线性渐隐，
  * 兼容深浅色、半透顶栏与自定义背景图且短标题保持实色；
- * 用户要求（2026-12-29，方案 A）：桌面端关闭按钮不单独占位，Hover / :focus-visible 时浮层叠加在右侧并由标题渐隐让位，
- * - 触屏/粗指针等非 hover 环境默认保持常规流 24×24 常显占位（pr: 6px、mr: 4px），避免无法点击关闭或遮挡标题；
- * - 桌面端（@media (hover: hover) and (pointer: fine)）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
+ * 用户要求（2026-12-29，方案 A；UI-045 单一真源收口）：桌面端关闭按钮不单独占位，Hover / :focus-visible 时浮层叠加在右侧并由标题渐隐让位，
+ * - 移动端表面（:root[data-ui-surface="mobile"]）保持常规流 24×24 常显占位（pr: 6px、mr: 4px），避免无法点击关闭或遮挡标题；
+ * - 桌面表面（:root:not([data-ui-surface="mobile"])）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
  * - 关闭按钮宽 24px 距右内边 4px，top/bottom: 0 + margin-block: auto 整数居中（32px 内高下上下各 4px、含边框外距 5px，与 10px 外圆角同心）；
  * - <Icon name="close" size={14} /> 所在 24×24 悬停底框左缘距右内边 28px（right: 4px + width: 24px）；标题右缘距右内边 9px，
  *   故 calc(100% - 19px) 正好对齐悬停底框左缘（底框内彻底无残字穿透），calc(100% - 36px) 开始 17px 渐隐，短标题（「变更」「文件」约 24px）保持实色；
@@ -775,41 +771,40 @@
   margin-right: 4px;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .workspace-reader-tab-select {
-    padding-right: 9px;
-  }
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab-select {
+  padding-right: 9px;
+}
 
-  .workspace-reader-tab-close {
-    position: absolute;
-    top: 0;
-    right: 4px;
-    bottom: 0;
-    margin-block: auto;
-    margin-right: 0;
-    opacity: 0;
-    pointer-events: none;
-    z-index: 2;
-    transition:
-      opacity 140ms ease-out,
-      background-color 150ms ease-out,
-      color 150ms ease-out;
-  }
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab-close {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  bottom: 0;
+  margin-block: auto;
+  margin-right: 0;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition:
+    opacity 140ms ease-out,
+    background-color 150ms ease-out,
+    color 150ms ease-out;
+}
 
-  .workspace-reader-tab:hover .workspace-reader-tab-close,
-  .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-close {
-    opacity: 1;
-    pointer-events: auto;
-  }
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab:hover .workspace-reader-tab-close,
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-close {
+  opacity: 1;
+  pointer-events: auto;
+}
 
-  .workspace-reader-tab:hover .workspace-reader-tab-title,
-  .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-title {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
-    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
-  }
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab:hover .workspace-reader-tab-title,
+:root:not([data-ui-surface="mobile"]) .workspace-reader-tab:has(:focus-visible) .workspace-reader-tab-title {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent calc(100% - 19px));
 }
 
 @media (prefers-reduced-motion: reduce) {
+  :root:not([data-ui-surface="mobile"]) .workspace-reader-tab-close,
   .workspace-reader-tab-close {
     transition: none;
   }
@@ -1384,22 +1379,20 @@
   cursor: not-allowed;
 }
 
-@media (hover: hover) {
-  .prompt-editor:not([aria-disabled="true"]) .inline-scheduled:hover > .inline-skill-name {
-    text-decoration: underline;
-    text-underline-offset: 3px;
-  }
+:root:not([data-ui-surface="mobile"]) .prompt-editor:not([aria-disabled="true"]) .inline-scheduled:hover > .inline-skill-name {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 
-  .prompt-editor:not([aria-disabled="true"]) .inline-skill[data-skill-openable="true"]:hover > .inline-skill-name,
-  .prompt-editor:not([aria-disabled="true"]) .inline-file:not([data-file-mention-unresolved="true"]):hover > .inline-file-name {
-    text-decoration: underline dashed 0.5px currentColor;
-    text-underline-offset: 2px;
-  }
+:root:not([data-ui-surface="mobile"]) .prompt-editor:not([aria-disabled="true"]) .inline-skill[data-skill-openable="true"]:hover > .inline-skill-name,
+:root:not([data-ui-surface="mobile"]) .prompt-editor:not([aria-disabled="true"]) .inline-file:not([data-file-mention-unresolved="true"]):hover > .inline-file-name {
+  text-decoration: underline dashed 0.5px currentColor;
+  text-underline-offset: 2px;
+}
 
-  .prompt-editor:not([aria-disabled="true"]) .inline-quote:hover {
-    border-color: color-mix(in srgb, var(--text) 24%, var(--line));
-    background: color-mix(in srgb, var(--text) 9%, var(--composer-bg));
-  }
+:root:not([data-ui-surface="mobile"]) .prompt-editor:not([aria-disabled="true"]) .inline-quote:hover {
+  border-color: color-mix(in srgb, var(--text) 24%, var(--line));
+  background: color-mix(in srgb, var(--text) 9%, var(--composer-bg));
 }
 
 /* 按 v0.1.3 基线还原（UIP-0163 / style.css:4987-4989）：划词浮动引用工具条常态保持 transform: translateY(0)（matrix(1, 0, 0, 1, 0, 0)），退场态 .is-closing 执行 120ms ease 下移 4px 淡出并禁用指针。 */
@@ -1414,16 +1407,14 @@
   pointer-events: none;
 }
 
-/* 按 v0.1.3 基线还原（UIP-0159 / UIP-0160 手机连带，style.css:5045-5056）：触屏与 <=760px 下已发送引用胶囊保留 32px 触摸热区并在窄屏收紧至 140px 上限。 */
-@media (pointer: coarse), (max-width: 760px) {
-  .message-quote-line,
-  .message-quote-chip {
-    min-height: 32px;
-  }
+/* 按 v0.1.3 基线还原（UIP-0159 / UIP-0160 手机连带，style.css:5045-5056；UI-045 单一真源收口）：移动端表面已发送引用胶囊保留 32px 触摸热区。 */
+:root[data-ui-surface="mobile"] .message-quote-line,
+:root[data-ui-surface="mobile"] .message-quote-chip {
+  min-height: 32px;
+}
 
-  .message-quotes-bar.is-multi {
-    max-width: 100%;
-  }
+:root[data-ui-surface="mobile"] .message-quotes-bar.is-multi {
+  max-width: 100%;
 }
 
 @media (max-width: 760px) {
@@ -2011,17 +2002,15 @@
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
-@media (hover: hover) and (pointer: fine) {
-  .turn-plan-block[open] {
-    min-width: min(350px, 100%);
-  }
-  .turn-plan-block > .turn-plan {
-    min-width: 100%;
-    padding-inline-end: 50px;
-    scrollbar-width: thin;
-    scrollbar-gutter: stable;
-    -ms-overflow-style: auto;
-  }
+:root:not([data-ui-surface="mobile"]) .turn-plan-block[open] {
+  min-width: min(350px, 100%);
+}
+:root:not([data-ui-surface="mobile"]) .turn-plan-block > .turn-plan {
+  min-width: 100%;
+  padding-inline-end: 50px;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  -ms-overflow-style: auto;
 }
 .turn-plan-item {
   --turn-plan-icon-size: 14px;
@@ -2216,22 +2205,16 @@ html[data-page-hidden="true"] .session-active-halo {
  * 折叠箭头已并入第 2 列 .command-group-title-unit 与文字一体扫换（零滑动），统一使用两列 16px minmax(0, 1fr)。
  * 需同步核对 ActivityGroup.tsx 与 docs/product-standards/sessions/conversation.md#流式展示与滚动跟随。
  */
+:root[data-ui-surface="mobile"] .command-group-summary,
 [data-slot="elves-workspace-app"][data-mobile-nav="true"] .command-group-summary {
   width: 100%;
   min-height: 32px;
   grid-template-columns: 16px minmax(0, 1fr);
 }
 
-@media (max-width: 760px), (hover: none) and (pointer: coarse) {
-  .command-group-summary {
-    width: 100%;
-    grid-template-columns: 16px minmax(0, 1fr);
-  }
-
-  [data-slot="elves-workspace-app"][data-mobile-nav="false"] .command-group-summary {
-    width: fit-content;
-    grid-template-columns: 16px minmax(0, 1fr);
-  }
+[data-slot="elves-workspace-app"][data-mobile-nav="false"] .command-group-summary {
+  width: fit-content;
+  grid-template-columns: 16px minmax(0, 1fr);
 }
 
 /* ============================================================================
@@ -2485,16 +2468,14 @@ html[data-page-hidden="true"] .session-active-halo {
   cursor: not-allowed;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .elves-tab-search-opt:hover:not(:disabled):not([aria-pressed="true"]) {
-    background: color-mix(in srgb, var(--text) 6%, transparent);
-    color: var(--text);
-  }
+:root:not([data-ui-surface="mobile"]) .elves-tab-search-opt:hover:not(:disabled):not([aria-pressed="true"]) {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
 
-  .elves-tab-search-nav-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--text) 7%, transparent);
-    color: var(--text);
-  }
+:root:not([data-ui-surface="mobile"]) .elves-tab-search-nav-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
 }
 
 mark.elves-find-hit {

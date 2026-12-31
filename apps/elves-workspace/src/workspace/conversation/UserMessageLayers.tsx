@@ -300,18 +300,18 @@ export function MessageActionBar({
       }))
     : [];
 
-  // 用户要求（6072e9be6:conversation.css:4,988-1058）：
-  // - 按钮宽 26px（移动/触屏 28px）、高跟随 --control-inline-size（桌面 28px / 移动 32px），gap:0，按下 opacity 0.65，无悬停灰底；
-  // - 相邻图标可见图形净距视觉对齐“图标到日期”的净距：紧邻按钮一侧的 .message-time 补齐单侧留白 7px（移动/触屏 8px）；
-  // - PC 端助手回复底部复制按钮常显，⋯ 与时间随整条消息悬停/菜单展开/键盘焦点显现；用户操作栏随悬停/键盘焦点显现；触屏与 <=760px 均常显。
+  // 用户要求（6072e9be6:conversation.css:4,988-1058；UI-045 单一真源收口）：
+  // - 按钮宽 26px（移动端表面 28px）、高跟随 --control-inline-size（桌面 28px / 移动 32px），gap:0，按下 opacity 0.65，无悬停灰底；
+  // - 相邻图标可见图形净距视觉对齐“图标到日期”的净距：紧邻按钮一侧的 .message-time 补齐单侧留白 7px（移动端 8px）；
+  // - PC 端助手回复底部复制按钮常显，⋯ 与时间随整条消息悬停/菜单展开/键盘焦点显现；用户操作栏随悬停/键盘焦点显现；移动端表面（surface-mobile）常显。
   const actionBtnClass =
-    "message-action-button elves-focus-ring grid h-[var(--control-inline-size,28px)] w-[26px] max-[760px]:w-[28px] [@media(hover:none)]:w-[28px] [@media(pointer:coarse)]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:text-fg active:opacity-65 focus-visible:opacity-100";
+    "message-action-button elves-focus-ring grid h-[var(--control-inline-size,28px)] w-[26px] surface-mobile:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:text-fg active:opacity-65 focus-visible:opacity-100";
 
   // 按 v0.1.3 基线还原（UIP-0144、UIP-0147）：显隐透明度过渡统一为 opacity 150ms ease（非 Tailwind 默认 cubic-bezier）
   const opacityTransitionClass = "transition-[opacity] duration-150 ease-[ease] motion-reduce:transition-none";
 
   const hoverRevealClass =
-    "opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100";
+    "opacity-0 surface-desktop:group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 surface-mobile:opacity-100";
 
   return (
     <div
@@ -336,7 +336,7 @@ export function MessageActionBar({
               opacityTransitionClass,
               menuOpen
                 ? "opacity-100"
-                : "opacity-0 group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 max-[760px]:opacity-100",
+                : "opacity-0 surface-desktop:group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 surface-mobile:opacity-100",
             ),
         )}
       >
@@ -344,10 +344,7 @@ export function MessageActionBar({
           <time
             dateTime={timestamp.iso}
             title={timestamp.title}
-            className={cn(
-              "message-time whitespace-nowrap tabular-nums text-muted",
-              hasButtons && "mr-[7px] max-[760px]:mr-2 [@media(hover:none)]:mr-2 [@media(pointer:coarse)]:mr-2",
-            )}
+            className={cn("message-time whitespace-nowrap tabular-nums text-muted", hasButtons && "mr-[7px] surface-mobile:mr-2")}
           >
             {timestamp.text}
           </time>
@@ -415,7 +412,7 @@ export function MessageActionBar({
             title={timestamp.title}
             className={cn(
               "message-time whitespace-nowrap tabular-nums text-muted",
-              hasButtons && "ml-[7px] max-[760px]:ml-2 [@media(hover:none)]:ml-2 [@media(pointer:coarse)]:ml-2",
+              hasButtons && "ml-[7px] surface-mobile:ml-2",
               opacityTransitionClass,
               menuOpen ? "opacity-100" : hoverRevealClass,
             )}

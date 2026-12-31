@@ -343,20 +343,20 @@ export interface SpreadsheetPreviewerProps {
   readonly onActiveSheetIdxChange?: (sheetIdx: number) => void;
 }
 
-// 按 v0.1.3 基线还原（UIP-0340 手机连带，baseline-src/assets/harness/style.css:3588-3596）：
-// 手机窄屏（<=760px）与粗指针设备（pointer:coarse）列标高 26px、字号 11px、行高 16px、内边距 2px 3px；
+// 按 v0.1.3 基线还原（UIP-0340 手机连带，baseline-src/assets/harness/style.css:3588-3596；UI-045 单一真源收口）：
+// 移动端表面（surface-mobile）列标高 26px、字号 11px、行高 16px、内边距 2px 3px；
 // 行号栏最小宽 35px、居中、左右内边距 3px 且横向滚动保持左冻结（交叉角 z-20 > 表头 z-10 > 行号 z-[2]）；桌面端样式不变。
 const SPREADSHEET_TABLE_MOBILE_VARS =
-  "[--sheet-row-number-width:calc(var(--sheet-row-number-digits,2)*1ch_+_20px)] max-[760px]:[--sheet-index-font-size:11px] max-[760px]:[--sheet-row-number-width:max(35px,calc(var(--sheet-row-number-digits,3)*0.65*var(--sheet-index-font-size)_+_7px))] [@media(pointer:coarse)]:[--sheet-index-font-size:11px] [@media(pointer:coarse)]:[--sheet-row-number-width:max(35px,calc(var(--sheet-row-number-digits,3)*0.65*var(--sheet-index-font-size)_+_7px))]";
+  "[--sheet-row-number-width:calc(var(--sheet-row-number-digits,2)*1ch_+_20px)] surface-mobile:[--sheet-index-font-size:11px] surface-mobile:[--sheet-row-number-width:max(35px,calc(var(--sheet-row-number-digits,3)*0.65*var(--sheet-index-font-size)_+_7px))]";
 
 const SPREADSHEET_HEAD_MOBILE_CELL =
-  "max-[760px]:h-[26px] max-[760px]:px-[3px] max-[760px]:py-[2px] max-[760px]:text-[length:var(--sheet-index-font-size)] max-[760px]:leading-[16px] max-[760px]:whitespace-nowrap max-[760px]:align-middle [@media(pointer:coarse)]:h-[26px] [@media(pointer:coarse)]:px-[3px] [@media(pointer:coarse)]:py-[2px] [@media(pointer:coarse)]:text-[length:var(--sheet-index-font-size)] [@media(pointer:coarse)]:leading-[16px] [@media(pointer:coarse)]:whitespace-nowrap [@media(pointer:coarse)]:align-middle";
+  "surface-mobile:h-[26px] surface-mobile:px-[3px] surface-mobile:py-[2px] surface-mobile:text-[length:var(--sheet-index-font-size)] surface-mobile:leading-[16px] surface-mobile:whitespace-nowrap surface-mobile:align-middle";
 
 const SPREADSHEET_CORNER_MOBILE_CELL =
-  "max-[760px]:sticky max-[760px]:left-0 max-[760px]:z-20 max-[760px]:bg-side max-[760px]:w-[var(--sheet-row-number-width)] max-[760px]:min-w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:sticky [@media(pointer:coarse)]:left-0 [@media(pointer:coarse)]:z-20 [@media(pointer:coarse)]:bg-side [@media(pointer:coarse)]:w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:min-w-[var(--sheet-row-number-width)]";
+  "surface-mobile:sticky surface-mobile:left-0 surface-mobile:z-20 surface-mobile:bg-side surface-mobile:w-[var(--sheet-row-number-width)] surface-mobile:min-w-[var(--sheet-row-number-width)]";
 
 const SPREADSHEET_ROW_NUMBER_MOBILE_CELL =
-  "max-[760px]:sticky max-[760px]:left-0 max-[760px]:z-[2] max-[760px]:bg-side max-[760px]:w-[var(--sheet-row-number-width)] max-[760px]:min-w-[var(--sheet-row-number-width)] max-[760px]:px-[3px] max-[760px]:py-0 max-[760px]:text-center max-[760px]:text-[length:var(--sheet-index-font-size)] max-[760px]:leading-[16px] max-[760px]:whitespace-nowrap max-[760px]:align-middle [@media(pointer:coarse)]:sticky [@media(pointer:coarse)]:left-0 [@media(pointer:coarse)]:z-[2] [@media(pointer:coarse)]:bg-side [@media(pointer:coarse)]:w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:min-w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:px-[3px] [@media(pointer:coarse)]:py-0 [@media(pointer:coarse)]:text-center [@media(pointer:coarse)]:text-[length:var(--sheet-index-font-size)] [@media(pointer:coarse)]:leading-[16px] [@media(pointer:coarse)]:whitespace-nowrap [@media(pointer:coarse)]:align-middle";
+  "surface-mobile:sticky surface-mobile:left-0 surface-mobile:z-[2] surface-mobile:bg-side surface-mobile:w-[var(--sheet-row-number-width)] surface-mobile:min-w-[var(--sheet-row-number-width)] surface-mobile:px-[3px] surface-mobile:py-0 surface-mobile:text-center surface-mobile:text-[length:var(--sheet-index-font-size)] surface-mobile:leading-[16px] surface-mobile:whitespace-nowrap surface-mobile:align-middle";
 
 function renderSpreadsheetCellWithHits(text: string, cellHits: ReadonlyArray<RowLocalSearchHit> | undefined, activeHitIndex: number): ReactNode {
   if (!cellHits || cellHits.length === 0 || !text) return text;

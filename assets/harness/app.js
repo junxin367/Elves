@@ -207,6 +207,9 @@ export async function bootWorkspaceWithDeps({ root, currentReadCache = null, loa
     const nextCache = !currentReadCache && recoveryMod ? recoveryMod.createReadCache() : currentReadCache;
     // 在 mountWorkspaceRoot 发起 GET /api/session 前立即预打开 IndexedDB 句柄，隐藏 LevelDB 冷打开开销。
     void nextCache?.warmOpen?.();
+    // 工作区挂载起由 packages/elves-ui/src/lib/deviceSurface.ts 唯一接管 :root 监听，立即注销冷启动临时监听避免双源竞写。
+    disposeBootSurfaceListeners?.();
+    disposeBootSurfaceListeners = null;
     mod.mountWorkspaceRoot(root, makeHostDeps(mod.createProseMirrorPromptEditor, nextCache));
     return nextCache;
   } catch (error) {
@@ -228,9 +231,44 @@ async function bootWorkspace() {
   });
 }
 
+let disposeBootSurfaceListeners = null;
+
+// 用户要求（UI-045）：冷启动首帧即幂等写入 :root 的 data-host-platform 与 data-ui-surface，
+// 仅在工作区挂载前作轻量预置（不盲猜 MacIntel 外接触控屏）；工作区挂载后立即注销临时监听并完全交由 deviceSurface.ts 单一真源接管。
+function syncInitialBootDeviceSurface() {
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  if (!root?.dataset) return null;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const ua = typeof nav?.userAgent === "string" ? nav.userAgent : "";
+  const android = isAndroidContainer() || Boolean(globalThis.__ELVES_ANDROID__) || root.dataset.platform === "android" || /ElvesAndroid/i.test(ua);
+  const client = globalThis.__ELVES_CLIENT__;
+  const desktopApp =
+    !android &&
+    (Boolean(desktopWindowBridge("open")) ||
+      typeof client?.open === "function" ||
+      typeof client?.openPreview === "function" ||
+      typeof globalThis.__TAURI__?.core?.invoke === "function");
+  const mobileOs = nav?.userAgentData?.mobile === true || /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua);
+  const vw = typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : null;
+  const narrow = vw !== null && vw <= 760;
+
+  const hostPlatform = android ? "android-app" : desktopApp ? "desktop-app" : mobileOs ? "mobile-web" : "desktop-web";
+  const uiSurface = android || mobileOs || (!desktopApp && narrow) ? "mobile" : "desktop";
+  if (root.dataset.hostPlatform !== hostPlatform) root.dataset.hostPlatform = hostPlatform;
+  if (root.dataset.uiSurface !== uiSurface) root.dataset.uiSurface = uiSurface;
+  return { hostPlatform, uiSurface };
+}
+
 if (typeof window !== "undefined" && typeof document !== "undefined" && document.getElementById("app")) {
   window.addEventListener("elves-notice", event => showFallbackNotice(event.detail?.message, event.detail?.error === true));
   installAndroidClickHapticFeedback();
+  syncInitialBootDeviceSurface();
+  window.addEventListener("resize", syncInitialBootDeviceSurface, { passive: true });
+  window.addEventListener("orientationchange", syncInitialBootDeviceSurface, { passive: true });
+  disposeBootSurfaceListeners = () => {
+    window.removeEventListener("resize", syncInitialBootDeviceSurface);
+    window.removeEventListener("orientationchange", syncInitialBootDeviceSurface);
+  };
   document.documentElement.dataset.inputModality = "pointer";
   startAppearance();
   postPlatformMessage("ready");

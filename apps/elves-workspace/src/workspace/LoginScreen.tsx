@@ -1,4 +1,17 @@
-import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, Spinner, StateBlock, StateStage, cn, showToast } from "@elves/ui";
+import {
+  ActionInput,
+  ActionInputButton,
+  Button,
+  ConfirmDialog,
+  Icon,
+  Spinner,
+  StateBlock,
+  StateStage,
+  cn,
+  isDesktopUiSurface,
+  showToast,
+  useDeviceSurface,
+} from "@elves/ui";
 import { type ClipboardEvent, type FormEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PwaCacheState, SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
 import { DeferredPageHost } from "./lazyModuleLoader";
@@ -27,12 +40,12 @@ const sharedBootCaptionState: { shownAtMs: number | null; displayed: string } = 
 };
 const BOOT_CAPTION_SWAP_DELAY_MS = 90;
 
-// 按 v0.1.3 基线还原（UIP-0029/0030/0062）：.pair-page 采用 3:7 视觉偏上重心、全透明背景与安全区留白，
-// 并同步还原 @media (max-width: 760px), (pointer: coarse) 与 (max-width: 520px), (max-height: 620px) 手机/窄矮屏断点（baseline style.css:941-943, 979-987）。
+// 按 v0.1.3 基线还原（UIP-0029/0030/0062；UI-045 单一真源收口）：.pair-page 采用 3:7 视觉偏上重心、全透明背景与安全区留白，
+// 移动端断点统一走 surface-mobile:*，并保留纯几何 (max-width: 520px), (max-height: 620px) 窄矮屏断点。
 const PAIR_PAGE_CLASS = [
   "flex min-h-dvh w-full flex-col overflow-y-auto bg-transparent text-[var(--text)]",
   "pt-[max(48px,var(--safe-area-top,0px))] pr-[max(24px,var(--safe-area-right,0px))] pb-[max(32px,var(--safe-area-bottom,0px))] pl-[max(24px,var(--safe-area-left,0px))]",
-  "[@media(max-width:760px),(pointer:coarse)]:pt-[max(24px,var(--safe-area-top,0px))] [@media(max-width:760px),(pointer:coarse)]:pb-[max(24px,var(--safe-area-bottom,0px))]",
+  "surface-mobile:pt-[max(24px,var(--safe-area-top,0px))] surface-mobile:pb-[max(24px,var(--safe-area-bottom,0px))]",
   "[@media(max-width:520px),(max-height:620px)]:pt-[max(24px,var(--safe-area-top,0px))] [@media(max-width:520px),(max-height:620px)]:pr-[max(18px,var(--safe-area-right,0px))] [@media(max-width:520px),(max-height:620px)]:pb-[max(24px,var(--safe-area-bottom,0px))] [@media(max-width:520px),(max-height:620px)]:pl-[max(18px,var(--safe-area-left,0px))]",
   "before:block before:shrink-0 before:grow-3 before:basis-0 before:content-['']",
   "after:block after:shrink-0 after:grow-7 after:basis-0 after:content-['']",
@@ -297,14 +310,14 @@ function BootSplashLayout({
     >
       <div className="boot-splash-anchor flex w-full max-w-[340px] shrink-0 flex-col items-center">
         {/* 产品规范：应用内启动与常驻遮罩使用浅/深配对无底板 SVG（非圆形），由 boot.css 同时兼容系统偏好与 data-theme。 */}
-        <div className="boot-splash-logo flex h-[72px] w-[72px] flex-none items-center justify-center [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]">
+        <div className="boot-splash-logo flex h-[72px] w-[72px] flex-none items-center justify-center surface-mobile:h-[60px] surface-mobile:w-[60px]">
           <img
             src="/icons/elves-logo-light.svg"
             alt=""
             width={72}
             height={72}
             aria-hidden="true"
-            className="boot-logo boot-logo--light h-[72px] w-[72px] flex-none object-contain select-none [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]"
+            className="boot-logo boot-logo--light h-[72px] w-[72px] flex-none object-contain select-none surface-mobile:h-[60px] surface-mobile:w-[60px]"
           />
           <img
             src="/icons/elves-logo.svg"
@@ -312,10 +325,10 @@ function BootSplashLayout({
             width={72}
             height={72}
             aria-hidden="true"
-            className="boot-logo boot-logo--dark h-[72px] w-[72px] flex-none object-contain select-none [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]"
+            className="boot-logo boot-logo--dark h-[72px] w-[72px] flex-none object-contain select-none surface-mobile:h-[60px] surface-mobile:w-[60px]"
           />
         </div>
-        <h1 className="boot-splash-title mt-[14px] mb-0 text-[24px] leading-[1.2] font-semibold tracking-[-0.01em] text-fg [@media(max-width:760px),(pointer:coarse)]:mt-3 [@media(max-width:760px),(pointer:coarse)]:text-[21px]">
+        <h1 className="boot-splash-title mt-[14px] mb-0 text-[24px] leading-[1.2] font-semibold tracking-[-0.01em] text-fg surface-mobile:mt-3 surface-mobile:text-[21px]">
           Elves
         </h1>
         <div className="boot-splash-desc mt-3 flex min-h-[24px] w-full items-center justify-center gap-[7px]">
@@ -324,7 +337,7 @@ function BootSplashLayout({
             id={captionId}
             role={captionRole === "alert" ? "alert" : undefined}
             className={cn(
-              "m-0 text-[13.5px] leading-[1.5] transition-[opacity,transform] duration-[150ms] ease-out [overflow-wrap:anywhere] motion-reduce:transition-none [@media(max-width:760px),(pointer:coarse)]:text-[12.5px]",
+              "m-0 text-[13.5px] leading-[1.5] transition-[opacity,transform] duration-[150ms] ease-out [overflow-wrap:anywhere] motion-reduce:transition-none surface-mobile:text-[12.5px]",
               captionSwapping ? "translate-y-[2px] opacity-0" : "translate-y-0 opacity-100",
               isError ? "whitespace-pre-wrap text-danger" : "text-muted",
             )}
@@ -474,31 +487,14 @@ function LoginPanel({ description, children }: { readonly description?: string; 
   );
 }
 
-/** 登录页离线设置的手机覆盖层判定：与基线 dialog.js:557 同口径（Android 容器，或 <=760px / 粗指针无悬停），媒体变化时同步。 */
-const LOGIN_SETTINGS_MOBILE_MEDIA = "(max-width: 760px), (hover: none) and (pointer: coarse)";
-
-function useLoginSettingsMobileOverlay(isAndroidContainer: boolean): boolean {
-  const [mediaMatches, setMediaMatches] = useState(() => typeof window !== "undefined" && window.matchMedia?.(LOGIN_SETTINGS_MOBILE_MEDIA)?.matches === true);
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const media = window.matchMedia?.(LOGIN_SETTINGS_MOBILE_MEDIA);
-    if (!media) return;
-    const sync = () => setMediaMatches(media.matches);
-    sync();
-    media.addEventListener?.("change", sync);
-    return () => media.removeEventListener?.("change", sync);
-  }, []);
-  return isAndroidContainer || mediaMatches;
-}
-
 /**
- * 登录页离线设置开关与手机滑入 / 滑出过渡（对齐基线 login.js:396-413）：
+ * 登录页离线设置开关与手机滑入 / 滑出过渡（对齐基线 login.js:396-413；UI-045 统一走 deviceSurface.ts 单一真源）：
  * 用户要求手机端进入设置 220ms 滑入期间登录页保持可见（inert），滑入结束后再隐藏；返回滑出开始时立即恢复登录页可见，避免露出空白。
  * 手机端开启 prefers-reduced-motion: reduce 时同步按基线立即隐藏底层登录页。
  */
-function useLoginOfflineSettings(isAndroidContainer: boolean, settingsBtnRef: RefObject<HTMLButtonElement | null>) {
+function useLoginOfflineSettings(isDesktopClient: boolean, isAndroidContainer: boolean, settingsBtnRef: RefObject<HTMLButtonElement | null>) {
   const [open, setOpen] = useState(false);
-  const mobile = useLoginSettingsMobileOverlay(isAndroidContainer);
+  const mobile = useDeviceSurface({ isDesktopClient, isAndroidContainer }).uiSurface === "mobile";
   const stage = useSettingsStageTransition();
   const { beginEnter, settle } = stage;
   const openSettings = useCallback(() => {
@@ -943,7 +939,7 @@ export function LoginScreen({
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingSelectionRef = useRef<{ readonly start: number; readonly end: number } | null>(null);
   const prevLockedRef = useRef(false);
-  const offlineSettings = useLoginOfflineSettings(isAndroidContainer, settingsBtnRef);
+  const offlineSettings = useLoginOfflineSettings(isDesktopClient, isAndroidContainer, settingsBtnRef);
   const settingsOpen = offlineSettings.open;
 
   const isNative = isDesktopClient || authState.mode === "native";
@@ -996,10 +992,10 @@ export function LoginScreen({
 
   useEffect(() => {
     if (isNative || isRemoteReconnect || settingsOpen || isLocked || typeof window === "undefined") return;
-    if (window.matchMedia?.("(min-width: 761px) and (hover: hover) and (pointer: fine)")?.matches) {
+    if (isDesktopUiSurface({ isDesktopClient, isAndroidContainer })) {
       keyInputRef.current?.focus({ preventScroll: true });
     }
-  }, [isLocked, isNative, isRemoteReconnect, settingsOpen]);
+  }, [isAndroidContainer, isDesktopClient, isLocked, isNative, isRemoteReconnect, settingsOpen]);
 
   const activeLoginForm =
     !isNative &&

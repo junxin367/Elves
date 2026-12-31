@@ -4085,3 +4085,731 @@ test("Claude 引导受理回归：排队行立即隐藏、快照恢复（含纯�
     coreState.setSession(prevSession);
   }
 });
+
+test("UI-046（阶段 3.8-4）：Codex 跨轮滑出不吞顶部旧轮、单轮 >40 步本地完整前缀不被残缺页尾插覆盖、驱逐返回与 jumpToTurn 回尾零沉底", async () => {
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { confirmedInputItem } = await importWorkspaceModule("apps/elves-workspace/src/protocol/queue/sent-display.ts");
+  const { createReceiptStore, createSidebarStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/index.ts",
+  );
+  const coreState = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const prevCoreSession = coreState.session;
+  const prevSessionState = useSessionStore.getState();
+  coreState.setSession({ device: { id: "dev-ui046" } });
+  useSessionStore.setState({ connected: true, readOnly: false, deviceId: "dev-ui046" });
+
+  const buildLongTurn1Items = () => {
+    const items = [
+      { id: "u-init", type: "userMessage", content: [{ type: "text", text: "首轮提问" }] },
+      { id: "c-01", type: "commandExecution", status: "completed", command: "echo pre-1" },
+      { id: "u-s1", type: "userMessage", clientId: "cid-s1", content: [{ type: "text", text: "【引导甲】" }] },
+      { id: "c-02", type: "commandExecution", status: "completed", command: "echo mid-1" },
+      { id: "u-s2", type: "userMessage", clientId: "cid-s2", content: [{ type: "text", text: "【引导乙】" }] },
+    ];
+    for (let i = 1; i <= 42; i += 1) {
+      items.push({ id: `c-tail-${String(i).padStart(2, "0")}`, type: "commandExecution", status: "completed", command: `echo step-${i}` });
+    }
+    items.push({ id: "a-final-1", type: "agentMessage", status: "completed", phase: "final_answer", text: "【首轮终答】" });
+    return items;
+  };
+  const makePartialTurn1 = fullItems => ({
+    id: "turn-1",
+    turnSeq: 1,
+    status: "completed",
+    itemsPageComplete: true,
+    itemsComplete: false,
+    itemsNextCursor: "cur-mid",
+    items: [{ ...fullItems[0], remoteHistoryContext: true }, ...fullItems.slice(-40)],
+  });
+  const makeSimpleTurn = seq => ({
+    id: `turn-${seq}`,
+    turnSeq: seq,
+    status: "completed",
+    items: [
+      { id: `u-${seq}`, type: "userMessage", content: [{ type: "text", text: `第 ${seq} 轮提问` }] },
+      { id: `a-${seq}`, type: "agentMessage", status: "completed", phase: "final_answer", text: `第 ${seq} 轮终答` },
+    ],
+  });
+  const recordSteer = (receiptStore, tid, cid, prompt, turnId = "turn-1") => {
+    const item = confirmedInputItem({ threadId: tid, clientUserMessageId: cid, prompt, pendingSteering: true });
+    receiptStore.getState().recordConfirmedMessage("main", {
+      clientMessageId: cid,
+      threadId: tid,
+      turnId,
+      status: "confirmed",
+      text: prompt,
+      pendingSteering: true,
+      item,
+    });
+  };
+
+  try {
+    const tid = "codex-ui046-ctrl";
+    const liveStore = createThreadLiveStore();
+    const receiptStore = createReceiptStore();
+    const sidebarStore = createSidebarStore();
+    const fullItems = buildLongTurn1Items();
+    const fullTurn1 = { id: "turn-1", turnSeq: 1, status: "completed", itemsComplete: true, items: fullItems };
+    const partialTurn1 = makePartialTurn1(fullItems);
+    let historyResp = null;
+    let aroundResp = null;
+
+    const ctrl = createConversationController({
+      paneKind: "main",
+      initialThreadId: tid,
+      threadLiveStore: liveStore,
+      receiptStore,
+      sessionStore: useSessionStore,
+      sidebarStore,
+      transport: {
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") return { thread: { id: tid, backend: "codex", status: { type: "idle" } } };
+          if (reqPath === "/api/read/history") return historyResp;
+          if (reqPath === "/api/read/turnsAround") return aroundResp;
+          return { ok: true };
+        },
+        getAuthScope: () => "scope-ui046",
+        getAuthEpoch: () => receiptStore.getState().authEpoch,
+        getDeviceId: () => "dev-ui046",
+      },
+    });
+
+    try {
+      // 1) 单轮 >40 步本地持有完整前缀（含未提前 acknowledge 的引导记录）：残缺尾页重读必须保留前缀原位，绝不在 final_answer 下方尾插
+      liveStore.getState().ingestThreadMeta(tid, { id: tid, backend: "codex", status: { type: "idle" } });
+      liveStore.getState().ingestTurnsPatch(tid, { mode: "replace", turns: [fullTurn1], updatedAt: 100 });
+      recordSteer(receiptStore, tid, "cid-s1", "【引导甲】");
+      recordSteer(receiptStore, tid, "cid-s2", "【引导乙】");
+      historyResp = { ok: true, threadId: tid, data: [partialTurn1], nextCursor: null, totalTurns: 1 };
+      await ctrl.reloadThread(tid);
+      const turn1AfterPartial = liveStore.getState().byThreadId[tid].turns[0];
+      assert.equal(turn1AfterPartial.items.at(-1)?.id, "a-final-1", "保留完整前缀后末条仍必须是【首轮终答】，不得尾插引导");
+      const s1Idx = turn1AfterPartial.items.findIndex(it => it.clientId === "cid-s1");
+      const s2Idx = turn1AfterPartial.items.findIndex(it => it.clientId === "cid-s2");
+      const finalIdx = turn1AfterPartial.items.findIndex(it => it.id === "a-final-1");
+      assert.ok(s1Idx > 0 && s2Idx > s1Idx && s2Idx < finalIdx, `两条引导必须留在首轮中间原位（s1=${s1Idx}, s2=${s2Idx}, final=${finalIdx}）`);
+
+      // 2) 跨 3 轮滑出窗口：本地已有 [turn-1..turn-4]，服务端返回最新 3 轮 [turn-4, turn-3, turn-2] + nextCursor
+      const t2 = makeSimpleTurn(2);
+      const t3 = makeSimpleTurn(3);
+      const t4 = makeSimpleTurn(4);
+      liveStore.getState().ingestTurnsPatch(tid, { mode: "replace", turns: [turn1AfterPartial, t2, t3, t4], updatedAt: 200 });
+      historyResp = { ok: true, threadId: tid, data: [t4, t3, t2], nextCursor: "cur-before-t2", totalTurns: 4 };
+      await ctrl.reloadThread(tid);
+      const turnsAfterSlide = liveStore.getState().byThreadId[tid].turns;
+      assert.deepEqual(
+        turnsAfterSlide.map(t => t.id),
+        ["turn-1", "turn-2", "turn-3", "turn-4"],
+        "跨 3 轮滑出窗口后必须完整保留顶部已加载 turn-1，绝不把 turn-1 引导沉底并吞掉顶部轮次",
+      );
+
+      // 3) 切走驱逐保活（无 prevTurn 冷加载）回到 itemsComplete=false 单轮：已接替引导零沉底，新确认在途输入仍保桥接
+      receiptStore.getState().settleConfirmedMessages("main", tid);
+      liveStore.getState().removeThread(tid);
+      assert.equal(liveStore.getState().byThreadId[tid], undefined);
+      receiptStore.getState().recordConfirmedMessage("main", {
+        clientMessageId: "cid-new-live",
+        threadId: tid,
+        turnId: "turn-1",
+        status: "confirmed",
+        text: "未见原生的新确认输入",
+        item: {
+          id: "remote-confirmed-input:cid-new-live",
+          type: "userMessage",
+          clientId: "cid-new-live",
+          remotePendingInput: true,
+          remoteConfirmedInput: true,
+          content: [{ type: "text", text: "未见原生的新确认输入" }],
+        },
+      });
+      historyResp = { ok: true, threadId: tid, data: [partialTurn1], nextCursor: null, totalTurns: 1 };
+      await ctrl.selectAndLoadThread(tid);
+      const coldItems = liveStore.getState().byThreadId[tid].turns[0].items;
+      assert.equal(
+        coldItems.some(it => it.clientId === "cid-s1" || it.clientId === "cid-s2"),
+        false,
+        "冷加载残缺单轮不得沉底已接替引导",
+      );
+      assert.equal(
+        coldItems.some(it => it.clientId === "cid-new-live"),
+        true,
+        "冷加载残缺单轮仍须保留未见原生接替的在途新确认输入",
+      );
+      receiptStore.getState().removeConfirmedMessages("main", ["cid-new-live"]);
+
+      // 4a) Codex jumpToTurn 回 live_tail：补传 threadId & hasOlder，turn-1 引导不沉底到 turn-4 下方
+      aroundResp = {
+        turns: [t2, t3, t4],
+        anchorTurnId: "turn-4",
+        anchorTurnSeq: 4,
+        olderCursor: "cur-before-t2",
+        hasOlder: true,
+        hasNewer: false,
+        totalTurns: 4,
+      };
+      const codexJump = await ctrl.jumpToTurn(tid, { turnId: "turn-4" });
+      assert.equal(codexJump.ok, true);
+      assert.equal(codexJump.mode, "live_tail");
+      assert.deepEqual(
+        liveStore.getState().byThreadId[tid].turns.map(t => t.id),
+        ["turn-2", "turn-3", "turn-4"],
+        "Codex jumpToTurn 回 live_tail 时必须传 hasOlder=true，不得把已滑出 turn-1 引导沉底",
+      );
+
+      // 4b) Claude/AGY 权威 order 下 jumpToTurn 回 live_tail：补传 knownTurnIds，即便 nativeTurnTerminal 未置真也不沉底
+      const cidThread = "claude-ui046-jump";
+      const claudeCtrl = createConversationController({
+        paneKind: "main",
+        initialThreadId: cidThread,
+        threadLiveStore: liveStore,
+        receiptStore,
+        sessionStore: useSessionStore,
+        sidebarStore,
+        transport: {
+          requestJson: async reqPath => (reqPath === "/api/read/turnsAround" ? aroundResp : { ok: true }),
+          getAuthScope: () => "scope-ui046",
+          getAuthEpoch: () => receiptStore.getState().authEpoch,
+          getDeviceId: () => "dev-ui046",
+        },
+      });
+      try {
+        liveStore.getState().ingestThreadMeta(cidThread, { id: cidThread, backend: "claude", status: { type: "idle" } });
+        liveStore.getState().ingestTurnsPatch(cidThread, {
+          mode: "replace",
+          turns: [makeSimpleTurn(1)],
+          order: ["turn-1", "turn-2", "turn-3", "turn-4"],
+          hasOlder: false,
+          updatedAt: 300,
+        });
+        receiptStore.getState().recordConfirmedMessage("main", {
+          clientMessageId: "cid-cl-1",
+          threadId: cidThread,
+          turnId: "turn-1",
+          status: "confirmed",
+          text: "Claude 旧轮已接替引导",
+          nativeMatched: true,
+          item: {
+            id: "u-cl-1",
+            type: "userMessage",
+            clientId: "cid-cl-1",
+            remotePendingInput: false,
+            remoteConfirmedInput: true,
+            content: [{ type: "text", text: "Claude 旧轮已接替引导" }],
+          },
+        });
+        aroundResp = {
+          turns: [t2, t3, t4],
+          anchorTurnId: "turn-4",
+          anchorTurnSeq: 4,
+          olderCursor: "2",
+          hasOlder: true,
+          hasNewer: false,
+          totalTurns: 4,
+        };
+        const claudeJump = await claudeCtrl.jumpToTurn(cidThread, { turnId: "turn-4" });
+        assert.equal(claudeJump.ok, true);
+        assert.equal(claudeJump.mode, "live_tail");
+        assert.deepEqual(
+          liveStore.getState().byThreadId[cidThread].turns.map(t => t.id),
+          ["turn-2", "turn-3", "turn-4"],
+          "Claude/AGY jumpToTurn 回 live_tail 必须传 knownTurnIds，不得把已滑出 turn-1 引导沉底",
+        );
+      } finally {
+        claudeCtrl.dispose();
+      }
+
+      // 回归反证（Helium R1）：Codex 执行中合成占位轮（itemsPageComplete: false）不得因 isPartialTurnSummary 误吞本地已有首问 u-0
+      const r1Thread = "codex-ui046-r1-placeholder";
+      const r1Ctrl = createConversationController({
+        paneKind: "main",
+        initialThreadId: r1Thread,
+        threadLiveStore: liveStore,
+        receiptStore,
+        sessionStore: useSessionStore,
+        sidebarStore,
+        transport: {
+          requestJson: async reqPath => {
+            if (reqPath === "/api/read/thread") return { thread: { id: r1Thread, backend: "codex", status: { type: "active" } } };
+            if (reqPath === "/api/read/history") {
+              return {
+                ok: true,
+                threadId: r1Thread,
+                data: [
+                  {
+                    id: "turn-r1",
+                    status: "inProgress",
+                    itemsView: "summary",
+                    itemsComplete: false,
+                    itemsPageComplete: false,
+                    items: [
+                      {
+                        id: "pending-s1",
+                        type: "userMessage",
+                        clientId: "cid-r1-s1",
+                        pendingSteering: true,
+                        content: [{ type: "text", text: "待生效引导" }],
+                      },
+                    ],
+                  },
+                ],
+                nextCursor: null,
+                totalTurns: 1,
+              };
+            }
+            return { ok: true };
+          },
+          getAuthScope: () => "scope-ui046",
+          getAuthEpoch: () => receiptStore.getState().authEpoch,
+          getDeviceId: () => "dev-ui046",
+        },
+      });
+      try {
+        liveStore.getState().ingestThreadMeta(r1Thread, { id: r1Thread, backend: "codex", status: { type: "active" } });
+        const initPromptItem = {
+          id: "u-r1-0",
+          type: "userMessage",
+          clientId: "cid-r1-u0",
+          remoteConfirmedInput: true,
+          remotePendingInput: false,
+          content: [{ type: "text", text: "原始首问不能被占位轮吞掉" }],
+        };
+        liveStore.getState().ingestTurnsPatch(r1Thread, {
+          mode: "replace",
+          turns: [{ id: "turn-r1", status: "inProgress", items: [initPromptItem] }],
+          hasOlder: false,
+          updatedAt: 400,
+        });
+        receiptStore.getState().recordConfirmedMessage("main", {
+          clientMessageId: "cid-r1-u0",
+          threadId: r1Thread,
+          turnId: "turn-r1",
+          status: "confirmed",
+          text: "原始首问不能被占位轮吞掉",
+          nativeMatched: true,
+          item: initPromptItem,
+        });
+        await r1Ctrl.reloadThread(r1Thread);
+        const r1Items = liveStore.getState().byThreadId[r1Thread]?.turns?.[0]?.items ?? [];
+        assert.equal(
+          r1Items.some(it => it.id === "u-r1-0" || it.clientId === "cid-r1-u0"),
+          true,
+          "Helium R1：Codex itemsPageComplete:false 合成占位轮绝不得吞掉当前轮已确认原始首问",
+        );
+        assert.equal(
+          r1Items.some(it => it.id === "pending-s1"),
+          true,
+          "Helium R1：待生效引导仍须保留在当前轮末尾",
+        );
+
+        // 返工复验 Helium R-1：reconcileOwnerTurns 补回的 !preReconcileTurnIds 轮次须复用 mergeHistoryPageTurnsWithLive 保留 plan 与 diff
+        const r1bThread = "codex-ui046-reconcile-plan-diff";
+        const prevPlan = [{ step: "核对分页边界", status: "in_progress" }];
+        const prevTurnWithPlanDiff = {
+          id: "turn-r1b-2",
+          turnSeq: 2,
+          status: "completed",
+          plan: prevPlan,
+          diff: "diff --git a/a.ts b/a.ts\n+keep",
+          items: [
+            {
+              id: "remote-confirmed-input:cid-r1b-u2",
+              type: "userMessage",
+              clientId: "cid-r1b-u2",
+              remotePendingInput: true,
+              remoteConfirmedInput: true,
+              content: [{ type: "text", text: "未落盘确认输入" }],
+            },
+          ],
+        };
+        const r1bTransport = {
+          requestJson: async (apiPath, body) => {
+            if (apiPath === "/api/read/thread") return { thread: { id: r1bThread, backend: "codex", status: { type: "idle" } } };
+            if (apiPath === "/api/read/history") {
+              liveStore.getState().putLiveSnapshot(r1bThread, { turns: [prevTurnWithPlanDiff], syncState: "stale" }, { touchFields: ["turn-r1b-2:diff"] });
+              return {
+                ok: true,
+                threadId: r1bThread,
+                data: [
+                  {
+                    id: "turn-r1b-1",
+                    turnSeq: 1,
+                    status: "completed",
+                    items: [{ id: "u-r1b-1", type: "userMessage", content: [{ type: "text", text: "旧轮" }] }],
+                  },
+                ],
+                order: ["turn-r1b-1", "turn-r1b-2"],
+                nextCursor: null,
+                totalTurns: 2,
+              };
+            }
+            return { ok: true, body };
+          },
+          randomId: () => "req-r1b",
+          getAuthScope: () => "dev-ui046",
+        };
+        const r1bCtrl = createConversationController({
+          transport: r1bTransport,
+          sessionStore: useSessionStore,
+          sidebarStore,
+          threadLiveStore: liveStore,
+          receiptStore,
+          paneKind: "main",
+          initialThreadId: r1bThread,
+        });
+        try {
+          liveStore.getState().putLiveSnapshot(r1bThread, {
+            thread: { id: r1bThread, backend: "codex", status: { type: "idle" } },
+            turns: [prevTurnWithPlanDiff],
+            order: ["turn-r1b-2"],
+            syncState: "stale",
+            hasOlder: false,
+            updatedAt: 500,
+          });
+          receiptStore.getState().recordConfirmedMessage("main", {
+            clientMessageId: "cid-r1b-u2",
+            threadId: r1bThread,
+            turnId: "turn-r1b-2",
+            status: "confirmed",
+            text: "未落盘确认输入",
+            item: prevTurnWithPlanDiff.items[0],
+          });
+          await r1bCtrl.reloadThread(r1bThread);
+          const restoredTurn2 = (liveStore.getState().byThreadId[r1bThread]?.turns ?? []).find(t => t.id === "turn-r1b-2");
+          assert.ok(restoredTurn2, "Helium R-1 前置：reconcileOwnerTurns 应补回未落盘 turn-r1b-2");
+          assert.deepEqual(restoredTurn2.plan, prevPlan, "Helium R-1：补回轮次必须经 mergeHistoryPageTurnsWithLive 保留 prevTurn.plan");
+          assert.equal(restoredTurn2.diff, prevTurnWithPlanDiff.diff, "Helium R-1：补回轮次必须保留 prevTurn.diff");
+        } finally {
+          r1bCtrl.dispose();
+        }
+
+        // MUST-R2-2 / Neon P1 / Carbon #4 / Neon P1-R3：AGY 父轮拆出 turn-1-steer-turn-1 的双向与两阶段补回场景均不得在父轮残留已迁走 plan 与工具项
+        const migratedPlan = [{ step: "拆分子轮已接管计划", status: "in_progress" }];
+        const migratedTool = { id: "tool-r2-migrated", type: "commandExecution", status: "completed", command: "echo ok" };
+        const parentPrevTurn = {
+          id: "turn-1",
+          turnSeq: 1,
+          status: "completed",
+          plan: migratedPlan,
+          items: [
+            {
+              id: "remote-confirmed-input:cid-r2-parent-u1",
+              type: "userMessage",
+              clientId: "cid-r2-parent-u1",
+              remotePendingInput: true,
+              remoteConfirmedInput: true,
+              content: [{ type: "text", text: "AGY 父轮首问" }],
+            },
+            migratedTool,
+          ],
+        };
+        const runAgySplitCase = async (tid, initSnap, onHistory, beforeReload) => {
+          const splitCtrl = createConversationController({
+            transport: {
+              requestJson: async (apiPath, body) => {
+                if (apiPath === "/api/read/thread") return { thread: { id: tid, backend: "antigravity", status: { type: "idle" } } };
+                if (apiPath === "/api/read/history") return onHistory();
+                return { ok: true, body };
+              },
+              randomId: () => `req-${tid}`,
+              getAuthScope: () => "dev-ui046",
+            },
+            sessionStore: useSessionStore,
+            sidebarStore,
+            threadLiveStore: liveStore,
+            receiptStore,
+            paneKind: "main",
+            initialThreadId: tid,
+          });
+          try {
+            liveStore.getState().putLiveSnapshot(tid, {
+              thread: { id: tid, backend: "antigravity", status: { type: "idle" } },
+              hasOlder: false,
+              updatedAt: 650,
+              ...initSnap,
+            });
+            beforeReload?.();
+            await splitCtrl.reloadThread(tid);
+            const turns = liveStore.getState().byThreadId[tid]?.turns ?? [];
+            return { parent: turns.find(t => t.id === "turn-1"), child: turns.find(t => t.id === "turn-1-steer-turn-1") };
+          } finally {
+            splitCtrl.dispose();
+          }
+        };
+
+        // 场景 A（MUST-R2-2 + Neon P1）：父轮经 reconciledExtraTurns 补回，服务端倒序返回拆分子轮且读取期间父轮收到 turn/plan/updated
+        const r2SplitThread = "antigravity-ui046-r2-split";
+        const caseA = await runAgySplitCase(
+          r2SplitThread,
+          { turns: [parentPrevTurn], order: ["turn-1"], syncState: "stale" },
+          () => {
+            liveStore
+              .getState()
+              .putLiveSnapshot(
+                r2SplitThread,
+                { turns: [parentPrevTurn], syncState: "stale" },
+                { touchItems: ["turn-1:tool-r2-migrated"], touchFields: ["turn-1:plan"] },
+              );
+            return {
+              ok: true,
+              threadId: r2SplitThread,
+              data: [
+                {
+                  id: "turn-1-steer-turn-1",
+                  turnSeq: 2,
+                  status: "completed",
+                  plan: migratedPlan,
+                  items: [{ id: "u-r2-steer-1", type: "userMessage", content: [{ type: "text", text: "AGY 中间引导拆分子轮" }] }, migratedTool],
+                },
+                {
+                  id: "turn-0",
+                  turnSeq: 0,
+                  status: "completed",
+                  items: [{ id: "u-r2-0", type: "userMessage", content: [{ type: "text", text: "更早一轮" }] }],
+                },
+              ],
+              order: ["turn-0", "turn-1", "turn-1-steer-turn-1"],
+              nextCursor: null,
+              totalTurns: 3,
+            };
+          },
+          () => {
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r2-parent-u1",
+              threadId: r2SplitThread,
+              turnId: "turn-1",
+              status: "confirmed",
+              text: "AGY 父轮首问",
+              item: parentPrevTurn.items[0],
+            });
+          },
+        );
+        assert.ok(caseA.parent && caseA.child, "MUST-R2-2 前置：补回父轮与拆分子轮均应存在");
+        assert.equal(caseA.parent.plan, undefined, "MUST-R2-2 / Neon P1：已迁入拆分子轮的 plan 不得重复粘回补回父轮 turn-1");
+        assert.equal(
+          caseA.parent.items.some(it => it.id === "tool-r2-migrated"),
+          false,
+          "MUST-R2-2：已迁入拆分子轮的触达工具项不得重复粘回补回父轮 turn-1",
+        );
+        assert.deepEqual(caseA.child.plan, migratedPlan, "MUST-R2-2：拆分子轮仍须保留迁入后的 plan");
+
+        // 场景 B（Carbon #4）：turnsData 含父轮，实时流刚拆出子轮进 appendedLiveTailTurns
+        const r2RevThread = "antigravity-ui046-r2-split-live-child";
+        const revChild = {
+          id: "turn-1-steer-turn-1",
+          turnSeq: 2,
+          status: "completed",
+          plan: migratedPlan,
+          items: [{ id: "u-r2-rev-steer", type: "userMessage", content: [{ type: "text", text: "实时流刚拆出的子轮" }] }, migratedTool],
+        };
+        const caseB = await runAgySplitCase(r2RevThread, { turns: [parentPrevTurn], order: ["turn-1"], syncState: "live" }, () => {
+          liveStore
+            .getState()
+            .putLiveSnapshot(
+              r2RevThread,
+              { turns: [parentPrevTurn, revChild], syncState: "live" },
+              { touchTurns: ["turn-1-steer-turn-1"], touchItems: ["turn-1:tool-r2-migrated"], touchFields: ["turn-1:plan"] },
+            );
+          return {
+            ok: true,
+            threadId: r2RevThread,
+            data: [
+              {
+                id: "turn-1",
+                turnSeq: 1,
+                status: "completed",
+                items: [{ id: "u-r2-rev-p", type: "userMessage", content: [{ type: "text", text: "AGY 父轮首问" }] }],
+              },
+            ],
+            order: ["turn-1"],
+            nextCursor: null,
+            totalTurns: 1,
+          };
+        });
+        assert.ok(caseB.parent && caseB.child, "Carbon #4 前置：父轮与实时流拆出的子轮均应保留");
+        assert.equal(caseB.parent.plan, undefined, "Carbon #4：实时流拆出子轮后，历史页返回的父轮绝不得残留已迁走 plan");
+        assert.equal(
+          caseB.parent.items.some(it => it.id === "tool-r2-migrated"),
+          false,
+          "Carbon #4：实时流拆出子轮后，历史页返回的父轮绝不得残留已迁走工具项",
+        );
+
+        // 场景 C（Neon P1-R3 + P1-R4）：turnsData 含父轮，拆分子轮由 reconciledExtraTurns 补回并在首阶段合并出 prevTurnsById 的 plan 与工具项；
+        // 父轮原地剥离迁走 plan/工具项的同时，绝不得抹除 reconcileOwnerTurns 刚刚合入父轮的在途确认消息与原生 userMessage 富字段回填（quotes）
+        const r3Thread = "antigravity-ui046-r3-reconciled-child";
+        const r3ParentQuotes = [{ id: "q-r3-parent", text: "父轮引用胶囊不能丢" }];
+        const r3ChildItem = {
+          id: "remote-confirmed-input:cid-r3-child",
+          type: "userMessage",
+          clientId: "cid-r3-child",
+          remotePendingInput: true,
+          remoteConfirmedInput: true,
+          content: [{ type: "text", text: "补回的拆分子轮引导" }],
+        };
+        const r3ChildPrev = { id: "turn-1-steer-turn-1", turnSeq: 2, status: "completed", plan: migratedPlan, items: [r3ChildItem, migratedTool] };
+        const caseC = await runAgySplitCase(
+          r3Thread,
+          { turns: [parentPrevTurn, r3ChildPrev], order: ["turn-1", "turn-1-steer-turn-1"], syncState: "stale" },
+          () => {
+            liveStore
+              .getState()
+              .putLiveSnapshot(
+                r3Thread,
+                { turns: [parentPrevTurn, r3ChildPrev], syncState: "stale" },
+                { touchItems: ["turn-1:tool-r2-migrated", "turn-1-steer-turn-1:tool-r2-migrated"], touchFields: ["turn-1:plan"] },
+              );
+            return {
+              ok: true,
+              threadId: r3Thread,
+              data: [
+                {
+                  id: "turn-1",
+                  turnSeq: 1,
+                  status: "completed",
+                  items: [{ id: "u-r3-p", type: "userMessage", clientId: "cid-r3-p-native", content: [{ type: "text", text: "AGY 父轮首问" }] }],
+                },
+              ],
+              order: ["turn-1", "turn-1-steer-turn-1"],
+              nextCursor: null,
+              totalTurns: 2,
+            };
+          },
+          () => {
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r3-p-native",
+              threadId: r3Thread,
+              turnId: "turn-1",
+              status: "confirmed",
+              text: "AGY 父轮首问",
+              item: { id: "remote-confirmed-input:cid-r3-p-native", type: "userMessage", clientId: "cid-r3-p-native", quotes: r3ParentQuotes },
+            });
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r3-p-inflight",
+              threadId: r3Thread,
+              turnId: "turn-1",
+              status: "confirmed",
+              text: "父轮在途未落盘确认消息",
+              item: {
+                id: "remote-confirmed-input:cid-r3-p-inflight",
+                type: "userMessage",
+                clientId: "cid-r3-p-inflight",
+                remotePendingInput: true,
+                remoteConfirmedInput: true,
+                content: [{ type: "text", text: "父轮在途未落盘确认消息" }],
+              },
+            });
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r3-child",
+              threadId: r3Thread,
+              turnId: "turn-1-steer-turn-1",
+              status: "confirmed",
+              text: "补回的拆分子轮引导",
+              item: r3ChildItem,
+            });
+          },
+        );
+        assert.ok(caseC.parent && caseC.child, "P1-R3 前置：父轮与经 reconciledExtraTurns 补回的拆分子轮均应存在");
+        assert.deepEqual(caseC.child.plan, migratedPlan, "P1-R3 前置：补回的拆分子轮须合并出迁入后的 plan");
+        assert.equal(
+          caseC.child.items.some(it => it.id === "tool-r2-migrated"),
+          true,
+          "P1-R3 前置：补回的拆分子轮须合并出迁入后的工具项",
+        );
+        assert.equal(caseC.parent.plan, undefined, "P1-R3：经 reconciledExtraTurns 补回拆分子轮合并出 plan 后，父轮绝不得残留重复 plan");
+        assert.equal(
+          caseC.parent.items.some(it => it.id === "tool-r2-migrated"),
+          false,
+          "P1-R3：经 reconciledExtraTurns 补回拆分子轮合并出工具项后，父轮绝不得残留重复工具项",
+        );
+        assert.deepEqual(
+          caseC.parent.items.find(it => it.id === "u-r3-p")?.quotes,
+          r3ParentQuotes,
+          "P1-R4：父轮剥离迁走项绝不得抹除 reconcileOwnerTurns 刚刚回填到原生 userMessage 的 quotes 富字段",
+        );
+        assert.equal(
+          caseC.parent.items.some(it => it.clientId === "cid-r3-p-inflight"),
+          true,
+          "P1-R4：父轮剥离迁走项绝不得抹除 reconcileOwnerTurns 刚刚补插到父轮的在途未落盘确认消息",
+        );
+
+        // 场景 D（Neon P1-R3 + P1-R4 延伸）：父轮落在 preservedEarlierTurns（分页上方已保留旧轮），拆分子轮由 reconciledExtraTurns 补回时，
+        // 上方父轮须剥离已迁走 plan 与工具项，同时保留 reconcileOwnerTurns 合入的原生富字段（quotes）
+        const r3EarlierThread = "antigravity-ui046-r3-earlier-parent";
+        const r3EarlierParentPrev = {
+          ...parentPrevTurn,
+          items: [
+            { id: "u-r3-ear-native", type: "userMessage", clientId: "cid-r3-ear-native", content: [{ type: "text", text: "上方父轮原生问" }] },
+            migratedTool,
+          ],
+        };
+        const r3EarlierChildItem = { ...r3ChildItem, id: "remote-confirmed-input:cid-r3-earlier", clientId: "cid-r3-earlier" };
+        const r3EarlierChildPrev = { ...r3ChildPrev, items: [r3EarlierChildItem, migratedTool] };
+        const caseD = await runAgySplitCase(
+          r3EarlierThread,
+          { turns: [r3EarlierParentPrev, r3EarlierChildPrev], order: ["turn-1", "turn-2", "turn-1-steer-turn-1"], syncState: "stale" },
+          () => {
+            liveStore
+              .getState()
+              .putLiveSnapshot(
+                r3EarlierThread,
+                { turns: [r3EarlierParentPrev, r3EarlierChildPrev], syncState: "stale" },
+                { touchItems: ["turn-1-steer-turn-1:tool-r2-migrated"] },
+              );
+            return {
+              ok: true,
+              threadId: r3EarlierThread,
+              data: [
+                { id: "turn-2", turnSeq: 3, status: "completed", items: [{ id: "u-r3-t2", type: "userMessage", content: [{ type: "text", text: "后续轮" }] }] },
+              ],
+              order: ["turn-1", "turn-2", "turn-1-steer-turn-1"],
+              nextCursor: "cur-t1",
+              totalTurns: 3,
+            };
+          },
+          () => {
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r3-ear-native",
+              threadId: r3EarlierThread,
+              turnId: "turn-1",
+              status: "confirmed",
+              text: "上方父轮原生问",
+              item: { id: "remote-confirmed-input:cid-r3-ear-native", type: "userMessage", clientId: "cid-r3-ear-native", quotes: r3ParentQuotes },
+            });
+            receiptStore.getState().recordConfirmedMessage("main", {
+              clientMessageId: "cid-r3-earlier",
+              threadId: r3EarlierThread,
+              turnId: "turn-1-steer-turn-1",
+              status: "confirmed",
+              text: "补回的拆分子轮引导",
+              item: r3EarlierChildItem,
+            });
+          },
+        );
+        assert.ok(caseD.parent && caseD.child, "P1-R3(preservedEarlierTurns) 前置：上方保留父轮与补回拆分子轮均应存在");
+        assert.deepEqual(caseD.child.plan, migratedPlan, "P1-R3(preservedEarlierTurns) 前置：补回拆分子轮须合并出 plan");
+        assert.equal(
+          caseD.child.items.some(it => it.id === "tool-r2-migrated"),
+          true,
+          "P1-R3(preservedEarlierTurns) 前置：补回拆分子轮须合并出工具项",
+        );
+        assert.equal(caseD.parent.plan, undefined, "P1-R3(preservedEarlierTurns)：上方保留父轮绝不得残留已迁走 plan");
+        assert.equal(
+          caseD.parent.items.some(it => it.id === "tool-r2-migrated"),
+          false,
+          "P1-R3(preservedEarlierTurns)：上方保留父轮绝不得残留已迁走工具项",
+        );
+        assert.deepEqual(
+          caseD.parent.items.find(it => it.id === "u-r3-ear-native")?.quotes,
+          r3ParentQuotes,
+          "P1-R4(preservedEarlierTurns)：上方父轮剥离迁走项时绝不得抹除 reconcileOwnerTurns 回填的 quotes 富字段",
+        );
+      } finally {
+        r1Ctrl.dispose();
+      }
+    } finally {
+      ctrl.dispose();
+    }
+  } finally {
+    coreState.setSession(prevCoreSession);
+    useSessionStore.setState(prevSessionState);
+  }
+});

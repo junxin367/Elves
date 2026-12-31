@@ -539,14 +539,12 @@ export function installTextContextMenu({
   const handleContextMenu = (rawEvent: Event) => {
     const event = rawEvent as MouseEvent;
     if (event.defaultPrevented) return;
-    const coarseNoHover = typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
     const pointerType = (event as PointerEvent).pointerType ?? null;
     if (
       shouldYieldToNativeTouchMenu({
         isAndroidContainer: isAndroidContainer(),
         pointerType,
         isDesktopClient: isDesktopClient(),
-        coarseNoHover,
       })
     ) {
       return;

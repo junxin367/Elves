@@ -335,8 +335,8 @@ export interface UseImageContextMenuResult {
  * - 统一处理指针与键盘（Shift+F10 / ContextMenu，含 Chromium 非零坐标事件）首项聚焦与关闭回焦。
  */
 export function useImageContextMenu({
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   ariaLabel = "图片操作",
   onCopyStatus,
   hostDialogRef,

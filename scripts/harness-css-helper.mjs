@@ -115,9 +115,10 @@ export function stripCssComments(cssText) {
     const ch = src[i];
     const next = src[i + 1];
 
-    // 字符串字面量
-    if (ch === '"' || ch === "'") {
-      i = skipQuotedCssString(src, i, n);
+    // CSS 反斜杠转义（如 Tailwind 生成的 .font-\[\'Segoe_UI\'\,sans-serif\]）与字符串字面量
+    const literalEnd = trySkipCssLiteral(src, i, n, true);
+    if (literalEnd >= 0) {
+      i = literalEnd;
       continue;
     }
 

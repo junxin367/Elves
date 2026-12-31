@@ -39,6 +39,8 @@ import { handleDesktopReaderEscape } from "@/workspace/reader/readerInteractionM
 import { createComposerController } from "@/workspace/runtime/composerController";
 import { createApprovalController } from "@/workspace/runtime/approvalController";
 import { ConversationPane } from "@/workspace/conversation/ConversationPane";
+import { QuoteSelectionToolbar } from "@/workspace/conversation/QuoteSelectionToolbar";
+import { MessageActionBar } from "@/workspace/conversation/UserMessageLayers";
 import { installQuoteOverflowObserver } from "@/workspace/conversation/quoteOverflowObserver";
 import { resolveDockStageActionGuards } from "@/workspace/conversation/ConversationDockStage";
 import * as ConvPaneMod from "@/workspace/conversation/ConversationPane";
@@ -4071,6 +4073,127 @@ function SceneC1C2CrossChecks() {
   );
 }
 
+function SceneUi045DeviceSurface() {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [isDesktopClient, setIsDesktopClient] = useState(true);
+  const [inMobileFullScreen, setInMobileFullScreen] = useState(false);
+  const [showReader, setShowReader] = useState(false);
+  const [showUncontrolledPane, setShowUncontrolledPane] = useState(false);
+  const [quotedTexts, setQuotedTexts] = useState<string[]>([]);
+  const uncontrolledPane = useMemo(() => makePane("ui045-r2-pane", "main", "codex", "th-ui045-r2"), []);
+  const uncontrolledItems = useMemo(
+    () => [
+      {
+        id: "ui045-r2-u1",
+        turnId: "t-r2-1",
+        role: "user" as const,
+        text: "未传 isDesktopClient prop 的桌面窄窗右键菜单验证消息",
+        media: [
+          {
+            id: "ui045-r2-img-1",
+            kind: "image" as const,
+            url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+            alt: "r2-test.png",
+          },
+        ],
+      },
+    ],
+    [],
+  );
+  const readerStore = useMemo(() => {
+    const store = createReaderStore();
+    store.getState().setActiveSessionScope("ui045-scope");
+    store.getState().openTab(
+      {
+        kind: "file",
+        title: "README.md",
+        path: "README.md",
+        loadState: "ready",
+        fileData: { path: "README.md", content: "桌面窄窗全屏阅读器测试正文内容用于划词引用回归验证", size: 64, truncated: false },
+      } as any,
+      "ui045-scope",
+    );
+    store.getState().setPanelOpen(true, "ui045-scope");
+    return store;
+  }, []);
+
+  React.useEffect(() => {
+    (window as any).__ui045 = {
+      setIsDesktopClient,
+      setInMobileFullScreen,
+      setShowReader,
+      setShowUncontrolledPane,
+      clearQuotedTexts: () => setQuotedTexts([]),
+      getQuotedTexts: () => quotedTexts,
+    };
+  }, [quotedTexts]);
+
+  return (
+    <div id="ui045-stage" ref={hostRef} className="messages relative flex flex-col gap-4 p-4">
+      <div className="message group/msg user" data-message-id="ui045-user-1" data-role="user">
+        <div className="user-bubble rounded-[12px] bg-hover px-3 py-2 text-fg">
+          <p id="ui045-user-text">这是桌面粗指针主机回归测试的用户提问正文内容</p>
+        </div>
+        <MessageActionBar
+          item={{ id: "ui045-user-1", turnId: "t-ui045", kind: "user", text: "这是桌面粗指针主机回归测试的用户提问正文内容", createdAtMs: BASE_TS } as any}
+          isUser
+          canCopy
+          canEdit
+          canFork={false}
+          nowMs={BASE_TS + 60_000}
+          onCopy={() => {}}
+          onEdit={() => {}}
+        />
+      </div>
+      <div className="message group/msg assistant" data-message-id="ui045-asst-1" data-role="assistant">
+        <div className="markdown text-fg">
+          <p id="ui045-asst-text">这是用于验证桌面粗指针无悬停主机下划词引用浮动条与悬停操作栏的助手回复正文</p>
+        </div>
+        <MessageActionBar
+          item={{ id: "ui045-asst-1", turnId: "t-ui045", kind: "assistant", text: "这是用于验证桌面粗指针无悬停主机下划词引用浮动条与悬停操作栏的助手回复正文", createdAtMs: BASE_TS + 30_000 } as any}
+          isUser={false}
+          canCopy
+          canEdit={false}
+          canFork
+          nowMs={BASE_TS + 60_000}
+          onCopy={() => {}}
+          onFork={() => {}}
+        />
+      </div>
+      {showUncontrolledPane ? (
+        <div id="ui045-r2-pane-host" style={{ height: 260, display: "flex", flexDirection: "column" }}>
+          <ConversationPane pane={uncontrolledPane} items={uncontrolledItems} showUserMessageNavRail={false} />
+        </div>
+      ) : null}
+      {showReader ? (
+        <WorkspaceReader
+          store={readerStore}
+          sessionScopeKey="ui045-scope"
+          isDesktopClient={isDesktopClient}
+          isAndroidContainer={false}
+          collectedQuoteCount={quotedTexts.length}
+          onQuoteSelection={payload => {
+            setQuotedTexts(prev => [...prev, payload.text]);
+          }}
+        />
+      ) : null}
+      <QuoteSelectionToolbar
+        containerRef={hostRef}
+        sessionKey="ui045-session"
+        enabled={!showReader}
+        isDesktopClient={isDesktopClient}
+        isAndroidContainer={false}
+        inMobileFullScreen={inMobileFullScreen}
+        collectedQuoteCount={quotedTexts.length}
+        onQuoteSelection={payload => {
+          setQuotedTexts(prev => [...prev, payload.text]);
+          return { ok: true, count: quotedTexts.length + 1 };
+        }}
+      />
+    </div>
+  );
+}
+
 function ConversationDomFixtureApp() {
   const [scene, setScene] = useState<string>("main-layers");
   const runtimeErrorsRef = useRef<string[]>([]);
@@ -4114,6 +4237,7 @@ function ConversationDomFixtureApp() {
         {scene === "lpk-p0-dom-catalog-01" ? <SceneLpkP0DomCatalog01 /> : null}
         {scene === "aba-cross-width-race" ? <SceneAbaCrossWidthRace /> : null}
         {scene === "c1-c2-cross-checks" ? <SceneC1C2CrossChecks /> : null}
+        {scene === "ui045-device-surface" ? <SceneUi045DeviceSurface /> : null}
       </div>
     </TooltipProvider>
   );
@@ -9872,5 +9996,259 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     assert.equal(res.ariaLabel, "预览图片：截图", "已绑定的媒体无障碍属性不得被流式重绘洗掉");
     assert.equal(res.sameVideoBtn, true, "流式追加同块文本时必须原位保留视频封面按钮实例");
     assert.match(res.text, /继续流式追加新文本[\s\S]*视频流式说明[\s\S]*新增第三项纯文本/, "周边新增流式文本与新列表项必须同步更新");
+  });
+});
+
+describe("[UI-045] 桌面粗指针无悬停主机单源表面形态 DOM 回归", () => {
+  let session = null;
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-ui045-surface-");
+  });
+
+  after(async () => {
+    await session?.close();
+  });
+
+  test("UI-045：桌面客户端粗指针无悬停下未悬停操作栏隐藏、悬停显现、划词弹 PC 浮动条；桌面网页缩窄 390px 回退手机态", async () => {
+    await session.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await session.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    const coarseMatched = await session.cdp.eval(`window.matchMedia("(hover: none) and (pointer: coarse)").matches`);
+    assert.equal(coarseMatched, true, "前置条件：CDP 注入后浏览器必须命中 (hover: none) and (pointer: coarse)");
+
+    await session.cdp.eval(`window.__convDom.setScene("ui045-device-surface")`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector("#ui045-asst-text") && window.__ui045)`, { timeoutMs: 6000 });
+    await waitForPageCondition(session.cdp, `document.documentElement.dataset.uiSurface === "desktop"`, { timeoutMs: 4000 });
+    await session.cdp.eval(`(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      return 1;
+    })()`);
+    const desktopRootAttrs = await session.cdp.eval(
+      `({ host: document.documentElement.dataset.hostPlatform, surface: document.documentElement.dataset.uiSurface })`,
+    );
+    assert.deepEqual(desktopRootAttrs, { host: "desktop-app", surface: "desktop" }, "组件 useDeviceSurface 必须自动将 :root 同步为 desktop-app / desktop");
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1, button: "none" });
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+    const desktopIdle = await session.cdp.eval(`(() => {
+      const userBar = document.querySelector('[data-message-id="ui045-user-1"] [data-role="message-actions"]');
+      const asstMore = document.querySelector('[data-message-id="ui045-asst-1"] [data-role="message-more-button"]');
+      return {
+        userBarOpacity: userBar ? parseFloat(getComputedStyle(userBar).opacity) : -1,
+        asstMoreOpacity: asstMore ? parseFloat(getComputedStyle(asstMore).opacity) : -1,
+      };
+    })()`);
+    assert.ok(desktopIdle.userBarOpacity <= 0.05, `桌面粗指针主机未悬停时用户消息操作栏必须隐藏，实际 opacity=${desktopIdle.userBarOpacity}`);
+    assert.ok(desktopIdle.asstMoreOpacity <= 0.05, `桌面粗指针主机未悬停时助手更多按钮必须隐藏，实际 opacity=${desktopIdle.asstMoreOpacity}`);
+
+    // 悬停到用户消息上：操作栏必须显现
+    const userPt = await session.cdp.eval(`(() => {
+      const r = document.querySelector('#ui045-user-text').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: userPt.x, y: userPt.y, button: "none" });
+    await session.cdp.eval(`new Promise(r => setTimeout(r, 220))`);
+    const desktopHovered = await session.cdp.eval(`(() => {
+      const userBar = document.querySelector('[data-message-id="ui045-user-1"] [data-role="message-actions"]');
+      return userBar ? parseFloat(getComputedStyle(userBar).opacity) : -1;
+    })()`);
+    assert.ok(desktopHovered >= 0.95, `桌面粗指针主机悬停消息后操作栏必须显现，实际 opacity=${desktopHovered}`);
+
+    const selectAsstAndReadBars = async (start, end, mode, waitMs = 320) => {
+      await session.cdp.eval(`(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+        const p = document.querySelector('#ui045-asst-text');
+        if (${JSON.stringify(mode)} === "touch-drag") {
+          p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "touch" }));
+        }
+        const range = document.createRange();
+        range.setStart(p.firstChild, ${start});
+        range.setEnd(p.firstChild, ${end});
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        if (${JSON.stringify(mode)} === "mouse") {
+          p.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }));
+        } else if (${JSON.stringify(mode)} === "touch-up") {
+          p.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "touch" }));
+        }
+        return sel.toString();
+      })()`);
+      await session.cdp.eval(`new Promise(r => setTimeout(r, ${waitMs}))`);
+      return session.cdp.eval(`(() => ({
+        pcBar: document.querySelectorAll('[data-role="quote-selection-toolbar"]').length,
+        mobileBar: document.querySelectorAll('[data-role="quote-mobile-bar"]').length,
+      }))()`);
+    };
+
+    // 划选助手正文：应弹 PC 浮动条，且绝不弹手机吸底条
+    const desktopQuote = await selectAsstAndReadBars(2, 16, "mouse");
+    assert.equal(desktopQuote.mobileBar, 0, "桌面客户端粗指针主机划词绝不得弹出手机吸底条");
+    assert.equal(desktopQuote.pcBar, 1, "桌面客户端粗指针主机划词必须弹出 PC 浮动划词条");
+
+    // MUST-1（第 1 轮返工）：桌面表面触屏划选（含 pointerdown(touch)+selectionchange 拖选区手柄无新 pointerup，及 selectionchange+pointerup(touch)）均须走 220ms 防抖弹出 PC 浮动条且绝不弹手机吸底条
+    const desktopTouchDragQuote = await selectAsstAndReadBars(4, 18, "touch-drag");
+    assert.equal(desktopTouchDragQuote.pcBar, 1, "MUST-1：桌面表面触屏选字（pointerdown(touch)+selectionchange 无新 pointerup）220ms 后必须弹出 PC 浮动划词条");
+    assert.equal(desktopTouchDragQuote.mobileBar, 0, "MUST-1：桌面表面触屏选字绝不得弹出手机吸底条");
+
+    const desktopTouchUpQuote = await selectAsstAndReadBars(6, 20, "touch-up");
+    assert.equal(desktopTouchUpQuote.pcBar, 1, "MUST-1：桌面表面触屏划选（selectionchange + pointerup(touch)）220ms 后必须弹出 PC 浮动划词条");
+    assert.equal(desktopTouchUpQuote.mobileBar, 0, "MUST-1：桌面表面触屏划选绝不得弹出手机吸底条");
+
+    // MUST-2（第 1 轮返工）：桌面客户端窄窗 640×900（uiSurface="desktop", inMobileFullScreen=true）收集引用后须渲染 [data-role="quote-mobile-dock"]
+    await session.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 640,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await session.cdp.eval(`(() => {
+      window.getSelection()?.removeAllRanges();
+      document.dispatchEvent(new Event("selectionchange"));
+      window.__ui045.clearQuotedTexts();
+      window.__ui045.setInMobileFullScreen(true);
+      return 1;
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    await selectAsstAndReadBars(2, 16, "mouse", 200);
+    await session.cdp.eval(`(() => {
+      const btn = document.querySelector('[data-role="quote-selection-quote-btn"]');
+      btn?.click();
+      return Boolean(btn);
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const narrowDesktopDock = await session.cdp.eval(`(() => {
+      const dock = document.querySelector('[data-role="quote-mobile-dock"]');
+      return {
+        surface: document.documentElement.dataset.uiSurface,
+        dockCount: document.querySelectorAll('[data-role="quote-mobile-dock"]').length,
+        dockText: dock ? (dock.textContent || "").trim() : "",
+      };
+    })()`);
+    assert.equal(narrowDesktopDock.surface, "desktop", "MUST-2：桌面客户端 640×900 窄窗交互表面仍须锁定 desktop");
+    assert.equal(narrowDesktopDock.dockCount, 1, "MUST-2：桌面客户端窄窗全屏留页收集引用后必须渲染 [data-role=quote-mobile-dock]");
+    assert.match(narrowDesktopDock.dockText, /已引用\s*1\s*处.*返回会话/, "MUST-2：底部 Dock 必须展示已引用计数与返回会话按钮");
+
+    // MUST-3（第 1 轮返工）：无全局 __ELVES_CLIENT__ 时挂载受控 <WorkspaceReader isDesktopClient={true} /> 于 640×900 窄窗并触发 resize，:root 必须保持 desktop-app / desktop 零篡改
+    await session.cdp.eval(`(() => {
+      delete window.__ELVES_CLIENT__;
+      window.__ui045.setInMobileFullScreen(false);
+      window.__ui045.setShowReader(true);
+      return 1;
+    })()`);
+    await session.cdp.eval(`new Promise(r => setTimeout(r, 150))`);
+    await session.cdp.eval(`(() => {
+      window.dispatchEvent(new Event("resize"));
+      return 1;
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const controlledReaderRoot = await session.cdp.eval(`({
+      host: document.documentElement.dataset.hostPlatform,
+      surface: document.documentElement.dataset.uiSurface,
+    })`);
+    assert.deepEqual(
+      controlledReaderRoot,
+      { host: "desktop-app", surface: "desktop" },
+      "MUST-3：受控 isDesktopClient=true（无全局 __ELVES_CLIENT__）挂载 WorkspaceReader 窄窗并触发 resize 后，:root 绝不得被反向篡改为 desktop-web / mobile",
+    );
+    await session.cdp.eval(`(() => {
+      window.__ui045.setShowReader(false);
+      return 1;
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+    // MUST-R2-3（第 2 轮返工）：未显式传 isDesktopClient prop 的 <ConversationPane />（仅挂全局 window.__ELVES_CLIENT__）在 640×900 桌面窄窗下鼠标右键消息气泡必须弹出上下文菜单，绝不得被 buildMessageRowProps 的 === true 强转为 false 吞掉右键
+    await session.cdp.eval(`(() => {
+      window.__ELVES_CLIENT__ = { open: () => {} };
+      window.__ui045.setShowUncontrolledPane(true);
+      return 1;
+    })()`);
+    await waitForPageCondition(session.cdp, `Boolean(document.querySelector('[data-message-id="ui045-r2-u1"] .user-bubble'))`, { timeoutMs: 4000 });
+    const r2ContextMenu = await session.cdp.eval(`(() => {
+      const bubble = document.querySelector('[data-message-id="ui045-r2-u1"] .user-bubble');
+      const r = bubble.getBoundingClientRect();
+      bubble.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 2, pointerType: "mouse", clientX: Math.round(r.left + 20), clientY: Math.round(r.top + 12) }));
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: Math.round(r.left + 20), clientY: Math.round(r.top + 12) });
+      bubble.dispatchEvent(ev);
+      return { defaultPrevented: ev.defaultPrevented };
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const r2MenuCount = await session.cdp.eval(`document.querySelectorAll('[role="menu"]').length`);
+    assert.equal(
+      r2ContextMenu.defaultPrevented,
+      true,
+      "MUST-R2-3：640×900 桌面桥环境下未显式传 isDesktopClient 的 ConversationPane 鼠标右键必须接管上下文菜单",
+    );
+    assert.equal(r2MenuCount, 1, "MUST-R2-3：640×900 桌面桥环境下未显式传 isDesktopClient 的 ConversationPane 右键消息气泡必须弹出上下文菜单");
+
+    // Carbon #3：同场景右键消息内图片缩略图（经过 MessageMediaStrip -> useImageContextMenu -> ContextMenu），也不得因默认 = false 短路桌面桥吞掉「复制图片」菜单
+    await session.cdp.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const r2ImageCtxMenu = await session.cdp.eval(`(() => {
+      const imgBtn = document.querySelector('[data-message-id="ui045-r2-u1"] .user-attachments button, [data-message-id="ui045-r2-u1"] img');
+      if (!imgBtn) return { found: false, defaultPrevented: false };
+      const r = imgBtn.getBoundingClientRect();
+      imgBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 2, pointerType: "mouse", clientX: Math.round(r.left + 8), clientY: Math.round(r.top + 8) }));
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: Math.round(r.left + 8), clientY: Math.round(r.top + 8) });
+      imgBtn.dispatchEvent(ev);
+      return { found: true, defaultPrevented: ev.defaultPrevented };
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const r2ImgMenuText = await session.cdp.eval(`Array.from(document.querySelectorAll('[role="menu"]')).map(el => el.textContent || "").join("|")`);
+    assert.equal(r2ImageCtxMenu.found, true, "Carbon #3 前置：用户消息图片附件缩略图应渲染");
+    assert.equal(r2ImageCtxMenu.defaultPrevented, true, "Carbon #3：未显式传 isDesktopClient 时 640×900 桌面桥右键图片缩略图必须接管菜单");
+    assert.match(r2ImgMenuText, /复制图片/, "Carbon #3：未显式传 isDesktopClient 时 640×900 桌面桥右键图片缩略图必须弹出「复制图片」菜单");
+
+    await session.cdp.eval(`(() => {
+      window.__ui045.setShowUncontrolledPane(false);
+      delete window.__ELVES_CLIENT__;
+      return 1;
+    })()`);
+    await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+    // 切到桌面网页窄屏 390×844：由组件 useDeviceSurface 自动驱动 :root 回退到手机端表面（操作栏常显 + 划词出手机吸底条）
+    await session.cdp.eval(`(() => {
+      window.getSelection()?.removeAllRanges();
+      document.dispatchEvent(new Event("selectionchange"));
+      window.__ui045.setIsDesktopClient(false);
+      return 1;
+    })()`);
+    await session.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await waitForPageCondition(session.cdp, `document.documentElement.dataset.uiSurface === "mobile"`, { timeoutMs: 4000 });
+    const mobileRootAttrs = await session.cdp.eval(
+      `({ host: document.documentElement.dataset.hostPlatform, surface: document.documentElement.dataset.uiSurface })`,
+    );
+    assert.deepEqual(
+      mobileRootAttrs,
+      { host: "desktop-web", surface: "mobile" },
+      "切桌面网页窄屏后组件 useDeviceSurface 必须自动将 :root 切为 desktop-web / mobile",
+    );
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1, button: "none" });
+    await session.cdp.eval(`new Promise(r => setTimeout(r, 200))`);
+    const mobileIdle = await session.cdp.eval(`(() => {
+      const userBar = document.querySelector('[data-message-id="ui045-user-1"] [data-role="message-actions"]');
+      return userBar ? parseFloat(getComputedStyle(userBar).opacity) : -1;
+    })()`);
+    assert.ok(mobileIdle >= 0.95, `窄屏手机表面未悬停时消息操作栏应常显，实际 opacity=${mobileIdle}`);
+
+    const mobileQuote = await selectAsstAndReadBars(2, 16, "none");
+    assert.equal(mobileQuote.mobileBar, 1, "窄屏手机表面划词必须弹出手机吸底条");
+    assert.equal(mobileQuote.pcBar, 0, "窄屏手机表面划词不得同时弹出 PC 浮动条");
+
+    // 恢复默认视口
+    await session.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await session.cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
   });
 });

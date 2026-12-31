@@ -1,4 +1,4 @@
-import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner } from "@elves/ui";
+import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, useDeviceSurface } from "@elves/ui";
 import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createWorkspaceCopyCommands } from "./clipboard/workspaceCopyCommands";
@@ -169,7 +169,6 @@ import {
   type ReaderSubagentItem,
   type SideSessionMenuSnapshot,
   isValidReaderThreadId,
-  useEffectiveMobile,
   useReaderStore,
 } from "./reader/index";
 import { clearTopQuotesOnlyFromDraft, openSideFullPageWithFocusPolicy, type SidePaneRuntimeHandle, SideSessionView } from "./reader/SideSessionView";
@@ -3310,7 +3309,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const mainDraftScheduledAtMs = useComposerDraftStore(selectMainComposerScheduledAtMs);
   const mainDraftCompactMode = useComposerDraftStore(selectMainComposerCompactMode);
   const mainCollectedQuoteCount = useComposerDraftStore(selectMainComposerQuoteCount);
-  const effectiveIsMobile = useEffectiveMobile(undefined, isAndroidContainer);
+  const deviceSurface = useDeviceSurface({ isDesktopClient, isAndroidContainer });
+  // UI-045 布局与交互表面正交解耦：uiSurface 控制交互表面（桌面窄窗保持 desktop 悬停与 PC 划词条），
+  // useSidebarDrawer 控制三列分栏空间（与 WorkspaceApp/WorkspaceReader 同一把尺子，<=760px 统一切紧凑抽屉与覆盖整页，防止桌面窄窗侧边会话落入无 <aside> 黑洞）。
+  const effectiveIsMobile = deviceSurface.useSidebarDrawer;
   const [fileSearch, setFileSearch] = useState<WorkspaceFileMentionSearchState>({ list: [], loading: false, phase: "idle", errorMessage: "" });
   const [inlineOp, setInlineOp] = useState<InlineOpState>({ ...IDLE_INLINE_EDIT_FIELDS, retryId: null });
   const [inlineErrorRevision, setInlineErrorRevision] = useState(0);
@@ -6834,9 +6836,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     (side: ReaderSideSessionData, opts?: { readonly onViewReady?: () => void; readonly preparedView?: boolean }) => {
       const targetId = typeof side?.threadId === "string" ? side.threadId.trim() : "";
       if (!activeScopeKey || !targetId || !isValidReaderThreadId(targetId) || targetId === selectedThreadId) return;
-      const isCoarseNoHoverMobileWeb =
-        !isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
-      const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer || isCoarseNoHoverMobileWeb;
+      const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer;
       if (!isMobileOrAndroid) {
         if (
           openDesktopSideThreadTab({
@@ -7144,9 +7144,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       onShowSideCreation: record => {
         pendingSideFocusRef.current.arm(record.id);
         const cur = sideCreateGuardStateRef.current;
-        const coarseTouchMobile =
-          !cur.isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
-        if (!cur.effectiveIsMobile && !isAndroidContainer && !coarseTouchMobile && cur.activeScopeKey) {
+        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
           if (sideCreationHandlesRef.current.has(record.id)) return;
           // 按 6072e9be6 恢复（LP-0667）：桌面等待标签经 openDesktopSideCreationTab 守卫，手机/Android 同步返回 null 放行走整页等待。
           const handle = openDesktopSideCreationTab({
@@ -7215,9 +7213,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canPersist: payload.canPersist,
         };
         const pcEntry = [...sideCreationHandlesRef.current.entries()].find(([, entry]) => !entry.canceled);
-        const coarseTouchMobile =
-          !cur.isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
-        if (!cur.effectiveIsMobile && !isAndroidContainer && !coarseTouchMobile && cur.activeScopeKey) {
+        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
           const store = getReaderState();
           if (pcEntry) {
             const [reqId, entry] = pcEntry;
@@ -9881,10 +9877,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         </form>
       </ContainerDialog>
       {/* 按 6072e9be6 恢复（LP-0682 分支 4）：手机/Android 新建侧边等待整页复用 MobileScreen（220ms/165ms 动效、inert 引用计数锁、Tab 焦点陷阱） */}
-      {(effectiveIsMobile ||
-        isAndroidContainer ||
-        (!isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true)) &&
-      mobileSideCreation
+      {(effectiveIsMobile || isAndroidContainer) && mobileSideCreation
         ? (() => {
             const vm = resolveMobileSideCreationViewModel(mobileSideCreation);
             return (

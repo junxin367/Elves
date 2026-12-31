@@ -128,14 +128,6 @@ function findActiveToolbarTransition(el: HTMLElement | null): Animation | null {
   }
 }
 
-export function isTouchOrMobileEnvironment(isAndroidContainer: boolean): boolean {
-  if (isAndroidContainer) return true;
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  if (window.matchMedia("(hover: none) and (pointer: coarse)").matches) return true;
-  if (window.matchMedia("(max-width: 760px)").matches && window.matchMedia("(pointer: coarse)").matches) return true;
-  return false;
-}
-
 export function clearBrowserSelection(): void {
   try {
     window.getSelection?.()?.removeAllRanges?.();

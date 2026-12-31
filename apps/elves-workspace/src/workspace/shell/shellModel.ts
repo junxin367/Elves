@@ -2,6 +2,7 @@ import { backgroundTaskCount, normalizeBackgroundTasks } from "../../../../../as
 import { normalizeUnixTimestampMs } from "../../../../../assets/harness/format.js";
 import { copySessionId, formatSessionIdForCopy as rawFormatSessionIdForCopy } from "../../../../../assets/harness/session-id-copy.js";
 import { sessionStatusPresentation, sessionWaitingDetails } from "../../../../../assets/harness/session-status.js";
+import { MOBILE_SURFACE_BREAKPOINT_PX, resolveDeviceSurfaceSnapshot } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import { type FlattenedSidebarItem, flattenSidebarTree, type VirtualSidebarProjectGroup, type VirtualSidebarThread } from "../../engines/virtual/sidebarTree";
 import type { SidebarThreadSummary, WorkspaceInstanceSummary } from "../../stores/sessionStore";
 import { isWslExecutionInstance } from "./openInModel";
@@ -26,8 +27,8 @@ export const MAIN_NAV_UPDATE_GAP_PX = 8;
 export const MACOS_TRAFFIC_LIGHTS_TOP_INSET_PX = 38;
 /** 移动端底部导航栏固定基础高度（1px 顶线 + 7px 上边距 + 44px 按钮 + 8px 下边距 = 60px，再叠加安全区） */
 export const MOBILE_BOTTOM_NAV_HEIGHT_PX = 60;
-/** 手机网页 / 移动端响应式切换断点（<= 760px） */
-export const MOBILE_NAV_BREAKPOINT_PX = 760;
+/** 手机网页 / 移动端响应式切换断点（<= 760px，源自 deviceSurface.ts 单一真源） */
+export const MOBILE_NAV_BREAKPOINT_PX = MOBILE_SURFACE_BREAKPOINT_PX;
 
 /** 工作区运行端类型 */
 export type ShellPlatform = "desktop" | "web" | "pwa" | "android";
@@ -57,7 +58,9 @@ export interface MainNavigationOptions {
   readonly isSessionWindow?: boolean;
   /** 视口宽度（px），用于 Web / PWA 判断是否切入移动端底部导航 */
   readonly viewportWidth?: number;
-  /** 是否为无悬停粗指针触屏设备（如平板/手机横屏） */
+  /** 是否属于移动 OS 网页（Android/iOS/iPadOS/HarmonyOS），用于区分横屏移动网页与宽屏桌面网页 */
+  readonly isMobileOs?: boolean;
+  /** @deprecated UI-045：宽屏桌面 OS 网页不再因静态粗指针切换移动端底栏；保留可选字段仅兼容旧调用签名 */
   readonly isCoarseNoHover?: boolean;
 }
 
@@ -94,29 +97,37 @@ const SETTINGS_NAV_ITEM: MainNavItemDescriptor = Object.freeze({
  * 判断当前环境是否应展示移动端底部双按钮栏（左「设置」、右「退出登录」）。
  * 用户要求远程会话保留在 Elves 本机 Harness 中：主导航固定为会话、远程会话；代理设置、会话管理仍由独立代理管理器承载；网页、PWA、Android 仅显示会话。切页保留当前会话、草稿、侧边标签及阅读位置。
  * 用户要求手机恢复旧版底部两个独立按钮；PC 网页保留菜单，Windows 仍直接打开设置。
- * 用户要求手机网页与 Android 无主导航：760px 沿用会话抽屉断点；粗指针无悬停及 Android 容器兼顾横屏。只移动同一个设置按钮，保留 appearance-button 的退出锁定与设置入口，不创建重复 ID。
+ * 用户要求手机网页与 Android 无主导航：760px 沿用会话抽屉断点；移动 OS 网页与 Android 容器兼顾横屏。只移动同一个设置按钮，保留 appearance-button 的退出锁定与设置入口，不创建重复 ID。
+ * 用户要求（UI-045）：统一委托 deviceSurface.ts 单一真源，桌面端与宽屏桌面 OS 网页不再因静态粗指针误切移动端底栏。
  * 用户要求（2026-12-07）：仅 PC 独立客户端主工作区（排除独立会话窗口）在左侧主导航「设置」按钮正上方提供无弹窗直触自动更新入口。按需动态加载更新模块，网页端、手机端与独立会话窗口不加载此模块。
  */
-export function shouldUseMobileBottomNav(platform: ShellPlatform, options: Pick<MainNavigationOptions, "viewportWidth" | "isCoarseNoHover"> = {}): boolean {
-  if (platform === "desktop") return false;
-  if (platform === "android") return true;
-  if (options.isCoarseNoHover === true) return true;
-  if (typeof options.viewportWidth === "number" && Number.isFinite(options.viewportWidth)) {
-    return options.viewportWidth <= MOBILE_NAV_BREAKPOINT_PX;
-  }
-  return false;
+export function shouldUseMobileBottomNav(
+  platform: ShellPlatform,
+  options: Pick<MainNavigationOptions, "viewportWidth" | "isMobileOs" | "isCoarseNoHover"> = {},
+): boolean {
+  return resolveDeviceSurfaceSnapshot({
+    isDesktopClient: platform === "desktop",
+    isAndroidContainer: platform === "android",
+    viewportWidth: options.viewportWidth,
+    userAgentDataMobile: options.isMobileOs === true,
+  }).useMobileBottomNav;
 }
 
 /**
  * 判断左侧会话栏是否应切换为覆盖式抽屉模式（与 `shouldUseMobileBottomNav` 严格解耦）：
  * - 用户要求窄 PC 客户端（<= 760px）保留 52px 左侧主导航，但会话栏必须同样切入抽屉模式，绝不能在 390px 窗口把正文挤成极窄竖条；
- * - Android 容器及粗指针无悬停设备（即 `shouldUseMobileBottomNav` 为真时）同步沿用抽屉模式。
+ * - Android 容器及移动 OS 网页同步沿用抽屉模式（统一委托 deviceSurface.ts 单一真源）。
  */
-export function shouldUseSidebarDrawer(platform: ShellPlatform, options: Pick<MainNavigationOptions, "viewportWidth" | "isCoarseNoHover"> = {}): boolean {
-  if (typeof options.viewportWidth === "number" && Number.isFinite(options.viewportWidth) && options.viewportWidth <= MOBILE_NAV_BREAKPOINT_PX) {
-    return true;
-  }
-  return shouldUseMobileBottomNav(platform, options);
+export function shouldUseSidebarDrawer(
+  platform: ShellPlatform,
+  options: Pick<MainNavigationOptions, "viewportWidth" | "isMobileOs" | "isCoarseNoHover"> = {},
+): boolean {
+  return resolveDeviceSurfaceSnapshot({
+    isDesktopClient: platform === "desktop",
+    isAndroidContainer: platform === "android",
+    viewportWidth: options.viewportWidth,
+    userAgentDataMobile: options.isMobileOs === true,
+  }).useSidebarDrawer;
 }
 
 /** 仅 Web / PWA / Android 允许展示退出登录动作；桌面本机客户端不提供退出登录。 */

@@ -44,7 +44,7 @@ export function PendingThinkingCommandRow({ reducedMotion }: { readonly reducedM
       data-reduced-motion={reducedMotion ? "true" : "false"}
       className="command-group running thinking-group mt-[2px] mb-2 min-w-0 text-muted [overflow-x:clip]"
     >
-      <div className="command-group-summary grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] items-center gap-1.5 rounded-[6px] px-0 py-[3px] text-left text-[1rem] leading-[1.4] text-inherit select-none [-webkit-user-select:none]">
+      <div className="command-group-summary grid w-fit max-w-full min-w-0 min-h-[26px] surface-mobile:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] items-center gap-1.5 rounded-[6px] px-0 py-[3px] text-left text-[1rem] leading-[1.4] text-inherit select-none [-webkit-user-select:none]">
         <span
           className="command-group-state relative grid h-4 w-4 shrink-0 place-items-center text-muted [&>*]:col-start-1 [&>*]:row-start-1"
           aria-hidden="true"
@@ -213,10 +213,10 @@ function CommandGroupBlock({
           onToggle?.(next);
         }}
         className={cn(
-          // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带）：桌面保持 width:fit-content 三列网格，触屏 hover:none 与 <=760px 均保证 32px 最小点击高度并启用 touch-action: manipulation。
+          // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带；UI-045 单一真源收口）：桌面保持 width:fit-content 三列网格，移动端（surface-mobile）保证 32px 最小点击高度并启用 touch-action: manipulation。
           // 用户要求（2026-12-23）：仅手机端由 workspace-app.css 扩展为 width:100%（16px minmax(0, max-content) 12px），使同行空白区域均可点击展开/收起工具；PC 与桌面窄窗（[data-mobile-nav="false"]）保持 w-fit。
           // 用户要求（2026-12-23）：移除悬停提亮（hover:text-fg）与按压降透（active:opacity-75），避免点击过程分组时出现高亮或闪烁（与第 3 层 ActivityStepItemDetails 保持一致）；保留手型光标、展开/收起箭头状态切换与键盘焦点 1px 内描边（elves-focus-ring）。
-          "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px] touch-manipulation",
+          "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] surface-mobile:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px] touch-manipulation",
           "text-left text-[1rem] leading-[1.4] text-inherit",
           "select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
         )}
@@ -579,9 +579,7 @@ export function ActivityGroup({
           // 用户要求滑动期间绝不误触「用时 42秒 >」等整行摘要的悬停高亮，且鼠标稳定悬停满 >= 300ms 才平滑提亮文字（移出 0ms 即时复位）。
           "transition-[color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
-          canUserToggle
-            ? "cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
-            : "uncollapsible is-placeholder cursor-default",
+          canUserToggle ? "cursor-pointer hover:text-fg touch-manipulation" : "uncollapsible is-placeholder cursor-default",
         )}
       >
         {showSummary ? (
@@ -647,7 +645,7 @@ export function ActivityGroup({
                     key="trailing-work-slot"
                     aria-hidden="true"
                     data-trailing-work-slot="true"
-                    className="pointer-events-none select-none mt-[2px] mb-2 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] py-[3px] text-[1rem] leading-[1.4]"
+                    className="pointer-events-none select-none mt-[2px] mb-2 min-h-[26px] surface-mobile:min-h-[32px] py-[3px] text-[1rem] leading-[1.4]"
                   >
                     {"\u00A0"}
                   </div>,

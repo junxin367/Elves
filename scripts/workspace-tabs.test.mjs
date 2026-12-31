@@ -3390,14 +3390,9 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       "workspace-app.css 须集中定义 --reader-tab-selected-bg",
     );
     assert.equal(
-      appWorkspaceSheet.allRules.some(
-        rule =>
-          rule.selectorText === ".workspace-reader-tab:not(.selected):hover" &&
-          Array.isArray(rule.media) &&
-          rule.media.some(m => m.includes("hover: hover") && m.includes("pointer: fine")),
-      ),
+      appWorkspaceSheet.allRules.some(rule => rule.selectorText === ':root:not([data-ui-surface="mobile"]) .workspace-reader-tab:not(.selected):hover'),
       true,
-      "未选中标签 hover 须限制在精细指针设备，避免触屏粘滞",
+      '未选中标签 hover 须由 :root:not([data-ui-surface="mobile"]) 单一真源限制在桌面表面，避免触屏粘滞与粗指针桌面失效',
     );
 
     // 3) 校验拆分后行数门禁（SideSessionMenu.tsx 与 SideSessionMenuParts.tsx 均 <= 850 行）与 globalInputHooks 侧边能力校验

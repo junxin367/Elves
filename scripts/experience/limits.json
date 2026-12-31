@@ -129,7 +129,15 @@
     "E32.toggleHeavyMaxFrameMs": 50,
     "E32.reopenMissingHighlight": 0,
     "E32.keepAliveScrollDriftPx": 2,
-    "E32.keepAliveHeightCollapsePx": 2
+    "E32.keepAliveHeightCollapsePx": 2,
+    "E34.desktopMobileQuoteBar": 0,
+    "E34.desktopAlwaysVisibleActions": 0,
+    "E34.desktopHoverBroken": 0,
+    "E34.desktopTabCloseVisible": 0,
+    "E34.desktopMissingMainNav": 0,
+    "E34.mobileFallbackBroken": 0,
+    "E35.sunkSteerBubbles": 0,
+    "E35.droppedLoadedEarlierTurns": 0
   },
   "allowedFailures": {}
 }

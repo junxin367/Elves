@@ -257,21 +257,19 @@
     color: var(--accent-text, var(--accent));
   }
 
-  @media (max-width: 760px), (pointer: coarse) {
-    .boot-splash-logo,
-    .boot-logo {
-      width: 60px;
-      height: 60px;
-    }
+  :root[data-ui-surface="mobile"] .boot-splash-logo,
+  :root[data-ui-surface="mobile"] .boot-logo {
+    width: 60px;
+    height: 60px;
+  }
 
-    .boot-splash-title {
-      margin-top: 12px;
-      font-size: 21px;
-    }
+  :root[data-ui-surface="mobile"] .boot-splash-title {
+    margin-top: 12px;
+    font-size: 21px;
+  }
 
-    .boot-splash-status {
-      font-size: 12.5px;
-    }
+  :root[data-ui-surface="mobile"] .boot-splash-status {
+    font-size: 12.5px;
   }
 
   @media (prefers-reduced-motion: reduce) {

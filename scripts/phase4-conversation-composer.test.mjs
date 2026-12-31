@@ -13988,22 +13988,27 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
   assert.equal(typeof pmBridgeMod.focusPromptEditorAtEnd, "function", "prosemirrorPromptBridge 须导出 focusPromptEditorAtEnd");
   assert.equal(typeof pmBridgeMod.createPromptEndFocusController, "function", "prosemirrorPromptBridge 须导出 createPromptEndFocusController");
 
-  // 1) 跨端空编辑区自动聚焦判定
-  assert.equal(pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: false }) }), true);
+  // 1) 跨端空编辑区自动聚焦判定（UI-045 单一真源）
+  assert.equal(pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: false, viewportWidth: 1440 }), true);
   assert.equal(
-    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: true, matchMedia: () => ({ matches: true }) }),
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: true, viewportWidth: 1440 }),
     true,
     "Elves 客户端含粗指针仍自动聚焦空编辑区",
   );
   assert.equal(
-    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: true, isDesktopClient: false, matchMedia: () => ({ matches: false }) }),
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: true, isDesktopClient: false, viewportWidth: 1440 }),
     false,
     "Android 容器空编辑区不自动聚焦",
   );
   assert.equal(
-    pmBridgeMod.shouldAutoFocusEmptyPrompt({ isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: true }) }),
+    pmBridgeMod.shouldAutoFocusEmptyPrompt({
+      isAndroidContainer: false,
+      isDesktopClient: false,
+      viewportWidth: 390,
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile",
+    }),
     false,
-    "纯触屏移动网页空编辑区不自动聚焦",
+    "移动网页空编辑区不自动聚焦",
   );
 
   // 2) 有内容全端定位末尾；空编辑区仅 PC/Elves 聚焦
@@ -14059,6 +14064,8 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
       win,
       isAndroidContainer: Boolean(opts.android),
       isDesktopClient: Boolean(opts.elvesClient),
+      viewportWidth: opts.coarseTouch && !opts.elvesClient ? 390 : 1440,
+      ...(opts.coarseTouch && !opts.elvesClient ? { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile" } : {}),
       matchMedia: () => ({ matches: Boolean(opts.coarseTouch) }),
       getContext: () => ({
         isConnected: true,

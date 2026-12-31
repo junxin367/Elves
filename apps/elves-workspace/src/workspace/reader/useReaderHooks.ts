@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useDeviceSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import { type PanelPushController, type PanelSideSnapshot, createPanelPushController } from "../../engines/panel/panelPushController";
 import { type MobileReaderRouteItemPayload, type ReaderResizeSessionController, createReaderResizeSessionController } from "./readerInteractionModels";
 import { type ControllerHandledLoadResult, isControllerHandledLoadResult } from "./readerTypes";
@@ -92,25 +93,15 @@ export interface ReaderTabLoaders {
   onLoadTaskDetail?: (ctx: ReaderScopedLoadContext & { taskId: string }) => Promise<ReaderBackgroundTaskItem>;
 }
 
-function detectIsMobileViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  return window.innerWidth <= READER_MOBILE_BREAKPOINT_PX;
-}
-
-export function useEffectiveMobile(isMobileProp: boolean | undefined, isAndroidContainer: boolean): boolean {
-  const [viewportMobile, setViewportMobile] = useState<boolean>(() => detectIsMobileViewport());
-
-  useEffect(() => {
-    if (isMobileProp !== undefined || isAndroidContainer || typeof window === "undefined") return;
-    const handleResize = () => setViewportMobile(detectIsMobileViewport());
-    handleResize();
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, [isMobileProp, isAndroidContainer]);
-
-  if (isAndroidContainer) return true;
+// UI-045 单一真源收口：阅读器单栏覆盖布局与 WorkspaceApp/WorkspaceRootApp 统一复用 deviceSurface.useSidebarDrawer，删除手写 760px resize 监听并完整透传宿主标记。
+export function useEffectiveMobile(isMobileProp: boolean | undefined, isAndroidContainer?: boolean, isDesktopClient?: boolean): boolean {
+  const surface = useDeviceSurface({
+    ...(typeof isDesktopClient === "boolean" ? { isDesktopClient } : {}),
+    ...(typeof isAndroidContainer === "boolean" ? { isAndroidContainer } : {}),
+  });
+  if (surface.isAndroidContainer) return true;
   if (isMobileProp !== undefined) return isMobileProp;
-  return viewportMobile;
+  return surface.useSidebarDrawer;
 }
 
 function buildChangesCacheProjectKey(scopeKey: string, tab: ReaderTab): string {

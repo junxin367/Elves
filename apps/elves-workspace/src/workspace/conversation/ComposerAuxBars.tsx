@@ -434,8 +434,8 @@ export function resolveFastToggleBlockedReason(params: { readonly disabled?: boo
 
 /**
  * 输入区 Fast 闪电按钮（C-13，按 v0.1.3 基线还原 UIP-0109 / style.css:1361-1373 与 session-send-controller.js:1073-1086）：
- * - 28×28px（手机 max-width:760px 及触屏 pointer:coarse 下 32×36px）纯闪电图标按钮，禁用态 opacity: 0.45 / cursor: not-allowed；
- * - 悬停底色限定在 (hover:hover) and (pointer:fine) 且非禁用态，避免触屏残留 hover 态或禁用态悬停高亮；
+ * - 28×28px（移动端 surface-mobile 下 32×36px）纯闪电图标按钮，禁用态 opacity: 0.45 / cursor: not-allowed；
+ * - 悬停底色限定在桌面表面且非禁用态（由 @custom-variant hover 控制），避免移动端残留 hover 态或禁用态悬停高亮；
  * - 用户要求（UI-017 / DESIGN.md 46.1）：禁用/加载态使用 aria-disabled 保留禁用样式并响应点击展示明确原因提示，绝不静默无反应或触发切换；
  * - 桌面端工具栏内通过 `.fast-button + .model-button` 负外边距 `-6px` 紧贴模型名称左侧（手机 <=760px 归零避免重叠）。
  */
@@ -469,8 +469,8 @@ export function FastModeToggle({ enabled, loading = false, disabled = false, rea
           // 沿用 .icon-button 的 20px 字号与 1 倍行高（20px），键盘聚焦态附加输入框悬停底色，focus-visible 偏移 -1px 由 .elves-focus-ring 统一治理；
           // Base UI Popover 展开时会在 .model-button 前插入 focus-guard，改用通用兄弟选择器 ~ 使桌面端闭/展态均保持 margin-left:-6px（手机 <=760px 同步归零 0px）。
           "fast-button elves-focus-ring grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-[20px] leading-none text-muted select-none",
-          "[@media(hover:hover)_and_(pointer:fine)]:hover:not([aria-disabled=true]):bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-disabled:cursor-not-allowed aria-disabled:opacity-45",
-          "max-[760px]:h-9 max-[760px]:w-8 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-8 [&:not([hidden])~.model-button]:-ml-1.5 max-[760px]:[&:not([hidden])~.model-button]:ml-0",
+          "hover:not([aria-disabled=true]):bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-disabled:cursor-not-allowed aria-disabled:opacity-45",
+          "surface-mobile:h-9 surface-mobile:w-8 [&:not([hidden])~.model-button]:-ml-1.5 max-[760px]:[&:not([hidden])~.model-button]:ml-0",
         )}
       >
         <span className="fast-bolt relative block h-[18px] w-[18px]" aria-hidden="true">

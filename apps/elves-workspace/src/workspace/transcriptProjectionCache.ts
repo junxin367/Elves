@@ -1,5 +1,5 @@
 import { isVirtualSentTurn } from "../protocol/conversation/live-store";
-import { sentMessageIdentities } from "../protocol/queue/sent-display";
+import { isPartialTurnSummary, sentMessageIdentities } from "../protocol/queue/sent-display";
 import type { ThreadTurnItem, ThreadTurnRecord } from "../stores/threadLiveStore";
 import { shouldShowOptimisticMessageInTranscript } from "./conversation/conversationCoreModelHelpers";
 import type { ExtendedTranscriptItem } from "./conversation/UserMessageLayers";
@@ -22,6 +22,7 @@ interface IncrementalPrefixSummary {
   readonly prefixLength: number;
   readonly nativeUserIds: ReadonlySet<string>;
   readonly turnIds: ReadonlySet<string>;
+  readonly partialSummaryTurnIds: ReadonlySet<string>;
   readonly firstTurnSeq: number | null;
   readonly hasPendingInput: boolean;
 }
@@ -197,11 +198,15 @@ function collectTurnUserMessageIds(turn: ThreadTurnRecord, options: { readonly i
 function buildIncrementalPrefixSummary(turns: readonly ThreadTurnRecord[], prefixLength: number): IncrementalPrefixSummary {
   const nativeUserIds = new Set<string>();
   const turnIds = new Set<string>();
+  const partialSummaryTurnIds = new Set<string>();
   let hasPendingInput = false;
   for (let i = 0; i < prefixLength; i += 1) {
     const turn = turns[i];
     if (!turn) continue;
-    if (typeof turn.id === "string" && turn.id) turnIds.add(turn.id);
+    if (typeof turn.id === "string" && turn.id) {
+      turnIds.add(turn.id);
+      if (isPartialTurnSummary(turn)) partialSummaryTurnIds.add(turn.id);
+    }
     for (const item of turn.items ?? []) {
       if (!item || item.type !== "userMessage") continue;
       if (item.remotePendingInput && !item.remoteCompactionInput) {
@@ -214,7 +219,26 @@ function buildIncrementalPrefixSummary(turns: readonly ThreadTurnRecord[], prefi
   }
   const rawFirstSeq = (turns[0] as { readonly turnSeq?: unknown } | undefined)?.turnSeq;
   const firstTurnSeq = typeof rawFirstSeq === "number" && Number.isInteger(rawFirstSeq) ? rawFirstSeq : null;
-  return { prefixLength, nativeUserIds, turnIds, firstTurnSeq, hasPendingInput };
+  return { prefixLength, nativeUserIds, turnIds, partialSummaryTurnIds, firstTurnSeq, hasPendingInput };
+}
+
+function isEffectivePendingSteeringRecord(record: ConfirmedMessageRecord): boolean {
+  if (record.nativeMatched === true) return false;
+  return record.pendingSteering === true || record.item?.pendingSteering === true;
+}
+
+function isPartialTurnNativeHoleConfirmedRecord(
+  record: ConfirmedMessageRecord,
+  prefixSummary: IncrementalPrefixSummary,
+  tailTurn: ThreadTurnRecord,
+  tailId: string,
+): boolean {
+  const recordTurnId = typeof record.turnId === "string" ? record.turnId.trim() : "";
+  if (!recordTurnId) return false;
+  const inPartialTurn = (recordTurnId === tailId && isPartialTurnSummary(tailTurn)) || prefixSummary.partialSummaryTurnIds.has(recordTurnId);
+  if (!inPartialTurn) return false;
+  if (record.nativeMatched !== true && record.settled !== true) return false;
+  return !isEffectivePendingSteeringRecord(record);
 }
 
 function isRolledOutNativeConfirmedRecord(
@@ -231,7 +255,7 @@ function isRolledOutNativeConfirmedRecord(
   if (record.settled === true) return true;
   if (record.nativeMatched !== true) return false;
   if (windowIsKnown && knownTurnIdSet && recordTurnId && knownTurnIdSet.has(recordTurnId)) return true;
-  if (record.pendingSteering === true || record.item?.pendingSteering === true) return false;
+  if (isEffectivePendingSteeringRecord(record)) return false;
   if (!hasOlder || !recordTurnId || recordTurnId.startsWith("remote-confirmed-turn:")) return false;
   const rolledOutBySeq = typeof record.nativeTurnSeq === "number" && prefixSummary.firstTurnSeq !== null && record.nativeTurnSeq < prefixSummary.firstTurnSeq;
   return rolledOutBySeq || record.nativeTurnTerminal === true;
@@ -295,6 +319,12 @@ function partitionConfirmedForIncrementalTail(
     if (isRolledOutNativeConfirmedRecord(record, prefixSummary, tailId, knownTurnIdSet, windowIsKnown, hasOlder)) {
       continue;
     }
+    // 用户要求（UI-046 / 阶段 3.8-4）：与 withSentMessageDisplays 对齐，未完整分页摘要轮次中的已接替空洞记录免尾插，
+    // 同步保持增量尾轮投影复用（若与末轮存在身份碰撞则回退全量投影去重）。
+    if (isPartialTurnNativeHoleConfirmedRecord(record, prefixSummary, tailTurn, tailId)) {
+      if (ids.some(id => tailAllUserIds.has(id))) return null;
+      continue;
+    }
     return null;
   }
 
@@ -331,6 +361,10 @@ function mergeConfirmedFieldsIntoNativeUserMessage(nativeItem: ThreadTurnItem, r
   const needsFileAttachments = Boolean(prevFileAttachments && !Object.hasOwn(nativeRec, "fileAttachments"));
   const prevQuotedRefs = Array.isArray(prevRec?.quotedReferences) && prevRec.quotedReferences.length > 0 ? prevRec.quotedReferences : null;
   const needsQuotedRefs = Boolean(prevQuotedRefs && !(Array.isArray(nativeRec.quotedReferences) && nativeRec.quotedReferences.length > 0));
+  const prevQuotes = Array.isArray(prevRec?.quotes) && prevRec.quotes.length > 0 ? prevRec.quotes : null;
+  const needsQuotes = Boolean(prevQuotes && !(Array.isArray(nativeRec.quotes) && nativeRec.quotes.length > 0));
+  const prevSkills = Array.isArray(prevRec?.skills) && prevRec.skills.length > 0 ? prevRec.skills : null;
+  const needsSkills = Boolean(prevSkills && !(Array.isArray(nativeRec.skills) && nativeRec.skills.length > 0));
   const needsClientId = !nativeItem.clientId && typeof nativeItem.clientMessageId === "string" && nativeItem.clientMessageId.trim().length > 0;
   const needsConfirmedFlag = nativeItem.remoteConfirmedInput !== true;
   const needsPendingFalse = !nativeItem.remotePendingInput && nativeItem.remotePendingInput !== false;
@@ -341,6 +375,8 @@ function mergeConfirmedFieldsIntoNativeUserMessage(nativeItem: ThreadTurnItem, r
     !needsRemoteVideos &&
     !needsFileAttachments &&
     !needsQuotedRefs &&
+    !needsQuotes &&
+    !needsSkills &&
     !needsClientId &&
     !needsConfirmedFlag &&
     !needsPendingFalse
@@ -358,6 +394,8 @@ function mergeConfirmedFieldsIntoNativeUserMessage(nativeItem: ThreadTurnItem, r
     ...(needsRemoteVideos ? { remoteVideos: prevRemoteVideos! } : {}),
     ...(needsFileAttachments ? { fileAttachments: prevFileAttachments! } : {}),
     ...(needsQuotedRefs ? { quotedReferences: prevQuotedRefs!, quotePromptText: prevRec?.quotePromptText ?? "" } : {}),
+    ...(needsQuotes ? { quotes: prevQuotes! } : {}),
+    ...(needsSkills ? { skills: prevSkills! } : {}),
   } as ThreadTurnItem;
 }
 

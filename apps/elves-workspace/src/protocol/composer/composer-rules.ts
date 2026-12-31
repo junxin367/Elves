@@ -18,6 +18,7 @@ import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../ui/host-hooks";
 import { menuHorizontalLeft } from "../ui/position";
 import { parseEditableFileMentionPath } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { isInlineQuoteCandidate, normalizeQuoteInput } from "../../../../../assets/harness/features/quotes/model.js";
+import { isMobileUiSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 
 export { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath };
 
@@ -1726,12 +1727,8 @@ export function isMacShortcutPlatform(nav: any = globalThis.navigator): any {
 }
 
 export function isTouchOnlyShortcutEnvironment(): any {
-  if (typeof globalThis.matchMedia !== "function") return false;
-  try {
-    return globalThis.matchMedia("(hover: none) and (pointer: coarse)").matches;
-  } catch {
-    return false;
-  }
+  // UI-045 单一真源收口：宽屏桌面与桌面客户端即使存在粗指针也不按纯触屏 Enter 换行分流，仅 mobile 表面启用触屏快捷键规则。
+  return isMobileUiSurface();
 }
 
 export function isAppleTouchShortcutPlatform(nav: any = globalThis.navigator): any {

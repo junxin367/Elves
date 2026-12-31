@@ -307,7 +307,7 @@ function ReaderTabItem({
     >
       {/* 用户要求（2026-12-29，方案 A）：桌面端关闭按钮不单独占位，改为 Hover / 键盘聚焦时浮层叠加在标题右侧并配合渐隐让位；
           - 保留外框 34px 高、100px–220px 宽、10px 圆角与 1px 描边；主按钮维持 font-size 12px、line-height normal、7px 圆角、gap-[6px]；
-          - 桌面端（@media (hover: hover) and (pointer: fine)）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
+          - 桌面表面（:root:not([data-ui-surface="mobile"])）左右内距对称 9px（220px 宽标题槽 180px、100px 最小宽 60px，各 +25px）；
           - 触屏无悬停设备由 workspace-app.css 回退为 pr 6px + 常规流 24×24 关闭按钮常显占位，防止无法点击关闭或遮挡标题；
           - 标题取消 truncate（... 省略号），静止溢出沿用 quoteOverflowObserver 的 16px → transparent 线性渐隐，Hover / Focus 渐隐规则见 workspace-app.css。 */}
       {/* 用户要求（2026-12-20）：标签页禁止原生 hover 提示（移除 title，保留 aria-label 无障碍名称）。 */}
@@ -327,7 +327,7 @@ function ReaderTabItem({
       </button>
       {/* 用户要求（2026-12-20）：标签页内关闭按钮同步移除原生 title 提示，保留 aria-label 为「关闭<标题>」；
           用户要求（2026-12-29，方案 A + 图标居中修复）：
-          - 桌面态（@media (hover: hover) and (pointer: fine)）由 workspace-app.css 设为绝对定位（right: 4px，top/bottom: 0 + margin-block: auto 整数居中，
+          - 桌面表面（:root:not([data-ui-surface="mobile"])）由 workspace-app.css 设为绝对定位（right: 4px，top/bottom: 0 + margin-block: auto 整数居中，
             34px 高/内高 32px 外框内上/下/右内距全为 4px、含 1px 边框外距全为 5px，与外圆角 10px 满足同心圆角），默认隐藏且不占位，仅 Hover / :focus-visible 显现；
           - 触屏无悬停设备保留常规流 24×24 与 margin-right: 4px 常显占位；
           - 改用几何对称 <Icon name="close" size={14} /> 替代受字体基线度量影响偏下的 Unicode 字符「×」，配合 inline-flex 严格居中（0px 偏移）。 */}

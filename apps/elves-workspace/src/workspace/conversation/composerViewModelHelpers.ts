@@ -2,6 +2,7 @@
 // 从 composerViewModel.ts 拆分出的纯类型、能力判定、模型/权限/菜单映射与按钮/占位符文案推导辅助模块。
 // 所有对外导出仍由 composerViewModel.ts 原样 re-export，确保运行时行为 100% 等价。
 
+import { isMobileUiSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import { antigravityThreadId, claudeThreadId } from "../../protocol/session/capabilities";
 import {
   type ComposerModelCapability,
@@ -231,11 +232,8 @@ export function shiftOffsetItems<T extends ComposerOffsetItem>(items: readonly T
 }
 
 export function detectTouchShortcutEnvironment(): boolean {
-  if (typeof window === "undefined") return false;
-  const android = Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
-  if (android) return true;
-  if (typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+  // UI-045 单一真源收口：统一委托 deviceSurface.ts，宽屏桌面与桌面客户端不误判为纯触屏环境。
+  return isMobileUiSurface();
 }
 
 export function resolveNativeChangeStateLabel(change: ComposerPendingNativeSetting | null | undefined): "" | "待确认" | "确认中" | "待生效" {

@@ -1,20 +1,15 @@
+import { readCurrentDeviceSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
+
 /**
- * 判定当前是否属于禁止“锁屏/切后台回来被动抢回编辑框焦点”的移动端环境（Android App 容器或纯触屏粗指针网页）。
+ * 判定当前是否属于禁止“锁屏/切后台回来被动抢回编辑框焦点”的移动端环境（Android App 容器或移动表面）。
  * 用户反馈（2026-12-28）：手机端焦点不在编辑框时锁屏再亮屏会弹出系统「复制 / 分享 / 全选」浮层（粘贴为空）。
  * 后台焦点快照恢复仅服务 PC 桌面端（Windows 独立客户端 Alt+Tab 续写，见 docs/product-standards/clients/windows-workspace.md）；
- * Android App 与纯触屏移动网页禁止被动回焦空编辑框，避免非手势 focus() 与 ProseMirror 选区同步在系统层诱发异常浮层。
+ * UI-045 单一真源收口：直接委托 deviceSurface.ts::readCurrentDeviceSurface 完整读取目标窗口（含 coarseNoHover、4 项 Android 标识与 iPadOS 桌面模式），
+ * 桌面客户端与宽屏桌面网页即使粗指针主机也不误判为移动端。
  */
 export function isTouchOrAndroidNoPassiveFocusRestoreEnv(win: any = typeof window !== "undefined" ? window : undefined): boolean {
-  const targetWin = win;
-  if (!targetWin) return false;
-  if (typeof targetWin.__ELVES_CLIENT__?.open === "function") return false;
-  if (targetWin.ElvesAndroid && typeof targetWin.ElvesAndroid.postMessage === "function") return true;
-  if (typeof targetWin.matchMedia === "function") {
-    try {
-      if (targetWin.matchMedia("(hover: none) and (pointer: coarse)")?.matches === true) return true;
-    } catch {}
-  }
-  return false;
+  if (!win) return false;
+  return readCurrentDeviceSurface({}, win).uiSurface === "mobile";
 }
 
 export interface PromptFocusSnapshotElement {

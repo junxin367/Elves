@@ -194,7 +194,7 @@ export function ComposerAddMenuButton(props: ComposerAddMenuButtonExtendedProps)
               });
             }}
             // 按 v0.1.3 基线还原（UIP-0200，baseline-src style.css:2727-2731）：展开/按下/键盘聚焦与细指针悬停底色统一使用 --composer-hover（暗色 rgb(69,69,69)），触屏端不保留悬停底色。
-            className="composer-add-button elves-focus-ring inline-grid h-[30px] w-[30px] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-fg [@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover active:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-40"
+            className="composer-add-button elves-focus-ring inline-grid h-[30px] w-[30px] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-fg hover:enabled:bg-composer-hover active:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Icon name="plus" size={16} />
           </button>
@@ -480,7 +480,7 @@ export function ComposerModelEffortMenu({
               disabled={disabled}
               // 按 v0.1.3 基线还原（UIP-0115 / UIP-0117 / UIP-0118 / UIP-0122 / UIP-0206 / UIP-0207 / UIP-0209，baseline-src style.css:471,1356,1377-1378,1444,1923）：
               // 圆角 --radius-control(8px)、外层 overflow:hidden + text-overflow:ellipsis、展开/键盘聚焦与细指针悬停底色 --composer-hover（暗色 rgb(69,69,69)），桌面与手机共用。
-              className="model-button elves-focus-ring inline-flex max-w-[260px] min-w-0 flex-[0_1_auto] cursor-pointer items-center gap-1.5 overflow-hidden rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[7px] py-[5px] text-[length:var(--control-font-size-md,13px)] text-ellipsis whitespace-nowrap select-none [@media(hover:hover)_and_(pointer:fine)]:hover:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45 max-[760px]:min-h-[36px] max-[760px]:max-w-full"
+              className="model-button elves-focus-ring inline-flex max-w-[260px] min-w-0 flex-[0_1_auto] cursor-pointer items-center gap-1.5 overflow-hidden rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[7px] py-[5px] text-[length:var(--control-font-size-md,13px)] text-ellipsis whitespace-nowrap select-none hover:enabled:bg-composer-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-composer-hover aria-expanded:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45 max-[760px]:min-h-[36px] max-[760px]:max-w-full"
             >
               <span className="model-name min-w-0 truncate text-fg">{modelLabel}</span>
               {showEffortLabel ? <span className="model-effort shrink-0 text-muted">{effortLabel}</span> : null}

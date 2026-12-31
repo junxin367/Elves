@@ -1,12 +1,11 @@
 // 审批卡片通用展示区与特殊请求类型（Claude nativeDialog / permission / mcp / unknown）操作子组件：
 // 从 ApprovalDock.tsx 按职责拆分，保持每模块 <= 750 行并完整保留 6072e9be6 恢复逻辑与用户要求注释。
 
-import { Button, ConfirmDialog, HOVER_POPUP_DELAY_MS, Icon, Tooltip, cn, copyText, showToast } from "@elves/ui";
+import { Button, ConfirmDialog, HOVER_POPUP_DELAY_MS, Icon, Tooltip, cn, copyText, showToast, useDeviceSurface } from "@elves/ui";
 import { type ReactNode, type RefObject, useEffect, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { reloadThread } from "../../protocol/core/actions";
 import {
-  APPROVAL_DOCK_MOBILE_BREAKPOINT_PX,
   type ApprovalDecision,
   type ApprovalNativeDialogInfo,
   type ApprovalRequestItem,
@@ -43,32 +42,16 @@ export interface PendingApprovalConfirm {
   readonly onConfirm: () => void;
 }
 
-function detectMobileOrCoarseTouchViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  if (window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX) return true;
-  // 对齐 docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动：手机/触屏端（<= 760px 或粗指针无悬停）收口为单行底栏 + 底部操作表。
-  return typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
-}
-
-export function useIsMobileViewport(override?: boolean): boolean {
-  const [detected, setDetected] = useState(() => (override !== undefined ? override : detectMobileOrCoarseTouchViewport()));
-
-  useEffect(() => {
-    if (override !== undefined || typeof window === "undefined") return;
-    const update = () => setDetected(detectMobileOrCoarseTouchViewport());
-    update();
-    window.addEventListener("resize", update);
-    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(hover: none) and (pointer: coarse)") : null;
-    if (mq?.addEventListener) mq.addEventListener("change", update);
-    else mq?.addListener?.(update);
-    return () => {
-      window.removeEventListener("resize", update);
-      if (mq?.removeEventListener) mq.removeEventListener("change", update);
-      else mq?.removeListener?.(update);
-    };
-  }, [override]);
-
-  return override !== undefined ? override : detected;
+/**
+ * UI-045 单一真源收口：审批/问答底栏移动端形态统一委托 deviceSurface.ts，
+ * 桌面客户端（含窄窗与粗指针主机）与宽屏 PC 网页保持 PC 内联审批卡，不退化为手机底栏。
+ */
+export function useIsMobileViewport(override?: boolean, options?: { readonly isDesktopClient?: boolean; readonly isAndroidContainer?: boolean }): boolean {
+  const surface = useDeviceSurface({
+    isDesktopClient: options?.isDesktopClient,
+    isAndroidContainer: options?.isAndroidContainer,
+  });
+  return override !== undefined ? override : surface.uiSurface === "mobile";
 }
 
 export function isTriggerVisibleInCard(trigger: HTMLElement | null): boolean {

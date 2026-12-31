@@ -17508,3 +17508,503 @@ test("验收修复（Carbon C3 / C4）：sidebar 项目选择器不得吞掉 cwd
     "text 为空串且无 content 时应回退读取 message",
   );
 });
+
+test("UI-046（阶段 3.8-4）：引导晋升单源清 item.pendingSteering、跨轮滑出/未完整分页摘要免尾插与在途新确认保桥接", async () => {
+  const projCacheMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/transcriptProjectionCache.ts");
+  const tid = "codex-ui046-store";
+  const makePendingSteerRecord = (cid, text, turnId = "turn-0") => ({
+    clientMessageId: cid,
+    threadId: tid,
+    turnId,
+    status: "confirmed",
+    text,
+    pendingSteering: true,
+    item: {
+      id: `remote-confirmed-input:${cid}`,
+      type: "userMessage",
+      clientId: cid,
+      remotePendingInput: true,
+      remoteConfirmedInput: true,
+      pendingSteering: true,
+      content: [{ type: "text", text }],
+    },
+  });
+
+  // 1) 原生正式 userMessage 接替后，必须同步剥离 record.item.pendingSteering 并置 remotePendingInput: false
+  const initialRecords = [makePendingSteerRecord("cid-s1", "【引导甲】"), makePendingSteerRecord("cid-s2", "【引导乙】")];
+  const terminalTurn0 = {
+    id: "turn-0",
+    turnSeq: 1,
+    status: "completed",
+    items: [
+      { id: "u-0", type: "userMessage", content: [{ type: "text", text: "首问" }] },
+      { id: "u-s1", type: "userMessage", clientId: "cid-s1", content: [{ type: "text", text: "【引导甲】" }] },
+      { id: "u-s2", type: "userMessage", clientId: "cid-s2", content: [{ type: "text", text: "【引导乙】" }] },
+      { id: "a-0", type: "agentMessage", status: "completed", phase: "final_answer", text: "【首轮终答】" },
+    ],
+  };
+  const promoted = reconcileConfirmedMessages(initialRecords, [terminalTurn0], { threadId: tid });
+  assert.equal(promoted.recordsChanged, true);
+  for (const rec of promoted.updatedRecords) {
+    assert.equal(rec.nativeMatched, true);
+    assert.equal(rec.nativeTurnTerminal, true);
+    assert.equal(rec.pendingSteering, undefined, "顶层 pendingSteering 必须清除");
+    assert.equal(rec.item?.pendingSteering, undefined, "内嵌 item.pendingSteering 必须同步剥离，防止下次对账复活");
+    assert.equal(rec.item?.remotePendingInput, false, "内嵌 item.remotePendingInput 必须置为 false");
+  }
+
+  // 2) 跨 3 轮滑出窗口（无 knownTurnIds、hasOlder=true）：晋升后与遗留 nativeMatched+item.pendingSteering 记录均不得沉底
+  const latestThreeTurns = [2, 3, 4].map(seq => ({
+    id: `turn-${seq - 1}`,
+    turnSeq: seq,
+    status: "completed",
+    items: [
+      { id: `u-${seq}`, type: "userMessage", content: [{ type: "text", text: `提问-${seq}` }] },
+      { id: `a-${seq}`, type: "agentMessage", status: "completed", phase: "final_answer", text: `回复-${seq}` },
+    ],
+  }));
+  const afterSlide = reconcileConfirmedMessages(promoted.updatedRecords, latestThreeTurns, { threadId: tid, hasOlder: true });
+  assert.deepEqual(
+    afterSlide.turns.map(t => t.id),
+    ["turn-1", "turn-2", "turn-3"],
+    "跨轮滑出窗口后绝不得把 turn-0 引导拼成合成轮沉底",
+  );
+  const legacyDirtyRecord = { ...makePendingSteerRecord("cid-legacy", "遗留脏记录"), nativeMatched: true, nativeTurnTerminal: true, nativeTurnSeq: 1 };
+  const afterLegacySlide = reconcileConfirmedMessages([legacyDirtyRecord], latestThreeTurns, { threadId: tid, hasOlder: true });
+  assert.deepEqual(
+    afterLegacySlide.turns.map(t => t.id),
+    ["turn-1", "turn-2", "turn-3"],
+    "nativeMatched=true 时即使旧记录残留 item.pendingSteering=true 也必须强制按非 pendingSteering 处理",
+  );
+
+  // 3) 单轮未完整分页摘要（itemsComplete:false / itemsView:summary|notLoaded）：已接替空洞免尾插，未见原生的新确认与待生效引导保持桥接
+  const inflightNew = {
+    clientMessageId: "cid-inflight",
+    threadId: tid,
+    turnId: "turn-0",
+    status: "confirmed",
+    text: "在途新确认输入",
+    item: {
+      id: "remote-confirmed-input:cid-inflight",
+      type: "userMessage",
+      clientId: "cid-inflight",
+      remotePendingInput: true,
+      remoteConfirmedInput: true,
+      content: [{ type: "text", text: "在途新确认输入" }],
+    },
+  };
+  const activePendingSteer = makePendingSteerRecord("cid-still-pending", "未晋升待生效引导", "turn-0");
+  const partialCases = [
+    { label: "itemsComplete=false", extra: { itemsComplete: false, itemsPageComplete: true, itemsNextCursor: "cur-40" } },
+    { label: "itemsView=summary", extra: { itemsView: "summary" } },
+    { label: "itemsView=notLoaded", extra: { itemsView: "notLoaded" } },
+  ];
+  for (const { label, extra } of partialCases) {
+    const partialTurn0 = {
+      id: "turn-0",
+      turnSeq: 1,
+      status: "completed",
+      ...extra,
+      items: [
+        { id: "u-0", type: "userMessage", remoteHistoryContext: true, content: [{ type: "text", text: "首问" }] },
+        { id: "cmd-40", type: "commandExecution", status: "completed", command: "echo tail" },
+        { id: "a-0", type: "agentMessage", status: "completed", phase: "final_answer", text: "【首轮终答】" },
+      ],
+    };
+    const resPromotedOnly = reconcileConfirmedMessages(promoted.updatedRecords, [partialTurn0], { threadId: tid });
+    assert.deepEqual(
+      resPromotedOnly.turns[0].items.map(it => it.id),
+      ["u-0", "cmd-40", "a-0"],
+      `${label} 下已接替空洞引导不得尾插到 final_answer 下方`,
+    );
+    const settledRecords = promoted.updatedRecords.map(r => ({ ...r, settled: true, nativeMatched: false }));
+    const resSettledOnly = reconcileConfirmedMessages(settledRecords, [partialTurn0], { threadId: tid });
+    assert.deepEqual(
+      resSettledOnly.turns[0].items.map(it => it.id),
+      ["u-0", "cmd-40", "a-0"],
+      `${label} 下 settled=true 已接替引导不得尾插到 final_answer 下方`,
+    );
+    const resWithInflight = reconcileConfirmedMessages([...promoted.updatedRecords, inflightNew, activePendingSteer], [partialTurn0], { threadId: tid });
+    const ids = resWithInflight.turns[0].items.map(it => it.clientId || it.id);
+    assert.equal(ids.includes("cid-s1"), false, `${label} 下已接替引导甲不应尾插`);
+    assert.equal(ids.includes("cid-s2"), false, `${label} 下已接替引导乙不应尾插`);
+    assert.equal(ids.includes("cid-inflight"), true, `${label} 下未见原生接替的在途新确认输入必须继续桥接可见`);
+    assert.equal(ids.includes("cid-still-pending"), true, `${label} 下仍待生效的引导必须保持可见`);
+  }
+
+  // 空快照下未见原生的在途新确认输入不得消失
+  const emptyRes = reconcileConfirmedMessages([inflightNew], [], { threadId: tid, hasOlder: true });
+  assert.equal(emptyRes.turns.length, 1);
+  assert.equal(emptyRes.turns[0].items[0].clientId, "cid-inflight");
+
+  // 4) transcriptProjectionCache 增量尾轮投影对齐：前缀轮次为未完整分页摘要且有已接替空洞记录时，不尾插且复用前缀投影引用
+  const cache = projCacheMod.createTranscriptProjectionCache();
+  const partialPrefixTurn = {
+    id: "turn-0",
+    turnSeq: 1,
+    status: "completed",
+    itemsComplete: false,
+    itemsPageComplete: true,
+    itemsNextCursor: "cur-40",
+    items: [
+      { id: "u-0", type: "userMessage", remoteHistoryContext: true, content: [{ type: "text", text: "首问" }] },
+      { id: "a-0", type: "agentMessage", status: "completed", phase: "final_answer", text: "【首轮终答】" },
+    ],
+  };
+  const liveTail1 = {
+    id: "turn-1",
+    turnSeq: 2,
+    status: "inProgress",
+    items: [
+      { id: "u-1", type: "userMessage", content: [{ type: "text", text: "第二轮提问" }] },
+      { id: "a-1", type: "agentMessage", status: "inProgress", text: "正在输出第一段" },
+    ],
+  };
+  const liveTail2 = {
+    ...liveTail1,
+    items: [liveTail1.items[0], { id: "a-1", type: "agentMessage", status: "inProgress", text: "正在输出第一段与第二段" }],
+  };
+  const baseOpts = { backend: "codex", threadId: tid, threadRunning: true, confirmedMessages: promoted.updatedRecords };
+  const frame1 = cache.project({
+    authEpoch: 1,
+    threadId: tid,
+    creating: false,
+    turns: [partialPrefixTurn, liveTail1],
+    projectOptions: baseOpts,
+    inlineError: null,
+  });
+  const frame2 = cache.project({
+    authEpoch: 1,
+    threadId: tid,
+    creating: false,
+    turns: [partialPrefixTurn, liveTail2],
+    projectOptions: baseOpts,
+    inlineError: null,
+  });
+  assert.equal(
+    frame2.some(item => item.role === "user" && String(item.text || "").includes("引导")),
+    false,
+    "transcriptProjectionCache 不得在未完整摘要前缀轮尾插已接替引导",
+  );
+  const turn0Items1 = frame1.filter(item => item.turnId === "turn-0");
+  const turn0Items2 = frame2.filter(item => item.turnId === "turn-0");
+  assert.ok(turn0Items1.length >= 2 && turn0Items1.length === turn0Items2.length);
+  assert.equal(Object.is(turn0Items1[0], turn0Items2[0]), true, "未完整分页摘要前缀轮命中空洞守卫后必须走增量尾轮复用，不得退回全量重建");
+
+  // 5) Carbon #2：inProgress 期间原生接替（无 turnSeq / 未终态）→ 错过实时 turn/completed 直接读终态 itemsComplete:false 截断页 → 后续跨 3 轮滑出零沉底
+  const inProgressSteerRec = {
+    clientMessageId: "cid-c2-steer",
+    threadId: tid,
+    turnId: "turn-c2-0",
+    status: "confirmed",
+    text: "【C2 引导】",
+    pendingSteering: true,
+    item: {
+      id: "remote-confirmed-input:cid-c2-steer",
+      type: "userMessage",
+      clientId: "cid-c2-steer",
+      pendingSteering: true,
+      remotePendingInput: true,
+      remoteConfirmedInput: true,
+      content: [{ type: "text", text: "【C2 引导】" }],
+    },
+  };
+  const liveInProgressTurn = {
+    id: "turn-c2-0",
+    status: "inProgress",
+    items: [
+      { id: "u-c2-0", type: "userMessage", content: [{ type: "text", text: "C2 首问" }] },
+      { id: "u-c2-steer", type: "userMessage", clientId: "cid-c2-steer", content: [{ type: "text", text: "【C2 引导】" }] },
+    ],
+  };
+  const afterLiveAdopt = reconcileConfirmedMessages([inProgressSteerRec], [liveInProgressTurn], { threadId: tid });
+  assert.equal(afterLiveAdopt.updatedRecords[0].nativeMatched, true);
+  assert.notEqual(afterLiveAdopt.updatedRecords[0].nativeTurnTerminal, true, "前置：执行中接替时尚未终态");
+
+  const terminalPartialC2 = {
+    id: "turn-c2-0",
+    turnSeq: 1,
+    status: "completed",
+    itemsPageComplete: true,
+    itemsComplete: false,
+    itemsNextCursor: "cur-c2",
+    items: [
+      { id: "u-c2-0", type: "userMessage", remoteHistoryContext: true, content: [{ type: "text", text: "C2 首问" }] },
+      { id: "a-c2-0", type: "agentMessage", status: "completed", phase: "final_answer", text: "C2 终答" },
+    ],
+  };
+  const afterTerminalHole = reconcileConfirmedMessages(afterLiveAdopt.updatedRecords, [terminalPartialC2], { threadId: tid });
+  assert.deepEqual(
+    afterTerminalHole.turns[0].items.map(it => it.id),
+    ["u-c2-0", "a-c2-0"],
+    "Carbon #2：终态截断页不应尾插已接替引导",
+  );
+  assert.equal(afterTerminalHole.updatedRecords[0].nativeTurnTerminal, true, "Carbon #2：命中终态截断页空洞提前跳过时须同步回写 nativeTurnTerminal=true");
+  assert.equal(afterTerminalHole.updatedRecords[0].nativeTurnSeq, 1, "Carbon #2：命中终态截断页空洞提前跳过时须同步回写 nativeTurnSeq");
+
+  const slidTurnsC2 = [
+    { id: "turn-c2-1", turnSeq: 2, status: "completed", items: [{ id: "a-c2-1", type: "agentMessage", text: "2" }] },
+    { id: "turn-c2-2", turnSeq: 3, status: "completed", items: [{ id: "a-c2-2", type: "agentMessage", text: "3" }] },
+    { id: "turn-c2-3", turnSeq: 4, status: "completed", items: [{ id: "a-c2-3", type: "agentMessage", text: "4" }] },
+  ];
+  const afterSlideC2 = reconcileConfirmedMessages(afterTerminalHole.updatedRecords, slidTurnsC2, { threadId: tid, hasOlder: true });
+  assert.deepEqual(
+    afterSlideC2.turns.map(t => t.id),
+    ["turn-c2-1", "turn-c2-2", "turn-c2-3"],
+    "Carbon #2：断网错过 turn/completed 经终态截断页后再跨 3 轮滑出窗口，绝不得重新沉底",
+  );
+
+  // 6) Helium R1：Codex itemsPageComplete:false 合成占位轮不得被 isPartialTurnSummary 误判为空洞摘要
+  const placeholderTurn = {
+    id: "turn-r1-ph",
+    status: "inProgress",
+    itemsView: "summary",
+    itemsComplete: false,
+    itemsPageComplete: false,
+    items: [{ id: "pending-r1", type: "userMessage", clientId: "cid-r1-pending", pendingSteering: true, content: [{ type: "text", text: "待生效" }] }],
+  };
+  const r1InitRecord = {
+    clientMessageId: "cid-r1-init",
+    threadId: tid,
+    turnId: "turn-r1-ph",
+    status: "confirmed",
+    text: "首问不能丢",
+    nativeMatched: true,
+    item: {
+      id: "u-r1-init",
+      type: "userMessage",
+      clientId: "cid-r1-init",
+      remotePendingInput: false,
+      remoteConfirmedInput: true,
+      content: [{ type: "text", text: "首问不能丢" }],
+    },
+  };
+  const afterPlaceholder = reconcileConfirmedMessages([r1InitRecord], [placeholderTurn], { threadId: tid });
+  assert.equal(
+    afterPlaceholder.turns[0].items.some(it => it.clientId === "cid-r1-init" || it.id === "u-r1-init"),
+    true,
+    "Helium R1：itemsPageComplete:false 合成占位轮不得拒绝补回首问",
+  );
+
+  // 7) MUST-4（第 1 轮返工）：实时流先晋升 nativeMatched=true → 迟到 HTTP steerQueued 调 recordConfirmedMessage 带回 pendingSteering:true → 终态空洞清洗 → clearReturnedPendingSteerings 不误删 + 跨 3 轮零沉底
+  const m4Store = createReceiptStore();
+  const m4Tid = "codex-ui046-must4";
+  const m4Cid = "cid-must4-steer";
+  const makeM4Steer = (cid, text, extra = {}) => ({
+    ...makePendingSteerRecord(cid, text, "turn-m4-1"),
+    threadId: m4Tid,
+    ...extra,
+  });
+  // 先由实时流/对账建立并晋升记录（nativeMatched=true, nativeTurnTerminal=true, nativeTurnSeq=1, nativeId="u-m4-native"）
+  m4Store.getState().recordConfirmedMessage("main", makeM4Steer(m4Cid, "【MUST-4 引导】"));
+  m4Store.getState().reconcileOwnerTurns(
+    "main",
+    [
+      {
+        id: "turn-m4-1",
+        turnSeq: 1,
+        status: "completed",
+        items: [
+          { id: "u-m4-0", type: "userMessage", content: [{ type: "text", text: "首问" }] },
+          { id: "u-m4-native", type: "userMessage", clientId: m4Cid, content: [{ type: "text", text: "【MUST-4 引导】" }] },
+          { id: "a-m4-1", type: "agentMessage", status: "completed", phase: "final_answer", text: "终答" },
+        ],
+      },
+    ],
+    { threadId: m4Tid },
+  );
+  const beforeLateHttp = m4Store.getState().owners.main.confirmedMessages.find(r => r.clientMessageId === m4Cid);
+  assert.equal(beforeLateHttp?.nativeMatched, true);
+  assert.equal(beforeLateHttp?.nativeTurnTerminal, true);
+  assert.equal(beforeLateHttp?.nativeId, "u-m4-native");
+  assert.equal(beforeLateHttp?.pendingSteering, undefined);
+
+  // 迟到的 POST /api/action/steerQueued HTTP 响应到达并调用 recordConfirmedMessage（携带 pendingSteering: true 与浅占位 item）
+  m4Store.getState().recordConfirmedMessage("main", makeM4Steer(m4Cid, "【MUST-4 引导】", { messageId: "q-m4-1" }));
+  const afterLateHttp = m4Store.getState().owners.main.confirmedMessages.find(r => r.clientMessageId === m4Cid);
+  assert.equal(afterLateHttp?.nativeMatched, true, "MUST-4：迟到 HTTP 回执不得回退 nativeMatched");
+  assert.equal(afterLateHttp?.pendingSteering, undefined, "MUST-4：迟到 HTTP 回执不得将已晋升记录顶层 pendingSteering 写回 true");
+  assert.equal(afterLateHttp?.item?.pendingSteering, undefined, "MUST-4：迟到 HTTP 回执不得将已晋升记录 item.pendingSteering 写回 true");
+  assert.equal(afterLateHttp?.item?.remotePendingInput, false, "MUST-4：已晋升记录 item.remotePendingInput 必须保持 false");
+  assert.equal(afterLateHttp?.nativeId, "u-m4-native", "MUST-4：已有真实 nativeId 不得被迟到浅回执清空");
+  assert.equal(afterLateHttp?.nativeTurnTerminal, true, "MUST-4：已有 nativeTurnTerminal=true 不得被迟到回执倒退");
+  assert.equal(afterLateHttp?.nativeTurnSeq, 1, "MUST-4：已有 nativeTurnSeq 不得被迟到回执倒退");
+
+  // 终态 itemsComplete:false 空洞分支若收到带残留脏标记的 nativeMatched=true 记录，须同步清洗写回
+  const dirtyNativeHoleRecord = makeM4Steer("cid-must4-dirty-hole", "【脏空洞引导】", { nativeMatched: true });
+  const partialM4Turn1 = {
+    id: "turn-m4-1",
+    turnSeq: 1,
+    status: "completed",
+    itemsPageComplete: true,
+    itemsComplete: false,
+    itemsNextCursor: "cur-m4-mid",
+    items: [
+      { id: "u-m4-0", type: "userMessage", remoteHistoryContext: true, content: [{ type: "text", text: "首问" }] },
+      { id: "a-m4-1", type: "agentMessage", status: "completed", phase: "final_answer", text: "终答" },
+    ],
+  };
+  const cleanedHole = reconcileConfirmedMessages([dirtyNativeHoleRecord], [partialM4Turn1], { threadId: m4Tid });
+  assert.equal(cleanedHole.recordsChanged, true, "MUST-4：空洞分支命中残留 pendingSteering 的 nativeMatched 记录时必须触发写回清洗");
+  assert.equal(cleanedHole.updatedRecords[0].pendingSteering, undefined, "MUST-4：空洞分支须清零顶层 pendingSteering");
+  assert.equal(cleanedHole.updatedRecords[0].item?.pendingSteering, undefined, "MUST-4：空洞分支须剥离 item.pendingSteering");
+  assert.equal(cleanedHole.updatedRecords[0].item?.remotePendingInput, false, "MUST-4：空洞分支须规范化 item.remotePendingInput=false");
+
+  // clearReturnedPendingSteerings 绝不得误删已晋升（nativeMatched=true）正式引导记录
+  m4Store
+    .getState()
+    .clearReturnedPendingSteerings("main", m4Tid, [{ id: "q-m4-1", clientUserMessageId: m4Cid, text: "【MUST-4 引导】", submission: { status: "paused" } }], {
+      includePlainQueued: true,
+    });
+  const remainingM4 = m4Store.getState().owners.main.confirmedMessages.filter(r => r.clientMessageId === m4Cid);
+  assert.equal(remainingM4.length, 1, "MUST-4：clearReturnedPendingSteerings 绝不得误删已 nativeMatched=true 的正式引导记录");
+
+  // 随后跨 3 轮滑出窗口零沉底
+  const m4SlidTurns = [2, 3, 4].map(seq => ({
+    id: `turn-m4-${seq}`,
+    turnSeq: seq,
+    status: "completed",
+    items: [
+      { id: `u-m4-${seq}`, type: "userMessage", content: [{ type: "text", text: `提问-${seq}` }] },
+      { id: `a-m4-${seq}`, type: "agentMessage", status: "completed", phase: "final_answer", text: `终答-${seq}` },
+    ],
+  }));
+  const afterM4Slide = m4Store.getState().reconcileOwnerTurns("main", m4SlidTurns, { threadId: m4Tid, hasOlder: true });
+  assert.deepEqual(
+    afterM4Slide.turns.map(t => t.id),
+    ["turn-m4-2", "turn-m4-3", "turn-m4-4"],
+    "MUST-4：迟到 HTTP 回执 + 终态空洞 + 跨 3 轮滑出后零沉底",
+  );
+
+  // 8) MUST-R2-1（第 2 轮返工）：SSE 裸 userMessage 先晋升 nativeMatched=true → 迟到 HTTP steerQueued 携完整富字段到达（及反向场景）必须互补保留附件/引用胶囊且不复活 pendingSteering
+  const r2Rich = {
+    content: [{ type: "text", text: "【R2 富引导】" }],
+    fileAttachments: [{ path: "README.md", name: "README.md" }],
+    remoteImages: [{ url: "/api/media/img-r2.png", mime: "image/png" }],
+    remoteVideos: [{ url: "/api/media/vid-r2.mp4", mime: "video/mp4" }],
+    quotedReferences: [{ id: "q-r2", label: "摘要引用", text: "被引用片段" }],
+    quotePromptText: "> 被引用片段",
+    quotes: [{ id: "q-r2", text: "被引用片段" }],
+    skills: [{ name: "skill-r2" }],
+    sentAtMs: 1700001234567,
+  };
+  const r2CidA = "cid-must-r2-forward";
+  m4Store.getState().recordConfirmedMessage("main", {
+    clientMessageId: r2CidA,
+    threadId: m4Tid,
+    turnId: "turn-r2-1",
+    nativeId: "u-r2-native-a",
+    status: "native_received",
+    text: "【R2 富引导】",
+    nativeMatched: true,
+    nativeTurnTerminal: true,
+    nativeTurnSeq: 1,
+    item: { id: "u-r2-native-a", type: "userMessage", clientId: r2CidA, content: [] },
+  });
+  m4Store.getState().recordConfirmedMessage(
+    "main",
+    makeM4Steer(r2CidA, "【R2 富引导】", {
+      turnId: "turn-r2-1",
+      sentAtMs: r2Rich.sentAtMs,
+      item: { id: `remote-confirmed-input:${r2CidA}`, type: "userMessage", clientId: r2CidA, pendingSteering: true, remotePendingInput: true, ...r2Rich },
+    }),
+  );
+  const mergedForward = m4Store.getState().owners.main.confirmedMessages.find(r => r.clientMessageId === r2CidA);
+  assert.equal(mergedForward?.nativeMatched, true);
+  assert.equal(mergedForward?.pendingSteering, undefined, "MUST-R2-1：正向合并后顶层 pendingSteering 必须保持清除");
+  assert.equal(mergedForward?.item?.id, "u-r2-native-a", "MUST-R2-1：正向合并必须保留原生正式 item.id");
+  assert.equal(mergedForward?.item?.pendingSteering, undefined, "MUST-R2-1：正向合并后 item.pendingSteering 必须清除");
+  assert.equal(mergedForward?.item?.remotePendingInput, false, "MUST-R2-1：正向合并后 item.remotePendingInput 必须为 false");
+  assert.deepEqual(mergedForward?.item?.fileAttachments, r2Rich.fileAttachments, "MUST-R2-1：迟到 HTTP 的 fileAttachments 不得丢失");
+  assert.deepEqual(mergedForward?.item?.quotedReferences, r2Rich.quotedReferences, "MUST-R2-1：迟到 HTTP 的 quotedReferences 不得丢失");
+  assert.equal(mergedForward?.item?.quotePromptText, r2Rich.quotePromptText, "MUST-R2-1：迟到 HTTP 的 quotePromptText 不得丢失");
+  assert.deepEqual(mergedForward?.item?.remoteImages, r2Rich.remoteImages, "MUST-R2-1：迟到 HTTP 的 remoteImages 不得丢失");
+  assert.deepEqual(mergedForward?.item?.remoteVideos, r2Rich.remoteVideos, "MUST-R2-1：迟到 HTTP 的 remoteVideos 不得丢失");
+  assert.deepEqual(mergedForward?.item?.quotes, r2Rich.quotes, "MUST-R2-1：迟到 HTTP 的 quotes 不得丢失");
+  assert.deepEqual(mergedForward?.item?.skills, r2Rich.skills, "MUST-R2-1：迟到 HTTP 的 skills 不得丢失");
+  assert.deepEqual(mergedForward?.item?.content, r2Rich.content, "MUST-R2-1：基底空 content 必须回填迟到富 content");
+  assert.equal(mergedForward?.item?.sentAtMs, r2Rich.sentAtMs, "MUST-R2-1：基底缺失 sentAtMs 必须回填");
+
+  // Carbon #2（端到端画面投影）：经过 reconcileConfirmedMessages 遇裸原生 userMessage（省略 fileAttachments，含文本但缺 quotes/skills）须保留全部富字段
+  const projectedRich = reconcileConfirmedMessages(
+    [mergedForward],
+    [
+      {
+        id: "turn-r2-1",
+        turnSeq: 1,
+        status: "completed",
+        items: [{ id: "u-r2-native-a", type: "userMessage", clientId: r2CidA, content: [{ type: "text", text: "【R2 富引导】" }] }],
+      },
+    ],
+    { threadId: m4Tid },
+  );
+  assert.deepEqual(projectedRich.turns[0]?.items?.[0]?.fileAttachments, r2Rich.fileAttachments, "Carbon #2：投影到画面后 fileAttachments 须保留");
+  assert.deepEqual(projectedRich.turns[0]?.items?.[0]?.quotes, r2Rich.quotes, "Carbon #2：sent-display 原生接替投影后 quotes 不得丢失");
+  assert.deepEqual(projectedRich.turns[0]?.items?.[0]?.skills, r2Rich.skills, "Carbon #2：sent-display 原生接替投影后 skills 不得丢失");
+
+  // 反向场景 + Carbon #1（未晋升旧乐观记录的父轮 turnId 不得吞掉新权威拆分子轮 turnId）+ Carbon #2（显式 fileAttachments: [] 契约不复活旧附件）
+  const r2CidB = "cid-must-r2-reverse";
+  m4Store.getState().recordConfirmedMessage(
+    "main",
+    makeM4Steer(r2CidB, "【R2 反向】", {
+      turnId: "turn-r2-2",
+      item: { id: `remote-confirmed-input:${r2CidB}`, type: "userMessage", clientId: r2CidB, pendingSteering: true, remotePendingInput: true, ...r2Rich },
+    }),
+  );
+  m4Store.getState().recordConfirmedMessage("main", {
+    clientMessageId: r2CidB,
+    threadId: m4Tid,
+    turnId: "turn-r2-2-steer-turn-1",
+    nativeId: "u-r2-native-b",
+    status: "native_received",
+    nativeMatched: true,
+    item: { id: "u-r2-native-b", type: "userMessage", clientId: r2CidB, content: [], quotedReferences: [] },
+  });
+  const mergedReverse = m4Store.getState().owners.main.confirmedMessages.find(r => r.clientMessageId === r2CidB);
+  assert.equal(mergedReverse?.turnId, "turn-r2-2-steer-turn-1", "Carbon #1：未晋升旧乐观记录的父轮 turnId 不得吞掉新权威原生记录的拆分子轮 turnId");
+  assert.equal(mergedReverse?.nativeId, "u-r2-native-b", "Carbon #1：反向合并必须采纳权威原生 nativeId");
+  assert.equal(mergedReverse?.item?.id, "u-r2-native-b", "MUST-R2-1 反向：必须以新原生正式 item.id 为基底");
+  assert.equal(mergedReverse?.item?.pendingSteering, undefined);
+  assert.equal(mergedReverse?.item?.remotePendingInput, false);
+  assert.deepEqual(mergedReverse?.item?.fileAttachments, r2Rich.fileAttachments, "MUST-R2-1 反向：原生省略 fileAttachments 时须保留旧附件");
+  assert.deepEqual(mergedReverse?.item?.quotedReferences, r2Rich.quotedReferences, "MUST-R2-1 反向：旧记录 quotedReferences 不得丢失");
+  assert.deepEqual(mergedReverse?.item?.remoteImages, r2Rich.remoteImages, "MUST-R2-1 反向：旧记录 remoteImages 不得丢失");
+
+  // Carbon #2：服务端显式返回 fileAttachments: []（去重/作废清空）时，绝不得从旧记录复活脏附件
+  const r2CidEmptyFiles = "cid-must-r2-explicit-empty-files";
+  m4Store.getState().recordConfirmedMessage(
+    "main",
+    makeM4Steer(r2CidEmptyFiles, "【显式清空附件】", {
+      turnId: "turn-r2-3",
+      item: { id: `remote-confirmed-input:${r2CidEmptyFiles}`, type: "userMessage", clientId: r2CidEmptyFiles, fileAttachments: r2Rich.fileAttachments },
+    }),
+  );
+  m4Store.getState().recordConfirmedMessage("main", {
+    clientMessageId: r2CidEmptyFiles,
+    threadId: m4Tid,
+    turnId: "turn-r2-3",
+    nativeId: "u-r2-empty-files",
+    status: "native_received",
+    nativeMatched: true,
+    item: { id: "u-r2-empty-files", type: "userMessage", clientId: r2CidEmptyFiles, fileAttachments: [] },
+  });
+  const mergedExplicitEmpty = m4Store.getState().owners.main.confirmedMessages.find(r => r.clientMessageId === r2CidEmptyFiles);
+  assert.deepEqual(mergedExplicitEmpty?.item?.fileAttachments, [], "Carbon #2：后端显式下发 fileAttachments: [] 时绝不得复活旧附件");
+
+  // 联动 :1038：reconcileConfirmedMessages 中 record.item.content 为空时须回退读取顶层 record.content
+  const topContentRec = {
+    clientMessageId: "cid-must-r2-top-content",
+    threadId: m4Tid,
+    turnId: "turn-r2-top",
+    status: "confirmed",
+    text: "顶层正文回退",
+    content: [{ type: "text", text: "顶层正文块" }],
+    item: { id: "remote-confirmed-input:cid-must-r2-top-content", type: "userMessage", clientId: "cid-must-r2-top-content", content: [] },
+  };
+  const reconciledTopContent = reconcileConfirmedMessages([topContentRec], [{ id: "turn-r2-top", status: "inProgress", items: [] }], { threadId: m4Tid });
+  assert.deepEqual(
+    reconciledTopContent.turns[0]?.items?.[0]?.content,
+    topContentRec.content,
+    "MUST-R2-1：reconcileConfirmedMessages 中 record.item.content 为空时必须回退使用顶层 record.content",
+  );
+});

@@ -4360,9 +4360,11 @@ test("LP-0550：侧边会话动态快捷键占位文案（桌面/macOS/触屏/An
 
   const prevWindow = globalThis.window;
   const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  const setMockEnv = ({ platform = "Win32", touch = false, android = false }) => {
-    Object.defineProperty(globalThis, "navigator", { value: { platform, userAgent: platform }, configurable: true });
+  const setMockEnv = ({ platform = "Win32", userAgent = platform, touch = false, android = false, width = 1440 }) => {
+    Object.defineProperty(globalThis, "navigator", { value: { platform, userAgent }, configurable: true });
     globalThis.window = {
+      innerWidth: touch ? 390 : width,
+      navigator: { platform, userAgent },
       matchMedia: query => ({ matches: touch && query.includes("pointer: coarse") }),
       ...(android ? { ElvesAndroid: { postMessage() {} } } : {}),
     };
@@ -4377,7 +4379,7 @@ test("LP-0550：侧边会话动态快捷键占位文案（桌面/macOS/触屏/An
     setMockEnv({ platform: "MacIntel", touch: false, android: false });
     assert.equal(lifecycle.resolveComposerPlaceholder({ ...baseSide, sendShortcut: "ctrl_enter" }), "向侧边会话提问，⌘ + Enter 发送，/ 使用技能或命令");
 
-    setMockEnv({ platform: "Linux armv8l", touch: true, android: false });
+    setMockEnv({ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile", touch: true, android: false });
     assert.equal(lifecycle.resolveComposerPlaceholder({ ...baseSide, sendShortcut: "ctrl_enter" }), "向侧边会话提问，/ 使用技能或命令");
 
     setMockEnv({ platform: "Linux armv8l", touch: false, android: true });
@@ -4784,6 +4786,8 @@ test("LP-0254: 切换到有草稿的会话后只定位末尾一次，空编辑�
       win: winBus,
       isAndroidContainer: android,
       isDesktopClient: elvesClient,
+      viewportWidth: coarseTouch && !elvesClient ? 390 : 1440,
+      ...(coarseTouch && !elvesClient ? { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile" } : {}),
       matchMedia: query => ({ matches: coarseTouch && String(query).includes("pointer: coarse") }),
       getContext: () => ({
         isConnected: prompt.isConnected,

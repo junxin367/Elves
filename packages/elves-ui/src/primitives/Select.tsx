@@ -1,6 +1,7 @@
 import { Popover as BasePopover } from "@base-ui/react/popover";
 import { type CSSProperties, type KeyboardEvent, type ReactNode, type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../lib/cn";
+import { isDesktopUiSurface } from "../lib/deviceSurface";
 import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
 import { SearchInput } from "./Input";
@@ -219,23 +220,13 @@ function matchesSelectOption<T extends string>(option: SelectOption<T>, normaliz
   return false;
 }
 
-// 按 v0.1.3 基线还原（UIP-0275 手机连带）：Android 容器与非精细指针/触屏端不自动聚焦搜索框，且触屏端不残留悬停灰底。
-function isAndroidContainer(): boolean {
-  const globalObj = globalThis as { ElvesAndroid?: { postMessage?: unknown } };
-  if (typeof globalObj.ElvesAndroid?.postMessage === "function") return true;
-  if (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "android") return true;
-  if (typeof navigator !== "undefined" && /ElvesAndroid/i.test(navigator.userAgent || "")) return true;
-  return false;
-}
-
+// UI-045 单一真源收口：由 deviceSurface.ts 统一判定桌面/移动表面形态（桌面含粗指针主机不退化，移动端不残留悬停灰底、不自动聚焦搜索框）。
 function canHoverFinePointer(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
-  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  return isDesktopUiSurface();
 }
 
 function canAutoFocusSearchOnOpen(): boolean {
-  if (isAndroidContainer()) return false;
-  return canHoverFinePointer();
+  return isDesktopUiSurface();
 }
 
 export function Select<T extends string = string>({

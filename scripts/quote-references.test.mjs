@@ -1074,13 +1074,25 @@ test("[OPT-011 焦点与样式回归] 先清旧选区再回焦防僵尸光标、
       toolbarAst.program,
       n =>
         n.type === "IfStatement" &&
-        n.consequent?.type === "ReturnStatement" &&
         n.test?.type === "BinaryExpression" &&
         n.test.operator === "===" &&
         getMemberPath(n.test.left)?.endsWith(".pointerType") &&
-        unwrapTsExpr(n.test.right)?.value === "touch",
+        unwrapTsExpr(n.test.right)?.value === "touch" &&
+        (n.consequent?.type === "ReturnStatement" ||
+          (n.consequent?.type === "BlockStatement" &&
+            n.consequent.body?.at(-1)?.type === "ReturnStatement" &&
+            findCalls(n.consequent, "scheduleDesktopRefresh").length === 0 &&
+            findAstNodes(
+              n.consequent,
+              inner =>
+                inner.type === "IfStatement" &&
+                inner.test?.type === "UnaryExpression" &&
+                inner.test.operator === "!" &&
+                findCalls(inner.test, "isMobileUiSurface").length > 0 &&
+                findCalls(inner.consequent, "scheduleTouchRefresh").length > 0,
+            ).length > 0)),
     ).length > 0;
-  assert.equal(touchGuard, true, "触屏 pointerup 绝不拦截系统原生长按选字气泡");
+  assert.equal(touchGuard, true, "触屏 pointerup 绝不走同步桌面刷新，且手机端不提前抢占系统原生长按选字气泡");
 
   const mobileBarOpen = findJsxOpenings(toolbarAst.program, (_, op) => getJsxStaticAttrText(op, "data-role") === "quote-mobile-bar")[0];
   const mobileBarBtnOpen = findJsxOpenings(toolbarAst.program, (_, op) => getJsxStaticAttrText(op, "data-role") === "quote-mobile-bar-btn")[0];
@@ -7411,16 +7423,33 @@ test("回归：Android/触屏选词不弹深色右键菜单，且切换会话清
     globalThis.ElvesAndroid = { postMessage: () => {} };
     assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false }), null);
     delete globalThis.ElvesAndroid;
-    // 2) 非桌面端 coarse+no-hover 触屏同样退让
-    globalThis.window = { matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }), getSelection: () => null };
-    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false }), null);
-    assert.equal(prevented, 0, "Android/触屏环境绝不得调用 event.preventDefault()");
+    // 2) UI-045：宽屏桌面 OS 网页即使遇到粗指针无悬停也不退让，仅窄屏/移动 OS（uiSurface="mobile"）退让
+    globalThis.window = {
+      innerWidth: 1440,
+      matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }),
+      getSelection: () => null,
+    };
+    const wideDesktopWebMenu = evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false });
+    assert.ok(wideDesktopWebMenu && wideDesktopWebMenu.open === true, "宽屏桌面网页即使粗指针主机也不得吞掉鼠标右键菜单");
+    assert.equal(prevented, 1);
 
-    // 3) 桌面端鼠标右键仍正常接管
-    globalThis.window = { matchMedia: () => ({ matches: false }), getSelection: () => null };
+    globalThis.window = {
+      innerWidth: 390,
+      matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }),
+      getSelection: () => null,
+    };
+    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false }), null);
+    assert.equal(prevented, 1, "窄屏/手机表面退让给系统菜单时绝不得调用 event.preventDefault()");
+
+    // 3) 桌面端鼠标右键仍正常接管（含粗指针无悬停与窄窗）
+    globalThis.window = {
+      innerWidth: 1440,
+      matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }),
+      getSelection: () => null,
+    };
     const desktopMenu = evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: true });
     assert.ok(desktopMenu && desktopMenu.open === true, "桌面端鼠标右键须继续弹出菜单");
-    assert.equal(prevented, 1);
+    assert.equal(prevented, 2);
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;
@@ -8556,5 +8585,385 @@ test("回归（UI-042①）：syncDomSelectionToView 保留反向选区支持连
   } finally {
     if (origWin === undefined) delete globalThis.window;
     else globalThis.window = origWin;
+  }
+});
+
+test("[UI-045 阶段 3.8-1] 全端宿主平台与交互表面单一真源（6 象限真值表、:root 同步与右键退让契约）", async () => {
+  const surfaceMod = await importWorkspaceModule("packages/elves-ui/src/lib/deviceSurface.ts");
+  const ctxUtilsMod = await importWorkspaceModule("packages/elves-ui/src/components/contextMenuUtils.ts");
+  const shellMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const composerRulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+  const promptFocusMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/prompt-focus.ts");
+
+  assert.equal(surfaceMod.MOBILE_SURFACE_BREAKPOINT_PX, 760);
+  for (const fnName of [
+    "resolveDeviceSurfaceSnapshot",
+    "readCurrentDeviceSurface",
+    "syncRootDeviceSurface",
+    "subscribeDeviceSurface",
+    "useDeviceSurface",
+    "isMobileUiSurface",
+    "isDesktopUiSurface",
+  ]) {
+    assert.equal(typeof surfaceMod[fnName], "function", `deviceSurface.ts 必须导出 ${fnName}`);
+  }
+
+  // 1) 6 象限真值表（完全对齐 阶段3.8.md §1.1）
+  const winUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
+  const cases = [
+    {
+      label: "1. Windows 桌面客户端宽屏 + 粗指针无悬停",
+      input: { isDesktopClient: true, isAndroidContainer: false, viewportWidth: 1440, userAgent: winUa, platform: "Win32", coarseNoHover: true },
+      expected: { hostPlatform: "desktop-app", uiSurface: "desktop", useMobileBottomNav: false, useSidebarDrawer: false, isTouchDevice: false },
+    },
+    {
+      label: "2. Windows 桌面客户端窄窗 <=760px + 粗指针无悬停",
+      input: { isDesktopClient: true, isAndroidContainer: false, viewportWidth: 640, userAgent: winUa, platform: "Win32", coarseNoHover: true },
+      expected: { hostPlatform: "desktop-app", uiSurface: "desktop", useMobileBottomNav: false, useSidebarDrawer: true, isTouchDevice: false },
+    },
+    {
+      label: "3a. Android 原生客户端横屏 1280px",
+      input: { isDesktopClient: false, isAndroidContainer: true, viewportWidth: 1280, userAgent: "ElvesAndroid", coarseNoHover: false },
+      expected: { hostPlatform: "android-app", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+    {
+      label: "3b. Android 原生客户端竖屏 390px",
+      input: { isDesktopClient: true, isAndroidContainer: true, viewportWidth: 390, userAgent: "ElvesAndroid", coarseNoHover: true },
+      expected: { hostPlatform: "android-app", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+    {
+      label: "4a. 移动 OS 网页（userAgentData.mobile=true，横屏 1024px）",
+      input: { isDesktopClient: false, isAndroidContainer: false, viewportWidth: 1024, userAgentDataMobile: true, userAgent: winUa, coarseNoHover: false },
+      expected: { hostPlatform: "mobile-web", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+    {
+      label: "4b. 移动 OS 网页（Android/iPhone/HarmonyOS UA，横屏 920px）",
+      input: {
+        isDesktopClient: false,
+        isAndroidContainer: false,
+        viewportWidth: 920,
+        userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36",
+        coarseNoHover: true,
+      },
+      expected: { hostPlatform: "mobile-web", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+    {
+      label: "4c. iPadOS Safari 桌面模式（MacIntel + maxTouchPoints>1 + coarseNoHover）",
+      input: {
+        isDesktopClient: false,
+        isAndroidContainer: false,
+        viewportWidth: 1024,
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        platform: "MacIntel",
+        maxTouchPoints: 5,
+        coarseNoHover: true,
+      },
+      expected: { hostPlatform: "mobile-web", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+    {
+      label: "5. 桌面 OS 网页宽屏 1440px + 粗指针主机",
+      input: {
+        isDesktopClient: false,
+        isAndroidContainer: false,
+        viewportWidth: 1440,
+        userAgent: winUa,
+        platform: "Win32",
+        maxTouchPoints: 5,
+        coarseNoHover: true,
+      },
+      expected: { hostPlatform: "desktop-web", uiSurface: "desktop", useMobileBottomNav: false, useSidebarDrawer: false, isTouchDevice: false },
+    },
+    {
+      label: "6a. 桌面 OS 网页窄屏 700px（纯鼠标缩窄，保 E22 A8-locked）",
+      input: {
+        isDesktopClient: false,
+        isAndroidContainer: false,
+        viewportWidth: 700,
+        userAgent: winUa,
+        platform: "Win32",
+        maxTouchPoints: 0,
+        coarseNoHover: false,
+      },
+      expected: { hostPlatform: "desktop-web", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: false },
+    },
+    {
+      label: "6b. 桌面 OS 网页窄屏 390px + 触屏模拟（保 E22 A2/A4 手机测试）",
+      input: {
+        isDesktopClient: false,
+        isAndroidContainer: false,
+        viewportWidth: 390,
+        userAgent: winUa,
+        platform: "Win32",
+        maxTouchPoints: 1,
+        coarseNoHover: true,
+      },
+      expected: { hostPlatform: "desktop-web", uiSurface: "mobile", useMobileBottomNav: true, useSidebarDrawer: true, isTouchDevice: true },
+    },
+  ];
+  for (const c of cases) {
+    const actual = surfaceMod.resolveDeviceSurfaceSnapshot(c.input);
+    for (const [k, v] of Object.entries(c.expected)) {
+      assert.equal(actual[k], v, `${c.label}: ${k} 期望 ${v}，实际 ${actual[k]}`);
+    }
+  }
+
+  // 2) syncRootDeviceSurface 幂等写入 :root dataset
+  let hostWrites = 0;
+  let surfaceWrites = 0;
+  let rawHost = "";
+  let rawSurface = "";
+  const fakeDoc = {
+    documentElement: {
+      dataset: {
+        get hostPlatform() {
+          return rawHost;
+        },
+        set hostPlatform(v) {
+          hostWrites += 1;
+          rawHost = v;
+        },
+        get uiSurface() {
+          return rawSurface;
+        },
+        set uiSurface(v) {
+          surfaceWrites += 1;
+          rawSurface = v;
+        },
+      },
+    },
+  };
+  surfaceMod.syncRootDeviceSurface({ isDesktopClient: true, isAndroidContainer: false, viewportWidth: 1440, coarseNoHover: true }, fakeDoc);
+  surfaceMod.syncRootDeviceSurface({ isDesktopClient: true, isAndroidContainer: false, viewportWidth: 1440, coarseNoHover: true }, fakeDoc);
+  assert.equal(rawHost, "desktop-app");
+  assert.equal(rawSurface, "desktop");
+  assert.equal(hostWrites, 1, "重复同步相同状态时不得重复写 data-host-platform");
+  assert.equal(surfaceWrites, 1, "重复同步相同状态时不得重复写 data-ui-surface");
+
+  // 3) contextMenuUtils::shouldYieldToNativeTouchMenu 按 uiSurface 与实时 pointerType 判定，绝不因静态 coarseNoHover 吞鼠标右键
+  assert.equal(ctxUtilsMod.shouldYieldToNativeTouchMenu({ uiSurface: "mobile", pointerType: "mouse" }), true);
+  assert.equal(ctxUtilsMod.shouldYieldToNativeTouchMenu({ uiSurface: "desktop", pointerType: "touch" }), true);
+  assert.equal(ctxUtilsMod.shouldYieldToNativeTouchMenu({ uiSurface: "desktop", pointerType: "mouse", coarseNoHover: true }), false);
+  assert.equal(ctxUtilsMod.shouldYieldToNativeTouchMenu({ uiSurface: "desktop", pointerType: null, isDesktopClient: false, coarseNoHover: true }), false);
+  assert.equal(ctxUtilsMod.shouldYieldToNativeTouchMenu({ isAndroidContainer: true, uiSurface: "desktop", pointerType: "mouse" }), true);
+
+  // 4) shellModel / composer-rules / prompt-focus 在粗指针宽屏桌面下全部收口返回桌面态
+  assert.equal(shellMod.shouldUseMobileBottomNav("desktop", { viewportWidth: 600 }), false);
+  assert.equal(shellMod.shouldUseSidebarDrawer("desktop", { viewportWidth: 600 }), true);
+  assert.equal(shellMod.shouldUseMobileBottomNav("web", { viewportWidth: 1440 }), false);
+  assert.equal(shellMod.shouldUseMobileBottomNav("web", { viewportWidth: 760 }), true);
+  assert.equal(shellMod.shouldUseMobileBottomNav("web", { viewportWidth: 1024, isMobileOs: true }), true);
+
+  const prevWindow = globalThis.window;
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevElvesClient = globalThis.__ELVES_CLIENT__;
+  const prevAndroid = globalThis.ElvesAndroid;
+  try {
+    delete globalThis.ElvesAndroid;
+    delete globalThis.__ELVES_CLIENT__;
+    globalThis.matchMedia = q => ({ matches: q === "(hover: none) and (pointer: coarse)" });
+    globalThis.window = { innerWidth: 1440, matchMedia: globalThis.matchMedia, navigator: { userAgent: winUa, platform: "Win32", maxTouchPoints: 5 } };
+    assert.equal(composerRulesMod.isTouchOnlyShortcutEnvironment(), false, "宽屏 Windows 桌面网页即使粗指针主机也不得误判为纯触屏 Enter 快捷键");
+    assert.equal(promptFocusMod.isTouchOrAndroidNoPassiveFocusRestoreEnv(globalThis.window), false, "宽屏 Windows 桌面网页即使粗指针主机也允许后台回焦");
+
+    globalThis.window = { innerWidth: 390, matchMedia: globalThis.matchMedia, navigator: { userAgent: winUa, platform: "Win32", maxTouchPoints: 1 } };
+    assert.equal(composerRulesMod.isTouchOnlyShortcutEnvironment(), true, "窄屏 390px 网页须切入移动快捷键表面");
+    assert.equal(promptFocusMod.isTouchOrAndroidNoPassiveFocusRestoreEnv(globalThis.window), true, "窄屏 390px 网页须禁止息屏被动抢焦");
+
+    // 5) Helium R2 / Carbon #3：iPadOS 桌面模式（1024px + MacIntel + maxTouchPoints:5 + coarseNoHover:true）必须拦截被动回焦；外接触控屏 Mac（coarseNoHover:false）放行
+    const macDesktopUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+    const ipadDesktopWin = {
+      innerWidth: 1024,
+      matchMedia: q => ({ matches: q === "(hover: none) and (pointer: coarse)" }),
+      navigator: { userAgent: macDesktopUa, platform: "MacIntel", maxTouchPoints: 5 },
+    };
+    assert.equal(
+      promptFocusMod.isTouchOrAndroidNoPassiveFocusRestoreEnv(ipadDesktopWin),
+      true,
+      "Helium R2：iPadOS 桌面模式（coarseNoHover=true）必须拦截锁屏/切后台被动回焦",
+    );
+    const macTouchMonitorWin = {
+      innerWidth: 1440,
+      matchMedia: () => ({ matches: false }),
+      navigator: { userAgent: macDesktopUa, platform: "MacIntel", maxTouchPoints: 5 },
+    };
+    assert.equal(
+      promptFocusMod.isTouchOrAndroidNoPassiveFocusRestoreEnv(macTouchMonitorWin),
+      false,
+      "Mac 外接触控屏使用精细鼠标（coarseNoHover=false）应保持桌面允许后台回焦",
+    );
+
+    // 6) Neon P1 / Carbon #9：validateNoRawHoverPointerMediaCss 缺失必需 CSS 文件必报错、剥离注释防误报、拦截布尔媒体查询
+    const assetsCheckMod = await import("./check-harness-assets.mjs");
+    const missingFindings = assetsCheckMod.validateNoRawHoverPointerMediaCss(
+      new Map([
+        ["styles/tokens.css", "body{}"],
+        ["styles/boot.css", "body{}"],
+      ]),
+    );
+    assert.ok(missingFindings.length > 0, "Neon P1：缺少 app/workspace-islands.css 时必须报错，禁止静默返回 0 违规");
+    const cleanWithComment = assetsCheckMod.validateNoRawHoverPointerMediaCss(
+      new Map([
+        ["app/workspace-islands.css", "/* @media (hover: none) */ :root:not([data-ui-surface='mobile']) .a:hover{opacity:1}"],
+        ["styles/tokens.css", "body{}"],
+        ["styles/boot.css", "body{}"],
+      ]),
+    );
+    assert.equal(cleanWithComment.length, 0, "Carbon #9：注释内的 @media (hover: none) 不得误报");
+    const boolMediaFindings = assetsCheckMod.validateNoRawHoverPointerMediaCss(
+      new Map([
+        ["app/workspace-islands.css", "@media (hover) { .x { opacity: 1; } }"],
+        ["styles/tokens.css", "body{}"],
+        ["styles/boot.css", "body{}"],
+      ]),
+    );
+    assert.ok(boolMediaFindings.length > 0, "Carbon #9：布尔形式 @media (hover) 必须被拦截");
+
+    // 7) Carbon #1 / #5 / Neon P4 / Helium R6：检查 WorkspaceRootApp 窄窗分栏统一、useReaderHooks 零第二套监听、ConversationDockStage 透传宿主标记、deviceSurface 完整识别 Android/Tauri
+    const rootAppSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(
+      rootAppSrc,
+      /const effectiveIsMobile = deviceSurface\.useSidebarDrawer;/,
+      "Carbon #1：WorkspaceRootApp 的侧边分栏/整页视图切换须与 WorkspaceApp/WorkspaceReader 一致采用 deviceSurface.useSidebarDrawer，防桌面窄窗侧边会话落入渲染黑洞",
+    );
+    const readerHooksSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/useReaderHooks.ts"), "utf8");
+    assert.doesNotMatch(
+      readerHooksSrc,
+      /window\.innerWidth <= READER_MOBILE_BREAKPOINT_PX/,
+      "Carbon #1/Neon P4：useReaderHooks 不得残留第二套手写 760px resize 监听",
+    );
+    const dockStageSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+    assert.match(
+      dockStageSrc,
+      /<ApprovalDock[\s\S]*isDesktopClient=\{props\.isDesktopClient\}[\s\S]*isAndroidContainer=\{props\.isAndroidContainer\}/,
+      "Carbon #5：ConversationDockStage 须向 ApprovalDock 透传双宿主标记",
+    );
+    const deviceSurfaceSrc = await readFile(path.join(rootDir, "packages/elves-ui/src/lib/deviceSurface.ts"), "utf8");
+    assert.match(deviceSurfaceSrc, /ElvesAndroid/, "Helium R6：deviceSurface 须保留 Android 桥/UA 识别");
+    assert.match(deviceSurfaceSrc, /dataset\?\.platform === "android"/, "Helium R6：deviceSurface 须保留 dataset.platform=android 识别");
+
+    // 8) MUST-3（第 1 轮返工）：局部受控 viewportWidth 不污染全局 :root；WorkspaceReader/MobileReaderOverlay/useReaderHooks/sideSessionControllerHelpers 全链路透传 isDesktopClient 不强塞 false
+    const prevDocument = globalThis.document;
+    try {
+      const listeners = new Map();
+      const mockDataset = { hostPlatform: "desktop-web", uiSurface: "desktop" };
+      globalThis.document = { documentElement: { dataset: mockDataset } };
+      globalThis.window = {
+        innerWidth: 1440,
+        matchMedia: () => ({ matches: false }),
+        navigator: { userAgent: winUa, platform: "Win32", maxTouchPoints: 0 },
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        removeEventListener: type => listeners.delete(type),
+      };
+      const scopedEvents = [];
+      const unsubScoped = surfaceMod.subscribeDeviceSurface(snap => scopedEvents.push(snap), { viewportWidth: 390 });
+      try {
+        assert.equal(
+          mockDataset.uiSurface,
+          "desktop",
+          "MUST-3：传入局部受控 viewportWidth=390（异于真实 window.innerWidth=1440）时绝不得篡改全局 :root data-ui-surface",
+        );
+        assert.equal(mockDataset.hostPlatform, "desktop-web", "MUST-3：局部受控 viewportWidth 不得污染全局 :root data-host-platform");
+      } finally {
+        unsubScoped();
+      }
+      // Neon S-1：即使窗口实际宽度恰好等于受控 viewportWidth（640），也不得用局部配置覆写全局 desktop-app :root
+      mockDataset.hostPlatform = "desktop-app";
+      mockDataset.uiSurface = "desktop";
+      globalThis.window.innerWidth = 640;
+      const unsubSameWidth = surfaceMod.subscribeDeviceSurface(() => {}, { viewportWidth: 640 });
+      try {
+        assert.deepEqual(
+          mockDataset,
+          { hostPlatform: "desktop-app", uiSurface: "desktop" },
+          "Neon S-1：显式传 viewportWidth 时即使与 innerWidth 相等也不得污染全局 :root",
+        );
+      } finally {
+        unsubSameWidth();
+      }
+
+      // Carbon #3 / Helium R-2：桌面窄窗（600px + __ELVES_CLIENT__）下，ContextMenu / evaluateMessageContextMenuEvent 未传 isDesktopClient 时绝不得强转 false 误吞鼠标右键
+      globalThis.window.innerWidth = 600;
+      globalThis.__ELVES_CLIENT__ = { open: () => {} };
+      const prevElement = globalThis.Element;
+      globalThis.Element = class {};
+      try {
+        const msgLayerPartsMod = await loadWorkspaceSsr("/src/workspace/conversation/UserMessageLayerParts.tsx");
+        let prevented = false;
+        const fakeEvt = {
+          defaultPrevented: false,
+          target: null,
+          clientX: 120,
+          clientY: 160,
+          nativeEvent: { pointerType: "mouse" },
+          preventDefault: () => {
+            prevented = true;
+          },
+        };
+        const evalRes = msgLayerPartsMod.evaluateMessageContextMenuEvent({
+          event: fakeEvt,
+          container: null,
+          item: { id: "m-1", role: "assistant", text: "hello" },
+          threadId: "th-1",
+          canQuote: true,
+          messageMenuItems: [{ id: "copy", label: "复制" }],
+        });
+        assert.ok(evalRes && prevented, "Carbon #3：桌面窄窗且存在 __ELVES_CLIENT__ 时省略 isDesktopClient 不得误吞鼠标右键");
+        const ctxMenuSrc = await readFile(path.join(rootDir, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+        assert.doesNotMatch(ctxMenuSrc, /isDesktopClient\s*=\s*false/, "Carbon #3：ContextMenu 不得将未传的 isDesktopClient 默认强设为 false");
+        for (const rel of [
+          "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx",
+          "apps/elves-workspace/src/workspace/conversation/MediaLightbox.tsx",
+          "apps/elves-workspace/src/workspace/media/SharedImageLightbox.tsx",
+          "apps/elves-workspace/src/workspace/media/useImageContextMenu.tsx",
+        ]) {
+          const src = await readFile(path.join(rootDir, rel), "utf8");
+          assert.doesNotMatch(
+            src,
+            /isDesktopClient\s*=\s*false|isAndroidContainer\s*=\s*false/,
+            `R2 Carbon #3：${rel} 不得默认强覆写 isDesktopClient/isAndroidContainer 为 false`,
+          );
+        }
+      } finally {
+        if (prevElement === undefined) delete globalThis.Element;
+        else globalThis.Element = prevElement;
+        delete globalThis.__ELVES_CLIENT__;
+      }
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
+
+    const sideHelperSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/sideSessionControllerHelpers.ts"), "utf8");
+    assert.doesNotMatch(
+      sideHelperSrc,
+      /isDesktopClient\s*=\s*false/,
+      "MUST-3：sideSessionControllerHelpers 不得将未传的 isDesktopClient 默认覆写为 false 短路全局探测",
+    );
+    const wsReaderSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
+    assert.match(
+      wsReaderSrc,
+      /useEffectiveMobile\(\s*isMobileProp\s*,\s*isAndroidContainer\s*,\s*isDesktopClient\s*\)/,
+      "MUST-3：WorkspaceReader 必须向 useEffectiveMobile 透传 isDesktopClient",
+    );
+    assert.match(
+      wsReaderSrc,
+      /<MobileReaderOverlay[\s\S]*isDesktopClient=\{isDesktopClient\}/,
+      "MUST-3：WorkspaceReader 必须向 MobileReaderOverlay 透传 isDesktopClient",
+    );
+    const mobileOverlaySrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8");
+    assert.match(
+      mobileOverlaySrc,
+      /<QuoteSelectionToolbar[\s\S]*isDesktopClient=\{isDesktopClient\}/,
+      "MUST-3：MobileReaderOverlay 必须向内部 QuoteSelectionToolbar 透传 isDesktopClient",
+    );
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevMatchMedia === undefined) delete globalThis.matchMedia;
+    else globalThis.matchMedia = prevMatchMedia;
+    if (prevElvesClient === undefined) delete globalThis.__ELVES_CLIENT__;
+    else globalThis.__ELVES_CLIENT__ = prevElvesClient;
+    if (prevAndroid === undefined) delete globalThis.ElvesAndroid;
+    else globalThis.ElvesAndroid = prevAndroid;
   }
 });

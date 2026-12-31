@@ -793,6 +793,40 @@ export function validateNoDuplicatedHostRuntimeModules(sources) {
   return findings;
 }
 
+// 静态架构规则（UI-045 / 阶段 3.8）：
+// 禁止构建后工作区样式（app/*.css，必需 app/workspace-islands.css）与手写样式表（style.css / styles/*.css，必需 tokens.css / boot.css）
+// 残留裸 `@media` `hover` / `pointer` / `any-hover` / `any-pointer`（含布尔形式）查询，且缺失必需 CSS 文件必须报错防静默漏报。
+const REQUIRED_SURFACE_CSS_FILES = Object.freeze(["app/workspace-islands.css", "styles/tokens.css", "styles/boot.css"]);
+
+export function validateNoRawHoverPointerMediaCss(textByFile) {
+  const findings = [];
+  const rawHoverPointerRe = /@media[^{]*\(\s*(?:(?:any-)?hover|(?:any-)?pointer)(?:\s*:\s*[^)]+)?\s*\)/gi;
+  const map = new Map();
+  const entries = textByFile instanceof Map ? textByFile.entries() : Object.entries(textByFile || {});
+  for (const [rawFile, text] of entries) {
+    if (typeof text !== "string") continue;
+    map.set(String(rawFile).replaceAll("\\", "/"), text);
+  }
+  for (const reqFile of REQUIRED_SURFACE_CSS_FILES) {
+    const content = map.get(reqFile);
+    if (typeof content !== "string" || !content.trim()) {
+      findings.push(`assets/harness/${reqFile}: 缺少必需样式表，无法完成裸 @media hover/pointer 零残留门禁校验（请先执行 npm run workspace:build）`);
+    }
+  }
+  for (const [rel, text] of map.entries()) {
+    const isTargetCss = rel === "style.css" || (rel.startsWith("styles/") && rel.endsWith(".css")) || (rel.startsWith("app/") && rel.endsWith(".css"));
+    if (!isTargetCss) continue;
+    const stripped = stripCssComments(text);
+    const matches = stripped.match(rawHoverPointerRe) || [];
+    if (matches.length > 0) {
+      findings.push(
+        `assets/harness/${rel}: 禁止残留裸 @media hover/pointer 媒体查询（命中 ${matches.length} 处，示例：${matches.slice(0, 3).join(" | ")}），请改用 :root[data-ui-surface] 或 Tailwind surface-mobile/surface-desktop 变体`,
+      );
+    }
+  }
+  return findings;
+}
+
 // 静态架构规则（侧边会话原生化架构不变量）：
 // 全端 assets/harness 下（JS/MJS/CSS/HTML，排除 vendor/*.esm.js）禁止回流旧 iframe / postMessage / /side-thread 遗留逻辑。
 export function validateNoLegacyIframeSideThread(textByFile) {
@@ -1681,6 +1715,9 @@ async function runCheckHarnessAssets() {
       }
     }
     for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
+      errors.push(msg);
+    }
+    for (const msg of validateNoRawHoverPointerMediaCss(staticScanFiles)) {
       errors.push(msg);
     }
     for (const msg of validateNoDuplicatedHostRuntimeModules(sources)) {

@@ -2452,7 +2452,8 @@ test("LP-0317：编辑框后台焦点快照恢复、11 种失效条件防抢焦�
     {
       label: "触屏移动网页",
       patch: win => {
-        win.matchMedia = q => ({ matches: String(q).includes("pointer: coarse") });
+        win.innerWidth = 390;
+        win.navigator = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile" };
       },
     },
   ]) {

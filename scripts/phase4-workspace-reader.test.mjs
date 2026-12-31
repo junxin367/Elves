@@ -2967,20 +2967,20 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
     tabTitleFadeDecls.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 16px)") && d.value.includes("transparent 100%")),
     '.workspace-reader-tab-title[data-quote-overflow="true"] 须应用 16px → transparent 右侧线性渐隐',
   );
-  // 2026-12-29 方案 A：触屏回退占位（pr 6px / mr 4px），桌面端（hover: hover + pointer: fine）不占位绝对定位浮层 + 标题右缘渐隐让位（36px → 19px）
-  const desktopHoverMedia = m => /hover:\s*hover/.test(m) && /pointer:\s*fine/.test(m);
+  // 2026-12-29 方案 A（UI-045 单一真源收口）：移动端回退占位（pr 6px / mr 4px），桌面表面（:root:not([data-ui-surface="mobile"])）不占位绝对定位浮层 + 标题右缘渐隐让位（36px → 19px）
+  const isDesktopSurfaceSel = sel => typeof sel === "string" && sel.includes(':root:not([data-ui-surface="mobile"])');
   const tabSelectFallback = appSheet.findRules(".workspace-reader-tab-select", { media: null })[0];
   const tabCloseFallback = appSheet.findRules(".workspace-reader-tab-close", { media: null })[0];
   assert.ok(
     tabSelectFallback && tabSelectFallback.declarations.some(d => d.prop === "padding-right" && d.value === "6px"),
-    "触屏无悬停回退态须保留 .workspace-reader-tab-select padding-right: 6px",
+    "移动端回退态须保留 .workspace-reader-tab-select padding-right: 6px",
   );
   assert.ok(
     tabCloseFallback && tabCloseFallback.declarations.some(d => d.prop === "margin-right" && d.value === "4px"),
-    "触屏无悬停回退态须保留 .workspace-reader-tab-close margin-right: 4px",
+    "移动端回退态须保留 .workspace-reader-tab-close margin-right: 4px",
   );
-  const tabCloseDesktop = appSheet.allRules.find(r => r.selectorText === ".workspace-reader-tab-close" && (r.media || []).some(desktopHoverMedia));
-  assert.ok(tabCloseDesktop, "桌面端须在 @media (hover: hover) and (pointer: fine) 定义 .workspace-reader-tab-close 浮层规则");
+  const tabCloseDesktop = appSheet.allRules.find(r => r.selectorText === ':root:not([data-ui-surface="mobile"]) .workspace-reader-tab-close');
+  assert.ok(tabCloseDesktop, '桌面表面须在 :root:not([data-ui-surface="mobile"]) 定义 .workspace-reader-tab-close 浮层规则');
   for (const [prop, expected] of [
     ["position", "absolute"],
     ["top", "0"],
@@ -2995,16 +2995,16 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
       `桌面端浮层关闭按钮须声明 ${prop}: ${expected}`,
     );
   }
-  const tabSelectDesktop = appSheet.allRules.find(r => r.selectorText === ".workspace-reader-tab-select" && (r.media || []).some(desktopHoverMedia));
+  const tabSelectDesktop = appSheet.allRules.find(r => r.selectorText === ':root:not([data-ui-surface="mobile"]) .workspace-reader-tab-select');
   assert.ok(
     tabSelectDesktop && tabSelectDesktop.declarations.some(d => d.prop === "padding-right" && d.value === "9px"),
     "桌面端 .workspace-reader-tab-select 须对称使用 padding-right: 9px",
   );
   const tabCloseHover = appSheet.allRules.find(
     r =>
+      isDesktopSurfaceSel(r.selectorText) &&
       r.selectorText.includes(".workspace-reader-tab:hover .workspace-reader-tab-close") &&
-      r.selectorText.includes(":has(:focus-visible)") &&
-      (r.media || []).some(desktopHoverMedia),
+      r.selectorText.includes(":has(:focus-visible)"),
   );
   assert.ok(
     tabCloseHover &&
@@ -3014,9 +3014,9 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   );
   const tabTitleHoverMask = appSheet.allRules.find(
     r =>
+      isDesktopSurfaceSel(r.selectorText) &&
       r.selectorText.includes(".workspace-reader-tab:hover .workspace-reader-tab-title") &&
-      r.selectorText.includes(":has(:focus-visible)") &&
-      (r.media || []).some(desktopHoverMedia),
+      r.selectorText.includes(":has(:focus-visible)"),
   );
   assert.ok(
     tabTitleHoverMask &&
@@ -7390,6 +7390,18 @@ test("[LP-0726] WorkspaceApp 渲染 relatedHeader 关联会话顶栏返回按钮
     ConnectionStateButton: stub("ConnectionStateButton"),
     InstanceBackendIcon: stub("InstanceBackendIcon"),
     MOBILE_NAV_BREAKPOINT_PX: 760,
+    useDeviceSurface: () => ({
+      hostPlatform: "desktop-web",
+      uiSurface: "desktop",
+      isDesktopClient: false,
+      isAndroidContainer: false,
+      isMobileOs: false,
+      isNarrowViewport: false,
+      isTouchDevice: false,
+      useMobileBottomNav: false,
+      useSidebarDrawer: false,
+      viewportWidth: 1440,
+    }),
     MainNavigation: stub("MainNavigation"),
     RelatedSessionHeaderExtras: stub("RelatedSessionHeaderExtras"),
     WorkspaceOpenInControl: stub("WorkspaceOpenInControl"),

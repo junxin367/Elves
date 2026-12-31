@@ -6,7 +6,7 @@
 // 3. 落实全局快捷键与焦点模态仲裁（仅放行纯 Ctrl+F5、维护 :root[data-input-modality]、捕获阶段 Esc 与 elves-native-back 优先收起 overlayStore 栈顶）；
 // 4. 接入桌面原生桥：__ELVES_CLIENT__、__ELVES_UNREAD_BADGE__、__ELVES_DESKTOP_UPDATE__、__ELVES_LOCAL_INPUTS__。
 
-import { copyText as copyTextToClipboard, dismissToast, showToast } from "@elves/ui";
+import { copyText as copyTextToClipboard, dismissToast, isMobileUiSurface, showToast, syncRootDeviceSurface } from "@elves/ui";
 import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clearRemoteChannels } from "../../../../../assets/harness/channels.js";
 import { recordDiagnostic as defaultRecordDiagnostic } from "../../../../../assets/harness/diagnostics.js";
@@ -3549,7 +3549,7 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
     platform: {
       isDesktopClient,
       isAndroidContainer,
-      isMobileViewport: () => !isDesktopClient && (isAndroidContainer || (typeof window !== "undefined" && window.innerWidth <= 760)),
+      isMobileViewport: () => isMobileUiSurface({ isDesktopClient, isAndroidContainer }),
       isConnected: () => controllers.auth.getState().authenticated && isTransportConnected(),
       readOnly: () => controllers.auth.getState().readOnly,
       // 按 6072e9be6 恢复（LP-0712）：实时读取 authController 当前 authScope，避免设置页保存飞行中收到 remote/unauthorized 切授权后闭包含旧值误判同 scope。
@@ -3617,6 +3617,9 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   const osPlatform = detectOsPlatform(hostDeps);
   const isDesktopClient = platform === "desktop";
   const isAndroidContainer = platform === "android";
+  useEffect(() => {
+    syncRootDeviceSurface({ isDesktopClient, isAndroidContainer });
+  }, [isAndroidContainer, isDesktopClient]);
 
   const [pendingNativeProjectId, setPendingNativeProjectId] = useState<string | null>(null);
   const pendingNativeProjectWaiterRef = useRef<(() => void) | null>(null);

@@ -33,7 +33,8 @@ function MobileReaderScreenPane({
   flushSignal,
   restoreFocusTo = null,
   backButtonRef,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   collectedQuoteCount = 0,
   onQuoteSelection,
   onCopySelection,
@@ -54,6 +55,7 @@ function MobileReaderScreenPane({
   readonly flushSignal?: number;
   readonly restoreFocusTo?: HTMLElement | null;
   readonly backButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly collectedQuoteCount?: number;
   readonly onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
@@ -276,6 +278,7 @@ function MobileReaderScreenPane({
             containerRef={contentRef}
             sessionKey={`${renderScopeKey ?? ""}:${activeTab?.id ?? ""}`}
             enabled={quoteToolbarEnabled}
+            isDesktopClient={isDesktopClient}
             isAndroidContainer={isAndroidContainer}
             inMobileFullScreen={open && !suspended}
             collectedQuoteCount={collectedQuoteCount}
@@ -305,7 +308,8 @@ export function MobileReaderOverlay({
   parentListTab,
   backPending = false,
   restoreFocusTo = null,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   collectedQuoteCount = 0,
   coordinator,
   exitDurationMs = MOBILE_SCREEN_EXIT_MS,
@@ -326,6 +330,7 @@ export function MobileReaderOverlay({
   readonly parentListTab: ReaderTab | null;
   readonly backPending?: boolean;
   readonly restoreFocusTo?: HTMLElement | null;
+  readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly collectedQuoteCount?: number;
   readonly coordinator?: MobileOverlayCoordinator | null;
@@ -482,6 +487,7 @@ export function MobileReaderOverlay({
         flushSignal={flushSeq}
         restoreFocusTo={restoreFocusTo}
         backButtonRef={listBackButtonRef}
+        isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
         collectedQuoteCount={collectedQuoteCount}
         onQuoteSelection={onQuoteSelection}
@@ -501,6 +507,7 @@ export function MobileReaderOverlay({
         backPending={backPending}
         flushSignal={flushSeq}
         restoreFocusTo={listBackButtonRef.current}
+        isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
         collectedQuoteCount={collectedQuoteCount}
         onQuoteSelection={onQuoteSelection}

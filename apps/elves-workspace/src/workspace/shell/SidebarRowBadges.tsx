@@ -108,18 +108,13 @@ export function SidebarThreadActionSlot({
   const menuLabel = `${titleText} 的会话菜单`;
 
   return (
-    <div
-      data-thread-action-slot="true"
-      className="grid h-8 w-[34px] shrink-0 place-items-center max-[760px]:w-[42px] [@media(hover:none)]:w-[42px] [@media(pointer:coarse)]:w-[42px] [&>*]:col-start-1 [&>*]:row-start-1"
-    >
+    <div data-thread-action-slot="true" className="grid h-8 w-[34px] shrink-0 place-items-center surface-mobile:w-[42px] [&>*]:col-start-1 [&>*]:row-start-1">
       <span
         data-thread-state-slot="true"
         className={cn(
           "pointer-events-none z-[1] inline-flex items-center justify-center transition-opacity duration-150",
           canSwapWithMenu &&
-            (menuOpen
-              ? "opacity-0"
-              : "[@media(hover:hover)_and_(pointer:fine)]:group-hover/thread:opacity-0 group-has-[button[data-row-menu-button]:focus-visible]/thread:opacity-0"),
+            (menuOpen ? "opacity-0" : "surface-desktop:group-hover/thread:opacity-0 group-has-[button[data-row-menu-button]:focus-visible]/thread:opacity-0"),
         )}
       >
         {status.state !== "idle" ? <SessionStatusIndicator status={status} /> : null}
@@ -147,13 +142,13 @@ export function SidebarThreadActionSlot({
           className={cn(
             // 按 v0.1.3 基线还原（UIP-0072 / UIP-0073 / UIP-0075，tokens.css:142 & layout.css:273）：会话行“…”按钮改用主前景色 text-fg（深色 rgb(212, 212, 212)、浅色 rgb(26, 28, 31)）、悬停保持透明无灰底，
             // 移除 Tailwind transition-opacity duration-150 以继承 motion-overlays.css @layer base button 规则（background-color, border-color, opacity 0.15s ease）；
-            // 手机/触屏隐藏占位分支（hideMenuOnTouch / max-[760px] / hover:none / pointer:coarse）同步继承该颜色与过渡，并保持 visibility: hidden 与 pointer-events: none。
+            // 移动端隐藏占位分支（hideMenuOnTouch / surface-mobile）同步继承该颜色与过渡，并保持 visibility: hidden 与 pointer-events: none。
             "elves-focus-ring z-[2] inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
             hideMenuOnTouch
               ? "invisible pointer-events-none"
               : cn(
-                  menuOpen ? "opacity-100" : "opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/thread:opacity-100",
-                  "max-[760px]:invisible max-[760px]:pointer-events-none [@media(hover:none)]:invisible [@media(hover:none)]:pointer-events-none [@media(pointer:coarse)]:invisible [@media(pointer:coarse)]:pointer-events-none",
+                  menuOpen ? "opacity-100" : "opacity-0 surface-desktop:group-hover/thread:opacity-100",
+                  "surface-mobile:invisible surface-mobile:pointer-events-none",
                 ),
           )}
         >

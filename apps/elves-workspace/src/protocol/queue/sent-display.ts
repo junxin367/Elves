@@ -277,6 +277,12 @@ export function reconcileConfirmedInputOrder(turn?: any, orderedItems?: any, thr
   return changed;
 }
 
+export function isPartialTurnSummary(turn?: any): boolean {
+  // 排除 Codex 执行中由 codex/steering.rs 合成的占位轮（itemsPageComplete === false）：连单页原生条目都未加载，不得当成已加载尾页的分页空洞。
+  if (!turn || turn.itemsPageComplete === false) return false;
+  return turn.itemsComplete === false || turn.itemsView === "summary" || turn.itemsView === "notLoaded";
+}
+
 export function withSentMessageDisplays(
   source: any = [...readMainSessionState().turns.values()],
   targetThreadId: any = readMainSessionState().selectedId,
@@ -377,6 +383,8 @@ export function withSentMessageDisplays(
                 ...(!item.quotedReferences?.length && previous?.quotedReferences?.length
                   ? { quotedReferences: previous.quotedReferences, quotePromptText: previous.quotePromptText ?? "" }
                   : {}),
+                ...(!item.quotes?.length && previous?.quotes?.length ? { quotes: previous.quotes } : {}),
+                ...(!item.skills?.length && previous?.skills?.length ? { skills: previous.skills } : {}),
               };
         // 仅非待生效（已真正生效）的原生 userMessage 才记录为正式 nativeItem；待生效推送仍属于未生效阶段，允许后续核实退回排队区。
         if (item.pendingSteering !== true) {
@@ -397,6 +405,15 @@ export function withSentMessageDisplays(
     if (!record.confirmed || !record.item || received.has(record) || record.threadId !== targetThreadId || record.scope !== privateInputScope(session))
       continue;
     let turn: any = displayed.find((turn: any) => turn.id === record.turnId);
+    // 用户要求（UI-046 / 阶段 3.8-4）：单轮未完整分页摘要（如 Codex >40 步截断为首尾 40 条）存在中间分页空洞；
+    // 已被原生正式消息接替（record.nativeItem 存在或 settled=true）且非 pendingSteering 的中间引导不再尾插到 final_answer 下方；
+    // 未见原生正文的在途新确认输入（!record.nativeItem && !record.settled）仍继续桥接可见，不削弱防消失保护。
+    if (turn && isPartialTurnSummary(turn) && (Boolean(record.nativeItem) || record.settled === true) && record.item?.pendingSteering !== true) {
+      // 同步回写该终态截断轮的终态标记与 turnSeq，防止断网错过实时 turn/completed 后继续跨轮滑出窗口时旧引导重新沉底。
+      if (turn.status !== "inProgress") record.nativeTurnTerminal = true;
+      if (typeof turn.turnSeq === "number" && Number.isInteger(turn.turnSeq)) record.nativeTurnSeq = turn.turnSeq;
+      continue;
+    }
     // 此前视图已接替的记录只在所在轮次已加载时补回缺项；轮次属于未加载的更早历史时不再按旧位置补插，
     // 避免切换会话后旧消息出现在正文末尾或执行中轮次之前。本视图内接替或刚确认的消息仍按下方原规则保持可见。
     if (!turn && record.settled) continue;

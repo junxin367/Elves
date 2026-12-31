@@ -1,5 +1,5 @@
-import { Badge, Button, Icon, PopoverMenu, type PopoverMenuItem, Tooltip, cn } from "@elves/ui";
-import { useEffect, useMemo, useState } from "react";
+import { Badge, Button, Icon, PopoverMenu, type PopoverMenuItem, Tooltip, cn, useDeviceSurface } from "@elves/ui";
+import { useMemo } from "react";
 import { canTriggerDesktopUpdateAction } from "./desktopUpdateModel";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { ChatNavIcon, LogoutNavIcon } from "./ShellIcons";
@@ -21,7 +21,6 @@ import {
   MAIN_NAV_WIDTH_PX,
   type MainNavIconKey,
   type MainNavRouteId,
-  MOBILE_NAV_BREAKPOINT_PX,
   resolveSafeNavRoute,
   type ShellOsPlatform,
   type ShellPlatform,
@@ -57,7 +56,9 @@ export interface MainNavigationProps {
   readonly loggingOut?: boolean;
   /** 可选受控视口宽度覆盖（便于 SSR / 测试或容器内嵌入） */
   readonly viewportWidth?: number;
-  /** 可选受控粗指针无悬停覆盖 */
+  /** 可选受控移动 OS 覆盖 */
+  readonly isMobileOs?: boolean;
+  /** @deprecated UI-045：保留兼容属性，由 deviceSurface.ts 统一判定 */
   readonly isCoarseNoHover?: boolean;
   /** 禁用自动切换移动端底栏（当外层已独立渲染 MobileBottomNav 时可设为 false） */
   readonly autoSwitchMobile?: boolean;
@@ -74,39 +75,6 @@ function renderNavIcon(iconKey: MainNavIconKey) {
     case "settings":
       return <Icon name="settings" size={20} />;
   }
-}
-
-function useResponsiveMobileMedia(enabled: boolean): { viewportWidth: number | undefined; isCoarseNoHover: boolean } {
-  const [state, setState] = useState<{ viewportWidth: number | undefined; isCoarseNoHover: boolean }>(() => {
-    if (!enabled || typeof window === "undefined") {
-      return { viewportWidth: undefined, isCoarseNoHover: false };
-    }
-    const coarse = window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
-    return { viewportWidth: window.innerWidth, isCoarseNoHover: coarse };
-  });
-
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") return;
-    const media = window.matchMedia?.(`(max-width: ${MOBILE_NAV_BREAKPOINT_PX}px), (hover: none) and (pointer: coarse)`);
-    const coarseMedia = window.matchMedia?.("(hover: none) and (pointer: coarse)");
-
-    const sync = () => {
-      setState({
-        viewportWidth: window.innerWidth,
-        isCoarseNoHover: coarseMedia?.matches === true,
-      });
-    };
-
-    sync();
-    media?.addEventListener?.("change", sync);
-    window.addEventListener("resize", sync, { passive: true });
-    return () => {
-      media?.removeEventListener?.("change", sync);
-      window.removeEventListener("resize", sync);
-    };
-  }, [enabled]);
-
-  return state;
 }
 
 interface DesktopUpdateNavButtonProps {
@@ -261,14 +229,18 @@ export function MainNavigation({
   onLogout,
   loggingOut = false,
   viewportWidth,
-  isCoarseNoHover,
+  isMobileOs,
   autoSwitchMobile = true,
   className,
 }: MainNavigationProps) {
-  const shouldWatchMedia = autoSwitchMobile && platform !== "desktop" && platform !== "android" && viewportWidth === undefined;
-  const mediaState = useResponsiveMobileMedia(shouldWatchMedia);
-  const resolvedViewportWidth = viewportWidth ?? mediaState.viewportWidth;
-  const resolvedCoarse = isCoarseNoHover ?? mediaState.isCoarseNoHover;
+  const deviceSurface = useDeviceSurface({
+    isDesktopClient: platform === "desktop",
+    isAndroidContainer: platform === "android",
+    viewportWidth,
+    ...(typeof isMobileOs === "boolean" ? { userAgentDataMobile: isMobileOs } : {}),
+  });
+  const resolvedViewportWidth = viewportWidth ?? deviceSurface.viewportWidth ?? undefined;
+  const resolvedMobileOs = isMobileOs ?? deviceSurface.isMobileOs;
 
   const plan = useMemo(
     () =>
@@ -276,9 +248,9 @@ export function MainNavigation({
         desktopRemoteAccess,
         isSessionWindow,
         viewportWidth: resolvedViewportWidth,
-        isCoarseNoHover: resolvedCoarse,
+        isMobileOs: resolvedMobileOs,
       }),
-    [desktopRemoteAccess, isSessionWindow, platform, resolvedCoarse, resolvedViewportWidth],
+    [desktopRemoteAccess, isSessionWindow, platform, resolvedMobileOs, resolvedViewportWidth],
   );
 
   const safeActiveRoute = resolveSafeNavRoute(platform, activeRoute, { desktopRemoteAccess });

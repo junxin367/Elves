@@ -338,7 +338,7 @@ function ConversationTranscriptStage({
   readonly onSyncDockReserve: (scrollEl: HTMLElement | null) => void;
 }) {
   const { pane, windowMode = "live_tail" } = props;
-  const { isAndroidContainer = false } = props;
+  const { isAndroidContainer, isDesktopClient } = props;
   const { onExpandComposerForQuote } = handlers;
 
   const effectiveInteractions = useMemo(
@@ -357,6 +357,7 @@ function ConversationTranscriptStage({
           containerRef={transcriptHostRef}
           sessionKey={state.sessionKey}
           enabled={pane.capabilities.canQuote}
+          isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
           inMobileFullScreen={props.inMobileFullScreen}
           collectedQuoteCount={resolvePaneCollectedQuoteCount(props)}
@@ -424,8 +425,7 @@ function ConversationTranscriptStage({
  */
 export function ConversationPane(props: ConversationPaneProps & { readonly mediaReadVersion?: number }) {
   const { pane, windowMode = "live_tail", models = [], selectedModelId = "", reasoningEffort = "", activeGoal = null, className } = props;
-  const isDesktopClient = props.isDesktopClient === true;
-  const isAndroidContainer = props.isAndroidContainer === true;
+  const { isDesktopClient, isAndroidContainer } = props;
   const [lightboxTriggerEl, setLightboxTriggerEl] = useState<HTMLElement | null>(null);
   const paneRootRef = useRef<HTMLElement | null>(null);
   const latestPaneRef = useRef(pane);

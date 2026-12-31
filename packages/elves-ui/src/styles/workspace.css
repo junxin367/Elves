@@ -16,6 +16,14 @@
 @import "./motion-overlays.css";
 @source "..";
 
+/* 用户要求（UI-045 / 阶段 3.8）：覆写 Tailwind v4 默认的媒体查询悬停包装，
+ * 统一按 :root[data-ui-surface] 单一真源控制桌面悬停与移动端表面形态；
+ * 使用 :where(...) 保持 0 附加特异性（防止 hover:* 压过 active:* 按压态），
+ * :root:not([data-ui-surface="mobile"]) 保证未挂该属性的独立代理管理器天然保持桌面 :hover，mobile 表面阻断粘滞悬停。 */
+@custom-variant hover (:where(:root:not([data-ui-surface="mobile"])) &:hover);
+@custom-variant surface-mobile (:where(:root[data-ui-surface="mobile"]) &);
+@custom-variant surface-desktop (:where(:root:not([data-ui-surface="mobile"])) &);
+
 @layer reset {
   /* 跳过 Tailwind Preflight 后补齐按钮与排版标签基础重置（位于最低 @layer reset，不覆盖显式 border/bg/margin 工具类及 @layer components 下的 .markdown 排版） */
   button {
@@ -214,11 +222,9 @@
     will-change: opacity, transform;
   }
 
-  /* 触屏设备不保留悬停高亮底色（对齐 6072e9be6 shared-ui.css:435） */
-  @media (hover: none), (pointer: coarse) {
-    .elves-menu-popup :is([role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], .menu-button, .menu-help):hover {
-      background: transparent;
-    }
+  /* 移动端表面不保留悬停高亮底色（UI-045：按 :root[data-ui-surface="mobile"] 单一真源驱动） */
+  :root[data-ui-surface="mobile"] .elves-menu-popup :is([role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], .menu-button, .menu-help):hover {
+    background: transparent;
   }
 
   .elves-menu-popup[data-side="top"],

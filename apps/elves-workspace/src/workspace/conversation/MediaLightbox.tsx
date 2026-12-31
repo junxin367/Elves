@@ -62,8 +62,8 @@ export function MediaLightbox({
   onActiveIndexChange,
   isDiagram = false,
   allowSvg = false,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   returnFocusTo = null,
 }: MediaLightboxProps) {
   const imageItems = (items ?? []).filter(item => item.kind === "image" && Boolean(item.url));
@@ -606,8 +606,8 @@ export function MessageMediaStrip({
   onRetryMedia,
   retryOwnerKey = "",
   mediaReadVersion = 0,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   className,
 }: MessageMediaStripProps) {
   const [failedIds, setFailedIds] = useState<ReadonlySet<string>>(() => new Set());

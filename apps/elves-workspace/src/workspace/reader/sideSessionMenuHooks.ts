@@ -1,6 +1,7 @@
 import { type MutableRefObject, type RefObject, useEffect } from "react";
+import { isMobileUiSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import { computeLiveElapsedMs } from "./changesModels";
-import { READER_MOBILE_BREAKPOINT_PX, formatDurationCompact } from "./readerModels";
+import { formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem } from "./readerTypes";
 
 /** 与主会话区域及标题栏底部统一保持的 12px 间距常量 */
@@ -408,14 +409,12 @@ export function createSideThreadLongPressController<T extends { readonly threadI
   };
 }
 
-/** 判定当前运行端是否处于手机端会话菜单外点关闭模式（对齐 6072e9be6 session-menu.js:68-73）。 */
+/** 判定当前运行端是否处于手机端会话菜单外点关闭模式（UI-045 统一走 deviceSurface.ts 单一真源）。 */
 export function detectMobileMenuDismissMode(isDesktopClient: boolean, isAndroidContainer: boolean, isMobileLayout?: boolean): boolean {
   if (isDesktopClient) return false;
   if (isAndroidContainer) return true;
   if (typeof isMobileLayout === "boolean") return isMobileLayout;
-  if (typeof window === "undefined") return false;
-  if (window.innerWidth <= READER_MOBILE_BREAKPOINT_PX) return true;
-  return typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+  return isMobileUiSurface({ isDesktopClient, isAndroidContainer });
 }
 
 export interface UseSideMenuBoundsOptions {

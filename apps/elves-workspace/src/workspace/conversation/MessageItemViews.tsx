@@ -513,8 +513,8 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
         isFailed && "failed text-danger-text",
         isDisabled && "subagent-item-disabled opacity-45 cursor-default",
         // 按 v0.1.3 基线还原（UIP-0129 / subagents.js:147-180 & style.css:2567-2569）：主会话可点击子智能体卡片显示 pointer 光标，悬停反馈限定于精确指针设备以避免触屏粘滞悬停。
-        canClick && !isFailed && "cursor-pointer rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg active:opacity-75",
-        canClick && isFailed && "cursor-pointer rounded-[4px] [@media(hover:hover)_and_(pointer:fine)]:hover:opacity-85 active:opacity-75",
+        canClick && !isFailed && "cursor-pointer rounded-[4px] hover:text-fg active:opacity-75",
+        canClick && isFailed && "cursor-pointer rounded-[4px] hover:opacity-85 active:opacity-75",
         !canClick && !isDisabled && "cursor-default",
         className,
       )}

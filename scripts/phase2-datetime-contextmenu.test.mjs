@@ -273,10 +273,12 @@ test("contextMenuUtils：shouldYieldToNativeTouchMenu 保护 Android 与移动�
   assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: "touch", isDesktopClient: true, coarseNoHover: false }), true);
   // 桌面客户端鼠标右键不退让（即使存在触控屏 coarseNoHover）
   assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: "mouse", isDesktopClient: true, coarseNoHover: true }), false);
-  // 手机网页 / PWA（coarseNoHover 且非桌面端）退让
-  assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: null, isDesktopClient: false, coarseNoHover: true }), true);
+  // UI-045 单一真源：宽屏桌面浏览器即使静态 coarseNoHover，只要非 touch 指针且非 mobile 表面，不吞鼠标右键
+  assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: null, isDesktopClient: false, coarseNoHover: true }), false);
+  // mobile 交互表面退让给系统原生长按菜单
+  assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: null, isDesktopClient: false, uiSurface: "mobile" }), true);
   // 普通桌面浏览器鼠标右键走 HTML 紧凑菜单
-  assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: "mouse", isDesktopClient: false, coarseNoHover: false }), false);
+  assert.equal(shouldYieldToNativeTouchMenu({ isAndroidContainer: false, pointerType: "mouse", isDesktopClient: false, uiSurface: "desktop" }), false);
 });
 
 test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自动翻转", () => {
@@ -1284,12 +1286,11 @@ test("UIP-0275 回归：Select 方向键/Home/End 同步迁移真实 DOM 焦点�
     "不得再使用会给键盘导航叠加灰底的 highlightVisualActive",
   );
 
-  // 3) 鼠标悬停仅在精细指针 (hover: hover) and (pointer: fine) 生效，触屏不残留灰底，移出 listbox 必须无条件清零
+  // 3) 鼠标悬停仅在桌面表面（UI-045 单一真源 isDesktopUiSurface）生效，移动端不残留灰底，移出 listbox 必须无条件清零
   const finePointerFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "canHoverFinePointer")[0];
   assert.ok(
-    finePointerFn &&
-      findCalls(finePointerFn.body, "window.matchMedia").some(c => unwrapTsExpr(c.arguments?.[0])?.value === "(hover: hover) and (pointer: fine)"),
-    "canHoverFinePointer 须检查 (hover: hover) and (pointer: fine)",
+    finePointerFn && findCalls(finePointerFn.body, "isDesktopUiSurface").length > 0,
+    "canHoverFinePointer 须委托 deviceSurface 单一真源 isDesktopUiSurface()",
   );
   const hasGuardedMouseEnter = findJsxOpenings(selectAst.program).some(op => {
     const fn = unwrapTsExpr(getJsxAttr(op, "onMouseEnter")?.value?.expression);
@@ -1311,19 +1312,24 @@ test("UIP-0275 回归：Select 方向键/Home/End 同步迁移真实 DOM 焦点�
   });
   assert.equal(hasClearMouseLeave, true, "移出 listbox 须无条件清零 hoveredIndex");
 
-  // 4) Android 容器与触屏展开不自动聚焦搜索框；initialFocus 精准聚焦当前目标选项而非默认首元素
-  const androidFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "isAndroidContainer")[0];
-  assert.ok(androidFn, "Select.tsx 必须定义 isAndroidContainer");
-  assert.ok(findAstNodes(androidFn.body, n => getMemberPath(n)?.includes("ElvesAndroid.postMessage")).length > 0);
+  // 4) Android 容器与移动端表面展开不自动聚焦搜索框（UI-045 统一委托 isDesktopUiSurface / deviceSurface.ts）；initialFocus 精准聚焦当前目标选项而非默认首元素
+  const autoFocusFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "canAutoFocusSearchOnOpen")[0];
+  assert.ok(autoFocusFn && findCalls(autoFocusFn.body, "isDesktopUiSurface").length > 0, "canAutoFocusSearchOnOpen 须委托 isDesktopUiSurface()");
+  const deviceSurfaceAst = parseTsxFile(path.join(REPO_ROOT, "packages/elves-ui/src/lib/deviceSurface.ts"));
+  const detectAndroidFn = findAstNodes(deviceSurfaceAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "detectRuntimeAndroidContainer")[0];
+  assert.ok(detectAndroidFn, "deviceSurface.ts 必须定义 detectRuntimeAndroidContainer");
+  assert.ok(findAstNodes(detectAndroidFn.body, n => getMemberPath(n)?.includes("ElvesAndroid")).length > 0, "deviceSurface.ts 须保留 ElvesAndroid 桥识别");
   assert.ok(
     findAstNodes(
-      androidFn.body,
+      detectAndroidFn.body,
       n => n.type === "BinaryExpression" && getMemberPath(n.left)?.endsWith("dataset.platform") && unwrapTsExpr(n.right)?.value === "android",
     ).length > 0,
+    "deviceSurface.ts 须保留 dataset.platform === 'android' 识别",
   );
-  assert.ok(findAstNodes(androidFn.body, n => n.type === "Literal" && n.regex?.pattern === "ElvesAndroid").length > 0);
-  const autoFocusFn = findAstNodes(selectAst.program, n => n.type === "FunctionDeclaration" && n.id?.name === "canAutoFocusSearchOnOpen")[0];
-  assert.ok(autoFocusFn && findCalls(autoFocusFn.body, "isAndroidContainer").length > 0);
+  assert.ok(
+    findAstNodes(detectAndroidFn.body, n => n.type === "Literal" && n.regex?.pattern === "ElvesAndroid").length > 0,
+    "deviceSurface.ts 须保留 /ElvesAndroid/i UA 识别",
+  );
   const searchOpenGuard =
     findAstNodes(
       selectAst.program,

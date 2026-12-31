@@ -2657,11 +2657,9 @@ export function WorkspaceSidebar({
               }}
               className={cn(
                 // 按 v0.1.3 基线还原（UIP-0074 / UIP-0123，tokens.css:142 & layout.css:273）：项目分组标题行“…”图标继承主前景色 text-fg（深色 rgb(212, 212, 212)）、悬停保持透明无灰底，
-                // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / max-[760px] / hover:none）同步对齐。
+                // 右外边距还原为 2px（mr-[2px]，桌面 16px 图标 x=293px），移动端常显分支（showRowMenuAlways / surface-mobile）同步对齐。
                 "elves-focus-ring mr-[2px] inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-fg transition-opacity duration-150 active:enabled:opacity-65 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
-                showRowMenuAlways || isProjectMenuOpen
-                  ? "opacity-100"
-                  : "opacity-0 group-hover/project:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
+                showRowMenuAlways || isProjectMenuOpen ? "opacity-100" : "opacity-0 surface-desktop:group-hover/project:opacity-100 surface-mobile:opacity-100",
               )}
             >
               {/* 对齐 6072e9be6 shared-ui.css:352：侧栏项目行「…」操作按钮图标保持 16px。 */}

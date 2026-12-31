@@ -112,7 +112,7 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
 // 按 v0.1.3 基线还原（UIP-0360）：.subagent-list-row 保持 44px 行高、padding 9px 6px、仅底边框、background-color 150ms ease 过渡与精细指针悬停圆角，
 // 手机 <=760px 同步还原为 min-height 46px 与 padding 10px 6px（style.css:3151-3153,3171）。
 const SUBAGENT_LIST_ROW_CLASS =
-  "subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 [border-top-style:none] [border-right-style:none] [border-left-style:none] border-b border-b-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-[background-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] ease-[ease] delay-0 motion-reduce:transition-none [@media(hover:hover)_and_(pointer:fine)]:hover:rounded-[6px] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-hover focus-visible:rounded-[6px] max-[760px]:min-h-[46px] max-[760px]:py-[10px]";
+  "subagent-list-row elves-focus-ring flex min-h-[44px] w-full min-w-0 items-center gap-2.5 border-0 [border-top-style:none] [border-right-style:none] [border-left-style:none] border-b border-b-line rounded-none bg-transparent px-1.5 py-[9px] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg cursor-pointer transition-[background-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] ease-[ease] delay-0 motion-reduce:transition-none hover:rounded-[6px] hover:bg-hover focus-visible:rounded-[6px] max-[760px]:min-h-[46px] max-[760px]:py-[10px]";
 
 // 定制要求（UIP-0359 / UIP-0363）：子智能体与后台任务列表保留页头名称、计数与刷新入口，页头底色（72% --bg，开启底图时 10px 模糊）、
 // 1px 底边框与 52px 最小高度与还原后的文件/变更页头（UIP-0324 / UIP-0346，ReaderListViews.tsx:206）一致；

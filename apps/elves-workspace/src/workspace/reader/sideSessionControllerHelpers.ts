@@ -236,7 +236,7 @@ export function buildSidePaneBaseProps(
     readonly onRelease: () => void;
   },
 ): ConversationPaneProps & Partial<ConversationDockStageOptionalExtras> {
-  const { context, composer, models, createPromptEditor, isDesktopClient = false, isAndroidContainer = false } = props;
+  const { context, composer, models, createPromptEditor, isDesktopClient, isAndroidContainer } = props;
   const { threadId } = context;
   const resolvedHistoryError = runtime.errorMessage || (threadSlice?.historyError ? threadSlice.historyError : null);
   const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);

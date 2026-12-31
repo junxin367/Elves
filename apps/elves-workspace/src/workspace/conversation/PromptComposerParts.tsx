@@ -1,4 +1,4 @@
-import { showToast } from "@elves/ui";
+import { isMobileUiSurface, showToast } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { session as coreSession } from "../../protocol/core/state";
 import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
@@ -22,7 +22,7 @@ import {
 import type { PromptComposerProps, PromptEditorDocSnapshot, PromptEditorHandle } from "./promptComposerTypes";
 import { notifyPromptEndFocusSync } from "./prosemirrorPromptBridge";
 import { applyPastedCodexSkills, applyPastedInlineMentions, indexKnownSkillsByPath, type usePromptComposerHandlers } from "./usePromptComposerHandlers";
-import { createPromptContextMenuPasteHandler, isTouchShortcutDevice, useProseMirrorLifecycle } from "./usePromptComposerLifecycle";
+import { createPromptContextMenuPasteHandler, useProseMirrorLifecycle } from "./usePromptComposerLifecycle";
 
 /** 按 6072e9be6 恢复（LP-0478 / LP-0480 / LP-0481 / LP-0482 / LP-0483 / LP-0484）：结合 Store 元数据与 props 推导输入区视图快照、主按钮动作、模型按钮禁用态、动态 placeholder 与菜单门控能力。 */
 export function usePromptComposerViewState(props: PromptComposerProps, hasSubmittableContent: boolean) {
@@ -629,7 +629,7 @@ export function usePromptComposerEditorRuntime(params: {
 
   // 按 6072e9be6 恢复（LP-0527）：选择模型或思考深度关闭菜单后恢复编辑器焦点（触屏/存在模态弹窗/禁用态不抢焦）。
   const restoreEditorFocus = useCallback(() => {
-    if (isPromptDisabled || isTouchShortcutDevice()) return;
+    if (isPromptDisabled || isMobileUiSurface()) return;
     if (typeof document !== "undefined" && document.querySelector?.("dialog[open]")) return;
     props.onComposerFocusIntent?.();
     const editorEl = resolvePromptEditorEl();

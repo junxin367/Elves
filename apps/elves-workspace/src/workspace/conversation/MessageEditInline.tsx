@@ -1,4 +1,4 @@
-import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
+import { Badge, Button, Icon, Spinner, cn, useDeviceSurface } from "@elves/ui";
 import { copyText } from "@elves/ui/lib/clipboard";
 import {
   type ChangeEvent,
@@ -259,8 +259,8 @@ export function MessageEditInline({
   isErrorStatus = false,
   progressStage = "",
   onboarding = null,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   supportsAgyOnboardingTerminal = false,
   onSave,
   onCancel,
@@ -275,6 +275,12 @@ export function MessageEditInline({
   onSwitchVersion,
   className,
 }: MessageEditInlineProps) {
+  const deviceSurface = useDeviceSurface({
+    ...(typeof isDesktopClient === "boolean" ? { isDesktopClient } : {}),
+    ...(typeof isAndroidContainer === "boolean" ? { isAndroidContainer } : {}),
+  });
+  const resolvedDesktopClient = isDesktopClient ?? deviceSurface.hostPlatform === "desktop-app";
+  const resolvedAndroidContainer = isAndroidContainer ?? deviceSurface.hostPlatform === "android-app";
   const useRichEditor = Boolean(createPromptEditor);
   // 订阅共享 Skill 目录修订号（与 MessageTextBubble 同源），异步加载目录后若用户未编辑可自动补全行内 Skill 标签。
   const skillCatalogRev = useSyncExternalStore(subscribeProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision);
@@ -385,7 +391,7 @@ export function MessageEditInline({
         progressStage,
         revertsFiles,
         onboarding,
-        isDesktopClient,
+        isDesktopClient: resolvedDesktopClient,
         supportsAgyOnboardingTerminal,
         localRevealCommand,
       }),
@@ -415,7 +421,7 @@ export function MessageEditInline({
       progressStage,
       revertsFiles,
       onboarding,
-      isDesktopClient,
+      resolvedDesktopClient,
       supportsAgyOnboardingTerminal,
       localRevealCommand,
     ],
@@ -501,7 +507,7 @@ export function MessageEditInline({
     inputReadOnly: evaluated.inputReadOnly,
     locked: evaluated.locked,
     sendShortcut,
-    isAndroidContainer,
+    isAndroidContainer: resolvedAndroidContainer,
     slashItems,
     workspaceFiles,
     onSearchWorkspaceFiles,
@@ -571,7 +577,7 @@ export function MessageEditInline({
       sendShortcut,
       locked: evaluated.locked,
       inputReadOnly: evaluated.inputReadOnly,
-      isAndroidContainer,
+      isAndroidContainer: resolvedAndroidContainer,
       onCancel,
       onSubmit: handleSubmit,
       onManualNewline: nextValue => {

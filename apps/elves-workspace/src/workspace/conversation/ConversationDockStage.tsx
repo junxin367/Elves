@@ -763,6 +763,8 @@ export function ConversationDockStage({
                 onSubmitElicitation={props.onSubmitElicitation}
                 onCheckBlockingStatus={props.onCheckBlockingStatus}
                 isMobileViewport={props.isMobileViewport}
+                isDesktopClient={props.isDesktopClient}
+                isAndroidContainer={props.isAndroidContainer}
                 readOnly={approvalReadOnly}
                 backendOnline={props.connected !== false}
               />

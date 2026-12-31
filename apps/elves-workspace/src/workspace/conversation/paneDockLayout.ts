@@ -11,17 +11,16 @@
  */
 
 import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { MOBILE_SURFACE_BREAKPOINT_PX, useDeviceSurface } from "../../../../../packages/elves-ui/src/lib/deviceSurface";
 import { reconcileTranscriptDockChange, writeDockReservePx } from "../../engines/virtual/dockReserve";
 import type { ScrollAnchorController } from "../../engines/virtual/scrollAnchor";
 import { writeTranscriptScrollTop } from "../../engines/virtual/transcriptScrollWriter";
-import { isTouchOnlyShortcutEnvironment } from "../../protocol/composer/composer-rules";
 import type { ConversationPaneProps } from "./ConversationPaneParts";
 import { resolveCompactionBannerState } from "./transcriptFeaturesModel";
 import { resolveComposerInputNaturalHeight } from "./useMobileComposerScroll";
 
 export const COMPOSER_DOCK_CUTLINE_OFFSET_PX = 24;
-export const MOBILE_COLLAPSE_BREAKPOINT_QUERY = "(max-width: 760px)";
-export const TOUCH_COARSE_MEDIA_QUERY = "(hover: none) and (pointer: coarse)";
+export const MOBILE_COLLAPSE_BREAKPOINT_QUERY = `(max-width: ${MOBILE_SURFACE_BREAKPOINT_PX}px)`;
 
 export interface PaneDockLayoutInput {
   readonly paneKind: "main" | "side" | "subagent" | string;
@@ -122,43 +121,18 @@ export function resolvePaneDockContentFlags(params: {
   };
 }
 
-function readNarrowViewportMatch(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  try {
-    return window.matchMedia(MOBILE_COLLAPSE_BREAKPOINT_QUERY).matches;
-  } catch {
-    return false;
-  }
-}
-
-function readViewportMediaKey(): string {
-  const narrow = readNarrowViewportMatch() ? "1" : "0";
-  const touch = isTouchOnlyShortcutEnvironment() ? "1" : "0";
-  return `${narrow}:${touch}`;
-}
-
-function subscribeViewportMedia(notify: () => void): () => void {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
-  const queries = [window.matchMedia(MOBILE_COLLAPSE_BREAKPOINT_QUERY), window.matchMedia(TOUCH_COARSE_MEDIA_QUERY)];
-  const onChange = () => notify();
-  for (const mq of queries) {
-    mq.addEventListener?.("change", onChange);
-  }
-  window.addEventListener("resize", onChange);
-  return () => {
-    for (const mq of queries) {
-      mq.removeEventListener?.("change", onChange);
-    }
-    window.removeEventListener("resize", onChange);
-  };
-}
-
-/** 实时订阅视口 <=760px 与粗指针无悬停特性（方案 5.5 坑点 6：不能只在渲染时读一次，也不能依赖真实应用未传入的 isMobileViewport）。 */
-export function usePaneViewportMedia(): { readonly isNarrowViewport: boolean; readonly isTouchDevice: boolean } {
-  const key = useSyncExternalStore(subscribeViewportMedia, readViewportMediaKey, () => "0:0");
+/** 实时订阅视口 <=760px 与移动端触屏特性（UI-045 统一委托 deviceSurface.ts 单一真源，消除手写 hover/pointer 媒体查询）。 */
+export function usePaneViewportMedia(options?: { readonly isDesktopClient?: boolean; readonly isAndroidContainer?: boolean }): {
+  readonly isNarrowViewport: boolean;
+  readonly isTouchDevice: boolean;
+} {
+  const surface = useDeviceSurface({
+    isDesktopClient: options?.isDesktopClient,
+    isAndroidContainer: options?.isAndroidContainer,
+  });
   return {
-    isNarrowViewport: key[0] === "1",
-    isTouchDevice: key[2] === "1",
+    isNarrowViewport: surface.isNarrowViewport,
+    isTouchDevice: surface.isTouchDevice,
   };
 }
 
@@ -289,8 +263,8 @@ export function usePaneDockLayout(params: {
   readonly props: ConversationPaneProps;
   readonly hasActiveDock: boolean;
   readonly hasGoalBannerSlot: boolean;
-  readonly isDesktopClient: boolean;
-  readonly isAndroidContainer: boolean;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
 }) {
   const { props, hasActiveDock, hasGoalBannerSlot, isDesktopClient, isAndroidContainer } = params;
   const { pane } = props;
@@ -300,7 +274,13 @@ export function usePaneDockLayout(params: {
     pane.threadId,
     props.creating === true,
   );
-  const { isNarrowViewport, isTouchDevice } = usePaneViewportMedia();
+  const surface = useDeviceSurface({
+    ...(typeof isDesktopClient === "boolean" ? { isDesktopClient } : {}),
+    ...(typeof isAndroidContainer === "boolean" ? { isAndroidContainer } : {}),
+  });
+  const { isNarrowViewport, isTouchDevice } = surface;
+  const resolvedDesktopClient = surface.isDesktopClient;
+  const resolvedAndroidContainer = surface.isAndroidContainer;
   const dockContentFlags = useMemo(
     () =>
       resolvePaneDockContentFlags({
@@ -317,8 +297,8 @@ export function usePaneDockLayout(params: {
         isSideThreadView: props.isSideThreadView === true,
         isNarrowViewport,
         isTouchDevice,
-        isDesktopClient,
-        isAndroidContainer,
+        isDesktopClient: resolvedDesktopClient,
+        isAndroidContainer: resolvedAndroidContainer,
         hasThread: Boolean(pane.threadId),
         creating: props.creating === true,
         editingMessage: Boolean(props.editingMessageId),
@@ -333,8 +313,8 @@ export function usePaneDockLayout(params: {
       dockContentFlags.hasTemporaryBanner,
       dockContentFlags.isCardReplaced,
       hasActiveDock,
-      isAndroidContainer,
-      isDesktopClient,
+      resolvedAndroidContainer,
+      resolvedDesktopClient,
       isNarrowViewport,
       isTouchDevice,
       pane.paneKind,

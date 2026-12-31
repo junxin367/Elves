@@ -1,4 +1,5 @@
 export { cn } from "./lib/cn";
+export * from "./lib/deviceSurface";
 export {
   MENU_EXIT_DURATION_MS,
   MENU_EXIT_FALLBACK_MS,

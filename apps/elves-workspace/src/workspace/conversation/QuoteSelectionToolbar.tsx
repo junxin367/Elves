@@ -1,5 +1,5 @@
 import type { ClipboardHtml } from "@elves/ui/lib/clipboard";
-import { Icon, cn, useOverlayLayer } from "@elves/ui";
+import { Icon, cn, isMobileUiSurface, useDeviceSurface, useOverlayLayer } from "@elves/ui";
 import { type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { handleOverlayEscape, pathContainsNode, registerOverlay } from "../../protocol/core/overlay-coordinator";
@@ -20,7 +20,6 @@ import {
   executeMobileQuoteDockReturn,
   executeQuoteToolbarCopy,
   handleMessageQuotePillClick,
-  isTouchOrMobileEnvironment,
   notifyQuoteAdded,
   toSelectionQuotePayload,
   useDesktopSelectionBarTransition,
@@ -43,6 +42,7 @@ export interface QuoteSelectionToolbarProps {
   /** 会话或视图切换键：变化时立即收起残留划词引用条与浏览器选区（对齐 6072e9be6 selection.js:142,266,598）。 */
   readonly sessionKey?: string | null;
   readonly enabled?: boolean;
+  readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   /** 移动端全屏文件/变更页留页连续收集态：当前已收集引用总数与「返回会话」回调 */
   readonly inMobileFullScreen?: boolean;
@@ -87,7 +87,8 @@ function computeDesktopBarCoords(
 
 interface QuoteSelectionListenersOptions {
   readonly enabled: boolean;
-  readonly isAndroidContainer: boolean;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
   readonly overlayInstanceId: string;
   readonly desktopBarRef: RefObject<FloatingBarPosition | null>;
   readonly desktopClosingRef: RefObject<boolean>;
@@ -97,6 +98,7 @@ interface QuoteSelectionListenersOptions {
   readonly activeCandidateRef: { current: ExtractedSelectionQuoteCandidate | null };
   readonly desktopTimerRef: { current: ReturnType<typeof setTimeout> | null };
   readonly mobileTimerRef: { current: ReturnType<typeof setTimeout> | null };
+  readonly lastPointerTypeRef: { current: string | null };
   readonly dismissAllSelectionBars: () => void;
   readonly updateMobileCandidate: (next: ExtractedSelectionQuoteCandidate | null) => void;
   readonly closeDesktopBar: () => void;
@@ -107,6 +109,7 @@ interface QuoteSelectionListenersOptions {
 
 function useQuoteSelectionListeners({
   enabled,
+  isDesktopClient,
   isAndroidContainer,
   overlayInstanceId,
   desktopBarRef,
@@ -117,6 +120,7 @@ function useQuoteSelectionListeners({
   activeCandidateRef,
   desktopTimerRef,
   mobileTimerRef,
+  lastPointerTypeRef,
   dismissAllSelectionBars,
   updateMobileCandidate,
   closeDesktopBar,
@@ -173,26 +177,44 @@ function useQuoteSelectionListeners({
       }, 0);
     };
 
+    const scheduleTouchRefresh = (forMobileSurface: boolean) => {
+      cancelMobileTimer();
+      mobileTimerRef.current = setTimeout(() => {
+        mobileTimerRef.current = null;
+        refreshSelection(forMobileSurface);
+      }, MOBILE_DEBOUNCE_MS);
+    };
+
     const handlePointerUp = (event: PointerEvent) => {
       if (event.button !== 0 && event.pointerType === "mouse") return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("[data-role='quote-selection-toolbar'], [data-role='quote-mobile-bar'], [data-role='quote-mobile-dock']")) return;
-      // 触屏交由 220ms 防抖 selectionchange 统一处理，不干扰系统原生长按选字气泡
-      if (event.pointerType === "touch") return;
+      lastPointerTypeRef.current = event.pointerType || null;
+      // 触屏交由 220ms 防抖处理不干扰系统原生长按选字气泡；桌面表面（含 Windows 二合一触屏）走 PC 浮动条，手机表面走吸底条
+      if (event.pointerType === "touch") {
+        if (!isMobileUiSurface({ isDesktopClient, isAndroidContainer })) {
+          scheduleTouchRefresh(false);
+        }
+        return;
+      }
       scheduleDesktopRefresh();
     };
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest("[data-role='quote-selection-toolbar'], [data-role='quote-mobile-bar'], [data-role='quote-mobile-dock']")) return;
+      lastPointerTypeRef.current = event.pointerType || null;
       cancelDesktopTimer();
+      cancelMobileTimer();
       activeCandidateRef.current = null;
       closeDesktopBar();
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
       if (!event.shiftKey && !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-      queueMicrotask(() => refreshSelection(isTouchOrMobileEnvironment(isAndroidContainer)));
+      lastPointerTypeRef.current = null;
+      cancelMobileTimer();
+      queueMicrotask(() => refreshSelection(isMobileUiSurface({ isDesktopClient, isAndroidContainer })));
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -225,17 +247,16 @@ function useQuoteSelectionListeners({
         closeDesktopBar();
         return;
       }
-      if (isTouchOrMobileEnvironment(isAndroidContainer)) {
-        cancelMobileTimer();
-        mobileTimerRef.current = setTimeout(() => {
-          mobileTimerRef.current = null;
-          refreshSelection(true);
-        }, MOBILE_DEBOUNCE_MS);
+      if (isMobileUiSurface({ isDesktopClient, isAndroidContainer })) {
+        scheduleTouchRefresh(true);
+      } else if (lastPointerTypeRef.current === "touch") {
+        // 桌面表面触屏长按或拖动系统选区手柄（无新 pointerup）时经 220ms 防抖弹出 PC 浮动划词条，绝不弹手机吸底条
+        scheduleTouchRefresh(false);
       }
     };
 
     const scheduleScrollReposition = () => {
-      if (!activeCandidateRef.current || isTouchOrMobileEnvironment(isAndroidContainer)) return;
+      if (!activeCandidateRef.current || isMobileUiSurface({ isDesktopClient, isAndroidContainer })) return;
       if (scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -277,6 +298,8 @@ function useQuoteSelectionListeners({
     dismissAllSelectionBars,
     enabled,
     isAndroidContainer,
+    isDesktopClient,
+    lastPointerTypeRef,
     mobileCandidateRef,
     mobileTimerRef,
     openDesktopBar,
@@ -299,13 +322,16 @@ export function QuoteSelectionToolbar({
   containerRef,
   sessionKey,
   enabled = true,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   inMobileFullScreen = false,
   collectedQuoteCount = 0,
   onReturnToConversationFromMobileScreen,
   onQuoteSelection,
   onCopySelection,
 }: QuoteSelectionToolbarProps) {
+  // 接入单一真源订阅，确保表面形态随宿主与视口变更幂等同步至 :root
+  useDeviceSurface({ isDesktopClient, isAndroidContainer });
   const {
     desktopBar,
     desktopClosing,
@@ -323,6 +349,7 @@ export function QuoteSelectionToolbar({
   const activeCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
   const desktopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mobileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPointerTypeRef = useRef<string | null>(null);
   const overlayInstanceId = useId();
 
   const updateMobileCandidate = useCallback((next: ExtractedSelectionQuoteCandidate | null) => {
@@ -343,6 +370,7 @@ export function QuoteSelectionToolbar({
 
   const dismissAllSelectionBars = useCallback(() => {
     cancelPendingTimers();
+    lastPointerTypeRef.current = null;
     activeCandidateRef.current = null;
     hideDesktopBarImmediate();
     updateMobileCandidate(null);
@@ -383,7 +411,7 @@ export function QuoteSelectionToolbar({
         closeDesktopBar();
         return;
       }
-      if (forTouch || isTouchOrMobileEnvironment(isAndroidContainer)) {
+      if (forTouch || isMobileUiSurface({ isDesktopClient, isAndroidContainer })) {
         closeDesktopBar();
         updateMobileCandidate(candidate);
         return;
@@ -403,6 +431,7 @@ export function QuoteSelectionToolbar({
       enabled,
       inMobileFullScreen,
       isAndroidContainer,
+      isDesktopClient,
       openDesktopBar,
       readToolbarSize,
       updateMobileCandidate,
@@ -440,6 +469,7 @@ export function QuoteSelectionToolbar({
 
   useQuoteSelectionListeners({
     enabled,
+    isDesktopClient,
     isAndroidContainer,
     overlayInstanceId,
     desktopBarRef,
@@ -450,6 +480,7 @@ export function QuoteSelectionToolbar({
     activeCandidateRef,
     desktopTimerRef,
     mobileTimerRef,
+    lastPointerTypeRef,
     dismissAllSelectionBars,
     updateMobileCandidate,
     closeDesktopBar,
@@ -460,9 +491,8 @@ export function QuoteSelectionToolbar({
 
   const { inModal } = useOverlayLayer();
   const elevatedLayer = inModal || inMobileFullScreen;
-  const showMobileDock = Boolean(
-    enabled && isTouchOrMobileEnvironment(isAndroidContainer) && inMobileFullScreen && !mobileCandidate && collectedQuoteCount > 0,
-  );
+  // 全屏覆盖阅读器留页连续收集 Dock 与 inMobileFullScreen 统一门控（含桌面客户端 <=760px 窄窗全屏态），且在浮动/吸底划词确认条展示时自动避让防遮挡
+  const showMobileDock = Boolean(enabled && inMobileFullScreen && !mobileCandidate && !desktopBar && collectedQuoteCount > 0);
 
   if (!desktopBar && !mobileCandidate && !showMobileDock) return null;
 
@@ -477,6 +507,8 @@ export function QuoteSelectionToolbar({
           onTransitionEnd={handleDesktopToolbarTransitionEnd}
           onQuote={applyCandidate}
           onCopy={raw => {
+            cancelPendingTimers();
+            lastPointerTypeRef.current = null;
             activeCandidateRef.current = null;
             updateMobileCandidate(null);
             closeDesktopBar();

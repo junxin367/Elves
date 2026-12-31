@@ -47,7 +47,7 @@ import {
   recordEvictedEditTurns,
   settleLocalEditRevertAfterApply,
 } from "../../protocol/messages/message-edit";
-import { sentMessageIdentities } from "../../protocol/queue/sent-display";
+import { isPartialTurnSummary, sentMessageIdentities } from "../../protocol/queue/sent-display";
 import { antigravityThreadId, claudeThreadId, normalizeRelatedView, privateInputScope } from "../../protocol/session/capabilities";
 import { clearAllWaveWatermarks, clearWaveWatermarksForThread } from "../waveLifecycleModel";
 import {
@@ -1050,6 +1050,16 @@ function canIncludeUnpersistedTailTurn(params: {
   return params.touchedAfterStart || params.turn.status === "inProgress";
 }
 
+interface HistoryPageLiveMergeContext {
+  readonly prevTurnsById: ReadonlyMap<string, ThreadTurnRecord>;
+  readonly currentSlice: ThreadLiveSlice | undefined;
+  readonly respThread: Record<string, unknown> | undefined;
+  readonly afterStartProbe: TouchProbeLike;
+  readonly liveThreadSettledIdle: boolean;
+  readonly confirmedEditHandoffActive: boolean;
+  readonly confirmedEditTurn: ThreadTurnRecord | null;
+}
+
 export interface MergeHistoryItemsWithLiveOptions {
   readonly threadViewKind?: string | null;
   readonly passiveActiveTurnId?: string | null;
@@ -1239,7 +1249,9 @@ export function mergeHistoryItemsWithLive(
             return entryIds.some(id => typeof id === "string" && id.trim().length > 0 && liveIdentities.has(id.trim()));
           }),
       );
-      const keepConfirmedProjection = live.remoteConfirmedInput === true && !hasMatchedNativeUser;
+      const isPromotedInPartialHole =
+        isPartialTurnSummary(serverTurn) && live.remotePendingInput === false && (live as { readonly pendingSteering?: boolean }).pendingSteering !== true;
+      const keepConfirmedProjection = live.remoteConfirmedInput === true && !hasMatchedNativeUser && !isPromotedInPartialHole;
       if (!keepConfirmedProjection && !keepLiveNewer && !((streaming || liveTurnCompleted) && (liveTouched || live.status === "inProgress"))) continue;
       const index = prevTurn.items.findIndex(candidate => candidate.id === live.id);
       const nextSibling = prevTurn.items.slice(index + 1).find(candidate => mergedItems.some(entry => entry.id === candidate.id));
@@ -1321,6 +1333,14 @@ function reconcileTurnPlanWithLive(
     afterStartProbe?.isFieldTouchedAfter(`${serverTurn.id}:plan`) ||
       (prevEpoch && prevEpoch === snapEpoch && prevRev !== undefined && snapRev !== undefined && prevRev > snapRev),
   );
+  // 阶段 3.1 返工（antigravity-8e00857f 实证）+ R2 复验 Neon P1：服务端 remote/resync 将带引导轮次拆分为 -steer-turn-* 子轮并把 plan 迁至子轮后，
+  // 即便读取期间父轮曾收到实时 turn/plan/updated（livePlan=true），严禁再把拆轮前缓存的 prev.plan 粘回原父轮，保证流式终态与冷重载一致。
+  if (!Array.isArray(snap.plan) && planMigratedToSplitTurn) {
+    const cleaned: Record<string, unknown> = { ...nextTurn };
+    delete cleaned.plan;
+    delete cleaned.remotePlanRevision;
+    return cleaned as unknown as ThreadTurnRecord;
+  }
   if (livePlan && prev) {
     return {
       ...nextTurn,
@@ -1330,14 +1350,6 @@ function reconcileTurnPlanWithLive(
     };
   }
   if (!Array.isArray(snap.plan)) {
-    // 阶段 3.1 返工（antigravity-8e00857f 实证）：服务端 remote/resync 将带引导轮次拆分为 -steer-turn-* 子轮并把 plan 迁至子轮后，
-    // 严禁再把拆轮前缓存的 prev.plan 粘回原父轮，保证流式终态与冷重载一致。
-    if (planMigratedToSplitTurn) {
-      const cleaned: Record<string, unknown> = { ...nextTurn };
-      delete cleaned.plan;
-      delete cleaned.remotePlanRevision;
-      return cleaned as unknown as ThreadTurnRecord;
-    }
     // 服务重建后的新代次没有旧计划的恢复证据，不能继续把旧浏览器缓存当作当前任务。（LP-0098 按 6072e9be6 恢复）
     if (prev && snapEpoch && prevEpoch !== snapEpoch) {
       const cleaned: Record<string, unknown> = { ...nextTurn, remotePlanEpoch: snapEpoch };
@@ -2392,6 +2404,119 @@ class ConversationControllerRuntime {
     });
   }
 
+  private mergeHistoryPageTurnsWithLive(
+    params: {
+      readonly turnsData: readonly ThreadTurnRecord[];
+      readonly splitLookupTurns?: readonly ThreadTurnRecord[];
+    } & HistoryPageLiveMergeContext,
+  ): ThreadTurnRecord[] {
+    const {
+      turnsData,
+      splitLookupTurns,
+      prevTurnsById,
+      currentSlice,
+      respThread,
+      afterStartProbe,
+      liveThreadSettledIdle,
+      confirmedEditHandoffActive,
+      confirmedEditTurn,
+    } = params;
+    const splitCandidates = splitLookupTurns ?? turnsData;
+    return turnsData.map(turn => {
+      if (confirmedEditHandoffActive && confirmedEditTurn && turn.id === confirmedEditTurn.id) {
+        return turn;
+      }
+      const prevTurn = prevTurnsById.get(turn.id);
+      const claudeComplete = mergeClaudeCompleteHistoryTurn(prevTurn, turn, afterStartProbe, liveThreadSettledIdle);
+      if (claudeComplete) {
+        return reconcileTurnPlanWithLive(prevTurn, claudeComplete, turn, afterStartProbe);
+      }
+      const splitChildTurns = splitCandidates.filter(candidate => candidate.id !== turn.id && candidate.id.startsWith(`${turn.id}-steer-turn-`));
+      // 阶段 3.1 返工（antigravity-8e00857f 实证）：已迁入拆分子轮的条目与 plan 不得再塞回原父轮。
+      const effectivePrevTurn = stripMigratedSplitTurnPrevItems(prevTurn, splitChildTurns);
+      const elevatedItems = new Set<string>();
+      if (afterStartProbe && effectivePrevTurn) {
+        for (const it of effectivePrevTurn.items) {
+          if (it?.id && afterStartProbe.isItemTouchedAfter(`${turn.id}:${it.id}`)) elevatedItems.add(`${turn.id}:${it.id}`);
+        }
+      }
+      let nextTurn = mergeHistoryItemsWithLive(effectivePrevTurn, turn, elevatedItems.size > 0 ? elevatedItems : undefined, {
+        threadViewKind:
+          (typeof currentSlice?.thread?.viewKind === "string" ? currentSlice.thread.viewKind : null) ??
+          (typeof respThread?.viewKind === "string" ? respThread.viewKind : null),
+        passiveActiveTurnId:
+          (typeof currentSlice?.thread?.passiveActiveTurnId === "string" && currentSlice.thread.passiveActiveTurnId
+            ? currentSlice.thread.passiveActiveTurnId
+            : null) ?? (typeof respThread?.passiveActiveTurnId === "string" && respThread.passiveActiveTurnId ? respThread.passiveActiveTurnId : null),
+        touchedItemKeys: currentSlice?.touchedItems,
+        turnTouched: Boolean(currentSlice?.touchedTurns?.has(turn.id)),
+      });
+      const planMigratedToSplitTurn = splitChildTurns.some(
+        candidate => Array.isArray((candidate as PlanAnnotatedTurn).plan) && ((candidate as PlanAnnotatedTurn).plan?.length ?? 0) > 0,
+      );
+      nextTurn = reconcileTurnPlanWithLive(effectivePrevTurn, nextTurn, turn, afterStartProbe, planMigratedToSplitTurn);
+      if (afterStartProbe?.isFieldTouchedAfter(`${turn.id}:diff`) && prevTurn?.diff !== undefined) {
+        nextTurn = { ...nextTurn, diff: prevTurn.diff };
+      }
+      const prevSettledNonRunning =
+        Boolean(prevTurn && prevTurn.status !== "inProgress") &&
+        (hasClaudeAuthoritativeWaveSeal(prevTurn) || (liveThreadSettledIdle && prevTurn?.status === "unknown"));
+      if (prevTurn && prevSettledNonRunning && (afterStartProbe?.isTurnTouchedAfter(turn.id) || liveThreadSettledIdle) && nextTurn.status === "inProgress") {
+        nextTurn = { ...nextTurn, status: prevTurn.status };
+      }
+      // 阶段 3.1 返工（01a2bed5 实证）：在途 /api/read/history 晚于退回排队区的 thread/queue/changed 到达时，禁止复活已退回排队区的 pendingSteering 项。
+      return filterReturnedPendingSteeringItems(nextTurn, currentSlice?.queue?.messages);
+    });
+  }
+
+  // 返工复验 Helium R-1 / MUST-R2-2 / Carbon #4 / Neon P1-R3 / P1-R4：
+  // 先对 reconciledExtraTurns 执行完整 mergeHistoryPageTurnsWithLive（合并出补回拆分子轮的 plan 与迁入工具项），
+  // 再基于 reconciledTurns 中已完成对账的父轮原地剥离已迁走工具项与 plan（严禁用旧父轮覆写，避免抹除刚合入的在途确认消息与原生富字段回填）。
+  private mergeReconciledExtraAndSplitParents(
+    params: {
+      readonly reconciledTurns: readonly ThreadTurnRecord[];
+      readonly preReconcileTurnIds: ReadonlySet<string>;
+      readonly turnsData: readonly ThreadTurnRecord[];
+    } & HistoryPageLiveMergeContext,
+  ): ReadonlyMap<string, ThreadTurnRecord> | null {
+    const { reconciledTurns, preReconcileTurnIds, turnsData, ...mergeCtx } = params;
+    const reconciledExtraTurns = reconciledTurns.filter(turn => !preReconcileTurnIds.has(turn.id));
+    if (reconciledExtraTurns.length === 0) return null;
+    const mergedById = new Map<string, ThreadTurnRecord>();
+    for (const mergedExtra of this.mergeHistoryPageTurnsWithLive({
+      turnsData: reconciledExtraTurns,
+      splitLookupTurns: reconciledTurns,
+      ...mergeCtx,
+    })) {
+      mergedById.set(mergedExtra.id, mergedExtra);
+    }
+    const extraSplitParentIds = new Set<string>();
+    for (const extra of reconciledExtraTurns) {
+      const markerIdx = extra.id.indexOf("-steer-turn-");
+      if (markerIdx > 0) extraSplitParentIds.add(extra.id.slice(0, markerIdx));
+    }
+    if (extraSplitParentIds.size === 0) return mergedById;
+    const mergedLookupTurns = reconciledTurns.map(t => mergedById.get(t.id) ?? t);
+    const serverTurnsById = new Map(turnsData.map(t => [t.id, t] as const));
+    for (const reconciledParent of reconciledTurns) {
+      if (!extraSplitParentIds.has(reconciledParent.id) || mergedById.has(reconciledParent.id)) continue;
+      const splitChildren = mergedLookupTurns.filter(c => c.id !== reconciledParent.id && c.id.startsWith(`${reconciledParent.id}-steer-turn-`));
+      if (splitChildren.length === 0) continue;
+      const stripped = stripMigratedSplitTurnPrevItems(reconciledParent, splitChildren) ?? reconciledParent;
+      const serverHasExplicitPlan = Array.isArray((serverTurnsById.get(reconciledParent.id) as PlanAnnotatedTurn | undefined)?.plan);
+      const planMigrated = splitChildren.some(c => Array.isArray((c as PlanAnnotatedTurn).plan) && ((c as PlanAnnotatedTurn).plan?.length ?? 0) > 0);
+      if (!serverHasExplicitPlan && planMigrated && Array.isArray((stripped as PlanAnnotatedTurn).plan)) {
+        const cleaned: Record<string, unknown> = { ...stripped };
+        delete cleaned.plan;
+        delete cleaned.remotePlanRevision;
+        mergedById.set(reconciledParent.id, cleaned as unknown as ThreadTurnRecord);
+      } else if (stripped !== reconciledParent) {
+        mergedById.set(reconciledParent.id, stripped);
+      }
+    }
+    return mergedById;
+  }
+
   private flushPendingDeltasBeforeHistoryCommit(threadId: string): void {
     this.onBeforeHistoryCommitFn?.(threadId);
     flushBeforeHistoryCommitForStore(this.deps.liveStore, threadId);
@@ -2499,16 +2624,12 @@ class ConversationControllerRuntime {
         this.onWakeEditReceiptFn?.(threadId, activeEditClientId);
       }
     }
-    // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除已确认消息
-    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, turnsData, {
-      threadId,
-      knownTurnIds: respOrder ?? currentSlice?.order ?? null,
-      hasOlder: Boolean(resp.nextCursor || currentSlice?.hasOlder),
-    });
     // 遵守产品规范（docs/product-standards/sessions/conversation.md#会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
     // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
     // 同时按 LP-0301 经 mergeItemProjection 合并同 ID 条目（保护 AGY 子代理 agentThreadId 与已核对终态），
     // 并按 LP-0307 对挂起期间真实新增 touch（afterStartProbe / sinceDetachedProbe）执行零假阳性合流。
+    // 用户要求（UI-046 / 阶段 3.8-4）：先合并服务端分页与本地完整前缀，再基于真实服务端分页保留上方连续旧轮，
+    // 最后统一走 reconcileOwnerTurns 防消失守卫，避免残缺页先对账误尾插覆盖前缀或污染 pageTurnIds 吞掉顶部旧轮。
     const afterStartProbe = reconcileBaseline
       ? createSliceTouchProbe(currentSlice, reconcileBaseline.sliceAtStart?.touchEpoch ?? null, reconcileBaseline.sliceAtStart?.touchRevision ?? 0)
       : null;
@@ -2516,69 +2637,25 @@ class ConversationControllerRuntime {
       ? createSliceTouchProbe(currentSlice, reconcileBaseline.detachedEpoch, reconcileBaseline.detachedRev)
       : null;
     const prevTurnsById = new Map(baseExistingTurns.map(t => [t.id, t]));
-    const serverTurnIds = new Set(reconciled.turns.map(t => t.id));
+    const serverTurnIds = new Set(turnsData.map(t => t.id));
     const respThread = (resp as unknown as { readonly thread?: Record<string, unknown> }).thread;
     const liveStatusNow = normalizeThreadStatusType((currentSlice?.status ?? null) as Parameters<typeof normalizeThreadStatusType>[0]);
     const liveThreadSettledIdle =
       Boolean(liveStatusNow) &&
       !["active", "inProgress", "running"].includes(liveStatusNow) &&
       !(typeof currentSlice?.thread?.passiveActiveTurnId === "string" && currentSlice.thread.passiveActiveTurnId);
-    const mergedWithPlanAndItems = reconciled.turns.map(turn => {
-      if (confirmedEditHandoffActive && confirmedEditTurn && turn.id === confirmedEditTurn.id) {
-        return turn;
-      }
-      const prevTurn = prevTurnsById.get(turn.id);
-      const claudeComplete = mergeClaudeCompleteHistoryTurn(prevTurn, turn, afterStartProbe, liveThreadSettledIdle);
-      if (claudeComplete) {
-        return reconcileTurnPlanWithLive(prevTurn, claudeComplete, turn, afterStartProbe);
-      }
-      const splitChildTurns = reconciled.turns.filter(candidate => candidate.id !== turn.id && candidate.id.startsWith(`${turn.id}-steer-turn-`));
-      // 阶段 3.1 返工（antigravity-8e00857f 实证）：已迁入拆分子轮的条目与 plan 不得再塞回原父轮。
-      const effectivePrevTurn = stripMigratedSplitTurnPrevItems(prevTurn, splitChildTurns);
-      const elevatedItems = new Set<string>();
-      if (afterStartProbe && effectivePrevTurn) {
-        for (const it of effectivePrevTurn.items) {
-          if (it?.id && afterStartProbe.isItemTouchedAfter(`${turn.id}:${it.id}`)) elevatedItems.add(`${turn.id}:${it.id}`);
-        }
-      }
-      let nextTurn = mergeHistoryItemsWithLive(effectivePrevTurn, turn, elevatedItems.size > 0 ? elevatedItems : undefined, {
-        threadViewKind:
-          (typeof currentSlice?.thread?.viewKind === "string" ? currentSlice.thread.viewKind : null) ??
-          (typeof respThread?.viewKind === "string" ? respThread.viewKind : null),
-        passiveActiveTurnId:
-          (typeof currentSlice?.thread?.passiveActiveTurnId === "string" && currentSlice.thread.passiveActiveTurnId
-            ? currentSlice.thread.passiveActiveTurnId
-            : null) ?? (typeof respThread?.passiveActiveTurnId === "string" && respThread.passiveActiveTurnId ? respThread.passiveActiveTurnId : null),
-        touchedItemKeys: currentSlice?.touchedItems,
-        turnTouched: Boolean(currentSlice?.touchedTurns?.has(turn.id)),
-      });
-      const planMigratedToSplitTurn = splitChildTurns.some(
-        candidate => Array.isArray((candidate as PlanAnnotatedTurn).plan) && ((candidate as PlanAnnotatedTurn).plan?.length ?? 0) > 0,
-      );
-      nextTurn = reconcileTurnPlanWithLive(effectivePrevTurn, nextTurn, turn, afterStartProbe, planMigratedToSplitTurn);
-      if (afterStartProbe?.isFieldTouchedAfter(`${turn.id}:diff`) && prevTurn?.diff !== undefined) {
-        nextTurn = { ...nextTurn, diff: prevTurn.diff };
-      }
-      const prevSettledNonRunning =
-        Boolean(prevTurn && prevTurn.status !== "inProgress") &&
-        (hasClaudeAuthoritativeWaveSeal(prevTurn) || (liveThreadSettledIdle && prevTurn?.status === "unknown"));
-      if (prevTurn && prevSettledNonRunning && (afterStartProbe?.isTurnTouchedAfter(turn.id) || liveThreadSettledIdle) && nextTurn.status === "inProgress") {
-        nextTurn = { ...nextTurn, status: prevTurn.status };
-      }
-      // 阶段 3.1 返工（01a2bed5 实证）：在途 /api/read/history 晚于退回排队区的 thread/queue/changed 到达时，禁止复活已退回排队区的 pendingSteering 项。
-      return filterReturnedPendingSteeringItems(nextTurn, currentSlice?.queue?.messages);
-    });
     // 按 6072e9be6 恢复（LP-0098）：若本次 HTTP 读取期间实时 claude/history/updated 已推进更新的原生顺序，
     // 迟到的 HTTP order 不得覆盖较新的原生顺序或将新轮次挤出尾部。
     const hasNewerLiveClaudeOrder = Boolean(afterStartProbe?.isFieldTouchedAfter("$session:claudeOrder"));
     // LP-0307：仅对通过 afterStartProbe / sinceDetachedProbe 且满足 4 条断层护栏的未落盘尾轮追加，同谱系替换零假阳性。
+    // R2 Carbon #4：先筛选 appendedLiveTailTurns 并随 turnsData 一并传入 splitLookupTurns，防止实时流刚拆出的 -steer-turn-* 子轮对迟到父轮漏剥 plan/工具项。
     const appendedLiveTailTurns: ThreadTurnRecord[] = [];
     if (!confirmedEditHandoffActive && reconcileBaseline && baseExistingTurns.length > 0 && afterStartProbe) {
       let lastSharedIdx = -1;
       for (let i = 0; i < baseExistingTurns.length; i += 1) {
         if (serverTurnIds.has(baseExistingTurns[i]!.id)) lastSharedIdx = i;
       }
-      const maxWindowTurnSeq = computeMaxWindowTurnSeq(mergedWithPlanAndItems);
+      const maxWindowTurnSeq = computeMaxWindowTurnSeq(turnsData);
       const authoritativeTurnIds = !hasNewerLiveClaudeOrder && Array.isArray(respOrder) ? new Set(respOrder) : null;
       const serverThreadStatus = normalizeThreadStatusType(
         (respThread?.status ?? currentSlice?.status ?? null) as Parameters<typeof normalizeThreadStatusType>[0],
@@ -2596,7 +2673,7 @@ class ConversationControllerRuntime {
         const touchedSinceDetached = sinceDetachedProbe?.isTurnTouchedAfter(liveTurn.id) ?? false;
         // 阶段 0.6-7（AGY P11）：服务端已明确收敛为空闲终态且历史页已返回轮次时，未在本次读取期间被新事件触达的陈旧孤儿 inProgress 轮次不得重新追回，
         // 防止拆轮更换轮次 ID 后残留未结束轮次复活停止按钮。
-        const isActiveTurn = liveTurn.status === "inProgress" && !(serverSettledIdle && mergedWithPlanAndItems.length > 0 && !touchedAfterStart);
+        const isActiveTurn = liveTurn.status === "inProgress" && !(serverSettledIdle && turnsData.length > 0 && !touchedAfterStart);
         const eligible =
           (isActiveTurn || touchedAfterStart || (reconcileBaseline.wasDetached && touchedSinceDetached)) &&
           canIncludeUnpersistedTailTurn({
@@ -2614,6 +2691,20 @@ class ConversationControllerRuntime {
         if (eligible) appendedLiveTailTurns.push(liveTurn);
       }
     }
+    const liveMergeCtx: HistoryPageLiveMergeContext = {
+      prevTurnsById,
+      currentSlice,
+      respThread,
+      afterStartProbe,
+      liveThreadSettledIdle,
+      confirmedEditHandoffActive,
+      confirmedEditTurn,
+    };
+    const mergedWithPlanAndItems = this.mergeHistoryPageTurnsWithLive({
+      turnsData,
+      splitLookupTurns: appendedLiveTailTurns.length > 0 ? [...turnsData, ...appendedLiveTailTurns] : turnsData,
+      ...liveMergeCtx,
+    });
     const liveAuthoritativeOrder =
       hasNewerLiveClaudeOrder && Array.isArray(currentSlice?.order) && currentSlice.order.length > 0
         ? currentSlice.order.filter(id => !isTurnIdEvictedByEdit(threadId, id))
@@ -2637,10 +2728,24 @@ class ConversationControllerRuntime {
       threadEvicted: getEvictedEditTurnsMap(threadId) ?? threadEvicted,
       editCutRevAtStart,
     });
-    const { turns: mergedTurns } = applyHydratedBlobsToTurns(
-      [...preservedEarlierTurns, ...mergedWithPlanAndItems, ...appendedLiveTailTurns],
-      this.getThreadHydratedBlobMap(threadId),
+    // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除未落盘的新确认消息。
+    const preReconcileTurns = [...preservedEarlierTurns, ...mergedWithPlanAndItems, ...appendedLiveTailTurns];
+    const preReconcileTurnIds = new Set(preReconcileTurns.map(turn => turn.id));
+    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, preReconcileTurns, {
+      threadId,
+      knownTurnIds: authoritativeOrder ?? respOrder ?? currentSlice?.order ?? null,
+      hasOlder: Boolean(olderCursor || resp.nextCursor || currentSlice?.hasOlder),
+    });
+    const mergedExtraTurnsById = this.mergeReconciledExtraAndSplitParents({
+      reconciledTurns: reconciled.turns,
+      preReconcileTurnIds,
+      turnsData,
+      ...liveMergeCtx,
+    });
+    const reconciledTurns = reconciled.turns.map(turn =>
+      filterReturnedPendingSteeringItems(mergedExtraTurnsById?.get(turn.id) ?? turn, currentSlice?.queue?.messages),
     );
+    const { turns: mergedTurns } = applyHydratedBlobsToTurns(reconciledTurns, this.getThreadHydratedBlobMap(threadId));
     // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/history-view.js:1311-1316,1356-1361
     // 识别真实 claude- UUID 会话与 backend === "claude"，Antigravity / Codex 始终清空残留 sessionPlan。
     const isClaudeThread =
@@ -4071,7 +4176,15 @@ class ConversationControllerRuntime {
         updatedAt: this.deps.now(),
       };
       live.setWindowMode(id, { windowMode: nextMode, anchorTurnId: resolvedTurnId, anchorTurnSeq: resolvedTurnSeq, ...meta });
-      const rawTurns = nextMode === "live_tail" ? this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(id), u.turns).turns : u.turns;
+      // 用户要求（UI-046 / 阶段 3.8-4）：jumpToTurn 切回 live_tail 时补传会话分页上下文，避免三端历史已接替引导沉底。
+      const rawTurns =
+        nextMode === "live_tail"
+          ? this.deps.receiptStore.getState().reconcileOwnerTurns(this.getOwnerKey(id), u.turns, {
+              threadId: id,
+              knownTurnIds: sliceAfterJump?.order ?? null,
+              hasOlder: u.hasOlder === true,
+            }).turns
+          : u.turns;
       let mergedLiveTailTurns = rawTurns;
       // 按 6072e9be6 恢复（LP-0307）：jumpToTurn(hasNewer=false) 切回 live_tail 时仅对通过同谱系水位探针与断层护栏的未落盘尾轮追加。
       if (nextMode === "live_tail" && sliceAfterJump && sliceAfterJump.turns.length > 0) {
@@ -4635,6 +4748,7 @@ class ConversationControllerRuntime {
         ...(Array.isArray(input.quotes) && input.quotes.length > 0 ? { quotes: input.quotes } : {}),
         ...(hasExplicitSkills && input.skills!.length > 0 ? { skills: input.skills } : {}),
         ...(effectiveClientId ? { clientId: effectiveClientId, clientMessageId: effectiveClientId } : {}),
+        remotePendingInput: true,
         remoteConfirmedInput: true,
       };
       const nextTurnStatus = typeof res?.status === "string" && res.status ? res.status : "inProgress";

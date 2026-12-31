@@ -441,8 +441,8 @@ export function SharedImageLightbox({
   canNext = false,
   onPrev,
   onNext,
-  isDesktopClient = false,
-  isAndroidContainer = false,
+  isDesktopClient,
+  isAndroidContainer,
   onCopyStatus,
   returnFocusTo,
 }: SharedImageLightboxProps) {

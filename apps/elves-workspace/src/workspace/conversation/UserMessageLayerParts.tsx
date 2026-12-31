@@ -187,23 +187,13 @@ export function evaluateMessageContextMenuEvent({
     return null;
   }
 
-  // 用户要求对齐 6072e9be6 text-context-menu.js:21-26：Android / 触屏环境长按选字退让给系统原生菜单，不弹深色右键菜单也不 preventDefault。
-  const g = typeof globalThis !== "undefined" ? (globalThis as Record<string, unknown>) : null;
-  const detectedAndroid =
-    Boolean(isAndroidContainer) ||
-    typeof (g?.ElvesAndroid as { readonly postMessage?: unknown } | undefined)?.postMessage === "function" ||
-    Boolean(g?.__ELVES_ANDROID__) ||
-    (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "android") ||
-    (typeof navigator !== "undefined" && /ElvesAndroid/i.test(navigator.userAgent || ""));
+  // 用户要求对齐 6072e9be6 text-context-menu.js:21-26（UI-045 单一真源收口）：Android / 移动表面或实时 touch 长按选字退让给系统原生菜单，不弹深色右键菜单也不 preventDefault。
   const nativeEvent = event.nativeEvent as PointerEvent | undefined;
-  const coarseNoHover =
-    typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
   if (
     shouldYieldToNativeTouchMenu({
-      isAndroidContainer: detectedAndroid,
+      ...(typeof isAndroidContainer === "boolean" ? { isAndroidContainer } : {}),
       pointerType: typeof nativeEvent?.pointerType === "string" ? nativeEvent.pointerType : null,
-      isDesktopClient: Boolean(isDesktopClient),
-      coarseNoHover,
+      ...(typeof isDesktopClient === "boolean" ? { isDesktopClient } : {}),
     })
   ) {
     return null;
