@@ -12,6 +12,7 @@ pub mod action;
 pub mod error_kind;
 pub mod internal_keys;
 pub mod item_ref;
+pub mod kernel;
 pub mod public_sanitize;
 
 pub use action::{CommandAction, HarnessAction, QueueAction, ReadAction};
