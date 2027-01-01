@@ -820,12 +820,26 @@ function runStagedOuter(args) {
   let exitCode = 1;
   try {
     if (onlyE20) {
-      // T1 用户要求：--staged --only E20 必须导出整个 scripts（含 ../hidden-process.mjs 等共享依赖），不再回退主目录脚本。
-      const listed = spawnHiddenSync("git", ["-c", "core.quotepath=false", "--no-pager", "ls-files", "--", "crates/elves-harness/src", "scripts"], {
-        cwd: root,
-        encoding: "utf8",
-        maxBuffer: 16 * 1024 * 1024,
-      });
+      // T1 用户要求：--staged --only E20 必须导出整个 scripts（含 ../hidden-process.mjs 等共享依赖）及 check-harness-assets.mjs 静态导入的最小资源依赖，不再回退主目录脚本。
+      const listed = spawnHiddenSync(
+        "git",
+        [
+          "-c",
+          "core.quotepath=false",
+          "--no-pager",
+          "ls-files",
+          "--",
+          "crates/elves-harness/src",
+          "scripts",
+          "assets/harness/features/appearance/theme-files.js",
+          "assets/harness/format.js",
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
       if (listed.status !== 0) throw new Error(`列出暂存文件失败：${listed.stderr}`);
       const checkout = spawnHiddenSync("git", ["--no-pager", "checkout-index", "-f", `--prefix=${prefix}`, "--stdin"], {
         cwd: root,
