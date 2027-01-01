@@ -945,8 +945,9 @@ print(json.dumps(states))
 static WSL_OCCUPANCY_SCRIPT: crate::wsl_python::CachedScript =
     crate::wsl_python::CachedScript::new("wsl_occupancy.py", WSL_OCCUPANCY_PYTHON_SCRIPT);
 
-/// 带 `require_exempt_hit` 选项的 WSL 占用探测：开启时要求目标会话至少被 1 个允许豁免的自家宿主握持 `.db` 句柄
-/// 且无任何外部占用才返回 `None`（未命中豁免进程则返回 `"unheld"`），供 `delete_permanently` 精确核验子智能体归属。
+/// 带 `require_exempt_hit` 选项的 WSL 占用探测（前台/写路径使用，走 `ActiveForeground + RequireRunning`，
+/// 确保 Sidecar 空闲 60s 归零冷态后删除、占检、展开子代理等前台操作可正常拉起运行中 WSL 的 Sidecar，
+/// 且对 `Stopped` WSL 依然零唤醒）。
 pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     distribution: &str,
     user: &str,
@@ -954,6 +955,48 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     exempt_host_ids_by_native: &HashMap<String, Vec<String>>,
     executable: Option<&str>,
     require_exempt_hit: bool,
+) -> Option<std::collections::BTreeMap<String, Option<String>>> {
+    wsl_session_occupancy_detailed_inner(
+        distribution,
+        user,
+        native_ids,
+        exempt_host_ids_by_native,
+        executable,
+        require_exempt_hit,
+        false,
+    )
+    .await
+}
+
+/// 后台侧栏周期刷新专用的 WSL 占用探测：空闲满 60s 后自动降级为 `PassivePiggyback`，
+/// 绝不冷启已归零的 Sidecar，也不重置 60s 归零空闲时钟。
+pub(crate) async fn wsl_session_occupancy_detailed_background(
+    distribution: &str,
+    user: &str,
+    native_ids: &[String],
+    exempt_host_ids_by_native: &HashMap<String, Vec<String>>,
+    executable: Option<&str>,
+) -> Option<std::collections::BTreeMap<String, Option<String>>> {
+    wsl_session_occupancy_detailed_inner(
+        distribution,
+        user,
+        native_ids,
+        exempt_host_ids_by_native,
+        executable,
+        false,
+        true,
+    )
+    .await
+}
+
+async fn wsl_session_occupancy_detailed_inner(
+    distribution: &str,
+    user: &str,
+    native_ids: &[String],
+    exempt_host_ids_by_native: &HashMap<String, Vec<String>>,
+    executable: Option<&str>,
+    require_exempt_hit: bool,
+    background_readonly: bool,
 ) -> Option<std::collections::BTreeMap<String, Option<String>>> {
     if !cfg!(windows)
         || native_ids.is_empty()
@@ -982,23 +1025,28 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     .ok()?;
     const MAX_OCCUPANCY_STDOUT_BYTES: usize = 256 * 1024;
     const MAX_OCCUPANCY_STDERR_BYTES: usize = 4 * 1024;
-    let output = crate::wsl_worker::run_pooled_script_with_policy(
-        &crate::wsl_worker::PooledScriptRequest {
-            distribution,
-            user,
-            cd: None,
-            login_shell: false,
-            script: &WSL_OCCUPANCY_SCRIPT,
-            script_args: &[],
-            stdin_bytes: &stdin_json,
-            timeout: std::time::Duration::from_secs(4),
-            max_stdout_bytes: MAX_OCCUPANCY_STDOUT_BYTES,
-            max_stderr_bytes: MAX_OCCUPANCY_STDERR_BYTES,
-            logger: None,
-        },
-        crate::wsl_gateway::WakePolicy::RequireRunning,
-    )
-    .await
+    let req = crate::wsl_worker::PooledScriptRequest {
+        distribution,
+        user,
+        cd: None,
+        login_shell: false,
+        script: &WSL_OCCUPANCY_SCRIPT,
+        script_args: &[],
+        stdin_bytes: &stdin_json,
+        timeout: std::time::Duration::from_secs(4),
+        max_stdout_bytes: MAX_OCCUPANCY_STDOUT_BYTES,
+        max_stderr_bytes: MAX_OCCUPANCY_STDERR_BYTES,
+        logger: None,
+    };
+    let output = if background_readonly {
+        crate::wsl_worker::run_background_readonly_script(&req).await
+    } else {
+        crate::wsl_worker::run_pooled_script_with_policy(
+            &req,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+    }
     .ok()?;
     if !output.status.success() {
         super::super::wsl_lifecycle::classify_and_record_wsl_output(

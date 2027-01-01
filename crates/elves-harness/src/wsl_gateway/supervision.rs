@@ -164,6 +164,7 @@ fn inject_python_watchdog(script_source: &str, snippet: &str) -> String {
 }
 
 /// 为持续型 Linux Python 脚本注入 `POLLHUP|POLLERR` 满 `2.0s` 自毁进程组看门狗。
+#[cfg(test)]
 pub(crate) fn wrap_linux_script_with_parent_watchdog(script_source: &str) -> String {
     let snippet =
         build_python_watchdog_snippet(0, "select.POLLHUP | select.POLLERR | select.POLLNVAL");
@@ -348,6 +349,7 @@ impl SupervisedWslChild {
         self.child.as_ref().and_then(Child::id)
     }
 
+    #[cfg(test)]
     pub(crate) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
         self.stdin.as_mut()
     }
@@ -362,17 +364,6 @@ impl SupervisedWslChild {
 
     pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.stderr.take()
-    }
-
-    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(None);
-        };
-        let status = child.try_wait()?;
-        if status.is_some() {
-            self.disarmed = true;
-        }
-        Ok(status)
     }
 
     /// 等待子进程自然退出并返回退出状态（不触发强杀；若子进程已正常退出则撤防 Drop）。

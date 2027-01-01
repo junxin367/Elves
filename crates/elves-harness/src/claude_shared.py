@@ -6,6 +6,7 @@ release_holders，它只结束登记为该会话且不属于本程序的 CLI 进
 import argparse
 import base64
 import contextlib
+import copy
 from datetime import datetime
 import fcntl
 import hashlib
@@ -56,7 +57,72 @@ def _clean_claude_env(base_env=None):
     }
 
 
+_EMIT_LOCAL = threading.local()
+
+
+def set_thread_emit_sink(sink):
+    """OPT-046（2-a1/2-a2）：为当前线程绑定帧发射回调，支持 WslSidecar 多会话并发复用 claude_shared 模块。"""
+    previous = getattr(_EMIT_LOCAL, "sink", None)
+    _EMIT_LOCAL.sink = sink
+    return previous
+
+
+@contextlib.contextmanager
+def scoped_emit_sink(sink):
+    previous = set_thread_emit_sink(sink)
+    try:
+        yield
+    finally:
+        set_thread_emit_sink(previous)
+
+
+def _iter_jsonl_lines_pread(path, start_offset, end_size, chunk_bytes=2 * 1024 * 1024):
+    """OPT-046（2-a3）：Linux/WSL 下仅经 os.pread 分块读取 [start_offset, end_size) 完整新增行，零重读历史前缀。"""
+    if end_size <= start_offset:
+        return
+    if hasattr(os, "pread"):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            cursor = start_offset
+            carry = b""
+            carry_pos = start_offset
+            while cursor < end_size:
+                to_read = min(chunk_bytes, end_size - cursor)
+                chunk = os.pread(fd, to_read, cursor)
+                if not chunk:
+                    break
+                cursor += len(chunk)
+                data = carry + chunk
+                line_start = 0
+                while True:
+                    nl = data.find(b"\n", line_start)
+                    if nl < 0:
+                        break
+                    line = data[line_start:nl + 1]
+                    pos = carry_pos + line_start
+                    next_pos = pos + len(line)
+                    yield pos, next_pos, line
+                    line_start = nl + 1
+                carry = data[line_start:]
+                carry_pos = carry_pos + line_start
+        finally:
+            os.close(fd)
+        return
+    with path.open("rb") as stream:
+        stream.seek(start_offset)
+        while True:
+            position = stream.tell()
+            line = stream.readline()
+            if not line.endswith(b"\n"):
+                break
+            yield position, stream.tell(), line
+
+
 def emit(value):
+    sink = getattr(_EMIT_LOCAL, "sink", None)
+    if sink is not None:
+        sink(value)
+        return
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
@@ -1732,6 +1798,8 @@ class NativeSession:
         self._held_edit_lock = None
         self._last_select_cut_before = None
         self._last_clients_count = 0
+        # OPT-046（2-a3）：记录最近一次 read_messages 的偏移增量与纯追加判定，供 WslSidecar 零重复解析产出 shared_delta。
+        self._last_read_delta = None
         # slim 裁剪前按 uuid 缓存的完整原生命令输入键（覆盖 system/local_command 与超长参数，不污染下发前端的 slim 行）。
         # 同步核对：crates/elves-harness/src/claude_local/session.rs（NativeSession.command_input_keys）。
         self.command_input_keys = {}
@@ -2362,8 +2430,21 @@ class NativeSession:
             if paths:
                 self.log_path = paths[0]
         if not self.log_path or not self.log_path.exists():
+            self._last_read_delta = {
+                "changed": False,
+                "did_reset": False,
+                "is_pure_append": False,
+                "base_offset": self.log_offset,
+                "new_offset": self.log_offset,
+                "inode": self.log_identity[1] if self.log_identity else 0,
+                "appended_messages": None,
+            }
             return
         previous_offset = self.log_offset
+        prev_identity = self.log_identity
+        prev_msgs = list(self.messages)
+        prev_cut_before = self.history.cut_before
+        did_reset = False
         stat = self.log_path.stat()
         identity = (stat.st_dev, stat.st_ino)
         # 文件实体、长度与修改时间均未变化，且无待匹配意图、裁剪锚点与客户端映射未变时，跳过重复开文件与 O(N) 扫描。
@@ -2374,12 +2455,22 @@ class NativeSession:
                 and not self.pending
                 and self._last_select_cut_before == self.history.cut_before
                 and self._last_clients_count == len(self.clients)):
+            self._last_read_delta = {
+                "changed": False,
+                "did_reset": False,
+                "is_pure_append": False,
+                "base_offset": previous_offset,
+                "new_offset": self.log_offset,
+                "inode": stat.st_ino,
+                "appended_messages": None,
+            }
             return
         # 用户要求重连补齐真实历史；原生日志替换或重写后不能沿用旧偏移，同一大小的新文件也须重新投影。
         if (self.log_identity is not None and identity != self.log_identity
                 or stat.st_size < self.log_offset
                 or self.log_mtime is not None and stat.st_size == self.log_offset
                 and stat.st_mtime_ns != self.log_mtime):
+            did_reset = True
             self.messages, self.all_messages, self.log_offset, self.seen = [], [], 0, set()
             self.command_input_keys.clear()
             self.row_links = {}
@@ -2401,213 +2492,208 @@ class NativeSession:
                                "itemId": active_compact["id"]} if active_compact else {"state": "idle"}
             self.signature = None
         self.log_identity, self.log_mtime = identity, stat.st_mtime_ns
-        with self.log_path.open("rb") as stream:
-            stream.seek(self.log_offset)
-            while True:
-                position = stream.tell()
-                line = stream.readline()
-                if not line.endswith(b"\n"):
-                    self.log_offset = position
-                    break
-                self.log_offset = stream.tell()
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    self._compact_history_model = None
-                    continue
-                if not isinstance(row, dict):
-                    self._compact_history_model = None
-                    continue
-                self.history.observe(row)
-                if (not self.session_cwd and not row.get("isSidechain") and isinstance(row.get("cwd"), str)
-                        and row["cwd"].startswith("/")):
-                    # 原生按会话启动目录保存记录；交接回退的 print 进程须在同一目录 --resume 才能找到原记录。
-                    self.session_cwd = row["cwd"]
-                if not row.get("isSidechain"):
-                    self.observe_native_context(row)
-                if not row.get("uuid") or row.get("isSidechain"):
-                    continue
-                if row.get("type") in ("user", "assistant") and not isinstance(row.get("message"), dict):
-                    continue
-                if row["uuid"] in self.seen:
-                    continue
-                request_started = self.request_clock.observe(row)
-                if request_started:
-                    row["requestStartedAtMs"] = request_started
-                self.row_links[row["uuid"]] = row.get("parentUuid")
-                # 队列只认同一条输入的最终回复。沿真实父链传递归属（含不展示的附件），缺父节点不按行序猜。
-                parent = row.get("parentUuid")
-                if row.get("subtype") == "compact_boundary":
-                    # 压缩边界的 parentUuid 固定为空，压缩前的最后一条记在 logicalParentUuid。执行到一半的自动压缩没有换输入，
-                    # 压缩后的回复仍归原来那条，排队的消息才能自然续发；手动 /compact 是单独的命令，不接到之前的输入上。
-                    # 同步核对：claude_local/session.rs（track_row_link_and_owner）。
-                    parent = row.get("logicalParentUuid") if automatic_compaction(row) else None
-                owner = self.reply_owners.get(parent) if isinstance(parent, str) else None
-                if owner:
-                    self.reply_owners[row["uuid"]] = owner
-                if len(self.row_links) > ROW_LINK_LIMIT:
-                    oldest = next(iter(self.row_links))
-                    self.row_links.pop(oldest)
-                    self.reply_owners.pop(oldest, None)
-                self.observe_control_record(row)
-                if row.get("type") == "user" and row.get("permissionMode") in (
-                        "default", "manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
-                    self.actual_settings["permissionMode"] = row["permissionMode"]
-                content = row.get("content") if row.get("type") == "system" else row["message"].get("content") \
-                    if isinstance(row.get("message"), dict) else None
-                if isinstance(content, str) and ("<command-name>" in content or "<local-command-" in content):
-                    # 本地命令与输出须先标注再判断可编辑；父节点只在最近几条中查找，避免长历史逐行全量扫描。
-                    parent = next((message for message in reversed(self.all_messages[-8:])
-                                   if message.get("uuid") == row.get("parentUuid")), None)
-                    local_command = native_local_command(row, parent)
-                    if local_command:
-                        row["nativeLocalCommand"] = local_command
-                    local_output = native_local_output(row, parent)
-                    if local_output:
-                        row["nativeLocalOutput"] = local_output
-                system_notice = native_system_notice(row)
-                if system_notice:
-                    row["nativeSystemNotice"] = system_notice
-                if row.get("type") == "system" and row.get("subtype") == "scheduled_task_fire":
-                    # 定时任务触发（2.1.323 实测）：system/scheduled_task_fire 后紧跟一条以它为父节点、
-                    # 没有 origin 标记的 user 提示。用户要求按“定时任务触发”的自动续跑展示，不当作用户消息、不可编辑。
-                    self.scheduled_fires[row["uuid"]] = str(row.get("content") or "").strip()[:200]
-                notification = native_agent_notification(row)
-                if notification:
-                    row["nativeAgentNotification"] = notification
-                # 须在判断可编辑之前标注，real_user 才能排除通知与定时任务提示。
-                task_notification = native_task_notification(row) or self.scheduled_prompt(row)
-                if task_notification:
-                    row["nativeTaskNotification"] = task_notification
-                interruption = native_tool_interruption(row, self.all_messages, self.row_links)
-                if interruption:
-                    row["nativeToolInterruption"] = interruption
-                sdk_interruption = native_sdk_interruption(row, self.all_messages, self.row_links)
-                if sdk_interruption:
-                    row["nativeSdkInterruption"] = sdk_interruption
-                native_editable = row.get("type") == "user" and real_user(row)
-                if row.get("type") == "attachment":
-                    attachment = row.get("attachment", {})
-                    absorbed = queued_human_prompt(attachment)
-                    if attachment.get("type") == "goal_status":
-                        row = {**row, "attachment": {key: attachment[key] for key in
-                               ("type", "condition", "met", "sentinel", "reason", "tokens", "iterations", "durationMs")
-                               if key in attachment}}
-                    elif absorbed is not None:
-                        # 原版执行中吸收用户排队/引导消息时记为附件；它已实际接收，必须关联原消息并清掉排队残留。
-                        # 行自己的 uuid 是 CLI 新生成的，网页发送帧的 UUID 只在 source_uuid 里，随行保留供读取器对账；
-                        # 位置就是文件里的吸收点（工具结果之后、下一段回复之前），不能挪到轮次末尾。
-                        row = {**row, "type": "user", "message": {"role": "user", "content": absorbed},
-                               "attachment": {key: attachment[key] for key in
-                                              ("type", "source_uuid", "delivery_id") if key in attachment}}
-                    else:
-                        image = attachment.get("content", {})
-                        if attachment.get("type") != "file" or image.get("type") != "image":
-                            continue
-                        source = image.get("file", {})
-                        # 保留网页原有图片气泡；只投影原版已读取的图片，不传环境、工具目录等内部附件。
-                        row = {"type": "attachment", "uuid": row["uuid"],
-                               "timestamp": row.get("timestamp"),
-                               "filename": attachment.get("filename", ""),
-                               "remote_upload": attachment.get("filename", "").startswith(
-                                   str(self.root / "remote-attachments") + "/"),
-                               "message": {"content": [{"type": "image", "url":
-                                   f"data:{source['type']};base64,{source['base64']}"}]}}
-                if row.get("type") not in ("user", "assistant", "system", "attachment"):
-                    continue
-                if row.get("type") == "system" and row.get("subtype") not in ("turn_duration", "compact_boundary", "api_retry") \
-                        and not (row.get("nativeLocalCommand") or row.get("nativeLocalOutput")
-                                 or row.get("nativeSystemNotice")):
-                    continue
-                control = native_control_command(row)
-                if control:
-                    row["nativeControlCommand"] = control
-                elif row.get("type") == "user" and isinstance(row.get("message", {}).get("content"), str):
-                    output = re.fullmatch(r"\s*<local-command-stdout>([\s\S]*)</local-command-stdout>\s*",
-                                          row["message"]["content"])
-                    parent = next((message for message in reversed(self.messages)
-                                   if message.get("uuid") == row.get("parentUuid")
-                                   and message.get("nativeControlCommand")), None)
-                    if output and parent:
-                        row["nativeControlOutput"] = parent["nativeControlCommand"]
-                setting = native_setting_command(row)
-                if setting:
-                    row["nativeSettingCommand"] = setting
-                elif (native_setting_source(row)
-                      and isinstance(row.get("message", {}).get("content"), str)
-                      and re.fullmatch(r"\s*<local-command-stdout>[\s\S]*</local-command-stdout>\s*",
-                                       row["message"]["content"])):
-                    command = next((message for message in reversed(self.messages)
-                                    if message.get("uuid") == row.get("parentUuid")
-                                    and message.get("nativeSettingCommand")), None)
-                    if command:
-                        # 必须能关联到同一原生命令；孤立回显或用户引用不能按文本前缀误删。
-                        row["nativeSettingOutput"] = {"commandId": command["uuid"],
-                                                      **command["nativeSettingCommand"]}
-                self.observe_setting_record(row)
-                skill = native_skill_command(row)
-                if skill:
-                    row["nativeSkillCommand"] = skill
-                if row["type"] == "user" and (native_turn_start(row) or notification):
-                    self.reply_owners[row["uuid"]] = row["uuid"]
-                self.seen.add(row["uuid"])
-                # 原生回退菜单定位真实 user 节点；吸收在工具轮次中的 queued_command 仍保留正文，不伪造独立回退点。
-                row["nativeEditable"] = native_editable and not row.get("nativeControlCommand")
-                row["nativeOffset"] = position
-                # 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
-                cmd_key = native_command_input_key(row)
-                if cmd_key:
-                    self.command_input_keys[row["uuid"]] = cmd_key
-                self.all_messages.append({key: row[key] for key in
-                                      ("type", "uuid", "parentUuid", "interruptedMessageId", "nativeToolInterruption",
-                                       "nativeSdkInterruption", "toolDenialKind", "sourceToolAssistantUUID", "timestamp", "message", "subtype", "isMeta",
-                                       "isCompactSummary", "isVisibleInTranscriptOnly",
-                                       "isApiErrorMessage", "error", "error_status", "errorStatus", "statusCode",
-                                       "attempt", "max_retries", "maxRetries", "retry_delay_ms", "retryDelayMs",
-                                       "isUnmetered", "apiBlockIndex", "durationMs", "requestStartedAtMs",
-                                       "requestedModel", "effort", "filename", "remote_upload",
-                                       "nativeSettingCommand", "nativeSettingOutput", "nativeControlCommand",
-                                       "nativeControlOutput", "attachment", "compactMetadata", "nativeEditable", "nativeOffset",
-                                       "nativeSkillCommand", "promptId", "turnCompanion",
-                                       "nativeLocalCommand", "nativeLocalOutput", "nativeSystemNotice")
-                                      if key in row})
-                self.messages = self.all_messages
-                if notification:
-                    self.messages[-1]["nativeAgentNotification"] = notification
-                if task_notification:
-                    self.messages[-1]["nativeTaskNotification"] = task_notification
-                result = row.get("toolUseResult")
-                if isinstance(result, dict) and NativeSubagents.valid_id(result.get("agentId") or result.get("resumedAgentId")):
-                    # 原生 Agent 的受理回执足以关联卡片；不为更新主会话卡片扫描子代理文件或复制工具输出。
-                    self.messages[-1]["nativeAgentResult"] = {key: result[key] for key in
-                        ("agentId", "status", "resolvedModel", "totalDurationMs", "totalTokens",
-                         "totalToolUseCount") if key in result}
-                    if result.get("resumedAgentId"):
-                        self.messages[-1]["nativeAgentResult"].update(
-                            agentId=result["resumedAgentId"], status="async_launched", resumed=True)
-                tool_result = native_tool_result(row, self.root)
-                if tool_result:
-                    self.messages[-1]["nativeToolResult"] = tool_result
-                if isinstance(row.get("message"), dict):
-                    message = {key: row["message"][key] for key in
-                               # 用户要求显示最后实际请求用量；保留原生 usage（含缓存和 iterations），不读取 job 累计 tokens。
-                               ("role", "id", "model", "content", "usage", "stop_reason") if key in row["message"]}
-                    if row["type"] == "assistant" and row.get("isApiErrorMessage") is not True and owner and message.get("stop_reason") in ("end_turn", "stop_sequence"):
-                        self.messages[-1]["nativeReplyTo"] = owner
-                    if isinstance(message.get("content"), list):
-                        # 展示不需要加密签名和请求诊断；原生文件保留原文，避免把不可见数据反复传到网页。
-                        message["content"] = [{key: value for key, value in part.items()
-                                               if key not in ("signature", "data")}
-                                              if part.get("type") == "thinking" else part
-                                              for part in message["content"]
-                                              if part.get("type") != "redacted_thinking"]
-                    self.messages[-1]["message"] = message
-                if row.get("timestamp"):
-                    self.messages[-1]["timestampMs"] = native_time(row["timestamp"])
+        for position, next_position, line in _iter_jsonl_lines_pread(self.log_path, self.log_offset, stat.st_size):
+            self.log_offset = next_position
+            try:
+                row = json.loads(line)
+            except ValueError:
+                self._compact_history_model = None
+                continue
+            if not isinstance(row, dict):
+                self._compact_history_model = None
+                continue
+            self.history.observe(row)
+            if (not self.session_cwd and not row.get("isSidechain") and isinstance(row.get("cwd"), str)
+                    and row["cwd"].startswith("/")):
+                # 原生按会话启动目录保存记录；交接回退的 print 进程须在同一目录 --resume 才能找到原记录。
+                self.session_cwd = row["cwd"]
+            if not row.get("isSidechain"):
+                self.observe_native_context(row)
+            if not row.get("uuid") or row.get("isSidechain"):
+                continue
+            if row.get("type") in ("user", "assistant") and not isinstance(row.get("message"), dict):
+                continue
+            if row["uuid"] in self.seen:
+                continue
+            request_started = self.request_clock.observe(row)
+            if request_started:
+                row["requestStartedAtMs"] = request_started
+            self.row_links[row["uuid"]] = row.get("parentUuid")
+            # 队列只认同一条输入的最终回复。沿真实父链传递归属（含不展示的附件），缺父节点不按行序猜。
+            parent = row.get("parentUuid")
+            if row.get("subtype") == "compact_boundary":
+                # 压缩边界的 parentUuid 固定为空，压缩前的最后一条记在 logicalParentUuid。执行到一半的自动压缩没有换输入，
+                # 压缩后的回复仍归原来那条，排队的消息才能自然续发；手动 /compact 是单独的命令，不接到之前的输入上。
+                # 同步核对：claude_local/session.rs（track_row_link_and_owner）。
+                parent = row.get("logicalParentUuid") if automatic_compaction(row) else None
+            owner = self.reply_owners.get(parent) if isinstance(parent, str) else None
+            if owner:
+                self.reply_owners[row["uuid"]] = owner
+            if len(self.row_links) > ROW_LINK_LIMIT:
+                oldest = next(iter(self.row_links))
+                self.row_links.pop(oldest)
+                self.reply_owners.pop(oldest, None)
+            self.observe_control_record(row)
+            if row.get("type") == "user" and row.get("permissionMode") in (
+                    "default", "manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
+                self.actual_settings["permissionMode"] = row["permissionMode"]
+            content = row.get("content") if row.get("type") == "system" else row["message"].get("content") \
+                if isinstance(row.get("message"), dict) else None
+            if isinstance(content, str) and ("<command-name>" in content or "<local-command-" in content):
+                # 本地命令与输出须先标注再判断可编辑；父节点只在最近几条中查找，避免长历史逐行全量扫描。
+                parent = next((message for message in reversed(self.all_messages[-8:])
+                               if message.get("uuid") == row.get("parentUuid")), None)
+                local_command = native_local_command(row, parent)
+                if local_command:
+                    row["nativeLocalCommand"] = local_command
+                local_output = native_local_output(row, parent)
+                if local_output:
+                    row["nativeLocalOutput"] = local_output
+            system_notice = native_system_notice(row)
+            if system_notice:
+                row["nativeSystemNotice"] = system_notice
+            if row.get("type") == "system" and row.get("subtype") == "scheduled_task_fire":
+                # 定时任务触发（2.1.323 实测）：system/scheduled_task_fire 后紧跟一条以它为父节点、
+                # 没有 origin 标记的 user 提示。用户要求按“定时任务触发”的自动续跑展示，不当作用户消息、不可编辑。
+                self.scheduled_fires[row["uuid"]] = str(row.get("content") or "").strip()[:200]
+            notification = native_agent_notification(row)
+            if notification:
+                row["nativeAgentNotification"] = notification
+            # 须在判断可编辑之前标注，real_user 才能排除通知与定时任务提示。
+            task_notification = native_task_notification(row) or self.scheduled_prompt(row)
+            if task_notification:
+                row["nativeTaskNotification"] = task_notification
+            interruption = native_tool_interruption(row, self.all_messages, self.row_links)
+            if interruption:
+                row["nativeToolInterruption"] = interruption
+            sdk_interruption = native_sdk_interruption(row, self.all_messages, self.row_links)
+            if sdk_interruption:
+                row["nativeSdkInterruption"] = sdk_interruption
+            native_editable = row.get("type") == "user" and real_user(row)
+            if row.get("type") == "attachment":
+                attachment = row.get("attachment", {})
+                absorbed = queued_human_prompt(attachment)
+                if attachment.get("type") == "goal_status":
+                    row = {**row, "attachment": {key: attachment[key] for key in
+                           ("type", "condition", "met", "sentinel", "reason", "tokens", "iterations", "durationMs")
+                           if key in attachment}}
+                elif absorbed is not None:
+                    # 原版执行中吸收用户排队/引导消息时记为附件；它已实际接收，必须关联原消息并清掉排队残留。
+                    # 行自己的 uuid 是 CLI 新生成的，网页发送帧的 UUID 只在 source_uuid 里，随行保留供读取器对账；
+                    # 位置就是文件里的吸收点（工具结果之后、下一段回复之前），不能挪到轮次末尾。
+                    row = {**row, "type": "user", "message": {"role": "user", "content": absorbed},
+                           "attachment": {key: attachment[key] for key in
+                                          ("type", "source_uuid", "delivery_id") if key in attachment}}
+                else:
+                    image = attachment.get("content", {})
+                    if attachment.get("type") != "file" or image.get("type") != "image":
+                        continue
+                    source = image.get("file", {})
+                    # 保留网页原有图片气泡；只投影原版已读取的图片，不传环境、工具目录等内部附件。
+                    row = {"type": "attachment", "uuid": row["uuid"],
+                           "timestamp": row.get("timestamp"),
+                           "filename": attachment.get("filename", ""),
+                           "remote_upload": attachment.get("filename", "").startswith(
+                               str(self.root / "remote-attachments") + "/"),
+                           "message": {"content": [{"type": "image", "url":
+                               f"data:{source['type']};base64,{source['base64']}"}]}}
+            if row.get("type") not in ("user", "assistant", "system", "attachment"):
+                continue
+            if row.get("type") == "system" and row.get("subtype") not in ("turn_duration", "compact_boundary", "api_retry") \
+                    and not (row.get("nativeLocalCommand") or row.get("nativeLocalOutput")
+                             or row.get("nativeSystemNotice")):
+                continue
+            control = native_control_command(row)
+            if control:
+                row["nativeControlCommand"] = control
+            elif row.get("type") == "user" and isinstance(row.get("message", {}).get("content"), str):
+                output = re.fullmatch(r"\s*<local-command-stdout>([\s\S]*)</local-command-stdout>\s*",
+                                      row["message"]["content"])
+                parent = next((message for message in reversed(self.messages)
+                               if message.get("uuid") == row.get("parentUuid")
+                               and message.get("nativeControlCommand")), None)
+                if output and parent:
+                    row["nativeControlOutput"] = parent["nativeControlCommand"]
+            setting = native_setting_command(row)
+            if setting:
+                row["nativeSettingCommand"] = setting
+            elif (native_setting_source(row)
+                  and isinstance(row.get("message", {}).get("content"), str)
+                  and re.fullmatch(r"\s*<local-command-stdout>[\s\S]*</local-command-stdout>\s*",
+                                   row["message"]["content"])):
+                command = next((message for message in reversed(self.messages)
+                                if message.get("uuid") == row.get("parentUuid")
+                                and message.get("nativeSettingCommand")), None)
+                if command:
+                    # 必须能关联到同一原生命令；孤立回显或用户引用不能按文本前缀误删。
+                    row["nativeSettingOutput"] = {"commandId": command["uuid"],
+                                                  **command["nativeSettingCommand"]}
+            self.observe_setting_record(row)
+            skill = native_skill_command(row)
+            if skill:
+                row["nativeSkillCommand"] = skill
+            if row["type"] == "user" and (native_turn_start(row) or notification):
+                self.reply_owners[row["uuid"]] = row["uuid"]
+            self.seen.add(row["uuid"])
+            # 原生回退菜单定位真实 user 节点；吸收在工具轮次中的 queued_command 仍保留正文，不伪造独立回退点。
+            row["nativeEditable"] = native_editable and not row.get("nativeControlCommand")
+            row["nativeOffset"] = position
+            # 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
+            cmd_key = native_command_input_key(row)
+            if cmd_key:
+                self.command_input_keys[row["uuid"]] = cmd_key
+            self.all_messages.append({key: row[key] for key in
+                                  ("type", "uuid", "parentUuid", "interruptedMessageId", "nativeToolInterruption",
+                                   "nativeSdkInterruption", "toolDenialKind", "sourceToolAssistantUUID", "timestamp", "message", "subtype", "isMeta",
+                                   "isCompactSummary", "isVisibleInTranscriptOnly",
+                                   "isApiErrorMessage", "error", "error_status", "errorStatus", "statusCode",
+                                   "attempt", "max_retries", "maxRetries", "retry_delay_ms", "retryDelayMs",
+                                   "isUnmetered", "apiBlockIndex", "durationMs", "requestStartedAtMs",
+                                   "requestedModel", "effort", "filename", "remote_upload",
+                                   "nativeSettingCommand", "nativeSettingOutput", "nativeControlCommand",
+                                   "nativeControlOutput", "attachment", "compactMetadata", "nativeEditable", "nativeOffset",
+                                   "nativeSkillCommand", "promptId", "turnCompanion",
+                                   "nativeLocalCommand", "nativeLocalOutput", "nativeSystemNotice")
+                                  if key in row})
+            self.messages = self.all_messages
+            if notification:
+                self.messages[-1]["nativeAgentNotification"] = notification
+            if task_notification:
+                self.messages[-1]["nativeTaskNotification"] = task_notification
+            result = row.get("toolUseResult")
+            if isinstance(result, dict) and NativeSubagents.valid_id(result.get("agentId") or result.get("resumedAgentId")):
+                # 原生 Agent 的受理回执足以关联卡片；不为更新主会话卡片扫描子代理文件或复制工具输出。
+                self.messages[-1]["nativeAgentResult"] = {key: result[key] for key in
+                    ("agentId", "status", "resolvedModel", "totalDurationMs", "totalTokens",
+                     "totalToolUseCount") if key in result}
+                if result.get("resumedAgentId"):
+                    self.messages[-1]["nativeAgentResult"].update(
+                        agentId=result["resumedAgentId"], status="async_launched", resumed=True)
+            tool_result = native_tool_result(row, self.root)
+            if tool_result:
+                self.messages[-1]["nativeToolResult"] = tool_result
+            if isinstance(row.get("message"), dict):
+                message = {key: row["message"][key] for key in
+                           # 用户要求显示最后实际请求用量；保留原生 usage（含缓存和 iterations），不读取 job 累计 tokens。
+                           ("role", "id", "model", "content", "usage", "stop_reason") if key in row["message"]}
+                if row["type"] == "assistant" and row.get("isApiErrorMessage") is not True and owner and message.get("stop_reason") in ("end_turn", "stop_sequence"):
+                    self.messages[-1]["nativeReplyTo"] = owner
+                if isinstance(message.get("content"), list):
+                    # 展示不需要加密签名和请求诊断；原生文件保留原文，避免把不可见数据反复传到网页。
+                    message["content"] = [{key: value for key, value in part.items()
+                                           if key not in ("signature", "data")}
+                                          if part.get("type") == "thinking" else part
+                                          for part in message["content"]
+                                          if part.get("type") != "redacted_thinking"]
+                self.messages[-1]["message"] = message
+            if row.get("timestamp"):
+                self.messages[-1]["timestampMs"] = native_time(row["timestamp"])
         self.messages = self.history.select(self.all_messages)
         self._last_select_cut_before = self.history.cut_before
+        skill_changed = False
         # 只在原生记录变化时核对 Skill 展开，不给每次 250ms 状态轮询增加历史扫描。
         if self.log_offset != previous_offset and normalize_skill_records(self.messages, self.pending):
+            skill_changed = True
             self.preview_context_cache = self.preview_prompt_cache = None
         if self.log_offset != previous_offset:
             # 只在原生日志新增/重写时更新失效分支的数字账本；正文、图片不重复传输，不增加发送前磁盘工作。
@@ -2622,6 +2708,8 @@ class NativeSession:
         self._bind_exact_native_uuid_intents()
         # 原生 prompt 的 UUID 是原程序生成的；按已受理顺序关联网页 client ID，重连仍保留关联。
         mapped = set(self.clients)
+        prev_len = len(prev_msgs)
+        old_prefix_mutated = False
         for index, row in enumerate(self.messages):
             # 用户要求内部摘要与中断控制记录不充当用户消息，也不能确认待发送消息或成为预览锚点；
             # 但 SDK 内置斜杠命令（/compact、/status、/clear、/context、/model、/effort 等）落盘后不是 real_user，
@@ -2640,11 +2728,15 @@ class NativeSession:
                         if cid:
                             self.clients[row_uuid] = cid
                             mapped.add(row_uuid)
+                            if index < prev_len:
+                                old_prefix_mutated = True
                         self.pending.remove(match)
                 continue
             if row["uuid"] in mapped:
                 if "web_images" not in row:
                     self.retain_web_images(row)
+                    if index < prev_len:
+                        old_prefix_mutated = True
                 continue
             content = row.get("message", {}).get("content", [])
             if isinstance(content, str):
@@ -2665,10 +2757,37 @@ class NativeSession:
                 self.pending.remove(match)
                 mapped.add(row["uuid"])
                 self.retain_web_images(row, match)
+                if index < prev_len:
+                    old_prefix_mutated = True
             elif "web_images" not in row:
                 self.retain_web_images(row)
+                if index < prev_len:
+                    old_prefix_mutated = True
         # 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
         self._last_clients_count = len(self.clients)
+        prefix_identical = (
+            not did_reset
+            and prev_identity == identity
+            and prev_cut_before == self.history.cut_before
+            and len(self.messages) >= prev_len
+            and all(prev_msgs[i] is self.messages[i] for i in range(prev_len))
+        )
+        is_pure_append = (
+            prefix_identical
+            and not skill_changed
+            and not old_prefix_mutated
+            and self.log_offset > previous_offset
+            and previous_offset >= 0
+        )
+        self._last_read_delta = {
+            "changed": did_reset or self.log_offset != previous_offset or not prefix_identical,
+            "did_reset": did_reset,
+            "is_pure_append": is_pure_append,
+            "base_offset": max(0, previous_offset),
+            "new_offset": self.log_offset,
+            "inode": stat.st_ino,
+            "appended_messages": self.messages[prev_len:] if is_pure_append else None,
+        }
 
     def _bind_exact_native_uuid_intents(self):
         waiting = [intent for intent in self.pending if intent.get("_nativeUuid")]
@@ -2778,13 +2897,9 @@ class SdkReader(NativeSession):
             if command["name"] == "compact" and command["state"] == "running":
                 command["state"] = "unknown"
 
-    def poll(self, force=False, skip_unchanged=False):
-        if not self.initialized or not self.native_id:
-            return
-        self.read_messages()
-        self.expire_compaction()
+    def build_tail_meta(self):
+        """OPT-046（2-a3）：构造与 shared_snapshot 同口径的尾部元数据字典，供 shared_delta 复用零重复。"""
         status = NativeDiscovery.status({}, self.messages)
-        # /compact 是本地原生命令；对端报告压缩进行中时补充执行状态。
         if self.compaction.get("state") == "running":
             status.update(tempo="active", state="compacting")
         status["sessionAlive"] = False
@@ -2792,9 +2907,31 @@ class SdkReader(NativeSession):
         context = self.context_configuration()
         preview = self.preview_context()
         updated_at = native_history_updated_at(self.all_messages or self.messages)
+        control = self.control_projection()
         signature = (self.log_identity, self.log_mtime, self.log_offset, json.dumps(status, sort_keys=True),
                      json.dumps(self.pending, sort_keys=True), json.dumps(context, sort_keys=True),
-                     updated_at, json.dumps(self.control_projection(), sort_keys=True))
+                     updated_at, json.dumps(control, sort_keys=True))
+        tail_meta = {
+            "native_status": status,
+            "compaction_anchor": self.compaction_anchor(),
+            "history_head": self.history.current_head(),
+            "retired_usage": self.retired_usage,
+            "clients": self.clients,
+            "pending": self.pending,
+            "requests": {},
+            "preview_basis": preview[1] if preview else None,
+            "updated_at": updated_at or None,
+            "context_configuration": context,
+            "native_control": control,
+        }
+        return tail_meta, signature
+
+    def poll(self, force=False, skip_unchanged=False):
+        if not self.initialized or not self.native_id:
+            return
+        self.read_messages()
+        self.expire_compaction()
+        tail_meta, signature = self.build_tail_meta()
         if skip_unchanged and signature == self.signature:
             # 用户要求缩短发送前的等待：发送前同步只要求读到最新原生记录，没有变化时上一份快照就是最新的。
             # 重发整份历史对大会话是一次完整的序列化、传输和解析（实测 8290 条消息、21.6 MiB 的会话仅读取器侧
@@ -2806,14 +2943,7 @@ class SdkReader(NativeSession):
             self.signature = signature
             started = time.monotonic()
             emit({"type": "shared_snapshot", "native_id": self.native_id, "job_id": "",
-                  "native_status": status, "messages": self.messages,
-                  "compaction_anchor": self.compaction_anchor(),
-                  "history_head": self.history.current_head(),
-                  "retired_usage": self.retired_usage,
-                  "clients": self.clients, "pending": self.pending, "requests": {},
-                  "preview_basis": preview[1] if preview else None,
-                  "updated_at": updated_at or None,
-                  "context_configuration": context, "native_control": self.control_projection()})
+                  "messages": self.messages, **tail_meta})
             cost = time.monotonic() - started
             self.next_snapshot_at = 0.0 if cost < self.SNAPSHOT_FREE_COST else \
                 time.monotonic() + min(cost * self.SNAPSHOT_COST_FACTOR, self.SNAPSHOT_MAX_INTERVAL)
@@ -3087,9 +3217,10 @@ class SdkReader(NativeSession):
         self.permission_catalog = request["catalog"].get("permissionModes", [])
         self.setting_catalog = request["catalog"].get("models", [])
         self.restore_settings(request.get("native_control") or {})
-        self.clients = request.get("clients", {})
-        self.pending = request.get("pending", [])
-        self.native_commands = (request.get("native_control") or {}).get("commands", [])
+        # OPT-046（MUST-3）：对可变容器深拷贝隔离，防止 sdk_prepare 原地 append 反向污染外部 init_request 缓存。
+        self.clients = copy.deepcopy(request.get("clients") or {})
+        self.pending = copy.deepcopy(request.get("pending") or [])
+        self.native_commands = copy.deepcopy((request.get("native_control") or {}).get("commands", []))
         previous_compaction = (request.get("native_control") or {}).get("compaction") or {}
         if previous_compaction.get("state") in ("pending", "running", "unknown"):
             self.compaction = {**previous_compaction, "state": "unknown"}

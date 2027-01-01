@@ -23,6 +23,10 @@ struct Log {
     cli_stop: StdMutex<Option<oneshot::Sender<()>>>,
     /// 为真时后续 `spawn_cli` 直接断开连接（模拟权限重启阶段重建新 CLI 失败）。
     refuse_cli_spawn: StdMutex<bool>,
+    /// 向当前假读取器注入主动推送帧（用于验证 `shared_delta` 增量合并与失配重同步）。
+    reader_push: StdMutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// 记录每次 `spawn_reader` 传入的 `(last_offset, last_inode)` 续订水位。
+    spawn_reader_cursors: StdMutex<Vec<(u64, u64)>>,
 }
 
 impl Log {
@@ -235,18 +239,32 @@ impl Backend for Fake {
         Ok(duplex_io(writer, reader))
     }
 
-    async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<Io> {
+    async fn spawn_reader(
+        &self,
+        _native_id: &str,
+        last_offset: u64,
+        last_inode: u64,
+    ) -> anyhow::Result<ReaderTransport> {
+        lock(&self.log.spawn_reader_cursors).push((last_offset, last_inode));
         let (writer, reader_in) = duplex(1 << 20);
         let (mut reader_out, reader) = duplex(1 << 20);
         let log = self.log.clone();
         let (stop, mut stopped) = oneshot::channel();
         *lock(&log.reader_stop) = Some(stop);
+        let (push_tx, mut push_rx) = mpsc::unbounded_channel::<Value>();
+        *lock(&log.reader_push) = Some(push_tx);
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader_in).lines();
             let mut command = Value::Null;
             loop {
                 let next = tokio::select! {
                     next = lines.next_line() => next,
+                    pushed = push_rx.recv() => {
+                        if let Some(frame) = pushed {
+                            write_frames(&mut reader_out, &[frame]).await;
+                        }
+                        continue;
+                    }
                     _ = &mut stopped => break,
                 };
                 let Ok(Some(text)) = next else {
@@ -263,6 +281,17 @@ impl Backend for Fake {
                     "initialize" => {
                         out.push(snapshot());
                         out.push(success(id, json!({"contextConfiguration":{"source":"fake"}})));
+                    }
+                    "shared_sync" if request["full_snapshot"] == true => {
+                        let mut full = snapshot();
+                        full["offset"] = json!(512);
+                        full["inode"] = json!(777);
+                        full["history_head"] = json!("h-resynced");
+                        full["messages"] = json!([
+                            {"type":"user","uuid":"u-resynced","message":{"content":"resynced"}}
+                        ]);
+                        out.push(full);
+                        out.push(success(id, json!({})));
                     }
                     "shared_sync" => {
                         if !*lock(&log.quiet_sync) {
@@ -316,7 +345,7 @@ impl Backend for Fake {
                 write_frames(&mut reader_out, &out).await;
             }
         });
-        Ok(duplex_io(writer, reader))
+        Ok(ReaderTransport::Pipe(duplex_io(writer, reader)))
     }
 }
 
@@ -1922,5 +1951,160 @@ async fn opt046_default_idle_stop_is_five_minutes_and_upper_close_drains_promptl
         read_res.is_ok(),
         "上层关闭写端后 peer 必须在 2s 内释放读端 EOF（实耗 {:?}）",
         started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn opt046_2b3_peer_applies_shared_delta_and_auto_resyncs_full_snapshot_on_mismatch() {
+    let mut upper = Upper::start(Arc::new(standard_cli), false, Duration::from_secs(600));
+    upper.initialize(json!({})).await;
+    let push_tx = lock(&upper.log.reader_push)
+        .as_ref()
+        .expect("reader_push 应已就绪")
+        .clone();
+
+    // 1) 推送带 (offset=100, inode=777) 的基线 FullSnapshot
+    let mut base = snapshot();
+    base["offset"] = json!(100);
+    base["inode"] = json!(777);
+    base["history_head"] = json!("h-base");
+    base["messages"] = json!([
+        {"type":"user","uuid":"u-1","message":{"content":"first"}}
+    ]);
+    push_tx.send(base).unwrap();
+    let base_seen = upper
+        .wait_for(|f| f["type"] == "shared_snapshot" && f["history_head"] == "h-base")
+        .await;
+    assert_eq!(base_seen["messages"].as_array().unwrap().len(), 1);
+
+    // 2) 推送衔接的 AppendDelta (100 -> 220, inode=777)：不发全量历史也能在 peer 合并产出完整快照
+    push_tx
+        .send(json!({
+            "type": "shared_delta",
+            "base_offset": 100,
+            "new_offset": 220,
+            "inode": 777,
+            "appended_messages": [
+                {"type":"assistant","uuid":"a-1","message":{"content":[{"type":"text","text":"reply"}]}}
+            ],
+            "tail_meta": {
+                "native_id": NATIVE,
+                "history_head": "h-delta-1",
+                "updated_at": 2200
+            }
+        }))
+        .unwrap();
+    let delta_seen = upper
+        .wait_for(|f| f["type"] == "shared_snapshot" && f["history_head"] == "h-delta-1")
+        .await;
+    assert_eq!(delta_seen["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(delta_seen["messages"][1]["uuid"], "a-1");
+    assert_eq!(delta_seen["updated_at"], 2200);
+
+    // 3) 推送偏移失配的 AppendDelta (期望 220，实际 999)：绝不脏写，且自动触发 shared_sync(full_snapshot=true)
+    push_tx
+        .send(json!({
+            "type": "shared_delta",
+            "base_offset": 999,
+            "new_offset": 1100,
+            "inode": 777,
+            "appended_messages": [
+                {"type":"user","uuid":"u-corrupt","message":{"content":"corrupt"}}
+            ],
+            "tail_meta": {"history_head": "h-corrupt"}
+        }))
+        .unwrap();
+    let resynced = upper
+        .wait_for(|f| f["type"] == "shared_snapshot" && f["history_head"] == "h-resynced")
+        .await;
+    assert_eq!(resynced["messages"][0]["uuid"], "u-resynced");
+    assert!(
+        upper
+            .reader_log()
+            .iter()
+            .any(|req| req["subtype"] == "shared_sync" && req["full_snapshot"] == true),
+        "偏移失配必须自动触发 full_snapshot=true 全量重同步"
+    );
+
+    // 4) 模拟读取器退出后再次同步：重连 `spawn_reader` 必须携带最新已提交基线 (512, 777)
+    upper.log.stop_reader().await;
+    let _ = upper.call(json!({"subtype": "shared_sync"})).await;
+    let cursors = lock(&upper.log.spawn_reader_cursors).clone();
+    assert_eq!(cursors.len(), 2);
+    assert_eq!(cursors[0], (0, 0));
+    assert_eq!(cursors[1], (512, 777));
+}
+
+#[tokio::test]
+async fn opt046_must1_shared_frame_too_large_suppresses_resync_storm_until_valid_snapshot() {
+    let mut upper = Upper::standard();
+    *lock(&upper.log.quiet_sync) = true;
+    upper.initialize(json!({})).await;
+    let push_tx = lock(&upper.log.reader_push)
+        .clone()
+        .expect("fake reader push");
+
+    // 1) 收到单会话超 32 MiB 降级通知后，锁存降级屏障；随后收到失配 shared_delta 绝不可触发 full_snapshot 重同步风暴！
+    push_tx
+        .send(json!({
+            "type": "shared_frame_too_large",
+            "code": "ETOOLARGE",
+            "http_status": 413,
+            "frame_bytes": 35_000_000
+        }))
+        .unwrap();
+    push_tx
+        .send(json!({
+            "type": "shared_delta",
+            "base_offset": 35_000_000,
+            "new_offset": 35_000_256,
+            "inode": 777,
+            "appended_messages": [{"type": "assistant", "uuid": "a-after-large", "message": {"content": [{"type": "text", "text": "x"}]}}],
+            "tail_meta": {"native_id": NATIVE, "history_head": "a-after-large"}
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !upper
+            .reader_log()
+            .iter()
+            .any(|req| req["subtype"] == "shared_sync" && req["full_snapshot"] == true),
+        "MUST-1：收到 shared_frame_too_large 后，失配 shared_delta 绝不可触发循环 full_snapshot 重同步风暴"
+    );
+
+    // 2) 当文件截断恢复、成功应用合法 FullSnapshot 后，降级屏障自动解除，后续失配恢复正常触发一次重同步
+    let mut recovered = snapshot();
+    recovered["offset"] = json!(100);
+    recovered["inode"] = json!(888);
+    recovered["history_head"] = json!("h-recovered");
+    push_tx.send(recovered).unwrap();
+    upper
+        .wait_for(|f| f["type"] == "shared_snapshot" && f["history_head"] == "h-recovered")
+        .await;
+    push_tx
+        .send(json!({
+            "type": "shared_delta",
+            "base_offset": 9999,
+            "new_offset": 10050,
+            "inode": 888,
+            "appended_messages": [{"type": "user", "uuid": "u-gap", "message": {"content": "gap"}}],
+            "tail_meta": {"history_head": "u-gap"}
+        }))
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !upper
+        .reader_log()
+        .iter()
+        .any(|req| req["subtype"] == "shared_sync" && req["full_snapshot"] == true)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        upper
+            .reader_log()
+            .iter()
+            .any(|req| req["subtype"] == "shared_sync" && req["full_snapshot"] == true),
+        "恢复合法快照后，后续失配应重新放行 full_snapshot 重同步"
     );
 }

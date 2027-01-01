@@ -382,9 +382,12 @@ async fn over_limit_waits_until_the_session_has_been_quiet_for_a_moment() {
 #[test]
 fn default_policy_matches_the_confirmed_parameters() {
     // 用户确认的默认值（2026-12-05）：空闲 5 分钟、每实例最多 8 个会话进程；后台命令保护上限 4 小时。
+    // 用户确认（2026-12-28 OPT-046 决策 3B）：常态空闲热待机共享宿主上限收紧为单实例 4 个，超限安静门槛 30 秒。
     let policy = ReclaimPolicy::default();
     assert_eq!(policy.idle_after, Duration::from_secs(300));
     assert_eq!(policy.max_per_instance, 8);
+    assert_eq!(policy.max_idle_standby_hosts_per_instance, 4);
+    assert_eq!(policy.cap_min_idle, Duration::from_secs(30));
     assert_eq!(policy.background_pin_max, Duration::from_secs(4 * 60 * 60));
 }
 
@@ -1388,4 +1391,392 @@ async fn agy_016_reclaim_flushes_unmirrored_dirty_turns_before_detaching_idle_ru
                 && it["text"] == "回收前未刷盘的残留尾帧"),
         "重开 SQLite 后必须能读到回收前刷清的残留尾帧，实际: {items:?}"
     );
+}
+
+fn build_standby_cap_fake_acp_js() -> &'static str {
+    r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+function reply(id, result) {
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+}
+rl.on('line', (line) => {
+  let q;
+  try { q = JSON.parse(line); } catch { return; }
+  if (q.id === undefined) return;
+  if (q.method === 'initialize') {
+    reply(q.id, {
+      protocolVersion: 1,
+      agentCapabilities: { sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} } },
+      agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+    });
+    return;
+  }
+  if (q.method === 'session/list') {
+    reply(q.id, { sessions: [] });
+    return;
+  }
+  if (q.method === 'authenticate') {
+    reply(q.id, {});
+    return;
+  }
+  if (q.method === 'session/new') {
+    reply(q.id, { sessionId: 'new-' + Date.now() + '-' + Math.random().toString(16).slice(2) });
+    return;
+  }
+  if (q.method === 'session/resume' || q.method === 'session/load') {
+    reply(q.id, { sessionId: q.params.sessionId });
+    return;
+  }
+  reply(q.id, {});
+});
+process.stdin.on('end', () => process.exit(0));
+"#
+}
+
+async fn insert_fake_local_project_conversation(
+    service: &Arc<Antigravity>,
+    fake_exe: &std::path::Path,
+    project_dir: &std::path::Path,
+    sid: &str,
+) -> super::super::conversation::Conversation {
+    std::fs::create_dir_all(project_dir).unwrap();
+    let tid = format!("antigravity-{sid}");
+    let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+    conv.id = tid.clone();
+    conv.native_id = sid.into();
+    conv.config.distribution.clear();
+    conv.config.user.clear();
+    conv.config.executable = fake_exe.to_string_lossy().into_owned();
+    conv.cwd = project_dir.to_string_lossy().into_owned();
+    conv.linux_cwd.clear();
+    conv.active_turn_id = None;
+    conv.turns.clear();
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(tid, conv.clone());
+    conv
+}
+
+fn backdate_runtime_idle(rt: &ActiveRuntime, age_secs: u64) {
+    rt.last_activity_ms.store(
+        elves_core::now_ms().saturating_sub(age_secs * 1000),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[tokio::test]
+async fn standby_host_cap_converges_six_idle_projects_to_four_after_30s_and_zero_after_5min() {
+    let (_dir, service) = setup_clean_shared_host_service().await;
+    let default_policy = ReclaimPolicy::default();
+
+    // 同实例下为 6 个不同项目各挂 1 个空闲共享 Active 宿主（会话总数 6 <= 8，但宿主数 6 > 4）。
+    let mut hosts = Vec::new();
+    let mut rts = Vec::new();
+    for i in 1..=6usize {
+        let cwd = format!("e:\\standby-six-proj-{i}");
+        let sid = format!("standby-six-{i}");
+        let (host, mut attached) =
+            spawn_shared_host_with_sessions(&service, &cwd, &[(&sid, false)]).await;
+        let (tid, rt) = attached.pop().unwrap();
+        // 初始仅安静 10s（< 30s 门槛）：不得因超限被误踢。
+        backdate_runtime_idle(&rt, 10);
+        hosts.push(host);
+        rts.push((tid, rt));
+    }
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 6);
+    assert_eq!(
+        service.reclaim_runtimes(&default_policy).await,
+        0,
+        "刚激活 < 30s 的 6 个不同项目宿主不得被误回收"
+    );
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 6);
+
+    // 将 6 个项目拨早为安静 90s/80s/70s/60s/50s/40s（均 >= 30s 且 < 5 分钟）：
+    // 默认策略必须确定性关闭最久空闲的 2 个宿主（proj-1、proj-2），收敛回 <= 4 个宿主。
+    for (idx, (_, rt)) in rts.iter().enumerate() {
+        backdate_runtime_idle(rt, 90 - (idx as u64) * 10);
+    }
+    let reclaimed_30s = service.reclaim_runtimes(&default_policy).await;
+    assert_eq!(
+        reclaimed_30s, 2,
+        "6 个空闲满 30s 项目应精准回收最久空闲的 2 个宿主"
+    );
+    assert_eq!(
+        service.acp_pool.snapshot_live_hosts().len(),
+        4,
+        "空闲满 30s 后同实例存活宿主必须收敛至 <= 4"
+    );
+    assert!(
+        hosts[0].client.has_exited() && hosts[1].client.has_exited(),
+        "最久空闲的 proj-1 与 proj-2 宿主必须已优雅退出"
+    );
+    for idx in 2..6 {
+        assert!(
+            hosts[idx].client.is_live(),
+            "较新的 proj-{} 宿主应保留在 4 个热待机配额内",
+            idx + 1
+        );
+    }
+
+    // 满 5 分钟（>= 300s）：先由阶段 1 分离剩余 4 个会话，随后空置满 5 分钟由阶段 2 收敛归零至 0 个宿主。
+    for idx in 2..6 {
+        backdate_runtime_idle(&rts[idx].1, 360);
+    }
+    let detached_5m = service.reclaim_runtimes(&default_policy).await;
+    assert_eq!(detached_5m, 4, "满 5 分钟应分离剩余 4 个空闲会话");
+    assert!(service.runtimes.lock().await.is_empty());
+    for idx in 2..6 {
+        hosts[idx].backdate_empty_since_for_test(Duration::from_secs(360));
+    }
+    let closed_zero = service.reclaim_runtimes(&default_policy).await;
+    assert_eq!(
+        closed_zero, 4,
+        "空置满 5 分钟后剩余 4 个热待机宿主应全部退出"
+    );
+    assert_eq!(
+        service.acp_pool.snapshot_live_hosts().len(),
+        0,
+        "满 5 分钟后应彻底收敛至 0 个宿主"
+    );
+}
+
+async fn setup_standby_cap_fake_env(
+    wrapper_name: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
+    let (dir, service) = setup_clean_shared_host_service().await;
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let fake_exe = super::super::tests::write_fake_node_wrapper(
+        workspace_dir.path(),
+        wrapper_name,
+        build_standby_cap_fake_acp_js(),
+    );
+    (dir, service, workspace_dir, fake_exe)
+}
+
+#[tokio::test]
+async fn standby_host_cap_allows_six_concurrent_busy_and_pinned_projects_without_503_then_converges_to_zero()
+ {
+    let (_dir, service, workspace_dir, fake_exe) =
+        setup_standby_cap_fake_env("fake-standby-cap-agy").await;
+
+    // 依次为 6 个不同项目经真实 ensure_runtime / acquire_shared_host 拉起 6 个不同 HostKey 宿主：
+    // 前 3 个处于 busy 执行中，后 3 个持有未结算后台任务（pinned）。
+    let mut tids = Vec::new();
+    let mut hosts = Vec::new();
+    let mut rts = Vec::new();
+    for i in 1..=6usize {
+        let proj = workspace_dir.path().join(format!("busy-pin-proj-{i}"));
+        let sid = format!("busy-pin-{i}");
+        let conv = insert_fake_local_project_conversation(&service, &fake_exe, &proj, &sid).await;
+        let (rt, _) = service
+            .ensure_runtime(&conv, false)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("第 {i} 个并发项目严禁因宿主上限返回 503 或错误，实得：{err:#}")
+            });
+        let host = rt.host.clone().expect("应挂载共享宿主");
+        {
+            let mut saved = service.saved.lock().await;
+            let c = saved.conversations.get_mut(&conv.id).unwrap();
+            if i <= 3 {
+                c.active_turn_id = Some(format!("turn-busy-{i}"));
+                c.turns = vec![json!({
+                    "id": format!("turn-busy-{i}"),
+                    "status": "inProgress",
+                    "items": []
+                })]
+                .into();
+            } else {
+                c.active_turn_id = None;
+                c.turns = vec![json!({
+                    "id": format!("turn-pin-{i}"),
+                    "status": "completed",
+                    "items": [{
+                        "type": "commandExecution",
+                        "backgroundTaskId": format!("{sid}/task-{i}"),
+                        "backgroundStatus": "unknown"
+                    }]
+                })]
+                .into();
+            }
+        }
+        // 故意拨早活动时间满 60s，确认 busy 与 pinned 均受绝对保护。
+        backdate_runtime_idle(&rt, 60);
+        tids.push(conv.id);
+        hosts.push(host);
+        rts.push(rt);
+    }
+
+    assert_eq!(
+        service.acp_pool.snapshot_live_hosts().len(),
+        6,
+        "6 个并发 busy/pinned 项目必须全部放行，0 次 503"
+    );
+
+    // 并发活跃/受保护期间调用默认回收：绝不误踢任何一个宿主。
+    let default_policy = ReclaimPolicy::default();
+    assert_eq!(
+        service.reclaim_runtimes(&default_policy).await,
+        0,
+        "6 个 busy/pinned 宿主在运行与后台保护期内必须 0 误踢"
+    );
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 6);
+
+    // 全部轮次与后台任务结束后：刚安静 < 30s 不误踢；满 30s 自动收敛至 <= 4；满 5 分钟收敛至 0。
+    {
+        let mut saved = service.saved.lock().await;
+        for tid in &tids {
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.active_turn_id = None;
+            c.turns.clear();
+        }
+    }
+    for rt in &rts {
+        backdate_runtime_idle(rt, 5);
+    }
+    assert_eq!(service.reclaim_runtimes(&default_policy).await, 0);
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 6);
+
+    for (idx, rt) in rts.iter().enumerate() {
+        backdate_runtime_idle(rt, 100 - (idx as u64) * 10);
+    }
+    let reclaimed_30s = service.reclaim_runtimes(&default_policy).await;
+    assert_eq!(reclaimed_30s, 2, "全部转空闲满 30s 后应自动收敛回 4 个宿主");
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 4);
+
+    for rt in &rts {
+        backdate_runtime_idle(rt, 360);
+    }
+    let _ = service.reclaim_runtimes(&default_policy).await;
+    for host in &hosts {
+        host.backdate_empty_since_for_test(Duration::from_secs(360));
+    }
+    let _ = service.reclaim_runtimes(&default_policy).await;
+    assert_eq!(
+        service.acp_pool.snapshot_live_hosts().len(),
+        0,
+        "满 5 分钟后全部宿主应收敛归零至 0"
+    );
+}
+
+#[tokio::test]
+async fn acquire_fifth_host_evicts_empty_host_first_then_quiet_standby_host_and_protects_busy_pinned_recent()
+ {
+    let (_dir, service, workspace_dir, fake_exe) =
+        setup_standby_cap_fake_env("fake-preacquire-agy").await;
+
+    // 1) 建立 4 个不同项目宿主，然后分离第 1 个使其成为 0 会话空宿主，其余 3 个均为安静 60s 的非空热待机宿主。
+    let mut hosts = Vec::new();
+    let mut tids = Vec::new();
+    let mut rts = Vec::new();
+    for i in 1..=4usize {
+        let proj = workspace_dir.path().join(format!("preacq-proj-{i}"));
+        let sid = format!("preacq-{i}");
+        let conv = insert_fake_local_project_conversation(&service, &fake_exe, &proj, &sid).await;
+        let (rt, _) = service.ensure_runtime(&conv, false).await.unwrap();
+        let host = rt.host.clone().unwrap();
+        backdate_runtime_idle(&rt, 60);
+        tids.push(conv.id);
+        hosts.push(host);
+        rts.push(rt);
+    }
+    // 将第 1 个宿主清空为 0 会话空宿主。
+    {
+        let rt0 = service.runtimes.lock().await.remove(&tids[0]).unwrap();
+        service.acp_pool.detach_session_with_token(
+            &hosts[0],
+            &rt0.native_session_id,
+            Some(rt0.attach_token),
+            true,
+        );
+    }
+    assert!(hosts[0].is_empty());
+
+    // 场景 A：获取第 5 个不同项目宿主 -> 优先同步关闭 0 会话空宿主 hosts[0]，3 个非空宿主全保留，总数 == 4。
+    let proj5 = workspace_dir.path().join("preacq-proj-5");
+    let conv5 =
+        insert_fake_local_project_conversation(&service, &fake_exe, &proj5, "preacq-5").await;
+    let (rt5, _) = service.ensure_runtime(&conv5, false).await.unwrap();
+    let host5 = rt5.host.clone().unwrap();
+    assert!(
+        hosts[0].client.has_exited(),
+        "获取第 5 个宿主前必须优先关闭 0 会话空宿主"
+    );
+    assert!(
+        hosts[1].client.is_live() && hosts[2].client.is_live() && hosts[3].client.is_live(),
+        "已有 0 会话空宿主释放配额后不得动非空宿主"
+    );
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 4);
+
+    // 场景 B：当前 4 个非空宿主设为：
+    // - hosts[1] (proj-2): busy 执行中
+    // - hosts[2] (proj-3): pinned 后台任务
+    // - host5    (proj-5): < 30s 刚激活（仅空闲 5s）
+    // - hosts[3] (proj-4): 空闲安静 75s（唯一可安全解绑关闭的热待机宿主）
+    {
+        let mut saved = service.saved.lock().await;
+        let c_busy = saved.conversations.get_mut(&tids[1]).unwrap();
+        c_busy.active_turn_id = Some("turn-busy-2".into());
+        c_busy.turns =
+            vec![json!({"id": "turn-busy-2", "status": "inProgress", "items": []})].into();
+
+        let c_pin = saved.conversations.get_mut(&tids[2]).unwrap();
+        c_pin.turns = vec![json!({
+            "id": "turn-pin-3",
+            "status": "completed",
+            "items": [{
+                "type": "commandExecution",
+                "backgroundTaskId": "preacq-3/task-1",
+                "backgroundStatus": "unknown"
+            }]
+        })]
+        .into();
+    }
+    backdate_runtime_idle(&rts[1], 80);
+    backdate_runtime_idle(&rts[2], 80);
+    backdate_runtime_idle(&rts[3], 75);
+    backdate_runtime_idle(&rt5, 5);
+
+    let proj6 = workspace_dir.path().join("preacq-proj-6");
+    let conv6 =
+        insert_fake_local_project_conversation(&service, &fake_exe, &proj6, "preacq-6").await;
+    let (rt6, _) = service.ensure_runtime(&conv6, false).await.unwrap();
+    let host6 = rt6.host.clone().unwrap();
+    assert!(
+        hosts[3].client.has_exited(),
+        "无 0 会话空宿主时应精准解绑并关闭唯一满足 >= 30s 且非 busy/非 pinned 的热待机宿主"
+    );
+    assert!(
+        !service.runtimes.lock().await.contains_key(&tids[3]),
+        "被整宿主回收的空闲会话应已同步从 runtimes 摘除"
+    );
+    assert!(
+        hosts[1].client.is_live() && hosts[2].client.is_live() && host5.client.is_live(),
+        "busy / pinned / < 30s 刚激活宿主必须毫发无损"
+    );
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 4);
+
+    // 场景 C：此时 4 个宿主全为受保护（hosts[1] busy、hosts[2] pinned、host5 < 30s、host6 < 30s）：
+    // 获取第 7 个不同项目宿主必须直接放行（0 次 503），总存活宿主变为 5。
+    backdate_runtime_idle(&rt6, 2);
+    let proj7 = workspace_dir.path().join("preacq-proj-7");
+    let conv7 =
+        insert_fake_local_project_conversation(&service, &fake_exe, &proj7, "preacq-7").await;
+    let (rt7, _) = service
+        .ensure_runtime(&conv7, false)
+        .await
+        .expect("现有 4 宿主均受保护时获取新项目宿主绝不可返回 503");
+    assert!(rt7.host.as_ref().unwrap().client.is_live());
+    assert!(host6.client.is_live());
+    assert_eq!(service.acp_pool.snapshot_live_hosts().len(), 5);
+
+    service.acp_pool.shutdown_all(Duration::from_secs(2)).await;
 }

@@ -1190,74 +1190,37 @@ async fn run_process_control(
     }
     .await;
     channel.pending.lock().await.remove(&id);
+    record_slow_control(started, &subtype, response.is_ok());
+    response
+}
+
+pub(super) fn record_slow_control(started: Instant, subtype: &str, ok: bool) {
     let elapsed = started.elapsed();
     if elapsed >= SLOW_CONTROL {
         diagnose_event(
             "claude.control.slow",
-            json!({"subtype":subtype,"ms":elapsed.as_millis() as u64,"ok":response.is_ok()}),
+            json!({"subtype":subtype,"ms":elapsed.as_millis() as u64,"ok":ok}),
         );
     }
-    response
 }
 
 /// 控制请求耗时达到这个值才写诊断日志。
 const SLOW_CONTROL: Duration = Duration::from_secs(1);
 
-/// 回收满足超时且非活跃非本机条件的 Claude 只读辅助进程槽位，并标记其通道失活。
-async fn reclaim_idle_native_reader_slots<T>(
-    service: &Claude,
-    slots: Vec<Arc<Mutex<T>>>,
-    active_instances: &std::collections::HashSet<String>,
-    idle_limit: Duration,
-    mut parts: impl FnMut(
-        &mut T,
-    ) -> (
-        &Option<WslConfig>,
-        Option<Instant>,
-        &mut Option<Arc<Process>>,
-    ),
-) -> usize {
-    let mut reclaimed = 0usize;
-    for slot in slots {
-        let mut state = slot.lock().await;
-        let (config, last_used_at, process_slot) = parts(&mut state);
-        let should_reclaim = process_slot.is_some()
-            && config.as_ref().is_some_and(|cfg| {
-                !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
-            })
-            && last_used_at.is_some_and(|at| at.elapsed() >= idle_limit);
-        if should_reclaim && let Some(process) = process_slot.take() {
-            drop(state);
-            service
-                .graceful_shutdown_process(&process, Duration::from_secs(2))
-                .await;
-            reclaimed += 1;
-        }
-    }
-    reclaimed
-}
-
+/// 本机进程内发现读取器状态及 10 秒发现冷却时间（WSL 发现已收编至 `WslSidecar`，不再持有 WSL 子进程）。
 #[derive(Default)]
 struct DiscoveryState {
     config: Option<WslConfig>,
     process: Option<Arc<Process>>,
     checked: Option<Instant>,
-    last_used_at: Option<Instant>,
 }
 
+/// 本机进程内快通道读取器状态（WSL 快通道已收编至 `WslSidecar`，不再持有 WSL 子进程）。
 #[derive(Default)]
 struct FastReaderState {
     config: Option<WslConfig>,
     process: Option<Arc<Process>>,
-    last_used_at: Option<Instant>,
 }
-
-/// WSL 只读读取器（慢通道 discovery 与快通道 fast）空闲回收阈值与扫描周期：
-/// 连续 15 分钟无请求且该实例无活跃 Claude 会话进程时自动释放，避免空壳读取器永久钉住 WSL 发行版。
-#[cfg_attr(test, allow(dead_code))]
-const NATIVE_READER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-#[cfg(not(test))]
-const NATIVE_READER_RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Claude 存档双层锁（Publish-After-Commit）：
 /// - `write`：`tokio::sync::Mutex<Saved>` 串行化 `change` / `change_lazy` / `flush`，100% 保留原有 `undo` 回滚契约；
@@ -1419,10 +1382,13 @@ pub(super) struct Claude {
     _storage: crate::storage::Database,
     directory: PathBuf,
     pub(crate) deletions: crate::session_deletion::Store,
-    /// 慢通道：专职每 10 秒一次的全量 `discover` 目录扫描，按 WSL 实例隔离。
+    /// 10 秒发现冷却与本机进程内发现读取器状态（WSL 发现已收编至 `WslSidecar`）。
     discovery: Mutex<HashMap<String, Arc<Mutex<DiscoveryState>>>>,
-    /// 快通道：专职单会话 `read_history` / `holders` / `release_holders` / 子代理只读，彻底不受慢通道目录扫描阻塞。
+    /// 本机进程内快通道读取器状态（WSL 快通道已收编至 `WslSidecar`）。
     fast_readers: Mutex<HashMap<String, Arc<Mutex<FastReaderState>>>>,
+    /// 上层 `ingest` 接收 `shared_delta` 增量帧时的有界基线缓存（叶子锁，绝不跨 `.await` 持有）。
+    shared_delta_cache:
+        std::sync::Mutex<HashMap<String, (Value, sdk::TranscriptBaseline, Instant)>>,
     saved: ClaudeSavedSlot,
     processes: Mutex<HashMap<String, Arc<Process>>>,
     /// 按 `Channel::generation` 登记的写端关闭信号与读泵 EOF 句柄（叶子锁，绝不跨 `.await` 持有）。
@@ -1851,6 +1817,7 @@ impl Claude {
             deletions,
             discovery: Mutex::new(HashMap::new()),
             fast_readers: Mutex::new(HashMap::new()),
+            shared_delta_cache: std::sync::Mutex::new(HashMap::new()),
             saved: ClaudeSavedSlot::new(saved),
             processes: Mutex::new(HashMap::new()),
             process_lifecycles: std::sync::Mutex::new(HashMap::new()),
@@ -2017,15 +1984,6 @@ impl Claude {
                     let _ = svc.reclaim_passivation_tick().await;
                 },
             );
-            spawn_periodic_reclaim_loop(
-                self,
-                &runtime,
-                NATIVE_READER_RECLAIM_INTERVAL,
-                |svc| async move {
-                    svc.reclaim_idle_native_readers(NATIVE_READER_IDLE_TTL)
-                        .await;
-                },
-            );
         }
     }
 
@@ -2097,50 +2055,6 @@ impl Claude {
                 let _ = service.probe_models_if_needed(config, "").await;
             }
         });
-    }
-
-    /// 回收长时间空闲的 WSL 只读读取器（慢通道 `discovery` 与快通道 `fast`）：
-    /// 仅当目标为 WSL 实例、连续 `idle_limit` 无访问且该实例下无活跃 Claude 会话连接时释放进程，
-    /// 通过关闭 stdin 让 Python 读取器优雅退出，使闲置的 WSL 发行版能够正常休眠。
-    #[cfg_attr(test, allow(dead_code))]
-    pub(super) async fn reclaim_idle_native_readers(&self, idle_limit: Duration) -> usize {
-        let active_instances: std::collections::HashSet<String> = {
-            let live_ids: Vec<String> = self
-                .processes
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, p)| p.channel.live.load(Ordering::Acquire))
-                .map(|(id, _)| id.clone())
-                .collect();
-            let saved = self.saved.read_snapshot();
-            live_ids
-                .into_iter()
-                .filter_map(|id| saved.get(&id).map(|c| c.config.instance_id()))
-                .collect()
-        };
-        let mut reclaimed = 0usize;
-        let disc_states: Vec<Arc<Mutex<DiscoveryState>>> =
-            self.discovery.lock().await.values().cloned().collect();
-        reclaimed += reclaim_idle_native_reader_slots(
-            self,
-            disc_states,
-            &active_instances,
-            idle_limit,
-            |state| (&state.config, state.last_used_at, &mut state.process),
-        )
-        .await;
-        let fast_states: Vec<Arc<Mutex<FastReaderState>>> =
-            self.fast_readers.lock().await.values().cloned().collect();
-        reclaimed += reclaim_idle_native_reader_slots(
-            self,
-            fast_states,
-            &active_instances,
-            idle_limit,
-            |state| (&state.config, state.last_used_at, &mut state.process),
-        )
-        .await;
-        reclaimed
     }
 
     fn register_process_lifecycle(&self, generation: String, handle: Arc<ProcessLifecycleHandle>) {
@@ -2373,6 +2287,10 @@ impl Claude {
             }
             fast.clear();
         }
+        self.shared_delta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if !to_shutdown.is_empty() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -3464,21 +3382,28 @@ impl Claude {
     }
 
     #[cfg(test)]
+    fn update_test_conversation_title(
+        saved: &mut Saved,
+        id: &str,
+        new_title: &str,
+    ) -> anyhow::Result<()> {
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Claude 会话不存在")?;
+        c.title = new_title.to_owned();
+        c.updated_at = c.updated_at.saturating_add(1_000);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn test_change_lazy_update_title(
         &self,
         id: &str,
         new_title: &str,
     ) -> anyhow::Result<()> {
-        self.change_lazy(|saved| {
-            let c = saved
-                .conversations
-                .get_mut(id)
-                .context("测试 Claude 会话不存在")?;
-            c.title = new_title.to_owned();
-            c.updated_at = c.updated_at.saturating_add(1_000);
-            Ok(())
-        })
-        .await
+        self.change_lazy(|saved| Self::update_test_conversation_title(saved, id, new_title))
+            .await
     }
 
     #[cfg(test)]
@@ -3487,16 +3412,8 @@ impl Claude {
         id: &str,
         new_title: &str,
     ) -> anyhow::Result<()> {
-        self.change(|saved| {
-            let c = saved
-                .conversations
-                .get_mut(id)
-                .context("测试 Claude 会话不存在")?;
-            c.title = new_title.to_owned();
-            c.updated_at = c.updated_at.saturating_add(1_000);
-            Ok(())
-        })
-        .await
+        self.change(|saved| Self::update_test_conversation_title(saved, id, new_title))
+            .await
     }
 
     #[cfg(test)]
@@ -3849,13 +3766,15 @@ impl Claude {
             .clone())
     }
 
-    async fn spawn_native_reader_process(
+    async fn spawn_local_native_reader_process(
         self: &Arc<Self>,
         config: &WslConfig,
-        role: &'static str,
-        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
-        // 停机释放期间禁止再拉起新的 WSL Python 读取进程，防止 release() 清空后复活孤儿进程。
+        anyhow::ensure!(
+            config.is_local(),
+            "WSL Claude 发现与快通道已统一收编至 WslSidecar，禁止启动独立 WSL 读取器进程"
+        );
+        // 停机释放期间禁止再拉起新的读取连接，防止 release() 清空后复活残留句柄。
         let _gate = self
             .lifecycle_gate
             .try_read()
@@ -3870,44 +3789,16 @@ impl Claude {
             discovered: true,
             ..Conversation::default()
         };
-        if config.is_local() {
-            // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。
-            // ARCH-R20：统一按实例运行环境的 `claude_home` 确定发现根目录，测试通过环境夹具隔离，不保留 `#[cfg(test)]` 分叉。
-            let claude_home = crate::preferences::detect(&self.directory, false)
-                .await
-                .into_iter()
-                .find(|env| env.id == "local" && !env.claude_home.is_empty())
-                .map(|env| PathBuf::from(env.claude_home));
-            let (writer, reader) =
-                local::discovery::spawn_local_discovery_in(config.executable.clone(), claude_home)?;
-            return self
-                .launch_io(&probe, writer, reader, None, None, Some(json!({})), false)
-                .await;
-        }
-        // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
-        // 统一经 sdk::write_reader_script 注入 POLLHUP 2.0s 父管道自毁看门狗，并按调用方 wake_policy 门控：
-        // 发现与被动扫描传 RequireRunning 零唤醒；主动新建/目录信任确认传 AllowWake(UserSendOrCreate)。
-        let path = sdk::write_reader_script(&self.directory)?;
-        let linux_path = self
-            .resolve_linux_cwd_with_policy(
-                config,
-                path.to_str().context("Claude 连接端路径编码无效")?,
-                wake_policy,
-            )
-            .await?;
-        let mut command = Self::wsl(config)?;
-        Self::wsl_login_exec(&mut command, "python3");
-        // 通过 `--role` 显式区分慢通道（discovery）与快通道（fast），便于进程观测且保持向后兼容。
-        command.args([
-            "-u",
-            &linux_path,
-            "--cli",
-            &config.executable,
-            "--discover",
-            "--role",
-            role,
-        ]);
-        self.launch(&probe, command, Some(json!({})), wake_policy)
+        // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。
+        // ARCH-R20：统一按实例运行环境的 `claude_home` 确定发现根目录，测试通过环境夹具隔离，不保留 `#[cfg(test)]` 分叉。
+        let claude_home = crate::preferences::detect(&self.directory, false)
+            .await
+            .into_iter()
+            .find(|env| env.id == "local" && !env.claude_home.is_empty())
+            .map(|env| PathBuf::from(env.claude_home));
+        let (writer, reader) =
+            local::discovery::spawn_local_discovery_in(config.executable.clone(), claude_home)?;
+        self.launch_io(&probe, writer, reader, None, None, Some(json!({})), false)
             .await
     }
 }

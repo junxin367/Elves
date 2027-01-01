@@ -19,6 +19,7 @@ import {
   collectImportFallbackChecks,
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
+  collectWslGatewayPolicyViolations,
   countCssImportant,
   countFrontendExportLet,
   countMutUnwrapOrExpect,
@@ -1492,4 +1493,43 @@ test("ARCH-R30 成员别名不误判与派生别名不动点传播：obj.mm 不�
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+test("OPT-046 FF-10 collectWslGatewayPolicyViolations 拦截白名单外裸 wsl.exe、cmd /c wsl 与纯 WSL 裸硬杀", () => {
+  const badBare = stripRustProductionTokens(`
+    fn leak() {
+      let _ = hidden_tokio_command("wsl.exe");
+      let _ = hidden_command("cmd.exe").args(["/c", "wsl.exe", "-l"]);
+    }
+  `);
+  const bareViolations = collectWslGatewayPolicyViolations(badBare, "crates/elves-harness/src/example.rs");
+  assert.equal(bareViolations.length, 2, `应检出 2 处裸 WSL 违规，实得：${bareViolations.join("; ")}`);
+
+  const badPureKill = stripRustProductionTokens(`
+    fn kill_bad(mut child: Child) {
+      let mut c = hidden_tokio_wsl_supervised_command();
+      c.kill_on_drop(true);
+      let _ = child.start_kill();
+    }
+  `);
+  const pureViolations = collectWslGatewayPolicyViolations(badPureKill, "crates/elves-harness/src/wsl_sidecar/client.rs");
+  assert.equal(pureViolations.length, 2, `纯 WSL 模块应检出 kill_on_drop(true) 与 start_kill()，实得：${pureViolations.join("; ")}`);
+
+  const allowedSupervision = collectWslGatewayPolicyViolations(badPureKill, "crates/elves-harness/src/wsl_gateway/supervision.rs");
+  assert.equal(allowedSupervision.length, 0, "wsl_gateway/supervision.rs 受控 Stage 4 兜底不应误报");
+
+  const allowedProcess = collectWslGatewayPolicyViolations(badBare, "crates/elves-core/src/process.rs");
+  assert.equal(allowedProcess.length, 0, "crates/elves-core/src/process.rs 白名单不应误报");
+
+  const badMixedMultiline = stripRustProductionTokens(`
+    fn leak_mixed(mut child: Child, cond: bool) {
+      let mut cmd = hidden_tokio_wsl_supervised_command();
+      cmd.arg("-d").arg("Ubuntu").stdin(Stdio::piped()).kill_on_drop(true);
+      if cond {
+        let _ = child.start_kill();
+      }
+    }
+  `);
+  const mixedViolations = collectWslGatewayPolicyViolations(badMixedMultiline, "crates/elves-harness/src/claude/runtime.rs");
+  assert.equal(mixedViolations.length, 2, `混合 WSL 模块必须拦截跨多行 kill_on_drop(true) 与 if 块内 start_kill()，实得：${mixedViolations.join("; ")}`);
 });

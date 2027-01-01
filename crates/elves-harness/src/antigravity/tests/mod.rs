@@ -4,7 +4,9 @@
 //! 保持同级模块（`deletion`、`runtime_reclaim`、`steering`）既有夹具引用路径不变。
 
 mod helpers;
-pub(super) use helpers::{AUDIT_ACTION_TIMEOUT, audit_fixture, test_conversation};
+pub(super) use helpers::{
+    AUDIT_ACTION_TIMEOUT, audit_fixture, test_conversation, write_fake_node_wrapper,
+};
 
 mod discovery;
 mod elicitation_and_queue;

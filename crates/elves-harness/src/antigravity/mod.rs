@@ -914,7 +914,12 @@ enum CloseRuntimeMode {
     Immediate,
     SessionCloseThenClose,
     SessionCloseThenGraceful(Duration),
-    IdleForMaintenanceOrDeletion { fail_on_session_close_err: bool },
+    /// 供决策 3B 超限热待机宿主整宿主回收使用：完成单会话 `session/close` 与按令牌解绑，
+    /// 不抢先在后台触发 `Draining` 自动关闭，将宿主同步优雅退出交由调用方紧随执行。
+    SessionCloseForHostEviction(Duration),
+    IdleForMaintenanceOrDeletion {
+        fail_on_session_close_err: bool,
+    },
 }
 
 /// 在独立不可取消后台任务中分离或关闭已从 `self.runtimes` 摘除的 `ActiveRuntime`，并持续持有 `OwnedSessionLease`：
@@ -937,7 +942,8 @@ fn spawn_close_runtime_with_lease(
             let result = match mode {
                 CloseRuntimeMode::Immediate => Ok(()),
                 CloseRuntimeMode::SessionCloseThenClose
-                | CloseRuntimeMode::SessionCloseThenGraceful(_) => {
+                | CloseRuntimeMode::SessionCloseThenGraceful(_)
+                | CloseRuntimeMode::SessionCloseForHostEviction(_) => {
                     if still_attached && runtime.client.is_live() {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
@@ -971,10 +977,13 @@ fn spawn_close_runtime_with_lease(
                     Ok(())
                 }
             };
-            // 删除/维护路径紧接着会调用 `close_hosts_for_native_if_idle(..., for_deletion)`，
-            // 此处关闭后台自动 5s 退出，防止抢跑进入 `Closing` 覆盖删除路径的 10s `close_idle_for_deletion`。
-            let auto_close_draining =
-                !matches!(mode, CloseRuntimeMode::IdleForMaintenanceOrDeletion { .. });
+            // 删除/维护与超限热待机整宿主回收路径紧接着会同步关闭已空宿主，
+            // 此处关闭后台自动 5s 退出，防止抢跑进入 `Closing` 干扰调用方同步等待宿主退出。
+            let auto_close_draining = !matches!(
+                mode,
+                CloseRuntimeMode::IdleForMaintenanceOrDeletion { .. }
+                    | CloseRuntimeMode::SessionCloseForHostEviction(_)
+            );
             acp_pool.detach_session_with_token(
                 host,
                 &runtime.native_session_id,
@@ -997,7 +1006,8 @@ fn spawn_close_runtime_with_lease(
                 runtime.client.close().await;
                 Ok(())
             }
-            CloseRuntimeMode::SessionCloseThenGraceful(wait) => {
+            CloseRuntimeMode::SessionCloseThenGraceful(wait)
+            | CloseRuntimeMode::SessionCloseForHostEviction(wait) => {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(5),
                     runtime.client.session_close(&runtime.native_session_id),

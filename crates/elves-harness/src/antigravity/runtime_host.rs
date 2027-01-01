@@ -753,12 +753,25 @@ impl Antigravity {
             if let Some(bundle) = prewarmed_bundle {
                 bundle.client.close().await;
             }
+            // 用户要求（AGY-018）：独立附属分叉宿主不计入常态 Active 宿主预驱逐，
+            // 即使同实例已满 4 个宿主也直接放行，严禁降级或踢掉父会话正在运行的原 Active 宿主。
             Box::pin(
                 self.acp_pool
                     .spawn_isolated_auxiliary_host(|| self.spawn_host_bundle_task(c, &spec, false)),
             )
             .await?
         } else {
+            // 用户要求（2026-12-28 OPT-046 决策 3B）：即将为新不同 HostKey 冷启动宿主且池中无直接可复用的
+            // 同 Key Active 宿主时，若同实例存活宿主数已达常态热待机上限（4），优先同步关闭 0 会话空宿主，
+            // 其次解绑“全部挂载会话均非 busy、非 pinned 且安静满 30s”的最久空闲热待机宿主并关闭；
+            // 若现有宿主全部含 busy / < 30s / pinned 会话，必须直接放行新建，严禁返回 503 阻断并发。
+            if !self.acp_pool.has_reusable_active_host(
+                &spec.key,
+                intent.exclude_native_dirty(),
+                intent.avoid_attached_native(),
+            ) {
+                Box::pin(self.reclaim_standby_hosts_before_acquire(&spec.key, &c.id)).await;
+            }
             Box::pin(self.acp_pool.acquire_or_spawn_for_session(
                 spec.key.clone(),
                 intent.exclude_native_dirty(),

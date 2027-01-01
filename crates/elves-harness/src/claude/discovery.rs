@@ -3,51 +3,222 @@ use std::collections::HashSet;
 use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
+use crate::wsl_sidecar::{LeaseKind, SidecarError, SidecarKey, WslSidecarManager};
+
+/// 标记被动搭便车命中 `Cold`/`Starting`/`Draining` Sidecar 已被静默跳过（供后台轮询无报错短路）。
+#[derive(Debug, Clone)]
+pub(super) struct SidecarColdPassiveSkippedError {
+    pub distro: String,
+}
+
+impl std::fmt::Display for SidecarColdPassiveSkippedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "WSL 发行版 {} Sidecar 非 Ready 态，已跳过被动访问",
+            self.distro
+        )
+    }
+}
+
+impl std::error::Error for SidecarColdPassiveSkippedError {}
+
+/// 将 `WslSidecar` 结构化错误映射为与既有 `control_response` 完全一致的 Claude 控制错误。
+pub(super) fn map_sidecar_claude_error(err: SidecarError) -> anyhow::Error {
+    if let Some(stopped) = err.wsl_stopped_error().cloned() {
+        return anyhow::Error::new(stopped);
+    }
+    match err {
+        SidecarError::WslStopped(stopped) => anyhow::Error::new(stopped),
+        SidecarError::ShuttingDown { reason } => error(
+            503,
+            format!("Claude 控制请求失败：Sidecar 正在关闭（{reason}）"),
+        ),
+        SidecarError::ColdPassiveSkipped { distro } => {
+            let msg = format!("WSL 发行版 {distro} Sidecar 空闲冷态，已跳过被动访问");
+            anyhow::Error::new(SidecarColdPassiveSkippedError { distro })
+                .context(ApiError::new(503, msg))
+        }
+        SidecarError::SlotColdForInFlight { distro } => error(
+            503,
+            format!("Claude 控制请求失败：WSL 发行版 {distro} 原 Sidecar 已退出"),
+        ),
+        SidecarError::PreDispatchDisconnected { reason } => error(
+            503,
+            format!("Claude 控制请求失败：Sidecar 派发前未连接（{reason}）"),
+        ),
+        SidecarError::AfterDispatchDisconnected { reason } => dispatched_unknown(ApiError::new(
+            503,
+            format!("Claude 控制请求已派发，等待回执期间 Sidecar 断开（{reason}）"),
+        ))
+        .into(),
+        SidecarError::Timeout(_) => {
+            dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，回执等待超时")).into()
+        }
+        SidecarError::StdoutLimitExceeded { .. } => {
+            error(503, "Claude 控制请求失败：读取器输出超过大小限制")
+        }
+        SidecarError::Forbidden { message, .. } => {
+            error(403, format!("Claude 控制请求失败：{message}"))
+        }
+        SidecarError::Conflict { message, .. } => {
+            error(409, format!("Claude 控制请求失败：{message}"))
+        }
+        SidecarError::PayloadTooLarge { message, .. } => {
+            error(413, format!("Claude 控制请求失败：{message}"))
+        }
+        SidecarError::InvalidEncoding { message, .. } => {
+            error(422, format!("Claude 控制请求失败：{message}"))
+        }
+        SidecarError::Remote {
+            code,
+            message,
+            not_sent,
+            http_status,
+        } => {
+            let full_message = format!("Claude 控制请求失败：{message}");
+            let status = match code.as_str() {
+                "EBUSY" | "ESTEER_RESTRICTED" | "EUNSUPPORTED" | "EDIALOGCHANGED" | "ESTALE"
+                | "ESESSION" | "EQUESTIONCHANGED" => 409,
+                "EINVAL" | "EIMAGE" => 400,
+                "ENOENT" => 404,
+                _ => http_status.unwrap_or(503),
+            };
+            let mut failure = ApiError::new(status, full_message);
+            if code == "ESTEER_RESTRICTED" {
+                failure = failure.with_error_code("STEER_RESTRICTED");
+            }
+            if not_sent {
+                failure.into()
+            } else {
+                dispatched_unknown(failure).into()
+            }
+        }
+        SidecarError::Io(io_err) => error(
+            503,
+            format!("Claude 控制请求失败：Sidecar 通信异常（{io_err}）"),
+        ),
+    }
+}
+
+/// Claude 快通道只读/控制读取器句柄（OPT-046 阶段 2）：
+/// - 本机 Windows 实例继续使用进程内 Rust 读取器（`Local`）；
+/// - WSL 实例不再启动独立常驻 `claude-shared.py` 子进程，统一转发至单 `(distro, user)` `WslSidecar`。
+pub(super) enum NativeFastReader {
+    Local(Arc<Process>),
+    WslSidecar {
+        key: SidecarKey,
+        cli: String,
+        lease: LeaseKind,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    },
+}
+
+impl NativeFastReader {
+    pub(super) async fn control(
+        &self,
+        request: Value,
+        authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<Value> {
+        match self {
+            Self::Local(process) => process.control(request, authorization).await,
+            Self::WslSidecar {
+                key,
+                cli,
+                lease,
+                wake_policy,
+            } => {
+                if let Some(auth) = authorization {
+                    let permit = auth.prepare_dispatch().await?;
+                    permit.commit(|| Ok(()))?;
+                }
+                let started = Instant::now();
+                let subtype = request["subtype"].as_str().unwrap_or("").to_owned();
+                let response = WslSidecarManager::global()
+                    .claude_read_fast(key, cli, request, *lease, *wake_policy, INITIALIZE_TIMEOUT)
+                    .await
+                    .map_err(map_sidecar_claude_error);
+                record_slow_control(started, &subtype, response.is_ok());
+                response
+            }
+        }
+    }
+}
 
 impl Claude {
-    /// 慢通道读取器：专用于每 10 秒的全量目录发现扫描（`discover_in`）。
-    pub(super) async fn native_discovery_reader(
+    /// 只读查找当前实例已挂载的存活进程内读取器（生产中仅本机实例会写入，单测可用于 mock 注入）。
+    pub(super) async fn cached_discovery_process(
+        &self,
+        config: &WslConfig,
+    ) -> Option<Arc<Process>> {
+        let key = serde_json::to_string(config).ok()?;
+        let state = self.discovery.lock().await.get(&key).cloned()?;
+        let guard = state.lock().await;
+        if guard.config.as_ref() == Some(config) {
+            guard
+                .process
+                .as_ref()
+                .filter(|p| p.channel.live.load(Ordering::Acquire))
+                .cloned()
+        } else {
+            None
+        }
+    }
+
+    async fn reuse_or_spawn_local_reader(
         self: &Arc<Self>,
         config: &WslConfig,
+        slot_config: &mut Option<WslConfig>,
+        slot_process: &mut Option<Arc<Process>>,
+        reset_checked: Option<&mut Option<Instant>>,
     ) -> anyhow::Result<Arc<Process>> {
-        // 配置仅来自服务端检测或已保存会话；按实例缓存读取器，不能复用另一发行版的进程。
-        let state = self.discovery_state(config).await?;
-        let mut state = state.lock().await;
-        if state.config.as_ref() != Some(config) {
-            state.config = Some(config.clone());
-            state.process = None;
-            state.checked = None;
-            state.last_used_at = None;
+        if slot_config.as_ref() != Some(config) {
+            *slot_config = Some(config.clone());
+            *slot_process = None;
+            if let Some(checked) = reset_checked {
+                *checked = None;
+            }
         }
-        if let Some(process) = state
-            .process
+        if let Some(process) = slot_process
             .as_ref()
             .filter(|process| process.channel.live.load(Ordering::Acquire))
             .cloned()
         {
-            state.last_used_at = Some(Instant::now());
             return Ok(process);
         }
-        let process = self
-            .spawn_native_reader_process(
-                config,
-                "discovery",
-                crate::wsl_gateway::WakePolicy::RequireRunning,
-            )
-            .await?;
-        state.process = Some(process.clone());
-        state.last_used_at = Some(Instant::now());
+        let process = self.spawn_local_native_reader_process(config).await?;
+        *slot_process = Some(process.clone());
         Ok(process)
     }
 
-    /// 快通道读取器（默认被动 `RequireRunning` 零唤醒）：专用于单会话 `read_history`、`holders`、
-    /// `release_holders`、子代理与指标回填，与全量 `discover` 目录扫描物理隔离。
-    pub(super) async fn native_fast_reader(
+    /// 本机 Windows 进程内发现读取器（WSL 实例已统一收编至 `WslSidecar::claude_discover`）。
+    async fn native_local_discovery_reader(
         self: &Arc<Self>,
         config: &WslConfig,
     ) -> anyhow::Result<Arc<Process>> {
-        self.native_fast_reader_with_policy(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+        let state = self.discovery_state(config).await?;
+        let mut state = state.lock().await;
+        let DiscoveryState {
+            config: slot_cfg,
+            process: slot_proc,
+            checked,
+        } = &mut *state;
+        self.reuse_or_spawn_local_reader(config, slot_cfg, slot_proc, Some(checked))
             .await
+    }
+
+    /// 快通道读取器（默认 `ActiveForeground` + `RequireRunning`）：专用于单会话 `read_history`、`holders`、
+    /// `release_holders`、子代理与指标回填；WSL 实例经单 `(distro, user)` `WslSidecar` 多路复用。
+    pub(super) async fn native_fast_reader(
+        self: &Arc<Self>,
+        config: &WslConfig,
+    ) -> anyhow::Result<NativeFastReader> {
+        self.native_fast_reader_with_options(
+            config,
+            LeaseKind::ActiveForeground,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
     }
 
     /// 带显式 `WakePolicy` 的快通道读取器：主动新建/目录信任确认传 `AllowWake(UserSendOrCreate)`，
@@ -56,44 +227,55 @@ impl Claude {
         self: &Arc<Self>,
         config: &WslConfig,
         wake_policy: crate::wsl_gateway::WakePolicy,
-    ) -> anyhow::Result<Arc<Process>> {
-        #[cfg(test)]
+    ) -> anyhow::Result<NativeFastReader> {
+        self.native_fast_reader_with_options(config, LeaseKind::ActiveForeground, wake_policy)
+            .await
+    }
+
+    /// 带显式 `LeaseKind` 与 `WakePolicy` 的快通道读取器入口。
+    pub(super) async fn native_fast_reader_with_options(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        lease: LeaseKind,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<NativeFastReader> {
+        crate::instances::validate_instance_env_config(config)?;
         {
-            // 兼容既有单元测试向 discovery_state 注入的 mock 读取进程。
-            if let Ok(disc_state) = self.discovery_state(config).await {
-                let disc = disc_state.lock().await;
-                if disc.config.as_ref() == Some(config)
-                    && let Some(process) = disc
-                        .process
-                        .as_ref()
-                        .filter(|p| p.channel.live.load(Ordering::Acquire))
-                {
-                    return Ok(process.clone());
-                }
+            let _gate = self
+                .lifecycle_gate
+                .try_read()
+                .map_err(|_| error(503, "Claude 服务正在关闭，请稍后重试"))?;
+            if !self.accepting() {
+                return Err(error(503, "Claude 服务正在关闭，请稍后重试"));
             }
         }
-        let state = self.fast_reader_state(config).await?;
-        let mut state = state.lock().await;
-        if state.config.as_ref() != Some(config) {
-            state.config = Some(config.clone());
-            state.process = None;
-            state.last_used_at = None;
+        if let Some(process) = self.cached_discovery_process(config).await {
+            return Ok(NativeFastReader::Local(process));
         }
-        if let Some(process) = state
-            .process
-            .as_ref()
-            .filter(|process| process.channel.live.load(Ordering::Acquire))
-            .cloned()
-        {
-            state.last_used_at = Some(Instant::now());
-            return Ok(process);
+        if config.is_local() {
+            let state = self.fast_reader_state(config).await?;
+            let mut state = state.lock().await;
+            let FastReaderState {
+                config: slot_cfg,
+                process: slot_proc,
+            } = &mut *state;
+            let process = self
+                .reuse_or_spawn_local_reader(config, slot_cfg, slot_proc, None)
+                .await?;
+            return Ok(NativeFastReader::Local(process));
         }
-        let process = self
-            .spawn_native_reader_process(config, "fast", wake_policy)
-            .await?;
-        state.process = Some(process.clone());
-        state.last_used_at = Some(Instant::now());
-        Ok(process)
+        // WSL 实例：零独立子进程；RequireRunning 停机前置拦截，绝不唤醒停机 WSL。
+        if matches!(wake_policy, crate::wsl_gateway::WakePolicy::RequireRunning) {
+            self.check_wsl_wake(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .map_err(anyhow::Error::new)?;
+        }
+        Ok(NativeFastReader::WslSidecar {
+            key: SidecarKey::new(&config.distribution, &config.user),
+            cli: config.executable.clone(),
+            lease,
+            wake_policy,
+        })
     }
 
     pub async fn discover(self: &Arc<Self>, sidebar: &Value) -> anyhow::Result<()> {
@@ -162,8 +344,35 @@ impl Claude {
                 // 用户要求普通列表高频刷新不能反复扫描：同一显式 WSL 最多十秒发现一次，失败也按相同间隔退避。
                 state.checked = Some(Instant::now());
             }
-            let process = service.native_discovery_reader(&config_owned).await?;
-            let result = process.control(json!({"subtype":"discover"}), None).await?;
+            let result = if config_owned.is_local() {
+                let process = service.native_local_discovery_reader(&config_owned).await?;
+                process.control(json!({"subtype":"discover"}), None).await?
+            } else if let Some(process) = service.cached_discovery_process(&config_owned).await {
+                process.control(json!({"subtype":"discover"}), None).await?
+            } else {
+                // 用户要求发现只读：经 WslSidecar 只做文件读取扫描，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
+                // OPT-046（2-b2）：WSL 周期发现统一经 `WslSidecar` 执行，使用 PassivePiggyback + RequireRunning：
+                // Sidecar 空闲处于 Cold 态或 WSL 停机时静默跳过，推进 10s 冷却、绝不冷启 Sidecar 或刷新空闲时钟。
+                let key = SidecarKey::new(&config_owned.distribution, &config_owned.user);
+                match WslSidecarManager::global()
+                    .claude_discover(
+                        &key,
+                        &config_owned.executable,
+                        json!({"subtype": "discover"}),
+                        LeaseKind::PassivePiggyback,
+                        crate::wsl_gateway::WakePolicy::RequireRunning,
+                        INITIALIZE_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(SidecarError::ColdPassiveSkipped { .. })
+                    | Err(SidecarError::WslStopped(_)) => {
+                        return Ok(true);
+                    }
+                    Err(err) => return Err(map_sidecar_claude_error(err)),
+                }
+            };
             let rows = result["sessions"]
                 .as_array()
                 .context("Claude 原生发现返回格式无效")?;

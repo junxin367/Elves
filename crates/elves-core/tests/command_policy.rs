@@ -34,6 +34,56 @@ const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &[
 
 const NODE_HIDDEN_PROCESS_HELPER: &str = "scripts/hidden-process.mjs";
 
+/// OPT-046 FF-10：允许出现 `"wsl.exe"` / `"wsl"` 子进程构造的唯一受审计白名单（其余生产代码一律须经 `wsl_gateway`）。
+const WSL_SUBPROCESS_ALLOWLIST: &[&str] = &[
+    PROCESS_TOOL_FILE,
+    "crates/elves-core/src/desktop_launch/start.rs",
+    "crates/elves-harness/src/open_in/windows.rs",
+    "crates/elves-harness/src/terminal_launch.rs",
+];
+
+const WSL_GATEWAY_DIR_PREFIX: &str = "crates/elves-harness/src/wsl_gateway/";
+const WSL_SUPERVISION_FILE: &str = "crates/elves-harness/src/wsl_gateway/supervision.rs";
+
+/// 纯 WSL 生产模块：除 `wsl_gateway/supervision.rs` 的 Stage 4 兜底外，严禁任何 `kill_on_drop(true)` 或 `.start_kill()`。
+fn is_pure_wsl_production_module(rel: &str) -> bool {
+    rel.starts_with(WSL_GATEWAY_DIR_PREFIX)
+        || rel.starts_with("crates/elves-harness/src/wsl_sidecar/")
+        || matches!(
+            rel,
+            "crates/elves-harness/src/wsl_worker.rs"
+                | "crates/elves-harness/src/wsl_python.rs"
+                | "crates/elves-harness/src/extension_store/transport.rs"
+                | "crates/elves-harness/src/skills/transport.rs"
+                | "crates/elves-harness/src/mcp/transport.rs"
+        )
+}
+
+/// 混合（本机 + WSL）生产模块：同一函数体内若出现 WSL 命令构造，严禁同时出现 `.kill_on_drop(true)` 或裸 `.start_kill()`。
+fn is_mixed_wsl_production_module(rel: &str) -> bool {
+    rel.starts_with("crates/elves-harness/src/claude")
+        || rel.starts_with("crates/elves-harness/src/antigravity/")
+        || rel.starts_with("crates/elves-harness/src/isolated_inference/")
+        || rel == "crates/elves-harness/src/preferences.rs"
+}
+
+fn is_rust_production_file_for_wsl_policy(rel: &str) -> bool {
+    if !rel.ends_with(".rs") {
+        return false;
+    }
+    if !(rel.starts_with("crates/") || rel.starts_with("apps/")) {
+        return false;
+    }
+    if !rel.contains("/src/") {
+        return false;
+    }
+    if rel.contains("/tests/") {
+        return false;
+    }
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    !matches!(base, "tests.rs" | "test_support.rs") && !base.ends_with("_tests.rs")
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -75,15 +125,14 @@ fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// 剥离 Rust 注释、字符串字面量与字符字面量，保留换行以便输出准确行号。
-fn strip_rust_comments_and_strings(source: &str) -> String {
+/// 剥离 Rust 注释，按 `strip_strings` 控制是否同时剥离字符串与字符字面量，始终保留换行以输出准确行号。
+fn strip_rust_comments(source: &str, strip_strings: bool) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0;
 
     while i < len {
-        // 行注释 // ...
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
             while i < len && bytes[i] != b'\n' {
@@ -91,7 +140,6 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
             }
             continue;
         }
-        // 可嵌套块注释 /* ... */
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             let mut depth = 1usize;
             i += 2;
@@ -113,7 +161,6 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
             continue;
         }
 
-        // 原始字符串 r"..." / r#"..."# / br#"..."# / cr#"..."#
         let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
         if !prev_is_ident {
             let raw_start = if bytes[i] == b'r' {
@@ -130,9 +177,19 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
                     j += 1;
                 }
                 if j < len && bytes[j] == b'"' {
+                    if strip_strings {
+                        out.push(' ');
+                    } else {
+                        out.push_str(&source[i..=j]);
+                    }
                     i = j + 1;
-                    out.push(' ');
                     while i < len {
+                        let ch = source[i..].chars().next().unwrap();
+                        if !strip_strings {
+                            out.push(ch);
+                        } else if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
                         if bytes[i] == b'"' {
                             let mut matched = 0usize;
                             while matched < hashes
@@ -142,21 +199,20 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
                                 matched += 1;
                             }
                             if matched == hashes {
+                                if !strip_strings {
+                                    out.push_str(&source[i + 1..i + 1 + hashes]);
+                                }
                                 i += 1 + hashes;
                                 break;
                             }
                         }
-                        if bytes[i] == b'\n' {
-                            out.push('\n');
-                        }
-                        i += 1;
+                        i += ch.len_utf8();
                     }
                     continue;
                 }
             }
         }
 
-        // 普通/字节/C 字符串 "..." / b"..." / c"..."
         let normal_str_start = if bytes[i] == b'"' {
             Some(i + 1)
         } else if !prev_is_ident
@@ -169,60 +225,74 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
             None
         };
         if let Some(start) = normal_str_start {
+            if strip_strings {
+                out.push(' ');
+            } else {
+                out.push_str(&source[i..start]);
+            }
             i = start;
-            out.push(' ');
             while i < len {
-                if bytes[i] == b'\\' {
-                    if i + 1 < len {
-                        if bytes[i + 1] == b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_ch = source[i + 1..].chars().next().unwrap();
+                    if strip_strings {
+                        if next_ch == '\n' {
                             out.push('\n');
                         }
-                        i += 2;
-                        continue;
+                    } else {
+                        out.push('\\');
+                        out.push(next_ch);
                     }
-                } else if bytes[i] == b'"' {
-                    i += 1;
+                    i += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                let ch = source[i..].chars().next().unwrap();
+                if strip_strings {
+                    if ch == '\n' {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+                if ch == '"' {
                     break;
                 }
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
             }
             continue;
         }
 
-        // 字符字面量 'x' / '\n' / '"' / b'"'（避免误吞生命周期 'a / 'static）
-        let char_quote_pos = if bytes[i] == b'\'' {
-            Some(i)
-        } else if !prev_is_ident && i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(quote) = char_quote_pos {
-            if quote + 1 < len && bytes[quote + 1] == b'\\' {
-                let mut j = quote + 2;
-                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                    if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
-                    } else {
-                        j += 1;
+        if strip_strings {
+            let char_quote_pos = if bytes[i] == b'\'' {
+                Some(i)
+            } else if !prev_is_ident && i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(quote) = char_quote_pos {
+                if quote + 1 < len && bytes[quote + 1] == b'\\' {
+                    let mut j = quote + 2;
+                    while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' && j + 1 < len {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
                     }
-                }
-                if j < len && bytes[j] == b'\'' {
-                    out.push(' ');
-                    i = j + 1;
-                    continue;
-                }
-            } else if quote + 1 < len && bytes[quote + 1] != b'\n' {
-                let rest = &source[quote + 1..];
-                if let Some(ch) = rest.chars().next() {
-                    let next_idx = quote + 1 + ch.len_utf8();
-                    if next_idx < len && bytes[next_idx] == b'\'' {
+                    if j < len && bytes[j] == b'\'' {
                         out.push(' ');
-                        i = next_idx + 1;
+                        i = j + 1;
                         continue;
+                    }
+                } else if quote + 1 < len && bytes[quote + 1] != b'\n' {
+                    let rest = &source[quote + 1..];
+                    if let Some(ch) = rest.chars().next() {
+                        let next_idx = quote + 1 + ch.len_utf8();
+                        if next_idx < len && bytes[next_idx] == b'\'' {
+                            out.push(' ');
+                            i = next_idx + 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -234,6 +304,16 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
     }
 
     out
+}
+
+/// 剥离 Rust 注释、字符串字面量与字符字面量，保留换行以便输出准确行号。
+fn strip_rust_comments_and_strings(source: &str) -> String {
+    strip_rust_comments(source, true)
+}
+
+/// 剥离 Rust 注释但完整保留字符串字面量与换行，供 FF-10 扫描子进程构造中的 `"wsl.exe"` / `"wsl"` 参数。
+fn strip_rust_comments_keep_strings(source: &str) -> String {
+    strip_rust_comments(source, false)
 }
 
 /// 折叠 `::` 和 `.` 周围空白，防止通过格式化换行/空格绕过关键字扫描。
@@ -891,8 +971,7 @@ fn strip_ps_line_comment(line: &str) -> String {
     out
 }
 
-#[test]
-fn workspace_rust_code_uses_unified_command_utility_without_bypass() {
+fn collect_workspace_rust_sources() -> Vec<(String, String)> {
     let root = repo_root();
     let mut rust_files = Vec::new();
     for top in ["crates", "apps"] {
@@ -903,12 +982,21 @@ fn workspace_rust_code_uses_unified_command_utility_without_bypass() {
         !rust_files.is_empty(),
         "应扫描到 workspace 内的 Rust 源码文件"
     );
+    rust_files
+        .into_iter()
+        .map(|path| {
+            let rel = rel_posix(&root, &path);
+            let source =
+                fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
+            (rel, source)
+        })
+        .collect()
+}
 
+#[test]
+fn workspace_rust_code_uses_unified_command_utility_without_bypass() {
     let mut violations = Vec::new();
-    for path in rust_files {
-        let rel = rel_posix(&root, &path);
-        let source =
-            fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
+    for (rel, source) in collect_workspace_rust_sources() {
         violations.extend(check_rust_source(&rel, &source));
         if rel == PROCESS_TOOL_FILE {
             violations.extend(check_process_tool_create_process_invariants(&rel, &source));
@@ -1156,5 +1244,266 @@ fn process_tool_create_process_reverse_audit_enforces_hidden_handle_list_invaria
     assert!(
         found.iter().any(|item| item.contains("ProcessJob")),
         "hidden_tokio_wsl_supervised_command 绑定 ProcessJob 时必须拦截: {found:?}"
+    );
+}
+
+fn is_bare_wsl_program_literal(literal: &str) -> bool {
+    let lower = literal.trim().to_ascii_lowercase();
+    lower == "wsl"
+        || lower == "wsl.exe"
+        || lower.ends_with("\\wsl.exe")
+        || lower.ends_with("/wsl.exe")
+        || lower.ends_with("\\wsl")
+        || lower.ends_with("/wsl")
+}
+
+/// 扫描生产源码中的 `FF-10` 违规：
+/// 1. 白名单外对进程构造器传入 `"wsl.exe"` / `"wsl"`，或经 `cmd.exe`/`powershell` 绕道调用 `wsl`；
+/// 2. 纯 WSL 生产模块出现 `kill_on_drop(true)` 或 `.start_kill()`（除 `wsl_gateway/supervision.rs`）；
+/// 3. 混合 WSL 生产模块在同一函数体内构造 WSL 命令（非 `is_local()` 分支）时调用 `.kill_on_drop(true)` 或裸 `.start_kill()`。
+fn check_wsl_gateway_policy_in_source(rel: &str, source: &str) -> Vec<String> {
+    if !is_rust_production_file_for_wsl_policy(rel) {
+        return Vec::new();
+    }
+    let no_comments = strip_rust_comments_keep_strings(source);
+    let prod_with_strings = strip_cfg_test_items(&no_comments);
+    let mut violations = Vec::new();
+
+    let in_spawn_allowlist =
+        WSL_SUBPROCESS_ALLOWLIST.contains(&rel) || rel.starts_with(WSL_GATEWAY_DIR_PREFIX);
+
+    if !in_spawn_allowlist {
+        let mut prev = String::new();
+        for (idx, line) in prod_with_strings.lines().enumerate() {
+            let line_no = idx + 1;
+            let norm = normalize_line_tokens(line);
+            let joined = if prev.is_empty() {
+                norm.clone()
+            } else {
+                normalize_line_tokens(&format!("{prev} {norm}"))
+            };
+            for ctor in [
+                "hidden_command(",
+                "hidden_tokio_command(",
+                "visible_interactive_command(",
+                "Command::new(",
+                "CommandBuilder::new(",
+            ] {
+                let mut search_from = 0usize;
+                while let Some(pos) = joined[search_from..].find(ctor) {
+                    let abs = search_from + pos + ctor.len();
+                    let rest = joined[abs..].trim_start();
+                    if let Some(after_quote) = rest.strip_prefix('"')
+                        && let Some(end_q) = after_quote.find('"')
+                    {
+                        let prog = &after_quote[..end_q];
+                        if is_bare_wsl_program_literal(prog) {
+                            violations.push(format!(
+                                "{rel}:{line_no}: FF-10 禁止白名单外直接构造 WSL 子进程 ({ctor}\"{prog}\")，请统一经 wsl_gateway / wsl_sidecar"
+                            ));
+                        }
+                    }
+                    search_from = abs;
+                }
+            }
+            // 拦截通过 cmd /c wsl 或 powershell 间接地绕过门禁调 WSL
+            let lower = joined.to_ascii_lowercase();
+            let spawns_shell = lower.contains("\"cmd\"")
+                || lower.contains("\"cmd.exe\"")
+                || lower.contains("\"powershell\"")
+                || lower.contains("\"powershell.exe\"");
+            if spawns_shell
+                && (lower.contains("\"wsl\"")
+                    || lower.contains("\"wsl.exe\"")
+                    || lower.contains(" wsl.exe")
+                    || lower.contains(" wsl "))
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: FF-10 禁止经 cmd/powershell 绕过 wsl_gateway 间接调用 WSL"
+                ));
+            }
+            prev = norm;
+        }
+    }
+
+    // 规则 2：WSL 桥接模块禁裸 kill_on_drop(true) 与零等待 start_kill()
+    let stripped = strip_rust_comments_and_strings(source);
+    let prod_stripped = strip_cfg_test_items(&stripped);
+    if is_pure_wsl_production_module(rel) && rel != WSL_SUPERVISION_FILE {
+        for (idx, line) in prod_stripped.lines().enumerate() {
+            let line_no = idx + 1;
+            let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+            if compact.contains(".kill_on_drop(true)") {
+                violations.push(format!(
+                    "{rel}:{line_no}: FF-10 纯 WSL 模块禁止对受管子进程设置 kill_on_drop(true)"
+                ));
+            }
+            if compact.contains(".start_kill()") {
+                violations.push(format!(
+                    "{rel}:{line_no}: FF-10 纯 WSL 模块禁止直接调用 .start_kill()，必须经 SupervisedWslChild 4 阶段优雅关闭"
+                ));
+            }
+        }
+    } else if is_mixed_wsl_production_module(rel) {
+        // 混合模块按函数/代码块粒度检查：若某行在构造/操作 WSL 命令链上出现 .kill_on_drop(true) 直接拦截；
+        // 且除受审计的多阶段 WSL 关闭文件（wsl_lifecycle.rs、acp.rs）外，若同一函数包含 WSL 受管构造并调用 .start_kill() 直接拦截。
+        let audited_staged_wsl_close = matches!(
+            rel,
+            "crates/elves-harness/src/antigravity/wsl_lifecycle.rs"
+                | "crates/elves-harness/src/antigravity/acp.rs"
+        );
+        // 使用最多 12 行的滚动函数内窗口（遇函数定义头重置），避免多行链式调用或 if { child.start_kill(); } 逃逸。
+        let mut window: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for (idx, line) in prod_stripped.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("fn ")
+                || trimmed.starts_with("async fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub async fn ")
+                || trimmed.starts_with("pub(crate) fn ")
+                || trimmed.starts_with("pub(crate) async fn ")
+                || trimmed.starts_with("pub(super) fn ")
+                || trimmed.starts_with("pub(super) async fn ")
+            {
+                window.clear();
+            }
+            let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+            window.push_back(compact.clone());
+            while window.len() > 12 {
+                window.pop_front();
+            }
+            let joined: String = window.iter().cloned().collect();
+            if joined.contains("hidden_tokio_wsl_supervised_command")
+                && compact.contains(".kill_on_drop(true)")
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: FF-10 禁止对 hidden_tokio_wsl_supervised_command 覆盖设置 kill_on_drop(true)"
+                ));
+            }
+            if !audited_staged_wsl_close
+                && compact.contains(".start_kill()")
+                && (joined.contains("SupervisedWslChild")
+                    || joined.contains("hidden_tokio_wsl_supervised_command")
+                    || joined.contains("resolve_wsl_executable"))
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: FF-10 禁止对 WSL 桥接子进程直接调用 .start_kill()，必须走 SupervisedWslChild 4 阶段优雅关闭"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn workspace_rust_code_enforces_wsl_gateway_single_entry_and_no_raw_wsl_kill() {
+    let mut violations = Vec::new();
+    for (rel, source) in collect_workspace_rust_sources() {
+        violations.extend(check_wsl_gateway_policy_in_source(&rel, &source));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "FF-10 静态门禁发现绕过 wsl_gateway 或裸硬杀 WSL 子进程的违规项（共 {} 处）：\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn wsl_gateway_policy_scanner_detects_bare_wsl_and_raw_kill_bypasses() {
+    // 1. 白名单外裸 "wsl.exe" / "wsl" 与 cmd /c wsl 必拦截
+    let bare_wsl = r#"
+        fn bad() {
+            let _ = elves_core::process::hidden_tokio_command("wsl.exe");
+            let _ = elves_core::process::hidden_command("wsl");
+            let _ = elves_core::process::hidden_command("cmd.exe").args(["/c", "wsl.exe", "-l"]);
+        }
+    "#;
+    let found =
+        check_wsl_gateway_policy_in_source("crates/elves-harness/src/some_feature.rs", bare_wsl);
+    assert!(
+        found.iter().any(|v| v.contains("wsl.exe")),
+        "应拦截白名单外裸 wsl.exe: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains("\"wsl\"")),
+        "应拦截白名单外裸 wsl: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains("cmd/powershell")),
+        "应拦截 cmd /c wsl.exe 绕过: {found:?}"
+    );
+
+    // 2. 纯 WSL 模块内 kill_on_drop(true) 与 .start_kill() 必拦截
+    let bad_pure_wsl = r#"
+        fn leak(mut child: tokio::process::Child) {
+            let mut cmd = hidden_tokio_wsl_supervised_command();
+            cmd.kill_on_drop(true);
+            let _ = child.start_kill();
+        }
+    "#;
+    let found = check_wsl_gateway_policy_in_source(
+        "crates/elves-harness/src/wsl_sidecar/client.rs",
+        bad_pure_wsl,
+    );
+    assert!(
+        found.iter().any(|v| v.contains("kill_on_drop(true)")),
+        "纯 WSL 模块应拦截 kill_on_drop(true): {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains(".start_kill()")),
+        "纯 WSL 模块应拦截 .start_kill(): {found:?}"
+    );
+
+    // 2b. 混合 WSL 模块内多行链式 kill_on_drop(true) 与 if 块内 .start_kill() 也必拦截（防 R-12 / D-14 逃逸）
+    let bad_mixed_multiline = r#"
+        fn bad_mixed(mut child: tokio::process::Child, cond: bool) {
+            let mut cmd = hidden_tokio_wsl_supervised_command();
+            cmd.arg("-d")
+                .arg("Ubuntu")
+                .stdin(Stdio::piped())
+                .kill_on_drop(true);
+            if cond {
+                let _ = child.start_kill();
+            }
+        }
+    "#;
+    let mixed_found = check_wsl_gateway_policy_in_source(
+        "crates/elves-harness/src/claude/runtime.rs",
+        bad_mixed_multiline,
+    );
+    assert!(
+        mixed_found.iter().any(|v| v.contains("kill_on_drop(true)")),
+        "混合 WSL 模块多行链式 kill_on_drop(true) 必须拦截: {mixed_found:?}"
+    );
+    assert!(
+        mixed_found.iter().any(|v| v.contains(".start_kill()")),
+        "混合 WSL 模块 if 块内 .start_kill() 必须拦截: {mixed_found:?}"
+    );
+
+    // 3. 白名单文件与 #[cfg(test)] 不误报
+    assert!(
+        check_wsl_gateway_policy_in_source(
+            "crates/elves-harness/src/wsl_gateway/supervision.rs",
+            bad_pure_wsl,
+        )
+        .is_empty(),
+        "wsl_gateway/supervision.rs 受控 Stage 4 兜底不应误报"
+    );
+    let test_only = r#"
+        #[cfg(test)]
+        mod tests {
+            fn ok() {
+                let _ = hidden_tokio_command("wsl.exe");
+            }
+        }
+    "#;
+    assert!(
+        check_wsl_gateway_policy_in_source("crates/elves-harness/src/some_feature.rs", test_only)
+            .is_empty(),
+        "#[cfg(test)] 模块不应触发生产门禁误报"
     );
 }

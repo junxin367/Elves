@@ -857,11 +857,8 @@ async fn release_external_holders_stops_only_foreign_processes_for_every_device_
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["subtype"], "release_holders");
         assert_eq!(calls[0]["native_id"], c.native_id);
-        // 读取器用这两个脚本路径识别并跳过 Elves 自己的进程。
-        assert_eq!(
-            calls[0]["own"],
-            json!(["/fixture/claude-sdk-host.py", "/fixture/claude-shared.py"])
-        );
+        // 读取器用本程序宿主脚本路径识别并跳过 Elves 自己的宿主进程（独立 claude-shared.py 进程已收编至 WslSidecar 并物理删除）。
+        assert_eq!(calls[0]["own"], json!(["/fixture/claude-sdk-host.py"]));
     }
     assert_eq!(
         *service.test_holders.lock().unwrap(),
@@ -997,7 +994,6 @@ async fn discovery_fixture_response(
         WslConfig::default().instance_id(),
         sdk::Scripts {
             host: "/fixture/claude-sdk-host.py".into(),
-            reader: "/fixture/claude-shared.py".into(),
         },
     );
     spawn_duplex_request_handler(channel, output, Some(calls.clone()), move |request| {
@@ -5666,7 +5662,7 @@ async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
 }
 
 #[tokio::test]
-async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim_closes_readers() {
+async fn stopped_wsl_and_cold_sidecar_skip_claude_passive_discovery_and_sidebar_holders() {
     let (_dir, service, _) = fixture();
     service.test_skip_holders.store(false, Ordering::Relaxed);
     *service.test_running_wsl.lock().unwrap() = Some(Vec::new());
@@ -5678,6 +5674,7 @@ async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim
     };
     let sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
 
+    // 1) 已停止 WSL：跳过 Claude 发现与侧栏占用查询，不启动任何独立读取器。
     service
         .discover_in(&wsl_cfg, &sidebar)
         .await
@@ -5685,7 +5682,7 @@ async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim
     let disc_slot = service.discovery_state(&wsl_cfg).await.unwrap();
     assert!(
         disc_slot.lock().await.process.is_none(),
-        "已停止 WSL 跳过发现后不得启动常驻 claude-shared.py 慢通道"
+        "已停止 WSL 跳过发现后不得启动独立读取器"
     );
 
     let native_id = "38515c78-cbe6-4961-b5b0-6ee76e81876c".to_owned();
@@ -5697,58 +5694,43 @@ async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim
     let fast_slot = service.fast_reader_state(&wsl_cfg).await.unwrap();
     assert!(
         fast_slot.lock().await.process.is_none(),
-        "已停止 WSL 侧栏占用短路后不得启动常驻 claude-shared.py 快通道"
+        "WSL 侧栏占用收编至 WslSidecar 后不得再创建独立 fast_readers 进程"
     );
 
-    // 验证空闲回收会释放长时间未使用的 WSL 慢/快读取器并置 live=false。
-    let (writer_a, _rx_a) = mpsc::channel(1);
-    let (writer_b, _rx_b) = mpsc::channel(1);
-    let proc_disc = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer: writer_a,
-        channel: Arc::new(Channel {
-            live: AtomicBool::new(true),
-            generation: "test-disc".into(),
-            pending: Mutex::new(HashMap::new()),
-        }),
-        shared: true,
-        initialization: json!({}),
-        stateless_reader: true,
-        catalog_epoch: 0,
-    });
-    let proc_fast = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer: writer_b,
-        channel: Arc::new(Channel {
-            live: AtomicBool::new(true),
-            generation: "test-fast".into(),
-            pending: Mutex::new(HashMap::new()),
-        }),
-        shared: true,
-        initialization: json!({}),
-        stateless_reader: true,
-        catalog_epoch: 0,
-    });
-    {
-        let mut s = disc_slot.lock().await;
-        s.config = Some(wsl_cfg.clone());
-        s.process = Some(proc_disc.clone());
-        s.last_used_at = Some(Instant::now() - Duration::from_secs(20 * 60));
-    }
-    {
-        let mut s = fast_slot.lock().await;
-        s.config = Some(wsl_cfg.clone());
-        s.process = Some(proc_fast.clone());
-        s.last_used_at = Some(Instant::now() - Duration::from_secs(20 * 60));
-    }
-    let reclaimed = service
-        .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
-        .await;
-    assert_eq!(reclaimed, 2);
-    assert!(!proc_disc.channel.live.load(Ordering::Acquire));
-    assert!(!proc_fast.channel.live.load(Ordering::Acquire));
-    assert!(disc_slot.lock().await.process.is_none());
-    assert!(fast_slot.lock().await.process.is_none());
+    // 2) 运行态 WSL 但 Sidecar 处于 Cold 态：PassivePiggyback 必须静默跳过、推进冷却且不冷启 Sidecar。
+    let running_distro = "opt046-2b2-running-cold";
+    let _running_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(running_distro, true);
+    *service.test_running_wsl.lock().unwrap() = Some(vec![running_distro.into()]);
+    let running_cfg = WslConfig {
+        distribution: running_distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    let first_checked = service
+        .discover_in_checked(&running_cfg, &sidebar)
+        .await
+        .expect("Running WSL + Cold Sidecar 下 PassivePiggyback 发现必须静默跳过不报错");
+    assert!(first_checked, "首次被动发现应推进冷却并正常返回 Ok(true)");
+    let second_checked = service
+        .discover_in_checked(&running_cfg, &sidebar)
+        .await
+        .expect("10s 冷却内二次发现应命中冷却跳过");
+    assert!(!second_checked, "10s 冷却内二次发现应返回 Ok(false)");
+    let sidecar_key =
+        crate::wsl_sidecar::SidecarKey::new(&running_cfg.distribution, &running_cfg.user);
+    assert_eq!(
+        crate::wsl_sidecar::WslSidecarManager::global()
+            .state_of(&sidecar_key)
+            .await,
+        crate::wsl_sidecar::SidecarState::Cold,
+        "PassivePiggyback 绝不得冷启 Sidecar"
+    );
+    let writers_cold = service
+        .external_writers_for_sidebar(&running_cfg, &[native_id.clone()])
+        .await
+        .expect("Sidecar 处于 Cold 态时侧栏被动占用查询应静默返回未占用");
+    assert_eq!(writers_cold.get(&native_id), Some(&false));
 }
 
 #[tokio::test]
@@ -7092,7 +7074,12 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
             ))
         }
 
-        async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<sdk::Io> {
+        async fn spawn_reader(
+            &self,
+            _native_id: &str,
+            _last_offset: u64,
+            _last_inode: u64,
+        ) -> anyhow::Result<sdk::ReaderTransport> {
             let reader_rx = self
                 .reader_rx
                 .lock()
@@ -7100,11 +7087,11 @@ async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_mo
                 .take()
                 .expect("读取器帧接收端只消费一次");
             let _native_id = self.native_id.clone();
-            Ok(spawn_mock_json_duplex(
+            Ok(sdk::ReaderTransport::Pipe(spawn_mock_json_duplex(
                 reader_rx,
                 None,
                 Some(self.initial_snapshot.clone()),
-            ))
+            )))
         }
     }
 
@@ -7887,12 +7874,17 @@ impl sdk::Backend for SteeringChainBackend {
         ))
     }
 
-    async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<sdk::Io> {
+    async fn spawn_reader(
+        &self,
+        _native_id: &str,
+        _last_offset: u64,
+        _last_inode: u64,
+    ) -> anyhow::Result<sdk::ReaderTransport> {
         let state = self.state.clone();
         let backend_native = self.native_id.clone();
         let (push_tx, push_rx) = mpsc::unbounded_channel::<Value>();
         state.lock().unwrap().reader_push_tx = Some(push_tx);
-        Ok(spawn_steering_io_loop(
+        Ok(sdk::ReaderTransport::Pipe(spawn_steering_io_loop(
             Vec::new(),
             None,
             None,
@@ -7965,7 +7957,7 @@ impl sdk::Backend for SteeringChainBackend {
                 }
                 out
             },
-        ))
+        )))
     }
 }
 
@@ -10704,7 +10696,12 @@ impl sdk::Backend for Opt046CountingBackend {
         })
     }
 
-    async fn spawn_reader(&self, native_id: &str) -> anyhow::Result<sdk::Io> {
+    async fn spawn_reader(
+        &self,
+        native_id: &str,
+        _last_offset: u64,
+        _last_inode: u64,
+    ) -> anyhow::Result<sdk::ReaderTransport> {
         self.spawn_reader_calls
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let (peer_to_reader, mut reader_in) = tokio::io::duplex(64 * 1024);
@@ -10743,12 +10740,12 @@ impl sdk::Backend for Opt046CountingBackend {
                 line.clear();
             }
         });
-        Ok(sdk::Io {
+        Ok(sdk::ReaderTransport::Pipe(sdk::Io {
             writer: Box::new(peer_to_reader),
             reader: Box::new(reader_to_peer),
             stderr: None,
             guard: Box::new(()),
-        })
+        }))
     }
 }
 
@@ -11148,39 +11145,13 @@ async fn opt046_1b3_1b4_passivation_drains_tail_retired_usage_settles_compaction
 }
 
 #[tokio::test]
-async fn opt046_1b5_release_clears_processes_and_terminal_release_unblocks_reader_reclaim() {
+async fn opt046_1b5_release_clears_processes_and_terminal_release_passivates_session() {
     let (_directory, service, c, _calls) = shared_discovery_fixture(Some(
         json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"}),
     ))
     .await;
-    let wsl_cfg = c.config.clone();
     let _idle =
         scripted_process(&service, &c.id, json!({"shared_shutdown":{"stopped":true}})).await;
-
-    // 保持 discovery_fixture 假进程响应 holders，把其 last_used_at 设为 20 分钟前，并另置超龄 fast 读取器。
-    let aged = Instant::now() - Duration::from_secs(20 * 60);
-    service
-        .discovery_state(&wsl_cfg)
-        .await
-        .unwrap()
-        .lock()
-        .await
-        .last_used_at = Some(aged);
-    let fast_slot = service.fast_reader_state(&wsl_cfg).await.unwrap();
-    {
-        let mut slot = fast_slot.lock().await;
-        slot.config = Some(wsl_cfg.clone());
-        slot.process = Some(mock_passive_process("fast-old"));
-        slot.last_used_at = Some(aged);
-    }
-
-    // 释放终端前，活跃会话连接反向阻止实例级读取器回收。
-    assert_eq!(
-        service
-            .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
-            .await,
-        0
-    );
 
     service.test_holders.lock().unwrap().clear();
     service.release_for_terminal(&c.id).await.unwrap();
@@ -11188,12 +11159,10 @@ async fn opt046_1b5_release_clears_processes_and_terminal_release_unblocks_reade
         !service.processes.lock().await.contains_key(&c.id),
         "A1-6：release_for_terminal 成功后必须从 self.processes 摘除会话"
     );
-    let reclaimed = service
-        .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
-        .await;
     assert_eq!(
-        reclaimed, 2,
-        "A1-6：release_for_terminal 摘除会话后必须解除实例级 15m 读取器回收的反向锁死"
+        service.actor_state(&c.id),
+        reclaim::ClaudeActorState::Passivated,
+        "A1-6：release_for_terminal 成功后会话必须回落 Passivated"
     );
 
     // release() 必须清空 self.processes 并置进程失活。
@@ -11712,14 +11681,6 @@ async fn opt046_r2_must2_claude_active_send_and_create_allow_wake_and_passive_st
         executable: "/usr/local/bin/claude".into(),
     };
     c.linux_cwd = "/home/elves-test/proj".into();
-    let script_path = sdk::write_reader_script(&service.directory).unwrap();
-    service.wsl_paths.lock().await.insert(
-        (
-            c.config.instance_id(),
-            script_path.to_string_lossy().into_owned(),
-        ),
-        "/tmp/elves_reader.py".into(),
-    );
 
     let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
     let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
@@ -11733,11 +11694,11 @@ async fn opt046_r2_must2_claude_active_send_and_create_allow_wake_and_passive_st
             .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>())
     );
     let err_reader_ro = match service
-        .spawn_native_reader_process(&c.config, "fast", WakePolicy::RequireRunning)
+        .native_fast_reader_with_policy(&c.config, WakePolicy::RequireRunning)
         .await
     {
         Err(err) => err,
-        Ok(_) => panic!("被动 spawn_native_reader_process 停机时不得成功启动"),
+        Ok(_) => panic!("被动 native_fast_reader_with_policy 停机时不得放行"),
     };
     assert!(
         err_reader_ro
@@ -11768,21 +11729,28 @@ async fn opt046_r2_must2_claude_active_send_and_create_allow_wake_and_passive_st
             "主动 probe_sdk_catalog 不得返回 WslStoppedError：{err:#}"
         );
     }
-    if let Err(err) = service
-        .spawn_native_reader_process(&c.config, "fast", active)
+    let active_reader = service
+        .native_fast_reader_with_policy(&c.config, active)
+        .await
+        .expect("主动 native_fast_reader_with_policy 应返回 WslSidecar 句柄而非 WslStoppedError");
+    if let Err(err) = active_reader
+        .control(
+            json!({"subtype": "holders", "native_id": c.native_id, "own": []}),
+            None,
+        )
         .await
     {
         assert!(
             !err.chain()
                 .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>()),
-            "主动 spawn_native_reader_process 不得返回 WslStoppedError：{err:#}"
+            "主动 WslSidecar 快通道不得返回 WslStoppedError：{err:#}"
         );
     }
     assert_eq!(
         crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro),
         b1
     );
-    assert!(crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro) >= w0 + 2);
+    assert!(crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro) >= w0 + 1);
 }
 
 #[tokio::test]
@@ -11927,4 +11895,141 @@ async fn opt046_must5_cold_snapshot_distinguishes_deferred_output_from_backgroun
         "仅含后台任务普通 outputTruncated=true 的存量单轮必须命中冷快路径"
     );
     assert_eq!(service2.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[tokio::test]
+async fn opt046_2b3_runtime_ingest_shared_delta_merges_and_resyncs_on_mismatch() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+
+    let calls = scripted_process(&service, &c.id, json!({"shared_sync": {}})).await;
+    let generation = service
+        .processes
+        .lock()
+        .await
+        .get(&c.id)
+        .unwrap()
+        .channel
+        .generation
+        .clone();
+
+    // 1) 首帧 FullSnapshot 建立 (offset=100, inode=555) 基线
+    service
+        .ingest(
+            &c.id,
+            &generation,
+            json!({
+                "type": "shared_snapshot",
+                "native_id": c.native_id,
+                "offset": 100,
+                "inode": 555,
+                "native_status": {"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"},
+                "messages": [
+                    {"type":"user","uuid":"u-d1","timestamp":1000,"message":{"content":"第一问"}},
+                    {"type":"assistant","uuid":"a-d1","timestamp":1100,"message":{"id":"m1","model":"test-model","content":[{"type":"text","text":"第一答"}]}},
+                    {"type":"system","subtype":"turn_duration","timestamp":1200,"durationMs":100}
+                ],
+                "history_head": "head-1",
+                "clients": {},
+                "pending": [],
+                "requests": {},
+                "updated_at": 1200
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(service.conversation(&c.id).await.unwrap().turns.len(), 1);
+
+    // 2) 衔接的 shared_delta (100 -> 260, inode=555)：增量追加第 2 轮
+    service
+        .ingest(
+            &c.id,
+            &generation,
+            json!({
+                "type": "shared_delta",
+                "base_offset": 100,
+                "new_offset": 260,
+                "inode": 555,
+                "appended_messages": [
+                    {"type":"user","uuid":"u-d2","timestamp":2000,"message":{"content":"第二问"}},
+                    {"type":"assistant","uuid":"a-d2","timestamp":2100,"message":{"id":"m2","model":"test-model","content":[{"type":"text","text":"第二答"}]}},
+                    {"type":"system","subtype":"turn_duration","timestamp":2200,"durationMs":100}
+                ],
+                "tail_meta": {
+                    "native_id": c.native_id,
+                    "history_head": "head-2",
+                    "updated_at": 2200
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let after_delta = service.conversation(&c.id).await.unwrap();
+    assert_eq!(after_delta.turns.len(), 2);
+    assert_eq!(after_delta.native_history_head, "head-2");
+
+    // 3) 偏移失配的 shared_delta (base_offset=999 != 260)：不脏改历史，异步发送 shared_sync(full_snapshot=true)
+    service
+        .ingest(
+            &c.id,
+            &generation,
+            json!({
+                "type": "shared_delta",
+                "base_offset": 999,
+                "new_offset": 1200,
+                "inode": 555,
+                "appended_messages": [
+                    {"type":"user","uuid":"u-bad","timestamp":3000,"message":{"content":"坏数据"}}
+                ],
+                "tail_meta": {"history_head": "head-bad"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(service.conversation(&c.id).await.unwrap().turns.len(), 2);
+    assert_eq!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .native_history_head,
+        "head-2"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if calls
+            .lock()
+            .await
+            .iter()
+            .any(|req| req["subtype"] == "shared_sync" && req["full_snapshot"] == true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "偏移失配后必须在 2s 内触发 shared_sync(full_snapshot=true) 重同步"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn opt046_d13_map_sidecar_cold_passive_skipped_preserves_error_chain_and_http_status() {
+    let mapped = super::discovery::map_sidecar_claude_error(
+        crate::wsl_sidecar::SidecarError::ColdPassiveSkipped {
+            distro: "wsl-d13".to_owned(),
+        },
+    );
+    assert!(
+        mapped
+            .chain()
+            .any(|e| e.is::<super::discovery::SidecarColdPassiveSkippedError>()),
+        "D-13：ColdPassiveSkipped 必须保留类型化标记供 external_writers 静默短路"
+    );
+    let api = mapped
+        .downcast_ref::<ApiError>()
+        .expect("外层仍应保留 ApiError 供非静默路径映射状态码");
+    assert_eq!(api.status_code(), 503);
 }

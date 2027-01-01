@@ -538,7 +538,7 @@ export function stripRustProductionTokens(source) {
 }
 
 // 嵌入的 Python 正文只能走 stdin。沿用 Rust 分词结果，注释、字符串正文和测试代码不参与匹配。
-function collectPythonTransport(tokens, file, missing, violations) {
+export function collectPythonTransport(tokens, file, missing, violations) {
   const text = i => tokens[i]?.text;
   const blocks = [new Set()];
   const calls = [];
@@ -601,6 +601,161 @@ function collectPythonTransport(tokens, file, missing, violations) {
     if (!trusted(arg, [",", "]", ")"])) violations.push(`${file}:${line} python -c 只能传入 wsl_python 引导表达式`);
     pythonDepth = 0;
   }
+}
+
+const WSL_SUBPROCESS_ALLOWLIST = new Set([
+  "crates/elves-core/src/process.rs",
+  "crates/elves-core/src/desktop_launch/start.rs",
+  "crates/elves-harness/src/open_in/windows.rs",
+  "crates/elves-harness/src/terminal_launch.rs",
+]);
+
+const WSL_PURE_MODULES = new Set([
+  "crates/elves-harness/src/wsl_worker.rs",
+  "crates/elves-harness/src/wsl_python.rs",
+  "crates/elves-harness/src/extension_store/transport.rs",
+  "crates/elves-harness/src/skills/transport.rs",
+  "crates/elves-harness/src/mcp/transport.rs",
+]);
+
+const WSL_AUDITED_STAGED_CLOSE_FILES = new Set([
+  "crates/elves-harness/src/wsl_gateway/supervision.rs",
+  "crates/elves-harness/src/antigravity/wsl_lifecycle.rs",
+  "crates/elves-harness/src/antigravity/acp.rs",
+]);
+
+const WSL_SUBPROCESS_CTORS = new Set(["hidden_command", "hidden_tokio_command", "visible_interactive_command", "new"]);
+
+function isBareWslProgramLiteral(raw) {
+  const lower = String(raw || "")
+    .trim()
+    .toLowerCase();
+  return (
+    lower === "wsl" || lower === "wsl.exe" || lower.endsWith("\\wsl.exe") || lower.endsWith("/wsl.exe") || lower.endsWith("\\wsl") || lower.endsWith("/wsl")
+  );
+}
+
+function isShellWrapperLiteral(raw) {
+  const lower = String(raw || "")
+    .trim()
+    .toLowerCase();
+  return (
+    lower === "cmd" ||
+    lower === "cmd.exe" ||
+    lower === "powershell" ||
+    lower === "powershell.exe" ||
+    lower.endsWith("\\cmd.exe") ||
+    lower.endsWith("\\powershell.exe")
+  );
+}
+
+function isPureWslProductionFile(rel) {
+  return rel.startsWith("crates/elves-harness/src/wsl_gateway/") || rel.startsWith("crates/elves-harness/src/wsl_sidecar/") || WSL_PURE_MODULES.has(rel);
+}
+
+function isMixedWslProductionFile(rel) {
+  return (
+    rel.startsWith("crates/elves-harness/src/claude") ||
+    rel.startsWith("crates/elves-harness/src/antigravity/") ||
+    rel.startsWith("crates/elves-harness/src/isolated_inference/") ||
+    rel === "crates/elves-harness/src/preferences.rs"
+  );
+}
+
+/**
+ * OPT-046 FF-10：WSL 跨边界唯一入口与禁裸硬杀静态门禁。
+ * 1. 白名单外生产代码禁止向进程构造器传入 `"wsl.exe"` / `"wsl"`，或经 `cmd`/`powershell` 间接调用 `wsl`；
+ * 2. 纯 WSL 模块（除 `wsl_gateway/supervision.rs`）禁止出现 `.kill_on_drop(true)` 或 `.start_kill()`；
+ * 3. 混合 WSL 模块禁止对受管 WSL 命令链设置 `.kill_on_drop(true)`，或在非受审计分阶段关闭文件中对 WSL 子进程直调 `.start_kill()`。
+ */
+export function collectWslGatewayPolicyViolations(tokens, relPath) {
+  const rel = normalizeRelPath(relPath);
+  const violations = [];
+  const inSpawnAllowlist = WSL_SUBPROCESS_ALLOWLIST.has(rel) || rel.startsWith("crates/elves-harness/src/wsl_gateway/");
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+
+    if (!inSpawnAllowlist && t.kind === "ident" && WSL_SUBPROCESS_CTORS.has(t.text) && tokens[i + 1]?.text === "(") {
+      const isValidCtor = t.text !== "new" || (tokens[i - 1]?.text === "::" && (tokens[i - 2]?.text === "Command" || tokens[i - 2]?.text === "CommandBuilder"));
+      if (isValidCtor) {
+        const argTok = tokens[i + 2];
+        if (argTok?.kind === "string" && isBareWslProgramLiteral(argTok.value)) {
+          violations.push(`${rel}:${t.line} 禁止白名单外直接构造 WSL 子进程 (${t.text}("${argTok.value}"))`);
+        } else if (argTok?.kind === "string" && isShellWrapperLiteral(argTok.value)) {
+          for (let j = i + 3; j < Math.min(tokens.length, i + 40); j++) {
+            if (tokens[j].text === ";") break;
+            if (tokens[j].kind === "string" && /(?:^|\s|[/\\])wsl(?:\.exe)?(?:\s|$)/i.test(tokens[j].value)) {
+              violations.push(`${rel}:${t.line} 禁止经 ${argTok.value} 绕过 wsl_gateway 间接调用 WSL`);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (isPureWslProductionFile(rel) && rel !== "crates/elves-harness/src/wsl_gateway/supervision.rs") {
+      if (
+        t.text === "." &&
+        tokens[i + 1]?.kind === "ident" &&
+        tokens[i + 1].text === "kill_on_drop" &&
+        tokens[i + 2]?.text === "(" &&
+        tokens[i + 3]?.kind === "ident" &&
+        tokens[i + 3].text === "true"
+      ) {
+        violations.push(`${rel}:${t.line} 纯 WSL 模块禁止对受管子进程设置 .kill_on_drop(true)`);
+      }
+      if (t.text === "." && tokens[i + 1]?.kind === "ident" && tokens[i + 1].text === "start_kill" && tokens[i + 2]?.text === "(") {
+        violations.push(`${rel}:${t.line} 纯 WSL 模块禁止直接调用 .start_kill()`);
+      }
+    } else if (isMixedWslProductionFile(rel)) {
+      if (
+        t.text === "." &&
+        tokens[i + 1]?.kind === "ident" &&
+        tokens[i + 1].text === "kill_on_drop" &&
+        tokens[i + 2]?.text === "(" &&
+        tokens[i + 3]?.kind === "ident" &&
+        tokens[i + 3].text === "true"
+      ) {
+        let sawWslSupervised = false;
+        for (let j = i - 1; j >= Math.max(0, i - 120); j--) {
+          if (tokens[j].kind === "ident" && tokens[j].text === "fn") {
+            break;
+          }
+          if (tokens[j].kind === "ident" && tokens[j].text === "hidden_tokio_wsl_supervised_command") {
+            sawWslSupervised = true;
+            break;
+          }
+        }
+        if (sawWslSupervised) {
+          violations.push(`${rel}:${t.line} 禁止对 hidden_tokio_wsl_supervised_command 覆盖设置 .kill_on_drop(true)`);
+        }
+      }
+      if (
+        !WSL_AUDITED_STAGED_CLOSE_FILES.has(rel) &&
+        t.text === "." &&
+        tokens[i + 1]?.kind === "ident" &&
+        tokens[i + 1].text === "start_kill" &&
+        tokens[i + 2]?.text === "("
+      ) {
+        let sawWslHandle = false;
+        for (let j = i - 1; j >= Math.max(0, i - 120); j--) {
+          if (tokens[j].kind === "ident" && tokens[j].text === "fn") {
+            break;
+          }
+          if (tokens[j].kind === "ident" && ["SupervisedWslChild", "hidden_tokio_wsl_supervised_command", "resolve_wsl_executable"].includes(tokens[j].text)) {
+            sawWslHandle = true;
+            break;
+          }
+        }
+        if (sawWslHandle) {
+          violations.push(`${rel}:${t.line} 禁止对 WSL 桥接子进程直接调用 .start_kill()`);
+        }
+      }
+    }
+  }
+
+  return violations;
 }
 
 // ============================================================================
@@ -2009,12 +2164,16 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const errorSubstringHits = [];
   const missingScripts = new Set(options.requiredStdinScripts);
   const pythonViolations = [];
+  const wslGatewayPolicyViolations = [];
 
   for (const file of rustFiles) {
     const raw = readFileSync(file.absPath, "utf8");
     const tokens = stripRustProductionTokens(raw);
     if (file.relPath.startsWith("crates/elves-harness/src/") && /include_str|python/i.test(raw)) {
       collectPythonTransport(tokens, file.relPath, missingScripts, pythonViolations);
+    }
+    for (const v of collectWslGatewayPolicyViolations(tokens, file.relPath)) {
+      wslGatewayPolicyViolations.push(v);
     }
 
     for (const fn of measureRustFunctions(tokens)) {
@@ -2133,6 +2292,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     rustfmt,
     frontendFormat,
     wslPythonStdin: [...pythonViolations, ...Array.from(missingScripts, name => `未找到 ${name} 的嵌入引用`)],
+    wslGatewayPolicy: wslGatewayPolicyViolations,
     rustFunctionsGte500: {
       count: functionsGte500.length,
       functions: functionsGte500,
@@ -2242,6 +2402,12 @@ export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {
     const issues = metrics.wslPythonStdin ?? ["未采集 Python 传输检查"];
     const ok = issues.length === 0;
     pushItem("wslPythonStdin", "Harness 嵌入 Python 与 stdin 传输", `${issues.length} 处违规`, "0 处违规", ok, ok ? "通过" : "违规", issues);
+  }
+
+  if (Array.isArray(metrics.wslGatewayPolicy)) {
+    const issues = metrics.wslGatewayPolicy;
+    const ok = issues.length === 0;
+    pushItem("wslGatewayPolicy", "OPT-046 FF-10 WSL 网关唯一入口与禁裸硬杀", `${issues.length} 处违规`, "0 处违规", ok, ok ? "通过" : "违规", issues);
   }
 
   // 1) cargo fmt

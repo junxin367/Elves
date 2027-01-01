@@ -21,10 +21,11 @@ pub(crate) use probe::{
     format_wsl_backoff_error, is_wsl_service_resource_error, record_wsl_success,
     record_wsl_system_failure, summarize_wsl_diagnostic,
 };
+#[cfg(test)]
+pub(crate) use supervision::{ShutdownStage, wrap_linux_script_with_parent_watchdog};
 pub(crate) use supervision::{
-    ShutdownStage, SupervisedSpawnError, SupervisedWslChild, WSL_TOKEN_ENV, inject_wsl_token_env,
-    next_wsl_token, wrap_linux_oneshot_script_with_parent_watchdog,
-    wrap_linux_script_with_parent_watchdog,
+    SupervisedSpawnError, SupervisedWslChild, WSL_TOKEN_ENV, inject_wsl_token_env, next_wsl_token,
+    wrap_linux_oneshot_script_with_parent_watchdog,
 };
 pub(crate) use wake_policy::{
     check_wsl_wake, extract_wsl_unc_distro, guard_wsl_unc_path, guard_wsl_unc_path_sync,

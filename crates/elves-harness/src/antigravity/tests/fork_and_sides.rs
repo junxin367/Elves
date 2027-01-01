@@ -2506,62 +2506,104 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     close_all_runtimes(&ag_restarted).await;
 }
 
-#[tokio::test]
-async fn busy_parent_side_and_fork_use_isolated_auxiliary_host_without_draining_parent_or_polluting_tasks()
- {
-    let (_dir, ag, auth, old_rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    old_rt.client.close().await;
-    ag.runtimes.lock().await.clear();
-
-    let tid = "antigravity-audit";
-    let parent_native = "11111111-2222-3333-4444-555555555555";
-    let fake_gemini = tempfile::tempdir().unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
-    let calls_log = fake_gemini.path().join("aux-calls.jsonl");
-    let counter_file = fake_gemini.path().join("aux-counter.txt");
-    let fail_fork_flag = fake_gemini.path().join("fail-fork.flag");
-    let fail_flag_js = serde_json::to_string(&fail_fork_flag.to_string_lossy().as_ref()).unwrap();
-
-    // 假 ACP 进程：记录每次调用的进程 PID，供断言 session/fork 是否发生在原 Active 宿主或独立附属宿主；
-    // 当 fail-fork.flag 存在时返回 -32000 模拟上游分叉失败，验证附属宿主自动退出与原宿主零损坏。
-    let acp_js = build_fake_acp_server_js(
-        &calls_log,
-        &counter_file,
-        None,
-        &format!("const failForkFlag = {fail_flag_js};"),
-        "({ sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } })",
+fn build_fork_audit_acp_wrapper(
+    fake_dir: &std::path::Path,
+    wrapper_name: &str,
+    calls_log: &std::path::Path,
+    counter_file: &std::path::Path,
+    fail_fork_flag: Option<&std::path::Path>,
+    session_id_prefix: &str,
+) -> std::path::PathBuf {
+    let extra_preamble = match fail_fork_flag {
+        Some(flag) => {
+            let js = serde_json::to_string(&flag.to_string_lossy().as_ref()).unwrap();
+            format!("const failForkFlag = {js};")
+        }
+        None => String::new(),
+    };
+    let fail_check = if fail_fork_flag.is_some() {
+        "if (fs.existsSync(failForkFlag)) { replyErr(q.id, -32000, 'simulated_fork_failure'); return; }"
+    } else {
+        ""
+    };
+    let handlers = format!(
         r#"
-  if (q.method === 'session/resume' || q.method === 'session/load') {
-    reply(q.id, {
+  if (q.method === 'session/resume' || q.method === 'session/load') {{
+    reply(q.id, {{
       sessionId: q.params.sessionId,
       models: DEFAULT_MODELS,
       modes: DEFAULT_MODES,
       configOptions: BASE_CONFIG_OPTIONS,
-    });
+    }});
     return;
-  }
-  if (q.method === 'session/fork') {
+  }}
+  if (q.method === 'session/fork') {{
     const n = nextCounter();
-    fs.appendFileSync(callsPath, JSON.stringify({ method: 'fixture/fork_pid', pid: process.pid, source: q.params.sessionId, n }) + '\n');
-    if (fs.existsSync(failForkFlag)) {
-      replyErr(q.id, -32000, 'simulated_fork_failure');
-      return;
-    }
-    reply(q.id, {
-      sessionId: 'aaaaaaaa-bbbb-cccc-dddd-00000000000' + n,
+    fs.appendFileSync(callsPath, JSON.stringify({{ method: 'fixture/fork_pid', pid: process.pid, source: q.params.sessionId, n }}) + '\n');
+    {fail_check}
+    reply(q.id, {{
+      sessionId: '{session_id_prefix}' + n,
       models: DEFAULT_MODELS,
       modes: DEFAULT_MODES,
       configOptions: BASE_CONFIG_OPTIONS,
-    });
+    }});
     return;
-  }
-  if (q.method === 'session/close') {
-    reply(q.id, {});
+  }}
+  if (q.method === 'session/close') {{
+    reply(q.id, {{}});
     return;
-  }
-"#,
+  }}
+"#
     );
-    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-aux-agy", &acp_js);
+    let acp_js = build_fake_acp_server_js(
+        calls_log,
+        counter_file,
+        None,
+        &extra_preamble,
+        "({ sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } })",
+        &handlers,
+    );
+    write_fake_node_wrapper(fake_dir, wrapper_name, &acp_js)
+}
+
+async fn setup_fork_audit_env(
+    prefix: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    HarnessAuthorization,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (dir, ag, auth, old_rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    old_rt.client.close().await;
+    ag.runtimes.lock().await.clear();
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join(format!("{prefix}-calls.jsonl"));
+    let counter_file = fake_gemini.path().join(format!("{prefix}-counter.txt"));
+    (dir, ag, auth, fake_gemini, calls_log, counter_file)
+}
+
+#[tokio::test]
+async fn busy_parent_side_and_fork_use_isolated_auxiliary_host_without_draining_parent_or_polluting_tasks()
+ {
+    let (_dir, ag, auth, fake_gemini, calls_log, counter_file) = setup_fork_audit_env("aux").await;
+    let tid = "antigravity-audit";
+    let parent_native = "11111111-2222-3333-4444-555555555555";
+    let fail_fork_flag = fake_gemini.path().join("fail-fork.flag");
+
+    // 假 ACP 进程：记录每次调用的进程 PID，供断言 session/fork 是否发生在原 Active 宿主或独立附属宿主；
+    // 当 fail-fork.flag 存在时返回 -32000 模拟上游分叉失败，验证附属宿主自动退出与原宿主零损坏。
+    let fake_exe = build_fork_audit_acp_wrapper(
+        fake_gemini.path(),
+        "fake-aux-agy",
+        &calls_log,
+        &counter_file,
+        Some(&fail_fork_flag),
+        "aaaaaaaa-bbbb-cccc-dddd-00000000000",
+    );
 
     {
         let mut saved = ag.saved.lock().await;
@@ -2970,6 +3012,177 @@ async fn busy_parent_side_and_fork_use_isolated_auxiliary_host_without_draining_
     assert_eq!(
         idle_fork_host.id, parent_host.id,
         "完全空闲且无后台任务的 forkThread 应复用共享 Active 宿主"
+    );
+    assert_eq!(parent_host.state(), acp_pool::HostState::Active);
+
+    close_all_runtimes(&ag).await;
+    ag.acp_pool.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn busy_parent_fork_at_standby_host_cap_spawns_fifth_isolated_host_without_evicting_active_hosts()
+ {
+    let (_dir, ag, auth, fake_gemini, calls_log, counter_file) =
+        setup_fork_audit_env("cap-fork").await;
+    let tid = "antigravity-audit";
+    let parent_native = "22222222-3333-4444-5555-666666666666";
+
+    let fake_exe = build_fork_audit_acp_wrapper(
+        fake_gemini.path(),
+        "fake-cap-fork-agy",
+        &calls_log,
+        &counter_file,
+        None,
+        "bbbbbbbb-cccc-dddd-eeee-00000000000",
+    );
+
+    // 1) 在同一实例下先填满 MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE（4）个不同项目的 Active 宿主：
+    //    - 第 1 个宿主挂忙态父会话（执行中 + 未结算后台任务）；
+    //    - 第 2~4 个宿主挂其他 3 个不同项目（其中第 2~4 个故意拨早为空闲 60s），检验 AGY-018 独立分叉零干扰。
+    let bg_task_id = format!("{parent_native}/task-18");
+    let parent_proj = fake_gemini.path().join("cap-parent-proj");
+    std::fs::create_dir_all(&parent_proj).unwrap();
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        configure_fork_source(c, &fake_exe);
+        c.cwd = parent_proj.to_string_lossy().into_owned();
+        c.native_id = parent_native.into();
+        c.supports_native_side = Some(true);
+        c.active_turn_id = Some("turn-cap-busy".into());
+        c.turns = vec![json!({
+            "id": "turn-cap-busy",
+            "status": "inProgress",
+            "items": [
+                { "id": "u-cap-1", "type": "userMessage", "content": [{ "type": "text", "text": "满 4 宿主下执行后台任务" }] },
+                {
+                    "id": "cmd-cap-1",
+                    "type": "commandExecution",
+                    "status": "inProgress",
+                    "command": "cargo test",
+                    "backgroundTaskId": bg_task_id
+                }
+            ]
+        })]
+        .into();
+    }
+    let parent_conv = ag.conversation(tid).await.unwrap();
+    assert!(
+        parent_conv.has_pending_native_wait(),
+        "前置条件：忙态父会话必须持有有效的未结算后台任务等待"
+    );
+    let (parent_rt, _) = ag.ensure_runtime(&parent_conv, false).await.unwrap();
+    let parent_host = parent_rt.host.clone().expect("父会话应挂载共享宿主");
+    let parent_pid = parent_rt.client.os_pid().expect("父宿主应有 OS PID");
+
+    let mut sibling_hosts = Vec::new();
+    for idx in 2..=acp_pool::MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE {
+        let proj = fake_gemini.path().join(format!("cap-sibling-proj-{idx}"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let sib_tid = format!("antigravity-cap-sib-{idx}");
+        let mut sib = parent_conv.clone();
+        sib.id = sib_tid.clone();
+        sib.native_id = format!("33333333-4444-5555-6666-00000000000{idx}");
+        sib.cwd = proj.to_string_lossy().into_owned();
+        sib.active_turn_id = None;
+        sib.turns.clear();
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(sib_tid.clone(), sib.clone());
+        let (sib_rt, _) = ag.ensure_runtime(&sib, false).await.unwrap();
+        sib_rt.last_activity_ms.store(
+            now_ms().saturating_sub(60_000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        sibling_hosts.push(sib_rt.host.clone().unwrap());
+    }
+    assert_eq!(
+        ag.acp_pool.snapshot_live_hosts().len(),
+        acp_pool::MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE,
+        "前置条件：同实例已满 4 个 Active 宿主"
+    );
+
+    // 2) 在已满 4 宿主条件下对忙态父会话发起 createSideThread（ForkFromSession）：
+    //    必须直接放行第 5 个独立附属分叉宿主（0 次 503），不落在父宿主 PID 上，
+    //    且既不踢掉/降级父会话原 Active 宿主，也不踢掉同实例其余 3 个原 Active 宿主。
+    let side_id = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .expect("满 4 宿主下对忙态父会话创建侧边分叉必须放行，绝不可返回 503")["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side_host = ag
+        .runtimes
+        .lock()
+        .await
+        .get(&side_id)
+        .and_then(|rt| rt.host.clone())
+        .expect("忙态侧边应挂载在独立附属分叉宿主");
+
+    assert_ne!(side_host.id, parent_host.id);
+    assert_eq!(side_host.state(), acp_pool::HostState::Draining);
+    assert_eq!(
+        parent_host.state(),
+        acp_pool::HostState::Active,
+        "满 4 宿主下开独立分叉宿主严禁降级或踢掉父会话原 Active 宿主"
+    );
+    assert!(parent_host.client.is_live());
+    for (idx, h) in sibling_hosts.iter().enumerate() {
+        assert_eq!(
+            h.state(),
+            acp_pool::HostState::Active,
+            "独立附属分叉宿主不得误踢已有 Active 宿主 #{}",
+            idx + 2
+        );
+        assert!(h.client.is_live());
+    }
+    assert_eq!(
+        ag.acp_pool.snapshot_live_hosts().len(),
+        acp_pool::MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE + 1,
+        "满 4 宿主下忙态分叉应放行至 5 个存活宿主（4 Active + 1 独立附属 Draining）"
+    );
+    let fork_pids: Vec<u64> = read_acp_calls(&calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "fixture/fork_pid")
+        .filter_map(|c| c["pid"].as_u64())
+        .collect();
+    assert_eq!(fork_pids.len(), 1);
+    assert_ne!(
+        fork_pids[0],
+        u64::from(parent_pid),
+        "session/fork 绝不可在父会话原 Active 宿主上执行"
+    );
+    assert!(
+        ag.conversation(tid)
+            .await
+            .unwrap()
+            .has_pending_native_wait(),
+        "父会话未结算后台任务必须保持零污染"
+    );
+
+    // 3) 侧边关闭解绑后，第 5 个独立附属宿主立即优雅退出，同实例存活宿主平稳回落至 4 个原 Active 宿主。
+    let _ = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !side_host.client.has_exited() {
+        assert!(
+            Instant::now() < deadline,
+            "分叉侧边解绑后独立附属分叉宿主必须立即优雅退出"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        ag.acp_pool.snapshot_live_hosts().len(),
+        acp_pool::MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE
     );
     assert_eq!(parent_host.state(), acp_pool::HostState::Active);
 

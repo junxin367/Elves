@@ -1207,7 +1207,7 @@ impl Antigravity {
         let mut all_chunks_ok = true;
         for chunk in ids.chunks(128) {
             if let Some(states) = self
-                .wsl_occupancy_detailed(config, chunk, None, false)
+                .wsl_occupancy_detailed_inner(config, chunk, None, false, true)
                 .await
             {
                 collected.extend(states.into_iter().map(|(id, hit)| {
@@ -1297,6 +1297,24 @@ impl Antigravity {
         explicit_exempt: Option<&HashMap<String, Vec<String>>>,
         require_exempt_hit: bool,
     ) -> Option<BTreeMap<String, Option<String>>> {
+        self.wsl_occupancy_detailed_inner(
+            config,
+            native_ids,
+            explicit_exempt,
+            require_exempt_hit,
+            false,
+        )
+        .await
+    }
+
+    async fn wsl_occupancy_detailed_inner(
+        &self,
+        config: &EnvConfig,
+        native_ids: &[String],
+        explicit_exempt: Option<&HashMap<String, Vec<String>>>,
+        require_exempt_hit: bool,
+        background_readonly: bool,
+    ) -> Option<BTreeMap<String, Option<String>>> {
         let inst_id = config.instance_id();
         let gate = self.lock(&format!("wsl-occupancy:{inst_id}")).await;
         let _guard = gate.lock().await;
@@ -1310,15 +1328,26 @@ impl Antigravity {
                 &sampled_exempt
             }
         };
-        local_store::wsl_session_occupancy_detailed_with_exempt_mode(
-            &config.distribution,
-            &config.user,
-            native_ids,
-            exempt_host_ids,
-            Some(config.executable.as_str()),
-            require_exempt_hit,
-        )
-        .await
+        if background_readonly {
+            local_store::wsl_session_occupancy_detailed_background(
+                &config.distribution,
+                &config.user,
+                native_ids,
+                exempt_host_ids,
+                Some(config.executable.as_str()),
+            )
+            .await
+        } else {
+            local_store::wsl_session_occupancy_detailed_with_exempt_mode(
+                &config.distribution,
+                &config.user,
+                native_ids,
+                exempt_host_ids,
+                Some(config.executable.as_str()),
+                require_exempt_hit,
+            )
+            .await
+        }
     }
 
     pub(super) async fn check_self_managed_occupancy(

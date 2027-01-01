@@ -77,7 +77,7 @@ flowchart TB
 | `apps/elves/` | Elves Windows 客户端、原生窗口、启动、本机文件能力与安装迁移入口 |
 | `crates/elves-assets/` | 客户端与 Harness 共用的内嵌网页资源，不包含执行或授权逻辑 |
 | `crates/elves-callback/` | Windows 本机无窗口轻量反向回调器（`elves-callback.exe` / `-debug.exe`），承载后台官方 TUI `statusLine` 落盘与受管钩子评估 |
-| `crates/elves-harness/` | Harness 服务、原生执行引擎、WSL 常驻脚本池（`wsl_worker`）、业务 SQLite、共享查询缓存、安装迁移及远程授权 |
+| `crates/elves-harness/` | Harness 服务、原生执行引擎、WSL 跨边界准入网关（`wsl_gateway`）与单 `(distro, user)` 多路复用 `WslSidecar`（`wsl_sidecar`）、业务 SQLite、共享查询缓存、安装迁移及远程授权 |
 | `crates/elves-core/` | 设置、模型能力、协议代理、原生供应商配置、文件锁容错（`fs_lock`）及加速执行器原语（`fast_exec` / `harness_callbacks`） |
 | `crates/elves-session-store/` | Harness 规范化会话、轮次与大输出的 SQLite 存储，支持独立数据库或复用 Harness 连接 |
 | `crates/elves-unpack/` | Windows 安装阶段释放至临时目录的轻量 zstd 载荷流式解压与 SHA-256 校验器（不安装到目标目录） |
@@ -97,7 +97,7 @@ flowchart TB
 | 正交组件 | 代码落点 | 调用方向与适用端 | 核心机制 |
 | --- | --- | --- | --- |
 | **1. 子进程快原语** | `crates/elves-core/src/fast_exec.rs`（联动 `process.rs`） | Harness **向外调**外部 CLI（通用，重点优化 Windows） | Win32 `ProcessJob` 整树托管、主进程退出后 `150ms` 孤儿管道快速排空截断、纯 Rust `which_all_on_path`（`< 0.05ms` 替代 `where.exe`）、`sanitize_command_verb` 日志脱敏 |
-| **2. WSL 常驻脚本池** | `crates/elves-harness/src/wsl_worker.rs`（回退 `wsl_python.rs`） | Harness **跨边界调** WSL 内置脚本（**仅 WSL**，唯一常驻组件） | 按 `(distribution, user, login_shell)` 最多保留 2 个 `python3 -I -u` 进程、60s 空闲回收（不阻塞 WSL 自动休眠）、64 项 SHA-256 编译字节码缓存（热往返 `< 3ms` vs 冷启 `245–322ms`）；Windows 本机由常驻原生 Rust 内存直跑，不设本地脚本池、不依赖本机安装 Python |
+| **2. WSL 多路复用辅助宿主** | `crates/elves-harness/src/wsl_sidecar/`（`wsl_worker.rs` 委托入口，回退 `wsl_python.rs`） | Harness **跨边界调** WSL 辅助控制与数据平面（**仅 WSL**，单 `(distro_lower, user)` 至多 1 个） | 将旧 `wsl_worker` 双桶、Claude `discovery`/`fast_readers`、会话级 `SdkReader` 及 WSL 扩展/`CLAUDE.md`/`GEMINI.md` 读写合并为单一可 `60s` Scale-to-Zero 的 `WslSidecar`；经 `CachedScript` stdin 引导后起线程前完成 `dup2(0->3, 1->4)` 隔离帧通道与预 fork 单线程 `Zygote`，内建 3 舱壁 + 单进程唯一 `inotify` fd + 双层有界工作集（不可驱逐 `<4KiB` `SessionControlBlock` + `8 会话 / 32 MiB` `ParsedTranscriptCache`）；Windows 本机由常驻原生 Rust 内存直跑，不设本地脚本池、不依赖本机安装 Python |
 | **3. 无窗口轻量回调器** | `crates/elves-callback/` + `crates/elves-core/src/harness_callbacks.rs` | 外部官方 TUI 或手动受管钩子**反向回调** Harness（**仅 Windows 本机**） | `windows_subsystem = "windows"` 极简原生二进制（冷启 `~14ms` 零弹窗，对比 PowerShell `300–800ms` 与主程序 `~529ms`）；仅受理 `--agy-statusline-sink <quota\|rewind>` 与 `--managed-hook <name>`，经 `resolve_callback_executable` 严格限定同目录寻址并在缺失时回退 `elves.exe` |
 
 **独立文件 I/O 锁容错边界（不属于 `harness-exec`）**：`crates/elves-core/src/fs_lock.rs`（`is_file_locked_error`、`retry_on_file_locked`、`read_bytes_with_lock_retry`、`replace_file_with_lock_retry`）采用 `[10, 25, 50, 100]ms` 短有界退避（上限 `185ms`）与 `MoveFileExW` 原子替换，专用于抵御 Windows Defender 扫描或外部 CLI 并发刷新引起的瞬态共享锁（Win32 `32/33`），归属存储与配置文件读写稳定性原语。
@@ -110,6 +110,14 @@ flowchart TB
 - **双通道唤醒门控与空闲时钟**：`WakePolicy::{RequireRunning, AllowWake(WakeReason)}` 同时门控 `wsl.exe` 子进程启动与 `\\wsl.localhost\` / `\\wsl$\`（含 `\\?\UNC\wsl...`）9P 访问；`RequireRunning` 经 `1.5s` TTL 零唤醒 `--list --running` 快照拦截停机发行版，`AllowWake` 在真实冷唤醒时记 `wsl_gateway.wake` 诊断日志并更新发行版前台活跃时钟（驱动额度 5 分钟空闲静默保眠）。
 - **`SupervisedWslChild` 4 阶段有界优雅关闭与防 panic Drop**：注入唯一 `ELVES_WSL_TOKEN`（经 `WSLENV` 透传至 Linux `/proc/*/environ`；`claude_sdk/host.py::start_host` 派生独立 `setsid` 守护宿主时显式剥离防连坐），Linux 包装器注入后台 `POLLHUP|POLLERR` 满 `2.0s` 自毁进程组看门狗；关闭严格执行 **Stage 1（协议停机 + 关闭 `stdin` 等 EOF `1.5s`）→ Stage 2（Linux 按 Token 发 `TERM` `1.5s`）→ Stage 3（`KILL` `0.5s`）→ Stage 4（Windows `ProcessJob` + `start_kill` 兜底并计 `stage4_forced_kills`）**；同步 `Drop` 经 `Handle::try_current()` 限流异步回收，无活跃 Tokio Runtime 时回退 `std::thread::spawn` 同步收尾，绝不 `panic!`。
 - **统一错误解码与退避**：`wsl_gateway::probe` 统一处理 UTF-8 / UTF-16LE（含 BOM 与奇偏移）`wsl.exe` 系统报错解码及按 `distro_lower` 聚合的指数退避。
+
+### 单 `(distro_lower, user)` 多路复用 `WslSidecar`（`wsl_sidecar`）
+
+为彻底消除单发行版并存 5 路独立常驻 Python 通道、每会话 `0.25s` 轮询全量重传及跨 9P 写 `CLAUDE.md`/`GEMINI.md` 篡改 Linux 属主与权限的问题，Harness 在 `crates/elves-harness/src/wsl_sidecar/` 建立唯一辅助控制与数据平面（真实执行平面 Claude `host.py --serve` + `claude` CLI、AGY `agy acp` 与本机 `codex app-server` 保持原生独立隔离，严禁合入 Sidecar）：
+
+- **进程拓扑与 `Zygote` 防死锁**：同一 `(distro_lower, user)` 最多存活 `1` 个 `Ready` Sidecar（对应 Windows 侧 4 个去垫片桥接进程）；`sidecar.py` 与 `claude_shared.py` 均经 `CachedScript::new` 走 `stdin` 引导，起线程前先 `dup2(0->3, 1->4)` 并重绑 `fd 0/1 -> /dev/null` 隔离帧通道、一次性捕获 `$SHELL -> bash -> sh` 登录环境、并预 `os.fork()` 单线程干净 `Zygote`（经 `AF_UNIX` `socketpair` 派生 `setsid` 隔离临时子进程执行脚本与原子文件保存，根除多线程 Python `os.fork()` 持锁死锁），随后启动 `fd 3` `POLLHUP|POLLERR` 满 `2.0s` 自毁进程组看门狗。
+- **三舱壁与单 `inotify` 增量推送**：舱壁 1（单事件线程）持有全进程唯一 `1` 个 `inotify` fd（`40ms` 微批、`v9fs`/`ENOSPC`/`EMFILE` 自适应 `stat`、`IN_Q_OVERFLOW` 全量对账）；舱壁 2（2 解析线程）复用内存载入的 `claude_shared.py`，追加态仅 `pread` `[last_offset, st_size)` 发 `shared_delta`，截断/替换/`sdk_rewind` 发 `shared_snapshot`；舱壁 3（2 调度线程 -> `Zygote`）隔离执行 `ExecIsolated`、`ClaudeDiscover`、`native_delete`、`sdk_rewind` 及 `ReadTextFile`/`AtomicWriteTextFile`（按 `os.lstat` 拒软链返 `403`，普通文件继承原 `st_mode` 并经同目录临时文件 + `fsync` + `os.replace` 100% 保真 `uid:gid` 与 `mode`）。
+- **双层有界工作集与双时钟 `60s` Scale-to-Zero**：不可驱逐 `SessionControlBlock`（`<4KiB`/条，持有 `_held_edit_lock` fd、未决 `sdk_prepare` 事务与文件水位）与可驱逐 `ParsedTranscriptCache` LRU（上限 `8 会话 / 32 MiB`，单会话 `> 16 MiB` 流式直发）物理分离，确保 `VmRSS < 96 MiB`；`PassivePiggyback` 严禁在 `Cold` 态冷启、在 `Ready` 态绝不刷新空闲时钟；无活跃订阅、无在途 RPC 与跨步事务满 `60s` 经 `Draining`（放行在途 `sdk_prepare -> sdk_delivered` 闭环）归零至 `0` 进程；意外崩溃在 `60s` 内最多退避重连 `3` 次并按 `(last_committed_offset, last_inode)` 自动续订补齐增量。
 
 ## 启动与代理
 
@@ -203,7 +211,7 @@ Claude 会话通过 Claude Agent SDK 使用的 stream-json 控制协议驱动所
 | --- | --- | --- |
 | 对端 `peer.rs`、状态机 `state.rs` | Harness（Windows） | 对上层说与原共享连接端相同的帧协议，所以队列、视图和历史投影不变；状态机把 CLI 帧折算成执行状态、待处理请求和回执阶段，不含 I/O |
 | 宿主 `host.py` | 所选 WSL | `setsid` 脱离启动它的连接端，持有 CLI，通过 unix 套接字只接受一个连接；Harness 退出、被终止或安装升级时执行中的任务继续，等待审批或问答时保留未答复的请求，重新连接时补发初始化、状态、后台任务和未答复请求；无人连接且没有任何工作时 3 秒后收尾，只剩等待审批时最长保留 12 小时；对连接只限制发送方向的等待（60 秒），读取不设超时，Harness 因用户迟迟不批准或任务长时间无输出而没有写入时不会被当成断线 |
-| 读取器 `claude_shared.py` | 所选 WSL | 两种只读角色：单个会话的历史读取器（规范化原生 JSONL 为网页历史、按用户消息 UUID 精确关联网页消息身份、目标与压缩记录，并执行历史回退）；发现读取器（列出原生会话、读历史和子代理、核对哪些进程持有某个会话）。不连接后台、不控制 CLI |
+| 读取器 `claude_shared.py`（托管于 `WslSidecar`） | 所选 WSL | 经单 `(distro_lower, user)` `WslSidecar` 内存载入复用：以单 `inotify` fd 驱动会话级增量监听（`shared_delta` / `shared_snapshot`）、原生历史规范化与回退，并承载发现与快通道只读查询，不再为每会话或发现/快通道各起独立常驻 Python 进程。不连接后台、不控制 CLI |
 
 Claude 会话采用 **Virtual Actor 生命周期状态机**（`Passivated / Activating / Active / Draining`，实现见 `crates/elves-harness/src/claude/reclaim.rs`）：
 

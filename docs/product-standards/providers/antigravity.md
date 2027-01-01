@@ -41,7 +41,7 @@ Antigravity 实例同时识别 Windows 本机（`agy.exe`、`%LOCALAPPDATA%\agy\
   - **阶段 1（会话级分离）**：距本会话最近一次收发帧超过 5 分钟、或同实例挂载数超上限（默认 8）且已安静至少 30 秒时，只对空闲目标执行 `session/close` 和解绑，不关闭同宿主其他会话。执行、被动唤醒、压缩、待审批/问答、在途请求、会话锁占用均不分离。本会话已启动未结算的命令、原生已登记的 `schedule` 计时器及已受理但尚待回信的子代理也受保护：宿主转为 `Draining`，最多保护空闲 4 小时。计时器按原生时长另留 60 秒接收回执；保护到期不推断成功或触发。继承历史不保护当前会话，保护并不代表存在可列举的实时后台任务。
   - **阶段 2（宿主级回收）**：`Draining` 宿主在活跃会话与预占位归零后立即优雅退出整棵进程树（先关 stdin 最多等 5 秒落盘退出，超时强杀，立即释放 Windows `.db` 句柄并唤醒路线 2 延迟补删）；`Active` 宿主在活跃归零后先热待机 5 分钟以吸收短时连续操作，期满仍空则优雅退出，衔接 `agy_update` 的 10 分钟空闲更新窗口；
 
-    同实例存活宿主数超出上限时，按空置最久优先关闭已安静至少 30 秒的空 `Active` 宿主。Windows 本机仍将 `agy acp` 根进程纳入 `KILL_ON_JOB_CLOSE` 作业对象确保整树退出（作业对象绑定失败时退回结束根进程并写 `harness.antigravity_process_tree`）；WSL 经 `wsl.exe` 启动并注入 `ELVES_ACP_CONN_ID` 环境变量。
+    **常态热待机宿主上限与多项目并发弹性（2026-12-28 OPT-046 决策 3B）**：单实例常态空闲热待机 `Active` 宿主上限收紧为 **`4`**（保留会话级 `max_per_instance = 8`）；获取同实例第 5 个及以上不同 `HostKey` 宿主前及后台回收巡检时，按空置最久优先同步关闭同实例 `0` 会话空 `Active` 宿主，其次解绑全部挂载会话均非 `busy`、非 `pinned` 且已安静至少 `30 秒` 的最久空闲热待机宿主并关闭它。若同实例已有 `≥ 4` 个宿主均包含 `busy`、`< 30 秒` 刚激活或 `pinned` 会话（含活跃父会话的独立附属分叉宿主），**全部放行新建宿主，严禁返回 `503` 阻断真实多项目并发**，待轮次结束并安静满 `30 秒` 后自动收敛回 `≤ 4` 个宿主、空闲满 5 分钟后收敛归零。Windows 本机仍将 `agy acp` 根进程纳入 `KILL_ON_JOB_CLOSE` 作业对象确保整树退出（作业对象绑定失败时退回结束根进程并写 `harness.antigravity_process_tree`）；WSL 经 `wsl_gateway` 去垫片无窗口启动并注入 `ELVES_ACP_CONN_ID` 环境变量。
 
     回收与换代分别记录诊断日志 `harness.antigravity_runtime_reclaim`（含 `scope: "session" | "host"`、`hostId`、`reason`、`idleMs`）与 `harness.antigravity_host_draining`。
     实现与测试见 `crates/elves-harness/src/antigravity/acp.rs`、`acp_pool.rs` 与 `runtime_reclaim.rs`。

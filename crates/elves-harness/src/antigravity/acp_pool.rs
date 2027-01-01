@@ -25,6 +25,15 @@ use super::quota_identity;
 
 /// 单共享 `Active` 宿主同时挂载的活跃会话上限；超过时新建同组并列进程接管新请求。
 pub(super) const MAX_SESSIONS_PER_HOST: usize = 8;
+/// 单实例常态空闲热待机 `Active` 宿主上限（用户确认，2026-12-28 OPT-046 决策 3B）。
+/// - 与 `runtime_reclaim::ReclaimPolicy::max_per_instance`（会话级默认上限 8）区分：同项目仍可在单宿主内
+///   复用挂载至多 8 个活跃会话，但跨多项目（多 `HostKey`）常态空闲热待机宿主数收紧为每实例最多 4 个；
+/// - 获取同实例第 5+ 个不同 `HostKey` 宿主前或周期回收超限时，优先同步关闭同实例 `0` 会话空宿主，其次解绑
+///   “全部挂载会话均非 `busy`、非 `pinned` 且安静满 30s”的最久空闲热待机宿主并关闭；
+/// - 硬不变量：若现有 `>= 4` 个宿主均含 `busy`、`< 30s` 刚激活或 `pinned` 会话（含 `AGY-018` 独立附属分叉宿主），
+///   必须直接放行新建宿主，严禁返回 `503` 或任何上限拒绝错误阻断真实多项目并发；待轮次结束空闲满 30s 后由
+///   `runtime_reclaim` 自动收敛回 `<= 4` 个宿主，满 5 分钟后继续收敛至 `0` 个宿主。
+pub(super) const MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE: usize = 4;
 /// 单共享宿主累计加载过的历史原生会话上限（含已 `session/close`）；达到后自动转 `Draining` 换代释放残留 `.db` 句柄。
 pub(super) const MAX_LOADED_HISTORY_PER_HOST: usize = 16;
 /// 宿主整树优雅退出的默认等待时长（超时强杀 `ProcessTree`）。
@@ -148,12 +157,30 @@ impl AcpHost {
         g.attached.is_empty() && g.pending_slots == 0
     }
 
-    #[cfg(test)]
     pub(super) fn pending_slots(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending_slots
+    }
+
+    /// 返回当前挂载在本宿主上的全部活跃会话条目 `(native_session_id, thread_id, attach_token)` 快照。
+    pub(super) fn attached_entries(&self) -> Vec<(String, String, u64)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attached
+            .iter()
+            .map(|(nid, (tid, tok))| (nid.clone(), tid.clone(), *tok))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn backdate_empty_since_for_test(&self, age: Duration) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.attached.is_empty() && g.pending_slots == 0 {
+            g.empty_since = Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now));
+        }
     }
 
     pub(super) fn empty_for(&self) -> Option<Duration> {
@@ -828,6 +855,118 @@ impl AcpPool {
             .await
     }
 
+    /// 只读检查池中是否已存在可直接复用的同 `HostKey` 健康 `Active` 宿主（用于获取前判断是否会新增宿主）。
+    pub(super) fn has_reusable_active_host(
+        &self,
+        key: &HostKey,
+        exclude_native_dirty: Option<&str>,
+        target_native: Option<&str>,
+    ) -> bool {
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        hosts.iter().any(|host| {
+            if host.key != *key || !host.client.is_healthy_for_pool() {
+                return false;
+            }
+            let g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state != HostState::Active {
+                return false;
+            }
+            if let Some(dirty_nid) = exclude_native_dirty
+                && !dirty_nid.is_empty()
+                && g.loaded_history.contains(dirty_nid)
+            {
+                return false;
+            }
+            if let Some(target_nid) = target_native
+                && !target_nid.is_empty()
+                && g.attached.contains_key(target_nid)
+            {
+                return false;
+            }
+            g.loaded_history.len() < MAX_LOADED_HISTORY_PER_HOST
+                && g.attached.len() + g.pending_slots < MAX_SESSIONS_PER_HOST
+        })
+    }
+
+    /// 返回指定实例下全部尚未进入 `Closing` 的存活宿主。
+    pub(super) fn instance_live_hosts(&self, instance_id: &str) -> Vec<Arc<AcpHost>> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::cleanup_dead_hosts_locked(&mut hosts);
+        hosts
+            .iter()
+            .filter(|h| h.key.instance_id == instance_id && h.state() != HostState::Closing)
+            .cloned()
+            .collect()
+    }
+
+    /// 决策 3B（OPT-046）：为指定实例即将新建不同 `HostKey` 宿主预腾热待机配额时，
+    /// 优先同步关闭同实例 `0` 会话且无预占位的空宿主（先关 `Draining` 空宿主，再按空置最久顺序关闭
+    /// 异 `HostKey` 的空 `Active` 宿主），直到同实例存活宿主数 `< max_hosts` 或无空宿主可关；
+    /// 绝不拒绝或返回 `503` 错误。返回实际关闭的空宿主数。
+    pub(super) async fn evict_empty_standby_hosts_for_new_host(
+        self: &Arc<Self>,
+        instance_id: &str,
+        exclude_key: Option<&HostKey>,
+        max_hosts: usize,
+        min_active_empty: Duration,
+        wait: Duration,
+    ) -> usize {
+        let live = self.instance_live_hosts(instance_id);
+        if live.len() < max_hosts {
+            return 0;
+        }
+        let need = live.len() + 1 - max_hosts;
+        let mut candidates: Vec<(Arc<AcpHost>, bool, Duration)> = live
+            .into_iter()
+            .filter_map(|h| {
+                let state = h.state();
+                if state == HostState::Closing {
+                    return None;
+                }
+                if state == HostState::Active && exclude_key.is_some_and(|k| h.key == *k) {
+                    return None;
+                }
+                let empty_for = h.empty_for()?;
+                let is_draining = state == HostState::Draining;
+                if !is_draining && empty_for < min_active_empty {
+                    return None;
+                }
+                Some((h, is_draining, empty_for))
+            })
+            .collect();
+        // 优先回收已退场 `Draining` 空宿主，再按空置最久顺序关闭异 `HostKey` 的 `0` 会话空 `Active` 宿主。
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+        let mut closed = 0usize;
+        for (host, is_draining, empty_for) in candidates {
+            if closed >= need {
+                break;
+            }
+            let min_empty = if is_draining {
+                Duration::ZERO
+            } else {
+                min_active_empty
+            };
+            if self
+                .try_close_host_if_empty(host.clone(), wait, is_draining, min_empty)
+                .await
+            {
+                closed += 1;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.antigravity_runtime_reclaim",
+                    json!({
+                        "scope": "host",
+                        "hostId": host.id,
+                        "instanceId": host.key.instance_id,
+                        "reason": "hostStandbyPreAcquire",
+                        "idleMs": empty_for.as_millis() as u64,
+                    }),
+                );
+            }
+        }
+        closed
+    }
+
     /// 获取或创建匹配的共享宿主并预占 1 个槽位，同时避开仍在执行目标 `target_native` 滞后解绑的宿主。
     pub(super) async fn acquire_or_spawn_for_session<F, Fut>(
         self: &Arc<Self>,
@@ -844,6 +983,16 @@ impl AcpPool {
         // 如果调用方自带兼容的预热宿主（例如 `/rewind` 刚并行预热完成的新进程），直接接棒成为新一代 Active 宿主。
         if let Some(bundle) = prewarmed.take() {
             if bundle.key == key && bundle.client.is_live() {
+                if !self.has_reusable_active_host(&key, None, None) {
+                    self.evict_empty_standby_hosts_for_new_host(
+                        &key.instance_id,
+                        Some(&key),
+                        MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE,
+                        Duration::ZERO,
+                        HOST_GRACEFUL_CLOSE_WAIT,
+                    )
+                    .await;
+                }
                 let (_, reservation) = self.register_host(bundle, true, false, None);
                 return Ok((reservation.expect("reserve_slot=true"), true));
             }
@@ -879,6 +1028,17 @@ impl AcpPool {
             {
                 return Ok((reservation, false));
             }
+
+            // 决策 3B（OPT-046）：冷启动新不同 HostKey 宿主前，若同实例已达常态热待机宿主上限（4），
+            // 优先同步关闭 0 会话空宿主释放内存；无空宿主可关时直接放行新建（绝不返回 503）。
+            self.evict_empty_standby_hosts_for_new_host(
+                &key.instance_id,
+                Some(&key),
+                MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE,
+                Duration::ZERO,
+                HOST_GRACEFUL_CLOSE_WAIT,
+            )
+            .await;
 
             let bundle = spawner().await?;
             let (_, reservation) = self.register_host(bundle, true, false, None);
@@ -1001,6 +1161,17 @@ impl AcpPool {
             return Ok(WarmHostResult::AlreadyWarm);
         }
 
+        // 决策 3B（OPT-046）：预热新不同 HostKey 宿主前先同步关闭同实例 0 会话空宿主，
+        // 避免连续切项目浏览预热时堆积超过 4 个空置宿主。
+        self.evict_empty_standby_hosts_for_new_host(
+            &key.instance_id,
+            Some(&key),
+            MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE,
+            Duration::ZERO,
+            HOST_GRACEFUL_CLOSE_WAIT,
+        )
+        .await;
+
         let bundle = spawner().await?;
         let fp = (!skills_mcp_fingerprint.is_empty()).then(|| skills_mcp_fingerprint.to_owned());
         match self.try_register_warm_host_if_absent(bundle, exclude_native_dirty, fp) {
@@ -1108,6 +1279,35 @@ impl AcpPool {
         }
     }
 
+    fn emit_host_draining_log(host: &AcpHost, reason: &str) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "harness.antigravity_host_draining",
+            json!({
+                "hostId": host.id,
+                "instanceId": host.key.instance_id,
+                "reason": reason,
+                "activeSessions": host.active_session_count(),
+                "loadedHistory": host.loaded_history_count(),
+            }),
+        );
+    }
+
+    fn drain_matching_hosts(
+        self: &Arc<Self>,
+        reason: &'static str,
+        predicate: impl Fn(&Arc<AcpHost>) -> bool,
+    ) -> Vec<Arc<AcpHost>> {
+        let matched: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts.iter().filter(|h| predicate(h)).cloned().collect()
+        };
+        for host in &matched {
+            self.drain_host(host, reason);
+        }
+        matched
+    }
+
     /// 将指定宿主标为 `Draining`（已处于 `Closing` 不变）；若当前已无活跃会话与预占位，立即异步优雅退出。
     pub(super) fn drain_host(self: &Arc<Self>, host: &Arc<AcpHost>, reason: &'static str) -> bool {
         let (changed, should_close) = {
@@ -1126,16 +1326,7 @@ impl AcpPool {
             }
         };
         if changed {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "harness.antigravity_host_draining",
-                json!({
-                    "hostId": host.id,
-                    "instanceId": host.key.instance_id,
-                    "reason": reason,
-                    "activeSessions": host.active_session_count(),
-                    "loadedHistory": host.loaded_history_count(),
-                }),
-            );
+            Self::emit_host_draining_log(host, reason);
         }
         if should_close {
             self.spawn_close_host_if_empty(host.clone(), HOST_GRACEFUL_CLOSE_WAIT, reason);
@@ -1167,25 +1358,13 @@ impl AcpPool {
         keep_auto_compact: Option<Option<&str>>,
         reason: &'static str,
     ) -> Vec<Arc<AcpHost>> {
-        let matched: Vec<Arc<AcpHost>> = {
-            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            Self::cleanup_dead_hosts_locked(&mut hosts);
-            hosts
-                .iter()
-                .filter(|h| {
-                    h.key.instance_id == instance_id
-                        && match keep_auto_compact {
-                            Some(target) => h.key.auto_compact_override.as_deref() != target,
-                            None => true,
-                        }
-                })
-                .cloned()
-                .collect()
-        };
-        for host in &matched {
-            self.drain_host(host, reason);
-        }
-        matched
+        self.drain_matching_hosts(reason, |h| {
+            h.key.instance_id == instance_id
+                && match keep_auto_compact {
+                    Some(target) => h.key.auto_compact_override.as_deref() != target,
+                    None => true,
+                }
+        })
     }
 
     /// 用户要求（2026-12-08，方案 A）：新建/恢复/分叉前若检测到同 `HostKey` 现有 `Active` 宿主的
@@ -1200,46 +1379,21 @@ impl AcpPool {
         if expected_fingerprint.is_empty() {
             return Vec::new();
         }
-        let matched: Vec<Arc<AcpHost>> = {
-            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            Self::cleanup_dead_hosts_locked(&mut hosts);
-            hosts
-                .iter()
-                .filter(|h| {
-                    if h.key != *key {
-                        return false;
-                    }
-                    let g = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    (g.state == HostState::Active
-                        || (g.state == HostState::Draining && !g.migrate_on_idle))
-                        && g.skills_mcp_fingerprint
-                            .as_deref()
-                            .is_some_and(|fp| !fp.is_empty() && fp != expected_fingerprint)
-                })
-                .cloned()
-                .collect()
-        };
-        for host in &matched {
-            self.drain_host(host, reason);
-        }
-        matched
+        self.drain_matching_hosts(reason, |h| {
+            if h.key != *key {
+                return false;
+            }
+            let g = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (g.state == HostState::Active || (g.state == HostState::Draining && !g.migrate_on_idle))
+                && g.skills_mcp_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| !fp.is_empty() && fp != expected_fingerprint)
+        })
     }
 
     /// 将所有实例的现有 `Active` 宿主温和标为 `Draining`（用于设置页全局 Skills / MCP 变更后平滑换代）。
     pub(super) fn drain_all_hosts(self: &Arc<Self>, reason: &'static str) -> Vec<Arc<AcpHost>> {
-        let matched: Vec<Arc<AcpHost>> = {
-            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            Self::cleanup_dead_hosts_locked(&mut hosts);
-            hosts
-                .iter()
-                .filter(|h| !h.requires_idle_migration())
-                .cloned()
-                .collect()
-        };
-        for host in &matched {
-            self.drain_host(host, reason);
-        }
-        matched
+        self.drain_matching_hosts(reason, |h| !h.requires_idle_migration())
     }
 
     /// 返回所有“曾加载过 `native_id`、当前已不在 `attached` 活跃集合中且仍存活”的本机共享宿主 OS PID。
@@ -1427,16 +1581,7 @@ impl AcpPool {
             }
         }
         for (host, reason) in drained_busy_log {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "harness.antigravity_host_draining",
-                json!({
-                    "hostId": host.id,
-                    "instanceId": host.key.instance_id,
-                    "reason": reason,
-                    "activeSessions": host.active_session_count(),
-                    "loadedHistory": host.loaded_history_count(),
-                }),
-            );
+            Self::emit_host_draining_log(&host, reason);
         }
 
         let use_deletion_close = for_deletion && busy.is_empty();
@@ -2475,5 +2620,69 @@ mod tests {
         }
         assert_eq!(h_parent.state(), HostState::Active);
         assert!(h_parent.has_attached_token("nid-parent", 1));
+    }
+
+    #[tokio::test]
+    async fn standby_host_cap_constant_and_empty_eviction_before_fifth_key_allows_busy_overflow() {
+        assert_eq!(
+            MAX_IDLE_STANDBY_HOSTS_PER_INSTANCE, 4,
+            "OPT-046 决策 3B：单实例常态热待机宿主上限必须为 4"
+        );
+        let pool = new_pool();
+        let spawns = Arc::new(AtomicUsize::new(0));
+
+        // 1) 同实例先建立 4 个不同项目的 0 会话空 Active 宿主，按空置时长排序：h1(90s) > h2(60s) > h3(40s) > h4(10s)。
+        let mut empty_hosts = Vec::new();
+        for (idx, age_secs) in [(1usize, 90u64), (2, 60), (3, 40), (4, 10)] {
+            let k = key("antigravity:local", &format!("e:\\cap-empty-{idx}"), false);
+            let (res, cold) = acquire_mock(&pool, &k, None, Some(&spawns)).await;
+            assert!(cold);
+            let host = res.host().clone();
+            drop(res);
+            host.backdate_empty_since_for_test(Duration::from_secs(age_secs));
+            empty_hosts.push(host);
+        }
+        assert_eq!(pool.instance_live_hosts("antigravity:local").len(), 4);
+
+        // 获取第 5 个不同 HostKey 宿主前，必须优先同步关闭空置最久的 h1（90s），新建后总存活宿主保持 == 4。
+        let k5 = key("antigravity:local", "e:\\cap-empty-5", false);
+        let (r5, cold5) = acquire_mock(&pool, &k5, None, Some(&spawns)).await;
+        assert!(cold5);
+        let h5 = r5.commit_with_token("nid-5", "t-5", 1);
+        assert!(
+            empty_hosts[0].client.has_exited(),
+            "获取第 5 个宿主前应优先关闭空置最久的 0 会话空宿主 h1"
+        );
+        assert_eq!(pool.instance_live_hosts("antigravity:local").len(), 4);
+        assert!(empty_hosts[1].client.is_live());
+        assert!(empty_hosts[2].client.is_live());
+        assert!(empty_hosts[3].client.is_live());
+
+        // 2) 将剩余 3 个空宿主均挂载活跃会话（4 个宿主全部非空），再获取第 5、第 6 个不同 HostKey 宿主：
+        //    必须全部直接放行（0 次 503/错误），绝不阻断真实多项目并发。
+        for (i, idx) in [2usize, 3, 4].into_iter().enumerate() {
+            let k = key("antigravity:local", &format!("e:\\cap-empty-{idx}"), false);
+            let (r, cold) = acquire_mock(&pool, &k, None, Some(&spawns)).await;
+            assert!(!cold, "应直接复用已有空 Active 宿主");
+            let _ = r.commit_with_token(&format!("nid-live-{i}"), &format!("t-live-{i}"), 1);
+        }
+        assert!(h5.active_session_count() == 1);
+
+        let k6 = key("antigravity:local", "e:\\cap-overflow-6", false);
+        let (r6, cold6) = acquire_mock(&pool, &k6, None, Some(&spawns)).await;
+        assert!(cold6);
+        let h6 = r6.commit_with_token("nid-6", "t-6", 1);
+
+        let k7 = key("antigravity:local", "e:\\cap-overflow-7", false);
+        let (r7, cold7) = acquire_mock(&pool, &k7, None, Some(&spawns)).await;
+        assert!(cold7);
+        let h7 = r7.commit_with_token("nid-7", "t-7", 1);
+
+        assert_eq!(
+            pool.instance_live_hosts("antigravity:local").len(),
+            6,
+            "现有宿主全部非空时获取第 5、6 个不同项目宿主必须全部放行"
+        );
+        assert!(h6.client.is_live() && h7.client.is_live());
     }
 }

@@ -227,7 +227,11 @@ pub(super) fn write_sparse_transcript_tail(path: &Path, base_len: u64, tail: &[u
     file.write_all(tail).unwrap();
 }
 
-pub(super) fn write_fake_node_wrapper(dir: &Path, stem: &str, js_body: &str) -> PathBuf {
+pub(in crate::antigravity) fn write_fake_node_wrapper(
+    dir: &Path,
+    stem: &str,
+    js_body: &str,
+) -> PathBuf {
     let js_path = dir.join(format!("{stem}.js"));
     std::fs::write(&js_path, js_body).unwrap();
     #[cfg(windows)]

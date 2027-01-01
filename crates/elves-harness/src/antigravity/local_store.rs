@@ -244,8 +244,21 @@ async fn run_local_store_wsl_script_with_policy(
     subject: &str,
     overflow_msg: &str,
 ) -> anyhow::Result<crate::wsl_python::RunOutput> {
-    match crate::wsl_worker::run_pooled_script_with_policy(req, wake_policy).await {
+    let result = match wake_policy {
+        crate::wsl_gateway::WakePolicy::RequireRunning => {
+            crate::wsl_worker::run_background_readonly_script(req).await
+        }
+        crate::wsl_gateway::WakePolicy::AllowWake(_) => {
+            crate::wsl_worker::run_pooled_script_with_policy(req, wake_policy).await
+        }
+    };
+    match result {
         Ok(out) => Ok(out),
+        Err(err) if crate::wsl_worker::is_cold_passive_skipped_run_error(&err) => Err(
+            anyhow::Error::new(crate::wsl_sidecar::SidecarError::ColdPassiveSkipped {
+                distro: req.distribution.to_owned(),
+            }),
+        ),
         Err(err) if err.is_wsl_stopped() => {
             anyhow::bail!("WSL 发行版 {} 当前已停止，跳过{subject}", req.distribution);
         }

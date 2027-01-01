@@ -89,10 +89,23 @@ pub(in crate::claude) struct CliSpec {
     pub(in crate::claude) attach_only: bool,
 }
 
+pub(in crate::claude) enum ReaderTransport {
+    /// 本机 Windows 进程内 Rust 读取器或测试 duplex 通道。
+    Pipe(Io),
+    /// WSL 单 `(distro, user)` 多路复用 `WslSidecar` 订阅句柄（零独立 WSL 子进程）。
+    Sidecar(crate::wsl_sidecar::SidecarWatchHandle),
+}
+
 #[async_trait]
 pub(in crate::claude) trait Backend: Send + Sync + 'static {
     async fn spawn_cli(&self, spec: &CliSpec) -> anyhow::Result<Io>;
-    async fn spawn_reader(&self, native_id: &str) -> anyhow::Result<Io>;
+    /// 启动或订阅会话历史读取器；`(last_offset, last_inode)` 供 Sidecar 重连时按已提交水位续订增量。
+    async fn spawn_reader(
+        &self,
+        native_id: &str,
+        last_offset: u64,
+        last_inode: u64,
+    ) -> anyhow::Result<ReaderTransport>;
 }
 
 #[derive(Clone, Debug)]
@@ -170,11 +183,100 @@ struct Line {
     done: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+enum ReaderHandle {
+    Pipe {
+        writer: mpsc::UnboundedSender<Line>,
+        guard: Box<dyn std::any::Any + Send>,
+    },
+    Sidecar {
+        handle: Arc<crate::wsl_sidecar::SidecarWatchHandle>,
+    },
+}
+
 struct ReaderConn {
-    writer: mpsc::UnboundedSender<Line>,
-    guard: Box<dyn std::any::Any + Send>,
-    /// 第几次启动的读取器：旧读取器迟到的结束通知不能摘掉后来重新启动的那个。
+    handle: ReaderHandle,
+    /// 第几次启动/订阅的读取器：旧读取器迟到的结束通知不能摘掉后来重新启动的那个。
     generation: u64,
+}
+
+async fn unwatch_sidecar_handle(mut handle: Arc<crate::wsl_sidecar::SidecarWatchHandle>) {
+    // 钝化 Draining 前已确认无在途控制帧，通常首次 try_unwrap 即可拿回所有权并显式 unwatch；
+    // 若释放瞬间有短暂并发引用，小窗口等待后让出 Drop 兜底自动解除订阅。
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match Arc::try_unwrap(handle) {
+            Ok(owned) => {
+                owned.unwatch().await;
+                return;
+            }
+            Err(shared) => {
+                if Instant::now() >= deadline {
+                    drop(shared);
+                    return;
+                }
+                handle = shared;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+fn map_sidecar_reader_error(err: crate::wsl_sidecar::SidecarError) -> ReaderFailure {
+    match err {
+        crate::wsl_sidecar::SidecarError::Remote {
+            code,
+            message,
+            not_sent,
+            ..
+        } => ReaderFailure {
+            code,
+            message,
+            not_sent,
+        },
+        crate::wsl_sidecar::SidecarError::Forbidden { code, message }
+        | crate::wsl_sidecar::SidecarError::Conflict { code, message }
+        | crate::wsl_sidecar::SidecarError::PayloadTooLarge { code, message }
+        | crate::wsl_sidecar::SidecarError::InvalidEncoding { code, message } => ReaderFailure {
+            code,
+            message,
+            not_sent: true,
+        },
+        crate::wsl_sidecar::SidecarError::WslStopped(stopped) => ReaderFailure {
+            code: "ESESSION".to_owned(),
+            message: stopped.to_string(),
+            not_sent: true,
+        },
+        crate::wsl_sidecar::SidecarError::ShuttingDown { reason } => ReaderFailure {
+            code: "ESESSION".to_owned(),
+            message: format!("WSL Sidecar 正在关闭：{reason}"),
+            not_sent: true,
+        },
+        crate::wsl_sidecar::SidecarError::ColdPassiveSkipped { distro } => ReaderFailure {
+            code: "ESESSION".to_owned(),
+            message: format!("WSL 发行版 {distro} Sidecar 未启动"),
+            not_sent: true,
+        },
+        crate::wsl_sidecar::SidecarError::SlotColdForInFlight { distro } => ReaderFailure {
+            code: "ESESSION".to_owned(),
+            message: format!("WSL 发行版 {distro} 原 Sidecar 已关闭，无法续接在途事务"),
+            not_sent: true,
+        },
+        crate::wsl_sidecar::SidecarError::PreDispatchDisconnected { reason } => {
+            ReaderFailure::local(&format!("Claude 历史读取器派发前连接失败：{reason}"), true)
+        }
+        crate::wsl_sidecar::SidecarError::AfterDispatchDisconnected { reason } => {
+            ReaderFailure::local(&format!("Claude 历史读取器派发后连接断开：{reason}"), false)
+        }
+        crate::wsl_sidecar::SidecarError::Timeout(_) => {
+            ReaderFailure::local("Claude 历史读取器回执等待超时", false)
+        }
+        crate::wsl_sidecar::SidecarError::StdoutLimitExceeded { .. } => {
+            ReaderFailure::local("Claude 历史读取器输出超过大小限制", false)
+        }
+        crate::wsl_sidecar::SidecarError::Io(io_err) => {
+            ReaderFailure::local(&format!("Claude 历史读取器连接失败：{io_err}"), false)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -289,6 +391,13 @@ struct Inner {
     reader_finished_gen: AtomicU64,
     reader_pending: ReaderWaiters,
     reader_frame: StdMutex<Option<Value>>,
+    /// 已应用到 `reader_frame` 的原生转录偏移与 inode 基线（供 `AppendDelta` 校验与重连续订）。
+    transcript_baseline: StdMutex<super::TranscriptBaseline>,
+    /// 增量偏移/inode 失配时单飞触发一次全量 `FullSnapshot` 重同步，防重同步风暴。
+    delta_resync_inflight: AtomicBool,
+    /// OPT-046（MUST-1）：单会话快照超 32 MiB 收到 `shared_frame_too_large` 后锁存降级屏障，
+    /// 阻断后续失配 `shared_delta` 反复调用 `trigger_full_snapshot_resync` 引发重扫风暴；成功应用合法全量快照后复位。
+    snapshot_oversized_degraded: AtomicBool,
     /// 已通过 FIFO `out` 发出给上层的快照用户行 `(uuid, attachment.source_uuid)` 列表：
     /// 保证 `preview_loop` 只在上层已收到对应 `queued_command` 附件行后才切换 `native_user_id`，零竞态。
     emitted_reader_users: StdMutex<Vec<(String, Option<String>)>>,
@@ -367,6 +476,9 @@ pub(super) fn start(
         reader_finished_gen: AtomicU64::new(0),
         reader_pending: StdMutex::new(HashMap::new()),
         reader_frame: StdMutex::new(None),
+        transcript_baseline: StdMutex::new(super::TranscriptBaseline::default()),
+        delta_resync_inflight: AtomicBool::new(false),
+        snapshot_oversized_degraded: AtomicBool::new(false),
         emitted_reader_users: StdMutex::new(Vec::new()),
         warm_only: AtomicBool::new(false),
         reader_bytes: AtomicUsize::new(0),
@@ -466,21 +578,18 @@ async fn read_host(inner: Arc<Inner>, reader: impl AsyncRead + Send + Unpin + 's
     let reader_conn = inner.reader.lock().await.take();
     if let Some(reader_conn) = reader_conn {
         let generation = reader_conn.generation;
-        drop(reader_conn.writer);
-        // 等待读泵把读取器在 stdin EOF 时可能发出的最后快照（如 retired_usage）全部读完。
-        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-            loop {
-                let notified = inner.reader_exited.notified();
-                if inner.reader_finished_gen.load(Ordering::Acquire) >= generation
-                    || inner.reader_generation.load(Ordering::Acquire) != generation
-                {
-                    break;
-                }
-                notified.await;
+        match reader_conn.handle {
+            ReaderHandle::Pipe { writer, guard } => {
+                drop(writer);
+                // 等待读泵把读取器在 stdin EOF 时可能发出的最后快照（如 retired_usage）全部读完。
+                wait_reader_exit_for_generation(&inner, generation).await;
+                shutdown_io_guard(guard).await;
             }
-        })
-        .await;
-        shutdown_io_guard(reader_conn.guard).await;
+            ReaderHandle::Sidecar { handle } => {
+                unwatch_sidecar_handle(handle).await;
+                wait_reader_exit_for_generation(&inner, generation).await;
+            }
+        }
     }
     // 刷出最新合并快照（含刚刚收到的读取器尾帧），保证进入 `inner.out` FIFO 队列在通道闭合前送达上层。
     inner.emit_if_changed();
@@ -492,6 +601,21 @@ async fn read_host(inner: Arc<Inner>, reader: impl AsyncRead + Send + Unpin + 's
         drop(cli.writer);
         shutdown_io_guard(cli.guard).await;
     }
+}
+
+async fn wait_reader_exit_for_generation(inner: &Inner, generation: u64) {
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let notified = inner.reader_exited.notified();
+            if inner.reader_finished_gen.load(Ordering::Acquire) >= generation
+                || inner.reader_generation.load(Ordering::Acquire) != generation
+            {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
 }
 
 impl Inner {
@@ -722,7 +846,7 @@ impl Inner {
             let (spawned_reader, _) = match boot {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.reader.lock().await.take();
+                    self.drop_reader_conn().await;
                     return Err(err);
                 }
             };
@@ -1523,26 +1647,65 @@ impl Inner {
         if guard.is_some() {
             return Ok(false);
         }
-        let io = self
+        let (last_offset, last_inode) = {
+            let base = *lock(&self.transcript_baseline);
+            if base.initialized {
+                (base.offset, base.inode)
+            } else {
+                (0, 0)
+            }
+        };
+        let transport = self
             .backend
-            .spawn_reader(&self.spec.native_id)
+            .spawn_reader(&self.spec.native_id, last_offset, last_inode)
             .await
             .map_err(|failure| {
                 PeerError::plain(format!("无法启动 Claude 历史读取器：{failure}"), true)
             })?;
-        let (writer, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(write_lines(receiver, io.writer));
         let generation = self.reader_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *guard = Some(ReaderConn {
-            writer,
-            guard: io.guard,
-            generation,
-        });
-        if let Some(stderr) = io.stderr {
-            tokio::spawn(drain_stderr(stderr));
+        match transport {
+            ReaderTransport::Pipe(io) => {
+                let (writer, receiver) = mpsc::unbounded_channel();
+                tokio::spawn(write_lines(receiver, io.writer));
+                *guard = Some(ReaderConn {
+                    handle: ReaderHandle::Pipe {
+                        writer,
+                        guard: io.guard,
+                    },
+                    generation,
+                });
+                if let Some(stderr) = io.stderr {
+                    tokio::spawn(drain_stderr(stderr));
+                }
+                tokio::spawn(read_reader(self.clone(), generation, io.reader));
+            }
+            ReaderTransport::Sidecar(mut handle) => {
+                let events_rx = handle.take_events_rx();
+                *guard = Some(ReaderConn {
+                    handle: ReaderHandle::Sidecar {
+                        handle: Arc::new(handle),
+                    },
+                    generation,
+                });
+                tokio::spawn(read_sidecar_events(self.clone(), generation, events_rx));
+            }
         }
-        tokio::spawn(read_reader(self.clone(), generation, io.reader));
         Ok(true)
+    }
+
+    async fn drop_reader_conn(&self) {
+        let conn = self.reader.lock().await.take();
+        if let Some(conn) = conn {
+            match conn.handle {
+                ReaderHandle::Pipe { writer, guard } => {
+                    drop(writer);
+                    shutdown_io_guard(guard).await;
+                }
+                ReaderHandle::Sidecar { handle } => {
+                    unwatch_sidecar_handle(handle).await;
+                }
+            }
+        }
     }
 
     async fn send_reader_initialize(self: &Arc<Self>) -> Result<Value, PeerError> {
@@ -1552,7 +1715,7 @@ impl Inner {
         match self.reader_request(init).await {
             Ok(response) => Ok(response["contextConfiguration"].clone()),
             Err(failure) => {
-                self.reader.lock().await.take();
+                self.drop_reader_conn().await;
                 Err(PeerError::plain(
                     format!("Claude 历史读取器初始化失败：{}", failure.message),
                     true,
@@ -1582,7 +1745,7 @@ impl Inner {
         let started = Instant::now();
         if let Err(failure) = self.start_reader().await {
             // 初始化失败的读取器不能留着当作可用：未初始化时它对同步请求直接答成功，却不读任何记录。
-            self.reader.lock().await.take();
+            self.drop_reader_conn().await;
             diagnose(
                 "reader_restart_failed",
                 &self.spec.native_id,
@@ -1613,16 +1776,31 @@ impl Inner {
     }
 
     /// 只写给当前读取器，不触发重新启动：用于初始化本身，以及不应为它等待读取器启动的显示信号。
-    async fn reader_request(&self, request: Value) -> Result<Value, ReaderFailure> {
+    async fn reader_request(self: &Arc<Self>, request: Value) -> Result<Value, ReaderFailure> {
         self.reader_request_with_timeout(request, READER_CONTROL_TIMEOUT)
             .await
     }
 
     async fn reader_request_with_timeout(
-        &self,
+        self: &Arc<Self>,
         request: Value,
         timeout: Duration,
     ) -> Result<Value, ReaderFailure> {
+        let sidecar_handle = {
+            let guard = self.reader.lock().await;
+            match guard.as_ref().map(|conn| &conn.handle) {
+                Some(ReaderHandle::Sidecar { handle }) => Some(Arc::clone(handle)),
+                Some(ReaderHandle::Pipe { .. }) | None => None,
+            }
+        };
+        if let Some(handle) = sidecar_handle {
+            let response = handle
+                .control(request, timeout)
+                .await
+                .map_err(map_sidecar_reader_error)?;
+            self.absorb_sidecar_control_response(&response).await;
+            return Ok(response);
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
         lock(&self.reader_pending).insert(id.clone(), sender);
@@ -1633,9 +1811,11 @@ impl Inner {
         bytes.push(b'\n');
         let sent = {
             let guard = self.reader.lock().await;
-            match guard.as_ref() {
-                Some(reader) => reader.writer.send(Line { bytes, done: None }).is_ok(),
-                None => false,
+            match guard.as_ref().map(|conn| &conn.handle) {
+                Some(ReaderHandle::Pipe { writer, .. }) => {
+                    writer.send(Line { bytes, done: None }).is_ok()
+                }
+                _ => false,
             }
         };
         let outcome = if sent {
@@ -1649,6 +1829,158 @@ impl Inner {
         };
         lock(&self.reader_pending).remove(&id);
         outcome
+    }
+
+    async fn absorb_sidecar_control_response(self: &Arc<Self>, response: &Value) {
+        if let Some(snapshot) = response.get("snapshot").filter(|v| v.is_object())
+            && let Some((payload, cursor)) = super::parse_shared_transcript_payload(
+                "shared_snapshot",
+                None,
+                None,
+                snapshot.clone(),
+            )
+        {
+            self.apply_reader_transcript_payload(payload, cursor).await;
+        }
+        if let Some(delta) = response.get("delta").filter(|v| v.is_object())
+            && let Some((payload, cursor)) =
+                super::parse_shared_transcript_payload("shared_delta", None, None, delta.clone())
+        {
+            self.apply_reader_transcript_payload(payload, cursor).await;
+        }
+        if let Some(intent) = response.get("delivery_intent").filter(|v| v.is_object()) {
+            self.on_reader_frame(json!({
+                "type": "shared_delivery_intent",
+                "intent": intent,
+            }))
+            .await;
+        }
+        if let Some(native_control) = response
+            .get("native_command_control")
+            .filter(|v| v.is_object())
+        {
+            self.on_reader_frame(json!({
+                "type": "shared_native_command_intent",
+                "native_control": native_control,
+            }))
+            .await;
+        }
+    }
+
+    async fn apply_reader_transcript_payload(
+        self: &Arc<Self>,
+        payload: super::SharedTranscriptPayload,
+        cursor: Option<(u64, u64)>,
+    ) {
+        let is_delta = matches!(payload, super::SharedTranscriptPayload::AppendDelta { .. });
+        let apply_result = {
+            let mut reader = lock(&self.reader_frame);
+            let mut baseline = lock(&self.transcript_baseline);
+            match super::apply_shared_transcript_payload(
+                &mut reader,
+                &mut baseline,
+                payload,
+                cursor,
+            ) {
+                Ok(()) => {
+                    if let Some(snapshot) = reader.as_ref() {
+                        self.remember_reader_state(snapshot);
+                    }
+                    let committed = baseline
+                        .initialized
+                        .then_some((baseline.offset, baseline.inode));
+                    Ok(committed)
+                }
+                Err(mismatch) => Err(mismatch),
+            }
+        };
+        match apply_result {
+            Ok(committed) => {
+                if !is_delta {
+                    self.delta_resync_inflight.store(false, Ordering::Release);
+                    self.snapshot_oversized_degraded
+                        .store(false, Ordering::Release);
+                }
+                self.reader_rev.fetch_add(1, Ordering::AcqRel);
+                self.dirty.notify_one();
+                if let Some((offset, inode)) = committed {
+                    let sidecar_handle = {
+                        let guard = self.reader.lock().await;
+                        match guard.as_ref().map(|conn| &conn.handle) {
+                            Some(ReaderHandle::Sidecar { handle }) => Some(Arc::clone(handle)),
+                            _ => None,
+                        }
+                    };
+                    if let Some(handle) = sidecar_handle {
+                        handle.update_committed_progress(offset, inode);
+                    }
+                }
+            }
+            Err(mismatch) => {
+                diagnose(
+                    "delta_mismatch_resync",
+                    &self.spec.native_id,
+                    json!({"reason": format!("{mismatch:?}")}),
+                );
+                self.trigger_full_snapshot_resync();
+            }
+        }
+    }
+
+    fn trigger_full_snapshot_resync(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire)
+            || self.snapshot_oversized_degraded.load(Ordering::Acquire)
+            || self.delta_resync_inflight.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let _ = inner
+                .reader_control(json!({"subtype": "shared_sync", "full_snapshot": true}))
+                .await;
+            inner.delta_resync_inflight.store(false, Ordering::Release);
+            inner.emit_if_changed();
+        });
+    }
+
+    fn handle_oversized_frame_degradation(&self, payload: Value) {
+        // OPT-046（MUST-1）：单会话快照超 32 MiB 上限时锁存单会话降级屏障并记诊断，
+        // 绝不触发重连或循环全量重同步风暴。
+        self.snapshot_oversized_degraded
+            .store(true, Ordering::Release);
+        diagnose("sidecar_frame_too_large", &self.spec.native_id, payload);
+    }
+
+    async fn on_sidecar_push(self: &Arc<Self>, push: crate::wsl_sidecar::SidecarPushFrame) {
+        let event_type = push.event_type.as_str();
+        if event_type == "shared_frame_too_large" {
+            self.handle_oversized_frame_degradation(push.payload);
+            return;
+        }
+        if matches!(event_type, "shared_snapshot" | "shared_delta") {
+            let payload_len = serde_json::to_vec(&push.payload).map_or(0, |v| v.len());
+            if event_type == "shared_snapshot" {
+                self.reader_bytes.store(payload_len, Ordering::Release);
+            } else {
+                self.reader_bytes.fetch_add(payload_len, Ordering::AcqRel);
+            }
+            if let Some((parsed, cursor)) = super::parse_shared_transcript_payload(
+                event_type,
+                push.offset,
+                push.inode,
+                push.payload,
+            ) {
+                self.apply_reader_transcript_payload(parsed, cursor).await;
+            }
+            return;
+        }
+        let mut frame = push.payload;
+        if let Some(obj) = frame.as_object_mut() {
+            obj.entry("type".to_owned())
+                .or_insert_with(|| json!(push.event_type));
+        }
+        self.on_reader_frame(frame).await;
     }
 
     async fn on_reader_frame(self: &Arc<Self>, frame: Value) {
@@ -1671,12 +2003,22 @@ impl Inner {
                     let _ = sender.send(result);
                 }
             }
+            Some("shared_frame_too_large") => {
+                self.handle_oversized_frame_degradation(frame);
+            }
             Some("shared_snapshot") => {
-                self.remember_reader_state(&frame);
-                let mut reader = lock(&self.reader_frame);
-                *reader = Some(frame);
-                self.reader_rev.fetch_add(1, Ordering::AcqRel);
-                self.dirty.notify_one();
+                if let Some((payload, cursor)) =
+                    super::parse_shared_transcript_payload("shared_snapshot", None, None, frame)
+                {
+                    self.apply_reader_transcript_payload(payload, cursor).await;
+                }
+            }
+            Some("shared_delta") => {
+                if let Some((payload, cursor)) =
+                    super::parse_shared_transcript_payload("shared_delta", None, None, frame)
+                {
+                    self.apply_reader_transcript_payload(payload, cursor).await;
+                }
             }
             Some("shared_compaction_started") if frame["native_id"] == self.spec.native_id => {
                 let mut reader = lock(&self.reader_frame);
@@ -1695,13 +2037,28 @@ impl Inner {
             }
             // 派发意图与命令意图必须在对应写入之前到达上层，用于重启后核对而不是盲目重发。
             Some("shared_delivery_intent") => {
+                let uuid =
+                    elves_protocol_types::LocalIntentRef::new(&frame["intent"]).native_uuid();
+                let mut duplicate = false;
                 if let Some(pending) = lock(&self.initialize_request)
                     .get_mut("pending")
                     .and_then(Value::as_array_mut)
                 {
-                    pending.push(frame["intent"].clone());
+                    if let Some(uid) = uuid
+                        && !uid.is_empty()
+                        && pending.iter().any(|item| {
+                            elves_protocol_types::LocalIntentRef::new(item).native_uuid()
+                                == Some(uid)
+                        })
+                    {
+                        duplicate = true;
+                    } else {
+                        pending.push(frame["intent"].clone());
+                    }
                 }
-                let _ = self.out.send(frame);
+                if !duplicate {
+                    let _ = self.out.send(frame);
+                }
             }
             Some("shared_native_command_intent") => {
                 self.remember_reader_state(&frame);
@@ -2619,6 +2976,8 @@ async fn read_reader(
             }
             if frame["type"] == "shared_snapshot" {
                 inner.reader_bytes.store(line.len(), Ordering::Release);
+            } else if frame["type"] == "shared_delta" {
+                inner.reader_bytes.fetch_add(line.len(), Ordering::AcqRel);
             }
             inner.on_reader_frame(frame).await;
         }
@@ -2626,23 +2985,40 @@ async fn read_reader(
     inner.on_reader_exit(generation).await;
 }
 
+async fn read_sidecar_events(
+    inner: Arc<Inner>,
+    generation: u64,
+    events_rx: Option<mpsc::Receiver<crate::wsl_sidecar::SidecarPushFrame>>,
+) {
+    if let Some(mut rx) = events_rx {
+        while let Some(push) = rx.recv().await {
+            if inner.reader_generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            inner.on_sidecar_push(push).await;
+        }
+    }
+    inner.on_reader_exit(generation).await;
+}
+
+async fn wait_coalesced_window(inner: &Inner, trigger: &Notify, delay: Duration) -> bool {
+    tokio::select! {
+        _ = trigger.notified() => {}
+        _ = inner.closed_notify.notified() => return false,
+    }
+    if inner.closed.load(Ordering::Acquire) {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = inner.closed_notify.notified() => return false,
+    }
+    !inner.closed.load(Ordering::Acquire)
+}
+
 /// 合并读取器快照与实时状态后发给上层；只在任一侧变化时发送。
 async fn emit_loop(inner: Arc<Inner>) {
-    loop {
-        tokio::select! {
-            _ = inner.dirty.notified() => {}
-            _ = inner.closed_notify.notified() => return,
-        }
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(SNAPSHOT_COALESCE) => {}
-            _ = inner.closed_notify.notified() => return,
-        }
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
+    while wait_coalesced_window(&inner, &inner.dirty, SNAPSHOT_COALESCE).await {
         if !inner.emit_snapshot(false) {
             continue;
         }
@@ -2673,21 +3049,7 @@ fn extract_reader_users(reader: &Value) -> Vec<(String, Option<String>)> {
 }
 
 async fn preview_loop(inner: Arc<Inner>) {
-    loop {
-        tokio::select! {
-            _ = inner.preview_dirty.notified() => {}
-            _ = inner.closed_notify.notified() => return,
-        }
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(PREVIEW_INTERVAL) => {}
-            _ = inner.closed_notify.notified() => return,
-        }
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
+    while wait_coalesced_window(&inner, &inner.preview_dirty, PREVIEW_INTERVAL).await {
         let frame = {
             let reader_users = lock(&inner.emitted_reader_users);
             inner.state(|state| state.preview_frame_with_users(&reader_users))

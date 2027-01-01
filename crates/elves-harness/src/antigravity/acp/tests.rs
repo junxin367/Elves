@@ -1785,3 +1785,166 @@ async fn trigger_test_elicitation(
         "{label}"
     );
 }
+
+#[tokio::test]
+async fn supervised_wsl_child_stdin_eof_exits_under_200ms_during_concurrent_breakaway_spawn() {
+    use elves_core::process::{
+        DetachedChild, DetachedSpawnOptions, IsolatedStdio, hidden_command, hidden_tokio_command,
+        spawn_hidden_detached,
+    };
+    use std::process::Stdio;
+    use tokio::io::AsyncBufReadExt;
+
+    const STAGE_VAR: &str = "ELVES_TEST_SUPERVISED_BREAKAWAY_EOF_STAGE";
+    const TEST_NAME: &str = "antigravity::acp::tests::supervised_wsl_child_stdin_eof_exits_under_200ms_during_concurrent_breakaway_spawn";
+    const SENTINEL: &str = "supervised-breakaway-eof-under-200ms-ok";
+
+    // 在独占子测试进程内运行，避免并行 cargo test 中其他普通 Stdio::piped() 子进程误继承
+    // 本测试显式标为可继承的 SupervisedWslChild stdin 写端句柄，既零抖动又确保破坏性自检 100% 有效。
+    #[cfg(windows)]
+    if std::env::var(STAGE_VAR).ok().as_deref() != Some("isolated_child") {
+        let output = hidden_command(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(STAGE_VAR, "isolated_child")
+            .stdin(Stdio::null())
+            .output()
+            .expect("启动句柄隔离联测子测试进程失败");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(SENTINEL),
+            "SupervisedWslChild 与 breakaway 并发句柄隔离联测失败: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    struct CleanupDetachedOnDrop(Vec<DetachedChild>);
+    impl Drop for CleanupDetachedOnDrop {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.start_kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let _metrics_guard = crate::wsl_gateway::stage_metrics_test_lock().lock().await;
+    let before = crate::wsl_gateway::metrics_snapshot();
+
+    for round in 0..5usize {
+        let mut cmd = hidden_tokio_command("node");
+        cmd.args([
+            "-e",
+            "console.log('READY'); process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+        let child = cmd.spawn().expect("启动受管 EOF 测试子进程失败");
+        let mut supervised = crate::wsl_gateway::SupervisedWslChild::from_spawned(
+            child,
+            None,
+            crate::wsl_gateway::next_wsl_token(),
+        );
+
+        let stdout = supervised.take_stdout().expect("stdout 应存在");
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut ready_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+            .await
+            .expect("等待受管子进程 READY 超时")
+            .expect("读取受管子进程 READY 失败");
+        assert!(
+            ready_line.contains("READY"),
+            "round {round} 未收到 READY: {ready_line:?}"
+        );
+
+        // Windows 下将受管子进程的 stdin 写端显式标为可继承，精准验证 spawn_hidden_detached(..., breakaway: true)
+        // 的 STARTUPINFOEXW + PROC_THREAD_ATTRIBUTE_HANDLE_LIST 严密封堵句柄泄漏。
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+            let stdin_ref = supervised.stdin_mut().expect("stdin 应存在");
+            unsafe {
+                SetHandleInformation(
+                    HANDLE(stdin_ref.as_raw_handle()),
+                    HANDLE_FLAG_INHERIT.0,
+                    HANDLE_FLAG_INHERIT,
+                )
+                .expect("设置 SupervisedWslChild stdin 写端可继承失败");
+            }
+        }
+
+        let spawn_long_lived_breakaway = || -> DetachedChild {
+            #[cfg(windows)]
+            let breakaway_cmd = {
+                let mut c = hidden_command("ping");
+                c.args(["-n", "30", "127.0.0.1"]);
+                c
+            };
+            #[cfg(not(windows))]
+            let breakaway_cmd = {
+                let mut c = hidden_command("node");
+                c.args(["-e", "setInterval(() => {}, 60000);"]);
+                c
+            };
+            spawn_hidden_detached(
+                &breakaway_cmd,
+                DetachedSpawnOptions {
+                    stdin: IsolatedStdio::Null,
+                    stdout: IsolatedStdio::Null,
+                    stderr: IsolatedStdio::Null,
+                    breakaway: true,
+                    kill_on_drop: false,
+                },
+            )
+            .expect("并发启动 breakaway 子进程失败")
+        };
+
+        // 先在 stdin 尚未关闭前拉起 1 个长驻 breakaway 子进程并保持存活，同时再并发拉起 1 个 breakaway 子进程与
+        // graceful_shutdown() 正面重叠竞争：若存在任何句柄继承泄漏，Stage 1 必卡死 1500ms 并跌入 Stage 4。
+        let mut spawned = CleanupDetachedOnDrop(vec![spawn_long_lived_breakaway()]);
+        let concurrent_spawner = tokio::task::spawn_blocking(spawn_long_lived_breakaway);
+
+        let started = std::time::Instant::now();
+        let stage = supervised.graceful_shutdown().await;
+        let elapsed = started.elapsed();
+
+        if let Ok(extra) = concurrent_spawner.await {
+            spawned.0.push(extra);
+        }
+        drop(spawned);
+
+        assert_eq!(
+            stage,
+            crate::wsl_gateway::ShutdownStage::Stage1Eof,
+            "round {round} 必须在 Stage 1 EOF 优雅退出，实得 {stage:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "round {round} 并发 breakaway 创建期间 Stage 1 EOF 必须在 < 200ms 内退出，实耗 {elapsed:?}"
+        );
+    }
+
+    let after = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        after.stage1_eof_exits >= before.stage1_eof_exits + 5,
+        "5 轮联测应至少记 5 次 Stage 1 EOF 退出: before={} after={}",
+        before.stage1_eof_exits,
+        after.stage1_eof_exits
+    );
+    assert_eq!(
+        after.stage4_forced_kills, before.stage4_forced_kills,
+        "并发 breakaway 子进程期间 stage4_forced_kills 增量必须为 0: before={} after={}",
+        before.stage4_forced_kills, after.stage4_forced_kills
+    );
+    assert_eq!(
+        after.stage4_forced_kills, 0,
+        "独占测试进程内 stage4_forced_kills 必须恒为 0"
+    );
+    println!("{SENTINEL}");
+}

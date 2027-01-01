@@ -617,6 +617,9 @@ pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Opti
     {
         return entry.time_zone.clone();
     }
+    if crate::wsl_sidecar::WslSidecarManager::global().is_shutting_down() {
+        return None;
+    }
     if crate::wsl_gateway::check_wsl_wake(
         distribution,
         crate::wsl_gateway::WakePolicy::RequireRunning,
@@ -629,7 +632,7 @@ pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Opti
     if crate::wsl_gateway::check_wsl_backoff(distribution).is_some() {
         return None;
     }
-    let output = match crate::wsl_worker::run_pooled_script_with_policy(
+    let output = match crate::wsl_worker::run_background_readonly_script(
         &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
@@ -643,7 +646,6 @@ pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Opti
             max_stderr_bytes: 4 * 1024,
             logger: None,
         },
-        crate::wsl_gateway::WakePolicy::RequireRunning,
     )
     .await
     {
@@ -652,8 +654,10 @@ pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Opti
             stdout: out.stdout,
             stderr: out.stderr,
         },
-        Err(err) if err.is_wsl_stopped() => return None,
-        _ => {
+        // OPT-046（R2-MUST-2 / Helium F2）：仅非关停且 python3 非零退出（如极简 WSL 缺 python3）时回退一次受管
+        // `wsl.exe date`；所有 Err（含 WslStopped/ColdPassiveSkipped/ShuttingDown/Timeout/AfterDispatchDisconnected
+        // /SlotColdForInFlight 等）及关停态一律直接返回 None，绝不补拉裸 wsl.exe。
+        Ok(_) if !crate::wsl_sidecar::WslSidecarManager::global().is_shutting_down() => {
             if crate::wsl_gateway::check_wsl_wake(
                 distribution,
                 crate::wsl_gateway::WakePolicy::RequireRunning,
@@ -674,6 +678,7 @@ pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Opti
             .await
             .ok()??
         }
+        Ok(_) | Err(_) => return None,
     };
     let stdout_text = crate::wsl_gateway::decode_wsl_output(&output.stdout);
     let stderr_text = crate::wsl_gateway::decode_wsl_output(&output.stderr);
@@ -2106,10 +2111,30 @@ fn harness_roots(environment: &Environment, backend: &str) -> Result<Vec<PathBuf
     Ok(roots)
 }
 
+/// 解析后的用户级全局指令文件目标：
+/// - `Local`：本机 Windows/非 WSL 路径，保留原 `std::fs` 原子替换与软链接 `403` 校验；
+/// - `Wsl`：OPT-046（2-b4）废除跨 `\\wsl.localhost` 9P `std::fs` 直读写，改经目标 `(distribution, user)`
+///   `WslSidecar` 以原生 Linux 用户身份读写（100% 保真 `uid:gid` 与 `mode`，拒绝软链返回 `403`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstructionTarget {
+    Local {
+        path: PathBuf,
+        display: String,
+    },
+    Wsl {
+        distribution: String,
+        user: String,
+        linux_path: String,
+        display: String,
+        /// 仅用于逻辑路径展示核对与旧兼容检查，严禁作为 9P `std::fs` 读写目标。
+        host_path: PathBuf,
+    },
+}
+
 fn instruction_target(
     environments: &[Environment],
     payload: &Value,
-) -> Result<(PathBuf, String), ApiError> {
+) -> Result<InstructionTarget, ApiError> {
     // 用户要求指令仅为实例的用户级全局设置；旧客户端也不能再通过作用范围或项目参数访问项目文件。
     if payload
         .get("scope")
@@ -2148,15 +2173,147 @@ fn instruction_target(
         _ => return Err(ApiError::new(400, "该会话类型尚未支持自定义指令")),
     };
     let display = format!("{}/{name}", home.trim_end_matches(['/', '\\']));
-    let root = if environment.distribution.is_empty() {
-        PathBuf::from(home)
-    } else {
-        wsl_path(&environment.distribution, home)?
-    };
+    if environment.distribution.is_empty() {
+        let root = PathBuf::from(home);
+        if !root.is_absolute() || root.as_os_str().is_empty() {
+            return Err(ApiError::new(400, "指令目录不是绝对路径"));
+        }
+        return Ok(InstructionTarget::Local {
+            path: root.join(name),
+            display,
+        });
+    }
+    let user = environment.user.trim();
+    if user.is_empty() || user.contains('\0') {
+        return Err(ApiError::new(400, "WSL 实例用户信息无效"));
+    }
+    let root = wsl_path(&environment.distribution, home)?;
     if !root.is_absolute() || root.as_os_str().is_empty() {
         return Err(ApiError::new(400, "指令目录不是绝对路径"));
     }
-    Ok((root.join(name), display))
+    let linux_path = format!("{}/{name}", home.trim_end_matches('/'));
+    let _ = wsl_path(&environment.distribution, &linux_path)?;
+    Ok(InstructionTarget::Wsl {
+        distribution: environment.distribution.clone(),
+        user: user.to_owned(),
+        linux_path,
+        display,
+        host_path: root.join(name),
+    })
+}
+
+/// 将 `WslSidecar` 原生指令文件读写的结构化错误精确映射为 HTTP `ApiError`（禁止错误文本子串匹配）：
+/// `Forbidden -> 403`、`Conflict -> 409`、`PayloadTooLarge -> 413`、`InvalidEncoding -> 422`、`WslStopped -> 503`。
+fn map_wsl_instruction_sidecar_error(
+    err: crate::wsl_sidecar::SidecarError,
+    writing: bool,
+) -> ApiError {
+    if let Some(stopped) = err.wsl_stopped_error() {
+        return ApiError::new(
+            503,
+            format!(
+                "WSL 发行版 {} 当前已停止，暂不自动唤醒；请先启动该 WSL 实例或在保存指令时按需唤醒",
+                stopped.distro
+            ),
+        );
+    }
+    match err {
+        crate::wsl_sidecar::SidecarError::WslStopped(stopped) => ApiError::new(
+            503,
+            format!(
+                "WSL 发行版 {} 当前已停止，暂不自动唤醒；请先启动该 WSL 实例或在保存指令时按需唤醒",
+                stopped.distro
+            ),
+        ),
+        crate::wsl_sidecar::SidecarError::ColdPassiveSkipped { distro } => ApiError::new(
+            503,
+            format!("WSL 发行版 {distro} 当前为空闲冷态，暂不自动启动辅助进程"),
+        ),
+        crate::wsl_sidecar::SidecarError::ShuttingDown { .. }
+        | crate::wsl_sidecar::SidecarError::SlotColdForInFlight { .. }
+        | crate::wsl_sidecar::SidecarError::PreDispatchDisconnected { .. }
+        | crate::wsl_sidecar::SidecarError::AfterDispatchDisconnected { .. } => ApiError::new(
+            503,
+            if writing {
+                "保存指令失败，请重新读取核对文件状态"
+            } else {
+                "无法读取指令文件，请检查 WSL 实例状态"
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::Forbidden { message, .. } => ApiError::new(
+            403,
+            if message.is_empty() {
+                "指令文件不能是链接、目录、只读或特殊文件".to_owned()
+            } else {
+                message
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::Conflict { message, .. } => ApiError::new(
+            409,
+            if message.is_empty() {
+                "指令文件已被其他窗口或原生程序修改，请重新读取后保存".to_owned()
+            } else {
+                message
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::PayloadTooLarge { message, .. } => ApiError::new(
+            413,
+            if message.is_empty() {
+                "指令文件超过 128 KiB".to_owned()
+            } else {
+                message
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::StdoutLimitExceeded { .. } => {
+            ApiError::new(413, "指令文件超过 128 KiB")
+        }
+        crate::wsl_sidecar::SidecarError::InvalidEncoding { message, .. } => ApiError::new(
+            422,
+            if message.is_empty() {
+                "指令文件需要使用 UTF-8 编码".to_owned()
+            } else {
+                message
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::Timeout(_) => ApiError::new(
+            503,
+            if writing {
+                "保存 WSL 指令文件超时，请重新读取核对"
+            } else {
+                "读取 WSL 指令文件超时，请稍后重试"
+            },
+        ),
+        crate::wsl_sidecar::SidecarError::Remote {
+            message,
+            http_status,
+            ..
+        } => {
+            let status = match http_status {
+                Some(code @ (400 | 403 | 409 | 413 | 422)) => code,
+                _ => 503,
+            };
+            ApiError::new(
+                status,
+                if message.is_empty() {
+                    if writing {
+                        "保存指令失败，请检查所选环境的文件权限".to_owned()
+                    } else {
+                        "无法读取指令文件".to_owned()
+                    }
+                } else {
+                    message
+                },
+            )
+        }
+        crate::wsl_sidecar::SidecarError::Io(_) => ApiError::new(
+            503,
+            if writing {
+                "保存指令失败，请检查所选环境的文件权限"
+            } else {
+                "无法读取指令文件，请检查 WSL 实例状态"
+            },
+        ),
+    }
 }
 
 fn read_instruction(path: &Path) -> Result<(String, bool, String), ApiError> {
@@ -2243,6 +2400,36 @@ fn save_instruction(path: &Path, content: &str, expected: &str) -> anyhow::Resul
     })
 }
 
+fn validate_instruction_write_input<'a>(
+    payload: &'a Value,
+    current_revision: &str,
+) -> Result<&'a str, ApiError> {
+    let content = payload["content"]
+        .as_str()
+        .filter(|value| value.len() <= MAX_INSTRUCTION_BYTES)
+        .ok_or_else(|| ApiError::new(400, "指令内容无效或超过 128 KiB"))?;
+    if payload["expectedRevision"].as_str() != Some(current_revision) {
+        return Err(ApiError::new(
+            409,
+            "指令文件已被其他窗口或原生程序修改，请重新读取后保存",
+        ));
+    }
+    Ok(content)
+}
+
+fn notify_instructions_saved(state: &WebState, payload: &Value) {
+    // 指令保存不改变模型或 Skills 目录；用明确影响标记和回执版本避免设置页重复加载。
+    state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_settings_changed(
+            &state.controller,
+            payload["instanceId"].as_str().unwrap_or(""),
+            &json!({"instructions":true}),
+        );
+}
+
 async fn instructions_inner(
     state: &WebState,
     device: crate::Device,
@@ -2261,73 +2448,110 @@ async fn instructions_inner(
         authorization.write_action = Some("saveInstructions".into());
     }
     let environments = detect(&state.controller.state_dir, false).await;
-    let (path, display) = instruction_target(&environments, &payload)?;
-    // 用户确认（OPT-046 1-c2 / .md 场景 3）：
-    // - 切页被动读取 WSL CLAUDE.md / GEMINI.md 前置 guard_wsl_unc_path(..., RequireRunning)，停机零唤醒；
-    // - 用户点击保存或手动重读（manualRefresh/allowWake）传 AllowWake(UserConfigSave)；
-    // - 保持 read_instruction 对符号链接返回 403 不变。
+    let target = instruction_target(&environments, &payload)?;
     let allow_wake = writing || payload["manualRefresh"] == true || payload["allowWake"] == true;
     let wake_policy = if allow_wake {
         crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave)
     } else {
         crate::wsl_gateway::WakePolicy::RequireRunning
     };
-    crate::wsl_gateway::guard_wsl_unc_path(&path, wake_policy)
-        .await
-        .map_err(|stopped| {
-            ApiError::new(
-                503,
-                format!(
-                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；请先启动该 WSL 实例或在保存指令时按需唤醒",
-                    stopped.distro
-                ),
-            )
-        })?;
     let _lock = INSTRUCTION_WRITE
         .get_or_init(|| Mutex::new(()))
         .lock()
         .await;
-    let (mut text, mut exists, mut revision) = read_instruction(&path)?;
-    if writing {
-        let content = payload["content"]
-            .as_str()
-            .filter(|value| value.len() <= MAX_INSTRUCTION_BYTES)
-            .ok_or_else(|| ApiError::new(400, "指令内容无效或超过 128 KiB"))?;
-        if payload["expectedRevision"].as_str() != Some(&revision) {
-            return Err(ApiError::new(
-                409,
-                "指令文件已被其他窗口或原生程序修改，请重新读取后保存",
-            ));
+    let (display, text, exists, revision) = match target {
+        InstructionTarget::Local { path, display } => {
+            let (mut text, mut exists, mut revision) = read_instruction(&path)?;
+            if writing {
+                let content = validate_instruction_write_input(&payload, &revision)?;
+                let permit = authorization
+                    .prepare_dispatch()
+                    .await
+                    .map_err(super::authorization_error)?;
+                permit
+                    .commit(|| {
+                        let parent = path
+                            .parent()
+                            .ok_or_else(|| ApiError::new(400, "指令目录无效"))?;
+                        std::fs::create_dir_all(parent).map_err(|_| {
+                            ApiError::new(403, "无法创建指令目录，请检查所选环境的文件权限")
+                        })?;
+                        // 用户要求保存实际原生指令；同一目录原子替换，并用读取版本防止覆盖其他窗口的新内容。
+                        save_instruction(&path, content, &revision)?;
+                        Ok(())
+                    })
+                    .map_err(super::authorization_error)?;
+                (text, exists, revision) = read_instruction(&path)?;
+                notify_instructions_saved(state, &payload);
+            }
+            (display, text, exists, revision)
         }
-        let permit = authorization
-            .prepare_dispatch()
-            .await
-            .map_err(super::authorization_error)?;
-        permit
-            .commit(|| {
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| ApiError::new(400, "指令目录无效"))?;
-                std::fs::create_dir_all(parent).map_err(|_| {
-                    ApiError::new(403, "无法创建指令目录，请检查所选环境的文件权限")
-                })?;
-                // 用户要求保存实际原生指令；同一目录原子替换，并用读取版本防止覆盖其他窗口的新内容。
-                save_instruction(&path, content, &revision)?;
-                Ok(())
-            })
-            .map_err(super::authorization_error)?;
-        (text, exists, revision) = read_instruction(&path)?;
-        // 指令保存不改变模型或 Skills 目录；用明确影响标记和回执版本避免设置页重复加载。
-        state
-            .controller
-            .engines
-            .shared_settings()
-            .instance_settings_changed(
-                &state.controller,
-                payload["instanceId"].as_str().unwrap_or(""),
-                &json!({"instructions":true}),
-            );
-    }
+        InstructionTarget::Wsl {
+            distribution,
+            user,
+            linux_path,
+            display,
+            ..
+        } => {
+            // 用户确认（OPT-046 2-b4 / .md 场景 3）：
+            // - 彻底废除跨 `\\wsl.localhost` 9P `std::fs` 直读直写，改走目标 `(distribution, user)` `WslSidecar`；
+            // - 切页被动读取传 `RequireRunning` 零唤醒，保存或手动重读传 `AllowWake(UserConfigSave)`；
+            // - 读写均设 `reject_symlink: true`，对目标及父目录末级软链接严格返回 `403` 防穿越，
+            //   并在目标 Linux 用户进程内原子保存以 100% 保真 `uid:gid` 与 `mode`（如 `640`）。
+            const WSL_INSTRUCTION_IO_TIMEOUT: Duration = Duration::from_secs(15);
+            let key = crate::wsl_sidecar::SidecarKey::new(&distribution, &user);
+            let read_res = crate::wsl_sidecar::WslSidecarManager::global()
+                .read_text_file(
+                    &key,
+                    crate::wsl_sidecar::ReadTextFileRequest {
+                        path: &linux_path,
+                        max_bytes: MAX_INSTRUCTION_BYTES,
+                        reject_symlink: true,
+                        timeout: WSL_INSTRUCTION_IO_TIMEOUT,
+                    },
+                    crate::wsl_sidecar::LeaseKind::ActiveForeground,
+                    wake_policy,
+                )
+                .await
+                .map_err(|err| map_wsl_instruction_sidecar_error(err, false))?;
+            let (mut text, mut exists, mut revision) =
+                (read_res.content, read_res.exists, read_res.revision);
+            if writing {
+                let content = validate_instruction_write_input(&payload, &revision)?;
+                if read_res.readonly {
+                    return Err(ApiError::new(403, "指令文件为只读，未修改文件权限"));
+                }
+                let permit = authorization
+                    .prepare_dispatch()
+                    .await
+                    .map_err(super::authorization_error)?;
+                permit
+                    .commit(|| Ok(()))
+                    .map_err(super::authorization_error)?;
+                let write_res = crate::wsl_sidecar::WslSidecarManager::global()
+                    .atomic_write_text_file(
+                        &key,
+                        crate::wsl_sidecar::AtomicWriteTextFileRequest {
+                            path: linux_path,
+                            content: content.to_owned(),
+                            expected_revision: Some(revision),
+                            create_parents: true,
+                            default_mode: 0o644,
+                            reject_symlink: true,
+                        },
+                        wake_policy,
+                        WSL_INSTRUCTION_IO_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|err| map_wsl_instruction_sidecar_error(err, true))?;
+                text = content.to_owned();
+                exists = true;
+                revision = write_res.revision;
+                notify_instructions_saved(state, &payload);
+            }
+            (display, text, exists, revision)
+        }
+    };
     authorization
         .check()
         .await
@@ -2678,8 +2902,14 @@ mod tests {
         let local_target =
             instruction_target(&environments, &json!({"instanceId":"codex:local"})).unwrap();
         assert_eq!(
-            local_target.0,
-            PathBuf::from(&local.codex_home).join("AGENTS.md")
+            local_target,
+            InstructionTarget::Local {
+                path: PathBuf::from(&local.codex_home).join("AGENTS.md"),
+                display: format!(
+                    "{}/AGENTS.md",
+                    local.codex_home.trim_end_matches(['/', '\\'])
+                ),
+            }
         );
         assert_eq!(
             harness_roots(&local, "codex").unwrap(),
@@ -2695,10 +2925,15 @@ mod tests {
             let id = super::super::instances::id(backend, &wsl.distribution, &wsl.user);
             let target = instruction_target(&environments, &json!({"instanceId":id})).unwrap();
             assert_eq!(
-                target.0,
-                wsl_path(&wsl.distribution, home).unwrap().join(name)
+                target,
+                InstructionTarget::Wsl {
+                    distribution: wsl.distribution.clone(),
+                    user: wsl.user.clone(),
+                    linux_path: format!("{home}/{name}"),
+                    display: format!("{home}/{name}"),
+                    host_path: wsl_path(&wsl.distribution, home).unwrap().join(name),
+                }
             );
-            assert_eq!(target.1, format!("{home}/{name}"));
             assert_eq!(
                 harness_roots(&wsl, backend).unwrap(),
                 [
@@ -2749,8 +2984,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            local_claude_target.0,
-            PathBuf::from(&local.claude_home).join("CLAUDE.md")
+            local_claude_target,
+            InstructionTarget::Local {
+                path: PathBuf::from(&local.claude_home).join("CLAUDE.md"),
+                display: format!(
+                    "{}/CLAUDE.md",
+                    local.claude_home.trim_end_matches(['/', '\\'])
+                ),
+            }
         );
         assert_eq!(
             harness_roots(&local_with_claude, "claude").unwrap(),
@@ -3428,5 +3669,86 @@ mod tests {
         assert!(after_miss.blocked_stopped_count > before_expired.blocked_stopped_count);
 
         clear_wsl_time_zone_cache_for_test(distro, user);
+    }
+
+    #[test]
+    fn opt046_2b4_wsl_instruction_sidecar_error_mapping_covers_403_409_413_422_503() {
+        use crate::wsl_gateway::WslStoppedError;
+        use crate::wsl_sidecar::SidecarError;
+
+        let cases: Vec<(SidecarError, bool, u16)> = vec![
+            (
+                SidecarError::Forbidden {
+                    code: "ESYMLINK".into(),
+                    message: "符号链接已拒绝".into(),
+                },
+                false,
+                403,
+            ),
+            (
+                SidecarError::Conflict {
+                    code: "ECONFLICT".into(),
+                    message: "修订冲突".into(),
+                },
+                true,
+                409,
+            ),
+            (
+                SidecarError::PayloadTooLarge {
+                    code: "ETOOLARGE".into(),
+                    message: "文件过大".into(),
+                },
+                false,
+                413,
+            ),
+            (
+                SidecarError::StdoutLimitExceeded { limit: 128 * 1024 },
+                false,
+                413,
+            ),
+            (
+                SidecarError::InvalidEncoding {
+                    code: "EENCODING".into(),
+                    message: "非 UTF-8".into(),
+                },
+                false,
+                422,
+            ),
+            (
+                SidecarError::WslStopped(WslStoppedError::new("opt046-stopped")),
+                false,
+                503,
+            ),
+            (
+                SidecarError::ColdPassiveSkipped {
+                    distro: "opt046-cold".into(),
+                },
+                false,
+                503,
+            ),
+            (SidecarError::Timeout(Duration::from_secs(15)), true, 503),
+            (
+                SidecarError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe broken",
+                )),
+                true,
+                503,
+            ),
+            (
+                SidecarError::Remote {
+                    code: "EFORBIDDEN".into(),
+                    message: "refused".into(),
+                    not_sent: true,
+                    http_status: Some(403),
+                },
+                true,
+                403,
+            ),
+        ];
+        for (err, writing, expected_status) in cases {
+            let api = map_wsl_instruction_sidecar_error(err, writing);
+            assert_eq!(api.status_code(), expected_status);
+        }
     }
 }

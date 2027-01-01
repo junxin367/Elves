@@ -153,6 +153,7 @@ fn configure_wsl_python_exec_args(
 }
 
 /// 构造默认无窗口、去垫片寻址、带短 `-c` `stdin` 引导且 `kill_on_drop(false)` 的受管 WSL 命令。
+#[cfg(test)]
 pub(crate) fn build_wsl_python_command(
     opts: &WslPythonCommandOptions<'_>,
 ) -> tokio::process::Command {
@@ -223,33 +224,6 @@ pub(crate) async fn run_wsl_python_with_policy(
         crate::wsl_gateway::SupervisedSpawnError::Stopped(stopped) => RunError::from(stopped),
         crate::wsl_gateway::SupervisedSpawnError::Io(io_err) => RunError::Io(io_err),
     })?;
-    run_supervised_child_with_stdin(
-        supervised,
-        stdin_payload,
-        timeout,
-        max_stdout_bytes,
-        max_stderr_bytes,
-    )
-    .await
-}
-
-/// 供 `wsl_worker` 在同一次 `AllowWake` 已记录唤醒后回退一次性执行的受管入口（避免重复累计 `wake_count`）。
-pub(crate) async fn run_wsl_python_oneshot_after_wake_check(
-    opts: &WslPythonCommandOptions<'_>,
-    script_args: &[&str],
-    stdin_payload: Vec<u8>,
-    timeout: Duration,
-    max_stdout_bytes: usize,
-    max_stderr_bytes: usize,
-) -> Result<RunOutput, RunError> {
-    let target = crate::wsl_gateway::WslTarget::new(opts.distribution, Some(opts.user));
-    let token = crate::wsl_gateway::next_wsl_token();
-    let mut cmd = build_wsl_python_command(opts);
-    crate::wsl_gateway::inject_wsl_token_env(&mut cmd, &token);
-    cmd.args(script_args);
-    let child = cmd.spawn().map_err(RunError::Io)?;
-    let supervised =
-        crate::wsl_gateway::SupervisedWslChild::from_spawned(child, Some(target), token);
     run_supervised_child_with_stdin(
         supervised,
         stdin_payload,

@@ -311,6 +311,11 @@ impl Antigravity {
         }
         let outcome = match self.read_only_discover_sessions(config).await {
             Ok(outcome) => outcome,
+            Err(err) if crate::wsl_worker::is_cold_passive_skipped_anyhow(&err) => {
+                // OPT-046（N-01）：发行版前台空闲满 60s 后 Sidecar 归零冷态，后台周期发现经 PassivePiggyback
+                // 静默跳过，绝不写入 DiscoveryState.last_error 或触发 60s 失败退避。
+                return Ok(false);
+            }
             Err(err) => {
                 self.record_discovery_error(&inst_id, err.to_string()).await;
                 return Err(err);

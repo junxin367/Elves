@@ -1426,6 +1426,14 @@ impl Claude {
         };
         let metrics = match local_metrics(config, active_windows, &prices, wake_policy).await {
             Ok(value) => value,
+            Err(failure) if crate::wsl_worker::is_cold_passive_skipped_anyhow(&failure) => {
+                // OPT-046（S-03 / Helium S-06）：空闲满 60s 后 Sidecar 归零冷态，后台自动额度统计静默沿用保留缓存，
+                // 不刷错误日志，也不刷新 `checked` 冷却时间戳以免用户立即唤醒后被错误跳过。
+                return self
+                    .cached_local_usage(config, usage)
+                    .await
+                    .unwrap_or(Value::Null);
+            }
             Err(failure) => {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "claude.local_usage_stats_failed",
@@ -1668,8 +1676,17 @@ async fn local_metrics(
         "windows": windows,
         "prices": prices,
     }))?;
-    // 复用常驻 `WslPythonWorker` 守护池（自动缓存 ~30 KiB 脚本字节码并免疫登录横幅，异常时自动回退单次执行）。
-    let output = match crate::wsl_worker::run_pooled_script_with_policy(
+    // OPT-046（D-01）：手动刷新额度（AllowWake）用 ActiveForeground；后台 60s 自动探测（RequireRunning）
+    // 经 background_readonly_lease，在空闲满 60s 后自动降级 PassivePiggyback 且绝不重置 5 分钟保眠时钟。
+    let lease = match wake_policy {
+        crate::wsl_gateway::WakePolicy::AllowWake(_) => {
+            crate::wsl_sidecar::LeaseKind::ActiveForeground
+        }
+        crate::wsl_gateway::WakePolicy::RequireRunning => {
+            crate::wsl_worker::background_readonly_lease(&config.distribution)
+        }
+    };
+    let output = match crate::wsl_worker::run_pooled_script_with_lease(
         &crate::wsl_worker::PooledScriptRequest {
             distribution: &config.distribution,
             user: &config.user,
@@ -1683,6 +1700,7 @@ async fn local_metrics(
             max_stderr_bytes: 4 * 1024,
             logger: None,
         },
+        lease,
         wake_policy,
     )
     .await

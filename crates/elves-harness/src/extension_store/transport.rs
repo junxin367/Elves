@@ -356,8 +356,8 @@ pub(crate) struct WslBatchReadSpec<'a> {
     pub wake_policy: crate::wsl_gateway::WakePolicy,
 }
 
-/// 在同一 WSL `(distribution, user)` 内执行单次 Python 批量只读查询（MCP 与 Skills 共用）：
-/// 统一完成无窗口 spawn 错误映射、`stdin` 编码、`run_child_with_stdin` 超时/超限/IO 错误映射（R24-Q4）、
+/// 在同一 WSL `(distribution, user)` 内经 `wsl_worker -> WslSidecarManager` 执行单次 Python 批量只读查询（MCP 与 Skills 共用）：
+/// 统一完成参数校验、`WakePolicy` 门控、超时/超限/离线错误映射（R24-Q4）、
 /// 非零退出码 `format_wsl_nonzero_exit` 诊断摘要、JSON 响应解析与 `ok != true` 校验，返回 `results` 对象映射。
 pub(crate) async fn run_wsl_batch_read(
     spec: &WslBatchReadSpec<'_>,
@@ -529,8 +529,8 @@ pub(crate) fn parse_wsl_write_response(
     })
 }
 
-/// 在授权守卫保护下执行 WSL Python JSON 写操作（R24-Q4：MCP 与 Skills 统一走
-/// `wsl_python::run_child_with_guarded_stdin`，提供单一总超时、有界并发读写、超时强杀与 stderr 诊断）。
+/// 在授权守卫保护下经 `wsl_worker -> WslSidecarManager` 执行 WSL Python JSON 写操作（OPT-046 阶段 2 收编，
+/// 保持 R24-Q4 单一总超时、有界输出上限、授权前导拦截与 stderr 诊断契约）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_wsl_guarded_json_write(
     distribution: &str,

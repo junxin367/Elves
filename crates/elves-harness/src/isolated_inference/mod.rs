@@ -175,6 +175,30 @@ impl ProcessKillGuard {
         }
     }
 
+    async fn terminate_local_now(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_ref() {
+            job.terminate();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        #[cfg(windows)]
+        let _ = self.job.take();
+    }
+
+    fn drop_local_child(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.terminate();
+            drop(job);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+
     pub(crate) async fn terminate_now(&mut self) {
         if let Some((target, token)) = self.wsl.take() {
             if let Some(child) = self.child.take() {
@@ -188,16 +212,7 @@ impl ProcessKillGuard {
             }
             return;
         }
-        #[cfg(windows)]
-        if let Some(job) = self.job.as_ref() {
-            job.terminate();
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
-        #[cfg(windows)]
-        let _ = self.job.take();
+        self.terminate_local_now().await;
     }
 }
 
@@ -214,14 +229,7 @@ impl Drop for ProcessKillGuard {
             }
             return;
         }
-        #[cfg(windows)]
-        if let Some(job) = self.job.take() {
-            job.terminate();
-            drop(job);
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-        }
+        self.drop_local_child();
     }
 }
 

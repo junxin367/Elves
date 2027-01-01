@@ -391,6 +391,7 @@ impl Claude {
                 self.ensure_not_held_elsewhere(c).await?;
             }
             Arc::new(sdk::WslBackend {
+                session_id: c.id.clone(),
                 config: c.config.clone(),
                 linux_cwd: c.linux_cwd.clone(),
                 scripts,
@@ -509,7 +510,7 @@ impl Claude {
             return Ok(local::local_own_markers());
         }
         let scripts = self.sdk_scripts(config).await?;
-        Ok(vec![scripts.host, scripts.reader])
+        Ok(vec![scripts.host])
     }
 
     /// 别的进程（用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等）是否持有这个原生会话。
@@ -530,20 +531,63 @@ impl Claude {
         if self.test_skip_holders.load(Ordering::Relaxed) {
             return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
         }
-        // 已停止的 WSL 发行版不可能存在外部进程占锁：直接返回全部未占用，绝不为侧栏轮询冷启 WSL 或拉起快通道读取器。
+        let all_false = || ids.iter().cloned().map(|id| (id, false)).collect();
+        // 已停止的 WSL 发行版不可能存在外部进程占锁：直接返回全部未占用，绝不为侧栏轮询冷启 WSL。
         if !config.is_local() && !self.is_wsl_running(config).await {
-            return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
+            return Ok(all_false());
+        }
+        // OPT-046（2-b2 / D-13）：侧栏后台占用轮询使用 PassivePiggyback；若目标 WSL Sidecar 非 Ready 态
+        //（Cold / Starting / Draining）且无测试 mock 注入，直接静默跳过（不冷启 Sidecar，也不触发 own_holder_markers）。
+        if !config.is_local() && self.cached_discovery_process(config).await.is_none() {
+            let key = crate::wsl_sidecar::SidecarKey::new(&config.distribution, &config.user);
+            if crate::wsl_sidecar::WslSidecarManager::global()
+                .state_of(&key)
+                .await
+                != crate::wsl_sidecar::SidecarState::Ready
+            {
+                return Ok(all_false());
+            }
         }
         let own = self.own_holder_markers(config).await?;
-        let reader = self.native_fast_reader(config).await?;
-        let response = reader
+        let reader = match self
+            .native_fast_reader_with_options(
+                config,
+                crate::wsl_sidecar::LeaseKind::PassivePiggyback,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+        {
+            Ok(reader) => reader,
+            Err(err)
+                if err.chain().any(|e| {
+                    e.is::<crate::wsl_gateway::WslStoppedError>()
+                        || e.is::<discovery::SidecarColdPassiveSkippedError>()
+                }) =>
+            {
+                return Ok(all_false());
+            }
+            Err(err) => return Err(err),
+        };
+        let response = match reader
             .control(
                 json!({
                     "subtype":"holders", "native_ids":ids, "own":own
                 }),
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err)
+                if err.chain().any(|e| {
+                    e.is::<crate::wsl_gateway::WslStoppedError>()
+                        || e.is::<discovery::SidecarColdPassiveSkippedError>()
+                }) =>
+            {
+                return Ok(all_false());
+            }
+            Err(err) => return Err(err),
+        };
         let states = response["externalWriters"]
             .as_object()
             .context("Claude 会话占用摘要格式无效")?;
@@ -605,6 +649,14 @@ impl Claude {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() || !c.resumed {
+            return Ok(json!({"ok":true,"threadId":c.id,"released":0}));
+        }
+        if !c.config.is_local()
+            && self
+                .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
             return Ok(json!({"ok":true,"threadId":c.id,"released":0}));
         }
         let own = self.own_holder_markers(&c.config).await?;
@@ -1670,6 +1722,9 @@ impl Claude {
         if frame["type"] == "shared_snapshot" {
             return self.ingest_shared(id, generation, &frame).await;
         }
+        if frame["type"] == "shared_delta" {
+            return self.ingest_shared_delta(id, generation, &frame).await;
+        }
         if frame["type"] == "shared_preview" {
             return self.ingest_shared_preview(id, generation, &frame).await;
         }
@@ -1853,27 +1908,136 @@ impl Claude {
         Ok(())
     }
 
+    async fn live_process_for_generation(
+        &self,
+        id: &str,
+        generation: &str,
+    ) -> Option<Arc<Process>> {
+        if self.deletions.confirmed_thread(id) {
+            return None;
+        }
+        let processes = self.processes.lock().await;
+        processes
+            .get(id)
+            .filter(|p| p.channel.generation == generation)
+            .cloned()
+    }
+
     pub(super) async fn ingest_shared(
         &self,
         id: &str,
         generation: &str,
         frame: &Value,
     ) -> anyhow::Result<()> {
-        if self.deletions.confirmed_thread(id) {
+        let Some(process) = self.live_process_for_generation(id, generation).await else {
             return Ok(());
-        }
-        let initialization = {
-            let processes = self.processes.lock().await;
-            let Some(process) = processes
-                .get(id)
-                .filter(|p| p.channel.generation == generation)
-            else {
-                return Ok(());
-            };
-            process.initialization.clone()
         };
+        let initialization = process.initialization.clone();
+        if let Some((payload, Some((offset, inode)))) =
+            sdk::parse_shared_transcript_payload("shared_snapshot", None, None, frame.clone())
+        {
+            let mut cache = self
+                .shared_delta_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 64
+                && !cache.contains_key(id)
+                && let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, _, touched_at))| *touched_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+            let mut slot = None;
+            let mut baseline = sdk::TranscriptBaseline::default();
+            if sdk::apply_shared_transcript_payload(
+                &mut slot,
+                &mut baseline,
+                payload,
+                Some((offset, inode)),
+            )
+            .is_ok()
+                && let Some(snapshot) = slot
+            {
+                cache.insert(id.to_owned(), (snapshot, baseline, Instant::now()));
+            }
+        }
         self.apply_shared_snapshot(id, generation, frame, initialization, true)
             .await
+    }
+
+    /// OPT-046（2-b3）：处理上层直接收到的 `shared_delta`（`SharedTranscriptPayload::AppendDelta`）帧：
+    /// 偏移与 inode 衔接时在有界缓存内增量合并并复用 `apply_shared_snapshot`；
+    /// 发生偏移/inode 失配或缺少基线时绝不脏改原历史，立即异步触发全量 `FullSnapshot` 重同步。
+    pub(super) async fn ingest_shared_delta(
+        &self,
+        id: &str,
+        generation: &str,
+        frame: &Value,
+    ) -> anyhow::Result<()> {
+        let Some(process) = self.live_process_for_generation(id, generation).await else {
+            return Ok(());
+        };
+        let Some((payload, cursor)) =
+            sdk::parse_shared_transcript_payload("shared_delta", None, None, frame.clone())
+        else {
+            return Ok(());
+        };
+        let merged = {
+            let mut cache = self
+                .shared_delta_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match cache.get_mut(id) {
+                Some((snapshot, baseline, touched_at)) => {
+                    let mut slot = Some(snapshot.clone());
+                    let mut next_baseline = *baseline;
+                    match sdk::apply_shared_transcript_payload(
+                        &mut slot,
+                        &mut next_baseline,
+                        payload,
+                        cursor,
+                    ) {
+                        Ok(()) => {
+                            let updated = slot.unwrap_or_else(|| snapshot.clone());
+                            *snapshot = updated.clone();
+                            *baseline = next_baseline;
+                            *touched_at = Instant::now();
+                            Ok(updated)
+                        }
+                        Err(mismatch) => Err(mismatch),
+                    }
+                }
+                None => Err(sdk::TranscriptDeltaApplyError::MissingBaseSnapshot),
+            }
+        };
+        match merged {
+            Ok(snapshot) => {
+                self.apply_shared_snapshot(
+                    id,
+                    generation,
+                    &snapshot,
+                    process.initialization.clone(),
+                    true,
+                )
+                .await
+            }
+            Err(mismatch) => {
+                diagnose_event(
+                    "claude.runtime.delta_mismatch_resync",
+                    json!({
+                        "threadId": id,
+                        "reason": format!("{mismatch:?}"),
+                    }),
+                );
+                drop(process.spawn_detached_control(json!({
+                    "subtype": "shared_sync",
+                    "full_snapshot": true,
+                })));
+                Ok(())
+            }
+        }
     }
 }
 

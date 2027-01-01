@@ -273,57 +273,102 @@ fn build_wsl_write_file_item(
 }
 
 #[cfg(windows)]
+fn parse_wsl_hooks_script_result(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> anyhow::Result<Value> {
+    if !status.success() {
+        let diag = crate::wsl_python::summarize_wsl_diagnostic(stderr, stdout);
+        anyhow::bail!(
+            "{}",
+            if diag.is_empty() {
+                format!("WSL 写入受管钩子失败（退出状态 {status}）")
+            } else {
+                diag
+            }
+        );
+    }
+    let resp: Value = serde_json::from_slice(stdout)?;
+    if resp["ok"].as_bool() != Some(true) {
+        let msg = resp["message"].as_str().unwrap_or("WSL 写入受管钩子失败");
+        anyhow::bail!("{msg}");
+    }
+    Ok(resp)
+}
+
+#[cfg(windows)]
+fn run_wsl_hooks_script_sync_with_hooks<FPooled, FFut, FSync>(
+    runtime: Option<tokio::runtime::Handle>,
+    run_pooled: FPooled,
+    run_sync_no_runtime: FSync,
+) -> anyhow::Result<Value>
+where
+    FPooled: FnOnce() -> FFut + Send + 'static,
+    FFut: std::future::Future<
+            Output = Result<crate::wsl_python::RunOutput, crate::wsl_python::RunError>,
+        > + Send
+        + 'static,
+    FSync: FnOnce() -> anyhow::Result<Value>,
+{
+    // OPT-046（R2-MUST-2）：宿主 Tokio 运行时存在时统一经 `wsl_worker::run_pooled_script` 执行
+    // （内部已负责安全的未入线 `PreDispatchDisconnected` oneshot 回退并受 `WakePolicy` 与 `ShuttingDown` 保护）；
+    // 遇到任何 `Err`（含 `ShuttingDown`/`AfterDispatchDisconnected`/`SlotColdForInFlight`/`WslStopped`）一律直接向上传播，
+    // 严禁吞错跌落至裸 `wsl.exe` 同步分支导致关停期逆向起进程或非幂等受管钩子写入脚本双执行。
+    if let Some(handle) = runtime {
+        let pooled = std::thread::spawn(move || handle.block_on(run_pooled())).join();
+        return match pooled {
+            Ok(Ok(output)) => {
+                parse_wsl_hooks_script_result(output.status, &output.stdout, &output.stderr)
+            }
+            Ok(Err(run_err)) => Err(anyhow::anyhow!("WSL 写入受管钩子失败：{run_err}")),
+            Err(_) => Err(anyhow::anyhow!("WSL 写入受管钩子桥接线程异常终止")),
+        };
+    }
+    if crate::wsl_sidecar::WslSidecarManager::global().is_shutting_down() {
+        anyhow::bail!("WSL Sidecar 正在关闭，跳过受管钩子同步写入");
+    }
+    run_sync_no_runtime()
+}
+
+#[cfg(windows)]
 fn run_wsl_hooks_script_sync(distribution: &str, user: &str, req: &Value) -> anyhow::Result<Value> {
     if !crate::preferences::valid_distribution_name(distribution) || user.is_empty() {
         anyhow::bail!("WSL 发行版或用户名记录无效");
     }
     let req_bytes = serde_json::to_vec(req)?;
-    // 优先通过宿主 Tokio 运行时复用 `WslPythonWorker` 常驻守护池（经独立桥接线程 `handle.block_on` 安全等待，避免嵌套 runtime panic）。
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let dist_owned = distribution.to_owned();
-        let user_owned = user.to_owned();
-        let req_clone = req_bytes.clone();
-        let pooled = std::thread::spawn(move || {
-            handle.block_on(async move {
-                crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-                    distribution: &dist_owned,
-                    user: &user_owned,
-                    cd: None,
-                    login_shell: false,
-                    script: &WSL_MANAGED_HOOKS_SCRIPT,
-                    script_args: &[],
-                    stdin_bytes: &req_clone,
-                    timeout: Duration::from_secs(10),
-                    max_stdout_bytes: 64 * 1024,
-                    max_stderr_bytes: 8192,
-                    logger: None,
-                })
-                .await
+    let dist_owned = distribution.to_owned();
+    let user_owned = user.to_owned();
+    let req_clone = req_bytes.clone();
+    run_wsl_hooks_script_sync_with_hooks(
+        tokio::runtime::Handle::try_current().ok(),
+        move || async move {
+            crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+                distribution: &dist_owned,
+                user: &user_owned,
+                cd: None,
+                login_shell: false,
+                script: &WSL_MANAGED_HOOKS_SCRIPT,
+                script_args: &[],
+                stdin_bytes: &req_clone,
+                timeout: Duration::from_secs(10),
+                max_stdout_bytes: 64 * 1024,
+                max_stderr_bytes: 8192,
+                logger: None,
             })
-        })
-        .join();
-        if let Ok(Ok(output)) = pooled {
-            if !output.status.success() {
-                let diag =
-                    crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
-                anyhow::bail!(
-                    "{}",
-                    if diag.is_empty() {
-                        format!("WSL 写入受管钩子失败（退出状态 {}）", output.status)
-                    } else {
-                        diag
-                    }
-                );
-            }
-            let resp: Value = serde_json::from_slice(&output.stdout)?;
-            if resp["ok"].as_bool() != Some(true) {
-                let msg = resp["message"].as_str().unwrap_or("WSL 写入受管钩子失败");
-                anyhow::bail!("{msg}");
-            }
-            return Ok(resp);
-        }
-    }
-    let payload = WSL_MANAGED_HOOKS_SCRIPT.encode_payload(&req_bytes);
+            .await
+        },
+        || run_wsl_hooks_script_sync_no_runtime(distribution, user, &req_bytes),
+    )
+}
+
+#[cfg(windows)]
+fn run_wsl_hooks_script_sync_no_runtime(
+    distribution: &str,
+    user: &str,
+    req_bytes: &[u8],
+) -> anyhow::Result<Value> {
+    let payload = WSL_MANAGED_HOOKS_SCRIPT.encode_payload(req_bytes);
     let bootstrap = WSL_MANAGED_HOOKS_SCRIPT.bootstrap();
     let token = crate::wsl_gateway::next_wsl_token();
     let mut cmd = elves_core::process::hidden_command(crate::wsl_gateway::resolve_wsl_executable());
@@ -421,23 +466,7 @@ fn run_wsl_hooks_script_sync(distribution: &str, user: &str, req: &Value) -> any
     let err_bytes = stderr_reader
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    if !status.success() {
-        let diag = crate::wsl_python::summarize_wsl_diagnostic(&err_bytes, &out_bytes);
-        anyhow::bail!(
-            "{}",
-            if diag.is_empty() {
-                format!("WSL 写入受管钩子失败（退出状态 {status}）")
-            } else {
-                diag
-            }
-        );
-    }
-    let resp: Value = serde_json::from_slice(&out_bytes)?;
-    if resp["ok"].as_bool() != Some(true) {
-        let msg = resp["message"].as_str().unwrap_or("WSL 写入受管钩子失败");
-        anyhow::bail!("{msg}");
-    }
-    Ok(resp)
+    parse_wsl_hooks_script_result(status, &out_bytes, &err_bytes)
 }
 
 #[cfg(not(windows))]
@@ -1083,5 +1112,136 @@ mod tests {
             expected_sha256_for_read("", &empty_rev),
             elves_core::sha256_hex("")
         );
+    }
+
+    #[cfg(windows)]
+    fn invoke_hooks_on_mock_manager(
+        handle: tokio::runtime::Handle,
+        mgr: &std::sync::Arc<crate::wsl_sidecar::WslSidecarManager>,
+        distro: &'static str,
+        oneshot_calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        raw_fallback_calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> anyhow::Result<Value> {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let mgr_run = Arc::clone(mgr);
+        let oneshot_run = Arc::clone(oneshot_calls);
+        let raw_fb = Arc::clone(raw_fallback_calls);
+        run_wsl_hooks_script_sync_with_hooks(
+            Some(handle),
+            move || async move {
+                let req = crate::wsl_worker::PooledScriptRequest {
+                    distribution: distro,
+                    user: "elves-test",
+                    cd: None,
+                    login_shell: false,
+                    script: &WSL_MANAGED_HOOKS_SCRIPT,
+                    script_args: &[],
+                    stdin_bytes: b"{}",
+                    timeout: Duration::from_secs(5),
+                    max_stdout_bytes: 64 * 1024,
+                    max_stderr_bytes: 8192,
+                    logger: None,
+                };
+                crate::wsl_worker::run_pooled_script_on_manager(
+                    &mgr_run,
+                    &req,
+                    crate::wsl_sidecar::LeaseKind::ActiveForeground,
+                    crate::wsl_gateway::WakePolicy::AllowWake(
+                        crate::wsl_gateway::WakeReason::UserConfigSave,
+                    ),
+                    move |_r, _p| {
+                        oneshot_run.fetch_add(1, Ordering::AcqRel);
+                        Box::pin(async {
+                            Ok(crate::wsl_python::RunOutput {
+                                status: elves_core::process::exit_status_from_code(0),
+                                stdout: br#"{"ok":true}"#.to_vec(),
+                                stderr: Vec::new(),
+                            })
+                        })
+                    },
+                )
+                .await
+            },
+            move || {
+                raw_fb.fetch_add(1, Ordering::AcqRel);
+                Ok(json!({"ok": true}))
+            },
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opt046_r2_must2_pooled_shutdown_and_after_dispatch_never_fallback_to_raw_wsl() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let handle = tokio::runtime::Handle::current();
+
+        // 1) ShuttingDown：经真实 run_pooled_script_on_manager 在 shutdown_all() 后调用，
+        //    必须向上传播错误且 raw_sync_fallback_calls == 0、oneshot_calls == 0、spawn_count == 0。
+        let distro1 = "opt046-r2-must2-hooks-shutdown";
+        let (_g1, ctrl1, inner1, _k1) =
+            crate::wsl_sidecar::client::tests::make_mock_manager_fixture(
+                distro1,
+                Duration::from_secs(60),
+            );
+        let mgr1 = Arc::new(crate::wsl_sidecar::WslSidecarManager::from_inner_for_test(
+            inner1,
+        ));
+        mgr1.shutdown_all().await;
+
+        let raw_fallback1 = Arc::new(AtomicUsize::new(0));
+        let oneshot1 = Arc::new(AtomicUsize::new(0));
+        let err1 =
+            invoke_hooks_on_mock_manager(handle.clone(), &mgr1, distro1, &oneshot1, &raw_fallback1)
+                .expect_err("R2-MUST-2：ShuttingDown 时绝不可吞错回退裸 wsl.exe");
+        assert!(
+            err1.to_string().contains("WSL 写入受管钩子失败"),
+            "期望向上传播受管钩子错误，实得: {err1:?}"
+        );
+        assert_eq!(raw_fallback1.load(Ordering::Acquire), 0);
+        assert_eq!(oneshot1.load(Ordering::Acquire), 0);
+        assert_eq!(ctrl1.spawn_count.load(Ordering::Acquire), 0);
+
+        // 2) AfterDispatchDisconnected：非幂等受管钩子写入脚本已送达 Sidecar（exec_received_count==1）后断连，
+        //    必须向上传播错误且 raw_sync_fallback_calls == 0、oneshot_calls == 0，严禁双执行！
+        let distro2 = "opt046-r2-must2-hooks-after-dispatch";
+        let (_g2, ctrl2, inner2, _k2) =
+            crate::wsl_sidecar::client::tests::make_mock_manager_fixture(
+                distro2,
+                Duration::from_secs(60),
+            );
+        *ctrl2.crash_on_exec_label.lock().unwrap() =
+            Some(WSL_MANAGED_HOOKS_SCRIPT.label().to_owned());
+        let mgr2 = Arc::new(crate::wsl_sidecar::WslSidecarManager::from_inner_for_test(
+            inner2,
+        ));
+        let raw_fallback2 = Arc::new(AtomicUsize::new(0));
+        let oneshot2 = Arc::new(AtomicUsize::new(0));
+        let _err2 = invoke_hooks_on_mock_manager(handle, &mgr2, distro2, &oneshot2, &raw_fallback2)
+            .expect_err(
+                "R2-MUST-2：已入线派发后断连绝不可回退裸 wsl.exe 双执行非幂等受管钩子写脚本",
+            );
+        assert_eq!(ctrl2.exec_received_count.load(Ordering::Acquire), 1);
+        assert_eq!(raw_fallback2.load(Ordering::Acquire), 0);
+        assert_eq!(oneshot2.load(Ordering::Acquire), 0);
+
+        // 3) 对照：无 Tokio runtime（None）且未关停时正常走同步分支
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_c = Arc::clone(&sync_calls);
+        let ok = run_wsl_hooks_script_sync_with_hooks(
+            None,
+            || async { unreachable!("无 runtime 不应调用 pooled") },
+            move || {
+                sync_c.fetch_add(1, Ordering::AcqRel);
+                Ok(json!({"ok": true}))
+            },
+        )
+        .expect("无 Tokio runtime 时应允许同步路径");
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(sync_calls.load(Ordering::Acquire), 1);
+        mgr2.shutdown_all().await;
     }
 }

@@ -159,6 +159,7 @@ mod video;
 mod workspace;
 pub(crate) mod wsl_gateway;
 mod wsl_python;
+pub(crate) mod wsl_sidecar;
 mod wsl_worker;
 mod zrok_tunnel;
 pub use claude::{CLAUDE_HOST_ARG, run_claude_host_process};
@@ -701,6 +702,15 @@ impl HarnessController {
             let Some(path) = content["path"].as_str() else {
                 continue;
             };
+            // OPT-046（S-04）：读取停机 WSL 历史时拦截 \\wsl.localhost / \\wsl$ UNC 路径的 symlink_metadata，防止 9P 误唤醒。
+            if crate::wsl_gateway::guard_wsl_unc_path_sync(
+                std::path::Path::new(path),
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .is_err()
+            {
+                continue;
+            }
             let kind = std::fs::symlink_metadata(path)
                 .ok()
                 .map(|metadata| if metadata.is_dir() { "folder" } else { "file" });
@@ -1443,10 +1453,10 @@ impl HarnessRuntime {
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(());
         let _ = self.task.await;
-        // OPT-046：关停收尾限时排空全局常驻 WSL Python Worker，避免残余桥接进程孤儿。
+        // OPT-046：关停收尾限时排空全局常驻 WSL Sidecar，避免残余桥接进程孤儿。
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            crate::wsl_worker::shutdown_all_workers(),
+            crate::wsl_sidecar::shutdown_all_sidecars(),
         )
         .await;
     }
@@ -1640,10 +1650,10 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
             json!({"error":format!("{error:#}")}),
         );
     }
-    // OPT-046：受控关停收尾限时 3s 优雅排空常驻 WSL Worker，防止退出后残留 wslhost.exe / Relay 孤儿。
+    // OPT-046：受控关停收尾限时 3s 优雅排空全局 WSL Sidecar，防止退出后残留 wslhost.exe / Relay 孤儿。
     let _ = tokio::time::timeout(
         Duration::from_secs(3),
-        crate::wsl_worker::shutdown_all_workers(),
+        crate::wsl_sidecar::shutdown_all_sidecars(),
     )
     .await;
     // 退出前写出未满一分钟的执行汇总，最后一段时间的读取次数不丢。

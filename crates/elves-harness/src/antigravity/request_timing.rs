@@ -817,7 +817,7 @@ async fn read_wsl_paired(
     }))
     .ok()?;
 
-    let output = crate::wsl_worker::run_pooled_script_with_policy(
+    let output = crate::wsl_worker::run_background_readonly_script(
         &crate::wsl_worker::PooledScriptRequest {
             distribution: &config.distribution,
             user: &config.user,
@@ -831,7 +831,6 @@ async fn read_wsl_paired(
             max_stderr_bytes: 4 * 1024,
             logger: None,
         },
-        crate::wsl_gateway::WakePolicy::RequireRunning,
     )
     .await
     .ok()?;
