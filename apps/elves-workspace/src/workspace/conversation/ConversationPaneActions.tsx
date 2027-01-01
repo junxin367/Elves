@@ -316,8 +316,29 @@ export function usePaneComposerScroll({
   };
 
   // OPT-042 5.4 & 5.5：是否收起不进 React 状态（零面板重渲染）；仅在 data-scroll-collapse="enabled"（手机竖屏主会话叠层态）下允许收放。
-  const [composerScrollController] = useState<ComposerScrollController>(() =>
-    createComposerScrollController({
+  // 阶段 4（MUST-7）：缓存已连接的 .composer-input / .composer-toolbar 引用，避免高频滚动帧重复 querySelector。
+  const [composerScrollController] = useState<ComposerScrollController>(() => {
+    let cachedDockEl: HTMLDivElement | null = null;
+    let cachedInputEl: HTMLElement | null = null;
+    let cachedToolbarEl: HTMLElement | null = null;
+    const resolveComposerEls = () => {
+      const dockEl = composerDockRef.current;
+      if (!dockEl) {
+        cachedDockEl = null;
+        cachedInputEl = null;
+        cachedToolbarEl = null;
+        return { inputEl: null, toolbarEl: null };
+      }
+      if (dockEl !== cachedDockEl || !cachedInputEl?.isConnected || !dockEl.contains(cachedInputEl)) {
+        cachedInputEl = dockEl.querySelector<HTMLElement>(".composer-input");
+      }
+      if (dockEl !== cachedDockEl || !cachedToolbarEl?.isConnected || !dockEl.contains(cachedToolbarEl)) {
+        cachedToolbarEl = dockEl.querySelector<HTMLElement>(".composer-toolbar");
+      }
+      cachedDockEl = dockEl;
+      return { inputEl: cachedInputEl, toolbarEl: cachedToolbarEl };
+    };
+    return createComposerScrollController({
       enabled: pane.paneKind === "main",
       isNarrowViewport: () => composerScrollContextRef.current.scrollCollapseEnabled,
       canCollapseNow: () => {
@@ -332,19 +353,17 @@ export function usePaneComposerScroll({
         });
       },
       getInputHeight: () => {
-        const inputEl = composerDockRef.current?.querySelector<HTMLElement>(".composer-input");
+        const { inputEl } = resolveComposerEls();
         const measured = resolveComposerInputNaturalHeight(inputEl);
         return measured > 0 ? measured : 80;
       },
       getLiveReveal: () => {
-        const inputEl = composerDockRef.current?.querySelector<HTMLElement>(".composer-input");
+        const { inputEl } = resolveComposerEls();
         return readLiveMobileComposerReveal(inputEl);
       },
       onApplyRevealStyle: (reveal, styleOptions) => {
-        const dockEl = composerDockRef.current;
-        if (!dockEl) return;
-        const inputEl = dockEl.querySelector<HTMLElement>(".composer-input");
-        const toolbarEl = dockEl.querySelector<HTMLElement>(".composer-toolbar");
+        const { inputEl, toolbarEl } = resolveComposerEls();
+        if (!inputEl && !toolbarEl) return;
         applyMobileComposerRevealStyle(inputEl, toolbarEl, reveal, styleOptions);
       },
       onRecheckFollowAtBottom: () => {
@@ -359,8 +378,8 @@ export function usePaneComposerScroll({
           });
         }
       },
-    }),
-  );
+    });
+  });
 
   // 跨越 760px 断点时重算编辑框高度；收放归位统一在 ConversationPane 的单一 useLayoutEffect 中执行（方案 5 坑点 5）。
   useEffect(() => {

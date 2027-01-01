@@ -27,6 +27,7 @@ import { runE15 } from "./scenarios/e15.mjs";
 import { runE16Reduced } from "./scenarios/e16.mjs";
 import { runE17 } from "./scenarios/e17.mjs";
 import { runE18Composer } from "./scenarios/e18.mjs";
+import { runReconnectCatchupScenario, runReloadStreamReadyScenario } from "./scenarios/e19.mjs";
 import { runE21ComplexTable } from "./scenarios/e21.mjs";
 import { runE22Desktop, runE22Mobile } from "./scenarios/e22.mjs";
 import { runE24 } from "./scenarios/e24.mjs";
@@ -35,10 +36,12 @@ import { runE26 } from "./scenarios/e26.mjs";
 import { runE27 } from "./scenarios/e27.mjs";
 import { runE28 } from "./scenarios/e28.mjs";
 import { runE29 } from "./scenarios/e29.mjs";
+import { runE30 } from "./scenarios/e30.mjs";
+import { runE31 } from "./scenarios/e31.mjs";
 import { runE32 } from "./scenarios/e32.mjs";
+import { runE33 } from "./scenarios/e33.mjs";
 import { runE34 } from "./scenarios/e34.mjs";
 import { runE35 } from "./scenarios/e35.mjs";
-import { runE36 } from "./scenarios/e36.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -77,6 +80,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E18①",
   "E18②",
   "E18③",
+  "E19",
   "E20",
   "E21",
   "E22",
@@ -87,7 +91,10 @@ const KNOWN_ONLY_IDS = new Set([
   "E27",
   "E28",
   "E29",
+  "E30",
+  "E31",
   "E32",
+  "E33",
   "E34",
   "E35",
   "E36",
@@ -230,6 +237,9 @@ function recordPassFingerprint(root, hash) {
   fs.writeFileSync(path.join(dir, "pass-fingerprints.json"), JSON.stringify({ updatedAt: new Date().toISOString(), hashes: prev.slice(0, 16) }, null, 2));
 }
 
+// 下限型阈值键（数值越大越严格，减小时为放宽需拦下，增大时为收紧应放行）
+const LOWER_BOUND_LIMIT_KEYS = new Set(["fastScroll.minFps"]);
+
 function checkLimitsRatchet({ currentLimits, limitsBasePath, root }) {
   let baseObj = null;
   if (limitsBasePath) {
@@ -247,9 +257,13 @@ function checkLimitsRatchet({ currentLimits, limitsBasePath, root }) {
   const errors = [];
   for (const [k, baseVal] of Object.entries(baseObj.limits || {})) {
     const curVal = currentLimits.limits?.[k];
+    const isLowerBound = LOWER_BOUND_LIMIT_KEYS.has(k);
     if (curVal === undefined) {
       errors.push(`limits.json 删掉了上限项 ${k}（放宽上限要用户同意）`);
-    } else if (typeof baseVal === "number" && (typeof curVal !== "number" || !Number.isFinite(curVal) || curVal > baseVal)) {
+    } else if (
+      typeof baseVal === "number" &&
+      (typeof curVal !== "number" || !Number.isFinite(curVal) || (isLowerBound ? curVal < baseVal : curVal > baseVal))
+    ) {
       errors.push(`limits.json 放宽或破坏了 ${k}：${baseVal} → ${curVal}（放宽上限要用户同意）`);
     }
   }
@@ -405,8 +419,9 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
           bundledE13Keys.add(`${fixtureName}|${device}`);
         }
         tasks.push({
-          // LPT 第 3 梯队（~22s）：plainBundle 排在重负载（E5/E8+E27/E12/E2b/E24）之后，避免 CPU 争抢导致 E1 重跑
-          weight: wantIds.has("E22_A4") ? 78 : 76,
+          // LPT 第 4 梯队（MUST-6）：含 E18①/E1 的电脑 *-plain（约 22s）错开第 1 梯队重 GPU 场景 E33（109）
+          // 及第 2 梯队 4 路 E1_LAG（80）/ 手机流式（78/76）重并发波次，与尾部轻载检查同跑，避免 E18① 合跳 >40px 与 E1 并发重跑拖超 180s。
+          weight: wantIds.has("E18①") ? 45 : wantIds.has("E22_A4") ? 78 : 76,
           expectedItems,
           run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }),
         });
@@ -422,7 +437,8 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
     if (want("E1")) {
       for (const device of devices) {
         tasks.push({
-          weight: 68,
+          // agy-steps E1（~16s）置于后段低载波次（电脑 35 / 手机 34），避开中段流式重任务争抢减少偶发重跑，同时仍早于尾部轻载收尾（<= 180s）。
+          weight: device === "手机" ? 34 : 35,
           expectedItems: [{ id: "E1_PACE", target: "agy-steps", device, rerunCmd: "npm run experience:check -- --only E1" }],
           run: () => runPlainBundle({ fixtureName: "agy-steps", device, assetRoot, fixturesDir, limits, wantIds: new Set(["E1"]) }),
         });
@@ -711,12 +727,36 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       run: () => runE28({ assetRoot, fixturesDir, limits }),
     });
   }
+  if (want("E19")) {
+    // 阶段 4（4-2 & OPT-045）：将 E19 两项独立浏览器场景拆槽调度：
+    // - reconnect-catchup（~22s）排中段 weight: 62，消除原 34s 串行任务在池尾拖尾；
+    // - reload-stream-ready（~11s）留后段低载 weight: 32，稳测 <=500ms 刷新握手且不拉长总耗时。
+    tasks.push({
+      weight: 62,
+      expectedItems: [{ id: "E19", target: "reconnect-catchup", device: "电脑", rerunCmd: "npm run experience:check -- --only E19" }],
+      run: async () => [await runReconnectCatchupScenario({ assetRoot, fixturesDir, limits })],
+    });
+    tasks.push({
+      weight: 32,
+      expectedItems: [{ id: "E19", target: "reload-stream-ready", device: "电脑", rerunCmd: "npm run experience:check -- --only E19" }],
+      run: async () => [await runReloadStreamReadyScenario({ assetRoot, limits })],
+    });
+  }
   if (want("E29")) {
     // 阶段 3.6（OPT-047）：围栏代码块单块「换行」按钮交互与流式非吸收收缩检查
     tasks.push({
       weight: 42,
       expectedItems: [{ id: "E29", target: "code-wrap", device: "电脑", rerunCmd: "npm run experience:check -- --only E29" }],
       run: () => runE29({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E33")) {
+    // 阶段 4（4-8 / UI-044 & 4-9 / OPT-049）：有/无背景图 OverflowScrolling 合成层、多波次说明收编零下跳与后台唤醒回底圆钮防假闪检查
+    // LPT 第 1 梯队（weight: 109，紧随 E8(116)/E5 电脑(112)）：第 ~40s 即完全结束，与桌面 E18①（68）彻底错波，既防双帧合跳 >40px 又零拖尾。
+    tasks.push({
+      weight: 109,
+      expectedItems: [{ id: "E33", target: "scroll-compositing", device: "电脑", rerunCmd: "npm run experience:check -- --only E33" }],
+      run: () => runE33({ assetRoot, fixturesDir, limits }),
     });
   }
   if (want("E34")) {
@@ -736,11 +776,14 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
     });
   }
   if (want("E36")) {
-    // 阶段 3.9（OPT-052）：入口静态闭包 <= 1.25 MiB、独立预览页零编辑器分包、跨页优先序 storage 单监听及多会话淘汰后 V8 堆零残留检查
+    // 阶段 3.9（OPT-052）：按需动态加载 e36.mjs，防止 --staged --only E20 未导出 assets/harness 时顶层导入 check-harness-assets.mjs 崩溃
     tasks.push({
       weight: 44,
       expectedItems: [{ id: "E36", target: "cache-dedupe-lazy-entry", device: "电脑", rerunCmd: "npm run experience:check -- --only E36" }],
-      run: () => runE36({ assetRoot, limits }),
+      run: async () => {
+        const { runE36 } = await import("./scenarios/e36.mjs");
+        return runE36({ assetRoot, limits });
+      },
     });
   }
 
@@ -909,7 +952,7 @@ async function main() {
     }
     const { runFpsSuite } = await import("./scenarios/fps.mjs");
     try {
-      await runFpsSuite({ assetRoot, fixturesDir, debug: args.debug, outRoot: gitRoot });
+      await runFpsSuite({ assetRoot, fixturesDir, limits: limitsConfig.limits || {}, debug: args.debug, outRoot: gitRoot });
     } finally {
       await flushPendingBrowserUserDataDirs({ waitRetry: true });
     }
@@ -934,8 +977,10 @@ async function main() {
   const needE15 = matchOnly(args.only, "E15");
   const needE20 = matchOnly(args.only, "E20");
   const needE26 = matchOnly(args.only, "E26");
+  const needE30 = matchOnly(args.only, "E30");
+  const needE31 = matchOnly(args.only, "E31");
   const needE32 = matchOnly(args.only, "E32");
-  const needBuild = !args.assets && (browserTasks.length > 0 || needE26 || needE32);
+  const needBuild = !args.assets && (browserTasks.length > 0 || needE26 || needE30 || needE31 || needE32);
 
   const allResults = [];
 
@@ -973,30 +1018,12 @@ async function main() {
   allResults.push(...e15Results);
 
   const allowed = limitsConfig.allowedFailures || {};
-  if (browserTasks.length > 0 || needE26 || needE32) {
+  if (browserTasks.length > 0 || needE26 || needE30 || needE31 || needE32) {
     if (!fs.existsSync(path.join(assetRoot, "app", "workspace-islands.js"))) {
       console.error(`[环境错误] 找不到构建产物：${path.join(assetRoot, "app", "workspace-islands.js")}`);
       process.exit(2);
     }
     const rawResults = browserTasks.length > 0 ? await runPool(browserTasks, args.jobs) : [];
-    // 阶段 1-C / E26 校验 1MB 命令高频输出无 >50ms 帧，放在并发浏览器池结束后单独执行（约 3 秒），避免多浏览器争抢 CPU 引发假掉帧。
-    if (needE26) {
-      const e26Expected = [{ id: "E26", target: "codex-output-1mb", device: "电脑", rerunCmd: "npm run experience:check -- --only E26" }];
-      try {
-        rawResults.push(...reconcileExpectedResults(await runE26({ assetRoot, limits: limitsConfig.limits }), e26Expected));
-      } catch (err) {
-        rawResults.push(...exceptionToUnmeasured(e26Expected, err));
-      }
-    }
-    // 阶段 3.7 / E32 校验流式输出下重负载文件/变更/Diff 首次打开、二次重开与隐藏展开帧间隔 ≤50ms，与 E26 一致在并发池结束后单独低载执行，避免多浏览器争抢 CPU 引发假掉帧。
-    if (needE32) {
-      const e32Expected = [{ id: "E32", target: "heavy-reader-stream", device: "电脑", rerunCmd: "npm run experience:check -- --only E32" }];
-      try {
-        rawResults.push(...reconcileExpectedResults(await runE32({ assetRoot, fixturesDir, limits: limitsConfig.limits }), e32Expected));
-      } catch (err) {
-        rawResults.push(...exceptionToUnmeasured(e32Expected, err));
-      }
-    }
     const paceMap = new Map();
     const lagMap = new Map();
     const mergedResults = [];
@@ -1069,8 +1096,42 @@ async function main() {
       }
       allResults.push(r);
     }
-    if (retryTasks.length > 0) {
-      allResults.push(...(await runPool(retryTasks, Math.min(2, args.jobs))));
+
+    // 重帧/转码敏感项（E32 重阅读器帧间隔 <=50ms、E30 连续 4 张 BMP 离线程转码 <=0 长任务）保持绝对独跑零争抢。
+    if (needE32) {
+      const e32Expected = [{ id: "E32", target: "heavy-reader-stream", device: "电脑", rerunCmd: "npm run experience:check -- --only E32" }];
+      try {
+        allResults.push(...reconcileExpectedResults(await runE32({ assetRoot, fixturesDir, limits: limitsConfig.limits }), e32Expected));
+      } catch (err) {
+        allResults.push(...exceptionToUnmeasured(e32Expected, err));
+      }
+    }
+    if (needE30) {
+      const e30Expected = [{ id: "E30", target: "image-worker-transcode", device: "电脑", rerunCmd: "npm run experience:check -- --only E30" }];
+      try {
+        allResults.push(...reconcileExpectedResults(await runE30({ assetRoot, fixturesDir, limits: limitsConfig.limits }), e30Expected));
+      } catch (err) {
+        allResults.push(...exceptionToUnmeasured(e30Expected, err));
+      }
+    }
+
+    // 轻载后置项（E31 切会话零阻塞 + 空闲落盘、E26 1MB 文本流）与 E1/E3 重跑同处 <=2 路极低并发池（遵循 --jobs 1），
+    // 兼顾脱离 8 路并发池的零抖动与偶发单次重跑下总耗时稳定 <=180s。
+    const tailLowLoadTasks = [...retryTasks];
+    if (needE31) {
+      tailLowLoadTasks.push({
+        expectedItems: [{ id: "E31", target: "recovery-persist-block", device: "电脑", rerunCmd: "npm run experience:check -- --only E31" }],
+        run: () => runE31({ assetRoot, fixturesDir, limits: limitsConfig.limits }),
+      });
+    }
+    if (needE26) {
+      tailLowLoadTasks.push({
+        expectedItems: [{ id: "E26", target: "codex-output-1mb", device: "电脑", rerunCmd: "npm run experience:check -- --only E26" }],
+        run: () => runE26({ assetRoot, limits: limitsConfig.limits }),
+      });
+    }
+    if (tailLowLoadTasks.length > 0) {
+      allResults.push(...(await runPool(tailLowLoadTasks, Math.min(2, args.jobs))));
     }
   }
 

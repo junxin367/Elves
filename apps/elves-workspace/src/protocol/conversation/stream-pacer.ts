@@ -18,8 +18,25 @@ const FAST_ARRIVAL_FACTOR = 1.5; // 模型本身更快时（实测有每秒 700 
 const ARRIVAL_RATE_WINDOW_MS = 1000; // 平均到达速度大约看最近 1 秒，不被开头的一大批带偏
 const MAX_LAG_MS = 650; // 保底：积压不超过这个时长能放完的量
 const FIRST_FRAME_STEP_MS = 16.67;
+// 阶段 4（4-2）：弱网断线恢复 / remote/resync 积压补齐进入 1000ms 受控补出窗口，
+// 单帧按剩余窗口动态均摊且不超过本次补出总量的 10%，越过 1000ms 截止时刻立即放出剩余全文。
+const CATCHUP_DEADLINE_MS = 1000;
+const CATCHUP_MAX_FRAME_SHARE = 0.1;
+const CATCHUP_MAX_EXTENDED_WINDOW_MS = 1400;
+const CATCHUP_PRESERVE_TTL_MS = 20000;
 
 const entries = new Map<any, any>();
+const armedCatchupScopes = new Map<string, { readonly armedAt: number; readonly consumedKeys: Set<string> }>();
+const preservedReconnectEntries = new Map<
+  string,
+  {
+    readonly prefix: string;
+    readonly displayedLength: number;
+    readonly gapMs?: number;
+    readonly arrivalCharsPerMs?: number;
+    readonly armedAt: number;
+  }
+>();
 const mainTickListeners = new Map<any, any>();
 const tickListeners = new Map<any, any>();
 let tickCallback: any = null;
@@ -45,6 +62,148 @@ const PANE_KEY_PREFIX = "pane:";
 function keyBelongsToScope(key?: any, keyPrefix: any = ""): any {
   if (!keyPrefix) return !String(key || "").startsWith(PANE_KEY_PREFIX);
   return String(key || "").startsWith(keyPrefix);
+}
+
+function keyMatchesThreadId(key: string, threadId: string): boolean {
+  if (!threadId) return false;
+  if (threadId === "*") return true;
+  return key.startsWith(`${threadId}:`) || key.includes(`:${threadId}:`);
+}
+
+function pruneExpiredReconnectState(now: number): void {
+  for (const [scope, record] of armedCatchupScopes) {
+    if (now - record.armedAt > CATCHUP_PRESERVE_TTL_MS) armedCatchupScopes.delete(scope);
+  }
+  for (const [k, snap] of preservedReconnectEntries) {
+    if (now - snap.armedAt > CATCHUP_PRESERVE_TTL_MS) preservedReconnectEntries.delete(k);
+  }
+}
+
+function snapshotEntryForReconnect(key: string, entry: any, now: number): void {
+  if (!key || !entry || typeof entry.targetText !== "string") return;
+  const len = Math.max(0, Math.min(entry.targetText.length, Number(entry.displayedLength) || 0));
+  if (len <= 0) return;
+  preservedReconnectEntries.set(key, {
+    prefix: entry.targetText.slice(0, len),
+    displayedLength: len,
+    gapMs: entry.gapMs,
+    arrivalCharsPerMs: entry.arrivalCharsPerMs,
+    armedAt: now,
+  });
+}
+
+/**
+ * 阶段 4（4-2）：在检测到弱网断流、重连握手或流式会话 `remote/resync` / `recovery` 补读前武装 1 秒平滑补出保护，
+ * 冻结并保留当前已渲染流式前缀基准，防止后续 `reloadThread` 清空游标引发整段瞬间直灌或闪白重绘。
+ */
+export function armStreamPacerReconnectCatchup(threadId?: string | null): void {
+  const now = nowMs();
+  pruneExpiredReconnectState(now);
+  const normalized = typeof threadId === "string" ? threadId.trim() : "";
+  const scope = normalized || "*";
+  armedCatchupScopes.set(scope, { armedAt: now, consumedKeys: new Set() });
+  for (const [rawKey, entry] of entries) {
+    const k = String(rawKey || "");
+    if (scope === "*" || keyMatchesThreadId(k, scope)) {
+      snapshotEntryForReconnect(k, entry, now);
+    }
+  }
+}
+
+/** 阶段 4（4-2）：在用户主动停止、报错终态、编辑回退或删除会话时解除重连补出保护，确保游标可立即强制清空。 */
+export function disarmStreamPacerReconnectCatchup(threadId?: string | null): void {
+  const normalized = typeof threadId === "string" ? threadId.trim() : "";
+  if (!normalized || normalized === "*") {
+    armedCatchupScopes.clear();
+    preservedReconnectEntries.clear();
+    return;
+  }
+  armedCatchupScopes.delete(normalized);
+  for (const k of [...preservedReconnectEntries.keys()]) {
+    if (keyMatchesThreadId(k, normalized)) {
+      preservedReconnectEntries.delete(k);
+    }
+  }
+}
+
+export function isStreamPacerReconnectArmed(threadIdOrKey?: string | null): boolean {
+  const now = nowMs();
+  pruneExpiredReconnectState(now);
+  if (armedCatchupScopes.has("*")) return true;
+  const target = typeof threadIdOrKey === "string" ? threadIdOrKey.trim() : "";
+  if (!target) return armedCatchupScopes.size > 0;
+  if (armedCatchupScopes.has(target)) return true;
+  if (preservedReconnectEntries.has(target)) return true;
+  for (const scope of armedCatchupScopes.keys()) {
+    if (keyMatchesThreadId(target, scope)) return true;
+  }
+  return false;
+}
+
+export function hasPreservedStreamPacerCatchup(key?: string | null, fullText?: string): boolean {
+  const k = typeof key === "string" ? key.trim() : "";
+  if (!k) return false;
+  const now = nowMs();
+  pruneExpiredReconnectState(now);
+  const snap = preservedReconnectEntries.get(k);
+  if (!snap) return false;
+  if (typeof fullText === "string") {
+    return fullText.length >= snap.displayedLength && fullText.startsWith(snap.prefix);
+  }
+  return true;
+}
+
+export function peekPreservedStreamPacerPrefix(key?: string | null, fullText?: string): string | null {
+  const k = typeof key === "string" ? key.trim() : "";
+  if (!k) return null;
+  const now = nowMs();
+  pruneExpiredReconnectState(now);
+  const snap = preservedReconnectEntries.get(k);
+  if (!snap) return null;
+  if (typeof fullText === "string" && !fullText.startsWith(snap.prefix)) return null;
+  return snap.prefix;
+}
+
+function consumeArmedCatchupForKey(key: string, now: number): boolean {
+  pruneExpiredReconnectState(now);
+  let matched = false;
+  const wildcard = armedCatchupScopes.get("*");
+  if (wildcard && !wildcard.consumedKeys.has(key)) {
+    matched = true;
+    wildcard.consumedKeys.add(key);
+    // 通配符一次性武装在首次消费后清除，避免 20s 内误拦截后续正常增量或全站清理。
+    armedCatchupScopes.delete("*");
+  }
+  for (const [scope, record] of [...armedCatchupScopes.entries()]) {
+    if (scope !== "*" && keyMatchesThreadId(key, scope) && !record.consumedKeys.has(key)) {
+      matched = true;
+      record.consumedKeys.add(key);
+    }
+  }
+  if (preservedReconnectEntries.has(key)) {
+    matched = true;
+    preservedReconnectEntries.delete(key);
+  }
+  return matched;
+}
+
+function consumePreservedReconnectEntry(key: string, source: string, now: number) {
+  pruneExpiredReconnectState(now);
+  const snap = preservedReconnectEntries.get(key);
+  if (!snap) return null;
+  preservedReconnectEntries.delete(key);
+  const wildcard = armedCatchupScopes.get("*");
+  if (wildcard) {
+    wildcard.consumedKeys.add(key);
+    armedCatchupScopes.delete("*");
+  }
+  for (const [scope, record] of [...armedCatchupScopes.entries()]) {
+    if (scope !== "*" && keyMatchesThreadId(key, scope)) {
+      record.consumedKeys.add(key);
+    }
+  }
+  if (!source.startsWith(snap.prefix)) return null;
+  return snap;
 }
 
 function notifyTickListeners(dirtyKeys?: any): any {
@@ -137,14 +296,24 @@ function clampTableLineBoundary(text: string, current: number, rawNext: number):
   return rawNext;
 }
 
-function safeAdvanceLength(text?: any, current?: any, step?: any, { allowTableSplit = true }: any = {}): any {
-  const rawNext = Math.min(text.length, current + Math.max(1, step));
+function safeAdvanceLength(text?: any, current?: any, step?: any, { allowTableSplit = true, maxAdvance = 0 }: any = {}): any {
+  const cappedStep = maxAdvance > 0 ? Math.min(Math.max(1, step), Math.max(1, maxAdvance)) : Math.max(1, step);
+  const rawNext = Math.min(text.length, current + cappedStep);
   const boundedNext = allowTableSplit ? clampTableLineBoundary(text, current, rawNext) : rawNext;
   let next: any = skipTableDelimiterLine(text, boundedNext);
+  if (maxAdvance > 0 && next - current > maxAdvance) {
+    next = boundedNext;
+  }
   // 绝不在 UTF-16 代理对（Emoji 等增补平面字符）中间切分，避免单帧闪现乱码替换符。
   if (next < text.length && next > 0) {
     const code: any = text.charCodeAt(next - 1);
-    if (code >= 0xd800 && code <= 0xdbff) next += 1;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (maxAdvance > 0 && next + 1 - current > maxAdvance && next - 1 > current) {
+        next -= 1;
+      } else {
+        next += 1;
+      }
+    }
   }
   return Math.min(text.length, next);
 }
@@ -152,6 +321,84 @@ function safeAdvanceLength(text?: any, current?: any, step?: any, { allowTableSp
 function spreadRate(backlog: number, gapMs: number = INITIAL_ARRIVAL_GAP_MS, arrivalCharsPerMs: number = 0): number {
   const limit = Math.max(BASE_MAX_CHARS_PER_MS, arrivalCharsPerMs * FAST_ARRIVAL_FACTOR);
   return Math.min(limit, backlog / Math.min(MAX_SPREAD_MS, gapMs * ARRIVAL_GAP_STRETCH));
+}
+
+function clearEntryCatchup(entry: any): void {
+  if (!entry) return;
+  entry.catchupActive = false;
+  entry.catchupExplicit = false;
+}
+
+function startOrExtendEntryCatchup(entry: any, source: string, now: number, explicitCatchup: boolean): void {
+  if (entry.catchupActive && now < entry.catchupDeadlineAt) {
+    const prevTotal = entry.catchupTotalChars || 1;
+    entry.targetText = source;
+    entry.lastArrivalAt = now;
+    if (explicitCatchup) entry.catchupExplicit = true;
+    const nextTotal = Math.max(1, source.length - entry.catchupBaseLength);
+    entry.catchupTotalChars = Math.max(prevTotal, nextTotal);
+    // 重连后首包（如 Codex 逐词小包）与稍晚到达的 /api/read/history 大包合并到同一受控补出窗口时，
+    // 同步按最新累计补出量更新 10% 单帧预算基准，防止被首小包锁死在 1~2 字/帧并在 1000ms 截止帧一次性砸出大尾包。
+    entry.catchupCapBasis = Math.max(entry.catchupCapBasis || 1, entry.catchupTotalChars);
+    const remainingMs = entry.catchupDeadlineAt - now;
+    const maxCapWindowEnd = entry.catchupStartAt + CATCHUP_MAX_EXTENDED_WINDOW_MS;
+    if (nextTotal > prevTotal * 1.25 && remainingMs < 400 && entry.catchupDeadlineAt < maxCapWindowEnd) {
+      entry.catchupDeadlineAt = Math.min(maxCapWindowEnd, now + 500);
+    }
+    return;
+  }
+  const delta = source.length - entry.displayedLength;
+  entry.targetText = source;
+  entry.lastArrivalAt = now;
+  entry.carry = 0;
+  if (delta <= 0) {
+    clearEntryCatchup(entry);
+    return;
+  }
+  entry.catchupActive = true;
+  entry.catchupExplicit = Boolean(explicitCatchup);
+  entry.catchupStartAt = now;
+  entry.catchupDeadlineAt = now + CATCHUP_DEADLINE_MS;
+  entry.catchupBaseLength = entry.displayedLength;
+  entry.catchupTotalChars = delta;
+  entry.catchupCapBasis = delta;
+}
+
+function computeCatchupStep(
+  entry: any,
+  dtMs: number,
+  now: number,
+): { readonly step: number; readonly maxAdvance: number; readonly deadlineFlushed: boolean } | null {
+  const backlog = entry.targetText.length - entry.displayedLength;
+  if (backlog <= 0) {
+    clearEntryCatchup(entry);
+    return { step: 0, maxAdvance: 0, deadlineFlushed: false };
+  }
+  if (now >= entry.catchupDeadlineAt) {
+    const wasExplicit = Boolean(entry.catchupExplicit);
+    clearEntryCatchup(entry);
+    // 显式重连补出或常规 60Hz/30Hz 帧率下满 1000ms 立即一次性直显剩余全文；
+    // 未武装的纯静默间隔叠加慢设备超大隔开步进（dtMs > 80ms，如 A1-0 130ms）退回常规隔开限幅。
+    if (wasExplicit || dtMs <= 80) {
+      entry.carry = 0;
+      return { step: backlog, maxAdvance: 0, deadlineFlushed: true };
+    }
+    return null;
+  }
+  const basis = Math.max(1, Number(entry.catchupCapBasis) || Number(entry.catchupTotalChars) || backlog);
+  const maxShareStep = Math.max(1, Math.floor(basis * CATCHUP_MAX_FRAME_SHARE));
+  const frameStart = Math.max(entry.catchupStartAt, now - dtMs);
+  // 留 1 帧收口余量，保证 60Hz 下在截止时刻前平滑归零，避免末帧攒出大尾包。
+  const remainingMs = Math.max(dtMs, entry.catchupDeadlineAt - frameStart - FIRST_FRAME_STEP_MS);
+  entry.carry = (entry.carry ?? 0) + (backlog * dtMs) / remainingMs;
+  let rawStep = Math.min(backlog, Math.floor(entry.carry));
+  if (!entry.catchupExplicit && dtMs > 32) {
+    const maxSpacedStep = Math.max(36, Math.ceil((entry.arrivalCharsPerMs ?? 0) * FAST_ARRIVAL_FACTOR * dtMs));
+    rawStep = Math.min(rawStep, maxSpacedStep);
+  }
+  const step = Math.min(rawStep, maxShareStep);
+  entry.carry = step < rawStep ? 0 : entry.carry - step;
+  return { step, maxAdvance: maxShareStep, deadlineFlushed: false };
 }
 
 /** 统计 text[current..] 中首个大块行（标题或非分隔表格行）位置及剩余大块行（含表后非空段落）的逐帧预算。 */
@@ -249,9 +496,9 @@ function stepFrame(timestamp?: any): any {
     updateGapMs = base * (1 - alpha) + gap * alpha;
   }
   measureNextFrame = false;
-  // 收尾不隔开：最后一截要分 8 帧补完，隔开就成了一次补完，页面会猛地上移。
-  const draining = [...entries.values()].some(entry => entry.draining);
-  const spacing = !draining && updateGapMs > SLOW_UPDATE_MS ? Math.min(MAX_UPDATE_SPACING_MS, updateGapMs * UPDATE_SPACING_FACTOR) : 0;
+  // 收尾与 1 秒重连补出期间不隔开：按真实 rAF 帧率均匀释放，避免跳帧堆积到单拍超 10%。
+  const bypassSpacing = [...entries.values()].some(entry => entry.draining || entry.catchupActive);
+  const spacing = !bypassSpacing && updateGapMs > SLOW_UPDATE_MS ? Math.min(MAX_UPDATE_SPACING_MS, updateGapMs * UPDATE_SPACING_FACTOR) : 0;
   if (lastFrameAt && now - lastFrameAt < spacing - 4) {
     scheduleLoop();
     return;
@@ -265,15 +512,19 @@ function stepFrame(timestamp?: any): any {
     let keyDirty: any = false;
     const backlog = entry.targetText.length - entry.displayedLength;
     if (backlog > 0) {
-      const step: any = computeStep(entry, dt);
-      const allowTableSplit = !entry.draining || entry.drainFramesLeft > 0;
-      const next: any = step > 0 ? safeAdvanceLength(entry.targetText, entry.displayedLength, step, { allowTableSplit }) : entry.displayedLength;
+      const catchupPlan = entry.catchupActive ? computeCatchupStep(entry, dt, now) : null;
+      const step: any = catchupPlan ? catchupPlan.step : computeStep(entry, dt);
+      const allowTableSplit = catchupPlan?.deadlineFlushed ? false : !entry.draining || entry.drainFramesLeft > 0;
+      const maxAdvance = catchupPlan ? catchupPlan.maxAdvance : 0;
+      const next: any = step > 0 ? safeAdvanceLength(entry.targetText, entry.displayedLength, step, { allowTableSplit, maxAdvance }) : entry.displayedLength;
       if (next !== entry.displayedLength) {
         entry.displayedLength = next;
         keyDirty = true;
       }
     }
     if (entry.displayedLength >= entry.targetText.length) {
+      clearEntryCatchup(entry);
+      preservedReconnectEntries.delete(String(key));
       if (!entry.running) {
         entries.delete(key);
         keyDirty = true;
@@ -424,11 +675,13 @@ export function updateStreamArrivalEwma(entry?: any, source?: any, now?: any): a
   }
 }
 
-export function syncStreamText(key?: any, fullText?: any, { running = false, seedIfNew = false }: any = {}): any {
+export function syncStreamText(key?: any, fullText?: any, { running = false, seedIfNew = false, catchup = false }: any = {}): any {
   const source: any = String(fullText ?? "");
   if (!key) return { text: source, streaming: running, active: false };
+  const keyStr = String(key);
   const now: any = nowMs();
   if (bypassPacing()) {
+    preservedReconnectEntries.delete(keyStr);
     // 切后台标签页或开启减少动态效果期间：运行中条目保留并同步推进游标（绝不 delete），
     // 避免切回前台后因条目丢失而把已输出正文从第 0 字重播打字机；已结束条目直接清理。
     if (running) {
@@ -450,6 +703,45 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
   }
   let entry: any = entries.get(key);
   if (!entry) {
+    // 阶段 4（4-2）：若条目在断线重同步/组件重挂前已拍下已渲染前缀快照，优先从原前缀基准恢复并在 1 秒内平滑补齐增量。
+    const preserved = consumePreservedReconnectEntry(keyStr, source, now);
+    if (preserved) {
+      if (source.length > preserved.displayedLength) {
+        entry = {
+          targetText: preserved.prefix,
+          displayedLength: preserved.displayedLength,
+          gapMs: preserved.gapMs,
+          arrivalCharsPerMs: preserved.arrivalCharsPerMs,
+          charsPerMs: 0,
+          lastArrivalAt: now,
+          draining: false,
+          drainFramesLeft: MAX_DRAIN_FRAMES,
+          running: Boolean(running),
+        };
+        startOrExtendEntryCatchup(entry, source, now, true);
+        entries.set(key, entry);
+        scheduleLoop();
+        return {
+          text: source.slice(0, entry.displayedLength),
+          streaming: true,
+          active: true,
+        };
+      }
+      if (running) {
+        entries.set(key, {
+          targetText: source,
+          displayedLength: source.length,
+          gapMs: preserved.gapMs,
+          arrivalCharsPerMs: preserved.arrivalCharsPerMs,
+          charsPerMs: 0,
+          lastArrivalAt: now,
+          draining: false,
+          drainFramesLeft: MAX_DRAIN_FRAMES,
+          running: true,
+        });
+      }
+      return { text: source, streaming: Boolean(running), active: false };
+    }
     if (!running) return { text: source, streaming: false, active: false };
     if (seedIfNew) {
       entries.set(key, {
@@ -486,22 +778,49 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
     };
   }
 
+  // 活跃条目已在 entries 中存在：立即消费/清理可能残留的旧重连前缀快照，严禁 catchup === true 短路跳过清理导致 turn/completed 后倒带回旧前缀。
+  const consumedArmed = consumeArmedCatchupForKey(keyStr, now);
+  preservedReconnectEntries.delete(keyStr);
+
   const shownPrefix: any = entry.targetText.slice(0, entry.displayedLength);
   if (!source.startsWith(shownPrefix)) {
     // 文本被编辑、回退或权威快照修订：直接对齐最新原文，不制造错位切片。
+    clearEntryCatchup(entry);
     entry.targetText = source;
     entry.displayedLength = source.length;
     entry.draining = false;
     entry.drainFramesLeft = MAX_DRAIN_FRAMES;
   } else {
-    updateStreamArrivalEwma(entry, source, now);
+    const armed = catchup === true || consumedArmed;
+    const incomingDelta = source.length - entry.targetText.length;
+    // 仅在显式断线/重连武装或已处于 catchup 窗口内时走 1 秒受控补出；
+    // 正常未断线会话的思考/工具停顿 >=1s 或 turn/completed 单包收尾走常规平滑与 8 帧收尾，避免误拖 1 秒。
+    const shouldCatchup = (incomingDelta > 0 && (entry.catchupActive || armed)) || (armed && source.length > entry.displayedLength);
+    if (shouldCatchup) {
+      startOrExtendEntryCatchup(entry, source, now, armed || Boolean(entry.catchupExplicit));
+    } else {
+      updateStreamArrivalEwma(entry, source, now);
+    }
   }
 
   entry.running = running;
   if (!running) {
     if (entry.displayedLength >= source.length) {
+      clearEntryCatchup(entry);
+      preservedReconnectEntries.delete(keyStr);
       entries.delete(key);
       return { text: source, streaming: false, active: false };
+    }
+    // 阶段 4（4-2）：若断线期服务端已完成轮次，重连补齐的积压仍须走满 1000ms 受控补出（单帧 <=10%），不切入 8 帧（12.5%/帧）快排。
+    if (entry.catchupActive) {
+      entry.draining = false;
+      entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+      scheduleLoop();
+      return {
+        text: source.slice(0, entry.displayedLength),
+        streaming: true,
+        active: true,
+      };
     }
     if (!entry.draining) {
       entry.draining = true;
@@ -525,21 +844,31 @@ export function syncStreamText(key?: any, fullText?: any, { running = false, see
   };
 }
 
-export function feedStreamText(key?: any, fullText?: any): any {
+export function feedStreamText(key?: any, fullText?: any, { catchup = false }: any = {}): any {
   if (!key || bypassPacing()) return false;
   const entry: any = entries.get(key);
   if (!entry || !entry.running) return false;
+  const keyStr = String(key);
   const source: any = String(fullText ?? "");
   const now: any = nowMs();
+  const consumedArmed = consumeArmedCatchupForKey(keyStr, now);
+  preservedReconnectEntries.delete(keyStr);
   const shownPrefix: any = entry.targetText.slice(0, entry.displayedLength);
   if (!source.startsWith(shownPrefix)) {
+    clearEntryCatchup(entry);
     entry.targetText = source;
     entry.displayedLength = source.length;
     entry.draining = false;
     entry.drainFramesLeft = MAX_DRAIN_FRAMES;
     return false;
   }
-  updateStreamArrivalEwma(entry, source, now);
+  const armed = catchup === true || consumedArmed;
+  const incomingDelta = source.length - entry.targetText.length;
+  if ((incomingDelta > 0 && (entry.catchupActive || armed)) || (armed && source.length > entry.displayedLength)) {
+    startOrExtendEntryCatchup(entry, source, now, armed || Boolean(entry.catchupExplicit));
+  } else {
+    updateStreamArrivalEwma(entry, source, now);
+  }
   entry.draining = false;
   entry.drainFramesLeft = MAX_DRAIN_FRAMES;
   if (entry.displayedLength < source.length) scheduleLoop();
@@ -548,6 +877,8 @@ export function feedStreamText(key?: any, fullText?: any): any {
 
 function flushEntryToTarget(entryKey: any, entry: any, flushedKeys: any[]): boolean {
   let didFlush = false;
+  clearEntryCatchup(entry);
+  preservedReconnectEntries.delete(String(entryKey));
   if (entry.displayedLength < entry.targetText.length || entry.draining) {
     entry.displayedLength = entry.targetText.length;
     entry.draining = false;
@@ -604,6 +935,8 @@ export function clearStreamPacer(keyPrefix: any = null): any {
     }
   } else if (resolvedPrefix === "*") {
     entries.clear();
+    armedCatchupScopes.clear();
+    preservedReconnectEntries.clear();
     updateGapMs = 0;
     measureNextFrame = false;
   } else if (typeof resolvedPrefix === "string") {
@@ -614,9 +947,23 @@ export function clearStreamPacer(keyPrefix: any = null): any {
   if (!hasAnyPendingEntry()) cancelLoop();
 }
 
-export function clearStreamPacerForThread(threadId?: any): number {
+export function clearStreamPacerForThread(threadId?: any, options: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean } = {}): number {
   const normalized = typeof threadId === "string" ? threadId.trim() : "";
-  if (!normalized || !entries.size) return 0;
+  if (!normalized) return 0;
+  // 默认一律彻底清理并解除重连武装（保障换授权/登出/编辑回退/切会话/重置视图零残留）；
+  // 仅当调用方显式传 preserveReconnectCatchup: true 且处于重连武装态时保留已展示前缀基准。
+  if (options?.preserveReconnectCatchup === true && options?.force !== true && isStreamPacerReconnectArmed(normalized)) {
+    const now = nowMs();
+    for (const [rawKey, entry] of entries) {
+      const k = String(rawKey);
+      if (keyMatchesThreadId(k, normalized)) {
+        snapshotEntryForReconnect(k, entry, now);
+      }
+    }
+    return 0;
+  }
+  disarmStreamPacerReconnectCatchup(normalized);
+  if (!entries.size) return 0;
   const directPrefix = `${normalized}:`;
   const scopedInfix = `:${normalized}:`;
   let removed = 0;
@@ -632,7 +979,13 @@ export function clearStreamPacerForThread(threadId?: any): number {
 }
 
 export function dropStreamPacerKey(key?: any): any {
-  if (!key || !entries.delete(key)) return false;
+  if (!key) return false;
+  const k = String(key);
+  const existing = entries.get(key);
+  if (existing && isStreamPacerReconnectArmed(k)) {
+    snapshotEntryForReconnect(k, existing, nowMs());
+  }
+  if (!entries.delete(key)) return false;
   if (!hasAnyPendingEntry()) cancelLoop();
   return true;
 }
@@ -654,9 +1007,13 @@ export function pruneStreamPacer(validKeys?: any, keyPrefix: any = ""): any {
 
 function hasAnyPendingEntry(): any {
   for (const entry of entries.values()) {
-    if (entry.displayedLength < entry.targetText.length || entry.draining) return true;
+    if (entry.displayedLength < entry.targetText.length || entry.draining || entry.catchupActive) return true;
   }
   return false;
+}
+
+export function getActiveStreamPacerCount(): number {
+  return entries.size;
 }
 
 export function streamPacerRenderState(key?: any): any {
@@ -664,7 +1021,7 @@ export function streamPacerRenderState(key?: any): any {
   if (!entry) return { displayedLength: -1, active: false };
   return {
     displayedLength: entry.displayedLength,
-    active: entry.displayedLength < entry.targetText.length || entry.draining,
+    active: entry.displayedLength < entry.targetText.length || entry.draining || Boolean(entry.catchupActive),
   };
 }
 

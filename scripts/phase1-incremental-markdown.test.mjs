@@ -6038,3 +6038,331 @@ test("3.9-4: settledSnapshotCache 紧凑双哈希键、原文全等防碰撞与 
   assert.equal(settledCacheMod.getSettledMarkdownCacheStats().totalBytes, 0, "authEpoch 变化清空缓存后 totalBytes 必须归零");
   settledCacheMod.clearSettledMarkdownSnapshots();
 });
+
+test("阶段 4（4-1 / UI-022 热点 2）：聊天定态闭合代码块复用共享 shikiHighlightCache、虚拟卸载重挂首帧零灰白命中、authEpoch 清空、12 MiB 封顶与 OPT-047 折行隔离", async () => {
+  const executable = await findHeadlessBrowserExecutable();
+  assert.ok(executable, "必须存在 Chromium/Edge 浏览器以运行阶段 4（4-1）聊天代码块跨卸载缓存回归测试");
+
+  const virtualEntryId = "\0virtual:s4-chat-code-shiki-cache-entry.tsx";
+  const virtualEntryCode = `
+import React, { useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import {
+  MAX_SHIKI_HIGHLIGHT_CACHE_BYTES,
+  buildShikiHighlightCacheKey,
+  clearCachedShikiHighlightStates,
+  getCachedShikiHighlightStats,
+  peekCachedShikiHighlightState,
+  storeCachedShikiHighlightState,
+} from "@/engines/highlight/index";
+import { clearWrappedCodeBlocks, isCodeBlockWrapped } from "@/engines/markdown/htmlBlockCopyDelegation";
+import { MarkdownView, readSyncedCachedCodeHighlight, resolveSettledCodeHighlightCacheKey } from "@/engines/markdown/MarkdownView";
+import { workerRuntime } from "@/workers/runtime/workerRuntime";
+
+interface HarnessSlot {
+  readonly id: string;
+  readonly text: string;
+  readonly streaming: boolean;
+  readonly wrapScopeKey?: string;
+  readonly mediaReadVersion?: number;
+  readonly remoteImages?: ReadonlyArray<{ readonly source: string; readonly url: string }>;
+}
+
+function ChatCodeCacheHarness() {
+  const [slots, setSlots] = useState<readonly HarnessSlot[]>([]);
+
+  (window as any).__s4CodeCacheTest = {
+    resetAll: () => {
+      flushSync(() => setSlots([]));
+      clearCachedShikiHighlightStates();
+      clearWrappedCodeBlocks();
+    },
+    setSlotsSync: (nextSlots: readonly HarnessSlot[]) => {
+      flushSync(() => setSlots(nextSlots));
+      return nextSlots.map(slot => {
+        const host = document.querySelector(\`[data-slot-id="\${slot.id}"]\`);
+        const blockEl = host?.querySelector<HTMLElement>(".code-block") ?? null;
+        const codeEl = host?.querySelector<HTMLElement>("pre > code") ?? null;
+        const wrapBtn = host?.querySelector<HTMLButtonElement>("button.code-wrap-toggle") ?? null;
+        return {
+          id: slot.id,
+          highlightComplete: codeEl?.dataset.highlightComplete ?? null,
+          coloredTokenCount: codeEl?.querySelectorAll('[class*="elves-hl-"]').length ?? 0,
+          isWrappedClass: blockEl?.classList.contains("is-wrapped") ?? false,
+          wrapAriaPressed: wrapBtn?.getAttribute("aria-pressed") ?? null,
+        };
+      });
+    },
+    toggleWrapSync: (slotId: string) => {
+      const btn = document.querySelector<HTMLButtonElement>(\`[data-slot-id="\${slotId}"] button.code-wrap-toggle\`);
+      if (!btn) return null;
+      flushSync(() => btn.click());
+      const blockEl = document.querySelector<HTMLElement>(\`[data-slot-id="\${slotId}"] .code-block\`);
+      return {
+        isWrappedClass: blockEl?.classList.contains("is-wrapped") ?? false,
+        wrapAriaPressed: btn.getAttribute("aria-pressed"),
+      };
+    },
+    checkMediaRetryReloadOnVersionBump: () => {
+      const imgMarkdown = "图片加载失败重试回归：![broken-shot](shot-must1.png)";
+      const remoteImages = [{ source: "shot-must1.png", url: "/api/images/must1brokenimageplaceholder0001" }];
+      const renderImageSlot = (mediaReadVersion: number) => {
+        flushSync(() => setSlots([{ id: "must1-img-retry", text: imgMarkdown, streaming: false, mediaReadVersion, remoteImages }]));
+      };
+      renderImageSlot(1);
+      const host = document.querySelector('[data-slot-id="must1-img-retry"]');
+      const mdBlock = host?.querySelector<HTMLElement>(".md-block");
+      const img = mdBlock?.querySelector<HTMLImageElement>("img.message-image");
+      const htmlHadRetryBeforeError = Boolean(mdBlock?.innerHTML.includes("image-load-retry"));
+      if (img) {
+        if ((img as any).attachmentRecovery) {
+          (img as any).attachmentRecovery.failed = true;
+        }
+        img.dispatchEvent(new Event("error"));
+      }
+      const retryBtn = mdBlock?.querySelector<HTMLButtonElement & { __elvesRetryReload?: () => void }>("button.image-load-retry");
+      let reloadCalls = 0;
+      if (retryBtn && typeof retryBtn.__elvesRetryReload === "function") {
+        const origReload = retryBtn.__elvesRetryReload;
+        retryBtn.__elvesRetryReload = () => {
+          reloadCalls += 1;
+          origReload();
+        };
+      }
+      renderImageSlot(2);
+      return {
+        hadImg: Boolean(img),
+        htmlHadRetryBeforeError,
+        hadRetryBtn: Boolean(retryBtn),
+        reloadCalls,
+        restoredImgAfterBump: Boolean(mdBlock?.querySelector("img.message-image")),
+      };
+    },
+    inspectCache: (lang: string, codeText: string) => {
+      const key = buildShikiHighlightCacheKey(lang, codeText);
+      const hit = peekCachedShikiHighlightState(key);
+      return {
+        key,
+        hasHit: Boolean(hit),
+        complete: hit?.complete ?? false,
+        highlightedCount: hit?.highlightedCount ?? 0,
+        stats: getCachedShikiHighlightStats(),
+      };
+    },
+    bumpAuthEpoch: () => {
+      const prevEpoch = workerRuntime.authEpoch;
+      workerRuntime.reset();
+      return {
+        prevEpoch,
+        nextEpoch: workerRuntime.authEpoch,
+        stats: getCachedShikiHighlightStats(),
+      };
+    },
+    checkPureHelpersAndByteCap: () => {
+      clearCachedShikiHighlightStates();
+      const closedBlock = { closed: true, partialTailLine: null, codeText: "const ok = 1;" };
+      const settledKey = resolveSettledCodeHighlightCacheKey(closedBlock, "typescript", false);
+      const streamingKey = resolveSettledCodeHighlightCacheKey(closedBlock, "typescript", true);
+      const unclosedKey = resolveSettledCodeHighlightCacheKey({ ...closedBlock, closed: false }, "typescript", false);
+      const partialKey = resolveSettledCodeHighlightCacheKey({ ...closedBlock, partialTailLine: "con" }, "typescript", false);
+
+      const makeLargeState = (seed: string, lineCount: number) => {
+        const lineText = \`export const \${seed} = "\${seed.repeat(2000)}";\`;
+        const lines = Array.from({ length: lineCount }, (_, idx) => ({
+          raw: \`\${idx}:\${lineText}\`,
+          tokens: [{ text: \`\${idx}:\${lineText}\`, className: "elves-hl-d-addcff" }],
+          stateOut: undefined,
+        }));
+        return {
+          lang: "typescript",
+          lines,
+          highlightedCount: lineCount,
+          complete: true,
+          totalProcessedLines: lineCount,
+        };
+      };
+      const bigA = makeLargeState("alpha", 125);
+      const bigB = makeLargeState("bravo", 125);
+      const bigC = makeLargeState("charlie", 125);
+      const keyA = buildShikiHighlightCacheKey("typescript", "A");
+      const keyB = buildShikiHighlightCacheKey("typescript", "B");
+      const keyC = buildShikiHighlightCacheKey("typescript", "C");
+      storeCachedShikiHighlightState(keyA, bigA);
+      storeCachedShikiHighlightState(keyB, bigB);
+      peekCachedShikiHighlightState(keyA);
+      storeCachedShikiHighlightState(keyC, bigC);
+      const stats = getCachedShikiHighlightStats();
+      const syncedCheck = readSyncedCachedCodeHighlight(
+        keyA,
+        "typescript",
+        bigA.lines.map(item => item.raw),
+      );
+      return {
+        settledKey,
+        streamingKey,
+        unclosedKey,
+        partialKey,
+        maxBytes: MAX_SHIKI_HIGHLIGHT_CACHE_BYTES,
+        totalBytes: stats.totalBytes,
+        keptHotA: Boolean(syncedCheck),
+        evictedOldB: peekCachedShikiHighlightState(keyB) === null,
+        keptNewC: peekCachedShikiHighlightState(keyC) !== null,
+        wrappedPolluted: isCodeBlockWrapped(keyA),
+      };
+    },
+  };
+
+  return (
+    <div id="s4-chat-code-stage">
+      {slots.map(slot => (
+        <section key={slot.id} data-slot-id={slot.id}>
+          <MarkdownView
+            text={slot.text}
+            streaming={slot.streaming}
+            wrapScopeKey={slot.wrapScopeKey}
+            mediaReadVersion={slot.mediaReadVersion}
+            remoteImages={slot.remoteImages}
+          />
+        </section>
+      ))}
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<ChatCodeCacheHarness />);
+`;
+
+  const routes = await buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "s4-chat-code-shiki-cache-fixture",
+    virtualEntryId,
+    virtualEntryCode,
+    entryFileName: "s4-code-cache.js",
+    cssFileName: "s4-code-cache.css",
+    htmlRoute: "/__s4-code-cache.html",
+  });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    respondVirtualFixtureRoute(res, routes, pathname);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let browser = null;
+  let cdp = null;
+  try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-s4-code-cache-",
+      windowSize: "1280,860",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url: `${baseUrl}/__s4-code-cache.html` });
+    await waitForPageCondition(cdp, "Boolean(window.__s4CodeCacheTest)", { timeoutMs: 10000 });
+
+    // 1) 纯辅助函数与 12 MiB LRU 字节封顶淘汰校验
+    const pureRes = await cdp.eval("window.__s4CodeCacheTest.checkPureHelpersAndByteCap()");
+    assert.equal(pureRes.settledKey, "typescript\0const ok = 1;", "定态闭合代码块必须生成 ${shikiLang}\\0${codeText} 共享缓存键");
+    assert.equal(pureRes.streamingKey, "", "流式活跃尾块（streamingActive=true）不得生成定态缓存键");
+    assert.equal(pureRes.unclosedKey, "", "未闭合代码块不得写入定态缓存");
+    assert.equal(pureRes.partialKey, "", "存在未固化 partialTailLine 时不得写入定态缓存");
+    assert.ok(pureRes.totalBytes <= pureRes.maxBytes, `LRU 字节淘汰后 totalBytes(${pureRes.totalBytes}) 必须 <= ${pureRes.maxBytes}`);
+    assert.equal(pureRes.keptHotA, true, "刚刷新热度的缓存项 A 必须保留且通过 readSyncedCachedCodeHighlight 校验");
+    assert.equal(pureRes.evictedOldB, true, "超过 12 MiB 上限时最久未用的 B 必须被驱逐");
+    assert.equal(pureRes.keptNewC, true, "新写入的 C 必须保留");
+    assert.equal(pureRes.wrappedPolluted, false);
+
+    // 2) 聊天流式尾块（fileDocument=false, streaming=true）进行中不写缓存，收尾转定态（streaming=false）后立即写入共享 shikiHighlightCache
+    await cdp.eval("window.__s4CodeCacheTest.resetAll()");
+    const codeLines = [
+      "export interface ScrollMetric {",
+      "  readonly fps: number;",
+      "  readonly heapDeltaMb: number;",
+      "}",
+      "export function formatMetric(m: ScrollMetric): string {",
+      "  return `${m.fps.toFixed(1)}fps / ${m.heapDeltaMb}MB`;",
+      "}",
+    ];
+    const codeBody = codeLines.join("\n");
+    const chatMarkdown = `下面是定态复用的代码块：\n\n\`\`\`ts\n${codeBody}\n\`\`\``;
+    const scopeTurn1 = "pane:main:th-s4-p01::turn-1::msg-1";
+    const scopeTurn2 = "pane:main:th-s4-p01::turn-2::msg-2";
+
+    await cdp.eval(
+      `window.__s4CodeCacheTest.setSlotsSync([{ id: "turn-1-live", text: ${JSON.stringify(chatMarkdown)}, streaming: true, wrapScopeKey: ${JSON.stringify(scopeTurn1)} }])`,
+    );
+    await waitForPageCondition(cdp, `document.querySelector('[data-slot-id="turn-1-live"] pre > code')?.dataset.highlightComplete === "true"`, {
+      timeoutMs: 8000,
+    });
+    const cacheDuringStream = await cdp.eval(`window.__s4CodeCacheTest.inspectCache("typescript", ${JSON.stringify(codeBody)})`);
+    assert.equal(cacheDuringStream.hasHit, false, "流式尾块尚未结束（streaming=true）前不得提前污染定态 Shiki LRU");
+
+    // 流式收尾（streaming: true -> false）：同一组件实例转入定态后必须将已完成高亮同步回写 shikiHighlightCache
+    await cdp.eval(
+      `window.__s4CodeCacheTest.setSlotsSync([{ id: "turn-1-live", text: ${JSON.stringify(chatMarkdown)}, streaming: false, wrapScopeKey: ${JSON.stringify(scopeTurn1)} }])`,
+    );
+    const cacheAfterSettle = await cdp.eval(`window.__s4CodeCacheTest.inspectCache("typescript", ${JSON.stringify(codeBody)})`);
+    assert.equal(cacheAfterSettle.hasHit, true, "聊天定态闭合代码块（fileDocument=false && block.closed && !streaming）必须写入共享 shikiHighlightCache");
+    assert.equal(cacheAfterSettle.complete, true);
+    assert.equal(cacheAfterSettle.highlightedCount, codeLines.length);
+    assert.equal(cacheAfterSettle.stats.entries, 1);
+
+    // 3) 开启单块折行（OPT-047），随后模拟虚拟列表滚出卸载（slots=[]）再滚回重新挂载新实例：
+    //    首帧 flushSync 同步提交后（零 rAF 等待）必须直接拿到完整着色 token + data-highlight-complete="true" 且保留折行态，缓存键仍为单条纯语言+代码文本
+    const toggled = await cdp.eval(`window.__s4CodeCacheTest.toggleWrapSync("turn-1-live")`);
+    assert.deepEqual(toggled, { isWrappedClass: true, wrapAriaPressed: "true" }, "点击换行按钮应启用单块折行");
+    await cdp.eval(`window.__s4CodeCacheTest.setSlotsSync([])`);
+
+    const remountFrame1 = await cdp.eval(
+      `window.__s4CodeCacheTest.setSlotsSync([
+        { id: "turn-1-remount", text: ${JSON.stringify(chatMarkdown)}, streaming: false, wrapScopeKey: ${JSON.stringify(scopeTurn1)} },
+        { id: "turn-2-same-code", text: ${JSON.stringify(chatMarkdown)}, streaming: false, wrapScopeKey: ${JSON.stringify(scopeTurn2)} }
+      ])`,
+    );
+    assert.equal(remountFrame1[0].highlightComplete, "true", "虚拟列表卸载重挂首帧绘制前必须同步命中缓存并标记 data-highlight-complete=true（零灰白退回）");
+    assert.ok(remountFrame1[0].coloredTokenCount > 0, "重挂首帧绘制前必须同步填桶写入 .elves-hl-* 着色 span");
+    assert.equal(remountFrame1[0].isWrappedClass, true, "OPT-047：已开启折行的代码块滚出再滚回必须保留 .is-wrapped");
+    assert.equal(remountFrame1[0].wrapAriaPressed, "true", "OPT-047：重挂后换行按钮 aria-pressed 必须保持 true");
+
+    assert.equal(remountFrame1[1].highlightComplete, "true", "另一轮相同代码（未开启折行）首帧必须复用同一 Shiki 缓存条目");
+    assert.ok(remountFrame1[1].coloredTokenCount === remountFrame1[0].coloredTokenCount);
+    assert.equal(remountFrame1[1].isWrappedClass, false, "OPT-047：折行状态按稳定块身份隔离，不得跨块串扰");
+    assert.equal(remountFrame1[1].wrapAriaPressed, "false");
+
+    const cacheAfterRemount = await cdp.eval(`window.__s4CodeCacheTest.inspectCache("typescript", ${JSON.stringify(codeBody)})`);
+    assert.equal(cacheAfterRemount.stats.entries, 1, "折行开关状态绝不得混入 ${shikiLang}\\0${codeText} 缓存键产生重复缓存项");
+
+    // 4) authEpoch 递增后缓存立即清空，绝不跨授权代次串用
+    const epochRes = await cdp.eval("window.__s4CodeCacheTest.bumpAuthEpoch()");
+    assert.equal(epochRes.nextEpoch, epochRes.prevEpoch + 1);
+    assert.equal(epochRes.stats.entries, 0, "authEpoch 递增后共享 Shiki 缓存必须立即清空");
+    const cacheAfterAuthBump = await cdp.eval(`window.__s4CodeCacheTest.inspectCache("typescript", ${JSON.stringify(codeBody)})`);
+    assert.equal(cacheAfterAuthBump.hasHit, false, "authEpoch 递增后不得命中旧授权代次的缓存结果");
+
+    // 5) MUST-1（LP-0622 / LP-0623）回归：block.html 原文不含 "image-load-retry"，但 DOM 存在图片加载失败动态替换后的 button.image-load-retry 时，
+    //    mediaReadVersion 递增必须触发 __elvesRetryReload() 并恢复图片节点（改前 !block.html.includes("image-load-retry") 恒真导致死代码必红）
+    const retryRes = await cdp.eval("window.__s4CodeCacheTest.checkMediaRetryReloadOnVersionBump()");
+    assert.equal(retryRes.hadImg, true, "Markdown 必须渲染出 img.message-image");
+    assert.equal(retryRes.htmlHadRetryBeforeError, false, "block.html 初始原文不得包含 image-load-retry");
+    assert.equal(retryRes.hadRetryBtn, true, "图片触发 error 后必须动态替换为 button.image-load-retry");
+    assert.equal(retryRes.reloadCalls, 1, "mediaReadVersion 递增（1 -> 2）必须触发 button.image-load-retry.__elvesRetryReload()");
+    assert.equal(retryRes.restoredImgAfterBump, true, "触发自动重载后必须将失败占位恢复为 img.message-image");
+  } finally {
+    if (cdp) {
+      try {
+        await cdp.close();
+      } catch {}
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
+    await new Promise(resolve => server.close(resolve));
+  }
+});

@@ -203,6 +203,36 @@ function useMidnightTimestampTick(enabled: boolean): number {
   return tickNowMs;
 }
 
+function resolveAssistantHoverActionsState({
+  isUser,
+  effectiveForkVisible,
+  hasForkHandler,
+  hasTimestamp,
+  menuOpen,
+  opacityTransitionClass,
+  hoverRevealClass,
+}: {
+  readonly isUser: boolean;
+  readonly effectiveForkVisible: boolean;
+  readonly hasForkHandler: boolean;
+  readonly hasTimestamp: boolean;
+  readonly menuOpen: boolean;
+  readonly opacityTransitionClass: string;
+  readonly hoverRevealClass: string;
+}): {
+  readonly showForkMenu: boolean;
+  readonly showAssistantHoverWrap: boolean;
+  readonly wrapperClassName: string;
+} {
+  const showForkMenu = effectiveForkVisible && hasForkHandler;
+  const showAssistantHoverWrap = !isUser && (showForkMenu || hasTimestamp);
+  return {
+    showForkMenu,
+    showAssistantHoverWrap,
+    wrapperClassName: cn("inline-flex items-center", opacityTransitionClass, menuOpen ? "opacity-100" : hoverRevealClass),
+  };
+}
+
 /**
  * 消息底部操作栏（.message-action-space / .message-actions，对齐 message-actions.js:74-136 & conversation.css:989,997,1007）：
  * - 用户要求相邻图标可见图形净距视觉对齐“图标到日期”的净距（gap:0，按钮宽 26px / 移动 28px，紧邻按钮一侧的 .message-time 留白 7px / 移动 8px）；
@@ -311,7 +341,47 @@ export function MessageActionBar({
   const opacityTransitionClass = "transition-[opacity] duration-150 ease-[ease] motion-reduce:transition-none";
 
   const hoverRevealClass =
-    "opacity-0 surface-desktop:group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 focus-visible:opacity-100 surface-mobile:opacity-100";
+    "opacity-0 surface-desktop:group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100 has-[:focus-visible]:opacity-100 focus-visible:opacity-100 surface-mobile:opacity-100";
+
+  const hoverActionsState = resolveAssistantHoverActionsState({
+    isUser,
+    effectiveForkVisible,
+    hasForkHandler: Boolean(onFork),
+    hasTimestamp: Boolean(timestamp),
+    menuOpen,
+    opacityTransitionClass,
+    hoverRevealClass,
+  });
+
+  const forkPopoverNode =
+    hoverActionsState.showForkMenu && onFork ? (
+      <PopoverMenu
+        items={forkMenuItems}
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        side="bottom"
+        // 用户要求（2026-12-23）：将助手回复 ⋯「分支到新聊天」菜单宽度由默认 200px 调整为 180px（窄屏仍受 calc(100vw - 16px) 约束，桌面与手机共用）。
+        menuWidth={180}
+        // 按 v0.1.3 基线还原（UIP-0148 / UIP-0162，baseline-src message-actions.js:87-94 & ui/popup.js:225-245）：
+        // 助手回复 ⋯ 弹层菜单无障碍名称为「更多操作」并配合 PopoverMenu 仅暴露单层 role="menu"（1 条「分支到新聊天」菜单项，桌面与手机共用）
+        menuLabel="更多操作"
+        trigger={
+          <button
+            type="button"
+            data-action="more"
+            data-role="message-more-button"
+            data-fork-disabled={effectiveForkDisabled ? "true" : "false"}
+            title="更多操作"
+            aria-label="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            className={cn(actionBtnClass, "message-more-button")}
+          >
+            <Icon name="moreHorizontal" size={16} />
+          </button>
+        }
+      />
+    ) : null;
 
   return (
     <div
@@ -372,53 +442,23 @@ export function MessageActionBar({
           </button>
         ) : null}
 
-        {effectiveForkVisible && onFork ? (
-          <PopoverMenu
-            items={forkMenuItems}
-            open={menuOpen}
-            onOpenChange={setMenuOpen}
-            side="bottom"
-            // 用户要求（2026-12-23）：将助手回复 ⋯「分支到新聊天」菜单宽度由默认 200px 调整为 180px（窄屏仍受 calc(100vw - 16px) 约束，桌面与手机共用）。
-            menuWidth={180}
-            // 按 v0.1.3 基线还原（UIP-0148 / UIP-0162，baseline-src message-actions.js:87-94 & ui/popup.js:225-245）：
-            // 助手回复 ⋯ 弹层菜单无障碍名称为「更多操作」并配合 PopoverMenu 仅暴露单层 role="menu"（1 条「分支到新聊天」菜单项，桌面与手机共用）
-            menuLabel="更多操作"
-            trigger={
-              <button
-                type="button"
-                data-action="more"
-                data-role="message-more-button"
-                data-fork-disabled={effectiveForkDisabled ? "true" : "false"}
-                title="更多操作"
-                aria-label="更多操作"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                className={cn(
-                  actionBtnClass,
-                  "message-more-button",
-                  !isUser && opacityTransitionClass,
-                  !isUser && (menuOpen ? "opacity-100" : hoverRevealClass),
-                )}
-              >
-                <Icon name="moreHorizontal" size={16} />
-              </button>
-            }
-          />
-        ) : null}
+        {isUser ? forkPopoverNode : null}
 
-        {!isUser && timestamp ? (
-          <time
-            dateTime={timestamp.iso}
-            title={timestamp.title}
-            className={cn(
-              "message-time whitespace-nowrap tabular-nums text-muted",
-              hasButtons && "ml-[7px] surface-mobile:ml-2",
-              opacityTransitionClass,
-              menuOpen ? "opacity-100" : hoverRevealClass,
-            )}
-          >
-            {timestamp.text}
-          </time>
+        {/* 阶段 4（4-8 / UI-044）：助手回复底部 ⋯ 按钮与时间戳合并入单一 <span data-role="message-hover-actions"> 承载透明度过渡，
+            移除内层按钮与 <time> 原有的 opacityTransitionClass 与 hoverRevealClass，避免悬停同时激活 2 个 ActiveOpacityAnimation 碎片合成层。 */}
+        {hoverActionsState.showAssistantHoverWrap ? (
+          <span data-role="message-hover-actions" className={hoverActionsState.wrapperClassName}>
+            {forkPopoverNode}
+            {timestamp ? (
+              <time
+                dateTime={timestamp.iso}
+                title={timestamp.title}
+                className={cn("message-time whitespace-nowrap tabular-nums text-muted", hasButtons && "ml-[7px] surface-mobile:ml-2")}
+              >
+                {timestamp.text}
+              </time>
+            ) : null}
+          </span>
         ) : null}
       </div>
     </div>

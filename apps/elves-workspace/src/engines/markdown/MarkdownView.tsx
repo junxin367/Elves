@@ -658,24 +658,50 @@ function syncCodeBucketsToDom(
   }
 }
 
+/**
+ * 阶段 4（4-1 / UI-022 热点 2）：聊天定态闭合代码块与 Markdown 文件详情（fileDocument）统一复用全站共享 Shiki 12 MiB 封顶 LRU。
+ * 仅在代码块已闭合（block.closed）、非流式活跃尾块（!streamingActive）、无未固化末尾半行（block.partialTailLine === null）且语言受支持时生成缓存键；
+ * OPT-047 单块折行开关按 wrapScopeKey::code::block.id 独立维护，绝不混入 ${shikiLang}\0${codeText} 缓存键。
+ */
+export function resolveSettledCodeHighlightCacheKey(
+  block: Pick<CodeMarkdownBlock, "closed" | "partialTailLine" | "codeText">,
+  shikiLang: string | null,
+  streamingActive = false,
+): string {
+  return block.closed && !streamingActive && block.partialTailLine === null && shikiLang ? buildShikiHighlightCacheKey(shikiLang, block.codeText) : "";
+}
+
+export function readSyncedCachedCodeHighlight(cacheKey: string, shikiLang: string | null, committedLines: readonly string[]): ShikiCodeHighlightState | null {
+  if (!cacheKey || !shikiLang) return null;
+  const hit = peekCachedShikiHighlightState(cacheKey);
+  return isCodeHighlightSynced(hit, shikiLang, committedLines) ? hit : null;
+}
+
+function storeCompletedCodeHighlight(cacheKey: string, state: ShikiCodeHighlightState | null): void {
+  if (cacheKey && state && state.complete && state.highlightedCount > 0) {
+    storeCachedShikiHighlightState(cacheKey, state);
+  }
+}
+
 const CodePreBucketsView = memo(function CodePreBucketsView({
   block,
   frameBudgetMs,
   fileDocument = false,
+  streamingActive = false,
 }: {
   readonly block: CodeMarkdownBlock;
   readonly frameBudgetMs: number;
   readonly fileDocument?: boolean;
+  readonly streamingActive?: boolean;
 }) {
   const shikiLang = useMemo(() => normalizeShikiLanguage(block.rawLanguage), [block.rawLanguage]);
-  // 阶段 3.7：Markdown 文件详情（fileDocument）的闭合代码块先查共享 Shiki LRU，未命中则交给 highlight-worker 离线程着色并回写缓存，
-  // 避免冷文档首开在主线程同步编译大语言正则阻塞 >50ms，同时保持聊天流式块（fileDocument=false）原 0 帧延迟路径不变。
-  const cacheKey = fileDocument && block.closed && block.partialTailLine === null && shikiLang ? buildShikiHighlightCacheKey(shikiLang, block.codeText) : "";
-  const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(() => {
-    if (!cacheKey) return null;
-    const hit = peekCachedShikiHighlightState(cacheKey);
-    return isCodeHighlightSynced(hit, shikiLang, block.committedLines) ? hit : null;
-  });
+  // 阶段 3.7 & 阶段 4（4-1 / UI-022 热点 2）：定态闭合代码块（含聊天正文 !streamingActive 与 Markdown 文件详情 fileDocument）
+  // 统一先查共享 Shiki LRU，虚拟列表滚出重挂首帧直接填桶上色零灰白闪烁；
+  // fileDocument 未命中仍走 highlight-worker 离线程着色防冷文档 >50ms 阻塞，聊天流式活跃尾块（streamingActive=true）保持原 0 帧延迟路径不变。
+  const cacheKey = resolveSettledCodeHighlightCacheKey(block, shikiLang, streamingActive);
+  const [highlightState, setHighlightState] = useState<ShikiCodeHighlightState | null>(() =>
+    readSyncedCachedCodeHighlight(cacheKey, shikiLang, block.committedLines),
+  );
   const [langReady, setLangReady] = useState<boolean>(() => Boolean(shikiLang && isShikiLanguageLoaded(block.rawLanguage)));
   // 聊天正文仅对 >=256 行大桶启 Worker；fileDocument 闭合代码块（未命中共享缓存时）统一离线程高亮防主线程编译语法卡顿。
   const workerLines =
@@ -703,14 +729,14 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
       return;
     }
     ensureHighlightAdoptedStyleSheet();
-    if (isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) return;
-    if (cacheKey) {
-      const cached = peekCachedShikiHighlightState(cacheKey);
-      if (isCodeHighlightSynced(cached, shikiLang, block.committedLines)) {
-        hlStateRef.current = cached;
-        setHighlightState(cached);
-        return;
-      }
+    if (isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) {
+      return;
+    }
+    const cached = readSyncedCachedCodeHighlight(cacheKey, shikiLang, block.committedLines);
+    if (cached) {
+      hlStateRef.current = cached;
+      setHighlightState(cached);
+      return;
     }
     const controller = new AbortController();
     const loadLocal = () => {
@@ -763,9 +789,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
       if (!next) return;
       if (next !== hlStateRef.current) {
         hlStateRef.current = next;
-        if (cacheKey && next.complete && next.highlightedCount > 0) {
-          storeCachedShikiHighlightState(cacheKey, next);
-        }
+        storeCompletedCodeHighlight(cacheKey, next);
         setHighlightState(next);
       }
       if (!next.complete) {
@@ -775,6 +799,8 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
 
     if (!isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) {
       scheduler.schedule(runStep, `shiki-hl:${block.id}`);
+    } else {
+      storeCompletedCodeHighlight(cacheKey, hlStateRef.current);
     }
     return () => {
       active = false;
@@ -789,9 +815,18 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
     const partialSpan = partialSpanRef.current;
     if (!majorSpan || !minorSpan || !tailSpan || !partialSpan) return;
 
-    if (!hlStateRef.current && highlightState && highlightState.lang === shikiLang) {
-      ensureHighlightAdoptedStyleSheet();
-      hlStateRef.current = highlightState;
+    // 阶段 4（4-1）：虚拟列表卸载重挂或定态切换首帧绘制前，同步从 useState 初值或共享 Shiki LRU 命中并灌入 hlStateRef，零灰白闪烁。
+    if (!isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) {
+      const syncedCached = isCodeHighlightSynced(highlightState, shikiLang, block.committedLines)
+        ? highlightState
+        : readSyncedCachedCodeHighlight(cacheKey, shikiLang, block.committedLines);
+      if (syncedCached) {
+        ensureHighlightAdoptedStyleSheet();
+        hlStateRef.current = syncedCached;
+      } else if (!hlStateRef.current && highlightState && highlightState.lang === shikiLang) {
+        ensureHighlightAdoptedStyleSheet();
+        hlStateRef.current = highlightState;
+      }
     }
 
     // 阶段 1-3：语言已同步就绪时，绘制前直接同步推进新增完整行的 Shiki 高亮，实现 0 帧延迟上色；
@@ -804,8 +839,15 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
         const next = advanceIncrementalShikiHighlight(block.committedLines, block.rawLanguage, cur, {
           budgetMs: pendingNewLines <= 16 ? Number.POSITIVE_INFINITY : frameBudgetMs,
         });
-        if (next) hlStateRef.current = next;
+        if (next) {
+          hlStateRef.current = next;
+          storeCompletedCodeHighlight(cacheKey, next);
+        }
       }
+    }
+
+    if (isCodeHighlightSynced(hlStateRef.current, shikiLang, block.committedLines)) {
+      storeCompletedCodeHighlight(cacheKey, hlStateRef.current);
     }
 
     const effectiveHl =
@@ -822,7 +864,7 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
       { codeEl: codeElRef.current, majorSpan, minorSpan, tailSpan, partialSpan },
       bucketRenderKeysRef.current,
     );
-  }, [block, frameBudgetMs, highlightState, langReady, shikiLang, workerLines]);
+  }, [block, cacheKey, frameBudgetMs, highlightState, langReady, shikiLang, workerLines]);
 
   return (
     <pre>
@@ -840,11 +882,14 @@ const CodePreBucketsView = memo(function CodePreBucketsView({
 const CodeBlockView = memo(function CodeBlockView({
   block,
   callbacks,
+  streamingActive = false,
 }: {
   readonly block: CodeMarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
+  readonly streamingActive?: boolean;
 }) {
   const blockRef = useRef<HTMLDivElement | null>(null);
+  // OPT-047 & 4-1：单块折行状态按稳定块身份（wrapScopeKey::code::block.id）独立存储，跨虚拟滚动卸载重挂保留且不污染 Shiki 缓存键。
   const wrapKey = callbacks.wrapScopeKey ? `${callbacks.wrapScopeKey}::code::${block.id}` : "";
   const [wrap, setWrap] = useState(() => (wrapKey ? isCodeBlockWrapped(wrapKey) : false));
   const latestCallbacksRef = useRef(callbacks);
@@ -1064,7 +1109,7 @@ const CodeBlockView = memo(function CodeBlockView({
           </div>
         )}
       </div>
-      <CodePreBucketsView block={block} frameBudgetMs={callbacks.frameBudgetMs} fileDocument={fileDocument} />
+      <CodePreBucketsView block={block} frameBudgetMs={callbacks.frameBudgetMs} fileDocument={fileDocument} streamingActive={streamingActive} />
     </div>
   );
 });
@@ -2080,17 +2125,18 @@ const HtmlBlockView = memo(function HtmlBlockView({
   }, [block.html, nextHasMedia]);
 
   // 独立监听 mediaReadVersion 推进以自动重载失败图片占位，避免重渲染 teardown 已替换的 DOM 监听。（LP-0622 / LP-0623）
+  // 注意：button.image-load-retry 是图片加载失败后在 DOM 中动态 replaceWith 插入的，block.html 原文永不含 "image-load-retry"，须按 nextHasMedia 过滤无媒体块。
   useEffect(() => {
     const el = containerRef.current;
     const currentMediaReadVersion = callbacks.mediaReadVersion ?? 0;
-    if (!el || currentMediaReadVersion <= 0) return;
+    if (!el || currentMediaReadVersion <= 0 || !nextHasMedia) return;
     for (const retryBtn of el.querySelectorAll<HTMLButtonElement>("button.image-load-retry")) {
       const failedVer = Number(retryBtn.dataset.mediaReadVersion || "0");
       if (currentMediaReadVersion > failedVer) {
         (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload?.();
       }
     }
-  }, [block.html, callbacks.mediaReadVersion]);
+  }, [block.html, callbacks.mediaReadVersion, nextHasMedia]);
 
   // 按 6072e9be6 恢复（LP-0303 / LP-0610）并修复流式定态漏探盲区：
   // 统一在此单点监听块内容、隐式路径归属键、验证开关与流式尾块结束（streamingActive: true -> false，即便 block.html 引用复用未变），
@@ -2098,7 +2144,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
   const hasCustomProber = Boolean(callbacks.hasImplicitFileRefProber ?? callbacks.implicitFileRefProber);
   useIsomorphicLayoutEffect(() => {
     const el = containerRef.current;
-    if (!el || streamingActive) return;
+    if (!el || streamingActive || !block.html.includes("pending-file")) return;
     if (!el.querySelector(".pending-file-reference, [data-pending-file-path]")) return;
     let cancelled = false;
     const mentionCleanups: Array<() => void> = [];
@@ -2148,7 +2194,7 @@ const MarkdownBlockView = memo(function MarkdownBlockView({
 }) {
   switch (block.kind) {
     case "code":
-      return <CodeBlockView block={block} callbacks={callbacks} />;
+      return <CodeBlockView block={block} callbacks={callbacks} streamingActive={streamingActive} />;
     case "table":
       return (
         <TableBlockView

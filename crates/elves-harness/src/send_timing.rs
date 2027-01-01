@@ -1287,7 +1287,123 @@ fn sanitize_client_blocked_report(
     Ok(Value::Object(detail))
 }
 
-/// 轻量前端发送耗时与发前拦截上报路由：仅接受白名单统计字段，写入同一诊断日志 `elves.log`。
+const FRAME_VERSION_TOKEN_EXTRA: &[u8] = b"-_:.+/";
+const FRAME_BACKEND_TOKEN_EXTRA: &[u8] = b"-_:";
+const MAX_FRAME_COUNT: u64 = 10_000_000;
+
+struct SanitizedFrameMetricsReport<'a> {
+    version: &'a str,
+    client: &'static str,
+    scene: &'static str,
+    backend: &'a str,
+    total_frames: u64,
+    dropped_frames: u64,
+    dropped_ratio: f64,
+    max_pause_ms: f64,
+}
+
+impl SanitizedFrameMetricsReport<'_> {
+    fn into_value(self) -> Value {
+        let mut detail = Map::with_capacity(8);
+        detail.insert("version".into(), json!(self.version));
+        detail.insert("client".into(), json!(self.client));
+        detail.insert("scene".into(), json!(self.scene));
+        detail.insert("backend".into(), json!(self.backend));
+        detail.insert("totalFrames".into(), json!(self.total_frames));
+        detail.insert("droppedFrames".into(), json!(self.dropped_frames));
+        detail.insert("droppedRatio".into(), json!(self.dropped_ratio));
+        detail.insert("maxPauseMs".into(), json!(self.max_pause_ms));
+        Value::Object(detail)
+    }
+}
+
+fn bounded_frame_u64(value: &Value, max: u64) -> Option<u64> {
+    if let Some(v) = value.as_u64() {
+        return (v <= max).then_some(v);
+    }
+    let f = value.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > max as f64 {
+        return None;
+    }
+    Some(f as u64)
+}
+
+/// 阶段 4 · 4-5 真机帧率诊断白名单清洗：
+/// 严格仅保留 8 个统计字段（version/client/scene/backend/totalFrames/droppedFrames/droppedRatio/maxPauseMs），
+/// 100% 剥离任何消息文本、标题、会话 ID、工作目录路径、设备或用户隐私字段。
+fn sanitize_frame_metrics_report(
+    payload: &Value,
+    _device: &Device,
+    _desktop_channel: bool,
+) -> Result<Value, ApiError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiError::new(400, "帧率诊断上报格式无效"));
+    };
+    let raw_version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let version = match raw_version {
+        Some(v) => {
+            if !elves_core::is_ascii_token(v, 64, false, FRAME_VERSION_TOKEN_EXTRA) {
+                return Err(ApiError::new(400, "帧率上报缺少有效版本号"));
+            }
+            v
+        }
+        None => env!("CARGO_PKG_VERSION"),
+    };
+    let client = match obj.get("client").and_then(Value::as_str) {
+        Some("desktop") => "desktop",
+        Some("web") => "web",
+        Some("pwa") => "pwa",
+        Some("android") => "android",
+        _ => return Err(ApiError::new(400, "帧率上报客户端类型无效")),
+    };
+    let scene = match obj.get("scene").and_then(Value::as_str) {
+        Some("stream") => "stream",
+        Some("switch_thread") => "switch_thread",
+        Some("toggle_panel") => "toggle_panel",
+        _ => return Err(ApiError::new(400, "帧率上报场景类型无效")),
+    };
+    let backend = obj
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| elves_core::is_ascii_token(s, 32, false, FRAME_BACKEND_TOKEN_EXTRA))
+        .ok_or_else(|| ApiError::new(400, "帧率上报后端标识无效"))?;
+    let total_frames = obj
+        .get("totalFrames")
+        .and_then(|val| bounded_frame_u64(val, MAX_FRAME_COUNT))
+        .ok_or_else(|| ApiError::new(400, "帧率上报总帧数无效"))?;
+    let dropped_frames = obj
+        .get("droppedFrames")
+        .and_then(|val| bounded_frame_u64(val, total_frames))
+        .ok_or_else(|| ApiError::new(400, "帧率上报掉帧数无效"))?;
+    let raw_ratio = obj
+        .get("droppedRatio")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .ok_or_else(|| ApiError::new(400, "帧率上报掉帧比例无效"))?;
+    let raw_pause = obj
+        .get("maxPauseMs")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| ApiError::new(400, "帧率上报最大停顿耗时无效"))?;
+
+    let report = SanitizedFrameMetricsReport {
+        version,
+        client,
+        scene,
+        backend,
+        total_frames,
+        dropped_frames,
+        dropped_ratio: (raw_ratio * 10_000.0).round() / 10_000.0,
+        max_pause_ms: (raw_pause.min(MAX_DURATION_MS as f64) * 100.0).round() / 100.0,
+    };
+    Ok(report.into_value())
+}
+
+/// 轻量前端发送耗时、发前拦截与真机帧率上报路由：仅接受白名单统计字段，写入同一诊断日志 `elves.log`。
 pub(crate) async fn report(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1297,18 +1413,23 @@ pub(crate) async fn report(
     if state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
-    let (event_name, detail) =
-        if payload.get("event").and_then(Value::as_str) == Some("client_blocked") {
-            (
-                "send_timing.client_blocked",
-                sanitize_client_blocked_report(&payload, &device, state.desktop)?,
-            )
-        } else {
-            (
-                "send_timing.client",
-                sanitize_client_report(&payload, &device, state.desktop)?,
-            )
-        };
+    let event_kind = payload.get("event").and_then(Value::as_str);
+    let (event_name, detail) = if event_kind == Some("client_blocked") {
+        (
+            "send_timing.client_blocked",
+            sanitize_client_blocked_report(&payload, &device, state.desktop)?,
+        )
+    } else if event_kind == Some("frame_metrics") {
+        (
+            "send_timing.frame_metrics",
+            sanitize_frame_metrics_report(&payload, &device, state.desktop)?,
+        )
+    } else {
+        (
+            "send_timing.client",
+            sanitize_client_report(&payload, &device, state.desktop)?,
+        )
+    };
     let _ = state
         .controller
         .diagnostic_logger()
@@ -1669,5 +1790,152 @@ mod tests {
         assert_eq!(rows[1]["detail"]["authFailed"], true);
         assert!(rows[1]["detail"].get("deviceId").is_none());
         assert_eq!(rows[1]["detail"]["hasIdempotencyKey"], false);
+    }
+
+    #[test]
+    fn sanitize_frame_metrics_report_enforces_strict_whitelist_and_strips_private_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frame-metrics.jsonl");
+        let logger = diagnostic_log::DiagnosticLogger::with_path(path.clone());
+        let device = Device {
+            id: "dev-private-should-not-leak".into(),
+            name: "PrivateUserPC".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            last_seen_at_ms: 0,
+            key_id: String::new(),
+            public_origin: None,
+            client_id_hash: String::new(),
+        };
+
+        let sanitized = sanitize_frame_metrics_report(
+            &json!({
+                "event": "frame_metrics",
+                "version": "1.9.0-stage4",
+                "client": "desktop",
+                "scene": "stream",
+                "backend": "antigravity",
+                "totalFrames": 240,
+                "droppedFrames": 6,
+                "droppedRatio": 0.025,
+                "maxPauseMs": 31.45,
+                "title": "私密会话标题绝不落盘",
+                "text": "私密消息正文绝不落盘",
+                "prompt": "私密提问原文绝不落盘",
+                "cwd": "E:/private/repo/secret",
+                "threadId": "th-private-session-999",
+                "path": "C:/Users/alice/secret.md",
+                "username": "alice_secret_user"
+            }),
+            &device,
+            true,
+        )
+        .expect("valid frame_metrics payload");
+
+        logger
+            .append("send_timing.frame_metrics", sanitized.clone())
+            .expect("append frame_metrics");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            "私密会话标题绝不落盘",
+            "私密消息正文绝不落盘",
+            "私密提问原文绝不落盘",
+            "E:/private/repo/secret",
+            "th-private-session-999",
+            "C:/Users/alice/secret.md",
+            "alice_secret_user",
+            "dev-private-should-not-leak",
+            "PrivateUserPC",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "frame_metrics 日志严禁包含隐私值: {forbidden}"
+            );
+        }
+
+        let obj = sanitized.as_object().expect("object");
+        assert_eq!(obj.len(), 8);
+        assert_eq!(sanitized["version"], "1.9.0-stage4");
+        assert_eq!(sanitized["client"], "desktop");
+        assert_eq!(sanitized["scene"], "stream");
+        assert_eq!(sanitized["backend"], "antigravity");
+        assert_eq!(sanitized["totalFrames"], 240);
+        assert_eq!(sanitized["droppedFrames"], 6);
+        assert_eq!(sanitized["droppedRatio"], 0.025);
+        assert_eq!(sanitized["maxPauseMs"], 31.45);
+
+        let err_client = sanitize_frame_metrics_report(
+            &json!({
+                "event": "frame_metrics",
+                "version": "1.9.0",
+                "client": "ios",
+                "scene": "stream",
+                "backend": "codex",
+                "totalFrames": 60,
+                "droppedFrames": 0,
+                "droppedRatio": 0.0,
+                "maxPauseMs": 16.7
+            }),
+            &device,
+            false,
+        )
+        .expect_err("invalid client must return 400");
+        assert_eq!(err_client.status_code(), 400);
+
+        let err_scene = sanitize_frame_metrics_report(
+            &json!({
+                "event": "frame_metrics",
+                "version": "1.9.0",
+                "client": "pwa",
+                "scene": "free_scroll",
+                "backend": "claude",
+                "totalFrames": 60,
+                "droppedFrames": 0,
+                "droppedRatio": 0.0,
+                "maxPauseMs": 16.7
+            }),
+            &device,
+            false,
+        )
+        .expect_err("invalid scene must return 400");
+        assert_eq!(err_scene.status_code(), 400);
+
+        let fallback_version = sanitize_frame_metrics_report(
+            &json!({
+                "event": "frame_metrics",
+                "version": "unknown",
+                "client": "desktop",
+                "scene": "stream",
+                "backend": "codex",
+                "totalFrames": 60,
+                "droppedFrames": 0,
+                "droppedRatio": 0.0,
+                "maxPauseMs": 16.7
+            }),
+            &device,
+            true,
+        )
+        .expect("unknown version should fall back to real crate version");
+        assert_eq!(fallback_version["version"], env!("CARGO_PKG_VERSION"));
+        assert_ne!(fallback_version["version"], "1.9.0");
+
+        let err_dropped = sanitize_frame_metrics_report(
+            &json!({
+                "event": "frame_metrics",
+                "version": "1.9.0",
+                "client": "android",
+                "scene": "switch_thread",
+                "backend": "codex",
+                "totalFrames": 10,
+                "droppedFrames": 11,
+                "droppedRatio": 0.5,
+                "maxPauseMs": 20.0
+            }),
+            &device,
+            false,
+        )
+        .expect_err("droppedFrames > totalFrames must return 400");
+        assert_eq!(err_dropped.status_code(), 400);
     }
 }

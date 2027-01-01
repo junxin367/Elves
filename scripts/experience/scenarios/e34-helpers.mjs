@@ -74,21 +74,30 @@ export async function readSurfaceAudit(cdp, messageSelector) {
       const st = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && r.bottom > 0 && r.top < window.innerHeight;
     };
+    const effectiveOpacity = el => {
+      let alpha = 1;
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const val = parseFloat(getComputedStyle(cur).opacity);
+        if (Number.isFinite(val)) alpha *= val;
+        if (alpha <= 0) return 0;
+      }
+      return alpha;
+    };
     const nav = document.querySelector('nav[data-slot="main-navigation"]');
     const navRect = nav ? nav.getBoundingClientRect() : null;
     const mainNavVisible = Boolean(nav && window.__ux?.visible?.(nav) && navRect && navRect.width >= 48 && navRect.width <= 56);
     const msgNodes = [...document.querySelectorAll(${JSON.stringify(messageSelector)})].filter(el => window.__ux?.visible?.(el));
     const userBars = [...document.querySelectorAll(${JSON.stringify(USER_ACTIONS_SEL)})].filter(inLayout);
     const asstMore = [...document.querySelectorAll(${JSON.stringify(ASST_MORE_SEL)})].filter(inLayout);
-    const visibleUserBars = userBars.filter(el => parseFloat(getComputedStyle(el).opacity) >= 0.95).length;
+    const visibleUserBars = userBars.filter(el => effectiveOpacity(el) >= 0.95).length;
     const alwaysVisibleActions =
-      userBars.filter(el => parseFloat(getComputedStyle(el).opacity) > 0.05).length +
-      asstMore.filter(el => parseFloat(getComputedStyle(el).opacity) > 0.05).length;
+      userBars.filter(el => effectiveOpacity(el) > 0.05).length +
+      asstMore.filter(el => effectiveOpacity(el) > 0.05).length;
     const tabCloseBtns = [...document.querySelectorAll('.workspace-reader .workspace-reader-tab-close')].filter(el => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
-    const visibleTabCloseBtns = tabCloseBtns.filter(el => parseFloat(getComputedStyle(el).opacity) > 0.05).length;
+    const visibleTabCloseBtns = tabCloseBtns.filter(el => effectiveOpacity(el) > 0.05).length;
     const hoverBox = userBars.at(-1)?.closest('[data-row-id], .message')?.getBoundingClientRect() ?? null;
     const firstTab = tabCloseBtns[0]?.closest('.workspace-reader-tab')?.getBoundingClientRect() ?? null;
     return {
@@ -101,8 +110,8 @@ export async function readSurfaceAudit(cdp, messageSelector) {
       alwaysVisibleActions,
       tabCloseCount: tabCloseBtns.length,
       visibleTabCloseBtns,
-      lastUserBarOpacity: userBars.at(-1) ? parseFloat(getComputedStyle(userBars.at(-1)).opacity) : -1,
-      firstTabCloseOpacity: tabCloseBtns[0] ? parseFloat(getComputedStyle(tabCloseBtns[0]).opacity) : -1,
+      lastUserBarOpacity: userBars.at(-1) ? effectiveOpacity(userBars.at(-1)) : -1,
+      firstTabCloseOpacity: tabCloseBtns[0] ? effectiveOpacity(tabCloseBtns[0]) : -1,
       hoverPoint:
         hoverBox && hoverBox.width > 0 && hoverBox.height > 0
           ? { x: Math.round(hoverBox.left + hoverBox.width / 2), y: Math.round(hoverBox.top + Math.min(24, hoverBox.height / 2)) }

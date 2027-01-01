@@ -22453,3 +22453,302 @@ test("OPT-054 契约防退化：composerFileMentions 不再重导出 isCodexPayl
     "WorkspaceRootApp.tsx 必须通过 hostDeps.createPromptEditor ?? createProseMirrorPromptEditor 兼容宿主调用与单测注入",
   );
 });
+
+test("OPT-031: 非直通栅格图优先走 Worker 离线程转码，PNG/JPEG/GIF/WebP 直通零重编码且 SVG 保持主线程 validateSvgBytes", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
+
+  const validPngBytes = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+  ]);
+  const bmpBytes = Buffer.alloc(58);
+  bmpBytes.write("BM", 0);
+  bmpBytes.writeUInt32LE(58, 2);
+  bmpBytes.writeUInt32LE(54, 10);
+  bmpBytes.writeUInt32LE(40, 14);
+  bmpBytes.writeInt32LE(1, 18);
+  bmpBytes.writeInt32LE(1, 22);
+  bmpBytes.writeUInt16LE(1, 26);
+  bmpBytes.writeUInt16LE(24, 28);
+
+  const makeNamedBlob = (name, bytes, type) => Object.assign(new Blob([bytes], { type }), { name });
+  const stagedSlot = { id: "11111111-2222-3333-4444-555555555555", index: 0, entries: 1 };
+
+  // 1) PNG 直通零重编码：stageOrReadImage 直接上传原文件字节，不触发 Worker 或主线程 <canvas>
+  let stagedUploads = [];
+  const pngFile = makeNamedBlob("direct.png", validPngBytes, "image/png");
+  const stagedPng = await attMod.stageOrReadImage(pngFile, {
+    staged: true,
+    unifiedStagedInputs: true,
+    stageTransferredInputsImpl: async (manifest, blobs) => {
+      stagedUploads.push({ manifest, blobs });
+      return [{ ...manifest[0], staged: stagedSlot }];
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: key => (String(key).toLowerCase() === "content-type" ? "image/png" : null) },
+    }),
+  });
+  assert.equal(stagedPng.kind, "staged-image");
+  assert.equal(stagedUploads.length, 1);
+  assert.equal(stagedUploads[0].blobs[0], pngFile, "PNG 直通格式必须零重编码直接上传原始 Blob");
+
+  // 2) BMP 等非 SVG 可转换格式优先走 Worker 离线程转码，不触碰主线程 document.createElement('canvas')
+  let workerCalls = 0;
+  let mainCanvasCalls = 0;
+  const fakeRuntime = {
+    authEpoch: 1,
+    signal: new AbortController().signal,
+    async run(type, _target, _priority, input) {
+      assert.equal(type, "image");
+      assert.equal(input?.kind, "attachment-png");
+      workerCalls += 1;
+      return {
+        ok: true,
+        width: 32,
+        height: 24,
+        blob: new Blob([validPngBytes], { type: "image/png" }),
+      };
+    },
+  };
+  await withFakeImageGlobals(
+    {
+      document: {
+        createElement: () => {
+          mainCanvasCalls += 1;
+          throw new Error("Worker 可用时非 SVG 图片不得回退主线程 canvas");
+        },
+      },
+    },
+    async () => {
+      const convertedBmp = await bridgeMod.convertInputImage(new Blob([bmpBytes], { type: "image/bmp" }), {
+        workerRuntimeOverride: fakeRuntime,
+      });
+      assert.equal(workerCalls, 1, "BMP 应路由至 image.worker 离线程转码");
+      assert.equal(mainCanvasCalls, 0, "Worker 成功转码时主线程 canvas 调用数应为 0");
+      assert.equal(convertedBmp.width, 32);
+      assert.equal(convertedBmp.height, 24);
+    },
+  );
+
+  // 3) image/svg+xml 保持主线程 validateSvgBytes 安全校验与主线程 <canvas> 光栅化，不送入 Worker
+  let svgCanvasDraws = 0;
+  await withFakeImageGlobals(
+    {
+      createImageBitmap: async () => ({ width: 8, height: 8, close() {} }),
+      document: {
+        createElement: tag =>
+          tag === "canvas"
+            ? {
+                getContext: () => ({
+                  drawImage() {
+                    svgCanvasDraws += 1;
+                  },
+                }),
+                toBlob: cb => cb(new Blob([validPngBytes], { type: "image/png" })),
+              }
+            : {},
+      },
+    },
+    async () => {
+      await assert.rejects(
+        () => bridgeMod.readImageFile(makeNamedBlob("evil.svg", "<svg><script>alert(1)</script></svg>", "image/svg+xml")),
+        /SVG 含不支持的脚本、动态内容或外部资源/,
+      );
+      const safeSvgBlob = makeNamedBlob(
+        "safe.svg",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>',
+        "image/svg+xml",
+      );
+      const convertedSvg = await bridgeMod.convertInputImage(safeSvgBlob, {
+        workerRuntimeOverride: fakeRuntime,
+      });
+      assert.equal(workerCalls, 1, "SVG 不得调用 image.worker 离线程转码");
+      assert.equal(svgCanvasDraws, 1, "安全 SVG 应在主线程完成光栅化");
+      assert.equal(convertedSvg.width, 8);
+    },
+  );
+});
+
+test("OPT-031: 无 Worker/OffscreenCanvas 环境回退主线程限并发 1 解码队列且遵守超时与尺寸上限", async () => {
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+
+  const validPngBytes = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+  ]);
+
+  let activeDecodes = 0;
+  let maxConcurrentDecodes = 0;
+  await withFakeImageGlobals(
+    {
+      Worker: undefined,
+      OffscreenCanvas: undefined,
+      createImageBitmap: async () => {
+        activeDecodes += 1;
+        maxConcurrentDecodes = Math.max(maxConcurrentDecodes, activeDecodes);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        activeDecodes -= 1;
+        return { width: 16, height: 16, close() {} };
+      },
+      document: {
+        createElement: tag =>
+          tag === "canvas"
+            ? {
+                getContext: () => ({ drawImage() {} }),
+                toBlob: cb => cb(new Blob([validPngBytes], { type: "image/png" })),
+              }
+            : {},
+      },
+    },
+    async () => {
+      const inputs = [1, 2, 3].map(() => new Blob([Uint8Array.from([0x42, 0x4d, ...new Array(20).fill(0)])], { type: "image/bmp" }));
+      const results = await Promise.all(inputs.map(item => bridgeMod.convertInputImage(item)));
+      assert.equal(results.length, 3);
+      assert.equal(maxConcurrentDecodes, 1, "主线程回退路径并发上限必须严格为 1");
+    },
+  );
+});
+
+test("OPT-031: 粘贴转码中途切换会话或推进 authEpoch 立即触发 AbortSignal 且丢弃旧结果不串入新会话草稿", async () => {
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts");
+  const runtimeMod = await server.ssrLoadModule("/src/workers/runtime/workerRuntime.ts");
+
+  const validPngBytes = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+  ]);
+
+  const makeBmpFile = name => {
+    const buf = Buffer.alloc(58);
+    buf.write("BM", 0);
+    return Object.assign(new Blob([buf], { type: "image/bmp" }), { name });
+  };
+
+  // 场景 A：粘贴转码/暂存上传在途时切换会话（version 递增 + sessionAbort.abort()）
+  let version = 1;
+  let reading = false;
+  let sessionAbort = new AbortController();
+  const addedToSession = [];
+  let observedStageSignal = null;
+  let releaseStage = null;
+
+  const coordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => null,
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => false,
+    isReading: () => reading,
+    setReading: next => {
+      reading = next;
+    },
+    getVersion: () => version,
+    getSignal: () => sessionAbort.signal,
+    isUnifiedStaged: () => true,
+    allowDesktopImages: () => false,
+    stageTransferredInputsImpl: async (manifest, _blobs, signal) => {
+      observedStageSignal = signal;
+      await new Promise(resolve => {
+        releaseStage = resolve;
+        signal?.addEventListener("abort", resolve, { once: true });
+      });
+      return [{ ...manifest[0], staged: { id: "11111111-2222-3333-4444-555555555555", index: 0, entries: 1 } }];
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "image/png" },
+    }),
+    onAddAttachments: (next, notice) => {
+      addedToSession.push({ version, next, notice });
+    },
+  });
+
+  await withFakeImageGlobals(
+    {
+      Worker: undefined,
+      OffscreenCanvas: undefined,
+      createImageBitmap: async () => ({ width: 4, height: 4, close() {} }),
+      document: {
+        createElement: tag =>
+          tag === "canvas"
+            ? {
+                getContext: () => ({ drawImage() {} }),
+                toBlob: cb => cb(new Blob([validPngBytes], { type: "image/png" })),
+              }
+            : {},
+      },
+    },
+    async () => {
+      const bmpFile = makeBmpFile("switch-session.bmp");
+      let prevented = false;
+      const handled = coordinator.handlePaste({
+        clipboardData: {
+          files: [bmpFile],
+          items: [{ kind: "file", type: "image/bmp", getAsFile: () => bmpFile }],
+          types: ["Files"],
+          getData: () => "",
+        },
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      assert.equal(handled, true);
+      assert.equal(prevented, true);
+
+      // 等待进入 stageTransferredInputsImpl
+      for (let i = 0; i < 20 && !observedStageSignal; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.ok(observedStageSignal, "粘贴链路必须向下游透传联合 AbortSignal");
+      assert.equal(observedStageSignal.aborted, false);
+
+      // 模拟用户切换到新会话
+      version += 1;
+      sessionAbort.abort();
+      sessionAbort = new AbortController();
+      reading = false;
+      releaseStage?.();
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      assert.equal(observedStageSignal.aborted, true, "切换会话必须立即触发在途任务 AbortSignal");
+      assert.equal(addedToSession.length, 0, "旧会话在途转码结果绝不能串入新会话草稿或弹出错误");
+
+      // 场景 B：同一会话内 workerRuntime.resetAuth() 推进 authEpoch 同样中止在途粘贴并解锁 reading
+      observedStageSignal = null;
+      const bmpFile2 = makeBmpFile("auth-epoch.bmp");
+      coordinator.handlePaste({
+        clipboardData: {
+          files: [bmpFile2],
+          items: [{ kind: "file", type: "image/bmp", getAsFile: () => bmpFile2 }],
+          types: ["Files"],
+          getData: () => "",
+        },
+        preventDefault: () => {},
+      });
+      for (let i = 0; i < 20 && !observedStageSignal; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.ok(observedStageSignal, "第二次粘贴应拿到新的联合 AbortSignal");
+      runtimeMod.workerRuntime.reset();
+      releaseStage?.();
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      assert.equal(observedStageSignal.aborted, true, "推进 authEpoch 必须同步中止在途图片处理");
+      assert.equal(addedToSession.length, 0, "授权世代失效后不得将过期附件写入草稿");
+      assert.equal(reading, false, "同一会话内授权中止后必须复位 reading 状态");
+    },
+  );
+});

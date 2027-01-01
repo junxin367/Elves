@@ -99,10 +99,14 @@ export async function verifyStagedImage(
   };
 }
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { readonly name?: unknown }).name === "AbortError");
+}
+
 export async function stageOrReadImage(file: Blob & { readonly name?: string }, options: AttachmentStageOptions = {}): Promise<ExtendedComposerAttachmentRef> {
   const inlineId = () => `inline-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   if (!options.staged || !(file instanceof Blob) || !file.size) {
-    return toInlineImageAttachment(await readImageFile(file), inlineId());
+    return toInlineImageAttachment(await readImageFile(file, { signal: options.signal }), inlineId());
   }
   const declared = canonicalImageMime(file.type);
   let mime = detectImageMime(new Uint8Array(await file.slice(0, 256).arrayBuffer()));
@@ -113,12 +117,18 @@ export async function stageOrReadImage(file: Blob & { readonly name?: string }, 
   let uploadBlob: Blob = file;
   if (!SUPPORTED_IMAGE_MIMES.has(mime)) {
     if (!options.unifiedStagedInputs || !CONVERTIBLE_IMAGE_MIMES.has(mime)) {
-      return toInlineImageAttachment(await readImageFile(file), inlineId());
+      return toInlineImageAttachment(await readImageFile(file, { signal: options.signal }), inlineId());
     }
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const sourceBlob = new Blob([bytes], { type: mime });
-    if (mime === "image/svg+xml") await validateSvgBytes(bytes, sourceBlob, 4 * 1024 * 1024);
-    uploadBlob = (await convertInputImage(sourceBlob, { enforceInlineLimit: false })).blob;
+    // OPT-031：仅 SVG 需要主线程读取字节执行 validateSvgBytes；BMP/AVIF/ICO 等直接以零拷贝 Blob 切片送入 image.worker，避免主线程大缓冲区拷贝。
+    let sourceBlob: Blob;
+    if (mime === "image/svg+xml") {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      sourceBlob = new Blob([bytes], { type: mime });
+      await validateSvgBytes(bytes, sourceBlob, 4 * 1024 * 1024);
+    } else {
+      sourceBlob = file.type === mime ? file : file.slice(0, file.size, mime);
+    }
+    uploadBlob = (await convertInputImage(sourceBlob, { enforceInlineLimit: false, signal: options.signal })).blob;
     mime = "image/png";
   }
   const ext = DESKTOP_RASTER_EXTENSIONS[mime] || "png";
@@ -163,12 +173,20 @@ export async function readImageFilesBatch(
   const next: ExtendedComposerAttachmentRef[] = [];
   const errors: string[] = [];
   for (const file of candidates) {
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) {
+      return { attachments: [], errors: [], aborted: true };
+    }
     try {
       next.push(await stageOrReadImage(file, { ...options, staged }));
     } catch (error) {
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent()) || isAbortError(error)) {
+        return { attachments: [], errors: [], aborted: true };
+      }
       errors.push(`${attachmentName(file?.name)}：${error instanceof Error ? error.message : "无法添加图片"}`);
     }
-    if (options.isCurrent && !options.isCurrent()) return { attachments: [], errors: [], aborted: true };
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) {
+      return { attachments: [], errors: [], aborted: true };
+    }
   }
   try {
     validateAttachmentBatch(existing, [], next, { allowStaged: staged });
@@ -248,20 +266,21 @@ export async function inlineStagedImages(
       const blob = await response.blob!();
       if (options.isCurrent && !options.isCurrent()) return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
       const mime = entry.mime || canonicalImageMime(response.headers?.get?.("Content-Type") || blob.type || "");
-      const converted = await readImageFile(Object.assign(new Blob([blob], { type: mime }), { name: entry.name }));
-      if (options.isCurrent && !options.isCurrent()) return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
+      const converted = await readImageFile(Object.assign(new Blob([blob], { type: mime }), { name: entry.name }), { signal: options.signal });
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent()))
+        return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
       if (inlineBytes + converted.size > MAX_INLINE_FILES_TOTAL_BYTES) throw new Error("图片总大小不能超过 12 MiB");
       next[index] = toInlineImageAttachment(converted, entry.id);
       inlineBytes += converted.size;
       changed = true;
     } catch (error) {
-      if ((options.isCurrent && !options.isCurrent()) || (error instanceof Error && error.name === "AbortError")) {
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent()) || isAbortError(error)) {
         return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
       }
       errors.push(`${entry.name}：${error instanceof Error && error.message ? error.message : "无法读取本机暂存图片"}`);
     }
   }
-  if (options.isCurrent && !options.isCurrent()) return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
+  if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { changed: false, aborted: true, nextAttachments: attachments, note: "" };
   const note =
     next.some(entry => entry.kind === "staged-image") && errors.length > 0
       ? `${errors.join("；")}。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。`
@@ -298,7 +317,7 @@ export async function classifyLocalInputsBatch(
     const stagedMime = options.classifyImages && options.canStageImages && entry.kind === "file" && entry.staged ? extToMime[ext] || null : null;
     if (stagedMime) {
       images.push(await verifyStagedImage(entry, stagedMime, options));
-      if (options.isCurrent && !options.isCurrent()) return { files: [], images: [], aborted: true };
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { files: [], images: [], aborted: true };
     } else if (options.classifyImages && !entry.staged && entry.kind === "file" && IMAGE_FILE_EXTENSIONS_RE.test(entry.name) && entry.files?.[0]) {
       const bytes = Uint8Array.from(atob(entry.files[0].data), ch => ch.charCodeAt(0));
       pendingInlineImages.push(Object.assign(new Blob([bytes]), { name: entry.name }));
@@ -316,10 +335,18 @@ export async function classifyLocalInputsBatch(
     batchOpts,
   );
   for (const file of pendingInlineImages) {
-    const read = await readImageFile(file);
-    if (options.isCurrent && !options.isCurrent()) return { files: [], images: [], aborted: true };
-    images.push(toInlineImageAttachment(read, `clip-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`));
-    validateAttachmentBatch(existing, files, images, batchOpts);
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { files: [], images: [], aborted: true };
+    try {
+      const read = await readImageFile(file, { signal: options.signal });
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { files: [], images: [], aborted: true };
+      images.push(toInlineImageAttachment(read, `clip-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`));
+      validateAttachmentBatch(existing, files, images, batchOpts);
+    } catch (error) {
+      if (options.signal?.aborted || (options.isCurrent && !options.isCurrent()) || isAbortError(error)) {
+        return { files: [], images: [], aborted: true };
+      }
+      throw error;
+    }
   }
   validateAttachmentBatch(existing, files, images, batchOpts);
   return { files, images };
@@ -380,6 +407,7 @@ export async function readDroppedTransferAttachments(
 
   const images: ExtendedComposerAttachmentRef[] = [];
   for (const file of batch.images) {
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { attachments: [], rawInputs: [], blobs: [], errors: [] };
     images.push(
       await stageOrReadImage(file, {
         staged: stageImages,
@@ -390,7 +418,7 @@ export async function readDroppedTransferAttachments(
         fetchImpl: options.fetchImpl,
       }),
     );
-    if (options.isCurrent && !options.isCurrent()) return { attachments: [], rawInputs: [], blobs: [], errors: [] };
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { attachments: [], rawInputs: [], blobs: [], errors: [] };
     validateAttachmentBatch(existing, checkInputs, images, { allowStaged: useStagedFiles });
   }
 
@@ -399,7 +427,7 @@ export async function readDroppedTransferAttachments(
     const stageFn = options.stageTransferredInputsImpl ?? stageTransferredInputs;
     const endpoint = isUnified ? "/api/input-files" : "/api/desktop/input-files";
     finalRawInputs = await stageFn(batch.inputs, batch.blobs ?? [], options.signal, { endpoint });
-    if (options.isCurrent && !options.isCurrent()) return { attachments: [], rawInputs: [], blobs: [], errors: [] };
+    if (options.signal?.aborted || (options.isCurrent && !options.isCurrent())) return { attachments: [], rawInputs: [], blobs: [], errors: [] };
   }
 
   const fileAttachments: ExtendedComposerAttachmentRef[] = finalRawInputs.map((entry, index) => {
@@ -451,12 +479,12 @@ export async function dispatchDropAttachments(
   if (!captured.hasFiles) return;
   try {
     const result = await readDroppedTransferAttachments(captured, params);
-    if (params.isCurrent && !params.isCurrent()) return;
+    if (params.signal?.aborted || (params.isCurrent && !params.isCurrent())) return;
     if (result.attachments.length > 0 || result.errors.length > 0) {
       params.onAddAttachments(result.attachments, result.errors.join("；") || undefined);
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") return;
+    if (isAbortError(error) || params.signal?.aborted) return;
     if (params.isCurrent && !params.isCurrent()) return;
     // 按 6072e9be6 恢复（LP-0393）：旧位置 assets/harness/attachments.js:1963
     params.onAddAttachments([], error instanceof Error && error.message ? error.message : "无法读取附件，请重新拖入或粘贴");

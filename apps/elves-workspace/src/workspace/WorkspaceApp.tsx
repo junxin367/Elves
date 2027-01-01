@@ -7,9 +7,18 @@ import { createPanelPushController } from "../engines/panel/panelPushController"
 import type { ScrollAnchorController } from "../engines/virtual/index";
 import type { RemoteAccessPageProps } from "../pages/remote-access/index";
 import type { SettingsPageProps } from "../pages/settings/index";
+import {
+  getActiveStreamPacerCount,
+  registerMainStreamPacerListener,
+  registerStreamPacerListener,
+  unregisterMainStreamPacerListener,
+  unregisterStreamPacerListener,
+} from "../protocol/conversation/stream-pacer";
 import { setActiveRoute as setCoreActiveRoute } from "../protocol/core/state";
 import { type SidebarState, useSessionStore } from "../stores/sessionStore";
+import { streamPacerExternalStore } from "../stores/streamPacerStore";
 import { useMainConnectionIndicator, useMainSideMenuState } from "../stores/workspaceAuxStore";
+import { createFrameMetricsReporter } from "./runtime/frameMetricsReporter";
 import { resolveContextMenuQuoteAction } from "./conversation/composerFileMentions";
 import type { TranscriptItem } from "./conversation/conversationModel";
 import type { MessageQuoteSelectionPayload } from "./conversation/conversationPaneTypes";
@@ -807,6 +816,84 @@ export function WorkspaceApp({
       panelPushController.dispose();
     };
   }, [panelMotionBundle, panelPushController]);
+
+  // 阶段 4 · 4-5：仅在 useEffect 内以命令式外部订阅接入只读帧率诊断采样（零 React state、零外壳重渲染，严格遵守下方 3.7 空载防线）。
+  const conversationBackendRef = useRef<string>(typeof conversationBackend === "string" ? conversationBackend : "");
+  useEffect(() => {
+    conversationBackendRef.current = typeof conversationBackend === "string" ? conversationBackend : "";
+  }, [conversationBackend]);
+
+  useEffect(() => {
+    const normalizeBackend = (raw: string | null | undefined): string => {
+      const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (value.startsWith("claude")) return "claude";
+      if (value.startsWith("antigravity") || value.startsWith("agy")) return "antigravity";
+      if (value.startsWith("codex")) return "codex";
+      return "";
+    };
+    const readActiveBackend = (): string => {
+      const s = useSessionStore.getState();
+      const tid = s.selectedThreadId;
+      if (tid && s.sidebar) {
+        const findInList = (list?: ReadonlyArray<{ readonly id: string; readonly backend?: string; readonly instanceId?: string }>) =>
+          list?.find(item => item.id === tid);
+        let matched = findInList(s.sidebar.threads) ?? findInList(s.sidebar.pinned);
+        if (!matched && Array.isArray(s.sidebar.projects)) {
+          for (const project of s.sidebar.projects) {
+            matched = findInList(project.threads);
+            if (matched) break;
+          }
+        }
+        const fromMatched = normalizeBackend(matched?.backend) || normalizeBackend(matched?.instanceId);
+        if (fromMatched) return fromMatched;
+      }
+      const fromProp = normalizeBackend(conversationBackendRef.current);
+      if (fromProp) return fromProp;
+      const fromTid = normalizeBackend(tid);
+      if (fromTid) return fromTid;
+      return "unknown";
+    };
+    const readAppVersion = (): string => {
+      const s = useSessionStore.getState();
+      return (s.appVersion || s.serverVersion || "").trim();
+    };
+    const reporter = createFrameMetricsReporter({
+      getBackend: readActiveBackend,
+      getVersion: readAppVersion,
+      isReadOnly: () => useSessionStore.getState().readOnly === true,
+    });
+    let prevRightPhase = panelPushController.getSideState("right").phase;
+    const unsubPanel = panelPushController.subscribe(state => {
+      const nextPhase = state.right.phase;
+      if (nextPhase !== prevRightPhase) {
+        prevRightPhase = nextPhase;
+        reporter.notifyPanelTogglePhase(nextPhase);
+      }
+    });
+    let prevSelectedThreadId = useSessionStore.getState().selectedThreadId;
+    const unsubSession = useSessionStore.subscribe(state => {
+      const nextId = state.selectedThreadId;
+      if (nextId !== prevSelectedThreadId) {
+        prevSelectedThreadId = nextId;
+        if (nextId) reporter.notifyThreadSwitched();
+      }
+    });
+    const pacerListenerId = "frame-metrics";
+    const onStreamTick = () => {
+      const activeCount = Math.max(getActiveStreamPacerCount(), streamPacerExternalStore.getTrackedEntryCount());
+      reporter.notifyStreamActivity(activeCount);
+    };
+    // 同时订阅主会话（mainTickListeners）与侧边面板（tickListeners）流式节拍，确保主/侧流式场景都能真实采样上报。
+    registerMainStreamPacerListener(pacerListenerId, onStreamTick);
+    registerStreamPacerListener(pacerListenerId, onStreamTick);
+    return () => {
+      unregisterMainStreamPacerListener(pacerListenerId);
+      unregisterStreamPacerListener(pacerListenerId);
+      unsubSession();
+      unsubPanel();
+      reporter.dispose();
+    };
+  }, [panelPushController]);
 
   const { useMobileBottomNav, useSidebarDrawer } = useWorkspaceResponsiveModes(navigation);
   const isDesktopGrid = !useSidebarDrawer && !useMobileBottomNav;

@@ -373,7 +373,17 @@ export function createComposerScrollController({
     },
     { recheckFollow = true }: { readonly recheckFollow?: boolean } = {},
   ): { readonly expandedNow: boolean } => {
-    if (!enabled || !isNarrowViewport() || !Number.isFinite(delta) || delta === 0 || !canCollapseNow()) {
+    if (!enabled || !isNarrowViewport() || !Number.isFinite(delta) || delta === 0) {
+      return { expandedNow: false };
+    }
+    const liveReveal = getLiveReveal?.() ?? null;
+    const baseReveal = typeof liveReveal === "number" && Number.isFinite(liveReveal) ? Math.max(0, Math.min(1, liveReveal)) : reveal;
+    // 阶段 4（MUST-7）：当收放比例已抵 0/1 边界且无在途展开动画、当前滚动方向继续向同一边界钳位时，
+    // 直接短路返回，避免每帧对长会话 DOM 重复执行 12 项全文档 querySelector、读取 offsetHeight 与无变化 CSS 变量覆写。
+    if (liveReveal === null && ((baseReveal <= 0 && delta < 0) || (baseReveal >= 1 && delta > 0))) {
+      return { expandedNow: false };
+    }
+    if (!canCollapseNow()) {
       return { expandedNow: false };
     }
     if (delta < 0) {
@@ -383,10 +393,7 @@ export function createComposerScrollController({
         return { expandedNow: false };
       }
     }
-    const liveReveal = getLiveReveal?.() ?? null;
-    if (typeof liveReveal === "number" && Number.isFinite(liveReveal)) {
-      reveal = Math.max(0, Math.min(1, liveReveal));
-    }
+    reveal = baseReveal;
     const inputHeight = getInputHeight();
     const distance = Math.max(160, (Number.isFinite(inputHeight) && inputHeight > 0 ? inputHeight : 80) * 2);
     const expandedNow = setReveal(reveal + delta / distance, { recheckFollow, animated: false });

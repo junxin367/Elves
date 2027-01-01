@@ -2597,6 +2597,17 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
       getDesktopLocalInputsBridge: localInputsBridgeMod.getDesktopLocalInputsBridge,
       isImageInputFile: localInputsBridgeMod.isImageInputFile,
       pickDesktopLocalInputs: localInputsBridgeMod.pickDesktopLocalInputs,
+      createScopedAttachmentSignal: sessionSignal => {
+        const ctrl = new AbortController();
+        if (sessionSignal?.aborted) ctrl.abort();
+        const onAbort = () => ctrl.abort();
+        sessionSignal?.addEventListener?.("abort", onAbort, { once: true });
+        return { signal: ctrl.signal, isAuthCurrent: () => !ctrl.signal.aborted, dispose: () => sessionSignal?.removeEventListener?.("abort", onAbort) };
+      },
+      resolveActiveAttachmentSignal: ref => {
+        if (!ref.current || ref.current.signal.aborted) ref.current = new AbortController();
+        return ref.current.signal;
+      },
       getMountedProseMirrorRuntime: pmBridgeMod.getMountedProseMirrorRuntime,
       __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
       __Frag: "Fragment",
@@ -3402,6 +3413,17 @@ test("[LP-0299] 本机 Codex 选择/拖放/截图粘贴/侧边拖放保留大图
       getDesktopLocalInputsBridge: bridgeMod.getDesktopLocalInputsBridge,
       isImageInputFile: bridgeMod.isImageInputFile,
       pickDesktopLocalInputs: bridgeMod.pickDesktopLocalInputs,
+      createScopedAttachmentSignal: sessionSignal => {
+        const ctrl = new AbortController();
+        if (sessionSignal?.aborted) ctrl.abort();
+        const onAbort = () => ctrl.abort();
+        sessionSignal?.addEventListener?.("abort", onAbort, { once: true });
+        return { signal: ctrl.signal, isAuthCurrent: () => !ctrl.signal.aborted, dispose: () => sessionSignal?.removeEventListener?.("abort", onAbort) };
+      },
+      resolveActiveAttachmentSignal: ref => {
+        if (!ref.current || ref.current.signal.aborted) ref.current = new AbortController();
+        return ref.current.signal;
+      },
       getMountedProseMirrorRuntime: pmMod.getMountedProseMirrorRuntime,
       __h: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
       __Frag: "Fragment",

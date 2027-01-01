@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { openIsolatedCdpPage, waitForPageCondition } from "../harness-browser-cdp.mjs";
-import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "../harness-browser-launcher.mjs";
+import { findHeadlessBrowserExecutable, flushPendingBrowserUserDataDirs, launchHeadlessBrowserProcess } from "../harness-browser-launcher.mjs";
 import { startMockHarnessServer } from "../parity/mock-harness-server.mjs";
 import { buildStorageSeedScript } from "../parity/page-determinism.mjs";
 import { compressGapMs, dropThoughts, expandWithRecordedCadence, replaceAnswerText, splitAgyEnd } from "./derive.mjs";
@@ -1014,24 +1014,30 @@ export async function openCodexRemoteApp({ assetRoot, threadId = "th-conv-rich",
   });
 }
 
-/** 解析单检查脚本通用 CLI 参数并执行输出/退出（E16、E25、E26 共用）。 */
+/** 解析单检查脚本通用 CLI 参数并执行输出/退出（E16、E19、E25～E27、E30、E31、E33、fast-scroll-fps 共用）。 */
 export function runSingleCheckScenarioCli(runFn, argv = process.argv.slice(2)) {
   const get = name => {
     const idx = argv.indexOf(`--${name}`);
     return idx >= 0 ? argv[idx + 1] : null;
   };
+  const has = name => argv.includes(`--${name}`);
   const parsed = {
     get,
+    has,
     assets: get("assets") ? path.resolve(get("assets")) : path.join(REPO_ROOT, "assets", "harness"),
     fixtures: get("fixtures") ? path.resolve(get("fixtures")) : DEFAULT_FIXTURES_DIR,
   };
   runFn(parsed)
     .then(async results => {
-      const r = results[0];
-      const statusText = r.status === "passed" ? "通过" : r.status === "unmeasured" ? "没测到" : "不通过";
-      console.log(`${r.id.padEnd(6)} ${r.target.padEnd(24)} ${r.device.padEnd(4)} ${statusText}  ${r.summary}`);
+      const list = Array.isArray(results) ? results : [results];
+      for (const r of list) {
+        const statusText = r.status === "passed" ? "通过" : r.status === "unmeasured" ? "没测到" : "不通过";
+        console.log(`${r.id.padEnd(6)} ${r.target.padEnd(24)} ${r.device.padEnd(4)} ${statusText}  ${r.summary}`);
+      }
       await flushPendingBrowserUserDataDirs({ waitRetry: true });
-      process.exit(r.status === "passed" ? 0 : r.status === "unmeasured" ? 2 : 1);
+      const hasFailed = list.some(r => r.status === "failed");
+      const hasUnmeasured = list.some(r => r.status === "unmeasured");
+      process.exit(hasFailed ? 1 : hasUnmeasured ? 2 : 0);
     })
     .catch(async err => {
       console.error(err?.stack || err);

@@ -1,7 +1,7 @@
 // 桌面本地输入桥接（window.__ELVES_LOCAL_INPUTS__）与浏览器文件/目录拖放、图片魔数/解码转 PNG、缩略图候选纯 TS 模块。
 // 对齐 assets/harness/local-inputs.js 与 assets/harness/attachments.js；安全 SVG/内联图校验与常量复用 engines/markdown/attachments.ts。
 
-import { remoteMediaCandidates, remoteMediaUrl } from "../../../../../assets/harness/channels.js";
+import { abortError, remoteMediaCandidates, remoteMediaUrl } from "../../../../../assets/harness/channels.js";
 import {
   copyLocalInput,
   desktopImagePattern,
@@ -25,9 +25,98 @@ import {
   safeInlineImageSource,
   supportedMimes,
 } from "../../engines/markdown/attachments";
+import type { AsyncConcurrencyGate, ConvertAttachmentImageWorkerOptions } from "../../workers/image/convertImage";
 import type { ComposerAttachmentRef } from "./conversationCoreModel";
 
+const DEFAULT_TRANSCODE_TIMEOUT_MS = 30_000;
+type ImageWorkerConvertModule = typeof import("../../workers/image/convertImage");
+let imageWorkerConvertModulePromise: Promise<ImageWorkerConvertModule> | null = null;
+
+function createLocalConcurrencyGate(limit = 1): AsyncConcurrencyGate {
+  const maxConcurrency = Math.max(1, Math.floor(limit));
+  let active = 0;
+  const waiters: Array<{ readonly grant: () => void }> = [];
+  const pump = () => {
+    while (active < maxConcurrency && waiters.length > 0) {
+      const next = waiters.shift();
+      if (next) {
+        active += 1;
+        next.grant();
+      }
+    }
+  };
+  return {
+    async run<T>(signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+      if (signal?.aborted) throw abortError("图片转换已取消");
+      const release =
+        active < maxConcurrency
+          ? (() => {
+              active += 1;
+              let released = false;
+              return () => {
+                if (released) return;
+                released = true;
+                active = Math.max(0, active - 1);
+                pump();
+              };
+            })()
+          : await new Promise<() => void>((resolve, reject) => {
+              let settled = false;
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                const idx = waiters.indexOf(entry);
+                if (idx >= 0) waiters.splice(idx, 1);
+                reject(abortError("图片转换已取消"));
+              };
+              const entry = {
+                grant: () => {
+                  if (settled) {
+                    active = Math.max(0, active - 1);
+                    pump();
+                    return;
+                  }
+                  settled = true;
+                  signal?.removeEventListener("abort", onAbort);
+                  let released = false;
+                  resolve(() => {
+                    if (released) return;
+                    released = true;
+                    active = Math.max(0, active - 1);
+                    pump();
+                  });
+                },
+              };
+              signal?.addEventListener("abort", onAbort, { once: true });
+              waiters.push(entry);
+            });
+      try {
+        if (signal?.aborted) throw abortError("图片转换已取消");
+        return await task();
+      } finally {
+        release();
+      }
+    },
+    getActiveCount: () => active,
+    getPendingCount: () => waiters.length,
+  };
+}
+
+const mainThreadTranscodeGate: AsyncConcurrencyGate = createLocalConcurrencyGate(1);
+
+function loadImageWorkerConvertModule(): Promise<ImageWorkerConvertModule> {
+  if (!imageWorkerConvertModulePromise) {
+    // 弱网环境下动态加载 Worker 分包瞬态失败时立即清空缓存，允许后续重试，绝不永久锁死转码通道。
+    imageWorkerConvertModulePromise = import("../../workers/image/convertImage").catch(error => {
+      imageWorkerConvertModulePromise = null;
+      throw error;
+    });
+  }
+  return imageWorkerConvertModulePromise;
+}
+
 declare module "../../../../../assets/harness/channels.js" {
+  export function abortError(message?: string): DOMException;
   export function remoteMediaCandidates(path: string): string[];
   export function remoteMediaUrl(path: string): string;
 }
@@ -327,44 +416,140 @@ export async function validateSvgBytes(bytes: Uint8Array, blob: Blob, maxBytes =
   }
 }
 
-export async function convertInputImage(
-  blob: Blob,
-  { enforceInlineLimit = true } = {},
-): Promise<{ readonly blob: Blob; readonly width: number; readonly height: number }> {
-  const decoded = await decodeInputImage(blob);
-  let canvas: HTMLCanvasElement | null = null;
-  try {
-    checkImageDimensions(decoded);
-    canvas = typeof document !== "undefined" ? (document.createElement("canvas") as HTMLCanvasElement) : null;
-    const context = canvas?.getContext("2d");
-    if (!canvas || !context) throw new Error("当前客户端无法转换图片，请转换为 PNG 或 JPEG 后添加");
-    canvas.width = decoded.width;
-    canvas.height = decoded.height;
-    context.drawImage(decoded.image as CanvasImageSource, 0, 0);
-    const output = await new Promise<Blob>((resolve, reject) =>
-      canvas!.toBlob(value => (value ? resolve(value) : reject(new Error("图片转换失败，请转换为 PNG 或 JPEG 后添加"))), "image/png"),
-    );
-    if (!output.size || (enforceInlineLimit && output.size > MAX_INLINE_IMAGE_BYTES)) throw new Error("转换后的图片不能超过 5 MiB");
-    const header = new Uint8Array(await output.slice(0, 16).arrayBuffer());
-    if (detectImageMime(header) !== "image/png") throw new Error("图片转换未生成有效 PNG，未添加附件");
-    return { blob: output, width: decoded.width, height: decoded.height };
-  } finally {
-    decoded.close();
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-  }
+export interface ConvertInputImageOptions {
+  readonly enforceInlineLimit?: boolean;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly scopeKey?: string;
+  readonly workerRuntimeOverride?: ConvertAttachmentImageWorkerOptions["runtime"];
 }
 
-export async function readImageFile(file: unknown): Promise<ReadInlineImageResult> {
+function runWithTranscodeAbortAndTimeout<T>(signal: AbortSignal | undefined, timeoutMs: number, task: () => Promise<T>): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError("图片转换已取消"));
+  }
+  const effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_TRANSCODE_TIMEOUT_MS;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortError("图片转换已取消"));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("图片转换超时，请稍后重试或转换为 PNG 或 JPEG 后添加"));
+    }, effectiveTimeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void task().then(
+      value => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * OPT-031（阶段 4 · 4-3）：非直通图片格式转 PNG。
+ * - 非 SVG 可转码栅格图（BMP / AVIF / ICO / CUR 等）优先走 `image.worker` 离线程限并发 `1` 转码；
+ * - `image/svg+xml`（依赖主线程 `validateSvgBytes` 与 `<img>` 光栅化）及不支持 `OffscreenCanvas` 的环境走主线程限并发 `1` 信号量队列回退，严格遵守 30s 超时与 `AbortSignal` 取消。
+ */
+export async function convertInputImage(
+  blob: Blob,
+  options: ConvertInputImageOptions = {},
+): Promise<{ readonly blob: Blob; readonly width: number; readonly height: number }> {
+  const { enforceInlineLimit = true, signal, timeoutMs = DEFAULT_TRANSCODE_TIMEOUT_MS, scopeKey, workerRuntimeOverride } = options;
+  if (signal?.aborted) throw abortError("图片转换已取消");
+
+  const isSvg = canonicalImageMime(blob.type) === "image/svg+xml";
+  if (!isSvg) {
+    // 仅非 SVG 栅格图按需动态加载 Worker 模块；若分包网络加载瞬态失败，安全回退至本地主线程限并发 1 队列而不影响 SVG 或主线程回退。
+    let imageWorkerModule: ImageWorkerConvertModule | null = null;
+    try {
+      imageWorkerModule = await loadImageWorkerConvertModule();
+    } catch {
+      imageWorkerModule = null;
+    }
+    if (signal?.aborted) throw abortError("图片转换已取消");
+    if (imageWorkerModule) {
+      const workerConverted = await imageWorkerModule.convertAttachmentImageInWorker(blob, {
+        signal,
+        timeoutMs,
+        scopeKey,
+        runtime: workerRuntimeOverride,
+      });
+      if (workerConverted) {
+        if (signal?.aborted) throw abortError("图片转换已取消");
+        if (!workerConverted.blob.size || (enforceInlineLimit && workerConverted.blob.size > MAX_INLINE_IMAGE_BYTES)) {
+          throw new Error("转换后的图片不能超过 5 MiB");
+        }
+        const header = new Uint8Array(await workerConverted.blob.slice(0, 16).arrayBuffer());
+        if (detectImageMime(header) !== "image/png") {
+          throw new Error("图片转换未生成有效 PNG，未添加附件");
+        }
+        return workerConverted;
+      }
+    }
+  }
+
+  return await mainThreadTranscodeGate.run(signal, () =>
+    runWithTranscodeAbortAndTimeout(signal, timeoutMs, async () => {
+      const decoded = await decodeInputImage(blob);
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        if (signal?.aborted) throw abortError("图片转换已取消");
+        checkImageDimensions(decoded);
+        canvas = typeof document !== "undefined" ? (document.createElement("canvas") as HTMLCanvasElement) : null;
+        const context = canvas?.getContext("2d");
+        if (!canvas || !context) throw new Error("当前客户端无法转换图片，请转换为 PNG 或 JPEG 后添加");
+        canvas.width = decoded.width;
+        canvas.height = decoded.height;
+        context.drawImage(decoded.image as CanvasImageSource, 0, 0);
+        const output = await new Promise<Blob>((resolve, reject) =>
+          canvas!.toBlob(value => (value ? resolve(value) : reject(new Error("图片转换失败，请转换为 PNG 或 JPEG 后添加"))), "image/png"),
+        );
+        if (signal?.aborted) throw abortError("图片转换已取消");
+        if (!output.size || (enforceInlineLimit && output.size > MAX_INLINE_IMAGE_BYTES)) throw new Error("转换后的图片不能超过 5 MiB");
+        const header = new Uint8Array(await output.slice(0, 16).arrayBuffer());
+        if (detectImageMime(header) !== "image/png") throw new Error("图片转换未生成有效 PNG，未添加附件");
+        return { blob: output, width: decoded.width, height: decoded.height };
+      } finally {
+        decoded.close();
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      }
+    }),
+  );
+}
+
+export async function readImageFile(file: unknown, options: ConvertInputImageOptions = {}): Promise<ReadInlineImageResult> {
+  if (options.signal?.aborted) throw abortError("图片转换已取消");
   if (!(file instanceof Blob)) throw new Error("请选择图片文件");
   if (file.size <= 0) throw new Error("图片文件为空");
   if (file.size > MAX_INLINE_IMAGE_BYTES) throw new Error("单张图片不能超过 5 MiB");
   const named = file as Blob & { readonly name?: string };
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const headBytes = new Uint8Array(await file.slice(0, 256).arrayBuffer());
+  if (options.signal?.aborted) throw abortError("图片转换已取消");
   const declared = canonicalImageMime(file.type);
-  let mime = detectImageMime(bytes);
+  let mime = detectImageMime(headBytes);
   if (!mime && (declared === "image/svg+xml" || /\.svg$/iu.test(named.name || ""))) mime = "image/svg+xml";
   if (!SUPPORTED_IMAGE_MIMES.has(mime) && !CONVERTIBLE_IMAGE_MIMES.has(mime)) {
     throw new Error("支持 PNG、JPEG、GIF、WebP、BMP、AVIF、SVG、ICO/CUR，请将其他格式转换后添加");
@@ -372,17 +557,25 @@ export async function readImageFile(file: unknown): Promise<ReadInlineImageResul
   if ((SUPPORTED_IMAGE_MIMES.has(declared) || CONVERTIBLE_IMAGE_MIMES.has(declared)) && declared !== mime) {
     throw new Error("图片扩展类型与实际内容不一致");
   }
-  let blob = new Blob([bytes], { type: mime });
+  let blob: Blob;
   let dimensions: { readonly width: number; readonly height: number };
-  if (mime === "image/svg+xml") await validateSvgBytes(bytes, blob, MAX_INLINE_IMAGE_BYTES);
+  if (mime === "image/svg+xml") {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (options.signal?.aborted) throw abortError("图片转换已取消");
+    blob = new Blob([bytes], { type: mime });
+    await validateSvgBytes(bytes, blob, MAX_INLINE_IMAGE_BYTES);
+  } else {
+    blob = file.type === mime ? file : file.slice(0, file.size, mime);
+  }
   if (CONVERTIBLE_IMAGE_MIMES.has(mime)) {
-    const converted = await convertInputImage(blob);
+    const converted = await convertInputImage(blob, options);
     blob = converted.blob;
     mime = "image/png";
     dimensions = { width: converted.width, height: converted.height };
   } else {
     dimensions = await imageDimensions(blob);
   }
+  if (options.signal?.aborted) throw abortError("图片转换已取消");
   return {
     kind: "inline",
     name: attachmentName(named.name, `图片.${mime.split("/")[1]}`),

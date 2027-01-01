@@ -5,11 +5,16 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  armStreamPacerReconnectCatchup,
   clearStreamPacerForThread,
+  disarmStreamPacerReconnectCatchup,
   dropStreamPacerKey,
   flushStreamPacer,
+  hasPreservedStreamPacerCatchup,
   hasStreamPacerListeners,
   installStreamPacer,
+  isStreamPacerReconnectArmed,
+  peekPreservedStreamPacerPrefix,
   registerMainStreamPacerListener,
   registerStreamPacerListener,
   streamPacerRenderState,
@@ -17,6 +22,14 @@ import {
   unregisterMainStreamPacerListener,
   unregisterStreamPacerListener,
 } from "../protocol/conversation/stream-pacer";
+
+export {
+  armStreamPacerReconnectCatchup,
+  disarmStreamPacerReconnectCatchup,
+  hasPreservedStreamPacerCatchup,
+  isStreamPacerReconnectArmed,
+  peekPreservedStreamPacerPrefix,
+};
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -67,8 +80,8 @@ export interface BindHostStreamPacerOptions {
 
 export interface StreamPacerExternalStore {
   readonly publishDisplayedLength: (itemKey: string, length: number, isStreaming: boolean) => boolean;
-  readonly clearThreadPacerEntries: (threadId: string) => number;
-  readonly clearAllPacerEntries: () => number;
+  readonly clearThreadPacerEntries: (threadId: string, options?: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean }) => number;
+  readonly clearAllPacerEntries: (options?: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean }) => number;
   readonly getDisplayedLengthSnapshot: (itemKey: string) => StreamPacerSnapshot;
   readonly subscribeItemPacer: (itemKey: string, listener: StreamPacerListener) => () => void;
   readonly getTrackedKeys: () => readonly string[];
@@ -179,9 +192,15 @@ export function createStreamPacerExternalStore(): StreamPacerExternalStore {
     return true;
   };
 
-  const clearThreadPacerEntries = (threadId: string): number => {
+  const clearThreadPacerEntries = (threadId: string, options?: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean }): number => {
     const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
-    if (!normalizedThreadId || entries.size === 0) return 0;
+    if (!normalizedThreadId) return 0;
+    // 默认彻底清空（换授权/回退/切会话/侧边关闭安全）；仅显式 preserveReconnectCatchup: true 且处于武装态时保留游标。
+    if (options?.preserveReconnectCatchup === true && options?.force !== true && isStreamPacerReconnectArmed(normalizedThreadId)) {
+      return 0;
+    }
+    disarmStreamPacerReconnectCatchup(normalizedThreadId);
+    if (entries.size === 0) return 0;
 
     const removedKeys: string[] = [];
     for (const key of [...entries.keys()]) {
@@ -196,7 +215,23 @@ export function createStreamPacerExternalStore(): StreamPacerExternalStore {
     return removedKeys.length;
   };
 
-  const clearAllPacerEntries = (): number => {
+  const clearAllPacerEntries = (options?: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean }): number => {
+    if (options?.preserveReconnectCatchup === true && options?.force !== true) {
+      if (entries.size === 0) return 0;
+      const removedKeys: string[] = [];
+      for (const key of [...entries.keys()]) {
+        if (!isStreamPacerReconnectArmed(key)) {
+          entries.delete(key);
+          removedKeys.push(key);
+        }
+      }
+      for (const key of removedKeys) {
+        notifyBucket(listenersByKey.get(key));
+      }
+      return removedKeys.length;
+    }
+    // 默认全站彻底清空（含换授权/登出），同步清除协议层重连武装与旧前缀快照，杜绝跨授权泄露。
+    disarmStreamPacerReconnectCatchup("*");
     if (entries.size === 0) return 0;
     const removedKeys = [...entries.keys()];
     entries.clear();
@@ -456,7 +491,8 @@ export function useOnDemandStreamPacedText(
   const trackedRef = useRef<boolean>(false);
   const everDisplayedKeyRef = useRef<string>("");
 
-  const shouldSubscribe = Boolean(activeKey) && active && !immediateFinish && (streaming || tracking);
+  const preservedCatchup = Boolean(activeKey) && !immediateFinish && hasPreservedStreamPacerCatchup(activeKey, fullText);
+  const shouldSubscribe = Boolean(activeKey) && active && !immediateFinish && (streaming || tracking || preservedCatchup);
   const snapshot = useSyncExternalStore(
     useCallback(
       (listener: StreamPacerListener) => {
@@ -509,7 +545,7 @@ export function useOnDemandStreamPacedText(
       setEverDisplayedKey(prev => (prev === activeKey ? prev : activeKey));
     }
 
-    if (!active || (!streaming && (immediateFinish || !trackedRef.current))) {
+    if (!active || (!streaming && !preservedCatchup && (immediateFinish || !trackedRef.current))) {
       resetActiveKeyTracking();
       return;
     }
@@ -551,13 +587,15 @@ export function useOnDemandStreamPacedText(
       return;
     }
 
-    const seedIfNew = shouldSeedStreamPacerOnSync({
-      action,
-      tracked: trackedRef.current,
-      everDisplayedForKey: everDisplayedKeyRef.current === activeKey,
-      currentDisplayedLength,
-    });
-    const paced = syncStreamText(activeKey, fullText, { running: streaming, seedIfNew });
+    const seedIfNew = preservedCatchup
+      ? false
+      : shouldSeedStreamPacerOnSync({
+          action,
+          tracked: trackedRef.current,
+          everDisplayedForKey: everDisplayedKeyRef.current === activeKey,
+          currentDisplayedLength,
+        });
+    const paced = syncStreamText(activeKey, fullText, { running: streaming, seedIfNew, catchup: preservedCatchup });
     if (fullText.length > 0) {
       everDisplayedKeyRef.current = activeKey;
       setEverDisplayedKey(prev => (prev === activeKey ? prev : activeKey));
@@ -576,7 +614,7 @@ export function useOnDemandStreamPacedText(
       seededKeyRef.current = "";
       setTracking(false);
     }
-  }, [active, activeKey, fullText, immediateFinish, seedIfNewOverride, store, streaming]);
+  }, [active, activeKey, fullText, immediateFinish, preservedCatchup, seedIfNewOverride, store, streaming]);
 
   // 8 帧排空结束后由外部 Store 推送 (-1, false) 唤醒组件，顺势关闭追踪态回到零订阅。
   useIsomorphicLayoutEffect(() => {
@@ -590,6 +628,10 @@ export function useOnDemandStreamPacedText(
   // 阶段 1 返工（E16）：会话前台就绪后新到达的流式回复（seedIfNew: false）在首次挂载且尚未进入 pacer 时，
   // 若宿主 pacer 已注册，首渲暂返回空串等待紧接着同步执行的 useLayoutEffect 吐出首帧步长，
   // 避免未分步的首批字整批直出 DOM 而跳过平滑出字与 0.35s 渐显（绘制前同步完成，无闪空）。
+  if (preservedCatchup && shouldSubscribe && snapshot.displayedLength < 0) {
+    const preservedPrefix = peekPreservedStreamPacerPrefix(activeKey, fullText);
+    if (preservedPrefix !== null) return preservedPrefix;
+  }
   const awaitInitialPacedCommit =
     shouldSubscribe &&
     seedIfNewOverride === false &&
@@ -729,11 +771,21 @@ export function bindProtocolStreamPacer(options: Omit<BindHostStreamPacerOptions
   );
 }
 
-/** 同步清理协议层与投影层指定会话的流式平滑条目。 */
-export function clearProtocolStreamPacerForThread(threadId: string, store: StreamPacerExternalStore = streamPacerExternalStore): number {
+/** 同步清理协议层与投影层指定会话的流式平滑条目（默认强制彻底清空；仅显式 `preserveReconnectCatchup: true` 且处于重连武装态时保留前缀基准）。 */
+export function clearProtocolStreamPacerForThread(
+  threadId: string,
+  store: StreamPacerExternalStore = streamPacerExternalStore,
+  options: { readonly force?: boolean; readonly preserveReconnectCatchup?: boolean } = {},
+): number {
   const normalized = typeof threadId === "string" ? threadId.trim() : "";
-  const removedProtocol = normalized ? clearStreamPacerForThread(normalized) : 0;
-  const removedStore = store.clearThreadPacerEntries(normalized);
+  if (!normalized) return 0;
+  if (options?.preserveReconnectCatchup === true && options?.force !== true && isStreamPacerReconnectArmed(normalized)) {
+    armStreamPacerReconnectCatchup(normalized);
+    return 0;
+  }
+  disarmStreamPacerReconnectCatchup(normalized);
+  const removedProtocol = clearStreamPacerForThread(normalized, options);
+  const removedStore = store.clearThreadPacerEntries(normalized, options);
   return Math.max(removedProtocol, removedStore);
 }
 
@@ -762,8 +814,9 @@ export function installWorkspaceStreamPacer(options: InstallWorkspaceStreamPacer
   installStreamPacer();
   const unbindProtocol = bindProtocolStreamPacer({ store });
   const flushAll = () => {
+    disarmStreamPacerReconnectCatchup("*");
     flushStreamPacer();
-    store.clearAllPacerEntries();
+    store.clearAllPacerEntries({ force: true });
   };
 
   let disposed = false;

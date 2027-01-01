@@ -27,6 +27,8 @@ export interface TranscriptFollowGlideUpdateOptions {
   readonly inLayoutMotion?: boolean;
   /** 用户手动点击折叠/展开活动组等非吸收变化时置 true，当帧直出不播放自动收起过渡 */
   readonly skipCollapseTransition?: boolean;
+  /** 本帧由底部收缩缓冲吸收流式减高（如 4-9 P-1 多波次说明收编）时置 true，更新基线但不把缓冲回垫后的尾行上移误播为整表下滑过渡 */
+  readonly skipListGlide?: boolean;
 }
 
 export interface TranscriptFollowGlide {
@@ -61,6 +63,7 @@ interface FrameBaseline {
   readonly collapseOffset: number;
   viewportResized: boolean;
   skipCollapseTransition: boolean;
+  skipListGlide: boolean;
   collapseApplied: { readonly idx: number; readonly startY: number } | null;
 }
 
@@ -353,6 +356,7 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
         collapseOffset,
         viewportResized: false,
         skipCollapseTransition: false,
+        skipListGlide: false,
         collapseApplied: null,
       };
     }
@@ -369,6 +373,9 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
     if (options.skipCollapseTransition) {
       frame.skipCollapseTransition = true;
     }
+    if (options.skipListGlide) {
+      frame.skipListGlide = true;
+    }
 
     const nextRows = snapshotMountedRows(rows, measureRow);
     const nextTail = buildTail(nextRows);
@@ -376,6 +383,13 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
     // 阶段 3 第 5 条：正文区自身变窄/变宽或变矮/变高（输入框换行、排队条、弹审批、开关标签页）当帧直接到位，绝不播放平滑上移。
     if (frame.viewportResized) {
       cancel();
+      current = nextTail;
+      prevRows = nextRows;
+      return;
+    }
+    // 4-9（OPT-049 P-1）：本帧由底部收缩缓冲吸收流式减高时，立即取消同帧写底回调（onFollowScrollWritten）可能抢跑创建的下滑动画并静默刷新基线。
+    if (frame.skipListGlide) {
+      cancelListAnimation();
       current = nextTail;
       prevRows = nextRows;
       return;
@@ -448,7 +462,7 @@ export function createTranscriptFollowGlide(): TranscriptFollowGlide {
     current = nextTail;
     prevRows = nextRows;
 
-    if (!from || up < 0 || distance <= 1 || distance > clientHeight) {
+    if (frame.skipListGlide || !from || up < 0 || distance <= 1 || distance > clientHeight) {
       return;
     }
 

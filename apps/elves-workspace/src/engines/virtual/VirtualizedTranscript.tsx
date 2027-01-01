@@ -37,9 +37,12 @@ import {
   canNestedVerticalScrollConsume,
   createScrollAnchorController,
   createWheelScrollLayerTracker,
+  installTranscriptVisibilityWakeListener,
   type ScrollAnchorController,
   type ScrollAnchorState,
 } from "./scrollAnchor";
+
+export { installTranscriptVisibilityWakeListener };
 import { type TranscriptAnchorExecutor, computeCenteredScrollTopForElement, createTranscriptAnchorExecutor } from "./transcriptAnchorExecutor";
 import { type TranscriptFollowGlide, createTranscriptFollowGlide } from "./transcriptFollowGlide";
 import {
@@ -573,15 +576,25 @@ function captureTranscriptScrollSnapshot<T extends TranscriptRowItem>(
     readonly itemSizeCache: Map<unknown, number>;
     readonly isAtEnd: (threshold?: number) => boolean;
   },
+  cachedItemSizes?: ReadonlyMap<string, number>,
+  scrollTopOverride?: number,
+  atEndOverride?: boolean,
 ): TranscriptScrollSnapshot {
   const state = controller.getState();
-  const currentScrollTop = Math.max(0, el.scrollTop);
+  const currentScrollTop = Math.max(0, typeof scrollTopOverride === "number" ? scrollTopOverride : el.scrollTop);
   const lastSyncedTop = controller.getLastScrollTop?.() ?? null;
   const uncompensatedGrowthOnly = lastSyncedTop !== null && currentScrollTop >= lastSyncedTop - PROGRAMMATIC_SCROLL_ECHO_EPSILON_PX;
   // 对齐 v0.1.3 基线 readingPosition（UIP-0273）并由库自带 isAtEnd() 判定距底：真实上滑离底超过 24px 时记录为非跟底；
   // 若处于贴底态且 scrollTop 并未上移（仅切离前流式吐字或列宽重排尚未经 ResizeObserver 补偿），保持 autoFollow=true 不被误污染。
-  const atEnd = virtualizer.isAtEnd(BOTTOM_SNAP_THRESHOLD_PX + state.shrinkBufferPx);
+  const atEnd = typeof atEndOverride === "boolean" ? atEndOverride : virtualizer.isAtEnd(BOTTOM_SNAP_THRESHOLD_PX + state.shrinkBufferPx);
   const autoFollow = state.autoFollow && (atEnd || uncompensatedGrowthOnly);
+  if (cachedItemSizes) {
+    return {
+      scrollTop: currentScrollTop,
+      autoFollow,
+      ...(cachedItemSizes.size > 0 ? { itemSizes: cachedItemSizes } : {}),
+    };
+  }
   const itemSizes = new Map<string, number>();
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -593,7 +606,7 @@ function captureTranscriptScrollSnapshot<T extends TranscriptRowItem>(
     }
   }
   return {
-    scrollTop: Math.max(0, el.scrollTop),
+    scrollTop: currentScrollTop,
     autoFollow,
     ...(itemSizes.size > 0 ? { itemSizes } : {}),
   };
@@ -729,6 +742,8 @@ function useTranscriptScrollListeners({
   onUserCancelPendingJump,
   scrollFollowToEnd,
   isAtEndWithBuffer,
+  peekPreFlushScrollMetrics,
+  clearPreFlushScrollMetrics,
   pendingUserScrollProbeRef,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
@@ -764,6 +779,8 @@ function useTranscriptScrollListeners({
   readonly onUserCancelPendingJump: () => void;
   readonly scrollFollowToEnd: () => void;
   readonly isAtEndWithBuffer: (thresholdPx?: number) => boolean;
+  readonly peekPreFlushScrollMetrics: () => PreFlushScrollMetrics | null;
+  readonly clearPreFlushScrollMetrics: () => void;
   readonly pendingUserScrollProbeRef: RefObject<() => boolean>;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
@@ -1054,84 +1071,108 @@ function useTranscriptScrollListeners({
     };
 
     const handleScroll = () => {
-      // 按 LP-0149：非切页容器高度缩至 0 时浏览器可能把 scrollTop 归零并触发 scroll，忽略零高度事件防误切 autoFollow 或清零 lastScrollTop。
-      if (el.clientHeight <= 0) return;
-      const maxTopBefore = Math.max(0, el.scrollHeight - el.clientHeight);
-      const clampedTopBefore = Math.max(0, Math.min(maxTopBefore, el.scrollTop));
-      const metrics = {
-        scrollTop: el.scrollTop,
-        scrollHeight: el.scrollHeight,
-        clientHeight: el.clientHeight,
-      };
-      const userInitiated = interactionTracker.isUserInitiatedOnScroll({
-        isTouchActive: isTouchActiveRef.current,
-        touchMovedVertically,
-        touchDir,
-      });
-      const wasFollowingBeforeScroll = controller.getState().autoFollow;
-      // OPT-042 5.3 & 坑点 4：用户位移必须在 controller.onScroll 更新 lastScrollTop 之前计算，
-      // 统一覆盖手指滑动、松手惯性、拖滚动条、键盘翻页与任务清单交接，程序写入与浏览器往回夹均算 0；
-      // 同时遵守阶段 1/3 原则：跟底态下非用户操作导致的排版骤缩（如元素隐藏/重排把 scrollTop 夹到 0）不得误触发编辑框收起，
-      // 否则收起瞬间 isBlockedFromReengage() 变真会令紧随其后的 controller.onScroll 误退跟底。
-      const rawUserDelta = measureUserScrollDelta(el, {
-        ...metrics,
-        lastScrollTop: controller.getLastScrollTop?.() ?? null,
-        programmaticNavActive: controller.isProgrammaticNavigationActive(),
-      });
-      const isNonUserFollowClamp = wasFollowingBeforeScroll && !userInitiated && rawUserDelta < 0;
-      const filteredUserDelta = isNonUserFollowClamp ? 0 : filterTouchReversalDelta(scrollTrack, rawUserDelta);
-      if (filteredUserDelta !== 0) {
-        notifyUserScrollDelta(filteredUserDelta, { ...metrics, source: "scroll" });
-      }
-
-      const result = controller.onScroll({
-        ...metrics,
-        userInitiated,
-        isAtEnd: el.clientWidth > 0 ? thresholdPx => isAtEndWithBuffer(thresholdPx) : undefined,
-      });
-      interactionTracker.settleScrollEvent(result);
-      if (!result.isProgrammatic && pressedScrollTop !== null && el.scrollTop < pressedScrollTop - 1) {
-        userScrolledUpWhilePressed = true;
-        onHoldingFollowPressChange(false);
-      }
-      // 已经恢复跟随（点了“回到底部”、发了消息）就说明上一次向上手势结束了；不清掉的话，之后排版把位置挤小会被当成用户上翻。
-      if (
-        shouldClearUpwardMomentum({
-          isTouchActive: isTouchActiveRef.current,
-          touchDir,
-          clampedTop: clampedTopBefore,
-          scrollingDown: result.scrollingDown,
-          autoFollow: result.state.autoFollow,
-        })
-      ) {
-        touchDir = 0;
-      }
-      if (result.trimmedBufferPx > 0) {
-        applyShrinkBufferCssVar(el, result.state.shrinkBufferPx);
-      }
-      // 阶段 3 第 1 条：仅用户操作能解除跟随；非用户原因导致位置被排版挤小偏离底边时，继续由库自带 scrollToEnd 贴底。
-      if (
-        !result.isProgrammatic &&
-        !userInitiated &&
-        result.state.autoFollow &&
-        !anchorExecutor.isInLayoutMotion() &&
-        !anchorExecutor.isSkipFollowAlignActive() &&
-        result.distanceFromBottom >= 1
-      ) {
-        scrollFollowToEnd();
-      }
-      if (!result.isProgrammatic) {
-        pendingRestoreRef.current = null;
-        anchorExecutor.onUserScrollSettled();
-        if (userInitiated || !result.state.autoFollow) {
-          onUserScrollRef.current?.();
+      runWithFinallyCleanup(clearPreFlushScrollMetrics, () => {
+        // 阶段 4（MUST-7）：优先复用同一次 scroll 事件中 observeElementOffset 在 flushSync(rerender) 脏化 DOM 前已采好的干净几何快照，
+        // 避免新挂载数百 Shiki span 后 handleScroll 立即读 el.clientHeight/scrollHeight 触发强制同步重排。
+        const preFlush = peekPreFlushScrollMetrics();
+        if (!preFlush) {
+          // 按 LP-0149：非切页容器高度缩至 0 时浏览器可能把 scrollTop 归零并触发 scroll，忽略零高度事件防误切 autoFollow 或清零 lastScrollTop。
+          if (el.clientHeight <= 0) return;
         }
-      }
-      const transientProgrammaticFollowGap = result.isProgrammatic && result.state.autoFollow && result.distanceFromBottom > BOTTOM_SNAP_THRESHOLD_PX;
-      if (!transientProgrammaticFollowGap) {
-        latestScrollCallbacksRef.current.onAfterScroll(el);
-      }
-      latestScrollCallbacksRef.current.maybeTriggerTopLoadOlder(el, result.isProgrammatic, result.scrollingUp);
+        const clientHeight = preFlush ? preFlush.clientHeight : el.clientHeight;
+        const clientWidth = preFlush ? preFlush.clientWidth : el.clientWidth;
+        const scrollHeight = preFlush ? preFlush.scrollHeight : el.scrollHeight;
+        const scrollTop = preFlush ? preFlush.scrollTop : el.scrollTop;
+        const maxTopBefore = Math.max(0, scrollHeight - clientHeight);
+        const clampedTopBefore = Math.max(0, Math.min(maxTopBefore, scrollTop));
+        const metrics = {
+          scrollTop,
+          scrollHeight,
+          clientHeight,
+        };
+        const userInitiated = interactionTracker.isUserInitiatedOnScroll({
+          isTouchActive: isTouchActiveRef.current,
+          touchMovedVertically,
+          touchDir,
+        });
+        const wasFollowingBeforeScroll = controller.getState().autoFollow;
+        // OPT-042 5.3 & 坑点 4：用户位移必须在 controller.onScroll 更新 lastScrollTop 之前计算，
+        // 统一覆盖手指滑动、松手惯性、拖滚动条、键盘翻页与任务清单交接，程序写入与浏览器往回夹均算 0；
+        // 同时遵守阶段 1/3 原则：跟底态下非用户操作导致的排版骤缩（如元素隐藏/重排把 scrollTop 夹到 0）不得误触发编辑框收起，
+        // 否则收起瞬间 isBlockedFromReengage() 变真会令紧随其后的 controller.onScroll 误退跟底。
+        const rawUserDelta = measureUserScrollDelta(el, {
+          ...metrics,
+          lastScrollTop: controller.getLastScrollTop?.() ?? null,
+          programmaticNavActive: controller.isProgrammaticNavigationActive(),
+        });
+        const isNonUserFollowClamp = wasFollowingBeforeScroll && !userInitiated && rawUserDelta < 0;
+        const filteredUserDelta = isNonUserFollowClamp ? 0 : filterTouchReversalDelta(scrollTrack, rawUserDelta);
+        if (filteredUserDelta !== 0) {
+          notifyUserScrollDelta(filteredUserDelta, { ...metrics, source: "scroll" });
+        }
+
+        // 读取 notifyUserScrollDelta 之后的实时 autoFollow 状态（防止手机端展开复核已切回跟底），
+        // 仅在同帧未 flushSync 或 flushSync 未改总高、未触及尾行且远离底边时零重排复用 preFlush.maxScrollOffset；
+        // 否则回退实时 isAtEndWithBuffer，杜绝长尾行挂载误吸回或矮尾行漏贴底。
+        const followingAfterDelta = controller.getState().autoFollow;
+        const result = controller.onScroll({
+          ...metrics,
+          userInitiated,
+          isAtEnd:
+            clientWidth > 0
+              ? thresholdPx => {
+                  const shrinkBufferPx = controller.getState().shrinkBufferPx;
+                  const resolvedThreshold = thresholdPx ?? BOTTOM_SNAP_THRESHOLD_PX;
+                  return canReusePreFlushAtEndMetrics(preFlush, followingAfterDelta, shrinkBufferPx, resolvedThreshold)
+                    ? Math.max(0, preFlush.maxScrollOffset - preFlush.scrollTop) <= resolvedThreshold + shrinkBufferPx
+                    : isAtEndWithBuffer(thresholdPx);
+                }
+              : undefined,
+        });
+        interactionTracker.settleScrollEvent(result);
+        if (!result.isProgrammatic && pressedScrollTop !== null && scrollTop < pressedScrollTop - 1) {
+          userScrolledUpWhilePressed = true;
+          onHoldingFollowPressChange(false);
+        }
+        // 已经恢复跟随（点了“回到底部”、发了消息）就说明上一次向上手势结束了；不清掉的话，之后排版把位置挤小会被当成用户上翻。
+        if (
+          shouldClearUpwardMomentum({
+            isTouchActive: isTouchActiveRef.current,
+            touchDir,
+            clampedTop: clampedTopBefore,
+            scrollingDown: result.scrollingDown,
+            autoFollow: result.state.autoFollow,
+          })
+        ) {
+          touchDir = 0;
+        }
+        if (result.trimmedBufferPx > 0) {
+          applyShrinkBufferCssVar(el, result.state.shrinkBufferPx);
+        }
+        // 阶段 3 第 1 条：仅用户操作能解除跟随；非用户原因导致位置被排版挤小偏离底边时，继续由库自带 scrollToEnd 贴底。
+        if (
+          !result.isProgrammatic &&
+          !userInitiated &&
+          result.state.autoFollow &&
+          !anchorExecutor.isInLayoutMotion() &&
+          !anchorExecutor.isSkipFollowAlignActive() &&
+          result.distanceFromBottom >= 1
+        ) {
+          scrollFollowToEnd();
+        }
+        if (!result.isProgrammatic) {
+          pendingRestoreRef.current = null;
+          anchorExecutor.onUserScrollSettled(preFlush ?? undefined);
+          if (userInitiated || !result.state.autoFollow) {
+            onUserScrollRef.current?.();
+          }
+        }
+        const transientProgrammaticFollowGap = result.isProgrammatic && result.state.autoFollow && result.distanceFromBottom > BOTTOM_SNAP_THRESHOLD_PX;
+        if (!transientProgrammaticFollowGap) {
+          latestScrollCallbacksRef.current.onAfterScroll(el);
+        }
+        latestScrollCallbacksRef.current.maybeTriggerTopLoadOlder(el, result.isProgrammatic, result.scrollingUp);
+      });
     };
 
     const handleScrollEnd = () => {
@@ -1165,10 +1206,13 @@ function useTranscriptScrollListeners({
       el.removeEventListener("pointerdown", handlePointerDown);
       el.removeEventListener("scroll", handleScroll);
       el.removeEventListener("scrollend", handleScrollEnd);
+      clearPreFlushScrollMetrics();
     };
   }, [
     anchorExecutor,
     controller,
+    peekPreFlushScrollMetrics,
+    clearPreFlushScrollMetrics,
     followGlide,
     isAtEndWithBuffer,
     isBlockedRef,
@@ -1224,12 +1268,47 @@ interface TranscriptVirtualizerSnapshot {
   readonly virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
 }
 
+interface PreFlushScrollMetrics {
+  readonly scrollTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly clientWidth: number;
+  readonly maxScrollOffset: number;
+  didFlushScrollRender: boolean;
+  scrollHeightChanged: boolean;
+  touchedTailRow: boolean;
+}
+
+const PRE_FLUSH_AT_END_SAFE_MARGIN_PX = 240;
+
+function canReusePreFlushAtEndMetrics(
+  preFlush: PreFlushScrollMetrics | null,
+  autoFollow: boolean,
+  shrinkBufferPx: number,
+  thresholdPx: number = BOTTOM_SNAP_THRESHOLD_PX,
+): preFlush is PreFlushScrollMetrics {
+  if (!preFlush || autoFollow) return false;
+  if (!preFlush.didFlushScrollRender) return true;
+  if (preFlush.scrollHeightChanged || preFlush.touchedTailRow) return false;
+  return preFlush.maxScrollOffset - preFlush.scrollTop > thresholdPx + shrinkBufferPx + PRE_FLUSH_AT_END_SAFE_MARGIN_PX;
+}
+
+/** 非 Hook 工具封装：确保 handleScroll 内回调抛错时仍必清 preFlushScrollMetrics，且不触发 React Compiler 对 Hook 内 try/finally 的 bailout。 */
+function runWithFinallyCleanup(cleanup: () => void, fn: () => void): void {
+  try {
+    fn();
+  } finally {
+    cleanup();
+  }
+}
+
 class TranscriptVirtualizerDriver {
   readonly instance: Virtualizer<HTMLDivElement, HTMLDivElement>;
   readonly follow: TranscriptFollowController;
   private measuringFromRef = false;
   private notifyingFromScrollOffset = false;
   private awaitingInitialBottomAnchor = false;
+  preFlushScrollMetrics: PreFlushScrollMetrics | null = null;
   private liveMeasuredSessionKey: string | null;
   readonly liveMeasuredById = new Map<string, number>();
   readonly liveMeasuredBySlot = new Map<string, number>();
@@ -1296,11 +1375,48 @@ class TranscriptVirtualizerDriver {
       observeElementOffset: (instance, cb) =>
         observeElementOffset(instance, (offset, isScrolling) => {
           const el = instance.scrollElement;
-          if (!this.active || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+          if (!this.active || !el || el.clientWidth <= 0 || el.clientHeight <= 0) {
+            this.preFlushScrollMetrics = null;
+            return;
+          }
+          // 阶段 4（MUST-7）：仅在 scroll 事件（isScrolling=true）且 cb -> flushSync(rerender) 脏化 DOM 前采样本帧干净滚动几何，
+          // 供同一 scroll 事件紧随其后的 handleScroll 在 finally 清空前零重排复用；并对比前后 totalSize 与未缓存行首测标记 scrollHeightChanged。
+          const totalSizeBefore = instance.getTotalSize();
+          if (isScrolling) {
+            const clientHeight = el.clientHeight;
+            const scrollHeight = el.scrollHeight;
+            this.preFlushScrollMetrics = {
+              scrollTop: el.scrollTop,
+              scrollHeight,
+              clientHeight,
+              clientWidth: el.clientWidth,
+              maxScrollOffset: Math.max(0, scrollHeight - clientHeight),
+              didFlushScrollRender: false,
+              scrollHeightChanged: false,
+              touchedTailRow: false,
+            };
+          } else {
+            this.preFlushScrollMetrics = null;
+          }
           if (offset > 0) this.awaitingInitialBottomAnchor = false;
           this.notifyingFromScrollOffset = true;
           try {
             cb(offset, isScrolling);
+            if (this.preFlushScrollMetrics) {
+              if (Math.abs(instance.getTotalSize() - totalSizeBefore) >= 0.5) {
+                this.preFlushScrollMetrics.scrollHeightChanged = true;
+              }
+              if (this.preFlushScrollMetrics.didFlushScrollRender) {
+                const vItems = instance.getVirtualItems();
+                const lastIdx = vItems.length > 0 ? vItems[vItems.length - 1]!.index : -1;
+                if (lastIdx >= instance.options.count - 1) {
+                  this.preFlushScrollMetrics.touchedTailRow = true;
+                }
+              }
+            }
+          } catch (error) {
+            this.preFlushScrollMetrics = null;
+            throw error;
           } finally {
             this.notifyingFromScrollOffset = false;
           }
@@ -1309,6 +1425,9 @@ class TranscriptVirtualizerDriver {
         // 正常文档流下仅在滚动事件同步换页时使用 flushSync 防止闪白；
         // ResizeObserver（anchorTo:"end" 的 resizeItem）回调内禁止 flushSync，否则会把待处理的下一段流式文本提前在写完 scrollTop 后同帧刷入 DOM 造成 1 帧错位。
         if (sync && this.notifyingFromScrollOffset && !this.measuringFromRef) {
+          if (this.preFlushScrollMetrics) {
+            this.preFlushScrollMetrics.didFlushScrollRender = true;
+          }
           flushSync(rerender);
         } else {
           rerender();
@@ -1405,6 +1524,11 @@ function measureTranscriptVirtualRowElement<T extends TranscriptRowItem>(
   if (!entry && scopedKey) {
     const knownMeasured = lookupVirtualizerMeasuredSize(driverToken, scopedKey, slotKey);
     if (knownMeasured !== null) return knownMeasured;
+    // ref 同步首测未命中已知尺寸缓存时标记本帧总高可能改变，促使 handleScroll 回退实时 isAtEndWithBuffer。
+    const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+    if (driver?.preFlushScrollMetrics) {
+      driver.preFlushScrollMetrics.scrollHeightChanged = true;
+    }
   }
   const measured = entry?.borderBoxSize?.[0]?.blockSize ?? (typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect().height : 0);
   if (measured <= 0 && typeof cachedSize === "number" && cachedSize > 0) {
@@ -1679,6 +1803,12 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     [driverToken],
   );
 
+  const peekPreFlushScrollMetrics = useCallback(() => VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken)?.preFlushScrollMetrics ?? null, [driverToken]);
+  const clearPreFlushScrollMetrics = useCallback(() => {
+    const driver = VIRTUALIZER_DRIVERS_BY_TOKEN.get(driverToken);
+    if (driver) driver.preFlushScrollMetrics = null;
+  }, [driverToken]);
+
   const handleMeasureVirtualRow = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
@@ -1709,6 +1839,8 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     pauseFollowForLayoutMotion,
     resumeFollowAfterLayoutMotion,
     isAtEndWithBuffer,
+    peekPreFlushScrollMetrics,
+    clearPreFlushScrollMetrics,
   };
 }
 
@@ -2035,6 +2167,7 @@ function createTranscriptCoreEngines(
         reducedMotion: isReducedMotionNow(),
         inLayoutMotion: info.inLayoutMotion,
         skipCollapseTransition: info.isManualNonAbsorb,
+        skipListGlide: info.absorbedShrink === true,
       });
     },
     onCancelFollowGlide: shouldReset => {
@@ -2194,6 +2327,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     pauseFollowForLayoutMotion,
     resumeFollowAfterLayoutMotion,
     isAtEndWithBuffer,
+    peekPreFlushScrollMetrics,
+    clearPreFlushScrollMetrics,
   } = useTranscriptVirtualizer({
     active,
     items,
@@ -2311,6 +2446,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     runtimeItemsRef,
     scopedItemKeysRef: latestScopedItemKeysRef,
     onSelectionPinChange: handleSelectionPinChange,
+    scrollFollowToEnd,
   });
 
   // 订阅纯状态机变更（使用 useLayoutEffect 确保早于下方会话切回恢复钩子与 dock reconciler 注册，防止首帧 restore 触发的 showJumpToBottom 更新被订阅前丢失）
@@ -2391,15 +2527,21 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   });
 
   const persistCurrentSnapshot = useCallback(
-    (targetSessionKey: string | null, el: HTMLElement | null) => {
+    (
+      targetSessionKey: string | null,
+      el: HTMLElement | null,
+      options?: { readonly lightweightScroll?: boolean; readonly scrollTop?: number; readonly clientHeight?: number; readonly atEnd?: boolean },
+    ) => {
       const storageKey = normalizeTranscriptScrollSnapshotKey(targetSessionKey);
+      const lightweightScroll = options?.lightweightScroll === true;
+      const effectiveClientHeight = typeof options?.clientHeight === "number" ? options.clientHeight : (el?.clientHeight ?? 0);
       if (
         !targetSessionKey ||
         !storageKey ||
         !el ||
         !el.isConnected ||
-        (typeof el.closest === "function" && el.closest("[hidden]") !== null) ||
-        el.clientHeight <= 0 ||
+        effectiveClientHeight <= 0 ||
+        (!lightweightScroll && typeof el.closest === "function" && el.closest("[hidden]") !== null) ||
         pendingRestoreRef.current ||
         !didInitialPositionRef.current
       ) {
@@ -2407,7 +2549,18 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
       }
       const ctx = latestSnapshotCtxRef.current;
       if (ctx.items.length === 0) return;
-      const snapshot = captureTranscriptScrollSnapshot(el, controller, ctx.items, ctx.scopedItemKeys, ctx.virtualizer);
+      const existingSizes = lightweightScroll ? ctx.scrollSnapshotStore.get(storageKey)?.itemSizes : undefined;
+      const reuseSizes = lightweightScroll && existingSizes && existingSizes.size >= ctx.virtualizer.itemSizeCache.size ? existingSizes : undefined;
+      const snapshot = captureTranscriptScrollSnapshot(
+        el,
+        controller,
+        ctx.items,
+        ctx.scopedItemKeys,
+        ctx.virtualizer,
+        reuseSizes,
+        options?.scrollTop,
+        options?.atEnd,
+      );
       ctx.scrollSnapshotStore.set(storageKey, snapshot);
       onScrollSnapshotChangeRef.current?.(targetSessionKey, snapshot);
     },
@@ -2454,10 +2607,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const restorePendingFollowHoldBeforeDeactivateRef = useRef<() => void>(() => {});
   const persistSnapshotBeforeDeactivate = useCallback(
     (targetSessionKey: string | null, el: HTMLElement | null) => {
+      clearPreFlushScrollMetrics();
       restorePendingFollowHoldBeforeDeactivateRef.current?.();
       persistCurrentSnapshot(targetSessionKey, el);
     },
-    [persistCurrentSnapshot],
+    [clearPreFlushScrollMetrics, persistCurrentSnapshot],
   );
   const clearReactivatedRestore = useCallback(() => {
     reactivatedRestorePendingRef.current = false;
@@ -2518,9 +2672,19 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const handleAfterScroll = useCallback(
     (el: HTMLElement) => {
       if (!activeRef.current) return;
-      persistCurrentSnapshot(latestSnapshotCtxRef.current.sessionKey, el);
+      const preFlush = peekPreFlushScrollMetrics();
+      const state = controller.getState();
+      const atEnd = canReusePreFlushAtEndMetrics(preFlush, state.autoFollow, state.shrinkBufferPx)
+        ? Math.max(0, preFlush.maxScrollOffset - preFlush.scrollTop) <= BOTTOM_SNAP_THRESHOLD_PX + state.shrinkBufferPx
+        : undefined;
+      persistCurrentSnapshot(latestSnapshotCtxRef.current.sessionKey, el, {
+        lightweightScroll: true,
+        scrollTop: preFlush?.scrollTop,
+        clientHeight: preFlush?.clientHeight,
+        atEnd,
+      });
     },
-    [persistCurrentSnapshot],
+    [controller, peekPreFlushScrollMetrics, persistCurrentSnapshot],
   );
 
   const [holdingFollowPress, setHoldingFollowPress] = useState(false);
@@ -2544,6 +2708,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     onUserCancelPendingJump: handleUserCancelPendingJump,
     scrollFollowToEnd,
     isAtEndWithBuffer,
+    peekPreFlushScrollMetrics,
+    clearPreFlushScrollMetrics,
     pendingUserScrollProbeRef,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
@@ -3011,9 +3177,20 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
   readonly runtimeItemsRef: RefObject<readonly T[]>;
   readonly scopedItemKeysRef: RefObject<readonly string[]>;
   readonly onSelectionPinChange: (next: SelectionPinnedIndexRange | null) => void;
+  readonly scrollFollowToEnd: () => void;
 }): void {
-  const { active, scrollContainerRef, scrollAnchorRef, controller, anchorExecutor, itemsLength, runtimeItemsRef, scopedItemKeysRef, onSelectionPinChange } =
-    params;
+  const {
+    active,
+    scrollContainerRef,
+    scrollAnchorRef,
+    controller,
+    anchorExecutor,
+    itemsLength,
+    runtimeItemsRef,
+    scopedItemKeysRef,
+    onSelectionPinChange,
+    scrollFollowToEnd,
+  } = params;
 
   useLayoutEffect(() => registerTranscriptScrollAnchorController(scrollContainerRef.current, controller), [controller, scrollContainerRef]);
 
@@ -3041,6 +3218,18 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
       () => scopedItemKeysRef.current,
     );
   }, [active, onSelectionPinChange, runtimeItemsRef, scopedItemKeysRef, scrollContainerRef]);
+
+  // 4-9（OPT-049 P-2）：仅激活保活槽监听 document visibilitychange，从后台唤醒且处于 autoFollow 时同帧重贴底并同步回底圆钮。
+  useEffect(() => {
+    if (!active || typeof document === "undefined") return;
+    return installTranscriptVisibilityWakeListener(
+      document,
+      () => active,
+      () => scrollContainerRef.current,
+      controller,
+      scrollFollowToEnd,
+    );
+  }, [active, controller, scrollContainerRef, scrollFollowToEnd]);
 }
 
 function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {

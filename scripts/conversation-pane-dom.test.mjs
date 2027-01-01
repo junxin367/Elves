@@ -4518,46 +4518,152 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await setViewport(1280, 860, false);
     });
 
-    /* ==================== 2. Antigravity Fork 排除、Codex Fork 与 AGY-011 子智能体 20 图形 ==================== */
-    await t.test("2. Antigravity 明确排除 Fork、Codex 主面板启用 Fork、AGY-011 子智能体 20 套独立几何图形与禁嵌套", async () => {
-      // 当前后端为 antigravity：验证已完成助手消息不存在 Fork 菜单入口
-      const agyForkCheck = await cdp.eval(`(() => {
+    /* ==================== 2. Antigravity Fork 排除、Codex Fork、UI-044 message-hover-actions 单层合并与 AGY-011 子智能体 20 图形 ==================== */
+    await t.test(
+      "2. Antigravity 明确排除 Fork、Codex 主面板启用 Fork、UI-044 message-hover-actions 单层合并与 AGY-011 子智能体 20 套独立几何图形与禁嵌套",
+      async () => {
+        // 当前后端为 antigravity：验证已完成助手消息不存在 Fork 菜单入口，但存在时间戳时仍由单层 [data-role="message-hover-actions"] 包裹
+        const agyForkCheck = await cdp.eval(`(() => {
         const doneMsg = document.querySelector('[data-message-id="a-done"]');
+        const hoverWraps = doneMsg.querySelectorAll('[data-role="message-hover-actions"]');
+        const hoverWrap = hoverWraps[0] || null;
         const moreBtn = doneMsg.querySelector('[data-role="message-more-button"]');
-        return { hasMoreBtn: Boolean(moreBtn) };
+        const timeEl = doneMsg.querySelector('time.message-time');
+        return {
+          hasMoreBtn: Boolean(moreBtn),
+          hoverWrapCount: hoverWraps.length,
+          wrapsTimeOnly: Boolean(hoverWrap && timeEl && hoverWrap.contains(timeEl)),
+          timeClassName: timeEl ? timeEl.className : "",
+        };
       })()`);
-      assert.equal(agyForkCheck.hasMoreBtn, false, "Antigravity 会话必须彻底排除 Fork 菜单入口");
+        assert.equal(agyForkCheck.hasMoreBtn, false, "Antigravity 会话必须彻底排除 Fork 菜单入口");
+        assert.equal(agyForkCheck.hoverWrapCount, 1, "UI-044：助手回复仅含时间戳时也必须渲染单一 [data-role=message-hover-actions] 容器");
+        assert.equal(agyForkCheck.wrapsTimeOnly, true, "UI-044：单层 [data-role=message-hover-actions] 必须包裹 time.message-time");
+        assert.equal(
+          agyForkCheck.timeClassName.includes("transition-[opacity]") || agyForkCheck.timeClassName.includes("opacity-0"),
+          false,
+          "UI-044：内层 time.message-time 不得再携带 transition-[opacity] 或 opacity-0 悬停类",
+        );
 
-      // 切到 Codex 后端：验证已完成助手消息有 Fork 入口，流式消息无 Fork 入口，点击后触发 onForkTurn
-      await cdp.eval(`window.__sceneMain.setBackend("codex")`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]'))`, { timeoutMs: 3000 });
-      const codexCheck = await cdp.eval(`(() => {
+        // 切到 Codex 后端：验证已完成助手消息单层 [data-role="message-hover-actions"] 同时包裹 [data-role="message-more-button"] 与 time.message-time
+        await cdp.eval(`window.__sceneMain.setBackend("codex")`);
+        await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]'))`, { timeoutMs: 3000 });
+        const hoverLayerAudit = await cdp.eval(`(() => {
         const doneMsg = document.querySelector('[data-message-id="a-done"]');
         const streamMsg = document.querySelector('[data-message-id="a-streaming"]');
+        const hoverWraps = doneMsg.querySelectorAll('[data-role="message-hover-actions"]');
+        const hoverWrap = hoverWraps[0] || null;
         const moreBtn = doneMsg.querySelector('[data-role="message-more-button"]');
-        moreBtn.click();
+        const timeEl = doneMsg.querySelector('time.message-time');
         return {
           doneHasMore: Boolean(moreBtn),
           streamHasMore: Boolean(streamMsg.querySelector('[data-role="message-more-button"]')),
+          hoverWrapCount: hoverWraps.length,
+          wrapsMore: Boolean(hoverWrap && moreBtn && hoverWrap.contains(moreBtn)),
+          wrapsTime: Boolean(hoverWrap && timeEl && hoverWrap.contains(timeEl)),
+          outerClass: hoverWrap ? hoverWrap.className : "",
+          moreClass: moreBtn ? moreBtn.className : "",
+          timeClass: timeEl ? timeEl.className : "",
+          moreAriaLabel: moreBtn ? moreBtn.getAttribute("aria-label") : null,
         };
       })()`);
-      assert.equal(codexCheck.doneHasMore, true, "Codex 主面板已完成助手回复应显示更多操作菜单");
-      assert.equal(codexCheck.streamHasMore, false, "流式输出中的助手回复不得提供 Fork");
-      await waitForPageCondition(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.includes("分支到新聊天"))`, {
-        timeoutMs: 3000,
-      });
-      const forkMenuWidth = await cdp.eval(`(() => {
+        assert.equal(hoverLayerAudit.doneHasMore, true, "Codex 主面板已完成助手回复应显示更多操作菜单");
+        assert.equal(hoverLayerAudit.streamHasMore, false, "流式输出中的助手回复不得提供 Fork");
+        assert.equal(hoverLayerAudit.hoverWrapCount, 1, "UI-044：助手回复必须渲染单一 [data-role=message-hover-actions] 容器");
+        assert.equal(
+          hoverLayerAudit.wrapsMore && hoverLayerAudit.wrapsTime,
+          true,
+          "UI-044：单层容器必须同时包裹 [data-role=message-more-button] 与 time.message-time",
+        );
+        assert.equal(hoverLayerAudit.moreAriaLabel, "更多操作", "更多按钮须保留 aria-label=更多操作");
+        assert.equal(
+          hoverLayerAudit.outerClass.includes("transition-[opacity]"),
+          true,
+          "UI-044：外层 [data-role=message-hover-actions] 必须持有 transition-[opacity]",
+        );
+        assert.equal(
+          hoverLayerAudit.outerClass.includes("opacity-0") &&
+            hoverLayerAudit.outerClass.includes("has-[:focus-visible]:opacity-100") &&
+            hoverLayerAudit.outerClass.includes("surface-desktop:group-hover/msg:opacity-100") &&
+            hoverLayerAudit.outerClass.includes("surface-mobile:opacity-100"),
+          true,
+          `UI-044：外层容器必须包含单源悬停、has-[:focus-visible]:opacity-100 与 surface-mobile:opacity-100 类，实际=${hoverLayerAudit.outerClass}`,
+        );
+        assert.equal(
+          hoverLayerAudit.moreClass.includes("transition-[opacity]") || hoverLayerAudit.moreClass.includes("opacity-0"),
+          false,
+          `UI-044：内层 [data-role=message-more-button] 不得再带 transition-[opacity] 或 opacity-0，实际=${hoverLayerAudit.moreClass}`,
+        );
+        assert.equal(
+          hoverLayerAudit.timeClass.includes("transition-[opacity]") || hoverLayerAudit.timeClass.includes("opacity-0"),
+          false,
+          `UI-044：内层 time.message-time 不得再带 transition-[opacity] 或 opacity-0，实际=${hoverLayerAudit.timeClass}`,
+        );
+
+        // 验证键盘 :focus-visible 聚焦内层按钮与 surface-mobile 下外层容器均保持可见
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+        await cdp.eval(`document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]')?.focus()`);
+        await waitForPageCondition(
+          cdp,
+          `(() => {
+          const wrap = document.querySelector('[data-message-id="a-done"] [data-role="message-hover-actions"]');
+          const btn = document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]');
+          return Boolean(wrap && btn && btn.matches(':focus-visible') && parseFloat(getComputedStyle(wrap).opacity) >= 0.95);
+        })()`,
+          { timeoutMs: 2000 },
+        );
+        await cdp.eval(`(() => {
+        const btn = document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]');
+        btn?.blur();
+      })()`);
+        const prevSurface = await cdp.eval(`(() => {
+        const prev = document.documentElement.dataset.uiSurface ?? "";
+        document.documentElement.dataset.uiSurface = "mobile";
+        return prev;
+      })()`);
+        try {
+          await waitForPageCondition(
+            cdp,
+            `parseFloat(getComputedStyle(document.querySelector('[data-message-id="a-done"] [data-role="message-hover-actions"]')).opacity) >= 0.95`,
+            { timeoutMs: 2000 },
+          );
+        } finally {
+          await cdp.eval(`(() => {
+          if (${JSON.stringify(prevSurface)}) document.documentElement.dataset.uiSurface = ${JSON.stringify(prevSurface)};
+          else delete document.documentElement.dataset.uiSurface;
+        })()`);
+        }
+
+        // 点击展开菜单（menuOpen === true）：外层容器切换 opacity-100 保持常显，弹层宽度保持 180px
+        await cdp.eval(`document.querySelector('[data-message-id="a-done"] [data-role="message-more-button"]').click()`);
+        await waitForPageCondition(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.includes("分支到新聊天"))`, {
+          timeoutMs: 3000,
+        });
+        await waitForPageCondition(
+          cdp,
+          `(() => { const w = document.querySelector('[data-message-id="a-done"] [data-role="message-hover-actions"]'); return Boolean(w && parseFloat(getComputedStyle(w).opacity) >= 0.99); })()`,
+          { timeoutMs: 1000 },
+        );
+        const openMenuCheck = await cdp.eval(`(() => {
+        const wrap = document.querySelector('[data-message-id="a-done"] [data-role="message-hover-actions"]');
         const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes("分支到新聊天"));
         const popup = item?.closest('.elves-menu-popup');
-        return popup ? Math.round(popup.getBoundingClientRect().width) : 0;
+        return {
+          menuWidth: popup ? Math.round(popup.getBoundingClientRect().width) : 0,
+          wrapHasOpacity100: Boolean(wrap && wrap.className.includes('opacity-100') && !wrap.className.includes('opacity-0')),
+          wrapOpacity: wrap ? parseFloat(getComputedStyle(wrap).opacity) : 0,
+        };
       })()`);
-      assert.equal(forkMenuWidth, 180, "「分支到新聊天」弹层菜单外框宽度应为 180px");
-      await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes("分支到新聊天")).click()`);
-      const forkLog = await cdp.eval(`window.__sceneMain.getForkLog()`);
-      assert.deepEqual(forkLog, ["turn-1"], "点击「分支到新聊天」必须精准触发 onForkTurn");
+        assert.equal(openMenuCheck.menuWidth, 180, "「分支到新聊天」弹层菜单外框宽度应为 180px");
+        assert.equal(openMenuCheck.wrapHasOpacity100, true, "UI-044：菜单展开（menuOpen=true）时外层 [data-role=message-hover-actions] 必须切换为 opacity-100");
+        assert.ok(openMenuCheck.wrapOpacity >= 0.95, `菜单展开时外层容器计算透明度应可见，实测 ${openMenuCheck.wrapOpacity}`);
+        await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes("分支到新聊天")).click()`);
+        const forkLog = await cdp.eval(`window.__sceneMain.getForkLog()`);
+        assert.deepEqual(forkLog, ["turn-1"], "点击「分支到新聊天」必须精准触发 onForkTurn");
 
-      // AGY-011 子智能体卡片 20 套独立 SVG 几何图形、运行态自旋无波纹、主面板可点击、侧边禁嵌套、无原生 title
-      const subagentCheck = await cdp.eval(`(() => {
+        // AGY-011 子智能体卡片 20 套独立 SVG 几何图形、运行态自旋无波纹、主面板可点击、侧边禁嵌套、无原生 title
+        const subagentCheck = await cdp.eval(`(() => {
         const cards = Array.from(document.querySelectorAll('#subagents-gallery [data-role="subagent-card"]'));
         const mainCards = cards.slice(0, 20);
         const sideCard = cards[20];
@@ -4579,16 +4685,17 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           sideDisabled: sideCard.disabled,
         };
       })()`);
-      assert.equal(subagentCheck.totalMain, 20);
-      assert.equal(subagentCheck.uniqueSvgCount, 20, "子智能体卡片必须具备 20 套互不相同的几何图形 SVG");
-      assert.equal(subagentCheck.anyNativeTitle, false, "子智能体卡片不得挂载冗余原生 title 属性");
-      assert.equal(subagentCheck.runningHasSpin, true, "运行中子智能体几何图形应保留自旋动效");
-      assert.equal(subagentCheck.runningHasPulseRing, false, "运行中子智能体不得保留旧脉冲外扩圆环");
-      assert.equal(subagentCheck.sideDisabled, true, "非主面板子智能体卡片应禁用点击防止嵌套打开");
-      await waitForPageCondition(cdp, `window.__sceneMain.getSubagentLog().length === 2`, { timeoutMs: 2000 });
-      const subagentLog = await cdp.eval(`window.__sceneMain.getSubagentLog()`);
-      assert.deepEqual(subagentLog, ["main:sub-agent-variant-1", "main:sub-agent-variant-2"]);
-    });
+        assert.equal(subagentCheck.totalMain, 20);
+        assert.equal(subagentCheck.uniqueSvgCount, 20, "子智能体卡片必须具备 20 套互不相同的几何图形 SVG");
+        assert.equal(subagentCheck.anyNativeTitle, false, "子智能体卡片不得挂载冗余原生 title 属性");
+        assert.equal(subagentCheck.runningHasSpin, true, "运行中子智能体几何图形应保留自旋动效");
+        assert.equal(subagentCheck.runningHasPulseRing, false, "运行中子智能体不得保留旧脉冲外扩圆环");
+        assert.equal(subagentCheck.sideDisabled, true, "非主面板子智能体卡片应禁用点击防止嵌套打开");
+        await waitForPageCondition(cdp, `window.__sceneMain.getSubagentLog().length === 2`, { timeoutMs: 2000 });
+        const subagentLog = await cdp.eval(`window.__sceneMain.getSubagentLog()`);
+        assert.deepEqual(subagentLog, ["main:sub-agent-variant-1", "main:sub-agent-variant-2"]);
+      },
+    );
 
     /* ==================== 3. W-28 ElicitationFormCard 全面使用 DateTimePicker ==================== */
     await t.test("3. W-28 ElicitationFormCard 零原生 date/datetime-local，DateTimePicker 选值提交与前后置推荐标记", async () => {
@@ -10036,13 +10143,26 @@ describe("[UI-045] 桌面粗指针无悬停主机单源表面形态 DOM 回归",
     await session.cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
     const desktopIdle = await session.cdp.eval(`(() => {
+      const effectiveOpacity = el => {
+        if (!el) return -1;
+        let op = 1;
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          op *= parseFloat(getComputedStyle(cur).opacity);
+          cur = cur.parentElement;
+        }
+        return op;
+      };
       const userBar = document.querySelector('[data-message-id="ui045-user-1"] [data-role="message-actions"]');
+      const asstHoverWrap = document.querySelector('[data-message-id="ui045-asst-1"] [data-role="message-hover-actions"]');
       const asstMore = document.querySelector('[data-message-id="ui045-asst-1"] [data-role="message-more-button"]');
       return {
-        userBarOpacity: userBar ? parseFloat(getComputedStyle(userBar).opacity) : -1,
-        asstMoreOpacity: asstMore ? parseFloat(getComputedStyle(asstMore).opacity) : -1,
+        hasAsstHoverWrap: Boolean(asstHoverWrap && asstMore && asstHoverWrap.contains(asstMore)),
+        userBarOpacity: effectiveOpacity(userBar),
+        asstMoreOpacity: effectiveOpacity(asstMore),
       };
     })()`);
+    assert.equal(desktopIdle.hasAsstHoverWrap, true, "UI-044 + UI-045：助手更多按钮须由单层 [data-role=message-hover-actions] 容器承载透明度显隐");
     assert.ok(desktopIdle.userBarOpacity <= 0.05, `桌面粗指针主机未悬停时用户消息操作栏必须隐藏，实际 opacity=${desktopIdle.userBarOpacity}`);
     assert.ok(desktopIdle.asstMoreOpacity <= 0.05, `桌面粗指针主机未悬停时助手更多按钮必须隐藏，实际 opacity=${desktopIdle.asstMoreOpacity}`);
 

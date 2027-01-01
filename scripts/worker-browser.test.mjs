@@ -276,3 +276,92 @@ test("阶段 3.7（空载热点 #3）：WorkerDocument 多 DeferredPage 共享�
   await waitFor("[...document.querySelectorAll('h2')].some(n => (n.textContent || '').includes('第 239 节'))");
   assert.deepEqual(await cdp.eval("[...__ISLAND__.runtimeErrors,...__ISLAND__.cspViolations]"), []);
 });
+
+test("OPT-031: 生产 image-worker 离线程将 BMP 转码为 PNG、校验尺寸并兼容剪贴板 convertImage", async t => {
+  const browser = await createSharedWorkspaceIslandBrowser({ prefix: "elves-image-worker-" });
+  t.after(() => browser.close());
+  const { cdp } = browser;
+  const out = await cdp.eval(`(async () => {
+    await __ISLAND__.ensureRuntime();
+    const buildBmp24 = (width, height) => {
+      const rowStride = (width * 3 + 3) & ~3;
+      const pixelBytes = rowStride * height;
+      const buf = new ArrayBuffer(54 + pixelBytes);
+      const view = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      bytes[0] = 0x42;
+      bytes[1] = 0x4d;
+      view.setUint32(2, 54 + pixelBytes, true);
+      view.setUint32(10, 54, true);
+      view.setUint32(14, 40, true);
+      view.setInt32(18, width, true);
+      view.setInt32(22, height, true);
+      view.setUint16(26, 1, true);
+      view.setUint16(28, 24, true);
+      view.setUint32(34, pixelBytes, true);
+      for (let y = 0; y < height; y += 1) {
+        const base = 54 + y * rowStride;
+        for (let x = 0; x < width; x += 1) {
+          bytes[base + x * 3] = (x * 7 + y) & 0xff;
+          bytes[base + x * 3 + 1] = (y * 11) & 0xff;
+          bytes[base + x * 3 + 2] = (x + y * 5) & 0xff;
+        }
+      }
+      return new Blob([buf], { type: "image/bmp" });
+    };
+
+    const worker = new Worker("/app/image-worker.js", { type: "module" });
+    const callWorker = (taskId, input) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("image-worker timeout")), 10000);
+        worker.onmessage = ev => {
+          if (ev.data?.taskId !== taskId) return;
+          clearTimeout(timer);
+          resolve(ev.data);
+        };
+        worker.onerror = err => {
+          clearTimeout(timer);
+          reject(err);
+        };
+        worker.postMessage({ taskId, input });
+      });
+
+    try {
+      const bmp = buildBmp24(48, 36);
+      const attRes = await callWorker("t-att-1", { kind: "attachment-png", blob: bmp });
+      const attBlob = attRes?.result?.blob;
+      const attHead = attBlob ? Array.from(new Uint8Array(await attBlob.slice(0, 8).arrayBuffer())) : [];
+
+      const clipRes = await callWorker("t-clip-1", bmp);
+      const clipBlob = clipRes?.result;
+      const clipHead = clipBlob instanceof Blob ? Array.from(new Uint8Array(await clipBlob.slice(0, 8).arrayBuffer())) : [];
+
+      const corruptRes = await callWorker("t-corrupt-1", { kind: "attachment-png", blob: new Blob(["not-an-image"], { type: "image/bmp" }) });
+
+      return {
+        attOk: attRes?.result?.ok === true,
+        attWidth: attRes?.result?.width,
+        attHeight: attRes?.result?.height,
+        attHead,
+        clipIsBlob: clipBlob instanceof Blob,
+        clipHead,
+        corruptOk: corruptRes?.result?.ok,
+        corruptCode: corruptRes?.result?.errorCode,
+        errors: [...__ISLAND__.runtimeErrors, ...__ISLAND__.cspViolations],
+      };
+    } finally {
+      worker.terminate();
+    }
+  })()`);
+
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  assert.equal(out.attOk, true);
+  assert.equal(out.attWidth, 48);
+  assert.equal(out.attHeight, 36);
+  assert.deepEqual(out.attHead, pngSig, "附件结构化请求须在 image-worker 内产出合法 PNG 头");
+  assert.equal(out.clipIsBlob, true, "剪贴板原图复制请求须保持直接回传 PNG Blob");
+  assert.deepEqual(out.clipHead, pngSig);
+  assert.equal(out.corruptOk, false);
+  assert.equal(out.corruptCode, "DECODE_FAILED");
+  assert.deepEqual(out.errors, []);
+});

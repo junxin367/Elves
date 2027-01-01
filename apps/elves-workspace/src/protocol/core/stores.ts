@@ -40,6 +40,7 @@ import { createReadCache, createRecoveryStore, createTranscriptCache } from "../
 
 /**
  * @typedef {Object} TranscriptCache
+ * @property {(deviceId: string, threadId: string, value: { [key: string]: unknown }, view?: unknown) => void} [stage]
  * @property {(deviceId: string, threadId: string, value: { [key: string]: unknown }, view?: unknown) => ({ [key: string]: unknown } | undefined)} put
  * @property {(deviceId: string, threadId: string) => ({ [key: string]: unknown } | null)} get
  * @property {(deviceId: string, threadId: string) => unknown} takeView
@@ -66,6 +67,8 @@ import { createReadCache, createRecoveryStore, createTranscriptCache } from "../
  * @typedef {Object} ReadCache
  * @property {() => Promise<boolean>} [warmOpen]
  * @property {(scope: string) => Promise<void>} activate
+ * @property {(scope: string, kind: ReadCacheKind, id: string, valueOrResolver: unknown, options?: ReadCachePutOptions) => number} [stagePending]
+ * @property {(scope: string, kind: ReadCacheKind, id: string, opId: number) => boolean} [cancelPending]
  * @property {(scope: string, kind: ReadCacheKind, id: string) => Promise<unknown>} get
  * @property {(scope: string, kind: ReadCacheKind) => Promise<ReadCacheEntry[]>} list
  * @property {(scope: string, kind: ReadCacheKind, id: string, value: unknown, options?: ReadCachePutOptions) => Promise<boolean>} put

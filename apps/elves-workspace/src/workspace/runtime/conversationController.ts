@@ -128,6 +128,7 @@ import {
   syncQueueSnapshot,
   toApiError,
 } from "./authController";
+import { buildPersistableTranscriptPayload, scheduleIdleTranscriptPersist } from "./workspaceRecovery";
 
 const COMPACTION_STORAGE_KEY = "elves-compact-pending";
 // 与 workspaceViewProjectors.ts::EDITED_FILE_DIFF_LIMIT 同口径（1 MiB）：仅在统计预算内自动水合被 session-store 拆离的 fileChange diff 存根。
@@ -1560,11 +1561,15 @@ class ConversationControllerRuntime {
   private readonly mediaReadListeners = new Set<() => void>();
   private followMessagesState = true;
   private readonly activeReadSuppressionTokens = new Map<string, { readonly storeToken: number; readonly protoToken: unknown }>();
-  private readonly pendingTranscriptPersists = new Map<string, { readonly threadId: string; timer: unknown; readonly run: () => void }>();
+  private readonly pendingTranscriptPersists = new Map<
+    string,
+    { readonly threadId: string; readonly cancel: (dropStaged?: boolean) => void; readonly run: () => void }
+  >();
   private readonly onFailedRecoverySavedFn: ((record: FailedInputRecoveryRecord) => void) | null;
   private readonly persistTranscriptSnapshotFn: ((threadId: string, snapshot: Record<string, unknown>) => void) | null;
   private readonly rememberReadingPositionFn: ((position: Record<string, unknown> | null) => void) | null;
   private readonly liveThreadLimitFn: () => number;
+  private readonly hasCustomSetTimer: boolean;
   private readonly setTimerFn: (callback: () => void, delayMs: number) => unknown;
   private readonly clearTimerFn: (timerId: unknown) => void;
   private readonly onNoticeFn: ((message: string, isError?: boolean) => void) | null;
@@ -1632,6 +1637,7 @@ class ConversationControllerRuntime {
     this.persistTranscriptSnapshotFn = options.persistTranscriptSnapshot ?? null;
     this.rememberReadingPositionFn = options.rememberReadingPosition ?? null;
     this.liveThreadLimitFn = options.liveThreadLimit ?? (() => Number(currentLiveThreadLimit() ?? 1));
+    this.hasCustomSetTimer = typeof options.setTimer === "function";
     this.setTimerFn = options.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
     this.clearTimerFn = options.clearTimer ?? (id => clearTimeout(id as ReturnType<typeof setTimeout>));
     this.onNoticeFn = options.onNotice ?? null;
@@ -1666,6 +1672,9 @@ class ConversationControllerRuntime {
       ephemeral: typeof options.ephemeral === "boolean" ? options.ephemeral : this.paneKind === "side" ? null : false,
     });
     activeConversationControllers.add(this);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", this.handleWindowPageHide);
+    }
     this.unsubscribeThreadEviction = this.deps.liveStore.getState().subscribeThreadEviction(evicted => {
       if (evicted === "all") {
         this.clearHydratedBlobs();
@@ -2018,9 +2027,13 @@ class ConversationControllerRuntime {
     this.clearHydratedBlobs();
   }
 
+  private readonly handleWindowPageHide = (): void => {
+    this.flushPendingTranscriptPersists();
+  };
+
   private clearSharedTransientState(): void {
     for (const entry of this.pendingTranscriptPersists.values()) {
-      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
+      entry.cancel(true);
     }
     this.pendingTranscriptPersists.clear();
     this.clearHydrationState();
@@ -2122,12 +2135,7 @@ class ConversationControllerRuntime {
       this.inFlightMediaRefreshes.delete(reqKey);
       count += 1;
     }
-    const pendingKey = JSON.stringify([this.scope(), target]);
-    const queuedPersist = this.pendingTranscriptPersists.get(pendingKey);
-    if (queuedPersist) {
-      if (queuedPersist.timer !== null && queuedPersist.timer !== undefined) this.clearTimerFn(queuedPersist.timer);
-      this.pendingTranscriptPersists.delete(pendingKey);
-    }
+    this.cancelPendingTranscriptPersist(target);
     this.evictHydratedBlobsForThread(target);
     return count;
   };
@@ -2221,27 +2229,29 @@ class ConversationControllerRuntime {
     return { handled: true, abortedReads, scheduledReload: false, pendingRenderDirty: true };
   };
 
-  // 按 6072e9be6 恢复（LP-0582）：旧位置 assets/harness/features/conversation/transcript.js:250-300
+  // 按 6072e9be6 恢复（LP-0582）+ OPT-032（阶段 4 · 4-4）：
   // 将已定稿轮次（completed/failed/interrupted）写入 transcriptCache 与 IndexedDB 展示缓存；
-  // 切走长会话且 live-store 容量 > 1 时延迟 60ms 写盘避免阻塞新会话首读，并立即记录阅读位置。
+  // 切出会话时立即以零序列化方式在内存与 readCache.pendingWrites 叠加层登记最新快照并记录阅读位置（保障 A -> B -> A 立刻切回零读旧），
+  // 将 JSON.stringify / UTF-8 统计 / IndexedDB 落盘推迟到新会话首屏落稳后的空闲窗口，pagehide 兜底同步刷盘。
   rememberTranscriptSnapshot = (
     rawThreadId?: string | null,
     opts: { readonly deferPersist?: boolean; readonly position?: Record<string, unknown> | null } = {},
   ): void => {
     const targetId = (rawThreadId ?? this.paneIdentity.threadId ?? "").trim();
     if (!targetId) return;
-    if (this.sidebarStore.getState().isThreadDeleted(targetId)) return;
-    const slice = this.deps.liveStore.getState().byThreadId[targetId];
-    if (!slice || slice.windowMode === "detached" || slice.turns.length === 0) return;
-
     const currentScope = this.scope();
     const deviceId = this.deps.sessionStore.getState().deviceId || coreSession?.device?.id || currentScope;
     const persistKey = JSON.stringify([currentScope || deviceId, targetId]);
     const existingPersist = this.pendingTranscriptPersists.get(persistKey);
     if (existingPersist) {
-      if (existingPersist.timer !== null && existingPersist.timer !== undefined) this.clearTimerFn(existingPersist.timer);
+      // 必须传入 dropStaged=true 立即释放旧 staged opId 与暂存叠加层，防止后续提前 return（编辑回退无终态轮次/会话已删/改走同步无写）
+      // 导致旧 staged 条目滞留 readCache.pendingWrites 7 天并泄漏 2MB+ 闭包。
+      existingPersist.cancel(true);
       this.pendingTranscriptPersists.delete(persistKey);
     }
+    if (this.sidebarStore.getState().isThreadDeleted(targetId)) return;
+    const slice = this.deps.liveStore.getState().byThreadId[targetId];
+    if (!slice || slice.windowMode === "detached" || slice.turns.length === 0) return;
 
     const snapshot = {
       turns: slice.turns,
@@ -2249,52 +2259,80 @@ class ConversationControllerRuntime {
       sessionPlan: slice.sessionPlan ?? null,
       transcriptEvents: [],
     };
-    const runPersist = () => {
-      if (this.disposed || this.sidebarStore.getState().isThreadDeleted(targetId)) return;
-      if (currentScope && this.scope() !== currentScope) return;
-      const retained = deviceId ? (transcriptCache.put(deviceId, targetId, snapshot, null) ?? snapshot) : snapshot;
-      const allTurns = Array.isArray(retained.turns) ? (retained.turns as readonly ThreadTurnRecord[]) : [];
-      const completed = allTurns.filter(turn => turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted");
-      if (completed.length === 0) return;
-      let payload: Record<string, unknown>;
-      if (completed.length === allTurns.length) {
-        payload = retained as unknown as Record<string, unknown>;
-      } else {
-        const completedIds = new Set(completed.map(turn => turn.id));
-        const rawEvents = Array.isArray((retained as { readonly transcriptEvents?: unknown }).transcriptEvents)
-          ? (retained as { readonly transcriptEvents: readonly { readonly turnId?: string }[] }).transcriptEvents
-          : [];
-        payload = {
-          ...(retained as unknown as Record<string, unknown>),
-          turns: completed,
-          transcriptEvents: rawEvents.filter(event => typeof event?.turnId === "string" && completedIds.has(event.turnId)),
-          followMessages: true,
-          scrollTop: 0,
-          anchor: null,
-        };
+    const hasCompletedTurn = slice.turns.some(turn => turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted");
+    const allowDisplayCache = persistentThreadDisplayAllowed(targetId, slice.thread) && slice.thread?.viewKind !== "side";
+    let activeStagedOpId = 0;
+    const cacheTarget = (this.readCache ?? getActiveReadCache?.()) as {
+      readonly stagePending?: (scope: string, kind: string, id: string, resolver: () => unknown) => number;
+      readonly cancelPending?: (scope: string, kind: string, id: string, opId: number) => boolean;
+    } | null;
+    const releaseStagedOverlay = () => {
+      if (activeStagedOpId && currentScope) {
+        cacheTarget?.cancelPending?.(currentScope, "transcript", targetId, activeStagedOpId);
+        activeStagedOpId = 0;
       }
-      if (this.persistTranscriptSnapshotFn) {
-        this.persistTranscriptSnapshotFn(targetId, payload);
-      } else {
-        cacheDisplayData("transcript", targetId, payload);
+    };
+    const runPersist = () => {
+      try {
+        if (this.disposed || this.sidebarStore.getState().isThreadDeleted(targetId)) return;
+        if (currentScope && this.scope() !== currentScope) return;
+        const retained = deviceId ? (transcriptCache.put(deviceId, targetId, snapshot, null) ?? snapshot) : snapshot;
+        const payload = buildPersistableTranscriptPayload(retained as { readonly turns?: readonly ThreadTurnRecord[] });
+        if (!payload) return;
+        if (this.persistTranscriptSnapshotFn) {
+          this.persistTranscriptSnapshotFn(targetId, payload);
+        } else if (allowDisplayCache) {
+          cacheDisplayData("transcript", targetId, payload);
+          if (this.readCache && this.readCache !== getActiveReadCache() && typeof this.readCache.put === "function" && currentScope) {
+            void Promise.resolve(this.readCache.put(currentScope, "transcript", targetId, payload)).catch(() => {});
+          }
+        }
+      } finally {
+        // 无论提前 return、payload 为空还是 put 超限拒写，均释放原 staged 闭包防止在 pendingWrites 中长期滞留。
+        releaseStagedOverlay();
       }
     };
 
-    const canDeferPersist = opts.deferPersist === true && this.liveThreadLimitFn() > 1;
+    const canDeferPersist = opts.deferPersist === true && (this.liveThreadLimitFn() > 1 || !this.hasCustomSetTimer);
     if (canDeferPersist) {
-      const entry = {
-        threadId: targetId,
-        timer: null as unknown,
-        run: () => {
-          if (this.pendingTranscriptPersists.get(persistKey) === entry) {
-            this.pendingTranscriptPersists.delete(persistKey);
-          }
-          runPersist();
-        },
-      };
-      this.pendingTranscriptPersists.set(persistKey, entry);
-      entry.timer = this.setTimerFn(entry.run, 60);
-    } else {
+      if (hasCompletedTurn) {
+        if (deviceId && typeof transcriptCache.stage === "function") {
+          transcriptCache.stage(deviceId, targetId, snapshot, null);
+        }
+        activeStagedOpId =
+          allowDisplayCache && !this.persistTranscriptSnapshotFn && currentScope && typeof cacheTarget?.stagePending === "function"
+            ? cacheTarget.stagePending(currentScope, "transcript", targetId, () => buildPersistableTranscriptPayload(snapshot))
+            : 0;
+
+        let scheduled: ReturnType<typeof scheduleIdleTranscriptPersist> | null = null;
+        const entry = {
+          threadId: targetId,
+          cancel: (dropStaged = true) => {
+            scheduled?.cancel();
+            if (dropStaged) {
+              releaseStagedOverlay();
+              if (deviceId) {
+                transcriptCache.remove(deviceId, targetId);
+              }
+            }
+          },
+          run: () => {
+            if (this.pendingTranscriptPersists.get(persistKey) === entry) {
+              this.pendingTranscriptPersists.delete(persistKey);
+            }
+            runPersist();
+          },
+        };
+        this.pendingTranscriptPersists.set(persistKey, entry);
+        scheduled = scheduleIdleTranscriptPersist({
+          run: entry.run,
+          isForegroundBusy: () => this.hasInFlightRead(),
+          useCustomTimer: this.hasCustomSetTimer,
+          setTimer: this.setTimerFn,
+          clearTimer: this.clearTimerFn,
+        });
+      }
+    } else if (hasCompletedTurn) {
       runPersist();
     }
 
@@ -2310,7 +2348,7 @@ class ConversationControllerRuntime {
     const entries = [...this.pendingTranscriptPersists.values()];
     this.pendingTranscriptPersists.clear();
     for (const entry of entries) {
-      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
+      entry.cancel(false);
       entry.run();
     }
   };
@@ -4667,7 +4705,7 @@ class ConversationControllerRuntime {
   private cancelPendingTranscriptPersist(threadId: string): void {
     for (const [key, entry] of [...this.pendingTranscriptPersists.entries()]) {
       if (entry.threadId !== threadId) continue;
-      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
+      entry.cancel(true);
       this.pendingTranscriptPersists.delete(key);
     }
     this.onCancelTranscriptPersistFn?.(threadId);
@@ -5854,8 +5892,15 @@ class ConversationControllerRuntime {
   };
 
   dispose = (): void => {
+    // 控制器正常释放前先将尚未落盘的展示缓存刷出，避免丢盘；授权变更路径已由 resetForAuthChange 先清瞬态，此处不会刷写旧授权数据。
+    if (!this.disposed) {
+      this.flushPendingTranscriptPersists();
+    }
     this.disposed = true;
     activeConversationControllers.delete(this);
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pagehide", this.handleWindowPageHide);
+    }
     if (this.unsubscribeThreadEviction) {
       this.unsubscribeThreadEviction();
       this.unsubscribeThreadEviction = null;

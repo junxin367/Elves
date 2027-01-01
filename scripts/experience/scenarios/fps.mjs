@@ -35,6 +35,7 @@ import {
   waitFilesTreeReady,
   waitMarkdownReadyChars,
 } from "./e32.mjs";
+import { runFastScrollFps } from "./fast-scroll-fps.mjs";
 
 const THREAD_IDS = ["th-conv-rich", "th-tools", "th-queued", "th-approvals"];
 
@@ -474,7 +475,7 @@ async function verifyDebugWindowReady(cdp) {
   return st.avgFps;
 }
 
-export async function runFpsSuite({ assetRoot, fixturesDir, debug = false, outRoot = REPO_ROOT }) {
+export async function runFpsSuite({ assetRoot, fixturesDir, limits = {}, debug = false, outRoot = REPO_ROOT }) {
   let debugSession = null;
   let sharedMock = null;
   let externalCdp = null;
@@ -610,6 +611,32 @@ export async function runFpsSuite({ assetRoot, fixturesDir, debug = false, outRo
         `${sc.name.padEnd(24)} 中位 ${median.avgFps}FPS 慢帧${median.slowFramePct}% >50ms:${median.over50MsCount} 最长${median.maxMs}ms  [3轮: ${rawText}]`,
       );
     }
+
+    // 阶段 4（4-1 / UI-022 热点 2）：非 --debug 模式下追加手机级长会话代码块往返快滚 >= 27 FPS 与堆内存增量 <= 30MB 检查
+    if (!debug) {
+      const [fastScrollCheck] = await runFastScrollFps({ assetRoot, fixturesDir, limits, rounds: 3 });
+      const fsVal = fastScrollCheck?.value ?? {};
+      const fsRounds = Array.isArray(fsVal.rounds) ? fsVal.rounds : [];
+      const fsMedian = {
+        avgFps: fsVal.avgFps ?? 0,
+        slowFramePct: fsVal.slowFramePct ?? 0,
+        over50MsCount: fsVal.over50MsCount ?? 0,
+        maxMs: fsVal.maxMs ?? 0,
+        heapDeltaMb: fsVal.heapDeltaMb ?? null,
+        remountMissingHighlight: fsVal.remountMissingHighlight ?? 0,
+        lostWrapState: fsVal.lostWrapState ?? 0,
+      };
+      report.push({
+        name: "手机级/长会话快滚代码块",
+        status: fastScrollCheck?.status ?? "unmeasured",
+        summary: fastScrollCheck?.summary ?? "",
+        rounds: fsRounds,
+        median: fsMedian,
+      });
+      const fsRaw = fsRounds.map(x => `${x.avgFps}FPS/heap:+${x.heapDeltaMb ?? "?"}MB/>50ms:${x.over50MsCount}/max:${x.maxMs}ms`).join(" | ");
+      const fsStatusText = fastScrollCheck?.status === "passed" ? "通过" : fastScrollCheck?.status === "unmeasured" ? "没测到" : "不通过";
+      console.log(`${"手机级/长会话快滚代码块".padEnd(24)} ${fsStatusText}  ${fastScrollCheck?.summary ?? ""}  [3轮: ${fsRaw}]`);
+    }
   } finally {
     if (externalCdp) {
       try {
@@ -629,4 +656,11 @@ export async function runFpsSuite({ assetRoot, fixturesDir, debug = false, outRo
   const outPath = path.join(outDir, debug ? "fps-debug.json" : "fps.json");
   fs.writeFileSync(outPath, JSON.stringify({ generatedAt: new Date().toISOString(), debug, idleFps, scenarios: report }, null, 2));
   console.log(`\n帧率原始数据已写入：${outPath}`);
+
+  const failedFastScroll = report.find(item => item.name === "手机级/长会话快滚代码块" && item.status && item.status !== "passed");
+  if (failedFastScroll) {
+    const err = new Error(`手机级长会话快滚未通过（status=${failedFastScroll.status}）：${failedFastScroll.summary}`);
+    if (failedFastScroll.status === "unmeasured") err.isEnvError = true;
+    throw err;
+  }
 }

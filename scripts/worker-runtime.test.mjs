@@ -280,3 +280,171 @@ test("3.7-3/竞态收口: cancelQueued 仅移除尚未启动的排队任务而�
   requests[1].reply("page-b0");
   assert.equal(await queuedB, "page-b0");
 });
+
+test("OPT-031: image.worker 与 convertAttachmentImageInWorker 离线程转码、16384/1e8 校验、并发 1 门控、30s 超时、AbortSignal 中止及剪贴板兼容", async t => {
+  const imgWorkerMod = await importWorkspaceModule(`${workers}/image/image.worker.ts`);
+  const convertMod = await importWorkspaceModule(`${workers}/image/convertImage.ts`);
+  const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+
+  // 1) image.worker 结构化附件请求与剪贴板 Blob 兼容核对（含 >16384 与 >1e8 拦截及 bitmap.close() 释放）
+  const savedGlobals = {
+    createImageBitmap: globalThis.createImageBitmap,
+    OffscreenCanvas: globalThis.OffscreenCanvas,
+    Worker: globalThis.Worker,
+  };
+  let nextDims = { width: 320, height: 240 };
+  let closedBitmaps = 0;
+  try {
+    globalThis.createImageBitmap = async () => ({
+      width: nextDims.width,
+      height: nextDims.height,
+      close() {
+        closedBitmaps += 1;
+      },
+    });
+    globalThis.OffscreenCanvas = class FakeOffscreenCanvas {
+      constructor(w, h) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return { drawImage() {} };
+      }
+      async convertToBlob() {
+        return new Blob([pngBytes], { type: "image/png" });
+      }
+    };
+
+    const workerReplies = [];
+    const handler = imgWorkerMod.createImageWorkerHandler(msg => workerReplies.push(msg));
+
+    // 1a) 合法附件转码请求返回 { ok: true, blob, width, height }
+    await handler({ data: { taskId: "att-ok", input: { kind: "attachment-png", blob: new Blob(["BM"], { type: "image/bmp" }) } } });
+    assert.equal(workerReplies.at(-1)?.result?.ok, true);
+    assert.equal(workerReplies.at(-1)?.result?.width, 320);
+    assert.equal(workerReplies.at(-1)?.result?.height, 240);
+    assert.equal(closedBitmaps, 1, "转码成功后必须在 finally 中调用 bitmap.close()");
+
+    // 1b) 边长 > 16384 拒绝并返回明确中文错误且释放 bitmap
+    nextDims = { width: 16385, height: 100 };
+    await handler({ data: { taskId: "att-dim", input: { kind: "attachment-png", blob: new Blob(["BM"], { type: "image/bmp" }) } } });
+    assert.equal(workerReplies.at(-1)?.result?.ok, false);
+    assert.equal(workerReplies.at(-1)?.result?.errorCode, "DIMENSION_EXCEEDED");
+    assert.match(workerReplies.at(-1)?.result?.message ?? "", /16384/);
+    assert.equal(closedBitmaps, 2, "超边长拒绝时也必须调用 bitmap.close()");
+
+    // 1c) 总像素 > 1e8（如 12000 x 10000 = 1.2e8）拒绝并返回明确中文错误
+    nextDims = { width: 12000, height: 10000 };
+    await handler({ data: { taskId: "att-px", input: { kind: "attachment-png", blob: new Blob(["BM"], { type: "image/bmp" }) } } });
+    assert.equal(workerReplies.at(-1)?.result?.ok, false);
+    assert.equal(workerReplies.at(-1)?.result?.errorCode, "DIMENSION_EXCEEDED");
+    assert.equal(closedBitmaps, 3);
+
+    // 1d) 既有剪贴板直接传 Blob 路径 100% 向后兼容
+    nextDims = { width: 64, height: 64 };
+    await handler({ data: { taskId: "clip-1", input: new Blob(["raw"], { type: "image/webp" }) } });
+    assert.equal(workerReplies.at(-1)?.result instanceof Blob, true, "剪贴板路径仍须直接回传 PNG Blob");
+
+    // 2) convertAttachmentImageInWorker：4 个并发转码严格按并发上限 1 串行执行、超尺寸不静默回退、signal.abort() 与 authEpoch 失效立即中止、超 30s 超时
+    let inFlightWorkerTasks = 0;
+    let peakWorkerConcurrency = 0;
+    const pendingReplies = [];
+    const customRuntime = new WorkerRuntime(new WorkerBudget(false), () => ({
+      postMessage({ taskId, input }) {
+        inFlightWorkerTasks += 1;
+        peakWorkerConcurrency = Math.max(peakWorkerConcurrency, inFlightWorkerTasks);
+        pendingReplies.push({
+          taskId,
+          input,
+          respond: payload => {
+            inFlightWorkerTasks = Math.max(0, inFlightWorkerTasks - 1);
+            this.onmessage?.({ data: { taskId, result: payload } });
+          },
+        });
+      },
+      terminate() {
+        inFlightWorkerTasks = 0;
+      },
+    }));
+    t.after(() => customRuntime.reset());
+    globalThis.Worker = function FakeWorker() {};
+
+    const fourTasks = [1, 2, 3, 4].map(idx =>
+      convertMod.convertAttachmentImageInWorker(new Blob([`BM-${idx}`], { type: "image/bmp" }), {
+        runtime: customRuntime,
+        scopeKey: "thread:opt031",
+      }),
+    );
+    for (let step = 0; step < 4; step += 1) {
+      await tick();
+      await tick();
+      assert.equal(pendingReplies.length, step + 1, `并发上限 1 门控下第 ${step + 1} 个任务完成前不得提前派发后续任务`);
+      assert.equal(peakWorkerConcurrency, 1, "Worker 图像转码峰值并发度必须严格为 1");
+      pendingReplies[step].respond({
+        ok: true,
+        blob: new Blob([pngBytes], { type: "image/png" }),
+        width: 100 + step,
+        height: 80 + step,
+      });
+    }
+    const fourResults = await Promise.all(fourTasks);
+    assert.deepEqual(
+      fourResults.map(r => [r.width, r.height]),
+      [
+        [100, 80],
+        [101, 81],
+        [102, 82],
+        [103, 83],
+      ],
+    );
+
+    // 2b) 超尺寸错误必须直接抛错而非返回 undefined 掩盖
+    const overLimitPromise = convertMod.convertAttachmentImageInWorker(new Blob(["BM-huge"], { type: "image/bmp" }), {
+      runtime: customRuntime,
+      scopeKey: "thread:opt031",
+    });
+    await tick();
+    await tick();
+    pendingReplies.at(-1).respond({
+      ok: false,
+      errorCode: "DIMENSION_EXCEEDED",
+      message: "图片尺寸过大，最大边不能超过 16384 像素",
+    });
+    await assert.rejects(() => overLimitPromise, /最大边不能超过 16384 像素/);
+
+    // 2c) 切会话 signal.abort() 与 authEpoch 变更（runtime.reset()）立即中止
+    const switchCtrl = new AbortController();
+    const abortedJob = convertMod.convertAttachmentImageInWorker(new Blob(["BM-abort"], { type: "image/bmp" }), {
+      runtime: customRuntime,
+      signal: switchCtrl.signal,
+      scopeKey: "thread:before-switch",
+    });
+    await tick();
+    switchCtrl.abort();
+    await assert.rejects(() => abortedJob, { name: "AbortError" });
+
+    const authResetJob = convertMod.convertAttachmentImageInWorker(new Blob(["BM-auth"], { type: "image/bmp" }), {
+      runtime: customRuntime,
+      scopeKey: "thread:auth",
+    });
+    await tick();
+    customRuntime.reset();
+    await assert.rejects(() => authResetJob, { name: "AbortError" });
+
+    // 2d) 单任务超 30s（或配置 timeoutMs）触发明确超时错误
+    const timeoutJob = convertMod.convertAttachmentImageInWorker(new Blob(["BM-slow"], { type: "image/bmp" }), {
+      runtime: customRuntime,
+      timeoutMs: 35,
+      scopeKey: "thread:timeout",
+    });
+    await assert.rejects(() => timeoutJob, /图片转换超时/);
+
+    // 2e) 保持既有 convertImage(blob, signal) 导出签名与能力探测兼容
+    assert.equal(typeof convertMod.convertImage, "function");
+  } finally {
+    for (const [k, v] of Object.entries(savedGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});

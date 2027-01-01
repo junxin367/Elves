@@ -36,7 +36,7 @@ async function withVirtualClock(fn) {
   globalThis.cancelAnimationFrame = id => {
     rafQueue.delete(id);
   };
-  globalThis.document = { hidden: false };
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
   globalThis.matchMedia = () => ({ matches: false });
 
   const clock = {
@@ -1012,6 +1012,348 @@ test("验收修复（Neon P6 / G2）：停止后外部清进度或 immediateFini
       assert.equal(afterMore.active, true, "续接后的新增文字应进入平滑出字队列");
     } finally {
       dispose();
+      pacerProto.clearStreamPacer("*");
+    }
+  });
+});
+
+test("阶段 4（4-2）：弱网断线 1.5s 与 6s 恢复/重同步进入 1000ms 受控补出，60Hz 单帧释放 <=10%、满 1s 剩余直显、零丢重零回退", async () => {
+  const pacerProto = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/stream-pacer.ts");
+  const pacerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+
+  await withVirtualClock(async clock => {
+    pacerProto.clearStreamPacer("*");
+    const store = pacerStoreMod.createStreamPacerExternalStore();
+    const dispose = pacerStoreMod.bindProtocolStreamPacer({ store });
+    try {
+      let t = 10_000;
+      clock.setNow(t);
+
+      const prefixA = "断线前已经平稳渲染到屏幕上的流式前半段回答内容，重连期间绝对不能清空或回退。".repeat(6);
+      const backlogB = Array.from(
+        { length: 20 },
+        (_, idx) => `【补出段-${String(idx + 1).padStart(2, "0")}】弱网恢复后在 1 秒窗口内按帧均摊平滑补齐的增量文字内容。`,
+      ).join("");
+      assert.ok(backlogB.length >= 600, `测试前提：补出增量 B 须 >= 600 字，实际 ${backlogB.length}`);
+      const fullAB = prefixA + backlogB;
+      const maxAllowedPerFrame = Math.floor(backlogB.length * 0.1);
+
+      // 场景 1：断线 1.5s（1500ms）后连续游标批量回放多条增量事件
+      const key15 = "th-reconnect-15:item-a:text";
+      pacerProto.syncStreamText(key15, prefixA, { running: true, seedIfNew: true });
+      store.publishDisplayedLength(key15, prefixA.length, false);
+
+      t += 1500;
+      clock.setNow(t);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-reconnect-15");
+      assert.equal(pacerProto.streamPacerRenderState(key15).displayedLength, prefixA.length, "1.5s 断线期间已渲染前缀不得被清空");
+
+      // 模拟重连瞬间同步回放 10 批积压增量
+      const chunkSize = Math.ceil(backlogB.length / 10);
+      for (let c = 1; c <= 10; c += 1) {
+        const end = Math.min(backlogB.length, c * chunkSize);
+        const res = pacerProto.syncStreamText(key15, prefixA + backlogB.slice(0, end), { running: true });
+        assert.equal(res.text.length, prefixA.length, "重连回放当拍不得绕过帧调度瞬间灌入整段积压");
+      }
+
+      const catchupStart15 = t;
+      let prevLen15 = pacerProto.streamPacerRenderState(key15).displayedLength;
+      assert.equal(prevLen15, prefixA.length, "1.5s 重连补出起点必须精确等于断线前前缀长度");
+      const frameDeltas15 = [];
+      for (let frame = 0; frame < 70 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        const curState = pacerProto.streamPacerRenderState(key15);
+        const curLen = curState.displayedLength >= 0 ? curState.displayedLength : fullAB.length;
+        assert.ok(curLen >= prevLen15, `1.5s 补出期间字数严禁回退（${prevLen15} -> ${curLen}）`);
+        if (curLen > prevLen15) {
+          const delta = curLen - prevLen15;
+          frameDeltas15.push({ elapsedMs: Math.round(t - catchupStart15), delta });
+          prevLen15 = curLen;
+        }
+      }
+      assert.equal(prevLen15, fullAB.length, "1.5s 补出完成后长度须 100% 对齐 A + B");
+      assert.equal(fullAB.slice(0, prevLen15), fullAB, "1.5s 补出最终文本须与 A + B 完全一致（零丢字零重复）");
+      assert.ok(
+        Math.max(...frameDeltas15.map(x => x.delta)) <= maxAllowedPerFrame,
+        `1.5s 断线补出按 60Hz 单帧释放不得超过补出总量 10%（上限 ${maxAllowedPerFrame} 字），实际最大 ${Math.max(...frameDeltas15.map(x => x.delta))} 字`,
+      );
+      assert.ok(frameDeltas15.at(-1).elapsedMs <= 1018, `1.5s 断线补出必须在 ~1000ms 窗口内收口完毕，实际耗时 ${frameDeltas15.at(-1).elapsedMs}ms`);
+
+      // 场景 2：断线 6s（6000ms）触发 resync / reloadThread（内部调用 clearProtocolStreamPacerForThread）后补齐 A + B
+      const key60 = "th-reconnect-60:item-a:text";
+      pacerProto.syncStreamText(key60, prefixA, { running: true, seedIfNew: true });
+      store.publishDisplayedLength(key60, prefixA.length, true);
+
+      t += 6000;
+      clock.setNow(t);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-reconnect-60");
+      // 模拟 recovery reloadThread / remote/resync 期间显式传 preserveReconnectCatchup: true 保留已展示前缀基准
+      pacerStoreMod.clearProtocolStreamPacerForThread("th-reconnect-60", store, { preserveReconnectCatchup: true });
+      assert.equal(store.getDisplayedLengthSnapshot(key60).displayedLength, prefixA.length, "6s 断线重同步显式保留时 Store 已展示前缀游标不得清零或闪回 -1");
+
+      const sync60 = pacerProto.syncStreamText(key60, fullAB, { running: false });
+      assert.equal(sync60.text, prefixA, "6s 重连即使轮次已在断线期完成，首拍也必须保留前缀 A 并进入 1s 补出而非瞬间全显");
+      assert.equal(sync60.active, true, "6s 重连积压须进入受控补出帧循环");
+
+      const catchupStart60 = t;
+      let prevLen60 = prefixA.length;
+      const frameDeltas60 = [];
+      for (let frame = 0; frame < 70 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        const snap = store.getDisplayedLengthSnapshot(key60);
+        const curLen = snap.displayedLength >= 0 ? snap.displayedLength : fullAB.length;
+        assert.ok(curLen >= prevLen60, `6s 补出期间字数严禁回退（${prevLen60} -> ${curLen}）`);
+        if (curLen > prevLen60) {
+          frameDeltas60.push({ elapsedMs: Math.round(t - catchupStart60), delta: curLen - prevLen60 });
+          prevLen60 = curLen;
+        }
+      }
+      assert.equal(prevLen60, fullAB.length, "6s 补出完成后最终文本须 100% 到达 A + B");
+      assert.ok(
+        Math.max(...frameDeltas60.map(x => x.delta)) <= maxAllowedPerFrame,
+        `6s 断线补出按 60Hz 单帧释放不得超过补出总量 10%（上限 ${maxAllowedPerFrame} 字），实际最大 ${Math.max(...frameDeltas60.map(x => x.delta))} 字`,
+      );
+      assert.ok(frameDeltas60.at(-1).elapsedMs <= 1018, `6s 断线补出必须在 ~1000ms 窗口内收口完毕，实际耗时 ${frameDeltas60.at(-1).elapsedMs}ms`);
+
+      // 场景 3：验证满 1000ms 截止时间硬兜底——主线程中途卡顿仅跑了少数几帧，跨过 1000ms 时必须将剩余字符一次直显
+      const keyDeadline = "th-deadline:item-a:text";
+      pacerProto.syncStreamText(keyDeadline, prefixA, { running: true, seedIfNew: true });
+      t += 2500;
+      clock.setNow(t);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-deadline");
+      pacerProto.syncStreamText(keyDeadline, fullAB, { running: true });
+      const deadlineStart = t;
+      // 前 3 次慢帧（每帧仍受 <= 10% 封顶，仅放出 <= 30%）
+      for (let k = 0; k < 3; k += 1) {
+        t += 250;
+        clock.runFrame(t);
+        const cur = pacerProto.streamPacerRenderState(keyDeadline).displayedLength;
+        assert.ok(cur < fullAB.length, "未满 1000ms 且仅跑 3 帧时受 10% 封顶不应提前放完");
+      }
+      // 推进至满 1000ms 截止时刻：剩余全部积压必须一次直显清零
+      t = deadlineStart + 1000;
+      clock.runFrame(t);
+      assert.equal(pacerProto.streamPacerRenderState(keyDeadline).displayedLength, fullAB.length, "满 1000ms 截止时刻必须将剩余字符一次直显");
+
+      // 场景 4：重连补出在活跃 entry 上完成并收到 turn/completed（running=false）后，旧 preservedReconnectEntries 快照必须已清零，绝不得将终态正文倒带回断线前前缀
+      const keyNoRewind = "th-no-rewind:item-a:text";
+      pacerProto.syncStreamText(keyNoRewind, prefixA, { running: true, seedIfNew: true });
+      t += 1500;
+      clock.setNow(t);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-no-rewind");
+      assert.equal(pacerStoreMod.hasPreservedStreamPacerCatchup(keyNoRewind, fullAB), true);
+      // 模拟 useOnDemandStreamPacedText 携带 catchup: true 调用 syncStreamText（此前 || 短路会遗漏清除 preservedReconnectEntries）
+      pacerProto.syncStreamText(keyNoRewind, fullAB, { running: true, catchup: true });
+      assert.equal(pacerStoreMod.hasPreservedStreamPacerCatchup(keyNoRewind, fullAB), false, "活跃条目已接管补出后必须立即清除旧重连前缀快照，禁止残留");
+      for (let frame = 0; frame < 70 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+      }
+      const tailFull = `${fullAB}。收尾补充说明文本。`;
+      pacerProto.syncStreamText(keyNoRewind, tailFull, { running: true });
+      for (let frame = 0; frame < 30 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+      }
+      pacerProto.syncStreamText(keyNoRewind, tailFull, { running: false });
+      for (let frame = 0; frame < 20 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+      }
+      const doneRes = pacerProto.syncStreamText(keyNoRewind, tailFull, { running: false });
+      assert.equal(doneRes.text, tailFull, "turn/completed 收尾排空后必须返回完整终态正文");
+      assert.equal(pacerStoreMod.peekPreservedStreamPacerPrefix(keyNoRewind, tailFull), null, "轮次结束后不得残留旧前缀导致倒带回断线前字数");
+
+      // 场景 5：默认无选项 clearAllPacerEntries / clearThreadPacerEntries / clearProtocolStreamPacerForThread 即使在 20s 武装期内也必须立即彻底清空（保障换授权/登出/编辑回退/切会话零残留）
+      const keyAuth = "th-auth-clear:item-a:text";
+      pacerProto.syncStreamText(keyAuth, prefixA, { running: true, seedIfNew: true });
+      store.publishDisplayedLength(keyAuth, prefixA.length, true);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-auth-clear");
+      assert.equal(pacerStoreMod.isStreamPacerReconnectArmed("th-auth-clear"), true);
+      const removedAuth = store.clearAllPacerEntries();
+      assert.ok(removedAuth >= 1, "换授权/登出默认 clearAllPacerEntries() 不得被 20s 重连武装拦下");
+      assert.equal(store.getDisplayedLengthSnapshot(keyAuth).displayedLength, -1);
+      assert.equal(pacerStoreMod.isStreamPacerReconnectArmed("th-auth-clear"), false, "clearAllPacerEntries() 必须同步清除重连武装与前缀快照");
+      assert.equal(pacerStoreMod.hasPreservedStreamPacerCatchup(keyAuth, fullAB), false);
+
+      // 空参通配武装 armStreamPacerReconnectCatchup() 消费一次后必须清除 "*"，不得持续 20s 粘滞全站
+      pacerStoreMod.armStreamPacerReconnectCatchup();
+      const keyWildcard = "th-wild:item-1:text";
+      pacerProto.syncStreamText(keyWildcard, prefixA, { running: true, seedIfNew: true });
+      pacerProto.syncStreamText(keyWildcard, fullAB, { running: true });
+      assert.equal(pacerStoreMod.isStreamPacerReconnectArmed("th-unrelated-other"), false, "通配武装消费后不得继续粘滞其他无关会话");
+
+      // 场景 6（R-04）：无断线普通流式思考停顿 >= 1.2s 后一次性到达 200 字且 running: false，严禁误入 1000ms catchup 拖延收尾
+      const keyNoOutage = "th-no-outage:item-a:text";
+      pacerProto.syncStreamText(keyNoOutage, "第一段前缀正文。", { running: true, seedIfNew: true });
+      t += 1200;
+      clock.setNow(t);
+      const normalDoneText = `第一段前缀正文。${"正常工具返回后的总结正文。".repeat(20)}`;
+      pacerProto.syncStreamText(keyNoOutage, normalDoneText, { running: false });
+      let normalFrames = 0;
+      for (let f = 0; f < 12 && clock.hasPendingRaf(); f += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        normalFrames += 1;
+      }
+      assert.equal(
+        pacerProto.streamPacerRenderState(keyNoOutage).active,
+        false,
+        `无断线停顿后 turn/completed 必须在常规 <=8 帧排空结束，不得误入 1s catchup（实跑 ${normalFrames} 帧）`,
+      );
+
+      // 场景 7（N-03）：重连先到 10 字小包、150ms 后异步补齐 +1000 字大包，单帧占比仍 <= 10% 且无 1000ms 截止帧突刺
+      const keyLateBurst = "th-late-burst:item-a:text";
+      pacerProto.syncStreamText(keyLateBurst, prefixA, { running: true, seedIfNew: true });
+      t += 2000;
+      clock.setNow(t);
+      pacerStoreMod.armStreamPacerReconnectCatchup("th-late-burst");
+      const smallPacket = `${prefixA}十个字小增量包。`;
+      pacerProto.syncStreamText(keyLateBurst, smallPacket, { running: true });
+      let prevLateLen = prefixA.length;
+      const lateDeltas = [];
+      for (let f = 0; f < 9; f += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        const cur = pacerProto.streamPacerRenderState(keyLateBurst).displayedLength;
+        if (cur > prevLateLen) {
+          lateDeltas.push(cur - prevLateLen);
+          prevLateLen = cur;
+        }
+      }
+      const hugeLateText = `${smallPacket}${"异步历史补拉大段正文内容。".repeat(80)}`;
+      pacerProto.syncStreamText(keyLateBurst, hugeLateText, { running: false });
+      for (let f = 0; f < 85 && clock.hasPendingRaf(); f += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        const state = pacerProto.streamPacerRenderState(keyLateBurst);
+        const cur = state.displayedLength >= 0 ? state.displayedLength : hugeLateText.length;
+        if (cur > prevLateLen) {
+          lateDeltas.push(cur - prevLateLen);
+          prevLateLen = cur;
+        }
+      }
+      assert.equal(prevLateLen, hugeLateText.length, "迟到大包补齐后必须完整展示");
+      const lateTotal = hugeLateText.length - prefixA.length;
+      const lateMaxStep = Math.max(...lateDeltas);
+      assert.ok(
+        lateMaxStep <= Math.ceil(lateTotal * 0.1) + 2,
+        `重连 >80ms 后迟到大包仍不得被首小包锁死致截止帧突刺（总补出 ${lateTotal} 字，最大单帧 ${lateMaxStep} 字）`,
+      );
+
+      // 场景 8：用户主动停止/报错调用 disarm + clear 仍立即清空，且 document.hidden / prefers-reduced-motion 维持直刷
+      pacerStoreMod.disarmStreamPacerReconnectCatchup("th-reconnect-15");
+      pacerStoreMod.clearProtocolStreamPacerForThread("th-reconnect-15", store, { force: true });
+      assert.equal(store.getDisplayedLengthSnapshot(key15).displayedLength, -1, "显式停止/终态强制清理后 Store 游标须立即复位为 -1");
+
+      const prevDoc = globalThis.document;
+      try {
+        globalThis.document = { hidden: true, addEventListener() {}, removeEventListener() {} };
+        const hiddenKey = "th-hidden:item-a:text";
+        pacerStoreMod.armStreamPacerReconnectCatchup("th-hidden");
+        const hiddenRes = pacerProto.syncStreamText(hiddenKey, fullAB, { running: true, catchup: true });
+        assert.equal(hiddenRes.text, fullAB, "document.hidden 后台态下重连补齐仍保持既有立即直刷行为");
+        assert.equal(hiddenRes.active, false);
+      } finally {
+        globalThis.document = prevDoc;
+      }
+
+      const prevMatchMedia = globalThis.matchMedia;
+      try {
+        globalThis.matchMedia = q => ({
+          matches: String(q).includes("prefers-reduced-motion"),
+          addEventListener() {},
+          removeEventListener() {},
+        });
+        const motionKey = "th-reduced:item-a:text";
+        pacerStoreMod.armStreamPacerReconnectCatchup("th-reduced");
+        const motionRes = pacerProto.syncStreamText(motionKey, fullAB, { running: true, catchup: true });
+        assert.equal(motionRes.text, fullAB, "prefers-reduced-motion 开启时重连补齐仍保持既有立即直刷行为");
+        assert.equal(motionRes.active, false);
+      } finally {
+        globalThis.matchMedia = prevMatchMedia;
+      }
+
+      // 场景 9（MUST-2）：后端 RecvError::Lagged 下发无 threadId 的全局 remote/resync 时，
+      // EventsBridge 武装活跃流式会话后绝不得再调用无参 clearAllPacerEntries() 摧毁前缀与 1 秒平滑补出窗口。
+      const [eventsBridgeMod, threadLiveMod, receiptMod, sidebarMod, sessionMod] = await Promise.all([
+        importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts"),
+        importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts"),
+        importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+        importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts"),
+        importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts"),
+      ]);
+      const globalResyncThreadId = "th-global-resync-lagged";
+      const idleStaleThreadId = "th-idle-stale";
+      const globalResyncKey = `${globalResyncThreadId}:item-lagged:text`;
+      const idleStaleKey = `${idleStaleThreadId}:item-old:text`;
+      const liveStore = threadLiveMod.createThreadLiveStore({ maxRetainedThreads: 4 });
+      const receiptStore = receiptMod.createReceiptStore();
+      const sidebarStore = sidebarMod.createSidebarStore();
+      const sessionStore = sessionMod.useSessionStore;
+      liveStore.getState().putLiveSnapshot(globalResyncThreadId, {
+        thread: { id: globalResyncThreadId, backend: "antigravity", status: { type: "running" } },
+        turns: [{ id: "turn-lagged-1", status: "inProgress", items: [{ id: "item-lagged", type: "agentMessage", status: "inProgress", text: prefixA }] }],
+        syncState: "live",
+      });
+      pacerProto.syncStreamText(globalResyncKey, prefixA, { running: true, seedIfNew: true });
+      store.publishDisplayedLength(globalResyncKey, prefixA.length, true);
+      store.publishDisplayedLength(idleStaleKey, 12, false);
+
+      const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+        threadLiveStore: liveStore,
+        receiptStore,
+        sidebarStore,
+        sessionStore,
+        streamPacerStore: store,
+        getSelectedThreadId: () => globalResyncThreadId,
+      });
+      t += 2000;
+      clock.setNow(t);
+      // 模拟 http_api/events_stream.rs (RecvError::Lagged) 下发无 threadId 的 {"method":"remote/resync"}
+      bridge.receive({ method: "remote/resync", params: {} });
+
+      assert.equal(
+        pacerStoreMod.isStreamPacerReconnectArmed(globalResyncThreadId),
+        true,
+        "无 threadId 的 remote/resync 必须保持活跃流式会话处于重连补出武装态",
+      );
+      assert.equal(
+        store.getDisplayedLengthSnapshot(globalResyncKey).displayedLength,
+        prefixA.length,
+        "无 threadId 的 remote/resync 不得清空活跃流式会话的已展示前缀游标",
+      );
+      assert.equal(store.getDisplayedLengthSnapshot(idleStaleKey).displayedLength, -1, "无 threadId 的 remote/resync 应同步清理非活跃/未武装的陈旧节拍条目");
+      assert.equal(
+        pacerStoreMod.hasPreservedStreamPacerCatchup(globalResyncKey, fullAB),
+        true,
+        "无 threadId 的 remote/resync 后必须保留流式前缀快照供重同步补出",
+      );
+
+      // 紧接着补读大段积压增量并按 60Hz 推进：单帧补出占比必须 <= 10% 且无前缀回退
+      const globalCatchupRes = pacerProto.syncStreamText(globalResyncKey, fullAB, { running: true });
+      assert.equal(globalCatchupRes.text, prefixA, "无 threadId remote/resync 补齐首调用必须从已展示前缀平滑起步，严禁瞬间直灌全文");
+      const globalDeltas = [];
+      let prevGlobalLen = prefixA.length;
+      for (let frame = 0; frame < 75 && clock.hasPendingRaf(); frame += 1) {
+        t += 16.67;
+        clock.runFrame(t);
+        const cur = pacerProto.streamPacerRenderState(globalResyncKey).displayedLength;
+        assert.ok(cur >= prevGlobalLen, "无 threadId remote/resync 补出期间严禁前缀回退");
+        if (cur > prevGlobalLen) {
+          globalDeltas.push(cur - prevGlobalLen);
+          prevGlobalLen = cur;
+        }
+      }
+      assert.equal(prevGlobalLen, fullAB.length, "无 threadId remote/resync 1 秒补出后必须完整到达全文");
+      const globalMaxShare = Math.max(...globalDeltas) / (fullAB.length - prefixA.length);
+      assert.ok(globalMaxShare <= 0.105, `无 threadId remote/resync 单帧补出占比须 <= 10%（实测 ${(globalMaxShare * 100).toFixed(2)}%）`);
+      sidebarStore.getState().dispose();
+    } finally {
+      dispose();
+      pacerStoreMod.disarmStreamPacerReconnectCatchup("*");
       pacerProto.clearStreamPacer("*");
     }
   });

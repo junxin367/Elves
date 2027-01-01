@@ -649,6 +649,32 @@
   background-color: transparent;
 }
 
+/*
+ * 用户要求（阶段 4 · 4-8 / UI-044）：透明与背景图滚动容器常驻 GPU 合成层、流式列表防拆合与底部停靠输入区合成隔离：
+ * 1. 激活槽 [role="log"] 显式设置 will-change: scroll-position 常驻独立 OverflowScrolling 合成层，避免退化至 BODY 单层做主线程局部脏矩形擦写引发 -8px 漏刷重影；
+ *    无背景图时保持实色 var(--bg) 保护 Windows ClearType 亚像素抗锯齿，开启背景图片（:root[data-has-background="true"]）时覆写 transparent 透出底层固定 #remote-background；
+ * 2. 严禁给后台隐藏保活槽（data-keepalive-active="false"）加 will-change，防止 3 个后台保活槽常驻多余显存图层（E33.inactiveSlotLayers = 0）；
+ * 3. 流式自动跟底期列表常驻 will-change: transform，避免 transcriptFollowGlide.ts WAAPI 间歇启停反复拆合图层（进出流式 <= 2 次），并将词元渐显约束在滚动子树内；
+ * 4. 底部停靠输入区（composer-dock-stage / composer-area）开启 isolation: isolate 独立合成边界，阻断上方短消息悬停过渡连带触发输入区 Overlap 层反复升降。
+ */
+[data-engine="virtual-transcript"][data-keepalive-active="true"] > [role="log"] {
+  will-change: scroll-position;
+  background-color: var(--bg);
+}
+
+:root[data-has-background="true"] [data-engine="virtual-transcript"][data-keepalive-active="true"] > [role="log"] {
+  background-color: transparent;
+}
+
+[data-engine="virtual-transcript"][data-keepalive-active="true"][data-streaming="true"][data-auto-follow="true"] [data-role="virtual-transcript-list"] {
+  will-change: transform;
+}
+
+.conversation-pane > [data-role="composer-dock-stage"],
+.conversation-pane > [data-role="composer-area"] {
+  isolation: isolate;
+}
+
 /* 会话顶栏与右侧标签页顶栏不归入 --side-tint 组：无背景图时均由自身 72% sRGB 半透明 --bg 承载，开启背景图时由下方规则统一为 36% 轻度透明 + 毛玻璃（避免左右交界色差断层）。 */
 :root[data-has-background="true"] [data-slot="main-navigation"],
 :root[data-has-background="true"] [data-main-navigation="true"],

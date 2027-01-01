@@ -96,9 +96,21 @@ function collectDirectQuoteLabel(node: Node, bucket: Set<HTMLElement>): void {
   if (label) bucket.add(label);
 }
 
+function isCodeHighlightSubtreeNode(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (tag === "SPAN") {
+    const cls = el.className;
+    if (typeof cls === "string" && cls.startsWith("elves-hl-")) return true;
+    if (el.hasAttribute("data-code-bucket")) return true;
+  }
+  return tag === "CODE" || tag === "PRE";
+}
+
 function collectQuoteLabelsFromNode(node: Node, bucket: Set<HTMLElement>): void {
   if (node.nodeType === 1) {
     const el = node as HTMLElement;
+    // 阶段 4（MUST-7）：跳过 Shiki 代码块分桶/分词 span 与 pre/code 子树（其中永不含引用/芯片标签），消除长会话快滚重挂时数百次无谓 DOM 扫描。
+    if (isCodeHighlightSubtreeNode(el)) return;
     if (typeof el.matches === "function" && el.matches(QUOTE_FADE_LABEL_SELECTOR)) {
       bucket.add(el);
     }
@@ -113,7 +125,7 @@ function collectQuoteLabelsFromNode(node: Node, bucket: Set<HTMLElement>): void 
   }
   if (node.nodeType === 3) {
     const parent = node.parentElement;
-    if (parent && typeof parent.closest === "function") {
+    if (parent && !isCodeHighlightSubtreeNode(parent) && typeof parent.closest === "function") {
       const label = parent.closest<HTMLElement>(QUOTE_FADE_LABEL_SELECTOR);
       if (label) bucket.add(label);
     }

@@ -46,7 +46,14 @@ import {
 } from "../../stores/receiptStore";
 import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary, useSessionStore } from "../../stores/sessionStore";
 import { type SidebarStoreHook, type UnreadBadgeSnapshotInput, useSidebarStore } from "../../stores/sidebarStore";
-import { type StreamPacerExternalStore, bindHostStreamPacer, clearProtocolStreamPacerForThread, streamPacerExternalStore } from "../../stores/streamPacerStore";
+import {
+  type StreamPacerExternalStore,
+  armStreamPacerReconnectCatchup,
+  bindHostStreamPacer,
+  clearProtocolStreamPacerForThread,
+  disarmStreamPacerReconnectCatchup,
+  streamPacerExternalStore,
+} from "../../stores/streamPacerStore";
 import {
   type AnchoredCompactionEntry,
   type IngestThreadMetaInput,
@@ -902,9 +909,54 @@ class WorkspaceEventsBridgeImpl {
     return queuedMessages;
   }
 
+  private isThreadActivelyStreaming(threadId: string): boolean {
+    if (!threadId) return false;
+    const slice = this.threadLiveStore.getState().byThreadId[threadId];
+    if (slice) {
+      if (isThreadSliceActive(slice) || Boolean(slice.thread?.passiveActiveTurnId)) return true;
+      if (
+        Array.isArray(slice.turns) &&
+        slice.turns.some(
+          turn =>
+            turn?.status === "inProgress" ||
+            (Array.isArray(turn?.items) && turn.items.some((item: { readonly status?: unknown } | null | undefined) => item?.status === "inProgress")),
+        )
+      ) {
+        return true;
+      }
+    }
+    return this.streamPacerStore
+      .getTrackedKeys()
+      .some(key => (key.startsWith(`${threadId}:`) || key.includes(`:${threadId}:`)) && this.streamPacerStore.getDisplayedLengthSnapshot(key).isStreaming);
+  }
+
+  private armReconnectCatchupForStreamingThreads(threadId?: string | null): boolean {
+    const target = typeof threadId === "string" ? threadId.trim() : "";
+    if (target) {
+      if (!this.isThreadActivelyStreaming(target)) return false;
+      armStreamPacerReconnectCatchup(target);
+      return true;
+    }
+    const activeIds = new Set<string>();
+    for (const tid of Object.keys(this.threadLiveStore.getState().byThreadId)) {
+      if (this.isThreadActivelyStreaming(tid)) activeIds.add(tid);
+    }
+    for (const key of this.streamPacerStore.getTrackedKeys()) {
+      if (!this.streamPacerStore.getDisplayedLengthSnapshot(key).isStreaming) continue;
+      const raw = key.startsWith("pane:") ? key.split(":")[2] : key.split(":")[0];
+      if (raw) activeIds.add(raw);
+    }
+    if (activeIds.size === 0) return false;
+    for (const tid of activeIds) {
+      armStreamPacerReconnectCatchup(tid);
+    }
+    return true;
+  }
+
   private clearThreadLiveRuntime(threadId: string, touched: Set<TouchedStoreName>): void {
+    disarmStreamPacerReconnectCatchup(threadId);
     this.threadLiveStore.getState().removeThread(threadId);
-    this.streamPacerStore.clearThreadPacerEntries(threadId);
+    this.streamPacerStore.clearThreadPacerEntries(threadId, { force: true });
     addTouched(touched, "threadLive", "streamPacer", "receipt");
   }
 
@@ -943,6 +995,8 @@ class WorkspaceEventsBridgeImpl {
       return this.result(method, asText(params.threadId), touched, refresh);
     }
     if (method === "remote/fluctuation") {
+      // 阶段 4（4-2）：网络波动断流前冻结活跃流式会话已展示前缀基准，供重连后 1 秒窗口平滑补出。
+      this.armReconnectCatchupForStreamingThreads(null);
       this.options.onConnectionFluctuation?.(asText(params.reason) ?? "offline", params);
       return this.result(method, null, touched);
     }
@@ -955,6 +1009,8 @@ class WorkspaceEventsBridgeImpl {
         this.options.onUnauthorized?.();
         return this.result(method, null, touched);
       } else if (available) {
+        // 阶段 4（4-2）：重连恢复前武装活跃流式会话的 1 秒受控补出窗口，保留已渲染前缀零回退。
+        this.armReconnectCatchupForStreamingThreads(null);
         // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/conversation/events.js:387
         // SSE 重连后立即失效未消费的一次性本地编辑回声凭证，绝不误吞重连后的外部真实回退。
         clearCompletedLocalEditReverts();
@@ -967,12 +1023,16 @@ class WorkspaceEventsBridgeImpl {
         touched.add("threadLive");
         this.options.onReconnectRefresh?.();
       } else {
+        // 阶段 4（4-2）：断线宽限期间保留活跃流式会话已展示前缀基准，不因清空游标造成闪白或重连瞬间整段突刺。
+        const armedStreaming = this.armReconnectCatchupForStreamingThreads(null);
         // 若连接生命周期编排层接管断流并进入 4.5s～6s 软重连宽限态，保持界面交互与 connected=true 不中断。
         if (this.options.onDisconnected?.(asText(params.reason) ?? "stream-error", params) === true) {
           return this.result(method, null, touched);
         }
-        this.streamPacerStore.clearAllPacerEntries();
-        touched.add("streamPacer");
+        if (!armedStreaming) {
+          this.streamPacerStore.clearAllPacerEntries();
+          touched.add("streamPacer");
+        }
       }
       this.sessionStore.getState().syncFromCoreState({ connected: serviceConnected, transportConnected: available });
       touched.add("session");
@@ -1016,12 +1076,20 @@ class WorkspaceEventsBridgeImpl {
         if (shouldRefreshSidebar) this.options.onScheduleSidebarRefresh?.(method);
         return this.result(method, tid, touched, shouldRefreshSidebar);
       }
+      // 阶段 4（4-2）：流式执行中发生 remote/resync 补拉历史增量时保留已展示前缀基准，交由 StreamPacer 1 秒补出窗口平滑推进；
+      // 仅在轮次已终结（非活跃流式）时释放旧节拍项与波次水位。
       if (tid) {
-        this.streamPacerStore.clearThreadPacerEntries(tid);
-        clearWaveWatermarksForThread(tid);
-      } else {
-        this.streamPacerStore.clearAllPacerEntries();
+        if (!this.armReconnectCatchupForStreamingThreads(tid)) {
+          this.streamPacerStore.clearThreadPacerEntries(tid, { force: true });
+          clearWaveWatermarksForThread(tid);
+        }
+      } else if (!this.armReconnectCatchupForStreamingThreads(null)) {
+        this.streamPacerStore.clearAllPacerEntries({ force: true });
         clearAllWaveWatermarks();
+      } else {
+        // 全局 remote/resync（如后端 RecvError::Lagged 下发无 threadId 的 resync）已武装活跃流式会话时，
+        // 仅清理非活跃/未武装条目，严禁无参清空并解除流式前缀与 1 秒平滑补出保护。
+        this.streamPacerStore.clearAllPacerEntries({ preserveReconnectCatchup: true });
       }
       addTouched(touched, "streamPacer", "threadLive");
       if (tid) {
@@ -1337,7 +1405,7 @@ class WorkspaceEventsBridgeImpl {
         touched.add("threadLive");
       }
     }
-    if (clearProtocolStreamPacerForThread(threadId, this.streamPacerStore) > 0) {
+    if (clearProtocolStreamPacerForThread(threadId, this.streamPacerStore, { force: true }) > 0) {
       addTouched(touched, "streamPacer");
     }
   }
@@ -2205,7 +2273,7 @@ class WorkspaceEventsBridgeImpl {
           completedStatusType === "interrupted" ||
           completedStatusType === "cancelled" ||
           completedStatusType === "canceled") &&
-        clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0
+        clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore, { force: true }) > 0
       ) {
         addTouched(touched, "streamPacer");
       }
@@ -2489,7 +2557,7 @@ class WorkspaceEventsBridgeImpl {
     }
     if (nativeError) {
       if (nativeError.terminal) {
-        if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
+        if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore, { force: true }) > 0) {
           addTouched(touched, "streamPacer");
         }
         const base = existingTurns.find(entry => entry.id === turnId) ?? { id: turnId, items: [] };

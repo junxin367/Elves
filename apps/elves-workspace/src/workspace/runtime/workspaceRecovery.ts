@@ -297,3 +297,169 @@ export async function cleanupLegacyQueuedEditStorage(options: CleanupLegacyQueue
     validFailedRecoveries: Array.from(validById.values()),
   };
 }
+
+export interface PersistableTranscriptTurnLike {
+  readonly id: string;
+  readonly status?: unknown;
+  readonly [key: string]: unknown;
+}
+
+export interface PersistableTranscriptSnapshotLike {
+  readonly turns?: readonly PersistableTranscriptTurnLike[];
+  readonly transcriptEvents?: readonly { readonly turnId?: string }[] | unknown;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * OPT-032（阶段 4 · 4-4）：提取可持久化终态轮次（completed/failed/interrupted）展示快照载荷。
+ * 保持纯对象引用过滤（O(turns.length)），不执行 JSON.stringify，供 stagePending 叠加层与空闲写盘共用。
+ */
+export function buildPersistableTranscriptPayload(snapshot: PersistableTranscriptSnapshotLike | null | undefined): Record<string, unknown> | null {
+  if (!snapshot || !Array.isArray(snapshot.turns)) return null;
+  const allTurns = snapshot.turns;
+  const completed = allTurns.filter(turn => turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted");
+  if (completed.length === 0) return null;
+  if (completed.length === allTurns.length) {
+    return snapshot as unknown as Record<string, unknown>;
+  }
+  const completedIds = new Set(completed.map(turn => turn.id));
+  const rawEvents = Array.isArray(snapshot.transcriptEvents) ? (snapshot.transcriptEvents as readonly { readonly turnId?: string }[]) : [];
+  return {
+    ...(snapshot as unknown as Record<string, unknown>),
+    turns: completed,
+    transcriptEvents: rawEvents.filter(event => typeof event?.turnId === "string" && completedIds.has(event.turnId)),
+    followMessages: true,
+    scrollTop: 0,
+    anchor: null,
+  };
+}
+
+export interface ScheduleIdleTranscriptPersistOptions {
+  readonly run: () => void;
+  readonly isForegroundBusy: () => boolean;
+  readonly useCustomTimer: boolean;
+  readonly setTimer: (callback: () => void, delayMs: number) => unknown;
+  readonly clearTimer: (timerId: unknown) => void;
+}
+
+export interface ScheduledTranscriptPersistHandle {
+  timer: unknown;
+  readonly cancel: () => void;
+}
+
+/**
+ * OPT-032（阶段 4 · 4-4）：将切出会话后的非紧急展示缓存序列化与 IndexedDB 写盘推迟到新会话首屏落稳后的空闲窗口。
+ * - 自定义定时器单测（useCustomTimer=true）保持 60ms 探针并等待在途首读结束后执行，100% 兼容既有单测句柄断言；
+ * - 真实浏览器环境先等待新会话在途读取完成 + 连续 2 帧 requestAnimationFrame 首屏绘制落地，再经 requestIdleCallback（回退 180ms 宏任务）执行，绝不抢占新会话首屏主线程。
+ */
+export function scheduleIdleTranscriptPersist(options: ScheduleIdleTranscriptPersistOptions): ScheduledTranscriptPersistHandle {
+  const { run, isForegroundBusy, useCustomTimer, setTimer, clearTimer } = options;
+  let cancelled = false;
+  let rafId1: number | null = null;
+  let rafId2: number | null = null;
+  let idleId: number | null = null;
+  let probes = 0;
+  const maxBusyProbes = 30;
+
+  const win =
+    typeof globalThis !== "undefined"
+      ? (globalThis as {
+          readonly requestAnimationFrame?: (cb: () => void) => number;
+          readonly cancelAnimationFrame?: (id: number) => void;
+          readonly requestIdleCallback?: (cb: () => void, opts?: { readonly timeout?: number }) => number;
+          readonly cancelIdleCallback?: (id: number) => void;
+        })
+      : {};
+
+  const handle: ScheduledTranscriptPersistHandle = {
+    timer: null,
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (handle.timer !== null && handle.timer !== undefined) {
+        clearTimer(handle.timer);
+        handle.timer = null;
+      }
+      if (rafId1 !== null && typeof win.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId1);
+        rafId1 = null;
+      }
+      if (rafId2 !== null && typeof win.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId2);
+        rafId2 = null;
+      }
+      if (idleId !== null && typeof win.cancelIdleCallback === "function") {
+        win.cancelIdleCallback(idleId);
+        idleId = null;
+      }
+    },
+  };
+
+  if (useCustomTimer) {
+    const onCustomTimer = () => {
+      handle.timer = null;
+      if (cancelled) return;
+      if (isForegroundBusy() && probes < maxBusyProbes) {
+        probes += 1;
+        handle.timer = setTimer(onCustomTimer, 60);
+        return;
+      }
+      run();
+    };
+    handle.timer = setTimer(onCustomTimer, 60);
+    return handle;
+  }
+
+  const dispatchIdleCommit = () => {
+    if (cancelled) return;
+    if (typeof win.requestIdleCallback === "function") {
+      idleId = win.requestIdleCallback(
+        () => {
+          idleId = null;
+          if (!cancelled) run();
+        },
+        { timeout: 1500 },
+      );
+      return;
+    }
+    handle.timer = setTimer(() => {
+      handle.timer = null;
+      if (!cancelled) run();
+    }, 180);
+  };
+
+  const waitPostFirstPaint = () => {
+    if (cancelled) return;
+    const reqRaf = win.requestAnimationFrame;
+    if (typeof reqRaf === "function") {
+      rafId1 = reqRaf(() => {
+        rafId1 = null;
+        if (cancelled) return;
+        rafId2 = reqRaf(() => {
+          rafId2 = null;
+          if (cancelled) return;
+          handle.timer = setTimer(() => {
+            handle.timer = null;
+            dispatchIdleCommit();
+          }, 120);
+        });
+      });
+      return;
+    }
+    dispatchIdleCommit();
+  };
+
+  const pollUntilForegroundSettled = () => {
+    handle.timer = null;
+    if (cancelled) return;
+    if (isForegroundBusy() && probes < maxBusyProbes) {
+      probes += 1;
+      handle.timer = setTimer(pollUntilForegroundSettled, 80);
+      return;
+    }
+    waitPostFirstPaint();
+  };
+
+  handle.timer = setTimer(pollUntilForegroundSettled, 80);
+  return handle;
+}

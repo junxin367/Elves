@@ -21,6 +21,7 @@ import {
   canNestedVerticalScrollConsume,
   computeShrinkBufferCapPx,
   createScrollAnchorController,
+  installTranscriptVisibilityWakeListener,
   MAX_SCROLL_SHRINK_BUFFER_PX,
   MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO,
   SCROLL_BUTTON_SHOW_THRESHOLD_PX,
@@ -31,8 +32,13 @@ import { Virtualizer } from "@tanstack/virtual-core";
 import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-const { captureFirstVisibleRowAnchor, computeCenteredScrollTopForElement, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } =
-  await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
+const {
+  captureFirstVisibleRowAnchor,
+  computeAbsorbableStreamingShrinkPx,
+  computeCenteredScrollTopForElement,
+  createTranscriptAnchorExecutor,
+  decideShrinkBufferPolicy,
+} = await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
 const {
   anchorVirtualizerToEstimatedBottom,
   buildTranscriptFollowOptions,
@@ -3475,4 +3481,342 @@ test("阶段 3.5+3.6 联合返工（R35-1 / R35-2）：保活槽重激活恢复�
     "R35-2：.scroll-working-dots 必须带 pointer-events-none",
   );
   assert.match(btnSlice, /function JumpBottomArrowIcon[\s\S]{0,420}pointer-events-none/, "R35-2：JumpBottomArrowIcon <svg> 必须带 pointer-events-none");
+});
+
+test("阶段 4（4-9 / OPT-049 P-1）：流式独立 assistant 行收编进同轮 activity 行的净减高计入 --messages-shrink-buffer，轮末折叠/手动切换/调宽/切会话仍返回 0", () => {
+  // 1) 纯函数直测：独立流式 assistant 行（带底栏占位 80px）卸载并收编进同轮新增或增长的 activity 行，吸收净减高 36px
+  const prevWave0 = new Map([
+    ["s1::t1:pending-thinking", { height: 32, absorbable: false, role: "activity", turnKey: "turn:t1" }],
+    ["s1::msg-c1", { height: 80, absorbable: true, role: "assistant", turnKey: "turn:t1" }],
+  ]);
+  const curWave0 = new Map([["s1::t1-activity-1", { height: 76, absorbable: false, role: "activity", turnKey: "turn:t1" }]]);
+  assert.equal(
+    computeAbsorbableStreamingShrinkPx(prevWave0, curWave0),
+    36,
+    "首波独立流式说明（32+80=112px）收编进新建 ActivityGroup（76px）时必须返回 36px 净减高",
+  );
+
+  const prevWave1 = new Map([
+    ["s1::t1-activity-1", { height: 120, absorbable: false, role: "activity", turnKey: "turn:t1" }],
+    ["s1::msg-c2", { height: 80, absorbable: true, role: "assistant", turnKey: "turn:t1" }],
+  ]);
+  const curWave1 = new Map([["s1::t1-activity-1", { height: 164, absorbable: false, role: "activity", turnKey: "turn:t1" }]]);
+  assert.equal(
+    computeAbsorbableStreamingShrinkPx(prevWave1, curWave1),
+    36,
+    "次波独立流式说明（80px）收编进同轮既有增长 ActivityGroup（120->164px）时必须返回 36px 净减高",
+  );
+
+  // 排除项：轮末自动折叠（cur 为空或 activity 自身变矮）、跨轮次不匹配、手动折行/Mermaid 切换均返回 0
+  assert.equal(computeAbsorbableStreamingShrinkPx(prevWave1, new Map()), 0, "轮末 turn/completed 退出流式态时不得吸收减高");
+  const curCollapsedActivity = new Map([["s1::t1-activity-1", { height: 32, absorbable: false, role: "activity", turnKey: "turn:t1" }]]);
+  assert.equal(computeAbsorbableStreamingShrinkPx(prevWave1, curCollapsedActivity), 0, "ActivityGroup 折叠变矮（120->32px）严禁误判为收编吸收");
+  const curOtherTurn = new Map([["s1::t2-activity-1", { height: 164, absorbable: false, role: "activity", turnKey: "turn:t2" }]]);
+  assert.equal(computeAbsorbableStreamingShrinkPx(prevWave1, curOtherTurn), 0, "跨轮次/切会话不同 turnId 的 activity 行不得误吸收");
+
+  // 2) 执行器联动：包含新挂载 activity 行的首波收编帧同样写入 --messages-shrink-buffer，而轮末自动折叠、手动非吸收令牌、调宽与切会话立即清零
+  withMockAnchorEnv({ width: 960, height: 640, initialTop: 1272, initialHeight: 1912 }, env => {
+    let streamingOrRunning = true;
+    let listWidth = 960;
+    const makeTypedRow = (idx, id, role, streaming, turnId, top, h) => ({
+      isConnected: true,
+      hasAttribute: attr => attr === "data-index",
+      getAttribute: attr => {
+        if (attr === "data-index") return String(idx);
+        if (attr === "data-row-id" || attr === "data-row-key") return id;
+        if (attr === "data-row-role") return role;
+        if (attr === "data-row-streaming") return streaming ? "true" : null;
+        if (attr === "data-turn-id") return turnId;
+        return null;
+      },
+      getBoundingClientRect: () => ({
+        top: top - env.getTop(),
+        bottom: top - env.getTop() + h,
+        left: 0,
+        right: listWidth,
+        width: listWidth,
+        height: h,
+      }),
+    });
+
+    const pendingRow = makeTypedRow(10, "t1:pending-thinking", "activity", false, "t1", 1800, 32);
+    const streamingReplyRow = makeTypedRow(11, "msg-c1", "assistant", true, "t1", 1832, 80);
+    const list = {
+      isConnected: true,
+      get clientWidth() {
+        return listWidth;
+      },
+      children: [pendingRow, streamingReplyRow],
+      querySelector: () => null,
+    };
+
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    controller.syncScrollTop(1272);
+    const settledInfos = [];
+    const exec = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => env.scroller,
+      getListEl: () => list,
+      getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: streamingOrRunning }),
+      onLayoutSettled: (_s, _l, info) => settledInfos.push(info),
+    });
+    exec.attach();
+    exec.observeRow(pendingRow);
+    exec.observeRow(streamingReplyRow);
+    env.triggerResize([{ target: pendingRow }, { target: streamingReplyRow }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0);
+
+    // 工具到达：独立 streaming assistant 行卸载，新挂载同轮 t1-activity-1（76px），总高 1912 -> 1876（-36px）；
+    // 真实浏览器中 itemsLength 变化会先触发 useLayoutEffect -> attach()，且 Chromium 在派发 ResizeObserver 前会先把 scrollTop 向下钳位 36px（1272 -> 1236），
+    // 均不得提前覆盖 prevRealContentHeight/prevMountedRows 或误判为向上滚动而吞掉缓冲。
+    const consolidatedActivityRow = makeTypedRow(10, "t1-activity-1", "activity", false, "t1", 1800, 76);
+    list.children = [consolidatedActivityRow];
+    exec.unobserveRow(pendingRow);
+    exec.unobserveRow(streamingReplyRow);
+    exec.observeRow(consolidatedActivityRow);
+    env.setTotalHeight(1876);
+    env.scroller.scrollTop = 1236;
+    exec.attach();
+    env.triggerResize([{ target: consolidatedActivityRow }]);
+    assert.equal(controller.getState().shrinkBufferPx, 36, "新挂载同轮 ActivityGroup 收编独立流式说明时必须垫入 36px 收缩缓冲");
+    assert.equal(env.scroller.style.getPropertyValue("--messages-shrink-buffer"), "36px");
+    assert.equal(settledInfos.at(-1)?.absorbedShrink, true, "收编吸收减高帧必须通知 followGlide 跳过整表下滑过渡，避免回垫后视口反弹");
+
+    // 手动切换 Mermaid / 代码折行（markNonAbsorbingChange）：必须立即清零缓冲且不吸收变矮
+    exec.markNonAbsorbingChange();
+    env.setTotalHeight(1840);
+    env.triggerResize([{ target: consolidatedActivityRow }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "手动折行/Mermaid 切换不得吸收减高");
+    assert.equal(env.scroller.style.getPropertyValue("--messages-shrink-buffer"), "");
+
+    // 次波再次收编垫入 36px 后，调宽 >= 1px 必须立即清零缓冲
+    const secondStreamingRow = makeTypedRow(11, "msg-c2", "assistant", true, "t1", 1876, 80);
+    list.children = [consolidatedActivityRow, secondStreamingRow];
+    exec.observeRow(secondStreamingRow);
+    env.setTotalHeight(1920);
+    env.triggerResize([{ target: secondStreamingRow }]);
+    const grownActivityRow = makeTypedRow(10, "t1-activity-1", "activity", false, "t1", 1800, 120);
+    list.children = [grownActivityRow];
+    exec.unobserveRow(secondStreamingRow);
+    env.setTotalHeight(1884);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(controller.getState().shrinkBufferPx, 36, "既有同轮 ActivityGroup 增高收编次波说明时同样必须垫入 36px 缓冲");
+
+    listWidth = 920;
+    env.scroller.clientWidth = 920;
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "容器调宽 >= 1px 必须清零收缩缓冲");
+
+    // 轮末 ActivityGroup 自动折叠（isStreamingOrRunning=false，高度骤减 200px，E2b①/②）：严禁吸收
+    streamingOrRunning = false;
+    const finalCollapsedActivity = makeTypedRow(10, "t1-activity-1", "activity", false, "t1", 1800, 32);
+    const finalReply = makeTypedRow(11, "msg-final", "assistant", false, "t1", 1832, 120);
+    list.children = [finalCollapsedActivity, finalReply];
+    env.setTotalHeight(1684);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "轮末 ActivityGroup 自动折叠不得写入收缩缓冲（守护 E2b①/②）");
+
+    // 4.5) MUST-3 回归：isStreamingOrRunning=true 期间（如 Codex 停止钩子或 AGY splitEnd 间隙），
+    // 原地定态完成的 assistant 行失去 data-row-streaming="true" 但仍挂载在 DOM 中时，绝不得被误判为“已卸载流式行”并命中同轮折叠 activity 错垫收缩缓冲。
+    streamingOrRunning = true;
+    const foldedActRow = makeTypedRow(10, "t2-activity-1", "activity", false, "t2", 1800, 32);
+    const liveReplyRow = makeTypedRow(11, "msg-settled-in-place", "assistant", true, "t2", 1832, 120);
+    const unrelatedShrinkRow = makeTypedRow(9, "msg-older-1", "assistant", false, "t0", 1680, 120);
+    list.children = [unrelatedShrinkRow, foldedActRow, liveReplyRow];
+    exec.observeRow(unrelatedShrinkRow);
+    exec.observeRow(foldedActRow);
+    exec.observeRow(liveReplyRow);
+    env.setTotalHeight(1952);
+    env.scroller.scrollTop = 1312;
+    env.triggerResize([{ target: liveReplyRow }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0);
+
+    // 仅将 liveReplyRow 的 data-row-streaming 切换为 "false"（仍在 DOM 中，未卸载），同时同帧发生非流式减高 -24px
+    const settledInPlaceRow = makeTypedRow(11, "msg-settled-in-place", "assistant", false, "t2", 1808, 120);
+    const shrunkUnrelatedRow = makeTypedRow(9, "msg-older-1", "assistant", false, "t0", 1680, 96);
+    list.children = [shrunkUnrelatedRow, foldedActRow, settledInPlaceRow];
+    env.setTotalHeight(1928);
+    env.scroller.scrollTop = 1288;
+    const beforeSettledCount = settledInfos.length;
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(
+      controller.getState().shrinkBufferPx,
+      0,
+      "isStreamingOrRunning=true 下原地定态完成但仍在 DOM 中的 assistant 行绝不得误算入 waveConsolidationShrink",
+    );
+    assert.equal(
+      settledInfos.slice(beforeSettledCount).at(-1)?.absorbedShrink,
+      false,
+      "原地定态完成的 assistant 行未卸载，不得错置 absorbedShrink=true / skipListGlide=true",
+    );
+    // 同步核对纯函数 computeAbsorbableStreamingShrinkPx 传入 curMountedKeys 同样返回 0
+    const prevInPlace = new Map([
+      ["t2-activity-1", { height: 32, absorbable: false, role: "activity", turnKey: "turn:t2", index: 10 }],
+      ["msg-settled-in-place", { height: 120, absorbable: true, role: "assistant", turnKey: "turn:t2", index: 11 }],
+    ]);
+    const curInPlace = new Map([["t2-activity-1", { height: 32, absorbable: false, role: "activity", turnKey: "turn:t2", index: 10 }]]);
+    assert.equal(
+      computeAbsorbableStreamingShrinkPx(prevInPlace, curInPlace, {
+        isAutoFollow: true,
+        scrolledUp: false,
+        curMountedKeys: new Set(["t2-activity-1", "msg-settled-in-place"]),
+      }),
+      0,
+      "纯函数在 curMountedKeys 包含目标行时必须返回 0",
+    );
+    // 两帧收编（R2）：上一帧原地转定态（保留候选高度、本帧不垫缓冲），下一帧真正卸载收编进同轮增长的 activity 时仍须完整吸收 36px 净减高
+    const consolidatedActRow = makeTypedRow(10, "t2-activity-1", "activity", false, "t2", 1800, 116);
+    list.children = [shrunkUnrelatedRow, consolidatedActRow];
+    env.setTotalHeight(1892);
+    env.scroller.scrollTop = 1252;
+    env.triggerResize([{ target: consolidatedActRow }]);
+    assert.equal(controller.getState().shrinkBufferPx, 36, "两帧先定态后收编仍须吸收 36px 收缩缓冲（R2）");
+
+    // 切会话重置：缓冲保持 0
+    controller.reset({ autoFollow: true });
+    exec.syncBaseline();
+    assert.equal(controller.getState().shrinkBufferPx, 0);
+    exec.dispose();
+  });
+});
+
+test("阶段 4（4-9 / OPT-049 P-2）：autoFollow=true 禁闪回底圆钮、脱附 >100px 正常显隐，且后台切回前台同帧贴底同步按钮", () => {
+  const controller = createScrollAnchorController({ initialAutoFollow: true });
+  controller.syncScrollTop(18000);
+
+  // 1) autoFollow === true 时后台流式瞬态撑高（distanceFromBottom = 3860 > 100）：onScroll 与 syncJumpToBottomVisibility 均不得点亮按钮
+  const bgScrollRes = controller.onScroll({
+    scrollTop: 18000,
+    scrollHeight: 22500,
+    clientHeight: 640,
+    userInitiated: false,
+  });
+  assert.equal(bgScrollRes.state.autoFollow, true);
+  assert.equal(bgScrollRes.state.showJumpToBottom, false, "autoFollow=true 时 onScroll 收到瞬态距底 >100px 不得闪现回底圆钮");
+
+  const bgSyncState = controller.syncJumpToBottomVisibility({
+    scrollTop: 18000,
+    scrollHeight: 22500,
+    clientHeight: 640,
+  });
+  assert.equal(bgSyncState.autoFollow, true);
+  assert.equal(bgSyncState.showJumpToBottom, false, "autoFollow=true 时 syncJumpToBottomVisibility 收到瞬态距底 >100px 不得闪现回底圆钮");
+
+  // 2) 用户上滑脱附（autoFollow === false）：距底 > 100px 必须正常显示回底圆钮，<= 100px 隐藏
+  controller.onUserScrollIntent("up");
+  assert.equal(controller.getState().autoFollow, false);
+  const detachedSyncFar = controller.syncJumpToBottomVisibility({
+    scrollTop: 21700,
+    scrollHeight: 22500,
+    clientHeight: 640,
+  });
+  assert.equal(detachedSyncFar.showJumpToBottom, true, "脱附后距底 160px (>100px) 必须保持回底圆钮可见");
+  const detachedScrollFar = controller.onScroll({
+    scrollTop: 21700,
+    scrollHeight: 22500,
+    clientHeight: 640,
+    userInitiated: true,
+  });
+  assert.equal(detachedScrollFar.state.showJumpToBottom, true, "脱附后用户滚动在距底 >100px 处回底圆钮必须保持可见");
+  const detachedSyncNear = controller.syncJumpToBottomVisibility({
+    scrollTop: 21780,
+    scrollHeight: 22500,
+    clientHeight: 640,
+  });
+  assert.equal(detachedSyncNear.showJumpToBottom, false, "脱附后距底 80px (<=100px) 应隐藏回底圆钮");
+
+  // 3) VirtualizedTranscript visibilitychange（hidden -> visible）：激活槽且 autoFollow=true 时同帧贴底并同步按钮状态
+  const listeners = new Map();
+  const mockDoc = {
+    hidden: false,
+    visibilityState: "visible",
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (listeners.get(type) === fn) listeners.delete(type);
+    },
+  };
+  const mockEl = { scrollTop: 18000, scrollHeight: 22500, clientHeight: 640 };
+  let activeSlot = true;
+  let followCalls = 0;
+  controller.jumpToBottom();
+  const disposeWake = installTranscriptVisibilityWakeListener(
+    mockDoc,
+    () => activeSlot,
+    () => mockEl,
+    controller,
+    () => {
+      followCalls += 1;
+      mockEl.scrollTop = mockEl.scrollHeight - mockEl.clientHeight;
+    },
+  );
+
+  // visible -> hidden 不触发贴底
+  mockDoc.hidden = true;
+  mockDoc.visibilityState = "hidden";
+  listeners.get("visibilitychange")?.();
+  assert.equal(followCalls, 0);
+
+  // 后台撑高后 hidden -> visible：同帧执行 scrollFollowToEnd 并同步按钮为 false
+  mockEl.scrollHeight = 24600;
+  mockDoc.hidden = false;
+  mockDoc.visibilityState = "visible";
+  listeners.get("visibilitychange")?.();
+  assert.equal(followCalls, 1, "激活槽在 autoFollow=true 下从后台唤醒必须同帧触发 scrollFollowToEnd");
+  assert.equal(mockEl.scrollTop, 24600 - 640);
+  assert.equal(controller.getState().showJumpToBottom, false);
+
+  // 脱附态（autoFollow=false）切后台再唤醒：严禁强拉回底，且距底 >100px 时按钮保持 true
+  controller.onUserScrollIntent("up");
+  mockEl.scrollTop = 20000;
+  mockDoc.hidden = true;
+  mockDoc.visibilityState = "hidden";
+  listeners.get("visibilitychange")?.();
+  mockDoc.hidden = false;
+  mockDoc.visibilityState = "visible";
+  listeners.get("visibilitychange")?.();
+  assert.equal(followCalls, 1, "脱附阅读态后台唤醒严禁强拉回底");
+  assert.equal(controller.getState().showJumpToBottom, true, "脱附阅读态唤醒后距底 >100px 必须保留回底按钮");
+
+  // 非激活保活槽（active=false）或卸载后不响应
+  controller.jumpToBottom();
+  activeSlot = false;
+  mockDoc.hidden = true;
+  mockDoc.visibilityState = "hidden";
+  listeners.get("visibilitychange")?.();
+  mockDoc.hidden = false;
+  mockDoc.visibilityState = "visible";
+  listeners.get("visibilitychange")?.();
+  assert.equal(followCalls, 1, "后台隐藏保活槽（active=false）不得响应 visibilitychange");
+
+  disposeWake();
+  assert.equal(listeners.has("visibilitychange"), false, "卸载时必须清理 visibilitychange 监听器");
+
+  // 回归防线（R-05）：长回复行被滚出顶部 overscan（index < minCurIndex 或已有 activity 仅微增）与脱附阅读态严禁误算收编缓冲
+  const scrollOffPrev = new Map([
+    ["t1-msg-long", { height: 600, absorbable: true, role: "assistant", turnKey: "turn:t1", index: 5 }],
+    ["t1-activity-1", { height: 80, absorbable: false, role: "activity", turnKey: "turn:t1", index: 8 }],
+  ]);
+  const scrollOffCur = new Map([["t1-activity-1", { height: 100, absorbable: false, role: "activity", turnKey: "turn:t1", index: 8 }]]);
+  assert.equal(computeAbsorbableStreamingShrinkPx(scrollOffPrev, scrollOffCur), 0, "长回复行离开视口伴随已有 activity 微增不得误算 580px 虚假缓冲");
+  assert.equal(
+    computeAbsorbableStreamingShrinkPx(
+      new Map([["t1-msg-note", { height: 100, absorbable: true, role: "assistant", turnKey: "turn:t1", index: 9 }]]),
+      new Map([["t1-activity-1", { height: 64, absorbable: false, role: "activity", turnKey: "turn:t1", index: 9 }]]),
+      { isAutoFollow: false },
+    ),
+    0,
+    "脱附阅读态（isAutoFollow=false）绝不吸收卸载行减高",
+  );
+
+  const vtAst = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx");
+  assert.match(
+    vtAst.source,
+    /installTranscriptVisibilityWakeListener\(/,
+    "VirtualizedTranscript 必须接入 installTranscriptVisibilityWakeListener 处理后台唤醒",
+  );
+  const wakeCallIdx = vtAst.source.lastIndexOf("installTranscriptVisibilityWakeListener(");
+  assert.ok(wakeCallIdx > 0, "必须定位到 VirtualizedTranscript 中实际的 installTranscriptVisibilityWakeListener 调用处而非顶部 import");
+  assert.doesNotMatch(vtAst.source.slice(wakeCallIdx, wakeCallIdx + 1400), /setTimeout|Date\.now|performance\.now/, "后台唤醒逻辑严禁引入定时器或毫秒时间窗口");
 });

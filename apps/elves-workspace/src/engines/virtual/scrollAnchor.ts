@@ -431,7 +431,8 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
     }
   }
 
-  rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+  // 4-9（OPT-049 P-2）：保持跟底态（autoFollow=true）时后台流式瞬态撑高绝不假闪回底圆钮；脱附后 >100px 显隐逻辑不变。
+  rt.showJumpToBottom = rt.autoFollow ? false : distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
   const state = emitRuntimeIfChanged(rt);
   if (!wasFollowing && rt.autoFollow) {
     rt.options.onReengage?.({ reason: "scroll" });
@@ -568,7 +569,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     const maxScrollTop = Math.max(0, safeScrollHeight - safeClientHeight);
     const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, toNonNegativeFinite(input.scrollTop)));
     const distanceFromBottom = Math.max(0, safeScrollHeight - rt.shrinkBufferPx - safeClientHeight - clampedScrollTop);
-    rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+    rt.showJumpToBottom = rt.autoFollow ? false : distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
     return emitRuntimeIfChanged(rt);
   }
 
@@ -725,4 +726,49 @@ export function canNestedVerticalScrollConsume(
   }
 
   return false;
+}
+
+/**
+ * OPT-049 P-2（阶段 4 · 4-9）：监听页面前后台 `visibilitychange`，
+ * 仅当窗口从 `hidden` 唤醒至 `visible`、当前保活槽处于激活态且容器已可见布局完成时，
+ * 在 `autoFollow === true` 下同帧贴底并同步回底按钮显隐，防止切后台期间流式撑高导致唤醒瞬间假闪现回底圆钮。
+ */
+export function installTranscriptVisibilityWakeListener(
+  doc:
+    | {
+        readonly hidden?: boolean;
+        readonly visibilityState?: string;
+        readonly addEventListener?: (type: string, listener: () => void) => void;
+        readonly removeEventListener?: (type: string, listener: () => void) => void;
+      }
+    | null
+    | undefined,
+  isActive: () => boolean,
+  getScrollEl: () => { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number } | null,
+  controller: Pick<ScrollAnchorController, "getState" | "syncJumpToBottomVisibility">,
+  scrollFollowToEnd: () => void,
+): () => void {
+  if (!doc || typeof doc.addEventListener !== "function") return () => {};
+  const readHidden = () => doc.hidden === true || doc.visibilityState === "hidden";
+  let wasHidden = readHidden();
+  const handleVisibilityChange = () => {
+    const nowHidden = readHidden();
+    const wokeFromHidden = wasHidden && !nowHidden;
+    wasHidden = nowHidden;
+    if (!wokeFromHidden || !isActive()) return;
+    const el = getScrollEl();
+    if (!el || el.clientHeight <= 0) return;
+    if (controller.getState().autoFollow) {
+      scrollFollowToEnd();
+    }
+    controller.syncJumpToBottomVisibility({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+  };
+  doc.addEventListener("visibilitychange", handleVisibilityChange);
+  return () => {
+    doc.removeEventListener?.("visibilitychange", handleVisibilityChange);
+  };
 }

@@ -25,6 +25,36 @@ const WATCH_INTERVAL = 5000;
 const TIMER_SUSPENSION = 30000;
 const RESUME_GRACE = 20000;
 const WORKER_OFFLINE_DEBOUNCE_MS = 1200;
+// OPT-045：本机回环或页面刷新（pagehide/reload）重连同名 SharedWorker("elves-events-v4") 时，
+// 若旧 Worker 在 WebView2 刷新边界濒死冻结无应答，在 !workerReady 握手期以轻量探测 + 快速降级直连（<= 500ms），
+// 本机回环/显式刷新用 190ms、远端公网刷新用 320ms（避免公网弱网误杀），且不永久拉黑后续健康重连；
+// 远端冷启动保持 10s WORKER_START_TIMEOUT，已就绪后保持 20s RESUME_GRACE 与 90s 超时零缩水。
+const WORKER_FAST_PROBE_RETRY_MS = 75;
+const WORKER_FAST_HANDSHAKE_TIMEOUT_MS = 190;
+const WORKER_REMOTE_RELOAD_HANDSHAKE_TIMEOUT_MS = 320;
+const WORKER_RELOAD_MARKER_KEY = "elves-events-worker-reload-at";
+const WORKER_RELOAD_MARKER_TTL_MS = 15000;
+
+function resolveFastHandshakeTimeoutMs() {
+  let hasReloadMarker = false;
+  try {
+    const raw = globalThis.sessionStorage?.getItem(WORKER_RELOAD_MARKER_KEY);
+    if (raw) {
+      globalThis.sessionStorage?.removeItem(WORKER_RELOAD_MARKER_KEY);
+      const ts = Number(raw);
+      if (Number.isFinite(ts) && Math.abs(Date.now() - ts) <= WORKER_RELOAD_MARKER_TTL_MS) {
+        hasReloadMarker = true;
+      }
+    }
+  } catch {}
+  if (usesLoopbackTransport()) return WORKER_FAST_HANDSHAKE_TIMEOUT_MS;
+  if (hasReloadMarker) return WORKER_REMOTE_RELOAD_HANDSHAKE_TIMEOUT_MS;
+  try {
+    const navEntry = globalThis.performance?.getEntriesByType?.("navigation")?.[0];
+    if (navEntry && navEntry.type === "reload") return WORKER_REMOTE_RELOAD_HANDSHAKE_TIMEOUT_MS;
+  } catch {}
+  return 0;
+}
 
 // 在静态导入期抢先记录页面切回可见代次（早于 page-lifecycle / side-panel 等业务监听），
 // 确保 SharedWorker 模式下回前台首个同步读请求必先通过 MessagePort FIFO 投递 { type: "resume" } 再投递 { type: "rpc" }。
@@ -49,6 +79,9 @@ function sharedStream() {
   let fallback = null;
   let watchTimer = null;
   let offlineTimer = null;
+  let fastProbeTimer = null;
+  let fastHandshakeTimer = null;
+  const fastHandshakeTimeoutMs = resolveFastHandshakeTimeoutMs();
   let explicitOffline = false;
   let explicitOfflineAt = 0;
   const network = createStreamNetworkGuard();
@@ -157,9 +190,44 @@ function sharedStream() {
       ...fields,
     });
   diagnostic("worker.create", { phase: "create" });
+  const clearFastHandshakeTimers = () => {
+    if (fastProbeTimer != null) {
+      clearTimeout(fastProbeTimer);
+      fastProbeTimer = null;
+    }
+    if (fastHandshakeTimer != null) {
+      clearTimeout(fastHandshakeTimer);
+      fastHandshakeTimer = null;
+    }
+  };
+  const armFastHandshakeProbe = () => {
+    if (fastHandshakeTimeoutMs <= 0 || workerReady || closed || fallback || document.hidden || !online) return;
+    if (fastProbeTimer == null) {
+      fastProbeTimer = setTimeout(() => {
+        fastProbeTimer = null;
+        if (workerReady || closed || fallback || document.hidden || !online) return;
+        post({ type: "hello", online: true });
+        post({ type: "subscribe", online: true });
+      }, WORKER_FAST_PROBE_RETRY_MS);
+    }
+    if (fastHandshakeTimer == null) {
+      fastHandshakeTimer = setTimeout(() => {
+        fastHandshakeTimer = null;
+        if (workerReady || closed || fallback || document.hidden || !online) return;
+        diagnostic("worker.timeout", {
+          phase: "failure",
+          reason: "worker-timeout",
+          fastHandshake: true,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        });
+        fail({ type: "error", reason: "worker-timeout" }, { permanent: false });
+      }, fastHandshakeTimeoutMs);
+    }
+  };
   const pauseWatch = (now = Date.now()) => {
     clearTimeout(watchTimer);
     watchTimer = null;
+    clearFastHandshakeTimers();
     if (!pausedAt) pausedAt = now;
   };
   const resumeWatch = (now = Date.now()) => {
@@ -176,6 +244,7 @@ function sharedStream() {
     if (!closed && !fallback && !document.hidden && online && watchTimer === null) {
       watchTimer = setTimeout(watch, WATCH_INTERVAL);
     }
+    armFastHandshakeProbe();
   };
   const enterOffline = (reason = "offline") => {
     if (closed || fallback) return;
@@ -278,10 +347,17 @@ function sharedStream() {
       fallback?.close();
     },
   };
+  const handlePageHide = () => {
+    try {
+      globalThis.sessionStorage?.setItem(WORKER_RELOAD_MARKER_KEY, String(Date.now()));
+    } catch {}
+    stream.close();
+  };
   const detachWorker = () => {
     unregisterRpcBridge();
     rejectPendingRpcs("SharedWorker 已分离");
     stopConfiguration();
+    clearFastHandshakeTimers();
     clearTimeout(watchTimer);
     watchTimer = null;
     clearTimeout(offlineTimer);
@@ -297,7 +373,7 @@ function sharedStream() {
     } catch {}
     window.removeEventListener("offline", offline);
     window.removeEventListener("online", handleOnline);
-    window.removeEventListener("pagehide", stream.close);
+    window.removeEventListener("pagehide", handlePageHide);
     document.removeEventListener("visibilitychange", visibility);
   };
   const reportError = event => {
@@ -306,10 +382,10 @@ function sharedStream() {
     diagnostic("worker.error", { phase: "failure", reason: event?.reason, errorType: event?.name });
     stream.onerror?.(event);
   };
-  const fail = event => {
+  const fail = (event, { permanent = true } = {}) => {
     if (closed || fallback) return;
     diagnostic("worker.fallback", { phase: "failure", reason: event?.reason, errorType: event?.name });
-    sharedWorkerFailed = true;
+    if (permanent) sharedWorkerFailed = true;
     detachWorker();
     fallback = createChannelEventStream();
     fallback.onopen = event => {
@@ -405,11 +481,12 @@ function sharedStream() {
       return;
     }
     workerReady = true;
+    clearFastHandshakeTimers();
     lastActivityAt = Date.now();
-    if (event.data?.type === "ready") {
+    if (event.data?.type === "ready" || (event.data?.type === "pong" && event.data?.ready === true)) {
       if (event.data.rpc === true) workerRpcSupported = true;
       if (event.data.networkChange === true) workerNetworkChangeSupported = true;
-      return;
+      if (event.data?.type === "ready") return;
     }
     if (event.data?.type === "rpcResult" && typeof event.data.id === "string") {
       const pending = pendingRpcs.get(event.data.id);
@@ -468,9 +545,12 @@ function sharedStream() {
   }
   window.addEventListener("offline", offline);
   window.addEventListener("online", handleOnline);
-  window.addEventListener("pagehide", stream.close);
+  window.addEventListener("pagehide", handlePageHide);
   document.addEventListener("visibilitychange", visibility);
-  if (!document.hidden && online) watchTimer = setTimeout(watch, WATCH_INTERVAL);
+  if (!document.hidden && online) {
+    watchTimer = setTimeout(watch, WATCH_INTERVAL);
+    armFastHandshakeProbe();
+  }
   return stream;
 }
 

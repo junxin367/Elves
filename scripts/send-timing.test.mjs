@@ -1599,6 +1599,209 @@ test("LP-0469：工具栏与补全弹层 7 处无障碍 aria-label 与 modelButt
   assert.ok(matchedVtHooks >= 1, "VirtualizedTranscript 必须命中至少 1 处依赖 controller 的 Effect Hook");
 });
 
+test("阶段 4 · 4-5：reportFrameMetrics 与 frameMetricsReporter 严守 8 字段白名单（零隐私字段）、client/scene 枚举与 <= 200 条/小时滑动窗口限流", async () => {
+  await withSendTimingModule({ desktop: true, now: 10_000 }, async ({ context, reports, setNow }) => {
+    context.resetFrameMetricsRateLimit();
+
+    // 1) 混入 title / text / prompt / cwd / threadId / path / username 等隐私字段时必须 100% 剥离，仅发送 event + 8 个白名单字段
+    const accepted = context.reportFrameMetrics({
+      version: "1.9.0-stage4",
+      client: "desktop",
+      scene: "stream",
+      backend: "antigravity",
+      totalFrames: 180,
+      droppedFrames: 3,
+      droppedRatio: 3 / 180,
+      maxPauseMs: 28.456,
+      title: "机密会话标题",
+      text: "机密正文",
+      prompt: "机密输入",
+      cwd: "E:\\secret\\workspace",
+      threadId: "th-secret-1",
+      path: "C:\\Users\\secret\\a.ts",
+      username: "secret-user",
+    });
+    assert.equal(accepted, true);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].path, "/api/diagnostics/send-timing");
+
+    const body = reports[0].body;
+    const rawJson = JSON.stringify(body);
+    for (const secret of ["机密会话标题", "机密正文", "机密输入", "secret\\workspace", "th-secret-1", "a.ts", "secret-user"]) {
+      assert.equal(rawJson.includes(secret), false, `前端上报严禁泄露任何隐私字段: ${secret}`);
+    }
+    const metricKeys = Object.keys(body)
+      .filter(k => k !== "event")
+      .sort();
+    assert.deepEqual(metricKeys, [...context.FRAME_METRICS_ALLOWED_FIELDS].slice().sort());
+    assert.equal(body.event, "frame_metrics");
+    assert.equal(body.client, "desktop");
+    assert.equal(body.scene, "stream");
+    assert.equal(body.backend, "antigravity");
+    assert.equal(body.totalFrames, 180);
+    assert.equal(body.droppedFrames, 3);
+    assert.equal(body.maxPauseMs, 28.46);
+
+    // 2) 非法 client / scene / droppedFrames > totalFrames 全部拦截不发送
+    assert.equal(
+      context.reportFrameMetrics({
+        version: "1.9.0",
+        client: "ios",
+        scene: "stream",
+        backend: "codex",
+        totalFrames: 60,
+        droppedFrames: 0,
+        droppedRatio: 0,
+        maxPauseMs: 16,
+      }),
+      false,
+    );
+    assert.equal(
+      context.reportFrameMetrics({
+        version: "1.9.0",
+        client: "pwa",
+        scene: "hover_menu",
+        backend: "codex",
+        totalFrames: 60,
+        droppedFrames: 0,
+        droppedRatio: 0,
+        maxPauseMs: 16,
+      }),
+      false,
+    );
+    assert.equal(
+      context.reportFrameMetrics({
+        version: "1.9.0",
+        client: "android",
+        scene: "switch_thread",
+        backend: "claude",
+        totalFrames: 20,
+        droppedFrames: 21,
+        droppedRatio: 0.5,
+        maxPauseMs: 16,
+      }),
+      false,
+    );
+    assert.equal(reports.length, 1, "非法枚举与越界帧数不得产生上报请求");
+
+    // 3) 每小时 <= 200 条硬限流：同一 3600s 窗口内最多发出 200 条，超过 1 小时后自动恢复配额
+    for (let i = 1; i < 205; i += 1) {
+      setNow(10_000 + i * 100);
+      context.reportFrameMetrics({
+        version: "1.9.0",
+        client: i % 2 === 0 ? "web" : "pwa",
+        scene: i % 3 === 0 ? "toggle_panel" : "switch_thread",
+        backend: "codex",
+        totalFrames: 30,
+        droppedFrames: 1,
+        droppedRatio: 1 / 30,
+        maxPauseMs: 26.2,
+      });
+    }
+    assert.equal(reports.length, 200, "1 小时滑动窗口内硬限流上限必须严格为 200 条");
+
+    setNow(10_000 + 3_600_000 + 500);
+    const afterWindow = context.reportFrameMetrics({
+      version: "1.9.0",
+      client: "android",
+      scene: "toggle_panel",
+      backend: "claude",
+      totalFrames: 45,
+      droppedFrames: 0,
+      droppedRatio: 0,
+      maxPauseMs: 16.7,
+    });
+    assert.equal(afterWindow, true, "滑出 1 小时窗口后应恢复上报配额");
+    assert.equal(reports.length, 201);
+  });
+
+  // 4) 验证 frameMetricsReporter 采样聚合与 WorkspaceApp 命令式订阅（零 useState / 零 useReaderStore 新增重渲染订阅）
+  const reporterMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/frameMetricsReporter.ts");
+  const clock = createFakeTimerHarness();
+  let fakeNow = 1000;
+  const rafQueue = [];
+  const makeTestFrameReporter = (overrides, sink) =>
+    reporterMod.createFrameMetricsReporter({
+      now: () => fakeNow,
+      isDocumentVisible: () => true,
+      setTimer: clock.setTimeout,
+      clearTimer: clock.clearTimeout,
+      requestFrame: cb => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      cancelFrame: () => {
+        rafQueue.length = 0;
+      },
+      report: payload => {
+        sink.push(payload);
+        return true;
+      },
+      ...overrides,
+    });
+  const emitted = [];
+  const reporter = makeTestFrameReporter({ getBackend: () => "codex", getVersion: () => "0.2.2", getClient: () => "desktop" }, emitted);
+
+  reporter.notifyPanelTogglePhase("entering");
+  for (const gap of [16, 16, 52, 16]) {
+    fakeNow += gap;
+    const batch = rafQueue.splice(0);
+    for (const cb of batch) cb(fakeNow);
+  }
+  reporter.notifyPanelTogglePhase("idle-open");
+  clock.advance(100);
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].scene, "toggle_panel");
+  assert.ok(emitted[0].droppedFrames >= 2, "52ms 帧间隔应计入掉帧");
+  assert.equal(emitted[0].maxPauseMs, 52);
+
+  // 5) 回归防线（R-02 / R-03 / S-05）：未传版本不得硬编码伪造 "1.9.0"；只读态静默跳过上报；主会话流式节拍监听必须驱动 scene:"stream" 采样
+  const timingMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/send-timing.ts");
+  assert.notEqual(timingMod.resolveFrameMetricsVersion(), "1.9.0", "resolveFrameMetricsVersion 缺失运行时版本时严禁回退伪造 1.9.0");
+  assert.equal(timingMod.resolveFrameMetricsVersion(""), "unknown");
+  const roEmitted = [];
+  const roReporter = makeTestFrameReporter(
+    { getBackend: () => "claude", getVersion: () => "0.2.2", getClient: () => "web", isReadOnly: () => true },
+    roEmitted,
+  );
+  roReporter.notifyThreadSwitched();
+  for (const gap of [16, 16, 16, 16]) {
+    fakeNow += gap;
+    for (const cb of rafQueue.splice(0)) cb(fakeNow);
+  }
+  clock.advance(600);
+  assert.equal(roEmitted.length, 0, "只读网页模式不得发送 frame_metrics 制造 403 噪声");
+  roReporter.dispose();
+
+  const pacerMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/stream-pacer.ts");
+  const streamEmitted = [];
+  const streamReporter = makeTestFrameReporter({ getBackend: () => "antigravity", getVersion: () => "0.2.2", getClient: () => "desktop" }, streamEmitted);
+  let mainStreamTicks = 0;
+  pacerMod.registerMainStreamPacerListener("test-main-frame-metrics", () => {
+    mainStreamTicks += 1;
+    streamReporter.notifyStreamActivity(pacerMod.getActiveStreamPacerCount());
+  });
+  try {
+    pacerMod.clearStreamPacer("*");
+    pacerMod.syncStreamText("th-main-fm:item-1:text", "主会话流式输出帧率诊断采集验证正文内容，确保主面板节拍可真实触发上报。", { running: true });
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 16.67;
+      pacerMod.stepStreamPacerForTest(16.67);
+      for (const cb of rafQueue.splice(0)) cb(fakeNow);
+    }
+    clock.advance(500);
+  } finally {
+    pacerMod.unregisterMainStreamPacerListener("test-main-frame-metrics");
+    pacerMod.clearStreamPacer("*");
+    streamReporter.dispose();
+  }
+  assert.ok(mainStreamTicks > 0, "主会话流式键必须触发 registerMainStreamPacerListener 回调");
+  assert.equal(streamEmitted.length, 1, "主会话流式结束后必须上报 1 条 scene:'stream' 帧率样本");
+  assert.equal(streamEmitted[0].scene, "stream");
+  assert.equal(streamEmitted[0].version, "0.2.2");
+  reporter.dispose();
+});
+
 // 搬运旧用例 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:3963-3986 + 行内粘贴/上限提示 + 异步折叠回退守卫
 test("LP-0471：撤销重做不强滚底、粘贴解析行内芯片与上限提示、超长粘贴折叠跳过回退守卫（搬运 10-workspace-metrics 用例）", async () => {
   const bodyMod = await loadComposerSsrModule("/src/workspace/conversation/ComposerBodyParts.tsx");

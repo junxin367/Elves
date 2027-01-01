@@ -8,8 +8,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { addDualMock, ensureProtocolTsHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
-import { findCalls, getMemberPath, getObjProp, getStaticStringValue, parseTsxFile } from "./harness-ast.mjs";
+import { addDualMock, createWorkspaceSsrLoader, ensureProtocolTsHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
+import { findCalls, findJsxOpenings, getJsxAttr, getMemberPath, getObjProp, getStaticStringValue, parseTsxFile } from "./harness-ast.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
@@ -2371,4 +2371,134 @@ test("阶段 0.6-6（P8 与 Claude 待生效末轮）：无回答被引导截断
     .projectTurnsToTranscript([stoppedPartialMultiTurn], { backend: "codex", threadId: "sp-m", threadRunning: false })
     .filter(it => it.role === "activity");
   assert.equal(stoppedMultiActs.at(-1)?.activityDurationMs, null, "R7：多波次停止轮无自身结束时间时，末波不得回退到半截回答的 startedAtMs");
+});
+
+test("阶段 4（4-1 / UI-022 热点 2）：长会话窗口滚出再滚回期间聊天定态闭合代码块复用共享 shikiHighlightCache、authEpoch 清空、12 MiB 封顶与 OPT-047 折行隔离", async () => {
+  // 1) AST 契约校验：MarkdownBlockView -> CodeBlockView -> CodePreBucketsView 透传 streamingActive，且聊天定态闭合块统一接入共享 shikiHighlightCache
+  const { program: mdAst } = parseTsxFile(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"));
+  const codeBlockOpenings = findJsxOpenings(mdAst, "CodeBlockView");
+  assert.ok(
+    codeBlockOpenings.some(node => Boolean(getJsxAttr(node, "streamingActive"))),
+    "4-1：MarkdownBlockView 必须向 CodeBlockView 显式透传 streamingActive",
+  );
+  const preBucketsOpenings = findJsxOpenings(mdAst, "CodePreBucketsView");
+  assert.ok(
+    preBucketsOpenings.some(node => Boolean(getJsxAttr(node, "streamingActive"))),
+    "4-1：CodeBlockView 必须向 CodePreBucketsView 显式透传 streamingActive",
+  );
+
+  // 2) 通过单源 Vite SSR 模块图模拟 120 轮长会话窗口滚出视口卸载再滚回重挂
+  const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  if (typeof globalThis.document === "undefined") {
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: { addEventListener() {}, querySelectorAll: () => [] },
+    });
+  }
+
+  const { getSsr, closeSsr } = createWorkspaceSsrLoader(REPO_ROOT);
+  try {
+    const ssr = await getSsr();
+    const [mdViewMod, highlightMod, engineMod, delegationMod, workerMod, paneModelMod] = await Promise.all([
+      ssr.ssrLoadModule("/src/engines/markdown/MarkdownView.tsx"),
+      ssr.ssrLoadModule("/src/engines/highlight/index.ts"),
+      ssr.ssrLoadModule("/src/engines/markdown/incrementalEngine.ts"),
+      ssr.ssrLoadModule("/src/engines/markdown/htmlBlockCopyDelegation.ts"),
+      ssr.ssrLoadModule("/src/workers/runtime/workerRuntime.ts"),
+      ssr.ssrLoadModule("/src/workspace/conversation/conversationPaneModel.ts"),
+    ]);
+
+    assert.equal(typeof mdViewMod.resolveSettledCodeHighlightCacheKey, "function", "MarkdownView 须导出 resolveSettledCodeHighlightCacheKey");
+    assert.equal(typeof mdViewMod.readSyncedCachedCodeHighlight, "function", "MarkdownView 须导出 readSyncedCachedCodeHighlight");
+
+    highlightMod.clearCachedShikiHighlightStates();
+    delegationMod.clearWrappedCodeBlocks();
+    await highlightMod.ensureShikiLanguageLoaded("typescript");
+
+    const ctrl = createWindowedTranscriptController({ estimatedTurnHeight: 220 });
+    const turns = Array.from({ length: 120 }, (_, i) => ({ id: `turn-${i}` }));
+
+    // 顶部视口挂载 turn-0：聊天正文（fileDocument=false）定态闭合代码块完成首次高亮并写入 shikiHighlightCache，同时开启单块折行（OPT-047）
+    const topWindow = ctrl.computeVisibleWindow({ turns, viewportTop: 0, viewportHeight: 660, overscanPx: 220 });
+    assert.equal(topWindow.virtualized, true);
+    assert.equal(topWindow.visibleTurnIds.includes("turn-0"), true, "初始在顶部时 turn-0 应处于可见挂载窗口");
+
+    const engine = engineMod.createIncrementalMarkdownEngine({ fileDocument: false });
+    const chatCodeDoc = [
+      "长会话顶部轮次代码示例：",
+      "",
+      "```ts",
+      "export function computeScrollDelta(top: number, prev: number): number {",
+      "  return Math.round(top - prev);",
+      "}",
+      "```",
+    ].join("\n");
+
+    const streamSnap = engine.update(chatCodeDoc.slice(0, -4), { streaming: true });
+    const streamingCodeBlock = streamSnap.blocks.find(b => b.kind === "code");
+    assert.ok(streamingCodeBlock);
+    assert.equal(mdViewMod.resolveSettledCodeHighlightCacheKey(streamingCodeBlock, "typescript", true), "", "流式未闭合代码块不得生成共享 Shiki 缓存键");
+
+    const settledSnap = engine.update(chatCodeDoc, { streaming: false });
+    const settledCodeBlock = settledSnap.blocks.find(b => b.kind === "code");
+    assert.ok(settledCodeBlock && settledCodeBlock.closed && settledCodeBlock.partialTailLine === null);
+    const cacheKey = mdViewMod.resolveSettledCodeHighlightCacheKey(settledCodeBlock, "typescript", false);
+    assert.equal(
+      cacheKey,
+      highlightMod.buildShikiHighlightCacheKey("typescript", settledCodeBlock.codeText),
+      "聊天定态闭合代码块必须生成 ${shikiLang}\\0${codeText} 共享缓存键",
+    );
+
+    const firstHl = highlightMod.advanceIncrementalShikiHighlight(settledCodeBlock.committedLines, settledCodeBlock.rawLanguage, null, {
+      budgetMs: Number.POSITIVE_INFINITY,
+    });
+    assert.ok(firstHl && firstHl.complete && firstHl.highlightedCount === settledCodeBlock.committedLines.length);
+    highlightMod.storeCachedShikiHighlightState(cacheKey, firstHl);
+
+    const wrapScope = paneModelMod.buildPaneMarkdownWrapScope({ paneId: "main", threadId: "th-win-41" }, "turn-0", "msg-0");
+    const wrapKey = `${wrapScope}::code::${settledCodeBlock.id}`;
+    delegationMod.setCodeBlockWrapped(wrapKey, true);
+    assert.equal(cacheKey.includes(wrapScope), false, "OPT-047 折行作用域与开关状态绝不得混入 Shiki 缓存键");
+
+    // 向下快滚至底部（turn-0 滚出视口卸载）
+    const bottomWindow = ctrl.computeVisibleWindow({ turns, viewportTop: 110 * 220, viewportHeight: 660, overscanPx: 220 });
+    assert.equal(bottomWindow.visibleTurnIds.includes("turn-0"), false, "快滚到底部后 turn-0 必须已从窗口卸载");
+
+    // 再滚回顶部（turn-0 重新挂载）：首帧同步命中完整 ShikiCodeHighlightState，且单块折行状态完好保留
+    const backTopWindow = ctrl.computeVisibleWindow({ turns, viewportTop: 0, viewportHeight: 660, overscanPx: 220 });
+    assert.equal(backTopWindow.visibleTurnIds.includes("turn-0"), true, "滚回顶部后 turn-0 重新进入挂载窗口");
+    const remountHit = mdViewMod.readSyncedCachedCodeHighlight(cacheKey, "typescript", settledCodeBlock.committedLines);
+    assert.strictEqual(remountHit, firstHl, "滚回重挂首帧必须直接命中共享 shikiHighlightCache 中的完整 ShikiCodeHighlightState");
+    assert.equal(delegationMod.isCodeBlockWrapped(wrapKey), true, "滚出再滚回后单块折行状态必须保留");
+
+    // 3) LRU 12 MiB 字节上限驱逐校验
+    const makeLargeHl = (seed, count) => ({
+      lang: "typescript",
+      lines: Array.from({ length: count }, (_, idx) => {
+        const raw = `const v_${seed}_${idx} = "${seed.repeat(1800)}";`;
+        return { raw, tokens: [{ text: raw, className: "elves-hl-d-addcff" }], stateOut: undefined };
+      }),
+      highlightedCount: count,
+      complete: true,
+      totalProcessedLines: count,
+    });
+    for (const tag of ["L1", "L2", "L3", "L4"]) {
+      highlightMod.storeCachedShikiHighlightState(highlightMod.buildShikiHighlightCacheKey("typescript", tag), makeLargeHl(tag, 170));
+    }
+    const cappedStats = highlightMod.getCachedShikiHighlightStats();
+    assert.ok(cappedStats.totalBytes <= highlightMod.MAX_SHIKI_HIGHLIGHT_CACHE_BYTES, `Shiki 缓存总字节(${cappedStats.totalBytes})必须受 12 MiB 上限封顶`);
+
+    // 4) authEpoch 递增后立即清空不串用
+    workerMod.workerRuntime.reset();
+    assert.equal(highlightMod.getCachedShikiHighlightStats().entries, 0, "authEpoch 递增后必须清空共享 Shiki 缓存");
+    assert.equal(mdViewMod.readSyncedCachedCodeHighlight(cacheKey, "typescript", settledCodeBlock.committedLines), null);
+
+    highlightMod.clearCachedShikiHighlightStates();
+    delegationMod.clearWrappedCodeBlocks();
+  } finally {
+    await closeSsr();
+    if (prevDocDesc) Object.defineProperty(globalThis, "document", prevDocDesc);
+    else delete globalThis.document;
+  }
 });

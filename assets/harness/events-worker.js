@@ -8,6 +8,7 @@ const portRpcs = new Map();
 const portConfigs = new Set();
 const portMeasured = new Set();
 let stream = null;
+let streamNeedsWake = false;
 let lastNetworkWakeStream = null;
 let lastNetworkWakeReason = "";
 let lastNetworkWakeAt = 0;
@@ -37,31 +38,51 @@ function abortPortRpcs(port) {
 
 function update() {
   if (![...subscribers.values()].some(Boolean)) {
-    stream?.close();
+    // OPT-045：页面刷新 pagehide 导致全员 unsubscribe 时先原子摘除 stream 引用并在 try/catch 中关闭旧流，
+    // 防止旧流 close 异常阻断清理或遗留半关闭状态，确保紧随其后的新页面 onconnect/subscribe 秒级重建流。
+    const closingStream = stream;
     stream = null;
+    streamNeedsWake = false;
+    lastNetworkWakeStream = null;
+    lastNetworkWakeReason = "";
+    lastNetworkWakeAt = 0;
+    try {
+      closingStream?.close?.();
+    } catch {}
     if (subscribers.size === 0 && portConfigs.size === 0) {
       // 全部客户端端口断开后清空旧设备配置，避免复用尚未回收的 SharedWorker 时短暂沿用旧次通道凭证。
       portMeasured.clear();
-      applyChannelConfiguration(null);
+      try {
+        applyChannelConfiguration(null);
+      } catch {}
     }
     return;
   }
   if (stream) return;
   const currentStream = createChannelEventStream();
   stream = currentStream;
-  currentStream.onopen = () => broadcast({ type: "open", continuous: currentStream.hasContinuousCursor === true });
+  streamNeedsWake = false;
+  currentStream.onopen = () => {
+    if (stream === currentStream) streamNeedsWake = false;
+    broadcast({ type: "open", continuous: currentStream.hasContinuousCursor === true });
+  };
   currentStream.onmessage = event => broadcast({ type: "event", data: event.data });
-  currentStream.onfluctuation = event => broadcast({ type: "fluctuation", reason: event?.reason });
+  currentStream.onfluctuation = event => {
+    if (stream === currentStream && currentStream.readyState !== 1) streamNeedsWake = true;
+    broadcast({ type: "fluctuation", reason: event?.reason });
+  };
   currentStream.oncursor = info => broadcast({ type: "cursor", continuous: info?.continuous === true });
   // 延后两轮 microtask 再广播 error，确保 rejectRpcPending 与空闲半开判死产生的 rpcResult（携带次通道 origin）
   // 严格先于 { type: "error" } 抵达客户端，避免 events-client 提前清空 pendingRpcs 丢弃故障源透传。
-  currentStream.onerror = event =>
-    Promise.resolve().then(() =>
+  currentStream.onerror = event => {
+    if (stream === currentStream && currentStream.readyState !== 1) streamNeedsWake = true;
+    return Promise.resolve().then(() =>
       queueMicrotask(() => {
         if (stream !== currentStream || currentStream.readyState === 1) return;
         broadcast({ type: "error", reason: event?.reason });
       }),
     );
+  };
 }
 
 function unsubscribe(port) {
@@ -102,11 +123,39 @@ self.onconnect = event => {
           applyChannelConfiguration(null);
         }
       }
+    } else if (data?.type === "hello" || (data?.type === "ping" && !subscribers.has(port))) {
+      // OPT-045：支持客户端在未完成 subscribe 前发送轻量存活探测并即时应答，快速识别 WebView2 刷新边界是否挂在冻结旧实例上。
+      try {
+        port.postMessage({ type: "pong", ready: true, rpc: true, networkChange: true });
+      } catch {
+        unsubscribe(port);
+      }
     } else if (data?.type === "subscribe") {
-      subscribers.set(port, data.online !== false);
-      port.postMessage({ type: "ready", rpc: true, networkChange: true });
-      if (stream?.readyState === 1) port.postMessage({ type: "open", continuous: stream.hasContinuousCursor === true });
+      const portOnline = data.online !== false;
+      const hadStreamBeforeSubscribe = Boolean(stream);
+      const wasOpenBeforeSubscribe = stream?.readyState === 1;
+      subscribers.set(port, portOnline);
+      try {
+        port.postMessage({ type: "ready", rpc: true, networkChange: true });
+      } catch {
+        unsubscribe(port);
+        return;
+      }
       update();
+      if (portOnline) {
+        if (stream?.readyState === 1) {
+          try {
+            port.postMessage({ type: "open", continuous: stream.hasContinuousCursor === true });
+          } catch {
+            unsubscribe(port);
+            return;
+          }
+        } else if (hadStreamBeforeSubscribe && !wasOpenBeforeSubscribe && streamNeedsWake) {
+          // OPT-045：仅当既有 stream 曾断线/抖动处于退避等待时，新页面在线 subscribe 立即唤醒建连；正在首次握手中不重复干扰。
+          streamNeedsWake = false;
+          stream?.noteNetworkChange?.({ reason: "subscribe-wake", online: true });
+        }
+      }
     } else if (data?.type === "unsubscribe") unsubscribe(port);
     else if (data?.type === "rpc" && typeof data.id === "string" && typeof data.action === "string") {
       if (!subscribers.has(port)) {

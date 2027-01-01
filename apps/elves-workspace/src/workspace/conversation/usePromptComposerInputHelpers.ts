@@ -2,6 +2,7 @@ import { showToast } from "@elves/ui";
 import { type ChangeEvent, type DragEvent, type MutableRefObject, type RefObject, useCallback } from "react";
 import { skillIdentity } from "../../../../../assets/harness/skill-path.js";
 import { parsePastedCodexSkills, parsePastedInlineMentionsFromHtml } from "../../protocol/composer/composer-rules";
+import { workerRuntime } from "../../workers/runtime/workerRuntime";
 import {
   type AttachmentFetchFn,
   type FoldPastedTextOptions,
@@ -25,6 +26,45 @@ import {
 import type { PromptContextMenuHostElement } from "./prosemirrorPromptExtra";
 
 export const MAX_CODEX_SKILLS = 16;
+
+export interface ScopedAttachmentSignalHandle {
+  readonly signal: AbortSignal;
+  readonly isAuthCurrent: () => boolean;
+  readonly dispose: () => void;
+}
+
+/**
+ * OPT-031（阶段 4 · 4-3）：合并会话级 `AbortSignal` 与 `workerRuntime` 授权世代 `AbortSignal`。
+ * 当用户切换会话、组件卸载或 `workerRuntime.resetAuth()` 推进 `authEpoch` 时，
+ * 立即中止在途 Worker / 主线程转码与暂存上传，确保旧会话在途结果零串入新会话草稿。
+ */
+export function createScopedAttachmentSignal(sessionSignal?: AbortSignal): ScopedAttachmentSignalHandle {
+  const startAuthEpoch = workerRuntime.authEpoch;
+  const authSignal = workerRuntime.signal;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (sessionSignal?.aborted || authSignal.aborted) {
+    controller.abort();
+  } else {
+    sessionSignal?.addEventListener("abort", onAbort, { once: true });
+    authSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    isAuthCurrent: () => workerRuntime.authEpoch === startAuthEpoch && !authSignal.aborted,
+    dispose: () => {
+      sessionSignal?.removeEventListener("abort", onAbort);
+      authSignal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+export function resolveActiveAttachmentSignal(ref: { current: AbortController | null }): AbortSignal {
+  if (!ref.current || ref.current.signal.aborted) {
+    ref.current = new AbortController();
+  }
+  return ref.current.signal;
+}
 
 /** 按 6072e9be6 恢复（LP-0114 C2-0215 / LP-0393）：旧位置 assets/harness/attachments.js:1975-2040,2229-2240。 */
 export async function runVersionedDesktopAttach(params: {
@@ -127,6 +167,7 @@ export interface LocalPasteCoordinatorParams {
   readonly isReading: () => boolean;
   readonly setReading: (next: boolean) => void;
   readonly getVersion: () => number;
+  readonly getSignal?: () => AbortSignal | undefined;
   readonly allowFileInputs?: () => boolean;
   readonly canManageAttachments?: () => boolean;
   readonly isUnifiedStaged?: () => boolean;
@@ -691,6 +732,7 @@ export function useComposerAttachmentCallbacks(params: {
   readonly isReadingRef: MutableRefObject<boolean>;
   readonly mountedRef: MutableRefObject<boolean>;
   readonly attachmentVersionRef: MutableRefObject<number>;
+  readonly attachmentAbortRef?: MutableRefObject<AbortController | null>;
   readonly setReading: (next: boolean) => void;
   readonly setDragOver: (next: boolean) => void;
 }) {
@@ -707,6 +749,7 @@ export function useComposerAttachmentCallbacks(params: {
     isReadingRef,
     mountedRef,
     attachmentVersionRef,
+    attachmentAbortRef,
     setReading,
     setDragOver,
   } = params;
@@ -757,7 +800,8 @@ export function useComposerAttachmentCallbacks(params: {
       event.target.value = "";
       if (files.length === 0 || !onAddAttachments) return;
       const version = attachmentVersionRef.current;
-      const isCurrent = () => mountedRef.current && attachmentVersionRef.current === version;
+      const scoped = createScopedAttachmentSignal(attachmentAbortRef ? resolveActiveAttachmentSignal(attachmentAbortRef) : undefined);
+      const isCurrent = () => mountedRef.current && attachmentVersionRef.current === version && scoped.isAuthCurrent() && !scoped.signal.aborted;
       setReading(true);
       void readImageFilesBatch(files, {
         existingAttachments: attachments,
@@ -767,6 +811,7 @@ export function useComposerAttachmentCallbacks(params: {
         isLocked: editingLocked,
         removableRemote: editingQueued,
         isReading: false,
+        signal: scoped.signal,
         isCurrent,
       })
         .then(res => {
@@ -774,11 +819,13 @@ export function useComposerAttachmentCallbacks(params: {
           if (res.attachments.length > 0 || res.errors.length > 0) onAddAttachments(res.attachments, res.errors.join("；") || undefined);
         })
         .finally(() => {
-          if (isCurrent()) setReading(false);
+          scoped.dispose();
+          if (mountedRef.current && attachmentVersionRef.current === version) setReading(false);
         });
     },
     [
       allowDesktopImages,
+      attachmentAbortRef,
       attachmentVersionRef,
       attachments,
       editingLocked,
@@ -804,7 +851,8 @@ export function useComposerAttachmentCallbacks(params: {
         return;
       }
       const version = attachmentVersionRef.current;
-      const isCurrent = () => mountedRef.current && attachmentVersionRef.current === version;
+      const scoped = createScopedAttachmentSignal(attachmentAbortRef ? resolveActiveAttachmentSignal(attachmentAbortRef) : undefined);
+      const isCurrent = () => mountedRef.current && attachmentVersionRef.current === version && scoped.isAuthCurrent() && !scoped.signal.aborted;
       setReading(true);
       void dispatchDropAttachments({
         dataTransfer: event.dataTransfer,
@@ -817,14 +865,17 @@ export function useComposerAttachmentCallbacks(params: {
         unifiedStagedInputs,
         desktopStagedSupported: typeof getDesktopLocalInputsBridge()?.pickStaged === "function",
         allowDesktopImages,
+        signal: scoped.signal,
         isCurrent,
         onAddAttachments,
       }).finally(() => {
-        if (isCurrent()) setReading(false);
+        scoped.dispose();
+        if (mountedRef.current && attachmentVersionRef.current === version) setReading(false);
       });
     },
     [
       allowDesktopImages,
+      attachmentAbortRef,
       attachmentVersionRef,
       attachments,
       canManageAttachments,

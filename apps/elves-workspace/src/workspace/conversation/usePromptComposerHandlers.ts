@@ -28,8 +28,10 @@ import {
   type SelectSlashSkillItemResult,
   applyPastedCodexSkills,
   applyPastedInlineMentions,
+  createScopedAttachmentSignal,
   handlePastedTextAndMentions,
   indexKnownSkillsByPath,
+  resolveActiveAttachmentSignal,
   runVersionedDesktopAttach,
   selectAtFileMentionItem,
   selectSlashSkillItem,
@@ -135,14 +137,16 @@ export interface UsePromptComposerHandlersOptions {
   readonly fileInputRef: RefObject<HTMLInputElement | null>;
 }
 
-async function runGuardedPasteTask(params: LocalPasteCoordinatorParams, task: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+async function runGuardedPasteTask(params: LocalPasteCoordinatorParams, task: (isCurrent: () => boolean, signal: AbortSignal) => Promise<void>): Promise<void> {
   const version = params.getVersion();
-  const isCurrent = () => params.getVersion() === version;
+  const scoped = createScopedAttachmentSignal(params.getSignal?.());
+  const isCurrent = () => params.getVersion() === version && scoped.isAuthCurrent() && !scoped.signal.aborted;
   params.setReading(true);
   try {
-    await task(isCurrent);
+    await task(isCurrent, scoped.signal);
   } finally {
-    if (isCurrent()) params.setReading(false);
+    scoped.dispose();
+    if (params.getVersion() === version) params.setReading(false);
   }
 }
 
@@ -150,7 +154,7 @@ async function readNativePasteInputs(params: LocalPasteCoordinatorParams, fallba
   const bridge = params.getBridge();
   if (!bridge || params.isDisabled() || params.isLocked() || params.isReading()) return false;
   let attached = false;
-  await runGuardedPasteTask(params, async isCurrent => {
+  await runGuardedPasteTask(params, async (isCurrent, signal) => {
     try {
       const canStage = Boolean(params.isUnifiedStaged?.() || params.allowDesktopImages?.());
       const raw = typeof bridge.pasteStaged === "function" ? await bridge.pasteStaged(canStage) : await bridge.paste();
@@ -165,6 +169,7 @@ async function readNativePasteInputs(params: LocalPasteCoordinatorParams, fallba
           allowDesktopImages: params.allowDesktopImages?.(),
           stageTransferredInputsImpl: params.stageTransferredInputsImpl,
           fetchImpl: params.fetchImpl,
+          signal,
           isCurrent,
         });
         if (!isCurrent() || classified.aborted) return;
@@ -188,12 +193,14 @@ async function readNativePasteInputs(params: LocalPasteCoordinatorParams, fallba
           allowDesktopImages: params.allowDesktopImages?.(),
           stageTransferredInputsImpl: params.stageTransferredInputsImpl,
           fetchImpl: params.fetchImpl,
+          signal,
           isCurrent,
           onAddAttachments: params.onAddAttachments,
         });
         attached = true;
       }
     } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.name === "AbortError")) return;
       if (isCurrent()) {
         params.onAddAttachments([], (error instanceof Error ? error.message : String(error || "")) || "无法读取剪贴板附件");
       }
@@ -236,7 +243,7 @@ async function pasteFromContextMenuClipboard(
         : Object.assign(item, { name: `clipboard-image-${idx + 1}.${ext}` });
     }) as File[];
     let imageHandled = false;
-    await runGuardedPasteTask(params, async isCurrent => {
+    await runGuardedPasteTask(params, async (isCurrent, signal) => {
       const res = await readImageFilesBatch(imageFiles, {
         existingAttachments: params.getAttachments(),
         unifiedStagedInputs: unifiedStaged,
@@ -245,6 +252,7 @@ async function pasteFromContextMenuClipboard(
         isLocked: params.isLocked(),
         removableRemote: Boolean(params.getEditingQueued?.()),
         isReading: false,
+        signal,
         isCurrent,
       });
       if (!isCurrent() || res.aborted) return;
@@ -308,7 +316,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
   let plainTextPasteUntil = 0;
   const schedule = params.scheduleTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const foldAsync = params.foldPastedTextImpl ?? foldPastedTextAsync;
-  const runGuarded = (task: (isCurrent: () => boolean) => Promise<void>) => runGuardedPasteTask(params, task);
+  const runGuarded = (task: (isCurrent: () => boolean, signal: AbortSignal) => Promise<void>) => runGuardedPasteTask(params, task);
 
   const handleShortcut = (event: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "key" | "repeat"> & { readonly metaKey?: boolean }) => {
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v") {
@@ -358,7 +366,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
         params.onAddAttachments([], "当前不能添加图片");
         return true;
       }
-      void runGuarded(async isCurrent => {
+      void runGuarded(async (isCurrent, signal) => {
         const res = await readImageFilesBatch(files, {
           existingAttachments: params.getAttachments(),
           unifiedStagedInputs: params.isUnifiedStaged?.(),
@@ -369,6 +377,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
           isLocked: params.isLocked(),
           removableRemote: Boolean(params.getEditingQueued?.()),
           isReading: false,
+          signal,
           isCurrent,
         });
         if (!isCurrent() || res.aborted) return;
@@ -397,6 +406,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
       if (!fileTransfer) return false;
       event.preventDefault();
       const version = params.getVersion();
+      const scoped = createScopedAttachmentSignal(params.getSignal?.());
       // 按 6072e9be6 恢复（LP-0299）：无桌面桥接（含侧边面板）粘贴时须透传 allowDesktopImages 与已捕获入口。
       void dispatchDropAttachments({
         dataTransfer: data,
@@ -410,8 +420,11 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
         allowDesktopImages: params.allowDesktopImages?.(),
         stageTransferredInputsImpl: params.stageTransferredInputsImpl,
         fetchImpl: params.fetchImpl,
-        isCurrent: () => params.getVersion() === version,
+        signal: scoped.signal,
+        isCurrent: () => params.getVersion() === version && scoped.isAuthCurrent() && !scoped.signal.aborted,
         onAddAttachments: params.onAddAttachments,
+      }).finally(() => {
+        scoped.dispose();
       });
       return true;
     }
@@ -470,6 +483,7 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
   const isReadingRef = useRef(false);
   const mountedRef = useRef(true);
   const attachmentVersionRef = useRef(0);
+  const attachmentAbortRef = useRef<AbortController | null>(null);
   const latestSnapshot = {
     backend,
     text,
@@ -508,15 +522,23 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     setIsReadingAttachmentsState(next);
   }, []);
 
-  // 按 6072e9be6 恢复（LP-0114 C2-0215 / LP-0394）：切换主会话或新建页时同步推进 attachmentVersionRef，拦截迟到的本机选择与在途暂存图转内联。
+  // 按 6072e9be6 恢复（LP-0114 C2-0215 / LP-0394）+ OPT-031：
+  // 切换主会话、新建页或卸载时同步推进 attachmentVersionRef 并中止上一会话在途转码/上传 AbortController，零串页。
   const effectiveTargetKey = draftTargetKey ?? paneId ?? "main";
   useEffect(() => {
     mountedRef.current = true;
     attachmentVersionRef.current += 1;
+    attachmentAbortRef.current?.abort();
+    const controller = new AbortController();
+    attachmentAbortRef.current = controller;
     setReading(false);
     return () => {
       mountedRef.current = false;
       attachmentVersionRef.current += 1;
+      controller.abort();
+      if (attachmentAbortRef.current === controller) {
+        attachmentAbortRef.current = null;
+      }
     };
   }, [effectiveTargetKey, setReading]);
 
@@ -545,6 +567,7 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
         isReading: () => isReadingRef.current,
         setReading,
         getVersion: () => attachmentVersionRef.current,
+        getSignal: () => resolveActiveAttachmentSignal(attachmentAbortRef),
         allowFileInputs: () => latestRef.current.allowFileInputs,
         canManageAttachments: () => latestRef.current.canManageAttachments && Boolean(latestRef.current.onAddAttachments),
         isUnifiedStaged: () => latestRef.current.unifiedStagedInputs,
@@ -594,6 +617,7 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     isReadingRef,
     mountedRef,
     attachmentVersionRef,
+    attachmentAbortRef,
     setReading,
     setDragOver,
   });

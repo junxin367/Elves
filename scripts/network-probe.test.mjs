@@ -603,10 +603,14 @@ async function withChannelsHarness(fn, origin = "https://mobile.shares.zrok.io/"
 }
 
 // 真实 ESM 加载 events-client.js，注入隔离的 SharedWorker 与虚拟时钟。
-async function withEventsClientHarness({ hidden = false, onLine = true, createChannelEventStream, origin = "https://mobile.shares.zrok.io/" } = {}, fn) {
+async function withEventsClientHarness(
+  { hidden = false, onLine = true, createChannelEventStream, origin = "https://mobile.shares.zrok.io/", sessionStorage: customSessionStorage = null } = {},
+  fn,
+) {
   const clock = createFakeClock();
   const winHub = createListenerHub();
   const docHub = createListenerHub();
+  const sessStorage = customSessionStorage || createMemoryStorage();
   const sent = [];
   const logs = [];
   let worker = null;
@@ -674,6 +678,7 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         logs,
         navigator: nav,
         document: doc,
+        sessionStorage: sessStorage,
         winListeners: winHub.listeners,
         docListeners: docHub.listeners,
         get worker() {
@@ -700,6 +705,7 @@ async function withEventsClientHarness({ hidden = false, onLine = true, createCh
         navigator: nav,
         document: doc,
         window: win,
+        sessionStorage: sessStorage,
         SharedWorker: FakeSharedWorker,
         location: new URL(origin),
       },
@@ -3844,6 +3850,129 @@ test("Runtime Lifecycle 集成：eventsBridge 软重连宽限与活跃时间戳�
       bridge.dispose();
     },
   );
+});
+
+test("阶段 4（4-2 / OPT-045）：SharedWorker 连续 5 次刷新秒连重建、旧 stream.close 异常隔离、刷新僵死 <=500ms 快速降级且不缩水 RESUME_GRACE/90s", async () => {
+  // 1) events-worker.js：单标签 subscribe -> open -> unsubscribe(pagehide 全员断开) -> 新端口立即 onconnect + subscribe 连续循环 5 次，
+  //    含旧 stream.close() 抛错异常防御与未 subscribe 前 hello 存活探测即时应答
+  let createdCount = 0;
+  let closedCount = 0;
+  let throwOnClose = false;
+  const createdStreams = [];
+  await withEventsWorkerHarness(
+    {
+      createChannelEventStream: () => {
+        const id = ++createdCount;
+        const s = {
+          id,
+          readyState: 0,
+          hasContinuousCursor: true,
+          onopen: null,
+          onmessage: null,
+          onfluctuation: null,
+          oncursor: null,
+          onerror: null,
+          noteNetworkChangeCalls: 0,
+          noteNetworkChange() {
+            this.noteNetworkChangeCalls += 1;
+          },
+          close() {
+            closedCount += 1;
+            this.readyState = 2;
+            if (throwOnClose) throw new Error("simulated closing stream error");
+          },
+        };
+        createdStreams.push(s);
+        return s;
+      },
+    },
+    async ({ workerSelf }) => {
+      for (let cycle = 1; cycle <= 5; cycle += 1) {
+        throwOnClose = cycle === 2;
+        const port = createWorkerPort();
+        workerSelf.onconnect({ ports: [port] });
+        // 未 subscribe 前收到 hello 存活探测也必须即时应答 pong
+        port.onmessage({ data: { type: "hello", online: true } });
+        assert.equal(
+          port.sent.some(m => m.type === "pong"),
+          true,
+          `第 ${cycle} 轮未订阅前 hello 探测必须即时返回 pong`,
+        );
+
+        port.onmessage({ data: { type: "subscribe", online: true } });
+        assert.equal(
+          port.sent.some(m => m.type === "ready" && m.rpc === true && m.networkChange === true),
+          true,
+          `第 ${cycle} 轮刷新重连必须同步回发 ready`,
+        );
+        assert.equal(createdCount, cycle, `第 ${cycle} 轮全员断开后再订阅必须立即重建底层 stream`);
+        const activeStream = createdStreams[cycle - 1];
+        activeStream.readyState = 1;
+        activeStream.onopen?.();
+        assert.equal(
+          port.sent.some(m => m.type === "open" && m.continuous === true),
+          true,
+          `第 ${cycle} 轮底层流建连成功后必须立即向新端口广播 open`,
+        );
+
+        // 模拟 pagehide 最后一个标签发 unsubscribe 全部断开（第 2 轮注入 close 抛错）
+        assert.doesNotThrow(() => {
+          port.onmessage({ data: { type: "unsubscribe" } });
+        }, `第 ${cycle} 轮旧 stream.close() 异常不得阻断 Worker 清理`);
+        assert.equal(closedCount, cycle);
+      }
+    },
+  );
+
+  // 2) events-client.js：桌面回环与刷新重连遇到 WebView2 濒死僵死旧 SharedWorker（!workerReady）时 <=500ms 快速探测降级直连，
+  //    且不永久拉黑后续健康重连；已 ready 后 20s RESUME_GRACE 与 90s WORKER_RESPONSE_TIMEOUT 保持零缩水
+  await withEventsClientHarness({ origin: "http://127.0.0.1:45223/", onLine: true }, async hLocal => {
+    const sLocal = hLocal.client.createRemoteEventStream();
+    assert.equal(sLocal.transport, "shared-worker");
+    await hLocal.clock.advance(120);
+    assert.equal(
+      hLocal.sent.some(m => m.type === "hello" || m.type === "ping"),
+      true,
+      "!workerReady 快速握手期应发出一次轻量存活探测",
+    );
+    await hLocal.clock.advance(200); // 累计 320ms <= 500ms
+    assert.equal(hLocal.fallbacks, 1, "本机回环遇僵死 SharedWorker 必须在 <=500ms 内快速降级直连，不再硬等 10s");
+    assert.equal(sLocal.transport, "fallback");
+    assert.equal(hLocal.client.sharedEventsAvailable(), true, "快速握手降级不得永久拉黑后续健康 SharedWorker 重连");
+    sLocal.close();
+  });
+
+  // 远端页面触发 pagehide 刷新后重连遇僵死旧 Worker，同样走 <=500ms 快速握手降级
+  const sharedReloadSession = createMemoryStorage();
+  await withEventsClientHarness({ origin: "https://mobile.shares.zrok.io/", sessionStorage: sharedReloadSession }, async hBefore => {
+    const sBefore = hBefore.client.createRemoteEventStream();
+    hBefore.worker.port.onmessage({ data: { type: "ready", rpc: true, networkChange: true } });
+    hBefore.fireWindow("pagehide");
+    sBefore.close();
+  });
+  await withEventsClientHarness({ origin: "https://mobile.shares.zrok.io/", sessionStorage: sharedReloadSession }, async hAfter => {
+    const sAfter = hAfter.client.createRemoteEventStream();
+    await hAfter.clock.advance(350);
+    assert.equal(hAfter.fallbacks, 1, "pagehide 刷新后重连遇濒死旧 Worker 必须在 <=500ms 内快速降级直连");
+    assert.equal(sAfter.transport, "fallback");
+    sAfter.close();
+  });
+
+  // 已完成 ready 握手后：后台休眠恢复 20s RESUME_GRACE 与 90s WORKER_RESPONSE_TIMEOUT 100% 保留
+  await withEventsClientHarness({ origin: "http://127.0.0.1:45223/", onLine: true }, async hHealthy => {
+    const sHealthy = hHealthy.client.createRemoteEventStream();
+    hHealthy.worker.port.onmessage({ data: { type: "ready", rpc: true, networkChange: true } });
+    hHealthy.worker.port.onmessage({ data: { type: "open", continuous: true } });
+    await hHealthy.clock.advance(85_000);
+    hHealthy.fireVisibility(true);
+    await hHealthy.clock.advance(10_000);
+    hHealthy.fireVisibility(false); // 给予 20s RESUME_GRACE
+    await hHealthy.clock.advance(15_000); // 虽超 90s 但仍在 20s RESUME_GRACE 宽限内
+    assert.equal(hHealthy.fallbacks, 0, "RESUME_GRACE (20s) 休眠恢复宽限期内绝不得提前误杀已就绪的 SharedWorker");
+    await hHealthy.clock.advance(10_000); // 超出 20s RESUME_GRACE 且满 90s 无响应
+    assert.equal(hHealthy.fallbacks, 1, "超出 RESUME_GRACE 且满 90s WORKER_RESPONSE_TIMEOUT 后正常降级直连");
+    sHealthy.close();
+  });
 });
 
 /* ==================== LPK-composer-01：输入区行为逻辑对齐回归测试（LP-0188 / LP-0107 / LP-0166 / LP-0550） ==================== */

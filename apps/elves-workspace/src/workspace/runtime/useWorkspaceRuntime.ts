@@ -180,7 +180,7 @@ import {
   sideReceiptOwnerKey,
   workspaceStores,
 } from "../../stores";
-import { installWorkspaceStreamPacer } from "../../stores/streamPacerStore";
+import { armStreamPacerReconnectCatchup, installWorkspaceStreamPacer } from "../../stores/streamPacerStore";
 import { type PromptEditorBridge, pickDesktopLocalInputs } from "../conversation/index";
 import type { SidePaneRuntimeHandle } from "../reader/SideSessionView";
 import {
@@ -2344,6 +2344,22 @@ function createRuntimeAssembly(
     stale: id => workspaceStores.threadLive.getState().markThreadStale(id),
     read: async (id, signal) => {
       const main = getSession().selectedThreadId === id;
+      // 阶段 4（4-2）：断线恢复 / resync 触发 reloadThread 补拉历史前，若目标会话正处于流式输出中，
+      // 预先武装 1 秒平滑补出保护以保留已展示前缀基准，避免 reloadThread 内部清空节拍器造成整段突刺。
+      const liveSlice = workspaceStores.threadLive.getState().byThreadId[id];
+      const hasStreamingTurn =
+        Boolean(liveSlice && (isThreadSliceActive(liveSlice) || liveSlice.thread?.passiveActiveTurnId)) ||
+        Boolean(
+          liveSlice?.turns?.some(
+            turn =>
+              turn?.status === "inProgress" ||
+              (Array.isArray(turn?.items) && turn.items.some((item: { readonly status?: unknown } | null | undefined) => item?.status === "inProgress")),
+          ),
+        ) ||
+        workspaceStores.streamPacer.getTrackedKeys().some(key => key.startsWith(`${id}:`) || key.includes(`:${id}:`));
+      if (hasStreamingTurn) {
+        armStreamPacerReconnectCatchup(id);
+      }
       // 侧会话独占自己的读取槽和回执 owner，不复用主面板的绑定，也不切换选中项。
       const pane = main
         ? bundle.conversation

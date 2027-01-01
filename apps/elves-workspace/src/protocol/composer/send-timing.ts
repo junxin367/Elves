@@ -456,3 +456,128 @@ export function reportSendTiming(payload?: any): any {
       .finally(done);
   } catch {}
 }
+
+export type FrameMetricsClient = "desktop" | "web" | "pwa" | "android";
+export type FrameMetricsScene = "stream" | "switch_thread" | "toggle_panel";
+
+export interface FrameMetricsReportInput {
+  readonly version?: string;
+  readonly client?: FrameMetricsClient;
+  readonly scene: FrameMetricsScene;
+  readonly backend?: string;
+  readonly totalFrames: number;
+  readonly droppedFrames: number;
+  readonly droppedRatio: number;
+  readonly maxPauseMs: number;
+}
+
+export const FRAME_METRICS_MAX_PER_HOUR = 200;
+export const FRAME_METRICS_WINDOW_MS = 3_600_000;
+export const FRAME_METRICS_ALLOWED_FIELDS = Object.freeze([
+  "version",
+  "client",
+  "scene",
+  "backend",
+  "totalFrames",
+  "droppedFrames",
+  "droppedRatio",
+  "maxPauseMs",
+] as const);
+
+const VALID_FRAME_CLIENTS = new Set<string>(["desktop", "web", "pwa", "android"]);
+const VALID_FRAME_SCENES = new Set<string>(["stream", "switch_thread", "toggle_panel"]);
+const SAFE_VERSION_RE = /^[A-Za-z0-9._:+/-]{1,64}$/;
+const SAFE_BACKEND_RE = /^[A-Za-z0-9_:-]{1,32}$/;
+
+const frameMetricsWindowTimestamps: number[] = [];
+
+export function detectFrameMetricsClient(): FrameMetricsClient {
+  const g = globalThis as {
+    readonly __ELVES_CLIENT__?: { readonly open?: unknown };
+    readonly navigator?: { readonly standalone?: boolean };
+    readonly matchMedia?: (query: string) => { readonly matches?: boolean } | null;
+  };
+  if (typeof g.__ELVES_CLIENT__?.open === "function") return "desktop";
+  if (isAndroidContainer()) return "android";
+  if (g.navigator?.standalone === true || g.matchMedia?.("(display-mode: standalone)")?.matches === true) {
+    return "pwa";
+  }
+  return "web";
+}
+
+export function resolveFrameMetricsVersion(explicitVersion?: unknown): string {
+  if (typeof explicitVersion === "string" && SAFE_VERSION_RE.test(explicitVersion.trim())) {
+    return explicitVersion.trim();
+  }
+  const g = globalThis as {
+    readonly __ELVES_APP_VERSION__?: unknown;
+    readonly document?: { readonly documentElement?: { readonly dataset?: { readonly appVersion?: string } } };
+  };
+  const candidate =
+    typeof g.__ELVES_APP_VERSION__ === "string"
+      ? g.__ELVES_APP_VERSION__.trim()
+      : typeof g.document?.documentElement?.dataset?.appVersion === "string"
+        ? g.document.documentElement.dataset.appVersion.trim()
+        : "";
+  // 禁止硬编码伪造版本号：客户端未获取到运行时版本时上报 "unknown"，由后端以真实 CARGO_PKG_VERSION 补全。
+  return SAFE_VERSION_RE.test(candidate) ? candidate : "unknown";
+}
+
+export function resetFrameMetricsRateLimit(): void {
+  frameMetricsWindowTimestamps.length = 0;
+}
+
+/**
+ * 阶段 4 · 4-5：前端真机帧率只读诊断白名单上报（走 `/api/diagnostics/send-timing`）。
+ * - 严格前端白名单：除路由标记 `event: "frame_metrics"` 外，仅构造 `FRAME_METRICS_ALLOWED_FIELDS` 8 个聚合字段，
+ *   严禁附带任何消息文本、会话标题、`threadId`、工作区路径或用户身份字段；
+ * - 内置每小时 `<= 200` 条滑动窗口硬限流，超出直接静默丢弃。
+ */
+export function reportFrameMetrics(rawInput: FrameMetricsReportInput & Readonly<Record<string, unknown>>): boolean {
+  try {
+    if (!rawInput || typeof rawInput !== "object") return false;
+    const client = rawInput.client !== undefined ? String(rawInput.client) : detectFrameMetricsClient();
+    const scene = String(rawInput.scene ?? "");
+    if (!VALID_FRAME_CLIENTS.has(client) || !VALID_FRAME_SCENES.has(scene)) return false;
+
+    const version = resolveFrameMetricsVersion(rawInput.version);
+    const rawBackend = typeof rawInput.backend === "string" && rawInput.backend.trim() ? rawInput.backend.trim() : "unknown";
+    const backend = SAFE_BACKEND_RE.test(rawBackend) ? rawBackend : "unknown";
+
+    const totalFrames = Number(rawInput.totalFrames);
+    const droppedFrames = Number(rawInput.droppedFrames);
+    const droppedRatio = Number(rawInput.droppedRatio);
+    const maxPauseMs = Number(rawInput.maxPauseMs);
+
+    if (!Number.isSafeInteger(totalFrames) || totalFrames < 0 || totalFrames > 10_000_000) return false;
+    if (!Number.isSafeInteger(droppedFrames) || droppedFrames < 0 || droppedFrames > totalFrames) return false;
+    if (!Number.isFinite(droppedRatio) || droppedRatio < 0 || droppedRatio > 1) return false;
+    if (!Number.isFinite(maxPauseMs) || maxPauseMs < 0) return false;
+
+    const currentMs = Number(nowMs());
+    const cutoff = currentMs - FRAME_METRICS_WINDOW_MS;
+    while (frameMetricsWindowTimestamps.length > 0 && frameMetricsWindowTimestamps[0]! <= cutoff) {
+      frameMetricsWindowTimestamps.shift();
+    }
+    if (frameMetricsWindowTimestamps.length >= FRAME_METRICS_MAX_PER_HOUR) {
+      return false;
+    }
+    frameMetricsWindowTimestamps.push(currentMs);
+
+    const sanitizedPayload = {
+      event: "frame_metrics" as const,
+      version,
+      client: client as FrameMetricsClient,
+      scene: scene as FrameMetricsScene,
+      backend,
+      totalFrames,
+      droppedFrames,
+      droppedRatio: Math.round(droppedRatio * 10_000) / 10_000,
+      maxPauseMs: Math.round(Math.min(86_400_000, maxPauseMs) * 100) / 100,
+    };
+    reportSendTiming(sanitizedPayload);
+    return true;
+  } catch {
+    return false;
+  }
+}

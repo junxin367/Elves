@@ -366,16 +366,218 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB, database
 }
 
 const preSerializedSnapshots = typeof WeakMap === "function" ? new WeakMap() : null;
+const memoizedTurnJson = typeof WeakMap === "function" ? new WeakMap() : null;
+
+/**
+ * OPT-032（阶段 4 · 4-4）：单遍零堆内存分配计算字符串 UTF-8 字节长度，
+ * 严格等价于 `new TextEncoder().encode(text).length`，消除长会话（>= 2MB）落盘时的多兆字节临时 Uint8Array 分配与双重遍历。
+ */
+export function computeUtf8ByteLength(text) {
+  const str = String(text);
+  const len = str.length;
+  let bytes = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function shortStringEdgeSig(str) {
+  if (typeof str !== "string") return "";
+  const len = str.length;
+  if (len === 0) return "0";
+  if (len <= 12) return `${len}:${str}`;
+  return `${len}:${str.slice(0, 4)}~${str.slice(len >> 1, (len >> 1) + 4)}~${str.slice(-4)}`;
+}
+
+function computeTurnMutationStamp(turn) {
+  if (!turn || typeof turn !== "object") return "";
+  const items = Array.isArray(turn.items) ? turn.items : null;
+  let itemsSig = "-1";
+  if (items) {
+    const parts = new Array(items.length);
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (!it || typeof it !== "object") {
+        parts[i] = "";
+        continue;
+      }
+      const textSig = shortStringEdgeSig(it.text);
+      const outSig = shortStringEdgeSig(typeof it.output === "string" ? it.output : undefined);
+      const aggSig = shortStringEdgeSig(it.aggregatedOutput);
+      const changesLen = Array.isArray(it.changes) ? it.changes.length : -1;
+      const contentLen = Array.isArray(it.content) ? it.content.length : -1;
+      const errSig =
+        typeof it.error === "string" ? shortStringEdgeSig(it.error) : it.error && typeof it.error === "object" ? shortStringEdgeSig(it.error.message) : "";
+      parts[i] = `${it.id ?? ""}|${it.type ?? ""}|${it.status ?? ""}|${textSig}|${outSig}|${aggSig}|${changesLen}|${contentLen}|${errSig}`;
+    }
+    itemsSig = `${items.length}:${parts.join("\x1f")}`;
+  }
+  const turnErrSig =
+    typeof turn.error === "string"
+      ? shortStringEdgeSig(turn.error)
+      : turn.error && typeof turn.error === "object"
+        ? shortStringEdgeSig(turn.error.message)
+        : "";
+  return `${turn.id ?? ""}\0${turn.status ?? ""}\0${turn.updatedAt ?? ""}\0${turn.updatedAtMs ?? ""}\0${turn.completedAt ?? ""}\0${turn.completedAtMs ?? ""}\0${turnErrSig}\0${itemsSig}`;
+}
+
+function serializeTurnMemoized(turn) {
+  if (!turn || typeof turn !== "object" || !memoizedTurnJson) {
+    const json = JSON.stringify(turn);
+    return { json, bytes: computeUtf8ByteLength(json), stamp: "" };
+  }
+  const stamp = computeTurnMutationStamp(turn);
+  const cached = memoizedTurnJson.get(turn);
+  if (cached && cached.stamp === stamp) {
+    return cached;
+  }
+  const json = JSON.stringify(turn);
+  const entry = { stamp, json, bytes: computeUtf8ByteLength(json) };
+  memoizedTurnJson.set(turn, entry);
+  return entry;
+}
+
+function computeSnapshotEnvelope(snapshot) {
+  const parts = [];
+  for (const prop of Object.keys(snapshot)) {
+    if (prop === "turns") continue;
+    const val = snapshot[prop];
+    if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+    const encoded = JSON.stringify(val);
+    if (encoded === undefined) continue;
+    parts.push(`${JSON.stringify(prop)}:${encoded}`);
+  }
+  return parts.join(",");
+}
+
+function canReusePreviousSerializedEntry(previous, snapshot) {
+  if (!previous || previous.isStaged || typeof previous.serialized !== "string") return false;
+  if (!Array.isArray(snapshot.turns)) return false;
+  const envelope = computeSnapshotEnvelope(snapshot);
+  if (envelope !== previous.envelope) return false;
+  if (
+    typeof snapshot.turnsRev === "number" &&
+    Number.isFinite(snapshot.turnsRev) &&
+    previous.turnsRev === snapshot.turnsRev &&
+    previous.turnsRef === snapshot.turns
+  ) {
+    return true;
+  }
+  if (!Array.isArray(previous.turnRefs) || previous.turnRefs.length !== snapshot.turns.length) return false;
+  for (let i = 0; i < snapshot.turns.length; i += 1) {
+    const turn = snapshot.turns[i];
+    if (turn !== previous.turnRefs[i]) return false;
+    if (computeTurnMutationStamp(turn) !== previous.turnStamps[i]) return false;
+  }
+  return true;
+}
+
+function serializeTranscriptSnapshotFast(snapshot) {
+  const pre = preSerializedSnapshots?.get(snapshot);
+  if (pre) {
+    return {
+      serialized: pre.serialized,
+      bytes: pre.bytes,
+      envelope: computeSnapshotEnvelope(snapshot),
+      turnsRev: typeof snapshot.turnsRev === "number" ? snapshot.turnsRev : null,
+      turnsRef: snapshot.turns,
+      turnRefs: snapshot.turns.slice(),
+      turnStamps: snapshot.turns.map(computeTurnMutationStamp),
+    };
+  }
+  const turnJsons = new Array(snapshot.turns.length);
+  const turnStamps = new Array(snapshot.turns.length);
+  let turnsInnerBytes = snapshot.turns.length > 1 ? snapshot.turns.length - 1 : 0;
+  for (let i = 0; i < snapshot.turns.length; i += 1) {
+    const item = serializeTurnMemoized(snapshot.turns[i]);
+    turnJsons[i] = item.json;
+    turnStamps[i] = item.stamp;
+    turnsInnerBytes += item.bytes;
+  }
+  const pairs = [];
+  const envelopeParts = [];
+  let totalBytes = 2; // '{' and '}'
+  for (const prop of Object.keys(snapshot)) {
+    const val = snapshot[prop];
+    if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+    const keyJson = JSON.stringify(prop);
+    const keyBytes = computeUtf8ByteLength(keyJson);
+    if (prop === "turns") {
+      const turnsArrayJson = `[${turnJsons.join(",")}]`;
+      pairs.push(`${keyJson}:${turnsArrayJson}`);
+      totalBytes += keyBytes + 1 + 2 + turnsInnerBytes;
+    } else {
+      const valJson = JSON.stringify(val);
+      if (valJson === undefined) continue;
+      const pair = `${keyJson}:${valJson}`;
+      pairs.push(pair);
+      envelopeParts.push(pair);
+      totalBytes += keyBytes + 1 + computeUtf8ByteLength(valJson);
+    }
+  }
+  if (pairs.length > 1) totalBytes += pairs.length - 1;
+  const serialized = `{${pairs.join(",")}}`;
+  return {
+    serialized,
+    bytes: totalBytes,
+    envelope: envelopeParts.join(","),
+    turnsRev: typeof snapshot.turnsRev === "number" ? snapshot.turnsRev : null,
+    turnsRef: snapshot.turns,
+    turnRefs: snapshot.turns.slice(),
+    turnStamps,
+  };
+}
 
 export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 1024, maxTurns = 250, maxItems = 3000 } = {}) {
   const entries = new Map();
   let totalBytes = 0;
   const key = (deviceId, threadId) => JSON.stringify([deviceId, threadId]);
-  return {
+  const api = {
+    // OPT-032：切离长会话首屏前仅在内存中登记未序列化的快照对象引用（O(1) 零阻塞），
+    // 若新会话首屏落稳前用户立刻切回（A -> B -> A），get() 按需物化保证零读旧；若会话被删除或清空则直接丢弃零序列化。
+    stage(deviceId, threadId, value, view = null) {
+      if (!deviceId || !threadId || !value || typeof value !== "object") return;
+      const id = key(deviceId, threadId);
+      const previous = entries.get(id);
+      if (previous) {
+        totalBytes -= previous.bytes;
+        entries.delete(id);
+      }
+      entries.set(id, {
+        isStaged: true,
+        stagedValue: value,
+        serialized: null,
+        bytes: 0,
+        view,
+      });
+      // 严守 maxEntries 容量上限，防止空闲落盘前连续切多个长会话导致 stagedValue 强引用堆积击穿内存或驱逐门禁。
+      while (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        totalBytes -= entries.get(oldest).bytes;
+        entries.delete(oldest);
+      }
+    },
     put(deviceId, threadId, value, view = null) {
       if (!deviceId || !threadId) return;
       const id = key(deviceId, threadId);
-      let serialized, bytes, retained, retainedView;
+      const previous = entries.get(id);
+      let serialized, bytes, retained, retainedView, meta;
       // 长会话超限时保留服务端最近一页；游标仍来自服务端，不自行截断消息或制造分页缺口。
       const recentWindows = [value?.recentWindow, value?.recentPage].filter(Boolean).map(page => ({
         ...page,
@@ -402,29 +604,55 @@ export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 10
         )
           continue;
         const { recentPage: _recentPage, recentWindow: _recentWindow, ...snapshot } = candidate;
-        let text;
+        if (canReusePreviousSerializedEntry(previous, snapshot)) {
+          serialized = previous.serialized;
+          bytes = previous.bytes;
+          retained = previous.retained ?? snapshot;
+          preSerializedSnapshots?.set(retained, { serialized, bytes });
+          preSerializedSnapshots?.set(snapshot, { serialized, bytes });
+          retainedView = candidate === value ? view : null;
+          meta = {
+            envelope: previous.envelope,
+            turnsRev: previous.turnsRev,
+            turnsRef: snapshot.turns,
+            turnRefs: previous.turnRefs,
+            turnStamps: previous.turnStamps,
+          };
+          break;
+        }
+        let encoded;
         try {
-          text = JSON.stringify(snapshot);
+          encoded = serializeTranscriptSnapshotFast(snapshot);
         } catch {
           continue;
         }
-        const size = new TextEncoder().encode(text).length;
-        if (size > maxBytes) continue;
-        serialized = text;
-        bytes = size;
+        if (encoded.bytes > maxBytes) continue;
+        serialized = encoded.serialized;
+        bytes = encoded.bytes;
         retained = snapshot;
         preSerializedSnapshots?.set(retained, { serialized, bytes });
         retainedView = candidate === value ? view : null;
+        meta = encoded;
         break;
       }
       if (serialized === undefined) return;
-      const previous = entries.get(id);
       if (previous) {
         totalBytes -= previous.bytes;
         entries.delete(id);
       }
       // 渲染节点只留在内存，和对应正文一起淘汰，不进入可持久化的快照。
-      entries.set(id, { serialized, bytes, view: retainedView });
+      entries.set(id, {
+        isStaged: false,
+        serialized,
+        bytes,
+        view: retainedView,
+        retained,
+        envelope: meta.envelope,
+        turnsRev: meta.turnsRev,
+        turnsRef: meta.turnsRef,
+        turnRefs: meta.turnRefs,
+        turnStamps: meta.turnStamps,
+      });
       totalBytes += bytes;
       while (entries.size > maxEntries || totalBytes > maxBytes) {
         const oldest = entries.keys().next().value;
@@ -434,9 +662,17 @@ export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 10
       return retained;
     },
     get(deviceId, threadId) {
-      const id = key(deviceId, threadId),
-        entry = entries.get(id);
+      const id = key(deviceId, threadId);
+      let entry = entries.get(id);
       if (!entry) return null;
+      if (entry.isStaged) {
+        const stagedValue = entry.stagedValue;
+        const stagedView = entry.view;
+        entries.delete(id);
+        api.put(deviceId, threadId, stagedValue, stagedView);
+        entry = entries.get(id);
+        if (!entry || entry.isStaged) return null;
+      }
       entries.delete(id);
       entries.set(id, entry);
       return JSON.parse(entry.serialized);
@@ -460,6 +696,7 @@ export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 10
       totalBytes = 0;
     },
   };
+  return api;
 }
 
 const readCacheKinds = new Set([
@@ -714,6 +951,36 @@ export function createReadCache({
       if (removed && owner === scope && generation === revision) accessedAtOverlay.delete(key);
     });
   };
+  const resolvePendingSerialized = pending => {
+    if (typeof pending.serialized === "string") return pending.serialized;
+    if (typeof pending.lazyResolver !== "function") return null;
+    let resolved;
+    try {
+      resolved = pending.lazyResolver();
+    } catch {
+      return null;
+    }
+    if (resolved === undefined || resolved === null) return null;
+    const pre = typeof resolved === "object" ? preSerializedSnapshots?.get(resolved) : null;
+    let serialized, bytes;
+    if (pre) {
+      serialized = pre.serialized;
+      bytes = pre.bytes;
+    } else {
+      try {
+        serialized = JSON.stringify(resolved);
+      } catch {
+        return null;
+      }
+      if (serialized === undefined) return null;
+      bytes = computeUtf8ByteLength(serialized);
+      if (typeof resolved === "object") preSerializedSnapshots?.set(resolved, { serialized, bytes });
+    }
+    if (bytes > maxRecordBytes || bytes > maxBytes) return null;
+    pending.serialized = serialized;
+    pending.bytes = bytes;
+    return serialized;
+  };
   const readPending = (scope, revision, kind, key) => {
     const kindInv = pendingKindInvalidations.get(kind);
     const kindInvalidatedAt = kindInv && kindInv.scope === scope && kindInv.revision === revision ? kindInv.opId : 0;
@@ -724,8 +991,13 @@ export function createReadCache({
         if (pendingWrites.get(key)?.opId === pending.opId) pendingWrites.delete(key);
         return { hit: true, value: null };
       }
+      const serialized = resolvePendingSerialized(pending);
+      if (!serialized) {
+        if (pending.type === "staged") return { hit: false, value: null };
+        return { hit: true, value: null };
+      }
       try {
-        const value = JSON.parse(pending.serialized);
+        const value = JSON.parse(serialized);
         accessedAtOverlay.set(key, now());
         return { hit: true, value };
       } catch {
@@ -745,6 +1017,32 @@ export function createReadCache({
       );
     },
     activate: activateScope,
+    // OPT-032：切出会话时以零序列化开销将惰性快照写入 pendingWrites 叠加层，保证立刻切回（A -> B -> A）零读旧；
+    // 待新会话首屏落稳进入空闲窗口后再由 put() 落盘，或由 remove / cancelPending / activate / clear 立即撤销。
+    stagePending(scope, kind, id, valueOrResolver, { maxAge = 7 * readCacheDay } = {}) {
+      const key = recordKey(kind, id);
+      if (!scope || owner !== scope || !Number.isFinite(maxAge) || maxAge <= 0) return 0;
+      const opId = ++opSeq;
+      const expiresAt = now() + maxAge;
+      const lazyResolver = typeof valueOrResolver === "function" ? valueOrResolver : () => valueOrResolver;
+      pendingWrites.set(key, {
+        scope,
+        revision: generation,
+        kind,
+        opId,
+        type: "staged",
+        lazyResolver,
+        serialized: null,
+        expiresAt,
+      });
+      return opId;
+    },
+    cancelPending(scope, kind, id, opId) {
+      if (!readCacheKinds.has(kind) || typeof id !== "string" || id.length > 4096) return false;
+      if (!scope || owner !== scope || !opId) return false;
+      const key = JSON.stringify([kind, id]);
+      return clearPendingWriteIfCurrent(pendingWrites, key, opId);
+    },
     get(scope, kind, id) {
       const key = recordKey(kind, id),
         revision = generation;
@@ -822,8 +1120,13 @@ export function createReadCache({
                 overlay.set(id, { deleted: true });
                 continue;
               }
+              const serialized = resolvePendingSerialized(pending);
+              if (!serialized) {
+                if (pending.type !== "staged") overlay.set(id, { deleted: true });
+                continue;
+              }
               try {
-                const value = JSON.parse(pending.serialized);
+                const value = JSON.parse(serialized);
                 overlay.set(id, { deleted: false, value, key });
               } catch {
                 overlay.set(id, { deleted: true });
@@ -902,6 +1205,12 @@ export function createReadCache({
       const key = recordKey(kind, id),
         revision = generation;
       if (!scope || owner !== scope) return Promise.reject(new Error("只读快照所属授权已变化"));
+      const dropStagedOverlay = () => {
+        const existing = pendingWrites.get(key);
+        if (existing && existing.type === "staged" && existing.scope === scope && existing.revision === revision) {
+          pendingWrites.delete(key);
+        }
+      };
       const cachedEncoded = value && typeof value === "object" ? preSerializedSnapshots?.get(value) : null;
       let serialized, bytes;
       if (cachedEncoded) {
@@ -911,12 +1220,20 @@ export function createReadCache({
         try {
           serialized = JSON.stringify(value);
         } catch {
+          dropStagedOverlay();
           return Promise.resolve(false);
         }
-        if (serialized === undefined) return Promise.resolve(false);
-        bytes = new TextEncoder().encode(serialized).length;
+        if (serialized === undefined) {
+          dropStagedOverlay();
+          return Promise.resolve(false);
+        }
+        bytes = computeUtf8ByteLength(serialized);
+        if (value && typeof value === "object") preSerializedSnapshots?.set(value, { serialized, bytes });
       }
-      if (bytes > maxRecordBytes || bytes > maxBytes || !Number.isFinite(maxAge) || maxAge <= 0) return Promise.resolve(false);
+      if (bytes > maxRecordBytes || bytes > maxBytes || !Number.isFinite(maxAge) || maxAge <= 0) {
+        dropStagedOverlay();
+        return Promise.resolve(false);
+      }
       const opId = ++opSeq,
         expiresAt = now() + maxAge;
       pendingWrites.set(key, { scope, revision, kind, opId, type: "put", serialized, expiresAt });
