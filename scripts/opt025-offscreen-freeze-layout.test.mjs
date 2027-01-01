@@ -13,10 +13,12 @@ const {
   alignCenterReadingAnchor,
   captureCenterReadingAnchor,
   computeCenterlineOuterEdgeLayout,
+  consumeStagedLayoutMotionTarget,
   createOffscreenFreezeController,
   findVisibleItemRange,
   isElementOffscreenFrozen,
   resolveMainTranscriptElements,
+  stageNextLayoutMotionTarget,
 } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/offscreenFreeze.ts");
 
 const { createPanelPushController } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/panelPushController.ts");
@@ -452,4 +454,115 @@ test("OPT-025 测试 4：PostCSS 样式契约与组件架构守卫（零 !import
   // 6. WorkspaceSidebar 接入内层锁宽容器，顶栏右侧按原基线仅保留三图标组（不预留 sidebar-toggle-slot）
   assert.doesNotMatch(sidebarSource, /data-slot="sidebar-toggle-slot"/);
   assert.match(sidebarSource, /data-role="workspace-sidebar-inner"/);
+});
+
+test('UI-050: MessageChannel 单槽推栏目标登记生命周期（跨微任务存活、消费即清、下一宏任务首拍自清、旧代次防串清）与 { mode: "target" } 2-pass 对齐', async () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  globalThis.HTMLElement = Object;
+  try {
+    const scrollAnchor = createScrollAnchorController({ initialAutoFollow: true });
+    const scrollEl = createFakeElement({ top: 40, bottom: 640, width: 950 });
+    scrollEl.scrollHeight = 2400;
+    scrollEl.clientHeight = 600;
+    scrollEl.scrollTop = 600;
+    const listEl = createFakeElement({ top: 40, bottom: 2440, width: 950 });
+    const msgRow = createFakeElement({ top: 180, bottom: 380, attrs: { "data-index": "3", "data-row-id": "row-chip" }, classes: ["message-turn-item"] });
+    let chipDocTop = 820; // 初始视口 top = 40 + (820 - 600) = 260，viewportOffsetY = 220
+    const chipEl = Object.assign(createFakeElement({ tagName: "A", top: 260, bottom: 282, width: 264, classes: ["message-file-reference"] }), {
+      getClientRects: () => {
+        const y = 40 + chipDocTop - scrollEl.scrollTop;
+        return [{ top: y, bottom: y + 22, left: 24, right: 288, width: 264, height: 22 }];
+      },
+      getBoundingClientRect() {
+        return this.getClientRects()[0];
+      },
+    });
+    msgRow.appendChild(chipEl);
+    listEl.appendChild(msgRow);
+
+    // 1) 跨微任务存活（模拟 React 19 useSyncExternalStore 微任务 commit 延迟）、非归属列表先查不误吞（F5）+ 归属列表消费即清
+    stageNextLayoutMotionTarget(chipEl);
+    await Promise.resolve();
+    await Promise.resolve();
+    const otherListEl = createFakeElement({ top: 40, bottom: 1200, width: 480 });
+    assert.equal(consumeStagedLayoutMotionTarget(scrollEl, otherListEl), null, "UI-050(F5): 非目标所属列表先调用时不得误吞单槽");
+    const consumed = consumeStagedLayoutMotionTarget(scrollEl, listEl);
+    assert.equal(consumed?.mode, "target", "UI-050: 跨微任务后消费单槽目标必须命中 { mode: 'target' }");
+    assert.equal(consumed?.el, chipEl);
+    assert.equal(consumed?.viewportOffsetY, 220);
+    assert.equal(consumed?.msgEl, msgRow);
+    assert.equal(consumeStagedLayoutMotionTarget(scrollEl, listEl), null, "UI-050: 单槽目标消费后必须立即清零");
+
+    // 2) 面板已展开未触发消费时，等待 MessageChannel 下一宏任务首拍后自动清零零残留
+    stageNextLayoutMotionTarget(chipEl);
+    await new Promise(resolve => {
+      const probeCh = new MessageChannel();
+      probeCh.port1.onmessage = () => {
+        probeCh.port1.close();
+        probeCh.port2.close();
+        resolve();
+      };
+      probeCh.port2.postMessage(0);
+    });
+    assert.equal(consumeStagedLayoutMotionTarget(scrollEl, listEl), null, "UI-050: 未消费目标必须在下一宏任务首拍自动清零");
+
+    // 3) 连续登记新目标仅保留最新代次，旧代次 onmessage 绝不误清最新代次
+    const prevMessageChannel = globalThis.MessageChannel;
+    const postedGens = [];
+    let portHandler = null;
+    globalThis.MessageChannel = class ControlledMessageChannel {
+      constructor() {
+        this.port1 = {
+          set onmessage(fn) {
+            portHandler = fn;
+          },
+          get onmessage() {
+            return portHandler;
+          },
+        };
+        this.port2 = {
+          postMessage(data) {
+            postedGens.push(data);
+          },
+        };
+      }
+    };
+    try {
+      const chipOther = {
+        ...createFakeElement({ tagName: "A", top: 310, bottom: 332, width: 180, classes: ["message-file-reference"] }),
+        getClientRects: () => [{ top: 310, bottom: 332, left: 24, right: 204, width: 180, height: 22 }],
+      };
+      msgRow.appendChild(chipOther);
+      stageNextLayoutMotionTarget(chipEl);
+      stageNextLayoutMotionTarget(chipOther);
+      assert.equal(postedGens.length, 2);
+      // 先触发旧代次 onmessage：不得清空最新登记的 chipOther
+      portHandler?.({ data: postedGens[0] });
+      const latestHit = consumeStagedLayoutMotionTarget(scrollEl, listEl);
+      assert.equal(latestHit?.mode, "target");
+      assert.equal(latestHit?.el, chipOther, "UI-050: 旧代次 MessageChannel 回调不得误清最新登记目标");
+    } finally {
+      globalThis.MessageChannel = prevMessageChannel;
+    }
+
+    // 4) 推栏折行导致芯片上方内容增高 +70px 时，alignCenterReadingAnchor 执行 2-pass 夹紧写入 [0, maxScrollTop]，误差 <= 0.5px
+    chipDocTop = 890; // +70px
+    scrollEl.scrollHeight = 2620;
+    alignCenterReadingAnchor(scrollEl, consumed, scrollAnchor);
+    const settledChipTop = chipEl.getClientRects()[0].top - 40;
+    assert.ok(
+      Math.abs(settledChipTop - consumed.viewportOffsetY) <= 0.5,
+      `UI-050: 2-pass 目标对齐误差须 <= 0.5px，实测 ${Math.abs(settledChipTop - consumed.viewportOffsetY)}`,
+    );
+    assert.equal(scrollEl.scrollTop, 670);
+
+    // 5) 静态守卫：layoutMotionTarget.ts 与 offscreenFreeze.ts 仅用 MessageChannel 自清，零定时器、零毫秒窗口、零 queueMicrotask
+    const targetSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/panel/layoutMotionTarget.ts"), "utf8");
+    const freezeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/panel/offscreenFreeze.ts"), "utf8");
+    assert.match(targetSrc, /MessageChannel/);
+    assert.doesNotMatch(`${targetSrc}\n${freezeSrc}`, /setTimeout|requestAnimationFrame|Date\.now|performance\.now|queueMicrotask/);
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+  }
 });

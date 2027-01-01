@@ -4,7 +4,9 @@
 
 import { localFileReference, normalizeWorkspaceRelativePath, resolveActionableFileReference } from "../../../../../assets/harness/file-reference.js";
 import { escapeHtml } from "../../../../../assets/harness/format.js";
+import { stageNextLayoutMotionTarget } from "../panel/layoutMotionTarget";
 import type { RemoteImageAssetLike } from "./attachments";
+import { getSettledMarkdownPathsEpoch } from "./settledSnapshotCache";
 import {
   type CreateMarkdownRendererDeps,
   type ImplicitFileVerdict,
@@ -1941,9 +1943,14 @@ function bindSingleLocalFileReference(link: HTMLAnchorElement, options: LocalFil
       if (option) {
         if (!option.disabled) void option.action?.();
       } else if (typeof currentOpts.openFile === "function" && items.some(item => !item.disabled)) {
+        // UI-050（4.1-3）：兜底直调 openFile 分支同步登记被点击芯片元素，保证全入口推栏垂直锚定 100% 覆盖。
+        stageNextLayoutMotionTarget(link);
         void currentOpts.openFile(reference.path, line);
       }
-    } else void currentOpts.openFile?.(reference.path, line);
+    } else if (typeof currentOpts.openFile === "function") {
+      stageNextLayoutMotionTarget(link);
+      void currentOpts.openFile(reference.path, line);
+    }
   });
   return true;
 }
@@ -2094,6 +2101,7 @@ export function settlePendingFileReference(
 export interface PendingFileReferencesResolveOptions {
   readonly canVerifyPaths?: () => boolean;
   readonly isOwnerReady?: () => boolean;
+  readonly isDisposed?: () => boolean;
   readonly getOwnerKey?: () => string | null;
   readonly ownsKey?: (ownerKey: string | null) => boolean;
   readonly peekPathExists?: (path: string, options?: { readonly includeDirectories?: boolean }) => ImplicitFileVerdict;
@@ -2128,6 +2136,7 @@ export function createImplicitFileRefResolveOptions(
   return {
     canVerifyPaths: prober?.canVerifyPaths ? () => prober.canVerifyPaths!() === true : undefined,
     isOwnerReady: prober?.isOwnerReady,
+    isDisposed: extra.isDisposed,
     getOwnerKey: prober?.getOwnerKey,
     ownsKey: key => {
       if (extra.isDisposed?.()) return false;
@@ -2155,8 +2164,13 @@ function normalizeOrdinaryImplicitVerdict(verdict: ImplicitFileVerdict | undefin
 // 按 6072e9be6 恢复（LP-0303）：旧位置 assets/harness/features/messages/media.js:515-613；
 // 对容器内待校验隐式文件路径与 @path 提及执行同步缓存直定 + 异步双桶（withDirs / fileOnly）批量探活与原位定态升级，
 // 跳过流式活跃块（[data-streaming-active-block='true']）并校验会话归属防跨会话串台。
-export async function resolvePendingFileReferencesInRoot(root: ParentNode | null, options: PendingFileReferencesResolveOptions | null = null): Promise<number> {
+export async function resolvePendingFileReferencesInRoot(
+  root: ParentNode | null,
+  options: PendingFileReferencesResolveOptions | null = null,
+  retryDepth = 0,
+): Promise<number> {
   if (!root?.querySelectorAll || !root.querySelector?.("[data-pending-file-path]")) return 0;
+  if (options?.isDisposed?.()) return 0;
   if (options?.canVerifyPaths && !options.canVerifyPaths()) return 0;
   if (options?.isOwnerReady && !options.isOwnerReady()) return 0;
   const pendingNodes = [...root.querySelectorAll<HTMLElement>("[data-pending-file-path]")].filter(el => !el.closest?.("[data-streaming-active-block='true']"));
@@ -2191,17 +2205,21 @@ export async function resolvePendingFileReferencesInRoot(root: ParentNode | null
     }
   }
 
-  if (settledCount > 0) {
+  if (settledCount > 0 && !options?.isDisposed?.()) {
     options?.onSettled?.(settledCount);
   }
   if ((!mentionPaths.size && !ordinaryPaths.size) || typeof options?.probePaths !== "function") {
     return settledCount;
   }
 
+  const pathsEpochBeforeProbe = getSettledMarkdownPathsEpoch();
   const mentionProbe = mentionPaths.size ? options.probePaths([...mentionPaths], { includeKinds: true }) : Promise.resolve(null);
   const ordinaryProbe = ordinaryPaths.size ? options.probePaths([...ordinaryPaths]) : Promise.resolve(null);
   const [mentionResults, ordinaryResults] = await Promise.all([mentionProbe, ordinaryProbe]);
 
+  if (options?.isDisposed?.()) {
+    return settledCount;
+  }
   if (capturedOwnerKey && typeof options.ownsKey === "function" && !options.ownsKey(capturedOwnerKey)) {
     return settledCount;
   }
@@ -2228,7 +2246,19 @@ export async function resolvePendingFileReferencesInRoot(root: ParentNode | null
   }
   if (asyncSettled > 0) {
     settledCount += asyncSettled;
-    options.onSettled?.(asyncSettled);
+    if (!options.isDisposed?.()) {
+      options.onSettled?.(asyncSettled);
+    }
+  }
+  if (
+    retryDepth < 1 &&
+    getSettledMarkdownPathsEpoch() !== pathsEpochBeforeProbe &&
+    !options.isDisposed?.() &&
+    root.querySelector?.("[data-pending-file-path]")
+  ) {
+    // UI-050（4.1-1 冷启自愈 / F4）：首屏 HTTP 发起 paths-exist 期间若遇 ws.onopen->onResyncAll 或 workspace/changed 推进 pathsEpoch
+    // 导致全部或单桶在途批次按 epoch 作废返回空 Map，只要容器仍有残留待定节点且归属与挂载仍有效，沿最新 epoch 受控单次补探（零定时器，不重试网络失败）。
+    settledCount += await resolvePendingFileReferencesInRoot(root, options, retryDepth + 1);
   }
   return settledCount;
 }

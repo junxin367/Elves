@@ -861,17 +861,31 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
   assert.equal(hasInterfaceProperty(messageViewsAst, "EditedFilesSummaryCardProps", "onToggleOpen"), true, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
   assert.equal(hasInterfaceProperty(markdownViewAst, "MarkdownViewProps", "onMermaidModeToggle"), true, "MarkdownView 须透出 onMermaidModeToggle 回调");
 
+  const isActivityCallbackWithSource = (opening, attrName, expectedSource, calleePath = "props.onToggleActivity") => {
+    const attr = getJsxAttr(opening, attrName);
+    const expr = attr?.value?.type === "JSXExpressionContainer" ? unwrapTsExpr(attr.value.expression) : null;
+    if (!expr) return false;
+    if (getMemberPath(expr) === calleePath) return expectedSource === undefined;
+    if (expr.type !== "ArrowFunctionExpression") return false;
+    let matched = false;
+    walkAst(expr.body, child => {
+      if (matched || child.type !== "CallExpression" || getMemberPath(child.callee) !== calleePath) return;
+      const arg0 = child.arguments?.[0];
+      if (!expectedSource || (arg0?.type === "Literal" && arg0.value === expectedSource)) matched = true;
+    });
+    return matched;
+  };
   let rowSummaryWired = false;
   let rowMarkdownWired = false;
   let rowActivityGroupWired = false;
   walkAst(messageRowAst, node => {
     if (node.type !== "JSXOpeningElement") return;
     const tag = getJsxTagName(node);
-    if (tag === "EditedFilesSummaryCard" && getJsxAttrChain(node, "onToggleOpen") === "props.onToggleActivity") rowSummaryWired = true;
-    if (tag === "MarkdownView" && getJsxAttrChain(node, "onMermaidModeToggle") === "props.onToggleActivity") rowMarkdownWired = true;
+    if (tag === "EditedFilesSummaryCard" && isActivityCallbackWithSource(node, "onToggleOpen", "inline-toggle")) rowSummaryWired = true;
+    if (tag === "MarkdownView" && isActivityCallbackWithSource(node, "onMermaidModeToggle", "inline-toggle")) rowMarkdownWired = true;
     if (
       tag === "ActivityGroup" &&
-      getJsxAttrChain(node, "onToggleOpen") === "props.onToggleActivity" &&
+      isActivityCallbackWithSource(node, "onToggleOpen", "outer-group") &&
       getJsxAttrChain(node, "onToggleDetailOpen") === "props.onToggleActivityDetail"
     ) {
       rowActivityGroupWired = true;
@@ -917,7 +931,7 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
     if (
       node.type === "JSXOpeningElement" &&
       getJsxTagName(node) === "MarkdownView" &&
-      getJsxAttrChain(node, "onMermaidModeToggle") === "rowProps.onToggleActivity"
+      isActivityCallbackWithSource(node, "onMermaidModeToggle", "inline-toggle", "rowProps.onToggleActivity")
     ) {
       paneMarkdownWired = true;
     }
@@ -2096,6 +2110,182 @@ test("阶段 1（1-5）：处于跟随态时没有用户操作导致 scrollTop �
   const scrollbarUp = ctrl.onScroll({ scrollTop: 1080, scrollHeight: 2000, clientHeight: 600, nowMs: 540, userInitiated: true });
   assert.equal(scrollbarUp.scrollingUp, true, "用户拖拽滚动条向上必须识别为上滑");
   assert.equal(scrollbarUp.state.autoFollow, false, "用户拖拽滚动条向上必须立即解除跟随");
+});
+
+test("UI-050: 第 1 层历史活动组手动点击 outer-group 展开跳过当帧贴底并在非活跃或离底 >24px 时自动脱离 autoFollow，保留 inline-toggle 与流式近底跟随", async () => {
+  const { detachAutoFollowBeforeScrollNavigate, shouldDetachAutoFollowOnOuterActivityToggle } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/conversation/conversationPaneModel.ts",
+  );
+
+  // 1) 纯判定函数：已完成历史会话（!isActiveThread）或展开后距底 > BOTTOM_SNAP_THRESHOLD_PX (24) 的 outer-group 必须脱附
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      autoFollow: true,
+      isActiveThread: false,
+      scrollEl: { scrollTop: 158, scrollHeight: 1103, clientHeight: 600 },
+    }),
+    true,
+    "UI-050: 已完成历史会话点击第 1 层活动组展开必须解除 autoFollow",
+  );
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      autoFollow: true,
+      isActiveThread: true,
+      scrollEl: { scrollTop: 1400, scrollHeight: 2600, clientHeight: 600 },
+    }),
+    true,
+    "UI-050: 活跃会话点击上方第 1 层活动组展开后距底 > 24px 时必须解除 autoFollow",
+  );
+
+  // 2) 对照断言：inline-toggle / 未传 source / 手动收起(nextOpen=false) / 已完成短会话或近底 <=24px 展开均不得误脱附 autoFollow（REG-2）
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "inline-toggle",
+      autoFollow: true,
+      isActiveThread: false,
+      scrollEl: { scrollTop: 158, scrollHeight: 1103, clientHeight: 600 },
+    }),
+    false,
+    "UI-050: inline-toggle（Mermaid/已编辑文件/任务清单）不得误脱附 autoFollow",
+  );
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      nextOpen: false,
+      autoFollow: true,
+      isActiveThread: false,
+      scrollEl: { scrollTop: 503, scrollHeight: 1103, clientHeight: 600 },
+    }),
+    false,
+    "UI-050(REG-2): 历史会话底部手动收起第 1 层活动组(nextOpen=false)绝不得静默脱附 autoFollow",
+  );
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      nextOpen: true,
+      autoFollow: true,
+      isActiveThread: false,
+      scrollEl: { scrollTop: 0, scrollHeight: 480, clientHeight: 600 },
+    }),
+    false,
+    "UI-050(REG-2): 无滚动条短历史会话或展开后仍距底 <= 24px 时绝不得静默脱附 autoFollow",
+  );
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: undefined,
+      autoFollow: true,
+      isActiveThread: false,
+      scrollEl: { scrollTop: 158, scrollHeight: 1103, clientHeight: 600 },
+    }),
+    false,
+    "UI-050: 未传 source 时保持原行为不脱附",
+  );
+  assert.equal(
+    shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      autoFollow: true,
+      isActiveThread: true,
+      scrollEl: { scrollTop: 1400, scrollHeight: 2020, clientHeight: 600 },
+    }),
+    false,
+    "UI-050: 活跃会话展开后仍在底边 <= 24px 阈值内时必须保持 autoFollow=true",
+  );
+
+  // 3) 联动锚定执行器验证：非滚轮状态下（autoFollow=true, scrollTop=158）手动展开第 1 层历史活动组，跳过当帧贴底且转为阅读态锁住原地
+  withMockAnchorEnv({ width: 900, height: 600, initialTop: 158, initialHeight: 758 }, env => {
+    let turn1Height = 80;
+    const turn1Row = env.buildNode(
+      0,
+      "turn-1-activity",
+      () => 180,
+      () => turn1Height,
+    );
+    const turn2Row = env.buildNode(1, "turn-2-reply", () => 180 + turn1Height, 498);
+    const listEl = { isConnected: true, clientWidth: 900, children: [turn1Row, turn2Row], querySelector: () => null };
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => env.scroller,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 2, isStreamingOrRunning: false }),
+    });
+    const followHarness = attachLibraryFollowHarness({
+      scrollEl: env.scroller,
+      controller,
+      anchorExecutor: executor,
+      getItemHeights: () => [turn1Height, 498],
+    });
+    executor.attach();
+    executor.observeRow(turn1Row);
+    executor.observeRow(turn2Row);
+
+    // 同步阶段：outer-group 触发 preserveScroll 跳过当帧贴底
+    executor.markNonAbsorbingChange({ preserveScroll: true });
+    turn1Height = 425;
+    env.setTotalHeight(1103); // 1103 - 600 - 158 = 345 > 24
+
+    // useLayoutEffect 排版落定检查：脱离 autoFollow 并同步当前可见行阅读锚点
+    let reportedAutoFollow = controller.getState().autoFollow;
+    const unsubscribeFollow = controller.subscribe(state => {
+      reportedAutoFollow = state.autoFollow;
+    });
+    if (
+      shouldDetachAutoFollowOnOuterActivityToggle({
+        source: "outer-group",
+        autoFollow: controller.getState().autoFollow,
+        isActiveThread: false,
+        scrollEl: env.scroller,
+      })
+    ) {
+      detachAutoFollowBeforeScrollNavigate(controller, next => {
+        reportedAutoFollow = next;
+      });
+      controller.syncJumpToBottomVisibility({
+        scrollTop: env.scroller.scrollTop,
+        scrollHeight: env.scroller.scrollHeight,
+        clientHeight: env.scroller.clientHeight,
+      });
+      executor.syncBaseline();
+    }
+    unsubscribeFollow();
+
+    env.triggerResize([{ target: turn1Row }]);
+    followHarness.virtualizer.resizeItem(0, turn1Height);
+    followHarness.followCtrl.reconcileFollowToEndIfNeeded();
+
+    assert.equal(controller.getState().autoFollow, false, "UI-050: 展开后 autoFollow 必须转为 false");
+    assert.equal(reportedAutoFollow, false, "UI-050: 面板级 autoFollow 状态必须同步收到 false");
+    assert.equal(env.getTop(), 158, "UI-050: 展开第 1 层历史活动组后滚动位置必须保持原地 158px 不被拉回底部 503px");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "turn-1-activity", topOffsetPx: 22 });
+
+    followHarness.dispose();
+    executor.dispose();
+  });
+
+  // 4) 源码分流与零定时器守卫：防 ActivityGroup boolean 漏传污染 source
+  const rowSrc = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx").source;
+  const paneSrc = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx").source;
+  const actionsSrc = loadPhase1Ast("apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx").source;
+  assert.match(
+    rowSrc,
+    /onToggleOpen=\{next\s*=>\s*props\.onToggleActivity\("outer-group",\s*next\)\}/,
+    "第 1 层 ActivityGroup 必须显式传 outer-group 并透传展开/收起方向 next",
+  );
+  assert.doesNotMatch(rowSrc, /onToggleOpen=\{props\.onToggleActivity\}/, "严禁直接透传 props.onToggleActivity 导致 boolean 污染 source");
+  assert.equal(
+    (rowSrc.match(/props\.onToggleActivity\("inline-toggle"\)/g) ?? []).length,
+    3,
+    "ConversationMessageRow 其余三处（Mermaid/EditedFilesSummaryCard/TurnPlanCard）必须显式传 inline-toggle",
+  );
+  assert.match(
+    paneSrc,
+    /onMermaidModeToggle=\{\(\)\s*=>\s*rowProps\.onToggleActivity\("inline-toggle"\)\}/,
+    "ConversationPane Mermaid 切换须显式传 inline-toggle",
+  );
+  assert.match(paneSrc, /usePaneReadAndDockLifecycle\(\{\s*props,\s*localScrollAnchorRef,\s*jumpingToBottomRef,\s*transcriptHostRef\s*\}\)/);
+  assert.doesNotMatch(actionsSrc, /setTimeout|requestAnimationFrame|Date\.now|performance\.now/, "ConversationPaneActions 严禁引入任何定时器或时间窗口");
 });
 
 test("阶段 1（1-4/1-6）：过程步骤/思考提示/文件改动卡收起消失及屏外估算变化不吸收缓冲，仅正在输出回复自身变矮才吸收", () => {
@@ -3819,4 +4009,133 @@ test("阶段 4（4-9 / OPT-049 P-2）：autoFollow=true 禁闪回底圆钮、脱
   const wakeCallIdx = vtAst.source.lastIndexOf("installTranscriptVisibilityWakeListener(");
   assert.ok(wakeCallIdx > 0, "必须定位到 VirtualizedTranscript 中实际的 installTranscriptVisibilityWakeListener 调用处而非顶部 import");
   assert.doesNotMatch(vtAst.source.slice(wakeCallIdx, wakeCallIdx + 1400), /setTimeout|Date\.now|performance\.now/, "后台唤醒逻辑严禁引入定时器或毫秒时间窗口");
+});
+
+test('UI-050: 点击文件芯片推栏 { mode: "target" } 优先于 top/bottom，2-pass 对齐 <=0.5px 且收尾离底 >4px 自动脱离 autoFollow（无 stagedTarget 保持 OPT-025 原路径）', async () => {
+  const { stageNextLayoutMotionTarget } = await importWorkspaceModule("apps/elves-workspace/src/engines/panel/offscreenFreeze.ts");
+
+  // 1) autoFollow=true 贴底（及 scrollTop<=2 贴顶）下，beginLayoutMotion 优先命中 stagedTarget（不被 top/bottom 截胡），收尾离底 >4px 自动脱附并跳过 onFollowReconcile
+  withMockAnchorEnv({ width: 950, height: 600, initialTop: 1400, initialHeight: 2000 }, env => {
+    let chipDocTop = 1620; // 初始视口 top = 1620 - 1400 = 220
+    let rowTargetDocTop = 1540;
+    let rowTargetHeight = 320;
+    const rowTarget = {
+      ...env.buildNode(
+        6,
+        "row-target-chip",
+        () => rowTargetDocTop,
+        () => rowTargetHeight,
+      ),
+      nodeType: 1,
+      parentElement: null,
+    };
+    const chipEl = {
+      nodeType: 1,
+      isConnected: true,
+      parentElement: rowTarget,
+      getClientRects() {
+        const visualTop = chipDocTop - env.getTop();
+        return [{ top: visualTop, bottom: visualTop + 22, left: 24, right: 288, width: 264, height: 22 }];
+      },
+      getBoundingClientRect() {
+        return this.getClientRects()[0];
+      },
+    };
+    const listEl = {
+      isConnected: true,
+      clientWidth: 950,
+      children: [rowTarget],
+      querySelector: () => null,
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === listEl) return true;
+          cur = cur.parentElement ?? null;
+        }
+        return false;
+      },
+    };
+    rowTarget.parentElement = listEl;
+
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    let followReconcileCalls = 0;
+    let exitObservedAutoFollow = null;
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => env.scroller,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 10, isStreamingOrRunning: false }),
+      onExitLayoutMotion: () => {
+        exitObservedAutoFollow = controller.getState().autoFollow;
+      },
+      onFollowReconcile: () => {
+        followReconcileCalls += 1;
+      },
+    });
+    executor.attach();
+    executor.observeRow(rowTarget);
+
+    // 1a) 贴底 autoFollow=true 下登记 chipEl：beginLayoutMotion 必须返回 rowTarget 免冻结，推栏折行上方 +70px、下方 +180px 后芯片视口偏移误差 <= 0.5px
+    stageNextLayoutMotionTarget(chipEl);
+    const began = executor.beginLayoutMotion();
+    assert.equal(began.anchorEl, rowTarget, "UI-050: beginLayoutMotion 命中 target 时必须返回所属消息行免离屏冻结");
+
+    // 推栏中上方段落折行增高 +70px，总高增加 +250px（2000 -> 2250，maxScrollTop = 1650）
+    rowTargetDocTop += 70;
+    chipDocTop += 70;
+    rowTargetHeight += 180;
+    env.setTotalHeight(2250);
+    executor.alignLayoutMotion();
+    assert.ok(Math.abs(chipEl.getClientRects()[0].top - 220) <= 0.5, "UI-050: 推栏起点对齐后芯片垂直偏移误差须 <= 0.5px");
+
+    // 推栏结束解冻：maxScrollTop(1650) - scrollTop(1470) = 180 > 4，必须在 onExitLayoutMotion 前将 autoFollow 转为 false 并锚定 row-target-chip
+    executor.endLayoutMotion();
+    assert.ok(Math.abs(chipEl.getClientRects()[0].top - 220) <= 0.5, "UI-050: 推栏终态解冻后芯片垂直偏移误差须 <= 0.5px");
+    assert.equal(controller.getState().autoFollow, false, "UI-050: 终态离底 >4px 时必须自动脱离 autoFollow 防吸底回弹");
+    assert.equal(controller.getState().showJumpToBottom, true, "UI-050(REG-1): 推栏终态离底 >100px 脱离 autoFollow 后必须同步点亮回到底部圆钮");
+    assert.equal(exitObservedAutoFollow, false, "UI-050: 脱离 autoFollow 必须发生在 onExitLayoutMotion 恢复虚拟器跟底之前");
+    assert.equal(followReconcileCalls, 0, "UI-050: 目标推栏收尾严禁触发 onFollowReconcile 拉回底部");
+    assert.equal(executor.getReadingAnchor()?.rowId, "row-target-chip", "UI-050: 收尾唯一一次 refreshReadingAnchor 须锁定目标所属消息行");
+
+    // 1b) scrollTop <= 2（贴顶）下登记 chipEl 同样优先命中 { mode: "target" }，不被 { mode: "top" } 锁 0 截胡
+    env.setTop(1);
+    chipDocTop = 181; // 初始视口 top = 180
+    stageNextLayoutMotionTarget(chipEl);
+    executor.beginLayoutMotion();
+    chipDocTop = 251; // 上方折行 +70px
+    executor.alignLayoutMotion();
+    executor.endLayoutMotion();
+    assert.ok(Math.abs(chipEl.getClientRects()[0].top - 180) <= 0.5, "UI-050: scrollTop<=2 下点击芯片推栏仍须优先保持芯片原高度，不得锁 0");
+
+    // 1c) 无 stagedTarget 时常规开关面板 100% 走原 captureCenterReadingAnchor（scrollTop<=2 锁 0，autoFollow=true 吸底）
+    env.setTop(1);
+    executor.beginLayoutMotion();
+    env.setTop(45);
+    executor.alignLayoutMotion();
+    executor.endLayoutMotion();
+    assert.equal(env.getTop(), 0, "无 stagedTarget 且 scrollTop<=2 时必须保持 OPT-025 贴顶锁 0");
+
+    controller.jumpToBottom();
+    env.setTop(1650);
+    executor.beginLayoutMotion();
+    env.setTotalHeight(2400);
+    executor.alignLayoutMotion();
+    executor.endLayoutMotion();
+    assert.equal(env.getTop(), 1800, "无 stagedTarget 且 autoFollow=true 时必须保持 OPT-025 贴底吸底");
+    assert.equal(controller.getState().autoFollow, true);
+
+    executor.dispose();
+  });
+
+  // 2) 棘轮红线守卫：createTranscriptAnchorExecutor 函数行数严禁增加（<= 317 行）且零定时器
+  const execParsed = loadPhase1Ast("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
+  const execFn = findFunctionDeclaration(execParsed.program, "createTranscriptAnchorExecutor");
+  assert.ok(execFn && typeof execFn.start === "number" && typeof execFn.end === "number", "须定位到 createTranscriptAnchorExecutor 函数声明");
+  const execFnLines = execParsed.source.slice(execFn.start, execFn.end).split("\n").length;
+  assert.ok(execFnLines <= 317, `UI-050: createTranscriptAnchorExecutor 严禁增行（上限 317，实际 ${execFnLines}）`);
+  assert.equal(
+    hasAstNode(execParsed.program, node => node.type === "Identifier" && /^(?:setTimeout|requestAnimationFrame|Date|performance)$/.test(node.name)),
+    false,
+    "transcriptAnchorExecutor 严禁引入定时器或毫秒窗口",
+  );
 });

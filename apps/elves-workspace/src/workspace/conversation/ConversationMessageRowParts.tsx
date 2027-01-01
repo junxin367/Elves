@@ -73,7 +73,7 @@ export interface MessageRowProps {
   readonly sendShortcut: "enter" | "ctrl_enter";
   readonly retryingTurnError: boolean;
   readonly collapsedRetryCount: number;
-  readonly onToggleActivity: () => void;
+  readonly onToggleActivity: (source?: "outer-group" | "inline-toggle", nextOpen?: boolean) => void;
   readonly onToggleActivityDetail?: () => void;
   readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: ClipboardHtml) => void;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
@@ -385,7 +385,7 @@ export function buildMessageRowProps({
   readonly hasActiveDock: boolean;
   readonly collapsedRetryCount: number;
   readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
-  readonly onToggleActivity: () => void;
+  readonly onToggleActivity: (source?: "outer-group" | "inline-toggle", nextOpen?: boolean) => void;
   readonly onToggleActivityDetail?: () => void;
   readonly onLoadOlderTurnItems?: (turnId: string, cursor: string) => void | Promise<void>;
 }): MessageRowProps {

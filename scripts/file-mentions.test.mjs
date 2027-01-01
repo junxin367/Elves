@@ -6286,3 +6286,239 @@ test("回归：工作区级 pathsOwnerKey 归一化隔离、切会话不误杀�
   mainHost.unmount();
   assert.equal(sharedMod.supportsWorkspacePathsExist(), false, "主宿主卸载后应释放全局 activePathsExistController");
 });
+
+test("UI-050: FORBID_TAGS 保持禁用 <svg> 安全防线、直出文件芯片同步前置文档图标，以及 resolvePendingFileReferencesInRoot 的 onSettled(settledCount) 与 isDisposed 契约", async () => {
+  const markdownMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  const { bindLocalFileReferences, createImplicitFileRefResolveOptions, resolvePendingFileReferencesInRoot } = markdownMod;
+
+  // 1) DOMPurify FORBID_TAGS 必须继续禁用 <svg>，恶意 <svg onload=...> 被剥离，且已确认存在路径直出的 a.message-file-reference 不内联 <svg>、由 bindLocalFileReferences 同步前置 .ui-icon[data-icon="document"]
+  const capturedConfigs = [];
+  const { markdown, DOMPurify } = createTestMarkdownRenderer({
+    onSanitize: (_html, config) => {
+      if (config && Array.isArray(config.FORBID_TAGS)) capturedConfigs.push(config);
+    },
+  });
+  const renderedHtml = markdown('恶意载荷 <svg onload="alert(1)"><path d="M0 0"/></svg> 与已确认路径 `assets/harness/resource-revision.txt`', [], {
+    userMessage: false,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: candidate => (candidate === "assets/harness/resource-revision.txt" ? true : null),
+  });
+  assert.ok(capturedConfigs.length >= 1, "渲染必须经过 DOMPurify.sanitize");
+  for (const cfg of capturedConfigs) {
+    assert.ok(cfg.FORBID_TAGS.includes("svg"), "UI-050 安全红线：DOMPurify FORBID_TAGS 必须继续包含 svg");
+  }
+  assert.doesNotMatch(renderedHtml, /<svg\b|<[^>]*\bonload\s*=/i, "Markdown 输出严禁包含未转义 <svg> 或可执行 onload 属性");
+  if (typeof DOMPurify?.sanitize === "function") {
+    const sanitizedSvg = DOMPurify.sanitize('<svg onload="alert(1)"><path d="M0 0"/></svg>', capturedConfigs[0]);
+    assert.doesNotMatch(sanitizedSvg, /<svg\b|onload=/i, "原生恶意 <svg onload=...> 必须被 DOMPurify 彻底剥离");
+  }
+  assert.match(
+    renderedHtml,
+    /<a class="local-file-reference message-file-reference message-file-reference--implicit message-file-reference--code" href="#project-file" data-local-file-path="assets\/harness\/resource-revision\.txt" title="assets\/harness\/resource-revision\.txt"><span class="message-file-label">assets\/harness\/resource-revision\.txt<\/span><\/a>/,
+    "命中存在缓存的隐式代码路径必须直出标准 a.message-file-reference 结构",
+  );
+
+  const prevDoc = globalThis.document;
+  globalThis.document = createMiniDocumentMock();
+  try {
+    const directLink = createMockLocalFileLink("assets/harness/resource-revision.txt", {
+      messageFile: true,
+      labelText: "assets/harness/resource-revision.txt",
+    });
+    bindLocalFileReferences({ querySelectorAll: () => [directLink] });
+    assert.equal(directLink.children[0]?.dataset?.icon, "document", "bindLocalFileReferences 必须同步前置 .ui-icon[data-icon='document']");
+    assert.equal(directLink.children[0]?.children[0]?.tagName, "SVG", "前置文档图标内部应由 DOM API 构建 SVG 节点");
+
+    // 2) resolvePendingFileReferencesInRoot 在同步命中、异步命中、零定态与卸载态（isDisposed）下的 onSettled(settledCount) 契约
+    const makePendingCodeHost = paths => {
+      const items = paths.map(filePath => {
+        const el = globalThis.document.createElement("code");
+        el.tagName = "CODE";
+        el.className = "pending-file-reference";
+        el.isConnected = true;
+        el.parentNode = {};
+        el.dataset = { pendingFilePath: filePath };
+        el.textContent = filePath;
+        const removedAttrs = new Set();
+        el.hasAttribute = name => name === "data-pending-file-path" && !removedAttrs.has(name);
+        el.removeAttribute = name => {
+          removedAttrs.add(name);
+          if (name === "data-pending-file-path") delete el.dataset.pendingFilePath;
+        };
+        el.classList = {
+          length: 1,
+          remove(cls) {
+            if (cls === "pending-file-reference") this.length = 0;
+          },
+          contains(cls) {
+            return cls === "pending-file-reference" && this.length > 0;
+          },
+        };
+        el.closest = () => null;
+        el.replacedWith = null;
+        el.replaceWith = nextNode => {
+          el.replacedWith = nextNode;
+          el.isConnected = false;
+        };
+        return el;
+      });
+      const root = {
+        items,
+        querySelector: sel => (sel === "[data-pending-file-path]" ? (items.find(it => it.hasAttribute("data-pending-file-path")) ?? null) : null),
+        querySelectorAll: sel => (sel === "[data-pending-file-path]" ? items.filter(it => it.hasAttribute("data-pending-file-path")) : []),
+      };
+      return root;
+    };
+
+    // 2a) 同步缓存直定（1 存在 + 1 不存在 => settledCount === 2，同步传入真实正整数 2）
+    const syncCounts = [];
+    const syncRoot = makePendingCodeHost(["assets/harness/resource-revision.txt", "src/non-existent.ts"]);
+    const syncTotal = await resolvePendingFileReferencesInRoot(
+      syncRoot,
+      createImplicitFileRefResolveOptions(
+        {
+          canVerifyPaths: () => true,
+          peekPathExists: p => (p === "assets/harness/resource-revision.txt" ? true : false),
+        },
+        {
+          onSettled: count => syncCounts.push(count),
+        },
+      ),
+    );
+    assert.equal(syncTotal, 2);
+    assert.deepEqual(syncCounts, [2], "同步定态命中必须向 onSettled 传入真实正整数 settledCount");
+    assert.equal(syncRoot.items[0].replacedWith?.children[0]?.dataset?.icon, "document", "同步定态升级后的 <a> 须带前置文档图标");
+
+    // 2b) 零定态（缓存返回 null 且异步探活返回空 Map => settledCount === 0，绝不误触发 onSettled）
+    const zeroCounts = [];
+    const zeroRoot = makePendingCodeHost(["assets/harness/resource-revision.txt"]);
+    const zeroTotal = await resolvePendingFileReferencesInRoot(
+      zeroRoot,
+      createImplicitFileRefResolveOptions(
+        {
+          canVerifyPaths: () => true,
+          peekPathExists: () => null,
+          probePaths: async () => new Map(),
+        },
+        {
+          onSettled: count => zeroCounts.push(count),
+        },
+      ),
+    );
+    assert.equal(zeroTotal, 0);
+    assert.deepEqual(zeroCounts, [], "settledCount === 0 时绝不得误触发 onSettled");
+
+    // 2c) 混合同步（1）+ 异步（2）定态：分别触发 onSettled(1) 与 onSettled(2)
+    const mixedCounts = [];
+    const mixedRoot = makePendingCodeHost(["src/cached.ts", "src/async-ok.ts", "src/async-missing.ts"]);
+    const mixedTotal = await resolvePendingFileReferencesInRoot(
+      mixedRoot,
+      createImplicitFileRefResolveOptions(
+        {
+          canVerifyPaths: () => true,
+          peekPathExists: p => (p === "src/cached.ts" ? true : null),
+          probePaths: async paths => new Map(paths.map(p => [p, p === "src/async-ok.ts"])),
+        },
+        {
+          onSettled: count => mixedCounts.push(count),
+        },
+      ),
+    );
+    assert.equal(mixedTotal, 3);
+    assert.deepEqual(mixedCounts, [1, 2], "同步与异步定态分支须分别传入各自真实定态正整数");
+
+    // 2d) 异步探活在途组件卸载（isDisposed() === true，且无 ownerKey）：返回后不得改写节点或误触发 onSettled
+    let disposed = false;
+    let releaseProbe;
+    const disposedCounts = [];
+    const disposedRoot = makePendingCodeHost(["assets/harness/resource-revision.txt"]);
+    const pendingTask = resolvePendingFileReferencesInRoot(
+      disposedRoot,
+      createImplicitFileRefResolveOptions(
+        {
+          canVerifyPaths: () => true,
+          peekPathExists: () => null,
+          probePaths: () =>
+            new Promise(resolve => {
+              releaseProbe = resolve;
+            }),
+        },
+        {
+          isDisposed: () => disposed,
+          onSettled: count => disposedCounts.push(count),
+        },
+      ),
+    );
+    disposed = true;
+    releaseProbe(new Map([["assets/harness/resource-revision.txt", true]]));
+    const disposedTotal = await pendingTask;
+    assert.equal(disposedTotal, 0);
+    assert.deepEqual(disposedCounts, [], "isDisposed 为 true 后异步返回不得误回调 onSettled");
+    assert.equal(disposedRoot.items[0].replacedWith, null, "isDisposed 为 true 后不得继续改写已卸载 DOM");
+
+    // 2e) 冷启 ws.onopen/workspace/changed 在途递增 pathsEpoch 导致首批返回空 Map 时受控单次补探自愈，普通网络失败（epoch 不变）绝不重试
+    const settledCacheMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/settledSnapshotCache.ts");
+    let epochRetryCalls = 0;
+    const epochRoot = makePendingCodeHost(["assets/harness/resource-revision.txt"]);
+    const epochSettled = await resolvePendingFileReferencesInRoot(
+      epochRoot,
+      createImplicitFileRefResolveOptions({
+        canVerifyPaths: () => true,
+        peekPathExists: () => null,
+        probePaths: async () => {
+          epochRetryCalls += 1;
+          if (epochRetryCalls === 1) {
+            settledCacheMod.bumpSettledMarkdownPathsEpoch();
+            return new Map();
+          }
+          return new Map([["assets/harness/resource-revision.txt", true]]);
+        },
+      }),
+    );
+    assert.equal(epochRetryCalls, 2, "pathsEpoch 在途递增导致空返回时须受控补探 1 次");
+    assert.equal(epochSettled, 1, "受控补探 1 次后应成功升级原位节点");
+
+    let netFailCalls = 0;
+    const netFailRoot = makePendingCodeHost(["assets/harness/resource-revision.txt"]);
+    const netFailSettled = await resolvePendingFileReferencesInRoot(
+      netFailRoot,
+      createImplicitFileRefResolveOptions({
+        canVerifyPaths: () => true,
+        peekPathExists: () => null,
+        probePaths: async () => {
+          netFailCalls += 1;
+          return new Map();
+        },
+      }),
+    );
+    assert.equal(netFailCalls, 1, "普通网络失败（pathsEpoch 未变化）严禁重试");
+    assert.equal(netFailSettled, 0);
+
+    // 2f) 双桶并发（@mention 与普通隐式路径）：一桶先定态、另一桶遇 pathsEpoch 推进返回空 Map 时仍须对残留桶单次补探（F4）
+    const dualRoot = makePendingCodeHost(["docs/mention.md", "assets/harness/resource-revision.txt"]);
+    dualRoot.items[0].dataset.pendingFileMention = "true";
+    let ordinaryProbeRound = 0;
+    const dualSettled = await resolvePendingFileReferencesInRoot(
+      dualRoot,
+      createImplicitFileRefResolveOptions({
+        canVerifyPaths: () => true,
+        peekPathExists: () => null,
+        probePaths: async (paths, opts) => {
+          if (opts?.includeKinds) {
+            return new Map(paths.map(p => [p, { exists: true, kind: "file" }]));
+          }
+          ordinaryProbeRound += 1;
+          if (ordinaryProbeRound === 1) {
+            settledCacheMod.bumpSettledMarkdownPathsEpoch();
+            return new Map();
+          }
+          return new Map(paths.map(p => [p, true]));
+        },
+      }),
+    );
+    assert.equal(ordinaryProbeRound, 2, "F4: 双桶并发一桶成功另一桶被 pathsEpoch 作废时仍须对残留普通桶补探 1 次");
+    assert.equal(dualSettled, 2, "F4: 双桶补探完成后两项均须定态升级");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

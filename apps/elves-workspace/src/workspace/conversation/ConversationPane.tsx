@@ -210,7 +210,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           implicitFileRefCacheKey={rowProps.implicitFileRefCacheKey}
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
-          onMermaidModeToggle={rowProps.onToggleActivity}
+          onMermaidModeToggle={() => rowProps.onToggleActivity("inline-toggle")}
           wrapScopeKey={buildPaneMarkdownWrapScope(rowProps.pane, item.turnId, item.id)}
         />
       ) : null}
@@ -469,8 +469,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     onCaptureLightboxTrigger: setLightboxTriggerEl,
   });
   const goalCtrl = usePaneGoalController(propsWithoutItems);
-  // 透传 autoFollow 变更守卫与 dock 生命周期（LP-0840 / LP-0554）
-  const lifecycle = usePaneReadAndDockLifecycle({ props, localScrollAnchorRef, jumpingToBottomRef });
+  // 透传 autoFollow 变更守卫、dock 生命周期与 transcriptHostRef（LP-0840 / LP-0554 / UI-050 4.1-2）
+  const lifecycle = usePaneReadAndDockLifecycle({ props, localScrollAnchorRef, jumpingToBottomRef, transcriptHostRef });
   const { dock } = lifecycle;
 
   // 远端 turnsAround 返回后若当帧尚未 commit 新 visibleItems，在下次 commit 完成时同步消费待定位目标（零固定延时盲等）。

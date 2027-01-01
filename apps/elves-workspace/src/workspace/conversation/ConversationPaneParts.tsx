@@ -85,7 +85,7 @@ export interface ConversationTranscriptStageProps {
   readonly handlers: {
     readonly onJumpToMessageWithLock: (messageId: string, entry?: UserMessageNavEntry) => boolean;
     readonly onJumpToQuoteSource: (quote: TopQuoteCard) => void;
-    readonly onToggleActivity: () => void;
+    readonly onToggleActivity: (source?: "outer-group" | "inline-toggle", nextOpen?: boolean) => void;
     readonly onToggleActivityDetail: () => void;
     readonly onTranscriptAreaClick: (event: React.MouseEvent<HTMLDivElement>) => void;
     readonly onUserScrollDelta: (

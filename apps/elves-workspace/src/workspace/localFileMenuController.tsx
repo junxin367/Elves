@@ -8,6 +8,7 @@ import { normalizeWorkspaceRelativePath, resolveActionableFileReference } from "
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
 import { type DeferredLocalFileMenuHost, type LocalFileMenuOption, registerDeferredLocalFileMenuDriver } from "../engines/markdown/markdown";
 import { bumpSettledMarkdownPathsEpoch } from "../engines/markdown/settledSnapshotCache";
+import { stageNextLayoutMotionTarget } from "../engines/panel/layoutMotionTarget";
 import { relatedSessionView } from "../protocol/session/related-state";
 import type { ReaderController, ReaderTargetIdentity } from "./runtime/readerController";
 import type { RuntimeTransport } from "./runtime/runtimeTransport";
@@ -83,6 +84,15 @@ export interface LocalFileTriggerLike {
 function isTriggerDirectoryHint(triggerNode: LocalFileTriggerLike | null | undefined): boolean {
   if (!triggerNode) return false;
   return triggerNode.dataset?.fileMentionDir === "true" || triggerNode.getAttribute?.("data-file-mention-dir") === "true";
+}
+
+// UI-050（4.1-3）：左键直开或右键菜单点击「打开文件」通过归属校验后同步登记触发芯片，供首次推开右侧面板时优先垂直锚定被点击芯片。
+function maybeStageFileOpenMotionTrigger(triggerNode: LocalFileTriggerLike | null | undefined): void {
+  if (!triggerNode) return;
+  const candidate = triggerNode as unknown as HTMLElement;
+  if ((typeof HTMLElement !== "undefined" && triggerNode instanceof HTMLElement) || typeof candidate.getBoundingClientRect === "function") {
+    stageNextLayoutMotionTarget(candidate);
+  }
 }
 
 function stripExtendedPathPrefix(value: string | null | undefined): string {
@@ -1602,7 +1612,9 @@ function buildLocalFileReferenceMenuOptions(params: {
     ...(typeof isRemote === "function" ? { isRemote: isRemote() } : {}),
     canOpenFile: !isDirectoryTarget && typeof openFile === "function",
     onOpenFile: () => {
-      if (isOwned()) preview(path, line, owner);
+      if (!isOwned()) return;
+      maybeStageFileOpenMotionTrigger(triggerNode);
+      preview(path, line, owner);
     },
     showIndependentWindow: showIndep,
     canOpenIndependentWindow: !isDirectoryTarget && isOwned() && Boolean(resolvedPreview),
@@ -2490,7 +2502,9 @@ function buildLocalFileMenuOptionsForCapabilities(params: {
     isRemote: !isDesktopClient && !isAndroidContainer,
     canOpenFile: !isDirectory,
     onOpenFile: () => {
-      if (isOwned()) onOpenFile(path, line);
+      if (!isOwned()) return;
+      maybeStageFileOpenMotionTrigger(triggerNode);
+      onOpenFile(path, line);
     },
     showIndependentWindow,
     canOpenIndependentWindow: !isDirectory && showIndependentWindow && isOwned(),

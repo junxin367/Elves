@@ -1267,48 +1267,69 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
         await cdp.eval(`window.__t1.setReaderImmediate(false, 480)`);
         await waitFrames(4);
         await prepareMode(mode);
-        await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode })})`);
-        const clicked = await cdp.eval(`(async () => {
-          const wait = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const scroller = document.querySelector(".conversation-messages-scroller--main");
-          const sr = scroller.getBoundingClientRect();
-          const pickVisible = selector => {
-            const list = Array.from(document.querySelectorAll(selector));
-            return list.find(el => {
+        const clickTogglePair = async selector =>
+          cdp.eval(`(async () => {
+            const wait = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const scroller = document.querySelector(".conversation-messages-scroller--main");
+            const sr = scroller.getBoundingClientRect();
+            const target = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(el => {
               const r = el.getBoundingClientRect();
               return r.height > 0 && r.bottom >= sr.top && r.top <= sr.bottom;
             }) || null;
-          };
-          const activitySummary = pickVisible(".activity-summary");
-          const editedToggle = pickVisible('[data-role="edited-files-toggle-more"]');
-          const readActivityOpen = el => el?.closest("details")?.open ?? el?.getAttribute("aria-expanded");
-          const readEditedState = el => el?.getAttribute("aria-expanded") ?? el?.textContent?.trim() ?? "";
-          const ops = {
-            activity: Boolean(activitySummary),
-            edited: Boolean(editedToggle),
-            activityStates: [],
-            editedStates: [],
-          };
-          if (activitySummary) {
-            ops.activityStates.push(readActivityOpen(activitySummary));
-            activitySummary.click();
+            if (!target) return { found: false, states: [], maxTopShift: null };
+            const readState = el => el.closest("details") && el.matches(".activity-summary") ? el.closest("details").open : (el.getAttribute("aria-expanded") ?? el.textContent?.trim() ?? "");
+            const beforeTop = target.getBoundingClientRect().top;
+            const states = [readState(target)];
+            target.click();
             await wait();
-            ops.activityStates.push(readActivityOpen(activitySummary));
-            activitySummary.click();
+            const expandTopShift = Math.abs(target.getBoundingClientRect().top - beforeTop);
+            states.push(readState(target));
+            target.click();
             await wait();
-            ops.activityStates.push(readActivityOpen(activitySummary));
-          }
-          if (editedToggle) {
-            ops.editedStates.push(readEditedState(editedToggle));
-            editedToggle.click();
-            await wait();
-            ops.editedStates.push(readEditedState(editedToggle));
-            editedToggle.click();
-            await wait();
-            ops.editedStates.push(readEditedState(editedToggle));
-          }
-          return ops;
-        })()`);
+            states.push(readState(target));
+            return { found: true, states, expandTopShift };
+          })()`);
+
+        if (mode === "follow") {
+          // 1) UI-050（4.1-2）对照不变式：inline-toggle（已编辑文件卡片）在跟随态下展开/收起仍须保持贴底 <= 1px
+          await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode })})`);
+          const edited = await clickTogglePair('[data-role="edited-files-toggle-more"]');
+          await waitFrames(3);
+          const editedReport = await cdp.eval(`window.__t1Probe.stop()`);
+          console.log(`[T1] G-follow-edited: ${JSON.stringify({ edited, ...editedReport })}`);
+          assert.equal(edited.found, true, "G-follow 视口内应能点击已编辑文件展开/收起");
+          assert.notEqual(edited.states[1], edited.states[0], "G-follow 已编辑文件卡片首次点击必须实际切换展开/收起态");
+          assert.equal(edited.states[2], edited.states[0], "G-follow 已编辑文件卡片二次点击必须恢复原展开/收起态");
+          assert.equal(editedReport.residualFrozen, 0, "G-follow 已编辑文件结束后不得残留冻结类");
+          assert.ok(editedReport.maxAbsGap <= 0.5, `G-follow 相邻行间距绝对值必须 <= 0.5px，实测 ${editedReport.maxAbsGap}px`);
+          assert.ok(editedReport.maxBottomDist <= 1, `G-follow 已编辑文件（inline-toggle）跟随离底距离必须 <= 1px，实测 ${editedReport.maxBottomDist}px`);
+
+          // 2) UI-050（4.1-2）新行为：静态历史会话手动点击第 1 层 ActivityGroup（outer-group）展开须原地锚定（<= 2px）不被拉回底部，且收起恢复稳定
+          await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode: "reading" })})`);
+          const activity = await clickTogglePair(".activity-summary");
+          await waitFrames(3);
+          const activityReport = await cdp.eval(`window.__t1Probe.stop()`);
+          console.log(`[T1] G-follow-activity: ${JSON.stringify({ activity, ...activityReport })}`);
+          assert.equal(activity.found, true, "G-follow 视口内应能点击活动分组");
+          assert.equal(activity.states[0], false, "G-follow 活动分组点击前应处于折叠态");
+          assert.equal(activity.states[1], true, "G-follow 活动分组首次点击必须展开");
+          assert.equal(activity.states[2], false, "G-follow 活动分组二次点击必须恢复折叠态");
+          assert.equal(activityReport.residualFrozen, 0, "G-follow 活动分组结束后不得残留冻结类");
+          assert.ok(activityReport.maxAbsGap <= 0.5, `G-follow 活动分组相邻行间距绝对值必须 <= 0.5px，实测 ${activityReport.maxAbsGap}px`);
+          assert.equal(activityReport.anchorCaptured, true, "G-follow 活动分组展开期必须捕获阅读锚点");
+          assert.equal(activityReport.finalAnchorMatched, true, "G-follow 活动分组结束时锚点必须仍命中");
+          assert.ok(activityReport.maxAnchorDrift < 2, `G-follow 活动分组往返阅读锚点漂移必须 < 2px，实测 ${activityReport.maxAnchorDrift}px`);
+          assert.ok(
+            activity.expandTopShift <= 2,
+            `G-follow 历史第 1 层活动组（outer-group）手动展开摘要位移必须 <= 2px（防吸底拉回），实测 ${activity.expandTopShift}px`,
+          );
+          return;
+        }
+
+        await cdp.eval(`window.__t1Probe.start(${JSON.stringify({ mode })})`);
+        const activity = await clickTogglePair(".activity-summary");
+        const edited = await clickTogglePair('[data-role="edited-files-toggle-more"]');
+        const clicked = { activity: activity.found, edited: edited.found, activityStates: activity.states, editedStates: edited.states };
         await waitFrames(3);
         const report = await cdp.eval(`window.__t1Probe.stop()`);
         console.log(`[T1] G-${mode}: ${JSON.stringify({ clicked, ...report })}`);
@@ -1320,13 +1341,9 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
         assert.equal(clicked.editedStates[2], clicked.editedStates[0], `G-${mode} 已编辑文件卡片二次点击必须恢复原展开/收起态`);
         assert.equal(report.residualFrozen, 0, `G-${mode} 结束后不得残留冻结类`);
         assert.ok(report.maxAbsGap <= 0.5, `G-${mode} 相邻行间距绝对值必须 <= 0.5px，实测 ${report.maxAbsGap}px (${JSON.stringify(report.worstGap)})`);
-        if (mode === "reading") {
-          assert.equal(report.anchorCaptured, true, `G-${mode} 阅读模式必须捕获锚点`);
-          assert.equal(report.finalAnchorMatched, true, `G-${mode} 结束时锚点必须仍命中`);
-          assert.ok(report.maxAnchorDrift < 2, `G-${mode} 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
-        } else {
-          assert.ok(report.maxBottomDist <= 1, `G-${mode} 跟随离底距离必须 <= 1px，实测 ${report.maxBottomDist}px`);
-        }
+        assert.equal(report.anchorCaptured, true, `G-${mode} 阅读模式必须捕获锚点`);
+        assert.equal(report.finalAnchorMatched, true, `G-${mode} 结束时锚点必须仍命中`);
+        assert.ok(report.maxAnchorDrift < 2, `G-${mode} 阅读锚点漂移必须 < 2px，实测 ${report.maxAnchorDrift}px`);
       });
     }
 

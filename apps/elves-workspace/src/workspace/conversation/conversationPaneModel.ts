@@ -676,3 +676,68 @@ export function buildPaneMarkdownWrapScope(
   const prefix = buildPaneMarkdownWrapPrefix(pane, turnId);
   return prefix && itemId ? `${prefix}::${itemId}` : undefined;
 }
+
+export type ActivityToggleSource = "outer-group" | "inline-toggle";
+
+export interface ShouldDetachAutoFollowOnOuterActivityToggleInput {
+  readonly source?: ActivityToggleSource;
+  readonly nextOpen?: boolean;
+  readonly autoFollow: boolean;
+  readonly isActiveThread: boolean;
+  readonly scrollEl?: {
+    readonly scrollTop: number;
+    readonly scrollHeight: number;
+    readonly clientHeight: number;
+  } | null;
+  readonly bottomSnapThresholdPx?: number;
+}
+
+/**
+ * UI-050（4.1-2 / REG-2）：仅对第 1 层 `ActivityGroup` 用户手动点击展开 `<summary>`（`source === "outer-group"` 且 `nextOpen !== false`）独立分流：
+ * - `inline-toggle`、无参调用或用户手动收起（`nextOpen === false`）保持原跟随态不脱附；
+ * - 展开排版后滚动容器真实距底超过 `BOTTOM_SNAP_THRESHOLD_PX (24px)` 时返回 `true`（无滚动条短会话或贴底 `<= 24px` 绝不静默脱附防误标未读）。
+ */
+export function shouldDetachAutoFollowOnOuterActivityToggle(input: ShouldDetachAutoFollowOnOuterActivityToggleInput): boolean {
+  if (input.source !== "outer-group" || !input.autoFollow || input.nextOpen === false) return false;
+  const el = input.scrollEl;
+  if (!el) return !input.isActiveThread;
+  const threshold = input.bottomSnapThresholdPx ?? 24;
+  return el.scrollHeight - el.clientHeight - el.scrollTop > threshold;
+}
+
+/** UI-050（4.1-2）：第 1 层活动组展开提交排版后，按真实离底距离核验脱离 autoFollow、同步回底圆钮并刷新基线。 */
+export function reconcileOuterActivityToggleScrollDetach(params: {
+  readonly controller: ScrollAnchorController | null;
+  readonly host: HTMLElement | null;
+  readonly isActiveThread: boolean;
+  readonly nextOpen?: boolean;
+  readonly bottomSnapThresholdPx: number;
+  readonly onAutoFollowChange: (autoFollow: boolean) => void;
+}): void {
+  const { controller, host, isActiveThread, nextOpen, bottomSnapThresholdPx, onAutoFollowChange } = params;
+  if (!controller) return;
+  const scrollEl =
+    host?.querySelector<HTMLElement>('[data-keepalive-active="true"]:not([hidden]) [role="log"]') ?? host?.querySelector<HTMLElement>('[role="log"]') ?? null;
+  if (
+    !shouldDetachAutoFollowOnOuterActivityToggle({
+      source: "outer-group",
+      nextOpen,
+      autoFollow: controller.getState().autoFollow,
+      isActiveThread,
+      scrollEl,
+      bottomSnapThresholdPx,
+    })
+  ) {
+    return;
+  }
+  detachAutoFollowBeforeScrollNavigate(controller, onAutoFollowChange);
+  if (scrollEl) {
+    controller.syncJumpToBottomVisibility({
+      scrollTop: scrollEl.scrollTop,
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
+    });
+  }
+  const anchorBridge = controller.layoutMotion as { readonly syncBaseline?: () => void } | null | undefined;
+  anchorBridge?.syncBaseline?.();
+}

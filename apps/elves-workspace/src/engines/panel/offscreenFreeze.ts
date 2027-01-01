@@ -7,6 +7,9 @@
 
 import { readDockReservePx } from "../virtual/dockReserve";
 import type { ScrollAnchorController } from "../virtual/scrollAnchor";
+import { clearStagedLayoutMotionTarget, peekStagedLayoutMotionTarget, stageNextLayoutMotionTarget } from "./layoutMotionTarget";
+
+export { stageNextLayoutMotionTarget };
 import { writeTranscriptScrollTop } from "../virtual/transcriptScrollWriter";
 
 export const LAYOUT_MOTION_FREEZE_CLASS = "layout-motion-freeze-offscreen";
@@ -330,6 +333,12 @@ export type CenterReadingAnchor =
   | { readonly mode: "top"; readonly msgEl: null }
   | { readonly mode: "bottom"; readonly msgEl: null }
   | {
+      readonly mode: "target";
+      readonly el: HTMLElement;
+      readonly viewportOffsetY: number;
+      readonly msgEl: HTMLElement | null;
+    }
+  | {
       readonly mode: "char";
       readonly node: Text;
       readonly offset: number;
@@ -342,6 +351,36 @@ export type CenterReadingAnchor =
       readonly ratio: number;
       readonly msgEl: HTMLElement | null;
     };
+
+/**
+ * UI-050（4.1-3 / F5）：先核对列表归属再消费清空单槽推栏目标（严禁先删后查误吞侧边会话同帧登记目标）；
+ * 仅当目标仍挂载于当前 listEl 且点击瞬间位于有效可视区内（扣减停靠留白）时清槽并返回 `{ mode: "target" }` 锚点。
+ */
+export function consumeStagedLayoutMotionTarget(scrollEl: HTMLElement | null, listEl: HTMLElement | null): CenterReadingAnchor | null {
+  const staged = peekStagedLayoutMotionTarget();
+  if (!staged) return null;
+  const { el, capturedTop, gen } = staged;
+  if (!el.isConnected) {
+    clearStagedLayoutMotionTarget(gen);
+    return null;
+  }
+  if (!scrollEl || !listEl || typeof listEl.contains !== "function" || !listEl.contains(el)) {
+    return null;
+  }
+  clearStagedLayoutMotionTarget(gen);
+  const viewportRect = scrollEl.getBoundingClientRect();
+  const visibleHeight = Math.max(0, viewportRect.height - readDockReservePx(scrollEl));
+  if (!(visibleHeight > 0)) return null;
+  if (capturedTop < viewportRect.top || capturedTop > viewportRect.top + visibleHeight) {
+    return null;
+  }
+  return {
+    mode: "target",
+    el,
+    viewportOffsetY: capturedTop - viewportRect.top,
+    msgEl: resolveDirectMessageItem(listEl, el),
+  };
+}
 
 function clampNum(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -508,6 +547,9 @@ export function alignCenterReadingAnchor(
       if (!rect) break;
       const charMidY = (rect.top + rect.bottom) / 2;
       delta = charMidY - (centerY + anchor.centerOffset);
+    } else if (anchor.mode === "target" && anchor.el.isConnected) {
+      const rect = anchor.el.getClientRects?.()[0] ?? anchor.el.getBoundingClientRect();
+      delta = rect.top - (viewportRect.top + anchor.viewportOffsetY);
     } else if (anchor.mode === "block" && anchor.el.isConnected) {
       const rect = anchor.el.getBoundingClientRect();
       const currentPointY = rect.top + rect.height * anchor.ratio;
@@ -517,7 +559,8 @@ export function alignCenterReadingAnchor(
     }
     lastDelta = delta;
     if (Math.abs(delta) <= 0.5) break;
-    writeScrollTop(scrollEl.scrollTop + delta);
+    const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    writeScrollTop(clampNum(scrollEl.scrollTop + delta, 0, maxScrollTop));
   }
 
   return lastDelta;

@@ -42,6 +42,7 @@ import { runE32 } from "./scenarios/e32.mjs";
 import { runE33 } from "./scenarios/e33.mjs";
 import { runE34 } from "./scenarios/e34.mjs";
 import { runE35 } from "./scenarios/e35.mjs";
+import { runE37 } from "./scenarios/e37.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -98,6 +99,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E34",
   "E35",
   "E36",
+  "E37",
 ]);
 
 function parseArgs(argv) {
@@ -784,6 +786,14 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
         const { runE36 } = await import("./scenarios/e36.mjs");
         return runE36({ assetRoot, limits });
       },
+    });
+  }
+  if (want("E37")) {
+    // 阶段 4.1（UI-050）：隐式文件引用首屏延迟水合升级、折叠重挂零横跳、第 1 层历史活动组手动展开防吸底与点击文件芯片首次推栏目标垂直锚定检查
+    tasks.push({
+      weight: 48,
+      expectedItems: [{ id: "E37", target: "implicit-file-anchor", device: "电脑", rerunCmd: "npm run experience:check -- --only E37" }],
+      run: () => runE37({ assetRoot, limits }),
     });
   }
 

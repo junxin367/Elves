@@ -344,6 +344,84 @@ const VIRTUAL_UNUSED_PIERRE_THEMES_ID = "\0elves-unused-pierre-themes-stub";
 const VIRTUAL_UNUSED_SHIKI_LANG_ID = "\0elves-unused-shiki-lang-stub";
 const PRUNED_SHIKI_LANGS = new Set(["cpp", "cpp-macro", "php", "objective-c"]);
 const SHIKI_JSON_PARSE_CALL_RE = /JSON\.parse\(("(?:\\.|[^"\\])*")\)/g;
+function collectMemoCacheSentinelCallRanges(root: unknown): Array<{ readonly start: number; readonly end: number }> {
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) stack.push(node[i]);
+      continue;
+    }
+    const rec = node as Record<string, unknown>;
+    if (rec.type === "CallExpression" && typeof rec.start === "number" && typeof rec.end === "number") {
+      const callee = rec.callee as Record<string, unknown> | undefined;
+      const args = Array.isArray(rec.arguments) ? (rec.arguments as Array<Record<string, unknown>>) : [];
+      const arg0 = args[0];
+      const isSymbolFor =
+        callee?.type === "MemberExpression" &&
+        callee.computed === false &&
+        (callee.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
+        (callee.object as Record<string, unknown> | undefined)?.name === "Symbol" &&
+        (callee.property as Record<string, unknown> | undefined)?.type === "Identifier" &&
+        (callee.property as Record<string, unknown> | undefined)?.name === "for";
+      const isSentinelLiteral =
+        args.length === 1 &&
+        ((arg0?.type === "Literal" && arg0.value === "react.memo_cache_sentinel") ||
+          (arg0?.type === "TemplateLiteral" &&
+            Array.isArray(arg0.expressions) &&
+            arg0.expressions.length === 0 &&
+            Array.isArray(arg0.quasis) &&
+            arg0.quasis.length === 1 &&
+            ((arg0.quasis[0] as Record<string, unknown>)?.value as Record<string, unknown> | undefined)?.cooked === "react.memo_cache_sentinel"));
+      if (isSymbolFor && isSentinelLiteral) {
+        ranges.push({ start: rec.start, end: rec.end });
+        continue;
+      }
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === "object") stack.push(val);
+    }
+  }
+  return ranges;
+}
+
+// 经 oxc-parser AST 精确将单个生产 chunk 内重复的 Symbol.for("react.memo_cache_sentinel") 调用提升为顶层常量（跳过指令序言与字符串字面量）：
+// Symbol.for 按 ECMAScript 规范全局幂等返回同一 Symbol，零语义变化且消除重复全局符号表查找，无损释放 ~16 KiB 产物空间（UI-050）。
+function hoistReactMemoCacheSentinel(): Plugin {
+  return {
+    name: "elves-hoist-react-memo-cache-sentinel",
+    apply: "build",
+    renderChunk(code, chunk) {
+      if (!chunk.fileName.endsWith(".js") || !code.includes("react.memo_cache_sentinel")) return null;
+      const parsed = parseSync(chunk.fileName, code, { sourceType: "module", lang: "js" });
+      if (parsed.errors.length > 0) return null;
+      const ranges = collectMemoCacheSentinelCallRanges(parsed.program);
+      if (ranges.length < 3) return null;
+      const id = ["__eS", "__eM", "__elvesMemoSentinel"].find(name => !code.includes(name));
+      if (!id) return null;
+      let insertAt = 0;
+      for (const stmt of parsed.program.body) {
+        const isDirective = stmt.type === "ExpressionStatement" && typeof (stmt as unknown as { readonly directive?: unknown }).directive === "string";
+        if (stmt.type === "ImportDeclaration" || isDirective) insertAt = stmt.end;
+        else break;
+      }
+      ranges.sort((a, b) => b.start - a.start);
+      let rewritten = code;
+      for (const range of ranges) {
+        if (range.start < insertAt) continue;
+        rewritten = `${rewritten.slice(0, range.start)}${id}${rewritten.slice(range.end)}`;
+      }
+      const head = rewritten.slice(0, insertAt);
+      const sep = insertAt > 0 && !head.endsWith(";") ? ";" : "";
+      const decl = `${sep}var ${id}=Symbol.for("react.memo_cache_sentinel");`;
+      const nextCode = `${head}${decl}${rewritten.slice(insertAt)}`;
+      const verify = parseSync(chunk.fileName, nextCode, { sourceType: "module", lang: "js" });
+      return verify.errors.length === 0 ? { code: nextCode, map: null } : null;
+    },
+  };
+}
 
 // 将 @shikijs/langs 与 @shikijs/themes 中 JSON.parse("...") 转为语义完全等价的紧凑 JS 字面量：
 // - 消除正则反斜杠双重转义（\\\\ -> \\）与对象键多余引号，在零删减语言/主题的前提下释放 ~210 KB 产物空间（OPT-054）；
@@ -493,6 +571,7 @@ export default defineConfig({
     flattenPureBarrelImports(),
     externalizeHostRuntimeModules(),
     pruneUnusedShikiAndWasmAssets(),
+    hoistReactMemoCacheSentinel(),
     react(),
     babel({
       presets: [reactCompilerPreset()],

@@ -6366,3 +6366,516 @@ createRoot(document.getElementById("root")!).render(<ChatCodeCacheHarness />);
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("UI-050: 首屏水合父子 useLayoutEffect 同步桥接零滞留与异步探活定态静默回填会话快照及 settledSnapshotCache", async () => {
+  const executable = await findHeadlessBrowserExecutable();
+  assert.ok(executable, "必须存在 Chromium/Edge 浏览器以运行 UI-050 首屏水合与定态回填回归测试");
+
+  const virtualEntryId = "\0virtual:ui050-implicit-file-bridge-settle-entry.tsx";
+  const virtualEntryCode = `
+import React, { useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import { renderDocumentHtml } from "@/engines/markdown/incrementalEngine";
+import { MarkdownView } from "@/engines/markdown/MarkdownView";
+import type { ImplicitFileVerdict } from "@/engines/markdown/markdownRenderer";
+import {
+  buildSettledMarkdownCacheKey,
+  bumpSettledMarkdownPathsEpoch,
+  clearSettledMarkdownSnapshots,
+  getSettledMarkdownCacheStats,
+  peekSettledMarkdownSnapshot,
+  snapshotHasPendingImplicitFileRefs,
+} from "@/engines/markdown/settledSnapshotCache";
+
+interface HarnessState {
+  readonly mounted: boolean;
+  readonly instanceKey: string;
+  readonly text: string;
+  readonly streaming: boolean;
+  readonly verifyImplicitFileRefs: boolean;
+  readonly implicitFileRefOwnerKey: string | null;
+  readonly implicitFileRefCacheKey: string | null;
+  readonly mediaReadVersion: number;
+  readonly fileDocument: boolean;
+  readonly fileDocumentPath?: string;
+}
+
+const DEFAULT_VERIFY_CONFIG_SIGNATURE = ["0", "0", "", "", "0", "1", "", "", "", "", "", ""].join("\\u001D");
+const pathVerdictCache = new Map<string, ImplicitFileVerdict>();
+const pendingProbes: Array<{
+  readonly paths: readonly string[];
+  readonly resolve: (result: Map<string, ImplicitFileVerdict> | null) => void;
+}> = [];
+let hostRenderCount = 0;
+
+function resolveCachedImplicitPath(filePath: string): ImplicitFileVerdict {
+  return pathVerdictCache.has(filePath) ? (pathVerdictCache.get(filePath) ?? null) : null;
+}
+
+function enqueueImplicitProbe(paths: readonly string[]): Promise<Map<string, ImplicitFileVerdict> | null> {
+  return new Promise(resolve => {
+    pendingProbes.push({ paths: [...paths], resolve });
+  });
+}
+
+function readDomAudit() {
+  const host = document.getElementById("ui050-stage");
+  const pendingEls = [...(host?.querySelectorAll<HTMLElement>(".pending-file-reference, [data-pending-file-path]") ?? [])];
+  const fileLinks = [...(host?.querySelectorAll<HTMLAnchorElement>("a.local-file-reference.message-file-reference") ?? [])];
+  return {
+    pendingCount: pendingEls.length,
+    pendingPaths: pendingEls.map(el => el.dataset.pendingFilePath || ""),
+    linkCount: fileLinks.length,
+    links: fileLinks.map(link => ({
+      path: link.dataset.localFilePath || "",
+      inTable: Boolean(link.closest("table")),
+      hasDocIcon: Boolean(link.querySelector(':scope > .ui-icon[data-icon="document"]')),
+    })),
+  };
+}
+
+function Ui050Harness() {
+  hostRenderCount += 1;
+  const [state, setState] = useState<HarnessState>({
+    mounted: false,
+    instanceKey: "inst-1",
+    text: "",
+    streaming: false,
+    verifyImplicitFileRefs: false,
+    implicitFileRefOwnerKey: null,
+    implicitFileRefCacheKey: null,
+    mediaReadVersion: 1,
+    fileDocument: false,
+  });
+
+  (window as any).__ui050Test = {
+    bumpPathsEpoch: () => bumpSettledMarkdownPathsEpoch(),
+    resetAll: () => {
+      pathVerdictCache.clear();
+      pendingProbes.length = 0;
+      clearSettledMarkdownSnapshots();
+      flushSync(() =>
+        setState({
+          mounted: false,
+          instanceKey: "inst-reset",
+          text: "",
+          streaming: false,
+          verifyImplicitFileRefs: false,
+          implicitFileRefOwnerKey: null,
+          implicitFileRefCacheKey: null,
+          mediaReadVersion: 1,
+          fileDocument: false,
+        }),
+      );
+      hostRenderCount = 0;
+    },
+    commitState: (patch: Partial<HarnessState>) => {
+      flushSync(() => setState(prev => ({ ...prev, ...patch })));
+      return {
+        hostRenderCount,
+        pendingProbeCount: pendingProbes.length,
+        probedPathsFlat: pendingProbes.flatMap(item => item.paths),
+        dom: readDomAudit(),
+        cacheStats: getSettledMarkdownCacheStats(),
+      };
+    },
+    setCachedVerdicts: (entries: ReadonlyArray<readonly [string, ImplicitFileVerdict]>) => {
+      for (const [k, v] of entries) {
+        if (v === null) pathVerdictCache.delete(k);
+        else pathVerdictCache.set(k, v);
+      }
+    },
+    resolveAllPendingProbes: async (verdictEntries: ReadonlyArray<readonly [string, ImplicitFileVerdict]>, writeCache = true) => {
+      if (writeCache) {
+        for (const [k, v] of verdictEntries) {
+          if (v !== null) pathVerdictCache.set(k, v);
+        }
+      }
+      const map = new Map<string, ImplicitFileVerdict>(verdictEntries);
+      const snapshotProbes = pendingProbes.splice(0, pendingProbes.length);
+      for (const item of snapshotProbes) {
+        const sub = new Map<string, ImplicitFileVerdict>();
+        for (const p of item.paths) {
+          if (map.has(p)) sub.set(p, map.get(p)!);
+        }
+        item.resolve(sub);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      return {
+        hostRenderCount,
+        dom: readDomAudit(),
+        cacheStats: getSettledMarkdownCacheStats(),
+      };
+    },
+    peekVerifiedSettledSnapshot: (expectedText: string, implicitFileRefCacheKey: string) => {
+      const settledCacheKey = buildSettledMarkdownCacheKey({
+        text: expectedText,
+        streaming: false,
+        fileDocument: false,
+        configSignature: DEFAULT_VERIFY_CONFIG_SIGNATURE,
+        verifyImplicitFileRefs: true,
+        implicitFileRefCacheKey,
+      });
+      const snap = peekSettledMarkdownSnapshot(settledCacheKey, expectedText);
+      return {
+        settledCacheKey,
+        hit: Boolean(snap),
+        hasPending: snap ? snapshotHasPendingImplicitFileRefs(snap) : null,
+        html: snap ? renderDocumentHtml(snap) : "",
+      };
+    },
+  };
+
+  return (
+    <div id="ui050-stage">
+      {state.mounted ? (
+        <MarkdownView
+          key={state.instanceKey}
+          text={state.text}
+          streaming={state.streaming}
+          fileDocument={state.fileDocument}
+          fileDocumentPath={state.fileDocumentPath}
+          documentTarget={state.fileDocument ? { authEpoch: 1, scopeKey: "thread:ui050-doc", targetId: "tab-ui050", revision: "r1" } : undefined}
+          mediaReadVersion={state.mediaReadVersion}
+          verifyImplicitFileRefs={state.verifyImplicitFileRefs}
+          implicitFileRefOwnerKey={state.implicitFileRefOwnerKey}
+          implicitFileRefCacheKey={state.implicitFileRefCacheKey}
+          resolveImplicitFileRef={resolveCachedImplicitPath}
+          probeImplicitFileRefs={enqueueImplicitProbe}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<Ui050Harness />);
+`;
+
+  const routes = await buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "ui050-implicit-file-bridge-settle-fixture",
+    virtualEntryId,
+    virtualEntryCode,
+    entryFileName: "ui050-bridge.js",
+    cssFileName: "ui050-bridge.css",
+    htmlRoute: "/__ui050-bridge.html",
+  });
+
+  const fixtureServer = http.createServer((req, res) => respondVirtualFixtureRoute(res, routes, new URL(req.url || "/", "http://127.0.0.1").pathname));
+  await new Promise(done => fixtureServer.listen(0, "127.0.0.1", done));
+  const fixtureOrigin = `http://127.0.0.1:${fixtureServer.address().port}`;
+  const closeSafely = async target => {
+    try {
+      await target?.close?.();
+    } catch {}
+  };
+
+  let ui050Browser = null;
+  let cdp = null;
+  try {
+    ui050Browser = await launchHeadlessBrowserProcess({ executablePath: executable, prefix: "elves-ui050-bridge-", windowSize: "1280,860" });
+    cdp = new CdpClient(ui050Browser.pageWsUrl);
+    await Promise.all([cdp.send("Page.enable"), cdp.send("Runtime.enable")]);
+    await cdp.send("Page.navigate", { url: `${fixtureOrigin}/__ui050-bridge.html` });
+    await waitForPageCondition(cdp, "Boolean(window.__ui050Test)", { timeoutMs: 10000 });
+
+    const mixedDoc = [
+      "已将 `assets/harness/resource-revision.txt` 递增并校验构建产物。",
+      "",
+      "| 检查文件 | 用途 |",
+      "| --- | --- |",
+      "| `scripts/check-arch-ratchets.mjs` | 架构棘轮 |",
+    ].join("\n");
+    const cacheScope = '[1,"E:/repo-ui050","",""]';
+
+    // 1) 首屏水合父子 useLayoutEffect 时序（verifyImplicitFileRefs: false -> true 同实例切换）：
+    //    子组件 HtmlBlockView 与 TableBlockView 先于父组件 MarkdownView 执行 useIsomorphicLayoutEffect，
+    //    必须在当次 flushSync 提交周期内立即读到最新 verifyImplicitFileRefs=true 与 probeImplicitFileRefs 并发起探活。
+    await cdp.eval("window.__ui050Test.resetAll()");
+    const mountUnverified = await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-hydration",
+        text: ${JSON.stringify(mixedDoc)},
+        streaming: false,
+        verifyImplicitFileRefs: false,
+        implicitFileRefOwnerKey: null,
+        implicitFileRefCacheKey: null,
+      })`,
+    );
+    assert.equal(mountUnverified.pendingProbeCount, 0);
+
+    const hydratedCommit = await cdp.eval(
+      `window.__ui050Test.commitState({
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-main",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    assert.equal(hydratedCommit.dom.pendingCount, 2, "水合帧尚未返回探活真值前，段落与表格路径均处于 pending-file-reference");
+    assert.deepEqual(
+      [...new Set(hydratedCommit.probedPathsFlat)].sort(),
+      ["assets/harness/resource-revision.txt", "scripts/check-arch-ratchets.mjs"],
+      "UI-050 根因 A：同实例 verifyImplicitFileRefs false->true 提交帧内，HtmlBlockView 与 TableBlockView 必须同步读到最新桥接并发起探活（绝不得因读旧闭包而漏探）",
+    );
+
+    // 2) 异步探活定态后静默回填 MARKDOWN_SESSIONS_BY_TOKEN 与 settledSnapshotCache（零 setState 重渲染、同实例重算不回退、重挂载首帧直出 <a> + 图标）
+    await cdp.eval("window.__ui050Test.resetAll()");
+    const coldMount = await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-settle-backfill",
+        text: ${JSON.stringify(mixedDoc)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-main",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    assert.equal(coldMount.dom.pendingCount, 2);
+    const cacheBeforeSettle = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(mixedDoc)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(cacheBeforeSettle.hit, false, "含 data-pending-file-path 的未定态快照严禁提前写入 settledSnapshotCache");
+    const rendersBeforeSettle = coldMount.hostRenderCount;
+
+    const afterAsyncSettle = await cdp.eval(
+      `window.__ui050Test.resolveAllPendingProbes([
+        ["assets/harness/resource-revision.txt", true],
+        ["scripts/check-arch-ratchets.mjs", true],
+      ])`,
+    );
+    assert.equal(afterAsyncSettle.hostRenderCount, rendersBeforeSettle, "异步探活定态回填必须纯内存静默完成，严禁调用 setState 触发额外重渲染");
+    assert.equal(afterAsyncSettle.dom.pendingCount, 0, "段落与表格内的待定隐式路径必须全部原位升级完毕");
+    assert.equal(afterAsyncSettle.dom.linkCount, 2);
+    assert.equal(
+      afterAsyncSettle.dom.links.every(item => item.hasDocIcon),
+      true,
+      "升级后的段落与表格文件芯片均须挂出 .ui-icon[data-icon='document']",
+    );
+
+    const peekAfterSettle = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(mixedDoc)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(peekAfterSettle.hit, true, "UI-050：peekSettledMarkdownSnapshot(settledCacheKey, text) 必须立即命中回填后的定态快照");
+
+    // 2b) F3：在途 pathsEpoch 推进后自愈补探定态回填必须使用当前最新代次键（不得写入旧代次死键导致重挂 MISS）
+    await cdp.eval("window.__ui050Test.resetAll()");
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-epoch-bump",
+        text: ${JSON.stringify(mixedDoc)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-main",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    await cdp.eval("window.__ui050Test.bumpPathsEpoch()");
+    await cdp.eval(
+      `window.__ui050Test.resolveAllPendingProbes([
+        ["assets/harness/resource-revision.txt", true],
+        ["scripts/check-arch-ratchets.mjs", true],
+      ])`,
+    );
+    const peekAfterEpochBump = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(mixedDoc)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(peekAfterEpochBump.hit, true, "UI-050(F3): pathsEpoch 在途推进后定态回填必须命中最新代次键而非写入旧代次死键");
+
+    // 回到主验证实例继续同实例重渲染与重挂验证
+    await cdp.eval("window.__ui050Test.resetAll()");
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-settle-backfill-2",
+        text: ${JSON.stringify(mixedDoc)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-main",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    await cdp.eval(
+      `window.__ui050Test.resolveAllPendingProbes([
+        ["assets/harness/resource-revision.txt", true],
+        ["scripts/check-arch-ratchets.mjs", true],
+      ])`,
+    );
+    assert.equal(peekAfterSettle.hasPending, false, "回填后的定态快照不得残留 data-pending-file-path");
+    assert.doesNotMatch(peekAfterSettle.html, /data-pending-file-path|pending-file-reference/, "定态快照 HTML 不得残留待定占位");
+    assert.match(
+      peekAfterSettle.html,
+      /class="local-file-reference message-file-reference/,
+      "定态快照 HTML 必须直出 a.local-file-reference.message-file-reference",
+    );
+
+    // 同实例后续无关属性重渲染（验证 MARKDOWN_SESSIONS_BY_TOKEN.get(token).snapshot 已被静默替换为定态快照，且清空 pathVerdictCache 也不回退旧 <code>）
+    await cdp.eval(
+      `window.__ui050Test.setCachedVerdicts([
+        ["assets/harness/resource-revision.txt", null],
+        ["scripts/check-arch-ratchets.mjs", null],
+      ])`,
+    );
+    const sameInstanceRerender = await cdp.eval(`window.__ui050Test.commitState({ mediaReadVersion: 2 })`);
+    assert.equal(sameInstanceRerender.dom.pendingCount, 0, "同实例后续提交必须复用已回填的定态 session.snapshot，绝不回退 pending-file-reference");
+    assert.equal(sameInstanceRerender.dom.linkCount, 2);
+    assert.equal(
+      sameInstanceRerender.dom.links.every(item => item.hasDocIcon),
+      true,
+      "同实例重渲染后绘制前必须保持 .ui-icon[data-icon='document']",
+    );
+
+    // 卸载后用相同参数重新挂载新实例（即便 pathVerdictCache 已空，仅靠 settledSnapshotCache O(1) 命中也必须在首帧同步直出 <a> + 文档图标）
+    await cdp.eval(`window.__ui050Test.commitState({ mounted: false })`);
+    const remountFrame1 = await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-remounted-from-settled-cache",
+      })`,
+    );
+    assert.equal(remountFrame1.pendingProbeCount, 0, "命中定态 settledSnapshotCache 重挂首帧不得再残留待探活节点");
+    assert.equal(remountFrame1.dom.pendingCount, 0, "折叠重挂首帧不得回退 code.pending-file-reference（根治 +15px 宽度横跳）");
+    assert.equal(remountFrame1.dom.linkCount, 2);
+    assert.deepEqual(
+      remountFrame1.dom.links,
+      [
+        { path: "assets/harness/resource-revision.txt", inTable: false, hasDocIcon: true },
+        { path: "scripts/check-arch-ratchets.mjs", inTable: true, hasDocIcon: true },
+      ],
+      "重挂载首帧 useIsomorphicLayoutEffect 必须在绘制前同步挂出段落与表格的 .ui-icon[data-icon='document']",
+    );
+
+    // 3) 边界保护断言：
+    // 3a) 部分未定态（2 个路径仅返回 1 个，另 1 个仍为 null 未定态）时严禁把半定态脏快照写入 settledSnapshotCache
+    await cdp.eval("window.__ui050Test.resetAll()");
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-partial",
+        text: ${JSON.stringify(mixedDoc)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-partial",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    const partialRes = await cdp.eval(`window.__ui050Test.resolveAllPendingProbes([["assets/harness/resource-revision.txt", true]])`);
+    assert.equal(partialRes.dom.pendingCount, 1, "未返回真值的第二条路径仍保持待定态");
+    const partialPeek = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(mixedDoc)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(partialPeek.hit, false, "仍含未定态 data-pending-file-path 时严禁写入 settledSnapshotCache");
+
+    // 3b) streaming: true（首段已滑入 settledBlocks 触发探活定态，但整条消息仍在流式中）严禁回写定态缓存
+    await cdp.eval("window.__ui050Test.resetAll()");
+    const streamingDoc = "首段 `assets/harness/resource-revision.txt` 已冻结。\n\n第二段仍在流式输出中";
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-streaming",
+        text: ${JSON.stringify(streamingDoc)},
+        streaming: true,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-stream",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    const streamSettleRes = await cdp.eval(`window.__ui050Test.resolveAllPendingProbes([["assets/harness/resource-revision.txt", true]])`);
+    assert.equal(streamSettleRes.cacheStats.entries, 0, "streaming: true 期间绝不得提前写入 settledSnapshotCache");
+
+    // 3c) 异步回调返回前组件已换文本或换配置：不得将旧文本快照误写进缓存或污染新文本会话
+    await cdp.eval("window.__ui050Test.resetAll()");
+    const textOld = "旧文本 `assets/harness/resource-revision.txt`";
+    const textNew = "新文本不含任何待探活路径";
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-switch-text",
+        text: ${JSON.stringify(textOld)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-switch",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    const afterSwitchText = await cdp.eval(`window.__ui050Test.commitState({ text: ${JSON.stringify(textNew)} })`);
+    assert.equal(afterSwitchText.cacheStats.entries, 1);
+    const afterLateOldProbe = await cdp.eval(`window.__ui050Test.resolveAllPendingProbes([["assets/harness/resource-revision.txt", true]])`);
+    assert.equal(afterLateOldProbe.cacheStats.entries, 1);
+    const oldTextPeek = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(textOld)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(oldTextPeek.hit, false, "组件已切换文本后，旧探活迟到返回不得误写旧快照到 settledSnapshotCache");
+
+    // 换配置（verifyImplicitFileRefs: true -> false）后旧探活迟到返回同样不得误写旧配置缓存
+    await cdp.eval("window.__ui050Test.resetAll()");
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-switch-config",
+        text: ${JSON.stringify(textOld)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-cfg",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    await cdp.eval(`window.__ui050Test.commitState({ verifyImplicitFileRefs: false })`);
+    await cdp.eval(`window.__ui050Test.resolveAllPendingProbes([["assets/harness/resource-revision.txt", true]])`);
+    const oldCfgPeek = await cdp.eval(`window.__ui050Test.peekVerifiedSettledSnapshot(${JSON.stringify(textOld)}, ${JSON.stringify(cacheScope)})`);
+    assert.equal(oldCfgPeek.hit, false, "组件已切换配置签名后，旧探活迟到返回不得误写旧配置缓存");
+
+    // 3d) 异步回调返回前组件已卸载：不得误写 settledSnapshotCache
+    await cdp.eval("window.__ui050Test.resetAll()");
+    await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-unmount-before-settle",
+        text: ${JSON.stringify(textOld)},
+        streaming: false,
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-unmount",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    await cdp.eval(`window.__ui050Test.commitState({ mounted: false })`);
+    const afterUnmountedProbe = await cdp.eval(`window.__ui050Test.resolveAllPendingProbes([["assets/harness/resource-revision.txt", true]])`);
+    assert.equal(afterUnmountedProbe.cacheStats.entries, 0, "组件卸载后迟到探活回调严禁写入 settledSnapshotCache");
+
+    // 3e) 长文件分片（isLongFile: true, >8 KiB）与 WorkerDocument（useDocumentWorker: true, >16 KiB）模式边界保护
+    await cdp.eval("window.__ui050Test.resetAll()");
+    const mediumLongDoc = Array.from({ length: 120 }, (_, idx) => `## 节 ${idx}\n\n引用 \`assets/harness/resource-revision.txt\` 中等分片文档段落。\n`).join(
+      "\n",
+    );
+    const workerLongDoc = Array.from({ length: 260 }, (_, idx) => `## 节 ${idx}\n\n引用 \`assets/harness/resource-revision.txt\` 大文档 Worker 段落。\n`).join(
+      "\n",
+    );
+    const mediumMount = await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-medium-long-file",
+        text: ${JSON.stringify(mediumLongDoc)},
+        streaming: false,
+        fileDocument: true,
+        fileDocumentPath: "docs/medium-long.md",
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-doc",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    assert.equal(mediumMount.pendingProbeCount, 0, "isLongFile=true 分片解析模式不触发聊天隐式路径探活回写");
+    const workerMount = await cdp.eval(
+      `window.__ui050Test.commitState({
+        mounted: true,
+        instanceKey: "inst-worker-long-file",
+        text: ${JSON.stringify(workerLongDoc)},
+        streaming: false,
+        fileDocument: true,
+        fileDocumentPath: "docs/worker-long.md",
+        verifyImplicitFileRefs: true,
+        implicitFileRefOwnerKey: "owner:ui050-doc",
+        implicitFileRefCacheKey: ${JSON.stringify(cacheScope)},
+      })`,
+    );
+    assert.equal(workerMount.pendingProbeCount, 0, "useDocumentWorker=true 模式不触发聊天隐式路径探活回写");
+  } finally {
+    await closeSafely(cdp);
+    await closeSafely(ui050Browser);
+    await new Promise(done => fixtureServer.close(done));
+  }
+});

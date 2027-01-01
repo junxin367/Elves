@@ -9,7 +9,7 @@
  * 5. 需同步核对：VirtualizedTranscript.tsx、scrollAnchor.ts、panelMotionAnchorOrchestrator.ts、offscreenFreeze.ts。
  */
 
-import { type CenterReadingAnchor, alignCenterReadingAnchor, captureCenterReadingAnchor } from "../panel/offscreenFreeze";
+import { type CenterReadingAnchor, alignCenterReadingAnchor, captureCenterReadingAnchor, consumeStagedLayoutMotionTarget } from "../panel/offscreenFreeze";
 import { readDockReservePx } from "./dockReserve";
 import type { ScrollAnchorController } from "./scrollAnchor";
 import { syncControllerClampedScrollTop } from "./transcriptFollowVirtualizer";
@@ -146,7 +146,7 @@ export function readRealContentHeight(el: HTMLElement, shrinkBufferPx: number, i
 }
 
 function readRowAnchorKey(child: Element): string | null {
-  return child.getAttribute("data-row-key") || child.getAttribute("data-row-id");
+  return child.getAttribute("data-row-key") || child.getAttribute("data-row-id") || child.getAttribute("data-item-id");
 }
 
 function findMountedRowMatching(listEl: HTMLElement, predicate: (child: HTMLElement) => boolean): HTMLElement | null {
@@ -489,8 +489,44 @@ interface LayoutMotionCoordinatorDeps {
   readonly onExitLayoutMotion?: () => void;
   readonly onFollowReconcile?: () => void;
   readonly onCancelFollowGlide?: (reset?: boolean) => void;
-  readonly refreshReadingAnchor: () => void;
+  readonly refreshReadingAnchor: (preferredAnchorRowId?: string | null) => void;
   readonly markPostMotionNonAbsorb: (value: boolean) => void;
+}
+
+/**
+ * UI-050（4.1-3）：推栏起点优先消费单槽已登记的被点击目标锚点（`{ mode: "target" }`），
+ * 未登记时 100% 保持原 OPT-025 `captureCenterReadingAnchor` 不变。
+ */
+function captureLayoutMotionAnchor(scrollEl: HTMLElement, listEl: HTMLElement | null, isAutoFollowing: boolean): CenterReadingAnchor | null {
+  const stagedTarget = consumeStagedLayoutMotionTarget(scrollEl, listEl);
+  if (stagedTarget) return stagedTarget;
+  return captureCenterReadingAnchor(scrollEl, listEl, { isAutoFollowing });
+}
+
+/**
+ * UI-050（4.1-3）：推栏解冻终态对齐后（早于 `onExitLayoutMotion` 恢复虚拟器跟底前）执行收尾防吸底脱附：
+ * 当本次推栏命中被点击目标锚点（`mode === "target"`）且终态离底 `> 4px` 时脱离 `autoFollow`，并返回目标所属消息行标识供唯一一次 `refreshReadingAnchor` 锁定。
+ */
+function reconcilePostTargetLayoutMotion(
+  scrollEl: HTMLElement,
+  snapshot: CenterReadingAnchor | null,
+  wasInMotion: boolean,
+  controller: ScrollAnchorController,
+): string | null {
+  if (!wasInMotion || snapshot?.mode !== "target") return null;
+  const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+  if (maxScrollTop - scrollEl.scrollTop > 4 && controller.getState().autoFollow) {
+    controller.onUserScrollIntent("up");
+    // UI-050(REG-1)：脱离 autoFollow 后同步刷新「回到底部」圆钮显隐（离底 > 100px 立即显现，避免无新 scroll 事件时按钮丢失）。
+    controller.syncJumpToBottomVisibility({
+      scrollTop: scrollEl.scrollTop,
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
+    });
+  }
+  if (controller.getState().autoFollow) return null;
+  const rowKey = snapshot.msgEl?.getAttribute("data-row-key");
+  return (rowKey && rowKey.length > 0 ? rowKey : null) ?? snapshot.msgEl?.getAttribute("data-row-id") ?? snapshot.msgEl?.getAttribute("data-item-id") ?? null;
 }
 
 /** 推栏运动阶段（W2）锚点协调子控制器，从 createTranscriptAnchorExecutor 拆分以保持主执行器紧凑清晰。 */
@@ -507,9 +543,7 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
     deps.markPostMotionNonAbsorb(false);
     if (scrollEl) {
       deps.clearShrinkBufferImmediate(scrollEl);
-      anchor = captureCenterReadingAnchor(scrollEl, listEl, {
-        isAutoFollowing: deps.controller.getState().autoFollow,
-      });
+      anchor = captureLayoutMotionAnchor(scrollEl, listEl, deps.controller.getState().autoFollow);
     } else {
       anchor = null;
     }
@@ -534,20 +568,22 @@ function createLayoutMotionCoordinator(deps: LayoutMotionCoordinatorDeps) {
     active = false;
     anchor = null;
     deps.markPostMotionNonAbsorb(true);
+    let preferredRowId: string | null = null;
     if (scrollEl && scrollEl.isConnected) {
       deps.clearShrinkBufferImmediate(scrollEl);
       if (wasInMotion && snapshot) {
         // W2：推栏结束解冻后同步对齐一次
         alignCenterReadingAnchor(scrollEl, snapshot, deps.controller);
         deps.onProgrammaticScrollWritten(scrollEl.scrollTop);
+        preferredRowId = reconcilePostTargetLayoutMotion(scrollEl, snapshot, wasInMotion, deps.controller);
       } else if (deps.controller.getState().autoFollow) {
         deps.onFollowReconcile?.();
       }
       deps.syncMeasuredBaselines(scrollEl, listEl);
     }
     deps.onExitLayoutMotion?.();
-    // 退出推栏模式后重新记录阅读锚点
-    deps.refreshReadingAnchor();
+    // 退出推栏模式后唯一一次重新记录阅读锚点（目标推栏离底脱附时优先锚定目标消息行）
+    deps.refreshReadingAnchor(preferredRowId);
   };
 
   const cancelLayoutMotion = () => {

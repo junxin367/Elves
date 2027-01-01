@@ -78,7 +78,13 @@ import {
   mountMermaidBlockWithRoot,
   resolveImagePreviewTarget,
 } from "./mediaActions";
-import { buildSettledMarkdownCacheKey, peekSettledMarkdownSnapshot, storeSettledMarkdownSnapshot } from "./settledSnapshotCache";
+import { stageNextLayoutMotionTarget } from "../panel/layoutMotionTarget";
+import {
+  buildSettledMarkdownCacheKey,
+  peekSettledMarkdownSnapshot,
+  snapshotHasPendingImplicitFileRefs,
+  storeSettledMarkdownSnapshot,
+} from "./settledSnapshotCache";
 import {
   type StreamFadeLedger,
   applyStreamMountFade,
@@ -270,6 +276,7 @@ interface MarkdownInteractionCallbacks extends MarkdownSharedCallbackProps {
   readonly openMediaPreview: (target: MediaPreviewTargetWithTrigger) => void;
   readonly openVideoPreview: (target: MarkdownVideoPreviewTarget) => void;
   readonly openImageContextMenu: (event: MouseEvent, targetOrGetter: HTMLImageElement | (() => HTMLImageElement | null), fallbackEl?: Element | null) => void;
+  readonly onImplicitFileRefsSettled?: () => void;
   readonly getLatestCallbacks?: () => MarkdownInteractionCallbacks | null;
 }
 
@@ -512,7 +519,7 @@ function resolveImplicitFileRefsInElement(
   callbacks: MarkdownInteractionCallbacks,
   bindOptions: LocalFileReferenceBindOptions,
   isDisposed: () => boolean,
-  extra?: { readonly onSettled?: () => void },
+  extra?: { readonly onSettled?: (settledCount: number) => void },
 ): void {
   const current = resolveLatestMarkdownCallbacks(callbacks);
   if (
@@ -536,7 +543,16 @@ function resolveImplicitFileRefsInElement(
         peekPathExists: (filePath, options) => resolveLatestMarkdownCallbacks(callbacks).resolveImplicitFileRef?.(filePath, options) ?? null,
         probePaths: (paths, options) => resolveLatestMarkdownCallbacks(callbacks).probeImplicitFileRefs?.(paths, options) ?? Promise.resolve(null),
       },
-      { bindOptions, isDisposed, ...(extra?.onSettled ? { onSettled: extra.onSettled } : {}) },
+      {
+        bindOptions,
+        isDisposed,
+        onSettled: settledCount => {
+          extra?.onSettled?.(settledCount);
+          if (settledCount > 0 && !isDisposed()) {
+            resolveLatestMarkdownCallbacks(callbacks).onImplicitFileRefsSettled?.();
+          }
+        },
+      },
     ),
   );
 }
@@ -1309,7 +1325,7 @@ const TableBlockView = memo(function TableBlockView({
     };
   }, [
     block.theadInnerHtml,
-    block.committedRows.length,
+    block.committedRows,
     block.activeRow?.raw,
     callbacks.implicitFileRefOwnerKey,
     callbacks.verifyImplicitFileRefs,
@@ -1638,7 +1654,12 @@ export function enhanceMessageSkillReferences(
     if (skill.dataset?.skillOpenable === "true" && typeof onOpenSkillFile === "function" && typeof skill.addEventListener === "function") {
       const targetPath = normalizeSkillFilePath(rawPath);
       skill.dataset.skillInteractive = "true";
-      cleanups.push(bindGuardedClick(skill, () => onOpenSkillFile(targetPath)));
+      cleanups.push(
+        bindGuardedClick(skill, () => {
+          stageNextLayoutMotionTarget(skill);
+          onOpenSkillFile(targetPath);
+        }),
+      );
     }
     reference.replaceWith(skill);
   }
@@ -2597,6 +2618,48 @@ function resolveMarkdownWorkerEngine(token: object, configSignature: string, cre
   return engine;
 }
 
+interface MarkdownSettleRefreshArgs {
+  readonly configSignature: string;
+  readonly buildCurrentSettledCacheKey: () => string | null;
+  readonly createEngine: () => IncrementalMarkdownEngine;
+  readonly text: string;
+  readonly streaming: boolean;
+  readonly useDocumentWorker: boolean;
+  readonly isLongFile: boolean;
+}
+
+const MARKDOWN_SETTLE_REFRESH_ARGS_BY_TOKEN = new WeakMap<object, MarkdownSettleRefreshArgs>();
+
+/**
+ * UI-050（用户要求：隐式文件引用异步探活定态后同实例重算与折叠重挂零 +15px 宽度横跳）：
+ * 探活定态（settledCount > 0）后基于已同步落入路径缓存的存在性真值重生成定态快照，
+ * 实时按当前 settledMarkdownPathsEpoch 计算最新缓存键（防冷启代次推进后写旧死键），
+ * 纯内存静默覆盖 MARKDOWN_SESSIONS_BY_TOKEN 会话快照并写入 settledSnapshotCache（零 setState 零重渲染）。
+ */
+function refreshMarkdownSessionAfterImplicitSettle(token: object): void {
+  const args = MARKDOWN_SETTLE_REFRESH_ARGS_BY_TOKEN.get(token);
+  if (!args || args.streaming || args.useDocumentWorker || args.isLongFile) return;
+  const session = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
+  if (!session || session.engineSignature !== args.configSignature || session.snapshot.source !== args.text || session.snapshot.streaming) {
+    return;
+  }
+  const latestCacheKey = args.buildCurrentSettledCacheKey();
+  if (!snapshotHasPendingImplicitFileRefs(session.snapshot)) {
+    if (latestCacheKey && !peekSettledMarkdownSnapshot(latestCacheKey, args.text)) {
+      session.cacheKey = latestCacheKey;
+      storeSettledMarkdownSnapshot(latestCacheKey, session.snapshot);
+    }
+    return;
+  }
+  const settledSnapshot = args.createEngine().update(args.text, { streaming: false });
+  if (!settledSnapshot.streaming && settledSnapshot.source === args.text && !snapshotHasPendingImplicitFileRefs(settledSnapshot)) {
+    session.snapshot = settledSnapshot;
+    session.engine = null;
+    session.cacheKey = latestCacheKey;
+    storeSettledMarkdownSnapshot(latestCacheKey, settledSnapshot);
+  }
+}
+
 function useMarkdownContent({
   text,
   streaming = false,
@@ -2687,17 +2750,19 @@ function useMarkdownContent({
     ],
   );
 
-  const settledCacheKey = buildSettledMarkdownCacheKey({
-    text,
-    streaming,
-    fileDocument,
-    fileDocumentPath,
-    documentTarget,
-    configSignature,
-    verifyImplicitFileRefs,
-    implicitFileRefCacheKey,
-    hasCustomSkillLinkOnText: typeof skillLink === "function" && /SKILL\.md/iu.test(text),
-  });
+  const buildCurrentSettledCacheKey = () =>
+    buildSettledMarkdownCacheKey({
+      text,
+      streaming,
+      fileDocument,
+      fileDocumentPath,
+      documentTarget,
+      configSignature,
+      verifyImplicitFileRefs,
+      implicitFileRefCacheKey,
+      hasCustomSkillLinkOnText: typeof skillLink === "function" && /SKILL\.md/iu.test(text),
+    });
+  const settledCacheKey = buildCurrentSettledCacheKey();
 
   const [workerFailed, setWorkerFailed] = useState(false);
   const failDocument = useCallback(() => setWorkerFailed(true), []);
@@ -2832,7 +2897,21 @@ function useMarkdownContent({
     };
   }, [configSignature, createEngine, fileDocument, frameBudgetMs, isLongFile, sessionToken, settledCacheKey, streaming, text, useDocumentWorker]);
 
-  return { fileEngine, snapshot: activeSnapshot, failDocument, frameBudgetMs, fileDocument };
+  MARKDOWN_SETTLE_REFRESH_ARGS_BY_TOKEN.set(sessionToken, {
+    configSignature,
+    buildCurrentSettledCacheKey,
+    createEngine,
+    text,
+    streaming,
+    useDocumentWorker,
+    isLongFile,
+  });
+
+  const onImplicitFileRefsSettled = useCallback(() => {
+    refreshMarkdownSessionAfterImplicitSettle(sessionToken);
+  }, [sessionToken]);
+
+  return { fileEngine, snapshot: activeSnapshot, failDocument, frameBudgetMs, fileDocument, onImplicitFileRefsSettled };
 }
 
 interface MarkdownLatestBridge {
@@ -3064,7 +3143,7 @@ function useMarkdownInteractiveOverlays({
 
 /** Elves 增量 Markdown 视图：保留交互、DOM 与安全净化的主线程边界。 */
 export function MarkdownView(props: MarkdownViewProps) {
-  const { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument } = useMarkdownContent(props);
+  const { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument, onImplicitFileRefsSettled } = useMarkdownContent(props);
   const {
     text,
     streaming = false,
@@ -3157,6 +3236,7 @@ export function MarkdownView(props: MarkdownViewProps) {
     onRetryMedia,
     retryOwnerKey,
     mediaReadVersion,
+    onImplicitFileRefsSettled,
     getLatestCallbacks,
   };
 
@@ -3203,14 +3283,10 @@ export function MarkdownView(props: MarkdownViewProps) {
     ],
   );
 
-  // 首次挂载立即 seed 初始桥接，后续更新在 layoutEffect 同步刷新（零多余子组件 Fiber 开销）
-  useState(() => {
-    writeMarkdownLatestBridge(bridgeToken, contextMenuState, documentVisible, latestCallbacks);
-    return true;
-  });
-  useIsomorphicLayoutEffect(() => {
-    writeMarkdownLatestBridge(bridgeToken, contextMenuState, documentVisible, latestCallbacks);
-  });
+  // UI-050（用户要求：隐式文件引用首屏直开 100% 同步升级，保持 DOMPurify FORBID_TAGS 禁 <svg> 不变）：
+  // React useLayoutEffect 按子先于父顺序执行，渲染期直接同步刷新实例私有桥接（纯内存覆盖零外部副作用），
+  // 确保首屏水合（verifyImplicitFileRefs: false -> true）提交帧中子级 HtmlBlockView / TableBlockView 立即读到最新闭包。
+  writeMarkdownLatestBridge(bridgeToken, contextMenuState, documentVisible, latestCallbacks);
 
   // 阶段 1-9 & 阶段 1 返工（F2/F3）：
   // 1. 组件挂载时已经存在的全部块（含 settledBlocks 与初始 tailBlocks）直接全显不淡入，只有挂载后新追加的字与新诞生的块执行 0.35s 渐显；

@@ -118,7 +118,7 @@ function CommentaryMarkdownEntry({
           implicitFileRefCacheKey={props.implicitFileRefCacheKey}
           onCopyCode={props.onCopyCode}
           renderMermaidBlock={props.renderMermaidBlock}
-          onMermaidModeToggle={props.onToggleActivity}
+          onMermaidModeToggle={() => props.onToggleActivity("inline-toggle")}
           wrapScopeKey={buildPaneMarkdownWrapScope(props.pane, entryTurnId, entry.id)}
         />
       </div>
@@ -184,7 +184,8 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         isLoadingOlder={props.isLoadingOlder === true}
         loadingTurnId={props.loadingTurnId ?? ""}
         onLoadTurnHistory={props.onLoadOlderTurnItems}
-        onToggleOpen={props.onToggleActivity}
+        // UI-050（4.1-2 / REG-2）：第 1 层 ActivityGroup 用户手动点击外层 <summary> 显式标记 "outer-group" 并透传展开/收起方向 next。
+        onToggleOpen={next => props.onToggleActivity("outer-group", next)}
         onToggleDetailOpen={props.onToggleActivityDetail}
         renderExtraEntry={entry => renderActivityExtraEntry(entry, props)}
         onOpenFileLink={props.onOpenFileLink}
@@ -219,7 +220,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
           incomplete={item.editedFilesIncomplete === true}
           liveEntering={item.editedFilesLiveEnter === true}
           onOpenDiff={props.onOpenDiff}
-          onToggleOpen={props.onToggleActivity}
+          onToggleOpen={() => props.onToggleActivity("inline-toggle")}
         />
       </div>
     );
@@ -231,7 +232,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
           steps={item.turnPlan!}
           threadId={pane.threadId}
           planKey={item.turnPlanKey || item.turnId || item.id}
-          onToggleOpen={props.onToggleActivity}
+          onToggleOpen={() => props.onToggleActivity("inline-toggle")}
         />
       </div>
     );

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
-import type { ScrollAnchorController } from "../../engines/virtual";
+import { BOTTOM_SNAP_THRESHOLD_PX, type ScrollAnchorController } from "../../engines/virtual";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
 import { scheduleReadingPosition } from "../../protocol/session/thread-cache";
 import { messageActionState } from "../../protocol/messages/message-actions";
@@ -17,8 +17,10 @@ import {
 import type { ConversationPaneProps, PaneMessageRowProps } from "./ConversationPaneParts";
 import type { TranscriptItem } from "./conversationModel";
 import {
+  type ActivityToggleSource,
   type ComposerScrollController,
   type ResolvePaneMessageActionsInput,
+  type ShouldDetachAutoFollowOnOuterActivityToggleInput,
   buildFirstGapItemIdByTurn,
   collectConversationPinnedItemIds,
   collectTurnsWithHistoryGap,
@@ -29,7 +31,9 @@ import {
   findLastEditableUserMessageId,
   findLastVisibleTurnId,
   isPaneAllowForkEnabled,
+  reconcileOuterActivityToggleScrollDetach,
   resolveEffectiveEditableTarget,
+  shouldDetachAutoFollowOnOuterActivityToggle,
   shouldSuppressPaneAutoRead,
 } from "./conversationPaneModel";
 import type { PromptSubmitPayload } from "./PromptComposer";
@@ -41,7 +45,12 @@ import {
 } from "./useMobileComposerScroll";
 import type { ConversationMessageActionCapabilities } from "./UserMessageLayers";
 
-export type { ResolvePaneMessageActionsInput };
+export {
+  type ActivityToggleSource,
+  type ResolvePaneMessageActionsInput,
+  type ShouldDetachAutoFollowOnOuterActivityToggleInput,
+  shouldDetachAutoFollowOnOuterActivityToggle,
+};
 
 /**
  * 按 6072e9be6 恢复（LP-0193）：旧位置 assets/harness/features/conversation/history-view.js:684-733
@@ -613,10 +622,12 @@ export function usePaneReadAndDockLifecycle({
   props,
   localScrollAnchorRef,
   jumpingToBottomRef,
+  transcriptHostRef,
 }: {
   readonly props: ConversationPaneProps;
   readonly localScrollAnchorRef: React.RefObject<ScrollAnchorController | null>;
   readonly jumpingToBottomRef: React.RefObject<boolean>;
+  readonly transcriptHostRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   const {
     pane,
@@ -637,6 +648,9 @@ export function usePaneReadAndDockLifecycle({
   const itemsCount = items.length;
   const [nonAbsorbingResizeToken, setNonAbsorbingResizeToken] = useState(0);
   const [preserveScrollResizeToken, setPreserveScrollResizeToken] = useState(0);
+  const [outerActivityToggleToken, setOuterActivityToggleToken] = useState(0);
+  const prevOuterActivityToggleTokenRef = useRef(0);
+  const outerActivityNextOpenRef = useRef<boolean | undefined>(undefined);
   const [userSendSignal, setUserSendSignal] = useState(0);
   const autoFollowRef = useRef<boolean>(true);
   const isActiveThread = props.confirmedRunning === true || props.isStreaming === true;
@@ -702,7 +716,27 @@ export function usePaneReadAndDockLifecycle({
     onMarkRead(pane.threadId);
   }, [isActiveThread, jumpingToBottomRef, onMarkRead, pane, windowMode]);
 
-  const handleToggleActivity = useCallback(() => setNonAbsorbingResizeToken(prev => prev + 1), []);
+  // UI-050（4.1-2）：第 1 层历史活动组手动点击外层 <summary>（outer-group）跳过当帧贴底，并在排版提交后按方向与真实离底距离核验脱附。
+  const handleToggleActivity = useCallback((source?: ActivityToggleSource, nextOpen?: boolean) => {
+    setNonAbsorbingResizeToken(prev => prev + 1);
+    if (source === "outer-group") {
+      outerActivityNextOpenRef.current = nextOpen;
+      setPreserveScrollResizeToken(prev => prev + 1);
+      setOuterActivityToggleToken(prev => prev + 1);
+    }
+  }, []);
+  useLayoutEffect(() => {
+    if (prevOuterActivityToggleTokenRef.current === outerActivityToggleToken) return;
+    prevOuterActivityToggleTokenRef.current = outerActivityToggleToken;
+    reconcileOuterActivityToggleScrollDetach({
+      controller: localScrollAnchorRef.current,
+      host: transcriptHostRef?.current ?? null,
+      isActiveThread,
+      nextOpen: outerActivityNextOpenRef.current,
+      bottomSnapThresholdPx: BOTTOM_SNAP_THRESHOLD_PX,
+      onAutoFollowChange: handlePaneAutoFollowChange,
+    });
+  }, [handlePaneAutoFollowChange, isActiveThread, localScrollAnchorRef, outerActivityToggleToken, transcriptHostRef]);
   // 对齐基线 6072e9be6（activity.js:324-328 & conversation-pane.js:1980）：第 2/3 层过程明细展开/收起时清零收缩缓冲并跳过该次贴底滚动。
   const handleToggleActivityDetail = useCallback(() => {
     setNonAbsorbingResizeToken(prev => prev + 1);
