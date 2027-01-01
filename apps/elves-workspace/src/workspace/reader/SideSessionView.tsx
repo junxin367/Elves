@@ -21,14 +21,8 @@ import type { AuthControllerState } from "../runtime/authController";
 import type { ComposerDraftPayload } from "../runtime/composerController";
 import type { RuntimeServerEvent } from "../runtime/runtimeTransport";
 import { executeQueuedMessageWithdrawToDraft } from "../useWorkspaceRootAux";
-import {
-  EMPTY_COMPOSER_DRAFT,
-  projectDockEntries,
-  projectPendingReceipts,
-  projectQueuedMessages,
-  projectSideTranscriptItems,
-  resolveApprovalsAllowed,
-} from "../workspaceViewProjectors";
+import { useSideTranscriptProjection } from "../transcriptProjectionCache";
+import { EMPTY_COMPOSER_DRAFT, projectDockEntries, projectPendingReceipts, projectQueuedMessages, resolveApprovalsAllowed } from "../workspaceViewProjectors";
 import { createSessionSlidePreloadHandle } from "./sessionSlidePreload";
 import {
   type SharedSideSlideRuntime,
@@ -150,11 +144,13 @@ function useSideSessionProjections(params: {
       }),
     [backend, canSideQuote, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
   );
-  const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
-  const items = useMemo(
-    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd, threadRunning: isRunning }),
-    [backend, isRunning, sideConfirmed, threadCwd, threadId, threadSlice],
-  );
+  const items = useSideTranscriptProjection(threadSlice, receiptOwner?.confirmedMessages, {
+    authEpoch: authState.authEpoch,
+    backend,
+    threadId,
+    cwd: threadCwd,
+    threadRunning: isRunning,
+  });
   // 用户要求（2026-12-23）：侧边会话与主会话一致，透传 threadId、activeReceipt 与 confirmedMessages，
   // 使已受理并进入侧边正文的 Claude 引导立即从排队区移除。
   const queuedMessages = useMemo(

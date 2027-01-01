@@ -4813,3 +4813,1083 @@ test("UI-046（阶段 3.8-4）：Codex 跨轮滑出不吞顶部旧轮、单轮 >
     useSessionStore.setState(prevSessionState);
   }
 });
+
+test("OPT-052（阶段 3.9-1）：threadLiveStore 淘汰事件联动 transcriptProjectionCache 与有界 LRU hydratedBlobs", async () => {
+  const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const projCacheMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/transcriptProjectionCache.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+
+  // 1) DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY 须由 24 降至 8
+  assert.equal(projCacheMod.DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY, 8, "默认投影缓存容量须为 8");
+  assert.equal(convMod.MAX_HYDRATED_BLOB_ENTRIES, 64, "hydratedBlobs 最大条目数须为 64");
+  assert.equal(convMod.MAX_HYDRATED_BLOB_BYTES, 8 * 1024 * 1024, "hydratedBlobs 最大 UTF-16 字节预算须为 8 MiB");
+
+  // 2) threadLiveStore.subscribeThreadEviction 同步通知 evictStaleThreads / removeThread / reset("all")
+  const liveStore = liveMod.createThreadLiveStore();
+  assert.equal(typeof liveStore.getState().subscribeThreadEviction, "function", "threadLiveStore 须提供 subscribeThreadEviction");
+  const events = [];
+  const unsub = liveStore.getState().subscribeThreadEviction(payload => {
+    events.push(payload);
+  });
+  const makeTurn = (id, text) => ({
+    id,
+    status: "completed",
+    items: [
+      { id: `${id}-u`, type: "userMessage", content: [{ type: "text", text }] },
+      { id: `${id}-a`, type: "agentMessage", status: "completed", text: `reply:${text}` },
+    ],
+  });
+
+  const cache = projCacheMod.createTranscriptProjectionCache(projCacheMod.DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY, {
+    subscribeEviction: listener => liveStore.getState().subscribeThreadEviction(listener),
+  });
+  const projectThread = (tid, turns) =>
+    cache.project({
+      authEpoch: 1,
+      threadId: tid,
+      creating: false,
+      turns,
+      inlineError: null,
+      projectOptions: { backend: "codex", threadId: tid, threadRunning: false },
+    });
+
+  try {
+    const turnsByTid = {};
+    for (let i = 1; i <= 5; i += 1) {
+      const tid = `opt052-t-${i}`;
+      const turns = [makeTurn(`turn-${i}`, `hello-${i}`)];
+      turnsByTid[tid] = turns;
+      liveStore.getState().ingestTurnsPatch(tid, { mode: "replace", turns });
+      liveStore.getState().ingestStatus(tid, "idle");
+      projectThread(tid, turns);
+    }
+    assert.equal(cache.size(), 5);
+
+    const evicted = liveStore.getState().evictStaleThreads(3, ["opt052-t-5"]);
+    assert.deepEqual(evicted, ["opt052-t-1", "opt052-t-2"]);
+    assert.deepEqual(events[0], ["opt052-t-1", "opt052-t-2"]);
+    assert.equal(cache.size(), 3, "被 evictStaleThreads 淘汰的会话须同步从 transcriptProjectionCache 移除");
+
+    assert.equal(liveStore.getState().removeThread("opt052-t-3"), true);
+    assert.deepEqual(events[1], ["opt052-t-3"]);
+    assert.equal(cache.size(), 2, "被 removeThread 移除的会话须同步从 transcriptProjectionCache 移除");
+
+    liveStore.getState().reset();
+    assert.equal(events[2], "all");
+    assert.equal(cache.size(), 0, "liveStore.reset() 须同步清空 transcriptProjectionCache");
+
+    unsub();
+    liveStore.getState().ingestTurnsPatch("opt052-after-unsub", { mode: "replace", turns: [makeTurn("tu-1", "x")] });
+    liveStore.getState().removeThread("opt052-after-unsub");
+    assert.equal(events.length, 3, "取消订阅后不得继续收到淘汰事件");
+  } finally {
+    cache.dispose();
+  }
+
+  // 2b) 默认 createTranscriptProjectionCache() 自动绑定全局 useThreadLiveStore
+  const globalCache = projCacheMod.createTranscriptProjectionCache();
+  const gTid = "opt052-global-evict";
+  try {
+    const gTurns = [makeTurn("g-turn-1", "global")];
+    liveMod.useThreadLiveStore.getState().ingestTurnsPatch(gTid, { mode: "replace", turns: gTurns });
+    globalCache.project({
+      authEpoch: 1,
+      threadId: gTid,
+      creating: false,
+      turns: gTurns,
+      inlineError: null,
+      projectOptions: { backend: "codex", threadId: gTid, threadRunning: false },
+    });
+    assert.equal(globalCache.size(), 1);
+    liveMod.useThreadLiveStore.getState().removeThread(gTid);
+    assert.equal(globalCache.size(), 0, "默认投影缓存须自动随 useThreadLiveStore 移除同步失效");
+  } finally {
+    globalCache.dispose();
+    liveMod.useThreadLiveStore.getState().removeThread(gTid);
+  }
+
+  // 3) conversationController 有界 LRU hydratedBlobs（64 条 & 8 MiB UTF-16）及淘汰/删除/鉴权清理
+  const ctrlLive = liveMod.createThreadLiveStore();
+  const ctrlReceipt = receiptMod.createReceiptStore();
+  const hydrateCalls = [];
+  const blobContents = new Map();
+  const historyByThread = new Map();
+  const ctrl = convMod.createConversationController({
+    paneKind: "main",
+    paneId: "opt052-hydrate-pane",
+    backend: "codex",
+    instanceId: "codex-local",
+    threadLiveStore: ctrlLive,
+    receiptStore: ctrlReceipt,
+    transport: {
+      getAuthScope: () => "opt052-dev",
+      requestJson: async (endpoint, payload) => {
+        if (endpoint === "/api/read/thread") {
+          return { thread: { id: payload.threadId, backend: "codex", status: { type: "idle" } } };
+        }
+        if (endpoint === "/api/read/history") {
+          return { ok: true, threadId: payload.threadId, data: historyByThread.get(payload.threadId) ?? [], nextCursor: null };
+        }
+        if (endpoint === "/api/read/hydrateOutput") {
+          hydrateCalls.push(`${payload.threadId}\0${payload.blobId}`);
+          return { content: blobContents.get(payload.blobId) ?? `blob:${payload.blobId}` };
+        }
+        return {};
+      },
+    },
+  });
+  try {
+    assert.equal(typeof ctrl.evictHydratedBlobsForThread, "function", "conversationController 须暴露 evictHydratedBlobsForThread");
+    const makeDeferredTurn = (tid, blobIds) => ({
+      id: `turn-${tid}`,
+      status: "completed",
+      items: [
+        {
+          id: `cmd-${tid}`,
+          type: "commandExecution",
+          status: "completed",
+          command: "echo test",
+          output: { __deferred: true, blobId: blobIds[0], byteLen: 128 },
+        },
+        ...blobIds.slice(1).map((blobId, idx) => ({
+          id: `cmd-${tid}-${idx + 1}`,
+          type: "commandExecution",
+          status: "completed",
+          command: `echo ${idx + 1}`,
+          output: { __deferred: true, blobId, byteLen: 128 },
+        })),
+      ],
+    });
+
+    // 3a) 条数上限 64（LRU）：写入 66 条后总留存 64 条，最旧 2 条被淘汰
+    const tCap = "opt052-cap-thread";
+    const capBlobIds = Array.from({ length: 66 }, (_, i) => `cap-blob-${i}`);
+    historyByThread.set(tCap, [makeDeferredTurn(tCap, capBlobIds)]);
+    await ctrl.selectAndLoadThread(tCap);
+    for (let i = 0; i < capBlobIds.length; i += 1) {
+      const itemId = i === 0 ? `cmd-${tCap}` : `cmd-${tCap}-${i}`;
+      await ctrl.hydrateToolOutput(tCap, { itemId, turnId: `turn-${tCap}`, blobId: capBlobIds[i] });
+    }
+    const evictedCap = ctrl.evictHydratedBlobsForThread(tCap);
+    assert.equal(evictedCap, 64, "hydratedBlobs 条数不得超过 64 条");
+    assert.equal(ctrl.evictHydratedBlobsForThread(tCap), 0, "evictHydratedBlobsForThread 后对应会话缓存须归零");
+
+    // 3b) 字节上限 8 MiB UTF-16：每条 3 MiB UTF-16（1.5M 字符）写 3 条，最多留存 2 条（6 MiB <= 8 MiB）；单条 9 MiB UTF-16 不留存
+    const tBytes = "opt052-bytes-thread";
+    const threeMiBChars = "a".repeat(1.5 * 1024 * 1024);
+    const nineMiBChars = "z".repeat(4.5 * 1024 * 1024);
+    blobContents.set("big-1", threeMiBChars);
+    blobContents.set("big-2", threeMiBChars);
+    blobContents.set("big-3", threeMiBChars);
+    blobContents.set("huge-9m", nineMiBChars);
+    const byteBlobs = ["big-1", "big-2", "big-3", "huge-9m"];
+    historyByThread.set(tBytes, [makeDeferredTurn(tBytes, byteBlobs)]);
+    await ctrl.selectAndLoadThread(tBytes);
+    for (let i = 0; i < byteBlobs.length; i += 1) {
+      const itemId = i === 0 ? `cmd-${tBytes}` : `cmd-${tBytes}-${i}`;
+      await ctrl.hydrateToolOutput(tBytes, { itemId, turnId: `turn-${tBytes}`, blobId: byteBlobs[i] });
+    }
+    assert.equal(ctrl.evictHydratedBlobsForThread(tBytes), 2, "超过 8 MiB UTF-16 预算时须按 LRU 裁剪旧块且不缓存超预算单块");
+
+    // 3c) liveStore 淘汰、abortThreadReads 与 resetForAuthChange 联动清理
+    const tEvictA = "opt052-evict-a";
+    const tEvictB = "opt052-evict-b";
+    const tAuth = "opt052-auth-c";
+    const tKeep = "opt052-keep-d";
+    for (const tid of [tEvictA, tEvictB, tAuth, tKeep]) {
+      historyByThread.set(tid, [makeDeferredTurn(tid, [`b-${tid}`])]);
+      await ctrl.selectAndLoadThread(tid);
+      await ctrl.hydrateToolOutput(tid, { itemId: `cmd-${tid}`, turnId: `turn-${tid}`, blobId: `b-${tid}` });
+    }
+    // 连续切换 6 个会话超过默认 liveThreadCacheLimit(4) 时，最旧的 tCap/tBytes 须已自动从 liveStore 驱逐；
+    // 且切回池内最旧驻留会话 tEvictA 时须先续租再释放旧租约，不得误把 tEvictA 提前驱逐。
+    assert.equal(Boolean(ctrlLive.getState().byThreadId[tCap]), false, "连续切换超过 4 会话后最旧的 tCap 须已自动驱逐");
+    assert.equal(Boolean(ctrlLive.getState().byThreadId[tBytes]), false, "连续切换超过 4 会话后次旧的 tBytes 须已自动驱逐");
+    assert.equal(Object.keys(ctrlLive.getState().byThreadId).length, 4, "实时池空闲驻留数须受默认上限 4 约束");
+    await ctrl.selectAndLoadThread(tEvictA);
+    assert.equal(Boolean(ctrlLive.getState().byThreadId[tEvictA]), true, "切回池内最旧会话 tEvictA 时不得误驱逐目标会话");
+    await ctrl.selectAndLoadThread(tKeep);
+    ctrl.releaseSessionLease();
+    // evictStaleThreads 淘汰 tEvictB（tEvictA 刚切回为次新，tKeep 为最新；以受保护集合精确驱逐 tEvictA 验证联动清 hydratedBlobs）
+    const evictedCtrlThreads = ctrlLive.getState().evictStaleThreads(3, [tEvictB, tAuth, tKeep]);
+    assert.equal(evictedCtrlThreads.includes(tEvictA), true, "前置：tEvictA 须被 evictStaleThreads 淘汰");
+    assert.equal(ctrl.evictHydratedBlobsForThread(tEvictA), 0, "liveStore.evictStaleThreads 须联动清空已淘汰会话 hydratedBlobs");
+    assert.equal(ctrl.evictHydratedBlobsForThread(tKeep), 1, "未被淘汰的 tKeep 须仍保留其 hydratedBlobs，且手动 evict 只清目标会话");
+    // abortThreadReads 删除 tEvictB
+    ctrl.abortThreadReads(tEvictB, "会话已删除");
+    assert.equal(ctrl.evictHydratedBlobsForThread(tEvictB), 0, "abortThreadReads 须立即清空对应会话 hydratedBlobs");
+    // resetForAuthChange 清空 tAuth
+    ctrl.resetForAuthChange();
+    assert.equal(ctrl.evictHydratedBlobsForThread(tAuth), 0, "resetForAuthChange 须清空全部 hydratedBlobs");
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test("OPT-052（阶段 3.9-2）：reconcileOwnerTurns WeakMap 单次复用与已落定 confirmedMessages 256 条有界 LRU", async () => {
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const viewMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const projCacheMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/transcriptProjectionCache.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+
+  assert.equal(receiptMod.MAX_SETTLED_CONFIRMED_MESSAGES, 256, "MAX_SETTLED_CONFIRMED_MESSAGES 须为 256");
+  assert.equal(typeof receiptMod.isReconciledTurnsReusable, "function", "receiptStore 须导出 isReconciledTurnsReusable");
+
+  // 1) reconcileOwnerTurns WeakMap 单次复用：projectTurnsToTranscript 命中时不重复执行 reconcileConfirmedMessages
+  const rs = receiptMod.createReceiptStore();
+  const tid = "opt052-reconcile-t1";
+  const otherTid = "opt052-reconcile-t2";
+  rs.getState().recordConfirmedMessage("main", {
+    clientMessageId: "cid-r1",
+    threadId: tid,
+    turnId: "turn-r1",
+    status: "confirmed",
+    text: "已确认提问",
+    sentAtMs: 1_700_000_000_000,
+  });
+  rs.getState().recordConfirmedMessage("main", {
+    clientMessageId: "cid-other",
+    threadId: otherTid,
+    turnId: "turn-other",
+    status: "confirmed",
+    text: "另一会话提问",
+    sentAtMs: 1_700_000_000_100,
+  });
+  const incomingTurns = [
+    {
+      id: "turn-r1",
+      status: "completed",
+      items: [
+        { id: "u-r1", type: "userMessage", clientId: "cid-r1", content: [{ type: "text", text: "已确认提问" }] },
+        { id: "a-r1", type: "agentMessage", status: "completed", text: "助手答复" },
+      ],
+    },
+  ];
+  const reconciled = rs.getState().reconcileOwnerTurns("main", incomingTurns, { threadId: tid, hasOlder: false });
+  const confirmedRef = rs.getState().owners.main.confirmedMessages;
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(reconciled.turns, confirmedRef, { threadId: tid, hasOlder: false }),
+    true,
+    "reconcileOwnerTurns 产出的 turns 须命中 WeakMap 复用标记",
+  );
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable([...reconciled.turns], confirmedRef, { threadId: tid, hasOlder: false }),
+    false,
+    "未登记的新数组不得命中 WeakMap",
+  );
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(
+      reconciled.turns,
+      confirmedRef.map(rec => (rec.threadId === tid ? { ...rec, text: "记录已更新" } : rec)),
+      { threadId: tid, hasOlder: false },
+    ),
+    false,
+    "当前会话确认记录元素引用变化时须失效重算",
+  );
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(reconciled.turns, [...confirmedRef, { ...confirmedRef[0], clientMessageId: "cid-r1-extra", confirmationOrder: 99 }], {
+      threadId: tid,
+      hasOlder: false,
+    }),
+    false,
+    "当前会话新增确认记录时须失效重算",
+  );
+  assert.equal(receiptMod.isReconciledTurnsReusable(reconciled.turns, confirmedRef, { threadId: tid, hasOlder: true }), false, "hasOlder 变化时须失效重算");
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(reconciled.turns, confirmedRef, { threadId: tid, hasOlder: false, explicitRemovalIds: ["cid-r1"] }),
+    false,
+    "传入 explicitRemovalIds 时须失效重算",
+  );
+
+  // 行为验证：命中 WeakMap 时 projectTurnsToTranscript 跳过 confirmedRef.filter 与 reconcileConfirmedMessages
+  let filterCalls = 0;
+  const origFilter = confirmedRef.filter;
+  Object.defineProperty(confirmedRef, "filter", {
+    configurable: true,
+    value(...args) {
+      filterCalls += 1;
+      return origFilter.apply(this, args);
+    },
+  });
+  try {
+    const projectedDirect = viewMod.projectTurnsToTranscript(reconciled.turns, {
+      backend: "codex",
+      threadId: tid,
+      hasOlder: false,
+      confirmedMessages: confirmedRef,
+    });
+    assert.equal(filterCalls, 0, "直接调用 projectTurnsToTranscript 命中 WeakMap 时不得再次跑 reconcileConfirmedMessages");
+    assert.equal(projectedDirect.filter(it => it.role === "user").length, 1);
+
+    // 经 transcriptProjectionCache 调用同样命中 WeakMap（即使 owners.main 含其他会话记录）
+    const projCache = projCacheMod.createTranscriptProjectionCache(8, { subscribeEviction: null });
+    const projectedCached = projCache.project({
+      authEpoch: 1,
+      threadId: tid,
+      creating: false,
+      turns: reconciled.turns,
+      inlineError: null,
+      projectOptions: { backend: "codex", threadId: tid, hasOlder: false, confirmedMessages: confirmedRef },
+    });
+    assert.equal(filterCalls, 0, "经 transcriptProjectionCache 全量投影命中 WeakMap 时同样不得双跑对账");
+    assert.equal(projectedCached.filter(it => it.role === "user").length, 1);
+
+    // 真实生产路径（WorkspaceRootApp.tsx:3673）：多会话下 getConfirmedMessagesForThread 返回过滤子数组，同样必须命中 WeakMap 免二次对账
+    const scopedConfirmedForTid = rs.getState().getConfirmedMessagesForThread("main", tid);
+    assert.notEqual(scopedConfirmedForTid, confirmedRef, "多会话下 getConfirmedMessagesForThread 应返回新过滤子数组");
+    assert.equal(scopedConfirmedForTid.length, 1);
+    assert.equal(
+      receiptMod.isReconciledTurnsReusable(reconciled.turns, scopedConfirmedForTid, { threadId: tid, hasOlder: false }),
+      true,
+      "真实生产传入 getConfirmedMessagesForThread 过滤子数组时，isReconciledTurnsReusable 必须命中 WeakMap 返回 true",
+    );
+    let scopedFilterCalls = 0;
+    const origScopedFilter = Array.prototype.filter;
+    scopedConfirmedForTid.filter = function (...args) {
+      scopedFilterCalls += 1;
+      return origScopedFilter.apply(this, args);
+    };
+    try {
+      const projectedScopedDirect = viewMod.projectTurnsToTranscript(reconciled.turns, {
+        backend: "codex",
+        threadId: tid,
+        hasOlder: false,
+        confirmedMessages: scopedConfirmedForTid,
+      });
+      assert.equal(scopedFilterCalls, 0, "多会话过滤子数组路径直接调 projectTurnsToTranscript 时不得回退二次对账");
+      assert.equal(projectedScopedDirect.filter(it => it.role === "user").length, 1);
+
+      const projCacheScoped = projCacheMod.createTranscriptProjectionCache(8, { subscribeEviction: null });
+      const projectedScoped = projCacheScoped.project({
+        authEpoch: 1,
+        threadId: tid,
+        creating: false,
+        turns: reconciled.turns,
+        inlineError: null,
+        projectOptions: { backend: "codex", threadId: tid, hasOlder: false, confirmedMessages: scopedConfirmedForTid },
+      });
+      assert.equal(scopedFilterCalls, 0, "多会话过滤子数组路径经全新 transcriptProjectionCache 投影时不得回退二次对账");
+      assert.equal(projectedScoped.filter(it => it.role === "user").length, 1);
+    } finally {
+      delete scopedConfirmedForTid.filter;
+    }
+    // 当本会话记录引用发生变化（新增/替换记录）时，WeakMap 必须立即失效重算
+    const mutatedScoped = [{ ...scopedConfirmedForTid[0], text: "改写后的提问" }];
+    assert.equal(
+      receiptMod.isReconciledTurnsReusable(reconciled.turns, mutatedScoped, { threadId: tid, hasOlder: false }),
+      false,
+      "本会话确认记录引用变更时，isReconciledTurnsReusable 必须失效返回 false",
+    );
+
+    // 传入 explicitRemovalIds 时必须回退重跑对账并生效删除
+    const afterExplicitRemove = viewMod.projectTurnsToTranscript(reconciled.turns, {
+      backend: "codex",
+      threadId: tid,
+      hasOlder: false,
+      confirmedMessages: confirmedRef,
+      explicitRemovalIds: ["cid-r1", "u-r1"],
+    });
+    assert.equal(filterCalls > 0, true, "传入 explicitRemovalIds 时必须回退执行 reconcileConfirmedMessages");
+    assert.equal(afterExplicitRemove.filter(it => it.role === "user").length, 0, "explicitRemovalIds 须正常生效");
+  } finally {
+    delete confirmedRef.filter;
+  }
+
+  // 1b) 端到端链路：conversationController.selectAndLoadThread -> threadLiveStore -> projectTurnsToTranscript 零双跑
+  const e2eLive = liveMod.createThreadLiveStore();
+  const e2eReceipt = receiptMod.createReceiptStore({ getLiveThreadMap: () => e2eLive.getState().byThreadId });
+  const e2eTid = "opt052-e2e-reconcile";
+  e2eReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "cid-e2e-1",
+    threadId: e2eTid,
+    turnId: "turn-e2e-1",
+    status: "confirmed",
+    text: "端到端提问",
+    sentAtMs: 1_700_000_001_000,
+  });
+  const e2eCtrl = convMod.createConversationController({
+    paneKind: "main",
+    paneId: "opt052-e2e-pane",
+    backend: "codex",
+    instanceId: "codex-local",
+    threadLiveStore: e2eLive,
+    receiptStore: e2eReceipt,
+    transport: {
+      getAuthScope: () => "opt052-e2e",
+      requestJson: async endpoint => {
+        if (endpoint === "/api/read/thread") return { thread: { id: e2eTid, backend: "codex", status: { type: "idle" } } };
+        if (endpoint === "/api/read/history") {
+          return {
+            ok: true,
+            threadId: e2eTid,
+            data: [
+              {
+                id: "turn-e2e-1",
+                status: "completed",
+                items: [
+                  { id: "u-e2e-1", type: "userMessage", clientId: "cid-e2e-1", content: [{ type: "text", text: "端到端提问" }] },
+                  { id: "a-e2e-1", type: "agentMessage", status: "completed", text: "端到端回复" },
+                ],
+              },
+            ],
+            nextCursor: null,
+            totalTurns: 1,
+          };
+        }
+        return {};
+      },
+    },
+  });
+  try {
+    await e2eCtrl.selectAndLoadThread(e2eTid);
+    const storedTurns = e2eLive.getState().byThreadId[e2eTid]?.turns;
+    const e2eConfirmed = e2eReceipt.getState().owners.main.confirmedMessages;
+    assert.ok(storedTurns && storedTurns.length === 1);
+    assert.equal(
+      receiptMod.isReconciledTurnsReusable(storedTurns, e2eConfirmed, { threadId: e2eTid, hasOlder: false }),
+      true,
+      "loadHistory 写入 threadLiveStore 的 turns 须保持 WeakMap 复用标记，避免渲染期双跑对账",
+    );
+  } finally {
+    e2eCtrl.dispose();
+  }
+
+  // 2) 已落定旧回执有界 LRU（256 条）：100% 保留未落定/待生效/驻留池内会话记录，仅按 confirmationOrder 升序裁剪离开驻留池的 settled && nativeMatched
+  const lruLive = liveMod.createThreadLiveStore();
+  const liveThreadId = "opt052-live-resident";
+  lruLive.getState().ingestTurnsPatch(liveThreadId, {
+    mode: "replace",
+    turns: [{ id: "live-t1", status: "completed", items: [{ id: "lu-1", type: "userMessage", content: [{ type: "text", text: "live" }] }] }],
+  });
+  const lruReceipt = receiptMod.createReceiptStore({ getLiveThreadMap: () => lruLive.getState().byThreadId });
+
+  // 写入 4 条不同受保护的未落定/待生效记录（所属会话不在驻留池内，confirmationOrder 很旧，仍须 100% 保留）
+  const protectedIds = ["prot-unsettled", "prot-unmatched", "prot-steer-flag", "prot-item-steer"];
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "prot-unsettled",
+    threadId: "evicted-prot",
+    turnId: "t-p1",
+    status: "confirmed",
+    nativeMatched: true,
+    settled: false,
+    confirmationOrder: 1,
+    text: "未落定",
+  });
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "prot-unmatched",
+    threadId: "evicted-prot",
+    turnId: "t-p2",
+    status: "confirmed",
+    nativeMatched: false,
+    settled: true,
+    confirmationOrder: 2,
+    text: "未原生匹配",
+  });
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "prot-steer-flag",
+    threadId: "evicted-prot",
+    turnId: "t-p3",
+    status: "confirmed",
+    pendingSteering: true,
+    settled: true,
+    confirmationOrder: 3,
+    text: "待生效引导",
+  });
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "prot-item-steer",
+    threadId: "evicted-prot",
+    turnId: "t-p4",
+    status: "confirmed",
+    settled: true,
+    confirmationOrder: 4,
+    text: "item 待生效引导",
+    item: { id: "it-steer", type: "userMessage", pendingSteering: true, text: "item 待生效引导" },
+  });
+
+  // 写入 5 条驻留池内会话的 settled && nativeMatched 记录（confirmationOrder 5..9，须 100% 保留）
+  const residentIds = [];
+  for (let i = 0; i < 5; i += 1) {
+    const cid = `live-settled-${i}`;
+    residentIds.push(cid);
+    lruReceipt.getState().recordConfirmedMessage("main", {
+      clientMessageId: cid,
+      threadId: liveThreadId,
+      turnId: `live-t-${i}`,
+      status: "confirmed",
+      nativeMatched: true,
+      settled: true,
+      confirmationOrder: 5 + i,
+      text: `驻留池记录-${i}`,
+    });
+  }
+
+  // 写入 270 条已离开驻留池的 settled && nativeMatched 记录（confirmationOrder 100..369）
+  for (let i = 0; i < 270; i += 1) {
+    lruReceipt.getState().recordConfirmedMessage("main", {
+      clientMessageId: `evicted-settled-${i}`,
+      threadId: `evicted-thread-${i % 10}`,
+      turnId: `evicted-turn-${i}`,
+      status: "confirmed",
+      nativeMatched: true,
+      settled: true,
+      confirmationOrder: 100 + i,
+      text: `历史落定-${i}`,
+    });
+  }
+
+  const afterRecord = lruReceipt.getState().owners.main.confirmedMessages;
+  const afterRecordIds = new Set(afterRecord.map(r => r.clientMessageId));
+  for (const cid of protectedIds) {
+    assert.equal(afterRecordIds.has(cid), true, `未落定/待生效保护记录 ${cid} 必须 100% 保留`);
+  }
+  for (const cid of residentIds) {
+    assert.equal(afterRecordIds.has(cid), true, `仍在 liveStore 驻留池的记录 ${cid} 必须 100% 保留`);
+  }
+  const keptEvictedAfterRecord = afterRecord.filter(r => r.clientMessageId.startsWith("evicted-settled-"));
+  assert.equal(keptEvictedAfterRecord.length, 256, "离开驻留池的 settled && nativeMatched 历史记录须封顶 256 条");
+  assert.equal(afterRecordIds.has("evicted-settled-0"), false, "confirmationOrder 最旧项须先被裁剪");
+  assert.equal(afterRecordIds.has("evicted-settled-13"), false, "超出 256 的最旧 14 项须被裁剪");
+  assert.equal(afterRecordIds.has("evicted-settled-14"), true, "第 15 条起的最新 256 项须保留");
+  assert.equal(afterRecordIds.has("evicted-settled-269"), true, "最新一条须保留");
+
+  // 验证 settleConfirmedMessages 与 acknowledgeNativeTurns 提交前同样执行 256 条裁剪
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "settle-trigger-1",
+    threadId: "evicted-settle-extra",
+    turnId: "ev-settle-t1",
+    status: "confirmed",
+    nativeMatched: true,
+    settled: false,
+    confirmationOrder: 900,
+    text: "待 settle",
+  });
+  assert.equal(lruReceipt.getState().settleConfirmedMessages("main", "evicted-settle-extra"), 1);
+  const afterSettle = lruReceipt.getState().owners.main.confirmedMessages;
+  const prunableAfterSettle = afterSettle.filter(r => r.clientMessageId.startsWith("evicted-settled-") || r.clientMessageId === "settle-trigger-1");
+  assert.equal(prunableAfterSettle.length, 256, "settleConfirmedMessages 后离开驻留池的 settled 记录总数须仍 <= 256");
+  assert.equal(
+    afterSettle.some(r => r.clientMessageId === "evicted-settled-14"),
+    false,
+    "settleConfirmedMessages 裁剪时须淘汰次旧项 evicted-settled-14",
+  );
+  assert.equal(
+    afterSettle.some(r => r.clientMessageId === "settle-trigger-1"),
+    true,
+    "新 settle 的高 confirmationOrder 记录须保留",
+  );
+
+  lruReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "ack-trigger-1",
+    threadId: "evicted-ack-extra",
+    turnId: "ev-ack-t1",
+    status: "confirmed",
+    nativeMatched: false,
+    settled: true,
+    confirmationOrder: 950,
+    text: "待 ack 匹配",
+  });
+  const acked = lruReceipt.getState().acknowledgeNativeTurns(
+    "main",
+    [
+      {
+        id: "ev-ack-t1",
+        status: "completed",
+        items: [{ id: "u-ack-1", type: "userMessage", clientId: "ack-trigger-1", content: [{ type: "text", text: "待 ack 匹配" }] }],
+      },
+    ],
+    { threadId: "evicted-ack-extra" },
+  );
+  assert.equal(acked, true);
+  const afterAck = lruReceipt.getState().owners.main.confirmedMessages;
+  const prunableAfterAck = afterAck.filter(
+    r => r.clientMessageId.startsWith("evicted-settled-") || r.clientMessageId === "settle-trigger-1" || r.clientMessageId === "ack-trigger-1",
+  );
+  assert.equal(prunableAfterAck.length, 256, "acknowledgeNativeTurns 后离开驻留池的 settled 记录总数须仍 <= 256");
+  assert.equal(
+    afterAck.some(r => r.clientMessageId === "evicted-settled-15"),
+    false,
+    "acknowledgeNativeTurns 裁剪时须淘汰最旧项 evicted-settled-15",
+  );
+  assert.equal(
+    afterAck.some(r => r.clientMessageId === "ack-trigger-1"),
+    true,
+    "新 acknowledgeNativeTurns 匹配的高 confirmationOrder 记录须保留",
+  );
+
+  // 回归（三模型验收 Carbon #1）：reconciledTurnsCache 必须校验 knownTurnIds，仅 slice.order 变化时不可误复用跳过重对账
+  const orderReceipt = receiptMod.createReceiptStore();
+  orderReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-order-old",
+    threadId: "th-order-1",
+    turnId: "t-old-out-of-window",
+    status: "confirmed",
+    nativeMatched: true,
+    settled: false,
+    confirmationOrder: 1,
+    text: "滑出尾窗口的旧提问",
+  });
+  const liveWindowTurn = {
+    id: "t-live-1",
+    status: "completed",
+    items: [
+      { id: "u-live-1", type: "userMessage", content: [{ type: "text", text: "当前窗口提问" }] },
+      { id: "a-live-1", type: "agentMessage", text: "当前窗口回复" },
+    ],
+  };
+  const firstReconcile = orderReceipt.getState().reconcileOwnerTurns("main", [liveWindowTurn], {
+    threadId: "th-order-1",
+    knownTurnIds: null,
+    hasOlder: false,
+  });
+  const orderConfirmedRef = orderReceipt.getState().owners.main.confirmedMessages;
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(firstReconcile.turns, orderConfirmedRef, { threadId: "th-order-1", hasOlder: false, knownTurnIds: null }),
+    true,
+    "knownTurnIds 保持一致时应命中 WeakMap 复用",
+  );
+  const fullAuthoritativeOrder = ["t-old-out-of-window", "t-live-1"];
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(firstReconcile.turns, orderConfirmedRef, {
+      threadId: "th-order-1",
+      hasOlder: false,
+      knownTurnIds: fullAuthoritativeOrder,
+    }),
+    false,
+    "knownTurnIds 从空变为权威全量顺序时，isReconciledTurnsReusable 必须失效返回 false",
+  );
+  const projectedAfterOrder = viewMod.projectTurnsToTranscript(firstReconcile.turns, {
+    threadId: "th-order-1",
+    confirmedMessages: orderConfirmedRef,
+    knownTurnIds: fullAuthoritativeOrder,
+    hasOlder: false,
+  });
+  assert.equal(
+    projectedAfterOrder.some(item => item.role === "user" && item.text === "滑出尾窗口的旧提问"),
+    false,
+    "knownTurnIds 权威顺序到达后须重新对账并按窗口退出规则过滤已滑出窗口的旧提问",
+  );
+  assert.deepEqual(
+    projectedAfterOrder.map(it => it.text),
+    ["当前窗口提问", "当前窗口回复"],
+    "knownTurnIds 权威顺序到达后投影结果不得在最新回复下方残留滑出窗口的合成旧提问",
+  );
+
+  // 回归（MUST-1）：hasOlder 从 false 变为 true 时，对已对账含合成桥接轮的 turns 重跑 projectTurnsToTranscript 同样须撤回沉底旧提问
+  const hasOlderReceipt = receiptMod.createReceiptStore();
+  hasOlderReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-older-codex",
+    threadId: "th-older-1",
+    turnId: "t-old-codex-rolled-out",
+    nativeId: "u-native-old-1",
+    status: "confirmed",
+    nativeMatched: true,
+    nativeTurnTerminal: true,
+    settled: false,
+    confirmationOrder: 1,
+    text: "Codex 已滑出窗口的旧提问",
+    item: {
+      id: "u-native-old-1",
+      type: "userMessage",
+      clientId: "c-older-codex",
+      content: [{ type: "text", text: "Codex 已滑出窗口的旧提问" }],
+    },
+  });
+  const firstHasOlderReconcile = hasOlderReceipt.getState().reconcileOwnerTurns("main", [liveWindowTurn], {
+    threadId: "th-older-1",
+    knownTurnIds: null,
+    hasOlder: false,
+  });
+  const hasOlderConfirmedRef = hasOlderReceipt.getState().owners.main.confirmedMessages;
+  assert.equal(
+    firstHasOlderReconcile.turns.some(t => t.id === "t-old-codex-rolled-out"),
+    true,
+    "首轮 hasOlder=false 时已确认记录应作为合成桥接轮保留",
+  );
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(firstHasOlderReconcile.turns, hasOlderConfirmedRef, {
+      threadId: "th-older-1",
+      hasOlder: true,
+      knownTurnIds: null,
+    }),
+    false,
+    "hasOlder 从 false 变为 true 时 WeakMap 复用必须失效",
+  );
+  const projectedAfterHasOlder = viewMod.projectTurnsToTranscript(firstHasOlderReconcile.turns, {
+    threadId: "th-older-1",
+    confirmedMessages: hasOlderConfirmedRef,
+    knownTurnIds: null,
+    hasOlder: true,
+  });
+  assert.deepEqual(
+    projectedAfterHasOlder.map(it => it.text),
+    ["当前窗口提问", "当前窗口回复"],
+    "hasOlder=true 重对账时必须剥离上次尾插的合成桥接轮并按滑出守卫撤回旧提问",
+  );
+
+  // 保护性断言（MUST-1）：页面冷启动仅从展示缓存恢复、confirmed=[] 未命中 eligibleConfirmed 时，remoteConfirmedInput 条目必须原样保留
+  const coldRestoredTurn = {
+    id: "remote-confirmed-turn:c-cold-cache",
+    status: "completed",
+    remoteConfirmedTurn: true,
+    items: [
+      {
+        id: "remote-confirmed-input:c-cold-cache",
+        type: "userMessage",
+        clientId: "c-cold-cache",
+        remotePendingInput: true,
+        remoteConfirmedInput: true,
+        content: [{ type: "text", text: "冷启动缓存恢复的提问" }],
+      },
+    ],
+  };
+  const coldReconcile = receiptMod.reconcileConfirmedMessages([], [liveWindowTurn, coldRestoredTurn], {
+    threadId: "th-cold-1",
+    knownTurnIds: null,
+    hasOlder: false,
+  });
+  assert.equal(
+    coldReconcile.turns.some(t => (t.items ?? []).some(it => it.id === "remote-confirmed-input:c-cold-cache")),
+    true,
+    "未命中当前 eligibleConfirmed 的缓存恢复 remoteConfirmedInput 条目必须原样保留",
+  );
+  const secondReconcile = orderReceipt.getState().reconcileOwnerTurns("main", [liveWindowTurn], {
+    threadId: "th-order-1",
+    knownTurnIds: fullAuthoritativeOrder,
+    hasOlder: false,
+  });
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(secondReconcile.turns, orderConfirmedRef, {
+      threadId: "th-order-1",
+      hasOlder: false,
+      knownTurnIds: ["t-old-out-of-window", "t-live-1"],
+    }),
+    true,
+    "knownTurnIds 内容等价的新数组引用应可安全复用",
+  );
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(secondReconcile.turns, orderConfirmedRef, {
+      threadId: "th-order-1",
+      hasOlder: false,
+      knownTurnIds: null,
+    }),
+    false,
+    "knownTurnIds 反向清空时同样不得误复用旧盖章结果",
+  );
+
+  // 回归（三模型验收 Neon #2 / Carbon #5）：WorkspaceRootApp 卸载必须 dispose transcriptProjectionCache，且惰性订阅兼顾 StrictMode
+  const { readFileSync } = await import("node:fs");
+  const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootAppSrc,
+    /transcriptProjectionCacheRef\.current\?\.dispose\(\)/,
+    "WorkspaceRootApp 卸载清理必须调用 transcriptProjectionCacheRef.current?.dispose() 退订全局淘汰监听",
+  );
+  const mockListeners = new Set();
+  const lifecycleCache = projCacheMod.createTranscriptProjectionCache(8, {
+    subscribeEviction: listener => {
+      mockListeners.add(listener);
+      return () => mockListeners.delete(listener);
+    },
+  });
+  assert.equal(mockListeners.size, 0, "创建投影缓存须惰性订阅，避免 StrictMode 双构造泄漏孤儿监听");
+  lifecycleCache.project({
+    authEpoch: 1,
+    creating: false,
+    threadId: "th-life-1",
+    turns: [liveWindowTurn],
+    projectOptions: { threadId: "th-life-1" },
+  });
+  assert.equal(mockListeners.size, 1, "首次 project() 须惰性注册淘汰监听");
+  assert.equal(lifecycleCache.size(), 1);
+  lifecycleCache.dispose();
+  assert.equal(mockListeners.size, 0, "dispose() 必须退订全局淘汰监听");
+  assert.equal(lifecycleCache.size(), 0, "dispose() 必须清空缓存条目");
+  // StrictMode 双跑后再次 project() 须自愈重订并继续响应淘汰
+  lifecycleCache.project({
+    authEpoch: 1,
+    creating: false,
+    threadId: "th-life-2",
+    turns: [liveWindowTurn],
+    projectOptions: { threadId: "th-life-2" },
+  });
+  assert.equal(mockListeners.size, 1, "dispose() 后再次 project() 须自动重新订阅淘汰监听（兼容 StrictMode）");
+  for (const fn of mockListeners) fn(["th-life-2"]);
+  assert.equal(lifecycleCache.size(), 0, "自愈重订后应正常响应会话淘汰并清理条目");
+  lifecycleCache.dispose();
+
+  // 回归（MUST-R2-1）：其他会话存在 confirmedMessages 时，新建会话 th-new 空数组不可盖章误复用，避免吞掉 createdHandoverTurn 首帧
+  const handoverReceipt = receiptMod.createReceiptStore();
+  handoverReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-other-existing",
+    threadId: "th-other",
+    turnId: "t-other-1",
+    status: "confirmed",
+    nativeMatched: true,
+    settled: true,
+    confirmationOrder: 1,
+    text: "其他会话历史提问",
+  });
+  const newThreadReconcile = handoverReceipt.getState().reconcileOwnerTurns("main", [], {
+    threadId: "th-new",
+    hasOlder: false,
+  });
+  const confirmedAllWithOther = handoverReceipt.getState().owners.main.confirmedMessages;
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(newThreadReconcile.turns, confirmedAllWithOther, { threadId: "th-new", hasOlder: false }),
+    false,
+    "当前会话 scopedConfirmed 为空时，reconcileOwnerTurns 返回的空数组绝不可命中 WeakMap 复用",
+  );
+  const seedTurn = {
+    id: "seed-handover-turn-1",
+    status: "inProgress",
+    items: [
+      { id: "seed-u-1", type: "userMessage", content: [{ type: "text", text: "新建会话首条提问" }] },
+      { id: "seed-r-1", type: "reasoning", status: "inProgress", summary: ["正在思考"] },
+    ],
+  };
+  const projectedNewHandover = viewMod.projectTurnsToTranscript(newThreadReconcile.turns, {
+    backend: "codex",
+    threadId: "th-new",
+    hasOlder: false,
+    confirmedMessages: confirmedAllWithOther,
+    createdHandoverTurn: seedTurn,
+  });
+  assert.equal(projectedNewHandover.length, 2, "新建会话空数组传入 createdHandoverTurn 时必须渲染首帧交接轮（用户气泡+思考态）");
+  assert.equal(projectedNewHandover[0]?.role, "user");
+  assert.equal(projectedNewHandover[0]?.text, "新建会话首条提问");
+
+  // 回归（MUST-R2-2 场景 A）：Codex >40 步截断摘要真实轮首轮补插 pendingSteering 后，记录晋升 nativeMatched/settled 再重投影不得沉底
+  const partialSummaryReceipt = receiptMod.createReceiptStore();
+  partialSummaryReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-steer-summary",
+    threadId: "th-partial-summary",
+    turnId: "t-summary-1",
+    status: "confirmed",
+    pendingSteering: true,
+    nativeMatched: false,
+    settled: false,
+    confirmationOrder: 1,
+    text: "中间引导气泡",
+  });
+  const summaryRealTurn = {
+    id: "t-summary-1",
+    status: "completed",
+    itemsComplete: false,
+    itemsView: "summary",
+    items: [
+      { id: "u-sum-1", type: "userMessage", content: [{ type: "text", text: "首问" }] },
+      { id: "a-sum-1", type: "agentMessage", text: "最终答复" },
+    ],
+  };
+  const summaryPass1 = partialSummaryReceipt.getState().reconcileOwnerTurns("main", [summaryRealTurn], {
+    threadId: "th-partial-summary",
+    hasOlder: false,
+  });
+  assert.equal(summaryPass1.preservedClientMessageIds.includes("c-steer-summary"), true, "首轮补插进真实轮的桥接引导仍须准确记入 preservedClientMessageIds");
+  // 随后记录晋升为 nativeMatched: true, settled: true（已落盘收编进截断空洞，非待生效）
+  partialSummaryReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-steer-summary",
+    threadId: "th-partial-summary",
+    turnId: "t-summary-1",
+    nativeId: "u-steer-native-1",
+    status: "confirmed",
+    pendingSteering: undefined,
+    nativeMatched: true,
+    settled: true,
+    confirmationOrder: 1,
+    text: "中间引导气泡",
+  });
+  const projectedSummaryAfterPromote = viewMod.projectTurnsToTranscript(summaryPass1.turns, {
+    backend: "codex",
+    threadId: "th-partial-summary",
+    hasOlder: false,
+    confirmedMessages: partialSummaryReceipt.getState().getConfirmedMessagesForThread("main", "th-partial-summary"),
+  });
+  assert.deepEqual(
+    projectedSummaryAfterPromote.map(it => it.text),
+    ["首问", "最终答复"],
+    "截断摘要真实轮内曾补插的合成桥接引导在记录晋升后重投影必须剥离，严禁沉底滞留在最终答复下方",
+  );
+
+  // 回归（MUST-R2-2 场景 B）：t-native-1 残留桥接副本后，另一真实轮 t-native-2 携带真正原生引导到达，重投影不得错删真原生引导且仅显 1 次
+  const crossTurnReceipt = receiptMod.createReceiptStore();
+  crossTurnReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-steer-cross",
+    threadId: "th-cross-turn",
+    turnId: "t-native-1",
+    status: "confirmed",
+    pendingSteering: true,
+    nativeMatched: false,
+    settled: false,
+    confirmationOrder: 1,
+    text: "跨轮落地的引导",
+  });
+  const tNative1 = {
+    id: "t-native-1",
+    status: "completed",
+    items: [
+      { id: "u-n1", type: "userMessage", content: [{ type: "text", text: "第一轮提问" }] },
+      { id: "a-n1", type: "agentMessage", text: "第一轮答复" },
+    ],
+  };
+  const crossPass1 = crossTurnReceipt.getState().reconcileOwnerTurns("main", [tNative1], {
+    threadId: "th-cross-turn",
+    hasOlder: false,
+  });
+  const tNative2WithRealSteer = {
+    id: "t-native-2",
+    status: "completed",
+    items: [
+      { id: "u-n2-native-steer", type: "userMessage", clientId: "c-steer-cross", content: [{ type: "text", text: "跨轮落地的引导" }] },
+      { id: "a-n2", type: "agentMessage", text: "第二轮答复" },
+    ],
+  };
+  const projectedCrossTurn = viewMod.projectTurnsToTranscript([...crossPass1.turns, tNative2WithRealSteer], {
+    backend: "codex",
+    threadId: "th-cross-turn",
+    hasOlder: false,
+    confirmedMessages: crossTurnReceipt.getState().getConfirmedMessagesForThread("main", "th-cross-turn"),
+  });
+  const crossTexts = projectedCrossTurn.map(it => it.text);
+  assert.deepEqual(
+    crossTexts,
+    ["第一轮提问", "第一轮答复", "跨轮落地的引导", "第二轮答复"],
+    "真实轮 t-native-2 携带真正原生引导到达后，t-native-1 残留桥接副本须被剥离，真原生引导须保留在 t-native-2 且全会话仅显示 1 次",
+  );
+  const realSteerItem = projectedCrossTurn.find(it => it.role === "user" && it.text === "跨轮落地的引导");
+  assert.equal(realSteerItem?.turnId, "t-native-2", "保留的引导必须归属于携带真正原生消息的 t-native-2");
+
+  // 回归（Helium R-1）：前置剥离合成桥接项时，若 receiptStore 匹配的是瘦记录（仅 text/content 或无 text/content/item），重对账须保留原桥接项富字段与正文
+  const richBridgeTurn = {
+    id: "remote-confirmed-turn:c-rich-1",
+    status: "completed",
+    remoteConfirmedTurn: true,
+    items: [
+      {
+        id: "remote-confirmed-input:c-rich-1",
+        type: "userMessage",
+        clientId: "c-rich-1",
+        remotePendingInput: true,
+        remoteConfirmedInput: true,
+        remoteConfirmedBridgeItem: true,
+        content: [
+          { type: "text", text: "看附件" },
+          { type: "image", url: "/api/images/rich-1" },
+        ],
+        remoteImages: [{ source: "pic.png", url: "/api/images/rich-1" }],
+        fileAttachments: [{ name: "a.ts", path: "src/a.ts" }],
+        quotes: [{ label: "src/a.ts:1" }],
+        skills: [{ name: "demo-skill", path: ".agents/skills/demo" }],
+      },
+    ],
+  };
+  const thinWithTextOnly = [
+    {
+      clientMessageId: "c-rich-1",
+      threadId: "th-rich-1",
+      status: "confirmed",
+      confirmationOrder: 1,
+      text: "看附件",
+      content: [{ type: "text", text: "看附件" }],
+    },
+  ];
+  const richReconciled1 = receiptMod.reconcileConfirmedMessages(thinWithTextOnly, [liveWindowTurn, richBridgeTurn], {
+    threadId: "th-rich-1",
+    hasOlder: false,
+  });
+  const richItem1 = richReconciled1.turns.flatMap(t => t.items ?? []).find(it => it.clientId === "c-rich-1");
+  assert.ok(richItem1, "瘦记录重对账后仍须保留桥接项");
+  assert.deepEqual(
+    (richItem1.content ?? []).map(c => c.type),
+    ["text", "image"],
+    "瘦记录重对账不得丢失原桥接项的 image content 节点",
+  );
+  assert.equal(richItem1.remoteImages?.length, 1, "瘦记录重对账不得丢失 remoteImages");
+  assert.equal(richItem1.fileAttachments?.length, 1, "瘦记录重对账不得丢失 fileAttachments");
+  assert.equal(richItem1.quotes?.length, 1, "瘦记录重对账不得丢失 quotes");
+  assert.equal(richItem1.skills?.length, 1, "瘦记录重对账不得丢失 skills");
+
+  // 瘦记录无 text/content/item 兜底路径同样不得退化为空白气泡 content: []
+  const thinEmptyRecord = [{ clientMessageId: "c-rich-1", threadId: "th-rich-1", status: "confirmed", confirmationOrder: 1 }];
+  const richReconciled2 = receiptMod.reconcileConfirmedMessages(thinEmptyRecord, [liveWindowTurn, richBridgeTurn], {
+    threadId: "th-rich-1",
+    hasOlder: false,
+  });
+  const richItem2 = richReconciled2.turns.flatMap(t => t.items ?? []).find(it => it.clientId === "c-rich-1");
+  assert.ok(richItem2 && (richItem2.content ?? []).length === 2, "无 text/content/item 瘦记录重对账须保留原桥接项正文与图片，不得退化为空气泡");
+
+  // 回归（Neon M-1）：带首尾空白的 threadId 在 recordConfirmedMessage / reconcileConfirmedMessages / projectTurnsToTranscript 中须统一 trim 口径
+  const trimReceipt = receiptMod.createReceiptStore();
+  trimReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-trim-1",
+    threadId: "  th-trim-1  ",
+    status: "confirmed",
+    confirmationOrder: 1,
+    text: "空白规范化提问",
+  });
+  const trimRes = trimReceipt.getState().reconcileOwnerTurns("main", [], { threadId: "th-trim-1", hasOlder: false });
+  assert.equal(trimRes.turns.length, 1, "record.threadId 经 trim 后须正常参与 reconcileOwnerTurns");
+  assert.equal(
+    receiptMod.isReconciledTurnsReusable(trimRes.turns, trimReceipt.getState().owners.main.confirmedMessages, { threadId: "  th-trim-1  ", hasOlder: false }),
+    true,
+    "入参 threadId 带首尾空白时同样应归一化命中 WeakMap",
+  );
+
+  // 回归（Helium R-5 / Neon #4）：冷切回曾被驱逐出 liveByThreadId 的会话执行 reconcileOwnerTurns 时，pruneConfirmed 不得在 ingestTurnsPatch 入池前误裁该目标会话旧已落定记录
+  const coldLiveMap = { "th-cold-reopen": true };
+  const coldReceipt = receiptMod.createReceiptStore({ getLiveThreadMap: () => coldLiveMap });
+  coldReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-cold-old-keep",
+    threadId: "th-cold-reopen",
+    turnId: "t-cold-1b",
+    status: "confirmed",
+    nativeMatched: true,
+    settled: true,
+    confirmationOrder: 2,
+    text: "冷会话受保护早期记录",
+  });
+  for (let i = 0; i < 256; i += 1) {
+    coldReceipt.getState().recordConfirmedMessage("main", {
+      clientMessageId: `c-other-settled-${i}`,
+      threadId: `th-other-settled-${i}`,
+      turnId: `t-other-${i}`,
+      status: "confirmed",
+      nativeMatched: true,
+      settled: true,
+      confirmationOrder: 10 + i,
+      text: `其他已离池记录-${i}`,
+    });
+  }
+  // 模拟 th-cold-reopen 驱逐前尚有 1 条未晋升记录，随后会话被驱逐出驻留池；用户冷切回时在 ingestTurnsPatch 入池前先触发 reconcileOwnerTurns
+  coldReceipt.getState().recordConfirmedMessage("main", {
+    clientMessageId: "c-cold-promote-2",
+    threadId: "th-cold-reopen",
+    turnId: "t-cold-2",
+    status: "confirmed",
+    nativeMatched: false,
+    settled: false,
+    confirmationOrder: 500,
+    text: "冷会话待晋升记录",
+  });
+  delete coldLiveMap["th-cold-reopen"];
+  assert.equal(
+    coldReceipt.getState().owners.main.confirmedMessages.some(r => r.clientMessageId === "c-cold-old-keep"),
+    true,
+    "前置校验：进入 reconcileOwnerTurns 前旧记录须仍在 confirmedMessages 中",
+  );
+  coldReceipt.getState().reconcileOwnerTurns(
+    "main",
+    [
+      {
+        id: "t-cold-2",
+        status: "completed",
+        items: [{ id: "u-cold-2", type: "userMessage", clientId: "c-cold-promote-2", content: [{ type: "text", text: "冷会话待晋升记录" }] }],
+      },
+    ],
+    { threadId: "th-cold-reopen", hasOlder: false },
+  );
+  const coldRemainingIds = new Set(coldReceipt.getState().owners.main.confirmedMessages.map(r => r.clientMessageId));
+  assert.equal(coldRemainingIds.has("c-cold-old-keep"), true, "冷切回尚未重新入驻 liveByThreadId 的当前对账会话记录必须受 pruneConfirmed 保护");
+});

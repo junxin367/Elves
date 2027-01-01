@@ -148,6 +148,7 @@ import {
   type FastLastViewStorageLike,
 } from "../../protocol/session/thread-cache";
 import {
+  attachSidebarProtocolMirror,
   createWorkspaceSidebarListPriorityHostHooks,
   installSidebarPrioritySortSync,
   readStoredThreadHasUnsentDraft,
@@ -179,7 +180,6 @@ import {
   sideReceiptOwnerKey,
   workspaceStores,
 } from "../../stores";
-import { installSidebarPriorityStorageSync } from "../../stores/sidebarStore";
 import { installWorkspaceStreamPacer } from "../../stores/streamPacerStore";
 import { type PromptEditorBridge, pickDesktopLocalInputs } from "../conversation/index";
 import type { SidePaneRuntimeHandle } from "../reader/SideSessionView";
@@ -3356,10 +3356,8 @@ function useWorkspaceRuntimeSubscriptions(
     const unsubSessionSnapshot = subscribeSessionSnapshot(latest => {
       controllers.auth.syncSessionSnapshot(latest);
     });
-    const unsubSidebarMirror = workspaceStores.session.subscribe(state => {
-      // 按 6072e9be6 恢复（LP-0089）：镜像前转换 threads/pinned -> recent/pinnedThreads，保持协议层 sidebar 结构一致。
-      if (state.sidebar) setCoreSidebar(toProtocolSidebarMirror(state.sidebar));
-    });
+    // 按 6072e9be6 恢复（LP-0089）并加引用守卫（OPT-052 / 阶段 3.9-6）：仅当 sidebar 引用变化时执行镜像转换，避免切会话或连接态变化无条件浅克隆。
+    const unsubSidebarMirror = attachSidebarProtocolMirror(workspaceStores.session, setCoreSidebar, toProtocolSidebarMirror);
     const stopTheme = workspaceStores.installThemeObserver();
     // 按 6072e9be6 恢复（LP-0580）：旧位置 assets/harness/features/conversation/stream-pacer.js:149-166
     const stopStreamPacer = hasBrowserDom() ? installWorkspaceStreamPacer({ store: workspaceStores.streamPacer }) : () => {};
@@ -3369,10 +3367,10 @@ function useWorkspaceRuntimeSubscriptions(
     const stopSidePresence = hasBrowserDom() ? controllers.sidePresence.installLifecycleListeners() : () => {};
     // 按 6072e9be6 恢复（LP-0002）：在 Android 容器内监听 elves-notification-open 通知跳转事件。
     const stopNotificationOpen = hasBrowserDom() ? installNotificationOpenListener(controllers.notificationOpen) : () => {};
-    // 按 6072e9be6 恢复（LP-0017 / LP-0224）：监听跨标签页/多窗口 localStorage 状态优先排序同步（只读投影，不回写）。
-    const stopPrioritySortSync = hasBrowserDom() ? installSidebarPrioritySortSync() : () => {};
-    const stopPriorityStorageSync = hasBrowserDom()
-      ? installSidebarPriorityStorageSync({ win: window, doc: document, sidebarStore: workspaceStores.sidebar })
+    // 按 6072e9be6 恢复（LP-0017 / LP-0224）并单源收口（OPT-052 / 阶段 3.9-6）：唯一跨标签页/多窗口优先序 storage 同步入口，
+    // 一次事件同步失效协议缓存并只读投影 sidebarStore（含 data-page-hidden 与按压态延后），杜绝三重监听重复读取与投影。
+    const stopPrioritySortSync = hasBrowserDom()
+      ? installSidebarPrioritySortSync({ win: window, doc: document, sidebarStore: workspaceStores.sidebar })
       : () => {};
     const stopGuards = installWorkspaceInputGuards({
       onVisibilityChange: hidden => {
@@ -3401,7 +3399,6 @@ function useWorkspaceRuntimeSubscriptions(
       unsubSidebarMirror();
       stopNotificationOpen();
       stopPrioritySortSync();
-      stopPriorityStorageSync();
       stopSidePresence();
       controllers.sidePresence.dispose();
       stopPageLifecycle?.();

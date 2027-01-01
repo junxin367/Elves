@@ -10824,3 +10824,141 @@ test("阶段 3.7（MUST-R2-1）：areReaderTabBarPropsEqual 感知 task/subagent
     "正文载荷与 scrollTop 变化不影响标签头，areReaderTabBarPropsEqual 仍必须返回 true",
   );
 });
+
+test("OPT-052（阶段 3.9-2）：SideSessionView 与 SubagentSessionView 接入容量 4 投影缓存且 tokenUsage/queue 刷新零重投影", async () => {
+  const sideSrc = readFileSync(path.join(READER_DIR, "SideSessionView.tsx"), "utf8");
+  const subSrc = readFileSync(path.join(READER_DIR, "SubagentSessionView.tsx"), "utf8");
+  const cachePath = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts");
+  const cacheSrc = readFileSync(cachePath, "utf8");
+  const cacheAst = parseSourceAst(cachePath).program;
+  const sideAst = parseSourceAst(path.join(READER_DIR, "SideSessionView.tsx")).program;
+  const subAst = parseSourceAst(path.join(READER_DIR, "SubagentSessionView.tsx")).program;
+
+  // 1) SideSessionView 与 SubagentSessionView 经共享 useTranscriptProjectionCache(4)（内部 useRef + createTranscriptProjectionCache + 卸载 clear()/dispose()）接入缓存
+  assert.match(cacheSrc, /useRef<TranscriptProjectionCache>\(cache\)/, "useTranscriptProjectionCache 必须经 useRef 持有缓存实例");
+  assert.match(cacheSrc, /cacheRef\.current\.clear\(\)/, "useTranscriptProjectionCache 卸载清理必须调用 clear()");
+  assert.match(sideSrc, /useSideTranscriptProjection\(/, "SideSessionView 必须经 useSideTranscriptProjection 接入容量 4 缓存");
+  const hasCapacity4CacheCall = ast =>
+    findAstNodes(
+      ast,
+      n =>
+        n.type === "CallExpression" &&
+        n.callee?.type === "Identifier" &&
+        n.callee.name === "useTranscriptProjectionCache" &&
+        n.arguments?.[0]?.type === "Literal" &&
+        n.arguments[0].value === 4,
+    ).length >= 1;
+  assert.equal(hasCapacity4CacheCall(subAst), true, "SubagentSessionView 必须接入容量 4 的 useTranscriptProjectionCache(4)");
+  assert.equal(hasCapacity4CacheCall(cacheAst), true, "useSideTranscriptProjection 必须接入容量 4 的 useTranscriptProjectionCache(4)");
+
+  // 2) useSideTranscriptProjection 的 useMemo 依赖须从粗粒度 threadSlice 收窄为 turns/sessionPlan/order/hasOlder/windowMode(scopedConfirmed)/passiveActiveTurnId/passiveStartedAtMs
+  const sideProjFn = findNamedFnOrVar(cacheAst, "useSideTranscriptProjection");
+  assert.ok(sideProjFn, "transcriptProjectionCache 须导出 useSideTranscriptProjection");
+  const sideMemoCall = findAstNodes(sideProjFn, n => n.type === "CallExpression" && n.callee?.name === "useMemo")[0];
+  assert.ok(sideMemoCall, "useSideTranscriptProjection 须由 useMemo 计算");
+  const depsArg = sideMemoCall.arguments?.[1];
+  assert.equal(depsArg?.type, "ArrayExpression", "useSideTranscriptProjection useMemo 须带依赖数组");
+  const depNames = depsArg.elements.map(el => (el?.type === "Identifier" ? el.name : null)).filter(Boolean);
+  assert.equal(depNames.includes("threadSlice"), false, "侧边投影 useMemo 依赖禁止包含粗粒度 threadSlice");
+  for (const field of ["turns", "sessionPlan", "order", "hasOlder", "passiveActiveTurnId", "passiveStartedAtMs", "scopedConfirmed"]) {
+    assert.equal(depNames.includes(field), true, `侧边投影 useMemo 依赖须包含细粒度字段 ${field}`);
+  }
+  const sideViewLines = sideSrc.split(/\r?\n/).length;
+  assert.ok(sideViewLines <= 900, `SideSessionView.tsx 行数须保持 <= 900，当前 ${sideViewLines}`);
+  assert.equal(
+    findAstNodes(sideAst, n => n.type === "CallExpression" && n.callee?.name === "projectSideTranscriptItems").length,
+    0,
+    "SideSessionView 不得再直接调用无缓存 projectSideTranscriptItems",
+  );
+
+  // 3) 行为级验证：已删除旧无缓存 projectSideTranscriptItems，侧边会话仅刷新 tokenUsage / queue 时容量 4 投影缓存 O(1) 返回同一 items 引用
+  const [liveMod, projCacheMod, viewProjMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts"),
+  ]);
+  assert.equal(
+    viewProjMod.projectSideTranscriptItems,
+    undefined,
+    "已替换的旧无缓存函数 projectSideTranscriptItems 必须删除，侧边投影统一走 transcriptProjectionCache",
+  );
+  assert.equal(
+    typeof projCacheMod.projectSideTranscriptWithCache,
+    "function",
+    "transcriptProjectionCache 须导出统一侧边投影纯入口 projectSideTranscriptWithCache",
+  );
+  const liveStore = liveMod.createThreadLiveStore();
+  const sideCache = projCacheMod.createTranscriptProjectionCache(4, {
+    subscribeEviction: listener => liveStore.getState().subscribeThreadEviction(listener),
+  });
+  const sideTid = "side-opt052-cache-1";
+  const sideTurn = {
+    id: "side-turn-1",
+    status: "completed",
+    items: [
+      { id: "su-1", type: "userMessage", content: [{ type: "text", text: "侧边问题" }] },
+      { id: "sa-1", type: "agentMessage", status: "completed", text: "侧边回复" },
+    ],
+  };
+  try {
+    liveStore.getState().ingestTurnsPatch(sideTid, { mode: "replace", turns: [sideTurn], order: ["side-turn-1"], hasOlder: false });
+    const projectSideSlice = slice =>
+      sideCache.project({
+        authEpoch: 1,
+        threadId: sideTid,
+        creating: false,
+        turns: slice?.turns,
+        inlineError: null,
+        projectOptions: {
+          backend: "codex",
+          threadId: sideTid,
+          cwd: "E:\\repo",
+          threadRunning: false,
+          viewKind: "side",
+          paneMode: "side",
+          passiveActiveTurnId: slice?.thread?.passiveActiveTurnId ?? null,
+          passiveStartedAtMs: slice?.thread?.passiveStartedAtMs ?? null,
+          sessionPlan: slice?.sessionPlan,
+          knownTurnIds: slice?.order ?? undefined,
+          hasOlder: slice?.hasOlder === true,
+        },
+      });
+    const slice1 = liveStore.getState().byThreadId[sideTid];
+    const items1 = projectSideSlice(slice1);
+    assert.equal(items1.length, 2);
+
+    // 刷新 tokenUsage：threadSlice 换新引用但投影字段不变 -> O(1) 命中返回原 items 引用
+    liveStore.getState().ingestThreadMeta(sideTid, { tokenUsage: { inputTokens: 2048, outputTokens: 512 }, bumpTokenUsageVersion: true });
+    const slice2 = liveStore.getState().byThreadId[sideTid];
+    assert.notEqual(slice2, slice1, "前置：tokenUsage 刷新会生成新 threadSlice 引用");
+    const items2 = projectSideSlice(slice2);
+    assert.equal(Object.is(items2, items1), true, "tokenUsage 刷新后侧边投影缓存必须 O(1) 返回原 items 引用");
+
+    // 刷新 queue：threadSlice 再次换新引用 -> 依然 O(1) 命中返回原 items 引用
+    liveStore.getState().ingestQueueSnapshot(sideTid, {
+      messages: [{ id: "sq-1", prompt: "排队消息" }],
+      version: { queueEpoch: "qe-1", queueRevision: 1 },
+    });
+    const slice3 = liveStore.getState().byThreadId[sideTid];
+    assert.notEqual(slice3, slice2, "前置：queue 刷新会生成新 threadSlice 引用");
+    const items3 = projectSideSlice(slice3);
+    assert.equal(Object.is(items3, items1), true, "queue 刷新后侧边投影缓存必须 O(1) 返回原 items 引用");
+
+    // 容量 4 淘汰与卸载 clear()
+    for (let i = 2; i <= 5; i += 1) {
+      sideCache.project({
+        authEpoch: 1,
+        threadId: `sub-opt052-${i}`,
+        creating: false,
+        turns: [{ ...sideTurn, id: `sub-turn-${i}` }],
+        inlineError: null,
+        projectOptions: { backend: "codex", threadId: `sub-opt052-${i}`, viewKind: "subagent", threadRunning: false, cwd: "E:\\repo" },
+      });
+    }
+    assert.equal(sideCache.size(), 4, "容量 4 投影缓存最多保留 4 个会话");
+    sideCache.clear();
+    assert.equal(sideCache.size(), 0, "卸载 clear() 后投影缓存须归零");
+  } finally {
+    sideCache.dispose();
+  }
+});

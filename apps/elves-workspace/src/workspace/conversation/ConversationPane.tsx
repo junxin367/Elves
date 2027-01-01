@@ -12,7 +12,13 @@ import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
 import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, renderSpecialRoleRow } from "./ConversationMessageRow";
 import { usePaneComposerScroll, usePaneMessageActionCaps, usePaneReadAndDockLifecycle, useTranscriptStageHistoryActions } from "./ConversationPaneActions";
-import { SubagentMetaHeader, notifyCopyImageStatus, useConversationPaneInteractions } from "./ConversationPaneHelpers";
+import {
+  SubagentMetaHeader,
+  notifyCopyImageStatus,
+  useConversationPaneInteractions,
+  usePaneEffectiveStageProps,
+  usePanePropsWithoutItems,
+} from "./ConversationPaneHelpers";
 import {
   ConversationPaneGoalBanner,
   type ConversationPaneProps,
@@ -426,6 +432,7 @@ function ConversationTranscriptStage({
 export function ConversationPane(props: ConversationPaneProps & { readonly mediaReadVersion?: number }) {
   const { pane, windowMode = "live_tail", models = [], selectedModelId = "", reasoningEffort = "", activeGoal = null, className } = props;
   const { isDesktopClient, isAndroidContainer } = props;
+  const propsWithoutItems = usePanePropsWithoutItems(props);
   const [lightboxTriggerEl, setLightboxTriggerEl] = useState<HTMLElement | null>(null);
   const paneRootRef = useRef<HTMLElement | null>(null);
   const latestPaneRef = useRef(pane);
@@ -454,14 +461,14 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     onOpenVideo: props.onOpenVideo,
   });
   const { paneInteractions, handleJumpToQuoteSource, handleJumpToMessageWithLock } = usePaneMediaAndJumpActions({
-    props,
+    props: propsWithoutItems,
     interactions,
     transcriptHostRef,
     localScrollAnchorRef,
     scrollToItemRef,
     onCaptureLightboxTrigger: setLightboxTriggerEl,
   });
-  const goalCtrl = usePaneGoalController(props);
+  const goalCtrl = usePaneGoalController(propsWithoutItems);
   // 透传 autoFollow 变更守卫与 dock 生命周期（LP-0840 / LP-0554）
   const lifecycle = usePaneReadAndDockLifecycle({ props, localScrollAnchorRef, jumpingToBottomRef });
   const { dock } = lifecycle;
@@ -478,7 +485,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible),
   );
   const { resolvedScheduledMessages, dockContentFlags, dockLayout } = usePaneDockLayout({
-    props,
+    props: propsWithoutItems,
     hasActiveDock: dock.hasActiveDock,
     hasGoalBannerSlot: showGoalBanner && !goalCtrl.isCompactGoalPane,
     isDesktopClient,
@@ -495,7 +502,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   });
 
   const scrollCtrl = usePaneComposerScroll({
-    props,
+    props: propsWithoutItems,
     sessionKey,
     scrollCollapseEnabled: dockLayout.collapse,
     compactComposerForDock: dock.compactComposerForDock,
@@ -508,13 +515,11 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   usePaneCollapseReset({ sessionKey, collapseEnabled: dockLayout.collapse, expand: composerScrollController.expand });
 
   const isComposerScrollCollapsed = useCallback(() => composerScrollController.isCollapsed(), [composerScrollController]);
-  const effectiveStageProps = useMemo<ConversationPaneProps & { readonly mediaReadVersion?: number }>(
-    () => ({
-      ...props,
-      onAutoFollowChange: lifecycle.handlePaneAutoFollowChange,
-      onExpandComposerAtBottom: scrollCtrl.handleExpandComposerAtBottom,
-    }),
-    [lifecycle.handlePaneAutoFollowChange, props, scrollCtrl.handleExpandComposerAtBottom],
+  const { effectiveStageProps, effectiveDockStageProps } = usePaneEffectiveStageProps(
+    props,
+    propsWithoutItems,
+    lifecycle.handlePaneAutoFollowChange,
+    scrollCtrl.handleExpandComposerAtBottom,
   );
   const stageIsRunning = effectiveStageProps.confirmedRunning === true || effectiveStageProps.isStreaming === true;
   const stageIsCompacting =
@@ -669,7 +674,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           onClick={scrollCtrl.handleDockStageClick}
         >
           <ConversationDockStage
-            props={effectiveStageProps}
+            props={effectiveDockStageProps}
             resolvedScheduledMessages={resolvedScheduledMessages}
             resolvedHasComposerContextContent={dockContentFlags.hasComposerContextContent}
             currentDockMode={dock.currentDockMode}

@@ -2538,45 +2538,6 @@ export function createSidebarSearchAutoCloseController(
   });
 }
 
-/**
- * 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
- * 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0190 / LP-0224 按 6072e9be6 恢复）
- */
-export function installSidebarPriorityStorageSync(options: {
-  readonly win?: {
-    addEventListener: (type: string, listener: (event: unknown) => void) => void;
-    removeEventListener: (type: string, listener: (event: unknown) => void) => void;
-  } | null;
-  readonly doc?: {
-    readonly hidden?: boolean;
-    readonly documentElement?: {
-      readonly getAttribute?: (name: string) => string | null;
-      readonly dataset?: { readonly pageHidden?: string };
-    } | null;
-  } | null;
-  readonly sidebarStore: SidebarStoreHook;
-}): () => void {
-  const { win, doc, sidebarStore } = options;
-  if (!win || typeof win.addEventListener !== "function") return () => {};
-  // 按 6072e9be6 恢复（LP-0224 / LP-0811）：旧位置 assets/harness/ui/icons.js:255-262；同时检查 document.hidden 与 data-page-hidden="true"。
-  const isDocHidden = () => {
-    if (!doc) return false;
-    if (doc.hidden === true) return true;
-    const root = doc.documentElement;
-    if (!root) return false;
-    if (typeof root.getAttribute === "function") return root.getAttribute("data-page-hidden") === "true";
-    return root.dataset?.pageHidden === "true";
-  };
-  const onStorage = (rawEvent: unknown) => {
-    const event = (rawEvent ?? {}) as { readonly key?: string | null; readonly newValue?: string | null };
-    sidebarStore.getState().handlePriorityOrderStorageEvent(event, { documentHidden: isDocHidden() });
-  };
-  win.addEventListener("storage", onStorage);
-  return () => {
-    win.removeEventListener("storage", onStorage);
-  };
-}
-
 // 按 6072e9be6 恢复（LP-0310）：旧位置 assets/harness/recovery-store.js:40-42；
 // 浏览器多标签页共享同一授权 scope 时，监听侧栏偏好 storage 事件只读同步内存态，绝不回写 localStorage。
 export function installSidebarPreferenceStorageSync(options: {

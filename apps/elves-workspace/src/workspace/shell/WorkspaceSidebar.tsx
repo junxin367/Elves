@@ -54,7 +54,6 @@ import {
   RECENT_LIMIT_STEP,
   type SidebarDateGroupStrategy,
   type SidebarStoreHook,
-  installSidebarPriorityStorageSync,
   isRecentPriorityPendingState,
   prepareRecentSidebarView,
   projectRecentPriorityReadOnly,
@@ -2800,16 +2799,10 @@ export function WorkspaceSidebar({
     return undefined;
   }, [sidebarVisible, effectiveViewMode, loading, error]);
 
-  // 按 6072e9be6 恢复（LP-0190 / LP-0192）：旧位置 assets/harness/features/sidebar/list.js:908-926,1149-1167,2078-2097；
-  // 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空并严格只做只读投影；
-  // 隐藏态收到跨页 storage 时仅标记只读延后重绘，回前台经 flushDeferredSidebarRender 一次性补绘且保持只读不回写 localStorage。
+  // 按 6072e9be6 恢复（LP-0190 / LP-0192）并由 OPT-052（阶段 3.9-6）去重：
+  // 跨页状态优先序 storage 读取与投影已收口至 useWorkspaceRuntime 单一入口，此处仅保留隐藏态延后重绘标记与回前台补绘监听。
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
-    const disposeStorageSync = installSidebarPriorityStorageSync({
-      win: window,
-      doc: typeof document !== "undefined" ? document : null,
-      sidebarStore,
-    });
     const onHiddenStorage = () => {
       if (isWorkspaceDocumentHidden()) {
         hiddenRenderCtrlRef.current?.requestRender({ projectionOnly: true });
@@ -2830,7 +2823,6 @@ export function WorkspaceSidebar({
       document.addEventListener("visibilitychange", onVisibilityReturn);
     }
     return () => {
-      disposeStorageSync();
       window.removeEventListener("storage", onHiddenStorage);
       window.removeEventListener(ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT, onFlushDeferred);
       window.removeEventListener("pageshow", onVisibilityReturn);
@@ -2838,7 +2830,7 @@ export function WorkspaceSidebar({
         document.removeEventListener("visibilitychange", onVisibilityReturn);
       }
     };
-  }, [sidebarStore]);
+  }, []);
 
   // 按 6072e9be6 恢复（LP-0736）：旧位置 assets/harness/features/sidebar/list.js:1174-1320；
   // 在 #sidebar-content 上安装完整按压守卫（含 window 级释放、同行 60ms/拖出 0ms/click 立即解锁与 1500ms 兜底），覆盖项目视图与最近视图全部可点击行。

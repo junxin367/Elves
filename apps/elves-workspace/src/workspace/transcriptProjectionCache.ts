@@ -1,11 +1,19 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isVirtualSentTurn } from "../protocol/conversation/live-store";
 import { isPartialTurnSummary, sentMessageIdentities } from "../protocol/queue/sent-display";
-import type { ThreadTurnItem, ThreadTurnRecord } from "../stores/threadLiveStore";
+import { type ThreadEvictionListener, type ThreadTurnItem, type ThreadTurnRecord, useThreadLiveStore } from "../stores/threadLiveStore";
 import { shouldShowOptimisticMessageInTranscript } from "./conversation/conversationCoreModelHelpers";
 import type { ExtendedTranscriptItem } from "./conversation/UserMessageLayers";
 import { type ProjectTurnsOptions, isStandaloneCompactionTurn, isStandalonePendingSteeringTurn, projectTurnsToTranscript } from "./workspaceViewProjectors";
 
-export const DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY = 24;
+export const DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY = 8;
+
+export type TranscriptProjectionEvictionSubscribe = (listener: ThreadEvictionListener) => () => void;
+
+export interface TranscriptProjectionCacheOptions {
+  /** 订阅实时会话池淘汰事件；缺省自动绑定 `useThreadLiveStore.getState().subscribeThreadEviction`，传 `null` 关闭自动订阅。 */
+  readonly subscribeEviction?: TranscriptProjectionEvictionSubscribe | null;
+}
 
 type ConfirmedMessageRecord = NonNullable<ProjectTurnsOptions["confirmedMessages"]>[number];
 
@@ -50,20 +58,27 @@ export interface TranscriptProjectionCache {
   readonly project: (input: CachedTranscriptProjectionInput) => ExtendedTranscriptItem[];
   readonly evictThread: (threadId: string) => void;
   readonly clear: () => void;
+  readonly dispose: () => void;
   readonly size: () => number;
 }
 
 function filterScopedConfirmedMessages(confirmed: ProjectTurnsOptions["confirmedMessages"], threadId: string | null): readonly ConfirmedMessageRecord[] {
   if (!confirmed || confirmed.length === 0 || !threadId) return EMPTY_CONFIRMED;
   let matched: ConfirmedMessageRecord[] | null = null;
+  let allMatched = true;
   for (let i = 0; i < confirmed.length; i += 1) {
     const rec = confirmed[i]!;
     if (!rec.threadId || rec.threadId === threadId) {
-      if (!matched) matched = [];
-      matched.push(rec);
+      if (matched) matched.push(rec);
+    } else {
+      if (allMatched) {
+        allMatched = false;
+        matched = confirmed.slice(0, i);
+      }
     }
   }
-  return matched ?? EMPTY_CONFIRMED;
+  if (allMatched) return confirmed;
+  return matched && matched.length > 0 ? matched : EMPTY_CONFIRMED;
 }
 
 const EMPTY_CONFIRMED: readonly ConfirmedMessageRecord[] = Object.freeze([]);
@@ -536,18 +551,44 @@ function tryProjectIncrementalTail(
 }
 
 /**
- * 创建按 `threadId` 隔离的 LRU 双层线程投影缓存（默认容量 24 个会话）：
+ * 创建按 `threadId` 隔离的 LRU 双层线程投影缓存（默认容量 8 个会话，并与实时会话池淘汰事件联动回收）：
  * 1. 会话级 `Object.is` 引用元组直出：在活跃会话间来回切换时 O(1) 返回原 `ExtendedTranscriptItem[]` 引用，消除全量轮次重跑与下游无效 VDOM Diff；
  * 2. 轮次级前缀增量复用：长会话流式吐字期间仅重投影末尾变化轮次（含已被原生接替的已确认发送记录）；
- * 3. `authEpoch` 推进时自动整池清空，杜绝跨授权残留。
+ * 3. `authEpoch` 推进或 `threadLiveStore` 淘汰/移除/重置会话时自动释放对应条目与强引用，杜绝跨授权及堆内存残留。
  */
-export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY): TranscriptProjectionCache {
+export function createTranscriptProjectionCache(
+  capacity = DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY,
+  options?: TranscriptProjectionCacheOptions,
+): TranscriptProjectionCache {
   const maxEntries = Math.max(4, Math.floor(capacity));
   const entries = new Map<string, ProjectionCacheEntry>();
   let currentAuthEpoch: number | null = null;
+  const subscribeEvictionFn: TranscriptProjectionEvictionSubscribe | null =
+    options && "subscribeEviction" in options
+      ? (options.subscribeEviction ?? null)
+      : listener => useThreadLiveStore.getState().subscribeThreadEviction(listener);
+  let unsubscribeEviction: (() => void) | null = null;
 
+  const handleEviction: ThreadEvictionListener = evicted => {
+    if (evicted === "all") {
+      entries.clear();
+      return;
+    }
+    for (const rawId of evicted) {
+      const clean = typeof rawId === "string" ? rawId.trim() : "";
+      if (clean) entries.delete(clean);
+    }
+  };
+
+  const ensureEvictionSubscribed = (): void => {
+    if (!subscribeEvictionFn || unsubscribeEviction) return;
+    unsubscribeEviction = subscribeEvictionFn(handleEviction);
+  };
+
+  // 惰性订阅：仅在首次 project() 时注册淘汰监听，避免 React <StrictMode> 双跑 useState 初始化丢弃未挂载实例时泄漏孤儿监听器。
   return {
     project: input => {
+      ensureEvictionSubscribed();
       if (currentAuthEpoch !== null && currentAuthEpoch !== input.authEpoch) {
         entries.clear();
       }
@@ -610,7 +651,10 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
 
       const incremental =
         hit && hit.authEpoch === input.authEpoch ? tryProjectIncrementalTail(hit, input.turns, scopedOptions, scopedConfirmed, scalarSignature) : null;
-      const baseItems = incremental ? incremental.items : projectTurnsToTranscript(input.turns, scopedOptions);
+      // 全量投影路径在当前会话存在已确认记录时保留原始 confirmedMessages 引用，命中 receiptStore.reconcileOwnerTurns WeakMap 避免双跑对账。
+      const fullProjectOptions: ProjectTurnsOptions =
+        scopedConfirmed.length > 0 ? (input.projectOptions.threadId ? input.projectOptions : { ...input.projectOptions, threadId: threadKey }) : scopedOptions;
+      const baseItems = incremental ? incremental.items : projectTurnsToTranscript(input.turns, fullProjectOptions);
       const withErr = appendInlineErrorItem(baseItems, input.inlineError);
       const nextEntry: ProjectionCacheEntry = {
         authEpoch: input.authEpoch,
@@ -646,6 +690,141 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
     clear: () => {
       entries.clear();
     },
+    dispose: () => {
+      if (unsubscribeEviction) {
+        unsubscribeEviction();
+        unsubscribeEviction = null;
+      }
+      entries.clear();
+    },
     size: () => entries.size,
   };
+}
+
+/**
+ * 在 React 视图中持有组件级 `TranscriptProjectionCache`（默认或指定容量），卸载时清空并注销实时池淘汰订阅。
+ */
+export function useTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PROJECTION_CACHE_CAPACITY): TranscriptProjectionCache {
+  const [cache] = useState(() => createTranscriptProjectionCache(capacity));
+  const cacheRef = useRef<TranscriptProjectionCache>(cache);
+  useEffect(() => {
+    cacheRef.current = cache;
+    return () => {
+      cacheRef.current.clear();
+      cacheRef.current.dispose();
+    };
+  }, [cache]);
+  return cache;
+}
+
+export interface SideTranscriptProjectionSliceInput {
+  readonly turns?: readonly ThreadTurnRecord[];
+  readonly sessionPlan?: ProjectTurnsOptions["sessionPlan"];
+  readonly order?: readonly string[] | null;
+  readonly hasOlder?: boolean;
+  readonly windowMode?: string;
+  readonly thread?: {
+    readonly passiveActiveTurnId?: string | null;
+    readonly passiveStartedAtMs?: number | null;
+  } | null;
+}
+
+export interface SideTranscriptProjectionOptions {
+  readonly authEpoch?: number;
+  readonly backend?: ProjectTurnsOptions["backend"];
+  readonly threadId?: string | null;
+  readonly cwd?: string;
+  readonly threadRunning?: boolean;
+  readonly nowMs?: number;
+}
+
+// 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129 / history-view.js:426-694）：
+// 统一侧边会话正文投影纯入口（接替并删除旧无缓存 projectSideTranscriptItems），由 `useSideTranscriptProjection` 与单测共同复用，
+// 将整轮中间过程说明（commentary）、工具步骤与子智能体归并至统一活动组，仅最终回复独立挂载操作栏（桌面与手机共用）。
+export function projectSideTranscriptWithCache(
+  projectionCache: TranscriptProjectionCache,
+  threadSlice: SideTranscriptProjectionSliceInput | null | undefined,
+  confirmedMessages: ProjectTurnsOptions["confirmedMessages"],
+  opts: SideTranscriptProjectionOptions,
+): ExtendedTranscriptItem[] {
+  return projectionCache.project({
+    authEpoch: opts.authEpoch ?? 0,
+    threadId: opts.threadId || null,
+    creating: false,
+    turns: threadSlice?.turns,
+    inlineError: null,
+    projectOptions: {
+      backend: opts.backend,
+      threadId: opts.threadId,
+      cwd: opts.cwd,
+      threadRunning: opts.threadRunning,
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      viewKind: "side",
+      paneMode: "side",
+      passiveActiveTurnId: threadSlice?.thread?.passiveActiveTurnId ?? null,
+      passiveStartedAtMs: threadSlice?.thread?.passiveStartedAtMs ?? null,
+      sessionPlan: threadSlice?.sessionPlan,
+      confirmedMessages: threadSlice?.windowMode === "detached" ? undefined : confirmedMessages,
+      knownTurnIds: threadSlice?.order ?? undefined,
+      hasOlder: threadSlice?.hasOlder === true,
+    },
+  });
+}
+
+/**
+ * 侧边会话正文投影 Hook：接入容量 4 的 `TranscriptProjectionCache`，并将 `useMemo` 依赖收窄至
+ * `turns`/`sessionPlan`/`order`/`hasOlder`/`windowMode`/`passiveActiveTurnId`/`passiveStartedAtMs`，
+ * 使 `tokenUsage`/`queue` 刷新 O(1) 命中缓存零重投影。
+ */
+export function useSideTranscriptProjection(
+  threadSlice: SideTranscriptProjectionSliceInput | null | undefined,
+  confirmedMessages: ProjectTurnsOptions["confirmedMessages"],
+  opts: {
+    readonly authEpoch: number;
+    readonly backend: ProjectTurnsOptions["backend"];
+    readonly threadId: string;
+    readonly cwd?: string;
+    readonly threadRunning: boolean;
+  },
+): ExtendedTranscriptItem[] {
+  const projectionCache = useTranscriptProjectionCache(4);
+  const turns = threadSlice?.turns;
+  const sessionPlan = threadSlice?.sessionPlan;
+  const order = threadSlice?.order ?? undefined;
+  const hasOlder = threadSlice?.hasOlder === true;
+  const windowMode = threadSlice?.windowMode;
+  const passiveActiveTurnId = threadSlice?.thread?.passiveActiveTurnId ?? null;
+  const passiveStartedAtMs = threadSlice?.thread?.passiveStartedAtMs ?? null;
+  const scopedConfirmed = windowMode === "detached" ? undefined : confirmedMessages;
+  const { authEpoch, backend, threadId, cwd, threadRunning } = opts;
+  return useMemo(
+    () =>
+      projectSideTranscriptWithCache(
+        projectionCache,
+        {
+          turns,
+          sessionPlan,
+          order,
+          hasOlder,
+          thread: { passiveActiveTurnId, passiveStartedAtMs },
+        },
+        scopedConfirmed,
+        { authEpoch, backend, threadId, cwd, threadRunning },
+      ),
+    [
+      authEpoch,
+      backend,
+      cwd,
+      hasOlder,
+      order,
+      passiveActiveTurnId,
+      passiveStartedAtMs,
+      projectionCache,
+      scopedConfirmed,
+      sessionPlan,
+      threadId,
+      threadRunning,
+      turns,
+    ],
+  );
 }

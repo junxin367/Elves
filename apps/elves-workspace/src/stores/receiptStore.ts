@@ -33,9 +33,10 @@ import {
 } from "../workspace/conversation/composerModelHelpers";
 import { type MessageSendStatus, shouldShowOptimisticMessageInTranscript } from "../workspace/conversation/conversationCoreModelHelpers";
 import type { SendDisposition, SendDispositionInput } from "../workspace/conversation/conversationModel";
-import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
+import { type ThreadQueueMessage, type ThreadTurnItem, type ThreadTurnRecord, useThreadLiveStore } from "./threadLiveStore";
 
 export const MAIN_RECEIPT_OWNER_KEY = "main" as const;
+export const MAX_SETTLED_CONFIRMED_MESSAGES = 256;
 /** Claude / AGY 明确送达未知后开放「放弃等待」的默认时长（直接引用 `protocol/composer/send-state.ts::claudeGiveUpDelayMs`） */
 export const DEFAULT_ABANDONABLE_AFTER_MS: number = claudeGiveUpDelayMs;
 // 按 6072e9be6 恢复（LP-0289）：旧位置 assets/harness/features/conversation/pending.js:154-176
@@ -375,6 +376,7 @@ export interface ReceiptStoreOptions {
   readonly initialAuthEpoch?: number;
   readonly storage?: PendingReceiptStorageLike | null;
   readonly scope?: string;
+  readonly getLiveThreadMap?: () => Readonly<Record<string, unknown>>;
 }
 
 export interface ReceiptStoreState {
@@ -927,6 +929,64 @@ function readValidSentAtMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+function pickMissingRichItemFields(baseRec: Record<string, unknown>, fallbackRec: Record<string, unknown>, fallbackSentAtMs?: number): Record<string, unknown> {
+  const quoteFields =
+    !hasNonEmptyArray(baseRec.quotedReferences) && hasNonEmptyArray(fallbackRec.quotedReferences)
+      ? {
+          quotedReferences: fallbackRec.quotedReferences,
+          quotePromptText:
+            typeof baseRec.quotePromptText === "string" && baseRec.quotePromptText
+              ? baseRec.quotePromptText
+              : typeof fallbackRec.quotePromptText === "string"
+                ? fallbackRec.quotePromptText
+                : "",
+        }
+      : typeof baseRec.quotePromptText !== "string" && typeof fallbackRec.quotePromptText === "string"
+        ? { quotePromptText: fallbackRec.quotePromptText }
+        : {};
+  const resolvedSentAtMs = fallbackSentAtMs ?? readValidSentAtMs(fallbackRec.sentAtMs);
+  return {
+    ...(!hasNonEmptyArray(baseRec.remoteImages) && hasNonEmptyArray(fallbackRec.remoteImages) ? { remoteImages: fallbackRec.remoteImages } : {}),
+    ...(!hasNonEmptyArray(baseRec.remoteVideos) && hasNonEmptyArray(fallbackRec.remoteVideos) ? { remoteVideos: fallbackRec.remoteVideos } : {}),
+    // 对齐 sent-display.ts:387 与后端显式清空契约：仅当基底省略 fileAttachments 字段时回填旧附件，显式 [] 绝不复活脏附件
+    ...(!Object.hasOwn(baseRec, "fileAttachments") && hasNonEmptyArray(fallbackRec.fileAttachments) ? { fileAttachments: fallbackRec.fileAttachments } : {}),
+    ...quoteFields,
+    ...(!hasNonEmptyArray(baseRec.quotes) && hasNonEmptyArray(fallbackRec.quotes) ? { quotes: fallbackRec.quotes } : {}),
+    ...(!hasNonEmptyArray(baseRec.skills) && hasNonEmptyArray(fallbackRec.skills) ? { skills: fallbackRec.skills } : {}),
+    ...(readValidSentAtMs(baseRec.sentAtMs) === undefined && resolvedSentAtMs !== undefined ? { sentAtMs: resolvedSentAtMs } : {}),
+  };
+}
+
+// 回归（Helium R-1）：前置剥离旧合成桥接项后，若当前确认记录为瘦记录（直发仅存 text/content、编辑仅存 text 或兜底空字段），
+// 需无损补回原桥接项上的图片等非文本 content、附件、引用胶囊与技能字段，且绝不复制 remoteConfirmedBridgeItem / pendingSteering。
+function mergeStrippedBridgeItemFallback(baseItem: ThreadTurnItem, strippedItem: ThreadTurnItem): ThreadTurnItem {
+  const baseRec = baseItem as Record<string, unknown>;
+  const strippedRec = strippedItem as Record<string, unknown>;
+  const baseContent = Array.isArray(baseItem.content) ? baseItem.content : [];
+  const strippedContent = Array.isArray(strippedItem.content) ? strippedItem.content : [];
+  let nextContent: readonly unknown[] | undefined;
+  if (baseContent.length === 0 && strippedContent.length > 0) {
+    nextContent = strippedContent;
+  } else if (baseContent.length > 0 && !baseContent.some(part => part && typeof part === "object" && (part as { type?: unknown }).type !== "text")) {
+    const strippedNonText = strippedContent.filter(part => part && typeof part === "object" && (part as { type?: unknown }).type !== "text");
+    if (strippedNonText.length > 0) {
+      nextContent = [...baseContent, ...strippedNonText];
+    }
+  }
+  const richFallback = pickMissingRichItemFields(baseRec, strippedRec);
+  const strippedText = typeof strippedRec.text === "string" && strippedRec.text.length > 0 ? strippedRec.text : null;
+  const needsTextFallback = baseContent.length === 0 && (typeof baseRec.text !== "string" || !baseRec.text) && strippedText !== null;
+  if (!nextContent && !needsTextFallback && Object.keys(richFallback).length === 0) {
+    return baseItem;
+  }
+  return {
+    ...baseItem,
+    ...richFallback,
+    ...(nextContent ? { content: nextContent } : {}),
+    ...(needsTextFallback ? { text: strippedText } : {}),
+  };
+}
+
 // MUST-R2-1：互补合并原生正式身份与迟到/既有富字段，防止 SSE 裸 userMessage 先晋升后丢弃附件、引用胶囊、技能或时间戳
 function mergeConfirmedRecordItems(params: {
   readonly existingRecord: ConfirmedMessageRecord | undefined;
@@ -955,28 +1015,135 @@ function mergeConfirmedRecordItems(params: {
   const merged: ThreadTurnItem = {
     ...baseItem,
     ...(!hasNonEmptyArray(baseRec.content) && fallbackContent ? { content: fallbackContent } : {}),
-    ...(!hasNonEmptyArray(baseRec.remoteImages) && hasNonEmptyArray(otherRec.remoteImages) ? { remoteImages: otherRec.remoteImages } : {}),
-    ...(!hasNonEmptyArray(baseRec.remoteVideos) && hasNonEmptyArray(otherRec.remoteVideos) ? { remoteVideos: otherRec.remoteVideos } : {}),
-    // 对齐 sent-display.ts:387 与后端显式清空契约：仅当基底省略 fileAttachments 字段时回填旧附件，显式 [] 绝不复活脏附件
-    ...(!Object.hasOwn(baseRec, "fileAttachments") && hasNonEmptyArray(otherRec.fileAttachments) ? { fileAttachments: otherRec.fileAttachments } : {}),
-    ...(!hasNonEmptyArray(baseRec.quotedReferences) && hasNonEmptyArray(otherRec.quotedReferences)
-      ? {
-          quotedReferences: otherRec.quotedReferences,
-          quotePromptText:
-            typeof baseRec.quotePromptText === "string" && baseRec.quotePromptText
-              ? baseRec.quotePromptText
-              : typeof otherRec.quotePromptText === "string"
-                ? otherRec.quotePromptText
-                : "",
-        }
-      : typeof baseRec.quotePromptText !== "string" && typeof otherRec.quotePromptText === "string"
-        ? { quotePromptText: otherRec.quotePromptText }
-        : {}),
-    ...(!hasNonEmptyArray(baseRec.quotes) && hasNonEmptyArray(otherRec.quotes) ? { quotes: otherRec.quotes } : {}),
-    ...(!hasNonEmptyArray(baseRec.skills) && hasNonEmptyArray(otherRec.skills) ? { skills: otherRec.skills } : {}),
-    ...(readValidSentAtMs(baseRec.sentAtMs) === undefined && fallbackSentAtMs !== undefined ? { sentAtMs: fallbackSentAtMs } : {}),
+    ...pickMissingRichItemFields(baseRec, otherRec, fallbackSentAtMs),
   };
   return alreadyNativeMatched ? promoteConfirmedRecordItem(merged) : merged;
+}
+
+export interface ReconciledTurnsStamp {
+  readonly confirmedRef: readonly ConfirmedMessageRecord[];
+  readonly scopedConfirmed: readonly ConfirmedMessageRecord[];
+  readonly threadId: string | null;
+  readonly hasOlder: boolean;
+  readonly knownTurnIds: readonly string[] | null;
+}
+
+const reconciledTurnsCache = new WeakMap<readonly ThreadTurnRecord[], ReconciledTurnsStamp>();
+
+function hasExplicitRemovalIds(ids: readonly string[] | ReadonlySet<string> | null | undefined): boolean {
+  if (!ids) return false;
+  if ("size" in ids) return ids.size > 0;
+  return ids.length > 0;
+}
+
+function normalizeKnownTurnIdsList(ids: ReadonlyArray<string> | ReadonlySet<string> | null | undefined): readonly string[] | null {
+  if (!ids) return null;
+  const arr = Array.isArray(ids) ? ids : [...ids];
+  return arr.length > 0 ? arr : null;
+}
+
+function sameKnownTurnIds(a: readonly string[] | null, b: ReadonlyArray<string> | ReadonlySet<string> | null | undefined): boolean {
+  const normalizedB = normalizeKnownTurnIdsList(b);
+  if (a === normalizedB) return true;
+  if (!a || !normalizedB || a.length !== normalizedB.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== normalizedB[i]) return false;
+  }
+  return true;
+}
+
+function scopeConfirmedRecordsForThread(records: readonly ConfirmedMessageRecord[], threadId: string | null): readonly ConfirmedMessageRecord[] {
+  const normalizedThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  if (!normalizedThreadId || records.length === 0) return records;
+  let allMatch = true;
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    const recTid = typeof rec?.threadId === "string" ? rec.threadId.trim() : "";
+    if (rec && recTid && recTid !== normalizedThreadId) {
+      allMatch = false;
+      break;
+    }
+  }
+  if (allMatch) return records;
+  const matched: ConfirmedMessageRecord[] = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    const recTid = typeof rec?.threadId === "string" ? rec.threadId.trim() : "";
+    if (rec && (!recTid || recTid === normalizedThreadId)) matched.push(rec);
+  }
+  return matched;
+}
+
+function sameConfirmedRecordRefs(a: readonly ConfirmedMessageRecord[], b: readonly ConfirmedMessageRecord[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function isReconciledTurnsReusable(
+  turns: readonly ThreadTurnRecord[],
+  confirmed: readonly ConfirmedMessageRecord[] | undefined,
+  options?: {
+    readonly threadId?: string | null;
+    readonly hasOlder?: boolean;
+    readonly knownTurnIds?: ReadonlyArray<string> | ReadonlySet<string> | null;
+    readonly explicitRemovalIds?: readonly string[] | ReadonlySet<string>;
+  },
+): boolean {
+  if (!confirmed || confirmed.length === 0 || hasExplicitRemovalIds(options?.explicitRemovalIds)) {
+    return false;
+  }
+  const stamp = reconciledTurnsCache.get(turns);
+  if (!stamp || stamp.scopedConfirmed.length === 0) return false;
+  const normalizedThreadId = typeof options?.threadId === "string" && options.threadId.trim() ? options.threadId.trim() : null;
+  if (
+    stamp.threadId !== normalizedThreadId ||
+    stamp.hasOlder !== (options?.hasOlder === true) ||
+    !sameKnownTurnIds(stamp.knownTurnIds, options?.knownTurnIds)
+  ) {
+    return false;
+  }
+  if (stamp.confirmedRef === confirmed) return true;
+  return sameConfirmedRecordRefs(stamp.scopedConfirmed, scopeConfirmedRecordsForThread(confirmed, normalizedThreadId));
+}
+
+/**
+ * 裁剪已离开实时驻留池且完全落定的历史确认回执（上限 `MAX_SETTLED_CONFIRMED_MESSAGES = 256`）：
+ * 100% 保留所有未落定/未原生匹配/待生效引导记录及当前仍在 `threadLiveStore.byThreadId` 内的会话记录，
+ * 仅按 `confirmationOrder` 升序裁剪超出上限的最旧已落定历史项。
+ */
+function pruneSettledConfirmedMessages(
+  records: readonly ConfirmedMessageRecord[],
+  liveByThreadId: Readonly<Record<string, unknown>>,
+  maxSettled = MAX_SETTLED_CONFIRMED_MESSAGES,
+  protectedThreadId?: string | null,
+): readonly ConfirmedMessageRecord[] {
+  if (records.length <= maxSettled) return records;
+  const protectedTid = typeof protectedThreadId === "string" && protectedThreadId.trim() ? protectedThreadId.trim() : null;
+  const prunable: Array<{ readonly index: number; readonly order: number }> = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (!record) continue;
+    if (record.settled !== true || record.nativeMatched !== true || record.pendingSteering === true || record.item?.pendingSteering === true) {
+      continue;
+    }
+    const tid = typeof record.threadId === "string" ? record.threadId.trim() : "";
+    if (tid && (tid === protectedTid || Object.hasOwn(liveByThreadId, tid))) continue;
+    const order =
+      typeof record.confirmationOrder === "number" && Number.isFinite(record.confirmationOrder) ? record.confirmationOrder : Number.NEGATIVE_INFINITY;
+    prunable.push({ index: i, order });
+  }
+  if (prunable.length <= maxSettled) return records;
+  const excess = prunable.length - maxSettled;
+  prunable.sort((a, b) => a.order - b.order || a.index - b.index);
+  const dropIndices = new Set<number>();
+  for (let i = 0; i < excess; i += 1) {
+    dropIndices.add(prunable[i]!.index);
+  }
+  return records.filter((_, idx) => !dropIndices.has(idx));
 }
 
 /**
@@ -1000,7 +1167,8 @@ export function reconcileConfirmedMessages(
   const eligibleConfirmed: ConfirmedMessageRecord[] = [];
   for (const record of confirmed) {
     if (!record || typeof record.clientMessageId !== "string" || !record.clientMessageId.trim()) continue;
-    if (filterThreadId && record.threadId && record.threadId !== filterThreadId) continue;
+    const recordThreadId = typeof record.threadId === "string" ? record.threadId.trim() : "";
+    if (filterThreadId && recordThreadId && recordThreadId !== filterThreadId) continue;
     const identities = collectConfirmedRecordIdentities(record);
     if (identities.some(id => removalSet.has(id))) {
       removedIds.push(record.clientMessageId);
@@ -1013,9 +1181,20 @@ export function reconcileConfirmedMessages(
     eligibleConfirmed.push(record);
   }
 
-  // 先对 incomingTurns 执行显式删除过滤，并将 Store 别名字段（clientMessageId）映射为 sent-display 识别的 clientId。
-  const cleanedTurns: ThreadTurnRecord[] = incomingTurns.map(turn => {
+  // OPT-052（MUST-1 / MUST-R2-2 / Helium R-1）：收集当前 eligibleConfirmed 身份集合，对上次对账尾插的纯合成桥接轮或真实轮内补插的合成桥接项
+  // 做幂等剥离并暂存原桥接项，供下方重算时对瘦确认记录无损回填富字段；真实历史轮/编辑交接轮（LP-0293）与冷启动缓存条目均原样保留。
+  const eligibleIdentitySet = new Set<string>();
+  for (const record of eligibleConfirmed) {
+    for (const id of collectConfirmedRecordIdentities(record)) eligibleIdentitySet.add(id);
+  }
+  const strippedBridgeByIdentity = new Map<string, ThreadTurnItem>();
+
+  // 先对 incomingTurns 执行显式删除过滤与纯合成桥接轮幂等剥离，并将 Store 别名字段（clientMessageId）映射为 sent-display 识别的 clientId。
+  const cleanedTurns: ThreadTurnRecord[] = [];
+  for (const turn of incomingTurns) {
     const rawItems = Array.isArray(turn.items) ? turn.items : [];
+    const isSyntheticBridgeTurn = turn.remoteConfirmedTurn === true || String(turn.id || "").startsWith("remote-confirmed-turn:");
+    let strippedBridgeCount = 0;
     const nextItems: ThreadTurnItem[] = [];
     for (const item of rawItems) {
       if (!item) continue;
@@ -1024,16 +1203,32 @@ export function reconcileConfirmedMessages(
         if (item.id && !removedIds.includes(item.id)) removedIds.push(item.id);
         continue;
       }
+      if (
+        (isSyntheticBridgeTurn || item.remoteConfirmedBridgeItem === true) &&
+        eligibleIdentitySet.size > 0 &&
+        item.remoteConfirmedInput === true &&
+        itemIdentities.some(id => eligibleIdentitySet.has(id))
+      ) {
+        strippedBridgeCount += 1;
+        for (const id of itemIdentities) {
+          if (!strippedBridgeByIdentity.has(id)) strippedBridgeByIdentity.set(id, item);
+        }
+        continue;
+      }
       if (item.type === "userMessage" && !item.clientId && typeof item.clientMessageId === "string" && item.clientMessageId.trim()) {
         nextItems.push({ ...item, clientId: item.clientMessageId.trim() });
       } else {
         nextItems.push(item);
       }
     }
-    return { ...turn, items: nextItems };
-  });
+    if (isSyntheticBridgeTurn && nextItems.length === 0 && strippedBridgeCount > 0) {
+      continue;
+    }
+    cleanedTurns.push({ ...turn, items: nextItems });
+  }
 
-  const targetThreadId = filterThreadId || eligibleConfirmed.find(r => typeof r.threadId === "string" && r.threadId)?.threadId || "__receipt_store_reconcile__";
+  const firstEligibleThreadId = eligibleConfirmed.map(r => (typeof r.threadId === "string" ? r.threadId.trim() : "")).find(Boolean);
+  const targetThreadId = filterThreadId || firstEligibleThreadId || "__receipt_store_reconcile__";
   const knownTurnIds = options.knownTurnIds ? [...options.knownTurnIds] : undefined;
 
   // 在同步隔离区内委托 `protocol/queue/sent-display.ts::withSentMessageDisplays`，结束后严格还原全局状态。
@@ -1096,9 +1291,13 @@ export function reconcileConfirmedMessages(
       const initialNativeMarker = record.nativeMatched === true ? { id: record.nativeId || record.clientMessageId } : null;
       if (initialNativeMarker) entry.nativeItem = initialNativeMarker;
       if (record.item) {
-        const { pendingSteering: _dropStalePendingSteering, ...recordItemWithoutPendingSteering } = record.item;
+        const {
+          pendingSteering: _dropStalePendingSteering,
+          remoteConfirmedBridgeItem: _dropStaleBridgeItem,
+          ...recordItemWithoutPendingSteering
+        } = record.item;
         entry.item = {
-          ...(recordPendingSteering ? record.item : recordItemWithoutPendingSteering),
+          ...(recordPendingSteering ? { ...recordItemWithoutPendingSteering, pendingSteering: true } : recordItemWithoutPendingSteering),
           id: record.item.id || `remote-confirmed-input:${record.clientMessageId}`,
           type: record.item.type || "userMessage",
           clientId: record.item.clientId ?? record.clientMessageId,
@@ -1113,6 +1312,15 @@ export function reconcileConfirmedMessages(
         };
       } else if (Array.isArray(record.content) && record.content.length > 0 && entry.item) {
         entry.item = { ...entry.item, content: record.content };
+      }
+      if (strippedBridgeByIdentity.size > 0 && entry.item) {
+        for (const id of collectConfirmedRecordIdentities(record)) {
+          const stripped = strippedBridgeByIdentity.get(id);
+          if (stripped) {
+            entry.item = mergeStrippedBridgeItemFallback(entry.item, stripped);
+            break;
+          }
+        }
       }
       trackedEntries.push({ record, entry, initialNativeMarker });
     }
@@ -1725,6 +1933,9 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
   const initialEpoch = typeof options.initialAuthEpoch === "number" && Number.isSafeInteger(options.initialAuthEpoch) ? options.initialAuthEpoch : 1;
   const initialScope = normalizePersistenceScope(options.scope);
   const getStorage = () => resolvePendingStorage(options.storage);
+  const getLiveThreadMap = options.getLiveThreadMap ?? (() => useThreadLiveStore.getState().byThreadId);
+  const pruneConfirmed = (records: readonly ConfirmedMessageRecord[], protectedThreadId?: string | null): readonly ConfirmedMessageRecord[] =>
+    pruneSettledConfirmedMessages(records, getLiveThreadMap(), MAX_SETTLED_CONFIRMED_MESSAGES, protectedThreadId);
 
   return create<ReceiptStoreState>()((set, get) => {
     const isStaleAuthEpoch = (incomingAuthEpoch?: number): boolean => {
@@ -2852,10 +3063,12 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!isConfirmedRecordAllowedInTranscript(record)) return false;
 
         const base = getOrCreateOwner(ownerKey);
+        const normalizedRecordThreadId = typeof record.threadId === "string" ? record.threadId.trim() || null : record.threadId;
         const incomingIdentities = new Set(collectConfirmedRecordIdentities(record));
         const index = base.confirmedMessages.findIndex(item => {
           if (item.clientMessageId === record.clientMessageId) return true;
-          if (record.threadId && item.threadId && item.threadId !== record.threadId) return false;
+          const itemTid = typeof item.threadId === "string" ? item.threadId.trim() : "";
+          if (normalizedRecordThreadId && itemTid && itemTid !== normalizedRecordThreadId) return false;
           return collectConfirmedRecordIdentities(item).some(id => incomingIdentities.has(id));
         });
         const existingRecord = index >= 0 ? base.confirmedMessages[index] : undefined;
@@ -2901,6 +3114,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const normalized: ConfirmedMessageRecord = {
           ...(existingRecord ?? {}),
           ...record,
+          ...(normalizedRecordThreadId !== undefined ? { threadId: normalizedRecordThreadId } : {}),
           clientMessageId: existingRecord?.clientMessageId || record.clientMessageId,
           turnId: resolvedTurnId,
           messageId: record.messageId ?? existingRecord?.messageId ?? null,
@@ -2924,9 +3138,9 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (index >= 0) {
           const updated = [...base.confirmedMessages];
           updated[index] = normalized;
-          commitOwner(ownerKey, { ...base, confirmedMessages: updated });
+          commitOwner(ownerKey, { ...base, confirmedMessages: pruneConfirmed(updated) });
         } else {
-          commitOwner(ownerKey, { ...base, confirmedMessages: [...base.confirmedMessages, normalized] });
+          commitOwner(ownerKey, { ...base, confirmedMessages: pruneConfirmed([...base.confirmedMessages, normalized]) });
         }
         return true;
       },
@@ -3045,7 +3259,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!result.recordsChanged || !result.updatedRecords) return false;
         commitOwner(ownerKey, {
           ...existing,
-          confirmedMessages: result.updatedRecords,
+          confirmedMessages: pruneConfirmed(result.updatedRecords),
         });
         return true;
       },
@@ -3058,7 +3272,8 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
         let settledCount = 0;
         const nextList = existing.confirmedMessages.map(record => {
-          if (targetThreadId && record.threadId && record.threadId !== targetThreadId) return record;
+          const recTid = typeof record.threadId === "string" ? record.threadId.trim() : "";
+          if (targetThreadId && recTid && recTid !== targetThreadId) return record;
           if (record.nativeMatched === true && record.settled !== true) {
             settledCount += 1;
             return { ...record, settled: true };
@@ -3068,7 +3283,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (settledCount === 0) return 0;
         commitOwner(ownerKey, {
           ...existing,
-          confirmedMessages: nextList,
+          confirmedMessages: pruneConfirmed(nextList),
         });
         return settledCount;
       },
@@ -3077,12 +3292,28 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         const existing = ownerKey ? get().owners[ownerKey] : undefined;
         const confirmed = existing?.confirmedMessages ?? EMPTY_CONFIRMED_MESSAGES;
+        const normalizedThreadId = typeof reconcileOptions.threadId === "string" && reconcileOptions.threadId.trim() ? reconcileOptions.threadId.trim() : null;
         const result = reconcileConfirmedMessages(confirmed, incomingTurns, reconcileOptions);
+        let effectiveConfirmed = confirmed;
         if (ownerKey && existing && result.recordsChanged && result.updatedRecords) {
+          // 保护正在冷切回对账的 normalizedThreadId：ingestTurnsPatch 尚未把该会话写入 liveByThreadId 前不得误裁其已落定历史回执（Helium R-5 / Neon #4）。
+          effectiveConfirmed = pruneConfirmed(result.updatedRecords, normalizedThreadId);
           commitOwner(ownerKey, {
             ...existing,
-            confirmedMessages: result.updatedRecords,
+            confirmedMessages: effectiveConfirmed,
           });
+        }
+        if (effectiveConfirmed.length > 0 && !hasExplicitRemovalIds(reconcileOptions.explicitRemovalIds)) {
+          const scopedConfirmed = scopeConfirmedRecordsForThread(effectiveConfirmed, normalizedThreadId);
+          if (scopedConfirmed.length > 0) {
+            reconciledTurnsCache.set(result.turns, {
+              confirmedRef: effectiveConfirmed,
+              scopedConfirmed,
+              threadId: normalizedThreadId,
+              hasOlder: reconcileOptions.hasOlder === true,
+              knownTurnIds: normalizeKnownTurnIdsList(reconcileOptions.knownTurnIds),
+            });
+          }
         }
         return result;
       },

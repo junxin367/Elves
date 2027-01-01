@@ -9905,7 +9905,10 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
     assert.equal(sideEvents.at(-1)?.running, true, "进入被动活跃态必须通知侧边标签 running=true");
     assert.equal(sideEvents.at(-1)?.unread, false);
 
-    const sideProjected = viewProjectors.projectSideTranscriptItems(passiveSlice, undefined, {
+    const projCacheMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/transcriptProjectionCache.ts");
+    const sideProjCache = projCacheMod.createTranscriptProjectionCache(4, { subscribeEviction: null });
+    const sideProjected = projCacheMod.projectSideTranscriptWithCache(sideProjCache, passiveSlice, undefined, {
+      authEpoch: 1,
       backend: "antigravity",
       threadId,
       threadRunning: true,
@@ -9919,10 +9922,11 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
     assert.equal(passiveReply?.streaming, false, "已完成回复本身不伪造 streaming，而通过活动组与 thinkingLine 承接被动续跑态");
     assert.equal(passiveReply?.thinkingLine, "after-summary", "被动续跑态末轮回复须挂载 after-summary 思考承接标记");
 
-    const withoutPassiveProjected = viewProjectors.projectSideTranscriptItems(
+    const withoutPassiveProjected = projCacheMod.projectSideTranscriptWithCache(
+      sideProjCache,
       { ...passiveSlice, thread: { ...passiveSlice.thread, passiveActiveTurnId: null, passiveStartedAtMs: null } },
       undefined,
-      { backend: "antigravity", threadId, threadRunning: true, nowMs: 100 },
+      { authEpoch: 1, backend: "antigravity", threadId, threadRunning: true, nowMs: 100 },
     );
     assert.equal(
       withoutPassiveProjected.some(it => it.role === "activity" && it.activityRunning === true),

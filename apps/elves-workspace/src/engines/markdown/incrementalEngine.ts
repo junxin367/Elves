@@ -19,6 +19,7 @@ import {
   type MarkdownRendererInstance,
   buildCodeBlockHtml,
   createMarkdownRenderer,
+  getSharedDefaultMarkdownRenderer,
 } from "./markdownRenderer";
 import { type TablePrefixCheckpoint, advanceTablePrefixCheckpoint, buildTableRawHtml, tryCreateTablePrefixCheckpoint } from "./tablePrefix";
 import type {
@@ -494,7 +495,8 @@ export function stripHighlightAndBucketSpans(html: string): string {
 }
 
 export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngineOptions = {}): IncrementalMarkdownEngine {
-  const renderer = options.renderer ?? createMarkdownRenderer(options.createDOMPurify ? { createDOMPurify: options.createDOMPurify } : {});
+  const renderer =
+    options.renderer ?? (options.createDOMPurify ? createMarkdownRenderer({ createDOMPurify: options.createDOMPurify }) : getSharedDefaultMarkdownRenderer());
   const remoteImages = options.remoteImages ?? [];
   const renderOptions: MarkdownRenderOptions = {
     userMessage: options.userMessage,

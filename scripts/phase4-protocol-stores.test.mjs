@@ -2244,7 +2244,16 @@ test("LP-0017：registerSidebarListPriorityHooks 生产全量登记、hasUnsentD
     "reconcileSelectedThread",
     "markVisibleThreadRead",
   ]);
-  assert.match(runtimeSrc, /\binstallSidebarPrioritySortSync\b/, "useWorkspaceRuntime.ts 必须安装 installSidebarPrioritySortSync");
+  assert.match(
+    runtimeSrc,
+    /\binstallSidebarPrioritySortSync\s*\(\s*\{[\s\S]*?sidebarStore:\s*workspaceStores\.sidebar/,
+    "useWorkspaceRuntime.ts 必须通过单一 installSidebarPrioritySortSync 入口同步协议缓存与 sidebarStore",
+  );
+  assert.doesNotMatch(
+    runtimeSrc,
+    /\binstallSidebarPriorityStorageSync\s*\(/,
+    "useWorkspaceRuntime.ts 不得再同时挂载第二套 installSidebarPriorityStorageSync（OPT-052）",
+  );
   assert.match(rootAppSrc, /\bhasUnsentDraft\s*:/, "WorkspaceRootApp.tsx 渲染 WorkspaceSidebar 时必须传入 hasUnsentDraft");
   assert.doesNotMatch(
     rootAppSrc,
@@ -2340,33 +2349,68 @@ test("LP-0017：registerSidebarListPriorityHooks 生产全量登记、hasUnsentD
     sidebarListProtocolMod.registerSidebarListPriorityHooks({
       renderSidebar: () => {
         renderCalls += 1;
+        // 模拟真实 useWorkspaceRuntime.ts:3097 的 renderSidebar 实现，验证真实 DOM 存在 #sidebar-content 时不会导致 sidebarStore.revision 连续递增 2 次
+        sbStore.setState(s => ({ revision: s.revision + 1 }));
       },
     });
-    const dispose = sidebarListProtocolMod.installSidebarPrioritySortSync({
-      sidebarStore: sbStore,
-    });
     try {
-      const key = sidebarListProtocolMod.recentPriorityOrderStorageKey(lp17Scope);
-      const payload = JSON.stringify({ version: 1, order: ["t2", "t1"], pending: ["t2"] });
-      fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
-      assert.equal(renderCalls, 1, "同 scope 写入状态优先序时应触发只读投影重绘");
-      assert.deepEqual(sbStore.getState().priorityStatusOrder?.order, ["t2", "t1"], "sidebarStore 应同步最新只读投影次序");
-      assert.equal(storageWrites, 0, "storage 同步回调严禁回写 localStorage");
-      assert.equal(storageRemoves, 0, "storage 同步回调严禁删除 localStorage");
+      const dispose = sidebarListProtocolMod.installSidebarPrioritySortSync({
+        win: fakeWin,
+        doc: fakeDoc,
+        sidebarStore: sbStore,
+      });
+      try {
+        assert.equal(fakeWin.listeners.get("storage")?.size, 1, "跨标签页优先序同步必须仅注册 1 个 window storage 监听器");
+        const key = sidebarListProtocolMod.recentPriorityOrderStorageKey(lp17Scope);
+        const payload = JSON.stringify({ version: 1, order: ["t2", "t1"], pending: ["t2"] });
+        const revBefore = sbStore.getState().revision;
+        fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
+        assert.equal(renderCalls, 0, "sidebarStore 已完成只读投影并递增 revision 时，不得重复调用 renderSidebar 触发二次 setState");
+        assert.equal(sbStore.getState().revision, revBefore + 1, "真实存在 #sidebar-content 时单次 StorageEvent 仍只能递增 sidebarStore.revision 1 次");
+        assert.deepEqual(sbStore.getState().priorityStatusOrder?.order, ["t2", "t1"], "sidebarStore 应同步最新只读投影次序");
+        assert.equal(storageWrites, 0, "storage 同步回调严禁回写 localStorage");
+        assert.equal(storageRemoves, 0, "storage 同步回调严禁删除 localStorage");
 
-      // newValue === null 清空本地状态且不触发重绘/不回写
-      fakeWin.dispatchEvent({ type: "storage", key, newValue: null });
-      assert.equal(renderCalls, 1);
-      assert.equal(sbStore.getState().priorityStatusOrder, null);
-      assert.equal(storageWrites, 0);
-      assert.equal(storageRemoves, 0);
+        // newValue === null 清空本地状态且不触发重绘/不回写
+        fakeWin.dispatchEvent({ type: "storage", key, newValue: null });
+        assert.equal(renderCalls, 0);
+        assert.equal(sbStore.getState().priorityStatusOrder, null);
+        assert.equal(storageWrites, 0);
+        assert.equal(storageRemoves, 0);
 
-      // 页面隐藏态不触发重绘
-      fakeDoc.hidden = true;
-      fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
-      assert.equal(renderCalls, 1);
+        // 页面隐藏态（document.hidden 或 data-page-hidden="true"）不触发重绘且不覆盖前台内存排序
+        fakeDoc.hidden = true;
+        fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
+        assert.equal(renderCalls, 0);
+        assert.equal(sbStore.getState().priorityStatusOrder, null);
+        fakeDoc.hidden = false;
+        fakeDoc.documentElement = { getAttribute: attr => (attr === "data-page-hidden" ? "true" : null), dataset: { pageHidden: "true" } };
+        fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
+        assert.equal(renderCalls, 0, "data-page-hidden=true 隐藏态下不得触发前台投影重绘");
+        assert.equal(sbStore.getState().priorityStatusOrder, null, "data-page-hidden=true 隐藏态下不得覆盖前台内存排序");
+      } finally {
+        dispose();
+      }
+
+      // 兼容对照：旧无 sidebarStore 模式下，installSidebarPrioritySortSync 仍经 renderSidebar() 触发只读投影重绘 1 次
+      fakeDoc.hidden = false;
+      fakeDoc.documentElement = { getAttribute: () => null, dataset: {} };
+      let legacyRenderCalls = 0;
+      sidebarListProtocolMod.registerSidebarListPriorityHooks({
+        renderSidebar: () => {
+          legacyRenderCalls += 1;
+        },
+      });
+      const disposeLegacy = sidebarListProtocolMod.installSidebarPrioritySortSync({ win: fakeWin, doc: fakeDoc });
+      try {
+        const key = sidebarListProtocolMod.recentPriorityOrderStorageKey(lp17Scope);
+        const payload = JSON.stringify({ version: 1, order: ["t1", "t2"], pending: ["t1"] });
+        fakeWin.dispatchEvent({ type: "storage", key, newValue: payload });
+        assert.equal(legacyRenderCalls, 1, "未传 sidebarStore 的旧协议模式下仍须通过 renderSidebar() 触发 1 次重绘");
+      } finally {
+        disposeLegacy();
+      }
     } finally {
-      dispose?.();
       sidebarActionsProtoMod.sidebarFilters.prioritySort = prevPrioritySort;
       coreStateMod.setSession(prevSession);
     }
@@ -9637,7 +9681,12 @@ test("[LP-0224] 共享设置瞬时失联不擦盘、多标签页 storage 同步�
   tabA.getState().syncSharedPreferences({ scope: "scope-224", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
   assert.deepEqual(tabA.getState().evaluatePriorityStatusOrder({ baseIds, pendingById: pendingNext }).order, ["t5", "t3", "t4", "t6", "t2", "t1"]);
 
-  // 2) 多标签页 storage 同步：监听 window storage 并尊重 data-page-hidden="true"，生产总装须接入 installSidebarPriorityStorageSync
+  // 2) 多标签页 storage 同步：监听 window storage 并尊重 data-page-hidden="true"，统一经 installSidebarPrioritySortSync 收口并删除废弃旧函数（OPT-052）
+  assert.equal(
+    sidebarStoreMod.installSidebarPriorityStorageSync,
+    undefined,
+    "生产零调用的废弃函数 installSidebarPriorityStorageSync 必须删除，严禁新旧双轨并存",
+  );
   const tabB = sidebarStoreMod.createSidebarStore({ localStorage: storage, now: () => clockMs });
   tabB.getState().syncSharedPreferences({ scope: "scope-224", epoch: "ep-1", ready: true, sidebar: { prioritySort: "status" } });
   const storageListeners = [];
@@ -9654,7 +9703,6 @@ test("[LP-0224] 共享设置瞬时失联不擦盘、多标签页 storage 同步�
     hidden: false,
     documentElement: { getAttribute: attr => (attr === "data-page-hidden" ? "true" : null), dataset: { pageHidden: "true" } },
   };
-  const stopSync = sidebarStoreMod.installSidebarPriorityStorageSync({ win: fakeWin, doc: fakeDoc, sidebarStore: tabB });
   const key = `${sidebarStoreMod.PRIORITY_STATUS_SORT_STORAGE_PREFIX}${encodeURIComponent("scope-224")}`;
   // tabA 激活 t1 写入新序
   const pendingT1 = new Map([
@@ -9667,18 +9715,28 @@ test("[LP-0224] 共享设置瞬时失联不擦盘、多标签页 storage 同步�
   ]);
   const resA = tabA.getState().evaluatePriorityStatusOrder({ baseIds, pendingById: pendingT1 });
   assert.deepEqual(resA.order, ["t1", "t5", "t3", "t4", "t6", "t2"]);
-  // tabB 在 data-page-hidden="true" 下收到 storage 事件须按隐藏态处理（清除内存旧序而不盲目覆盖），回到前台后正确采用新序
   const rawFromA = storage.getItem(key);
+
+  // 验证唯一生产入口 installSidebarPrioritySortSync 尊重 data-page-hidden="true"，回到前台后仅投影 1 次
+  const stopUnifiedSync = sidebarListProtocolMod.installSidebarPrioritySortSync({ win: fakeWin, doc: fakeDoc, sidebarStore: tabB });
+  assert.equal(storageListeners.length, 1, "统一优先序同步入口只能注册 1 个 storage 监听器");
   storageListeners[0]({ key, newValue: rawFromA });
   assert.equal(tabB.getState().priorityStatusOrder, null, "data-page-hidden=true 隐藏态收到 storage 事件不应直接写入前台内存态");
   fakeDoc.documentElement.getAttribute = () => "false";
   fakeDoc.documentElement.dataset.pageHidden = "false";
+  const revBeforeUnified = tabB.getState().revision;
   storageListeners[0]({ key, newValue: rawFromA });
+  assert.equal(tabB.getState().revision, revBeforeUnified + 1, "统一入口单次 storage 事件应只投影 sidebarStore 一次");
   assert.deepEqual(tabB.getState().evaluatePriorityStatusOrder({ baseIds, pendingById: pendingT1 }).order, ["t1", "t5", "t3", "t4", "t6", "t2"]);
-  stopSync();
+  stopUnifiedSync();
 
   const runtimeSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts");
-  assert.match(runtimeSrc, /\binstallSidebarPriorityStorageSync\b/, "useWorkspaceRuntime 必须安装 installSidebarPriorityStorageSync");
+  assert.match(
+    runtimeSrc,
+    /\binstallSidebarPrioritySortSync\s*\(\s*\{[\s\S]*?sidebarStore:\s*workspaceStores\.sidebar/,
+    "useWorkspaceRuntime 必须经单一 installSidebarPrioritySortSync 入口同步 sidebarStore",
+  );
+  assert.doesNotMatch(runtimeSrc, /\binstallSidebarPriorityStorageSync\s*\(/, "useWorkspaceRuntime 不得双挂 installSidebarPriorityStorageSync");
 
   // 3) 在途快速连点与反向切换竞态：双击同项去重、反向切回排队第 2 次写入、连点两次置顶依次提交 true/false
   const pendingWrites = [];
@@ -18006,5 +18064,139 @@ test("UI-046（阶段 3.8-4）：引导晋升单源清 item.pendingSteering、�
     reconciledTopContent.turns[0]?.items?.[0]?.content,
     topContentRec.content,
     "MUST-R2-1：reconcileConfirmedMessages 中 record.item.content 为空时必须回退使用顶层 record.content",
+  );
+});
+
+/* ============================================================================
+ * OPT-052（阶段 3.9-6）：请求单层去重与侧栏协议镜像引用守卫
+ * ========================================================================== */
+
+test("OPT-052：请求单层去重（ownsInFlightDedupe 跳过内层 inFlightDedupe）、未标注包装保留兜底与侧栏协议镜像引用守卫", async () => {
+  const [scheduler, runtimeTransportMod] = await Promise.all([
+    import("../assets/harness/core/request-scheduler.js"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/runtimeTransport.ts"),
+  ]);
+
+  // 1) 调度器标注 ownsInFlightDedupe=true 时，runtimeTransport 必须跳过内层 inFlightDedupe 直接把 executeFetch 传给 scheduleRequest
+  assert.equal(scheduler.runScheduledRequest.ownsInFlightDedupe, true, "runScheduledRequest 必须标注 ownsInFlightDedupe=true");
+  let ownedFetchCount = 0;
+  const ownedResolvers = [];
+  const ownedSchedule = async ({ signal, run }) => run(signal);
+  ownedSchedule.ownsInFlightDedupe = true;
+  const ownedTransport = runtimeTransportMod.createFetchRuntimeTransport({
+    getDeviceId: () => "dev-opt052-owned",
+    scheduleRequest: ownedSchedule,
+    fetchImpl: async () => {
+      ownedFetchCount += 1;
+      const seq = ownedFetchCount;
+      return new Promise(resolve => {
+        ownedResolvers.push(() => resolve(new Response(JSON.stringify({ ok: true, seq }), { status: 200, headers: { "Content-Type": "application/json" } })));
+      });
+    },
+  });
+  const ownedReqA = ownedTransport.request("/api/read/models", { body: { backend: "codex" } });
+  const ownedReqB = ownedTransport.request("/api/read/models", { body: { backend: "codex" } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ownedFetchCount, 2, "scheduleRequest 标注 ownsInFlightDedupe=true 时，runtimeTransport 必须跳过内层 inFlightDedupe");
+  while (ownedResolvers.length) ownedResolvers.shift()();
+  const [ownedResA, ownedResB] = await Promise.all([ownedReqA, ownedReqB]);
+  assert.deepEqual([ownedResA.seq, ownedResB.seq], [1, 2]);
+
+  // 2) 未标注 ownsInFlightDedupe 的自定义 scheduleRequest 包装仍须保留内层 inFlightDedupe 兜底与副本隔离
+  let fallbackFetchCount = 0;
+  let releaseCustom = null;
+  const customSchedule = async ({ signal, run }) => run(signal);
+  const customTransport = runtimeTransportMod.createFetchRuntimeTransport({
+    getDeviceId: () => "dev-opt052-custom",
+    scheduleRequest: customSchedule,
+    fetchImpl: async () => {
+      fallbackFetchCount += 1;
+      return new Promise(resolve => {
+        releaseCustom = () =>
+          resolve(new Response(JSON.stringify({ ok: true, rows: [{ v: 1 }] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      });
+    },
+  });
+  const fbReqA = customTransport.request("/api/read/models", { body: { backend: "claude" } });
+  const fbReqB = customTransport.request("/api/read/models", { body: { backend: "claude" } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(fallbackFetchCount, 1, "未标注 ownsInFlightDedupe 的自定义包装仍须走内层 inFlightDedupe 合并底层请求");
+  releaseCustom();
+  const [fbResA, fbResB] = await Promise.all([fbReqA, fbReqB]);
+  fbResA.rows.push({ v: 2 });
+  assert.deepEqual(fbResB.rows, [{ v: 1 }], "未标注包装的内层兜底必须隔离多订阅方返回对象");
+
+  // 3) 侧栏协议镜像引用守卫：初始化非空镜像一次，非 sidebar 状态变更零重复克隆，sidebar 引用变更或清空重设后精确更新
+  assert.equal(
+    typeof sidebarListProtocolMod.attachSidebarProtocolMirror,
+    "function",
+    "protocol/sidebar/list 必须导出 attachSidebarProtocolMirror 供 useWorkspaceRuntime 挂载引用守卫",
+  );
+  assert.match(
+    runtimeSrc,
+    /\battachSidebarProtocolMirror\s*\(\s*workspaceStores\.session\s*,\s*setCoreSidebar\s*,\s*toProtocolSidebarMirror\s*\)/,
+    "useWorkspaceRuntime 必须经 attachSidebarProtocolMirror 挂载侧栏协议镜像引用守卫",
+  );
+  const sidebarA = { threads: [{ id: "t-a" }], pinned: [], projects: [] };
+  const sidebarB = { threads: [{ id: "t-b" }], pinned: [], projects: [] };
+  let curState = { sidebar: sidebarA, selectedThreadId: "t-a", connected: true };
+  const subs = new Set();
+  const fakeSessionStore = {
+    getState: () => curState,
+    subscribe: fn => {
+      subs.add(fn);
+      return () => subs.delete(fn);
+    },
+  };
+  const emitState = next => {
+    curState = next;
+    for (const fn of subs) fn(curState);
+  };
+  let mirrorCalls = 0;
+  const mirroredPayloads = [];
+  const detachMirror = sidebarListProtocolMod.attachSidebarProtocolMirror(
+    fakeSessionStore,
+    mirrored => mirroredPayloads.push(mirrored),
+    sb => {
+      mirrorCalls += 1;
+      return { mirroredIds: sb.threads.map(t => t.id) };
+    },
+  );
+  try {
+    assert.equal(mirrorCalls, 1, "初始化时若 sidebar 非空必须镜像 1 次");
+    assert.deepEqual(mirroredPayloads.at(-1), { mirroredIds: ["t-a"] });
+
+    // 切会话或连接态变化但 sidebar 引用未变：严禁触发重复克隆与写回
+    emitState({ ...curState, selectedThreadId: "t-b", connected: false });
+    emitState({ ...curState, selectedThreadId: "t-c", connected: true });
+    assert.equal(mirrorCalls, 1, "sidebar 引用未变时，切会话或连接态变更不得重复执行 toProtocolSidebarMirror");
+
+    // sidebar 换为新引用：精确触发 1 次镜像
+    emitState({ ...curState, sidebar: sidebarB });
+    assert.equal(mirrorCalls, 2, "sidebar 引用变更时应重新镜像 1 次");
+    assert.deepEqual(mirroredPayloads.at(-1), { mirroredIds: ["t-b"] });
+
+    // sidebar 清空为 null 不调用 setCoreSidebar，且释放旧引用后再次写入同引用可正常重新镜像
+    emitState({ ...curState, sidebar: null });
+    assert.equal(mirrorCalls, 2, "sidebar 清空为 null 不得调用镜像函数");
+    emitState({ ...curState, sidebar: sidebarB });
+    assert.equal(mirrorCalls, 3, "sidebar 清空后再次写入非空引用应恢复镜像");
+  } finally {
+    detachMirror();
+  }
+
+  // 4) 回归（三模型验收 Helium REG-1）：WorkspaceRootApp goalDeps.isReadOnly 必须按 tid 读取 liveStore，不得跨会话错读 latestThreadSliceRef
+  const rootAppSrc = readWorkspaceRuntimeFile("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx");
+  assert.match(
+    rootAppSrc,
+    /isReadOnly:\s*tid\s*=>[\s\S]{0,180}getThreadLiveState\(\)\.byThreadId\[tid\]\?\.externalWriter\s*===\s*true/,
+    "goalDeps.isReadOnly 必须按目标 tid 读取 getThreadLiveState().byThreadId[tid]?.externalWriter",
+  );
+  assert.doesNotMatch(
+    rootAppSrc,
+    /isReadOnly:\s*tid\s*=>[\s\S]{0,180}latestThreadSliceRef\.current\?\.externalWriter/,
+    "goalDeps.isReadOnly 严禁读取会随切会话覆写的 latestThreadSliceRef.current?.externalWriter",
   );
 });

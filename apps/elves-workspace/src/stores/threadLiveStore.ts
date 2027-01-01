@@ -45,6 +45,7 @@ export interface ThreadTurnItem {
   readonly nativeId?: string | null;
   readonly remotePendingInput?: boolean;
   readonly remoteConfirmedInput?: boolean;
+  readonly remoteConfirmedBridgeItem?: boolean;
   readonly remoteCompactionInput?: boolean;
   readonly remoteDirectSend?: boolean;
   readonly remoteItemCompleted?: boolean;
@@ -70,6 +71,7 @@ export interface ThreadTurnRecord {
   readonly turnStartedAtMs?: number;
   readonly turnCompletedAtMs?: number;
   readonly pendingUserMessageAdmission?: boolean;
+  readonly remoteConfirmedTurn?: boolean;
   readonly itemsComplete?: boolean;
   readonly [key: string]: unknown;
 }
@@ -330,11 +332,14 @@ export interface ThreadLiveStoreOptions {
   readonly now?: () => number;
 }
 
+export type ThreadEvictionListener = (evictedThreadIds: readonly string[] | "all") => void;
+
 export interface ThreadLiveStoreState {
   readonly byThreadId: Readonly<Record<string, ThreadLiveSlice>>;
   /** 阶段 2-1：仅在会话结构/状态/非流式文本变更时更新引用；流式正文纯文本增量期间保持原引用，由正在输出的消息组件独立订阅文字。 */
   readonly structureByThreadId: Readonly<Record<string, ThreadLiveSlice>>;
   readonly subscribeLiveItemText: (threadId: string, itemId: string, listener: () => void) => () => void;
+  readonly subscribeThreadEviction: (listener: ThreadEvictionListener) => () => void;
   readonly ingestTurnsPatch: (threadId: string, patch: IngestTurnsPatchInput) => boolean;
   readonly ingestThreadMeta: (threadId: string, patch: IngestThreadMetaInput) => boolean;
   readonly ingestQueueSnapshot: (threadId: string, snapshot: IngestQueueSnapshotInput) => IngestQueueSnapshotResult;
@@ -636,17 +641,20 @@ function applyTurnsPatchToList(
   const stripVirtual = patch.stripVirtualTurns === true;
   const enforceContiguousTail = patch.enforceContiguousTail ?? defaultEnforceContiguousTail;
 
-  const filterIncoming = (list: readonly ThreadTurnRecord[]): ThreadTurnRecord[] => {
-    const out: ThreadTurnRecord[] = [];
-    for (const turn of list) {
-      if (!turn || typeof turn.id !== "string" || !turn.id) continue;
+  const filterIncoming = (list: readonly ThreadTurnRecord[]): readonly ThreadTurnRecord[] => {
+    let filtered: ThreadTurnRecord[] | null = null;
+    for (let i = 0; i < list.length; i += 1) {
+      const turn = list[i];
       // 按 6072e9be6 恢复（LP-0234）：旧位置 assets/harness/features/conversation/history-view.js:1268,1343
       // 升级/重启恢复旧缓存时自动剔除旧版补插的提问轮次，真实轮次与仍未同步的 remote-confirmed-turn:* 保留。
-      if (legacySentDisplayTurn(turn)) continue;
-      if (stripVirtual && isVirtualConfirmedTurn(turn)) continue;
-      out.push(turn);
+      const keep = Boolean(turn && typeof turn.id === "string" && turn.id && !legacySentDisplayTurn(turn) && !(stripVirtual && isVirtualConfirmedTurn(turn)));
+      if (!keep) {
+        if (!filtered) filtered = list.slice(0, i);
+        continue;
+      }
+      if (filtered) filtered.push(turn!);
     }
-    return out;
+    return filtered ?? list;
   };
 
   if (mode === "replace") {
@@ -696,7 +704,7 @@ function applyTurnsPatchToList(
     }
   }
 
-  let assembled = orderedIds.map(id => byId.get(id)).filter((turn): turn is ThreadTurnRecord => turn !== undefined);
+  let assembled: readonly ThreadTurnRecord[] = orderedIds.map(id => byId.get(id)).filter((turn): turn is ThreadTurnRecord => turn !== undefined);
   if (Array.isArray(patch.order) && patch.order.length > 0) {
     const reordered = reorderTurnsIfNeeded(assembled, patch.order, enforceContiguousTail);
     if (reordered.length !== assembled.length || reordered.some((turn, idx) => !Object.is(turn, assembled[idx]))) {
@@ -711,7 +719,11 @@ function applyTurnsPatchToList(
   return { nextTurns: assembled, changed: true };
 }
 
-function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[] | null | undefined, enforceContiguousTail = true): ThreadTurnRecord[] {
+function reorderTurnsIfNeeded(
+  turns: readonly ThreadTurnRecord[],
+  order: readonly string[] | null | undefined,
+  enforceContiguousTail = true,
+): readonly ThreadTurnRecord[] {
   if (!Array.isArray(order) || order.length === 0 || turns.length === 0) {
     return turns;
   }
@@ -722,7 +734,11 @@ function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[
     turnsMap.set(turn.id, turn);
   }
   reconcileLiveTailTurns([...order], turnsMap, { enforceContiguousTail });
-  return [...turnsMap.values()];
+  const ordered = [...turnsMap.values()];
+  if (ordered.length === turns.length && ordered.every((turn, idx) => Object.is(turn, turns[idx]))) {
+    return turns;
+  }
+  return ordered;
 }
 
 function isEmptyBackgroundTaskField(key: string, value: unknown): boolean {
@@ -756,7 +772,17 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
   const sessionLeases = new Map<string, Set<string>>();
   const windowControllers = new Map<string, ReturnType<typeof createWindowedTranscriptController>>();
   const liveItemTextBus = createLiveItemTextBus();
+  const evictionListeners = new Set<ThreadEvictionListener>();
   let accessSeq = 0;
+
+  const notifyThreadEviction = (payload: readonly string[] | "all"): void => {
+    if (evictionListeners.size === 0) return;
+    for (const listener of [...evictionListeners]) {
+      try {
+        listener(payload);
+      } catch {}
+    }
+  };
 
   const markLru = (threadId: string): void => {
     lruOrder.delete(threadId);
@@ -800,6 +826,12 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       byThreadId: {},
       structureByThreadId: {},
       subscribeLiveItemText: (threadId, itemId, listener) => liveItemTextBus.subscribe(threadId, itemId, listener),
+      subscribeThreadEviction: listener => {
+        evictionListeners.add(listener);
+        return () => {
+          evictionListeners.delete(listener);
+        };
+      },
 
       ingestTurnsPatch: (rawThreadId, patch) => {
         const threadId = normalizeOptionalId(rawThreadId);
@@ -1654,6 +1686,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         }
         set({ byThreadId: nextMap, structureByThreadId: nextStructureMap });
         for (const id of evicted) liveItemTextBus.notifyThread(id);
+        notifyThreadEviction(evicted);
         return evicted;
       },
 
@@ -1670,6 +1703,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         windowControllers.delete(threadId);
         set({ byThreadId: nextMap, structureByThreadId: nextStructureMap });
         liveItemTextBus.notifyThread(threadId);
+        notifyThreadEviction([threadId]);
         return true;
       },
 
@@ -1678,9 +1712,13 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         sessionLeases.clear();
         windowControllers.clear();
         accessSeq = 0;
-        if (Object.keys(get().byThreadId).length === 0 && Object.keys(get().structureByThreadId).length === 0) return;
+        if (Object.keys(get().byThreadId).length === 0 && Object.keys(get().structureByThreadId).length === 0) {
+          notifyThreadEviction("all");
+          return;
+        }
         set({ byThreadId: {}, structureByThreadId: {} });
         liveItemTextBus.notifyAll();
+        notifyThreadEviction("all");
       },
     };
   });

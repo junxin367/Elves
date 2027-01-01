@@ -17,7 +17,8 @@ import { useLocalFileContextMenu } from "../localFileMenuController";
 import { type ConversationController, createConversationController } from "../runtime/conversationController";
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
-import { inferConversationBackend, projectTurnsToTranscript, readNonEmptyString } from "../workspaceViewProjectors";
+import { useTranscriptProjectionCache } from "../transcriptProjectionCache";
+import { inferConversationBackend, readNonEmptyString } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
 import { formatDurationCompact } from "./readerModels";
 import type { ReaderSubagentData } from "./readerTypes";
@@ -346,6 +347,58 @@ interface SubagentSessionBodyProps extends SubagentSessionViewProps {
   readonly loadSubagentThread: (force?: boolean) => Promise<void>;
 }
 
+/** 可见只读子智能体页每 2000ms 串行只读补读，隐藏/离开/断线即停表。（LP-0167 按 6072e9be6 恢复） */
+function useSubagentReadPoll(params: {
+  readonly threadId: string;
+  readonly visible: boolean;
+  readonly connected: boolean;
+  readonly subagentController: ConversationController;
+  readonly preloadHandle: SessionSlidePreloadHandle;
+}): void {
+  const { threadId, visible, connected, subagentController, preloadHandle } = params;
+  const pollControllerRef = useRef<ReturnType<typeof createSubagentReadPollController> | null>(null);
+  useEffect(() => {
+    const controller = createSubagentReadPollController({
+      intervalMs: SUBAGENT_POLL_INTERVAL_MS,
+      readThread: async id => {
+        await subagentController.reloadThread(id);
+        preloadHandle.markPolledLoaded(id);
+      },
+      onReadError: (err, id) => {
+        if (isMissingThreadError(err, id)) {
+          preloadHandle.setMissingState(id, {
+            missing: true,
+            checking: false,
+            reason: err instanceof Error ? err.message : "",
+          });
+        }
+      },
+    });
+    pollControllerRef.current = controller;
+    const onVisibilityChange = () => controller.handleVisibilityChange();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      controller.dispose();
+      if (pollControllerRef.current === controller) {
+        pollControllerRef.current = null;
+      }
+    };
+  }, [preloadHandle, subagentController]);
+
+  useEffect(() => {
+    pollControllerRef.current?.sync({
+      threadId: threadId || "",
+      visible,
+      connected,
+    });
+  }, [connected, threadId, visible]);
+}
+
 function SubagentSessionBody(props: SubagentSessionBodyProps) {
   const {
     context,
@@ -403,49 +456,13 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
     });
   }, [missingState.checking, missingState.reason, preloadHandle, subagentController, threadId]);
 
-  // 按 6072e9be6 恢复（LP-0167）：旧位置 assets/harness/features/session/related.js:440-470；
-  // 可见只读子智能体页每 2000ms 只读补读，离开页面、切回主会话、断线或 document.hidden=true 时立即停表。
-  const pollControllerRef = useRef<ReturnType<typeof createSubagentReadPollController> | null>(null);
-  useEffect(() => {
-    const controller = createSubagentReadPollController({
-      intervalMs: SUBAGENT_POLL_INTERVAL_MS,
-      readThread: async id => {
-        await subagentController.reloadThread(id);
-        preloadHandle.markPolledLoaded(id);
-      },
-      onReadError: (err, id) => {
-        if (isMissingThreadError(err, id)) {
-          preloadHandle.setMissingState(id, {
-            missing: true,
-            checking: false,
-            reason: err instanceof Error ? err.message : "",
-          });
-        }
-      },
-    });
-    pollControllerRef.current = controller;
-    const onVisibilityChange = () => controller.handleVisibilityChange();
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
-    return () => {
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
-      controller.dispose();
-      if (pollControllerRef.current === controller) {
-        pollControllerRef.current = null;
-      }
-    };
-  }, [preloadHandle, subagentController]);
-
-  useEffect(() => {
-    pollControllerRef.current?.sync({
-      threadId: threadId || "",
-      visible,
-      connected: transportConnected,
-    });
-  }, [threadId, transportConnected, visible]);
+  useSubagentReadPoll({
+    threadId: threadId || "",
+    visible,
+    connected: transportConnected,
+    subagentController,
+    preloadHandle,
+  });
 
   const instanceDisplayName = readNonEmptyString(rawThread?.instanceName) ?? fallbackInstanceLabel;
   const selectedModelId = readNonEmptyString(rawThread?.model) ?? fallbackModelId;
@@ -534,17 +551,28 @@ function SubagentSessionBody(props: SubagentSessionBodyProps) {
   const isRunning = isThreadSliceActive(threadSlice) || (!isTerminalThread && tab.subagentData?.status === "active");
   // 阶段 3.1 返工（R4）：显式透传隔离 threadId、viewKind="subagent" 与 threadRunning，杜绝子智能体撞入匿名水位并严禁把 nowMs 放入依赖。
   const subagentWaveThreadId = threadId || subagentScopeKey || tab.id;
+  const projectionCache = useTranscriptProjectionCache(4);
+  const subagentAuthEpoch = props.authEpoch ?? 0;
+  const subagentTurns = threadSlice?.turns;
+  const subagentSessionPlan = threadSlice?.sessionPlan;
   const items = useMemo(
     () =>
-      projectTurnsToTranscript(threadSlice?.turns, {
-        backend,
+      projectionCache.project({
+        authEpoch: subagentAuthEpoch,
         threadId: subagentWaveThreadId,
-        viewKind: "subagent",
-        threadRunning: isRunning,
-        sessionPlan: threadSlice?.sessionPlan,
-        cwd: threadCwd,
+        creating: false,
+        turns: subagentTurns,
+        inlineError: null,
+        projectOptions: {
+          backend,
+          threadId: subagentWaveThreadId,
+          viewKind: "subagent",
+          threadRunning: isRunning,
+          sessionPlan: subagentSessionPlan,
+          cwd: threadCwd,
+        },
       }),
-    [backend, isRunning, subagentWaveThreadId, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
+    [backend, isRunning, projectionCache, subagentAuthEpoch, subagentSessionPlan, subagentTurns, subagentWaveThreadId, threadCwd],
   );
   const isLiveTiming = isRunning || (!isTerminalThread && tab.subagentData?.status === "waiting");
   const timingBasisKey = `${threadId || tab.id}:${tab.subagentData?.startedAtMs ?? ""}:${tab.subagentData?.elapsedMs ?? ""}`;

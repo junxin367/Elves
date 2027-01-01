@@ -586,6 +586,10 @@ export function useTranscriptStageHistoryActions({
   };
 }
 
+function useVisibleTranscriptItems(items: ConversationPaneProps["items"], backend: ConversationPaneProps["pane"]["backend"]) {
+  return useMemo(() => filterVisibleTranscriptItems(items, backend), [items, backend]);
+}
+
 export function usePaneReadAndDockLifecycle({
   props,
   localScrollAnchorRef,
@@ -600,6 +604,8 @@ export function usePaneReadAndDockLifecycle({
     items,
     windowMode = "live_tail",
     onMarkRead,
+    onAutoFollowChange,
+    onSubmitPrompt,
     approvals = [],
     questions = [],
     elicitations = [],
@@ -608,6 +614,8 @@ export function usePaneReadAndDockLifecycle({
     onDockModeChange,
     scrollAnchorRef,
   } = props;
+  const { visibleItems, retryChainSummary } = useVisibleTranscriptItems(items, pane.backend);
+  const itemsCount = items.length;
   const [nonAbsorbingResizeToken, setNonAbsorbingResizeToken] = useState(0);
   const [preserveScrollResizeToken, setPreserveScrollResizeToken] = useState(0);
   const [userSendSignal, setUserSendSignal] = useState(0);
@@ -644,18 +652,18 @@ export function usePaneReadAndDockLifecycle({
     (nextAutoFollow: boolean) => {
       const prevAutoFollow = autoFollowRef.current;
       autoFollowRef.current = nextAutoFollow;
-      props.onAutoFollowChange?.(nextAutoFollow);
+      onAutoFollowChange?.(nextAutoFollow);
       if (!jumpingToBottomRef.current && !prevAutoFollow && nextAutoFollow && pane.threadId) {
         guardedMarkRead(pane.threadId);
       }
     },
-    [guardedMarkRead, jumpingToBottomRef, pane.threadId, props],
+    [guardedMarkRead, jumpingToBottomRef, onAutoFollowChange, pane.threadId],
   );
 
   const dock = useConversationDockController({
     pane,
     windowMode,
-    itemsCount: items.length,
+    itemsCount,
     isActiveThread,
     getAutoFollow: () => (localScrollAnchorRef.current ? localScrollAnchorRef.current.getState().autoFollow : autoFollowRef.current),
     onMarkRead: onMarkRead ? guardedMarkRead : undefined,
@@ -674,8 +682,6 @@ export function usePaneReadAndDockLifecycle({
     if (!canTriggerPaneReachedBottomRead({ pane, windowMode, isActiveThread })) return;
     onMarkRead(pane.threadId);
   }, [isActiveThread, jumpingToBottomRef, onMarkRead, pane, windowMode]);
-
-  const { visibleItems, retryChainSummary } = useMemo(() => filterVisibleTranscriptItems(items, pane.backend), [items, pane.backend]);
 
   const handleToggleActivity = useCallback(() => setNonAbsorbingResizeToken(prev => prev + 1), []);
   // 对齐基线 6072e9be6（activity.js:324-328 & conversation-pane.js:1980）：第 2/3 层过程明细展开/收起时清零收缩缓冲并跳过该次贴底滚动。
@@ -697,9 +703,9 @@ export function usePaneReadAndDockLifecycle({
     (payload: PromptSubmitPayload) => {
       setUserSendSignal(prev => prev + 1);
       dock.dispatchDockEvent("composer-submitted");
-      props.onSubmitPrompt?.(payload);
+      onSubmitPrompt?.(payload);
     },
-    [dock, props],
+    [dock, onSubmitPrompt],
   );
 
   return {

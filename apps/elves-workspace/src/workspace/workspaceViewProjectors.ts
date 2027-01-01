@@ -58,6 +58,7 @@ import {
   type ReceiptApprovalEntry,
   type ReceiptQuestionEntry,
   isQueueMessageInTranscript,
+  isReconciledTurnsReusable,
   reconcileConfirmedMessages,
 } from "../stores/receiptStore";
 import type { SidebarState } from "../stores/sessionStore";
@@ -3206,45 +3207,6 @@ function resolveSuppressWorkingPlaceholder(options?: ProjectTurnsOptions): boole
   return flags.some(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput");
 }
 
-// 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129 / history-view.js:426-694）：
-// 将整轮中间过程说明（commentary）、工具步骤与子智能体归并至统一活动组（含 activity-continuation 续接组与整轮耗时），仅最终回复独立挂载操作栏（桌面与手机共用）。
-export function projectSideTranscriptItems(
-  threadSlice:
-    | {
-        readonly thread?: {
-          readonly passiveActiveTurnId?: string | null;
-          readonly passiveStartedAtMs?: number | null;
-        } | null;
-        readonly turns?: readonly ThreadTurnRecord[];
-        readonly sessionPlan?: readonly unknown[] | null;
-        readonly order?: readonly string[] | null;
-        readonly hasOlder?: boolean;
-        readonly windowMode?: string;
-      }
-    | null
-    | undefined,
-  confirmedMessages: readonly ConfirmedMessageRecord[] | undefined,
-  opts: {
-    readonly backend?: ConversationBackend;
-    readonly threadId?: string | null;
-    readonly cwd?: string;
-    readonly threadRunning?: boolean;
-    readonly nowMs?: number;
-  },
-): ExtendedTranscriptItem[] {
-  return projectTurnsToTranscript(threadSlice?.turns, {
-    ...opts,
-    viewKind: "side",
-    paneMode: "side",
-    passiveActiveTurnId: threadSlice?.thread?.passiveActiveTurnId ?? null,
-    passiveStartedAtMs: threadSlice?.thread?.passiveStartedAtMs ?? null,
-    sessionPlan: threadSlice?.sessionPlan,
-    confirmedMessages: threadSlice?.windowMode === "detached" ? undefined : confirmedMessages,
-    knownTurnIds: threadSlice?.order ?? undefined,
-    hasOlder: threadSlice?.hasOlder === true,
-  });
-}
-
 // 用户要求（2026-12-24 统一压缩位置规则）：纯上下文压缩独立合成轮次（无 userMessage、无正文/工具、无轮次错误与自身计划）
 // 不顶替上一真实用户轮次的 lastRealTurnIndex 身份，确保压缩完成后保留上一轮 Codex 429 报错的「重试」按钮资格，
 // 且 Claude 唯一会话级任务清单（sessionPlan）在轮间压缩期间稳定挂载在上一真实轮底部（压缩行正上方），待新用户轮启动后再迁移。
@@ -3306,14 +3268,25 @@ export function isStandalonePendingSteeringTurn(turn: ThreadTurnRecord | null | 
 export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): ExtendedTranscriptItem[] {
   const items: ExtendedTranscriptItem[] = [];
   const rawTurnList = turns ?? [];
+  const reusableReconciled = isReconciledTurnsReusable(rawTurnList, options?.confirmedMessages, {
+    threadId: options?.threadId,
+    hasOlder: options?.hasOlder,
+    knownTurnIds: options?.knownTurnIds,
+    explicitRemovalIds: options?.explicitRemovalIds,
+  });
+  const normalizedFilterThreadId = typeof options?.threadId === "string" && options.threadId.trim() ? options.threadId.trim() : null;
   const scopedConfirmed =
-    options?.confirmedMessages && options.confirmedMessages.length > 0
-      ? options.threadId
-        ? options.confirmedMessages.filter(rec => !rec.threadId || rec.threadId === options.threadId)
+    !reusableReconciled && options?.confirmedMessages && options.confirmedMessages.length > 0
+      ? normalizedFilterThreadId
+        ? options.confirmedMessages.filter(rec => {
+            const recTid = typeof rec.threadId === "string" ? rec.threadId.trim() : "";
+            return !recTid || recTid === normalizedFilterThreadId;
+          })
         : options.confirmedMessages
       : [];
-  const turnList =
-    scopedConfirmed.length > 0
+  const turnList = reusableReconciled
+    ? rawTurnList
+    : scopedConfirmed.length > 0
       ? reconcileConfirmedMessages(scopedConfirmed, rawTurnList, {
           threadId: options?.threadId,
           knownTurnIds: options?.knownTurnIds,

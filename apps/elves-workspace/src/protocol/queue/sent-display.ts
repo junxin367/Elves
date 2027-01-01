@@ -369,11 +369,12 @@ export function withSentMessageDisplays(
         const previous: any = record.item;
         const previousSentAtMs = extractPositiveSentAtMs(previous?.sentAtMs);
         const itemSentAtMs = extractPositiveSentAtMs(item?.sentAtMs);
+        const { remoteConfirmedBridgeItem: _dropBridgeFlag, ...cleanNativeItem } = item;
         record.item =
           record.nativeItem === item
             ? record.item
             : {
-                ...item,
+                ...cleanNativeItem,
                 remoteConfirmedInput: true,
                 ...(itemSentAtMs === undefined && previousSentAtMs !== undefined ? { sentAtMs: previousSentAtMs } : {}),
                 ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
@@ -437,20 +438,25 @@ export function withSentMessageDisplays(
     }
     if (!turn) {
       // 阶段 0.6 第 2.2 节：所属轮次不在列表里，一律作为新的一轮放到列表最后（不再按轮次数/index/previousTurnId/nextTurnId 推算位置）。
-      turn = { id: record.turnId || `remote-confirmed-turn:${record.clientId}`, status: "completed", items: [] };
+      // OPT-052（MUST-1）：标注 remoteConfirmedTurn 供重对账幂等清洗识别纯合成桥接轮，避免 knownTurnIds / hasOlder 更新后被误判为当前窗口已接收消息。
+      turn = { id: record.turnId || `remote-confirmed-turn:${record.clientId}`, status: "completed", remoteConfirmedTurn: true, items: [] };
       displayed.push(turn);
     }
+    // OPT-052（MUST-R2-2）：主动补插进真实轮或合成轮的桥接项统一标注 remoteConfirmedBridgeItem 并同步更新沙箱内 record.item 引用，
+    // 确保 receiptStore::displayedItemSet.has(entry.item) 严格 === 命中不丢 preservedClientMessageIds，且重对账可幂等剥离。
+    const bridgedItem = record.item.remoteConfirmedBridgeItem === true ? record.item : { ...record.item, remoteConfirmedBridgeItem: true };
+    record.item = bridgedItem;
     // 阶段 0.6 第 2.2 节：所属轮次在列表里——待生效放这一轮最底部；首条提问放这一轮最前；其余正式输入放正式条目末尾、待生效引导之前。
-    if (record.item?.pendingSteering === true) {
-      turn.items.push(record.item);
+    if (bridgedItem?.pendingSteering === true) {
+      turn.items.push(bridgedItem);
     } else {
       const hasFormalUserMessage = turn.items.some((item: any) => item?.type === "userMessage" && item?.pendingSteering !== true);
-      if (!hasFormalUserMessage && record.item?.type === "userMessage") {
-        turn.items.unshift(record.item);
+      if (!hasFormalUserMessage && bridgedItem?.type === "userMessage") {
+        turn.items.unshift(bridgedItem);
       } else {
         let insertAt = turn.items.length;
         while (insertAt > 0 && turn.items[insertAt - 1]?.pendingSteering === true) insertAt -= 1;
-        turn.items.splice(insertAt, 0, record.item);
+        turn.items.splice(insertAt, 0, bridgedItem);
       }
     }
   }

@@ -258,6 +258,8 @@ export interface WorkspaceRootAuxParams {
   /** 新建会话刚切入、首个 /api/read/thread 尚未返回期间的临时权限交接值，服务端回包后自动让权。 */
   readonly handoverPermissionMode?: string;
   readonly threadMeta?: Readonly<Record<string, unknown>> | null;
+  /** 仅需末轮 ID 计算指标指纹时优先传入字符串，避免整份 turns 数组滞留辅助 Hook 闭包上下文（OPT-052）。 */
+  readonly latestTurnId?: string | null;
   readonly threadTurns?: readonly Readonly<Record<string, unknown>>[] | null;
   readonly threadMissing?: boolean;
   readonly threadMissingChecking?: boolean;
@@ -2583,6 +2585,7 @@ export type SessionMetricsSyncInput = Pick<
   | "activeInstanceId"
   | "selectedThreadId"
   | "threadMeta"
+  | "latestTurnId"
   | "threadTurns"
   | "isRunning"
   | "nativeConnectionVersion"
@@ -2735,7 +2738,7 @@ export function createSessionMetricsController(options: SessionMetricsController
 
     const state = currentState;
     const active = input.isRunning === true;
-    const latestTurnId = latestTurnIdFromList(input.threadTurns);
+    const latestTurnId = typeof input.latestTurnId === "string" ? input.latestTurnId : latestTurnIdFromList(input.threadTurns);
     const fingerprint = JSON.stringify([latestTurnId || undefined, active]);
     const nowMs = now();
 
@@ -2834,7 +2837,7 @@ export function createSessionMetricsController(options: SessionMetricsController
         // 新轮次可能先只返回累计、空统计或回退水位过渡期的 totalIncomplete；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
         // 仅当同一轮次自身出现缺口（previous.turnId === value.turnId）时才用 totalIncomplete 撤掉先前总量，避免跨轮过渡冲空底栏。
         const sameTurnAsPrevious = !previous?.turnId || !value?.turnId || previous.turnId === value.turnId;
-        const currentTurnId = latestTurnIdFromList(lastInput?.threadTurns);
+        const currentTurnId = typeof lastInput?.latestTurnId === "string" ? lastInput.latestTurnId : latestTurnIdFromList(lastInput?.threadTurns);
         if (currentTurnId && previous?.turnId === currentTurnId && value?.turnId && value.turnId !== currentTurnId) return;
         // 空轮次占位不是撤销证据：同轮读空不能把上次已确认的速度、步数和累计一起写成空值。
         if (value && ((sameTurnAsPrevious && value.totalIncomplete) || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
@@ -2927,6 +2930,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
     activeInstanceId,
     selectedThreadId,
     threadMeta,
+    latestTurnId,
     threadTurns,
     transport,
     isRunning,
@@ -2947,6 +2951,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
     activeInstanceId,
     selectedThreadId,
     threadMeta,
+    latestTurnId,
     threadTurns,
     isRunning,
     tokenUsageVersion,
@@ -2997,6 +3002,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
     activeInstanceId,
     selectedThreadId,
     threadMeta,
+    latestTurnId,
     threadTurns,
     isRunning,
     tokenUsageVersion,
@@ -3874,7 +3880,6 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     threadFastMode,
     handoverPermissionMode,
     threadMeta,
-    threadTurns,
     threadMissing = false,
     threadMissingChecking = false,
     onReloadThread,

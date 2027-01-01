@@ -353,20 +353,26 @@ function invokeSync(fn) {
   }
 }
 
+function createPriorityPromoter(target, getSlotHandle) {
+  return {
+    promote(nextPriority) {
+      if (nextPriority < target.priority) {
+        target.priority = nextPriority;
+        getSlotHandle()?.promote?.(nextPriority);
+      }
+    },
+  };
+}
+
 export function runScheduledRequest({ priority, dedupeKey = null, signal = null, callerSignal = null, isSidePanel = false, run }) {
   if (signal?.aborted) return Promise.reject(abortError(signal.reason));
   const trackedSignals = [signal, callerSignal].filter((item, index, arr) => item && arr.indexOf(item) === index);
   if (!dedupeKey) {
     const slotHandle = { priority, promote: null };
-    const promoter = {
-      promote(nextPriority) {
-        if (nextPriority < slotHandle.priority) {
-          slotHandle.priority = nextPriority;
-          slotHandle.promote?.(nextPriority);
-        }
-      },
-    };
-    const clearSignalPromoters = registerSignalPromoters(trackedSignals, promoter);
+    const clearSignalPromoters = registerSignalPromoters(
+      trackedSignals,
+      createPriorityPromoter(slotHandle, () => slotHandle),
+    );
     return invokeSync(() =>
       run(signal, () =>
         acquireHttpSlot({
@@ -395,15 +401,10 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
     shared.priority = priority;
     shared.slotHandle?.promote?.(priority);
   }
-  const sharedPromoter = {
-    promote(nextPriority) {
-      if (nextPriority < shared.priority) {
-        shared.priority = nextPriority;
-        shared.slotHandle?.promote?.(nextPriority);
-      }
-    },
-  };
-  const clearSignalPromoters = registerSignalPromoters(trackedSignals, sharedPromoter);
+  const clearSignalPromoters = registerSignalPromoters(
+    trackedSignals,
+    createPriorityPromoter(shared, () => shared.slotHandle),
+  );
   let subscriber;
   const callerPromise = new Promise((resolve, reject) => {
     subscriber = { resolve, reject, signal, onAbort: null, clearPromoters: clearSignalPromoters, settled: false };
@@ -425,48 +426,41 @@ export function runScheduledRequest({ priority, dedupeKey = null, signal = null,
   if (created) {
     // 必须先完成首位订阅方与 abort 监听挂载，再同步启动 run()，确保同步取消/异常能正确回收。
     const target = shared;
-    target.promise = invokeSync(() =>
-      run(target.controller?.signal || null, () =>
-        acquireHttpSlot({
-          priority: target.priority,
-          signal: target.controller?.signal || null,
-          isSidePanel,
-          slotHandle: target.slotHandle,
-        }),
-      ),
-    );
+    const acquireSlot = () =>
+      acquireHttpSlot({
+        priority: target.priority,
+        signal: target.controller?.signal || null,
+        isSidePanel,
+        slotHandle: target.slotHandle,
+      });
+    // OPT-052：外层已按 dedupeKey 去重并隔离副本，透传标记跳过内层重复去重。
+    acquireSlot.ownsInFlightDedupe = true;
+    const settleShared = (ok, payload) => {
+      target.settled = true;
+      if (inFlightReads.get(dedupeKey) === target) inFlightReads.delete(dedupeKey);
+      const activeSubs = [...target.subscribers].filter(item => !item.settled);
+      target.subscribers.clear();
+      const needsIsolation = ok && activeSubs.length > 1;
+      for (let i = 0; i < activeSubs.length; i++) {
+        const item = activeSubs[i];
+        item.settled = true;
+        item.clearPromoters?.();
+        if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
+        if (ok) item.resolve(needsIsolation && i > 0 ? cloneReadPayload(payload) : payload);
+        else item.reject(payload);
+      }
+    };
+    target.promise = invokeSync(() => run(target.controller?.signal || null, acquireSlot));
     target.promise.then(
-      value => {
-        target.settled = true;
-        if (inFlightReads.get(dedupeKey) === target) inFlightReads.delete(dedupeKey);
-        const activeSubs = [...target.subscribers].filter(item => !item.settled);
-        target.subscribers.clear();
-        const needsIsolation = activeSubs.length > 1;
-        for (let i = 0; i < activeSubs.length; i++) {
-          const item = activeSubs[i];
-          item.settled = true;
-          item.clearPromoters?.();
-          if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
-          // 同步循环内在任一订阅方 microtask 执行前完成深拷贝，彻底阻断原地修改污染。
-          item.resolve(needsIsolation && i > 0 ? cloneReadPayload(value) : value);
-        }
-      },
-      error => {
-        target.settled = true;
-        if (inFlightReads.get(dedupeKey) === target) inFlightReads.delete(dedupeKey);
-        const activeSubs = [...target.subscribers].filter(item => !item.settled);
-        target.subscribers.clear();
-        for (const item of activeSubs) {
-          item.settled = true;
-          item.clearPromoters?.();
-          if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
-          item.reject(error);
-        }
-      },
+      value => settleShared(true, value),
+      error => settleShared(false, error),
     );
   }
   return callerPromise;
 }
+
+// OPT-052：静态标注本调度器接管同键在途去重与副本隔离。
+runScheduledRequest.ownsInFlightDedupe = true;
 
 export function resetRequestSchedulerForTests() {
   localWindowUnloading = false;

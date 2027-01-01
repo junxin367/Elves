@@ -3291,6 +3291,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     Boolean(selectedThreadId && (s.isThreadDeletionLocked(selectedThreadId, authState.deviceId) || s.isThreadDeleted(selectedThreadId, authState.deviceId))),
   );
   const threadSlice = useThreadStructure(selectedThreadId);
+  // 避免大对象 threadSlice 落入 WorkspaceRootApp 顶层 V8 共享函数 Context，被常驻 useCallback 永久钉死在堆内（OPT-052）。
+  const latestThreadSliceRef = useRef<typeof threadSlice>(threadSlice);
+  latestThreadSliceRef.current = threadSlice;
   const rawReceiptOwner = useReceiptStore(s => s.owners[OWNER]);
   const readerAuthEpoch = useReaderStore(s => s.authEpoch);
 
@@ -3621,7 +3624,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       resolveMainComposerInstanceState({
         creating,
         selectedThreadId,
-        thread: threadSlice?.thread ?? null,
+        thread: latestThreadSliceRef.current?.thread ?? null,
         selectedInstanceId,
         pendingCreatedThread: activeCreatedHandover,
         instances: sessionInstances,
@@ -4026,8 +4029,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         authReadOnly: authState.readOnly,
         creating,
         selectedThreadId,
-        thread: (threadSlice?.thread as Readonly<Record<string, unknown>> | null) ?? null,
-        externalWriter: threadSlice?.externalWriter === true,
+        thread: (latestThreadSliceRef.current?.thread as Readonly<Record<string, unknown>> | null) ?? null,
+        externalWriter: latestThreadSliceRef.current?.externalWriter === true,
         missingThread: mainThreadMissing,
         isProtocolThreadReadOnly: tid => isProtocolThreadReadOnly(tid) === true,
       }),
@@ -4079,8 +4082,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     // 因此交接权限直接从 currentCreatedHandover 透传，直至 threadMeta.permissionMode 真实到达或切离会话后再自动让权。
     handoverPermissionMode: currentCreatedHandover?.permissionMode,
     threadMeta: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
-    // 按 v0.1.3 基线还原（UIP-0167）：透传当前会话轮次记录供 useWorkspaceRootAux 推导工具耗时与压缩耗时（桌面与手机共用）。
-    threadTurns: creating ? undefined : (threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined),
+    // 按 v0.1.3 基线还原（UIP-0167）并收口堆持有（OPT-052）：仅向 useWorkspaceRootAux 传末轮 ID 字符串以计算会话指标指纹，避免整份 turns 滞留辅助 Hook 上下文。
+    latestTurnId: creating ? null : (threadSlice?.turns?.[threadSlice.turns.length - 1]?.id ?? null),
     threadMissing: mainThreadMissing,
     threadMissingChecking: mainThreadMissingChecking,
     // 按 6072e9be6 恢复（LP-0251）：旧位置 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:3827-3838
@@ -4513,7 +4516,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     if (creating || !selectedThreadId) return;
     if (loadingThreadId === selectedThreadId) return;
-    if (threadSlice?.thread?.id === selectedThreadId) {
+    if (latestThreadSliceRef.current?.thread?.id === selectedThreadId) {
       mainSessionRevealGate.markMainThreadSettled(selectedThreadId);
     }
   }, [creating, loadingThreadId, selectedThreadId, threadSlice?.thread?.id]);
@@ -4877,7 +4880,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             permissionsSaving: aux.permissionSaving,
             hasPendingReceipt: effectiveHasPendingReceipt,
             attachmentsLoading: attachmentsLoadingNow,
-            quotaLimited: (threadSlice?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
+            quotaLimited: (latestThreadSliceRef.current?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
             rememberedNewChat,
             loadCodexCreationDefaults: creating && activeBackend === "codex" && codexSessionDefaultsEnabled ? loadCodexCreationDefaults : undefined,
             isCreationContextCurrent: () => isSameComposerSendTarget(sentTarget, activeComposerTargetRef.current),
@@ -4982,7 +4985,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 阶段 2-3 & 2-1：侧栏投影交由 ConnectedWorkspaceSidebar 独立订阅执行，根组件只维护必要回调。
   const projectSessionSidebar = useCallback(
     (raw: SidebarState | null) => {
-      const merged = mergePendingCreatedSidebarData(projectSidebarData(raw), currentCreatedHandover, !threadSlice?.thread || isRunning);
+      const merged = mergePendingCreatedSidebarData(projectSidebarData(raw), currentCreatedHandover, !latestThreadSliceRef.current?.thread || isRunning);
       return { groups: merged.groups, recentThreads: merged.recent, pinnedThreads: merged.pinned };
     },
     [currentCreatedHandover, isRunning, threadSlice?.thread],
@@ -4990,7 +4993,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 按 v0.1.3 基线还原（UIP-0106 / shell.js:561, selection.js:97, selection-state.js:21-30）：点击「＋ 新建会话」默认继承当前选中会话所属且仍存在的项目（桌面与手机抽屉共用）。
   const resolveSelectedThreadProjectId = useCallback((): string | null => {
     if (creating || !selectedThreadId) return null;
-    const directProjectId = readNonEmptyString((threadSlice?.thread as Record<string, unknown> | undefined)?.projectId);
+    const directProjectId = readNonEmptyString((latestThreadSliceRef.current?.thread as Record<string, unknown> | undefined)?.projectId);
     const liveData = readLiveProjectedSidebarData();
     const summaryProjectId =
       selectedSidebarSummary?.projectId ?? [...liveData.recent, ...liveData.pinned].find(item => item.id === selectedThreadId)?.projectId;
@@ -5061,7 +5064,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         creating,
         selectedThreadId,
         threadRec,
-        liveQueueMessages: (threadSlice?.queue.messages ?? []) as readonly Record<string, unknown>[],
+        liveQueueMessages: (latestThreadSliceRef.current?.queue.messages ?? []) as readonly Record<string, unknown>[],
         hasLiveThread: Boolean(threadRec && threadRec.id === selectedThreadId),
       }),
     [creating, displayCacheRevision, selectedThreadId, threadRec, threadSlice?.queue.messages],
@@ -5087,7 +5090,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       },
       isOnline: tid => (tid === selectedThreadId ? activeConnected : transportConnected),
       // 按 6072e9be6 恢复（LP-0175 C2-0450）：目标控制需同时识别全局只读、线程只读与外部占用态。
-      isReadOnly: tid => authState.readOnly || isProtocolThreadReadOnly(tid) === true || (tid === selectedThreadId && threadSlice?.externalWriter === true),
+      // 必须按目标 tid 读取 liveStore，避免异步确认弹窗期间切会话时错读 latestThreadSliceRef.current（OPT-052 回归修补）。
+      isReadOnly: tid => authState.readOnly || isProtocolThreadReadOnly(tid) === true || getThreadLiveState().byThreadId[tid]?.externalWriter === true,
       applyGoalUpdate: (tid, updatedGoal) => {
         getThreadLiveState().ingestThreadMeta(tid, { goal: updatedGoal, updatedAt: Date.now() });
       },
@@ -5326,8 +5330,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     () =>
       resolveThreadCompactionControlState({
         capabilities: authState.capabilities,
-        thread: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
-        compaction: (threadSlice?.compaction as Record<string, unknown> | undefined) ?? null,
+        thread: (latestThreadSliceRef.current?.thread as Record<string, unknown> | undefined) ?? null,
+        compaction: (latestThreadSliceRef.current?.compaction as Record<string, unknown> | undefined) ?? null,
         activeBackend,
         instanceId: activeInstanceId,
         creating,
@@ -5391,12 +5395,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   if (!transcriptProjectionCacheRef.current) {
     transcriptProjectionCacheRef.current = createTranscriptProjectionCache();
   }
+  useEffect(
+    () => () => {
+      transcriptProjectionCacheRef.current?.dispose();
+    },
+    [],
+  );
   // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）：透传 threadId、运行态与 Antigravity 被动唤醒起点，驱动整轮耗时、活动组归并与子智能体目标校验（桌面与手机共用）。
   // 按 6072e9be6 恢复（LP-0004 / LP-0583 / LP-0230 / LP-0237 / LP-0065）：同步透传 cwd（相对路径）、codexTurnRetry 重试门控、canForkOrRewind/AGY 分支门控，并将已确认引导正文合并进投影防历史空档消失。
   const transcriptItems = useMemo(() => {
     const projectOpts = {
       backend: activeBackend,
-      sessionPlan: threadSlice?.sessionPlan,
+      sessionPlan: latestThreadSliceRef.current?.sessionPlan,
       cwd: transcriptThreadCwd,
       threadId: creating ? null : selectedThreadId,
       threadRunning: isRunning || awaitingAcceptedTurnStart,
@@ -5435,7 +5445,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         editingQueued: aux.editingQueued,
       },
     };
-    const isDetachedWindow = threadSlice?.windowMode === "detached";
+    const isDetachedWindow = latestThreadSliceRef.current?.windowMode === "detached";
     const confirmed = !creating && selectedThreadId && !isDetachedWindow ? receiptOwner?.confirmedMessages : undefined;
     // 按 6072e9be6 恢复（LP-0618 / LP-0619）：按当前会话能力动态计算压缩期间不可排队原因，并透传模型目录供 modelChanged/modelRerouted 映射 displayName。
     const memoThreadCaps =
@@ -5457,13 +5467,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       authEpoch: authState.authEpoch,
       threadId: creating ? null : selectedThreadId,
       creating,
-      turns: threadSlice?.turns,
+      turns: latestThreadSliceRef.current?.turns,
       projectOptions: {
         ...projectOpts,
         cwd: transcriptThreadCwd,
         confirmedMessages: confirmed,
-        knownTurnIds: threadSlice?.order ?? undefined,
-        hasOlder: threadSlice?.hasOlder === true,
+        knownTurnIds: latestThreadSliceRef.current?.order ?? undefined,
+        hasOlder: latestThreadSliceRef.current?.hasOlder === true,
         models: modelState.list,
         compactionQueueSendReason: resolvedCompactionQueueReason,
       },
@@ -5512,6 +5522,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     threadSlice?.windowMode,
     transcriptThreadCwd,
   ]);
+  // 避免投影结果数组 transcriptItems 落入 WorkspaceRootApp 顶层 V8 共享函数 Context，被常驻 useCallback 永久钉死在堆内（OPT-052）。
+  const latestTranscriptItemsRef = useRef<typeof transcriptItems>(transcriptItems);
+  latestTranscriptItemsRef.current = transcriptItems;
   const retiredThreadIdsRef = useRef<Set<string>>(new Set());
   const emitThreadScopedNotice = useCallback(
     (targetThreadId: string | null | undefined, message: string, isError = true, error?: unknown) => {
@@ -5598,8 +5611,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const choiceEffort = modelState.manualEffort;
     const choice = resolveCompactionModelChoice({
       backend: activeBackend,
-      threadModel: threadSlice?.thread?.model,
-      threadReasoningEffort: threadSlice?.thread?.reasoningEffort,
+      threadModel: latestThreadSliceRef.current?.thread?.model,
+      threadReasoningEffort: latestThreadSliceRef.current?.thread?.reasoningEffort,
       selectedModel: choiceModel,
       selectedEffort: choiceEffort,
       models: modelState.list,
@@ -5666,7 +5679,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         creating,
         selectedThreadId,
         thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
-        externalWriter: threadSlice?.externalWriter === true,
+        externalWriter: latestThreadSliceRef.current?.externalWriter === true,
         missingThread: mainThreadMissing,
         isProtocolThreadReadOnly: tid => isProtocolThreadReadOnly(tid) === true,
       }),
@@ -5710,17 +5723,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       scope: authScopeKey,
       threadId: creating ? null : selectedThreadId,
       creating,
-      threadLoaded: Boolean(creating || (selectedThreadId && threadSlice?.thread?.id === selectedThreadId)),
+      threadLoaded: Boolean(creating || (selectedThreadId && latestThreadSliceRef.current?.thread?.id === selectedThreadId)),
       connected: activeConnected,
       readOnly: mainThreadReadOnly,
       deleting: selectedThreadDeleting,
       pendingReceipt: mainTargetPending ?? null,
-      compactionState: (threadSlice?.thread?.compaction as { readonly state?: string; readonly nativeConfirmed?: boolean } | null | undefined) ?? null,
+      compactionState:
+        (latestThreadSliceRef.current?.thread?.compaction as { readonly state?: string; readonly nativeConfirmed?: boolean } | null | undefined) ?? null,
       compactionSendReason: !creating && selectedThreadId ? String(compactionQueueSendReason(selectedThreadId) || "") : "",
       backend: activeBackend,
       active: isRunning,
       modelsLoaded: modelState.list.length > 0,
-      threadModelKnown: Boolean(threadSlice?.thread?.model),
+      threadModelKnown: Boolean(latestThreadSliceRef.current?.thread?.model),
       draftText: liveDraft.text,
       attachmentCount: liveDraft.attachments.length,
     });
@@ -6055,7 +6069,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
     const activePending = mainTargetPending;
     const hasInFlightEditPending = Boolean(activePending && activePending.action === "editMessage" && activePending.threadId === inlineOp.editThreadId);
-    const historyInitialized = Boolean(threadSlice && loadingThreadId !== selectedThreadId);
+    const historyInitialized = Boolean(latestThreadSliceRef.current && loadingThreadId !== selectedThreadId);
     if (
       shouldAbortMissingInlineEdit({
         editingMessageId: inlineOp.editId,
@@ -6065,8 +6079,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         editBusy: inlineOp.editBusy,
         hasInFlightEditPending,
         historyInitialized,
-        fullTurns: threadSlice?.turns ?? [],
-        transcriptItems,
+        fullTurns: latestThreadSliceRef.current?.turns ?? [],
+        transcriptItems: latestTranscriptItemsRef.current,
       })
     ) {
       void abortIdleInlineEdit(inlineOp.editThreadId, "正在编辑的历史消息已不在当前记录中");
@@ -6127,7 +6141,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const activeThreadMeta = useMemo(() => {
     if (creating || !selectedThreadId) return null;
-    return threadSlice?.thread ?? selectedSidebarSummary ?? null;
+    return latestThreadSliceRef.current?.thread ?? selectedSidebarSummary ?? null;
   }, [creating, selectedSidebarSummary, selectedThreadId, threadSlice?.thread]);
 
   const fallbackThreadMeta = useMemo(() => {
@@ -6160,7 +6174,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return resolveSelectionHeaderText({
       creating,
       selectedThreadId,
-      thread: (threadSlice?.thread as unknown as Readonly<Record<string, unknown>> | undefined) ?? null,
+      thread: (latestThreadSliceRef.current?.thread as unknown as Readonly<Record<string, unknown>> | undefined) ?? null,
       summary: (selectedSidebarSummary as unknown as Readonly<Record<string, unknown>> | undefined) ?? null,
       activeInstanceId,
       instances: sessionInstances,
@@ -6800,7 +6814,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }
       const toReaderSubagentStatus = (status: string, running?: boolean): "active" | "completed" | "unknown" =>
         running || status === "active" ? "active" : status === "unknown" ? "unknown" : "completed";
-      for (const item of transcriptItems) {
+      for (const item of latestTranscriptItemsRef.current) {
         if (item.subagent?.subagentId === targetId) {
           openSubagentTab({ id: targetId, name: item.subagent.name, status: toReaderSubagentStatus(item.subagent.status, item.subagent.running) });
           return;
@@ -7698,7 +7712,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         sideThreadsEnabled: mainSideThreadsEnabled,
         createSidePending,
         onCreateSideThread: () => void handleCreateSideThread(),
-        turns: threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined,
+        turns: latestThreadSliceRef.current?.turns as readonly Readonly<Record<string, unknown>>[] | undefined,
         stopComputerUse: () => (selectedThreadId ? stopMainThreadGeneration(selectedThreadId) : undefined),
         isQueueDragging: () => Boolean(queueDrag?.active),
         finishQueueDrag: () => {
@@ -9176,8 +9190,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 messageEditModelSettingsSupported: editingCapabilities.messageEditModelSettings === true,
                 selectedModelId: modelState.selectedId,
                 reasoningEffort: modelState.effort,
-                threadModelId: threadSlice?.thread?.model ?? null,
-                threadReasoningEffort: threadSlice?.thread?.reasoningEffort ?? null,
+                threadModelId: latestThreadSliceRef.current?.thread?.model ?? null,
+                threadReasoningEffort: latestThreadSliceRef.current?.thread?.reasoningEffort ?? null,
               },
               historyHead: inlineOpRef.current.editHistoryHead,
               submitMessageEdit: payload => {
@@ -9306,13 +9320,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onHydrateToolOutput: (itemId: string) => {
             if (!selectedThreadId) return;
             const tid = selectedThreadId;
-            const direct = transcriptItems.find(it => it.id === itemId);
+            const currentItems = latestTranscriptItemsRef.current;
+            const direct = currentItems.find(it => it.id === itemId);
             if (direct?.toolCall?.deferredBlobId) {
               return conversation
                 .hydrateToolOutput(tid, { blobId: direct.toolCall.deferredBlobId, itemId, turnId: direct.turnId ?? undefined })
                 .then(() => undefined);
             }
-            for (const it of transcriptItems) {
+            for (const it of currentItems) {
               const stepFromList = it.activitySteps?.find(s => s.id === itemId && s.deferredBlobId);
               if (stepFromList?.deferredBlobId) {
                 return conversation

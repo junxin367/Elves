@@ -12,6 +12,7 @@ import {
   type MarkdownRenderOptions,
   type MarkdownRendererInstance,
   createMarkdownRenderer,
+  getSharedDefaultMarkdownRenderer,
 } from "./markdownRenderer";
 
 // 格式增强不属于登录和会话请求的启动依赖；未就绪时只显示安全的纯文本。
@@ -23,8 +24,10 @@ let status: "deferred" | "loading" | "ready" | "failed" = "deferred";
 let attempt = 0;
 
 function ensureSyncRenderer(deps?: CreateMarkdownRendererDeps): MarkdownRendererInstance {
-  if (!renderer) {
-    renderer = createMarkdownRenderer(deps);
+  if (deps) return createMarkdownRenderer(deps);
+  const shared = getSharedDefaultMarkdownRenderer();
+  if (renderer !== shared) {
+    renderer = shared;
     status = "ready";
   }
   return renderer;
@@ -57,7 +60,7 @@ function loadRenderer({ retry = false }: { retry?: boolean } = {}): Promise<Mark
   // npm 精确版本 marked@18.1.1 与 dompurify@3.4.17 已随模块图直接就绪，保持原异步预热契约与事件派发。
   loading = Promise.resolve()
     .then(() => {
-      renderer = createMarkdownRenderer();
+      renderer = getSharedDefaultMarkdownRenderer();
       status = "ready";
       updateFallbackStatus();
       if (typeof window !== "undefined" && typeof Event === "function") {

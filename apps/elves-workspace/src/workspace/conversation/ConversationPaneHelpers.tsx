@@ -3,6 +3,7 @@ import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useR
 import type { CopyImageResult } from "../../engines/markdown";
 import { useImageContextMenu } from "../media";
 import { InstanceBackendIcon } from "../shell/ShellIcons";
+import type { ConversationPaneProps } from "./conversationPaneTypes";
 import { type PromptEditorApprovalElement, blurPromptForApproval, isUserInitiatedCompactFocus } from "./ComposerBanners";
 import {
   APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
@@ -544,4 +545,28 @@ export function useConversationDockController({
     onSubmittedCleared: restoreComposerFocusToCard,
     onHidden: restoreComposerFocusToCard,
   };
+}
+
+// 停靠区、目标控制、滚动与跳转 Hook 均不消费正文 items，传空数组避免长生命周期回调经 props 共享 Context 钉死已淘汰会话正文（OPT-052）。
+const EMPTY_DOCK_TRANSCRIPT_ITEMS: ConversationPaneProps["items"] = [];
+
+export function usePanePropsWithoutItems<P extends { readonly items: ConversationPaneProps["items"] }>(props: P): P {
+  return useMemo(() => ({ ...props, items: EMPTY_DOCK_TRANSCRIPT_ITEMS }), [props]);
+}
+
+export function usePaneEffectiveStageProps<P extends { readonly items: ConversationPaneProps["items"] }>(
+  props: P,
+  propsWithoutItems: P,
+  onAutoFollowChange: (nextAutoFollow: boolean) => void,
+  onExpandComposerAtBottom: () => void,
+) {
+  const effectiveStageProps = useMemo<P>(
+    () => ({ ...props, onAutoFollowChange, onExpandComposerAtBottom }),
+    [onAutoFollowChange, onExpandComposerAtBottom, props],
+  );
+  const effectiveDockStageProps = useMemo<P>(
+    () => ({ ...propsWithoutItems, onAutoFollowChange, onExpandComposerAtBottom }),
+    [onAutoFollowChange, onExpandComposerAtBottom, propsWithoutItems],
+  );
+  return { effectiveStageProps, effectiveDockStageProps };
 }

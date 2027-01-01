@@ -912,32 +912,62 @@ function clearPersistedPriorityStatusOrder(scope?: any, storage: any = undefined
   } catch {}
 }
 
+// 侧栏协议镜像引用守卫（OPT-052 / 阶段 3.9-6）：初始化非空时同步镜像一次，后续仅当 sidebar 引用真实变化才执行浅克隆并写回协议层，
+// 避免切会话、连接态等无关 sessionStore 变更触发全量侧栏列表克隆；置空为 null 时释放旧引用且不覆写协议镜像。
+export function attachSidebarProtocolMirror<TSidebar>(
+  sessionStore: {
+    readonly getState: () => { readonly sidebar: TSidebar | null };
+    readonly subscribe: (listener: (state: { readonly sidebar: TSidebar | null }) => void) => () => void;
+  },
+  setMirror: (mirrored: Record<string, unknown>) => void,
+  mirrorFn: (sidebar: TSidebar) => Record<string, unknown>,
+): () => void {
+  let lastMirroredSidebar = sessionStore.getState().sidebar;
+  if (lastMirroredSidebar) setMirror(mirrorFn(lastMirroredSidebar));
+  return sessionStore.subscribe(state => {
+    if (!state.sidebar) {
+      lastMirroredSidebar = null;
+      return;
+    }
+    if (state.sidebar !== lastMirroredSidebar) {
+      lastMirroredSidebar = state.sidebar;
+      setMirror(mirrorFn(state.sidebar));
+    }
+  });
+}
+
 // 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
-// 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。（LP-0017 按 6072e9be6 恢复）
-export function installSidebarPrioritySortSync(options: { readonly sidebarStore?: any } = {}): () => void {
-  if (typeof window?.addEventListener !== "function") return () => {};
+// 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage。（LP-0017 / LP-0224，OPT-052 单一监听入口）
+export function installSidebarPrioritySortSync(options: { readonly sidebarStore?: any; readonly win?: any; readonly doc?: any } = {}): () => void {
+  const targetWin: any = options.win !== undefined ? options.win : typeof window !== "undefined" ? window : null;
+  if (!targetWin || typeof targetWin.addEventListener !== "function") return () => {};
   const onStorage = (event: any) => {
     const storeState = options.sidebarStore?.getState?.();
-    const scope: any = privateInputScope(session) || storeState?.scope || null;
+    const scope: any = storeState?.scope || privateInputScope(session) || null;
     const key: any = recentPriorityOrderStorageKey(scope);
-    if (!key || (event.key !== null && event.key !== key)) return;
-    priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
-    if (event.newValue === null) {
-      clearPriorityDemotionState(null);
+    const eventKey = event?.key ?? null;
+    if (!key || (eventKey !== null && eventKey !== key)) return;
+    const doc: any = options.doc !== undefined ? options.doc : typeof document !== "undefined" ? document : null;
+    const docRoot = doc?.documentElement;
+    const pageHiddenAttr = typeof docRoot?.getAttribute === "function" ? docRoot.getAttribute("data-page-hidden") : docRoot?.dataset?.pageHidden;
+    const documentHidden = doc?.hidden === true || pageHiddenAttr === "true";
+    const isClearEvent = typeof event?.newValue !== "string";
+    let storeAction: string | undefined;
+    if (typeof storeState?.handlePriorityOrderStorageEvent === "function") {
+      storeAction = storeState.handlePriorityOrderStorageEvent(event, { documentHidden });
+    } else if (isClearEvent) {
       storeState?.resetPriorityStatusOrder?.(false);
     }
-    const isStatusSort = sidebarFilters.prioritySort === "status" || storeState?.prioritySort === "status";
-    if ((typeof document !== "undefined" && document.hidden) || !isStatusSort || event.newValue === null) return;
-    if (options.sidebarStore && typeof options.sidebarStore.setState === "function") {
-      const parsed = parsePersistedPriorityStatusOrder(event.newValue);
-      if (parsed) {
-        options.sidebarStore.setState((s: any) => ({
-          priorityStatusOrder: { order: parsed.order, pending: Object.fromEntries(parsed.pending) },
-          revision: (Number(s?.revision) || 0) + 1,
-        }));
-      }
+    if (storeAction === "deferred") return;
+    priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
+    if (isClearEvent) clearPriorityDemotionState(null);
+    // sidebarStore 已完成只读投影或清空并递增 revision（或明确忽略同 scope 事件）时直接收口，
+    // 禁止再调 renderSidebar() 触发 useWorkspaceRuntime.ts:3097 的二次 sidebarStore.setState。（OPT-052 / Neon #1）
+    if (storeAction === "projected" || storeAction === "cleared" || (storeAction === "ignored" && Boolean(storeState?.scope))) {
+      return;
     }
-    if (!$("#sidebar-content")) return;
+    const isStatusSort = sidebarFilters.prioritySort === "status" || storeState?.prioritySort === "status";
+    if (documentHidden || !isStatusSort || isClearEvent || !$("#sidebar-content")) return;
     priorityStatusStorageProjectionOnly = true;
     try {
       renderSidebar();
@@ -945,8 +975,8 @@ export function installSidebarPrioritySortSync(options: { readonly sidebarStore?
       priorityStatusStorageProjectionOnly = false;
     }
   };
-  window.addEventListener("storage", onStorage);
-  return () => window.removeEventListener("storage", onStorage);
+  targetWin.addEventListener("storage", onStorage);
+  return () => targetWin.removeEventListener("storage", onStorage);
 }
 
 // 用户要求优先事项“状态优先”按会话状态优先排序，未读会话与正在处理排队消息的会话同样属于待处理状态会话；

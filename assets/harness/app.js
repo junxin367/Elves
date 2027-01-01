@@ -116,18 +116,21 @@ function subscribeWorkspaceEvents(listener, bindStream) {
 // 按 6072e9be6 恢复（LP-0075）：旧位置 assets/harness/features/api.js:175-245
 // 完整透传 buildError/onChannelFailure 与 dedupeKey/callerSignal，保证单通道 WS 504 语义、次通道隔离及后台 P3 升格复用。
 export function createHostTransportDeps() {
+  // 标注宿主调度器已接管按 dedupeKey 的在途去重，使 runtimeTransport 静态快路径直接跳过内层重复 inFlightDedupe（OPT-052）。
+  const scheduleRequest = ({ path, priority, dedupeKey, signal, callerSignal, isSidePanel, run }) =>
+    runScheduledRequest({
+      priority: classifyApiPriority(path, { resourcePriority: priority }),
+      dedupeKey,
+      signal,
+      callerSignal,
+      isSidePanel,
+      run,
+    });
+  scheduleRequest.ownsInFlightDedupe = runScheduledRequest.ownsInFlightDedupe === true;
   return {
     readOverWs: ({ action, payload, signal, buildError, onChannelFailure }) =>
       readJsonOverWsOrFallback({ action, payload, signal, buildError, onChannelFailure }),
-    scheduleRequest: ({ path, priority, dedupeKey, signal, callerSignal, isSidePanel, run }) =>
-      runScheduledRequest({
-        priority: classifyApiPriority(path, { resourcePriority: priority }),
-        dedupeKey,
-        signal,
-        callerSignal,
-        isSidePanel,
-        run,
-      }),
+    scheduleRequest,
   };
 }
 

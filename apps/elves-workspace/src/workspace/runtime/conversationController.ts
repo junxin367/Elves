@@ -133,6 +133,8 @@ const COMPACTION_STORAGE_KEY = "elves-compact-pending";
 // 与 workspaceViewProjectors.ts::EDITED_FILE_DIFF_LIMIT 同口径（1 MiB）：仅在统计预算内自动水合被 session-store 拆离的 fileChange diff 存根。
 const DEFERRED_FILE_CHANGE_DIFF_BUDGET = 1_048_576;
 const DEFERRED_FILE_CHANGE_HYDRATE_CONCURRENCY = 6;
+export const MAX_HYDRATED_BLOB_ENTRIES = 64;
+export const MAX_HYDRATED_BLOB_BYTES = 8 * 1024 * 1024;
 const CHANGE_DEFERRED_FIELDS = ["diff", "patch", "content"] as const;
 // 按 6072e9be6 恢复（LP-0410）：与 assets/harness/core/object-capabilities.js:1760 及 blob_codec.rs 对齐的白名单，
 // 严禁包含 result，防止误吞 mcpToolCall / dynamicToolCall 等常规业务 JSON 对象。
@@ -727,8 +729,8 @@ export function resolvePreservedEarlierLiveTurns(input: ResolvePreservedEarlierL
 function applyHydratedBlobsToTurns(
   turns: readonly ThreadTurnRecord[],
   resolved: ReadonlyMap<string, string>,
-): { readonly turns: ThreadTurnRecord[]; readonly mutatedTurns: ThreadTurnRecord[] } {
-  if (resolved.size === 0 || turns.length === 0) return { turns: [...turns], mutatedTurns: [] };
+): { readonly turns: readonly ThreadTurnRecord[]; readonly mutatedTurns: ThreadTurnRecord[] } {
+  if (resolved.size === 0 || turns.length === 0) return { turns, mutatedTurns: [] };
   const mutatedTurns: ThreadTurnRecord[] = [];
   const nextTurns = turns.map(turn => {
     let turnMutated = false;
@@ -742,7 +744,7 @@ function applyHydratedBlobsToTurns(
     mutatedTurns.push(nextTurn);
     return nextTurn;
   });
-  return { turns: nextTurns, mutatedTurns };
+  return { turns: mutatedTurns.length > 0 ? nextTurns : turns, mutatedTurns };
 }
 
 // 按 v0.1.3 基线还原（UIP-0130 / UIP-0512）：session-store 将超过 4096B 的 fileChange.changes[*].diff 拆离为 deferOutput 存根，
@@ -1592,6 +1594,8 @@ class ConversationControllerRuntime {
   private readonly inFlightHydrates = new Map<string, InFlightHydrateRecord>();
   private readonly inFlightBlobPromises = new Map<string, Promise<string>>();
   private readonly hydratedBlobs = new Map<string, string>();
+  private hydratedBlobsBytes = 0;
+  private unsubscribeThreadEviction: (() => void) | null = null;
   private readonly inFlightMarkReads = new Map<string, Promise<{ readonly reported: boolean; readonly suppressed: boolean }>>();
   private readonly compactions = new Map<string, CompactionRecord>();
   private readonly pendingCompactionStartTimers = new Map<string, unknown>();
@@ -1662,6 +1666,15 @@ class ConversationControllerRuntime {
       ephemeral: typeof options.ephemeral === "boolean" ? options.ephemeral : this.paneKind === "side" ? null : false,
     });
     activeConversationControllers.add(this);
+    this.unsubscribeThreadEviction = this.deps.liveStore.getState().subscribeThreadEviction(evicted => {
+      if (evicted === "all") {
+        this.clearHydratedBlobs();
+        return;
+      }
+      for (const tid of evicted) {
+        this.evictHydratedBlobsForThread(tid);
+      }
+    });
     if (options.initialThreadId) {
       this.syncSessionLease(options.initialThreadId);
     }
@@ -1680,21 +1693,27 @@ class ConversationControllerRuntime {
     ) {
       return;
     }
-    if (this.leasedThreadId && this.leasedThreadId !== target) {
-      this.deps.liveStore.getState().releaseSessionLease(this.leasedThreadId, this.paneIdentity.paneId);
+    const prevLeased = this.leasedThreadId;
+    const live = this.deps.liveStore.getState();
+    this.leasedThreadId = target;
+    // 先为目标会话续租并刷新 LRU，再释放旧会话租约并按 liveThreadCacheLimit 驱动超限空闲会话淘汰，
+    // 防止切回池内最旧会话时先释放旧租约误把目标会话提前驱逐（OPT-052）。
+    if (target && prevLeased !== target) {
+      live.acquireSessionLease(target, this.paneIdentity.paneId);
+      live.touchThread(target);
     }
-    if (this.protocolLease && (this.protocolLease.threadId !== target || this.protocolLease.scope !== nextScope)) {
+    if (target && nextScope && (!this.protocolLease || this.protocolLease.threadId !== target || this.protocolLease.scope !== nextScope)) {
+      if (this.protocolLease) {
+        releaseProtocolSessionLease(this.protocolLease.scope, this.protocolLease.threadId, this.paneIdentity.paneId);
+      }
+      acquireProtocolSessionLease(nextScope, target, this.paneIdentity.paneId);
+      this.protocolLease = { scope: nextScope, threadId: target };
+    } else if ((!target || !nextScope) && this.protocolLease) {
       releaseProtocolSessionLease(this.protocolLease.scope, this.protocolLease.threadId, this.paneIdentity.paneId);
       this.protocolLease = null;
     }
-    const prevLeased = this.leasedThreadId;
-    this.leasedThreadId = target;
-    if (target && prevLeased !== target) {
-      this.deps.liveStore.getState().acquireSessionLease(target, this.paneIdentity.paneId);
-    }
-    if (target && nextScope && !this.protocolLease) {
-      acquireProtocolSessionLease(nextScope, target, this.paneIdentity.paneId);
-      this.protocolLease = { scope: nextScope, threadId: target };
+    if (prevLeased && prevLeased !== target) {
+      live.releaseSessionLease(prevLeased, this.paneIdentity.paneId, { maxCached: this.liveThreadLimitFn() });
     }
   }
 
@@ -1832,11 +1851,7 @@ class ConversationControllerRuntime {
       }
     } else {
       this.pendingRenderDirtyThreads.clear();
-      for (const rec of new Set(this.inFlightHydrates.values())) {
-        activeHydrationTaskRegistry.delete(rec);
-      }
-      this.inFlightHydrates.clear();
-      this.inFlightBlobPromises.clear();
+      this.clearHydrationState();
     }
     this.lifecycleState = {
       ...this.lifecycleState,
@@ -1994,18 +2009,21 @@ class ConversationControllerRuntime {
     return { bindingEpoch: this.paneIdentity.bindingEpoch, bindingToken: this.bindingToken };
   };
 
-  resetForAuthChange = (): void => {
-    this.abortDisplayReads("授权已变更");
-    for (const entry of this.pendingTranscriptPersists.values()) {
-      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
-    }
-    this.pendingTranscriptPersists.clear();
+  private clearHydrationState(): void {
     for (const rec of new Set(this.inFlightHydrates.values())) {
       activeHydrationTaskRegistry.delete(rec);
     }
     this.inFlightHydrates.clear();
     this.inFlightBlobPromises.clear();
-    this.hydratedBlobs.clear();
+    this.clearHydratedBlobs();
+  }
+
+  private clearSharedTransientState(): void {
+    for (const entry of this.pendingTranscriptPersists.values()) {
+      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
+    }
+    this.pendingTranscriptPersists.clear();
+    this.clearHydrationState();
     this.inFlightMarkReads.clear();
     for (const [id, entry] of this.activeReadSuppressionTokens.entries()) {
       this.sidebarStore.getState().cancelReadRefreshSuppression(id, entry.storeToken);
@@ -2013,6 +2031,19 @@ class ConversationControllerRuntime {
     }
     this.activeReadSuppressionTokens.clear();
     this.mediaReadListeners.clear();
+    for (const map of [this.pendingCompactionStartTimers, this.pendingRevertReloadTimers, this.gapResyncTimers]) {
+      for (const timer of map.values()) this.clearTimerFn(timer);
+      map.clear();
+    }
+    this.gapResyncAt.clear();
+    this.pendingDeltaGapResyncThreads.clear();
+    this.pendingRenderDirtyThreads.clear();
+    this.inFlightCompactionStops.clear();
+  }
+
+  resetForAuthChange = (): void => {
+    this.abortDisplayReads("授权已变更");
+    this.clearSharedTransientState();
     // 按 6072e9be6 恢复（LP-0071）：授权变更清空压缩状态时同步复位 liveStore 残留压缩态，防止回退读取旧授权 pending。
     const nowMs = this.deps.now();
     for (const tid of this.compactions.keys()) {
@@ -2034,22 +2065,6 @@ class ConversationControllerRuntime {
       }
     }
     this.compactions.clear();
-    for (const timer of this.pendingCompactionStartTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.pendingCompactionStartTimers.clear();
-    for (const timer of this.pendingRevertReloadTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.pendingRevertReloadTimers.clear();
-    for (const timer of this.gapResyncTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.gapResyncTimers.clear();
-    this.gapResyncAt.clear();
-    this.pendingDeltaGapResyncThreads.clear();
-    this.pendingRenderDirtyThreads.clear();
-    this.inFlightCompactionStops.clear();
     // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/transcript.js:57
     resetNotifiedPassiveState();
     try {
@@ -2113,6 +2128,7 @@ class ConversationControllerRuntime {
       if (queuedPersist.timer !== null && queuedPersist.timer !== undefined) this.clearTimerFn(queuedPersist.timer);
       this.pendingTranscriptPersists.delete(pendingKey);
     }
+    this.evictHydratedBlobsForThread(target);
     return count;
   };
 
@@ -2357,11 +2373,65 @@ class ConversationControllerRuntime {
     }
   }
 
+  private getHydratedBlob(cacheKey: string): string | undefined {
+    const value = this.hydratedBlobs.get(cacheKey);
+    if (value === undefined) return undefined;
+    this.hydratedBlobs.delete(cacheKey);
+    this.hydratedBlobs.set(cacheKey, value);
+    return value;
+  }
+
+  private setHydratedBlob(cacheKey: string, content: string): void {
+    const existing = this.hydratedBlobs.get(cacheKey);
+    if (existing !== undefined) {
+      this.hydratedBlobs.delete(cacheKey);
+      this.hydratedBlobsBytes = Math.max(0, this.hydratedBlobsBytes - existing.length * 2);
+    }
+    const nextBytes = content.length * 2;
+    if (nextBytes > MAX_HYDRATED_BLOB_BYTES) return;
+    this.hydratedBlobs.set(cacheKey, content);
+    this.hydratedBlobsBytes += nextBytes;
+    while (this.hydratedBlobs.size > MAX_HYDRATED_BLOB_ENTRIES || this.hydratedBlobsBytes > MAX_HYDRATED_BLOB_BYTES) {
+      const oldest = this.hydratedBlobs.entries().next().value as [string, string] | undefined;
+      if (!oldest) break;
+      const [oldestKey, oldestContent] = oldest;
+      this.hydratedBlobs.delete(oldestKey);
+      this.hydratedBlobsBytes = Math.max(0, this.hydratedBlobsBytes - oldestContent.length * 2);
+    }
+  }
+
+  private clearHydratedBlobs(): void {
+    this.hydratedBlobs.clear();
+    this.hydratedBlobsBytes = 0;
+  }
+
+  evictHydratedBlobsForThread = (threadId: string): number => {
+    const target = typeof threadId === "string" ? threadId.trim() : "";
+    if (!target) return 0;
+    const prefix = `${target}\0`;
+    let removed = 0;
+    for (const [key, content] of [...this.hydratedBlobs.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      this.hydratedBlobs.delete(key);
+      this.hydratedBlobsBytes = Math.max(0, this.hydratedBlobsBytes - content.length * 2);
+      removed += 1;
+    }
+    return removed;
+  };
+
   private getThreadHydratedBlobMap(threadId: string): Map<string, string> {
     const prefix = `${threadId}\0`;
     const map = new Map<string, string>();
+    const touched: Array<[string, string]> = [];
     for (const [key, content] of this.hydratedBlobs) {
-      if (key.startsWith(prefix)) map.set(key.slice(prefix.length), content);
+      if (key.startsWith(prefix)) {
+        map.set(key.slice(prefix.length), content);
+        touched.push([key, content]);
+      }
+    }
+    for (const [key, content] of touched) {
+      this.hydratedBlobs.delete(key);
+      this.hydratedBlobs.set(key, content);
     }
     return map;
   }
@@ -2376,18 +2446,18 @@ class ConversationControllerRuntime {
     let cursor = 0;
     const worker = async (): Promise<void> => {
       while (cursor < pendingIds.length) {
-        if (this.isStaleRead(threadId, epoch, authEpoch)) return;
+        if (this.isStaleRead(threadId, epoch, authEpoch) || !this.deps.liveStore.getState().byThreadId[threadId]) return;
         const blobId = pendingIds[cursor++]!;
         const cacheKey = `${threadId}\0${blobId}`;
-        const cached = this.hydratedBlobs.get(cacheKey);
+        const cached = this.getHydratedBlob(cacheKey);
         if (cached !== undefined) {
           batchResolved.set(blobId, cached);
           continue;
         }
         const [outcome] = await Promise.allSettled([this.deps.callJson<{ readonly content?: string }>("/api/read/hydrateOutput", { threadId, blobId })]);
-        if (this.isStaleRead(threadId, epoch, authEpoch)) return;
+        if (this.isStaleRead(threadId, epoch, authEpoch) || !this.deps.liveStore.getState().byThreadId[threadId]) return;
         if (outcome.status === "fulfilled" && typeof outcome.value?.content === "string") {
-          this.hydratedBlobs.set(cacheKey, outcome.value.content);
+          this.setHydratedBlob(cacheKey, outcome.value.content);
           batchResolved.set(blobId, outcome.value.content);
         }
       }
@@ -2734,7 +2804,7 @@ class ConversationControllerRuntime {
     const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, preReconcileTurns, {
       threadId,
       knownTurnIds: authoritativeOrder ?? respOrder ?? currentSlice?.order ?? null,
-      hasOlder: Boolean(olderCursor || resp.nextCursor || currentSlice?.hasOlder),
+      hasOlder: Boolean(olderCursor),
     });
     const mergedExtraTurnsById = this.mergeReconciledExtraAndSplitParents({
       reconciledTurns: reconciled.turns,
@@ -2742,9 +2812,13 @@ class ConversationControllerRuntime {
       turnsData,
       ...liveMergeCtx,
     });
-    const reconciledTurns = reconciled.turns.map(turn =>
-      filterReturnedPendingSteeringItems(mergedExtraTurnsById?.get(turn.id) ?? turn, currentSlice?.queue?.messages),
-    );
+    let reconciledTurnsChanged = false;
+    const mappedReconciledTurns = reconciled.turns.map(turn => {
+      const nextTurn = filterReturnedPendingSteeringItems(mergedExtraTurnsById?.get(turn.id) ?? turn, currentSlice?.queue?.messages);
+      if (nextTurn !== turn) reconciledTurnsChanged = true;
+      return nextTurn;
+    });
+    const reconciledTurns = reconciledTurnsChanged ? mappedReconciledTurns : reconciled.turns;
     const { turns: mergedTurns } = applyHydratedBlobsToTurns(reconciledTurns, this.getThreadHydratedBlobMap(threadId));
     // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/history-view.js:1311-1316,1356-1361
     // 识别真实 claude- UUID 会话与 backend === "claude"，Antigravity / Codex 始终清空残留 sessionPlan。
@@ -2776,6 +2850,8 @@ class ConversationControllerRuntime {
       ...sessionPlanPatch,
       ...shared,
     });
+    // 新会话历史落入实时池后立即按会话缓存数上限驱逐最旧空闲会话，联动释放投影缓存与 hydratedBlobs（OPT-052）。
+    live.evictStaleThreads(this.liveThreadLimitFn(), [threadId]);
     this.finalizeLiveTailGapResync(threadId);
     this.advanceMediaReadVersion(threadId);
     this.scheduleDeferredFileChangeHydration(threadId, mergedTurns);
@@ -4347,12 +4423,12 @@ class ConversationControllerRuntime {
         throw error;
       }
       if (this.isStaleRead(id, epoch, authEpoch)) return { hydrated: false, stale: true };
-      for (const [blobId, content] of contentByBlobId.entries()) {
-        this.hydratedBlobs.set(`${id}\0${blobId}`, content);
-      }
-      const primaryContent = contentByBlobId.get(uniqueBlobIds[0]!) ?? "";
       const slice = this.deps.liveStore.getState().byThreadId[id];
       if (!slice) return { hydrated: false, stale: true };
+      for (const [blobId, content] of contentByBlobId.entries()) {
+        this.setHydratedBlob(`${id}\0${blobId}`, content);
+      }
+      const primaryContent = contentByBlobId.get(uniqueBlobIds[0]!) ?? "";
       const isDetached = slice.windowMode === "detached";
       const orderedTurns = input.turnId ? [...slice.turns.filter(t => t.id === input.turnId), ...slice.turns.filter(t => t.id !== input.turnId)] : slice.turns;
       for (const turn of orderedTurns) {
@@ -5780,41 +5856,13 @@ class ConversationControllerRuntime {
   dispose = (): void => {
     this.disposed = true;
     activeConversationControllers.delete(this);
+    if (this.unsubscribeThreadEviction) {
+      this.unsubscribeThreadEviction();
+      this.unsubscribeThreadEviction = null;
+    }
     this.syncSessionLease(null);
-    for (const entry of this.pendingTranscriptPersists.values()) {
-      if (entry.timer !== null && entry.timer !== undefined) this.clearTimerFn(entry.timer);
-    }
-    this.pendingTranscriptPersists.clear();
     this.abortDisplayReads("会话控制器已释放");
-    for (const rec of new Set(this.inFlightHydrates.values())) {
-      activeHydrationTaskRegistry.delete(rec);
-    }
-    this.inFlightHydrates.clear();
-    this.inFlightBlobPromises.clear();
-    this.hydratedBlobs.clear();
-    this.inFlightMarkReads.clear();
-    for (const [id, entry] of this.activeReadSuppressionTokens.entries()) {
-      this.sidebarStore.getState().cancelReadRefreshSuppression(id, entry.storeToken);
-      cancelSidebarReadSuppression(id, entry.protoToken);
-    }
-    this.activeReadSuppressionTokens.clear();
-    this.mediaReadListeners.clear();
-    for (const timer of this.pendingCompactionStartTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.pendingCompactionStartTimers.clear();
-    for (const timer of this.pendingRevertReloadTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.pendingRevertReloadTimers.clear();
-    for (const timer of this.gapResyncTimers.values()) {
-      this.clearTimerFn(timer);
-    }
-    this.gapResyncTimers.clear();
-    this.gapResyncAt.clear();
-    this.pendingDeltaGapResyncThreads.clear();
-    this.pendingRenderDirtyThreads.clear();
-    this.inFlightCompactionStops.clear();
+    this.clearSharedTransientState();
   };
 }
 

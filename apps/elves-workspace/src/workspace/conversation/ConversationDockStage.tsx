@@ -68,6 +68,44 @@ export interface ApprovalAreaViewportFitOptions {
   readonly clearWhenEmpty?: boolean;
 }
 
+/** 隔离 threadStructure 订阅作用域，避免被 useDockMainAuxProps 内的长生命周期计时器闭包共享 Context 钉死已淘汰会话（OPT-052）。 */
+function useDockThreadTimingMetrics(
+  useMainAux: boolean,
+  creating: boolean | undefined,
+  threadId: string | null | undefined,
+  isRunning: boolean,
+  rawMainMetrics: Record<string, unknown> | null,
+  activeTurnDurationNowMs: number,
+) {
+  const threadStructure = useThreadStructure(useMainAux && !creating ? threadId : null);
+  const threadCompactionLocked = Boolean(threadStructure?.compaction?.active && !threadStructure.compaction.completed);
+  const turns = creating ? undefined : (threadStructure?.turns as readonly Readonly<Record<string, unknown>>[] | undefined);
+  const thread = (threadStructure?.thread as Record<string, unknown> | undefined) ?? null;
+  const mainComposerMetrics = useMemo<ComposerMetricsSnapshot | null>(
+    () =>
+      useMainAux
+        ? (enrichComposerMetricsWithTurnTimings(rawMainMetrics, turns, {
+            isRunning,
+            thread,
+            compactionLocked: threadCompactionLocked,
+          }) as ComposerMetricsSnapshot | null)
+        : null,
+    [isRunning, rawMainMetrics, thread, threadCompactionLocked, turns, useMainAux],
+  );
+  const activeTurnDurationInfo = useMemo(
+    () =>
+      useMainAux && mainComposerMetrics
+        ? resolveActiveTurnDurationInfo(mainComposerMetrics as Readonly<Record<string, unknown>>, turns, isRunning, {
+            thread,
+            compactionLocked: threadCompactionLocked,
+            now: activeTurnDurationNowMs,
+          })
+        : null,
+    [activeTurnDurationNowMs, isRunning, mainComposerMetrics, thread, threadCompactionLocked, turns, useMainAux],
+  );
+  return { mainComposerMetrics, activeTurnDurationInfo };
+}
+
 /** 阶段 2-3：主面板停靠区独立消费技能列表、Token 指标与每秒跳秒、外部额度与后台任务指示，彻底隔绝根组件整页重算。 */
 function useDockMainAuxProps(props: ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>) {
   const useMainAux = props.useMainAuxStore === true && props.pane.paneKind === "main";
@@ -75,38 +113,16 @@ function useDockMainAuxProps(props: ConversationPaneProps & Partial<Conversation
   const rawMainMetrics = useMainComposerMetrics(props.creating ? null : props.pane.threadId, useMainAux);
   const mainQuotaSummary = useMainQuotaSummary(useMainAux);
   const mainSideMenu = useMainSideMenuState(useMainAux);
-  const threadStructure = useThreadStructure(useMainAux && !props.creating ? props.pane.threadId : null);
   const isRunning = props.confirmedRunning === true || props.isStreaming === true;
-  const threadCompactionLocked = Boolean(threadStructure?.compaction?.active && !threadStructure.compaction.completed);
-  const mainComposerMetrics = useMemo<ComposerMetricsSnapshot | null>(() => {
-    if (!useMainAux) return null;
-    const turns = props.creating ? undefined : (threadStructure?.turns as readonly Readonly<Record<string, unknown>>[] | undefined);
-    return enrichComposerMetricsWithTurnTimings(rawMainMetrics as Record<string, unknown> | null, turns, {
-      isRunning,
-      thread: (threadStructure?.thread as Record<string, unknown> | undefined) ?? null,
-      compactionLocked: threadCompactionLocked,
-    }) as ComposerMetricsSnapshot | null;
-  }, [isRunning, props.creating, rawMainMetrics, threadCompactionLocked, threadStructure?.thread, threadStructure?.turns, useMainAux]);
-
-  const [activeTurnDurationNowMs, setActiveTurnDurationNowMs] = useState(() => Date.now());
-  const activeTurnDurationInfo = useMemo(() => {
-    if (!useMainAux || !mainComposerMetrics) return null;
-    const turns = props.creating ? undefined : (threadStructure?.turns as readonly Readonly<Record<string, unknown>>[] | undefined);
-    return resolveActiveTurnDurationInfo(mainComposerMetrics as Readonly<Record<string, unknown>>, turns, isRunning, {
-      thread: (threadStructure?.thread as Record<string, unknown> | undefined) ?? null,
-      compactionLocked: threadCompactionLocked,
-      now: activeTurnDurationNowMs,
-    });
-  }, [
-    activeTurnDurationNowMs,
-    isRunning,
-    mainComposerMetrics,
-    props.creating,
-    threadCompactionLocked,
-    threadStructure?.thread,
-    threadStructure?.turns,
+  const [activeTurnDurationNowMs, setActiveTurnDurationNowMs] = useState(Date.now);
+  const { mainComposerMetrics, activeTurnDurationInfo } = useDockThreadTimingMetrics(
     useMainAux,
-  ]);
+    props.creating,
+    props.pane.threadId,
+    isRunning,
+    rawMainMetrics as Record<string, unknown> | null,
+    activeTurnDurationNowMs,
+  );
 
   useEffect(() => {
     if (!useMainAux || !activeTurnDurationInfo?.live || props.connected === false) return;

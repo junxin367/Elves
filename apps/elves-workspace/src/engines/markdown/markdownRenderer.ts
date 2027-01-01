@@ -77,6 +77,7 @@ export interface DOMPurifyHookData {
 export interface DOMPurifyLike {
   readonly isSupported?: boolean;
   addHook?: (entryPoint: string, hookFunction: (node: Element, data: DOMPurifyHookData) => void) => void;
+  setConfig?: (config?: Record<string, unknown>) => void;
   sanitize: (dirty: string, config?: Record<string, unknown>) => string;
 }
 
@@ -366,6 +367,68 @@ export function buildCodeBlockHtml({
   return `<div class="code-block${isMermaid ? " mermaid-block" : ""}"${langAttr}><div class="code-header"><span>${escapeHtml(language)}</span>${actionsHtml}</div><pre><code>${escapeHtml(codeText)}</code></pre></div>\n`;
 }
 
+interface PrecompiledPurifiers {
+  readonly sanitizeChat: (html: string) => string;
+  readonly sanitizeFileDocument: (html: string) => string;
+  readonly sanitizeInline: (html: string) => string;
+}
+
+/**
+ * 预编译聊天/文件文档/行内三套独立 DOMPurify 白名单（阶段 3.9 / OPT-052）：
+ * - 当 `createDOMPurify` 产出的独立实例支持 `setConfig` 时，仅初始化执行一次 `setConfig`，后续调用无第二参数 `sanitize(html)` 跳过每块 `_parseConfig`；
+ * - 极简测试桩（无 `setConfig` 或同引用单例）自动回退双参数 `sanitize(html, opts)` 保持兼容。
+ */
+function createPrecompiledPurifiers(
+  createDOMPurify: CreateDOMPurifyFn,
+  sanitizeOptions: Record<string, unknown>,
+  fileDocumentSanitizeOptions: Record<string, unknown>,
+  inlineSanitizeOptions: Record<string, unknown>,
+  onSanitizeAttribute: (node: Element, data: DOMPurifyHookData) => void,
+): PrecompiledPurifiers {
+  const chatPurifier = resolvePurifier(createDOMPurify);
+  let fileDocPurifier: DOMPurifyLike = chatPurifier;
+  let usePrecompiled = false;
+  if (typeof chatPurifier.setConfig === "function") {
+    const fileDocCandidate = resolvePurifier(createDOMPurify);
+    if (fileDocCandidate !== chatPurifier && typeof fileDocCandidate.setConfig === "function") {
+      chatPurifier.setConfig(sanitizeOptions);
+      fileDocCandidate.setConfig(fileDocumentSanitizeOptions);
+      fileDocPurifier = fileDocCandidate;
+      usePrecompiled = true;
+    }
+  }
+  chatPurifier.addHook?.("uponSanitizeAttribute", onSanitizeAttribute);
+  if (fileDocPurifier !== chatPurifier) {
+    fileDocPurifier.addHook?.("uponSanitizeAttribute", onSanitizeAttribute);
+  }
+  let inlinePurifier: DOMPurifyLike | null = null;
+  return {
+    sanitizeChat: html => (usePrecompiled ? chatPurifier.sanitize(html) : chatPurifier.sanitize(html, sanitizeOptions)),
+    sanitizeFileDocument: html => (usePrecompiled ? fileDocPurifier.sanitize(html) : fileDocPurifier.sanitize(html, fileDocumentSanitizeOptions)),
+    sanitizeInline: html => {
+      if (!usePrecompiled) return chatPurifier.sanitize(html, inlineSanitizeOptions);
+      if (!inlinePurifier) {
+        const candidate = resolvePurifier(createDOMPurify);
+        if (candidate !== chatPurifier && candidate !== fileDocPurifier && typeof candidate.setConfig === "function") {
+          candidate.setConfig(inlineSanitizeOptions);
+          inlinePurifier = candidate;
+        } else if (candidate === chatPurifier || candidate === fileDocPurifier) {
+          // DOMPurify 在 SET_CONFIG=true 时会忽略 sanitize(html, cfg) 的第二参数，须先切换配置再执行单参 sanitize（Helium R-4）。
+          candidate.setConfig?.(inlineSanitizeOptions);
+          try {
+            return candidate.sanitize(html);
+          } finally {
+            candidate.setConfig?.(candidate === chatPurifier ? sanitizeOptions : fileDocumentSanitizeOptions);
+          }
+        } else {
+          return candidate.sanitize(html, inlineSanitizeOptions);
+        }
+      }
+      return inlinePurifier.sanitize(html);
+    },
+  };
+}
+
 const noopImageContextMenuBinder: ImageContextMenuBinder = () => {};
 
 export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): MarkdownRendererInstance {
@@ -376,8 +439,6 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
   const bindImageContextMenu: ImageContextMenuBinder = deps.bindImageContextMenu ?? noopImageContextMenuBinder;
   const mermaidModuleUrl = deps.mermaidModuleUrl ?? DEFAULT_MERMAID_MODULE_URL;
   const loadMermaid = deps.loadMermaid;
-
-  const purifier = resolvePurifier(createDOMPurify);
 
   // 用户确认纳入静态中文 ** / *** / ~~ 渲染修复（D6），并严格避免误渲染纯文字 **：
   // 严格采用官方 cjk-friendly 最小语义——仅在紧邻定界符外侧为 CJK 非标点字符、而内侧紧贴标点/符号
@@ -1399,28 +1460,15 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     FORBID_TAGS: ["audio", "embed", "form", "iframe", "math", "object", "script", "style", "svg", "video"],
   };
 
-  let activeFileDocumentSanitize: { readonly basePath?: string; readonly threadId?: string } | null = null;
-
-  const sanitizeWithOptions = (
-    html: string,
-    options?: Pick<MarkdownRenderOptions, "userMessage" | "fileDocument" | "fileDocumentPath" | "fileDocumentThreadId">,
-  ): string => {
-    let sanitized: string;
-    if (!options?.fileDocument) {
-      sanitized = purifier.sanitize(html, sanitizeOptions);
-    } else {
-      const prev = activeFileDocumentSanitize;
-      activeFileDocumentSanitize = { basePath: options.fileDocumentPath, threadId: options.fileDocumentThreadId };
-      try {
-        sanitized = purifier.sanitize(html, fileDocumentSanitizeOptions);
-      } finally {
-        activeFileDocumentSanitize = prev;
-      }
-    }
-    return options?.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(sanitized) : sanitized;
+  const inlineSanitizeOptions: Record<string, unknown> = {
+    ...sanitizeOptions,
+    ALLOWED_TAGS: ["code", "del", "em", "strong"],
+    ALLOWED_ATTR: [],
   };
 
-  purifier.addHook?.("uponSanitizeAttribute", (node, data) => {
+  let activeFileDocumentSanitize: { readonly basePath?: string; readonly threadId?: string } | null = null;
+
+  const handleUponSanitizeAttribute = (node: Element, data: DOMPurifyHookData): void => {
     const fileDocCtx = activeFileDocumentSanitize;
     const tagName = typeof node?.tagName === "string" ? node.tagName.toUpperCase() : "";
     const isPictureSource = tagName === "SOURCE" && node?.parentElement?.tagName?.toUpperCase?.() === "PICTURE";
@@ -1549,7 +1597,34 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     if (data.attrName === "xlink:href") {
       data.keepAttr = false;
     }
-  });
+  };
+
+  const purifiers = createPrecompiledPurifiers(
+    createDOMPurify,
+    sanitizeOptions,
+    fileDocumentSanitizeOptions,
+    inlineSanitizeOptions,
+    handleUponSanitizeAttribute,
+  );
+
+  const sanitizeWithOptions = (
+    html: string,
+    options?: Pick<MarkdownRenderOptions, "userMessage" | "fileDocument" | "fileDocumentPath" | "fileDocumentThreadId">,
+  ): string => {
+    let sanitized: string;
+    if (!options?.fileDocument) {
+      sanitized = purifiers.sanitizeChat(html);
+    } else {
+      const prev = activeFileDocumentSanitize;
+      activeFileDocumentSanitize = { basePath: options.fileDocumentPath, threadId: options.fileDocumentThreadId };
+      try {
+        sanitized = purifiers.sanitizeFileDocument(html);
+      } finally {
+        activeFileDocumentSanitize = prev;
+      }
+    }
+    return options?.userMessage && !options.fileDocument ? stripUserMessageInterBlockNewlines(sanitized) : sanitized;
+  };
 
   // 将用户消息中经后端旁路索引核验的行内短引用按精确 Unicode 码点 promptRange 替换为私用区占位符，
   // 防止被 Markdown 语法、隐式路径或 Skill 正则误拆，并在最终输出阶段将遗留于代码块等位置的占位符无损还原为原始文本。
@@ -1688,7 +1763,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
   }
 
   function sanitizeHtml(html: string): string {
-    return purifier.sanitize(html, sanitizeOptions);
+    return purifiers.sanitizeChat(html);
   }
 
   function markdown(
@@ -1719,13 +1794,12 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       };
       renderer.image = ({ text: altText }: Tokens.Image) => escapeHtml(altText);
       renderer.br = () => " ";
-      return purifier.sanitize(
+      return purifiers.sanitizeInline(
         engine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
           async: false,
           gfm: true,
           renderer,
         }) as string,
-        { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] },
       );
     }
     const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
@@ -2169,4 +2243,21 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     renderTokenListRawHtml,
     sanitizeHtml,
   };
+}
+
+let sharedDefaultMarkdownRenderer: MarkdownRendererInstance | null = null;
+let sharedDefaultMarkdownRendererWindow: unknown = undefined;
+
+/**
+ * 模块级共享默认 MarkdownRenderer 单例（阶段 3.9 / OPT-052）：
+ * 由 `markdown.ts` 与 `incrementalEngine.ts` 共用，避免每次 `MarkdownView` 挂载重建 `Marked + DOMPurify` 实例；
+ * 按 `globalThis.window` 引用隔离，浏览器全程稳定单实例，Node 测试切换模拟窗口时自动重建。
+ */
+export function getSharedDefaultMarkdownRenderer(): MarkdownRendererInstance {
+  const currentWindow = globalThis.window;
+  if (!sharedDefaultMarkdownRenderer || sharedDefaultMarkdownRendererWindow !== currentWindow) {
+    sharedDefaultMarkdownRenderer = createMarkdownRenderer();
+    sharedDefaultMarkdownRendererWindow = currentWindow;
+  }
+  return sharedDefaultMarkdownRenderer;
 }

@@ -137,7 +137,11 @@
     "E34.desktopMissingMainNav": 0,
     "E34.mobileFallbackBroken": 0,
     "E35.sunkSteerBubbles": 0,
-    "E35.droppedLoadedEarlierTurns": 0
+    "E35.droppedLoadedEarlierTurns": 0,
+    "E36.entryStaticGraphBytes": 1310720,
+    "E36.previewLoadedComposerChunks": 0,
+    "E36.priorityStorageReaders": 1,
+    "E36.retainedEvictedThreadMarkers": 0
   },
   "allowedFailures": {}
 }

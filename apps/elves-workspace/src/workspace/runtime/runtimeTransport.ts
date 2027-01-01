@@ -86,7 +86,7 @@ export type HostWsReadFn = (params: {
   readonly onChannelFailure?: (origin: string) => void;
 }) => Promise<{ readonly handled: boolean; readonly value?: unknown }>;
 
-export type HostScheduleRequestFn = <T>(params: {
+export type HostScheduleRequestFn = (<T>(params: {
   readonly path: string;
   readonly priority: RuntimeResourcePriority;
   readonly dedupeKey?: string | null;
@@ -94,7 +94,10 @@ export type HostScheduleRequestFn = <T>(params: {
   readonly callerSignal?: AbortSignal;
   readonly isSidePanel?: boolean;
   readonly run: (signal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>) => Promise<T>;
-}) => Promise<T>;
+}) => Promise<T>) & {
+  /** 标注调度器已接管按 dedupeKey 的在途去重与多订阅方深拷贝隔离，允许跳过内层重复 inFlightDedupe（OPT-052） */
+  readonly ownsInFlightDedupe?: boolean;
+};
 
 export interface HostStreamPacerAdapter {
   readonly registerListener: HostStreamPacerRegisterFn;
@@ -657,11 +660,12 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
     const deviceId = typeof options.getDeviceId === "function" ? options.getDeviceId() : "";
     const mutationEpoch = getReadMutationEpoch();
     const dedupeKey = readAction && readAction !== "sidePresence" ? JSON.stringify([deviceId || "", mutationEpoch, path, encodedBody || "{}"]) : null;
-    // 按 6072e9be6 恢复（LP-0426 / LP-0075）：旧位置 assets/harness/features/api.js:128-245
-    // 有调度器时仍经 scheduleRequest 保留后台 P3 前台升格，同时在底层 run 入口始终按 dedupeKey 启用 inFlightDedupe，
-    // 确保传入不实现去重的 scheduleRequest 包装或无调度器模式下并发相同只读请求均合并为单次底层传输并隔离副本。
+    // 按 6072e9be6 恢复（LP-0426 / LP-0075）并单层去重收口（OPT-052 / 阶段 3.9-6）：
+    // 调度器标注 ownsInFlightDedupe=true（或经 runScheduledRequest 透传 acquireHttpSlot.ownsInFlightDedupe=true）时跳过内层 inFlightDedupe；
+    // 无调度器或传入未标注的自定义包装时仍启用内层 inFlightDedupe 兜底，保证并发同键只读请求合并为单次底层传输并隔离副本。
     // 仅在非 keepalive 请求时启用调度器；pagehide 期间的 keepalive 租约撤销必须绕过 request-scheduler 的窗口卸载守卫。（fix4 G1-E：LP-0347）
     const hasScheduler = typeof options.scheduleRequest === "function" && reqOpts.keepalive !== true;
+    const schedulerOwnsDedupe = hasScheduler && (options.scheduleRequest as { readonly ownsInFlightDedupe?: boolean }).ownsInFlightDedupe === true;
     const callerSignal = reqOpts.signal;
 
     if (callerSignal?.aborted) {
@@ -841,7 +845,9 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
     };
 
     const runWithDedupe = (transportSignal: AbortSignal | undefined, acquireHttpSlot?: () => Promise<(() => void) | null>): Promise<T> => {
-      if (!dedupeKey) return executeFetch(transportSignal, acquireHttpSlot);
+      if (!dedupeKey || (acquireHttpSlot as { readonly ownsInFlightDedupe?: boolean } | undefined)?.ownsInFlightDedupe === true) {
+        return executeFetch(transportSignal, acquireHttpSlot);
+      }
       const existing = inFlightDedupe.get(dedupeKey);
       if (existing && !existing.settled) {
         return attachSlotCaller(existing, transportSignal, true);
@@ -875,7 +881,7 @@ export function createFetchRuntimeTransport(options: CreateFetchRuntimeTransport
               signal: effectiveSignal,
               callerSignal,
               isSidePanel: reqOpts.isSidePanel,
-              run: runWithDedupe,
+              run: schedulerOwnsDedupe ? executeFetch : runWithDedupe,
             })
           : await runWithDedupe(effectiveSignal);
 

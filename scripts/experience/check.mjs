@@ -38,6 +38,7 @@ import { runE29 } from "./scenarios/e29.mjs";
 import { runE32 } from "./scenarios/e32.mjs";
 import { runE34 } from "./scenarios/e34.mjs";
 import { runE35 } from "./scenarios/e35.mjs";
+import { runE36 } from "./scenarios/e36.mjs";
 import { runE2bBundle } from "./scenarios/e2b.mjs";
 import { runE4a, runE4b } from "./scenarios/e4.mjs";
 import { runE5 } from "./scenarios/e5.mjs";
@@ -89,6 +90,7 @@ const KNOWN_ONLY_IDS = new Set([
   "E32",
   "E34",
   "E35",
+  "E36",
 ]);
 
 function parseArgs(argv) {
@@ -731,6 +733,14 @@ function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
       weight: 46,
       expectedItems: [{ id: "E35", target: "codex-steer-pagination", device: "电脑", rerunCmd: "npm run experience:check -- --only E35" }],
       run: () => runE35({ assetRoot, limits }),
+    });
+  }
+  if (want("E36")) {
+    // 阶段 3.9（OPT-052）：入口静态闭包 <= 1.25 MiB、独立预览页零编辑器分包、跨页优先序 storage 单监听及多会话淘汰后 V8 堆零残留检查
+    tasks.push({
+      weight: 44,
+      expectedItems: [{ id: "E36", target: "cache-dedupe-lazy-entry", device: "电脑", rerunCmd: "npm run experience:check -- --only E36" }],
+      run: () => runE36({ assetRoot, limits }),
     });
   }
 

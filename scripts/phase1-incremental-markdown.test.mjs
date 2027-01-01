@@ -135,18 +135,19 @@ function escapeHtmlAttrValue(value) {
     .replace(/>/g, "&gt;");
 }
 
-function createCapturingDOMPurify() {
+function createCapturingDOMPurify({ supportSetConfig = false } = {}) {
   const hooks = new Map();
   let lastConfig = null;
   let sanitizeCalls = 0;
   const hookCalls = new Map();
   const strippedTags = [];
   const strippedAttrs = [];
+  const instances = [];
 
-  const getHookList = name => hooks.get(name) ?? [];
+  const getHookList = (name, source = hooks) => source.get(name) ?? [];
   const bumpHookCalls = name => hookCalls.set(name, (hookCalls.get(name) ?? 0) + 1);
 
-  const sanitizeHtmlWithConfig = (dirty, config) => {
+  const sanitizeHtmlWithConfig = (dirty, config, activeHooks = hooks) => {
     const raw = String(dirty ?? "");
     if (!config) return raw;
 
@@ -159,8 +160,8 @@ function createCapturingDOMPurify() {
     const allowAriaAttr = config.ALLOW_ARIA_ATTR !== false;
     const allowUnknownProtocols = Boolean(config.ALLOW_UNKNOWN_PROTOCOLS);
     const allowComments = Boolean(config.ALLOW_COMMENTS);
-    const uponAttrHooks = getHookList("uponSanitizeAttribute");
-    const afterAttrHooks = getHookList("afterSanitizeAttributes");
+    const uponAttrHooks = getHookList("uponSanitizeAttribute", activeHooks);
+    const afterAttrHooks = getHookList("afterSanitizeAttributes", activeHooks);
 
     const tokenRe = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
     const openStack = [];
@@ -341,19 +342,67 @@ function createCapturingDOMPurify() {
   };
 
   return {
-    createDOMPurify: () => ({
-      isSupported: true,
-      addHook(name, fn) {
-        const list = hooks.get(name) ?? [];
-        list.push(fn);
-        hooks.set(name, list);
-      },
-      sanitize(html, config) {
-        lastConfig = config;
-        sanitizeCalls += 1;
-        return sanitizeHtmlWithConfig(html, config);
-      },
-    }),
+    createDOMPurify: () => {
+      if (!supportSetConfig) {
+        return {
+          isSupported: true,
+          addHook(name, fn) {
+            const list = hooks.get(name) ?? [];
+            list.push(fn);
+            hooks.set(name, list);
+          },
+          sanitize(html, config) {
+            lastConfig = config;
+            sanitizeCalls += 1;
+            return sanitizeHtmlWithConfig(html, config);
+          },
+        };
+      }
+      const instanceHooks = new Map();
+      const record = {
+        setConfigCalls: 0,
+        parseConfigCalls: 0,
+        sanitizeCalls: 0,
+        sanitizeWithConfigArgCalls: 0,
+        presetConfig: null,
+        hookNames: [],
+      };
+      instances.push(record);
+      return {
+        isSupported: true,
+        setConfig(cfg) {
+          record.setConfigCalls += 1;
+          record.parseConfigCalls += 1;
+          record.presetConfig = cfg;
+          lastConfig = cfg;
+        },
+        addHook(name, fn) {
+          record.hookNames.push(name);
+          const list = instanceHooks.get(name) ?? [];
+          list.push(fn);
+          instanceHooks.set(name, list);
+          const sharedList = hooks.get(name) ?? [];
+          sharedList.push(fn);
+          hooks.set(name, sharedList);
+        },
+        sanitize(html, config) {
+          sanitizeCalls += 1;
+          record.sanitizeCalls += 1;
+          if (arguments.length > 1 && config !== undefined) {
+            record.sanitizeWithConfigArgCalls += 1;
+          }
+          const effectiveConfig = record.presetConfig ?? config;
+          if (!record.presetConfig) {
+            record.parseConfigCalls += 1;
+            lastConfig = config;
+          }
+          return sanitizeHtmlWithConfig(html, effectiveConfig, instanceHooks);
+        },
+      };
+    },
+    getInstances() {
+      return instances;
+    },
     getHook(name) {
       return hooks.get(name)?.[0];
     },
@@ -5686,4 +5735,306 @@ test("3.7-3/收口: 表格锁宽测量期间锁定容器 min-height 防回夹、
     });
     cacheMod.clearCachedShikiHighlightStates();
   }
+});
+
+test("3.9-3: DOMPurify.setConfig 预编译双白名单零重复解析、inline 隔离与默认渲染器单例复用", () => {
+  // 1) 支持 setConfig 时，初始化阶段预创建 chatPurifier 与 fileDocPurifier 并各自一次性 setConfig + 挂载 uponSanitizeAttribute
+  const precompiledHarness = createCapturingDOMPurify({ supportSetConfig: true });
+  const precompiledRenderer = createMarkdownRenderer({
+    marked,
+    Marked,
+    Renderer,
+    createDOMPurify: precompiledHarness.createDOMPurify,
+  });
+  const initInstances = precompiledHarness.getInstances();
+  const chatInst = initInstances.find(inst => inst.presetConfig && !inst.presetConfig.ALLOWED_TAGS?.includes("picture"));
+  const fileDocInst = initInstances.find(inst => inst.presetConfig?.ALLOWED_TAGS?.includes("picture"));
+  assert.ok(chatInst, "支持 setConfig 时必须预编译独立的 chatPurifier");
+  assert.ok(fileDocInst && fileDocInst !== chatInst, "支持 setConfig 时必须预编译独立的 fileDocPurifier");
+  assert.equal(chatInst.setConfigCalls, 1, "chatPurifier 仅在初始化调用 1 次 setConfig");
+  assert.equal(fileDocInst.setConfigCalls, 1, "fileDocPurifier 仅在初始化调用 1 次 setConfig");
+  assert.ok(chatInst.hookNames.includes("uponSanitizeAttribute"), "chatPurifier 必须挂载 uponSanitizeAttribute 钩子");
+  assert.ok(fileDocInst.hookNames.includes("uponSanitizeAttribute"), "fileDocPurifier 必须挂载 uponSanitizeAttribute 钩子");
+
+  // 连续渲染多块聊天 Markdown + sanitizeHtml，确认无第二参数调用且 _parseConfig 仍为 1 次
+  for (let i = 0; i < 8; i += 1) {
+    const out = precompiledRenderer.markdown(`第 ${i} 块 **加粗** <script>alert(${i})</script> <picture><img src="a.png"></picture>`);
+    assert.match(out, /<strong>加粗<\/strong>/);
+    assert.doesNotMatch(out, /<script|<picture/i, "聊天渲染必须继续拦截 <script> 与 <picture>");
+  }
+  const cleanDirect = precompiledRenderer.sanitizeHtml(
+    '<div class="code-block" data-code-lang="ts;evil" style="color:red"><a href="javascript:alert(1)">bad</a></div>',
+  );
+  assert.doesNotMatch(cleanDirect, /style=|javascript:|data-code-lang=/i, "预编译 chatPurifier 必须继续经白名单与钩子拦截危险属性");
+  assert.equal(chatInst.sanitizeCalls, 9, "8 次聊天渲染 + 1 次 sanitizeHtml 须全部命中 chatPurifier");
+  assert.equal(chatInst.sanitizeWithConfigArgCalls, 0, "预编译 chatPurifier 调用 sanitize 时不得传第二参数");
+  assert.equal(chatInst.parseConfigCalls, 1, "chatPurifier 不得每块重复触发 _parseConfig");
+
+  // 连续渲染多块 fileDocument Markdown，确认命中 fileDocPurifier、保留 <picture>/相对图重写且零重复 _parseConfig
+  for (let i = 0; i < 5; i += 1) {
+    const fileHtml = precompiledRenderer.markdown(
+      `<picture><source media="(prefers-color-scheme: dark)" srcset="img/logo.png"><img src="img/logo.png" width="120"></picture><script>bad()</script>`,
+      [],
+      { fileDocument: true, fileDocumentPath: "docs/README.md", fileDocumentThreadId: "thread-39" },
+    );
+    assert.match(
+      fileHtml,
+      /<picture>[\s\S]*\/api\/workspace\/view\/thread-39\/docs\/img\/logo\.png/,
+      "fileDocument 必须保留 <picture> 并经钩子重写相对路径图片",
+    );
+    assert.doesNotMatch(fileHtml, /<script/i, "fileDocument 必须剥离 <script>");
+  }
+  assert.equal(fileDocInst.sanitizeCalls, 5, "5 次 fileDocument 渲染须全部命中 fileDocPurifier");
+  assert.equal(fileDocInst.sanitizeWithConfigArgCalls, 0, "预编译 fileDocPurifier 调用 sanitize 时不得传第二参数");
+  assert.equal(fileDocInst.parseConfigCalls, 1, "fileDocPurifier 不得每块重复触发 _parseConfig");
+
+  // inline 模式不得受 chatPurifier 预编译影响（仍仅保留 code/del/em/strong 且剥离 <a> 与属性）
+  const inlineOut1 = precompiledRenderer.markdown('**bold** [link](https://example.com) `code` <a href="https://evil.test">x</a>', [], { inline: true });
+  const inlineOut2 = precompiledRenderer.markdown("~~del~~ *em*", [], { inline: true });
+  assert.match(inlineOut1, /<strong>bold<\/strong>/);
+  assert.match(inlineOut1, /<code>code<\/code>/);
+  assert.doesNotMatch(inlineOut1, /<a\b/i, "inline 模式在预编译下仍不得输出未转义 <a> 标签");
+  assert.match(inlineOut2, /<del>del<\/del>/);
+  const inlineInst = precompiledHarness.getInstances().find(inst => inst !== chatInst && inst !== fileDocInst && inst.presetConfig?.ALLOWED_TAGS?.length === 4);
+  assert.ok(inlineInst, "inline 模式应使用独立预编译 inlinePurifier");
+  assert.deepStrictEqual(inlineInst.presetConfig.ALLOWED_TAGS, ["code", "del", "em", "strong"], "inlinePurifier 必须预编译严格 4 标签白名单");
+  assert.deepStrictEqual(inlineInst.presetConfig.ALLOWED_ATTR, [], "inlinePurifier 必须预编译空属性白名单");
+  assert.equal(inlineInst.setConfigCalls, 1, "inlinePurifier 仅调用 1 次 setConfig");
+  assert.equal(inlineInst.sanitizeCalls, 2, "两次 inline 渲染须复用同一 inlinePurifier");
+  assert.equal(inlineInst.sanitizeWithConfigArgCalls, 0, "inlinePurifier 调用 sanitize 时不得传第二参数");
+
+  // 2) 单例测试桩（createDOMPurify 每次返回同一带 setConfig 对象）须安全回退双参调用，不得用 fileDoc 配置覆盖 chat 配置
+  let singletonSetConfigCalls = 0;
+  const singletonConfigs = [];
+  const singletonStub = {
+    isSupported: true,
+    setConfig() {
+      singletonSetConfigCalls += 1;
+    },
+    addHook() {},
+    sanitize(html, cfg) {
+      singletonConfigs.push(cfg);
+      return html;
+    },
+  };
+  const singletonRenderer = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: () => singletonStub });
+  singletonRenderer.markdown("hello");
+  singletonRenderer.markdown("doc", [], { fileDocument: true });
+  assert.equal(singletonSetConfigCalls, 0, "同引用单例桩不得调用 setConfig 互相覆盖");
+  assert.equal(singletonConfigs.length, 2);
+  assert.equal(singletonConfigs[0]?.ALLOWED_TAGS?.includes("picture"), false);
+  assert.equal(singletonConfigs[1]?.ALLOWED_TAGS?.includes("picture"), true);
+
+  // 3) 模块级共享默认渲染器单例：markdownRenderer.ts / markdown.ts / incrementalEngine.ts 共用同一实例
+  assert.equal(typeof markdownRendererMod.getSharedDefaultMarkdownRenderer, "function", "markdownRenderer.ts 必须导出 getSharedDefaultMarkdownRenderer");
+  const prevWinForShared = globalThis.window;
+  globalThis.window = undefined;
+  try {
+    const sharedDefault = markdownRendererMod.getSharedDefaultMarkdownRenderer();
+    assert.equal(markdownRendererMod.getSharedDefaultMarkdownRenderer(), sharedDefault, "重复调用 getSharedDefaultMarkdownRenderer 须返回同一实例");
+    assert.equal(markdownMod.getSharedMarkdownRenderer(), sharedDefault, "markdown.ts 必须复用同一共享默认渲染器单例");
+
+    let sharedLexCalls = 0;
+    const origLexTokens = sharedDefault.lexTokens;
+    sharedDefault.lexTokens = (...args) => {
+      sharedLexCalls += 1;
+      return origLexTokens(...args);
+    };
+    try {
+      const engA = createIncrementalMarkdownEngine();
+      const engB = createIncrementalMarkdownEngine();
+      engA.update("第一段正文", { streaming: false });
+      engB.update("第二段正文", { streaming: false });
+      assert.ok(sharedLexCalls >= 2, "未传 renderer/createDOMPurify 时多个增量引擎必须共用默认渲染器单例");
+    } finally {
+      sharedDefault.lexTokens = origLexTokens;
+    }
+  } finally {
+    globalThis.window = prevWinForShared;
+  }
+});
+
+test("3.9-4: settledSnapshotCache 紧凑双哈希键、原文全等防碰撞与 12 MiB 字节预算 LRU 淘汰", async () => {
+  const settledCacheMod = await import(`${markdownDirUrl}/settledSnapshotCache.ts`);
+  const { workerRuntime } = await import(`${pathToFileURL(WORKSPACE_SRC_DIR).href}/workers/runtime/workerRuntime.ts`);
+  settledCacheMod.clearSettledMarkdownSnapshots();
+
+  assert.equal(settledCacheMod.MAX_SETTLED_MARKDOWN_CACHE_BYTES, 12 * 1024 * 1024, "定态缓存总字节上限必须为 12 MiB");
+  const initStats = settledCacheMod.getSettledMarkdownCacheStats();
+  assert.equal(initStats.totalBytes, 0);
+  assert.equal(initStats.maxBytes, 12 * 1024 * 1024);
+
+  // 1) 60 KB 正文生成紧凑双哈希指纹键（绝不拼接整段原文）且对任意单字改动敏感
+  const uniqueMarker = "UNIQUE_BODY_MARKER_394_DO_NOT_PUT_IN_KEY";
+  const text60k = `${uniqueMarker}${"a".repeat(59_960)}`;
+  const keyOpts = {
+    text: text60k,
+    streaming: false,
+    fileDocument: false,
+    configSignature: "sig-394",
+    verifyImplicitFileRefs: false,
+  };
+  const key60k = settledCacheMod.buildSettledMarkdownCacheKey(keyOpts);
+  assert.ok(key60k && key60k.length < 256, `60 KB 原文的缓存键必须紧凑，实际长度=${key60k?.length}`);
+  assert.equal(key60k.includes(uniqueMarker), false, "缓存键不得直接拼接正文原文");
+  assert.match(key60k, /\u001D[0-9a-z]+:[0-9a-f]{8}:[0-9a-f]{8}$/, "缓存键尾部必须采用 length(base36):fwdHex:revHex 紧凑指纹");
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey(keyOpts), key60k, "同原文缓存键必须确定性一致");
+  assert.notEqual(settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: `X${text60k.slice(1)}` }), key60k, "首字符改动必须改变紧凑指纹键");
+  assert.notEqual(
+    settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: `${text60k.slice(0, 30_000)}X${text60k.slice(30_001)}` }),
+    key60k,
+    "中间字符改动必须改变紧凑指纹键",
+  );
+  assert.notEqual(settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: `${text60k.slice(0, -1)}Z` }), key60k, "尾字符改动必须改变紧凑指纹键");
+
+  // fileDocument(<=32 KiB) 同样使用紧凑指纹键
+  const fileKey = settledCacheMod.buildSettledMarkdownCacheKey({
+    text: `${uniqueMarker}${"b".repeat(20_000)}`,
+    streaming: false,
+    fileDocument: true,
+    fileDocumentPath: "docs/spec.md",
+    documentTarget: { authEpoch: workerRuntime.authEpoch, scopeKey: "thread:394" },
+    configSignature: "sig-file-394",
+    verifyImplicitFileRefs: true,
+    implicitFileRefCacheKey: '[1,"E:/repo","",""]',
+  });
+  assert.ok(fileKey && fileKey.length < 320 && !fileKey.includes(uniqueMarker), "fileDocument 缓存键同样必须紧凑且不含原文");
+
+  // 2) 原文全等校验防哈希碰撞 + MarkdownView.tsx 全调用点透传 expectedSourceText
+  const makeSizedSnap = (source, { codeBody = "", tableCell = "" } = {}) => {
+    const blocks = [{ id: "h-1", kind: "html", tokenType: "paragraph", raw: source, rawHtml: `<p>${source}</p>`, html: `<p>${source}</p>` }];
+    if (codeBody) {
+      blocks.push({
+        id: "c-1",
+        kind: "code",
+        tokenType: "code",
+        raw: codeBody,
+        rawHtml: `<pre><code>${codeBody}</code></pre>`,
+        html: `<pre><code>${codeBody}</code></pre>`,
+        rawLanguage: "ts",
+        safeDataCodeLang: "ts",
+        language: "ts",
+        closed: true,
+        isMermaid: false,
+        codeText: codeBody,
+        committedLines: [codeBody],
+        partialTailLine: null,
+        codeParts: { majorBuckets: [], minorBuckets: [], tailLines: [codeBody], totalLines: 1 },
+      });
+    }
+    if (tableCell) {
+      blocks.push({
+        id: "t-1",
+        kind: "table",
+        tokenType: "table",
+        raw: tableCell,
+        rawHtml: "",
+        html: "",
+        theadInnerHtml: "<tr><th>col</th></tr>",
+        committedRows: [{ id: "r-0", raw: tableCell, trHtml: `<tr><td>${tableCell}</td></tr>`, trInnerHtml: `<td>${tableCell}</td>` }],
+        activeRow: null,
+        closed: true,
+      });
+    }
+    return {
+      settledBlocks: [],
+      tailBlocks: [],
+      blocks,
+      boundary: 0,
+      hasDefinitions: false,
+      source,
+      effectiveText: source,
+      streaming: false,
+      stats: { totalLexedChars: 0, lastUpdateLexedChars: 0, fullReparseCount: 1, codePrefixHits: 0, tablePrefixHits: 0, prefixReuseHits: 0 },
+    };
+  };
+
+  const collideSourceA = "原始消息内容-A";
+  const collideKey = settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: collideSourceA });
+  const snapA = makeSizedSnap(collideSourceA);
+  settledCacheMod.storeSettledMarkdownSnapshot(collideKey, snapA);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(collideKey, collideSourceA), snapA, "原文一致时必须命中缓存");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(collideKey, "假想哈希碰撞内容-B"), null, "原文不一致时必须拒命防哈希碰撞");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(collideKey, collideSourceA), snapA, "碰撞拒命不得破坏原有效缓存项");
+
+  const mdViewAst = parseTsxFile(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"));
+  const peekCalls = [];
+  walkAst(mdViewAst.program, node => {
+    if (node.type === "CallExpression" && node.callee?.type === "Identifier" && node.callee.name === "peekSettledMarkdownSnapshot") {
+      peekCalls.push(node.arguments.length);
+    }
+  });
+  assert.ok(peekCalls.length >= 3, `MarkdownView.tsx 应至少有 3 处 peekSettledMarkdownSnapshot 调用，实际=${peekCalls.length}`);
+  assert.ok(
+    peekCalls.every(argCount => argCount >= 2),
+    `MarkdownView.tsx 所有 peekSettledMarkdownSnapshot 调用必须传第二参数 text 防碰撞，实际参长=${JSON.stringify(peekCalls)}`,
+  );
+
+  // 3) 12 MiB 总字节预算 LRU 淘汰（含 HTML + Code + Table 字节估算，远低于 256 条即触发按字节淘汰）
+  settledCacheMod.clearSettledMarkdownSnapshots();
+  const largeKeys = [];
+  const largeSources = [];
+  const largeSnaps = [];
+  // 每条含 60,000 字符 source + 60,000 字符 codeText + 60,000 字符 tableCell，单条估算约 1.2 MiB（12 条即超 12 MiB）
+  for (let i = 0; i < 15; i += 1) {
+    const src = `entry-${i}-${"m".repeat(60_000)}`;
+    const key = settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: src });
+    const snap = makeSizedSnap(src, { codeBody: `code-${i}-${"c".repeat(60_000)}`, tableCell: `cell-${i}-${"t".repeat(60_000)}` });
+    largeKeys.push(key);
+    largeSources.push(src);
+    largeSnaps.push(snap);
+  }
+  for (let i = 0; i < 8; i += 1) {
+    settledCacheMod.storeSettledMarkdownSnapshot(largeKeys[i], largeSnaps[i]);
+  }
+  const midStats = settledCacheMod.getSettledMarkdownCacheStats();
+  assert.equal(midStats.entries, 8);
+  assert.ok(
+    midStats.totalBytes > 6 * 1024 * 1024 && midStats.totalBytes <= 12 * 1024 * 1024,
+    `8 条大快照估算字节应处于 (6, 12] MiB，实际=${midStats.totalBytes}`,
+  );
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(largeKeys[0], largeSources[0]), largeSnaps[0], "访问第 0 项刷新 LRU 热度");
+
+  for (let i = 8; i < 15; i += 1) {
+    settledCacheMod.storeSettledMarkdownSnapshot(largeKeys[i], largeSnaps[i]);
+  }
+  const postStats = settledCacheMod.getSettledMarkdownCacheStats();
+  assert.ok(postStats.totalBytes <= 12 * 1024 * 1024, `写入 15 条大快照后 totalBytes 不得超过 12 MiB，实际=${postStats.totalBytes}`);
+  assert.ok(postStats.entries < 15, `超出 12 MiB 预算时必须按字节驱逐旧项，实际 entries=${postStats.entries}`);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(largeKeys[0], largeSources[0]), largeSnaps[0], "刚刷新热度的第 0 项必须留在 12 MiB 预算内");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(largeKeys[1], largeSources[1]), null, "最久未用的第 1 项必须被 12 MiB 预算优先驱逐");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(largeKeys[14], largeSources[14]), largeSnaps[14], "最新写入项必须保留");
+
+  // 单条估算超过 12 MiB 的超大快照直接拒绝入缓存且不得撑破总字节预算
+  const hugeBody = "h".repeat(2_200_000);
+  const hugeKey = settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: "huge-snap-key" });
+  const hugeSnap = makeSizedSnap("huge-snap-key", { codeBody: hugeBody, tableCell: hugeBody });
+  settledCacheMod.storeSettledMarkdownSnapshot(hugeKey, hugeSnap);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(hugeKey, "huge-snap-key"), null, "单条超过 12 MiB 的快照不得入缓存");
+  assert.ok(settledCacheMod.getSettledMarkdownCacheStats().totalBytes <= 12 * 1024 * 1024);
+
+  // 4) pathsEpoch 淘汰路径敏感项精确扣减 totalBytes，no-implicit 项字节保留；authEpoch 变化归零
+  settledCacheMod.clearSettledMarkdownSnapshots();
+  const scopedSrc = `scoped-${"s".repeat(10_000)}`;
+  const scopedKey = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...keyOpts,
+    text: scopedSrc,
+    verifyImplicitFileRefs: true,
+    implicitFileRefCacheKey: '[1,"E:/repo-394","",""]',
+  });
+  const plainSrc = `plain-${"p".repeat(10_000)}`;
+  const plainKey = settledCacheMod.buildSettledMarkdownCacheKey({ ...keyOpts, text: plainSrc });
+  settledCacheMod.storeSettledMarkdownSnapshot(plainKey, makeSizedSnap(plainSrc));
+  const plainOnlyBytes = settledCacheMod.getSettledMarkdownCacheStats().totalBytes;
+  settledCacheMod.storeSettledMarkdownSnapshot(scopedKey, makeSizedSnap(scopedSrc));
+  assert.ok(settledCacheMod.getSettledMarkdownCacheStats().totalBytes > plainOnlyBytes);
+  settledCacheMod.bumpSettledMarkdownPathsEpoch();
+  assert.equal(
+    settledCacheMod.getSettledMarkdownCacheStats().totalBytes,
+    plainOnlyBytes,
+    "bumpSettledMarkdownPathsEpoch 淘汰路径敏感条目后 totalBytes 必须精确回落至 no-implicit 项字节数",
+  );
+  workerRuntime.reset();
+  assert.equal(settledCacheMod.getSettledMarkdownCacheStats().totalBytes, 0, "authEpoch 变化清空缓存后 totalBytes 必须归零");
+  settledCacheMod.clearSettledMarkdownSnapshots();
 });

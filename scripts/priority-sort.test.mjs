@@ -666,10 +666,14 @@ test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统
 test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标签页 storage 严格只读投影杜绝乒乓，配额满不回滚且按压期延后 storage 零回写（搬运 priority-sort.test.mjs:1077,1284,1439）", async () => {
   const sidebarStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const sidebarControllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
-  const { createSidebarStore, installSidebarPriorityStorageSync } = sidebarStoreMod;
+  const { createSidebarStore } = sidebarStoreMod;
   const { createSidebarController } = sidebarControllerMod;
 
-  assert.equal(typeof installSidebarPriorityStorageSync, "function", "sidebarStore 须导出 installSidebarPriorityStorageSync 供 WorkspaceSidebar 挂载");
+  assert.equal(
+    sidebarStoreMod.installSidebarPriorityStorageSync,
+    undefined,
+    "废弃的 installSidebarPriorityStorageSync 必须删除，跨页优先序监听统一收口至 installSidebarPrioritySortSync",
+  );
 
   // 1) C2-1364（priority-sort:1077）：只读、离线及共享设置未就绪时 setPrioritySort 拒绝改写本地排序且零发保存请求
   const makeControllerEnv = ({ readOnly = false, connected = true, sharedReady = true, sharedError = null, sharedSupported = true }) => {
@@ -773,7 +777,7 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
       ready: true,
       sidebar: { prioritySort: "status", showPinned: false },
     });
-    const disposeSync = installSidebarPriorityStorageSync({ win, doc, sidebarStore: store });
+    const disposeSync = listMod.installSidebarPrioritySortSync({ win, doc, sidebarStore: store });
     const baseIds = ["t1", "t2", "t3", "t4", "t5", "t6"];
     const pendingMap = new Map([
       ["t1", false],
@@ -1028,9 +1032,56 @@ test("[LP-0190] 离线与共享设置未就绪拒绝改写 prioritySort，多标
   assert.equal(pgWrites, writesBeforeMixed + 1, "混合本页权威刷新后松手应落盘最新权威状态");
   pgStore.getState().dispose();
 
-  // 校验 WorkspaceSidebar 生产挂载 installSidebarPriorityStorageSync
+  // OPT-052（阶段 3.9-6）：跨标签页优先序 storage 同步已统一收口至 useWorkspaceRuntime -> installSidebarPrioritySortSync 单一监听入口，
+  // WorkspaceSidebar 不再重复挂载 installSidebarPriorityStorageSync，仅保留隐藏态延后重绘（ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT）
   const sidebarSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  assert.match(sidebarSrc, /installSidebarPriorityStorageSync/, "WorkspaceSidebar 必须在生产挂载跨标签页 storage 只读投影监听");
+  assert.doesNotMatch(sidebarSrc, /\binstallSidebarPriorityStorageSync\b/, "WorkspaceSidebar 不得再重复挂载 installSidebarPriorityStorageSync");
+  assert.match(sidebarSrc, /\bELVES_FLUSH_DEFERRED_SIDEBAR_EVENT\b/, "WorkspaceSidebar 必须保留隐藏态延迟重绘监听");
+
+  // 行为级单次同步断言：单一 installSidebarPrioritySortSync 监听器收到同 scope StorageEvent 只读投影 1 次且零写盘
+  const singleStorage = new Map();
+  let singleWrites = 0;
+  const singleStore = createSidebarStore({
+    localStorage: {
+      getItem: k => (singleStorage.has(k) ? singleStorage.get(k) : null),
+      setItem: (k, v) => {
+        singleWrites += 1;
+        singleStorage.set(k, String(v));
+      },
+      removeItem: k => {
+        singleWrites += 1;
+        singleStorage.delete(k);
+      },
+    },
+  });
+  singleStore.getState().syncSharedPreferences({ scope: "dev-single-sync", epoch: "ep-s1", ready: true, sidebar: { prioritySort: "status" } });
+  const singleListeners = [];
+  const singleWin = {
+    addEventListener: (type, fn) => {
+      if (type === "storage") singleListeners.push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const idx = singleListeners.indexOf(fn);
+      if (idx >= 0) singleListeners.splice(idx, 1);
+    },
+  };
+  const singleDoc = { hidden: false };
+  const stopSingleSync = listMod.installSidebarPrioritySortSync({ win: singleWin, doc: singleDoc, sidebarStore: singleStore });
+  try {
+    assert.equal(singleListeners.length, 1, "跨页优先序同步必须仅注册 1 个 window storage 监听器");
+    const revBefore = singleStore.getState().revision;
+    const writesBefore = singleWrites;
+    singleListeners[0]({
+      key: listMod.recentPriorityOrderStorageKey("dev-single-sync"),
+      newValue: JSON.stringify({ version: 1, order: ["s2", "s1"], pending: ["s2"] }),
+    });
+    assert.equal(singleStore.getState().revision, revBefore + 1, "单次 StorageEvent 应仅投影 sidebarStore 一次");
+    assert.deepEqual(singleStore.getState().priorityStatusOrder?.order, ["s2", "s1"]);
+    assert.equal(singleWrites, writesBefore, "跨页 storage 同步回调严禁回写 localStorage");
+  } finally {
+    stopSingleSync();
+    singleStore.getState().dispose();
+  }
 });
 
 test("[LP-0080] 九态分层边界与焦点保位、冷启动只读投影传参、三端活跃队列 hasActiveQueue 实时同步及侧边队列聚合保位（搬运 priority-sort.test.mjs:989,1121,1695）", async () => {

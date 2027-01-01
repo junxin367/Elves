@@ -2421,7 +2421,7 @@ function getOrCreateMarkdownSession(
   const existing = MARKDOWN_SESSIONS_BY_TOKEN.get(token);
   if (existing) return existing;
   if (!useDocumentWorker) {
-    const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+    const cached = peekSettledMarkdownSnapshot(settledCacheKey, text);
     if (cached) {
       const created: MarkdownIncrementalSession = {
         engineSignature: configSignature,
@@ -2511,7 +2511,7 @@ function resolveMarkdownSyncSnapshot(
     let engine = session.engine;
     let resolved: IncrementalMarkdownSnapshot | null = null;
     if (!engine || !sameConfig) {
-      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+      const cached = peekSettledMarkdownSnapshot(settledCacheKey, text);
       if (cached) {
         session.engine = null;
         session.engineSignature = configSignature;
@@ -2665,7 +2665,7 @@ function useMarkdownContent({
     !workerFailed &&
     typeof Worker === "function";
 
-  const hasSettledCacheHit = !useDocumentWorker && Boolean(peekSettledMarkdownSnapshot(settledCacheKey));
+  const hasSettledCacheHit = !useDocumentWorker && Boolean(peekSettledMarkdownSnapshot(settledCacheKey, text));
   const [sessionToken] = useState<object>(() => ({}));
   const isLongFile = shouldUseChunkedColdParse(sessionToken, configSignature, useDocumentWorker, fileDocument, streaming, hasSettledCacheHit, text.length);
   const [chunkedReadySeq, setChunkedReadySeq] = useState(0);

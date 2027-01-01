@@ -3193,7 +3193,7 @@ test("共享运行时基础基元：format / file-reference / skill-path / sessi
 // 9. core/request-scheduler.js P0 交互读优先级直通
 // ---------------------------------------------------------------------------
 
-test("request-scheduler: turnIndex / turnsAround / hydrateOutput 均归属 P0 交互读优先级且直通不被后台请求阻塞", async () => {
+test("request-scheduler: turnIndex / turnsAround / hydrateOutput 均归属 P0 交互读优先级且直通不被后台请求阻塞（OPT-052 ownsInFlightDedupe）", async () => {
   resetRequestSchedulerForTests();
   try {
     for (const path of ["/api/read/turnIndex", "/api/read/turnsAround", "/api/read/hydrateOutput"]) {
@@ -3227,6 +3227,32 @@ test("request-scheduler: turnIndex / turnsAround / hydrateOutput 均归属 P0 �
     });
     assert.equal(p0GrantedImmediately, true, "aux 槽位占满时 P0 交互读仍须直通不排队");
     for (const r of releases) r();
+
+    // OPT-052（阶段 3.9-6）：runScheduledRequest 必须标注 ownsInFlightDedupe=true，并在带 dedupeKey 路径把同标记透传给 acquireSlot
+    assert.equal(runScheduledRequest.ownsInFlightDedupe, true, "runScheduledRequest 必须标注静态属性 ownsInFlightDedupe = true");
+    let dedupeAcquireFlag = null;
+    await runScheduledRequest({
+      priority: REQUEST_PRIORITY.P0,
+      dedupeKey: "opt052-dedupe-flag",
+      run: async (_sig, acquireSlot) => {
+        dedupeAcquireFlag = acquireSlot?.ownsInFlightDedupe;
+        const release = await acquireSlot();
+        release();
+        return "ok";
+      },
+    });
+    assert.equal(dedupeAcquireFlag, true, "带 dedupeKey 的 runScheduledRequest 传给 run 的 acquireSlot 须标注 ownsInFlightDedupe = true");
+    let plainAcquireFlag = null;
+    await runScheduledRequest({
+      priority: REQUEST_PRIORITY.P0,
+      run: async (_sig, acquireSlot) => {
+        plainAcquireFlag = acquireSlot?.ownsInFlightDedupe;
+        const release = await acquireSlot();
+        release();
+        return "ok";
+      },
+    });
+    assert.notEqual(plainAcquireFlag, true, "无 dedupeKey 的 runScheduledRequest 不应标注 acquireSlot.ownsInFlightDedupe");
   } finally {
     resetRequestSchedulerForTests();
   }

@@ -1196,17 +1196,24 @@ export function WorkspaceApp({
   const derivedCollectedQuoteCount =
     conversation.collectedQuoteCount ?? reader?.collectedQuoteCount ?? (conversation.quotes?.length ?? 0) + (conversation.inlineQuotes?.length ?? 0);
 
+  // 解构所需回调与 ref，避免常驻闭包捕获整包 conversation（含 items）钉死已淘汰会话堆内存（OPT-052）。
+  const {
+    onCopySelection: conversationCopySelection,
+    onExpandComposerAtBottom: conversationExpandComposerAtBottom,
+    composerEditorHandleRef: conversationComposerEditorHandleRef,
+  } = conversation;
+
   const handleQuoteCopySelection = useCallback(
     (text: string, richHtml?: ClipboardHtml) => {
-      if (conversation.onCopySelection) {
-        conversation.onCopySelection(text, richHtml);
+      if (conversationCopySelection) {
+        conversationCopySelection(text, richHtml);
       } else if (richHtml) {
         void copyRichContent({ plain: text, html: richHtml });
       } else {
         void copyText(text);
       }
     },
-    [conversation.onCopySelection],
+    [conversationCopySelection],
   );
 
   const handleReturnFromMobileQuoteScreen = useMemo(
@@ -1220,13 +1227,13 @@ export function WorkspaceApp({
           }
         },
         expandComposer: () => {
-          conversation.onExpandComposerAtBottom?.();
+          conversationExpandComposerAtBottom?.();
         },
         focusComposer: () => {
-          conversation.composerEditorHandleRef?.current?.focus?.();
+          conversationComposerEditorHandleRef?.current?.focus?.();
         },
       }),
-    [activeScopeKey, conversation.composerEditorHandleRef, conversation.onExpandComposerAtBottom, reader, readerStoreHook],
+    [activeScopeKey, conversationComposerEditorHandleRef, conversationExpandComposerAtBottom, reader, readerStoreHook],
   );
 
   const quoteContextRef = useRef({

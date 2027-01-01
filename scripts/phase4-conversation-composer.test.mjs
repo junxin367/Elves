@@ -5325,10 +5325,11 @@ test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录�
     "WorkspaceRootApp 经 transcriptProjectionCache 调用投影必须传入 cwd",
   );
   assert.match(cacheSrc, /projectTurnsToTranscript\(/, "transcriptProjectionCache 必须复用 projectTurnsToTranscript");
+  assert.match(subagentSrc, /useTranscriptProjectionCache\(4\)/, "SubagentSessionView 必须接入容量 4 的 transcriptProjectionCache");
   assert.match(
     subagentSrc,
-    /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,\s*\{[\s\S]*?\bcwd\b/,
-    "SubagentSessionView 调用 projectTurnsToTranscript 必须传入 cwd",
+    /projectionCache\.project\(\{[\s\S]*?projectOptions:\s*\{[\s\S]*?\bcwd\b/,
+    "SubagentSessionView 经 transcriptProjectionCache 调用投影必须传入 cwd",
   );
   assert.match(itemViewsSrc, /onToggle=\{[\s\S]*?onToggleOpen\?\.\(\)/, "EditedFilesSummaryCard 文件行 <details> onToggle 必须触发 onToggleOpen 锚定");
 });
