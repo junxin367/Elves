@@ -186,7 +186,7 @@ pub(super) struct Identity {
     desktop: Option<String>,
     pub scope: String,
     pub email: Option<String>,
-    native_at: u64,
+    pub(super) native_at: u64,
     tier: Option<String>,
     tier_at: u64,
     pub signed_out: bool,
@@ -624,6 +624,7 @@ impl Antigravity {
                             force_tui_email: outcome.prev_signed_out,
                             force_tier_refresh: false,
                             tier_conflict_origin: false,
+                            allow_wake: false,
                         },
                     )
                     .await;
@@ -641,6 +642,7 @@ impl Antigravity {
                         force_tui_email: true,
                         force_tier_refresh: true,
                         tier_conflict_origin: true,
+                        allow_wake: false,
                     },
                 )
                 .await;

@@ -1118,19 +1118,22 @@ pub(crate) async fn cleanup_wsl_undelivered_user_messages(
     let stdin_json = encode_wsl_mailbox_payload(app_data_dir, native_id, mode)?;
     const MAX_STDOUT_BYTES: usize = 256 * 1024;
     const MAX_STDERR_BYTES: usize = 16 * 1024;
-    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-        distribution,
-        user,
-        cd: Some("~"),
-        login_shell: false,
-        script: &WSL_MAILBOX_SCRIPT,
-        script_args: &[],
-        stdin_bytes: &stdin_json,
-        timeout: Duration::from_secs(6),
-        max_stdout_bytes: MAX_STDOUT_BYTES,
-        max_stderr_bytes: MAX_STDERR_BYTES,
-        logger: None,
-    })
+    let output = crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user,
+            cd: Some("~"),
+            login_shell: false,
+            script: &WSL_MAILBOX_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &stdin_json,
+            timeout: Duration::from_secs(6),
+            max_stdout_bytes: MAX_STDOUT_BYTES,
+            max_stderr_bytes: MAX_STDERR_BYTES,
+            logger: None,
+        },
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
     .await
     .map_err(|err| format!("WSL 信箱清理执行失败：{err}"))?;
     if !output.status.success() {

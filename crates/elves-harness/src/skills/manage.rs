@@ -47,6 +47,7 @@ impl http::ExtensionManageHandler for SkillsEndpoint {
 pub(super) async fn acquire_skills_write_baseline(
     ctx: &http::ExtensionRequestCtx,
     expected_registry_rev: &str,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<
     (
         RwLockWriteGuard<'static, ()>,
@@ -61,7 +62,7 @@ pub(super) async fn acquire_skills_write_baseline(
         "skillsSettings",
         expected_registry_rev,
         REGISTRY_CONFLICT_MSG,
-        load_live_state_for_write(&ctx.state),
+        load_live_state_for_write(&ctx.state, wake_scope),
         |live| live.rev.as_str(),
     )
     .await
@@ -73,9 +74,15 @@ pub(super) async fn finish_skills_mutation(
     sync_report: Option<actions::SyncReport>,
 ) -> Result<Response, SkillError> {
     notify_skills_mutated(&ctx.state, true).await;
-    let (live_after, seq) = load_live_state(&ctx.state, false)
-        .await
-        .map_err(post_commit_read_error)?;
+    // OPT-046（R2-MUST-1）：写后回读统一走 RequireRunning（刚被写操作唤醒的目标实例已 Running，
+    // 其余未勾选的 Stopped WSL 保持零唤醒离线态）。
+    let (live_after, seq) = load_live_state(
+        &ctx.state,
+        false,
+        crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+    )
+    .await
+    .map_err(post_commit_read_error)?;
     let body_json = build_matrix_json(&live_after, seq, ctx.is_desktop, ctx.read_only);
     Ok(actions::build_post_commit_response(
         body_json,
@@ -95,11 +102,11 @@ struct UpsertRequest<'a> {
     requested_instances: Option<Vec<String>>,
 }
 
-struct UpsertSyncPlan {
-    link_targets: Vec<NativeSkillsSnapshot>,
-    disable_targets: Vec<NativeSkillsSnapshot>,
-    skipped_offline: Vec<Value>,
-    already_linked_instances: Vec<String>,
+pub(super) struct UpsertSyncPlan {
+    pub(super) link_targets: Vec<NativeSkillsSnapshot>,
+    pub(super) disable_targets: Vec<NativeSkillsSnapshot>,
+    pub(super) skipped_offline: Vec<Value>,
+    pub(super) already_linked_instances: Vec<String>,
 }
 
 fn parse_upsert_request(payload: &Value) -> Result<UpsertRequest<'_>, SkillError> {
@@ -199,7 +206,7 @@ async fn prepare_upsert_bundle(
     Ok(next_bundle)
 }
 
-fn plan_upsert_targets(
+pub(super) fn plan_upsert_targets(
     mode: &str,
     id: &str,
     live: &LiveSkillsState,
@@ -405,8 +412,12 @@ async fn handle_upsert(
     ctx.require_desktop_management("仅 Elves 本机可写端支持新增或编辑 Skill")?;
     let req = parse_upsert_request(payload)?;
 
+    let wake_scope = crate::extension_store::transport::ExtensionWakeScope::for_upsert(
+        req.mode,
+        req.requested_instances.as_deref(),
+    );
     let (_write_guard, authorization, live) =
-        acquire_skills_write_baseline(&ctx, req.expected_registry_rev).await?;
+        acquire_skills_write_baseline(&ctx, req.expected_registry_rev, wake_scope).await?;
     if req.mode == "create"
         && live
             .doc
@@ -608,8 +619,12 @@ async fn handle_delete(
     let expected_registry_rev = http::require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = http::parse_expected_instance_revisions(payload);
 
-    let (_write_guard, authorization, live) =
-        acquire_skills_write_baseline(&ctx, expected_registry_rev).await?;
+    let (_write_guard, authorization, live) = acquire_skills_write_baseline(
+        &ctx,
+        expected_registry_rev,
+        crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+    )
+    .await?;
     let Some(delete_entry) = live.doc.skills.get(id) else {
         return Err(SkillError::new(404, "该 Skill 已不存在，请重新读取"));
     };

@@ -216,6 +216,17 @@ async fn execute_codex_claude_settings(
             "该 Codex 实例的独立执行适配器尚未接入，未改投本机实例",
         ));
     }
+    // OPT-046：外层 settings 分发在 handle_codex_claude_update_operation / probe_codex_claude_metadata
+    // 及触碰 target.path（WSL UNC 9P）前统一执行唤醒策略门控：
+    // save / checkUpdate / upgrade 走 AllowWake(UserConfigSave)；
+    // read（含默认首屏 general 与 mcp/skills/hooks）仅在显式 forceReload/manualRefresh/allowWake 时唤醒，
+    // 其余被动切页严格保持 RequireRunning 零唤醒，杜绝前置探测或 9P 读盘架空 claude_mcp 门控。
+    let read_wake_policy = settings_wake_policy(
+        matches!(operation, "save" | "checkUpdate" | "upgrade"),
+        force_reload,
+        payload,
+    );
+    guard_settings_wsl_path(&target.path, read_wake_policy, "实例配置").await?;
     let (update_check_json, upgrade_result_json) = handle_codex_claude_update_operation(
         state,
         target,
@@ -263,7 +274,7 @@ async fn execute_codex_claude_settings(
     // 纯外部 RPC 探测（resetMemories / 刷新 model_catalog / connection_view）一律移出写锁临界区。
     if operation == "save" {
         let _write_serial = permissions::config_lock_for(instance, true).await;
-        let (text, revision) = permissions::read_file(&target.path)?;
+        let (text, revision) = permissions::read_file_with_policy(&target.path, read_wake_policy)?;
         let document = native_document(&target.backend, &text)?;
         apply_codex_claude_save(
             state,
@@ -294,7 +305,7 @@ async fn execute_codex_claude_settings(
     // 写锁已释放：以按实例隔离的共享读锁读取一致的配置文件与偏好快照并拼装视图，读完即刻放锁。
     let (mut response, document, preference_entry) = {
         let _read_serial = permissions::config_lock_for(instance, false).await;
-        let (text, revision) = permissions::read_file(&target.path)?;
+        let (text, revision) = permissions::read_file_with_policy(&target.path, read_wake_policy)?;
         let document = native_document(&target.backend, &text)?;
         let (response, preference_entry) = build_codex_claude_response_locked(
             state,
@@ -343,6 +354,11 @@ async fn execute_codex_claude_settings(
         response["installResult"] = install;
     }
     if ["skills", "mcp", "hooks"].contains(&section) {
+        let inventory_wake_policy = settings_wake_policy(
+            matches!(operation, "save" | "checkUpdate" | "upgrade"),
+            force_reload,
+            payload,
+        );
         response["inventory"] = load_codex_claude_extension_inventory(
             state,
             target,
@@ -350,6 +366,7 @@ async fn execute_codex_claude_settings(
             section,
             &document,
             authorization,
+            inventory_wake_policy,
         )
         .await?;
     }
@@ -1361,6 +1378,7 @@ async fn load_codex_claude_extension_inventory(
     section: &str,
     document: &Value,
     authorization: &HarnessAuthorization,
+    claude_mcp_wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<Value, ApiError> {
     let mut inventory = extension_view(section, &target.backend, document)?;
     if target.backend == "codex" && ["skills", "hooks"].contains(&section) {
@@ -1411,7 +1429,170 @@ async fn load_codex_claude_extension_inventory(
             .claude_config
             .as_ref()
             .ok_or_else(|| ApiError::new(409, "未检测到 Claude 实例运行配置"))?;
-        inventory = claude_mcp(state, claude_config, authorization).await?;
+        inventory = claude_mcp(state, claude_config, authorization, claude_mcp_wake_policy).await?;
     }
     Ok(inventory)
+}
+
+fn claude_mcp_wake_policy(force_reload: bool, payload: &Value) -> crate::wsl_gateway::WakePolicy {
+    if force_reload || payload["manualRefresh"] == true || payload["allowWake"] == true {
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserManualRefresh)
+    } else {
+        crate::wsl_gateway::WakePolicy::RequireRunning
+    }
+}
+
+pub(super) fn settings_wake_policy(
+    write_like: bool,
+    force_reload: bool,
+    payload: &Value,
+) -> crate::wsl_gateway::WakePolicy {
+    if write_like {
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave)
+    } else {
+        claude_mcp_wake_policy(force_reload, payload)
+    }
+}
+
+pub(super) async fn guard_settings_wsl_path(
+    path: &std::path::Path,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+    label: &str,
+) -> Result<(), ApiError> {
+    crate::wsl_gateway::guard_wsl_unc_path(path, wake_policy)
+        .await
+        .map_err(|stopped| {
+            ApiError::new(
+                503,
+                format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒以读取{label}",
+                    stopped.distro
+                ),
+            )
+            .with_error_code("WSL_STOPPED")
+        })
+}
+
+#[cfg(all(test, windows))]
+mod opt046_must4_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opt046_must4_claude_mcp_wake_policy_and_stopped_gate() {
+        use crate::wsl_gateway::{WakePolicy, WakeReason};
+        assert_eq!(
+            claude_mcp_wake_policy(false, &json!({})),
+            WakePolicy::RequireRunning
+        );
+        assert_eq!(
+            settings_wake_policy(true, false, &json!({})),
+            WakePolicy::AllowWake(WakeReason::UserConfigSave)
+        );
+        for (force, payload) in [
+            (true, json!({})),
+            (false, json!({"manualRefresh": true})),
+            (false, json!({"allowWake": true})),
+        ] {
+            assert_eq!(
+                claude_mcp_wake_policy(force, &payload),
+                WakePolicy::AllowWake(WakeReason::UserManualRefresh)
+            );
+        }
+
+        let distro = "opt046-must4-claude-mcp";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let dir = tempfile::tempdir().unwrap();
+        let wsl_env = crate::preferences::test_wsl_environment(distro);
+        crate::preferences::fixture_environments(dir.path(), vec![wsl_env]).await;
+        let controller = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let dev = controller
+            .auth
+            .attach_test_desktop_device("must4-desktop")
+            .await;
+        let auth = controller.authorization(dev.clone(), None);
+        let web = WebState {
+            desktop: true,
+            controller,
+            settings: crate::RemoteAccessSettings::default(),
+        };
+        let cfg = crate::claude::WslConfig {
+            distribution: distro.into(),
+            user: "elves-test".into(),
+            executable: "/usr/local/bin/claude".into(),
+        };
+        let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+        let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+        // 1) 从外层真实分发入口 settings_inner 发起默认首屏 general 与 mcp 的被动只读（forceReload=false）：
+        //    必须在进入 probe_codex_claude_metadata 或触碰 target.path（9P）前即被 RequireRunning 拦住返 503。
+        for (backend, section) in [
+            ("claude", "general"),
+            ("claude", "mcp"),
+            ("antigravity", "mcp"),
+        ] {
+            let err = settings_inner(
+                &web,
+                dev.clone(),
+                json!({
+                    "instanceId": crate::instances::id(backend, distro, "elves-test"),
+                    "section": section,
+                    "operation": "read",
+                    "forceReload": false
+                }),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                503,
+                "{backend}/{section} 停机只读须返 503"
+            );
+            assert_eq!(err.error_code(), Some("WSL_STOPPED"));
+        }
+        let b_after_outer =
+            crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+        assert!(
+            b_after_outer >= b0 + 3,
+            "外层 settings_inner 读取停机 WSL Claude(general/mcp) 与 AGY(mcp) 设置前均须命中 RequireRunning 门控"
+        );
+        // 2) 内层 claude_mcp 在 RequireRunning 下同样零唤醒返回 503。
+        let err = claude_mcp(&web, &cfg, &auth, WakePolicy::RequireRunning)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), 503);
+        crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(distro, w0, b0, 4);
+
+        // 3) R2-MUST-4：AGY operation="upgrade" 在停机 WSL 下须走 AllowWake，绝不因 RequireRunning 返 503 吞掉 upgradeResult。
+        let w_pre_upg = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+        let upg_res = settings_inner(
+            &web,
+            dev,
+            json!({
+                "instanceId": crate::instances::id("antigravity", distro, "elves-test"),
+                "section": "general",
+                "operation": "upgrade",
+                "forceReload": false
+            }),
+            false,
+        )
+        .await;
+        match &upg_res {
+            Ok(body) => assert!(
+                body["upgradeResult"].is_object(),
+                "AGY upgrade 成功响应必须保留 upgradeResult"
+            ),
+            Err(err) => assert_ne!(
+                err.error_code(),
+                Some("WSL_STOPPED"),
+                "AGY operation=upgrade 不得被 RequireRunning 返 WSL_STOPPED 吞掉 upgradeResult：{}",
+                err.message
+            ),
+        }
+        assert!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro)
+                >= w_pre_upg + 2,
+            "AGY upgrade 在 agy_update 与 antigravity_settings 门控均须经 AllowWake 记账"
+        );
+    }
 }

@@ -772,6 +772,25 @@ impl AuthRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) async fn attach_test_desktop_device(&self, id: &str) -> Device {
+        let now = elves_core::now_ms();
+        let device = Device {
+            id: id.to_owned(),
+            name: "Elves 桌面测试".into(),
+            token_hash: elves_core::sha256_hex(&format!("{id}-token")),
+            client_id_hash: String::new(),
+            key_id: crate::desktop::DEVICE_KEY_ID.into(),
+            created_at_ms: now,
+            expires_at_ms: u64::MAX,
+            last_seen_at_ms: now,
+            public_origin: None,
+        };
+        self.set_desktop_device_for_test(Some(device.clone())).await;
+        self.set_desktop_running_for_test(true);
+        device
+    }
+
+    #[cfg(test)]
     pub(crate) fn update_access_policy_for_test(&self, update: impl FnOnce(&mut AccessPolicy)) {
         let mut policy = self
             .access_policy

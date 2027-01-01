@@ -1757,8 +1757,15 @@ impl Antigravity {
         force: bool,
         need_commands: bool,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
-        self.probe_catalog_inner(config, cwd, force, need_commands, None)
-            .await
+        self.probe_catalog_inner(
+            config,
+            cwd,
+            force,
+            need_commands,
+            None,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
     }
 
     pub(super) async fn probe_catalog_with_login_email(
@@ -1769,8 +1776,17 @@ impl Antigravity {
         need_commands: bool,
         known_email: Option<&str>,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
-        self.probe_catalog_inner(config, cwd, force, need_commands, known_email)
-            .await
+        self.probe_catalog_inner(
+            config,
+            cwd,
+            force,
+            need_commands,
+            known_email,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserManualRefresh,
+            ),
+        )
+        .await
     }
 
     async fn probe_catalog_inner(
@@ -1780,8 +1796,13 @@ impl Antigravity {
         force: bool,
         need_commands: bool,
         known_email: Option<&str>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
         crate::instances::validate_instance_env_config(config)?;
+        // OPT-046（MUST-1）：WSL 探测入口先按 wake_policy 经网关门控，防止 Stopped WSL 触碰 9P 或冷启 agy acp。
+        if !config.is_local() {
+            crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy).await?;
+        }
         let inst_id = config.instance_id();
         let cwd_key = Self::command_catalog_cwd_key(config, cwd);
         let cmd_cache_key = (inst_id.clone(), cwd_key.clone());
@@ -1931,8 +1952,7 @@ impl Antigravity {
                 .catalog_probe_attempts
                 .fetch_add(1, Ordering::Relaxed);
             let (client, mut channels) =
-                AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, None, false, None)
-                    .await?;
+                AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, wake_policy).await?;
             let mut temp_session_id: Option<String> = None;
             let outcome = async {
                 let init = client.initialize().await?;
@@ -1975,7 +1995,8 @@ impl Antigravity {
                 }
                 let mut models = projection::normalize_models_from_setup(&setup);
                 if models["data"].as_array().is_none_or(Vec::is_empty)
-                    && let Some(fallback) = usage::probe_models_cli(&config_owned).await
+                    && let Some(fallback) =
+                        usage::probe_models_cli(&config_owned, wake_policy).await
                 {
                     models = fallback;
                 }
@@ -2439,6 +2460,9 @@ impl Antigravity {
         {
             return effective;
         }
+        if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
+            return false;
+        }
         self.probe_catalog(config, cwd, false)
             .await
             .is_ok_and(|(_, cmds)| cmds.supports_native_goal == Some(true))
@@ -2454,6 +2478,10 @@ impl Antigravity {
         let service = self.clone();
         let cfg = config.clone();
         runtime.spawn(async move {
+            // OPT-046（MUST-1）：后台单飞刷新对 WSL 统一前置 RequireRunning，Stopped 时静默跳过零唤醒。
+            if !cfg.is_local() && !service.is_wsl_running(&cfg.distribution).await {
+                return;
+            }
             let Some(_guard) = service.catalog_store.try_begin_refresh(inst_id) else {
                 return;
             };
@@ -2463,12 +2491,172 @@ impl Antigravity {
         });
     }
 
+    /// OPT-046（MUST-1 / OPT-061 隔离）：纯本机 L1/L2 读取同实例缓存目录与内置命令
+    /// （绝不触碰 9P `gemini_root` 或调 `quota_identity(config)`；优先核对内存 `self.quota_identities`，
+    /// 服务冷重启内存为空时回退纯本机 SQLite `account_profile::read_active_account`：
+    /// 已登出直接返回 `(None, None)`，缺少有效账号指纹时不复活旧内置命令且不污染内存缓存）。
+    async fn load_persisted_catalog_and_commands_without_9p(
+        &self,
+        inst_id: &str,
+    ) -> (Option<CachedCatalog>, Option<InstanceCachedCommands>) {
+        let mem_identity = self.quota_identities.lock().await.get(inst_id).cloned();
+        let effective_scope_hash = if let Some(id) = mem_identity {
+            if id.signed_out {
+                return (None, None);
+            }
+            (!id.scope.is_empty()).then(|| Self::hash_account_scope(&id.scope))
+        } else {
+            let dir = self.directory.clone();
+            let inst_owned = inst_id.to_owned();
+            let persisted = tokio::task::spawn_blocking(move || {
+                crate::account_profile::read_active_account(&dir, &inst_owned)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(record) = persisted {
+                if record.is_signed_out() {
+                    return (None, None);
+                }
+                record.metadata["scope"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(Self::hash_account_scope)
+            } else {
+                None
+            }
+        };
+        let catalog = match self.catalog_store.get_any(inst_id).await {
+            Some((cat, _)) => Some(cat),
+            None => self
+                .catalog_store
+                .restore_from_disk(inst_id, CachedCatalog::from_persisted)
+                .await
+                .map(|(cat, _)| cat),
+        };
+        let Some(scope_hash) = effective_scope_hash else {
+            return (catalog, None);
+        };
+        let expected_ver_val = catalog.as_ref().map(|cat| &cat.agent_info["version"]);
+        let expected_ver_str = expected_ver_val
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        let min_valid_epoch = self.current_command_epoch(inst_id);
+        let mem_cmds = self
+            .instance_command_catalogs
+            .lock()
+            .await
+            .get(inst_id)
+            .filter(|c| {
+                c.has_usable_snapshot()
+                    && c.matches_epoch(min_valid_epoch)
+                    && c.matches_version(expected_ver_str)
+                    && c.matches_account(scope_hash)
+            })
+            .cloned();
+        let cmds = match mem_cmds {
+            Some(c) => Some(c),
+            None => {
+                self.restore_instance_commands_from_disk(
+                    inst_id,
+                    expected_ver_val,
+                    Some(scope_hash),
+                )
+                .await
+            }
+        };
+        (catalog, cmds)
+    }
+
+    fn catalog_native_capabilities(cat: &CachedCatalog, goal: Option<bool>) -> Value {
+        json!({
+            "goal": goal,
+            "compact": true,
+            "fork": cat.supports_session_fork,
+            "forkHistory": cat.supports_fork_history(),
+            "side": cat.supports_side_threads,
+        })
+    }
+
+    async fn try_stopped_wsl_models_fallback(
+        &self,
+        config: &EnvConfig,
+    ) -> anyhow::Result<Option<Value>> {
+        if config.is_local() || self.is_wsl_running(&config.distribution).await {
+            return Ok(None);
+        }
+        let inst_id = config.instance_id();
+        let (catalog, cmds) = self
+            .load_persisted_catalog_and_commands_without_9p(&inst_id)
+            .await;
+        if let Some(cat) = catalog {
+            let mut decorated = crate::instance_settings::decorate_model_visibility(
+                &self.directory,
+                &inst_id,
+                cat.models.clone(),
+            )?;
+            decorated["nativeCapabilities"] =
+                Self::catalog_native_capabilities(&cat, cmds.and_then(|c| c.supports_native_goal));
+            // OPT-046（R2-MUST-3）：停机回退旧盘缓存也恒标 catalogComplete=false，防止前端覆写 loadedAt。
+            decorated["catalogComplete"] = json!(false);
+            decorated["wslStopped"] = json!(true);
+            return Ok(Some(decorated));
+        }
+        Ok(Some(json!({
+            "ok": true,
+            "backend": "antigravity",
+            "instanceId": inst_id,
+            "data": [],
+            "catalogComplete": false,
+            "wslStopped": true,
+        })))
+    }
+
+    async fn try_stopped_wsl_skills_fallback(
+        &self,
+        config: &EnvConfig,
+        cwd: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        if config.is_local() || self.is_wsl_running(&config.distribution).await {
+            return Ok(None);
+        }
+        let inst_id = config.instance_id();
+        let (catalog, cmds) = self
+            .load_persisted_catalog_and_commands_without_9p(&inst_id)
+            .await;
+        if let (Some(cat), Some(cmds)) = (catalog, cmds) {
+            return Ok(Some(json!({
+                "ok": true,
+                "backend": "antigravity",
+                "instanceId": inst_id,
+                "cwd": cwd,
+                "globalPaths": [],
+                "data": cmds.commands,
+                "nativeCapabilities": Self::catalog_native_capabilities(&cat, cmds.supports_native_goal),
+                "wslStopped": true,
+            })));
+        }
+        // OPT-046（R2-MUST-3）：无任何有效持久化缓存时返回 503，避免前端写入空数组毒化 1h/7d 技能缓存。
+        Err(error(
+            503,
+            format!(
+                "WSL 发行版 {} 当前已停止，暂不自动唤醒以探测技能目录",
+                config.distribution
+            ),
+        ))
+    }
+
     pub(crate) async fn models_in(
         self: &Arc<Self>,
         config: EnvConfig,
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
+        if let Some(fallback) = self.try_stopped_wsl_models_fallback(&config).await? {
+            return Ok(fallback);
+        }
         let inst_id = config.instance_id();
         let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
         let (catalog, cmds) = if !force {
@@ -2587,6 +2775,10 @@ impl Antigravity {
         let cfg = config.clone();
         runtime.spawn(async move {
             let _guard = guard;
+            // OPT-046（MUST-1）：后台单飞刷新对 WSL 统一前置 RequireRunning，Stopped 时静默跳过零唤醒。
+            if !cfg.is_local() && !service.is_wsl_running(&cfg.distribution).await {
+                return;
+            }
             let _ = service
                 .probe_catalog_with_options(&cfg, "", false, true)
                 .await;
@@ -2599,6 +2791,9 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
+        if let Some(fallback) = self.try_stopped_wsl_skills_fallback(&config, cwd).await? {
+            return Ok(fallback);
+        }
         let inst_id = config.instance_id();
         let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
         let (catalog, cmds) = if !force {
@@ -3199,7 +3394,12 @@ impl Antigravity {
             return Ok(Value::Null);
         }
         let c = self.conversation(id).await?;
-        let root = self.resolve_gemini_root(&c.config).await;
+        // OPT-046：15s sessionMetrics 后台轮询对 Stopped WSL 严禁触发 9P 目录扫描，跳过 root 直接复用既有存储指标。
+        let root = if !c.config.is_local() && !self.is_wsl_running(&c.config.distribution).await {
+            None
+        } else {
+            self.resolve_gemini_root(&c.config).await
+        };
         self.session_metrics_from_root(c, root).await
     }
 
@@ -3285,6 +3485,15 @@ impl Antigravity {
         let Some(root_probe) = root.cloned() else {
             return Some(None);
         };
+        if crate::wsl_gateway::guard_wsl_unc_path(
+            &root_probe,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+        {
+            return Some(None);
+        }
         let native_probe = native_id.to_owned();
         tokio::task::spawn_blocking(move || {
             local_store::find_metrics_transcript_file_checked(&root_probe, &native_probe)
@@ -3327,6 +3536,17 @@ impl Antigravity {
             root,
             cold_transcript_file,
         ))
+    }
+
+    async fn guard_metrics_root(root: Option<PathBuf>) -> Option<PathBuf> {
+        let candidate = root?;
+        crate::wsl_gateway::guard_wsl_unc_path(
+            &candidate,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .ok()
+        .map(|()| candidate)
     }
 
     pub(super) async fn session_metrics_from_root(
@@ -3377,7 +3597,7 @@ impl Antigravity {
             .and_then(|t| t["id"].as_str())
             .map(str::to_owned);
         // 若刚完成 `/rewind` 且原生转录文件尚未增长超过回退水位，跳过旧尾部统计避免把已回退轮次用量写回。
-        let snapshot = if let Some(root) = root.clone() {
+        let snapshot = if let Some(root) = Self::guard_metrics_root(root.clone()).await {
             let native_id = c.native_id.clone();
             let rewound_len = c.rewound_transcript_len;
             let directory = self.directory.clone();

@@ -325,7 +325,25 @@ fn run_wsl_hooks_script_sync(distribution: &str, user: &str, req: &Value) -> any
     }
     let payload = WSL_MANAGED_HOOKS_SCRIPT.encode_payload(&req_bytes);
     let bootstrap = WSL_MANAGED_HOOKS_SCRIPT.bootstrap();
-    let mut cmd = elves_core::process::hidden_command("wsl.exe");
+    let token = crate::wsl_gateway::next_wsl_token();
+    let mut cmd = elves_core::process::hidden_command(crate::wsl_gateway::resolve_wsl_executable());
+    cmd.env(crate::wsl_gateway::WSL_TOKEN_ENV, &token);
+    let existing_wslenv = std::env::var_os("WSLENV").unwrap_or_default();
+    let existing_wslenv_str = existing_wslenv.to_string_lossy();
+    let merged_wslenv = if existing_wslenv_str.is_empty() {
+        std::ffi::OsString::from(crate::wsl_gateway::WSL_TOKEN_ENV)
+    } else if existing_wslenv_str
+        .split(':')
+        .any(|entry| entry.split('/').next() == Some(crate::wsl_gateway::WSL_TOKEN_ENV))
+    {
+        existing_wslenv
+    } else {
+        let mut combined = existing_wslenv;
+        combined.push(":");
+        combined.push(crate::wsl_gateway::WSL_TOKEN_ENV);
+        combined
+    };
+    cmd.env("WSLENV", merged_wslenv);
     cmd.args([
         "--distribution",
         distribution,
@@ -368,8 +386,26 @@ fn run_wsl_hooks_script_sync(distribution: &str, user: &str, req: &Value) -> any
             Some(status) => break status,
             None => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // OPT-046：超时先按 ELVES_WSL_TOKEN 清理 Linux 侧再等待桥接自然退出，最后才兜底 kill。
+                    crate::antigravity::wsl_lifecycle::run_wsl_env_cleanup_sync(
+                        distribution,
+                        user,
+                        crate::wsl_gateway::WSL_TOKEN_ENV,
+                        &token,
+                    );
+                    let grace_end = std::time::Instant::now() + Duration::from_millis(500);
+                    let mut exited = false;
+                    while std::time::Instant::now() < grace_end {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            exited = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     anyhow::bail!("在 WSL 发行版 {distribution} 中写入受管钩子超时");
                 }
                 std::thread::sleep(Duration::from_millis(40));

@@ -48,11 +48,6 @@ pub(crate) fn test_environment(
 // WSL2 首次冷启内核及并发拉起多个停止中的发行版时，单个发行版冷启即可达 4～5 秒；
 // 放宽探测上限至 20 秒避免启动高峰误杀新发行版（热态仅约 200ms，不增加正常路径耗时）。
 const DETECTION_TIMEOUT: Duration = Duration::from_secs(20);
-const RUNNING_WSL_TIMEOUT: Duration = Duration::from_secs(8);
-// 用户要求（2026-12-09）：共享运行中 WSL 发行版列表缓存（5s + singleflight），
-// 让同一次侧栏刷新中的 Antigravity / Claude 发现、外部占用与环境探测共用一份状态快照，
-// 既不反复拉起 `wsl.exe --list --running --quiet`，也绝不唤醒已停止的 WSL 发行版。
-const RUNNING_WSL_CACHE_TTL: Duration = Duration::from_secs(5);
 // 运行中且已成功探测的 WSL 静态元数据（home/user/CLI 路径）在后台非强制刷新时 5 分钟内直接复用，
 // 避免每 60 秒对运行中发行版重复拉起 `sh -c`。
 const RUNNING_WSL_REPROBE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -63,6 +58,38 @@ const ENV_CACHE_FRESH_TTL: Duration = Duration::from_secs(60);
 // 仅当 `wsl --list` 列表命令本身失败/超时时缩短缓存 TTL 为 5 秒；
 // 单个 WSL 发行版探测超时改由按发行版独立指数退避吸收，避免引发全局 5 秒雪崩冷启。
 const ENV_CACHE_DEGRADED_TTL: Duration = Duration::from_secs(5);
+// 用户拍板（2026-12-28 OPT-046 决策 1A）：
+// - WSL 时区探测结果内存缓存 15 分钟，减少后台额度刷新期对 WSL 登录 Shell 的重复探针；
+// - Running WSL 在 Elves 内连续空闲满 5 分钟（0 活跃会话/宿主、无新轮次且未跨过最近 resetsAt）暂停后台 60s 额度探测。
+pub(crate) const WSL_TIMEZONE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const QUOTA_IDLE_PAUSE_THRESHOLD: Duration = Duration::from_secs(5 * 60);
+const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
+pub(crate) const WSL_TIMEZONE_PROBE_SCRIPT_SH: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
+
+static WSL_TIMEZONE_PROBE_PY: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_timezone_probe.py",
+        r#"import os, sys, time
+tz = os.environ.get("TZ", "")
+dt = time.strftime("%Y-%m-%d %H:%M:%S %Z %z")
+try:
+    lt = os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else ""
+except Exception:
+    lt = ""
+sys.stdout.write(f"__ELVES_TZ__{tz}\n__ELVES_DATE__{dt}\n__ELVES_LOCALTIME__{lt}")
+"#,
+    );
+
+#[derive(Clone)]
+struct CachedWslTimeZone {
+    checked_at: Instant,
+    time_zone: Option<String>,
+}
+
+static WSL_TIMEZONE_CACHE: OnceLock<
+    std::sync::RwLock<HashMap<(String, String), CachedWslTimeZone>>,
+> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,12 +131,6 @@ struct InflightEnvRefresh {
     started_at: Instant,
     force: bool,
     rx: tokio::sync::watch::Receiver<Option<Arc<EnvSnapshot>>>,
-}
-
-#[derive(Clone)]
-struct RunningWslCacheEntry {
-    checked_at: Instant,
-    distributions: Arc<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,18 +182,6 @@ impl Drop for EnvRefreshGuard {
     }
 }
 
-struct RunningWslInflightGuard;
-
-impl Drop for RunningWslInflightGuard {
-    fn drop(&mut self) {
-        if let Some(inflight) = RUNNING_WSL_INFLIGHT.get()
-            && let Ok(mut guard) = inflight.lock()
-        {
-            *guard = None;
-        }
-    }
-}
-
 static ENV_REFRESH_SEQ: AtomicU64 = AtomicU64::new(1);
 static ENVIRONMENTS: OnceLock<std::sync::RwLock<HashMap<PathBuf, Arc<EnvSnapshot>>>> =
     OnceLock::new();
@@ -180,11 +189,6 @@ static ENV_REFRESH_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, Inflight
     OnceLock::new();
 static ENV_PROBE_LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
     OnceLock::new();
-static RUNNING_WSL_CACHE: OnceLock<std::sync::RwLock<Option<RunningWslCacheEntry>>> =
-    OnceLock::new();
-static RUNNING_WSL_INFLIGHT: OnceLock<
-    std::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<Arc<Vec<String>>>>>>,
-> = OnceLock::new();
 static WSL_PROBE_RECORDS: OnceLock<
     std::sync::Mutex<HashMap<PathBuf, HashMap<String, WslProbeRecord>>>,
 > = OnceLock::new();
@@ -290,46 +294,184 @@ fn native_environment() -> Environment {
     }
 }
 
+fn is_wsl_command(command: &Command) -> bool {
+    Path::new(command.as_std().get_program())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl")
+        })
+}
+
+fn extract_wsl_target_from_command(command: &Command) -> Option<crate::wsl_gateway::WslTarget> {
+    let args: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut distro: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg
+            .strip_prefix("--distribution=")
+            .or_else(|| arg.strip_prefix("-d="))
+        {
+            distro = Some(val.to_owned());
+        } else if let Some(val) = arg
+            .strip_prefix("--user=")
+            .or_else(|| arg.strip_prefix("-u="))
+        {
+            user = Some(val.to_owned());
+        } else {
+            match arg {
+                "--distribution" | "-d" => {
+                    if let Some(val) = args.get(i + 1) {
+                        distro = Some(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--user" | "-u" => {
+                    if let Some(val) = args.get(i + 1) {
+                        user = Some(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--exec" | "-e" => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    distro.map(|d| crate::wsl_gateway::WslTarget::new(&d, user.as_deref()))
+}
+
+async fn run_supervised_wsl_command_output(
+    mut command: Command,
+    timeout: Duration,
+    capture_stderr: bool,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> std::io::Result<Option<std::process::Output>> {
+    let target = extract_wsl_target_from_command(&command);
+    if let Some(wsl_target) = target.as_ref() {
+        crate::wsl_gateway::check_wsl_wake(&wsl_target.distro_lower, wake_policy)
+            .await
+            .map_err(|stopped| std::io::Error::other(stopped.to_string()))?;
+    }
+    let token = crate::wsl_gateway::next_wsl_token();
+    crate::wsl_gateway::inject_wsl_token_env(&mut command, &token);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(false);
+    crate::process::apply_hidden_tokio_flags(&mut command);
+    let child = command.spawn()?;
+    let supervised = crate::wsl_gateway::SupervisedWslChild::from_spawned(child, target, token);
+    // 短查询不发送 stdin 数据：复用网关统一 wait_supervised_output 收集输出并在超时时走 4 阶段优雅回收。
+    crate::wsl_gateway::supervision::wait_supervised_output(supervised, timeout).await
+}
+
+fn log_environment_probe_failure(
+    diagnostic_target: Option<&str>,
+    reason: &str,
+    started: Instant,
+    timeout: Option<Duration>,
+    error: Option<&std::io::Error>,
+) {
+    let Some(target) = diagnostic_target else {
+        return;
+    };
+    let mut detail = json!({
+        "target": target,
+        "reason": reason,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+    });
+    if let Some(map) = detail.as_object_mut() {
+        if let Some(limit) = timeout {
+            map.insert("timeoutMs".into(), json!(limit.as_millis() as u64));
+        }
+        if let Some(err) = error {
+            map.insert("error".into(), json!(err.to_string()));
+        }
+    }
+    let _ =
+        crate::diagnostic_log::append_diagnostic_log("harness.environment_probe_failed", detail);
+}
+
 async fn output_with_options(
     mut command: Command,
     timeout: Duration,
     diagnostic_target: Option<&str>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<Vec<u8>, ApiError> {
     let started = Instant::now();
-    command.stdin(Stdio::null()).kill_on_drop(true);
-    if diagnostic_target.is_none() {
-        command.stderr(Stdio::null());
-    }
-    crate::process::apply_hidden_tokio_flags(&mut command);
-    let output = match tokio::time::timeout(timeout, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            if let Some(target) = diagnostic_target {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "harness.environment_probe_failed",
-                    json!({
-                        "target": target,
-                        "reason": "spawn_failed",
-                        "elapsedMs": started.elapsed().as_millis() as u64,
-                        "error": error.to_string(),
-                    }),
+    let output = if is_wsl_command(&command) {
+        match run_supervised_wsl_command_output(
+            command,
+            timeout,
+            diagnostic_target.is_some(),
+            wake_policy,
+        )
+        .await
+        {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                log_environment_probe_failure(
+                    diagnostic_target,
+                    "timeout",
+                    started,
+                    Some(timeout),
+                    None,
                 );
+                return Err(ApiError::new(504, "环境检测超时"));
             }
-            return Err(ApiError::new(503, "无法读取运行环境"));
+            Err(error) => {
+                log_environment_probe_failure(
+                    diagnostic_target,
+                    "spawn_failed",
+                    started,
+                    None,
+                    Some(&error),
+                );
+                return Err(ApiError::new(503, "无法读取运行环境"));
+            }
         }
-        Err(_) => {
-            if let Some(target) = diagnostic_target {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "harness.environment_probe_failed",
-                    json!({
-                        "target": target,
-                        "reason": "timeout",
-                        "timeoutMs": timeout.as_millis() as u64,
-                        "elapsedMs": started.elapsed().as_millis() as u64,
-                    }),
+    } else {
+        command.stdin(Stdio::null()).kill_on_drop(true);
+        if diagnostic_target.is_none() {
+            command.stderr(Stdio::null());
+        }
+        crate::process::apply_hidden_tokio_flags(&mut command);
+        match tokio::time::timeout(timeout, command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                log_environment_probe_failure(
+                    diagnostic_target,
+                    "spawn_failed",
+                    started,
+                    None,
+                    Some(&error),
                 );
+                return Err(ApiError::new(503, "无法读取运行环境"));
             }
-            return Err(ApiError::new(504, "环境检测超时"));
+            Err(_) => {
+                log_environment_probe_failure(
+                    diagnostic_target,
+                    "timeout",
+                    started,
+                    Some(timeout),
+                    None,
+                );
+                return Err(ApiError::new(504, "环境检测超时"));
+            }
         }
     };
     if !output.status.success() || output.stdout.len() > 64 * 1024 {
@@ -391,41 +533,21 @@ async fn output_with_options(
     Ok(output.stdout)
 }
 
+pub(super) async fn output_with_policy(
+    command: Command,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Result<Vec<u8>, ApiError> {
+    output_with_options(command, DETECTION_TIMEOUT, None, wake_policy).await
+}
+
 pub(super) async fn output(command: Command) -> Result<Vec<u8>, ApiError> {
-    output_with_options(command, DETECTION_TIMEOUT, None).await
-}
-
-async fn query_running_wsl_distributions_raw() -> Vec<String> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args(["--list", "--running", "--quiet"]);
-    match output_with_options(command, RUNNING_WSL_TIMEOUT, None).await {
-        Ok(bytes) => wsl_names(&bytes),
-        Err(error) => {
-            if crate::antigravity::wsl_lifecycle::is_wsl_service_resource_error(
-                &error.message,
-                None,
-            ) {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "harness.running_wsl_system_error",
-                    json!({ "error": error.message }),
-                );
-            }
-            Vec::new()
-        }
-    }
-}
-
-fn update_running_wsl_cache(distributions: Vec<String>) -> Arc<Vec<String>> {
-    let shared = Arc::new(distributions);
-    let cache = RUNNING_WSL_CACHE.get_or_init(|| std::sync::RwLock::new(None));
-    *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(RunningWslCacheEntry {
-        checked_at: Instant::now(),
-        distributions: shared.clone(),
-    });
-    shared
+    output_with_policy(
+        command,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserManualRefresh,
+        ),
+    )
+    .await
 }
 
 /// 判断指定发行版名称是否出现在给定的运行中 WSL 列表内（大小写不敏感）。
@@ -436,66 +558,226 @@ pub(super) fn distribution_in_running_list(distribution: &str, running: &[String
             .any(|name| name.eq_ignore_ascii_case(distribution))
 }
 
-/// 直接刷新一次运行中 WSL 发行版列表并回写 5s 共享缓存；不启动任何已停止发行版。
+/// 直接刷新一次运行中 WSL 发行版列表并回写网关共享缓存；不启动任何已停止发行版。
 async fn running_wsl_distributions_fresh() -> Vec<String> {
-    let list = query_running_wsl_distributions_raw().await;
-    update_running_wsl_cache(list).as_ref().clone()
+    crate::wsl_gateway::running_wsl_distributions_fresh().await
 }
 
-/// 当前已在运行的 WSL 发行版名称（5s 内存缓存 + singleflight 去重，不唤醒未运行发行版）；
-/// 供后台只读发现、外部占用探测、环境探测及自动更新门禁共用。
-/// 读取失败（含没有任何发行版在运行时 `wsl.exe` 的非零退出）一律按都未运行处理。
+/// 用户要求（2026-12-09）：共享运行中 WSL 发行版列表缓存（含 singleflight 去重），
+/// 让同一次侧栏刷新中的 Antigravity / Claude 发现、外部占用与环境探测共用一份状态快照，
+/// 既不反复拉起 `wsl.exe --list --running --quiet`，也绝不唤醒已停止的 WSL 发行版。
+/// OPT-046 收编至 `wsl_gateway` 统一 1.5s 缓存 + singleflight 唯一真源。
 pub(super) async fn running_wsl_distributions() -> Vec<String> {
-    if !cfg!(windows) {
-        return Vec::new();
+    crate::wsl_gateway::running_wsl_distributions().await
+}
+
+/// 构造无窗口、去垫片且受管（`kill_on_drop(false)`）的 WSL 时区回退探测命令（Claude 与 Antigravity 共用唯一实现）。
+pub(crate) fn build_wsl_time_zone_command(distribution: &str, user: &str) -> Command {
+    let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
+    command
+        .args([
+            "--distribution",
+            distribution,
+            "--user",
+            user,
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            "exec \"$@\"",
+            "--",
+            "sh",
+            "-c",
+            WSL_TIMEZONE_PROBE_SCRIPT_SH,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// 用户拍板（2026-12-28 OPT-046 决策 1A）：WSL 时区内存缓存 15 分钟（Claude 与 Antigravity 共用）。
+/// - 缓存命中直接返回，避免每次 60s 额度刷新额外拉起登录 Shell 探针；
+/// - 缓存未命中时前置 `RequireRunning` 零唤醒：优先走常驻 `wsl_worker` 守护池，缺失 python3 时平滑回退受管 sh/date 探测。
+pub(crate) async fn wsl_time_zone_cached(distribution: &str, user: &str) -> Option<String> {
+    if distribution.trim().is_empty() || !cfg!(windows) {
+        return None;
     }
-    if let Some(entry) = RUNNING_WSL_CACHE
-        .get_or_init(|| std::sync::RwLock::new(None))
+    let cache_key = (
+        distribution.trim().to_ascii_lowercase(),
+        user.trim().to_owned(),
+    );
+    let cache = WSL_TIMEZONE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Some(entry) = cache
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        && entry.checked_at.elapsed() < RUNNING_WSL_CACHE_TTL
+        .get(&cache_key)
+        .filter(|entry| entry.checked_at.elapsed() < WSL_TIMEZONE_CACHE_TTL)
     {
-        return entry.distributions.as_ref().clone();
+        return entry.time_zone.clone();
     }
-    for _ in 0..2 {
-        let mut rx = {
-            let inflight = RUNNING_WSL_INFLIGHT.get_or_init(|| std::sync::Mutex::new(None));
-            let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.as_ref() {
-                existing.clone()
-            } else {
-                let (tx, rx) = tokio::sync::watch::channel(None);
-                *guard = Some(rx.clone());
-                drop(guard);
-                tokio::spawn(async move {
-                    let _guard = RunningWslInflightGuard;
-                    let shared =
-                        update_running_wsl_cache(query_running_wsl_distributions_raw().await);
-                    let _ = tx.send(Some(shared));
-                });
-                rx
+    if crate::wsl_gateway::check_wsl_wake(
+        distribution,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .await
+    .is_err()
+    {
+        return None;
+    }
+    if crate::wsl_gateway::check_wsl_backoff(distribution).is_some() {
+        return None;
+    }
+    let output = match crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user,
+            cd: Some("~"),
+            login_shell: true,
+            script: &WSL_TIMEZONE_PROBE_PY,
+            script_args: &[],
+            stdin_bytes: &[],
+            timeout: TIMEZONE_PROBE_TIMEOUT,
+            max_stdout_bytes: MAX_TIMEZONE_PROBE_BYTES,
+            max_stderr_bytes: 4 * 1024,
+            logger: None,
+        },
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => std::process::Output {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        },
+        Err(err) if err.is_wsl_stopped() => return None,
+        _ => {
+            if crate::wsl_gateway::check_wsl_wake(
+                distribution,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .is_err()
+                || crate::wsl_gateway::check_wsl_backoff(distribution).is_some()
+            {
+                return None;
             }
-        };
-        loop {
-            if let Some(shared) = rx.borrow().clone() {
-                return shared.as_ref().clone();
-            }
-            if rx.changed().await.is_err() {
-                break;
-            }
+            let command = build_wsl_time_zone_command(distribution, user);
+            run_supervised_wsl_command_output(
+                command,
+                TIMEZONE_PROBE_TIMEOUT,
+                true,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .ok()??
+        }
+    };
+    let stdout_text = crate::wsl_gateway::decode_wsl_output(&output.stdout);
+    let stderr_text = crate::wsl_gateway::decode_wsl_output(&output.stderr);
+    let wsl_err = crate::wsl_gateway::extract_wsl_system_error(&output.stdout, &output.stderr);
+    if wsl_err.is_some()
+        || (!output.status.success()
+            && (crate::wsl_gateway::is_wsl_service_resource_error(
+                &stdout_text,
+                output.status.code(),
+            ) || crate::wsl_gateway::is_wsl_service_resource_error(
+                &stderr_text,
+                output.status.code(),
+            )))
+    {
+        let detail = wsl_err.unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
+        crate::wsl_gateway::record_wsl_system_failure(distribution, detail);
+        return None;
+    }
+    crate::wsl_gateway::record_wsl_success(distribution);
+    if !output.status.success() || output.stdout.len() > MAX_TIMEZONE_PROBE_BYTES {
+        return None;
+    }
+    let resolved = crate::account_profile::time_zone_from_probe(&stdout_text);
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 64 && !guard.contains_key(&cache_key) {
+        guard.retain(|_, v| v.checked_at.elapsed() < WSL_TIMEZONE_CACHE_TTL);
+        if guard.len() >= 64 {
+            guard.clear();
         }
     }
-    running_wsl_distributions_fresh().await
+    guard.insert(
+        cache_key,
+        CachedWslTimeZone {
+            checked_at: Instant::now(),
+            time_zone: resolved.clone(),
+        },
+    );
+    resolved
 }
 
-/// 被动后台 WSL 门禁：检查目标发行版当前是否处于 `Running` 状态（命中 5s 共享缓存）。
-pub(super) async fn is_wsl_distribution_running(distribution: &str) -> bool {
-    if distribution.is_empty() || !cfg!(windows) {
+/// 用户拍板（2026-12-28 OPT-046 决策 1A）：判定 `Running` WSL 发行版是否满足后台 60s 额度自动轮询静默保眠条件：
+/// 仅当以下条件同时满足时暂停发起原生 CLI 额度探测并返回现有缓存快照，确保 Sidecar 归零、WSL2 可自然休眠：
+/// 1) 已有可展示的额度对象快照；
+/// 2) 发行版距上次前台活跃已连续空闲满 5 分钟（`wsl_gateway::idle_duration >= QUOTA_IDLE_PAUSE_THRESHOLD`）；
+/// 3) 当前该发行版无活跃会话与无活跃宿主（`!has_active_session_or_host`）；
+/// 4) 自上次额度快照采集（`observedAtMs`）以来该发行版无新完成轮次（`latest_turn_updated_at_ms <= observed_at_ms`）；
+/// 5) 额度快照未跨过最近 `resetsAt`（`!usage_has_expired_window(usage, now_ms)`）。
+pub(crate) fn should_pause_running_wsl_quota_poll(
+    distribution: &str,
+    has_active_session_or_host: bool,
+    latest_turn_updated_at_ms: u64,
+    usage: &Value,
+    now_ms: u64,
+) -> bool {
+    if distribution.trim().is_empty() || !usage.is_object() || has_active_session_or_host {
         return false;
     }
-    let running = running_wsl_distributions().await;
-    distribution_in_running_list(distribution, &running)
+    if crate::wsl_gateway::idle_duration(distribution) < QUOTA_IDLE_PAUSE_THRESHOLD {
+        return false;
+    }
+    let observed_at_ms = usage["observedAtMs"].as_u64().unwrap_or(0);
+    if observed_at_ms > 0 && latest_turn_updated_at_ms > observed_at_ms {
+        return false;
+    }
+    !crate::quota_snapshot::usage_has_expired_window(usage, now_ms)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_wsl_time_zone_cache_for_test(
+    distribution: &str,
+    user: &str,
+    time_zone: Option<String>,
+    age: Duration,
+) {
+    let key = (
+        distribution.trim().to_ascii_lowercase(),
+        user.trim().to_owned(),
+    );
+    let checked_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    WSL_TIMEZONE_CACHE
+        .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            CachedWslTimeZone {
+                checked_at,
+                time_zone,
+            },
+        );
+}
+
+#[cfg(test)]
+pub(crate) fn clear_wsl_time_zone_cache_for_test(distribution: &str, user: &str) {
+    let key = (
+        distribution.trim().to_ascii_lowercase(),
+        user.trim().to_owned(),
+    );
+    if let Some(cache) = WSL_TIMEZONE_CACHE.get() {
+        cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
 }
 
 fn wsl_names(bytes: &[u8]) -> Vec<String> {
@@ -539,7 +821,11 @@ fn inherited_windows_executable(path: &str) -> bool {
     })
 }
 
-async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
+async fn probe_wsl(
+    distribution: String,
+    configured: &Value,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Environment {
     let selected = configured["distribution"]
         .as_str()
         .is_some_and(|name| name.eq_ignore_ascii_case(&distribution));
@@ -556,7 +842,7 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
         codex_home: String::new(),
         claude_home: String::new(),
     };
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
     command.args(["--distribution", &environment.distribution]);
     if selected && let Some(user) = configured["user"].as_str().filter(|user| !user.is_empty()) {
         command.args(["--user", user]);
@@ -571,7 +857,7 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
     script.push_str(" 'end'");
     command.args(["--exec", "sh", "-c", &script]);
     let target_label = format!("wsl:{}", environment.distribution);
-    match output_with_options(command, DETECTION_TIMEOUT, Some(&target_label)).await {
+    match output_with_options(command, DETECTION_TIMEOUT, Some(&target_label), wake_policy).await {
         Ok(bytes) => {
             let text = crate::antigravity::wsl_lifecycle::decode_wsl_output(&bytes);
             let fields: Vec<_> = text.lines().collect();
@@ -849,6 +1135,17 @@ fn decide_wsl_probe(
     if force {
         return WslProbeDecision::ProbeNow;
     }
+    // OPT-046（决策 1A 保眠协同）：Running WSL 连续前台空闲满 5 分钟且已有有效缓存时，
+    // 后台常规刷新直接复用缓存，不按 5 分钟周期反复重探打断 WSL2 自然休眠。
+    if let Some(entry) = best_valid
+        && crate::wsl_gateway::idle_duration(distribution) >= QUOTA_IDLE_PAUSE_THRESHOLD
+    {
+        return WslProbeDecision::Reuse(normalize_reused_wsl_entry(
+            entry.clone(),
+            distribution,
+            configured,
+        ));
+    }
     if let Some(rec) = matching_record {
         if rec.next_retry_at.is_some_and(|until| now < until) {
             let entry = best_valid
@@ -907,10 +1204,15 @@ async fn probe_all_environments(directory: PathBuf, seq: u64, force: bool) -> Ar
     let mut values = vec![local_env];
     let mut degraded = false;
     if cfg!(windows) {
-        let mut command = crate::process::hidden_tokio_command("wsl.exe");
+        let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
         command.args(["--list", "--quiet"]);
         let (list_result, running_names) = tokio::join!(
-            output_with_options(command, DETECTION_TIMEOUT, Some("wsl:list")),
+            output_with_options(
+                command,
+                DETECTION_TIMEOUT,
+                Some("wsl:list"),
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            ),
             running_wsl_distributions_fresh()
         );
         match list_result {
@@ -952,7 +1254,25 @@ async fn probe_all_environments(directory: PathBuf, seq: u64, force: bool) -> Ar
                 }
                 let probed_results = stream::iter(to_probe.into_iter().map(|(index, name)| {
                     let configured = configured.clone();
-                    async move { (index, name.clone(), probe_wsl(name, &configured).await) }
+                    let wake_policy = if force {
+                        crate::wsl_gateway::WakePolicy::AllowWake(
+                            crate::wsl_gateway::WakeReason::UserManualRefresh,
+                        )
+                    } else if distribution_in_running_list(&name, &running_names) {
+                        crate::wsl_gateway::WakePolicy::RequireRunning
+                    } else {
+                        // 未建档新发行版一次性冷建档允许唤醒，但不刷新 5 分钟前台活跃时钟。
+                        crate::wsl_gateway::WakePolicy::AllowWake(
+                            crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+                        )
+                    };
+                    async move {
+                        (
+                            index,
+                            name.clone(),
+                            probe_wsl(name, &configured, wake_policy).await,
+                        )
+                    }
                 }))
                 .buffered(3)
                 .collect::<Vec<_>>()
@@ -1521,6 +1841,7 @@ async fn probe_verified_wsl_environment(
     context: &Value,
     backend: &str,
     distribution: &str,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<Environment, ApiError> {
     let user = context["wslUser"]
         .as_str()
@@ -1532,6 +1853,7 @@ async fn probe_verified_wsl_environment(
     Ok(probe_wsl(
         distribution.to_owned(),
         &json!({"distribution": distribution, "user": user}),
+        wake_policy,
     )
     .await)
 }
@@ -1664,7 +1986,10 @@ pub(crate) async fn known_engine_roots_and_homes(
     (trusted_roots, engine_homes, user_homes)
 }
 
-pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, ApiError> {
+pub(super) async fn harness_file_roots_with_policy(
+    context: &Value,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Result<Vec<PathBuf>, ApiError> {
     // 用户要求文件访问覆盖当前 harness 的配置、指令、Skill 和插件；
     // 目录只由服务端确认的实例推导，不能接受客户端指定用户目录或借用另一实例。
     // 新建会话按 projectId 读取 workspaceContext 时不含 threadId / backend / instanceId，
@@ -1687,6 +2012,16 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
         }
         let cached_wsl_envs = cached_valid_wsl_environments(None).await;
         for env in &cached_wsl_envs {
+            if matches!(wake_policy, crate::wsl_gateway::WakePolicy::RequireRunning)
+                && crate::wsl_gateway::check_wsl_wake(
+                    &env.distribution,
+                    crate::wsl_gateway::WakePolicy::RequireRunning,
+                )
+                .await
+                .is_err()
+            {
+                continue;
+            }
             for b in ["claude", "antigravity"] {
                 if let Ok(roots) = harness_roots(env, b) {
                     for root in roots {
@@ -1700,6 +2035,9 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
         return Ok(all_roots);
     }
     let backend = context["backend"].as_str().unwrap_or("codex");
+    let wsl_distro = context["wslDistribution"]
+        .as_str()
+        .filter(|name| valid_distribution_name(name));
     let environment = match backend {
         "codex"
             if context["instanceId"]
@@ -1708,26 +2046,21 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
         {
             native_environment()
         }
-        "claude" => {
-            let distribution = context["wslDistribution"]
-                .as_str()
-                .filter(|name| valid_distribution_name(name));
-            if let Some(distribution) = distribution {
-                probe_verified_wsl_environment(context, backend, distribution).await?
-            } else if context["instanceId"].as_str() == Some("claude:local") {
+        "claude" | "antigravity" => {
+            if let Some(distribution) = wsl_distro {
+                if crate::wsl_gateway::check_wsl_wake(distribution, wake_policy)
+                    .await
+                    .is_err()
+                {
+                    return Ok(Vec::new());
+                }
+                probe_verified_wsl_environment(context, backend, distribution, wake_policy).await?
+            } else if backend == "antigravity"
+                || context["instanceId"].as_str() == Some("claude:local")
+            {
                 native_environment()
             } else {
                 return Err(ApiError::new(403, "无法确认会话所属的 Claude 实例"));
-            }
-        }
-        "antigravity" => {
-            let distribution = context["wslDistribution"]
-                .as_str()
-                .filter(|name| valid_distribution_name(name));
-            if let Some(distribution) = distribution {
-                probe_verified_wsl_environment(context, backend, distribution).await?
-            } else {
-                native_environment()
             }
         }
         _ => return Err(ApiError::new(403, "该会话实例尚不支持引擎文件访问")),
@@ -1929,6 +2262,27 @@ async fn instructions_inner(
     }
     let environments = detect(&state.controller.state_dir, false).await;
     let (path, display) = instruction_target(&environments, &payload)?;
+    // 用户确认（OPT-046 1-c2 / .md 场景 3）：
+    // - 切页被动读取 WSL CLAUDE.md / GEMINI.md 前置 guard_wsl_unc_path(..., RequireRunning)，停机零唤醒；
+    // - 用户点击保存或手动重读（manualRefresh/allowWake）传 AllowWake(UserConfigSave)；
+    // - 保持 read_instruction 对符号链接返回 403 不变。
+    let allow_wake = writing || payload["manualRefresh"] == true || payload["allowWake"] == true;
+    let wake_policy = if allow_wake {
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave)
+    } else {
+        crate::wsl_gateway::WakePolicy::RequireRunning
+    };
+    crate::wsl_gateway::guard_wsl_unc_path(&path, wake_policy)
+        .await
+        .map_err(|stopped| {
+            ApiError::new(
+                503,
+                format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；请先启动该 WSL 实例或在保存指令时按需唤醒",
+                    stopped.distro
+                ),
+            )
+        })?;
     let _lock = INSTRUCTION_WRITE
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -1996,6 +2350,104 @@ pub(super) async fn instructions_read_value(
     payload: Value,
 ) -> Result<Value, ApiError> {
     instructions_inner(state, device, payload, true).await
+}
+
+/// 用户拍板（2026-12-28 OPT-046 决策 1A）：Claude 与 Antigravity 共用的 WSL 额度探测静默保眠与停机零唤醒门控唯一实现。
+/// - 前台交互（点开弹窗、手动刷新或账号核验）立即刷新发行版前台活跃时钟并放行；
+/// - 后台自动轮询遇 `Stopped` WSL 前置 `RequireRunning` 零唤醒；
+/// - 后台自动轮询遇 `Running` WSL 连续空闲满 5 分钟（0 活跃会话/宿主、无新轮次且未跨过最近 `resetsAt`）暂停拉起原生 CLI。
+pub(crate) async fn allow_wsl_quota_probe_shared<F, Fut>(
+    distribution: &str,
+    is_local: bool,
+    interactive: bool,
+    cached_usage: &Value,
+    activity_fn: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = (bool, u64)>,
+{
+    if is_local {
+        return true;
+    }
+    if interactive {
+        crate::wsl_gateway::record_foreground_activity(distribution);
+        let _ = crate::wsl_gateway::check_wsl_wake(
+            distribution,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserManualRefresh,
+            ),
+        )
+        .await;
+        return true;
+    }
+    if crate::wsl_gateway::check_wsl_wake(
+        distribution,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    let (has_active, latest_updated) = activity_fn().await;
+    !should_pause_running_wsl_quota_poll(
+        distribution,
+        has_active,
+        latest_updated,
+        cached_usage,
+        elves_core::now_ms(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_wsl_environment(distro: &str) -> Environment {
+    Environment {
+        id: format!("wsl:{distro}"),
+        label: format!("WSL · {distro}"),
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        home: "/home/elves-test".into(),
+        claude_executable: "/home/elves-test/.local/bin/claude".into(),
+        executables: BTreeMap::from([
+            ("claude".into(), "/home/elves-test/.local/bin/claude".into()),
+            (
+                "antigravity".into(),
+                "/home/elves-test/.local/bin/agy".into(),
+            ),
+        ]),
+        configured: false,
+        error: None,
+        codex_home: "/home/elves-test/.codex".into(),
+        claude_home: "/home/elves-test/.claude".into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_mixed_extension_environments(
+    home: &Path,
+    claude_distro: &str,
+    agy_distro: &str,
+) -> Vec<Environment> {
+    let mut e_claude = test_wsl_environment(claude_distro);
+    e_claude.executables.remove("antigravity");
+    let mut e_agy = test_wsl_environment(agy_distro);
+    e_agy.executables.remove("claude");
+    e_agy.claude_executable.clear();
+    let local = Environment {
+        id: "local".into(),
+        label: "Local".into(),
+        distribution: String::new(),
+        user: String::new(),
+        home: home.to_string_lossy().into_owned(),
+        claude_executable: String::new(),
+        executables: BTreeMap::from([("codex".into(), "codex".into())]),
+        configured: false,
+        error: None,
+        codex_home: home.join(".codex").to_string_lossy().into_owned(),
+        claude_home: home.join(".claude").to_string_lossy().into_owned(),
+    };
+    vec![local, e_claude, e_agy]
 }
 
 pub(super) async fn instructions(
@@ -2335,10 +2787,15 @@ mod tests {
             json!({"backend":"claude","wslDistribution":"Other"}),
         ] {
             assert_eq!(
-                harness_file_roots(&context)
-                    .await
-                    .unwrap_err()
-                    .status_code(),
+                harness_file_roots_with_policy(
+                    &context,
+                    crate::wsl_gateway::WakePolicy::AllowWake(
+                        crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+                    ),
+                )
+                .await
+                .unwrap_err()
+                .status_code(),
                 403
             );
         }
@@ -2365,9 +2822,14 @@ mod tests {
         .unwrap();
         fixture_environments(temp.path(), vec![wsl_env.clone()]).await;
 
-        let roots = harness_file_roots(&json!({"threadId": null, "projectId": "proj-1"}))
-            .await
-            .unwrap();
+        let roots = harness_file_roots_with_policy(
+            &json!({"threadId": null, "projectId": "proj-1"}),
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+            ),
+        )
+        .await
+        .unwrap();
         for backend in ["claude", "antigravity"] {
             for expected in harness_roots(&local_env, backend).unwrap() {
                 assert!(
@@ -2521,7 +2983,7 @@ mod tests {
             "有效正缓存与无 CLI 负缓存均应持久化，探测失败的无效环境不得落盘"
         );
         let now = Instant::now();
-        let running = vec!["wsl-cc-us".to_owned()];
+        let running = vec!["opt046-probe-test".to_owned()];
 
         // 1) 已停止且命中磁盘持久缓存（正缓存与无 CLI 负缓存）的发行版：无论 force 真假均复用缓存，绝不唤醒。
         for force in [false, true] {
@@ -2685,6 +3147,7 @@ mod tests {
 
         // 5) 正在运行的发行版：5 分钟热态复用；独立退避期内复用历史有效值；force=true 立即重探；
         //    切换 configured.user 时即使在 5 分钟热复用期内也立即重探。
+        crate::wsl_gateway::record_foreground_activity("opt046-probe-test");
         let fresh_rec = WslProbeRecord {
             target_user: None,
             last_valid: Some(cached_entry.clone()),
@@ -2695,7 +3158,7 @@ mod tests {
         };
         assert!(matches!(
             decide_wsl_probe(
-                "wsl-cc-us",
+                "opt046-probe-test",
                 &running,
                 Some(&fresh_rec),
                 None,
@@ -2707,11 +3170,11 @@ mod tests {
         ));
         assert!(matches!(
             decide_wsl_probe(
-                "wsl-cc-us",
+                "opt046-probe-test",
                 &running,
                 Some(&fresh_rec),
                 None,
-                &json!({"distribution": "wsl-cc-us", "user": "alice"}),
+                &json!({"distribution": "opt046-probe-test", "user": "alice"}),
                 false,
                 now,
             ),
@@ -2719,7 +3182,7 @@ mod tests {
         ));
         assert!(matches!(
             decide_wsl_probe(
-                "wsl-cc-us",
+                "opt046-probe-test",
                 &running,
                 Some(&fresh_rec),
                 None,
@@ -2733,7 +3196,7 @@ mod tests {
             target_user: None,
             last_valid: Some(cached_entry),
             latest: Environment {
-                distribution: "wsl-cc-us".into(),
+                distribution: "opt046-probe-test".into(),
                 ..failed_env
             },
             probed_at: Some(now),
@@ -2741,7 +3204,7 @@ mod tests {
             next_retry_at: Some(now + Duration::from_secs(60)),
         };
         match decide_wsl_probe(
-            "wsl-cc-us",
+            "opt046-probe-test",
             &running,
             Some(&backed_off),
             None,
@@ -2763,6 +3226,41 @@ mod tests {
             wsl_exponential_backoff(2, WSL_PROBE_BACKOFF_BASE, WSL_PROBE_BACKOFF_MAX),
             Duration::from_secs(60)
         );
+        // 决策 1A：Running WSL 连续前台空闲满 5 分钟时，常规后台刷新复用缓存，仅 force=true 允许重探。
+        let idle_distro = "opt046-idle-wsl-probe";
+        crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(
+            idle_distro,
+            QUOTA_IDLE_PAUSE_THRESHOLD + Duration::from_secs(60),
+        );
+        let idle_running = vec![idle_distro.into()];
+        let idle_stale = WslProbeRecord {
+            probed_at: Some(now - RUNNING_WSL_REPROBE_TTL - Duration::from_secs(5)),
+            ..fresh_rec
+        };
+        assert!(matches!(
+            decide_wsl_probe(
+                idle_distro,
+                &idle_running,
+                Some(&idle_stale),
+                None,
+                &json!({}),
+                false,
+                now
+            ),
+            WslProbeDecision::Reuse(_)
+        ));
+        assert!(matches!(
+            decide_wsl_probe(
+                idle_distro,
+                &idle_running,
+                Some(&idle_stale),
+                None,
+                &json!({}),
+                true,
+                now
+            ),
+            WslProbeDecision::ProbeNow
+        ));
         assert_eq!(
             wsl_exponential_backoff(10, WSL_PROBE_BACKOFF_BASE, WSL_PROBE_BACKOFF_MAX),
             WSL_PROBE_BACKOFF_MAX
@@ -2823,5 +3321,112 @@ mod tests {
             .write()
             .unwrap()
             .remove(&dir);
+    }
+
+    #[tokio::test]
+    async fn opt046_1c2_instructions_passive_read_blocks_stopped_wsl_without_wake_and_preserves_symlink_403()
+     {
+        let (_dir, auth) = crate::tests::harness_fixture().await;
+        let state = WebState {
+            desktop: true,
+            controller: auth.controller.clone(),
+            settings: super::super::RemoteAccessSettings::default(),
+        };
+        let distro = "opt046-1c2-instr-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        fixture_environments(
+            &auth.controller.state_dir,
+            vec![test_wsl_environment(distro)],
+        )
+        .await;
+
+        let before = crate::wsl_gateway::metrics_snapshot();
+        for backend in ["claude", "antigravity"] {
+            let inst_id = super::super::instances::id(backend, distro, "elves-test");
+            let err = instructions_read_value(
+                &state,
+                auth.device.clone(),
+                json!({ "instanceId": inst_id }),
+            )
+            .await
+            .expect_err("Stopped WSL 被动读取指令文件必须拦截返回离线错");
+            assert_eq!(
+                err.status_code(),
+                503,
+                "Stopped WSL 被动读取 CLAUDE.md/GEMINI.md 应返回 503 离线提示，实际：{err:?}"
+            );
+        }
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert!(
+            after.blocked_stopped_count >= before.blocked_stopped_count + 2,
+            "Stopped WSL 被动读取必须命中 wsl_gateway RequireRunning 计数"
+        );
+
+        TEST_ENVIRONMENTS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .await
+            .remove(&auth.controller.state_dir);
+
+        // 同步验证 L1836 拒绝符号链接/重解析点返回 403 契约保持不变；
+        // Windows 宿主机缺乏 SeCreateSymbolicLinkPrivilege 时回退免特权 NTFS 目录联接（mklink /J），确保断言真实执行而非静默跳过。
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("real.md");
+        std::fs::write(&target, "secret").unwrap();
+        let link = temp.path().join("CLAUDE.md");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if linked {
+            let err = read_instruction(&link).unwrap_err();
+            assert_eq!(err.status_code(), 403, "符号链接指令文件必须继续返回 403");
+        } else {
+            let real_dir = temp.path().join("real_dir");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let junction = temp.path().join("GEMINI.md");
+            crate::antigravity::local_store::create_test_dir_link(&junction, &real_dir);
+            let err = read_instruction(&junction).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                403,
+                "重解析点/目录联接指令目标必须严格返回 403"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opt046_1c3_wsl_time_zone_cache_reuses_15_min_entry_and_blocks_stopped_when_expired() {
+        let distro = "opt046-1c3-tz-cache";
+        let user = "elves-test";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+
+        // 1) 15 分钟有效期内直接命中内存缓存，返回缓存值（若未命中缓存则会被 Stopped 门控拦截返回 None）。
+        seed_wsl_time_zone_cache_for_test(
+            distro,
+            user,
+            Some("Asia/Shanghai".into()),
+            Duration::from_secs(600),
+        );
+        assert_eq!(
+            wsl_time_zone_cached(distro, user).await.as_deref(),
+            Some("Asia/Shanghai")
+        );
+
+        // 2) 超过 15 分钟缓存失效后重新探测：Stopped WSL 走 RequireRunning 零唤醒拦截并返回 None。
+        let before_expired = crate::wsl_gateway::metrics_snapshot();
+        seed_wsl_time_zone_cache_for_test(
+            distro,
+            user,
+            Some("Asia/Shanghai".into()),
+            WSL_TIMEZONE_CACHE_TTL + Duration::from_secs(5),
+        );
+        assert_eq!(wsl_time_zone_cached(distro, user).await, None);
+        let after_miss = crate::wsl_gateway::metrics_snapshot();
+        assert!(after_miss.blocked_stopped_count > before_expired.blocked_stopped_count);
+
+        clear_wsl_time_zone_cache_for_test(distro, user);
     }
 }

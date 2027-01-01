@@ -233,7 +233,7 @@ pub(crate) async fn mention_search_value(
 pub(super) async fn mention_search_value_with_options<F, Fut>(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
     budgets: MentionSearchBudgets,
     fetch_status: F,
 ) -> Result<Value, ApiError>
@@ -246,6 +246,10 @@ where
         .check()
         .await
         .map_err(crate::authorization_error)?;
+    // 用户确认（OPT-046 1-c1）：后台 `@` 提及索引预扫描传 `passive: true` 时前置 `RequireRunning` 零唤醒；
+    // 用户主动输入 `@` 搜索默认走 `AllowWake(UserExplicitWorkspaceRead)`。
+    let explicit_passive = super::take_passive_flag(&mut payload)?;
+    let wake_policy = super::workspace_wake_policy(explicit_passive.unwrap_or(false));
     let obj = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "工作区检索参数无效"))?;
@@ -278,10 +282,31 @@ where
     crate::workspace_identity(&identity)?;
 
     let request_deadline = Instant::now() + budgets.request_timeout;
+    let (pre_cwd, pre_context) =
+        crate::workspace_file_context_with_policy(state, &identity, &authorization, wake_policy)
+            .await?;
+    if let Err(stopped) = super::check_workspace_wsl_paths(&pre_cwd, None, wake_policy).await {
+        authorization
+            .check()
+            .await
+            .map_err(crate::authorization_error)?;
+        return Ok(json!({
+            "ok": true,
+            "root": elves_core::strip_verbatim_prefix(&pre_cwd, false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "query": query,
+            "truncated": false,
+            "items": [],
+            "wslStopped": true,
+            "offline": true,
+            "message": format!("WSL 发行版 {} 当前已停止，已跳过后台索引预扫描", stopped.distro),
+        }));
+    }
     let (root, context, snapshot, changes) = tokio::time::timeout(budgets.request_timeout, async {
-        let (cwd, context) =
-            crate::workspace_file_context(state, &identity, &authorization).await?;
-        let root = match resolve_workspace_root(cwd, &authorization).await {
+        let (cwd, context) = (pre_cwd, pre_context);
+        let root = match resolve_workspace_root_with_policy(cwd, &authorization, wake_policy).await
+        {
             Ok(root) => root,
             Err(error) if error.status_code() == 504 => {
                 return Err(ApiError::new(503, error.message));

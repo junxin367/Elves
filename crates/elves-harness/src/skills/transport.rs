@@ -8,7 +8,7 @@
 //!   顶层 `exclude` 数组独立启停（无损保留已有 `entries`/`inherits` 等字段），绝不锁定控件；
 //! - 本机 Claude：通过 NTFS Directory Junction 链接 `<claude_home>/skills/<id>` -> `~/.agents/skills/<id>`，
 //!   启用时清理 `settings.json` 中残留 `skillOverrides[name]="off"`，停用时仅移除 Junction；
-//! - WSL Claude 与 WSL Antigravity：共用单一嵌入式 `wsl_skill_store.py`，经 `hidden_tokio_command("wsl.exe")` 同步：
+//! - WSL Claude 与 WSL Antigravity：共用单一嵌入式 `wsl_skill_store.py`，经 `wsl_worker`/`wsl_gateway` 去垫片优雅同步：
 //!   WSL Claude 与独立 WSL Antigravity 使用指向 `/mnt/<drive>/.../.agents/skills/<id>` 的 Linux 软链，
 //!   若 WSL 用户的 `~/.agents/skills` 已直接共享宿主机源目录，WSL Antigravity 同样通过 `~/.gemini/config/skills.json` 顶层 `exclude` 独立启停。
 use std::collections::{BTreeMap, HashSet};
@@ -198,6 +198,7 @@ pub(crate) fn resolve_targets(
 pub(crate) async fn read_all_snapshots_with_hint(
     targets: &[SkillTarget],
     hint: Option<Arc<CanonicalScanHint>>,
+    wake_scope: &crate::extension_store::transport::ExtensionWakeScope,
 ) -> Vec<NativeSkillsSnapshot> {
     let (local_jobs, wsl_groups) = partition_local_and_wsl_targets(targets);
 
@@ -250,9 +251,13 @@ pub(crate) async fn read_all_snapshots_with_hint(
     }
 
     let wsl_meta_shared = (!wsl_meta.is_empty()).then(|| Arc::new(wsl_meta));
+    // OPT-046（R2-MUST-1）：按 WSL 分组内是否包含本次显式选中的目标实例精准判定唤醒策略，
+    // 绝不因勾选本机或某个 WSL 实例而连带唤醒其他无关的 Stopped WSL。
     let wsl_batch_results = join_all(wsl_groups.into_values().map(|group| {
         let meta_clone = wsl_meta_shared.clone();
-        async move { read_wsl_batch(group, meta_clone.as_deref()).await }
+        let group_policy =
+            wake_scope.policy_for_group(group.iter().map(|(_, target)| target.id.as_str()));
+        async move { read_wsl_batch(group, meta_clone.as_deref(), group_policy).await }
     }))
     .await;
 
@@ -276,7 +281,14 @@ pub(crate) async fn refresh_instance_revision(
 ) -> Result<String, SkillError> {
     if use_wsl_subprocess(target.is_wsl) {
         let meta = canonical_hint.map(CanonicalScanHint::build_wsl_meta_by_path);
-        let results = read_wsl_batch(vec![(0, target.clone())], meta.as_ref()).await;
+        let results = read_wsl_batch(
+            vec![(0, target.clone())],
+            meta.as_ref(),
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserConfigSave,
+            ),
+        )
+        .await;
         let Some((_, snap)) = results.into_iter().next() else {
             return Err(SkillError::new(503, "刷新 WSL 实例 Skills 修订号失败"));
         };
@@ -1711,6 +1723,7 @@ fn parse_wsl_scan_entries(response: &Value) -> (String, BTreeMap<String, NativeS
 async fn read_wsl_batch(
     group: Vec<(usize, SkillTarget)>,
     canonical_meta_by_path: Option<&serde_json::Map<String, Value>>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Vec<(usize, NativeSkillsSnapshot)> {
     let Some((_, first)) = group.first() else {
         return Vec::new();
@@ -1744,6 +1757,7 @@ async fn read_wsl_batch(
         stdout_limit_subject: "Skills 扫描结果",
         response_subject: "Skills 扫描",
         default_fail_message: "无法读取 WSL Skills 目录",
+        wake_policy,
     })
     .await;
     let results_map = match batch_result {
@@ -1803,8 +1817,8 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
     let req_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let output =
-        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+    let output = match crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
             distribution: &target.distribution,
             user: &target.user,
             cd: None,
@@ -1816,29 +1830,31 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
             max_stdout_bytes: WSL_MAX_EXPORT_STDOUT_BYTES,
             max_stderr_bytes: WSL_MAX_STDERR_BYTES,
             logger: None,
-        })
-        .await
-        {
-            Ok(out) => out,
-            Err(crate::wsl_python::RunError::Timeout(_)) => {
-                return Err(SkillError::new(
-                    504,
-                    format!("从 WSL {} 导出 Skill 超时", target.distribution),
-                ));
-            }
-            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-                return Err(SkillError::new(
-                    503,
-                    format!("WSL {} 导出 Skill 超出大小上限", target.distribution),
-                ));
-            }
-            Err(crate::wsl_python::RunError::Io(_)) => {
-                return Err(SkillError::new(
-                    503,
-                    format!("无法从 WSL {} 导出 Skill", target.distribution),
-                ));
-            }
-        };
+        },
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
+            return Err(SkillError::new(
+                504,
+                format!("从 WSL {} 导出 Skill 超时", target.distribution),
+            ));
+        }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            return Err(SkillError::new(
+                503,
+                format!("WSL {} 导出 Skill 超出大小上限", target.distribution),
+            ));
+        }
+        Err(crate::wsl_python::RunError::Io(_)) => {
+            return Err(SkillError::new(
+                503,
+                format!("无法从 WSL {} 导出 Skill", target.distribution),
+            ));
+        }
+    };
     if !output.status.success() {
         return Err(SkillError::new(
             503,
@@ -1963,4 +1979,92 @@ async fn write_wsl_skill(
         }
     });
     Ok(WrittenInstanceSnapshot { revision, snapshot })
+}
+
+#[cfg(all(test, windows))]
+mod opt046_tests {
+    use super::*;
+    use crate::extension_store::transport::ExtensionWakeScope;
+
+    #[tokio::test]
+    async fn opt046_1c2_skills_read_all_snapshots_skips_stopped_wsl_without_wake() {
+        let d_claude = "opt046-r2m1-skills-claude";
+        let d_agy = "opt046-r2m1-skills-agy";
+        let _s1 = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(d_claude, false);
+        let _s2 = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(d_agy, false);
+        let dir = tempfile::tempdir().unwrap();
+        let envs = preferences::test_mixed_extension_environments(dir.path(), d_claude, d_agy);
+        let targets = resolve_targets(&envs, None, Some(dir.path()));
+        let wsl_claude_id = crate::instances::id("claude", d_claude, "elves-test");
+        assert!(targets.iter().any(|t| t.id == "codex:local"));
+        assert!(targets.iter().any(|t| t.id == wsl_claude_id));
+        let wc0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude);
+        let wa0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy);
+        // 1) 仅勾选本机 codex:local 执行 create 写基线 + 写后 RequireRunning 回读：两无关停机 WSL 均 0 唤醒，
+        //    且共享 .agents 的未勾选停机 WSL AGY 绝不进入 disable_targets。
+        let only_local = ExtensionWakeScope::for_upsert("create", Some(&["codex:local".into()]));
+        let mut snaps_local = read_all_snapshots_with_hint(&targets, None, &only_local).await;
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude),
+            wc0
+        );
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy),
+            wa0
+        );
+        for snap in &mut snaps_local {
+            if snap.target.distribution == d_agy {
+                snap.reads_agents_skills = true;
+            }
+        }
+        let live = super::super::LiveSkillsState {
+            meta: super::super::SkillsLiveMeta {
+                canonical_root: dir.path().to_path_buf(),
+                canonical_display: String::new(),
+                doc: SkillRegistryDocument::default(),
+                resolved_paths: BTreeMap::new(),
+            },
+            rev: "r0".into(),
+            snapshots: snaps_local,
+        };
+        let plan = super::super::manage::plan_upsert_targets(
+            "create",
+            "demo-skill",
+            &live,
+            Some(vec!["codex:local".into()]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            plan.disable_targets
+                .iter()
+                .all(|s| s.target.distribution != d_agy),
+            "未勾选的 Stopped WSL AGY 绝不得进入 disable_targets"
+        );
+        let _ =
+            read_all_snapshots_with_hint(&targets, None, &ExtensionWakeScope::RequireRunningAll)
+                .await;
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude),
+            wc0
+        );
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy),
+            wa0
+        );
+
+        // 2) 显式勾选 stopped_wsl_claude：仅唤醒 d_claude，d_agy 仍严格 0 唤醒。
+        let only_wsl_claude =
+            ExtensionWakeScope::for_upsert("create", Some(std::slice::from_ref(&wsl_claude_id)));
+        let _ = read_all_snapshots_with_hint(&targets, None, &only_wsl_claude).await;
+        assert!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude) > wc0,
+            "显式勾选的 Stopped WSL Claude 必须走 AllowWake"
+        );
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy),
+            wa0,
+            "无关的 Stopped WSL AGY 必须保持 0 唤醒"
+        );
+    }
 }

@@ -30,7 +30,12 @@ fn claude_wsl_command_uses_shared_instance_validation() {
         user: "fixture-user".into(),
         executable: "/fixture/bin/claude".into(),
     };
-    assert!(Claude::wsl(&valid).is_ok());
+    let cmd = Claude::wsl(&valid).expect("合法 WSL 配置必须构造成功");
+    assert_eq!(
+        cmd.as_std().get_program(),
+        crate::wsl_gateway::resolve_wsl_executable().as_os_str(),
+        "1-b1：Claude::wsl 必须经 wsl_gateway 去垫片寻址，不再裸用 \"wsl.exe\""
+    );
 
     let invalid = WslConfig {
         distribution: "../Ubuntu".into(),
@@ -41,7 +46,7 @@ fn claude_wsl_command_uses_shared_instance_validation() {
 
 #[test]
 fn wsl_claude_commands_load_login_environment_before_exec() {
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
     Claude::wsl_login_exec(&mut command, "/fixture/bin/claude");
     let args: Vec<_> = command
         .as_std()
@@ -404,6 +409,10 @@ pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
         compaction_model_restore: None,
         staged_batches: Vec::new(),
         last_turn_outcome: Value::Null,
+        external_transcript_dirty: false,
+        transcript_mtime_ms: 0,
+        transcript_size: 0,
+        projected_turns_digest: 0,
         turns: vec![
             json!({"id":"turn-1","_process":"new-process","status":"inProgress","items":[]}),
         ]
@@ -961,6 +970,10 @@ async fn release_for_terminal_stops_only_an_idle_cli_and_waits_for_the_registrat
     );
     assert_eq!(idle.lock().await.len(), 1);
     assert_eq!(idle.lock().await[0]["subtype"], "shared_shutdown");
+    assert!(
+        !service.processes.lock().await.contains_key(&c.id),
+        "1-b5：release_for_terminal 成功后必须从 self.processes 摘除会话"
+    );
 }
 
 async fn discovery_fixture(
@@ -7974,6 +7987,7 @@ impl SteeringChainHarness {
         service
             .steering_recheck_interval_ms
             .store(25, Ordering::Release);
+        *service.test_running_wsl.lock().unwrap() = Some(vec![TEST_WSL_DISTRIBUTION.into()]);
         c.shared = true;
         c.native_status = json!({"tempo": "active", "state": "working", "sessionAlive": true});
         c.turns.clear();
@@ -8756,6 +8770,7 @@ async fn reopen_and_attach_mock_host(
     reopened
         .steering_recheck_interval_ms
         .store(25, Ordering::Release);
+    *reopened.test_running_wsl.lock().unwrap() = Some(vec![TEST_WSL_DISTRIBUTION.into()]);
     let reopened_conv = reopened.conversation(thread_id).await.unwrap();
     let (peer_writer, peer_reader) = sdk::connect_with(
         backend,
@@ -9051,6 +9066,8 @@ async fn t1_reconnect_and_unconnected_stop_attach_host_when_pending_steering_exi
     .await;
     let persisted_dir = h._dir.path().to_path_buf();
     let thread_id = h.c.id.clone();
+    // 模拟真实服务重启：先释放重启前的旧服务，避免旧服务后台与重启后实例争抢同一假宿主连接。
+    h.service.release().await;
 
     let reopened = Claude::open_for_test(&persisted_dir).unwrap();
     reopened
@@ -9071,6 +9088,8 @@ async fn t1_reconnect_and_unconnected_stop_attach_host_when_pending_steering_exi
     );
     *reopened.sdk_backend_override.lock().unwrap() = Some(h.backend.clone());
     *reopened.test_configured_claude_mode.lock().unwrap() = Some("default".into());
+    // 1-b1 变更：reconnect() 已前置 RequireRunning，本用例验证 Running WSL 态下的宿主机恢复。
+    *reopened.test_running_wsl.lock().unwrap() = Some(vec![TEST_WSL_DISTRIBUTION.into()]);
     {
         let mut st = h.state.lock().unwrap();
         st.host_exited = false;
@@ -10606,4 +10625,1306 @@ async fn opt055_rw_review_fixes_claude_synthetic_turn_same_updated_at_and_blocke
         "tempo==blocked + inProgress 冷态绝不得命中或写入静态冷缓存"
     );
     assert_eq!(service3.turn_cache().stats().loaded_sessions, 0);
+}
+
+#[derive(Default)]
+struct Opt046CountingBackend {
+    spawn_cli_calls: std::sync::atomic::AtomicUsize,
+    spawn_reader_calls: std::sync::atomic::AtomicUsize,
+    host_alive: std::sync::atomic::AtomicBool,
+    retired_usage_on_close: std::sync::Mutex<Option<Value>>,
+}
+
+#[async_trait::async_trait]
+impl sdk::Backend for Opt046CountingBackend {
+    async fn spawn_cli(&self, _spec: &sdk::CliSpec) -> anyhow::Result<sdk::Io> {
+        self.spawn_cli_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let (peer_to_cli, mut cli_in) = tokio::io::duplex(64 * 1024);
+        let (mut cli_out, cli_to_peer) = tokio::io::duplex(64 * 1024);
+        let alive = self.host_alive.load(std::sync::atomic::Ordering::Acquire);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut cli_in);
+            let mut line = String::new();
+            if alive {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut cli_out,
+                    b"{\"type\":\"host_hello\",\"pid\":4242,\"state\":\"idle\"}\n",
+                )
+                .await;
+                let _ = tokio::io::AsyncWriteExt::flush(&mut cli_out).await;
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(frame) = serde_json::from_str::<Value>(&line) {
+                        if frame["type"] == "host_stop" || frame["type"] == "host_kill" {
+                            let _ = tokio::io::AsyncWriteExt::write_all(
+                                &mut cli_out,
+                                b"{\"type\":\"host_exit\",\"code\":0,\"error\":\"\"}\n",
+                            )
+                            .await;
+                            let _ = tokio::io::AsyncWriteExt::flush(&mut cli_out).await;
+                            break;
+                        }
+                        if frame["type"] == "control_request" {
+                            let req_id = frame["request_id"].as_str().unwrap_or("");
+                            let sub = frame["request"]["subtype"].as_str().unwrap_or("");
+                            let payload = match sub {
+                                "initialize" => {
+                                    json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]}],"commands":[]})
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":payload}});
+                            let _ = tokio::io::AsyncWriteExt::write_all(
+                                &mut cli_out,
+                                format!("{resp}\n").as_bytes(),
+                            )
+                            .await;
+                            let _ = tokio::io::AsyncWriteExt::flush(&mut cli_out).await;
+                        }
+                    }
+                    line.clear();
+                }
+            } else {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut cli_out,
+                    b"{\"type\":\"host_exit\",\"code\":0,\"error\":\"\"}\n",
+                )
+                .await;
+                let _ = tokio::io::AsyncWriteExt::flush(&mut cli_out).await;
+            }
+        });
+        Ok(sdk::Io {
+            writer: Box::new(peer_to_cli),
+            reader: Box::new(cli_to_peer),
+            stderr: None,
+            guard: Box::new(()),
+        })
+    }
+
+    async fn spawn_reader(&self, native_id: &str) -> anyhow::Result<sdk::Io> {
+        self.spawn_reader_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let (peer_to_reader, mut reader_in) = tokio::io::duplex(64 * 1024);
+        let (mut reader_out, reader_to_peer) = tokio::io::duplex(64 * 1024);
+        let nid = native_id.to_owned();
+        let retired = self.retired_usage_on_close.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut reader_in);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    if let Some(usage_row) = retired.clone() {
+                        opt046_write_json_line(
+                            &mut reader_out,
+                            &opt046_idle_shared_snapshot(&nid, Some(usage_row)),
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                if let Ok(frame) = serde_json::from_str::<Value>(&line)
+                    && frame["type"] == "control_request"
+                {
+                    let req_id = frame["request_id"].as_str().unwrap_or("");
+                    let sub = frame["request"]["subtype"].as_str().unwrap_or("");
+                    if sub == "shared_sync" {
+                        opt046_write_json_line(
+                            &mut reader_out,
+                            &opt046_idle_shared_snapshot(&nid, None),
+                        )
+                        .await;
+                    }
+                    let resp = json!({"type":"control_response","response":{"subtype":"success","request_id":req_id,"response":{"contextConfiguration":{}}}});
+                    opt046_write_json_line(&mut reader_out, &resp).await;
+                }
+                line.clear();
+            }
+        });
+        Ok(sdk::Io {
+            writer: Box::new(peer_to_reader),
+            reader: Box::new(reader_to_peer),
+            stderr: None,
+            guard: Box::new(()),
+        })
+    }
+}
+
+fn opt046_idle_shared_snapshot(nid: &str, retired: Option<Value>) -> Value {
+    let mut snap = json!({
+        "type": "shared_snapshot",
+        "native_id": nid,
+        "native_status": {"tempo": "idle", "sessionAlive": false, "sessionStatus": "idle"},
+        "messages": [],
+        "clients": {},
+        "pending": [],
+        "requests": {},
+        "updated_at": 2000
+    });
+    if let Some(usage_row) = retired {
+        snap["retired_usage"] = json!([usage_row]);
+    }
+    snap
+}
+
+async fn opt046_write_json_line(out: &mut tokio::io::DuplexStream, frame: &Value) {
+    let _ = tokio::io::AsyncWriteExt::write_all(out, format!("{frame}\n").as_bytes()).await;
+    let _ = tokio::io::AsyncWriteExt::flush(out).await;
+}
+
+fn opt046_prepare_idle_managed_conv(c: &mut Conversation, turns: Vec<Value>) {
+    c.shared = true;
+    c.resumed = true;
+    c.discovered = false;
+    c.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    c.last_turn_status = "completed".into();
+    c.turns = turns.into();
+}
+
+#[tokio::test]
+async fn opt046_1b1_reconnect_level_based_zero_idle_activation_and_zero_stopped_wake() {
+    let (directory, service, template) = fixture();
+    let backend = Arc::new(Opt046CountingBackend::default());
+    *service.sdk_backend_override.lock().unwrap() = Some(backend.clone());
+    *service.test_configured_claude_mode.lock().unwrap() = Some("default".into());
+    *service.test_running_wsl.lock().unwrap() = Some(vec![TEST_WSL_DISTRIBUTION.into()]);
+    let catalog_key = format!("{}\n{}", template.config.instance_id(), template.linux_cwd);
+    service.sdk_catalogs.lock().await.insert(
+        catalog_key,
+        (
+            Instant::now(),
+            json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]}],"commands":[]}),
+        ),
+    );
+    for idx in 0..100 {
+        let mut c = template.clone();
+        c.id = format!("claude-{}", uuid::Uuid::new_v4());
+        c.native_id = uuid::Uuid::new_v4().to_string();
+        opt046_prepare_idle_managed_conv(
+            &mut c,
+            vec![json!({
+                "id": format!("turn-{idx}"),
+                "status": "completed",
+                "items": [
+                    {"id": format!("u-{idx}"), "type": "userMessage", "content": [{"type":"text","text":"hi"}]},
+                    {"id": format!("a-{idx}"), "type": "agentMessage", "text": "ok", "status": "completed"}
+                ]
+            })],
+        );
+        insert_conversation(&service, &c).await;
+    }
+    service.flush().await.unwrap();
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 100);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+
+    let writes_before = crate::storage::test_changes(directory.path());
+    service.reconcile_startup_now().await;
+    service.flush().await.unwrap();
+
+    assert_eq!(
+        service.processes.lock().await.len(),
+        0,
+        "A1-4：100 条已完成托管历史会话（discovered=false）reconnect 激活进程必须为 0"
+    );
+    assert_eq!(
+        backend
+            .spawn_reader_calls
+            .load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "A1-4：已完成历史会话不得启动任何 SdkReader"
+    );
+    assert_eq!(
+        service.turn_cache().stats().loaded_sessions,
+        0,
+        "A1-4：reconnect 期间冷会话 TurnSlot 加载数必须为 0"
+    );
+    assert_eq!(
+        crate::storage::test_changes(directory.path()),
+        writes_before,
+        "A1-4：100 条已完成历史会话 reconnect 后 SQLite/主存档写入必须为 0"
+    );
+
+    // 场景 2：Running 实例中存在遗留 running 会话但宿主已退出（HostExited）→ 尾同步后立即钝化归零。
+    let mut exited_conv = template.clone();
+    exited_conv.id = format!("claude-{}", uuid::Uuid::new_v4());
+    exited_conv.native_id = uuid::Uuid::new_v4().to_string();
+    exited_conv.shared = true;
+    exited_conv.resumed = true;
+    exited_conv.discovered = false;
+    exited_conv.native_status =
+        json!({"tempo":"active","sessionAlive":true,"sessionStatus":"busy"});
+    exited_conv.last_turn_status = "inProgress".into();
+    exited_conv.compaction_model_restore = Some(CompactionModelRestore {
+        original_model: "opus-restored".into(),
+        original_effort: "high".into(),
+        compaction_model: "haiku-temp".into(),
+        command_id: "cmd-restore".into(),
+    });
+    exited_conv.model = "haiku-temp".into();
+    exited_conv.turns.clear();
+    insert_conversation(&service, &exited_conv).await;
+
+    backend
+        .host_alive
+        .store(false, std::sync::atomic::Ordering::Release);
+    service.reconcile_startup_now().await;
+    assert!(
+        backend
+            .spawn_reader_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1,
+        "Running WSL 中遗留活跃会话必须执行 attach_only 探测"
+    );
+    assert_eq!(
+        service.processes.lock().await.len(),
+        0,
+        "A1-4：HostExited 会话完成尾同步与恢复结算后必须立即钝化归零"
+    );
+    assert_eq!(
+        service.actor_state(&exited_conv.id),
+        reclaim::ClaudeActorState::Passivated
+    );
+    let settled_exited = service.conversation(&exited_conv.id).await.unwrap();
+    assert_eq!(settled_exited.model, "opus-restored");
+    assert!(settled_exited.compaction_model_restore.is_none());
+
+    // 场景 3：Stopped WSL 中存在遗留 active 会话 → 零唤醒，离线结算为 idle 并标 external_transcript_dirty = true。
+    let mut stopped_conv = template.clone();
+    stopped_conv.id = format!("claude-{}", uuid::Uuid::new_v4());
+    stopped_conv.native_id = uuid::Uuid::new_v4().to_string();
+    stopped_conv.shared = true;
+    stopped_conv.resumed = true;
+    stopped_conv.discovered = false;
+    stopped_conv.config = WslConfig {
+        distribution: "opt046-stopped-reconcile".into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    stopped_conv.native_status =
+        json!({"tempo":"active","sessionAlive":true,"sessionStatus":"busy"});
+    stopped_conv.last_turn_status = "inProgress".into();
+    stopped_conv.turns.clear();
+    insert_conversation(&service, &stopped_conv).await;
+
+    let spawn_before = backend
+        .spawn_reader_calls
+        .load(std::sync::atomic::Ordering::Acquire);
+    let wake_before =
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test("opt046-stopped-reconcile");
+    service.reconcile_startup_now().await;
+    assert_eq!(
+        backend
+            .spawn_reader_calls
+            .load(std::sync::atomic::Ordering::Acquire),
+        spawn_before,
+        "Stopped WSL 启动对账绝不得拉起任何进程"
+    );
+    assert_eq!(
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test("opt046-stopped-reconcile"),
+        wake_before,
+        "Stopped WSL 启动对账 wake_count 增量必须为 0"
+    );
+    let settled_stopped = service.conversation(&stopped_conv.id).await.unwrap();
+    assert_eq!(settled_stopped.native_status["tempo"], "idle");
+    assert!(settled_stopped.external_transcript_dirty);
+}
+
+#[tokio::test]
+async fn opt046_1b2_apply_shared_snapshot_ignores_process_generation_and_preserves_cold_turn_slot()
+{
+    let (directory, service, mut c) = fixture();
+    opt046_prepare_idle_managed_conv(&mut c, Vec::new());
+    insert_conversation(&service, &c).await;
+
+    let frame = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "native_status": {"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"},
+        "messages": [
+            {"type":"user","uuid":"u-1","timestamp":1000,"message":{"content":"hello"}},
+            {"type":"assistant","uuid":"a-1","timestamp":1500,"message":{"id":"msg-1","model":"test-model","content":[{"type":"text","text":"world"}]}},
+            {"type":"system","subtype":"turn_duration","timestamp":1600,"durationMs":600}
+        ],
+        "clients": {},
+        "pending": [],
+        "requests": {},
+        "updated_at": 1600
+    });
+    service
+        .apply_shared_snapshot(&c.id, "gen-old", &frame, json!({}), false)
+        .await
+        .unwrap();
+    service.flush().await.unwrap();
+
+    // 1) 驱逐为冷会话（0 字节 TurnSlot）后，以新 generation 重放同一份原生快照：零击穿 TurnSlot、零重写 SQLite。
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert_eq!(service.turn_cache().stats().loaded_sessions, 0);
+    let writes_before = crate::storage::test_changes(directory.path());
+    service
+        .apply_shared_snapshot(&c.id, "gen-restarted-new", &frame, json!({}), false)
+        .await
+        .unwrap();
+    service.flush().await.unwrap();
+
+    assert_eq!(
+        service.turn_cache().stats().loaded_sessions,
+        0,
+        "1-b2：相同历史快照（仅新 generation _process 变化）不得击穿冷会话 TurnSlot"
+    );
+    assert_eq!(
+        crate::storage::test_changes(directory.path()),
+        writes_before,
+        "1-b2：仅 _process 代次变化不得触发重写 SQLite 或主存档"
+    );
+
+    // 2) 热会话状态下再以第三个 generation 重放同一份历史快照：turns.rev 不递增、不标脏重写。
+    let rev_before = {
+        let saved = service.saved.lock().await;
+        let conv = saved.conversations.get(&c.id).unwrap();
+        assert_eq!(conv.turns.len(), 1);
+        conv.turns.policy().rev
+    };
+    service
+        .apply_shared_snapshot(&c.id, "gen-restarted-third", &frame, json!({}), false)
+        .await
+        .unwrap();
+    let rev_after = service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .get(&c.id)
+        .unwrap()
+        .turns
+        .policy()
+        .rev;
+    assert_eq!(
+        rev_after, rev_before,
+        "1-b2：热会话仅 _process 代次差异不得标脏 turns 触发重写 SQLite"
+    );
+}
+
+#[tokio::test]
+async fn opt046_1b3_1b4_passivation_drains_tail_retired_usage_settles_compaction_and_reactivates_safely()
+ {
+    let (_dir, _auth_dir, service, mut c, auth, _events) = subscribed_fixture().await;
+    let backend = Arc::new(Opt046CountingBackend::default());
+    backend
+        .host_alive
+        .store(true, std::sync::atomic::Ordering::Release);
+    *backend.retired_usage_on_close.lock().unwrap() = Some(json!({
+        "type": "assistant",
+        "uuid": "tail-retired-answer-1",
+        "message": {
+            "id": "req-tail-retired-1",
+            "model": "test-model",
+            "usage": {
+                "input_tokens": 321,
+                "output_tokens": 123
+            }
+        }
+    }));
+    *service.sdk_backend_override.lock().unwrap() = Some(backend.clone());
+    *service.test_configured_claude_mode.lock().unwrap() = Some("default".into());
+    *service.test_running_wsl.lock().unwrap() = Some(vec![TEST_WSL_DISTRIBUTION.into()]);
+    let catalog_key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
+    service.sdk_catalogs.lock().await.insert(
+        catalog_key,
+        (
+            Instant::now(),
+            json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]},{"value":"opus-orig","supportedEffortLevels":["high"]}],"commands":[]}),
+        ),
+    );
+
+    c.shared = true;
+    c.resumed = true;
+    c.discovered = false;
+    c.model = "haiku-temp".into();
+    c.effort = "low".into();
+    c.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    c.last_turn_status = "completed".into();
+    c.compaction_model_restore = Some(CompactionModelRestore {
+        original_model: "opus-orig".into(),
+        original_effort: "high".into(),
+        compaction_model: "haiku-temp".into(),
+        command_id: "cmp-tail".into(),
+    });
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+    service.flush().await.unwrap();
+
+    // 1) 激活会话：因残留 compaction_model_restore（HardPin ④），常规 30s 巡检绝不误钝化。
+    let proc = {
+        let lock = crate::keyed_locks::keyed_lock(&service.locks, &c.id).await;
+        let _guard = lock.lock().await;
+        let (p, _) = service
+            .ensure_active_process_locked(
+                &c.id,
+                &c,
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            )
+            .await
+            .unwrap();
+        p
+    };
+    service.set_actor_idle_for_test(
+        &c.id,
+        &c.config.instance_id(),
+        true,
+        Duration::from_secs(600),
+    );
+    assert_eq!(
+        service.reclaim_passivation_tick().await,
+        0,
+        "A1-5：存在 compaction_model_restore（HardPin ④）时巡检不得误钝化"
+    );
+
+    // 2) 进入 Draining 尾帧排空并验证并发请求在同把会话锁上安全衔接单飞重激活。
+    let lock = crate::keyed_locks::keyed_lock(&service.locks, &c.id).await;
+    let drain_guard = lock.lock_owned().await;
+    let svc_concurrent = service.clone();
+    let tid_concurrent = c.id.clone();
+    let auth_concurrent = auth.clone();
+    let concurrent_send = tokio::spawn(async move {
+        // 并发请求进入同一把会话锁：必然等待 Draining 完整收口落回 Passivated 后再单飞重激活，绝不写向半关旧连接。
+        let _ = svc_concurrent
+            .command(
+                "warmSession",
+                &json!({"threadId": tid_concurrent}),
+                &auth_concurrent,
+            )
+            .await
+            .unwrap();
+    });
+    tokio::task::yield_now().await;
+
+    let passivated = service
+        .drain_and_passivate_locked(
+            &c.id,
+            &proc,
+            reclaim::PassivationReason::HotStandbyTtl,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(passivated);
+    assert_eq!(
+        service.actor_state(&c.id),
+        reclaim::ClaudeActorState::Passivated
+    );
+    assert!(!service.processes.lock().await.contains_key(&c.id));
+
+    let after_drain = service.conversation(&c.id).await.unwrap();
+    assert!(
+        after_drain
+            .spent_requests
+            .contains_key("req-tail-retired-1"),
+        "A1-5：钝化等待读泵自然 EOF 必须完整计入末帧 retired_usage，实测：{:?}",
+        after_drain.spent_requests
+    );
+    assert!(
+        after_drain.compaction_model_restore.is_none(),
+        "A1-5：Draining 必须离线落盘结清 compaction_model_restore"
+    );
+    assert_eq!(
+        after_drain.model, "opus-orig",
+        "A1-5：离线结清后会话模型必须已还原为原模型"
+    );
+    assert_eq!(after_drain.effort, "high");
+
+    // 释放会话锁，放行等待中的并发重激活请求。
+    drop(drain_guard);
+    concurrent_send.await.unwrap();
+    assert!(
+        service.processes.lock().await.contains_key(&c.id),
+        "A1-5：Draining 释放会话锁后并发请求必须安全单飞重激活新连接"
+    );
+    assert_eq!(
+        service.actor_state(&c.id),
+        reclaim::ClaudeActorState::Active
+    );
+}
+
+#[tokio::test]
+async fn opt046_1b5_release_clears_processes_and_terminal_release_unblocks_reader_reclaim() {
+    let (_directory, service, c, _calls) = shared_discovery_fixture(Some(
+        json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"}),
+    ))
+    .await;
+    let wsl_cfg = c.config.clone();
+    let _idle =
+        scripted_process(&service, &c.id, json!({"shared_shutdown":{"stopped":true}})).await;
+
+    // 保持 discovery_fixture 假进程响应 holders，把其 last_used_at 设为 20 分钟前，并另置超龄 fast 读取器。
+    let aged = Instant::now() - Duration::from_secs(20 * 60);
+    service
+        .discovery_state(&wsl_cfg)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .last_used_at = Some(aged);
+    let fast_slot = service.fast_reader_state(&wsl_cfg).await.unwrap();
+    {
+        let mut slot = fast_slot.lock().await;
+        slot.config = Some(wsl_cfg.clone());
+        slot.process = Some(mock_passive_process("fast-old"));
+        slot.last_used_at = Some(aged);
+    }
+
+    // 释放终端前，活跃会话连接反向阻止实例级读取器回收。
+    assert_eq!(
+        service
+            .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
+            .await,
+        0
+    );
+
+    service.test_holders.lock().unwrap().clear();
+    service.release_for_terminal(&c.id).await.unwrap();
+    assert!(
+        !service.processes.lock().await.contains_key(&c.id),
+        "A1-6：release_for_terminal 成功后必须从 self.processes 摘除会话"
+    );
+    let reclaimed = service
+        .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
+        .await;
+    assert_eq!(
+        reclaimed, 2,
+        "A1-6：release_for_terminal 摘除会话后必须解除实例级 15m 读取器回收的反向锁死"
+    );
+
+    // release() 必须清空 self.processes 并置进程失活。
+    let proc_live = mock_passive_process("live-before-release");
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), proc_live.clone());
+    service.release().await;
+    assert!(
+        service.processes.lock().await.is_empty(),
+        "A1-6：release() 必须清空 self.processes"
+    );
+    assert!(
+        !proc_live.channel.live.load(Ordering::Acquire),
+        "A1-6：release() 必须停止并标记全部会话进程失活"
+    );
+    assert!(
+        !service.accepting(),
+        "A1-6：release() 后 accepting() 为 false 以退出 750ms drain_remote_queues 循环"
+    );
+}
+
+#[tokio::test]
+async fn opt046_1b5_stopped_wsl_reads_sqlite_without_wake_and_metrics_skip_backfill() {
+    let (_dir, service, mut c) = fixture();
+    let stopped_distro = "opt046-stopped-claude-1b5";
+    let _override_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(stopped_distro, false);
+    c.shared = true;
+    c.resumed = true;
+    c.discovered = false;
+    c.config = WslConfig {
+        distribution: stopped_distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    c.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    c.last_turn_status = "completed".into();
+    c.turns = vec![json!({
+        "id": "turn-cached-1",
+        "status": "completed",
+        "items": [
+            {"id": "u-1", "type": "userMessage", "content": [{"type":"text","text":"离线问题"}]},
+            {"id": "a-1", "type": "agentMessage", "text": "离线缓存回答", "status": "completed"}
+        ]
+    })]
+    .into();
+    insert_conversation(&service, &c).await;
+    service.flush().await.unwrap();
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+
+    let wake_before =
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(stopped_distro);
+    let hist = service
+        .history(&json!({"threadId": c.id}))
+        .await
+        .expect("Stopped WSL 有 SQLite 缓存时读历史必须直接成功");
+    assert_eq!(hist["data"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        hist["wslStopped"],
+        json!(true),
+        "A1-7：Stopped WSL 直读 SQLite 时必须携带 wslStopped: true 离线提示"
+    );
+
+    let detail = service
+        .detail(&c.id)
+        .await
+        .expect("Stopped WSL 读 detail 必须直接成功且零唤醒");
+    assert_eq!(detail["thread"]["wslStopped"], json!(true));
+
+    let metrics = service
+        .session_metrics(&c.id)
+        .await
+        .expect("Stopped WSL 冷会话 session_metrics 不得尝试拉起 WSL 补读");
+    assert_eq!(metrics["wslStopped"], json!(true));
+    assert_eq!(
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(stopped_distro),
+        wake_before,
+        "A1-7：Stopped WSL 读历史/详情/统计全程 wake_count 增量必须为 0"
+    );
+}
+
+#[tokio::test]
+async fn opt046_1b5_discovered_false_passivated_session_syncs_external_update_and_keeps_custom_title()
+ {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.resumed = true;
+    c.discovered = false;
+    c.title = "我的自定义标题".into();
+    c.native_title = String::new();
+    c.updated_at = 1000;
+    c.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    c.last_turn_status = "completed".into();
+    c.turns = vec![json!({
+        "id": "u-1",
+        "status": "completed",
+        "items": [
+            {"id": "u-1", "type": "userMessage", "content": [{"type":"text","text":"首轮"}]},
+            {"id": "a-1", "type": "agentMessage", "text": "首轮回复", "status": "completed"}
+        ]
+    })]
+    .into();
+    insert_conversation(&service, &c).await;
+
+    let external_rows = json!([{
+        "nativeId": c.native_id,
+        "cwd": c.linux_cwd,
+        "title": "外部 CLI 试图覆盖的新标题",
+        "createdAt": 1000,
+        "updatedAt": 5000,
+        "model": "test-model",
+        "effort": "low",
+        "nativeStatus": {"tempo": "idle"}
+    }]);
+    let updated_snapshot = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "native_status": {"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"},
+        "messages": [
+            {"type":"user","uuid":"u-1","timestamp":1000,"message":{"content":"首轮"}},
+            {"type":"assistant","uuid":"a-1","timestamp":1200,"message":{"id":"m-1","model":"test-model","content":[{"type":"text","text":"首轮回复"}]}},
+            {"type":"system","subtype":"turn_duration","timestamp":1300,"durationMs":300},
+            {"type":"user","uuid":"u-2","timestamp":4000,"message":{"content":"外部 CLI 续聊"}},
+            {"type":"assistant","uuid":"a-2","timestamp":4900,"message":{"id":"m-2","model":"test-model","content":[{"type":"text","text":"外部 CLI 回复"}]}},
+            {"type":"system","subtype":"turn_duration","timestamp":5000,"durationMs":900}
+        ],
+        "clients": {},
+        "pending": [],
+        "requests": {},
+        "updated_at": 5000
+    });
+    let calls = discovery_fixture(&service, external_rows.clone(), updated_snapshot).await;
+    let sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+
+    // 1) discover 扫到外部更新：对 discovered=false 钝化会话标 external_transcript_dirty=true 且绝不覆盖自定义标题。
+    service
+        .register_native_sessions(&c.config, external_rows.as_array().unwrap(), &sidebar)
+        .await
+        .unwrap();
+    let marked = service.conversation(&c.id).await.unwrap();
+    assert!(
+        marked.external_transcript_dirty,
+        "A1-7：发现外部更新时必须为 discovered=false 钝化会话标记 external_transcript_dirty"
+    );
+    assert_eq!(
+        marked.title, "我的自定义标题",
+        "自定义标题不得被原生发现覆盖"
+    );
+
+    // 2) 打开 history 按需同步外部新轮次，同步后清零 external_transcript_dirty 且自定义标题不丢。
+    let hist = service.history(&json!({"threadId": c.id})).await.unwrap();
+    assert_eq!(
+        hist["data"].as_array().unwrap().len(),
+        2,
+        "A1-7：discovered=false 钝化会话打开 history 必须按需同步到外部新增轮次"
+    );
+    let synced = service.conversation(&c.id).await.unwrap();
+    assert_eq!(synced.title, "我的自定义标题");
+    assert!(!synced.external_transcript_dirty);
+    let read_calls_after_sync = calls
+        .lock()
+        .await
+        .iter()
+        .filter(|req| req["subtype"] == "read_history")
+        .count();
+    assert_eq!(read_calls_after_sync, 1);
+
+    // 3) 再次打开 history 且无外部新变更：不得重复触发 read_history。
+    let _ = service.history(&json!({"threadId": c.id})).await.unwrap();
+    let read_calls_second = calls
+        .lock()
+        .await
+        .iter()
+        .filter(|req| req["subtype"] == "read_history")
+        .count();
+    assert_eq!(read_calls_second, 1);
+}
+
+async fn cold_shared_fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
+    let (dir, service, mut c) = fixture();
+    c.shared = true;
+    c.resumed = true;
+    c.turns.clear();
+    c.last_turn_status = "completed".into();
+    c.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    insert_conversation(&service, &c).await;
+    (dir, service, c)
+}
+
+#[tokio::test]
+async fn opt046_review_cold_digest_catches_prior_turn_change_and_handles_deferred_output() {
+    let (_dir, service, c) = cold_shared_fixture().await;
+
+    let big_output = "Z".repeat(8192);
+    let make_frame = |first_reply: &str, second_output: &str| {
+        json!({
+            "type": "shared_snapshot",
+            "native_id": c.native_id,
+            "native_status": {"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"},
+            "messages": [
+                {"type":"user","uuid":"u-1","timestamp":1000,"message":{"content":"第一轮"}},
+                {"type":"assistant","uuid":"a-1","timestamp":1100,"message":{"id":"m-1","model":"test-model","usage":{"input_tokens":10,"output_tokens":5},"content":[{"type":"text","text":first_reply}]}},
+                {"type":"system","subtype":"turn_duration","timestamp":1200,"durationMs":100},
+                {"type":"user","uuid":"u-2","timestamp":2000,"message":{"content":"第二轮"}},
+                {"type":"assistant","uuid":"a-2","timestamp":2100,"message":{"id":"m-2","model":"test-model","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"echo hi"}}]}},
+                {"type":"user","uuid":"u-2-res","timestamp":2200,"message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":second_output}]}},
+                {"type":"assistant","uuid":"a-2-end","timestamp":2300,"message":{"id":"m-3","model":"test-model","content":[{"type":"text","text":"完成"}]}},
+                {"type":"system","subtype":"turn_duration","timestamp":2400,"durationMs":200}
+            ],
+            "clients": {},
+            "pending": [],
+            "requests": {},
+            "updated_at": 2400
+        })
+    };
+
+    // 1) 首帧同步（含末轮 >4KB 拆离大输出 + 实时 first_tokens 写入 firstTokenMs）落盘并驱逐 TurnSlot 为冷态。
+    let mut frame1_with_ft = make_frame("初版第一轮回答", &big_output);
+    frame1_with_ft["first_tokens"] = json!({
+        "session_id": c.native_id,
+        "messages": [{"message_id": "m-1", "first_token_ms": 420}]
+    });
+    service
+        .apply_shared_snapshot(&c.id, "gen-1", &frame1_with_ft, json!({}), false)
+        .await
+        .unwrap();
+    let stored_ft = service
+        .conversation(&c.id)
+        .await
+        .unwrap()
+        .turns
+        .first()
+        .and_then(|t| {
+            elves_protocol_types::TurnRef::new(t)
+                .metrics_request("m-1")
+                .and_then(|req| req["firstTokenMs"].as_u64())
+        });
+    assert_eq!(
+        stored_ft,
+        Some(420),
+        "首帧 first_tokens 必须真实写入首轮请求指标 firstTokenMs=420"
+    );
+    service.flush().await.unwrap();
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .projected_turns_digest
+            != 0,
+        "首次同步必须写入裸盘面全轮次内容摘要"
+    );
+
+    // 2) 新代次 gen-2 相同磁盘内容到达（不含 first_tokens、且末轮含拆离大输出）：必须命中冷摘要快路径，零击穿 TurnSlot。
+    let frame1 = make_frame("初版第一轮回答", &big_output);
+    service
+        .apply_shared_snapshot(&c.id, "gen-2", &frame1, json!({}), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.turn_cache().stats().loaded_sessions,
+        0,
+        "含 firstTokenMs 与拆离大输出的未变冷会话换代重连不得击穿 TurnSlot"
+    );
+
+    // 3) 仅修改第 1 轮（非末轮）正文、末轮完全不变：全轮次摘要变化，必须回退同步并持久化更新，绝不静默丢数据！
+    let frame_prior_changed = make_frame("更新后的第一轮回答", &big_output);
+    service
+        .apply_shared_snapshot(&c.id, "gen-3", &frame_prior_changed, json!({}), false)
+        .await
+        .unwrap();
+    let hist = service.history(&json!({"threadId": c.id})).await.unwrap();
+    let first_turn = hist["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "u-1")
+        .expect("历史分页应包含第一轮 u-1");
+    let first_turn_str = first_turn.to_string();
+    assert!(
+        first_turn_str.contains("更新后的第一轮回答"),
+        "前序轮次变更必须被全轮次摘要捕获并落盘，实际：{first_turn_str}"
+    );
+}
+
+#[tokio::test]
+async fn opt046_review_stale_background_over_4h_passivates_via_peer_shutdown() {
+    let (_dir, service, mut c) = fixture();
+    c.shared = true;
+    c.resumed = true;
+    c.turns.clear();
+    c.last_turn_status = "completed".into();
+    // 模拟一个已僵死 >4h 的后台任务（HardPin ⑤ 已放行，但底层 peer 仍有 background_work 标记）。
+    let stale_start = now_ms().saturating_sub(4 * 3600 * 1000 + 60_000);
+    c.native_status = json!({
+        "tempo": "idle",
+        "sessionStatus": "idle",
+        "sessionAlive": true,
+        "backgroundTasks": 1,
+        "backgroundTaskItems": [{"id": "bg-stale", "startedAtMs": stale_start}]
+    });
+    insert_conversation(&service, &c).await;
+    service.flush().await.unwrap();
+
+    // 构造模拟 Peer 通道：普通 shared_shutdown 返回 background_work 拒绝，仅收到 allowStaleBackground=true 时放行停止。
+    let (host_w, peer_r) = tokio::io::duplex(4096);
+    let (mut peer_w, host_r) = tokio::io::duplex(4096);
+    let saw_allow_stale = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_allow_stale);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut lines = BufReader::new(peer_r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["type"] == "control_request" {
+                let subtype = v["request"]["subtype"].as_str().unwrap_or("");
+                let response = match subtype {
+                    "initialize" => json!({"models":[],"commands":[]}),
+                    "shared_shutdown" => {
+                        let allow = v["request"]["allowStaleBackground"] == true;
+                        saw_flag.store(allow, Ordering::Release);
+                        if allow {
+                            json!({"stopped": true})
+                        } else {
+                            json!({"stopped": false, "reason": "background_work"})
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": v["request_id"], "response": response}
+                });
+                let _ = peer_w.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = peer_w.flush().await;
+            }
+        }
+    });
+    let catalog = json!({"models":[{"value":"test-model","supportedEffortLevels":["low"]}],"commands":[],"permissionModes":["default"]});
+    let proc = service
+        .launch_io(&c, host_w, host_r, None, None, Some(catalog), true)
+        .await
+        .unwrap();
+    service.processes.lock().await.insert(c.id.clone(), proc);
+    service.set_actor_idle_for_test(
+        &c.id,
+        &c.config.instance_id(),
+        true,
+        Duration::from_secs(360),
+    );
+
+    let passivated = service.reclaim_passivation_tick().await;
+    assert_eq!(
+        passivated, 1,
+        "超过 4h 的僵死后台任务必须成功钝化，不得陷入无限拒绝死循环"
+    );
+    assert!(
+        saw_allow_stale.load(Ordering::Acquire),
+        "应向 shared_shutdown 传递 allowStaleBackground=true"
+    );
+    assert!(!service.processes.lock().await.contains_key(&c.id));
+}
+
+#[tokio::test]
+async fn opt046_must1_stopped_wsl_models_and_skills_degrade_without_wake() {
+    let distro = "opt046-must1-claude-stopped";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let (dir, service, mut c) = fixture();
+    // 注入已建档停机 WSL 环境（含 claude_home），使 model_visibility -> is_claude_instance_api_mode
+    // 真实走到 target.path（\\wsl.localhost\<distro>\...\settings.json），彻底杜绝 404 短路假绿。
+    let wsl_env = crate::preferences::test_wsl_environment(distro);
+    crate::preferences::fixture_environments(dir.path(), vec![wsl_env.clone()]).await;
+    c.config = WslConfig {
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        executable: "/usr/local/bin/claude".into(),
+    };
+    c.shared = true;
+    c.resumed = true;
+    c.model = "claude-sonnet-4-5".into();
+    c.effort = "high".into();
+    c.turns.set(vec![json!({
+        "id": "turn-m1",
+        "status": "completed",
+        "items": [{"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]}]
+    })]);
+    insert_conversation(&service, &c).await;
+    service.flush().await.unwrap();
+
+    let before_wakes = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let before_blocked =
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    // 0) 验证 is_claude_instance_api_mode 在已建档停机 WSL 下必经 read_file_with_policy(RequireRunning) 拦截，零 9P 穿透。
+    let inst_id = c.config.instance_id();
+    let b_pre_api =
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(!crate::instance_settings::is_claude_instance_api_mode(
+        &[wsl_env],
+        &inst_id
+    ));
+    assert!(
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro)
+            > b_pre_api,
+        "is_claude_instance_api_mode 必须经 guard_wsl_unc_path_sync(RequireRunning) 门控 9P 读取"
+    );
+    // 1) 无缓存停机 WSL：detail / history / session_models(true, true) / models_in(true) / skills_in(true) 全部 Ok + wslStopped=true + 0 唤醒。
+    let detail = service.detail(&c.id).await.unwrap();
+    let history = service.history(&json!({"threadId": c.id})).await.unwrap();
+    assert_eq!(detail["thread"]["wslStopped"], true);
+    assert_eq!(history["wslStopped"], true);
+
+    let sm = service.session_models(&c.id, true, true).await.unwrap();
+    assert_eq!(sm["ok"], true);
+    assert_eq!(sm["wslStopped"], true);
+    assert_eq!(sm["catalogComplete"], false);
+    assert_eq!(sm["defaultModel"], "claude-sonnet-4-5");
+
+    let mi = service
+        .models_in(c.config.clone(), &c.cwd, true)
+        .await
+        .unwrap();
+    assert_eq!(mi["ok"], true);
+    assert_eq!(mi["wslStopped"], true);
+    assert_eq!(mi["catalogComplete"], false);
+
+    let sk_err = service
+        .skills_in(c.config.clone(), &c.cwd, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        sk_err.downcast_ref::<ApiError>().map(ApiError::status_code),
+        Some(503),
+        "无缓存停机 WSL 调用 skills_in 必须返回 503 避免毒化前端 1h/7d 缓存"
+    );
+    assert!(
+        service.skill_metadata.lock().await.is_empty(),
+        "停机降级不得写入 5 分钟成功缓存"
+    );
+
+    // 1b) 命中合法内存缓存时返回缓存并标 wslStopped=true，不唤醒 WSL。
+    let sk_key = super::skills::catalog_key(&c.config, &c.cwd);
+    service.skill_metadata.lock().await.insert(
+        sk_key,
+        (
+            Instant::now(),
+            json!({"ok": true, "backend": "claude", "data": [{"name": "review"}]}),
+        ),
+    );
+    let sk_cached = service
+        .skills_in(c.config.clone(), &c.cwd, true)
+        .await
+        .unwrap();
+    assert_eq!(sk_cached["wslStopped"], true);
+    assert_eq!(sk_cached["data"][0]["name"], "review");
+
+    // 2) 有 L2 持久化模型缓存时优先返回缓存并标 catalogComplete=false + wslStopped=true，不触发后台刷新唤醒。
+    let inst_id = c.config.instance_id();
+    let cached_models = json!({
+        "ok": true,
+        "backend": "claude",
+        "data": [{"id": "claude-opus-4-1", "model": "claude-opus-4-1", "displayName": "Opus 4.1"}]
+    });
+    let epoch = service.catalog_store.epoch();
+    service
+        .catalog_store
+        .commit_fresh(&inst_id, epoch, cached_models, |v| {
+            crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                &inst_id,
+                "claude",
+                v,
+                crate::model_catalog_cache::PersistedCatalogExtras::default(),
+            )
+        })
+        .await;
+    let sm_cached = service.session_models(&c.id, true, true).await.unwrap();
+    assert_eq!(sm_cached["wslStopped"], true);
+    assert_eq!(sm_cached["catalogComplete"], false);
+    assert_eq!(sm_cached["data"][0]["id"], "claude-opus-4-1");
+
+    // 3) 网关计数真源：底层 spawn_supervised_wsl_command 在 RequireRunning 下必被拦住，绝不绕过网关。
+    let cmd = Claude::wsl(&c.config).unwrap();
+    assert!(
+        Claude::spawn_supervised_wsl_command(
+            &c.config,
+            cmd,
+            "must1-gate-probe",
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+    );
+
+    crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(
+        distro,
+        before_wakes,
+        before_blocked,
+        6,
+    );
+}
+
+#[tokio::test]
+async fn opt046_r2_must2_claude_active_send_and_create_allow_wake_and_passive_stays_blocked() {
+    use crate::wsl_gateway::{WakePolicy, WakeReason};
+    let distro = "opt046-r2m2-claude-active";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let (_dir, service, mut c) = fixture();
+    c.config = WslConfig {
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        executable: "/usr/local/bin/claude".into(),
+    };
+    c.linux_cwd = "/home/elves-test/proj".into();
+    let script_path = sdk::write_reader_script(&service.directory).unwrap();
+    service.wsl_paths.lock().await.insert(
+        (
+            c.config.instance_id(),
+            script_path.to_string_lossy().into_owned(),
+        ),
+        "/tmp/elves_reader.py".into(),
+    );
+
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    let err_cat_ro = service
+        .probe_sdk_catalog_with_policy(&c, WakePolicy::RequireRunning)
+        .await
+        .unwrap_err();
+    assert!(
+        err_cat_ro
+            .chain()
+            .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>())
+    );
+    let err_reader_ro = match service
+        .spawn_native_reader_process(&c.config, "fast", WakePolicy::RequireRunning)
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("被动 spawn_native_reader_process 停机时不得成功启动"),
+    };
+    assert!(
+        err_reader_ro
+            .chain()
+            .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>())
+    );
+    crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(distro, w0, b0, 2);
+
+    // 1b) 启动对账 spawn_for_reconcile 在 sdk_catalogs 命中缓存且 WSL 停机时，
+    //     claude_modes / sdk_scripts / spawn_reader / configured_claude_mode 全链路必须严格 0 唤醒。
+    service.sdk_catalogs.lock().await.insert(
+        format!("{}\n{}", c.config.instance_id(), c.linux_cwd),
+        (Instant::now(), json!({"models": []})),
+    );
+    let _ = service.spawn_for_reconcile(&c).await;
+    assert_eq!(
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro),
+        w0,
+        "被动 spawn_for_reconcile 绝不得唤醒停机 WSL"
+    );
+
+    let b1 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    let active = WakePolicy::AllowWake(WakeReason::UserSendOrCreate);
+    if let Err(err) = service.probe_sdk_catalog_with_policy(&c, active).await {
+        assert!(
+            !err.chain()
+                .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>()),
+            "主动 probe_sdk_catalog 不得返回 WslStoppedError：{err:#}"
+        );
+    }
+    if let Err(err) = service
+        .spawn_native_reader_process(&c.config, "fast", active)
+        .await
+    {
+        assert!(
+            !err.chain()
+                .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>()),
+            "主动 spawn_native_reader_process 不得返回 WslStoppedError：{err:#}"
+        );
+    }
+    assert_eq!(
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro),
+        b1
+    );
+    assert!(crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro) >= w0 + 2);
+}
+
+#[tokio::test]
+async fn opt046_must5_cold_snapshot_distinguishes_deferred_output_from_background_flag() {
+    let (_dir, service, c) = cold_shared_fixture().await;
+
+    // 1) 存量单轮（projected_turns_digest == 0）含 >4KB 拆离大输出（StoredTurn.has_deferred_output == true）：
+    //    即使单轮且 turn_id 一致，也必须退出冷快路径回退完整比对（避免把拆离预览误当未变或漏补摘要）。
+    let big_output = "D".repeat(8192);
+    let deferred_frame = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "native_status": {"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"},
+        "messages": [
+            {"type":"user","uuid":"u-defer","timestamp":1000,"message":{"content":"查大输出"}},
+            {"type":"assistant","uuid":"a-defer-1","timestamp":1100,"message":{"id":"md-1","model":"test-model","content":[{"type":"tool_use","id":"td-1","name":"Bash","input":{"command":"cat big"}}]}},
+            {"type":"user","uuid":"u-defer-res","timestamp":1200,"message":{"content":[{"type":"tool_result","tool_use_id":"td-1","content":big_output}]}},
+            {"type":"assistant","uuid":"a-defer-2","timestamp":1300,"message":{"id":"md-2","model":"test-model","content":[{"type":"text","text":"ok"}]}},
+            {"type":"system","subtype":"turn_duration","timestamp":1400,"durationMs":100}
+        ],
+        "clients": {},
+        "pending": [],
+        "requests": {},
+        "updated_at": 1400
+    });
+    service
+        .apply_shared_snapshot(&c.id, "gen-d1", &deferred_frame, json!({}), false)
+        .await
+        .unwrap();
+    service.flush().await.unwrap();
+    // 模拟历史存量会话（projected_turns_digest == 0）并驱逐为冷态：
+    // 即使传入与存储裁剪视图完全一致的 projected，因 StoredTurn.has_deferred_output == true 也必须退出冷快路径。
+    service
+        .change(|saved| {
+            saved
+                .conversations
+                .get_mut_silent(&c.id)
+                .unwrap()
+                .projected_turns_digest = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(service.turn_cache().evict_idle_to_budget(0) >= 1);
+    let deferred_page = service
+        .session_store
+        .query_history_page(c.id.clone(), None, 1, false)
+        .await
+        .unwrap();
+    assert!(
+        deferred_page.turns_desc[0].has_deferred_output,
+        "前置校验：>4KB 大输出必须触发 StoredTurn.has_deferred_output == true"
+    );
+    let same_as_stored_stub = vec![deferred_page.turns_desc[0].clone().into_internal_turn()];
+    let deferred_conv = service.conversation(&c.id).await.unwrap();
+    assert!(
+        service
+            .check_cold_snapshot_unchanged(
+                &c.id,
+                &deferred_conv,
+                &deferred_frame,
+                &same_as_stored_stub,
+                1,
+            )
+            .await
+            .is_none(),
+        "has_deferred_output == true 的存量单轮（即使与裁剪视图相等）必须退出冷快路径"
+    );
+    service
+        .apply_shared_snapshot(&c.id, "gen-d2", &deferred_frame, json!({}), false)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .projected_turns_digest
+            != 0,
+        "含 has_deferred_output 的存量单轮回退完整比对后必须补写摘要"
+    );
+
+    // 2) 存量单轮（projected_turns_digest == 0）仅含后台任务普通回执字段 `outputTruncated: true`（无拆离大输出）：
+    //    必须正常命中冷快路径，零击穿 TurnSlot。
+    let (_dir2, service2, mut c2) = fixture();
+    c2.shared = true;
+    c2.resumed = true;
+    c2.last_turn_status = "completed".into();
+    c2.native_status = json!({"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"});
+    let bg_frame = json!({
+        "type": "shared_snapshot",
+        "native_id": c2.native_id,
+        "native_status": {"tempo":"idle","sessionAlive":false,"sessionStatus":"idle"},
+        "messages": [
+            {"type":"user","uuid":"u-bg","timestamp":1000,"message":{"content":"后台任务"}},
+            {"type":"assistant","uuid":"a-bg","timestamp":1100,"message":{"id":"mb-1","model":"test-model","content":[{"type":"text","text":"已完成"}]}},
+            {"type":"system","subtype":"turn_duration","timestamp":1200,"durationMs":100}
+        ],
+        "clients": {},
+        "pending": [],
+        "requests": {},
+        "updated_at": 1200
+    });
+    insert_conversation(&service2, &c2).await;
+    service2
+        .apply_shared_snapshot(&c2.id, "gen-b1", &bg_frame, json!({}), false)
+        .await
+        .unwrap();
+    // 给落盘的普通条目挂上后台任务回执字段 `outputTruncated: true`（非 `_outputTruncated` 拆离标记）并清零摘要。
+    service2
+        .change(|saved| {
+            let conv = saved.conversations.get_mut_silent(&c2.id).unwrap();
+            let mut turns = conv
+                .turns
+                .as_arcs()
+                .iter()
+                .map(|t| (**t).clone())
+                .collect::<Vec<_>>();
+            turns[0]["items"][1]["outputTruncated"] = json!(true);
+            conv.turns.set(turns);
+            conv.projected_turns_digest = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service2.flush().await.unwrap();
+    assert!(service2.turn_cache().evict_idle_to_budget(0) >= 1);
+    // 构造与存储完全一致的 projected：校验冷快路径不被普通 `outputTruncated: true` 误拦截。
+    let stored_page = service2
+        .session_store
+        .query_history_page(c2.id.clone(), None, 1, false)
+        .await
+        .unwrap();
+    assert!(!stored_page.turns_desc[0].has_deferred_output);
+    let projected_same = vec![stored_page.turns_desc[0].clone().into_internal_turn()];
+    let conv_snap = service2.conversation(&c2.id).await.unwrap();
+    assert!(
+        service2
+            .check_cold_snapshot_unchanged(&c2.id, &conv_snap, &bg_frame, &projected_same, 1,)
+            .await
+            .is_some(),
+        "仅含后台任务普通 outputTruncated=true 的存量单轮必须命中冷快路径"
+    );
+    assert_eq!(service2.turn_cache().stats().loaded_sessions, 0);
 }

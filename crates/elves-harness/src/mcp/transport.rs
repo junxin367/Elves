@@ -99,8 +99,11 @@ pub(crate) fn resolve_targets(
 }
 
 /// 并发读取全部已接入目标实例的活态原生 MCP 配置快照；同一 WSL `(distribution, user)` 合并为单次进程批量读取，
-/// 单个实例离线或损坏不会阻断其余列。
-pub(crate) async fn read_all_snapshots(targets: &[InstanceTarget]) -> Vec<NativeInstanceSnapshot> {
+/// 按 `wake_scope` 仅唤醒本次显式选中的目标 WSL 分组，单个实例离线或损坏不会阻断其余列。
+pub(crate) async fn read_all_snapshots(
+    targets: &[InstanceTarget],
+    wake_scope: &crate::extension_store::transport::ExtensionWakeScope,
+) -> Vec<NativeInstanceSnapshot> {
     let (local_jobs, wsl_groups) = partition_local_and_wsl_targets(targets);
 
     let local_fut = join_all(local_jobs.into_iter().map(|(idx, target)| async move {
@@ -111,7 +114,11 @@ pub(crate) async fn read_all_snapshots(targets: &[InstanceTarget]) -> Vec<Native
         (idx, snapshot_from_result(target, result))
     }));
 
-    let wsl_fut = join_all(wsl_groups.into_values().map(read_wsl_batch));
+    let wsl_fut = join_all(wsl_groups.into_values().map(|group| {
+        let group_policy =
+            wake_scope.policy_for_group(group.iter().map(|(_, target)| target.id.as_str()));
+        read_wsl_batch(group, group_policy)
+    }));
     let (local_results, wsl_batch_results) = tokio::join!(local_fut, wsl_fut);
 
     assemble_ordered_snapshots(targets, local_results, wsl_batch_results, |target| {
@@ -540,6 +547,7 @@ WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
 
 async fn read_wsl_batch(
     group: Vec<(usize, InstanceTarget)>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Vec<(usize, NativeInstanceSnapshot)> {
     let Some((_, first)) = group.first() else {
         return Vec::new();
@@ -555,6 +563,8 @@ async fn read_wsl_batch(
         "op": "readBatch",
         "targets": batch_targets,
     });
+    // 用户确认（OPT-046 1-c2 / MUST-4）：MCP 首屏只读透传 RequireRunning 零唤醒，
+    // 显式刷新与写操作基线/同步透传 AllowWake(UserConfigSave) 不被误归入离线跳过。
     let batch_result = run_wsl_batch_read(&WslBatchReadSpec {
         distribution: &first.distribution,
         user: &first.user,
@@ -567,6 +577,7 @@ async fn read_wsl_batch(
         stdout_limit_subject: "MCP 配置",
         response_subject: "MCP 配置",
         default_fail_message: "无法读取 WSL MCP 配置",
+        wake_policy,
     })
     .await;
     let results_map = match batch_result {
@@ -657,4 +668,61 @@ async fn write_wsl_instance(
             _ => BTreeMap::new(),
         });
     Ok(written_snapshot_from_entries(target, revision, entries))
+}
+
+#[cfg(all(test, windows))]
+mod opt046_tests {
+    use super::*;
+    use crate::extension_store::transport::ExtensionWakeScope;
+
+    #[tokio::test]
+    async fn opt046_1c2_mcp_read_all_snapshots_skips_stopped_wsl_without_wake() {
+        let d_claude = "opt046-r2m1-mcp-claude";
+        let d_agy = "opt046-r2m1-mcp-agy";
+        let _s1 = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(d_claude, false);
+        let _s2 = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(d_agy, false);
+        let dir = tempfile::tempdir().unwrap();
+        let envs = preferences::test_mixed_extension_environments(dir.path(), d_claude, d_agy);
+        let targets = resolve_targets(&envs, None);
+        assert_eq!(targets.len(), 3);
+        let wc0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude);
+        let wa0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy);
+        let wsl_claude_id = crate::instances::id("claude", d_claude, "elves-test");
+        assert!(targets.iter().any(|t| t.id == wsl_claude_id));
+
+        // 1) 首屏只读 / 仅选本机 create / 批量 update/delete/sync / 写后回读：两个无关停机 WSL 均保持 0 唤醒。
+        for scope in [
+            ExtensionWakeScope::for_read(false),
+            ExtensionWakeScope::for_upsert("create", Some(&["codex:local".into()])),
+            ExtensionWakeScope::for_upsert("update", None),
+            ExtensionWakeScope::RequireRunningAll,
+        ] {
+            let snaps = read_all_snapshots(&targets, &scope).await;
+            assert!(
+                snaps
+                    .iter()
+                    .filter(|s| s.target.is_wsl)
+                    .all(|s| !s.available)
+            );
+        }
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude),
+            wc0
+        );
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy),
+            wa0
+        );
+
+        // 2) 仅显式勾选/导入源指向 wsl_claude_id：仅唤醒 d_claude，无关 d_agy 保持 0 唤醒。
+        let import_scope = ExtensionWakeScope::for_import_items(&[
+            json!({"id": "srv", "sourceInstanceId": wsl_claude_id}),
+        ]);
+        let _ = read_all_snapshots(&targets, &import_scope).await;
+        assert!(crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_claude) > wc0);
+        assert_eq!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(d_agy),
+            wa0
+        );
+    }
 }

@@ -1461,7 +1461,10 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
             &["usage", "--json"],
         )
         .unwrap();
-        assert_eq!(command.as_std().get_program(), "wsl.exe");
+        assert_eq!(
+            command.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -1495,7 +1498,10 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
         let (graceful_cmd, token) =
             build_graceful_isolated_cli_command(&config, CliHomeMode::IsolatedNoMcp, &["models"])
                 .unwrap();
-        assert_eq!(graceful_cmd.as_std().get_program(), "wsl.exe");
+        assert_eq!(
+            graceful_cmd.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
         assert!(token.as_deref().is_some_and(|t| !t.is_empty()));
     }
 }
@@ -4364,6 +4370,7 @@ async fn agy_019_rework_epoch_change_clears_inflight_cli_incomplete_tui_cooldown
         tui_email_verified: false,
         failure: crate::cache::failure("incomplete", "cli_incomplete"),
         retain_on_error: true,
+        wake_policy: crate::wsl_gateway::WakePolicy::RequireRunning,
     };
     let _ = service
         .publish_and_cache_quota_usage(
@@ -5158,4 +5165,146 @@ fn opt060_h2_file_cache_multi_observation_step_window_equivalence() {
         "Valid->future Valid->Valid 三行夹心必须精确更新为 200tk 不得退回 100tk: {}",
         seq4.metrics
     );
+}
+
+#[tokio::test]
+async fn opt046_1c3_agy_stopped_wsl_and_five_min_idle_pause_background_quota_probe() {
+    // 场景 A：Stopped WSL 后台自动轮询零唤醒返回持久化快照。
+    let dir_stopped = tempfile::tempdir().unwrap();
+    let stopped_distro = "opt046-1c3-agy-stopped";
+    let _stopped_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(stopped_distro, false);
+    let stopped_cfg = wsl_cfg(
+        stopped_distro,
+        "elves-test",
+        "/home/elves-test/.local/bin/agy",
+    );
+    async fn seed_stale_usage(service: &Antigravity, cfg: &EnvConfig, scope: &str, snap: Value) {
+        publish_and_cache_usage(service, cfg, scope, snap).await;
+        set_usage_cache_checked(service, cfg, Instant::now() - Duration::from_secs(120)).await;
+    }
+
+    let service_stopped = Antigravity::open_for_test(dir_stopped.path()).unwrap();
+    let initial = service_stopped.quota_identity(&stopped_cfg).await;
+    let owner = confirm_identity(
+        &service_stopped,
+        &stopped_cfg,
+        &initial.scope,
+        Some("agy-stopped@example.test"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
+    let future_reset = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    let snap = gemini_usage_snapshot(
+        now_ms() - 120_000,
+        Some(false),
+        33.0,
+        json!(future_reset),
+        11.0,
+        json!((chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339()),
+    );
+    seed_stale_usage(&service_stopped, &stopped_cfg, &owner.scope, snap.clone()).await;
+
+    let before = crate::wsl_gateway::metrics_snapshot();
+    let stopped_res = service_stopped
+        .subscription_usage(stopped_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let after = crate::wsl_gateway::metrics_snapshot();
+    assert_eq!(
+        stopped_res["refreshing"], false,
+        "Stopped WSL 自动轮询不得拉起后台刷新"
+    );
+    assert_eq!(
+        stopped_res["usage"]["groups"][0]["fiveHour"]["usedPercentage"],
+        33.0
+    );
+    assert!(
+        after.blocked_stopped_count > before.blocked_stopped_count,
+        "Stopped WSL 拦截必须递增 blocked_stopped_count"
+    );
+
+    // 场景 B：Running WSL 连续空闲 >= 5 分钟、0 活跃宿主、未跨过 resetsAt 暂停自动探测；
+    // 跨过 resetsAt 或手动刷新立即恢复。
+    let dir_idle = tempfile::tempdir().unwrap();
+    let idle_distro = "opt046-1c3-agy-idle";
+    let _running_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(idle_distro, true);
+    crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(
+        idle_distro,
+        Duration::from_secs(360),
+    );
+    let idle_cfg = wsl_cfg(idle_distro, "elves-test", "/home/elves-test/.local/bin/agy");
+    let service_idle = Antigravity::open_for_test(dir_idle.path()).unwrap();
+    let idle_init = service_idle.quota_identity(&idle_cfg).await;
+    let idle_owner = confirm_identity(
+        &service_idle,
+        &idle_cfg,
+        &idle_init.scope,
+        Some("agy-idle@example.test"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
+    seed_stale_usage(&service_idle, &idle_cfg, &idle_owner.scope, snap.clone()).await;
+
+    let paused = service_idle
+        .subscription_usage(idle_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        paused["refreshing"], false,
+        "决策 1A：Running WSL 空闲 >= 5 分钟且未跨过 resetsAt 时必须暂停后台自动探测: {paused}"
+    );
+    assert_eq!(
+        paused["usage"]["groups"][0]["fiveHour"]["usedPercentage"],
+        33.0
+    );
+
+    // 跨过 resetsAt 后立即恢复探测：observedAtMs 须新于上一份快照，确保 quota_snapshots.publish 覆盖生效。
+    let expired_snap = gemini_usage_snapshot(
+        now_ms() - 60_000,
+        Some(false),
+        33.0,
+        json!((chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339()),
+        11.0,
+        json!((chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339()),
+    );
+    seed_stale_usage(&service_idle, &idle_cfg, &idle_owner.scope, expired_snap).await;
+    let resumed_reset = service_idle
+        .subscription_usage(idle_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_reset["refreshing"], true,
+        "决策 1A：跨过 resetsAt 后即使仍在空闲期也必须立即恢复探测: {resumed_reset}"
+    );
+
+    // 等待上一后台任务释放锁后，恢复未过期快照测试手动刷新立即恢复并刷新前台活跃时钟。
+    let lock = service_idle
+        .lock(&format!("quota-usage:{}", idle_cfg.instance_id()))
+        .await;
+    let _drain = lock.lock().await;
+    drop(_drain);
+    seed_stale_usage(&service_idle, &idle_cfg, &idle_owner.scope, snap).await;
+    crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(
+        idle_distro,
+        Duration::from_secs(360),
+    );
+    let resumed_manual = service_idle
+        .subscription_usage(idle_cfg.clone(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_manual["refreshing"], true,
+        "AGY 手动刷新须绕过空闲静默立即恢复探测: {resumed_manual}"
+    );
+    assert!(
+        crate::wsl_gateway::idle_duration(idle_distro) < Duration::from_secs(5),
+        "AGY 手动刷新须刷新前台活跃时钟"
+    );
+    crate::wsl_gateway::wake_policy::clear_foreground_activity_for_test(idle_distro);
+    service_stopped.release().await;
+    service_idle.release().await;
 }

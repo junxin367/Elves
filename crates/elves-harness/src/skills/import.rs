@@ -251,8 +251,9 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         .ok_or_else(|| SkillError::new(400, "请选择至少 1 个待导入的 Skill"))?;
     let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
 
+    let wake_scope = crate::extension_store::transport::ExtensionWakeScope::for_import_items(items);
     let (_write_guard, authorization, live) =
-        acquire_skills_write_baseline(&ctx, expected_registry_rev).await?;
+        acquire_skills_write_baseline(&ctx, expected_registry_rev, wake_scope).await?;
 
     let export_jobs = collect_import_export_jobs(items, &live)?;
     let prepared = export_and_prepare_bundles(export_jobs).await?;

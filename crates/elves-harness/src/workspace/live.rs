@@ -83,6 +83,8 @@ struct Entry {
     /// 同时仅在读写内存表瞬间持有 `cache` 短锁，避免 `hot_change_statuses` 撞锁回退。
     inflight: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     discovery: Mutex<Option<(u64, u64, WorkspaceRepositories)>>,
+    /// OPT-046（1-c1）：WSL UNC 目录禁用 `RecommendedWatcher` 后，仅保留上次按需 `stat` 指纹用于变更感知。
+    wsl_root_stamp: StdMutex<Option<(Option<SystemTime>, u64)>>,
     controller: std::sync::Weak<crate::HarnessController>,
 }
 
@@ -152,7 +154,11 @@ impl Registry {
     pub(super) async fn repositories(
         &self,
         root: PathBuf,
+        policy: crate::wsl_gateway::WakePolicy,
     ) -> Result<WorkspaceRepositories, ApiError> {
+        crate::wsl_gateway::guard_wsl_unc_path(&root, policy)
+            .await
+            .map_err(super::wsl_stopped_api_error)?;
         let entry = self.inner.entries.lock().await.get(&root).cloned();
         if let Some(entry) = entry {
             let mut discovery = entry.discovery.lock().await;
@@ -221,6 +227,7 @@ impl Registry {
                         cache: Mutex::new(HashMap::new()),
                         inflight: StdMutex::new(HashMap::new()),
                         discovery: Mutex::new(None),
+                        wsl_root_stamp: StdMutex::new(None),
                         controller,
                     })
                 })
@@ -228,6 +235,7 @@ impl Registry {
         };
         entry.last_used.store(now(), Ordering::Relaxed);
         entry.start_watch();
+        entry.refresh_wsl_stat_if_running().await;
         entry
     }
 
@@ -358,7 +366,49 @@ impl Entry {
         }
     }
 
+    /// 用户确认（OPT-046 1-c1）：对 WSL UNC 路径禁用 `notify::RecommendedWatcher` 后，
+    /// 改为按需轻量根目录 `stat` 比对且前置 `guard_wsl_unc_path(..., RequireRunning)`；
+    /// `Stopped` 发行版零 9P 访问、零唤醒。
+    async fn refresh_wsl_stat_if_running(self: &Arc<Self>) {
+        if crate::wsl_gateway::extract_wsl_unc_distro(&self.root).is_none() {
+            return;
+        }
+        if crate::wsl_gateway::guard_wsl_unc_path(
+            &self.root,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        let root = self.root.clone();
+        let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || std::fs::metadata(&root)).await
+        else {
+            return;
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        let mut guard = self
+            .wsl_root_stamp
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let changed = guard.is_some_and(|prev| prev != stamp);
+        *guard = Some(stamp);
+        drop(guard);
+        if changed {
+            self.changed(true);
+        }
+    }
+
     fn start_watch(self: &Arc<Self>) {
+        // 用户确认（OPT-046 1-c1）：对 `\\wsl.localhost\` / `\\wsl$\`（含 `\\?\UNC\wsl...`）路径
+        // 一律禁止创建 `notify::RecommendedWatcher`（0 个 9P 目录句柄），避免挂载多达 2048 个无效 9P 句柄钉死 WSL。
+        if crate::wsl_gateway::extract_wsl_unc_distro(&self.root).is_some() {
+            self.watch_ready.store(false, Ordering::Release);
+            self.watch_dirty.store(false, Ordering::Release);
+            self.watch_starting.store(false, Ordering::Release);
+            return;
+        }
         if !self.watch_dirty.load(Ordering::Acquire)
             || self.watch_starting.swap(true, Ordering::AcqRel)
         {
@@ -543,5 +593,70 @@ fn add_git_paths(root: &Path, paths: &mut Vec<(PathBuf, RecursiveMode)>) {
         .is_ok_and(|m| m.is_dir() && !elves_core::is_link_metadata(&m))
     {
         paths.push((refs, RecursiveMode::Recursive));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opt046_1c1_wsl_unc_never_creates_recommended_watcher() {
+        let (_dir, auth) = crate::tests::harness_fixture().await;
+        let reg = Registry::default();
+
+        // 先对本机临时目录确认探针装置有效：本机目录确实会完成异步建监听。
+        let local_tmp = tempfile::tempdir().unwrap();
+        let local_entry = reg
+            .retain(
+                local_tmp.path().to_path_buf(),
+                Arc::downgrade(&auth.controller),
+            )
+            .await;
+        for _ in 0..100 {
+            if !local_entry.watch_starting.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !local_entry.watch_starting.load(Ordering::Acquire),
+            "本机目录监听初始化必须完成（避免测量装置超时误判）"
+        );
+        assert!(
+            local_entry.watcher.lock().unwrap().is_some(),
+            "本机目录应成功创建 RecommendedWatcher，证明下方 WSL UNC 为 0 并非探针失效"
+        );
+
+        let distro = "opt046-1c1-live-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let before = crate::wsl_gateway::metrics_snapshot();
+        for raw in [
+            format!(r"\\wsl.localhost\{distro}\home\elves-test\docs"),
+            format!(r"\\wsl$\{distro}\home\elves-test\docs"),
+            format!(r"\\?\UNC\wsl.localhost\{distro}\home\elves-test\docs"),
+        ] {
+            let entry = reg
+                .retain(PathBuf::from(&raw), Arc::downgrade(&auth.controller))
+                .await;
+            assert!(
+                !entry.watch_starting.load(Ordering::Acquire),
+                "WSL UNC 路径 {raw} 必须同步短路不进入 spawn_blocking 建监听"
+            );
+            assert!(
+                entry.watcher.lock().unwrap().is_none(),
+                "OPT-046 1-c1：WSL UNC 路径 {raw} 禁止创建 notify::RecommendedWatcher（0 个 9P 目录句柄）"
+            );
+            assert!(
+                !entry.watch_ready.load(Ordering::Acquire),
+                "WSL UNC 路径应保持按需核对模式而非原生监听就绪态"
+            );
+        }
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert!(
+            after.blocked_stopped_count >= before.blocked_stopped_count + 3,
+            "Stopped WSL UNC 按需 stat 必须前置 guard_wsl_unc_path RequireRunning 拦截"
+        );
     }
 }

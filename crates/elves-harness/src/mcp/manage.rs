@@ -44,6 +44,7 @@ pub(super) type McpWriteBaseline = (RegistryDocument, String, Vec<NativeInstance
 pub(super) async fn acquire_mcp_write_baseline(
     ctx: &http::ExtensionRequestCtx,
     expected_registry_rev: &str,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<
     (
         RwLockWriteGuard<'static, ()>,
@@ -58,7 +59,7 @@ pub(super) async fn acquire_mcp_write_baseline(
         "mcpSettings",
         expected_registry_rev,
         REGISTRY_CONFLICT_MSG,
-        load_live_state(&ctx.state, false, false),
+        load_live_state(&ctx.state, false, false, wake_scope),
         |(_, rev, _, _)| rev.as_str(),
     )
     .await
@@ -70,9 +71,15 @@ pub(super) async fn finish_mcp_mutation(
     sync_report: Option<actions::SyncReport>,
 ) -> Result<Response, McpError> {
     notify_mcp_mutated(&ctx.state, true);
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&ctx.state, false, true)
-        .await
-        .map_err(post_commit_read_error)?;
+    // OPT-046（R2-MUST-1）：写后回读统一走 RequireRunning，刚唤醒的目标实例已 Running，无关停机 WSL 保持零唤醒。
+    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(
+        &ctx.state,
+        false,
+        true,
+        crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+    )
+    .await
+    .map_err(post_commit_read_error)?;
     let body = build_matrix_json(
         &doc_after,
         &rev_after,
@@ -178,8 +185,12 @@ async fn handle_upsert(
         requested_instances,
     } = actions::parse_upsert_target_meta(payload, MISSING_REGISTRY_REV_MSG)?;
 
+    let wake_scope = crate::extension_store::transport::ExtensionWakeScope::for_upsert(
+        mode,
+        requested_instances.as_deref(),
+    );
     let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
-        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
+        acquire_mcp_write_baseline(&ctx, expected_registry_rev, wake_scope).await?;
     if mode == "create" && existing_doc.servers.contains_key(&server.id) {
         return Err(McpError::new(
             409,
@@ -283,7 +294,12 @@ async fn handle_delete(
     let expected_instance_revs = http::parse_expected_instance_revisions(payload);
 
     let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
-        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
+        acquire_mcp_write_baseline(
+            &ctx,
+            expected_registry_rev,
+            crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+        )
+        .await?;
     if !existing_doc.servers.contains_key(id) {
         return Err(McpError::new(404, "该 MCP 服务已不存在，请重新读取"));
     }

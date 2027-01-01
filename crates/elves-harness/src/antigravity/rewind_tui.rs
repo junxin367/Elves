@@ -728,7 +728,7 @@ fn build_command(
         } else {
             "~"
         };
-        cmd = hidden_conpty_command("wsl.exe");
+        cmd = hidden_conpty_command(crate::wsl_gateway::resolve_wsl_executable());
         // 目标发行版、用户、工作目录与登录环境保持一致，WSL 回调也在同一环境执行。
         cmd.args([
             "--distribution",
@@ -850,12 +850,57 @@ impl RewindTerminal {
         let mut reader = pair.master.try_clone_reader()?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
         let (command, uses_native_sink) = command(directory.path())?;
+        if !config.is_local() {
+            crate::wsl_gateway::wake_policy::check_wsl_wake_sync(
+                &config.distribution,
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                ),
+            )?;
+        }
         let mut child = pair
             .slave
             .spawn_command(command)
             .context("无法启动 AGY 后台 TUI 执行 /rewind")?;
         drop(pair.slave);
         let mut wsl_cleanup = WslTempDirCleanup::new(config, directory.path());
+        let teardown_start_child =
+            |child: &mut Box<dyn portable_pty::Child + Send + Sync>,
+             wsl_cleanup: &mut WslTempDirCleanup,
+             #[cfg(windows)] job: Option<&ProcessJob>| {
+                let fallback = |c: &mut (dyn portable_pty::Child + Send + Sync)| {
+                    #[cfg(windows)]
+                    if let Some(j) = job {
+                        j.terminate();
+                    }
+                    let _ = c.kill();
+                    let _ = c.wait();
+                };
+                // OPT-046：WSL 实例启动回滚同样必须先按 Token 清理 Linux 侧再等桥接自然退出，
+                // 仅未退出时才强杀 Windows 侧，避免制造 Interop 孤儿与 VMBus 泄漏。
+                if !config.is_local() {
+                    teardown_wsl_pty_child(
+                        child.as_mut(),
+                        |_| {
+                            if let Some(path) =
+                                super::quota_tui::wsl_temp_directory(directory.path())
+                            {
+                                cleanup_wsl_dir_path_with_term_wait(
+                                    config,
+                                    &path,
+                                    REWIND_WSL_CLEANUP_TERM_WAIT_MS,
+                                );
+                            }
+                            wsl_cleanup.disarm();
+                        },
+                        |c| matches!(c.try_wait(), Ok(Some(_))),
+                        fallback,
+                        Duration::from_millis(600),
+                    );
+                } else {
+                    fallback(child.as_mut());
+                }
+            };
         #[cfg(windows)]
         let job = match child
             .as_raw_handle()
@@ -864,8 +909,12 @@ impl RewindTerminal {
         {
             Ok(job) => job,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                teardown_start_child(
+                    &mut child,
+                    &mut wsl_cleanup,
+                    #[cfg(windows)]
+                    None,
+                );
                 drop(reader);
                 drop(writer);
                 drop(pair.master);
@@ -905,10 +954,12 @@ impl RewindTerminal {
         let reader = match pump {
             Ok(reader) => reader,
             Err(error) => {
-                #[cfg(windows)]
-                job.terminate();
-                let _ = child.kill();
-                let _ = child.wait();
+                teardown_start_child(
+                    &mut child,
+                    &mut wsl_cleanup,
+                    #[cfg(windows)]
+                    Some(&job),
+                );
                 drop(writer);
                 drop(pair.master);
                 return Err(error.into());
@@ -2229,6 +2280,32 @@ impl RewindTerminal {
     }
 }
 
+/// WSL ConPTY `/rewind` 子进程有序回收（OPT-046）：
+/// 严格禁止先强杀 Windows `ProcessJob` 再清理 Linux（反序强杀会留下 `DEAD_PARENT` `wslhost.exe` 与
+/// Linux `PPID=1` `Relay` 孤儿）；必须先在 Linux 内按专属环境变量 Token（`ELVES_AGY_REWIND_DIR`）发
+/// `TERM -> KILL` 清理远端 TUI，再在有界窗口等待桥接自然退出，仅超窗仍未退出时最后用 Windows Job 兜底。
+fn teardown_wsl_pty_child<T: ?Sized>(
+    ctx: &mut T,
+    mut cleanup_linux: impl FnMut(&mut T),
+    mut has_exited: impl FnMut(&mut T) -> bool,
+    mut force_kill_windows_fallback: impl FnMut(&mut T),
+    natural_exit_wait: Duration,
+) -> bool {
+    cleanup_linux(ctx);
+    let deadline = Instant::now() + natural_exit_wait;
+    loop {
+        if has_exited(ctx) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    force_kill_windows_fallback(ctx);
+    false
+}
+
 impl Drop for RewindTerminal {
     fn drop(&mut self) {
         let teardown_start = Instant::now();
@@ -2237,27 +2314,45 @@ impl Drop for RewindTerminal {
             let _ = writer.write_all(b"\x1b\x03\x03");
             let _ = writer.flush();
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
+        if !self.config.is_local() {
+            let wsl_dir = self.wsl_directory();
+            let config = &self.config;
+            #[cfg(windows)]
+            let job = &self.job;
+            teardown_wsl_pty_child(
+                self.child.as_mut(),
+                |_| {
+                    cleanup_wsl_dir_path_with_term_wait(
+                        config,
+                        &wsl_dir,
+                        REWIND_WSL_CLEANUP_TERM_WAIT_MS,
+                    );
+                },
+                |c| matches!(c.try_wait(), Ok(Some(_))),
+                |c| {
+                    #[cfg(windows)]
+                    job.terminate();
+                    let _ = c.kill();
+                    let _ = c.wait();
+                },
+                Duration::from_millis(600),
+            );
+        } else {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.process_id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGTERM);
+                }
             }
+            #[cfg(windows)]
+            self.job.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        #[cfg(windows)]
-        self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         // 先关闭 master 再回收读线程，避免 Windows ConPTY ClosePseudoConsole 死锁；
         // 读线程回收经共享辅助限定上限（T1 正常等 EOF，Windows T2 循环 CancelSynchronousIo，超时放弃）。
         drop(self.master.take());
         let reader_outcome = self.reader.take().map(join_pty_reader_bounded);
-        if !self.config.is_local() {
-            cleanup_wsl_dir_path_with_term_wait(
-                &self.config,
-                &self.wsl_directory(),
-                REWIND_WSL_CLEANUP_TERM_WAIT_MS,
-            );
-        }
         let reader_handling = match reader_outcome {
             Some(ReaderShutdownOutcome::ReaderCancelled) => {
                 Some(ReaderShutdownOutcome::ReaderCancelled.as_log_str())
@@ -3694,5 +3789,41 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
                 "AGY-017 缺失预期后邻在任意偏移扰动 {perturbed_offset} 下都不得放行"
             );
         }
+    }
+
+    #[test]
+    fn teardown_wsl_pty_child_runs_linux_cleanup_before_windows_fallback() {
+        // 1) Linux 清理后桥接自然退出：严禁触发 Windows Job 强杀兜底。
+        let mut events = Vec::new();
+        let mut polls = 0usize;
+        let exited_cleanly = teardown_wsl_pty_child(
+            &mut events,
+            |log| log.push("linux_cleanup"),
+            |log| {
+                polls += 1;
+                log.push("poll");
+                polls >= 2
+            },
+            |log| log.push("windows_fallback"),
+            Duration::from_millis(200),
+        );
+        assert!(exited_cleanly);
+        assert_eq!(events[0], "linux_cleanup");
+        assert!(
+            !events.contains(&"windows_fallback"),
+            "自然退出时不得触发 Windows 强杀兜底：{events:?}"
+        );
+
+        // 2) Linux 清理后仍卡死超窗：必须在 Linux 清理之后才调用 Windows Job 兜底。
+        let mut stuck_events = Vec::new();
+        let exited_stuck = teardown_wsl_pty_child(
+            &mut stuck_events,
+            |log| log.push("linux_cleanup"),
+            |_| false,
+            |log| log.push("windows_fallback"),
+            Duration::from_millis(40),
+        );
+        assert!(!exited_stuck);
+        assert_eq!(stuck_events, vec!["linux_cleanup", "windows_fallback"]);
     }
 }

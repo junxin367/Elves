@@ -55,6 +55,17 @@ impl Caller {
             Self::ConversationNaming => "会话命名超时",
         }
     }
+
+    /// OPT-046（R3-MUST-4）：后台自动会话命名严格 `RequireRunning` 零唤醒；
+    /// 用户显式前台提示词优化允许 `AllowWake(UserExplicitWorkspaceRead)`。
+    pub(crate) const fn wsl_wake_policy(self) -> crate::wsl_gateway::WakePolicy {
+        match self {
+            Self::ConversationNaming => crate::wsl_gateway::WakePolicy::RequireRunning,
+            Self::PromptOptimize => crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,8 +140,10 @@ impl DispatchError {
 
 pub(crate) struct ProcessKillGuard {
     pub(crate) child: Option<tokio::process::Child>,
-    // Windows 下绑定 KILL_ON_JOB_CLOSE 作业对象，确保结束隔离推理时连带回收包装器与孙子进程，
-    // 防止残余子进程占用隔离 CODEX_HOME 或空 cwd 导致目录无法清理（OS Error 32）。
+    wsl: Option<(crate::wsl_gateway::WslTarget, String)>,
+    // Windows 下仅对本机子进程绑定 KILL_ON_JOB_CLOSE 作业对象，确保结束隔离推理时连带回收包装器与孙子进程，
+    // 防止残余子进程占用隔离 CODEX_HOME 或空 cwd 导致目录无法清理（OS Error 32）；
+    // WSL 子进程走 SupervisedWslChild 4 阶段优雅关闭（先关 stdin 等 EOF，再按 ELVES_WSL_TOKEN 清理 Linux，最后才兜底）。
     #[cfg(windows)]
     job: Option<elves_core::windows_integration::ProcessJob>,
 }
@@ -143,12 +156,38 @@ impl ProcessKillGuard {
         });
         Self {
             child: Some(child),
+            wsl: None,
             #[cfg(windows)]
             job,
         }
     }
 
+    pub(crate) fn new_wsl(
+        child: tokio::process::Child,
+        target: crate::wsl_gateway::WslTarget,
+        token: String,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            wsl: Some((target, token)),
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
     pub(crate) async fn terminate_now(&mut self) {
+        if let Some((target, token)) = self.wsl.take() {
+            if let Some(child) = self.child.take() {
+                let _ = crate::wsl_gateway::SupervisedWslChild::from_spawned(
+                    child,
+                    Some(target),
+                    token,
+                )
+                .graceful_shutdown()
+                .await;
+            }
+            return;
+        }
         #[cfg(windows)]
         if let Some(job) = self.job.as_ref() {
             job.terminate();
@@ -164,6 +203,17 @@ impl ProcessKillGuard {
 
 impl Drop for ProcessKillGuard {
     fn drop(&mut self) {
+        if let Some((target, token)) = self.wsl.take() {
+            if let Some(child) = self.child.take() {
+                // 交由 SupervisedWslChild::drop 执行取消安全、无 Runtime 不 panic 的 4 阶段优雅回收。
+                drop(crate::wsl_gateway::SupervisedWslChild::from_spawned(
+                    child,
+                    Some(target),
+                    token,
+                ));
+            }
+            return;
+        }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             job.terminate();

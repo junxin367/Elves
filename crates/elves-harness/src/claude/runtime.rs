@@ -10,6 +10,144 @@ struct SharedLaunchOptions {
     launch_permission_mode: Option<String>,
 }
 
+/// 判断单轮是否已处于终态（`completed`/`interrupted`/`failed`）且与另一轮仅在纯运行时 `_process` 代次上不同。
+fn turn_equal_ignoring_terminal_process(old: &Value, new: &Value) -> bool {
+    if old == new {
+        return true;
+    }
+    let is_terminal = matches!(
+        new["status"].as_str(),
+        Some("completed" | "interrupted" | "failed")
+    );
+    is_terminal && TurnRef::new(old).differs_only_by_process_from(TurnRef::new(new))
+}
+
+/// OPT-046（1-b2）：比对整份历史轮次时忽略终态轮次的纯运行时 `_process` 代次差异，
+/// 防止重启或重新接入生成新 `generation` 后把未变化的旧轮次误判为变更并重写 SQLite。
+fn turns_equal_ignoring_terminal_process(old: &[Arc<Value>], new: &[Value]) -> bool {
+    old.len() == new.len()
+        && old
+            .iter()
+            .zip(new.iter())
+            .all(|(a, b)| turn_equal_ignoring_terminal_process(a.as_ref(), b))
+}
+
+/// 当历史新增新轮次时，对前序未变化的终态旧轮沿用既有 `_process` 值，
+/// 使 `TurnList::set` 精准复用旧轮 `Arc<Value>` 且只对真正变化的新轮次标脏写 SQLite。
+fn preserve_terminal_process_generations(old: &[Arc<Value>], new: &mut [Value]) {
+    for (old_turn, new_turn) in old.iter().zip(new.iter_mut()) {
+        if old_turn.as_ref() != new_turn
+            && turn_equal_ignoring_terminal_process(old_turn.as_ref(), new_turn)
+        {
+            if let Some(prev_proc) = TurnRef::new(old_turn.as_ref()).process() {
+                ProtoTurnMut::new(new_turn).set_process(prev_proc);
+            }
+        }
+    }
+}
+
+/// 合并 `shared_snapshot` 内的 `native_control` 并生成权限状态变更广播事件（热/冷两条路径共用，零重复）。
+/// 返回 `(是否修改了 native_control/model/effort, 可选 thread/settings/updated 载荷)`。
+fn apply_snapshot_native_control(
+    id: &str,
+    c: &mut Conversation,
+    frame: &Value,
+    previous_view: &Value,
+) -> (bool, Option<Value>) {
+    let was_perm_pending = previous_view["nativeSettings"]["changes"]["permissionMode"]["state"]
+        .as_str()
+        == Some("pending");
+    let prev_native_perm = previous_view["nativeSettings"]["permissionMode"]
+        .as_str()
+        .map(str::to_owned);
+    let prev_queued_perm_control =
+        (c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+            == Some("pending")
+            && c.native_control["settings"]["changes"]["permissionMode"]["reason"].as_str()
+                == Some("queued"))
+        .then(|| c.native_control.clone());
+    let mut mutated = false;
+    if frame["native_control"].is_object() {
+        let prev_nc_val = c.native_control.clone();
+        let prev_model = c.model.clone();
+        let prev_effort = c.effort.clone();
+        c.native_control = frame["native_control"].clone();
+        c.apply_native_settings(&frame["native_control"]["settings"]);
+        if let Some(prev_nc) = prev_queued_perm_control.as_ref() {
+            preserve_queued_permission_change_across_snapshot(
+                prev_nc,
+                &mut c.native_control,
+                c.permission_mode.as_deref(),
+            );
+        }
+        if c.native_control != prev_nc_val || c.model != prev_model || c.effort != prev_effort {
+            mutated = true;
+        }
+        c.remote_queue.pause_for_version_recovery(
+            c.native_control["versionRecovery"]["reason"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+    }
+    let now_perm_pending = c.native_control["settings"]["changes"]["permissionMode"]["state"]
+        .as_str()
+        == Some("pending");
+    let next_native_perm = c.native_control["settings"]["permissionMode"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+    let perm_settings_event = if (was_perm_pending && !now_perm_pending)
+        || (next_native_perm.is_some() && prev_native_perm.as_deref() != next_native_perm)
+    {
+        Some(json!({
+            "ok": true,
+            "threadId": id,
+            "instanceId": c.config.instance_id(),
+            "permissionMode": c.permission_mode,
+            "permissionRevision": c.permission_revision,
+            "permissionPending": now_perm_pending,
+            "nativePermissionMode": c.native_control["settings"]["permissionMode"],
+            "nativeSettings": c.native_control["settings"],
+            "appliesTo": if now_perm_pending { "whenReady" } else { "immediate" },
+        }))
+    } else {
+        None
+    };
+    (mutated, perm_settings_event)
+}
+
+/// 将 `shared_snapshot["retired_usage"]` 合并入 `c.spent_requests`，返回是否发生变化（热/冷两条路径共用）。
+fn merge_snapshot_retired_usage(c: &mut Conversation, frame: &Value) -> anyhow::Result<bool> {
+    let Some(retired) = frame["retired_usage"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    else {
+        return Ok(false);
+    };
+    let mut ledger = json!({});
+    ProtoTurnMut::new(&mut ledger).set_metrics_requests(json!(c.spent_requests));
+    for usage in retired {
+        crate::session_metrics::observe_claude(&mut ledger, usage);
+    }
+    let next_spent: BTreeMap<String, Value> = serde_json::from_value(
+        TurnRef::new(&ledger)
+            .metrics_requests()
+            .cloned()
+            .unwrap_or(Value::Null),
+    )?;
+    if next_spent != c.spent_requests {
+        c.spent_requests = next_spent;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// 冷会话零 `TurnSlot` 击穿快照比对结果。
+pub(super) struct ColdUnchangedPage {
+    turn_ids: Vec<String>,
+    latest_plan: Value,
+}
+
 /// 判断轮次是否处于 `inProgress` 且满足可选进程代次约束（`None` 时不限定代次）。
 pub(super) fn is_in_progress_turn_for_generation(turn: &Value, generation: Option<&str>) -> bool {
     turn["status"] == "inProgress"
@@ -37,6 +175,20 @@ impl Claude {
         &self,
         instance_id: &str,
     ) -> anyhow::Result<String> {
+        self.configured_claude_mode_for_instance_with_policy(
+            instance_id,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+            ),
+        )
+        .await
+    }
+
+    async fn configured_claude_mode_for_instance_with_policy(
+        &self,
+        instance_id: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<String> {
         #[cfg(test)]
         if let Some(override_mode) = self
             .test_configured_claude_mode
@@ -46,27 +198,46 @@ impl Claude {
         {
             return Ok(override_mode);
         }
-        crate::permissions::configured_claude_mode(&self.directory, instance_id)
-            .await
-            .map_err(Into::into)
+        crate::permissions::configured_claude_mode_with_policy(
+            &self.directory,
+            instance_id,
+            wake_policy,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// 解析会话冷启 CLI 或终端打开时应携带的权限模式参数；
     /// 保留 `c.permission_mode` 原值，并在实例默认配置为 `bypassPermissions` 等显式模式时一步补齐启动参数。
     pub(super) async fn resolve_launch_permission_mode(&self, c: &Conversation) -> Option<String> {
+        self.resolve_launch_permission_mode_with_policy(
+            c,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            ),
+        )
+        .await
+    }
+
+    async fn resolve_launch_permission_mode_with_policy(
+        &self,
+        c: &Conversation,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> Option<String> {
         if let Some(fast) = resolve_launch_permission_mode_with_configured(c, None) {
             return Some(fast);
         }
         let configured = self
-            .configured_claude_mode_for_instance(&c.config.instance_id())
+            .configured_claude_mode_for_instance_with_policy(&c.config.instance_id(), wake_policy)
             .await
             .ok();
         resolve_launch_permission_mode_with_configured(c, configured.as_deref())
     }
 
-    pub(super) async fn spawn_stdio(
+    pub(super) async fn spawn_stdio_with_policy(
         self: &Arc<Self>,
         c: &Conversation,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
         // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
         let mut command = Self::cli_command(&c.config, Some(&c.linux_cwd))?;
@@ -91,7 +262,7 @@ impl Claude {
         {
             command.args(cli_permission_args(&c.config, &mode).await?);
         }
-        self.launch(c, command, None).await
+        self.launch(c, command, None, wake_policy).await
     }
 
     /// Claude Agent SDK 传输：由 WSL 内宿主持有的原版 CLI 经 stream-json 控制协议执行，
@@ -100,7 +271,29 @@ impl Claude {
     /// 用户要求改用 Claude Agent SDK 对接，新版本不再有 daemon 后台任务和终端画面识别，也不兼容旧版本遗留的后台任务：
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     pub(super) async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
-        self.spawn_with_options(c, false).await
+        self.spawn_with_options(
+            c,
+            false,
+            false,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            ),
+        )
+        .await
+    }
+
+    /// OPT-046（1-b1）：启动对账专用入口，始终强制 `attach_only = true` 且 `RequireRunning` 探测已有宿主，绝不冷启新 CLI 或唤醒停机 WSL。
+    pub(super) async fn spawn_for_reconcile(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<Arc<Process>> {
+        self.spawn_with_options(
+            c,
+            false,
+            true,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
     }
 
     /// 新建会话专用启动入口：并发拉起历史读取器与真实会话宿主 CLI，并在目录未缓存时由真实 CLI 的
@@ -109,13 +302,23 @@ impl Claude {
         self: &Arc<Self>,
         c: &Conversation,
     ) -> anyhow::Result<Arc<Process>> {
-        self.spawn_with_options(c, true).await
+        self.spawn_with_options(
+            c,
+            true,
+            false,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            ),
+        )
+        .await
     }
 
     async fn spawn_with_options(
         self: &Arc<Self>,
         c: &Conversation,
         eager_cli: bool,
+        force_attach_only: bool,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
         self.deletions
             .barrier(&c.config.instance_id(), &c.native_id)?;
@@ -132,7 +335,7 @@ impl Claude {
             let modes = if test_backend_override.is_some() {
                 vec!["default".to_owned()]
             } else {
-                crate::permissions::claude_modes(&c.config).await
+                crate::permissions::claude_modes_with_policy(&c.config, wake_policy).await
             };
             if eager_cli {
                 let fresh_cached = self
@@ -153,7 +356,9 @@ impl Claude {
                     (json!({"permissionModes": modes}), epoch_before, true)
                 }
             } else {
-                let (mut catalog, fresh) = self.sdk_catalog_with_freshness(c).await?;
+                let (mut catalog, fresh) = self
+                    .sdk_catalog_with_freshness_with_policy(c, wake_policy)
+                    .await?;
                 catalog["permissionModes"] = json!(modes);
                 let effective_epoch = if fresh && self.catalog_store.epoch() == epoch_before {
                     epoch_before
@@ -179,7 +384,7 @@ impl Claude {
         } else {
             let scripts = {
                 let _stage = crate::send_timing::stage("claudeSpawnScriptsMs");
-                self.sdk_scripts(&c.config).await?
+                self.sdk_scripts_with_policy(&c.config, wake_policy).await?
             };
             {
                 let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
@@ -189,22 +394,25 @@ impl Claude {
                 config: c.config.clone(),
                 linux_cwd: c.linux_cwd.clone(),
                 scripts,
+                wake_policy,
             })
         };
         let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
         // 重启前仍在执行、有后台任务或存在待生效引导的会话：接回继续运行的宿主；空闲且无待生效引导的会话不启动 CLI。
-        let attach = c.resumed
-            && (c.active()
-                || matches!(
-                    c.native_status["tempo"].as_str(),
-                    Some("active" | "blocked")
-                )
-                || c.native_status["background"].is_string()
-                || c.remote_queue.has_pending_steerings());
+        let attach = force_attach_only
+            || c.resumed
+                && (c.active()
+                    || matches!(
+                        c.native_status["tempo"].as_str(),
+                        Some("active" | "blocked")
+                    )
+                    || c.native_status["background"].is_string()
+                    || c.remote_queue.has_pending_steerings());
         let launch_permission_mode = if c.id.is_empty() {
             None
         } else {
-            self.resolve_launch_permission_mode(c).await
+            self.resolve_launch_permission_mode_with_policy(c, wake_policy)
+                .await
         };
         let process = {
             let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
@@ -275,11 +483,20 @@ impl Claude {
 
     /// 宿主和读取器脚本写入数据目录并换算成该实例里的路径（每个实例只换算一次，脚本内容随程序版本固定）。
     pub(super) async fn sdk_scripts(&self, config: &WslConfig) -> anyhow::Result<sdk::Scripts> {
+        self.sdk_scripts_with_policy(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await
+    }
+
+    pub(super) async fn sdk_scripts_with_policy(
+        &self,
+        config: &WslConfig,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<sdk::Scripts> {
         let key = config.instance_id();
         if let Some(scripts) = self.sdk_scripts.lock().await.get(&key) {
             return Ok(scripts.clone());
         }
-        let scripts = sdk::install_scripts(&self.directory, config).await?;
+        let scripts = sdk::install_scripts(&self.directory, config, wake_policy).await?;
         self.sdk_scripts.lock().await.insert(key, scripts.clone());
         Ok(scripts)
     }
@@ -352,6 +569,15 @@ impl Claude {
         }
         #[cfg(test)]
         if self.test_skip_holders.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        // OPT-046（1-b5）：已停止的 WSL 发行版不可能存在外部进程占锁，只读查占用前必须前置 RequireRunning，绝不唤醒停机 WSL。
+        if !c.config.is_local()
+            && self
+                .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
             return Ok(Vec::new());
         }
         let own = if exclude_own {
@@ -432,9 +658,10 @@ impl Claude {
     /// 模型目录、命令目录仍由同一 WSL 的原生 CLI 初始化响应提供（探测进程不恢复会话、不发送模型消息）。
     /// 同一实例和项目目录五分钟内共用一次探测结果；用户要求缩短操作等待：过期的结果先继续使用并在后台重新探测，
     /// 发送和重连不再为了更新目录多等一次完整的 CLI 启动（实测冷启动一次 6–29 秒）。只有从未探测过才同步等待。
-    pub(super) async fn sdk_catalog_with_freshness(
+    pub(super) async fn sdk_catalog_with_freshness_with_policy(
         self: &Arc<Self>,
         c: &Conversation,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<(Value, bool)> {
         let key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
         let cached = self.sdk_catalogs.lock().await.get(&key).cloned();
@@ -453,7 +680,7 @@ impl Claude {
             return Ok((catalog.clone(), at.elapsed() < MODEL_CATALOG_TTL));
         }
         let epoch = self.catalog_store.epoch();
-        let catalog = self.probe_sdk_catalog(c).await?;
+        let catalog = self.probe_sdk_catalog_with_policy(c, wake_policy).await?;
         let committed = {
             let mut cache = self.sdk_catalogs.lock().await;
             if self.catalog_store.epoch() == epoch {
@@ -468,12 +695,18 @@ impl Claude {
 
     #[cfg(test)]
     pub(super) async fn sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
-        self.sdk_catalog_with_freshness(c).await.map(|(v, _)| v)
+        self.sdk_catalog_with_freshness_with_policy(
+            c,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .map(|(v, _)| v)
     }
 
-    pub(super) async fn probe_sdk_catalog(
+    pub(super) async fn probe_sdk_catalog_with_policy(
         self: &Arc<Self>,
         c: &Conversation,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Value> {
         let probe = Conversation {
             id: String::new(),
@@ -483,7 +716,11 @@ impl Claude {
             permission_mode: None,
             ..c.clone()
         };
-        Ok(self.spawn_stdio(&probe).await?.initialization.clone())
+        Ok(self
+            .spawn_stdio_with_policy(&probe, wake_policy)
+            .await?
+            .initialization
+            .clone())
     }
 
     /// 后台重新探测过期的目录；通过 `InflightRefreshTracker` RAII 单飞去重，失败保留旧结果，下次使用时再试。
@@ -501,7 +738,12 @@ impl Claude {
                 return;
             };
             let epoch = service.catalog_store.epoch();
-            let probed = service.probe_sdk_catalog(&conversation).await;
+            let probed = service
+                .probe_sdk_catalog_with_policy(
+                    &conversation,
+                    crate::wsl_gateway::WakePolicy::RequireRunning,
+                )
+                .await;
             // 探测开始后实例配置被改写（保存 API 设置）：在持 `sdk_catalogs` 锁内复核代数，过期则丢弃。
             if let Ok(catalog) = probed {
                 let mut cache = service.sdk_catalogs.lock().await;
@@ -517,30 +759,49 @@ impl Claude {
         c: &Conversation,
         mut command: Command,
         shared_catalog: Option<Value>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // 发现读取器和初始化探测进程都只属于本次 Harness 运行：继续使用 wsl() 的隐藏窗口和随 Harness 回收设置，
-        // 不再像旧版共享会话那样脱离作业对象；执行中的 Claude 任务由 WSL 内的宿主保留，与这里无关。
-        let mut child = command.spawn().with_context(|| {
-            if c.config.is_local() {
-                "无法启动本机 Claude CLI"
-            } else {
-                "无法启动指定 WSL 中的 Claude CLI"
-            }
-        })?;
-        let stdin = child.stdin.take().context("Claude stdin 不可用")?;
-        let stdout = child.stdout.take().context("Claude stdout 不可用")?;
+        if c.config.is_local() {
+            let mut child = command.spawn().context("无法启动本机 Claude CLI")?;
+            let stdin = child.stdin.take().context("Claude stdin 不可用")?;
+            let stdout = child.stdout.take().context("Claude stdout 不可用")?;
+            let stderr: Box<dyn AsyncRead + Send + Unpin> =
+                Box::new(child.stderr.take().context("Claude stderr 不可用")?);
+            return self
+                .launch_io(
+                    c,
+                    stdin,
+                    stdout,
+                    Some(stderr),
+                    Some(Box::new(child)),
+                    shared_catalog,
+                    false,
+                )
+                .await;
+        }
+        // OPT-046（1-b1 / MUST-1）：所有受管 WSL 子进程先经 wsl_gateway::check_wsl_wake 准入与记账，
+        // 注入 ELVES_WSL_TOKEN 并由 SupervisedWslChild 执行 4 阶段优雅回收，彻底消除裸硬杀孤儿泄漏。
+        let mut supervised = Self::spawn_supervised_wsl_command(
+            &c.config,
+            command,
+            "无法启动指定 WSL 中的 Claude CLI",
+            wake_policy,
+        )
+        .await?;
+        let stdin = supervised.take_stdin().context("Claude stdin 不可用")?;
+        let stdout = supervised.take_stdout().context("Claude stdout 不可用")?;
         let stderr: Box<dyn AsyncRead + Send + Unpin> =
-            Box::new(child.stderr.take().context("Claude stderr 不可用")?);
+            Box::new(supervised.take_stderr().context("Claude stderr 不可用")?);
         self.launch_io(
             c,
             stdin,
             stdout,
             Some(stderr),
-            Some(Box::new(child)),
+            Some(Box::new(supervised)),
             shared_catalog,
             false,
         )
@@ -554,7 +815,7 @@ impl Claude {
         stdin: impl AsyncWrite + Send + Unpin + 'static,
         stdout: impl AsyncRead + Send + Unpin + 'static,
         stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
-        guard: Option<Box<dyn Send>>,
+        guard: Option<Box<dyn std::any::Any + Send>>,
         shared_catalog: Option<Value>,
         attach: bool,
     ) -> anyhow::Result<Arc<Process>> {
@@ -582,7 +843,7 @@ impl Claude {
         stdin: impl AsyncWrite + Send + Unpin + 'static,
         stdout: impl AsyncRead + Send + Unpin + 'static,
         stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
-        guard: Option<Box<dyn Send>>,
+        guard: Option<Box<dyn std::any::Any + Send>>,
         opts: SharedLaunchOptions,
     ) -> anyhow::Result<Arc<Process>> {
         let SharedLaunchOptions {
@@ -593,13 +854,47 @@ impl Claude {
             catalog_epoch_override,
             launch_permission_mode,
         } = opts;
-        let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
+        let (inner_writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
+        let (writer, mut bridge_rx) = mpsc::channel::<WriteFrame>(64);
+        let (writer_close_tx, mut writer_close_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut writer_close_rx => break,
+                    msg = bridge_rx.recv() => {
+                        match msg {
+                            Some(frame) => {
+                                if inner_writer.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            // 显式释放底层 writer 触发 `spawn_writer` 关闭 stdin，使对端立即收到 EOF 并刷出尾帧。
+            drop(inner_writer);
+        });
         let channel = Arc::new(Channel {
             live: AtomicBool::new(true),
             generation: uuid::Uuid::new_v4().to_string(),
             pending: Mutex::new(HashMap::new()),
         });
+        let reader_done = Arc::new(tokio::sync::Notify::new());
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        self.register_process_lifecycle(
+            channel.generation.clone(),
+            Arc::new(ProcessLifecycleHandle::new(
+                writer_close_tx,
+                Arc::clone(&reader_done),
+                Arc::clone(&reader_finished),
+            )),
+        );
         let read_channel = channel.clone();
+        let read_done = Arc::clone(&reader_done);
+        let read_finished = Arc::clone(&reader_finished);
         // 共享帧包含整段原生历史投影，与已有 64 MiB 会话存储上限一致；stdio 单消息仍为 16 MiB。
         let frame_limit = if shared_catalog.is_some() {
             MAX_SHARED_FRAME_BYTES
@@ -720,6 +1015,14 @@ impl Claude {
                 // 进程读循环断开且无更新进程接替时，若会话已非活跃但仍残留待生效权限，立即离线转正并广播；
                 // 若仍存在待生效引导，按阶段 0.6 返工（T1）启动后台核实（绝不把断线当 CLI 已退出，只经 attach_only 探测宿主）。
                 if !id.is_empty() && !replaced {
+                    if service.actor_state(&id) != reclaim::ClaudeActorState::Draining {
+                        service.set_actor_state(
+                            &id,
+                            "",
+                            reclaim::ClaudeActorState::Passivated,
+                            Some(false),
+                        );
+                    }
                     service.settle_pending_permission_on_disconnect(&id).await;
                     if let Ok(conv) = service.conversation(&id).await
                         && conv.remote_queue.has_pending_steerings()
@@ -727,7 +1030,11 @@ impl Claude {
                         service.spawn_verify_pending_steerings(id.clone());
                     }
                 }
+                service.cleanup_process_lifecycle(&read_channel.generation);
             }
+            // 所有尾帧均已喂完 `service.ingest` 并完成收尾后才触发自然 EOF 屏障通知。
+            read_finished.store(true, Ordering::Release);
+            read_done.notify_waiters();
         });
         let mut process = Process {
             _child: Mutex::new(guard),
@@ -789,7 +1096,13 @@ impl Claude {
         if self.catalog_store.get_fresh(&key).await.is_some() {
             return Ok(());
         }
-        let process = self.catalog_process(config, cwd).await?;
+        if !config.is_local() {
+            self.check_wsl_wake(&config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await?;
+        }
+        let process = self
+            .catalog_process(config, cwd, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await?;
         let data = normalize_models(&process.initialization);
         anyhow::ensure!(
             data["data"].as_array().is_some_and(|m| !m.is_empty()),
@@ -808,11 +1121,85 @@ impl Claude {
         let cfg = config.clone();
         let cwd_owned = cwd.to_owned();
         runtime.spawn(async move {
+            // OPT-046（MUST-1）：后台单飞刷新对 WSL 统一前置 RequireRunning，Stopped 时静默跳过零唤醒。
+            if !cfg.is_local()
+                && service
+                    .check_wsl_wake(&cfg, crate::wsl_gateway::WakePolicy::RequireRunning)
+                    .await
+                    .is_err()
+            {
+                return;
+            }
             let Some(_guard) = service.catalog_store.try_begin_refresh(key) else {
                 return;
             };
             let _ = service.probe_models_if_needed(cfg, &cwd_owned).await;
         });
+    }
+
+    fn session_readonly_models_payload(model: &str, effort: &str) -> Value {
+        let efforts: Vec<_> = (!effort.is_empty())
+            .then(|| json!({"reasoningEffort": effort}))
+            .into_iter()
+            .collect();
+        let rows: Vec<_> = (!model.is_empty())
+            .then(|| {
+                json!({
+                    "id": model,
+                    "model": model,
+                    "displayName": model,
+                    "supportedReasoningEfforts": efforts,
+                })
+            })
+            .into_iter()
+            .collect();
+        json!({
+            "ok": true,
+            "backend": "claude",
+            "data": rows,
+            "catalogComplete": false,
+            "defaultModel": model,
+            "defaultReasoningEffort": effort,
+        })
+    }
+
+    /// OPT-046（MUST-1）：`Stopped` WSL 下 `/api/read/models` 零唤醒只读降级：
+    /// 无论 `include_available` / `force` 取何值，绝不拉起 `catalog_process` 或后台刷新；
+    /// 优先返回 L1/L2 已持久化目录并标 `"wslStopped": true`，无缓存则返回只读降级快照。
+    async fn try_stopped_wsl_models_fallback(
+        &self,
+        config: &WslConfig,
+        session_fallback: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<Value>> {
+        if config.is_local()
+            || self
+                .check_wsl_wake(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_ok()
+        {
+            return Ok(None);
+        }
+        let key = config.instance_id();
+        let cached = match self.catalog_store.get_any(&key).await {
+            Some((data, _)) => Some(data),
+            None => self
+                .catalog_store
+                .restore_from_disk(&key, |record| record.models)
+                .await
+                .map(|(data, _)| data),
+        };
+        let base = if let Some(data) = cached {
+            data
+        } else {
+            let (model, effort) = session_fallback.unwrap_or(("", ""));
+            Self::session_readonly_models_payload(model, effort)
+        };
+        let mut decorated = self.model_visibility(&key, base).await?;
+        // OPT-046（R2-MUST-3）：停机回退无论命中旧盘缓存还是无缓存降级，一律标 catalogComplete=false，
+        // 避免前端 composerCatalogController 用停机旧快照覆写 loadedAt = now()。
+        decorated["catalogComplete"] = json!(false);
+        decorated["wslStopped"] = json!(true);
+        Ok(Some(decorated))
     }
 
     /// 实例的 API 设置等原生配置已改写：先持 `sdk_catalogs` 锁清除目标实例缓存，
@@ -838,6 +1225,9 @@ impl Claude {
         force: bool,
     ) -> anyhow::Result<Value> {
         crate::instances::validate_instance_env_config(&config)?;
+        if let Some(fallback) = self.try_stopped_wsl_models_fallback(&config, None).await? {
+            return Ok(fallback);
+        }
         // 用户要求同一类型实例共用模型目录；项目及会话不参与缓存键，刷新仍沿用五分钟有效期。
         let key = config.instance_id();
         if !force {
@@ -863,7 +1253,12 @@ impl Claude {
         if !force && let Some(data) = self.catalog_store.get_fresh(&key).await {
             return self.model_visibility(&key, data).await;
         }
-        let process = self.catalog_process(config, cwd).await?;
+        if let Some(fallback) = self.try_stopped_wsl_models_fallback(&config, None).await? {
+            return Ok(fallback);
+        }
+        let process = self
+            .catalog_process(config, cwd, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await?;
         let data = normalize_models(&process.initialization);
         anyhow::ensure!(
             data["data"].as_array().is_some_and(|m| !m.is_empty()),
@@ -898,47 +1293,23 @@ impl Claude {
         self: &Arc<Self>,
         config: WslConfig,
         cwd: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
-        let c = Conversation {
-            backend: claude_backend(),
-            id: String::new(),
-            native_id: uuid::Uuid::new_v4().to_string(),
-            project_id: Value::Null,
-            cwd: cwd.into(),
-            linux_cwd: self.resolve_linux_cwd(&config, cwd).await?,
+        let linux_cwd = self
+            .resolve_linux_cwd_with_policy(&config, cwd, wake_policy)
+            .await?;
+        let c = Conversation::new_empty(
+            String::new(),
+            uuid::Uuid::new_v4().to_string(),
+            Value::Null,
+            cwd.into(),
+            linux_cwd,
             config,
-            title: String::new(),
-            model: String::new(),
-            effort: String::new(),
-            permission_mode: None,
-            permission_revision: 0,
-            created_at: now_ms(),
-            updated_at: now_ms(),
-            pinned: false,
-            unread: false,
-            deleted: false,
-            resumed: false,
-            turns: Turns::default(),
-            last_turn_status: String::new(),
-            shared: false,
-            native_status: Value::Null,
-            token_usage: Value::Null,
-            native_control: Value::Null,
-            native_clients: BTreeMap::new(),
-            queued_messages: vec![],
-            remote_queue: RemoteQueue::default(),
-            live_preview: None,
-            compaction_anchor: None,
-            discovered: false,
-            native_title: String::new(),
-            native_history_head: String::new(),
-            spent_requests: BTreeMap::new(),
-            compaction_model_restore: None,
-            staged_batches: Vec::new(),
-            last_turn_outcome: Value::Null,
-        };
+            String::new(),
+            false,
+        );
         // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
-        self.spawn_stdio(&c).await
+        self.spawn_stdio_with_policy(&c, wake_policy).await
     }
 
     pub async fn session_models(
@@ -954,6 +1325,12 @@ impl Claude {
                 .await;
         }
         let c = self.conversation(id).await?;
+        if let Some(fallback) = self
+            .try_stopped_wsl_models_fallback(&c.config, Some((&c.model, &c.effort)))
+            .await?
+        {
+            return Ok(fallback);
+        }
         let key = c.config.instance_id();
         if (!force || !include_available)
             && let Some((data, fresh)) = self.catalog_store.get_any(&key).await
@@ -1006,24 +1383,8 @@ impl Claude {
         }
         if c.discovered && !include_available {
             // 浏览历史及自动刷新保持只读；完整选项仅在用户打开模型选择器时初始化同一实例的 CLI。
-            let efforts: Vec<_> = (!c.effort.is_empty())
-                .then(|| json!({"reasoningEffort":c.effort}))
-                .into_iter()
-                .collect();
-            let rows: Vec<_> = (!c.model.is_empty())
-                .then(|| {
-                    json!({"id":c.model,"model":c.model,
-                "displayName":c.model,"supportedReasoningEfforts":efforts})
-                })
-                .into_iter()
-                .collect();
-            return self
-                .model_visibility(
-                    &key,
-                    json!({"ok":true,"backend":"claude","data":rows,"catalogComplete":false,
-                "defaultModel":c.model,"defaultReasoningEffort":c.effort}),
-                )
-                .await;
+            let payload = Self::session_readonly_models_payload(&c.model, &c.effort);
+            return self.model_visibility(&key, payload).await;
         }
         // 历史与新建共用同一实例目录及默认值，当前模型/等级仍由各会话自身保存。
         self.models_in(c.config.clone(), &c.cwd, force).await
@@ -1036,8 +1397,22 @@ impl Claude {
         confirmed_path: Option<&str>,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<Value> {
-        self.project_trust_with_linux_cwd(config, cwd, None, confirmed_path, authorization)
-            .await
+        let wake_policy = if confirmed_path.is_some() {
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            )
+        } else {
+            crate::wsl_gateway::WakePolicy::RequireRunning
+        };
+        self.project_trust_with_linux_cwd(
+            config,
+            cwd,
+            None,
+            confirmed_path,
+            authorization,
+            wake_policy,
+        )
+        .await
     }
 
     pub(super) async fn project_trust_with_linux_cwd(
@@ -1047,6 +1422,7 @@ impl Claude {
         pre_resolved_linux_cwd: Option<&str>,
         confirmed_path: Option<&str>,
         authorization: Option<&HarnessAuthorization>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Value> {
         if confirmed_path.is_some() && authorization.is_none() {
             return Err(error(403, "确认目录信任需要当前写入授权"));
@@ -1061,9 +1437,10 @@ impl Claude {
             } else {
                 PathBuf::from(cwd)
             };
-            self.resolve_linux_cwd(
+            self.resolve_linux_cwd_with_policy(
                 &config,
                 directory.to_str().context("Claude 项目目录编码无效")?,
+                wake_policy,
             )
             .await?
         };
@@ -1093,7 +1470,7 @@ impl Claude {
         } else {
             // WSL 实例直接复用实例级常驻快通道读取器进程与内存配置文件指纹缓存，避免每次写脚本并连起多次 wsl.exe / bash -lc。
             let reader = self
-                .native_fast_reader(&config)
+                .native_fast_reader_with_policy(&config, wake_policy)
                 .await
                 .context("无法检查 Claude 项目目录信任，首条消息尚未发送")?;
             tokio::time::timeout(
@@ -1498,6 +1875,378 @@ impl Claude {
         self.apply_shared_snapshot(id, generation, frame, initialization, true)
             .await
     }
+}
+
+/// 递归计算全轮次投影列表的确定性 FNV-1a 64 位内容摘要（经 `TurnRef` 忽略终态轮次纯运行时进程代次）；
+/// 永不返回 `0`（`0` 保留给尚未计算摘要的旧版存量会话）。
+pub(super) fn digest_projected_turns_ignoring_process<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> u64 {
+    fn feed(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h = (*h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        *h = (*h ^ 0xff).wrapping_mul(0x1000_0000_01b3);
+    }
+    fn hash_val(h: &mut u64, v: &Value) {
+        match v {
+            Value::Null => feed(h, b"N"),
+            Value::Bool(b) => feed(h, if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                feed(h, b"D");
+                feed(h, n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                feed(h, b"S");
+                feed(h, &(s.len() as u64).to_le_bytes());
+                feed(h, s.as_bytes());
+            }
+            Value::Array(arr) => {
+                feed(h, b"A");
+                feed(h, &(arr.len() as u64).to_le_bytes());
+                for item in arr {
+                    hash_val(h, item);
+                }
+            }
+            Value::Object(map) => {
+                feed(h, b"O");
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, val)| (k.as_str(), val)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                for (k, val) in entries {
+                    feed(h, k.as_bytes());
+                    hash_val(h, val);
+                }
+                feed(h, b"E");
+            }
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    feed(&mut h, &(turns.len() as u64).to_le_bytes());
+    for turn in turns {
+        let val = turn.borrow();
+        let terminal = matches!(
+            val["status"].as_str(),
+            Some("completed" | "failed" | "interrupted")
+        );
+        if val.is_object() {
+            feed(&mut h, b"O");
+            let mut entries: Vec<(&str, &Value)> = Vec::new();
+            TurnRef::new(val).for_each_field_ignoring_process(terminal, |k, item| {
+                entries.push((k, item));
+            });
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (k, item) in entries {
+                feed(&mut h, k.as_bytes());
+                hash_val(&mut h, item);
+            }
+            feed(&mut h, b"E");
+        } else {
+            hash_val(&mut h, val);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+struct ColdSnapshotApplyInput<'a> {
+    id: &'a str,
+    generation: &'a str,
+    frame: &'a Value,
+    native_id: &'a str,
+    usage: &'a Value,
+    native_clients: &'a BTreeMap<String, String>,
+    anchor: &'a Option<native_controls::CompactionAnchor>,
+    completed_replies: &'a std::collections::HashSet<&'a str>,
+    cold_page: &'a ColdUnchangedPage,
+}
+
+type SharedSnapshotApplyResult = (
+    Option<Value>,
+    bool,
+    bool,
+    bool,
+    Vec<(Value, String)>,
+    Vec<crate::conversation_naming::SettledTurn>,
+    Vec<String>,
+    bool,
+    bool,
+    bool,
+    Option<Value>,
+    bool,
+    String,
+    bool,
+    bool,
+);
+
+impl Claude {
+    /// OPT-046（1-b2）：冷会话锁外轻量核对 `projected` 与已落盘历史是否全轮次等价（忽略终态 `_process` 代次差异），
+    /// 命中时全程不访问 `c.turns` 加载路径，保证 0 字节 `TurnSlot` 零击穿、SQLite 零重写；
+    /// 任意前序或末轮变更均会改变全轮次摘要，安全回退完整同步绝不静默丢数据。
+    pub(super) async fn check_cold_snapshot_unchanged(
+        &self,
+        id: &str,
+        c: &Conversation,
+        frame: &Value,
+        projected: &[Value],
+        projected_digest: u64,
+    ) -> Option<ColdUnchangedPage> {
+        if !c.shared || c.deleted || c.turns.loaded_arc().is_some() {
+            return None;
+        }
+        let native_id = frame["native_id"].as_str()?;
+        if c.resumed && c.native_id != native_id {
+            return None;
+        }
+        if frame["first_tokens"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            || frame["first_tokens"]["messages"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            return None;
+        }
+        // 已落盘全轮次摘要时先 O(1) 校验全轮次内容一致（覆盖前序 0..N-1 轮与含拆离大输出/图片的末轮）。
+        if c.projected_turns_digest != 0 && c.projected_turns_digest != projected_digest {
+            return None;
+        }
+        let _ = self
+            .session_store
+            .resolve_fresh_read_source(id, None, || self.export_session_store_snapshot(id))
+            .await
+            .ok()?;
+        let page = self
+            .session_store
+            .query_history_page(id.to_owned(), None, 1, false)
+            .await
+            .ok()?;
+        if page.turn_ids.len() != projected.len() {
+            return None;
+        }
+        let ids_match = page
+            .turn_ids
+            .iter()
+            .zip(projected.iter())
+            .all(|(stored_id, turn)| turn["id"].as_str() == Some(stored_id.as_str()));
+        if !ids_match {
+            return None;
+        }
+        if c.projected_turns_digest == 0 {
+            // 尚未记录全轮次摘要的存量旧会话：仅单轮且未裁剪输出时允许直走冷快路径；
+            // 多轮或含拆离输出回退一次完整比对并补写 projected_turns_digest，确保前序轮次零静默漏更。
+            if projected.len() > 1 {
+                return None;
+            }
+            if let Some(last_proj) = projected.last() {
+                let stored_entry = page.turns_desc.into_iter().next()?;
+                let has_deferred_output = stored_entry.has_deferred_output;
+                let stored_last = stored_entry.into_internal_turn();
+                let item_output_truncated = stored_last["items"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| elves_protocol_types::ItemRef::new(item).is_output_truncated())
+                });
+                if has_deferred_output
+                    || item_output_truncated
+                    || !turn_equal_ignoring_terminal_process(&stored_last, last_proj)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(ColdUnchangedPage {
+            turn_ids: page.turn_ids,
+            latest_plan: page.latest_plan.unwrap_or_else(|| json!([])),
+        })
+    }
+
+    /// 针对已确认历史未变化的冷会话在锁内仅更新轻量元数据（零触碰 `c.turns`，无元数据改动时零写盘）。
+    async fn try_apply_cold_unchanged_snapshot(
+        &self,
+        input: &ColdSnapshotApplyInput<'_>,
+        projected: &mut [Value],
+    ) -> anyhow::Result<Option<SharedSnapshotApplyResult>> {
+        let ColdSnapshotApplyInput {
+            id,
+            generation,
+            frame,
+            native_id,
+            usage,
+            native_clients,
+            anchor,
+            completed_replies,
+            cold_page,
+        } = *input;
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
+        let mut saved_guard = self.saved.lock().await;
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
+        let saved: &mut Saved = &mut saved_guard;
+        // 若持锁期间已被其他路径加载，退出冷快路径交由热路径处理。
+        let Some(ro) = saved.conversations.get(id) else {
+            return Err(anyhow::anyhow!("Claude 会话不存在"));
+        };
+        if ro.turns.loaded_arc().is_some() {
+            return Ok(None);
+        }
+        self.saved.suppress_drop_publish();
+        let prev_published = self.saved.read_snapshot();
+        let c = saved
+            .conversations
+            .get_mut_silent(id)
+            .context("Claude 会话不存在")?;
+        anyhow::ensure!(c.shared && !c.deleted, "会话不使用共享传输");
+        anyhow::ensure!(
+            !c.resumed || c.native_id == native_id,
+            "原生会话 UUID 不匹配，未替换原历史"
+        );
+        let mut mutated = false;
+        let spent_before = c.spent_requests.clone();
+        c.compaction_anchor = anchor.clone();
+        let view_time = now_ms();
+        let previous_view = c.view_at(view_time);
+        let (nc_mutated, perm_settings_event) =
+            apply_snapshot_native_control(id, c, frame, &previous_view);
+        if nc_mutated {
+            mutated = true;
+        }
+        let previous_queue = c.queue_snapshot(&self.epoch);
+        if c.native_id != native_id {
+            c.native_id = native_id.into();
+            mutated = true;
+        }
+        if c.native_status != frame["native_status"] {
+            c.native_status = frame["native_status"].clone();
+            mutated = true;
+        }
+        if let Some(receipts) = frame["background_task_results"].as_array()
+            && let Some(map) = c.native_status.as_object_mut()
+            && map.get("taskReceipts") != Some(&json!(receipts))
+        {
+            map.insert("taskReceipts".into(), json!(receipts));
+            mutated = true;
+        }
+        let usage_changed = c.token_usage != *usage;
+        if usage_changed {
+            c.token_usage = usage.clone();
+            mutated = true;
+        }
+        if c.native_clients != *native_clients {
+            c.native_clients = native_clients.clone();
+            mutated = true;
+        }
+        let pending = frame["pending"].as_array().cloned().unwrap_or_default();
+        let raw_messages = frame["messages"].as_array().map(Vec::as_slice);
+        let naming_accepted = c.remote_queue.naming_confirmations(
+            projected,
+            &c.native_clients,
+            &pending,
+            raw_messages,
+        );
+        let pending_steerings_changed = c.remote_queue.reconcile_with_staged(
+            &self.directory,
+            &mut c.staged_batches,
+            projected,
+            &c.native_clients,
+            &pending,
+            raw_messages,
+        );
+        if pending_steerings_changed {
+            mutated = true;
+        }
+        let accepted: Vec<_> = pending
+            .into_iter()
+            .filter(|p| p["deliveryConfirmed"] != false)
+            .collect();
+        if c.queued_messages != accepted {
+            c.remote_queue.changed();
+            c.queued_messages = accepted;
+            mutated = true;
+        }
+        if !c.resumed {
+            c.resumed = true;
+            mutated = true;
+        }
+        if merge_snapshot_retired_usage(c, frame)? {
+            mutated = true;
+        }
+        if let Some(head) = frame.get("history_head") {
+            let next_head = head.as_str().unwrap_or("");
+            if c.native_history_head != next_head {
+                c.native_history_head = next_head.into();
+                mutated = true;
+            }
+        }
+        if !generation.starts_with("native-history-") && c.discovered {
+            c.discovered = false;
+            mutated = true;
+        }
+        c.remote_queue.observe_turns(projected, &c.native_status);
+        c.remote_queue.observe_final_reply(completed_replies);
+        c.remote_queue.observe_compaction(&c.native_control);
+        let needs_compaction_restore = c.compaction_model_restore.is_some()
+            && !c.active()
+            && !matches!(
+                c.native_control["compaction"]["state"].as_str(),
+                Some("pending" | "running")
+            )
+            && !c.remote_queue.is_awaiting_compaction();
+        let needs_idle_permission_sync = c.has_idle_permission_sync_hint();
+        let view = c.view_at(view_time);
+        let changed = pending_steerings_changed
+            || previous_view != view
+            || previous_queue != c.queue_snapshot(&self.epoch);
+        let update = changed.then(|| {
+            if pending_steerings_changed {
+                c.build_history_update_params_from_cold_page(
+                    &self.epoch,
+                    view_time,
+                    &cold_page.turn_ids,
+                    &cold_page.latest_plan,
+                )
+            } else {
+                c.build_history_update_params(&self.epoch, view_time, false, &[], false)
+            }
+        });
+        let needs_pending_steering_check = !generation.starts_with("native-history-")
+            && c.native_status["sessionAlive"] == false
+            && c.remote_queue.has_pending_steerings();
+        let ledger_changed = c.spent_requests != spent_before;
+        let inst_id = c.config.instance_id();
+        let cli_alive = c.native_status["sessionAlive"] == true;
+        let active_now = c.active();
+        if mutated {
+            saved.conversations.touch();
+            let changed_ids =
+                Self::diff_mirror_conversation_ids(&prev_published, &saved.conversations);
+            self.saved.publish(saved);
+            self.saved.record_pending_mirror_ids(changed_ids);
+            drop(saved_guard);
+            self.schedule_flush();
+        } else {
+            drop(saved_guard);
+        }
+        Ok(Some((
+            update,
+            usage_changed,
+            false,
+            false,
+            naming_accepted,
+            Vec::new(),
+            Vec::new(),
+            ledger_changed,
+            needs_compaction_restore,
+            needs_idle_permission_sync,
+            perm_settings_event,
+            needs_pending_steering_check,
+            inst_id,
+            cli_alive,
+            pending_steerings_changed || active_now,
+        )))
+    }
 
     pub(super) async fn apply_shared_snapshot(
         &self,
@@ -1535,8 +2284,45 @@ impl Claude {
         let (mut projected, anchor, completed_replies) =
             project_anchored_history(frame, generation);
         subagents::decorate_turns(id, &mut projected);
-        let update = self
-            .change_lazy(|saved| {
+        let projected_digest = digest_projected_turns_ignoring_process(&projected);
+        // OPT-046（1-b2）：若目标会话当前为冷态（TurnSlot 未加载）且原生历史与 SQLite 一致（忽略终态 _process 代次），
+        // 走零击穿冷快路径仅更新必要轻量元数据，绝不反序列化击穿 TurnSlot 或重写 SQLite。
+        let cold_unchanged = {
+            let cold_snap = self
+                .saved
+                .read_snapshot()
+                .get(id)
+                .filter(|c| c.shared && !c.deleted && c.turns.loaded_arc().is_none())
+                .cloned();
+            match cold_snap {
+                Some(ref c) => {
+                    self.check_cold_snapshot_unchanged(id, c, frame, &projected, projected_digest)
+                        .await
+                }
+                None => None,
+            }
+        };
+        let cold_result = if let Some(ref cold_page) = cold_unchanged {
+            let input = ColdSnapshotApplyInput {
+                id,
+                generation,
+                frame,
+                native_id,
+                usage: &usage,
+                native_clients: &native_clients,
+                anchor: &anchor,
+                completed_replies: &completed_replies,
+                cold_page,
+            };
+            self.try_apply_cold_unchanged_snapshot(&input, &mut projected)
+                .await?
+        } else {
+            None
+        };
+        let update = if let Some(res) = cold_result {
+            res
+        } else {
+            self.change_lazy(|saved| {
                 let c = saved
                     .conversations
                     .get_mut(id)
@@ -1562,59 +2348,8 @@ impl Claude {
                 // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
                 let view_time = now_ms();
                 let previous_view = c.view_at(view_time);
-                let was_perm_pending =
-                    previous_view["nativeSettings"]["changes"]["permissionMode"]["state"].as_str()
-                        == Some("pending");
-                let prev_native_perm = previous_view["nativeSettings"]["permissionMode"]
-                    .as_str()
-                    .map(str::to_owned);
-                let prev_queued_perm_control =
-                    (c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
-                        == Some("pending")
-                        && c.native_control["settings"]["changes"]["permissionMode"]["reason"]
-                            .as_str()
-                            == Some("queued"))
-                    .then(|| c.native_control.clone());
-                if frame["native_control"].is_object() {
-                    c.native_control = frame["native_control"].clone();
-                    c.apply_native_settings(&frame["native_control"]["settings"]);
-                    if let Some(prev_nc) = prev_queued_perm_control.as_ref() {
-                        preserve_queued_permission_change_across_snapshot(
-                            prev_nc,
-                            &mut c.native_control,
-                            c.permission_mode.as_deref(),
-                        );
-                    }
-                    c.remote_queue.pause_for_version_recovery(
-                        c.native_control["versionRecovery"]["reason"]
-                            .as_str()
-                            .unwrap_or_default(),
-                    );
-                }
-                let now_perm_pending =
-                    c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
-                        == Some("pending");
-                let next_native_perm = c.native_control["settings"]["permissionMode"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty());
-                let perm_settings_event = if (was_perm_pending && !now_perm_pending)
-                    || (next_native_perm.is_some()
-                        && prev_native_perm.as_deref() != next_native_perm)
-                {
-                    Some(json!({
-                        "ok": true,
-                        "threadId": id,
-                        "instanceId": c.config.instance_id(),
-                        "permissionMode": c.permission_mode,
-                        "permissionRevision": c.permission_revision,
-                        "permissionPending": now_perm_pending,
-                        "nativePermissionMode": c.native_control["settings"]["permissionMode"],
-                        "nativeSettings": c.native_control["settings"],
-                        "appliesTo": if now_perm_pending { "whenReady" } else { "immediate" },
-                    }))
-                } else {
-                    None
-                };
+                let (_, perm_settings_event) =
+                    apply_snapshot_native_control(id, c, frame, &previous_view);
                 let previous_queue = c.queue_snapshot(&self.epoch);
                 c.native_id = native_id.into();
                 c.native_status = frame["native_status"].clone();
@@ -1654,8 +2389,14 @@ impl Claude {
                 restore_shared_images(&c.turns, &mut projected);
                 // 首字耗时独立于正文：两份同源投影在比较前补同一数字，单独的首字回执不刷新正文、侧栏和未读。
                 let first_tokens_receipt = &frame["first_tokens"];
-                // 仅当正文已成功加载且非空时才可变更新首字耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发写盘污染 rev。
-                if c.turns.loaded_arc().is_some_and(|slice| !slice.is_empty()) {
+                // 仅当正文已成功加载且确实存在非空首字回执时才可变更新，避免空回执无条件调 tracked_arcs_mut 标脏 turns 触发重写 SQLite。
+                let has_first_tokens = first_tokens_receipt
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                    || first_tokens_receipt["messages"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty());
+                if has_first_tokens && c.turns.loaded_arc().is_some_and(|slice| !slice.is_empty()) {
                     crate::session_metrics::observe_claude_first_tokens(
                         c.turns.tracked_arcs_mut(),
                         first_tokens_receipt,
@@ -1690,22 +2431,7 @@ impl Claude {
                         }
                     }
                 }
-                if let Some(retired) = frame["retired_usage"]
-                    .as_array()
-                    .filter(|rows| !rows.is_empty())
-                {
-                    let mut ledger = json!({});
-                    ProtoTurnMut::new(&mut ledger).set_metrics_requests(json!(c.spent_requests));
-                    for usage in retired {
-                        crate::session_metrics::observe_claude(&mut ledger, usage);
-                    }
-                    c.spent_requests = serde_json::from_value(
-                        TurnRef::new(&ledger)
-                            .metrics_requests()
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    )?;
-                }
+                let _ = merge_snapshot_retired_usage(c, frame)?;
                 if let Some(head) = frame.get("history_head") {
                     c.native_history_head = head.as_str().unwrap_or("").into();
                 }
@@ -1749,7 +2475,11 @@ impl Claude {
                         .iter()
                         .any(|old| old["id"] == t["id"] && old["status"] == "inProgress")
                 });
-                let history_changed = projected != c.turns;
+                // OPT-046（1-b2）：比对轮次相等性时忽略终态轮次的纯运行时 `_process` 代次差异，
+                // 并复用前序未变终态轮次的旧 `_process`，避免冷启新 generation 误触全量重写 SQLite。
+                preserve_terminal_process_generations(c.turns.as_arcs(), &mut projected);
+                let history_changed =
+                    !turns_equal_ignoring_terminal_process(c.turns.as_arcs(), &projected);
                 if history_changed {
                     // 用户要求服务重启只恢复原生历史，不改变最近会话顺序；
                     // 快照没有可信原生时间戳时保留旧值，不能用服务当前时间伪造活动。
@@ -1802,7 +2532,13 @@ impl Claude {
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(id);
                     }
+                    // 保存裸盘面投影摘要 projected_digest（不含 firstTokenMs 等内存注入字段），
+                    // 使含 firstTokenMs 的真实冷会话在后续收到无 first_tokens 的磁盘快照时仍精确命中零击穿快路径。
+                    c.projected_turns_digest = projected_digest;
                     c.turns.set(projected);
+                } else if !pending_steerings_changed && c.projected_turns_digest != projected_digest
+                {
+                    c.projected_turns_digest = projected_digest;
                 }
                 // 用户要求正文不反复出现/隐藏：元数据快照沿用同一预览，同编号正式正文落盘或轮次变化时逐条退役。
                 let clear_preview = match (c.live_preview.as_mut(), c.turns.last()) {
@@ -1847,6 +2583,9 @@ impl Claude {
                 // 回退分支已消耗的用量只能在回退发生时由旧正文算出；写盘前崩溃可能让旧正文先于账本被替换，
                 // 所以账本变化时不等合并落盘（用户要求回退不能被当成消费撤销）。
                 let ledger_changed = c.spent_requests != spent_before;
+                let inst_id = c.config.instance_id();
+                let cli_alive = c.native_status["sessionAlive"] == true;
+                let refresh_activity = effective_history_changed || c.active();
                 Ok((
                     update,
                     usage_changed,
@@ -1860,9 +2599,13 @@ impl Claude {
                     needs_idle_permission_sync,
                     perm_settings_event,
                     needs_pending_steering_check,
+                    inst_id,
+                    cli_alive,
+                    refresh_activity,
                 ))
             })
-            .await?;
+            .await?
+        };
         let (
             update,
             usage_changed,
@@ -1876,7 +2619,13 @@ impl Claude {
             needs_idle_permission_sync,
             perm_settings_event,
             needs_pending_steering_check,
+            inst_id,
+            cli_alive,
+            refresh_activity,
         ) = update;
+        if !generation.starts_with("native-history-") {
+            self.update_actor_cli_alive(id, &inst_id, cli_alive, refresh_activity);
+        }
         if reverted || ledger_changed {
             self.flush_or_retry_later().await;
         }

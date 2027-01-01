@@ -1425,7 +1425,7 @@ impl Conversation {
             )
     }
 
-    fn can_auto_send(&self) -> bool {
+    pub(super) fn can_auto_send(&self) -> bool {
         // 先核对全部轻量元数据与排队条件，再按需检查末轮正文：
         // 避免 750ms `drain_remote_queues` 定时器遍历所有空闲冷会话时误触发 `LazyTurnsCell` 读盘唤醒 `OnceLock`。
         let ready = self.shared
@@ -2522,7 +2522,7 @@ impl Claude {
             .lock()
             .await
             .get(id)
-            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .filter(|p| p.channel.live.load(Ordering::Acquire) && self.has_open_process_writer(p))
             .cloned();
         if process.is_none()
             && ensure_process
@@ -2530,13 +2530,15 @@ impl Claude {
             && c.shared
             && !c.deleted
             && c.resumed
-            && let Ok(spawned) = self.spawn(&c).await
+            && let Ok((spawned, _)) = self
+                .ensure_active_process_locked(
+                    id,
+                    &c,
+                    crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+                )
+                .await
             && self.accepting()
         {
-            self.processes
-                .lock()
-                .await
-                .insert(id.to_owned(), spawned.clone());
             process = Some(spawned);
         }
         let Some(proc) = process.filter(|p| p.shared && p.channel.live.load(Ordering::Acquire))
@@ -3038,6 +3040,20 @@ impl Claude {
                     .cloned();
                 (released_ids, proc, false)
             } else {
+                // OPT-046（1-b4）：后台待生效引导退避重试前必须前置 RequireRunning，
+                // 停机 WSL 绝不唤醒，保持待生效等待后续唤醒或用户显式交互再核实。
+                if !cur.config.is_local()
+                    && self
+                        .check_wsl_wake(&cur.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                        .await
+                        .is_err()
+                {
+                    drop(_guard);
+                    drop(_lifecycle);
+                    tokio::time::sleep(retry_delay(backoff)).await;
+                    backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                }
                 let (cli_state, proc) = self.check_cli_state_locked(id, true).await;
                 match cli_state {
                     ClaudeCliState::Alive => {
@@ -3380,6 +3396,14 @@ impl Claude {
         let Ok(c) = self.conversation(id).await else {
             return false;
         };
+        if !c.config.is_local()
+            && self
+                .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
+            return false;
+        }
         let Ok(reader) = self.native_fast_reader(&c.config).await else {
             return false;
         };
@@ -3410,6 +3434,16 @@ impl Claude {
         )
         .await
         .is_ok()
+    }
+
+    async fn try_lock_auto_send_candidate(
+        &self,
+        id: &str,
+    ) -> Option<(tokio::sync::OwnedMutexGuard<()>, Conversation)> {
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
+        let guard = lock.try_lock_owned().ok()?;
+        let c = self.conversation(id).await.ok()?;
+        c.can_auto_send().then_some((guard, c))
     }
 
     pub(super) async fn drain_remote_queues(self: &Arc<Self>) {
@@ -3446,25 +3480,24 @@ impl Claude {
             .filter(|c| c.can_auto_send())
             .map(|c| c.id.clone())
             .collect();
+        let mut passivated_to_activate: Vec<String> = Vec::new();
         for id in candidates {
-            let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
-            let Ok(_guard) = lock.try_lock() else {
+            let Some((_guard, c)) = self.try_lock_auto_send_candidate(&id).await else {
                 continue;
             };
-            let Ok(c) = self.conversation(&id).await else {
-                continue;
-            };
-            if !c.can_auto_send() {
-                continue;
-            }
-            let Some(process) = self
+            let process = self
                 .processes
                 .lock()
                 .await
                 .get(&id)
-                .filter(|p| p.channel.live.load(Ordering::Acquire))
-                .cloned()
-            else {
+                .filter(|p| {
+                    p.channel.live.load(Ordering::Acquire) && self.has_open_process_writer(p)
+                })
+                .cloned();
+            let Some(process) = process else {
+                // OPT-046（1-b4）：禁止在持有 lifecycle_gate.read() 期间 await 长耗时 spawn（会阻塞 release() 关停），
+                // 先记录待激活 ID，释放读锁后再按 RequireRunning 锁内激活并同步本代快照，由下一拍安全投递。
+                passivated_to_activate.push(id);
                 continue;
             };
             // 重启后必须先收到本代连接的原生快照；旧的 idle 缓存不能触发自动发送。
@@ -3529,6 +3562,41 @@ impl Claude {
             };
             for id in perm_candidates {
                 self.sync_pending_permission_when_idle_locked(&id).await;
+            }
+        }
+        drop(_lifecycle);
+
+        // 释放 lifecycle_gate.read() 后再激活已钝化的待排空会话，确保 release() 关停不被长耗时 spawn 阻塞。
+        for id in passivated_to_activate {
+            if !self.accepting() {
+                break;
+            }
+            let Some((_guard, c)) = self.try_lock_auto_send_candidate(&id).await else {
+                continue;
+            };
+            if !c.config.is_local()
+                && self
+                    .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
+            let activated = tokio::select! {
+                _ = self.shutdown_notify.notified() => break,
+                res = self.ensure_active_process_locked(
+                    &id,
+                    &c,
+                    crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+                ) => res,
+            };
+            if let Ok((proc, _)) = activated {
+                if !self.accepting() {
+                    self.graceful_shutdown_process(&proc, Duration::from_secs(1))
+                        .await;
+                    break;
+                }
+                let _ = proc.control(json!({"subtype":"shared_sync"}), None).await;
             }
         }
     }
@@ -3848,31 +3916,18 @@ impl Claude {
                         {
                             return;
                         }
-                        if let Ok(process) = service.spawn(&latest).await {
-                            let registered = {
-                                // 仅在进程登记短临界区以非阻塞 try_read() 对齐停机栅栏；
-                                // 已进入停机时直接 drop 断链让空闲 SDK 宿主自行收尾，绝不阻塞 release()。
-                                let Ok(_lifecycle) = service.lifecycle_gate.try_read() else {
-                                    drop(process);
-                                    return;
-                                };
-                                if !service.accepting() {
-                                    drop(process);
-                                    return;
-                                }
-                                service
-                                    .processes
-                                    .lock()
-                                    .await
-                                    .insert(thread_id, process.clone());
-                                true
-                            };
+                        if let Ok((process, _)) = service
+                            .ensure_active_process_locked(
+                                &thread_id,
+                                &latest,
+                                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                            )
+                            .await
+                        {
                             drop(_guard);
-                            if registered {
-                                let _ = process
-                                    .control(json!({"subtype":"shared_sync"}), None)
-                                    .await;
-                            }
+                            let _ = process
+                                .control(json!({"subtype":"shared_sync"}), None)
+                                .await;
                         }
                     });
                 }

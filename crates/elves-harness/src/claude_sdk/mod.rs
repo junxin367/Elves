@@ -37,9 +37,20 @@ pub(super) use peer::{Backend, CliSpec, Io};
 const HOST_SCRIPT: &[u8] = include_bytes!("host.py");
 const READER_SCRIPT: &[u8] = include_bytes!("../claude_shared.py");
 
-/// 空闲多久后回收 CLI 进程。执行中、等待审批和有后台任务的会话不会被回收；
+/// 2026-12-28 OPT-046 决策 2A：有存活 CLI 的 Claude 会话空闲回收阈值统一为 5 分钟（300s），
+/// 与 `claude/reclaim.rs` Virtual Actor 钝化阈值保持单一真源；执行中、等待审批和有后台任务的会话不会被回收，
 /// 回收后下次发送用 `--resume` 接上同一个原生会话。
-const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
+const IDLE_STOP: Duration = super::reclaim::CLAUDE_IDLE_PASSIVATE_TTL;
+
+/// 将 `claude-shared.py` 注入 `POLLHUP` 2.0s 父管道看门狗后原子写入数据目录，
+/// 供 `install_scripts` 与实例级 `discovery`/`fast` 读取器共用，防止主进程被强杀后留 Linux 孤儿。
+pub(super) fn write_reader_script(directory: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let reader = directory.join("claude-shared.py");
+    let source = std::str::from_utf8(READER_SCRIPT).context("Claude 读取器脚本 UTF-8 编码无效")?;
+    let wrapped = crate::wsl_gateway::wrap_linux_script_with_parent_watchdog(source);
+    crate::settings::atomic_write(&reader, wrapped.as_bytes())?;
+    Ok(reader)
+}
 
 /// 已写入本机数据目录的脚本在 WSL 内的路径。
 #[derive(Clone)]
@@ -52,20 +63,22 @@ pub(super) struct Scripts {
 pub(super) async fn install_scripts(
     directory: &Path,
     config: &WslConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> anyhow::Result<Scripts> {
     let host = directory.join("claude-sdk-host.py");
-    let reader = directory.join("claude-shared.py");
     crate::settings::atomic_write(&host, HOST_SCRIPT)?;
-    crate::settings::atomic_write(&reader, READER_SCRIPT)?;
+    let reader = write_reader_script(directory)?;
     Ok(Scripts {
-        host: Claude::linux_cwd(
+        host: Claude::linux_cwd_with_policy(
             config,
             host.to_str().context("Claude 宿主脚本路径编码无效")?,
+            wake_policy,
         )
         .await?,
-        reader: Claude::linux_cwd(
+        reader: Claude::linux_cwd_with_policy(
             config,
             reader.to_str().context("Claude 连接端路径编码无效")?,
+            wake_policy,
         )
         .await?,
     })
@@ -75,6 +88,7 @@ pub(super) struct WslBackend {
     pub config: WslConfig,
     pub linux_cwd: String,
     pub scripts: Scripts,
+    pub wake_policy: crate::wsl_gateway::WakePolicy,
 }
 
 impl WslBackend {
@@ -88,6 +102,26 @@ impl WslBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         Ok(command)
+    }
+
+    fn take_supervised_io_pipes(
+        supervised: &mut crate::wsl_gateway::SupervisedWslChild,
+        role: &str,
+    ) -> anyhow::Result<(
+        tokio::process::ChildStdin,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStderr,
+    )> {
+        let stdin = supervised
+            .take_stdin()
+            .with_context(|| format!("{role} stdin 不可用"))?;
+        let stdout = supervised
+            .take_stdout()
+            .with_context(|| format!("{role} stdout 不可用"))?;
+        let stderr = supervised
+            .take_stderr()
+            .with_context(|| format!("{role} stderr 不可用"))?;
+        Ok((stdin, stdout, stderr))
     }
 
     async fn cli_arguments(&self, spec: &CliSpec) -> anyhow::Result<Vec<String>> {
@@ -173,15 +207,31 @@ impl Backend for LocalBackend {
 #[async_trait]
 impl Backend for WslBackend {
     async fn spawn_cli(&self, spec: &CliSpec) -> anyhow::Result<Io> {
-        let argv = self.cli_arguments(spec).await?;
+        let cli_wake_policy = if spec.attach_only {
+            crate::wsl_gateway::WakePolicy::RequireRunning
+        } else {
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            )
+        };
+        // OPT-046（R3-MUST-2）：attach_only 只附着已有宿主、绝不冷启新 CLI，
+        // 必须跳过 cli_arguments -> cli_permission_args -> permissions::claude_modes，防止在 Stopped WSL 下冷唤醒。
+        let argv = if spec.attach_only {
+            Vec::new()
+        } else {
+            self.cli_arguments(spec).await?
+        };
         let mut command = self.command(&self.scripts.host)?;
         command.args(["--session", &spec.native_id]);
-        let mut child = command
-            .spawn()
-            .context("无法启动指定 WSL 中的 Claude 宿主")?;
-        let mut stdin = child.stdin.take().context("Claude 宿主 stdin 不可用")?;
-        let stdout = child.stdout.take().context("Claude 宿主 stdout 不可用")?;
-        let stderr = child.stderr.take().context("Claude 宿主 stderr 不可用")?;
+        let mut supervised = Claude::spawn_supervised_wsl_command(
+            &self.config,
+            command,
+            "无法启动指定 WSL 中的 Claude 宿主",
+            cli_wake_policy,
+        )
+        .await?;
+        let (mut stdin, stdout, stderr) =
+            Self::take_supervised_io_pipes(&mut supervised, "Claude 宿主")?;
         // 第一行告诉连接端：没有宿主时如何启动 CLI（会话状态事件是对端判断执行状态的依据）。
         // 用户要求三端未填自动压缩阈值时默认均按 95% 处理：default_env 仅在目标 WSL 环境及用户/项目 settings.json 均未显式配置时才注入，绝不覆盖显式设置。
         let attach_spec = json!({
@@ -195,24 +245,27 @@ impl Backend for WslBackend {
             writer: Box::new(stdin),
             reader: Box::new(stdout),
             stderr: Some(Box::new(stderr)),
-            guard: Box::new(child),
+            guard: Box::new(supervised),
         })
     }
 
     async fn spawn_reader(&self, native_id: &str) -> anyhow::Result<Io> {
         let mut command = self.command(&self.scripts.reader)?;
         command.args(["--cli", &self.config.executable, "--native-id", native_id]);
-        let mut child = command
-            .spawn()
-            .context("无法启动指定 WSL 中的 Claude 历史读取器")?;
-        let stdin = child.stdin.take().context("Claude 连接端 stdin 不可用")?;
-        let stdout = child.stdout.take().context("Claude 连接端 stdout 不可用")?;
-        let stderr = child.stderr.take().context("Claude 连接端 stderr 不可用")?;
+        let mut supervised = Claude::spawn_supervised_wsl_command(
+            &self.config,
+            command,
+            "无法启动指定 WSL 中的 Claude 历史读取器",
+            self.wake_policy,
+        )
+        .await?;
+        let (stdin, stdout, stderr) =
+            Self::take_supervised_io_pipes(&mut supervised, "Claude 连接端")?;
         Ok(Io {
             writer: Box::new(stdin),
             reader: Box::new(stdout),
             stderr: Some(Box::new(stderr)),
-            guard: Box::new(child),
+            guard: Box::new(supervised),
         })
     }
 }
@@ -300,5 +353,46 @@ mod tests {
                 "未解析或 configured 占位不应透传为 --permission-mode"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opt046_r3_must2_wsl_attach_only_skips_claude_modes_and_zero_wakes() {
+        let distro = "opt046-r3m2-attach-only";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let config = WslConfig {
+            distribution: distro.into(),
+            user: "elves-test".into(),
+            executable: "/usr/local/bin/claude".into(),
+        };
+        crate::permissions::clear_test_claude_modes(&config).await;
+        let backend = WslBackend {
+            config,
+            linux_cwd: "/home/elves-test".into(),
+            scripts: Scripts {
+                host: "/tmp/host.py".into(),
+                reader: "/tmp/reader.py".into(),
+            },
+            wake_policy: crate::wsl_gateway::WakePolicy::RequireRunning,
+        };
+        let spec = CliSpec {
+            native_id: "11111111-1111-4111-8111-111111111112".into(),
+            resumed: true,
+            permission_mode: Some("bypassPermissions".into()),
+            attach_only: true,
+        };
+        let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+        let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+        let err = match backend.spawn_cli(&spec).await {
+            Err(err) => err,
+            Ok(_) => panic!("attach_only 在 Stopped WSL 下不得启动"),
+        };
+        assert!(
+            err.chain()
+                .any(|e| e.is::<crate::wsl_gateway::WslStoppedError>()),
+            "attach_only 必须命中 RequireRunning 拦截：{err:#}"
+        );
+        crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(distro, w0, b0, 1);
     }
 }

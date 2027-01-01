@@ -149,7 +149,13 @@ pub(super) async fn handle_sync(
         .await
         .map_err(super::super::authorization_error)?;
 
-    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
+    let (existing_doc, existing_rev, snapshots, _) = load_live_state(
+        &state,
+        false,
+        false,
+        crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+    )
+    .await?;
     if existing_rev != expected_registry_rev {
         return Err(McpError::revision_conflict(
             None,
@@ -195,9 +201,14 @@ pub(super) async fn handle_sync(
         )
         .await?
     } else {
-        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
-            .await
-            .map_err(post_commit_read_error)?;
+        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(
+            &state,
+            false,
+            true,
+            crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+        )
+        .await
+        .map_err(post_commit_read_error)?;
         build_matrix_json(
             &doc_after,
             &rev_after,

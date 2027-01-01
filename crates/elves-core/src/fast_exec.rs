@@ -5,7 +5,9 @@
 //!    即便主命令在数毫秒内退出，常规 `read_to_end` / `wait_with_output` 也会阻塞到外层超时；
 //! 2. 本模块并发驱动 `stdin` 写入、`stdout`/`stderr` 分块采集与 `child.wait()`：一旦主子进程已退出，
 //!    最多再给予 [`POST_EXIT_PIPE_DRAIN_GRACE`]（默认 150ms）排空缓冲，超时仍未收到 EOF 则主动释放读端句柄立即返回；
-//! 3. Windows 下自动绑定 `ProcessJob`（`KILL_ON_JOB_CLOSE`）：无论正常返回、超时还是输出超限，仍在运行的子孙进程都一并结束，不留后台残留；
+//! 3. Windows 下对本机命令自动绑定 `ProcessJob`（`KILL_ON_JOB_CLOSE`）：无论正常返回、超时还是输出超限，仍在运行的子孙进程都一并结束，不留后台残留；
+//!    对 WSL 桥接模式（`wsl_bridge_mode = true`，OPT-046）则经 `resolve_wsl_executable()` 去垫片启动且不挂载即时强杀 `ProcessJob`，
+//!    在超时、超限或取消时先关闭 `stdin` 等待 `wsl.exe` 自然 EOF 收敛，仅超窗仍未退出时再兜底强杀，避免制造 `DEAD_PARENT` `wslhost.exe` 孤儿；
 //! 4. 提供纯 Rust 原生 `PATH` + `PATHEXT` 可执行文件定位 [`which_all_on_path`]（`< 0.05ms`），替代 `~30ms` 的 `where.exe` 子进程；
 //! 5. 遇到超时、输出超限、管道 I/O 错误或孤儿管道提前截断时，统一通过 `DiagnosticLogger` 写入脱敏结构化日志。
 
@@ -26,9 +28,17 @@ use crate::diagnostic_log::DiagnosticLogger;
 /// 主子进程已确认退出后，等待遗留后台孙进程排空/关闭 `stdout` 与 `stderr` 管道的最大宽限期（150ms）。
 pub const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
 
+/// WSL 桥接模式下超时/取消时先关闭 `stdin` 等待 `wsl.exe` 自然 EOF 退出的宽限期（1.5s，OPT-046）。
+pub const WSL_BRIDGE_EOF_GRACE: Duration = Duration::from_millis(1500);
+
 const CHUNK_SIZE: usize = 16 * 1024;
 const MAX_VERB_CHARS: usize = 64;
 const MAX_ERROR_CHARS: usize = 240;
+
+/// 构造去垫片、无窗口且 `kill_on_drop(false)` 的 WSL Tokio 命令（直接复用 `process::hidden_tokio_wsl_supervised_command`）。
+pub fn hidden_wsl_tokio_command() -> tokio::process::Command {
+    crate::process::hidden_tokio_wsl_supervised_command()
+}
 
 /// 提取脱敏的命令首词（剥离目录前缀与参数值，避免把密钥、Token 或动态路径写入诊断日志）。
 pub fn sanitize_command_verb(raw: &str) -> String {
@@ -172,6 +182,9 @@ pub struct FastExecOptions {
     /// 为 `true` 时，`stdout` 超过 `max_stdout_bytes` 仅截断并标记 `stdout_truncated = true`（继续排空剩余输出而不报错中断），
     /// 供 `workspace::git` 等允许有界截断预览的 Harness 内部调用复用。
     pub truncate_stdout_on_limit: bool,
+    /// 为 `true` 时启用 WSL 桥接安全模式（OPT-046）：不挂载即时强杀 `ProcessJob(true)`，
+    /// 在超时、输出超限或异步取消时先关闭 `stdin` 给予 [`WSL_BRIDGE_EOF_GRACE`] 自然退出窗口，避免瞬杀 `wsl.exe` 根桥接句柄。
+    pub wsl_bridge_mode: bool,
     pub diagnostic_label: &'static str,
     pub command_verb: String,
     pub logger: Option<DiagnosticLogger>,
@@ -185,6 +198,7 @@ impl FastExecOptions {
             max_stderr_bytes,
             post_exit_drain_grace: POST_EXIT_PIPE_DRAIN_GRACE,
             truncate_stdout_on_limit: false,
+            wsl_bridge_mode: false,
             diagnostic_label: "fast_exec",
             command_verb: String::new(),
             logger: None,
@@ -193,6 +207,11 @@ impl FastExecOptions {
 
     pub fn with_truncate_stdout_on_limit(mut self, truncate: bool) -> Self {
         self.truncate_stdout_on_limit = truncate;
+        self
+    }
+
+    pub fn with_wsl_bridge_mode(mut self, enabled: bool) -> Self {
+        self.wsl_bridge_mode = enabled;
         self
     }
 
@@ -295,20 +314,236 @@ fn shared_len(buf: &Arc<Mutex<Vec<u8>>>) -> usize {
     buf.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// 并发驱动 Tokio 子进程 `stdin` 写入、`stdout`/`stderr` 分块采集与主进程退出监听，
-/// 主进程退出后若管道被孤儿孙进程占用，最多等待 `options.post_exit_drain_grace`（默认 150ms）即返回，
-/// 并在异常或提前截断时记录结构化诊断日志。
-pub async fn run_tokio_child_fast(
-    mut child: tokio::process::Child,
-    stdin_payload: Option<Vec<u8>>,
-    options: FastExecOptions,
-) -> Result<FastExecOutput, FastExecError> {
-    let started = Instant::now();
-    let job = try_attach_tokio_job(&child);
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+/// 保护 `run_tokio_child_fast` 在取消/超时/超限路径上的子进程回收：
+/// - 纯 Windows 本机模式保持原 `ProcessJob(true)` 立即清理整棵进程树；
+/// - WSL 桥接模式绝不在取消 `Drop` 或失败瞬间硬杀 `wsl.exe`，而是先中止 `stdin` 写任务发送 EOF，
+///   再给予有界自然退出窗口（1.5s），仅超窗仍未退出时再挂 `ProcessJob` + `start_kill` 兜底。
+struct FastExecChildGuard {
+    child: Option<tokio::process::Child>,
+    wsl_bridge_mode: bool,
+    #[cfg(windows)]
+    job: Option<crate::windows_integration::ProcessJob>,
+    write_abort: Option<tokio::task::AbortHandle>,
+    stdout_abort: Option<tokio::task::AbortHandle>,
+    stderr_abort: Option<tokio::task::AbortHandle>,
+}
 
+async fn terminate_wsl_bridge_after_eof_grace(child: &mut tokio::process::Child) {
+    if tokio::time::timeout(WSL_BRIDGE_EOF_GRACE, child.wait())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    #[cfg(windows)]
+    let fallback_job = try_attach_tokio_job(child);
+    #[cfg(windows)]
+    if let Some(ref j) = fallback_job {
+        j.terminate();
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    #[cfg(windows)]
+    drop(fallback_job);
+}
+
+impl FastExecChildGuard {
+    fn new(child: tokio::process::Child, wsl_bridge_mode: bool) -> Self {
+        #[cfg(windows)]
+        let job = if wsl_bridge_mode {
+            None
+        } else {
+            try_attach_tokio_job(&child)
+        };
+        Self {
+            child: Some(child),
+            wsl_bridge_mode,
+            #[cfg(windows)]
+            job,
+            write_abort: None,
+            stdout_abort: None,
+            stderr_abort: None,
+        }
+    }
+
+    fn set_io_aborts(
+        &mut self,
+        write_abort: tokio::task::AbortHandle,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+    ) {
+        self.write_abort = Some(write_abort);
+        self.stdout_abort = Some(stdout_abort);
+        self.stderr_abort = Some(stderr_abort);
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child
+            .as_mut()
+            .expect("FastExecChildGuard child 仅在收尾时移走")
+    }
+
+    fn abort_io_tasks(&mut self) {
+        if let Some(h) = self.write_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.stdout_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.stderr_abort.take() {
+            h.abort();
+        }
+    }
+
+    fn finish_normal(mut self) {
+        self.write_abort.take();
+        self.stdout_abort.take();
+        self.stderr_abort.take();
+        self.child.take();
+    }
+
+    async fn shutdown_on_failure(mut self) {
+        self.abort_io_tasks();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if self.wsl_bridge_mode {
+            terminate_wsl_bridge_after_eof_grace(&mut child).await;
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(ref j) = self.job {
+            j.terminate();
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    }
+}
+
+fn spawn_sync_wsl_bridge_drop_cleanup(mut child: tokio::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("elves-fast-exec-wsl-drop".to_owned())
+        .spawn(move || {
+            let deadline = Instant::now() + WSL_BRIDGE_EOF_GRACE;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            #[cfg(windows)]
+            let fallback_job = try_attach_tokio_job(&child);
+            #[cfg(windows)]
+            if let Some(ref j) = fallback_job {
+                j.terminate();
+            }
+            let _ = child.start_kill();
+            let kill_deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < kill_deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            #[cfg(windows)]
+            drop(fallback_job);
+        });
+}
+
+struct FastExecWslDropFallback(Option<tokio::process::Child>);
+
+impl FastExecWslDropFallback {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FastExecWslDropFallback {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            spawn_sync_wsl_bridge_drop_cleanup(child);
+        }
+    }
+}
+
+impl Drop for FastExecChildGuard {
+    fn drop(&mut self) {
+        self.abort_io_tasks();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if !self.wsl_bridge_mode {
+            #[cfg(windows)]
+            if let Some(ref j) = self.job {
+                j.terminate();
+            }
+            let _ = child.start_kill();
+            return;
+        }
+        // WSL 桥接模式异步取消（如 tokio::select!）：严禁同步瞬杀 wsl.exe 根桥接句柄，
+        // 优先经活跃 Tokio Handle 并加 FastExecWslDropFallback 守卫应对 Runtime 关闭期任务销毁。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut fallback = FastExecWslDropFallback(Some(child));
+            handle.spawn(async move {
+                if let Some(ref mut child) = fallback.0 {
+                    terminate_wsl_bridge_after_eof_grace(child).await;
+                }
+                fallback.disarm();
+            });
+        } else {
+            spawn_sync_wsl_bridge_drop_cleanup(child);
+        }
+    }
+}
+
+/// 并发驱动子进程 `stdin`/`stdout`/`stderr` 的参数配置。
+pub struct PipedChildIoSpec {
+    pub stdin_payload: Option<Vec<u8>>,
+    pub timeout: Duration,
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+    pub enforce_stdout_limit: bool,
+    pub drain_grace: Duration,
+}
+
+/// 并发驱动子进程 `stdin`/`stdout`/`stderr` 与退出等待失败时附带的已读字节统计。
+pub struct PipedChildFailure {
+    pub error: FastExecError,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+}
+
+/// 公共并发有界管道驱动原语（供 `fast_exec::run_tokio_child_fast` 与 `elves-harness::wsl_python` 共用）：
+/// 并发写入 `stdin`、有界采集 `stdout`/`stderr`、监听 `wait_child`，主进程退出后在 `drain_grace` 内排空残留管道。
+pub async fn drive_piped_child_io<WaitF, WaitFut>(
+    pipes: (
+        Option<tokio::process::ChildStdin>,
+        Option<tokio::process::ChildStdout>,
+        Option<tokio::process::ChildStderr>,
+    ),
+    spec: PipedChildIoSpec,
+    wait_child: WaitF,
+) -> Result<FastExecOutput, PipedChildFailure>
+where
+    WaitF: FnOnce(
+        tokio::task::AbortHandle,
+        tokio::task::AbortHandle,
+        tokio::task::AbortHandle,
+    ) -> WaitFut,
+    WaitFut: std::future::Future<Output = io::Result<ExitStatus>>,
+{
+    let (stdin, stdout, stderr) = pipes;
+    let PipedChildIoSpec {
+        stdin_payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        enforce_stdout_limit,
+        drain_grace,
+    } = spec;
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let stdout_trunc = Arc::new(AtomicBool::new(false));
@@ -334,34 +569,44 @@ pub async fn run_tokio_child_fast(
         Ok::<(), FastExecError>(())
     });
 
-    let max_out = options.max_stdout_bytes;
-    let enforce_out = !options.truncate_stdout_on_limit;
     let out_clone = Arc::clone(&stdout_buf);
     let out_trunc_clone = Arc::clone(&stdout_trunc);
     let mut stdout_task = tokio::spawn(async move {
         if let Some(reader) = stdout {
-            read_pipe_bounded(reader, out_clone, out_trunc_clone, max_out, enforce_out).await?;
+            read_pipe_bounded(
+                reader,
+                out_clone,
+                out_trunc_clone,
+                max_stdout_bytes,
+                enforce_stdout_limit,
+            )
+            .await?;
         }
         Ok::<(), FastExecError>(())
     });
 
-    let max_err = options.max_stderr_bytes;
     let err_clone = Arc::clone(&stderr_buf);
     let err_trunc_clone = Arc::clone(&stderr_trunc);
     let mut stderr_task = tokio::spawn(async move {
         if let Some(reader) = stderr {
-            read_pipe_bounded(reader, err_clone, err_trunc_clone, max_err, false).await?;
+            read_pipe_bounded(reader, err_clone, err_trunc_clone, max_stderr_bytes, false).await?;
         }
         Ok::<(), FastExecError>(())
     });
 
-    let drain_grace = options.post_exit_drain_grace;
-    let exec_fut = async {
+    let wait_fut = wait_child(
+        write_task.abort_handle(),
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
+    let exec_result = tokio::time::timeout(timeout, async {
         let mut stdout_done = false;
         let mut stderr_done = false;
+        tokio::pin!(wait_fut);
         let status = loop {
             tokio::select! {
-                wait_res = child.wait() => {
+                wait_res = &mut wait_fut => {
                     break wait_res.map_err(FastExecError::Io)?;
                 }
                 out_res = &mut stdout_task, if !stdout_done => {
@@ -416,87 +661,111 @@ pub async fn run_tokio_child_fast(
         }
 
         Ok::<(ExitStatus, bool), FastExecError>((status, pipe_drained_early))
-    };
+    })
+    .await;
 
-    match tokio::time::timeout(options.timeout, exec_fut).await {
-        Ok(Ok((status, pipe_drained_early))) => {
-            #[cfg(not(windows))]
-            let _ = &job;
-            let stdout = take_shared_vec(&stdout_buf);
-            let stderr = take_shared_vec(&stderr_buf);
-            if pipe_drained_early {
+    match exec_result {
+        Ok(Ok((status, pipe_drained_early))) => Ok(FastExecOutput {
+            status,
+            stdout: take_shared_vec(&stdout_buf),
+            stderr: take_shared_vec(&stderr_buf),
+            pipe_drained_early,
+            stdout_truncated: stdout_trunc.load(Ordering::Acquire),
+            stderr_truncated: stderr_trunc.load(Ordering::Acquire),
+        }),
+        Ok(Err(error)) => Err(PipedChildFailure {
+            error,
+            stdout_bytes: shared_len(&stdout_buf),
+            stderr_bytes: shared_len(&stderr_buf),
+        }),
+        Err(_) => Err(PipedChildFailure {
+            error: FastExecError::Timeout(timeout),
+            stdout_bytes: shared_len(&stdout_buf),
+            stderr_bytes: shared_len(&stderr_buf),
+        }),
+    }
+}
+
+/// 并发驱动 Tokio 子进程 `stdin` 写入、`stdout`/`stderr` 分块采集与主进程退出监听，
+/// 主进程退出后若管道被孤儿孙进程占用，最多等待 `options.post_exit_drain_grace`（默认 150ms）即返回，
+/// 并在异常或提前截断时记录结构化诊断日志。
+pub async fn run_tokio_child_fast(
+    mut child: tokio::process::Child,
+    stdin_payload: Option<Vec<u8>>,
+    options: FastExecOptions,
+) -> Result<FastExecOutput, FastExecError> {
+    let started = Instant::now();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut guard = FastExecChildGuard::new(child, options.wsl_bridge_mode);
+    let drain_grace = options.post_exit_drain_grace;
+    let result = drive_piped_child_io(
+        (stdin, stdout, stderr),
+        PipedChildIoSpec {
+            stdin_payload,
+            timeout: options.timeout,
+            max_stdout_bytes: options.max_stdout_bytes,
+            max_stderr_bytes: options.max_stderr_bytes,
+            enforce_stdout_limit: !options.truncate_stdout_on_limit,
+            drain_grace,
+        },
+        |w, o, e| {
+            guard.set_io_aborts(w, o, e);
+            guard.child_mut().wait()
+        },
+    )
+    .await;
+
+    match result {
+        Ok(output) => {
+            guard.finish_normal();
+            if output.pipe_drained_early {
                 options.emit_log(
                     "fast_exec.pipe_drained_early",
                     json!({
                         "label": options.diagnostic_label,
                         "verb": options.command_verb,
-                        "exitCode": status.code(),
+                        "exitCode": output.status.code(),
                         "durationMs": started.elapsed().as_millis() as u64,
                         "drainGraceMs": drain_grace.as_millis() as u64,
-                        "stdoutBytes": stdout.len(),
-                        "stderrBytes": stderr.len(),
+                        "stdoutBytes": output.stdout.len(),
+                        "stderrBytes": output.stderr.len(),
                     }),
                 );
             }
-            Ok(FastExecOutput {
-                status,
-                stdout,
-                stderr,
-                pipe_drained_early,
-                stdout_truncated: stdout_trunc.load(Ordering::Acquire),
-                stderr_truncated: stderr_trunc.load(Ordering::Acquire),
-            })
+            Ok(output)
         }
-        Ok(Err(err)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            #[cfg(windows)]
-            if let Some(ref j) = job {
-                j.terminate();
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-            let kind = match &err {
+        Err(failure) => {
+            guard.shutdown_on_failure().await;
+            let kind = match &failure.error {
                 FastExecError::Timeout(_) => "timeout",
                 FastExecError::StdoutLimitExceeded { .. } => "stdout_limit_exceeded",
                 FastExecError::Io(_) => "io_error",
             };
-            options.emit_log(
-                "fast_exec.error",
-                json!({
-                    "label": options.diagnostic_label,
-                    "verb": options.command_verb,
-                    "errorKind": kind,
-                    "error": truncate_diag_str(&err.to_string()),
-                    "durationMs": started.elapsed().as_millis() as u64,
-                    "stdoutBytes": shared_len(&stdout_buf),
-                    "stderrBytes": shared_len(&stderr_buf),
-                }),
-            );
-            Err(err)
-        }
-        Err(_) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            #[cfg(windows)]
-            if let Some(ref j) = job {
-                j.terminate();
+            let mut detail = json!({
+                "label": options.diagnostic_label,
+                "verb": options.command_verb,
+                "errorKind": kind,
+                "durationMs": started.elapsed().as_millis() as u64,
+                "stdoutBytes": failure.stdout_bytes,
+                "stderrBytes": failure.stderr_bytes,
+            });
+            if let Some(map) = detail.as_object_mut() {
+                if matches!(failure.error, FastExecError::Timeout(_)) {
+                    map.insert(
+                        "timeoutMs".into(),
+                        json!(options.timeout.as_millis() as u64),
+                    );
+                } else {
+                    map.insert(
+                        "error".into(),
+                        json!(truncate_diag_str(&failure.error.to_string())),
+                    );
+                }
             }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-            options.emit_log(
-                "fast_exec.error",
-                json!({
-                    "label": options.diagnostic_label,
-                    "verb": options.command_verb,
-                    "errorKind": "timeout",
-                    "timeoutMs": options.timeout.as_millis() as u64,
-                    "durationMs": started.elapsed().as_millis() as u64,
-                    "stdoutBytes": shared_len(&stdout_buf),
-                    "stderrBytes": shared_len(&stderr_buf),
-                }),
-            );
-            Err(FastExecError::Timeout(options.timeout))
+            options.emit_log("fast_exec.error", detail);
+            Err(failure.error)
         }
     }
 }
@@ -661,5 +930,76 @@ mod tests {
         );
         let log_content = std::fs::read_to_string(&log_path).unwrap();
         assert!(log_content.contains("fast_exec.pipe_drained_early"));
+    }
+
+    #[test]
+    fn hidden_wsl_tokio_command_uses_resolved_wsl_executable() {
+        let cmd = hidden_wsl_tokio_command();
+        assert_eq!(
+            cmd.as_std().get_program(),
+            crate::process::resolve_wsl_executable().as_os_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn wsl_bridge_mode_gives_child_graceful_eof_window_on_cancel_without_instant_kill() {
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|candidate| {
+                crate::process::hidden_command(candidate)
+                    .args(["-c", "import sys; raise SystemExit(0)"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .expect("测试环境需存在本机 python");
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("eof_graceful.txt");
+        let marker_str = marker.to_string_lossy().into_owned();
+        let script = r#"import pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+sys.stdin.read()
+time.sleep(0.08)
+path.write_text("graceful-eof", encoding="utf-8")
+"#;
+
+        // 1) select! 取消路径：WSL 桥接模式不挂即时强杀 ProcessJob，先关 stdin 释放 EOF 让子进程完成收尾。
+        let mut cmd = crate::process::hidden_tokio_command(python);
+        cmd.args(["-u", "-c", script, &marker_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let run_fut = run_tokio_child_fast(
+            child,
+            None,
+            FastExecOptions::new(Duration::from_secs(10), 4096, 4096)
+                .with_wsl_bridge_mode(true)
+                .with_diagnostic_context("test.wsl_bridge_cancel", "python"),
+        );
+        tokio::select! {
+            _ = run_fut => panic!("不应先完成"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (!marker.is_file() || crate::process::process_id_is_running(pid))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            "graceful-eof",
+            "WSL 桥接模式在异步取消时不得瞬杀子进程，必须允许其接收 stdin EOF 优雅收尾"
+        );
+        assert!(
+            !crate::process::process_id_is_running(pid),
+            "优雅收尾后子进程应已彻底退出"
+        );
     }
 }

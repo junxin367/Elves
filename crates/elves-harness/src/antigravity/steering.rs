@@ -1195,6 +1195,15 @@ pub(super) fn reconcile_pending_steerings_on_startup_pass1(
             .or_insert_with(|| fallback_record_from_item(tid, item));
     }
     let source = gemini_root.and_then(|root| {
+        // OPT-046（1-c4）：启动 pass1 9P 检查前置 RequireRunning，Stopped WSL 零触盘、零唤醒。
+        if crate::wsl_gateway::guard_wsl_unc_path_sync(
+            root,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .is_err()
+        {
+            return None;
+        }
         input_receipt::Source::detect_from_root(root.to_path_buf(), &conv.native_id, true)
     });
     let Some(source) = source else {
@@ -1742,6 +1751,9 @@ impl Antigravity {
         let mut backoff = Duration::from_millis(350);
         let max_backoff = Duration::from_millis(5_000);
         loop {
+            if !self.is_accepting() {
+                break;
+            }
             match self
                 .reconcile_pending_steerings_once(
                     &thread_id,
@@ -1818,10 +1830,28 @@ impl Antigravity {
         };
         let source = match runtime_source {
             Some(src) => Some(src),
-            None => self
-                .resolve_gemini_root(&config)
-                .await
-                .and_then(|root| input_receipt::Source::detect_from_root(root, &native_id, true)),
+            None => {
+                // OPT-046（1-c4）：重启/后台待生效引导核对在触碰 WSL 9P 前先经 RequireRunning 门控，
+                // Stopped WSL 保持 pending 并延迟重试，绝不经 9P 唤醒停机发行版。
+                if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
+                    return ReconcileOnceStatus::RetryLater;
+                }
+                match self.resolve_gemini_root(&config).await {
+                    Some(root) => {
+                        if crate::wsl_gateway::guard_wsl_unc_path(
+                            &root,
+                            crate::wsl_gateway::WakePolicy::RequireRunning,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return ReconcileOnceStatus::RetryLater;
+                        }
+                        input_receipt::Source::detect_from_root(root, &native_id, true)
+                    }
+                    None => None,
+                }
+            }
         };
         let outcome = self
             .verify_reconcile_entries_by_turn(VerifyReconcileEntriesRequest {

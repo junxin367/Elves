@@ -276,6 +276,15 @@ fn is_unc_path(path: &Path) -> bool {
 }
 
 fn db_path(root: &Path, id: &str) -> Option<DbState> {
+    // OPT-046（1-c4）：15s sessionMetrics 访问 WSL UNC 9P metadata 前置 RequireRunning，Stopped 零唤醒。
+    if crate::wsl_gateway::guard_wsl_unc_path_sync(
+        root,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .is_err()
+    {
+        return None;
+    }
     let (transcript, _, _) = local_store::find_metrics_transcript_file(root, id)?;
     let dir = transcript
         .strip_prefix(root)
@@ -550,6 +559,23 @@ pub(super) async fn read_session_for_config(
             session_avg: SessionSpeedAverage::default(),
         });
     }
+    // OPT-046（1-c4）：15s sessionMetrics 读盘与 9P metadata 统一前置 RequireRunning，Stopped WSL 零唤醒。
+    if !config.is_local()
+        && crate::wsl_gateway::check_wsl_wake(
+            &config.distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+    {
+        return TimingRead::Unavailable;
+    }
+    if crate::wsl_gateway::guard_wsl_unc_path(root, crate::wsl_gateway::WakePolicy::RequireRunning)
+        .await
+        .is_err()
+    {
+        return TimingRead::Unavailable;
+    }
     let root_owned = root.to_path_buf();
     let id_owned = id.to_owned();
     let witnesses_owned = all_witnesses.clone();
@@ -791,19 +817,22 @@ async fn read_wsl_paired(
     }))
     .ok()?;
 
-    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-        distribution: &config.distribution,
-        user: &config.user,
-        cd: Some("~"),
-        login_shell: false,
-        script: &WSL_REQUEST_TIMING_SCRIPT,
-        script_args: &[],
-        stdin_bytes: &payload,
-        timeout: Duration::from_secs(4),
-        max_stdout_bytes: 512 * 1024,
-        max_stderr_bytes: 4 * 1024,
-        logger: None,
-    })
+    let output = crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: Some("~"),
+            login_shell: false,
+            script: &WSL_REQUEST_TIMING_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &payload,
+            timeout: Duration::from_secs(4),
+            max_stdout_bytes: 512 * 1024,
+            max_stderr_bytes: 4 * 1024,
+            logger: None,
+        },
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
     .await
     .ok()?;
     if !output.status.success() {
@@ -1594,5 +1623,47 @@ mod tests {
             read_session_for_config(&cfg, dir.path(), "empty-check", &session).await,
             TimingRead::Unavailable
         ));
+    }
+
+    #[tokio::test]
+    async fn opt046_1c4_request_timing_blocks_stopped_wsl_unc_without_9p_touch() {
+        let distro = "opt046-1c4-timing-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let unc_root = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\.gemini"));
+        let wsl_cfg = super::super::EnvConfig {
+            distribution: distro.into(),
+            user: "elves-test".into(),
+            executable: "/home/elves-test/.local/bin/agy".into(),
+        };
+        let session = SessionWitnesses {
+            turns: vec![TurnWitnessGroup {
+                witnesses: vec![Witness {
+                    step: 1,
+                    output: 100,
+                    at: 100_000,
+                }],
+                exclude_from_avg: false,
+            }],
+            current_turn_index: Some(0),
+        };
+        let before = crate::wsl_gateway::metrics_snapshot();
+        assert!(
+            db_path(&unc_root, "00000000-0000-0000-0000-000000000001").is_none(),
+            "Stopped WSL UNC 路径下 db_path 必须被同步 9P 门控拦截返回 None"
+        );
+        let res = read_session_for_config(
+            &wsl_cfg,
+            &unc_root,
+            "00000000-0000-0000-0000-000000000001",
+            &session,
+        )
+        .await;
+        assert!(matches!(res, TimingRead::Unavailable));
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert!(
+            after.blocked_stopped_count >= before.blocked_stopped_count + 2,
+            "Stopped WSL request_timing 必须命中 wsl_gateway RequireRunning 计数"
+        );
     }
 }

@@ -645,19 +645,40 @@ pub(super) async fn claude_mcp(
     state: &WebState,
     config: &crate::claude::WslConfig,
     authorization: &HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<Value, ApiError> {
     if state.settings.read_only {
         return Ok(json!({"data":[],"message":
             "只读访问不会启动 Claude MCP 健康检查，请在该实例的原生 CLI 中查看。"}));
     }
+    if !config.is_local() {
+        crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy)
+            .await
+            .map_err(|stopped| {
+                ApiError::new(
+                    503,
+                    format!(
+                        "WSL 发行版 {} 当前已停止，暂不自动唤醒以检查 Claude MCP",
+                        stopped.distro
+                    ),
+                )
+            })?;
+    }
     let mut command = crate::claude::Claude::cli_command(config, None)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
+    let wsl_token = if !config.is_local() {
+        let token = crate::wsl_gateway::next_wsl_token();
+        crate::wsl_gateway::inject_wsl_token_env(&mut command, &token);
+        Some(token)
+    } else {
+        None
+    };
     command
         .args(["mcp", "list"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(config.is_local());
     // CLI 会检测已批准的 MCP；派发前再次检查写保护，不能在授权变成只读后启动本机工具进程。
     let probe = state
         .controller
@@ -669,10 +690,23 @@ pub(super) async fn claude_mcp(
     let child = permit
         .commit(|| Ok(command.spawn()?))
         .map_err(crate::authorization_error)?;
-    let output = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
-        .await
-        .map_err(|_| ApiError::new(504, "Claude MCP 检查超时，请在该实例原生 CLI 中核对"))?
-        .map_err(|_| ApiError::new(503, "无法读取所选 Claude 实例的 MCP 列表"))?;
+    let output = if let Some(token) = wsl_token {
+        let target = crate::wsl_gateway::WslTarget::new(
+            &config.distribution,
+            (!config.user.is_empty()).then_some(config.user.as_str()),
+        );
+        let supervised =
+            crate::wsl_gateway::SupervisedWslChild::from_spawned(child, Some(target), token);
+        crate::wsl_gateway::supervision::wait_supervised_output(supervised, Duration::from_secs(25))
+            .await
+            .map_err(|_| ApiError::new(503, "无法读取所选 Claude 实例的 MCP 列表"))?
+            .ok_or_else(|| ApiError::new(504, "Claude MCP 检查超时，请在该实例原生 CLI 中核对"))?
+    } else {
+        tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+            .await
+            .map_err(|_| ApiError::new(504, "Claude MCP 检查超时，请在该实例原生 CLI 中核对"))?
+            .map_err(|_| ApiError::new(503, "无法读取所选 Claude 实例的 MCP 列表"))?
+    };
     if !output.status.success() || output.stdout.len() > 64 * 1024 {
         return Err(ApiError::new(
             503,

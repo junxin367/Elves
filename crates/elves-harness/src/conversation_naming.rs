@@ -230,10 +230,11 @@ pub(super) fn validate(value: &Value, reject_antigravity: bool) -> Result<Settin
 }
 
 /// 核对指定会话命名实例是否允许执行：拒绝 Antigravity 以及非 API 接入模式（账号登录方式）的 Claude 实例。
-/// 供显式保存（`shared_settings.rs`）与运行期 `generate()` 共同复用。
-pub(super) async fn ensure_naming_instance_supported(
+/// 供显式保存（`shared_settings.rs`，允许唤醒）与运行期 `generate()`（后台零唤醒）共同复用。
+pub(crate) async fn ensure_naming_instance_supported(
     controller: &HarnessController,
     instance_id: &str,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<(), ApiError> {
     if instance_id.starts_with("antigravity:") {
         return Err(ApiError::new(
@@ -245,10 +246,14 @@ pub(super) async fn ensure_naming_instance_supported(
         let environments = crate::preferences::detect(&controller.state_dir, false).await;
         let inst_id = instance_id.to_owned();
         let is_api_mode = tokio::task::spawn_blocking(move || {
-            crate::instance_settings::is_claude_instance_api_mode(&environments, &inst_id)
+            crate::instance_settings::check_claude_instance_api_mode_with_policy(
+                &environments,
+                &inst_id,
+                wake_policy,
+            )
         })
         .await
-        .unwrap_or(false);
+        .map_err(|e| ApiError::new(500, format!("检查 Claude 接入模式失败：{e}")))??;
         if !is_api_mode {
             return Err(ApiError::new(
                 400,
@@ -629,9 +634,13 @@ impl ConversationNaming {
             anyhow::bail!("Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例");
         }
         let (target, effort) = if settings.instance_id.starts_with("claude:") {
-            ensure_naming_instance_supported(controller, &settings.instance_id)
-                .await
-                .map_err(|err| anyhow::anyhow!(err.message))?;
+            ensure_naming_instance_supported(
+                controller,
+                &settings.instance_id,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!(err.message))?;
             let config = controller
                 .claude_instance_config(&settings.instance_id)
                 .await?;

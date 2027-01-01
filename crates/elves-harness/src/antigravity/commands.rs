@@ -130,11 +130,21 @@ impl Antigravity {
         }
         // 允许父会话执行中并发创建侧边会话：不抢父会话的发送写锁，仅在 create_side_thread 内按需持 discover 锁。
         if action == Some(CommandAction::CreateSideThread) {
+            if let Ok(parent) = self.conversation(id).await
+                && !parent.config.is_local()
+            {
+                crate::wsl_gateway::record_foreground_activity(&parent.config.distribution);
+            }
             return self.create_side_thread(id, payload, authorization).await;
         }
         // 跨后端统一会话预热：在获取会话写锁之前执行，只预热共享 `AcpHost`（经 `AcpPool::starting` singleflight 去重），
         // 绝不阻塞同会话的发送/改名/删会话等写操作，且外部占用探测异常时静默跳过不抛错。
         if action == Some(CommandAction::WarmSession) {
+            if let Ok(conv) = self.conversation(id).await
+                && !conv.config.is_local()
+            {
+                crate::wsl_gateway::record_foreground_activity(&conv.config.distribution);
+            }
             return self
                 .warm_session_for_thread(id, payload, authorization)
                 .await;
@@ -192,6 +202,27 @@ impl Antigravity {
         let Some(cmd) = action else {
             return Err(error(409, "此操作暂不支持 Antigravity 会话"));
         };
+
+        // OPT-046（MUST-2）：Antigravity 主动前台会话入口（含复用已存活热宿主、审批/提问回复、引导与队列编辑）
+        // 统一刷新发行版前台活跃时钟，避免宿主退出后因 idle_duration 回退至进程启动时间而提前误停 60s 额度探测。
+        if !c.config.is_local()
+            && matches!(
+                cmd,
+                CommandAction::Send
+                    | CommandAction::SteerQueued
+                    | CommandAction::Queue(_)
+                    | CommandAction::SetGoal
+                    | CommandAction::EditMessage
+                    | CommandAction::SetPermissions
+                    | CommandAction::Stop
+                    | CommandAction::Approve
+                    | CommandAction::Answer
+                    | CommandAction::ForkThread
+                    | CommandAction::Compact
+            )
+        {
+            crate::wsl_gateway::record_foreground_activity(&c.config.distribution);
+        }
 
         let ctx = CommandCtx {
             id,

@@ -1926,9 +1926,14 @@ pub(super) async fn apply_permissions_with_state_dir(
     } else {
         let configured;
         let requested = if mode == "configured" {
-            configured =
-                crate::permissions::configured_claude_mode(state_dir, &c.config.instance_id())
-                    .await?;
+            configured = crate::permissions::configured_claude_mode_with_policy(
+                state_dir,
+                &c.config.instance_id(),
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                ),
+            )
+            .await?;
             configured.as_str()
         } else {
             mode

@@ -982,19 +982,22 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     .ok()?;
     const MAX_OCCUPANCY_STDOUT_BYTES: usize = 256 * 1024;
     const MAX_OCCUPANCY_STDERR_BYTES: usize = 4 * 1024;
-    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-        distribution,
-        user,
-        cd: None,
-        login_shell: false,
-        script: &WSL_OCCUPANCY_SCRIPT,
-        script_args: &[],
-        stdin_bytes: &stdin_json,
-        timeout: std::time::Duration::from_secs(4),
-        max_stdout_bytes: MAX_OCCUPANCY_STDOUT_BYTES,
-        max_stderr_bytes: MAX_OCCUPANCY_STDERR_BYTES,
-        logger: None,
-    })
+    let output = crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user,
+            cd: None,
+            login_shell: false,
+            script: &WSL_OCCUPANCY_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &stdin_json,
+            timeout: std::time::Duration::from_secs(4),
+            max_stdout_bytes: MAX_OCCUPANCY_STDOUT_BYTES,
+            max_stderr_bytes: MAX_OCCUPANCY_STDERR_BYTES,
+            logger: None,
+        },
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
     .await
     .ok()?;
     if !output.status.success() {

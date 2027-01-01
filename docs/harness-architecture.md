@@ -102,6 +102,15 @@ flowchart TB
 
 **独立文件 I/O 锁容错边界（不属于 `harness-exec`）**：`crates/elves-core/src/fs_lock.rs`（`is_file_locked_error`、`retry_on_file_locked`、`read_bytes_with_lock_retry`、`replace_file_with_lock_retry`）采用 `[10, 25, 50, 100]ms` 短有界退避（上限 `185ms`）与 `MoveFileExW` 原子替换，专用于抵御 Windows Defender 扫描或外部 CLI 并发刷新引起的瞬态共享锁（Win32 `32/33`），归属存储与配置文件读写稳定性原语。
 
+### WSL 跨边界准入与优雅监督网关（`wsl_gateway`）
+
+为消除 `System32\wsl.exe` 垫片导致的 Windows 桥接进程放大、硬杀导致的 `DEAD_PARENT` `wslhost.exe` 与 Linux `PPID=1` `Relay` 双侧孤儿，以及停机 WSL 被周期轮询与 9P 文件访问隐式唤醒，Harness 在 `crates/elves-harness/src/wsl_gateway/` 建立统一跨边界网关（配合 `elves_core::process::{resolve_wsl_executable, hidden_tokio_wsl_supervised_command}`）：
+
+- **去垫片与无窗口受管启动**：Windows 优先解析 `%ProgramW6432%\WSL\wsl.exe`（回退 `%SystemRoot%\System32\wsl.exe`），统一保留 `CREATE_NO_WINDOW` 并显式设 `kill_on_drop(false)`、不绑即时强杀 `ProcessJob(true)`。
+- **双通道唤醒门控与空闲时钟**：`WakePolicy::{RequireRunning, AllowWake(WakeReason)}` 同时门控 `wsl.exe` 子进程启动与 `\\wsl.localhost\` / `\\wsl$\`（含 `\\?\UNC\wsl...`）9P 访问；`RequireRunning` 经 `1.5s` TTL 零唤醒 `--list --running` 快照拦截停机发行版，`AllowWake` 在真实冷唤醒时记 `wsl_gateway.wake` 诊断日志并更新发行版前台活跃时钟（驱动额度 5 分钟空闲静默保眠）。
+- **`SupervisedWslChild` 4 阶段有界优雅关闭与防 panic Drop**：注入唯一 `ELVES_WSL_TOKEN`（经 `WSLENV` 透传至 Linux `/proc/*/environ`；`claude_sdk/host.py::start_host` 派生独立 `setsid` 守护宿主时显式剥离防连坐），Linux 包装器注入后台 `POLLHUP|POLLERR` 满 `2.0s` 自毁进程组看门狗；关闭严格执行 **Stage 1（协议停机 + 关闭 `stdin` 等 EOF `1.5s`）→ Stage 2（Linux 按 Token 发 `TERM` `1.5s`）→ Stage 3（`KILL` `0.5s`）→ Stage 4（Windows `ProcessJob` + `start_kill` 兜底并计 `stage4_forced_kills`）**；同步 `Drop` 经 `Handle::try_current()` 限流异步回收，无活跃 Tokio Runtime 时回退 `std::thread::spawn` 同步收尾，绝不 `panic!`。
+- **统一错误解码与退避**：`wsl_gateway::probe` 统一处理 UTF-8 / UTF-16LE（含 BOM 与奇偏移）`wsl.exe` 系统报错解码及按 `distro_lower` 聚合的指数退避。
+
 ## 启动与代理
 
 默认运行 `elves.exe` 创建原生窗口，自动启动同一程序的 `--harness-service` 后台模式。后台先启动本机回环工作区，再启动会话执行和可选远程接入。代理服务由 Elves 客户端按启动策略单独拉起，也可以由代理管理器单独启动；代理管理器只通过核心设置管理代理，不接管 Harness 会话请求。
@@ -196,7 +205,11 @@ Claude 会话通过 Claude Agent SDK 使用的 stream-json 控制协议驱动所
 | 宿主 `host.py` | 所选 WSL | `setsid` 脱离启动它的连接端，持有 CLI，通过 unix 套接字只接受一个连接；Harness 退出、被终止或安装升级时执行中的任务继续，等待审批或问答时保留未答复的请求，重新连接时补发初始化、状态、后台任务和未答复请求；无人连接且没有任何工作时 3 秒后收尾，只剩等待审批时最长保留 12 小时；对连接只限制发送方向的等待（60 秒），读取不设超时，Harness 因用户迟迟不批准或任务长时间无输出而没有写入时不会被当成断线 |
 | 读取器 `claude_shared.py` | 所选 WSL | 两种只读角色：单个会话的历史读取器（规范化原生 JSONL 为网页历史、按用户消息 UUID 精确关联网页消息身份、目标与压缩记录，并执行历史回退）；发现读取器（列出原生会话、读历史和子代理、核对哪些进程持有某个会话）。不连接后台、不控制 CLI |
 
-空闲会话不启动 CLI：只启动读取器显示历史，下一次发送再用 `--resume` 接续同一个原生会话；空闲 10 分钟后对端让 CLI 退出以释放内存。Harness 重启后，退出前仍在执行或等待的会话用 `host_attach` 接回宿主，没有宿主就保持空闲。完全访问（`bypassPermissions`）必须在 CLI 启动时声明，所以只在会话空闲时通过重启 CLI 切换。
+Claude 会话采用 **Virtual Actor 生命周期状态机**（`Passivated / Activating / Active / Draining`，实现见 `crates/elves-harness/src/claude/reclaim.rs`）：
+
+- **冷启动 Level-Based 对账**：Harness 重启后仅扫描存在未决运行态（执行中、等待审批/问答、待发/在途排队或 `pending_steerings`、活跃后台任务或未完成 `compaction_model_restore`）的会话，前置 `RequireRunning` 门控——`Stopped` WSL 零唤醒离线结算并标 `external_transcript_dirty`，`Running` WSL 按每实例 `Semaphore(2)` 以 `attach_only = true` 探测接回，`HostExited` 尾同步后即刻钝化；历史已完成会话保持 `Passivated`（0 常驻进程、0 `SdkReader`、0 `TurnSlot` 冷击穿），在打开或发送前按轻量文件水位按需增量同步（`Stopped` WSL 直读 SQLite 缓存）。
+- **空闲钝化与 6 类 `HardPin` 保护（决策 2A）**：后台每 30 秒巡检——持任一 `HardPin`（轮次执行/在途控制帧、待答审批/提问、队列待发/在途/`pending_steerings`、压缩/`native_control`/`compaction_model_restore`/待生效权限、存活 `< 4h` 后台任务、会话锁/编辑 `flock`/`TurnSlot.dirty`）期间禁止钝化；无存活 CLI 的纯读取连接空闲 `0~30s` 快速钝化；有存活 CLI 的空闲会话满 `5 分钟` 钝化，单实例空闲热待机上限 `8`（超限时对安静 `≥ 30s` 非 `HardPin` 会话按 LRU 钝化）。
+- **锁内尾帧排空与收口**：钝化全程持有会话级互斥锁，先离线落盘待恢复模型/权限，关闭控制信道写端并等待读泵自然读完尾帧 EOF（防丢末帧 `retired_usage`）及 `SupervisedWslChild` 优雅退出，再从 `self.processes` 摘除回落 `Passivated`；并发新消息、引导、队列轮转或控制命令在同锁内衔接单飞重激活。`release()` 与 `release_for_terminal()` 同步摘表清空 `self.processes`，解除对实例级 `discovery` / `fast_readers` 回收的反向锁死。完全访问（`bypassPermissions`）必须在 CLI 启动时声明，所以只在会话空闲时通过重启 CLI 切换。
 
 同一个原生会话同一时间只允许一个进程写入。发送、编辑历史、压缩、设置目标派发前和启动 CLI 前，发现读取器核对 `~/.claude/sessions/<pid>.json` 的进程登记：会话 ID 相同、进程存活且启动标识与 `/proc` 一致的进程算持有者，按命令行里的宿主、读取器脚本路径排除 Elves 自己的宿主、CLI 和回退用的短进程。别的应用持有时，线程读取返回 `externalWriter` 并置只读，派发被拒绝，网页在输入区原位提示“已在另一个应用中打开”。在 WSL 打开会话时，Open in 返回 `occupancy`，由用户确认后才关闭 Elves 自己的占用（见[Open in 的应用识别与前台显示](product-standards/clients/windows-workspace.md#open-in-的应用识别与前台显示)）。被占用的会话仍显示 Open in 入口，占用只让输入只读。
 

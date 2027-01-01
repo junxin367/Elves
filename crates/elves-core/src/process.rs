@@ -6,7 +6,62 @@
 //! （由根目录 `clippy.toml` 与 `crates/elves-core/tests/command_policy.rs` 双重门禁校验）。
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// 解析 Windows 真实 WSL 可执行文件路径（去垫片，OPT-046）：
+/// 优先使用 `%ProgramW6432%\WSL\wsl.exe`（回退 `C:\Program Files\WSL\wsl.exe`），
+/// 规避 `System32\wsl.exe` 274 KiB 垫片造成的 5 倍 Windows 桥接进程放大与 `Child` 句柄指向垫片的清理断链；
+/// 缺失时回退 `%SystemRoot%\System32\wsl.exe`（回退 `C:\Windows\System32\wsl.exe`）。
+/// 生产路径仅读取受信任系统目录环境变量（`ProgramW6432` / `SystemRoot`），不读取未授信覆盖变量。
+pub fn resolve_wsl_executable_with<F>(
+    program_w6432: Option<&OsStr>,
+    system_root: Option<&OsStr>,
+    exists: F,
+) -> PathBuf
+where
+    F: Fn(&Path) -> bool,
+{
+    let program_files = program_w6432
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let direct_wsl = program_files.join("WSL").join("wsl.exe");
+    if exists(&direct_wsl) {
+        return direct_wsl;
+    }
+    let windows_root = system_root
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    windows_root.join("System32").join("wsl.exe")
+}
+
+/// 返回当前宿主机使用的 WSL 可执行文件路径（Windows 优先去垫片直连 `Program Files\WSL\wsl.exe`）。
+pub fn resolve_wsl_executable() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_wsl_executable_with(
+            std::env::var_os("ProgramW6432").as_deref(),
+            std::env::var_os("SystemRoot").as_deref(),
+            |path| path.is_file(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("wsl.exe")
+    }
+}
+
+/// 受管无窗口 WSL Tokio 命令构造器（OPT-046）：
+/// - 经 [`resolve_wsl_executable`] 去垫片直连真实 `wsl.exe`；
+/// - 复用 [`hidden_tokio_command`] 保留 Windows `CREATE_NO_WINDOW` 零闪窗保证；
+/// - 显式设置 `kill_on_drop(false)` 且绝不绑定即时强杀 `ProcessJob(true)`，
+///   将退出收口交由 `wsl_gateway::SupervisedWslChild` 4 阶段有界优雅关闭，杜绝 `DEAD_PARENT` `wslhost.exe` 孤儿。
+pub fn hidden_tokio_wsl_supervised_command() -> tokio::process::Command {
+    let mut command = hidden_tokio_command(resolve_wsl_executable());
+    command.kill_on_drop(false);
+    command
+}
 
 /// 默认后台同步命令构造器：Windows 下在进程创建时配置 `CREATE_NO_WINDOW`，
 /// 确保非交互探测、后台服务、包装进程及普通子进程不弹出或闪现控制台窗口。
@@ -1404,6 +1459,48 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::Duration;
+
+    #[test]
+    fn resolve_wsl_executable_prefers_program_files_and_falls_back_to_system32() {
+        let direct = resolve_wsl_executable_with(
+            Some(OsStr::new(r"D:\Program Files")),
+            Some(OsStr::new(r"C:\Windows")),
+            |p| p == Path::new(r"D:\Program Files\WSL\wsl.exe"),
+        );
+        assert_eq!(direct, PathBuf::from(r"D:\Program Files\WSL\wsl.exe"));
+
+        let default_direct = resolve_wsl_executable_with(None, None, |p| {
+            p == Path::new(r"C:\Program Files\WSL\wsl.exe")
+        });
+        assert_eq!(
+            default_direct,
+            PathBuf::from(r"C:\Program Files\WSL\wsl.exe")
+        );
+
+        let fallback = resolve_wsl_executable_with(
+            Some(OsStr::new(r"C:\Program Files")),
+            Some(OsStr::new(r"E:\WinRoot")),
+            |_| false,
+        );
+        assert_eq!(fallback, PathBuf::from(r"E:\WinRoot\System32\wsl.exe"));
+
+        let default_fallback = resolve_wsl_executable_with(None, None, |_| false);
+        assert_eq!(
+            default_fallback,
+            PathBuf::from(r"C:\Windows\System32\wsl.exe")
+        );
+
+        let cmd = hidden_tokio_wsl_supervised_command();
+        let prog = cmd
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        assert!(
+            prog.ends_with("wsl.exe"),
+            "受管 WSL 命令必须指向 wsl.exe，实得 {prog}"
+        );
+    }
 
     #[test]
     fn process_id_is_running_rejects_zero_and_detects_current_process() {

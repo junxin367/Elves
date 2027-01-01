@@ -20,6 +20,10 @@ impl Antigravity {
             "远程服务正在关闭，Antigravity 操作尚未派发"
         );
         crate::instances::validate_instance_env_config(&config)?;
+        // OPT-046（MUST-2）：新建 WSL Antigravity 会话属于主动前台动作，提前刷新发行版活跃时钟（含复用热宿主场景）。
+        if !config.is_local() {
+            crate::wsl_gateway::record_foreground_activity(&config.distribution);
+        }
         // 新建会话可复用同项目共享 ACP 宿主，不能在此硬编码 set_cold_start(true)（会被 send_timing 粘性锁定），
         // 统一由后续 start_runtime / spawn_ready_host_bundle 按实际是否冷启动宿主写入。
         crate::send_timing::set_instance_id(&config.instance_id());

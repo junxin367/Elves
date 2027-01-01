@@ -182,10 +182,17 @@ impl WorkspaceSnapshot {
         if elapsed_ms.saturating_sub(last_ms) < STAMP_REVERIFY_COALESCE_MS {
             return true;
         }
-        let stamps_match = self
-            .dir_mtime_stamps
-            .iter()
-            .all(|(path, expected)| read_path_mtime(path) == *expected);
+        let stamps_match = self.dir_mtime_stamps.iter().all(|(path, expected)| {
+            if crate::wsl_gateway::guard_wsl_unc_path_sync(
+                path,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            read_path_mtime(path) == *expected
+        });
         if stamps_match {
             self.last_stamp_verified_ms
                 .store(elapsed_ms, Ordering::Release);
@@ -233,6 +240,16 @@ impl WorkspaceIndexService {
             if let Some(existing) = map.get(root) {
                 return existing.clone();
             }
+        }
+        // OPT-046（1-c1）：Stopped WSL UNC 路径禁止触发 9P std::fs::canonicalize，直接退回词法规范键，
+        // 且不写入 self.root_keys 永久缓存，待后续 WSL 唤醒后可重新解析真实规范路径。
+        if crate::wsl_gateway::guard_wsl_unc_path_sync(
+            root,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .is_err()
+        {
+            return canonical_dir_key(root);
         }
         let computed = match std::fs::canonicalize(root) {
             Ok(canon) => canonical_dir_key(&canon),

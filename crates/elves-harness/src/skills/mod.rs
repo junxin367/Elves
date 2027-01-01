@@ -77,6 +77,7 @@ async fn load_live_state_uncached(
     state: &WebState,
     force_env: bool,
     store_cache: bool,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<(Arc<LiveSkillsState>, Option<Vec<String>>, u64), SkillError> {
     let started_seq = skills_store().current_seq();
     let environments = preferences::detect(&state.controller.state_dir, force_env).await;
@@ -98,7 +99,7 @@ async fn load_live_state_uncached(
         doc: doc.clone(),
         resolved_paths: resolved_paths.clone(),
     });
-    let snapshots = read_all_snapshots_with_hint(&targets, Some(hint)).await;
+    let snapshots = read_all_snapshots_with_hint(&targets, Some(hint), &wake_scope).await;
     let canonical_display = format_display_path(&canonical_root);
     let sidebar_key = extension_store::sorted_sidebar_key(sidebar_ids.as_ref());
     Ok(skills_store().finish_load(
@@ -122,19 +123,25 @@ async fn load_live_state_uncached(
 async fn load_live_state(
     state: &WebState,
     force_env: bool,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<(Arc<LiveSkillsState>, u64), SkillError> {
-    let (live, _, seq) = load_live_state_uncached(state, force_env, true).await?;
+    let (live, _, seq) = load_live_state_uncached(state, force_env, true, wake_scope).await?;
     Ok((live, seq))
 }
 
-/// 写操作前置基线读取：绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照。
-async fn load_live_state_for_write(state: &WebState) -> Result<Arc<LiveSkillsState>, SkillError> {
-    let (live, _, _) = load_live_state_uncached(state, false, false).await?;
+/// 写操作前置基线读取：绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照；
+/// 仅对本次操作显式选中的目标 WSL 实例透传 `AllowWake(UserConfigSave)`，其余无关停机 WSL 保持零唤醒。
+async fn load_live_state_for_write(
+    state: &WebState,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
+) -> Result<Arc<LiveSkillsState>, SkillError> {
+    let (live, _, _) = load_live_state_uncached(state, false, false, wake_scope).await?;
     Ok(live)
 }
 
 /// 面向只读查询（`read` / `detail`）的短期热缓存 + 单飞合并：
-/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，同时 `force=true` 始终绕过缓存实时重读。
+/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，`force=false` 保持 `RequireRunning` 零唤醒，
+/// `force=true` 显式刷新走 `AllowWake(UserConfigSave)`。
 async fn load_live_state_cached(
     state: &WebState,
     force: bool,
@@ -143,7 +150,14 @@ async fn load_live_state_cached(
         skills_store(),
         state,
         force,
-        |st, force_env| async move { load_live_state(&st, force_env).await },
+        |st, force_env| async move {
+            load_live_state(
+                &st,
+                force_env,
+                crate::extension_store::transport::ExtensionWakeScope::for_read(force_env),
+            )
+            .await
+        },
     )
     .await
 }
@@ -212,7 +226,13 @@ async fn finalize_mutated_matrix_response(
         expected_registry_rev,
         updated_snapshots,
         |invalidate| notify_skills_mutated(state, invalidate),
-        || load_live_state(state, false),
+        || {
+            load_live_state(
+                state,
+                false,
+                crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+            )
+        },
         post_commit_read_error,
     )
     .await?;

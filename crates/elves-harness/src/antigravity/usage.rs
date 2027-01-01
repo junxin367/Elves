@@ -51,9 +51,6 @@ const CLI_INCOMPLETE_TUI_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// OPT-060：7 天本地转录单文件增量解析缓存严格 LRU 上限（仅存轻量步骤摘要，严禁存原始 JSON 行）。
 const TRANSCRIPT_USAGE_FILE_CACHE_CAPACITY: usize = 1_024;
-const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
-const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
 /// 按实例合并的高优先级账号/额度探测意图，消除 `try_lock` 静默丢弃强探的架构缺陷。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +58,7 @@ pub(super) struct PendingQuotaProbe {
     pub(super) force_tui_email: bool,
     pub(super) force_tier_refresh: bool,
     pub(super) tier_conflict_origin: bool,
+    pub(super) allow_wake: bool,
 }
 
 impl PendingQuotaProbe {
@@ -68,6 +66,7 @@ impl PendingQuotaProbe {
         self.force_tui_email |= other.force_tui_email;
         self.force_tier_refresh |= other.force_tier_refresh;
         self.tier_conflict_origin |= other.tier_conflict_origin;
+        self.allow_wake |= other.allow_wake;
     }
 }
 
@@ -189,6 +188,64 @@ impl Antigravity {
         )
         .await
     }
+    /// 汇总目标 WSL 发行版在 Antigravity 内的活跃宿主/会话与最近轮次时间（用于 OPT-046 决策 1A）。
+    fn agy_wsl_quota_activity(&self, config: &EnvConfig) -> (bool, u64) {
+        let mut has_active = false;
+        let mut latest_updated_at = 0u64;
+        let mut distro_instance_ids = std::collections::HashSet::new();
+        distro_instance_ids.insert(config.instance_id());
+        {
+            let snapshot = self.saved.read_snapshot();
+            for conv in snapshot.conversations.values() {
+                if conv.deleted
+                    || conv.config.is_local()
+                    || !conv
+                        .config
+                        .distribution
+                        .eq_ignore_ascii_case(&config.distribution)
+                {
+                    continue;
+                }
+                distro_instance_ids.insert(conv.config.instance_id());
+                if conv.active() || conv.compacting() {
+                    has_active = true;
+                }
+                latest_updated_at = latest_updated_at.max(conv.updated_at);
+            }
+        }
+        if !has_active {
+            has_active = self
+                .acp_pool
+                .snapshot_non_exited_hosts()
+                .iter()
+                .any(|host| {
+                    distro_instance_ids.contains(&host.key.instance_id)
+                        || host.gemini_root.as_deref().is_some_and(|root| {
+                            crate::wsl_gateway::extract_wsl_unc_distro(root)
+                                .is_some_and(|d| d.eq_ignore_ascii_case(&config.distribution))
+                        })
+                });
+        }
+        (has_active, latest_updated_at)
+    }
+
+    /// 用户拍板（2026-12-28 OPT-046 决策 1A）：AGY WSL 后台额度探测停机零唤醒与 5 分钟空闲静默保眠门控（委托公共唯一实现）。
+    async fn allow_wsl_quota_probe(
+        &self,
+        config: &EnvConfig,
+        interactive: bool,
+        cached_usage: &Value,
+    ) -> bool {
+        crate::preferences::allow_wsl_quota_probe_shared(
+            &config.distribution,
+            config.is_local(),
+            interactive,
+            cached_usage,
+            || async { self.agy_wsl_quota_activity(config) },
+        )
+        .await
+    }
+
     pub(crate) async fn subscription_usage_for_request(
         self: &Arc<Self>,
         config: EnvConfig,
@@ -199,6 +256,10 @@ impl Antigravity {
         verify_account: bool,
     ) -> anyhow::Result<Value> {
         crate::instances::validate_instance_env_config(&config)?;
+        let interactive = manual_refresh || include_local || verify_account;
+        if !config.is_local() && interactive {
+            crate::wsl_gateway::record_foreground_activity(&config.distribution);
+        }
         let initial = self.quota_identity(&config).await;
         let request_scope = initial.scope.clone();
         let binding = crate::quota_snapshot::binding("antigravity", &config);
@@ -245,6 +306,12 @@ impl Antigravity {
                         drop(guard);
                         crate::cache::hit(crate::cache::Kind::AntigravityQuota);
                         latest_owner
+                    } else if !self
+                        .allow_wsl_quota_probe(&config, interactive, &cached_usage)
+                        .await
+                    {
+                        drop(guard);
+                        latest_owner
                     } else if cached_usage.is_object() || has_prior_failure {
                         // 已有完整快照，或首次无快照但已有失败记录时，统一转入后台异步刷新并立即返回 refreshing: true，
                         // 避免首次失败后每 15 秒轮询同步阻塞 HTTP 连接长达 30 秒。
@@ -265,6 +332,7 @@ impl Antigravity {
                             &latest_owner,
                             manual_refresh,
                             force_tui_email,
+                            interactive,
                         );
                         latest_owner
                     } else {
@@ -275,6 +343,7 @@ impl Antigravity {
                             &latest_owner,
                             manual_refresh,
                             force_tui_email,
+                            interactive,
                         )
                         .await?;
                         self.quota_identities
@@ -435,6 +504,7 @@ impl Antigravity {
         owner: &Identity,
         manual_refresh: bool,
         force_tui_email: bool,
+        allow_wake: bool,
     ) -> tokio::task::JoinHandle<()> {
         let (service, cfg, request_owner) = (self.clone(), config.clone(), owner.clone());
         tokio::spawn(async move {
@@ -448,6 +518,7 @@ impl Antigravity {
                         force_tui_email,
                         force_tier_refresh: false,
                         tier_conflict_origin: false,
+                        allow_wake: allow_wake || manual_refresh || force_tui_email,
                     },
                 )
                 .await;
@@ -752,7 +823,14 @@ impl Antigravity {
             let version_epoch = self
                 .quota_version_epoch
                 .load(std::sync::atomic::Ordering::Acquire);
-            match native_cli_login_status(config).await {
+            match native_cli_login_status(
+                config,
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::ExplicitCliLoginOrTerminal,
+                ),
+            )
+            .await
+            {
                 CliLoginStatus::Authenticated { email: Some(email) } => {
                     resolved_email = Some(email);
                 }
@@ -804,6 +882,7 @@ impl Antigravity {
                     force_tui_email: true,
                     force_tier_refresh: false,
                     tier_conflict_origin: false,
+                    allow_wake: true,
                 },
             )
             .await;
@@ -901,6 +980,17 @@ impl Antigravity {
         // 强制走官方 TUI statusLine + ACP 重新核对当前 CLI 真实邮箱与订阅等级，解决外部 CLI 退出/换号后仍展示旧账号的问题。
         if force_reprobe {
             self.clear_login_probe_cooldown(&instance).await;
+        } else if !config.is_local()
+            && crate::wsl_gateway::check_wsl_wake(
+                &config.distribution,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .is_err()
+        {
+            // OPT-046（R2-MUST-4）：被动设置页查询（force_reprobe=false）遇 Stopped WSL 严禁触发
+            // schedule_quota_probe 或 spawn_tier_revalidate 后台冷唤醒，直接零唤醒返回缓存档案。
+            return profile;
         }
         let should_probe_full = if force_reprobe {
             true
@@ -941,6 +1031,7 @@ impl Antigravity {
                         force_tui_email: force_reprobe,
                         force_tier_refresh: force_reprobe,
                         tier_conflict_origin: false,
+                        allow_wake: force_reprobe,
                     },
                 )
                 .await;
@@ -1017,7 +1108,12 @@ impl Antigravity {
                     );
                 }
             }
-            if let Some((acp_email, acp_tier)) = probe_quota_tier_acp_logged(&cfg, &instance).await
+            if let Some((acp_email, acp_tier)) = probe_quota_tier_acp_logged(
+                &cfg,
+                &instance,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
             {
                 if acp_email
                     .as_ref()
@@ -1124,6 +1220,14 @@ impl Antigravity {
                     scope,
                 )
                 .is_object();
+        let wake_policy =
+            if manual_refresh || intent.allow_wake || force_tui_email || force_tier_refresh {
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserManualRefresh,
+                )
+            } else {
+                crate::wsl_gateway::WakePolicy::RequireRunning
+            };
         let mut session = QuotaProbeSession {
             config,
             instance,
@@ -1136,6 +1240,7 @@ impl Antigravity {
             tui_email_verified: false,
             failure: Value::Null,
             retain_on_error: true,
+            wake_policy,
         };
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
         let needs_email_check =
@@ -1183,6 +1288,7 @@ impl Antigravity {
                     effective_force_tier,
                     signed_out_cli_probe,
                     cli_verified_email_now,
+                    session.wake_policy,
                 )
                 .await
             {
@@ -1302,7 +1408,7 @@ impl Antigravity {
         {
             return Some(CliLoginPrecheck::Proceed);
         }
-        match native_cli_login_status(session.config).await {
+        match native_cli_login_status(session.config, session.wake_policy).await {
             CliLoginStatus::Authenticated { email: Some(email) } => {
                 let (updated, matched) = self
                     .observe_quota_identity(
@@ -1413,6 +1519,7 @@ impl Antigravity {
                     opts.force_tier_refresh,
                     false,
                     false,
+                    session.wake_policy,
                 )
                 .await
             {
@@ -1574,6 +1681,7 @@ impl Antigravity {
                 secondary_force_tier,
                 false,
                 false,
+                session.wake_policy,
             )
             .await
         {
@@ -1821,9 +1929,10 @@ impl Antigravity {
         force_tier_refresh: bool,
         defer_cli_post_enrich: bool,
         email_verified_now: bool,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> QuotaChannelOutcome {
         match channel {
-            QuotaChannel::Cli => match native_cli_usage(config).await {
+            QuotaChannel::Cli => match native_cli_usage(config, wake_policy).await {
                 Ok((doc, stderr_email)) => map_quota_snapshot_outcome(
                     self.apply_cli_usage_snapshot(
                         config,
@@ -1842,7 +1951,11 @@ impl Antigravity {
                 ),
                 Err(err) => map_quota_channel_error(err, expected_scope, expected_signed_out, true),
             },
-            QuotaChannel::Tui => match self.quota_tui.read(config, expected_scope).await {
+            QuotaChannel::Tui => match self
+                .quota_tui
+                .read(config, expected_scope, wake_policy)
+                .await
+            {
                 Ok(raw) => map_quota_snapshot_outcome(
                     self.apply_tui_usage_snapshot(
                         config,
@@ -1959,9 +2072,16 @@ impl Antigravity {
         // - 首次缺等级或显式要求刷新等级（如「重新读取」/等级冲突核实后）时同步补齐一次；
         // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
         if renewed.tier().is_none() || force_tier_refresh {
+            let tier_wake_policy = if force_tier_refresh {
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserManualRefresh,
+                )
+            } else {
+                crate::wsl_gateway::WakePolicy::RequireRunning
+            };
             if try_claim_tier_probe_slot(tier_probe, &expected, force_tier_refresh)
                 && let Some((acp_email, acp_tier)) =
-                    probe_quota_tier_acp_logged(config, instance).await
+                    probe_quota_tier_acp_logged(config, instance, tier_wake_policy).await
             {
                 let email_compatible = renewed.email.is_none()
                     || acp_email
@@ -2168,6 +2288,7 @@ impl Antigravity {
 /// 先经只读 `session/list` 确认已登录，避免未登录时阻塞交互式 OAuth，且不创建任何临时会话或轨迹文件。
 async fn probe_quota_tier_acp(
     config: &EnvConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
     crate::instances::validate_instance_env_config(config)?;
     let home_cwd = if config.is_local() {
@@ -2178,7 +2299,7 @@ async fn probe_quota_tier_acp(
         String::new()
     };
     let (client, _channels) =
-        super::acp::AcpClient::spawn_helper(config, &home_cwd, "~", None, false, None).await?;
+        super::acp::AcpClient::spawn_helper(config, &home_cwd, "~", wake_policy).await?;
     let outcome = tokio::time::timeout(TIER_PROBE_TIMEOUT, async {
         let _init = client.initialize().await?;
         let _sessions = client.session_list().await?;
@@ -2261,8 +2382,9 @@ fn try_claim_tier_probe_slot(
 async fn probe_quota_tier_acp_logged(
     config: &EnvConfig,
     instance: &str,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Option<(Option<String>, String)> {
-    match probe_quota_tier_acp(config).await {
+    match probe_quota_tier_acp(config, wake_policy).await {
         Ok((acp_email, Some(acp_tier))) => Some((acp_email, acp_tier)),
         Ok((_, None)) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -2307,6 +2429,7 @@ struct IsolatedCliSpec<'a> {
     max_stderr: usize,
     respect_wsl_backoff: bool,
     home_mode: CliHomeMode,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 }
 
 struct IsolatedCliOutput {
@@ -2347,6 +2470,11 @@ async fn run_graceful_isolated_cli(
             ),
         ));
     }
+    if !config.is_local() {
+        crate::wsl_gateway::check_wsl_wake(&config.distribution, spec.wake_policy)
+            .await
+            .map_err(|stopped| IsolatedCliError::Build(anyhow::anyhow!("{stopped}")))?;
+    }
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
     let (mut cmd, wsl_token) =
@@ -2356,7 +2484,7 @@ async fn run_graceful_isolated_cli(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(config.is_local())
         .spawn()
         .map_err(IsolatedCliError::Spawn)?;
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
@@ -2416,7 +2544,10 @@ async fn run_graceful_isolated_cli(
     })
 }
 
-pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
+pub(super) async fn probe_models_cli(
+    config: &EnvConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Option<Value> {
     let output = run_graceful_isolated_cli(
         config,
         IsolatedCliSpec {
@@ -2427,6 +2558,7 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
             respect_wsl_backoff: true,
             // OPT-014（用户确认）：只读 `agy models` 复用无 MCP 隔离 HOME，跳过用户全局 MCP 启动。
             home_mode: CliHomeMode::IsolatedNoMcp,
+            wake_policy,
         },
     )
     .await
@@ -2725,6 +2857,7 @@ struct QuotaProbeSession<'a> {
     tui_email_verified: bool,
     failure: Value,
     retain_on_error: bool,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 }
 
 /// AGY-019：判断真 `cli_incomplete` 是否允许触发 ConPTY TUI 兜底：
@@ -3344,7 +3477,10 @@ fn cli_usage_json_error_detail(doc: &Value) -> Option<String> {
 
 /// 经目标实例官方无窗口 `agy usage --json` 获取账户额度（1.5.22+ 稳态主通道及 TUI 失败兜底共用）。
 /// 用户要求（2026-12-05）：不再回退到 `agy -p "/usage"`，低版本不认识该子命令时以 `CliUsageUnsupportedError` 明确标识。
-async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
+async fn native_cli_usage(
+    config: &EnvConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> anyhow::Result<(Value, Option<String>)> {
     let output = match run_graceful_isolated_cli(
         config,
         IsolatedCliSpec {
@@ -3355,6 +3491,7 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
             respect_wsl_backoff: true,
             // OPT-014（用户要求）：`agy usage --json` 走无 MCP 隔离 HOME，彻底避免 60s 稳态轮询反复拉起用户 MCP。
             home_mode: CliHomeMode::IsolatedNoMcp,
+            wake_policy,
         },
     )
     .await
@@ -3501,7 +3638,10 @@ pub(super) fn parse_cli_login_status(
 
 /// 通过官方无窗口 `agy login --status`（1.5.28+）查询登录态与官方邮箱，耗时约 1.2s，
 /// 不受未完成首次引导（`onboardingComplete: false`）阻挡且无需启动后台 TUI。
-async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
+async fn native_cli_login_status(
+    config: &EnvConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> CliLoginStatus {
     let output = match run_graceful_isolated_cli(
         config,
         IsolatedCliSpec {
@@ -3512,6 +3652,7 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
             respect_wsl_backoff: true,
             // OPT-014（用户确认）：只读 `agy login --status` 复用无 MCP 隔离 HOME。
             home_mode: CliHomeMode::IsolatedNoMcp,
+            wake_policy,
         },
     )
     .await
@@ -3557,6 +3698,9 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
             respect_wsl_backoff: false,
             // OPT-014（用户确认）：`agy logout` 变更正式账号状态，必须继续使用用户真实 HOME。
             home_mode: CliHomeMode::UserHome,
+            wake_policy: crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserConfigSave,
+            ),
         },
     )
     .await
@@ -4917,108 +5061,18 @@ fn estimate_step_cost_usd(
     total.is_finite().then_some(total)
 }
 
+#[cfg(test)]
 fn build_native_wsl_time_zone_command(config: &EnvConfig) -> tokio::process::Command {
-    // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置与 kill_on_drop 清理保护。
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "exec \"$@\"",
-            "--",
-            "sh",
-            "-c",
-            TIMEZONE_PROBE,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    command
+    // OPT-046（1-c3）：统一经去垫片 `resolve_wsl_executable()` 与受管 `kill_on_drop(false)` 构造。
+    crate::preferences::build_wsl_time_zone_command(&config.distribution, &config.user)
 }
-
-static WSL_TIMEZONE_PROBE_SCRIPT: crate::wsl_python::CachedScript =
-    crate::wsl_python::CachedScript::new(
-        "wsl_timezone_probe.py",
-        r#"import os, sys, time
-tz = os.environ.get("TZ", "")
-dt = time.strftime("%Y-%m-%d %H:%M:%S %Z %z")
-try:
-    lt = os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else ""
-except Exception:
-    lt = ""
-sys.stdout.write(f"__ELVES_TZ__{tz}\n__ELVES_DATE__{dt}\n__ELVES_LOCALTIME__{lt}")
-"#,
-    );
 
 async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if config.is_local() || !cfg!(windows) {
         return None;
     }
-    if super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some() {
-        return None;
-    }
-    // 优先通过常驻 `WslPythonWorker` 守护池（登录 Shell 环境）秒级读取时区，缺失 python3 时平滑回退 sh/date 单次探测。
-    let output =
-        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-            distribution: &config.distribution,
-            user: &config.user,
-            cd: Some("~"),
-            login_shell: true,
-            script: &WSL_TIMEZONE_PROBE_SCRIPT,
-            script_args: &[],
-            stdin_bytes: &[],
-            timeout: TIMEZONE_PROBE_TIMEOUT,
-            max_stdout_bytes: MAX_TIMEZONE_PROBE_BYTES,
-            max_stderr_bytes: 4 * 1024,
-            logger: None,
-        })
-        .await
-        {
-            Ok(out) if out.status.success() => out,
-            _ => {
-                let mut command = build_native_wsl_time_zone_command(config);
-                let child = command.spawn().ok()?;
-                crate::wsl_python::run_child_with_stdin(
-                    child,
-                    Vec::new(),
-                    TIMEZONE_PROBE_TIMEOUT,
-                    MAX_TIMEZONE_PROBE_BYTES,
-                    4 * 1024,
-                )
-                .await
-                .ok()?
-            }
-        };
-    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
-    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
-    let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
-    if wsl_err.is_some()
-        || (!output.status.success()
-            && (super::wsl_lifecycle::is_wsl_service_resource_error(
-                &stdout_text,
-                output.status.code(),
-            ) || super::wsl_lifecycle::is_wsl_service_resource_error(
-                &stderr_text,
-                output.status.code(),
-            )))
-    {
-        let detail = wsl_err.unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
-        super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, detail);
-        return None;
-    }
-    super::wsl_lifecycle::record_wsl_success(&config.distribution);
-    if !output.status.success() || output.stdout.len() > MAX_TIMEZONE_PROBE_BYTES {
-        return None;
-    }
-    crate::account_profile::time_zone_from_probe(&stdout_text)
+    // 复用 OPT-046 决策 1A 跨后端共享的 15 分钟 WSL 时区内存缓存（RequireRunning 零唤醒）。
+    crate::preferences::wsl_time_zone_cached(&config.distribution, &config.user).await
 }
 
 #[cfg(test)]
@@ -5029,14 +5083,17 @@ mod timezone_probe_command_tests {
     use super::*;
 
     #[test]
-    fn native_wsl_time_zone_command_uses_login_shell_and_kill_on_drop() {
+    fn native_wsl_time_zone_command_uses_resolved_wsl_and_login_shell() {
         let config = EnvConfig {
             distribution: "wsl-cc-us".into(),
             user: "junes".into(),
             executable: "/home/junes/.local/bin/agy".into(),
         };
         let cmd = build_native_wsl_time_zone_command(&config);
-        assert_eq!(cmd.as_std().get_program(), "wsl.exe");
+        assert_eq!(
+            cmd.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
@@ -5060,6 +5117,6 @@ mod timezone_probe_command_tests {
             ]
         );
         assert_eq!(args[12], "-c");
-        assert_eq!(args[13], TIMEZONE_PROBE);
+        assert_eq!(args[13], crate::preferences::WSL_TIMEZONE_PROBE_SCRIPT_SH);
     }
 }

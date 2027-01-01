@@ -307,16 +307,32 @@ impl PathAccessPolicy {
         Self::build_remote_from_controller(&state.controller, None, None).await
     }
 
-    async fn build_remote_from_controller(
+    pub(super) async fn build_remote_from_controller(
         controller: &Arc<crate::HarnessController>,
         context: Option<&Value>,
         workspace_root: Option<PathBuf>,
     ) -> Self {
+        fn canonicalize_without_waking_stopped_wsl(raw: &Path) -> Option<PathBuf> {
+            // OPT-046：构建远程信任策略时严禁通过 9P std::fs::canonicalize 群发唤醒宿主机任意已停止 WSL。
+            if crate::wsl_gateway::guard_wsl_unc_path_sync(
+                raw,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            std::fs::canonicalize(raw).ok()
+        }
+
         let registered_projects = controller.registered_local_project_roots().await;
         let context_roots = match context {
-            Some(ctx) => crate::preferences::harness_file_roots(ctx)
-                .await
-                .unwrap_or_default(),
+            Some(ctx) => crate::preferences::harness_file_roots_with_policy(
+                ctx,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .unwrap_or_default(),
             None => Vec::new(),
         };
         let (all_known_roots, raw_engine_homes, raw_user_homes) =
@@ -353,13 +369,13 @@ impl PathAccessPolicy {
 
             let mut trusted_roots = Vec::new();
             for raw in raw_trusted {
-                if let Ok(canon) = std::fs::canonicalize(&raw) {
+                if let Some(canon) = canonicalize_without_waking_stopped_wsl(&raw) {
                     push_unique_root(&mut trusted_roots, canon);
                 }
             }
             let mut skill_scan_bases = Vec::new();
             for raw in raw_skill_bases {
-                if let Ok(canon) = std::fs::canonicalize(&raw)
+                if let Some(canon) = canonicalize_without_waking_stopped_wsl(&raw)
                     && !skill_scan_bases.contains(&canon)
                 {
                     skill_scan_bases.push(canon);
@@ -376,34 +392,34 @@ impl PathAccessPolicy {
             }
             for dir in candidate_state_dirs {
                 let staged = dir.join("desktop-input-files");
-                if let Ok(canon_staged) = std::fs::canonicalize(&staged) {
+                if let Some(canon_staged) = canonicalize_without_waking_stopped_wsl(&staged) {
                     push_unique_root(&mut staged_roots, canon_staged);
                 }
-                if let Ok(canon_state) = std::fs::canonicalize(&dir) {
+                if let Some(canon_state) = canonicalize_without_waking_stopped_wsl(&dir) {
                     push_unique_root(&mut state_dirs, canon_state);
                 } else if dir.is_absolute() {
                     push_unique_root(&mut state_dirs, dir);
                 }
             }
 
-            let mut engine_homes = Vec::new();
-            for raw in raw_engine_homes.into_iter().chain(extra_engine_homes) {
-                if let Ok(canon) = std::fs::canonicalize(&raw) {
-                    push_unique_root(&mut engine_homes, canon);
+            fn collect_guarded_roots(
+                raws: impl IntoIterator<Item = PathBuf>,
+            ) -> Vec<NormalizedRoot> {
+                let mut out = Vec::new();
+                for raw in raws {
+                    if let Some(canon) = canonicalize_without_waking_stopped_wsl(&raw) {
+                        push_unique_root(&mut out, canon);
+                    }
+                    if raw.is_absolute() {
+                        push_unique_root(&mut out, raw);
+                    }
                 }
-                if raw.is_absolute() {
-                    push_unique_root(&mut engine_homes, raw);
-                }
+                out
             }
-            let mut user_homes = Vec::new();
-            for raw in raw_user_homes {
-                if let Ok(canon) = std::fs::canonicalize(&raw) {
-                    push_unique_root(&mut user_homes, canon);
-                }
-                if raw.is_absolute() {
-                    push_unique_root(&mut user_homes, raw);
-                }
-            }
+
+            let engine_homes =
+                collect_guarded_roots(raw_engine_homes.into_iter().chain(extra_engine_homes));
+            let user_homes = collect_guarded_roots(raw_user_homes);
 
             let mut scope = RemoteTrustScope {
                 trusted_roots,

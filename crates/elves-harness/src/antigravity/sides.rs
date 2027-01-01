@@ -1913,7 +1913,14 @@ impl Antigravity {
                 // 既避免同步阻塞 Tokio 工作线程，也防止 WSL 非默认用户目录因 UNC 权限误报 409。
                 let root = self.resolve_gemini_root(&c.config).await;
                 let detected = self
-                    .probe_session_app_data_dir(&c.config, root, &c.native_id)
+                    .probe_session_app_data_dir_with_policy(
+                        &c.config,
+                        root,
+                        &c.native_id,
+                        crate::wsl_gateway::WakePolicy::AllowWake(
+                            crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                        ),
+                    )
                     .await
                     .map_err(|err| error(503, format!("无法核对原生侧边会话本地数据：{err:#}")))?;
                 if detected.is_none() {
@@ -2551,6 +2558,10 @@ impl Antigravity {
                         std::slice::from_ref(&latest.native_id),
                     )
                     .is_empty()
+            {
+                continue;
+            }
+            if !latest.config.is_local() && !self.is_wsl_running(&latest.config.distribution).await
             {
                 continue;
             }

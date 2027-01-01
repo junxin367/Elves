@@ -562,6 +562,9 @@ impl SharedSettings {
                 super::conversation_naming::ensure_naming_instance_supported(
                     &authorization.controller,
                     &effective_instance,
+                    crate::wsl_gateway::WakePolicy::AllowWake(
+                        crate::wsl_gateway::WakeReason::UserConfigSave,
+                    ),
                 )
                 .await?;
                 verified_naming_claude = Some(effective_instance);

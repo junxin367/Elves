@@ -493,7 +493,7 @@ fn update_command(config: &EnvConfig) -> anyhow::Result<tokio::process::Command>
         )
     } else {
         anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+        let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -562,7 +562,15 @@ pub(crate) async fn run_manual_update(
         instance_id: &instance_id,
         finished: false,
     };
-    let (outcome, raw_output) = match run_update_inner(config, Some(authorization)).await {
+    let (outcome, raw_output) = match run_update_inner(
+        config,
+        Some(authorization),
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserManualRefresh,
+        ),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(UpdateInnerError::Unauthorized(api_err)) => {
             // 鉴权/只读拒绝不属于升级命令失败，不累加退避失败次数，交由 UpdatingGuard 复位 updating。
@@ -601,7 +609,7 @@ enum UpdateInnerError {
 }
 
 async fn run_update(config: &EnvConfig) -> UpdateOutcome {
-    match run_update_inner(config, None).await {
+    match run_update_inner(config, None, crate::wsl_gateway::WakePolicy::RequireRunning).await {
         Ok((outcome, _)) => outcome,
         Err(UpdateInnerError::Failed(error)) => UpdateOutcome::Failed(format!("{error:#}")),
         Err(UpdateInnerError::Unauthorized(err)) => UpdateOutcome::Failed(err.message),
@@ -611,13 +619,27 @@ async fn run_update(config: &EnvConfig) -> UpdateOutcome {
 async fn run_update_inner(
     config: &EnvConfig,
     authorization: Option<&crate::HarnessAuthorization>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<(UpdateOutcome, String), UpdateInnerError> {
+    if !config.is_local() {
+        crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy)
+            .await
+            .map_err(|stopped| UpdateInnerError::Failed(anyhow::anyhow!("{stopped}")))?;
+    }
     let mut command = update_command(config).map_err(UpdateInnerError::Failed)?;
+    let wsl_supervision = (!config.is_local()).then(|| {
+        let token = crate::wsl_gateway::next_wsl_token();
+        crate::wsl_gateway::inject_wsl_token_env(&mut command, &token);
+        (
+            crate::wsl_gateway::WslTarget::new(&config.distribution, Some(&config.user)),
+            token,
+        )
+    });
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(config.is_local());
     let mut child = if let Some(auth) = authorization {
         let permit = auth
             .prepare_dispatch()
@@ -641,11 +663,25 @@ async fn run_update_inner(
     };
     use crate::instance_settings::runtime::{
         ChildOutputError, ChildOutputOutcome, collect_child_output_with_timeout,
+        collect_supervised_child_output_with_timeout,
     };
 
-    match collect_child_output_with_timeout(&mut child, "agy update", UPDATE_TIMEOUT, OUTPUT_LIMIT)
+    let collected = if let Some((target, token)) = wsl_supervision {
+        let supervised =
+            crate::wsl_gateway::SupervisedWslChild::from_spawned(child, Some(target), token);
+        collect_supervised_child_output_with_timeout(
+            supervised,
+            "agy update",
+            UPDATE_TIMEOUT,
+            OUTPUT_LIMIT,
+        )
         .await
-    {
+    } else {
+        collect_child_output_with_timeout(&mut child, "agy update", UPDATE_TIMEOUT, OUTPUT_LIMIT)
+            .await
+    };
+
+    match collected {
         Ok(ChildOutputOutcome::Completed { success, output }) => {
             let outcome = classify_update_output(&output, success);
             Ok((outcome, output))
@@ -1074,6 +1110,10 @@ mod tests {
         );
         if cfg!(windows) {
             let wsl = update_command(&wsl_config("cmd-shape-test")).unwrap();
+            assert_eq!(
+                wsl.as_std().get_program(),
+                crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+            );
             let args: Vec<_> = wsl
                 .as_std()
                 .get_args()

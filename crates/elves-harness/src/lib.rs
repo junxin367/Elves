@@ -15,7 +15,8 @@ pub(crate) use http_api::{
     replace_queue_inline_image_sources, request_host, resolve_eligible_media_path, scoped_router,
     strong_etag, validate_delete_thread_payload, validate_input_images,
     validate_merged_input_images, validate_queue_insert_anchor_payload, validate_send_mode_payload,
-    workspace_context, workspace_file_context, workspace_identity, zrok_target,
+    workspace_context_with_policy, workspace_file_context, workspace_file_context_with_policy,
+    workspace_identity, zrok_target,
 };
 pub use http_api::{access_addresses, web_router};
 #[cfg(test)]
@@ -156,6 +157,7 @@ pub mod managed_hooks;
 mod service;
 mod video;
 mod workspace;
+pub(crate) mod wsl_gateway;
 mod wsl_python;
 mod wsl_worker;
 mod zrok_tunnel;
@@ -1441,6 +1443,12 @@ impl HarnessRuntime {
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(());
         let _ = self.task.await;
+        // OPT-046：关停收尾限时排空全局常驻 WSL Python Worker，避免残余桥接进程孤儿。
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::wsl_worker::shutdown_all_workers(),
+        )
+        .await;
     }
 }
 
@@ -1632,6 +1640,12 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
             json!({"error":format!("{error:#}")}),
         );
     }
+    // OPT-046：受控关停收尾限时 3s 优雅排空常驻 WSL Worker，防止退出后残留 wslhost.exe / Relay 孤儿。
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::wsl_worker::shutdown_all_workers(),
+    )
+    .await;
     // 退出前写出未满一分钟的执行汇总，最后一段时间的读取次数不丢。
     execution::flush_summary(true);
     controller.tunnel.mark_shutdown_complete();

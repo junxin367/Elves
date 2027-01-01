@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn catalog_key(config: &WslConfig, cwd: &str) -> String {
+pub(crate) fn catalog_key(config: &WslConfig, cwd: &str) -> String {
     // Skill 与模型不同：项目技能依赖工作目录，不能只按实例缓存或混用 Windows/其他 WSL 的目录。
     json!([config.instance_id(), cwd]).to_string()
 }
@@ -86,7 +86,30 @@ impl Claude {
             return Ok(data.clone());
         }
         let instance = config.instance_id();
-        let process = self.catalog_process(config, cwd).await?;
+        // OPT-046（MUST-1 / R2-MUST-3）：Stopped WSL 下 `/api/read/skills` 命中有效内存缓存时返回缓存 + wslStopped=true；
+        // 无任何有效缓存时返回 503（由前端 LP-0210 优雅提示并保留内置命令），严禁返 ok:true,data:[] 毒化前端 1h/7d 缓存。
+        if !config.is_local()
+            && self
+                .check_wsl_wake(&config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
+            if let Some((_, cached)) = self.skill_metadata.lock().await.get(&key) {
+                let mut payload = cached.clone();
+                payload["wslStopped"] = json!(true);
+                return Ok(payload);
+            }
+            return Err(error(
+                503,
+                format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒以探测技能目录",
+                    config.distribution
+                ),
+            ));
+        }
+        let process = self
+            .catalog_process(config, cwd, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await?;
         // 仅刷新独立目录探测进程，不向正在执行的共享 CLI 发送 /reload-skills 或其他命令。
         let response = process
             .control(json!({"subtype":"reload_skills"}), None)

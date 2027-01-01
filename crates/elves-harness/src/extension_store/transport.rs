@@ -9,6 +9,78 @@ use crate::{ApiError, HarnessAuthorization, preferences, wsl_python};
 
 pub(crate) const WSL_MAX_STDERR_BYTES: usize = 8 * 1024;
 
+/// OPT-046（R2-MUST-1）：扩展矩阵读取的按目标实例精准唤醒范围，
+/// 保证仅勾选本机或某个指定 WSL 实例时绝不连带唤醒其他无关的 `Stopped` WSL 发行版。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ExtensionWakeScope {
+    /// 全部 WSL 分组严格 `RequireRunning` 零唤醒（常规首屏只读、写后回读、未显式指定目标的批量操作）。
+    #[default]
+    RequireRunningAll,
+    /// 仅当某 WSL 分组内存在集合中的目标 `instance_id` 时走 `AllowWake(UserConfigSave)`，其余分组严格 `RequireRunning`。
+    OnlyTargets(HashSet<String>),
+    /// 显式全局强制刷新（`action: "read", force: true`）允许唤醒全部目标实例。
+    AllowWakeAll(crate::wsl_gateway::WakeReason),
+}
+
+impl ExtensionWakeScope {
+    pub(crate) fn for_targets(ids: impl IntoIterator<Item = String>) -> Self {
+        let set: HashSet<String> = ids
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if set.is_empty() {
+            Self::RequireRunningAll
+        } else {
+            Self::OnlyTargets(set)
+        }
+    }
+
+    pub(crate) fn for_read(force: bool) -> Self {
+        if force {
+            Self::AllowWakeAll(crate::wsl_gateway::WakeReason::UserConfigSave)
+        } else {
+            Self::RequireRunningAll
+        }
+    }
+
+    pub(crate) fn for_upsert(mode: &str, requested_instances: Option<&[String]>) -> Self {
+        match (mode, requested_instances) {
+            ("create", Some(ids)) => Self::for_targets(ids.iter().cloned()),
+            _ => Self::RequireRunningAll,
+        }
+    }
+
+    pub(crate) fn for_import_items(items: &[Value]) -> Self {
+        Self::for_targets(items.iter().filter_map(|item| {
+            item["sourceInstanceId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }))
+    }
+
+    pub(crate) fn policy_for_group<'a>(
+        &self,
+        instance_ids: impl IntoIterator<Item = &'a str>,
+    ) -> crate::wsl_gateway::WakePolicy {
+        match self {
+            Self::RequireRunningAll => crate::wsl_gateway::WakePolicy::RequireRunning,
+            Self::AllowWakeAll(reason) => crate::wsl_gateway::WakePolicy::AllowWake(*reason),
+            Self::OnlyTargets(targets) => {
+                if instance_ids.into_iter().any(|id| targets.contains(id)) {
+                    crate::wsl_gateway::WakePolicy::AllowWake(
+                        crate::wsl_gateway::WakeReason::UserConfigSave,
+                    )
+                } else {
+                    crate::wsl_gateway::WakePolicy::RequireRunning
+                }
+            }
+        }
+    }
+}
+
 /// 单实例写入完成后的回执（含最新修订号及顺带产出的该实例完整快照，
 /// 供 `toggle` / `toggleBatch` / `sync` 在读缓存命中时原地增量更新，避免重扫全部 WSL 实例）。
 pub(crate) struct WrittenInstanceSnapshot<S> {
@@ -280,6 +352,8 @@ pub(crate) struct WslBatchReadSpec<'a> {
     pub response_subject: &'a str,
     /// `ok != true` 且未带 `message` 时的默认报错文案。
     pub default_fail_message: &'a str,
+    /// OPT-046（1-c2）：跨 WSL 边界批量只读查询唤醒策略（设置矩阵首屏被动列举必须传 `RequireRunning`）。
+    pub wake_policy: crate::wsl_gateway::WakePolicy,
 }
 
 /// 在同一 WSL `(distribution, user)` 内执行单次 Python 批量只读查询（MCP 与 Skills 共用）：
@@ -293,19 +367,22 @@ pub(crate) async fn run_wsl_batch_read(
         return Err(ExtensionError::new(400, "WSL 实例环境信息无效"));
     }
     let req_bytes = serde_json::to_vec(spec.req).unwrap_or_default();
-    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
-        distribution,
-        user: spec.user,
-        cd: None,
-        login_shell: false,
-        script: spec.script,
-        script_args: &[],
-        stdin_bytes: &req_bytes,
-        timeout: spec.timeout,
-        max_stdout_bytes: spec.max_stdout_bytes,
-        max_stderr_bytes: WSL_MAX_STDERR_BYTES,
-        logger: None,
-    })
+    let output = crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user: spec.user,
+            cd: None,
+            login_shell: false,
+            script: spec.script,
+            script_args: &[],
+            stdin_bytes: &req_bytes,
+            timeout: spec.timeout,
+            max_stdout_bytes: spec.max_stdout_bytes,
+            max_stderr_bytes: WSL_MAX_STDERR_BYTES,
+            logger: None,
+        },
+        spec.wake_policy,
+    )
     .await
     .map_err(|err| match err {
         wsl_python::RunError::Timeout(_) => ExtensionError::new(
@@ -322,6 +399,10 @@ pub(crate) async fn run_wsl_batch_read(
                 ),
             )
         }
+        err if err.is_wsl_stopped() => ExtensionError::new(
+            503,
+            format!("WSL 发行版 {distribution} 当前已停止，已跳过自动唤醒（离线状态）"),
+        ),
         wsl_python::RunError::Io(_) => ExtensionError::new(
             503,
             format!("无法读取 WSL 发行版 {distribution} {}", spec.read_subject),
@@ -475,7 +556,7 @@ pub(crate) async fn run_wsl_guarded_json_write(
         };
         WslWriteError::OutcomeUnknown(msg)
     };
-    let output = match crate::wsl_worker::run_pooled_script_guarded(
+    let output = match crate::wsl_worker::run_pooled_script_guarded_with_policy(
         &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
@@ -490,6 +571,7 @@ pub(crate) async fn run_wsl_guarded_json_write(
             logger: None,
         },
         authorization,
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave),
     )
     .await
     {
@@ -536,4 +618,42 @@ pub(crate) fn map_permissions_save_error(
         return PermissionsSaveError::Api(api_err.clone());
     }
     PermissionsSaveError::Other(err)
+}
+
+#[cfg(test)]
+mod opt046_tests {
+    use super::*;
+
+    static DUMMY_SCRIPT: wsl_python::CachedScript =
+        wsl_python::CachedScript::new("opt046_dummy.py", "print('{}')\n");
+
+    #[tokio::test]
+    async fn opt046_1c2_run_wsl_batch_read_blocks_stopped_wsl_without_wake() {
+        let distro = "opt046-1c2-ext-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let before = crate::wsl_gateway::metrics_snapshot();
+        let req = json!({ "op": "readBatch", "targets": [] });
+        let err = run_wsl_batch_read(&WslBatchReadSpec {
+            distribution: distro,
+            user: "elves-test",
+            script: &DUMMY_SCRIPT,
+            req: &req,
+            timeout: Duration::from_secs(5),
+            max_stdout_bytes: 64 * 1024,
+            read_subject: "配置",
+            access_target: "配置目录",
+            stdout_limit_subject: "配置",
+            response_subject: "配置",
+            default_fail_message: "失败",
+            wake_policy: crate::wsl_gateway::WakePolicy::RequireRunning,
+        })
+        .await
+        .expect_err("RequireRunning 遇到 Stopped WSL 必须零唤醒返回离线错误");
+        let api = err.into_api_error();
+        assert_eq!(api.status_code(), 503);
+        assert!(api.message.contains("已停止"));
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert!(after.blocked_stopped_count > before.blocked_stopped_count);
+    }
 }

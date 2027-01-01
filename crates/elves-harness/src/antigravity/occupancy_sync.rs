@@ -1632,13 +1632,14 @@ impl Antigravity {
     }
 
     /// 检测已有原生会话实际归属的 Antigravity 数据目录（`antigravity` / `antigravity-cli` / `antigravity-ide`），
-    /// 优先通过 `spawn_blocking` 读取本机或 WSL UNC 目录；WSL 非默认 Linux 用户（如 `0700` 目录）导致 UNC 无权穿透时，
-    /// 回退通过无窗口常驻 WSL Python Worker 以目标用户身份核实，并在环境故障时保留底层错误供写操作区分 503 与 409。
-    pub(super) async fn probe_session_app_data_dir(
+    /// 按调用方 `wake_policy` 同步门控 9P `gemini_root` 与回退 WSL Python Worker：
+    /// 用户主动启动会话宿主传 `AllowWake(UserSendOrCreate)`，后台被动发现传 `RequireRunning`。
+    pub(super) async fn probe_session_app_data_dir_with_policy(
         &self,
         config: &EnvConfig,
         root: Option<PathBuf>,
         native_id: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Option<&'static str>> {
         if !local_store::valid_native_id(native_id) {
             return Ok(None);
@@ -1646,6 +1647,15 @@ impl Antigravity {
         let has_test_root = self.test_gemini_root.lock().unwrap().is_some();
 
         if let Some(gemini_root) = root {
+            // OPT-046（R2-MUST-5）：即便单测配置了隔离 test_gemini_root，对非本机 WSL 仍按 wake_policy
+            // 执行 check_wsl_wake 校验，确保破坏性回退 resolve_host_launch_spec 透传策略时测试尺子必红。
+            if !config.is_local() {
+                if has_test_root {
+                    crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy).await?;
+                } else {
+                    crate::wsl_gateway::guard_wsl_unc_path(&gemini_root, wake_policy).await?;
+                }
+            }
             let nid = native_id.to_owned();
             let local_hit = tokio::task::spawn_blocking(move || {
                 local_store::detect_session_app_data_dir(&gemini_root, &nid)
@@ -1658,18 +1668,24 @@ impl Antigravity {
         } else if config.is_local() || has_test_root {
             anyhow::bail!("无法确定本机 Antigravity 数据目录");
         }
-        local_store::detect_wsl_session_app_data_dir(&config.distribution, &config.user, native_id)
-            .await
+        local_store::detect_wsl_session_app_data_dir_with_policy(
+            &config.distribution,
+            &config.user,
+            native_id,
+            wake_policy,
+        )
+        .await
     }
 
-    /// 供 `agy acp --app-data-dir` 与后台发现同步定位轨迹库（探测失败时回退默认目录）。
-    pub(super) async fn resolve_session_app_data_dir(
+    /// 供 `agy acp --app-data-dir` 与后台发现同步定位轨迹库（按调用方 `wake_policy` 控制唤醒语义，探测失败时回退默认目录）。
+    pub(super) async fn resolve_session_app_data_dir_with_policy(
         &self,
         config: &EnvConfig,
         root: Option<PathBuf>,
         native_id: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> Option<&'static str> {
-        self.probe_session_app_data_dir(config, root, native_id)
+        self.probe_session_app_data_dir_with_policy(config, root, native_id, wake_policy)
             .await
             .ok()
             .flatten()

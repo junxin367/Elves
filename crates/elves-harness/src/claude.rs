@@ -240,6 +240,19 @@ pub(crate) struct Conversation {
     /// 随会话头信息持久化于 `harness.db`，重启冷会话常驻 `self.saved` 零唤醒 `TurnSlot`，且不被 `shared_sync` 冲掉。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) staged_batches: Vec<crate::input_files::StagedBatchKey>,
+    /// OPT-046（1-b1 / 1-b5）：标记外部原生 JSONL 可能已有未同步增量（如停机 WSL 离线结算或发现扫描发现更新）；
+    /// 下次在实例 `Running` 时打开历史或激活前按需只读同步并清零，彻底与 `discovered` 解耦。
+    #[serde(default)]
+    external_transcript_dirty: bool,
+    /// OPT-046（1-b5）：上次同步原生 JSONL 时的文件修改时间（毫秒）与字节大小，供钝化会话与冷统计按需比对，避免无变更重读大文件。
+    #[serde(default)]
+    transcript_mtime_ms: u64,
+    #[serde(default)]
+    transcript_size: u64,
+    /// OPT-046（1-b2）：全轮次投影内容摘要（忽略终态 `_process` 代次，0 表示存量未计算），
+    /// 供冷会话 `apply_shared_snapshot` 既零击穿 `TurnSlot`（兼容大输出拆离与共享图片），又 100% 捕获任意前序轮次变更。
+    #[serde(default)]
+    projected_turns_digest: u64,
 }
 
 impl Conversation {
@@ -516,6 +529,61 @@ fn merge_spent_request(spent: &mut BTreeMap<String, Value>, id: &str, incoming: 
 }
 
 impl Conversation {
+    pub(super) fn new_empty(
+        id: String,
+        native_id: String,
+        project_id: Value,
+        cwd: String,
+        linux_cwd: String,
+        config: WslConfig,
+        title: String,
+        shared: bool,
+    ) -> Self {
+        let now = now_ms();
+        Self {
+            backend: claude_backend(),
+            id,
+            native_id,
+            project_id,
+            cwd,
+            linux_cwd,
+            config,
+            title,
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: None,
+            permission_revision: 0,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            resumed: false,
+            turns: Turns::default(),
+            last_turn_status: String::new(),
+            shared,
+            native_status: Value::Null,
+            token_usage: Value::Null,
+            native_control: Value::Null,
+            native_clients: BTreeMap::new(),
+            queued_messages: vec![],
+            remote_queue: RemoteQueue::default(),
+            live_preview: None,
+            compaction_anchor: None,
+            discovered: false,
+            native_title: String::new(),
+            native_history_head: String::new(),
+            spent_requests: BTreeMap::new(),
+            compaction_model_restore: None,
+            staged_batches: Vec::new(),
+            last_turn_outcome: Value::Null,
+            external_transcript_dirty: false,
+            transcript_mtime_ms: 0,
+            transcript_size: 0,
+            projected_turns_digest: 0,
+        }
+    }
+
     fn apply_native_settings(&mut self, settings: &Value) {
         if !settings.is_object() {
             return;
@@ -925,9 +993,66 @@ struct Channel {
     pending: Mutex<HashMap<String, oneshot::Sender<anyhow::Result<Value>>>>,
 }
 
+/// 单个 `Process` 的写端主动关闭信号与读泵自然 EOF 通知句柄，按 `Channel::generation` 登记在 `Claude::process_lifecycles` 中，
+/// 使 `Process` 与 `Channel` 结构体字段保持向后兼容，同时支持钝化与停机时的无损尾帧排空。
+pub(super) struct ProcessLifecycleHandle {
+    writer_close_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    reader_done: Arc<tokio::sync::Notify>,
+    reader_finished: Arc<AtomicBool>,
+}
+
+impl ProcessLifecycleHandle {
+    pub(super) fn new(
+        writer_close_tx: oneshot::Sender<()>,
+        reader_done: Arc<tokio::sync::Notify>,
+        reader_finished: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            writer_close_tx: std::sync::Mutex::new(Some(writer_close_tx)),
+            reader_done,
+            reader_finished,
+        }
+    }
+
+    pub(super) fn is_writer_open(&self) -> bool {
+        self.writer_close_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(super) fn close_writer(&self) {
+        if let Some(tx) = self
+            .writer_close_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(super) async fn wait_reader_eof(&self, timeout: Duration) -> bool {
+        if self.reader_finished.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.reader_done.notified();
+                if self.reader_finished.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
 struct Process {
-    // 不让读取任务持有 Process，最后一个调用者释放后关闭 stdin 并回收自己启动的进程。
-    _child: Mutex<Option<Box<dyn Send>>>,
+    // 不让读取任务持有 Process；托管底层受管句柄（WSL 为 SupervisedWslChild 走 4 阶段优雅退出）。
+    _child: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     writer: mpsc::Sender<WriteFrame>,
     channel: Arc<Channel>,
     initialization: Value,
@@ -940,6 +1065,18 @@ struct Process {
 }
 
 impl Process {
+    pub(super) async fn shutdown_child_guard(&self) {
+        let guard = self._child.lock().await.take();
+        if let Some(guard) = guard {
+            match guard.downcast::<crate::wsl_gateway::SupervisedWslChild>() {
+                Ok(supervised) => {
+                    let _ = supervised.graceful_shutdown().await;
+                }
+                Err(other) => drop(other),
+            }
+        }
+    }
+
     async fn write(
         &self,
         frame: Value,
@@ -1068,6 +1205,7 @@ const SLOW_CONTROL: Duration = Duration::from_secs(1);
 
 /// 回收满足超时且非活跃非本机条件的 Claude 只读辅助进程槽位，并标记其通道失活。
 async fn reclaim_idle_native_reader_slots<T>(
+    service: &Claude,
     slots: Vec<Arc<Mutex<T>>>,
     active_instances: &std::collections::HashSet<String>,
     idle_limit: Duration,
@@ -1089,7 +1227,10 @@ async fn reclaim_idle_native_reader_slots<T>(
             })
             && last_used_at.is_some_and(|at| at.elapsed() >= idle_limit);
         if should_reclaim && let Some(process) = process_slot.take() {
-            process.channel.live.store(false, Ordering::Release);
+            drop(state);
+            service
+                .graceful_shutdown_process(&process, Duration::from_secs(2))
+                .await;
             reclaimed += 1;
         }
     }
@@ -1284,6 +1425,12 @@ pub(super) struct Claude {
     fast_readers: Mutex<HashMap<String, Arc<Mutex<FastReaderState>>>>,
     saved: ClaudeSavedSlot,
     processes: Mutex<HashMap<String, Arc<Process>>>,
+    /// 按 `Channel::generation` 登记的写端关闭信号与读泵 EOF 句柄（叶子锁，绝不跨 `.await` 持有）。
+    process_lifecycles: std::sync::Mutex<HashMap<String, Arc<ProcessLifecycleHandle>>>,
+    /// OPT-046（1-b3/1-b4）：每会话 Virtual Actor 状态与空闲钝化元数据（叶子锁，严禁跨 `.await` 持有）。
+    actor_states: std::sync::Mutex<HashMap<String, reclaim::ClaudeActorEntry>>,
+    /// `release()` 关闭信号：立即唤醒退出 `750ms` 队列循环、30s 钝化巡检与 15m 只读读取器回收循环。
+    shutdown_notify: tokio::sync::Notify,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     // 记录最近一次发现会话同步完成的时刻，合并同一次切换会话并发进入的 thread/history 双重全量 read_history。
     discovered_synced_at: std::sync::Mutex<HashMap<String, Instant>>,
@@ -1355,6 +1502,9 @@ pub(super) struct Claude {
     /// 并叠加 `with_cache_expiry`，既杜绝跨 WSL 全量 JSONL 重读风暴又不冻结提示词缓存倒计时。
     pub(super) cold_metrics_backfill_cache:
         std::sync::Mutex<HashMap<String, (String, u64, String, String, Value)>>,
+    /// OPT-046（1-b5）：记录冷会话 `session_metrics` 最近一次已针对某 `(mtime_ms, size)` 完成只读 JSONL 检查的指纹，
+    /// 防止文件未变时 15s 轮询反复跨 WSL 重读几十 MiB 原生 JSONL。
+    pub(super) cold_metrics_transcript_checked: std::sync::Mutex<HashMap<String, (u64, u64)>>,
 }
 
 // 用户要求缩短操作等待：来自原生快照的内容（正文、状态、用量）可由原生日志重建，不必每次快照都写盘；
@@ -1703,6 +1853,9 @@ impl Claude {
             fast_readers: Mutex::new(HashMap::new()),
             saved: ClaudeSavedSlot::new(saved),
             processes: Mutex::new(HashMap::new()),
+            process_lifecycles: std::sync::Mutex::new(HashMap::new()),
+            actor_states: std::sync::Mutex::new(HashMap::new()),
+            shutdown_notify: tokio::sync::Notify::new(),
             locks: Mutex::new(HashMap::new()),
             discovered_synced_at: std::sync::Mutex::new(HashMap::new()),
             catalog_store,
@@ -1741,6 +1894,7 @@ impl Claude {
             storage_failed: AtomicBool::new(false),
             steering_recheck_interval_ms: AtomicU64::new(1_000),
             cold_metrics_backfill_cache: std::sync::Mutex::new(HashMap::new()),
+            cold_metrics_transcript_checked: std::sync::Mutex::new(HashMap::new()),
         });
         let weak_evict = Arc::downgrade(&service);
         turn_cache.set_eviction_hook(Arc::new(move || {
@@ -1805,31 +1959,73 @@ impl Claude {
             // 用户改为远程服务调度：750ms 只检查已确认空闲的会话，每次最多投递一条，接收流独立运行。
             let mut tick = tokio::time::interval(Duration::from_millis(750));
             loop {
-                tick.tick().await;
-                let Some(service) = service.upgrade() else {
+                let Some(svc) = service.upgrade() else {
                     break;
                 };
-                service.drain_remote_queues().await;
+                if !svc.accepting() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = svc.shutdown_notify.notified() => break,
+                }
+                if !svc.accepting() {
+                    break;
+                }
+                svc.drain_remote_queues().await;
             }
         });
         #[cfg(not(test))]
         {
-            self.spawn_catalog_warmup(&runtime);
-            let service = Arc::downgrade(self);
-            runtime.spawn(async move {
-                loop {
-                    tokio::time::sleep(NATIVE_READER_RECLAIM_INTERVAL).await;
-                    let Some(service) = service.upgrade() else {
-                        break;
-                    };
-                    if !service.accepting() {
-                        break;
+            fn spawn_periodic_reclaim_loop<F, Fut>(
+                this: &Arc<Claude>,
+                runtime: &tokio::runtime::Handle,
+                interval: Duration,
+                tick: F,
+            ) where
+                F: Fn(Arc<Claude>) -> Fut + Send + 'static,
+                Fut: std::future::Future<Output = ()> + Send + 'static,
+            {
+                let service = Arc::downgrade(this);
+                runtime.spawn(async move {
+                    loop {
+                        let Some(svc) = service.upgrade() else {
+                            break;
+                        };
+                        if !svc.accepting() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = svc.shutdown_notify.notified() => break,
+                        }
+                        if !svc.accepting() {
+                            break;
+                        }
+                        tick(svc).await;
                     }
-                    service
-                        .reclaim_idle_native_readers(NATIVE_READER_IDLE_TTL)
+                });
+            }
+
+            self.spawn_catalog_warmup(&runtime);
+            // 2026-12-28 OPT-046 决策 2A：每 30s 巡检 Claude Virtual Actor 空闲钝化（5 分钟热待机 + 单实例上限 8 + 30s 纯读）。
+            spawn_periodic_reclaim_loop(
+                self,
+                &runtime,
+                reclaim::CLAUDE_RECLAIM_TICK_INTERVAL,
+                |svc| async move {
+                    let _ = svc.reclaim_passivation_tick().await;
+                },
+            );
+            spawn_periodic_reclaim_loop(
+                self,
+                &runtime,
+                NATIVE_READER_RECLAIM_INTERVAL,
+                |svc| async move {
+                    svc.reclaim_idle_native_readers(NATIVE_READER_IDLE_TTL)
                         .await;
-                }
-            });
+                },
+            );
         }
     }
 
@@ -1876,7 +2072,12 @@ impl Claude {
                 if !service.accepting() {
                     break;
                 }
-                if !config.is_local() && !service.is_wsl_running(&config).await {
+                if !config.is_local()
+                    && service
+                        .check_wsl_wake(&config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                        .await
+                        .is_err()
+                {
                     continue;
                 }
                 let key = config.instance_id();
@@ -1921,27 +2122,79 @@ impl Claude {
         let mut reclaimed = 0usize;
         let disc_states: Vec<Arc<Mutex<DiscoveryState>>> =
             self.discovery.lock().await.values().cloned().collect();
-        reclaimed +=
-            reclaim_idle_native_reader_slots(disc_states, &active_instances, idle_limit, |state| {
-                (&state.config, state.last_used_at, &mut state.process)
-            })
-            .await;
+        reclaimed += reclaim_idle_native_reader_slots(
+            self,
+            disc_states,
+            &active_instances,
+            idle_limit,
+            |state| (&state.config, state.last_used_at, &mut state.process),
+        )
+        .await;
         let fast_states: Vec<Arc<Mutex<FastReaderState>>> =
             self.fast_readers.lock().await.values().cloned().collect();
-        reclaimed +=
-            reclaim_idle_native_reader_slots(fast_states, &active_instances, idle_limit, |state| {
-                (&state.config, state.last_used_at, &mut state.process)
-            })
-            .await;
+        reclaimed += reclaim_idle_native_reader_slots(
+            self,
+            fast_states,
+            &active_instances,
+            idle_limit,
+            |state| (&state.config, state.last_used_at, &mut state.process),
+        )
+        .await;
         reclaimed
     }
 
-    /// 被动后台 WSL 运行态门禁：检查目标 WSL 发行版当前是否处于 `Running` 状态（命中 5s 共享缓存），
-    /// 绝不为侧栏自动发现或外部占用探测冷启动已停止的 WSL 发行版。
-    /// 调用方不得持有 `discovery_state` 锁进入此方法。
-    pub(super) async fn is_wsl_running(&self, config: &WslConfig) -> bool {
+    fn register_process_lifecycle(&self, generation: String, handle: Arc<ProcessLifecycleHandle>) {
+        self.process_lifecycles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(generation, handle);
+    }
+
+    fn has_open_process_writer(&self, process: &Process) -> bool {
+        self.process_lifecycles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&process.channel.generation)
+            .is_none_or(|handle| handle.is_writer_open())
+    }
+
+    /// 先关闭控制信道写端触发对端尾帧刷出、等读泵自然消费完所有尾帧 EOF（确保 `retired_usage` 不丢），
+    /// 再置 `channel.live = false` 并对底层 `SupervisedWslChild` 执行 4 阶段优雅退出。
+    async fn graceful_shutdown_process(&self, process: &Process, reader_wait: Duration) {
+        let handle = self
+            .process_lifecycles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&process.channel.generation);
+        if let Some(handle) = handle {
+            handle.close_writer();
+            let _ = handle.wait_reader_eof(reader_wait).await;
+        }
+        process.channel.live.store(false, Ordering::Release);
+        process.shutdown_child_guard().await;
+    }
+
+    fn cleanup_process_lifecycle(&self, generation: &str) {
+        let mut map = self
+            .process_lifecycles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(generation)
+            .is_some_and(|handle| handle.is_writer_open())
+        {
+            map.remove(generation);
+        }
+    }
+
+    /// 跨 WSL 边界统一唤醒准入门控（委托 `wsl_gateway`，单测下兼容 `test_running_wsl` 与 mock `discovery_state`）。
+    pub(super) async fn check_wsl_wake(
+        &self,
+        config: &WslConfig,
+        policy: crate::wsl_gateway::WakePolicy,
+    ) -> Result<(), crate::wsl_gateway::WslStoppedError> {
         if config.is_local() {
-            return true;
+            return Ok(());
         }
         #[cfg(test)]
         {
@@ -1951,13 +2204,36 @@ impl Claude {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
-                return crate::preferences::distribution_in_running_list(
+                let is_running = crate::preferences::distribution_in_running_list(
                     &config.distribution,
                     &running,
                 );
+                return match policy {
+                    crate::wsl_gateway::WakePolicy::RequireRunning => {
+                        if is_running {
+                            Ok(())
+                        } else {
+                            crate::wsl_gateway::record_blocked_stopped();
+                            Err(crate::wsl_gateway::WslStoppedError::new(
+                                &config.distribution,
+                            ))
+                        }
+                    }
+                    crate::wsl_gateway::WakePolicy::AllowWake(reason) => {
+                        if reason.refreshes_foreground_activity() {
+                            crate::wsl_gateway::record_foreground_activity(&config.distribution);
+                        }
+                        if !is_running {
+                            crate::wsl_gateway::record_wake();
+                        }
+                        Ok(())
+                    }
+                };
             }
-            // 兼容既有单元测试向 discovery_state 直接注入存活 mock 进程的场景。
-            if let Ok(disc_state) = self.discovery_state(config).await {
+            // 兼容既有单元测试向 discovery_state 直接注入存活 mock 进程的场景（只读查找，不插入空槽位）。
+            if let Ok(key) = serde_json::to_string(config)
+                && let Some(disc_state) = self.discovery.lock().await.get(&key).cloned()
+            {
                 let disc = disc_state.lock().await;
                 if disc.config.as_ref() == Some(config)
                     && disc
@@ -1965,11 +2241,25 @@ impl Claude {
                         .as_ref()
                         .is_some_and(|p| p.channel.live.load(Ordering::Acquire))
                 {
-                    return true;
+                    if let crate::wsl_gateway::WakePolicy::AllowWake(reason) = policy
+                        && reason.refreshes_foreground_activity()
+                    {
+                        crate::wsl_gateway::record_foreground_activity(&config.distribution);
+                    }
+                    return Ok(());
                 }
             }
         }
-        crate::preferences::is_wsl_distribution_running(&config.distribution).await
+        crate::wsl_gateway::check_wsl_wake(&config.distribution, policy).await
+    }
+
+    /// 被动后台 WSL 运行态门禁：检查目标 WSL 发行版当前是否处于 `Running` 状态（命中 `wsl_gateway` 共享缓存），
+    /// 绝不为侧栏自动发现或外部占用探测冷启动已停止的 WSL 发行版。
+    /// 调用方不得持有 `discovery_state` 锁进入此方法。
+    pub(super) async fn is_wsl_running(&self, config: &WslConfig) -> bool {
+        self.check_wsl_wake(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await
+            .is_ok()
     }
 
     pub fn reconnect(self: &Arc<Self>) {
@@ -1984,57 +2274,7 @@ impl Claude {
             let Some(service) = service.upgrade() else {
                 return;
             };
-            let conversations: Vec<_> = service
-                .saved
-                .read_snapshot()
-                .values()
-                .filter(|c| {
-                    c.shared
-                        && !c.deleted
-                        && c.resumed
-                        && (!c.discovered || c.remote_queue.has_pending_steerings())
-                })
-                .cloned()
-                .collect();
-            for conversation in conversations {
-                if !service.accepting() {
-                    break;
-                }
-                let has_pending_steerings = conversation.remote_queue.has_pending_steerings();
-                let lock = crate::keyed_locks::keyed_lock(&service.locks, &conversation.id).await;
-                let _guard = lock.lock().await;
-                if service
-                    .processes
-                    .lock()
-                    .await
-                    .get(&conversation.id)
-                    .is_some_and(|process| process.channel.live.load(Ordering::Acquire))
-                {
-                    if has_pending_steerings {
-                        drop(_guard);
-                        service.spawn_verify_pending_steerings(conversation.id);
-                    }
-                    continue;
-                }
-                if let Ok(process) = service.spawn(&conversation).await {
-                    if !service.accepting() {
-                        continue;
-                    }
-                    service
-                        .processes
-                        .lock()
-                        .await
-                        .insert(conversation.id.clone(), process.clone());
-                    // 连接登记完成后再补齐一次，避免空闲会话的首个快照早于进程登记而丢失。
-                    let _ = process
-                        .control(json!({"subtype":"shared_sync"}), None)
-                        .await;
-                }
-                if has_pending_steerings {
-                    drop(_guard);
-                    service.spawn_verify_pending_steerings(conversation.id);
-                }
-            }
+            service.reconcile_startup_now().await;
         });
     }
 
@@ -2096,15 +2336,30 @@ impl Claude {
 
     pub async fn release(self: &Arc<Self>) -> Value {
         self.set_reconnect_enabled(false);
-        // 退出时先阻止新派发，等已进入的操作完成登记。SDK 宿主在连接断开后自行判断：
-        // 执行中的任务在 WSL 里继续，空闲的会话随即收尾，所以这里没有需要逐个回收的后台任务。
+        // 立即唤醒并退出 750ms 队列调度循环、30s 钝化巡检与 15m 只读读取器回收循环。
+        self.shutdown_notify.notify_waiters();
+        // 退出时先阻止新派发，等已进入的操作完成登记；执行中的 CLI 由独立宿主继续，
+        // 本端必须停掉全部 SdkPeer/SdkReader 与实例级读取器并清空连接表，杜绝残留孤儿。
         let _gate = self.lifecycle_gate.write().await;
-        // 停机前先标记已知读取器失活再清空缓存，避免残留引用被复用到停机后。
+        let mut to_shutdown: Vec<Arc<Process>> = Vec::new();
+        {
+            let mut processes = self.processes.lock().await;
+            for (_, p) in processes.drain() {
+                to_shutdown.push(p);
+            }
+        }
+        {
+            let mut actors = self.actor_states.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in actors.values_mut() {
+                entry.state = reclaim::ClaudeActorState::Passivated;
+                entry.cli_alive = false;
+            }
+        }
         {
             let mut disc = self.discovery.lock().await;
             for state in disc.values() {
                 if let Some(p) = state.lock().await.process.take() {
-                    p.channel.live.store(false, Ordering::Release);
+                    to_shutdown.push(p);
                 }
             }
             disc.clear();
@@ -2113,14 +2368,23 @@ impl Claude {
             let mut fast = self.fast_readers.lock().await;
             for state in fast.values() {
                 if let Some(p) = state.lock().await.process.take() {
-                    p.channel.live.store(false, Ordering::Release);
+                    to_shutdown.push(p);
                 }
             }
             fast.clear();
         }
+        if !to_shutdown.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                futures_util::future::join_all(to_shutdown.into_iter().map(|p| async move {
+                    self.graceful_shutdown_process(&p, Duration::from_secs(2))
+                        .await
+                })),
+            )
+            .await;
+        }
         // 退出前把合并落盘中尚未写出的内容写完；这部分可由原生日志重建，失败只记日志不阻止退出。
         self.flush_or_retry_later().await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
         self.cleanup_report()
     }
 
@@ -2167,12 +2431,21 @@ impl Claude {
     }
 
     async fn shutdown_process(&self, process: &Arc<Process>) -> anyhow::Result<Value> {
-        tokio::time::timeout(
-            RELEASE_TIMEOUT,
-            process.control(json!({"subtype":"shared_shutdown"}), None),
-        )
-        .await
-        .context("Claude 原生后台会话关闭等待超时")?
+        self.shutdown_process_with_options(process, false).await
+    }
+
+    async fn shutdown_process_with_options(
+        &self,
+        process: &Arc<Process>,
+        allow_stale_background: bool,
+    ) -> anyhow::Result<Value> {
+        let mut req = json!({"subtype":"shared_shutdown"});
+        if allow_stale_background {
+            req["allowStaleBackground"] = json!(true);
+        }
+        tokio::time::timeout(RELEASE_TIMEOUT, process.control(req, None))
+            .await
+            .context("Claude 原生后台会话关闭等待超时")?
     }
 
     /// 仅读取用户显式落盘的 `remote-claude-wsl.json`，未配置时返回 `Ok(None)`，绝不在生产环境伪造测试发行版 `wsl-elves-us`。
@@ -2411,7 +2684,9 @@ impl Claude {
         anyhow::ensure!(cfg!(windows), "当前 Claude 接入需要 Windows WSL2");
         anyhow::ensure!(!config.is_local(), "本机 Claude 实例不使用 WSL");
         crate::instances::validate_instance_env_config(config)?;
-        let mut command = crate::process::hidden_tokio_command("wsl.exe");
+        // OPT-046（1-b1）：经 wsl_gateway 去垫片寻址启动受管 WSL 命令，显式保持 kill_on_drop(false)，
+        // 配合 SupervisedWslChild 4 阶段优雅关闭消除 System32 垫片放大与硬杀孤儿泄漏。
+        let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
         strip_claude_parent_session_env(&mut command);
         command.args([
             "--distribution",
@@ -2419,8 +2694,40 @@ impl Claude {
             "--user",
             &config.user,
         ]);
-        command.kill_on_drop(true);
         Ok(command)
+    }
+
+    pub(super) fn wsl_target(config: &WslConfig) -> Option<crate::wsl_gateway::WslTarget> {
+        if config.is_local() {
+            None
+        } else {
+            Some(crate::wsl_gateway::WslTarget::new(
+                &config.distribution,
+                Some(&config.user),
+            ))
+        }
+    }
+
+    /// 经 `wsl_gateway::check_wsl_wake` 准入与记账、注入唯一 `ELVES_WSL_TOKEN`、强制 `kill_on_drop(false)`
+    /// 并托管为 4 阶段优雅关闭的 [`SupervisedWslChild`]。
+    pub(super) async fn spawn_supervised_wsl_command(
+        config: &WslConfig,
+        mut command: Command,
+        context_msg: &'static str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<crate::wsl_gateway::SupervisedWslChild> {
+        if !config.is_local() {
+            crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy).await?;
+        }
+        let token = crate::wsl_gateway::next_wsl_token();
+        crate::wsl_gateway::inject_wsl_token_env(&mut command, &token);
+        command.kill_on_drop(false);
+        let child = command.spawn().context(context_msg)?;
+        Ok(crate::wsl_gateway::SupervisedWslChild::from_spawned(
+            child,
+            Self::wsl_target(config),
+            token,
+        ))
     }
 
     pub(super) fn wsl_login_exec(command: &mut Command, program: &str) {
@@ -2431,7 +2738,11 @@ impl Claude {
         command.arg(program);
     }
 
-    async fn linux_cwd(config: &WslConfig, cwd: &str) -> anyhow::Result<String> {
+    async fn linux_cwd_with_policy(
+        config: &WslConfig,
+        cwd: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<String> {
         crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             if cwd.is_empty() {
@@ -2469,9 +2780,21 @@ impl Claude {
         } else {
             command.args(["--exec", "wslpath", "-a", "-u", cwd]);
         }
-        let output = tokio::time::timeout(WRITE_TIMEOUT, command.output())
-            .await
-            .context("解析 WSL 项目目录超时")??;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let supervised = Self::spawn_supervised_wsl_command(
+            config,
+            command,
+            "无法启动 Claude WSL 目录解析",
+            wake_policy,
+        )
+        .await?;
+        let output =
+            crate::wsl_gateway::supervision::wait_supervised_output(supervised, WRITE_TIMEOUT)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("解析 WSL 项目目录超时"))?;
         anyhow::ensure!(output.status.success(), "无法访问配置的 Claude WSL 环境");
         let path = String::from_utf8(output.stdout)?.trim().to_owned();
         anyhow::ensure!(
@@ -2487,8 +2810,24 @@ impl Claude {
         config: &WslConfig,
         cwd: &str,
     ) -> anyhow::Result<String> {
+        self.resolve_linux_cwd_with_policy(
+            config,
+            cwd,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            ),
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_linux_cwd_with_policy(
+        &self,
+        config: &WslConfig,
+        cwd: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<String> {
         if config.is_local() {
-            return Self::linux_cwd(config, cwd).await;
+            return Self::linux_cwd_with_policy(config, cwd, wake_policy).await;
         }
         crate::instances::validate_instance_env_config(config)?;
         let cache_key = (
@@ -2502,7 +2841,7 @@ impl Claude {
         if let Some(cached) = self.wsl_paths.lock().await.get(&cache_key).cloned() {
             return Ok(cached);
         }
-        let resolved = Self::linux_cwd(config, cwd).await?;
+        let resolved = Self::linux_cwd_with_policy(config, cwd, wake_policy).await?;
         self.wsl_paths
             .lock()
             .await
@@ -3473,6 +3812,16 @@ impl Claude {
         if let Some(process) = process {
             let result = self.shutdown_process(&process).await?;
             super::open_in::ensure_terminal_release_allowed(false, result["stopped"] != true)?;
+            // OPT-046（1-b5）：终端接手已确认停止 CLI 且无 HardPin，同步关闭 SdkReader 并从 self.processes 摘除，
+            // 解除对实例级 discovery / fast_readers 15m 空闲回收的反向锁死。
+            let _ = self
+                .drain_and_passivate_locked(
+                    id,
+                    &process,
+                    reclaim::PassivationReason::TerminalRelease,
+                    false,
+                )
+                .await;
         }
         // 进程退出后原生才清除登记；确认没有任何 CLI（包括刚停止的这一个）仍持有，再让终端接手。
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3504,6 +3853,7 @@ impl Claude {
         self: &Arc<Self>,
         config: &WslConfig,
         role: &'static str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
         // 停机释放期间禁止再拉起新的 WSL Python 读取进程，防止 release() 清空后复活孤儿进程。
         let _gate = self
@@ -3535,10 +3885,15 @@ impl Claude {
                 .await;
         }
         // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
-        let path = self.directory.join("claude-shared.py");
-        crate::settings::atomic_write(&path, include_bytes!("claude_shared.py"))?;
+        // 统一经 sdk::write_reader_script 注入 POLLHUP 2.0s 父管道自毁看门狗，并按调用方 wake_policy 门控：
+        // 发现与被动扫描传 RequireRunning 零唤醒；主动新建/目录信任确认传 AllowWake(UserSendOrCreate)。
+        let path = sdk::write_reader_script(&self.directory)?;
         let linux_path = self
-            .resolve_linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?)
+            .resolve_linux_cwd_with_policy(
+                config,
+                path.to_str().context("Claude 连接端路径编码无效")?,
+                wake_policy,
+            )
             .await?;
         let mut command = Self::wsl(config)?;
         Self::wsl_login_exec(&mut command, "python3");
@@ -3552,7 +3907,8 @@ impl Claude {
             "--role",
             role,
         ]);
-        self.launch(&probe, command, Some(json!({}))).await
+        self.launch(&probe, command, Some(json!({})), wake_policy)
+            .await
     }
 }
 
@@ -3640,6 +3996,7 @@ mod commands;
 mod discovery;
 mod projection;
 mod quoted_mentions;
+mod reclaim;
 mod runtime;
 #[cfg(test)]
 pub(crate) use projection::input_content;

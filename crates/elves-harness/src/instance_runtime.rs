@@ -459,7 +459,7 @@ pub(super) async fn probe_antigravity_version(
         }
         cmd
     } else {
-        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+        let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -954,6 +954,31 @@ pub(crate) async fn read_limited_async(mut reader: impl AsyncRead + Unpin, limit
     String::from_utf8_lossy(&out).into_owned()
 }
 
+async fn read_combined_child_streams(
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    output_limit: usize,
+) -> String {
+    let (out, err) = tokio::join!(
+        read_limited_async(stdout, output_limit),
+        read_limited_async(stderr, output_limit)
+    );
+    [out.trim(), err.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn child_timeout_outcome(label: &str, timeout: Duration) -> ChildOutputOutcome {
+    ChildOutputOutcome::TimedOut {
+        message: format!(
+            "{label} 超过 {} 分钟仍未完成，已取消",
+            timeout.as_secs() / 60
+        ),
+    }
+}
+
 /// 在指定超时内并发限长读取子进程 stdout/stderr 并等待退出；
 /// 超时后立即发起 `start_kill` 并返回统一超时文案，由各调用方保留各自的错误映射。
 pub(crate) async fn collect_child_output_with_timeout(
@@ -971,16 +996,8 @@ pub(crate) async fn collect_child_output_with_timeout(
         .take()
         .ok_or(ChildOutputError::MissingPipe("stderr"))?;
     let finished = tokio::time::timeout(timeout, async {
-        let (out, err) = tokio::join!(
-            read_limited_async(stdout, output_limit),
-            read_limited_async(stderr, output_limit)
-        );
+        let combined = read_combined_child_streams(stdout, stderr, output_limit).await;
         let status = child.wait().await?;
-        let combined = [out.trim(), err.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
         Ok::<_, std::io::Error>((status.success(), combined))
     })
     .await;
@@ -989,14 +1006,88 @@ pub(crate) async fn collect_child_output_with_timeout(
         Ok(Err(err)) => Err(ChildOutputError::WaitFailed(err)),
         Err(_) => {
             let _ = child.start_kill();
-            Ok(ChildOutputOutcome::TimedOut {
-                message: format!(
-                    "{label} 超过 {} 分钟仍未完成，已取消",
-                    timeout.as_secs() / 60
-                ),
-            })
+            Ok(child_timeout_outcome(label, timeout))
         }
     }
+}
+
+/// 在指定超时内并发限长读取受管 WSL 子进程 stdout/stderr 并等待退出；
+/// 超时或外部取消时统一经 `SupervisedWslChild` 4 阶段有界优雅关闭（严禁 0ms `start_kill`）。
+pub(crate) async fn collect_supervised_child_output_with_timeout(
+    mut supervised: crate::wsl_gateway::SupervisedWslChild,
+    label: &str,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<ChildOutputOutcome, ChildOutputError> {
+    let stdout = supervised
+        .take_stdout()
+        .ok_or(ChildOutputError::MissingPipe("stdout"))?;
+    let stderr = supervised
+        .take_stderr()
+        .ok_or(ChildOutputError::MissingPipe("stderr"))?;
+    let finished = tokio::time::timeout(timeout, async {
+        let combined = read_combined_child_streams(stdout, stderr, output_limit).await;
+        let status = supervised.wait().await?;
+        Ok::<_, std::io::Error>((status.success(), combined))
+    })
+    .await;
+    match finished {
+        Ok(Ok((success, output))) => Ok(ChildOutputOutcome::Completed { success, output }),
+        Ok(Err(err)) => {
+            let _ = supervised.graceful_shutdown().await;
+            Err(ChildOutputError::WaitFailed(err))
+        }
+        Err(_) => {
+            let _ = supervised.graceful_shutdown().await;
+            Ok(child_timeout_outcome(label, timeout))
+        }
+    }
+}
+
+fn extract_wsl_target_from_command(
+    command: &tokio::process::Command,
+) -> Option<crate::wsl_gateway::WslTarget> {
+    let program = Path::new(command.as_std().get_program());
+    let is_wsl_exe = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl")
+        });
+    if !is_wsl_exe {
+        return None;
+    }
+    let args: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut distro = None;
+    let mut user = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--distribution" | "-d" => {
+                if let Some(val) = args.get(i + 1) {
+                    distro = Some(val.as_str());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--user" | "-u" => {
+                if let Some(val) = args.get(i + 1) {
+                    user = Some(val.as_str());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--exec" | "-e" => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let distro = distro?;
+    Some(crate::wsl_gateway::WslTarget::new(distro, user))
 }
 
 /// 构造本机 CLI 的无窗口 `update` 命令：显式清除可能继承的禁用自动更新环境变量，
@@ -1021,11 +1112,30 @@ pub(crate) async fn run_command_with_output(
     label: &str,
     authorization: &crate::HarnessAuthorization,
 ) -> Result<(bool, String), ApiError> {
+    let wsl_supervision = extract_wsl_target_from_command(&command).map(|target| {
+        let token = crate::wsl_gateway::next_wsl_token();
+        crate::wsl_gateway::inject_wsl_token_env(&mut command, &token);
+        (target, token)
+    });
+    authorization
+        .check()
+        .await
+        .map_err(crate::authorization_error)?;
+    if let Some((ref target, _)) = wsl_supervision {
+        crate::wsl_gateway::check_wsl_wake(
+            &target.distro_lower,
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserConfigSave,
+            ),
+        )
+        .await
+        .map_err(|stopped| ApiError::new(503, stopped.to_string()))?;
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(wsl_supervision.is_none());
     let permit = authorization
         .prepare_dispatch()
         .await
@@ -1040,8 +1150,23 @@ pub(crate) async fn run_command_with_output(
     let mut child = spawn_result
         .expect("permit.commit ran closure")
         .map_err(|err| ApiError::new(500, format!("启动{label}失败：{err:#}")))?;
-    match collect_child_output_with_timeout(&mut child, label, UPGRADE_TIMEOUT, OUTPUT_LIMIT).await
-    {
+    if wsl_supervision.is_some() {
+        crate::wsl_gateway::wake_policy::invalidate_running_wsl_cache();
+    }
+    let collected = if let Some((target, token)) = wsl_supervision {
+        let supervised =
+            crate::wsl_gateway::SupervisedWslChild::from_spawned(child, Some(target), token);
+        collect_supervised_child_output_with_timeout(
+            supervised,
+            label,
+            UPGRADE_TIMEOUT,
+            OUTPUT_LIMIT,
+        )
+        .await
+    } else {
+        collect_child_output_with_timeout(&mut child, label, UPGRADE_TIMEOUT, OUTPUT_LIMIT).await
+    };
+    match collected {
         Ok(ChildOutputOutcome::Completed { success, output }) => Ok((success, output)),
         Ok(ChildOutputOutcome::TimedOut { message }) => Ok((false, message)),
         Err(ChildOutputError::MissingPipe(pipe)) => {
@@ -1307,7 +1432,7 @@ pub(super) async fn execute_manual_upgrade(
             let command = if config.distribution.is_empty() {
                 build_local_cli_update_command(&config.executable, "DISABLE_AUTOUPDATER")
             } else {
-                let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+                let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
                 cmd.args([
                     "--distribution",
                     &config.distribution,
@@ -1978,5 +2103,25 @@ mod tests {
             write_task.await.unwrap();
             assert_eq!(text, expected, "limit={limit}");
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opt046_r3_must5_run_command_with_output_records_wsl_wake() {
+        let distro = "opt046-r3m5-runtime-wake";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = crate::HarnessController::new(dir.path().to_path_buf()).unwrap();
+        let dev = ctrl.auth.attach_test_desktop_device("r3m5-dev").await;
+        let auth = ctrl.authorization(dev, None);
+        let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
+        cmd.args(["--distribution", distro, "--exec", "true"]);
+        let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+        let _ = run_command_with_output(cmd, "r3m5-probe", &auth).await;
+        assert!(
+            crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro) > w0,
+            "run_command_with_output 对 WSL 命令必须经 check_wsl_wake 记账"
+        );
     }
 }

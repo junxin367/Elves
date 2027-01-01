@@ -376,24 +376,13 @@ impl Claude {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        let process = self
-            .processes
-            .lock()
-            .await
-            .get(&c.id)
-            .filter(|p| p.channel.live.load(Ordering::Acquire))
-            .cloned();
-        let process = match process {
-            Some(process) => process,
-            None => {
-                let process = self.spawn(c).await?;
-                self.processes
-                    .lock()
-                    .await
-                    .insert(c.id.clone(), process.clone());
-                process
-            }
-        };
+        let (process, _) = self
+            .ensure_active_process_locked(
+                &c.id,
+                c,
+                crate::wsl_gateway::WakeReason::UserSendOrCreate,
+            )
+            .await?;
         self.execute_native_command(c, &process, action, payload, authorization, None)
             .await
     }
@@ -484,9 +473,13 @@ impl Claude {
             .lock()
             .await
             .get(id)
-            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .filter(|p| p.channel.live.load(Ordering::Acquire) && self.has_open_process_writer(p))
             .cloned()
         else {
+            // 进程已钝化或离线且压缩不再进行中：离线落盘结清恢复标记，保证下次重激活直接以原模型启动。
+            let _ = self
+                .settle_offline_conversation_state(id, false, false)
+                .await;
             return;
         };
         if let Err(failure) = self

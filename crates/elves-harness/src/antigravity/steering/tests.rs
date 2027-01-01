@@ -2648,3 +2648,74 @@ async fn steering_stop_returns_uneffective_cleans_undelivered_user_mailbox_and_p
     );
     runtime.client.close().await;
 }
+
+#[tokio::test]
+async fn opt046_1c4_steering_pass1_and_recheck_block_stopped_wsl_without_9p_touch() {
+    let distro = "opt046-1c4-steer-stopped";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let wsl_cfg = EnvConfig {
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/agy".into(),
+    };
+    let unc_root = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\.gemini"));
+
+    let mut conv = Conversation {
+        id: "agy-steer-stopped".into(),
+        native_id: "22222222-2222-4222-8222-222222222222".into(),
+        config: wsl_cfg.clone(),
+        turns: crate::turn_list::TurnList::from(vec![json!({
+            "id": "turn-1",
+            "status": "interrupted",
+            "items": [{
+                "id": "turn-1-steer-q1",
+                "type": "userMessage",
+                "pendingSteering": true,
+                "sentAtMs": now_ms(),
+                "content": [{ "type": "text", "text": "待核对引导" }]
+            }]
+        })]),
+        ..Conversation::default()
+    };
+
+    let before = crate::wsl_gateway::metrics_snapshot();
+    let pass1 = reconcile_pending_steerings_on_startup_pass1(&mut conv, Some(&unc_root));
+    assert!(pass1.needs_recheck);
+    assert!(
+        !pass1.pass1_completed,
+        "Stopped WSL UNC 路径下启动 pass1 必须直接返回未完成且不触碰 9P"
+    );
+    let after_pass1 = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        after_pass1.blocked_stopped_count > before.blocked_stopped_count,
+        "启动 pass1 必须命中 guard_wsl_unc_path_sync RequireRunning 计数"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
+    {
+        let mut saved = service.saved.lock().await;
+        saved.conversations.insert(conv.id.clone(), conv.clone());
+        saved.publish_now();
+    }
+    let status = service
+        .reconcile_pending_steerings_once(&conv.id, None, true, true, false, 2)
+        .await;
+    let after_once = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        matches!(status, ReconcileOnceStatus::RetryLater),
+        "Stopped WSL 后台复核必须延迟等待而非误判结算"
+    );
+    assert!(
+        after_once.blocked_stopped_count > after_pass1.blocked_stopped_count,
+        "后台复核必须命中 wsl_gateway RequireRunning 计数"
+    );
+    let still_pending = service.conversation(&conv.id).await.unwrap();
+    assert!(
+        still_pending
+            .pending_steering_records
+            .contains_key("turn-1-steer-q1"),
+        "Stopped WSL 跳过期间必须保留待核对记录"
+    );
+    service.release().await;
+}

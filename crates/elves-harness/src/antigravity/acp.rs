@@ -505,28 +505,101 @@ impl Drop for AcpClient {
         // 一律将 writer_task、child、tree 与 WSL 身份移交后台任务异步优雅收尾（先等待关闭 stdin 发送 EOF、
         // 再持 child 锁按 ELVES_ACP_CONN_ID 在 Linux 侧发 POSIX TERM/KILL 并 wait()，最后才释放 tree），
         // 绝不在同步 Drop 中退回 self.tree.terminate() 硬杀 Windows ProcessJob。
-        if let Some(wsl) = self.wsl_identity.clone()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        if let Some(wsl) = self.wsl_identity.clone() {
+            fn spawn_acp_wsl_sync_cleanup(
+                wsl: WslHostIdentity,
+                child: Arc<Mutex<Option<Child>>>,
+                tree: Arc<ProcessTree>,
+                exited_tx: Arc<watch::Sender<bool>>,
+            ) {
+                let _ = std::thread::Builder::new()
+                    .name("agy-acp-wsl-drop".to_owned())
+                    .spawn(move || {
+                        super::wsl_lifecycle::run_wsl_env_cleanup_sync(
+                            &wsl.distribution,
+                            &wsl.user,
+                            ELVES_ACP_CONN_ID_ENV,
+                            &wsl.conn_id,
+                        );
+                        let mut exited = false;
+                        if let Ok(mut slot) = child.try_lock()
+                            && let Some(c) = slot.as_mut()
+                        {
+                            let deadline = Instant::now() + Duration::from_millis(400);
+                            while Instant::now() < deadline {
+                                if matches!(c.try_wait(), Ok(Some(_))) {
+                                    exited = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            if !exited {
+                                tree.terminate();
+                                let _ = c.start_kill();
+                            }
+                            slot.take();
+                        } else {
+                            tree.terminate();
+                        }
+                        drop(tree);
+                        let _ = exited_tx.send(true);
+                    });
+            }
+
+            struct AcpWslDropFallback {
+                pending: Option<(
+                    WslHostIdentity,
+                    Arc<Mutex<Option<Child>>>,
+                    Arc<ProcessTree>,
+                    Arc<watch::Sender<bool>>,
+                )>,
+            }
+
+            impl Drop for AcpWslDropFallback {
+                fn drop(&mut self) {
+                    if let Some((wsl, child, tree, exited_tx)) = self.pending.take() {
+                        spawn_acp_wsl_sync_cleanup(wsl, child, tree, exited_tx);
+                    }
+                }
+            }
+
             let child = self.child.clone();
             let tree = self.tree.clone();
             let exited_tx = self.exited_tx.clone();
-            handle.spawn(async move {
-                if let Some(task) = writer_task {
-                    let _ = task.await;
-                }
-                close_wsl_child_process(&child, &tree, Duration::from_millis(800), false, || {
-                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                        &wsl.distribution,
-                        &wsl.user,
-                        ELVES_ACP_CONN_ID_ENV,
-                        &wsl.conn_id,
-                    )
-                })
-                .await;
-                drop(tree);
-                let _ = exited_tx.send(true);
-            });
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let mut fallback = AcpWslDropFallback {
+                    pending: Some((wsl, child, tree, exited_tx)),
+                };
+                handle.spawn(async move {
+                    if let Some(task) = writer_task {
+                        let _ = task.await;
+                    }
+                    // 等 close_wsl_child_process.await 真正完成后再 take() 撤防，防 Runtime 中途 abort 时裸漏子进程。
+                    if let Some((ref wsl, ref child, ref tree, _)) = fallback.pending {
+                        close_wsl_child_process(
+                            child,
+                            tree,
+                            Duration::from_millis(800),
+                            false,
+                            || {
+                                super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                                    &wsl.distribution,
+                                    &wsl.user,
+                                    ELVES_ACP_CONN_ID_ENV,
+                                    &wsl.conn_id,
+                                )
+                            },
+                        )
+                        .await;
+                    }
+                    if let Some((_, _, tree, exited_tx)) = fallback.pending.take() {
+                        drop(tree);
+                        let _ = exited_tx.send(true);
+                    }
+                });
+                return;
+            }
+            spawn_acp_wsl_sync_cleanup(wsl, child, tree, exited_tx);
             return;
         }
         // 本机实例（或无 Tokio 运行时兜底）：最后一份 Arc<AcpClient> 丢弃时立即终止整棵进程树与根进程，
@@ -1204,17 +1277,15 @@ impl AcpClient {
     /// - 本机 Windows 实例通过 `os_pid()` 与 `RmGetList` 协同做 PID 级精准外部占用豁免；
     /// - WSL 实例注入纯标识环境变量 `ELVES_ACP_CONN_ID=<host_id>`，供 `/proc/<pid>/environ` 精准区分自家宿主；
     /// - 仍严格遵循 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与 `agy_update::LeaseKind::Session` 非阻塞登记。
-    pub(crate) async fn spawn_multiplexed(
+    fn prepare_acp_spawn_command(
         config: &EnvConfig,
         cwd: &str,
         linux_cwd: &str,
         app_data_dir: Option<&str>,
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
-    ) -> anyhow::Result<Arc<Self>> {
-        crate::instances::validate_instance_env_config(config)?;
+    ) -> anyhow::Result<(Command, String, Option<WslHostIdentity>)> {
         let host_id = uuid::Uuid::new_v4().to_string();
-        let lease = super::agy_update::lease(config);
         let mut command = Self::acp_command_with_conn_id(
             config,
             cwd,
@@ -1228,14 +1299,51 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(config.is_local());
         let wsl_identity = (!config.is_local()).then(|| WslHostIdentity {
             distribution: config.distribution.clone(),
             user: config.user.clone(),
             conn_id: host_id.clone(),
         });
-        let (client, _) =
-            Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, false).await?;
+        Ok((command, host_id, wsl_identity))
+    }
+
+    pub(crate) async fn spawn_multiplexed(
+        config: &EnvConfig,
+        cwd: &str,
+        linux_cwd: &str,
+        app_data_dir: Option<&str>,
+        dangerously_skip_permissions: bool,
+        auto_compact_override: Option<&str>,
+    ) -> anyhow::Result<Arc<Self>> {
+        crate::instances::validate_instance_env_config(config)?;
+        // OPT-046（MUST-1 / MUST-2）：多路复用会话宿主启动前统一经 wsl_gateway 准入记账并刷新前台活跃时钟。
+        if !config.is_local() {
+            crate::wsl_gateway::check_wsl_wake(
+                &config.distribution,
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                ),
+            )
+            .await?;
+        }
+        let lease = super::agy_update::lease(config);
+        let (command, host_id, wsl_identity) = Self::prepare_acp_spawn_command(
+            config,
+            cwd,
+            linux_cwd,
+            app_data_dir,
+            dangerously_skip_permissions,
+            auto_compact_override,
+        )?;
+        let (client, _) = Box::pin(Self::spawn_command_inner(
+            command,
+            Some(lease),
+            host_id,
+            wsl_identity,
+            false,
+        ))
+        .await?;
         Ok(client)
     }
 
@@ -1251,6 +1359,7 @@ impl AcpClient {
         app_data_dir: Option<&str>,
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         Self::spawn_with_kind(
             super::agy_update::LeaseKind::Session,
@@ -1260,27 +1369,28 @@ impl AcpClient {
             app_data_dir,
             dangerously_skip_permissions,
             auto_compact_override,
+            wake_policy,
         )
         .await
     }
 
-    /// 后台辅助探测（订阅等级、模型目录）用的 `agy acp`：不算会话活动（见 `agy_update::LeaseKind::Helper`）。
+    /// 后台辅助探测（订阅等级、模型目录）用的 `agy acp`：不算会话活动（见 `agy_update::LeaseKind::Helper`），
+    /// 须显式传入 `WakePolicy` 经网关准入与记账，绝不暗中绕过 `wake_count`。
     pub(crate) async fn spawn_helper(
         config: &EnvConfig,
         cwd: &str,
         linux_cwd: &str,
-        app_data_dir: Option<&str>,
-        dangerously_skip_permissions: bool,
-        auto_compact_override: Option<&str>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         Self::spawn_with_kind(
             super::agy_update::LeaseKind::Helper,
             config,
             cwd,
             linux_cwd,
-            app_data_dir,
-            dangerously_skip_permissions,
-            auto_compact_override,
+            None,
+            false,
+            None,
+            wake_policy,
         )
         .await
     }
@@ -1293,34 +1403,27 @@ impl AcpClient {
         app_data_dir: Option<&str>,
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         crate::instances::validate_instance_env_config(config)?;
+        // OPT-046（MUST-1 / MUST-2）：非本机 WSL 进程启动前必须经 wsl_gateway::check_wsl_wake 准入与记账。
+        if !config.is_local() {
+            crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy).await?;
+        }
         // 登记这个 agy 进程，更新据此让路。登记只是计数：用户要求启动会话任何情况下都不能被更新拖住，
         // 所以这里既不加锁也不等待，更新进行中也立即往下启动。
         let lease = match kind {
             super::agy_update::LeaseKind::Session => super::agy_update::lease(config),
             super::agy_update::LeaseKind::Helper => super::agy_update::lease_helper(config),
         };
-        let host_id = uuid::Uuid::new_v4().to_string();
-        let mut command = Self::acp_command_with_conn_id(
+        let (command, host_id, wsl_identity) = Self::prepare_acp_spawn_command(
             config,
             cwd,
             linux_cwd,
             app_data_dir,
             dangerously_skip_permissions,
             auto_compact_override,
-            (!config.is_local()).then_some(host_id.as_str()),
         )?;
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let wsl_identity = (!config.is_local()).then(|| WslHostIdentity {
-            distribution: config.distribution.clone(),
-            user: config.user.clone(),
-            conn_id: host_id.clone(),
-        });
         let (client, channels) =
             Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, true).await?;
         Ok((
@@ -1384,7 +1487,7 @@ impl AcpClient {
             cmd
         } else {
             anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-            let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+            let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
             cmd.args([
                 "--distribution",
                 &config.distribution,

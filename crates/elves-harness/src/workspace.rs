@@ -412,20 +412,118 @@ fn classify_change_sides(
     }
 }
 
-pub(super) async fn context_value(
+/// 从工作区读请求中解析并剥离可选 `passive` 标记，避免触发 `http_api::workspace_identity` 未知键拦截。
+pub(super) fn take_passive_flag(payload: &mut Value) -> Result<Option<bool>, ApiError> {
+    let Some(obj) = payload.as_object_mut() else {
+        return Ok(None);
+    };
+    match obj.remove("passive") {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(flag)),
+        Some(_) => Err(ApiError::new(400, "工作区唤醒策略参数无效")),
+    }
+}
+
+/// 按是否被动恢复/后台扫描选择 WSL 唤醒策略（OPT-046 1-c1）：
+/// - 被动恢复、静默复核与后台扫描统一 `RequireRunning`（Stopped 零唤醒）；
+/// - 用户主动浏览、刷新或 `@` 检索使用 `AllowWake(UserExplicitWorkspaceRead)`。
+pub(super) fn workspace_wake_policy(passive: bool) -> crate::wsl_gateway::WakePolicy {
+    if passive {
+        crate::wsl_gateway::WakePolicy::RequireRunning
+    } else {
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        )
+    }
+}
+
+pub(super) fn wsl_stopped_api_error(err: crate::wsl_gateway::WslStoppedError) -> ApiError {
+    ApiError::new(
+        503,
+        format!("WSL 发行版 {} 当前已停止，暂不自动唤醒", err.distro),
+    )
+}
+
+/// 对工作区根 `cwd` 与可选请求路径执行 9P UNC 唤醒门控（非 WSL UNC 路径零开销放行）。
+pub(super) async fn check_workspace_wsl_paths(
+    cwd: &Path,
+    extra_requested: Option<&str>,
+    policy: crate::wsl_gateway::WakePolicy,
+) -> Result<(), crate::wsl_gateway::WslStoppedError> {
+    crate::wsl_gateway::guard_wsl_unc_path(cwd, policy).await?;
+    if let Some(raw) = extra_requested.filter(|s| !s.is_empty()) {
+        crate::wsl_gateway::guard_wsl_unc_path(Path::new(raw), policy).await?;
+    }
+    Ok(())
+}
+
+async fn authorize_workspace_passive_policy(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
-) -> Result<Value, ApiError> {
+    payload: &mut Value,
+    default_passive: bool,
+) -> Result<(HarnessAuthorization, crate::wsl_gateway::WakePolicy), ApiError> {
     let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
+    let explicit_passive = take_passive_flag(payload)?;
+    let wake_policy = workspace_wake_policy(explicit_passive.unwrap_or(default_passive));
+    Ok((authorization, wake_policy))
+}
+
+async fn wsl_stopped_offline_response(
+    authorization: &HarnessAuthorization,
+    if_revision: Option<&str>,
+    fallback: Value,
+) -> Result<Value, ApiError> {
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    if let Some(rev) = if_revision {
+        return Ok(json!({
+            "ok": true,
+            "notModified": true,
+            "revision": rev,
+            "wslStopped": true,
+            "offline": true,
+        }));
+    }
+    Ok(fallback)
+}
+
+pub(super) async fn context_value(
+    state: &WebState,
+    device: crate::Device,
+    mut payload: Value,
+) -> Result<Value, ApiError> {
+    // 用户确认（OPT-046 1-c1）：新建页分支轮询属于被动读取，默认 RequireRunning 绝不唤醒停机 WSL。
+    let (authorization, wake_policy) =
+        authorize_workspace_passive_policy(state, device, &mut payload, true).await?;
     // 新建会话只读取所选项目的真实分支；继续由原生项目身份确定目录，不接受客户端传入 cwd。
-    let cwd = super::workspace_context(state, &payload, &authorization).await?;
+    let cwd =
+        super::workspace_context_with_policy(state, &payload, &authorization, wake_policy).await?;
+    if let Err(stopped) = check_workspace_wsl_paths(&cwd, None, wake_policy).await {
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+        let root_text = strip_verbatim_prefix(&cwd, false)
+            .to_string_lossy()
+            .replace('\\', "/");
+        return Ok(json!({
+            "ok": true,
+            "root": root_text,
+            "git": {"branch": null, "detachedHead": null, "unavailable": true},
+            "wslStopped": true,
+            "offline": true,
+            "message": format!("WSL 发行版 {} 当前已停止，暂不自动唤醒", stopped.distro),
+        }));
+    }
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let root = resolve_workspace_root(cwd, &authorization).await?;
+        let root = resolve_workspace_root_with_policy(cwd, &authorization, wake_policy).await?;
         let git = branch_metadata(&root, &authorization).await;
         let root_text = strip_verbatim_prefix(&root, false)
             .to_string_lossy()
@@ -453,29 +551,55 @@ pub(super) async fn context(
 pub(super) async fn changes_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Value, ApiError> {
     let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
+    let explicit_passive = take_passive_flag(&mut payload)?;
     let if_revision = requested_revision(&payload)?;
     let all_repositories = match payload.get("allRepositories") {
         None => false,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(ApiError::new(400, "多仓库读取选项无效")),
     };
-    let cwd = super::workspace_context(state, &payload, &authorization).await?;
+    let (live, fresh) = live_options(&payload)?;
+    // 用户确认（OPT-046 1-c1 / MUST-3）：前端 `buildLiveBody` 在首次主动点击“变更”按钮（无 `ifRevision`）
+    // 时也携带 `live: true`，因此默认仅当 `!fresh && if_revision.is_some()` 才判定为被动静默复核（走 RequireRunning）；
+    // 首次无缓存主动打开（`ifRevision == None`）与手动刷新（`fresh == true`）走 AllowWake(UserExplicitWorkspaceRead)。
+    let passive = explicit_passive.unwrap_or(!fresh && if_revision.is_some());
+    let wake_policy = workspace_wake_policy(passive);
+    let cwd =
+        super::workspace_context_with_policy(state, &payload, &authorization, wake_policy).await?;
+    if let Err(stopped) = check_workspace_wsl_paths(&cwd, None, wake_policy).await {
+        return wsl_stopped_offline_response(
+            &authorization,
+            if_revision,
+            json!({
+                "ok": true,
+                "files": [],
+                "truncated": false,
+                "wslStopped": true,
+                "offline": true,
+                "message": format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；点击刷新可唤醒并读取变更",
+                    stopped.distro
+                ),
+            }),
+        )
+        .await;
+    }
     let cache_scope = if authorization.is_desktop_channel() {
         "desktop"
     } else {
         "remote"
     };
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (live, fresh) = live_options(&payload)?;
         if live {
-            let root = resolve_workspace_root(cwd.clone(), &authorization).await?;
+            let root = resolve_workspace_root_with_policy(cwd.clone(), &authorization, wake_policy)
+                .await?;
             return state
                 .controller
                 .workspace
@@ -491,7 +615,7 @@ pub(super) async fn changes_value(
                                 .controller
                                 .workspace
                                 .changes()
-                                .repositories(root)
+                                .repositories(root, wake_policy)
                                 .await?
                                 .listing(&authorization)
                                 .await
@@ -569,13 +693,14 @@ fn live_revision_payload(mut result: Value, revision: Option<&str>) -> Result<Va
 pub(super) async fn change_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Value, ApiError> {
     let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
+    let explicit_passive = take_passive_flag(&mut payload)?;
     let if_revision = requested_revision(&payload)?;
     let repository = match payload.get("repository") {
         None => None,
@@ -596,16 +721,43 @@ pub(super) async fn change_value(
         .filter(|section| matches!(*section, "staged" | "unstaged" | "untracked"))
         .ok_or_else(|| ApiError::new(400, "变更分区无效"))?
         .to_owned();
-    let cwd = super::workspace_context(state, &payload, &authorization).await?;
+    let (live, fresh) = live_options(&payload)?;
+    // 用户确认（OPT-046 1-c1 / MUST-3）：git diff 首次无缓存主动点击（无 `ifRevision`）即使带 `live: true`
+    // 也走 AllowWake；仅 `!fresh && if_revision.is_some()` 或显式 `passive: true` 才走 RequireRunning 零唤醒。
+    let passive = explicit_passive.unwrap_or(!fresh && if_revision.is_some());
+    let wake_policy = workspace_wake_policy(passive);
+    let cwd =
+        super::workspace_context_with_policy(state, &payload, &authorization, wake_policy).await?;
+    if let Err(stopped) = check_workspace_wsl_paths(&cwd, None, wake_policy).await {
+        return wsl_stopped_offline_response(
+            &authorization,
+            if_revision,
+            json!({
+                "ok": true,
+                "kind": "unsupported",
+                "path": path,
+                "section": section,
+                "wslStopped": true,
+                "offline": true,
+                "message": format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；点击刷新可唤醒并查看差异",
+                    stopped.distro
+                ),
+            }),
+        )
+        .await;
+    }
     let cache_scope = if authorization.is_desktop_channel() {
         "desktop"
     } else {
         "remote"
     };
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (live, fresh) = live_options(&payload)?;
         let live_root = if live {
-            Some(resolve_workspace_root(cwd.clone(), &authorization).await?)
+            Some(
+                resolve_workspace_root_with_policy(cwd.clone(), &authorization, wake_policy)
+                    .await?,
+            )
         } else {
             None
         };
@@ -613,7 +765,10 @@ pub(super) async fn change_value(
             serde_json::to_string(&(cache_scope, "detail", &repository, &section, &path)).unwrap();
         let read = || async {
             let workspace_root = if repository.is_some() {
-                Some(resolve_workspace_root(cwd.clone(), &authorization).await?)
+                Some(
+                    resolve_workspace_root_with_policy(cwd.clone(), &authorization, wake_policy)
+                        .await?,
+                )
             } else {
                 None
             };
@@ -935,13 +1090,10 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
 pub(super) async fn file_capabilities_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.authorization(device, None);
-    authorization
-        .check()
-        .await
-        .map_err(super::authorization_error)?;
+    let (authorization, wake_policy) =
+        authorize_workspace_passive_policy(state, device, &mut payload, true).await?;
     let obj = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "文件能力查询参数无效"))?;
@@ -1000,10 +1152,23 @@ pub(super) async fn file_capabilities_value(
             if !safe_relative_path(&requested) {
                 return Ok::<_, ApiError>(empty_file_capabilities());
             }
-            let cwd = super::workspace_context(state, &identity, &authorization).await?;
+            let cwd =
+                super::workspace_context_with_policy(state, &identity, &authorization, wake_policy)
+                    .await?;
+            if check_workspace_wsl_paths(&cwd, None, wake_policy)
+                .await
+                .is_err()
+            {
+                let mut offline = empty_file_capabilities();
+                offline["wslStopped"] = json!(true);
+                offline["offline"] = json!(true);
+                return Ok::<_, ApiError>(offline);
+            }
             let repo = match async {
                 if let Some(repo_path) = &repository {
-                    let workspace_root = resolve_workspace_root(cwd, &authorization).await?;
+                    let workspace_root =
+                        resolve_workspace_root_with_policy(cwd, &authorization, wake_policy)
+                            .await?;
                     repository_in_workspace(&workspace_root, repo_path, &authorization).await
                 } else {
                     Repository::discover(cwd, authorization.clone()).await
@@ -1043,17 +1208,34 @@ pub(super) async fn file_capabilities_value(
             return Ok(disk);
         }
 
-        let (cwd, context) =
-            super::workspace_file_context(state, &identity, &authorization).await?;
+        let (cwd, context) = super::workspace_file_context_with_policy(
+            state,
+            &identity,
+            &authorization,
+            wake_policy,
+        )
+        .await?;
+        if check_workspace_wsl_paths(&cwd, Some(&requested), wake_policy)
+            .await
+            .is_err()
+        {
+            let mut offline = empty_file_capabilities();
+            offline["wslStopped"] = json!(true);
+            offline["offline"] = json!(true);
+            return Ok(offline);
+        }
         let (root, relative, outside_workspace) =
-            match resolve_file_target_with_registered_projects(
+            match resolve_file_target_with_registered_projects_policy(
                 state,
-                cwd,
-                &context,
-                &requested,
-                false,
-                path_base,
-                &authorization,
+                FileTargetResolveRequest {
+                    cwd,
+                    context: &context,
+                    requested: &requested,
+                    allow_root: false,
+                    base: path_base,
+                    authorization: &authorization,
+                    wake_policy,
+                },
             )
             .await
             {
@@ -1323,9 +1505,16 @@ fn evaluate_paths_exist_batch_with_options(
                     }
                 }
                 if !matched && local_unrestricted {
-                    matched = local_unrestricted_target(workspace_root, &effective)
-                        .and_then(|(root, name)| open_local(&root, &name))
-                        .is_ok_and(|file| file.is_some());
+                    let unc_allowed = crate::wsl_gateway::guard_wsl_unc_path_sync(
+                        Path::new(&effective),
+                        crate::wsl_gateway::WakePolicy::RequireRunning,
+                    )
+                    .is_ok();
+                    if unc_allowed {
+                        matched = local_unrestricted_target(workspace_root, &effective)
+                            .and_then(|(root, name)| open_local(&root, &name))
+                            .is_ok_and(|file| file.is_some());
+                    }
                 }
                 matched
             }
@@ -1340,9 +1529,19 @@ fn prepare_harness_roots_lazy(roots: Vec<PathBuf>) -> Vec<(PathBuf, Option<PathB
     roots
         .into_iter()
         .map(|raw_root| {
-            let canonical = std::fs::canonicalize(&raw_root)
-                .ok()
-                .filter(|canon| canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon));
+            // OPT-046：paths-exist 属于被动校验，访问 WSL UNC 引擎根前必须先经 RequireRunning 9P 门控。
+            let canonical = if crate::wsl_gateway::guard_wsl_unc_path_sync(
+                &raw_root,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .is_err()
+            {
+                None
+            } else {
+                std::fs::canonicalize(&raw_root).ok().filter(|canon| {
+                    canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon)
+                })
+            };
             (raw_root, canonical)
         })
         .collect()
@@ -1401,13 +1600,10 @@ fn try_resolve_paths_exist_all_hot(
 pub(super) async fn paths_exist_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.authorization(device, None);
-    authorization
-        .check()
-        .await
-        .map_err(super::authorization_error)?;
+    let (authorization, wake_policy) =
+        authorize_workspace_passive_policy(state, device, &mut payload, true).await?;
     let obj = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "路径存在性查询参数无效"))?;
@@ -1451,93 +1647,113 @@ pub(super) async fn paths_exist_value(
     super::workspace_identity(&identity)?;
 
     let deadline = Instant::now() + PATHS_EXIST_TIMEOUT;
-    let (results, kinds) = tokio::time::timeout(PATHS_EXIST_TIMEOUT, async {
-        // 先获取有界排队许可再执行 git/WSL/磁盘探测；排队超时或通道关闭时返回应用层 503，
-        // 避免返回 429 触发前端 WS->HTTP->次通道 3 倍重试及全站线路 15-60s 熔断。
-        let permit = state
-            .controller
-            .workspace
-            .acquire_paths_exist_slot()
-            .await
-            .map_err(|_| ApiError::new(503, "路径存在性校验繁忙，请稍后重试"))?;
-        let (cwd, context) =
-            super::workspace_file_context(state, &identity, &authorization).await?;
-        let workspace_root = match resolve_workspace_root(cwd.clone(), &authorization).await {
-            Ok(root) => root,
-            // 对齐 resolve_file_target_with_base / file_capabilities_value：工作区根不可解析时直接返回全 false，绝不落入引擎目录。
-            Err(error) if matches!(error.status_code(), 403 | 404 | 422) => {
+    let (results, kinds) =
+        tokio::time::timeout(PATHS_EXIST_TIMEOUT, async {
+            // 先获取有界排队许可再执行 git/WSL/磁盘探测；排队超时或通道关闭时返回应用层 503，
+            // 避免返回 429 触发前端 WS->HTTP->次通道 3 倍重试及全站线路 15-60s 熔断。
+            let permit = state
+                .controller
+                .workspace
+                .acquire_paths_exist_slot()
+                .await
+                .map_err(|_| ApiError::new(503, "路径存在性校验繁忙，请稍后重试"))?;
+            let (cwd, context) = super::workspace_file_context_with_policy(
+                state,
+                &identity,
+                &authorization,
+                wake_policy,
+            )
+            .await?;
+            if check_workspace_wsl_paths(&cwd, None, wake_policy)
+                .await
+                .is_err()
+            {
                 let mut map = serde_json::Map::with_capacity(unique_paths.len());
                 for requested in unique_paths {
                     map.insert(requested, Value::Bool(false));
                 }
                 return Ok::<_, ApiError>((map, serde_json::Map::new()));
             }
-            // Git 10s 超时归口为应用层 503，在 HTTP 路径命中 featureReadFailure，避免慢仓库触发次通道重试与全站线路熔断。
-            Err(error) if error.status_code() == 504 => {
-                return Err(ApiError::new(503, error.message));
-            }
-            Err(error) => return Err(error),
-        };
-        let (classified, needs_harness_roots) =
-            classify_paths_exist_targets(&cwd, &workspace_root, unique_paths, path_base);
-        let current_topo = state
-            .controller
-            .workspace
-            .changes()
-            .current_topology(&workspace_root)
+            let workspace_root =
+                match resolve_workspace_root_with_policy(cwd.clone(), &authorization, wake_policy)
+                    .await
+                {
+                    Ok(root) => root,
+                    // 对齐 resolve_file_target_with_base / file_capabilities_value：工作区根不可解析时直接返回全 false，绝不落入引擎目录。
+                    Err(error) if matches!(error.status_code(), 403 | 404 | 422) => {
+                        let mut map = serde_json::Map::with_capacity(unique_paths.len());
+                        for requested in unique_paths {
+                            map.insert(requested, Value::Bool(false));
+                        }
+                        return Ok::<_, ApiError>((map, serde_json::Map::new()));
+                    }
+                    // Git 10s 超时归口为应用层 503，在 HTTP 路径命中 featureReadFailure，避免慢仓库触发次通道重试与全站线路熔断。
+                    Err(error) if error.status_code() == 504 => {
+                        return Err(ApiError::new(503, error.message));
+                    }
+                    Err(error) => return Err(error),
+                };
+            let (classified, needs_harness_roots) =
+                classify_paths_exist_targets(&cwd, &workspace_root, unique_paths, path_base);
+            let current_topo = state
+                .controller
+                .workspace
+                .changes()
+                .current_topology(&workspace_root)
+                .await;
+            let hot_snapshot = state
+                .controller
+                .workspace
+                .path_index()
+                .peek_fresh(&workspace_root, current_topo);
+            let policy = PathAccessPolicy::for_workspace_request(
+                state,
+                Some(&context),
+                Some(&workspace_root),
+                &authorization,
+            )
             .await;
-        let hot_snapshot = state
-            .controller
-            .workspace
-            .path_index()
-            .peek_fresh(&workspace_root, current_topo);
-        let policy = PathAccessPolicy::for_workspace_request(
-            state,
-            Some(&context),
-            Some(&workspace_root),
-            &authorization,
-        )
-        .await;
-        let root_denied = !policy.is_desktop() && policy.denies_lexical_path(&workspace_root);
-        let root_overlaps_state_dir = policy.root_overlaps_state_dir(&workspace_root);
-        if !root_denied
-            && !root_overlaps_state_dir
-            && let Some(ref snapshot) = hot_snapshot
-            && let Some(resolved) =
-                try_resolve_paths_exist_all_hot(&classified, include_directories, snapshot)
-        {
-            return Ok::<_, ApiError>(resolved);
-        }
-        // 工作区已解析成功时，引擎目录查询（含 WSL 子进程探测）任意失败均降级为空列表，避免单条外部示例路径毒死整批工作区文件。
-        let harness_roots = if needs_harness_roots && !include_directories {
-            super::preferences::harness_file_roots(&context)
+            let root_denied = !policy.is_desktop() && policy.denies_lexical_path(&workspace_root);
+            let root_overlaps_state_dir = policy.root_overlaps_state_dir(&workspace_root);
+            if !root_denied
+                && !root_overlaps_state_dir
+                && let Some(ref snapshot) = hot_snapshot
+                && let Some(resolved) =
+                    try_resolve_paths_exist_all_hot(&classified, include_directories, snapshot)
+            {
+                return Ok::<_, ApiError>(resolved);
+            }
+            // 工作区已解析成功时，引擎目录查询（含 WSL 子进程探测）严格沿用 wake_policy（被动 paths-exist 为 RequireRunning 零唤醒），
+            // 任意失败均降级为空列表，避免单条外部示例路径毒死整批工作区文件。
+            let harness_roots = if needs_harness_roots && !include_directories {
+                super::preferences::harness_file_roots_with_policy(&context, wake_policy)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = CancelGuard(cancelled.clone());
+            let local_unrestricted = is_local_desktop(&authorization);
+            policy
+                .run_blocking(move || {
+                    let _permit = permit;
+                    evaluate_paths_exist_batch_with_options(
+                        &workspace_root,
+                        harness_roots,
+                        classified,
+                        local_unrestricted,
+                        include_directories,
+                        hot_snapshot.as_ref(),
+                        &cancelled,
+                        deadline,
+                    )
+                })
                 .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_guard = CancelGuard(cancelled.clone());
-        let local_unrestricted = is_local_desktop(&authorization);
-        policy
-            .run_blocking(move || {
-                let _permit = permit;
-                evaluate_paths_exist_batch_with_options(
-                    &workspace_root,
-                    harness_roots,
-                    classified,
-                    local_unrestricted,
-                    include_directories,
-                    hot_snapshot.as_ref(),
-                    &cancelled,
-                    deadline,
-                )
-            })
-            .await
-            .map_err(|_| ApiError::new(503, "无法确认路径存在性"))?
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "路径存在性校验超时，请稍后重试"))??;
+                .map_err(|_| ApiError::new(503, "无法确认路径存在性"))?
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "路径存在性校验超时，请稍后重试"))??;
 
     authorization
         .check()
@@ -1718,7 +1934,7 @@ pub(super) async fn view(
 async fn browse_workspace_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
+    mut payload: Value,
     content: bool,
 ) -> Result<Value, ApiError> {
     let authorization = state.authorization(device, None);
@@ -1726,6 +1942,7 @@ async fn browse_workspace_value(
         .check()
         .await
         .map_err(super::authorization_error)?;
+    let explicit_passive = take_passive_flag(&mut payload)?;
     let revision = requested_revision(&payload)?;
     let requested = payload.get("path").and_then(Value::as_str).unwrap_or("");
     let query = payload
@@ -1744,16 +1961,70 @@ async fn browse_workspace_value(
     if payload.get("query").is_some_and(|value| !value.is_string()) || query.len() > 256 {
         return Err(ApiError::new(400, "文件搜索条件无效"));
     }
-    let (cwd, context) = super::workspace_file_context(state, &payload, &authorization).await?;
+    let (_, fresh) = live_options(&payload)?;
+    let passive = if fresh {
+        false
+    } else {
+        explicit_passive.unwrap_or(revision.is_some() && query.trim().is_empty())
+    };
+    let wake_policy = workspace_wake_policy(passive);
+    let (cwd, context) =
+        super::workspace_file_context_with_policy(state, &payload, &authorization, wake_policy)
+            .await?;
+    if let Err(stopped) = check_workspace_wsl_paths(&cwd, Some(requested), wake_policy).await {
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+        if let Some(rev) = revision {
+            return Ok(json!({
+                "ok": true,
+                "notModified": true,
+                "revision": rev,
+                "wslStopped": true,
+                "offline": true,
+            }));
+        }
+        return Ok(if content {
+            json!({
+                "ok": true,
+                "kind": "unsupported",
+                "path": requested,
+                "truncated": false,
+                "wslStopped": true,
+                "offline": true,
+                "message": format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；点击刷新可唤醒并读取文件",
+                    stopped.distro
+                ),
+            })
+        } else {
+            json!({
+                "ok": true,
+                "path": requested,
+                "files": [],
+                "truncated": false,
+                "wslStopped": true,
+                "offline": true,
+                "message": format!(
+                    "WSL 发行版 {} 当前已停止，暂不自动唤醒；点击刷新可唤醒并浏览目录",
+                    stopped.distro
+                ),
+            })
+        });
+    }
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path, outside_workspace) = resolve_file_target_with_registered_projects(
+        let (root, path, outside_workspace) = resolve_file_target_with_registered_projects_policy(
             state,
-            cwd,
-            &context,
-            requested,
-            !content,
-            PathBase::WorkspaceRoot,
-            &authorization,
+            FileTargetResolveRequest {
+                cwd,
+                context: &context,
+                requested,
+                allow_root: !content,
+                base: PathBase::WorkspaceRoot,
+                authorization: &authorization,
+                wake_policy,
+            },
         )
         .await?;
         let policy = PathAccessPolicy::for_workspace_request(
@@ -1914,26 +2185,49 @@ async fn resolve_file_target_with_base(
     base: PathBase,
     authorization: &HarnessAuthorization,
 ) -> Result<(PathBuf, String), ApiError> {
-    resolve_file_target_with_scope(cwd, context, requested, allow_root, base, authorization)
-        .await
-        .map(|(root, path, _)| (root, path))
+    resolve_file_target_with_scope_policy(FileTargetResolveRequest {
+        cwd,
+        context,
+        requested,
+        allow_root,
+        base,
+        authorization,
+        wake_policy: crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        ),
+    })
+    .await
+    .map(|(root, path, _)| (root, path))
 }
 
-/// 内部底层解析：返回 `(逻辑根, 相对路径, 是否位于当前工作区外)`；
-/// 所有生产只读文件/打开入口禁止绕过此边界，统一经 `resolve_file_target_with_registered_projects` 进入。
-async fn resolve_file_target_with_scope(
+/// 内部底层解析参数包（避免超长参数列表与 `#[allow]`）。
+pub(in crate::workspace) struct FileTargetResolveRequest<'a> {
     cwd: PathBuf,
-    context: &Value,
-    requested: &str,
+    context: &'a Value,
+    requested: &'a str,
     allow_root: bool,
     base: PathBase,
-    authorization: &HarnessAuthorization,
+    authorization: &'a HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+}
+
+async fn resolve_file_target_with_scope_policy(
+    req: FileTargetResolveRequest<'_>,
 ) -> Result<(PathBuf, String, bool), ApiError> {
+    let FileTargetResolveRequest {
+        cwd,
+        context,
+        requested,
+        allow_root,
+        base,
+        authorization,
+        wake_policy,
+    } = req;
     let effective = match base {
         PathBase::WorkspaceRoot => requested.to_owned(),
         PathBase::SessionCwd => resolve_relative_against_cwd(&cwd, requested),
     };
-    let root = resolve_workspace_root(cwd, authorization).await?;
+    let root = resolve_workspace_root_with_policy(cwd, authorization, wake_policy).await?;
     match project_relative_path(&root, &effective, allow_root) {
         Ok(path) => return Ok((root, path, false)),
         // 文件树仍以会话项目为根；仅外部文件引用扩展到所属引擎目录。
@@ -1942,7 +2236,8 @@ async fn resolve_file_target_with_scope(
     }
     let local_desktop = is_local_desktop(authorization);
     // 本机客户端的兜底不依赖引擎目录：引擎目录探测失败（如实例身份变化）时仍可继续查看本机文件；其他设备照常返回错误。
-    let roots = match super::preferences::harness_file_roots(context).await {
+    let roots = match super::preferences::harness_file_roots_with_policy(context, wake_policy).await
+    {
         Ok(roots) => roots,
         Err(_) if local_desktop => Vec::new(),
         Err(error) => return Err(error),
@@ -1973,9 +2268,33 @@ pub(super) async fn resolve_file_target_with_registered_projects(
     base: PathBase,
     authorization: &HarnessAuthorization,
 ) -> Result<(PathBuf, String, bool), ApiError> {
-    match resolve_file_target_with_scope(cwd, context, requested, allow_root, base, authorization)
-        .await
-    {
+    resolve_file_target_with_registered_projects_policy(
+        state,
+        FileTargetResolveRequest {
+            cwd,
+            context,
+            requested,
+            allow_root,
+            base,
+            authorization,
+            wake_policy: crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+            ),
+        },
+    )
+    .await
+}
+
+pub(in crate::workspace) async fn resolve_file_target_with_registered_projects_policy(
+    state: &WebState,
+    req: FileTargetResolveRequest<'_>,
+) -> Result<(PathBuf, String, bool), ApiError> {
+    let requested = req.requested;
+    let allow_root = req.allow_root;
+    let context = req.context;
+    let authorization = req.authorization;
+    let wake_policy = req.wake_policy;
+    match resolve_file_target_with_scope_policy(req).await {
         Ok(found) => return Ok(found),
         Err(error) if error.status_code() == 403 && !allow_root => {
             let trimmed = requested.trim();
@@ -1994,11 +2313,12 @@ pub(super) async fn resolve_file_target_with_registered_projects(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if let Some((root, rel, _)) = match_registered_project_absolute_target(
+            if let Some((root, rel, _)) = match_registered_project_absolute_target_policy(
                 &registered_roots,
                 &unified,
                 session_wsl_distro.as_deref(),
                 authorization,
+                wake_policy,
             )
             .await
             {
@@ -2018,6 +2338,25 @@ pub(super) async fn match_registered_project_absolute_target(
     session_wsl_distro: Option<&str>,
     authorization: &HarnessAuthorization,
 ) -> Option<(PathBuf, String, PathBuf)> {
+    match_registered_project_absolute_target_policy(
+        registered_roots,
+        unified_requested,
+        session_wsl_distro,
+        authorization,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        ),
+    )
+    .await
+}
+
+async fn match_registered_project_absolute_target_policy(
+    registered_roots: &[PathBuf],
+    unified_requested: &str,
+    session_wsl_distro: Option<&str>,
+    authorization: &HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Option<(PathBuf, String, PathBuf)> {
     // 剥离非磁盘根/非 `/` 根的目录尾随 `/`，确保跨项目目录路径（如 `E:/projA/docs/`）经 `project_relative_path` 正常命中，
     // 同时单独项目根 `E:/projA/` 剥尾后因 `rel.is_empty()` 仍按 `allow_root == false` 安全拒绝。
     let trimmed_req = strip_non_root_trailing_slashes(unified_requested);
@@ -2031,7 +2370,9 @@ pub(super) async fn match_registered_project_absolute_target(
         if !lexically_compatible_root(candidate_cwd, &mapped) {
             continue;
         }
-        let Ok(proj_root) = resolve_workspace_root(candidate_cwd.clone(), authorization).await
+        let Ok(proj_root) =
+            resolve_workspace_root_with_policy(candidate_cwd.clone(), authorization, wake_policy)
+                .await
         else {
             continue;
         };

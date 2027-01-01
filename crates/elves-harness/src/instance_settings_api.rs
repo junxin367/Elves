@@ -130,17 +130,40 @@ pub(crate) fn is_claude_api_mode(document: &Value) -> bool {
     has_base_url || claude_env_credential(document).is_some()
 }
 
+/// 按指定 `WakePolicy` 检查指定 Claude 实例是否处于 API 接入模式：
+/// - `RequireRunning` 遇 `Stopped` WSL 时向上透传 `Err(ApiError(503))`，调用方可区分停机与账号登录模式；
+/// - `AllowWake(_)` 用于前台显式执行提示词优化或显式保存设置，放行 9P 核验 `settings.json`。
+pub(crate) fn check_claude_instance_api_mode_with_policy(
+    environments: &[crate::preferences::Environment],
+    instance_id: &str,
+    policy: crate::wsl_gateway::WakePolicy,
+) -> Result<bool, ApiError> {
+    let Ok(target) = permissions::config_target(environments, instance_id) else {
+        return Ok(false);
+    };
+    let (text, _) = match permissions::read_file_with_policy(&target.path, policy) {
+        Ok(content) => content,
+        Err(error) if error.status_code() == 503 => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    Ok(native_document("claude", &text)
+        .ok()
+        .is_some_and(|doc| is_claude_api_mode(&doc)))
+}
+
 /// 读取指定 Claude 实例原生 `settings.json` 判断其当前是否处于 API 接入模式（单源供目录、命名与提示词优化复用）。
 /// 用户要求：会话命名与提示词优化对 Claude 账号登录方式（非 API 模式）禁用实例且不在下拉列表中出现。
+/// OPT-046：严格经 `read_file_with_policy(..., RequireRunning)` 门控 9P 访问，Stopped WSL 零唤醒直接返回 `false`。
 pub(crate) fn is_claude_instance_api_mode(
     environments: &[crate::preferences::Environment],
     instance_id: &str,
 ) -> bool {
-    permissions::config_target(environments, instance_id)
-        .ok()
-        .and_then(|target| permissions::read_file(&target.path).ok())
-        .and_then(|(text, _)| native_document("claude", &text).ok())
-        .is_some_and(|doc| is_claude_api_mode(&doc))
+    check_claude_instance_api_mode_with_policy(
+        environments,
+        instance_id,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .unwrap_or(false)
 }
 
 /// 返回指定 Claude 实例的接入方式标记（`"api"` 或 `"account"`）。
@@ -1890,31 +1913,53 @@ async fn check_wsl_antigravity_onboarding_via_cli(
     {
         return AgyOnboardingCheck::Unreadable;
     }
-    let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
-    cmd.kill_on_drop(true);
-    cmd.arg("--distribution").arg(dist);
-    if !wsl_user.is_empty() {
-        cmd.arg("--user").arg(wsl_user);
-    }
-    cmd.args([
-        "--cd",
-        "~",
-        "--exec",
-        "/bin/sh",
-        "-c",
-        "p=\"$HOME/.gemini/antigravity-cli/cache/onboarding.json\"; if [ -L \"$p\" ]; then exit 2; elif [ -f \"$p\" ]; then head -c 65537 \"$p\"; else printf '__ELVES_ONBOARDING_MISSING__'; fi",
-    ]);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => out,
-        _ => return AgyOnboardingCheck::Unreadable,
+    let target =
+        crate::wsl_gateway::WslTarget::new(dist, (!wsl_user.is_empty()).then_some(wsl_user));
+    let Ok(mut supervised) = crate::wsl_gateway::SupervisedWslChild::spawn_wsl(
+        target,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::ExplicitCliLoginOrTerminal,
+        ),
+        |cmd| {
+            cmd.args([
+                "--cd",
+                "~",
+                "--exec",
+                "/bin/sh",
+                "-c",
+                "p=\"$HOME/.gemini/antigravity-cli/cache/onboarding.json\"; if [ -L \"$p\" ]; then exit 2; elif [ -f \"$p\" ]; then head -c 65537 \"$p\"; else printf '__ELVES_ONBOARDING_MISSING__'; fi",
+            ]);
+            cmd.stdin(std::process::Stdio::null());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::null());
+        },
+    )
+    .await
+    else {
+        return AgyOnboardingCheck::Unreadable;
     };
-    if output.stdout.len() > 64 * 1024 {
+    let Some(mut stdout_pipe) = supervised.take_stdout() else {
+        let _ = supervised.graceful_shutdown().await;
+        return AgyOnboardingCheck::Unreadable;
+    };
+    let collected = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await?;
+        let status = supervised.wait().await?;
+        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, buf))
+    })
+    .await;
+    let stdout = match collected {
+        Ok(Ok((status, buf))) if status.success() => buf,
+        _ => {
+            let _ = supervised.graceful_shutdown().await;
+            return AgyOnboardingCheck::Unreadable;
+        }
+    };
+    if stdout.len() > 64 * 1024 {
         return AgyOnboardingCheck::Unreadable;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     if text.trim() == "__ELVES_ONBOARDING_MISSING__" {
         return AgyOnboardingCheck::Required;
     }
@@ -3274,7 +3319,12 @@ mod login_launch_tests {
         };
         let claude_cmd = crate::claude::Claude::build_logout_command(&claude_wsl).unwrap();
         let claude_std = claude_cmd.as_std();
-        assert_eq!(claude_std.get_program().to_string_lossy(), "wsl.exe");
+        assert_eq!(
+            claude_std.get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str(),
+            "Claude WSL logout 必须精确命中去垫片后的 wsl.exe，实得：{:?}",
+            claude_std.get_program()
+        );
         let claude_args: Vec<String> = claude_std
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

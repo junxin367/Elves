@@ -1189,7 +1189,7 @@ impl Antigravity {
     /// 路线 2 统一延迟清盘入口（由宿主退出事件、30 秒定时巡检与启动恢复共同调用）：
     /// 顺序推进 `state == "deferred"` 的永久删除记录与因共享宿主忙而推迟清盘的临时侧边，
     /// 返回 `(已完成延迟删除数, 已完成临时侧边清盘数)`。
-    pub(super) async fn sweep_deferred_native_cleanups(&self) -> (usize, usize) {
+    pub(crate) async fn sweep_deferred_native_cleanups(&self) -> (usize, usize) {
         let deleted = self.sweep_deferred_deletions().await;
         let sides = self.sweep_pending_ephemeral_sides().await;
         (deleted, sides)
@@ -1241,6 +1241,10 @@ impl Antigravity {
             ) else {
                 continue;
             };
+            // OPT-046（1-c4）：30s 延迟删盘巡检遇已停止 WSL 保持 deferred 待下次运行再清，绝不唤醒停机 WSL。
+            if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
+                continue;
+            }
             let discovery_gate = self.lock(&format!("discover:{}", latest.instance_id)).await;
             let _discovery_guard = discovery_gate.lock().await;
 
@@ -3118,5 +3122,57 @@ mod tests {
             "session-store.db 与本地全清净后 is_local_cleanup_complete_for_record 应返回 true"
         );
         assert_eq!(agy.turn_cache_loaded_sessions_for_test(), 0);
+    }
+
+    #[tokio::test]
+    async fn opt046_1c4_sweep_deferred_deletions_skips_stopped_wsl_without_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let distro = "opt046-1c4-del-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let service = Antigravity::open_for_test(dir.path()).unwrap();
+        let cfg = EnvConfig {
+            distribution: distro.into(),
+            user: "elves-test".into(),
+            executable: "/home/elves-test/.local/bin/agy".into(),
+        };
+        let tid = "agy-deferred-stopped-wsl".to_owned();
+        let nid = "11111111-1111-4111-8111-111111111111".to_owned();
+        let rec = Record {
+            thread_id: tid.clone(),
+            instance_id: cfg.instance_id(),
+            thread_ids: vec![tid.clone()],
+            native_ids: vec![nid.clone()],
+            device_id: "dev-1".into(),
+            request_id: Some("req-1".into()),
+            state: "deferred".into(),
+            plan: Value::Null,
+            environment: serde_json::to_value(&cfg).unwrap(),
+            payload_hash: "hash-1".into(),
+            deferred_at_ms: Some(now_ms().saturating_sub(60_000)),
+            deferred_blocked_logged: false,
+            root_native_ids: vec![nid],
+            deferred_step_counts: std::collections::BTreeMap::new(),
+        };
+        service.deletions.save_async(rec).await.unwrap();
+
+        let before = crate::wsl_gateway::metrics_snapshot();
+        let swept = service.sweep_deferred_deletions().await;
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert_eq!(swept, 0, "Stopped WSL 延迟删盘巡检必须跳过不执行");
+        let persisted = service.deletions.get(&tid).unwrap();
+        assert_eq!(
+            persisted.state, "deferred",
+            "Stopped WSL 下必须保持 deferred 状态待下次运行再清"
+        );
+        assert!(
+            !persisted.deferred_blocked_logged,
+            "Stopped WSL 正常跳过不得误记永久阻断日志"
+        );
+        assert!(
+            after.blocked_stopped_count > before.blocked_stopped_count,
+            "Stopped WSL 延迟删盘必须命中 wsl_gateway RequireRunning 计数"
+        );
+        service.release().await;
     }
 }

@@ -678,6 +678,49 @@ fn strip_use_statements(prod: &str) -> String {
     out
 }
 
+/// 提取无注释/无字符串源码中指定函数名 `{ ... }` 的函数体，用于审计受控构造器不变量。
+fn extract_fn_body<'a>(prod: &'a str, fn_name: &str) -> Option<&'a str> {
+    let bytes = prod.as_bytes();
+    let len = bytes.len();
+    let mut offset = 0usize;
+    while let Some(pos) = prod[offset..].find(fn_name) {
+        let start = offset + pos;
+        let end = start + fn_name.len();
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end == len || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            let prefix = prod[..start].trim_end();
+            if prefix.ends_with("fn")
+                && (prefix.len() == 2
+                    || !is_ident_byte(prefix.as_bytes()[prefix.len().saturating_sub(3)]))
+            {
+                let mut i = end;
+                while i < len && bytes[i] != b'{' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'{' {
+                    let body_start = i + 1;
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if depth == 0 {
+                        return Some(&prod[body_start..i - 1]);
+                    }
+                }
+            }
+        }
+        offset = start + 1;
+    }
+    None
+}
+
 /// 对核心进程封装文件 `crates/elves-core/src/process.rs` 的反向静态审计（AGY-018）：
 /// 1. 禁止调用除受控 `CreateProcessW` 外的 `ShellExecuteW` / `ShellExecuteExW` / `CreateProcessA`；
 /// 2. 剥离 `#[cfg(test)]` / `#[cfg(all(..., test))]` 与 `use ...;` 导入后，生产代码出现 `CreateProcessW`
@@ -713,6 +756,40 @@ fn check_process_tool_create_process_invariants(rel: &str, source: &str) -> Vec<
         if !contains_identifier_token(&prod_body, "EXTENDED_STARTUPINFO_PRESENT") {
             violations.push(format!(
                 "{rel}: 生产代码体使用 CreateProcessW 时必须携带 EXTENDED_STARTUPINFO_PRESENT 使 HANDLE_LIST 生效"
+            ));
+        }
+    }
+
+    if !contains_identifier_token(&prod_body, "resolve_wsl_executable") {
+        violations.push(format!(
+            "{rel}: 核心进程封装文件必须提供 resolve_wsl_executable 去垫片解析入口"
+        ));
+    }
+    if !contains_identifier_token(&prod_body, "hidden_tokio_wsl_supervised_command") {
+        violations.push(format!(
+            "{rel}: 核心进程封装文件必须提供 hidden_tokio_wsl_supervised_command 受管无窗口 WSL 构造器"
+        ));
+    }
+    if let Some(body) = extract_fn_body(&prod_body, "hidden_tokio_wsl_supervised_command") {
+        if !contains_identifier_token(body, "hidden_tokio_command") {
+            violations.push(format!(
+                "{rel}: hidden_tokio_wsl_supervised_command 必须经 hidden_tokio_command 保留 CREATE_NO_WINDOW"
+            ));
+        }
+        if !contains_identifier_token(body, "resolve_wsl_executable") {
+            violations.push(format!(
+                "{rel}: hidden_tokio_wsl_supervised_command 必须经 resolve_wsl_executable 去垫片寻址"
+            ));
+        }
+        let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if !compact.contains(".kill_on_drop(false)") {
+            violations.push(format!(
+                "{rel}: hidden_tokio_wsl_supervised_command 必须显式设置 .kill_on_drop(false)"
+            ));
+        }
+        if contains_identifier_token(body, "ProcessJob") {
+            violations.push(format!(
+                "{rel}: hidden_tokio_wsl_supervised_command 禁止绑定即时强杀 ProcessJob"
             ));
         }
     }
@@ -965,6 +1042,12 @@ fn process_tool_create_process_reverse_audit_enforces_hidden_handle_list_invaria
             let _ = EXTENDED_STARTUPINFO_PRESENT;
             let _ = CreateProcessW();
         }
+        pub fn resolve_wsl_executable() -> std::path::PathBuf { std::path::PathBuf::new() }
+        pub fn hidden_tokio_wsl_supervised_command() -> tokio::process::Command {
+            let mut c = hidden_tokio_command(resolve_wsl_executable());
+            c.kill_on_drop(false);
+            c
+        }
         pub fn spawn_hidden_detached(breakaway: bool) -> u32 { let _ = breakaway; 0 }
     "#;
     assert!(
@@ -1052,5 +1135,26 @@ fn process_tool_create_process_reverse_audit_enforces_hidden_handle_list_invaria
             .iter()
             .any(|item| item.contains("BadOpts") && item.contains("creation_flags")),
         "公开裸 creation_flags: u32 字段的 pub struct 必须拦截: {found:?}"
+    );
+
+    let bad_wsl_supervised = r#"
+        pub fn resolve_wsl_executable() -> std::path::PathBuf { std::path::PathBuf::new() }
+        pub fn hidden_tokio_wsl_supervised_command() -> tokio::process::Command {
+            let mut c = hidden_tokio_command(resolve_wsl_executable());
+            c.kill_on_drop(true);
+            let _ = ProcessJob::attach;
+            c
+        }
+    "#;
+    let found = check_process_tool_create_process_invariants(PROCESS_TOOL_FILE, bad_wsl_supervised);
+    assert!(
+        found
+            .iter()
+            .any(|item| item.contains("kill_on_drop(false)")),
+        "hidden_tokio_wsl_supervised_command 改为 kill_on_drop(true) 时必须拦截: {found:?}"
+    );
+    assert!(
+        found.iter().any(|item| item.contains("ProcessJob")),
+        "hidden_tokio_wsl_supervised_command 绑定 ProcessJob 时必须拦截: {found:?}"
     );
 }

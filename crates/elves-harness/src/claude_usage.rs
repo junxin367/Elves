@@ -1,5 +1,6 @@
 //! Claude 订阅额度与多端统一账号档案：只经对应 WSL 内的原生 CLI 读取，不读取凭据或自行请求额度接口。
 use super::{Claude, WslConfig};
+#[cfg(test)]
 use crate::account_profile::time_zone_from_probe;
 use anyhow::Context;
 use elves_core::now_ms;
@@ -26,9 +27,6 @@ const PROFILE_PROBE_RETRY: Duration = Duration::from_secs(600);
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
-const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
-const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
 #[derive(Clone)]
 pub(super) struct AccountProfile {
@@ -616,6 +614,16 @@ impl Claude {
         config: &WslConfig,
         signed_out_retry: bool,
     ) {
+        if !config.is_local()
+            && crate::wsl_gateway::check_wsl_wake(
+                &config.distribution,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
         let instance = config.instance_id();
         let cooldown = if signed_out_retry {
             PROFILE_PROBE_RETRY
@@ -640,7 +648,7 @@ impl Claude {
         let claude = Arc::clone(self);
         let cfg = config.clone();
         tokio::spawn(async move {
-            let _ = claude.read_account_usage(&cfg, None, false).await;
+            let _ = claude.read_account_usage(&cfg, None, false, false).await;
         });
     }
 
@@ -763,10 +771,30 @@ impl Claude {
         let overdue = profile
             .as_ref()
             .is_some_and(AccountProfile::needs_revalidate);
-        if force_reprobe && (signed_out || missing) {
+        if force_reprobe && (signed_out || missing || overdue) {
+            if !config.is_local() {
+                let _ = crate::wsl_gateway::check_wsl_wake(
+                    &config.distribution,
+                    crate::wsl_gateway::WakePolicy::AllowWake(
+                        crate::wsl_gateway::WakeReason::UserManualRefresh,
+                    ),
+                )
+                .await;
+            }
             self.clear_account_profile_probe_cooldown(&config.instance_id())
                 .await;
-            self.spawn_account_profile_refresh(config, false).await;
+            let lock = crate::keyed_locks::keyed_lock(
+                &self.locks,
+                &format!("subscription-usage:{}", config.instance_id()),
+            )
+            .await;
+            if lock.try_lock().is_ok() {
+                let claude = Arc::clone(self);
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    let _ = claude.read_account_usage(&cfg, None, true, true).await;
+                });
+            }
         } else if signed_out {
             // 已标记退出时按 10 分钟退避复核，支持用户在终端重登录后直接打开设置页自愈。
             self.spawn_account_profile_refresh(config, true).await;
@@ -813,7 +841,7 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         crate::instances::validate_instance_env_config(&config)?;
         let mut response = self
-            .account_usage(&config, allow_probe, manual_refresh)
+            .account_usage(&config, allow_probe, include_local, manual_refresh)
             .await?;
         if response["usage"].is_object() {
             let scope = response["accountScope"].as_str().map(str::to_owned);
@@ -828,7 +856,7 @@ impl Claude {
             let metrics = if include_local
                 && crate::quota_snapshot::has_active_window(&response["usage"], now_ms())
             {
-                self.local_usage(&config, &response["usage"], allow_probe)
+                self.local_usage(&config, &response["usage"], allow_probe, true)
                     .await
             } else {
                 self.cached_local_usage(&config, &response["usage"])
@@ -892,13 +920,80 @@ impl Claude {
         Ok(response)
     }
 
+    /// 汇总目标 WSL 发行版在 Claude 后端内的活跃状态与最近完成轮次时间戳（用于 OPT-046 决策 1A）。
+    async fn claude_wsl_quota_activity(&self, distribution: &str) -> (bool, u64) {
+        let mut has_active = false;
+        let mut latest_updated_at = 0u64;
+        {
+            let snapshot = self.saved.read_snapshot();
+            for conv in snapshot.values() {
+                if conv.deleted
+                    || conv.config.is_local()
+                    || !conv.config.distribution.eq_ignore_ascii_case(distribution)
+                {
+                    continue;
+                }
+                if conv.active() {
+                    has_active = true;
+                }
+                latest_updated_at = latest_updated_at.max(conv.updated_at);
+            }
+        }
+        if !has_active {
+            let live_ids: Vec<String> = {
+                let processes = self.processes.lock().await;
+                processes
+                    .iter()
+                    .filter(|(_, p)| {
+                        !p.stateless_reader
+                            && p.channel.live.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            if !live_ids.is_empty() {
+                let snapshot = self.saved.read_snapshot();
+                has_active = live_ids.iter().any(|id| {
+                    snapshot.get(id).is_some_and(|c| {
+                        !c.deleted
+                            && !c.config.is_local()
+                            && c.config.distribution.eq_ignore_ascii_case(distribution)
+                    })
+                });
+            }
+        }
+        (has_active, latest_updated_at)
+    }
+
+    /// 用户拍板（2026-12-28 OPT-046 决策 1A）：WSL 额度探测静默保眠与停机零唤醒门控（委托公共唯一实现）。
+    async fn allow_wsl_quota_probe(
+        &self,
+        config: &WslConfig,
+        interactive: bool,
+        usage: &Value,
+    ) -> bool {
+        crate::preferences::allow_wsl_quota_probe_shared(
+            &config.distribution,
+            config.is_local(),
+            interactive,
+            usage,
+            || self.claude_wsl_quota_activity(&config.distribution),
+        )
+        .await
+    }
+
     async fn account_usage(
         self: &Arc<Self>,
         config: &WslConfig,
         allow_probe: bool,
+        include_local: bool,
         manual_refresh: bool,
     ) -> anyhow::Result<Value> {
         let instance = config.instance_id();
+        let interactive = manual_refresh || include_local;
+        if !config.is_local() && interactive {
+            crate::wsl_gateway::record_foreground_activity(&config.distribution);
+        }
         // 先查缓存且不持有实例锁：其他请求或后台刷新正在等待 CLI 时，打开会话仍能立即拿到保留结果。
         let (has_memory_entry, mut cached, refresh) = {
             let guard = self.subscription_usage_cache.lock().await;
@@ -927,8 +1022,25 @@ impl Claude {
                 {
                     persisted["subscriptionType"] = json!(tier);
                 }
-                if allow_probe {
-                    self.spawn_account_profile_refresh(config, false).await;
+                let should_probe = allow_probe
+                    && self
+                        .allow_wsl_quota_probe(config, interactive, &persisted)
+                        .await;
+                if should_probe {
+                    let lock = crate::keyed_locks::keyed_lock(
+                        &self.locks,
+                        &format!("subscription-usage:{instance}"),
+                    )
+                    .await;
+                    if lock.try_lock().is_ok() {
+                        let claude = Arc::clone(self);
+                        let cfg = config.clone();
+                        tokio::spawn(async move {
+                            let _ = claude
+                                .read_account_usage(&cfg, None, manual_refresh, interactive)
+                                .await;
+                        });
+                    }
                 }
                 return Ok(json!({
                     "ok": true,
@@ -936,7 +1048,7 @@ impl Claude {
                     "instanceId": instance,
                     "accountScope": profile.scope,
                     "usage": persisted,
-                    "refreshing": allow_probe
+                    "refreshing": should_probe
                 }));
             }
         }
@@ -948,13 +1060,24 @@ impl Claude {
             .await;
             // 已有读取在途时不再排队后台任务；在途读取完成后网页复查即可拿到新结果。
             if lock.try_lock().is_ok() {
-                let claude = Arc::clone(self);
-                let config = config.clone();
-                tokio::spawn(async move {
-                    let _ = claude
-                        .read_account_usage(&config, None, manual_refresh)
-                        .await;
-                });
+                let usage_snapshot = cached
+                    .as_ref()
+                    .map(|resp| &resp["usage"])
+                    .unwrap_or(&Value::Null);
+                if self
+                    .allow_wsl_quota_probe(config, interactive, usage_snapshot)
+                    .await
+                {
+                    let claude = Arc::clone(self);
+                    let config = config.clone();
+                    tokio::spawn(async move {
+                        let _ = claude
+                            .read_account_usage(&config, None, manual_refresh, interactive)
+                            .await;
+                    });
+                } else if let Some(response) = cached.as_mut() {
+                    response["refreshing"] = json!(false);
+                }
             }
         } else if allow_probe && cached.is_some() {
             // 手动短重试触发的后台刷新仍在途时，自动复查即使尚在退避期内也继续返回 refreshing: true，
@@ -973,12 +1096,24 @@ impl Claude {
         match cached {
             Some(response) => Ok(response),
             None => {
+                if !self
+                    .allow_wsl_quota_probe(config, interactive, &Value::Null)
+                    .await
+                {
+                    return Ok(json!({
+                        "ok": true,
+                        "backend": "claude",
+                        "instanceId": instance,
+                        "usage": null,
+                        "refreshing": false,
+                    }));
+                }
                 // 重启后用同一个原生进程的 initialize 核对账号，一旦命中磁盘就先回显，get_usage 继续完成。
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let (claude, cfg) = (self.clone(), config.clone());
                 let mut job = tokio::spawn(async move {
                     claude
-                        .read_account_usage(&cfg, Some(tx), manual_refresh)
+                        .read_account_usage(&cfg, Some(tx), manual_refresh, interactive)
                         .await
                 });
                 tokio::select! {early=rx=>match early {Ok(v)=>Ok(v),Err(_)=>job.await?},done=&mut job=>done?}
@@ -991,6 +1126,7 @@ impl Claude {
         config: &WslConfig,
         early: Option<tokio::sync::oneshot::Sender<Value>>,
         manual_refresh: bool,
+        allow_wake: bool,
     ) -> anyhow::Result<Value> {
         let instance = config.instance_id();
         let lock =
@@ -1014,7 +1150,14 @@ impl Claude {
         let mut observed_tier = None;
         let mut state_diagnostic = Value::Null;
         crate::cache::load(crate::cache::Kind::ClaudeQuota);
-        let usage = match native_usage(config, |account| {
+        let wake_policy = if allow_wake || manual_refresh {
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserManualRefresh,
+            )
+        } else {
+            crate::wsl_gateway::WakePolicy::RequireRunning
+        };
+        let usage = match native_usage(config, wake_policy, |account| {
             scope = Some(self.bind_quota_account(config, account, early));
         })
         .await
@@ -1230,7 +1373,13 @@ impl Claude {
         scope
     }
 
-    async fn local_usage(&self, config: &WslConfig, usage: &Value, allow_probe: bool) -> Value {
+    async fn local_usage(
+        &self,
+        config: &WslConfig,
+        usage: &Value,
+        allow_probe: bool,
+        allow_wake: bool,
+    ) -> Value {
         let instance = config.instance_id();
         let windows = local_windows(usage);
         let cache_key = metrics_scope(usage, &windows);
@@ -1268,7 +1417,14 @@ impl Claude {
         }
         // 公开价格表由 public_prices.rs 统一下载与缓存（24 小时刷新，失败沿用旧表并 5 分钟后重试）。
         let prices = crate::public_prices::load(&self.directory).await;
-        let metrics = match local_metrics(config, active_windows, &prices).await {
+        let wake_policy = if allow_wake {
+            crate::wsl_gateway::WakePolicy::AllowWake(
+                crate::wsl_gateway::WakeReason::UserManualRefresh,
+            )
+        } else {
+            crate::wsl_gateway::WakePolicy::RequireRunning
+        };
+        let metrics = match local_metrics(config, active_windows, &prices, wake_policy).await {
             Ok(value) => value,
             Err(failure) => {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1494,6 +1650,7 @@ async fn local_metrics(
     config: &WslConfig,
     windows: Value,
     prices: &Value,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> anyhow::Result<Value> {
     if config.is_local() {
         let prices_owned = prices.clone();
@@ -1512,8 +1669,8 @@ async fn local_metrics(
         "prices": prices,
     }))?;
     // 复用常驻 `WslPythonWorker` 守护池（自动缓存 ~30 KiB 脚本字节码并免疫登录横幅，异常时自动回退单次执行）。
-    let output =
-        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+    let output = match crate::wsl_worker::run_pooled_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
             distribution: &config.distribution,
             user: &config.user,
             cd: Some("~"),
@@ -1525,15 +1682,17 @@ async fn local_metrics(
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 4 * 1024,
             logger: None,
-        })
-        .await
-        {
-            Ok(output) => output,
-            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-                anyhow::bail!("本地额度采集响应过大");
-            }
-            Err(err) => return Err(err.into()),
-        };
+        },
+        wake_policy,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            anyhow::bail!("本地额度采集响应过大");
+        }
+        Err(err) => return Err(err.into()),
+    };
     let status = output.status;
     anyhow::ensure!(
         status.success(),
@@ -1565,8 +1724,12 @@ fn parse_local_metrics_stdout(bytes: &[u8]) -> anyhow::Result<Value> {
 
 async fn native_usage(
     config: &WslConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
     on_identity: impl FnOnce(&Value),
 ) -> anyhow::Result<(Value, Option<String>)> {
+    if !config.is_local() {
+        crate::wsl_gateway::check_wsl_wake(&config.distribution, wake_policy).await?;
+    }
     // 用户要求所有官方额度读取经过目标本机或所属 WSL 的原生 Claude CLI：仅初始化与 get_usage，不发送 user 帧、不恢复任务。
     // 此专用元数据进程固定在目标用户 Home 目录、不持久化会话、仅在本进程关闭 Hooks/MCP，原实例设置保持原样。
     let mut command = Claude::cli_command(config, None)?;
@@ -1582,15 +1745,45 @@ async fn native_usage(
         "--settings",
         r#"{"disableAllHooks":true}"#,
     ]);
-    let mut child = command
+    enum QuotaChild {
+        Wsl(crate::wsl_gateway::SupervisedWslChild),
+        Local(tokio::process::Child),
+    }
+
+    let is_wsl = !config.is_local();
+    let wsl_token = is_wsl.then(crate::wsl_gateway::next_wsl_token);
+    if let Some(ref token) = wsl_token {
+        crate::wsl_gateway::inject_wsl_token_env(&mut command, token);
+    }
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("无法启动 Claude 额度读取进程")?;
-    let mut writer = child.stdin.take().context("Claude stdin 不可用")?;
-    let mut reader = BufReader::new(child.stdout.take().context("Claude stdout 不可用")?);
+        .kill_on_drop(!is_wsl);
+    let child = command.spawn().context("无法启动 Claude 额度读取进程")?;
+    let mut managed = match wsl_token {
+        Some(token) => QuotaChild::Wsl(crate::wsl_gateway::SupervisedWslChild::from_spawned(
+            child,
+            Some(crate::wsl_gateway::WslTarget::new(
+                &config.distribution,
+                Some(&config.user),
+            )),
+            token,
+        )),
+        None => QuotaChild::Local(child),
+    };
+    let (mut writer, mut reader) = match &mut managed {
+        QuotaChild::Wsl(sup) => {
+            let w = sup.take_stdin().context("Claude stdin 不可用")?;
+            let r = BufReader::new(sup.take_stdout().context("Claude stdout 不可用")?);
+            (w, r)
+        }
+        QuotaChild::Local(local) => {
+            let w = local.stdin.take().context("Claude stdin 不可用")?;
+            let r = BufReader::new(local.stdout.take().context("Claude stdout 不可用")?);
+            (w, r)
+        }
+    };
     let outcome = tokio::time::timeout(QUERY_TIMEOUT, async {
         let initialization = control(
             &mut reader,
@@ -1615,29 +1808,26 @@ async fn native_usage(
     .await;
     drop(writer);
     drop(reader);
-    if tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    match managed {
+        QuotaChild::Wsl(sup) => {
+            let _ = sup.graceful_shutdown().await;
+        }
+        QuotaChild::Local(mut local) => {
+            if tokio::time::timeout(Duration::from_secs(2), local.wait())
+                .await
+                .is_err()
+            {
+                let _ = local.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), local.wait()).await;
+            }
+        }
     }
     outcome.context("Claude 额度读取超时")?
 }
 
 async fn native_time_zone(config: &WslConfig) -> Option<String> {
-    let mut command = Claude::wsl(config).ok()?;
-    command.args(["--cd", "~"]);
-    Claude::wsl_login_exec(&mut command, "sh");
-    command.args(["-c", TIMEZONE_PROBE]);
-    let output = tokio::time::timeout(TIMEZONE_PROBE_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() || output.stdout.len() > MAX_TIMEZONE_PROBE_BYTES {
-        return None;
-    }
-    time_zone_from_probe(&String::from_utf8_lossy(&output.stdout))
+    // 复用 OPT-046 决策 1A 跨后端共享的 15 分钟 WSL 时区内存缓存（RequireRunning 零唤醒）。
+    crate::preferences::wsl_time_zone_cached(&config.distribution, &config.user).await
 }
 
 async fn control(

@@ -7,7 +7,8 @@
 //!    剩余 `stdin` 字节继续原样留给脚本通过 `sys.stdin` / `sys.stdin.buffer` 读取 JSON 请求体；
 //! 3. Base64 脚本体积可能超过 Windows 64 KiB 管道缓冲上限，因此必须以并发非阻塞方式同时驱动
 //!    `stdin` 写入与 `stdout`/`stderr` 有界读取，并整体纳入超时保护，避免管道死锁；
-//! 4. 所有子进程创建一律经 `crate::process::hidden_tokio_command("wsl.exe")` 无窗口启动。
+//! 4. 所有 WSL 子进程创建一律经 `crate::wsl_gateway` 去垫片无窗口构造（`resolve_wsl_executable()` +
+//!    `kill_on_drop(false)`）并托管至 `SupervisedWslChild` 4 阶段有界优雅关闭（OPT-046）。
 
 use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -15,10 +16,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use elves_core::fast_exec::{FastExecError, FastExecOptions, run_tokio_child_fast};
+use elves_core::fast_exec::{
+    FastExecError, POST_EXIT_PIPE_DRAIN_GRACE, PipedChildIoSpec, drive_piped_child_io,
+};
+
+pub(crate) use crate::wsl_gateway::summarize_wsl_diagnostic;
 
 const DEFAULT_SCRIPT_LABEL: &str = "script.py";
-const MAX_DIAGNOSTIC_CHARS: usize = 600;
 
 /// 构造极短的 Python `-c` 引导代码（约 140~160 字符）：
 /// 先从 `stdin` 首行读取单行 Base64 编码脚本并按 `__main__` 执行，
@@ -122,12 +126,10 @@ pub(crate) struct WslPythonCommandOptions<'a> {
     pub capture_stderr: bool,
 }
 
-/// 构造默认无窗口、带短 `-c` `stdin` 引导与 `kill_on_drop(true)` 的 `wsl.exe` 命令。
-pub(crate) fn build_wsl_python_command(
+fn configure_wsl_python_exec_args(
+    command: &mut tokio::process::Command,
     opts: &WslPythonCommandOptions<'_>,
-) -> tokio::process::Command {
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args(["--distribution", opts.distribution, "--user", opts.user]);
+) {
     if let Some(cd) = opts.cd {
         command.args(["--cd", cd]);
     }
@@ -147,7 +149,16 @@ pub(crate) fn build_wsl_python_command(
         } else {
             Stdio::null()
         })
-        .kill_on_drop(true);
+        .kill_on_drop(false);
+}
+
+/// 构造默认无窗口、去垫片寻址、带短 `-c` `stdin` 引导且 `kill_on_drop(false)` 的受管 WSL 命令。
+pub(crate) fn build_wsl_python_command(
+    opts: &WslPythonCommandOptions<'_>,
+) -> tokio::process::Command {
+    let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
+    command.args(["--distribution", opts.distribution, "--user", opts.user]);
+    configure_wsl_python_exec_args(&mut command, opts);
     command
 }
 
@@ -170,6 +181,184 @@ pub(crate) enum RunError {
     Io(#[from] std::io::Error),
 }
 
+impl From<crate::wsl_gateway::WslStoppedError> for RunError {
+    fn from(err: crate::wsl_gateway::WslStoppedError) -> Self {
+        Self::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, err))
+    }
+}
+
+impl RunError {
+    /// 若错误源于 `WakePolicy::RequireRunning` 拦截已停止的 WSL 发行版，返回结构化 [`WslStoppedError`]。
+    pub(crate) fn wsl_stopped_error(&self) -> Option<&crate::wsl_gateway::WslStoppedError> {
+        match self {
+            Self::Io(err) => err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<crate::wsl_gateway::WslStoppedError>()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_wsl_stopped(&self) -> bool {
+        self.wsl_stopped_error().is_some()
+    }
+}
+
+/// 带 `WakePolicy` 门控与 `SupervisedWslChild` 4 阶段优雅关闭的 WSL Python 一次性执行入口。
+pub(crate) async fn run_wsl_python_with_policy(
+    opts: &WslPythonCommandOptions<'_>,
+    script_args: &[&str],
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    policy: crate::wsl_gateway::WakePolicy,
+) -> Result<RunOutput, RunError> {
+    let target = crate::wsl_gateway::WslTarget::new(opts.distribution, Some(opts.user));
+    let supervised = crate::wsl_gateway::SupervisedWslChild::spawn_wsl(target, policy, |cmd| {
+        configure_wsl_python_exec_args(cmd, opts);
+        cmd.args(script_args);
+    })
+    .await
+    .map_err(|err| match err {
+        crate::wsl_gateway::SupervisedSpawnError::Stopped(stopped) => RunError::from(stopped),
+        crate::wsl_gateway::SupervisedSpawnError::Io(io_err) => RunError::Io(io_err),
+    })?;
+    run_supervised_child_with_stdin(
+        supervised,
+        stdin_payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .await
+}
+
+/// 供 `wsl_worker` 在同一次 `AllowWake` 已记录唤醒后回退一次性执行的受管入口（避免重复累计 `wake_count`）。
+pub(crate) async fn run_wsl_python_oneshot_after_wake_check(
+    opts: &WslPythonCommandOptions<'_>,
+    script_args: &[&str],
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<RunOutput, RunError> {
+    let target = crate::wsl_gateway::WslTarget::new(opts.distribution, Some(opts.user));
+    let token = crate::wsl_gateway::next_wsl_token();
+    let mut cmd = build_wsl_python_command(opts);
+    crate::wsl_gateway::inject_wsl_token_env(&mut cmd, &token);
+    cmd.args(script_args);
+    let child = cmd.spawn().map_err(RunError::Io)?;
+    let supervised =
+        crate::wsl_gateway::SupervisedWslChild::from_spawned(child, Some(target), token);
+    run_supervised_child_with_stdin(
+        supervised,
+        stdin_payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .await
+}
+
+struct AbortTasksOnDrop {
+    handles: Vec<tokio::task::AbortHandle>,
+}
+
+impl AbortTasksOnDrop {
+    fn new(handles: Vec<tokio::task::AbortHandle>) -> Self {
+        Self { handles }
+    }
+
+    fn abort_all(&mut self) {
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.handles.clear();
+    }
+}
+
+impl Drop for AbortTasksOnDrop {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+/// 以 `SupervisedWslChild` 4 阶段优雅关闭托管并发 `stdin`/`stdout`/`stderr` 执行：
+/// 复用 `elves_core::fast_exec::drive_piped_child_io` 公共管道原语；超时、输出超限、I/O 故障或外层 `select!` 取消时，
+/// 先中止读写任务释放 `stdin` 发 EOF，再经 `SupervisedWslChild` 4 阶段优雅回收，杜绝 0ms `start_kill` 与即时强杀 `ProcessJob`。
+pub(crate) async fn run_supervised_child_with_stdin(
+    supervised: crate::wsl_gateway::SupervisedWslChild,
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<RunOutput, RunError> {
+    Box::pin(run_supervised_child_with_stdin_inner(
+        supervised,
+        stdin_payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    ))
+    .await
+}
+
+async fn run_supervised_child_with_stdin_inner(
+    mut supervised: crate::wsl_gateway::SupervisedWslChild,
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<RunOutput, RunError> {
+    let stdin = supervised.take_stdin();
+    let stdout = supervised.take_stdout();
+    let stderr = supervised.take_stderr();
+    // 声明顺序位于 `supervised` 之后：若本 Future 被外部取消，Drop 逆序先 abort 掉 write_task 释放 stdin，
+    // 再触发 `SupervisedWslChild::drop` 走 4 阶段优雅收尾。
+    let mut task_guard = AbortTasksOnDrop::new(Vec::new());
+    let result = drive_piped_child_io(
+        (stdin, stdout, stderr),
+        PipedChildIoSpec {
+            stdin_payload: Some(stdin_payload),
+            timeout,
+            max_stdout_bytes,
+            max_stderr_bytes,
+            enforce_stdout_limit: true,
+            drain_grace: POST_EXIT_PIPE_DRAIN_GRACE,
+        },
+        |w, o, e| {
+            task_guard.handles = vec![w, o, e];
+            supervised.wait()
+        },
+    )
+    .await;
+
+    match result {
+        Ok(output) => {
+            task_guard.disarm();
+            Ok(RunOutput {
+                status: output.status,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
+        }
+        Err(failure) => {
+            task_guard.abort_all();
+            let _ = supervised.graceful_shutdown().await;
+            Err(match failure.error {
+                FastExecError::Timeout(d) => RunError::Timeout(d),
+                FastExecError::StdoutLimitExceeded { limit } => {
+                    RunError::StdoutLimitExceeded { limit }
+                }
+                FastExecError::Io(err) => RunError::Io(err),
+            })
+        }
+    }
+}
+
 /// 带授权守卫的并发管道执行错误分类：
 /// 明确区分“尚未向子进程写入任何字节前的授权/策略拒绝”与“提交后运行期失败（结果未知）”。
 #[derive(Debug)]
@@ -183,9 +372,10 @@ pub(crate) enum GuardedRunError {
 /// 并发驱动 `stdin` 写入、`stdout` 有界读取与 `stderr` 截断排空，并将全过程纳入超时保护：
 /// - 杜绝 Base64 脚本超过 Windows 64 KiB 管道缓冲时先同步 `write_all` 引发的死锁；
 /// - 写 `stdin` 容忍子进程提前退出导致的 `BrokenPipe` / `ERROR_NO_DATA (232)`，以继续采集真实 `stderr` 诊断与退出码；
-/// - `stdout` 超出 `max_stdout_bytes` 时立即中断返回 `RunError::StdoutLimitExceeded`，并显式强杀回收子进程；
+/// - `stdout` 超出 `max_stdout_bytes` 时立即中断返回 `RunError::StdoutLimitExceeded`，并经 `SupervisedWslChild` 优雅回收子进程；
 /// - `stderr` 读取前 `max_stderr_bytes` 诊断字节后继续排空至 EOF，避免子进程写满 OS 管道阻塞退出；
-/// - 超时或任一 I/O 失败时主动 `start_kill()` 并短等回收子进程，不依赖异步 `drop` 延迟清理。
+/// - 超时或任一 I/O 失败时先关 `stdin` 经 4 阶段优雅回收，杜绝 0ms `start_kill` 与即时强杀 `ProcessJob`。
+#[cfg(test)]
 pub(crate) async fn run_child_with_stdin(
     child: tokio::process::Child,
     stdin_payload: Vec<u8>,
@@ -193,26 +383,26 @@ pub(crate) async fn run_child_with_stdin(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<RunOutput, RunError> {
-    let opts = FastExecOptions::new(timeout, max_stdout_bytes, max_stderr_bytes)
-        .with_diagnostic_context("wsl_python", "wsl.exe");
-    match run_tokio_child_fast(child, Some(stdin_payload), opts).await {
-        Ok(out) => Ok(RunOutput {
-            status: out.status,
-            stdout: out.stdout,
-            stderr: out.stderr,
-        }),
-        Err(FastExecError::Timeout(d)) => Err(RunError::Timeout(d)),
-        Err(FastExecError::StdoutLimitExceeded { limit }) => {
-            Err(RunError::StdoutLimitExceeded { limit })
-        }
-        Err(FastExecError::Io(err)) => Err(RunError::Io(err)),
-    }
+    let supervised = crate::wsl_gateway::SupervisedWslChild::from_spawned(
+        child,
+        None,
+        crate::wsl_gateway::next_wsl_token(),
+    );
+    run_supervised_child_with_stdin(
+        supervised,
+        stdin_payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .await
 }
 
 /// 在 `ServiceDispatchGuard` 授权核验与同步提交通过后，再以并发有界管道驱动子进程 `stdin`/`stdout`/`stderr`：
-/// - 授权拒绝或只读策略拦截时返回 `GuardedRunError::BeforeDispatch`，子进程未收到任何输入字节并立即经 `kill_on_drop` 清理；
+/// - 授权拒绝或只读策略拦截时返回 `GuardedRunError::BeforeDispatch`，子进程未收到任何输入字节并立即经 `SupervisedWslChild` 优雅清理；
 /// - 一旦授权提交通过，所有后续写入、读取、超时或输出超限错误均归类为 `GuardedRunError::AfterDispatch`（结果未知），
 ///   确保写操作不出现无超时 `stdin.write_all` 死锁或无界 `wait_with_output()` OOM。
+#[cfg(test)]
 pub(crate) async fn run_child_with_guarded_stdin(
     child: tokio::process::Child,
     stdin_payload: Vec<u8>,
@@ -221,10 +411,18 @@ pub(crate) async fn run_child_with_guarded_stdin(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<RunOutput, GuardedRunError> {
-    let permit = guard
-        .prepare_dispatch()
-        .await
-        .map_err(GuardedRunError::BeforeDispatch)?;
+    let supervised = crate::wsl_gateway::SupervisedWslChild::from_spawned(
+        child,
+        None,
+        crate::wsl_gateway::next_wsl_token(),
+    );
+    let permit = match guard.prepare_dispatch().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            let _ = supervised.graceful_shutdown().await;
+            return Err(GuardedRunError::BeforeDispatch(err));
+        }
+    };
     let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
     let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let queued = std::sync::Arc::clone(&dispatched);
@@ -235,6 +433,7 @@ pub(crate) async fn run_child_with_guarded_stdin(
         Ok(())
     }));
     if let Err(err) = commit {
+        let _ = supervised.graceful_shutdown().await;
         if dispatched.load(std::sync::atomic::Ordering::Acquire) {
             return Err(GuardedRunError::AfterDispatch(RunError::Io(
                 std::io::Error::other(err.to_string()),
@@ -242,104 +441,30 @@ pub(crate) async fn run_child_with_guarded_stdin(
         }
         return Err(GuardedRunError::BeforeDispatch(err));
     }
-    let payload = rx.await.map_err(|_| {
-        GuardedRunError::AfterDispatch(RunError::Io(std::io::Error::other(
-            "WSL Python 请求载荷通道已关闭",
-        )))
-    })?;
-    run_child_with_stdin(child, payload, timeout, max_stdout_bytes, max_stderr_bytes)
-        .await
-        .map_err(GuardedRunError::AfterDispatch)
-}
-
-fn is_likely_utf16le(bytes: &[u8]) -> bool {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return true;
-    }
-    if bytes.len() < 2 || !bytes.contains(&0) {
-        return false;
-    }
-    let mut total_pairs = 0usize;
-    let mut le_ascii_pairs = 0usize;
-    let mut be_ascii_pairs = 0usize;
-    for pair in bytes.chunks_exact(2) {
-        total_pairs += 1;
-        if pair[1] == 0 && pair[0] != 0 {
-            le_ascii_pairs += 1;
-        } else if pair[0] == 0 && pair[1] != 0 {
-            be_ascii_pairs += 1;
-        }
-    }
-    if le_ascii_pairs == 0 || le_ascii_pairs < be_ascii_pairs {
-        return false;
-    }
-    // 无 BOM 时需与偶发夹带 NUL 的 UTF-8 区分：
-    // - 含中文的 UTF-16LE 字节流通常不是合法 UTF-8；
-    // - 纯英文/符号的 UTF-16LE（如 `W\0s\0l\0/...`）至少半数双字节对的高字节为 0。
-    std::str::from_utf8(bytes).is_err() || le_ascii_pairs.saturating_mul(2) >= total_pairs
-}
-
-/// 将 UTF-16LE 字节切片解码为字符串：
-/// 剥离可选前导 UTF-16LE BOM（`0xFF 0xFE`）及解码后的前导 `\u{feff}`，
-/// 按 2 字节小端配对解码（忽略奇数长度末尾孤字节），保留末尾 `\0`。
-pub(crate) fn decode_utf16le_bytes(body: &[u8]) -> String {
-    let body = body.strip_prefix(&[0xFF, 0xFE]).unwrap_or(body);
-    let units: Vec<u16> = body
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    String::from_utf16_lossy(&units)
-        .trim_start_matches('\u{feff}')
-        .to_owned()
-}
-
-/// 解码 `wsl.exe` 及其内部 Linux 进程输出：
-/// 自动识别带 BOM 或无 BOM 的 UTF-16LE `wsl.exe` 系统报错（如 `Wsl/Service/WSAENOBUFS`），
-/// 否则按 UTF-8 lossy 解码，避免异常信息乱码或静默丢失。
-pub(crate) fn decode_wsl_text(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    if is_likely_utf16le(bytes) {
-        return decode_utf16le_bytes(bytes)
-            .trim_end_matches('\0')
-            .to_string();
-    }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8_lossy(body)
-        .trim_start_matches('\u{feff}')
-        .trim_end_matches('\0')
-        .to_owned()
-}
-
-/// 从 `stderr` / `stdout` 提取单行、有界长度的可读 WSL 诊断文本（优先 `stderr`，为空时回退 `stdout`）。
-pub(crate) fn summarize_wsl_diagnostic(stderr: &[u8], stdout: &[u8]) -> String {
-    let raw = {
-        let err_text = decode_wsl_text(stderr);
-        if !err_text.trim().is_empty() {
-            err_text
-        } else {
-            decode_wsl_text(stdout)
+    let payload = match rx.await {
+        Ok(payload) => payload,
+        Err(_) => {
+            let _ = supervised.graceful_shutdown().await;
+            return Err(GuardedRunError::AfterDispatch(RunError::Io(
+                std::io::Error::other("WSL Python 请求载荷通道已关闭"),
+            )));
         }
     };
-    let collapsed = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let mut chars = collapsed.chars();
-    let truncated: String = chars.by_ref().take(MAX_DIAGNOSTIC_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
+    run_supervised_child_with_stdin(
+        supervised,
+        payload,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .await
+    .map_err(GuardedRunError::AfterDispatch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wsl_gateway::probe::decode_wsl_text;
 
     /// 若本机存在可用的 Python 3 解释器则返回其命令名，严格走 `hidden_tokio_command`。
     async fn detect_local_python3() -> Option<&'static str> {
@@ -349,7 +474,7 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true);
+                .kill_on_drop(false);
             if let Ok(output) = cmd.output().await
                 && output.status.success()
             {
@@ -470,10 +595,114 @@ mod tests {
             summarize_wsl_diagnostic(b"  \r\n  ", &with_bom),
             "Wsl/Service/WSAENOBUFS 内存不足"
         );
-        let long_err = "x".repeat(MAX_DIAGNOSTIC_CHARS + 50);
+        let long_err = "x".repeat(600 + 50);
         let summary = summarize_wsl_diagnostic(long_err.as_bytes(), b"");
         assert!(summary.ends_with("..."));
-        assert_eq!(summary.chars().count(), MAX_DIAGNOSTIC_CHARS + 3);
+        assert_eq!(summary.chars().count(), 600 + 3);
+    }
+
+    #[test]
+    fn build_wsl_python_command_uses_de_shimmed_wsl_executable() {
+        let cmd = build_wsl_python_command(&WslPythonCommandOptions {
+            distribution: "opt046-test-distro",
+            user: "elves-test",
+            cd: Some("~"),
+            login_shell: false,
+            python_args: &["-I", "-u"],
+            script_label: "probe.py",
+            capture_stderr: true,
+        });
+        assert_eq!(
+            cmd.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_wsl_python_with_policy_blocks_stopped_wsl_without_wake() {
+        let distro = "opt046-wsl-python-stopped";
+        let _guard = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let before = crate::wsl_gateway::metrics_snapshot();
+        let err = run_wsl_python_with_policy(
+            &WslPythonCommandOptions {
+                distribution: distro,
+                user: "elves-test",
+                cd: None,
+                login_shell: false,
+                python_args: &["-I", "-u"],
+                script_label: "stopped.py",
+                capture_stderr: true,
+            },
+            &[],
+            Vec::new(),
+            Duration::from_secs(2),
+            4096,
+            1024,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .expect_err("RequireRunning 在 Stopped 发行版下必须拦截");
+        assert!(err.is_wsl_stopped());
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert_eq!(after.wake_count, before.wake_count);
+        assert!(after.blocked_stopped_count >= before.blocked_stopped_count + 1);
+    }
+
+    #[tokio::test]
+    async fn run_supervised_child_with_stdin_gracefully_recovers_on_cancel_without_stage4() {
+        let python = require_local_python3().await;
+        let before = crate::wsl_gateway::metrics_snapshot();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("supervised_cancel_graceful.txt");
+        let marker_str = marker.to_string_lossy().into_owned();
+        let script = r#"import pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+sys.stdin.read()
+time.sleep(0.25)
+path.write_text("stage1-graceful", encoding="utf-8")
+"#;
+        let mut cmd = crate::process::hidden_tokio_command(python);
+        cmd.args(["-u", "-c", script, &marker_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+        let child = cmd.spawn().expect("spawn graceful finisher");
+        let pid = child.id().expect("child pid");
+        let supervised = crate::wsl_gateway::SupervisedWslChild::from_spawned(
+            child,
+            None,
+            crate::wsl_gateway::next_wsl_token(),
+        );
+        let fut = run_supervised_child_with_stdin(
+            supervised,
+            b"payload".to_vec(),
+            Duration::from_secs(10),
+            4096,
+            1024,
+        );
+        tokio::select! {
+            _ = fut => panic!("不应在 40ms 内提前完成"),
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && (!marker.is_file() || elves_core::process::process_id_is_running(pid))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            "stage1-graceful",
+            "select! 取消时不得瞬杀受管子进程，必须在 Stage 1 窗口内允许其自然完成收尾"
+        );
+        assert!(
+            !elves_core::process::process_id_is_running(pid),
+            "取消后受管子进程必须经 Stage 1 EOF 优雅退出"
+        );
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert!(after.stage1_eof_exits >= before.stage1_eof_exits + 1);
+        assert_eq!(after.stage4_forced_kills, before.stage4_forced_kills);
     }
 
     async fn require_local_python3() -> &'static str {
@@ -504,7 +733,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let child = cmd.spawn().expect("spawn local python3");
         let output =
             run_child_with_stdin(child, payload, Duration::from_secs(10), 64 * 1024, 4 * 1024)
@@ -529,7 +758,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let child = cmd.spawn().expect("spawn local python3 -u");
         let output =
             run_child_with_stdin(child, payload, Duration::from_secs(10), 64 * 1024, 4 * 1024)
@@ -551,7 +780,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let child = cmd.spawn().expect("spawn claude_usage_stats.py");
         let output = run_child_with_stdin(
             child,
@@ -592,7 +821,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let child = cmd.spawn().expect("spawn native_delete.py");
         let output = run_child_with_stdin(
             child,
@@ -616,6 +845,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_child_with_stdin_enforces_limits_timeout_and_broken_pipe_diagnostics() {
+        let _metrics_guard = crate::wsl_gateway::stage_metrics_test_lock().lock().await;
         let python = require_local_python3().await;
 
         // 1) stdout 超限时立即截停返回 StdoutLimitExceeded。
@@ -624,7 +854,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let err = run_child_with_stdin(
             cmd.spawn().unwrap(),
             Vec::new(),
@@ -645,7 +875,7 @@ mod tests {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(false);
         let output = run_child_with_stdin(
             cmd.spawn().unwrap(),
             vec![b'Z'; 100 * 1024],
@@ -668,7 +898,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let err = run_child_with_stdin(
             cmd.spawn().unwrap(),
             Vec::new(),
@@ -723,7 +953,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let err = run_child_with_guarded_stdin(
             cmd.spawn().unwrap(),
             b"secret".to_vec(),
@@ -745,7 +975,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let err = run_child_with_guarded_stdin(
             cmd.spawn().unwrap(),
             b"secret".to_vec(),
@@ -767,7 +997,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false);
         let payload = encode_script_and_stdin_payload(
             "import sys; sys.stdout.write('ok:' + sys.stdin.read())",
             b"hello",

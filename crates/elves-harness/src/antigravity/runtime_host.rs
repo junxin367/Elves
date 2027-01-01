@@ -152,12 +152,25 @@ impl Antigravity {
     ) -> anyhow::Result<HostLaunchSpec> {
         let effective_cwd = c.effective_cwd().to_owned();
         let _stage = crate::send_timing::stage("agyResolveEnvMs");
+        let wake_policy = crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserSendOrCreate,
+        );
+        // OPT-046（MUST-2）：用户主动创建/恢复/发送进入宿主解析时先经 AllowWake 记账并刷新前台活跃时钟，
+        // 并将 AllowWake 透传给 app_data_dir 探测，避免 Stopped WSL 下被 RequireRunning 静默吞成 None。
+        if !c.config.is_local() {
+            crate::wsl_gateway::check_wsl_wake(&c.config.distribution, wake_policy).await?;
+        }
         let gemini_root = self.resolve_gemini_root(&c.config).await;
         let app_data_dir = if create_new || c.native_id.is_empty() {
             None
         } else {
-            self.resolve_session_app_data_dir(&c.config, gemini_root.clone(), &c.native_id)
-                .await
+            self.resolve_session_app_data_dir_with_policy(
+                &c.config,
+                gemini_root.clone(),
+                &c.native_id,
+                wake_policy,
+            )
+            .await
         };
         // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
         let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {

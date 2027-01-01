@@ -51,7 +51,10 @@ pub(super) struct Pool {
 }
 
 enum Request {
-    Read(oneshot::Sender<anyhow::Result<Value>>),
+    Read(
+        crate::wsl_gateway::WakePolicy,
+        oneshot::Sender<anyhow::Result<Value>>,
+    ),
     Stop,
 }
 struct Monitor {
@@ -107,7 +110,12 @@ impl Pool {
         }
     }
 
-    pub(super) async fn read(&self, config: &EnvConfig, scope: &str) -> anyhow::Result<Value> {
+    pub(super) async fn read(
+        &self,
+        config: &EnvConfig,
+        scope: &str,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<Value> {
         const MAX_RETRIES: u8 = 2;
         let key = config.instance_id();
         self.wait_closing(&key).await;
@@ -164,7 +172,7 @@ impl Pool {
                 let monitor = &monitors[&key];
                 (
                     monitor.alive.clone(),
-                    monitor.sender.send(Request::Read(reply)),
+                    monitor.sender.send(Request::Read(wake_policy, reply)),
                 )
             };
             if send_res.is_err() {
@@ -277,13 +285,13 @@ fn start(config: EnvConfig, scope: String) -> anyhow::Result<Monitor> {
             let alive_flag = worker_alive.clone();
             let _alive = WorkerAlive(worker_alive);
             let mut terminal = None;
-            while let Ok(Request::Read(reply)) = receiver.recv_timeout(IDLE_TIMEOUT) {
+            while let Ok(Request::Read(wake_policy, reply)) = receiver.recv_timeout(IDLE_TIMEOUT) {
                 if worker_stop.load(Ordering::Acquire) {
                     break;
                 }
                 let result = (|| {
                     if terminal.is_none() {
-                        terminal = Some(Terminal::start(&worker_config)?);
+                        terminal = Some(Terminal::start(&worker_config, wake_policy)?);
                     }
                     terminal.as_mut().unwrap().query(&worker_stop)
                 })();
@@ -627,7 +635,10 @@ mod tests {
         let reader = {
             let pool = pool.clone();
             let cfg = cfg.clone();
-            tokio::spawn(async move { pool.read(&cfg, "new").await })
+            tokio::spawn(async move {
+                pool.read(&cfg, "new", crate::wsl_gateway::WakePolicy::RequireRunning)
+                    .await
+            })
         };
         closing_rx.await.unwrap();
         // 旧监控仍在 150ms 退出等待期间，全局 monitors 锁必须已经释放，可立即获取。
@@ -667,7 +678,14 @@ mod tests {
                 thread: Some(thread2),
             },
         );
-        let rebuilt_err = pool.read(&cfg, "rebuild").await.unwrap_err();
+        let rebuilt_err = pool
+            .read(
+                &cfg,
+                "rebuild",
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .unwrap_err();
         assert!(
             rebuilt_err.to_string().contains("无法启动 AGY 后台 TUI"),
             "首次 RecvError 后应安全重建一次 monitor 并尝试启动终端: {rebuilt_err:#}"
@@ -688,7 +706,14 @@ mod tests {
                 thread: None,
             },
         );
-        let send_rebuilt_err = pool.read(&cfg, "send-rebuild").await.unwrap_err();
+        let send_rebuilt_err = pool
+            .read(
+                &cfg,
+                "send-rebuild",
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .unwrap_err();
         assert!(
             send_rebuilt_err
                 .to_string()
@@ -729,7 +754,7 @@ mod tests {
         let ok_alive = Arc::new(AtomicBool::new(true));
         let ok_stop = Arc::new(AtomicBool::new(false));
         let ok_thread = std::thread::spawn(move || {
-            while let Ok(Request::Read(reply)) = ok_rx.recv() {
+            while let Ok(Request::Read(_, reply)) = ok_rx.recv() {
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
         });
@@ -763,7 +788,10 @@ mod tests {
         let reader = {
             let pool = pool.clone();
             let cfg = cfg.clone();
-            tokio::spawn(async move { pool.read(&cfg, "ok").await })
+            tokio::spawn(async move {
+                pool.read(&cfg, "ok", crate::wsl_gateway::WakePolicy::RequireRunning)
+                    .await
+            })
         };
         other_closing_rx.await.unwrap();
         // 失活监控仍在锁外 join 等待期间，全局 monitors 锁必须已释放。
@@ -837,7 +865,14 @@ mod tests {
             );
         }
 
-        let err = pool.read(&cfg, "target").await.unwrap_err();
+        let err = pool
+            .read(
+                &cfg,
+                "target",
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .unwrap_err();
         assert!(
             target_old_finished.load(Ordering::Acquire),
             "第二段锁发现本 key 失活后必须回到第一段锁安全 join 旧线程再重建"
@@ -1075,7 +1110,7 @@ fn prepare_local_workspace(directory: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// 统一收口 Antigravity 后台无窗口 ConPTY / PTY 命令构造（供额度采集与 `/rewind` 共享，保持单一审计入口）。
-pub(super) fn hidden_conpty_command(program: &str) -> CommandBuilder {
+pub(super) fn hidden_conpty_command(program: impl AsRef<std::ffi::OsStr>) -> CommandBuilder {
     CommandBuilder::new(program)
 }
 
@@ -1094,7 +1129,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
         ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
         let linux_directory = wsl_temp_directory(directory).context("AGY 监控目录无效")?;
         trusted_workspace = format!("{linux_directory}/workspace");
-        cmd = hidden_conpty_command("wsl.exe");
+        cmd = hidden_conpty_command(crate::wsl_gateway::resolve_wsl_executable());
         // 目标发行版、用户、Home 与登录环境必须一致；WSL 回调也在该环境运行，不借用宿主机的 CLI 或账号。
         // 先经 `--cd ~` 进入登录环境，再切入本次监控新建的空白 workspace 子目录，避免把用户主目录暴露为工作区或触发信任弹窗。
         // 同时显式注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，防止后台 TUI 触发自动更新衍生子进程。
@@ -1179,7 +1214,14 @@ fn run_wsl_file_command_with_args_and_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    if !config.is_local() {
+        crate::wsl_gateway::wake_policy::check_wsl_wake_sync(
+            &config.distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .ok()?;
+    }
+    let mut command = crate::process::hidden_command(crate::wsl_gateway::resolve_wsl_executable());
     command.args([
         "--distribution",
         &config.distribution,
@@ -1201,14 +1243,32 @@ fn run_wsl_file_command_with_args_and_timeout(
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let handle = tokio::runtime::Handle::try_current().ok()?;
-    let output = handle
-        .block_on(async { tokio::time::timeout(timeout, command.output()).await })
-        .ok()?
-        .ok()?;
-    (output.status.success() && output.stdout.len() <= MAX_OUTPUT + 256).then_some(output.stdout)
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let max_bytes = MAX_OUTPUT + 256;
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout_pipe {
+            let _ = (&mut reader)
+                .take((max_bytes + 1) as u64)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        }
+        buf
+    });
+    let status = match elves_core::process::wait_child_with_timeout(
+        &mut child,
+        timeout,
+        Duration::from_millis(20),
+        true,
+        |_| {},
+    ) {
+        elves_core::process::ChildWaitOutcome::Exited(status) => status,
+        _ => return None,
+    };
+    let stdout = out_thread.join().ok()?;
+    (status.success() && stdout.len() <= max_bytes).then_some(stdout)
 }
 
 // WSL 清理脚本（rewind_tui 与 quota_tui 共用）：
@@ -1377,7 +1437,16 @@ struct Terminal {
     _lease: super::agy_update::AgyProcessLease,
 }
 impl Terminal {
-    fn start(config: &EnvConfig) -> anyhow::Result<Self> {
+    fn start(
+        config: &EnvConfig,
+        wake_policy: crate::wsl_gateway::WakePolicy,
+    ) -> anyhow::Result<Self> {
+        if !config.is_local() {
+            crate::wsl_gateway::wake_policy::check_wsl_wake_sync(
+                &config.distribution,
+                wake_policy,
+            )?;
+        }
         // 额度监控是后台辅助进程：不算会话活动，更新前由调度器关闭它。
         let lease = super::agy_update::lease_helper(config);
         let builder = tempfile::Builder::new()

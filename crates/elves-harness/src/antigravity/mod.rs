@@ -4247,8 +4247,8 @@ impl Antigravity {
             .is_some_and(|state| now < state.next_allowed_at)
     }
 
-    /// 被动后台 WSL 运行态门禁：检查目标发行版当前是否处于 `Running` 状态（命中 5s 共享缓存），
-    /// 绝不为后台会话发现或外部占用扫描冷启动已停止的 WSL 发行版。
+    /// 被动后台 WSL 运行态门禁：检查目标发行版当前是否处于 `Running` 状态（统一经 `wsl_gateway` `RequireRunning` 准入），
+    /// 绝不为后台会话发现、30s 延迟删盘、启动引导复核或外部占用扫描冷启动已停止的 WSL 发行版。
     pub(super) async fn is_wsl_running(&self, distribution: &str) -> bool {
         if distribution.is_empty() {
             return false;
@@ -4260,9 +4260,18 @@ impl Antigravity {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            return crate::preferences::distribution_in_running_list(distribution, &running);
+            let ok = crate::preferences::distribution_in_running_list(distribution, &running);
+            if !ok {
+                crate::wsl_gateway::record_blocked_stopped();
+            }
+            return ok;
         }
-        crate::preferences::is_wsl_distribution_running(distribution).await
+        crate::wsl_gateway::check_wsl_wake(
+            distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_ok()
     }
 
     /// 返回最近一次只读会话发现缓存的错误描述（不触发进程启动）。
@@ -4301,12 +4310,17 @@ impl Antigravity {
         let Some(c) = self.load_syncable_discovered_conversation(id).await? else {
             return Ok(false);
         };
+        // OPT-046（MUST-2）：后台被动发现同步严禁唤醒已停止的 WSL 发行版。
+        if !c.config.is_local() && !self.is_wsl_running(&c.config.distribution).await {
+            return Ok(false);
+        }
         let effective_cwd = c.effective_cwd().to_owned();
         let app_data_dir = self
-            .resolve_session_app_data_dir(
+            .resolve_session_app_data_dir_with_policy(
                 &c.config,
                 self.resolve_gemini_root(&c.config).await,
                 &c.native_id,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
             )
             .await;
         // 后台 ACP 同步会短暂以 `session/load` 打开目标原生会话；持有过渡租约直至 `client.close()` 退出释放锁句柄，
@@ -4317,8 +4331,16 @@ impl Antigravity {
             Some(id),
             "sync_discovered",
         );
-        let (client, mut channels) =
-            AcpClient::spawn(&c.config, &c.cwd, &c.linux_cwd, app_data_dir, false, None).await?;
+        let (client, mut channels) = AcpClient::spawn(
+            &c.config,
+            &c.cwd,
+            &c.linux_cwd,
+            app_data_dir,
+            false,
+            None,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await?;
         let mut updates = Vec::new();
         let outcome = async {
             let deadline = tokio::time::Instant::now() + acp::HANDSHAKE_RPC_TIMEOUT;

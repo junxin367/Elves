@@ -2818,3 +2818,60 @@ async fn active_shared_enqueue_degrades_stalled_sync_and_queue_edit_bypasses_ses
     .await
     .expect("后台脱离运行的 shared_sync 收尾后必须清空 channel.pending");
 }
+
+#[tokio::test]
+async fn opt046_1b4_verify_pending_steerings_background_never_wakes_stopped_wsl() {
+    let (_dir, service, mut c) = crate::claude::tests::fixture();
+    let stopped_distro = "opt046-stopped-steering-verify";
+    let _override_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(stopped_distro, false);
+    service
+        .steering_recheck_interval_ms
+        .store(25, Ordering::Release);
+    c.shared = true;
+    c.resumed = true;
+    c.config = WslConfig {
+        distribution: stopped_distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    c.remote_queue.upsert_pending_steering(PendingSteering {
+        id: "steer-stopped-1".into(),
+        native_uuid: "11111111-1111-4111-8111-111111111111".into(),
+        payload: json!({"prompt": "停机 WSL 下的待生效引导"}),
+        display_content: json!([{"type":"text","text":"停机 WSL 下的待生效引导"}]),
+        device_id: "local".into(),
+        key_id: String::new(),
+        created_at: 1000,
+        sent_at_ms: 1000,
+        restore_before_ids: Vec::new(),
+        released: false,
+        verifying_cancel: false,
+        cancel_requested: false,
+    });
+    crate::claude::tests::insert_conversation(&service, &c).await;
+
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(stopped_distro);
+    let b0 =
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(stopped_distro);
+    service.spawn_verify_pending_steerings(c.id.clone());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    service.set_reconnect_enabled(false);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(stopped_distro, w0, b0, 1);
+    assert!(
+        service.processes.lock().await.is_empty(),
+        "Stopped WSL 拦截后不得拉起任何会话进程"
+    );
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .remote_queue
+            .pending_steering("steer-stopped-1")
+            .is_some(),
+        "未拿到退出证据前必须保留待生效引导，不误退回"
+    );
+}

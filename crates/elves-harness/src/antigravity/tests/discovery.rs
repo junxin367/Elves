@@ -4225,3 +4225,323 @@ async fn opt061_r3_must3_upgrade_concurrent_reuse_and_fork_no_self_lock() {
     v2_client.close().await;
     v1_client.close().await;
 }
+
+fn open_stopped_wsl_agy_for_test(
+    distro: &str,
+) -> (
+    crate::wsl_gateway::wake_policy::TestWslRunningOverride,
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    EnvConfig,
+) {
+    let guard = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = EnvConfig {
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        executable: "/usr/local/bin/agy".into(),
+    };
+    (guard, dir, ag, cfg)
+}
+
+#[tokio::test]
+async fn opt046_must1_stopped_wsl_agy_models_skills_detail_history_degrade_without_wake() {
+    let distro = "opt046-must1-agy-stopped";
+    let (_stopped, dir, ag, cfg) = open_stopped_wsl_agy_for_test(distro);
+    let tid = "antigravity-must1-stopped";
+    let cwd = format!(r"\\wsl.localhost\{distro}\home\elves-test\proj");
+    let _conv = persist_test_conv_with_goal(
+        &ag,
+        tid,
+        "00000000-0000-4000-8000-000000000101",
+        &cfg,
+        &cwd,
+        None,
+    )
+    .await;
+
+    let before_wakes = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let before_blocked =
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    // 1) 无缓存停机 WSL：detail / history / session_models(true, true) / skills_in(true) 全部 Ok + wslStopped=true + 0 唤醒。
+    let detail = ag.detail_authorized(tid, None).await.unwrap();
+    let history = ag
+        .history_authorized(&json!({"threadId": tid}), None)
+        .await
+        .unwrap();
+    assert_eq!(detail["ok"], true);
+    assert_eq!(history["ok"], true);
+
+    let sm = ag.session_models(tid, true, true).await.unwrap();
+    assert_eq!(sm["ok"], true);
+    assert_eq!(sm["wslStopped"], true);
+    assert_eq!(sm["catalogComplete"], false);
+
+    let sk_err = ag.skills_in(cfg.clone(), &cwd, true).await.unwrap_err();
+    assert_eq!(
+        sk_err
+            .downcast_ref::<crate::ApiError>()
+            .map(crate::ApiError::status_code),
+        Some(503),
+        "无缓存停机 AGY 调用 skills_in 必须返回 503 避免毒化前端缓存"
+    );
+
+    // 2) 写入本机 state_dir L2 持久化目录与内置命令后，即使 force=true 也纯本机恢复并标 wslStopped=true，0 唤醒。
+    let inst_id = cfg.instance_id();
+    let seed_id = ag.update_quota_identity(&cfg, None).await;
+    let id_a = ag
+        .update_quota_identity(
+            &cfg,
+            Some((&seed_id.scope, Some("a@example.test".into()), None, false)),
+        )
+        .await;
+    let scope_a_hash = Antigravity::hash_account_scope(&id_a.scope);
+    let models = json!({"ok": true, "data": [{"id": "gemini-4-neon", "displayName": "Neon"}]});
+    let cmds = vec![json!({"name": "boost", "command": "boost"})];
+    seed_opt061_persisted_catalog(&ag, &inst_id, &models, &cmds, "1.9.0", scope_a_hash, false);
+
+    let sm_cached = ag.session_models(tid, true, true).await.unwrap();
+    assert_eq!(sm_cached["wslStopped"], true);
+    assert_eq!(sm_cached["catalogComplete"], false);
+    assert_eq!(sm_cached["data"][0]["id"], "gemini-4-neon");
+
+    let sk_cached = ag.skills_in(cfg.clone(), &cwd, true).await.unwrap();
+    assert_eq!(sk_cached["wslStopped"], true);
+    assert_eq!(sk_cached["data"][0]["name"], "boost");
+
+    // 2a) 冷重启正向：空内存 quota_identities 下经本机 SQLite account_profiles 校验仍可恢复同账号 A 命令。
+    let ag_cold_a = Antigravity::open_for_test(dir.path()).unwrap();
+    let sk_cold_a = ag_cold_a.skills_in(cfg.clone(), &cwd, true).await.unwrap();
+    assert_eq!(sk_cold_a["wslStopped"], true);
+    assert_eq!(sk_cold_a["data"][0]["name"], "boost");
+
+    // 2b) OPT-061 隔离（热内存）：切至账号 B 后停机降级绝不复活账号 A 命令（skills 返 503）；登出后 models 退回空降级。
+    {
+        let mut identities = ag.quota_identities.lock().await;
+        let entry = identities.get_mut(&inst_id).expect("已缓存账号 A 身份");
+        entry.scope = "acct-scope-b".into();
+        entry.email = Some("b@example.test".into());
+    }
+    let sk_other_err = ag.skills_in(cfg.clone(), &cwd, true).await.unwrap_err();
+    assert_eq!(
+        sk_other_err
+            .downcast_ref::<crate::ApiError>()
+            .map(crate::ApiError::status_code),
+        Some(503)
+    );
+
+    {
+        let mut identities = ag.quota_identities.lock().await;
+        identities
+            .get_mut(&inst_id)
+            .expect("已缓存账号身份")
+            .signed_out = true;
+    }
+    let sm_signed_out = ag.session_models(tid, true, true).await.unwrap();
+    assert_eq!(sm_signed_out["wslStopped"], true);
+    assert_eq!(sm_signed_out["catalogComplete"], false);
+    assert_eq!(sm_signed_out["data"].as_array().map(Vec::len), Some(0));
+
+    // 2c) OPT-061 隔离（冷重启）：空内存 quota_identities 回退纯本机 SQLite，切号 B 不复活旧命令且不污染内存，登出清空 models 且 skills 返 503。
+    let id_b = ag_cold_a
+        .update_quota_identity(
+            &cfg,
+            Some((&id_a.scope, Some("b@example.test".into()), None, false)),
+        )
+        .await;
+    assert_ne!(id_b.scope, id_a.scope);
+    let ag_cold_b = Antigravity::open_for_test(dir.path()).unwrap();
+    let sk_cold_b_err = ag_cold_b
+        .skills_in(cfg.clone(), &cwd, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        sk_cold_b_err
+            .downcast_ref::<crate::ApiError>()
+            .map(crate::ApiError::status_code),
+        Some(503)
+    );
+    assert!(
+        ag_cold_b.instance_command_catalogs.lock().await.is_empty(),
+        "冷重启切号后严禁污染内存命令缓存"
+    );
+
+    let id_out = ag_cold_b
+        .update_quota_identity(&cfg, Some((&id_b.scope, None, None, true)))
+        .await;
+    assert!(id_out.signed_out);
+    let ag_cold_out = Antigravity::open_for_test(dir.path()).unwrap();
+    let sm_cold_out = ag_cold_out.session_models(tid, true, true).await.unwrap();
+    assert_eq!(sm_cold_out["wslStopped"], true);
+    assert_eq!(sm_cold_out["catalogComplete"], false);
+    assert_eq!(sm_cold_out["data"].as_array().map(Vec::len), Some(0));
+    let sk_cold_out_err = ag_cold_out
+        .skills_in(cfg.clone(), &cwd, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        sk_cold_out_err
+            .downcast_ref::<crate::ApiError>()
+            .map(crate::ApiError::status_code),
+        Some(503)
+    );
+
+    // 3) 网关计数真源：底层 AcpClient::spawn_helper(RequireRunning) 在停机 WSL 必被网关拦住。
+    assert!(
+        AcpClient::spawn_helper(
+            &cfg,
+            "",
+            "~",
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+    );
+
+    crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(
+        distro,
+        before_wakes,
+        before_blocked,
+        5,
+    );
+}
+
+#[tokio::test]
+async fn opt046_must2_agy_foreground_wakeup_and_app_data_dir_policy() {
+    let distro = "opt046-must2-agy-wake";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let gemini_root = dir.path().join("fake-gemini-must2");
+    let nid = "00000000-0000-4000-8000-000000000202";
+    let ide_conv_dir = gemini_root.join("antigravity-ide").join("conversations");
+    std::fs::create_dir_all(&ide_conv_dir).unwrap();
+    std::fs::write(ide_conv_dir.join(format!("{nid}.pb")), b"pb").unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+    let cfg = EnvConfig {
+        distribution: distro.into(),
+        user: "elves-test".into(),
+        executable: "/usr/local/bin/agy".into(),
+    };
+    let tid = "antigravity-must2-conv";
+    let cwd = format!(r"\\wsl.localhost\{distro}\home\elves-test\proj");
+    let conv = persist_test_conv_with_goal(&ag, tid, nid, &cfg, &cwd, None).await;
+
+    // a) 先置空闲 600s，随后 Stopped WSL 下调用 resolve_host_launch_spec：
+    //    必须走 AllowWake 解析出非默认 antigravity-ide、递增 wake_count 并刷新 idle_duration < 5s。
+    crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(distro, Duration::from_secs(600));
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let spec = ag.resolve_host_launch_spec(&conv, false).await.unwrap();
+    let w1 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    assert_eq!(
+        spec.app_data_dir,
+        Some("antigravity-ide"),
+        "Stopped WSL 主动启动宿主不得被 RequireRunning 吞掉非默认 app_data_dir"
+    );
+    assert!(w1 > w0, "resolve_host_launch_spec 必须递增 wake_count");
+    assert!(
+        crate::wsl_gateway::idle_duration(distro) < Duration::from_secs(5),
+        "主动启动宿主必须刷新前台活跃时钟"
+    );
+
+    // 同步对照：无 test_gemini_root 时，RequireRunning 对 Stopped WSL UNC 路径零唤醒拦截；
+    // 而 resolve_host_launch_spec 透传 AllowWake 不递增 blocked_stopped_count。
+    let ag_unc = Antigravity::open_for_test(tempfile::tempdir().unwrap().path()).unwrap();
+    let unc_root = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\.gemini"));
+    let w2 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b2 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(
+        ag_unc
+            .probe_session_app_data_dir_with_policy(
+                &cfg,
+                Some(unc_root),
+                nid,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .is_err()
+    );
+    let w3 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b3 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert_eq!(w3, w2);
+    assert!(b3 > b2);
+
+    // b) 模拟 Harness 已运行 >5 分钟且无活跃宿主（此时 60s 额度轮询应暂停），
+    //    触发一次 AGY WSL 前台会话动作（如复用热宿主路径 setPermissions）后，idle_duration 立刻刷新且额度轮询不提前误停。
+    crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(distro, Duration::from_secs(600));
+    let now = 2_000_000_000_000u64;
+    let usage = json!({"observedAtMs": now - 60_000, "windows": [{"resetAtMs": now + 3_600_000}]});
+    assert!(
+        crate::preferences::should_pause_running_wsl_quota_poll(distro, false, 0, &usage, now),
+        "前置校验：空闲 600s 时应触发 5 分钟保眠暂停"
+    );
+    let ctrl_dir = tempfile::tempdir().unwrap();
+    let controller = crate::HarnessController::new(ctrl_dir.path().to_path_buf()).unwrap();
+    let dev = controller
+        .auth
+        .attach_test_desktop_device("agy-must2-desktop")
+        .await;
+    let auth = controller.authorization(dev, None);
+    let _ = ag
+        .command(
+            "setPermissions",
+            &json!({"threadId": tid, "permissionMode": "default"}),
+            &auth,
+        )
+        .await;
+    assert!(
+        crate::wsl_gateway::idle_duration(distro) < Duration::from_secs(300),
+        "AGY WSL 前台会话动作必须刷新发行版空闲时钟"
+    );
+    assert!(
+        !crate::preferences::should_pause_running_wsl_quota_poll(distro, false, 0, &usage, now),
+        "前台动作后 allow_wsl_quota_probe 不得提前误停"
+    );
+}
+
+#[tokio::test]
+async fn opt046_r2_must4_account_profile_for_settings_passive_zero_wake() {
+    let distro = "opt046-r2m4-agy-profile";
+    let (_stopped, _dir, ag, cfg) = open_stopped_wsl_agy_for_test(distro);
+    let inst_id = cfg.instance_id();
+    let seed = ag.update_quota_identity(&cfg, None).await;
+    let _ = ag
+        .update_quota_identity(
+            &cfg,
+            Some((&seed.scope, Some("a@example.test".into()), None, false)),
+        )
+        .await;
+    {
+        let mut map = ag.quota_identities.lock().await;
+        let id = map.get_mut(&inst_id).expect("已缓存账号");
+        id.native_at = 1;
+        assert!(id.needs_email_revalidate());
+    }
+    assert!(
+        crate::instances::validate_instance_env_config(&cfg).is_ok(),
+        "测试夹具 WSL 配置必须通过前置校验，避免空测假绿"
+    );
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    let (email, _) = ag
+        .account_profile_for_settings_with_options(&cfg, true, false)
+        .await;
+    assert_eq!(email.as_deref(), Some("a@example.test"));
+    let b_immediate =
+        crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(
+        b_immediate >= b0 + 2,
+        "被动 account_profile_for_settings 遇 Stopped WSL 须在 quota_identity(+1) 与早退门控(+1) 同步命中 RequireRunning"
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !ag.quota_usage_cache.lock().await.contains_key(&inst_id),
+        "被动设置页查询遇 Stopped WSL 不得派发后台 schedule_quota_probe"
+    );
+    assert_eq!(
+        crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro),
+        w0
+    );
+}

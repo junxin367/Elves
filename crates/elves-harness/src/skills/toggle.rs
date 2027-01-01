@@ -170,9 +170,13 @@ impl actions::ToggleExtensionOps for SkillsEndpoint {
     }
 
     async fn reload_after_all_failed(ctx: &http::ExtensionRequestCtx) -> Result<Value, SkillError> {
-        let (live_after, seq) = load_live_state(&ctx.state, false)
-            .await
-            .map_err(post_commit_read_error)?;
+        let (live_after, seq) = load_live_state(
+            &ctx.state,
+            false,
+            crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+        )
+        .await
+        .map_err(post_commit_read_error)?;
         Ok(build_matrix_json(
             &live_after,
             seq,

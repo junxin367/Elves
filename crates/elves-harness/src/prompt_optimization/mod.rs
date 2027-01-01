@@ -320,13 +320,20 @@ pub(crate) async fn resolve_target_engine(
     }
     if instance_id.starts_with("claude:") {
         // 用户要求：提示词优化禁用 Claude 账号登录方式，仅允许 API 接入模式的 Claude 实例。
+        // OPT-046：本入口仅由前台执行提示词优化或显式保存配置触发，允许唤醒停机 WSL 核验 settings.json。
         let environments = crate::preferences::detect(&controller.state_dir, false).await;
         let inst_id = instance_id.to_owned();
         let is_api_mode = tokio::task::spawn_blocking(move || {
-            crate::instance_settings::is_claude_instance_api_mode(&environments, &inst_id)
+            crate::instance_settings::check_claude_instance_api_mode_with_policy(
+                &environments,
+                &inst_id,
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+                ),
+            )
         })
         .await
-        .unwrap_or(false);
+        .map_err(|e| ApiError::new(500, format!("检查 Claude 接入模式失败：{e}")))??;
         if !is_api_mode {
             return Err(ApiError::new(
                 400,

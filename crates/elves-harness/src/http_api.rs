@@ -1726,12 +1726,13 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
     }
 }
 
-pub(super) async fn workspace_context(
+pub(super) async fn workspace_context_with_policy(
     state: &WebState,
     payload: &Value,
     authorization: &HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<PathBuf, ApiError> {
-    workspace_file_context(state, payload, authorization)
+    workspace_file_context_with_policy(state, payload, authorization, wake_policy)
         .await
         .map(|(cwd, _)| cwd)
 }
@@ -1740,6 +1741,23 @@ pub(super) async fn workspace_file_context(
     state: &WebState,
     payload: &Value,
     authorization: &HarnessAuthorization,
+) -> Result<(PathBuf, Value), ApiError> {
+    workspace_file_context_with_policy(
+        state,
+        payload,
+        authorization,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        ),
+    )
+    .await
+}
+
+pub(super) async fn workspace_file_context_with_policy(
+    state: &WebState,
+    payload: &Value,
+    authorization: &HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<(PathBuf, Value), ApiError> {
     let identity = workspace_identity(payload)?;
     let guidance = HARNESS_READ_GUIDANCE;
@@ -1791,6 +1809,16 @@ pub(super) async fn workspace_file_context(
         )
     {
         return Err(ApiError::new(400, "仅支持本机磁盘上的项目变更"));
+    }
+    // OPT-046（1-c1 / MUST-3）：在任何 9P std::fs::canonicalize 之前按 wake_policy 门控 WSL UNC 路径：
+    // - RequireRunning 遇停机 WSL 时跳过 canonicalize（0 次 9P 访问），原样返回路径交上层返回结构化 wslStopped 降级；
+    // - AllowWake 则先记账 wake_count 并刷新前台活跃时钟，再正常规范化路径。
+    if crate::wsl_gateway::guard_wsl_unc_path(&path, wake_policy)
+        .await
+        .is_err()
+    {
+        authorization.check().await.map_err(authorization_error)?;
+        return Ok((path, result));
     }
     let path = tokio::task::spawn_blocking(move || {
         let path = std::fs::canonicalize(path)

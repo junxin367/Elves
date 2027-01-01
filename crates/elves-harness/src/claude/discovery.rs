@@ -29,18 +29,33 @@ impl Claude {
             return Ok(process);
         }
         let process = self
-            .spawn_native_reader_process(config, "discovery")
+            .spawn_native_reader_process(
+                config,
+                "discovery",
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
             .await?;
         state.process = Some(process.clone());
         state.last_used_at = Some(Instant::now());
         Ok(process)
     }
 
-    /// 快通道读取器：专用于单会话 `read_history`、`holders`、`release_holders`、子代理与指标回填，
-    /// 与全量 `discover` 目录扫描物理隔离在不同 Python 进程中，消除后台扫描卡死用户切会话。
+    /// 快通道读取器（默认被动 `RequireRunning` 零唤醒）：专用于单会话 `read_history`、`holders`、
+    /// `release_holders`、子代理与指标回填，与全量 `discover` 目录扫描物理隔离。
     pub(super) async fn native_fast_reader(
         self: &Arc<Self>,
         config: &WslConfig,
+    ) -> anyhow::Result<Arc<Process>> {
+        self.native_fast_reader_with_policy(config, crate::wsl_gateway::WakePolicy::RequireRunning)
+            .await
+    }
+
+    /// 带显式 `WakePolicy` 的快通道读取器：主动新建/目录信任确认传 `AllowWake(UserSendOrCreate)`，
+    /// 被动历史扫描与后台刷新传 `RequireRunning`。
+    pub(super) async fn native_fast_reader_with_policy(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        wake_policy: crate::wsl_gateway::WakePolicy,
     ) -> anyhow::Result<Arc<Process>> {
         #[cfg(test)]
         {
@@ -73,7 +88,9 @@ impl Claude {
             state.last_used_at = Some(Instant::now());
             return Ok(process);
         }
-        let process = self.spawn_native_reader_process(config, "fast").await?;
+        let process = self
+            .spawn_native_reader_process(config, "fast", wake_policy)
+            .await?;
         state.process = Some(process.clone());
         state.last_used_at = Some(Instant::now());
         Ok(process)
@@ -309,6 +326,7 @@ impl Claude {
                     let at = row["updatedAt"].as_u64().unwrap_or(0);
                     if at > c.updated_at {
                         c.updated_at = at;
+                        c.external_transcript_dirty = true;
                         changed = true;
                     }
                     for (target, key) in [(&mut c.model, "model"), (&mut c.effort, "effort")] {
@@ -321,49 +339,40 @@ impl Claude {
                     }
                     if row["nativeStatus"].is_object() && c.native_status != row["nativeStatus"] {
                         c.native_status = row["nativeStatus"].clone();
+                        c.external_transcript_dirty = true;
+                        changed = true;
+                    }
+                } else if !connected.contains(&c.id) {
+                    // OPT-046（1-b5）：解耦 discovered，对已钝化的托管历史会话同样感知外部原生 JSONL 更新，
+                    // 仅置轻量 external_transcript_dirty 水位，严格保留用户自定义标题与项目归属。
+                    let at = row["updatedAt"].as_u64().unwrap_or(0);
+                    let status_changed =
+                        row["nativeStatus"].is_object() && c.native_status != row["nativeStatus"];
+                    if (at > c.updated_at || status_changed) && !c.external_transcript_dirty {
+                        c.external_transcript_dirty = true;
                         changed = true;
                     }
                 }
                 continue;
             }
-            let c = Conversation {
-                backend: claude_backend(),
-                id: format!("claude-{}", uuid::Uuid::new_v4()),
-                native_id: native.into(),
+            let mut c = Conversation::new_empty(
+                format!("claude-{}", uuid::Uuid::new_v4()),
+                native.into(),
                 project_id,
                 cwd,
-                linux_cwd: linux_cwd.into(),
-                config: config.clone(),
-                title: title.into(),
-                model: row["model"].as_str().unwrap_or("").into(),
-                effort: row["effort"].as_str().unwrap_or("").into(),
-                permission_mode: None,
-                permission_revision: 0,
-                created_at: row["createdAt"].as_u64().unwrap_or(0),
-                updated_at: row["updatedAt"].as_u64().unwrap_or(0),
-                pinned: false,
-                unread: false,
-                deleted: false,
-                resumed: true,
-                turns: Turns::default(),
-                last_turn_status: String::new(),
-                shared: true,
-                native_status: row["nativeStatus"].clone(),
-                token_usage: Value::Null,
-                native_control: Value::Null,
-                native_clients: BTreeMap::new(),
-                queued_messages: vec![],
-                remote_queue: RemoteQueue::default(),
-                live_preview: None,
-                compaction_anchor: None,
-                discovered: true,
-                native_title: title.into(),
-                native_history_head: String::new(),
-                spent_requests: BTreeMap::new(),
-                compaction_model_restore: None,
-                staged_batches: Vec::new(),
-                last_turn_outcome: Value::Null,
-            };
+                linux_cwd.into(),
+                config.clone(),
+                title.into(),
+                true,
+            );
+            c.model = row["model"].as_str().unwrap_or("").into();
+            c.effort = row["effort"].as_str().unwrap_or("").into();
+            c.created_at = row["createdAt"].as_u64().unwrap_or(0);
+            c.updated_at = row["updatedAt"].as_u64().unwrap_or(0);
+            c.resumed = true;
+            c.native_status = row["nativeStatus"].clone();
+            c.discovered = true;
+            c.native_title = title.into();
             saved.conversations.insert(c.id.clone(), c);
             changed = true;
             inserted = true;
@@ -422,17 +431,82 @@ impl Claude {
         })
     }
 
-    /// 读取前是否需要补读原生历史：只有发现项或有待确认原生命令、且本程序没有接入这个会话时才需要。
-    pub(super) async fn needs_discovery_sync(&self, id: &str) -> anyhow::Result<bool> {
-        let wanted = {
-            let conversations = self.saved.read_snapshot();
-            let c = conversations
-                .get(id)
-                .filter(|c| !c.deleted)
-                .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
-            c.discovered || Self::has_pending_native_control(c)
+    /// OPT-046（1-b5）：轻量探测原生 JSONL 文件的 `(mtime_ms, size)`（只做 `stat`，绝不读取文件内容）；
+    /// WSL 路径必须先通过 `guard_wsl_unc_path_sync(..., RequireRunning)` 门控，绝不隐式唤醒停机 WSL。
+    pub(super) fn probe_native_transcript_meta(&self, c: &Conversation) -> Option<(u64, u64)> {
+        if !c.shared || c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() {
+            return None;
+        }
+        let projects_dir = if c.config.is_local() {
+            Claude::local_claude_home().ok()?.join("projects")
+        } else {
+            if !cfg!(windows) {
+                return None;
+            }
+            let user_home = if c.config.user == "root" {
+                "root".to_owned()
+            } else {
+                format!("home\\{}", c.config.user)
+            };
+            let unc = PathBuf::from(format!(
+                r"\\wsl.localhost\{}\{}\.claude\projects",
+                c.config.distribution, user_home
+            ));
+            if crate::wsl_gateway::guard_wsl_unc_path_sync(
+                &unc,
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            unc
         };
-        Ok(wanted && !self.has_live_process(id).await)
+        let files = local::find_session_jsonl(&projects_dir, &c.native_id);
+        let mut best: Option<(u64, u64)> = None;
+        for path in files {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let size = meta.len();
+            let candidate = (mtime_ms, size);
+            if best.is_none_or(|cur| candidate > cur) {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    /// 读取前是否需要补读原生历史（OPT-046 1-b5 解耦 `discovered`）：
+    /// 任意无存活连接的已钝化共享会话，当存在 `discovered`、`external_transcript_dirty`、待确认原生命令或
+    /// 原生 JSONL `(mtime_ms, size)` 变化时按需只读同步。
+    pub(super) async fn needs_discovery_sync(&self, id: &str) -> anyhow::Result<(bool, bool)> {
+        let c = self.conversation(id).await?;
+        if !c.config.is_local()
+            && self
+                .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
+            // Stopped WSL：绝不唤醒、不做 9P stat，直接回报 wsl_stopped = true 走 SQLite 缓存。
+            return Ok((false, true));
+        }
+        if self.has_live_process(id).await {
+            return Ok((false, false));
+        }
+        let transcript_changed = self.probe_native_transcript_meta(&c).is_some_and(|meta| {
+            meta != (c.transcript_mtime_ms, c.transcript_size) && (meta.0 > 0 || meta.1 > 0)
+        });
+        let wanted = c.discovered
+            || c.external_transcript_dirty
+            || Self::has_pending_native_control(&c)
+            || transcript_changed;
+        Ok((wanted, false))
     }
 
     /// OPT-055：异步轻量判断会话是否已有正文内容，绝不调用 `c.turns.is_empty()` 唤醒冷会话 `TurnSlot`。
@@ -447,11 +521,12 @@ impl Claude {
             .is_some_and(|path| std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2))
     }
 
+    /// 返回 `Ok(true)` 表示目标 WSL 当前处于 `Stopped` 态（已零唤醒短路，调用方直读 SQLite 缓存并附离线提示）。
     pub(super) async fn sync_discovered(
         self: &Arc<Self>,
         id: &str,
         authorization: Option<&HarnessAuthorization>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.sync_discovered_inner(id, authorization, true, false)
             .await
     }
@@ -462,24 +537,47 @@ impl Claude {
         authorization: Option<&HarnessAuthorization>,
         clear_unread_on_missing: bool,
         bypass_recent_dedup: bool,
-    ) -> anyhow::Result<()> {
-        // 用户要求缩短操作等待：多数读取（会话已由本程序接入，或本来就不是发现项）不需要补读，
+    ) -> anyhow::Result<bool> {
+        // 用户要求缩短操作等待：多数读取（会话已由本程序接入，或未发生变化）不需要补读，
         // 不能为了做这个判断而排在可能持续数十秒的发送、停止之后；确实要补读时才取会话锁并重新判断。
-        if !self.needs_discovery_sync(id).await? {
-            return Ok(());
+        let (needs_sync, wsl_stopped) = self.needs_discovery_sync(id).await?;
+        if wsl_stopped {
+            return Ok(true);
+        }
+        if !needs_sync {
+            return Ok(false);
         }
         let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let guard = lock.lock_owned().await;
         let c = self.conversation(id).await?;
+        if !c.config.is_local()
+            && self
+                .check_wsl_wake(&c.config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                .await
+                .is_err()
+        {
+            return Ok(true);
+        }
         let pending_control = Self::has_pending_native_control(&c);
-        if (!c.discovered && !pending_control) || self.has_live_process(id).await {
-            return Ok(());
+        let probed_meta = self.probe_native_transcript_meta(&c);
+        let transcript_changed = probed_meta.is_some_and(|meta| {
+            meta != (c.transcript_mtime_ms, c.transcript_size) && (meta.0 > 0 || meta.1 > 0)
+        });
+        if (!c.discovered
+            && !c.external_transcript_dirty
+            && !pending_control
+            && !transcript_changed)
+            || self.has_live_process(id).await
+        {
+            return Ok(false);
         }
         // 切换会话时前端并发请求 /api/read/thread 与 /api/read/history，两者会在 self.lock(id) 上先后进入此处；
-        // 1500ms 内刚成功同步且无待确认原生控制指令时直接复用最新快照，避免对同一大 JSONL 连做两次全量传输与投影。
+        // 1500ms 内刚成功同步且无待确认原生控制指令/外部文件变化时直接复用最新快照，避免对同一大 JSONL 连做两次全量传输与投影。
         let has_existing_content = self.conversation_has_any_content_async(&c, id).await;
         if !bypass_recent_dedup
             && !pending_control
+            && !c.external_transcript_dirty
+            && !transcript_changed
             && has_existing_content
             && self
                 .discovered_synced_at
@@ -488,7 +586,7 @@ impl Claude {
                 .get(id)
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
         {
-            return Ok(());
+            return Ok(false);
         }
         // 已通过去重判定准备重新同步（含 bypass_recent_dedup=true）：先在持锁状态下作废旧时间戳，
         // 覆盖 native_fast_reader / read_history / apply_shared_snapshot 失败或取消的全部路径。
@@ -534,6 +632,30 @@ impl Claude {
                 .apply_shared_snapshot(&id_owned, &generation, &frame, json!({}), track_unread)
                 .await;
             if applied.is_ok() {
+                // 刷新轻量水位与文件指纹，避免同一未变 JSONL 重复触发只读同步。
+                let _ = service
+                    .change_if_changed(|saved| {
+                        let Some(cur) = saved.conversations.get_mut_silent(&id_owned) else {
+                            return Ok(((), false));
+                        };
+                        let mut changed = false;
+                        if cur.external_transcript_dirty {
+                            cur.external_transcript_dirty = false;
+                            changed = true;
+                        }
+                        if let Some((mtime_ms, size)) = probed_meta
+                            && (cur.transcript_mtime_ms != mtime_ms || cur.transcript_size != size)
+                        {
+                            cur.transcript_mtime_ms = mtime_ms;
+                            cur.transcript_size = size;
+                            changed = true;
+                        }
+                        if changed {
+                            saved.conversations.touch();
+                        }
+                        Ok(((), changed))
+                    })
+                    .await;
                 let mut synced = service
                     .discovered_synced_at
                     .lock()
@@ -546,7 +668,7 @@ impl Claude {
                 }
                 synced.insert(id_owned, Instant::now());
             }
-            applied
+            applied.map(|()| false)
         })
         .await
         .context("Claude 发现会话快照提交任务异常")?
@@ -1015,7 +1137,7 @@ impl Claude {
         if Self::is_subagent_id(id) {
             return self.subagent_detail(id).await;
         }
-        self.sync_discovered(id, authorization).await?;
+        let wsl_stopped = self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
         // OPT-055：热会话沿用内存计算；冷会话（`loaded_arc()` 为 None）绝不调用 `c.turns.as_arcs()`/`len()`/`last()`
         // 水合 `TurnSlot`，改经 SQLite 只读单页查询获取总轮次数与最新 1 轮构造 `historyFingerprint`。
@@ -1104,7 +1226,14 @@ impl Claude {
                     .collect::<Vec<_>>()
             );
         }
-        Ok(json!({"ok":true,"thread":thread,"nativeBridge":"claude"}))
+        if wsl_stopped {
+            thread["wslStopped"] = json!(true);
+        }
+        let mut resp = json!({"ok":true,"thread":thread,"nativeBridge":"claude"});
+        if wsl_stopped {
+            resp["wslStopped"] = json!(true);
+        }
+        Ok(resp)
     }
 
     fn turns_need_metrics_backfill<T: std::borrow::Borrow<Value>>(
@@ -1231,6 +1360,45 @@ impl Claude {
         );
     }
 
+    /// OPT-046（1-b5）：冷会话遇 `Stopped` WSL 或原生 JSONL 未变时的轻量统计回退（零唤醒、零大文件重读）。
+    fn cold_metrics_fallback_response(
+        &self,
+        id: &str,
+        c_snapshot: &Conversation,
+        cold_readonly_turns: Option<(Vec<Value>, String, bool)>,
+        wsl_stopped: bool,
+    ) -> Value {
+        let (turns_for_base, sig_opt, cacheable) = match cold_readonly_turns {
+            Some((turns, sig, cacheable)) => (turns, Some(sig), cacheable),
+            None => (
+                c_snapshot
+                    .turns
+                    .loaded_arc()
+                    .map(|arc| arc.iter().map(|t| (**t).clone()).collect())
+                    .unwrap_or_default(),
+                None,
+                false,
+            ),
+        };
+        let last_in_progress = turns_for_base
+            .last()
+            .is_some_and(|t| t["status"] == "inProgress");
+        let cold_live_active = Self::is_cold_active_for_metrics(c_snapshot, Some(&turns_for_base));
+        let base = Self::metrics_base_for_cold_turns(c_snapshot, &turns_for_base, cold_live_active);
+        if cacheable
+            && !cold_live_active
+            && !last_in_progress
+            && let Some(sig) = sig_opt
+        {
+            self.store_cold_metrics_base(id, c_snapshot, sig, &base);
+        }
+        let mut result = crate::session_metrics::with_cache_expiry(base, &c_snapshot.native_id);
+        if wsl_stopped {
+            result["wslStopped"] = json!(true);
+        }
+        result
+    }
+
     pub async fn session_metrics(self: &Arc<Self>, id: &str) -> anyhow::Result<Value> {
         let (c_snapshot, loaded_turns, missing_spent) = {
             let conversations = self.saved.read_snapshot();
@@ -1252,6 +1420,7 @@ impl Claude {
                 .collect();
             (c.clone(), c.turns.loaded_arc(), missing_spent)
         };
+        let mut cold_readonly_turns: Option<(Vec<Value>, String, bool)> = None;
         // OPT-055（RW-1）：热会话沿用内存轮次检查与统计；冷会话（`loaded_turns` 为 None）先查有界基线缓存，
         // 未命中再锁外异步只读轻量 `session_turns`（零触碰/零解压 `session_item_outputs`），
         // 已封顶非活跃冷会话首次读取后同样写入有界缓存，使第 2 次及后续 15s 空闲轮询 0 次 SQLite 查询。
@@ -1314,6 +1483,38 @@ impl Claude {
                     &c_snapshot.native_id,
                 ));
             }
+            cold_readonly_turns = Some((readonly_turns, start_sig, cacheable));
+        }
+        // OPT-046（1-b5）：冷会话在目标 WSL 处于 Stopped 态，或原生 JSONL `(mtime_ms, size)` 未变化且此前已核验过时，
+        // 直接返回轻量统计缓存，绝不唤醒停机 WSL 或在 15s 轮询中反复重读几十 MiB 原生 JSONL。
+        let wsl_stopped = !c_snapshot.config.is_local()
+            && self
+                .check_wsl_wake(
+                    &c_snapshot.config,
+                    crate::wsl_gateway::WakePolicy::RequireRunning,
+                )
+                .await
+                .is_err();
+        let probed_transcript_meta = if wsl_stopped {
+            None
+        } else {
+            self.probe_native_transcript_meta(&c_snapshot)
+        };
+        let transcript_unchanged_after_check = probed_transcript_meta.is_some_and(|meta| {
+            self.cold_metrics_transcript_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .copied()
+                == Some(meta)
+        });
+        if wsl_stopped || (cold_readonly_turns.is_some() && transcript_unchanged_after_check) {
+            return Ok(self.cold_metrics_fallback_response(
+                id,
+                &c_snapshot,
+                cold_readonly_turns,
+                wsl_stopped,
+            ));
         }
         let backfill = (
             c_snapshot.config,
@@ -1331,6 +1532,16 @@ impl Claude {
                 None,
             )
             .await?;
+        if let Some(meta) = probed_transcript_meta {
+            let mut checked = self
+                .cold_metrics_transcript_checked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if checked.len() >= 256 && !checked.contains_key(id) {
+                checked.clear();
+            }
+            checked.insert(id.to_owned(), meta);
+        }
         anyhow::ensure!(
             frame["native_id"] == backfill.1 && frame["messages"].is_array(),
             "Claude 统计原生身份不匹配"
@@ -1488,7 +1699,7 @@ impl Claude {
         if Self::is_subagent_id(id) {
             return self.subagent_history(payload).await;
         }
-        self.sync_discovered(id, authorization).await?;
+        let wsl_stopped = self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
         // 阶段 0.6（0.6-3）/ OPT-055：热会话先检查内存切片，未命中原生轮次时返回待生效引导；
         // 冷会话先走 SQLite 查单轮（防止残留待生效引导遮蔽 SQLite 中已落盘的原生完整轮次），仅确认 404 时再回退。
@@ -1544,6 +1755,12 @@ impl Claude {
                 return Err(err);
             }
         };
+        let attach_wsl_stopped = |mut value: Value| -> Value {
+            if wsl_stopped && value.is_object() {
+                value["wslStopped"] = json!(true);
+            }
+            value
+        };
         match read_result {
             crate::session_store_bridge::HistoryStoreReadResult::Memory(mem) => {
                 if c.remote_queue.has_pending_steerings() {
@@ -1552,10 +1769,13 @@ impl Claude {
                         let mut combined: Vec<Value> =
                             mem.turns.iter().map(|t| (**t).clone()).collect();
                         combined.extend(pending);
-                        return self.history_from_turns_slice(&c, id, &combined, payload, true);
+                        return self
+                            .history_from_turns_slice(&c, id, &combined, payload, true)
+                            .map(attach_wsl_stopped);
                     }
                 }
                 self.history_from_turns_slice(&c, id, &mem.turns, payload, true)
+                    .map(attach_wsl_stopped)
             }
             crate::session_store_bridge::HistoryStoreReadResult::TurnItem {
                 turn_id,
@@ -1564,11 +1784,11 @@ impl Claude {
             } => {
                 let mut turn = stored.into_internal_turn();
                 super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
-                Ok(
+                Ok(attach_wsl_stopped(
                     crate::session_store_bridge::build_history_turn_items_response(
                         id, &turn_id, turn, "claude",
                     ),
-                )
+                ))
             }
             crate::session_store_bridge::HistoryStoreReadResult::Page(page) => {
                 let mut turns: Vec<Value> = page
@@ -1613,7 +1833,7 @@ impl Claude {
                     latest_first.extend(turns);
                     turns = latest_first;
                 }
-                Ok(json!({
+                Ok(attach_wsl_stopped(json!({
                     "ok": true,
                     "threadId": id,
                     "data": turns,
@@ -1623,7 +1843,7 @@ impl Claude {
                     "transcriptEvents": [],
                     "backend": "claude",
                     "sessionPlan": page.latest_plan.unwrap_or_else(|| json!([])),
-                }))
+                })))
             }
         }
     }

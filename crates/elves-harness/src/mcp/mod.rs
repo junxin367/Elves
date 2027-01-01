@@ -61,6 +61,7 @@ async fn load_live_state_uncached(
     state: &WebState,
     force_env: bool,
     store_cache: bool,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<(Arc<LiveMcpState>, Option<Vec<String>>, u64), McpError> {
     let started_seq = mcp_store().current_seq();
     let state_dir = state.controller.state_dir.clone();
@@ -72,7 +73,7 @@ async fn load_live_state_uncached(
     let (doc, rev) =
         reg_res.unwrap_or_else(|_| Err(McpError::new(503, "读取统一 MCP 仓库失败")))?;
     let targets = resolve_targets(&environments, sidebar_ids.as_ref());
-    let snapshots = read_all_snapshots(&targets).await;
+    let snapshots = read_all_snapshots(&targets, &wake_scope).await;
     let sidebar_key = extension_store::sorted_sidebar_key(sidebar_ids.as_ref());
     Ok(mcp_store().finish_load(
         &state.controller.state_dir,
@@ -94,6 +95,7 @@ async fn load_live_state(
     state: &WebState,
     force_env: bool,
     store_cache: bool,
+    wake_scope: crate::extension_store::transport::ExtensionWakeScope,
 ) -> Result<
     (
         model::RegistryDocument,
@@ -103,7 +105,8 @@ async fn load_live_state(
     ),
     McpError,
 > {
-    let (live, _, seq) = load_live_state_uncached(state, force_env, store_cache).await?;
+    let (live, _, seq) =
+        load_live_state_uncached(state, force_env, store_cache, wake_scope).await?;
     Ok((
         live.doc.clone(),
         live.rev.clone(),
@@ -113,7 +116,8 @@ async fn load_live_state(
 }
 
 /// 面向只读查询的短期热缓存 + 单飞合并：
-/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，`force=true` 始终绕过缓存实时重读。
+/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，`force=false` 保持 `RequireRunning` 零唤醒，
+/// `force=true` 显式刷新走 `AllowWake(UserConfigSave)`。
 async fn load_live_state_cached(
     state: &WebState,
     force: bool,
@@ -123,7 +127,13 @@ async fn load_live_state_cached(
         state,
         force,
         |st, force_env| async move {
-            let (live, _, seq) = load_live_state_uncached(&st, force_env, true).await?;
+            let (live, _, seq) = load_live_state_uncached(
+                &st,
+                force_env,
+                true,
+                crate::extension_store::transport::ExtensionWakeScope::for_read(force_env),
+            )
+            .await?;
             Ok((live, seq))
         },
     )
@@ -176,7 +186,13 @@ async fn finalize_mutated_matrix_response(
         updated_snapshots,
         |invalidate| async move { notify_mcp_mutated(state, invalidate) },
         || async {
-            let (live, _, seq) = load_live_state_uncached(state, false, true).await?;
+            let (live, _, seq) = load_live_state_uncached(
+                state,
+                false,
+                true,
+                crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+            )
+            .await?;
             Ok((live, seq))
         },
         post_commit_read_error,

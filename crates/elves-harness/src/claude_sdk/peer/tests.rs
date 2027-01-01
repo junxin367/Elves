@@ -1885,3 +1885,42 @@ async fn t1_peer_never_treats_detached_or_disconnected_as_cli_exited() {
         "interrupt 接回宿主必须只用 attach_only"
     );
 }
+
+#[tokio::test]
+async fn opt046_default_idle_stop_is_five_minutes_and_upper_close_drains_promptly() {
+    assert_eq!(
+        super::super::IDLE_STOP,
+        Duration::from_secs(5 * 60),
+        "2026-12-28 OPT-046 决策 2A：Claude SDK 默认空闲回收阈值必须统一为 5 分钟"
+    );
+    // 上层关闭写端后，idle_loop / emit_loop / preview_loop 必须立即响应 closed_notify 退出，
+    // 在 1 秒内自然闭合上层读端 EOF，绝不卡死在 30 秒 idle_loop 休眠里。
+    let backend = Arc::new(Fake {
+        log: Arc::new(Log::default()),
+        cli: Arc::new(standard_cli),
+        host_exists: false,
+        refuse: false,
+        lossy_hello: false,
+        stop_delay: Duration::ZERO,
+    });
+    let (writer, reader) = super::super::connect(backend, NATIVE, false);
+    let mut reader = BufReader::new(reader);
+    drop(writer);
+    let started = Instant::now();
+    let mut buf = Vec::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        read_res.is_ok(),
+        "上层关闭写端后 peer 必须在 2s 内释放读端 EOF（实耗 {:?}）",
+        started.elapsed()
+    );
+}

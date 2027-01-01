@@ -162,6 +162,8 @@ class Host:
                 and isinstance(cwd, str) and cwd.startswith("/")):
             raise RuntimeError("宿主启动参数无效")
         env = _clean_claude_env()
+        # OPT-046 纵深防御：避免任何意外残留的 WSL 网关令牌透传进独立执行的 claude CLI 进程树。
+        env.pop("ELVES_WSL_TOKEN", None)
         # 用户要求未显式配置自动压缩阈值时默认按 95% 生效；仅在环境与原生 settings(.local).json 均未配置该键时注入，避免覆盖用户或项目显式值。
         default_env = self.spec.get("default_env") or {}
         if isinstance(default_env, dict):
@@ -509,7 +511,12 @@ def serve(session):
 
 
 def start_host(session, spec):
+    # 用户确认（OPT-046）：独立 setsid 执行宿主 host.py --serve 必须脱离短期连接/worker 的进程树追踪，
+    # 派生时显式剥离 ELVES_WSL_TOKEN，防止连接端触发 Stage 2/3 Token 清理时连坐误杀后台 claude CLI。
+    child_env = dict(os.environ)
+    child_env.pop("ELVES_WSL_TOKEN", None)
     child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--serve", "--session", session],
+                             env=child_env,
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, close_fds=True)
     child.stdin.write(json.dumps(spec).encode() + b"\n")

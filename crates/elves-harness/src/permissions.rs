@@ -86,6 +86,14 @@ pub(crate) async fn cache_test_claude_modes(config: &crate::claude::WslConfig, m
         .insert(key, (Instant::now(), modes));
 }
 
+#[cfg(test)]
+pub(crate) async fn clear_test_claude_modes(config: &crate::claude::WslConfig) {
+    let key = format!("{}:{}", config.instance_id(), config.executable);
+    if let Some(cache) = CLAUDE_MODE_CACHE.get() {
+        cache.lock().await.remove(&key);
+    }
+}
+
 // 用户要求菜单只提供 App 的四种选择；read-only 仅兼容旧会话已保存的权限，不再作为网页菜单项。
 pub(super) const CODEX_MODES: &[&str] = &[
     "configured",
@@ -327,11 +335,14 @@ static CLAUDE_MODE_REFRESHING: OnceLock<Mutex<std::collections::BTreeSet<String>
     OnceLock::new();
 
 /// 只运行 --help，不初始化模型、MCP 或用户会话；按实际实例版本识别 manual / default 等名称。
-async fn probe_claude_modes(config: &super::claude::WslConfig) -> Vec<String> {
+async fn probe_claude_modes(
+    config: &super::claude::WslConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Vec<String> {
     let mut command = if config.distribution.is_empty() {
         crate::process::hidden_tokio_command(&config.executable)
     } else {
-        let mut command = crate::process::hidden_tokio_command("wsl.exe");
+        let mut command = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
         command.args([
             "--distribution",
             &config.distribution,
@@ -342,7 +353,7 @@ async fn probe_claude_modes(config: &super::claude::WslConfig) -> Vec<String> {
         command
     };
     command.arg("--help");
-    super::preferences::output(command)
+    super::preferences::output_with_policy(command, wake_policy)
         .await
         .ok()
         .map(|bytes| modes_from_help(&String::from_utf8_lossy(&bytes)))
@@ -352,7 +363,28 @@ async fn probe_claude_modes(config: &super::claude::WslConfig) -> Vec<String> {
 /// 用户要求继续缩短冷启动：每次启动 CLI 前都要核对权限模式名称，过期的清单以前要同步再跑一次
 /// `wsl.exe … claude --help`（实测约 0.3 秒，且在发送的关键路径上）。已有非空清单时即使过期也先使用，
 /// 同时在后台重新探测；CLI 升级后最多一次沿用旧清单，下一次即为新清单。从未探测成功过才同步等待。
+fn settings_access_policy(write: bool) -> crate::wsl_gateway::WakePolicy {
+    if write {
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave)
+    } else {
+        crate::wsl_gateway::WakePolicy::RequireRunning
+    }
+}
+
 pub(super) async fn claude_modes(config: &super::claude::WslConfig) -> Vec<String> {
+    claude_modes_with_policy(
+        config,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+        ),
+    )
+    .await
+}
+
+pub(super) async fn claude_modes_with_policy(
+    config: &super::claude::WslConfig,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Vec<String> {
     let key = format!("{}:{}", config.instance_id(), config.executable);
     let cache = CLAUDE_MODE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     let cached = cache.lock().await.get(&key).cloned();
@@ -371,7 +403,9 @@ pub(super) async fn claude_modes(config: &super::claude::WslConfig) -> Vec<Strin
                     if !refreshing.lock().await.insert(key.clone()) {
                         return;
                     }
-                    let modes = probe_claude_modes(&config).await;
+                    let modes =
+                        probe_claude_modes(&config, crate::wsl_gateway::WakePolicy::RequireRunning)
+                            .await;
                     refreshing.lock().await.remove(&key);
                     // 探测失败得到空清单时保留旧清单，不能让一次失败抹掉已确认的模式名称。
                     if !modes.is_empty() {
@@ -387,24 +421,35 @@ pub(super) async fn claude_modes(config: &super::claude::WslConfig) -> Vec<Strin
         }
         ModePlan::Probe => {}
     }
-    let modes = probe_claude_modes(config).await;
-    cache
-        .lock()
-        .await
-        .insert(key, (Instant::now(), modes.clone()));
+    let probe_policy = match wake_policy {
+        crate::wsl_gateway::WakePolicy::RequireRunning => {
+            crate::wsl_gateway::WakePolicy::RequireRunning
+        }
+        crate::wsl_gateway::WakePolicy::AllowWake(_) => crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::ActiveSessionRecovery,
+        ),
+    };
+    let modes = probe_claude_modes(config, probe_policy).await;
+    if !modes.is_empty() {
+        cache
+            .lock()
+            .await
+            .insert(key, (Instant::now(), modes.clone()));
+    }
     modes
 }
 
-pub(super) async fn configured_claude_mode(
+pub(super) async fn configured_claude_mode_with_policy(
     directory: &Path,
     instance: &str,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<String, ApiError> {
     let environments = super::preferences::detect(directory, false).await;
     let target = config_target(&environments, instance)?;
     if target.backend != "claude" {
         return Err(ApiError::new(400, "Claude 权限配置实例不匹配"));
     }
-    let (text, _) = read_file(&target.path)?;
+    let (text, _) = read_file_with_policy(&target.path, wake_policy)?;
     let settings = global_view("claude", &text)?;
     Ok(settings["permissionMode"]
         .as_str()
@@ -414,6 +459,27 @@ pub(super) async fn configured_claude_mode(
 }
 
 pub(super) fn read_file(path: &Path) -> Result<(String, String), ApiError> {
+    read_file_with_policy(
+        path,
+        crate::wsl_gateway::WakePolicy::AllowWake(crate::wsl_gateway::WakeReason::UserConfigSave),
+    )
+}
+
+/// 按调用方 [`WakePolicy`] 读取实例配置文件：在任何 `std::fs` 9P 访问前先经 `guard_wsl_unc_path_sync` 门控，
+/// 防止 `RequireRunning` 只读路径触碰 `\\wsl.localhost\<stopped_distro>\...` 隐式冷唤醒停机 WSL。
+pub(super) fn read_file_with_policy(
+    path: &Path,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+) -> Result<(String, String), ApiError> {
+    crate::wsl_gateway::guard_wsl_unc_path_sync(path, wake_policy).map_err(|stopped| {
+        ApiError::new(
+            503,
+            format!(
+                "WSL 发行版 {} 当前已停止，暂不自动唤醒以读取实例配置",
+                stopped.distro
+            ),
+        )
+    })?;
     let (bytes, exists) = match elves_core::retry_on_file_locked(|| std::fs::symlink_metadata(path))
     {
         Ok(metadata) => {
@@ -832,12 +898,13 @@ async fn settings_inner(
     let Some(target) = target else {
         return Err(ApiError::new(404, "会话实例暂不可用，请重新检测"));
     };
+    let access_policy = settings_access_policy(write);
     let supported_modes = match &target.claude_config {
-        Some(config) => Some(claude_modes(config).await),
+        Some(config) => Some(claude_modes_with_policy(config, access_policy).await),
         None => None,
     };
     let _serial = config_lock_for(instance, write).await;
-    let (mut text, revision) = read_file(&target.path)?;
+    let (mut text, revision) = read_file_with_policy(&target.path, access_policy)?;
     if write {
         if payload["expectedRevision"] != revision {
             return Err(ApiError::new(409, "实例配置已变化，请重新读取后再保存"));
@@ -865,7 +932,7 @@ async fn settings_inner(
         )
         .await?;
     }
-    let (text, revision) = read_file(&target.path)?;
+    let (text, revision) = read_file_with_policy(&target.path, access_policy)?;
     let settings = global_view(&target.backend, &text)?;
     authorization
         .check()
@@ -1129,8 +1196,9 @@ async fn claude_recap_settings_inner(
         ));
     }
     // 与权限设置共用同实例作用域文件锁及版本检查，防止两个设置页互相覆盖同一实例的 settings.json。
+    let access_policy = settings_access_policy(write);
     let _serial = config_lock_for(instance, write).await;
-    let (text, revision) = read_file(&target.path)?;
+    let (text, revision) = read_file_with_policy(&target.path, access_policy)?;
     if let Some(enabled) = enabled {
         if payload["expectedRevision"].as_str() != Some(&revision) {
             return Err(ApiError::new(409, "实例配置已变化，请重新读取后再保存"));
@@ -1145,7 +1213,7 @@ async fn claude_recap_settings_inner(
         )
         .await?;
     }
-    let (text, revision) = read_file(&target.path)?;
+    let (text, revision) = read_file_with_policy(&target.path, access_policy)?;
     let document = claude_recap_config(&text)?;
     authorization
         .check()

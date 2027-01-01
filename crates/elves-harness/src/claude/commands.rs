@@ -18,6 +18,16 @@ impl Claude {
             return Err(Self::storage_failed_error());
         }
         crate::instances::validate_instance_env_config(&config)?;
+        if !config.is_local() {
+            self.check_wsl_wake(
+                &config,
+                crate::wsl_gateway::WakePolicy::AllowWake(
+                    crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                ),
+            )
+            .await
+            .map_err(|e| error(503, e.to_string()))?;
+        }
         crate::send_timing::set_cold_start(true);
         crate::send_timing::set_instance_id(&config.instance_id());
         if let Some(mode) = payload.get("permissionMode") {
@@ -51,9 +61,15 @@ impl Claude {
         } else {
             None
         };
+        let active_wake = crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserSendOrCreate,
+        );
         let pre_linux_cwd = if !cwd.is_empty() {
             let _stage = crate::send_timing::stage("claudeLinuxCwdMs");
-            Some(self.resolve_linux_cwd(&config, cwd).await?)
+            Some(
+                self.resolve_linux_cwd_with_policy(&config, cwd, active_wake)
+                    .await?,
+            )
         } else {
             None
         };
@@ -65,6 +81,7 @@ impl Claude {
                 pre_linux_cwd.as_deref(),
                 confirmed,
                 Some(authorization),
+                active_wake,
             )
             .await?
         };
@@ -98,19 +115,18 @@ impl Claude {
             };
             (managed_cwd, resolved)
         };
-        let mut c = Conversation {
-            backend: claude_backend(),
-            id: format!("claude-{}", uuid::Uuid::new_v4()),
+        let mut c = Conversation::new_empty(
+            format!("claude-{}", uuid::Uuid::new_v4()),
             native_id,
-            project_id: payload["projectId"]
+            payload["projectId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map_or(Value::Null, |s| json!(s)),
-            cwd: cwd.into(),
+            cwd.into(),
             linux_cwd,
             config,
             // 用户要求附件路径与引用前缀不进入会话标题；含引用时取纯提问（空正文回退首条引用摘要）。
-            title: crate::queue_input::title_prompt(payload)
+            crate::queue_input::title_prompt(payload)
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("Claude 会话")
@@ -120,39 +136,14 @@ impl Claude {
                 .chars()
                 .take(30)
                 .collect(),
-            model: String::new(),
-            effort: String::new(),
-            permission_mode: payload
-                .get("permissionMode")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            permission_revision: u64::from(payload.get("permissionMode").is_some()),
-            created_at: now_ms(),
-            updated_at: now_ms(),
-            pinned: false,
-            unread: false,
-            deleted: false,
-            resumed: false,
-            turns: Turns::default(),
-            last_turn_status: String::new(),
             // 用户要求继续共用原版 CLI 会话；待发送消息先由远程服务保存，实际投递时才进入原生会话。
-            shared: true,
-            native_status: Value::Null,
-            token_usage: Value::Null,
-            native_control: Value::Null,
-            native_clients: BTreeMap::new(),
-            queued_messages: vec![],
-            remote_queue: RemoteQueue::default(),
-            live_preview: None,
-            compaction_anchor: None,
-            discovered: false,
-            native_title: String::new(),
-            native_history_head: String::new(),
-            spent_requests: BTreeMap::new(),
-            compaction_model_restore: None,
-            staged_batches: Vec::new(),
-            last_turn_outcome: Value::Null,
-        };
+            true,
+        );
+        c.permission_mode = payload
+            .get("permissionMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        c.permission_revision = u64::from(payload.get("permissionMode").is_some());
         let process = {
             let _stage = crate::send_timing::stage("claudeSpawnMs");
             self.spawn_for_create(&c).await?
@@ -184,6 +175,12 @@ impl Claude {
             .lock()
             .await
             .insert(c.id.clone(), process.clone());
+        self.set_actor_state(
+            &c.id,
+            &c.config.instance_id(),
+            reclaim::ClaudeActorState::Active,
+            Some(true),
+        );
         self.publish(
             json!({"method":"thread/started","params":{"threadId":c.id,"thread":c.view()}}),
         );
@@ -335,7 +332,12 @@ impl Claude {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         let mut c = self.conversation(id).await?;
-        crate::send_timing::set_instance_id(&c.config.instance_id());
+        let inst_id = c.config.instance_id();
+        crate::send_timing::set_instance_id(&inst_id);
+        let _inflight_guard = self.begin_inflight_control(id, &inst_id);
+        if !c.config.is_local() {
+            crate::wsl_gateway::record_foreground_activity(&c.config.distribution);
+        }
         // 当共享会话已持有存活 SDK 连接且实时状态明确处于执行中时，普通/引导发送入口先跳过跨 WSL 快通道的 `/proc` 外部占用扫描，
         // 避免 WSL 高负载时入队被快通道读取器拖慢；若后续 `shared_sync` 刷新发现实际已变空闲需转直发，在 `enqueue_shared_input` 投递前补查。
         let skip_entry_holder_check = action == Some(CommandAction::Send)
@@ -450,24 +452,14 @@ impl Claude {
                 let edited_payload =
                     crate::input_files::retain_history_files(&self.directory, original, payload)?;
                 let payload = &edited_payload;
-                let existing = self
-                    .processes
-                    .lock()
-                    .await
-                    .get(id)
-                    .filter(|process| process.channel.live.load(Ordering::Acquire))
-                    .cloned();
-                let process = match existing {
-                    Some(process) => process,
-                    None => {
-                        let process = self.spawn(&c).await?;
-                        self.processes
-                            .lock()
-                            .await
-                            .insert(id.into(), process.clone());
-                        process
-                    }
-                };
+                let _edit_lock_guard = self.begin_edit_lock(id, &c.config.instance_id());
+                let (process, _) = self
+                    .ensure_active_process_locked(
+                        id,
+                        &c,
+                        crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                    )
+                    .await?;
                 self.enqueue_shared_edit(id, &process, payload, edit, authorization)
                     .await
             }
@@ -482,31 +474,14 @@ impl Claude {
                 // 共享会话入队前仅做快速头校验，真正向 CLI 派发时再执行无感压缩，避免多轮重复解码。
                 validate_input_content(payload)?;
                 // 普通发送载荷不反写覆盖会话已保存的 permission_mode，避免历史/定时消息篡改会话权限。
-                let process = self
-                    .processes
-                    .lock()
-                    .await
-                    .get(id)
-                    .filter(|p| p.channel.live.load(Ordering::Acquire))
-                    .cloned();
-                let process = match process {
-                    Some(process) => {
-                        crate::send_timing::set_cold_start(false);
-                        process
-                    }
-                    None => {
-                        crate::send_timing::set_cold_start(true);
-                        let process = {
-                            let _stage = crate::send_timing::stage("claudeSpawnMs");
-                            self.spawn(&c).await?
-                        };
-                        self.processes
-                            .lock()
-                            .await
-                            .insert(id.into(), process.clone());
-                        process
-                    }
-                };
+                let (process, cold_started) = self
+                    .ensure_active_process_locked(
+                        id,
+                        &c,
+                        crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                    )
+                    .await?;
+                crate::send_timing::set_cold_start(cold_started);
                 if c.shared {
                     return self
                         .enqueue_shared_with_holder_state(
@@ -562,13 +537,14 @@ impl Claude {
                         "当前正在压缩或存在待处理审批与问答，不能引导消息",
                     ));
                 }
-                let process = self
-                    .processes
-                    .lock()
-                    .await
-                    .get(id)
-                    .cloned()
-                    .ok_or_else(|| error(409, "原生会话尚未连接，请稍后核对队列"))?;
+                // OPT-046（1-b4）：命中已钝化/排空态会话时，在同把会话锁内单飞重激活，绝不向半关旧连接写入或误报未连接。
+                let (process, _) = self
+                    .ensure_active_process_locked(
+                        id,
+                        &c,
+                        crate::wsl_gateway::WakeReason::UserSendOrCreate,
+                    )
+                    .await?;
                 let prev_steer = self
                     .change(|saved| {
                         let conversation = saved
@@ -712,25 +688,12 @@ impl Claude {
             Ok(_) => return Ok(respond(WarmOutcome::skipped(WarmSkipReason::HeldElsewhere))),
             Err(_) => return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable))),
         }
-        let existing = self
-            .processes
-            .lock()
+        let process = match self
+            .ensure_active_process_locked(id, c, crate::wsl_gateway::WakeReason::UserSendOrCreate)
             .await
-            .get(id)
-            .filter(|process| process.channel.live.load(Ordering::Acquire))
-            .cloned();
-        let process = match existing {
-            Some(process) => process,
-            None => {
-                let Ok(process) = self.spawn(c).await else {
-                    return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable)));
-                };
-                self.processes
-                    .lock()
-                    .await
-                    .insert(id.into(), process.clone());
-                process
-            }
+        {
+            Ok((process, _)) => process,
+            Err(_) => return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable))),
         };
         match process
             .control(json!({"subtype":"shared_warm"}), Some(authorization))
@@ -899,6 +862,7 @@ impl Claude {
         let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = lock.lock().await;
         let mut c = self.conversation(id).await?;
+        let _inflight_guard = self.begin_inflight_control(id, &c.config.instance_id());
         let queued = c.has_queued_work();
         if queued || c.active() && !c.shared {
             // 用户要求执行中允许选择权限且不影响会话；旧 stdio 会话保留下一轮生效，
@@ -945,25 +909,15 @@ impl Claude {
             self.refresh_pending_approval_hints(id).await;
             return Ok(result);
         }
-        let process = self
-            .processes
-            .lock()
-            .await
-            .get(id)
-            .filter(|process| process.channel.live.load(Ordering::Acquire))
-            .cloned();
-        let process = match process {
-            Some(process) => process,
-            None => {
-                c.permission_mode = Some(mode.to_owned());
-                let process = self.spawn(&c).await?;
-                self.processes
-                    .lock()
-                    .await
-                    .insert(id.to_owned(), process.clone());
-                process
-            }
-        };
+        let has_live = self.processes.lock().await.get(id).is_some_and(|p| {
+            p.channel.live.load(Ordering::Acquire) && self.has_open_process_writer(p)
+        });
+        if !has_live {
+            c.permission_mode = Some(mode.to_owned());
+        }
+        let (process, _) = self
+            .ensure_active_process_locked(id, &c, crate::wsl_gateway::WakeReason::UserConfigSave)
+            .await?;
         apply_permissions(
             &process,
             &mut c,

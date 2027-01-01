@@ -209,8 +209,9 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     let expected_registry_rev = require_registry_revision(payload, MISSING_REGISTRY_REV_MSG)?;
     let expected_instance_revs = parse_expected_instance_revisions(payload);
 
+    let wake_scope = crate::extension_store::transport::ExtensionWakeScope::for_import_items(items);
     let (_write_guard, authorization, (existing_doc, existing_rev, snapshots, _)) =
-        acquire_mcp_write_baseline(&ctx, expected_registry_rev).await?;
+        acquire_mcp_write_baseline(&ctx, expected_registry_rev, wake_scope).await?;
 
     let imported =
         collect_imported_servers(items, &existing_doc, &snapshots, &expected_instance_revs)?;

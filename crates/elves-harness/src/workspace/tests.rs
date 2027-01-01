@@ -6836,22 +6836,10 @@ async fn writable_remote_workspace_fixture() -> (
 async fn attach_coexisting_desktop_device(
     controller: &std::sync::Arc<crate::HarnessController>,
 ) -> (WebState, HarnessAuthorization) {
-    let desktop_device = crate::Device {
-        id: "coexisting-desktop-device".into(),
-        name: "Elves 桌面测试".into(),
-        token_hash: elves_core::sha256_hex("coexisting-desktop-token"),
-        client_id_hash: String::new(),
-        key_id: crate::desktop::DEVICE_KEY_ID.into(),
-        created_at_ms: elves_core::now_ms(),
-        expires_at_ms: u64::MAX,
-        last_seen_at_ms: elves_core::now_ms(),
-        public_origin: None,
-    };
-    controller
+    let desktop_device = controller
         .auth
-        .set_desktop_device_for_test(Some(desktop_device.clone()))
+        .attach_test_desktop_device("coexisting-desktop-device")
         .await;
-    controller.auth.set_desktop_running_for_test(true);
     let desktop_state = WebState {
         desktop: true,
         controller: controller.clone(),
@@ -7700,4 +7688,208 @@ async fn p0_stage3_hardens_skill_scan_isolation_linked_dir_listing_and_state_dir
         !overlap_filter.is_allowed(&custom_state_entry),
         "自定义 state_dir 下的任意非标准名文件在 WorkspaceIndexEntryFilter 中也必须拦截"
     );
+}
+
+#[tokio::test]
+async fn opt046_1c1_passive_workspace_reads_block_stopped_wsl_without_wake() {
+    let (_dir, auth) = crate::tests::harness_fixture().await;
+    let distro = "opt046-1c1-ws-stopped";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let wsl_cwd = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\repo"));
+
+    // 1. 直接核验 check_workspace_wsl_paths 与 resolve_workspace_root_with_policy 对 Stopped WSL 的零唤醒拦截与主动放行。
+    let before = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        check_workspace_wsl_paths(&wsl_cwd, Some("README.md"), workspace_wake_policy(true),)
+            .await
+            .is_err(),
+        "被动恢复（RequireRunning）遇到 Stopped WSL 必须拦截"
+    );
+    let root_err =
+        resolve_workspace_root_with_policy(wsl_cwd.clone(), &auth, workspace_wake_policy(true))
+            .await
+            .expect_err("resolve_workspace_root_with_policy(RequireRunning) 必须拦截 Stopped WSL");
+    assert_eq!(root_err.status_code(), 503);
+
+    // 2. 验证 WorkspaceIndexService 同步键与目录时间戳检查对 Stopped WSL 绝不穿透 9P。
+    let index_svc = WorkspaceIndexService::default();
+    assert!(index_svc.peek_fresh(&wsl_cwd, None).is_none());
+
+    let after_passive = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        after_passive.blocked_stopped_count >= before.blocked_stopped_count + 3,
+        "被动工作区路径检查必须命中 wsl_gateway RequireRunning 计数"
+    );
+
+    // 3. 验证 take_passive_flag 解析布尔值并剥离键，且主动策略 AllowWake(UserExplicitWorkspaceRead) 记唤醒计数。
+    let mut payload = json!({"threadId": "t-1", "passive": true});
+    assert_eq!(take_passive_flag(&mut payload).unwrap(), Some(true));
+    assert!(payload.get("passive").is_none());
+    let mut invalid = json!({"passive": "yes"});
+    assert_eq!(
+        take_passive_flag(&mut invalid).unwrap_err().status_code(),
+        400
+    );
+
+    check_workspace_wsl_paths(&wsl_cwd, None, workspace_wake_policy(false))
+        .await
+        .expect("用户主动读取（AllowWake）应放行");
+    let after_explicit = crate::wsl_gateway::metrics_snapshot();
+    assert!(
+        after_explicit.wake_count > after_passive.wake_count,
+        "用户主动读取 Stopped WSL 必须记入 wsl_gateway.wake 审计计数"
+    );
+}
+
+#[tokio::test]
+async fn opt046_review_paths_exist_and_remote_policy_never_wake_stopped_wsl() {
+    let distro = "opt046-stopped-external-unc";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+
+    // 1. Windows 本机工作区 + Stopped WSL 外部 UNC 路径：prepare_harness_roots_lazy 与 evaluate_paths_exist_batch 零 9P 唤醒。
+    let local_ws = tempfile::tempdir().unwrap();
+    let unc_root = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\.claude"));
+    let unc_file = format!(r"\\wsl.localhost\{distro}\home\elves-test\.claude\CLAUDE.md");
+    let prepared = prepare_harness_roots_lazy(vec![unc_root.clone()]);
+    assert_eq!(prepared.len(), 1);
+    assert!(
+        prepared[0].1.is_none(),
+        "Stopped WSL 引擎根不得经 9P canonicalize"
+    );
+
+    let (classified, _) = classify_paths_exist_targets(
+        local_ws.path(),
+        local_ws.path(),
+        vec![unc_file.clone()],
+        PathBase::WorkspaceRoot,
+    );
+    let cancelled = AtomicBool::new(false);
+    let (res_map, _) = evaluate_paths_exist_batch_with_options(
+        local_ws.path(),
+        vec![unc_root],
+        classified,
+        true,
+        false,
+        None,
+        &cancelled,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(res_map.get(&unc_file), Some(&json!(false)));
+
+    // 2. harness_file_roots_with_policy(RequireRunning) 对 Stopped WSL 零唤醒直接返空。
+    let ctx = json!({"backend": "claude", "wslDistribution": distro, "instanceId": format!("claude:wsl:{distro}")});
+    let roots = crate::preferences::harness_file_roots_with_policy(
+        &ctx,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+    )
+    .await
+    .unwrap();
+    assert!(roots.is_empty());
+
+    // 3. 远程 PathAccessPolicy 构建遇 Stopped WSL 根绝不经 9P canonicalize 唤醒。
+    let state_dir = tempfile::tempdir().unwrap();
+    let controller =
+        Arc::new(crate::HarnessController::new(state_dir.path().to_path_buf()).unwrap());
+    let _remote_policy = PathAccessPolicy::build_remote_from_controller(
+        &controller,
+        Some(&ctx),
+        Some(PathBuf::from(format!(
+            r"\\wsl.localhost\{distro}\home\elves-test\repo"
+        ))),
+    )
+    .await;
+
+    crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(distro, w0, b0, 4);
+}
+
+#[tokio::test]
+async fn opt046_must3_live_without_if_revision_wakes_and_with_if_revision_stays_passive() {
+    use super::super::HarnessController;
+    let distro = "opt046-must3-live-changes";
+    let _stopped = crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+    let wsl_cwd = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\elves-test\repo"));
+    let state_dir = fixture_dir();
+    let controller = HarnessController::with_test_backend(
+        Arc::new(WorkspaceTestBridge { cwd: wsl_cwd }),
+        state_dir.path().to_owned(),
+    )
+    .unwrap();
+    let (web, auth) = attach_coexisting_desktop_device(&controller).await;
+    let dev = auth.device;
+
+    // 1) 前端 buildLiveBody 首次主动点击“变更”/“查看 Diff”（live=true、无 ifRevision、无 fresh、无 passive）：
+    //    必须走 AllowWake 递增 wake_count，绝不得误判 passive 返回 wslStopped 离线空列表！
+    let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    let first_changes = changes_value(
+        &web,
+        dev.clone(),
+        json!({"threadId": "thread-1", "live": true, "allRepositories": true}),
+    )
+    .await;
+    assert!(
+        !matches!(&first_changes, Ok(v) if v["wslStopped"] == true),
+        "首次主动点击变更列表（live=true 无 ifRevision）不得被误判为 passive 离线跳过：{first_changes:?}"
+    );
+    let w1 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b1 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(w1 > w0, "changes_value 首次主动打开必须走 AllowWake");
+    assert_eq!(b1, b0);
+
+    let first_diff = change_value(
+        &web,
+        dev.clone(),
+        json!({"threadId": "thread-1", "path": "README.md", "section": "unstaged", "live": true}),
+    )
+    .await;
+    assert!(
+        !matches!(&first_diff, Ok(v) if v["wslStopped"] == true),
+        "首次主动点击文件 Diff（live=true 无 ifRevision）不得被误判为 passive 离线跳过：{first_diff:?}"
+    );
+    let w2 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b2 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(w2 > w1, "change_value 首次主动打开必须走 AllowWake");
+    assert_eq!(b2, b1);
+
+    // 2) 带 ifRevision 且 !fresh 的静默 live 复核：必须走 RequireRunning 零唤醒并返 wslStopped=true。
+    let rev = "a".repeat(64);
+    let passive_changes = changes_value(
+        &web,
+        dev.clone(),
+        json!({"threadId": "thread-1", "live": true, "allRepositories": true, "ifRevision": rev}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(passive_changes["wslStopped"], true);
+    let passive_diff = change_value(
+        &web,
+        dev.clone(),
+        json!({"threadId": "thread-1", "path": "README.md", "section": "unstaged", "live": true, "ifRevision": rev}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(passive_diff["wslStopped"], true);
+    let w3 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b3 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert_eq!(w3, w2, "带 ifRevision 的静默复核不得唤醒 WSL");
+    assert!(b3 >= b2 + 2);
+
+    // 3) preview::read_value 带 ifRevision 但显式 fresh=true：必须强制 passive=false 走 AllowWake。
+    let fresh_preview = preview::read_value(
+        &web,
+        dev,
+        json!({"threadId": "thread-1", "path": "README.md", "ifRevision": rev, "fresh": true}),
+    )
+    .await;
+    assert!(
+        !matches!(&fresh_preview, Ok(v) if v["wslStopped"] == true),
+        "preview fresh=true 必须强制走 AllowWake 而非返离线降级：{fresh_preview:?}"
+    );
+    let w4 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+    let b4 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+    assert!(w4 > w3, "preview fresh=true 必须递增 wake_count");
+    assert_eq!(b4, b3);
 }

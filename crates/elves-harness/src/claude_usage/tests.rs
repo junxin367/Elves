@@ -556,14 +556,19 @@ async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_a
     assert_eq!(cached, detailed, "普通读取可直接复用展开时的同一份详情");
     let mut changed = response["usage"].clone();
     changed["fiveHour"]["resetsAt"] = json!(now_ms() + 18000000);
-    assert!(claude.local_usage(&config, &changed, false).await.is_null());
+    assert!(
+        claude
+            .local_usage(&config, &changed, false, false)
+            .await
+            .is_null()
+    );
     let other = WslConfig {
         user: "other-user".into(),
         ..config.clone()
     };
     assert!(
         claude
-            .local_usage(&other, &response["usage"], false)
+            .local_usage(&other, &response["usage"], false, false)
             .await
             .is_null()
     );
@@ -604,7 +609,10 @@ async fn local_details_negative_cache_keeps_retry_backoff_without_loading_prices
         },
     );
     assert!(
-        claude.local_usage(&config, &usage, true).await.is_null(),
+        claude
+            .local_usage(&config, &usage, true, false)
+            .await
+            .is_null(),
         "已缓存的失败与从未读取必须区分，一分钟内不反复扫描"
     );
     assert!(!crate::public_prices::requested(directory.path()));
@@ -621,7 +629,7 @@ async fn local_details_negative_cache_keeps_retry_backoff_without_loading_prices
         .unwrap()
         .retained = Some((now_ms() - 600_000, metrics.clone()));
     assert_eq!(
-        claude.local_usage(&config, &usage, true).await,
+        claude.local_usage(&config, &usage, true, false).await,
         metrics,
         "失败退避期间仍返回同窗口保留的统计，且不重新扫描"
     );
@@ -1156,4 +1164,182 @@ fn quota_state_diagnostic_distinguishes_unsupported_from_incomplete_without_sens
         !text.contains("37") && !text.contains("2026-12-06") && !text.contains('@'),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn opt046_1c3_stopped_wsl_and_five_min_idle_pause_background_quota_probe() {
+    // 场景 A：Stopped WSL 后台自动轮询零唤醒，直接返回持久化快照且 refreshing != true。
+    let dir_stopped = tempfile::tempdir().unwrap();
+    let claude_stopped = Claude::open_for_test(dir_stopped.path()).unwrap();
+    let stopped_distro = "opt046-1c3-claude-stopped";
+    let _stopped_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(stopped_distro, false);
+    let stopped_cfg = WslConfig {
+        distribution: stopped_distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    let account = json!({"email": "stopped@example.test", "organizationUuid": "org-stop"});
+    let scope = claude_stopped.bind_quota_account(&stopped_cfg, &account, None);
+    let binding = crate::quota_snapshot::binding("claude", &stopped_cfg);
+    let future_reset = now_ms() + 3_600_000;
+    let persisted_snap = json!({
+        "source": "claude-native-usage",
+        "observedAtMs": now_ms() - 120_000,
+        "accountEmail": "stopped@example.test",
+        "subscriptionType": "pro",
+        "fiveHour": {"usedPercentage": 18.0, "resetsAt": future_reset},
+        "sevenDay": {"usedPercentage": 9.0, "resetsAt": future_reset + 86_400_000},
+    });
+    claude_stopped
+        .quota_snapshots
+        .publish(&binding, &scope, &persisted_snap, false);
+    claude_stopped
+        .save_account_profile(
+            &stopped_cfg,
+            Some(&scope),
+            Some("stopped@example.test".into()),
+            Some("pro".into()),
+            false,
+        )
+        .await;
+
+    let before = crate::wsl_gateway::metrics_snapshot();
+    let stopped_res = claude_stopped
+        .subscription_usage_with_mode(stopped_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let after = crate::wsl_gateway::metrics_snapshot();
+    assert_eq!(stopped_res["usage"]["fiveHour"]["usedPercentage"], 18.0);
+    assert_ne!(
+        stopped_res["refreshing"], true,
+        "决策 1A：Stopped WSL 自动轮询必须返回持久化快照且不得标 refreshing=true 唤醒 CLI: {stopped_res}"
+    );
+    assert!(
+        after.blocked_stopped_count > before.blocked_stopped_count,
+        "Stopped WSL 拦截必须递增 blocked_stopped_count"
+    );
+
+    // 场景 B：Running WSL 连续空闲 >= 5 分钟且未跨过 resetsAt 时暂停后台自动轮询；
+    // 跨过 resetsAt 或手动刷新时立即恢复。
+    let dir_idle = tempfile::tempdir().unwrap();
+    let claude_idle = Claude::open_for_test(dir_idle.path()).unwrap();
+    let idle_distro = "opt046-1c3-claude-idle";
+    let _running_guard =
+        crate::wsl_gateway::wake_policy::override_wsl_running_for_test(idle_distro, true);
+    crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(
+        idle_distro,
+        Duration::from_secs(360),
+    );
+    let idle_cfg = WslConfig {
+        distribution: idle_distro.into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    async fn seed_cached_quota_snap(
+        claude: &Claude,
+        cfg: &WslConfig,
+        binding: &str,
+        scope: &str,
+        snap: &Value,
+    ) {
+        claude.quota_snapshots.publish(binding, scope, snap, false);
+        claude.subscription_usage_cache.lock().await.insert(
+            cfg.instance_id(),
+            CachedUsage {
+                config: cfg.clone(),
+                checked: Instant::now() - Duration::from_secs(120),
+                retained: Some(json!({
+                    "ok": true,
+                    "backend": "claude",
+                    "instanceId": cfg.instance_id(),
+                    "accountScope": scope,
+                    "usage": snap,
+                    "invalidate": false,
+                    "queryError": Value::Null,
+                })),
+            },
+        );
+    }
+
+    let idle_scope = claude_idle.bind_quota_account(&idle_cfg, &account, None);
+    let idle_binding = crate::quota_snapshot::binding("claude", &idle_cfg);
+    let idle_snap = json!({
+        "source": "claude-native-usage",
+        "observedAtMs": now_ms() - 180_000,
+        "accountEmail": "stopped@example.test",
+        "subscriptionType": "pro",
+        "fiveHour": {"usedPercentage": 25.0, "resetsAt": now_ms() + 3_600_000},
+        "sevenDay": {"usedPercentage": 12.0, "resetsAt": now_ms() + 86_400_000},
+    });
+    seed_cached_quota_snap(
+        &claude_idle,
+        &idle_cfg,
+        &idle_binding,
+        &idle_scope,
+        &idle_snap,
+    )
+    .await;
+
+    let paused = claude_idle
+        .subscription_usage_with_mode(idle_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_ne!(
+        paused["refreshing"], true,
+        "决策 1A：Running WSL 空闲 >= 5 分钟且未跨过 resetsAt 时必须暂停后台自动探测: {paused}"
+    );
+    assert_eq!(paused["usage"]["fiveHour"]["usedPercentage"], 25.0);
+
+    // 跨过 resetsAt 时即便仍处于 5 分钟空闲，也必须立即恢复探测。
+    let mut expired_snap = idle_snap.clone();
+    expired_snap["fiveHour"]["resetsAt"] = json!(now_ms() - 5_000);
+    seed_cached_quota_snap(
+        &claude_idle,
+        &idle_cfg,
+        &idle_binding,
+        &idle_scope,
+        &expired_snap,
+    )
+    .await;
+    // 先持锁观察是否触发刷新意图，避免后台真实调起无效 WSL CLI。
+    let lock = crate::keyed_locks::keyed_lock(
+        &claude_idle.locks,
+        &format!("subscription-usage:{}", idle_cfg.instance_id()),
+    )
+    .await;
+    let _hold = lock.lock().await;
+    let resumed_on_reset = claude_idle
+        .subscription_usage_with_mode(idle_cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_on_reset["refreshing"], true,
+        "决策 1A：跨过 resetsAt 后后台轮询必须立即恢复探测: {resumed_on_reset}"
+    );
+    drop(_hold);
+
+    // 恢复未过期快照后，手动刷新（manual_refresh=true）必须立即刷新并重置前台活跃时钟。
+    seed_cached_quota_snap(
+        &claude_idle,
+        &idle_cfg,
+        &idle_binding,
+        &idle_scope,
+        &idle_snap,
+    )
+    .await;
+    let _hold2 = lock.lock().await;
+    let resumed_manual = claude_idle
+        .subscription_usage_with_mode(idle_cfg.clone(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_manual["refreshing"], true,
+        "决策 1A：手动刷新必须立即绕过空闲静默恢复探测: {resumed_manual}"
+    );
+    assert!(
+        crate::wsl_gateway::idle_duration(idle_distro) < Duration::from_secs(5),
+        "手动刷新必须刷新发行版前台活跃时钟"
+    );
+    crate::wsl_gateway::wake_policy::clear_foreground_activity_for_test(idle_distro);
 }

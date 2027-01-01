@@ -12,14 +12,17 @@
 //! 3. `wsl.exe` 在宿主系统异常时常将 UTF-16LE 报错（如 `Wsl/Service/WSAENOBUFS`）写往 `stdout` 而非
 //!    `stderr`；本模块统一解码并识别 WSL 系统级故障，对持续失败按发行版实施指数退避，避免高频重试雪上加霜。
 
-use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
 
 use super::acp::EnvConfig;
+pub(crate) use crate::wsl_gateway::{
+    check_wsl_backoff, classify_and_record_wsl_output, decode_wsl_output, extract_wsl_system_error,
+    format_wsl_backoff_error, is_wsl_service_resource_error, record_wsl_success,
+    record_wsl_system_failure,
+};
 
 /// 官方 `agy` 短命令运行时的 HOME 隔离模式（OPT-014）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,9 +115,6 @@ const WSL_SYNC_CLEANUP_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1200);
 const WSL_SYNC_CHILD_GRACEFUL_WAIT: Duration = Duration::from_millis(300);
 const WSL_CHILD_GRACEFUL_WAIT: Duration = Duration::from_millis(1500);
 const WSL_CHILD_KILL_WAIT: Duration = Duration::from_secs(2);
-const WSL_BACKOFF_BASE: Duration = Duration::from_secs(30);
-const WSL_BACKOFF_MAX: Duration = Duration::from_secs(300);
-const MAX_WSL_ERROR_CHARS: usize = 240;
 
 /// 生成单次 WSL 短命令专属标记令牌（纯 ASCII，不含 Shell 元字符）。
 pub(crate) fn next_wsl_cmd_token() -> String {
@@ -153,328 +153,7 @@ impl OptionalProcessJob {
     }
 }
 
-/// 判断从偏移 0 开始的切片是否为 2 字节对齐的 UTF-16LE（带 BOM 或无 BOM null-interleaved）。
-fn is_aligned_utf16le(slice: &[u8]) -> bool {
-    if slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xFE {
-        return true;
-    }
-    if slice.len() < 2 || !slice.contains(&0) {
-        return false;
-    }
-    let sample_pairs = (slice.len() / 2).min(256);
-    if sample_pairs == 0 {
-        return false;
-    }
-    let mut odd_zero = 0usize;
-    let mut even_zero = 0usize;
-    let mut has_utf16le_newline = false;
-    for pair in slice.chunks_exact(2).take(sample_pairs) {
-        if pair[0] != 0 && pair[1] == 0 {
-            odd_zero += 1;
-        } else if pair[0] == 0 && pair[1] != 0 {
-            even_zero += 1;
-        }
-        if pair == [b'\n', 0] || pair == [b'\r', 0] {
-            has_utf16le_newline = true;
-        }
-    }
-    odd_zero > 0
-        && odd_zero >= even_zero.saturating_mul(2)
-        && (odd_zero.saturating_mul(4) >= sample_pairs || has_utf16le_newline)
-}
-
-fn is_utf16le_ascii_pair(pair: [u8; 2]) -> bool {
-    pair[1] == 0 && (pair[0].is_ascii_graphic() || matches!(pair[0], b' ' | b'\t' | b'\r' | b'\n'))
-}
-
-/// 定位 `bytes` 中 UTF-16LE 主体的 2 字节对齐起始偏移：
-/// - `Some(0)` 表示整段从索引 0 开始按 UTF-16LE 解码；
-/// - `Some(offset)`（`offset > 0`）表示前 `offset` 字节为残留前导 `\0`（例如 `read_until(b'\n')` 截断 `\n\0` 留下的高字节）
-///   或奇数/偶数长度的 UTF-8 噪声前缀，从 `offset` 起按 2 字节对齐解码，避免奇偏移下 `chunks_exact(2)` 拼出 `0x5700/0x7300` 乱码。
-fn find_utf16le_start(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        return Some(0);
-    }
-    if bytes.len() < 2 || !bytes.contains(&0) {
-        return None;
-    }
-    if let Some(bom_pos) = bytes.windows(2).position(|w| w == [0xFF, 0xFE]) {
-        let after = &bytes[bom_pos + 2..];
-        if is_aligned_utf16le(after)
-            || after
-                .windows(8)
-                .enumerate()
-                .any(|(i, w)| i % 2 == 0 && w.eq_ignore_ascii_case(b"W\0s\0l\0/\0"))
-        {
-            return Some(bom_pos);
-        }
-    }
-    if let Some(sig_pos) = bytes
-        .windows(8)
-        .position(|w| w.eq_ignore_ascii_case(b"W\0s\0l\0/\0"))
-    {
-        let parity = sig_pos % 2;
-        if parity == 1 && bytes[0] == 0 && is_aligned_utf16le(&bytes[1..]) {
-            return Some(1);
-        }
-        // 从 `W\0s\0l\0/\0` 按同奇偶性向前回退，覆盖紧邻的 UTF-16LE ASCII 前文（如 `Error code: `），
-        // 同时保留更前面的纯 UTF-8 前缀（无论奇偶长度）给 UTF-8 解码路径。
-        let mut start = sig_pos;
-        while start >= 2 && is_utf16le_ascii_pair([bytes[start - 2], bytes[start - 1]]) {
-            start -= 2;
-        }
-        if start > parity {
-            let prefix = &bytes[..start];
-            let utf8_valid = !prefix.contains(&0) && std::str::from_utf8(prefix).is_ok();
-            if !utf8_valid {
-                if let Some(nl_pos) = prefix.iter().rposition(|&b| b == b'\n').filter(|&pos| {
-                    let cand = pos + 1;
-                    cand % 2 == parity
-                        && !prefix[..cand].contains(&0)
-                        && std::str::from_utf8(&prefix[..cand]).is_ok()
-                }) {
-                    start = nl_pos + 1;
-                } else {
-                    start = parity;
-                }
-            }
-        }
-        return Some(start);
-    }
-    if is_aligned_utf16le(bytes) {
-        return Some(0);
-    }
-    if bytes[0] == 0 && is_aligned_utf16le(&bytes[1..]) {
-        return Some(1);
-    }
-    None
-}
-
-/// 解码 `wsl.exe` 的 `stdout`/`stderr` 原始字节：
-/// - 准确识别带 BOM (`0xFF 0xFE`)、无 BOM 及奇偏移/UTF-8 混合前缀后的 UTF-16LE（如 `\0W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/...`）；
-/// - 其余内容安全回退 UTF-8 lossy；
-/// - 统一清理前导 BOM、残留 `\0`、`\r\n` 换行及首尾空白。
-pub(crate) fn decode_wsl_output(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let raw = if let Some(offset) = find_utf16le_start(bytes) {
-        let utf16_part = crate::wsl_python::decode_utf16le_bytes(&bytes[offset..]);
-        if offset == 0 {
-            utf16_part
-        } else {
-            let prefix = String::from_utf8_lossy(&bytes[..offset]);
-            format!("{prefix}{utf16_part}")
-        }
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    let normalized = raw
-        .trim_start_matches('\u{feff}')
-        .replace('\0', "")
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    normalized.trim().to_owned()
-}
-
-fn is_ascii_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn contains_ascii_token_case_insensitive(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    for i in 0..=(h.len() - n.len()) {
-        if !h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            continue;
-        }
-        let left_ok = i == 0 || !is_ascii_word_byte(h[i - 1]);
-        let right_ok = i + n.len() == h.len() || !is_ascii_word_byte(h[i + n.len()]);
-        if left_ok && right_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// 严格识别真实 `wsl.exe` 错误码形态（如 `Wsl/Service/...`、`Wsl/CallVm/...`、`Wsl/E_...`、`Wsl/0x<hex>`
-/// 或 `Wsl/` 后跟大写开头错误分类码），绝不误判小写普通路径或日志文本（如 `"wsl/config"`、`"/wsl/tmp/file"`、`"Wsl/config"`）。
-fn contains_wsl_error_code_prefix(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() < 6 {
-        return false;
-    }
-    for i in 0..=(bytes.len() - 6) {
-        if &bytes[i..i + 4] != b"Wsl/" {
-            continue;
-        }
-        let left_ok = i == 0
-            || !matches!(
-                bytes[i - 1],
-                b'/' | b'\\' | b'.' | b'-' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
-            );
-        if !left_ok {
-            continue;
-        }
-        let rest = &bytes[i + 4..];
-        if (rest.starts_with(b"Service/") && rest.get(8).is_some_and(u8::is_ascii_alphanumeric))
-            || (rest.starts_with(b"CallVm/") && rest.get(7).is_some_and(u8::is_ascii_alphanumeric))
-            || (rest.starts_with(b"E_")
-                && rest
-                    .get(2)
-                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-            || ((rest.starts_with(b"0x") || rest.starts_with(b"0X"))
-                && rest.get(2).is_some_and(u8::is_ascii_hexdigit))
-        {
-            return true;
-        }
-        // 其余微软官方错误码分类形态：`Wsl/<UpperCategory>/<UpperOrHexCode>` 或 `Wsl/<ALL_CAPS_CODE>`。
-        if !rest[0].is_ascii_uppercase() {
-            continue;
-        }
-        let seg_len = rest.iter().take_while(|&&b| is_ascii_word_byte(b)).count();
-        let seg = &rest[..seg_len];
-        let after = &rest[seg_len..];
-        if after.first() == Some(&b'/') {
-            let sub = &after[1..];
-            if sub.first().is_some_and(u8::is_ascii_uppercase)
-                || ((sub.starts_with(b"0x") || sub.starts_with(b"0X"))
-                    && sub.get(2).is_some_and(u8::is_ascii_hexdigit))
-            {
-                return true;
-            }
-        } else if seg_len >= 2
-            && seg
-                .iter()
-                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            && !matches!(after.first(), Some(b'.' | b'-' | b'\\'))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn looks_like_wsl_system_error_text(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let lower = text.to_ascii_lowercase();
-    contains_wsl_error_code_prefix(text)
-        || lower.contains("wsaenobufs")
-        || contains_ascii_token_case_insensitive(text, "E_ABORT")
-        || lower.contains("hcs_e_")
-        || lower.contains("hcn_e_")
-        || lower.contains("0x800705aa")
-        || lower.contains("os error 1450")
-}
-
-fn compact_wsl_error_summary(text: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for raw_line in text.lines() {
-        let cleaned: String = raw_line
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let joined = parts.join(" | ");
-    let truncated = if joined.chars().count() > MAX_WSL_ERROR_CHARS {
-        format!(
-            "{}…",
-            joined
-                .chars()
-                .take(MAX_WSL_ERROR_CHARS - 1)
-                .collect::<String>()
-        )
-    } else {
-        joined
-    };
-    Some(truncated)
-}
-
-/// 优先从 `stdout`、其次从 `stderr` 中提取 `wsl.exe` 宿主系统级报错（如 `Wsl/Service/WSAENOBUFS`、
-/// `Wsl/...`、`WSAENOBUFS`、`E_ABORT` 等），自动解码 UTF-16LE 与普通 UTF-8。
-pub(crate) fn extract_wsl_system_error(stdout: &[u8], stderr: &[u8]) -> Option<String> {
-    let stdout_text = decode_wsl_output(stdout);
-    if looks_like_wsl_system_error_text(&stdout_text)
-        && let Some(summary) = compact_wsl_error_summary(&stdout_text)
-    {
-        return Some(summary);
-    }
-    let stderr_text = decode_wsl_output(stderr);
-    if looks_like_wsl_system_error_text(&stderr_text)
-        && let Some(summary) = compact_wsl_error_summary(&stderr_text)
-    {
-        return Some(summary);
-    }
-    None
-}
-
-/// 判定是否为 WSL 宿主系统级异常（`exit_code == Some(-1)` 或 `Wsl/Service/` / `WSAENOBUFS` / `os error 1450` 等）。
-pub(crate) fn is_wsl_service_resource_error(text: &str, exit_code: Option<i32>) -> bool {
-    if exit_code == Some(-1) {
-        return true;
-    }
-    let lower = text.to_ascii_lowercase();
-    contains_wsl_error_code_prefix(text)
-        || lower.contains("wsaenobufs")
-        || lower.contains("os error 1450")
-        || lower.contains("0x800705aa")
-        || contains_ascii_token_case_insensitive(text, "E_ABORT")
-}
-
-/// 检查 WSL 命令输出是否属于 WSL 宿主系统/服务资源异常；命中时按发行版登记退避并返回错误摘要。
-///
-/// - `check_on_success`：为 `true` 时在退出码成功下仍先检查 `extract_wsl_system_error`（但仅在
-///   `!status.success()` 时检查 `is_wsl_service_resource_error`）；为 `false` 时在 `status.success()` 下直接返回 `None`。
-/// - `summarize_stream`：当 `extract_wsl_system_error` 未提取到结构化错误码时，用于从解码后的 `stderr` / `stdout`
-///   提取回退错误详情（例如保留非空原始解码文本，或执行脱敏摘要）。
-pub(crate) fn classify_and_record_wsl_output<F>(
-    distribution: &str,
-    status: std::process::ExitStatus,
-    stdout: &[u8],
-    stderr: &[u8],
-    check_on_success: bool,
-    mut summarize_stream: F,
-) -> Option<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if status.success() && !check_on_success {
-        return None;
-    }
-    let wsl_err = extract_wsl_system_error(stdout, stderr);
-    let (stdout_decoded, stderr_decoded) = if !status.success() {
-        (decode_wsl_output(stdout), decode_wsl_output(stderr))
-    } else {
-        (String::new(), String::new())
-    };
-    let is_wsl_sys = wsl_err.is_some()
-        || (!status.success()
-            && (is_wsl_service_resource_error(&stdout_decoded, status.code())
-                || is_wsl_service_resource_error(&stderr_decoded, status.code())));
-    if !is_wsl_sys {
-        return None;
-    }
-    let detail = wsl_err
-        .or_else(|| summarize_stream(&stderr_decoded))
-        .or_else(|| summarize_stream(&stdout_decoded))
-        .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-    record_wsl_system_failure(distribution, &detail);
-    Some(detail)
-}
-
-/// 构造带 Linux 进程组优雅退出包装的 WSL 短命令（经 `hidden_tokio_command("wsl.exe")` 无窗口启动）。
+/// 构造带 Linux 进程组优雅退出包装的 WSL 短命令（经 `wsl_gateway` 去垫片无窗口启动，且 `kill_on_drop(false)`）。
 ///
 /// 严格保留目标 WSL 发行版、用户、Home 目录（`--cd ~`）和 `/bin/bash -lc` 登录环境（继承目标 WSL 的有效 `TZ` 与 `PATH`），
 /// 同时注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与唯一标记 `ELVES_AGY_CMD_TOKEN=<token>`。
@@ -495,7 +174,7 @@ pub(crate) fn build_wsl_graceful_command(
         CliHomeMode::UserHome => WSL_GRACEFUL_WRAPPER_SCRIPT,
         CliHomeMode::IsolatedNoMcp => WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT,
     };
-    let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+    let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
     cmd.args([
         "--distribution",
         &config.distribution,
@@ -521,7 +200,7 @@ fn valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// 构造按唯一环境变量在目标 WSL 内精准执行 `SIGTERM -> SIGKILL` 清理的轻量命令。
+/// 构造按唯一环境变量在目标 WSL 内精准执行 `SIGTERM -> SIGKILL` 清理的轻量命令（经 `wsl_gateway` 去垫片）。
 pub(crate) fn build_wsl_env_cleanup_command(
     distribution: &str,
     user: &str,
@@ -536,7 +215,7 @@ pub(crate) fn build_wsl_env_cleanup_command(
             && elves_core::is_ascii_token(env_value, 128, false, b"-_."),
         "WSL 进程清理参数无效"
     );
-    let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+    let mut cmd = crate::wsl_gateway::hidden_tokio_wsl_supervised_command();
     cmd.args([
         "--distribution",
         distribution,
@@ -554,8 +233,7 @@ pub(crate) fn build_wsl_env_cleanup_command(
     ]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     Ok(cmd)
 }
 
@@ -589,7 +267,16 @@ pub(crate) async fn terminate_wsl_processes_by_env(
     env_key: &str,
     env_value: &str,
 ) {
-    if !cfg!(windows) || distribution.is_empty() || user.is_empty() {
+    if !cfg!(windows)
+        || distribution.is_empty()
+        || user.is_empty()
+        || crate::wsl_gateway::check_wsl_wake(
+            distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_err()
+    {
         return;
     }
     let Ok(cmd) = build_wsl_env_cleanup_command(distribution, user, env_key, env_value) else {
@@ -618,7 +305,16 @@ pub(crate) async fn terminate_wsl_command_gracefully(
     child: &mut Child,
     job: OptionalProcessJob,
 ) {
-    if !distribution.is_empty() && !user.is_empty() && !token.is_empty() {
+    if !distribution.is_empty()
+        && !user.is_empty()
+        && !token.is_empty()
+        && crate::wsl_gateway::check_wsl_wake(
+            distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .await
+        .is_ok()
+    {
         if let Ok(cmd) = build_wsl_token_cleanup_command(distribution, user, token) {
             run_wsl_cleanup_command(cmd).await;
         }
@@ -631,116 +327,6 @@ pub(crate) async fn terminate_wsl_command_gracefully(
         }
     }
     force_kill_child_and_job_async(child, job).await;
-}
-
-#[derive(Debug, Clone)]
-struct BackoffEntry {
-    failures: u32,
-    blocked_until: Instant,
-    last_error: String,
-}
-
-/// 线程安全的按 WSL 发行版维度指数退避状态机（30s -> 60s -> 120s -> 240s -> 上限 300s，任一次成功立即归零）。
-#[derive(Debug, Default)]
-pub(crate) struct WslBackoffTracker {
-    entries: Mutex<HashMap<String, BackoffEntry>>,
-}
-
-impl WslBackoffTracker {
-    fn normalize_key(distribution: &str) -> String {
-        distribution.trim().to_ascii_lowercase()
-    }
-
-    pub(crate) fn check(&self, distribution: &str) -> Option<(Duration, String)> {
-        self.check_at(distribution, Instant::now())
-    }
-
-    fn check_at(&self, distribution: &str, now: Instant) -> Option<(Duration, String)> {
-        let key = Self::normalize_key(distribution);
-        if key.is_empty() {
-            return None;
-        }
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(&key)?;
-        let remaining = entry.blocked_until.checked_duration_since(now)?;
-        (!remaining.is_zero()).then(|| (remaining, entry.last_error.clone()))
-    }
-
-    pub(crate) fn record_failure(&self, distribution: &str, detail: impl Into<String>) -> Duration {
-        self.record_failure_at(distribution, detail, Instant::now())
-    }
-
-    fn record_failure_at(
-        &self,
-        distribution: &str,
-        detail: impl Into<String>,
-        now: Instant,
-    ) -> Duration {
-        let key = Self::normalize_key(distribution);
-        if key.is_empty() {
-            return Duration::ZERO;
-        }
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let next_failures = guard
-            .get(&key)
-            .map_or(1, |entry| entry.failures.saturating_add(1));
-        let delay = crate::preferences::wsl_exponential_backoff(
-            next_failures,
-            WSL_BACKOFF_BASE,
-            WSL_BACKOFF_MAX,
-        );
-        guard.insert(
-            key,
-            BackoffEntry {
-                failures: next_failures,
-                blocked_until: now + delay,
-                last_error: detail.into(),
-            },
-        );
-        delay
-    }
-
-    pub(crate) fn record_success(&self, distribution: &str) {
-        let key = Self::normalize_key(distribution);
-        if key.is_empty() {
-            return;
-        }
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&key);
-    }
-}
-
-static WSL_SYSTEM_BACKOFF: OnceLock<WslBackoffTracker> = OnceLock::new();
-
-pub(crate) fn global_wsl_backoff() -> &'static WslBackoffTracker {
-    WSL_SYSTEM_BACKOFF.get_or_init(WslBackoffTracker::default)
-}
-
-pub(crate) fn check_wsl_backoff(distribution: &str) -> Option<(Duration, String)> {
-    global_wsl_backoff().check(distribution)
-}
-
-pub(crate) fn record_wsl_system_failure(distribution: &str, detail: impl Into<String>) -> Duration {
-    global_wsl_backoff().record_failure(distribution, detail)
-}
-
-pub(crate) fn record_wsl_success(distribution: &str) {
-    global_wsl_backoff().record_success(distribution);
-}
-
-/// 统一格式化处于 WSL 系统异常退避期时的错误描述。
-pub(crate) fn format_wsl_backoff_error(
-    distribution: &str,
-    remaining: Duration,
-    last_error: &str,
-) -> String {
-    let secs = remaining.as_secs().max(1);
-    let trimmed = last_error.trim();
-    if trimmed.is_empty() {
-        format!("WSL 发行版 {distribution} 处于系统异常退避期（剩余 {secs}s）")
-    } else {
-        format!("WSL 发行版 {distribution} 处于系统异常退避期（剩余 {secs}s）：{trimmed}")
-    }
 }
 
 /// 若给定 `Child` 尚未自然退出，则区分 WSL / 本机执行清理并释放 `OptionalProcessJob`。
@@ -846,16 +432,27 @@ impl WslCommandDropGuard {
     }
 }
 
-/// Tokio 运行时关闭或无运行时环境下的同步快速 Linux 侧 token 清理兜底（严格无窗口、有界等待不阻塞退出）。
-fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
+/// Tokio 运行时关闭或无运行时环境下的同步快速 Linux 侧按环境变量清理兜底（去垫片、无窗口、有界等待不阻塞退出）。
+pub(crate) fn run_wsl_env_cleanup_sync(
+    distribution: &str,
+    user: &str,
+    env_key: &str,
+    env_value: &str,
+) {
     if !cfg!(windows)
         || distribution.is_empty()
         || user.is_empty()
-        || !elves_core::is_ascii_token(token, 128, false, b"-_.")
+        || !valid_env_key(env_key)
+        || !elves_core::is_ascii_token(env_value, 128, false, b"-_.")
+        || crate::wsl_gateway::wake_policy::check_wsl_wake_sync(
+            distribution,
+            crate::wsl_gateway::WakePolicy::RequireRunning,
+        )
+        .is_err()
     {
         return;
     }
-    let mut cmd = crate::process::hidden_command("wsl.exe");
+    let mut cmd = crate::process::hidden_command(crate::wsl_gateway::resolve_wsl_executable());
     cmd.args([
         "--distribution",
         distribution,
@@ -868,8 +465,8 @@ fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
         "-c",
         WSL_ENV_CLEANUP_SCRIPT,
         "--",
-        WSL_CMD_TOKEN_ENV,
-        token,
+        env_key,
+        env_value,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -891,6 +488,10 @@ fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
             }
         }
     }
+}
+
+fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
+    run_wsl_env_cleanup_sync(distribution, user, WSL_CMD_TOKEN_ENV, token);
 }
 
 /// 同步/快速兜底终止子进程与 `OptionalProcessJob`：
@@ -978,26 +579,35 @@ impl Drop for WslCommandDropGuard {
             handle.spawn(async move {
                 let config = fallback.config.clone();
                 let token = fallback.token.clone();
-                if let Some(tok) = token.as_deref().filter(|t| !t.is_empty())
-                    && let Ok(cmd) =
-                        build_wsl_token_cleanup_command(&config.distribution, &config.user, tok)
+                // OPT-046：取消回收前先经 RequireRunning 核验，停机 WSL 跳过 Linux 侧清理与 1.5s 空等，防止反向冷唤醒。
+                if crate::wsl_gateway::check_wsl_wake(
+                    &config.distribution,
+                    crate::wsl_gateway::WakePolicy::RequireRunning,
+                )
+                .await
+                .is_ok()
                 {
-                    fallback.linux_cleanup_started = true;
-                    run_wsl_cleanup_command(cmd).await;
-                }
-                let exited = if let Some(child_ref) = fallback.child.as_mut() {
-                    tokio::time::timeout(WSL_CHILD_GRACEFUL_WAIT, child_ref.wait())
-                        .await
-                        .is_ok()
-                } else {
-                    true
-                };
-                if exited {
-                    fallback.child.take();
-                    if let Some(job) = fallback.job.take() {
-                        drop(job);
+                    if let Some(tok) = token.as_deref().filter(|t| !t.is_empty())
+                        && let Ok(cmd) =
+                            build_wsl_token_cleanup_command(&config.distribution, &config.user, tok)
+                    {
+                        fallback.linux_cleanup_started = true;
+                        run_wsl_cleanup_command(cmd).await;
                     }
-                    return;
+                    let exited = if let Some(child_ref) = fallback.child.as_mut() {
+                        tokio::time::timeout(WSL_CHILD_GRACEFUL_WAIT, child_ref.wait())
+                            .await
+                            .is_ok()
+                    } else {
+                        true
+                    };
+                    if exited {
+                        fallback.child.take();
+                        if let Some(job) = fallback.job.take() {
+                            drop(job);
+                        }
+                        return;
+                    }
                 }
                 if let Some(mut child) = fallback.child.take() {
                     let job = fallback.job.take().unwrap_or_default();
@@ -1019,6 +629,7 @@ impl Drop for WslCommandDropGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wsl_gateway::probe::WslBackoffTracker;
 
     fn encode_utf16le(text: &str, with_bom: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len() * 2 + 2);
@@ -1127,7 +738,10 @@ mod tests {
         let token = "elves-agy-cmd-testtoken123";
         let cmd =
             build_wsl_graceful_command(&config, token, CliHomeMode::UserHome, &["logout"]).unwrap();
-        assert_eq!(cmd.as_std().get_program(), "wsl.exe");
+        assert_eq!(
+            cmd.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
@@ -1212,7 +826,10 @@ mod tests {
         );
 
         let cleanup = build_wsl_token_cleanup_command("wsl-cc-us", "junes", token).unwrap();
-        assert_eq!(cleanup.as_std().get_program(), "wsl.exe");
+        assert_eq!(
+            cleanup.as_std().get_program(),
+            crate::wsl_gateway::resolve_wsl_executable().as_os_str()
+        );
         let cleanup_args: Vec<String> = cleanup
             .as_std()
             .get_args()
@@ -1344,10 +961,6 @@ mod tests {
             "Wsl/0x",
             "Wsl/A",
         ] {
-            assert!(
-                !contains_wsl_error_code_prefix(benign),
-                "普通路径/日志不应误判为 WSL 错误码：{benign}"
-            );
             assert_eq!(
                 extract_wsl_system_error(benign.as_bytes(), b""),
                 None,
@@ -1371,7 +984,7 @@ mod tests {
             "(Wsl/Service/E_UNEXPECTED)",
         ] {
             assert!(
-                contains_wsl_error_code_prefix(real_err),
+                is_wsl_service_resource_error(real_err, Some(1)),
                 "真实 wsl.exe 错误码必须被识别：{real_err}"
             );
             assert!(
@@ -1500,5 +1113,55 @@ mod tests {
         let err = extract_wsl_system_error(&reassembled, b"")
             .expect("拼接后的 UTF-16LE 分片应准确还原 Wsl/Service/WSAENOBUFS");
         assert!(err.contains("Wsl/Service/WSAENOBUFS"), "实际: {err}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opt046_r3_must3_stopped_wsl_cleanup_short_circuits_without_spawn() {
+        let distro = "opt046-r3m3-cleanup-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        let w0 = crate::wsl_gateway::wake_policy::wake_count_for_distro_for_test(distro);
+        let b0 = crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro);
+        let spawn_dummy = || {
+            elves_core::process::hidden_tokio_command("cmd.exe")
+                .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        terminate_wsl_processes_by_env(distro, "elves-test", "ELVES_AGY_CMD_TOKEN", "tok-async")
+            .await;
+        run_wsl_env_cleanup_sync(distro, "elves-test", "ELVES_AGY_CMD_TOKEN", "tok-sync");
+        let mut c1 = spawn_dummy();
+        terminate_wsl_command_gracefully(
+            distro,
+            "elves-test",
+            "tok-graceful",
+            &mut c1,
+            OptionalProcessJob::default(),
+        )
+        .await;
+        let cfg = EnvConfig {
+            distribution: distro.into(),
+            user: "elves-test".into(),
+            executable: "agy".into(),
+        };
+        drop(WslCommandDropGuard::new(
+            cfg,
+            Some("tok-drop".into()),
+            spawn_dummy(),
+            OptionalProcessJob::default(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::wsl_gateway::wake_policy::blocked_stopped_count_for_distro_for_test(distro)
+            < b0 + 4
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        crate::wsl_gateway::wake_policy::assert_stopped_zero_wake_for_test(distro, w0, b0, 4);
     }
 }

@@ -644,10 +644,11 @@ pub(super) fn inspect_default_for_test(
     inspect(root, path, &Window::default(), desktop, None)
 }
 
-async fn resolve_with_scope(
+async fn resolve_with_scope_with_policy(
     state: &WebState,
     base: &Value,
     auth: &HarnessAuthorization,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<
     (
         PathBuf,
@@ -668,9 +669,22 @@ async fn resolve_with_scope(
     if let Some(obj) = identity.as_object_mut() {
         obj.remove("pathBase");
     }
-    let (cwd, ctx) = crate::workspace_file_context(state, &identity, auth).await?;
-    let (root, rel, outside) = super::resolve_file_target_with_registered_projects(
-        state, cwd, &ctx, path, false, path_base, auth,
+    let (cwd, ctx) =
+        crate::workspace_file_context_with_policy(state, &identity, auth, wake_policy).await?;
+    super::check_workspace_wsl_paths(&cwd, Some(path), wake_policy)
+        .await
+        .map_err(super::wsl_stopped_api_error)?;
+    let (root, rel, outside) = super::resolve_file_target_with_registered_projects_policy(
+        state,
+        super::FileTargetResolveRequest {
+            cwd,
+            context: &ctx,
+            requested: path,
+            allow_root: false,
+            base: path_base,
+            authorization: auth,
+            wake_policy,
+        },
     )
     .await?;
     let policy = super::path_security::PathAccessPolicy::for_workspace_request(
@@ -688,7 +702,15 @@ pub(in crate::workspace) async fn resolve(
     base: &Value,
     auth: &HarnessAuthorization,
 ) -> Result<(PathBuf, String, super::path_security::PathAccessPolicy), ApiError> {
-    let (root, path, _, policy) = resolve_with_scope(state, base, auth).await?;
+    let (root, path, _, policy) = resolve_with_scope_with_policy(
+        state,
+        base,
+        auth,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        ),
+    )
+    .await?;
     Ok((root, path, policy))
 }
 
@@ -699,6 +721,7 @@ pub(crate) async fn read_value(
 ) -> Result<Value, ApiError> {
     let auth = state.authorization(device, None);
     auth.check().await.map_err(crate::authorization_error)?;
+    let explicit_passive = super::take_passive_flag(&mut base)?;
     let obj = base
         .as_object_mut()
         .ok_or_else(|| ApiError::new(400, "文件查看请求无效"))?;
@@ -710,6 +733,11 @@ pub(crate) async fn read_value(
             Some(v)
         }
         _ => return Err(ApiError::new(400, "文件预览参数或版本无效")),
+    };
+    let fresh = match obj.remove("fresh") {
+        None => false,
+        Some(Value::Bool(v)) => v,
+        Some(_) => return Err(ApiError::new(400, "文件预览参数或版本无效")),
     };
     let w: Window = serde_json::from_value(obj.remove("window").unwrap_or(json!({})))
         .map_err(|_| ApiError::new(400, "文件预览范围无效"))?;
@@ -739,9 +767,67 @@ pub(crate) async fn read_value(
         return Err(ApiError::new(400, "文件预览参数或版本无效"));
     }
     let revision = requested_revision(&base)?;
+    // 用户确认（OPT-046 1-c1 / MUST-3）：右侧多标签面板（含 .md 预览）的启动/切会话被动恢复或静默复核
+    // （显式 passive=true 或 !fresh 且携带 ifFileVersion/ifRevision）统一前置 RequireRunning，Stopped WSL 返回离线非致命状态；
+    // 用户显式刷新（fresh=true）或主动打开/翻页强制 passive=false 走 AllowWake(UserExplicitWorkspaceRead)。
+    let passive = if fresh {
+        false
+    } else {
+        explicit_passive.unwrap_or(if_version.is_some() || revision.is_some())
+    };
+    let wake_policy = super::workspace_wake_policy(passive);
+    let requested_path = base["path"]
+        .as_str()
+        .filter(|p| !p.is_empty() && p.len() <= 16 * 1024)
+        .ok_or_else(|| ApiError::new(400, "文件路径无效"))?
+        .to_owned();
+    let _ = parse_path_base(&base)?;
+    let mut identity_for_precheck = base.clone();
+    if let Some(obj) = identity_for_precheck.as_object_mut() {
+        obj.remove("pathBase");
+    }
+    let (pre_cwd, _) = crate::workspace_file_context_with_policy(
+        state,
+        &identity_for_precheck,
+        &auth,
+        wake_policy,
+    )
+    .await?;
+    if let Err(stopped) =
+        super::check_workspace_wsl_paths(&pre_cwd, Some(&requested_path), wake_policy).await
+    {
+        auth.check().await.map_err(crate::authorization_error)?;
+        if if_version.is_some() || revision.is_some() {
+            let mut resp = json!({
+                "ok": true,
+                "notModified": true,
+                "wslStopped": true,
+                "offline": true,
+            });
+            if let Some(ver) = if_version {
+                resp["fileVersion"] = json!(ver);
+            }
+            if let Some(rev) = revision {
+                resp["revision"] = json!(rev);
+            }
+            return Ok(resp);
+        }
+        return Ok(json!({
+            "ok": true,
+            "kind": "unsupported",
+            "path": requested_path,
+            "truncated": false,
+            "wslStopped": true,
+            "offline": true,
+            "message": format!(
+                "WSL 发行版 {} 当前已停止，暂不自动唤醒；点击刷新可唤醒并查看文件",
+                stopped.distro
+            ),
+        }));
+    }
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (root, path, outside_workspace, policy) =
-            resolve_with_scope(state, &base, &auth).await?;
+            resolve_with_scope_with_policy(state, &base, &auth, wake_policy).await?;
         let watch = live::FileWatch::start(state, &base, &root, outside_workspace).await?;
         let scope = (root.clone(), path.clone());
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。

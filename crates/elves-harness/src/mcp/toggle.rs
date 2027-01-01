@@ -122,9 +122,14 @@ impl actions::ToggleExtensionOps for McpEndpoint {
     }
 
     async fn reload_after_all_failed(ctx: &http::ExtensionRequestCtx) -> Result<Value, McpError> {
-        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&ctx.state, false, true)
-            .await
-            .map_err(post_commit_read_error)?;
+        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(
+            &ctx.state,
+            false,
+            true,
+            crate::extension_store::transport::ExtensionWakeScope::RequireRunningAll,
+        )
+        .await
+        .map_err(post_commit_read_error)?;
         Ok(build_matrix_json(
             &doc_after,
             &rev_after,

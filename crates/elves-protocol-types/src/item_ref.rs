@@ -233,6 +233,10 @@ impl<'a> ItemRef<'a> {
         self.0.get(KEY_SDK_TASK_RESULT).and_then(Value::as_bool) == Some(true)
     }
 
+    pub fn is_output_truncated(self) -> bool {
+        self.0.get(KEY_OUTPUT_TRUNCATED).and_then(Value::as_bool) == Some(true)
+    }
+
     pub fn naming_prompt(self) -> Option<&'a str> {
         self.0.get(KEY_NAMING_PROMPT).and_then(Value::as_str)
     }
@@ -862,6 +866,22 @@ impl<'a> TurnRef<'a> {
                     && b.iter()
                         .all(|(k, v)| k == KEY_PROCESS || a.get(k) == Some(v))
             })
+    }
+
+    /// 零拷贝遍历轮次顶层字段并按需跳过纯运行时内部进程代次键，供冷摘要计算复用唯一真源边界。
+    pub fn for_each_field_ignoring_process(
+        self,
+        skip_process: bool,
+        mut visit: impl FnMut(&'a str, &'a Value),
+    ) {
+        if let Some(map) = self.0.as_object() {
+            for (k, v) in map {
+                if skip_process && k == KEY_PROCESS {
+                    continue;
+                }
+                visit(k.as_str(), v);
+            }
+        }
     }
 }
 

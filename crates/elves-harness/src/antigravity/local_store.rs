@@ -237,12 +237,51 @@ pub(super) fn classify_wsl_script_failure(
     )
 }
 
-/// 在目标 WSL 发行版与用户内只读检测指定原生会话归属的产品目录（归属优先级与 `detect_session_app_data_dir` 一致）。
-/// 供 Windows UNC 因非默认 Linux 用户目录权限（如 `0700`）无法直接读取时安全回退核验。
-pub(crate) async fn detect_wsl_session_app_data_dir(
+/// 统一执行 `local_store` WSL 池化脚本（显式透传 `WakePolicy`）。
+async fn run_local_store_wsl_script_with_policy(
+    req: &crate::wsl_worker::PooledScriptRequest<'_>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
+    subject: &str,
+    overflow_msg: &str,
+) -> anyhow::Result<crate::wsl_python::RunOutput> {
+    match crate::wsl_worker::run_pooled_script_with_policy(req, wake_policy).await {
+        Ok(out) => Ok(out),
+        Err(err) if err.is_wsl_stopped() => {
+            anyhow::bail!("WSL 发行版 {} 当前已停止，跳过{subject}", req.distribution);
+        }
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
+            anyhow::bail!("WSL Antigravity {subject}超时");
+        }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            anyhow::bail!("{overflow_msg}");
+        }
+        Err(crate::wsl_python::RunError::Io(err)) => Err(err.into()),
+    }
+}
+
+/// 统一执行 `local_store` 只读 WSL 池化脚本（严格前置 `RequireRunning` 零唤醒、零重置前台空闲时钟）。
+async fn run_readonly_local_store_wsl_script(
+    req: &crate::wsl_worker::PooledScriptRequest<'_>,
+    subject: &str,
+    overflow_msg: &str,
+) -> anyhow::Result<crate::wsl_python::RunOutput> {
+    run_local_store_wsl_script_with_policy(
+        req,
+        crate::wsl_gateway::WakePolicy::RequireRunning,
+        subject,
+        overflow_msg,
+    )
+    .await
+}
+
+/// 在目标 WSL 发行版与用户内检测指定原生会话归属的产品目录（归属优先级与 `detect_session_app_data_dir` 一致）。
+/// 供 Windows UNC 因非默认 Linux 用户目录权限（如 `0700`）无法直接读取时按调用方 `WakePolicy` 安全回退核验：
+/// 用户主动启动会话传 `AllowWake(UserSendOrCreate)`，后台被动发现传 `RequireRunning`。
+pub(crate) async fn detect_wsl_session_app_data_dir_with_policy(
     distribution: &str,
     user: &str,
     native_id: &str,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> anyhow::Result<Option<&'static str>> {
     if !valid_native_id(native_id) {
         return Ok(None);
@@ -260,8 +299,8 @@ pub(crate) async fn detect_wsl_session_app_data_dir(
         );
     }
     let script_args = [native_id];
-    let output =
-        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+    let output = run_local_store_wsl_script_with_policy(
+        &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
             cd: Some("~"),
@@ -273,20 +312,12 @@ pub(crate) async fn detect_wsl_session_app_data_dir(
             max_stdout_bytes: 256,
             max_stderr_bytes: MAX_DISCOVERY_STDERR_BYTES,
             logger: None,
-        })
-        .await
-        {
-            Ok(out) => out,
-            Err(crate::wsl_python::RunError::Timeout(_)) => {
-                anyhow::bail!("WSL Antigravity 会话数据目录探测超时");
-            }
-            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-                anyhow::bail!("WSL Antigravity 会话数据目录探测输出异常超限");
-            }
-            Err(crate::wsl_python::RunError::Io(err)) => {
-                return Err(err.into());
-            }
-        };
+        },
+        wake_policy,
+        "会话数据目录探测",
+        "WSL Antigravity 会话数据目录探测输出异常超限",
+    )
+    .await?;
     if !output.status.success() {
         let detail = classify_wsl_script_failure(distribution, &output, true)
             .unwrap_or_else(|| format!("WSL 会话目录探测退出码 {:?}", output.status.code()));
@@ -1332,7 +1363,7 @@ pub(super) async fn wsl_find_summary_children(
         max_count_arg.as_str(),
         max_depth_arg.as_str(),
     ];
-    let output = match crate::wsl_worker::run_pooled_script(
+    let output = match crate::wsl_worker::run_pooled_script_with_policy(
         &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
@@ -1346,6 +1377,7 @@ pub(super) async fn wsl_find_summary_children(
             max_stderr_bytes: MAX_ERR_BYTES,
             logger: None,
         },
+        crate::wsl_gateway::WakePolicy::RequireRunning,
     )
     .await
     {
@@ -1411,8 +1443,8 @@ pub(crate) async fn discover_wsl_sessions(
             super::wsl_lifecycle::format_wsl_backoff_error(distribution, remaining, &last_err)
         );
     }
-    let output =
-        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+    let output = run_readonly_local_store_wsl_script(
+        &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
             cd: Some("~"),
@@ -1424,20 +1456,11 @@ pub(crate) async fn discover_wsl_sessions(
             max_stdout_bytes: MAX_DISCOVERY_STDOUT_BYTES,
             max_stderr_bytes: MAX_DISCOVERY_STDERR_BYTES,
             logger: None,
-        })
-        .await
-        {
-            Ok(out) => out,
-            Err(crate::wsl_python::RunError::Timeout(_)) => {
-                anyhow::bail!("WSL Antigravity 只读会话发现超时");
-            }
-            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-                anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
-            }
-            Err(crate::wsl_python::RunError::Io(err)) => {
-                return Err(err.into());
-            }
-        };
+        },
+        "只读会话发现",
+        "WSL Antigravity 只读会话发现输出超过 4 MiB 上限",
+    )
+    .await?;
     let status = output.status;
     let out_buf = output.stdout;
     let err_buf = output.stderr;
@@ -2301,6 +2324,74 @@ pub(crate) fn create_test_dir_link(link: &Path, target: &Path) {
 mod extensions;
 mod input_identity;
 pub(crate) mod mailbox;
+
+#[cfg(all(test, windows))]
+mod opt046_local_store_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn opt046_review_readonly_wsl_scripts_require_running_and_preserve_idle_clock() {
+        let distro = "opt046-local-store-stopped";
+        let _stopped =
+            crate::wsl_gateway::wake_policy::override_wsl_running_for_test(distro, false);
+        crate::wsl_gateway::wake_policy::set_foreground_idle_for_test(
+            distro,
+            Duration::from_secs(360),
+        );
+        let before = crate::wsl_gateway::metrics_snapshot();
+
+        assert!(discover_wsl_sessions(distro, "elves-test").await.is_err());
+        assert!(
+            detect_wsl_session_app_data_dir_with_policy(
+                distro,
+                "elves-test",
+                "00000000-0000-4000-8000-000000000001",
+                crate::wsl_gateway::WakePolicy::RequireRunning,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wsl_find_summary_children(
+                distro,
+                "elves-test",
+                "00000000-0000-4000-8000-000000000001",
+                16,
+                2
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            occupancy::wsl_session_occupancy_detailed_with_exempt_mode(
+                distro,
+                "elves-test",
+                &["00000000-0000-4000-8000-000000000001".to_owned()],
+                &std::collections::HashMap::new(),
+                None,
+                false,
+            )
+            .await
+            .is_none()
+        );
+
+        let after = crate::wsl_gateway::metrics_snapshot();
+        assert_eq!(
+            after.wake_count, before.wake_count,
+            "只读发现/占用严禁唤醒 Stopped WSL"
+        );
+        assert!(
+            after.blocked_stopped_count >= before.blocked_stopped_count + 4,
+            "全部只读脚本入口必须命中 RequireRunning 拦截计数"
+        );
+        assert!(
+            crate::wsl_gateway::idle_duration(distro) >= Duration::from_secs(355),
+            "后台只读脚本严禁重置 5 分钟前台空闲时钟"
+        );
+        crate::wsl_gateway::wake_policy::clear_foreground_activity_for_test(distro);
+    }
+}
 mod main_session_filter;
 mod occupancy;
 pub(super) use occupancy::safe_descendant_path_strict;

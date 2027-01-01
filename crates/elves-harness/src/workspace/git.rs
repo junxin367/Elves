@@ -96,10 +96,29 @@ pub(crate) async fn resolve_workspace_root(
     cwd: PathBuf,
     authorization: &HarnessAuthorization,
 ) -> Result<PathBuf, ApiError> {
+    resolve_workspace_root_with_policy(
+        cwd,
+        authorization,
+        crate::wsl_gateway::WakePolicy::AllowWake(
+            crate::wsl_gateway::WakeReason::UserExplicitWorkspaceRead,
+        ),
+    )
+    .await
+}
+
+pub(super) async fn resolve_workspace_root_with_policy(
+    cwd: PathBuf,
+    authorization: &HarnessAuthorization,
+    policy: crate::wsl_gateway::WakePolicy,
+) -> Result<PathBuf, ApiError> {
     authorization
         .check()
         .await
         .map_err(crate::authorization_error)?;
+    // OPT-046（1-c1）：进入 9P canonicalize / git rev-parse 前统一执行 WSL UNC 唤醒门控。
+    crate::wsl_gateway::guard_wsl_unc_path(&cwd, policy)
+        .await
+        .map_err(super::wsl_stopped_api_error)?;
     let cached_entry = cached_workspace_root_entry(&[cwd.as_path()], false);
     if let Some(entry) = cached_entry {
         let cwd_check = cwd.clone();

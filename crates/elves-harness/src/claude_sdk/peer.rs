@@ -65,8 +65,17 @@ pub(in crate::claude) struct Io {
     pub(in crate::claude) writer: Box<dyn AsyncWrite + Send + Unpin>,
     pub(in crate::claude) reader: Box<dyn AsyncRead + Send + Unpin>,
     pub(in crate::claude) stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
-    /// 持有真实子进程；丢弃时由 kill_on_drop 回收。
-    pub(in crate::claude) guard: Box<dyn Send>,
+    /// 持有底层受管句柄（WSL 通道为 `SupervisedWslChild` 走 4 阶段优雅关闭，本机/测试通道为 `()`）。
+    pub(in crate::claude) guard: Box<dyn std::any::Any + Send>,
+}
+
+async fn shutdown_io_guard(guard: Box<dyn std::any::Any + Send>) {
+    match guard.downcast::<crate::wsl_gateway::SupervisedWslChild>() {
+        Ok(supervised) => {
+            let _ = supervised.graceful_shutdown().await;
+        }
+        Err(other) => drop(other),
+    }
 }
 
 /// 每次连接 CLI 所需的会话参数；设置接口会更新它们，下次启动（含空闲回收后的重新启动）按最新值启动。
@@ -153,8 +162,7 @@ impl CliAttachOutcome {
 struct Cli {
     generation: u64,
     writer: mpsc::UnboundedSender<Line>,
-    #[allow(dead_code)]
-    guard: Box<dyn Send>,
+    guard: Box<dyn std::any::Any + Send>,
 }
 
 struct Line {
@@ -164,8 +172,7 @@ struct Line {
 
 struct ReaderConn {
     writer: mpsc::UnboundedSender<Line>,
-    #[allow(dead_code)]
-    guard: Box<dyn Send>,
+    guard: Box<dyn std::any::Any + Send>,
     /// 第几次启动的读取器：旧读取器迟到的结束通知不能摘掉后来重新启动的那个。
     generation: u64,
 }
@@ -279,6 +286,7 @@ struct Inner {
     /// 同一时间只重新启动一个读取器。
     reader_restart: Mutex<()>,
     reader_generation: AtomicU64,
+    reader_finished_gen: AtomicU64,
     reader_pending: ReaderWaiters,
     reader_frame: StdMutex<Option<Value>>,
     /// 已通过 FIFO `out` 发出给上层的快照用户行 `(uuid, attachment.source_uuid)` 列表：
@@ -300,6 +308,8 @@ struct Inner {
     last_preview: StdMutex<String>,
     out: mpsc::UnboundedSender<Value>,
     closed: AtomicBool,
+    closed_notify: Notify,
+    reader_exited: Notify,
     activity: StdMutex<tokio::time::Instant>,
     exited: Notify,
     /// 对端状态有变化（等会话空闲等场合使用）；与只唤醒发送循环的 `dirty` 分开，可有多个等待者。
@@ -354,6 +364,7 @@ pub(super) fn start(
         reader: Mutex::new(None),
         reader_restart: Mutex::new(()),
         reader_generation: AtomicU64::new(0),
+        reader_finished_gen: AtomicU64::new(0),
         reader_pending: StdMutex::new(HashMap::new()),
         reader_frame: StdMutex::new(None),
         emitted_reader_users: StdMutex::new(Vec::new()),
@@ -370,6 +381,8 @@ pub(super) fn start(
         last_preview: StdMutex::new(String::new()),
         out,
         closed: AtomicBool::new(false),
+        closed_notify: Notify::new(),
+        reader_exited: Notify::new(),
         activity: StdMutex::new(tokio::time::Instant::now()),
         exited: Notify::new(),
         changed: Notify::new(),
@@ -448,12 +461,37 @@ async fn read_host(inner: Arc<Inner>, reader: impl AsyncRead + Send + Unpin + 's
                 .send(json!({"type":"control_response","response":response}));
         });
     }
-    // 上层已释放这个会话：不强行终止 CLI。执行中的任务由宿主继续，空闲则宿主随后自行收尾。
+    // 上层已释放/钝化这个会话：不强行终止执行中 CLI（由宿主继续），先优雅排空读取器尾帧并刷出最终快照，
+    // 再优雅关闭底层 WSL 桥接，最后通知所有后台循环立即退出，使 `write_host` 写完尾帧后毫秒级闭合上层管道 EOF。
+    let reader_conn = inner.reader.lock().await.take();
+    if let Some(reader_conn) = reader_conn {
+        let generation = reader_conn.generation;
+        drop(reader_conn.writer);
+        // 等待读泵把读取器在 stdin EOF 时可能发出的最后快照（如 retired_usage）全部读完。
+        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                let notified = inner.reader_exited.notified();
+                if inner.reader_finished_gen.load(Ordering::Acquire) >= generation
+                    || inner.reader_generation.load(Ordering::Acquire) != generation
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        shutdown_io_guard(reader_conn.guard).await;
+    }
+    // 刷出最新合并快照（含刚刚收到的读取器尾帧），保证进入 `inner.out` FIFO 队列在通道闭合前送达上层。
+    inner.emit_if_changed();
     inner.closed.store(true, Ordering::Release);
+    inner.closed_notify.notify_waiters();
     inner.dirty.notify_one();
     inner.preview_dirty.notify_one();
-    inner.cli.lock().await.take();
-    inner.reader.lock().await.take();
+    if let Some(cli) = inner.cli.lock().await.take() {
+        drop(cli.writer);
+        shutdown_io_guard(cli.guard).await;
+    }
 }
 
 impl Inner {
@@ -498,7 +536,7 @@ impl Inner {
             "shared_send" => self.send(request).await,
             "shared_native_command" => self.native_command(request).await,
             "shared_answer" => self.answer(request).await,
-            "shared_shutdown" => self.shutdown().await,
+            "shared_shutdown" => self.shutdown(request).await,
             "set_model" => self.set_model(request).await,
             "set_permission_mode" => self.set_permission_mode(request).await,
             "apply_flag_settings" => self.apply_flag_settings(request).await,
@@ -1470,7 +1508,11 @@ impl Inner {
             }
         };
         if tokio::time::timeout(limit, wait).await.is_err() {
-            drop(cli.guard);
+            drop(cli.writer);
+            shutdown_io_guard(cli.guard).await;
+        } else {
+            drop(cli.writer);
+            shutdown_io_guard(cli.guard).await;
         }
     }
 
@@ -1701,6 +1743,9 @@ impl Inner {
         for (_, sender) in lock(&self.reader_pending).drain() {
             let _ = sender.send(Err(ReaderFailure::local("Claude 历史读取器已退出", false)));
         }
+        self.reader_finished_gen
+            .fetch_max(generation, Ordering::AcqRel);
+        self.reader_exited.notify_waiters();
         // 上层释放会话时的正常收尾不记录。
         if exited && !self.closed.load(Ordering::Acquire) {
             diagnose("reader_exited", &self.spec.native_id, json!({}));
@@ -2453,7 +2498,8 @@ impl Inner {
         }
     }
 
-    async fn shutdown(self: &Arc<Self>) -> Reply {
+    async fn shutdown(self: &Arc<Self>, request: &Value) -> Reply {
+        let allow_stale_background = request["allowStaleBackground"] == true;
         let (alive, busy, background) =
             self.state(|state| (state.alive(), state.busy(), state.has_background_tasks()));
         if !alive {
@@ -2462,7 +2508,9 @@ impl Inner {
         if busy {
             return Ok(json!({"stopped":false,"reason":"active"}));
         }
-        if background {
+        // OPT-046（1-b3）：仅普通关停或 4h 保护窗内保护后台任务；当 Virtual Actor 已确认后台任务僵死 >= 4h
+        // 并显式传 allowStaleBackground=true 时放行关闭，避免僵死后台任务永久钉死 SdkPeer/SdkReader。
+        if background && !allow_stale_background {
             return Ok(json!({"stopped":false,"reason":"background_work"}));
         }
         self.stop_cli().await;
@@ -2581,16 +2629,29 @@ async fn read_reader(
 /// 合并读取器快照与实时状态后发给上层；只在任一侧变化时发送。
 async fn emit_loop(inner: Arc<Inner>) {
     loop {
-        inner.dirty.notified().await;
+        tokio::select! {
+            _ = inner.dirty.notified() => {}
+            _ = inner.closed_notify.notified() => return,
+        }
         if inner.closed.load(Ordering::Acquire) {
             return;
         }
-        tokio::time::sleep(SNAPSHOT_COALESCE).await;
+        tokio::select! {
+            _ = tokio::time::sleep(SNAPSHOT_COALESCE) => {}
+            _ = inner.closed_notify.notified() => return,
+        }
+        if inner.closed.load(Ordering::Acquire) {
+            return;
+        }
         if !inner.emit_snapshot(false) {
             continue;
         }
         // 放宽下一份的最短间隔；其间的变化已经通过 dirty 通知记下，间隔结束后合并发出最新状态。
-        tokio::time::sleep(snapshot_spacing(inner.reader_bytes.load(Ordering::Acquire))).await;
+        let spacing = snapshot_spacing(inner.reader_bytes.load(Ordering::Acquire));
+        tokio::select! {
+            _ = tokio::time::sleep(spacing) => {}
+            _ = inner.closed_notify.notified() => return,
+        }
     }
 }
 
@@ -2613,11 +2674,20 @@ fn extract_reader_users(reader: &Value) -> Vec<(String, Option<String>)> {
 
 async fn preview_loop(inner: Arc<Inner>) {
     loop {
-        inner.preview_dirty.notified().await;
+        tokio::select! {
+            _ = inner.preview_dirty.notified() => {}
+            _ = inner.closed_notify.notified() => return,
+        }
         if inner.closed.load(Ordering::Acquire) {
             return;
         }
-        tokio::time::sleep(PREVIEW_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(PREVIEW_INTERVAL) => {}
+            _ = inner.closed_notify.notified() => return,
+        }
+        if inner.closed.load(Ordering::Acquire) {
+            return;
+        }
         let frame = {
             let reader_users = lock(&inner.emitted_reader_users);
             inner.state(|state| state.preview_frame_with_users(&reader_users))
@@ -2641,7 +2711,10 @@ async fn idle_loop(inner: Arc<Inner>) {
     let period =
         (inner.spec.idle_stop / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
     loop {
-        tokio::time::sleep(period).await;
+        tokio::select! {
+            _ = tokio::time::sleep(period) => {}
+            _ = inner.closed_notify.notified() => return,
+        }
         if inner.closed.load(Ordering::Acquire) {
             return;
         }

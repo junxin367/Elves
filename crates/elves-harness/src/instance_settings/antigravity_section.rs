@@ -58,6 +58,20 @@ pub(super) async fn antigravity_settings(
         .as_deref()
         .ok_or_else(|| ApiError::new(404, "无法确认该 Antigravity 实例的配置目录"))?;
     let directory = &state.controller.state_dir;
+    // OPT-046（R2-MUST-4）：在触碰 WSL Antigravity 9P 配置文件/技能/MCP/钩子目录前前置唤醒策略门控，
+    // save 与 upgrade（upgrade_result.is_some()）走 AllowWake(UserConfigSave) 不吞掉 upgradeResult，
+    // 被动只读（!write && upgrade_result.is_none() 且无显式强刷）严格 RequireRunning 零唤醒。
+    let section_wake_policy = super::settings_dispatch::settings_wake_policy(
+        write || upgrade_result.is_some(),
+        force_reload,
+        payload,
+    );
+    super::settings_dispatch::guard_settings_wsl_path(
+        &target.path,
+        section_wake_policy,
+        "Antigravity 实例配置",
+    )
+    .await?;
     let probe = probe_antigravity_catalog_and_version(
         state,
         target,
@@ -140,6 +154,7 @@ pub(super) async fn antigravity_settings(
             &preference,
             probe.catalog.as_ref(),
             probe.version_tuple.as_ref(),
+            section_wake_policy,
         )?;
 
     drop(_serial);
@@ -542,11 +557,12 @@ fn build_antigravity_section_view(
     preference: &Value,
     catalog: Option<&Value>,
     version_tuple: Option<&Result<(u64, u64, u64), String>>,
+    wake_policy: crate::wsl_gateway::WakePolicy,
 ) -> Result<(Value, String, String, Option<Value>, Vec<Value>), ApiError> {
     let mut extra_settings = Vec::new();
     let (values, revision, path_display, inventory) = match section {
         "general" => {
-            let (_, rev) = permissions::read_file(&target.path)?;
+            let (_, rev) = permissions::read_file_with_policy(&target.path, wake_policy)?;
             let hidden = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
             let mut map = json!({
                 "hiddenModelIds": hidden,
@@ -601,7 +617,7 @@ fn build_antigravity_section_view(
             (map, rev, target.display.clone(), None)
         }
         "skills" => {
-            let (_, rev) = permissions::read_file(&target.path)?;
+            let (_, rev) = permissions::read_file_with_policy(&target.path, wake_policy)?;
             let inv = crate::antigravity::local_store::scan_local_skills(
                 gemini_root,
                 target.antigravity_home_root.as_deref(),
