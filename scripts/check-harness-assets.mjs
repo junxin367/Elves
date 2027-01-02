@@ -459,10 +459,11 @@ export const HOST_RUNTIME_SINGLETON_SIGNATURES = Object.freeze([
   Object.freeze({ module: "background-tasks.js", marker: "后台命令仍在运行" }),
 ]);
 
-// 用户/架构硬门禁（OPT-054）：
-// 1. assets/harness/app 全部产物总字节 <= 8,192,000 B（相对 build-workspace.mjs 的 8 MiB 硬上限至少保留 >= 192 KiB 余量）；
+// 用户要求与架构硬门禁（OPT-054；2027-01-02 用户指定将总上限由 8 MiB 调整为 16 MiB）：
+// 1. assets/harness/app 全部产物总字节 <= 16,580_608 B（16 * 1024 * 1024 - 192 * 1024 = 16,192 KiB，
+//    相对 build-workspace.mjs 的 MAX_TOTAL_BYTES = 16 MiB 硬上限保留 >= 192 KiB 余量，联动修改须同步核对两处）；
 // 2. assets/harness/app/workspace-islands.js 在 /app/ 内的静态 import 递归闭包总字节 <= 1,310,720 B（1.25 MiB），确保独立预览页与首屏入口轻量按需分包。
-export const WORKSPACE_APP_TOTAL_BYTES_BUDGET = 8_192_000;
+export const WORKSPACE_APP_TOTAL_BYTES_BUDGET = 16_580_608;
 export const WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES = 1_310_720;
 export const WORKSPACE_WORKER_ENTRIES = Object.freeze([
   "app/document-worker.js",
@@ -621,7 +622,7 @@ export function validateWorkspaceAppBuildBudgets({
   }
   if (totalBytes > maxTotalBytes) {
     findings.push(
-      `assets/harness/app/: 全部构建产物总字节数 ${totalBytes} B 超出预算上限 ${maxTotalBytes} B（超出 ${totalBytes - maxTotalBytes} B，距 8 MiB 硬上限安全余量不足 192 KiB）`,
+      `assets/harness/app/: 全部构建产物总字节数 ${totalBytes} B 超出预算上限 ${maxTotalBytes} B（超出 ${totalBytes - maxTotalBytes} B，距 16 MiB 硬上限安全余量不足 192 KiB）`,
     );
   }
 

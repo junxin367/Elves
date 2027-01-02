@@ -12,7 +12,11 @@ const cacheFile = join(repoRoot, "node_modules/.cache/elves/workspace-build.json
 const excluded = new Set(["node_modules", ".git"]);
 
 const MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+// 用户要求（2027-01-02）：将 assets/harness/app 构建产物总体积上限由 8 MiB 调整为 16 MiB（16,777,216 B），
+// 为按需分包与平滑重构预留空间（仍远低于桌面 resource_cache.rs 与 Android ResourceManifest.java 的整站 32 MiB 协议硬上限）；
+// 首屏入口静态闭包继续由 scripts/check-harness-assets.mjs 的 WORKSPACE_ISLANDS_STATIC_CLOSURE_MAX_BYTES（1.25 MiB）独立锁死。
+// 修改此值时须同步核对本文件超限报错文案与 scripts/check-harness-assets.mjs 的 WORKSPACE_APP_TOTAL_BYTES_BUDGET（预留 192 KiB 余量）。
+const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const REQUIRED_ENTRY_EXPORTS = [
   "mountIsland",
   "registerIsland",
@@ -194,7 +198,7 @@ async function verifyBuildArtifacts() {
   }
 
   if (totalBytes > MAX_TOTAL_BYTES) {
-    throw new Error(`产物校验失败：assets/harness/app 总体积 ${totalBytes} 字节超出上限（8 MiB）。`);
+    throw new Error(`产物校验失败：assets/harness/app 总体积 ${totalBytes} 字节超出上限（16 MiB）。`);
   }
 
   return {

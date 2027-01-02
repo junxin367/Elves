@@ -6360,12 +6360,13 @@ test("[LP-0397] cache-recovery.js 前端交互：waitForVersion 状态流转、3
 });
 
 test("OPT-054 防退化门禁：总体积/入口闭包预算、/app/ 相对导入与 Web Worker DOM 边界及宿主去重校验", async () => {
-  // 1) validateWorkspaceAppBuildBudgets：拦截总体积 > 8,192,000 B 与 workspace-islands.js 静态闭包 > 1,310,720 B
+  // 1) validateWorkspaceAppBuildBudgets：拦截总体积 > 16,580,608 B（16 MiB - 192 KiB）与 workspace-islands.js 静态闭包 > 1,310,720 B
+  assert.equal(WORKSPACE_APP_TOTAL_BYTES_BUDGET, 16 * 1024 * 1024 - 192 * 1024);
   const okBudgets = validateWorkspaceAppBuildBudgets({
     appFileSizes: {
       "app/workspace-islands.js": 6_000,
       "app/chunks/core.js": 800_000,
-      "app/chunks/lazy-only.js": 2_000_000,
+      "app/chunks/lazy-only.js": WORKSPACE_APP_TOTAL_BYTES_BUDGET - 806_000,
     },
     sources: {
       "app/workspace-islands.js": `import "./chunks/core.js"; export const load = () => import("./chunks/lazy-only.js");`,
@@ -6374,7 +6375,7 @@ test("OPT-054 防退化门禁：总体积/入口闭包预算、/app/ 相对导�
     },
   });
   assert.deepEqual(okBudgets.findings, []);
-  assert.equal(okBudgets.totalBytes, 2_806_000);
+  assert.equal(okBudgets.totalBytes, WORKSPACE_APP_TOTAL_BYTES_BUDGET);
   assert.equal(okBudgets.closureBytes, 806_000);
 
   const overBudgets = validateWorkspaceAppBuildBudgets({
